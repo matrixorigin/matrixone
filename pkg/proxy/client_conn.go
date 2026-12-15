@@ -117,7 +117,14 @@ type ClientConn interface {
 	Close() error
 }
 
+// Count both replay projections, even when they share a backing string.
+const maxSetJournalBytes = 64 << 10
+
 type migration struct {
+	journalBytes        int
+	journalDropped      bool
+	sqlModeKnown        bool
+	sqlModeValue        string
 	setVarStmtMap       map[string]struct{}
 	setVarStmts         []string
 	systemSetVarStmtMap map[string]struct{}
@@ -774,43 +781,53 @@ func (c *clientConn) handleSetVar(e *setVarEvent) error {
 }
 
 func (c *clientConn) recordSuccessfulSet(e *setVarEvent) {
-	if c.migration.setVarStmtMap == nil {
-		c.migration.setVarStmtMap = make(map[string]struct{})
+	m := &c.migration
+	if m.journalDropped {
+		return
 	}
-	if c.migration.systemSetVarStmtMap == nil {
-		c.migration.systemSetVarStmtMap = make(map[string]struct{})
+	if m.setVarStmtMap == nil {
+		m.setVarStmtMap = make(map[string]struct{})
+	}
+	if m.systemSetVarStmtMap == nil {
+		m.systemSetVarStmtMap = make(map[string]struct{})
 	}
 	if e.changesSQLMode {
-		// Collapse only adjacent identical literals in the full history.
-		// Even a user-only intervening SET must keep its original mode.
-		history := c.migration.setVarStmts
-		if e.literalSQLMode && len(history) > 0 && history[len(history)-1] == e.stmt {
+		// Unrelated SETs do not end a mode interval. Expressions and
+		// mixed assignments cannot establish a known literal mode.
+		if e.literalSQLMode && m.sqlModeKnown && m.sqlModeValue == e.sqlModeValue && (c.tun == nil || !c.tun.journalIncomplete.Load()) {
 			return
 		}
-		// Deduplicate only within one SQL mode. Moving an earlier SET past
-		// this boundary can change how the destination parses its literals.
-		clear(c.migration.setVarStmtMap)
-		clear(c.migration.systemSetVarStmtMap)
+		m.sqlModeKnown, m.sqlModeValue = e.literalSQLMode, e.sqlModeValue
+		clear(m.setVarStmtMap)
+		clear(m.systemSetVarStmtMap)
 	}
-	recordSetVarStmt(&c.migration.setVarStmts, c.migration.setVarStmtMap, e.stmt)
+	m.journalBytes += recordSetVarStmt(&m.setVarStmts, m.setVarStmtMap, e.stmt)
 	if e.systemStmt != "" {
-		recordSetVarStmt(&c.migration.systemSetVarStmts, c.migration.systemSetVarStmtMap, e.systemStmt)
+		m.journalBytes += recordSetVarStmt(&m.systemSetVarStmts, m.systemSetVarStmtMap, e.systemStmt)
+	}
+	if m.journalBytes > maxSetJournalBytes {
+		*m = migration{journalDropped: true}
+		if c.tun != nil {
+			c.tun.journalIncomplete.Store(true)
+		}
 	}
 }
 
-func recordSetVarStmt(stmts *[]string, stmtMap map[string]struct{}, stmt string) {
+// Return only newly retained bytes. Moving a duplicate is size-neutral.
+func recordSetVarStmt(stmts *[]string, stmtMap map[string]struct{}, stmt string) int {
 	if _, ok := stmtMap[stmt]; ok {
 		// An identical statement before the last mode change must stay put.
 		for i := len(*stmts) - 1; i >= 0; i-- {
 			if (*stmts)[i] == stmt {
-				*stmts = append((*stmts)[:i], (*stmts)[i+1:]...)
-				break
+				copy((*stmts)[i:], (*stmts)[i+1:])
+				(*stmts)[len(*stmts)-1] = stmt
+				return 0
 			}
 		}
-	} else {
-		stmtMap[stmt] = struct{}{}
 	}
+	stmtMap[stmt] = struct{}{}
 	*stmts = append(*stmts, stmt)
+	return len(stmt)
 }
 
 // handleQuitCommand handles an intercepted COM_QUIT while c2s is synchronously

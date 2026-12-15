@@ -129,6 +129,30 @@ func needsQueryCapture(msg []byte) bool {
 
 const noBackslashEscapes = "NO_BACKSLASH_ESCAPES"
 
+// A parser miss may still be a valid SET under the CN's session mode.
+// Only match statement starts, so UPDATE ... SET and quoted text are safe.
+func containsSetStatement(sql string) bool {
+	const ansi = mysql.SQLModeFlags(mysql.SQLModeANSIQuotes)
+	const noEscapes = mysql.SQLModeFlags(mysql.SQLModeNoBackslashEscapes)
+	for _, mode := range [...]mysql.SQLModeFlags{0, noEscapes, ansi, ansi | noEscapes} {
+		scanner := mysql.NewScannerWithSQLMode(dialect.MYSQL, sql, mode)
+		start := true
+		for {
+			token, _ := scanner.Scan()
+			if token == mysql.SET && start {
+				mysql.PutScanner(scanner)
+				return true
+			}
+			if token == mysql.LEX_ERROR || token == 0 || token == mysql.EofChar() {
+				break
+			}
+			start = token == ';'
+		}
+		mysql.PutScanner(scanner)
+	}
+	return false
+}
+
 // makeEvent parses an event from message bytes. If we got no
 // supported event, just return nil. If the second return value
 // is true, means that the message has been consumed completely,
@@ -152,12 +176,18 @@ func makeEvent(msg []byte, b *msgBuf) (IEvent, bool) {
 					}
 				}
 			}
+			if b != nil && b.journalIncomplete != nil && containsSetStatement(sql) {
+				b.journalIncomplete.Store(true)
+			}
 			return nil, false
 		}
 		// A multi-statement packet is forwarded as one request, so inspect every
 		// statement before deciding whether the generation may be cached. Any
 		// administrative statement can change the authenticated principal or its
 		// grants, even when a later statement fails.
+		if len(stmts) > 1 && b != nil && b.journalIncomplete != nil && containsSetStatement(sql) {
+			b.journalIncomplete.Store(true)
+		}
 		for _, stmt := range stmts {
 			if frontend.IsAdministrativeStatement(stmt) {
 				return makeIdentityChangeEvent(), false
@@ -209,6 +239,7 @@ type setVarEvent struct {
 	// A change of SQL mode controls how subsequent journal entries parse.
 	changesSQLMode bool
 	literalSQLMode bool
+	sqlModeValue   string
 }
 
 // makeSetVarEvent creates an event with TypeSetVar type.
@@ -225,6 +256,9 @@ func makeSetVarEvent(stmt string, parsed *tree.SetVar, mode string) IEvent {
 		a := parsed.Assignments[0]
 		v, ok := a.Value.(*tree.NumVal)
 		e.literalSQLMode = !a.Global && ok && v.ValType == tree.P_char
+		if e.literalSQLMode {
+			e.sqlModeValue = strings.ToUpper(v.String())
+		}
 	}
 	// A successful default parse can still hide assignments inside a
 	// string. If the projections disagree, let migrationSystemSet split

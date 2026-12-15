@@ -453,11 +453,13 @@ func (t *tunnel) trackClientRequest(msg []byte) clientRequestCommit {
 	}
 	payloadLen := mysqlPacketPayloadLength(msg)
 	commit.singlePacket = payloadLen < int(frontend.MaxPayloadSize)
-	if !commit.singlePacket || (len(msg) < mysqlHeadLen+payloadLen && needsQueryCapture(msg)) {
+	// Bounded streams are inspected by queryMirror before their final write.
+	oversizedQuery := isCmdQuery(msg) && mysqlHeadLen+payloadLen > defaultBufLen+defaultExtraBufLen
+	if !commit.singlePacket || (len(msg) < mysqlHeadLen+payloadLen && (needsQueryCapture(msg) || oversizedQuery)) {
 		t.journalIncomplete.Store(true)
 	}
 	// An oversized query cannot be inspected for administrative statements.
-	if t.connCacheEnabled && isCmdQuery(msg) && mysqlHeadLen+payloadLen > defaultBufLen+defaultExtraBufLen {
+	if t.connCacheEnabled && oversizedQuery {
 		t.markCacheIdentityChanged()
 	}
 	if !commit.singlePacket {
@@ -913,6 +915,12 @@ func (t *tunnel) trackServerResponse(msg []byte) {
 		return
 	}
 	if status, ok := okPacketStatus(msg); ok {
+		if s.command == frontend.COM_RESET_CONNECTION || s.command == frontend.COM_CHANGE_USER {
+			if c, ok := t.cc.(*clientConn); ok {
+				c.migration = migration{}
+				t.journalIncomplete.Store(false)
+			}
+		}
 		if s.commitSet != nil && status&frontend.SERVER_MORE_RESULTS_EXISTS == 0 {
 			s.commitSet()
 		}
@@ -1472,6 +1480,9 @@ func (t *tunnel) newPipe(name string, src, dst *MySQLConn) *pipe {
 		tun:    t,
 	}
 	p.mu.cond = sync.NewCond(&p.mu)
+	if name == pipeClientToServer && src != nil && src.msgBuf != nil {
+		src.journalIncomplete = &t.journalIncomplete
+	}
 	// Enable write batching for the server-to-client direction.
 	// Result sets flow s2c and generate many small write syscalls;
 	// bufDst accumulates them and flushes when the read buffer drains.

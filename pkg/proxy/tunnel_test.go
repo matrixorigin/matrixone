@@ -24,6 +24,7 @@ import (
 	"io"
 	"math/rand"
 	"net"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -2217,7 +2218,7 @@ func TestStreamedQueryCacheIdentity(t *testing.T) {
 			reader := io.MultiReader(bytes.NewReader(wire[:11]), bytes.NewReader(wire[11:]))
 			forwardClientCommand(t, &clientConn{tun: tun}, reader, wire)
 			require.Equal(t, tc.discard, tun.hasCacheIdentityChanged())
-			require.False(t, tun.journalIncomplete.Load())
+			require.Equal(t, tc.discard, tun.journalIncomplete.Load())
 		})
 	}
 }
@@ -3065,5 +3066,36 @@ func TestSilentCommandReplyOwnership(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestQueryJournalClassification(t *testing.T) {
+	for _, tc := range []struct {
+		sql                string
+		stream, incomplete bool
+	}{
+		{`SET @x=2, "no_such_system_variable"=1`, false, true},
+		{"SELECT 1; SET @x=2", false, true},
+		{"SELECT 1; /* later */ SET @x=2", true, true},
+		{"SELECT 1;" + strings.Repeat(" ", defaultBufLen+defaultExtraBufLen) + "SET @x=2", true, true},
+		{"SELECT '; SET @x=1'", true, false},
+		{"UPDATE t SET x=2", false, false},
+		{"INSERT INTO t VALUES (1)", false, false},
+		{"DELETE FROM t", false, false},
+		{"SELECT 1; SELECT 2", false, false},
+		{"SET @x=1", false, false},
+	} {
+		tun := newTunnel(t.Context(), runtime.DefaultRuntime().Logger(), nil)
+		cc := &clientConn{tun: tun}
+		wire := makeSimplePacket(tc.sql)
+		var reader io.Reader = bytes.NewReader(wire)
+		if tc.stream {
+			reader = io.MultiReader(bytes.NewReader(wire[:11]), bytes.NewReader(wire[11:]))
+		}
+		forwardClientCommand(t, cc, reader, wire)
+		require.Equal(t, tc.incomplete, tun.journalIncomplete.Load(), "%.40s", tc.sql)
+		tun.trackServerResponse(makeOKPacket(8))
+		require.Equal(t, tc.incomplete, tun.journalIncomplete.Load())
+		require.NoError(t, tun.Close())
 	}
 }

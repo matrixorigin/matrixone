@@ -22,6 +22,7 @@ import (
 	"io"
 	"net"
 	"sync"
+	"sync/atomic"
 
 	"go.uber.org/zap"
 
@@ -99,7 +100,8 @@ func newMySQLConn(
 // identify what kind the statement is, and to check whether it is safe
 // to transfer a connection.
 type msgBuf struct {
-	cid uint32
+	journalIncomplete *atomic.Bool
+	cid               uint32
 	// for debug
 	name string
 	src  io.Reader
@@ -266,6 +268,22 @@ func (b *msgBuf) flushBufDst() error {
 	return b.bufDst.Flush()
 }
 
+// Inspect a bounded, streamed COM_QUERY before forwarding its final
+// chunk. The prefix alone cannot exclude a later SET in the same batch.
+type queryMirror struct {
+	*bytes.Buffer
+	size       int
+	incomplete *atomic.Bool
+}
+
+func (m *queryMirror) Write(p []byte) (int, error) {
+	n, err := m.Buffer.Write(p)
+	if m.Len() == m.size && m.incomplete != nil && containsSetStatement(getStatement(m.Bytes())) {
+		m.incomplete.Store(true)
+	}
+	return n, err
+}
+
 // sendTo sends the data in buffer to destination. handled is true when the
 // complete client command was consumed by the proxy event path instead.
 func (b *msgBuf) sendTo(ctx context.Context, dst io.Writer, singlePacketRequest bool) (handled bool, err error) {
@@ -305,20 +323,20 @@ func (b *msgBuf) sendTo(ctx context.Context, dst io.Writer, singlePacketRequest 
 	// add debug logs
 	b.debugLogs(b.buf[readPos:writePos], dataLeft)
 
-	var streamedQuery *bytes.Buffer
+	var streamedQuery *queryMirror
 	if singlePacketRequest && b.name == connClientName {
 		if dataLeft == 0 {
 			handled, err = b.consumeClient(ctx, b.buf[readPos:writePos])
 			if err != nil || handled {
 				return handled, err
 			}
-		} else if b.connCacheEnabled && l <= len(b.buf) && isCmdQuery(b.buf[readPos:writePos]) {
+		} else if (b.connCacheEnabled || b.journalIncomplete != nil) && l <= len(b.buf) && isCmdQuery(b.buf[readPos:writePos]) {
 			// A later statement may change identity even after a SELECT.
 			// Mirror the stream into the drained buffer without delaying the
 			// prefix. Check it after unlocking, before the next client command.
-			streamedQuery = bytes.NewBuffer(b.buf[:0])
+			streamedQuery = &queryMirror{Buffer: bytes.NewBuffer(b.buf[:0]), size: l, incomplete: b.journalIncomplete}
 			defer func() {
-				if err == nil {
+				if err == nil && b.connCacheEnabled {
 					_, err = b.consumeClient(ctx, streamedQuery.Bytes())
 				}
 			}()
@@ -334,9 +352,6 @@ func (b *msgBuf) sendTo(ctx context.Context, dst io.Writer, singlePacketRequest 
 	if b.bufDst != nil {
 		w = b.bufDst
 	}
-	if streamedQuery != nil {
-		w = io.MultiWriter(w, streamedQuery)
-	}
 
 	// Write the data in buffer.
 	n, err := w.Write(b.buf[readPos:writePos])
@@ -349,6 +364,10 @@ func (b *msgBuf) sendTo(ctx context.Context, dst io.Writer, singlePacketRequest 
 
 	// The buffer does not hold all packet data, so continue to read the packet.
 	if dataLeft > 0 {
+		if streamedQuery != nil {
+			_, _ = streamedQuery.Write(b.buf[readPos:writePos])
+			w = io.MultiWriter(streamedQuery, w)
+		}
 		m, err := io.CopyN(w, b.src, int64(dataLeft))
 		if err != nil {
 			return false, err

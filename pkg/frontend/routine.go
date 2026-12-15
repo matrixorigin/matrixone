@@ -910,6 +910,7 @@ func (rt *Routine) migrateConnectionFromActionWithCapabilities(
 	resp.LastAffectedRows = ses.GetLastAffectedRows()
 	resp.LastInsertID = ses.GetLastInsertID()
 	resp.LastInsertIDExported = true
+	var needsSystemSnapshot bool
 	requiredVersions := make([]int64, len(prepareStmts))
 	for i, st := range prepareStmts {
 		if st == nil || st.rewritePolicyInvalidated.Load() {
@@ -920,20 +921,24 @@ func (rt *Routine) migrateConnectionFromActionWithCapabilities(
 		if st.defaultDatabase != resp.DB || len(st.remapDb) != 0 {
 			return moerr.GetOkExpectedNotSafeToStartTransfer()
 		}
-		// The wire carries SQL but no per-handle mode. Re-parsing DO under
-		// another mode can change the literal assigned to a user variable.
-		if _, ok := st.PrepareStmt.(*tree.Do); ok && st.schedulingSQLMode != sessionSQLModeForParser(ses) {
-			return moerr.GetOkExpectedNotSafeToStartTransfer()
+		// DO is reparsed on import. Even an unchanged inherited mode may
+		// differ on a fresh target, so raw SET replay is insufficient.
+		if _, ok := st.PrepareStmt.(*tree.Do); ok {
+			if st.schedulingSQLMode != sessionSQLModeForParser(ses) {
+				return moerr.GetOkExpectedNotSafeToStartTransfer()
+			}
+			needsSystemSnapshot = true
+			requiredVersions[i] = defines.MORPCVersion22
 		}
 		features, err := plan.RequiredRemoteExpressionFeatures(st.PreparePlan)
 		if err != nil {
 			return err
 		}
 		if features.DependentPrograms {
-			if len(preparedStatementProtocolSupported) > 0 && !preparedStatementProtocolSupported[0] {
-				return moerr.GetOkExpectedNotSafeToStartTransfer()
-			}
-			requiredVersions[i] = defines.MORPCVersion119
+			requiredVersions[i] = max(requiredVersions[i], defines.MORPCVersion119)
+		}
+		if requiredVersions[i] != 0 && len(preparedStatementProtocolSupported) > 0 && !preparedStatementProtocolSupported[0] {
+			return moerr.GetOkExpectedNotSafeToStartTransfer()
 		}
 		// The migration payload cannot preserve execution-resolved FIELD
 		// return types. Reject under the request owner before exporting handles.
@@ -991,7 +996,7 @@ func (rt *Routine) migrateConnectionFromActionWithCapabilities(
 			// A complete raw replay remains valid for a pre-v22 target, but a
 			// v22 target cannot safely consume the system-only projection. Keep
 			// the reason explicit so the proxy can negotiate that distinction.
-			if !isMigrationSnapshotSizeLimitError(err) ||
+			if needsSystemSnapshot || !isMigrationSnapshotSizeLimitError(err) ||
 				ses.hasUnreplayableMigrationSystemVars() {
 				return err
 			}
@@ -1003,7 +1008,7 @@ func (rt *Routine) migrateConnectionFromActionWithCapabilities(
 		resp.UserDefinedVarsExported = userVarsExported
 		resp.SystemVariables = systemVars
 		resp.SystemVariablesExported = systemVarsExported
-	} else if ses.hasDoAssignments.Load() {
+	} else if ses.hasDoAssignments.Load() || needsSystemSnapshot {
 		// Preserve pre-v22 SET replay, but never lose a DO assignment.
 		return moerr.GetOkExpectedNotSafeToStartTransfer()
 	}

@@ -348,6 +348,14 @@ func TestQueryServiceMigrateToRejectsDependentPreparedOnOldTarget(t *testing.T) 
 			PrepareStmts:         []*pb.PrepareStmt{{Name: "p", SQL: "select 1", RequiredProtocolVersion: defines.MORPCVersion112}},
 		})
 		assert.ErrorContains(t, err, "requires protocol version 112")
+		for _, version := range []int64{defines.MORPCVersion20, defines.MORPCVersion21} {
+			targetRuntime.SetGlobalVariables(runtime.MOProtocolVersion, version)
+			err = cc.migrateConnTo(sc, &pb.MigrateConnFromResponse{Principal: &pb.MigrateSessionPrincipal{},
+				LastInsertIDExported: true, SystemVariablesExported: true, SystemVariablesReplayable: true,
+				PrepareStmts: []*pb.PrepareStmt{{SQL: "do @x:=1", RequiredProtocolVersion: defines.MORPCVersion22}},
+			})
+			require.ErrorContains(t, err, "requires protocol version 22")
+		}
 		assert.Empty(t, sc.statements, "no target session mutation before admission")
 	})
 }
@@ -561,7 +569,7 @@ func TestSuccessfulSetMigrationOrder(t *testing.T) {
 	handler := func(ctx context.Context, req *pb.Request, resp *pb.Response, _ *morpc.Buffer) error {
 		assert.Equal(t, []string{
 			"set autocommit=1", "set time_zone = '+01:00'",
-			mode, `SET optimizer_hints='a\qb'`, mode, mixed,
+			mode, `SET optimizer_hints='a\qb'`, mixed,
 		}, req.MigrateConnToRequest.SetVarStmts)
 		resp.MigrateConnToResponse = &pb.MigrateConnToResponse{PrincipalVerified: true, Success: true}
 		return nil
@@ -724,16 +732,23 @@ func TestQueryServiceMigrateToFallsBackForPreV22Target(t *testing.T) {
 		}, sc.statements)
 
 		// Even two snapshots require a complete raw journal on a pre-v22 target.
-		cc.tun = &tunnel{}
+		cc.tun = newTunnel(t.Context(), runtime.DefaultRuntime().Logger(), nil)
+		defer cc.tun.Close()
 		trackSetForTest(t, cc, "SET @x=1")
 		cc.tun.trackServerResponse(makeOKPacket(8))
-		trackSetForTest(t, cc, "SET @x=2, no_such_system_variable=1")
-		cc.tun.trackServerResponse(makeErrPacket(8))
+		wire := makeSimplePacket(`/* ANSI_QUOTES */ SET @x=2, "no_such_system_variable"=1`)
+		forwardClientCommand(t, cc, bytes.NewReader(wire), wire)
 		require.True(t, cc.tun.journalIncomplete.Load())
+		cc.tun.trackServerResponse(makeErrPacket(8))
 		info.UserDefinedVars = []*pb.MigrateUserDefinedVar{{Name: "x", Value: &plan.Expr{Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_I64Val{I64Val: 2}}}}}}
 		require.ErrorIs(t, cc.migrateConnTo(sc, info), moerr.GetOkExpectedNotSafeToStartTransfer())
 		require.Len(t, sc.statements, 2)
 		targetRuntime.SetGlobalVariables(runtime.MOProtocolVersion, defines.MORPCVersion22)
+		info.SystemVariablesExported = false
+		require.ErrorIs(t, cc.migrateConnTo(sc, info), moerr.GetOkExpectedNotSafeToStartTransfer())
+		info.SystemVariablesExported, info.UserDefinedVarsExported = true, false
+		require.ErrorIs(t, cc.migrateConnTo(sc, info), moerr.GetOkExpectedNotSafeToStartTransfer())
+		info.UserDefinedVarsExported = true
 		require.NoError(t, cc.migrateConnTo(sc, info))
 		require.Equal(t, []string{"/* cloud_nonuser */ set transferred=1;"}, sc.statements[2:])
 	})
@@ -1333,4 +1348,25 @@ func TestMigrateConnContextRejectsOldUserLevelLockProtocol(t *testing.T) {
 
 	err := ccc.migrateConnContext(context.Background(), "pipe", nil)
 	assert.ErrorContains(t, err, "cannot migrate connection from CN without user-level lock release support")
+}
+
+func TestSetJournalByteLimit(t *testing.T) {
+	for _, modes := range []bool{true, false} {
+		cc := &clientConn{tun: &tunnel{}}
+		for i := 0; i < 4000 && !cc.migration.journalDropped; i++ {
+			var sql string
+			if modes {
+				sql = []string{"SET sql_mode=''", "SET sql_mode='NO_BACKSLASH_ESCAPES'"}[i%2]
+			} else {
+				sql = fmt.Sprintf("SET @x%d='%s'", i, strings.Repeat("a", 8000))
+			}
+			trackSetForTest(t, cc, sql)
+			cc.tun.trackServerResponse(makeOKPacket(8))
+			require.LessOrEqual(t, cc.migration.journalBytes, maxSetJournalBytes)
+		}
+		require.True(t, cc.tun.journalIncomplete.Load())
+		trackSetForTest(t, cc, "SET @later=1")
+		cc.tun.trackServerResponse(makeOKPacket(8))
+		require.Equal(t, migration{journalDropped: true}, cc.migration)
+	}
 }

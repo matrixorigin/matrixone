@@ -223,6 +223,11 @@ func TestSetJournalSQLModeOrder(t *testing.T) {
 				trackSetForTest(t, cc, sql)
 				cc.tun.trackServerResponse(makeOKPacket(8))
 			}
+			if tc.sql == mode || tc.sql == scoped {
+				require.Equal(t, want[:2], cc.migration.setVarStmts)
+				require.Equal(t, want[:2], cc.migration.systemSetVarStmts)
+				return
+			}
 			require.Equal(t, want, cc.migration.setVarStmts)
 			require.Equal(t, []string{tc.system, hints, tc.system}, cc.migration.systemSetVarStmts)
 			// Repeating the same literal in the new mode can only replace
@@ -681,4 +686,43 @@ func TestSetJournalRepeatedLiteralSQLMode(t *testing.T) {
 	}
 	require.Equal(t, want, cc.migration.setVarStmts)
 	require.Equal(t, want, cc.migration.systemSetVarStmts)
+}
+
+func TestSetJournalPoolInit(t *testing.T) {
+	cc := &clientConn{tun: &tunnel{}}
+	cc.tun.cc = cc
+	record := func(sql string) {
+		t.Helper()
+		trackSetForTest(t, cc, sql)
+		cc.tun.trackServerResponse(makeOKPacket(8))
+	}
+	const mode = "SET SESSION sql_mode='NO_BACKSLASH_ESCAPES'"
+	const zone = "SET time_zone='+00:00'"
+	for range 50 {
+		record(mode)
+		record(zone)
+	}
+	record("SET sql_mode = 'no_backslash_escapes'")
+	require.Equal(t, []string{mode, zone}, cc.migration.setVarStmts)
+	require.Equal(t, cc.migration.setVarStmts, cc.migration.systemSetVarStmts)
+	require.Equal(t, 2*(len(mode)+len(zone)), cc.migration.journalBytes)
+	require.False(t, cc.tun.journalIncomplete.Load())
+	record("SET sql_mode=DEFAULT")
+	record(mode)
+	require.Len(t, cc.migration.setVarStmts, 4)
+	cc.tun.trackClientRequest(makePayloadPacket(0, byte(frontend.COM_RESET_CONNECTION)))
+	cc.tun.trackServerResponse(makeOKPacket(8))
+	record(mode)
+	require.Equal(t, []string{mode}, cc.migration.setVarStmts)
+}
+
+func TestSetJournalModeBoundary(t *testing.T) {
+	cc := &clientConn{tun: &tunnel{}}
+	want := []string{"SET sql_mode=''", `SET @a='a\nb'`, "SET sql_mode='NO_BACKSLASH_ESCAPES'", `SET @b='a\nb'`}
+	for _, sql := range want {
+		trackSetForTest(t, cc, sql)
+		cc.tun.trackServerResponse(makeOKPacket(8))
+	}
+	require.Equal(t, want, cc.migration.setVarStmts)
+	require.Equal(t, []string{want[0], want[2]}, cc.migration.systemSetVarStmts)
 }

@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/golang/mock/gomock"
+	"github.com/prashantv/gostub"
 	"github.com/stretchr/testify/require"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
@@ -385,4 +386,55 @@ func TestPreparedDoMigrationSQLMode(t *testing.T) {
 			check()
 		})
 	}
+}
+
+func TestPreparedDoMigrationInheritedMode(t *testing.T) {
+	ctx := defines.AttachAccountId(t.Context(), sysAccountID)
+	initSession := func(s *Session, mode string) {
+		s.gSysVars.mp["sql_mode"] = mode
+		s.sesSysVars = s.gSysVars.Clone()
+		s.SetTenantInfo(&TenantInfo{Tenant: GetDefaultTenant(), DefaultRole: moAdminRoleName})
+	}
+	source, wire := newScalarSQLTestSession(t, 49)
+	initSession(source, "")
+	rt := &Routine{mc: newMigrateController()}
+	rt.setSession(source)
+	packets, err := scalarSQLRequest(t, source, wire, COM_STMT_PREPARE, []byte(`do @x := 'a\nb'`))
+	require.NoError(t, err)
+	require.NotEmpty(t, packets)
+	require.GreaterOrEqual(t, len(packets[0]), 5)
+	id := binary.LittleEndian.Uint32(packets[0][1:5])
+	source.GetTxnCompileCtx().SetExecCtx(nil)
+	t.Run("legacy source", func(t *testing.T) {
+		setProtocolVersionForTest(t, source.GetService(), defines.MORPCVersion21)
+		require.ErrorIs(t, rt.migrateConnectionFrom(&query.MigrateConnFromResponse{}), moerr.GetOkExpectedNotSafeToStartTransfer())
+	})
+	legacy := &query.MigrateConnFromResponse{}
+	require.ErrorIs(t, rt.migrateConnectionFromActionWithCapabilities(ctx, query.MigrateConnFromAction_MigrateConnFromExport, true, true, legacy, false), moerr.GetOkExpectedNotSafeToStartTransfer())
+	require.Empty(t, legacy.PrepareStmts)
+	out := &query.MigrateConnFromResponse{}
+	require.NoError(t, rt.migrateConnectionFrom(out))
+	require.True(t, out.SystemVariablesExported)
+	require.Len(t, out.PrepareStmts, 1)
+	require.Equal(t, int64(defines.MORPCVersion22), out.PrepareStmts[0].RequiredProtocolVersion)
+
+	// Restoring the privilege-cache controls invalidates the target's
+	// rewrite cache. Supply the empty catalog read required by PREPARE.
+	bh := &backgroundExecTest{}
+	bh.init()
+	bh.sql2result[getSqlForInheritedRoleIDsForRuleCache(0)] = newMrsForInheritedRoleIdOfRoleId(nil)
+	bh.sql2result[getSqlForRoleRulesOfRoleIDs([]int64{0})] = newMrsForRewriteRules(nil)
+	stub := gostub.StubFunc(&NewBackgroundExec, bh)
+	defer stub.Reset()
+	target, targetWire := newScalarSQLTestSession(t, 50)
+	initSession(target, "NO_BACKSLASH_ESCAPES")
+	require.NotEqual(t, sessionSQLModeForParser(source), sessionSQLModeForParser(target))
+	require.NoError(t, Migrate(ctx, target, &query.MigrateConnToRequest{
+		Principal: out.Principal, LastInsertIDExported: true,
+		SystemVariablesExported: true, SystemVariables: out.SystemVariables, PrepareStmts: out.PrepareStmts,
+	}))
+	payload := append(binary.LittleEndian.AppendUint32(nil, id), 0, 1, 0, 0, 0)
+	_, err = scalarSQLRequest(t, target, targetWire, COM_STMT_EXECUTE, payload)
+	require.NoError(t, err)
+	requireScalarText(t, scalarSQL(t, target, targetWire, "select hex(@x)"), "610A62")
 }
