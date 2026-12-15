@@ -50,9 +50,19 @@ type tableLockHolder struct {
 }
 
 type lockTableIntent struct {
-	attempts int // remote attempts not known to have been rejected
-	bind     pb.LockTable
-	table    lockTable
+	attempts       uint32 // remote attempts not known to have been rejected
+	reboundLocally bool   // settle the sole outstanding RPC before deciding whether to fence
+	bind           pb.LockTable
+	table          lockTable
+}
+
+func (i lockTableIntent) remoteTable() *remoteLockTable {
+	table := i.table
+	if proxy, ok := table.(*localLockTableProxy); ok {
+		table = proxy.remote
+	}
+	remote, _ := table.(*remoteLockTable)
+	return remote
 }
 
 // activeTxn one goroutine write, multi goroutine read
@@ -450,11 +460,7 @@ func (txn *activeTxn) rejectRemoteAttempt(l *remoteLockTable) (deferRefresh bool
 	intent := h.tableBindIntents[table]
 	// The service records the proxy, while its RPC runs on the wrapped
 	// table. Keep the proxy itself for shared-holder accounting and unlock.
-	target := intent.table
-	if proxy, ok := target.(*localLockTableProxy); ok {
-		target = proxy.remote
-	}
-	if target != l || intent.attempts == 0 {
+	if intent.remoteTable() != l || intent.attempts == 0 {
 		return false
 	}
 	if _, ok := h.tableBinds[table]; ok {
@@ -846,6 +852,18 @@ func (txn *activeTxn) fenceByBindChangedLocked(bind pb.LockTable, logger *log.MO
 	if (!actualOK || !actual.Changed(bind)) &&
 		(!intentOK || !intent.bind.Changed(bind)) {
 		return false
+	}
+
+	// Another transaction can publish the new local route before this
+	// request receives its drain rejection. Keep the intent pinned until
+	// the reply. Never defer a fence for prior grants or uncertain delivery.
+	if !actualOK && intent.attempts == 1 && txn.remoteInFlight == 1 &&
+		len(txn.proxyWaits) == 0 && len(txn.remoteCutoffs) == 0 {
+		if remote := intent.remoteTable(); remote != nil && remote.serviceID == bind.ServiceID {
+			intent.reboundLocally = true
+			h.tableBindIntents[bind.Table] = intent
+			return false
+		}
 	}
 
 	txn.markBindChangedLocked(logger)

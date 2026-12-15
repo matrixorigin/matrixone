@@ -169,7 +169,7 @@ func (l *remoteLockTable) lock(
 	}()
 	var resp *pb.Response
 	var err error
-	var enqueued bool
+	var enqueued, rejected, reboundLocally bool
 	retryDelay := 10 * time.Millisecond
 	for {
 		enqueued = true
@@ -179,6 +179,14 @@ func (l *remoteLockTable) lock(
 			resp, err = l.client.Send(rpcCtx, req)
 		}
 		txn.Lock()
+		rejected = !enqueued || remoteLockRejectedBeforeAdmission(err) || (err == nil && resp.NewBind != nil)
+		h := txn.lockHolders[l.bind.Group]
+		reboundLocally = h != nil && h.tableBindIntents[l.bind.Table].reboundLocally
+		if reboundLocally && (!rejected || moerr.IsFencedTxnLockRejected(err)) {
+			// A grant or uncertain delivery on the old route still needs
+			// the original rollback path. Never clear an owner fence.
+			txn.markBindChangedLocked(l.logger)
+		}
 		if !moerr.IsMoErrCode(err, moerr.ErrRemoteLockAdmissionExpired) {
 			break
 		}
@@ -238,7 +246,6 @@ func (l *remoteLockTable) lock(
 	// A response from the owner completes this request even when earlier
 	// rows in a multi-row Lock still need release. A transport error leaves
 	// both delivery and completion uncertain.
-	rejected := !enqueued || remoteLockRejectedBeforeAdmission(err) || (err == nil && resp.NewBind != nil)
 	if rejected && opts.shared != nil {
 		// A pre-admission fence is terminal for the leader alone. Publish
 		// the no-grant result to distinct followers before any bind refresh.
@@ -272,9 +279,12 @@ func (l *remoteLockTable) lock(
 	// Preserve the leader's intent on a terminal fence. Its own transaction
 	// must still be fenced when the new binding is published.
 	if rejected && !moerr.IsFencedTxnLockRejected(err) {
-		if txn.rejectRemoteAttempt(l) {
+		if txn.rejectRemoteAttempt(l) || reboundLocally {
+			// A concurrent publisher already refreshed the route.
 			if err == nil {
 				releaseResponse(resp)
+			}
+			if err == nil || reboundLocally {
 				err = ErrLockTableBindChanged
 			}
 			cb(pb.Result{}, err)

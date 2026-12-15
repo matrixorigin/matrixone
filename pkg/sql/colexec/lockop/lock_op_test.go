@@ -1099,26 +1099,33 @@ func TestLockRetryHighMemoryQueueHonorsBackendRetryDeadline(t *testing.T) {
 }
 
 func TestLockRetryStopsUnderCriticalMemoryPressure(t *testing.T) {
-	oldPressure := getLockRetryMemoryPressureLevel
-	oldBudget := defaultMaxWaitTimeOnRetryBackendLock
-	defer func() {
-		getLockRetryMemoryPressureLevel = oldPressure
-		defaultMaxWaitTimeOnRetryBackendLock = oldBudget
-	}()
-
-	getLockRetryMemoryPressureLevel = func() lockRetryMemoryPressureLevel {
-		return lockRetryMemoryPressureCritical
-	}
-	defaultMaxWaitTimeOnRetryBackendLock = time.Second
-
+	forceLockRetryMemoryPressure(t, lockRetryMemoryPressureCritical)
 	state := lockRetryState{}
 	_, ok := getRetryWaitDuration(moerr.NewLockTableBindChangedNoCtx(), &state)
+	require.False(t, ok)
 	require.Equal(t, lockRetryMemoryPressureCritical, state.pressure)
-	require.False(t, ok)
 	state.backendRetryDeadline = time.Now().Add(-time.Second)
-	_, ok = getRetryWaitDuration(moerr.NewLockTableBindChangedNoCtx(), &state)
-	require.Equal(t, lockRetryMemoryPressureNormal, state.pressure)
+	_, ok = getRetryWaitDuration(lockservice.ErrLockTableReboundLocally, &state)
 	require.False(t, ok)
+	require.Equal(t, lockRetryMemoryPressureNormal, state.pressure)
+}
+
+func TestLocalRebindRetriesOnlyOnceUnderCriticalPressure(t *testing.T) {
+	forceLockRetryMemoryPressure(t, lockRetryMemoryPressureCritical)
+	ctrl := gomock.NewController(t)
+	svc := mock_lock.NewMockLockService(ctrl)
+	txn := mock_frontend.NewMockTxnOperator(ctrl)
+	ctx, id := t.Context(), []byte("rebound")
+	rebound := lockservice.ErrLockTableReboundLocally
+	gomock.InOrder(
+		svc.EXPECT().Lock(ctx, uint64(1), gomock.Nil(), id, lock.LockOptions{}).Return(lock.Result{}, rebound),
+		txn.EXPECT().HasLockTable(uint64(1)).Return(false),
+		svc.EXPECT().Lock(retryContextMatcher{ctx}, uint64(1), gomock.Nil(), id, lock.LockOptions{}).Return(lock.Result{}, rebound),
+		txn.EXPECT().HasLockTable(uint64(1)).Return(false),
+		txn.EXPECT().Txn().Return(txnpb.TxnMeta{ID: id}),
+	)
+	_, err := lockWithRetry(ctx, svc, 1, nil, id, lock.LockOptions{}, txn, nil, nil, LockOptions{}, types.Type{})
+	require.ErrorIs(t, err, rebound)
 }
 
 func TestLockWithRetryFailsFastWhenBackendRetryBudgetDisabled(t *testing.T) {

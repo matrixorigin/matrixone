@@ -1284,6 +1284,9 @@ func waitToRetryLock(ctx context.Context, wait time.Duration, retryState *lockRe
 		}
 	}
 
+	if wait <= 0 {
+		return ctx.Err() == nil
+	}
 	timer := time.NewTimer(wait)
 	defer timer.Stop()
 
@@ -1306,6 +1309,11 @@ func getRetryWaitDuration(err error, retryState *lockRetryState) (time.Duration,
 	now := time.Now()
 	if isBoundedRetryLockError(err) && retryState.backendRetryDeadline.IsZero() {
 		retryState.backendRetryDeadline = now.Add(defaultMaxWaitTimeOnRetryBackendLock)
+		// The rejected request now has a local route. Try it once without
+		// waiting for backend recovery. The same deadline bounds all retries.
+		if err == lockservice.ErrLockTableReboundLocally {
+			return 0, true
+		}
 	}
 	if retryState.backendRetryDeadline.IsZero() {
 		return defaultWaitTimeOnRetryLock, true

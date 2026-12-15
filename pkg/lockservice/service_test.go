@@ -7680,6 +7680,64 @@ func TestColdBindFenceRetirementIsGenerationScoped(t *testing.T) {
 	})
 }
 
+func TestLocalRebindWhileRemoteReplyPending(t *testing.T) {
+	runLockServiceTests(t, []string{"owner", "peer"}, func(_ *lockTableAllocator, services []*service) {
+		owner, peer := services[0], services[1]
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+		rows := [][]byte{{1}}
+		opts := newTestRowExclusiveOptions()
+		for i, outcome := range []string{"rejected", "granted", "lost"} {
+			t.Run(outcome, func(t *testing.T) {
+				id, table := []byte(outcome), uint64(901+i)
+				opts.LockWaitDeadline = time.Now().Add(time.Second).UnixNano()
+				local, err := owner.getLockTableWithCreate(ctx, 0, table, rows, pb.Sharding_None)
+				require.NoError(t, err)
+				cached, err := peer.getLockTableWithCreate(ctx, 0, table, rows, pb.Sharding_None)
+				require.NoError(t, err)
+				remote := cached.(*remoteLockTable)
+				transport := remote.client
+				remote.client = &forwardTestClient{Client: transport, send: func(ctx context.Context, req *pb.Request) (*pb.Response, error) {
+					if req.Method != pb.Method_Lock {
+						return transport.Send(ctx, req)
+					}
+					// Publish the new route after the old owner decides but
+					// before the source can process that outcome.
+					var resp *pb.Response
+					var err error
+					if outcome == "rejected" {
+						err = moerr.NewRetryForCNRollingRestart()
+					} else {
+						resp, err = transport.Send(ctx, req)
+						require.NoError(t, err)
+						if outcome == "lost" {
+							releaseResponse(resp)
+							resp, err = nil, context.DeadlineExceeded
+						}
+					}
+					next := local.getBind()
+					next.ServiceID = peer.serviceID
+					next.Version++
+					peer.handleBindChanged(next)
+					return resp, err
+				}}
+				_, err = peer.Lock(ctx, table, rows, id, opts)
+				if outcome == "rejected" {
+					require.ErrorIs(t, err, ErrLockTableReboundLocally)
+				} else {
+					require.True(t, moerr.IsLockTableBindChangedForFencedTxn(err), err)
+					_, err = peer.Lock(ctx, table, rows, id, opts)
+					require.True(t, moerr.IsLockTableBindChangedForFencedTxn(err), err)
+				}
+				require.NoError(t, peer.Unlock(ctx, id, timestamp.Timestamp{}))
+				_, held, err := local.getLockHolder(ctx, rows[0])
+				require.NoError(t, err)
+				require.False(t, held)
+			})
+		}
+	})
+}
+
 func TestCachedBindAfterOwnerDrain(t *testing.T) {
 	for _, proxy := range []bool{false, true} {
 		t.Run(fmt.Sprintf("proxy=%t", proxy), func(t *testing.T) {
@@ -7740,6 +7798,9 @@ func TestCachedBindAfterOwnerDrain(t *testing.T) {
 					require.True(t, moerr.IsMoErrCode(err, moerr.ErrLockTableBindChanged) || moerr.IsMoErrCode(err, moerr.ErrRetryForCNRollingRestart), err)
 					require.False(t, moerr.IsLockTableBindChangedForFencedTxn(err))
 				}
+				// One attempt still had a sibling in flight. Only the last
+				// rejection can refresh the route and authorize a local retry.
+				require.NotEqual(t, first == ErrLockTableReboundLocally, second == ErrLockTableReboundLocally)
 				require.Equal(t, peer.serviceID, lock(peer, direct, string(id)).ServiceID)
 				// The owner explicitly rejected the direct attempt. Now remove its
 				// address so the coordinator cannot enqueue the forwarded lock.
@@ -7986,6 +8047,9 @@ func testSharedProxyAfterDrain(t *testing.T, firstID, secondID []byte, fenceLead
 		for _, r := range []outcome{first, second} {
 			err := r.err
 			require.True(t, moerr.IsMoErrCode(err, moerr.ErrLockTableBindChanged), err)
+			if !fenceLeader {
+				require.ErrorIs(t, err, ErrLockTableReboundLocally)
+			}
 			require.Equal(t, fenceLeader && r.id == leaderID, moerr.IsLockTableBindChangedForFencedTxn(err), "%v", err)
 		}
 		if bytes.Equal(firstID, secondID) {
