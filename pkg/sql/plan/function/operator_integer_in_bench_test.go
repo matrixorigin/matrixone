@@ -30,8 +30,11 @@ import (
 func BenchmarkIntegerMembership(b *testing.B) {
 	for _, shape := range []string{"dense", "sparse", "unsorted", "null_set", "null_probe", "sparse_null_probe", "all_null_probe", "sparse_all_null_probe", "constant", "miss"} {
 		sizes := []int{256}
-		if shape == "dense" {
+		switch shape {
+		case "dense":
 			sizes = []int{0, 1, 4, 16, 256, 4096}
+		case "unsorted", "sparse":
+			sizes = []int{4, 8, 16, 17, 256}
 		}
 		for _, n := range sizes {
 			for _, rows := range []int{1, 8192} {
