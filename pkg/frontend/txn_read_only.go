@@ -585,6 +585,8 @@ func exprMentionsSequenceMutation(expr tree.Expr) bool {
 		return exprMentionsSequenceMutation(e.Expr)
 	case *tree.VarExpr:
 		return exprMentionsSequenceMutation(e.Expr)
+	case *tree.ValueOf:
+		return exprMentionsSequenceMutation(e.Call)
 	case *tree.FuncExpr:
 		if sequenceFuncExprMutates(e) {
 			return true

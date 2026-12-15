@@ -610,21 +610,43 @@ HANDLER 'f';
     means it was a type, and a type after it means it was a name. The parser tests
     must show no new grammar conflicts. If that fails, such names must be quoted
     with backticks.
-- **Catalog.** `return_descriptor` (varchar(MaxStringSize)) stores the ordered type
-  list for every language, not only Python. `retType` (varchar(20)) cannot hold a
-  list. For N > 1 it holds the marker `TUPLE(N)`, and readers take the types, and
-  the value names when present, from `return_descriptor`. Revision rows do the same with `rettype`. The fingerprint and
-  signature metadata include the full list. There is no schema change, only a new
-  value convention, and the upgrade validator accepts it.
+- **Catalog.** `retType` (varchar(20)) cannot hold a list. For N > 1 it holds
+  the marker `TUPLE(N)`, and the routine body holds the values: their exact
+  types (oid, width, scale, charset) and names, in order (`returns` in the
+  Starlark and jq bodies; `return_types`, the Arrow descriptors, and
+  `return_names` in place of `return_type` in the Python body; for SQL, an
+  outermost body marker `{mo_sql_udf_returns_v1:<json>}` around the existing
+  policy markers). Revision rows do the same with `rettype` and the body, so
+  every revision, clone and restore carries the values, names included, with no
+  change, and the body of a single-value function is unchanged. There is no
+  schema change, only a new value convention.
+- **What the fingerprints cover.** The Starlark, jq and SQL definition
+  fingerprints hash the whole body, so they cover the value types and names. The
+  Python definition fingerprint and signature metadata hash the handler and
+  runtime digests, the argument descriptors and the return descriptors: every
+  value's type, but not `return_names`. The names live only in the revision
+  body. A cached plan still sees a rename: `CREATE OR REPLACE` publishes a new
+  revision, and plan-cache validation compares revisions, so the statement
+  rebinds and `f(x).name` resolves against the new names. Leaving the names out
+  keeps the fingerprint of every existing Python function unchanged.
 - **Language contract.**
 
   | Language | Returns N values as |
   |---|---|
   | Starlark | a tuple or list of length N |
-  | Python | a tuple of length N per row (vectorized mode: N arrays) |
+  | Python | a tuple (or list) of length N per row, `None` for all NULL (vectorized mode: a tuple of N arrays) |
   | jq | exactly one output, an array of length N |
-  | SQL | a body `select e1, ..., eN`, which binds to N expressions |
+  | SQL | a body `select e1, ..., eN` |
 
+  For SQL, value k is column k of the body as a derived table, so an
+  aggregate, DISTINCT, ORDER BY or LIMIT over all N values keeps its meaning;
+  a body that is one row of expressions (no FROM, WHERE, GROUP BY, HAVING,
+  DISTINCT, ORDER BY, LIMIT or WITH) binds `select ek`, which the planner
+  inlines like a single-value body. Value k is cast to its declared type. A
+  body of another shape is a bind error.
+  For Python, a call of value k sends the worker every value's descriptor
+  (`returns`) and k (`value_index`); the worker checks every value and returns
+  value k, so the Arrow result keeps one column.
   A wrong count or a wrong value type is a runtime error that names the routine.
   NULL in any position is SQL NULL. Each value goes through the per-type readers
   and writers scalar UDFs already use (for example, finite floats).

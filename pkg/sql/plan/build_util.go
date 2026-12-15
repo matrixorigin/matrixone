@@ -3159,9 +3159,11 @@ func substituteColRefsInExpr(expr *plan.Expr, projList []*plan.Expr, offset int3
 			Typ: expr.Typ,
 			Expr: &plan.Expr_F{
 				F: &plan.Function{
-					Func:      e.F.Func,
-					Args:      newArgs,
-					AggConfig: DeepCopyAggregateConfig(e.F.AggConfig),
+					Func:        e.F.Func,
+					Args:        newArgs,
+					AggConfig:   DeepCopyAggregateConfig(e.F.AggConfig),
+					ReturnTypes: DeepCopyTypeList(e.F.ReturnTypes),
+					ValueIndex:  e.F.ValueIndex,
 				},
 			},
 		}

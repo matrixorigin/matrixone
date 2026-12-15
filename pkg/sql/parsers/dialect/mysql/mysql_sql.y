@@ -928,7 +928,7 @@ func makeWindowSpec(refName *tree.CStr, partitionBy tree.Exprs, orderBy tree.Ord
 %type <funcArgs> func_args_list_opt func_args_list
 %type <funcArg> func_arg
 %type <funcArgDecl> func_arg_decl
-%type <funcReturn> func_return
+%type <funcReturn> func_return func_return_list func_return_value
 %type <funcReturnColumn> func_return_column
 %type <funcReturnColumns> func_return_column_list
 %type <boolVal> func_body_import internal_opt
@@ -9668,9 +9668,38 @@ func_return:
     {
         $$ = tree.NewReturnType($1)
     }
+|   '(' func_return_list ')'
+    {
+        if err := tree.ValidateReturnValues($2.Values); err != nil {
+            yylex.Error(err.Error())
+            goto ret1
+        }
+        $$ = $2
+    }
 |   TABLE '(' func_return_column_list ')'
     {
         $$ = tree.NewTableReturnType($3)
+    }
+
+func_return_list:
+    func_return_value
+    {
+        $$ = $1
+    }
+|   func_return_list ',' func_return_value
+    {
+        $1.Values = append($1.Values, $3.Values...)
+        $$ = $1
+    }
+
+func_return_value:
+    column_type
+    {
+        $$ = tree.NewReturnType($1)
+    }
+|   ident column_type
+    {
+        $$ = tree.NewMultiReturnType([]tree.ReturnValue{{Name: tree.Identifier($1.Compare()), Type: $2}})
     }
 
 func_return_column_list:
@@ -14292,6 +14321,22 @@ simple_expr:
 |   function_call_generic
     {
         $$ = $1
+    }
+|   function_call_generic '.' INTEGRAL
+    {
+        index, ok := signedIntegral(yylex, $3)
+        if !ok { goto ret1 }
+        $$ = tree.NewValueOfIndex($1, index)
+    }
+|   function_call_generic FLOAT
+    {
+        index, ok := valueIndexFromFloatToken(yylex, $<str>2)
+        if !ok { goto ret1 }
+        $$ = tree.NewValueOfIndex($1, index)
+    }
+|   function_call_generic '.' ident
+    {
+        $$ = tree.NewValueOfName($1, tree.Identifier($3.Compare()))
     }
 |   function_call_keyword
     {
