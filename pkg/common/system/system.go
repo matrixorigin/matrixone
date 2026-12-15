@@ -203,6 +203,27 @@ func MemoryAvailable() uint64 {
 	return mem.Free
 }
 
+// MemoryUsedForPressure excludes reclaimable Linux host cache when deciding
+// whether to shed work. Preserve cgroup accounting and other OS metrics.
+func MemoryUsedForPressure() uint64 {
+	if InContainer() || runtime.GOOS != "linux" {
+		return MemoryUsed()
+	}
+	mem, err := (&gosigar.ConcreteSigar{}).GetMem()
+	if err != nil {
+		logutil.Errorf("failed to get memory stats: %v", err)
+		return 0
+	}
+	return hostPressureUsage(mem)
+}
+
+func hostPressureUsage(mem gosigar.Mem) uint64 {
+	if mem.ActualFree < mem.Free || mem.ActualFree > mem.Total {
+		return mem.Used
+	}
+	return mem.Total - mem.ActualFree
+}
+
 func MemoryUsed() uint64 {
 	if InContainer() {
 		used, err := cgroup.GetMemUsage(pid)

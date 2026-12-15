@@ -3454,7 +3454,7 @@ var supportedStringBuiltIns = []FuncNew{
 
 	compressionBuiltin(COMPRESS, Compress),
 	compressionBuiltin(COMPRESS_V2, CompressV2),
-	compressionBuiltin(UNCOMPRESS_V2, UncompressV2),
+	compressionBuiltin(UNCOMPRESS_V2, Uncompress),
 
 	// uncompress
 	{
@@ -4166,41 +4166,18 @@ var supportedStringBuiltIns = []FuncNew{
 	// function `quote`
 	{
 		functionId: QUOTE,
-		class:      plan.Function_STRICT,
 		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
+		checkFn:    quoteTypeMatch,
 
+		// v4.2.9 persisted 356/0..2. Before supporting upgrades from this
+		// 4.2 release to main, reserve 356/3..5 there for main's Quote.
 		Overloads: []overload{
-			{
-				overloadId: 0,
-				args:       []types.T{types.T_varchar},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_varchar.ToType()
-				},
-				newOp: func() executeLogicOfOverload {
-					return Quote
-				},
-			},
-			{
-				overloadId: 1,
-				args:       []types.T{types.T_char},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_varchar.ToType()
-				},
-				newOp: func() executeLogicOfOverload {
-					return Quote
-				},
-			},
-			{
-				overloadId: 2,
-				args:       []types.T{types.T_text},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_varchar.ToType()
-				},
-				newOp: func() executeLogicOfOverload {
-					return Quote
-				},
-			},
+			quoteOverload(0, types.T_varchar, QuoteLegacy),
+			quoteOverload(1, types.T_char, QuoteLegacy),
+			quoteOverload(2, types.T_text, QuoteLegacy),
+			quoteOverload(3, types.T_varchar, Quote),
+			quoteOverload(4, types.T_char, Quote),
+			quoteOverload(5, types.T_text, Quote),
 		},
 	},
 
@@ -8825,7 +8802,9 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				realTimeRelated: true,
 				retType: func(parameters []types.Type) types.Type {
 					typ := types.T_timestamp.ToType()
-					typ.Scale = 6
+					if len(parameters) != 0 {
+						typ.Scale = 6 // Explicit precision is resolved at evaluation.
+					}
 					return typ
 				},
 				newOp: func() executeLogicOfOverload {
@@ -8856,7 +8835,9 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				realTimeRelated: true,
 				retType: func(parameters []types.Type) types.Type {
 					typ := types.T_timestamp.ToType()
-					typ.Scale = 6
+					if len(parameters) != 0 {
+						typ.Scale = 6 // Explicit precision is resolved at evaluation.
+					}
 					return typ
 				},
 				newOp: func() executeLogicOfOverload {
@@ -9045,7 +9026,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				overloadId: 1,
 				args:       []types.T{types.T_datetime, types.T_int64, types.T_int64},
 				retType: func(parameters []types.Type) types.Type {
-					return types.T_datetime.ToType()
+					return types.T_datetime.ToTypeWithScale(parameters[0].Scale)
 				},
 				newOp: func() executeLogicOfOverload {
 					return DatetimeAdd
@@ -9302,7 +9283,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				overloadId: 1,
 				args:       []types.T{types.T_datetime, types.T_int64, types.T_int64},
 				retType: func(parameters []types.Type) types.Type {
-					return types.T_datetime.ToType()
+					return types.T_datetime.ToTypeWithScale(parameters[0].Scale)
 				},
 				newOp: func() executeLogicOfOverload {
 					return DatetimeSub
@@ -14305,7 +14286,7 @@ var supportedOthersBuiltIns = []FuncNew{
 	{
 		functionId: NEXTVAL,
 		class:      plan.Function_STRICT,
-		layout:     UNKNOW_KIND_FUNCTION,
+		layout:     STANDARD_FUNCTION,
 		checkFn:    fixedTypeMatch,
 
 		Overloads: []overload{
@@ -14327,7 +14308,7 @@ var supportedOthersBuiltIns = []FuncNew{
 	{
 		functionId: SETVAL,
 		class:      plan.Function_STRICT,
-		layout:     UNKNOW_KIND_FUNCTION,
+		layout:     STANDARD_FUNCTION,
 		checkFn:    fixedTypeMatch,
 
 		Overloads: []overload{
@@ -14368,7 +14349,7 @@ var supportedOthersBuiltIns = []FuncNew{
 	{
 		functionId: CURRVAL,
 		class:      plan.Function_STRICT,
-		layout:     UNKNOW_KIND_FUNCTION,
+		layout:     STANDARD_FUNCTION,
 		checkFn:    fixedTypeMatch,
 
 		Overloads: []overload{
@@ -14390,7 +14371,7 @@ var supportedOthersBuiltIns = []FuncNew{
 	{
 		functionId: LASTVAL,
 		class:      plan.Function_STRICT,
-		layout:     UNKNOW_KIND_FUNCTION,
+		layout:     STANDARD_FUNCTION,
 		checkFn:    fixedTypeMatch,
 
 		Overloads: []overload{
@@ -15278,4 +15259,23 @@ func MoCtl(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *pr
 
 func FaultInject(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, _ *FunctionSelectList) (err error) {
 	return fj.FaultInject(ivecs, result, proc, length)
+}
+
+func quoteOverload(id int, arg types.T, fn executeLogicOfOverload) overload {
+	return overload{
+		overloadId: id,
+		args:       []types.T{arg},
+		retType:    func([]types.Type) types.Type { return types.T_varchar.ToType() },
+		newOp:      func() executeLogicOfOverload { return fn },
+	}
+}
+
+func quoteTypeMatch(overloads []overload, inputs []types.Type) checkResult {
+	// Match only current signatures, then restore the registry index.
+	const firstCurrent = 3
+	match := fixedTypeMatch(overloads[firstCurrent:], inputs)
+	if match.status == succeedMatched || match.status == succeedWithCast {
+		match.idx += firstCurrent
+	}
+	return match
 }
