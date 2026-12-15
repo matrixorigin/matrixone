@@ -53,12 +53,12 @@ func (c *Compile) validateCreateSpecialDomains(qry *plan.CreateTable, stmt *tree
 // in preceding columns have already produced their diagnostic.
 func (c *Compile) validateCreateSpecialColumns(columns []*plan.ColDef, invalidDefault string) error {
 	if invalidDefault == "" {
-		return c.validateEnumDomains(columns)
+		return c.validateEnumSetDomains(columns)
 	}
 	name := sqlcompat.ToLower(invalidDefault)
 	for i, column := range columns {
 		if sqlcompat.ToLower(column.Name) == name {
-			if err := c.validateEnumDomains(columns[:i]); err != nil {
+			if err := c.validateEnumSetDomains(columns[:i]); err != nil {
 				return err
 			}
 			break
@@ -67,7 +67,7 @@ func (c *Compile) validateCreateSpecialColumns(columns []*plan.ColDef, invalidDe
 	return moerr.NewErrInvalidDefault(c.proc.Ctx, invalidDefault)
 }
 
-func (c *Compile) validateAlterEnumDomains(qry *plan.AlterTable) error {
+func (c *Compile) validateAlterEnumSetDomains(qry *plan.AlterTable) error {
 	stmt, ok := c.stmt.(*tree.AlterTable)
 	if !ok || (c.proc.IncrStatementDisabled() && features.IsPartition(qry.TableDef.FeatureFlag)) {
 		return nil
@@ -81,19 +81,19 @@ func (c *Compile) validateAlterEnumDomains(qry *plan.AlterTable) error {
 	if table == nil {
 		table = qry.TableDef
 	}
-	return c.validateEnumDomains(table.Cols)
+	return c.validateEnumSetDomains(table.Cols)
 }
 
-// validateEnumDomains checks the final, ordered domains at execution time. The
+// validateEnumSetDomains checks the final, ordered domains at execution time. The
 // session's SQL mode may differ from the mode when a statement was prepared.
 // Released domains have their own identity and retain their existing ordinals.
-func (c *Compile) validateEnumDomains(columns []*plan.ColDef) error {
+func (c *Compile) validateEnumSetDomains(columns []*plan.ColDef) error {
 	var modeChecked, strict bool
 	for _, column := range columns {
-		if column.Hidden || column.Typ.Id != int32(types.T_enum) || column.Typ.EnumCollation == types.EnumCollationLegacy {
+		if column.Hidden {
 			continue
 		}
-		err := plan2.WalkEnumDuplicates(column.Typ, c.proc.GetQueryContextError, func(member string) (bool, error) {
+		err := plan2.WalkEnumSetDuplicates(column.Typ, c.proc.GetQueryContextError, func(member string) (bool, error) {
 			if !modeChecked {
 				modeErr, isStrict := StrictSqlMode(c.proc)
 				if modeErr != nil {
@@ -103,11 +103,15 @@ func (c *Compile) validateEnumDomains(columns []*plan.ColDef) error {
 				modeChecked = true
 			}
 			name := column.GetOriginCaseName()
+			typeName := "ENUM"
+			if column.Typ.Id == int32(types.T_uint64) {
+				typeName = "SET"
+			}
 			if strict {
-				return false, moerr.NewDuplicatedValueInType(c.proc.Ctx, name, member, "ENUM")
+				return false, moerr.NewDuplicatedValueInType(c.proc.Ctx, name, member, typeName)
 			}
 			c.addNote(moerr.ER_DUPLICATED_VALUE_IN_TYPE, func() string {
-				return moerr.FormatDuplicatedValueInType(name, member, "ENUM")
+				return moerr.FormatDuplicatedValueInType(name, member, typeName)
 			})
 			return false, nil
 		})

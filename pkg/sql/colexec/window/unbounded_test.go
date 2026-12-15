@@ -80,9 +80,10 @@ func (a *observedWindowAgg) Flush() ([]*vector.Vector, error) {
 }
 
 func TestWindowUnboundedWorkAndFailure(t *testing.T) {
-	for _, frame := range []string{"full", "rows", "range"} {
+	for _, frame := range []string{"full", "rows", "range", "single_peer"} {
+		full := frame == "full" || frame == "single_peer"
 		for _, failure := range []string{"none", "fill", "merge", "flush", "cancel", "cancel_merge"} {
-			if frame == "full" && (failure == "merge" || failure == "cancel_merge") {
+			if full && (failure == "merge" || failure == "cancel_merge") {
 				continue
 			}
 			t.Run(frame+"/"+failure, func(t *testing.T) {
@@ -102,7 +103,7 @@ func TestWindowUnboundedWorkAndFailure(t *testing.T) {
 				if frame != "full" {
 					spec.GetW().Frame.End = &plan.FrameBound{Type: plan.FrameBound_CURRENT_ROW}
 				}
-				if frame == "range" {
+				if frame == "range" || frame == "single_peer" {
 					spec.GetW().Frame.Type = plan.FrameClause_RANGE
 					spec.GetW().OrderBy = []*plan.OrderBySpec{{Expr: newColExpr(0)}}
 				}
@@ -121,14 +122,20 @@ func TestWindowUnboundedWorkAndFailure(t *testing.T) {
 					observed.cancelMerge = cancel
 				}
 				arg.ctr.batAggs = []aggexec.AggFuncExec{observed}
-				// All equal keys form one RANGE peer, including the no-boundary seam.
+				// processOrder records the first row of each peer group.
+				switch frame {
+				case "single_peer":
+					arg.ctr.os = []int64{0}
+				case "range":
+					arg.ctr.os = []int64{0, rows - 1}
+				}
 				err = arg.ctr.processFunc(0, arg, proc, arg.OpAnalyzer)
 				switch failure {
 				case "none":
 					require.NoError(t, err)
 					require.Equal(t, rows, observed.fills)
 					require.Equal(t, 1, observed.flushes)
-					if frame == "full" {
+					if full {
 						require.Equal(t, 1, observed.groups)
 						require.Zero(t, observed.merges)
 					} else {
@@ -139,6 +146,8 @@ func TestWindowUnboundedWorkAndFailure(t *testing.T) {
 						want := int64(rows)
 						if frame == "rows" {
 							want = int64(i + 1)
+						} else if frame == "range" && i < rows-1 {
+							want = rows - 1
 						}
 						require.Equal(t, want, v)
 					}
@@ -242,6 +251,9 @@ func TestWindowUnboundedAggregates(t *testing.T) {
 		{"avg", aggexec.AggIdOfAvg, []any{nil, float64(2), float64(3), float64(5) / 3, float64(5) / 3, float64(3)}},
 		{"min", aggexec.AggIdOfMin, []any{nil, int32(2), int32(2), int32(-1), int32(-1), int32(-1)}},
 		{"max", aggexec.AggIdOfMax, []any{nil, int32(2), int32(4), int32(4), int32(4), int32(7)}},
+		{"bit_and", aggexec.AggIdOfBitAnd, []any{^uint64(0), uint64(2), uint64(0), uint64(0), uint64(0), uint64(0)}},
+		{"bit_or", aggexec.AggIdOfBitOr, []any{uint64(0), uint64(2), uint64(6), ^uint64(0), ^uint64(0), ^uint64(0)}},
+		{"bit_xor", aggexec.AggIdOfBitXor, []any{uint64(0), uint64(2), uint64(6), ^uint64(6), ^uint64(6), ^uint64(1)}},
 	}
 	for _, tc := range cases {
 		for _, frame := range []string{"full", "rows", "range", "range_no_order"} {
@@ -300,6 +312,8 @@ func TestWindowUnboundedAggregates(t *testing.T) {
 						}
 						require.False(t, out.IsNull(uint64(i)))
 						switch want := want.(type) {
+						case uint64:
+							require.Equal(t, want, vector.MustFixedColWithTypeCheck[uint64](out)[i])
 						case int64:
 							require.Equal(t, want, vector.MustFixedColWithTypeCheck[int64](out)[i])
 						case int32:

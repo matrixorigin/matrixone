@@ -60,8 +60,19 @@ func NewStrHashMapWithAllocations(
 	allocation *hashtable.AllocationAccountSelection,
 	iteratorAllocation *IteratorAllocation,
 ) (*StrHashMap, error) {
+	return NewStrHashMapWithCapacity(hasNull, memPool, allocation, iteratorAllocation, 0)
+}
+
+// NewStrHashMapWithCapacity bounds the initial allocation by the input row estimate.
+func NewStrHashMapWithCapacity(
+	hasNull bool,
+	memPool *mpool.MPool,
+	allocation *hashtable.AllocationAccountSelection,
+	iteratorAllocation *IteratorAllocation,
+	rows int,
+) (*StrHashMap, error) {
 	mp := &hashtable.StringHashMap{}
-	if err := mp.InitWithAllocation(memPool, allocation); err != nil {
+	if err := mp.InitWithCapacity(memPool, allocation, rows); err != nil {
 		return nil, err
 	}
 	return &StrHashMap{

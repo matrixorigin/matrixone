@@ -16,6 +16,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"sync"
@@ -27,6 +28,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 
+	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/cnservice"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/morpc"
@@ -53,11 +55,13 @@ var (
 
 // Cluster describes behavior of test framework.
 type Cluster interface {
-	// Start starts svcs sequentially, after start, system init is completed.
+	// Start starts services sequentially. After startup rolls back or Close
+	// returns, use NewCluster to create a fresh fixture.
 	Start() error
 	// Close stops svcs sequentially
 	Close() error
-	// Options returns the adjusted options
+	// Options returns the adjusted options for reuse. The data root is the
+	// configured parent, not this cluster's UUID-scoped directory.
 	Options() Options
 	// Clock get cluster clock
 	Clock() clock.Clock
@@ -242,12 +246,13 @@ type ClusterWaitState interface {
 
 // testCluster simulates a cluster with tn and log service.
 type testCluster struct {
-	t       *testing.T
-	testID  string
-	opt     Options
-	logger  *zap.Logger
-	stopper *stopper.Stopper
-	clock   clock.Clock
+	t                     *testing.T
+	testID                string
+	configuredRootDataDir string
+	opt                   Options
+	logger                *zap.Logger
+	stopper               *stopper.Stopper
+	clock                 clock.Clock
 
 	tn struct {
 		sync.Mutex
@@ -283,7 +288,7 @@ type testCluster struct {
 
 	mu struct {
 		sync.Mutex
-		running   bool
+		status    ServiceStatus
 		admission *clusteradmission.Lease
 	}
 }
@@ -296,20 +301,41 @@ func NewCluster(ctx context.Context, t *testing.T, opt Options) (Cluster, error)
 	})
 	opt.validate()
 
-	uid, _ := uuid.NewV7()
+	uid, err := uuid.NewV7()
+	if err != nil {
+		return nil, err
+	}
 	c := &testCluster{
-		t:       t,
-		testID:  uid.String(),
-		opt:     opt,
-		stopper: stopper.NewStopper("test-cluster"),
+		t:                     t,
+		testID:                uid.String(),
+		configuredRootDataDir: opt.rootDataDir,
+		opt:                   opt,
+		stopper:               stopper.NewStopper("test-cluster"),
 	}
 	c.logger = logutil.Adjust(opt.logger).With(zap.String("testcase", t.Name())).With(zap.String("test-id", c.testID))
-	c.opt.rootDataDir = filepath.Join(c.opt.rootDataDir, c.testID, t.Name())
+	// UUID isolates each cluster; test names may contain path components.
+	c.opt.rootDataDir = filepath.Join(c.opt.rootDataDir, c.testID)
+	clusterBuildSucceeded := false
+	if !c.opt.keepData {
+		rootDataDir := c.opt.rootDataDir
+		// NewCluster may panic before returning c, leaving the caller unable to
+		// call Close. The later resource cleanups run first, then this removes
+		// any data created during partial construction.
+		t.Cleanup(func() {
+			if clusterBuildSucceeded {
+				return
+			}
+			if err := os.RemoveAll(rootDataDir); err != nil {
+				t.Errorf("failed to remove partial test cluster data dir %q: %v", rootDataDir, err)
+			}
+		})
+	}
 	if c.clock == nil {
 		c.clock = clock.NewUnixNanoHLCClockWithStopper(c.stopper, 0)
 	}
 
-	// TODO: CN and LOG use process level runtime
+	// Runtimes are registered per UUID before runtime-dependent validation or
+	// service construction consumes them.
 
 	// build addresses for all services
 	c.network.addresses = c.buildServiceAddresses()
@@ -323,14 +349,18 @@ func NewCluster(ctx context.Context, t *testing.T, opt Options) (Cluster, error)
 
 	// build cn service configurations
 	c.buildCNConfigs(c.opt.initial.cnServiceNum)
+	clusterBuildSucceeded = true
 	return c, nil
 }
 
-func (c *testCluster) Start() error {
+func (c *testCluster) Start() (err error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	if c.mu.running {
+	switch c.mu.status {
+	case ServiceClosed:
+		return moerr.NewInvalidStateNoCtx("test cluster is closed")
+	case ServiceStarted:
 		return nil
 	}
 	if err := c.acquireAdmissionLocked(); err != nil {
@@ -340,7 +370,14 @@ func (c *testCluster) Start() error {
 	ctx, cancel := context.WithTimeoutCause(context.Background(), defaultTestTimeout, moerr.CauseTestClusterStart)
 	defer cancel()
 
-	c.mu.running = true
+	// Once construction starts the fixture owns non-restartable resources.
+	// Roll back even when a test helper exits via FailNow.
+	defer func() {
+		if c.mu.status != ServiceStarted {
+			err = errors.Join(err, c.closeLocked())
+		}
+	}()
+
 	// start log services first
 	if err := c.startLogServices(ctx); err != nil {
 		return moerr.AttachCause(ctx, err)
@@ -352,10 +389,13 @@ func (c *testCluster) Start() error {
 	}
 
 	// start cn services
-	if err := c.startCNServices(ctx); err != nil {
-		return moerr.AttachCause(ctx, err)
+	c.initCNServices(c.fileservices, 0)
+	for _, cs := range c.cn.svcs {
+		if err := cs.Start(); err != nil {
+			return moerr.AttachCause(ctx, err)
+		}
 	}
-
+	c.mu.status = ServiceStarted
 	return nil
 }
 
@@ -374,7 +414,9 @@ func (c *testCluster) acquireAdmissionLocked() error {
 }
 
 func (c *testCluster) Options() Options {
-	return c.opt
+	opt := c.opt
+	opt.rootDataDir = c.configuredRootDataDir
+	return opt
 }
 
 func (c *testCluster) Clock() clock.Clock {
@@ -388,37 +430,24 @@ func (c *testCluster) Close() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	if !c.mu.running {
-		return c.releaseAdmissionLocked()
-	}
+	return c.closeLocked()
+}
 
-	// close all cn services first
-	if err := c.closeCNServices(); err != nil {
-		return err
-	}
-
-	// close all tn services
-	if err := c.closeTNServices(); err != nil {
-		return err
-	}
-
-	// close all log services
-	if err := c.closeLogServices(); err != nil {
-		return err
-	}
-
-	c.mu.running = false
-	if err := c.releaseAdmissionLocked(); err != nil {
-		return err
-	}
-	c.stopper.Stop()
-
-	if !c.opt.keepData {
-		if err := os.RemoveAll(c.opt.rootDataDir); err != nil {
-			return err
+func (c *testCluster) closeLocked() error {
+	var err error
+	if c.mu.status != ServiceClosed {
+		// Preserve drain errors while closing every service and the clock.
+		err = errors.Join(c.closeCNServices(), c.closeTNServices(), c.closeLogServices())
+		if c.fileservices != nil {
+			c.fileservices.close(context.Background())
 		}
+		c.stopper.Stop()
+		c.mu.status = ServiceClosed
 	}
-	return nil
+	if !c.opt.keepData {
+		err = errors.Join(err, os.RemoveAll(c.opt.rootDataDir))
+	}
+	return errors.Join(err, c.releaseAdmissionLocked())
 }
 
 func (c *testCluster) releaseAdmissionLocked() error {
@@ -1264,16 +1293,17 @@ func (c *testCluster) StartCNServiceIndexed(index int) error {
 }
 
 func (c *testCluster) StartCNServices(n int) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.mu.status != ServiceStarted {
+		return moerr.NewInvalidStateNoCtx("test cluster is not running")
+	}
+
 	offset := len(c.cn.svcs)
 	c.buildCNConfigs(n)
 	c.initCNServices(c.fileservices, offset)
 
-	for _, cs := range c.cn.svcs[offset:] {
-		if err := cs.Start(); err != nil {
-			return err
-		}
-	}
-	return nil
+	return startCNBatch(c.cn.svcs[offset:])
 }
 
 func (c *testCluster) NewNetworkPartition(
@@ -1346,6 +1376,7 @@ func (c *testCluster) buildLogConfigs() ([]logservice.Config, []logOptions) {
 	opts := make([]logOptions, 0, batch)
 	for i := 0; i < batch; i++ {
 		cfg := buildLogConfig(i, c.opt, c.network.addresses)
+		c.newRuntime(metadata.ServiceType_LOG, cfg.UUID)
 		cfgs = append(cfgs, cfg)
 
 		localAddr := cfg.LogServiceServiceAddr()
@@ -1361,10 +1392,18 @@ func (c *testCluster) buildCNConfigs(n int) {
 	c.network.addresses.buildCNAddress(c.t, batch, c.opt.hostAddr)
 	for i := 0; i < batch; i++ {
 		cfg := buildCNConfig(i+offset, c.opt, c.network.addresses)
+		serviceID := cfg.UUID
+		c.newRuntime(metadata.ServiceType_CN, serviceID)
+		if err := cfg.Validate(); err != nil {
+			panic("fatal when building cnservice.Config: " + err.Error())
+		}
 		c.cn.cfgs = append(c.cn.cfgs, cfg)
-		var opt cnOptions
+
+		opt := cnOptions{
+			cnservice.WithTxnTraceData(filepath.Join(c.opt.rootDataDir, cfg.UUID, cfg.Txn.Trace.Dir)),
+		}
 		if c.opt.cn.optionFunc != nil {
-			opt = c.opt.cn.optionFunc(i + offset)
+			opt = append(opt, c.opt.cn.optionFunc(i+offset)...)
 		}
 		opt = append(opt, cnservice.WithLogger(c.logger))
 		c.cn.opts = append(c.cn.opts, opt)
@@ -1378,12 +1417,12 @@ func (c *testCluster) buildCNConfigs(n int) {
 // initTNServices builds all tn services.
 //
 // Before initializing tn service, log service must be started already.
-func (c *testCluster) initTNServices(fileservices *fileServices) []TNService {
+func (c *testCluster) initTNServices(fileservices *fileServices) {
 	batch := c.opt.initial.tnServiceNum
 
 	c.logger.Info("initialize tn services", zap.Int("batch", batch))
 
-	svcs := make([]TNService, 0, batch)
+	c.tn.svcs = make([]TNService, 0, batch)
 	for i := 0; i < batch; i++ {
 		cfg := c.tn.cfgs[i]
 		opt := c.tn.opts[i]
@@ -1391,13 +1430,14 @@ func (c *testCluster) initTNServices(fileservices *fileServices) []TNService {
 			"",
 			fileservices.getTNLocalFileService(i),
 			fileservices.getS3FileService(),
+			fileservices.getTNTmpFileService(i),
 		)
 		if err != nil {
 			panic(err)
 		}
 		ds, err := newTNService(
 			cfg,
-			c.newRuntime(cfg.UUID),
+			c.newRuntime(metadata.ServiceType_TN, cfg.UUID),
 			fs,
 			opt)
 		require.NoError(c.t, err)
@@ -1408,19 +1448,17 @@ func (c *testCluster) initTNServices(fileservices *fileServices) []TNService {
 			zap.Any("config", cfg),
 		)
 
-		svcs = append(svcs, ds)
+		c.tn.svcs = append(c.tn.svcs, ds)
 	}
-
-	return svcs
 }
 
 // initLogServices builds all log services.
-func (c *testCluster) initLogServices() []LogService {
+func (c *testCluster) initLogServices() {
 	batch := c.opt.initial.logServiceNum
 
 	c.logger.Info("initialize log services", zap.Int("batch", batch))
 
-	svcs := make([]LogService, 0, batch)
+	c.log.svcs = make([]LogService, 0, batch)
 	for i := 0; i < batch; i++ {
 		cfg := c.log.cfgs[i]
 		opt := c.log.opts[i]
@@ -1433,9 +1471,8 @@ func (c *testCluster) initLogServices() []LogService {
 			zap.Any("config", cfg),
 		)
 
-		svcs = append(svcs, ls)
+		c.log.svcs = append(c.log.svcs, ls)
 	}
-	return svcs
 }
 
 func (c *testCluster) initCNServices(
@@ -1457,6 +1494,7 @@ func (c *testCluster) initCNServices(
 			panic(err)
 		}
 		ctx, cancel := context.WithCancel(context.Background())
+		c.t.Cleanup(cancel)
 		cs, err := newCNService(cfg, ctx, fs, opt)
 		if err != nil {
 			panic(err)
@@ -1476,7 +1514,7 @@ func (c *testCluster) initCNServices(
 // startTNServices initializes and starts all tn services.
 func (c *testCluster) startTNServices(ctx context.Context) error {
 	// initialize all tn services
-	c.tn.svcs = c.initTNServices(c.fileservices)
+	c.initTNServices(c.fileservices)
 
 	// start tn services
 	for _, ds := range c.tn.svcs {
@@ -1492,7 +1530,7 @@ func (c *testCluster) startTNServices(ctx context.Context) error {
 // startLogServices initializes and starts all log services.
 func (c *testCluster) startLogServices(ctx context.Context) error {
 	// initialize all log service
-	c.log.svcs = c.initLogServices()
+	c.initLogServices()
 
 	// start log services
 	for _, ls := range c.log.svcs {
@@ -1515,15 +1553,16 @@ func (c *testCluster) startLogServices(ctx context.Context) error {
 	return nil
 }
 
-func (c *testCluster) startCNServices(ctx context.Context) error {
-	c.initCNServices(c.fileservices, 0)
-
-	for _, cs := range c.cn.svcs {
+// Only roll back the newly constructed batch. Older CNs may still be serving.
+func startCNBatch(services []CNService) error {
+	for _, cs := range services {
 		if err := cs.Start(); err != nil {
+			for _, sibling := range services {
+				err = errors.Join(err, sibling.Close())
+			}
 			return err
 		}
 	}
-
 	return nil
 }
 
@@ -1531,44 +1570,50 @@ func (c *testCluster) startCNServices(ctx context.Context) error {
 func (c *testCluster) closeTNServices() error {
 	c.logger.Info("start to close tn services")
 
+	var closeErr error
 	for i, ds := range c.tn.svcs {
 		c.logger.Info("close tn service", zap.Int("index", i))
 		if err := ds.Close(); err != nil {
-			return err
+			closeErr = errors.Join(closeErr, err)
+			continue
 		}
 		c.logger.Info("dn service closed", zap.Int("index", i))
 	}
 
-	return nil
+	return closeErr
 }
 
 // closeLogServices closes all log services.
 func (c *testCluster) closeLogServices() error {
 	defer logutil.LogClose(c.logger, "tests-framework/logservices")()
 
+	var closeErr error
 	for i, ls := range c.log.svcs {
 		c.logger.Info("close log service", zap.Int("index", i))
 		if err := ls.Close(); err != nil {
-			return err
+			closeErr = errors.Join(closeErr, err)
+			continue
 		}
 		c.logger.Info("log service closed", zap.Int("index", i))
 	}
 
-	return nil
+	return closeErr
 }
 
 func (c *testCluster) closeCNServices() error {
 	defer logutil.LogClose(c.logger, "tests-framework/cnservices")()
 
+	var closeErr error
 	for i, cs := range c.cn.svcs {
 		c.logger.Info("close cn service", zap.Int("index", i))
 		if err := cs.Close(); err != nil {
-			return err
+			closeErr = errors.Join(closeErr, err)
+			continue
 		}
 		c.logger.Info("cn service closed", zap.Int("index", i))
 	}
 
-	return nil
+	return closeErr
 }
 
 // getClusterState fetches cluster state from arbitrary hakeeper.
@@ -1647,8 +1692,19 @@ func (c *testCluster) rangeHAKeeperService(
 	}
 }
 
-func (c *testCluster) newRuntime(sid string) runtime.Runtime {
-	return runtime.NewRuntime(metadata.ServiceType_CN, sid, c.logger, runtime.WithClock(c.clock))
+func (c *testCluster) newRuntime(serviceType metadata.ServiceType, sid string) runtime.Runtime {
+	rt := runtime.NewRuntime(
+		serviceType,
+		sid,
+		c.logger.With(zap.String("service", sid)),
+		runtime.WithClock(c.clock),
+	)
+	runtime.SetupServiceBasedRuntime(sid, rt)
+	c.t.Cleanup(func() {
+		runtime.RemoveServiceBasedRuntime(sid, rt)
+	})
+	catalog.SetupDefines(sid)
+	return rt
 }
 
 // FilterFunc returns true if traffic was allowed.

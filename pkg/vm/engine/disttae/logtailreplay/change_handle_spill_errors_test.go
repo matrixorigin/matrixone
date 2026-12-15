@@ -171,23 +171,25 @@ func TestPersistedReplayExactPrimaryKeyFilter(t *testing.T) {
 
 func TestRangeNetEffectSelectionAcrossDeleteAndInsert(t *testing.T) {
 	for _, tc := range []struct {
-		name                 string
-		firstDelete          bool
-		lastDelete           bool
-		skipDeletes, initial bool
-		wantFirst, wantLast  bool
+		name                           string
+		firstDelete, lastDelete        bool
+		skipDeletes, initial, recovery bool
+		wantFirst, wantLast            bool
 	}{
-		{"delete then delete", true, true, false, false, false, true},
-		{"delete then insert", true, false, false, false, true, true},
-		{"skip old delete", true, false, true, false, false, true},
-		{"insert then delete", false, true, false, false, false, false},
-		{"bootstrap omits deleted key", false, true, false, true, false, false},
-		{"insert then insert", false, false, false, false, false, true},
+		{name: "delete then delete", firstDelete: true, lastDelete: true,
+			wantLast: true},
+		{name: "delete then insert", firstDelete: true, wantFirst: true, wantLast: true},
+		{name: "skip old delete", firstDelete: true, skipDeletes: true, wantLast: true},
+		{name: "insert then delete", lastDelete: true},
+		{name: "bootstrap omits deleted key", lastDelete: true, initial: true},
+		{name: "insert then delete replay preserves tombstone", lastDelete: true, recovery: true, wantLast: true},
+		{name: "bootstrap replay preserves tombstone", lastDelete: true, initial: true, recovery: true, wantLast: true},
+		{name: "insert then insert", wantLast: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			first := &rangeNetEffectRow{isDelete: tc.firstDelete}
 			last := &rangeNetEffectRow{isDelete: tc.lastDelete}
-			keepFirst, keepLast := selectRangeNetEffectRows(first, last, tc.skipDeletes, tc.initial)
+			keepFirst, keepLast := selectRangeNetEffectRows(first, last, tc.skipDeletes, tc.initial, tc.recovery)
 			require.Equal(t, tc.wantFirst, keepFirst)
 			require.Equal(t, tc.wantLast, keepLast)
 		})
@@ -252,7 +254,7 @@ func TestSmallChangeRangePropagatesSourceErrorAndCancellation(t *testing.T) {
 				stop()
 			}
 			gotData, gotTombstone, err := prepareRangeNetEffect(
-				ctx, data, tombstone, 0, false, false, config, mp, 1, 0,
+				ctx, data, tombstone, 0, false, false, false, config, mp, 1, 0,
 			)
 			require.Nil(t, gotData)
 			require.Nil(t, gotTombstone)
@@ -273,7 +275,7 @@ func TestChangeRangeSpillGuardsAndDefaultReaderLimit(t *testing.T) {
 	defer mpool.DeleteMPool(mp)
 	_, err := newLegacyColumnSpill(context.Background(), engine.ChangeRangeSpillConfig{})
 	require.ErrorContains(t, err, "spill is unavailable")
-	first, last := selectRangeNetEffectRows(nil, &rangeNetEffectRow{}, false, false)
+	first, last := selectRangeNetEffectRows(nil, &rangeNetEffectRow{}, false, false, false)
 	require.False(t, first)
 	require.False(t, last)
 	require.NoError(t, (&rangeNetEffectOutput{}).append(

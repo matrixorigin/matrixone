@@ -39,6 +39,21 @@ func TestCheckMethodVersionWithUnavailableRuntime(t *testing.T) {
 	assert.ErrorContains(t, err, "service runtime is unavailable")
 }
 
+func TestRemoveServiceBasedRuntime(t *testing.T) {
+	service := t.Name()
+	current := NewRuntime(metadata.ServiceType_CN, service, nil)
+	SetupServiceBasedRuntime(service, current)
+	t.Cleanup(func() { RemoveServiceBasedRuntime(service, current) })
+
+	replacement := NewRuntime(metadata.ServiceType_CN, service, nil)
+	SetupServiceBasedRuntime(service, replacement)
+
+	assert.False(t, RemoveServiceBasedRuntime(service, current))
+	assert.Same(t, replacement, ServiceRuntime(service))
+	assert.True(t, RemoveServiceBasedRuntime(service, replacement))
+	assert.Nil(t, ServiceRuntime(service))
+}
+
 func TestRuntime(t *testing.T) {
 	rt := NewRuntime(metadata.ServiceType_CN, "cn0", nil)
 	assert.Equal(t, metadata.ServiceType_CN, rt.ServiceType())

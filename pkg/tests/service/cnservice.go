@@ -87,13 +87,13 @@ func (c *cnService) Close() error {
 	c.Lock()
 	defer c.Unlock()
 
-	if c.status == ServiceStarted {
+	// Construction already owns the engine and its GC pool, even before Start.
+	if c.status == ServiceInitialized || c.status == ServiceStarted {
 		err := c.svc.Close()
 		c.cancel()
-		if err != nil {
-			return err
-		}
+		// CN shutdown is terminal even when draining the GC pool timed out.
 		c.status = ServiceClosed
+		return err
 	}
 
 	return nil
@@ -188,11 +188,9 @@ func buildCNConfig(index int, opt Options, address *serviceAddresses) *cnservice
 	cfg.QueryServiceConfig.Address.ListenAddress = address.getCNQueryListenAddress(index)
 	cfg.QueryServiceConfig.Address.ServiceAddress = cfg.QueryServiceConfig.Address.ListenAddress
 
-	// We need the filled version of configuration.
-	// It's necessary when building cnservice.Option.
-	if err := cfg.Validate(); err != nil {
-		panic(fmt.Sprintf("fatal when building cnservice.Config: %s", err))
-	}
+	// Fill defaults before validation. Validate writes runtime-scoped
+	// variables, so buildCNConfigs validates after registering the CN runtime.
+	cfg.SetDefaultValue()
 
 	return cfg
 }

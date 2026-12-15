@@ -1938,9 +1938,7 @@ func TestFencedRemoteGrantIsReleasedWithOrWithoutReply(t *testing.T) {
 }
 
 func testFencedRemoteGrantRelease(t *testing.T, lost, exact bool) {
-	previous := remoteLockAdmissionWindow
-	remoteLockAdmissionWindow = 500 * time.Millisecond
-	defer func() { remoteLockAdmissionWindow = previous }()
+	setRemoteAdmissionWindow(t, 500*time.Millisecond)
 
 	runLockServiceTests(t, []string{"origin", "owner"}, func(_ *lockTableAllocator, ss []*service) {
 		origin, owner := ss[0], ss[1]

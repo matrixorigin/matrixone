@@ -823,19 +823,8 @@ func (preInsertUnique *PreInsertUnique) claimDirectInserts(proc *process.Process
 		if err := odkueval.EvaluateDirectNotNullChecksAt(a.insertChecks, a.proposed, c.InputColumns, end, proc); err != nil {
 			break // A duplicate may still take the update branch.
 		}
-		// DetectDup reserves for a new group before probing. At the growth
-		// boundary a repeat must still succeed with no spare query memory.
 		full := uint64(key.rows.Length()) >= capacity
-		if full {
-			groups, _, err := key.iterator.Find(end, 1, a.keys.Vecs)
-			if err != nil {
-				return 0, err
-			}
-			if groups[0] != 0 {
-				break
-			}
-		}
-		fresh, err := key.iterator.DetectDup(a.keys.Vecs, end)
+		fresh, err := key.insertIfNew(a.keys.Vecs, end, full)
 		if err != nil {
 			return 0, err
 		}
