@@ -21,6 +21,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/common/pubsub"
 	"github.com/matrixorigin/matrixone/pkg/embed"
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
 	"github.com/matrixorigin/matrixone/pkg/util/fault"
@@ -116,6 +117,9 @@ func TestIssue34636AccountRestorePublications(t *testing.T) {
 			exec(t, pub, "create publication p database d account "+subName)
 			exec(t, sub, "create database sd from "+pubName+" publication p")
 			value(t, sub, "sd.t", 1)
+			exec(t, pub, "create publication q database d query (select id + 100 as id from t) account "+subName)
+			exec(t, sub, "create database sq from "+pubName+" publication q")
+			value(t, sub, "sq.q", 101)
 
 			restore, restorer := "", sys
 			switch variant {
@@ -142,6 +146,7 @@ func TestIssue34636AccountRestorePublications(t *testing.T) {
 				restore = "restore account " + pubName + "{snapshot='cs_34636'}"
 			}
 			exec(t, pub, "update d.t set id = 9")
+			value(t, sub, "sq.q", 109)
 			if variant == "snapshot" {
 				currentID := publication(t, pub, pubName, "*", subName)
 				for _, barrier := range []string{"restore-before-view-metadata-lifecycle", "drop_database_after_table"} {
@@ -155,11 +160,17 @@ func TestIssue34636AccountRestorePublications(t *testing.T) {
 				}
 			}
 			exec(t, pub, "drop publication p")
+			exec(t, pub, "drop publication q")
+			status(t, sub, "sq", int(pubsub.SubStatusDeleted))
+			var id int
+			require.Error(t, sub.QueryRowContext(ctx, "select id from sq.q").Scan(&id))
 			exec(t, restorer, restore)
 			value(t, pub, "d.t", 1)
 			publication(t, pub, pubName, "*", subName)
 			status(t, sub, "sd", 0)
 			value(t, sub, "sd.t", 1)
+			status(t, sub, "sq", int(pubsub.SubStatusNormal))
+			value(t, sub, "sq.q", 101)
 		})
 	}
 
