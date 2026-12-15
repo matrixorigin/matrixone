@@ -168,10 +168,13 @@ func TestMultiAssignmentSetUsesPreviousValues(t *testing.T) {
 		check("@a = 6 and @b = 17 and @@lock_wait_timeout = 21")
 	}
 
+	set("set @a = 19, @b = @a + 1")
+	check("@a = 19 and @b = 7")
+	set("set @a = 6")
 	set("prepare s from 'set @a = ?, @b = @a + 1'")
 	set("set @input = 19")
 	set("execute s using @input")
-	check("@a = 19 and @b = 7")
+	check("@a = 19 and @b = 20")
 
 	prepare, err := scalarSQLRequest(t, ses, wire, COM_STMT_PREPARE, []byte("set @a = ?, @b = @a + 1"))
 	require.NoError(t, err)
@@ -183,7 +186,7 @@ func TestMultiAssignmentSetUsesPreviousValues(t *testing.T) {
 	payload = binary.LittleEndian.AppendUint32(payload, 25)
 	_, err = scalarSQLRequest(t, ses, wire, COM_STMT_EXECUTE, payload)
 	require.NoError(t, err)
-	check("@a = 25 and @b = 20")
+	check("@a = 25 and @b = 26")
 }
 
 func TestPreparedDoKeepsBothProtocolBindings(t *testing.T) {

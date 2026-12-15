@@ -954,11 +954,7 @@ func doSetVar(
 		charset, collation string
 		useDefault         bool
 	}
-	values := make([]setValue, len(assignments))
-	// Evaluate and validate all RHS expressions before applying any assignment.
-	// A user or system variable reference therefore sees the pre-SET value.
-	for i, assign := range assignments {
-		pending := &values[i]
+	evaluate := func(assign *tree.VarAssignmentExpr, pending *setValue) error {
 		_, useDefault := assign.Value.(*tree.DefaultVal)
 		pending.useDefault = useDefault
 		if assign.SetNames {
@@ -967,7 +963,7 @@ func doSetVar(
 				return err
 			}
 			pending.charset, pending.collation, pending.useDefault = charset, collation, useDefault
-			continue
+			return nil
 		}
 
 		var err error
@@ -992,12 +988,9 @@ func doSetVar(
 				return err
 			}
 		}
+		return nil
 	}
-
-	// System setters can still fail during an implicit commit or persistence.
-	// Publish user variables only after those operations succeed.
-	for i, assign := range assignments {
-		pending := values[i]
+	apply := func(assign *tree.VarAssignmentExpr, pending setValue) error {
 		if assign.SetNames {
 			ses.applySetNames(pending.charset, pending.collation)
 		} else if assign.System {
@@ -1005,18 +998,41 @@ func doSetVar(
 				return err
 			}
 		} else {
-			continue
+			return ses.setUserDefinedVarWithType(assign.Name, pending.value, sql, pending.userType)
 		}
 		if pending.useDefault && !assign.Global {
 			ses.hasSessionDefault.Store(true)
 		}
+		return nil
+	}
+	// Both prepared protocols expose earlier assignments to later expressions.
+	if preparedExpression {
+		for _, assign := range assignments {
+			var pending setValue
+			if err := evaluate(assign, &pending); err != nil {
+				return err
+			}
+			if err := apply(assign, pending); err != nil {
+				return err
+			}
+		}
+		return nil
 	}
 
+	// Direct SET reads the pre-statement values. Apply fallible system
+	// setters before publishing any staged user variables.
+	values := make([]setValue, len(assignments))
 	for i, assign := range assignments {
-		if !assign.SetNames && !assign.System {
-			pending := values[i]
-			if err := ses.setUserDefinedVarWithType(assign.Name, pending.value, sql, pending.userType); err != nil {
-				return err
+		if err := evaluate(assign, &values[i]); err != nil {
+			return err
+		}
+	}
+	for _, system := range []bool{true, false} {
+		for i, assign := range assignments {
+			if (assign.SetNames || assign.System) == system {
+				if err := apply(assign, values[i]); err != nil {
+					return err
+				}
 			}
 		}
 	}
