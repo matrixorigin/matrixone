@@ -244,10 +244,17 @@ func fillStringKeys(dst []uint64, os []int64, vec *vector.Vector, kind keyKind, 
 	any := false
 	for i, row := range os {
 		v := data[row].GetByteSlice(area)
-		if kind == generalCIStringKeys {
-			v, _ = collation.UTF8MB4GeneralCI.KeyPrefix(buf[:0], v, off+8)
-		}
 		var b [8]byte
+		if ok, more := false, false; kind == generalCIStringKeys {
+			if ok, more = collation.GeneralCIKeyBytesASCII(&b, v, off); ok {
+				any = any || more
+			} else {
+				v, _ = collation.UTF8MB4GeneralCI.KeyPrefix(buf[:0], v, off+8)
+			}
+			if ok {
+				v = nil
+			}
+		}
 		if len(v) > off {
 			copy(b[:], v[off:])
 			any = true
