@@ -58,6 +58,12 @@ const (
 	hashJoinAllocationSiteResultGrouping
 )
 
+// Only batched pair predicates need to retain more than one iterator block.
+type pairLookups struct {
+	values [colexec.DefaultBatchSize]uint64
+	valid  [colexec.DefaultBatchSize]int64
+}
+
 type container struct {
 	outputTarget, outputRowWidth, outputBytes int64
 	state                                     int
@@ -79,10 +85,11 @@ type container struct {
 	lastIdx int
 	// process idx for zvs and vs, which returned by hashmap.Iterator.Find()
 	// guarantee: vs[ctr.vsIdx] is the result of inbat[ctr.lastIdx]
-	vsIdx int
-	zvs   []int64
-	vs    []uint64
-	sels  []int32
+	lookups *pairLookups
+	vsIdx   int
+	zvs     []int64
+	vs      []uint64
+	sels    []int32
 	// gatherRows is allocated lazily and reused for bounded build-side gathers.
 	gatherRows []int32
 
@@ -104,9 +111,11 @@ type container struct {
 
 	nonEqCondExec colexec.ExpressionExecutor
 
-	joinBats []*batch.Batch
-	cfs1     []func(*vector.Vector, *vector.Vector, int64, int) error
-	cfs2     []func(*vector.Vector, *vector.Vector, int64, int) error
+	batchPairs bool
+	pairCols   [2][]int32
+	joinBats   []*batch.Batch
+	cfs1       []func(*vector.Vector, *vector.Vector, int64, int) error
+	cfs2       []func(*vector.Vector, *vector.Vector, int64, int) error
 
 	eqCondExecs []colexec.ExpressionExecutor
 	eqCondVecs  []*vector.Vector
@@ -346,6 +355,7 @@ func (ctr *container) cleanHashMap() {
 	// The remaining match group belongs to the current JoinMap.
 	ctr.sels = nil
 	ctr.gatherRows = nil
+	ctr.lookups, ctr.vs, ctr.zvs = nil, nil, nil
 	ctr.buildAreaChecked = false
 	ctr.checkBuildArea = false
 	ctr.checkProbeArea = false
