@@ -174,7 +174,7 @@ bool_metadata  ¦  CREATE TABLE `bool_metadata` (
   `enabled` bool NOT NULL DEFAULT true,
   `disabled` bool DEFAULT false,
   PRIMARY KEY (`id`)
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 show columns from bool_metadata;
 ➤ Field[1,0,0]  ¦  Type[1,0,0]  ¦  Null[1,0,0]  ¦  Key[1,0,0]  ¦  Default[1,0,0]  ¦  Extra[1,0,0]  ¦  Comment[1,0,0]  𝄀
 id  ¦  INT(32)  ¦  NO  ¦  PRI  ¦  null  ¦    ¦    𝄀

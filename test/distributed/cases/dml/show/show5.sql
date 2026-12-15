@@ -44,7 +44,8 @@ SHOW FULL COLUMNS FROM collations;
 SELECT COLUMN_NAME, CHARACTER_SET_NAME, COLLATION_NAME FROM information_schema.COLUMNS
 WHERE TABLE_SCHEMA = 'db9' AND TABLE_NAME = 'collations' AND COLUMN_NAME IN ('pct%s', 'b2')
 ORDER BY COLUMN_NAME;
-CREATE TABLE inherited_collation (v VARCHAR(10), t TEXT) COLLATE utf8mb4_unicode_ci;
+CREATE TABLE inherited_collation (v VARCHAR(10), t TEXT) COLLATE=utf8mb4_unicode_ci;
+SHOW CREATE TABLE inherited_collation;
 SHOW FULL COLUMNS FROM inherited_collation;
 ALTER TABLE inherited_collation ADD COLUMN a VARCHAR(10) COLLATE utf8mb4_general_ci,
   ADD COLUMN u VARCHAR(10) COLLATE utf8mb4_unicode_ci;
@@ -75,7 +76,7 @@ SHOW CREATE TABLE ansi_collation;
 CREATE TABLE ansi_collation_replay (
   `pct%s` varchar(10) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci DEFAULT NULL,
   `plain` varchar(10) DEFAULT NULL
-);
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin;
 SHOW FULL COLUMNS FROM ansi_collation_replay;
 
 SET sql_mode = 'ANSI_QUOTES,NO_BACKSLASH_ESCAPES';

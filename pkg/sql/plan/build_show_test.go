@@ -15,6 +15,7 @@
 package plan
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
@@ -843,16 +844,39 @@ func TestShowCreateImplicitTableCollationReplay(t *testing.T) {
 	rendered, parsed, err := constructShowCreateTableSQL(&mock.ctxt, table, nil)
 	require.NoError(t, err)
 	defer parsed.Free()
-	require.NotContains(t, rendered, "DEFAULT CHARACTER SET")
+	require.True(t, strings.HasSuffix(rendered, ") DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin"), rendered)
 	require.Contains(t, rendered, "`pct%s` varchar(10) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci")
 
 	replayed, err := BuildPlan(&mock.ctxt, parsed, false)
 	require.NoError(t, err)
 	replayedTable := replayed.GetDdl().GetCreateTable().GetTableDef()
 	replayedTable.Createsql = rendered
-	const want = "case col.attname when 'pct%s' then 'utf8mb4_unicode_ci' when 'plain' then 'utf8_bin' else null end"
-	require.Equal(t, want, showColumnCollationSQL(t.Context(), table))
-	require.Equal(t, want, showColumnCollationSQL(t.Context(), replayedTable))
+	require.Equal(t, "case col.attname when 'pct%s' then 'utf8mb4_unicode_ci' when 'plain' then 'utf8_bin' else null end",
+		showColumnCollationSQL(t.Context(), table))
+	require.Equal(t, "case col.attname when 'pct%s' then 'utf8mb4_unicode_ci' when 'plain' then 'utf8mb4_bin' else null end",
+		showColumnCollationSQL(t.Context(), replayedTable))
+}
+
+func TestShowCreateDeclaredTableCollationReplay(t *testing.T) {
+	mock := NewMockOptimizer(false)
+	const ddl = "CREATE TABLE replay_default (c VARCHAR(10), bin VARCHAR(10) COLLATE utf8mb4_bin) COLLATE=utf8mb4_unicode_ci"
+	built, err := runOneStmt(mock, t, ddl)
+	require.NoError(t, err)
+	table := built.GetDdl().GetCreateTable().GetTableDef()
+	table.Createsql = ddl
+
+	rendered, parsed, err := constructShowCreateTableSQL(&mock.ctxt, table, nil)
+	require.NoError(t, err)
+	defer parsed.Free()
+	require.True(t, strings.HasSuffix(rendered, ") DEFAULT COLLATE `utf8mb4_unicode_ci`"), rendered)
+	require.Contains(t, rendered, "`bin` varchar(10) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin")
+
+	replayed, err := BuildPlan(&mock.ctxt, parsed, false)
+	require.NoError(t, err)
+	replayedTable := replayed.GetDdl().GetCreateTable().GetTableDef()
+	replayedTable.Createsql = rendered
+	require.Equal(t, "case col.attname when 'c' then 'utf8mb4_unicode_ci' when 'bin' then 'utf8mb4_bin' else null end",
+		showColumnCollationSQL(t.Context(), replayedTable))
 }
 
 func TestStrToDateRuntimeFormatType(t *testing.T) {

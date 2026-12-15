@@ -6,7 +6,7 @@ show create table tt;
 ➤ Table[12,-1,0]  ¦  Create Table[12,-1,0]  𝄀
 tt  ¦  CREATE TABLE `tt` (
   `col2` float DEFAULT NULL COMMENT '"%$^&*()_+@!'''
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 drop table tt;
 create table t1 (id int not null, str char(10),name varchar(10));
 create table t2 (a int);
@@ -245,7 +245,7 @@ t1  ¦  CREATE TABLE `t1` (
   `c19` blob DEFAULT NULL,
   `c20` uuid DEFAULT NULL,
   PRIMARY KEY (`c1`)
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 SHOW TRIGGERS;
 ➤ Trigger[12,-1,0]  ¦  Event[12,-1,0]  ¦  Table[12,-1,0]  ¦  Statement[12,0,0]  ¦  Timing[12,-1,0]  ¦  Created[93,64,0]  ¦  sql_mode[12,-1,0]  ¦  Definer[12,-1,0]  ¦  character_set_client[12,-1,0]  ¦  collation_connection[12,-1,0]  ¦  Database Collation[12,-1,0]
 SHOW TRIGGERS like '*%';
@@ -381,7 +381,7 @@ show create table a;
 a  ¦  CREATE TABLE `a` (
   `a` int DEFAULT NULL,
   `b` int DEFAULT NULL
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 show create table va;
 ➤ View[12,-1,0]  ¦  Create View[12,-1,0]  ¦  character_set_client[12,-1,0]  ¦  collation_connection[12,-1,0]  𝄀
 va  ¦  create view va as select a from a;  ¦  utf8mb4  ¦  utf8mb4_general_ci
@@ -424,7 +424,7 @@ show_03  ¦  CREATE TABLE `show_03` (
   `a` int DEFAULT NULL,
   `b` int DEFAULT NULL,
   UNIQUE KEY `x` (`a`) COMMENT 'x'
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 show INDEX FROM show_03;
 ➤ Table[12,-1,0]  ¦  Non_unique[-5,64,0]  ¦  Key_name[12,-1,0]  ¦  Seq_in_index[4,32,0]  ¦  Column_name[12,-1,0]  ¦  Collation[12,-1,0]  ¦  Cardinality[-5,64,0]  ¦  Sub_part[12,-1,0]  ¦  Packed[12,-1,0]  ¦  Null[12,-1,0]  ¦  Index_type[12,-1,0]  ¦  Comment[1,0,0]  ¦  Index_comment[12,-1,0]  ¦  Index_params[12,-1,0]  ¦  Visible[12,-1,0]  ¦  Expression[12,-1,0]  𝄀
 show_03  ¦  0  ¦  x  ¦  1  ¦  a  ¦  A  ¦  0  ¦  NULL  ¦  NULL  ¦  YES  ¦    ¦    ¦  x  ¦    ¦  YES  ¦  a
@@ -436,7 +436,7 @@ show_04  ¦  CREATE TABLE `show_04` (
   `a` int DEFAULT NULL,
   `b` int DEFAULT NULL,
   UNIQUE KEY `a` (`a`)
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 CREATE INDEX b ON show_04(b);
 show INDEX FROM show_04;
 ➤ Table[12,-1,0]  ¦  Non_unique[-5,64,0]  ¦  Key_name[12,-1,0]  ¦  Seq_in_index[4,32,0]  ¦  Column_name[12,-1,0]  ¦  Collation[12,-1,0]  ¦  Cardinality[-5,64,0]  ¦  Sub_part[12,-1,0]  ¦  Packed[12,-1,0]  ¦  Null[12,-1,0]  ¦  Index_type[12,-1,0]  ¦  Comment[1,0,0]  ¦  Index_comment[12,-1,0]  ¦  Index_params[12,-1,0]  ¦  Visible[12,-1,0]  ¦  Expression[12,-1,0]  𝄀

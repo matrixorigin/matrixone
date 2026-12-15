@@ -112,7 +112,10 @@ ORDER BY COLUMN_NAME;
 COLUMN_NAME    CHARACTER_SET_NAME    COLLATION_NAME
 b2    utf8    utf8_bin
 pct%s    utf8    utf8_bin
-CREATE TABLE inherited_collation (v VARCHAR(10), t TEXT) COLLATE utf8mb4_unicode_ci;
+CREATE TABLE inherited_collation (v VARCHAR(10), t TEXT) COLLATE=utf8mb4_unicode_ci;
+SHOW CREATE TABLE inherited_collation;
+Table    Create Table
+inherited_collation    CREATE TABLE `inherited_collation` (\n  `v` varchar(10) DEFAULT NULL,\n  `t` text DEFAULT NULL\n) DEFAULT COLLATE `utf8mb4_unicode_ci`
 SHOW FULL COLUMNS FROM inherited_collation;
 Field    Type    Collation    Null    Key    Default    Extra    Privileges    Comment
 v    VARCHAR(10)    utf8mb4_unicode_ci    YES        null        select,insert,update,references
@@ -168,15 +171,15 @@ pct%s    VARCHAR(10)    utf8mb4_unicode_ci    YES        null        select,inse
 plain    VARCHAR(10)    utf8_bin    YES        null        select,insert,update,references
 SHOW CREATE TABLE ansi_collation;
 Table    Create Table
-ansi_collation    CREATE TABLE `ansi_collation` (\n  `pct%s` varchar(10) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci DEFAULT NULL,\n  `plain` varchar(10) DEFAULT NULL\n)
+ansi_collation    CREATE TABLE `ansi_collation` (\n  `pct%s` varchar(10) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci DEFAULT NULL,\n  `plain` varchar(10) DEFAULT NULL\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 CREATE TABLE ansi_collation_replay (
 `pct%s` varchar(10) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci DEFAULT NULL,
 `plain` varchar(10) DEFAULT NULL
-);
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin;
 SHOW FULL COLUMNS FROM ansi_collation_replay;
 Field    Type    Collation    Null    Key    Default    Extra    Privileges    Comment
 pct%s    VARCHAR(10)    utf8mb4_unicode_ci    YES        null        select,insert,update,references
-plain    VARCHAR(10)    utf8_bin    YES        null        select,insert,update,references
+plain    VARCHAR(10)    utf8mb4_bin    YES        null        select,insert,update,references
 SET sql_mode = 'ANSI_QUOTES,NO_BACKSLASH_ESCAPES';
 SET @ansi_comment_ddl = CONCAT('CREATE TABLE ansi_comment ("pct%s" VARCHAR(10) COLLATE utf8mb4_unicode_ci COMMENT ',
 CHAR(39), 'x', CHAR(92), CHAR(39), ')');

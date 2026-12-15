@@ -102,13 +102,37 @@ func constructCreateTableSQLWithFormat(
 	sqlMode string,
 	columnCollations map[string]string,
 	savedTableDefault *enumDDLDefault,
-	omitRedundantCollations bool,
+	showCreate bool,
 ) (string, tree.Statement, error) {
 	var err error
 	var createStr string
-	var redundantCollation string
-	if omitRedundantCollations {
-		redundantCollation = savedTableDefault.collation
+	var tableDefaultClause, redundantCollation string
+	hasDeclaredCollation := savedTableDefault != nil && savedTableDefault.collation != ""
+	if !legacySchemaHash && tableDef.TableType != catalog.SystemExternalRel {
+		catalogCollation := types.EnumCollationName(tableDef.DefaultCharset)
+		switch {
+		case savedTableDefault != nil && !showCreate:
+			// INPLACE ALTER persists the original declaration, including an
+			// absent default. The catalog fallback is for display and replay.
+			tableDefaultClause = formatDeclaredTableDefault(*savedTableDefault)
+		case savedTableDefault != nil && (savedTableDefault.charset != "" || savedTableDefault.collation != ""):
+			declared := *savedTableDefault
+			if declared.collation == "" && enumUTF8Charset(declared.charset) && catalogCollation != "" {
+				declared = enumDDLDefault{collation: catalogCollation}
+			}
+			tableDefaultClause = formatDeclaredTableDefault(declared)
+			redundantCollation = declared.collation
+		case tableDef.EnumUnsupportedDefault != nil:
+			unsupported := tableDef.EnumUnsupportedDefault
+			tableDefaultClause = formatDeclaredTableDefault(enumDDLDefault{charset: unsupported.Charset, collation: unsupported.Collation})
+			redundantCollation = unsupported.Collation
+		case catalogCollation != "":
+			tableDefaultClause = " DEFAULT CHARACTER SET utf8mb4 COLLATE " + catalogCollation
+			redundantCollation = catalogCollation
+		}
+	}
+	if !showCreate {
+		redundantCollation = ""
 	}
 	noBackslashEscapes := mysql.ParseSQLModeFlags(sqlMode).Has(mysql.SQLModeNoBackslashEscapes)
 	// Match the parser to the rendering mode. In 4.2 getRewriteSQLStmt always
@@ -219,12 +243,15 @@ func constructCreateTableSQLWithFormat(
 		fmt.Fprintf(buf, "  %s %s", sqlquote.Ident(colNameOrigin), typeStr)
 		if !legacySchemaHash {
 			name := columnCollations[col.Name]
-			if _, supported := textColumnCollationScale(name); name != "" && supported && supportsColumnCharset(&col.Typ) {
-				if !strings.EqualFold(name, redundantCollation) {
-					buf.WriteString(" CHARACTER SET utf8mb4 COLLATE " + name)
-				}
+			// SHOW retains the legacy text rendering of general_ci on tables
+			// without a declared collation. The typed clause retains explicit
+			// binary text and ENUM/SET metadata even when the trailer matches.
+			legacyGeneralCI := showCreate && !hasDeclaredCollation && name == "utf8mb4_general_ci"
+			if _, supported := textColumnCollationScale(name); name != "" && supported &&
+				supportsColumnCharset(&col.Typ) && !legacyGeneralCI && !strings.EqualFold(name, redundantCollation) {
+				buf.WriteString(" CHARACTER SET utf8mb4 COLLATE " + name)
 			} else {
-				buf.WriteString(columnCharsetClause(&col.Typ, redundantCollation))
+				buf.WriteString(ColumnCharsetClause(&col.Typ))
 			}
 		}
 
@@ -679,16 +706,7 @@ func constructCreateTableSQLWithFormat(
 	if rowCount != 0 {
 		createStr += "\n"
 	}
-	createStr += ")"
-	if !legacySchemaHash && tableDef.TableType != catalog.SystemExternalRel {
-		if savedTableDefault != nil {
-			createStr += formatDeclaredTableDefault(*savedTableDefault)
-		} else if unsupported := tableDef.EnumUnsupportedDefault; unsupported != nil {
-			createStr += formatDeclaredTableDefault(enumDDLDefault{charset: unsupported.Charset, collation: unsupported.Collation})
-		} else if name := types.EnumCollationName(tableDef.DefaultCharset); name != "" {
-			createStr += " DEFAULT CHARACTER SET utf8mb4 COLLATE " + name
-		}
-	}
+	createStr += ")" + tableDefaultClause
 
 	var comment string
 	var properties []*plan.Property // Collect non-system properties for PROPERTIES clause
@@ -1233,17 +1251,13 @@ func skipBlockComment(s string, start int) int {
 
 // ColumnCharsetClause returns the explicit charset clause with its leading space.
 func ColumnCharsetClause(typ *plan.Type) string {
-	return columnCharsetClause(typ, "")
-}
-
-func columnCharsetClause(typ *plan.Type, redundantCollation string) string {
 	var name string
 	if isEnumOrSetPlanType(typ) {
 		name = types.EnumCollationName(typ.EnumCollation)
 	} else if hasExplicitUTF8MB4Bin(typ) {
 		name = "utf8mb4_bin"
 	}
-	if name != "" && !strings.EqualFold(name, redundantCollation) {
+	if name != "" {
 		return " CHARACTER SET utf8mb4 COLLATE " + name
 	}
 	return ""
