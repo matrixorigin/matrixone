@@ -19,20 +19,22 @@ import (
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/bootstrap/versions"
+	"github.com/matrixorigin/matrixone/pkg/bootstrap/versions/v4_0_10"
 	"github.com/matrixorigin/matrixone/pkg/bootstrap/versions/v4_0_7"
 	"github.com/matrixorigin/matrixone/pkg/bootstrap/versions/v4_0_8"
+	"github.com/matrixorigin/matrixone/pkg/bootstrap/versions/v4_0_9"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/cnservice"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/stretchr/testify/require"
 )
 
-// The first generation has the published registry and lacks the Hive catalog in
-// both sys and an existing tenant. Reuse the same TN storage across restarts.
-func TestHiveCatalogUpgradeFromFrozen407(t *testing.T) {
+// Start with the previous catalog version and remove the Hive table that this
+// binary creates on bootstrap. Reuse the same TN storage across restarts.
+func TestHiveCatalogUpgradeFromV409(t *testing.T) {
 	require.NoError(t, CloseBaseClusterTests())
 	require.NoError(t, CloseSingleCNBaseClusterTests())
-	prior := append(columns46ShapeChain(), v4_0_7.Handler)
+	prior := append(columns46ShapeChain(), v4_0_7.Handler, v4_0_8.Handler, v4_0_9.Handler)
 	c := newColumnsUpgradeCluster(t, t.Context(), prior)
 	start, cleanup := newRecoveryClusterStarterWithBudget(t.Context(), c.Start, time.Now, 5*time.Minute)
 	t.Cleanup(cleanup)
@@ -40,7 +42,7 @@ func TestHiveCatalogUpgradeFromFrozen407(t *testing.T) {
 	require.NoError(t, err)
 	cn, err := c.GetCNService(0)
 	require.NoError(t, err)
-	source, _ := readRecoveryCatalog(t, ctx, cn, v4_0_7.Handler.Metadata())
+	source, _ := readRecoveryCatalog(t, ctx, cn, v4_0_9.Handler.Metadata())
 	require.Equal(t, versions.StateReady, source.State)
 	db := recoverySQLClient(t, cn)
 	_, err = db.ExecContext(ctx, "create account hive_upgrade_test admin_name 'root' identified by '111'")
@@ -57,14 +59,14 @@ func TestHiveCatalogUpgradeFromFrozen407(t *testing.T) {
 		result.Close()
 	}
 	require.NoError(t, c.Stop())
-	setRecoveryCNHandles(c, append(prior, v4_0_8.Handler), true)
+	setRecoveryCNHandles(c, append(prior, v4_0_10.Handler), true)
 	var routeID uint64
 	for generation := 0; generation < 2; generation++ {
 		ctx, err = start()
 		require.NoError(t, err)
 		cn, err = c.GetCNService(0)
 		require.NoError(t, err)
-		target, steps := readRecoveryCatalog(t, ctx, cn, v4_0_8.Handler.Metadata())
+		target, steps := readRecoveryCatalog(t, ctx, cn, v4_0_10.Handler.Metadata())
 		require.Equal(t, versions.StateReady, target.State)
 		require.Len(t, steps, 1)
 		require.Equal(t, source.Version, steps[0].FromVersion)

@@ -1,6 +1,6 @@
 # MatrixOne 只读 Hive Catalog 设计
 
-修订 r1，待独立设计审批。基于 [PR #34092 审查所引用的设计版本](https://github.com/matrixorigin/matrixone/blob/e3b2ce516d5e4210bc1a77ec206e20797df8064e/docs/design/hive-readonly-catalog.md)。本次修订记录与主线 SQL/PGQ 目录升级的衔接，并明确部署和回退边界。
+修订 r2，待独立设计审批。相对 [r1](https://github.com/matrixorigin/matrixone/blob/86f95d383b6614646372337b0ba02a3b9cdbe4d8/docs/design/hive-readonly-catalog.md)，主线已加入查询发布和目录修复的升级项，因此 Hive 租户迁移顺延至 v4.0.10。部署和回退边界沿用 r1。
 
 关联 [matrixorigin/matrixone#34069](https://github.com/matrixorigin/matrixone/issues/34069)。M1 实现基线为主线 e49600ee22。M2 从 M1 提交 9225240398 开发。M3 基于 M2 提交 efaf6c85d7，三个里程碑均在只读 Hive Parquet 范围内。
 
@@ -19,7 +19,7 @@ CREATE EXTERNAL TABLE sales_orders FROM HIVE CATALOG wh DATABASE sales TABLE ord
 SELECT dt, sum(amount) FROM sales_orders GROUP BY dt;
 ```
 
-租户级 `mo_catalog.mo_hive_catalogs` 记录唯一名称、自增身份、HMS URI 和存储 Stage 引用。已有租户通过 v4.0.8 租户升级项获得同一表结构，升级后重启复用已完成的升级记录。Hive 迁移保留主线的 v4.0.7 升级序列，包括 SQL/PGQ 的十个信息模式视图。执行时重读当前租户的配置，校验 Catalog 身份。删除并用同名重建 Catalog 后，旧别名必须重新创建。普通读者需要本地别名的 SELECT 权限。凭据以引用保存，执行时解析。M1 使用一个启用的 S3 Stage。表和分区 LOCATION 必须属于它的 bucket 和路径前缀。普通 SELECT 不能修改它。执行 CN 通过现有内部外表任务传输取得本次扫描的存储参数。DDL 展示、执行计划和日志只公开脱敏后的引用。首版拒绝 DML、TRUNCATE 和通过别名修改远端 schema。删除别名只删除本地绑定。MO 的表级 RESTORE 会按现有外表规则拒绝恢复该别名，可保存 SHOW CREATE TABLE 输出，由管理员重建。本地快照无法冻结 HMS 或 S3 内容。
+租户级 `mo_catalog.mo_hive_catalogs` 记录唯一名称、自增身份、HMS URI 和存储 Stage 引用。已有租户通过 v4.0.10 租户升级项获得同一表结构，升级后重启复用已完成的升级记录。Hive 迁移保留主线 v4.0.7 的 SQL/PGQ 信息模式视图、v4.0.8 的查询发布和指标升级，以及 v4.0.9 的目录修复。执行时重读当前租户的配置，校验 Catalog 身份。删除并用同名重建 Catalog 后，旧别名必须重新创建。普通读者需要本地别名的 SELECT 权限。凭据以引用保存，执行时解析。M1 使用一个启用的 S3 Stage。表和分区 LOCATION 必须属于它的 bucket 和路径前缀。普通 SELECT 不能修改它。执行 CN 通过现有内部外表任务传输取得本次扫描的存储参数。DDL 展示、执行计划和日志只公开脱敏后的引用。首版拒绝 DML、TRUNCATE 和通过别名修改远端 schema。删除别名只删除本地绑定。MO 的表级 RESTORE 会按现有外表规则拒绝恢复该别名，可保存 SHOW CREATE TABLE 输出，由管理员重建。本地快照无法冻结 HMS 或 S3 内容。
 
 ## 从表名到一批数据
 
