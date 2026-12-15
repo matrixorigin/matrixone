@@ -1066,6 +1066,14 @@ func doRestoreSnapshot(ctx context.Context, ses *Session, stmt *tree.RestoreSnap
 		}
 	}
 
+	var accountPubs []*pubsub.PubInfo
+	if stmt.Level == tree.RESTORELEVELACCOUNT {
+		accountPubs, err = prepareAccountPublicationRestore(ctx, bh, restoreAccount, toAccountId, snapshot.ts)
+		if err != nil {
+			return stats, err
+		}
+	}
+
 	// drop foreign key related tables first
 	if err = deleteCurFkTables(ctx, ses.GetService(), bh, dbName, tblName, toAccountId); err != nil {
 		return
@@ -1193,6 +1201,9 @@ func doRestoreSnapshot(ctx context.Context, ses *Session, stmt *tree.RestoreSnap
 	}
 
 	if stmt.Level == tree.RESTORELEVELACCOUNT {
+		if err = createPubs(ctx, ses.GetService(), bh, snapshotName, snapshot.ts, accountPubs, publicationOmittedViews(viewMap)); err != nil {
+			return stats, err
+		}
 		if err = restoreSystemCatalogsAfterObjects(ctx, ses.GetService(), bh, snapshot.ts, restoreAccount, toAccountId); err != nil {
 			return stats, err
 		}
@@ -1252,6 +1263,9 @@ func preflightRestoreSnapshotEntry(
 		}
 		targetAccount, targetExists, err := restoreTargetAccountID(ctx, bh, targetName)
 		if err != nil {
+			return err
+		}
+		if err = checkAccountPublicationRestoreGeneration(ctx, bh, string(stmt.AccountName), targetName, sourceAccount, targetAccount, targetExists, snapshot.ts); err != nil {
 			return err
 		}
 		if err = preflightRestoreAccountMetadata(ctx, bh, snapshot.ts, sourceAccount, targetAccount, targetExists); err != nil {
@@ -4106,6 +4120,14 @@ func restoreAccountUsingClusterSnapshotToNew(ctx context.Context,
 	}
 	ctx = ownershipCtx
 
+	var accountPubs []*pubsub.PubInfo
+	if !isRestoreCluster {
+		accountPubs, err = prepareAccountPublicationRestore(ctx, bh, uint32(fromAccount), uint32(toAccountId), snapshotTs)
+		if err != nil {
+			return err
+		}
+	}
+
 	// drop foreign key related tables first
 	if isNeedToCleanToDatabase {
 		if err = deleteCurFkTables(ctx, ses.GetService(), bh, "", "", uint32(toAccountId)); err != nil {
@@ -4207,6 +4229,9 @@ func restoreAccountUsingClusterSnapshotToNew(ctx context.Context,
 	}
 
 	if !isRestoreCluster {
+		if err = createPubs(ctx, ses.GetService(), bh, snapshotName, snapshotTs, accountPubs, publicationOmittedViews(viewMap)); err != nil {
+			return err
+		}
 		if err = restoreSystemCatalogsAfterObjects(
 			ctx,
 			ses.GetService(),
@@ -4488,7 +4513,7 @@ func restorePubsWithSnapshotName(
 		}
 	}
 
-	return createPubs(ctx, sid, bh, snapshotName, restoreTs, pubInfos)
+	return createPubs(ctx, sid, bh, snapshotName, restoreTs, pubInfos, nil)
 }
 
 // createPub create pub after the database is created
@@ -4499,6 +4524,7 @@ func createPubs(
 	snapshotName string,
 	snapshotTs int64,
 	pubInfos []*pubsub.PubInfo,
+	omittedViews map[restoreObjectName]struct{},
 ) (err error) {
 	if len(pubInfos) == 0 {
 		return nil
@@ -4549,7 +4575,7 @@ func createPubs(
 		// The CREATE statement carries the stable database name. createPublication
 		// resolves it inside the target tenant and persists the current database
 		// ID, so the historical PubInfo.DbId must not be replayed.
-		err = createPublicationFromRestoreInfo(toCtx, bh, pubInfo, snapshotTs, nil)
+		err = createPublicationFromRestoreInfo(toCtx, bh, pubInfo, snapshotTs, omittedViews)
 		if err != nil {
 			return
 		}
