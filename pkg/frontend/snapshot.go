@@ -2130,11 +2130,9 @@ func buildTableInfoListWhereClause(dbName string, tblName string, accountId uint
 	clusterTableClause := fmt.Sprintf(" or relkind = %s", quoteSQLStringLiteral(catalog.SystemClusterRel))
 	accountClause := fmt.Sprintf("account_id = %v or (account_id = 0 and (%s))", accountId, mustShowTable+clusterTableClause)
 	whereClause := fmt.Sprintf(
-		"reldatabase = %s and relkind not in (%s) and %s and relkind != %s and (%s)",
+		"reldatabase = %s and %s and (%s)",
 		quoteSQLStringLiteral(dbName),
-		hiddenIndexTableTypesSQL(),
-		catalog.NonTemporaryTableSQLPredicate(""),
-		quoteSQLStringLiteral(catalog.SystemPartitionRel),
+		restoreTableEligibilitySQL(),
 		accountClause,
 	)
 	if dbName == moCatalog {
@@ -2154,18 +2152,24 @@ func buildTableInfoListWhereClause(dbName string, tblName string, accountId uint
 	return whereClause
 }
 
-func hiddenIndexTableTypesSQL() string {
-	types := []string{catalog.SystemIndexRel}
+func hiddenIndexTableKinds() []string {
+	kinds := []string{catalog.SystemIndexRel}
 	for _, plugin := range indexplugin.All() {
-		types = append(types, plugin.Catalog().HiddenTableTypes()...)
+		kinds = append(kinds, plugin.Catalog().HiddenTableTypes()...)
 	}
-	slices.Sort(types)
-	types = slices.Compact(types)
-	quoted := make([]string, len(types))
-	for i, typ := range types {
-		quoted[i] = quoteSQLStringLiteral(typ)
+	slices.Sort(kinds)
+	return slices.Compact(kinds)
+}
+
+func restoreTableEligibilitySQL() string {
+	kinds := hiddenIndexTableKinds()
+	quoted := make([]string, len(kinds))
+	for i, kind := range kinds {
+		quoted[i] = quoteSQLStringLiteral(kind)
 	}
-	return strings.Join(quoted, ", ")
+	return fmt.Sprintf("relkind not in (%s) and %s and relkind != %s",
+		strings.Join(quoted, ", "), catalog.NonTemporaryTableSQLPredicate(""),
+		quoteSQLStringLiteral(catalog.SystemPartitionRel))
 }
 
 func quoteSQLLikePattern(literalPrefix string) string {

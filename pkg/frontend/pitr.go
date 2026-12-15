@@ -1096,6 +1096,11 @@ func doRestorePitr(ctx context.Context, ses *Session, stmt *tree.RestorePitr) (s
 		return stats, nil
 	}
 	if err = preflightRestorePitrEntry(ctx, ses.GetService(), bh, pitrName, ts, restoreLevel, dbName, tenantInfo.TenantID); err != nil {
+		// The preflight reads the source database at the restore timestamp.
+		// If it is absent, the requested table is absent at that point too.
+		if restoreLevel == tree.RESTORELEVELTABLE && moerr.IsMoErrCode(err, moerr.ErrBadDB) {
+			return stats, missingPitrTable(ctx, dbName, tblName, ts)
+		}
 		return stats, err
 	}
 
@@ -1344,6 +1349,10 @@ func restoreToDatabaseWithPitr(
 		curAccount)
 }
 
+func missingPitrTable(ctx context.Context, dbName, tblName string, ts int64) error {
+	return moerr.NewInternalErrorf(ctx, "database '%s' table '%s' does not exists at timestamp: %v", dbName, tblName, nanoTimeFormat(ts))
+}
+
 func restoreToTableWithPitr(
 	ctx context.Context,
 	sid string,
@@ -1363,7 +1372,7 @@ func restoreToTableWithPitr(
 		return err
 	}
 	if !TableExist {
-		return moerr.NewInternalErrorf(ctx, "database '%s' table '%s' does not exists at timestamp: %v", dbName, tblName, nanoTimeFormat(ts))
+		return missingPitrTable(ctx, dbName, tblName, ts)
 	}
 	return restoreToDatabaseOrTableWithPitr(
 		ctx,
