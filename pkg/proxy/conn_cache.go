@@ -233,7 +233,7 @@ type connCache struct {
 	retiringWG sync.WaitGroup
 	closeDone  chan struct{}
 	// resetSessionFunc is the function used to reset session.
-	resetSessionFunc func(ServerConn) ([]byte, error)
+	resetSessionFunc func(context.Context, ServerConn) ([]byte, error)
 	// connTimeout is the timeout for all connections in cache.
 	connTimeout time.Duration
 	// moCluster is the cluster service instance.
@@ -267,7 +267,7 @@ func withAuthConstructor(ac authenticatorConstructor) connCacheOption {
 }
 
 // withResetSessionFunc is the option to set resetSessionFunc of connCache.
-func withResetSessionFunc(f func(ServerConn) ([]byte, error)) connCacheOption {
+func withResetSessionFunc(f func(context.Context, ServerConn) ([]byte, error)) connCacheOption {
 	return func(c *connCache) {
 		c.resetSessionFunc = f
 	}
@@ -329,14 +329,12 @@ func newConnCache(
 	return cc
 }
 
-func (c *connCache) resetSession(sc ServerConn) ([]byte, error) {
+func (c *connCache) resetSession(ctx context.Context, sc ServerConn) ([]byte, error) {
 	// Clear the session in frontend.
 	req := c.queryClient.NewRequest(query.CmdMethod_ResetSession)
 	req.ResetSessionRequest = &query.ResetSessionRequest{
 		ConnID: sc.ConnID(),
 	}
-	ctx, cancel := context.WithTimeoutCause(c.ctx, defaultCacheResetTimeout, moerr.CauseResetSession)
-	defer cancel()
 	addr := getQueryAddress(c.moCluster, sc.RawConn().RemoteAddr().String())
 	if addr == "" {
 		return nil, moerr.NewInternalErrorf(ctx,
@@ -544,22 +542,22 @@ func (c *connCache) Push(ctx context.Context, key cacheKey, sc ServerConn, silen
 	}
 
 	// ResetSession uses a separate RPC and can overtake a silent command.
-	// Order it on the original stream only after capacity admission.
+	// Order it on the original stream and share one return budget with the RPC.
+	ctx, cancel := context.WithTimeoutCause(ctx, defaultCacheResetTimeout, moerr.CauseResetSession)
+	defer cancel()
 	if silentPending {
-		pingCtx, cancel := context.WithTimeout(ctx, defaultCacheResetTimeout)
-		ok, err := execStmtWithContext(pingCtx, sc, internalStmt{cmdType: MySQLCmd(frontend.COM_PING)}, nil)
-		cancel()
+		ok, err := execStmtWithContext(ctx, sc, internalStmt{cmdType: MySQLCmd(frontend.COM_PING)}, nil)
 		if err != nil || !ok || clearServerConnReadDeadline(sc) != nil {
 			return false
 		}
 	}
 
-	var authString []byte
-	if c.resetSessionFunc != nil {
-		var err error
-		if authString, err = c.resetSessionFunc(sc); err != nil {
-			return false
-		}
+	if operationContextCause(ctx) != nil {
+		return false
+	}
+	authString, err := c.resetSessionFunc(ctx, sc)
+	if err != nil || operationContextCause(ctx) != nil {
+		return false
 	}
 
 	var auth Authenticator

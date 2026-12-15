@@ -33,7 +33,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/config"
 	"github.com/matrixorigin/matrixone/pkg/frontend"
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
-	qclient "github.com/matrixorigin/matrixone/pkg/queryservice/client"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -203,13 +202,16 @@ func (s *blockingContextServerConn) Close() error {
 	return nil
 }
 
+func successfulCacheReset(context.Context, ServerConn) ([]byte, error) {
+	return nil, nil
+}
+
 func runTestWithNewConnCache(
 	t *testing.T,
 	maxNumTotal int,
 	maxNumPerTenant int,
 	connTimeout time.Duration,
 	ac authenticatorConstructor,
-	qt qclient.QueryClient,
 	fn func(cc ConnCache),
 ) {
 	ctx := context.Background()
@@ -220,10 +222,7 @@ func runTestWithNewConnCache(
 	logger := rt.Logger()
 
 	cc := newConnCache(ctx, "", logger,
-		withQueryClient(qt),
-		withResetSessionFunc(func(conn ServerConn) ([]byte, error) {
-			return nil, nil
-		}),
+		withResetSessionFunc(successfulCacheReset),
 		withMaxNumTotal(maxNumTotal),
 		withMaxNumPerTenant(maxNumPerTenant),
 		withAuthConstructor(ac),
@@ -235,19 +234,15 @@ func runTestWithNewConnCache(
 	fn(cc)
 }
 func runTestWithNewConnCacheWithMaxNum(t *testing.T, maxNumTotal int, maxNumPerTenant int, fn func(cc ConnCache)) {
-	runTestWithNewConnCache(t, maxNumTotal, maxNumPerTenant, defaultConnTimeout, nil, nil, fn)
+	runTestWithNewConnCache(t, maxNumTotal, maxNumPerTenant, defaultConnTimeout, nil, fn)
 }
 
 func runTestWithNewConnCacheWithAuthConstructor(t *testing.T, ac authenticatorConstructor, fn func(cc ConnCache)) {
-	runTestWithNewConnCache(t, 100, 50, defaultConnTimeout, ac, nil, fn)
+	runTestWithNewConnCache(t, 100, 50, defaultConnTimeout, ac, fn)
 }
 
 func runTestWithNewConnCacheWithConnTimeout(t *testing.T, timeout time.Duration, fn func(cc ConnCache)) {
-	runTestWithNewConnCache(t, 100, 50, timeout, nil, nil, fn)
-}
-
-func runTestWithNewConnCacheWithQueryClient(t *testing.T, qt qclient.QueryClient, fn func(cc ConnCache)) {
-	runTestWithNewConnCache(t, 100, 50, defaultConnTimeout, nil, qt, fn)
+	runTestWithNewConnCache(t, 100, 50, timeout, nil, fn)
 }
 
 func TestConnCache(t *testing.T) {
@@ -434,7 +429,7 @@ func TestConnCacheBlockedPopDoesNotBlockOtherTenantsOrClose(t *testing.T) {
 	ctx := context.Background()
 	logger := runtime.DefaultRuntime().Logger()
 	cache := newConnCache(ctx, "", logger,
-		withResetSessionFunc(func(ServerConn) ([]byte, error) { return nil, nil }),
+		withResetSessionFunc(successfulCacheReset),
 		withAuthConstructor(nil),
 	)
 
@@ -487,7 +482,7 @@ func TestConnCacheBlockedPopDoesNotBlockOtherTenantsOrClose(t *testing.T) {
 
 func TestConnCachePopContextCancelsBackendValidation(t *testing.T) {
 	cache := newConnCache(context.Background(), "", runtime.DefaultRuntime().Logger(),
-		withResetSessionFunc(func(ServerConn) ([]byte, error) { return nil, nil }),
+		withResetSessionFunc(successfulCacheReset),
 		withAuthConstructor(nil),
 	)
 	clientSide, serverSide := net.Pipe()
@@ -522,7 +517,7 @@ func TestConnCacheCloseDoesNotWaitForPushReset(t *testing.T) {
 	resetEntered := make(chan struct{})
 	releaseReset := make(chan struct{})
 	cache := newConnCache(ctx, "", logger,
-		withResetSessionFunc(func(ServerConn) ([]byte, error) {
+		withResetSessionFunc(func(context.Context, ServerConn) ([]byte, error) {
 			close(resetEntered)
 			<-releaseReset
 			return nil, nil
@@ -569,7 +564,7 @@ func TestConnCachePopWaitsForOriginGenerationCleanup(t *testing.T) {
 		context.Background(),
 		"",
 		runtime.DefaultRuntime().Logger(),
-		withResetSessionFunc(func(ServerConn) ([]byte, error) { return nil, nil }),
+		withResetSessionFunc(successfulCacheReset),
 		withAuthConstructor(nil),
 	)
 	defer cache.Close()
@@ -635,14 +630,12 @@ func TestConnCachePopWaitsForOriginGenerationCleanup(t *testing.T) {
 }
 
 func TestResetSession(t *testing.T) {
-	c1, _ := net.Pipe()
-	cn := metadata.CNService{ServiceID: "s1", SQLAddress: c1.RemoteAddr().String()}
-	runTestWithQueryService(t, cn, func(cc *clientConn, addr string) {
-		runTestWithNewConnCacheWithQueryClient(t, cc.queryClient, func(cc ConnCache) {
-			mockConn1 := newMockServerConn(c1)
-			_, err := cc.(*connCache).resetSession(mockConn1)
-			assert.NoError(t, err)
-		})
+	sc, _ := newCacheWireBackend(t, frontend.CLIENT_PROTOCOL_41)
+	cn := metadata.CNService{ServiceID: "s1", SQLAddress: sc.RawConn().RemoteAddr().String()}
+	runTestWithQueryService(t, cn, func(cc *clientConn, _ string) {
+		cache := newConnCache(t.Context(), "", runtime.ServiceRuntime("").Logger(), withQueryClient(cc.queryClient))
+		defer cache.Close()
+		require.True(t, cache.Push(t.Context(), "tenant", sc, false))
 	})
 }
 
@@ -716,7 +709,7 @@ func TestCacheQuitAfterSilentCommand(t *testing.T) {
 			tun.discardConsumedRequest()
 			reset := false
 			cache := newConnCache(t.Context(), "", runtime.DefaultRuntime().Logger(),
-				withResetSessionFunc(func(ServerConn) ([]byte, error) {
+				withResetSessionFunc(func(context.Context, ServerConn) ([]byte, error) {
 					reset = true
 					return nil, nil
 				}), withAuthConstructor(nil))
@@ -740,6 +733,36 @@ func TestCacheQuitAfterSilentCommand(t *testing.T) {
 			require.NoError(t, <-done)
 			require.Equal(t, tc.cache, reset)
 			require.Equal(t, tc.cache, c.isConnCached())
+		})
+	}
+}
+
+func TestCacheReturnSharesResetBudget(t *testing.T) {
+	for _, limit := range []time.Duration{time.Second, 2 * defaultCacheResetTimeout} {
+		synctest.Test(t, func(t *testing.T) {
+			sc, peer := newCacheWireBackend(t, frontend.CLIENT_PROTOCOL_41)
+			cache := newConnCache(t.Context(), "", runtime.DefaultRuntime().Logger(),
+				withResetSessionFunc(func(ctx context.Context, _ ServerConn) ([]byte, error) {
+					// A late successful reply must not put the backend into the cache.
+					<-ctx.Done()
+					return nil, nil
+				}))
+			defer cache.Close()
+			ctx, cancel := context.WithTimeout(t.Context(), limit)
+			defer cancel()
+			budget := min(limit, defaultCacheResetTimeout)
+			start := time.Now()
+			done := make(chan bool, 1)
+			go func() { done <- cache.Push(ctx, "tenant", sc, true) }()
+			var ping [5]byte
+			_, err := io.ReadFull(peer, ping[:])
+			require.NoError(t, err)
+			time.Sleep(budget / 2)
+			_, err = peer.Write(makeOKPacket(8))
+			require.NoError(t, err)
+			require.False(t, <-done)
+			require.Equal(t, budget, time.Since(start))
+			require.Zero(t, cache.Count())
 		})
 	}
 }
@@ -1071,7 +1094,7 @@ func TestConnCacheReclaimsGloballySaturatedBuckets(t *testing.T) {
 	)
 	synctest.Test(t, func(t *testing.T) {
 		const ttl = time.Minute
-		runTestWithNewConnCache(t, 3, 3, ttl, nil, nil, func(cache ConnCache) {
+		runTestWithNewConnCache(t, 3, 3, ttl, nil, func(cache ConnCache) {
 			expired, expiredPeer := newCacheWireBackend(t, eof)
 			closed, closedPeer := newCacheWireBackend(t, eof)
 			require.True(t, cache.Push(t.Context(), "tenant-a", expired, false))
@@ -1198,7 +1221,7 @@ func TestConnCacheTurnsOverBalancedCapacity(t *testing.T) {
 					}
 				}
 				if tc.fillDuringReset {
-					cc.resetSessionFunc = func(sc ServerConn) ([]byte, error) {
+					cc.resetSessionFunc = func(_ context.Context, sc ServerConn) ([]byte, error) {
 						if sc == probe {
 							require.True(t, cache.Push(t.Context(), tc.fill[total-1].key, entries[total-1], false))
 						}
@@ -1449,7 +1472,7 @@ func TestConnCacheCloseWaitsForRetiringDonor(t *testing.T) {
 			require.False(t, cache.Push(t.Context(), "tenant-c", probe, false))
 
 			failed, _ := newCacheWireBackend(t, plain)
-			cache.(*connCache).resetSessionFunc = func(sc ServerConn) ([]byte, error) {
+			cache.(*connCache).resetSessionFunc = func(_ context.Context, sc ServerConn) ([]byte, error) {
 				if sc == failed {
 					return nil, io.ErrUnexpectedEOF
 				}
@@ -1514,7 +1537,7 @@ func TestConnCacheRechecksReplacementAfterReset(t *testing.T) {
 			reject, _ := newCacheWireBackend(t, plain)
 			releaseAccept := make(chan struct{})
 			releaseReject := make(chan struct{})
-			cache.(*connCache).resetSessionFunc = func(sc ServerConn) ([]byte, error) {
+			cache.(*connCache).resetSessionFunc = func(_ context.Context, sc ServerConn) ([]byte, error) {
 				if sc == accept {
 					<-releaseAccept
 				} else {
