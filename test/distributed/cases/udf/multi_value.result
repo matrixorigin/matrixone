@@ -24,6 +24,13 @@ select sl_pair(a, b).total % 4 as k, count(*) from t group by sl_pair(a, b).tota
 null  ¦  1  𝄀
 0  ¦  2  𝄀
 2  ¦  1
+create function num_name(x int) returns (lo int, `1` int) language starlark as 'def main(x): return (x, None if x == None else x + 100)' handler 'main';
+select num_name(a).1 as pos, num_name(a).`1` as named from t group by num_name(a).1, num_name(a).`1` order by pos;
+➤ pos[4,32,0]  ¦  named[4,32,0]  𝄀
+null  ¦  null  𝄀
+1  ¦  101  𝄀
+2  ¦  102  𝄀
+4  ¦  104
 create function jq_pair(x int) returns (bigint, varchar(10)) language jq as '[$x + 1, ($x | tostring)]';
 select a, jq_pair(a).1, jq_pair(a).2 from t where a is not null order by a;
 ➤ a[4,32,0]  ¦  jq_pair(a).1[-5,64,0]  ¦  jq_pair(a).2[12,10,0]  𝄀

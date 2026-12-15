@@ -16,6 +16,9 @@ select sl_pair(3, 'q'). 1 as spaced;
 select sl_pair(3, 'q') .2 as spaced_label;
 select a from t where sl_pair(a, b).1 > 2 order by a;
 select sl_pair(a, b).total % 4 as k, count(*) from t group by sl_pair(a, b).total % 4 order by k;
+-- a value named `1` is not value 1, also as a GROUP BY key
+create function num_name(x int) returns (lo int, `1` int) language starlark as 'def main(x): return (x, None if x == None else x + 100)' handler 'main';
+select num_name(a).1 as pos, num_name(a).`1` as named from t group by num_name(a).1, num_name(a).`1` order by pos;
 
 -- jq: one output, an array of N values; unnamed values.
 create function jq_pair(x int) returns (bigint, varchar(10)) language jq as '[$x + 1, ($x | tostring)]';
