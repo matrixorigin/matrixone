@@ -110,7 +110,7 @@ func GetFunctionIsVolatileOrRealTimeRelatedByName(name string) bool {
 		return false
 	}
 	for _, ov := range allSupportedFunctions[fid].Overloads {
-		if ov.volatile || ov.noFold || ov.IsRealTimeRelated() {
+		if ov.volatile || ov.IsRealTimeRelated() {
 			return true
 		}
 	}
@@ -460,6 +460,29 @@ func HasExecutionSideEffects(fid int32) bool {
 	return fid >= 0 && fid < int32(len(executionEffectIDs)) && executionEffectIDs[fid]
 }
 
+// EvaluationCountMatters reports calls for which evaluating once per input
+// row instead of once per matching pair can change observable behavior.
+// CannotFold also covers stable conversions and session inputs, so it
+// cannot answer this question.
+func EvaluationCountMatters(overloadID int64) bool {
+	fid, index := DecodeOverloadID(overloadID)
+	if HasExecutionSideEffects(fid) || IsUserLevelLockFunctionID(fid) {
+		return true
+	}
+	switch fid {
+	case RANDOM, RANDOM_BYTES, UUID, SYSDATE, SLEEP, CURRVAL, LASTVAL:
+		return true
+	case UNIX_TIMESTAMP:
+		return index == 0 // only the no-argument overload reads the clock
+	case LOAD_FILE, LOAD_TEXT, ONNX_RUN, CHECK_ASYNC_DATALINK_SOURCE,
+		MO_CPU, MO_CPU_DUMP, MO_MEMORY, MO_MEMORY_USAGE, MO_LOGTAIL_APPLIED_TIME,
+		MO_TABLE_ROWS, MO_TABLE_SIZE, MO_TABLE_COL_MIN, MO_TABLE_COL_MAX, INTERNAL_AUTO_INCREMENT:
+		// These calls observe external state.
+		return true
+	}
+	return false
+}
+
 func getFunctionIdByName(ctx context.Context, name string) (int32, error) {
 	if fid, ok := functionIdRegister[name]; ok {
 		return fid, nil
@@ -561,10 +584,8 @@ type overload struct {
 	// TODO: there is not a good place to use that in plan now. the attribute is not effective.
 	cannotParallel bool
 
-	// Repeated calls with identical inputs may differ or have observable effects.
+	// if true, overload cannot be folded
 	volatile bool
-	// A stable overload that retains the legacy folding and schema restrictions.
-	noFold bool
 	// Depends on execution-session settings while remaining deterministic
 	// within a statement. Schema admission is independent of this flag.
 	sessionDependent bool
@@ -576,15 +597,7 @@ type overload struct {
 }
 
 func (ov *overload) CannotFold() bool {
-	return ov.volatile || ov.noFold || ov.sessionDependent
-}
-
-// RepeatableWithinStatement checks the call itself. The planner must also
-// check its arguments, including those of otherwise stable conversions.
-func RepeatableWithinStatement(overloadID int64) bool {
-	ov, ok := GetFunctionByIdWithoutError(overloadID)
-	fid, _ := DecodeOverloadID(overloadID)
-	return ok && !ov.volatile && !HasExecutionSideEffects(fid)
+	return ov.volatile || ov.sessionDependent
 }
 
 func (ov *overload) IsRealTimeRelated() bool {
@@ -594,7 +607,7 @@ func (ov *overload) IsRealTimeRelated() bool {
 // InvalidInSchema is the DDL admission policy, distinct from evaluation
 // volatility so definitions accepted by a released version remain replayable.
 func (ov *overload) InvalidInSchema() bool {
-	return (ov.volatile || ov.noFold || ov.realTimeRelated) && !ov.allowInSchema
+	return (ov.volatile || ov.realTimeRelated) && !ov.allowInSchema
 }
 
 func (ov *overload) IsAgg() bool {

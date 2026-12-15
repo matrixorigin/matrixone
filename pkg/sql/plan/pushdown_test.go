@@ -549,24 +549,40 @@ func TestLeftJoinOrFilterWithAndKeepsLeftJoin(t *testing.T) {
 	require.Len(t, cantPushdown, 1)
 }
 
-func TestJoinKeysKeepStatementStableFunctions(t *testing.T) {
-	for _, key := range []string{
-		"datediff(o.o_orderdate, '2000-01-01') = n.n_nationkey",
-		"inet_aton(o.o_clerk) = n.n_nationkey",
-		"unix_timestamp(o.o_orderdate) = n.n_nationkey",
+func TestJoinKeyEvaluationScope(t *testing.T) {
+	for _, tc := range []struct {
+		key     string
+		perPair bool
+	}{
+		{"o.o_orderkey + @delta = n.n_nationkey", false},
+		{"concat(database(), o.o_clerk) = n.n_name", false},
+		{"concat(user(), o.o_clerk) = n.n_name", false},
+		{"datediff(o.o_orderdate, '2000-01-01') = n.n_nationkey", false},
+		{"inet_aton(o.o_clerk) = n.n_nationkey", false},
+		{"unix_timestamp(o.o_orderdate) = n.n_nationkey", false},
+		{"o.o_orderkey + unix_timestamp() = n.n_nationkey", true},
+		{"o.o_orderkey + rand() = n.n_nationkey", true},
+		{"o.o_orderkey + cast(nextval('s') as signed) = n.n_nationkey", true},
 	} {
-		t.Run(key, func(t *testing.T) {
+		t.Run(tc.key, func(t *testing.T) {
 			p, err := runOneStmt(NewMockOptimizer(false), t,
-				"select count(*) from tpch.orders o join tpch.nation n on "+key)
+				"select count(*) from tpch.orders o join tpch.nation n on "+tc.key)
 			require.NoError(t, err)
 			q := p.GetQuery()
 			node := q.Nodes[q.Steps[0]]
+			var filters []*plan.Expr
 			for len(node.Children) == 1 {
+				filters = append(filters, node.FilterList...)
 				node = q.Nodes[node.Children[0]]
 			}
 			require.Equal(t, plan.Node_JOIN, node.NodeType)
-			require.Len(t, node.OnList, 1, "the equality must not become a filter over a cross join")
-			require.Equal(t, "=", node.OnList[0].GetF().GetFunc().GetObjName())
+			if tc.perPair {
+				require.Empty(t, node.OnList)
+				require.Len(t, filters, 1)
+			} else {
+				require.Empty(t, filters)
+				require.Len(t, node.OnList, 1, "a stable equality must remain a join key")
+			}
 		})
 	}
 }

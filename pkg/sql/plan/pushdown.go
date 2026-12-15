@@ -78,8 +78,21 @@ func splitPushdownFilters(node *plan.Node, filters []*plan.Expr) (push, keep []*
 	return push, keep
 }
 
+// Join side analysis handles column ownership and unsupported expression
+// forms. Check only executable calls here: parameters and session variables
+// are statement inputs, even when their values are unknown at plan time.
 func joinPredicateMayVary(expr *plan.Expr) bool {
-	return scalarMayVary(expr, function.RepeatableWithinStatement)
+	if fn := expr.GetF(); fn != nil {
+		if fn.Func == nil || function.EvaluationCountMatters(fn.Func.Obj) {
+			return true
+		}
+	}
+	for _, arg := range scalarExprChildren(expr) {
+		if joinPredicateMayVary(arg) {
+			return true
+		}
+	}
+	return false
 }
 
 func (builder *QueryBuilder) pushdownFilters(nodeID int32, filters []*plan.Expr, separateNonEquiConds bool) (int32, []*plan.Expr) {
