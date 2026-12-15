@@ -145,10 +145,16 @@ type AggFuncExec interface {
 	// Flush return the aggregation result.
 	Flush() ([]*vector.Vector, error)
 
-	// Serialize intermediate result to bytes.
+	// Spill: serialize groups to bytes, and read them back.
 	SaveIntermediateResult(cnt int64, flags [][]uint8, writer io.Writer) error
-	SaveIntermediateResultOfChunk(chunk int, writer io.Writer) error
 	UnmarshalFromReader(reader io.Reader, mp *mpool.MPool) error
+
+	// A partial result travels as batch columns, one row per group, after
+	// the group keys. PartialTypes are their types; PartialColumns appends a
+	// chunk's groups to them, and LoadPartial makes such columns the state.
+	PartialTypes() []types.Type
+	PartialColumns(chunk int, vecs []*vector.Vector, mp *mpool.MPool) error
+	LoadPartial(vecs []*vector.Vector, mp *mpool.MPool) error
 
 	// Size reports the bytes the executor's state currently retains.
 	Size() int64

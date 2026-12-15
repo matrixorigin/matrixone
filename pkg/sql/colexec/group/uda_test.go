@@ -100,7 +100,7 @@ func TestUdaPartialAndMerge(t *testing.T) {
 	partial.Free(proc, false, nil)
 
 	mergeChild := colexec.NewMockOperator().WithBatchs(partials)
-	merge := newMergeGroupOp([]aggexec.AggFuncExecExpression{udaSumAgg(t, 1, true)})
+	merge := newMergeGroupOf(partial, []aggexec.AggFuncExecExpression{udaSumAgg(t, 1, true)})
 	merge.AppendChild(mergeChild)
 	t.Cleanup(func() {
 		merge.Free(proc, false, nil)

@@ -73,7 +73,7 @@ const (
 	_ // reserved: was GroupAllocationSiteAggregateGrouping
 	GroupAllocationSiteAggregateArgumentCount
 	GroupAllocationSiteAggregateArgumentArena
-	GroupAllocationSitePartialOutput
+	_ // reserved: was GroupAllocationSitePartialOutput
 	GroupAllocationSiteSpillHashCodes
 	GroupAllocationSiteSpillFlags
 	GroupAllocationSiteSpillMetadata
@@ -325,6 +325,9 @@ type container struct {
 	// survive resident spills, because later partials and queued spill records
 	// still belong to that same hash-key domain.
 	mergePartialMetadataSet bool
+	// partialWidth is the number of aggregate state columns that follow the
+	// group keys in a partial result (MergeGroup); -1 until measured.
+	partialWidth int
 	// groupConcatSourceRowsUntrusted: this process does not know its rows'
 	// positions in the statement's input (a remote CN), so its GROUP_CONCAT
 	// entries carry no source row; their warnings number rows locally.
@@ -1293,6 +1296,12 @@ type MergeGroup struct {
 
 	PartialResults     []any
 	PartialResultTypes []types.T
+
+	// PartialHashMode and PartialKeyNullable describe the partial results'
+	// keys. They are the values the partial Group computes from the same
+	// plan node (Group.PartialHashMode).
+	PartialHashMode    int32
+	PartialKeyNullable bool
 }
 
 func (mergeGroup *MergeGroup) ExecProjection(proc *process.Process, input *batch.Batch) (*batch.Batch, error) {

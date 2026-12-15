@@ -104,17 +104,15 @@ func TestDenseMedianSingleGroup(t *testing.T) {
 		check(target)
 	}
 
-	// The intermediate and spill codecs, between dense and skiplist states.
+	// Partial columns and the spill codec, between dense and skiplist states.
 	for _, denseSource := range []bool{true, false} {
 		source := newExec(denseSource)
 		fill(source, 0, rows)
-		var whole, spill bytes.Buffer
-		require.NoError(t, source.SaveIntermediateResultOfChunk(0, &whole))
+		restored := newExec(!denseSource)
+		transferPartial(t, source, 0, restored, mp)
+		var spill bytes.Buffer
 		require.NoError(t, source.(SpillStateCodec).SaveSpillIntermediateRows(0, []int64{0}, &spill))
 		source.Free()
-
-		restored := newExec(!denseSource)
-		require.NoError(t, restored.UnmarshalFromReader(bytes.NewReader(whole.Bytes()), mp))
 		check(restored)
 
 		spilled := newExec(!denseSource)

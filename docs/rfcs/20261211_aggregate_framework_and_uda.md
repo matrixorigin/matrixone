@@ -399,10 +399,25 @@ All retired trailers, distinct tags (-1, -2, -3), legacy canonical keys and floa
 re-canonicalization are deleted (D9). Nothing persists this format, and in-cluster
 peers run the same binary.
 
-Later step (not required for UDA): send partial states as ordinary batch columns
-next to the group keys instead of `ExtraBuf` bytes. MergeGroup then becomes a group
-operator whose fill is `Combine`. This removes D10 entirely, but it touches
-remoterun and the merge operators, so it is a separate phase.
+That format is the spill format. Partial results do not use it (phase 6c): a
+partial Group sends its states as ordinary batch columns after the group keys,
+one row per group, instead of `ExtraBuf` bytes:
+
+- a state column goes as itself, in its declared type (a narrow decimal chunk is
+  widened first);
+- an Object column goes as a VARBINARY column holding each group's
+  `Codec.Marshal`, NULL for a group without an object;
+- a SavedArgs state goes as one VARBINARY column holding each group's saved
+  arguments.
+
+The executor's `PartialTypes`, `PartialColumns` and `LoadPartial` produce and
+consume these columns. MergeGroup splits a batch into its keys and the states
+of its aggregates, loads the states and combines them. The hash mode and key
+nullability that the header used to carry are computed by the partial Group
+from its plan node. Compile copies them to the MergeGroup it pairs with the
+Group, and they reach a remote CN in the pipeline's `Group` message. Remote
+batches are decoded, and their column types admitted, like any other batch.
+This removes D10.
 
 ### 2.3 Memory accounting and preflight
 
@@ -726,6 +741,80 @@ too: Starlark and Python return a tuple, jq an array.
 - **Effort.** Three grammar alternatives, an optional name in the return list, one
   AST node, a binder check and a branch in the function-call executor, all on top
   of phase 4's plumbing.
+
+### 4.2 Whole N-value results (phase 6d)
+
+Today a whole N-value call where a scalar is expected is a bind error. Phase 6d
+gives it a meaning. **A whole call `f(x)` is a row value, as `(f(x).1, ...,
+f(x).N)`.** It is not a new SQL type: no column, vector or wire type holds it, and
+it cannot be stored. MatrixOne already evaluates row constructors in the binder,
+by rewriting them into scalar expressions. 6d reuses that.
+
+**Where it is accepted:**
+
+- **Comparison**, against another N-value call or a row constructor of N items:
+  - `=`, `<=>`, `!=`, `<`, `<=`, `>`, `>=`. Each has the row semantics MatrixOne
+    already uses for `(a, b) op (c, d)`: element-wise, lexicographic for
+    ordering, and SQL NULL rules (`(1, NULL) = (1, 2)` is NULL).
+  - `IN` with a list of rows or a subquery of N columns.
+  - Arity must match. A mismatch is the existing "two tuples have different
+    length" error.
+- **Passing on, with `f(x).*`**, which spreads the N values into a list:
+  - **In a select list:** N columns. Each is named by its value name, or `f.k`
+    when the function has no names. The rows can then feed a derived table,
+    `INSERT ... SELECT`, a view or a CTE as ordinary columns.
+  - **In a function's argument list:** N arguments. Examples are
+    `combine(f(x).*, g(y).*)`, and a UDF taking an SFUNC's output, which is how
+    COMBINEFUNC and SFUNC are tested by hand.
+  - **In a row constructor:** `(f(x).*, z)` has N+1 items.
+- **Still a bind error:** anywhere else a single value is required (arithmetic,
+  a scalar argument, CAST, a select-list item without `.*`, ORDER BY, GROUP BY,
+  DISTINCT). The message keeps "use f(...).k to pick one" and adds "or
+  f(...).* to spread it". ORDER BY, GROUP BY and DISTINCT over a whole result
+  can be added later as N keys, with no new machinery.
+
+**Binding.** The binder knows N once the function resolves. It rewrites a whole
+call into the item list `f(x).1, ..., f(x).N` (`tree.ValueOf` nodes) *before*
+the row-constructor code runs. Comparison, IN and argument lists then need no
+new logic. `f(x).*` is a new grammar arm, `function_call '.' '*'`; the parser
+tests must show no new conflicts, and that `t.*` keeps its meaning. A SQL-body
+function expands straight to its expressions `e1 ... eN`, as §4.1 does for one
+value.
+
+**Evaluating once.** The rewrite produces N calls that differ only in
+`value_index`. Evaluated as written, a script UDF would run N times per row,
+and a non-deterministic one could return values from different calls. The
+expression compiler therefore groups the calls of one operator's expression
+list that have the same function, overload and argument expressions and differ
+only in `value_index`. Each group gets one `MultiExpressionExecutor` (§4,
+`newMultiOp`). The executor evaluates a batch once, over the rows of the first
+request, and keeps the N vectors until the next batch. Under short-circuit
+AND/OR and CASE, a later request asks for a subset of those rows and reuses
+them. A request for rows outside them re-evaluates. So a row that the query
+would skip is never evaluated, and no error can appear that would not appear
+today. Builtin and SQL-body calls are not grouped: the first have one value,
+and the second are inlined expressions.
+
+**Not in 6d:** a stored or declared row type (`CREATE TYPE`, a column of a
+composite type); a whole result as a UDA's return value (FINALFUNC stays
+single-valued); whole results across a remote boundary other than as their N
+scalar columns. The runtime carries none of these, so nothing in this design
+blocks adding them later.
+
+**Tests:**
+
+- parser: `.*` round trips, and no new conflicts;
+- binder:
+  - every accepted form and every refused form;
+  - arity errors;
+  - a SQL-body function;
+  - names in `.*` columns;
+- executor:
+  - a script UDF counted to run once per row under `=`, `<`, IN and `.*`;
+  - a short-circuit case (`x IS NOT NULL AND f(x) = (1, 2)`) never calls f on
+    a NULL row;
+  - a non-deterministic UDF yields consistent values;
+- BVT `udf/multi_value_whole.sql`.
 
 ## 5. User-defined aggregates
 
