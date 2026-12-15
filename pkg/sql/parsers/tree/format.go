@@ -42,6 +42,7 @@ type FmtCtx struct {
 	modeIndependentStringLiterals bool
 	byteExactBinaryLiterals       bool
 	paramExprOffset               bool
+	normalizeExprNames            bool
 	stringLiteralPositions        *[]StringLiteralPosition
 }
 
@@ -117,6 +118,12 @@ func WithModeIndependentStringLiterals() FmtCtxOption {
 
 func (ctx *FmtCtx) ModeIndependentStringLiterals() bool {
 	return ctx.modeIndependentStringLiterals
+}
+
+// WithNormalizedExprNames formats names as resolved by expression binding.
+// It is used for internal matching and leaves literal contents unchanged.
+func WithNormalizedExprNames() FmtCtxOption {
+	return func(ctx *FmtCtx) { ctx.normalizeExprNames = true }
 }
 
 // WithParamExprOffset includes a parameter's parser-assigned offset in its

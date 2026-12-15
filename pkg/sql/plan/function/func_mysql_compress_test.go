@@ -340,6 +340,72 @@ func TestCompressFunctionBinaryReturnTypes(t *testing.T) {
 	}
 }
 
+func TestMySQLCompressInputLimit(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	t.Cleanup(proc.Free)
+	// One backing allocation and one constant-vector row. A repeated byte
+	// makes the accepted boundary's output small.
+	input := bytes.Repeat([]byte{'A'}, types.MaxBlobLen+1)
+	vec, err := vector.NewConstBytes(types.T_blob.ToType(), input, 1, proc.Mp())
+	require.NoError(t, err)
+	defer vec.Free(proc.Mp())
+	require.True(t, compressionResult(t, proc, Compress, vec).IsNull(0))
+
+	frame, err := mysqlCompress(input[:types.MaxBlobLen], types.MaxBlobLen)
+	require.NoError(t, err)
+	got, err := compressedOriginalLength(frame, types.MaxBlobLen)
+	require.NoError(t, err)
+	require.Equal(t, uint32(types.MaxBlobLen), got)
+}
+
+func TestReleasedCompressionReaderBindings(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	blob := types.T_blob.ToType()
+	lengthInput := testutil.NewVector(4, blob, proc.Mp(), false,
+		[]string{"", "abc", "\xff\xff\xff\xff", "\xff\xff\xff\xff!"})
+	defer lengthInput.Free(proc.Mp())
+	fresh, err := GetFunctionByName(t.Context(), "uncompressed_length", []types.Type{blob})
+	require.NoError(t, err)
+	require.Equal(t, EncodeOverloadID(389, 4), fresh.GetEncodedOverloadID())
+	legacyLength, err := RunFunctionDirectly(proc, EncodeOverloadID(389, 0), []*vector.Vector{lengthInput}, 4)
+	require.NoError(t, err)
+	defer legacyLength.Free(proc.Mp())
+	require.True(t, legacyLength.IsNull(0))
+	require.True(t, legacyLength.IsNull(1))
+	require.False(t, legacyLength.IsNull(2))
+	require.Equal(t, []int64{0, 0, 0xffffffff, 0xffffffff}, vector.MustFixedColNoTypeCheck[int64](legacyLength))
+	freshLength, err := RunFunctionDirectly(proc, fresh.GetEncodedOverloadID(), []*vector.Vector{lengthInput}, 4)
+	require.NoError(t, err)
+	defer freshLength.Free(proc.Mp())
+	require.False(t, freshLength.IsNull(0))
+	require.Equal(t, []int64{0, 0, 0, int64(mysqlCompressedLengthMask)}, vector.MustFixedColNoTypeCheck[int64](freshLength))
+
+	// The raw stream contains three bytes, but its header advertises two.
+	// The release reads a prefix while the fresh raw fallback checks the full stream.
+	shortRaw := "\x02\x00\x00\x00\x00\x03\x00\xfc\xffabc\x03\x00"
+	frameInput := testutil.NewVector(4, blob, proc.Mp(), false, []string{"", "abc", "abcd", shortRaw})
+	defer frameInput.Free(proc.Mp())
+	fresh, err = GetFunctionByName(t.Context(), "uncompress", []types.Type{blob})
+	require.NoError(t, err)
+	require.Equal(t, EncodeOverloadID(388, 4), fresh.GetEncodedOverloadID())
+	legacyDecoded, err := RunFunctionDirectly(proc, EncodeOverloadID(388, 0), []*vector.Vector{frameInput}, 4)
+	require.NoError(t, err)
+	defer legacyDecoded.Free(proc.Mp())
+	require.True(t, legacyDecoded.IsNull(0))
+	require.True(t, legacyDecoded.IsNull(1))
+	require.True(t, legacyDecoded.IsNull(2))
+	require.Equal(t, "ab", string(legacyDecoded.GetBytesAt(3)))
+	freshDecoded, err := RunFunctionDirectly(proc, fresh.GetEncodedOverloadID(), []*vector.Vector{frameInput}, 4)
+	require.NoError(t, err)
+	defer freshDecoded.Free(proc.Mp())
+	require.False(t, freshDecoded.IsNull(0))
+	require.Empty(t, freshDecoded.GetBytesAt(0))
+	require.True(t, freshDecoded.IsNull(1))
+	require.True(t, freshDecoded.IsNull(2))
+	require.True(t, freshDecoded.IsNull(3))
+}
+
 func FuzzCompressedInputBounds(f *testing.F) {
 	f.Add([]byte{})
 	f.Add([]byte{1, 2, 3, 4})

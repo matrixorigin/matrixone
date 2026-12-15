@@ -194,7 +194,7 @@ func TestSQLCompressionOverloadContract(t *testing.T) {
 		{"uncompress_v2", 640, standard},
 	} {
 		offset := 0
-		if function.id == COMPRESS {
+		if function.id == COMPRESS || function.id == UNCOMPRESS {
 			offset = 4
 		}
 		require.Len(t, allSupportedFunctions[function.id].Overloads, offset+4)
@@ -239,6 +239,11 @@ func TestReleasedCompressionOverloads(t *testing.T) {
 		decoder, ok := GetFunctionByIdWithoutError(encodeOverloadID(388, i))
 		require.True(t, ok)
 		decode, _, _, _ := decoder.GetExecuteMethod()
+		require.Equal(t, raw, compressionResult(t, proc, decode, legacy).GetBytesAt(0))
+		require.True(t, compressionResult(t, proc, decode, encoded).IsNull(0))
+		decoder, ok = GetFunctionByIdWithoutError(encodeOverloadID(388, i+4))
+		require.True(t, ok)
+		decode, _, _, _ = decoder.GetExecuteMethod()
 		for _, frame := range []*vector.Vector{legacy, encoded} {
 			require.Equal(t, raw, compressionResult(t, proc, decode, frame).GetBytesAt(0))
 		}

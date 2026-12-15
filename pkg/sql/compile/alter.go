@@ -1829,9 +1829,18 @@ func (s *Scope) AlterTableCopy(c *Compile) (err error) {
 	}
 
 	// 3. Create the temporary replica; child references are transferred later.
+	inheritedGenerated := tree.InheritedGenerated(qry.GetTableDef())
+	for _, col := range qry.GetCopyTableDef().GetCols() {
+		if col.ColId == plan2.UnKnownColId {
+			// A DROP followed by ADD can reuse the old name and SQL.
+			delete(inheritedGenerated, sqlcompat.ToLower(col.Name))
+		}
+	}
 	createTmpOpts := executor.StatementOption{}.
 		WithInheritedEnumSetTypes(tree.InheritedEnumSetTypes(qry.GetCopyTableDef())).
 		WithInheritedDefaults(tree.InheritedDefaults(qry.GetCopyTableDef())).
+		WithInheritedChecks(tree.InheritedChecks(qry.GetTableDef())).
+		WithInheritedGenerated(inheritedGenerated).
 		WithReplacementTable(originRel.GetTableIdentity()).
 		WithSkipIndexTaskRegistration()
 	err = c.runSqlWithOptions(qry.CreateTmpTableSql, createTmpOpts)

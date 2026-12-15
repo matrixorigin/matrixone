@@ -356,7 +356,9 @@ func (s *storage) Redefine(
 			rs, err := txn.Exec(
 				sql,
 				replacement.WithInheritedEnumSetTypes(stmt.InheritedEnumSetTypes).
-					WithInheritedDefaults(stmt.InheritedDefaults),
+					WithInheritedDefaults(stmt.InheritedDefaults).
+					WithInheritedChecks(stmt.InheritedChecks).
+					WithInheritedGenerated(stmt.InheritedGenerated),
 			)
 			if err != nil {
 				return err
@@ -836,7 +838,9 @@ func (s *storage) createPartitionTable(
 				WithIgnoreForeignKey().
 				WithIgnorePublish().
 				WithInheritedEnumSetTypes(stmt.InheritedEnumSetTypes).
-				WithInheritedDefaults(stmt.InheritedDefaults),
+				WithInheritedDefaults(stmt.InheritedDefaults).
+				WithInheritedChecks(stmt.InheritedChecks).
+				WithInheritedGenerated(stmt.InheritedGenerated),
 		)
 		if err != nil {
 			return err
@@ -1061,6 +1065,8 @@ func inheritPartitionChecks(ctx context.Context, stmt *tree.CreateTable, def *pl
 
 func inheritPartitionColumns(ctx context.Context, stmt *tree.CreateTable, def *plan.TableDef) error {
 	stmt.InheritedDefaults = tree.InheritedDefaults(def)
+	stmt.InheritedChecks = tree.InheritedChecks(def)
+	stmt.InheritedGenerated = tree.InheritedGenerated(def)
 	stmt.InheritedEnumSetTypes = tree.InheritedEnumSetTypes(def)
 	if len(stmt.InheritedEnumSetTypes) == 0 {
 		return nil

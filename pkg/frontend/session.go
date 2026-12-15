@@ -420,8 +420,13 @@ func (ses *Session) setUserDefinedVarWithType(
 	ses.mu.Lock()
 	defer ses.mu.Unlock()
 	name = sqlcompat.ToLower(name)
+	ses.userDefinedVars[name] = newUserDefinedVar(value, sql, typ, ses.userDefinedVars[name])
+	return nil
+}
+
+func newUserDefinedVar(value any, sql string, typ types.Type, previous *UserDefinedVar) *UserDefinedVar {
 	if typ.Oid == types.T_any {
-		if previous := ses.userDefinedVars[name]; previous != nil {
+		if previous != nil {
 			typ = previous.Type
 		} else {
 			typ = types.T_text.ToType()
@@ -432,8 +437,7 @@ func (ses *Session) setUserDefinedVarWithType(
 	}
 	// A later assignment can make the variable NULL without changing its type.
 	typ.SetNotNull(false)
-	ses.userDefinedVars[name] = &UserDefinedVar{Value: value, Sql: sql, Type: typ}
-	return nil
+	return &UserDefinedVar{Value: value, Sql: sql, Type: typ}
 }
 
 // GetUserDefinedVar gets value of the user defined variable

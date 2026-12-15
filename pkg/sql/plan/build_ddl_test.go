@@ -202,7 +202,7 @@ func TestBuildCreateTableCheckConstraints(t *testing.T) {
 		return p.GetDdl().GetCreateTable().GetTableDef(), nil
 	}
 
-	t.Run("serialized compression checks bind the new writer and existing readers", func(t *testing.T) {
+	t.Run("serialized compression checks bind current overloads", func(t *testing.T) {
 		def, err := build("create table t(a varchar(30), check (uncompressed_length(compress(a)) >= 0), check (uncompress(compress(a)) is not null))", false)
 		require.NoError(t, err)
 		data, err := def.Marshal()
@@ -224,7 +224,7 @@ func TestBuildCreateTableCheckConstraints(t *testing.T) {
 			}))
 		}
 		require.Equal(t, map[string]int64{
-			"compress": 387<<32 | 4, "uncompress": 388 << 32, "uncompressed_length": 389 << 32,
+			"compress": 387<<32 | 4, "uncompress": 388<<32 | 4, "uncompressed_length": 389<<32 | 4,
 		}, seen)
 	})
 

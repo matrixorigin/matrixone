@@ -16,18 +16,24 @@ package partitionservice
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
 
+	"github.com/golang/mock/gomock"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/pb/partition"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/txn/storage/mem"
+	"github.com/matrixorigin/matrixone/pkg/util/executor"
+	mockexecutor "github.com/matrixorigin/matrixone/pkg/util/executor/test"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/stretchr/testify/require"
 )
 
@@ -295,4 +301,87 @@ func TestPartitionCreatePreservesCheckEnforcement(t *testing.T) {
 		_, err = parsePartitionCreate(t.Context(), def)
 		require.Error(t, err)
 	}
+}
+
+func TestPartitionCreatePreservesQuotedBoundChecksAndGenerated(t *testing.T) {
+	for _, method := range []string{"hash", "key"} {
+		t.Run(method, func(t *testing.T) {
+			const legacyCompress = int64(387) << 32
+			bound := &plan.Expr{Expr: &plan.Expr_F{F: &plan.Function{Func: &plan.ObjectRef{Obj: legacyCompress, ObjName: "compress"}}}}
+			def := &plan.TableDef{
+				Createsql: "create table t (id int, s varchar(64) constraint `my check` check (compress(s) is not null), " +
+					"g blob as (compress(s)) stored, constraint `a``b` check (compress(s) is not null)) partition by " + method + "(id) partitions 2",
+				Cols: []*plan.ColDef{
+					{Name: "id"}, {Name: "s"},
+					{Name: "g", GeneratedCol: &plan.GeneratedCol{Expr: bound, OriginString: "compress(s)", IsStored: true}},
+				},
+				Checks: []*plan.CheckDef{
+					{Name: "my check", Check: bound, OriginSql: "compress(s) is not null"},
+					{Name: "a`b", Check: bound, OriginSql: "compress(s) is not null"},
+				},
+			}
+			def.SetCheckEnforced("my check", false)
+			stmt, err := parsePartitionCreate(t.Context(), def)
+			require.NoError(t, err)
+			defer stmt.Free()
+			require.Equal(t, legacyCompress, stmt.InheritedChecks["my check"].Expr.GetF().Func.Obj)
+			require.Equal(t, legacyCompress, stmt.InheritedChecks["a`b"].Expr.GetF().Func.Obj)
+			require.Equal(t, legacyCompress, stmt.InheritedGenerated["g"].Expr.GetF().Func.Obj)
+			require.Equal(t, def.Cols, stmt.InheritedGenerated["g"].Columns)
+			sql := getPartitionTableCreateSQL(stmt, partition.Partition{PartitionTableName: "target"})
+			reparsed := getCreateTableStatement(t, sql)
+			defer reparsed.Free()
+			inline := reparsed.Defs[1].(*tree.ColumnTableDef).Attributes[0].(*tree.AttributeCheckConstraint)
+			require.Equal(t, "my check", inline.Name)
+			require.False(t, inline.Enforced)
+			require.Equal(t, "a`b", reparsed.Defs[3].(*tree.CheckIndex).ConstraintSymbol)
+
+			// Exercise the replacement CREATE used by HASH/KEY growth.
+			ctrl := gomock.NewController(t)
+			sqlExec := mockexecutor.NewMockSQLExecutor(ctrl)
+			txn := mockexecutor.NewMockTxnExecutor(ctrl)
+			sqlExec.EXPECT().ExecTxn(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
+				func(_ context.Context, run func(executor.TxnExecutor) error, _ executor.Options) error {
+					return run(txn)
+				},
+			)
+			txn.EXPECT().Txn().Return(nil)
+			txn.EXPECT().Use(def.DbName)
+			stop := errors.New("stop after checking the replacement CREATE")
+			txn.EXPECT().Exec(gomock.Any(), gomock.Any()).DoAndReturn(
+				func(sql string, opts executor.StatementOption) (executor.Result, error) {
+					replacement := getCreateTableStatement(t, sql)
+					defer replacement.Free()
+					require.EqualValues(t, 4, replacement.PartitionOption.PartBy.Num)
+					require.Same(t, bound, opts.InheritedChecks()["a`b"].Expr)
+					require.Same(t, bound, opts.InheritedGenerated()["g"].Expr)
+					return executor.Result{}, stop
+				},
+			)
+			grown := getCreateTableStatement(t, "create table grown (id int) partition by "+method+"(id) partitions 4")
+			defer grown.Free()
+			store := NewStorage("", sqlExec, partitionRebuildEngine{rel: partitionRebuildRelation{def: def}})
+			require.ErrorIs(t, store.Redefine(defines.AttachAccountId(t.Context(), 0), def.TblId, grown.PartitionOption, nil), stop)
+		})
+	}
+}
+
+type partitionRebuildEngine struct {
+	engine.Engine
+	rel engine.Relation
+}
+
+func (e partitionRebuildEngine) GetRelationById(context.Context, client.TxnOperator, uint64) (string, string, engine.Relation, error) {
+	return "", "", e.rel, nil
+}
+
+type partitionRebuildRelation struct {
+	engine.Relation
+	def *plan.TableDef
+}
+
+func (r partitionRebuildRelation) GetTableDef(context.Context) *plan.TableDef { return r.def }
+
+func (r partitionRebuildRelation) GetTableIdentity() defines.TableIdentity {
+	return defines.TableIdentity{}
 }

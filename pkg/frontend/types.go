@@ -921,6 +921,7 @@ type rootSQLSource struct {
 type ExecCtx struct {
 	reqCtx                 context.Context
 	boundUserVariableTypes []userVariableTypeDependency
+	setVariables           *setVariableOverlay
 	selectExecutionLimit   *selectExecutionLimit
 	prepareStmt            *PrepareStmt
 	runResult              *util.RunResult

@@ -77,39 +77,43 @@ func wkbConstructor(id int, fn executeLogicOfOverload) FuncNew {
 	}
 }
 
-func versionedCompressBuiltin() FuncNew {
-	legacy := compressionBuiltin(COMPRESS, compressLegacy)
-	current := compressionBuiltin(COMPRESS, Compress)
-	// The first four ordinals are already stored in bound schema expressions.
-	const firstZlib = 4
-	for i := range current.Overloads {
-		current.Overloads[i].overloadId += firstZlib
+// Versioned schema functions retain the published ordinals for execution.
+// New expressions match only the current signatures, including implicit casts.
+func versionedCompressionBuiltin(id int, legacy, current executeLogicOfOverload) FuncNew {
+	fn := compressionBuiltin(id, legacy)
+	latest := compressionBuiltin(id, current).Overloads
+	firstCurrent := len(fn.Overloads)
+	for i := range latest {
+		latest[i].overloadId += firstCurrent
 	}
-	current.Overloads = append(legacy.Overloads, current.Overloads...)
-	current.checkFn = func(overloads []overload, inputs []types.Type) checkResult {
-		result := fixedTypeMatch(overloads[firstZlib:], inputs)
+	fn.Overloads = append(fn.Overloads, latest...)
+	fn.checkFn = func(overloads []overload, inputs []types.Type) checkResult {
+		result := fixedTypeMatch(overloads[firstCurrent:], inputs)
 		if result.status == succeedMatched || result.status == succeedWithCast {
-			result.idx += firstZlib
+			result.idx += firstCurrent
 		}
 		return result
 	}
-	return current
+	return fn
 }
 
 func compressionBuiltin(id int, fn executeLogicOfOverload) FuncNew {
 	// Overload order is part of the catalog format.
 	inputs := [...]types.T{types.T_varchar, types.T_char, types.T_text, types.T_blob}
-	// UNCOMPRESS has always placed BLOB first. Both V2 functions use
-	// COMPRESS order. Keep the four ordinals readable across branches.
-	if id == UNCOMPRESS {
+	resultType := types.T_blob.ToType()
+	switch id {
+	case UNCOMPRESS, UNCOMPRESSED_LENGTH:
 		inputs = [...]types.T{types.T_blob, types.T_varchar, types.T_char, types.T_text}
+	}
+	if id == UNCOMPRESSED_LENGTH {
+		resultType = types.T_int64.ToType()
 	}
 	overloads := make([]overload, 0, len(inputs))
 	for i, typ := range inputs {
 		overloads = append(overloads, overload{
 			overloadId: i,
 			args:       []types.T{typ},
-			retType:    func([]types.Type) types.Type { return types.T_blob.ToType() },
+			retType:    func([]types.Type) types.Type { return resultType },
 			newOp:      func() executeLogicOfOverload { return fn },
 		})
 	}
@@ -3457,61 +3461,11 @@ var supportedStringBuiltIns = []FuncNew{
 		},
 	},
 
-	versionedCompressBuiltin(),
-	compressionBuiltin(UNCOMPRESS, Uncompress),
+	versionedCompressionBuiltin(COMPRESS, compressLegacy, Compress),
+	versionedCompressionBuiltin(UNCOMPRESS, uncompressLegacy, Uncompress),
+	versionedCompressionBuiltin(UNCOMPRESSED_LENGTH, uncompressedLengthLegacy, UncompressedLength),
 	compressionBuiltin(COMPRESS_V2, CompressV2),
 	compressionBuiltin(UNCOMPRESS_V2, UncompressV2),
-
-	// uncompressed_length
-	{
-		functionId: UNCOMPRESSED_LENGTH,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			{
-				overloadId: 0,
-				args:       []types.T{types.T_blob},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_int64.ToType()
-				},
-				newOp: func() executeLogicOfOverload {
-					return UncompressedLength
-				},
-			},
-			{
-				overloadId: 1,
-				args:       []types.T{types.T_varchar},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_int64.ToType()
-				},
-				newOp: func() executeLogicOfOverload {
-					return UncompressedLength
-				},
-			},
-			{
-				overloadId: 2,
-				args:       []types.T{types.T_char},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_int64.ToType()
-				},
-				newOp: func() executeLogicOfOverload {
-					return UncompressedLength
-				},
-			},
-			{
-				overloadId: 3,
-				args:       []types.T{types.T_text},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_int64.ToType()
-				},
-				newOp: func() executeLogicOfOverload {
-					return UncompressedLength
-				},
-			},
-		},
-	},
 
 	// random_bytes
 	{

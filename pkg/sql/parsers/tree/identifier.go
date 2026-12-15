@@ -123,7 +123,11 @@ func (node *UnresolvedName) ColNameOrigin() string {
 
 func (node *UnresolvedName) Format(ctx *FmtCtx) {
 	for i := node.NumParts - 1; i >= 0; i-- {
-		ctx.WriteIdentifier(Identifier(node.CStrParts[i].Origin()))
+		name := node.CStrParts[i].Origin()
+		if ctx.normalizeExprNames {
+			name = node.CStrParts[i].Compare()
+		}
+		ctx.WriteIdentifier(Identifier(name))
 		if i > 0 {
 			ctx.WriteByte('.')
 		}

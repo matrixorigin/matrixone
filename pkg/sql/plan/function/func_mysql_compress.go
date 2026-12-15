@@ -79,8 +79,8 @@ func mysqlCompress(data []byte, maxResultSize int) ([]byte, error) {
 	if len(data) == 0 {
 		return []byte{}, nil
 	}
-	if uint64(len(data)) > uint64(mysqlCompressedLengthMask) {
-		return nil, moerr.NewInternalErrorNoCtxf("input length %d exceeds MySQL COMPRESS length limit", len(data))
+	if len(data) > types.MaxBlobLen {
+		return nil, io.ErrShortBuffer
 	}
 	if maxResultSize <= 4 {
 		return nil, io.ErrShortBuffer
@@ -192,4 +192,67 @@ func Uncompress(parameters []*vector.Vector, result vector.FunctionResultWrapper
 		}
 		return decoded, nil
 	}, selectList)
+}
+
+// uncompressLegacy retains the release's single raw-DEFLATE Read. In
+// particular, it returns NULL for empty input and can return the advertised
+// prefix without reading the rest of the stream.
+func uncompressLegacy(parameters []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int, selectList *FunctionSelectList) error {
+	return opUnaryBytesToBytesWithNullOnError(parameters, result, length, readReleasedCompressed, selectList)
+}
+
+func readReleasedCompressed(data []byte) ([]byte, error) {
+	if len(data) < 5 {
+		return nil, io.ErrUnexpectedEOF
+	}
+	originalLen := binary.LittleEndian.Uint32(data[:4])
+	// A single Go 1.26 flate Read returns at most one 32 KiB history
+	// window. Larger lengths could only have failed the release's n check.
+	if originalLen > 32<<10 {
+		return nil, io.ErrUnexpectedEOF
+	}
+	reader := flate.NewReader(bytes.NewReader(data[4:]))
+	decompressed := make([]byte, originalLen)
+	n, err := reader.Read(decompressed)
+	_ = reader.Close()
+	if err != nil && err != io.EOF {
+		return nil, err
+	}
+	if n != len(decompressed) {
+		return nil, io.ErrUnexpectedEOF
+	}
+	return decompressed, nil
+}
+
+func UncompressedLength(parameters []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int, selectList *FunctionSelectList) error {
+	return readCompressedLengths(parameters[0], result, length, selectList, false)
+}
+
+func uncompressedLengthLegacy(parameters []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int, selectList *FunctionSelectList) error {
+	return readCompressedLengths(parameters[0], result, length, selectList, true)
+}
+
+func readCompressedLengths(input *vector.Vector, result vector.FunctionResultWrapper, length int, selectList *FunctionSelectList, legacy bool) error {
+	source := vector.GenerateFunctionStrParameter(input)
+	rs := vector.MustFunctionResult[int64](result)
+	for i := uint64(0); i < uint64(length); i++ {
+		isNull := selectList.IgnoreAllRow() || selectList.Contains(i)
+		var originalLen uint32
+		if !isNull {
+			data, null := source.GetStrValue(i)
+			isNull = null
+			if !isNull && legacy {
+				isNull = len(data) < 4
+				if !isNull {
+					originalLen = binary.LittleEndian.Uint32(data[:4])
+				}
+			} else if !isNull && len(data) > 4 {
+				originalLen = binary.LittleEndian.Uint32(data[:4]) & mysqlCompressedLengthMask
+			}
+		}
+		if err := rs.Append(int64(originalLen), isNull); err != nil {
+			return err
+		}
+	}
+	return nil
 }

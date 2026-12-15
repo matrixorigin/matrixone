@@ -23,7 +23,6 @@ import (
 	"crypto/sha1"
 	"crypto/sha256"
 	"encoding/base64"
-	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -6239,45 +6238,6 @@ func Decode(parameters []*vector.Vector, result vector.FunctionResultWrapper, pr
 		data, nullData := source.GetStrValue(i)
 		keyData, nullKey := key.GetStrValue(i)
 		if err := decodeByAES(data, keyData, nullData || nullKey, rs); err != nil {
-			return err
-		}
-	}
-
-	return nil
-}
-
-// UncompressedLength: UNCOMPRESSED_LENGTH(compressed_string) - Returns the length that the compressed string had before being compressed
-// Reads the first 4 bytes (little-endian) from the compressed string
-func UncompressedLength(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
-	source := vector.GenerateFunctionStrParameter(parameters[0])
-	rs := vector.MustFunctionResult[int64](result)
-
-	rowCount := uint64(length)
-	for i := uint64(0); i < rowCount; i++ {
-		if selectList.IgnoreAllRow() || selectList.Contains(i) {
-			if err := rs.Append(0, true); err != nil {
-				return err
-			}
-			continue
-		}
-
-		data, null := source.GetStrValue(i)
-		if null {
-			if err := rs.Append(0, true); err != nil {
-				return err
-			}
-			continue
-		}
-
-		if len(data) <= 4 {
-			if err := rs.Append(0, false); err != nil {
-				return err
-			}
-			continue
-		}
-
-		originalLen := binary.LittleEndian.Uint32(data[0:4]) & mysqlCompressedLengthMask
-		if err := rs.Append(int64(originalLen), false); err != nil {
 			return err
 		}
 	}

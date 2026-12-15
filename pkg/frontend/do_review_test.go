@@ -189,6 +189,40 @@ func TestMultiAssignmentSetUsesPreviousValues(t *testing.T) {
 	check("@a = 25 and @b = 26")
 }
 
+func TestPreparedSetValidatesBeforePublishing(t *testing.T) {
+	for _, protocol := range []string{"text", "binary"} {
+		t.Run(protocol, func(t *testing.T) {
+			ses, wire := newScalarSQLTestSession(t, 44)
+			scalarSQL(t, ses, wire, "set @p = 19, @a = 6, @b = 2, session lock_wait_timeout = 17")
+			execute := func(sql string) error {
+				t.Helper()
+				if protocol == "text" {
+					scalarSQL(t, ses, wire, "prepare p from '"+sql+"'")
+					_, err := scalarSQLRequest(t, ses, wire, COM_QUERY, []byte("execute p using @p"))
+					return err
+				}
+				prepare, err := scalarSQLRequest(t, ses, wire, COM_STMT_PREPARE, []byte(sql))
+				require.NoError(t, err)
+				require.NotEmpty(t, prepare)
+				require.GreaterOrEqual(t, len(prepare[0]), 5)
+				id := binary.LittleEndian.Uint32(prepare[0][1:])
+				payload := binary.LittleEndian.AppendUint32(nil, id)
+				payload = append(payload, 0, 1, 0, 0, 0, 0, 1, byte(defines.MYSQL_TYPE_LONG), 0)
+				payload = binary.LittleEndian.AppendUint32(payload, 19)
+				_, err = scalarSQLRequest(t, ses, wire, COM_STMT_EXECUTE, payload)
+				return err
+			}
+
+			require.Error(t, execute("set @a = ?, session lock_wait_timeout = null"))
+			require.Error(t, execute("set session lock_wait_timeout = 18, @a = ?, session lock_wait_timeout = null"))
+			requireScalarText(t, scalarSQL(t, ses, wire, "select @a = 6 and @b = 2 and @@lock_wait_timeout = 17"), "1")
+
+			require.NoError(t, execute("set @a = ?, @b = @a, session lock_wait_timeout = @b, @c = @@lock_wait_timeout"))
+			requireScalarText(t, scalarSQL(t, ses, wire, "select @a = 19 and @b = 19 and @c = 19 and @@lock_wait_timeout = 19"), "1")
+		})
+	}
+}
+
 func TestPreparedDoKeepsBothProtocolBindings(t *testing.T) {
 	ses, wire := newScalarSQLTestSession(t, 41)
 	const sql = "do @a := ?, @b := ?"

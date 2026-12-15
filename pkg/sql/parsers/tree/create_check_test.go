@@ -12,19 +12,37 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package tree
+package tree_test
 
 import (
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/stretchr/testify/require"
 )
 
 func TestPartitionCheckFormatting(t *testing.T) {
-	check := NewCheckIndex(NewUnresolvedColName("flag"), false)
+	check := tree.NewCheckIndex(tree.NewUnresolvedColName("flag"), false)
 	defer check.Free()
-	require.Equal(t, "check (flag) not enforced", String(check, dialect.MYSQL))
+	require.Equal(t, "check (flag) not enforced", tree.String(check, dialect.MYSQL))
 	check.Enforced = true
-	require.Equal(t, "check (flag) enforced", String(check, dialect.MYSQL))
+	require.Equal(t, "check (flag) enforced", tree.String(check, dialect.MYSQL))
+}
+
+func TestCheckNamesRoundTrip(t *testing.T) {
+	sql := "create table t(v int constraint `my check` check (v > 0), constraint `a``b` check (v < 10))"
+	stmt, err := mysql.ParseOne(t.Context(), sql, 1)
+	require.NoError(t, err)
+	defer stmt.Free()
+	formatted := tree.String(stmt, dialect.MYSQL)
+	require.Contains(t, formatted, "constraint `my check` check")
+	require.Contains(t, formatted, "constraint `a``b` check")
+	roundTrip, err := mysql.ParseOne(t.Context(), formatted, 1)
+	require.NoError(t, err)
+	defer roundTrip.Free()
+	defs := roundTrip.(*tree.CreateTable).Defs
+	require.Equal(t, "my check", defs[0].(*tree.ColumnTableDef).Attributes[0].(*tree.AttributeCheckConstraint).Name)
+	require.Equal(t, "a`b", defs[1].(*tree.CheckIndex).ConstraintSymbol)
 }

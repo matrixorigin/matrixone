@@ -933,6 +933,13 @@ func handleCmdFieldList(ses FeSession, execCtx *ExecCtx, icfl *InternalCmdFieldL
 	return err
 }
 
+// Only the scalar SELECTs in one prepared SET can see these assignments.
+type setVariableOverlay struct {
+	user    map[string]*UserDefinedVar
+	session map[string]any
+	global  map[string]any
+}
+
 func doSetVar(
 	ses *Session,
 	execCtx *ExecCtx,
@@ -1005,28 +1012,55 @@ func doSetVar(
 		}
 		return nil
 	}
-	// Both prepared protocols expose earlier assignments to later expressions.
-	if preparedExpression {
-		for _, assign := range assignments {
-			var pending setValue
-			if err := evaluate(assign, &pending); err != nil {
-				return err
-			}
-			if err := apply(assign, pending); err != nil {
-				return err
-			}
-		}
-		return nil
-	}
-
-	// Direct SET reads the pre-statement values. Apply fallible system
-	// setters before publishing any staged user variables.
+	// Validate every assignment before applying any setter. Prepared SET
+	// expressions can read earlier staged values, including their types.
 	values := make([]setValue, len(assignments))
+	var staged *setVariableOverlay
+	if preparedExpression && len(assignments) > 1 {
+		staged = &setVariableOverlay{
+			user:    make(map[string]*UserDefinedVar),
+			session: make(map[string]any),
+			global:  make(map[string]any),
+		}
+		previous := execCtx.setVariables
+		execCtx.setVariables = staged
+		defer func() { execCtx.setVariables = previous }()
+	}
 	for i, assign := range assignments {
-		if err := evaluate(assign, &values[i]); err != nil {
+		pending := &values[i]
+		if err := evaluate(assign, pending); err != nil {
 			return err
 		}
+		if staged == nil {
+			continue
+		}
+		switch {
+		case assign.SetNames:
+			for _, name := range []string{"character_set_client", "character_set_connection", "character_set_results"} {
+				staged.session[name] = pending.charset
+			}
+			staged.session["collation_connection"] = pending.collation
+		case assign.System:
+			name := canonicalSystemVariableName(assign.Name)
+			if assign.Global {
+				staged.global[name] = pending.value
+			} else {
+				staged.session[name] = pending.value
+			}
+		default:
+			name := sqlcompat.ToLower(assign.Name)
+			previous := staged.user[name]
+			if previous == nil && pending.userType.Oid == types.T_any {
+				var err error
+				previous, err = ses.lookupUserDefinedVar(name)
+				if err != nil {
+					return err
+				}
+			}
+			staged.user[name] = newUserDefinedVar(pending.value, sql, pending.userType, previous)
+		}
 	}
+	// Apply fallible system setters before publishing any user variables.
 	for _, system := range []bool{true, false} {
 		for i, assign := range assignments {
 			if (assign.SetNames || assign.System) == system {

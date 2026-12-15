@@ -16,7 +16,7 @@ design review. Unrelated PHP fixes are outside this record.
 
 ## 2. Review boundary and compatibility contract
 
-This maintenance record describes the production code tested at `304c717d45`.
+This maintenance record covers CHECK enforcement and the Round 3 upgrade fixes.
 Review this file at its immutable revision before approving #34675.
 The reference behavior is
 MySQL 8.0 named CHECK enforcement, including error 3819 for a false predicate.
@@ -51,13 +51,33 @@ mixed-version interpretation conflict. Deployment requires full shutdown.
 
 ### Preserve the meaning of bound expressions
 
-A stored CHECK can depend on the exact bytes of COMPRESS. The 4.2.9
-overloads 387/0–3 retain their raw DEFLATE writer for varchar, char, text
-and blob. The binder selects 387/4–7 for new MySQL zlib expressions.
-UNCOMPRESS 388/0–3 decodes both. A dual reader alone cannot preserve a
-predicate that examines the encoded prefix. Reserve the new overloads on
-main before supporting an upgrade there. This is a separate compatibility
-requirement from the view decoder's mode number.
+A stored CHECK, DEFAULT or generated expression can depend on the encoded
+bytes, decoded bytes or length returned by the released function.
+
+| Function | Argument order | v4.2.9 overloads | Fresh SQL overloads |
+| --- | --- | --- | --- |
+| COMPRESS | varchar, char, text, blob | 387/0–3, raw DEFLATE | 387/4–7, MySQL zlib |
+| UNCOMPRESS | blob, varchar, char, text | 388/0–3, a single raw DEFLATE read, NULL on empty input | 388/4–7, zlib or complete raw DEFLATE, empty result on empty input |
+| UNCOMPRESSED_LENGTH | blob, varchar, char, text | 389/0–3, NULL below four bytes, full 32-bit header otherwise | 389/4–7, zero through four bytes, masked 30-bit header otherwise |
+| COMPRESS_V2 | varchar, char, text, blob | — | 639/0–3 |
+| UNCOMPRESS_V2 | varchar, char, text, blob | — | 640/0–3 |
+
+v4.2.9 consequently treats an empty BLOB as UNKNOWN in a CHECK that
+requires its uncompressed length to be positive. Fresh SQL sees zero.
+The fresh COMPRESS and UNCOMPRESS paths share the 64 MiB decoded size limit.
+Reserve 387/4–7, 388/4–7 and 389/4–7 on main with identical semantics before
+supporting an upgrade there. Keep those reservations separate from the view
+decoder's mode number.
+
+COPY and HASH or KEY partition growth pass the original bound CHECK and
+generated expressions through the internal CREATE options. Match CHECKs by
+constraint name and normalized predicate SQL. Match generated expressions by
+column name and normalized SQL. Copy the bound expression and translate each
+column reference from its original position through the column's name to the
+target position. A missing or changed referenced column type triggers a fresh
+bind, as do added expressions and changes to the expression SQL. The textual
+CREATE supplies enforcement and generated storage mode. Child partitions
+inherit the replacement table's already-bound expressions.
 
 ### Refresh every tenant's stored view
 
@@ -129,7 +149,9 @@ The stopped upgrade used the official v4.2.9 tag and one data directory
 through three clean starts. Both sys and tenant_u34450 used the same
 database, table and constraint names. The initial run on `f8639cfae1`
 returned duplicate CHECK rows in sys. The account filter above resolved
-that failure. The following results are from `304c717d45`.
+that failure. The following initial results are from `304c717d45`. The Round 3
+receipt records the separate stopped-upgrade rerun with compression COPY and
+partition-growth checks.
 
 | Boundary | Observed result |
 | --- | --- |

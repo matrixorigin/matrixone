@@ -18,8 +18,15 @@ import (
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
 )
 
@@ -106,5 +113,112 @@ func TestRecoverLegacyDisabledChecks(t *testing.T) {
 		require.Len(t, source.Checks, 1)
 		require.Empty(t, source.EnforcedChecks())
 		require.Len(t, source.NotEnforcedChecks(), 1)
+	}
+}
+
+func TestAlterCopyPreservesBoundCheckAndGenerated(t *testing.T) {
+	mock := NewMockOptimizer(false)
+	parse := func(t *testing.T, sql string) tree.Statement {
+		t.Helper()
+		stmt, err := mysql.ParseOne(t.Context(), sql, 1)
+		require.NoError(t, err)
+		t.Cleanup(stmt.Free)
+		return stmt
+	}
+	build := func(t *testing.T, stmt tree.Statement) *plan.Plan {
+		t.Helper()
+		p, err := BuildPlan(mock.CurrentContext(), stmt, false)
+		require.NoError(t, err)
+		return p
+	}
+	const prefix = "left(hex(compress(s)), 10)"
+	const legacyCheck = "constraint legacy_ck check (" + prefix + " = '2800000072')"
+	source := build(t, parse(t, "create table source_t(id int primary key, drop_me int, move_me int, s varchar(64), g varchar(10) as ("+
+		prefix+") stored, "+legacyCheck+")")).GetDdl().GetCreateTable().GetTableDef()
+	source.TblId = 716
+	source.SetCheckEnforced("legacy_ck", false)
+	mock.ctxt.objects["source_t"] = &plan.ObjectRef{SchemaName: "tpch", ObjName: "source_t", Obj: int64(source.TblId)}
+	mock.ctxt.tables["source_t"] = source
+
+	inspect := func(t *testing.T, expr *plan.Expr, slot, col int32, makeLegacy bool) {
+		t.Helper()
+		compress, refs := 0, 0
+		require.NoError(t, visitPlanExprTree(expr, func(node *plan.Expr) error {
+			if f := node.GetF().GetFunc(); f.GetObjName() == "compress" {
+				require.Equal(t, function.EncodeOverloadID(387, slot), f.Obj)
+				compress++
+				if makeLegacy {
+					f.Obj = function.EncodeOverloadID(387, 0)
+				}
+			}
+			if ref := node.GetCol(); ref != nil {
+				require.Equal(t, col, ref.ColPos)
+				refs++
+			}
+			return nil
+		}))
+		require.Equal(t, 1, compress)
+		require.Equal(t, 1, refs)
+	}
+	inspect(t, source.Checks[0].Check, 4, 3, true)
+	inspect(t, source.Cols[4].GeneratedCol.Expr, 4, 3, true)
+
+	for _, tc := range []struct {
+		alter string
+		pos   int32
+	}{
+		{"alter check legacy_ck enforced", 3},
+		{"drop column drop_me, add column padding int first, modify column move_me int after g, alter check legacy_ck enforced", 2},
+	} {
+		alter := build(t, parse(t, "alter table source_t "+tc.alter+", algorithm=copy")).GetDdl().GetAlterTable()
+		stmt := parse(t, alter.CreateTmpTableSql).(*tree.CreateTable)
+		stmt.InheritedChecks = tree.InheritedChecks(alter.TableDef)
+		stmt.InheritedGenerated = tree.InheritedGenerated(alter.TableDef)
+		target := build(t, stmt).GetDdl().GetCreateTable().GetTableDef()
+		require.Len(t, target.EnforcedChecks(), 1)
+		check := target.Checks[0].Check
+		inspect(t, check, 0, tc.pos, false)
+		inspect(t, target.Cols[tc.pos+1].GeneratedCol.Expr, 0, tc.pos, false)
+
+		proc := testutil.NewProcess(t)
+		defer proc.Free()
+		row := batch.NewWithSize(len(target.Cols))
+		vec, err := vector.NewConstBytes(types.T_varchar.ToType(), []byte("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"), 1, proc.Mp())
+		require.NoError(t, err)
+		defer vec.Free(proc.Mp())
+		row.Vecs[tc.pos] = vec
+		row.SetRowCount(1)
+		eval, err := colexec.NewExpressionExecutor(proc, check)
+		require.NoError(t, err)
+		defer eval.Free()
+		result, err := eval.Eval(proc, []*batch.Batch{row}, nil)
+		require.NoError(t, err)
+		require.False(t, result.IsNull(0))
+		require.Equal(t, []bool{true}, vector.MustFixedColNoTypeCheck[bool](result))
+	}
+	inspect(t, source.Checks[0].Check, 0, 3, false)
+	inspect(t, source.Cols[4].GeneratedCol.Expr, 0, 3, false)
+	require.Empty(t, source.EnforcedChecks())
+
+	for _, tc := range []struct {
+		name, sql string
+		want      int32
+	}{
+		{"new check", "create table t(s varchar(64), constraint new_ck check (" + prefix + " = '2800000078'))", 4},
+		{"changed check", "create table t(s varchar(64), constraint legacy_ck check (" + prefix + " = '2800000078'))", 4},
+		{"changed input type", "create table t(s varchar(32), g varchar(10) as (" + prefix + ") stored, " + legacyCheck + ")", 4},
+		{"normalized SQL", "create table t(s varchar(64), g varchar(10) as ( LEFT( HEX( COMPRESS(S)),10) ) stored, " +
+			"constraint LEGACY_CK check ( LEFT( HEX( COMPRESS(S)),10) = '2800000072' ))", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stmt := parse(t, tc.sql).(*tree.CreateTable)
+			stmt.InheritedChecks = tree.InheritedChecks(source)
+			stmt.InheritedGenerated = tree.InheritedGenerated(source)
+			def := build(t, stmt).GetDdl().GetCreateTable().GetTableDef()
+			inspect(t, def.Checks[0].Check, tc.want, 0, false)
+			if expr := def.Cols[1].GetGeneratedCol().GetExpr(); expr != nil {
+				inspect(t, expr, tc.want, 0, false)
+			}
+		})
 	}
 }
