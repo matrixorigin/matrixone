@@ -1656,7 +1656,7 @@ func buildTablePairFromItem(
 		return
 	}
 
-	if item.Kind == "v" {
+	if catalog.IsCatalogOnlyRelation(item.Kind) {
 		return
 	}
 
@@ -2349,7 +2349,7 @@ func (d *dynamicCtx) gamaInsertNewTables(
 			return
 		}
 
-		if strings.ToLower(string(val.([]byte))) == "v" {
+		if catalog.IsCatalogOnlyRelation(string(val.([]byte))) {
 			continue
 		}
 

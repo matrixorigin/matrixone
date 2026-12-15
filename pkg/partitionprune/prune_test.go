@@ -500,3 +500,21 @@ func TestPrunePreservesOtherPartitionColumns(t *testing.T) {
 		}
 	}
 }
+
+func TestRemapPartitionColumnsPreservesCatalogPredicate(t *testing.T) {
+	col := func(pos int32) *plan.Expr {
+		return &plan.Expr{Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: pos}}}
+	}
+	predicate := &plan.Expr{Expr: &plan.Expr_F{F: &plan.Function{
+		Args: []*plan.Expr{col(2), col(0), col(2)},
+	}}}
+	meta := partition.PartitionMetadata{Partitions: []partition.Partition{{Expr: predicate}}}
+	mapped, err := RemapPartitionColumns(t.Context(), meta, map[int32]int32{0: 5, 2: 2})
+	require.NoError(t, err)
+	for i, want := range []int32{2, 5, 2} {
+		require.Equal(t, want, mapped.Partitions[0].Expr.GetF().Args[i].GetCol().ColPos)
+	}
+	require.Equal(t, int32(0), predicate.GetF().Args[1].GetCol().ColPos)
+	_, err = RemapPartitionColumns(t.Context(), meta, map[int32]int32{2: 2})
+	require.ErrorContains(t, err, "missing partition routing column")
+}

@@ -61,6 +61,8 @@ type graphDependencyContext struct {
 	query *plan.Query
 }
 
+func (c *graphDependencyContext) unwrapCompilerContext() CompilerContext { return c.CompilerContext }
+
 func (c *graphDependencyContext) ResolvePersistentRelation(db, name string, snapshot *Snapshot) (*ObjectRef, *TableDef, error) {
 	obj, def, err := resolvePersistentRelation(c.CompilerContext, db, name, snapshot)
 	if err == nil && obj != nil && def != nil {

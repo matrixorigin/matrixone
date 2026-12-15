@@ -489,7 +489,9 @@ var icebergCatalogDependencySpecs = []icebergCatalogDependencySpec{
 		table: sqliceberg.TablePublishJobs,
 		label: "publish jobs",
 		whereClause: func(accountID uint32, catalogID uint64) string {
-			return fmt.Sprintf("account_id = %d and target_catalog_id = %d", accountID, catalogID)
+			// A confirmed commit leaves audit history keyed by the original
+			// catalog ID. Other states can still need the catalog for recovery.
+			return fmt.Sprintf("account_id = %d and target_catalog_id = %d and status <> 'committed'", accountID, catalogID)
 		},
 	},
 	{

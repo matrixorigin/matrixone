@@ -235,6 +235,17 @@ func (c *Cache[K, V]) Size(key K) (int64, bool) {
 
 // Delete removes key.
 func (c *Cache[K, V]) Delete(ctx context.Context, key K) {
+	c.delete(ctx, key, false)
+}
+
+// DeleteAfterRemoval removes a key whose external resource has already been
+// safely removed by its owner. It still performs accounting/postEvict, but
+// does not schedule the physical removal a second time through prepareEvict.
+func (c *Cache[K, V]) DeleteAfterRemoval(ctx context.Context, key K) {
+	c.delete(ctx, key, true)
+}
+
+func (c *Cache[K, V]) delete(ctx context.Context, key K, alreadyRemoved bool) {
 	s := c.shardOf(key)
 	s.mu.Lock()
 	e := s.items[key]
@@ -244,7 +255,13 @@ func (c *Cache[K, V]) Delete(ctx context.Context, key K) {
 	}
 	it := c.removeLocked(s, e)
 	s.mu.Unlock()
-	c.finishEvictions(ctx, []item[K, V]{it})
+	if alreadyRemoved {
+		if c.postEvict != nil {
+			c.postEvict(ctx, it.key, it.value, it.size, it.seq)
+		}
+	} else {
+		c.finishEviction(ctx, it)
+	}
 }
 
 // Replace sets the value and size of a present key, keeping its place, then evicts as Set

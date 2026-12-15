@@ -152,7 +152,7 @@ func TestLocalFSReadPublishesReusedDataOnSuccess(t *testing.T) {
 			reserved := []byte("abc")[:1]
 			vector := &IOVector{
 				FilePath: path,
-				Entries:  []IOEntry{{Size: tc.size, Data: reserved, ToCacheData: tc.convert}},
+				Entries:  []IOEntry{{Size: tc.size, Data: reserved, ToCacheData: CacheDataConstructor{Format: rawCacheFormat, Decode: tc.convert}}},
 			}
 			t.Cleanup(vector.Release)
 
@@ -213,10 +213,10 @@ func TestS3FSReadDiskCacheAllocationFailure(t *testing.T) {
 			converted := false
 			vector := &IOVector{FilePath: name, Policy: SkipFullFilePreloads, Entries: []IOEntry{{
 				Size: 2,
-				ToCacheData: func(ctx context.Context, r io.Reader, data []byte, allocator CacheDataAllocator) (fscache.Data, error) {
+				ToCacheData: CacheDataConstructor{Format: rawCacheFormat, Decode: func(ctx context.Context, r io.Reader, data []byte, allocator CacheDataAllocator) (fscache.Data, error) {
 					converted = true
-					return CacheOriginalData(ctx, r, data, allocator)
-				},
+					return CacheOriginalData.Decode(ctx, r, data, allocator)
+				}},
 			}}}
 			t.Cleanup(vector.Release)
 			allocator := &limitedReadAllocator{err: fmt.Errorf("allocate: %w", syscall.ENOMEM)}

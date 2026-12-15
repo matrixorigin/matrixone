@@ -19,6 +19,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/common/hashmap"
+
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -110,8 +112,7 @@ func TestMedianFlushAcrossResultChunks(t *testing.T) {
 					})
 					require.NoError(t, err)
 					if count == 0 {
-						require.Len(t, result, 1)
-						require.Zero(t, result[0].Length())
+						require.Empty(t, result)
 						return
 					}
 					require.Len(t, result, (count+AggBatchSize-1)/AggBatchSize)
@@ -164,12 +165,13 @@ func TestPreallocatedMedianAndPercentileChunks(t *testing.T) {
 			if tc.ordered {
 				require.NoError(t, exec.Configure(EncodeOrderedPercentileConfig([]byte("0.5"), false)))
 			}
-			SyncAggregatorsToChunkSize([]AggFuncExec{exec}, 4)
-			require.NoError(t, exec.PreAllocateGroups(12))
-			require.NoError(t, exec.GroupGrow(12))
+			const groupCount = 2*AggBatchSize + 4
+			SyncAggregatorsToChunkSize([]AggFuncExec{exec}, AggBatchSize)
+			require.NoError(t, exec.PreAllocateGroups(groupCount))
+			require.NoError(t, exec.GroupGrow(groupCount))
 			var values []int64
 			var groups []uint64
-			for group := 0; group < 12; group++ {
+			for group := 0; group < groupCount; group++ {
 				values = append(values, int64(group+1), int64(group+3), int64(group+3))
 				groups = append(groups, uint64(group+1), uint64(group+1), uint64(group+1))
 			}
@@ -178,7 +180,10 @@ func TestPreallocatedMedianAndPercentileChunks(t *testing.T) {
 			for row := uint64(0); row < 3; row++ {
 				input.SetNull(row)
 			}
-			require.NoError(t, exec.BatchFill(0, groups, []*vector.Vector{input}))
+			for offset := 0; offset < len(groups); offset += hashmap.UnitLimit {
+				require.NoError(t, exec.BatchFill(offset,
+					groups[offset:min(offset+hashmap.UnitLimit, len(groups))], []*vector.Vector{input}))
+			}
 			result, err := exec.Flush()
 			t.Cleanup(func() {
 				for _, v := range result {
@@ -187,8 +192,8 @@ func TestPreallocatedMedianAndPercentileChunks(t *testing.T) {
 			})
 			require.NoError(t, err)
 			require.Len(t, result, 3)
-			for group := 0; group < 12; group++ {
-				chunk, row := result[group/4], group%4
+			for group := 0; group < groupCount; group++ {
+				chunk, row := result[group/AggBatchSize], group%AggBatchSize
 				if group == 0 {
 					require.True(t, chunk.IsNull(uint64(row)))
 					continue
@@ -211,20 +216,22 @@ func TestMedianFlushErrorKeepsResultsOwned(t *testing.T) {
 	// A singleton can fit Decimal256 at scale zero but overflow when the
 	// MEDIAN result adds a scale digit. The first result chunk still succeeds.
 	typ := types.New(types.T_decimal256, 76, 0)
-	// Public construction rejects this input width. Construct the executor
+	// Public construction rejects this input width. Build the definition
 	// directly to exercise its cleanup after a failing Flush.
-	exec := newMedianColumnDecimalExec[types.Decimal256, types.Decimal256](mp, singleAggInfo{
-		aggID: AggIdOfMedian, argType: typ, retType: MedianReturnType([]types.Type{typ}), emptyNull: true,
-	})
+	def := medianDecimalDef(typ, MedianReturnType([]types.Type{typ}), types.Decimal256.Compare,
+		func(v types.Decimal256) (types.Decimal256, error) { return v.Scale(1) },
+		averageMedianDecimalWide)
+	exec, err := newGroupAggExec(mp, AggIdOfMedian, def, false)
+	require.NoError(t, err)
 	t.Cleanup(exec.Free)
-	SyncAggregatorsToChunkSize([]AggFuncExec{exec}, 2)
-	require.NoError(t, exec.GroupGrow(3))
+	SyncAggregatorsToChunkSize([]AggFuncExec{exec}, AggBatchSize)
+	require.NoError(t, exec.GroupGrow(AggBatchSize+1))
 	large, err := types.ParseDecimal256(strings.Repeat("9", 76), 76, 0)
 	require.NoError(t, err)
 	input := vector.NewVec(typ, mp)
 	t.Cleanup(func() { input.Free(mp) })
 	require.NoError(t, vector.AppendFixedList(input, []types.Decimal256{{B0_63: 1}, large}, nil, mp))
-	require.NoError(t, exec.BatchFill(0, []uint64{1, 3}, []*vector.Vector{input}))
+	require.NoError(t, exec.BatchFill(0, []uint64{1, AggBatchSize + 1}, []*vector.Vector{input}))
 	result, err := exec.Flush()
 	for _, v := range result {
 		if v != nil {
