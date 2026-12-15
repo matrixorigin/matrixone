@@ -18,6 +18,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -187,6 +188,12 @@ func (b *baseBinder) bindUdaCall(name string, astExpr *tree.FuncExpr, depth int3
 	if err != nil {
 		return nil, err
 	}
+	if astExpr.WindowSpec != nil {
+		// Only a window runs the moving definition.
+		if err = ResolveUdaMoving(ctx, b.builder.compCtx.(UdaResolver), resolved); err != nil {
+			return nil, err
+		}
+	}
 	def, err := b.bindUdaDefinition(u.Db+"."+name, resolved, depth)
 	if err != nil {
 		return nil, err
@@ -251,6 +258,12 @@ func (b *baseBinder) bindUdaDefinition(name string, res *UdaResolved, depth int3
 		}
 		def.CombinefuncStrict = res.CombineFunc.Strict
 	}
+	if res.InvFunc != nil {
+		if def.Invfunc, err = b.bindUdaFunc(res.InvFunc, udaColumns(state, res.Inputs), len(state), depth); err != nil {
+			return nil, err
+		}
+		def.InvfuncStrict = res.InvFunc.Strict
+	}
 	if res.FinalFunc != nil {
 		final, err := b.bindUdaFunc(res.FinalFunc, udaColumns(state), 1, depth)
 		if err != nil {
@@ -260,7 +273,7 @@ func (b *baseBinder) bindUdaDefinition(name string, res *UdaResolved, depth int3
 		def.FinalfuncStrict = res.FinalFunc.Strict
 	}
 
-	exprs := append(append(append([]*plan.Expr{}, def.Initcond...), def.Sfunc...), def.Combinefunc...)
+	exprs := slices.Concat(def.Initcond, def.Sfunc, def.Combinefunc, def.Invfunc)
 	if def.Finalfunc != nil {
 		exprs = append(exprs, def.Finalfunc)
 	}
@@ -271,6 +284,11 @@ func (b *baseBinder) bindUdaDefinition(name string, res *UdaResolved, depth int3
 	}
 	for _, e := range exprs {
 		releaseUdaColumns(e)
+	}
+	if res.Moving != nil {
+		if def.Moving, err = b.bindUdaDefinition(name, res.Moving, depth); err != nil {
+			return nil, err
+		}
 	}
 	return def, nil
 }

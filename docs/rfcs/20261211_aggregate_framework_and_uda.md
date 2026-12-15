@@ -809,9 +809,9 @@ starts NULL.
   result, because a NULL state means "no rows yet".
 - A strict FINALFUNC returns NULL for a NULL state.
 
-**Options deferred, as in the issue:** MSFUNC/MINVFUNC (moving aggregates),
-SORTOP, PARALLEL and ordered-set aggregates. `agg(x ORDER BY y)` came in
-phase 6 (section 5.6).
+**Options deferred, as in the issue:** SORTOP, PARALLEL and ordered-set
+aggregates. `agg(x ORDER BY y)` (section 5.6) and the moving-aggregate options
+(section 5.7) came in phase 6.
 
 ### 5.2 Catalog
 
@@ -897,7 +897,8 @@ rollup_cost.go, graph_expr.go and frontend/rewrite_rule.go.
   the grouping-set ORDER BY rule. The ROLLUP-with-window-function rewrite has no
   builder and still uses the builtin names.
 - **Not callable.** `__mo_uda` is rejected by name in SQL text, as the script
-  builtins are. The grammar has no `DISTINCT` or `OVER` for a non-builtin name.
+  builtins are. The grammar has no `DISTINCT` for a non-builtin name; `OVER`
+  came in phase 6 (section 5.7).
 - **Binding a UDA call.**
   - `BindAggFunc` casts the arguments to the input types, with the cast-cost rules
     `ResolveUdf` uses for overloads.
@@ -1027,8 +1028,8 @@ Props for a UDA:
   for GROUP_CONCAT);
 - `VarlenaGrowth: Reserved` if any state column is varlena.
 
-DISTINCT and OVER are not supported for a UDA: the grammar admits them only
-for builtin names.
+DISTINCT is not supported for a UDA: the grammar admits it only for builtin
+names. OVER is, since phase 6 (section 5.7).
 
 Each Step, Combine and Final call is one vectorized call: one builtin function
 call, one Starlark or jq loop, or one Python RPC per buffered batch. An
@@ -1066,6 +1067,57 @@ group's rows in key order.
   It is not shared across grouping sets (as an ordered GROUP_CONCAT is not).
 - **Not supported:** DISTINCT with ORDER BY (the grammar has no DISTINCT for a
   UDA), WITHIN GROUP, and an ORDER BY in a window call.
+
+### 5.7 Window calls and moving aggregates (phase 6)
+
+`my_agg(x) OVER (...)` runs a UDA as a window function, and the options
+
+```sql
+CREATE AGGREGATE name (args) (SFUNC = ..., STYPE = ...,
+    MSFUNC = f, MINVFUNC = g, MSTYPE = t | (t1, ..., tN)
+    [, MFINALFUNC = h] [, MINITCOND = v | (v1, ..., vN)])
+```
+
+give it a moving definition, which a frame whose start moves runs in O(1) a
+row, as PostgreSQL's moving-aggregate mode.
+
+- **Syntax.** The grammar takes OVER after any unqualified call; the binder
+  routes it to the window binder for a UDA, and refuses it on a function that
+  is not a window function ("abs is not a window function"). The moving
+  options parse into `AggregateOptions.Moving`, whose MSFUNC, MSTYPE,
+  MFINALFUNC and MINITCOND are its SFunc, SType, FinalFunc and InitCond, and
+  MINVFUNC its InvFunc. MSFUNC, MINVFUNC and MSTYPE come together; MINITCOND
+  has one literal per MSTYPE value.
+- **Validation** (section 5.1's rules, with "M" names in errors). The moving
+  definition has a state of its own: MSFUNC and MINVFUNC take it and the
+  arguments and return it exactly; it must have the aggregate's result type
+  (MFINALFUNC's, or its one state value); MSFUNC and MINVFUNC are both strict
+  or both not; a strict MSFUNC needs a MINITCOND with no NULL unless the first
+  argument can become the state. The catalog body keeps it as `moving`, a
+  body with `invfunc`, whose functions `References` walks, so DROP FUNCTION
+  refuses a function a moving definition calls ("the MINVFUNC of aggregate
+  ...") and CREATE OR REPLACE FUNCTION may not change what it returns.
+- **Plan.** `UdaDefinition.moving` is the bound moving definition, whose
+  `invfunc` is MINVFUNC. Only a window call resolves and carries it, so a
+  REPLACE of one of its functions that breaks its rules (MSFUNC and MINVFUNC
+  strict alike) fails window calls of the aggregate, not the others.
+- **Execution.** The window operator builds the call's `udaexec.Program`, and
+  an executor from it as from a builtin's definition. A frame of the whole
+  partition evaluates the aggregate once a partition (`WindowFullPartition`); a
+  running frame takes its prefix snapshot path (which syncs the runtime's
+  buffered rows first) or, with a COMBINEFUNC, whose merge keeps its source,
+  the cumulative one; any other frame is evaluated per row. For a ROWS or RANGE frame whose start moves, an aggregate with
+  a moving definition (and no ORDER BY in the call) runs that instead, on the
+  sliding path builtin SUM and AVG take: `SlidingAdd` steps the entering row
+  with MSFUNC, `SlidingRemove` takes the leaving one out with MINVFUNC, and
+  Combine copies the frame's state to the output row's group. A strict
+  MSFUNC and MINVFUNC skip a row with a NULL argument; the last row out leaves
+  the MINITCOND. A MINVFUNC that returns NULL for every state value cannot take
+  the row out (PostgreSQL's rule): the window starts the frame over and adds
+  its rows. It does so too when a strict MINVFUNC would see a state with a NULL,
+  which a strict MSFUNC left alone. MSFUNC may not return a state of all NULL,
+  an error, as in PostgreSQL. Without a moving definition such a frame is
+  evaluated per row.
 
 ## 6. Performance
 
@@ -1211,7 +1263,7 @@ contract.**
     FUNCTION, and DROP FUNCTION refusal.
 
 **Phase 6.** `agg(x ORDER BY y)` for UDAs on SavedArgs (6a, section 5.6).
-MSFUNC/MINVFUNC (6b). Partial states as batch columns (6c, section 2.2). Whole
+UDA window calls and MSFUNC/MINVFUNC (6b, section 5.7). Partial states as batch columns (6c, section 2.2). Whole
 N-value results in general SQL: comparison, passing them on (6d).
 
 # Drawbacks

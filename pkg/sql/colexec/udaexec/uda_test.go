@@ -17,6 +17,7 @@ package udaexec
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"math/rand/v2"
 	"slices"
@@ -759,4 +760,240 @@ func TestOrderedInvalidConfig(t *testing.T) {
 			require.Error(t, err)
 		})
 	}
+}
+
+// slidingConcat is concatAgg with a moving definition whose MINVFUNC takes
+// the leaving value off the front of the state, and cannot take a "z" off
+// (NULL), which makes the window recompute its frame.
+func slidingConcat(t *testing.T) *plan.UdaDefinition {
+	def := concatAgg(t, false)
+	def.Moving = &plan.UdaDefinition{
+		Name:       def.Name,
+		StateTypes: []*plan.Type{planType(tStr)},
+		Initcond:   []*plan.Expr{lit(tStr, "")},
+		Sfunc:      []*plan.Expr{call(t, "concat", col(tStr, 0), col(tStr, 1))},
+		Invfunc: []*plan.Expr{call(t, "iff", call(t, "=", col(tStr, 1), lit(tStr, "z")),
+			&plan.Expr{Typ: *planType(tStr), Expr: &plan.Expr_Lit{Lit: &plan.Literal{Isnull: true}}},
+			call(t, "substring", col(tStr, 0), call(t, "+", call(t, "length", col(tStr, 1)), lit(tInt, int64(1)))))},
+	}
+	return def
+}
+
+// slidingSum is strictSum with a strict moving definition: MINVFUNC
+// subtracts, a NULL argument is skipped, and a frame of none sums to NULL.
+func slidingSum(t *testing.T) *plan.UdaDefinition {
+	def := strictSum(t, false)
+	def.Moving = &plan.UdaDefinition{
+		Name:          def.Name,
+		StateTypes:    []*plan.Type{planType(tInt)},
+		Sfunc:         []*plan.Expr{call(t, "+", col(tInt, 0), col(tInt, 1))},
+		SfuncStrict:   true,
+		Invfunc:       []*plan.Expr{call(t, "-", col(tInt, 0), col(tInt, 1))},
+		InvfuncStrict: true,
+	}
+	return def
+}
+
+// slide evaluates the call over ROWS BETWEEN width-1 PRECEDING AND CURRENT
+// ROW of n rows as the window operator does: one executor of the moving
+// definition slides, and its state is copied to each output row's group.
+func (h *harness) slide(args []*vector.Vector, n, width int) []any {
+	newExec := func(groups int) aggexec.GroupAggFuncExec {
+		exec, err := aggexec.MakeDefinedGroupAgg(h.mp, h.prog.MovingDefinition, aggexec.AggIdOfUda,
+			false, false, h.alloc, h.cfg, h.args...)
+		require.NoError(h.t, err)
+		require.NoError(h.t, exec.GroupGrow(groups))
+		return exec
+	}
+	out := newExec(n)
+	defer out.Free()
+	running := newExec(1)
+	defer func() { running.Free() }()
+	require.True(h.t, aggexec.SupportsWindowSliding(running))
+	require.True(h.t, aggexec.MergePreservesSource(out))
+	left, right := 0, 0
+	for j := range n {
+		l, r := max(0, j-width+1), j+1
+		for row := left; row < l; row++ {
+			err := aggexec.RemoveWindowRow(running, row, args)
+			if errors.Is(err, aggexec.ErrWindowRecompute) {
+				running.Free()
+				running = newExec(1)
+				right = l
+				break
+			}
+			require.NoError(h.t, err)
+		}
+		for row := max(right, l); row < r; row++ {
+			require.NoError(h.t, aggexec.AddWindowRow(running, row, args))
+		}
+		left, right = l, r
+		group := []uint64{uint64(j + 1)}
+		if h.alloc != nil {
+			require.NoError(h.t, out.PreflightBatchMerge(running, 0, group))
+		}
+		require.NoError(h.t, out.BatchMerge(running, 0, group))
+	}
+	return h.flush(out)
+}
+
+func TestMovingConcat(t *testing.T) {
+	vals := []string{"a", "bc", "z", "d", "", "ef", "z", "z", "g", "h", "ij", "k"}
+	for _, withAlloc := range []bool{false, true} {
+		for _, width := range []int{1, 2, 3, 5, len(vals) + 1} {
+			h := newHarness(t, slidingConcat(t), tStr)
+			require.True(t, h.prog.HasMoving())
+			if withAlloc {
+				h.alloc = testAllocation(t)
+			}
+			arg := strVec(t, h.mp, vals)
+			got := h.slide([]*vector.Vector{arg}, len(vals), width)
+			arg.Free(h.mp)
+			want := make([]any, len(vals))
+			for j := range vals {
+				want[j] = strings.Join(vals[max(0, j-width+1):j+1], "")
+			}
+			require.Equal(t, want, got, "width %d alloc %v", width, withAlloc)
+		}
+	}
+}
+
+func TestMovingStrictSum(t *testing.T) {
+	v := func(x int64) *int64 { return &x }
+	vals := []*int64{nil, v(1), nil, nil, v(2), v(-3), nil, nil, nil, v(4), v(5)}
+	for _, width := range []int{1, 2, 3, 4} {
+		h := newHarness(t, slidingSum(t), tInt)
+		arg := intVec(t, h.mp, vals)
+		got := h.slide([]*vector.Vector{arg}, len(vals), width)
+		arg.Free(h.mp)
+		want := make([]any, len(vals))
+		for j := range vals {
+			var sum *int64
+			for _, x := range vals[max(0, j-width+1) : j+1] {
+				if x != nil {
+					sum = v(*x + func() int64 {
+						if sum == nil {
+							return 0
+						}
+						return *sum
+					}())
+				}
+			}
+			if sum != nil {
+				want[j] = *sum
+			}
+		}
+		require.Equal(t, want, got, "width %d", width)
+	}
+}
+
+func TestMovingNotForOrderedCall(t *testing.T) {
+	h := newOrderedHarness(t, slidingConcat(t), 1,
+		[]*plan.AggregateOrderKey{{ArgIndex: 0}}, tStr)
+	require.False(t, h.prog.HasMoving())
+	require.False(t, newHarness(t, concatAgg(t, false), tStr).prog.HasMoving())
+}
+
+func TestMovingInvalidDefinition(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	for _, mutate := range []func(*plan.UdaDefinition){
+		func(d *plan.UdaDefinition) { d.Moving.Invfunc = nil },
+		func(d *plan.UdaDefinition) { d.Moving.Combinefunc = d.Moving.Sfunc },
+		func(d *plan.UdaDefinition) { d.Moving.Moving = &plan.UdaDefinition{} },
+	} {
+		def := slidingConcat(t)
+		mutate(def)
+		_, err := New(proc, encode(t, def, 1), nil)
+		require.ErrorContains(t, err, "invalid moving definition")
+	}
+}
+
+// stickySum is a strict moving aggregate whose state (sum, count) takes a
+// NULL sum from a 0: a strict MSFUNC then leaves the state alone, and a
+// strict MINVFUNC cannot take a row out of it, so the frame is recomputed.
+func stickySum(t *testing.T) *plan.UdaDefinition {
+	null := &plan.Expr{Typ: *planType(tInt), Expr: &plan.Expr_Lit{Lit: &plan.Literal{Isnull: true}}}
+	def := slidingSum(t)
+	def.Moving = &plan.UdaDefinition{
+		Name:       def.Name,
+		StateTypes: []*plan.Type{planType(tInt), planType(tInt)},
+		Initcond:   []*plan.Expr{lit(tInt, int64(0)), lit(tInt, int64(0))},
+		Sfunc: []*plan.Expr{
+			call(t, "iff", call(t, "=", col(tInt, 2), lit(tInt, int64(0))), null, call(t, "+", col(tInt, 0), col(tInt, 2))),
+			call(t, "+", col(tInt, 1), lit(tInt, int64(1))),
+		},
+		SfuncStrict: true,
+		Invfunc: []*plan.Expr{
+			call(t, "-", col(tInt, 0), col(tInt, 2)),
+			call(t, "-", col(tInt, 1), lit(tInt, int64(1))),
+		},
+		InvfuncStrict: true,
+		Finalfunc:     col(tInt, 0),
+	}
+	return def
+}
+
+func TestMovingStrictNullState(t *testing.T) {
+	v := func(x int64) *int64 { return &x }
+	vals := []*int64{v(1), v(2), v(0), v(3), nil, v(4), v(5), v(0), v(0), v(6), v(7), v(8)}
+	for _, width := range []int{1, 2, 3, 5} {
+		h := newHarness(t, stickySum(t), tInt)
+		arg := intVec(t, h.mp, vals)
+		got := h.slide([]*vector.Vector{arg}, len(vals), width)
+		arg.Free(h.mp)
+		want := make([]any, len(vals))
+		for j := range vals {
+			// A fresh evaluation of the frame.
+			sum, null := int64(0), false
+			for _, x := range vals[max(0, j-width+1) : j+1] {
+				switch {
+				case x == nil || null:
+				case *x == 0:
+					null = true
+				default:
+					sum += *x
+				}
+			}
+			if !null {
+				want[j] = sum
+			}
+		}
+		require.Equal(t, want, got, "width %d", width)
+	}
+}
+
+func TestMovingSfuncNull(t *testing.T) {
+	def := slidingSum(t)
+	// MSFUNC returns NULL for a 2.
+	def.Moving.Sfunc = []*plan.Expr{call(t, "iff", call(t, "=", col(tInt, 1), lit(tInt, int64(2))),
+		&plan.Expr{Typ: *planType(tInt), Expr: &plan.Expr_Lit{Lit: &plan.Literal{Isnull: true}}},
+		call(t, "+", col(tInt, 0), col(tInt, 1)))}
+	h := newHarness(t, def, tInt)
+	v := func(x int64) *int64 { return &x }
+	arg := intVec(t, h.mp, []*int64{v(1), v(2)})
+	defer arg.Free(h.mp)
+	exec, err := aggexec.MakeDefinedGroupAgg(h.mp, h.prog.MovingDefinition, aggexec.AggIdOfUda,
+		false, false, nil, h.cfg, h.args...)
+	require.NoError(t, err)
+	defer exec.Free()
+	require.NoError(t, exec.GroupGrow(1))
+	args := []*vector.Vector{arg}
+	require.NoError(t, aggexec.AddWindowRow(exec, 0, args))
+	require.ErrorContains(t, aggexec.AddWindowRow(exec, 1, args), "MSFUNC of aggregate strict_sum returned NULL")
+}
+
+// TestWindowPrefixSnapshotSyncs: a running window copies the prefix state
+// of a UDA, whose Fill keeps rows until it syncs them.
+func TestWindowPrefixSnapshotSyncs(t *testing.T) {
+	h := newHarness(t, strictSum(t, true), tInt)
+	v := func(x int64) *int64 { return &x }
+	arg := intVec(t, h.mp, []*int64{v(3), v(4)})
+	defer arg.Free(h.mp)
+	src, dst := h.exec(1), h.exec(2)
+	require.True(t, aggexec.SupportsWindowPrefixSnapshot(src))
+	for row := range 2 {
+		require.NoError(t, src.Fill(0, row, []*vector.Vector{arg}))
+		require.NoError(t, aggexec.SnapshotWindowPrefix(dst, src, row, 0))
+	}
+	require.Equal(t, []any{int64(3), int64(7)}, h.flush(dst))
 }

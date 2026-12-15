@@ -180,10 +180,11 @@ type sourcePreservingMerger interface {
 }
 
 // MergePreservesSource reports whether repeated merges can safely snapshot
-// exec without consuming or otherwise mutating its source group.
+// exec without consuming or otherwise mutating its source group: an
+// aggregate whose partial states do not merge (MergeError) cannot.
 func MergePreservesSource(exec AggFuncExec) bool {
 	_, ok := exec.(sourcePreservingMerger)
-	return ok
+	return ok && MergeError(exec) == nil
 }
 
 // windowSlidingAggregator is implemented by aggregates that can remove the
@@ -203,6 +204,10 @@ func SupportsWindowSliding(exec AggFuncExec) bool {
 	sliding, ok := exec.(windowSlidingAggregator)
 	return ok && sliding.windowSlidingSupported()
 }
+
+// ErrWindowRecompute is what a SlidingRemove returns when it cannot take
+// the row out of the state: the window recomputes the frame from its rows.
+var ErrWindowRecompute error = moerr.NewInternalErrorNoCtx("window frame needs recomputing")
 
 // AddWindowRow adds one row to a one-group sliding aggregate.
 func AddWindowRow(exec AggFuncExec, row int, vectors []*vector.Vector) error {

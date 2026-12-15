@@ -295,6 +295,14 @@ message UdaDefinition {
   bool sfunc_strict = 9;
   bool combinefunc_strict = 10;
   bool finalfunc_strict = 11;
+  // The moving-aggregate definition (MSFUNC ...), which a window frame
+  // whose start moves runs: its state_types, initcond, sfunc and finalfunc
+  // are the moving ones, and its invfunc is MINVFUNC. Absent: none.
+  UdaDefinition moving = 12;
+  // Of a moving definition: one expression per state column, the state
+  // without a row, over the state then the arguments, as sfunc.
+  repeated Expr invfunc = 13;
+  bool invfunc_strict = 14;
 }
 
 // GroupConcatConfig: GROUP_CONCAT's separator and ORDER BY. With an ORDER

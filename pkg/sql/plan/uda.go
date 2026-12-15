@@ -72,6 +72,11 @@ type UdaBody struct {
 	FinalFunc   *UdaFuncRef `json:"finalfunc,omitempty"`
 	// Result is the aggregate's result type, which CREATE resolved.
 	Result *function.ReturnValue `json:"result,omitempty"`
+	// Moving is the moving-aggregate definition (MSFUNC, MSTYPE,
+	// MFINALFUNC, MINITCOND as SFunc, SType, FinalFunc, InitCond, and
+	// MINVFUNC as InvFunc); nil when there is none.
+	Moving  *UdaBody    `json:"moving,omitempty"`
+	InvFunc *UdaFuncRef `json:"invfunc,omitempty"`
 }
 
 // EncodeUdaBody is the catalog text of body.
@@ -93,11 +98,16 @@ func DecodeUdaBody(raw string) (*UdaBody, error) {
 		return nil, moerr.NewInvalidInputNoCtxf(
 			"UNSUPPORTED_ROUTINE_VERSION: aggregate definition schema version %d", body.DefinitionSchemaVersion)
 	}
-	if len(body.SType) == 0 || (body.SFunc.Builtin == "" && body.SFunc.Name == "") {
-		return nil, moerr.NewInvalidInputNoCtx("aggregate definition lacks its state or SFUNC")
+	for b := body; b != nil; b = b.Moving {
+		if len(b.SType) == 0 || (b.SFunc.Builtin == "" && b.SFunc.Name == "") {
+			return nil, moerr.NewInvalidInputNoCtx("aggregate definition lacks its state or SFUNC")
+		}
+		if b.InitCond != nil && len(b.InitCond) != len(b.SType) {
+			return nil, moerr.NewInvalidInputNoCtx("aggregate definition has an INITCOND of another width than its state")
+		}
 	}
-	if body.InitCond != nil && len(body.InitCond) != len(body.SType) {
-		return nil, moerr.NewInvalidInputNoCtx("aggregate definition has an INITCOND of another width than its state")
+	if m := body.Moving; m != nil && (m.InvFunc == nil || m.CombineFunc != nil || m.Moving != nil) {
+		return nil, moerr.NewInvalidInputNoCtx("aggregate definition has an invalid moving definition")
 	}
 	return body, nil
 }
@@ -116,16 +126,22 @@ func (body *UdaBody) InitNull(i int) bool {
 	return body.InitCond == nil || body.InitCond[i] == nil
 }
 
-// References calls fn with each UDF the aggregate calls.
+// References calls fn with each UDF the aggregate calls, its moving
+// functions included.
 func (body *UdaBody) References(fn func(role string, ref *UdaFuncRef) bool) {
+	body.references("", fn)
+}
+
+func (body *UdaBody) references(prefix string, fn func(role string, ref *UdaFuncRef) bool) bool {
 	for _, r := range []struct {
 		role string
 		ref  *UdaFuncRef
-	}{{"SFUNC", &body.SFunc}, {"COMBINEFUNC", body.CombineFunc}, {"FINALFUNC", body.FinalFunc}} {
-		if r.ref != nil && r.ref.Builtin == "" && !fn(r.role, r.ref) {
-			return
+	}{{"SFUNC", &body.SFunc}, {"COMBINEFUNC", body.CombineFunc}, {"FINALFUNC", body.FinalFunc}, {"INVFUNC", body.InvFunc}} {
+		if r.ref != nil && r.ref.Builtin == "" && !fn(prefix+r.role, r.ref) {
+			return false
 		}
 	}
+	return body.Moving == nil || body.Moving.references("M", fn)
 }
 
 // UdaFunc is a function of an aggregate, resolved for its argument types.
@@ -150,6 +166,9 @@ type UdaResolved struct {
 	SFunc       *UdaFunc
 	CombineFunc *UdaFunc
 	FinalFunc   *UdaFunc
+	// Moving is the moving-aggregate definition, whose InvFunc is MINVFUNC.
+	Moving  *UdaResolved
+	InvFunc *UdaFunc
 }
 
 // UdaRefFromAst is the reference a CREATE AGGREGATE option names, in an
@@ -173,14 +192,28 @@ func UdaRefFromAst(ref *tree.AggregateFuncRef, db string) UdaFuncRef {
 	return UdaFuncRef{Db: db, Name: name}
 }
 
+// UdaInitCond is the text of each INITCOND literal of opts, nil for NULL;
+// nil when opts has none.
+func UdaInitCond(opts *tree.AggregateOptions) []*string {
+	if opts.InitCond == nil {
+		return nil
+	}
+	initcond := make([]*string, len(opts.InitCond))
+	for i := range opts.InitCond {
+		if text, null := opts.InitCondText(i); !null {
+			initcond[i] = &text
+		}
+	}
+	return initcond
+}
+
 // NewUdaBody is the body of a CREATE AGGREGATE of database db, before
-// ResolveUda checks it and pins the UDF signatures. initcond is the text of
-// each INITCOND literal, nil for NULL.
-func NewUdaBody(db string, opts *tree.AggregateOptions, initcond []*string) (*UdaBody, error) {
+// ResolveUda checks it and pins the UDF signatures.
+func NewUdaBody(db string, opts *tree.AggregateOptions) (*UdaBody, error) {
 	body := &UdaBody{
 		DefinitionSchemaVersion: udaDefinitionSchemaVersion,
 		SFunc:                   UdaRefFromAst(opts.SFunc, db),
-		InitCond:                initcond,
+		InitCond:                UdaInitCond(opts),
 	}
 	for _, ref := range opts.SType {
 		t, err := GetFunctionTypeFromAst(ref)
@@ -197,13 +230,64 @@ func NewUdaBody(db string, opts *tree.AggregateOptions, initcond []*string) (*Ud
 		r := UdaRefFromAst(opts.FinalFunc, db)
 		body.FinalFunc = &r
 	}
+	if opts.InvFunc != nil {
+		r := UdaRefFromAst(opts.InvFunc, db)
+		body.InvFunc = &r
+	}
+	if opts.Moving != nil {
+		m, err := NewUdaBody(db, opts.Moving)
+		if err != nil {
+			return nil, err
+		}
+		// The moving definition's version is its aggregate's.
+		m.DefinitionSchemaVersion = 0
+		body.Moving = m
+	}
 	return body, nil
 }
 
 // ResolveUda resolves the functions of an aggregate of inputs, checks their
 // types (section 5.1) and pins each UDF's signature in body. The binder
 // calls it for every call, as the catalog may have changed since CREATE.
+// It leaves the moving definition to ResolveUdaMoving.
 func ResolveUda(ctx context.Context, r ViewUdfResolver, body *UdaBody, inputs []types.Type) (*UdaResolved, error) {
+	return resolveUdaBody(ctx, r, body, inputs, "")
+}
+
+// ResolveUdaMoving resolves and checks the moving definition of res, if
+// it has one, into res.Moving: CREATE AGGREGATE and the binder of a window
+// call run it, which a frame whose start moves runs.
+func ResolveUdaMoving(ctx context.Context, r ViewUdfResolver, res *UdaResolved) error {
+	m := res.Body.Moving
+	if m == nil {
+		return nil
+	}
+	// The moving definition computes the same result, over a state of its
+	// own; MSFUNC and MINVFUNC take its state and the arguments, and return
+	// it, and are strict alike.
+	inputs := res.Inputs
+	var err error
+	if res.Moving, err = resolveUdaBody(ctx, r, m, inputs, "M"); err != nil {
+		return err
+	}
+	if !UdaSameType(res.Moving.Result, res.Result) {
+		return moerr.NewInvalidInputf(ctx, "the moving aggregate returns %s; the aggregate returns %s",
+			res.Moving.Result.DescString(), res.Result.DescString())
+	}
+	mstate := res.Moving.State
+	if res.Moving.InvFunc, err = resolveUdaFunc(ctx, r, m.InvFunc, "MINVFUNC", append(slices.Clone(mstate), inputs...), mstate); err != nil {
+		return err
+	}
+	if res.Moving.InvFunc.Strict != res.Moving.SFunc.Strict {
+		return moerr.NewInvalidInputf(ctx, "MSFUNC %s and MINVFUNC %s must both be strict or both not",
+			m.SFunc.String(), m.InvFunc.String())
+	}
+	return nil
+}
+
+// resolveUdaBody is ResolveUda of body without its moving definition, whose
+// option names take prefix ("M" for the moving one's).
+func resolveUdaBody(ctx context.Context, r ViewUdfResolver, body *UdaBody, inputs []types.Type, prefix string) (*UdaResolved, error) {
 	state := body.StateTypes()
 	n := len(state)
 	varlena := 0
@@ -218,7 +302,7 @@ func ResolveUda(ctx context.Context, r ViewUdfResolver, body *UdaBody, inputs []
 	}
 	res := &UdaResolved{Body: body, Inputs: inputs, State: state}
 	var err error
-	if res.SFunc, err = resolveUdaFunc(ctx, r, &body.SFunc, "SFUNC", append(slices.Clone(state), inputs...), state); err != nil {
+	if res.SFunc, err = resolveUdaFunc(ctx, r, &body.SFunc, prefix+"SFUNC", append(slices.Clone(state), inputs...), state); err != nil {
 		return nil, err
 	}
 	if body.CombineFunc != nil {
@@ -227,17 +311,17 @@ func ResolveUda(ctx context.Context, r ViewUdfResolver, body *UdaBody, inputs []
 		}
 	}
 	if body.FinalFunc != nil {
-		if res.FinalFunc, err = resolveUdaFunc(ctx, r, body.FinalFunc, "FINALFUNC", state, nil); err != nil {
+		if res.FinalFunc, err = resolveUdaFunc(ctx, r, body.FinalFunc, prefix+"FINALFUNC", state, nil); err != nil {
 			return nil, err
 		}
 		if len(res.FinalFunc.Returns) != 1 {
-			return nil, moerr.NewInvalidInputf(ctx, "FINALFUNC %s returns %d values; it must return one",
-				body.FinalFunc.String(), len(res.FinalFunc.Returns))
+			return nil, moerr.NewInvalidInputf(ctx, "%sFINALFUNC %s returns %d values; it must return one",
+				prefix, body.FinalFunc.String(), len(res.FinalFunc.Returns))
 		}
 		res.Result = res.FinalFunc.Returns[0]
 	} else {
 		if n != 1 {
-			return nil, moerr.NewInvalidInputf(ctx, "an aggregate with a state of %d columns needs a FINALFUNC", n)
+			return nil, moerr.NewInvalidInputf(ctx, "an aggregate with a state of %d columns needs a %sFINALFUNC", n, prefix)
 		}
 		res.Result = state[0]
 	}
@@ -257,8 +341,8 @@ func ResolveUda(ctx context.Context, r ViewUdfResolver, body *UdaBody, inputs []
 			for i := range state {
 				if body.InitNull(i) {
 					return nil, moerr.NewInvalidInputf(ctx,
-						"SFUNC %s is strict, so the aggregate needs an INITCOND with no NULL",
-						body.SFunc.String())
+						"%sSFUNC %s is strict, so the aggregate needs an %sINITCOND with no NULL",
+						prefix, body.SFunc.String(), prefix)
 				}
 			}
 		}
@@ -337,8 +421,12 @@ func resolveUdaFunc(ctx context.Context, r ViewUdfResolver, ref *UdaFuncRef, rol
 	}
 	for i := range want {
 		if !UdaSameType(f.Returns[i], want[i]) {
-			return nil, moerr.NewInvalidInputf(ctx, "%s %s returns %s as value %d; STYPE must be that type",
-				role, ref.String(), f.Returns[i].DescString(), i+1)
+			stype := "STYPE"
+			if strings.HasPrefix(role, "M") {
+				stype = "MSTYPE"
+			}
+			return nil, moerr.NewInvalidInputf(ctx, "%s %s returns %s as value %d; %s must be that type",
+				role, ref.String(), f.Returns[i].DescString(), i+1, stype)
 		}
 	}
 	return f, nil

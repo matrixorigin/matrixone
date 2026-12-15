@@ -120,6 +120,8 @@ func newUdaBindMockContext(t *testing.T) *udaBindMockContext {
 		c.udas[name] = udaIdentity(&function.Udf{Body: raw, RetType: result}, udf.LanguageAggregate, inputs...)
 	}
 	aggregate("my_sum", "create aggregate my_sum (bigint) (sfunc = '+', stype = bigint, combinefunc = '+')", "bigint")
+	aggregate("mov_sum", "create aggregate mov_sum (bigint) (sfunc = '+', stype = bigint, "+
+		"msfunc = '+', minvfunc = '-', mstype = (bigint), mfinalfunc = abs, minitcond = 0)", "bigint")
 	aggregate("my_avg", "create aggregate my_avg (double) (sfunc = avg_step, stype = (double, bigint), "+
 		"finalfunc = '/', initcond = (0, 0))", "double")
 	aggregate("plus_one", "create aggregate plus_one (bigint) (sfunc = '+', stype = bigint, finalfunc = add_one)", "bigint")
@@ -403,5 +405,52 @@ func TestBindUdaOrderBy(t *testing.T) {
 	} {
 		_, err := buildUdaPlan(t, c, tc.sql)
 		require.ErrorContains(t, err, tc.err, tc.sql)
+	}
+}
+
+// TestBindUdaMoving binds the moving definition with the aggregate, in a
+// GROUP BY and under OVER.
+func TestBindUdaMoving(t *testing.T) {
+	c := newUdaBindMockContext(t)
+	check := func(def *plan.UdaDefinition) {
+		require.Empty(t, def.Invfunc)
+		m := def.Moving
+		require.NotNil(t, m)
+		require.Len(t, m.StateTypes, 1)
+		require.Len(t, m.Initcond, 1)
+		requireUdaCall(t, m.Sfunc[0], "+", 0, 1)
+		requireUdaCall(t, m.Invfunc[0], "-", 0, 1)
+		require.True(t, m.SfuncStrict)
+		require.True(t, m.InvfuncStrict)
+		requireUdaCall(t, m.Finalfunc, "abs", 0)
+		require.Nil(t, m.Moving)
+	}
+	// A call that is not a window's does without it.
+	built, err := buildUdaPlan(t, c, "select mov_sum(n_nationkey) from nation")
+	require.NoError(t, err)
+	require.Nil(t, udaDefinitionOf(t, udaCalls(t, built)[0]).Moving)
+
+	built, err = buildUdaPlan(t, c, "select mov_sum(n_nationkey) over (order by n_name rows 2 preceding) from nation")
+	require.NoError(t, err)
+	var windows []*plan.Function
+	for _, node := range built.GetQuery().GetNodes() {
+		if node.NodeType == plan.Node_WINDOW {
+			for _, w := range node.WinSpecList {
+				windows = append(windows, w.GetW().GetWindowFunc().GetF())
+			}
+		}
+	}
+	require.Len(t, windows, 1)
+	check(udaDefinitionOf(t, windows[0]))
+
+	// Only window functions and aggregates take an OVER, whatever path
+	// binds the function.
+	for _, sql := range []string{
+		"select abs(n_nationkey) over () from nation",
+		"select grouping(n_regionkey) over () from nation group by n_regionkey",
+		"select round(n_nationkey) over () from nation",
+	} {
+		_, err = buildUdaPlan(t, c, sql)
+		require.ErrorContains(t, err, "is not a window function", sql)
 	}
 }
