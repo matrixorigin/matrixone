@@ -135,7 +135,7 @@ func TestLoadTimeReaderPlacement(t *testing.T) {
 		c, n, param := newScan(t, tree.CSV)
 		param.ScanType, param.Tail.IgnoredLines = tree.INFILE, 0
 		file := filepath.Clean(filepath.Join(GetFilePath(), "../../../test/distributed/resources/load_data/parallel_1.txt"))
-		ss, err := c.compileExternScanParallelReadWrite(n, param, []string{file}, []int64{int64(colexec.WriteS3Threshold) * 3}, true)
+		ss, err := c.compileExternScanParallelReadWrite(n, param, []string{file}, []int64{int64(colexec.WriteS3Threshold) * 3}, true, -1)
 		require.NoError(t, err)
 		checkScopes(t, c, ss)
 		require.Len(t, ss, 1)
@@ -202,7 +202,7 @@ func TestNonStrictMultilineRangesFitWorkers(t *testing.T) {
 				ExParamConst: tree.ExParamConst{Filepath: file, FileStartOff: start, Format: tree.CSV, ScanType: tree.INFILE, CompressType: tree.NOCOMPRESS, Tail: &tree.TailParameter{}},
 				ExParam:      tree.ExParam{Ctx: fileservice.WithSQLFileAccess(c.proc.Ctx, "sys", "moadmin"), Parallel: true, Strict: false, ExternType: int32(plan.ExternType_LOAD)},
 			}
-			ss, err := c.compileExternScanParallelReadWrite(n, param, []string{file}, []int64{size}, false)
+			ss, err := c.compileExternScanParallelReadWrite(n, param, []string{file}, []int64{size}, false, -1)
 			require.NoError(t, err)
 			for _, scope := range ss {
 				t.Cleanup(scope.release)
@@ -259,7 +259,7 @@ func TestStrictJSONLineLoadSourcePlacement(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "absent.jsonl")
 			param.Filepath = path
 			scopes, err := c.compileExternScanParallelReadWrite(n, param, []string{path},
-				[]int64{int64(colexec.WriteS3Threshold) * 4}, false)
+				[]int64{int64(colexec.WriteS3Threshold) * 4}, false, -1)
 			require.NoError(t, err)
 			for _, scope := range scopes {
 				t.Cleanup(scope.release)

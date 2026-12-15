@@ -20,12 +20,18 @@ import (
 	"context"
 	"errors"
 	"io"
+	"reflect"
 	"runtime"
+	"slices"
 	"sync"
+
+	"github.com/gogo/protobuf/proto"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
+	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/util/csvparser"
 )
 
@@ -50,6 +56,37 @@ type strictOffsetSource struct {
 	bound    strictConditionalFile
 	identity fileservice.ObjectIdentity
 	workers  int
+	config   csvparser.CSVConfig
+}
+
+// StrictCSVRangeProof describes a complete set of cuts verified on a bound
+// object. It holds no readers or file service. The caller binds it to the
+// original source options (including NULLIF) and the same statement.
+type StrictCSVRangeProof struct {
+	path     string
+	identity fileservice.ObjectIdentity
+	start    int64
+	readers  int
+	workers  int
+	config   csvparser.CSVConfig
+	cols     []*plan.ColDef
+	offsets  []int64
+}
+
+func newStrictCSVRangeProof(s strictOffsetSource, param *tree.ExternParam, readers int, cols []*plan.ColDef, offsets []int64) *StrictCSVRangeProof {
+	return &StrictCSVRangeProof{
+		path: s.path, identity: s.identity, start: param.FileStartOff,
+		readers: readers, workers: s.workers, config: s.config,
+		cols: plan2.DeepCopyColDefList(cols), offsets: slices.Clone(offsets),
+	}
+}
+
+func (p *StrictCSVRangeProof) matches(s strictOffsetSource, param *tree.ExternParam, readers int, cols []*plan.ColDef) bool {
+	return p != nil && p.path == s.path && p.start == param.FileStartOff &&
+		p.readers == readers && p.workers == s.workers &&
+		p.identity.Size == s.identity.Size && p.identity.ETag == s.identity.ETag &&
+		p.identity.VersionID == s.identity.VersionID && reflect.DeepEqual(p.config, s.config) &&
+		slices.EqualFunc(p.cols, cols, func(a, b *plan.ColDef) bool { return proto.Equal(a, b) })
 }
 
 func (s *strictOffsetSource) bind(ctx context.Context, param *tree.ExternParam, readers int, size int64) error {
@@ -95,7 +132,7 @@ func (s *strictOffsetSource) bind(ctx context.Context, param *tree.ExternParam, 
 	}
 
 	fixed := *s
-	fixed.bound, fixed.identity, fixed.workers = fs, identity, workers
+	fixed.bound, fixed.identity, fixed.workers, fixed.config = fs, identity, workers, cfg
 	if start != 0 {
 		result := fixed.scan(ctx, 0, strictProofStartLimit, func(r io.Reader) error {
 			return verifyStrictStart(ctx, &cfg, r, start)
@@ -133,26 +170,26 @@ func verifyStrictStart(ctx context.Context, cfg *csvparser.CSVConfig, r io.Reade
 	return nil
 }
 
-func (s strictOffsetSource) checkCurrent(ctx context.Context) (bool, error) {
+func (s strictOffsetSource) checkCurrent(ctx context.Context) (currentObject, sameVersion bool, err error) {
 	current, err := s.bound.StatFileIdentity(ctx, s.path)
 	if ctxErr := ctx.Err(); ctxErr != nil {
-		return false, ctxErr
+		return false, false, ctxErr
 	}
 	switch {
 	case errors.Is(err, fileservice.ErrObjectChanged):
-		return false, err
+		return false, false, err
 	case strictPlanningErrorCode(err, moerr.ErrFileNotFound):
-		return false, fileservice.ErrObjectChanged
+		return false, false, fileservice.ErrObjectChanged
 	case err != nil:
-		return false, nil
+		return false, false, nil
 	}
 
 	expected := s.identity
 	if expected.Size != current.Size || expected.ETag != current.ETag ||
 		(expected.VersionID != "" && expected.VersionID != current.VersionID) {
-		return false, fileservice.ErrObjectChanged
+		return false, false, fileservice.ErrObjectChanged
 	}
-	return true, nil
+	return true, expected.VersionID == current.VersionID, nil
 }
 
 type strictPlanningReadResult struct {

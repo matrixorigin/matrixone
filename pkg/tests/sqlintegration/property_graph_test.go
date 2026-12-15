@@ -22,7 +22,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/cnservice"
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/stretchr/testify/require"
 )
 
@@ -818,5 +821,68 @@ func TestPropertyGraphMetadataAtSnapshot(t *testing.T) {
 			"select property_graph_name, status from information_schema.property_graphs where property_graph_schema = '"+database+"' order by 1"))
 		require.Equal(t, valid, status(before))
 		require.Equal(t, invalid, status(after))
+	})
+}
+
+// A property graph has no data and no primary key, so the TN has no logtail for
+// it. SQL that reads a relation's statistics or objects must answer for a graph
+// as it does for a view. A subscription that skips the CN's check must fail at
+// once, leaving the TN up and ordinary tables readable.
+func TestPropertyGraphHasNoLogtail(t *testing.T) {
+	runSQLIntegration(t, func(c embed.Cluster) {
+		cn, err := c.GetCNService(0)
+		require.NoError(t, err)
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+		defer cancel()
+		conn := pgOpen(t, ctx, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
+		defer cleanupSQLIntegration(t, cn, "drop database if exists pgq_logtail")
+		pgExec(t, ctx, conn,
+			"create database pgq_logtail", "use pgq_logtail", pgEmployeeTable,
+			"insert into employee values (1, 'Robin', null), (2, 'Alice', 1)",
+			pgOrgGraph, "create view staff as select * from employee")
+
+		eng := cn.RawService().(cnservice.Service).GetEngine()
+		stats := eng.(interface{ HandleMoTableStatsCtl(string) string })
+		var move, old, force bool
+		_, err = fmt.Sscanf(stats.HandleMoTableStatsCtl("echo_current_setting:true"), "move_on(%t), use_old_impl(%t), force_update(%t)", &move, &old, &force)
+		require.NoError(t, err)
+		defer func() {
+			stats.HandleMoTableStatsCtl(fmt.Sprintf("use_old_impl:%t", old))
+			stats.HandleMoTableStatsCtl(fmt.Sprintf("force_update:%t", force))
+		}()
+
+		// The CN gives up on a subscription after much longer than this.
+		const prompt = 10 * time.Second
+		query := func(q string) []string {
+			qctx, stop := context.WithTimeout(ctx, prompt)
+			defer stop()
+			return pgRows(t, qctx, conn, q)
+		}
+		for _, policy := range []struct{ old, force bool }{{false, false}, {false, true}, {true, false}} {
+			stats.HandleMoTableStatsCtl(fmt.Sprintf("use_old_impl:%t", policy.old))
+			stats.HandleMoTableStatsCtl(fmt.Sprintf("force_update:%t", policy.force))
+			for _, call := range []string{"mo_table_size('pgq_logtail', '%s')", "mo_table_rows('pgq_logtail', '%s')",
+				"mo_table_col_max('pgq_logtail', '%s', 'id')", "mo_table_col_min('pgq_logtail', '%s', 'id')"} {
+				require.Equal(t, query("select "+fmt.Sprintf(call, "staff")), query("select "+fmt.Sprintf(call, "org_graph")), "%s %+v", call, policy)
+			}
+		}
+		// table_stats subscribes by table ID and leaves the refusal to the TN.
+		require.Len(t, query("select * from table_stats('pgq_logtail.org_graph', 'get', '') s"), 1)
+
+		subscribe := func(name string) error {
+			var dbID, relID uint64
+			require.NoError(t, conn.QueryRowContext(ctx, "select reldatabase_id, rel_id from mo_catalog.mo_tables where reldatabase = 'pgq_logtail' and relname = '"+name+"'").Scan(&dbID, &relID))
+			sctx, stop := context.WithTimeout(ctx, prompt)
+			defer stop()
+			return eng.(engine.Engine).TryToSubscribeTable(sctx, 0, dbID, relID, "pgq_logtail", name)
+		}
+		for _, name := range []string{"org_graph", "staff"} {
+			err = subscribe(name)
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrNoSuchTable), "%s: %v", name, err)
+		}
+		pgExec(t, ctx, conn, "create table after_refusal (id int primary key)", "insert into after_refusal values (1), (2)")
+		require.NoError(t, subscribe("after_refusal"))
+		require.Equal(t, []string{"2"}, query("select count(*) from after_refusal"))
+		require.Equal(t, []string{"Robin"}, query("select * from graph_table(org_graph match (e is person where e.name = 'Alice')-[is reports_to]->(m is person) columns (m.name as manager))"))
 	})
 }

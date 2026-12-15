@@ -2792,6 +2792,29 @@ func totsp(ts types.TS) *timestamp.Timestamp {
 	return &x
 }
 
+// A property graph has no primary key, not even a fake one. The TN must refuse
+// its logtail with the error a subscriber understands, not panic.
+func TestLogtailOfRelationWithoutPrimaryKey(t *testing.T) {
+	ctx := context.Background()
+	tae := testutil.NewTestEngine(ctx, ModuleName, t, config.WithLongScanAndCKPOpts(nil))
+	defer tae.Close()
+
+	schema := catalog.NewEmptySchema("graph")
+	schema.Relkind = pkgcatalog.SystemGraphRel
+	require.NoError(t, schema.AppendCol("a", types.T_int64.ToType()))
+	require.NoError(t, schema.Finalize(false))
+	require.False(t, schema.HasPKOrFakePK())
+	db, rel := testutil.CreateRelation(t, tae.DB, "db", schema, true)
+
+	_, closeCB, err := logtail.HandleSyncLogTailReq(ctx, new(dummyCpkGetter), tae.LogtailMgr, tae.Catalog, api.SyncLogTailReq{
+		CnHave: totsp(types.TS{}),
+		CnWant: totsp(types.MaxTs()),
+		Table:  &api.TableID{DbId: db.GetID(), TbId: rel.ID()},
+	}, true)
+	require.True(t, moerr.IsMoErrCode(err, moerr.OkExpectedEOB), "%v", err)
+	require.Nil(t, closeCB)
+}
+
 func TestSegDelLogtail(t *testing.T) {
 	ctx := context.Background()
 
