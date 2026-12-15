@@ -525,6 +525,10 @@ func TestRoutineResetSessionKeepsReplacementRegistered(t *testing.T) {
 	require.Len(t, rm.sessionManager.GetAllSessions(), 1)
 
 	resp := &query.ResetSessionResponse{}
+	require.True(t, routine.setInProcessRequest(true))
+	require.ErrorIs(t, routine.resetSession("", resp), moerr.GetOkExpectedMigrationPreparedState())
+	require.Same(t, oldSession, routine.getSession())
+	require.True(t, routine.setInProcessRequest(false))
 	require.NoError(t, routine.resetSession("", resp))
 
 	newSession := routine.getSession()

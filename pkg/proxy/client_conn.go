@@ -842,9 +842,20 @@ func (c *clientConn) handleQuitEventInternal(ctx context.Context, waitClientPipe
 		// publishing that backend would leave the old response in the socket for
 		// the next generation's SET CONNECTION ID to consume. With c2s sealed and
 		// s2c stopped this state can no longer change, so discard conservatively.
-		if c.tun.hasInFlightClientRequest() {
+		busy, silentPending := c.tun.requestStatus()
+		if busy {
 			discardBackend()
 			return
+		}
+		// ResetSession travels on a separate RPC connection and can overtake
+		// COM_STMT_CLOSE or SEND_LONG_DATA. Fence only an unconfirmed tail on
+		// the original MySQL stream, after both forwarding pipes have stopped.
+		if silentPending {
+			ok, err := execStmtWithContext(pauseCtx, c.sc, internalStmt{cmdType: MySQLCmd(frontend.COM_PING)}, nil)
+			if err != nil || !ok || clearServerConnReadDeadline(c.sc) != nil {
+				discardBackend()
+				return
+			}
 		}
 		// c2s is terminal and s2c is paused, so no pipe from the originating
 		// generation can issue a command or consume a reset response after Push.

@@ -686,6 +686,59 @@ func cacheWireOK(status uint16) []byte {
 	return response
 }
 
+func TestCacheQuitAfterSilentCommand(t *testing.T) {
+	wrongSequence := makeOKPacket(8)
+	wrongSequence[3] = 2
+	for _, tc := range []struct {
+		name    string
+		command frontend.CommandType
+		reply   []byte
+		cache   bool
+	}{
+		{"close", frontend.COM_STMT_CLOSE, makeOKPacket(8), true},
+		{"long data", frontend.COM_STMT_SEND_LONG_DATA, makeOKPacket(8), true},
+		{"error", frontend.COM_STMT_CLOSE, makeErrPacket(8), false},
+		{"wrong sequence", frontend.COM_STMT_CLOSE, wrongSequence, false},
+		{"extra response", frontend.COM_STMT_CLOSE, append(makeOKPacket(8), makeOKPacket(8)...), false},
+		{"interrupted", frontend.COM_STMT_CLOSE, nil, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sc, peer := newCacheWireBackend(t, frontend.CLIENT_PROTOCOL_41)
+			tun := &tunnel{}
+			tun.trackClientRequest([]byte{5, 0, 0, 0, byte(tc.command), 1, 0, 0, 0})
+			// A local command cannot acknowledge a previous backend write.
+			tun.trackClientRequest(makeSimplePacket("select 1"))
+			tun.discardConsumedRequest()
+			pushed := false
+			c := &clientConn{
+				tun: tun, sc: sc,
+				connCache: &mockConnCache{pushFn: func(cacheKey, ServerConn) bool {
+					pushed = true
+					return true
+				}},
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			done := make(chan error, 1)
+			go func() { done <- c.handleQuitCommand(ctx) }()
+
+			var packet [5]byte
+			_, err := io.ReadFull(peer, packet[:])
+			require.NoError(t, err)
+			require.Equal(t, [5]byte{1, 0, 0, 0, byte(frontend.COM_PING)}, packet)
+			if tc.reply == nil {
+				cancel()
+			} else {
+				_, err = peer.Write(tc.reply)
+				require.NoError(t, err)
+			}
+			require.NoError(t, <-done)
+			require.Equal(t, tc.cache, pushed)
+			require.Equal(t, tc.cache, c.isConnCached())
+		})
+	}
+}
+
 func readCacheCheckout(conn net.Conn, connID uint32) error {
 	want := makeSimplePacket(fmt.Sprintf(setConnectionIDSQL, connID))
 	got := make([]byte, len(want))

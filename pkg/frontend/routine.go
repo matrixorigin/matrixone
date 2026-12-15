@@ -600,7 +600,7 @@ func (rt *Routine) cleanup() {
 // After lifecycle admission, pair with setInProcessRequest under rt.mu.
 // Earlier requests must drain before we read any session state. Later ones
 // wait for endOperation, including during policy checks and snapshot encoding.
-func (rt *Routine) migrationSession() (*Session, error) {
+func (rt *Routine) idleSessionForLifecycle() (*Session, error) {
 	rt.mu.Lock()
 	defer rt.mu.Unlock()
 	if rt.inProcessRequest {
@@ -624,7 +624,7 @@ func (rt *Routine) migrateConnectionTo(ctx context.Context, req *query.MigrateCo
 	if rt.mc.migrateDone {
 		return rt.mc.migrateErr
 	}
-	ses, err := rt.migrationSession()
+	ses, err := rt.idleSessionForLifecycle()
 	if err != nil {
 		return err
 	}
@@ -654,7 +654,7 @@ func (rt *Routine) migrateConnectionFromWithContext(
 	}
 	defer rt.mc.endOperation()
 
-	ses, err := rt.migrationSession()
+	ses, err := rt.idleSessionForLifecycle()
 	if err != nil {
 		return err
 	}
@@ -741,8 +741,12 @@ func (rt *Routine) resetSessionWithContext(
 		return cause
 	}
 
-	// retrieve the old session.
-	oldSession := rt.getSession()
+	// Reset rolls back and closes the old session. A silent command may
+	// still be using its transaction even after the proxy has seen QUIT.
+	oldSession, err := rt.idleSessionForLifecycle()
+	if err != nil {
+		return err
+	}
 
 	// create a new session with a new context.
 	cancelCtx := rt.getCancelRoutineCtx()
