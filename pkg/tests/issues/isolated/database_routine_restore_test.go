@@ -201,6 +201,14 @@ func TestDatabaseRoutineRestore42(t *testing.T) {
 				checkError(reader, "select f_after()", "not supported: function or operator")
 				checkOutside(tc.account)
 			}
+			// Establish the post-snapshot state on the second CN before issuing
+			// any restore. Its first read can race with visibility of the write.
+			require.EventuallyWithT(t, func(c *assert.CollectT) {
+				var got string
+				if assert.NoError(c, reader.QueryRowContext(ctx, "select group_concat(id order by id) from t").Scan(&got)) {
+					assert.Equal(c, "2", got)
+				}
+			}, 10*time.Second, 100*time.Millisecond)
 			checkCurrent()
 			if tc.account {
 				exec(writer, recovery)
