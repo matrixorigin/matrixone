@@ -52,11 +52,12 @@ func ScriptUdfFunctionName(language string) (string, error) {
 }
 
 // IsScriptUdfBuiltin reports whether name is the built-in of a script
-// language. Those built-ins run whatever body they are given, so only the
-// routine binder may call them; SQL text may not.
+// language or the aggregate of a user-defined aggregate. Those built-ins run
+// whatever body they are given, so only the routine binder may call them; SQL
+// text may not.
 func IsScriptUdfBuiltin(name string) bool {
 	name = strings.ToLower(name)
-	return name == StarlarkUdfFunctionName || name == JqUdfFunctionName
+	return name == StarlarkUdfFunctionName || name == JqUdfFunctionName || name == UdaFunctionName
 }
 
 // ScriptLanguageLabel is the language's name in messages.

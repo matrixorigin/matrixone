@@ -55,3 +55,7 @@ func ResolveScalarBuiltin(ctx context.Context, name string, args []types.Type) (
 	}
 	return r, fn.testFlag(plan.Function_STRICT), true, nil
 }
+
+// UdaFunctionName is the aggregate a user-defined aggregate's call binds
+// to. Its configuration is the aggregate's definition (plan.UdaDefinition).
+const UdaFunctionName = "__mo_uda"

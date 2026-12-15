@@ -18,7 +18,9 @@ import (
 	"context"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
@@ -108,4 +110,54 @@ func TestUdaCatalogHelpers(t *testing.T) {
 	require.Equal(t, "a table function", udfKindTable.String())
 	require.Equal(t, "a scalar function", udfKindScalar.String())
 	require.Equal(t, "aggregate", plan2.UdaLanguage)
+}
+
+// IsUda reads the aggregates of a name, and the scalar lookup reads the
+// other routines.
+func TestIsUda(t *testing.T) {
+	ctx := defines.AttachAccountId(context.Background(), 0)
+	ses := &Session{feSessionImpl: feSessionImpl{}}
+	ses.SetAccountId(0)
+	background := &backgroundExecTestWithHistory{}
+	background.init()
+	previous := NewBackgroundExec
+	NewBackgroundExec = func(context.Context, FeSession, ...*BackgroundExecOption) BackgroundExec {
+		return background
+	}
+	t.Cleanup(func() { NewBackgroundExec = previous })
+	compiler := &TxnCompilerContext{execCtx: &ExecCtx{reqCtx: ctx, ses: ses}}
+
+	_, aggregateSQL := udfCatalogLookupKind(ctx, nil, "my_sum", "app", true)
+	_, scalarSQL := udfCatalogLookup(ctx, nil, "my_sum", "app")
+	require.Contains(t, aggregateSQL, "language = 'aggregate'")
+	require.Contains(t, scalarSQL, "language != 'aggregate'")
+	background.sql2result[aggregateSQL] = resolveUdfCatalogResult(
+		[]string{"function_id", "args", "body", "language", "rettype", "db", "modified_time", "sql_mode"},
+		[]interface{}{int64(9), `[{"name":"x","type":"bigint"}]`, "{}", "aggregate", "bigint", "app", "2026-12-14 00:00:00", ""},
+	)
+	found, err := compiler.IsUda("my_sum", "app")
+	require.NoError(t, err)
+	require.True(t, found)
+	require.True(t, background.hasExecuted(aggregateSQL))
+
+	_, otherSQL := udfCatalogLookupKind(ctx, nil, "other", "app", true)
+	background.sql2result[otherSQL] = &MysqlResultSet{}
+	found, err = compiler.IsUda("other", "app")
+	require.NoError(t, err)
+	require.False(t, found)
+
+	// An account being created has no catalog of routines yet; any other
+	// error is the caller's.
+	_, newSQL := udfCatalogLookupKind(ctx, nil, "f", "new", true)
+	background.sql2err[newSQL] = moerr.NewNoSuchTableNoCtx("mo_catalog", "mo_user_defined_function")
+	found, err = compiler.IsUda("f", "new")
+	require.NoError(t, err)
+	require.False(t, found)
+	_, brokenSQL := udfCatalogLookupKind(ctx, nil, "f", "broken", true)
+	background.sql2err[brokenSQL] = moerr.NewInternalErrorNoCtx("boom")
+	_, err = compiler.IsUda("f", "broken")
+	require.ErrorContains(t, err, "boom")
+
+	_, err = compiler.IsUda("bad`name", "app")
+	require.Error(t, err)
 }

@@ -249,7 +249,40 @@ message AggregateConfig {
     QuantileExactWeightedConfig quantile_exact_weighted = 3;
     VectorMatmulConfig vector_matmul = 4;
     EwmConfig ewm = 5;
+    UdaConfig uda = 6;
   }
+}
+
+// UdaConfig: a user-defined aggregate (CREATE AGGREGATE) of the call. The
+// definition is a marshaled UdaDefinition, opaque to plan walkers: its
+// column references are the aggregate's own state and argument columns, not
+// columns of the query.
+message UdaConfig {
+  bytes definition = 1;
+}
+
+// UdaDefinition is how a user-defined aggregate runs, bound when the query
+// was. Its revisions are pinned by the plan, so a CN runs it with no catalog
+// access. With N state columns and M arguments:
+message UdaDefinition {
+  // The aggregate's catalog identity, for errors.
+  string name = 1;
+  int64 function_id = 2;
+  uint64 revision = 3;
+  repeated Type state_types = 4;
+  // One constant per state column, cast to its type; empty: all NULL.
+  repeated Expr initcond = 5;
+  // One expression per state column, the new state, over the columns
+  // 0..N-1 (the state) then N..N+M-1 (the arguments).
+  repeated Expr sfunc = 6;
+  // One expression per state column, the merged state, over 0..N-1 (state
+  // x) then N..2N-1 (state y). Empty: no COMBINEFUNC, so one stage.
+  repeated Expr combinefunc = 7;
+  // The result, over 0..N-1. Absent: state column 0.
+  Expr finalfunc = 8;
+  bool sfunc_strict = 9;
+  bool combinefunc_strict = 10;
+  bool finalfunc_strict = 11;
 }
 
 // GroupConcatConfig: GROUP_CONCAT's separator and ORDER BY. With an ORDER

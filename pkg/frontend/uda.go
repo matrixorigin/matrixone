@@ -46,7 +46,7 @@ func initAggregate(ses *Session, execCtx *ExecCtx, tenant *TenantInfo, cf *tree.
 		dbName = string(cf.Name.Name.SchemaName)
 	}
 	name := string(cf.Name.Name.ObjectName)
-	if function.IsBuiltinFunctionName(strings.ToLower(name)) {
+	if plan2.IsReservedFunctionName(strings.ToLower(name)) {
 		return moerr.NewInvalidInputNoCtxf("%s is a builtin function; an aggregate cannot take its name", name)
 	}
 

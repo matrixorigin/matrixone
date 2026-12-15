@@ -872,12 +872,21 @@ same static predicate is used about 12 more times, in AST pre-passes before bind
 query_builder.go:9408/9430, having_binder.go:162, bind_context.go:710,
 rollup_cost.go, graph_expr.go and frontend/rewrite_rule.go.
 
-- **One lookup per statement.** At the start of building a query, the builder
-  collects the function names in the AST that are not builtins. It resolves them
-  once with `CompilerContext.ResolveAggregates(names)`, which is one catalog query.
-- **One predicate everywhere.** Every site uses `bindCtx.IsAggregateName(name) =
-  builtin || resolvedUDA[name]`. That keeps the pre-passes correct without each
-  one doing catalog I/O.
+- **One probe per name per statement.** A name in a database is one kind of
+  routine, so whether a call is an aggregate is a property of its name. Before the
+  arguments of a call of a non-builtin name bind, the binder asks
+  `IsUda(name, database)`, one catalog read, and the builder keeps the answer for
+  the rest of the statement. The compiler contexts that wrap another (view
+  regeneration, view schema, dependency capture) forward it, as they forward
+  `ResolveViewUdf`. A cached plan does not probe again.
+- **One predicate everywhere.** The AST pre-passes use
+  `builder.isAggregateName(name) = builtin || isUda(name)`: the HAVING alias rules,
+  the qualification of aggregate arguments (so `my_agg(a)` in HAVING is the
+  projection's `my_agg(t.a)`), the pending-aggregate marker of a query block and
+  the grouping-set ORDER BY rule. The ROLLUP-with-window-function rewrite has no
+  builder and still uses the builtin names.
+- **Not callable.** `__mo_uda` is rejected by name in SQL text, as the script
+  builtins are. The grammar has no `DISTINCT` or `OVER` for a non-builtin name.
 - **Binding a UDA call.**
   - `BindAggFunc` casts the arguments to the input types, with the cast-cost rules
     `ResolveUdf` uses for overloads.
@@ -901,22 +910,31 @@ rollup_cost.go, graph_expr.go and frontend/rewrite_rule.go.
 
 ### 5.4 Plan representation and remote CNs
 
-- A UDA call is `plan.Function{Obj: EncodeOverloadID(UDA_AGG, 0) [| Distinct], Args,
-  AggConfigType: AGG_CONFIG_UDA, AggConfig: marshal(plan.UdaDefinition)}`, where:
+- A UDA call is `plan.Function{Obj: EncodeOverloadID(UDA, 0), ObjName: "__mo_uda",
+  Args, AggConfig: {uda: UdaConfig{definition: marshal(UdaDefinition)}}}`. The
+  definition is bytes, so plan walkers do not visit its expressions: their column
+  references are the aggregate's state and arguments, not columns of the query.
 
   ```proto
   message UdaDefinition {
-    FunctionRef aggregate = 1;            // id + revision, for diagnostics
-    repeated Type state_types = 2;
-    repeated Expr initcond = 3;           // constants, already cast
-    Expr sfunc = 4;                       // N values, over state ++ args column refs
-    Expr combinefunc = 5;                 // optional: N values, over state ++ state
-    Expr finalfunc = 6;                   // optional
-    bool sfunc_strict = 7;
-    bool combinefunc_strict = 8;
-    bool finalfunc_strict = 9;
+    string name = 1;                      // db.name, for EXPLAIN and errors
+    int64 function_id = 2;
+    uint64 revision = 3;
+    repeated Type state_types = 4;
+    repeated Expr initcond = 5;           // one cast constant per state column
+    repeated Expr sfunc = 6;              // one per state column, over state ++ args
+    repeated Expr combinefunc = 7;        // optional, over state ++ state
+    Expr finalfunc = 8;                   // optional, over state
+    bool sfunc_strict = 9;
+    bool combinefunc_strict = 10;
+    bool finalfunc_strict = 11;
   }
   ```
+
+  A multi-value UDF gives one call per value (`f(...).k`). The columns are
+  `ColRef{RelPos: 0, ColPos: i}`; while binding they carry a marker, so an
+  expression that reads a column of the query (a SQL body naming a column), a
+  query, a parameter or a variable is an error.
 - The descriptor travels inside the existing `pipeline.Aggregate.config` bytes, so
   remoterun needs no new field. A receiving CN calls the registry with the
   `__mo_uda` fid, and its factory builds the definition with no catalog access. The
