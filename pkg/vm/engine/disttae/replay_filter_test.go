@@ -146,7 +146,7 @@ func TestReplayFilterDeleteSources(t *testing.T) {
 	del.SetRowCount(1)
 	txn.writes = []Entry{{typ: DELETE, tableId: 22, bat: del}}
 	ls.txnOffset = 1
-	rows := []testMaterializedSnapshotRow{}
+	rows := make([]testMaterializedSnapshotRow, 0, 4)
 	for i := range 4 {
 		rows = append(rows, testMaterializedSnapshotRow{rowID: types.NewRowid(&block, uint32(i)), ts: types.BuildTS(2, 0), id: int64(i + 10)})
 	}
