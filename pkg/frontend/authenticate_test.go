@@ -14075,13 +14075,16 @@ func newMrsForCheckDatabase(rows [][]interface{}) *MysqlResultSet {
 func newMrsForCheckUdfArgs(rows [][]interface{}) *MysqlResultSet {
 	mrs := &MysqlResultSet{}
 
-	for _, name := range []string{"args", "function_id", "body"} {
+	for _, name := range []string{"args", "function_id", "body", "type"} {
 		col := &MysqlColumn{}
 		col.SetName(name)
 		mrs.AddColumn(col)
 	}
 
 	for _, row := range rows {
+		if len(row) == 3 {
+			row = append(row, "FUNCTION")
+		}
 		mrs.AddRow(row)
 	}
 

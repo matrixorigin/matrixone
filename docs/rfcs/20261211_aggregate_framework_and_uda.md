@@ -413,10 +413,12 @@ a declared property rather than by re-running the STEP logic:
   to it. This covers MIN/MAX, ANY_VALUE, MAX_BY and binary bitops.
 - **`GrowthBounded(n)`:** at most `n` bytes per group per batch. This covers HLL
   (16 KiB fixed) and the KLL sketch.
-- **`GrowthUnbounded`:** saved arguments, bitmap, and any UDA with a varlena state
-  column. The executor measures the growth after each Step and charges it, and the
-  operator spills when the budget is crossed. That is the protocol saved-argument
-  aggregates use today.
+- **`GrowthUnbounded`:** saved arguments and bitmap. The executor measures the
+  growth after each Step and charges it, and the operator spills when the budget
+  is crossed. That is the protocol saved-argument aggregates use today.
+- **`GrowthReserved`:** the definition computes the new states before the Step
+  (`ReserveFill`, `ReserveMerge`) and reserves their bytes; the Step applies what
+  it computed. This is how a UDA with a varlena state column runs (section 5.5).
 
 Spill needs `Combine`: spilled partial states are merged back on reload. When an
 operator holds an aggregate without `Combine` and crosses its budget, it does not
@@ -821,17 +823,21 @@ SORTOP, PARALLEL, ordered-set aggregates and `agg(x ORDER BY y)`.
 
   ```json
   {"definition_schema_version": 1,
-   "stype": ["DOUBLE", "BIGINT"], "initcond": [null, "0"],
-   "sfunc":       {"db": "d", "name": "avg_step",    "arg_types": ["DOUBLE","BIGINT","DOUBLE"]},
-   "combinefunc": {"db": "d", "name": "avg_combine", "arg_types": ["DOUBLE","BIGINT","DOUBLE","BIGINT"]},
-   "finalfunc":   {"builtin": "/", "arg_types": ["DOUBLE","BIGINT"]}}
+   "stype": [{"oid": 31}, {"oid": 23}], "initcond": [null, "0"],
+   "sfunc":       {"db": "d", "name": "avg_step",    "arg_types": ["double", "bigint", "double"]},
+   "combinefunc": {"db": "d", "name": "avg_combine", "arg_types": ["double", "bigint", "double", "bigint"]},
+   "finalfunc":   {"builtin": "/"},
+   "result": {"oid": 31}}
   ```
 
-  An aggregate without COMBINEFUNC has no `combinefunc` key.
-  A UDF reference stores `db`, `name` and the resolved signature. A builtin
-  reference stores the builtin's name and the argument types it was resolved
-  with. Builtin ids are not stored: the name and types re-resolve to the same
-  overload, and that keeps the body readable in `SHOW CREATE AGGREGATE`.
+  An aggregate without COMBINEFUNC has no `combinefunc` key. Types are stored as
+  in a multi-value function's body (oid, width, scale), and INITCOND values as
+  the text of their SQL literals, cast to the state types at CREATE and at bind.
+  A UDF reference stores `db`, `name` and the argument types its catalog row
+  lists (its signature). A builtin reference stores only the builtin's name: its
+  argument types are always the state and input types, so the name re-resolves
+  to the same overload. `result` is the result type CREATE resolved; a bind that
+  resolves another type fails.
 - **Revisions.** These use `mo_function_revisions` as for functions. `CREATE OR
   REPLACE AGGREGATE` publishes a new revision.
 - **UDF references are by (db, name, exact signature), not `function_id`.** Clone and
@@ -850,10 +856,18 @@ SORTOP, PARALLEL, ordered-set aggregates and `agg(x ORDER BY y)`.
   regardless of arguments. An aggregate may not take a builtin function name.
   Scalar resolution (`ResolveUdf`) filters out `type='AGGREGATE'` rows, and
   aggregate resolution reads only those rows.
-- **Copy paths include aggregates:** clone database, account and database snapshot
-  restore, and `SHOW CREATE`/`SHOW FUNCTION STATUS`. Most of these copy
-  `mo_user_defined_function` rows wholesale, so the work is mainly tests plus the
-  language-specific queries, such as snapshot_catalog_restore.go's language list.
+- **Copy paths include aggregates:** clone database (within and across
+  accounts), account and database snapshot restore, and `SHOW FUNCTION STATUS`
+  (MatrixOne has no `SHOW CREATE FUNCTION`).
+  - Restore copies `mo_user_defined_function` rows wholesale. Its validation of
+    restored heads includes the `aggregate` language, whose revisions use the
+    in-process contract.
+  - Clone rebuilds each row; a row's type follows from its language, so a cloned
+    aggregate stays an AGGREGATE.
+  - Clone points a reference to a UDF of the source database at the target
+    database's copy, as it rewrites SQL function bodies; other references are
+    kept. The clone's dependency walker reads the same references, so an
+    aggregate whose UDF the clone omits is omitted too.
 - **Privileges.** These reuse the function rules: creating needs the privilege
   CREATE FUNCTION needs, and calling an aggregate checks the routine-level
   `EXECUTE` privilege (object type `objectTypeFunction`, authenticate.go:2639) on
@@ -868,12 +882,21 @@ same static predicate is used about 12 more times, in AST pre-passes before bind
 query_builder.go:9408/9430, having_binder.go:162, bind_context.go:710,
 rollup_cost.go, graph_expr.go and frontend/rewrite_rule.go.
 
-- **One lookup per statement.** At the start of building a query, the builder
-  collects the function names in the AST that are not builtins. It resolves them
-  once with `CompilerContext.ResolveAggregates(names)`, which is one catalog query.
-- **One predicate everywhere.** Every site uses `bindCtx.IsAggregateName(name) =
-  builtin || resolvedUDA[name]`. That keeps the pre-passes correct without each
-  one doing catalog I/O.
+- **One probe per name per statement.** A name in a database is one kind of
+  routine, so whether a call is an aggregate is a property of its name. Before the
+  arguments of a call of a non-builtin name bind, the binder asks
+  `IsUda(name, database)`, one catalog read, and the builder keeps the answer for
+  the rest of the statement. The compiler contexts that wrap another (view
+  regeneration, view schema, dependency capture) forward it, as they forward
+  `ResolveViewUdf`. A cached plan does not probe again.
+- **One predicate everywhere.** The AST pre-passes use
+  `builder.isAggregateName(name) = builtin || isUda(name)`: the HAVING alias rules,
+  the qualification of aggregate arguments (so `my_agg(a)` in HAVING is the
+  projection's `my_agg(t.a)`), the pending-aggregate marker of a query block and
+  the grouping-set ORDER BY rule. The ROLLUP-with-window-function rewrite has no
+  builder and still uses the builtin names.
+- **Not callable.** `__mo_uda` is rejected by name in SQL text, as the script
+  builtins are. The grammar has no `DISTINCT` or `OVER` for a non-builtin name.
 - **Binding a UDA call.**
   - `BindAggFunc` casts the arguments to the input types, with the cast-cost rules
     `ResolveUdf` uses for overloads.
@@ -897,22 +920,31 @@ rollup_cost.go, graph_expr.go and frontend/rewrite_rule.go.
 
 ### 5.4 Plan representation and remote CNs
 
-- A UDA call is `plan.Function{Obj: EncodeOverloadID(UDA_AGG, 0) [| Distinct], Args,
-  AggConfigType: AGG_CONFIG_UDA, AggConfig: marshal(plan.UdaDefinition)}`, where:
+- A UDA call is `plan.Function{Obj: EncodeOverloadID(UDA, 0), ObjName: "__mo_uda",
+  Args, AggConfig: {uda: UdaConfig{definition: marshal(UdaDefinition)}}}`. The
+  definition is bytes, so plan walkers do not visit its expressions: their column
+  references are the aggregate's state and arguments, not columns of the query.
 
   ```proto
   message UdaDefinition {
-    FunctionRef aggregate = 1;            // id + revision, for diagnostics
-    repeated Type state_types = 2;
-    repeated Expr initcond = 3;           // constants, already cast
-    Expr sfunc = 4;                       // N values, over state ++ args column refs
-    Expr combinefunc = 5;                 // optional: N values, over state ++ state
-    Expr finalfunc = 6;                   // optional
-    bool sfunc_strict = 7;
-    bool combinefunc_strict = 8;
-    bool finalfunc_strict = 9;
+    string name = 1;                      // db.name, for EXPLAIN and errors
+    int64 function_id = 2;
+    uint64 revision = 3;
+    repeated Type state_types = 4;
+    repeated Expr initcond = 5;           // one cast constant per state column
+    repeated Expr sfunc = 6;              // one per state column, over state ++ args
+    repeated Expr combinefunc = 7;        // optional, over state ++ state
+    Expr finalfunc = 8;                   // optional, over state
+    bool sfunc_strict = 9;
+    bool combinefunc_strict = 10;
+    bool finalfunc_strict = 11;
   }
   ```
+
+  A multi-value UDF gives one call per value (`f(...).k`). The columns are
+  `ColRef{RelPos: 0, ColPos: i}`; while binding they carry a marker, so an
+  expression that reads a column of the query (a SQL body naming a column), a
+  query, a parameter or a variable is an error.
 - The descriptor travels inside the existing `pipeline.Aggregate.config` bytes, so
   remoterun needs no new field. A receiving CN calls the registry with the
   `__mo_uda` fid, and its factory builds the definition with no catalog access. The
@@ -920,15 +952,28 @@ rollup_cost.go, graph_expr.go and frontend/rewrite_rule.go.
 
 ### 5.5 How the definition runs a UDA
 
-The factory compiles the three expressions into (multi-)expression executors and
-returns an ordinary `AggregateDef`:
+The group or merge group operator builds one *program* per UDA (package
+`udaexec`) when it prepares, from the `UdaDefinition` in the plan. The program
+holds the compiled SFUNC, COMBINEFUNC and FINALFUNC executors, and the
+operator's executors of that aggregate share it; Reset readies it for the next
+execution and the operator frees it. It is not the definition's `Runtime`:
+scratch executors made on the same definition free their runtime.
 
-- **State:** N Typed columns. **Init:** the INITCOND constants.
+The program's factory returns an ordinary `AggregateDef`:
+
+- **State:** the N state columns, varlena ones first, plus a hidden BOOL column
+  that marks a group *touched*. All are `InitNull`. An untouched group's state is
+  the INITCOND, which the program substitutes when it loads the group, so the
+  framework needs no per-column constant initializer.
 - **Final:** evaluates FINALFUNC over the state columns of a chunk.
 - **Combine:** evaluates COMBINEFUNC over `(dst rows, src rows)` and writes the N
-  outputs back into dst. Without COMBINEFUNC, Combine is nil.
-- **Step.** Rows of one batch may share a group, and the semantics are sequential
-  per group. Let `m` be the largest number of rows any group has in the batch.
+  outputs back into dst. Without COMBINEFUNC, Combine is nil: merging such
+  states fails with "no combine function", the planner runs the aggregate in
+  one stage (traits come from `TraitsOfCall(id, config)`), and the group
+  operator does not spill it; the memory budget fails the query instead.
+- **Step.** Rows that reach Step may share a group, and the semantics are
+  sequential per group. Let `m` be the largest number of rows any group has in
+  the call.
   - `m == 1`: one SFUNC call over `(state[groups[i]], row i)` writes the new states
     back. This is the common case for high-cardinality GROUP BY.
   - `m > 1`:
@@ -938,41 +983,57 @@ returns an ordinary `AggregateDef`:
        states only, in ⌈log₂ m⌉ vectorized rounds (at most 13 for 8,192 rows);
     3. one COMBINEFUNC call folds each group's batch state into its stored state.
 
-  - Strict SFUNC: rows with a NULL argument get an *empty* slot (no SFUNC call).
-    When INITCOND is NULL, a row's own argument value is its state (the "first
-    input becomes the state" rule). Empty slots are the identity in the
-    reduction: no COMBINE call is made for them, and the other side is copied.
-    Strict COMBINE uses the same identity rule for NULL states (section 5.1).
+  - Strict SFUNC: rows with a NULL argument make no SFUNC call. When INITCOND is
+    NULL, a row's own argument value is its state (the "first input becomes the
+    state" rule). An untouched state is the identity in the reduction: no
+    COMBINE call is made for it, and the other side is copied. A strict COMBINE
+    keeps the left state when either side has a NULL.
 
   Without COMBINEFUNC, `m > 1` takes `m` rounds instead: round k makes one SFUNC
   call over `(state[g], row)` for the k-th row of every group g that has at least
-  k rows in the batch, and writes the new states back. That is sequential per
-  group and needs no combine law, but it costs `m` calls per batch; with one
-  group (no GROUP BY) that is one call per row.
+  k rows in the call, and writes the new states back. That is sequential per
+  group and needs no combine law, but it costs `m` calls; with one group (no
+  GROUP BY) that is one call per row.
 
   With COMBINEFUNC, the reduction is correct when COMBINE is associative and
   agrees with SFUNC, `combine(s, sfunc(init, x)) = sfunc(s, x)`. PostgreSQL
   requires the same of a combine function for parallel aggregation, and the
   two-phase plan relies on the same law anyway. Because only adjacent states
-  merge, row order within a batch is preserved. Across batches and CNs the order is unspecified, as for any aggregate
+  merge, row order within a call is preserved. Across batches and CNs the order is unspecified, as for any aggregate
   without ORDER BY.
+
+- **Buffering.** An evaluation's cost is mostly per call (a Python call is an
+  RPC), and the group operator steps 256 rows at a time. Each executor's
+  runtime therefore keeps Step's rows, in the program's pool, until it has 8,192
+  of them or its groups are read (`Sync`: before flush, save, and use as a merge
+  source or destination). Under an allocation account, a varlena state is not
+  buffered (below).
+- **Varlena state** is `GrowthReserved`: `ReserveFill`/`ReserveMerge` compute
+  the new states before the call, reserve their bytes, and keep them as a
+  pending set that the following Step or Combine applies. Preflight may name
+  groups the operator has not grown yet; they are untouched.
+- **SFUNC and COMBINEFUNC** are N expressions, one per state column. Common
+  subexpressions are shared, so a multi-value UDF called by all N is evaluated
+  once per call.
 
 Props for a UDA:
 
 - `EmptyResult: Unsupported`, so the planner does not synthesize an empty-input
-  value from user code;
-- `OrderSensitive: false`;
-- `SingleStage`: false with COMBINEFUNC, true without it;
-- `WindowMode: cumulative | full partition` (sliding recomputes the frame);
-- `VarlenaGrowth: Unbounded` if any state column is varlena.
+  value from user code; an empty input gives the INITCOND (through FINALFUNC);
+- `SingleStage` and `OrderSensitive`: false with COMBINEFUNC, true without it.
+  An aggregate without COMBINEFUNC takes its rows in order, one at a time, so
+  the planner keeps an ORDER BY that feeds it (as for GROUP_CONCAT);
+- `VarlenaGrowth: Reserved` if any state column is varlena.
 
-DISTINCT works through the generic wrapper.
+DISTINCT, OVER and ORDER BY are not supported for a UDA: the grammar admits
+them only for builtin names.
 
 Each Step, Combine and Final call is one vectorized call: one builtin function
-call, one Starlark or jq loop, or one Python RPC per batch. That is the same unit
-of work a scalar call does on one batch. An aggregate built only from builtins
-(`my_sum` above) therefore runs at expression-evaluation speed with no
-interpreter in the loop.
+call, one Starlark or jq loop, or one Python RPC per buffered batch. An
+aggregate built only from builtins (`my_sum` above) therefore runs at
+expression-evaluation speed with no interpreter in the loop. A Python call
+costs about 85 ms whatever its rows (the worker's per-call process), so a
+Python UDA makes about ⌈log₂ m⌉ + 2 calls per 8,192 rows.
 
 ## 6. Performance
 

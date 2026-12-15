@@ -28,6 +28,11 @@ import (
 func TestEveryBuiltinAggregateHasTraits(t *testing.T) {
 	unknown := aggexec.TraitsOf(-1)
 	for _, fn := range supportedAggInNewFramework {
+		if fn.functionId == UDA {
+			// A user-defined aggregate's traits depend on its definition:
+			// it takes the traits that keep any plan correct.
+			continue
+		}
 		for _, o := range fn.Overloads {
 			id := EncodeOverloadID(int32(fn.functionId), int32(o.overloadId))
 			require.NotEqual(t, unknown, aggexec.TraitsOf(id),
