@@ -8759,6 +8759,17 @@ func (c *Compile) compileLocalShuffleGroup(node *plan.Node, inputSS []*Scope, no
 	// The group consumes every shuffled row: it counts the node's input.
 	groupOp := constructGroup(c.proc.Ctx, node, nodes[node.Children[0]], true, inputSS[0].NodeInfo.Mcpu, c.proc)
 	groupOp.SetAnalyzeControl(c.anal.curNodeIdx, c.anal.isFirst)
+	child := nodes[node.Children[0]]
+	if child.Stats != nil && child.Stats.Outcnt > 0 && node.Stats.Outcnt >= child.Stats.Outcnt/2 &&
+		shuffleArg.ShuffleType == int32(plan.ShuffleType_Hash) && len(groupOp.GroupBy) == 1 &&
+		!groupOp.ProducesGroupingSets() && !groupOp.SortRollup && !groupOp.AnyDistinctAgg() &&
+		groupOp.MembershipThreshold == 0 && len(groupOp.GroupByHashKey) == 0 {
+		key := groupOp.GroupBy[0]
+		if col := key.GetCol(); col != nil && col.ColPos == shuffleArg.ShuffleColIdx && types.T(key.Typ.Id) == types.T_varchar &&
+			!key.Typ.PadSpace && key.Typ.Charset <= 255 && !types.IsUnicodeCollation(uint8(key.Typ.Charset)) {
+			shuffleArg.GroupInputCols = len(child.ProjectList)
+		}
+	}
 	inputSS[0].setRootOperator(groupOp)
 	c.anal.isFirst = false
 
@@ -8958,6 +8969,12 @@ func (c *Compile) compileInsert(nodes []*plan.Node, node *plan.Node, ss []*Scope
 	// Determine whether to Write S3
 	toWriteS3 := node.Stats.GetOutcnt()*float64(SingleLineSizeEstimate) >
 		float64(DistributedThreshold) || c.anal.qry.LoadWriteS3
+
+	// PartitionInsert writes to a different physical index relation for each
+	// partition. A shared S3 writer and MergeBlock target the logical table.
+	if isPartitionIndexInsert(node) {
+		toWriteS3 = false
+	}
 
 	if !toWriteS3 {
 		// A non-S3 INSERT can still drive a cross-CN shuffle join: toWriteS3 is decided by the

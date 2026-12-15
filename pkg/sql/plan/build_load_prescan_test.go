@@ -412,3 +412,27 @@ func TestPrepareLoadScanPrescanAndFailure(t *testing.T) {
 		})
 	}
 }
+
+func TestPrepareLoadScanDefaultSmallFileFallback(t *testing.T) {
+	fs := newPrescanTrackingFS(t, "header\n\uFEFFaaa\nbbb\n")
+	param := &tree.ExternParam{
+		ExParamConst: tree.ExParamConst{
+			Filepath: "etl:/prescan.csv", Format: tree.CSV, ScanType: tree.INFILE,
+			FileSize: 18, Tail: &tree.TailParameter{IgnoredLines: 1},
+		},
+		ExParam: tree.ExParam{FileService: fs, Parallel: true},
+	}
+	table := &planpb.TableDef{}
+	ctx, _, _ := newLoadGlobTestCtx(t)
+	offset, err := prepareLoadScan(param, true, ctx, table)
+	require.NoError(t, err)
+	require.Equal(t, int64(7), offset)
+	require.NotEmpty(t, table.Createsql)
+	require.Equal(t, int64(7), param.FileStartOff)
+	require.True(t, param.ParallelLoadRequested)
+	require.False(t, param.Parallel, "default threshold must select serial execution")
+	require.Zero(t, param.ParallelLoadMinSize, "test must not override the default threshold")
+	require.Zero(t, param.Tail.IgnoredLines)
+	require.Len(t, fs.readers, 1)
+	require.Equal(t, 1, fs.readers[0].closes)
+}

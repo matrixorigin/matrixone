@@ -30,31 +30,9 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-type aggregateBytesThenErrorReader struct {
-	data []byte
-	err  error
-}
-
-func (r *aggregateBytesThenErrorReader) Read(value []byte) (int, error) {
-	if len(r.data) == 0 {
-		return 0, r.err
-	}
-	n := copy(value, r.data)
-	r.data = r.data[n:]
-	return n, nil
-}
-
 type aggregateShortWriter struct {
 	shortCall int
 	calls     int
-}
-
-type unboundedAggregateState struct{}
-
-func (*unboundedAggregateState) MarshalBinary() ([]byte, error) { return nil, nil }
-func (*unboundedAggregateState) UnmarshalBinary([]byte) error   { return nil }
-func (*unboundedAggregateState) UnmarshalFromReader(io.Reader) error {
-	return nil
 }
 
 type boundedAggregateState struct {
@@ -62,12 +40,10 @@ type boundedAggregateState struct {
 	err  error
 }
 
-func (*boundedAggregateState) MarshalBinary() ([]byte, error) { return nil, nil }
-func (*boundedAggregateState) UnmarshalBinary([]byte) error   { return nil }
-func (*boundedAggregateState) UnmarshalFromReader(io.Reader) error {
-	return nil
-}
-func (s *boundedAggregateState) MarshaledSize() int { return s.size }
+func (*boundedAggregateState) UnmarshalFromReader(io.Reader) error { return nil }
+func (*boundedAggregateState) Size() int64                         { return 0 }
+func (*boundedAggregateState) Free()                               {}
+func (s *boundedAggregateState) MarshaledSize() int                { return s.size }
 func (s *boundedAggregateState) MarshalTo(writer io.Writer) error {
 	if s.err != nil {
 		return s.err
@@ -232,7 +208,7 @@ func TestHLLSingleRowAndBulkEntryPoints(t *testing.T) {
 	require.NoError(t, vector.AppendFixedList(input, []int64{1, 2, 3}, nil, mp))
 	defer input.Free(mp)
 
-	add := makeHllAdd(mp, AggIdOfHllAdd, types.T_int64.ToType())
+	add := testHLLExec(t, mp, AggIdOfHllAdd, types.T_int64.ToType())
 	require.NoError(t, add.GroupGrow(1))
 	require.NoError(t, add.Fill(0, 0, []*vector.Vector{input}))
 	require.NoError(t, add.BulkFill(0, []*vector.Vector{input}))
@@ -240,7 +216,7 @@ func TestHLLSingleRowAndBulkEntryPoints(t *testing.T) {
 	states := freeDirectAggregate(t, mp, add)
 	require.NotEmpty(t, states[0].GetBytesAt(0))
 
-	merge := makeHllMerge(mp, AggIdOfHllMerge, types.T_varbinary.ToType())
+	merge := testHLLExec(t, mp, AggIdOfHllMerge, types.T_varbinary.ToType())
 	require.NoError(t, merge.GroupGrow(1))
 	require.NoError(t, merge.Fill(0, 0, states))
 	require.NoError(t, merge.BulkFill(0, states))
@@ -287,46 +263,6 @@ func TestAccountedWideBinaryBitNeutralFlush(t *testing.T) {
 	}
 }
 
-func TestAggregateVectorWireFailureRollback(t *testing.T) {
-	mp := mpool.MustNewZero()
-	typ := types.T_int64.ToType()
-	source := NewVectors[int64](typ, mp)
-	require.NoError(t, AppendMultiFixed(source, 7, false, 3, mp))
-	encoded, err := source.MarshalBinary()
-	require.NoError(t, err)
-	source.Free(mp)
-
-	assertRejected := func(payload io.Reader) {
-		t.Helper()
-		target := NewVectors[int64](typ, mp)
-		baseline := len(target.vecs)
-		require.Error(t, target.UnmarshalFromReader(payload, typ, mp))
-		require.Len(t, target.vecs, baseline)
-		target.Free(mp)
-	}
-	assertRejected(bytes.NewReader(encoded[:7]))
-	negative := int64(-1)
-	assertRejected(bytes.NewReader(types.EncodeInt64(&negative)))
-	one := int64(1)
-	assertRejected(bytes.NewReader(types.EncodeInt64(&one)))
-
-	vectorPayload := encoded[12:]
-	declared := uint32(len(vectorPayload) + 1)
-	truncated := append(bytes.Clone(types.EncodeInt64(&one)), types.EncodeUint32(&declared)...)
-	truncated = append(truncated, vectorPayload...)
-	assertRejected(bytes.NewReader(truncated))
-	assertRejected(&aggregateBytesThenErrorReader{
-		data: truncated,
-		err:  errors.New("aggregate vector reader failed"),
-	})
-
-	_, err = WriteBytes([]byte("payload"), &aggregateShortWriter{shortCall: 1})
-	require.ErrorIs(t, err, io.ErrShortWrite)
-	_, err = WriteBytes([]byte("payload"), &aggregateShortWriter{shortCall: 2})
-	require.ErrorIs(t, err, io.ErrShortWrite)
-	require.Zero(t, mp.CurrNB())
-}
-
 func TestAggregateAllocationBindingBoundaryMatrix(t *testing.T) {
 	registry, err := mpool.NewAllocationAccountRegistry(2, 64)
 	require.NoError(t, err)
@@ -359,13 +295,6 @@ func TestAggregateAllocationBindingBoundaryMatrix(t *testing.T) {
 
 	live := &aggExec{state: []aggState{{}}}
 	require.ErrorIs(t, live.SetAllocationAccount(first), mpool.ErrAllocationAccountInvariant)
-	opaque := &aggExec{aggInfo: aggInfo{
-		aggId: 99,
-		makeMarshalerUnmarshaler: func(*mpool.MPool, *AllocationAccount) (MarshalerUnmarshaler, error) {
-			return nil, nil
-		},
-	}}
-	require.Error(t, opaque.SetAllocationAccount(first))
 
 	firstAccount.Seal()
 	secondAccount.Seal()
@@ -655,19 +584,17 @@ func TestAggregateStatePrimitiveBoundaryMatrix(t *testing.T) {
 	mp := mpool.MustNewZero()
 	defer func() { require.Zero(t, mp.CurrNB()) }()
 
-	require.Error(t, writeBoundedOpaqueState(
-		&unboundedAggregateState{}, io.Discard, 7))
-	require.Error(t, writeBoundedOpaqueState(
+	require.Error(t, writeObject(
 		&boundedAggregateState{size: -1}, io.Discard, 7))
-	require.Error(t, writeBoundedOpaqueState(
+	require.Error(t, writeObject(
 		&boundedAggregateState{size: math.MaxInt32 + 1}, io.Discard, 7))
-	require.Error(t, writeBoundedOpaqueState(
+	require.Error(t, writeObject(
 		&boundedAggregateState{size: 4}, &aggregateShortWriter{shortCall: 1}, 7))
 	sentinel := errors.New("opaque marshal failure")
-	require.ErrorIs(t, writeBoundedOpaqueState(
+	require.ErrorIs(t, writeObject(
 		&boundedAggregateState{size: 4, err: sentinel}, io.Discard, 7), sentinel)
 	var encoded bytes.Buffer
-	require.NoError(t, writeBoundedOpaqueState(
+	require.NoError(t, writeObject(
 		&boundedAggregateState{size: 4}, &encoded, 7))
 	require.Len(t, encoded.Bytes(), 8)
 
@@ -727,7 +654,7 @@ func TestAggregateStatePrimitiveBoundaryMatrix(t *testing.T) {
 	var state aggState
 	require.NoError(t, state.initWithAllocation(mp, 1, 1, saved, false, nil))
 	state.argCnt[0] = 1
-	require.ErrorContains(t, state.writeStateArg(mp, 0, io.Discard, saved, false, false),
+	require.ErrorContains(t, state.writeStateArg(mp, 0, io.Discard, saved, false),
 		"mismatch count")
 	state.free(mp)
 }

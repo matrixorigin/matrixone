@@ -129,9 +129,9 @@ func (p *peakTrackingFileService) Read(ctx context.Context, vector *fileservice.
 		if vector.Entries[i].ReadCloserForRead == nil && vector.Entries[i].WriterForRead == nil {
 			compressedBytes += vector.Entries[i].Size
 		}
-		constructor := vector.Entries[i].ToCacheData
+		constructor := vector.Entries[i].ToCacheData.Decode
 		if constructor != nil {
-			vector.Entries[i].ToCacheData = func(
+			vector.Entries[i].ToCacheData.Decode = func(
 				ctx context.Context,
 				reader io.Reader,
 				data []byte,
@@ -3782,6 +3782,16 @@ func TestFilterBatchKeepTrailingDeletesIsScopedToInsertThenDelete(t *testing.T) 
 			name:        "reinsert keeps only the latest insert",
 			ops:         []pkOp{{pk: 5, ts: 10}, {pk: 5, ts: 20}},
 			wantData:    []int32{5},
+			wantTombOff: nil,
+			wantTombOn:  nil,
+		},
+		{
+			// Same-key reuse ends with an insert, so the recovery option must not
+			// retain the intermediate delete.
+			name:        "same-key reuse keeps the final insert",
+			ops:         []pkOp{{pk: 14, ts: 10}, {pk: 14, ts: 20, del: true}, {pk: 14, ts: 30}},
+			skipDeletes: true,
+			wantData:    []int32{14},
 			wantTombOff: nil,
 			wantTombOn:  nil,
 		},

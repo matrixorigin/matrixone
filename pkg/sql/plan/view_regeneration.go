@@ -81,6 +81,8 @@ type viewRegenerationContext struct {
 	restoredLegacy                  restoredViewDefinition
 }
 
+func (c *viewRegenerationContext) unwrapCompilerContext() CompilerContext { return c.CompilerContext }
+
 // GetContext is the view-facing scoped getter: it exposes the authored
 // generation's ambient - the released legacy masked-CTE scope for a
 // marker-free definition and the restored released-definition metadata -

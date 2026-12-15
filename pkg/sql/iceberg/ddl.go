@@ -139,6 +139,7 @@ const PublishJobsDDL = `create table mo_catalog.mo_iceberg_publish_jobs (
 	updated_at timestamp not null default utc_timestamp,
 	status_updated_at timestamp not null default utc_timestamp,
 	version bigint unsigned not null default 1,
+	admission_token varchar(36),
 	primary key(job_id),
 	key idx_iceberg_publish_account_status(account_id, target_catalog_id, status, created_at)
 )`

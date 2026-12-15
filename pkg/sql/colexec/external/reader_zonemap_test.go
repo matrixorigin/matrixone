@@ -263,7 +263,7 @@ func (fs *resultScanReadTracker) Read(ctx context.Context, vec *fileservice.IOVe
 	}
 	for i := range vec.Entries {
 		entry := &vec.Entries[i]
-		if entry.ValidateCacheData == nil {
+		if entry.ToCacheData.Validate == nil {
 			continue
 		}
 		data := &resultScanTrackedColumn{

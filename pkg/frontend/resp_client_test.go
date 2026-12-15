@@ -145,6 +145,22 @@ func TestRecordLastFoundRows(t *testing.T) {
 		require.Equal(t, uint64(7), ses.GetLastFoundRows())
 	})
 
+	for _, tc := range []struct {
+		name string
+		stmt tree.Statement
+	}{
+		{name: "show warnings", stmt: &tree.ShowWarnings{}},
+		{name: "show errors", stmt: &tree.ShowErrors{}},
+	} {
+		t.Run(tc.name+" preserves preceding count", func(t *testing.T) {
+			ses := &Session{lastFoundRows: 7}
+			proc := newProc(7, 0)
+			recordLastFoundRows(ses, &ExecCtx{stmt: tc.stmt, proc: proc})
+			require.Equal(t, uint64(7), proc.GetFoundRows())
+			require.Equal(t, uint64(7), ses.GetLastFoundRows())
+		})
+	}
+
 	t.Run("derived result set preserves preceding count", func(t *testing.T) {
 		ses := &Session{lastFoundRows: 7}
 		ses.ReplaceDerivedStmt(true)

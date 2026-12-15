@@ -147,6 +147,76 @@ this change, the total went from 48.7 s to 47.0 s: Q9 −21%, Q5 −19%, Q17
 
 **Status.** Proposed. Approval of this revision is recorded in PR #34548.
 
+### utf8mb4_general_ci ordering and LIKE
+
+Owning issue: #34593; Sirius PR matrixorigin/sirius#40.
+
+**Problem.** MO orders `utf8mb4_general_ci` text by collation weights
+(`collation.CompareGeneralCI`: case-folded, accents of Latin letters folded,
+PAD SPACE) and matches it with LIKE on folded weights. Sirius compares bytes.
+Since #34539 MO therefore keeps such a sort key or LIKE subject on the CPU, and
+TPC-H text columns carry this collation: 10 queries have a text ORDER BY key
+and Q14 a LIKE on `p_type`, so half of TPC-H could not run on Sirius.
+
+**Invariant.** A sort over a general_ci key orders rows exactly as MO's sort
+would (ties may come in any order, as on the CPU), and LIKE over a general_ci
+subject returns exactly MO's result, for every byte string, including
+malformed UTF-8. Scalar comparisons, grouping and `prefix_eq` keep the byte
+domain in MO and stay unchanged.
+
+**Negotiation.** Sirius advertises `SIRIUS_CAP_MO_GENERAL_CI` (128). Without it
+MO keeps declining as before. The unicode_ci collations, which weigh some
+characters as several elements, stay declined.
+
+**Functions.** Two scalar functions, VARCHAR to VARCHAR, NULL for NULL,
+registered by name in the embedded DuckDB catalog and run on the GPU:
+
+- `mo_general_ci_fold(s)`: the UTF-8 encoding of each character's weight, a
+  malformed byte weighing as U+10000. This is `collation.AppendGeneralCIFold`.
+- `mo_general_ci_sort_key(s)`: bytes whose byte order is `CompareGeneralCI`.
+  Trailing spaces are dropped. Each weight above the space weight is its UTF-8
+  encoding (bytes 0x21 and up, in weight order); a weight below it (the
+  control characters) is 0x01 then the weight; the end is 0x03. Under PAD
+  SPACE a space compares with whatever the other value has at that position,
+  and the result depends on the first non-space weight after the run, so each
+  space is 0x02 when that weight is below the space weight and 0x04 when it is
+  above. The order below-space < space-before-lower < end <
+  space-before-higher < above-space is exactly how each position compares.
+
+**Weight table.** Sirius's table is generated from MO's and pinned on both
+sides by one digest (FNV-1a 64 over the 16-bit weights of U+0000..U+FFFF); a
+change to either table fails a test until both are regenerated. Decoding
+follows Go's `utf8.DecodeRune`, so malformed input weighs the same on both
+sides.
+
+**Export (MO).** A general_ci sort key is sent as
+`mo_general_ci_sort_key(key)`. A general_ci LIKE becomes
+`LIKE(mo_general_ci_fold(subject), pattern)`, where MO folds the pattern.
+Sirius's LIKE has no escape character, so every exported LIKE, folded or not,
+needs a literal pattern (or the binder's cast of one): MO rewrites its `\`
+escapes there, and declines a pattern whose escaped literal is `%` or `_`. A
+pattern known only at run time cannot be rewritten and is declined. Before this
+change a plain-text pattern with `\`, literal or not, reached Sirius unchanged
+and meant something else there.
+
+**Alternatives.**
+
+- Sorting on the CPU above a GPU subtree needs a plan split the embedded path
+  does not have, and leaves LIKE unsolved.
+- `upper`/`lower` differ from general_ci for accented letters and multi-character
+  case mappings.
+- Sorting by the folded text alone is wrong for control characters under PAD
+  SPACE.
+
+**Evidence.** On TPC-H SF100 warm, all 22 queries ran on Sirius (88 of 88
+executions without fallback) and every result matched. The 11 newly eligible
+queries took 21.3 s on the GPU path, against 21.2 s for the same queries before
+#34539 declined them (when they ran there with byte semantics). The other
+queries are unchanged when run alone (Q13: 1.02 s on both builds); in the
+suite, Q13 is 0.9 s slower because Q12 before it now runs on the GPU.
+
+**Status.** Proposed. Approval of this revision is recorded in its PR.
+
 ## Capacity and scheduling
 
 | Resource | Initial default or limit |

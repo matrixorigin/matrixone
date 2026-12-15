@@ -538,6 +538,7 @@ func dupOperatorWithContext(sourceOp vm.Operator, index int, maxParallel int, du
 		op.OwnedOutput = sourceArg.OwnedOutput
 		op.OwnedColumnCount = sourceArg.OwnedColumnCount
 		op.StringHashKey = sourceArg.StringHashKey
+		op.GroupInputCols = sourceArg.GroupInputCols
 		op.ShuffleKeyColumns = append([]int32(nil), sourceArg.ShuffleKeyColumns...)
 		op.SetInfo(&info)
 		return op
@@ -1125,6 +1126,12 @@ func hasPartitionedUpdateTarget(contexts []*plan.UpdateCtx) bool {
 	return false
 }
 
+func isPartitionIndexInsert(node *plan.Node) bool {
+	// Recursive FK actions can preserve extra projection columns on ordinary
+	// indexes. Only the planner knows whether those columns are routing keys.
+	return node.GetInsertCtx().GetPartitionIndexRouting()
+}
+
 func constructInsert(
 	proc *process.Process,
 	node *plan.Node,
@@ -1150,6 +1157,9 @@ func constructInsert(
 	arg.ToWriteS3 = toS3
 
 	ps := proc.GetPartitionService()
+	if ps.Enabled() && isPartitionIndexInsert(node) {
+		return insert.NewPartitionIndexInsert(arg, oldCtx.TableDef.TblId, int32(len(oldCtx.TableDef.Cols))), nil
+	}
 	if !ps.Enabled() || !features.IsPartitioned(oldCtx.TableDef.FeatureFlag) {
 		return arg, nil
 	}

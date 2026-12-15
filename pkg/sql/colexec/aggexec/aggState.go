@@ -32,58 +32,28 @@ import (
 )
 
 const (
-	AggBatchSize      = 8192
-	aggBatchSizeShift = 13 // log2(AggBatchSize)
-	aggBatchSizeMask  = AggBatchSize - 1
-	kAggArgArenaSize  = 512 * 1024
-	kAggArgPrefixSz   = 2
-	kAggArgOrdinalSz  = 4
-	magicNumber       = uint64(0xdeadbeefbeefdead)
-	spillMagicNumber  = uint64(0x4752505350494c4c) // "GRPSPILL"
-	// aggGroupConcatSourceRowTrailerMagic carries provenance independently of
-	// aggregate values. This matters for empty and NULL-only partials: their
-	// source rows still consume input ordinals even though no payload entry is
-	// present to reveal the producer namespace.
-	aggGroupConcatSourceRowTrailerMagic   = uint64(0x4147474353523131)
-	aggGroupConcatSourceRowTrailerVersion = byte(1)
-	canonicalDistinctWireTag              = int32(-1)
-	spillDistinctWireTag                  = int32(-2)
+	AggBatchSize             = 8192
+	aggBatchSizeShift        = 13 // log2(AggBatchSize)
+	aggBatchSizeMask         = AggBatchSize - 1
+	kAggArgArenaSize         = 512 * 1024
+	kAggArgPrefixSz          = 2
+	kAggArgOrdinalSz         = 4
+	magicNumber              = uint64(0xdeadbeefbeefdead)
+	spillMagicNumber         = uint64(0x4752505350494c4c) // "GRPSPILL"
+	canonicalDistinctWireTag = int32(-1)
+	spillDistinctWireTag     = int32(-2)
 )
 
 var _ [0]struct{} = [AggBatchSize & aggBatchSizeMask]struct{}{}       // mask == size-1
 var _ [1]struct{} = [1 << aggBatchSizeShift / AggBatchSize]struct{}{} // shift matches size
 
-type MarshalerUnmarshaler interface {
-	MarshalBinary() ([]byte, error)
-	UnmarshalBinary([]byte) error
-	UnmarshalFromReader(io.Reader) error
-}
-
-// boundedMarshalerUnmarshaler is an opaque aggregate state whose encoded
-// representation can be written without first materializing a second copy.
-// Implementations admitted by aggInfo.boundedOpaqueState must also own every
-// data-scaled allocation through the aggregate allocation account.
-type boundedMarshalerUnmarshaler interface {
-	MarshalerUnmarshaler
-	MarshaledSize() int
-	MarshalTo(io.Writer) error
-}
-
-type freeableMarshalerUnmarshaler interface {
-	Free()
-}
-
-func writeBoundedOpaqueState(
-	state MarshalerUnmarshaler,
+// writeObject writes the size of an object's encoding, then the encoding.
+func writeObject(
+	state AggObject,
 	writer io.Writer,
 	aggregateID int64,
 ) error {
-	stream, ok := state.(boundedMarshalerUnmarshaler)
-	if !ok {
-		return moerr.NewInternalErrorNoCtxf(
-			"aggregate %d opaque state is not streamable", aggregateID)
-	}
-	size := stream.MarshaledSize()
+	size := state.MarshaledSize()
 	if size < 0 || uint64(size) > math.MaxInt32 {
 		return moerr.NewInvalidInputNoCtxf(
 			"aggregate %d opaque state size %d is invalid", aggregateID, size)
@@ -91,7 +61,7 @@ func writeBoundedOpaqueState(
 	if err := types.WriteInt32(writer, int32(size)); err != nil {
 		return err
 	}
-	return stream.MarshalTo(writer)
+	return state.MarshalTo(writer)
 }
 
 type aggInfo struct {
@@ -102,34 +72,20 @@ type aggInfo struct {
 	stateTypes []types.Type
 	// narrowState makes new chunks store their first state vector as int64
 	// (narrowStateType) instead of stateTypes[0]; see narrow_state.go.
-	narrowState        bool
-	emptyNull          bool
-	saveArg            bool
-	opaqueArg          bool
-	boundedOpaqueState bool
-	// preserveDistinctInputOrder stores the first-seen ordinal in each DISTINCT
-	// saved-argument node. When distinctInputOrderSourceRow is set, the source
-	// row is kept alongside that ordinal and is carried by a negotiated opaque
-	// payload wrapper; readers still accept the legacy raw-payload form.
-	preserveDistinctInputOrder  bool
-	distinctInputOrderSourceRow bool
-	// groupConcatSourceRowState identifies the private GROUP_CONCAT payload
-	// extension. Local spill always keeps it, while group partial output enables
-	// it only after all peers support the extended wire format.
-	groupConcatSourceRowState          bool
-	groupConcatSourceRowWire           bool
-	groupConcatSourceRowTrusted        bool
-	groupConcatSourceRowProvenanceWire bool
-	// preserveStringMetadata keeps row-level string domain metadata with
-	// saved aggregate arguments. Aggregates whose result is a selected input
-	// value (currently discrete percentile) need this because saveArg otherwise
-	// retains only raw bytes and loses the selected value's runtime semantics.
-	preserveStringMetadata bool
-	// stableEmptyOpaqueState preserves an aggregate's historical partial-result
-	// representation when its resident implementation can now omit empty state.
-	// Private spill records deliberately keep the compact zero-size marker.
-	stableEmptyOpaqueState   func(io.Writer) error
-	makeMarshalerUnmarshaler func(mp *mpool.MPool, allocation *AllocationAccount) (MarshalerUnmarshaler, error)
+	narrowState bool
+	emptyNull   bool
+	saveArg     bool
+	// denseArgs: a single-group executor of one fixed-width saved argument
+	// keeps its group's arguments in a denseArgs, not the skiplist.
+	denseArgs bool
+	opaqueArg bool
+	// preserveDistinctInputOrder: a DISTINCT saved-argument node keeps, as
+	// its value, the ordinal of its first row and that row's tag
+	// (EncodeDistinct).
+	preserveDistinctInputOrder bool
+	// makeObject makes the object of a group of an Object state column
+	// (AggregateDef); nil when the aggregate has none.
+	makeObject func(mp *mpool.MPool, allocation *AllocationAccount) (AggObject, error)
 }
 
 func (a *aggInfo) String() string {
@@ -155,10 +111,7 @@ func (a *aggInfo) usesOpaqueArgEncoding() bool {
 const distinctInputOrderSourceRowSize = 8
 
 func (a *aggInfo) distinctInputOrderValueSize() int {
-	if a != nil && a.distinctInputOrderSourceRow {
-		return kAggArgOrdinalSz + distinctInputOrderSourceRowSize
-	}
-	return kAggArgOrdinalSz
+	return kAggArgOrdinalSz + distinctInputOrderSourceRowSize
 }
 
 func makeDistinctInputOrderValue(ordinal uint32, sourceRow uint64) []byte {
@@ -191,10 +144,9 @@ type aggState struct {
 	distinctIndex         distinctFixedIndex
 	// vecs are for agg state.
 	vecs []*vector.Vector
-	// MarshalerUnmarshaler, for state entries.
-	// Note that using this, means we pretty much give up memory management
-	// for the state entries.
-	mobs []MarshalerUnmarshaler
+	// objects are the groups' objects of an Object state column
+	// (AggregateDef); nil for a group without one.
+	objects []AggObject
 
 	// argbuf is buffer to the arena for skiplist
 	argCnt []uint32
@@ -213,6 +165,11 @@ type aggState struct {
 	// arena growth follows bounded 64 KiB steps instead of retaining speculative
 	// 512 KiB/global-NDV capacity.
 	boundedArgumentGrowth bool
+	// dense: the chunk's saved arguments are in denseVals, of denseType
+	// (aggInfo.denseArgs); only its first group may have any.
+	dense     bool
+	denseType types.Type
+	denseVals denseArgs
 }
 
 func (ag *aggState) init(
@@ -277,12 +234,16 @@ func (ag *aggState) initWithAllocation(
 				ag.vecs[i].SetAllNulls(int(c))
 			}
 		}
-		if info.makeMarshalerUnmarshaler != nil {
-			ag.mobs = make([]MarshalerUnmarshaler, int(c))
+		if info.makeObject != nil {
+			ag.objects = make([]AggObject, int(c))
 		}
 	} else {
 		if ag.argCnt, err = allocation.makeArgumentCounts(mp, int(c)); err != nil {
 			return err
+		}
+		if info.denseArgs {
+			ag.dense, ag.denseType = true, info.argTypes[0]
+			return nil
 		}
 
 		bufsz := kAggArgArenaSize
@@ -345,11 +306,13 @@ func (ag *aggState) writeStateArg(
 	i int32,
 	writer io.Writer,
 	info *aggInfo,
-	includeGroupConcatSourceRow bool,
 	spillWire bool,
 ) error {
 	if err := types.WriteUint32(writer, ag.argCnt[i]); err != nil {
 		return err
+	}
+	if ag.dense && ag.argCnt[i] != 0 {
+		return ag.denseVals.write(writer)
 	}
 	if ag.argCnt[i] != 0 {
 		// open iterator and write to buf
@@ -360,13 +323,24 @@ func (ag *aggState) writeStateArg(
 		binary.BigEndian.PutUint16(lk, uint16(i))
 		binary.BigEndian.PutUint16(uk, uint16(i+1))
 		if info.preserveDistinctInputOrder {
+			// Each entry, after the tag of its first row.
 			err := ag.iterInputOrderWithValue(mp, uint16(i), func(k, value []byte) error {
-				payload, err := groupConcatStatePayloadForWire(
-					info, k[kAggArgPrefixSz:], value, includeGroupConcatSourceRow)
-				if err != nil {
+				entry := k[kAggArgPrefixSz:]
+				if err := types.WriteInt32(writer, int32(distinctInputOrderSourceRowSize+len(entry))); err != nil {
 					return err
 				}
-				if err := types.WriteSizeBytes(payload, writer); err != nil {
+				var tag [distinctInputOrderSourceRowSize]byte
+				binary.BigEndian.PutUint64(tag[:], distinctInputOrderSourceRow(value))
+				if n, err := writer.Write(tag[:]); err != nil || n != len(tag) {
+					if err == nil {
+						err = io.ErrShortWrite
+					}
+					return err
+				}
+				if n, err := writer.Write(entry); err != nil || n != len(entry) {
+					if err == nil {
+						err = io.ErrShortWrite
+					}
 					return err
 				}
 				xcnt++
@@ -422,11 +396,7 @@ func (ag *aggState) writeStateArg(
 					payload := k[kAggArgPrefixSz:]
 					if spillWire && info.isDistinct &&
 						!info.preserveDistinctInputOrder {
-						canonical, err := groupConcatStateArgumentForWire(
-							info, payload, nil, includeGroupConcatSourceRow)
-						if err != nil {
-							return err
-						}
+						canonical := payload
 						legacy := canonical
 						if len(stored) != 0 {
 							legacy = stored
@@ -437,11 +407,6 @@ func (ag *aggState) writeStateArg(
 						}
 						xcnt++
 						continue
-					}
-					payload, err := groupConcatStateArgumentForWire(
-						info, payload, nil, includeGroupConcatSourceRow)
-					if err != nil {
-						return err
 					}
 					if usesCanonicalDistinctWire(info) {
 						if err := writeCanonicalDistinctWirePayload(writer, payload); err != nil {
@@ -667,21 +632,14 @@ func (ag *aggState) readStateArg(
 					"aggregate DISTINCT argument without its canonical key")
 			}
 			if info.preserveDistinctInputOrder {
-				sourceRow := uint64(0)
-				if info.distinctInputOrderSourceRow {
-					payload, decodedSourceRow, decodeErr := decodeGroupConcatSourcePayload(
-						kbuf[kAggArgPrefixSz:])
-					if decodeErr != nil {
-						return decodeErr
-					}
-					sourceRow = decodedSourceRow
-					if len(payload) != wireSize {
-						copy(kbuf[kAggArgPrefixSz:], payload)
-						kbuf = kbuf[:kAggArgPrefixSz+len(payload)]
-					}
+				// The entry follows the tag of its first row.
+				if wireSize < distinctInputOrderSourceRowSize {
+					return moerr.NewInvalidInputNoCtx("invalid aggregate argument size")
 				}
-				err = ag.insertArgValue(
-					mp, kbuf, makeDistinctInputOrderValue(ui, sourceRow))
+				tag := binary.BigEndian.Uint64(kbuf[kAggArgPrefixSz:])
+				copy(kbuf[kAggArgPrefixSz:], kbuf[kAggArgPrefixSz+distinctInputOrderSourceRowSize:])
+				kbuf = kbuf[:len(kbuf)-distinctInputOrderSourceRowSize]
+				err = ag.insertArgValue(mp, kbuf, makeDistinctInputOrderValue(ui, tag))
 			} else {
 				err = ag.insertArgValueWithInserter(mp, kbuf, nil, &inserter)
 			}
@@ -868,38 +826,28 @@ func (ag *aggState) writeStateToBuf(mp *mpool.MPool, info *aggInfo, flags []uint
 			}
 		}
 
-		if info.makeMarshalerUnmarshaler != nil {
+		if info.makeObject != nil {
 			for i := range flags {
 				if flags[i] != 0 {
-					if ag.mobs[i] == nil {
-						if err := writeStableEmptyOpaqueState(info, writer); err != nil {
+					if ag.objects[i] == nil {
+						// A group without an object: a zero-size encoding.
+						if err := types.WriteInt32(writer, 0); err != nil {
 							return err
 						}
-					} else if info.boundedOpaqueState {
-						if err := writeBoundedOpaqueState(
-							ag.mobs[i], writer, info.aggId); err != nil {
-							return err
-						}
-					} else {
-						if bs, err := ag.mobs[i].MarshalBinary(); err != nil {
-							return err
-						} else {
-							if err := types.WriteSizeBytes(bs, writer); err != nil {
-								return err
-							}
-						}
+					} else if err := writeObject(ag.objects[i], writer, info.aggId); err != nil {
+						return err
 					}
 				}
 			}
 		}
 	} else {
-		if ag.argSkl == nil {
+		if ag.argSkl == nil && !ag.dense {
 			return moerr.NewInternalErrorNoCtx("argSkl is not initialized")
 		}
 		for i := range flags {
 			if flags[i] != 0 {
 				if err := ag.writeStateArg(
-					mp, int32(i), writer, info, info.groupConcatSourceRowWire, false); err != nil {
+					mp, int32(i), writer, info, false); err != nil {
 					return err
 				}
 			}
@@ -933,37 +881,33 @@ func (ag *aggState) writeSpillStateRows(
 	if cnt == 0 {
 		return 0, nil
 	}
-	if info.makeMarshalerUnmarshaler != nil && !info.boundedOpaqueState {
-		return 0, moerr.NewNotSupportedNoCtxf(
-			"aggregate %d has opaque spill state", info.aggId)
-	}
 	if !info.saveArg {
 		for _, vec := range ag.vecs {
 			if err := vec.MarshalSelectedRowsTo(writer, rows); err != nil {
 				return 0, err
 			}
 		}
-		if info.makeMarshalerUnmarshaler != nil {
+		if info.makeObject != nil {
 			for _, row := range rows {
-				if ag.mobs[row] == nil {
+				if ag.objects[row] == nil {
 					if err := types.WriteInt32(writer, 0); err != nil {
 						return 0, err
 					}
 					continue
 				}
-				if err := writeBoundedOpaqueState(
-					ag.mobs[row], writer, info.aggId); err != nil {
+				if err := writeObject(
+					ag.objects[row], writer, info.aggId); err != nil {
 					return 0, err
 				}
 			}
 		}
 		return cnt, nil
 	}
-	if ag.argSkl == nil {
+	if ag.argSkl == nil && !ag.dense {
 		return 0, moerr.NewInternalErrorNoCtx("argSkl is not initialized")
 	}
 	for _, row := range rows {
-		if err := ag.writeStateArg(mp, int32(row), writer, info, true, true); err != nil {
+		if err := ag.writeStateArg(mp, int32(row), writer, info, true); err != nil {
 			return 0, err
 		}
 	}
@@ -984,10 +928,6 @@ func (ag *aggState) readSpillState(
 		return 0, moerr.NewInvalidInputNoCtxf(
 			"invalid aggregate spill count %d", cnt)
 	}
-	if info.makeMarshalerUnmarshaler != nil && !info.boundedOpaqueState {
-		return 0, moerr.NewNotSupportedNoCtxf(
-			"aggregate %d has opaque spill state", info.aggId)
-	}
 	if cnt == 0 {
 		ag.free(mp)
 		return 0, nil
@@ -1003,11 +943,11 @@ func (ag *aggState) readSpillState(
 		if err := ag.initWithAllocation(mp, 0, cnt, info, false, allocation); err != nil {
 			return 0, err
 		}
-	} else if info.makeMarshalerUnmarshaler != nil {
+	} else if info.makeObject != nil {
 		// Spill records reuse the vector backing when the incoming record fits.
 		// Opaque states are independent account-backed allocations, so release
 		// every state from the previous record before replacing or omitting it.
-		ag.freeOpaqueStates()
+		ag.freeObjects()
 	}
 	if !info.saveArg {
 		for _, vec := range ag.vecs {
@@ -1015,7 +955,7 @@ func (ag *aggState) readSpillState(
 				return 0, err
 			}
 		}
-		if info.makeMarshalerUnmarshaler != nil {
+		if info.makeObject != nil {
 			for row := range cnt {
 				sz, err := types.ReadInt32(reader)
 				if err != nil {
@@ -1028,11 +968,11 @@ func (ag *aggState) readSpillState(
 				if sz == 0 {
 					continue
 				}
-				if ag.mobs[row], err = info.makeMarshalerUnmarshaler(mp, allocation); err != nil {
+				if ag.objects[row], err = info.makeObject(mp, allocation); err != nil {
 					return 0, err
 				}
 				limited := &io.LimitedReader{R: reader, N: int64(sz)}
-				if err := ag.mobs[row].UnmarshalFromReader(limited); err != nil {
+				if err := ag.objects[row].UnmarshalFromReader(limited); err != nil {
 					return 0, err
 				}
 				if limited.N != 0 {
@@ -1070,8 +1010,8 @@ func (ag *aggState) writeAllStatesToBuf(
 				return err
 			}
 		}
-		if info.makeMarshalerUnmarshaler != nil {
-			for _, entry := range ag.mobs[:ag.length] {
+		if info.makeObject != nil {
+			for _, entry := range ag.objects[:ag.length] {
 				/*
 					for gap between groups like:
 					group 0 , group 1(gap), group 2.
@@ -1080,32 +1020,21 @@ func (ag *aggState) writeAllStatesToBuf(
 					group 1 does not have data. there is no marshal for group 1.
 				*/
 				if entry == nil {
-					if err := writeStableEmptyOpaqueState(info, writer); err != nil {
+					if err := types.WriteInt32(writer, 0); err != nil {
 						return err
 					}
-				} else if info.boundedOpaqueState {
-					if err := writeBoundedOpaqueState(
-						entry, writer, info.aggId); err != nil {
-						return err
-					}
-				} else {
-					if bs, err := entry.MarshalBinary(); err != nil {
-						return err
-					} else {
-						if err := types.WriteSizeBytes(bs, writer); err != nil {
-							return err
-						}
-					}
+				} else if err := writeObject(entry, writer, info.aggId); err != nil {
+					return err
 				}
 			}
 		}
 	} else {
-		if ag.argSkl == nil {
+		if ag.argSkl == nil && !ag.dense {
 			return moerr.NewInternalErrorNoCtx("argSkl is not initialized")
 		}
 		for i := range ag.length {
 			if err := ag.writeStateArg(
-				mp, int32(i), writer, info, info.groupConcatSourceRowWire, false); err != nil {
+				mp, int32(i), writer, info, false); err != nil {
 				return err
 			}
 		}
@@ -1141,13 +1070,6 @@ func marshalStateRows(vec *vector.Vector, writer io.Writer) error {
 	return rows.MarshalBinaryTo(writer)
 }
 
-func writeStableEmptyOpaqueState(info *aggInfo, writer io.Writer) error {
-	if info != nil && info.stableEmptyOpaqueState != nil {
-		return info.stableEmptyOpaqueState(writer)
-	}
-	return types.WriteSizeBytes(nil, writer)
-}
-
 func (ag *aggState) readState(
 	mp *mpool.MPool,
 	reader io.Reader,
@@ -1167,7 +1089,7 @@ func (ag *aggState) readStateWithAllocation(
 		return 0, err
 	}
 	if cnt == 0 {
-		if !info.saveArg && info.makeMarshalerUnmarshaler == nil {
+		if !info.saveArg && info.makeObject == nil {
 			ag.length = 0
 			for _, vec := range ag.vecs {
 				if vec != nil {
@@ -1185,7 +1107,7 @@ func (ag *aggState) readStateWithAllocation(
 	if cnt < 0 || cnt > AggBatchSize {
 		return 0, moerr.NewInternalErrorNoCtxf("invalid count: %d", cnt)
 	}
-	reuseVectors := !info.saveArg && info.makeMarshalerUnmarshaler == nil &&
+	reuseVectors := !info.saveArg && info.makeObject == nil &&
 		len(ag.vecs) == len(info.stateTypes) && ag.capacity >= cnt &&
 		ag.storesStateTypes(info)
 	if reuseVectors {
@@ -1213,7 +1135,7 @@ func (ag *aggState) readStateWithAllocation(
 					vec.Length(), cnt)
 			}
 		}
-		if info.makeMarshalerUnmarshaler != nil {
+		if info.makeObject != nil {
 			for i := range cnt {
 				sz, err := types.ReadInt32(reader)
 				if err != nil {
@@ -1225,11 +1147,11 @@ func (ag *aggState) readStateWithAllocation(
 				}
 				if sz > 0 {
 					//only need marshal for size > 0.
-					if ag.mobs[i], err = info.makeMarshalerUnmarshaler(mp, allocation); err != nil {
+					if ag.objects[i], err = info.makeObject(mp, allocation); err != nil {
 						return 0, err
 					}
 					lr := &io.LimitedReader{R: reader, N: int64(sz)}
-					if err := ag.mobs[i].UnmarshalFromReader(lr); err != nil {
+					if err := ag.objects[i].UnmarshalFromReader(lr); err != nil {
 						return 0, err
 					}
 					remaining := lr.N
@@ -1281,10 +1203,10 @@ func (ag *aggState) appendFromStateArg(mp *mpool.MPool, otherOffset int32, other
 				return 0, err
 			}
 		}
-		if info.makeMarshalerUnmarshaler != nil {
+		if info.makeObject != nil {
 			for i := int32(0); i < end-start; i++ {
-				ag.mobs[ag.length+i] = other.mobs[otherOffset+i]
-				other.mobs[otherOffset+i] = nil
+				ag.objects[ag.length+i] = other.objects[otherOffset+i]
+				other.objects[otherOffset+i] = nil
 			}
 		}
 		ag.length += end - start
@@ -1420,6 +1342,13 @@ func (ag *aggState) insertArgValueWithInserter(
 	kbuf, value []byte,
 	inserter *arenaskl.Inserter,
 ) error {
+	if ag.dense {
+		val, err := denseKeyValue(kbuf)
+		if err != nil {
+			return err
+		}
+		return ag.denseVals.add(ag.denseType, val, ag.allocation, mp)
+	}
 	if ag.argSkl == nil {
 		return moerr.NewInternalErrorNoCtx("argSkl is not initialized")
 	}
@@ -1572,49 +1501,6 @@ func (ag *aggState) fillArg(mp *mpool.MPool, y uint16, val []byte, distinct bool
 	return ag.fillArgPayload(mp, y, val, distinct)
 }
 
-const (
-	aggStringMetadataMagic0     byte = 0xf1
-	aggStringMetadataMagic1     byte = 0x53 // 'S'
-	aggStringMetadataMagic2     byte = 0x4d // 'M'
-	aggStringMetadataVersion    byte = 1
-	aggStringMetadataHeaderSize      = 6
-)
-
-func (ag *aggState) fillArgWithStringMetadata(
-	mp *mpool.MPool,
-	y uint16,
-	val []byte,
-	domain types.RuntimeStringDomain,
-	distinct bool,
-) error {
-	header := kAggArgPrefixSz
-	if !distinct {
-		header += kAggArgOrdinalSz
-	}
-	if len(val) > math.MaxInt-header-aggStringMetadataHeaderSize {
-		return mpool.ErrAllocationAllocatorLimit
-	}
-	k, err := ag.resizeArgScratch(mp, header+aggStringMetadataHeaderSize+len(val))
-	if err != nil {
-		return err
-	}
-	binary.BigEndian.PutUint16(k[:kAggArgPrefixSz], y)
-	payload := k[header:]
-	payload[0] = aggStringMetadataMagic0
-	payload[1] = aggStringMetadataMagic1
-	payload[2] = aggStringMetadataMagic2
-	payload[3] = aggStringMetadataVersion
-	payload[4] = byte(domain)
-	// Byte 5 used to carry a string source. It is always written as 0 (the
-	// default source), which every reader accepts as "no source".
-	payload[5] = 0
-	copy(payload[aggStringMetadataHeaderSize:], val)
-	if !distinct {
-		binary.BigEndian.PutUint32(k[kAggArgPrefixSz:kAggArgPrefixSz+kAggArgOrdinalSz], ag.argCnt[y])
-	}
-	return ag.insertPreparedArg(mp, y, k, distinct)
-}
-
 func (ag *aggState) fillArgPayload(mp *mpool.MPool, y uint16, val []byte, distinct bool) error {
 	header := kAggArgPrefixSz
 	if !distinct {
@@ -1635,33 +1521,6 @@ func (ag *aggState) fillArgPayload(mp *mpool.MPool, y uint16, val []byte, distin
 		copy(k[kAggArgPrefixSz+kAggArgOrdinalSz:], val)
 	}
 	return ag.insertPreparedArg(mp, y, k, distinct)
-}
-
-func decodeAggStringMetadata(payload []byte) (
-	raw []byte,
-	domain types.RuntimeStringDomain,
-	encoded bool,
-	error error,
-) {
-	if len(payload) < aggStringMetadataHeaderSize ||
-		payload[0] != aggStringMetadataMagic0 ||
-		payload[1] != aggStringMetadataMagic1 ||
-		payload[2] != aggStringMetadataMagic2 {
-		return nil, types.RuntimeStringInherit, false,
-			moerr.NewInvalidInputNoCtx("aggregate string metadata envelope is missing")
-	}
-	if payload[3] != aggStringMetadataVersion {
-		return nil, types.RuntimeStringInherit, false,
-			moerr.NewInvalidInputNoCtx("invalid aggregate string metadata version")
-	}
-	domain = types.RuntimeStringDomain(payload[4])
-	// Wire compatibility: older writers stored a string source in byte 5.
-	// Validate it so corrupt envelopes are still rejected, then drop it.
-	if !domain.Valid() || !types.StringSource(payload[5]).Valid() {
-		return nil, types.RuntimeStringInherit, false,
-			moerr.NewInvalidInputNoCtx("invalid aggregate string metadata")
-	}
-	return payload[aggStringMetadataHeaderSize:], domain, true, nil
 }
 
 func (ag *aggState) fillDistinctArgWithValue(
@@ -1890,6 +1749,23 @@ func (ag *aggState) iterWithValue(
 	idx uint16,
 	fn func(k, value []byte) error,
 ) error {
+	if ag.dense {
+		if int(idx) >= len(ag.argCnt) {
+			return mpool.ErrAllocationAccountInvariant
+		}
+		if ag.argCnt[idx] == 0 {
+			return nil
+		}
+		// The skiplist's key: the group, the ordinal, the value.
+		var key [kAggArgPrefixSz + kAggArgOrdinalSz + denseMaxValue]byte
+		var ordinal uint32
+		return ag.denseVals.each(func(val []byte) error {
+			binary.BigEndian.PutUint32(key[kAggArgPrefixSz:], ordinal)
+			ordinal++
+			n := copy(key[kAggArgPrefixSz+kAggArgOrdinalSz:], val)
+			return fn(key[:kAggArgPrefixSz+kAggArgOrdinalSz+n], nil)
+		})
+	}
 	if ag.distinctFixedDeferred {
 		if int(idx) >= len(ag.argCnt) {
 			return mpool.ErrAllocationAccountInvariant
@@ -1997,6 +1873,8 @@ func aggPayloadFromKeyValue(info *aggInfo, k, value []byte) []byte {
 }
 
 func (ag *aggState) free(mp *mpool.MPool) {
+	ag.denseVals.free(mp)
+	ag.dense = false
 	ag.distinctIndex.free(mp)
 	ag.distinctKeyWidth = 0
 	ag.distinctFixedDeferred = false
@@ -2022,25 +1900,23 @@ func (ag *aggState) free(mp *mpool.MPool) {
 		vec.Free(mp)
 	}
 	ag.vecs = nil
-	ag.freeOpaqueStates()
-	ag.mobs = nil
+	ag.freeObjects()
+	ag.objects = nil
 	ag.length = 0
 	ag.capacity = 0
 	ag.allocation = nil
 }
 
-// freeOpaqueStates releases bounded aggregate states before a spill record is
+// freeObjects releases bounded aggregate states before a spill record is
 // replaced in a reusable aggState. Spill decoding reuses the physical vectors,
 // but opaque states own independent account-backed memory and cannot be
 // overwritten without first releasing the old owner.
-func (ag *aggState) freeOpaqueStates() {
-	for _, mob := range ag.mobs {
-		if freeable, ok := mob.(freeableMarshalerUnmarshaler); ok {
-			freeable.Free()
+func (ag *aggState) freeObjects() {
+	for i, obj := range ag.objects {
+		if obj != nil {
+			obj.Free()
+			ag.objects[i] = nil
 		}
-	}
-	for i := range ag.mobs {
-		ag.mobs[i] = nil
 	}
 }
 
@@ -2066,6 +1942,49 @@ type aggExec struct {
 	wireView    aggState
 	// mayHoldNarrow is set while a chunk may store narrow sums.
 	mayHoldNarrow bool
+	// objectScratch is the scratch buffer of an Object column's kernels
+	// (States.Scratch).
+	objectScratch []byte
+	// pendingObjects are the objects a preflight made for groups without
+	// one, by objectKey. A group takes its object when Step or Combine
+	// reaches it, so until then the group's value is unchanged: Group may
+	// spill after a preflight and retry the unit.
+	pendingObjects map[uint64]AggObject
+}
+
+func objectKey(chunk int, row uint16) uint64 {
+	return uint64(chunk)<<16 | uint64(row)
+}
+
+// freePendingObjects frees the objects no group took.
+func (ae *aggExec) freePendingObjects() {
+	for _, obj := range ae.pendingObjects {
+		obj.Free()
+	}
+	clear(ae.pendingObjects)
+}
+
+func (ae *aggExec) resizeObjectScratch(n int) ([]byte, error) {
+	if n < 0 {
+		return nil, mpool.ErrAllocationAccountInvalid
+	}
+	if cap(ae.objectScratch) >= n {
+		return ae.objectScratch[:n], nil
+	}
+	next, err := ae.allocation.allocArgumentArena(ae.mp, n)
+	if err != nil {
+		return nil, err
+	}
+	ae.freeObjectScratch()
+	ae.objectScratch = next
+	return next[:n], nil
+}
+
+func (ae *aggExec) freeObjectScratch() {
+	if cap(ae.objectScratch) > 0 {
+		ae.mp.Free(ae.objectScratch[:cap(ae.objectScratch)])
+	}
+	ae.objectScratch = nil
 }
 
 func (ae *aggExec) SetAllocationAccount(allocation *AllocationAccount) error {
@@ -2080,10 +1999,6 @@ func (ae *aggExec) SetAllocationAccount(allocation *AllocationAccount) error {
 	}
 	if len(ae.state) != 0 || len(ae.standby) != 0 {
 		return mpool.ErrAllocationAccountInvariant
-	}
-	if ae.aggInfo.makeMarshalerUnmarshaler != nil && !ae.aggInfo.boundedOpaqueState {
-		return moerr.NewNotSupportedNoCtxf(
-			"aggregate %d has opaque allocation state", ae.aggInfo.aggId)
 	}
 	if ae.mp != nil {
 		// The descriptor caches one view per pool, so every state vector of
@@ -2119,6 +2034,8 @@ func (ae *aggExec) ClearAllocationAccount(allocation *AllocationAccount) error {
 	}
 	// The scratch came from the accounted pool; release it there.
 	ae.freeWireScratch()
+	ae.freeObjectScratch()
+	ae.freePendingObjects()
 	ae.mp, ae.baseMP = ae.baseMP, nil
 	ae.allocation = nil
 	return nil
@@ -2374,10 +2291,6 @@ func (ae *aggExec) saveIntermediateResult(
 			return err
 		}
 	}
-	if err := ae.writeGroupConcatSourceRowTrailer(writer); err != nil {
-		return err
-	}
-
 	if err := types.WriteUint64(writer, magic); err != nil {
 		return err
 	}
@@ -2477,49 +2390,11 @@ func (ae *aggExec) SaveIntermediateResultOfChunk(chunk int, writer io.Writer) er
 		ae.mp, writer, &ae.aggInfo); err != nil {
 		return err
 	}
-	if err := ae.writeGroupConcatSourceRowTrailer(writer); err != nil {
-		return err
-	}
-
 	if err := types.WriteUint64(writer, magic); err != nil {
 		return err
 	}
 
 	return nil
-}
-
-func writeAggBinaryStringByte(writer io.Writer, value byte) error {
-	var encoded [1]byte
-	encoded[0] = value
-	written, err := writer.Write(encoded[:])
-	if err != nil {
-		return err
-	}
-	if written != len(encoded) {
-		return io.ErrShortWrite
-	}
-	return nil
-}
-
-// writeGroupConcatSourceRowTrailer records whether source-row metadata in a
-// partial aggregate is statement-global. It is a negotiated v66 trailer and
-// is deliberately emitted even when the state has no non-NULL values.
-func (ae *aggExec) writeGroupConcatSourceRowTrailer(writer io.Writer) error {
-	if ae == nil || writer == nil || !ae.aggInfo.groupConcatSourceRowState ||
-		!ae.aggInfo.groupConcatSourceRowProvenanceWire {
-		return nil
-	}
-	if err := types.WriteUint64(writer, aggGroupConcatSourceRowTrailerMagic); err != nil {
-		return err
-	}
-	if err := writeAggBinaryStringByte(writer, aggGroupConcatSourceRowTrailerVersion); err != nil {
-		return err
-	}
-	value := byte(0)
-	if ae.aggInfo.groupConcatSourceRowTrusted {
-		value = 1
-	}
-	return writeAggBinaryStringByte(writer, value)
 }
 
 func checkAggStateMagic(reader io.Reader) error {
@@ -2585,7 +2460,7 @@ func (ae *aggExec) UnmarshalFromReader(reader io.Reader, mp *mpool.MPool) (retEr
 				}
 			}
 		}
-		if !ae.aggInfo.saveArg && ae.aggInfo.makeMarshalerUnmarshaler == nil {
+		if !ae.aggInfo.saveArg && ae.aggInfo.makeObject == nil {
 			ae.state[0].capacity = AggBatchSize
 		}
 		return ae.readTrailerAndMagic(reader, mp)
@@ -2641,41 +2516,6 @@ func (ae *aggExec) readTrailerAndMagic(reader io.Reader, mp *mpool.MPool) error 
 	if err != nil {
 		return err
 	}
-	// A group-concat partial without an explicit v66 trailer is legacy or
-	// otherwise untrusted. Set this before reading any optional trailer so an
-	// executor reused across generations cannot retain a previous decision.
-	if ae.aggInfo.groupConcatSourceRowState {
-		ae.aggInfo.groupConcatSourceRowTrusted = false
-	}
-	if marker != magicNumber && marker != aggGroupConcatSourceRowTrailerMagic {
-		return moerr.NewInvalidInputNoCtxf(
-			"invalid aggregate state magic number %d", marker)
-	}
-	if marker == aggGroupConcatSourceRowTrailerMagic {
-		if !ae.aggInfo.groupConcatSourceRowState {
-			return moerr.NewInvalidInputNoCtx(
-				"group_concat source-row trailer on non-group-concat aggregate")
-		}
-		version, err := types.ReadByte(reader)
-		if err != nil {
-			return err
-		}
-		if version != aggGroupConcatSourceRowTrailerVersion {
-			return moerr.NewInvalidInputNoCtx("invalid group_concat source-row trailer version")
-		}
-		trusted, err := types.ReadByte(reader)
-		if err != nil {
-			return err
-		}
-		if trusted > 1 {
-			return moerr.NewInvalidInputNoCtx("invalid group_concat source-row trust marker")
-		}
-		ae.aggInfo.groupConcatSourceRowTrusted = trusted == 1
-		marker, err = types.ReadUint64(reader)
-		if err != nil {
-			return err
-		}
-	}
 	if marker != magicNumber {
 		return moerr.NewInvalidInputNoCtxf(
 			"invalid aggregate state magic number %d", marker)
@@ -2699,7 +2539,10 @@ func (ae *aggExec) Size() int64 {
 	if ae.wireScratch != nil {
 		size += int64(ae.wireScratch.Allocated())
 	}
-	return size
+	for _, obj := range ae.pendingObjects {
+		size += obj.Size()
+	}
+	return size + int64(cap(ae.objectScratch))
 }
 
 func (ag *aggState) size() int64 {
@@ -2711,12 +2554,13 @@ func (ag *aggState) size() int64 {
 	}
 	// Each slot owns its state: merges move a state out of the source slot or
 	// union into the target's, so no state is counted twice.
-	for _, mob := range ag.mobs {
+	for _, mob := range ag.objects {
 		if sized, ok := mob.(interface{ Size() int64 }); ok {
 			size += sized.Size()
 		}
 	}
-	size += int64(cap(ag.argCnt))*4 +
+	size += ag.denseVals.size() +
+		int64(cap(ag.argCnt))*4 +
 		int64(cap(ag.argbuf)) +
 		int64(cap(ag.argScratch)) +
 		int64(cap(ag.legacyValueScratch)) +
@@ -2732,6 +2576,8 @@ func (ae *aggExec) Free() {
 	ae.state = nil
 	ae.freeStandby()
 	ae.freeWireScratch()
+	ae.freeObjectScratch()
+	ae.freePendingObjects()
 }
 
 func (ae *aggExec) freeStandby() {
@@ -2990,6 +2836,11 @@ func (ae *aggExec) batchFillArgs(offset int, groups []uint64, vectors []*vector.
 		}
 		return nil
 	}
+	if ae.denseArgs && !distinct && len(vectors) == 1 {
+		if done, err := ae.fillDenseRun(offset, groups, vectors[0]); done || err != nil {
+			return err
+		}
+	}
 	if distinct && len(vectors) == 1 {
 		if width := ae.fixedDistinctBatchWidth(groups, vectors[0]); width > 0 {
 			return ae.batchFillFixedDistinctArgs(
@@ -3086,19 +2937,7 @@ func (ae *aggExec) batchFillArgs(offset int, groups []uint64, vectors []*vector.
 				}
 				continue
 			}
-			bs := vectors[0].GetRawBytesAt(row)
-			var fillErr error
-			if ae.preserveStringMetadata && vectors[0].GetType().Oid.IsMySQLString() {
-				// Every retained string carries the envelope, including rows with
-				// default metadata. Otherwise raw user bytes beginning with the
-				// metadata magic are indistinguishable from an encoded payload.
-				// The domain byte is retired: it is always INHERIT.
-				fillErr = ae.state[x].fillArgWithStringMetadata(
-					ae.mp, y, bs, types.RuntimeStringInherit, distinct)
-			} else {
-				fillErr = ae.state[x].fillArg(ae.mp, y, bs, distinct)
-			}
-			if err := fillErr; err != nil {
+			if err := ae.state[x].fillArg(ae.mp, y, vectors[0].GetRawBytesAt(row), distinct); err != nil {
 				return err
 			}
 			continue
@@ -3260,6 +3099,33 @@ func (ae *aggExec) batchFillArgs(offset int, groups []uint64, vectors []*vector.
 // The batch-local DISTINCT admission tables intentionally use one bounded
 // hashmap.UnitLimit work unit; callers of BulkFill are not required to split
 // their vectors before entering this layer.
+// fillDenseRun appends to a dense state a run of rows all of its group, none
+// NULL, in one copy, and says whether it did. A failed copy may leave some
+// rows appended: the state is then not to be used.
+func (ae *aggExec) fillDenseRun(offset int, groups []uint64, vec *vector.Vector) (bool, error) {
+	if len(groups) == 0 || vec.IsConst() || vec.HasNull() || len(ae.state) != 1 ||
+		offset < 0 || offset > vec.Length()-len(groups) {
+		return false, nil
+	}
+	for _, group := range groups {
+		if group != 1 {
+			return false, nil
+		}
+	}
+	state := &ae.state[0]
+	if !state.dense || state.length == 0 {
+		return false, nil
+	}
+	if uint64(state.argCnt[0])+uint64(len(groups)) > math.MaxUint32 {
+		return true, moerr.NewInternalErrorNoCtx("agg fillArg: too many arguments")
+	}
+	if err := state.denseVals.addRows(state.denseType, vec, offset, len(groups), state.allocation, ae.mp); err != nil {
+		return true, err
+	}
+	state.argCnt[0] += uint32(len(groups))
+	return true, nil
+}
+
 func (ae *aggExec) bulkFillDistinctArgs(
 	groupIndex int,
 	vectors []*vector.Vector,
@@ -3281,27 +3147,17 @@ func (ae *aggExec) bulkFillDistinctArgs(
 	return nil
 }
 
-func (ae *aggExec) batchFillOpaqueArgs(offset int, groups []uint64, payloads [][]byte, distinct bool) error {
-	_ = offset
-	if len(groups) != len(payloads) {
-		return moerr.NewInternalErrorNoCtx("batchFillOpaqueArgs: groups and payloads length mismatch")
-	}
-	for i, group := range groups {
-		if group == GroupNotMatched || payloads[i] == nil {
-			continue
-		}
-		x, y := ae.getXY(group - 1)
-		if err := ae.state[x].fillArg(ae.mp, y, payloads[i], distinct); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
 func (ae *aggExec) batchMergeArgs(next *aggExec, offset int, groups []uint64, distinct bool) error {
+	if offset < 0 || offset > next.GetNumGroups()-len(groups) {
+		return mpool.ErrAllocationAccountInvalid
+	}
+	numGroups := uint64(ae.GetNumGroups())
 	for i, group := range groups {
 		if group == GroupNotMatched {
 			continue
+		}
+		if group > numGroups {
+			return mpool.ErrAllocationAccountInvariant
 		}
 
 		x, y := ae.getXY(group - 1)

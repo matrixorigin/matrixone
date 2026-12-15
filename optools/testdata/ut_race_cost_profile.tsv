@@ -1,6 +1,7 @@
 # Integer milliseconds for cost-lpt. Small and unmeasured roots still run.
 # Recent main-targeting race runs 48873238631–48912105145: use medians for
 # repeated observations, retain older estimates where samples are sparse.
+# Restore history gap weights use local -race -short timings with 2+1 batches.
 # Engine weights use local -race -short root times >=2s rounded to 100ms.
 # Extract observed roots >=1s from successful ut-summary artifacts with:
 # sed -n 's/^event=root-cost[[:blank:]]//p' ut-checkpoint.log
@@ -11,8 +12,8 @@ github.com/matrixorigin/matrixone/pkg/embed	TestAutoIncrementAfterHistoryGC	1700
 github.com/matrixorigin/matrixone/pkg/embed	TestBaseClusterOnlyStartOnce	11000
 github.com/matrixorigin/matrixone/pkg/embed	TestBoundedPickBranchCreatedAfterRestore	9000
 github.com/matrixorigin/matrixone/pkg/embed	TestBoundedPickRestoreDeepLineage	34000
-github.com/matrixorigin/matrixone/pkg/embed	TestBoundedPickRestoreOriginBatchGap	89000
-github.com/matrixorigin/matrixone/pkg/embed	TestBoundedPickRestoreParentBatchGap	225000
+github.com/matrixorigin/matrixone/pkg/embed	TestBoundedPickRestoreOriginBatchGap	8000
+github.com/matrixorigin/matrixone/pkg/embed	TestBoundedPickRestoreParentBatchGap	8000
 github.com/matrixorigin/matrixone/pkg/embed	TestBoundedPickRestoreProtection	28000
 github.com/matrixorigin/matrixone/pkg/embed	TestBoundedPickRestoreWithMixedCatalogHistory	109000
 github.com/matrixorigin/matrixone/pkg/embed	TestBoundedPickSingleCreationHistoryGap	7000
