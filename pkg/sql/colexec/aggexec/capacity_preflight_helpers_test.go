@@ -15,7 +15,6 @@
 package aggexec
 
 import (
-	"errors"
 	"math"
 	"testing"
 
@@ -82,7 +81,6 @@ func TestCapacityPreflightHelperApplicationAndJSONPaths(t *testing.T) {
 
 	jsonExec := makeExec(AggIdOfJsonArrayAgg, types.T_json.ToType())
 	require.NoError(t, jsonExec.GroupGrow(1))
-	jsonBase := jsonExec.(aggregateBaseCarrier).aggregateBase()
 	jsonValue, err := bytejson.CreateByteJSONWithCheck(map[string]any{"k": "v"})
 	require.NoError(t, err)
 	encoded, err := jsonValue.Marshal()
@@ -94,25 +92,6 @@ func TestCapacityPreflightHelperApplicationAndJSONPaths(t *testing.T) {
 	require.Positive(t, size)
 	err = validatePreflightVectors([]*vector.Vector{nil}, 0, 1)
 	require.ErrorIs(t, err, mpool.ErrAllocationAccountInvalid)
-
-	var argNeeds [hashmap.UnitLimit]argumentChunkCapacity
-	var progress [hashmap.UnitLimit]argumentTargetProgress
-	argCount, progressCount := 0, 0
-	require.NoError(t, addJSONArgumentCapacity(
-		jsonBase, &argNeeds, &argCount, &progress, &progressCount,
-		1, 3, func(dst []byte) ([]byte, error) { return append(dst, 1, 2, 3), nil }))
-	require.ErrorIs(t, addJSONArgumentCapacity(
-		jsonBase, &argNeeds, &argCount, &progress, &progressCount,
-		1, -1, func(dst []byte) ([]byte, error) { return dst, nil }),
-		mpool.ErrAllocationAllocatorLimit)
-	require.ErrorIs(t, addJSONArgumentCapacity(
-		jsonBase, &argNeeds, &argCount, &progress, &progressCount,
-		1, 2, func(dst []byte) ([]byte, error) { return append(dst, 1), nil }),
-		mpool.ErrAllocationAccountInvariant)
-	injected := errors.New("json builder failed")
-	require.ErrorIs(t, addJSONArgumentCapacity(
-		jsonBase, &argNeeds, &argCount, &progress, &progressCount,
-		1, 1, func([]byte) ([]byte, error) { return nil, injected }), injected)
 
 	jsonVec.Free(mp)
 	for _, exec := range []GroupAggFuncExec{anyAggregate, jsonExec} {

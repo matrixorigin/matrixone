@@ -30,7 +30,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
-	"github.com/matrixorigin/matrixone/pkg/fileservice/fscache"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/tools/checkpointtool"
@@ -527,11 +526,9 @@ func TestOpenReaderResolveSnapshotAndFileServiceWriteCloser(t *testing.T) {
 	vec := &fileservice.IOVector{
 		FilePath: "remote/out.csv",
 		Entries: []fileservice.IOEntry{{
-			Offset: 0,
-			Size:   4,
-			ToCacheData: func(ctx context.Context, _ io.Reader, data []byte, allocator fileservice.CacheDataAllocator) (fscache.Data, error) {
-				return allocator.CopyToCacheData(ctx, data), nil
-			},
+			Offset:      0,
+			Size:        4,
+			ToCacheData: fileservice.CacheOriginalData,
 		}},
 	}
 	require.NoError(t, fs.Read(ctx, vec))

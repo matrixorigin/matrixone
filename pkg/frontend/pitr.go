@@ -127,7 +127,7 @@ func getSqlForCreatePitr(
 		pitrId, pitrName, createAcc,
 		createTime, createTime,
 		level, accountId, accountName,
-		databaseName, tableName, objectId,
+		databaseName, sqlquote.EscapeString(tableName), objectId,
 		pitrLength, pitrValue, createTime,
 	), nil
 }
@@ -157,15 +157,11 @@ func getSqlForCheckDatabaseWithPitr(ctx context.Context, ts int64, dbName string
 }
 
 func getSqlForCheckTableWithPitr(ctx context.Context, ts int64, dbName, tblName string) (string, error) {
-	err := inputNameIsInvalid(ctx, dbName)
-	if err != nil {
+	if err := inputNameIsInvalid(ctx, dbName); err != nil {
 		return "", err
 	}
-	err = inputNameIsInvalid(ctx, tblName)
-	if err != nil {
-		return "", err
-	}
-	return fmt.Sprintf(getSqlForCheckTableFmt, ts, dbName, tblName), nil
+	// The resolved table name is a catalog value and can contain identifier quotes.
+	return fmt.Sprintf(getSqlForCheckTableFmt, ts, dbName, sqlquote.EscapeString(tblName)), nil
 }
 
 func getSqlForCheckAccountWithPitr(ctx context.Context, ts int64, accountName string) (string, error) {

@@ -127,6 +127,16 @@ type StateColumn struct {
 	Kind StateKind
 	// Object describes an Object column.
 	Object *ObjectSpec
+	// Encode, on a SavedArgs column, makes the entry each row saves in place
+	// of its arguments; the Step is SaveEncoded. The column then keeps every
+	// row, NULLs included, in input order, and leaves DISTINCT to Final
+	// (States.Distinct). Nil: the column saves the arguments.
+	Encode SavedEncoder
+	// EncodeDistinct, with Encode, says whether under DISTINCT the executor
+	// keeps each distinct entry once instead, in the order of their first
+	// rows and with those rows' tags (RowEncoder.Tag, EachSavedTagged). The
+	// executor asks when it is built and again after Configure.
+	EncodeDistinct func() bool
 }
 
 // AggObject is the state of one group in an Object column: a sketch, a
@@ -270,6 +280,10 @@ type States struct {
 	ae *aggExec
 	// ctx is the context of the Flush running, for a Final to stop on.
 	ctx context.Context
+	// encode is the SavedArgs column's Encode, and distinct the query's
+	// DISTINCT, which such a column leaves to Final.
+	encode   SavedEncoder
+	distinct bool
 }
 
 // Context is, during Final, the context of the Flush: a long Final checks
@@ -355,6 +369,11 @@ func (s *States) SavedRows(chunk, row int) int {
 // call.
 func (s *States) EachSaved(chunk, row int, fn func(arg []byte) error) error {
 	info := &s.ae.aggInfo
+	if info.preserveDistinctInputOrder {
+		return s.EachSavedTagged(chunk, row, func(entry []byte, _ uint64) error {
+			return fn(entry)
+		})
+	}
 	return s.ae.state[chunk].iterWithValue(uint16(row), func(k, value []byte) error {
 		return fn(aggPayloadFromKeyValue(info, k, value))
 	})
