@@ -43,11 +43,15 @@ const (
 
 // ExactScanPredicate uses the bound execution type, not the stored vector's
 // historical width/scale. Value stores the exact scalar's physical bits.
+// With Compare set, the predicate compares Column with the column Against,
+// of the same Type (Column Op Against), and Value is unused.
 type ExactScanPredicate struct {
-	Column int
-	Type   types.Type
-	Op     ExactScanOp
-	Value  uint64
+	Column  int
+	Type    types.Type
+	Op      ExactScanOp
+	Value   uint64
+	Compare bool
+	Against int
 }
 
 // ExactScanFilter is immutable after admission and owns its scalar descriptors.
@@ -58,7 +62,7 @@ func NewExactScanFilter(predicates []ExactScanPredicate) *ExactScanFilter {
 		return nil
 	}
 	for _, p := range predicates {
-		if p.Column < 0 || p.Op > ExactScanGE {
+		if p.Column < 0 || p.Op > ExactScanGE || p.Compare && (p.Against < 0 || p.Against == p.Column) {
 			return nil
 		}
 		switch p.Type.Oid {
@@ -191,6 +195,15 @@ func MaterializeExactScan(ctx context.Context, entries []fileservice.IOEntry,
 			eligible = false
 			break
 		}
+		if p.Compare {
+			// Column comparisons read both columns' plain values. A block
+			// with a coded or constant one takes the generic path.
+			if p.Against >= len(typs) || typs[p.Against].Oid != p.Type.Oid || typs[p.Against].Scale != p.Type.Scale ||
+				exactCompareNeedsGeneric(&state.views[p.Column]) || exactCompareNeedsGeneric(&state.views[p.Against]) {
+				eligible = false
+				break
+			}
+		}
 	}
 	if n > int(BlockMaxRows) {
 		eligible = false
@@ -314,6 +327,10 @@ func (s *ExactScanState) selectRows(selection *bitmap.Bitmap, n int) (*bitmap.Bi
 	}
 	for _, p := range s.filter.predicates {
 		v := &s.views[p.Column]
+		if p.Compare {
+			andExactColumnsOf(v, &s.views[p.Against], p, words, n)
+			continue
+		}
 		switch p.Type.Oid {
 		case types.T_int8:
 			andExactOrdered[int8, int8](v, p, words, n)

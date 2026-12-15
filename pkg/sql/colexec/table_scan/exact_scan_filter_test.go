@@ -53,6 +53,21 @@ func TestCompileExactScanFilterAdmission(t *testing.T) {
 		Args: []*pb.Expr{between, expr},
 	}}}
 	require.NotNil(t, compileExactScanFilter([]*pb.Expr{compound}, columns))
+	// Two different columns of one type: admitted. The same column, another
+	// scale or a varlen column: refused.
+	columnPair := func(left, right int32, rightType types.Type) *pb.Expr {
+		e := lateTestCompare(t, "<", left, 0)
+		e.GetF().Args[1] = lateTestCol(right, rightType)
+		return e
+	}
+	pair := append(columns[:1:1], pb.Type{Id: int32(typ.Oid)})
+	require.NotNil(t, compileExactScanFilter([]*pb.Expr{columnPair(0, 1, typ)}, pair))
+	require.NotNil(t, compileExactScanFilter([]*pb.Expr{columnPair(0, 1, typ), expr}, pair))
+	require.Nil(t, compileExactScanFilter([]*pb.Expr{columnPair(0, 0, typ)}, pair))
+	scaled := types.New(types.T_int32, 0, 1)
+	require.Nil(t, compileExactScanFilter([]*pb.Expr{columnPair(0, 1, scaled)}, pair))
+	text := types.T_varchar.ToType()
+	require.Nil(t, compileExactScanFilter([]*pb.Expr{columnPair(0, 1, text)}, append(columns[:1:1], pb.Type{Id: int32(types.T_varchar)})))
 	proc := testutil.NewProc(t)
 	nativeScan := &TableScan{Attrs: []string{"v"}, Types: columns, FilterExprs: []*pb.Expr{between}}
 	t.Cleanup(func() { nativeScan.Free(proc, false, nil) })

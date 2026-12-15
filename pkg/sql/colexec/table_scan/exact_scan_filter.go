@@ -84,6 +84,9 @@ func compileExactScanFilter(exprs []*pb.Expr, columns []pb.Type) *objectio.Exact
 		if call.Func.ObjName != name || len(call.Args) != 2 {
 			return false
 		}
+		if call.Args[0].GetCol() != nil && call.Args[1].GetCol() != nil {
+			return addColumnComparison(call.Args[0], call.Args[1], op, columns, &predicates)
+		}
 		if call.Args[0].GetCol() != nil {
 			return addComparison(call.Args[0], call.Args[1], op, columns, &predicates)
 		}
@@ -105,6 +108,35 @@ func compileExactScanFilter(exprs []*pb.Expr, columns []pb.Type) *objectio.Exact
 		}
 	}
 	return objectio.NewExactScanFilter(predicates)
+}
+
+// addColumnComparison admits left op right for two different scan columns
+// of one supported type and scale, such as l_commitdate < l_receiptdate or
+// an edge's src = dst.
+func addColumnComparison(left, right *pb.Expr, op objectio.ExactScanOp, columns []pb.Type, out *[]objectio.ExactScanPredicate) bool {
+	a, b := left.GetCol(), right.GetCol()
+	if a.RelPos != 0 || b.RelPos != 0 || a.ColPos < 0 || b.ColPos < 0 || a.ColPos == b.ColPos ||
+		int(a.ColPos) >= len(columns) || int(b.ColPos) >= len(columns) {
+		return false
+	}
+	typ := columns[a.ColPos]
+	other := columns[b.ColPos]
+	if typ.Id != other.Id || typ.Scale != other.Scale ||
+		left.Typ.Id != typ.Id || left.Typ.Scale != typ.Scale || right.Typ.Id != typ.Id || right.Typ.Scale != typ.Scale {
+		return false
+	}
+	switch types.T(typ.Id) {
+	case types.T_int8, types.T_int16, types.T_int32, types.T_int64,
+		types.T_uint8, types.T_uint16, types.T_uint32, types.T_uint64,
+		types.T_date, types.T_decimal64:
+	default:
+		return false
+	}
+	*out = append(*out, objectio.ExactScanPredicate{
+		Column: int(a.ColPos), Against: int(b.ColPos), Compare: true,
+		Type: types.New(types.T(typ.Id), typ.Width, typ.Scale), Op: op,
+	})
+	return true
 }
 
 func addComparison(column, literal *pb.Expr, op objectio.ExactScanOp, columns []pb.Type, out *[]objectio.ExactScanPredicate) bool {
