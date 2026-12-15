@@ -422,6 +422,82 @@ func TestRestorePitrExternalTable(t *testing.T) {
 	})
 }
 
+func TestRestoreDatabaseRejectsInboundForeignKeyBeforeDDL(t *testing.T) {
+	const (
+		dbName    = "parent_db"
+		pointName = "restore_point"
+		ts        = int64(100)
+		accountID = uint32(sysAccountID)
+	)
+	checkSQL := fmt.Sprintf(checkDatabaseIsMasterFormat, quoteSQLStringLiteral(dbName), quoteSQLStringLiteral(dbName))
+	for _, mode := range []string{"snapshot", "pitr"} {
+		t.Run(mode, func(t *testing.T) {
+			for _, explicit := range []bool{true, false} {
+				name := "bulk"
+				level := tree.RestoreCloneLevelAccount
+				if explicit {
+					name = "explicit"
+					level = tree.RestoreCloneLevelDatabase
+				}
+				t.Run(name, func(t *testing.T) {
+					ctx := context.WithValue(defines.AttachAccountId(context.Background(), accountID), tree.CloneLevelCtxKey{}, level)
+					bh := &backgroundExecTest{}
+					bh.init()
+					bh.sql2result[checkSQL] = newMrsForRestoreStringRows([]string{"db_name"}, [][]interface{}{{"child_db"}})
+					definition := newMrsForRestoreStringRows([]string{"datname", "dat_createsql", "dat_type"}, [][]interface{}{{dbName, "create database parent_db", ""}})
+					var definitionSQL string
+					var err error
+					if mode == "pitr" {
+						definitionSQL = fmt.Sprintf("select datname, dat_createsql, dat_type from mo_catalog.mo_database {MO_TS = %d} where datname = '%s' and account_id = %d", ts, dbName, accountID)
+						bh.sql2result[definitionSQL] = definition
+						err = restoreToDatabaseOrTableWithPitr(ctx, "", bh, pointName, ts, dbName, "", nil, nil, accountID)
+					} else {
+						definitionSQL = fmt.Sprintf("select datname, dat_createsql, dat_type from mo_catalog.mo_database {snapshot = '%s'} where datname = '%s' and account_id = %d", pointName, dbName, accountID)
+						bh.sql2result[definitionSQL] = definition
+						err = restoreToDatabaseOrTable(ctx, "", bh, pointName, dbName, "", accountID, nil, nil, ts, accountID, false, nil)
+					}
+					if explicit {
+						require.True(t, moerr.IsMoErrCode(err, moerr.ErrNotSupported), "unexpected error: %v", err)
+						require.ErrorContains(t, err, "can not restore database 'parent_db' referenced by a foreign key constraint from another database")
+					} else {
+						require.NoError(t, err)
+					}
+					require.Equal(t, []string{definitionSQL, checkSQL}, bh.executedSQLs)
+				})
+			}
+		})
+	}
+}
+
+func TestReCreateTableWithPitrRejectsReferencedTableBeforeDDL(t *testing.T) {
+	const dbName, tableName = "parent_db", "parent_table"
+	checkSQL := fmt.Sprintf(checkTableIsMasterFormat, quoteSQLStringLiteral(dbName), quoteSQLStringLiteral(tableName))
+	table := &tableInfo{dbName: dbName, tblName: tableName}
+	ctx := defines.AttachAccountId(context.Background(), uint32(sysAccountID))
+
+	t.Run("explicit", func(t *testing.T) {
+		bh := &backgroundExecTest{}
+		bh.init()
+		bh.sql2result[checkSQL] = newMrsForRestoreStringRows([]string{"db_name"}, [][]interface{}{{dbName}})
+		ctx := context.WithValue(ctx, tree.CloneLevelCtxKey{}, tree.RestoreCloneLevelTable)
+
+		err := reCreateTableWithPitr(ctx, "", bh, "restore_point", 100, table)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrNotSupported), "unexpected error: %v", err)
+		require.ErrorContains(t, err, "can not restore table 'parent_db.parent_table' referenced by some foreign key constraint")
+		require.Equal(t, []string{checkSQL}, bh.executedSQLs)
+	})
+
+	t.Run("lookup failure", func(t *testing.T) {
+		bh := &backgroundExecTest{}
+		bh.init()
+		bh.sql2err[checkSQL] = context.Canceled
+
+		err := reCreateTableWithPitr(ctx, "", bh, "restore_point", 100, table)
+		require.ErrorIs(t, err, context.Canceled)
+		require.Equal(t, []string{checkSQL}, bh.executedSQLs)
+	})
+}
+
 func TestRestoreExternalTableDefensiveCloneGuards(t *testing.T) {
 	convey.Convey("recreate helpers reject external table before executing SQL", t, func() {
 		ctx := context.WithValue(context.TODO(), defines.TenantIDKey{}, uint32(sysAccountID))
