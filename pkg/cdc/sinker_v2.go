@@ -958,7 +958,7 @@ func (s *mysqlSinker2) SetError(err error) {
 	}
 
 	if _, ok := err.(*moerr.Error); !ok {
-		if _, classified := ClassifyRetryableError(err); !classified {
+		if _, classified := classifyStreamRetryableError(err); !classified {
 			err = moerr.ConvertGoError(context.Background(), err)
 		}
 	}

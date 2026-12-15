@@ -952,12 +952,12 @@ func copyRangeNetEffectRow(
 
 func selectRangeNetEffectRows(
 	first, last *rangeNetEffectRow,
-	skipDeletes, initial bool,
+	skipDeletes, initial, recovery bool,
 ) (keepFirst, keepLast bool) {
 	if first == nil || last == nil {
 		return false, false
 	}
-	if initial {
+	if initial && !recovery {
 		return false, !last.isDelete
 	}
 	if first == last {
@@ -970,7 +970,7 @@ func selectRangeNetEffectRows(
 		return !skipDeletes, true
 	}
 	if last.isDelete {
-		return false, false
+		return false, recovery
 	}
 	return false, true
 }
@@ -1053,7 +1053,7 @@ func prepareRangeNetEffect(
 	ctx context.Context,
 	dataSource, tombstoneSource *baseHandle,
 	primaryIdx int,
-	skipDeletes, initial bool,
+	skipDeletes, initial, recovery bool,
 	config engine.ChangeRangeSpillConfig,
 	mp *mpool.MPool,
 	chunkRows, chunkBytes int,
@@ -1101,7 +1101,7 @@ func prepareRangeNetEffect(
 		}
 	}()
 	emitGroup := func() error {
-		keepFirst, keepLast := selectRangeNetEffectRows(first, last, skipDeletes, initial)
+		keepFirst, keepLast := selectRangeNetEffectRows(first, last, skipDeletes, initial, recovery)
 		appendSelected := func(row *rangeNetEffectRow) error {
 			if row == nil {
 				return nil
@@ -3388,6 +3388,7 @@ func NewChangesHandlerWithPartitionStateRangeAndPrimaryIdx(
 		)
 	}
 	preserveAllVersions := engine.CollectChangesPreserveAllVersionsFromContext(ctx)
+	recovery := engine.CollectChangesKeepTrailingDeletesFromContext(ctx)
 	if preserveAllVersions && rangeLimit.Enabled() {
 		return nil, moerr.NewNotSupportedNoCtx("bounded change replay only supports net effects")
 	}
@@ -3430,6 +3431,7 @@ func NewChangesHandlerWithPartitionStateRangeAndPrimaryIdx(
 		maxInMemoryRows:          rangeLimit.MaxInMemoryRows,
 		maxInMemoryBytes:         rangeLimit.MaxInMemoryBytes,
 		spillConfig:              spillConfig,
+		isRecoveryMode:           recovery,
 		preserveAllVersions:      preserveAllVersions,
 		debugLabel:               engine.CollectChangesDebugLabelFromContext(ctx),
 		retainRowID:              engine.RetainRowIDFromContext(ctx),
@@ -3482,6 +3484,7 @@ func NewChangesHandlerWithPartitionStateRangeAndPrimaryIdx(
 				primaryIdx,
 				skipDeletes,
 				start.IsEmpty(),
+				recovery,
 				spillConfig,
 				mp,
 				chunkRows,
@@ -3521,7 +3524,7 @@ func newChangesHandlerWithCheckpointEntries(
 		primaryIdx:          primarySeqnum,
 		mp:                  mp,
 		scheduler:           tasks.NewParallelJobScheduler(LoadParallism),
-		isRecoveryMode:      isRecoveryMode,
+		isRecoveryMode:      isRecoveryMode || engine.CollectChangesKeepTrailingDeletesFromContext(ctx),
 		pkFilter:            engine.PKFilterFromContext(ctx),
 		debugLabel:          engine.CollectChangesDebugLabelFromContext(ctx),
 		retainRowID:         engine.RetainRowIDFromContext(ctx),
@@ -3867,6 +3870,7 @@ func NewChangesHandler(
 		primaryIdx:          primarySeqnum,
 		mp:                  mp,
 		scheduler:           tasks.NewParallelJobScheduler(LoadParallism),
+		isRecoveryMode:      engine.CollectChangesKeepTrailingDeletesFromContext(ctx),
 		pkFilter:            engine.PKFilterFromContext(ctx),
 		debugLabel:          engine.CollectChangesDebugLabelFromContext(ctx),
 		retainRowID:         engine.RetainRowIDFromContext(ctx),

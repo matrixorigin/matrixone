@@ -30,6 +30,19 @@ const (
 	MB           = 1 << 20
 )
 
+// initialCellCount can shrink the first allocation for a known small input.
+// A hint is not a limit: larger batches grow through the usual resize plan.
+func initialCellCount(rows int, cellSize uint64) uint64 {
+	if rows <= 0 || uint64(rows) >= maxElemCnt(kInitialCellCnt, cellSize) {
+		return kInitialCellCnt
+	}
+	cells := uint64(1) << bits.Len(uint(rows-1))
+	if maxElemCnt(cells, cellSize) < uint64(rows) {
+		cells <<= 1
+	}
+	return cells
+}
+
 func maxElemCnt(cellCnt, cellSize uint64) uint64 {
 	totalSize := cellCnt * cellSize
 	if totalSize < 64*MB {

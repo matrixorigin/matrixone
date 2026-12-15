@@ -304,7 +304,9 @@ type Engine struct {
 
 	packerPool *fileservice.Pool[*types.Packer]
 
-	gcPool *ants.Pool
+	gcPool      *ants.Pool
+	gcCloseOnce sync.Once
+	gcCloseErr  error
 	// Failed deletion of a statement-pinned object remains engine-owned and
 	// quota-charged after its transaction and last reader have closed.
 	statementGC statementObjectGC
