@@ -222,6 +222,12 @@ func (e *Executor) Connect(ctx context.Context) error {
 	return nil
 }
 
+// targetBeginBusyError marks a wire rejection before the target starts a
+// transaction, after any target advisory lock has been released.
+type targetBeginBusyError struct{ error }
+
+func (e *targetBeginBusyError) Unwrap() error { return e.error }
+
 // BeginTx starts a new transaction
 //
 // Returns error if:
@@ -253,7 +259,13 @@ func (e *Executor) BeginTx(ctx context.Context) error {
 		tx, err = e.conn.BeginTx(ctx, nil)
 	}
 	if err != nil {
-		return joinErrorsPreservingSingle(err, e.releaseTargetLock())
+		releaseErr := e.releaseTargetLock()
+		if releaseErr == nil {
+			if code, ok := retry.MySQLErrorCode(err); ok && code == moerr.ErrAllCNServersBusy {
+				return &targetBeginBusyError{err}
+			}
+		}
+		return joinErrorsPreservingSingle(err, releaseErr)
 	}
 
 	e.tx = tx

@@ -23,6 +23,8 @@ import (
 	dbholder "github.com/matrixorigin/matrixone/pkg/util/export/etl/db"
 )
 
+var createMoBranchRestoreOrigin = newCatalogTable(catalog.MO_BRANCH_ORIGIN, frontend.MoCatalogBranchRestoreOriginDDL)
+
 var clusterUpgEntries = []versions.UpgradeEntry{
 	createMoViewDependencies,
 	createMoViewRefresh,
@@ -59,7 +61,13 @@ var clusterUpgEntries = []versions.UpgradeEntry{
 			return versions.CheckTableDefinition(txn, accountID, "system_metrics", dbholder.MetricFileProgressTable)
 		},
 	},
-	newCatalogTable(catalog.MO_BRANCH_ORIGIN, frontend.MoCatalogBranchRestoreOriginDDL),
+	createMoBranchRestoreOrigin,
+}
+
+// EnsureBranchRestoreOrigin installs the system catalog on upgrade routes
+// which start after the 4.0.7 cluster migration.
+func EnsureBranchRestoreOrigin(txn executor.TxnExecutor) error {
+	return createMoBranchRestoreOrigin.Upgrade(txn, catalog.System_Account)
 }
 
 // EnsureViewMetadataCatalogs prepares the metadata required by CN admission.

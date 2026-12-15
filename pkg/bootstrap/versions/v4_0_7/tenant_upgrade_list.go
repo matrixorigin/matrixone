@@ -54,7 +54,7 @@ var tenantUpgEntries = append([]versions.UpgradeEntry{
 	upgradeInformationSchemaMetadataVisibilityView("SCHEMATA", sysview.InformationSchemaSchemataDDL),
 	upgradeDatabaseDefaultsColumns(),
 	versions.InformationSchemaTablesUpgradeEntry(),
-	addIcebergPublishAdmissionToken(),
+	IcebergPublishAdmissionTokenUpgradeEntry(),
 }, append(propertyGraphViewEntries(), routineUpgEntries...)...)
 
 // propertyGraphViewEntries creates the SQL/PGQ information schema views. They
@@ -117,7 +117,8 @@ func routineSQLModeColumn(table, after string) versions.UpgradeEntry {
 	}
 }
 
-func addIcebergPublishAdmissionToken() versions.UpgradeEntry {
+// IcebergPublishAdmissionTokenUpgradeEntry adds the column to existing publish jobs tables.
+func IcebergPublishAdmissionTokenUpgradeEntry() versions.UpgradeEntry {
 	return versions.UpgradeEntry{
 		Schema:    catalog.MO_CATALOG,
 		TableName: icebergsql.TablePublishJobs,

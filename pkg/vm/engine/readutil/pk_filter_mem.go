@@ -230,6 +230,41 @@ func NewMemPKFilter(
 	return
 }
 
+// SharedMemPKFilter keeps the in-memory primary-key filter of one scan, so that
+// its readers encode and sort the filter's keys once instead of once each. The
+// readers must have the same table, snapshot and expression. They are built one
+// after another; afterwards they only read the shared keys.
+type SharedMemPKFilter struct {
+	filter MemPKFilter
+	built  bool
+}
+
+// reader returns the filter of the next reader, with that reader's own hint.
+// A nil receiver builds an unshared filter.
+func (s *SharedMemPKFilter) reader(
+	tableDef *plan.TableDef,
+	ts timestamp.Timestamp,
+	packerPool *fileservice.Pool[*types.Packer],
+	basePKFilter BasePKFilter,
+	filterHint engine.FilterHint,
+) (MemPKFilter, error) {
+	if s == nil {
+		return NewMemPKFilter(tableDef, ts, packerPool, basePKFilter, filterHint)
+	}
+	if !s.built {
+		filter, err := NewMemPKFilter(tableDef, ts, packerPool, basePKFilter, engine.FilterHint{})
+		if err != nil {
+			return MemPKFilter{}, err
+		}
+		s.filter, s.built = filter, true
+	}
+	filter := s.filter
+	if tableDef != nil {
+		filter.setFilterHint(tableDef, filterHint)
+	}
+	return filter, nil
+}
+
 // encodeMemSortKeySpecs packs a base sort-key filter into the encoded-key
 // domain shared by the in-memory replay indexes. ok is false when the filter
 // shape is not representable; callers fail open to full row iteration.

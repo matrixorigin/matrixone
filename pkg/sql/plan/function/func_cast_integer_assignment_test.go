@@ -102,6 +102,7 @@ func TestIntegerAssignmentClampsTypedSourceOutsideStrictMode(t *testing.T) {
 			})
 			warnings := &numericWarningSession{}
 			proc.WarningSink = warnings
+			proc.WarningRowOffset = 40
 			inputs := []FunctionTestInput{
 				NewFunctionTestInput(types.T_int64.ToType(), []int64{300, -1}, nil),
 				NewFunctionTestInput(types.T_uint8.ToType(), []uint8{0, 0}, nil),
@@ -117,10 +118,10 @@ func TestIntegerAssignmentClampsTypedSourceOutsideStrictMode(t *testing.T) {
 			if tc.wantError {
 				require.Empty(t, warnings.warnings)
 			} else {
-				require.Len(t, warnings.warnings, 2)
-				for _, warning := range warnings.warnings {
-					require.Equal(t, moerr.ER_WARN_DATA_OUT_OF_RANGE, warning.code)
-				}
+				require.Equal(t, []numericWarning{
+					{code: moerr.ER_WARN_DATA_OUT_OF_RANGE, msg: "Out of range value for TINYINT UNSIGNED assignment at row 41"},
+					{code: moerr.ER_WARN_DATA_OUT_OF_RANGE, msg: "Out of range value for TINYINT UNSIGNED assignment at row 42"},
+				}, warnings.warnings)
 			}
 			require.Zero(t, proc.Mp().CurrNB())
 		})
@@ -499,7 +500,10 @@ func TestMediumIntAssignmentBounds(t *testing.T) {
 			proc.Free()
 			require.Zero(t, proc.Mp().CurrNB())
 		})
-		for _, tc := range []struct {
+		warnings := &numericWarningSession{}
+		proc.WarningSink = warnings
+		proc.WarningRowOffset = 10
+		for i, tc := range []struct {
 			source types.Type
 			values any
 			target types.Type
@@ -517,6 +521,11 @@ func TestMediumIntAssignmentBounds(t *testing.T) {
 				NewFunctionTestResult(tc.target, false, tc.want, nil), NewAssignCast)
 			ok, info := testCase.RunAndFree()
 			require.True(t, ok, info)
+			require.Len(t, warnings.warnings, i+1)
+			require.Equal(t, numericWarning{
+				code: moerr.ER_WARN_DATA_OUT_OF_RANGE,
+				msg:  "Out of range value for column 'mediumint' at row 11",
+			}, warnings.warnings[i])
 		}
 	})
 }
