@@ -1389,6 +1389,9 @@ func (s *Scope) waitForRuntimeFilters(c *Compile) (out []receivedRuntimeFilter, 
 				if !ok {
 					panic("expect runtime filter message, receive unknown message!")
 				}
+				if msg.BuildError != nil {
+					return nil, false, msg.BuildError.AsError()
+				}
 				if spec.MustApply && spec.UseMembershipFilter {
 					if err := validateRequiredVectorMembership(spec, msg); err != nil {
 						return nil, false, err
