@@ -30,6 +30,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/frontend/databranchutils"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 )
 
@@ -110,13 +111,14 @@ func searchPitrTableWindows(
 		}
 		if handle != nil {
 			defer handle.Close()
+			excludedKinds := append(hiddenIndexTableKinds(), catalog.SystemPartitionRel, catalog.SystemGraphRel)
 			for {
 				data, deletes, _, err := handle.Next(ctx, mp)
 				if err == nil && data == nil && deletes == nil {
 					break
 				}
 				if err == nil {
-					err = appendRecoveryTableChanges(ctx, changes, data, deletes, policies, dbName, tableName)
+					err = appendRecoveryTableChanges(ctx, changes, data, deletes, policies, dbName, tableName, excludedKinds)
 				}
 				if data != nil {
 					data.Clean(mp)
@@ -169,7 +171,8 @@ func seedRecoveryTables(
 		accounts = append(accounts, strconv.FormatUint(uint64(id), 10))
 	}
 	query := fmt.Sprintf("select account_id, reldatabase, relname, reldatabase_id, rel_id, rel_logical_id "+
-		"from mo_catalog.mo_tables {MO_TS = %d} where account_id in (%s)", earliest, strings.Join(accounts, ","))
+		"from mo_catalog.mo_tables {MO_TS = %d} where account_id in (%s) and %s",
+		earliest, strings.Join(accounts, ","), restoreTableEligibilitySQL())
 	if dbName != "" {
 		query += " and reldatabase = '" + sqlquote.EscapeString(dbName) + "'"
 	}
@@ -225,7 +228,7 @@ func seedRecoveryTables(
 
 func appendRecoveryTableChanges(
 	ctx context.Context, changes map[recoveryTableName][]recoveryTableChange, data, deletes *batch.Batch,
-	policies map[uint32][]recoveryPolicy, dbName, tableName string,
+	policies map[uint32][]recoveryPolicy, dbName, tableName string, excludedKinds []string,
 ) error {
 	inScope := func(name recoveryTableName) bool {
 		return len(policies[name.account]) != 0 && !needSkipDb(name.db) &&
@@ -239,10 +242,22 @@ func appendRecoveryTableChanges(
 		times := vector.MustFixedColWithTypeCheck[types.TS](data.Vecs[len(data.Vecs)-1])
 		for i, account := range accounts {
 			name := recoveryTableName{account, data.Vecs[catalog.MO_TABLES_RELDATABASE_IDX].GetStringAt(i), data.Vecs[catalog.MO_TABLES_REL_NAME_IDX].GetStringAt(i)}
-			if inScope(name) {
-				identity := recoveryTableIdentity{dbIDs[i], ids[i], logicals[i]}
-				changes[name] = append(changes[name], recoveryTableChange{times[i], identity})
+			if !inScope(name) {
+				continue
 			}
+			kind := data.Vecs[catalog.MO_TABLES_RELKIND_IDX].UnsafeGetStringAt(i)
+			if kind == catalog.SystemTemporaryTable || slices.Contains(excludedKinds, kind) {
+				continue
+			}
+			if defines.IsTempTableName(name.table) &&
+				(catalog.IsLegacyTemporaryDerivedRelation(kind, name.table) ||
+					function.IsLegacyTemporaryTable(ctx, kind, name.table, name.db,
+						data.Vecs[catalog.MO_TABLES_REL_CREATESQL_IDX].UnsafeGetStringAt(i),
+						data.Vecs[catalog.MO_TABLES_EXTRA_INFO_IDX].UnsafeGetStringAt(i))) {
+				continue
+			}
+			identity := recoveryTableIdentity{dbIDs[i], ids[i], logicals[i]}
+			changes[name] = append(changes[name], recoveryTableChange{times[i], identity})
 		}
 	}
 	if deletes != nil {
