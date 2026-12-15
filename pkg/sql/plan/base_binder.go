@@ -166,6 +166,9 @@ func (b *baseBinder) baseBindExpr(astExpr tree.Expr, depth int32, isRoot bool) (
 	case *tree.ValueOf:
 		expr, err = b.bindValueOf(exprImpl, depth, isRoot)
 
+	case *boundAst:
+		expr = exprImpl.take()
+
 	case *tree.RangeCond:
 		expr, err = b.bindRangeCond(exprImpl, depth, isRoot)
 
@@ -459,6 +462,9 @@ func (b *baseBinder) baseBindExpr(astExpr tree.Expr, depth int32, isRoot bool) (
 		expr, err = b.bindFuncExprImplByAstExpr("isnotfalse", []tree.Expr{exprImpl.Expr}, depth)
 
 	case *tree.Tuple:
+		if exprImpl, err = b.spreadTuple(exprImpl, depth); err != nil {
+			return
+		}
 		exprs := make([]*Expr, 0, len(exprImpl.Exprs))
 		var planItem *Expr
 		for _, astItem := range exprImpl.Exprs {
@@ -3003,6 +3009,10 @@ func bindingColumnType(binding *Binding, col string) (Type, bool) {
 }
 
 func (b *baseBinder) bindComparisonExpr(astExpr *tree.ComparisonExpr, depth int32, isRoot bool) (*Expr, error) {
+	astExpr, err := b.rowComparison(astExpr, depth)
+	if err != nil {
+		return nil, err
+	}
 	var op string
 	leftAst := unwrapParenExpr(astExpr.Left)
 	rightAst := unwrapParenExpr(astExpr.Right)
@@ -3790,6 +3800,10 @@ func (b *baseBinder) bindFuncExpr(astExpr *tree.FuncExpr, depth int32, isRoot bo
 		return nil, moerr.NewNYIf(b.GetContext(), "function expr '%v'", astExpr)
 	}
 	funcName := funcRef.ColName()
+	astExpr, err := b.spreadArgs(astExpr, funcName, depth)
+	if err != nil {
+		return nil, err
+	}
 	if len(astExpr.OrderBy) != 0 && !astExpr.WithinGroup && !strings.EqualFold(funcName, NameGroupConcat) {
 		// Only GROUP_CONCAT and user-defined aggregates take an ORDER BY of
 		// their own.

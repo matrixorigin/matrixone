@@ -117,11 +117,11 @@ func runMultiValueCase(t *testing.T, info string, ov overload, body string, args
 			// The operator takes the result types from the results.
 			NewFunctionTestConstInput(types.T_int64.ToType(), make([]int64, n), allNull(n)),
 		}, args...)
-		eval, _, free, _, err := ov.GetValueExecuteMethod(returnTypes, k+1)
+		call, err := ov.newValueCall(returnTypes, k+1, nil)
 		require.NoError(t, err)
-		tc := NewFunctionTestCase(proc, inputs, want[k], eval)
+		tc := NewFunctionTestCase(proc, inputs, want[k], call.Eval)
 		ok, msg := tc.RunAndFree()
-		require.NoError(t, free())
+		require.NoError(t, call.Free())
 		require.True(t, ok, fmt.Sprintf("case %s value %d: %s", info, k+1, msg))
 	}
 }
@@ -182,9 +182,9 @@ def main(a):
 	}
 
 	none := overload{}
-	_, _, _, _, err := none.GetValueExecuteMethod([]types.Type{i64, i64}, 1)
+	_, err := none.newValueCall([]types.Type{i64, i64}, 1, nil)
 	require.Error(t, err)
-	_, _, _, _, err = starlark.GetValueExecuteMethod([]types.Type{i64, i64}, 3)
+	_, err = starlark.newValueCall([]types.Type{i64, i64}, 3, nil)
 	require.Error(t, err)
 }
 

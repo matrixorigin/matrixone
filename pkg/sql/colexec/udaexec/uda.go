@@ -308,17 +308,18 @@ func (p *Program) makeInit(initcond []*plan.Expr) error {
 }
 
 func (p *Program) executors(exprs []*plan.Expr) ([]colexec.ExpressionExecutor, *colexec.SharedSubexpressions, error) {
-	executors, err := colexec.NewExpressionExecutorsFromPlanExpressionsWithAllocation(p.proc, exprs, p.allocation())
+	// A function of several values runs once for all of them: its value
+	// picks share one evaluation.
+	picks := colexec.BindValuePicks(exprs...)
+	executors, err := colexec.NewExpressionExecutorsSharingValues(p.proc, exprs, p.allocation(), picks)
 	if err != nil {
 		return nil, nil, err
 	}
-	// A function of several values runs once for all of them when it
-	// can be shared.
 	slots := make([]*colexec.ExpressionExecutor, len(executors))
 	for i := range executors {
 		slots[i] = &executors[i]
 	}
-	return executors, colexec.ShareCommonSubexpressions(exprs, slots), nil
+	return executors, colexec.ShareCommonSubexpressions(exprs, slots).WithValuePicks(picks), nil
 }
 
 // Reset readies the program for another execution of its operator, in

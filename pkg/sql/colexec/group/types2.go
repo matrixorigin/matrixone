@@ -302,6 +302,9 @@ type container struct {
 	// aggArgShared holds the subexpressions the aggregate arguments share;
 	// it lives and is reset with aggArgEvaluate.
 	aggArgShared *colexec.SharedSubexpressions
+	// valuePicks groups the value picks the keys and the aggregate
+	// arguments share; it lives with groupByEvaluate and aggArgEvaluate.
+	valuePicks *colexec.ValuePicks
 	// aggArgInt64[i], when not nil, is aggregate i's argument for the
 	// current batch as int64 (aggexec.Int64DecimalFiller), in place of
 	// aggArgEvaluate[i].Vec[0], which is then nil.
@@ -884,6 +887,7 @@ func (ctr *container) free(expressionMP *mpool.MPool) {
 	}
 	ctr.aggArgEvaluate = nil
 	ctr.aggArgShared = nil
+	ctr.valuePicks = nil
 	ctr.aggArgInt64 = nil
 	ctr.freeUdas()
 
@@ -1011,6 +1015,7 @@ func (group *Group) evaluateGroupByAndAggArgs(proc *process.Process, bat *batch.
 	input := []*batch.Batch{bat}
 
 	group.ctr.freeGroupingRollups()
+	group.ctr.valuePicks.NewBatch()
 
 	// group.
 	for i := range group.ctr.groupByEvaluate.Vec {

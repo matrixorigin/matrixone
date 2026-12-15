@@ -14480,6 +14480,10 @@ simple_expr:
     {
         $$ = tree.NewValueOfName($1, tree.Identifier($3.Compare()))
     }
+|   function_call_generic '.' '*'
+    {
+        $$ = tree.NewValueOfAll($1)
+    }
 |   function_call_keyword
     {
         $$ = $1

@@ -17,6 +17,7 @@ package group
 import (
 	"context"
 	"math"
+	"slices"
 
 	"github.com/matrixorigin/matrixone/pkg/common/hashmap"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -229,9 +230,33 @@ func (group *Group) hashMode() (mtyp int32, keyWidth int32, nullable bool) {
 }
 
 func (group *Group) prepareGroupAndAggArg(proc *process.Process) (err error) {
-	if len(group.ctr.groupByEvaluate.Executor) == len(group.GroupBy) {
+	needMakeAggArg := true
+	if len(group.ctr.aggArgEvaluate) == len(group.ctr.aggExprs) {
+		needMakeAggArg = false
+		for i := range group.ctr.aggArgEvaluate {
+			if len(group.ctr.aggArgEvaluate[i].Vec) != len(group.ctr.aggExprs[i].GetArgExpressions()) {
+				needMakeAggArg = true
+				break
+			}
+		}
+	}
+	// The keys and the aggregate arguments share their value picks f(x).k,
+	// so they are built together.
+	if !needMakeAggArg && len(group.ctr.groupByEvaluate.Executor) == len(group.GroupBy) {
 		group.ctr.groupByEvaluate.ResetForNextQuery()
+		for i := range group.ctr.aggArgEvaluate {
+			group.ctr.aggArgEvaluate[i].ResetForNextQuery()
+		}
+		group.ctr.aggArgShared.ResetForNextQuery()
 	} else {
+		needMakeAggArg = true
+		exprs := slices.Clone(group.GroupBy)
+		for i, ag := range group.ctr.aggExprs {
+			if group.ctr.aggPlan.ArgumentSource(i) == i {
+				exprs = append(exprs, ag.GetArgExpressions()...)
+			}
+		}
+		group.ctr.valuePicks = colexec.BindValuePicks(exprs...)
 		for _, expr := range group.hashKeyExprs() {
 			if expr.Typ.Id == int32(types.T_tuple) {
 				return moerr.NewInternalErrorNoCtx("tuple is not supported as group by column")
@@ -241,10 +266,11 @@ func (group *Group) prepareGroupAndAggArg(proc *process.Process) (err error) {
 
 		// create group by evaluate
 		group.ctr.groupByEvaluate.Free()
-		group.ctr.groupByEvaluate, err = colexec.MakeEvalVectorWithAllocation(
+		group.ctr.groupByEvaluate, err = colexec.MakeEvalVectorSharingValues(
 			proc,
 			group.GroupBy,
 			group.ctr.expressionAllocation,
+			group.ctr.valuePicks,
 		)
 		if err != nil {
 			return err
@@ -269,22 +295,6 @@ func (group *Group) prepareGroupAndAggArg(proc *process.Process) (err error) {
 		}
 	}
 
-	needMakeAggArg := true
-	if len(group.ctr.aggArgEvaluate) == len(group.ctr.aggExprs) {
-		needMakeAggArg = false
-		for i := range group.ctr.aggArgEvaluate {
-			if len(group.ctr.aggArgEvaluate[i].Vec) != len(group.ctr.aggExprs[i].GetArgExpressions()) {
-				needMakeAggArg = true
-				break
-			} else {
-				group.ctr.aggArgEvaluate[i].ResetForNextQuery()
-			}
-		}
-		if !needMakeAggArg {
-			group.ctr.aggArgShared.ResetForNextQuery()
-		}
-	}
-
 	if needMakeAggArg {
 		for i := range group.ctr.aggArgEvaluate {
 			group.ctr.aggArgEvaluate[i].Free()
@@ -304,10 +314,11 @@ func (group *Group) prepareGroupAndAggArg(proc *process.Process) (err error) {
 				})
 				continue
 			}
-			e, err := colexec.MakeEvalVectorWithAllocation(
+			e, err := colexec.MakeEvalVectorSharingValues(
 				proc,
 				ag.GetArgExpressions(),
 				group.ctr.expressionAllocation,
+				group.ctr.valuePicks,
 			)
 			if err != nil {
 				return err

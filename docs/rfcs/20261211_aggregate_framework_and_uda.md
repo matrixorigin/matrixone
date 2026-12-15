@@ -781,19 +781,42 @@ tests must show no new conflicts, and that `t.*` keeps its meaning. A SQL-body
 function expands straight to its expressions `e1 ... eN`, as §4.1 does for one
 value.
 
+The binder learns N by binding the call where the row appears and reuses that
+binding as value 1. Where it cannot bind in place — a select list, which is
+expanded before its scope is set up, and the arguments of an aggregate or a
+window function, which bind in a scope of their own — it learns N with a probe
+that records nothing, so there `.*` refuses arguments that hold an aggregate, a
+window function, a subquery or another user-defined function (write
+`f(x).1, ..., f(x).N` instead). When an `f(x).k` of the same call was already
+bound in the query block (a GROUP BY key, say), N is known and the whole call
+binds no probe: each `f(x).k` binds on its own and meets its group key as when
+written by hand. The values of `.*` in a select list are column headings, not
+aliases, so ORDER BY, GROUP BY and HAVING do not resolve value names.
+
 **Evaluating once.** The rewrite produces N calls that differ only in
 `value_index`. Evaluated as written, a script UDF would run N times per row,
 and a non-deterministic one could return values from different calls. The
-expression compiler therefore groups the calls of one operator's expression
-list that have the same function, overload and argument expressions and differ
-only in `value_index`. Each group gets one `MultiExpressionExecutor` (§4,
-`newMultiOp`). The executor evaluates a batch once, over the rows of the first
-request, and keeps the N vectors until the next batch. Under short-circuit
-AND/OR and CASE, a later request asks for a subset of those rows and reuses
-them. A request for rows outside them re-evaluates. So a row that the query
-would skip is never evaluated, and no error can appear that would not appear
-today. Builtin and SQL-body calls are not grouped: the first have one value,
-and the second are inlined expressions.
+expression compiler therefore groups calls that have the same function,
+overload and argument expressions and differ only in `value_index`, within
+one expression and across the lists an operator evaluates together on a
+batch: a projection's list, a filter's predicates, and a group's keys with its
+aggregate arguments (a UDA's SFUNC, COMBINEFUNC and MINVFUNC lists likewise).
+A group shares one evaluation of the arguments and of the call, which yields
+all N vectors (`newMultiOp`, §4), kept until the next batch. When a filter
+compacts the batch between predicates, the kept vectors are compacted with it.
+
+The first request evaluates its own rows. Under short-circuit AND/OR and CASE,
+a later request for rows already evaluated reuses them; a request for other
+rows evaluates only the rows not yet evaluated and adds them. So a row is
+evaluated at most once per batch, the picks of a row always agree, and a row
+that the query would skip is never evaluated: no error can appear that would
+not appear today.
+
+Not grouped: calls whose arguments hold a volatile function (`f(rand()).1` and
+`f(rand()).2` are two calls, as written); sort keys and join conditions, which
+only order or match rows and output no value of the call; Python routines,
+whose worker returns the one value asked for; builtin calls (one value) and
+SQL-body calls (inlined expressions).
 
 **Not in 6d:** a stored or declared row type (`CREATE TYPE`, a column of a
 composite type); a whole result as a UDA's return value (FINALFUNC stays
