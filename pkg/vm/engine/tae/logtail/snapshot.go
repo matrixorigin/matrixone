@@ -187,6 +187,20 @@ type tableInfo struct {
 	pk        string
 }
 
+// These tenant catalogs supply routine definitions and principal identities
+// during database restore. A database-level recovery point must retain them.
+func (table *tableInfo) isDatabaseRoutineCatalog() bool {
+	if table.dbID != catalog2.MO_CATALOG_ID {
+		return false
+	}
+	for _, name := range [...]string{catalog2.MO_STORED_PROCEDURE, "mo_user_defined_function", catalog2.MO_USER, "mo_role"} {
+		if table.pk == (types.Tuple{table.accountID, catalog2.MO_CATALOG, name}).ErrString(nil) {
+			return true
+		}
+	}
+	return false
+}
+
 // SnapshotInfo represents snapshot information at different levels
 // Shared structure for both PITR and Snapshot functionality
 type SnapshotInfo struct {
@@ -194,6 +208,11 @@ type SnapshotInfo struct {
 	account  map[uint32][]types.TS
 	database map[uint64][]types.TS
 	tables   map[uint64][]types.TS
+
+	databaseCatalog         map[uint32][]types.TS
+	unscopedDatabaseCatalog []types.TS
+	databaseCatalogPitr     map[uint32]types.TS
+	unscopedCatalogPitr     types.TS
 }
 
 // PitrInfo is an alias for backward compatibility
@@ -210,10 +229,11 @@ func NewPitrInfo() *PitrInfo {
 
 func NewSnapshotInfo() *SnapshotInfo {
 	return &SnapshotInfo{
-		cluster:  make([]types.TS, 0),
-		account:  make(map[uint32][]types.TS),
-		database: make(map[uint64][]types.TS),
-		tables:   make(map[uint64][]types.TS),
+		cluster:         make([]types.TS, 0),
+		account:         make(map[uint32][]types.TS),
+		database:        make(map[uint64][]types.TS),
+		tables:          make(map[uint64][]types.TS),
+		databaseCatalog: make(map[uint32][]types.TS),
 	}
 }
 
@@ -1006,6 +1026,12 @@ func (sm *SnapshotMeta) GetSnapshot(
 	sm.RLock()
 	objects := copyObjectsLocked(sm.objects)
 	tombstones := copyObjectsLocked(sm.tombstones)
+	snapshotOwners := make(map[uint64]uint32, len(objects))
+	for tid := range objects {
+		if table := sm.tableIDIndex[tid]; table != nil {
+			snapshotOwners[tid] = table.accountID
+		}
+	}
 	sm.RUnlock()
 	snapshotInfo := NewSnapshotInfo()
 	idxes := []uint16{ColTS, ColLevel, ColObjId}
@@ -1092,6 +1118,11 @@ func (sm *SnapshotMeta) GetSnapshot(
 							snapshotInfo.database[id] = make([]types.TS, 0)
 						}
 						snapshotInfo.database[id] = append(snapshotInfo.database[id], snapTs)
+						if owner, ok := snapshotOwners[tid]; ok {
+							snapshotInfo.databaseCatalog[owner] = append(snapshotInfo.databaseCatalog[owner], snapTs)
+						} else {
+							snapshotInfo.unscopedDatabaseCatalog = append(snapshotInfo.unscopedDatabaseCatalog, snapTs)
+						}
 						logutil.Debug(
 							"GetSnapshot-P3-Database",
 							zap.String("ts", snapTs.ToString()),
@@ -1199,7 +1230,7 @@ func (sm *SnapshotMeta) GetPITR(
 	fs fileservice.FileService,
 	mp *mpool.MPool,
 ) (*PitrInfo, error) {
-	idxes := []uint16{ColPitrLevel, ColPitrObjId, ColPitrLength, ColPitrUnit}
+	idxes := []uint16{ColPitrLevel, ColPitrObjId, ColPitrLength, ColPitrUnit, ColPitrAccountId}
 
 	sm.RLock()
 	pitrClone := sm.pitr.clone()
@@ -1208,10 +1239,11 @@ func (sm *SnapshotMeta) GetPITR(
 	checkpointTS := types.BuildTS(time.Now().UTC().UnixNano(), 0)
 	ds := NewSnapshotDataSource(ctx, fs, checkpointTS, pitrClone.getTombstonesStats())
 	pitrInfo := &PitrInfo{
-		cluster:  make([]types.TS, 1),
-		account:  make(map[uint32][]types.TS),
-		database: make(map[uint64][]types.TS),
-		tables:   make(map[uint64][]types.TS),
+		cluster:             make([]types.TS, 1),
+		account:             make(map[uint32][]types.TS),
+		database:            make(map[uint64][]types.TS),
+		tables:              make(map[uint64][]types.TS),
+		databaseCatalogPitr: make(map[uint32]types.TS),
 	}
 
 	processor := func(bat *batch.Batch, r int) error {
@@ -1261,6 +1293,17 @@ func (sm *SnapshotMeta) GetPITR(
 			}
 			pitrInfo.account[id][0] = pitrTS
 		} else if level == PitrLevelDatabase {
+			if bat.Vecs[4].IsNull(uint64(r)) {
+				if pitrInfo.unscopedCatalogPitr.IsEmpty() || pitrTS.LT(&pitrInfo.unscopedCatalogPitr) {
+					pitrInfo.unscopedCatalogPitr = pitrTS
+				}
+			} else {
+				owner := uint32(vector.MustFixedColWithTypeCheck[uint64](bat.Vecs[4])[r])
+				previous := pitrInfo.databaseCatalogPitr[owner]
+				if previous.IsEmpty() || pitrTS.LT(&previous) {
+					pitrInfo.databaseCatalogPitr[owner] = pitrTS
+				}
+			}
 			id := uint64(account)
 			if len(pitrInfo.database[id]) > 0 {
 				p := pitrInfo.database[id][0]
@@ -1891,6 +1934,20 @@ func (sm *SnapshotMeta) GetSnapshotListLocked(snapshots *SnapshotInfo, tid uint6
 	return snapshots.account[accID]
 }
 
+func (p *SnapshotInfo) databaseRoutinePitr(accountID uint32, current types.TS) types.TS {
+	for _, bound := range [...]types.TS{p.databaseCatalogPitr[accountID], p.unscopedCatalogPitr} {
+		if !bound.IsEmpty() && (current.IsEmpty() || bound.LT(&current)) {
+			current = bound
+		}
+	}
+	return current
+}
+
+func (p *SnapshotInfo) appendDatabaseRoutineSnapshots(table *tableInfo, result []types.TS) []types.TS {
+	result = append(result, p.databaseCatalog[table.accountID]...)
+	return append(result, p.unscopedDatabaseCatalog...)
+}
+
 // AccountToTableSnapshots returns a map from table id to its snapshots.
 // The snapshots parameter contains all levels of snapshots.
 // The pitr is the pitr info.
@@ -1995,6 +2052,11 @@ func (sm *SnapshotMeta) AccountToTableSnapshots(
 			allApplicableSnapshots = append(allApplicableSnapshots, clusterTSList...)
 		}
 
+		routineCatalog := info.isDatabaseRoutineCatalog()
+		if routineCatalog {
+			allApplicableSnapshots = snapshots.appendDatabaseRoutineSnapshots(info, allApplicableSnapshots)
+		}
+
 		// Sort and deduplicate the combined snapshots
 		if len(allApplicableSnapshots) > 0 {
 			tableSnapshots[tid] = compute.SortAndDedup(
@@ -2010,6 +2072,9 @@ func (sm *SnapshotMeta) AccountToTableSnapshots(
 
 		// get the pitr for the table
 		ts := pitr.GetTS(info.accountID, info.dbID, tid)
+		if routineCatalog {
+			ts = pitr.databaseRoutinePitr(accountID, ts)
+		}
 		tablePitrs[tid] = &ts
 	}
 	return
@@ -2093,6 +2158,10 @@ func (sm *SnapshotMeta) MergeTableInfo(
 			if clusterSnapshots := snapshots.cluster; len(clusterSnapshots) > 0 {
 				applicableSnapshots = append(applicableSnapshots, clusterSnapshots...)
 			}
+			routineCatalog := table.isDatabaseRoutineCatalog()
+			if routineCatalog {
+				applicableSnapshots = snapshots.appendDatabaseRoutineSnapshots(table, applicableSnapshots)
+			}
 			// Sort and deduplicate the combined snapshots
 			if len(applicableSnapshots) > 0 {
 				applicableSnapshots = compute.SortAndDedup(
@@ -2120,6 +2189,10 @@ func (sm *SnapshotMeta) MergeTableInfo(
 
 			// Check if the table is referenced by the snapshot
 			ts := sm.GetPitrByTable(pitr, table.dbID, table.tid)
+			if routineCatalog {
+				bound := pitr.databaseRoutinePitr(accID, *ts)
+				ts = &bound
+			}
 			if !table.deleteAt.IsEmpty() &&
 				!isSnapshotRefers(table, applicableSnapshots, ts) {
 				delete(sm.tables[accID], table.tid)

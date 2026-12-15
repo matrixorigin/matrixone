@@ -15,10 +15,11 @@
 package logtail
 
 import (
-	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -415,4 +416,51 @@ func TestPitrCompatibility(t *testing.T) {
 		assert.False(t, pitr.IsEmpty())
 		assert.Equal(t, ts, pitr.GetTS(0, 0, 0))
 	})
+}
+
+func TestDatabaseRoutineCatalogRetention(t *testing.T) {
+	meta := NewSnapshotMeta()
+	addCatalog := func(account uint32, tid uint64, name string) {
+		info := &tableInfo{
+			accountID: account, dbID: catalog.MO_CATALOG_ID, tid: tid,
+			pk:       (types.Tuple{account, catalog.MO_CATALOG, name}).ErrString(nil),
+			createAt: types.BuildTS(10, 0), deleteAt: types.BuildTS(90, 0),
+		}
+		if meta.tables[account] == nil {
+			meta.tables[account] = make(map[uint64]*tableInfo)
+		}
+		meta.tables[account][tid], meta.tableIDIndex[tid] = info, info
+	}
+	addCatalog(1, 1001, catalog.MO_STORED_PROCEDURE)
+	addCatalog(1, 1002, "mo_user_defined_function")
+	addCatalog(1, 1003, catalog.MO_USER)
+	addCatalog(1, 1004, "mo_role")
+	addCatalog(2, 2001, catalog.MO_STORED_PROCEDURE)
+	addCatalog(1, 1005, "mo_role_privs")
+
+	recoveryPoint := types.BuildTS(40, 0)
+	snapshot := NewSnapshotInfo()
+	snapshot.database[100] = []types.TS{recoveryPoint}
+	snapshot.databaseCatalog[1] = []types.TS{recoveryPoint}
+	pitr := NewPitrInfo()
+	pitr.database[100] = []types.TS{recoveryPoint}
+	pitr.databaseCatalogPitr = map[uint32]types.TS{1: recoveryPoint}
+	snapshotTables, pitrTables := meta.AccountToTableSnapshots(snapshot, pitr)
+	for _, tid := range []uint64{1001, 1002, 1003, 1004} {
+		require.Equal(t, []types.TS{recoveryPoint}, snapshotTables[tid])
+		require.Equal(t, recoveryPoint, *pitrTables[tid])
+	}
+	require.Empty(t, snapshotTables[2001])
+	require.Empty(t, snapshotTables[1005])
+	require.True(t, pitrTables[1005].IsEmpty())
+	require.True(t, pitrTables[2001].IsEmpty())
+
+	require.NoError(t, meta.MergeTableInfo(snapshot, NewPitrInfo()))
+	require.NotContains(t, meta.tableIDIndex, uint64(2001))
+	require.NotContains(t, meta.tableIDIndex, uint64(1005))
+	require.Contains(t, meta.tableIDIndex, uint64(1001))
+	require.NoError(t, meta.MergeTableInfo(NewSnapshotInfo(), pitr))
+	require.Contains(t, meta.tableIDIndex, uint64(1001))
+	require.NoError(t, meta.MergeTableInfo(NewSnapshotInfo(), NewPitrInfo()))
+	require.NotContains(t, meta.tableIDIndex, uint64(1001))
 }

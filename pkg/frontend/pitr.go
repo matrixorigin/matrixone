@@ -1441,6 +1441,13 @@ func restoreToDatabaseOrTableWithPitr(
 		}
 	}
 
+	level, _ := ctx.Value(tree.CloneLevelCtxKey{}).(tree.CloneLevelType)
+	if !restoreToTbl && level == tree.RestoreCloneLevelDatabase {
+		if err = restoreDatabaseRoutineCatalogs(ctx, bh, dbName, ts, curAccount); err != nil {
+			return err
+		}
+	}
+
 	tableInfos, err = getTableInfoWithPitr(ctx, sid, bh, pitrName, ts, dbName, tblName)
 	if err != nil {
 		return
@@ -1796,6 +1803,13 @@ func restoreViewsWithPitr(
 	}
 
 	compCtx := ses.GetTxnCompileCtx()
+	level, _ := ctx.Value(tree.CloneLevelCtxKey{}).(tree.CloneLevelType)
+	if level == tree.RestoreCloneLevelDatabase {
+		oldLookup := compCtx.restoreRoutineLookup
+		compCtx.restoreRoutineLookup = true
+		defer func() { compCtx.restoreRoutineLookup = oldLookup }()
+	}
+
 	oldSnapshot = compCtx.GetSnapshot()
 	compCtx.SetSnapshot(snapshot)
 	defer func() {
