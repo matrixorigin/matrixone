@@ -4,7 +4,7 @@
 - Implementation PR:
 - Issue for this RFC: #34808
 
-# XCall remote runtime: Python UDFs over Arrow Flight, with a warm handler pool
+# XCall runtimes: one calling interface for every UDF; Python over Arrow Flight with a warm handler pool
 
 # Summary
 
@@ -20,7 +20,13 @@ In the same change, the Python worker stops starting a new Python process for
 every call: it keeps a **warm pool** of handler processes and reuses them
 across calls and statements of the same function, account and principal.
 
-Existing Python UDF definitions, SQL and configuration keep working.
+Starlark and jq, the UDF languages that run inside the CN, move onto the same
+interface as a third kind of runtime, **in-process**. Every UDF that executes
+as a function then runs through one evaluator, and a new UDF execution
+environment is one more runtime registered by language. SQL UDFs are inlined
+by the planner and stay so.
+
+Existing UDF definitions, SQL and configuration keep working.
 
 # Motivation
 
@@ -33,11 +39,13 @@ the Gateway splits a call into Arrow batches only above 65,536 rows or 16 MiB,
 so a normal call is one batch and gets its own child. A 1M-row scan starts
 about 122 handler children and 122 watchdogs.
 
-**Two call paths.** The `_xc` builtins (`newXCallOp`, `pkg/sql/plan/function/cxcall.go`)
-and Python UDFs (`ExternalRoutineEval`) each implement NULL handling, row
-selection, result ownership, retained bytes, reset and free. The C UDFs that
-XCall was designed for, and the UDAs of #34391, would add more. One evaluator
-over one interface serves all of them.
+**Four call paths.** The `_xc` builtins (`newXCallOp`,
+`pkg/sql/plan/function/cxcall.go`), Python UDFs (`ExternalRoutineEval`),
+Starlark UDFs (the hidden builtin `__mo_starlark_udf`) and jq UDFs
+(`__mo_jq_udf`) each implement NULL handling, result ownership, reset and free,
+and the last three each have their own code for several return values. The C
+UDFs that XCall was designed for, and the UDAs of #34391, would add more. One
+evaluator over one interface serves all of them.
 
 **Python in the protocol.** The Flight protocol between the CN and the worker
 is not Python-specific in substance (Arrow batches, sequencing, fencing,
@@ -48,8 +56,9 @@ contract from the language's definition lets other servers implement it.
 
 # Goals
 
-1. One function-call interface for every non-Go runtime: native (C, CUDA) and
-   remote, `Call(ctx, in, out []xcall.Vector)`.
+1. One function-call interface for every UDF runtime and the native kernels:
+   native (C, CUDA), remote and in-process,
+   `Call(ctx, in, out []xcall.Vector)`.
 2. A remote runtime that is Arrow Flight with a language-neutral protocol. The
    CN has no Python-specific code on the call path; Python is configuration
    (which endpoint serves `LANGUAGE PYTHON`) and a definition schema.
@@ -57,14 +66,17 @@ contract from the language's definition lets other servers implement it.
    the layouts allow it (section 4).
 4. A warm handler pool in the Python worker.
 5. Existing configuration keeps working unchanged.
+6. A new UDF execution environment is one runtime registered by language. The
+   catalog, the binder, privileges, several return values and, later, UDAs do
+   not change.
 
 # Non-goals
 
 - Sandboxing. The worker remains process hygiene, not a security boundary.
 - A Java (or other) server. The protocol and its conformance tests make one
   possible; none is written here.
-- Starlark. It runs in-process in Go today; it could implement `Callable`
-  directly later.
+- SQL UDFs and SQL table functions. The planner inlines them; there is no call
+  to make.
 - UDA state handles. This RFC defines the hook (a child pinned to an execution
   group, section 5.4); #34391 uses it.
 
@@ -97,14 +109,38 @@ type Callable interface {
   statement context, not looked up by symbol. Errors pass through unchanged
   (`RESOURCE_EXHAUSTED`, a user exception's message, deadline), not mapped to
   int32 codes.
+- **In-process backend**: a Go interpreter in the CN (Starlark, jq; section
+  8), bound from the catalog definition like the remote backend.
 - **Runtime registry**: a runtime is chosen per function, by its language.
   `C`/`CUDA` resolve symbols as today. Any language configured with a remote
-  endpoint (section 6) resolves to the remote runtime.
+  endpoint (section 6) resolves to the remote runtime. Starlark and jq resolve
+  to their in-process runtimes.
+
+A UDF runtime registers one implementation of:
+
+```go
+type Runtime interface {
+    Language() string
+    // Validate checks a definition at CREATE FUNCTION: syntax, and the
+    // argument and return types the language supports.
+    Validate(ctx context.Context, def Definition) error
+    // Fingerprint is the integrity key of a catalog revision.
+    Fingerprint(def Definition) (string, error)
+    // Bind makes the callable for one function instance in one statement.
+    Bind(ctx context.Context, def Definition, stmt StatementContext) (Callable, error)
+}
+```
+
+| Kind | Languages | Found by | Outputs owned as |
+|---|---|---|---|
+| native | C, CUDA (and `LANGUAGE C` later) | symbol, purego | SDK `malloc` buffers |
+| remote | Python (and others served over Flight) | language → endpoint | runtime's mpool vector |
+| in-process | Starlark, jq | language → Go implementation | runtime's mpool vector |
 
 **Output ownership** changes from "the SDK owns outputs" to "the runtime that
 filled an output owns it". The native runtime owns `malloc` buffers, freed by
-`XCall_FreeVec`, as today. The remote runtime owns mpool vectors (section 4).
-`Free` goes to the owning runtime.
+`XCall_FreeVec`, as today. The remote and in-process runtimes own mpool
+vectors (section 4). `Free` goes to the owning runtime.
 
 ## 2. One evaluator
 
@@ -133,6 +169,8 @@ pkg/xcall/remote (new)        the Flight client: today's Gateway without the
                               fencing, group lifecycle
 pkg/udf/python                the Python definition schema (building and
                               validating the definition object) and the worker
+pkg/udf/starlark, pkg/udf/jq  the in-process runtimes (section 8), moved out
+                              of pkg/sql/plan/function
 ```
 
 ### 3.2 Open payload
@@ -357,6 +395,50 @@ The runtime status snapshot gains, per worker: children spawned, calls served
 by a reused child, idle and active children, and retirements by reason (idle,
 age, budget, memory, error, eviction).
 
+## 8. In-process runtimes: Starlark and jq
+
+**Today.** A Starlark or jq call binds to a hidden builtin,
+`__mo_starlark_udf(body, NULL::ret, args...)` or `__mo_jq_udf(...)`, with the
+catalog body as a constant argument. Each has its own operator
+(`opStarlarkUdf`, `opJqUdf`): it compiles the body on the first batch, runs a
+loop per row with per-type argument readers and result writers, and has its
+own `evalMulti` for several return values. Both builtins are registered
+`volatile`, so no call is constant-folded, and both are called on NULL input:
+a NULL argument reaches the handler as `None` (Starlark) or `null` (jq).
+
+**After.** `pkg/udf/starlark` and `pkg/udf/jq` each implement `Runtime`:
+
+- `Validate`: the existing syntax and signature checks (`StarlarkTypeSupported`,
+  `JqTypeSupported`, handler and argument-name rules).
+- `Fingerprint`: the existing `StarlarkRoutineFingerprint` and
+  `JqRoutineFingerprint`, unchanged, so catalog revisions stay valid.
+- `Bind`: compiles the body once per function instance and returns a
+  `Callable`. `ctx` reaches the interpreter, as `runStarlark` uses it today.
+
+Inputs arrive as `xcall.Vector` and are wrapped back into read-only
+`vector.Vector` views, without a copy, so the existing readers keep working.
+The view constructor is the one phase 2 adds for the Arrow conversion;
+whichever phase lands first adds it. Outputs are the runtime's mpool vectors,
+returned by the evaluator as for the remote runtime. A function with several
+return values fills N outputs; the separate `evalMulti` paths go.
+
+**Unchanged behaviour.** Both languages stay volatile and called on NULL input;
+the evaluator takes both from the runtime instead of from a builtin's
+registration. Starlark module globals stay frozen after the body runs. Error
+messages stay as they are.
+
+**Plan shape.** Calls bind as routine calls, as Python's do, and the two hidden
+builtins, their function ids (`STARLARK_UDF`, `JQ_UDF`) and their operators are
+deleted. Plans are same-binary; views and routine bodies are stored as SQL
+text and bound again; cached prepared plans are rebuilt. Before deleting the
+ids, phase 4 must check every place a bound expression is persisted (column
+defaults, `ON UPDATE`, generated columns, functional indexes and any other
+stored plan expression). If any can hold one of the two ids, the id stays
+resolvable as an alias that binds to the new runtime.
+
+**Cost.** One `Callable` crossing per batch, against an interpreter call per
+row.
+
 # Testing
 
 - **Unit, Go**: the evaluator over a fake `Callable` (selection, STRICT,
@@ -376,6 +458,10 @@ age, budget, memory, error, eviction).
   time, processes spawned; and 8 concurrent statements to exercise slot
   release.
 - **BVT**: the existing Python UDF cases unchanged.
+- **In-process runtimes**: the existing Starlark and jq unit tests and BVT
+  cases unchanged (NULL handling, several return values, errors); a test that
+  an existing catalog revision keeps its fingerprint; the persisted-expression
+  check of section 8.
 
 # Phases
 
@@ -388,6 +474,8 @@ Each phase is one PR referencing #34808.
    conformance suite; Python UDFs on it; the configuration mapping.
 3. The warm pool in the Python worker, `CloseGroup`, affinity, the status
    counters.
+4. The `Runtime` interface for in-process languages; Starlark and jq on it,
+   their hidden builtins and operators deleted. Depends on phase 1 only.
 
 # Decisions
 
@@ -405,6 +493,8 @@ Each phase is one PR referencing #34808.
 - The pool has no off switch.
 - Pool defaults: P = 2 × H live children, idle time 60 s, maximum age
   10 min.
+- Starlark and jq move onto the same interface as in-process runtimes
+  (phase 4); adding a UDF execution environment means registering a runtime.
 
 # Alternatives considered
 
