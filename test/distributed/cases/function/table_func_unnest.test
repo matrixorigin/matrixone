@@ -1,6 +1,7 @@
 #Test for str case
 select * from unnest('{"a":1}') as f;
 select * from unnest('{"a":1}', '$.a') as f;
+select * from unnest('[]', '$[0]') as f;
 select * from unnest('{"a":1}', '$.a', true) as f;
 select * from unnest('{"a":1}');
 select * from unnest('{"a":1}', '$.a');
