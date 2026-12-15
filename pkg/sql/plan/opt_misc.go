@@ -909,6 +909,11 @@ func (builder *QueryBuilder) removeEffectlessLeftJoins(nodeID int32, tagCnt map[
 			goto END
 		}
 	}
+	// HashOnPK proves cardinality only. Dropping the right input also
+	// discards evaluations such as NEXTVAL in a pushed-down scan filter.
+	if builder.planSubtreeContainsVolatile(node.Children[1], nil) {
+		goto END
+	}
 	if builder.joinOwnsConstantDiagnostic(node) || builder.subtreeOwnsConstantDiagnostic(node.Children[1]) {
 		goto END
 	}
