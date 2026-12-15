@@ -4762,3 +4762,28 @@ func TestGetExecType_UnpartitionedIndexSearchScanPlansLikeATableFunction(t *test
 		BlockNum: int32(BlockThresholdForOneCN) + 1, Cost: float64(costThresholdForOneCN) + 1,
 	}), false, false), "a large query can still use every CN")
 }
+
+// A DECIMAL(18,2) statistic past 2^53 steps is rounded: 1000000000000000.01 and .02 both
+// record 1000000000000000, so a bound at .00 cannot be proven to keep none or all of them.
+func TestEstimateRangeSelectivityRoundedDecimalStats(t *testing.T) {
+	stat := func(coeff int64) float64 { return types.Decimal64ToFloat64(types.Decimal64(coeff), 2) }
+	bound := func(inclusive bool, coeff int64) rangeEndpoint {
+		return rangeEndpoint{set: true, inclusive: inclusive, val: stat(coeff), scale: 2,
+			lit: &planpb.Literal{Value: &planpb.Literal_Decimal64Val{Decimal64Val: &planpb.Decimal64{A: coeff}}}}
+	}
+	const base = 100000000000000000 // 1000000000000000.00
+	// rows .01 and .02: d > .00 keeps both.
+	require.Equal(t, 0.1, estimateRangeSelectivity(types.T_decimal64, stat(base+1), stat(base+2), bound(false, base), rangeEndpoint{}))
+	// rows .00 and .01 record the same bounds: d > .00 keeps one of them.
+	require.Equal(t, 0.1, estimateRangeSelectivity(types.T_decimal64, stat(base), stat(base+1), bound(false, base), rangeEndpoint{}))
+	// rows 999999999999999.99 and .01: d >= .00 keeps one of them.
+	require.Equal(t, 0.1, estimateRangeSelectivity(types.T_decimal64, stat(base-1), stat(base+1), bound(true, base), rangeEndpoint{}))
+	// d < .00 on rows .01 and .02 keeps none, but the bounds cannot prove it.
+	require.Equal(t, 0.1, estimateRangeSelectivity(types.T_decimal64, stat(base+1), stat(base+2), rangeEndpoint{}, bound(false, base)))
+
+	// Statistics of small decimals are exact enough to decide.
+	require.Equal(t, 0.00000001, estimateRangeSelectivity(types.T_decimal64, 1.5, 9, bound(false, 900), rangeEndpoint{}))
+	require.Equal(t, 1.0, estimateRangeSelectivity(types.T_decimal64, 1.5, 9, bound(true, 150), rangeEndpoint{}))
+	// A bound far from the rounded statistics still decides.
+	require.Equal(t, 0.00000001, estimateRangeSelectivity(types.T_decimal64, stat(base+1), stat(base+2), bound(false, 2*base), rangeEndpoint{}))
+}

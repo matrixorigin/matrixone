@@ -484,12 +484,12 @@ func TestEstimateConjunctiveRangeRoundedLiteral(t *testing.T) {
 			require.Equal(t, tc.want, got)
 		})
 	}
-	// Two bounds with one float64: the exact, stronger literal decides; the weaker one does
-	// not make the merged bound inexact. d < 0.1 keeps none of the rows, all 0.1.
+	// Two bounds with one float64 merge the same in either order. The statistic 0.1 at scale
+	// 18 is the float64 of more than one decimal, so even the exact literal 0.1 cannot decide.
 	for _, order := range [][2]int64{{tenth, tenth + 1}, {tenth + 1, tenth}} {
 		got, ok := estimateConjunctiveRangeSelectivity([]*planpb.Expr{less(order[0]), less(order[1])}, builder)
 		require.True(t, ok)
-		require.Equal(t, 0.00000001, got, "bounds %v", order)
+		require.Equal(t, 0.1, got, "bounds %v", order)
 	}
 }
 

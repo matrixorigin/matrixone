@@ -1573,9 +1573,14 @@ func continuousRangeSelectivity(typ types.T, min, max float64, lower, upper rang
 	if lower.set && upper.set && lower.val == upper.val && (!lower.exact(typ) || !upper.exact(typ)) {
 		return undecided
 	}
+	if lower.set && upper.set && (lower.val > upper.val || lower.val == upper.val && (!lower.inclusive || !upper.inclusive)) {
+		return emptyRangeSelectivity
+	}
+	if decimalStatsHideSteps(typ, min, max, lower, upper) {
+		return undecided
+	}
 	if lower.set && (lower.val > max || lower.val == max && !lower.inclusive) ||
-		upper.set && (upper.val < min || upper.val == min && !upper.inclusive) ||
-		lower.set && upper.set && (lower.val > upper.val || lower.val == upper.val && (!lower.inclusive || !upper.inclusive)) {
+		upper.set && (upper.val < min || upper.val == min && !upper.inclusive) {
 		return emptyRangeSelectivity
 	}
 	if (!lower.set || lower.val < min || lower.val == min && lower.inclusive) &&
@@ -1614,6 +1619,73 @@ func continuousRangeSelectivity(typ types.T, min, max float64, lower, upper rang
 	}
 	// Neither empty nor full was proven: keep the estimate strictly between the two.
 	return math.Min(1-emptyRangeSelectivity, math.Max(emptyRangeSelectivity, clampSelectivity(sel, 0.1)))
+}
+
+// decimalStatsHideSteps reports whether an endpoint of a range on a decimal column is so near
+// the min or max statistic that the decimal the statistic was rounded from can lie on either
+// side of it: the statistic is the float64 of a decimal, and when its rounding error is not
+// below half a step of the range's scale, more than one decimal rounds to it.
+func decimalStatsHideSteps(typ types.T, min, max float64, lower, upper rangeEndpoint) bool {
+	// typeswitch:partial decimal256 range literals never reach here: getDecimalLiteralValue rejects them first
+	if typ != types.T_decimal64 && typ != types.T_decimal128 {
+		return false
+	}
+	scale := lower.scale
+	if !lower.set || upper.set && upper.scale > scale {
+		scale = upper.scale
+	}
+	step := math.Pow10(-int(scale))
+	for _, stat := range []float64{min, max} {
+		tol := decimalStatsError(typ, stat, scale)
+		if 2*tol < step {
+			continue
+		}
+		for _, e := range []rangeEndpoint{lower, upper} {
+			if !e.set {
+				continue
+			}
+			litErr := 0.0
+			if !e.exact(typ) {
+				litErr = decimalStatsError(typ, e.val, scale)
+			}
+			if math.Abs(e.val-stat) <= tol+litErr {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// decimalStatsError bounds how far stat, a decimal at scale converted to float64 the way
+// Decimal64ToFloat64 and Decimal128ToFloat64 do, can be from that decimal.
+func decimalStatsError(typ types.T, stat float64, scale int32) float64 {
+	a := math.Abs(stat)
+	pow := math.Pow10(int(scale))
+	coeff := a * pow
+	err := 0.0
+	if coeff >= 1<<53 {
+		// the coefficient's float64
+		err = statsULP(coeff) / 2
+		if typ == types.T_decimal128 && coeff >= 0x1p64 {
+			// the float64s of its high and low words and their sum
+			err = 2 * statsULP(coeff)
+		}
+	}
+	err /= pow
+	// the divisions by powers of ten
+	if scale > 0 {
+		err += statsULP(a) / 2
+	}
+	if scale > 19 {
+		err += statsULP(a) / 2
+	}
+	return err
+}
+
+// statsULP is the spacing of float64s at x, or of the next binade when x is near its top.
+func statsULP(x float64) float64 {
+	x += x * 0x1p-50
+	return math.Nextafter(x, math.Inf(1)) - x
 }
 
 // integerStatsDomain is the range of values an integer-like column can hold.

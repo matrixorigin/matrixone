@@ -289,18 +289,21 @@ func TestRangeSelectivityEdgeMergedDecimalBounds(t *testing.T) {
 	const tenth int64 = 100_000_000_000_000_000
 	for _, tc := range []struct {
 		name  string
+		stat  float64
 		lower int64
 		want  float64
 	}{
-		{"control exact", tenth, 1},
-		{"rounded literal", tenth + 1, 0.1},
+		// 0.1 at scale 18 is the float64 of more than one decimal, so neither literal decides.
+		{"exact literal at a rounded statistic", 0.1, tenth, 0.1},
+		{"rounded literal", 0.1, tenth + 1, 0.1},
+		{"control: statistic far below the bound", 0.05, tenth, 0.00000001},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cache := NewStatsCache()
 			stats := NewStatsInfo()
 			stats.TableName, stats.TableCnt = "lineitem", 1000
 			stats.DataTypeMap["d"] = uint64(types.T_decimal64)
-			stats.MinValMap["d"], stats.MaxValMap["d"] = 0.1, 0.1
+			stats.MinValMap["d"], stats.MaxValMap["d"] = tc.stat, tc.stat
 			cache.Set(1, stats)
 			ctx := &statsCacheCompilerContext{MockCompilerContext: &MockCompilerContext{ctx: context.Background()}, statsCache: cache}
 			builder := NewQueryBuilder(planpb.Query_SELECT, ctx, false, false)
