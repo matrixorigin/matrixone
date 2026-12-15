@@ -1,9 +1,8 @@
 # FULLTEXT2 query and load memory
 
 - Status: Review required
-- Tracking issue: to be filed
-- Implementation PR: to be opened after
-  [#34711](https://github.com/matrixorigin/matrixone/pull/34711), on which it builds
+- Tracking issue: [#34822](https://github.com/matrixorigin/matrixone/issues/34822)
+- Builds on: [#34711](https://github.com/matrixorigin/matrixone/pull/34711)
 - Design revision: 1
 - Last updated: 2026-12-15
 
