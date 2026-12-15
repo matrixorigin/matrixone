@@ -151,6 +151,14 @@ understands and one object only the server reads:
 The definition fingerprint keeps covering both columns, so a changed
 definition is a new function to the server.
 
+**Several return values.** Since #34714 a routine may return several values
+(`RETURNS (t1, ..., tN)`), and a call selects one with `value_index`, so
+`f(x).1` and `f(x).2` are two calls. In version 2 a call returns all N values,
+one Arrow column each, which are the call's N outputs (`out[0..N-1]`); the
+evaluator takes the value it needs. Sharing one call between `f(x).1` and
+`f(x).2` over the same rows is then possible, but it is a planner change
+outside this RFC.
+
 Code artifacts stay content-addressed blobs that the CN resolves and ships;
 what a blob means is the server's business.
 
