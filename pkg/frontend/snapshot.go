@@ -723,6 +723,14 @@ func doRestoreSnapshot(ctx context.Context, ses *Session, stmt *tree.RestoreSnap
 		}
 	}
 
+	var accountPubs []*pubsub.PubInfo
+	if stmt.Level == tree.RESTORELEVELACCOUNT {
+		accountPubs, err = prepareAccountPublicationRestore(ctx, bh, restoreAccount, toAccountId, snapshot.ts)
+		if err != nil {
+			return stats, err
+		}
+	}
+
 	// drop foreign key related tables first
 	if err = deleteCurFkTables(ctx, ses.GetService(), bh, dbName, tblName, toAccountId); err != nil {
 		return
@@ -837,6 +845,9 @@ func doRestoreSnapshot(ctx context.Context, ses *Session, stmt *tree.RestoreSnap
 	}
 
 	if stmt.Level == tree.RESTORELEVELACCOUNT {
+		if err = replayAccountPublications(ctx, ses.GetService(), bh, accountPubs, snapshot.ts); err != nil {
+			return stats, err
+		}
 		if err = restoreAccountPrivileges(ctx, bh, snapshot.ts, restoreAccount, toAccountId); err != nil {
 			return stats, err
 		}
@@ -2995,6 +3006,14 @@ func restoreAccountUsingClusterSnapshotToNew(ctx context.Context,
 	}
 	ctx = ownershipCtx
 
+	var accountPubs []*pubsub.PubInfo
+	if !isRestoreCluster {
+		accountPubs, err = prepareAccountPublicationRestore(ctx, bh, uint32(fromAccount), uint32(toAccountId), snapshotTs)
+		if err != nil {
+			return err
+		}
+	}
+
 	// drop foreign key related tables first
 	if isNeedToCleanToDatabase {
 		if err = deleteCurFkTables(ctx, ses.GetService(), bh, "", "", uint32(toAccountId)); err != nil {
@@ -3092,6 +3111,9 @@ func restoreAccountUsingClusterSnapshotToNew(ctx context.Context,
 	}
 
 	if !isRestoreCluster {
+		if err = replayAccountPublications(ctx, ses.GetService(), bh, accountPubs, snapshotTs); err != nil {
+			return err
+		}
 		if err = restoreAccountPrivileges(
 			ctx,
 			bh,
