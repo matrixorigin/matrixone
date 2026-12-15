@@ -1177,3 +1177,20 @@ func TestProxyExactRowsUseOwnerThroughUnlock(t *testing.T) {
 		require.NoError(t, owner.Unlock(ctx, writer, timestamp.Timestamp{}))
 	})
 }
+
+func TestProxySharedCompletionSkipsCanceledDuplicate(t *testing.T) {
+	logger := getLogger("")
+	txn := &activeTxn{txnID: []byte("same")}
+	ops := &sharedOps{}
+	ops.add("local", txn, nil, false, logger)
+	w := ops.add("local", txn, nil, false, logger)
+	defer w.close("test", logger)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	require.ErrorIs(t, w.wait(ctx, logger).err, context.Canceled)
+	ops.done(pb.Result{}, nil, logger)
+	require.Len(t, ops.txns, 1)
+	require.Same(t, txn, ops.txns[0])
+	require.Len(t, ops.waiters, 1)
+	require.Len(t, ops.cbs, 1)
+}

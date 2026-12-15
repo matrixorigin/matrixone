@@ -17,7 +17,6 @@ package lockservice
 import (
 	"bytes"
 	"context"
-	"encoding/hex"
 	"errors"
 	"io"
 	"net"
@@ -108,6 +107,7 @@ func (l *remoteLockTable) lock(
 	opts LockOptions,
 	cb func(pb.Result, error),
 ) {
+	txn.beginRemoteAttempt(l)
 	v2.TxnRemoteLockTotalCounter.Inc()
 
 	// FIXME(fagongzi): too many mem alloc in trace
@@ -127,11 +127,13 @@ func (l *remoteLockTable) lock(
 	req.Lock.Rows = rows
 
 	if err := ctx.Err(); err != nil {
+		txn.rejectRemoteAttempt(l)
 		logRemoteLockFailed(l.logger, txn, rows, opts, l.bind, err)
 		cb(pb.Result{}, err)
 		return
 	}
 	if lockWaitDeadlineExpired(opts.LockOptions, time.Now()) {
+		txn.rejectRemoteAttempt(l)
 		cb(pb.Result{}, ErrLockTimeout)
 		return
 	}
@@ -167,9 +169,15 @@ func (l *remoteLockTable) lock(
 	}()
 	var resp *pb.Response
 	var err error
+	var enqueued bool
 	retryDelay := 10 * time.Millisecond
 	for {
-		resp, err = l.client.Send(rpcCtx, req)
+		enqueued = true
+		if c, ok := l.client.(*client); ok {
+			resp, enqueued, err = c.send(rpcCtx, req)
+		} else {
+			resp, err = l.client.Send(rpcCtx, req)
+		}
 		txn.Lock()
 		if !moerr.IsMoErrCode(err, moerr.ErrRemoteLockAdmissionExpired) {
 			break
@@ -230,7 +238,7 @@ func (l *remoteLockTable) lock(
 	// A response from the owner completes this request even when earlier
 	// rows in a multi-row Lock still need release. A transport error leaves
 	// both delivery and completion uncertain.
-	if err != nil && !remoteLockRejectedBeforeAdmission(err) {
+	if err != nil && enqueued && !remoteLockRejectedBeforeAdmission(err) {
 		if remoteLockResponseCompleted(err) {
 			cutoff = 0
 		}
@@ -253,6 +261,20 @@ func (l *remoteLockTable) lock(
 			cb(pb.Result{}, ErrTxnNotFound)
 		}
 		return
+	}
+
+	// A failed response is ambiguous. Only a local enqueue failure or
+	// an explicit rejection before admission proves that no rows were locked.
+	if !enqueued || moerr.IsMoErrCode(err, moerr.ErrRetryForCNRollingRestart) ||
+		(err == nil && resp.NewBind != nil) {
+		if txn.rejectRemoteAttempt(l) {
+			if err == nil {
+				releaseResponse(resp)
+				err = ErrLockTableBindChanged
+			}
+			cb(pb.Result{}, err)
+			return
+		}
 	}
 
 	if err == nil {
@@ -313,16 +335,8 @@ func (l *remoteLockTable) lock(
 	if e != nil {
 		err = e
 	} else {
-		// handleError returned nil, meaning bind changed and error was swallowed
-		// This is a critical issue: lock failed but error was swallowed, transaction may continue incorrectly
-		// Return ErrLockTableBindChanged to trigger retry in lockWithRetry
-		l.logger.Error("CRITICAL: lock failed but error swallowed due to bind change",
-			zap.String("txn-id", hex.EncodeToString(txn.txnID)),
-			zap.Uint64("table-id", l.bind.Table),
-			zap.String("original-error", originalErr.Error()),
-			zap.String("bind", l.bind.DebugString()),
-		)
-		// Return ErrLockTableBindChanged to trigger retry, preventing transaction from continuing without lock
+		// The allocator supplied a different binding. The request did not
+		// acquire the lock, so the caller must retry on the new route.
 		err = ErrLockTableBindChanged
 	}
 	cb(pb.Result{}, err)

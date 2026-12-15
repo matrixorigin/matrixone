@@ -50,8 +50,9 @@ type tableLockHolder struct {
 }
 
 type lockTableIntent struct {
-	bind  pb.LockTable
-	table lockTable
+	attempts int // remote attempts not known to have been rejected
+	bind     pb.LockTable
+	table    lockTable
 }
 
 // activeTxn one goroutine write, multi goroutine read
@@ -383,6 +384,56 @@ func (txn *activeTxn) lockTableBindTouched(bind pb.LockTable, table lockTable) b
 	}
 	h.tableBindIntents[bind.Table] = lockTableIntent{bind: bind, table: table}
 	return true
+}
+
+// Count actual remote requests only. Several shared proxy callers can join
+// one RPC. The transaction mutex protects this count and the binding evidence.
+func (txn *activeTxn) beginRemoteAttempt(l *remoteLockTable) {
+	h := txn.lockHolders[l.bind.Group]
+	if h == nil {
+		return
+	}
+	intent, ok := h.tableBindIntents[l.bind.Table]
+	if !ok {
+		return
+	}
+	intent.attempts++
+	h.tableBindIntents[l.bind.Table] = intent
+}
+
+// rejectRemoteAttempt runs under txn.Lock. Let the last rejected attempt
+// refresh the route: an earlier refresh could fence a sibling that has not
+// reported whether its request was delivered. Held and uncertain locks must
+// always participate in fencing and rollback.
+func (txn *activeTxn) rejectRemoteAttempt(l *remoteLockTable) (deferRefresh bool) {
+	h := txn.lockHolders[l.bind.Group]
+	if h == nil {
+		return false
+	}
+	table := l.bind.Table
+	intent := h.tableBindIntents[table]
+	// The service records the proxy, while its RPC runs on the wrapped
+	// table. Keep the proxy itself for shared-holder accounting and unlock.
+	target := intent.table
+	if proxy, ok := target.(*localLockTableProxy); ok {
+		target = proxy.remote
+	}
+	if target != l || intent.attempts == 0 {
+		return false
+	}
+	if _, ok := h.tableBinds[table]; ok {
+		return false
+	}
+	if _, ok := txn.remoteCutoffs[l]; ok {
+		return false
+	}
+	if intent.attempts > 1 {
+		intent.attempts--
+		h.tableBindIntents[table] = intent
+		return true
+	}
+	delete(h.tableBindIntents, table)
+	return false
 }
 
 // iterLockTableBindsLocked visits every table touched by the transaction once.

@@ -7678,3 +7678,151 @@ func TestColdBindFenceRetirementIsGenerationScoped(t *testing.T) {
 		require.True(t, holder.empty())
 	})
 }
+
+func TestCachedBindAfterOwnerDrain(t *testing.T) {
+	for _, proxy := range []bool{false, true} {
+		t.Run(fmt.Sprintf("proxy=%t", proxy), func(t *testing.T) {
+			runLockServiceTestsWithAdjustConfig(t, []string{"s1", "s2", "s3"}, 10*time.Second, func(alloc *lockTableAllocator, services []*service) {
+				owner, peer := services[0], services[1]
+				ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+				defer cancel()
+				const direct, forwarded = 42, 43
+				lock := func(s *service, table uint64, id string) pb.LockTable {
+					opts := newTestRowExclusiveOptions()
+					opts.SnapShotTs, _ = s.clock.Now()
+					result, err := s.Lock(ctx, table, [][]byte{{1}}, []byte(id), opts)
+					require.NoError(t, err)
+					require.NoError(t, s.Unlock(ctx, []byte(id), timestamp.Timestamp{}))
+					return result.LockedOn
+				}
+				require.Equal(t, owner.serviceID, lock(owner, direct, "create").ServiceID)
+				require.Equal(t, owner.serviceID, lock(peer, direct, "warm").ServiceID)
+				mirror := services[2]
+				require.Equal(t, owner.serviceID, lock(owner, forwarded, "create-forward").ServiceID)
+				require.Equal(t, owner.serviceID, lock(peer, forwarded, "warm-coordinator").ServiceID)
+				require.Equal(t, owner.serviceID, lock(mirror, forwarded, "warm-mirror").ServiceID)
+				alloc.setRestartService("s1")
+				require.Eventually(t, func() bool { return alloc.canRestartService("s1") }, 5*time.Second, 20*time.Millisecond)
+				require.Equal(t, owner.serviceID, peer.tableGroups.get(0, direct).getBind().ServiceID)
+				id := []byte("after-drain")
+				opts := newTestRowExclusiveOptions()
+				opts.SnapShotTs, _ = peer.clock.Now()
+				// Hold both attempts before dispatch so neither can refresh the
+				// binding before its sibling registers the same intent.
+				cached := peer.tableGroups.get(0, direct)
+				if proxy {
+					cached = cached.(*localLockTableProxy).remote
+				}
+				stale := cached.(*remoteLockTable)
+				transport := stale.client
+				var arrivals atomic.Int32
+				ready := make(chan struct{})
+				stale.client = &forwardTestClient{Client: transport, send: func(ctx context.Context, req *pb.Request) (*pb.Response, error) {
+					if req.Method == pb.Method_Lock {
+						if arrivals.Add(1) == 2 {
+							close(ready)
+						}
+						select {
+						case <-ready:
+						case <-ctx.Done():
+							return nil, ctx.Err()
+						}
+					}
+					return transport.Send(ctx, req)
+				}}
+				results := make(chan error, 2)
+				for row := range 2 {
+					go func() { _, err := peer.Lock(ctx, direct, [][]byte{{byte(row)}}, id, opts); results <- err }()
+				}
+				first, second := <-results, <-results
+				for _, err := range []error{first, second} {
+					require.True(t, moerr.IsMoErrCode(err, moerr.ErrLockTableBindChanged) || moerr.IsMoErrCode(err, moerr.ErrRetryForCNRollingRestart), err)
+					require.False(t, moerr.IsLockTableBindChangedForFencedTxn(err))
+				}
+				require.Equal(t, peer.serviceID, lock(peer, direct, string(id)).ServiceID)
+				// The owner explicitly rejected the direct attempt. Now remove its
+				// address so the coordinator cannot enqueue the forwarded lock.
+				peer.remote.client.(*client).cluster.RemoveCN("s1")
+				id = []byte("forward-after-drain")
+				opts.ForwardTo = peer.serviceID
+				defer peer.Unlock(ctx, id, timestamp.Timestamp{})
+				// Both coordinator and mirror start with stale bindings.
+				for attempt := 0; attempt < 3; attempt++ {
+					result, err := mirror.Lock(ctx, forwarded, [][]byte{{1}}, id, opts)
+					if err == nil {
+						latest := alloc.GetLatest(0, forwarded)
+						require.True(t, latest.Valid)
+						require.NotEqual(t, owner.serviceID, latest.ServiceID)
+						require.True(t, result.LockedOn.Equal(latest), "got %v, allocator %v", result.LockedOn, latest)
+						return
+					}
+					require.True(t, moerr.IsMoErrCode(err, moerr.ErrLockTableBindChanged), err)
+					require.False(t, moerr.IsLockTableBindChangedForFencedTxn(err))
+				}
+				t.Fatal("forwarded lock did not converge")
+			}, func(cfg *Config) {
+				cfg.EnableRemoteLocalProxy = proxy
+				// Make the lock attempt, not a background heartbeat, discover the stale route.
+				cfg.KeepRemoteLockDuration.Duration = time.Minute
+			})
+		})
+	}
+}
+
+func TestSharedProxyDuplicateAfterDrain(t *testing.T) {
+	runLockServiceTestsWithAdjustConfig(t, []string{"s1", "s2"}, 10*time.Second, func(alloc *lockTableAllocator, services []*service) {
+		owner, peer := services[0], services[1]
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+		const table = 77
+		rows := [][]byte{{1}}
+		_, err := owner.getLockTableWithCreate(ctx, 0, table, rows, pb.Sharding_None)
+		require.NoError(t, err)
+		cached, err := peer.getLockTableWithCreate(ctx, 0, table, rows, pb.Sharding_None)
+		require.NoError(t, err)
+		proxy := cached.(*localLockTableProxy)
+		remote := proxy.remote.(*remoteLockTable)
+		transport := remote.client
+		alloc.setRestartService("s1")
+		require.Eventually(t, func() bool { return alloc.canRestartService("s1") }, 5*time.Second, 20*time.Millisecond)
+		release := make(chan struct{})
+		var calls atomic.Int32
+		remote.client = &forwardTestClient{Client: transport, send: func(ctx context.Context, req *pb.Request) (*pb.Response, error) {
+			if req.Method == pb.Method_Lock {
+				calls.Add(1)
+				select {
+				case <-release:
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			}
+			return transport.Send(ctx, req)
+		}}
+		id := []byte("shared")
+		opts := newTestRowSharedOptions()
+		opts.SnapShotTs, _ = peer.clock.Now()
+		results := make(chan error, 2)
+		for range 2 {
+			go func() { _, err := peer.Lock(ctx, table, rows, id, opts); results <- err }()
+		}
+		require.Eventually(t, func() bool {
+			proxy.mu.Lock()
+			defer proxy.mu.Unlock()
+			ops := proxy.mu.holders[string(rows[0])]
+			return ops != nil && len(ops.txns) == 2
+		}, 3*time.Second, time.Millisecond)
+		close(release)
+		first, second := <-results, <-results
+		for _, err := range []error{first, second} {
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrLockTableBindChanged), err)
+			require.False(t, moerr.IsLockTableBindChangedForFencedTxn(err))
+		}
+		require.Equal(t, int32(1), calls.Load())
+		_, err = peer.Lock(ctx, table, rows, id, opts)
+		require.NoError(t, err)
+		require.NoError(t, peer.Unlock(ctx, id, timestamp.Timestamp{}))
+	}, func(cfg *Config) {
+		cfg.EnableRemoteLocalProxy = true
+		cfg.KeepRemoteLockDuration.Duration = time.Minute
+	})
+}

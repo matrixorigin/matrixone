@@ -17,6 +17,7 @@ package lockservice
 import (
 	"bytes"
 	"context"
+	"slices"
 	"sync"
 
 	"github.com/matrixorigin/matrixone/pkg/common/log"
@@ -143,12 +144,23 @@ func (lp *localLockTableProxy) lock(
 		return
 	}
 
-	// wait first done
+	// The leader needs txn.Lock to publish its result, and a bind refresh
+	// may need every follower's mutex. Pin this generation while waiting.
 	if w != nil {
+		txn.remoteInFlight++
+		txn.Unlock()
 		value := w.wait(ctx, lp.logger)
+		txn.Lock()
+		txn.finishRemoteLock()
 		if value.err != nil {
+			// A duplicate request can share the leader's transaction. A
+			// canceled waiter must not remove that leader or a later attempt.
 			lp.mu.Lock()
-			v.remove(txn)
+			if i := slices.Index(v.waiters, w); i >= 0 {
+				v.txns = slices.Delete(v.txns, i, i+1)
+				v.waiters = slices.Delete(v.waiters, i, i+1)
+				v.cbs = slices.Delete(v.cbs, i, i+1)
+			}
 			lp.mu.Unlock()
 			cb(pb.Result{}, value.err)
 			return
@@ -401,7 +413,9 @@ func (s *sharedOps) done(
 	err error,
 	logger *log.MOLogger,
 ) {
+	kept := 0
 	for idx, cb := range s.cbs {
+		retain := err == nil
 		if idx == 0 && cb != nil {
 			cb(r, err)
 		} else if s.waiters[idx] != nil {
@@ -411,16 +425,24 @@ func (s *sharedOps) done(
 			if moerr.IsLockTableBindChangedForFencedTxn(waiterErr) {
 				waiterErr = ErrLockTableBindChanged
 			}
-			s.waiters[idx].notify(notifyValue{err: waiterErr}, logger)
+			// Cancellation may win before the waiting goroutine can
+			// reacquire its transaction mutex to unlink itself.
+			if !s.waiters[idx].notify(notifyValue{err: waiterErr}, logger) {
+				retain = false
+			}
+		}
+		if retain {
+			s.txns[kept] = s.txns[idx]
+			kept++
 		}
 		s.cbs[idx] = nil
 		s.waiters[idx] = nil
 	}
-	if err != nil {
-		s.txns = s.txns[:0]
-		s.cbs = s.cbs[:0]
-		s.waiters = s.waiters[:0]
-	} else {
+	clear(s.txns[kept:])
+	s.txns = s.txns[:kept]
+	s.cbs = s.cbs[:kept]
+	s.waiters = s.waiters[:kept]
+	if err == nil {
 		s.result = r
 	}
 }

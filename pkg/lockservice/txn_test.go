@@ -452,3 +452,55 @@ func TestExactLockKeysAcrossSegments(t *testing.T) {
 		require.Equal(t, keys, full.all())
 	})
 }
+
+func TestRejectedIntentKeepsPriorLockEvidence(t *testing.T) {
+	reuse.RunReuseTests(func() {
+		for _, tc := range []string{"first", "overlap", "both-rejected", "held", "uncertain", "replaced", "fenced", "proxy-uncertain", "proxy-cancel"} {
+			t.Run(tc, func(t *testing.T) {
+				txn := newActiveTxnLocked([]byte("t"), "t", newFixedSlicePool(8), "")
+				defer func() { txn.Unlock(); reuse.Free(txn, nil) }()
+				bind := pb.LockTable{Group: 3, Table: 9, ServiceID: "old", Version: 1}
+				remote := &remoteLockTable{bind: bind}
+				var table lockTable = remote
+				if tc == "proxy-uncertain" || tc == "proxy-cancel" {
+					table = newLockTableProxy("s2", remote, getLogger(""))
+				}
+				require.True(t, txn.lockTableBindTouched(bind, table))
+				if tc != "proxy-cancel" {
+					txn.beginRemoteAttempt(remote)
+				}
+				switch tc {
+				case "overlap", "both-rejected":
+					require.False(t, txn.lockTableBindTouched(bind, remote))
+					txn.beginRemoteAttempt(remote)
+				case "held":
+					require.NoError(t, txn.recordRemoteLocks(bind, [][]byte{{1}}, getLogger(""), true, false))
+				case "proxy-cancel":
+					ctx, cancel := context.WithCancel(t.Context())
+					cancel()
+					table.lock(ctx, txn, [][]byte{{1}}, LockOptions{LockOptions: newTestRowExclusiveOptions()}, func(_ pb.Result, err error) { require.ErrorIs(t, err, context.Canceled) })
+					require.Empty(t, txn.lockHolders[bind.Group].tableBindIntents)
+					return
+				case "proxy-uncertain":
+					require.False(t, txn.lockTableBindTouched(bind, table))
+					txn.beginRemoteAttempt(remote)
+					txn.retainRemoteCleanup(remote, 123)
+				case "uncertain":
+					txn.retainRemoteCleanup(remote, 123)
+				case "replaced":
+					remote = &remoteLockTable{bind: bind}
+				case "fenced":
+					txn.markFenced()
+				}
+				deferred := txn.rejectRemoteAttempt(remote)
+				require.Equal(t, tc == "overlap" || tc == "both-rejected", deferred)
+				if tc == "both-rejected" {
+					require.False(t, txn.rejectRemoteAttempt(remote))
+				}
+				bind.Version++
+				txn.fenceByBindChangedLocked(bind, getLogger(""))
+				require.Equal(t, tc != "first" && tc != "both-rejected", txn.isFenced())
+			})
+		}
+	})
+}
