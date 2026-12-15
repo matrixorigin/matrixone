@@ -75,3 +75,45 @@ func TestUniqueIndexOrRangeWithBroadScanEstimate(t *testing.T) {
 	}
 	require.True(t, uniqueScan)
 }
+
+func TestBoundedUniqueOrRangeBudgetAndBounds(t *testing.T) {
+	boolType := planpb.Type{Id: int32(types.T_bool)}
+	column := func(typ types.T) *planpb.Expr {
+		return &planpb.Expr{Typ: planpb.Type{Id: int32(typ)}, Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: 1, ColPos: 1}}}
+	}
+	between := func(typ types.T, lower, upper *planpb.Expr, flag uint8) *planpb.Expr {
+		return &planpb.Expr{Typ: boolType, Expr: &planpb.Expr_F{F: &planpb.Function{
+			Func: &planpb.ObjectRef{ObjName: "in_range"},
+			Args: []*planpb.Expr{column(typ), lower, upper, MakePlan2Uint8ConstExprWithType(flag)},
+		}}}
+	}
+	union := func(args ...*planpb.Expr) *planpb.Expr {
+		return &planpb.Expr{Typ: boolType, Expr: &planpb.Expr_F{F: &planpb.Function{
+			Func: &planpb.ObjectRef{ObjName: "or"}, Args: args,
+		}}}
+	}
+
+	signed := between(types.T_int64, MakePlan2Int64ConstExprWithType(-2), MakePlan2Int64ConstExprWithType(2), 0)
+	require.True(t, boundedUniqueOrRange(signed, 5))
+	require.False(t, boundedUniqueOrRange(signed, 4))
+	require.True(t, boundedUniqueOrRange(union(signed, signed), 10))
+	require.False(t, boundedUniqueOrRange(union(signed, signed), 9))
+
+	open := between(types.T_int64, MakePlan2Int64ConstExprWithType(-2), MakePlan2Int64ConstExprWithType(2), 3)
+	require.True(t, boundedUniqueOrRange(open, 3), "exclusive bounds leave three candidate keys")
+	require.False(t, boundedUniqueOrRange(open, 2))
+
+	maxUnsigned := ^uint64(0)
+	unsigned := between(types.T_uint64, MakePlan2Uint64ConstExprWithType(maxUnsigned-2), MakePlan2Uint64ConstExprWithType(maxUnsigned), 0)
+	require.True(t, boundedUniqueOrRange(unsigned, 3))
+	require.False(t, boundedUniqueOrRange(unsigned, 2))
+	require.False(t, boundedUniqueOrRange(between(types.T_uint64, MakePlan2Uint64ConstExprWithType(4), MakePlan2Uint64ConstExprWithType(3), 0), 10))
+	require.False(t, boundedUniqueOrRange(between(types.T_int64, MakePlan2Int64ConstExprWithType(-1<<63), MakePlan2Int64ConstExprWithType(1<<63-1), 0), 10))
+
+	require.False(t, boundedUniqueOrRange(between(types.T_int64, column(types.T_int64), MakePlan2Int64ConstExprWithType(2), 0), 10))
+	require.False(t, boundedUniqueOrRange(between(types.T_int64, MakePlan2Int64ConstExprWithType(2), column(types.T_int64), 0), 10))
+	require.False(t, boundedUniqueOrRange(between(types.T_float64, MakePlan2Int64ConstExprWithType(1), MakePlan2Int64ConstExprWithType(2), 0), 10))
+	require.False(t, boundedUniqueOrRange(between(types.T_int64, MakePlan2Int64ConstExprWithType(1), MakePlan2Int64ConstExprWithType(2), 4), 10))
+	require.False(t, boundedUniqueOrRange(signed, 0))
+	require.False(t, boundedUniqueOrRange(nil, 10))
+}

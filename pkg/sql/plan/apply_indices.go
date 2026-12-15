@@ -2317,7 +2317,9 @@ func boundedUniqueOrRange(expr *plan.Expr, maxKeys int) bool {
 			}
 			width = uint64(hi) - uint64(lo)
 		}
-		if width >= remaining {
+		// The inclusive count can overflow only for the full int64/uint64
+		// domain. Apply exclusive endpoints before comparing with the budget.
+		if width == ^uint64(0) {
 			return false
 		}
 		keys := width + 1
