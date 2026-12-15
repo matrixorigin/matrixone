@@ -779,6 +779,11 @@ func TestRoutineMigrateConnectionFromRejectsUserLevelLocks(t *testing.T) {
 	rt.setSession(ses)
 
 	resp := &query.MigrateConnFromResponse{}
+	// An in-flight COM_STMT_CLOSE can still be rewriting SessionInfo.
+	// Refuse before inspecting the lock owner, even if locks are present.
+	require.True(t, rt.setInProcessRequest(true))
+	require.ErrorIs(t, rt.migrateConnectionFrom(resp), moerr.GetOkExpectedMigrationPreparedState())
+	require.True(t, rt.setInProcessRequest(false))
 	require.ErrorContains(t, rt.migrateConnectionFrom(resp), "cannot migrate connection while user-level locks are held")
 	require.Empty(t, resp.UserLevelLocks)
 	require.False(t, resp.UserLevelLockReleaseSupported)
