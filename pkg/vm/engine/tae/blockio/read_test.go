@@ -1160,7 +1160,7 @@ func TestBlockDataReadWithFilterDefersPayload(t *testing.T) {
 		require.Zero(t, target.RowCount())
 		require.Zero(t, target.Vecs[0].Length())
 	})
-	t.Run("exact unsupported projection reuses generic filtering", func(t *testing.T) {
+	t.Run("exact projection with a string column", func(t *testing.T) {
 		// Earlier subtests left output vectors of their own (now sealed)
 		// accounts; the remaining subtests read through queryMP.
 		freeTestBatchWithOwnPools(output)
@@ -1169,6 +1169,24 @@ func TestBlockDataReadWithFilterDefersPayload(t *testing.T) {
 			output.Vecs[i] = vector.NewVec(colTypes[i], queryMP)
 		}
 		state := objectio.NewExactScanState(objectio.NewExactScanFilter([]objectio.ExactScanPredicate{{Column: 0, Type: colTypes[0], Op: objectio.ExactScanGE, Value: 2}}))
+		t.Cleanup(state.Close)
+		request := &engine.ReaderFilterRequest{Exact: state, Apply: func(*batch.Batch, []int) (engine.ReaderFilterResult, error) {
+			t.Fatal("a string column in the projection no longer needs the generic filter")
+			return engine.ReaderFilterResult{}, nil
+		}}
+		_, err := BlockDataReadWithFilter(ctx, &info, ds, []uint16{0, 1}, colTypes, -1, timestamp.Timestamp{}, nil, nil, objectio.BlockReadFilter{}, nil, fileservice.Policy(0), "exact-string-test", output, cacheBat, queryMP, fs, []int{0, 1}, request)
+		require.NoError(t, err)
+		require.Equal(t, []int32{2, 4, 5, 6, 7}, vector.MustFixedColNoTypeCheck[int32](output.Vecs[0]))
+		for i, row := range []int{2, 4, 5, 6, 7} {
+			require.Equal(t, "payload-"+string(rune('0'+row)), output.Vecs[1].GetStringAt(i))
+		}
+		output.CleanOnlyData()
+	})
+	t.Run("exact unsupported predicate type reuses generic filtering", func(t *testing.T) {
+		// The predicate's scale differs from the column's: the exact scan
+		// cannot read it and the generic filter runs instead.
+		scaled := types.New(types.T_int32, 0, 1)
+		state := objectio.NewExactScanState(objectio.NewExactScanFilter([]objectio.ExactScanPredicate{{Column: 0, Type: scaled, Op: objectio.ExactScanGE, Value: 2}}))
 		t.Cleanup(state.Close)
 		calls := 0
 		request := &engine.ReaderFilterRequest{Exact: state, Apply: func(bat *batch.Batch, loaded []int) (engine.ReaderFilterResult, error) {

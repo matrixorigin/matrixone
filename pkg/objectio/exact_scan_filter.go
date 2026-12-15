@@ -39,19 +39,26 @@ const (
 	ExactScanLE
 	ExactScanGT
 	ExactScanGE
+	// ExactScanIn is membership of a CHAR or VARCHAR column in Values.
+	ExactScanIn
 )
 
 // ExactScanPredicate uses the bound execution type, not the stored vector's
 // historical width/scale. Value stores the exact scalar's physical bits.
 // With Compare set, the predicate compares Column with the column Against,
-// of the same Type (Column Op Against), and Value is unused.
+// of the same Type (Column Op Against), and Value is unused. ExactScanIn
+// takes its members from Values, compared byte for byte, after trailing
+// spaces are removed from both sides when PadSpace is set (CHAR).
 type ExactScanPredicate struct {
-	Column  int
-	Type    types.Type
-	Op      ExactScanOp
-	Value   uint64
-	Compare bool
-	Against int
+	Column   int
+	Type     types.Type
+	Op       ExactScanOp
+	Value    uint64
+	Compare  bool
+	Against  int
+	Values   [][]byte
+	PadSpace bool
+	members  *exactStringSet
 }
 
 // ExactScanFilter is immutable after admission and owns its scalar descriptors.
@@ -61,9 +68,19 @@ func NewExactScanFilter(predicates []ExactScanPredicate) *ExactScanFilter {
 	if len(predicates) == 0 {
 		return nil
 	}
-	for _, p := range predicates {
-		if p.Column < 0 || p.Op > ExactScanGE || p.Compare && (p.Against < 0 || p.Against == p.Column) {
+	predicates = slices.Clone(predicates)
+	for i := range predicates {
+		p := &predicates[i]
+		if p.Column < 0 || p.Op > ExactScanIn || p.Compare && (p.Against < 0 || p.Against == p.Column) {
 			return nil
+		}
+		if p.Op == ExactScanIn {
+			if p.Compare || len(p.Values) == 0 || (p.Type.Oid != types.T_char && p.Type.Oid != types.T_varchar) {
+				return nil
+			}
+			p.members = newExactStringSet(p.Values, p.PadSpace)
+			p.Values = nil
+			continue
 		}
 		switch p.Type.Oid {
 		case types.T_int8, types.T_int16, types.T_int32, types.T_int64, types.T_uint8, types.T_uint16, types.T_uint32, types.T_uint64, types.T_date, types.T_decimal64:
@@ -71,7 +88,7 @@ func NewExactScanFilter(predicates []ExactScanPredicate) *ExactScanFilter {
 			return nil
 		}
 	}
-	return &ExactScanFilter{predicates: slices.Clone(predicates)}
+	return &ExactScanFilter{predicates: predicates}
 }
 
 // ExactScanStats is metadata only. InputBytes describes visible fixed-width
@@ -169,9 +186,6 @@ func MaterializeExactScan(ctx context.Context, entries []fileservice.IOEntry,
 		if destinations[i] == nil || destinations[i].GetType().Oid != typs[i].Oid {
 			return stats, moerr.NewInvalidInputNoCtx("invalid exact scan destination type")
 		}
-		if !typs[i].IsFixedLen() {
-			eligible = false
-		}
 		if err = bindCachedVectorForScope(&state.views[i], entries[i].CachedData); err != nil {
 			return stats, err
 		}
@@ -212,8 +226,12 @@ func MaterializeExactScan(ctx context.Context, entries []fileservice.IOEntry,
 	if selection != nil {
 		stats.InputRows = selection.Count()
 	}
-	for _, typ := range typs {
+	for i, typ := range typs {
 		stats.InputBytes += int64(typ.TypeSize()) * int64(stats.InputRows)
+		if typ.IsVarlen() && n > 0 {
+			// Out-of-line string bytes, the input rows' share of them.
+			stats.InputBytes += int64(len(state.views[i].GetArea())) * int64(stats.InputRows) / int64(n)
+		}
 	}
 	// kept is nil when every row is kept.
 	kept, count := selection, stats.InputRows
@@ -329,6 +347,10 @@ func (s *ExactScanState) selectRows(selection *bitmap.Bitmap, n int) (*bitmap.Bi
 		v := &s.views[p.Column]
 		if p.Compare {
 			andExactColumnsOf(v, &s.views[p.Against], p, words, n)
+			continue
+		}
+		if p.Op == ExactScanIn {
+			andExactStringIn(v, p.members, words, n)
 			continue
 		}
 		switch p.Type.Oid {

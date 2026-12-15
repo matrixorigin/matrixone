@@ -17,8 +17,11 @@ package table_scan
 import (
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	pb "github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
@@ -38,7 +41,8 @@ func TestCompileExactScanFilterAdmission(t *testing.T) {
 	dynamic.GetF().Args[1].Expr = &pb.Expr_P{P: &pb.ParamRef{Pos: 0}}
 	require.Nil(t, compileExactScanFilter([]*pb.Expr{dynamic}, columns))
 	require.Nil(t, compileExactScanFilter([]*pb.Expr{expr, lateTestCol(0, typ)}, columns))
-	require.Nil(t, compileExactScanFilter([]*pb.Expr{expr}, append(columns, pb.Type{Id: int32(types.T_text)})))
+	// A string column in the scan no longer keeps it off the exact path.
+	require.NotNil(t, compileExactScanFilter([]*pb.Expr{expr}, append(columns, pb.Type{Id: int32(types.T_text)})))
 	between := lateTestCompare(t, ">=", 0, 2)
 	fn, err := function.GetFunctionByName(t.Context(), "between", []types.Type{typ, typ, typ})
 	require.NoError(t, err)
@@ -68,6 +72,39 @@ func TestCompileExactScanFilterAdmission(t *testing.T) {
 	require.Nil(t, compileExactScanFilter([]*pb.Expr{columnPair(0, 1, scaled)}, pair))
 	text := types.T_varchar.ToType()
 	require.Nil(t, compileExactScanFilter([]*pb.Expr{columnPair(0, 1, text)}, append(columns[:1:1], pb.Type{Id: int32(types.T_varchar)})))
+	// column IN (constant list) on a byte-compared string column.
+	varchar := types.T_varchar.ToType()
+	strColumns := []pb.Type{{Id: int32(types.T_varchar)}}
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	inList := func(t *testing.T, colType, listType types.Type, values []string, null bool) *pb.Expr {
+		list := vector.NewVec(listType, mp)
+		defer list.Free(mp)
+		for _, v := range values {
+			require.NoError(t, vector.AppendBytes(list, []byte(v), false, mp))
+		}
+		if null {
+			require.NoError(t, vector.AppendBytes(list, nil, true, mp))
+		}
+		data, err := list.MarshalBinary()
+		require.NoError(t, err)
+		fn, err := function.GetFunctionByName(t.Context(), "in", []types.Type{colType, listType})
+		require.NoError(t, err)
+		boolType := types.T_bool.ToType()
+		return &pb.Expr{Typ: plan.MakePlan2Type(&boolType), Expr: &pb.Expr_F{F: &pb.Function{
+			Func: &pb.ObjectRef{ObjName: "in", Obj: fn.GetEncodedOverloadID()},
+			Args: []*pb.Expr{lateTestCol(0, colType), {
+				Typ:  plan.MakePlan2Type(&listType),
+				Expr: &pb.Expr_Vec{Vec: &pb.LiteralVec{Len: int32(list.Length()), Data: data}},
+			}},
+		}}}
+	}
+	require.NotNil(t, compileExactScanFilter([]*pb.Expr{inList(t, varchar, varchar, []string{"MAIL", "SHIP"}, false)}, strColumns))
+	require.Nil(t, compileExactScanFilter([]*pb.Expr{inList(t, varchar, varchar, []string{"MAIL"}, true)}, strColumns), "a NULL in the list")
+	unicode := varchar
+	unicode.Charset = types.CharsetUTF8MB4UnicodeCI
+	require.Nil(t, compileExactScanFilter([]*pb.Expr{inList(t, unicode, unicode, []string{"MAIL"}, false)},
+		[]pb.Type{{Id: int32(types.T_varchar), Charset: uint32(types.CharsetUTF8MB4UnicodeCI)}}), "a Unicode collation")
 	proc := testutil.NewProc(t)
 	nativeScan := &TableScan{Attrs: []string{"v"}, Types: columns, FilterExprs: []*pb.Expr{between}}
 	t.Cleanup(func() { nativeScan.Free(proc, false, nil) })
