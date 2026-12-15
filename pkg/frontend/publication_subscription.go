@@ -253,7 +253,11 @@ func doCreatePublication(ctx context.Context, ses *Session, cp *tree.CreatePubli
 }
 
 // createPublication creates a publication, bh should be in a transaction
-func createPublication(ctx context.Context, bh BackgroundExec, cp *tree.CreatePublication) (err error) {
+func createPublication(ctx context.Context, bh BackgroundExec, cp *tree.CreatePublication) error {
+	return createPublicationWithTableSelection(ctx, bh, cp, len(cp.Table) == 0, false)
+}
+
+func createPublicationWithTableSelection(ctx context.Context, bh BackgroundExec, cp *tree.CreatePublication, allTables, publisherDBOnly bool) (err error) {
 	var (
 		sql             string
 		dbId            uint64
@@ -314,7 +318,7 @@ func createPublication(ctx context.Context, bh BackgroundExec, cp *tree.CreatePu
 		}
 
 		targetAccountIDs := make([]uint32, 0, len(cp.AccountsSet.SetAccounts))
-		if !cp.AccountsSet.All {
+		if !publisherDBOnly && !cp.AccountsSet.All {
 			for _, accName := range cp.AccountsSet.SetAccounts {
 				if accInfo, ok := accNameInfoMap[string(accName)]; ok {
 					targetAccountIDs = append(targetAccountIDs, uint32(accInfo.Id))
@@ -332,19 +336,22 @@ func createPublication(ctx context.Context, bh BackgroundExec, cp *tree.CreatePu
 		dbId = 0
 	}
 
-	tablesStr := pubsub.TableAll
+	tablesStr := ""
+	if allTables {
+		tablesStr = pubsub.TableAll
+	}
 	if len(cp.Table) > 0 {
 		if isAccountLevel {
 			// Account level publication cannot specify tables
 			err = moerr.NewInternalErrorf(ctx, "account level publication (DATABASE *) cannot specify tables")
 			return
 		}
-		if tablesStr, err = genPubTablesStr(ctx, bh, dbName, dbId, cp.Table); err != nil {
+		if tablesStr, err = resolvePubTablesStr(ctx, bh, dbName, dbId, cp.Table, publisherDBOnly); err != nil {
 			return
 		}
 	}
 
-	sql, err = getSqlForInsertIntoMoPubs(ctx, accountId, accountName, pubName, dbName, dbId, len(cp.Table) == 0, tablesStr, accountNamesStr, comment, true)
+	sql, err = getSqlForInsertIntoMoPubs(ctx, accountId, accountName, pubName, dbName, dbId, allTables, tablesStr, accountNamesStr, comment, true)
 	if err != nil {
 		return
 	}
@@ -2254,9 +2261,11 @@ func getDbIdAndTypeForAccount(ctx context.Context, bh BackgroundExec, dbName str
 	return
 }
 
-func showTablesFromDb(ctx context.Context, bh BackgroundExec, dbName string) (tables map[string]bool, err error) {
-	sql := "show tables from " + sqlquote.Ident(dbName)
+func showTablesFromDb(ctx context.Context, bh BackgroundExec, dbName string) (map[string]bool, error) {
+	return readPublicationTableNames(ctx, bh, "show tables from "+sqlquote.Ident(dbName))
+}
 
+func readPublicationTableNames(ctx context.Context, bh BackgroundExec, sql string) (tables map[string]bool, err error) {
 	bh.ClearExecResultSet()
 	if err = bh.Exec(ctx, sql); err != nil {
 		return
@@ -2281,7 +2290,11 @@ func showTablesFromDb(ctx context.Context, bh BackgroundExec, dbName string) (ta
 	return
 }
 
-func genPubTablesStr(ctx context.Context, bh BackgroundExec, dbName string, dbID uint64, table tree.TableNames) (pubTablesStr string, err error) {
+func genPubTablesStr(ctx context.Context, bh BackgroundExec, dbName string, dbID uint64, table tree.TableNames) (string, error) {
+	return resolvePubTablesStr(ctx, bh, dbName, dbID, table, false)
+}
+
+func resolvePubTablesStr(ctx context.Context, bh BackgroundExec, dbName string, dbID uint64, table tree.TableNames, restoringPublisher bool) (pubTablesStr string, err error) {
 	wildcard := len(table) == 1 && string(table[0].ObjectName) == pubsub.TableAll && !table[0].ExplicitSchema
 	tablesNames := make([]string, 0, len(table))
 	for _, tableName := range table {
@@ -2310,7 +2323,23 @@ func genPubTablesStr(ctx context.Context, bh BackgroundExec, dbName string, dbID
 		tablesNames = append(tablesNames, name)
 	}
 
-	tablesInDb, err := showTablesFromDb(ctx, bh, dbName)
+	var tablesInDb map[string]bool
+	if restoringPublisher {
+		accountID, err := defines.GetAccountId(ctx)
+		if err != nil {
+			return "", err
+		}
+		// RESTORE may run from sys while rebuilding a tenant database.
+		// SHOW TABLES uses the issuing session's role context, so validate
+		// against the rebuilt publisher database's catalog rows directly.
+		query := fmt.Sprintf("select relname from mo_catalog.mo_tables where account_id = %d and reldatabase_id = %d", accountID, dbID)
+		tablesInDb, err = readPublicationTableNames(ctx, bh, query)
+		if err != nil {
+			return "", err
+		}
+	} else {
+		tablesInDb, err = showTablesFromDb(ctx, bh, dbName)
+	}
 	if err != nil {
 		return
 	}
