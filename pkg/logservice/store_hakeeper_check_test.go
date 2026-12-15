@@ -806,6 +806,30 @@ func TestIDReservationOverflowDoesNotReuseIDs(t *testing.T) {
 	})
 }
 
+func TestSchedulerDrainsFinalIDRange(t *testing.T) {
+	runServiceTest(t, true, true, func(t *testing.T, service *Service) {
+		store := service.store
+		proceedHAKeeperToRunning(t, store)
+		state, err := store.getCheckerState()
+		require.NoError(t, err)
+		// Leave one local ID and two still available globally.
+		ctx, cancel := context.WithTimeout(t.Context(), testIOTimeout)
+		defer cancel()
+		_, err = store.cnAllocateID(ctx, pb.CNAllocateID{Batch: math.MaxUint64 - state.NextId - 3})
+		require.NoError(t, err)
+		require.NoError(t, store.updateIDAlloc(1))
+		for _, want := range []uint64{math.MaxUint64 - 2, math.MaxUint64 - 1, math.MaxUint64, 0} {
+			state, err = store.getCheckerState()
+			require.NoError(t, err)
+			_, err = store.getScheduleCommand(true, 0, state)
+			require.NoError(t, err)
+			id, ok := store.alloc.Next()
+			require.Equal(t, want != 0, ok)
+			require.Equal(t, want, id)
+		}
+	})
+}
+
 func TestCNAllocateIDRejectsUninitializedHAKeeper(t *testing.T) {
 	fn := func(t *testing.T, store *store) {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)

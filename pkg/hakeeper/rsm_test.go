@@ -223,6 +223,28 @@ func TestIDReservationBounds(t *testing.T) {
 	require.Equal(t, uint64(math.MaxUint64), reserve("other", 1, "last").Value)
 }
 
+func TestIDReservationReplaysOldLog(t *testing.T) {
+	// An old snapshot at 8 followed by a committed batch of MaxUint64-3
+	// must reach the same watermark (4) as a snapshot after that entry.
+	s := NewStateMachine(0, 1).(*stateMachine)
+	s.state.State = pb.HAKeeperRunning
+	s.state.NextIDByKey["k"] = 8
+	req := pb.CNAllocateID{Key: "k", Batch: math.MaxUint64 - 3}
+	// Construct the historical wire format independently of the proposer.
+	payload, err := req.Marshal()
+	require.NoError(t, err)
+	old := binaryEnc.AppendUint32(nil, uint32(pb.GetIDUpdate))
+	result, err := s.Update(sm.Entry{Cmd: append(old, payload...)})
+	require.NoError(t, err)
+	require.Equal(t, sm.Result{Value: 9}, result)
+	require.Equal(t, uint64(4), s.state.NextIDByKey["k"])
+
+	result, err = s.Update(sm.Entry{Cmd: GetAllocateIDCmd(req)})
+	require.NoError(t, err)
+	require.NotEmpty(t, result.Data)
+	require.Equal(t, uint64(4), s.state.NextIDByKey["k"])
+}
+
 func TestGetIDCmdRejectedDuringBootstrapCommandsReceived(t *testing.T) {
 	tsm1 := NewStateMachine(0, 1).(*stateMachine)
 	tsm1.state.State = pb.HAKeeperBootstrapCommandsReceived

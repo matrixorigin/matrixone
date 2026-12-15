@@ -17,6 +17,7 @@ package logservice
 import (
 	"context"
 	"fmt"
+	"math"
 	"os"
 	"sync/atomic"
 	"time"
@@ -488,8 +489,12 @@ func (l *store) getScheduleCommand(check bool,
 	if alloc, ok := l.alloc.(*idAllocator); ok {
 		alloc.discardForRestoreGeneration(state.IDWatermarkRestoreGeneration)
 	}
-	if l.alloc.Capacity() < minIDAllocCapacity {
-		if err := l.updateIDAlloc(defaultIDBatchSize); err != nil {
+	// Drain a short final range instead of discarding it on every check.
+	// The replicated counter rechecks capacity if another allocator wins.
+	available := l.alloc.Capacity()
+	batch := min(defaultIDBatchSize, math.MaxUint64-state.NextId)
+	if available < minIDAllocCapacity && (batch == defaultIDBatchSize || (available == 0 && batch > 0)) {
+		if err := l.updateIDAlloc(batch); err != nil {
 			return nil, err
 		}
 	}

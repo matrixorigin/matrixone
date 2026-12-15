@@ -355,6 +355,7 @@ func getHeartbeatCmd(data []byte, tag pb.HAKeeperUpdateType) []byte {
 }
 
 func GetAllocateIDCmd(allocID pb.CNAllocateID) []byte {
+	allocID.CheckRange = true
 	cmd := make([]byte, headerSize+allocID.ProtoSize())
 	binaryEnc.PutUint32(cmd, uint32(pb.GetIDUpdate))
 	if _, err := allocID.MarshalTo(cmd[headerSize:]); err != nil {
@@ -661,7 +662,7 @@ func (s *stateMachine) handleGetIDCmd(cmd []byte) sm.Result {
 	}
 	// Reject the entire reservation before advancing either watermark.
 	// Returning an error from Update would instead fail Raft application.
-	if req.Batch == 0 || req.Batch > math.MaxUint64-last {
+	if req.CheckRange && (req.Batch == 0 || req.Batch > math.MaxUint64-last) {
 		return sm.Result{Data: []byte("invalid or exhausted ID range")}
 	}
 	first := last + 1
