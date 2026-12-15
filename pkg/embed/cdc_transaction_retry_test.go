@@ -169,8 +169,8 @@ func TestCDCTransactionAbortReplaysAllRowsOnMO(t *testing.T) {
 }
 
 // The fixture owns this name exclusively. A DROP can conflict with a daemon
-// update after taking its lease snapshot. Only retry a direct statement
-// conflict, and only while the original running task is still visible.
+// update after taking its lease snapshot. Retry only a write conflict
+// while the original running task is still visible.
 func dropCDCTestTask(t *testing.T, ctx context.Context, db *sql.DB, name string) error {
 	t.Helper()
 	lookup := func() (id, state string, err error) {
@@ -192,7 +192,15 @@ func dropCDCTestTask(t *testing.T, ctx context.Context, db *sql.DB, name string)
 		_, dropErr := db.ExecContext(ctx, "DROP CDC IF EXISTS "+name)
 		if dropErr != nil {
 			conflict, ok := dropErr.(*sqlmysql.MySQLError)
-			if !ok || conflict.Number != moerr.ErrTxnWWConflict {
+			if !ok {
+				return dropErr
+			}
+			// UpdateCDCTask joins commit errors. The frontend sends the driver's
+			// full error as 1105 text. Reject extra context or rollback errors.
+			commitConflict := conflict.Number == moerr.ER_UNKNOWN_ERROR &&
+				string(conflict.SQLState[:]) == moerr.MySQLDefaultSqlState &&
+				conflict.Message == "Error 20619 (HY000): w-w conflict"
+			if conflict.Number != moerr.ErrTxnWWConflict && !commitConflict {
 				return dropErr
 			}
 			t.Logf("DROP CDC %s (id=%s state=%s attempt=%d): %v", name, id, state, attempt, dropErr)
@@ -214,7 +222,11 @@ func dropCDCTestTask(t *testing.T, ctx context.Context, db *sql.DB, name string)
 }
 
 func TestDropCDCTestTask(t *testing.T) {
-	conflict := &sqlmysql.MySQLError{Number: moerr.ErrTxnWWConflict}
+	state := [5]byte{'H', 'Y', '0', '0', '0'}
+	conflict := &sqlmysql.MySQLError{Number: moerr.ErrTxnWWConflict, SQLState: state, Message: "w-w conflict"}
+	commit := &sqlmysql.MySQLError{Number: moerr.ER_UNKNOWN_ERROR, SQLState: state, Message: conflict.Error()}
+	joined := *commit
+	joined.Message += "\nrollback failed"
 	for _, tc := range []struct {
 		name              string
 		drops             []error
@@ -222,6 +234,9 @@ func TestDropCDCTestTask(t *testing.T) {
 		wantErr           bool
 	}{
 		{"recovered", []error{conflict, nil}, "original", "running", false},
+		{"commit conflict", []error{commit, nil}, "original", "running", false},
+		{"unrelated 1105", []error{&sqlmysql.MySQLError{Number: moerr.ER_UNKNOWN_ERROR, SQLState: state, Message: "commit failed"}}, "", "", true},
+		{"rollback failed", []error{&joined}, "", "", true},
 		{"already gone", []error{conflict}, "", "", false},
 		{"replaced", []error{conflict}, "replacement", "running", true},
 		{"paused", []error{conflict}, "original", "paused", true},
@@ -247,14 +262,14 @@ func TestDropCDCTestTask(t *testing.T) {
 					expectTask("", "")
 				} else {
 					drop.WillReturnError(dropErr)
-					if dropErr == conflict {
+					if dropErr == conflict || dropErr == commit {
 						expectTask(tc.nextID, tc.nextState)
 					}
 				}
 			}
 			err = dropCDCTestTask(t, t.Context(), db, "fixture")
 			if tc.wantErr {
-				require.ErrorIs(t, err, conflict)
+				require.ErrorIs(t, err, tc.drops[len(tc.drops)-1])
 			} else {
 				require.NoError(t, err)
 			}
@@ -495,7 +510,11 @@ func TestCDCReplayPendingWatermark(t *testing.T) {
 		defer func() {
 			cleanup, stop := context.WithTimeout(context.Background(), 15*time.Second)
 			defer stop()
-			for _, stmt := range []string{"DROP CDC IF EXISTS replay_gap", "DROP PITR IF EXISTS replay_gap_pitr", "DROP DATABASE IF EXISTS replay_src", "DROP DATABASE IF EXISTS replay_dst"} {
+			assert.NoError(t, dropCDCTestTask(t, cleanup, db, "replay_gap"))
+			for _, stmt := range []string{
+				"DROP PITR IF EXISTS replay_gap_pitr",
+				"DROP DATABASE IF EXISTS replay_src", "DROP DATABASE IF EXISTS replay_dst",
+			} {
 				_, err := db.ExecContext(cleanup, stmt)
 				assert.NoError(t, err)
 			}
