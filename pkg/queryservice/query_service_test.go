@@ -626,10 +626,10 @@ func TestQueryService_RemoteCache(t *testing.T) {
 			}
 			writeEntry0 := readEntry0
 			writeEntry0.Data = []byte{10, 20}
-			writeEntry0.ToCacheData = nil
+			writeEntry0.ToCacheData = fileservice.CacheDataConstructor{}
 			writeEntry1 := readEntry1
 			writeEntry1.Data = []byte{30, 40, 50}
-			writeEntry1.ToCacheData = nil
+			writeEntry1.ToCacheData = fileservice.CacheDataConstructor{}
 
 			err = fs.Write(ctx, fileservice.IOVector{
 				FilePath: "foo",
@@ -646,11 +646,11 @@ func TestQueryService_RemoteCache(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), time.Second*10)
 			defer cancel()
 			req := cli.NewRequest(pb.CmdMethod_GetCacheData)
-			req.GetCacheDataRequest = &pb.GetCacheDataRequest{
+			req.GetCacheDataRequest = &pb.GetCacheDataRequest{MatchRepresentation: true,
 				RequestCacheKey: []*pb.RequestCacheKey{
 					{
 						Index: 0,
-						CacheKey: &pb.CacheKey{
+						CacheKey: &pb.CacheKey{Representation: "fileservice/raw",
 							Path:   "foo",
 							Offset: 10,
 							Sz:     2,
@@ -658,7 +658,7 @@ func TestQueryService_RemoteCache(t *testing.T) {
 					},
 					{
 						Index: 1,
-						CacheKey: &pb.CacheKey{
+						CacheKey: &pb.CacheKey{Representation: "fileservice/raw",
 							Path:   "foo",
 							Offset: 20,
 							Sz:     3,
@@ -676,11 +676,11 @@ func TestQueryService_RemoteCache(t *testing.T) {
 			assert.Equal(t, pb.ResponseCacheData{Index: 1, Hit: true, Data: []byte{30, 40, 50}},
 				*resp1.GetCacheDataResponse.GetResponseCacheData()[1])
 
-			req.GetCacheDataRequest = &pb.GetCacheDataRequest{
+			req.GetCacheDataRequest = &pb.GetCacheDataRequest{MatchRepresentation: true,
 				RequestCacheKey: []*pb.RequestCacheKey{
 					{
 						Index: 0,
-						CacheKey: &pb.CacheKey{
+						CacheKey: &pb.CacheKey{Representation: "fileservice/raw",
 							Path:   "foo1",
 							Offset: 40,
 							Sz:     2,

@@ -36,3 +36,43 @@ func newMedianExec(mp *mpool.MPool, aggID int64, isDistinct bool, param types.Ty
 func selectKthNumeric[T numeric](vals []T, k int) T {
 	return selectKthFunc(vals, k, medianNumericComparator[T]())
 }
+
+func newJsonArrayAggExec(mp *mpool.MPool, info multiAggInfo) *groupAggExec {
+	def, err := jsonArrayAggDef(info.argTypes)
+	return mustDefExec(mp, info, def, err)
+}
+
+func newJsonObjectAggExec(mp *mpool.MPool, info multiAggInfo) *groupAggExec {
+	def, err := jsonObjectAggDef(info.argTypes)
+	return mustDefExec(mp, info, def, err)
+}
+
+func mustDefExec(mp *mpool.MPool, info multiAggInfo, def *AggregateDef, err error) *groupAggExec {
+	if err != nil {
+		panic(err)
+	}
+	exec, err := newGroupAggExec(mp, info.aggID, def, info.distinct)
+	if err != nil {
+		panic(err)
+	}
+	return exec
+}
+
+func newGroupConcatExec(mp *mpool.MPool, info multiAggInfo, separator string) *groupAggExec {
+	def, err := groupConcatDef(info.argTypes, separator)
+	return mustDefExec(mp, info, def, err)
+}
+
+// gcWrap is an executor over a bare GROUP_CONCAT runtime, for its warnings.
+func gcWrap(g *groupConcat) *groupAggExec {
+	return &groupAggExec{def: &AggregateDef{Runtime: g}}
+}
+
+// multiAggInfo describes an executor a test builds directly.
+type multiAggInfo struct {
+	aggID     int64
+	distinct  bool
+	argTypes  []types.Type
+	retType   types.Type
+	emptyNull bool
+}
