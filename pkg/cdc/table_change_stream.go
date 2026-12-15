@@ -606,6 +606,10 @@ func (s *TableChangeStream) Run(ctx context.Context, ar *ActiveRoutine) {
 					s.retryable = false
 				}
 			}
+			if s.lastErrorType == targetBeginBusyErrorType && s.retryCount > s.maxRetryCount {
+				// A replacement reader must not restart the same exhausted budget.
+				s.retryable = false
+			}
 			retryable := s.retryable
 			retryCount := s.retryCount
 			nextRetryDelay := s.nextRetryDelay
@@ -667,6 +671,13 @@ func (s *TableChangeStream) Run(ctx context.Context, ar *ActiveRoutine) {
 					v2.CdcTableStreamRetryCounter.WithLabelValues(tableLabel, errType, "failed").Inc()
 				}
 				return
+			}
+
+			if tracker := s.txnManager.GetTracker(); tracker != nil && !tracker.hasBegin &&
+				errors.Is(err, s.sinker.Error()) {
+				// A failed BEGIN never marked the tracker active, so cleanup had
+				// no rollback to clear the sink's error before the next attempt.
+				s.sinker.ClearError()
 			}
 
 			// Apply exponential backoff: wait before next retry
@@ -1118,6 +1129,15 @@ func (s *TableChangeStream) isAuxiliaryError(err error, errType string) bool {
 
 // determineRetryable determines if an error is retryable based on error type and context
 func (s *TableChangeStream) determineRetryable(err error) bool {
+	if cdcBackendErrorCode(err) == moerr.ErrAllCNServersBusy &&
+		!IsRetryableOwnerFenceError(err) && !IsRetryableTargetLockError(err) {
+		// The existing durable snapshot epoch makes replay safe even after
+		// earlier split groups have committed. Busy errors from DML, guards
+		// or COMMIT have no BEGIN marker and remain terminal.
+		var beginBusy *targetBeginBusyError
+		return !errors.Is(err, context.Canceled) && !IsOwnerFenceLostError(err) &&
+			errors.As(err, &beginBusy)
+	}
 	if retryable, classified := ClassifyRetryableError(err); classified {
 		return retryable
 	}
@@ -1193,6 +1213,8 @@ func (s *TableChangeStream) determineRetryable(err error) bool {
 	return false
 }
 
+const targetBeginBusyErrorType = "target_begin_busy"
+
 // classifyErrorType classifies error into categories for different retry strategies
 func (s *TableChangeStream) classifyErrorType(err error) string {
 	if err == nil {
@@ -1203,6 +1225,11 @@ func (s *TableChangeStream) classifyErrorType(err error) string {
 	}
 	if IsRetryableOwnerFenceError(err) {
 		return "owner_check"
+	}
+
+	var beginBusy *targetBeginBusyError
+	if errors.As(err, &beginBusy) {
+		return targetBeginBusyErrorType
 	}
 
 	errMsg := err.Error()

@@ -37,6 +37,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	mysql "github.com/matrixorigin/mysql"
 	"github.com/stretchr/testify/require"
 )
@@ -1069,5 +1070,252 @@ func TestCDCNonFinitePortableIntervalNeverAcks(t *testing.T) {
 				require.Equal(t, 1, state.commits)
 			}
 		})
+	}
+}
+
+type beginTimingSinker struct {
+	*mysqlSinker2
+	early           bool
+	releaseBegin    chan struct{}
+	beginPending    bool
+	prematureChecks int
+}
+
+func (s *beginTimingSinker) SendBegin() {
+	s.mysqlSinker2.SendBegin()
+	if !s.early {
+		s.beginPending = true
+	}
+}
+
+func (s *beginTimingSinker) SendDummy() {
+	if s.beginPending {
+		s.beginPending = false
+		s.releaseBegin <- struct{}{}
+	}
+	s.mysqlSinker2.SendDummy()
+}
+
+func (s *beginTimingSinker) Error() error {
+	err := s.mysqlSinker2.Error()
+	if s.beginPending {
+		// Let the test finish if the BEGIN barrier is missing.
+		s.beginPending = false
+		s.prematureChecks++
+		s.releaseBegin <- struct{}{}
+	}
+	return err
+}
+
+func TestTableChangeStreamBeginErrorOverMySQL(t *testing.T) {
+	for _, mode := range []struct {
+		name  string
+		hint  engine.ChangesHandle_Hint
+		split bool
+	}{
+		{"snapshot", engine.ChangesHandle_Snapshot, false},
+		{"incremental", engine.ChangesHandle_Tail_done, false},
+		{"stable_split_snapshot", engine.ChangesHandle_Snapshot, true},
+	} {
+		t.Run(mode.name, func(t *testing.T) {
+			t.Run("early", func(t *testing.T) { testTableChangeStreamBeginErrorOverMySQL(t, mode.hint, mode.split, true) })
+			t.Run("late", func(t *testing.T) { testTableChangeStreamBeginErrorOverMySQL(t, mode.hint, mode.split, false) })
+		})
+	}
+}
+
+func testTableChangeStreamBeginErrorOverMySQL(t *testing.T, hint engine.ChangesHandle_Hint, split, early bool) {
+	t.Helper()
+	const busy = moerr.ErrAllCNServersBusy
+	for _, tc := range []struct {
+		name      string
+		beginCode uint16
+		failures  int
+		begins    int
+		commits   bool
+	}{
+		{name: "normal", begins: 1, commits: true},
+		{name: "busy then recovers", beginCode: busy, failures: 1, begins: 2, commits: true},
+		{name: "deadlock then recovers", beginCode: 1213, failures: 1, begins: 2, commits: true},
+		{name: "busy exhausts budget", beginCode: busy, failures: 3, begins: 3},
+		{name: "permission denied", beginCode: 1045, failures: 1, begins: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			updater := &beginRetryWatermarkUpdater{watermarkUpdaterStub: newWatermarkUpdaterStub()}
+			updater.setSkipRemove(true)
+			opts := []tableStreamHarnessOption{withHarnessWatermarkUpdater(updater), withHarnessFrequency(time.Hour)}
+			epoch := types.BuildTS(80, 0)
+			end := types.BuildTS(100, 0) // The harness's current source snapshot.
+			if split {
+				opts = append(opts, withHarnessInitSnapshotSplitTxn(true), withHarnessInitialSnapshotEpoch(epoch))
+				end = epoch
+			}
+			// End after the interval under test, even if a tick races cancellation
+			// just after the watermark update.
+			h := newTableStreamHarness(t, append(opts, withHarnessEndTs(end))...)
+			require.Equal(t, split, h.stream.dataProcessor.initSnapshotSplitTxn)
+			ctx, cancel := context.WithTimeout(h.Context(), 5*time.Second)
+			t.Cleanup(cancel)
+			h.ctx = ctx
+			h.stream.maxRetryCount = 2
+			h.stream.retryBackoffBase = time.Millisecond
+			key := h.stream.watermarkKey
+			from := types.BuildTS(10, 0)
+			if hint == engine.ChangesHandle_Snapshot {
+				from = types.TS{}
+			}
+			updater.watermarks[updater.keyString(key)] = from
+			beforeCommit := make(chan types.TS, 1)
+			releaseBegin := make(chan struct{}, 1)
+			begins := 0
+			server := startFakeMySQLServerWithReply(t, func(query string) uint16 {
+				switch query {
+				case "START TRANSACTION":
+					if !early {
+						select {
+						case <-releaseBegin:
+						case <-ctx.Done():
+							return tc.beginCode
+						}
+					}
+					begins++
+					if begins <= tc.failures {
+						return tc.beginCode
+					}
+				case "COMMIT":
+					current, _ := updater.GetFromCache(ctx, key)
+					select {
+					case beforeCommit <- current:
+					default:
+					}
+				}
+				return 0
+			})
+			host, port := server.addr(t)
+			cfg, err := makeMysqlConfig("user", "password", host, port, "5s")
+			require.NoError(t, err)
+			cfg.MaxAllowedPacket = 64 << 20
+			db, err := tryConn(ctx, cfg)
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, db.Close()) })
+
+			def := &plan.TableDef{
+				Cols: []*plan.ColDef{{Name: "id", Typ: plan.Type{Id: int32(types.T_int32)}}},
+				Pkey: &plan.PrimaryKeyDef{Names: []string{"id"}}, Name2ColIndex: map[string]int32{"id": 0},
+			}
+			builder, err := NewCDCStatementBuilder("dst", "t", def, 1024, false, omitGeneratedContractFor(def))
+			require.NoError(t, err)
+			ar := h.NewActiveRoutine()
+			sinkWatermark := &CDCWatermarkUpdater{cacheCommitted: map[WatermarkKey]types.TS{*key: from}}
+			sinker := &beginTimingSinker{
+				mysqlSinker2: NewMysqlSinker2(&Executor{conn: db}, 1, "task1", h.stream.tableInfo, sinkWatermark, builder, ar),
+				early:        early, releaseBegin: releaseBegin,
+			}
+			h.stream.sinker = sinker
+			h.stream.txnManager.sinker = sinker
+			h.stream.dataProcessor.sinker = sinker
+			done := make(chan struct{})
+			go func() { defer close(done); sinker.Run(ctx, ar) }()
+			t.Cleanup(func() { sinker.Close(); cancel(); <-done })
+
+			updater.withUpdateError(func(int) error { cancel(); return nil })
+			keys := []int32{1, 2}
+			collections := 0
+			h.SetCollectFactory(func(start, end types.TS) (engine.ChangesHandle, error) {
+				require.Equal(t, from, start, "replay must start at the unadvanced checkpoint")
+				collections++
+				if collections > 1 && hint == engine.ChangesHandle_Snapshot && !split {
+					// A fresh snapshot omits row 1 after an intervening delete.
+					keys = []int32{2}
+				}
+				return newImmediateChangesHandle([]changeBatch{{
+					insert: createTestBatch(t, h.MP(), end, keys), hint: hint,
+				}}), nil
+			})
+			streamErr := h.RunStream(ar)
+			require.Zero(t, sinker.prematureChecks, "target BEGIN must complete before checking its result")
+			calls := h.CollectCallsSnapshot()
+			require.Len(t, calls, tc.begins, "collect once per attempt")
+			for _, call := range calls {
+				require.Equal(t, calls[0], call)
+				if split {
+					require.Equal(t, epoch, call.to)
+				}
+			}
+			if tc.beginCode != 0 {
+				var wire *mysql.MySQLError
+				require.ErrorAs(t, streamErr, &wire)
+				require.Equal(t, tc.beginCode, wire.Number)
+			}
+
+			var queries []string
+			for len(server.queries) > 0 {
+				queries = append(queries, <-server.queries)
+			}
+			select {
+			case serverErr := <-server.errs:
+				require.NoError(t, serverErr)
+			default:
+			}
+			require.NotEmpty(t, queries)
+			require.Regexp(t, `^SET (time_zone = '[^']+', )?sql_mode = TRIM\(`, queries[0])
+			queries = queries[1:] // Connection initialization precedes transaction traffic.
+			current, err := updater.GetFromCache(t.Context(), key)
+			require.NoError(t, err)
+			if tc.commits {
+				require.Len(t, queries, tc.begins+2)
+				require.Contains(t, queries[tc.begins], "INSERT INTO `dst`.`t`")
+				values := "VALUES (1),(2);"
+				if tc.failures != 0 && hint == engine.ChangesHandle_Snapshot && !split {
+					values = "VALUES (2);"
+				}
+				require.True(t, strings.Contains(queries[tc.begins], strings.TrimSuffix(values, ";")), queries[tc.begins])
+				require.Equal(t, "COMMIT", queries[tc.begins+1])
+				require.Len(t, beforeCommit, 1)
+				require.Equal(t, from, <-beforeCommit)
+				require.Equal(t, calls[0].to, current)
+				require.EqualValues(t, 1, updater.updateCalls.Load())
+			} else {
+				require.Len(t, queries, tc.begins)
+				require.Equal(t, from, current)
+				require.Zero(t, updater.updateCalls.Load())
+				require.Len(t, updater.errMsgs, 1)
+				require.False(t, ShouldRetry(ParseErrorMetadata(FormatErrorMetadata(BuildErrorMetadata(nil, &ErrorRecord{
+					Error: errors.New(updater.errMsgs[0]), IsRetryable: updater.retryable,
+				})))), "reader exit must persist a terminal failure")
+			}
+			for _, query := range queries[:tc.begins] {
+				require.Equal(t, "START TRANSACTION", query)
+			}
+			require.Zero(t, h.MP().CurrNB(), "attempts must release their change batches")
+		})
+	}
+}
+
+type beginRetryWatermarkUpdater struct {
+	*watermarkUpdaterStub
+	retryable bool
+}
+
+func (u *beginRetryWatermarkUpdater) UpdateWatermarkErrMsg(ctx context.Context, key *WatermarkKey, message string, info *ErrorContext) error {
+	u.retryable = info != nil && info.IsRetryable
+	return u.watermarkUpdaterStub.UpdateWatermarkErrMsg(ctx, key, message, info)
+}
+
+func TestCDCStreamBusyRequiresTargetBegin(t *testing.T) {
+	stream := &TableChangeStream{}
+	for _, cause := range []error{
+		moerr.NewAllCNServersBusyNoCtx(),
+		&mysql.MySQLError{Number: moerr.ErrAllCNServersBusy, Message: "network unavailable"},
+		&gomysql.MySQLError{Number: moerr.ErrAllCNServersBusy, Message: "connection unavailable"},
+	} {
+		err := fmt.Errorf("target statement: %w", cause)
+		require.ErrorIs(t, normalizeMysqlSinkerError(err), cause)
+		require.False(t, stream.determineRetryable(err))
+		require.True(t, stream.determineRetryable(&RetryableOwnerFenceError{err: err}))
+		require.True(t, stream.determineRetryable(newRetryableTargetLockError(err)))
+		begin := &targetBeginBusyError{err}
+		require.True(t, stream.determineRetryable(begin))
+		require.False(t, stream.determineRetryable(errors.Join(context.Canceled, begin)))
 	}
 }
