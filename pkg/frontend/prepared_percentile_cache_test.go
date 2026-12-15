@@ -38,14 +38,17 @@ func TestShouldCachePrepareCompileRejectsPercentileParameter(t *testing.T) {
 		Nodes: []*plan.Node{{AggList: []*plan.Expr{{
 			Expr: &plan.Expr_F{F: &plan.Function{
 				Func: &plan.ObjectRef{ObjName: plan2.NamePercentileDisc},
-				Args: []*plan.Expr{value, percentile},
+				Args: []*plan.Expr{value},
+				AggConfig: &plan.AggregateConfig{Kind: &plan.AggregateConfig_Percentile{
+					Percentile: &plan.PercentileConfig{Fraction: percentile, WithinGroup: true},
+				}},
 			}},
 		}}}},
 	}}}
 	require.False(t, planReuse(false, prepared, preparedPhysicalCompile).reusable)
 	require.True(t, plan2.PreparedPlanHasPercentileParams(prepared))
 
-	prepared.GetQuery().Nodes[0].AggList[0].GetF().Args[1] =
+	prepared.GetQuery().Nodes[0].AggList[0].GetF().AggConfig.GetPercentile().Fraction =
 		plan2.MakePlan2Float64ConstExprWithType(0.5)
 	require.True(t, planReuse(false, prepared, preparedPhysicalCompile).reusable)
 }

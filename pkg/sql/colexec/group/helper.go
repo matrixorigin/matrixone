@@ -683,9 +683,6 @@ func (ctr *container) writeSpillRecord(
 		fullFlags[nthBatch] = bktFlags
 	}
 	for _, ag := range ctr.aggList {
-		// Generic spill is local state, so retain GROUP_CONCAT source rows even
-		// when this operator is currently connected to a legacy partial peer.
-		aggexec.SetGroupConcatSourceRowWire(ag, true)
 		if fullFlags != nil {
 			// The stable intermediate format predates the bounded spill codec and
 			// accepts one flag slice per aggregate chunk. Legacy callers do not
@@ -1292,9 +1289,7 @@ reloadLoop:
 		hashBytesBefore := ctr.hr.Hash.Size()
 		hashKeyVecs := ctr.hashKeyVectors(gbBatch.Vecs)
 		var preview groupInsertPreview
-		err := ctr.hr.TxnItr.PreviewInsert(
-			0, rowCount, hashKeyVecs,
-			ctr.hr.Hash.GroupCount(), &ctr.hr.insertPlan)
+		err := ctr.previewGroups(0, rowCount, hashKeyVecs, nil)
 		if err == nil {
 			preview.values = ctr.hr.insertPlan.Values()
 			preview.inserted = ctr.hr.insertPlan.Inserted()
@@ -1752,11 +1747,11 @@ func (ctr *container) makeAggListWithAllocationMode(
 		if singleGroup {
 			aggList[i], err = aggexec.MakeSingleGroupAgg(
 				ctr.mp, agExpr.GetAggID(), agExpr.IsDistinct(), allocation,
-				agExpr.GetExtraInformation(), typs...)
+				agExpr.GetExtraConfig(), typs...)
 		} else {
 			aggList[i], err = aggexec.MakeGroupAgg(
 				ctr.mp, agExpr.GetAggID(), agExpr.IsDistinct(), allocation,
-				agExpr.GetExtraInformation(), typs...)
+				agExpr.GetExtraConfig(), typs...)
 		}
 		if err != nil {
 			freeAggListPartial(aggList, i)
@@ -1800,10 +1795,4 @@ func freeAggListPartial(aggList []aggexec.GroupAggFuncExec, n int) {
 // freeAggList frees all aggregators in the list.
 func freeAggList(aggList []aggexec.GroupAggFuncExec) {
 	freeAggListPartial(aggList, len(aggList))
-}
-
-// groupConcatSourceRowWireEnabled reports whether GROUP_CONCAT partials carry
-// their source rows: only when the statement trusts row provenance.
-func groupConcatSourceRowWireEnabled(proc *process.Process) bool {
-	return proc != nil && proc.GroupConcatSourceRowProvenanceTrusted()
 }

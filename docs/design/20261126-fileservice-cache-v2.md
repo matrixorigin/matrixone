@@ -35,7 +35,7 @@ Goals (requirements):
 - **Memory prefetch objects.** A prefetched range up to a memory limit is held in memory
   while it downloads, so reads of it do not wait for a file.
 - **The index-file cache stays a separate cache,** with its own capacity, directory,
-  eviction and idle TTL. IVF-Flat entries objects are cached in it.
+  eviction and idle TTL. IVF-Flat entries objects normally use it.
 - One kind of fill, one registry, one join rule, one publisher, one object storage server.
 - The same bytes and the same errors for every read as on main.
 - No deadlock, by construction; no work dropped to escape a stall; no read failed by a
@@ -221,8 +221,10 @@ snapshots, `load_file` and datalinks, legacy column replay.
   but streams: scans, index reads, prefetches and fills, writes, deletes, listings and
   stats, with its room, order, memory budget and floor. Streams, which include the writes
   of a caller's reader to object storage without multipart upload, are governed by the
-  stream governor. Neither takes room or memory from the other; HDFS streams share the
-  HDFS client with the server.
+  stream governor. Neither takes room or memory from the other. Ordinary HDFS reads
+  share the server's read client. HDFS writes share a separate client so shutdown
+  can interrupt reads while writes finish. See [SQL file access](sql-file-access.md)
+  for the lifetime of cancelable Datalink streams.
 - **Streams have connections of their own (decision, 2026-12-02; reaffirmed
   2026-12-03 and 2026-12-04).** A file service on HTTP object storage reads its streams through a connection pool of its own,
   sized to the open stream limit. Only the pool is apart:
@@ -657,6 +659,17 @@ its leader's caller code ends with its own context.
   through the index-file cache (HNSW, IVF-PQ, CAGRA, fulltext2) are cached whether the
   disk cache is enabled or disabled. IVF-Flat entries objects are cached in it only while
   the disk cache is enabled; with it disabled they are read from the file service.
+  For IVF-Flat index searches the planner estimates the uncompressed vector payload
+  (published source row count times vector width, for matching entry types). A synthetic
+  scan estimate or a missing, ineligible or mismatched cached observation gives no hint.
+  Cached plans recheck this hint against the source statistics even when an
+  index-only search has removed the table scan. A different hint requires a new
+  plan generation: even a change smaller than twofold can cross a cache boundary.
+  If the estimated share per partition exceeds the index-file capacity but fits the
+  regular disk cache, the reader uses the regular cache and its existing narrow/range
+  read policies instead.
+  This is a placement hint, not a reservation. Missing estimates, lossy entries, and
+  working sets too large for both tiers keep the existing routing. No cache is resized.
 - **A read that skips disk-cache writes and does not fit in memory makes no fill.** It
   takes bytes a fill or cache already holds and reads the rest from object storage
   itself.

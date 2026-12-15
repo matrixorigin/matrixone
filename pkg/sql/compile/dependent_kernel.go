@@ -209,6 +209,17 @@ func (c *Compile) compileDependentKernel(node *plan.Node, children []*plan.Node)
 	}
 	var factory dependent.KernelFactory
 	switch n.NodeType {
+	case plan.Node_PROJECT:
+		for i, e := range n.ProjectList {
+			n.ProjectList[i] = lower(e)
+		}
+		factory = func(proc *process.Process, ports []*dependent.DemandInput) (vm.Operator, error) {
+			op := constructProjection(n)
+			op.SetAnalyzeControl(int(n.NodeId), false)
+			op.AppendChild(ports[0])
+			ports[0].SetIdx(int(n.NodeId))
+			return op, nil
+		}
 	case plan.Node_TIME_WINDOW:
 		for i, e := range n.GroupBy {
 			n.GroupBy[i] = lower(e)
@@ -360,10 +371,12 @@ func (c *Compile) compileDependentKernel(node *plan.Node, children []*plan.Node)
 		}
 		bound := constructGroup(c.proc.Ctx, n, children[0], true, 0, c.proc)
 		aggs, keys, hashKeys, flags, dynamic := bound.Aggs, bound.GroupBy, bound.GroupByHashKey, bound.GroupingFlag, bound.DynamicGrouping
+		sortRollup := bound.SortRollup
 		bound.Release()
 		factory = func(proc *process.Process, ports []*dependent.DemandInput) (vm.Operator, error) {
 			op := group.NewArgument()
 			op.Aggs, op.GroupBy, op.GroupByHashKey, op.GroupingFlag, op.DynamicGrouping = aggs, keys, hashKeys, flags, dynamic
+			op.SortRollup = sortRollup
 			op.NeedEval, op.SpillMem = true, n.SpillMem
 			op.SetAnalyzeControl(int(n.NodeId), false)
 			op.AppendChild(ports[0])

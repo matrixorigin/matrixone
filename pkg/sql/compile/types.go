@@ -40,6 +40,7 @@ import (
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/schedule"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
+	"github.com/matrixorigin/matrixone/pkg/util"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
@@ -339,7 +340,8 @@ type Compile struct {
 	resultSink          ResultSink
 	executionGeneration uint64
 	// affectRows stores the number of rows affected while insert / update / delete
-	affectRows *atomic.Uint64
+	affectRows   *atomic.Uint64
+	createdTable *util.CreatedTable
 	// cn address
 	addr string
 	// db current database name.
@@ -441,6 +443,7 @@ type Compile struct {
 	// written back into the canonical logical plan.
 	loadUniqueIndexPromotion      *loadUniqueIndexPromotionState
 	loadUniqueIndexPromotionOwner bool
+	loadPromotionRangeRetry       *loadPromotionCSVRange
 
 	// Lazy scopes may register folds while another scope evaluates block filters.
 	// Protect both the registry and its mutable executors for the whole operation.

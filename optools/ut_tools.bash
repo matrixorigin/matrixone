@@ -21,7 +21,7 @@ GO_UT_ANALYSIS_VERSION="v0.0.0-20250711025253-f31acb12d3b1"
 # Direct script calls, archives, and stale artifacts keep the build fallback.
 function prepare_ut_native() {
     local accelerator optimization simsimd extra platform
-    local goos goarch hostos hostarch library
+    local goos goarch hostos hostarch
     local expected_accelerator=cpu expected_simsimd=0
     [[ "${MO_CL_CUDA:-0}" == 1 ]] && expected_accelerator=gpu
     [[ "${MO_CL_SIMSIMD:-0}" == 1 ]] && expected_simsimd=1
@@ -31,13 +31,9 @@ function prepare_ut_native() {
           "${simsimd}" == "${expected_simsimd}" ]]; then
         if platform=$(go env GOOS GOARCH GOHOSTOS GOHOSTARCH); then
             read -r goos goarch hostos hostarch <<< "$(printf '%s' "${platform}" | tr '\n' ' ')"
-            library=""
-            case "${goos}" in
-                darwin) library=libmo.dylib ;;
-                linux) library=libmo.so ;;
-            esac
-            if [[ -n "${library}" && "${goos}" == "${hostos}" && "${goarch}" == "${hostarch}" ]] &&
-                ./cgo/mo-native-provenance verify "$PWD" "$PWD/cgo/${library}" \
+            if [[ ( "${goos}" == darwin || "${goos}" == linux ) &&
+                  "${goos}" == "${hostos}" && "${goarch}" == "${hostarch}" ]] &&
+                ./cgo/mo-native-provenance verify "$PWD" \
                     "${goos}" "${goarch}" "${accelerator}" "${optimization}" "${simsimd}"; then
                 printf '%s\n' '[ut_native] verified Makefile-prepared artifacts; reuse native preparation'
                 return 0
@@ -256,13 +252,29 @@ function partition_race_test_inventory() {
         index=$((index + 1))
     done
     for (( group=0; group<groups; group++ )); do
-        # Go's regexp compiler factors adjacent common prefixes. Sort within
-        # the assigned shard so large planner filters match subtests cheaply.
+        # Factor the leading word of sorted literal roots. Large packages
+        # approach Linux's per-argument limit even with multiple shards.
+        # Stream the join rather than repeatedly rewriting a growing pattern.
         alternatives=${shard_patterns[group]}
         if (( shard_counts[group] > 1 )); then
-            alternatives=$(LC_ALL=C sort <<< "${alternatives}") || return 2
+            local sorted
+            sorted=$(LC_ALL=C sort <<< "${alternatives}") || return 2
+            alternatives=$(LC_ALL=C awk '
+                {
+                    match($0, /^(Test|Example|Fuzz)[A-Z]?[a-z]*/)
+                    prefix = substr($0, 1, RLENGTH)
+                    if (prefix != previous) {
+                        printf "%s%s(", (NR == 1 ? "" : ")|"), prefix
+                        previous = prefix
+                    } else {
+                        printf "|"
+                    }
+                    printf "%s", substr($0, RLENGTH+1)
+                }
+                END { if (NR) printf ")" }
+            ' <<< "${sorted}") || alternatives=$(paste -sd '|' - <<< "${sorted}") || return 2
         fi
-        shard_patterns[group]="^(${alternatives//$'\n'/|})$"
+        shard_patterns[group]="^(${alternatives})$"
     done
     test_count=${#names[@]}
 }

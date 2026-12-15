@@ -451,7 +451,7 @@ func (r *caseRunner) accessLifecycleCase(ctx context.Context) (result caseResult
 			result.Status = "failed"
 		}
 	}()
-	sqls := make([]string, 0, 10)
+	var sqls []string
 	fail := func(expected, actual []string, msg string) caseResult {
 		return failedCase("ICE-CI-E2E-015", "access-register-unregister-lifecycle", sqls, expected, actual, msg)
 	}
@@ -496,7 +496,7 @@ func (r *caseRunner) accessLifecycleCase(ctx context.Context) (result caseResult
   bucket INT,
   amount BIGINT,
   region TEXT
-) ENGINE = ICEBERG WITH ('catalog'=%s,'namespace'=%s,'table'='append_orders','ref'='main','read_mode'='append_only','write_mode'='append_only')`,
+) ENGINE = ICEBERG WITH ('catalog'=%s,'namespace'=%s,'table'='catalog_drop_probe','ref'='main','read_mode'='append_only','write_mode'='append_only')`,
 		mapping, sqlString(catalogName), sqlString(r.cfg.Namespace),
 	)); err != nil {
 		return fail(nil, nil, err.Error())
@@ -527,12 +527,40 @@ func (r *caseRunner) accessLifecycleCase(ctx context.Context) (result caseResult
 		return fail([]string{"1\t1\t1\t1"}, before, "rejected DROP was not atomic")
 	}
 
+	if err := exec("INSERT INTO " + mapping + " SELECT 1, 1, 10, 'test'"); err != nil {
+		return fail(nil, nil, err.Error())
+	}
+	assertRows := func(stmt string, want []string) error {
+		sqls = append(sqls, stmt)
+		got, err := queryLines(ctx, r.db, stmt)
+		if err != nil {
+			return err
+		}
+		if !sameLines(want, got) {
+			return fmt.Errorf("%s: got %v, want %v", stmt, got, want)
+		}
+		return nil
+	}
+	if err := assertRows("SELECT count(*) FROM "+mapping, []string{"1"}); err != nil {
+		return fail(nil, nil, err.Error())
+	}
+
 	if err := exec("DROP TABLE " + mapping); err != nil {
 		return fail(nil, before, err.Error())
 	}
 	if err := exec(fmt.Sprintf("CALL iceberg_unregister_access(%s)", sqlString(catalogName))); err != nil {
 		return fail(nil, before, err.Error())
 	}
+	publishSQL := fmt.Sprintf("select status, row_count from mo_catalog.mo_iceberg_publish_jobs where account_id = 0 and target_catalog_id = %d order by status", catalogID)
+	orphanSQL := fmt.Sprintf("select count(*) from mo_catalog.mo_iceberg_orphan_files where account_id = 0 and catalog_id = %d", catalogID)
+	committed := []string{"committed\t1"}
+	if err := assertRows(publishSQL, committed); err != nil {
+		return fail(nil, nil, err.Error())
+	}
+	if err := assertRows(orphanSQL, []string{"0"}); err != nil {
+		return fail(nil, nil, err.Error())
+	}
+
 	if err := exec(dropCatalogSQL); err != nil {
 		return fail(nil, before, err.Error())
 	}
@@ -543,12 +571,15 @@ func (r *caseRunner) accessLifecycleCase(ctx context.Context) (result caseResult
 	)
 	sqls = append(sqls, afterSQL)
 	after, err := queryLines(ctx, r.db, afterSQL)
-	wantAfter := []string{"0\t0\t0\t0\t0\t0\t0\t0"}
+	wantAfter := []string{"0\t0\t0\t0\t0\t1\t0\t0"}
 	if err != nil {
 		return fail(wantAfter, after, err.Error())
 	}
 	if !sameLines(wantAfter, after) {
-		return fail(wantAfter, after, "catalog-owned metadata remained after unregister and drop")
+		return fail(wantAfter, after, "unexpected metadata after unregister and drop")
+	}
+	if err := assertRows(publishSQL, committed); err != nil {
+		return fail(nil, nil, err.Error())
 	}
 	cleanupNeeded = false
 	return passedCase(
@@ -557,7 +588,7 @@ func (r *caseRunner) accessLifecycleCase(ctx context.Context) (result caseResult
 		sqls,
 		[]string{"1\t1\t1\t1", wantAfter[0]},
 		append(before, after...),
-		map[string]string{"catalog_id": strconv.FormatUint(catalogID, 10), "blocked_drop": "atomic"},
+		map[string]string{"catalog_id": strconv.FormatUint(catalogID, 10), "blocked_drop": "atomic", "committed_audit": "retained"},
 	)
 }
 
@@ -1524,6 +1555,7 @@ func e2eTableSpecs(namespace string) []e2eTableSpec {
 		{name: "codec_zstd", codec: "zstd", schema: orderSchema, partitionSpec: api.PartitionSpec{SpecID: 0}},
 		{name: "codec_uncompressed", codec: "uncompressed", schema: orderSchema, partitionSpec: api.PartitionSpec{SpecID: 0}},
 		{name: "ins4", schema: partialInsertSchema, partitionSpec: api.PartitionSpec{SpecID: 0}},
+		{name: "catalog_drop_probe", schema: orderSchema, partitionSpec: api.PartitionSpec{SpecID: 0}},
 	}
 }
 

@@ -99,7 +99,7 @@ func (builder *QueryBuilder) pushOuterCount(agg *plan.Node, owners map[int32]int
 	countExpr := agg.AggList[0]
 	fn := countExpr.GetF()
 	if fn == nil || fn.Func == nil || len(fn.Args) != 1 || uint64(fn.Func.Obj)&function.Distinct != 0 ||
-		len(fn.AggConfig) != 0 || fn.AggConfigType != plan.AggregateConfigType_AGG_CONFIG_NONE ||
+		fn.AggConfig != nil ||
 		!canonicalBoundFunction(builder.GetContext(), countExpr, "count") {
 		return
 	}

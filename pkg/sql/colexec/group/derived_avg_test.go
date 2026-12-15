@@ -104,6 +104,8 @@ func derivedAvgRows(t *testing.T, batches []*batch.Batch, columns int) []string 
 // without GROUP BY, in one stage and through partial states into a merge.
 // Column 2 has NULLs, column 1 none and is declared NOT NULL.
 func TestGroupDerivesAvgFromSumAndCount(t *testing.T) {
+	// Initialize the shared runtime before parallel subtests create processes.
+	testutil.SetupAutoIncrService("")
 	avgs := []aggexec.AggFuncExecExpression{
 		derivedAvgAgg(aggexec.AggIdOfAvg, 2),
 		derivedAvgAgg(aggexec.AggIdOfSum, 1),
@@ -134,6 +136,7 @@ func TestGroupDerivesAvgFromSumAndCount(t *testing.T) {
 		}, 5},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			checkGroupDerivesAggregates(t, tc.query, tc.run, tc.name == "avgs")
 		})
 	}

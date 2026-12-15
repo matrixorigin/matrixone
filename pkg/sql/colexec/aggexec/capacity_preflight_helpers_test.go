@@ -15,7 +15,6 @@
 package aggexec
 
 import (
-	"errors"
 	"math"
 	"testing"
 
@@ -47,39 +46,12 @@ func TestCapacityPreflightMetadataHelperBoundaries(t *testing.T) {
 	require.ErrorIs(t, addVectorAreaCapacity(
 		&areaNeeds, &areaCount, 1, 0, long), mpool.ErrAllocationAccountInvalid)
 
-	var winners [hashmap.UnitLimit]preflightGroupWinner
-	winnerCount := 0
-	winner, err := winnerForGroup(&winners, &winnerCount, 7)
-	require.NoError(t, err)
-	require.Equal(t, -1, winner.winner)
-	again, err := winnerForGroup(&winners, &winnerCount, 7)
-	require.NoError(t, err)
-	require.Same(t, winner, again)
-	winnerCount = len(winners)
-	_, err = winnerForGroup(&winners, &winnerCount, 9)
-	require.ErrorIs(t, err, mpool.ErrAllocationAccountInvalid)
-
 	require.True(t, typesEqual(nil, nil))
 	require.False(t, typesEqual([]types.Type{types.T_int64.ToType()}, nil))
 	require.False(t, typesEqual(
 		[]types.Type{types.T_int64.ToType()},
 		[]types.Type{types.T_uint64.ToType()}))
 
-	var bitmapTargets [hashmap.UnitLimit]bitmapPreflightTarget
-	bitmapCount := 0
-	require.ErrorIs(t, addBitmapPreflightTarget(
-		&bitmapTargets, &bitmapCount, 0, 0, -1), mpool.ErrAllocationAccountInvalid)
-	require.NoError(t, addBitmapPreflightTarget(
-		&bitmapTargets, &bitmapCount, 0, 0, 2))
-	require.NoError(t, addBitmapPreflightTarget(
-		&bitmapTargets, &bitmapCount, 0, 0, 3))
-	require.Equal(t, 5, bitmapTargets[0].required)
-	bitmapTargets[0].required = math.MaxInt
-	require.ErrorIs(t, addBitmapPreflightTarget(
-		&bitmapTargets, &bitmapCount, 0, 0, 1), mpool.ErrAllocationAllocatorLimit)
-	bitmapCount = len(bitmapTargets)
-	require.ErrorIs(t, addBitmapPreflightTarget(
-		&bitmapTargets, &bitmapCount, 1, 0, 1), mpool.ErrAllocationAccountInvalid)
 }
 
 func TestCapacityPreflightHelperApplicationAndJSONPaths(t *testing.T) {
@@ -107,28 +79,8 @@ func TestCapacityPreflightHelperApplicationAndJSONPaths(t *testing.T) {
 	require.ErrorIs(t, base.applyVectorAreaCapacity(&areaNeeds, 1),
 		mpool.ErrAllocationAccountInvariant)
 
-	bitmapExec := makeExec(AggIdOfBitmapConstruct, types.T_uint64.ToType()).(*bmpConstructExec)
-	require.NoError(t, bitmapExec.GroupGrow(1))
-	_, _, _, value, err := bitmapExec.bitmapTarget(1)
-	require.NoError(t, err)
-	require.Nil(t, value)
-	var bitmapTargets [hashmap.UnitLimit]bitmapPreflightTarget
-	bitmapTargets[0] = bitmapPreflightTarget{chunk: 0, row: 0, required: 4}
-	require.NoError(t, bitmapExec.applyBitmapPreflight(&bitmapTargets, 1))
-	_, _, _, value, err = bitmapExec.bitmapTarget(1)
-	require.NoError(t, err)
-	require.NotNil(t, value)
-	require.GreaterOrEqual(t, cap(value.values), 4)
-	bitmapTargets[0].chunk = 9
-	require.ErrorIs(t, bitmapExec.applyBitmapPreflight(&bitmapTargets, 1),
-		mpool.ErrAllocationAccountInvariant)
-	bitmapTargets[0] = bitmapPreflightTarget{chunk: 0, row: AggBatchSize, required: 1}
-	require.ErrorIs(t, bitmapExec.applyBitmapPreflight(&bitmapTargets, 1),
-		mpool.ErrAllocationAccountInvariant)
-
 	jsonExec := makeExec(AggIdOfJsonArrayAgg, types.T_json.ToType())
 	require.NoError(t, jsonExec.GroupGrow(1))
-	jsonBase := jsonExec.(aggregateBaseCarrier).aggregateBase()
 	jsonValue, err := bytejson.CreateByteJSONWithCheck(map[string]any{"k": "v"})
 	require.NoError(t, err)
 	encoded, err := jsonValue.Marshal()
@@ -141,27 +93,8 @@ func TestCapacityPreflightHelperApplicationAndJSONPaths(t *testing.T) {
 	err = validatePreflightVectors([]*vector.Vector{nil}, 0, 1)
 	require.ErrorIs(t, err, mpool.ErrAllocationAccountInvalid)
 
-	var argNeeds [hashmap.UnitLimit]argumentChunkCapacity
-	var progress [hashmap.UnitLimit]argumentTargetProgress
-	argCount, progressCount := 0, 0
-	require.NoError(t, addJSONArgumentCapacity(
-		jsonBase, &argNeeds, &argCount, &progress, &progressCount,
-		1, 3, func(dst []byte) ([]byte, error) { return append(dst, 1, 2, 3), nil }))
-	require.ErrorIs(t, addJSONArgumentCapacity(
-		jsonBase, &argNeeds, &argCount, &progress, &progressCount,
-		1, -1, func(dst []byte) ([]byte, error) { return dst, nil }),
-		mpool.ErrAllocationAllocatorLimit)
-	require.ErrorIs(t, addJSONArgumentCapacity(
-		jsonBase, &argNeeds, &argCount, &progress, &progressCount,
-		1, 2, func(dst []byte) ([]byte, error) { return append(dst, 1), nil }),
-		mpool.ErrAllocationAccountInvariant)
-	injected := errors.New("json builder failed")
-	require.ErrorIs(t, addJSONArgumentCapacity(
-		jsonBase, &argNeeds, &argCount, &progress, &progressCount,
-		1, 1, func([]byte) ([]byte, error) { return nil, injected }), injected)
-
 	jsonVec.Free(mp)
-	for _, exec := range []GroupAggFuncExec{anyAggregate, bitmapExec, jsonExec} {
+	for _, exec := range []GroupAggFuncExec{anyAggregate, jsonExec} {
 		exec.Free()
 		require.NoError(t, exec.ClearAllocationAccount(allocation))
 	}

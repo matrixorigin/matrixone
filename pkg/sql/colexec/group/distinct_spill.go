@@ -1483,8 +1483,8 @@ func (ctr *container) drainExactCountDistinct(
 	}()
 	var totalKeys uint64
 	for aggregate, exec := range ctr.aggList {
-		spill, ok := exec.(aggexec.ExactCountDistinctSpillState)
-		if !ok || !spill.SupportsExactCountDistinctSpill() {
+		spill, ok := exactDistinctSpill(exec)
+		if !ok {
 			continue
 		}
 		drain, err := spill.BeginArgumentDrain(ctr.spillAggregateAllocation)
@@ -1639,8 +1639,8 @@ func (ctr *container) exactCountDistinctStats() (
 		return 0, 0, nil
 	}
 	for _, exec := range ctr.aggList {
-		spill, ok := exec.(aggexec.ExactCountDistinctSpillState)
-		if !ok || !spill.SupportsExactCountDistinctSpill() {
+		spill, ok := exactDistinctSpill(exec)
+		if !ok {
 			continue
 		}
 		execKeys, execBytes, err := spill.DistinctArgumentStats()
@@ -1682,8 +1682,8 @@ func (ctr *container) shouldDrainExactCountDistinct() (bool, error) {
 		return false, nil
 	}
 	for _, exec := range ctr.aggList {
-		spill, ok := exec.(aggexec.ExactCountDistinctSpillState)
-		if !ok || !spill.SupportsExactCountDistinctSpill() {
+		spill, ok := exactDistinctSpill(exec)
+		if !ok {
 			continue
 		}
 		has, err := spill.HasDistinctArguments()
@@ -1702,8 +1702,8 @@ func (ctr *container) hasExactCountDistinctArguments() (bool, error) {
 		return false, nil
 	}
 	for _, exec := range ctr.aggList {
-		spill, ok := exec.(aggexec.ExactCountDistinctSpillState)
-		if !ok || !spill.SupportsExactCountDistinctSpill() {
+		spill, ok := exactDistinctSpill(exec)
+		if !ok {
 			continue
 		}
 		has, err := spill.HasDistinctArguments()
@@ -1752,7 +1752,7 @@ func (ctr *container) readH0DistinctLeaf(
 			return nil, false, moerr.NewInvalidInputNoCtx(
 				"distinct spill aggregate ordinal out of range")
 		}
-		leaf, ok := leafAggs[aggregate].(aggexec.ExactCountDistinctSpillState)
+		leaf, ok := exactDistinctSpill(leafAggs[aggregate])
 		if !ok {
 			return nil, false, moerr.NewInvalidInputNoCtx(
 				"distinct spill record targets unsupported aggregate")
@@ -1766,7 +1766,7 @@ func (ctr *container) readH0DistinctLeaf(
 	}
 	counts = make([]uint64, len(leafAggs))
 	for aggregate, leafExec := range leafAggs {
-		leaf, ok := leafExec.(aggexec.ExactCountDistinctSpillState)
+		leaf, ok := exactDistinctSpill(leafExec)
 		if !ok {
 			continue
 		}
@@ -1803,7 +1803,7 @@ func (ctr *container) addH0DistinctCounts(counts []uint64) error {
 		if count == 0 {
 			continue
 		}
-		target, ok := ctr.aggList[aggregate].(aggexec.ExactCountDistinctSpillState)
+		target, ok := exactDistinctSpill(ctr.aggList[aggregate])
 		if !ok {
 			return moerr.NewInternalErrorNoCtx(
 				"distinct leaf target changed aggregate family")
@@ -2004,7 +2004,7 @@ func (ctr *container) finalizeGroupedDistinctLeaf(
 				return moerr.NewInvalidInputNoCtx(
 					"distinct spill target aggregate is missing")
 			}
-			if target, ok := ctr.aggList[aggregate].(aggexec.ExactCountDistinctSpillState); !ok || !target.SupportsExactCountDistinctSpill() {
+			if _, ok := exactDistinctSpill(ctr.aggList[aggregate]); !ok {
 				return moerr.NewInvalidInputNoCtx(
 					"distinct spill record targets unsupported aggregate")
 			}
@@ -2074,7 +2074,7 @@ func (ctr *container) finalizeGroupedDistinctLeaf(
 				"distinct spill group is not resident during finalization")
 		}
 		aggregate := int(aggregate32)
-		target, ok := ctr.aggList[aggregate].(aggexec.ExactCountDistinctSpillState)
+		target, ok := exactDistinctSpill(ctr.aggList[aggregate])
 		if !ok {
 			return moerr.NewInternalErrorNoCtx(
 				"distinct spill target changed aggregate family")
@@ -2418,8 +2418,8 @@ func (ctr *container) finalizeSingleGroupDistinctPartition(
 			if count == 0 {
 				continue
 			}
-			target, ok := ctr.aggList[aggregate].(aggexec.ExactCountDistinctSpillState)
-			if !ok || !target.SupportsExactCountDistinctSpill() {
+			target, ok := exactDistinctSpill(ctr.aggList[aggregate])
+			if !ok {
 				return false, moerr.NewInternalErrorNoCtx(
 					"distinct single-group fallback target changed family")
 			}
@@ -2776,8 +2776,8 @@ func (ctr *container) applyDistinctContributions(
 			return moerr.NewInternalErrorNoCtx(
 				"distinct contribution group is missing from spill leaf")
 		}
-		target, ok := ctr.aggList[aggregate].(aggexec.ExactCountDistinctSpillState)
-		if !ok || !target.SupportsExactCountDistinctSpill() {
+		target, ok := exactDistinctSpill(ctr.aggList[aggregate])
+		if !ok {
 			return moerr.NewInternalErrorNoCtx(
 				"distinct contribution target changed aggregate family")
 		}
@@ -2922,7 +2922,7 @@ func (ctr *container) insertDistinctPartialRecord(
 		return moerr.NewInvalidInputNoCtx(
 			"distinct partial aggregate ordinal out of range")
 	}
-	target, ok := ctr.aggList[aggregate].(aggexec.ExactCountDistinctSpillState)
+	target, ok := exactDistinctSpill(ctr.aggList[aggregate])
 	if !ok {
 		return moerr.NewInvalidInputNoCtx(
 			"distinct partial targets unsupported aggregate")
@@ -3150,4 +3150,12 @@ func (ctr *container) finalizeExactCountDistinct(
 		return ctr.finalizeH0ExactCountDistinct(proc)
 	}
 	return ctr.finalizeGroupedExactCountDistinctViaSpill(proc, opAnalyzer)
+}
+
+// exactDistinctSpill returns the exact COUNT(DISTINCT) spill state of an
+// aggregate that supports it. Every aggregate run by an aggregate definition
+// has the methods; only a COUNT(DISTINCT) supports them.
+func exactDistinctSpill(agg aggexec.AggFuncExec) (aggexec.ExactCountDistinctSpillState, bool) {
+	spill, ok := agg.(aggexec.ExactCountDistinctSpillState)
+	return spill, ok && spill.SupportsExactCountDistinctSpill()
 }

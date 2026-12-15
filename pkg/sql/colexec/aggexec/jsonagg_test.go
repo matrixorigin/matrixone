@@ -215,7 +215,7 @@ func TestAccountedJSONPreflightOneByteShortDoesNotPublish(t *testing.T) {
 		groups := slices.Repeat([]uint64{1}, input.Length())
 		err = exec.(BatchCapacityPreflight).PreflightBatchFill(
 			0, groups, []*vector.Vector{input})
-		published := exec.(*jsonArrayAggExec).state[0].argCnt[0]
+		published := exec.(*groupAggExec).state[0].argCnt[0]
 		peak := account.Snapshot().Peak
 		input.Free(mp)
 		exec.Free()
@@ -688,11 +688,7 @@ func TestJSONAggregateOpaqueValueSurfaces(t *testing.T) {
 			require.NoError(t, err)
 			require.Len(t, appended, size)
 
-			marshal := jsonAggregateValueMarshaler(input, nil)
-			raw, err := marshal(0)
-			require.NoError(t, err)
-			require.Equal(t, appended, raw)
-			built := types.DecodeJson(raw)
+			built := types.DecodeJson(appended)
 			unquoted, err := built.Unquote()
 			require.NoError(t, err)
 			require.Equal(t, tc.wantValue, unquoted)
@@ -713,24 +709,6 @@ func TestJSONAggregateOpaqueValueSurfaces(t *testing.T) {
 		})
 	}
 	require.Zero(t, mg.CurrNB())
-}
-
-func TestJSONAggregateOpaqueMarshalerAllocatesOnce(t *testing.T) {
-	mg := mpool.MustNewZero()
-	input := vector.NewVec(types.T_blob.ToType(), mg)
-	defer input.Free(mg)
-	payload := bytes.Repeat([]byte{0, 0xff}, 1<<10)
-	require.NoError(t, vector.AppendBytes(input, payload, false, mg))
-	marshal := jsonAggregateValueMarshaler(input, nil)
-
-	var raw []byte
-	var err error
-	allocations := testing.AllocsPerRun(10, func() {
-		raw, err = marshal(0)
-	})
-	require.NoError(t, err)
-	requireExactMySQLOpaqueValue(t, types.DecodeJson(raw), 252, payload)
-	require.Equal(t, float64(1), allocations)
 }
 
 func TestAccountedOpaqueJSONPartialsMergeSpillPreserveBytes(t *testing.T) {
@@ -1149,7 +1127,7 @@ func TestJsonArrayAggPreAllocateAndSize(t *testing.T) {
 	}
 	exec := newJsonArrayAggExec(mg, info)
 	require.NoError(t, exec.PreAllocateGroups(2))
-	require.NoError(t, exec.SetExtraInformation(nil, 0))
+	require.NoError(t, exec.Configure(nil))
 	require.NotNil(t, exec.GetOptResult())
 	require.GreaterOrEqual(t, exec.Size(), int64(0))
 	exec.Free()
@@ -1166,7 +1144,7 @@ func TestJsonObjectAggBulkFillAndSize(t *testing.T) {
 	}
 	exec := newJsonObjectAggExec(mg, info)
 	require.NoError(t, exec.GroupGrow(1))
-	require.NoError(t, exec.SetExtraInformation(nil, 0))
+	require.NoError(t, exec.Configure(nil))
 	require.NotNil(t, exec.GetOptResult())
 
 	keys := buildVarlenVec(t, mg, types.T_varchar.ToType(), []string{"k1", "k2"})
@@ -1203,7 +1181,7 @@ func TestJsonArrayAggBatchMergeSkip(t *testing.T) {
 	exec2.Free()
 }
 
-func TestJsonAggDistinctAndMergeErrorPaths(t *testing.T) {
+func TestJsonAggDistinctAndMerge(t *testing.T) {
 	mg := mpool.MustNewZero()
 
 	arrayInfo := multiAggInfo{
@@ -1245,10 +1223,12 @@ func TestJsonAggDistinctAndMergeErrorPaths(t *testing.T) {
 	require.NoError(t, left.Fill(0, 0, []*vector.Vector{keys, vals}))
 	require.NoError(t, right.Fill(0, 0, []*vector.Vector{keys, vals}))
 	require.NoError(t, right.BulkFill(0, []*vector.Vector{keys, vals}))
-	require.Error(t, left.Merge(right, 0, 0))
-	err = left.BatchMerge(right, 0, []uint64{1})
-	require.Error(t, err)
-	require.Contains(t, err.Error(), "distinct agg should be run in only one node")
+	// DISTINCT merges: the partials' entries are deduplicated at Flush.
+	require.NoError(t, left.BatchMerge(right, 0, []uint64{1}))
+	merged, err := left.Flush()
+	require.NoError(t, err)
+	require.JSONEq(t, `{"k":"v"}`, types.DecodeJson(merged[0].GetBytesAt(0)).String())
+	merged[0].Free(mg)
 
 	values.Free(mg)
 	vecs[0].Free(mg)
@@ -1277,7 +1257,7 @@ func TestJsonAggNonDistinctWrapperPaths(t *testing.T) {
 	years := buildFixedVec(t, mg, types.T_year.ToType(), []types.MoYear{2024, 2025})
 	require.NoError(t, leftArray.Fill(0, 0, []*vector.Vector{years}))
 	require.NoError(t, rightArray.Fill(0, 1, []*vector.Vector{years}))
-	require.NoError(t, leftArray.Merge(rightArray, 0, 0))
+	require.NoError(t, leftArray.BatchMerge(rightArray, 0, []uint64{1}))
 	arrayResults, err := leftArray.Flush()
 	require.NoError(t, err)
 	require.JSONEq(t, `[2024,2025]`, types.DecodeJson(arrayResults[0].GetBytesAt(0)).String())
@@ -1299,7 +1279,7 @@ func TestJsonAggNonDistinctWrapperPaths(t *testing.T) {
 	vals := buildVarlenVec(t, mg, types.T_varchar.ToType(), []string{"x", "y"})
 	require.NoError(t, leftObject.Fill(0, 0, []*vector.Vector{keys, vals}))
 	require.NoError(t, rightObject.Fill(0, 1, []*vector.Vector{keys, vals}))
-	require.NoError(t, leftObject.Merge(rightObject, 0, 0))
+	require.NoError(t, leftObject.BatchMerge(rightObject, 0, []uint64{1}))
 
 	years.Free(mg)
 	keys.Free(mg)

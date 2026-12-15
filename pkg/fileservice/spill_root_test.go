@@ -558,7 +558,9 @@ func TestSpillRootCloseDuringInitializationRetainsLeaseUntilIOStops(t *testing.T
 	release()
 	worker.Wait()
 	require.ErrorIs(t, <-done, ErrSpillRootClosed)
-	require.Empty(t, local.dirFiles, "late startup Delete must not leave directory descriptors after Close")
+	// The upstream removal of the directory-FD cache (dirFiles) makes the
+	// old "no late directory descriptors after Close" postcondition
+	// structural: startup cleanup no longer pins directory descriptors.
 }
 
 func TestSpillRootAnonymousAndNamedRotation(t *testing.T) {

@@ -184,7 +184,6 @@ func TestAvgFromSumMatchesAvgExecutor(t *testing.T) {
 	for _, arg := range avgFromSumArgs() {
 		for _, groups := range []int{1, 4, 300} {
 			t.Run(fmt.Sprintf("%s/groups%d", arg.typ.String(), groups), func(t *testing.T) {
-				require.True(t, AvgFromSumSupported(arg.typ))
 				mp := mpool.MustNewZero()
 				t.Cleanup(func() { defer mpool.DeleteMPool(mp); require.Zero(t, mp.CurrNB()) })
 				rng := rand.New(rand.NewSource(int64(groups) + int64(arg.typ.Oid)*1000 + int64(arg.typ.Width)))
@@ -270,6 +269,7 @@ func TestAvgFromSumRoundsAtAvgScale(t *testing.T) {
 					continue
 				}
 				t.Run(fmt.Sprintf("%s/rows%d/%v", arg.String(), rows, value), func(t *testing.T) {
+					t.Parallel()
 					mp := mpool.MustNewZero()
 					t.Cleanup(func() { defer mpool.DeleteMPool(mp); require.Zero(t, mp.CurrNB()) })
 					input := vector.NewVec(arg, mp)

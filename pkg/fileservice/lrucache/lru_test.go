@@ -200,6 +200,22 @@ func TestDeleteReplaceAndForcedEviction(t *testing.T) {
 	require.Zero(t, c.Used())
 }
 
+func TestDeleteAfterRemovalPreservesAccounting(t *testing.T) {
+	ctx := t.Context()
+	c, r := newRecorded(100)
+	c.Set(ctx, "a", 1, 10)
+	c.Set(ctx, "b", 2, 20)
+	r.take()
+	c.DeleteAfterRemoval(ctx, "a")
+	c.DeleteAfterRemoval(ctx, "a")
+	require.Equal(t, []string{"evict a=1/10"}, r.take())
+	require.Equal(t, int64(20), c.Used())
+	require.False(t, c.Contains("a"))
+	c.Delete(ctx, "b")
+	require.Equal(t, []string{"prepare b", "evict b=2/20", "finish b"}, r.take())
+	require.Zero(t, c.Used())
+}
+
 func TestEvictionCleanupRunsWhenACallbackPanics(t *testing.T) {
 	ctx := context.Background()
 	var finished []string
@@ -266,8 +282,10 @@ func (m *lruModel) remove(k string) {
 }
 
 func (m *lruModel) evict() {
-	for i := len(m.keys) - 1; i >= 0 && m.used() > m.capacity; i-- {
+	used := m.used()
+	for i := len(m.keys) - 1; i >= 0 && used > m.capacity; i-- {
 		if k := m.keys[i]; !m.held[k] {
+			used -= m.sizes[k]
 			m.remove(k)
 		}
 	}

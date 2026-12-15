@@ -1171,6 +1171,45 @@ func TestH0CountDistinctCompletesThroughBoundedSpill(t *testing.T) {
 	require.Zero(t, proc.Mp().CurrNB())
 }
 
+// The spill leaf counts only the COUNT(DISTINCT) aggregates; any other
+// aggregate beside them keeps its own result.
+func TestH0CountDistinctSpillBesideOtherAggregate(t *testing.T) {
+	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
+	input := batch.NewWithSize(1)
+	input.Vecs[0] = testutil.MakeInt32Vector(
+		[]int32{1, 1, 2, 3, 3}, nil, proc.Mp())
+	input.SetRowCount(5)
+
+	g := newGroupOp(proc, nil, []aggexec.AggFuncExecExpression{
+		countDistinctAgg(0),
+		aggexec.MakeAggFunctionExpression(
+			aggexec.AggIdOfBitAnd, false,
+			[]*plan.Expr{colExpr(0, types.T_int32)}, nil),
+	})
+	g.SpillMem = 2
+	g.AppendChild(colexec.NewMockOperator().WithBatchs([]*batch.Batch{input}))
+	allocation := installGroupTestAllocation(t, g, proc, 64<<20)
+	require.NoError(t, g.Prepare(proc))
+
+	result, err := vm.Exec(g, proc)
+	require.NoError(t, err)
+	require.NotNil(t, result.Batch)
+	require.Len(t, result.Batch.Vecs, 2)
+	require.Equal(t, []int64{3},
+		vector.MustFixedColNoTypeCheck[int64](result.Batch.Vecs[0]))
+	require.Equal(t, []uint64{0},
+		vector.MustFixedColNoTypeCheck[uint64](result.Batch.Vecs[1]))
+	require.Positive(t,
+		g.OpAnalyzer.GetOpStats().ExtraStats["GroupDistinctSpillKeys"])
+
+	g.Free(proc, false, nil)
+	require.Zero(t, allocation.account.Snapshot().Used)
+	finalizeGroupTestAllocation(t, g, allocation)
+	input.Clean(proc.Mp())
+	proc.Free()
+	require.Zero(t, proc.Mp().CurrNB())
+}
+
 func TestH0CountDistinctForcedCollisionUsesExternalSort(t *testing.T) {
 	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
 	values := make([]int32, 0, 150)

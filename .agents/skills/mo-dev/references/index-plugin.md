@@ -160,6 +160,7 @@ Completion checklist:
 □ when GPU-only hooks change, supported Linux x86_64 local/CI `-tags gpu` evidence exists -> exit 0
 □ inspect production diff plus candidate searches; no new per-algorithm SQL/catalog dispatch is proven
 □ all.go/all_gpu.go registration diff exactly matches the intended add/remove/split and build tags
+□ when build or search results or cost can change, the acceptance benchmarks hold (index-acceptance-bench.md)
 □ recorded REVIEW_BASE, REVIEW_HEAD, merge-base, plus staged/unstaged/untracked scope
 ```
 

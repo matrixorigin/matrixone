@@ -54,13 +54,20 @@ func (builder *QueryBuilder) buildMoChangedTables(ctx *BindContext, exprs []*pla
 		}
 	}
 
+	node := newChangeFunctionScan(builder, moChangedTablesName, nil, exprs, moChangedTablesColDefs())
+	node.TableDef.TblFunc.IsSingle = true
+	return builder.appendNode(node, ctx), nil
+}
+
+func moChangedTablesColDefs() []*plan.ColDef {
+	markerType := makeGeneratedPlan2Type(types.T_text, types.MaxMediumTextLen, 0, false)
 	varchar := func(name string, width int32, notNull bool) *plan.ColDef {
 		return &plan.ColDef{Name: name, Typ: makeGeneratedPlan2Type(types.T_varchar, width, 0, notNull)}
 	}
 	id := func(name string, typ types.T) *plan.ColDef {
 		return &plan.ColDef{Name: name, Typ: typ.ToType().PlanType()}
 	}
-	columns := []*plan.ColDef{
+	return []*plan.ColDef{
 		varchar("kind", 8, true),
 		varchar("reason", 64, false),
 		id("account_id", types.T_uint32),
@@ -76,7 +83,4 @@ func (builder *QueryBuilder) buildMoChangedTables(ctx *BindContext, exprs []*pla
 		id("baseline_count", types.T_uint64),
 		id("changed_count", types.T_uint64),
 	}
-	node := newChangeFunctionScan(builder, moChangedTablesName, nil, exprs, columns)
-	node.TableDef.TblFunc.IsSingle = true
-	return builder.appendNode(node, ctx), nil
 }

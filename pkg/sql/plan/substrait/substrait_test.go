@@ -17,6 +17,7 @@ package substrait
 import (
 	"context"
 	"math"
+	"strconv"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -26,6 +27,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/stretchr/testify/require"
 	spb "github.com/substrait-io/substrait-protobuf/go/substraitpb"
+	"google.golang.org/protobuf/encoding/prototext"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -911,6 +913,10 @@ func TestTPCHCastStringWidthAdmission(t *testing.T) {
 		{name: "varchar narrowing", input: varchar6, output: &planpb.Type{Id: int32(types.T_varchar), Width: 3}, want: false},
 		{name: "char target", input: varchar6, output: &planpb.Type{Id: int32(types.T_char), Width: 25}, want: false},
 		{name: "char source", input: char6, output: &planpb.Type{Id: int32(types.T_varchar), Width: 25}, want: false},
+		// A RuneX source casts as the CHAR / VARCHAR it stands for.
+		{name: "rune varchar source", input: &planpb.Type{Id: int32(types.T_rune2), Width: 2, Scale: types.RuneKindVarchar}, output: &planpb.Type{Id: int32(types.T_varchar), Width: 25}, want: true},
+		{name: "rune varchar narrowing", input: &planpb.Type{Id: int32(types.T_rune2), Width: 2, Scale: types.RuneKindVarchar}, output: &planpb.Type{Id: int32(types.T_varchar), Width: 1}, want: false},
+		{name: "rune char source", input: &planpb.Type{Id: int32(types.T_rune2), Width: 2, Scale: types.RuneKindChar}, output: &planpb.Type{Id: int32(types.T_varchar), Width: 25}, want: false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			require.Equal(t, tc.want, tpchCastTypes(tc.input, tc.output))
@@ -1089,6 +1095,129 @@ func TestExporterValidationGuards(t *testing.T) {
 		q.Steps[0] = 1
 		_, err = ExportEmbeddedMO(q, NewEmbeddedExportProfile(0))
 		require.Error(t, err)
+	}
+}
+
+// Sirius orders and matches text by its bytes. MO orders utf8mb4_general_ci
+// text, and matches it with LIKE, by collation weights ('a' sorts before 'B');
+// its scalar comparisons and grouping keep the byte domain. Without
+// SIRIUS_CAP_MO_GENERAL_CI the weighted uses stay on the CPU; with it, a sort
+// key goes through mo_general_ci_sort_key and a LIKE subject through
+// mo_general_ci_fold with the pattern folded here.
+func TestExportCarriesCaseInsensitiveTextWithGeneralCI(t *testing.T) {
+	for _, tc := range []struct {
+		sql      string
+		weighted string // the general_ci function the weighted use needs, "" if none
+		pattern  string // the folded LIKE pattern sent to the engine
+	}{
+		{sql: "select c_name from tpch.customer"},
+		{sql: "select substring(c_phone, 1, 2) as prefix from tpch.customer"},
+		{sql: "select c_custkey from tpch.customer order by c_name", weighted: generalCISortKeyName},
+		{sql: "select c_name, count(*) from tpch.customer group by c_name"},
+		{sql: "select c_name = 'Customer#000000001' as hit from tpch.customer"},
+		{sql: "select c_name > 'Customer#000000001' as later from tpch.customer"},
+		{sql: "select c_name like '%#0000000%' as hit from tpch.customer", weighted: generalCIFoldName, pattern: "%#0000000%"},
+		{sql: "select c_name like 'Customer#%' as hit from tpch.customer", weighted: generalCIFoldName, pattern: "CUSTOMER#%"},
+	} {
+		t.Run(tc.sql, func(t *testing.T) {
+			query := boundSQLQuery(t, tc.sql)
+			// Control: the same plan over bytewise text is eligible.
+			_, err := ExportEmbeddedMO(query, NewEmbeddedExportProfile(0))
+			require.NoError(t, err)
+
+			foldText(query)
+			_, err = ExportEmbeddedMO(query, NewEmbeddedExportProfile(0))
+			if tc.weighted == "" {
+				require.NoError(t, err)
+			} else {
+				require.Error(t, err)
+				require.True(t, IsNotEligible(err), "%v", err)
+			}
+
+			candidate, err := ExportEmbeddedMO(query, NewEmbeddedExportProfile(MOGeneralCICapability))
+			require.NoError(t, err)
+			wire, err := candidate.BuildEmbedded(testReadBindings(candidate))
+			require.NoError(t, err)
+			plan := new(spb.Plan)
+			require.NoError(t, proto.Unmarshal(wire, plan))
+			names := map[string]bool{}
+			for _, declaration := range plan.Extensions {
+				if f := declaration.GetExtensionFunction(); f != nil {
+					names[f.Name] = true
+				}
+			}
+			for _, name := range []string{generalCIFoldName, generalCISortKeyName} {
+				require.Equal(t, name == tc.weighted, names[name], name)
+			}
+			if tc.pattern != "" {
+				require.Contains(t, prototext.Format(plan), strconv.Quote(tc.pattern))
+			}
+		})
+	}
+}
+
+// The engine's LIKE has no escape character, so MO translates its escapes in
+// a literal pattern. A pattern known only at run time cannot be translated
+// (subject 'a%' matches a pattern value 'a\%' in MO, whose '%' is literal,
+// but not on the engine, where '\' is), and a pattern whose escaped literal
+// is a wildcard has no equivalent.
+func TestExportDeclinesLikeTheEngineCannotMatch(t *testing.T) {
+	for _, generalCI := range []bool{false, true} {
+		query := boundSQLQuery(t, "select c_name like c_comment as hit from tpch.customer")
+		if generalCI {
+			foldText(query)
+		}
+		_, err := ExportEmbeddedMO(query, NewEmbeddedExportProfile(MOGeneralCICapability))
+		require.Error(t, err)
+		require.True(t, IsNotEligible(err), "%v", err)
+	}
+	for _, pattern := range []string{`100\%`, `a\_b`} {
+		query := boundSQLQuery(t, "select c_name like '"+pattern+"' as hit from tpch.customer")
+		_, err := ExportEmbeddedMO(query, NewEmbeddedExportProfile(MOGeneralCICapability))
+		require.Error(t, err, pattern)
+		require.True(t, IsNotEligible(err), "%v", err)
+
+		foldText(query)
+		_, err = ExportEmbeddedMO(query, NewEmbeddedExportProfile(MOGeneralCICapability))
+		require.Error(t, err, pattern)
+		require.True(t, IsNotEligible(err), "%v", err)
+	}
+}
+
+// foldText gives every text type in query utf8mb4_general_ci.
+func foldText(query *planpb.Query) {
+	fold := func(t *planpb.Type) {
+		switch types.T(t.Id) { // typeswitch:partial the text types TPC-H binds
+		case types.T_char, types.T_varchar:
+			t.Charset = uint32(types.CharsetUTF8)
+		}
+	}
+	var expr func(*planpb.Expr)
+	expr = func(x *planpb.Expr) {
+		if x == nil {
+			return
+		}
+		fold(&x.Typ)
+		if f := x.GetF(); f != nil {
+			for _, arg := range f.Args {
+				expr(arg)
+			}
+		}
+	}
+	for _, n := range query.Nodes {
+		if n.TableDef != nil {
+			for _, c := range n.TableDef.Cols {
+				fold(&c.Typ)
+			}
+		}
+		for _, list := range [][]*planpb.Expr{n.ProjectList, n.FilterList, n.GroupBy, n.AggList, n.OnList} {
+			for _, x := range list {
+				expr(x)
+			}
+		}
+		for _, o := range n.OrderBy {
+			expr(o.Expr)
+		}
 	}
 }
 

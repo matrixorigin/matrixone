@@ -175,7 +175,7 @@ func (mergeGroup *MergeGroup) Call(proc *process.Process) (vm.CallResult, error)
 					return vm.CancelResult, moerr.NewInternalErrorNoCtxf(
 						"partial result for aggregate %d of %d", run, len(mergeGroup.ctr.aggList))
 				}
-				if err := mergeGroup.ctr.aggList[run].SetExtraInformation(partial, 0); err != nil {
+				if err := mergeGroup.ctr.aggList[run].SeedStatistics(partial); err != nil {
 					return vm.CancelResult, err
 				}
 			}
@@ -323,7 +323,6 @@ func (mergeGroup *MergeGroup) buildOneBatch(proc *process.Process, bat *batch.Ba
 				return false, err
 			}
 		}
-		mergeGroup.ctr.refreshGroupConcatSourceRowTrust()
 	} else {
 		rowCount := bat.RowCount()
 		hashKeyVecs := mergeGroup.ctr.hashKeyVectors(bat.Vecs)
@@ -416,7 +415,6 @@ func (mergeGroup *MergeGroup) buildOneBatch(proc *process.Process, bat *batch.Ba
 								return false, err
 							}
 						}
-						mergeGroup.ctr.refreshGroupConcatSourceRowTrust()
 						break
 					}
 				}

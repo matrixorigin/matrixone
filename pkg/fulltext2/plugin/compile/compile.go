@@ -407,17 +407,23 @@ func (Hooks) HandleReindex(ctx compileplugin.CompileContext, indexDefs map[strin
 	if !ok {
 		return moerr.NewInternalErrorNoCtx("fulltext2 metadata index definition not found")
 	}
+	ignoredDef := indexDefs[catalog.IndexIgnored_TblType]
 	if merge {
-		return handleMergeCompact(ctx, storeDef, metaDef)
+		return handleMergeCompact(ctx, storeDef, metaDef, ignoredDef)
 	}
-	return buildAndRegisterCDC(ctx, storeDef, metaDef, indexDefs[catalog.IndexIgnored_TblType], ctx.OriginalTableDef(), ctx.QryDatabase(), true /* clear tail */)
+	return buildAndRegisterCDC(ctx, storeDef, metaDef, ignoredDef, ctx.OriginalTableDef(), ctx.QryDatabase(), true /* clear tail */)
 }
 
 // handleMergeCompact folds the tag=1 CdcTail into the tag=0 base and drops dead
 // docs, via the fulltext2_compact TVF (execution-side, one txn) — no re-tokenize.
 // Capacity comes from the PERSISTED algo_params (pinned at CREATE) so a manual
 // MERGE never depends on the triggering session. Mirrors bm25's handleMergeCompact.
-func handleMergeCompact(ctx compileplugin.CompileContext, storeDef, metaDef *plan.IndexDef) error {
+func handleMergeCompact(ctx compileplugin.CompileContext, storeDef, metaDef, ignoredDef *plan.IndexDef) error {
+	if ignoredDef != nil {
+		if err := compileplugin.CheckIgnoredRowLimit(ctx, ignoredDef, ctx.QryDatabase()); err != nil {
+			return err
+		}
+	}
 	capacity, err := resolveFulltext2Capacity(storeDef.IndexAlgoParams)
 	if err != nil {
 		return err

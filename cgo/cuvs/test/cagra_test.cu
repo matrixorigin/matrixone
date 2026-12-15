@@ -959,16 +959,13 @@ TEST(GpuCagraTest, FilteredSearchAppliesMembership) {
     auto r3 = index.search_wait(job);
     ASSERT_EQ(r3.neighbors[0], ids[2]);
 
-    // a CRoaring membership: rows 9 and 40 in distance order (row 5 is deleted)
-    std::vector<int64_t> keys = {ids[5], ids[9], ids[40]};
-    void* roaring = mo_croaring_create();
-    ASSERT_TRUE(mo_croaring_add_fixed(roaring, keys.data(), keys.size() * 8, 8, keys.size(), nullptr, 0));
-    const mo_membership_t croaring{roaring, MO_MEMBERSHIP_CROARING};
-    auto r4 = index.search_with_filter(query.data(), 1, dimension, 3, sp, "", croaring);
+    // a sorted64 membership: rows 9 and 40 in distance order (row 5 is deleted)
+    auto wide = cagra_sorted64({ids[5], ids[9], ids[40]});
+    const mo_membership_t sorted64{wide.data(), MO_MEMBERSHIP_SORTED64};
+    auto r4 = index.search_with_filter(query.data(), 1, dimension, 3, sp, "", sorted64);
     expect_only_allowed_cagra(r4.neighbors, r4.distances, 3, {ids[9], ids[40]});
     ASSERT_EQ(r4.neighbors[0], ids[9]);
     ASSERT_EQ(r4.neighbors[1], ids[40]);
-    mo_croaring_free(roaring);
 
     // ids that do not cover every row reject the mask
     index.host_ids.resize(count - 1);

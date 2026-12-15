@@ -418,20 +418,23 @@ func (d *DiskCache) startFillLocked(p *cacheFill) {
 		return
 	}
 	p.closing, _ = f.openLocked()
-	p.running, p.counted = true, true
+	p.running = true
 	p.policy = rangeFillPolicy
-	f.reads.Add(1)
 	p.setContext(withRequestOrder(withPromotion(context.Background(), p.promoted), requestOrder{share: p.req.share(), due: p.req.Due}))
 	if !p.whole {
+		p.counted = true
+		f.reads.Add(1)
 		go p.run(nil)
 		return
 	}
+	// A whole download can end its fill before runWhole records the outcome.
+	// Close must wait for the worker without delaying readers of the fill.
 	run := f.runWhole
-	go func() {
+	f.reads.Go(func() {
 		defer context.AfterFunc(p.closing, p.cancel)()
 		run(p.ctx, p)
 		p.finish(nil)
-	}()
+	})
 }
 
 // rangesCover reports whether cached ranges of the disk cache hold the bytes of p.

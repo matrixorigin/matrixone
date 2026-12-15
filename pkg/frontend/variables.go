@@ -35,6 +35,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/fulltext2"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/util/gpumode"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
@@ -1011,7 +1012,7 @@ func (SystemVariableLocaleType) ConvertFromString(value string) (interface{}, er
 
 func normalizeTimeLocale(value string) (string, error) {
 	value = strings.TrimSpace(value)
-	for _, locale := range []string{"en_US", "fr_FR", "de_DE", "ja_JP"} {
+	for _, locale := range function.TemporalLocaleNames() {
 		if strings.EqualFold(value, locale) {
 			return locale, nil
 		}
@@ -1440,14 +1441,6 @@ var gSysVarsDefs = map[string]SystemVariable{
 		Default:           "utf8mb4",
 	},
 
-	"cl_host": {
-		Name:              "cl_host",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableStringType("cl_host"),
-		Default:           "CGO",
-	},
 	"cl_runtime": {
 		Name:              "cl_runtime",
 		Scope:             ScopeBoth,
@@ -4094,13 +4087,13 @@ var gSysVarsDefs = map[string]SystemVariable{
 		Type:              InitSystemVariableBoolType("enable_vector_auto_mode_by_default"),
 		Default:           int8(1),
 	},
-	"vector_auto_exact_rows": {
-		Name:              "vector_auto_exact_rows",
+	"vector_membership_ratio": {
+		Name:              "vector_membership_ratio",
 		Scope:             ScopeBoth,
 		Dynamic:           true,
 		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("vector_auto_exact_rows", 0, math.MaxInt64, false),
-		Default:           int64(10000),
+		Type:              InitSystemVariableDoubleType("vector_membership_ratio", 0, 1),
+		Default:           float64(0.01),
 	},
 	"vector_auto_exact_blocks": {
 		Name:              "vector_auto_exact_blocks",
@@ -4274,14 +4267,6 @@ var gSysVarsDefs = map[string]SystemVariable{
 		SetVarHintApplies: false,
 		Type:              InitSystemVariableIntType("hnsw_threads_search", 0, 1024, false),
 		Default:           int64(0),
-	},
-	"hnsw_prefilter_exact_threshold": {
-		Name:              "hnsw_prefilter_exact_threshold",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableIntType("hnsw_prefilter_exact_threshold", 0, 1000000000, false),
-		Default:           int64(5000),
 	},
 	"fulltext2_threads_search": {
 		Name:              "fulltext2_threads_search",

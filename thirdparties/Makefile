@@ -37,10 +37,8 @@ FP16_TAR=fp16.tar.gz
 XXHASH_DIR=xxHash-0.8.3
 XXHASH_TAR=$(XXHASH_DIR).tar.gz
 XXHASH_TMP=_xxhash_build
-CROARING_DIR=CRoaring-4.7.0
-CROARING_TAR=$(CROARING_DIR).tar.gz
-CROARING_TMP=_croaring_build
-CROARING_CFLAGS=-O3 -fPIC -std=c11
+PBITMAP_DIR=_pbitmap_build
+PBITMAP_TAR=pbitmap-1.0.3.tar.gz
 JEMALLOC_DIR=_jemalloc_build
 JEMALLOC_TAR=jemalloc-5.3.1.tar.bz2
 JEMALLOC_SHA256=3826bc80232f22ed5c4662f3034f799ca316e819103bdc7bb99018a421706f92
@@ -94,7 +92,7 @@ else ifeq ($(UNAME_S)_$(UNAME_M),linux_arm64)
   ONNX_SHA256=115ecb838e703d390262b8b4d07d5248e6693c67658d4c98c48f94905ab27af4
 endif
 
-all: init usearch xxhash croaring jemalloc onnxruntime
+all: init usearch xxhash jemalloc pbitmap onnxruntime
 
 init:
 	mkdir -p install
@@ -130,9 +128,7 @@ USEARCH_CMAKE_FLAG := -DUSEARCH_BUILD_BENCH_CPP=OFF -DUSEARCH_BUILD_TEST_C=OFF -
 AVX512FP16 :=
 
 ifeq ($(UNAME_S),linux)
-  ifeq ($(MUSL),)
 	USEARCH_CMAKE_FLAG += -DUSEARCH_USE_OPENMP=1
-  endif
 endif
 
 install/include/usearch.h: install/include/fp16.h install/include/stringzilla/stringzilla.h | init
@@ -168,7 +164,20 @@ endif
 	rm -rf $(STRINGZILLA_DIR)
 	rm -rf $(USEARCH_DIR)
 
-croaring: install/lib/libroaring.a
+# pbitmap (github.com/cpegeric/pbitmap, release v1.0.3) is the paged bitmap of
+# the exact integer membership, built by its own Makefile: -fPIC (the XCall SDK and
+# libmocuvs link it into shared libraries), -march=haswell on x86_64 and
+# -march=armv8-a on arm64.
+pbitmap: install/lib/libpbitmap.a
+
+install/lib/libpbitmap.a: $(PBITMAP_TAR) | init
+	rm -rf $(PBITMAP_DIR)
+	mkdir -p $(PBITMAP_DIR)
+	tar xzf $(PBITMAP_TAR) -C $(PBITMAP_DIR) --strip-components=1
+	$(MAKE) -C $(PBITMAP_DIR) lib CC="$(CC)"
+	cp $(PBITMAP_DIR)/build/libpbitmap.a install/lib/libpbitmap.a
+	cp $(PBITMAP_DIR)/include/pbitmap.h install/include/pbitmap.h
+	rm -rf $(PBITMAP_DIR)
 
 jemalloc: install/lib/libjemalloc.a
 
@@ -189,18 +198,6 @@ install/lib/libjemalloc.a: | init
 	cp $(JEMALLOC_DIR)/lib/libjemalloc.a install/lib/libjemalloc.a
 	cp $(JEMALLOC_DIR)/include/jemalloc/jemalloc.h install/include/jemalloc.h
 	rm -rf $(JEMALLOC_DIR)
-
-# Build CRoaring as a static lib from its single-file amalgamation, and install
-# the amalgamated header. Used by the cgo doc_id filter (roaring64 bitset).
-install/lib/libroaring.a: | init
-	rm -rf $(CROARING_TMP)
-	mkdir -p $(CROARING_TMP)
-	tar zxf $(CROARING_TAR) -C $(CROARING_TMP) --strip-components=1
-	(cd $(CROARING_TMP) && bash amalgamation.sh)
-	$(CC) $(CROARING_CFLAGS) -I$(CROARING_TMP) -c $(CROARING_TMP)/roaring.c -o $(CROARING_TMP)/roaring.o
-	ar rcs install/lib/libroaring.a $(CROARING_TMP)/roaring.o
-	cp $(CROARING_TMP)/roaring.h install/include/roaring.h
-	rm -rf $(CROARING_TMP)
 
 # Download the prebuilt onnxruntime $(ONNX_VERSION) shared library (CPU) for the
 # current platform, saved under the name our loader resolves:
@@ -225,6 +222,6 @@ test-download:
 	$(PWD)/download_test
 
 clean:
-	rm -rf install $(USEARCH_DIR) $(STRINGZILLA_DIR) $(FP16_DIR) $(CROARING_TMP) $(JEMALLOC_DIR)
+	rm -rf install $(USEARCH_DIR) $(STRINGZILLA_DIR) $(FP16_DIR) $(JEMALLOC_DIR) $(PBITMAP_DIR)
 
-.PHONY: usearch stringzilla fp16 init croaring jemalloc onnxruntime test-download
+.PHONY: usearch stringzilla fp16 init jemalloc pbitmap onnxruntime test-download

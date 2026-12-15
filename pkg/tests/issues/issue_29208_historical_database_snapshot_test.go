@@ -49,7 +49,9 @@ func TestIssue29208HistoricalSnapshotKeepsLineage(t *testing.T) {
 				var worker *sql.DB
 				if tc.explicit || tc.scope == "account" {
 					account := "issue29208_historical_" + tc.name
-					root = issue29208Tenant(t, ctx, sys, cn0, cn0, account)
+					issue29208CreateAccount(t, ctx, sys, account)
+					issue29208Visible(t, cn0, cn0)
+					root = issue29208OpenTenant(t, account, cn0)
 					worker = issue29208OpenTenant(t, account, cn1)
 				} else {
 					worker = openIssue277xxDB(t, cn1.GetServiceConfig().CN.Frontend.Port)

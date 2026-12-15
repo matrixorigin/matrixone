@@ -231,22 +231,14 @@ func (h *spillRootHolder) close() {
 }
 
 func (l *LocalFS) spillRootFor(ctx context.Context, directory string, view MutableFileService) (*SpillRoot, error) {
-	root, err := l.spillRoot.get(ctx, l.rootPath, directory, view)
-	if errors.Is(err, ErrSpillRootClosed) {
-		// Startup cleanup may have populated the directory-FD cache after
-		// service Close raced its blocked I/O. Its final owner closes that
-		// cache too; do not leave late directory descriptors behind.
-		closeDirFiles(&l.RWMutex, l.dirFiles)
-	}
-	return root, err
+	// The directory-FD cache (dirFiles) was removed upstream together with
+	// the staging-link publish path, so a Close racing startup cleanup can
+	// no longer leave late directory descriptors behind.
+	return l.spillRoot.get(ctx, l.rootPath, directory, view)
 }
 
 func (l *LocalETLFS) spillRootFor(ctx context.Context, directory string, view MutableFileService) (*SpillRoot, error) {
-	root, err := l.spillRoot.get(ctx, l.rootPath, directory, view)
-	if errors.Is(err, ErrSpillRootClosed) {
-		closeDirFiles(&l.RWMutex, l.dirFiles)
-	}
-	return root, err
+	return l.spillRoot.get(ctx, l.rootPath, directory, view)
 }
 
 func newSpillRoot(ctx context.Context, base, directory string, local MutableFileService) (*SpillRoot, error) {

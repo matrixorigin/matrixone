@@ -372,6 +372,8 @@ type BaseOptimizer struct {
 	ctx              CompilerContext
 }
 
+const currentCTEScopeProtocol int64 = 1
+
 type ViewData struct {
 	Stmt                string
 	Definition          string `json:"definition,omitempty"`
@@ -383,10 +385,20 @@ type ViewData struct {
 	Dependencies        []ViewDependency `json:"dependencies,omitempty"`
 	// Views without this marker retain the released POW error behavior.
 	PowerNullOnNonFinite bool `json:"power_null_on_non_finite,omitempty"`
+	RadixMagnitude       bool `json:"radix_magnitude,omitempty"`
 	// RequiredProtocolVersion records the minimum protocol needed to bind the
 	// persisted view expression on a local CN. It is a defense-in-depth marker;
 	// cluster admission remains the authoritative old-CN re-entry fence.
 	RequiredProtocolVersion *int64 `json:"required_protocol_version,omitempty"`
+	// CTEScopeProtocol records the CTE lexical-resolution generation this
+	// definition was authored under. It follows the same persisted-marker
+	// contract as RequiredProtocolVersion: definitions persisted before the
+	// corrected displaced-declaration visibility carry no field (the released
+	// writers omitted it) and rebind under the released legacy masking, while
+	// every fresh CREATE/ALTER/CREATE-OR-REPLACE writer stamps the current
+	// generation below so authored and upgraded deployments keep their
+	// results without any definition rewrite.
+	CTEScopeProtocol *int64 `json:"cte_scope_protocol,omitempty"`
 }
 
 // updateTargetScope borrows the existing target-side binding while UPDATE FROM
@@ -397,8 +409,45 @@ type updateTargetScope struct {
 }
 
 type QueryBuilder struct {
+	// graphBudget bounds GRAPH_TABLE planning work for the whole statement.
+	// It is allocated by the first GRAPH_TABLE the statement binds.
+	graphBudget *graphPlanBudget
+	// graphScans holds the table references a GRAPH_TABLE generated for its
+	// base tables. A graph is declared over persistent tables, so such a
+	// reference never binds to a session temporary table of the same name.
+	graphScans map[*tree.TableName]struct{}
+	// graphNames holds the binding names of the GRAPH_TABLE factors written
+	// without an alias, assigned per FROM clause.
+	graphNames        map[*tree.AliasedTableExpr]string
 	dmlRewriteTargets map[*tree.TableName]*dmlTargetRewrite
 	dmlRewriteFilters map[int32]struct{}
+	// syntheticPageSelects marks the exact *tree.Select nodes the ordinary
+	// pagination wrap generated as internal page stages: pointer identity of
+	// the generated page owner, not any alias spelling or shared flag.
+	syntheticPageClauses map[*tree.SelectClause]bool
+	// syntheticPageVisibleArity records the authored visible arity per
+	// registered ordered page; lazily initialized by the wrap.
+	syntheticPageVisibleArity map[*tree.SelectClause]int
+	// clauseCorrespondence maps the cloned SelectClause pointers produced by the
+	// pagination wrap copy back to the authored counterparts. The view star
+	// expansion capture keys its freeze by the clause being bound: for a
+	// paginated view that clause is a clone, while the catalog formatter
+	// walks the authored statement, so the capture records the authored key.
+	clauseCorrespondence map[*tree.SelectClause]*tree.SelectClause
+	// routedRootSelect records the first select this builder binds for the
+	// plan - the authored statement the executor actually routed. The
+	// pagination helpers treat the routed root as the one authored position
+	// an assignment or export clause may ride through the composition,
+	// while every nested body (CTE bodies, view sources, set members)
+	// stays subject to the plain duplicate-owner validation.
+	routedRootSelect *tree.Select
+
+	// syntheticStarOrdinals carries, for the wrap's generated star refs
+	// only, the sole derived binding's visible column by relation tag and
+	// ordinal, so duplicate authored headings bind positionally while a
+	// user-written reference to the same name keeps its typed ambiguity.
+	syntheticStarOrdinals map[*tree.UnresolvedName]syntheticStarOrdinal
+
 	// mixedDomainCoalesce is set when the statement binds a binary-typed
 	// COALESCE that can return a text value; see coalesce_text_domain.go.
 	mixedDomainCoalesce bool
@@ -425,6 +474,7 @@ type QueryBuilder struct {
 	pendingExistentials     map[uint64]*pendingExistential
 	hadPendingExistentials  bool
 	existentialGateProjects map[int32]struct{}
+	discardedExistenceAggs  map[[2]int32]bool
 	// DML projects that must export physical columns for downstream consumers,
 	// including lock keys across CHECK/FK barriers and conflict-action slots.
 	materializedDMLProjects map[int32]struct{}
@@ -470,8 +520,13 @@ type QueryBuilder struct {
 	validationPrivilegeCarrierKeys map[string]struct{}
 	nameByColRef                   map[[2]int32]string
 	protectedScans                 map[int32]int
-	updateTargetScans              map[int32]struct{}
-	projectSpecialGuards           map[int32]*specialIndexGuard
+	// vectorRowFetchScans holds the base-table scans that fetch the rows of vector index
+	// candidates; a secondary index on such a scan may only replace it (index-only).
+	vectorRowFetchScans map[int32]struct{}
+	// indexOnlyAccess restricts the regular-index rewrite in progress to index-only scans.
+	indexOnlyAccess      bool
+	updateTargetScans    map[int32]struct{}
+	projectSpecialGuards map[int32]*specialIndexGuard
 	// projectAnchoredSorts holds Top-K SORT node ids that a PROJECT directly above them
 	// will anchor the vector rewrite on. applyIndices walks children first, so without
 	// this the SORT-anchored entry point would claim the classic
@@ -543,9 +598,14 @@ type QueryBuilder struct {
 	// synthetic bindings must not make arbitrary carried estimates authoritative.
 	syntheticNDVCols map[[2]int32]struct{}
 
-	nextBindTag                 int32
-	nextMsgTag                  int32
-	nextSQLUdfCallID            uint64
+	nextBindTag      int32
+	nextMsgTag       int32
+	nextSQLUdfCallID uint64
+	// tableUdfPath lists the table functions being inlined, innermost last,
+	// to refuse a function that reaches itself.
+	tableUdfPath []string
+	// tableUdfNodes are the output nodes of inlined SQL table functions.
+	tableUdfNodes               map[int32]struct{}
 	udfResolutionCount          uint64
 	udfExpansionDepth           uint32
 	zeroScalarRewriteGeneration uint64
@@ -590,9 +650,15 @@ type QueryBuilder struct {
 	isRestoreByTs         bool
 	skipStats             bool
 	isInsertIgnore        bool // INSERT IGNORE: over-length CHAR/VARCHAR writes are truncated instead of rejected
-	isODKU                bool // INSERT ... ON DUPLICATE KEY UPDATE: retain action provenance
-	deleteSteps           map[deleteSourceKey]int32
-	deleteFKActions       *deleteForeignKeyActions
+	isUpdateIgnore        bool // UPDATE IGNORE: assignment conversions keep the statement's ignore policy
+	// isBindingDMLWrite records that the statement this QueryBuilder owns is
+	// an INSERT/REPLACE/UPDATE write. It is the statement-kind provenance for
+	// shared expression binding, independent of any process profile, so a
+	// PREPARE building the same write plan routes conversions identically.
+	isBindingDMLWrite bool
+	isODKU            bool // INSERT ... ON DUPLICATE KEY UPDATE: retain action provenance
+	deleteSteps       map[deleteSourceKey]int32
+	deleteFKActions   *deleteForeignKeyActions
 
 	// Ordinary LOAD validates real primary keys while retaining the bulk-write plan.
 	checkLoadPrimaryKey bool
@@ -807,7 +873,34 @@ type OptimizerHints struct {
 	rollupSort int
 }
 
+// cteOwnerNode keeps one immutable snapshot of the CTE whose body region a
+// lookup runs inside. Nodes are appended at region entry and never rewritten
+// in place, so nested CTE body regions compose their restrictions instead of
+// overwriting each other.
+type cteOwnerNode struct {
+	cte  *CTERef
+	next *cteOwnerNode
+}
+
+// pendingCTE reports whether cte is the later same-WITH declaration of any
+// region owner on the chain: a name is withheld only when it belongs to that
+// owner's pending declarations and the candidate entry
+// carries the same WITH identity, so legal earlier siblings stay visible.
+func (n *cteOwnerNode) pendingCTE(name string, cte *CTERef) bool {
+	for node := n; node != nil; node = node.next {
+		if node.cte == nil || cte == nil || cte.withClause == nil {
+			continue
+		}
+		if node.cte.blockByName[name] == cte && cte.position > node.cte.position {
+			return true
+		}
+	}
+	return false
+}
+
 type CTERef struct {
+	shadowedOuter *CTERef
+	withClause    *tree.With
 	// The declaration flag survives classification of a nonrecursive member.
 	declaredRecursive bool
 	isRecursive       bool
@@ -959,7 +1052,29 @@ type orderResolutionMetadata struct {
 }
 
 type BindContext struct {
-	builder *QueryBuilder
+	// syntheticPageStar identifies the generated page while binding its
+	// derived input and expanding its projection by ordinal.
+	syntheticPageStar bool
+	// ordinaryVisibleArity is the AUTHORED visible projection count of a
+	// registered synthetic ordered page - the bare positional ORDER items
+	// validate against it, never against the hidden carried columns the
+	// composition appends under the star.
+	ordinaryVisibleArity int
+	// Deferred original-subject lookups used when a nested binder reaches
+	// a synthetic page after its own local lookup, or when that page binds
+	// a fully qualified direct ORDER expression.
+	paginationCarryLookup map[paginationCarryName]paginationCarryBinding
+	// DISTINCT carries refer to existing output positions, never added
+	// projections. Only the synthetic page that asks for them consumes these.
+	paginationProjectedCarry map[paginationCarryName]paginationCarryBinding
+	bindingPageOrder         bool
+
+	// SCRATCH glm80 (review #6031303617): MERGE clause-payload slot
+	// registration OWNED BY THIS BIND CONTEXT (the merge select itself), and
+	// a per-expression active flag set only around one expression's flatten.
+	icebergMergeClauseSlots  map[int]bool
+	icebergMergeClauseActive bool
+	builder                  *QueryBuilder
 	// Internal UPDATE/DELETE target projections need the persisted value for
 	// old secondary-index keys. The user predicate in the same SELECT still
 	// observes the session's virtual-column value.
@@ -1033,7 +1148,21 @@ type BindContext struct {
 	//cteByName saves all cte definitions in the current stmt
 	cteByName map[string]*CTERef
 	//cteState records state of binding cte
-	cteState                     CteBindState
+	cteState      CteBindState
+	cteOwnerChain *cteOwnerNode
+	// legacyCTEScope is set only on the isolated binding context of a
+	// persisted view definition authored before the corrected displaced-
+	// declaration visibility (a missing CTEScopeProtocol marker). Children
+	// inherit it, and it restores the released masking behavior for that
+	// binding alone: masked names fall through to the enclosing catalog and
+	// displaced links are never consulted.
+	legacyCTEScope bool
+	// releasedTimeWindowPlacement marks a legacy-generation persisted relation whose
+	// ordinary expansion keeps the released TimeWindow ownership: the incoming root
+	// clause stays authoritative and peeled-wrapper TimeWindow clauses are neither
+	// adopted nor duplicate-checked. It mirrors the same per-definition marker as
+	// legacyCTEScope and inherits only through NewBindContext.
+	releasedTimeWindowPlacement  bool
 	sliding                      bool
 	explicitSliding              bool
 	isDistinct                   bool
@@ -1057,6 +1186,9 @@ type BindContext struct {
 	hasSingleRow              bool
 	isGroupingSet             bool
 	groupingFuncAllowed       bool
+	// A quantified comparison reduced to a scalar still must not aggregate
+	// unmatched keys if doing so could introduce a data error.
+	scalarizedQuantifier bool
 	// sortRollup is set only for the single-query-block ROLLUP fast path. The
 	// normal grouping-set rewrite remains available for all other forms.
 	sortRollup bool
@@ -1156,6 +1288,10 @@ type BindContext struct {
 	projectColByAst map[string]int32
 
 	projectByAst []SelectField
+	// graphOutputColumns keeps the natural name of a rewritten projection
+	// by position after star expansion. An empty entry denotes an expression
+	// that was anonymous before it was rewritten to a slot.
+	graphOutputColumns map[int32]string
 	// sampledProjectFields means the visible fields came from a grouping
 	// branch whose SAMPLE executor can rearrange the physical slots.
 	sampledProjectFields bool
@@ -1471,6 +1607,15 @@ const (
 	NotFound      int32 = math.MaxInt32
 	AmbiguousName int32 = math.MinInt32
 )
+
+// syntheticStarOrdinal binds one generated page star reference to its
+// sole derived binding's visible column by ordinal: the authored display
+// name still travels on the heading, the type and tag stay owned by the
+// binding itself.
+type syntheticStarOrdinal struct {
+	binding *Binding
+	colPos  int32
+}
 
 type Binding struct {
 	tag    int32

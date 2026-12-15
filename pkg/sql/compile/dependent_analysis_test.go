@@ -26,6 +26,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
+	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/dependent"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/table_scan"
@@ -186,16 +187,19 @@ func TestDependentAnalysisClassifiesNativeScanWait(t *testing.T) {
 }
 
 // delayedKeyReader serves keys 1, 2 and 3 in every int32 column; each read
-// waits delay, as a slow storage read would.
+// waits delay and reports it, as a slow storage read does.
 type delayedKeyReader struct {
 	pipelineAccountReader
 	delay time.Duration
 	reads int
 }
 
-func (r *delayedKeyReader) Read(_ context.Context, _ []string, _ *plan.Expr, mp *mpool.MPool, out *batch.Batch) (bool, error) {
+func (r *delayedKeyReader) Read(ctx context.Context, _ []string, _ *plan.Expr, mp *mpool.MPool, out *batch.Batch) (bool, error) {
 	r.reads++
+	wait := fileservice.ReadWaitTrackerFromContext(ctx)
+	start := wait.Start()
 	time.Sleep(r.delay)
+	wait.Stop(start)
 	if r.done {
 		return true, nil
 	}

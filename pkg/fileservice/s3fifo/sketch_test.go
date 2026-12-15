@@ -87,7 +87,8 @@ func finishAging(s *sketch) {
 // Halving is spread over the lookups that follow the sample: each halves one block, so a
 // lookup's work does not grow with the table, and the sweep ends after a lookup per block.
 func TestSketchAgesIncrementally(t *testing.T) {
-	s := newSketch(64 << 30)
+	// The minimum table still has 128 blocks; large-table sizing is covered by TestSketchSize.
+	s := newSketch(0)
 	words := int64(len(s.table))
 	for i := range s.table {
 		s.table[i].Store(0x2222222222222222)

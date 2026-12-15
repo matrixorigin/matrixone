@@ -114,11 +114,38 @@ func (node *FunctionArgDecl) Free() {
 	reuse.Free[FunctionArgDecl](node, nil)
 }
 
+// ReturnType is a function's declared result: one type, or for RETURNS TABLE
+// the named output columns, in order. Columns is empty for a scalar function.
 type ReturnType struct {
+	Type    ResolvableTypeReference
+	Columns []*ReturnColumn
+}
+
+// ReturnColumn is one output column of RETURNS TABLE.
+type ReturnColumn struct {
+	Name Identifier
 	Type ResolvableTypeReference
 }
 
+// IsTable reports whether the function is declared RETURNS TABLE.
+func (node *ReturnType) IsTable() bool {
+	return node != nil && len(node.Columns) != 0
+}
+
 func (node *ReturnType) Format(ctx *FmtCtx) {
+	if node.IsTable() {
+		ctx.WriteString("table (")
+		for i, col := range node.Columns {
+			if i != 0 {
+				ctx.WriteString(", ")
+			}
+			col.Name.Format(ctx)
+			ctx.WriteByte(' ')
+			col.Type.(*T).InternalType.Format(ctx)
+		}
+		ctx.WriteByte(')')
+		return
+	}
 	node.Type.(*T).InternalType.Format(ctx)
 }
 
@@ -165,8 +192,10 @@ func (node *FunctionName) Free() {
 type FunctionLanguage string
 
 const (
-	SQL    FunctionLanguage = "sql"
-	PYTHON FunctionLanguage = "python"
+	SQL      FunctionLanguage = "sql"
+	PYTHON   FunctionLanguage = "python"
+	STARLARK FunctionLanguage = "starlark"
+	JQ       FunctionLanguage = "jq"
 )
 
 type CreateFunction struct {
@@ -206,10 +235,42 @@ func NewCreateFunction(replace bool, name *FunctionName, args FunctionArgs, retu
 
 func (node *CreateFunction) Valid() error {
 	node.Language = strings.ToLower(node.Language)
+	if node.ReturnType.IsTable() {
+		if node.Language != string(SQL) {
+			return moerr.NewNotSupportedNoCtxf("RETURNS TABLE with LANGUAGE %s", node.Language)
+		}
+		seen := make(map[string]struct{}, len(node.ReturnType.Columns))
+		for _, col := range node.ReturnType.Columns {
+			name := strings.ToLower(string(col.Name))
+			if _, dup := seen[name]; dup {
+				return moerr.NewInvalidInputNoCtxf("duplicate column name '%s' in RETURNS TABLE", col.Name)
+			}
+			seen[name] = struct{}{}
+		}
+	}
 	switch node.Language {
 	case string(SQL):
 		if node.Import {
 			return moerr.NewInvalidInputNoCtx("import")
+		}
+		if node.Mode != "" || node.NullPolicy != "" {
+			return moerr.NewInvalidInputNoCtx("Python function options require LANGUAGE PYTHON")
+		}
+		return nil
+	case string(STARLARK):
+		if node.Import {
+			return moerr.NewInvalidInputNoCtx("Starlark functions take an inline body; IMPORT is not supported")
+		}
+		if node.Mode != "" || node.NullPolicy != "" {
+			return moerr.NewInvalidInputNoCtx("Python function options require LANGUAGE PYTHON")
+		}
+		return nil
+	case string(JQ):
+		if node.Import {
+			return moerr.NewInvalidInputNoCtx("jq functions take an inline body; IMPORT is not supported")
+		}
+		if node.Handler != "" {
+			return moerr.NewInvalidInputNoCtx("jq functions take no HANDLER")
 		}
 		if node.Mode != "" || node.NullPolicy != "" {
 			return moerr.NewInvalidInputNoCtx("Python function options require LANGUAGE PYTHON")
@@ -377,4 +438,9 @@ func NewReturnType(t ResolvableTypeReference) *ReturnType {
 	return &ReturnType{
 		Type: t,
 	}
+}
+
+// NewTableReturnType is the result of RETURNS TABLE (col type, ...).
+func NewTableReturnType(cols []*ReturnColumn) *ReturnType {
+	return &ReturnType{Columns: cols}
 }

@@ -87,6 +87,56 @@ func TestPreparedTableChangesRecordsSourceSchemaDependency(t *testing.T) {
 	require.Equal(t, builder.qry.CatalogDependencies[0], schemas[0])
 }
 
+func TestPageTableChangesDynamicHeadingContract(t *testing.T) {
+	mock := NewMockCompilerContext(false, newPlanTestProcess(t))
+	mock.objects["source"] = &pbplan.ObjectRef{Db: 10, Obj: 20, SchemaName: "db", ObjName: "source"}
+	mock.tables["source"] = &pbplan.TableDef{
+		Name: "source", DbName: "db", DbId: 10, TblId: 20, Version: 7,
+		TableType: catalog.SystemOrdinaryRel,
+		Cols: []*pbplan.ColDef{
+			{Name: "id", Typ: pbplan.Type{Id: int32(types.T_int64), NotNullable: true}, Primary: true},
+			{Name: "value", Typ: pbplan.Type{Id: int32(types.T_int64), NotNullable: true}},
+			{Name: "internal_col", Hidden: true, Typ: pbplan.Type{Id: int32(types.T_int64)}},
+		},
+		Pkey: &pbplan.PrimaryKeyDef{Names: []string{"id"}, PkeyColName: "id"},
+	}
+	b := NewQueryBuilder(pbplan.Query_SELECT, mock, true, true)
+	lit := func(s string) tree.Expr { return tree.NewNumVal(s, s, false, tree.P_char) }
+	tf := &tree.TableFunction{Func: &tree.FuncExpr{
+		Func:  tree.FuncName2ResolvableFunctionReference(tree.NewUnresolvedName(tree.NewCStr("table_changes", 0))),
+		Type:  tree.FUNC_TYPE_TABLE,
+		Exprs: tree.Exprs{lit("db"), lit("source"), lit(""), lit("1-0")},
+	}}
+	want := []string{catalog.TableChangesAttrChangeType, catalog.TableChangesAttrCommitTS, catalog.TableChangesAttrTableID, catalog.TableChangesAttrSchemaVersion, "id", "value"}
+	require.Equal(t, want, b.tableFunctionOutputNames(tf))
+	require.Equal(t, append([]string{"kind"}, want[1:]...), b.pageTableFunctionAliasNames(tf, tree.IdentifierList{"kind"}))
+	require.Empty(t, b.qry.Nodes)
+	require.Empty(t, b.qry.CatalogDependencies)
+	require.True(t, mock.tables["source"].Cols[0].Typ.NotNullable)
+	node, err := b.buildTableChanges(tf, NewBindContext(b, nil), []*pbplan.Expr{
+		makePlan2StringConstExprWithType("db"), makePlan2StringConstExprWithType("source"), nil, nil,
+	}, nil)
+	require.NoError(t, err)
+	names := make([]string, 0, len(b.qry.Nodes[node].TableDef.Cols))
+	for _, col := range b.qry.Nodes[node].TableDef.Cols {
+		names = append(names, col.Name)
+	}
+	require.Equal(t, want, names)
+	require.Len(t, b.qry.CatalogDependencies, 1)
+	require.False(t, b.qry.Nodes[node].TableDef.Cols[4].Typ.NotNullable)
+	// Neither an invalid/missing table nor an unproved source argument
+	// supplies negative ownership evidence or publishes dependencies.
+	tf.Func.Exprs[1] = lit("absent")
+	require.Empty(t, b.tableFunctionOutputNames(tf))
+	tf.Func.Exprs[1] = tree.NewNumVal(int64(1), "1", false, tree.P_int64)
+	require.Empty(t, b.tableFunctionOutputNames(tf))
+	tf.Func.Exprs[1] = lit("source")
+	mock.tables["source"].Pkey = nil
+	require.Empty(t, b.tableFunctionOutputNames(tf))
+	require.Len(t, b.qry.CatalogDependencies, 1)
+	require.Len(t, b.qry.Nodes, 1)
+}
+
 func TestBuildChangeWatermark(t *testing.T) {
 	builder := NewQueryBuilder(pbplan.Query_SELECT, NewMockCompilerContext(false, newPlanTestProcess(t)), false, true)
 	ctx := NewBindContext(builder, nil)

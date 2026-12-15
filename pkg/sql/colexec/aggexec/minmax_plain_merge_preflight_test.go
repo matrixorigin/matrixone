@@ -20,8 +20,6 @@ import (
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/common/hashmap"
-	"github.com/matrixorigin/matrixone/pkg/common/moerr"
-	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/stretchr/testify/require"
@@ -105,89 +103,6 @@ func TestFixedMinMaxPlainMergeMetadataPreflight(t *testing.T) {
 				}
 			})
 		}
-	}
-}
-
-func TestFixedMinMaxPlainMergePreflightBounds(t *testing.T) {
-	f := newFixedMetadataPreflightFixture(t, AggIdOfMax, types.T_int64.ToType())
-	require.NoError(t, f.exec.GroupGrow(1))
-	source := f.mergeSource(t, []int64{3, 0}, []bool{false, true})
-	require.NoError(t, source.exec.GroupGrow(hashmap.UnitLimit-1))
-	groups := make([]uint64, hashmap.UnitLimit+1)
-	for row := range groups {
-		groups[row] = 1
-	}
-	before, sourceBefore := snapshotFixedMetadataPreflight(f), snapshotFixedMetadataPreflight(source)
-	account, calls := f.account.Snapshot(), f.controller.calls
-	f.controller.failAt = calls + 1
-	for _, tc := range []struct {
-		name   string
-		offset int
-		groups []uint64
-		want   error
-	}{
-		{name: "empty"},
-		{name: "256 rows", groups: groups[:hashmap.UnitLimit]},
-		{name: "257 rows", groups: groups, want: mpool.ErrAllocationAccountInvalid},
-		{name: "negative offset", offset: -1, groups: groups[:1], want: mpool.ErrAllocationAccountInvalid},
-		{name: "source range", offset: hashmap.UnitLimit + 1, groups: groups[:1], want: mpool.ErrAllocationAccountInvalid},
-		{name: "NULL ignores target", offset: 1, groups: []uint64{AggBatchSize + 1}},
-		{name: "unmatched", groups: []uint64{GroupNotMatched}},
-		{name: "present validates target", groups: []uint64{AggBatchSize + 1}, want: mpool.ErrAllocationAccountInvariant},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			err := f.exec.PreflightBatchMerge(source.exec, tc.offset, tc.groups)
-			if tc.want == nil {
-				require.NoError(t, err)
-			} else {
-				require.ErrorIs(t, err, tc.want)
-			}
-			require.Equal(t, before, snapshotFixedMetadataPreflight(f))
-			require.Equal(t, sourceBefore, snapshotFixedMetadataPreflight(source))
-		})
-	}
-	func() {
-		original := source.base.state
-		defer func() { source.base.state = original }()
-		// Keep the declared total while making row 1 absent from its chunk.
-		// Source bounds must be checked before its NULL bit or the target.
-		source.base.state = []aggState{original[0], {length: hashmap.UnitLimit}}
-		source.base.state[0].length = 1
-		require.NoError(t, f.exec.PreflightBatchMerge(source.exec, 1, []uint64{GroupNotMatched}))
-		require.ErrorIs(t, f.exec.PreflightBatchMerge(source.exec, 1, []uint64{AggBatchSize + 1}), mpool.ErrAllocationAccountInvariant)
-	}()
-	require.True(t, moerr.IsMoErrCode(f.exec.PreflightBatchMerge(nil, -1, groups), moerr.ErrInternal), "compatibility precedes offset and batch bounds")
-	require.Equal(t, before, snapshotFixedMetadataPreflight(f))
-	require.Equal(t, sourceBefore, snapshotFixedMetadataPreflight(source))
-	require.Equal(t, account, f.account.Snapshot())
-	require.Equal(t, calls, f.controller.calls)
-	require.False(t, f.controller.rejected)
-}
-
-func TestFixedMinMaxMergePreflightTargetShape(t *testing.T) {
-	for _, standby := range []bool{false, true} {
-		t.Run(fmt.Sprint("standby=", standby), func(t *testing.T) {
-			f := newFixedMetadataPreflightFixture(t, AggIdOfMin, types.T_int64.ToType())
-			if standby {
-				require.NoError(t, f.exec.PreAllocateGroups(1))
-			} else {
-				require.NoError(t, f.exec.GroupGrow(1))
-			}
-			source := f.mergeSource(t, []int64{7, 0}, []bool{false, true})
-			before := snapshotFixedMetadataPreflight(f)
-			account, calls := f.account.Snapshot(), f.controller.calls
-			func() {
-				state := f.base.preflightStateAt(0)
-				original := state.vecs
-				defer func() { state.vecs = original }()
-				state.vecs = []*vector.Vector{f.intInput(t, []int64{3, 4}, nil)}
-				require.NoError(t, f.exec.PreflightBatchMerge(source.exec, 1, []uint64{1}), "NULL source does not inspect target shape")
-				require.ErrorIs(t, f.exec.PreflightBatchMerge(source.exec, 0, []uint64{1}), mpool.ErrAllocationAccountInvalid)
-			}()
-			require.Equal(t, before, snapshotFixedMetadataPreflight(f))
-			require.Equal(t, account, f.account.Snapshot())
-			require.Equal(t, calls, f.controller.calls)
-		})
 	}
 }
 

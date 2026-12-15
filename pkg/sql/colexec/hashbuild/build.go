@@ -88,7 +88,8 @@ func (hashBuild *HashBuild) Prepare(proc *process.Process) (err error) {
 	hashBuild.ctr.spillUUID = fmt.Sprintf("hb_%d", hashBuildSpillSequence.Add(1))
 
 	var budget *process.ExecutionResourceGeneration
-	if hashBuild.IsShuffle && hashBuild.NeedHashMap {
+	spillable := hashBuild.canSpill()
+	if spillable {
 		budget, err = proc.GetExecutionResourceBudget()
 		if err != nil {
 			return TerminalBudgetError(proc.Ctx, err)
@@ -107,7 +108,7 @@ func (hashBuild *HashBuild) Prepare(proc *process.Process) (err error) {
 	if !hashBuild.NeedHashMap {
 		return nil
 	}
-	if hashBuild.IsShuffle {
+	if spillable {
 		if err = hashBuild.installRecoveryCapacity(budget); err != nil {
 			return TerminalBudgetError(proc.Ctx, err)
 		}
@@ -202,10 +203,13 @@ func (hashBuild *HashBuild) buildDirectBatches(proc *process.Process, analyzer p
 		}
 		if input.Batch == nil {
 			hashBuild.completeLocalDomain(false)
+			builder := &hashBuild.ctr.hashmapBuilder
+			if err := builder.Batches.FinishCopies(); err != nil {
+				return false, err
+			}
 			if !hashBuild.NeedHashMap {
 				return true, nil
 			}
-			builder := &hashBuild.ctr.hashmapBuilder
 			defer builder.FreeTemporaryVectors(proc)
 			defer builder.FreeExecutors()
 			err := builder.BuildHashmap(hashBuild.HashOnPK, hashBuild.NeedAllocateSels, false, proc)
@@ -273,6 +277,8 @@ func (hashBuild *HashBuild) sendJoinMap(proc *process.Process) (retErr error) {
 				return process.ErrExecutionResourceInvalid
 			}
 			joinMapOwned = true
+			jm.SetMembership(ctr.joinMembership)
+			ctr.joinMembership = nil
 			jm.SetPushedRuntimeFilterIn(ctr.runtimeFilterIn)
 		}
 		if spillMode {
@@ -352,7 +358,8 @@ func (hashBuild *HashBuild) build(
 	analyzer process.Analyzer,
 ) (retErr error) {
 	ctr := &hashBuild.ctr
-	if ctr.autoSpill && hashBuild.IsShuffle && hashBuild.NeedHashMap {
+	spillable := hashBuild.canSpill()
+	if ctr.autoSpill && spillable {
 		if ctr.memoryGrowthParticipant != nil {
 			return process.ErrExecutionResourceInvalid
 		}
@@ -367,18 +374,6 @@ func (hashBuild *HashBuild) build(
 	spillMode := false
 	var spillFiles []*os.File
 	bundleTransferred := false
-
-	ensureRecovery := func(projection recoveryBatchProjection) error {
-		if !hashBuild.IsShuffle {
-			return nil
-		}
-		return ctr.ensureRecoveryCapacity(
-			proc,
-			hashBuild.Conditions,
-			projection,
-			analyzer,
-		)
-	}
 
 	defer func() {
 		observeExecutionResourceBudget(analyzer, proc.ExecutionResourceSnapshot())
@@ -410,7 +405,7 @@ func (hashBuild *HashBuild) build(
 			return err
 		}
 		// The current spill protocol moves one physical build payload into one
-		// SpillEngine. Broadcast JoinMaps are ref-counted shared objects and
+		// SpillEngine. Shared JoinMaps have several consumers and
 		// require a separate bucket/task exchange before they can spill safely.
 		// Keep that unsupported topology fail-fast at the producer boundary.
 		if hashBuild.JoinMapRefCnt != 1 {
@@ -436,6 +431,9 @@ func (hashBuild *HashBuild) build(
 		// Removing it before draining turns its still-live retained batches into
 		// fixed usage for every remaining participant until each physical free.
 		ctr.releaseMemoryGrowthParticipant()
+		if err := ctr.hashmapBuilder.Batches.FinishCopies(); err != nil {
+			return err
+		}
 		// Drain retained copies oldest-first.  Each successful partition is
 		// followed immediately by reservation and mpool release, so the source
 		// batch and one partition scratch are the only simultaneous peaks.
@@ -484,6 +482,9 @@ func (hashBuild *HashBuild) build(
 			proc, bat, spillFiles, ctr.spillExprExecs, analyzer, false)
 	}
 
+	if err := hashBuild.startMembershipKeys(proc); err != nil {
+		return err
+	}
 	for {
 		if err := checkHashBuildCanceled(proc); err != nil {
 			return err
@@ -513,6 +514,12 @@ func (hashBuild *HashBuild) build(
 		// particular, a rejected retained-copy admission below must not add the
 		// same upstream batch a second time when it is spilled directly.
 		ctr.hashmapBuilder.InputBatchRowCount += result.Batch.RowCount()
+		if err := hashBuild.collectMembershipKeys(result.Batch); err != nil {
+			return err
+		}
+		if hashBuild.membershipOnly() {
+			continue
+		}
 		// If in spill mode, append this batch to dormant named bucket files.
 		if spillMode {
 			if err := spillDirect(result.Batch); err != nil {
@@ -524,8 +531,7 @@ func (hashBuild *HashBuild) build(
 		// input size was already computed for analyzer accounting, so this keeps
 		// speculative spill sizing and reservation off the resident hot path while
 		// preserving enough budget headroom to drain the batches already retained.
-		spillBeforeRetain, spillDecisionErr :=
-			hashBuild.shouldSpillBeforeRetain(inputBatchSize, result.Batch)
+		spillBeforeRetain, spillDecisionErr := hashBuild.shouldSpill(inputBatchSize)
 		if spillDecisionErr != nil {
 			return spillDecisionErr
 		}
@@ -538,18 +544,18 @@ func (hashBuild *HashBuild) build(
 
 		// Store original batch
 		retainedMemBefore := ctr.hashmapBuilder.Batches.MemSize
-		var projection recoveryBatchProjection
-		if hashBuild.IsShuffle {
+		if spillable {
+			var projection recoveryBatchProjection
 			projection, err = ctr.hashmapBuilder.projectRetainedRecovery(result.Batch)
 			if err == nil {
-				err = ensureRecovery(projection)
+				err = ctr.ensureRecoveryCapacity(proc, hashBuild.Conditions, projection, analyzer)
 			}
 		}
 		if err == nil {
 			err = ctr.hashmapBuilder.copyBuildBatch(result.Batch, proc)
 		}
 		if err != nil {
-			if hashBuild.IsShuffle && IsRetryableMemoryCapacity(err) {
+			if spillable && IsRetryableMemoryCapacity(err) {
 				// The source batch is still owned by the upstream operator.  Do
 				// not retry CopyIntoBatches (or increment row count again); enter
 				// spill recovery and write this batch directly.
@@ -560,20 +566,20 @@ func (hashBuild *HashBuild) build(
 			}
 			return err
 		}
-		if hashBuild.IsShuffle {
-			ctr.hashmapBuilder.retainedSpillTailSelected =
-				projection.nextTailSelected
-		}
-
 		// Representation expansion (including const sources) or completion of a
 		// partial retained batch can increase MemSize by more than the source's
 		// logical Size. Keep a cold post-copy fallback for that exceptional
 		// under-prediction; ordinary full non-const batches pay only the pre-copy
 		// threshold check above.
-		if ctr.hashmapBuilder.Batches.MemSize-retainedMemBefore > inputBatchSize &&
-			hashBuild.shouldSpillBatches() {
-			if err := startSpill(); err != nil {
+		if ctr.hashmapBuilder.Batches.MemSize-retainedMemBefore > inputBatchSize {
+			spill, err := hashBuild.shouldSpill(0)
+			if err != nil {
 				return err
+			}
+			if spill {
+				if err := startSpill(); err != nil {
+					return err
+				}
 			}
 		}
 	}
@@ -581,9 +587,25 @@ func (hashBuild *HashBuild) build(
 	// Every input key is in the domain: release its probe scans before the map
 	// is built.
 	hashBuild.completeLocalDomain(false)
+	if err := ctr.hashmapBuilder.Batches.FinishCopies(); err != nil {
+		return err
+	}
+	if err := hashBuild.buildMembershipFromKeys(proc); err != nil {
+		return err
+	}
+	replaced := hashBuild.membershipReplacesHashMap()
+	if !replaced && hashBuild.membershipOnly() {
+		if err := hashBuild.emptyMembershipBuild(); err != nil {
+			return err
+		}
+		replaced = true
+	}
+	if replaced {
+		analyzer.GetOpStats().AddExtraStat("HashBuildMembershipProbe", 1)
+	}
 
 	// If we never entered spill mode, build the hashmap
-	if !spillMode && hashBuild.NeedHashMap {
+	if !spillMode && hashBuild.NeedHashMap && !replaced {
 		if err := checkHashBuildCanceled(proc); err != nil {
 			return err
 		}
@@ -599,8 +621,11 @@ func (hashBuild *HashBuild) build(
 			// declared component slot before retaining the aligned unique-key
 			// vectors needed to evaluate serial/serial_full.
 			if hashBuild.RuntimeFilterSpec.UseMembershipFilter {
+				// An integer column key whose membership is collected from the build keys
+				// (membershipFromKeys) retains no unique keys; any other key does.
 				needUniqueVec = hashBuild.RuntimeFilterSpec.Expr != nil &&
-					hashBuild.RuntimeFilterSpec.Expr.GetF() == nil
+					hashBuild.RuntimeFilterSpec.Expr.GetF() == nil &&
+					!hashBuild.membershipFromKeys()
 			} else {
 				encoding, ok := hashBuild.declaredRuntimeFilterEncoding(proc)
 				needUniqueVec = ok &&
@@ -672,7 +697,7 @@ func (hashBuild *HashBuild) build(
 				"HashBuildRuntimeFilterCollectionFallbacks", 1)
 		}
 		if err != nil {
-			if !hashBuild.IsShuffle || !IsRetryableMemoryCapacity(err) {
+			if !spillable || !IsRetryableMemoryCapacity(err) {
 				return err
 			}
 			if !rebuildSafe {
@@ -1019,64 +1044,14 @@ func (hashBuild *HashBuild) handleRuntimeFilter(
 		}
 		ctr.hashmapBuilder.uniqueKeySlots = nil
 	}()
+	if spec.UseMembershipFilter {
+		return hashBuild.handleMembershipRuntimeFilter(proc, &runtimeFilter, spec)
+	}
 	// A spilled build has no resident unique-key vector. Treating that absence
 	// as an empty build would publish DROP and incorrectly discard every probe
 	// row, so spill always disables this optional optimization.
 	if ctr.spillBundle != nil {
 		runtimeFilter.Typ = message.RuntimeFilter_PASS
-		hashBuild.sendRuntimeFilter(runtimeFilter, spec, proc)
-		return nil
-	}
-
-	// send the unique join keys (doc_id membership pushdown) when requested
-	if spec.UseMembershipFilter {
-		// currently only support single-column key for this runtime filter;
-		// composite key still uses original IN / PASS logic
-		if spec.Expr != nil && spec.Expr.GetF() != nil {
-			runtimeFilter.Typ = message.RuntimeFilter_PASS
-			hashBuild.sendRuntimeFilter(runtimeFilter, spec, proc)
-			return nil
-		}
-
-		if ctr.hashmapBuilder.InputBatchRowCount == 0 {
-			runtimeFilter.Typ = message.RuntimeFilter_DROP
-			hashBuild.sendRuntimeFilter(runtimeFilter, spec, proc)
-			return nil
-		}
-
-		if len(ctr.hashmapBuilder.uniqueKeys.first.vecs) == 0 ||
-			ctr.hashmapBuilder.uniqueKeys.first.vecs[0] == nil {
-			// A non-empty build with missing payload state is not evidence that
-			// the membership set is empty. Fail open just like ordinary exact
-			// runtime filters.
-			runtimeFilter.Typ = message.RuntimeFilter_PASS
-			hashBuild.sendRuntimeFilter(runtimeFilter, spec, proc)
-			return nil
-		}
-
-		keyVec := ctr.hashmapBuilder.uniqueKeys.first.vecs[0]
-		if keyVec.Length() == 0 {
-			runtimeFilter.Typ = message.RuntimeFilter_DROP
-			hashBuild.sendRuntimeFilter(runtimeFilter, spec, proc)
-			return nil
-		}
-		rowCount := ctr.hashmapBuilder.uniqueKeys.count()
-
-		// Always send the unique join keys; the consumer (ivfflat / fulltext
-		// search) decides whether to use them as an exact pk IN filter or to
-		// build a membership filter, based on its own threshold.
-		runtimeFilter.Typ = message.RuntimeFilter_UNIQUEJOINKEYS
-
-		keys, err := ctr.hashmapBuilder.marshalMembershipKeys(proc)
-		if err != nil {
-			if hashBuild.fallbackOptionalRuntimeFilter(err, &runtimeFilter, spec, proc) {
-				return nil
-			}
-			return err
-		}
-		runtimeFilter.Card = int32(rowCount)
-		runtimeFilter.Keys = keys
-		runtimeFilter.SetMemoryRelease(keys.Release)
 		hashBuild.sendRuntimeFilter(runtimeFilter, spec, proc)
 		return nil
 	}

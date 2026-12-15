@@ -21,8 +21,6 @@ import (
 	"fmt"
 	"strconv"
 
-	"github.com/matrixorigin/matrixone/pkg/common/hashmap/keycodec"
-
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/docfilter"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -34,7 +32,6 @@ import (
 	veccache "github.com/matrixorigin/matrixone/pkg/vectorindex/cache"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/hnsw"
 	hnswplan "github.com/matrixorigin/matrixone/pkg/vectorindex/hnsw/plugin/plan"
-	"github.com/matrixorigin/matrixone/pkg/vectorindex/overfetch"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/sqlexec"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
@@ -44,7 +41,6 @@ type Hooks struct{}
 
 var _ searchplugin.Hooks = Hooks{}
 var _ searchplugin.ExplainHooks = Hooks{}
-var _ searchplugin.CandidateBudgetHooks = Hooks{}
 var _ searchplugin.MembershipHooks = Hooks{}
 
 // SupportsMembership reports true: the search applies Request.MembershipFilter to every
@@ -79,11 +75,6 @@ func (Hooks) ExplainSettings(spec *plan.IndexSearchScan, detailed bool) ([]strin
 		settings = append(settings, "PrefilterExactThreshold: "+strconv.FormatInt(opts.PrefilterExactThreshold, 10))
 	}
 	return settings, nil
-}
-
-// PostFilterCandidateBudget is the hnsw post-filter over-fetch of resultLimit.
-func (Hooks) PostFilterCandidateBudget(resultLimit uint64) uint64 {
-	return overfetch.PostFilterLimit(resultLimit)
 }
 
 func (Hooks) NewReader(proc *process.Process, spec *plan.IndexSearchScan, req searchplugin.Request) (engine.Reader, error) {
@@ -207,17 +198,17 @@ func newSearcher(proc *process.Process, spec *plan.IndexSearchScan, req searchpl
 		s.exactThreshold = uint64(opts.PrefilterExactThreshold)
 	}
 	if req.HasMembershipFilter {
-		if err := s.setMembership(spec, req.MembershipFilter); err != nil {
+		if err := s.setMembership(req.MembershipFilter, req.MembershipCount); err != nil {
 			return nil, err
 		}
 	}
 	return s, nil
 }
 
-// setMembership builds the exact primary-key filter of the serialized key vector payload.
-func (s *searcher) setMembership(spec *plan.IndexSearchScan, payload *keycodec.KeyPayload) (err error) {
-	s.membership, s.membershipCount, s.emptyMembership, err = vectorindex.BuildMembership(
-		s.proc.Ctx, s.proc.GetService(), "hnsw", spec.SourceTableDef, payload)
+// setMembership takes a reference to the runtime membership filter of count keys.
+func (s *searcher) setMembership(filter docfilter.MembershipFilter, count uint64) (err error) {
+	s.membershipCount = count
+	s.membership, s.emptyMembership, err = vectorindex.ShareMembership("hnsw", filter, count)
 	return err
 }
 

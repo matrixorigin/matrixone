@@ -34,8 +34,8 @@ before the MatrixOne commit is published.
 
 Embedded builds support native Linux amd64 and arm64. Sirius's `mo` feature
 selects the matching compiler packages; MO derives the matching CUDA target
-directory from the host. ARM hosts use this combined profile rather than MO's
-standalone amd64 GPU profile. See [ARM64 build design](sirius-arm64.md).
+directory from the host. MO's standalone GPU profile covers the same two
+platforms for GPU-only builds. See [ARM64 build design](sirius-arm64.md).
 
 Pixi resolves and locks CUDA 13.3, cuVS 26.10.00 and its C API, compatible
 cuDF/RMM, compilers, and packaging tools. Sirius has a dedicated MO profile;
@@ -57,7 +57,7 @@ revision, link inputs, and artifact hashes; it does not claim to record a Pixi
 lock identity. The MO bridge checks that those compilers belong to the active
 Sirius `mo` Pixi prefix and records that prefix and its lockfile digest in its
 own prepared provenance, without changing C ABI version 1. It records the
-actual ELF dependency closure of the SDK consumer and `libmo`; release builds
+actual ELF dependency closure of the SDK consumer and `libmocuvs.so`; release builds
 also verify MO native provenance. Packaging rechecks source hashes and stages
 the closure, including `libcuvs_c.so`. Different sources for the same SONAME
 are rejected.

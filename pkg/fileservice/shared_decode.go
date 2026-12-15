@@ -57,6 +57,8 @@ type decodedReadKey struct {
 	policy                Policy
 	transient             bool
 	codec                 DecodeSharing
+	format                string
+	source                *cacheRead
 }
 
 type decodedRead struct {
@@ -293,6 +295,7 @@ func (r *decodedReadRegistry) acquire(key decodedReadKey, bytes int64) (lease *d
 	if bytes <= 0 || bytes > limit-r.bytes || r.count >= sharedDecodeMaxEntries {
 		return nil, false, nil
 	}
+	key.source.retain()
 	entry := &decodedRead{key: key, done: make(chan struct{}), participants: 1, bytes: bytes}
 	r.entries[key] = entry
 	r.bytes += bytes
@@ -338,6 +341,7 @@ func (lease *decodedReadLease) release() {
 	data := entry.data
 	entry.data = nil
 	r.mu.Unlock()
+	entry.key.source.release()
 	// Keep quota charged until the retained reference has actually been released.
 	if data != nil {
 		data.Release()
@@ -508,17 +512,66 @@ func (s *S3FS) sharedDecodeIndexFillAvailable(vector *IOVector) bool {
 // the enclosing read's deferred cache updates and transfers the ticket to the
 // final entry (which helper reads may have replaced).
 func (s *S3FS) prepareSharedDecode(vector *IOVector) (func(), error) {
-	finish, _, _, err := s.prepareSharedDecodeInternal(vector, false)
-	return finish, err
+	return s.prepareSharedDecodeInternal(vector, nil)
 }
 
-func (s *S3FS) prepareSharedDecodeForRead(vector *IOVector) (func(), *decodedFillTicket, bool, error) {
-	return s.prepareSharedDecodeInternal(vector, true)
+// readDecodeFill belongs to one S3FS read. Only the selected entry can
+// start a fill, once on the first disk pass. The ticket outlives disk I/O
+// until publication to the memory cache or fallback to another source.
+type readDecodeFill struct {
+	service *S3FS
+	entry   *IOEntry
+	key     decodedReadKey
+	ticket  *decodedFillTicket
 }
 
-func (s *S3FS) prepareSharedDecodeInternal(vector *IOVector, coordinateFill bool) (func(), *decodedFillTicket, bool, error) {
+func (f *readDecodeFill) finish() {
+	f.entry = nil
+	f.ticket.finish()
+	f.ticket = nil
+}
+
+func (f *readDecodeFill) join(ctx context.Context, v *IOVector) error {
+	f.entry = nil
+	s := f.service
+	mayStart := sharedDecodeFillMayStart(s.memCache, f.key.decoded)
+	var err error
+	f.ticket, err = s.decodedReads.acquireFill(f.key, mayStart)
+	if err != nil || !mayStart && f.ticket == nil {
+		return err
+	}
+	if f.ticket != nil && !f.ticket.leader {
+		defer f.finish()
+		if err := f.ticket.wait(ctx, sharedDecodeFillWait); err != nil {
+			return err
+		}
+	}
+	// A prior generation may have published even if we became leader.
+	return readFileCache(ctx, s.memCache, v)
+}
+
+// A cold range can become readable during the disk pass. Wait for its
+// bytes before spending the fill timeout. Never retry a timed-out fill.
+func (f *readDecodeFill) beforeRead(ctx context.Context, v *IOVector, entry *IOEntry) (bool, error) {
+	if f == nil || entry != f.entry {
+		return false, nil
+	}
+	// Publication is vector-wide. A missing sibling would wake followers
+	// before publication on fallback, or tie their wait to unrelated I/O.
+	for i := range v.Entries {
+		if other := &v.Entries[i]; other != entry && !other.done {
+			return false, nil
+		}
+	}
+	if err := f.join(ctx, v); err != nil {
+		return false, &failingReadError{err: err}
+	}
+	return entry.done, nil
+}
+
+func (s *S3FS) prepareSharedDecodeInternal(vector *IOVector, fill *readDecodeFill) (func(), error) {
 	if s.decodedReads == nil || len(vector.Caches) != 0 || vector.Policy.Any(SkipMemoryCache) {
-		return nil, nil, false, nil
+		return nil, nil
 	}
 	index := -1
 	for i := range vector.Entries {
@@ -528,47 +581,38 @@ func (s *S3FS) prepareSharedDecodeInternal(vector *IOVector, coordinateFill bool
 		// One selected entry per request. Do not grow per-entry wrapper state
 		// or silently choose a winner when a caller marks multiple columns.
 		if index >= 0 {
-			return nil, nil, false, nil
+			return nil, nil
 		}
 		index = i
 	}
 	if index < 0 {
-		return nil, nil, false, nil
+		return nil, nil
 	}
 	entry := &vector.Entries[index]
 	if entry.cacheAllocationMode == cacheAllocationTransient && !entry.DecodeSharing.InFlightOnly {
-		return nil, nil, false, nil
+		return nil, nil
 	}
 	sharing := entry.DecodeSharing
-	if len(sharing.Codec) > 64 || len(vector.FilePath) > 4096 ||
+	if !cacheableFormat(entry.ToCacheData.Format) || len(sharing.Codec) > 64 || len(vector.FilePath) > 4096 ||
 		entry.Offset < 0 || entry.Size <= 0 || entry.CachedDataSize <= 0 || entry.CachedDataSize > int64(^uint(0)>>1) ||
-		entry.ToCacheData == nil || entry.WriterForRead != nil || entry.ReadCloserForRead != nil || entry.ReaderForWrite != nil ||
+		entry.ToCacheData.Decode == nil || entry.WriterForRead != nil || entry.ReadCloserForRead != nil || entry.ReaderForWrite != nil ||
 		entry.done || entry.Data != nil || entry.CachedData != nil || entry.decodeLease != nil {
-		return nil, nil, false, nil
+		return nil, nil
 	}
 	path, err := parseFilePathAtService(vector.FilePath, s.name)
 	if err != nil {
-		return nil, nil, false, err
+		return nil, err
 	}
 	if !s.decodedReads.beginRead() {
-		return nil, nil, false, sharedDecodeClosed()
+		return nil, sharedDecodeClosed()
 	}
-	key := decodedReadKey{path: path.File, offset: entry.Offset, size: entry.Size, decoded: entry.CachedDataSize, policy: vector.Policy, codec: sharing}
-	var fill *decodedFillTicket
-	fillAttempted := false
-	if coordinateFill && !sharing.InFlightOnly && (!vector.Policy.Any(SkipDiskCacheReads) && sharedDecodeDiskFillAvailable(s.diskCache, path.File, vector) ||
-		s.sharedDecodeIndexFillAvailable(vector)) {
-		mayStart := sharedDecodeFillMayStart(s.memCache, entry.CachedDataSize)
-		fill, err = s.decodedReads.acquireFill(key, mayStart)
-		fillAttempted = mayStart || fill != nil
-		if err != nil {
-			s.decodedReads.endRead()
-			return nil, nil, false, err
-		}
+	key := decodedReadKey{path: cleanObjectPath(path.File), offset: entry.Offset, size: entry.Size, decoded: entry.CachedDataSize, policy: vector.Policy, codec: sharing, format: entry.ToCacheData.Format, source: vector.sourceRead}
+	if fill != nil && !sharing.InFlightOnly {
+		*fill = readDecodeFill{service: s, entry: entry, key: key}
 	}
-	original := entry.ToCacheData
+	original := entry.ToCacheData.Decode
 	var lease *decodedReadLease
-	entry.ToCacheData = func(ctx context.Context, reader io.Reader, data []byte, allocator CacheDataAllocator) (fscache.Data, error) {
+	entry.ToCacheData.Decode = func(ctx context.Context, reader io.Reader, data []byte, allocator CacheDataAllocator) (fscache.Data, error) {
 		if int64(len(data)) != key.size {
 			return original(ctx, reader, data, allocator)
 		}
@@ -587,12 +631,12 @@ func (s *S3FS) prepareSharedDecodeInternal(vector *IOVector, coordinateFill bool
 	}
 	return func() {
 		entry := &vector.Entries[index]
-		entry.ToCacheData = original
+		entry.ToCacheData.Decode = original
 		if entry.CachedData != nil {
 			entry.decodeLease = lease
 		} else {
 			lease.release()
 		}
 		s.decodedReads.endRead()
-	}, fill, fillAttempted, nil
+	}, nil
 }

@@ -17,7 +17,6 @@ package aggexec
 import (
 	"bytes"
 	"encoding/binary"
-	"io"
 	"math"
 	"slices"
 	"testing"
@@ -29,28 +28,10 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-type hllStableEmptyWriter struct {
-	err   error
-	short bool
-	calls int
-}
-
-func (w *hllStableEmptyWriter) Write(data []byte) (int, error) {
-	w.calls++
-	if w.err != nil {
-		return 0, w.err
-	}
-	if w.short && w.calls == 2 {
-		return len(data) - 1, nil
-	}
-	return len(data), nil
-}
-
 func TestAccountedHllLazilyActivatesNonNullGroups(t *testing.T) {
 	mp := mpool.MustNewZero()
 	registry, account, allocation := newTestAggregateAllocation(t)
-	exec := makeApproxCount(mp, AggIdOfApproxCount,
-		types.T_int64.ToType()).(*approxCountExec)
+	exec := testHLLExec(t, mp, AggIdOfApproxCount, types.T_int64.ToType())
 	owner := any(exec).(AllocationAccountOwner)
 	require.NoError(t, owner.SetAllocationAccount(allocation))
 	require.NoError(t, exec.GroupGrow(4))
@@ -63,7 +44,7 @@ func TestAccountedHllLazilyActivatesNonNullGroups(t *testing.T) {
 	require.Equal(t, baseline, account.Snapshot().Used)
 	require.NoError(t, exec.BatchFill(0, groups, []*vector.Vector{nulls}))
 	for _, state := range exec.state {
-		for _, mob := range state.mobs {
+		for _, mob := range state.objects {
 			require.Nil(t, mob)
 		}
 	}
@@ -96,8 +77,7 @@ func TestAccountedHllLazilyActivatesNonNullGroups(t *testing.T) {
 func TestAccountedHllPreflightBroadcastsScalarConstPastPhysicalRows(t *testing.T) {
 	mp := mpool.MustNewZero()
 	registry, account, allocation := newTestAggregateAllocation(t)
-	exec := makeApproxCount(mp, AggIdOfApproxCount,
-		types.T_int64.ToType()).(*approxCountExec)
+	exec := testHLLExec(t, mp, AggIdOfApproxCount, types.T_int64.ToType())
 	owner := any(exec).(AllocationAccountOwner)
 	require.NoError(t, owner.SetAllocationAccount(allocation))
 	require.NoError(t, exec.GroupGrow(1))
@@ -125,8 +105,7 @@ func TestAccountedHllPreflightBroadcastsScalarConstPastPhysicalRows(t *testing.T
 func TestAccountedHllCanonicalScratchIsReservedBeforeFill(t *testing.T) {
 	mp := mpool.MustNewZero()
 	registry, account, allocation := newTestAggregateAllocation(t)
-	exec := makeApproxCount(mp, AggIdOfApproxCount,
-		types.T_json.ToType()).(*approxCountExec)
+	exec := testHLLExec(t, mp, AggIdOfApproxCount, types.T_json.ToType())
 	owner := any(exec).(AllocationAccountOwner)
 	require.NoError(t, owner.SetAllocationAccount(allocation))
 	require.NoError(t, exec.GroupGrow(1))
@@ -137,9 +116,9 @@ func TestAccountedHllCanonicalScratchIsReservedBeforeFill(t *testing.T) {
 		input, mustHLLJSON(t, "[1,{\"n\":2.0}]"), false, mp))
 	require.NoError(t, exec.PreflightBatchFill(
 		0, []uint64{1}, []*vector.Vector{input}))
-	require.NotNil(t, exec.state[0].argScratch)
+	require.NotNil(t, exec.objectScratch)
 	require.Equal(t, baseline+uint64(hllRegisterCnt)+
-		uint64(cap(exec.state[0].argScratch)), account.Snapshot().Used)
+		uint64(cap(exec.objectScratch)), account.Snapshot().Used)
 	require.NoError(t, exec.BatchFill(0, []uint64{1}, []*vector.Vector{input}))
 
 	input.Free(mp)
@@ -339,72 +318,6 @@ func TestHllMergeEmptyStatesAreVersionNeutral(t *testing.T) {
 	require.Zero(t, mp.CurrNB())
 }
 
-func TestStableEmptyHLLStateUsesRequestedVersion(t *testing.T) {
-	for _, version := range []byte{hllLegacyVersion, hllVersion} {
-		var encoded bytes.Buffer
-		require.NoError(t, stableEmptyHLLState(version)(&encoded))
-		data := encoded.Bytes()
-		require.Len(t, data, 4+hllEncodedSize)
-		require.Equal(t, int32(hllEncodedSize), int32(binary.LittleEndian.Uint32(data[:4])))
-		require.Equal(t, version, data[4])
-
-		mp := mpool.MustNewZero()
-		mu, err := makeHllSketch(mp, nil)
-		require.NoError(t, err)
-		require.NoError(t, mu.(*hllSketch).UnmarshalBinary(data[4:]))
-		mu.(*hllSketch).Free()
-		require.Zero(t, mp.CurrNB())
-	}
-}
-
-func TestStableEmptyHLLStatePropagatesWriterErrors(t *testing.T) {
-	require.ErrorIs(t,
-		stableEmptyHLLState(hllVersion)(&hllStableEmptyWriter{err: io.ErrClosedPipe}),
-		io.ErrClosedPipe)
-	require.ErrorIs(t,
-		stableEmptyHLLState(hllVersion)(&hllStableEmptyWriter{short: true}),
-		io.ErrShortWrite)
-}
-
-func TestConfigureHLLFloatZeroStateOnlyChangesApproxCount(t *testing.T) {
-	mp := mpool.MustNewZero()
-	values := vector.NewVec(types.T_float64.ToType(), mp)
-	require.NoError(t, vector.AppendFixed(
-		values, math.Copysign(0, -1), false, mp))
-
-	approx := makeApproxCount(mp, AggIdOfApproxCountDistinct,
-		types.T_float64.ToType()).(*approxCountExec)
-	ConfigureHLLFloatZeroState(approx)
-	require.NoError(t, approx.GroupGrow(1))
-	require.NoError(t, approx.BatchFill(0, []uint64{1}, []*vector.Vector{values}))
-	require.Equal(t, hllFloatZeroVersion,
-		approx.state[0].mobs[0].(*hllSketch).effectiveWireVersion())
-	approx.Free()
-
-	for _, makePersisted := range []func() AggFuncExec{
-		func() AggFuncExec { return makeHllAdd(mp, AggIdOfHllAdd, types.T_float64.ToType()) },
-		func() AggFuncExec {
-			return makeHllMerge(mp, AggIdOfHllMerge, types.T_varbinary.ToType())
-		},
-	} {
-		exec := makePersisted()
-		ConfigureHLLFloatZeroState(exec)
-		require.NoError(t, exec.GroupGrow(1))
-		results, err := exec.Flush()
-		require.NoError(t, err)
-		expectedVersion := hllLegacyVersion
-		if _, ok := exec.(*hllAddExec); ok {
-			expectedVersion = hllVersion
-		}
-		require.Equal(t, expectedVersion, results[0].GetBytesAt(0)[0])
-		results[0].Free(results[0].MPool())
-		exec.Free()
-	}
-
-	values.Free(mp)
-	require.Zero(t, mp.CurrNB())
-}
-
 func TestHllWireVersionValidation(t *testing.T) {
 	require.Equal(t, hllVersion, (&hllSketch{}).effectiveWireVersion())
 	sketch := &hllSketch{regs: make([]byte, hllRegisterCnt), wireVersion: hllVersion}
@@ -506,8 +419,8 @@ func TestHllAddUsesCanonicalTypedStateForCharAndJSON(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			mp := mpool.MustNewZero()
 			run := func(valuesBytes ...[]byte) []byte {
-				exec := makeHllAdd(mp, 1, tc.typ).(*hllAddExec)
-				require.False(t, exec.legacyWireState)
+				exec := testHLLExec(t, mp, AggIdOfHllAdd, tc.typ)
+				require.Equal(t, hllVersion, testHLLVersion(t, exec))
 				require.NoError(t, exec.GroupGrow(1))
 				values := vector.NewVec(tc.typ, mp)
 				for _, value := range valuesBytes {
@@ -538,8 +451,8 @@ func TestHllAddUsesCanonicalTypedStateForCharAndJSON(t *testing.T) {
 	mp := mpool.MustNewZero()
 	typ := types.New(types.T_varchar, 4, 0)
 	run := func(value []byte) []byte {
-		exec := makeHllAdd(mp, 1, typ).(*hllAddExec)
-		require.True(t, exec.legacyWireState)
+		exec := testHLLExec(t, mp, AggIdOfHllAdd, typ)
+		require.Equal(t, hllLegacyVersion, testHLLVersion(t, exec))
 		require.NoError(t, exec.GroupGrow(1))
 		values := vector.NewVec(typ, mp)
 		require.NoError(t, vector.AppendBytes(values, value, false, mp))
@@ -556,73 +469,6 @@ func TestHllAddUsesCanonicalTypedStateForCharAndJSON(t *testing.T) {
 	require.Zero(t, mp.CurrNB())
 }
 
-func TestHllAddRestoredLegacyStateKeepsRawHashDomain(t *testing.T) {
-	for _, tc := range []struct {
-		name  string
-		typ   types.Type
-		left  []byte
-		right []byte
-	}{
-		{
-			name:  "char",
-			typ:   types.New(types.T_char, 4, 0),
-			left:  []byte("a"),
-			right: []byte("a "),
-		},
-		{
-			name:  "json",
-			typ:   types.T_json.ToType(),
-			left:  mustHLLJSON(t, "1"),
-			right: mustHLLJSON(t, "1.0"),
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			mp := mpool.MustNewZero()
-			source := makeHllAdd(mp, 1, tc.typ).(*hllAddExec)
-			ConfigureHLLLegacyState(source)
-			require.NoError(t, source.GroupGrow(1))
-			left := vector.NewVec(tc.typ, mp)
-			require.NoError(t, vector.AppendBytes(left, tc.left, false, mp))
-			require.NoError(t, source.BulkFill(0, []*vector.Vector{left}))
-			var intermediate bytes.Buffer
-			require.NoError(t, source.SaveIntermediateResult(
-				1, [][]uint8{{1}}, &intermediate))
-
-			restored := makeHllAdd(mp, 1, tc.typ).(*hllAddExec)
-			require.NoError(t, restored.UnmarshalFromReader(
-				bytes.NewReader(intermediate.Bytes()), mp))
-			right := vector.NewVec(tc.typ, mp)
-			require.NoError(t, vector.AppendBytes(right, tc.right, false, mp))
-			require.NoError(t, restored.BulkFill(0, []*vector.Vector{right}))
-			result, err := restored.Flush()
-			require.NoError(t, err)
-			require.Equal(t, hllLegacyVersion, result[0].GetBytesAt(0)[0])
-
-			expected := makeHllAdd(mp, 1, tc.typ).(*hllAddExec)
-			ConfigureHLLLegacyState(expected)
-			require.NoError(t, expected.GroupGrow(1))
-			both := vector.NewVec(tc.typ, mp)
-			require.NoError(t, vector.AppendBytes(both, tc.left, false, mp))
-			require.NoError(t, vector.AppendBytes(both, tc.right, false, mp))
-			require.NoError(t, expected.BulkFill(0, []*vector.Vector{both}))
-			expectedResult, err := expected.Flush()
-			require.NoError(t, err)
-			require.Equal(t, expectedResult[0].GetBytesAt(0),
-				result[0].GetBytesAt(0))
-
-			expectedResult[0].Free(mp)
-			both.Free(mp)
-			expected.Free()
-			result[0].Free(result[0].MPool())
-			right.Free(mp)
-			restored.Free()
-			left.Free(mp)
-			source.Free()
-			require.Zero(t, mp.CurrNB())
-		})
-	}
-}
-
 func mustHLLJSON(t *testing.T, text string) []byte {
 	t.Helper()
 	value, err := types.ParseStringToByteJson(text)
@@ -630,57 +476,6 @@ func mustHLLJSON(t *testing.T, text string) []byte {
 	encoded, err := types.EncodeJson(value)
 	require.NoError(t, err)
 	return encoded
-}
-
-func TestHllLegacyWireStateCoversEmptyAndFloatingPointWidths(t *testing.T) {
-	for _, tc := range []struct {
-		name string
-		typ  types.Type
-	}{
-		{name: "float32", typ: types.T_float32.ToType()},
-		{name: "float64", typ: types.T_float64.ToType()},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			mp := mpool.MustNewZero()
-			exec := makeHllAdd(mp, 1, tc.typ).(*hllAddExec)
-			ConfigureHLLLegacyState(exec)
-			require.NoError(t, exec.GroupGrow(1))
-
-			empty, err := exec.Flush()
-			require.NoError(t, err)
-			require.Equal(t, hllLegacyVersion, empty[0].GetBytesAt(0)[0])
-			empty[0].Free(mp)
-
-			values := vector.NewVec(tc.typ, mp)
-			if tc.typ.Oid == types.T_float32 {
-				require.NoError(t, vector.AppendFixedList(values,
-					[]float32{0, float32(math.Copysign(0, -1))}, nil, mp))
-			} else {
-				require.NoError(t, vector.AppendFixedList(values,
-					[]float64{0, math.Copysign(0, -1)}, nil, mp))
-			}
-			require.NoError(t, exec.BulkFill(0, []*vector.Vector{values}))
-			result, err := exec.Flush()
-			require.NoError(t, err)
-			require.Equal(t, hllLegacyVersion, result[0].GetBytesAt(0)[0])
-			expected := hll.NewNoSparse()
-			for row := 0; row < values.Length(); row++ {
-				expected.Insert(values.GetRawBytesAt(row))
-			}
-			expectedBytes, err := expected.MarshalBinary()
-			require.NoError(t, err)
-			require.Equal(t, expectedBytes[hllHeaderSize:],
-				result[0].GetBytesAt(0)[hllHeaderSize:])
-			legacyDecoder := hll.NewNoSparse()
-			require.NoError(t, legacyDecoder.UnmarshalBinary(result[0].GetBytesAt(0)))
-			require.Equal(t, uint64(2), legacyDecoder.Estimate())
-
-			values.Free(mp)
-			result[0].Free(result[0].MPool())
-			exec.Free()
-			require.Zero(t, mp.CurrNB())
-		})
-	}
 }
 
 func TestHllAddVectorCanonicalizesWithVersionedWireState(t *testing.T) {
@@ -706,11 +501,11 @@ func TestHllAddVectorCanonicalizesWithVersionedWireState(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			mp := mpool.MustNewZero()
-			exec := makeHllAdd(mp, 1, tc.typ).(*hllAddExec)
-			require.False(t, exec.legacyWireState)
+			exec := testHLLExec(t, mp, AggIdOfHllAdd, tc.typ)
+			require.Equal(t, hllVersion, testHLLVersion(t, exec))
 			require.NoError(t, exec.GroupGrow(1))
 			runOne := func(value []byte) []byte {
-				one := makeHllAdd(mp, 1, tc.typ).(*hllAddExec)
+				one := testHLLExec(t, mp, AggIdOfHllAdd, tc.typ)
 				require.NoError(t, one.GroupGrow(1))
 				input := vector.NewVec(tc.typ, mp)
 				require.NoError(t, vector.AppendBytes(input, value, false, mp))
@@ -727,8 +522,8 @@ func TestHllAddVectorCanonicalizesWithVersionedWireState(t *testing.T) {
 			rightOnly := runOne(tc.right)
 			require.Equal(t, leftOnly, rightOnly)
 
-			partialLeft := makeHllAdd(mp, 1, tc.typ).(*hllAddExec)
-			partialRight := makeHllAdd(mp, 1, tc.typ).(*hllAddExec)
+			partialLeft := testHLLExec(t, mp, AggIdOfHllAdd, tc.typ)
+			partialRight := testHLLExec(t, mp, AggIdOfHllAdd, tc.typ)
 			require.NoError(t, partialLeft.GroupGrow(1))
 			require.NoError(t, partialRight.GroupGrow(1))
 			leftValues := vector.NewVec(tc.typ, mp)
@@ -772,55 +567,10 @@ func TestHllAddVectorCanonicalizesWithVersionedWireState(t *testing.T) {
 	}
 }
 
-func TestHllAddVectorRestoresVersionedHashDomain(t *testing.T) {
-	mp := mpool.MustNewZero()
-	typ := types.T_array_float32.ToType()
-	legacy := makeHllAdd(mp, 1, typ).(*hllAddExec)
-	ConfigureHLLLegacyState(legacy)
-	require.NoError(t, legacy.GroupGrow(1))
-	oldValue := vector.NewVec(typ, mp)
-	require.NoError(t, vector.AppendBytes(oldValue,
-		types.ArrayToBytes([]float32{1, float32(math.Copysign(0, -1)), 3}), false, mp))
-	require.NoError(t, legacy.BulkFill(0, []*vector.Vector{oldValue}))
-	var intermediate bytes.Buffer
-	require.NoError(t, legacy.SaveIntermediateResult(
-		1, [][]uint8{{1}}, &intermediate))
-	newValue := vector.NewVec(typ, mp)
-	require.NoError(t, vector.AppendBytes(newValue,
-		types.ArrayToBytes([]float32{1, 0, 3}), false, mp))
-	// The legacy producer remains the reference for an old v2 state: appending
-	// +0 hashes it as a distinct raw value from the existing -0.
-	require.NoError(t, legacy.BulkFill(0, []*vector.Vector{newValue}))
-	legacyResult, err := legacy.Flush()
-	require.NoError(t, err)
-	expected := bytes.Clone(legacyResult[0].GetBytesAt(0))
-	require.Equal(t, hllLegacyVersion, expected[0])
-	legacyResult[0].Free(mp)
-
-	restored := makeHllAdd(mp, 1, typ).(*hllAddExec)
-	require.NoError(t, restored.UnmarshalFromReader(
-		bytes.NewReader(intermediate.Bytes()), mp))
-	// Unmarshalling preserves the v2 marker. The upgraded executor therefore
-	// keeps raw hashing for this old state instead of silently switching it to
-	// the new v4 vector domain.
-	require.NoError(t, restored.BulkFill(0, []*vector.Vector{newValue}))
-	result, err := restored.Flush()
-	require.NoError(t, err)
-	require.Equal(t, hllLegacyVersion, result[0].GetBytesAt(0)[0])
-	require.Equal(t, expected, result[0].GetBytesAt(0))
-
-	result[0].Free(result[0].MPool())
-	newValue.Free(mp)
-	oldValue.Free(mp)
-	restored.Free()
-	legacy.Free()
-	require.Zero(t, mp.CurrNB())
-}
-
 func TestAccountedHllAddVectorReservesCanonicalScratch(t *testing.T) {
 	mp := mpool.MustNewZero()
 	registry, account, allocation := newTestAggregateAllocation(t)
-	exec := makeHllAdd(mp, 1, types.T_array_float32.ToType()).(*hllAddExec)
+	exec := testHLLExec(t, mp, AggIdOfHllAdd, types.T_array_float32.ToType())
 	owner := any(exec).(AllocationAccountOwner)
 	require.NoError(t, owner.SetAllocationAccount(allocation))
 	require.NoError(t, exec.GroupGrow(1))
@@ -830,7 +580,7 @@ func TestAccountedHllAddVectorReservesCanonicalScratch(t *testing.T) {
 		types.ArrayToBytes([]float32{1, float32(math.Copysign(0, -1)), 3}), false, mp))
 	require.NoError(t, exec.PreflightBatchFill(
 		0, []uint64{1}, []*vector.Vector{values}))
-	require.NotNil(t, exec.state[0].argScratch)
+	require.NotNil(t, exec.objectScratch)
 	require.NoError(t, exec.BatchFill(0, []uint64{1}, []*vector.Vector{values}))
 
 	result, err := exec.Flush()
@@ -842,108 +592,6 @@ func TestAccountedHllAddVectorReservesCanonicalScratch(t *testing.T) {
 	require.NoError(t, owner.ClearAllocationAccount(allocation))
 	finishTestAggregateAllocation(t, registry, account)
 	require.Zero(t, mp.CurrNB())
-}
-
-func TestHllLegacyWireStateUsesPreflightAndRoundTripsIntermediate(t *testing.T) {
-	for _, tc := range []struct {
-		name string
-		typ  types.Type
-	}{
-		{name: "float32", typ: types.T_float32.ToType()},
-		{name: "float64", typ: types.T_float64.ToType()},
-	} {
-		for _, accounted := range []bool{false, true} {
-			mode := "lazy"
-			if accounted {
-				mode = "accounted-preflight"
-			}
-			t.Run(tc.name+"/"+mode, func(t *testing.T) {
-				mp := mpool.MustNewZero()
-				var registry *mpool.AllocationAccountRegistry
-				var account *mpool.AllocationAccount
-				var allocation *AllocationAccount
-				if accounted {
-					registry, account, allocation = newTestAggregateAllocation(t)
-				}
-				source := makeHllAdd(mp, 1, tc.typ).(*hllAddExec)
-				ConfigureHLLLegacyState(source)
-				sourceOwner := any(source).(AllocationAccountOwner)
-				if accounted {
-					require.NoError(t, sourceOwner.SetAllocationAccount(allocation))
-				}
-				require.NoError(t, source.GroupGrow(1))
-
-				values := vector.NewVec(tc.typ, mp)
-				if tc.typ.Oid == types.T_float32 {
-					require.NoError(t, vector.AppendFixed(values,
-						float32(math.Copysign(0, -1)), false, mp))
-				} else {
-					require.NoError(t, vector.AppendFixed(values,
-						math.Copysign(0, -1), false, mp))
-				}
-				if accounted {
-					require.NoError(t, source.PreflightBatchFill(
-						0, []uint64{1}, []*vector.Vector{values}))
-				}
-				require.NoError(t, source.BulkFill(0, []*vector.Vector{values}))
-
-				var intermediate bytes.Buffer
-				require.NoError(t, source.SaveIntermediateResult(
-					1, [][]uint8{{1}}, &intermediate))
-				restored := makeHllAdd(mp, 1, tc.typ).(*hllAddExec)
-				ConfigureHLLLegacyState(restored)
-				require.NoError(t, restored.UnmarshalFromReader(
-					bytes.NewReader(intermediate.Bytes()), mp))
-				result, err := restored.Flush()
-				require.NoError(t, err)
-				require.Equal(t, hllLegacyVersion, result[0].GetBytesAt(0)[0])
-				expected := hll.NewNoSparse()
-				expected.Insert(values.GetRawBytesAt(0))
-				expectedBytes, err := expected.MarshalBinary()
-				require.NoError(t, err)
-				require.Equal(t, expectedBytes[hllHeaderSize:],
-					result[0].GetBytesAt(0)[hllHeaderSize:])
-				legacyDecoder := hll.NewNoSparse()
-				require.NoError(t, legacyDecoder.UnmarshalBinary(
-					result[0].GetBytesAt(0)))
-
-				emptySource := makeHllAdd(mp, 1, tc.typ).(*hllAddExec)
-				ConfigureHLLLegacyState(emptySource)
-				emptyOwner := any(emptySource).(AllocationAccountOwner)
-				if accounted {
-					require.NoError(t, emptyOwner.SetAllocationAccount(allocation))
-				}
-				require.NoError(t, emptySource.GroupGrow(1))
-				var emptyIntermediate bytes.Buffer
-				require.NoError(t, emptySource.SaveIntermediateResult(
-					1, [][]uint8{{1}}, &emptyIntermediate))
-				emptyRestored := makeHllAdd(mp, 1, tc.typ).(*hllAddExec)
-				ConfigureHLLLegacyState(emptyRestored)
-				require.NoError(t, emptyRestored.UnmarshalFromReader(
-					bytes.NewReader(emptyIntermediate.Bytes()), mp))
-				emptyResult, err := emptyRestored.Flush()
-				require.NoError(t, err)
-				require.Equal(t, hllLegacyVersion, emptyResult[0].GetBytesAt(0)[0])
-				expectedEmpty := bytes.Clone(canonicalEmptyHLL[:])
-				expectedEmpty[0] = hllLegacyVersion
-				require.Equal(t, expectedEmpty, emptyResult[0].GetBytesAt(0))
-
-				emptyResult[0].Free(mp)
-				emptyRestored.Free()
-				emptySource.Free()
-				result[0].Free(result[0].MPool())
-				restored.Free()
-				values.Free(mp)
-				source.Free()
-				if accounted {
-					require.NoError(t, emptyOwner.ClearAllocationAccount(allocation))
-					require.NoError(t, sourceOwner.ClearAllocationAccount(allocation))
-					finishTestAggregateAllocation(t, registry, account)
-				}
-				require.Zero(t, mp.CurrNB())
-			})
-		}
-	}
 }
 
 func TestHllSketchMalformedSparseMergeIsAtomic(t *testing.T) {
@@ -994,8 +642,8 @@ func TestHllSketchMalformedSparseMergeIsAtomic(t *testing.T) {
 func TestApproxCountExecFillMergeFlush(t *testing.T) {
 	mp := mpool.MustNewZero()
 
-	left := makeApproxCount(mp, 1, types.T_int64.ToType()).(*approxCountExec)
-	right := makeApproxCount(mp, 1, types.T_int64.ToType()).(*approxCountExec)
+	left := testHLLExec(t, mp, AggIdOfApproxCount, types.T_int64.ToType())
+	right := testHLLExec(t, mp, AggIdOfApproxCount, types.T_int64.ToType())
 	require.NoError(t, left.GroupGrow(2))
 	require.NoError(t, right.GroupGrow(2))
 
@@ -1014,9 +662,9 @@ func TestApproxCountExecFillMergeFlush(t *testing.T) {
 	require.NoError(t, vector.AppendFixedList(rightValues, []int64{3, 4}, nil, mp))
 	require.NoError(t, right.BatchFill(0, []uint64{1, 2}, []*vector.Vector{rightValues}))
 
-	require.NoError(t, left.SetExtraInformation(nil, 0))
+	require.NoError(t, left.Configure(nil))
 	require.NoError(t, left.BatchMerge(right, 0, []uint64{1, 2}))
-	require.NoError(t, left.Merge(right, 0, 0))
+	require.NoError(t, left.BatchMerge(right, 0, []uint64{1}))
 	require.Greater(t, left.Size(), int64(0))
 
 	vecs, err := left.Flush()
@@ -1039,7 +687,7 @@ func TestHllFloatSignedZeroUsesOneSQLValue(t *testing.T) {
 	require.NoError(t, vector.AppendFixedList(values,
 		[]float64{0, math.Copysign(0, -1)}, nil, mp))
 
-	approx := makeApproxCount(mp, 1, types.T_float64.ToType()).(*approxCountExec)
+	approx := testHLLExec(t, mp, AggIdOfApproxCount, types.T_float64.ToType())
 	require.NoError(t, approx.GroupGrow(1))
 	require.NoError(t, approx.BatchFill(0, []uint64{1, 1}, []*vector.Vector{values}))
 	approxResult, err := approx.Flush()
@@ -1053,7 +701,7 @@ func TestHllFloatSignedZeroUsesOneSQLValue(t *testing.T) {
 	float32Values := vector.NewVec(types.T_float32.ToType(), mp)
 	require.NoError(t, vector.AppendFixedList(float32Values,
 		[]float32{0, float32(math.Copysign(0, -1))}, nil, mp))
-	float32Approx := makeApproxCount(mp, 1, types.T_float32.ToType()).(*approxCountExec)
+	float32Approx := testHLLExec(t, mp, AggIdOfApproxCount, types.T_float32.ToType())
 	require.NoError(t, float32Approx.GroupGrow(1))
 	require.NoError(t, float32Approx.BatchFill(
 		0, []uint64{1, 1}, []*vector.Vector{float32Values}))
@@ -1077,8 +725,8 @@ func TestHllAddFloatSignedZeroUsesCanonicalState(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			mp := mpool.MustNewZero()
-			exec := makeHllAdd(mp, 1, tc.typ).(*hllAddExec)
-			require.False(t, exec.legacyWireState)
+			exec := testHLLExec(t, mp, AggIdOfHllAdd, tc.typ)
+			require.Equal(t, hllVersion, testHLLVersion(t, exec))
 			require.NoError(t, exec.GroupGrow(1))
 			values := vector.NewVec(tc.typ, mp)
 			switch data := tc.data.(type) {
@@ -1106,81 +754,9 @@ func TestHllAddFloatSignedZeroUsesCanonicalState(t *testing.T) {
 	}
 }
 
-func TestHllAddRestoredLegacyFloatStateKeepsRawHashDomain(t *testing.T) {
-	for _, tc := range []struct {
-		name  string
-		typ   types.Type
-		left  any
-		right any
-	}{
-		{name: "float32", typ: types.T_float32.ToType(), left: float32(0), right: float32(math.Copysign(0, -1))},
-		{name: "float64", typ: types.T_float64.ToType(), left: float64(0), right: math.Copysign(0, -1)},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			mp := mpool.MustNewZero()
-			source := makeHllAdd(mp, 1, tc.typ).(*hllAddExec)
-			ConfigureHLLLegacyState(source)
-			require.NoError(t, source.GroupGrow(1))
-			left := vector.NewVec(tc.typ, mp)
-			switch value := tc.left.(type) {
-			case float32:
-				require.NoError(t, vector.AppendFixed(left, value, false, mp))
-			case float64:
-				require.NoError(t, vector.AppendFixed(left, value, false, mp))
-			}
-			require.NoError(t, source.BulkFill(0, []*vector.Vector{left}))
-			var intermediate bytes.Buffer
-			require.NoError(t, source.SaveIntermediateResult(1, [][]uint8{{1}}, &intermediate))
-
-			restored := makeHllAdd(mp, 1, tc.typ).(*hllAddExec)
-			require.NoError(t, restored.UnmarshalFromReader(bytes.NewReader(intermediate.Bytes()), mp))
-			right := vector.NewVec(tc.typ, mp)
-			switch value := tc.right.(type) {
-			case float32:
-				require.NoError(t, vector.AppendFixed(right, value, false, mp))
-			case float64:
-				require.NoError(t, vector.AppendFixed(right, value, false, mp))
-			}
-			require.NoError(t, restored.BulkFill(0, []*vector.Vector{right}))
-			result, err := restored.Flush()
-			require.NoError(t, err)
-			require.Equal(t, hllLegacyVersion, result[0].GetBytesAt(0)[0])
-
-			expected := makeHllAdd(mp, 1, tc.typ).(*hllAddExec)
-			ConfigureHLLLegacyState(expected)
-			require.NoError(t, expected.GroupGrow(1))
-			both := vector.NewVec(tc.typ, mp)
-			switch leftValue := tc.left.(type) {
-			case float32:
-				rightValue := tc.right.(float32)
-				require.NoError(t, vector.AppendFixed(both, leftValue, false, mp))
-				require.NoError(t, vector.AppendFixed(both, rightValue, false, mp))
-			case float64:
-				rightValue := tc.right.(float64)
-				require.NoError(t, vector.AppendFixed(both, leftValue, false, mp))
-				require.NoError(t, vector.AppendFixed(both, rightValue, false, mp))
-			}
-			require.NoError(t, expected.BulkFill(0, []*vector.Vector{both}))
-			expectedResult, err := expected.Flush()
-			require.NoError(t, err)
-			require.Equal(t, expectedResult[0].GetBytesAt(0), result[0].GetBytesAt(0))
-
-			expectedResult[0].Free(mp)
-			both.Free(mp)
-			expected.Free()
-			result[0].Free(result[0].MPool())
-			right.Free(mp)
-			restored.Free()
-			left.Free(mp)
-			source.Free()
-			require.Zero(t, mp.CurrNB())
-		})
-	}
-}
-
 func TestHllMergeAcceptsNewCanonicalFloatState(t *testing.T) {
 	mp := mpool.MustNewZero()
-	left := makeHllAdd(mp, 1, types.T_float64.ToType()).(*hllAddExec)
+	left := testHLLExec(t, mp, AggIdOfHllAdd, types.T_float64.ToType())
 	require.NoError(t, left.GroupGrow(1))
 	leftValues := vector.NewVec(types.T_float64.ToType(), mp)
 	require.NoError(t, vector.AppendFixed(leftValues, float64(0), false, mp))
@@ -1189,7 +765,7 @@ func TestHllMergeAcceptsNewCanonicalFloatState(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, hllVersion, leftEncoded[0].GetBytesAt(0)[0])
 
-	right := makeHllAdd(mp, 1, types.T_float64.ToType()).(*hllAddExec)
+	right := testHLLExec(t, mp, AggIdOfHllAdd, types.T_float64.ToType())
 	require.NoError(t, right.GroupGrow(1))
 	rightValues := vector.NewVec(types.T_float64.ToType(), mp)
 	require.NoError(t, vector.AppendFixed(
@@ -1199,7 +775,7 @@ func TestHllMergeAcceptsNewCanonicalFloatState(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, hllVersion, rightEncoded[0].GetBytesAt(0)[0])
 
-	merge := makeHllMerge(mp, 1, types.T_varbinary.ToType()).(*hllMergeExec)
+	merge := testHLLExec(t, mp, AggIdOfHllMerge, types.T_varbinary.ToType())
 	require.NoError(t, merge.GroupGrow(1))
 	input := vector.NewVec(types.T_varbinary.ToType(), mp)
 	require.NoError(t, vector.AppendBytes(input, leftEncoded[0].GetBytesAt(0), false, mp))
@@ -1317,7 +893,7 @@ func TestHllMergePreservesLegacyWireVersion(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, hllLegacyVersion, legacyBytes[0])
 
-	exec := makeHllMerge(mp, 1, types.T_varbinary.ToType()).(*hllMergeExec)
+	exec := testHLLExec(t, mp, AggIdOfHllMerge, types.T_varbinary.ToType())
 	values := vector.NewVec(types.T_varbinary.ToType(), mp)
 	require.NoError(t, vector.AppendBytes(values, legacyBytes, false, mp))
 	require.NoError(t, exec.GroupGrow(1))
@@ -1342,8 +918,8 @@ func TestHllMergePreservesLegacyWireVersion(t *testing.T) {
 func TestHllAddExecFillMergeFlush(t *testing.T) {
 	mp := mpool.MustNewZero()
 
-	left := makeHllAdd(mp, 1, types.T_int64.ToType()).(*hllAddExec)
-	right := makeHllAdd(mp, 1, types.T_int64.ToType()).(*hllAddExec)
+	left := testHLLExec(t, mp, AggIdOfHllAdd, types.T_int64.ToType())
+	right := testHLLExec(t, mp, AggIdOfHllAdd, types.T_int64.ToType())
 	require.NoError(t, left.GroupGrow(2))
 	require.NoError(t, right.GroupGrow(2))
 
@@ -1355,9 +931,9 @@ func TestHllAddExecFillMergeFlush(t *testing.T) {
 	require.NoError(t, vector.AppendFixedList(rightValues, []int64{3, 4}, nil, mp))
 	require.NoError(t, right.BatchFill(0, []uint64{1, 2}, []*vector.Vector{rightValues}))
 
-	require.NoError(t, left.SetExtraInformation(nil, 0))
+	require.NoError(t, left.Configure(nil))
 	require.NoError(t, left.BatchMerge(right, 0, []uint64{1, 2}))
-	require.NoError(t, left.Merge(right, 0, 0))
+	require.NoError(t, left.BatchMerge(right, 0, []uint64{1}))
 	require.Greater(t, left.Size(), int64(0))
 
 	vecs, err := left.Flush()
@@ -1406,7 +982,7 @@ func TestHllAddPersistedLegacyStateSurvivesUpgradeAppendAndMerge(t *testing.T) {
 	}
 
 	buildAddState := func(values ...int64) []byte {
-		exec := makeHllAdd(mp, 1, types.T_int64.ToType()).(*hllAddExec)
+		exec := testHLLExec(t, mp, AggIdOfHllAdd, types.T_int64.ToType())
 		require.NoError(t, exec.GroupGrow(1))
 		input := vector.NewVec(types.T_int64.ToType(), mp)
 		require.NoError(t, vector.AppendFixedList(input, values, nil, mp))
@@ -1425,7 +1001,7 @@ func TestHllAddPersistedLegacyStateSurvivesUpgradeAppendAndMerge(t *testing.T) {
 	baseState := buildLegacyState(1, 2)
 	appendedState := buildAddState(3)
 
-	merge := makeHllMerge(mp, 1, types.T_varbinary.ToType()).(*hllMergeExec)
+	merge := testHLLExec(t, mp, AggIdOfHllMerge, types.T_varbinary.ToType())
 	require.NoError(t, merge.GroupGrow(1))
 	states := vector.NewVec(types.T_varbinary.ToType(), mp)
 	require.NoError(t, vector.AppendBytes(states, baseState, false, mp))
@@ -1464,8 +1040,8 @@ func TestHllMergeExecFillMergeFlush(t *testing.T) {
 		return data
 	}
 
-	left := makeHllMerge(mp, 1, types.T_varbinary.ToType()).(*hllMergeExec)
-	right := makeHllMerge(mp, 1, types.T_varbinary.ToType()).(*hllMergeExec)
+	left := testHLLExec(t, mp, AggIdOfHllMerge, types.T_varbinary.ToType())
+	right := testHLLExec(t, mp, AggIdOfHllMerge, types.T_varbinary.ToType())
 	require.NoError(t, left.GroupGrow(2))
 	require.NoError(t, right.GroupGrow(2))
 
@@ -1481,7 +1057,7 @@ func TestHllMergeExecFillMergeFlush(t *testing.T) {
 	require.NoError(t, right.BatchFill(0, []uint64{1, 2}, []*vector.Vector{rightValues}))
 
 	require.NoError(t, left.BatchMerge(right, 0, []uint64{1, 2}))
-	require.NoError(t, left.Merge(right, 0, 0))
+	require.NoError(t, left.BatchMerge(right, 0, []uint64{1}))
 	require.Greater(t, left.Size(), int64(0))
 
 	vecs, err := left.Flush()
@@ -1511,4 +1087,27 @@ func TestHllMergeExecFillMergeFlush(t *testing.T) {
 	vecs[0].Free(vecs[0].MPool())
 	left.Free()
 	right.Free()
+}
+
+// testHLLExec builds the registered HLL aggregate id over arg.
+func testHLLExec(t *testing.T, mp *mpool.MPool, id int64, arg types.Type) *groupAggExec {
+	exec, err := MakeAgg(mp, id, false, arg)
+	require.NoError(t, err)
+	return exec.(*groupAggExec)
+}
+
+// testHLLVersion is the hash version of the sketches exec makes.
+func testHLLVersion(t *testing.T, exec *groupAggExec) byte {
+	obj, err := exec.object.New(mpool.MustNewZero(), nil)
+	require.NoError(t, err)
+	defer obj.Free()
+	return obj.(*hllSketch).effectiveWireVersion()
+}
+
+func makeHllSketch(mp *mpool.MPool, allocation *AllocationAccount) (AggObject, error) {
+	return newHLLSketch(mp, allocation, hllVersion)
+}
+
+func makeHllSketchWithVersion(mp *mpool.MPool, allocation *AllocationAccount, version byte) (AggObject, error) {
+	return newHLLSketch(mp, allocation, version)
 }

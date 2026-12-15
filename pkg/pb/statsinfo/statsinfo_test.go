@@ -21,6 +21,9 @@ import (
 
 func TestByteRangeWireAndMerge(t *testing.T) {
 	original := &StatsInfo{TableCnt: 4, ByteRangeMap: map[string]*ByteRangeDistribution{"c": {Version: 1, TypeId: 61, Charset: 1, CollationVersion: 2, TableVersion: 3, ColumnSeqnum: 4, PopulationRows: 4, SampleRows: 4, CompleteSample: true, Values: [][]byte{{}, {0, 255}, []byte("duplicate"), []byte("duplicate")}}}}
+	original.JoinDistribution = &ExactJoinDistribution{Version: 1, TableVersion: 3, PopulationRows: 4,
+		Columns: []*JoinColumnDistribution{{Name: "id", Seqnum: 4, TypeId: 4,
+			Values: []*JoinKeyFrequency{{Key: 7, Count: 4}}}}}
 	raw, err := original.Marshal()
 	require.NoError(t, err)
 	var decoded StatsInfo
@@ -29,10 +32,13 @@ func TestByteRangeWireAndMerge(t *testing.T) {
 	require.Equal(t, len(raw), original.ProtoSize())
 	decoded.Merge(&StatsInfo{TableCnt: 1})
 	require.Empty(t, decoded.ByteRangeMap)
+	require.Nil(t, decoded.JoinDistribution)
 	require.NotEmpty(t, original.ByteRangeMap)
+	require.NotNil(t, original.JoinDistribution)
 	legacy := &StatsInfo{TableCnt: 5}
 	raw, err = legacy.Marshal()
 	require.NoError(t, err)
 	require.NoError(t, decoded.Unmarshal(raw))
 	require.Empty(t, decoded.ByteRangeMap)
+	require.Nil(t, decoded.JoinDistribution)
 }

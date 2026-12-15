@@ -430,21 +430,62 @@ type IOVectorCache interface {
 
 var slowCacheReadThreshold = time.Second * 0
 
+// Only optional caches are invalidated here. Retire disk sources before
+// memory values so in-flight reads cannot leave stale data newly visible.
+func invalidateFileCaches(ctx context.Context, paths []string, disk *DiskCache, memory *MemCache, release func(), storageErr error) error {
+	canonical, cacheErr := canonicalFilePaths(paths)
+	if cacheErr == nil {
+		if disk != nil {
+			cacheErr = disk.deletePrepared(context.WithoutCancel(ctx), canonical, release)
+		}
+		if memory != nil {
+			cacheErr = errors.Join(cacheErr, memory.DeletePaths(ctx, canonical))
+		}
+	}
+	if cacheErr == nil {
+		return storageErr
+	}
+	if storageErr == nil {
+		return cacheErr
+	}
+	return errors.Join(storageErr, cacheErr)
+}
+
 func readCache(ctx context.Context, cache IOVectorCache, vector *IOVector) error {
+	return readCacheWith(ctx, cache, vector, cache.Read)
+}
+
+func readFileCache(ctx context.Context, cache IOVectorCache, vector *IOVector) error {
+	read := cache.Read
+	switch c := cache.(type) {
+	case *MemCache:
+		read = func(ctx context.Context, v *IOVector) error { return c.readValues(ctx, v, false) }
+	case *RemoteCache:
+		read = func(ctx context.Context, v *IOVector) error { return c.readValues(ctx, v, false) }
+	}
+	return readCacheWith(ctx, cache, vector, read)
+}
+
+func readCacheWith(caller context.Context, cache IOVectorCache, vector *IOVector, read func(context.Context, *IOVector) error) error {
 	if vector.allDone() {
 		return nil
 	}
 
+	ctx := caller
 	if slowCacheReadThreshold > 0 {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeoutCause(ctx, slowCacheReadThreshold, moerr.CauseReadCache)
 		defer cancel()
 	}
 
-	err := cache.Read(ctx, vector)
+	err := read(ctx, vector)
 	if err != nil {
 
 		if errors.Is(err, context.DeadlineExceeded) {
+			// Only a cache-local timeout permits fallback to another source.
+			if callerErr := caller.Err(); callerErr != nil {
+				return callerErr
+			}
 			LogEvent(ctx, str_read_cache_exceed_deadline)
 			err = moerr.AttachCause(ctx, err)
 			logutil.Warn("cache read exceed deadline",
@@ -453,7 +494,6 @@ func readCache(ctx context.Context, cache IOVectorCache, vector *IOVector) error
 				zap.Any("path", vector.FilePath),
 				zap.Any("entries", vector.Entries),
 			)
-			// safe to ignore
 			return nil
 		}
 

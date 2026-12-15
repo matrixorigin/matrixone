@@ -36,7 +36,7 @@ func TestConstructVectorMatmulConfig(t *testing.T) {
 	queries := plan2.MakePlan2StringConstExprWithType(`[[1,0,0,0]]`)
 	options := plan2.MakePlan2StringConstExprWithType(`{"mode":"cpu"}`)
 	call := func(args ...*plan.Expr) ([]*plan.Expr, []byte, error) {
-		return constructAggregateConfigWithError(&plan.Function{
+		return constructTestAggregateConfigWithError(&plan.Function{
 			Func: &plan.ObjectRef{ObjName: plan2.NameVectorMatmul},
 			Args: args,
 		}, proc)

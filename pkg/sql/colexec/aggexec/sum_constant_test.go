@@ -47,6 +47,7 @@ func TestGroupSumConstantVectorWithStaleNulls(t *testing.T) {
 					continue
 				}
 				t.Run(fmt.Sprintf("%s/%s/%d", arg.typ.String(), groups, rows), func(t *testing.T) {
+					t.Parallel()
 					checkSumConstant(t, arg.typ, arg.value(1), groups, rows)
 				})
 			}

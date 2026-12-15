@@ -23,6 +23,9 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/common/docfilter"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/membershipcollect"
+
 	"github.com/matrixorigin/matrixone/pkg/common/hashmap"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
@@ -112,6 +115,9 @@ type container struct {
 	runtimeFilterDone bool
 	diagnosticsLogged bool
 	hashmapBuilder    HashmapBuilder
+	membership        membershipBuild
+	// joinMembership is the membership share the join map takes instead of a hash map.
+	joinMembership docfilter.MembershipFilter
 	// Build owns the dormant named-file bundle until JoinMap publication wins;
 	// after that JoinMap/SpillEngine owns it and invokes release exactly once.
 	spillBundle    *spillFileBundle
@@ -170,18 +176,17 @@ type spillFileBundle struct {
 }
 
 type spillFileEntry struct {
-	file           *os.File
-	fdToken        *process.ExecutionSpillFDReservation
-	cacheToken     *process.ExecutionTransientMemoryReservation
-	diskToken      *process.ExecutionSpillDiskReservation
-	fs             fileservice.MutableFileService
-	name           string
-	created        bool
-	cacheAttempted bool
-	rows           int64
-	bytes          uint64
-	bucket         int
-	writeCache     spillio.SequentialWriteCache
+	file       *os.File
+	fdToken    *process.ExecutionSpillFDReservation
+	cacheToken *process.ExecutionTransientMemoryReservation
+	diskToken  *process.ExecutionSpillDiskReservation
+	fs         fileservice.MutableFileService
+	name       string
+	created    bool
+	rows       int64
+	bytes      uint64
+	bucket     int
+	writeCache spillio.SequentialWriteCache
 }
 
 func (b *spillFileBundle) release() (err error) {
@@ -277,19 +282,6 @@ func (b *spillFileBundle) openFile(
 	entry.file = file
 	entry.fdToken = token
 	entry.created = true
-	if !entry.cacheAttempted {
-		entry.cacheAttempted = true
-		// Optional page cache must not crowd tiny recovery envelopes. Admit
-		// its full capacity before the first write; refusal keeps the old
-		// small window and cannot prevent draining a build to spill.
-		const cacheBytes = uint64(4 << 20)
-		if budget.Cap()/128 >= cacheBytes {
-			entry.cacheToken, _ = budget.ReserveTransientMemory(cacheBytes)
-			if entry.cacheToken != nil {
-				entry.writeCache = spillio.NewSequentialWriteCache(int64(cacheBytes))
-			}
-		}
-	}
 	return file, nil
 }
 
@@ -323,32 +315,40 @@ func (b *spillFileBundle) closeFile(bucket int) error {
 	return err
 }
 
-func (b *spillFileBundle) growDisk(bucket int, budget *process.ExecutionResourceGeneration, bytes uint64) (uint64, bool, error) {
+func (b *spillFileBundle) admitWrite(bucket int, budget *process.ExecutionResourceGeneration, size uint64) error {
 	if b == nil || budget == nil || bucket < 0 || bucket >= spillNumBuckets {
-		return 0, false, process.ErrExecutionResourceInvalid
+		return process.ErrExecutionResourceInvalid
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.released {
-		return 0, false, process.ErrExecutionSpillReservationInactive
+		return process.ErrExecutionSpillReservationInactive
 	}
 	entry := b.entries[bucket]
 	if entry == nil {
-		return 0, false, process.ErrExecutionResourceInvalid
+		return process.ErrExecutionResourceInvalid
 	}
+	var err error
 	if entry.diskToken == nil {
-		token, err := budget.ReserveSpillDisk(bytes)
-		if err != nil {
-			return 0, false, err
+		entry.diskToken, err = budget.ReserveSpillDisk(size)
+	} else {
+		err = entry.diskToken.Grow(size)
+	}
+	if err != nil {
+		return err
+	}
+
+	// Only the append crossing the default window can benefit from a larger
+	// grant. If admission fails, continue with the bounded default.
+	const small = spillio.DefaultWriteCacheBytes
+	const large = 4 << 20
+	if entry.bytes <= small && size > small-entry.bytes && budget.Cap()/128 >= large {
+		entry.cacheToken, _ = budget.ReserveTransientMemory(large)
+		if entry.cacheToken != nil {
+			entry.writeCache.GrowWindow(large)
 		}
-		entry.diskToken = token
-		return 0, true, nil
 	}
-	old := entry.diskToken.Size()
-	if err := entry.diskToken.Grow(bytes); err != nil {
-		return 0, false, err
-	}
-	return old, false, nil
+	return nil
 }
 
 func (b *spillFileBundle) recordDiskWrite(
@@ -394,12 +394,10 @@ func (b *spillFileBundle) accountedFiles(
 	if b.released {
 		return nil, process.ErrExecutionSpillReservationInactive
 	}
-	// Submit all larger-window tails before waiting on any one bucket. Small
-	// files may not have crossed their batch threshold; serial Finish calls
-	// would otherwise turn the larger window into a synchronous I/O burst.
-	// Queued reader payloads never retain writer descriptors.
+	// Submit outstanding tails together before waiting on any one file.
+	// A small file may still have dirty pages without a larger window.
 	for _, entry := range b.entries {
-		if entry == nil || entry.cacheToken == nil {
+		if entry == nil || !entry.writeCache.HasPendingTail() {
 			continue
 		}
 		if entry.file != nil || entry.fdToken != nil {
@@ -500,11 +498,20 @@ func validateSpillFileSize(file *os.File, expected uint64) error {
 }
 
 type HashBuild struct {
+	// LocalDedupSpill is a coordinator-only proof. It does not change
+	// JoinMap routing and is deliberately absent from remote pipelines.
+	LocalDedupSpill bool
 	// DirectInput consumes a same-lane batch-only build through ExecYield
 	// checkpoints. Hash and spill builds keep their existing pipeline contract.
-	DirectInput                   bool
-	ctr                           container
-	NeedHashMap                   bool
+	DirectInput bool
+	ctr         container
+	NeedHashMap bool
+	// MembershipProbe marks a build whose join probes only for key presence: an exact
+	// integer membership replaces its hash map.
+	MembershipProbe bool
+	// MembershipGroup, when set, holds the membership keys its collectors gathered
+	// from the build pipelines; the hash build then does not collect them.
+	MembershipGroup               *membershipcollect.Group
 	HashOnPK                      bool
 	NeedBatches                   bool
 	NeedAllocateSels              bool
@@ -835,6 +842,11 @@ func (hashBuild *HashBuild) Reset(proc *process.Process, pipelineFailed bool, er
 		}
 	}
 
+	hashBuild.ctr.membership.release()
+	hashBuild.ctr.releaseJoinMembership()
+	if hashBuild.MembershipGroup != nil {
+		hashBuild.MembershipGroup.Reset()
+	}
 	hashBuild.ctr.hashmapBuilder.Reset(proc, !mapSucceed)
 	hashBuild.ctr.dropSpillScratchBuffers()
 	// Only clean up build files when the join map was NOT successfully sent.
@@ -881,6 +893,11 @@ func (hashBuild *HashBuild) Free(proc *process.Process, pipelineFailed bool, err
 	hashBuild.LocalDomain = nil
 	_ = hashBuild.cleanupSpillFiles()
 	hashBuild.ctr.spillFS = nil
+	hashBuild.ctr.membership.release()
+	hashBuild.ctr.releaseJoinMembership()
+	if hashBuild.MembershipGroup != nil {
+		hashBuild.MembershipGroup.Free()
+	}
 	hashBuild.ctr.hashmapBuilder.Free(proc)
 	hashBuild.ctr.freeSpillExprExecs()
 	hashBuild.ctr.dropSpillScratchBuffers()
@@ -981,9 +998,6 @@ func (hb *HashmapBuilder) CleanCopiedBatchAt(idx int, proc *process.Process) err
 			hb.Batches.MemSize += int64(bat.Size())
 		}
 	}
-	if len(hb.Batches.Buf) == 0 {
-		hb.retainedSpillTailSelected = 0
-	}
 	return nil
 }
 
@@ -1017,7 +1031,6 @@ func (hb *HashmapBuilder) DrainCopiedBatches(
 	}
 	hb.Batches.Buf = nil
 	hb.Batches.MemSize = 0
-	hb.retainedSpillTailSelected = 0
 	return nil
 }
 

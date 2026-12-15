@@ -119,8 +119,7 @@ func (builder *QueryBuilder) membershipAggregate(id int32, owners map[int32]int)
 func (builder *QueryBuilder) membershipAggregateTotal(expr *plan.Expr) bool {
 	fn := expr.GetF()
 	if fn == nil || fn.Func == nil || len(fn.Args) != 1 || fn.Args[0].GetCol() == nil ||
-		uint64(fn.Func.Obj)&function.Distinct != 0 || len(fn.AggConfig) != 0 ||
-		fn.AggConfigType != plan.AggregateConfigType_AGG_CONFIG_NONE {
+		uint64(fn.Func.Obj)&function.Distinct != 0 || fn.AggConfig != nil {
 		return false
 	}
 	id, _ := function.DecodeOverloadID(fn.Func.Obj)

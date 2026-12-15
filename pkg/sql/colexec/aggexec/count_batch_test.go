@@ -15,6 +15,7 @@
 package aggexec
 
 import (
+	"fmt"
 	"math"
 	"strings"
 	"testing"
@@ -70,13 +71,7 @@ func TestCountBatchDenseState(t *testing.T) {
 			}
 			// Preserve existing int64 addition at the wrap boundary as well as
 			// chunk/offset/skip handling. Expected counts do not use BatchFill.
-			var state *aggExec
-			switch typed := exec.(type) {
-			case *countStarExec:
-				state = &typed.aggExec
-			case *countColumnExec:
-				state = &typed.aggExec
-			}
+			state := &exec.(*groupAggExec).aggExec
 			chunkArr[int64](state.state[0].vecs[0])[0] = math.MaxInt64
 			want := make([]int64, count)
 			want[0] = math.MaxInt64
@@ -147,7 +142,11 @@ func TestCountFillMatchesRowCount(t *testing.T) {
 				}
 				for _, order := range []string{"mixed", "runs", "long runs"} {
 					for _, tc := range unmatchedOffsets {
-						checkCountFill(t, mode, groupCount, rows, order, tc.unmatched, tc.offset)
+						name := fmt.Sprintf("%s/groups=%d/rows=%d/%s/unmatched=%t/offset=%d", mode, groupCount, rows, order, tc.unmatched, tc.offset)
+						t.Run(name, func(t *testing.T) {
+							t.Parallel()
+							checkCountFill(t, mode, groupCount, rows, order, tc.unmatched, tc.offset)
+						})
 					}
 				}
 			}

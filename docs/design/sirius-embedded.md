@@ -64,6 +64,159 @@ Keep existing standalone C++/DuckDB interfaces working; only the new embedded
 path replaces materialized collection.
 
 
+### Dictionary-coded input
+
+Owning issue: #34541; MatrixOne PR #34548, Sirius PR matrixorigin/sirius#39.
+
+**Problem.** Low-cardinality columns are dictionary-coded (DICT) in the block
+cache and on disk: TPC-H `l_shipmode`, `l_quantity` (DECIMAL64, every lineitem
+block), `o_orderpriority`, `p_type`. The Sirius reader expanded every such
+column row by row in the block loader before publication, so MO copied, and
+the PCIe link carried, the expanded rows.
+
+**Invariant.** The rows Sirius decodes from a coded column are the rows MO
+would have published flat, in order, with the same NULLs. Nothing else
+downstream of input decoding changes.
+
+**Negotiation.** Sirius advertises `SIRIUS_CAP_MO_DICT` (64). MO publishes DICT
+only when the engine advertises it together with `SIRIUS_CAP_STRING_OFFSETS`;
+otherwise every column is published flat, as before. The class is additive and
+capability-gated, so the embedding ABI version stays 1: an older MO never sends
+it, and an older Sirius never receives it.
+
+**Wire format.** Vector class `SIRIUS_VECTOR_DICT` (4):
+
+- `data` holds one `uint8` code per row. The NULL bitmap is the same as for the
+  other classes, and a NULL row's code is ignored.
+- `area` is the dictionary, at most 256 entries. A fixed-width column stores
+  the entries' values. A string column stores n+1 `uint32` offsets relative to
+  the area (the first is 4(n+1)), then the entries' bytes. A RuneX column's
+  entries are its text.
+
+Every publication carries its own dictionary; there is no dictionary state
+across leases.
+
+**Validation (Sirius).** Before accepting a publication, Sirius checks:
+
+- the dictionary's size, and that string offsets are monotonic and inside the
+  area;
+- that every non-NULL code is below the entry count.
+
+The input summary counts only the bytes of entries that rows reference. An
+entry longer than the input window is `RESOURCE_EXHAUSTED`. A rejected
+publication leaves the lease with MO, as for every class. Decoding uses each
+slice's own dictionary to produce flat cuDF columns, so operators downstream
+are unchanged.
+
+**Which reads keep DICT (MO).** Only unfiltered whole-block reads of the Sirius
+reader keep DICT (`ioutil.WithDictOutput`). A scan with filters reads flat:
+MO's filter would read the dictionary row by row, and its selection flattens
+the vector anyway. The block copy (`vector.CopyDict`) is an owned copy of the
+codes and the dictionary. It is exactly sized: capacity left by an earlier,
+larger block or dictionary is freed, not kept.
+
+**Coalescer state and accounting.** Each shard column keeps one merged
+dictionary of at most 256 entries:
+
+- Codes, entry values, string offsets and the published string dictionary all
+  live in buffers from the producer's mpool, reserved before any row changes,
+  like the other staging buffers.
+- Lookup by value goes through a fixed 512-slot index of codes (1 KiB per
+  column) whose keys are the entries already in those buffers, so no value is
+  copied to the Go heap.
+- The other Go-heap state per column is bounded by the 256-entry limit: a
+  256-byte remap, the batch's entry slices, and at most 254 RuneX entries'
+  text.
+
+A shard publishes early when a coded column meets a flat batch, or when merging
+would exceed 256 entries. A coded batch that joins a flat column is expanded.
+Leases are sized by the bytes their columns expand to, so a coded lease holds
+the rows a flat one would, and Sirius plans it the same way.
+
+**Alternatives.**
+
+- Expanding on the CPU is the status quo.
+- One dictionary per query would need a shared dictionary identity across
+  blocks, which the cache does not have: each block has its own.
+- Keeping DICT through filtered scans needs the filter to keep codes. It is
+  deferred until it is measured.
+
+**Evidence.** On TPC-H SF100 warm, on the same data and build base with only
+this change, the total went from 48.7 s to 47.0 s: Q9 −21%, Q5 −19%, Q17
+−13%, and every other query within about ±5%. All results matched.
+
+**Status.** Proposed. Approval of this revision is recorded in PR #34548.
+
+### utf8mb4_general_ci ordering and LIKE
+
+Owning issue: #34593; Sirius PR matrixorigin/sirius#40.
+
+**Problem.** MO orders `utf8mb4_general_ci` text by collation weights
+(`collation.CompareGeneralCI`: case-folded, accents of Latin letters folded,
+PAD SPACE) and matches it with LIKE on folded weights. Sirius compares bytes.
+Since #34539 MO therefore keeps such a sort key or LIKE subject on the CPU, and
+TPC-H text columns carry this collation: 10 queries have a text ORDER BY key
+and Q14 a LIKE on `p_type`, so half of TPC-H could not run on Sirius.
+
+**Invariant.** A sort over a general_ci key orders rows exactly as MO's sort
+would (ties may come in any order, as on the CPU), and LIKE over a general_ci
+subject returns exactly MO's result, for every byte string, including
+malformed UTF-8. Scalar comparisons, grouping and `prefix_eq` keep the byte
+domain in MO and stay unchanged.
+
+**Negotiation.** Sirius advertises `SIRIUS_CAP_MO_GENERAL_CI` (128). Without it
+MO keeps declining as before. The unicode_ci collations, which weigh some
+characters as several elements, stay declined.
+
+**Functions.** Two scalar functions, VARCHAR to VARCHAR, NULL for NULL,
+registered by name in the embedded DuckDB catalog and run on the GPU:
+
+- `mo_general_ci_fold(s)`: the UTF-8 encoding of each character's weight, a
+  malformed byte weighing as U+10000. This is `collation.AppendGeneralCIFold`.
+- `mo_general_ci_sort_key(s)`: bytes whose byte order is `CompareGeneralCI`.
+  Trailing spaces are dropped. Each weight above the space weight is its UTF-8
+  encoding (bytes 0x21 and up, in weight order); a weight below it (the
+  control characters) is 0x01 then the weight; the end is 0x03. Under PAD
+  SPACE a space compares with whatever the other value has at that position,
+  and the result depends on the first non-space weight after the run, so each
+  space is 0x02 when that weight is below the space weight and 0x04 when it is
+  above. The order below-space < space-before-lower < end <
+  space-before-higher < above-space is exactly how each position compares.
+
+**Weight table.** Sirius's table is generated from MO's and pinned on both
+sides by one digest (FNV-1a 64 over the 16-bit weights of U+0000..U+FFFF); a
+change to either table fails a test until both are regenerated. Decoding
+follows Go's `utf8.DecodeRune`, so malformed input weighs the same on both
+sides.
+
+**Export (MO).** A general_ci sort key is sent as
+`mo_general_ci_sort_key(key)`. A general_ci LIKE becomes
+`LIKE(mo_general_ci_fold(subject), pattern)`, where MO folds the pattern.
+Sirius's LIKE has no escape character, so every exported LIKE, folded or not,
+needs a literal pattern (or the binder's cast of one): MO rewrites its `\`
+escapes there, and declines a pattern whose escaped literal is `%` or `_`. A
+pattern known only at run time cannot be rewritten and is declined. Before this
+change a plain-text pattern with `\`, literal or not, reached Sirius unchanged
+and meant something else there.
+
+**Alternatives.**
+
+- Sorting on the CPU above a GPU subtree needs a plan split the embedded path
+  does not have, and leaves LIKE unsolved.
+- `upper`/`lower` differ from general_ci for accented letters and multi-character
+  case mappings.
+- Sorting by the folded text alone is wrong for control characters under PAD
+  SPACE.
+
+**Evidence.** On TPC-H SF100 warm, all 22 queries ran on Sirius (88 of 88
+executions without fallback) and every result matched. The 11 newly eligible
+queries took 21.3 s on the GPU path, against 21.2 s for the same queries before
+#34539 declined them (when they ran there with byte semantics). The other
+queries are unchanged when run alone (Q13: 1.02 s on both builds); in the
+suite, Q13 is 0.9 s slower because Q12 before it now runs on the GPU.
+
+**Status.** Proposed. Approval of this revision is recorded in its PR.
+
 ## Capacity and scheduling
 
 | Resource | Initial default or limit |
@@ -111,6 +264,8 @@ every exit. Native credit is still acquired before the copy into native
 memory. Publishers wait for credit under the producer's pipeline context, which
 a failed scan worker cancels, so a sibling blocked in acquisition returns
 before the parallel scope joins its workers.
+A dictionary-coded column's coalescer state follows the same rule, as
+described in Dictionary-coded input.
 
 1. MO acquires native capacity before allocation/copy.
 2. Bounded coalescing creates a GPU source unit on downstream demand.

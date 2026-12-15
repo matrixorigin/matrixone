@@ -114,11 +114,104 @@ func TestRestorePublicationsRejectsMissingTarget(t *testing.T) {
 	bh.init()
 	bh.sql2result[getAccountIdNamesSql] = newMrsForRestoreStringRows(nil, nil)
 	pub := &pubsub.PubInfo{PubAccountId: 1, PubAccountName: "publisher", PubName: "p"}
-	require.ErrorContains(t, createPubs(t.Context(), "", bh, "s", 42, []*pubsub.PubInfo{pub}), "target account publisher does not exist")
+	require.ErrorContains(t, createPubs(t.Context(), "", bh, "s", 42, []*pubsub.PubInfo{pub}, nil), "target account publisher does not exist")
 	require.Equal(t, []string{getAccountIdNamesSql}, bh.executedSQLs)
 	failure := errors.New("account lookup failed")
 	bh.sql2err[getAccountIdNamesSql] = failure
-	require.ErrorIs(t, createPubs(t.Context(), "", bh, "s", 42, []*pubsub.PubInfo{pub}), failure)
+	require.ErrorIs(t, createPubs(t.Context(), "", bh, "s", 42, []*pubsub.PubInfo{pub}, nil), failure)
+}
+
+func TestCheckAccountPublicationRestoreGeneration(t *testing.T) {
+	const historical = getAllPubInfoSql + " {MO_TS = 42} where account_id = 10 order by pub_name"
+	bh := &backgroundExecTest{}
+	bh.init()
+	bh.sql2result[historical] = newMrsForSqlForGetPubs([][]interface{}{
+		{int64(10), "publisher", "p", "app", uint64(300), "*", "subscriber", "", nil, uint64(2), uint64(0), ""},
+	})
+	ctx := t.Context()
+	require.NoError(t, checkAccountPublicationRestoreGeneration(ctx, bh, "publisher", "clone", 10, 20, true, 42))
+	require.NoError(t, checkAccountPublicationRestoreGeneration(ctx, bh, "publisher", "publisher", 10, 10, true, 42))
+	require.Empty(t, bh.executedSQLs)
+
+	require.ErrorContains(t, checkAccountPublicationRestoreGeneration(ctx, bh, "publisher", "publisher", 10, 20, true, 42),
+		"cannot restore publication p: publisher account identity changed")
+	require.Equal(t, []string{historical}, bh.executedSQLs)
+	require.Equal(t, []uint32{0}, bh.executionAccountIDs)
+
+	bh.sql2result[historical] = newMrsForSqlForGetPubs(nil)
+	require.NoError(t, checkAccountPublicationRestoreGeneration(ctx, bh, "publisher", "publisher", 10, 0, false, 42))
+	bh.sql2err[historical] = context.Canceled
+	require.ErrorIs(t, checkAccountPublicationRestoreGeneration(ctx, bh, "publisher", "publisher", 10, 0, false, 42), context.Canceled)
+}
+
+func TestPrepareAccountPublicationRestoreValidatesHistoricalGrant(t *testing.T) {
+	const historical = getAllPubInfoSql + " {MO_TS = 42} where account_id = 10 order by pub_name"
+	const historicalDB = "select datname from mo_catalog.mo_database {MO_TS = 42} where account_id = 10 and dat_id = 300 and datname = 'app'"
+	const historicalSubscriber = "select account_id from mo_catalog.mo_account {MO_TS = 42} where account_name = 'subscriber'"
+	const subscriberLock = "select account_id from mo_catalog.mo_account where account_id in (30)"
+	current := fmt.Sprintf(getPubInfoSql, 10) + " order by update_time desc, created_time desc"
+
+	for _, tc := range []struct {
+		name       string
+		scope      string
+		dbExists   bool
+		subscriber bool
+		oldID      int64
+		lockErr    error
+		wantErr    string
+		wantSQL    []string
+	}{
+		{"all subscribers", pubsub.AccountAll, true, false, 0, nil, "",
+			[]string{historical, getAccountIdNamesSql, historicalDB, current}},
+		{"matching subscriber", "subscriber", true, true, 30, nil, "",
+			[]string{historical, getAccountIdNamesSql, historicalDB, historicalSubscriber, subscriberLock, current}},
+		{"database outside publisher", "subscriber", false, true, 30, nil, "historical database is outside the account restore",
+			[]string{historical, getAccountIdNamesSql, historicalDB}},
+		{"missing subscriber", "subscriber", true, false, 30, nil, "subscriber account subscriber no longer exists",
+			[]string{historical, getAccountIdNamesSql, historicalDB}},
+		{"recreated subscriber", "subscriber", true, true, 31, nil, "subscriber account subscriber identity changed",
+			[]string{historical, getAccountIdNamesSql, historicalDB, historicalSubscriber}},
+		{"canceled while locking", "subscriber", true, true, 30, context.Canceled, "",
+			[]string{historical, getAccountIdNamesSql, historicalDB, historicalSubscriber, subscriberLock}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bh := &backgroundExecTest{}
+			bh.init()
+			bh.sql2result[historical] = newMrsForSqlForGetPubs([][]interface{}{
+				{int64(10), "publisher", "p", "app", uint64(300), "*", tc.scope, "", nil, uint64(2), uint64(0), ""},
+			})
+			bh.sql2result[historicalDB] = newMrsForRestoreStringRows(nil, nil)
+			bh.sql2result[getAccountIdNamesSql] = newMrsForGetAllAccounts(nil)
+			bh.sql2result[current] = newMrsForSqlForGetPubs(nil)
+			if tc.dbExists {
+				bh.sql2result[historicalDB] = newMrsForRestoreStringRows([]string{"datname"}, [][]interface{}{{"app"}})
+			}
+			if tc.subscriber {
+				bh.sql2result[getAccountIdNamesSql] = newMrsForGetAllAccounts([][]interface{}{
+					{int64(30), "subscriber", "open", uint64(1), nil},
+				})
+			}
+			bh.sql2result[historicalSubscriber] = newMrsForRestoreStringRows([]string{"account_id"}, [][]interface{}{{tc.oldID}})
+			mockPublicationTargetRows(bh, 30)
+			bh.sql2err[subscriberLock] = tc.lockErr
+
+			pubs, err := prepareAccountPublicationRestore(t.Context(), bh, 10, 10, 42)
+			switch {
+			case tc.lockErr != nil:
+				require.ErrorIs(t, err, tc.lockErr)
+				require.Empty(t, pubs)
+			case tc.wantErr != "":
+				require.ErrorContains(t, err, tc.wantErr)
+				require.Empty(t, pubs)
+			default:
+				require.NoError(t, err)
+				require.Len(t, pubs, 1)
+				require.Equal(t, "p", pubs[0].PubName)
+				require.Equal(t, tc.scope, pubs[0].SubAccountsStr)
+			}
+			require.Equal(t, tc.wantSQL, bh.executedSQLs)
+		})
+	}
 }
 
 // Test_recreatePublicationsAfterDbRestoreTS pins #30610: a snapshot-time
@@ -187,10 +280,12 @@ func TestSnapshotDatabaseWorkerReportsRecreation(t *testing.T) {
 	for _, tc := range []struct {
 		name, failSQL string
 		externalFK    bool
+		bulkRestore   bool
 		wantRecreated bool
 	}{
 		{name: "recreated", wantRecreated: true},
-		{name: "external_fk_skipped", externalFK: true},
+		{name: "explicit_external_fk_rejected", externalFK: true},
+		{name: "bulk_external_fk_skipped", externalFK: true, bulkRestore: true},
 		{name: "master_check_failed", failSQL: masterSQL},
 		{name: "drop_failed", failSQL: dropDatabaseIfExistsSQL(db)},
 		{name: "create_failed", failSQL: createDatabaseIfNotExistsSQL(db)},
@@ -208,11 +303,18 @@ func TestSnapshotDatabaseWorkerReportsRecreation(t *testing.T) {
 			if tc.failSQL != "" {
 				bh.sql2err[tc.failSQL] = failure
 			}
-			recreated, err := restoreToDatabase(ctx, "", bh, "s", db, 0, map[string]*tableInfo{}, map[string]*tableInfo{}, ts, 0, false, nil, newPartialRestoreSource(nil))
-			if tc.failSQL == "" {
-				require.NoError(t, err)
-			} else {
+			var source *partialRestoreSource
+			if !tc.bulkRestore {
+				source = newPartialRestoreSource(nil)
+			}
+			recreated, err := restoreToDatabase(ctx, "", bh, "s", db, 0, map[string]*tableInfo{}, map[string]*tableInfo{}, ts, 0, false, nil, source)
+			switch {
+			case tc.externalFK && !tc.bulkRestore:
+				require.ErrorContains(t, err, "referenced by a foreign key constraint from another database")
+			case tc.failSQL != "":
 				require.ErrorIs(t, err, failure)
+			default:
+				require.NoError(t, err)
 			}
 			require.Equal(t, tc.wantRecreated, recreated)
 			if tc.externalFK {

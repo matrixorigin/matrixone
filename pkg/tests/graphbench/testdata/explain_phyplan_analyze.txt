@@ -1,0 +1,50 @@
+Overview:
+	MemoryUsage:66298B,  SpillSize:0B,  DiskI/O:0B,  NewWorkI/O:0B, AffectedRows: 0
+	S3List:0, S3Head:0, S3Put:0, S3Get:0, S3Delete:0, S3DeleteMul:0, S3InputEstByRows((0+0)/8192):0.0000 
+	CPU Usage: 
+		- Total CPU Time: 511709ns 
+		- CPU Time Detail: Parse(23125)+BuildPlan(257084)+Compile(44167)+PhyExec(32333)+PrepareRun(155000)-PreRunWaitLock(0)-PlanStatsIO(0)-IOAccess(0)-IOMerge(0)
+		- Permission Authentication Stats Array: [6 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0]
+	Query Build Plan Stage:
+		- CPU Time: 257084ns 
+		- S3List:0, S3Head:0, S3Put:0, S3Get:0, S3Delete:0, S3DeleteMul:0
+		- Build Plan Duration: 257084ns 
+		- Call Stats Duration: 16542ns 
+		- Call StatsInCache Duration: 0ns 
+		- Call Stats IO Consumption: 0ns 
+		- Call Stats S3List:0, S3Head:0, S3Put:0, S3Get:0, S3Delete:0, S3DeleteMul:0
+	Query Compile Stage:
+		- CPU Time: 44167ns 
+		- S3List:0, S3Head:0, S3Put:0, S3Get:0, S3Delete:0, S3DeleteMul:0
+		- Compile TableScan Duration: 5249ns 
+	Query Prepare Exec Stage:
+		- CPU Time: 155000ns 
+		- CompilePreRunOnce Duration: 17541ns 
+		- PreRunOnce WaitLock: 0ns 
+		- ScopePrepareTimeConsumed: 137459ns 
+		- BuildReader Duration: 16916ns 
+		- S3List:0, S3Head:0, S3Put:0, S3Get:0, S3Delete:0, S3DeleteMul:0
+	Query Execution Stage:
+		- CPU Time: 32333ns 
+		- S3List:0, S3Head:0, S3Put:0, S3Get:0, S3Delete:0, S3DeleteMul:0
+		- MemoryUsage: 66298B,  SpillSize: 0B,  DiskI/O: 0B,  NewWorkI/O:0B
+Physical Plan Deployment:
+Scope 1 (Magic: Remote, addr:127.0.0.1:10100, mcpu: 1, Receiver: []) PrepareTimeConsumed: 84334ns
+  DataSource: pgq_probe_explain.acct[id name]
+  Pipeline: └── output CallNum:2 TimeCost:167ns WaitTime:0ns InRows:2 OutRows:2 InSize:48bytes InBlock:0 OutSize:48bytes MemSize:0bytes SpillSize:0bytes SpillRows:0 ScanBytes:0bytes NetworkIO:0bytes DiskIO:0bytes 
+                └── projection CallNum:2 TimeCost:208ns WaitTime:0ns InRows:2 OutRows:2 InSize:48bytes InBlock:0 OutSize:48bytes MemSize:48bytes SpillSize:0bytes SpillRows:0 ScanBytes:0bytes NetworkIO:0bytes DiskIO:0bytes 
+                    └── hash join CallNum:2 TimeCost:1501ns WaitTime:125ns InRows:1 OutRows:2 InSize:28bytes InBlock:0 OutSize:48bytes MemSize:16449bytes SpillSize:0bytes SpillRows:0 ScanBytes:0bytes NetworkIO:0bytes DiskIO:0bytes 
+                        └── tablescan CallNum:2 TimeCost:666ns WaitTime:3751ns InRows:1 OutRows:1 InSize:28bytes InBlock:1 OutSize:28bytes MemSize:56bytes SpillSize:0bytes SpillRows:0 ScanBytes:28bytes NetworkIO:0bytes DiskIO:0bytes 
+  PreScopes: {
+    Scope 1 (Magic: Remote, addr:127.0.0.1:10100, mcpu: 1, Receiver: []) PrepareTimeConsumed: 47833ns
+      DataSource: pgq_probe_explain.xfer[src dst]
+      Pipeline: └── hash build CallNum:1 TimeCost:9542ns WaitTime:0ns InRows:3 OutRows:0 InSize:12bytes InBlock:0 OutSize:0bytes MemSize:16529bytes SpillSize:0bytes SpillRows:0 ScanBytes:0bytes NetworkIO:0bytes DiskIO:0bytes QueryHashBudgetCapBytes:41231686042 QueryHashBudgetPeakBytes:32988 QueryHashBudgetReserves:26 
+                    └── hash join CallNum:2 TimeCost:1792ns WaitTime:208ns InRows:3 OutRows:3 InSize:24bytes InBlock:0 OutSize:12bytes MemSize:16449bytes SpillSize:0bytes SpillRows:0 ScanBytes:0bytes NetworkIO:0bytes DiskIO:0bytes 
+                        └── tablescan CallNum:2 TimeCost:2541ns WaitTime:5959ns InRows:8 OutRows:3 InSize:64bytes InBlock:1 OutSize:24bytes MemSize:96bytes SpillSize:0bytes SpillRows:0 ScanBytes:64bytes NetworkIO:0bytes DiskIO:0bytes 
+      PreScopes: {
+        Scope 1 (Magic: Remote, addr:127.0.0.1:10100, mcpu: 1, Receiver: []) PrepareTimeConsumed: 5292ns
+          DataSource: pgq_probe_explain.acct[id name]
+          Pipeline: └── hash build CallNum:1 TimeCost:11250ns WaitTime:0ns InRows:1 OutRows:0 InSize:4bytes InBlock:0 OutSize:0bytes MemSize:16493bytes SpillSize:0bytes SpillRows:0 ScanBytes:0bytes NetworkIO:0bytes DiskIO:0bytes QueryHashBudgetCapBytes:41231686042 QueryHashBudgetPeakBytes:16728 QueryHashBudgetReserves:16 
+                        └── tablescan CallNum:2 TimeCost:4833ns WaitTime:11125ns InRows:6 OutRows:1 InSize:168bytes InBlock:1 OutSize:4bytes MemSize:178bytes SpillSize:0bytes SpillRows:0 ScanBytes:168bytes NetworkIO:0bytes DiskIO:0bytes 
+      }
+  }

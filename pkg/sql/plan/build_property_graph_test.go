@@ -104,6 +104,20 @@ func TestBuildCreatePropertyGraph(t *testing.T) {
 	require.ErrorContains(t, err, "expected CREATE PROPERTY GRAPH")
 }
 
+func TestBuildCreatePropertyGraphIdentifierLength(t *testing.T) {
+	compiler := newGraphTestCompiler(t, "create table t (id int primary key)")
+	limit := strings.Repeat("界", MaxIdentifierLength)
+	decl := func(alias, label string) string {
+		return "create property graph g vertex tables (t as `" + alias + "` key (id) label `" + label + "` no properties)"
+	}
+	_, err := buildGraphStatement(t, compiler, decl(limit, limit))
+	require.NoError(t, err)
+	for _, sql := range []string{decl(limit+"a", "l"), decl("v", limit+"b")} {
+		_, err := buildGraphStatement(t, compiler, sql)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrTooLongIdent), "%s: %v", sql, err)
+	}
+}
+
 // The declaration is checked against the base tables when the graph is
 // created. The cases follow PostgreSQL's create_property_graph.sql.
 func TestBuildCreatePropertyGraphChecksDeclaration(t *testing.T) {

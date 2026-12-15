@@ -1321,7 +1321,7 @@ func (r *CombinedRelData) SetBlockInfo(i int, blk *objectio.BlockInfo) {
 }
 
 func (r *CombinedRelData) GetBlockInfo(i int) objectio.BlockInfo {
-	panic("not implemented")
+	return *r.blocks.Get(i)
 }
 
 func (r *CombinedRelData) AppendBlockInfo(blk *objectio.BlockInfo) {

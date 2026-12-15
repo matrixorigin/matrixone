@@ -33,34 +33,47 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+const (
+	issue29208First  = "issue29208_copy_first"
+	issue29208Second = "issue29208_copy_second"
+)
+
 func TestIssue29208ConcurrentTenantCopyWithSnapshots(t *testing.T) {
 	runAuthenticatedClusterTest(t, func(cluster embed.Cluster) {
-		for _, owner := range []string{"cluster", "account", "none"} {
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		cn0, err := cluster.GetCNService(0)
+		require.NoError(t, err)
+		cn1, err := cluster.GetCNService(1)
+		require.NoError(t, err)
+		sys := openIssue277xxDB(t, cn0.GetServiceConfig().CN.Frontend.Port)
+		t.Cleanup(func() { sys.Close() })
+
+		// Only tenant provisioning is shared. Each scenario opens fresh sessions
+		// and creates the same new table on both CNs under different accounts.
+		issue29208CreateAccount(t, ctx, sys, issue29208First)
+		issue29208CreateAccount(t, ctx, sys, issue29208Second)
+		issue29208Visible(t, cn0, cn0)
+		issue29208Visible(t, cn0, cn1)
+		for _, owner := range []string{"none", "account", "cluster"} {
 			t.Run(owner, func(t *testing.T) {
-				testIssue29208ConcurrentTenantCopy(t, cluster, owner)
+				testIssue29208ConcurrentTenantCopy(t, sys, cn0, cn1, owner)
 			})
 		}
 	})
 }
 
-func testIssue29208ConcurrentTenantCopy(t *testing.T, cluster embed.Cluster, owner string) {
+func testIssue29208ConcurrentTenantCopy(t *testing.T, sys *sql.DB, cn0, cn1 embed.ServiceOperator, owner string) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	defer cancel()
-	cn0, err := cluster.GetCNService(0)
-	require.NoError(t, err)
-	cn1, err := cluster.GetCNService(1)
-	require.NoError(t, err)
-	sys := openIssue277xxDB(t, cn0.GetServiceConfig().CN.Frontend.Port)
-	t.Cleanup(func() { sys.Close() })
-
-	// A failed cleanup in one subtest must not make the next subtest fail at
-	// CREATE ACCOUNT or CREATE SNAPSHOT before it reaches its actual assertions.
+	database := "migration_" + owner
+	table := database + ".outbox"
+	first := issue29208Tenant(t, ctx, issue29208First, cn0, database)
+	second := issue29208Tenant(t, ctx, issue29208Second, cn1, database)
 	prefix := "issue29208_" + owner + "_"
 	snapshotA := prefix + "snapshot_a"
 	snapshotB := prefix + "snapshot_b"
-	first := issue29208Tenant(t, ctx, sys, cn0, cn0, prefix+"copy_first")
-	second := issue29208Tenant(t, ctx, sys, cn0, cn1, prefix+"copy_second")
 	var snapTS int64
 	switch owner {
 	case "cluster":
@@ -83,7 +96,7 @@ func testIssue29208ConcurrentTenantCopy(t *testing.T, cluster embed.Cluster, own
 	holder, err := first.BeginTx(ctx, nil)
 	require.NoError(t, err)
 	defer holder.Rollback()
-	_, err = holder.ExecContext(ctx, cloudSQL+"alter table migration.outbox add column work_id int default 11")
+	_, err = holder.ExecContext(ctx, cloudSQL+"alter table "+table+" add column work_id int default 11")
 	require.NoError(t, err)
 
 	conn, err := second.Conn(ctx)
@@ -95,9 +108,9 @@ func testIssue29208ConcurrentTenantCopy(t *testing.T, cluster embed.Cluster, own
 	require.NoError(t, err)
 	defer worker.Rollback()
 	for _, statement := range []string{
-		"update migration.outbox set status=8 where id=1",
-		"alter table migration.outbox add column work_id int default 12",
-		"alter table migration.outbox drop column attempts",
+		"update " + table + " set status=8 where id=1",
+		"alter table " + table + " add column work_id int default 12",
+		"alter table " + table + " drop column attempts",
 	} {
 		_, err := worker.ExecContext(ctx, cloudSQL+statement)
 		require.NoError(t, err, "independent migration while the first tenant's transaction is open: %s", statement)
@@ -106,17 +119,17 @@ func testIssue29208ConcurrentTenantCopy(t *testing.T, cluster embed.Cluster, own
 	require.NoError(t, holder.Rollback())
 	var status, workID, attempts int
 	require.NoError(t, conn.QueryRowContext(ctx,
-		"select status,work_id from migration.outbox force index(idx_status) where status=8").Scan(&status, &workID))
+		"select status,work_id from "+table+" force index(idx_status) where status=8").Scan(&status, &workID))
 	require.Equal(t, 8, status)
 	require.Equal(t, 12, workID)
 	require.NoError(t, first.QueryRowContext(ctx,
-		"select attempts from migration.outbox where id=1").Scan(&attempts))
+		"select attempts from "+table+" where id=1").Scan(&attempts))
 	require.Equal(t, 3, attempts)
 	if snapTS == 0 {
 		return
 	}
 	require.NoError(t, conn.QueryRowContext(ctx, fmt.Sprintf(
-		"select status,attempts from migration.outbox {MO_TS = %d} where id=1", snapTS)).Scan(&status, &attempts))
+		"select status,attempts from "+table+" {MO_TS = %d} where id=1", snapTS)).Scan(&status, &attempts))
 	require.Equal(t, 7, status)
 	require.Equal(t, 3, attempts)
 }
@@ -132,7 +145,9 @@ func TestIssue29208TenantSnapshotDuringCopy(t *testing.T) {
 		sys := openIssue277xxDB(t, cn0.GetServiceConfig().CN.Frontend.Port)
 		t.Cleanup(func() { sys.Close() })
 		const account = "issue29208_local_history"
-		primary := issue29208Tenant(t, ctx, sys, cn0, cn0, account)
+		issue29208CreateAccount(t, ctx, sys, account)
+		issue29208Visible(t, cn0, cn0)
+		primary := issue29208Tenant(t, ctx, account, cn0, "migration")
 		peer := issue29208OpenTenant(t, account, cn1)
 		issue29208Visible(t, cn0, cn1)
 
@@ -286,16 +301,19 @@ func waitForIssue29208SnapshotPublisher(t *testing.T, cluster embed.Cluster, tab
 	}
 }
 
-func issue29208Tenant(t *testing.T, ctx context.Context, sys *sql.DB, from, to embed.ServiceOperator, name string) *sql.DB {
+func issue29208CreateAccount(t *testing.T, ctx context.Context, sys *sql.DB, name string) {
 	t.Helper()
 	execSQLRequire(t, ctx, sys, "create account "+name+" admin_name 'admin' identified by '111'")
 	t.Cleanup(func() { issue29208Cleanup(t, sys, "drop account "+name) })
-	issue29208Visible(t, from, to)
-	db := issue29208OpenTenant(t, name, to)
-	execSQLRequire(t, ctx, db, "create database migration")
+}
+
+func issue29208Tenant(t *testing.T, ctx context.Context, name string, cn embed.ServiceOperator, database string) *sql.DB {
+	t.Helper()
+	db := issue29208OpenTenant(t, name, cn)
+	execSQLRequire(t, ctx, db, "create database "+database)
 	execSQLRequire(t, ctx, db,
-		"create table migration.outbox(id int primary key, status int, attempts int, index idx_status(status))")
-	execSQLRequire(t, ctx, db, "insert into migration.outbox values(1,7,3)")
+		"create table "+database+".outbox(id int primary key, status int, attempts int, index idx_status(status))")
+	execSQLRequire(t, ctx, db, "insert into "+database+".outbox values(1,7,3)")
 	return db
 }
 

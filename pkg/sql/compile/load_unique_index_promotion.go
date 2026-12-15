@@ -35,6 +35,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/pb/txn"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/external"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/lockop"
 	"github.com/matrixorigin/matrixone/pkg/sql/crt"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
@@ -77,6 +78,25 @@ type loadUniqueIndexPromotionState struct {
 	firstPhysicalGeneration uint64
 	frontier                timestamp.Timestamp
 	installedSnapshot       timestamp.Timestamp
+
+	rangeScanSeen bool
+	ranges        *loadPromotionCSVRange
+}
+
+// loadPromotionCSVRange binds the external proof to the authorized LOAD
+// source. Createsql is the fixed source configuration used by getExternParam
+// to reconstruct the S3 options and NULLIF rules in both compilations.
+type loadPromotionCSVRange struct {
+	source loadPromotionCSVSource
+	proof  *external.StrictCSVRangeProof
+}
+
+type loadPromotionCSVSource struct {
+	nodeID        int32
+	createsql     string
+	filePath      string
+	account, role string
+	strictSQLMode bool
 }
 
 func (s *loadUniqueIndexPromotionState) disable() {
@@ -85,6 +105,7 @@ func (s *loadUniqueIndexPromotionState) disable() {
 	}
 	s.phase = loadUniqueIndexPromotionDisabled
 	s.txnID = nil
+	s.ranges = nil
 	s.frontier = timestamp.Timestamp{}
 	s.installedSnapshot = timestamp.Timestamp{}
 }
@@ -101,7 +122,32 @@ func (s *loadUniqueIndexPromotionState) clear() {
 	s.disable()
 }
 
+func (c *Compile) discardLoadPromotionRanges() {
+	if c.loadUniqueIndexPromotionOwner {
+		c.loadUniqueIndexPromotion.ranges = nil
+	}
+	c.loadPromotionRangeRetry = nil
+}
+
+// Only the Eligible to Fenced transition in maybePromoteLoadUniqueIndexes
+// can authorize a transfer, and Run builds the first retry after accepting it.
+func (c *Compile) takeLoadPromotionRanges() *loadPromotionCSVRange {
+	state := c.loadUniqueIndexPromotion
+	if state == nil || !c.loadUniqueIndexPromotionOwner {
+		return nil
+	}
+	ranges := state.ranges
+	state.ranges = nil
+	if state.phase != loadUniqueIndexPromotionFenced ||
+		state.firstPhysicalGeneration != 0 || c.executionGeneration != 1 ||
+		state.logicalPlan != c.pn {
+		return nil
+	}
+	return ranges
+}
+
 func (c *Compile) clearLoadUniqueIndexPromotion() {
+	c.loadPromotionRangeRetry = nil
 	if c.loadUniqueIndexPromotionOwner {
 		c.loadUniqueIndexPromotion.clear()
 	}
@@ -129,6 +175,75 @@ func (c *Compile) bindLoadUniqueIndexPromotionSnapshot(runC *Compile, rebuildPla
 	runC.hasPlanSnapshotTS = true
 	runC.planGenerationReused = false
 	runC.applyPlanSnapshot()
+}
+
+// readLoadFileOffsets optionally exchanges a proof with the other physical
+// compilation. Both calls use the ordinary authorized param and planner.
+func (c *Compile) readLoadFileOffsets(
+	nodeID int32, node *plan.Node, param *tree.ExternParam, readers int,
+	size int64, cols []*plan.ColDef, strictSQLMode bool,
+) ([]int64, error) {
+	state := c.loadUniqueIndexPromotion
+	retry := c.loadPromotionRangeRetry
+	c.loadPromotionRangeRetry = nil
+	capture := state != nil && c.loadUniqueIndexPromotionOwner &&
+		state.phase == loadUniqueIndexPromotionEligible && c.executionGeneration == 0
+	if capture {
+		if state.rangeScanSeen {
+			state.ranges = nil
+			capture = false
+		}
+		state.rangeScanSeen = true
+	}
+	if (capture || retry != nil) && state != nil && state.logicalPlan == c.pn &&
+		loadPromotionCSVSourceEligible(param, readers) {
+		nodes := c.pn.GetQuery().GetNodes()
+		if nodeID >= 0 && int(nodeID) < len(nodes) &&
+			nodes[nodeID].GetNodeType() == plan.Node_EXTERNAL_SCAN &&
+			nodes[nodeID].GetTableDef().GetCreatesql() == node.TableDef.Createsql {
+			session := c.proc.GetSessionInfo()
+			source := loadPromotionCSVSource{
+				nodeID: nodeID, createsql: node.TableDef.Createsql, filePath: param.Filepath,
+				account: session.Account, role: session.Role, strictSQLMode: strictSQLMode,
+			}
+			if capture {
+				offsets, proof, err := external.ReadFileOffsetWithProof(param, readers, size, cols, nil)
+				if proof != nil {
+					state.ranges = &loadPromotionCSVRange{source: source, proof: proof}
+				}
+				return offsets, err
+			}
+			if retry.proof != nil && source == retry.source && state.validateRetryProof(c) == nil {
+				offsets, _, err := external.ReadFileOffsetWithProof(param, readers, size, cols, retry.proof)
+				return offsets, err
+			}
+		}
+	}
+	return external.ReadFileOffset(param, readers, size, cols)
+}
+
+func loadPromotionCSVSourceEligible(param *tree.ExternParam, readers int) bool {
+	if readers < 2 || !param.Strict || param.Format != tree.CSV ||
+		param.ExternType != int32(plan.ExternType_LOAD) || param.ScanType != tree.S3 ||
+		param.Local || param.StageFilepath != "" || param.StageName != "" ||
+		plan2.LoadFilepathHasGlob(param) ||
+		crt.GetCompressType(param.CompressType, param.Filepath) != tree.NOCOMPRESS {
+		return false
+	}
+	s3 := param.S3Param
+	// Keep ambient credentials, assumed roles, and implicit endpoint
+	// resolution on the ordinary path.
+	if s3 == nil || s3.Endpoint == "" || s3.Region == "" || s3.Bucket == "" ||
+		s3.APIKey == "" || s3.APISecret == "" || s3.RoleArn != "" {
+		return false
+	}
+	// Bind time may replace an originally globbed path with its only match.
+	for i := 0; i+1 < len(param.Option); i += 2 {
+		if strings.EqualFold(param.Option[i], "filepath") && strings.ContainsAny(param.Option[i+1], "*?[") {
+			return false
+		}
+	}
+	return true
 }
 
 // prepareLoadUniqueIndexPromotion performs only atomic positive admission. A

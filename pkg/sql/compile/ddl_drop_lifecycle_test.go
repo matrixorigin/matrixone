@@ -26,7 +26,9 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/frontend/databranchutils"
 	mock_frontend "github.com/matrixorigin/matrixone/pkg/frontend/test"
@@ -144,6 +146,59 @@ func TestDropDatabaseRelationsStopsAfterMemberFailure(t *testing.T) {
 	require.Equal(t, 1, mergeCleanups)
 	require.Same(t, originalCtx, c.proc.Ctx)
 	require.False(t, c.ignorePublish)
+}
+
+func TestDropDatabaseBatchesOnlyExistingBranchOrigins(t *testing.T) {
+	for _, haveOrigins := range []bool{false, true} {
+		t.Run(fmt.Sprintf("origins=%t", haveOrigins), func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			var operations []string
+			var c *Compile
+			exec := &dropDDLExecutor{exec: func(_ context.Context, sql string, _ executor.Options) (executor.Result, error) {
+				if !strings.Contains(sql, catalog.MO_BRANCH_ORIGIN) {
+					return executor.Result{}, nil
+				}
+				operations = append(operations, sql)
+				if !haveOrigins || !strings.HasPrefix(sql, "select ") {
+					return executor.Result{}, nil
+				}
+				rows := batch.NewWithSize(1)
+				mp := c.proc.Mp()
+				rows.Vecs[0] = vector.NewVec(types.T_uint64.ToType(), mp)
+				require.NoError(t, vector.AppendFixed(rows.Vecs[0], uint64(11), false, mp))
+				require.NoError(t, vector.AppendFixed(rows.Vecs[0], uint64(33), false, mp))
+				rows.SetRowCount(2)
+				return executor.Result{Batches: []*batch.Batch{rows}, Mp: mp}, nil
+			}}
+			c, _ = newDropDDLCompile(t, ctrl, exec)
+			c.skipDataBranchReclaim = true
+			db := mock_frontend.NewMockDatabase(ctrl)
+			resolved := make(map[string]engine.Relation)
+			names := [...]string{"first", "second", "third"}
+			tables := make([]*plan.DropTable, 0, len(names))
+			for i, name := range names {
+				id := uint64(i + 1)
+				def := &plan.TableDef{TblId: id, LogicalId: id * 11, Name: name}
+				rel := mock_frontend.NewMockRelation(ctrl)
+				rel.EXPECT().GetTableID(gomock.Any()).Return(def.TblId).AnyTimes()
+				rel.EXPECT().GetTableDef(gomock.Any()).Return(def).AnyTimes()
+				rel.EXPECT().GetExtraInfo().Return(nil).AnyTimes()
+				db.EXPECT().Delete(gomock.Any(), name).DoAndReturn(func(context.Context, string) error {
+					operations = append(operations, name)
+					return nil
+				})
+				resolved[name] = rel
+				tables = append(tables, &plan.DropTable{Database: "db", Table: name, TableId: id, TableDef: def})
+			}
+			require.NoError(t, c.dropDatabaseRelations(db, tables, resolved, true))
+			want := []string{"first", "second", "third",
+				"select logical_id from mo_catalog.mo_branch_restore_origin where logical_id in (11,22,33)"}
+			if haveOrigins {
+				want = append(want, "delete from mo_catalog.mo_branch_restore_origin where logical_id in (11,33)")
+			}
+			require.Equal(t, want, operations)
+		})
+	}
 }
 
 func TestDropDatabaseIndexCleanupUsesResolvedIdentityAndPropagatesFailure(t *testing.T) {
