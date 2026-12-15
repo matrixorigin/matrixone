@@ -213,6 +213,9 @@ func sortByVector(
 		}
 	}
 	// sort only non-null rows
+	if tryRadixSort(desc, os, vec, sqlOrder) {
+		return
+	}
 	switch vec.GetType().Oid {
 	case types.T_bool:
 		col := vector.MustFixedColNoTypeCheck[bool](vec)
