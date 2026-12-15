@@ -55,8 +55,17 @@ func TestDatabaseRoutineRestore42(t *testing.T) {
 		return db
 	}
 	sys := open(t, 0, "dump", "")
-	for _, mode := range []string{"snapshot", "pitr"} {
-		t.Run(mode, func(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		pitr    bool
+		account bool
+	}{
+		{name: "snapshot"},
+		{name: "pitr", pitr: true},
+		{name: "account_snapshot", account: true},
+		{name: "account_pitr", pitr: true, account: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			exec := func(db *sql.DB, statements ...string) {
 				t.Helper()
 				for _, query := range statements {
@@ -64,79 +73,157 @@ func TestDatabaseRoutineRestore42(t *testing.T) {
 					require.NoError(t, err, query)
 				}
 			}
-			check := func(db *sql.DB, query string, want string) {
+			check := func(db *sql.DB, query, want string) {
 				t.Helper()
 				var got string
 				require.NoError(t, db.QueryRowContext(ctx, query).Scan(&got), query)
 				require.Equal(t, want, got, query)
 			}
-			account, outsideAccount := "rr42_"+mode, "rr42_"+mode+"_other"
+			checkError := func(db *sql.DB, query, message string) {
+				t.Helper()
+				var got string
+				require.ErrorContains(t, db.QueryRowContext(ctx, query).Scan(&got), message, query)
+			}
+			account, outsideAccount := "rr42_"+tc.name, "rr42_"+tc.name+"_other"
 			exec(sys, "create account "+account+" admin_name 'root' identified by '111'",
 				"create account "+outsideAccount+" admin_name 'root' identified by '111'")
 			writer := open(t, 0, account+"#root#accountadmin", "")
-			other := open(t, 1, outsideAccount+"#root#accountadmin", "")
+			other := open(t, 0, outsideAccount+"#root#accountadmin", "")
 			exec(writer,
 				"create database routines",
-				"create database otherdb",
-				"create procedure otherdb.p() 'begin select 70 as id; end'",
-				"create function otherdb.f_control() returns int language sql as '70'",
 				"create table routines.t(id int primary key)",
 				"insert into routines.t values (1)",
 				"create procedure routines.p() 'begin select id from routines.t; end'",
 				"create function routines.f() returns int language sql as 'select id from t limit 1'",
+				"create function routines.f_rev() returns int language sql as 'select 11'",
 			)
-			exec(other, "create database routines", "create procedure routines.p() 'begin select 80 as id; end'",
-				"create function routines.f() returns int language sql as '80'")
-			otherDB := open(t, 1, account+"#root#accountadmin", "otherdb")
-			otherTenantDB := open(t, 1, outsideAccount+"#root#accountadmin", "routines")
-			recovery := "restore database routines{snapshot='recover_routines'}"
-			if mode == "snapshot" {
-				exec(writer, "create snapshot recover_routines for database routines")
-			} else {
-				exec(writer, "create pitr recover_routines for database routines range 1 'h'")
+			reader := open(t, 1, account+"#root#accountadmin", "routines")
+			type control struct {
+				writer, reader, grantee         *sql.DB
+				schema, function, before, after string
+			}
+			controls := []control{
+				{writer: writer, schema: "otherdb", function: "f_control", before: "30", after: "70"},
+				{writer: other, schema: "routines", function: "f", before: "40", after: "80"},
+			}
+			// 4.2 SQL UDF names are unique within an account. Use a different
+			// name in the sibling database and the same name in the other tenant.
+			installRoutines := func(c control, value string) {
+				exec(c.writer, "create procedure "+c.schema+".p() 'begin select "+value+" as id; end'",
+					"create function "+c.schema+"."+c.function+"() returns int language sql as 'select "+value+"'")
+			}
+			for i, owner := range []string{account, outsideAccount} {
+				c := &controls[i]
+				exec(c.writer, "create database "+c.schema,
+					"create table "+c.schema+".allowed(id int primary key)",
+					"insert into "+c.schema+".allowed values (7)",
+					"create table "+c.schema+".denied(id int primary key)",
+					"create role rr_reader",
+					"create user rr_user identified by '111' default role rr_reader")
+				installRoutines(*c, c.before)
+				c.reader = open(t, 1, owner+"#root#accountadmin", c.schema)
+				c.grantee = open(t, 1, owner+"#rr_user#rr_reader", "")
+				check(c.reader, "call "+c.schema+".p()", c.before)
+				check(c.reader, "select "+c.function+"()", c.before)
+				checkError(c.grantee, "select id from "+c.schema+".allowed", "privilege")
+			}
+			scope := "database routines"
+			pitrScope := scope
+			if tc.account {
+				scope = "account " + account
+				pitrScope = "account"
+			}
+			pointName := account + "_point"
+			recovery := "restore " + scope + "{snapshot='" + pointName + "'}"
+			if tc.pitr {
+				exec(writer, "create pitr "+pointName+" for "+pitrScope+" range 1 'h'")
 				time.Sleep(time.Second)
 				var point string
 				require.NoError(t, writer.QueryRowContext(ctx, "select date_format(current_timestamp(6), '%Y-%m-%d %H:%i:%s')").Scan(&point))
 				time.Sleep(time.Second)
-				recovery = "restore database routines from pitr recover_routines '" + point + "'"
+				recovery = "restore " + scope + " from pitr " + pointName + " '" + point + "'"
+				if tc.account {
+					recovery = "restore from pitr " + pointName + " '" + point + "'"
+				}
+			} else {
+				exec(writer, "create snapshot "+pointName+" for "+scope)
+			}
+			for _, c := range controls {
+				exec(c.writer, "drop procedure "+c.schema+".p", "drop function "+c.schema+"."+c.function+"()")
+				installRoutines(c, c.after)
+				exec(c.writer, "grant select on table "+c.schema+".allowed to rr_reader")
 			}
 			exec(writer, "drop procedure routines.p", "drop function routines.f()",
 				"create procedure routines.p_after() 'begin select 99 as id; end'",
 				"create function routines.f_after() returns int language sql as 'select 99'",
+				"create or replace function routines.f_rev() returns int language sql as 'select 99'",
 				"update routines.t set id = 2")
-			reader := open(t, 1, account+"#root#accountadmin", "")
-			check(reader, "select id from routines.t", "2")
-			check(reader, "call routines.p_after()", "99")
+			checkOutside := func(accountRestored bool) {
+				t.Helper()
+				for i, c := range controls {
+					want := c.after
+					if i == 0 && accountRestored {
+						want = c.before
+						checkError(c.grantee, "select id from "+c.schema+".allowed", "privilege")
+					} else {
+						check(c.grantee, "select id from "+c.schema+".allowed", "7")
+					}
+					checkError(c.grantee, "select id from "+c.schema+".denied", "privilege")
+					check(c.reader, "call "+c.schema+".p()", want)
+					check(c.reader, "select "+c.function+"()", want)
+				}
+			}
+			checkCatalog := func(table, want string) {
+				t.Helper()
+				check(reader, "select coalesce(group_concat(name order by name separator ','), '') from mo_catalog."+table+" where db = 'routines'", want)
+			}
+			checkCurrent := func() {
+				t.Helper()
+				check(reader, "select group_concat(id order by id) from t", "2")
+				checkCatalog("mo_stored_procedure", "p_after")
+				checkCatalog("mo_user_defined_function", "f_after,f_rev")
+				checkError(reader, "call routines.p()", "doesn't exist")
+				checkError(reader, "select f()", "not supported: function or operator")
+				check(reader, "call routines.p_after()", "99")
+				check(reader, "select f_after()", "99")
+				check(reader, "select f_rev()", "99")
+				checkOutside(false)
+			}
+			checkRestored := func() {
+				t.Helper()
+				check(reader, "select group_concat(id order by id) from t", "1")
+				checkCatalog("mo_stored_procedure", "p")
+				checkCatalog("mo_user_defined_function", "f,f_rev")
+				check(reader, "call routines.p()", "1")
+				check(reader, "select f()", "1")
+				check(reader, "select f_rev()", "11")
+				checkError(reader, "call routines.p_after()", "doesn't exist")
+				checkError(reader, "select f_after()", "not supported: function or operator")
+				checkOutside(tc.account)
+			}
+			checkCurrent()
+			if tc.account {
+				exec(writer, recovery)
+				checkRestored()
+				return
+			}
 
+			const barrier = "restore-after-database-routines"
 			fault.Enable()
 			defer fault.Disable()
-			require.NoError(t, fault.AddFaultPoint(ctx, "restore-after-database-routines", ":::", "echo", 0, "routines", false))
+			require.NoError(t, fault.AddFaultPoint(ctx, barrier, ":::", "echo", 0, "routines", false))
 			_, err := writer.ExecContext(ctx, recovery)
 			require.ErrorContains(t, err, "injected failure after database routine restore")
-			_, err = fault.RemoveFaultPoint(ctx, "restore-after-database-routines")
+			_, err = fault.RemoveFaultPoint(ctx, barrier)
 			require.NoError(t, err)
-			checkRollback := func() {
-				check(reader, "select id from routines.t", "2")
-				check(reader, "call routines.p_after()", "99")
-				check(reader, "select name from mo_catalog.mo_user_defined_function where db = 'routines'", "f_after")
-			}
-			checkRollback()
-			killDatabaseRoutineRestore42(t, ctx, writer, recovery, "restore-after-database-routines")
-			checkRollback()
+			checkCurrent()
+			killDatabaseRoutineRestore42(t, ctx, writer, recovery, barrier)
+			checkCurrent()
 
 			for range 2 {
 				exec(writer, recovery)
-				check(reader, "select id from routines.t", "1")
-				check(reader, "call routines.p()", "1")
-				check(reader, "select name from mo_catalog.mo_stored_procedure where db = 'routines'", "p")
-				check(reader, "select name from mo_catalog.mo_user_defined_function where db = 'routines'", "f")
-				check(reader, "call otherdb.p()", "70")
-				check(other, "call routines.p()", "80")
-				check(otherDB, "select f_control()", "70")
-				check(otherTenantDB, "select f()", "80")
+				checkRestored()
 			}
-			routineReader := open(t, 1, account+"#root#accountadmin", "routines")
-			check(routineReader, "select f()", "1")
 		})
 	}
 }
