@@ -30,7 +30,12 @@ type BoundTableOperator struct {
 	tAScanCnt, tSScanCnt int
 }
 
+// Report describes the scan for diagnostics. A nil operator is a request that
+// ended before its scan: on an error, or answered without one.
 func (c *BoundTableOperator) Report() string {
+	if c == nil {
+		return "not started"
+	}
 	return fmt.Sprintf("dAScanCnt: %d, dSScanCnt: %d, tAScanCnt: %d, tSScanCnt: %d", c.dAScanCnt, c.dSScanCnt, c.tAScanCnt, c.tSScanCnt)
 }
 
