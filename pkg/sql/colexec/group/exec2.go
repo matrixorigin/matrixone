@@ -1482,8 +1482,6 @@ func (group *Group) getNextIntermediateResult(proc *process.Process) (vm.CallRes
 		return vm.CancelResult, false, err
 	}
 	for _, ag := range group.ctr.aggList {
-		aggexec.SetGroupConcatSourceRowWire(ag, groupConcatSourceRowWireEnabled(proc))
-		aggexec.SetGroupConcatSourceRowProvenanceWire(ag, proc != nil)
 		if err := ag.SaveIntermediateResultOfChunk(curr, writer); err != nil {
 			return vm.CancelResult, false, err
 		}

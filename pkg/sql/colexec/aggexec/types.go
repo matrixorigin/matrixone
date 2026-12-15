@@ -95,6 +95,12 @@ func (ag *AggFuncExecExpression) SetExtraConfig(config []byte) {
 	ag.extraConfig = config
 }
 
+// SplitResult is how the caller sizes an executor's result chunks.
+type SplitResult interface {
+	getChunkSize() int
+	modifyChunkSize(int2 int)
+}
+
 // AggFuncExec is an interface to do execution for aggregation.
 type AggFuncExec interface {
 	GetOptResult() SplitResult
@@ -312,11 +318,6 @@ type DistinctArgumentDrain interface {
 	Abort()
 }
 
-// indicate who implements the AggFuncExec interface.
-var (
-	_ AggFuncExec = &groupConcatExec{}
-)
-
 // MakeAgg is the only exporting method to create an aggregation function executor.
 func MakeAgg(
 	mg *mpool.MPool,
@@ -456,7 +457,8 @@ func makeSpecialAggExec(
 		exec, err := makeMedian(mp, id, isDistinct, params[0])
 		return exec, true, err
 	case AggIdOfGroupConcat:
-		return makeGroupConcat(mp, id, isDistinct, params, GroupConcatReturnType(params), ","), true, nil
+		exec, err := makeGroupConcat(mp, id, isDistinct, params, ",")
+		return exec, true, err
 	case AggIdOfPercentileCont:
 		if len(params) != 1 {
 			return nil, true, moerr.NewInternalErrorNoCtx("percentile_cont requires one value argument")
@@ -473,10 +475,12 @@ func makeSpecialAggExec(
 		exec, err := makeQuantileExactWeighted(mp, id, isDistinct, params)
 		return exec, true, err
 	case AggIdOfJsonArrayAgg:
-		exec, err := makeJsonArrayAgg(mp, id, isDistinct, params)
+		def, err := jsonArrayAggDef(params)
+		exec, err := makeDefAgg(mp, id, isDistinct, def, err)
 		return exec, true, err
 	case AggIdOfJsonObjectAgg:
-		exec, err := makeJsonObjectAgg(mp, id, isDistinct, params)
+		def, err := jsonObjectAggDef(params)
+		exec, err := makeDefAgg(mp, id, isDistinct, def, err)
 		return exec, true, err
 	}
 	return nil, false, nil
@@ -485,52 +489,19 @@ func makeSpecialAggExec(
 // makeGroupConcat is one special case of makeMultiAgg.
 // it supports creating an aggregation function executor for special aggregation `group_concat()`.
 func makeGroupConcat(
-	mp *mpool.MPool,
-	aggID int64, isDistinct bool,
-	param []types.Type, result types.Type,
-	separator string) AggFuncExec {
-	info := multiAggInfo{
-		aggID:     aggID,
-		distinct:  isDistinct,
-		argTypes:  param,
-		retType:   result,
-		emptyNull: true,
-	}
-	return newGroupConcatExec(mp, info, separator)
+	mp *mpool.MPool, aggID int64, isDistinct bool, params []types.Type, separator string) (AggFuncExec, error) {
+	def, err := groupConcatDef(params, separator)
+	return makeDefAgg(mp, aggID, isDistinct, def, err)
 }
 
-func makeJsonArrayAgg(
-	mp *mpool.MPool,
-	aggID int64, isDistinct bool,
-	param []types.Type) (AggFuncExec, error) {
-	if len(param) != 1 {
-		return nil, moerr.NewInternalErrorNoCtx("json_arrayagg needs exactly one argument")
+// makeDefAgg builds the executor of a definition.
+func makeDefAgg(
+	mp *mpool.MPool, aggID int64, isDistinct bool,
+	def *AggregateDef, err error) (AggFuncExec, error) {
+	if err != nil {
+		return nil, err
 	}
-	info := multiAggInfo{
-		aggID:     aggID,
-		distinct:  isDistinct,
-		argTypes:  param,
-		retType:   types.T_json.ToType(),
-		emptyNull: true,
-	}
-	return newJsonArrayAggExec(mp, info), nil
-}
-
-func makeJsonObjectAgg(
-	mp *mpool.MPool,
-	aggID int64, isDistinct bool,
-	param []types.Type) (AggFuncExec, error) {
-	if len(param) != 2 {
-		return nil, moerr.NewInternalErrorNoCtx("json_objectagg needs exactly two arguments")
-	}
-	info := multiAggInfo{
-		aggID:     aggID,
-		distinct:  isDistinct,
-		argTypes:  param,
-		retType:   types.T_json.ToType(),
-		emptyNull: true,
-	}
-	return newJsonObjectAggExec(mp, info), nil
+	return newGroupAggExec(mp, aggID, def, isDistinct)
 }
 
 func makePercentile(
