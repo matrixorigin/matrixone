@@ -377,5 +377,14 @@ select id, k, payload from t13 where k > 34995 and k < 34999 order by id;
 explain select id, k, payload from t13 where (k > 10 and k < 14) or (k > 20 and k < 24);
 select id, k, payload from t13 where (k > 10 and k < 14) or (k > 20 and k < 24) order by id;
 
+
+-- Distinct DECIMAL endpoints can share one float64 statistics value. Open
+-- bounds still use exact decimal comparisons, including contradictory bounds.
+drop table if exists t14;
+create table t14 (id int primary key, k decimal(18,2), unique key uk_k(k));
+insert into t14 values (1,9000000000000000.01),(2,9000000000000000.50),(3,null);
+select id from t14 where k > 9000000000000000.00 and k < 9000000000000000.51 order by id;
+select id from t14 where k > 9000000000000000.50 and k < 9000000000000000.01 order by id;
+
 -- Cleanup
 drop database d1;

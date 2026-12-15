@@ -2004,6 +2004,50 @@ func TestEstimateAndSelectivityNormalizesSameColumnRanges(t *testing.T) {
 	require.Equal(t, 1.0, estimateExprSelectivity(redundantLowerBounds, builder, stats))
 	redundantUpperBounds := and(decimalRange(0, "<", 2000), decimalRange(0, "<", 3000))
 	require.Equal(t, 1.0, estimateExprSelectivity(redundantUpperBounds, builder, stats))
+	// At this magnitude the statistics distinguish adjacent DECIMAL(18,2)
+	// values, so an exclusive bound at the observed maximum still proves emptiness.
+	exclusiveMaximum := and(decimalRange(0, ">", 1000), decimalRange(0, "<=", 1001))
+	require.Equal(t, 1e-8, estimateExprSelectivity(exclusiveMaximum, builder, stats))
+
+	// The decimal literals and both statistics endpoints round to one float64.
+	const lower int64 = 900000000000000000
+	stats.MinValMap["price"] = types.Decimal64ToFloat64(types.Decimal64(lower+1), 2)
+	stats.MaxValMap["price"] = types.Decimal64ToFloat64(types.Decimal64(lower+50), 2)
+	for _, tc := range []struct {
+		name             string
+		lowerOp, upperOp string
+		lower, upper     int64
+		want             float64
+	}{
+		{"covering open range", ">", "<", lower, lower + 51, 1},
+		{"reversed closed range", ">=", "<=", lower + 51, lower, 1e-8},
+		{"exclusive point", ">", "<=", lower, lower, 1e-8},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			lowerBound := decimalRange(0, tc.lowerOp, tc.lower)
+			upperBound := decimalRange(0, tc.upperOp, tc.upper)
+			require.Equal(t, tc.want, estimateExprSelectivity(and(lowerBound, upperBound), builder, stats))
+
+			var open uint8
+			if tc.lowerOp == ">" {
+				open |= 1
+			}
+			if tc.upperOp == "<" {
+				open |= 2
+			}
+			rangeExpr := &planpb.Expr{Expr: &planpb.Expr_F{F: &planpb.Function{
+				Func: &planpb.ObjectRef{ObjName: "in_range"},
+				Args: []*planpb.Expr{lowerBound.GetF().Args[0], lowerBound.GetF().Args[1],
+					upperBound.GetF().Args[1], MakePlan2Uint8ConstExprWithType(open)},
+			}}}
+			require.Equal(t, tc.want, calcSelectivityByMinMaxForDecimal("in_range",
+				stats.MinValMap["price"], stats.MaxValMap["price"], rangeExpr))
+			require.Equal(t, tc.want, rangeScanBoundSelectivity(rangeExpr.GetF(), stats, "price", tc.want))
+		})
+	}
+	// A stricter bound in the same float bucket can still make the group empty.
+	stricter := and(decimalRange(0, ">=", lower), and(decimalRange(0, ">=", lower+52), decimalRange(0, "<=", lower+51)))
+	require.Equal(t, 1e-8, estimateExprSelectivity(stricter, builder, stats))
 }
 
 func TestEstimateIntervalSelectivityPreservesClippedBoundaryMembership(t *testing.T) {

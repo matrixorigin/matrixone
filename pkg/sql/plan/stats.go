@@ -700,6 +700,9 @@ func calcSelectivityByMinMaxForDecimal(funcName string, min, max float64, expr *
 		}
 
 	case "between", "in_range":
+		if len(fn.Args) < 3 {
+			return 0.1
+		}
 		lit1 := fn.Args[1].GetLit()
 		lit2 := fn.Args[2].GetLit()
 		if lit1 == nil || lit2 == nil {
@@ -715,7 +718,13 @@ func calcSelectivityByMinMaxForDecimal(funcName string, min, max float64, expr *
 		if !ok {
 			return 0.1
 		}
-		return estimateIntervalSelectivity(min, max, val1, true, true, val2, true, true)
+		var open uint32
+		if funcName == "in_range" && len(fn.Args) == 4 {
+			open = fn.Args[3].GetLit().GetU8Val()
+		}
+		return estimateLiteralRangeSelectivity(min, max, types.T(fn.Args[0].Typ.Id), fn.Args[0].Typ.Scale,
+			selectivityRangeBound{expr: fn.Args[1], value: val1, inclusive: open&1 == 0},
+			selectivityRangeBound{expr: fn.Args[2], value: val2, inclusive: open&2 == 0})
 
 	default:
 		return 0.1
@@ -1126,56 +1135,34 @@ func estimateConjunctiveRangeSelectivity(
 		typ = litType
 	}
 
-	var lower, upper float64
-	var hasLower, hasUpper bool
-	var lowerInclusive, upperInclusive bool
+	var lower, upper selectivityRangeBound
 	for _, expr := range exprs {
 		fn := expr.GetF()
 		if fn == nil {
 			return 0, false
 		}
-		first, ok := rangeLiteralAsFloat64(fn.Args[1], typ)
+		value, ok := rangeLiteralAsFloat64(fn.Args[1], typ)
 		if !ok {
 			return 0, false
 		}
+		first := selectivityRangeBound{expr: fn.Args[1], value: value, inclusive: true}
 		switch fn.Func.ObjName {
 		case ">", ">=":
-			if !hasLower || first > lower {
-				lower = first
-				hasLower = true
-				lowerInclusive = fn.Func.ObjName == ">="
-			} else if first == lower && fn.Func.ObjName == ">" {
-				lowerInclusive = false
-			}
+			first.inclusive = fn.Func.ObjName == ">="
+			lower = tighterSelectivityBound(lower, first, 1)
 		case "<", "<=":
-			if !hasUpper || first < upper {
-				upper = first
-				hasUpper = true
-				upperInclusive = fn.Func.ObjName == "<="
-			} else if first == upper && fn.Func.ObjName == "<" {
-				upperInclusive = false
-			}
+			first.inclusive = fn.Func.ObjName == "<="
+			upper = tighterSelectivityBound(upper, first, -1)
 		case "between":
-			second, secondOK := rangeLiteralAsFloat64(fn.Args[2], typ)
-			if !secondOK {
+			value, ok := rangeLiteralAsFloat64(fn.Args[2], typ)
+			if !ok {
 				return 0, false
 			}
-			if !hasLower || first > lower {
-				lower = first
-				hasLower = true
-				lowerInclusive = true
-			}
-			if !hasUpper || second < upper {
-				upper = second
-				hasUpper = true
-				upperInclusive = true
-			}
+			lower = tighterSelectivityBound(lower, first, 1)
+			upper = tighterSelectivityBound(upper, selectivityRangeBound{expr: fn.Args[2], value: value, inclusive: true}, -1)
 		}
 	}
-	return estimateIntervalSelectivity(
-		minValue, maxValue,
-		lower, hasLower, lowerInclusive,
-		upper, hasUpper, upperInclusive), true
+	return estimateLiteralRangeSelectivity(minValue, maxValue, typ, exprs[0].GetF().Args[0].Typ.Scale, lower, upper), true
 }
 
 func estimateFilterWeight(expr *plan.Expr, w float64) float64 {
@@ -1240,6 +1227,60 @@ func rangeLiteralAsFloat64(expr *plan.Expr, typ types.T) (float64, bool) {
 		return getDecimalLiteralValue(literal, expr.Typ.Scale)
 	}
 	return getFloat64Value(typ, literal)
+}
+
+type selectivityRangeBound struct {
+	expr      *plan.Expr
+	value     float64
+	inclusive bool
+}
+
+func tighterSelectivityBound(current, candidate selectivityRangeBound, direction int) selectivityRangeBound {
+	if current.expr == nil {
+		return candidate
+	}
+	order := compareSelectivityBounds(candidate, current)
+	if order == direction || order == 0 && !candidate.inclusive {
+		return candidate
+	}
+	return current
+}
+
+func estimateLiteralRangeSelectivity(minValue, maxValue float64, typ types.T, scale int32, lower, upper selectivityRangeBound) float64 {
+	if lower.expr != nil && upper.expr != nil {
+		order := compareSelectivityBounds(lower, upper)
+		if order > 0 || order == 0 && (!lower.inclusive || !upper.inclusive) {
+			return 1e-8
+		}
+		// An ordered interval can project to one point or round across itself
+		// when the decimal literals have different scales.
+		if lower.value >= upper.value {
+			lower.value, upper.value = upper.value, lower.value
+			lower.inclusive, upper.inclusive = true, true
+		}
+	}
+	return estimateIntervalSelectivity(minValue, maxValue,
+		lower.value, lower.expr != nil, inclusiveAtStatsBoundary(typ, scale, lower, maxValue),
+		upper.value, upper.expr != nil, inclusiveAtStatsBoundary(typ, scale, upper, minValue))
+}
+
+func inclusiveAtStatsBoundary(typ types.T, scale int32, bound selectivityRangeBound, edge float64) bool {
+	if bound.expr == nil || bound.inclusive || bound.value != edge {
+		return bound.inclusive
+	}
+	// Statistics retain only the projected value. A tie at an open bound
+	// can still contain qualifying values when the projection can round.
+	switch typ {
+	case types.T_decimal64, types.T_decimal128:
+		// Below this magnitude at the finer of the two decimal scales,
+		// one decimal step exceeds the rounding error from conversion
+		// and scaling on both sides of the comparison.
+		return math.Abs(edge)*math.Pow10(int(max(scale, bound.expr.Typ.Scale))) >= 1<<50
+	case types.T_int64, types.T_uint64, types.T_time, types.T_datetime, types.T_timestamp:
+		return math.Abs(edge) >= 1<<53
+	default:
+		return false
+	}
 }
 
 func estimateIntervalSelectivity(
@@ -1372,44 +1413,45 @@ func rangeScanBoundSelectivity(fn *plan.Function, s *pb.StatsInfo, colName strin
 		return fallback
 	}
 	var open uint32
-	if lo == hi {
-		if !rangeLiteralsIncreaseOnFloatTie(fn.Args[1], fn.Args[2]) {
-			return fallback
-		}
-		// Both distinct endpoints fall in one statistics bucket. An open
-		// bound cannot exclude that bucket on the strength of its float64 value.
-	} else if len(fn.Args) == 4 {
+	if len(fn.Args) == 4 {
 		open = fn.Args[3].GetLit().GetU8Val()
 	}
-	lower := estimateIntervalSelectivity(minValue, maxValue, lo, true, open&1 == 0, 0, false, false)
-	upper := estimateIntervalSelectivity(minValue, maxValue, 0, false, false, hi, true, open&2 == 0)
-	return min(lower, upper)
+	lower := selectivityRangeBound{expr: fn.Args[1], value: lo, inclusive: open&1 == 0}
+	upper := selectivityRangeBound{expr: fn.Args[2], value: hi, inclusive: open&2 == 0}
+	if lo == hi && compareSelectivityBounds(lower, upper) >= 0 {
+		return fallback
+	}
+	lowerSel := estimateLiteralRangeSelectivity(minValue, maxValue, typ, fn.Args[0].Typ.Scale, lower, selectivityRangeBound{})
+	upperSel := estimateLiteralRangeSelectivity(minValue, maxValue, typ, fn.Args[0].Typ.Scale, selectivityRangeBound{}, upper)
+	return min(lowerSel, upperSel)
 }
 
-// Both literals have been decoded in the column domain. Only these types can
-// have distinct ordered values with the same float64 representation.
-func rangeLiteralsIncreaseOnFloatTie(lo, hi *plan.Expr) bool {
-	rhs := hi.GetLit()
-	if rhs == nil || lo.GetLit() == nil {
-		return false
+func compareSelectivityBounds(lo, hi selectivityRangeBound) int {
+	if l, ls, ok := exactDecimal128Literal(lo.expr); ok {
+		if r, rs, ok := exactDecimal128Literal(hi.expr); ok {
+			return types.CompareDecimal128WithScale(l, r, ls, rs)
+		}
 	}
-	switch lhs := lo.GetLit().Value.(type) {
+	order := cmp.Compare(lo.value, hi.value)
+	if order != 0 {
+		return order
+	}
+	// These literal types can have distinct values with the same float64
+	// representation. The callers decode both in the same column domain.
+	rhs := hi.expr.GetLit()
+	switch lhs := lo.expr.GetLit().Value.(type) {
 	case *plan.Literal_I64Val:
-		return lhs.I64Val < rhs.GetI64Val()
+		return cmp.Compare(lhs.I64Val, rhs.GetI64Val())
 	case *plan.Literal_U64Val:
-		return lhs.U64Val < rhs.GetU64Val()
+		return cmp.Compare(lhs.U64Val, rhs.GetU64Val())
 	case *plan.Literal_Timeval:
-		return lhs.Timeval < rhs.GetTimeval()
+		return cmp.Compare(lhs.Timeval, rhs.GetTimeval())
 	case *plan.Literal_Datetimeval:
-		return lhs.Datetimeval < rhs.GetDatetimeval()
+		return cmp.Compare(lhs.Datetimeval, rhs.GetDatetimeval())
 	case *plan.Literal_Timestampval:
-		return lhs.Timestampval < rhs.GetTimestampval()
-	case *plan.Literal_Decimal64Val, *plan.Literal_Decimal128Val:
-		l, ls, lok := exactDecimal128Literal(lo)
-		r, rs, rok := exactDecimal128Literal(hi)
-		return lok && rok && types.CompareDecimal128WithScale(l, r, ls, rs) < 0
+		return cmp.Compare(lhs.Timestampval, rhs.GetTimestampval())
 	}
-	return false
+	return order
 }
 
 // harsh estimate of block selectivity, will improve it in the future
