@@ -2569,6 +2569,40 @@ func TestDetermineShuffleForGroupByAccountsForCountDistinctState(t *testing.T) {
 	require.True(t, large.Stats.HashmapStats.Shuffle)
 	require.Equal(t, int32(0), large.Stats.HashmapStats.ShuffleColIdx)
 
+	// Even a different high-NDV shuffle key cannot make early cancellation
+	// safe when an expression inside a grouping key has side effects.
+	effect := newAggregate(1_000_000)
+	key, err := BindFuncExprImplByPlanExpr(t.Context(), "nextval", []*plan.Expr{makePlan2StringConstExprWithType("s")})
+	require.NoError(t, err)
+	wrapped, err := BindFuncExprImplByPlanExpr(t.Context(), "isnull", []*plan.Expr{key})
+	require.NoError(t, err)
+	effect.GroupBy = append(effect.GroupBy, wrapped)
+	child.TableDef = builder.tag2Table[1]
+	child.TableDef.Pkey = &plan.PrimaryKeyDef{Names: []string{"region_id"}}
+	builder.qry.Nodes = append(builder.qry.Nodes, effect,
+		&plan.Node{NodeType: plan.Node_PROJECT, Children: []int32{1}, Limit: makePlan2Int64ConstExprWithType(1)})
+	determineShuffleMethod(1, builder)
+	require.True(t, effect.Stats.HashmapStats.Shuffle)
+	determineShuffleMethod(2, builder)
+	require.False(t, effect.Stats.HashmapStats.Shuffle)
+
+	// A LIMIT above a scalar aggregate cannot cancel the inner group.
+	scalar := newAggregate(1_000_000)
+	scalar.GroupBy = nil
+	scalar.Children = []int32{1}
+	builder.qry.Nodes = append(builder.qry.Nodes, scalar)
+	builder.qry.Nodes[2].Children = []int32{3}
+	determineShuffleMethod(2, builder)
+	require.True(t, effect.Stats.HashmapStats.Shuffle)
+
+	observer, err := BindFuncExprImplByPlanExpr(t.Context(), "lastval", nil)
+	require.NoError(t, err)
+	builder.qry.Nodes[2].Limit = nil
+	builder.qry.Nodes[2].Children = []int32{1}
+	builder.qry.Nodes[2].ProjectList = []*plan.Expr{observer}
+	determineShuffleMethod(2, builder)
+	require.False(t, effect.Stats.HashmapStats.Shuffle)
+
 	small := newAggregate(threshHoldForShuffleGroup)
 	determineShuffleForGroupBy(small, builder)
 	require.False(t, small.Stats.HashmapStats.Shuffle)

@@ -22,6 +22,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/elastic/gosigar"
 	"github.com/lni/goutils/leaktest"
 	"github.com/stretchr/testify/require"
 
@@ -350,4 +351,13 @@ func TestConcurrentDebounce(t *testing.T) {
 
 	// Should complete without panic or race condition
 	t.Log("concurrent debounce test passed")
+}
+
+func TestHostPressureUsage(t *testing.T) {
+	m := gosigar.Mem{Total: 100, Free: 3, Used: 97, ActualFree: 71}
+	require.Equal(t, uint64(29), hostPressureUsage(m))
+	for _, v := range []uint64{0, 2, 3, 101} {
+		m.ActualFree = v
+		require.Equal(t, uint64(97), hostPressureUsage(m))
+	}
 }
