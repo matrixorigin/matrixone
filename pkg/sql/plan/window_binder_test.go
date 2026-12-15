@@ -698,6 +698,10 @@ func TestHasWindowFrameParamTraversesExpressionForms(t *testing.T) {
 			name: "case",
 			expr: tree.NewCaseExpr(nil, []*tree.When{tree.NewWhen(literal(), param())}, literal()),
 		},
+		{
+			name: "value of a call",
+			expr: tree.NewValueOfIndex(&tree.FuncExpr{Func: tree.FuncName2ResolvableFunctionReference(tree.NewUnresolvedColName("f")), Exprs: tree.Exprs{param()}}, 1),
+		},
 	}
 
 	for _, tc := range tests {

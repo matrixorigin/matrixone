@@ -94,11 +94,13 @@ func CheckScriptSignature(language string, args []types.Type, ret types.Type) er
 // NewScriptRoutineBody returns the catalog body of a script function after
 // checking it the way the first call will.
 func NewScriptRoutineBody(
-	ctx context.Context, language, handler, source string, argNames []string, argTypes []types.Type,
+	ctx context.Context, language, handler, source string, argNames []string, argTypes []types.Type, returns []ReturnValue,
 ) (string, error) {
 	switch language {
 	case udf.LanguageStarlark:
-		body, err := EncodeStarlarkRoutineBody(NewStarlarkRoutineBody(handler, source))
+		starlarkBody := NewStarlarkRoutineBody(handler, source)
+		starlarkBody.Returns = returns
+		body, err := EncodeStarlarkRoutineBody(starlarkBody)
 		if err != nil {
 			return "", moerr.NewInvalidInputNoCtxf("%v", err)
 		}
@@ -111,6 +113,7 @@ func NewScriptRoutineBody(
 			return "", moerr.NewInvalidInputNoCtx("jq functions take no HANDLER")
 		}
 		jq := NewJqRoutineBody(source, argNames)
+		jq.Returns = returns
 		body, err := EncodeJqRoutineBody(jq)
 		if err != nil {
 			return "", moerr.NewInvalidInputNoCtxf("%v", err)

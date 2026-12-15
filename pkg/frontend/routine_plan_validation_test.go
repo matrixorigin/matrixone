@@ -414,7 +414,7 @@ func TestRoutinePlanCatalogIdentityRejectsTamperedRevisionBody(t *testing.T) {
 	raw := pythonCatalogTestBody(t, types.T_int64)
 	body, err := function.DecodePythonRoutineBody(raw)
 	require.NoError(t, err)
-	input, output, signature, err := function.PythonSignatureMetadata(body.ArgTypes, body.ReturnType)
+	input, output, signature, err := function.PythonSignatureMetadata(body.ArgTypes, body.ReturnDescriptors())
 	require.NoError(t, err)
 	fingerprint, err := function.PythonRoutineBodyFingerprint(body)
 	require.NoError(t, err)
