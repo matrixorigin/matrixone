@@ -422,19 +422,6 @@ func (s *stateMachine) Close() error {
 	return nil
 }
 
-func (s *stateMachine) assignID() uint64 {
-	s.state.NextID++
-	return s.state.NextID
-}
-
-func (s *stateMachine) assignIDByKey(key string) uint64 {
-	if _, ok := s.state.NextIDByKey[key]; !ok {
-		s.state.NextIDByKey[key] = 0
-	}
-	s.state.NextIDByKey[key]++
-	return s.state.NextIDByKey[key]
-}
-
 const bootstrapAllocationRequestPrefix = "\x00bootstrap-allocation-request/"
 
 func bootstrapAllocationRequestKey(key, requestID string) string {
@@ -659,35 +646,34 @@ func (s *stateMachine) handleTick(cmd []byte) sm.Result {
 }
 
 func (s *stateMachine) handleGetIDCmd(cmd []byte) sm.Result {
-	allocIDCmd := parseAllocateIDCmd(cmd)
-	// Empty key means it is a shared ID.
-	if len(allocIDCmd.Key) == 0 {
-		s.state.NextID++
-		v := s.state.NextID
-		s.state.NextID += allocIDCmd.Batch - 1
-		return sm.Result{Value: v}
-	}
-
-	if allocIDCmd.RequestID != "" {
-		requestKey := bootstrapAllocationRequestKey(allocIDCmd.Key, allocIDCmd.RequestID)
+	req := parseAllocateIDCmd(cmd)
+	var requestKey string
+	if req.Key != "" && req.RequestID != "" {
+		requestKey = bootstrapAllocationRequestKey(req.Key, req.RequestID)
 		if id, ok := s.state.NextIDByKey[requestKey]; ok {
 			return sm.Result{Value: id}
 		}
-
-		v := s.assignIDByKey(allocIDCmd.Key)
-		s.state.NextIDByKey[allocIDCmd.Key] += allocIDCmd.Batch - 1
-		s.state.NextIDByKey[requestKey] = v
-		return sm.Result{Value: v}
 	}
 
-	_, ok := s.state.NextIDByKey[allocIDCmd.Key]
-	if !ok {
-		s.state.NextIDByKey[allocIDCmd.Key] = 0
+	last := s.state.NextID
+	if req.Key != "" {
+		last = s.state.NextIDByKey[req.Key]
 	}
-	s.state.NextIDByKey[allocIDCmd.Key]++
-	v := s.state.NextIDByKey[allocIDCmd.Key]
-	s.state.NextIDByKey[allocIDCmd.Key] += allocIDCmd.Batch - 1
-	return sm.Result{Value: v}
+	// Reject the entire reservation before advancing either watermark.
+	// Returning an error from Update would instead fail Raft application.
+	if req.Batch == 0 || req.Batch > math.MaxUint64-last {
+		return sm.Result{Data: []byte("invalid or exhausted ID range")}
+	}
+	first := last + 1
+	if req.Key == "" {
+		s.state.NextID = last + req.Batch
+	} else {
+		s.state.NextIDByKey[req.Key] = last + req.Batch
+	}
+	if requestKey != "" {
+		s.state.NextIDByKey[requestKey] = first
+	}
+	return sm.Result{Value: first}
 }
 
 func (s *stateMachine) handleSetStateCmd(cmd []byte) sm.Result {

@@ -55,7 +55,7 @@ func newIDAllocator() hakeeper.IDAllocator {
 }
 
 func (a *idAllocator) Next() (uint64, bool) {
-	if a.nextID <= a.lastID {
+	if a.Capacity() != 0 {
 		v := a.nextID
 		a.nextID++
 		return v, true
@@ -74,7 +74,7 @@ func (a *idAllocator) Set(next uint64, last uint64) {
 }
 
 func (a *idAllocator) Capacity() uint64 {
-	if a.nextID <= a.lastID {
+	if a.nextID != 0 && a.nextID <= a.lastID {
 		return (a.lastID - a.nextID) + 1
 	}
 	return 0
@@ -210,21 +210,13 @@ func (l *store) completeLogServiceRecovery(ctx context.Context) error {
 }
 
 func (l *store) updateIDAlloc(count uint64) error {
-	cmd := hakeeper.GetAllocateIDCmd(pb.CNAllocateID{Batch: count})
 	ctx, cancel := context.WithTimeoutCause(context.Background(), hakeeperDefaultTimeout, moerr.CauseUpdateIDAlloc)
 	defer cancel()
-	session := l.nh.GetNoOPSession(hakeeper.DefaultHAKeeperShardID)
-	result, err := l.propose(ctx, session, cmd)
+	first, err := l.cnAllocateID(ctx, pb.CNAllocateID{Batch: count})
 	if err != nil {
-		err = moerr.AttachCause(ctx, err)
-		l.runtime.Logger().Error("propose get id failed", zap.Error(err))
-		return err
+		return moerr.AttachCause(ctx, err)
 	}
-	if result.Value == 0 {
-		return moerr.NewInternalError(ctx, "HAKeeper is not ready for ID allocation")
-	}
-	// TODO: add a test for this
-	l.alloc.Set(result.Value, result.Value+count-1)
+	l.alloc.Set(first, first+(count-1))
 	return nil
 }
 
