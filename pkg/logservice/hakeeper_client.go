@@ -558,25 +558,32 @@ func (c *managedHAKeeperClient) allocateID(ctx context.Context, key string, batc
 				continue
 			}
 		}
-		ready := make(chan struct{})
-		ids.refill = ready
+		ids.refill = make(chan struct{})
 		c.alloc.Unlock()
+		return c.refillIDs(ctx, ids, key, batchSize)
+	}
+}
 
-		first, err := c.reserveIDs(ctx, key, batchSize, "")
+func (c *managedHAKeeperClient) refillIDs(
+	ctx context.Context, ids *allocID, key string, batchSize uint64,
+) (first uint64, err error) {
+	// Release waiters even if the caller recovers from a transport panic.
+	// A failed reservation belongs only to its owner.
+	defer func() {
 		c.alloc.Lock()
-		if err == nil {
+		if err == nil && first != 0 {
 			ids.nextID, ids.lastID = first+1, first+(batchSize-1)
 		}
-		// A failed reservation belongs only to its caller. A live waiter
-		// may start a fresh reservation using its own deadline.
+		ready := ids.refill
 		ids.refill = nil
 		c.alloc.Unlock()
 		close(ready)
-		if err != nil && key == "" {
-			logutil.Error("failed to allocate id", zap.Error(err), zap.Uint64("batch", batchSize))
-		}
-		return first, err
+	}()
+	first, err = c.reserveIDs(ctx, key, batchSize, "")
+	if err != nil && key == "" {
+		logutil.Error("failed to allocate id", zap.Error(err), zap.Uint64("batch", batchSize))
 	}
+	return first, err
 }
 
 // AllocateIDByKeyWithRequestID allocates keyed IDs idempotently for callers
@@ -1101,11 +1108,14 @@ func (c *managedHAKeeperClient) getPreparedClient(ctx context.Context) (*hakeepe
 	}
 
 	c.mu.pending = make(chan struct{})
-	c.mu.Unlock()
+	defer c.finishTransitionLocked()
 	ctx = SetBackendOptions(ctx, c.backendOptions...)
 	ctx = SetClientOptions(ctx, c.clientOptions...)
-	client, err := newHAKeeperClientFunc(ctx, c.sid, c.cfg)
-	c.mu.Lock()
+	var client *hakeeperClient
+	var err error
+	c.transportIOUnlocked(func() {
+		client, err = newHAKeeperClientFunc(ctx, c.sid, c.cfg)
+	})
 	if err != nil {
 		err = normalizeHAKeeperClientError(ctx, err)
 	} else {
@@ -1119,8 +1129,6 @@ func (c *managedHAKeeperClient) getPreparedClient(ctx context.Context) (*hakeepe
 	} else if client != nil {
 		c.disposeLocked(client)
 	}
-	close(c.mu.pending)
-	c.mu.pending = nil
 	return c.mu.client, err
 }
 
@@ -1139,17 +1147,27 @@ func (c *managedHAKeeperClient) closeClientLocked() error {
 	client := c.mu.client
 	c.mu.client = nil
 	c.mu.pending = make(chan struct{})
+	defer c.finishTransitionLocked()
 	c.disposeLocked(client)
+	return c.mu.closeErr
+}
+
+func (c *managedHAKeeperClient) finishTransitionLocked() {
 	close(c.mu.pending)
 	c.mu.pending = nil
-	return c.mu.closeErr
+}
+
+// Restore the lock even on panic so the owner can release pending waiters.
+func (c *managedHAKeeperClient) transportIOUnlocked(fn func()) {
+	c.mu.Unlock()
+	defer c.mu.Lock()
+	fn()
 }
 
 // The caller owns pending and holds mu on entry and return.
 func (c *managedHAKeeperClient) disposeLocked(client *hakeeperClient) {
-	c.mu.Unlock()
-	err := client.close()
-	c.mu.Lock()
+	var err error
+	c.transportIOUnlocked(func() { err = client.close() })
 	if err != nil {
 		logutil.Error("failed to close client", zap.Error(err))
 		c.mu.closeErr = err
@@ -1394,15 +1412,7 @@ func (c *hakeeperClient) sendCNHeartbeat(
 func (c *hakeeperClient) sendCNAllocateID(
 	ctx context.Context, key string, batch uint64,
 ) (uint64, error) {
-	req := pb.Request{
-		Method:       pb.CN_ALLOCATE_ID,
-		CNAllocateID: &pb.CNAllocateID{Key: key, Batch: batch},
-	}
-	resp, err := c.request(ctx, req)
-	if err != nil {
-		return 0, err
-	}
-	return resp.AllocateID.FirstID, nil
+	return c.sendCNAllocateIDWithRequestID(ctx, key, batch, "")
 }
 
 func (c *hakeeperClient) sendCNAllocateIDWithRequestID(
@@ -1420,7 +1430,7 @@ func (c *hakeeperClient) sendCNAllocateIDWithRequestID(
 	if err != nil {
 		return 0, err
 	}
-	return resp.AllocateID.FirstID, nil
+	return resp.GetAllocateID().GetFirstID(), nil
 }
 
 func (c *hakeeperClient) sendTNHeartbeat(ctx context.Context,

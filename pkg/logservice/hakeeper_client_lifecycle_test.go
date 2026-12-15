@@ -654,3 +654,44 @@ func TestIDRefillDuringClientConstruction(t *testing.T) {
 		require.Nil(t, c.mu.client)
 	})
 }
+
+func TestIDRefillAfterPanic(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		oldNew, oldSend := newHAKeeperClientFunc, sendCNAllocateIDFunc
+		defer func() { newHAKeeperClientFunc, sendCNAllocateIDFunc = oldNew, oldSend }()
+		c := &managedHAKeeperClient{cfg: HAKeeperClientConfig{AllocateIDBatch: 2}}
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		allocate := func() (uint64, error) { return c.AllocateIDByKey(ctx, "key") }
+		newHAKeeperClientFunc = func(context.Context, string, HAKeeperClientConfig) (*hakeeperClient, error) {
+			panic("discovery")
+		}
+		require.PanicsWithValue(t, "discovery", func() { _, _ = allocate() })
+
+		newHAKeeperClientFunc = func(context.Context, string, HAKeeperClientConfig) (*hakeeperClient, error) {
+			return &hakeeperClient{}, nil
+		}
+		var attempts atomic.Int32
+		waiter := make(chan uint64, 1)
+		sendCNAllocateIDFunc = func(*hakeeperClient, context.Context, string, uint64) (uint64, error) {
+			if attempts.Add(1) == 1 {
+				go func() {
+					id, err := allocate()
+					if err != nil {
+						t.Errorf("waiting allocation failed: %v", err)
+					}
+					waiter <- id
+				}()
+				synctest.Wait()
+				panic("send")
+			}
+			return 42, nil
+		}
+		require.PanicsWithValue(t, "send", func() { _, _ = allocate() })
+		require.Equal(t, uint64(42), <-waiter)
+		id, err := allocate()
+		require.NoError(t, err)
+		require.Equal(t, uint64(43), id)
+		require.EqualValues(t, 2, attempts.Load())
+	})
+}
