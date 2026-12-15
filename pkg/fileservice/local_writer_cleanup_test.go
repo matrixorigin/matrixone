@@ -26,22 +26,21 @@ import (
 
 func TestLocalWriterCloseCleanup(t *testing.T) {
 	for _, kind := range []string{"local", "etl"} {
-		for _, scenario := range []string{"success", "closed file", "ensure dir", "rename", "sync dir"} {
+		for _, scenario := range []string{"success", "closed file", "ensure dir", "publish"} {
 			t.Run(kind+"/"+scenario, func(t *testing.T) {
 				ctx := context.Background()
 				root := t.TempDir()
 				var fs ReaderWriterFileService
-				var dirs map[string]*os.File
 				if kind == "local" {
 					local, err := NewLocalFS(ctx, "local", root, DisabledCacheConfig, nil)
 					require.NoError(t, err)
 					t.Cleanup(func() { local.Close(ctx) })
-					fs, dirs = local, local.dirFiles
+					fs = local
 				} else {
 					local, err := NewLocalETLFS("etl", root)
 					require.NoError(t, err)
 					t.Cleanup(func() { local.Close(ctx) })
-					fs, dirs = local, local.dirFiles
+					fs = local
 				}
 				target := "target"
 				if scenario == "ensure dir" {
@@ -72,19 +71,8 @@ func TestLocalWriterCloseCleanup(t *testing.T) {
 					require.NoError(t, f.Close())
 				case "ensure dir":
 					require.NoError(t, os.WriteFile(filepath.Join(root, "blocked"), nil, 0600))
-				case "rename":
+				case "publish":
 					require.NoError(t, os.Mkdir(filepath.Join(root, target), 0700))
-				case "sync dir":
-					dir, err := os.Open(root)
-					require.NoError(t, err)
-					require.NoError(t, dir.Close())
-					// ETL roots may resolve symlinks (for example /var on macOS).
-					// Inject at the actual writer's parent, as syncDir does.
-					parent, _ := filepath.Split(f.Name())
-					if old := dirs[parent]; old != nil {
-						require.NoError(t, old.Close())
-					}
-					dirs[parent] = dir
 				}
 				closed = true
 				err = w.Close()
@@ -93,12 +81,13 @@ func TestLocalWriterCloseCleanup(t *testing.T) {
 				} else {
 					require.Error(t, err)
 				}
+				require.ErrorIs(t, w.Close(), err)
 				_, err = f.Stat()
 				require.ErrorIs(t, err, os.ErrClosed)
 				leftovers, err := filepath.Glob(filepath.Join(root, ".tmp.*"))
 				require.NoError(t, err)
 				require.Empty(t, leftovers)
-				if scenario == "success" || scenario == "sync dir" {
+				if scenario == "success" {
 					r, err := fs.NewReader(ctx, target)
 					require.NoError(t, err)
 					t.Cleanup(func() { _ = r.Close() })

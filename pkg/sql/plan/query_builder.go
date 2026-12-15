@@ -17425,9 +17425,8 @@ func (builder *QueryBuilder) appendMySQLSpecialTypeBoundary(
 const legacyViewParserSQLMode = "PIPES_AS_CONCAT"
 
 type tableFunctionInput struct {
-	nodeID               int32
-	argCtx               *BindContext
-	attachExecutionChild bool
+	nodeID int32
+	argCtx *BindContext
 }
 
 // normalizeTransparentCorrelatedDerivedTable lets a correlation pass through
@@ -18293,8 +18292,13 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 			return
 		}
 		nodeID, err = builder.buildTableFunction(tbl, ctx, tableInput)
-		if err == nil && tbl.Id() == moChangedTablesName {
-			err = builder.addBinding(nodeID, tree.AliasClause{Alias: moChangedTablesName}, ctx, sqlDatabase)
+		if err != nil {
+			return
+		}
+		// Without an alias, a user-defined table function is named after
+		// itself. Builtins other than mo_changed_tables have no name.
+		if _, isUdf := builder.tableUdfNodes[nodeID]; isUdf || tbl.Id() == moChangedTablesName {
+			err = builder.addBinding(nodeID, tree.AliasClause{Alias: tree.Identifier(tbl.Id())}, ctx, sqlDatabase)
 		}
 		return
 
@@ -18315,8 +18319,8 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 			ctx.remapOption = nil
 			nodeID, sqlDatabase, err = builder.buildTable(tbl.Expr, ctx, tableInput)
 			ctx.remapOption = rewrite
-		} else if tf, ok := tbl.Expr.(*tree.TableFunction); ok && tf.Id() == moChangedTablesName {
-			// Build the scan directly so only the explicit alias is bound.
+		} else if tf, ok := tbl.Expr.(*tree.TableFunction); ok && tf.Id() != "result_scan" {
+			// Build the function directly so only the explicit alias is bound.
 			nodeID, err = builder.buildTableFunction(tf, ctx, tableInput)
 		} else if derivedSelect != nil && len(targets) > 0 {
 			subCtx := NewBindContext(builder, ctx)
@@ -18835,9 +18839,8 @@ func (builder *QueryBuilder) buildJoinTable(tbl *tree.JoinTableExpr, ctx *BindCo
 		return 0, moerr.NewSyntaxError(builder.GetContext(), "Every table function must have an alias")
 	}
 	rightChildID, _, err := builder.buildTable(tbl.Right, rightCtx, &tableFunctionInput{
-		nodeID:               leftChildID,
-		argCtx:               leftCtx,
-		attachExecutionChild: true,
+		nodeID: leftChildID,
+		argCtx: leftCtx,
 	})
 	if err != nil {
 		return 0, err
@@ -18846,11 +18849,17 @@ func (builder *QueryBuilder) buildJoinTable(tbl *tree.JoinTableExpr, ctx *BindCo
 	if builder.qry.Nodes[rightChildID].NodeType == plan.Node_FUNCTION_SCAN {
 		right := builder.qry.Nodes[rightChildID]
 		isJSONTable := right.TableDef.TblFunc.Name == "json_table"
-		if isJSONTable && builder.tableFunctionDependsOnInput(right.TblFuncExprList, leftChildID) {
-			if joinType != plan.Node_INNER && joinType != plan.Node_LEFT {
-				return 0, moerr.NewNotSupported(builder.GetContext(), "correlated JSON_TABLE requires INNER or CROSS JOIN")
+		// A table function whose arguments read the left side is lateral: it
+		// runs once for each left row, which only APPLY expresses. A JOIN
+		// would pair every left row with the function's rows for every left
+		// row.
+		if builder.tableFunctionDependsOnInput(right.TblFuncExprList, leftChildID) {
+			if right.TableDef.TblFunc.Name == moChangedTablesName {
+				return 0, moerr.NewNotSupported(builder.GetContext(), "mo_changed_tables must run as an independent table function")
 			}
-			right.Children = nil
+			if joinType != plan.Node_INNER && joinType != plan.Node_LEFT {
+				return 0, moerr.NewNotSupported(builder.GetContext(), "correlated table function requires INNER or CROSS JOIN")
+			}
 			if err = ctx.mergeContexts(builder.GetContext(), leftCtx, rightCtx); err != nil {
 				return 0, err
 			}
@@ -18873,7 +18882,7 @@ func (builder *QueryBuilder) buildJoinTable(tbl *tree.JoinTableExpr, ctx *BindCo
 				for i, filter := range filters {
 					if hasSubquery(filter) {
 						if applyType == plan.Node_OUTERAPPLY {
-							return 0, moerr.NewNotSupported(builder.GetContext(), "subquery in correlated JSON_TABLE LEFT JOIN condition")
+							return 0, moerr.NewNotSupported(builder.GetContext(), "subquery in correlated table function LEFT JOIN condition")
 						}
 						nodeID, filters[i], err = builder.flattenFilterSubqueries(nodeID, filter, ctx)
 						if err != nil {
@@ -19180,6 +19189,10 @@ func (builder *QueryBuilder) buildTableFunction(tbl *tree.TableFunction, ctx *Bi
 		}
 		exprs = append(exprs, curExpr)
 	}
+	if tbl.Database() != "" {
+		// Only a user-defined table function is named with its database.
+		return builder.buildTableUdf(tbl, ctx, exprs)
+	}
 
 	id := tbl.Id()
 
@@ -19270,29 +19283,15 @@ func (builder *QueryBuilder) buildTableFunction(tbl *tree.TableFunction, ctx *Bi
 		case indexFileChunksFuncName:
 			nodeId, err = builder.buildIndexFileChunks(tbl, ctx, exprs, nil)
 		default:
-			err = moerr.NewNotSupportedf(builder.GetContext(), "table function '%s' not supported", id)
+			nodeId, err = builder.buildTableUdf(tbl, ctx, exprs)
 		}
 	}
-	if err != nil {
-		return nodeId, err
-	}
-
-	// Builders may normalize or remove protocol-only arguments.  Inspect the
-	// expressions the executor will actually evaluate, not the pre-builder
-	// argument slice, before deciding whether the JOIN input is an execution
-	// dependency.
-	if input != nil && input.attachExecutionChild &&
-		builder.tableFunctionDependsOnInput(builder.qry.Nodes[nodeId].TblFuncExprList, input.nodeID) {
-		builder.qry.Nodes[nodeId].Children = []int32{builder.copyNode(ctx, input.nodeID)}
-	}
-	return nodeId, nil
+	return nodeId, err
 }
 
 // tableFunctionDependsOnInput reports whether any table-function argument
-// reads a binding produced by inputNodeID.  FUNCTION_SCAN.Children is an
-// execution dependency: the executor evaluates a function with a child once
-// per child row, while a childless function is evaluated once as a source.
-// Syntactic placement on a JOIN right side must not create that dependency.
+// reads a binding produced by inputNodeID: such a function on the right of a
+// JOIN is lateral and is planned as APPLY.
 func (builder *QueryBuilder) tableFunctionDependsOnInput(exprs []*plan.Expr, inputNodeID int32) bool {
 	inputTags := make(map[int32]struct{})
 	for _, tag := range builder.enumerateTags(inputNodeID) {
