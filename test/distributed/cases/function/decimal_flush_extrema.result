@@ -1,0 +1,98 @@
+drop database if exists decimal_flush_34689;
+create database decimal_flush_34689;
+use decimal_flush_34689;
+create table dec_staged (id int primary key, g int, v decimal(4,3));
+insert into dec_staged values (1,1,'-9.999');
+select mo_ctl('dn', 'flush', 'decimal_flush_34689.dec_staged');
+➤ mo_ctl(dn, flush, decimal_flush_34689.dec_staged)[12,65535,0]  𝄀
+{
+  "method": "Flush",
+  "result": [
+    {
+      "returnStr": "OK"
+    }
+  ]
+}
+
+insert into dec_staged values (2,1,'9.999'),(3,2,'0.000'),(4,2,'-9.999');
+select max(v) from dec_staged;
+➤ max(v)[3,4,3]  𝄀
+9.999
+select mo_ctl('dn', 'flush', 'decimal_flush_34689.dec_staged');
+➤ mo_ctl(dn, flush, decimal_flush_34689.dec_staged)[12,65535,0]  𝄀
+{
+  "method": "Flush",
+  "result": [
+    {
+      "returnStr": "OK"
+    }
+  ]
+}
+
+select max(v) from dec_staged;
+➤ max(v)[3,4,3]  𝄀
+9.999
+select v from dec_staged order by v desc limit 1;
+➤ v[3,4,3]  𝄀
+9.999
+select id, g, v from dec_staged order by id;
+➤ id[4,32,0]  ¦  g[4,32,0]  ¦  v[3,4,3]  𝄀
+1  ¦  1  ¦  -9.999  𝄀
+2  ¦  1  ¦  9.999  𝄀
+3  ¦  2  ¦  0.000  𝄀
+4  ¦  2  ¦  -9.999
+select g, max(v) from dec_staged group by g order by g;
+➤ g[4,32,0]  ¦  max(v)[3,4,3]  𝄀
+1  ¦  9.999  𝄀
+2  ¦  0.000
+select max(v) from dec_staged where id > 0;
+➤ max(v)[3,4,3]  𝄀
+9.999
+select max(cast(v as decimal(20,3))) as cast_max from dec_staged;
+➤ cast_max[3,20,3]  𝄀
+9.999
+create table dec_nullable (id int primary key, a decimal(4,3), b decimal(4,3), c int, d decimal(4,3));
+insert into dec_nullable values (1,-1.000,null,7,null);
+select mo_ctl('dn', 'flush', 'decimal_flush_34689.dec_nullable');
+➤ mo_ctl(dn, flush, decimal_flush_34689.dec_nullable)[12,65535,0]  𝄀
+{
+  "method": "Flush",
+  "result": [
+    {
+      "returnStr": "OK"
+    }
+  ]
+}
+
+insert into dec_nullable values (2,null,-2.000,null,null);
+select mo_ctl('dn', 'flush', 'decimal_flush_34689.dec_nullable');
+➤ mo_ctl(dn, flush, decimal_flush_34689.dec_nullable)[12,65535,0]  𝄀
+{
+  "method": "Flush",
+  "result": [
+    {
+      "returnStr": "OK"
+    }
+  ]
+}
+
+select max(a) as max_a, max(b) as max_b, min(c) as min_c, max(d) as max_d from dec_nullable;
+➤ max_a[3,4,3]  ¦  max_b[3,4,3]  ¦  min_c[4,32,0]  ¦  max_d[3,4,3]  𝄀
+-1.000  ¦  -2.000  ¦  7  ¦  null
+select count(null) as null_count, count(1) as row_count, max(a) as max_a from dec_nullable;
+➤ null_count[-5,64,0]  ¦  row_count[-5,64,0]  ¦  max_a[3,4,3]  𝄀
+0  ¦  2  ¦  -1.000
+prepare extrema from 'select min(v) as lo, max(v) as hi, count(*) as n from dec_staged';
+execute extrema;
+➤ lo[3,4,3]  ¦  hi[3,4,3]  ¦  n[-5,64,0]  𝄀
+-9.999  ¦  9.999  ¦  4
+delete from dec_staged where id = 2;
+execute extrema;
+➤ lo[3,4,3]  ¦  hi[3,4,3]  ¦  n[-5,64,0]  𝄀
+-9.999  ¦  0.000  ¦  3
+insert into dec_staged values (5,2,'8.888');
+execute extrema;
+➤ lo[3,4,3]  ¦  hi[3,4,3]  ¦  n[-5,64,0]  𝄀
+-9.999  ¦  8.888  ¦  4
+deallocate prepare extrema;
+drop database decimal_flush_34689;
