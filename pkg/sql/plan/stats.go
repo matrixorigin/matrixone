@@ -1675,6 +1675,7 @@ func decimalEndpointAtDataScale(typ types.T, e rangeEndpoint, lower bool) rangeE
 		}
 		c = q
 	}
+	// typeswitch:partial only decimal64 and decimal128 columns reach here (continuousRangeSelectivity)
 	switch typ {
 	case types.T_decimal64:
 		if !c.IsInt64() {
