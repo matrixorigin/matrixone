@@ -17,6 +17,7 @@ package databranchutils
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -973,23 +974,86 @@ func newEncodedProbes(keys [][]byte) []keyProbe {
 	return probes
 }
 
+// A batch owns one probe, removal plan and sortable reference per key.
+// Sorting the references in place avoids shard and spill grouping maps.
+var encodedPopSlotBytes = int64(reflect.TypeFor[keyProbe]().Size() +
+	reflect.TypeFor[removalPlan]().Size() + reflect.TypeFor[*keyProbe]().Size())
+
 func (bh *branchHashmap) PopByEncodedKeysStream(
 	ctx context.Context, keys [][]byte, removeAll bool, fn func(int, []byte) error,
 ) error {
-	probes := newEncodedProbes(keys)
-	for i := range probes {
-		probes[i].plan = newRemovalPlan(removeAll)
-	}
-	probesByShard, err := bh.groupEncodedProbes(probes)
-	if err != nil {
+	if err := ctx.Err(); err != nil {
 		return err
+	}
+	bh.metaMu.RLock()
+	if bh.closed {
+		bh.metaMu.RUnlock()
+		return moerr.NewInternalErrorNoCtx("branchHashmap is closed")
+	}
+	shards := bh.shards
+	bh.metaMu.RUnlock()
+	if len(keys) == 0 {
+		return nil
+	}
+
+	size := len(keys)
+	if budget := bh.metadataBudget; budget != nil {
+		// Shrink without waiting on the caller's live window. If nothing
+		// fits, one borrowed key still makes progress with fixed scratch.
+		for size > 0 {
+			charge := int64(size) * encodedPopSlotBytes
+			left, ok := budget.Acquire(charge)
+			if ok {
+				defer budget.Release(charge)
+				break
+			}
+			size = min(size/2, int(left/encodedPopSlotBytes))
+		}
+		size = max(1, size)
+	}
+	probes := make([]keyProbe, size)
+	plans := make([]removalPlan, size)
+	refs := make([]*keyProbe, size)
+	remaining := 1
+	if removeAll {
+		remaining = -1
 	}
 	var visit func(int, []byte, []byte) error
 	if fn != nil {
 		visit = func(idx int, _, row []byte) error { return fn(idx, row) }
 	}
-	_, err = bh.popProbesStream(ctx, probesByShard, visit)
-	return err
+	shardID := func(p *keyProbe) uint64 { return p.hash % uint64(len(shards)) }
+	for start := 0; start < len(keys); start += size {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		batch := refs[:min(size, len(keys)-start)]
+		for i := range batch {
+			key := keys[start+i]
+			plans[i] = removalPlan{remaining: remaining}
+			probes[i] = keyProbe{idx: start + i, key: key, hash: hashKey(key), plan: &plans[i]}
+			batch[i] = &probes[i]
+		}
+		slices.SortStableFunc(batch, func(a, b *keyProbe) int {
+			return cmp.Compare(shardID(a), shardID(b))
+		})
+		for len(batch) > 0 {
+			id := shardID(batch[0])
+			n := 1
+			for n < len(batch) && shardID(batch[n]) == id {
+				n++
+			}
+			shard := shards[id]
+			shard.lock()
+			_, err := shard.popProbesStreamLocked(ctx, batch[:n], visit)
+			shard.unlock()
+			if err != nil {
+				return err
+			}
+			batch = batch[n:]
+		}
+	}
+	return ctx.Err()
 }
 
 func (bh *branchHashmap) groupEncodedProbes(probes []keyProbe) (map[*hashShard][]*keyProbe, error) {
@@ -3731,57 +3795,75 @@ func collectSpillPopStream(
 	ctx context.Context, store *spillStore, probes []*keyProbe,
 	fn func(idx int, key, row []byte) error, removedTotal *int64,
 ) error {
-	buckets := make(map[uint32][]*keyProbe, min(len(probes), int(store.bucketCount)))
-	for _, probe := range probes {
-		if probe.plan.hasRemaining() {
-			id := store.bucketID(probe.hash)
-			buckets[id] = append(buckets[id], probe)
+	// The caller owns the reference slice. Reuse it for both bucket and
+	// exact-key lookup, preserving input order for repeated keys.
+	probes = slices.DeleteFunc(probes, func(p *keyProbe) bool { return !p.plan.hasRemaining() })
+	slices.SortFunc(probes, func(a, b *keyProbe) int {
+		if c := cmp.Compare(store.bucketID(a.hash), store.bucketID(b.hash)); c != 0 {
+			return c
 		}
-	}
-
+		if c := cmp.Compare(a.hash, b.hash); c != 0 {
+			return c
+		}
+		if c := bytes.Compare(a.key, b.key); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.idx, b.idx)
+	})
 	scan := spillScanBuffer{bufferSize: spillBatchReadBufferSize}
 	defer scan.close()
-	for id, batch := range buckets {
+	for len(probes) > 0 {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		store.stats.recordProbe(scanReasonPop, len(batch), 1)
-		// Use the stored hash to narrow candidates, then compare the borrowed
-		// key. Each key's probes consume matches in input order.
-		groups := make(map[uint64][]*keyProbe, len(batch))
-		for _, probe := range batch {
-			groups[probe.hash] = append(groups[probe.hash], probe)
+		id := store.bucketID(probes[0].hash)
+		n := 1
+		for n < len(probes) && store.bucketID(probes[n].hash) == id {
+			n++
 		}
-		remaining := len(batch)
-		want := func(h uint64) bool { return len(groups[h]) > 0 }
+		batch := probes[:n]
+		probes = probes[n:]
+		store.stats.recordProbe(scanReasonPop, n, 1)
+		remaining := n
+		want := func(h uint64) bool {
+			_, ok := slices.BinarySearchFunc(batch, h, func(p *keyProbe, hash uint64) int {
+				return cmp.Compare(p.hash, hash)
+			})
+			return ok
+		}
 		err := store.scanBucket(ctx, id, scanReasonPop, &scan, want, func(row *spillScanRow) (bool, error) {
-			group := groups[row.hash]
-			for i, probe := range group {
-				if !bytes.Equal(probe.key, row.key) {
-					continue
+			// Exhausted probes always form a prefix within each equal key.
+			i, ok := slices.BinarySearchFunc(batch, row, func(p *keyProbe, r *spillScanRow) int {
+				if c := cmp.Compare(p.hash, r.hash); c != 0 {
+					return c
 				}
-				if !probe.plan.matchesValue(row.value) || !probe.plan.take() {
-					return false, nil
+				if c := bytes.Compare(p.key, r.key); c != 0 {
+					return c
 				}
-				row.remove = true
-				store.stats.recordMatch(len(row.value), true)
-				(*removedTotal)++
-				if fn != nil {
-					if err := fn(probe.idx, probe.key, row.value); err != nil {
-						return true, err
-					}
+				if !p.plan.hasRemaining() {
+					return -1
 				}
-				if !probe.plan.hasRemaining() {
-					if i == 0 {
-						groups[row.hash] = group[1:]
-					} else {
-						groups[row.hash] = slices.Delete(group, i, i+1)
-					}
-					remaining--
-				}
-				return remaining == 0, nil
+				return 0
+			})
+			if !ok {
+				return false, nil
 			}
-			return false, nil
+			probe := batch[i]
+			if !probe.plan.matchesValue(row.value) || !probe.plan.take() {
+				return false, nil
+			}
+			row.remove = true
+			store.stats.recordMatch(len(row.value), true)
+			(*removedTotal)++
+			if fn != nil {
+				if err := fn(probe.idx, probe.key, row.value); err != nil {
+					return true, err
+				}
+			}
+			if !probe.plan.hasRemaining() {
+				remaining--
+			}
+			return remaining == 0, nil
 		})
 		if err != nil {
 			return err

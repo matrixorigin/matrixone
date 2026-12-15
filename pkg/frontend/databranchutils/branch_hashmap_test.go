@@ -1949,6 +1949,77 @@ func TestBranchHashmapPopByEncodedFullValueExact(t *testing.T) {
 	require.NotEqual(t, removedValue, string(valueBytes))
 }
 
+func TestBranchHashmapEncodedSpillProbeBudget(t *testing.T) {
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	ids := make([]int64, 256)
+	for i := range ids {
+		ids[i] = int64(i/2 + 1) // Each probe consumes one of two copies.
+	}
+	vec := buildInt64Vector(t, mp, ids)
+	defer vec.Free(mp)
+	for _, tc := range []struct {
+		name   string
+		limit  int64
+		cancel bool
+	}{
+		{"batch", 128 * mpool.KB, false},
+		{"split", 8 * mpool.KB, false},
+		{"borrow", 0, false},
+		{"cancel", 128 * mpool.KB, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			budget := newLimitedAllocator(uint64(tc.limit))
+			bh, err := NewBranchHashmap(WithBranchHashmapAllocator(newLimitedAllocator(0)),
+				WithBranchHashmapMetadataBudget(budget), WithBranchHashmapSpillRoot(t.TempDir()),
+				WithBranchHashmapSpillBucketCount(16))
+			require.NoError(t, err)
+			defer func() { require.NoError(t, bh.Close()) }()
+			require.NoError(t, bh.PutByVectors([]*vector.Vector{vec}, []int{0}))
+			require.False(t, bh.CanProbeInMemory())
+			encoded := collectInt64EncodedKeys(t, bh)
+			keys := make([][]byte, len(ids))
+			for i, id := range ids {
+				keys[i] = encoded[id]
+			}
+			before, _ := budget.Acquire(0)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			got := make([]int64, len(ids))
+			var peak int64
+			err = bh.PopByEncodedKeysStream(ctx, keys, false, func(index int, row []byte) error {
+				available, _ := budget.Acquire(0)
+				peak = max(peak, before-available)
+				tuple, _, err := bh.DecodeRow(row)
+				if err != nil {
+					return err
+				}
+				got[index] = tuple[0].(int64)
+				if tc.cancel {
+					cancel()
+				}
+				return nil
+			})
+			after, _ := budget.Acquire(0)
+			require.Equal(t, before, after)
+			if tc.cancel {
+				require.ErrorIs(t, err, context.Canceled)
+				require.Equal(t, int64(len(ids)-1), bh.ItemCount())
+			} else {
+				require.NoError(t, err)
+				require.Equal(t, ids, got)
+				require.Zero(t, bh.ItemCount())
+			}
+			if tc.limit > spillBatchReadBufferSize {
+				// While the callback borrows a small row, both the reader and
+				// the live batch of destination probes must hold reservations.
+				require.Greater(t, peak, int64(spillBatchReadBufferSize))
+			}
+			require.LessOrEqual(t, peak, tc.limit)
+		})
+	}
+}
+
 func TestBranchHashmapPopByEncodedKeySpilled(t *testing.T) {
 	mp := mpool.MustNewZero()
 	defer mpool.DeleteMPool(mp)
