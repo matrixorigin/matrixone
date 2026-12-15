@@ -1205,14 +1205,12 @@ func BenchmarkAccountedMedianRetainedInput(b *testing.B) {
 	}
 
 	for _, tc := range []struct {
-		name          string
-		accounted     bool
-		indexedLegacy bool
-		finalize      bool
+		name      string
+		accounted bool
+		finalize  bool
 	}{
 		{name: "pre-accounting-ingest"},
 		{name: "append-only-ingest", accounted: true},
-		{name: "indexed-baseline", accounted: true, indexedLegacy: true},
 		{name: "pre-accounting-end-to-end", finalize: true},
 		{name: "append-only-end-to-end", accounted: true, finalize: true},
 	} {
@@ -1248,17 +1246,11 @@ func BenchmarkAccountedMedianRetainedInput(b *testing.B) {
 				if err != nil {
 					b.Fatal(err)
 				}
-				median := agg.(*medianColumnNumericExec[int64])
 				owner := agg.(AllocationAccountOwner)
 				if tc.accounted {
 					if err = owner.SetAllocationAccount(allocation); err != nil {
 						b.Fatal(err)
 					}
-				}
-				if tc.indexedLegacy {
-					// Recreate the pre-fix resident representation for an
-					// evidence-only A/B benchmark. Production never toggles it.
-					median.accounted.saveArg = true
 				}
 				SyncAggregatorsToChunkSize([]AggFuncExec{agg}, AggBatchSize)
 				if err = agg.GroupGrow(1); err != nil {

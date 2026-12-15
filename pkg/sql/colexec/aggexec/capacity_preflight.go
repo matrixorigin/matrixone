@@ -712,6 +712,40 @@ func (batch *distinctArgumentBatch) seenOrInsert(
 	}
 }
 
+// seenOrInsertHashed is seenOrInsert for a caller that hashes its rows
+// itself: equal(earlier) compares row with an earlier row of the same group
+// and the same hash.
+func (batch *distinctArgumentBatch) seenOrInsertHashed(
+	groups []uint64,
+	row int,
+	hash uint64,
+	equal func(earlier int) (bool, error),
+) (bool, error) {
+	if row < 0 || row >= len(groups) || len(groups) > hashmap.UnitLimit {
+		return false, mpool.ErrAllocationAccountInvalid
+	}
+	const mask = distinctArgumentBatchSlots - 1
+	for slot := int(hash & uint64(mask)); ; slot = (slot + 1) & mask {
+		encodedRow := batch.rows[slot]
+		if encodedRow == 0 {
+			batch.rows[slot] = uint16(row + 1)
+			batch.hashes[slot] = hash
+			return false, nil
+		}
+		earlier := int(encodedRow - 1)
+		if batch.hashes[slot] != hash || groups[earlier] != groups[row] {
+			continue
+		}
+		same, err := equal(earlier)
+		if err != nil {
+			return false, err
+		}
+		if same {
+			return true, nil
+		}
+	}
+}
+
 func (ae *aggExec) distinctArgumentHashScratch(
 	group uint64,
 	vectors []*vector.Vector,
@@ -862,6 +896,9 @@ func (ae *aggExec) preflightBatchFillArgs(
 	}
 	if distinct {
 		return ae.preflightDistinctBatchFillArgs(offset, groups, vectors)
+	}
+	if ae.denseArgs {
+		return ae.preflightDenseFill(offset, groups, vectors[0])
 	}
 	if len(vectors) == 1 {
 		return ae.preflightNonDistinctSingleBatchFillArg(
@@ -1398,6 +1435,9 @@ func (ae *aggExec) preflightBatchMergeArgs(
 	if other == nil || offset < 0 || offset > other.GetNumGroups()-len(groups) {
 		return mpool.ErrAllocationAccountInvalid
 	}
+	if ae.denseArgs {
+		return ae.preflightDenseMerge(other, offset, groups)
+	}
 	// A merge destination may already contain published fixed-index keys when
 	// a later work unit is admitted. Converting that representation to a
 	// skiplist would require a second copy, so only empty fixed states may be
@@ -1760,388 +1800,56 @@ func typesEqual(left, right []types.Type) bool {
 	return true
 }
 
-func (exec *groupConcatExec) PreflightBatchFill(
-	offset int,
-	groups []uint64,
-	vectors []*vector.Vector,
-) error {
-	if exec == nil || exec.allocation == nil {
-		return nil
-	}
-	if len(groups) > hashmap.UnitLimit || len(vectors) != len(exec.argTypes) {
-		return mpool.ErrAllocationAccountInvariant
-	}
-	if err := validatePreflightVectors(vectors, offset, len(groups)); err != nil {
-		return err
-	}
-	var needs [hashmap.UnitLimit]argumentChunkCapacity
-	needCount := 0
-	var progress [hashmap.UnitLimit]argumentTargetProgress
-	progressCount := 0
+// preflightDenseFill reserves room in a dense state for the non-NULL rows
+// routed to its group.
+func (ae *aggExec) preflightDenseFill(offset int, groups []uint64, vec *vector.Vector) error {
+	rows := 0
 	for i, group := range groups {
 		if group == GroupNotMatched {
 			continue
 		}
-		x, y, state, err := exec.validatePreflightTarget(group)
+		row, err := preflightPhysicalRow(vec, offset+i)
 		if err != nil {
 			return err
 		}
-		logicalRow := offset + i
-		payload := 0
-		for column, vec := range vectors[:exec.concatArgCnt] {
-			physicalRow, err := preflightPhysicalRow(vec, logicalRow)
-			if err != nil {
-				return err
-			}
-			if vec.IsNull(uint64(physicalRow)) {
-				payload = -1
-				break
-			}
-			fieldSize := len(groupConcatFieldBytes(
-				vec, physicalRow, exec.argTypes[column]))
-			if fieldSize > math.MaxInt-payload-5 {
-				return mpool.ErrAllocationAllocatorLimit
-			}
-			payload += 5 + fieldSize
-		}
-		if payload < 0 {
-			continue
-		}
-		concatPayloadSize := payload
-		if exec.orderArgCnt != 0 {
-			if payload > math.MaxInt-4 {
-				return mpool.ErrAllocationAllocatorLimit
-			}
-			payload += 4
-			for _, index := range exec.orderArgIndexes {
-				vec := vectors[index]
-				physicalRow, err := preflightPhysicalRow(vec, logicalRow)
-				if err != nil {
-					return err
-				}
-				if vec.IsNull(uint64(physicalRow)) {
-					if payload == math.MaxInt {
-						return mpool.ErrAllocationAllocatorLimit
-					}
-					payload++
-					continue
-				}
-				fieldSize := len(groupConcatFieldBytes(
-					vec, physicalRow, exec.argTypes[index]))
-				if fieldSize > math.MaxInt-payload-5 {
-					return mpool.ErrAllocationAllocatorLimit
-				}
-				payload += 5 + fieldSize
-			}
-		}
-		withSourceRow := !exec.distinct || exec.orderArgCnt > 0
-		if withSourceRow {
-			if payload > math.MaxInt-groupConcatSourcePayloadHeaderSize {
-				return mpool.ErrAllocationAllocatorLimit
-			}
-			payload += groupConcatSourcePayloadHeaderSize
-		}
-		headerSize := kAggArgPrefixSz
-		if !exec.aggInfo.isDistinct {
-			headerSize += kAggArgOrdinalSz
-		}
-		keySize := headerSize + payload
-		key, err := state.resizeArgScratch(exec.mp, keySize)
-		if err != nil {
-			return err
-		}
-		binary.BigEndian.PutUint16(key[:kAggArgPrefixSz], y)
-		if !exec.aggInfo.isDistinct {
-			ordinal, err := nextArgumentOrdinal(
-				&progress, &progressCount, x, y, state.argCnt[y])
-			if err != nil {
-				return err
-			}
-			binary.BigEndian.PutUint32(
-				key[kAggArgPrefixSz:headerSize], ordinal)
-		}
-		keyOffset := headerSize
-		if withSourceRow {
-			copy(key[keyOffset:], groupConcatSourcePayloadMagic)
-			keyOffset += len(groupConcatSourcePayloadMagic)
-			key[keyOffset] = groupConcatSourcePayloadVersion
-			keyOffset++
-			binary.BigEndian.PutUint64(key[keyOffset:], 0)
-			keyOffset += 8
-		}
-		if exec.orderArgCnt != 0 {
-			binary.BigEndian.PutUint32(key[keyOffset:], uint32(concatPayloadSize))
-			keyOffset += 4
-		}
-		for column, vec := range vectors[:exec.concatArgCnt] {
-			physicalRow, err := preflightPhysicalRow(vec, logicalRow)
-			if err != nil {
-				return err
-			}
-			field := groupConcatFieldBytes(
-				vec, physicalRow, exec.argTypes[column])
-			key[keyOffset] = 1
-			keyOffset++
-			binary.NativeEndian.PutUint32(key[keyOffset:], uint32(len(field)))
-			keyOffset += 4
-			copy(key[keyOffset:], field)
-			keyOffset += len(field)
-		}
-		if exec.orderArgCnt != 0 {
-			for _, index := range exec.orderArgIndexes {
-				vec := vectors[index]
-				physicalRow, err := preflightPhysicalRow(vec, logicalRow)
-				if err != nil {
-					return err
-				}
-				if vec.IsNull(uint64(physicalRow)) {
-					key[keyOffset] = 0
-					keyOffset++
-					continue
-				}
-				field := groupConcatFieldBytes(
-					vec, physicalRow, exec.argTypes[index])
-				key[keyOffset] = 1
-				keyOffset++
-				binary.NativeEndian.PutUint32(key[keyOffset:], uint32(len(field)))
-				keyOffset += 4
-				copy(key[keyOffset:], field)
-				keyOffset += len(field)
-			}
-		}
-		if exec.aggInfo.isDistinct {
-			if state.argSkl.Contains(key) {
-				continue
-			}
-			duplicate := false
-			for earlier := 0; earlier < i; earlier++ {
-				if groups[earlier] != group {
-					continue
-				}
-				candidateRow := offset + earlier
-				equal := true
-				for column, vec := range vectors[:exec.concatArgCnt] {
-					left, err := preflightPhysicalRow(vec, candidateRow)
-					if err != nil {
-						return err
-					}
-					right, err := preflightPhysicalRow(vec, logicalRow)
-					if err != nil {
-						return err
-					}
-					if vec.IsNull(uint64(left)) ||
-						!bytes.Equal(groupConcatFieldBytes(
-							vec, left, exec.argTypes[column]),
-							groupConcatFieldBytes(vec, right, exec.argTypes[column])) {
-						equal = false
-						break
-					}
-				}
-				if equal {
-					duplicate = true
-					break
-				}
-			}
-			if duplicate {
-				continue
-			}
-		}
-		valueSize := 0
-		if exec.aggInfo.preserveDistinctInputOrder {
-			valueSize = exec.aggInfo.distinctInputOrderValueSize()
-		}
-		if err := addArgumentChunkCapacityWithValue(
-			&needs, &needCount, x, key, valueSize); err != nil {
-			return err
+		if !vec.IsNull(uint64(row)) {
+			rows++
 		}
 	}
-	return exec.applyArgumentChunkCapacity(&needs, needCount)
+	return ae.reserveDense(groups, rows)
 }
 
-func (exec *groupConcatExec) PreflightBatchMerge(
-	next AggFuncExec,
-	offset int,
-	groups []uint64,
-) error {
-	other, ok := next.(*groupConcatExec)
-	if !ok || other == nil || exec.distinct != other.distinct ||
-		exec.orderArgCnt != other.orderArgCnt ||
-		exec.concatArgCnt != other.concatArgCnt ||
-		!slices.Equal(exec.orderArgIndexes, other.orderArgIndexes) ||
-		!slices.Equal(exec.orderDesc, other.orderDesc) ||
-		!slices.Equal(exec.orderNullsLast, other.orderNullsLast) ||
-		!typesEqual(exec.argTypes, other.argTypes) {
-		return moerr.NewInternalErrorNoCtx(
-			"cannot preflight incompatible group_concat states")
-	}
-	return exec.aggExec.PreflightBatchMerge(next, offset, groups)
-}
-
-func addJSONArgumentCapacity(
-	base *aggExec,
-	needs *[hashmap.UnitLimit]argumentChunkCapacity,
-	needCount *int,
-	progress *[hashmap.UnitLimit]argumentTargetProgress,
-	progressCount *int,
-	group uint64,
-	payloadSize int,
-	build func([]byte) ([]byte, error),
-) error {
-	x, y, state, err := base.validatePreflightTarget(group)
-	if err != nil {
-		return err
-	}
-	ordinal, err := nextArgumentOrdinal(
-		progress, progressCount, x, y, state.argCnt[y])
-	if err != nil {
-		return err
-	}
-	header := kAggArgPrefixSz + kAggArgOrdinalSz
-	if payloadSize < 0 || payloadSize > math.MaxInt-header {
-		return mpool.ErrAllocationAllocatorLimit
-	}
-	key, err := state.resizeArgScratch(base.mp, header+payloadSize)
-	if err != nil {
-		return err
-	}
-	binary.BigEndian.PutUint16(key[:kAggArgPrefixSz], y)
-	binary.BigEndian.PutUint32(key[kAggArgPrefixSz:header], ordinal)
-	payload, err := build(key[header:header])
-	if err != nil {
-		return err
-	}
-	if len(payload) != payloadSize {
-		return mpool.ErrAllocationAccountInvariant
-	}
-	return addArgumentChunkCapacity(
-		needs, needCount, x, key[:header+payloadSize])
-}
-
-func (exec *jsonArrayAggExec) PreflightBatchFill(
-	offset int,
-	groups []uint64,
-	vectors []*vector.Vector,
-) error {
-	if exec == nil || exec.allocation == nil {
-		return nil
-	}
-	if len(vectors) != 1 || len(groups) > hashmap.UnitLimit {
-		return mpool.ErrAllocationAccountInvalid
-	}
-	if err := validatePreflightVectors(vectors, offset, len(groups)); err != nil {
-		return err
-	}
-	encoder := jsonAggregateValueEncoder(vectors[0], exec.timeZone, true)
-	stride := jsonAggregateRowStride(vectors[0])
-	var needs [hashmap.UnitLimit]argumentChunkCapacity
-	needCount := 0
-	var progress [hashmap.UnitLimit]argumentTargetProgress
-	progressCount := 0
+// preflightDenseMerge reserves room in a dense state for the arguments of
+// the groups merged into it.
+func (ae *aggExec) preflightDenseMerge(other *aggExec, offset int, groups []uint64) error {
+	rows := 0
 	for i, group := range groups {
 		if group == GroupNotMatched {
 			continue
 		}
-		row := (offset + i) * stride
-		valueSize, err := encoder.Size(row)
-		if err != nil {
-			return err
+		x, y := other.getXY(uint64(offset + i))
+		if x >= len(other.state) || int(y) >= int(other.state[x].length) {
+			return mpool.ErrAllocationAccountInvariant
 		}
-		if valueSize > math.MaxInt-5 {
-			return mpool.ErrAllocationAllocatorLimit
-		}
-		err = addJSONArgumentCapacity(
-			&exec.aggExec, &needs, &needCount, &progress, &progressCount,
-			group, 5+valueSize, func(dst []byte) ([]byte, error) {
-				dst = dst[:5]
-				dst[0] = 1
-				binary.NativeEndian.PutUint32(dst[1:], uint32(valueSize))
-				return encoder.Append(dst, row)
-			})
-		if err != nil {
-			return err
-		}
+		rows += int(other.state[x].argCnt[y])
 	}
-	return exec.applyArgumentChunkCapacity(&needs, needCount)
+	return ae.reserveDense(groups, rows)
 }
 
-func (exec *jsonArrayAggExec) PreflightBatchMerge(
-	next AggFuncExec,
-	offset int,
-	groups []uint64,
-) error {
-	other, ok := next.(*jsonArrayAggExec)
-	if !ok || other == nil {
-		return mpool.ErrAllocationAccountInvariant
+// reserveDense reserves rows more values in the state of groups, which must
+// all be the executor's one group.
+func (ae *aggExec) reserveDense(groups []uint64, rows int) error {
+	for _, group := range groups {
+		if group != GroupNotMatched && group != 1 {
+			return mpool.ErrAllocationAccountInvariant
+		}
 	}
-	return exec.aggExec.PreflightBatchMerge(other, offset, groups)
-}
-
-func (exec *jsonObjectAggExec) PreflightBatchFill(
-	offset int,
-	groups []uint64,
-	vectors []*vector.Vector,
-) error {
-	if exec == nil || exec.allocation == nil {
+	if rows == 0 {
 		return nil
 	}
-	if len(vectors) != 2 || len(groups) > hashmap.UnitLimit {
-		return mpool.ErrAllocationAccountInvalid
-	}
-	if err := validatePreflightVectors(vectors, offset, len(groups)); err != nil {
-		return err
-	}
-	encoder := jsonAggregateValueEncoder(vectors[1], exec.timeZone, false)
-	keyStride := jsonAggregateRowStride(vectors[0])
-	valueStride := jsonAggregateRowStride(vectors[1])
-	var needs [hashmap.UnitLimit]argumentChunkCapacity
-	needCount := 0
-	var progress [hashmap.UnitLimit]argumentTargetProgress
-	progressCount := 0
-	for i, group := range groups {
-		if group == GroupNotMatched {
-			continue
-		}
-		logicalRow := offset + i
-		keyRow, valueRow := logicalRow*keyStride, logicalRow*valueStride
-		if vectors[0].IsNull(uint64(keyRow)) {
-			return moerr.NewInvalidInputNoCtx("json_objectagg key cannot be NULL")
-		}
-		key, err := getStringKey(vectors[0], uint64(keyRow))
-		if err != nil {
-			return err
-		}
-		valueSize, err := encoder.Size(valueRow)
-		if err != nil {
-			return err
-		}
-		if len(key) > math.MaxInt-valueSize-10 {
-			return mpool.ErrAllocationAllocatorLimit
-		}
-		err = addJSONArgumentCapacity(
-			&exec.aggExec, &needs, &needCount, &progress, &progressCount,
-			group, 10+len(key)+valueSize, func(dst []byte) ([]byte, error) {
-				dst = appendJSONPayloadField(dst, []byte(key))
-				valueHeader := len(dst)
-				dst = dst[:valueHeader+5]
-				dst[valueHeader] = 1
-				binary.NativeEndian.PutUint32(dst[valueHeader+1:], uint32(valueSize))
-				return encoder.Append(dst, valueRow)
-			})
-		if err != nil {
-			return err
-		}
-	}
-	return exec.applyArgumentChunkCapacity(&needs, needCount)
-}
-
-func (exec *jsonObjectAggExec) PreflightBatchMerge(
-	next AggFuncExec,
-	offset int,
-	groups []uint64,
-) error {
-	other, ok := next.(*jsonObjectAggExec)
-	if !ok || other == nil {
+	state := ae.preflightStateAt(0)
+	if state == nil || !state.dense {
 		return mpool.ErrAllocationAccountInvariant
 	}
-	return exec.aggExec.PreflightBatchMerge(other, offset, groups)
+	return state.denseVals.reserve(state.denseType, rows, state.allocation, ae.mp)
 }

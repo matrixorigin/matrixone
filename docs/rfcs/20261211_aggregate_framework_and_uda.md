@@ -304,6 +304,53 @@ HLL (APPROX_COUNT, APPROX_COUNT_DISTINCT, HLL_ADD_AGG, HLL_MERGE_AGG),
 BITMAP_CONSTRUCT_AGG, BITMAP_OR_AGG, APPROX_PERCENTILE and VECTOR_MATMUL are
 definitions over Object columns.
 
+### 1.2 SavedArgs state, as built
+
+Phase 3 builds the SavedArgs kind without a spec:
+
+- **The column.** `StateColumn{Kind: StateSavedArgs}` is the definition's only
+  column. The executor keeps each group's argument rows in `aggExec`'s saved
+  arguments, deduplicated when the query says DISTINCT. A row with a NULL argument
+  is not kept. Combine is the executor's union, so the definition has none.
+- **Step and Final.** `Step` is `SaveArgs`, or a function that checks the rows and
+  then calls `States.Save`; quantileExactWeighted checks its weights this way.
+  Final reads a group through `States.SavedRows` and `States.EachSaved`; a row of
+  several arguments splits with `SplitSaved`. `States.Context` is the context of
+  the running Flush, for a long Final to stop on.
+- **One group, dense.** A single-group executor (no GROUP BY, or a window) of one
+  fixed-width argument keeps its rows in segments of up to 262,144 values instead
+  of the skiplist, and its Final selects in place. The two forms merge and
+  serialize into each other. MEDIAN and the ordered percentiles take this path.
+- **Spilling.** A definition's `Runtime` may be an `AggSpiller`: the executor
+  calls `Grown` after each batch it takes, and the spiller may move the saved
+  arguments to disk. A spilled state is no partial result: the executor refuses
+  to save one, or merge from one. Numeric PERCENTILE_CONT and PERCENTILE_DISC
+  keep their sorted runs this way when the group operator or a window configures
+  it (`ConfigureOrderedPercentileSpill`).
+- **Encoded entries.** A column with an `Encode` saves one entry per row that
+  the definition makes (`RowEncoder`: `Size`, negative for a row it skips, and
+  `Append`), with `SaveEncoded` as Step. The executor keeps every row in input
+  order and leaves DISTINCT to Final (`States.Distinct`). With `EncodeDistinct`,
+  the executor instead keeps each distinct entry once, in the order of its first
+  row and with that row's `Tag` (`EachSavedTagged`). GROUP_CONCAT encodes its
+  source row, concatenated fields and ORDER BY fields, and sorts in Final; this
+  replaces the spec's order-by keys. GROUP_CONCAT(DISTINCT) keeps distinct
+  entries, the source row being the tag. Ordered, an entry is a value with its
+  order-by fields, so a value can have several; at a batch boundary, once the
+  state has doubled, the runtime keeps only the first of each value in the order,
+  as Final does. Its memory stays within about twice the distinct values.
+- **Source rows.** A GROUP_CONCAT entry carries the row it came from, for its
+  truncation warnings. A process that does not know its rows' positions in the
+  statement (a remote CN) saves row 0 and numbers its warnings locally. The
+  wire switches and the provenance trailer are gone.
+- **Not yet.** `Distinct(def)`: `groupAggExec` still does its work
+  (`flushDistinct`).
+
+MEDIAN, PERCENTILE_CONT, PERCENTILE_DISC, quantileExactWeighted, GROUP_CONCAT,
+JSON_ARRAYAGG and JSON_OBJECTAGG are definitions over a SavedArgs column. Their
+DISTINCT partials merge (D8). JSON_OBJECTAGG(DISTINCT) removes duplicate pairs
+for every value type.
+
 ## 2. One executor
 
 `groupAggExec` is the only executor. It is generic over `AggregateDef` and owns:
@@ -563,21 +610,43 @@ HANDLER 'f';
     means it was a type, and a type after it means it was a name. The parser tests
     must show no new grammar conflicts. If that fails, such names must be quoted
     with backticks.
-- **Catalog.** `return_descriptor` (varchar(MaxStringSize)) stores the ordered type
-  list for every language, not only Python. `retType` (varchar(20)) cannot hold a
-  list. For N > 1 it holds the marker `TUPLE(N)`, and readers take the types, and
-  the value names when present, from `return_descriptor`. Revision rows do the same with `rettype`. The fingerprint and
-  signature metadata include the full list. There is no schema change, only a new
-  value convention, and the upgrade validator accepts it.
+- **Catalog.** `retType` (varchar(20)) cannot hold a list. For N > 1 it holds
+  the marker `TUPLE(N)`, and the routine body holds the values: their exact
+  types (oid, width, scale, charset) and names, in order (`returns` in the
+  Starlark and jq bodies; `return_types`, the Arrow descriptors, and
+  `return_names` in place of `return_type` in the Python body; for SQL, an
+  outermost body marker `{mo_sql_udf_returns_v1:<json>}` around the existing
+  policy markers). Revision rows do the same with `rettype` and the body, so
+  every revision, clone and restore carries the values, names included, with no
+  change, and the body of a single-value function is unchanged. There is no
+  schema change, only a new value convention.
+- **What the fingerprints cover.** The Starlark, jq and SQL definition
+  fingerprints hash the whole body, so they cover the value types and names. The
+  Python definition fingerprint and signature metadata hash the handler and
+  runtime digests, the argument descriptors and the return descriptors: every
+  value's type, but not `return_names`. The names live only in the revision
+  body. A cached plan still sees a rename: `CREATE OR REPLACE` publishes a new
+  revision, and plan-cache validation compares revisions, so the statement
+  rebinds and `f(x).name` resolves against the new names. Leaving the names out
+  keeps the fingerprint of every existing Python function unchanged.
 - **Language contract.**
 
   | Language | Returns N values as |
   |---|---|
   | Starlark | a tuple or list of length N |
-  | Python | a tuple of length N per row (vectorized mode: N arrays) |
+  | Python | a tuple (or list) of length N per row, `None` for all NULL (vectorized mode: a tuple of N arrays) |
   | jq | exactly one output, an array of length N |
-  | SQL | a body `select e1, ..., eN`, which binds to N expressions |
+  | SQL | a body `select e1, ..., eN` |
 
+  For SQL, value k is column k of the body as a derived table, so an
+  aggregate, DISTINCT, ORDER BY or LIMIT over all N values keeps its meaning;
+  a body that is one row of expressions (no FROM, WHERE, GROUP BY, HAVING,
+  DISTINCT, ORDER BY, LIMIT or WITH) binds `select ek`, which the planner
+  inlines like a single-value body. Value k is cast to its declared type. A
+  body of another shape is a bind error.
+  For Python, a call of value k sends the worker every value's descriptor
+  (`returns`) and k (`value_index`); the worker checks every value and returns
+  value k, so the Arrow result keeps one column.
   A wrong count or a wrong value type is a runtime error that names the routine.
   NULL in any position is SQL NULL. Each value goes through the per-type readers
   and writers scalar UDFs already use (for example, finite floats).
@@ -921,7 +990,9 @@ apply to every phase:
   including on cancel.
 - **Gates.** Each migration phase must show no regression beyond noise. It is checked
   with focused aggexec microbenchmarks (BatchFill and BatchMerge per aggregate and
-  type) and TPC-H SF100 on the fast cores, compared with the parent commit.
+  type) and TPC-H SF50 on the fast cores, compared with the parent commit: per-query
+  warm time and peak CN memory. An aggregate that TPC-H does not run is measured on
+  its own, against the parent commit.
 
 ## 7. Compatibility
 

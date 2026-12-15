@@ -4506,7 +4506,8 @@ func (builder *QueryBuilder) rewriteStarApproxCount(nodeID int32) {
 			if agg := node.AggList[0].GetF(); IsBuiltinFunction(agg, function.APPROX_COUNT) {
 				if len(node.Children) == 1 {
 					child := builder.qry.Nodes[node.Children[0]]
-					if child.NodeType == plan.Node_TABLE_SCAN && len(child.FilterList) == 0 {
+					// metadata_scan resolves a name in the caller's tenant.
+					if child.NodeType == plan.Node_TABLE_SCAN && child.QueryPublicationRef == 0 && len(child.FilterList) == 0 {
 						agg.Func.ObjName = "sum"
 						fr, _ := function.GetFunctionByName(context.TODO(), "sum", []types.Type{types.T_int64.ToType()})
 						agg.Func.Obj = fr.GetEncodedOverloadID()
@@ -7053,12 +7054,10 @@ func (builder *QueryBuilder) cteScopedOutputNames(ref *CTERef, useCtx *BindConte
 	return nil
 }
 
-// catalogRelationColumns returns a physical relation's actually-cataloged
-// output columns for the ownership proof: a schema-qualified name (and any
-// unqualified one a visible declaration does not supply) binds to the
-// physical table exactly as buildTable routes it, so its bound columns are
-// the terminal FROM's real local outputs. Hidden and foreign/kafka helper
-// columns are excluded, matching the projection a plain bind would expose.
+// catalogRelationColumns returns the names a terminal FROM source can expose
+// for the column ownership proof. A QUERY subscription has cataloged output
+// names but no physical relation. Physical sources exclude hidden and helper
+// columns, matching the projection a plain bind would expose.
 func (builder *QueryBuilder) catalogRelationColumns(ctx *BindContext, tn *tree.TableName) []string {
 	if tn == nil || builder.compCtx == nil {
 		return nil
@@ -7096,12 +7095,40 @@ func (builder *QueryBuilder) catalogRelationColumns(ctx *BindContext, tn *tree.T
 		snapshot = hintSnapshot
 		explicitNamedSnapshot = tn.AtTsExpr.Type == tree.ATTIMESTAMPSNAPSHOT
 	}
-	_, tableDef, err := builder.compCtx.Resolve(schema, string(tn.ObjectName), snapshot, nil)
-	if err != nil || tableDef == nil {
+	table := string(tn.ObjectName)
+	_, tableDef, err := builder.compCtx.Resolve(schema, table, snapshot, nil)
+	if err != nil {
 		return nil
 	}
+	if tableDef == nil {
+		if snapshot != nil || tn.AtTsExpr != nil || tn.IcebergRef != nil ||
+			ctx.publishedViewSource != nil || builder.queryPublication != nil || builder.isForUpdate {
+			return nil
+		}
+		if schema == "" {
+			if builder.GetContext().Value(viewSchemaContextKey{}) != nil {
+				return nil
+			}
+			schema = builder.compCtx.DefaultDatabase()
+		}
+		sub, err := builder.compCtx.GetSubscriptionMeta(schema, nil)
+		if err != nil || sub == nil || sub.QueryDefinition == "" {
+			return nil
+		}
+		// Only the frozen public headings are relevant here. The real FROM
+		// bind still validates the definition and records authorization.
+		columns, err := queryPublicationColumns(builder.compCtx, sub, table, ctx.lower)
+		if err != nil {
+			return nil
+		}
+		names := make([]string, len(columns))
+		for i, column := range columns {
+			names[i] = column.Name
+		}
+		return names
+	}
 	if explicitNamedSnapshot {
-		if err := ValidateSnapshotScope(snapshot, schema, string(tn.ObjectName), tableDef.DbId, SnapshotTableID(tableDef)); err != nil {
+		if err := ValidateSnapshotScope(snapshot, schema, table, tableDef.DbId, SnapshotTableID(tableDef)); err != nil {
 			return nil
 		}
 	}
@@ -8186,14 +8213,14 @@ func ordinaryPaginationWrap(builder *QueryBuilder, s *tree.Select, captureOrigin
 				// through findCTE - so it never inherits a same-named
 				// declaration's columns. Both it and an UNQUALIFIED name no
 				// visible declaration (region scopes or an enclosing page's)
-				// supplies bind the PHYSICAL: its cataloged columns are
+				// supplies bind a catalog relation: its cataloged columns are
 				// exactly the local outputs the terminal's real FROM bind
 				// exposes, so a bare sort name they contain is locally
 				// supplied.
 				if catalogOutputs != nil && (tbl.SchemaName != "" || !enclosingDeclares(string(tbl.ObjectName))) {
 					for _, col := range catalogOutputs(tbl) {
 						if col != "" {
-							provided[col] = struct{}{}
+							provided[strings.ToLower(col)] = struct{}{}
 							starNote(col)
 						}
 					}
@@ -8219,7 +8246,7 @@ func ordinaryPaginationWrap(builder *QueryBuilder, s *tree.Select, captureOrigin
 					if catalogOutputs != nil && (inner.SchemaName != "" || !enclosingDeclares(string(inner.ObjectName))) {
 						for _, col := range catalogOutputs(inner) {
 							if col != "" {
-								provided[col] = struct{}{}
+								provided[strings.ToLower(col)] = struct{}{}
 								starNote(col)
 							}
 						}
@@ -9743,8 +9770,16 @@ func (builder *QueryBuilder) bindSelect(stmt *tree.Select, ctx *BindContext, isR
 		ctx.integerPrecisionTransparentBoundary = true
 	}
 	defer func() {
-		if err == nil && isRoot {
+		if err != nil {
+			return
+		}
+		if len(builder.qry.QueryPublicationReferences) != 0 &&
+			(ctx.isDistinct || len(ctx.groups) > 0 || len(ctx.aggregates) > 0 || len(ctx.times) > 0 || len(ctx.windows) > 0) {
+			ctx.clearQueryPublicationProvenance()
+		}
+		if isRoot {
 			builder.captureEnumSetResultTypes(ctx)
+			builder.captureQueryPublicationResultColumns(ctx)
 			if builder.integerPrecision != nil {
 				builder.captureIntegerPrecisionOutputs(ctx)
 			}
@@ -13290,6 +13325,9 @@ func (builder *QueryBuilder) rewriteSqlAutoIsNull(
 	boundFilters []*plan.Expr,
 	fromNodeID int32,
 ) (rewritten []*plan.Expr, matchedSqlAutoIsNull bool, err error) {
+	if builder.queryPublication != nil {
+		return boundFilters, false, nil
+	}
 	// Parentheses are surface syntax: MySQL resolves
 	// `WHERE (auto_increment_column IS NULL)` to the very same expression and
 	// rewrites it, so the shape gate unwraps them before matching.
@@ -15217,7 +15255,8 @@ func (builder *QueryBuilder) bindValues(
 
 	ctx.hasSingleRow = rowCount == 1
 	rowSetData := &plan.RowsetData{
-		Cols: make([]*plan.ColData, colCnt),
+		Cols:     make([]*plan.ColData, colCnt),
+		RowCount: int32(rowCount),
 	}
 	tableDef := &plan.TableDef{
 		TblId: 0,
@@ -17420,9 +17459,8 @@ func (builder *QueryBuilder) appendMySQLSpecialTypeBoundary(
 const legacyViewParserSQLMode = "PIPES_AS_CONCAT"
 
 type tableFunctionInput struct {
-	nodeID               int32
-	argCtx               *BindContext
-	attachExecutionChild bool
+	nodeID int32
+	argCtx *BindContext
 }
 
 // normalizeTransparentCorrelatedDerivedTable lets a correlation pass through
@@ -17641,6 +17679,13 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 		schema := string(tbl.SchemaName)
 		table := string(tbl.ObjectName)
 		originTableName := table
+		if builder.queryPublication != nil {
+			if schema == "" {
+				schema = ctx.defaultDatabase
+			}
+			nodeID, err = builder.bindQueryPublicationSource(ctx, schema, table)
+			return nodeID, schema, err
+		}
 		if isPlaceholderTableName(schema, table) { //special table name
 			//special dual cases.
 			//CORNER CASE 1:
@@ -17883,7 +17928,17 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 		// A persisted table-level View resolves through its admitted source,
 		// not through a same-named subscriber database.
 		if ctx.publishedViewSource == nil {
-			_, _ = builder.compCtx.GetSubscriptionMeta(catalogDatabase, snapshot)
+			sub, subErr := builder.compCtx.GetSubscriptionMeta(catalogDatabase, snapshot)
+			if subErr == nil && sub != nil && sub.QueryDefinition != "" {
+				if tree.NewCStr(sub.Name, ctx.lower).Compare() != tree.NewCStr(table, ctx.lower).Compare() {
+					return 0, "", moerr.NewNoSuchTable(builder.GetContext(), catalogDatabase, table)
+				}
+				if tbl.IcebergRef != nil {
+					return 0, "", moerr.NewInvalidInput(builder.GetContext(), "FOR ICEBERG requires an Iceberg external table")
+				}
+				nodeID, err = builder.bindQueryPublication(sub, ctx, snapshot, table)
+				return nodeID, catalogDatabase, err
+			}
 		}
 
 		// SHOW sources retain their exact AST-bound authorization route.
@@ -18275,8 +18330,13 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 			return
 		}
 		nodeID, err = builder.buildTableFunction(tbl, ctx, tableInput)
-		if err == nil && tbl.Id() == moChangedTablesName {
-			err = builder.addBinding(nodeID, tree.AliasClause{Alias: moChangedTablesName}, ctx, sqlDatabase)
+		if err != nil {
+			return
+		}
+		// Without an alias, a user-defined table function is named after
+		// itself. Builtins other than mo_changed_tables have no name.
+		if _, isUdf := builder.tableUdfNodes[nodeID]; isUdf || tbl.Id() == moChangedTablesName {
+			err = builder.addBinding(nodeID, tree.AliasClause{Alias: tree.Identifier(tbl.Id())}, ctx, sqlDatabase)
 		}
 		return
 
@@ -18297,8 +18357,8 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 			ctx.remapOption = nil
 			nodeID, sqlDatabase, err = builder.buildTable(tbl.Expr, ctx, tableInput)
 			ctx.remapOption = rewrite
-		} else if tf, ok := tbl.Expr.(*tree.TableFunction); ok && tf.Id() == moChangedTablesName {
-			// Build the scan directly so only the explicit alias is bound.
+		} else if tf, ok := tbl.Expr.(*tree.TableFunction); ok && tf.Id() != "result_scan" {
+			// Build the function directly so only the explicit alias is bound.
 			nodeID, err = builder.buildTableFunction(tf, ctx, tableInput)
 		} else if derivedSelect != nil && len(targets) > 0 {
 			subCtx := NewBindContext(builder, ctx)
@@ -18817,9 +18877,8 @@ func (builder *QueryBuilder) buildJoinTable(tbl *tree.JoinTableExpr, ctx *BindCo
 		return 0, moerr.NewSyntaxError(builder.GetContext(), "Every table function must have an alias")
 	}
 	rightChildID, _, err := builder.buildTable(tbl.Right, rightCtx, &tableFunctionInput{
-		nodeID:               leftChildID,
-		argCtx:               leftCtx,
-		attachExecutionChild: true,
+		nodeID: leftChildID,
+		argCtx: leftCtx,
 	})
 	if err != nil {
 		return 0, err
@@ -18828,11 +18887,17 @@ func (builder *QueryBuilder) buildJoinTable(tbl *tree.JoinTableExpr, ctx *BindCo
 	if builder.qry.Nodes[rightChildID].NodeType == plan.Node_FUNCTION_SCAN {
 		right := builder.qry.Nodes[rightChildID]
 		isJSONTable := right.TableDef.TblFunc.Name == "json_table"
-		if isJSONTable && builder.tableFunctionDependsOnInput(right.TblFuncExprList, leftChildID) {
-			if joinType != plan.Node_INNER && joinType != plan.Node_LEFT {
-				return 0, moerr.NewNotSupported(builder.GetContext(), "correlated JSON_TABLE requires INNER or CROSS JOIN")
+		// A table function whose arguments read the left side is lateral: it
+		// runs once for each left row, which only APPLY expresses. A JOIN
+		// would pair every left row with the function's rows for every left
+		// row.
+		if builder.tableFunctionDependsOnInput(right.TblFuncExprList, leftChildID) {
+			if right.TableDef.TblFunc.Name == moChangedTablesName {
+				return 0, moerr.NewNotSupported(builder.GetContext(), "mo_changed_tables must run as an independent table function")
 			}
-			right.Children = nil
+			if joinType != plan.Node_INNER && joinType != plan.Node_LEFT {
+				return 0, moerr.NewNotSupported(builder.GetContext(), "correlated table function requires INNER or CROSS JOIN")
+			}
 			if err = ctx.mergeContexts(builder.GetContext(), leftCtx, rightCtx); err != nil {
 				return 0, err
 			}
@@ -18855,7 +18920,7 @@ func (builder *QueryBuilder) buildJoinTable(tbl *tree.JoinTableExpr, ctx *BindCo
 				for i, filter := range filters {
 					if hasSubquery(filter) {
 						if applyType == plan.Node_OUTERAPPLY {
-							return 0, moerr.NewNotSupported(builder.GetContext(), "subquery in correlated JSON_TABLE LEFT JOIN condition")
+							return 0, moerr.NewNotSupported(builder.GetContext(), "subquery in correlated table function LEFT JOIN condition")
 						}
 						nodeID, filters[i], err = builder.flattenFilterSubqueries(nodeID, filter, ctx)
 						if err != nil {
@@ -19162,6 +19227,10 @@ func (builder *QueryBuilder) buildTableFunction(tbl *tree.TableFunction, ctx *Bi
 		}
 		exprs = append(exprs, curExpr)
 	}
+	if tbl.Database() != "" {
+		// Only a user-defined table function is named with its database.
+		return builder.buildTableUdf(tbl, ctx, exprs)
+	}
 
 	id := tbl.Id()
 
@@ -19252,29 +19321,15 @@ func (builder *QueryBuilder) buildTableFunction(tbl *tree.TableFunction, ctx *Bi
 		case indexFileChunksFuncName:
 			nodeId, err = builder.buildIndexFileChunks(tbl, ctx, exprs, nil)
 		default:
-			err = moerr.NewNotSupportedf(builder.GetContext(), "table function '%s' not supported", id)
+			nodeId, err = builder.buildTableUdf(tbl, ctx, exprs)
 		}
 	}
-	if err != nil {
-		return nodeId, err
-	}
-
-	// Builders may normalize or remove protocol-only arguments.  Inspect the
-	// expressions the executor will actually evaluate, not the pre-builder
-	// argument slice, before deciding whether the JOIN input is an execution
-	// dependency.
-	if input != nil && input.attachExecutionChild &&
-		builder.tableFunctionDependsOnInput(builder.qry.Nodes[nodeId].TblFuncExprList, input.nodeID) {
-		builder.qry.Nodes[nodeId].Children = []int32{builder.copyNode(ctx, input.nodeID)}
-	}
-	return nodeId, nil
+	return nodeId, err
 }
 
 // tableFunctionDependsOnInput reports whether any table-function argument
-// reads a binding produced by inputNodeID.  FUNCTION_SCAN.Children is an
-// execution dependency: the executor evaluates a function with a child once
-// per child row, while a childless function is evaluated once as a source.
-// Syntactic placement on a JOIN right side must not create that dependency.
+// reads a binding produced by inputNodeID: such a function on the right of a
+// JOIN is lateral and is planned as APPLY.
 func (builder *QueryBuilder) tableFunctionDependsOnInput(exprs []*plan.Expr, inputNodeID int32) bool {
 	inputTags := make(map[int32]struct{})
 	for _, tag := range builder.enumerateTags(inputNodeID) {
@@ -19763,6 +19818,10 @@ func (builder *QueryBuilder) collectLockTargets(nodeID int32, callerCtx *BindCon
 	nodeCtx := builder.ctxByNode[nodeID]
 	if callerCtx != nil && !callerCtx.bindingCte() && nodeCtx != nil && nodeCtx.bindingCte() {
 		return targets, nil
+	}
+
+	if node.QueryPublicationRef != 0 || nodeCtx != nil && nodeCtx.queryPublicationOutput {
+		return nil, moerr.NewNotSupported(builder.GetContext(), "locking reads of a query publication")
 	}
 
 	if node.NodeType == plan.Node_JOIN {

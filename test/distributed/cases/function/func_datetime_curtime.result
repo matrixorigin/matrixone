@@ -47,3 +47,34 @@ SELECT id, t0, t3, t6 FROM t2;
 id    t0    t3    t6
 1    20:03:47    20:03:47.176000000    20:03:47.176362000
 DROP TABLE t2;
+SELECT CURTIME(7);
+Too-big precision 7 specified for 'curtime'. Maximum is 6.
+SELECT 'statement_after_error' AS recovery;
+recovery
+statement_after_error
+SELECT CURRENT_TIME(7);
+Too-big precision 7 specified for 'curtime'. Maximum is 6.
+SELECT CURTIME(2147483648);
+Too-big precision 2147483648 specified for 'curtime'. Maximum is 6.
+SELECT CURRENT_TIME(2147483648);
+Too-big precision 2147483648 specified for 'curtime'. Maximum is 6.
+SELECT CURTIME(0) IS NOT NULL AS curtime_scale0;
+curtime_scale0
+1
+SELECT CURRENT_TIME(6) IS NOT NULL AS current_time_scale6;
+current_time_scale6
+1
+SELECT CURTIME() IS NOT NULL AS curtime_omitted;
+curtime_omitted
+1
+SELECT CURRENT_TIME IS NOT NULL AS current_time_omitted;
+current_time_omitted
+1
+SELECT CURTIME(NULL);
+SQL parser error: You have an error in your SQL syntax; check the manual that corresponds to your MatrixOne server version for the right syntax to use. syntax error at line 1 column 19 near "NULL);";
+SELECT CURRENT_TIME(NULL);
+SQL parser error: You have an error in your SQL syntax; check the manual that corresponds to your MatrixOne server version for the right syntax to use. syntax error at line 1 column 24 near "NULL);";
+SELECT CURTIME(-1);
+SQL parser error: You have an error in your SQL syntax; check the manual that corresponds to your MatrixOne server version for the right syntax to use. syntax error at line 1 column 16 near "-1);";
+SELECT CURRENT_TIME(-1);
+SQL parser error: You have an error in your SQL syntax; check the manual that corresponds to your MatrixOne server version for the right syntax to use. syntax error at line 1 column 21 near "-1);";

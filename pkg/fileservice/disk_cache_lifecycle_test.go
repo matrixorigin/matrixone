@@ -1806,7 +1806,7 @@ func TestCanceledDeletesBehindWaitingDeletesShareTheSweep(t *testing.T) {
 	for i := range filler {
 		filler[i] = fmt.Sprintf("filler-%d", i)
 	}
-	require.NoError(t, fs.deleteIndexObjects(ctx, filler))
+	require.NoError(t, fs.deleteIndexObjects(ctx, filler, nil))
 
 	const n = 12
 	waitCtx, cancelWait := context.WithCancel(ctx)
@@ -2376,11 +2376,11 @@ func TestDeleteReadsFromStorageUntilReadsBegunBeforeItEnd(t *testing.T) {
 	pStarted, pRelease := make(chan struct{}), make(chan struct{})
 	var pOnce sync.Once
 	p := &IOVector{FilePath: "object", Entries: []IOEntry{{Offset: 100, Size: 10,
-		ToCacheData: func(ctx context.Context, r io.Reader, data []byte, allocator CacheDataAllocator) (fscache.Data, error) {
+		ToCacheData: CacheDataConstructor{Format: rawCacheFormat, Decode: func(ctx context.Context, r io.Reader, data []byte, allocator CacheDataAllocator) (fscache.Data, error) {
 			pOnce.Do(func() { close(pStarted) })
 			<-pRelease
 			return copyToCacheData(ctx, r, data, allocator)
-		}}}}
+		}}}}}
 	pDone := make(chan error, 1)
 	go func() { pDone <- fs.Read(ctx, p) }()
 	// q stays in progress until released.
@@ -2440,7 +2440,7 @@ func TestDeleteClearsMemoryCacheOfEverySpelling(t *testing.T) {
 	fs := newMemoryCacheTestS3FS(t)
 	putObject(t, fs, "dir/object", bytes.Repeat([]byte("a"), 4096))
 	for _, spelling := range []string{"dir/./object", "dir//object", "/dir/object"} {
-		vec := &IOVector{FilePath: spelling, Entries: []IOEntry{{Offset: 0, Size: 10, ToCacheData: copyToCacheData}}}
+		vec := &IOVector{FilePath: spelling, Entries: []IOEntry{{Offset: 0, Size: 10, ToCacheData: CacheDataConstructor{Format: rawCacheFormat, Decode: copyToCacheData}}}}
 		require.NoError(t, fs.Read(ctx, vec))
 		vec.Release()
 	}
@@ -2610,7 +2610,7 @@ func TestDecodeAndMemoryLookupDuringDelete(t *testing.T) {
 			ctx := context.Background()
 			fs := newMemoryCacheTestS3FS(t)
 			putObject(t, fs, "object", []byte("old"))
-			cached := &IOVector{FilePath: "object", Entries: []IOEntry{{Offset: 0, Size: 3, ToCacheData: copyToCacheData}}}
+			cached := &IOVector{FilePath: "object", Entries: []IOEntry{{Offset: 0, Size: 3, ToCacheData: CacheDataConstructor{Format: rawCacheFormat, Decode: copyToCacheData}}}}
 			require.NoError(t, fs.Read(ctx, cached))
 			cached.Release()
 			// A read in progress holds the delete's completion.
@@ -2625,11 +2625,11 @@ func TestDecodeAndMemoryLookupDuringDelete(t *testing.T) {
 
 			started, resume := make(chan struct{}), make(chan struct{})
 			vec := &IOVector{FilePath: "object", Entries: []IOEntry{{Offset: 0, Size: 3,
-				ToCacheData: func(ctx context.Context, r io.Reader, data []byte, alloc CacheDataAllocator) (fscache.Data, error) {
+				ToCacheData: CacheDataConstructor{Format: rawCacheFormat, Decode: func(ctx context.Context, r io.Reader, data []byte, alloc CacheDataAllocator) (fscache.Data, error) {
 					close(started)
 					<-resume
 					return copyToCacheData(ctx, r, data, alloc)
-				}}}}
+				}}}}}
 			done := make(chan error, 1)
 			go func() { done <- fs.DecodeFromBytes(ctx, vec, []byte("old")) }()
 			waitClosed(t, started, "decode")
@@ -2765,7 +2765,7 @@ func TestDiskOnlyReadInProgressAcrossDeleteAndRewrite(t *testing.T) {
 			t.Cleanup(release)
 			read := func() *IOVector {
 				return &IOVector{FilePath: "object", Policy: tc.policy, Entries: []IOEntry{{Offset: 0, Size: 4096,
-					ToCacheData: func(ctx context.Context, r io.Reader, data []byte, alloc CacheDataAllocator) (fscache.Data, error) {
+					ToCacheData: CacheDataConstructor{Format: rawCacheFormat, Decode: func(ctx context.Context, r io.Reader, data []byte, alloc CacheDataAllocator) (fscache.Data, error) {
 						if during {
 							select {
 							case <-started:
@@ -2775,7 +2775,7 @@ func TestDiskOnlyReadInProgressAcrossDeleteAndRewrite(t *testing.T) {
 							}
 						}
 						return copyToCacheData(ctx, r, data, alloc)
-					}}}}
+					}}}}}
 			}
 			done := make(chan error, 1)
 			if during {
@@ -2931,6 +2931,11 @@ func TestDeleteStoppedWholePrefetchCannotRestoreOldSize(t *testing.T) {
 			}
 			require.NoError(t, fs.Delete(ctx, "object"))
 			require.False(t, fs.ghosts.exist("object"))
+			// Delete retires the cache synchronously but unlinks bytes on
+			// the publisher. The partial read below must exercise fresh
+			// admission, not the intentional uncached retirement path.
+			d.Flush(ctx)
+			require.False(t, d.retirements.has(d.objectKey("object")))
 			putObject(t, fs, "object", fresh)
 			partial := &IOVector{FilePath: "object", Policy: ExactRead | SkipFullFilePreloads | SkipDiskCacheReads, Entries: []IOEntry{{Size: int64(len(old))}}}
 			defer partial.Release()
@@ -3172,10 +3177,10 @@ func TestDeleteMarkedDecodeDoesNotShare(t *testing.T) {
 			newVector := func() *IOVector {
 				v := &IOVector{FilePath: "object", Policy: SkipFullFilePreloads, Entries: []IOEntry{{
 					Size: 3, CachedDataSize: 3,
-					ToCacheData: func(ctx context.Context, r io.Reader, data []byte, allocator CacheDataAllocator) (fscache.Data, error) {
+					ToCacheData: CacheDataConstructor{Format: rawCacheFormat, Decode: func(ctx context.Context, r io.Reader, data []byte, allocator CacheDataAllocator) (fscache.Data, error) {
 						calls.Add(1)
 						return copyToCacheData(ctx, r, data, allocator)
-					},
+					}},
 				}}}
 				if sharing {
 					v.Entries[0].DecodeSharing = DecodeSharing{Codec: "review-copy"}
@@ -3219,7 +3224,7 @@ func TestDeleteMarkedReadDoesNotEvictMemory(t *testing.T) {
 				holdDeleteInStorage(t, fs, "object")
 			}
 			v := &IOVector{FilePath: "object", Policy: SkipAllCache,
-				Entries: []IOEntry{{Size: size, ToCacheData: copyToCacheData}}}
+				Entries: []IOEntry{{Size: size, ToCacheData: CacheDataConstructor{Format: rawCacheFormat, Decode: copyToCacheData}}}}
 			defer v.Release()
 			require.NoError(t, fs.Read(ctx, v))
 			require.True(t, memoryCached(t, fs, "other", 0, size), "an uncached, no-evict read evicted an unrelated object")
@@ -3260,9 +3265,9 @@ func TestDeletePartialCacheHitBeforeCountDoesNotRepopulateAfterDelete(t *testing
 				customSeed.Release()
 			}
 			v := &IOVector{FilePath: "object", Caches: []IOVectorCache{custom}, Entries: []IOEntry{
-				{Offset: 0, Size: 3, ToCacheData: copyToCacheData},
-				{Offset: 3, Size: 3, ToCacheData: copyToCacheData},
-				{Offset: 6, Size: 3, ToCacheData: copyToCacheData},
+				{Offset: 0, Size: 3, ToCacheData: CacheDataConstructor{Format: rawCacheFormat, Decode: copyToCacheData}},
+				{Offset: 3, Size: 3, ToCacheData: CacheDataConstructor{Format: rawCacheFormat, Decode: copyToCacheData}},
+				{Offset: 6, Size: 3, ToCacheData: CacheDataConstructor{Format: rawCacheFormat, Decode: copyToCacheData}},
 			}}
 			readDone, finished := make(chan error, 1), make(chan struct{})
 			go func() { readDone <- fs.Read(ctx, v); close(finished) }()
@@ -3280,7 +3285,7 @@ func TestDeletePartialCacheHitBeforeCountDoesNotRepopulateAfterDelete(t *testing
 			unblock()
 			require.NoError(t, <-readDone)
 			require.Eventually(t, func() bool { return !fs.ghosts.exist("object") }, 5*time.Second, time.Millisecond)
-			fresh := &IOVector{FilePath: "object", Entries: []IOEntry{{Size: 3, ToCacheData: copyToCacheData}}}
+			fresh := &IOVector{FilePath: "object", Entries: []IOEntry{{Size: 3, ToCacheData: CacheDataConstructor{Format: rawCacheFormat, Decode: copyToCacheData}}}}
 			defer fresh.Release()
 			require.NoError(t, fs.Read(ctx, fresh))
 			require.Equal(t, []byte("NEW"), fresh.Entries[0].CachedData.Bytes(), "the earlier read repopulated this service's memory cache after delete completion")
@@ -3310,7 +3315,7 @@ func TestDeleteCompletionWaitsForReadReturn(t *testing.T) {
 			t.Cleanup(func() { unblock(); fs.Close(ctx) })
 			putObject(t, fs, "object", []byte("abc"))
 			v := &IOVector{FilePath: "object", Policy: SkipFullFilePreloads, Entries: []IOEntry{{Size: 3, CachedDataSize: 3,
-				ToCacheData: copyToCacheData, DecodeSharing: DecodeSharing{Codec: "review-finalizer"}}}}
+				ToCacheData: CacheDataConstructor{Format: rawCacheFormat, Decode: copyToCacheData}, DecodeSharing: DecodeSharing{Codec: "review-finalizer"}}}}
 			readDone := make(chan error, 1)
 			go func() { readDone <- fs.Read(ctx, v) }()
 			select {
@@ -3544,11 +3549,11 @@ func TestDeleteMarkedDecodeReadsNoCache(t *testing.T) {
 			priorStarted, priorRelease := make(chan struct{}), make(chan struct{})
 			leave := sync.OnceFunc(func() { close(priorRelease) })
 			prior := &IOVector{FilePath: "object", Entries: []IOEntry{{Size: 3,
-				ToCacheData: func(ctx context.Context, r io.Reader, data []byte, a CacheDataAllocator) (fscache.Data, error) {
+				ToCacheData: CacheDataConstructor{Format: rawCacheFormat, Decode: func(ctx context.Context, r io.Reader, data []byte, a CacheDataAllocator) (fscache.Data, error) {
 					close(priorStarted)
 					<-priorRelease
 					return copyToCacheData(ctx, r, data, a)
-				},
+				}},
 			}}}
 			priorDone, priorFinished := make(chan error, 1), make(chan struct{})
 			go func() { priorDone <- fs.Read(ctx, prior); close(priorFinished) }()
@@ -3561,10 +3566,10 @@ func TestDeleteMarkedDecodeReadsNoCache(t *testing.T) {
 			unblock := sync.OnceFunc(func() { close(gate.release) })
 			var conversions atomic.Int32
 			v := &IOVector{FilePath: "object", Entries: []IOEntry{{Size: 3,
-				ToCacheData: func(ctx context.Context, r io.Reader, data []byte, allocator CacheDataAllocator) (fscache.Data, error) {
+				ToCacheData: CacheDataConstructor{Format: rawCacheFormat, Decode: func(ctx context.Context, r io.Reader, data []byte, allocator CacheDataAllocator) (fscache.Data, error) {
 					conversions.Add(1)
 					return copyToCacheData(ctx, r, data, allocator)
-				},
+				}},
 			}}}
 			done, finished := make(chan error, 1), make(chan struct{})
 			go func() {
@@ -3580,7 +3585,7 @@ func TestDeleteMarkedDecodeReadsNoCache(t *testing.T) {
 				require.Eventually(t, func() bool { return !fs.ghosts.exist("object") }, 5*time.Second, time.Millisecond)
 				// Recreate the same immutable bytes and cache them through Read.
 				putObject(t, fs, "object", []byte("abc"))
-				warm := &IOVector{FilePath: "object", Entries: []IOEntry{{Size: 3, ToCacheData: copyToCacheData}}}
+				warm := &IOVector{FilePath: "object", Entries: []IOEntry{{Size: 3, ToCacheData: CacheDataConstructor{Format: rawCacheFormat, Decode: copyToCacheData}}}}
 				require.NoError(t, fs.Read(ctx, warm))
 				warm.Release()
 			} else {
@@ -3651,7 +3656,7 @@ func TestDeleteDecodeErrorCleanupHoldsCompletion(t *testing.T) {
 			releaseEntered, releaseBlocked := make(chan struct{}), make(chan struct{})
 			allowCleanup := sync.OnceFunc(func() { close(releaseBlocked) })
 			v := &IOVector{FilePath: "object", Entries: []IOEntry{{Size: 3,
-				ToCacheData: func(ctx context.Context, _ io.Reader, data []byte, a CacheDataAllocator) (fscache.Data, error) {
+				ToCacheData: CacheDataConstructor{Format: rawCacheFormat, Decode: func(ctx context.Context, _ io.Reader, data []byte, a CacheDataAllocator) (fscache.Data, error) {
 					allocated := a.AllocateCacheData(ctx, len(data))
 					owned := allocated.(fscache.DataOwnership)
 					copy(owned.Bytes(), data)
@@ -3661,7 +3666,7 @@ func TestDeleteDecodeErrorCleanupHoldsCompletion(t *testing.T) {
 					<-updateBlocked
 					return &heldReleaseData{DataOwnership: owned, reservation: allocated.(fscache.DataCacheReservation),
 						releaseEntered: releaseEntered, releaseBlocked: releaseBlocked}, nil
-				},
+				}},
 			}}}
 			done, finished := make(chan error, 1), make(chan struct{})
 			go func() { done <- fs.DecodeFromBytes(ctx, v, []byte("abc")); close(finished) }()
@@ -3801,7 +3806,7 @@ func TestDeleteMarkedDecodeAllocatesOutsideCache(t *testing.T) {
 				if marked {
 					holdDeleteInStorage(t, fs, "object")
 				}
-				v := &IOVector{FilePath: "object", Policy: policy.bits, Entries: []IOEntry{{Size: size, ToCacheData: copyToCacheData}}}
+				v := &IOVector{FilePath: "object", Policy: policy.bits, Entries: []IOEntry{{Size: size, ToCacheData: CacheDataConstructor{Format: rawCacheFormat, Decode: copyToCacheData}}}}
 				defer v.Release()
 				require.NoError(t, fs.DecodeFromBytes(ctx, v, make([]byte, size)))
 				require.True(t, memoryCached(t, fs, "other", 0, size), "byte decode evicted an unrelated object despite its memory policy")
@@ -4238,7 +4243,7 @@ func TestSharedDiskCacheDirectory(t *testing.T) {
 		require.NoError(t, b.Delete(ctx, "obj"))
 		settle(b)
 		putObject(t, a, "obj", bytes.Repeat([]byte("2"), size))
-		require.Equal(t, "1", read(t, a, "obj"), "recorded limit: the other service serves its file")
+		require.Equal(t, "2", read(t, a, "obj"), "shared retirement prevents the other service serving stale bytes")
 		require.Equal(t, "2", read(t, b, "obj"), "the deleter reads the new bytes")
 		settle(b)
 		require.Equal(t, "2", read(t, a, "obj"), "the deleter's fill replaces the file of that name")
@@ -4399,8 +4404,15 @@ func TestOpenSpanningSharedDirectoryPeriod(t *testing.T) {
 				if f := <-done; f.file != nil {
 					a.files.close(f)
 				}
-				got, ok := readTestEntry(t, ctx, a, "object", 3)
-				require.True(t, ok, "a read after the open finds the file the peer wrote")
+				_, ok := readTestEntry(t, ctx, a, "object", 3)
+				require.False(t, ok, "shared retirement remains blocked until exclusive cleanup")
+				// Exercise the descriptor-pool contract independently of admission.
+				opened, ok := a.files.open(ctx, path)
+				require.True(t, ok, "an open after the peer rewrite finds its new file")
+				defer a.files.close(opened)
+				got := make([]byte, 3)
+				_, err := io.ReadFull(opened.file, got)
+				require.NoError(t, err)
 				require.Equal(t, "new", string(got))
 			})
 		}

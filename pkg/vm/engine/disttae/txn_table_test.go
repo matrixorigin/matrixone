@@ -1039,10 +1039,13 @@ func TestTransientTableStatsPreservePublishedOwner(t *testing.T) {
 	published := &pbstats.StatsInfo{TableName: "events", TableCnt: 5, AccurateObjectNumber: 1,
 		NdvMap: map[string]float64{"id": 5}, SizeMap: map[string]uint64{"id": 40, "payload": 40960}}
 	published.ByteRangeMap = map[string]*pbstats.ByteRangeDistribution{"name": {Version: 1}}
+	published.JoinDistribution = &pbstats.ExactJoinDistribution{Version: 1, PopulationRows: 5}
 
 	got := transientTableStats(published, 10005)
 	require.Empty(t, got.ByteRangeMap)
+	require.Nil(t, got.JoinDistribution)
 	require.NotEmpty(t, published.ByteRangeMap)
+	require.NotNil(t, published.JoinDistribution)
 
 	require.Equal(t, float64(10005), got.TableCnt)
 	require.Empty(t, got.TableName)
@@ -1079,6 +1082,7 @@ func TestTransientTableStatsPreservePublishedOwner(t *testing.T) {
 	actual, err = tbl.Stats(context.Background(), false)
 	require.NoError(t, err)
 	require.Empty(t, actual.ByteRangeMap, "nonreadonly view cannot borrow samples even without inserted rows")
+	require.Nil(t, actual.JoinDistribution)
 	require.NotEmpty(t, published.ByteRangeMap)
 
 	txn.readOnly.Store(true)
@@ -1086,6 +1090,7 @@ func TestTransientTableStatsPreservePublishedOwner(t *testing.T) {
 	actual, err = tbl.Stats(context.Background(), false)
 	require.NoError(t, err)
 	require.Empty(t, actual.ByteRangeMap, "historical views cannot borrow the current population sample")
+	require.Nil(t, actual.JoinDistribution)
 	require.NotEmpty(t, published.ByteRangeMap)
 
 }

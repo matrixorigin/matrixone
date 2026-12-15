@@ -154,6 +154,14 @@ func hashExprInto(h writeByter, expr *plan.Expr) {
 					writeUint32(h, 0)
 				}
 			}
+			// f(x).1 and f(x).2 are different values of one call.
+			writeUint32(h, uint32(v.F.ValueIndex))
+			writeUint32(h, uint32(len(v.F.ReturnTypes)))
+			for _, t := range v.F.ReturnTypes {
+				writeUint32(h, uint32(t.Id))
+				writeUint32(h, uint32(t.Width))
+				writeUint32(h, uint32(t.Scale))
+			}
 			for _, a := range v.F.Args {
 				hashExprInto(h, a)
 			}
@@ -372,6 +380,15 @@ func exprStructuralEqual(a, b *plan.Expr) bool {
 		}
 		if !routineCallEqual(av.F.RoutineCall, bv.F.RoutineCall) {
 			return false
+		}
+		if av.F.ValueIndex != bv.F.ValueIndex || len(av.F.ReturnTypes) != len(bv.F.ReturnTypes) {
+			return false
+		}
+		for i := range av.F.ReturnTypes {
+			at, bt := av.F.ReturnTypes[i], bv.F.ReturnTypes[i]
+			if at.Id != bt.Id || at.Width != bt.Width || at.Scale != bt.Scale {
+				return false
+			}
 		}
 		if len(av.F.Args) != len(bv.F.Args) {
 			return false

@@ -454,8 +454,10 @@ func TestInternalExecutorViewUdfCatalogBody(t *testing.T) {
 				result := executor.NewMemResult([]types.Type{
 					types.T_json.ToType(), types.T_text.ToType(), types.T_varchar.ToType(),
 					types.T_varchar.ToType(), types.T_varchar.ToType(), types.T_varchar.ToType(), types.T_varchar.ToType(),
+					types.T_int32.ToType(),
 				}, proc.Mp())
 				result.NewBatchWithRowCount(1)
+				require.NoError(t, executor.AppendFixedRows(result, 7, []int32{1}))
 				args, err := types.ParseStringToByteJson(`[{"name":"x","type":"double"}]`)
 				require.NoError(t, err)
 				rawArgs, err := args.Marshal()

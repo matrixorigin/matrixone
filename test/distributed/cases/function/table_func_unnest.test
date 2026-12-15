@@ -1,6 +1,7 @@
 #Test for str case
 select * from unnest('{"a":1}') as f;
 select * from unnest('{"a":1}', '$.a') as f;
+select * from unnest('[]', '$[0]') as f;
 select * from unnest('{"a":1}', '$.a', true) as f;
 select * from unnest('{"a":1}');
 select * from unnest('{"a":1}', '$.a');
@@ -60,3 +61,35 @@ select a,e.* from t1,unnest(t1.b,'$.people[0]') e where seq=0 and e.this=json_ex
 # Planner-generated UNNEST text uses the current utf8mb4_general_ci identity.
 select min(`key`), max(`key`), min(path), max(path)
 from unnest('{"a":1,"B":2}') u;
+
+# #34737: emitted paths preserve escaped object-key identity through JSON_EXTRACT.
+select u.seq, u.`key`, u.path, u.value, json_extract(u.this, u.path) as roundtrip
+from unnest('{"a.b":1,"a":{"b":2}}') u order by u.seq;
+select u.seq, u.path, u.value, json_extract('{"a.b":[1,2]}', u.path) as roundtrip
+from unnest('{"a.b":[1,2]}', '$."a.b"') u order by u.seq;
+select u.seq, u.`key`, u.path, u.`index`, u.value, u.this
+from unnest('{"a.b":1}', '$."a.b"', true) u;
+select u.seq, u.`key`, u.path, u.value, json_extract(u.this, u.path) as roundtrip
+from unnest(json_object('a"b', 1, 'a\\b', 2, 'a[0]', 3, 'simple', 4)) u order by u.seq;
+select u.seq, u.`key`, u.path, u.value, json_extract('{"a.b":{"c.d":1}}', u.path) as roundtrip
+from unnest('{"a.b":{"c.d":1}}', '$.*') u order by u.seq;
+select u.seq, u.`key`, u.path, u.value, json_extract('{"a.b":{"target":{"c.d":1}}}', u.path) as roundtrip
+from unnest('{"a.b":{"target":{"c.d":1}}}', '$**.target') u order by u.seq;
+
+# #6350122664: UTF-8 member paths must obey the unquoted parser grammar.
+SELECT u.path, u.value, JSON_EXTRACT(u.this,u.path)
+FROM UNNEST('{"你好":1,"simple":2}') u;
+SELECT JSON_EXTRACT('{"你好":1}', '$."你好"') AS quoted_unicode_control;
+
+# #34649: a table function after a comma or JOIN that reads an earlier table
+# runs once per row of that table, as CROSS APPLY does.
+drop table if exists lat;
+create table lat (id int primary key, payload json);
+insert into lat values (1, '[10, 11]'), (2, '[20]'), (3, '[[1,2], {"a":1,"b":"x"}, 7, [], {}]');
+select lat.id, u.value from lat, unnest(lat.payload, '$') u order by lat.id, u.`index`;
+select lat.id, u.value from lat cross apply unnest(lat.payload, '$') u order by lat.id, u.`index`;
+select lat.id, u.value from lat join unnest(lat.payload, '$') u on u.`index` > 0 order by lat.id, u.`index`;
+select lat.id, u.`index` as i, v.`key`, v.`index` as j, v.value from lat, unnest(lat.payload, '$') u, unnest(u.value, '$') v order by lat.id, i, j, v.`key`;
+select lat.id, u.`index` as i, v.`key`, v.value from lat cross apply unnest(lat.payload, '$') u left join unnest(u.value, '$') v on true where lat.id = 3 order by i, v.`key`;
+select lat.id, g.result from lat, generate_series(1, lat.id) g order by lat.id, g.result;
+drop table lat;

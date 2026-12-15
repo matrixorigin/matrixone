@@ -538,7 +538,7 @@ func TestRestoreCloneDatabasePythonRoutineRepublishesTargetArtifact(t *testing.T
 	body := pythonCatalogTestBody(t, types.T_int64)
 	decoded, err := function.DecodePythonRoutineBody(body)
 	require.NoError(t, err)
-	inputDescriptor, _, _, err := function.PythonSignatureMetadata(decoded.ArgTypes, decoded.ReturnType)
+	inputDescriptor, _, _, err := function.PythonSignatureMetadata(decoded.ArgTypes, decoded.ReturnDescriptors())
 	require.NoError(t, err)
 	definition := userDefinedFunctionDefinition{
 		name:                     "cloned_python",

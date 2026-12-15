@@ -75,15 +75,20 @@ func IndexTableID(ctx context.Context, parent, child *plan.TableDef, ids []uint6
 	parentIndexes, childIndexes := parent.GetIndexes(), child.GetIndexes()
 	if slot >= 0 && slot < len(parentIndexes) && slot < len(childIndexes) && slot < len(ids) {
 		p, c := parentIndexes[slot], childIndexes[slot]
-		if p != nil && c != nil && p.IndexName == c.IndexName && p.IndexAlgoTableType == c.IndexAlgoTableType &&
-			p.Unique == c.Unique && p.IndexAlgo == c.IndexAlgo && p.KeyFormat == c.KeyFormat &&
-			slices.Equal(p.Parts, c.Parts) && slices.Equal(p.IncludedColumns, c.IncludedColumns) &&
-			sameIndexKeyPrefixes(p.IndexAlgoParams, c.IndexAlgoParams) {
+		if SameIndexLayout(p, c) {
 			return ids[slot], nil
 		}
 	}
 	return 0, moerr.NewInternalErrorf(ctx, "index layout of partition %q differs from parent %q at position %d",
 		child.GetName(), parent.GetName(), slot)
+}
+
+// SameIndexLayout identifies the corresponding physical component of a logical index.
+func SameIndexLayout(p, c *plan.IndexDef) bool {
+	return p != nil && c != nil && p.IndexName == c.IndexName && p.IndexAlgoTableType == c.IndexAlgoTableType &&
+		p.Unique == c.Unique && p.IndexAlgo == c.IndexAlgo && p.KeyFormat == c.KeyFormat &&
+		slices.Equal(p.Parts, c.Parts) && slices.Equal(p.IncludedColumns, c.IncludedColumns) &&
+		sameIndexKeyPrefixes(p.IndexAlgoParams, c.IndexAlgoParams)
 }
 
 // A same-name index on the same columns can have a different physical key

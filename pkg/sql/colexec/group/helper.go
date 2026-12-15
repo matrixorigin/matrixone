@@ -683,9 +683,6 @@ func (ctr *container) writeSpillRecord(
 		fullFlags[nthBatch] = bktFlags
 	}
 	for _, ag := range ctr.aggList {
-		// Generic spill is local state, so retain GROUP_CONCAT source rows even
-		// when this operator is currently connected to a legacy partial peer.
-		aggexec.SetGroupConcatSourceRowWire(ag, true)
 		if fullFlags != nil {
 			// The stable intermediate format predates the bounded spill codec and
 			// accepts one flag slice per aggregate chunk. Legacy callers do not
@@ -1797,10 +1794,4 @@ func freeAggListPartial(aggList []aggexec.GroupAggFuncExec, n int) {
 // freeAggList frees all aggregators in the list.
 func freeAggList(aggList []aggexec.GroupAggFuncExec) {
 	freeAggListPartial(aggList, len(aggList))
-}
-
-// groupConcatSourceRowWireEnabled reports whether GROUP_CONCAT partials carry
-// their source rows: only when the statement trusts row provenance.
-func groupConcatSourceRowWireEnabled(proc *process.Process) bool {
-	return proc != nil && proc.GroupConcatSourceRowProvenanceTrusted()
 }

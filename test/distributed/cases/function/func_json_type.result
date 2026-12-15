@@ -128,7 +128,7 @@ json_type(json_extract(json_array(uid), $[0]))
 STRING
 select json_type(json_extract(json_array(yr), '$[0]')) from jtt where yr is not null;
 json_type(json_extract(json_array(yr), $[0]))
-INTEGER
+UNSIGNED INTEGER
 select json_type(json_extract(json_array(bin), '$[0]')) from jtt where bin is not null;
 json_type(json_extract(json_array(bin), $[0]))
 BLOB
@@ -158,3 +158,49 @@ json_type(json_extract(json_object(uid, uid), $.uid))
 STRING
 drop table jtt;
 set time_zone = 'SYSTEM';
+select json_type('9223372036854775807') as max_signed,
+json_type('9223372036854775808') as min_wide_uint,
+json_type('18446744073709551615') as max_uint,
+json_type('18446744073709551616') as beyond_uint,
+json_type('1.0') as fraction;
+max_signed	min_wide_uint	max_uint	beyond_uint	fraction
+INTEGER	UNSIGNED INTEGER	UNSIGNED INTEGER	DOUBLE	DOUBLE
+select json_extract('18446744073709551615', '$') as text_readback,
+json_type(json_extract('18446744073709551615', '$')) as extracted_type;
+text_readback	extracted_type
+18446744073709551615	UNSIGNED INTEGER
+select json_type(cast(cast('9223372036854775807' as signed) as json)) as typed_signed,
+json_type(cast(cast('9223372036854775808' as unsigned) as json)) as typed_min_wide_uint,
+json_type(cast(cast('18446744073709551615' as unsigned) as json)) as typed_max_uint;
+typed_signed	typed_min_wide_uint	typed_max_uint
+INTEGER	UNSIGNED INTEGER	UNSIGNED INTEGER
+set @json_type_33202 = '18446744073709551615';
+prepare json_type_33202_stmt from 'select json_type(?) as prepared_text, json_type(cast(? as json)) as prepared_binary, json_extract(?, ''$'') as prepared_readback';
+execute json_type_33202_stmt using @json_type_33202, @json_type_33202, @json_type_33202;
+prepared_text	prepared_binary	prepared_readback
+UNSIGNED INTEGER	UNSIGNED INTEGER	18446744073709551615
+deallocate prepare json_type_33202_stmt;
+set @json_type_33202 = null;
+drop table if exists jtt_33202;
+create table jtt_33202 (
+id int primary key,
+j json,
+kind varchar(16) generated always as (json_type(j)) stored,
+check (json_type(j) = 'UNSIGNED INTEGER')
+);
+insert into jtt_33202 (id, j) values (1, '18446744073709551615');
+select data_type, character_maximum_length from information_schema.columns
+where table_schema = database() and table_name = 'jtt_33202' and column_name = 'kind';
+data_type	character_maximum_length
+varchar	16
+select id, json_extract(j, '$') as stored_readback, json_type(j) as stored_type, kind
+from jtt_33202;
+id	stored_readback	stored_type	kind
+1	18446744073709551615	UNSIGNED INTEGER	UNSIGNED INTEGER
+drop table jtt_33202;
+select count(*) as residue from information_schema.tables
+where table_schema = database() and table_name = 'jtt_33202';
+residue
+0
+select json_type('not-json');
+invalid input: json text not-json

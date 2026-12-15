@@ -275,6 +275,8 @@ func makeWindowSpec(refName *tree.CStr, partitionBy tree.Exprs, orderBy tree.Ord
     funcArgs tree.FunctionArgs
     funcArgDecl *tree.FunctionArgDecl
     funcReturn *tree.ReturnType
+    funcReturnColumn *tree.ReturnColumn
+    funcReturnColumns []*tree.ReturnColumn
     pythonFunctionOptions tree.PythonFunctionOptions
 
     procName *tree.ProcedureName
@@ -860,7 +862,7 @@ func makeWindowSpec(refName *tree.CStr, partitionBy tree.Exprs, orderBy tree.Ord
 %type <str> comment_opt view_list_opt view_opt security_opt view_tail check_type ctas_conflict_opt ctas_conflict_required
 %type <str> iceberg_namespace_value iceberg_option_key iceberg_option_value iceberg_ref_name
 %type <subscriptionOption> subscription_opt
-%type <accountsSetOption> alter_publication_accounts_opt create_publication_accounts
+%type <accountsSetOption> alter_publication_accounts_opt create_publication_accounts query_publication_accounts
 %type <str> alter_publication_db_name_opt
 %type <statement> branch_stmt
 %type <toAccountOpt> to_account_opt
@@ -926,7 +928,9 @@ func makeWindowSpec(refName *tree.CStr, partitionBy tree.Exprs, orderBy tree.Ord
 %type <funcArgs> func_args_list_opt func_args_list
 %type <funcArg> func_arg
 %type <funcArgDecl> func_arg_decl
-%type <funcReturn> func_return
+%type <funcReturn> func_return func_return_list func_return_value
+%type <funcReturnColumn> func_return_column
+%type <funcReturnColumns> func_return_column_list
 %type <boolVal> func_body_import internal_opt
 %type <str> func_lang extension_lang extension_name func_null_policy func_mode
 %type <pythonFunctionOptions> func_python_options_opt
@@ -8991,6 +8995,19 @@ table_function:
                 },
         }
     }
+|   ident '.' ident '(' expression_list_opt ')'
+    {
+        // Only a user-defined table function has a database.
+        name := tree.NewUnresolvedName($1, $3)
+        $$ = &tree.TableFunction{
+            Func: &tree.FuncExpr{
+                Func: tree.FuncName2ResolvableFunctionReference(name),
+                FuncName: $3,
+                Exprs: $5,
+                Type: tree.FUNC_TYPE_TABLE,
+            },
+        }
+    }
 
 json_table_columns:
     json_table_column
@@ -9651,6 +9668,55 @@ func_return:
     {
         $$ = tree.NewReturnType($1)
     }
+|   '(' func_return_list ')'
+    {
+        if err := tree.ValidateReturnValues($2.Values); err != nil {
+            yylex.Error(err.Error())
+            goto ret1
+        }
+        $$ = $2
+    }
+|   TABLE '(' func_return_column_list ')'
+    {
+        $$ = tree.NewTableReturnType($3)
+    }
+
+func_return_list:
+    func_return_value
+    {
+        $$ = $1
+    }
+|   func_return_list ',' func_return_value
+    {
+        $1.Values = append($1.Values, $3.Values...)
+        $$ = $1
+    }
+
+func_return_value:
+    column_type
+    {
+        $$ = tree.NewReturnType($1)
+    }
+|   ident column_type
+    {
+        $$ = tree.NewMultiReturnType([]tree.ReturnValue{{Name: tree.Identifier($1.Compare()), Type: $2}})
+    }
+
+func_return_column_list:
+    func_return_column
+    {
+        $$ = []*tree.ReturnColumn{$1}
+    }
+|   func_return_column_list ',' func_return_column
+    {
+        $$ = append($1, $3)
+    }
+
+func_return_column:
+    ident column_type
+    {
+        $$ = &tree.ReturnColumn{Name: tree.Identifier($1.Origin()), Type: $2}
+    }
 
 func_body_import:
     AS
@@ -10014,6 +10080,12 @@ create_publication_stmt:
             Comment,
         )
     }
+|   CREATE PUBLICATION not_exists_opt ident DATABASE db_name QUERY '(' select_stmt ')' query_publication_accounts comment_opt
+    {
+        cp := tree.NewCreatePublication($3, tree.Identifier($4.Compare()), tree.Identifier($6), nil, $11, $12)
+        cp.Query = $9
+        $$ = cp
+    }
 |   CREATE PUBLICATION not_exists_opt ident DATABASE '*' create_publication_accounts comment_opt
     {
         var IfNotExists = $3
@@ -10029,6 +10101,16 @@ create_publication_stmt:
             AccountsSet,
             Comment,
         )
+    }
+
+query_publication_accounts:
+    create_publication_accounts
+    {
+        $$ = $1
+    }
+|   ACCOUNT '(' ')'
+    {
+        $$ = &tree.AccountsSetOption{}
     }
 
 create_publication_accounts:
@@ -14240,6 +14322,22 @@ simple_expr:
     {
         $$ = $1
     }
+|   function_call_generic '.' INTEGRAL
+    {
+        index, ok := signedIntegral(yylex, $3)
+        if !ok { goto ret1 }
+        $$ = tree.NewValueOfIndex($1, index)
+    }
+|   function_call_generic FLOAT
+    {
+        index, ok := valueIndexFromFloatToken(yylex, $<str>2)
+        if !ok { goto ret1 }
+        $$ = tree.NewValueOfIndex($1, index)
+    }
+|   function_call_generic '.' ident
+    {
+        $$ = tree.NewValueOfName($1, tree.Identifier($3.Compare()))
+    }
 |   function_call_keyword
     {
         $$ = $1
@@ -16710,7 +16808,7 @@ decimal_type:
             goto ret1
         }
         if $2.Scale != tree.NotDefineDec && $2.Scale > $2.DisplayWith {
-            yylex.Error("For float(M,D), double(M,D) or decimal(M,D), M must be >= D (column 'a'))")
+            yylex.Error("For float(M,D), double(M,D) or decimal(M,D), M must be >= D")
                 goto ret1
         }
         $$ = &tree.T{
@@ -16738,7 +16836,7 @@ decimal_type:
             goto ret1
         }
         if $3.Scale != tree.NotDefineDec && $3.Scale > $3.DisplayWith {
-            yylex.Error("For float(M,D), double(M,D) or decimal(M,D), M must be >= D (column 'a'))")
+            yylex.Error("For float(M,D), double(M,D) or decimal(M,D), M must be >= D")
                 goto ret1
         }
         $$ = &tree.T{
@@ -16765,7 +16863,7 @@ decimal_type:
             goto ret1
         }
         if $2.Scale != tree.NotDefineDec && $2.Scale > $2.DisplayWith {
-        	yylex.Error("For float(M,D), double(M,D) or decimal(M,D), M must be >= D (column 'a'))")
+        yylex.Error("For float(M,D), double(M,D) or decimal(M,D), M must be >= D")
         	goto ret1
         }
         if $2.Scale == tree.NotDefineDec && $2.DisplayWith > 24 {
@@ -16799,7 +16897,7 @@ decimal_type:
     {
         locale := ""
         if $2.Scale != tree.NotDefineDec && $2.Scale > $2.DisplayWith {
-        yylex.Error("For float(M,D), double(M,D) or decimal(M,D), M must be >= D (column 'a'))")
+        yylex.Error("For float(M,D), double(M,D) or decimal(M,D), M must be >= D")
         goto ret1
         }
         if $2.DisplayWith > 65 || $2.DisplayWith < 0 {
@@ -16847,7 +16945,7 @@ decimal_type:
     {
         locale := ""
         if $2.Scale != tree.NotDefineDec && $2.Scale > $2.DisplayWith {
-        yylex.Error("For float(M,D), double(M,D) or decimal(M,D), M must be >= D (column 'a'))")
+        yylex.Error("For float(M,D), double(M,D) or decimal(M,D), M must be >= D")
         goto ret1
         }
         if $2.DisplayWith > 65 || $2.DisplayWith < 0 {

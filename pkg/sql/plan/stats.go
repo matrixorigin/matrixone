@@ -2297,6 +2297,9 @@ func ReCalcNodeStats(nodeID int32, builder *QueryBuilder, recursive bool, leafNo
 					outcnt = rightStats.Outcnt
 				}
 			}
+			if exact, ok := estimateExactJoinRows(node, builder); ok {
+				outcnt = exact
+			}
 			node.Stats.Outcnt = outcnt
 			node.Stats.Cost = leftStats.Cost + rightStats.Cost
 			node.Stats.HashmapStats.HashmapSize = rightStats.Outcnt

@@ -62,6 +62,7 @@ import (
 	mock_frontend "github.com/matrixorigin/matrixone/pkg/frontend/test"
 	"github.com/matrixorigin/matrixone/pkg/pb/txn"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/connector"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/dependent"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/dispatch"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/group"
@@ -4310,6 +4311,39 @@ func TestCompileODKUSourceOrderBoundaries(t *testing.T) {
 	require.Same(t, ordered[0], result[0])
 	require.Equal(t, vm.PreInsertUnique, result[0].RootOp.OpType())
 	require.Same(t, sorted, result[0].RootOp.GetOperatorBase().GetChildren(0))
+}
+
+// A hash build that merges several pipelines reads all of them before any
+// probe: each pipeline merges its small batches first. A single build pipeline
+// has no merge, and the probe side keeps its batches.
+func TestBroadcastBuildInputsMergeSmallBatches(t *testing.T) {
+	node := engine.Node{Id: "local", Addr: "127.0.0.1:6101", Mcpu: 2}
+	for _, workers := range [][]int{{1}, {4}, {1, 2}} {
+		t.Run(fmt.Sprint(workers), func(t *testing.T) {
+			c := newCompileForShuffleJoinTest(t, engine.Nodes{node})
+			col := &plan.Expr{Typ: plan.Type{Id: int32(types.T_int64)}, Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 0}}}
+			join := hashjoin.NewArgument()
+			join.EqConds = [][]*plan.Expr{{col}, {col}}
+			probe := newShuffleJoinTestScope(t, node, 2)
+			probe.setRootOperator(join)
+			builds := make([]*Scope, len(workers))
+			for i, mcpu := range workers {
+				builds[i] = newShuffleJoinTestScope(t, node, mcpu)
+			}
+			probes := c.compileBuildSideForBroadcastJoin(&plan.Node{}, []*Scope{probe}, builds)
+			require.Len(t, probes, 1)
+			require.Same(t, join, probes[0].RootOp)
+			for _, build := range builds {
+				conn, ok := build.RootOp.(*connector.Connector)
+				if len(workers) == 1 && workers[0] == 1 {
+					require.False(t, ok, "one pipeline builds without a merge")
+					continue
+				}
+				require.True(t, ok)
+				require.True(t, conn.MergeSmallBatches)
+			}
+		})
+	}
 }
 
 func TestMembershipCollectorsOnlyOnTheHashBuildNode(t *testing.T) {

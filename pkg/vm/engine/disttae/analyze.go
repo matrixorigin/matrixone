@@ -337,6 +337,13 @@ func (tbl *txnTable) AnalyzeTable(
 			return nil, err
 		}
 	}
+	if q.Numerator == q.Denominator && result.SampleRows == populationRows && len(selected) > 0 {
+		stats.JoinDistribution, err = tbl.collectExactJoinDistribution(
+			scanCtx, proc, stmt, tableDef, columns, selectedData, selected, populationRows)
+		if err != nil {
+			return nil, err
+		}
+	}
 	return result, nil
 }
 
