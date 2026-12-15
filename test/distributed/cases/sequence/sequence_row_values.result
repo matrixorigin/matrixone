@@ -101,4 +101,29 @@ select count(*), count(distinct n), min(n), max(n), sum(if(n=c,0,1)), sum(if(n=l
 select currval('large_seq') as c, lastval() as l;
 ➤ c[12,-1,0]  ¦  l[12,-1,0]  𝄀
 16385  ¦  16385
+select count(*) as matches_found from (select distinct k,nextval('large_seq') as x from dst) d where x = currval('large_seq');
+➤ matches_found[-5,64,0]  𝄀
+1
+select nextval('large_seq') as v;
+➤ v[12,-1,0]  𝄀
+32771
+select count(*) as matches_found from (select distinct k,x from (select k,nextval('large_seq') as x from dst) a) d where x = currval('large_seq');
+➤ matches_found[-5,64,0]  𝄀
+1
+create sequence pk_seq start 1;
+select min(k) as m from (select distinct k, x from (select k, cast(nextval('pk_seq') as signed) as x from src) a) q;
+➤ m[4,32,0]  𝄀
+1
+select nextval('pk_seq') as v;
+➤ v[12,-1,0]  𝄀
+4
+truncate table dst;
+insert into dst(k,n) select k,x from (select distinct k,cast(nextval('pk_seq') as signed) as x from src) d where x <= 6;
+select n from dst order by n;
+➤ n[-5,64,0]  𝄀
+5  𝄀
+6
+select nextval('pk_seq') as v;
+➤ v[12,-1,0]  𝄀
+8
 drop database seq_rows_33481;
