@@ -83,6 +83,19 @@ func AddColumn(
 		return err
 	}
 
+	for _, attr := range specNewColumn.Attributes {
+		check, ok := attr.(*tree.AttributeCheckConstraint)
+		if !ok {
+			continue
+		}
+		if err := rejectWindowFunction(ctx, check.Expr); err != nil {
+			return err
+		}
+		if err := appendCheckDef(ctx, tableDef, check.Name, check.Expr, slices.Index(tableDef.Cols, newCol), check.Enforced, nil); err != nil {
+			return err
+		}
+	}
+
 	if !newCol.Default.NullAbility && len(newCol.Default.OriginString) == 0 {
 		alterCtx.alterColMap[newCol.Name] = selectExpr{
 			sexprType: exprConstValue,

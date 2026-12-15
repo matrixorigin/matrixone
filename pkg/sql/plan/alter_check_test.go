@@ -15,8 +15,10 @@
 package plan
 
 import (
+	"slices"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -173,7 +175,7 @@ func TestAlterCopyPreservesBoundCheckAndGenerated(t *testing.T) {
 		alter := build(t, parse(t, "alter table source_t "+tc.alter+", algorithm=copy")).GetDdl().GetAlterTable()
 		stmt := parse(t, alter.CreateTmpTableSql).(*tree.CreateTable)
 		stmt.InheritedChecks = tree.InheritedChecks(alter.TableDef)
-		stmt.InheritedGenerated = tree.InheritedGenerated(alter.TableDef)
+		stmt.InheritedGenerated = AlterCopyInheritedGenerated(alter)
 		target := build(t, stmt).GetDdl().GetCreateTable().GetTableDef()
 		require.Len(t, target.EnforcedChecks(), 1)
 		check := target.Checks[0].Check
@@ -219,6 +221,153 @@ func TestAlterCopyPreservesBoundCheckAndGenerated(t *testing.T) {
 			if expr := def.Cols[1].GetGeneratedCol().GetExpr(); expr != nil {
 				inspect(t, expr, tc.want, 0, false)
 			}
+		})
+	}
+}
+
+func TestAlterCopyRenamePreservesLegacyGenerated(t *testing.T) {
+	mock := NewMockOptimizer(false)
+	build := func(stmt tree.Statement) *plan.Plan {
+		t.Helper()
+		built, err := BuildPlan(mock.CurrentContext(), stmt, false)
+		require.NoError(t, err)
+		return built
+	}
+	parse := func(sql string) tree.Statement {
+		t.Helper()
+		stmt, err := mysql.ParseOne(t.Context(), sql, 1)
+		require.NoError(t, err)
+		t.Cleanup(stmt.Free)
+		return stmt
+	}
+	const ddl = "create table source_t(id int primary key, s varchar(64), g varchar(10) as (left(hex(compress(s)), 10)) stored)"
+	source := build(parse(ddl)).GetDdl().GetCreateTable().GetTableDef()
+	source.TblId = 717
+	for i, col := range source.Cols {
+		col.ColId = uint64(i + 1)
+	}
+	mock.ctxt.objects["source_t"] = &plan.ObjectRef{SchemaName: "tpch", ObjName: "source_t", Obj: int64(source.TblId)}
+	mock.ctxt.tables["source_t"] = source
+
+	compression := func(expr *plan.Expr, slot int32) *plan.ObjectRef {
+		t.Helper()
+		var fn *plan.ObjectRef
+		require.NoError(t, visitPlanExprTree(expr, func(node *plan.Expr) error {
+			if f := node.GetF().GetFunc(); f.GetObjName() == "compress" {
+				require.Nil(t, fn)
+				require.Equal(t, function.EncodeOverloadID(387, slot), f.Obj)
+				fn = f
+				require.Equal(t, []int32{1}, collectRefColPos(node))
+			}
+			return nil
+		}))
+		require.NotNil(t, fn)
+		return fn
+	}
+	compression(source.Cols[2].GeneratedCol.Expr, 4).Obj = function.EncodeOverloadID(387, 0)
+	alter := build(parse("alter table source_t rename column g to h, algorithm=copy")).GetDdl().GetAlterTable()
+	require.Contains(t, alter.InsertTmpDataSql, "SELECT `id`, `s`, `g`")
+	stmt := parse(alter.CreateTmpTableSql).(*tree.CreateTable)
+	stmt.InheritedGenerated = AlterCopyInheritedGenerated(alter)
+	target := build(stmt).GetDdl().GetCreateTable().GetTableDef()
+	expr := FindColumn(target.Cols, "h").GeneratedCol.Expr
+	compression(expr, 0)
+
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	vec, err := vector.NewConstBytes(types.T_varchar.ToType(), []byte("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"), 1, proc.Mp())
+	require.NoError(t, err)
+	defer vec.Free(proc.Mp())
+	row := batch.NewWithSize(len(target.Cols))
+	row.Vecs[1] = vec
+	row.SetRowCount(1)
+	eval, err := colexec.NewExpressionExecutor(proc, expr)
+	require.NoError(t, err)
+	defer eval.Free()
+	result, err := eval.Eval(proc, []*batch.Batch{row}, nil)
+	require.NoError(t, err)
+	require.Equal(t, "2800000072", string(result.GetBytesAt(0)))
+
+	_, err = BuildPlan(mock.CurrentContext(), parse("alter table source_t rename column s to payload, algorithm=copy"), false)
+	require.ErrorContains(t, err, "generated column 'g' depends on it")
+	compression(source.Cols[2].GeneratedCol.Expr, 0)
+}
+
+func TestAlterCopyAddColumnInlineCheck(t *testing.T) {
+	for _, tc := range []struct {
+		name, constraint, checkName, enforcement string
+		enforced                                 bool
+	}{
+		{"unnamed", "", "__mo_chk_1", "", true},
+		{"enforced", " constraint ck_s", "ck_s", " enforced first", true},
+		{"not_enforced", " constraint ck_s", "ck_s", " not enforced", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mock := NewMockOptimizer(false)
+			build := func(sql string) *plan.Plan {
+				t.Helper()
+				built, err := buildSingleStmt(mock, t, sql)
+				require.NoError(t, err)
+				return built
+			}
+			source := build("create table source_t(id int primary key)").GetDdl().GetCreateTable().GetTableDef()
+			source.TblId = 718
+			source.Cols = append(source.Cols, &ColDef{ColId: 1, Name: catalog.Row_ID, Hidden: true})
+			mock.ctxt.objects["source_t"] = &plan.ObjectRef{SchemaName: "tpch", ObjName: "source_t", Obj: int64(source.TblId)}
+			mock.ctxt.tables["source_t"] = source
+
+			alter := build("alter table source_t add column s varchar(64)" + tc.constraint + " check (compress(s) is null)" +
+				tc.enforcement + ", algorithm=copy").GetDdl().GetAlterTable()
+			require.Len(t, alter.CopyTableDef.Checks, 1)
+			require.Equal(t, tc.enforced, alter.CopyTableDef.CheckEnforced(tc.checkName))
+			require.Contains(t, alter.CreateTmpTableSql, "CONSTRAINT `"+tc.checkName+"` CHECK")
+			target := build(alter.CreateTmpTableSql).GetDdl().GetCreateTable().GetTableDef()
+			require.Len(t, target.Checks, 1)
+			require.Equal(t, tc.enforced, target.CheckEnforced(tc.checkName))
+			check := target.Checks[0].Check
+			var compressCalls int
+			require.NoError(t, visitPlanExprTree(check, func(node *plan.Expr) error {
+				if f := node.GetF().GetFunc(); f.GetObjName() == "compress" {
+					compressCalls++
+					require.Equal(t, function.EncodeOverloadID(387, 4), f.Obj)
+				}
+				return nil
+			}))
+			require.Equal(t, 1, compressCalls)
+			pos := slices.IndexFunc(target.Cols, func(col *ColDef) bool { return col.Name == "s" })
+			require.GreaterOrEqual(t, pos, 0)
+			require.Equal(t, []int32{int32(pos)}, collectRefColPos(check))
+
+			builder := NewQueryBuilder(plan.Query_INSERT, mock.CurrentContext(), false, true)
+			projection := make([]*plan.Expr, len(target.Cols))
+			projection[pos] = &plan.Expr{
+				Typ: target.Cols[pos].Typ, Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: int32(pos)}},
+			}
+			assertions, err := buildCheckConstraintExprs(builder, target, projection, false)
+			require.NoError(t, err)
+			if !tc.enforced {
+				require.Empty(t, assertions)
+				return
+			}
+			require.Len(t, assertions, 1)
+			proc := testutil.NewProcess(t)
+			defer proc.Free()
+			eval, err := colexec.NewExpressionExecutor(proc, assertions[0])
+			require.NoError(t, err)
+			defer eval.Free()
+			row := batch.NewWithSize(len(target.Cols))
+			row.SetRowCount(1)
+			null := vector.NewConstNull(types.T_varchar.ToType(), 1, proc.Mp())
+			defer null.Free(proc.Mp())
+			row.Vecs[pos] = null
+			_, err = eval.Eval(proc, []*batch.Batch{row}, nil)
+			require.NoError(t, err)
+			value, err := vector.NewConstBytes(types.T_varchar.ToType(), []byte("invalid"), 1, proc.Mp())
+			require.NoError(t, err)
+			defer value.Free(proc.Mp())
+			row.Vecs[pos] = value
+			_, err = eval.Eval(proc, []*batch.Batch{row}, nil)
+			require.ErrorContains(t, err, "Check constraint '"+tc.checkName+"' is violated")
 		})
 	}
 }

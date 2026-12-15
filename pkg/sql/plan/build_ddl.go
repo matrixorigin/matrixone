@@ -2267,14 +2267,14 @@ func appendCheckDef(
 }
 
 func bindCheckExpr(ctx context.Context, tableDef *TableDef, originSQL string, columnPos int) (*plan.Expr, error) {
-	colNames := make([]string, 0, len(tableDef.Cols))
-	colTypes := make([]plan.Type, 0, len(tableDef.Cols))
-	for _, col := range tableDef.Cols {
-		if col.Name == catalog.Row_ID {
-			continue
+	colNames := make([]string, len(tableDef.Cols))
+	colTypes := make([]plan.Type, len(tableDef.Cols))
+	for i, col := range tableDef.Cols {
+		// Keep the schema ordinal when COPY adds a column after the row ID.
+		if col.Name != catalog.Row_ID {
+			colNames[i] = col.Name
+			colTypes[i] = col.Typ
 		}
-		colNames = append(colNames, col.Name)
-		colTypes = append(colTypes, col.Typ)
 	}
 
 	canonicalStmt, err := parsers.ParseOne(ctx, dialect.MYSQL, "select "+originSQL, 1)

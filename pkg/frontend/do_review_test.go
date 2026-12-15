@@ -15,6 +15,7 @@
 package frontend
 
 import (
+	"context"
 	"encoding/binary"
 	"testing"
 	"time"
@@ -42,6 +43,11 @@ import (
 )
 
 func newScalarSQLTestSession(t *testing.T, connID uint32) (*Session, *testConn) {
+	t.Helper()
+	return newScalarSQLTestSessionWithCommit(t, connID, func(context.Context) error { return nil })
+}
+
+func newScalarSQLTestSessionWithCommit(t *testing.T, connID uint32, commit func(context.Context) error) (*Session, *testConn) {
 	t.Helper()
 	ctrl := gomock.NewController(t)
 	eng := mock_frontend.NewMockEngine(ctrl)
@@ -74,7 +80,7 @@ func newScalarSQLTestSession(t *testing.T, connID uint32) (*Session, *testConn) 
 	op.EXPECT().GetWaitActiveCost().Return(time.Duration(0)).AnyTimes()
 	op.EXPECT().SetFootPrints(gomock.Any(), gomock.Any()).AnyTimes()
 	op.EXPECT().Status().Return(txn.TxnStatus_Active).AnyTimes()
-	op.EXPECT().Commit(gomock.Any()).Return(nil).AnyTimes()
+	op.EXPECT().Commit(gomock.Any()).DoAndReturn(commit).AnyTimes()
 	op.EXPECT().Rollback(gomock.Any()).Return(nil).AnyTimes()
 	txnClient := mock_frontend.NewMockTxnClient(ctrl)
 	txnClient.EXPECT().New(gomock.Any(), gomock.Any(), gomock.Any()).Return(op, nil).AnyTimes()
@@ -221,6 +227,64 @@ func TestPreparedSetValidatesBeforePublishing(t *testing.T) {
 			requireScalarText(t, scalarSQL(t, ses, wire, "select @a = 19 and @b = 19 and @c = 19 and @@lock_wait_timeout = 19"), "1")
 		})
 	}
+}
+
+func TestPreparedSetAutocommitFailureKeepsSessionValues(t *testing.T) {
+	for _, sql := range []string{
+		"execute p using @p",
+		"set session lock_wait_timeout = 18, @a = @p, session autocommit = 1",
+	} {
+		t.Run(sql, func(t *testing.T) {
+			var commitErr error
+			failures := 0
+			ses, wire := newScalarSQLTestSessionWithCommit(t, 58, func(context.Context) error {
+				if commitErr != nil {
+					failures++
+				}
+				return commitErr
+			})
+			scalarSQL(t, ses, wire, "set @a = 6, @p = 19, session lock_wait_timeout = 17")
+			scalarSQL(t, ses, wire, "prepare p from 'set session lock_wait_timeout = 18, @a = ?, session autocommit = 1'")
+			scalarSQL(t, ses, wire, "set autocommit = 0")
+			requireScalarText(t, scalarSQL(t, ses, wire, "select 1"), "1")
+			require.True(t, ses.GetTxnHandler().InActiveTxn())
+			injected := moerr.NewTxnWriteConflict(t.Context(), "implicit commit")
+			commitErr = injected
+			_, err := scalarSQLRequest(t, ses, wire, COM_QUERY, []byte(sql))
+			commitErr = nil
+			require.ErrorIs(t, err, injected)
+			require.Equal(t, 1, failures)
+			requireScalarText(t, scalarSQL(t, ses, wire, "select @a = 6 and @@lock_wait_timeout = 17 and @@autocommit = 0"), "1")
+			scalarSQL(t, ses, wire, sql)
+			requireScalarText(t, scalarSQL(t, ses, wire, "select @a = 19 and @@lock_wait_timeout = 18 and @@autocommit = 1"), "1")
+		})
+	}
+}
+
+func TestPreparedSetReadsStagedSystemValues(t *testing.T) {
+	ses, wire := newScalarSQLTestSession(t, 59)
+	scalarSQL(t, ses, wire, "set session time_zone = '+01:00'")
+	scalarSQL(t, ses, wire, `prepare tz from "set session time_zone = 'utc', @b = @@time_zone"`)
+	scalarSQL(t, ses, wire, "execute tz")
+	requireScalarText(t, scalarSQL(t, ses, wire, "select concat(@b, '/', @@time_zone)"), "UTC/UTC")
+	require.Same(t, time.UTC, ses.GetTimeZone())
+
+	ses.SetTenantInfo(getDefaultAccount())
+	// The scalar fixture has no privilege catalog. SET GLOBAL still checks
+	// the session's administrator role and runs through catalog persistence.
+	params := getPu(ses.GetService()).SV
+	originalSkip := params.SkipCheckPrivilege
+	params.SkipCheckPrivilege = true
+	t.Cleanup(func() { params.SkipCheckPrivilege = originalSkip })
+	ses.gSysVars.Set("lock_wait_timeout", int64(17))
+	bh := stubGlobalSysVarPersistence(t, sysVarSet{"lock_wait_timeout", int64(19)})
+	stubEmptyRoleRuleRows(bh, ses.GetTenantInfo())
+	readGlobal := getSqlForGetSystemVariablesWithAccount(sysAccountID)
+	bh.sql2result[readGlobal] = newMrsForGlobalSystemVariables([][]interface{}{{"lock_wait_timeout", "17"}})
+	scalarSQL(t, ses, wire, `prepare g from "set global lock_wait_timeout = 19, session lock_wait_timeout = default, @g = @@global.lock_wait_timeout"`)
+	scalarSQL(t, ses, wire, "execute g")
+	require.NotContains(t, bh.executedSQLs, readGlobal)
+	requireScalarText(t, scalarSQL(t, ses, wire, "select @@session.lock_wait_timeout = 19 and @@global.lock_wait_timeout = 19 and @g = 19"), "1")
 }
 
 func TestPreparedDoKeepsBothProtocolBindings(t *testing.T) {

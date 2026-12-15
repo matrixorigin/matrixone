@@ -957,9 +957,24 @@ func doSetVar(
 	}
 	type setValue struct {
 		value              any
+		session            sessionSysVarValue
 		userType           types.Type
 		charset, collation string
 		useDefault         bool
+	}
+	// Validate every assignment before publishing values. Prepared
+	// expressions read earlier assignments through a statement-local overlay.
+	values := make([]setValue, len(assignments))
+	var staged *setVariableOverlay
+	if preparedExpression && len(assignments) > 1 {
+		staged = &setVariableOverlay{
+			user:    make(map[string]*UserDefinedVar),
+			session: make(map[string]any),
+			global:  make(map[string]any),
+		}
+		previous := execCtx.setVariables
+		execCtx.setVariables = staged
+		defer func() { execCtx.setVariables = previous }()
 	}
 	evaluate := func(assign *tree.VarAssignmentExpr, pending *setValue) error {
 		_, useDefault := assign.Value.(*tree.DefaultVal)
@@ -975,13 +990,20 @@ func doSetVar(
 
 		var err error
 		if assign.System && useDefault {
-			def, exists := gSysVarsDefs[canonicalSystemVariableName(assign.Name)]
+			name := canonicalSystemVariableName(assign.Name)
+			def, exists := gSysVarsDefs[name]
 			if !exists {
 				return moerr.NewInternalErrorNoCtx(errorSystemVariableDoesNotExist())
 			}
 			pending.value = def.Default
 			if !assign.Global && def.Scope == ScopeBoth {
-				pending.value, err = ses.sessionSysVarDefault(execCtx.reqCtx, assign.Name)
+				var found bool
+				if staged != nil {
+					pending.value, found = staged.global[name]
+				}
+				if !found {
+					pending.value, err = ses.sessionSysVarDefault(execCtx.reqCtx, name)
+				}
 			}
 		} else {
 			pending.value, err = getExprValueWithPrepareMeta(assign.Value, ses, execCtx, preparedExpression, &pending.userType)
@@ -990,41 +1012,19 @@ func doSetVar(
 			return err
 		}
 		if assign.System {
-			pending.value, err = prepareSetSystemVariable(ses, execCtx.reqCtx, assign.Name, pending.value, assign.Global)
-			if err != nil {
-				return err
+			name := canonicalSystemVariableName(assign.Name)
+			if assign.Global {
+				if name != "clear_privilege_cache" {
+					if err := doCheckRole(execCtx.reqCtx, ses); err != nil {
+						return err
+					}
+					pending.value, err = ses.prepareGlobalSysVar(execCtx.reqCtx, name, pending.value)
+				}
+			} else {
+				pending.session, err = ses.prepareSessionSysVar(execCtx.reqCtx, name, pending.value)
 			}
 		}
-		return nil
-	}
-	apply := func(assign *tree.VarAssignmentExpr, pending setValue) error {
-		if assign.SetNames {
-			ses.applySetNames(pending.charset, pending.collation)
-		} else if assign.System {
-			if err := setSystemVariable(ses, execCtx, assign.Name, pending.value, assign.Global); err != nil {
-				return err
-			}
-		} else {
-			return ses.setUserDefinedVarWithType(assign.Name, pending.value, sql, pending.userType)
-		}
-		if pending.useDefault && !assign.Global {
-			ses.hasSessionDefault.Store(true)
-		}
-		return nil
-	}
-	// Validate every assignment before applying any setter. Prepared SET
-	// expressions can read earlier staged values, including their types.
-	values := make([]setValue, len(assignments))
-	var staged *setVariableOverlay
-	if preparedExpression && len(assignments) > 1 {
-		staged = &setVariableOverlay{
-			user:    make(map[string]*UserDefinedVar),
-			session: make(map[string]any),
-			global:  make(map[string]any),
-		}
-		previous := execCtx.setVariables
-		execCtx.setVariables = staged
-		defer func() { execCtx.setVariables = previous }()
+		return err
 	}
 	for i, assign := range assignments {
 		pending := &values[i]
@@ -1043,9 +1043,11 @@ func doSetVar(
 		case assign.System:
 			name := canonicalSystemVariableName(assign.Name)
 			if assign.Global {
-				staged.global[name] = pending.value
+				if name != "clear_privilege_cache" {
+					staged.global[name] = pending.value
+				}
 			} else {
-				staged.session[name] = pending.value
+				staged.session[name] = pending.session.value
 			}
 		default:
 			name := sqlcompat.ToLower(assign.Name)
@@ -1060,14 +1062,72 @@ func doSetVar(
 			staged.user[name] = newUserDefinedVar(pending.value, sql, pending.userType, previous)
 		}
 	}
-	// Apply fallible system setters before publishing any user variables.
-	for _, system := range []bool{true, false} {
-		for i, assign := range assignments {
-			if (assign.SetNames || assign.System) == system {
-				if err := apply(assign, values[i]); err != nil {
+	// Global persistence and the implicit commit can fail. Execute them
+	// in assignment order while all connection-local values are still staged.
+	var autocommit, autocommitSeen, autocommitChanged, committed bool
+	var pkCheckByDN *int8
+	for i, assign := range assignments {
+		if !assign.System || assign.SetNames {
+			continue
+		}
+		name := canonicalSystemVariableName(assign.Name)
+		if assign.Global {
+			if name != "clear_privilege_cache" {
+				if err := ses.applyGlobalSysVar(execCtx.reqCtx, name, values[i].value); err != nil {
 					return err
 				}
+				applySetSystemVariableEffects(ses, execCtx, name, ses.GetGlobalSysVars())
 			}
+			continue
+		}
+		if name == "mo_pk_check_by_dn" {
+			value := values[i].session.value.(int8)
+			pkCheckByDN = &value
+			continue
+		}
+		if name != "autocommit" {
+			continue
+		}
+		if !autocommitSeen {
+			var err error
+			autocommit, err = autocommitValue(ses)
+			if err != nil {
+				return err
+			}
+			autocommitSeen = true
+		}
+		next := SystemVariableBoolType{}.IsTrue(values[i].session.value)
+		if !autocommit && next && !committed {
+			if err := ses.GetTxnHandler().commitForSetAutocommit(execCtx, pkCheckByDN); err != nil {
+				return err
+			}
+			committed = true
+		}
+		autocommitChanged = autocommitChanged || autocommit != next
+		autocommit = next
+	}
+	if autocommitChanged {
+		ses.GetTxnHandler().initAutocommit(autocommit)
+	}
+	for i, assign := range assignments {
+		pending := values[i]
+		switch {
+		case assign.SetNames:
+			ses.applySetNames(pending.charset, pending.collation)
+		case assign.Global && assign.System:
+			continue
+		case assign.System:
+			name := canonicalSystemVariableName(assign.Name)
+			ses.applySessionSysVar(name, pending.session)
+			applySetSystemVariableEffects(ses, execCtx, name, ses.GetSessionSysVars())
+		default:
+			if err := ses.setUserDefinedVarWithType(assign.Name, pending.value, sql, pending.userType); err != nil {
+				return err
+			}
+			continue
+		}
+		if pending.useDefault {
+			ses.hasSessionDefault.Store(true)
 		}
 	}
 	return nil
@@ -1094,42 +1154,7 @@ func resolveSetNamesAssignment(ses *Session, ctx context.Context, assign *tree.V
 	return charset, collation, useDefault || defaultCollation, err
 }
 
-func prepareSetSystemVariable(ses *Session, ctx context.Context, name string, value any, global bool) (any, error) {
-	name = canonicalSystemVariableName(name)
-	if global {
-		if name == "clear_privilege_cache" {
-			return nil, nil
-		}
-		if err := doCheckRole(ctx, ses); err != nil {
-			return nil, err
-		}
-		return ses.prepareGlobalSysVar(ctx, name, value)
-	}
-	value, err := ses.prepareSessionSysVar(ctx, name, value)
-	if err == nil && name == "time_zone" {
-		_, _, err = resolveTimeZone(ctx, value)
-	}
-	return value, err
-}
-
-func setSystemVariable(ses *Session, execCtx *ExecCtx, name string, value any, global bool) error {
-	name = canonicalSystemVariableName(name)
-	var vars *SystemVariables
-	if global {
-		if name == "clear_privilege_cache" {
-			return nil
-		}
-		if err := ses.applyGlobalSysVar(execCtx.reqCtx, name, value); err != nil {
-			return err
-		}
-		vars = ses.GetGlobalSysVars()
-	} else {
-		if err := ses.applySessionSysVar(execCtx.reqCtx, name, value, execCtx); err != nil {
-			return err
-		}
-		vars = ses.GetSessionSysVars()
-	}
-
+func applySetSystemVariableEffects(ses *Session, execCtx *ExecCtx, name string, vars *SystemVariables) {
 	// Side effects must observe the value accepted by the variable's setter.
 	// A scalar expression (e.g. TRUE) can have a different Go type.
 	switch name {
@@ -1149,7 +1174,6 @@ func setSystemVariable(ses *Session, execCtx *ExecCtx, name string, value any, g
 	case "disable_agg_statement":
 		ses.disableAgg = SystemVariableBoolType{}.IsTrue(vars.Get(name))
 	}
-	return nil
 }
 
 /*

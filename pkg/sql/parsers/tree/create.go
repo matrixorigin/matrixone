@@ -977,6 +977,8 @@ type InheritedSchemaExpr struct {
 	Expr    *planpb.Expr
 	SQL     string
 	Columns []*planpb.ColDef
+	// ResultColumn is the source generated column, if this is a generated expression.
+	ResultColumn *planpb.ColDef
 }
 
 func InheritedChecks(table *planpb.TableDef) map[string]InheritedSchemaExpr {
@@ -988,7 +990,7 @@ func InheritedChecks(table *planpb.TableDef) map[string]InheritedSchemaExpr {
 		if inherited == nil {
 			inherited = make(map[string]InheritedSchemaExpr)
 		}
-		inherited[sqlcompat.ToLower(check.Name)] = InheritedSchemaExpr{check.Check, check.OriginSql, table.Cols}
+		inherited[sqlcompat.ToLower(check.Name)] = InheritedSchemaExpr{Expr: check.Check, SQL: check.OriginSql, Columns: table.Cols}
 	}
 	return inherited
 }
@@ -1003,7 +1005,9 @@ func InheritedGenerated(table *planpb.TableDef) map[string]InheritedSchemaExpr {
 			inherited = make(map[string]InheritedSchemaExpr)
 		}
 		gen := col.GeneratedCol
-		inherited[sqlcompat.ToLower(col.Name)] = InheritedSchemaExpr{gen.Expr, gen.OriginString, table.Cols}
+		inherited[sqlcompat.ToLower(col.Name)] = InheritedSchemaExpr{
+			Expr: gen.Expr, SQL: gen.OriginString, Columns: table.Cols, ResultColumn: col,
+		}
 	}
 	return inherited
 }

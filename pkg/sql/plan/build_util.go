@@ -909,10 +909,7 @@ func buildGeneratedExpr(
 
 	columnName := col.Name.ColName()
 	source := inherited[sqlcompat.ToLower(columnName)]
-	for _, previous := range source.Columns {
-		if previous.Name != columnName || !sameInheritedColumnType(previous.Typ, typ) {
-			continue
-		}
+	if previous := source.ResultColumn; previous != nil && sameInheritedColumnType(previous.Typ, typ) {
 		expr := inheritBoundSchemaExpr(proc.Ctx, source, genAttr.Expr, originString, existingCols)
 		if expr != nil {
 			if err := checkGeneratedExprReferences(proc.Ctx, expr, colNameOrigin, existingCols, make(map[int32]bool)); err != nil {
@@ -920,7 +917,6 @@ func buildGeneratedExpr(
 			}
 			return &plan.GeneratedCol{Expr: expr, OriginString: originString, IsStored: genAttr.Stored}, nil
 		}
-		break
 	}
 
 	// Collect column names and types from existing (non-generated or already-defined generated) columns

@@ -368,13 +368,21 @@ func TestReleasedCompressionReaderBindings(t *testing.T) {
 	fresh, err := GetFunctionByName(t.Context(), "uncompressed_length", []types.Type{blob})
 	require.NoError(t, err)
 	require.Equal(t, EncodeOverloadID(389, 4), fresh.GetEncodedOverloadID())
-	legacyLength, err := RunFunctionDirectly(proc, EncodeOverloadID(389, 0), []*vector.Vector{lengthInput}, 4)
-	require.NoError(t, err)
-	defer legacyLength.Free(proc.Mp())
-	require.True(t, legacyLength.IsNull(0))
-	require.True(t, legacyLength.IsNull(1))
-	require.False(t, legacyLength.IsNull(2))
-	require.Equal(t, []int64{0, 0, 0xffffffff, 0xffffffff}, vector.MustFixedColNoTypeCheck[int64](legacyLength))
+	for slot, inputType := range []types.T{types.T_blob, types.T_varchar, types.T_char, types.T_text} {
+		t.Run(inputType.String(), func(t *testing.T) {
+			input := testutil.NewVector(4, inputType.ToType(), proc.Mp(), false,
+				[]string{"", "abc", "\xff\xff\xff\xff", "\xff\xff\xff\xff!"})
+			defer input.Free(proc.Mp())
+			lengths, err := RunFunctionDirectly(proc, EncodeOverloadID(389, int32(slot)), []*vector.Vector{input}, 4)
+			require.NoError(t, err)
+			defer lengths.Free(proc.Mp())
+			require.True(t, lengths.IsNull(0))
+			require.True(t, lengths.IsNull(1))
+			require.False(t, lengths.IsNull(2))
+			require.False(t, lengths.IsNull(3))
+			require.Equal(t, []int64{0, 0, 0xffffffff, 0xffffffff}, vector.MustFixedColNoTypeCheck[int64](lengths))
+		})
+	}
 	freshLength, err := RunFunctionDirectly(proc, fresh.GetEncodedOverloadID(), []*vector.Vector{lengthInput}, 4)
 	require.NoError(t, err)
 	defer freshLength.Free(proc.Mp())

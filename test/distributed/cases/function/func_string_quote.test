@@ -27,4 +27,3 @@ DROP TABLE t1;
 # Complex escaping
 SELECT QUOTE('test\x00null') AS with_null_byte;
 SELECT QUOTE('test\x1aend') AS with_ctrl_z;
-

@@ -951,8 +951,6 @@ type SystemVariable struct {
 	Type SystemVariableType
 
 	Default interface{}
-
-	UpdateSessVar func(context.Context, *Session, *SystemVariables, string, interface{}) error
 }
 
 func (sv SystemVariable) GetName() string {
@@ -1414,7 +1412,6 @@ var gSysVarsDefs = map[string]SystemVariable{
 		SetVarHintApplies: true,
 		Type:              InitSystemVariableStringType("time_zone"),
 		Default:           "SYSTEM",
-		UpdateSessVar:     updateTimeZone,
 	},
 	"auto_increment_increment": {
 		Name:              "auto_increment_increment",
@@ -4305,16 +4302,6 @@ var gSysVarsDefs = map[string]SystemVariable{
 		Type:              InitSystemVariableStringType("sidecar_url"),
 		Default:           "",
 	},
-}
-
-func updateTimeZone(ctx context.Context, sess *Session, sv *SystemVariables, name string, val interface{}) error {
-	zone, loc, err := resolveTimeZone(ctx, val)
-	if err != nil {
-		return err
-	}
-	sv.Set(name, zone)
-	sess.SetTimeZone(loc)
-	return nil
 }
 
 func resolveTimeZone(ctx context.Context, val any) (string, *time.Location, error) {
