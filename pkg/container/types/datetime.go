@@ -454,6 +454,18 @@ func (dt Datetime) TruncateToScale(scale int32) Datetime {
 	return secPart + base*divisor
 }
 
+// TruncateToScaleWithoutRounding discards fractional digits toward zero.
+func (dt Datetime) TruncateToScaleWithoutRounding(scale int32) Datetime {
+	if dt == ZeroDatetime || scale >= 6 {
+		return dt
+	}
+	if scale < 0 {
+		scale = 0
+	}
+	divisor := scaleVal[scale]
+	return dt / divisor * divisor
+}
+
 func (dt Datetime) Clock() (hour, minute, sec int8) {
 	if dt == ZeroDatetime {
 		return 0, 0, 0
