@@ -158,7 +158,15 @@ func requireSequence(ctx context.Context, rel engine.Relation) error {
 	return nil
 }
 
-func readSequenceMetadata(proc *process.Process, db, table string) ([]any, error) {
+// ReadSequenceMetadata locks and validates the one sequence row in the caller's
+// transaction. ALTER and value allocation must observe the same position.
+func ReadSequenceMetadata(proc *process.Process, rel engine.Relation, db, table string) ([]any, error) {
+	if err := requireSequence(proc.Ctx, rel); err != nil {
+		return nil, err
+	}
+	if err := proc.GetSessionInfo().SqlHelper.CheckDatabaseWrite(proc.Ctx, db); err != nil {
+		return nil, err
+	}
 	row, err := sequenceSQL(proc, db, "select * from "+sequenceTableName(db, table)+" for update")
 	if err == nil && row == nil {
 		return nil, moerr.NewInternalError(proc.Ctx, "Failed to get sequence meta data.")
@@ -239,8 +247,7 @@ func Nextval(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *
 	// Persist once per sequence in first-use order. Publish session state
 	// only after all writes succeed, with LASTVAL from the last non-NULL row.
 	for _, cur := range ordered {
-		query := fmt.Sprintf("update %s set last_seq_num = %s, is_called = true", sequenceTableName(db, cur.table), cur.value)
-		if _, err := sequenceSQL(proc, db, query); err != nil {
+		if err := writeSequenceValue(proc, db, cur.table, cur.value, true); err != nil {
 			return err
 		}
 	}
@@ -260,13 +267,7 @@ type sequenceCursor struct {
 }
 
 func openSequenceCursor(proc *process.Process, rel engine.Relation, db, table string) (*sequenceCursor, error) {
-	if err := requireSequence(proc.Ctx, rel); err != nil {
-		return nil, err
-	}
-	if err := proc.GetSessionInfo().SqlHelper.CheckDatabaseWrite(proc.Ctx, db); err != nil {
-		return nil, err
-	}
-	values, err := readSequenceMetadata(proc, db, table)
+	values, err := ReadSequenceMetadata(proc, rel, db, table)
 	if err != nil {
 		return nil, err
 	}
@@ -290,33 +291,38 @@ func openSequenceCursor(proc *process.Process, rel engine.Relation, db, table st
 	return cur, nil
 }
 
+// AdvanceSequence checks the distance to the bound before narrowing the step.
+// Unsigned subtraction is exact for ordered endpoints even across zero and
+// the entire int64 range. Negating after conversion also handles MinInt64.
+func AdvanceSequence[T constraints.Integer](last, minv, maxv T, incr int64) (T, bool) {
+	if incr < 0 {
+		if last < minv || -uint64(incr) > uint64(last)-uint64(minv) {
+			return last, false
+		}
+	} else if last > maxv || uint64(incr) > uint64(maxv)-uint64(last) {
+		return last, false
+	}
+	return T(uint64(last) + uint64(incr)), true
+}
+
 // sequenceNext returns false when a non-cycling sequence runs out.
 func sequenceNext[T constraints.Integer](values []any) func() (string, bool) {
 	last, minv, maxv := values[0].(T), values[1].(T), values[2].(T)
 	incr := values[4].(int64)
 	cycle, called := values[5].(bool), values[6].(bool)
-	step, restart := uint64(incr), minv
+	restart := minv
 	if incr < 0 {
-		step, restart = -step, maxv
+		restart = maxv
 	}
 	return func() (string, bool) {
 		if !called {
 			called = true
-			return fmt.Sprint(last), true
-		}
-		// Unsigned subtraction gives the exact distance between ordered endpoints,
-		// even across zero or the full int64 range. Never narrow the step first.
-		exhausted := last > maxv || step > uint64(maxv)-uint64(last)
-		if incr < 0 {
-			exhausted = last < minv || step > uint64(last)-uint64(minv)
-		}
-		if exhausted {
-			if !cycle {
-				return "", false
-			}
+		} else if next, ok := AdvanceSequence(last, minv, maxv, incr); ok {
+			last = next
+		} else if cycle {
 			last = restart
 		} else {
-			last = T(uint64(last) + uint64(incr))
+			return "", false
 		}
 		return fmt.Sprint(last), true
 	}
@@ -382,109 +388,75 @@ func setval(tblname, setnum string, iscalled bool, proc *process.Process, txn cl
 	if err != nil {
 		return "", err
 	}
-	if err := requireSequence(proc.Ctx, rel); err != nil {
-		return "", err
-	}
-	if err := proc.GetSessionInfo().SqlHelper.CheckDatabaseWrite(proc.Ctx, db); err != nil {
-		return "", err
-	}
-
-	values, err := readSequenceMetadata(proc, db, tblname)
+	values, err := ReadSequenceMetadata(proc, rel, db, tblname)
 	if err != nil {
 		return "", err
 	}
 
-	switch values[0].(type) {
+	// Compare at the input width so a narrow cast cannot wrap into range.
+	var value string
+	switch minv := values[1].(type) {
 	case int16:
-		minv, maxv := values[1].(int16), values[2].(int16)
-		// Parse and compare.
-		setnum, err := strconv.ParseInt(setnum, 10, 64)
-		if err != nil {
-			return "", err
-		}
-		snum := int16(setnum)
-		if snum < minv || snum > maxv {
-			return "", moerr.NewInternalError(proc.Ctx, "Set value is not in range (minvalue, maxvlue).")
-		}
-		return setVal(proc, snum, iscalled, rel, db, tblname)
+		value, err = checkedSequenceValue(proc.Ctx, setnum, minv, values[2].(int16))
 	case int32:
-		minv, maxv := values[1].(int32), values[2].(int32)
-		setnum, err := strconv.ParseInt(setnum, 10, 64)
-		if err != nil {
-			return "", err
-		}
-		snum := int32(setnum)
-		if snum < minv || snum > maxv {
-			return "", moerr.NewInternalError(proc.Ctx, "Set value is not in range (minvalue, maxvlue).")
-		}
-		return setVal(proc, snum, iscalled, rel, db, tblname)
+		value, err = checkedSequenceValue(proc.Ctx, setnum, minv, values[2].(int32))
 	case int64:
-		minv, maxv := values[1].(int64), values[2].(int64)
-		setnum, err := strconv.ParseInt(setnum, 10, 64)
-		if err != nil {
-			return "", err
-		}
-		snum := setnum
-		if snum < minv || snum > maxv {
-			return "", moerr.NewInternalError(proc.Ctx, "Set value is not in range (minvalue, maxvlue).")
-		}
-		return setVal(proc, snum, iscalled, rel, db, tblname)
+		value, err = checkedSequenceValue(proc.Ctx, setnum, minv, values[2].(int64))
 	case uint16:
-		minv, maxv := values[1].(uint16), values[2].(uint16)
-		setnum, err := strconv.ParseUint(setnum, 10, 64)
-		if err != nil {
-			return "", err
-		}
-		snum := uint16(setnum)
-		if snum < minv || snum > maxv {
-			return "", moerr.NewInternalError(proc.Ctx, "Set value is not in range (minvalue, maxvlue).")
-		}
-		return setVal(proc, snum, iscalled, rel, db, tblname)
+		value, err = checkedSequenceValue(proc.Ctx, setnum, minv, values[2].(uint16))
 	case uint32:
-		minv, maxv := values[1].(uint32), values[2].(uint32)
-		setnum, err := strconv.ParseUint(setnum, 10, 64)
-		if err != nil {
-			return "", err
-		}
-		snum := uint32(setnum)
-		if snum < minv || snum > maxv {
-			return "", moerr.NewInternalError(proc.Ctx, "Set value is not in range (minvalue, maxvlue).")
-		}
-		return setVal(proc, snum, iscalled, rel, db, tblname)
+		value, err = checkedSequenceValue(proc.Ctx, setnum, minv, values[2].(uint32))
 	case uint64:
-		minv, maxv := values[1].(uint64), values[2].(uint64)
-		setnum, err := strconv.ParseUint(setnum, 10, 64)
-		if err != nil {
-			return "", err
-		}
-		snum := uint64(setnum)
-		if snum < minv || snum > maxv {
-			return "", moerr.NewInternalError(proc.Ctx, "Set value is not in range (minvalue, maxvlue).")
-		}
-		return setVal(proc, snum, iscalled, rel, db, tblname)
+		value, err = checkedSequenceValue(proc.Ctx, setnum, minv, values[2].(uint64))
+	default:
+		return "", moerr.NewInternalError(proc.Ctx, "invalid sequence value type")
 	}
-	return "", moerr.NewInternalError(proc.Ctx, "Wrong types of sequence number or failed to read the sequence table")
+	if err != nil {
+		return "", err
+	}
+	if err := writeSequenceValue(proc, db, tblname, value, iscalled); err != nil {
+		return "", err
+	}
+	if iscalled {
+		proc.Sequence().RecordValue(rel.GetTableID(proc.Ctx), value)
+		// Only NEXTVAL initializes LASTVAL.
+		if proc.Sequence().LastValue() != "" {
+			proc.Sequence().SetLastValue(value)
+		}
+	}
+	return value, nil
 }
 
-func setVal[T constraints.Integer](proc *process.Process, setv T, setisCalled bool, rel engine.Relation, db, tbl string) (string, error) {
-	_, err := sequenceSQL(proc, db, fmt.Sprintf("update %s set last_seq_num = %d", sequenceTableName(db, tbl), setv))
-	if err != nil {
-		return "", err
-	}
-
-	ress := fmt.Sprint(setv)
-	if setisCalled {
-		tblId := rel.GetTableID(proc.Ctx)
-
-		proc.Sequence().RecordValue(tblId, ress)
-
-		// Only set lastvalue when it is already initialized.
-		if proc.Sequence().LastValue() != "" {
-			proc.Sequence().SetLastValue(ress)
+func checkedSequenceValue[T constraints.Integer](ctx context.Context, input string, minv, maxv T) (string, error) {
+	if ^T(0) < 0 { // signed sequence, even if both bounds are positive
+		v, err := strconv.ParseInt(input, 10, 64)
+		if err != nil {
+			return "", err
+		}
+		if v >= int64(minv) && v <= int64(maxv) {
+			return strconv.FormatInt(v, 10), nil
+		}
+	} else {
+		v, err := strconv.ParseUint(input, 10, 64)
+		if err != nil {
+			return "", err
+		}
+		if v >= uint64(minv) && v <= uint64(maxv) {
+			return strconv.FormatUint(v, 10), nil
 		}
 	}
+	return "", moerr.NewInvalidInputf(ctx, "SETVAL requires a value between %d and %d", minv, maxv)
+}
 
-	return ress, nil
+// NEXTVAL and SETVAL(true) consume the position atomically. In 4.2,
+// SETVAL(false) moves the position without changing its consumption state.
+func writeSequenceValue(proc *process.Process, db, table, value string, called bool) error {
+	sql := "update " + sequenceTableName(db, table) + " set last_seq_num = " + value
+	if called {
+		sql += ", is_called = true"
+	}
+	_, err := sequenceSQL(proc, db, sql)
+	return err
 }
 
 func Currval(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) (err error) {

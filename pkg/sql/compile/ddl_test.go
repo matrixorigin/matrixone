@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -2662,4 +2663,46 @@ func TestDropIndexParentAdmission(t *testing.T) {
 			require.Equal(t, want, calls)
 		})
 	}
+}
+
+func TestSequenceTypeChange(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	// The full signed domain intersects SMALLINT UNSIGNED at [0, 65535].
+	// The stored value must fit exactly even when the bounds can be clipped.
+	prev := []any{int64(65534), int64(math.MinInt64), int64(math.MaxInt64), int64(1), int64(1), false, true}
+	typ := types.T_uint16.ToType()
+	bat, err := makeSequenceBatch(proc, typ, sequenceOptions{}, prev)
+	require.NoError(t, err)
+	defer bat.Clean(proc.Mp())
+	for i, want := range []any{uint16(65535), uint16(0), uint16(65535), uint16(65534), int64(1), false, false} {
+		require.Equal(t, want, vector.GetAny(bat.Vecs[i], 0, false), "column %d", i)
+	}
+	for _, last := range []int64{-1, 65536} {
+		prev[0] = last
+		_, err := makeSequenceBatch(proc, typ, sequenceOptions{}, prev)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidInput))
+	}
+}
+
+func TestSequenceLiteralLimits(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	// The parser stores the sign separately. Both of these magnitudes exceed MaxInt64.
+	opts := sequenceOptions{
+		increment: &tree.IncrementByOption{Minus: true, Num: uint64(1) << 63},
+		start:     &tree.StartWithOption{Num: uint64(math.MaxUint64)},
+	}
+	typ := types.T_uint64.ToType()
+	bat, err := makeSequenceBatch(proc, typ, opts, nil)
+	require.NoError(t, err)
+	defer bat.Clean(proc.Mp())
+	require.Equal(t, uint64(math.MaxUint64), vector.GetAny(bat.Vecs[0], 0, false))
+	require.Equal(t, int64(math.MinInt64), vector.GetAny(bat.Vecs[4], 0, false))
+
+	opts.increment.Minus = false
+	_, err = makeSequenceBatch(proc, typ, opts, nil)
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidInput))
+	opts.increment = nil
+	opts.start.Minus = true
+	_, err = makeSequenceBatch(proc, typ, opts, nil)
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidInput))
 }

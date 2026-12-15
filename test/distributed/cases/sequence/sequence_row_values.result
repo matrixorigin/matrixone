@@ -208,4 +208,148 @@ select n from dst order by n;
 select nextval('pk_seq') as v;
 ➤ v[12,-1,0]  𝄀
 8
+create sequence rolled_back as int start 3;
+begin;
+select nextval('rolled_back') as v;
+➤ v[12,-1,0]  𝄀
+3
+rollback;
+alter sequence rolled_back increment by 2;
+select nextval('rolled_back') as v;
+➤ v[12,-1,0]  𝄀
+3
+create sequence issued as int minvalue 1 maxvalue 10 start 3 no cycle;
+create sequence fresh_seq as int start 3;
+select nextval('issued') as v;
+➤ v[12,-1,0]  𝄀
+3
+use seq_rows_33481;
+alter sequence issued increment by 2;
+alter sequence fresh_seq increment by 2;
+select nextval('issued') as v;
+➤ v[12,-1,0]  𝄀
+5
+select nextval('fresh_seq') as v;
+➤ v[12,-1,0]  𝄀
+3
+alter sequence issued increment by 4294967296;
+select nextval('issued') as v;
+internal error: Reached maximum value of sequence issued
+alter sequence issued increment by -4294967297 cycle;
+select nextval('issued') as v;
+➤ v[12,-1,0]  𝄀
+10
+create sequence narrow_s as smallint minvalue -32768 maxvalue 32767 start 3;
+select nextval('narrow_s') as v;
+➤ v[12,-1,0]  𝄀
+3
+select setval('narrow_s', 40000, false) as v;
+invalid input: SETVAL requires a value between -32768 and 32767
+select currval('narrow_s') as v;
+➤ v[12,-1,0]  𝄀
+3
+select nextval('narrow_s') as v;
+➤ v[12,-1,0]  𝄀
+4
+create sequence narrow_u as int unsigned start 3;
+select nextval('narrow_u') as v;
+➤ v[12,-1,0]  𝄀
+3
+select setval('narrow_u', 4294967297, true) as v;
+invalid input: SETVAL requires a value between 1 and 4294967295
+select currval('narrow_u') as v;
+➤ v[12,-1,0]  𝄀
+3
+select nextval('narrow_u') as v;
+➤ v[12,-1,0]  𝄀
+4
+create table assigned(id int primary key);
+insert into assigned values (5);
+create sequence seeded as int minvalue 1 maxvalue 10 start 3 no cycle;
+select setval('seeded',5,true) as v;
+➤ v[12,-1,0]  𝄀
+5
+alter sequence seeded increment by 2;
+insert into assigned values(nextval('seeded'));
+insert into assigned values(nextval('seeded'));
+select id from assigned order by id;
+➤ id[4,32,0]  𝄀
+5  𝄀
+7  𝄀
+9
+create sequence moved as smallint minvalue 1 maxvalue 10 start 3;
+select setval('moved',5,false) as v;
+➤ v[12,-1,0]  𝄀
+5
+select nextval('moved') as v;
+➤ v[12,-1,0]  𝄀
+5
+select setval('moved',7,false) as v;
+➤ v[12,-1,0]  𝄀
+7
+select nextval('moved') as v;
+➤ v[12,-1,0]  𝄀
+8
+create sequence initial as int start 3;
+select setval('initial',5) as v;
+➤ v[12,-1,0]  𝄀
+5
+select nextval('initial') as v;
+➤ v[12,-1,0]  𝄀
+6
+create sequence chained as int start 3;
+select nextval('chained') as v;
+➤ v[12,-1,0]  𝄀
+3
+use seq_rows_33481;
+alter sequence chained increment by 2;
+alter sequence chained increment by 4;
+select nextval('chained') as v;
+➤ v[12,-1,0]  𝄀
+5
+select nextval('chained') as v;
+➤ v[12,-1,0]  𝄀
+9
+create sequence bounded as smallint minvalue 1 maxvalue 10 start 3;
+select nextval('bounded') as v;
+➤ v[12,-1,0]  𝄀
+3
+select setval('bounded',11,true) as v;
+invalid input: SETVAL requires a value between 1 and 10
+select * from bounded;
+➤ last_seq_num[5,16,0]  ¦  min_value[5,16,0]  ¦  max_value[5,16,0]  ¦  start_value[5,16,0]  ¦  increment_value[-5,64,0]  ¦  cycle[-7,1,0]  ¦  is_called[-7,1,0]  𝄀
+3  ¦  1  ¦  10  ¦  3  ¦  1  ¦  0  ¦  1
+select currval('bounded') as c, lastval() as l;
+➤ c[12,-1,0]  ¦  l[12,-1,0]  𝄀
+3  ¦  3
+select nextval('bounded') as v;
+➤ v[12,-1,0]  𝄀
+4
+create sequence narrowed as bigint start 1;
+select setval('narrowed',65537) as v;
+➤ v[12,-1,0]  𝄀
+65537
+alter sequence narrowed as smallint minvalue 1 maxvalue 30000;
+invalid input: current sequence value is out of range for sequence type
+select currval('narrowed') as v;
+➤ v[12,-1,0]  𝄀
+65537
+select nextval('narrowed') as v;
+➤ v[12,-1,0]  𝄀
+65538
+create sequence raised as int start 1;
+alter sequence raised minvalue 5 start with 5;
+select nextval('raised') as v;
+➤ v[12,-1,0]  𝄀
+5
+create sequence negative_limit as smallint minvalue -10 maxvalue 10 start -2;
+alter sequence negative_limit maxvalue -1;
+select nextval('negative_limit') as v;
+➤ v[12,-1,0]  𝄀
+-2
+select nextval('negative_limit') as v;
+➤ v[12,-1,0]  𝄀
+-1
+select nextval('negative_limit') as v;
+internal error: Reached maximum value of sequence negative_limit
 drop database seq_rows_33481;

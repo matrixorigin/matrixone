@@ -128,13 +128,6 @@ func (s *SequenceState) Value(tableID uint64) (string, bool) {
 	return value, ok
 }
 
-func (s *SequenceState) CurrentValue(tableID uint64) (string, bool) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	value, ok := s.current[tableID]
-	return value, ok
-}
-
 func (s *SequenceState) SetLastValue(value string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
