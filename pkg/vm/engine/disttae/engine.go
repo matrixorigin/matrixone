@@ -1425,6 +1425,7 @@ func (e *Engine) BuildBlockReaders(
 	}
 
 	shards := relData.Split(newNum)
+	var sharedFilter readutil.SharedMemPKFilter
 	for i := 0; i < newNum; i++ {
 		readerHint := hint
 		var readerFilter docfilter.MembershipFilter
@@ -1433,7 +1434,7 @@ func (e *Engine) BuildBlockReaders(
 			readerHint.BF = readerFilter
 		}
 		ds := readutil.NewRemoteDataSource(ctx, fs, ts, shards[i])
-		rd, err := readutil.NewReader(
+		rd, err := readutil.NewReaderWithSharedFilter(
 			ctx,
 			proc.Mp(),
 			e.packerPool,
@@ -1443,6 +1444,7 @@ func (e *Engine) BuildBlockReaders(
 			expr,
 			ds,
 			readerHint,
+			&sharedFilter,
 		)
 		if err != nil {
 			// NewReader owns the current source and filter share even when its
