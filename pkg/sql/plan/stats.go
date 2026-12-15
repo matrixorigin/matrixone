@@ -1637,7 +1637,7 @@ func decimalStatsHideSteps(typ types.T, min, max float64, lower, upper rangeEndp
 		}
 		for _, stat := range []float64{min, max} {
 			if !decimalFloatMonotone(e) {
-				if math.Abs(e.val-stat) <= 4*statsULP(stat) {
+				if e.val == stat || !decimal128SideProven(e, stat) {
 					return true
 				}
 				continue
@@ -1665,6 +1665,36 @@ func decimalFloatMonotone(e rangeEndpoint) bool {
 	return x.B64_127 < 1<<53
 }
 
+// decimal128SideProven reports, for a decimal128 literal whose float64 differs from stat,
+// whether every decimal whose float64 is stat lies on the side of the literal that their
+// float64s show. The float64 of a coefficient with high word h is at least that of h with a
+// zero low word and at most that of h with an all-ones low word, so a coefficient at least
+// the literal's magnitude converts to at least the first bound, and one at most it to at
+// most the second.
+func decimal128SideProven(e rangeEndpoint, stat float64) bool {
+	v, ok := e.lit.GetValue().(*plan.Literal_Decimal128Val)
+	if !ok {
+		return false
+	}
+	x := types.Decimal128{B0_63: uint64(v.Decimal128Val.A), B64_127: uint64(v.Decimal128Val.B)}
+	neg := x.Sign()
+	val := e.val
+	if neg {
+		x = x.Minus()
+		val, stat = -val, -stat
+	}
+	if stat < 0 {
+		// stat and the literal have opposite signs
+		return true
+	}
+	if val > stat {
+		low := types.Decimal128ToFloat64(types.Decimal128{B64_127: x.B64_127}, e.scale)
+		return low > stat
+	}
+	high := types.Decimal128ToFloat64(types.Decimal128{B0_63: math.MaxUint64, B64_127: x.B64_127}, e.scale)
+	return high < stat
+}
+
 // decimalOnlyValueAt reports whether the endpoint's literal is the only decimal of its scale
 // whose float64 is the endpoint's value: neither neighbour one step away converts to it.
 func decimalOnlyValueAt(e rangeEndpoint) bool {
@@ -1690,12 +1720,6 @@ func decimalOnlyValueAt(e rangeEndpoint) bool {
 		return true
 	}
 	return false
-}
-
-// statsULP is the spacing of float64s at x.
-func statsULP(x float64) float64 {
-	x = math.Abs(x)
-	return math.Nextafter(x, math.Inf(1)) - x
 }
 
 // integerStatsDomain is the range of values an integer-like column can hold.

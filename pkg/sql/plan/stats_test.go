@@ -4792,3 +4792,30 @@ func TestEstimateRangeSelectivityRoundedDecimalStats(t *testing.T) {
 	// A bound far from the rounded statistics still decides.
 	require.Equal(t, 0.00000001, estimateRangeSelectivity(types.T_decimal64, stat(base+1), stat(base+2), bound(false, 2*base), rangeEndpoint{}))
 }
+
+// DECIMAL(38,0) past 2^117, where the float64 of a coefficient rounds its high word: d < V
+// over a maximum recorded as M = 2^120 is full when V = M + 2^68, the next float64, since
+// every coefficient at least V converts to at least V; a literal with M's own float64 stays
+// undecided.
+func TestEstimateRangeSelectivityDecimal128HighWord(t *testing.T) {
+	dec := func(hi, lo uint64) (rangeEndpoint, float64) {
+		v := types.Decimal128ToFloat64(types.Decimal128{B0_63: lo, B64_127: hi}, 0)
+		return rangeEndpoint{set: true, val: v, scale: 0,
+			lit: &planpb.Literal{Value: &planpb.Literal_Decimal128Val{Decimal128Val: &planpb.Decimal128{A: int64(lo), B: int64(hi)}}}}, v
+	}
+	_, maxStat := dec(1<<56, 0) // 2^120
+	full, fullVal := dec(1<<56+16, 0)
+	require.Equal(t, math.Nextafter(maxStat, math.Inf(1)), fullVal)
+	require.Equal(t, 1.0, estimateRangeSelectivity(types.T_decimal128, 0, maxStat, rangeEndpoint{}, full))
+	same, sameVal := dec(1<<56, 1<<63)
+	require.Equal(t, maxStat, sameVal)
+	require.Equal(t, 0.1, estimateRangeSelectivity(types.T_decimal128, 0, maxStat, rangeEndpoint{}, same))
+	// a lower bound below every value that converts to the minimum
+	below, _ := dec(1<<56-16, 0)
+	require.Equal(t, 1.0, estimateRangeSelectivity(types.T_decimal128, maxStat, math.Ldexp(1, 121), rangeEndpointInclusive(below), rangeEndpoint{}))
+}
+
+func rangeEndpointInclusive(e rangeEndpoint) rangeEndpoint {
+	e.inclusive = true
+	return e
+}
