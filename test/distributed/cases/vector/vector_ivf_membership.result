@@ -171,7 +171,8 @@ select id from persisted_match where match(body) against('+alpha' in boolean mod
 select id from persisted_match where match(body) against('+alpha' in boolean mode) order by l2_distance(v,'[0.04,0,0]') limit 3 by rank with option 'mode=post';
 ➤ id[-5,64,0]  𝄀
 1  𝄀
-2
+2  𝄀
+4
 select id from persisted_match where match(body) against('+alpha' in boolean mode) order by l2_distance(v,'[0.04,0,0]') limit 3 by rank with option 'mode=force';
 ➤ id[-5,64,0]  𝄀
 1  𝄀
@@ -215,7 +216,8 @@ select id from persisted_match where match(body) against('+alpha' in boolean mod
 select id from persisted_match where match(body) against('+alpha' in boolean mode) order by l2_distance(v,'[0.04,0,0]') limit 3 by rank with option 'mode=post';
 ➤ id[-5,64,0]  𝄀
 1  𝄀
-2
+2  𝄀
+4
 select id from persisted_match where match(body) against('+alpha' in boolean mode) order by l2_distance(v,'[0.04,0,0]') limit 3 by rank with option 'mode=force';
 ➤ id[-5,64,0]  𝄀
 1  𝄀

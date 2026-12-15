@@ -27,6 +27,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	ivfflatplan "github.com/matrixorigin/matrixone/pkg/vectorindex/ivfflat/plugin/plan"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/metric"
+	"github.com/matrixorigin/matrixone/pkg/vectorindex/overfetch"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/quantizer"
 )
 
@@ -812,6 +813,10 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 	// unchanged in the reusable plan; execution binding derives any candidate
 	// over-fetch budget after prepared parameters are available.
 	outerResultNeedExpr := DeepCopyExpr(limit)
+	// A residual predicate can discard rows after POST's only index search.
+	// Reserve headroom within the same lists, leaving PRE membership, AUTO
+	// and the SQL limit (including bound parameters) unchanged.
+	postFilterOverFetch := vectorRankMode(vecCtx) == "post" && !vecCtx.hasMembership && len(decisionFilters) > 0
 
 	// mode=iterative widens in rounds: a search whose filters (if any) all run in the
 	// index search continues its cursor (BucketExpandStep); a membership search widens on
@@ -936,6 +941,7 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 	limitExpr := DeepCopyExpr(outerResultNeedExpr)
 
 	tableFuncNode.IndexSearchScan.CandidateLimit = DeepCopyExpr(limitExpr)
+	tableFuncNode.IndexSearchScan.PostFilterOverFetch = postFilterOverFetch
 	if tableFuncNode.Stats == nil {
 		tableFuncNode.Stats = DefaultStats()
 	}
@@ -951,7 +957,11 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 	}
 	if lit := limitExpr.GetLit(); lit != nil && !lit.Isnull {
 		if value, ok := lit.Value.(*plan.Literal_U64Val); ok {
-			outcnt := float64(value.U64Val)
+			budget := value.U64Val
+			if postFilterOverFetch {
+				budget = overfetch.FilteredPostModeLimit(budget)
+			}
+			outcnt := float64(budget)
 			tableFuncNode.Stats.Outcnt = outcnt
 			tableFuncNode.Stats.Selectivity = safeSelectivityRatio(outcnt, tableFuncNode.Stats.TableCnt)
 		}

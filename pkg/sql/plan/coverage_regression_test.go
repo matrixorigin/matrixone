@@ -60,7 +60,8 @@ func TestApplyIndicesForSortUsingIvfflat_PostModeOffsetCompensationUsesCompensat
 	tableFuncNode := findIvfTableFunctionNode(builder, sortNode.Children[0])
 	require.NotNil(t, tableFuncNode)
 	require.Equal(t, uint64(3), tableFuncNode.IndexSearchScan.GetCandidateLimit().GetLit().GetU64Val())
-	require.False(t, tableFuncNode.IndexSearchScan.GetPostFilterOverFetch())
+	require.True(t, tableFuncNode.IndexSearchScan.GetPostFilterOverFetch())
+	require.Equal(t, float64(15), tableFuncNode.Stats.Outcnt)
 }
 
 func TestApplyIndicesForSortUsingIvfflat_DistancePredicateOwnership(t *testing.T) {
