@@ -599,6 +599,14 @@ func TestLocalDatasourceWorkspaceDeleteEntriesSortsWithoutMutatingBatch(t *testi
 		},
 	}
 
+	// A reader opened before these writes must not build the delete index
+	// or hide the later deletion. A new offset must see the deletion.
+	ls.txnOffset = 0
+	require.Equal(t, []int64{1}, applyWSEntryDeletes(t, ls, &blk, []int64{1}))
+	require.False(t, ls.workspaceDeletes.initialized)
+	ls.txnOffset = len(txn.writes)
+	require.Empty(t, applyWSEntryDeletes(t, ls, &blk, []int64{1}))
+
 	entries := ls.workspaceDeleteEntriesLocked()
 	require.Len(t, entries, 2)
 	for _, entry := range entries {
