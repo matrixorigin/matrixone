@@ -159,6 +159,11 @@ GO_RACE_TEST_FLAGS=("${GO_TEST_VET_FLAGS}" -race)
 GO_TEST_BINARY_FLAGS="-ldflags=-w"
 # CI runs the checked-out MatrixOne module, never a caller's Go workspace.
 export GOWORK=off
+# A race binary sleeps one second at exit by default so late goroutines can
+# still report. Hundreds of race processes pay it serially per slot; the
+# testing package already fails any test whose run produced a report. A
+# caller-supplied GORACE is kept unchanged.
+if [[ -z "${GORACE+x}" ]]; then export GORACE=atexit_sleep_ms=0; fi
 
 THIRDPARTIES_INSTALL_DIR=${BUILD_WKSP}/thirdparties/install
 CGO_CFLAGS="-I${THIRDPARTIES_INSTALL_DIR}/include"
@@ -2395,6 +2400,7 @@ function prebuilt_race_package_is_high_footprint(){
             ;;
         github.com/matrixorigin/matrixone/pkg/tests/arrowload|\
         github.com/matrixorigin/matrixone/pkg/tests/dml|\
+        github.com/matrixorigin/matrixone/pkg/tests/issues/isolated/correlatedexists|\
         github.com/matrixorigin/matrixone/pkg/tests/partition|\
         github.com/matrixorigin/matrixone/pkg/tests/shard|\
         github.com/matrixorigin/matrixone/pkg/tests/sqlintegration/multicn|\
@@ -2407,7 +2413,8 @@ function prebuilt_race_package_is_high_footprint(){
             # A newly discovered embedded owner is conservatively treated as
             # high footprint until its cgroup trace is classified. That keeps
             # a package addition from silently reintroducing the known memory
-            # overlap; the only cost is a temporary loss of one pool slot.
+            # overlap. The pooled wave runs it alone after the pool, so the
+            # cost is that package's own time, not the whole wave's.
             return 0
             ;;
     esac
@@ -2925,6 +2932,146 @@ function prioritize_slow_embed_batches(){
     race_patterns=(${first[@]+"${first[@]}"} ${rest[@]+"${rest[@]}"})
 }
 
+# The pooled embedded wave estimates each job from the measured root profile so
+# the longest work starts first across packages. A job also pays one process
+# and shared-cluster startup. Unknown roots get a nominal cost; the estimate
+# only orders jobs, it never selects or skips a root.
+UT_POOL_JOB_OVERHEAD_MS=10000
+UT_POOL_UNKNOWN_ROOT_MS=1000
+
+# Audited packages that the pooled embedded wave batches instead of running
+# as one job: one "package batches main-contract" line each. Set only by
+# run_embedded_tests for the duration of its pooled dispatch.
+UT_POOLED_BATCHED_PACKAGES=""
+
+# Look up a package in UT_POOLED_BATCHED_PACKAGES; set the caller's
+# pooled_spec_batches and pooled_spec_contract.
+function pooled_batched_spec(){
+    local wanted=$1 package batches contract
+    while read -r package batches contract; do
+        if [[ "${package}" == "${wanted}" ]]; then
+            pooled_spec_batches=${batches}
+            pooled_spec_contract=${contract}
+            return 0
+        fi
+    done <<< "${UT_POOLED_BATCHED_PACKAGES}"
+    return 1
+}
+
+# Print the profiled milliseconds and profiled root count of one package.
+function pooled_package_profile_cost(){
+    local package=$1 profile=${UT_RACE_COST_PROFILE:-}
+    if [[ ! -f "${profile}" || ! -r "${profile}" ]]; then
+        printf '0\t0\n'
+        return 0
+    fi
+    LC_ALL=C awk -F '\t' -v package="${package}" '
+        $1 == package && NF == 3 && $3 ~ /^[1-9][0-9]*$/ { total += $3; count++ }
+        END { printf "%d\t%d\n", total, count }
+    ' "${profile}"
+}
+
+# Add one audited package to the pooled job list as cost-ordered batches. The
+# caller owns race_* arrays and race_costs. A package whose batching cannot be
+# established still runs completely as one pooled job: batching only splits the
+# same root scope, so falling back to the whole package never drops a test.
+function append_pooled_package_jobs(){
+    local package=$1 binary=$2 directory=$3 batches=$4 parallel=$5 main_contract=$6
+    local metadata="${binary}-metadata" inventory="${binary}-inventory"
+    local test_file scan_status status=0 deadline index unknown profile_row
+    local partition_layout test_count=0 profiled_count=0
+    local -a shard_patterns=() shard_counts=() shard_costs=() shard_unknown=()
+    case "${main_contract}" in
+        independent|cleanup-only) ;;
+        *) status=1 ;;
+    esac
+    if (( status == 0 )) && [[ "${main_contract}" == independent ]]; then
+        # A TestMain may own cross-root assertions or process-wide state.
+        if ! go list ${GO_MODULE_MODE} -race -tags "${TAGS}" \
+            -f '{{.Dir}}{{"\t"}}{{.ImportPath}}{{"\n"}}{{range .TestGoFiles}}{{.}}{{"\n"}}{{end}}{{range .XTestGoFiles}}{{.}}{{"\n"}}{{end}}' \
+            "${package}" > "${metadata}"; then
+            status=1
+        else
+            {
+                IFS= read -r _ || status=1
+                while (( status == 0 )) && IFS= read -r test_file; do
+                    [[ -n "${test_file}" ]] || continue
+                    scan_status=0
+                    grep -Eq '(^|[^[:alnum:]_])TestMain([^[:alnum:]_]|$)' "${directory}/${test_file}" || scan_status=$?
+                    # A match or an unreadable source both prevent splitting.
+                    if (( scan_status != 1 )); then status=1; fi
+                done
+            } < "${metadata}" || status=1
+        fi
+    fi
+    if batched_race_cancel_requested; then return 125; fi
+    deadline=$(( $(date +%s) + 10#${UT_TIMEOUT} * 60 ))
+    if (( status == 0 )); then
+        run_race_inventory_with_deadline "${directory}" "${binary}" "${inventory}" "${deadline}" || status=$?
+    fi
+    if (( status == 0 )); then
+        partition_race_batches "${inventory}" "${package}" "${batches}" "${parallel}" || status=$?
+    fi
+    if (( status == 125 )) || batched_race_cancel_requested; then return 125; fi
+    rm -f "${metadata}" "${inventory}"
+    if (( status == 0 )); then
+        for (( index=0; index<batches; index++ )); do
+            (( shard_counts[index] > 0 )) || continue
+            unknown=${shard_unknown[index]:-0}
+            if [[ "${partition_layout}" != cost-lpt ]]; then unknown=${shard_counts[index]}; fi
+            race_packages+=("${package}")
+            race_dirs+=("${directory}")
+            race_binaries+=("${binary}")
+            race_patterns+=("${shard_patterns[index]}")
+            race_deadlines+=(0)
+            race_costs+=($(( ${shard_costs[index]:-0} + unknown * UT_POOL_UNKNOWN_ROOT_MS + UT_POOL_JOB_OVERHEAD_MS )))
+        done
+        logger "INF" "Pool ${batches} ${package} batches with ${partition_layout} partition (roots=${test_count}, partition_counts=${shard_counts[*]})" >&2
+        return 0
+    fi
+    profile_row=$(pooled_package_profile_cost "${package}")
+    race_packages+=("${package}")
+    race_dirs+=("${directory}")
+    race_binaries+=("${binary}")
+    race_patterns+=('.*')
+    race_costs+=($(( ${profile_row%%$'\t'*} + UT_POOL_JOB_OVERHEAD_MS )))
+    if (( status == 124 )); then
+        # Listing roots outlived the package timeout. The dispatcher records
+        # the expired package as a failure without starting it.
+        logger "ERR" "${package} batching discovery exhausted its timeout" >&2
+        race_deadlines+=("${deadline}")
+    else
+        logger "WRN" "${package} batching unavailable (status ${status}); pool the complete package as one job" >&2
+        race_deadlines+=(0)
+    fi
+    return 0
+}
+
+# Reorder the pooled job arrays by descending estimated cost. Equal costs keep
+# their discovery order.
+function order_pooled_jobs_by_cost(){
+    local index order
+    local -a packages=() dirs=() binaries=() patterns=() deadlines=() costs=()
+    order=$(for index in ${!race_packages[@]}; do
+        printf '%s\t%s\n' "${race_costs[index]:-0}" "${index}"
+    done | LC_ALL=C sort -t $'\t' -k1,1nr -k2,2n | cut -f2) || return 1
+    for index in ${order}; do
+        packages+=("${race_packages[index]}")
+        dirs+=("${race_dirs[index]}")
+        binaries+=("${race_binaries[index]}")
+        patterns+=("${race_patterns[index]}")
+        deadlines+=("${race_deadlines[index]}")
+        costs+=("${race_costs[index]:-0}")
+    done
+    (( ${#packages[@]} == ${#race_packages[@]} )) || return 1
+    race_packages=(${packages[@]+"${packages[@]}"})
+    race_dirs=(${dirs[@]+"${dirs[@]}"})
+    race_binaries=(${binaries[@]+"${binaries[@]}"})
+    race_patterns=(${patterns[@]+"${patterns[@]}"})
+    race_deadlines=(${deadlines[@]+"${deadlines[@]}"})
+    race_costs=(${costs[@]+"${costs[@]}"})
+}
+
 function run_race_test_batches_impl(){
     local package=$1 binary=$2 batches=$3 parallel=${4:-1}
     local child_go_budget=${5:-} main_contract=${6:-independent}
@@ -2932,10 +3079,11 @@ function run_race_test_batches_impl(){
     local dispatch_hard_timeout=${9:-$((10#${UT_TIMEOUT} * 60 + 120))}
     local metadata="${binary}-metadata" inventory="${binary}-inventory"
     local directory import_path test_file scan_status deadline=0 status=0 index effective_go_flags
-    local remaining fallback_timeout
+    local remaining fallback_timeout primary_job=batches
     local -a shard_patterns=() shard_counts=()
     local test_count=0 profiled_count=0
-    local -a race_packages=() race_dirs=() race_binaries=() race_patterns=() race_deadlines=()
+    local -a race_packages=() race_dirs=() race_binaries=() race_patterns=() race_deadlines=() race_costs=()
+    local -a shard_costs=() shard_unknown=()
     # Preparation may finish without batch JSON (ordinary fallback or timeout).
     # Establish report ownership now; the dispatcher replaces it with partials
     # when execution starts. The parent consumes only after joining/draining.
@@ -3007,7 +3155,7 @@ function run_race_test_batches_impl(){
         deadline=$(( $(date +%s) + 10#${UT_TIMEOUT} * 60 ))
         run_race_inventory_with_deadline "${directory}" "${binary}" "${inventory}" "${deadline}" || status=$?
     fi
-    local partition_layout
+    local partition_layout=""
     if (( status == 0 )); then
         partition_race_batches "${inventory}" "${package}" "${batches}" "${parallel}" "${prebuilt_scope}" || status=$?
     fi
@@ -3015,7 +3163,14 @@ function run_race_test_batches_impl(){
     if (( status == 124 || status == 125 )); then
         if (( status == 124 )); then
             logger "ERR" "${package} batching discovery exhausted its shared timeout" >&2
-            if [[ -n "${prebuilt_scope}" ]]; then
+            if [[ -n "${prebuilt_scope}" && -n "${UT_POOLED_BATCHED_PACKAGES}" ]]; then
+                # The pool also owns batched packages that must not fall back
+                # to one whole-package process. Record only this package as
+                # expired; the dispatcher reports it without starting it.
+                rm -f "${metadata}" "${inventory}"
+                primary_job=expired
+                status=0
+            elif [[ -n "${prebuilt_scope}" ]]; then
                 # The dispatcher reports the expired package without starting
                 # it, while preserving the independent packages' deadlines.
                 rm -f "${metadata}" "${inventory}"
@@ -3025,13 +3180,22 @@ function run_race_test_batches_impl(){
                         "${package}" "${deadline}" || status=$?
                 if (( status == 125 )) || batched_race_cancel_requested; then return 125; fi
                 return 124
+            else
+                rm -f "${metadata}" "${inventory}" "${binary}"
             fi
-            rm -f "${metadata}" "${inventory}" "${binary}"
         else
             logger "ERR" "${package} batching discovery canceled or could not establish drainage; refusing fallback" >&2
             logger "ERR" "retaining ${package} discovery diagnostics: ${metadata} ${inventory} ${binary}" >&2
         fi
-        return "${status}"
+        if [[ "${primary_job}" != expired ]]; then return "${status}"; fi
+    fi
+    if (( status != 0 )) && [[ -n "${prebuilt_scope}" && -n "${UT_POOLED_BATCHED_PACKAGES}" ]]; then
+        # No test has run. Pool only this package as one complete job; the
+        # batched packages keep their batches in the same pool.
+        rm -f "${metadata}" "${inventory}"
+        logger "WRN" "${package} batching unavailable; pool the complete package as one job" >&2
+        primary_job=whole
+        status=0
     fi
     if (( status != 0 )); then
         if (( deadline != 0 )); then
@@ -3068,13 +3232,22 @@ function run_race_test_batches_impl(){
     fi
     if [[ -n "${prebuilt_scope}" ]]; then
         local selected selected_dir selected_import selected_index=0
+        local pooled_unknown pooled_profile pooled_spec_batches pooled_spec_contract
         while IFS= read -r selected; do
             [[ -n "${selected}" ]] || continue
             if ! IFS=$'\t' read -r selected_dir selected_import < "${prebuilt_base}.package.${selected_index}.meta" ||
                 [[ -z "${selected_dir}" || "${selected_import}" != "${selected}" || ! -x "${prebuilt_base}.package.${selected_index}.test" ]]; then
                 return 1
             fi
-            if [[ "${selected}" == "${package}" ]]; then
+            if [[ "${selected}" == "${package}" && "${primary_job}" != batches ]]; then
+                race_packages+=("${selected_import}")
+                race_dirs+=("${selected_dir}")
+                race_binaries+=("${prebuilt_base}.package.${selected_index}.test")
+                race_patterns+=('.*')
+                if [[ "${primary_job}" == expired ]]; then race_deadlines+=("${deadline}"); else race_deadlines+=(0); fi
+                pooled_profile=$(pooled_package_profile_cost "${selected}")
+                race_costs+=($(( ${pooled_profile%%$'\t'*} + UT_POOL_JOB_OVERHEAD_MS )))
+            elif [[ "${selected}" == "${package}" ]]; then
                 for (( index=0; index<batches; index++ )); do
                     (( shard_counts[index] > 0 )) || continue
                     race_packages+=("${import_path}")
@@ -3082,16 +3255,28 @@ function run_race_test_batches_impl(){
                     race_binaries+=("${binary}")
                     race_patterns+=("${shard_patterns[index]}")
                     race_deadlines+=("${deadline}")
+                    pooled_unknown=${shard_unknown[index]:-0}
+                    if [[ "${partition_layout}" != cost-lpt ]]; then pooled_unknown=${shard_counts[index]}; fi
+                    race_costs+=($(( ${shard_costs[index]:-0} + pooled_unknown * UT_POOL_UNKNOWN_ROOT_MS + UT_POOL_JOB_OVERHEAD_MS )))
                 done
+            elif pooled_batched_spec "${selected}"; then
+                append_pooled_package_jobs "${selected}" "${prebuilt_base}.package.${selected_index}.test" \
+                    "${selected_dir}" "${pooled_spec_batches}" "${parallel}" "${pooled_spec_contract}" || return $?
             else
                 race_packages+=("${selected_import}")
                 race_dirs+=("${selected_dir}")
                 race_binaries+=("${prebuilt_base}.package.${selected_index}.test")
                 race_patterns+=('.*')
                 race_deadlines+=(0)
+                pooled_profile=$(pooled_package_profile_cost "${selected}")
+                race_costs+=($(( ${pooled_profile%%$'\t'*} + UT_POOL_JOB_OVERHEAD_MS )))
             fi
             selected_index=$((selected_index + 1))
         done <<< "${prebuilt_scope}"
+        if [[ -n "${UT_POOLED_BATCHED_PACKAGES}" ]]; then
+            # Batched packages share this pool: start the longest jobs first.
+            order_pooled_jobs_by_cost || return 1
+        fi
     else
         for (( index=0; index<batches; index++ )); do
             (( shard_counts[index] > 0 )) || continue
@@ -3129,6 +3314,7 @@ function run_race_test_batches_impl(){
     if (( status != 125 )) && ! batched_race_cancel_requested; then
         rm -f "${metadata}" "${inventory}"
     fi
+    if [[ "${primary_job}" == expired ]] && (( status != 125 )); then return 124; fi
     return "${status}"
 }
 
@@ -3146,7 +3332,7 @@ function run_embedded_tests(){
     local upgrade_package=github.com/matrixorigin/matrixone/pkg/tests/upgrade
     local multicn_package=github.com/matrixorigin/matrixone/pkg/tests/sqlintegration/multicn
     local -a batched_packages=()
-    local build_scope="" upgrade_binary=""
+    local build_scope="" upgrade_binary="" serial_tail_scope="" pooled_batched_specs=""
     if [[ "${UT_EMBEDDED_BATCHES}" == 4 ]]; then
         for package in ${package_scope}; do
             case "${package}" in
@@ -3170,26 +3356,48 @@ function run_embedded_tests(){
             "${UT_EMBEDDED_BATCHES}" == 4 && "${UT_EMBEDDED_PACKAGE_PARALLEL}" == 4 ]] &&
         grep -Fxq "${upgrade_package}" <<< "${ordinary_scope}" &&
         grep -Fxq "${multicn_package}" <<< "${ordinary_scope}"; then
-        local pool_safe=1 effective_go_flags
+        local pool_safe=1 effective_go_flags pooled_scope=""
+        # An unclassified owner runs alone after the pool. It must not take
+        # the measured packages out of the pool with it: that serialised the
+        # whole wave and roughly doubled it when one new package appeared.
         for package in ${ordinary_scope}; do
-            if prebuilt_race_package_is_high_footprint "${package}"; then pool_safe=0; break; fi
+            if prebuilt_race_package_is_high_footprint "${package}"; then
+                serial_tail_scope+="${serial_tail_scope:+$'\n'}${package}"
+            else
+                pooled_scope+="${pooled_scope:+$'\n'}${package}"
+            fi
         done
+        if [[ -n "${serial_tail_scope}" ]]; then
+            logger "WRN" "unclassified embedded-cluster packages run serially after the pool; classify them in prebuilt_race_package_is_high_footprint: ${serial_tail_scope//$'\n'/ }"
+        fi
         # Prebuilt binaries must not bypass caller-supplied Go selection flags.
         effective_go_flags=$(go env GOFLAGS 2>/dev/null) || pool_safe=0
         if [[ -n "${GOFLAGS:-}" || -n "${effective_go_flags:-}" ]]; then pool_safe=0; fi
+        if (( ! pool_safe )); then serial_tail_scope=""; fi
         if (( pool_safe )); then
             # Start the other long package first; the existing dispatcher then
             # shares four slots between it, upgrade batches and remaining work.
-            prebuild_scope="${multicn_package}"$'\n'"$(remove_packages_from_scope "${ordinary_scope}" "${multicn_package}")"
-            # Link the audited packages in the same bounded wave. They keep
-            # their separate execution phases and per-package deadlines.
+            prebuild_scope="${multicn_package}"$'\n'"$(remove_packages_from_scope "${pooled_scope}" "${multicn_package}")"
+            # Link the audited packages in the same bounded wave and dispatch
+            # their batches in the same pool, longest first. Sequential
+            # package phases each ended with a tail of idle slots.
             build_scope=${prebuild_scope}
             for package in ${batched_packages[@]+"${batched_packages[@]}"}; do
                 build_scope+=$'\n'"${package}"
+                package_batches=4
+                # Shorter process generations reduce retained race-test memory.
+                if [[ "${package}" == github.com/matrixorigin/matrixone/pkg/embed ]]; then package_batches=8; fi
+                main_contract=independent
+                if [[ "${package}" == github.com/matrixorigin/matrixone/pkg/tests/sqlintegration ]]; then
+                    main_contract=cleanup-only
+                fi
+                pooled_batched_specs+="${pooled_batched_specs:+$'\n'}${package} ${package_batches} ${main_contract}"
             done
             start_embedded_prebuild "${build_scope}" 2 || return $?
             if [[ -n "${CLUSTER_PREBUILD_JOB_PID}" ]]; then
                 pooled_ordinary=1
+                prebuild_scope=${build_scope}
+                batched_packages=()
                 finish_embedded_prebuild
                 prebuild_status=$?
                 if (( prebuild_status == 125 )); then return 125; fi
@@ -3236,8 +3444,12 @@ function run_embedded_tests(){
     if (( prebuild_status == 0 )) && [[ -n "${report_base}" ]]; then
         PREBUILT_RACE_REPORT="${G_WKSP}/${G_TS}-embedded-race-report.out"
         if (( pooled_ordinary )); then
+            UT_POOLED_BATCHED_PACKAGES=${pooled_batched_specs}
             run_ut_command embedded "pooled embedded-cluster race-test packages" \
                 run_race_test_batches "${upgrade_package}" "${upgrade_binary}" 4 4 2 independent "${prebuild_scope}" "${report_base}" "${hard_timeout_seconds}"
+            test_status=$?
+            UT_POOLED_BATCHED_PACKAGES=""
+            (exit "${test_status}")
         else
             logger "INF" "Run embedded-cluster race-test packages from binaries compiled during the issues stage"
             run_ut_command embedded "prebuilt embedded-cluster race-test packages" \
@@ -3251,7 +3463,8 @@ function run_embedded_tests(){
             cleanup_embedded_prebuild || return 1
             return "${test_status}"
         fi
-        ordinary_scope=""
+        # Only unclassified owners remain; the ordinary path runs them alone.
+        ordinary_scope=${serial_tail_scope}
     elif [[ -n "${report_base}" ]]; then
         logger "WRN" "embedded prebuild failed with status ${prebuild_status}; use the authoritative complete-scope go test"
         cleanup_embedded_prebuild || return 1
