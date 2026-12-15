@@ -172,7 +172,8 @@ func TestRequiredIVFPlacementOuterPKFilter(t *testing.T) {
 			q.Nodes[4].RuntimeFilterBuildList = []*pb.RuntimeFilterSpec{{Tag: 13, BuildExpr: &pb.Expr{Typ: typ, Expr: &pb.Expr_Col{Col: &pb.ColRef{RelPos: -1, ColPos: 0}}}}}
 			q.Nodes[0].RuntimeFilterProbeList = []*pb.RuntimeFilterSpec{{Tag: 13, Expr: &pb.Expr{Typ: typ, Expr: &pb.Expr_Col{Col: &pb.ColRef{RelPos: 0, ColPos: 0}}}}}
 			tc.mutate(q)
-			_, _, _, eligible := RequiredIVFPlacement(q)
+			_, covered, _, eligible := RequiredIVFPlacement(q)
+			require.Equal(t, tc.name == "covered source PK", covered)
 			require.Equal(t, tc.want, eligible)
 			require.Equal(t, tc.want, GetExecType(q, false, false) == ExecTypeAP_MULTICN)
 		})
