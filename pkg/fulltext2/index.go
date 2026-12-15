@@ -55,7 +55,7 @@ type Index struct {
 	// the SOLE resident liveness structure: the pk->loc map that resolve() builds to
 	// derive it is local and discarded (it was O(live docs) of Go heap — the dominant
 	// load-time floor). Mirrors bm25's ComputeLiveness []Membership.
-	liveOrd [][]bool
+	liveOrd []docBitset
 
 	// threadsSearch is the degree of parallelism for multi-segment searches, from the
 	// query's fulltext2_threads_search. The cached index keeps 0; each query searches
@@ -95,55 +95,61 @@ func (idx *Index) resolve() {
 		rec int64
 		loc docLoc
 	}
-	top := make(map[any]best)
+	total := 0
+	for _, seg := range idx.segments {
+		total += seg.numDocs()
+	}
+	// Keys are the pk's canonical encoded bytes: a loaded segment's key is a view of
+	// its docmap (valid while the segment is), so no pk is boxed or copied. The map
+	// lives only for this call.
+	top := make(map[string]best, total)
 	for si, seg := range idx.segments {
 		nd := seg.numDocs()
 		for ord := 0; ord < nd; ord++ {
-			key := normalizeKey(seg.pk(int64(ord)))
+			key := seg.pkKey(int64(ord))
 			cand := best{seg.Recency, docLoc{si, int64(ord)}}
 			if cur, ok := top[key]; !ok || cand.rec > cur.rec {
 				top[key] = cand
 			}
 		}
 	}
+	var deletes map[string]int64
+	if len(idx.deletes) > 0 && len(idx.segments) > 0 {
+		pkType := idx.segments[0].PkType
+		deletes = make(map[string]int64, len(idx.deletes))
+		for k, rec := range idx.deletes {
+			if b, err := encodePk(pkType, k); err == nil {
+				deletes[string(b)] = rec
+			}
+		}
+	}
 
-	// liveLoc (pk key -> live loc) is LOCAL: it drives the liveOrd bitmap + global stats
-	// below and is then discarded, so it never becomes part of the resident cache
-	// footprint (it was O(live docs) of Go-heap map — the biggest load-time allocation).
-	liveLoc := make(map[any]docLoc, len(top))
+	// Per-segment liveness bitmap (mirrors bm25's ComputeLiveness): set each live copy's
+	// bit, then keep the bitmap only for a segment with a dead ord. A fully-live segment
+	// keeps liveOrd[si]==nil (the common single-base / append-only case). Every query
+	// and compact liveness check then indexes this O(1) instead of a pk lookup.
+	idx.liveOrd = make([]docBitset, len(idx.segments))
+	for si, seg := range idx.segments {
+		idx.liveOrd[si] = newDocBitset(seg.numDocs())
+	}
+	liveCount := make([]int, len(idx.segments))
 	var sumDocLen int64
 	for key, b := range top {
-		if d, ok := idx.deletes[key]; ok && b.rec < d {
+		if d, ok := deletes[key]; ok && b.rec < d {
 			continue // shadowed by a later delete
 		}
-		liveLoc[key] = b.loc
+		idx.liveOrd[b.loc.si].set(int(b.loc.ord))
+		liveCount[b.loc.si]++
+		idx.globalN++
 		sumDocLen += int64(idx.segments[b.loc.si].docLen[b.loc.ord])
 	}
-	idx.globalN = int64(len(liveLoc))
 	if idx.globalN > 0 {
 		idx.globalAvgDocLen = float64(sumDocLen) / float64(idx.globalN)
 	}
-	for _, seg := range idx.segments {
-		seg.AvgDocLen = idx.globalAvgDocLen
-	}
-
-	// Per-segment liveness bitmap (mirrors bm25's ComputeLiveness): a fully-live
-	// segment keeps liveOrd[si]==nil (the common single-base / append-only case) so it
-	// costs no O(doc-count) allocation; otherwise mark each live ord true. Every query
-	// and compact liveness check then indexes this O(1) instead of keyOf+map per candidate.
-	idx.liveOrd = make([][]bool, len(idx.segments))
-	liveCount := make([]int, len(idx.segments))
-	for _, loc := range liveLoc {
-		liveCount[loc.si]++
-	}
 	for si, seg := range idx.segments {
-		if liveCount[si] < seg.numDocs() { // some dead ord in this segment → need the bitmap
-			idx.liveOrd[si] = make([]bool, seg.numDocs())
-		}
-	}
-	for _, loc := range liveLoc {
-		if b := idx.liveOrd[loc.si]; b != nil {
-			b[loc.ord] = true
+		seg.AvgDocLen = idx.globalAvgDocLen
+		if liveCount[si] == seg.numDocs() {
+			idx.liveOrd[si] = nil
 		}
 	}
 }
@@ -173,8 +179,7 @@ func (idx *Index) pkType() int32 {
 // liveness bitmap (nil => the segment is fully live). Same semantics as
 // livenessMembership; no pk key or map lookup needed.
 func (idx *Index) isLive(si int, ord int64) bool {
-	b := idx.liveOrd[si]
-	return b == nil || b[ord]
+	return idx.liveOrd[si].live(ord)
 }
 
 // liveTermDF returns the number of live documents in segment si that contain p.
@@ -190,7 +195,7 @@ func (idx *Index) liveTermDF(si int, p *termPostings) int {
 	df := 0
 	if p.docIDs != nil {
 		for _, ord := range p.docIDs {
-			if ord >= 0 && ord < int64(len(live)) && live[ord] {
+			if live.live(ord) {
 				df++
 			}
 		}
@@ -201,7 +206,7 @@ func (idx *Index) liveTermDF(si int, p *termPostings) int {
 	for b := 0; b < p.nblk(); b++ {
 		n := p.fillBlockDocs(b, docs[:])
 		for _, ord := range docs[:n] {
-			if ord >= 0 && ord < int64(len(live)) && live[ord] {
+			if live.live(ord) {
 				df++
 			}
 		}
@@ -950,7 +955,7 @@ func (idx *Index) ReconstructLiveDocs(positionFree bool) iter.Seq2[TokenizedDoc,
 			// Bucket ONLY this segment's live ords (keyed by ord, unique within the segment).
 			buckets := make(map[int64][]posTerm)
 			for ord := 0; ord < nd; ord++ {
-				if live == nil || live[ord] {
+				if live.live(int64(ord)) {
 					buckets[int64(ord)] = nil
 				}
 			}

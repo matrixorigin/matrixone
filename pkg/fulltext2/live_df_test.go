@@ -63,14 +63,28 @@ func makeLiveDFPostings(n int, loaded bool) *termPostings {
 	return p
 }
 
-func materializedLiveDF(p *termPostings, live []bool) int {
+func materializedLiveDF(p *termPostings, live docBitset) int {
 	df := 0
 	for _, ord := range p.materializeDocIDs() {
-		if live == nil || live[ord] {
+		if live.live(ord) {
 			df++
 		}
 	}
 	return df
+}
+
+// liveBits builds a liveness bitmap; no arguments gives nil (fully live).
+func liveBits(live ...bool) docBitset {
+	if live == nil {
+		return nil
+	}
+	b := newDocBitset(len(live))
+	for i, v := range live {
+		if v {
+			b.set(i)
+		}
+	}
+	return b
 }
 
 func TestLiveTermDFParity(t *testing.T) {
@@ -96,8 +110,8 @@ func TestLiveTermDFParity(t *testing.T) {
 				{name: "all-dead", live: make([]bool, p.df())},
 			} {
 				t.Run(tc.name, func(t *testing.T) {
-					idx := &Index{liveOrd: [][]bool{tc.live}}
-					require.Equal(t, materializedLiveDF(p, tc.live), idx.liveTermDF(0, p))
+					idx := &Index{liveOrd: []docBitset{liveBits(tc.live...)}}
+					require.Equal(t, materializedLiveDF(p, liveBits(tc.live...)), idx.liveTermDF(0, p))
 				})
 			}
 		})
@@ -116,17 +130,17 @@ func TestLiveTermDFLoadedDirtyAtBlockEdges(t *testing.T) {
 	for _, ord := range []int{BlockSize - 1, BlockSize, 2 * BlockSize, 2*BlockSize + 2} {
 		live[ord] = true
 	}
-	idx := &Index{liveOrd: [][]bool{live}}
+	idx := &Index{liveOrd: []docBitset{liveBits(live...)}}
 
 	require.Nil(t, p.docIDs, "loaded postings must stay compressed during the DF walk")
-	require.Equal(t, materializedLiveDF(p, live), idx.liveTermDF(0, p))
+	require.Equal(t, materializedLiveDF(p, liveBits(live...)), idx.liveTermDF(0, p))
 	require.Equal(t, 4, idx.liveTermDF(0, p))
 }
 
 func TestLiveTermDFFullyLiveDoesNotDecode(t *testing.T) {
 	// No block directory or bytes: the only valid operation is the fully-live raw-df path.
 	p := &termPostings{ndoc: 2*BlockSize + 3}
-	idx := &Index{liveOrd: [][]bool{nil}}
+	idx := &Index{liveOrd: []docBitset{nil}}
 	require.Equal(t, p.ndoc, idx.liveTermDF(0, p))
 }
 
@@ -137,7 +151,7 @@ func TestLiveTermDFTruncatedBlockDoesNotPanic(t *testing.T) {
 		blockOff:     []int64{0, 1},
 		blockLastDoc: []int64{3},
 	}
-	idx := &Index{liveOrd: [][]bool{{false, true, true}}}
+	idx := &Index{liveOrd: []docBitset{liveBits(false, true, true)}}
 	require.Equal(t, 1, idx.liveTermDF(0, p))
 
 	var docs [BlockSize]int64
@@ -153,8 +167,8 @@ func TestLiveTermDFLoadedDirtyDoesNotAllocateByDF(t *testing.T) {
 	for i := range live {
 		live[i] = i%5 != 0
 	}
-	idx := &Index{liveOrd: [][]bool{live}}
-	want := materializedLiveDF(p, live)
+	idx := &Index{liveOrd: []docBitset{liveBits(live...)}}
+	want := materializedLiveDF(p, liveBits(live...))
 	require.Equal(t, want, idx.liveTermDF(0, p))
 
 	allocs := testing.AllocsPerRun(100, func() {
@@ -182,7 +196,7 @@ func BenchmarkLiveTermDF(b *testing.B) {
 						live[i] = i%7 != 0
 					}
 				}
-				idx := &Index{liveOrd: [][]bool{live}}
+				idx := &Index{liveOrd: []docBitset{liveBits(live...)}}
 				for _, terms := range []int{1, 2, 4, 8} {
 					prefix := fmt.Sprintf("df=%d/%s/%s/terms=%d", n, kind, state, terms)
 					b.Run(prefix+"/stream", func(b *testing.B) {
@@ -197,7 +211,7 @@ func BenchmarkLiveTermDF(b *testing.B) {
 						b.ReportAllocs()
 						for i := 0; i < b.N; i++ {
 							for term := 0; term < terms; term++ {
-								liveDFSink = materializedLiveDF(p, live)
+								liveDFSink = materializedLiveDF(p, liveBits(live...))
 							}
 						}
 					})

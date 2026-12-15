@@ -29,6 +29,15 @@ import (
 type docBitset []uint64
 
 func newDocBitset(n int) docBitset { return make(docBitset, (n+63)/64) }
+
+// live reports whether ord is set in a liveness bitmap; a nil bitmap is a fully live
+// segment, and an ord outside the bitmap is not live.
+func (b docBitset) live(ord int64) bool {
+	if b == nil {
+		return true
+	}
+	return ord >= 0 && int(ord>>6) < len(b) && b[ord>>6]&(uint64(1)<<(uint(ord)&63)) != 0
+}
 func (b docBitset) set(i int)      { b[i>>6] |= uint64(1) << (uint(i) & 63) }
 func (b docBitset) get(i int) bool { return b[i>>6]&(uint64(1)<<(uint(i)&63)) != 0 }
 

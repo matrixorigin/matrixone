@@ -155,3 +155,22 @@ func BenchmarkQueryMemory(b *testing.B) {
 		}
 	}
 }
+
+// BenchmarkLoadIndex measures resolving liveness and global statistics over loaded
+// segments, with 1% of the pks deleted.
+func BenchmarkLoadIndex(b *testing.B) {
+	for _, sh := range []benchShape{{2000, 128}, {200000, 1}} {
+		b.Run(fmt.Sprintf("docs=%d/segs=%d", sh.docsPerSeg, sh.segments), func(b *testing.B) {
+			segs := benchIndex(b, sh).segments
+			deletes := map[any]int64{}
+			for pk := int64(0); pk < int64(sh.docsPerSeg*sh.segments); pk += 100 {
+				deletes[pk] = int64(sh.segments + 1)
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				NewIndex(segs, deletes)
+			}
+		})
+	}
+}
