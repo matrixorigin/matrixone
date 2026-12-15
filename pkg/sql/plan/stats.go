@@ -1667,10 +1667,11 @@ func decimalFloatMonotone(e rangeEndpoint) bool {
 
 // decimal128SideProven reports, for a decimal128 literal whose float64 differs from stat,
 // whether every decimal whose float64 is stat lies on the side of the literal that their
-// float64s show. The float64 of a coefficient with high word h is at least that of h with a
-// zero low word and at most that of h with an all-ones low word, so a coefficient at least
-// the literal's magnitude converts to at least the first bound, and one at most it to at
-// most the second.
+// float64s show. Within one high word the float64 does not decrease as the low word grows,
+// so a coefficient with the literal's high word converts on the literal's side of the
+// literal's own float64. A coefficient with a higher high word converts to at least that
+// of the next high word with a zero low word, and one with a lower high word to at most
+// that of the previous high word with an all-ones low word.
 func decimal128SideProven(e rangeEndpoint, stat float64) bool {
 	v, ok := e.lit.GetValue().(*plan.Literal_Decimal128Val)
 	if !ok {
@@ -1688,11 +1689,14 @@ func decimal128SideProven(e rangeEndpoint, stat float64) bool {
 		return true
 	}
 	if val > stat {
-		low := types.Decimal128ToFloat64(types.Decimal128{B64_127: x.B64_127}, e.scale)
-		return low > stat
+		next := types.Decimal128ToFloat64(types.Decimal128{B64_127: x.B64_127 + 1}, e.scale)
+		return next > stat
 	}
-	high := types.Decimal128ToFloat64(types.Decimal128{B0_63: math.MaxUint64, B64_127: x.B64_127}, e.scale)
-	return high < stat
+	if x.B64_127 == 0 {
+		return true
+	}
+	prev := types.Decimal128ToFloat64(types.Decimal128{B0_63: math.MaxUint64, B64_127: x.B64_127 - 1}, e.scale)
+	return prev < stat
 }
 
 // decimalOnlyValueAt reports whether the endpoint's literal is the only decimal of its scale

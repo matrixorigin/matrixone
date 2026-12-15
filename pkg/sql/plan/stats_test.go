@@ -4819,3 +4819,21 @@ func rangeEndpointInclusive(e rangeEndpoint) rangeEndpoint {
 	e.inclusive = true
 	return e
 }
+
+// The bound past the literal's own high word decides: d > L = H*2^64 (H = 2^53 + 2) over a
+// minimum recorded as (H+2)*2^64 is full, since every lower high word converts below the
+// minimum; its negative mirror, d < -L over a maximum recorded as -(H+2)*2^64, too.
+func TestEstimateRangeSelectivityDecimal128AdjacentHighWord(t *testing.T) {
+	const h = 1<<53 + 2
+	lit := func(x types.Decimal128, inclusive bool) rangeEndpoint {
+		return rangeEndpoint{set: true, inclusive: inclusive, val: types.Decimal128ToFloat64(x, 0), scale: 0,
+			lit: &planpb.Literal{Value: &planpb.Literal_Decimal128Val{Decimal128Val: &planpb.Decimal128{A: int64(x.B0_63), B: int64(x.B64_127)}}}}
+	}
+	l := types.Decimal128{B64_127: h}
+	minStat := types.Decimal128ToFloat64(types.Decimal128{B64_127: h + 2}, 0)
+	maxStat := math.Ldexp(1, 120)
+	require.Equal(t, 1.0, estimateRangeSelectivity(types.T_decimal128, minStat, maxStat, lit(l, false), rangeEndpoint{}))
+	require.Equal(t, 1.0, estimateRangeSelectivity(types.T_decimal128, -maxStat, -minStat, rangeEndpoint{}, lit(l.Minus(), false)))
+	// control: a minimum recorded with the literal's own float64 stays undecided
+	require.Equal(t, 0.1, estimateRangeSelectivity(types.T_decimal128, types.Decimal128ToFloat64(l, 0), maxStat, lit(l, false), rangeEndpoint{}))
+}
