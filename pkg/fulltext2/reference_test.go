@@ -18,6 +18,7 @@ import (
 	"bufio"
 	"bytes"
 	"compress/gzip"
+	"crypto/sha256"
 	"encoding/binary"
 	"flag"
 	"fmt"
@@ -71,6 +72,7 @@ type refQuery struct {
 type refLayout struct {
 	name    string
 	parser  string
+	hashed  bool // record a digest per query instead of its rows
 	build   func(t *testing.T) *Index
 	queries []refQuery
 }
@@ -210,7 +212,33 @@ func refJSONIndex(t *testing.T) *Index {
 	return NewIndex([]*Segment{a, b}, map[any]int64{int64(150): 3})
 }
 
+// refLargeIndex has a loaded segment of 6000 docs and a build-side one of 2000, so
+// common terms span many 128-doc blocks and WAND skips whole blocks.
+func refLargeIndex(t *testing.T) *Index {
+	a := refLoad(t, refSegment(t, "L0", types.T_int64, 21, refRange(0, 6000)))
+	b := refSegment(t, "L1", types.T_int64, 22, refRange(5000, 7000))
+	a.Recency, b.Recency = 1, 2
+	deletes := map[any]int64{}
+	for pk := int64(100); pk < 200; pk++ {
+		deletes[pk] = 3
+	}
+	return NewIndex([]*Segment{a, b}, deletes)
+}
+
 // --- queries -------------------------------------------------------------------
+
+func refLargeQueries() []refQuery {
+	return []refQuery{
+		{name: "nl w1 w2", kind: "nl", pattern: "w1 w2"},
+		{name: "bool w1 w2 w3", kind: "bool", pattern: "w1 w2 w3"},
+		{name: "bool w5 w9 w20 w40", kind: "bool", pattern: "w5 w9 w20 w40"},
+		{name: "bool w0 w45 rep", kind: "bool", pattern: "w0 w45 rep"},
+		{name: "bool +w1 +w2", kind: "bool", pattern: "+w1 +w2"},
+		{name: "bool +w0 +w7 +w30", kind: "bool", pattern: "+w0 +w7 +w30"},
+		{name: "bool +w1 w2", kind: "bool", pattern: "+w1 w2"},
+		{name: "bow cutoff", kind: "bow", pattern: "w0 w1 w2 w30", cutoff: 0.2},
+	}
+}
 
 func refTextQueries(pkFilter bool) []refQuery {
 	nl := []string{"w1", "w1 w2", "w3 w4 w5", "rep", "rep rep", "nomatch", "w1 nomatch"}
@@ -268,6 +296,7 @@ func refLayouts() []refLayout {
 			return refMultiIndex(t, types.T_int64, WithPositionFree())
 		}},
 		{name: "json", parser: ParserJSON, queries: refJSONQueries(), build: refJSONIndex},
+		{name: "large", parser: ParserDefault, hashed: true, queries: refLargeQueries(), build: refLargeIndex},
 	}
 }
 
@@ -473,9 +502,32 @@ func readRef(t *testing.T, layout string) map[string][]refRow {
 	return rec
 }
 
+// refDigest stands for a query's rows in a hashed layout.
+func refDigest(rows []refRow) []refRow {
+	h := sha256.New()
+	for _, r := range rows {
+		fmt.Fprintf(h, "%s\n", r)
+	}
+	return []refRow{{fmt.Sprintf("sha256:%x/rows:%d", h.Sum(nil)[:12], len(rows)), 0}}
+}
+
 // --- test ---------------------------------------------------------------------------
 
-func TestReference(t *testing.T) {
+func TestReference(t *testing.T) { runReference(t) }
+
+// TestReferenceDirectoryCursor runs the reference with every loaded term read
+// through the directory cursor instead of the pooled block table.
+func TestReferenceDirectoryCursor(t *testing.T) {
+	if *updateReference {
+		t.Skip("records are written by TestReference")
+	}
+	old := wandTableBlocks
+	wandTableBlocks = 0
+	defer func() { wandTableBlocks = old }()
+	runReference(t)
+}
+
+func runReference(t *testing.T) {
 	algos := []struct {
 		name string
 		algo ScoreAlgo
@@ -504,17 +556,25 @@ func TestReference(t *testing.T) {
 					}
 				}
 			}
+			recorded := got
+			if l.hashed {
+				recorded = map[string][]refRow{}
+				for name, rows := range got {
+					recorded[name] = refDigest(rows)
+				}
+			}
 			if *updateReference {
-				writeRef(t, l.name, got, order)
+				writeRef(t, l.name, recorded, order)
 				return
 			}
 			rec := readRef(t, l.name)
 			for _, name := range order {
-				require.Equal(t, rec[name], got[name], name)
+				require.Equal(t, rec[name], recorded[name], name)
 			}
+			// got now equals the record, so limited results are checked against it
 			for _, q := range l.queries {
 				for _, a := range algos {
-					all := rec[fmt.Sprintf("%s / %s / ranked", q.name, a.name)]
+					all := got[fmt.Sprintf("%s / %s / ranked", q.name, a.name)]
 					for _, threads := range []int{1, 4} {
 						idx.threadsSearch = threads
 						for _, k := range refLimits {

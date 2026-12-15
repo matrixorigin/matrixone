@@ -129,6 +129,12 @@ func (p *termPostings) fillBlock(b int, outDocs []int64, outTfs []uint8) int {
 	if b > 0 {
 		prev = p.blockLastDoc[b-1]
 	}
+	return fillBlockData(data, prev, blen, outDocs, outTfs)
+}
+
+// fillBlockData decodes one encoded block (blen docID gaps from prev, then the raw tf
+// bytes) and returns the number of postings decoded.
+func fillBlockData(data []byte, prev int64, blen int, outDocs []int64, outTfs []uint8) int {
 	off := 0
 	for i := 0; i < blen; i++ {
 		// Guard corrupt/torn block bytes that survive the CRC: a malformed docID varint

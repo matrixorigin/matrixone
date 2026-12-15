@@ -220,18 +220,18 @@ func (s *Segment) searchConjunctiveTerms(clauses []clause, algo ScoreAlgo, k int
 			clauseTermState[i] = si
 			continue
 		}
-		pl, ok := s.lookup(term)
-		if !ok || pl.df() == 0 {
+		src, buf, ok := s.lookupRanking(term)
+		if !ok {
 			return nil
 		}
-		it := newWandIter(pl)
-		it.idf2 = gs.idfFor(s, term, pl)
+		it := newWandIterBuf(src, buf)
+		it.idf2 = gs.idfForDF(s, term, src.df)
 		si := len(states)
 		states = append(states, conjunctiveTermState{it: it})
 		stateByTerm[term] = si
 		clauseTermState[i] = si
 		iters = append(iters, it)
-		if driver < 0 || pl.df() < states[driver].it.tp.df() {
+		if driver < 0 || src.df < states[driver].it.df {
 			driver = si
 		}
 	}
@@ -247,7 +247,7 @@ func (s *Segment) searchConjunctiveTerms(clauses []clause, algo ScoreAlgo, k int
 	for i := 1; i < len(probeOrder); i++ {
 		v := probeOrder[i]
 		j := i - 1
-		for j >= 0 && states[probeOrder[j]].it.tp.df() > states[v].it.tp.df() {
+		for j >= 0 && states[probeOrder[j]].it.df > states[v].it.df {
 			probeOrder[j+1] = probeOrder[j]
 			j--
 		}

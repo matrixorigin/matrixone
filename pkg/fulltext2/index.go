@@ -393,6 +393,14 @@ func (gs *globalStats) idfFor(seg *Segment, term string, pl *termPostings) float
 	return idfSquared(gs.n, gs.df(term))
 }
 
+// idfForDF is idfFor for a caller that holds only the term's segment df.
+func (gs *globalStats) idfForDF(seg *Segment, term string, df int) float64 {
+	if gs == nil {
+		return idfSquared(seg.N, df)
+	}
+	return idfSquared(gs.n, gs.df(term))
+}
+
 // liveSinglePhraseDF uses term document frequencies for one exact slot. Dirty
 // loaded segments can count live postings from the encoded directory without
 // allocating a directory or decoding positional payloads.
