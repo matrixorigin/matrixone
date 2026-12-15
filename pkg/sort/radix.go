@@ -315,6 +315,24 @@ func equalLengths(os []int64, vec *vector.Vector) bool {
 	return true
 }
 
+// RadixScratchFor returns the RadixKeys and RadixRows lengths that sorting the rows of vec,
+// the first sort key, of semantic type typ, would use: zero when there are too few rows,
+// its type has no keys, or a sample of its rows in order shows them already ordered, so a
+// caller reserves nothing for a sort the comparator does. The rows may still decline at
+// sort time; a scratch smaller than this then also falls back to the comparator.
+func RadixScratchFor(vec *vector.Vector, typ types.Type, sqlOrder bool) (keys, rowIdx int) {
+	n := vec.Length()
+	if vec.IsConst() || n < radixMinRows {
+		return 0, 0
+	}
+	view := vectorWithSemanticType(vec, typ)
+	kind, bits := keyKindOf(*view.GetType(), sqlOrder)
+	if kind == noKeys || inputOrdered(kind, nil, n, view, bits) {
+		return 0, 0
+	}
+	return RadixScratchRows(*view.GetType(), sqlOrder, n)
+}
+
 // RadixScratchRows returns the lengths of ByVectorsScratch.RadixKeys and RadixRows that
 // sorting rows non-null rows of typ needs: zero when they are not radix sorted.
 func RadixScratchRows(typ types.Type, sqlOrder bool, rows int) (keys, rowIdx int) {
@@ -357,7 +375,7 @@ func trySortByKeys(desc bool, os []int64, vec *vector.Vector, sqlOrder bool, scr
 		var medium [2 * radixMinRows]uint64
 		keys, tmp = medium[:n], medium[n:2*n]
 	} else {
-		if inputOrdered(kind, os, vec, bits) {
+		if inputOrdered(kind, os, len(os), vec, bits) {
 			return false
 		}
 		nk, nr := RadixScratchRows(*vec.GetType(), sqlOrder, n)
@@ -439,21 +457,25 @@ func keysOrder(keys []uint64) int {
 	return keysDescending
 }
 
-// inputOrdered reports whether radixSamplePairs neighbour pairs of os at pseudo-random
-// positions keep the ascending order of vec's keys (a string's first 8 key bytes) or
+// inputOrdered reports whether radixSamplePairs neighbour pairs of os (the rows 0..n-1
+// when os is nil) at pseudo-random positions keep the ascending order of vec's keys (a string's first 8 key bytes) or
 // reverse it, with at least one pair that is not equal. For raw strings it also reports
 // true when at least half the pairs share their first 8 bytes: comparing such bytes
 // costs less than keying them level by level.
-func inputOrdered(kind keyKind, os []int64, vec *vector.Vector, bits uint) bool {
+func inputOrdered(kind keyKind, os []int64, n int, vec *vector.Vector, bits uint) bool {
 	var rows [2 * radixSamplePairs]int64
 	var keys, low [2 * radixSamplePairs]uint64
-	x := uint64(len(os))*0x9e3779b97f4a7c15 | 1
+	x := uint64(n)*0x9e3779b97f4a7c15 | 1
 	for k := 0; k < radixSamplePairs; k++ {
 		x ^= x << 13
 		x ^= x >> 7
 		x ^= x << 17
-		i := int(x % uint64(len(os)-1))
-		rows[2*k], rows[2*k+1] = os[i], os[i+1]
+		i := int(x % uint64(n-1))
+		if os == nil {
+			rows[2*k], rows[2*k+1] = int64(i), int64(i+1)
+		} else {
+			rows[2*k], rows[2*k+1] = os[i], os[i+1]
+		}
 	}
 	switch kind {
 	case fixedKeys:

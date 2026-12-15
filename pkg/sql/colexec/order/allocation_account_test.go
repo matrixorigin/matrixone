@@ -1080,3 +1080,55 @@ func TestAccountedOrderRadixScratchLifecycle(t *testing.T) {
 		require.Zero(t, proc.Mp().CurrNB())
 	}
 }
+
+// runAccountedInt64Order sorts rows int64 values gen(i) DESC through an Order with an account
+// of the given limit, checks the order, and returns the account's peak for the Order owner and
+// whether a radix scratch was reserved.
+func runAccountedInt64Order(t *testing.T, rows int, limit uint64, gen func(i int) int64) (uint64, bool) {
+	t.Helper()
+	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
+	op := newAccountedOrder(&plan.OrderBySpec{Expr: newOrderColumnExpression(0, types.T_int64), Flag: plan.OrderBySpec_DESC})
+	state := installOrderTestAllocation(t, op, limit, nil)
+	bat := batch.NewWithSize(1)
+	bat.Vecs[0] = vector.NewVec(types.T_int64.ToType(), proc.Mp())
+	for i := 0; i < rows; i++ {
+		require.NoError(t, vector.AppendFixed(bat.Vecs[0], gen(i), false, proc.Mp()))
+	}
+	bat.SetRowCount(rows)
+	op.AppendChild(colexec.NewMockOperator().WithBatchs([]*batch.Batch{bat}))
+	require.NoError(t, op.Prepare(proc))
+	result, err := vm.Exec(op, proc)
+	require.NoError(t, err)
+	require.Equal(t, rows, result.Batch.RowCount())
+	got := vector.MustFixedColWithTypeCheck[int64](result.Batch.Vecs[0])
+	for i := 1; i < rows; i++ {
+		require.GreaterOrEqual(t, got[i-1], got[i], "row %d", i)
+	}
+	reserved := cap(op.ctr.sortScratch.RadixKeys) > 0
+	owner, ok := state.account.OwnerUsage(mpool.AllocationOwnerOrder)
+	require.True(t, ok)
+	op.Children[0].Free(proc, false, nil)
+	op.Free(proc, false, nil)
+	finalizeOrderTestAllocation(t, op, state)
+	proc.Free()
+	require.Zero(t, proc.Mp().CurrNB())
+	return owner.Peak, reserved
+}
+
+// TestAccountedOrderRadixScratchIsOptional: ordered input reserves no radix scratch, and an
+// account with room for the sort but not for the scratch still sorts, with the comparator.
+func TestAccountedOrderRadixScratchIsOptional(t *testing.T) {
+	const rows = 20000
+	descending := func(i int) int64 { return int64(rows - i) }
+	shuffled := func(i int) int64 { return int64((i * 7919) % rows) }
+
+	peakOrdered, reserved := runAccountedInt64Order(t, rows, 64<<20, descending)
+	require.False(t, reserved, "ordered input reserved a radix scratch")
+	peakRadix, reserved := runAccountedInt64Order(t, rows, 64<<20, shuffled)
+	require.True(t, reserved)
+	require.Greater(t, peakRadix, peakOrdered)
+
+	// room for everything the comparator sort needs, not for the radix scratch
+	_, reserved = runAccountedInt64Order(t, rows, peakOrdered+(peakRadix-peakOrdered)/4, shuffled)
+	require.False(t, reserved, "the scratch did not fit, so the sort must not keep one")
+}

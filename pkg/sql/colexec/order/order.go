@@ -96,14 +96,31 @@ func (ctr *container) orderScratchBytes() uint64 {
 	return bytes
 }
 
-// radixScratchRows is the radix scratch, in RadixKeys and RadixRows elements, that
-// sorting rows rows by the first sort key needs.
-func (ctr *container) radixScratchRows(rows uint64) (keys, rowIdx uint64) {
-	if ctr == nil || len(ctr.sortTypes) == 0 || rows > math.MaxInt32 {
-		return 0, 0
+// growRadixScratch reserves the radix scratch the first sort key would use. The scratch is
+// optional: when the account cannot grow for it (capacity or allocator limit), the sort
+// runs the comparator instead, so a sort that fits without it never fails for it.
+func (ctr *container) growRadixScratch(proc *process.Process) error {
+	if ctr.allocationAccount == nil || len(ctr.sortVectors) == 0 || len(ctr.sortTypes) == 0 {
+		return nil
 	}
-	k, r := sort.RadixScratchRows(ctr.sortTypes[0], true, int(rows))
-	return uint64(k), uint64(r)
+	keys, rows := sort.RadixScratchFor(ctr.sortVectors[0], ctr.sortTypes[0], true)
+	if keys == 0 {
+		return nil
+	}
+	var err error
+	ctr.sortScratch.RadixKeys, ctr.sortRadixKeysMP, err = growOrderSliceWithCapacityClass(
+		ctr.sortScratch.RadixKeys, ctr.sortRadixKeysMP, keys, proc, ctr.allocationAccount,
+		ordersites.OrderSortRadixKeys, ctr.recoveryCapacityClass)
+	if err == nil {
+		ctr.sortScratch.RadixRows, ctr.sortRadixRowsMP, err = growOrderSliceWithCapacityClass(
+			ctr.sortScratch.RadixRows, ctr.sortRadixRowsMP, rows, proc, ctr.allocationAccount,
+			ordersites.OrderSortRadixRows, ctr.recoveryCapacityClass)
+	}
+	switch mpool.AllocationFailureReasonOf(err) {
+	case mpool.AllocationFailureCapacity, mpool.AllocationFailureAllocatorLimit:
+		return nil
+	}
+	return err
 }
 
 func (ctr *container) retainedOrderBytes() uint64 {
@@ -138,9 +155,6 @@ func (ctr *container) recoveryCapacityTarget(incoming *batch.Batch) uint64 {
 		requiredScratch = addOrderBytes(
 			requiredScratch, multiplyOrderBytes(rows, 9))
 	}
-	radixKeys, radixRows := ctr.radixScratchRows(rows)
-	requiredScratch = addOrderBytes(requiredScratch,
-		addOrderBytes(multiplyOrderBytes(radixKeys, 8), multiplyOrderBytes(radixRows, 4)))
 	// Scratch survives between emitted runs. It is already borrowed from this
 	// controller, so a small next run must reserve its data in addition to that
 	// live scratch rather than mistaking the old floor for unused headroom.
@@ -426,32 +440,8 @@ func (ctr *container) sortAndSend(proc *process.Process, result *vm.CallResult) 
 			}
 		}
 
-		if ctr.allocationAccount != nil {
-			radixKeys, radixRows := ctr.radixScratchRows(uint64(rowCount))
-			ctr.sortScratch.RadixKeys, ctr.sortRadixKeysMP, err = growOrderSliceWithCapacityClass(
-				ctr.sortScratch.RadixKeys,
-				ctr.sortRadixKeysMP,
-				int(radixKeys),
-				proc,
-				ctr.allocationAccount,
-				ordersites.OrderSortRadixKeys,
-				ctr.recoveryCapacityClass,
-			)
-			if err != nil {
-				return err
-			}
-			ctr.sortScratch.RadixRows, ctr.sortRadixRowsMP, err = growOrderSliceWithCapacityClass(
-				ctr.sortScratch.RadixRows,
-				ctr.sortRadixRowsMP,
-				int(radixRows),
-				proc,
-				ctr.allocationAccount,
-				ordersites.OrderSortRadixRows,
-				ctr.recoveryCapacityClass,
-			)
-			if err != nil {
-				return err
-			}
+		if err = ctr.growRadixScratch(proc); err != nil {
+			return err
 		}
 
 		for i := range ctr.resultOrderList {
