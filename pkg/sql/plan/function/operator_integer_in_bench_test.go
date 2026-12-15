@@ -34,7 +34,7 @@ func BenchmarkIntegerMembership(b *testing.B) {
 		case "dense":
 			sizes = []int{0, 1, 4, 16, 256, 4096}
 		case "unsorted", "sparse":
-			sizes = []int{4, 8, 16, 17, 256}
+			sizes = []int{4, 8, 9, 16, 256}
 		}
 		for _, n := range sizes {
 			for _, rows := range []int{1, 8192} {

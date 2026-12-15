@@ -288,8 +288,10 @@ type opOperatorIntegerIn[T constraints.Integer] struct {
 }
 
 // maxLinearIntegerIn is the longest list probed by comparison. Longer lists
-// use the bitmap when it fits, otherwise the map.
-const maxLinearIntegerIn = 16
+// use the bitmap when it fits, otherwise the map. On arm64 (Neoverse X925)
+// eight comparisons beat a map lookup clearly; at 16 a probe that misses is
+// already slower than the map.
+const maxLinearIntegerIn = 8
 
 func newOpOperatorIntegerIn[T constraints.Integer]() *opOperatorIntegerIn[T] {
 	return new(opOperatorIntegerIn[T])

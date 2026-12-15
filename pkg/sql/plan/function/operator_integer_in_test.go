@@ -193,7 +193,8 @@ func TestIntegerMembershipRepresentation(t *testing.T) {
 		{"short_sorted", 4, 1, true, false, "linear"},
 		{"linear_limit_unsorted", maxLinearIntegerIn, 1, false, false, "linear"},
 		{"linear_limit_sparse", maxLinearIntegerIn, 1 << 20, true, false, "linear"},
-		{"dense_sorted", maxLinearIntegerIn, 1, true, false, "bitmap"},
+		{"dense_sorted", 16, 1, true, false, "bitmap"},
+		{"over_limit_dense_short", maxLinearIntegerIn + 1, 1, true, false, "map"},
 		{"over_limit_unsorted", maxLinearIntegerIn + 1, 1, false, false, "map"},
 		{"over_limit_sparse", maxLinearIntegerIn + 1, 1 << 20, true, false, "map"},
 	} {
