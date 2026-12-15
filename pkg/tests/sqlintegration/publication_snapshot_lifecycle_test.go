@@ -65,7 +65,7 @@ const (
 var i30949PublisherSnapshots = []string{
 	"sn_green", "sn_ra1", "sn_ra2", "sn_wb1", "sn_ir1", "sn_rw1", "sn_it1",
 	"sn_al1", "sn_al2", "sn_al3", "sn_fi", "sn_fh1", "sn_fh2",
-	"sn_cc", "sn_cd", "sn_end",
+	"sn_cc", "sn_cd", "sn_end", "sn_peer",
 }
 
 func TestIssue30949PublicationSnapshotLifecycleAdmission(t *testing.T) {
@@ -175,6 +175,8 @@ func (f *i30949Fixture) quotaRows(accountID int) [][2]int64 {
 	return out
 }
 
+const asyncSessionTimeout = 10 * time.Second
+
 type asyncStatement struct {
 	done chan struct{}
 	err  error // published by closing done
@@ -185,15 +187,24 @@ type asyncStatement struct {
 // identical text, so it cannot identify the request to cancel.
 func startAsync(t *testing.T, f *i30949Fixture, db *sql.DB, statement string) *asyncStatement {
 	t.Helper()
-	conn, err := db.Conn(f.ctx)
+	setupCtx, stopSetup := context.WithTimeout(f.ctx, asyncSessionTimeout)
+	defer stopSetup()
+	conn, err := db.Conn(setupCtx)
 	require.NoError(t, err)
+	var joinTimedOut bool
 	t.Cleanup(func() {
+		if joinTimedOut {
+			// Close waits for ExecContext. Do not block the next cleanup,
+			// which releases the admission hook that the request may need.
+			go func() { _ = conn.Close() }()
+			return
+		}
 		if err := conn.Close(); err != nil && !errors.Is(err, sql.ErrConnDone) {
 			t.Errorf("close async connection: %v", err)
 		}
 	})
 	var id uint64
-	require.NoError(t, conn.QueryRowContext(f.ctx, "select connection_id()").Scan(&id))
+	require.NoError(t, conn.QueryRowContext(setupCtx, "select connection_id()").Scan(&id))
 
 	ctx, cancel := context.WithCancel(f.ctx)
 	stmt := &asyncStatement{done: make(chan struct{})}
@@ -221,6 +232,7 @@ func startAsync(t *testing.T, f *i30949Fixture, db *sql.DB, statement string) *a
 		select {
 		case <-stmt.done:
 		case <-time.After(45 * time.Second):
+			joinTimedOut = true
 			t.Errorf("async statement did not finish after cancellation: %s", statement)
 		}
 	})
@@ -630,7 +642,9 @@ func runIssue30949PublicationSnapshotLifecycle(t *testing.T, c embed.Cluster) {
 		connectionID := func() uint64 {
 			t.Helper()
 			var id uint64
-			require.NoError(t, db.QueryRowContext(f.ctx, "select connection_id()").Scan(&id))
+			ctx, cancel := context.WithTimeout(f.ctx, asyncSessionTimeout)
+			defer cancel()
+			require.NoError(t, db.QueryRowContext(ctx, "select connection_id()").Scan(&id))
 			return id
 		}
 		before := connectionID()
@@ -1030,6 +1044,33 @@ func runIssue30949PublicationSnapshotLifecycle(t *testing.T, c embed.Cluster) {
 		require.Equal(t, usage0+1, f.pubSnapshotUsage())
 		f.exec(f.sub, "drop snapshot sn_fi from "+i30949PubAccount+" publication "+i30949PubName)
 		require.Equal(t, usage0, f.pubSnapshotUsage())
+	})
+
+	t.Run("abandoning one create leaves an identical request running", func(t *testing.T) {
+		const statement = "create snapshot sn_peer for table " + i30949SubDB + " t"
+		usage := f.pubSnapshotUsage()
+		first := newAdmissionPacer(t, f.i30949IdentityLabel(), false)
+		survivor := startAsync(t, f, f.sub, statement)
+		first.waitFired(t, "first create")
+
+		// Install the second hook only after the first request has parked.
+		// The inner cleanup cancels its request and restores the outer hook.
+		var abandoned *asyncStatement
+		if !t.Run("abandon second create", func(t *testing.T) {
+			second := newAdmissionPacer(t, f.i30949IdentityLabel(), false)
+			abandoned = startAsync(t, f, f.sub, statement)
+			second.waitFired(t, "second create")
+		}) || abandoned == nil {
+			// The child failed setup or was excluded by a test filter.
+			return
+		}
+		require.Error(t, requireCompletes(t, abandoned, "abandoned create"))
+		first.resume(t)
+		require.NoError(t, requireCompletes(t, survivor, "surviving create"))
+		require.Equal(t, [][3]string{{"sn_peer", i30949PubDB, "t"}}, f.ownedRows("sn_peer"))
+		require.Equal(t, usage+1, f.pubSnapshotUsage())
+		f.exec(f.sub, "drop snapshot sn_peer from "+i30949PubAccount+" publication "+i30949PubName)
+		require.Equal(t, usage, f.pubSnapshotUsage())
 	})
 
 	t.Run("concurrent same-name creates commit exactly one record", func(t *testing.T) {
