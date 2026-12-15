@@ -149,6 +149,11 @@ func InProcessRoutineFingerprint(language, body, argTypes, returnType string) (s
 		return StarlarkRoutineFingerprint(body, argTypes, returnType)
 	case udf.LanguageJq:
 		return JqRoutineFingerprint(body, argTypes, returnType)
+	case udf.LanguageAggregate:
+		if !json.Valid([]byte(body)) {
+			return "", udferr.Newf("aggregate definition is not valid JSON")
+		}
+		return scriptRoutineFingerprint("matrixone-aggregate-definition", udf.AggregateDefinitionSchemaVersion, body, argTypes, returnType)
 	}
 	return "", udferr.Newf("UNSUPPORTED_ROUTINE_VERSION: language %q has no in-process revision contract", language)
 }

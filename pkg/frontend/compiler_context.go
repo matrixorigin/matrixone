@@ -1403,7 +1403,7 @@ func udfCatalogLookup(
 		}
 	}
 	return ctx, fmt.Sprintf(
-		`select function_id, args, body, language, rettype, db, modified_time, sql_mode from %s where name = "%s" and db = "%s";`,
+		`select function_id, args, body, language, rettype, db, modified_time, sql_mode from %s where name = "%s" and db = "%s" and language != 'aggregate';`,
 		catalogTable,
 		name,
 		database,

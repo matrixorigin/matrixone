@@ -814,17 +814,21 @@ SORTOP, PARALLEL, ordered-set aggregates and `agg(x ORDER BY y)`.
 
   ```json
   {"definition_schema_version": 1,
-   "stype": ["DOUBLE", "BIGINT"], "initcond": [null, "0"],
-   "sfunc":       {"db": "d", "name": "avg_step",    "arg_types": ["DOUBLE","BIGINT","DOUBLE"]},
-   "combinefunc": {"db": "d", "name": "avg_combine", "arg_types": ["DOUBLE","BIGINT","DOUBLE","BIGINT"]},
-   "finalfunc":   {"builtin": "/", "arg_types": ["DOUBLE","BIGINT"]}}
+   "stype": [{"oid": 31}, {"oid": 23}], "initcond": [null, "0"],
+   "sfunc":       {"db": "d", "name": "avg_step",    "arg_types": ["double", "bigint", "double"]},
+   "combinefunc": {"db": "d", "name": "avg_combine", "arg_types": ["double", "bigint", "double", "bigint"]},
+   "finalfunc":   {"builtin": "/"},
+   "result": {"oid": 31}}
   ```
 
-  An aggregate without COMBINEFUNC has no `combinefunc` key.
-  A UDF reference stores `db`, `name` and the resolved signature. A builtin
-  reference stores the builtin's name and the argument types it was resolved
-  with. Builtin ids are not stored: the name and types re-resolve to the same
-  overload, and that keeps the body readable in `SHOW CREATE AGGREGATE`.
+  An aggregate without COMBINEFUNC has no `combinefunc` key. Types are stored as
+  in a multi-value function's body (oid, width, scale), and INITCOND values as
+  the text of their SQL literals, cast to the state types at CREATE and at bind.
+  A UDF reference stores `db`, `name` and the argument types its catalog row
+  lists (its signature). A builtin reference stores only the builtin's name: its
+  argument types are always the state and input types, so the name re-resolves
+  to the same overload. `result` is the result type CREATE resolved; a bind that
+  resolves another type fails.
 - **Revisions.** These use `mo_function_revisions` as for functions. `CREATE OR
   REPLACE AGGREGATE` publishes a new revision.
 - **UDF references are by (db, name, exact signature), not `function_id`.** Clone and

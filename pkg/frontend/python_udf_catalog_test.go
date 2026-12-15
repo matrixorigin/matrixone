@@ -249,7 +249,7 @@ func TestInitPythonFunctionChecksExactOverloadBeforePublishing(t *testing.T) {
 	require.NoError(t, err)
 	databaseSQL = strings.TrimSuffix(databaseSQL, ";") + " for update;"
 	background.sql2result[databaseSQL] = singleInt64Result("dat_id", 8)
-	background.sql2result[udfNameKindSQL("py_echo", "app")] = emptyCatalogProbeResult(1)
+	background.sql2result[udfNameKindSQL("py_echo", "app")] = emptyCatalogProbeResult(2)
 	decoded, err := function.DecodePythonRoutineBody(pythonCatalogTestBody(t, types.T_int64))
 	require.NoError(t, err)
 	canonicalInput, _, _, err := function.PythonSignatureMetadata(decoded.ArgTypes, decoded.ReturnDescriptors())
@@ -1743,6 +1743,7 @@ func TestPythonDropSignatureUsesExactDescriptor(t *testing.T) {
 		{`[{"name":"value","type":"decimal"}]`, int64(101), makeBody(decimal2)},
 		{`[{"name":"value","type":"decimal"}]`, int64(102), makeBody(decimal6)},
 	})
+	bh.sql2result[udaDependentsSQL] = newMrsForCheckUdfArgs(nil)
 	require.NoError(t, doDropFunction(ctx, ses, drop, nil))
 	require.Contains(t, bh.executedSQLs, fmt.Sprintf(deleteUserDefinedFunctionFormat, 101))
 	require.Contains(t, bh.executedSQLs, fmt.Sprintf(deleteUserDefinedFunctionRevisionsFormat, 101))

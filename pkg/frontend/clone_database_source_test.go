@@ -325,7 +325,7 @@ func TestUdfCatalogLookupUsesSnapshot(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, uint32(7), accountID)
 	require.Equal(t,
-		`select function_id, args, body, language, rettype, db, modified_time, sql_mode from mo_catalog.mo_user_defined_function {MO_TS = 42} where name = "f_snapshot" and db = "source_db";`,
+		`select function_id, args, body, language, rettype, db, modified_time, sql_mode from mo_catalog.mo_user_defined_function {MO_TS = 42} where name = "f_snapshot" and db = "source_db" and language != 'aggregate';`,
 		sql,
 	)
 
@@ -333,7 +333,7 @@ func TestUdfCatalogLookupUsesSnapshot(t *testing.T) {
 	_, err = defines.GetAccountId(queryCtx)
 	require.Error(t, err)
 	require.Equal(t,
-		`select function_id, args, body, language, rettype, db, modified_time, sql_mode from mo_catalog.mo_user_defined_function where name = "f_live" and db = "live_db";`,
+		`select function_id, args, body, language, rettype, db, modified_time, sql_mode from mo_catalog.mo_user_defined_function where name = "f_live" and db = "live_db" and language != 'aggregate';`,
 		sql,
 	)
 }
