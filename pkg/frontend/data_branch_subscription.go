@@ -90,6 +90,9 @@ func classifySubscriptionOperand(
 	if meta == nil {
 		return &subscriptionOperand{local: true}, false, nil
 	}
+	if meta.QueryDefinition != "" {
+		return nil, false, moerr.NewNotSupported(ctx, "data branch access to a query publication")
+	}
 	if tblName != "" && !pubsub.InSubMetaTables(meta, tblName) {
 		return nil, true, nil
 	}

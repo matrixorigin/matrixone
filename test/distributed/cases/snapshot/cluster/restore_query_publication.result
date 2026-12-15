@@ -1,0 +1,78 @@
+drop snapshot if exists qpr_cluster_snapshot;
+drop publication if exists qpr_cluster_healthy;
+drop publication if exists qpr_cluster_stale;
+drop publication if exists qpr_cluster_revoked;
+drop database if exists qpr_cluster_source;
+drop account if exists qpr_cluster_reader;
+create account qpr_cluster_reader admin_name 'admin' identified by '111';
+create database qpr_cluster_source;
+create table qpr_cluster_source.healthy_source (id int primary key);
+create table qpr_cluster_source.stale_source (id int primary key);
+insert into qpr_cluster_source.healthy_source values (17);
+insert into qpr_cluster_source.stale_source values (23);
+create publication qpr_cluster_healthy database qpr_cluster_source
+query (select id as exported_id from healthy_source) account qpr_cluster_reader;
+create publication qpr_cluster_stale database qpr_cluster_source
+query (select id as exported_id from stale_source) account qpr_cluster_reader;
+create publication qpr_cluster_revoked database qpr_cluster_source
+query (select id as exported_id from stale_source) account qpr_cluster_reader;
+create database qpr_healthy_alias from sys publication qpr_cluster_healthy;
+create database qpr_stale_alias from sys publication qpr_cluster_stale;
+create database qpr_revoked_alias from sys publication qpr_cluster_revoked;
+select exported_id from qpr_stale_alias.qpr_cluster_stale;
+➤ exported_id[4,32,0]  𝄀
+23
+drop table qpr_cluster_source.stale_source;
+alter publication qpr_cluster_revoked account drop qpr_cluster_reader;
+select pub_name, sub_name, status from mo_catalog.mo_subs
+where pub_account_name = 'sys' and sub_account_name = 'qpr_cluster_reader'
+and pub_name = 'qpr_cluster_revoked';
+➤ pub_name[12,64,0]  ¦  sub_name[12,5000,0]  ¦  status[-6,8,0]  𝄀
+qpr_cluster_revoked  ¦  qpr_revoked_alias  ¦  1
+create snapshot qpr_cluster_snapshot for cluster;
+update qpr_cluster_source.healthy_source set id = 99;
+drop database qpr_healthy_alias;
+drop database qpr_stale_alias;
+drop database qpr_revoked_alias;
+restore cluster {snapshot='qpr_cluster_snapshot'};
+select pub_name, scope_kind, json_extract(query_definition, '$.Unavailable') is not null as unavailable
+from mo_catalog.mo_pubs
+where account_id = 0 and pub_name in ('qpr_cluster_healthy', 'qpr_cluster_stale', 'qpr_cluster_revoked')
+order by pub_name;
+➤ pub_name[12,64,0]  ¦  scope_kind[-6,8,0]  ¦  unavailable[-6,8,0]  𝄀
+qpr_cluster_healthy  ¦  1  ¦  0  𝄀
+qpr_cluster_revoked  ¦  1  ¦  1  𝄀
+qpr_cluster_stale  ¦  1  ¦  1
+select pub_name, sub_name, status from mo_catalog.mo_subs
+where pub_account_name = 'sys' and sub_account_name = 'qpr_cluster_reader'
+and pub_name in ('qpr_cluster_healthy', 'qpr_cluster_stale', 'qpr_cluster_revoked')
+order by pub_name;
+➤ pub_name[12,64,0]  ¦  sub_name[12,5000,0]  ¦  status[-6,8,0]  𝄀
+qpr_cluster_healthy  ¦  qpr_healthy_alias  ¦  0  𝄀
+qpr_cluster_stale  ¦  qpr_stale_alias  ¦  0
+show databases like 'qpr_healthy_alias';
+➤ Database[12,5000,0]  𝄀
+qpr_healthy_alias
+show databases like 'qpr_stale_alias';
+➤ Database[12,5000,0]  𝄀
+qpr_stale_alias
+show databases like 'qpr_revoked_alias';
+➤ Database[12,5000,0]
+create database qpr_revoked_alias from sys publication qpr_cluster_revoked;
+internal error: the account qpr_cluster_reader is not allowed to subscribe the publication qpr_cluster_revoked
+select exported_id from qpr_healthy_alias.qpr_cluster_healthy;
+➤ exported_id[4,32,0]  𝄀
+17
+select exported_id from qpr_stale_alias.qpr_cluster_stale;
+invalid input: publication qpr_cluster_stale is unavailable
+drop database qpr_stale_alias;
+create database qpr_new_stale_alias from sys publication qpr_cluster_stale;
+invalid input: publication qpr_cluster_stale is unavailable
+show databases like 'qpr_new_stale_alias';
+➤ Database[12,5000,0]
+drop snapshot qpr_cluster_snapshot;
+drop publication qpr_cluster_healthy;
+drop publication qpr_cluster_stale;
+drop publication qpr_cluster_revoked;
+drop database qpr_cluster_source;
+drop account qpr_cluster_reader;

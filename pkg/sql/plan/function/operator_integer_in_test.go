@@ -129,6 +129,9 @@ func TestIntegerMembershipFallbacks(t *testing.T) {
 		{"duplicate", []int64{2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2}, true, false},
 		{"full_signed_span", []int64{math.MinInt64, 0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, math.MaxInt64}, true, false},
 		{"sparse", []int64{0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 1000000}, true, false},
+		{"unsorted_over_linear", []int64{8, 2, 4, 0, 10, 12, 16, 14, 18, 20, 22, 24, 26, 28, 30, 32, 34}, false, false},
+		{"sparse_over_linear", []int64{0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30, 1000000}, true, false},
+		{"nullable_over_linear", []int64{2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30, 32, 34}, false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			checkIntegerMembership(t, types.T_int64, tc.members, []int64{2, 3, math.MinInt64, math.MaxInt64, 0}, tc.sorted, tc.nullable)
@@ -169,6 +172,65 @@ func TestIntegerMembershipBitmapAdmission(t *testing.T) {
 				vector.MustFixedColWithTypeCheck[int64](list)[tc.count-1] = tc.last + 1
 				require.True(t, op.bits.Contains(uint64(tc.last)-op.lower))
 				require.False(t, op.bits.Contains(uint64(tc.last+1)-op.lower))
+			}
+		})
+	}
+}
+
+// Each list shape gets exactly one representation: the bitmap where it fits,
+// comparisons for a short list, otherwise the map.
+func TestIntegerMembershipRepresentation(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		count    int
+		stride   int64
+		sorted   bool
+		constant bool
+		want     string
+	}{
+		{"empty", 0, 1, true, false, "linear"},
+		{"constant", 1, 1, true, true, "linear"},
+		{"short_sorted", 4, 1, true, false, "linear"},
+		{"linear_limit_unsorted", maxLinearIntegerIn, 1, false, false, "linear"},
+		{"linear_limit_sparse", maxLinearIntegerIn, 1 << 20, true, false, "linear"},
+		{"dense_sorted", 16, 1, true, false, "bitmap"},
+		{"over_limit_dense_short", maxLinearIntegerIn + 1, 1, true, false, "map"},
+		{"over_limit_unsorted", maxLinearIntegerIn + 1, 1, false, false, "map"},
+		{"over_limit_sparse", maxLinearIntegerIn + 1, 1 << 20, true, false, "map"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			proc := testutil.NewProcess(t)
+			list := vector.NewVec(types.T_int64.ToType(), proc.Mp())
+			defer list.Free(proc.Mp())
+			for i := 0; i < tc.count; i++ {
+				require.NoError(t, vector.AppendFixed(list, int64(i)*tc.stride, false, proc.Mp()))
+			}
+			list.SetSorted(tc.sorted)
+			if tc.constant {
+				list.ToConst()
+			}
+			input := vector.NewVec(types.T_int64.ToType(), proc.Mp())
+			defer input.Free(proc.Mp())
+			require.NoError(t, vector.AppendFixed(input, int64(0), false, proc.Mp()))
+			out := vector.NewFunctionResultWrapper(types.T_bool.ToType(), proc.Mp())
+			defer out.Free()
+			require.NoError(t, out.PreExtendAndReset(1))
+			op := newOpOperatorIntegerIn[int64]()
+			defer func() { require.NoError(t, op.free()) }()
+			require.NoError(t, op.operatorIn([]*vector.Vector{input, list}, out, proc, 1))
+			got := "map"
+			if op.bits != nil {
+				got = "bitmap"
+			} else if op.linear {
+				got = "linear"
+			}
+			require.Equal(t, tc.want, got)
+			require.Equal(t, tc.count > 0, vector.GetFixedAtWithTypeCheck[bool](out.GetResultVector(), 0))
+			if got == "linear" && tc.count > 0 && !tc.constant {
+				// The kept values are a copy, independent of later list reuse.
+				vector.MustFixedColWithTypeCheck[int64](list)[0] = -1
+				require.True(t, op.containsLinear(0))
+				require.False(t, op.containsLinear(-1))
 			}
 		})
 	}

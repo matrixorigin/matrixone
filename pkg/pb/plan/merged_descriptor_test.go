@@ -25,11 +25,21 @@ func TestPlanDescriptorMergedContracts(t *testing.T) {
 	// The compressed descriptor must agree with both generated Go contracts.
 	// Resolving a descriptor-only conflict by choosing either side loses one.
 	want := map[string]map[string]int32{
-		"Type":             {"numeric_attributes": 14},
-		"Function":         {"routine_call": 6},
-		"Node":             {"dedup_key_exprs": 95, "mark_existence_only": 96, "unused1": 97, "read_policy": 98},
-		"PreInsertUkCtx":   {"key_diagnostic_exprs": 19},
-		"Query":            {"correlation": 19, "integer_precision": 20, "execution_dependent_access": 22, "select_lock_references": 21, "local_runtime_filter_domains": 23, "enum_set_result_types": 24, "routine_dependencies": 25},
+		"Type":         {"numeric_attributes": 14},
+		"Function":     {"routine_call": 6},
+		"HashMapStats": {"ranges": 11, "stringRanges": 12},
+		"Node": {
+			"dedup_key_exprs": 95, "mark_existence_only": 96, "unused1": 97, "read_policy": 98,
+			"statement_shared_cte": 99, "invocation_shared_cte": 100, "query_publication_ref": 200,
+		},
+		"PreInsertUkCtx": {"key_diagnostic_exprs": 19},
+		"Query": {
+			"correlation": 19, "integer_precision": 20, "select_lock_references": 21,
+			"execution_dependent_access": 22, "local_runtime_filter_domains": 23,
+			"enum_set_result_types": 24, "routine_dependencies": 25, "graph_accesses": 27,
+			"has_query_publication_metadata": 28, "query_publication_result_columns": 29,
+			"query_publication_references": 30,
+		},
 		"Expr":             {"candidate_filter": 27},
 		"CreateDatabase":   {"defaults": 5},
 		"AlterDatabase":    {"defaults": 3},
@@ -40,6 +50,18 @@ func TestPlanDescriptorMergedContracts(t *testing.T) {
 	}
 	file := decodePlanDescriptor(t, proto.FileDescriptor("plan.proto"))
 	for _, message := range file.GetMessageType() {
+		if message.GetName() == "Node" {
+			require.Contains(t, message.GetReservedName(), "adaptive_top_fallback_on_empty")
+			require.Contains(t, message.GetReservedName(), "query_publication_output")
+			reserved := false
+			for _, span := range message.GetReservedRange() {
+				if span.GetStart() <= 92 && 92 < span.GetEnd() {
+					reserved = true
+					break
+				}
+			}
+			require.True(t, reserved, "Node must reserve former adaptive_top_fallback_on_empty tag 92")
+		}
 		if message.GetName() == "Expr" || message.GetName() == "FoldVal" {
 			for _, field := range message.GetField() {
 				require.NotEqual(t, "temporal_candidate_guard", field.GetName())
@@ -61,6 +83,26 @@ func TestPlanDescriptorMergedContracts(t *testing.T) {
 	require.Empty(t, want, "missing merged message descriptors")
 }
 
+func TestNodeMergedWireTags(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		wire []byte
+		want Node
+	}{
+		// Read policy 528 combines SkipFullFilePreloads and ColumnPrefetch.
+		{"read_policy_98", []byte{0x90, 0x06, 0x90, 0x04}, Node{ReadPolicy: 528}},
+		{"statement_shared_cte_99", []byte{0x98, 0x06, 0x01}, Node{StatementSharedCte: true}},
+		{"invocation_shared_cte_100", []byte{0xa0, 0x06, 0x01}, Node{InvocationSharedCte: true}},
+		{"query_publication_ref_200", []byte{0xc0, 0x0c, 0x01}, Node{QueryPublicationRef: 1}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var decoded Node
+			require.NoError(t, decoded.Unmarshal(tc.wire))
+			require.Equal(t, tc.want, decoded)
+		})
+	}
+}
+
 func TestMergedQueryMetadataRoundTrip(t *testing.T) {
 	original := validIntegerPrecisionQuery()
 	original.ExecutionDependentAccess = true
@@ -77,8 +119,15 @@ func TestMergedQueryMetadataRoundTrip(t *testing.T) {
 		FunctionRef: &FunctionRef{FunctionId: 3, Revision: 7},
 		Language:    "SQL", NamespaceFingerprint: "namespace",
 	}}
+	original.QueryPublicationReferences = []*QueryPublicationReference{{
+		SubscriptionName: "sub", PublicationName: "pub",
+	}}
+	original.GraphAccesses = []*GraphAccess{{
+		DatabaseName: "db", RelationName: "graph",
+		ViewPath: []*ViewStep{{DatabaseName: "db", ViewName: "v"}},
+	}}
 	original.Nodes = append(original.Nodes, &Node{
-		NodeType: Node_TABLE_SCAN, NodeId: int32(len(original.Nodes)), ReadPolicy: 1,
+		NodeType: Node_TABLE_SCAN, NodeId: int32(len(original.Nodes)), ReadPolicy: 528, QueryPublicationRef: 1,
 	})
 	encoded, err := original.Marshal()
 	require.NoError(t, err)
@@ -91,6 +140,8 @@ func TestMergedQueryMetadataRoundTrip(t *testing.T) {
 	require.Equal(t, original.SelectLockReferences, decoded.SelectLockReferences)
 	require.Equal(t, original.EnumSetResultTypes, decoded.EnumSetResultTypes)
 	require.Equal(t, original.RoutineDependencies, decoded.RoutineDependencies)
+	require.Equal(t, original.QueryPublicationReferences, decoded.QueryPublicationReferences)
+	require.Equal(t, original.GraphAccesses, decoded.GraphAccesses)
 	require.Equal(t, original.Nodes, decoded.Nodes)
 }
 

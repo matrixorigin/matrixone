@@ -331,7 +331,7 @@ func TestInformationSchemaMetadataVisibilityUpgradeChecks(t *testing.T) {
 	require.Equal(t, catalog.MO_CATALOG, allocatorIndex.Schema)
 	require.Equal(t, "mo_iceberg_catalogs", allocatorIndex.TableName)
 	require.Contains(t, strings.ToLower(allocatorIndex.UpgSql), "create index catalog_id_allocator")
-	admission := addIcebergPublishAdmissionToken()
+	admission := IcebergPublishAdmissionTokenUpgradeEntry()
 	require.Equal(t, versions.ADD_COLUMN, admission.UpgType)
 	require.Equal(t, catalog.MO_CATALOG, admission.Schema)
 	require.Equal(t, "mo_iceberg_publish_jobs", admission.TableName)

@@ -1378,6 +1378,12 @@ func (ls *LocalDisttaeDataSource) applyWorkspaceEntryDeletes(
 	deletedRows *objectio.Bitmap,
 ) {
 
+	// Only the reader's writes[:txnOffset] can contribute entry deletes.
+	// Raw row IDs and flushed tombstones are independent checks in the caller.
+	if ls.txnOffset == 0 {
+		return
+	}
+
 	// may have locked in `filterInMemUnCommittedInserts`
 	if !ls.rc.WorkspaceLocked {
 		ls.table.getTxn().Lock()
@@ -1387,6 +1393,9 @@ func (ls *LocalDisttaeDataSource) applyWorkspaceEntryDeletes(
 	// A bitmap or a multi-row scan can consume the existing batches directly.
 	pointRead := deletedRows == nil && rows != nil && rows.Count() == 1
 	blockEntries := ls.workspaceDeleteEntriesForBlockLocked(bid)
+	if len(blockEntries) == 0 {
+		return
+	}
 	if pointRead {
 		offset64, _ := rows.First()
 		if offset64 >= 1<<32 {
