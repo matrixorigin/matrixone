@@ -26,15 +26,18 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func registerEmptyHistoricalCDCTasks(bh *backgroundExecTest, ts int64) string {
+func registerEmptyHistoricalCDCTasks(bh *backgroundExecTest, ts int64, account uint32) string {
 	query := fmt.Sprintf("select '1' from mo_catalog.mo_cdc_task {MO_TS = %d} limit 1", ts)
+	if account != 0 {
+		query = fmt.Sprintf("select '1' from mo_catalog.mo_cdc_task {MO_TS = %d} where account_id = %d limit 1", ts, account)
+	}
 	bh.sql2result[query] = newMrsForRestoreStringRows([]string{"1"}, nil)
 	return query
 }
 
 func TestHistoricalCDCAccountRestorePreflight(t *testing.T) {
 	const schemaQuery = "select attname from mo_catalog.mo_columns {MO_TS = 123} where account_id = 0 and att_database = 'mo_catalog' and att_relname = 'mo_cdc_watermark' and attname in ('source_table_id','owner_generation','pending_source_table_id','target_identity')"
-	const taskQuery = "select '1' from mo_catalog.mo_cdc_task {MO_TS = 123} limit 1"
+	const systemTaskQuery = "select '1' from mo_catalog.mo_cdc_task {MO_TS = 123} limit 1"
 	columns := []string{"source_table_id", "owner_generation", "pending_source_table_id", "target_identity"}
 	for _, tc := range []struct {
 		name          string
@@ -65,6 +68,12 @@ func TestHistoricalCDCAccountRestorePreflight(t *testing.T) {
 				}
 			}
 			bh.sql2result[schemaQuery] = newMrsForRestoreStringRows([]string{"attname"}, rows)
+			taskQuery := systemTaskQuery
+			if tc.account != 0 {
+				// A different tenant's task must not block this tenant's restore.
+				bh.sql2result[systemTaskQuery] = newMrsForRestoreStringRows([]string{"1"}, [][]interface{}{{"1"}})
+				taskQuery = fmt.Sprintf("select '1' from mo_catalog.mo_cdc_task {MO_TS = 123} where account_id = %d limit 1", tc.account)
+			}
 			if tc.hasTask {
 				bh.sql2result[taskQuery] = newMrsForRestoreStringRows([]string{"1"}, [][]interface{}{{"1"}})
 			} else {
@@ -87,7 +96,7 @@ func TestHistoricalCDCAccountRestorePreflight(t *testing.T) {
 			}
 			if tc.account != 0 {
 				require.Equal(t, []string{taskQuery}, bh.executedSQLs)
-				require.Equal(t, []uint32{tc.account}, bh.executionAccountIDs)
+				require.Equal(t, []uint32{0}, bh.executionAccountIDs)
 			}
 		})
 	}
@@ -127,7 +136,7 @@ func TestSnapshotRestoreRejectsCDCBeforeSideEffects(t *testing.T) {
 	bh := &backgroundExecTest{}
 	bh.init()
 	const targetQuery = "select cast(account_id as varchar(20)) from mo_catalog.mo_account where account_name = 'dst'"
-	const taskQuery = "select '1' from mo_catalog.mo_cdc_task {MO_TS = 123} limit 1"
+	const taskQuery = "select '1' from mo_catalog.mo_cdc_task {MO_TS = 123} where account_id = 42 limit 1"
 	bh.sql2result[targetQuery] = newMrsForRestoreStringRows([]string{"account_id"}, [][]interface{}{{"43"}})
 	bh.sql2result[taskQuery] = newMrsForRestoreStringRows([]string{"1"}, [][]interface{}{{"1"}})
 	stmt := &tree.RestoreSnapShot{
@@ -139,16 +148,16 @@ func TestSnapshotRestoreRejectsCDCBeforeSideEffects(t *testing.T) {
 	err := preflightRestoreSnapshotEntry(context.Background(), nil, bh, stmt, snapshot)
 	require.ErrorContains(t, err, "CDC tasks at the restore point")
 	require.Equal(t, []string{targetQuery, taskQuery}, bh.executedSQLs)
-	require.Equal(t, []uint32{0, 42}, bh.executionAccountIDs)
+	require.Equal(t, []uint32{0, 0}, bh.executionAccountIDs)
 }
 
 func TestPitrRestoreRejectsCDCBeforeSideEffects(t *testing.T) {
 	bh := &backgroundExecTest{}
 	bh.init()
-	const taskQuery = "select '1' from mo_catalog.mo_cdc_task {MO_TS = 123} limit 1"
+	const taskQuery = "select '1' from mo_catalog.mo_cdc_task {MO_TS = 123} where account_id = 42 limit 1"
 	bh.sql2result[taskQuery] = newMrsForRestoreStringRows([]string{"1"}, [][]interface{}{{"1"}})
 	err := preflightRestorePitrEntry(context.Background(), "", bh, "old", 123, tree.RESTORELEVELACCOUNT, "", 42)
 	require.ErrorContains(t, err, "CDC tasks at the restore point")
 	require.Equal(t, []string{taskQuery}, bh.executedSQLs)
-	require.Equal(t, []uint32{42}, bh.executionAccountIDs)
+	require.Equal(t, []uint32{0}, bh.executionAccountIDs)
 }

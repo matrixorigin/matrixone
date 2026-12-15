@@ -3918,7 +3918,7 @@ func TestRestorePitrPreflightsBeforeAccountCreation(t *testing.T) {
 		"select account_id, account_name, admin_name, comments from mo_catalog.mo_account {MO_TS = %d } where account_name = '%s';",
 		ts, account,
 	)
-	cdcTaskSQL := registerEmptyHistoricalCDCTasks(bh, ts)
+	cdcTaskSQL := registerEmptyHistoricalCDCTasks(bh, ts, uint32(accountID))
 	showDatabasesSQL := fmt.Sprintf("show databases {MO_TS = %d}", ts)
 	createDatabaseSQL := fmt.Sprintf(
 		"select datname, dat_createsql, dat_type from mo_catalog.mo_database {MO_TS = %d} where datname = '%s' and account_id = %d",
@@ -3975,7 +3975,7 @@ func TestRestorePitrPreflightsBeforeExistingAccountSideEffects(t *testing.T) {
 	bh.sql2result[accountExistsSQL] = newMrsForPitrRecord([][]interface{}{{uint64(sysAccountID)}})
 	cdcSQL := fmt.Sprintf("select attname from mo_catalog.mo_columns {MO_TS = %d} where account_id = 0 and att_database = 'mo_catalog' and att_relname = 'mo_cdc_watermark' and attname in ('source_table_id','owner_generation','pending_source_table_id','target_identity')", ts)
 	bh.sql2result[cdcSQL] = newMrsForRestoreStringRows([]string{"attname"}, [][]interface{}{{"source_table_id"}, {"owner_generation"}, {"pending_source_table_id"}, {"target_identity"}})
-	cdcTaskSQL := registerEmptyHistoricalCDCTasks(bh, ts)
+	cdcTaskSQL := registerEmptyHistoricalCDCTasks(bh, ts, sysAccountID)
 	showDatabasesSQL := fmt.Sprintf("show databases {MO_TS = %d}", ts)
 	createDatabaseSQL := fmt.Sprintf(
 		"select datname, dat_createsql, dat_type from mo_catalog.mo_database {MO_TS = %d} where datname = '%s' and account_id = 0",

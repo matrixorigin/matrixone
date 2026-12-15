@@ -275,6 +275,8 @@ func makeWindowSpec(refName *tree.CStr, partitionBy tree.Exprs, orderBy tree.Ord
     funcArgs tree.FunctionArgs
     funcArgDecl *tree.FunctionArgDecl
     funcReturn *tree.ReturnType
+    funcReturnColumn *tree.ReturnColumn
+    funcReturnColumns []*tree.ReturnColumn
     pythonFunctionOptions tree.PythonFunctionOptions
 
     procName *tree.ProcedureName
@@ -927,6 +929,8 @@ func makeWindowSpec(refName *tree.CStr, partitionBy tree.Exprs, orderBy tree.Ord
 %type <funcArg> func_arg
 %type <funcArgDecl> func_arg_decl
 %type <funcReturn> func_return
+%type <funcReturnColumn> func_return_column
+%type <funcReturnColumns> func_return_column_list
 %type <boolVal> func_body_import internal_opt
 %type <str> func_lang extension_lang extension_name func_null_policy func_mode
 %type <pythonFunctionOptions> func_python_options_opt
@@ -8995,6 +8999,19 @@ table_function:
                 },
         }
     }
+|   ident '.' ident '(' expression_list_opt ')'
+    {
+        // Only a user-defined table function has a database.
+        name := tree.NewUnresolvedName($1, $3)
+        $$ = &tree.TableFunction{
+            Func: &tree.FuncExpr{
+                Func: tree.FuncName2ResolvableFunctionReference(name),
+                FuncName: $3,
+                Exprs: $5,
+                Type: tree.FUNC_TYPE_TABLE,
+            },
+        }
+    }
 
 json_table_columns:
     json_table_column
@@ -9654,6 +9671,26 @@ func_return:
     column_type
     {
         $$ = tree.NewReturnType($1)
+    }
+|   TABLE '(' func_return_column_list ')'
+    {
+        $$ = tree.NewTableReturnType($3)
+    }
+
+func_return_column_list:
+    func_return_column
+    {
+        $$ = []*tree.ReturnColumn{$1}
+    }
+|   func_return_column_list ',' func_return_column
+    {
+        $$ = append($1, $3)
+    }
+
+func_return_column:
+    ident column_type
+    {
+        $$ = &tree.ReturnColumn{Name: tree.Identifier($1.Origin()), Type: $2}
     }
 
 func_body_import:

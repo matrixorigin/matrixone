@@ -33,6 +33,7 @@ import (
 	planplugin "github.com/matrixorigin/matrixone/pkg/indexplugin/plan"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
+	"github.com/matrixorigin/matrixone/pkg/sql/features"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
 )
@@ -846,6 +847,19 @@ func TestBuildIrregularIndexValueChangeFilters(t *testing.T) {
 		require.Equal(t, []irregularIndexValueChangeFilter{
 			{groupKey: "ft_text", columns: []string{"id", "body", "summary"}},
 		}, filters)
+	})
+
+	t.Run("a partition move invalidates the no-op proof", func(t *testing.T) {
+		partitioned := *tableDef
+		partitioned.FeatureFlag |= features.Partitioned
+		partitioned.Partition = &planpb.Partition{PartitionDefs: []*planpb.PartitionDef{{
+			Def: &planpb.Expr{Expr: &planpb.Expr_Col{Col: &planpb.ColRef{ColPos: 2, Name: "summary"}}},
+		}}}
+		filters, err := buildIrregularIndexValueChangeFilters(&partitioned, []*planpb.IndexDef{{
+			IndexName: "ft", IndexAlgo: catalog.MOIndexFullTextAlgo.ToString(), Parts: []string{"body"},
+		}})
+		require.NoError(t, err)
+		require.Equal(t, []irregularIndexValueChangeFilter{{groupKey: "ft", columns: []string{"id", "body", "summary"}}}, filters)
 	})
 
 	t.Run("one unsupported physical part keeps the whole group conservative", func(t *testing.T) {
