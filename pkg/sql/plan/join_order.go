@@ -304,9 +304,8 @@ func (builder *QueryBuilder) markPredicatesNeverUnknown(left, right int32, predi
 	return true
 }
 
-// BatchPairFilterColumns returns the fixed-width inputs needed for a single
-// generator on join candidates. Variable-width fanout can exceed the vector
-// area limit, so leave those inputs on the scalar path.
+// BatchPairFilterColumns returns the inputs needed for a single generator.
+// NEXTVAL handles consecutive runs of identical names in input order.
 // Multiple calls would change evaluation order. A fallible wrapper could
 // also hide the first pair's error behind a later sequence exhaustion.
 func BatchPairFilterColumns(expr *plan.Expr) ([2][]int32, bool) {
@@ -315,7 +314,8 @@ func BatchPairFilterColumns(expr *plan.Expr) ([2][]int32, bool) {
 	var visit func(*plan.Expr) bool
 	visit = func(e *plan.Expr) bool {
 		if col := e.GetCol(); col != nil {
-			if col.RelPos < 0 || col.RelPos > 1 || col.ColPos < 0 || !types.T(e.Typ.Id).IsFixedLen() {
+			typ := types.T(e.Typ.Id)
+			if col.RelPos < 0 || col.RelPos > 1 || col.ColPos < 0 || !(typ.IsFixedLen() || typ.IsMySQLString()) {
 				return false
 			}
 			if !slices.Contains(cols[col.RelPos], col.ColPos) {
@@ -333,7 +333,7 @@ func BatchPairFilterColumns(expr *plan.Expr) ([2][]int32, bool) {
 		id, overload := function.DecodeOverloadID(f.Func.Obj)
 		switch id {
 		case function.NEXTVAL, function.RANDOM, function.UUID:
-			if generator || (id == function.NEXTVAL && (len(f.Args) != 1 || f.Args[0].GetLit() == nil)) {
+			if generator {
 				return false
 			}
 			generator = true
@@ -347,7 +347,13 @@ func BatchPairFilterColumns(expr *plan.Expr) ([2][]int32, bool) {
 			target := types.T(e.Typ.Id)
 			sequenceCast := src == function.NEXTVAL && overload == 1 &&
 				(target == types.T_int64 || target == types.T_uint64)
-			return (sequenceCast || integerDomainContains(target, types.T(f.Args[0].Typ.Id)) || paginationIntegerLiteralCastSafe(e)) && visit(f.Args[0])
+			source := types.T(f.Args[0].Typ.Id)
+			// Normal and explicit string-to-VARCHAR casts copy or truncate.
+			// Assignment conversions may reject truncation.
+			stringCast := (overload == 0 || overload == 1) && source.IsMySQLString() &&
+				target == types.T_varchar && f.Args[0].GetCol() != nil
+			safe := sequenceCast || stringCast || integerDomainContains(target, source) || paginationIntegerLiteralCastSafe(e)
+			return safe && visit(f.Args[0])
 		case function.MOD:
 			if len(f.Args) != 2 || !types.T(e.Typ.Id).IsInteger() ||
 				f.Args[1].GetLit() == nil || !isPositiveIntegerLiteral(f.Args[1].GetLit()) {

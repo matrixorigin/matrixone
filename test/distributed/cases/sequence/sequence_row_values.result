@@ -172,6 +172,17 @@ select count(*) as n, count(r.k) as kept from dst l left join src r on if(l.k<16
 select nextval('hit_seq') as v;
 ➤ v[12,-1,0]  𝄀
 32771
+create table pair_input(k int primary key, s varchar(32), v varchar(2048));
+insert into pair_input values (1,'hit_seq',repeat('x',2048)),(2,null,'x'),(3,'wide_seq','x');
+select count(r.k) as kept from dst l left join pair_input r on if(l.k<=8192,1,if(l.k<16385,2,3))=r.k and nextval(r.s)<>r.v;
+➤ kept[-5,64,0]  𝄀
+8193
+select nextval('hit_seq') as v;
+➤ v[12,-1,0]  𝄀
+40964
+select nextval('wide_seq') as v;
+➤ v[12,-1,0]  𝄀
+2147483652
 select count(*) as matches_found from (select distinct k,nextval('large_seq') as x from dst) d where x = currval('large_seq');
 ➤ matches_found[-5,64,0]  𝄀
 1

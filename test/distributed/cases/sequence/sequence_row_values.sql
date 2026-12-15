@@ -104,6 +104,13 @@ select nextval('hit_seq') as v;
 select count(*) as n, count(r.k) as kept from dst l left join src r on if(l.k<16385,1,4)=r.k and cast(nextval('hit_seq') as signed)%2=r.k;
 select nextval('hit_seq') as v;
 
+-- Repeated strings span the scratch budget. NULL names must consume no values.
+create table pair_input(k int primary key, s varchar(32), v varchar(2048));
+insert into pair_input values (1,'hit_seq',repeat('x',2048)),(2,null,'x'),(3,'wide_seq','x');
+select count(r.k) as kept from dst l left join pair_input r on if(l.k<=8192,1,if(l.k<16385,2,3))=r.k and nextval(r.s)<>r.v;
+select nextval('hit_seq') as v;
+select nextval('wide_seq') as v;
+
 -- The filter sees the final allocation, not the last value of each input batch.
 select count(*) as matches_found from (select distinct k,nextval('large_seq') as x from dst) d where x = currval('large_seq');
 select nextval('large_seq') as v;

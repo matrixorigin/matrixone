@@ -1183,16 +1183,32 @@ func (ctr *container) gatherPairs(row, block, offset int64, capacity int, mp *mp
 			ctr.joinBats[side].Vecs[col].ResetWithSameType()
 		}
 	}
+	// Limit copied string payload across both sides. Always admit the first
+	// pair so a single large value makes progress. A rejected pair has not
+	// advanced the probe cursor and will start the next batch.
+	remaining := min(int64(8*mpool.MB), mpool.MaxAllocationSize())
 	n := 0
 	add := func(block, offset int64) error {
-		for _, col := range ctr.pairCols[0] {
-			if err := ctr.joinBats[0].Vecs[col].UnionOne(ctr.leftBat.Vecs[col], row, mp); err != nil {
-				return err
+		pair := outputRow{left: ctr.leftBat, leftRow: row, right: ctr.retainedOutputBatch(block), rightRow: offset}
+		for side, cols := range ctr.pairCols {
+			src, pos := pair.source(int32(side))
+			for _, col := range cols {
+				v := src.Vecs[col]
+				if v.GetType().IsVarlen() {
+					remaining -= vector.VarlenaPayloadSize(v, int(pos))
+				}
 			}
 		}
-		for _, col := range ctr.pairCols[1] {
-			if err := ctr.joinBats[1].Vecs[col].UnionOne(ctr.rightBats[block].Vecs[col], offset, mp); err != nil {
-				return err
+		if remaining < 0 && n > 0 {
+			capacity = n
+			return nil
+		}
+		for side, cols := range ctr.pairCols {
+			src, pos := pair.source(int32(side))
+			for _, col := range cols {
+				if err := ctr.joinBats[side].Vecs[col].UnionOne(src.Vecs[col], pos, mp); err != nil {
+					return err
+				}
 			}
 		}
 		n++
@@ -1203,7 +1219,10 @@ func (ctr *container) gatherPairs(row, block, offset int64, capacity int, mp *mp
 	}
 	sels := ctr.sels
 	for i := ctr.vsIdx; n < capacity; i++ {
-		for _, sel := range sels[:min(len(sels), capacity-n)] {
+		for _, sel := range sels {
+			if n == capacity {
+				break
+			}
 			if err := add(ctr.locateBuildRow(int64(sel))); err != nil {
 				return err
 			}
