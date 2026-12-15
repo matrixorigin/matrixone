@@ -16,12 +16,15 @@ package frontend
 
 import (
 	"encoding/binary"
+	"fmt"
 	"math"
+	"strings"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
@@ -167,6 +170,56 @@ func TestBinaryValuesNonFiniteFloatParams(t *testing.T) {
 						}
 					})
 				}
+			}
+		})
+	}
+
+	const rowCount = 500
+	for _, tc := range []struct {
+		name, columns string
+		values, last  []string
+		wantError     bool
+	}{
+		{"string only", "s", []string{"INF"}, []string{"NaN"}, false},
+		{"mixed finite doubles", "s, d", []string{"INF", "-1.5"}, []string{"INF", "0"}, false},
+		{"mixed last double non-finite", "s, d", []string{"INF", "-1.5"}, []string{"INF", "INF"}, true},
+		{"finite doubles", "d", []string{"-1.5"}, []string{"0"}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			params := vector.NewVec(types.T_text.ToType())
+			defer params.Free(proc.Mp())
+			rows := make([]string, rowCount)
+			for i := range rows {
+				values := tc.values
+				if i == rowCount-1 {
+					values = tc.last
+				}
+				rows[i] = fmt.Sprintf("(%d%s)", i+1, strings.Repeat(", ?", len(values)))
+				for _, text := range values {
+					require.NoError(t, vector.AppendBytes(params, []byte(text), false, proc.Mp()))
+				}
+			}
+			sql := fmt.Sprintf("insert into t (id, %s) values %s", tc.columns, strings.Join(rows, ","))
+			stmt, err := mysql.ParseOne(ctx, sql, 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+			prepare := tree.NewPrepareString("p", sql)
+			defer prepare.Free()
+			prepared, err := sqlplan.BuildPlan(compiler, prepare, false)
+			require.NoError(t, err)
+			query := prepared.GetDcl().GetPrepare().GetPlan().GetQuery()
+			require.NotNil(t, query)
+			if tc.columns == "s" {
+				require.Nil(t, binaryValuesFloatParams(query, params.Length()))
+			}
+			err = validateNonFiniteBinaryValuesParams(ctx, stmt, query, params)
+			if tc.wantError {
+				require.Error(t, err)
+				code, state, _ := RewriteError(err, "")
+				require.Equal(t, moerr.WARN_DATA_TRUNCATED, code)
+				require.Equal(t, "01000", state)
+			} else {
+				require.NoError(t, err)
 			}
 		})
 	}

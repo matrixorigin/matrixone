@@ -4690,6 +4690,10 @@ func validateNonFiniteBinaryValuesParams(ctx context.Context, stmt tree.Statemen
 	if !ok {
 		return nil
 	}
+	floatParam := binaryValuesFloatParams(query, params.Length())
+	if floatParam == nil {
+		return nil
+	}
 	for _, row := range values.Rows {
 		for _, value := range row {
 			for {
@@ -4704,13 +4708,12 @@ func validateNonFiniteBinaryValuesParams(ctx context.Context, stmt tree.Statemen
 				continue
 			}
 			pos := param.Offset - 1
-			if pos < 0 || pos >= params.Length() || params.IsNull(uint64(pos)) {
+			if pos < 0 || pos >= len(floatParam) || !floatParam[pos] || params.IsNull(uint64(pos)) {
 				continue
 			}
 			text := params.GetBytesAt(pos)
-			if (bytes.EqualFold(text, []byte("INF")) || bytes.EqualFold(text, []byte("+INF")) ||
-				bytes.EqualFold(text, []byte("-INF")) || bytes.EqualFold(text, []byte("NAN"))) &&
-				isBinaryValuesFloatParam(query, pos) {
+			if bytes.EqualFold(text, []byte("INF")) || bytes.EqualFold(text, []byte("+INF")) ||
+				bytes.EqualFold(text, []byte("-INF")) || bytes.EqualFold(text, []byte("NAN")) {
 				return moerr.NewAssignmentValueTruncated(ctx, "non-finite floating-point prepared parameter")
 			}
 		}
@@ -4718,9 +4721,15 @@ func validateNonFiniteBinaryValuesParams(ctx context.Context, stmt tree.Statemen
 	return nil
 }
 
-func isBinaryValuesFloatParam(query *plan.Query, pos int) bool {
+// Allocate only when a direct float assignment needs validation.
+func binaryValuesFloatParams(query *plan.Query, count int) []bool {
+	var positions []bool
 	for _, node := range query.GetNodes() {
-		for _, col := range node.GetRowsetData().GetCols() {
+		cols := node.GetTableDef().GetCols()
+		for i, col := range node.GetRowsetData().GetCols() {
+			if i < len(cols) && !types.T(cols[i].GetTyp().Id).IsFloat() {
+				continue
+			}
 			for _, row := range col.GetData() {
 				expr := row.GetExpr()
 				if !types.T(expr.GetTyp().Id).IsFloat() {
@@ -4733,13 +4742,16 @@ func isBinaryValuesFloatParam(query *plan.Query, pos int) bool {
 					}
 					expr = fn.GetArgs()[0]
 				}
-				if param := expr.GetP(); param != nil && int(param.Pos) == pos {
-					return true
+				if param := expr.GetP(); param != nil && param.Pos >= 0 && int(param.Pos) < count {
+					if positions == nil {
+						positions = make([]bool, count)
+					}
+					positions[param.Pos] = true
 				}
 			}
 		}
 	}
-	return false
+	return positions
 }
 
 func executeStmt(ses *Session,
