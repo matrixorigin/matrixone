@@ -27,6 +27,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/DATA-DOG/go-sqlmock"
@@ -242,27 +243,49 @@ func controlCDCTestTask(t *testing.T, ctx context.Context, db *sql.DB, command, 
 		}
 	}
 
-	// DROP commits through task storage. Allow the querying CN to observe
-	// the deletion without issuing a second successful DROP.
-	verifyCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-	defer cancel()
-	for {
-		currentID, state, err := lookup(verifyCtx)
-		if err == sql.ErrNoRows {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		if currentID != id || state != from {
-			return fmt.Errorf("CDC task %s changed after DROP (id=%s state=%s, now id=%s state=%s)", name, id, from, currentID, state)
-		}
-		select {
-		case <-verifyCtx.Done():
-			return fmt.Errorf("CDC task %s still present after DROP (id=%s state=%s): %w", name, currentID, state, verifyCtx.Err())
-		case <-time.After(100 * time.Millisecond):
+	// The initial read keeps the caller's deadline. Only a visible row
+	// warrants a bounded wait for the querying CN to observe the deletion.
+	currentID, state, err := lookup(ctx)
+	if err == nil {
+		verifyCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		for err == nil {
+			if currentID != id || state != from {
+				return fmt.Errorf("CDC task %s changed after DROP (id=%s state=%s, now id=%s state=%s)", name, id, from, currentID, state)
+			}
+			select {
+			case <-verifyCtx.Done():
+				return fmt.Errorf("CDC task %s still present after DROP (id=%s state=%s): %w", name, currentID, state, verifyCtx.Err())
+			case <-time.After(100 * time.Millisecond):
+				currentID, state, err = lookup(verifyCtx)
+			}
 		}
 	}
+	if err == sql.ErrNoRows {
+		return nil
+	}
+	return err
+}
+
+func TestDropCDCTestTaskVisibility(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		defer db.Close()
+		lookup := func() *sqlmock.ExpectedQuery {
+			return mock.ExpectQuery("SELECT task_id, state").WithArgs("fixture")
+		}
+		rows := func() *sqlmock.Rows { return sqlmock.NewRows([]string{"task_id", "state"}) }
+		lookup().WillReturnRows(rows().AddRow("original", "running"))
+		mock.ExpectExec("DROP CDC IF EXISTS fixture").WillReturnResult(sqlmock.NewResult(0, 1))
+		// A slow first read must not consume the visibility retry budget.
+		lookup().WillDelayFor(3 * time.Second).WillReturnRows(rows().AddRow("original", "running"))
+		lookup().WillReturnRows(rows())
+		ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+		defer cancel()
+		require.NoError(t, controlCDCTestTask(t, ctx, db, dropCDC, "fixture", ""))
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
 }
 
 func TestControlCDCTestTask(t *testing.T) {
@@ -279,14 +302,11 @@ func TestControlCDCTestTask(t *testing.T) {
 	for _, tc := range []struct {
 		name, command string
 		calls         []error
-		// Each call can be followed by a catalog read. Any remaining
-		// observations are read-only checks following a successful DROP.
-		reads   []row
-		wantErr error
+		reads         []row
+		wantErr       error
 	}{
 		{"drop recovered", dropCDC, []error{conflict, nil}, []row{running, gone}, nil},
 		{"drop commit conflict", dropCDC, []error{commit, nil}, []row{running, gone}, nil},
-		{"drop visibility lag", dropCDC, []error{nil}, []row{running, gone}, nil},
 		{"already gone", dropCDC, []error{conflict}, []row{gone}, nil},
 		{"replaced", dropCDC, []error{conflict}, []row{{"replacement", "running"}}, conflict},
 		{"paused", dropCDC, []error{conflict}, []row{paused}, conflict},
@@ -314,14 +334,12 @@ func TestControlCDCTestTask(t *testing.T) {
 			if tc.command == dropCDC {
 				expectTask(running)
 			}
-			for i := range max(len(tc.calls), len(tc.reads)) {
-				if i < len(tc.calls) {
-					call := mock.ExpectExec(tc.command + " fixture")
-					if tc.calls[i] != nil {
-						call.WillReturnError(tc.calls[i])
-					} else {
-						call.WillReturnResult(sqlmock.NewResult(0, 1))
-					}
+			for i, callErr := range tc.calls {
+				call := mock.ExpectExec(tc.command + " fixture")
+				if callErr != nil {
+					call.WillReturnError(callErr)
+				} else {
+					call.WillReturnResult(sqlmock.NewResult(0, 1))
 				}
 				if i < len(tc.reads) {
 					expectTask(tc.reads[i])
