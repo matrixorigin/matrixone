@@ -61,6 +61,13 @@ insert into dst(k,n) values (1,1),(2,1),(3,2),(4,2),(5,4);
 select count(*) as n from src l join dst r on l.k=r.n and nextval('join_seq') is not null;
 select nextval('join_seq') as v;
 
+-- The first comparison is false. The second must allocate its own value.
+create sequence or_seq start 1;
+select count(*) as n from src l join dst r on l.k=r.k and l.k=1 where (cast(nextval('or_seq') as signed)=2 or cast(nextval('or_seq') as signed)=2);
+select nextval('or_seq') as v;
+select count(*) as n from src l join dst r on l.k=r.k and l.k=1 and (cast(nextval('or_seq') as signed)=5 or cast(nextval('or_seq') as signed)=5);
+select nextval('or_seq') as v;
+
 -- Cross input batch boundaries and verify all persisted values.
 create sequence large_seq start 1;
 truncate table dst;

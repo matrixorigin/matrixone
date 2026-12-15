@@ -107,6 +107,19 @@ select count(*) as n from src l join dst r on l.k=r.n and nextval('join_seq') is
 select nextval('join_seq') as v;
 ➤ v[12,-1,0]  𝄀
 9
+create sequence or_seq start 1;
+select count(*) as n from src l join dst r on l.k=r.k and l.k=1 where (cast(nextval('or_seq') as signed)=2 or cast(nextval('or_seq') as signed)=2);
+➤ n[-5,64,0]  𝄀
+1
+select nextval('or_seq') as v;
+➤ v[12,-1,0]  𝄀
+3
+select count(*) as n from src l join dst r on l.k=r.k and l.k=1 and (cast(nextval('or_seq') as signed)=5 or cast(nextval('or_seq') as signed)=5);
+➤ n[-5,64,0]  𝄀
+1
+select nextval('or_seq') as v;
+➤ v[12,-1,0]  𝄀
+6
 create sequence large_seq start 1;
 truncate table dst;
 insert into dst select result, nextval('large_seq'), currval('large_seq'), lastval() from generate_series(1,16385) g;

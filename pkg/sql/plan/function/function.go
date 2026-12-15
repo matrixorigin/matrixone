@@ -465,6 +465,9 @@ func HasExecutionSideEffects(fid int32) bool {
 // CannotFold also covers stable conversions and session inputs, so it
 // cannot answer this question.
 func EvaluationCountMatters(overloadID int64) bool {
+	if _, ok := GetFunctionByIdWithoutError(overloadID); !ok {
+		return true
+	}
 	fid, index := DecodeOverloadID(overloadID)
 	if HasExecutionSideEffects(fid) || IsUserLevelLockFunctionID(fid) {
 		return true

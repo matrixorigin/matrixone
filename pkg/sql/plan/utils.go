@@ -439,6 +439,37 @@ func splitAstConjunction(astExpr tree.Expr) []tree.Expr {
 	return astExprs
 }
 
+// Parameters and session variables are statement inputs. Expressions with
+// their own evaluation scope (subqueries, windows) cannot be shared here.
+func evaluationCountMatters(expr *plan.Expr) bool {
+	var args []*plan.Expr
+	switch e := expr.GetExpr().(type) {
+	case *plan.Expr_Col, *plan.Expr_Corr, *plan.Expr_P, *plan.Expr_V,
+		*plan.Expr_T, *plan.Expr_Vec, *plan.Expr_Max:
+		return false
+	case *plan.Expr_Lit:
+		return e.Lit == nil || (e.Lit.Src != nil && evaluationCountMatters(e.Lit.Src))
+	case *plan.Expr_F:
+		if e.F == nil || e.F.Func == nil || function.EvaluationCountMatters(e.F.Func.Obj) {
+			return true
+		}
+		args = e.F.Args
+	case *plan.Expr_List:
+		if e.List == nil {
+			return true
+		}
+		args = e.List.List
+	default:
+		return true
+	}
+	for _, arg := range args {
+		if evaluationCountMatters(arg) {
+			return true
+		}
+	}
+	return false
+}
+
 // applyDistributivity (X AND B) OR (X AND C) OR (X AND D) => X AND (B OR C OR D)
 // TODO: move it into optimizer
 //
@@ -510,7 +541,8 @@ func applyDistributivity(ctx context.Context, expr *plan.Expr) *plan.Expr {
 					break
 				}
 			}
-			if matched != nil {
+			// Structurally identical calls may represent separate evaluations.
+			if matched != nil && !evaluationCountMatters(cond) {
 				commonConds = append(commonConds, cond)
 				matched.side = JoinSideBoth
 			} else {
@@ -528,11 +560,16 @@ func applyDistributivity(ctx context.Context, expr *plan.Expr) *plan.Expr {
 			return expr
 		}
 
-		expr, _ = combinePlanConjunction(ctx, commonConds)
-
 		if len(leftOnlyConds) == 0 || len(rightOnlyConds) == 0 {
-			return expr
+			// Absorption (X OR (X AND Y)) would discard Y entirely.
+			if evaluationCountMatters(expr) {
+				return expr
+			}
+			common, _ := combinePlanConjunction(ctx, commonConds)
+			return common
 		}
+
+		expr, _ = combinePlanConjunction(ctx, commonConds)
 
 		leftExpr, _ := combinePlanConjunction(ctx, leftOnlyConds)
 		rightExpr, _ := combinePlanConjunction(ctx, rightOnlyConds)
