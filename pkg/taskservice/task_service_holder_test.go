@@ -100,9 +100,14 @@ func TestRefreshTaskStorageUnlocksLeaseMethodsAfterPanic(t *testing.T) {
 				NewFixedTaskStorageFactory(store),
 			).(*refreshableTaskStorage)
 			require.PanicsWithValue(t, tc.panic, func() { tc.call(s) })
-			require.True(t, s.mu.TryLock(), "panic must release the storage read lock")
-			s.mu.Unlock()
-			require.NoError(t, s.Close(), "Close must acquire the storage lock after panic")
+			done := make(chan error, 1)
+			go func() { done <- s.Close() }()
+			select {
+			case err := <-done:
+				require.NoError(t, err)
+			case <-time.After(5 * time.Second):
+				t.Fatal("panic did not release the storage handle")
+			}
 		})
 	}
 }
@@ -126,7 +131,7 @@ func TestTaskHolderCanCreateTaskService(t *testing.T) {
 	s, ok := h.Get()
 	assert.True(t, ok)
 	assert.NotNil(t, s)
-	assert.Equal(t, store, s.GetStorage().(*refreshableTaskStorage).mu.store)
+	assert.Equal(t, store, s.GetStorage().(*refreshableTaskStorage).mu.current.store)
 }
 
 func TestTaskHolderCreateWithEmptyCommandReturnError(t *testing.T) {
@@ -256,7 +261,7 @@ func TestRefreshTaskStorageCanRefresh(t *testing.T) {
 
 	address = "s2"
 	s.refresh(ctx, new("old"))
-	require.Same(t, current, s.mu.store)
+	require.Same(t, current, s.mu.current.store)
 	address = "s1"
 	s.refresh(ctx, s.mu.lastAddress) // The factory can return the active store.
 	address, lookupErr = "s2", errors.New("address unavailable")
@@ -266,7 +271,7 @@ func TestRefreshTaskStorageCanRefresh(t *testing.T) {
 	for _, invalid := range []string{"unknown", "typed-nil"} {
 		address = invalid
 		s.refresh(ctx, s.mu.lastAddress)
-		require.Same(t, current, s.mu.store)
+		require.Same(t, current, s.mu.current.store)
 	}
 	require.Equal(t, "s1", *s.mu.lastAddress)
 	// Checking pointer identity alone misses a closed SQL pool.
@@ -276,7 +281,7 @@ func TestRefreshTaskStorageCanRefresh(t *testing.T) {
 	address = "s2"
 	s.refresh(ctx, s.mu.lastAddress)
 	require.Equal(t, "s2", *s.mu.lastAddress)
-	require.Same(t, replacement, s.mu.store)
+	require.Same(t, replacement, s.mu.current.store)
 	require.NoError(t, mock.ExpectationsWereMet())
 }
 
@@ -301,7 +306,7 @@ func TestRefreshTaskStorageSameAddress(t *testing.T) {
 
 	stores["s1"] = current
 	s.refresh(t.Context(), old)
-	require.Same(t, next, s.mu.store)
+	require.Same(t, next, s.mu.current.store)
 	require.Zero(t, next.closes.Load())
 }
 
@@ -379,6 +384,17 @@ func TestRefreshTaskStorageCloseDuringLookup(t *testing.T) {
 	require.Equal(t, "s1", *s.mu.lastAddress)
 }
 
+func waitForStorageReplacement(t *testing.T, s *refreshableTaskStorage, old *string) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		if !s.mu.TryRLock() {
+			return false
+		}
+		defer s.mu.RUnlock()
+		return s.mu.lastAddress != old
+	}, 5*time.Second, time.Millisecond, "a callback must not block publication")
+}
+
 func TestRefreshTaskStorageHeartbeatDuringCDCTransaction(t *testing.T) {
 	store, mock := newMockStorage(t)
 	s := newRefreshableTaskStorage(runtime.DefaultRuntime(),
@@ -400,7 +416,7 @@ func TestRefreshTaskStorageHeartbeatDuringCDCTransaction(t *testing.T) {
 	cancel()
 	done := make(chan error, 1)
 	_, err := s.AddCDCTask(t.Context(), dt, func(context.Context, SqlExecutor) (int, error) {
-		// The transaction holds the holder's read lock until this callback returns.
+		// The transaction pins the original handle until this callback returns.
 		go func() {
 			_, err := s.HeartbeatDaemonTask(ctx, []task.DaemonTask{dt})
 			done <- err
@@ -413,25 +429,10 @@ func TestRefreshTaskStorageHeartbeatDuringCDCTransaction(t *testing.T) {
 			return 1, nil
 		}
 
-		// The worker cannot publish until this transaction finishes. A second
-		// failure from the same store must not wait behind that writer.
-		if !assert.Eventually(t, func() bool {
-			if !s.mu.TryRLock() {
-				return true
-			}
-			s.mu.RUnlock()
-			return false
-		}, 5*time.Second, time.Millisecond, "refresh worker did not queue for publication") {
-			return 1, nil
-		}
-		queued := make(chan bool, 1)
-		go func() { queued <- s.maybeRefresh(old) }()
-		select {
-		case accepted := <-queued:
-			assert.False(t, accepted)
-		case <-time.After(5 * time.Second):
-			t.Error("duplicate refresh waited for publication")
-		}
+		// A fixed factory publishes a new installation of the same handle.
+		// The active transaction must neither block the refresh nor get closed.
+		waitForStorageReplacement(t, s, old)
+		assert.False(t, s.maybeRefresh(old))
 		return 1, nil
 	})
 	require.NoError(t, err)
@@ -496,13 +497,7 @@ func TestRefreshTaskStorageUpdateCDCConflictDoesNotRefresh(t *testing.T) {
 	// Stop the worker so refresh events remain queued until the test releases
 	// them explicitly. This distinguishes conflict events from real store errors.
 	s.stopper.Stop()
-	defer func() {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		if s.mu.store != nil {
-			require.NoError(t, s.mu.store.Close())
-		}
-	}()
+	t.Cleanup(func() { require.NoError(t, s.Close()) })
 
 	address.Store("s2")
 	callback := func(context.Context, task.TaskStatus, map[CDCTaskKey]struct{}, SqlExecutor) (int, error) {
@@ -518,7 +513,7 @@ func TestRefreshTaskStorageUpdateCDCConflictDoesNotRefresh(t *testing.T) {
 	snapshotState := func() (string, TaskStorage) {
 		s.mu.RLock()
 		defer s.mu.RUnlock()
-		return *s.mu.lastAddress, s.mu.store
+		return *s.mu.lastAddress, s.mu.current.store
 	}
 	actualAddress, actualStore := snapshotState()
 	require.Equal(t, "s1", actualAddress)
@@ -650,6 +645,7 @@ func TestRefreshTaskStorageErrNotReadyBranches(t *testing.T) {
 		require.NoError(t, s.Close())
 	}()
 
+	require.NoError(t, s.PingContext(ctx))
 	_, err := s.AddAsyncTask(ctx, newTestAsyncTask("a1"))
 	require.ErrorIs(t, err, ErrNotReady)
 	_, err = s.UpdateAsyncTask(ctx, []task.AsyncTask{newTestAsyncTask("a2")})
@@ -711,4 +707,167 @@ type testStorageFactory struct {
 
 func (f *testStorageFactory) Create(address string) (TaskStorage, error) {
 	return f.stores[address], f.errs[address]
+}
+
+type leaseRefreshStorage struct {
+	TaskStorage
+	err    error
+	closes atomic.Int32
+}
+
+func (s *leaseRefreshStorage) PingContext(ctx context.Context) error { return ctx.Err() }
+
+func (s *leaseRefreshStorage) UpdateOwnedCDCTask(ctx context.Context, _ CDCTaskOwner, _ CDCTaskTransition, mutate func(context.Context, SqlExecutor) error) error {
+	if mutate != nil {
+		if err := mutate(ctx, nil); err != nil {
+			return err
+		}
+	}
+	return s.err
+}
+
+func (s *leaseRefreshStorage) ClaimCDCRestart(context.Context, task.DaemonTask, string, time.Time) (bool, error) {
+	return false, s.err
+}
+
+func (s *leaseRefreshStorage) Close() error {
+	s.closes.Add(1)
+	return s.TaskStorage.Close()
+}
+
+func TestRefreshDuringCDCLease(t *testing.T) {
+	ctx := t.Context()
+	old := &leaseRefreshStorage{TaskStorage: NewMemTaskStorage()}
+	next := &leaseRefreshStorage{TaskStorage: NewMemTaskStorage()}
+	row := newTestDaemonTask(7, "cdc")
+	row.TaskStatus = task.TaskStatus_Running
+	n, err := next.AddDaemonTask(ctx, row)
+	require.NoError(t, err)
+	require.Equal(t, 1, n)
+	stores := map[string]TaskStorage{"cn": old}
+	s := newRefreshableTaskStorage(runtime.DefaultRuntime(),
+		func(context.Context, bool) (string, error) { return "cn", nil },
+		&testStorageFactory{stores: stores}).(*refreshableTaskStorage)
+	t.Cleanup(func() { require.NoError(t, s.Close()) })
+	token := s.mu.lastAddress
+	stores["cn"] = next
+	// Reproduce the wait cycle: an in-flight publication needs a second call
+	// on this very holder after the refresh worker has reached publication.
+	err = s.UpdateOwnedCDCTask(ctx, CDCTaskOwner{}, CDCTaskTransition{}, func(ctx context.Context, _ SqlExecutor) error {
+		require.True(t, s.maybeRefresh(token))
+		waitForStorageReplacement(t, s, token)
+		require.Zero(t, old.closes.Load(), "the original transaction still needs its pool")
+		require.False(t, s.maybeRefresh(token), "a late failure must not displace the replacement")
+		canceled, cancel := context.WithCancel(ctx)
+		cancel()
+		_, err := s.UpdateDaemonTaskStatus(canceled, row.ID, task.TaskStatus_PauseRequested, time.Now(), time.Time{})
+		require.ErrorIs(t, err, context.Canceled)
+		n, err := s.UpdateDaemonTaskStatus(ctx, row.ID, task.TaskStatus_PauseRequested, time.Now(), time.Time{}, WithTaskStatusCond(task.TaskStatus_Running))
+		require.NoError(t, err)
+		require.Equal(t, 1, n)
+		require.Zero(t, old.closes.Load())
+		return nil
+	})
+	require.NoError(t, err)
+	require.Eventually(t, func() bool { return old.closes.Load() == 1 }, 5*time.Second, time.Millisecond)
+	require.Zero(t, next.closes.Load())
+	require.NoError(t, s.Close())
+	require.Equal(t, int32(1), old.closes.Load())
+	require.Equal(t, int32(1), next.closes.Load())
+}
+
+func TestTaskHolderCloseDuringCDCLease(t *testing.T) {
+	store := &leaseRefreshStorage{TaskStorage: NewMemTaskStorage()}
+	h := NewTaskServiceHolderWithTaskStorageFactorySelector(runtime.DefaultRuntime(),
+		func(context.Context, bool) (string, error) { return "cn", nil },
+		func(string, string, string) TaskStorageFactory { return NewFixedTaskStorageFactory(store) }).(*taskServiceHolder)
+	require.NoError(t, h.Create(logservicepb.CreateTaskService{User: logservicepb.TaskTableUser{Username: "u", Password: "p"}, TaskDatabase: "d"}))
+	t.Cleanup(func() { require.NoError(t, h.Close()) })
+	svc, ok := h.Get()
+	require.True(t, ok)
+	s := svc.GetStorage().(*refreshableTaskStorage)
+	token := s.mu.lastAddress
+	done := make(chan error, 2)
+	err := svc.UpdateOwnedCDCTask(t.Context(), CDCTaskOwner{}, CDCTaskTransition{}, func(ctx context.Context, _ SqlExecutor) error {
+		// A fixed factory may install the same pool while the original pin is live.
+		require.True(t, s.maybeRefresh(token))
+		waitForStorageReplacement(t, s, token)
+		for range 2 {
+			go func() { done <- h.Close() }()
+		}
+		require.Eventually(t, func() bool {
+			if !s.mu.TryRLock() {
+				return false
+			}
+			defer s.mu.RUnlock()
+			return s.mu.closed
+		}, 5*time.Second, time.Millisecond)
+		require.True(t, h.mu.TryRLock(), "close must release the service lock before draining")
+		h.mu.RUnlock()
+		_, ok := h.Get()
+		require.False(t, ok)
+		_, err := svc.QueryDaemonTask(ctx)
+		require.ErrorIs(t, err, ErrNotReady)
+		require.ErrorIs(t, s.PingContext(ctx), ErrNotReady)
+		require.Zero(t, store.closes.Load())
+		select {
+		case <-done:
+			t.Fatal("close returned while the original transaction was live")
+		default:
+		}
+		return nil
+	})
+	require.NoError(t, err)
+	for range 2 {
+		select {
+		case err := <-done:
+			require.NoError(t, err)
+		case <-time.After(5 * time.Second):
+			t.Fatal("close did not drain the transaction")
+		}
+	}
+	require.Equal(t, int32(1), store.closes.Load())
+}
+
+func TestCDCLeaseRefreshClassification(t *testing.T) {
+	conflict := &mysql.MySQLError{Number: moerr.ErrTxnWWConflict}
+	failed := errors.New("storage failure")
+	store := &leaseRefreshStorage{TaskStorage: NewMemTaskStorage()}
+	s := newRefreshableTaskStorage(runtime.DefaultRuntime(),
+		func(context.Context, bool) (string, error) { return "cn", nil },
+		NewFixedTaskStorageFactory(store)).(*refreshableTaskStorage)
+	t.Cleanup(func() { require.NoError(t, s.Close()) })
+	s.stopper.Stop()
+	for _, tc := range []struct {
+		name    string
+		err     error
+		refresh bool
+	}{
+		{"statement conflict", cdcTaskStorageError(conflict, false), false},
+		{"commit conflict", cdcTaskStorageError(conflict, true), false},
+		{"native conflict", cdcTaskStorageError(moerr.NewTxnWWConflictNoCtx(1, "conflict"), false), false},
+		{"owner mismatch", &CDCTaskOwnerMismatch{err: failed}, false},
+		{"rollback failure", errors.Join(cdcTaskStorageError(conflict, false), cdcTaskStorageError(failed, false)), true},
+		{"joined storage failure", cdcTaskStorageError(errors.Join(conflict, failed), true), true},
+		{"unknown commit", cdcTaskStorageError(failed, true), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store.err = tc.err
+			check := func(err error) {
+				t.Helper()
+				assert.Same(t, tc.err, err)
+				select {
+				case token := <-s.refreshC:
+					assert.True(t, tc.refresh, "unexpected refresh")
+					assert.Same(t, s.mu.lastAddress, token)
+				default:
+					assert.False(t, tc.refresh, "missing refresh")
+				}
+			}
+			check(s.UpdateOwnedCDCTask(t.Context(), CDCTaskOwner{}, CDCTaskTransition{}, nil))
+			ok, err := s.ClaimCDCRestart(t.Context(), task.DaemonTask{}, "", time.Time{})
+			require.False(t, ok)
+			check(err)
+		})
+	}
 }

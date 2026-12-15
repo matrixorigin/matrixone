@@ -58,17 +58,14 @@ func TestOwnedCDCTaskLeaseGuardsCatalog(t *testing.T) {
 	require.NoError(t, err)
 	second, err := cluster.GetCNService(1)
 	require.NoError(t, err)
-	// A guarded callback holds its task storage's read lock. A queued refresh
-	// blocks new readers, so the competing transaction must use a different
-	// holder even when both SQL pools happen to connect to the same CN.
-	var ts, peer taskservice.TaskService
+	// Exercise competing operations through the same refreshable storage.
+	// The catalog transaction and daemon write still use independent SQL transactions.
+	var ts taskservice.TaskService
 	require.Eventually(t, func() bool {
-		var firstReady, secondReady bool
-		ts, firstReady = first.RawService().(cnservice.Service).GetTaskService()
-		peer, secondReady = second.RawService().(cnservice.Service).GetTaskService()
-		return firstReady && secondReady
+		var ok bool
+		ts, ok = first.RawService().(cnservice.Service).GetTaskService()
+		return ok
 	}, 90*time.Second, 100*time.Millisecond)
-	require.NotSame(t, ts.GetStorage(), peer.GetStorage())
 	// Keep the scenario timeout independent of waiting for cluster admission.
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
 	defer cancel()
@@ -96,8 +93,18 @@ func TestOwnedCDCTaskLeaseGuardsCatalog(t *testing.T) {
 	owner := taskservice.CDCTaskOwner{DaemonID: rows[0].ID, Runner: first.ServiceID(), Status: task.TaskStatus_Running, Key: taskservice.CDCTaskKey{AccountId: 0, TaskId: taskID}}
 	setState := func(state string) func(context.Context, taskservice.SqlExecutor) error {
 		return func(c context.Context, tx taskservice.SqlExecutor) error {
-			_, e := tx.ExecContext(c, "update mo_catalog.mo_cdc_task set state=? where account_id=0 and task_id=?", state, taskID)
-			return e
+			res, err := tx.ExecContext(c, "update mo_catalog.mo_cdc_task set state=? where account_id=0 and task_id=?", state, taskID)
+			if err != nil {
+				return err
+			}
+			n, err := res.RowsAffected()
+			if err != nil {
+				return err
+			}
+			if n != 1 {
+				return fmt.Errorf("catalog transition to %q affected %d rows, expected 1", state, n)
+			}
+			return nil
 		}
 	}
 	readState := func() string {
@@ -157,7 +164,7 @@ func TestOwnedCDCTaskLeaseGuardsCatalog(t *testing.T) {
 		row.TaskRunner = nextRunner
 		row.LastHeartbeat = time.Now()
 		withOptimisticTakeover(func() {
-			updated, updateErr := peer.UpdateDaemonTask(ctx, []task.DaemonTask{row},
+			updated, updateErr := ts.UpdateDaemonTask(ctx, []task.DaemonTask{row},
 				taskservice.WithTaskRunnerCond(taskservice.EQ, previousRunner),
 				taskservice.WithTaskStatusCond(status))
 			require.NoError(t, updateErr)
@@ -252,20 +259,20 @@ func TestOwnedCDCTaskLeaseGuardsCatalog(t *testing.T) {
 
 	// Commit the competing daemon change after the catalog write but before
 	// the lease guard. The fenced transaction must lose at commit. A failed
-	// peer write or a cancelled callback cannot satisfy this assertion.
+	// competing write or a cancelled callback cannot satisfy this assertion.
 	checkSuperseded := func(state string, changeDaemon func(context.Context) (int, error)) {
 		t.Helper()
 		var affected int
-		var peerErr error
+		var changeErr error
 		err := ts.UpdateOwnedCDCTask(ctx, owner, taskservice.CDCTaskTransition{Status: task.TaskStatus_Running},
 			func(c context.Context, tx taskservice.SqlExecutor) error {
 				if err := setState(state)(c, tx); err != nil {
 					return err
 				}
-				affected, peerErr = changeDaemon(c)
-				return peerErr
+				affected, changeErr = changeDaemon(c)
+				return changeErr
 			})
-		require.NoError(t, peerErr)
+		require.NoError(t, changeErr)
 		require.Equal(t, 1, affected, "competing daemon change must commit: %v", err)
 		var conflict *mysqlDriver.MySQLError
 		require.ErrorAs(t, err, &conflict)
@@ -276,12 +283,12 @@ func TestOwnedCDCTaskLeaseGuardsCatalog(t *testing.T) {
 		takeover := rows[0]
 		takeover.TaskRunner = second.ServiceID()
 		takeover.LastHeartbeat = time.Now()
-		return peer.UpdateDaemonTask(c, []task.DaemonTask{takeover})
+		return ts.UpdateDaemonTask(c, []task.DaemonTask{takeover})
 	})
 	owner.Runner = second.ServiceID()
 	rows[0] = waitTask(task.TaskStatus_Running, owner.Runner)
 	checkSuperseded("failed", func(c context.Context) (int, error) {
-		return peer.UpdateDaemonTaskStatus(c, owner.DaemonID, task.TaskStatus_PauseRequested,
+		return ts.UpdateDaemonTaskStatus(c, owner.DaemonID, task.TaskStatus_PauseRequested,
 			time.Now(), time.Time{}, taskservice.WithTaskStatusCond(task.TaskStatus_Running), taskservice.WithTaskRunnerCond(taskservice.EQ, owner.Runner))
 	})
 	rows[0] = waitTask(task.TaskStatus_PauseRequested, owner.Runner)
@@ -351,7 +358,7 @@ func TestOwnedCDCTaskLeaseGuardsCatalog(t *testing.T) {
 				return 0, e
 			}
 			catalogAffected = count
-			if e = peer.HeartbeatDaemonTask(c, staleHeartbeat); e != nil {
+			if e = ts.HeartbeatDaemonTask(c, staleHeartbeat); e != nil {
 				return 0, e
 			}
 			heartbeatApplied = true
