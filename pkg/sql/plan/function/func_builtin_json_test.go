@@ -398,6 +398,9 @@ func TestJsonTypeOverloadCompatibility(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, EncodeOverloadID(JSON_TYPE, 1), bound.GetEncodedOverloadID())
 		require.Equal(t, types.T_varchar, bound.GetReturnType().Oid)
+		replayed, err := GetFunctionByName(WithV42TableDumpBinding(t.Context()), "json_type", []types.Type{typ.ToType()})
+		require.NoError(t, err)
+		require.Equal(t, EncodeOverloadID(JSON_TYPE, 0), replayed.GetEncodedOverloadID())
 	}
 
 	proc := testutil.NewProcess(t)
