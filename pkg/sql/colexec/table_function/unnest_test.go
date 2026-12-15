@@ -250,6 +250,29 @@ func TestUnnestCall(t *testing.T) {
 	}
 }
 
+func TestUnnestEscapedObjectKeyPathOutput(t *testing.T) {
+	proc := testutil.NewProcessWithMPool(t, "", mpool.MustNewZero())
+	input, err := makeUnnestBatch([]string{`{"a.b":[1,2]}`}, types.T_varchar, encodeStr, proc)
+	require.NoError(t, err)
+	defer input.Clean(proc.Mp())
+
+	bat := batch.NewWithSize(len(defaultAttrs))
+	for i, def := range defaultColDefs {
+		bat.Vecs[i] = vector.NewVec(types.New(types.T(def.Typ.Id), def.Typ.Width, def.Typ.Scale), proc.Mp())
+	}
+	defer bat.Clean(proc.Mp())
+
+	path, err := types.ParseStringToPath(`$."a.b"`)
+	require.NoError(t, err)
+	arg := &TableFunction{Attrs: defaultAttrs}
+	param := &unnestParam{ColName: "UNNEST_DEFAULT", FilterMap: defaultFilterMap}
+	require.NoError(t, handle(bat, input.Vecs[0], 0, &path, false, param, arg, proc, parseStr))
+	require.Equal(t, 2, bat.RowCount())
+	require.Equal(t, `$."a.b"[0]`, string(bat.Vecs[3].GetBytesAt(0)))
+	require.Equal(t, `$."a.b"[1]`, string(bat.Vecs[3].GetBytesAt(1)))
+	require.Equal(t, []int32{0, 1}, vector.MustFixedColWithTypeCheck[int32](bat.Vecs[4]))
+}
+
 func makeUnnestBatch(jsons []string, typ types.T, fn func(str string) ([]byte, error), proc *process.Process) (*batch.Batch, error) {
 	bat := batch.NewWithSize(1)
 	for i := range bat.Vecs {
