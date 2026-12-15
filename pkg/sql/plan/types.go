@@ -419,6 +419,7 @@ type QueryBuilder struct {
 	// graphNames holds the binding names of the GRAPH_TABLE factors written
 	// without an alias, assigned per FROM clause.
 	graphNames        map[*tree.AliasedTableExpr]string
+	queryPublication  *queryPublicationBinding
 	dmlRewriteTargets map[*tree.TableName]*dmlTargetRewrite
 	dmlRewriteFilters map[int32]struct{}
 	// syntheticPageSelects marks the exact *tree.Select nodes the ordinary
@@ -598,9 +599,14 @@ type QueryBuilder struct {
 	// synthetic bindings must not make arbitrary carried estimates authoritative.
 	syntheticNDVCols map[[2]int32]struct{}
 
-	nextBindTag                 int32
-	nextMsgTag                  int32
-	nextSQLUdfCallID            uint64
+	nextBindTag      int32
+	nextMsgTag       int32
+	nextSQLUdfCallID uint64
+	// tableUdfPath lists the table functions being inlined, innermost last,
+	// to refuse a function that reaches itself.
+	tableUdfPath []string
+	// tableUdfNodes are the output nodes of inlined SQL table functions.
+	tableUdfNodes               map[int32]struct{}
 	udfResolutionCount          uint64
 	udfExpansionDepth           uint32
 	zeroScalarRewriteGeneration uint64
@@ -1095,6 +1101,9 @@ type BindContext struct {
 	// by output position. An explicit None prevents later transparent-boundary
 	// code from rediscovering metadata after a semantic boundary has cleared it.
 	outputColumnProvenance map[int32]OutputColumnProvenance
+	// Locks are checked during binding. Only the publication's own context
+	// carries this identity, independent of the later executable projection.
+	queryPublicationOutput bool
 
 	// mysqlSpecialOrderTypes records the storage type behind a visible ENUM/SET
 	// display value.  It is planner-local semantic provenance: only a pure

@@ -194,6 +194,10 @@ func (c *LogtailClient) Close() error {
 	return err
 }
 
+// Done and Broken belong to this client and are never reused by a reconnect.
+func (c *LogtailClient) Done() <-chan struct{}   { return c.ctx.Done() }
+func (c *LogtailClient) Broken() <-chan struct{} { return c.broken }
+
 // Subscribe subscribes table.
 func (c *LogtailClient) Subscribe(
 	ctx context.Context, table api.TableID,

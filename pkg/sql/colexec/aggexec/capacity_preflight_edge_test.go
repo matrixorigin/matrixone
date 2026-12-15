@@ -989,7 +989,7 @@ func TestAccountedOrderedGroupConcatPreflightAndResult(t *testing.T) {
 				retType:   types.T_text.ToType(),
 				emptyNull: true,
 			}
-			exec := newGroupConcatExec(mp, info, ",").(*groupConcatExec)
+			exec := newGroupConcatExec(mp, info, ",")
 			require.NoError(t, exec.SetAllocationAccount(allocation))
 			require.NoError(t, exec.Configure(testGroupConcatOrderConfig(1, []byte{groupConcatOrderAsc | groupConcatOrderNullsLast}, "|")))
 			SyncAggregatorsToChunkSize([]AggFuncExec{exec}, AggBatchSize)

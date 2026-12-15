@@ -24,5 +24,102 @@ select id, y + 0, y is null from t order by id;
 ➤ id[4,32,0]  ¦  y + 0[-5,64,0]  ¦  y is null[-7,1,0]  𝄀
 5  ¦  0  ¦  0  𝄀
 6  ¦  0  ¦  0
+truncate table t;
+insert into t values (1, '2024'), (2, '0000'), (3, null);
+create table dst_tiny (id int primary key, y tinyint);
+insert into dst_tiny select * from t;
+Data truncation: data out of range: data type int8, value '2024'
+select count(*) from dst_tiny;
+➤ count(*)[-5,64,0]  𝄀
+0
+insert into dst_tiny select * from t where id > 1;
+select id, y, y is null from dst_tiny order by id;
+➤ id[4,32,0]  ¦  y[-6,8,0]  ¦  y is null[-7,1,0]  𝄀
+2  ¦  0  ¦  0  𝄀
+3  ¦  null  ¦  1
+create table dst_tinyu (id int primary key, y tinyint unsigned);
+insert into dst_tinyu select * from t;
+Data truncation: data out of range: data type uint8, value '2024'
+select count(*) from dst_tinyu;
+➤ count(*)[-5,64,0]  𝄀
+0
+insert into dst_tinyu select * from t where id > 1;
+select id, y, y is null from dst_tinyu order by id;
+➤ id[4,32,0]  ¦  y[-6,8,0]  ¦  y is null[-7,1,0]  𝄀
+2  ¦  0  ¦  0  𝄀
+3  ¦  null  ¦  1
+create table dst_small (id int primary key, y smallint);
+insert into dst_small select * from t;
+select id, y, y is null from dst_small order by id;
+➤ id[4,32,0]  ¦  y[5,16,0]  ¦  y is null[-7,1,0]  𝄀
+1  ¦  2024  ¦  0  𝄀
+2  ¦  0  ¦  0  𝄀
+3  ¦  null  ¦  1
+create table int_control (id int primary key, y tinyint);
+insert into int_control values (1, 2024);
+Data truncation: data out of range: data type int8, value '2024'
+select count(*) from int_control;
+➤ count(*)[-5,64,0]  𝄀
+0
+insert into int_control values (1, 127);
+select * from int_control;
+➤ id[4,32,0]  ¦  y[-6,8,0]  𝄀
+1  ¦  127
+create table copy_alter (id int primary key, y year);
+insert into copy_alter select * from t;
+alter table copy_alter algorithm=copy, modify column y tinyint;
+Data truncation: data out of range: data type int8, value '2024'
+select data_type from information_schema.columns
+where table_schema = 'year_strict_sqlmode' and table_name = 'copy_alter' and column_name = 'y';
+➤ data_type[12,65535,0]  𝄀
+year
+select id, y + 0, y is null from copy_alter order by id;
+➤ id[4,32,0]  ¦  y + 0[-5,64,0]  ¦  y is null[-7,1,0]  𝄀
+1  ¦  2024  ¦  0  𝄀
+2  ¦  0  ¦  0  𝄀
+3  ¦  null  ¦  1
+create table update_dst (id int primary key, y tinyint);
+insert into update_dst values (1, 7), (2, 8), (3, 9);
+update update_dst join t on update_dst.id = t.id set update_dst.y = t.y;
+Data truncation: data out of range: data type int8, value '2024'
+select * from update_dst order by id;
+➤ id[4,32,0]  ¦  y[-6,8,0]  𝄀
+1  ¦  7  𝄀
+2  ¦  8  𝄀
+3  ¦  9
+truncate table dst_tiny;
+insert ignore into dst_tiny select * from t;
+show warnings;
+➤ Level[12,0,0]  ¦  Code[5,0,0]  ¦  Message[12,0,0]  𝄀
+Warning  ¦  1264  ¦  Out of range value for TINYINT assignment at row 1
+select id, y, y is null from dst_tiny order by id;
+➤ id[4,32,0]  ¦  y[-6,8,0]  ¦  y is null[-7,1,0]  𝄀
+1  ¦  127  ¦  0  𝄀
+2  ¦  0  ¦  0  𝄀
+3  ¦  null  ¦  1
+truncate table dst_tinyu;
+insert ignore into dst_tinyu select * from t;
+show warnings;
+➤ Level[12,0,0]  ¦  Code[5,0,0]  ¦  Message[12,0,0]  𝄀
+Warning  ¦  1264  ¦  Out of range value for TINYINT UNSIGNED assignment at row 1
+select id, y, y is null from dst_tinyu order by id;
+➤ id[4,32,0]  ¦  y[-6,8,0]  ¦  y is null[-7,1,0]  𝄀
+1  ¦  255  ¦  0  𝄀
+2  ¦  0  ¦  0  𝄀
+3  ¦  null  ¦  1
+set session sql_mode = '';
+truncate table dst_tiny;
+insert into dst_tiny select * from t;
+show warnings;
+➤ Level[12,0,0]  ¦  Code[5,0,0]  ¦  Message[12,0,0]  𝄀
+Warning  ¦  1264  ¦  Out of range value for TINYINT assignment at row 1
+select id, y, y is null from dst_tiny order by id;
+➤ id[4,32,0]  ¦  y[-6,8,0]  ¦  y is null[-7,1,0]  𝄀
+1  ¦  127  ¦  0  𝄀
+2  ¦  0  ¦  0  𝄀
+3  ¦  null  ¦  1
 set session sql_mode = @old_sql_mode;
 drop database year_strict_sqlmode;
+select count(*) from information_schema.schemata where schema_name = 'year_strict_sqlmode';
+➤ count(*)[-5,64,0]  𝄀
+0

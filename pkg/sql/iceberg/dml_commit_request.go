@@ -104,6 +104,10 @@ func BuildDMLCommitWorkflowRequest(ctx context.Context, spec DMLCommitWorkflowRe
 }
 
 func CommitDMLActionStream(ctx context.Context, spec DMLCommitActionStreamSpec) (DMLCommitActionStreamResult, error) {
+	return commitDMLActionStream(ctx, spec, func(err error) error { return err })
+}
+
+func commitDMLActionStream(ctx context.Context, spec DMLCommitActionStreamSpec, prepareFailed func(error) error) (DMLCommitActionStreamResult, error) {
 	req, err := BuildDMLCommitWorkflowRequest(ctx, DMLCommitWorkflowRequestSpec{
 		Catalog:        spec.Catalog,
 		Stream:         spec.Stream,
@@ -122,11 +126,11 @@ func CommitDMLActionStream(ctx context.Context, spec DMLCommitActionStreamSpec) 
 		InitialMemoryBytes: spec.InitialMemoryBytes,
 	})
 	if err != nil {
-		return DMLCommitActionStreamResult{}, err
+		return DMLCommitActionStreamResult{}, prepareFailed(err)
 	}
 	intent, err := dml.BuildCommitIntent(spec.Stream)
 	if err != nil {
-		return DMLCommitActionStreamResult{}, api.ToMOErr(ctx, err)
+		return DMLCommitActionStreamResult{}, prepareFailed(api.ToMOErr(ctx, err))
 	}
 	commitResult, err := spec.Workflow.CommitDML(ctx, req)
 	if err != nil {

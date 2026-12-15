@@ -35,12 +35,25 @@ func (t *TableFunction) Format(ctx *FmtCtx) {
 		return
 	}
 	if t.Func != nil {
+		if name := t.Func.Func.FunctionReference.(*UnresolvedName); name.NumParts > 1 {
+			ctx.WriteIdentifier(Identifier(name.TblNameOrigin()))
+			ctx.WriteByte('.')
+		}
 		t.Func.Format(ctx)
 	}
 }
 
 func (t TableFunction) Id() string {
 	return t.Func.Func.FunctionReference.(*UnresolvedName).ColName()
+}
+
+// Database is the database a call names, as in db.f(...); empty when the
+// call does not name one.
+func (t TableFunction) Database() string {
+	if name := t.Func.Func.FunctionReference.(*UnresolvedName); name.NumParts > 1 {
+		return name.TblName()
+	}
+	return ""
 }
 
 func (t *TableFunction) GetStatementType() string { return "Table Function" }

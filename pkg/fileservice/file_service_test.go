@@ -783,7 +783,7 @@ func testFileServiceWithContext(
 			Entries: []IOEntry{
 				{
 					Size: int64(len(data)),
-					ToCacheData: func(ctx context.Context, r io.Reader, data []byte, allocator CacheDataAllocator) (fscache.Data, error) {
+					ToCacheData: CacheDataConstructor{Format: rawCacheFormat, Decode: func(ctx context.Context, r io.Reader, data []byte, allocator CacheDataAllocator) (fscache.Data, error) {
 						bs, err := io.ReadAll(r)
 						assert.Nil(t, err)
 						if len(data) > 0 {
@@ -791,7 +791,7 @@ func testFileServiceWithContext(
 						}
 						cacheData := allocator.CopyToCacheData(ctx, bs)
 						return cacheData, nil
-					},
+					}},
 				},
 			},
 			Policy: policy,

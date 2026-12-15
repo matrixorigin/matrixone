@@ -1049,6 +1049,16 @@ func (b *baseBinder) baseBindColRef(astExpr *tree.UnresolvedName, depth int32, i
 	}
 
 	if colPos != NotFound {
+		if b.builder != nil && b.builder.queryPublication != nil {
+			if err = b.builder.queryPublication.recordColumn(relPos, colPos, b.builder.compCtx); err != nil {
+				return nil, err
+			}
+			if typ != nil && typ.NotNullable && b.ctx.nullExtendedTags[relPos] {
+				nullable := *typ
+				nullable.NotNullable = false
+				typ = &nullable
+			}
+		}
 		b.boundCols = append(b.boundCols, boundColumn{
 			name:      table + "." + col,
 			relation:  relPos,
@@ -6349,6 +6359,9 @@ func bindFuncExprImplUdf(
 	if udf == nil {
 		return nil, moerr.NewNotSupportedf(b.GetContext(), "function '%s'", name)
 	}
+	if IsTableUdfRetType(udf.RetType) {
+		return nil, moerr.NewInvalidInputf(b.GetContext(), "%s is a table function; call it in a FROM clause", name)
+	}
 	if defines.IsPublicationViewBinding(b.GetContext()) {
 		// A selected UDF is forbidden during publication-view validation,
 		// regardless of its arguments or any planner rewrite they trigger.
@@ -8174,7 +8187,8 @@ func stringDomainSourceWitness(source *Expr, domains uint8) *Expr {
 		return DeepCopyExpr(source)
 	}
 	if domains == possibleStringDomainText|possibleStringDomainBinary {
-		if declared := regexpDeclaredStringType(source); declared.Oid == types.T_varbinary && regexpOwnsBinaryCast(source) {
+		declared := regexpDeclaredStringType(source)
+		if declared.Oid == types.T_varbinary && regexpOwnsBinaryCast(source) {
 			// A proven binary CAST declaration is execution-invariant. Preserve
 			// its bound/ownership rather than replacing it with unbounded empty
 			// text/binary leaves. Execution still retains every real marker.
@@ -8190,7 +8204,15 @@ func stringDomainSourceWitness(source *Expr, domains uint8) *Expr {
 			seen: make(map[string]struct{}),
 		}
 		collector.collect(source, make(map[*Expr]struct{}))
-		return collector.witness(source, domains)
+		witness := collector.witness(source, domains)
+		// The summary's empty leaves retain domains but have no width. Carry
+		// the static BLOB declaration alongside them for downstream slices.
+		if declared.Oid == types.T_blob && declared.Width > 0 && len(collector.args) == 0 &&
+			witness.GetPreparedNumeric().GetStringDomainSource() == nil &&
+			!preparedExprStringDomainDependsOnRuntime(source) {
+			ensurePreparedNumericMetadata(witness).StringDomainSource = stringDeclarationWitnessArg(source)
+		}
+		return witness
 	}
 	witness := makePlan2StringConstExprWithType("")
 	witness.Typ = stringDomainWitnessType(source, domains)

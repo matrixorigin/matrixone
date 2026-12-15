@@ -157,6 +157,9 @@ Check whether isolating the case removed the trigger.
 Check [static analysis scope](../mo-dev/references/validation-evidence.md#go-static-checks)
 when confirming SCA. Challenge suspected overfit and lost coverage.
 For performance claims, compare work and results at the real entry point.
+For a vector or fulltext index change, require the
+[acceptance benchmarks](../mo-dev/references/index-acceptance-bench.md):
+QPS reported without recall or result agreement is not evidence.
 
 ## Convergence and decision
 

@@ -1,0 +1,113 @@
+drop database if exists udtf_bvt;
+drop database if exists udtf_bvt_other;
+drop database if exists udtf_bvt_clone;
+create database udtf_bvt;
+use udtf_bvt;
+create table orders(id int, customer_name varchar(100), total decimal(12,2), status varchar(10));
+insert into orders values (1,'Alice',150.00,'active'),(2,'Bob',50,'active'),(3,'Ann',300,'closed'),(4,'Al',120,'active');
+create function get_active_orders(min_total decimal(12,2)) returns table(order_id int, customer_name varchar(100), total decimal(12,2)) language sql as 'select id, customer_name, total from orders where status = ''active'' and total >= min_total';
+select * from get_active_orders(100) o where o.customer_name like 'A%' order by o.order_id;
+➤ order_id[4,32,0]  ¦  customer_name[12,100,0]  ¦  total[3,12,2]  𝄀
+1  ¦  Alice  ¦  150.00  𝄀
+4  ¦  Al  ¦  120.00
+select * from get_active_orders(0) order by order_id;
+➤ order_id[4,32,0]  ¦  customer_name[12,100,0]  ¦  total[3,12,2]  𝄀
+1  ¦  Alice  ¦  150.00  𝄀
+2  ¦  Bob  ¦  50.00  𝄀
+4  ¦  Al  ¦  120.00
+select get_active_orders.order_id from get_active_orders(120) order by 1;
+➤ order_id[4,32,0]  𝄀
+1  𝄀
+4
+select count(*), sum(total) from get_active_orders(100);
+➤ count(*)[-5,64,0]  ¦  sum(total)[3,34,2]  𝄀
+2  ¦  270.00
+select o.order_id, x.status from get_active_orders(60) o join orders x on x.id = o.order_id order by 1;
+➤ order_id[4,32,0]  ¦  status[12,10,0]  𝄀
+1  ¦  active  𝄀
+4  ¦  active
+create function first_orders(n int) returns table(k bigint, name varchar(3)) language sql as 'select $1 + id, customer_name from orders where id <= n';
+select * from first_orders('2') t order by k;
+➤ k[-5,64,0]  ¦  name[12,3,0]  𝄀
+3  ¦  Ali  𝄀
+4  ¦  Bob
+create function by_status(status varchar(10)) returns table(id int, st varchar(10)) language sql as 'select id, status from orders where id > 2';
+select * from by_status('any') t order by id;
+➤ id[4,32,0]  ¦  st[12,10,0]  𝄀
+3  ¦  any  𝄀
+4  ¦  any
+prepare s1 from 'select * from get_active_orders(?) o order by 1';
+set @m = 140;
+execute s1 using @m;
+➤ order_id[4,32,0]  ¦  customer_name[12,100,0]  ¦  total[3,12,2]  𝄀
+1  ¦  Alice  ¦  150.00
+create or replace function get_active_orders(min_total decimal(12,2)) returns table(order_id int, customer_name varchar(100), total decimal(12,2)) language sql as 'select id, upper(customer_name), total from orders where total >= min_total';
+execute s1 using @m;
+➤ order_id[4,32,0]  ¦  customer_name[12,100,0]  ¦  total[3,12,2]  𝄀
+1  ¦  ALICE  ¦  150.00  𝄀
+3  ¦  ANN  ¦  300.00
+deallocate prepare s1;
+create view big_orders as select order_id, customer_name from get_active_orders(200) g;
+create function order_ids(n int) returns table(i int) language sql as 'select order_id from get_active_orders(n) g';
+create database udtf_bvt_other;
+use udtf_bvt_other;
+select * from udtf_bvt.big_orders;
+➤ order_id[4,32,0]  ¦  customer_name[12,100,0]  𝄀
+3  ¦  ANN
+select * from udtf_bvt.order_ids(100) t order by i;
+➤ i[4,32,0]  𝄀
+1  𝄀
+3  𝄀
+4
+create view other_ids as select i from udtf_bvt.order_ids(250) t;
+select * from other_ids;
+➤ i[4,32,0]  𝄀
+3
+select * from order_ids(100) t;
+not supported: table function 'order_ids' not supported
+use udtf_bvt;
+select * from udtf_bvt_other.other_ids;
+➤ i[4,32,0]  𝄀
+3
+select get_active_orders(1);
+invalid input: get_active_orders is a table function; call it in a FROM clause
+select * from orders o, get_active_orders(o.total) g;
+not supported: arguments of SQL table function get_active_orders must not refer to columns or subqueries
+create function bad_cnt(n int) returns table(a int) language sql as 'select id, total from orders';
+select * from bad_cnt(1) t;
+invalid input: table function bad_cnt returns 1 columns, but its query produces 2
+create function rec1(n int) returns table(a int) language sql as 'select a from rec1(n) r';
+select * from rec1(1) t;
+invalid input: table function rec1 refers to itself
+create function get_active_orders(x int) returns int language sql as '$1';
+invalid input: udtf_bvt.get_active_orders is a table function; a scalar function cannot share its name
+create function scalar_fn(x int) returns int language sql as '$1';
+create function scalar_fn(x int, y int) returns table(a int) language sql as 'select 1';
+invalid input: udtf_bvt.scalar_fn is a scalar function; a table function cannot share its name
+select * from scalar_fn(1) t;
+invalid input: scalar_fn is not a table function
+create function unnest(x int) returns table(a int) language sql as 'select 1';
+invalid input: unnest is a builtin table function
+create function not_query(x int) returns table(a int) language sql as '1 + 1';
+invalid input: the body of a RETURNS TABLE function must be one query
+create function two_cols(x int) returns table(a int, A int) language sql as 'select 1, 2';
+invalid input: duplicate column name 'A' in RETURNS TABLE
+create function no_such_lang(x int) returns table(a int) language starlark as 'def main(x): return x';
+not supported: RETURNS TABLE with LANGUAGE starlark
+create database udtf_bvt_clone clone udtf_bvt;
+use udtf_bvt_clone;
+select * from get_active_orders(200) g;
+➤ order_id[4,32,0]  ¦  customer_name[12,100,0]  ¦  total[3,12,2]  𝄀
+3  ¦  ANN  ¦  300.00
+select * from big_orders;
+➤ order_id[4,32,0]  ¦  customer_name[12,100,0]  𝄀
+3  ¦  ANN
+use udtf_bvt;
+drop function first_orders(int);
+select * from first_orders(2) t;
+not supported: table function 'first_orders' not supported
+select * from no_such_function(1) t;
+not supported: table function 'no_such_function' not supported
+drop database udtf_bvt_clone;
+drop database udtf_bvt_other;
+drop database udtf_bvt;

@@ -493,7 +493,7 @@ var constructorAllocationSize int64 = 4096
 var constructorAllocationAlgo uint8 = compress.Lz4
 
 func TestColumnCacheConstructorSingleAllocation(t *testing.T) {
-	t.Cleanup(func() { constructorAllocationSink = nil })
+	t.Cleanup(func() { constructorAllocationSink = CacheConstructor{} })
 	ordinary := testing.AllocsPerRun(100, func() {
 		constructorAllocationSink = constructorFactory(constructorAllocationSize, constructorAllocationAlgo)
 	})
@@ -513,7 +513,7 @@ func TestConstructorFactoryReleasesDecompressionDataOnError(t *testing.T) {
 		},
 	}
 
-	cacheData, err := constructorFactory(16, compress.Lz4)(
+	cacheData, err := constructorFactory(16, compress.Lz4).Decode(
 		context.Background(),
 		bytes.NewReader([]byte("not-lz4")),
 		[]byte("not-lz4"),
@@ -538,7 +538,7 @@ func TestColumnCacheConstructorValidatesAndMarksV2(t *testing.T) {
 	})...)
 	encoded = append(encoded, payload...)
 
-	cacheData, err := columnCacheConstructorFactory(int64(len(encoded)), compress.None)(
+	cacheData, err := columnCacheConstructorFactory(int64(len(encoded)), compress.None).Decode(
 		context.Background(),
 		bytes.NewReader(encoded),
 		encoded,
@@ -1117,7 +1117,7 @@ func TestColumnCacheConstructorRejectsInvalidV2BeforeAdmission(t *testing.T) {
 			bytes:    encoded,
 		},
 	}
-	cacheData, err := columnCacheConstructorFactory(int64(len(encoded)), compress.None)(
+	cacheData, err := columnCacheConstructorFactory(int64(len(encoded)), compress.None).Decode(
 		context.Background(),
 		bytes.NewReader(encoded),
 		encoded,
@@ -1135,7 +1135,7 @@ func TestColumnCacheConstructorRejectsInvalidV2BeforeAdmission(t *testing.T) {
 
 func TestColumnCacheConstructorRejectsNilCacheData(t *testing.T) {
 	allocator := &trackingCacheDataAllocator{}
-	cacheData, err := columnCacheConstructorFactory(1, compress.None)(
+	cacheData, err := columnCacheConstructorFactory(1, compress.None).Decode(
 		context.Background(),
 		bytes.NewReader([]byte{1}),
 		[]byte{1},
@@ -1295,7 +1295,7 @@ func TestRemoteColumnCacheHitIsValidatedBeforeMemoryAdmission(t *testing.T) {
 	encoded = append(encoded, payload...)
 	queryClient := &objectioRemoteCacheClient{
 		response: &query.Response{
-			GetCacheDataResponse: &query.GetCacheDataResponse{
+			GetCacheDataResponse: &query.GetCacheDataResponse{MatchedRepresentation: true,
 				ResponseCacheData: []*query.ResponseCacheData{{
 					Index: 0,
 					Hit:   true,
@@ -1334,8 +1334,8 @@ func TestRemoteColumnCacheHitIsValidatedBeforeMemoryAdmission(t *testing.T) {
 	var validations atomic.Int32
 	newRead := func() *fileservice.IOVector {
 		entry := newColumnIOEntry(ext, columnCacheConstructorFactory)
-		validate := entry.ValidateCacheData
-		entry.ValidateCacheData = func(data fscache.Data) (fscache.Data, error) {
+		validate := entry.ToCacheData.Validate
+		entry.ToCacheData.Validate = func(data fscache.Data) (fscache.Data, error) {
 			validations.Add(1)
 			return validate(data)
 		}
