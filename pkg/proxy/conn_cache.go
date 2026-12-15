@@ -36,6 +36,7 @@ const (
 	defaultMaxNumTotal       = 1024
 	defaultMaxNumPerTenant   = 128
 	defaultConnTimeout       = time.Hour * 12
+	defaultCacheResetTimeout = 3 * time.Second
 	cacheMaintenanceInterval = time.Minute
 	minColdReturnHistory     = 64
 	// At balanced capacity, remember a cold return through five maintenance
@@ -334,7 +335,7 @@ func (c *connCache) resetSession(sc ServerConn) ([]byte, error) {
 	req.ResetSessionRequest = &query.ResetSessionRequest{
 		ConnID: sc.ConnID(),
 	}
-	ctx, cancel := context.WithTimeoutCause(c.ctx, time.Second*3, moerr.CauseResetSession)
+	ctx, cancel := context.WithTimeoutCause(c.ctx, defaultCacheResetTimeout, moerr.CauseResetSession)
 	defer cancel()
 	addr := getQueryAddress(c.moCluster, sc.RawConn().RemoteAddr().String())
 	if addr == "" {

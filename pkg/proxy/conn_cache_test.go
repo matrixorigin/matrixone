@@ -696,6 +696,7 @@ func TestCacheQuitAfterSilentCommand(t *testing.T) {
 		cache   bool
 	}{
 		{"close", frontend.COM_STMT_CLOSE, makeOKPacket(8), true},
+		{"close in transaction", frontend.COM_STMT_CLOSE, cacheWireOK(frontend.SERVER_STATUS_IN_TRANS), true},
 		{"long data", frontend.COM_STMT_SEND_LONG_DATA, makeOKPacket(8), true},
 		{"error", frontend.COM_STMT_CLOSE, makeErrPacket(8), false},
 		{"wrong sequence", frontend.COM_STMT_CLOSE, wrongSequence, false},
@@ -737,6 +738,26 @@ func TestCacheQuitAfterSilentCommand(t *testing.T) {
 			require.Equal(t, tc.cache, c.isConnCached())
 		})
 	}
+}
+
+func TestCacheQuitWithoutSilentCommandDoesNotPing(t *testing.T) {
+	sc, peer := newCacheWireBackend(t, frontend.CLIENT_PROTOCOL_41)
+	tun := &tunnel{}
+	pushed := false
+	c := &clientConn{
+		tun: tun, sc: sc,
+		connCache: &mockConnCache{pushFn: func(cacheKey, ServerConn) bool { pushed = true; return true }},
+	}
+	require.NoError(t, c.handleQuitCommand(t.Context()))
+	require.True(t, pushed)
+	require.True(t, c.isConnCached())
+	require.NoError(t, peer.SetReadDeadline(time.Now().Add(10*time.Millisecond)))
+	var packet [5]byte
+	_, err := io.ReadFull(peer, packet[:])
+	require.Error(t, err)
+	var netErr net.Error
+	require.ErrorAs(t, err, &netErr)
+	require.True(t, netErr.Timeout())
 }
 
 func readCacheCheckout(conn net.Conn, connID uint32) error {

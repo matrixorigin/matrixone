@@ -851,7 +851,9 @@ func (c *clientConn) handleQuitEventInternal(ctx context.Context, waitClientPipe
 		// COM_STMT_CLOSE or SEND_LONG_DATA. Fence only an unconfirmed tail on
 		// the original MySQL stream, after both forwarding pipes have stopped.
 		if silentPending {
-			ok, err := execStmtWithContext(pauseCtx, c.sc, internalStmt{cmdType: MySQLCmd(frontend.COM_PING)}, nil)
+			pingCtx, cancel := context.WithTimeout(pauseCtx, defaultCacheResetTimeout)
+			ok, err := execStmtWithContext(pingCtx, c.sc, internalStmt{cmdType: MySQLCmd(frontend.COM_PING)}, nil)
+			cancel()
 			if err != nil || !ok || clearServerConnReadDeadline(c.sc) != nil {
 				discardBackend()
 				return
