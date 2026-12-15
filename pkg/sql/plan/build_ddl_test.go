@@ -202,7 +202,7 @@ func TestBuildCreateTableCheckConstraints(t *testing.T) {
 		return p.GetDdl().GetCreateTable().GetTableDef(), nil
 	}
 
-	t.Run("serialized compression checks use cross-branch ordinals", func(t *testing.T) {
+	t.Run("serialized compression checks bind the new writer and existing readers", func(t *testing.T) {
 		def, err := build("create table t(a varchar(30), check (uncompressed_length(compress(a)) >= 0), check (uncompress(compress(a)) is not null))", false)
 		require.NoError(t, err)
 		data, err := def.Marshal()
@@ -210,8 +210,8 @@ func TestBuildCreateTableCheckConstraints(t *testing.T) {
 		var restored plan.TableDef
 		require.NoError(t, restored.Unmarshal(data))
 		require.Len(t, restored.Checks, 2)
-		// Pin the persisted IDs independently of the local registry. All
-		// three argument types here occupy slot 0 on both branches.
+		// Fresh VARCHAR expressions bind the zlib writer at slot 4. The
+		// released raw writer still owns slot 0 for persisted expressions.
 		seen := make(map[string]int64)
 		for _, check := range restored.Checks {
 			require.NoError(t, visitPlanExprTree(check.Check, func(expr *plan.Expr) error {
@@ -224,7 +224,7 @@ func TestBuildCreateTableCheckConstraints(t *testing.T) {
 			}))
 		}
 		require.Equal(t, map[string]int64{
-			"compress": 387 << 32, "uncompress": 388 << 32, "uncompressed_length": 389 << 32,
+			"compress": 387<<32 | 4, "uncompress": 388 << 32, "uncompressed_length": 389 << 32,
 		}, seen)
 	})
 
