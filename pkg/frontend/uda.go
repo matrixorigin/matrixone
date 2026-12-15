@@ -112,15 +112,14 @@ func initAggregate(ses *Session, execCtx *ExecCtx, tenant *TenantInfo, cf *tree.
 		return moerr.NewInvalidInputNoCtxf("aggregate definition exceeds %d bytes", types.MaxStringSize)
 	}
 	definition := userDefinedFunctionDefinition{
-		name:        name,
-		args:        string(argsJSON),
-		argTypes:    argTypes,
-		retType:     udaRetTypeName(resolved.Result),
-		body:        encoded,
-		lang:        plan2.UdaLanguage,
-		sqlMode:     sessionSQLModeForParser(ses),
-		dbName:      dbName,
-		routineType: plan2.UdaRoutineType,
+		name:     name,
+		args:     string(argsJSON),
+		argTypes: argTypes,
+		retType:  udaRetTypeName(resolved.Result),
+		body:     encoded,
+		lang:     plan2.UdaLanguage,
+		sqlMode:  sessionSQLModeForParser(ses),
+		dbName:   dbName,
 	}
 
 	bh := ses.GetBackgroundExec(ctx, &BackgroundExecOption{forcePessimisticRC: true})

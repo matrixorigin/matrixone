@@ -1,0 +1,77 @@
+drop database if exists uda_cp_src;
+drop database if exists uda_cp_dst;
+drop snapshot if exists uda_cp_snap;
+drop snapshot if exists uda_cp_acc_snap;
+drop account if exists uda_cp_acc;
+create database uda_cp_src;
+use uda_cp_src;
+create table t (g int, a bigint, s varchar(10));
+insert into t values (1, 1, 'x'), (1, 2, 'y'), (2, 5, 'z');
+create function add2(a bigint, b bigint) returns bigint language sql as '$1 + $2';
+create aggregate s_b (bigint) (sfunc = '+', stype = bigint, combinefunc = '+');
+create aggregate s_u (bigint) (sfunc = add2, stype = bigint, combinefunc = add2, initcond = '0');
+create aggregate cat (varchar) (sfunc = concat, stype = text, initcond = 'p:');
+select g, s_b(a), s_u(a), cat(s) from t group by g order by g;
+➤ g[4,32,0]  ¦  s_b(a)[-5,64,0]  ¦  s_u(a)[-5,64,0]  ¦  cat(s)[-1,16383,0]  𝄀
+1  ¦  3  ¦  3  ¦  p:xy  𝄀
+2  ¦  5  ¦  5  ¦  p:z
+create database uda_cp_dst clone uda_cp_src;
+select name, type from mo_catalog.mo_user_defined_function where db = 'uda_cp_dst' order by name;
+➤ name[12,100,0]  ¦  type[12,10,0]  𝄀
+add2  ¦  FUNCTION  𝄀
+cat  ¦  AGGREGATE  𝄀
+s_b  ¦  AGGREGATE  𝄀
+s_u  ¦  AGGREGATE
+drop database uda_cp_src;
+use uda_cp_dst;
+select g, s_b(a), s_u(a), cat(s) from t group by g order by g;
+➤ g[4,32,0]  ¦  s_b(a)[-5,64,0]  ¦  s_u(a)[-5,64,0]  ¦  cat(s)[-1,16383,0]  𝄀
+1  ¦  3  ¦  3  ¦  p:xy  𝄀
+2  ¦  5  ¦  5  ¦  p:z
+drop function add2(bigint, bigint);
+invalid input: function uda_cp_dst.add2 is the SFUNC of aggregate uda_cp_dst.s_u; drop the aggregate first
+create snapshot uda_cp_snap for database uda_cp_dst;
+drop database uda_cp_dst;
+restore database uda_cp_dst{snapshot = 'uda_cp_snap'};
+use uda_cp_dst;
+select name, type from mo_catalog.mo_user_defined_function where db = 'uda_cp_dst' order by name;
+➤ name[12,100,0]  ¦  type[12,10,0]  𝄀
+add2  ¦  FUNCTION  𝄀
+cat  ¦  AGGREGATE  𝄀
+s_b  ¦  AGGREGATE  𝄀
+s_u  ¦  AGGREGATE
+select g, s_b(a), s_u(a), cat(s) from t group by g order by g;
+➤ g[4,32,0]  ¦  s_b(a)[-5,64,0]  ¦  s_u(a)[-5,64,0]  ¦  cat(s)[-1,16383,0]  𝄀
+1  ¦  3  ¦  3  ¦  p:xy  𝄀
+2  ¦  5  ¦  5  ¦  p:z
+create account uda_cp_acc admin_name 'admin' identified by '111';
+create database uda_cp_x clone uda_cp_dst {snapshot = 'uda_cp_snap'} to account uda_cp_acc;
+use uda_cp_x;
+select name, type from mo_catalog.mo_user_defined_function where db = 'uda_cp_x' order by name;
+➤ name[12,100,0]  ¦  type[12,10,0]  𝄀
+add2  ¦  FUNCTION  𝄀
+cat  ¦  AGGREGATE  𝄀
+s_b  ¦  AGGREGATE  𝄀
+s_u  ¦  AGGREGATE
+select g, s_b(a), s_u(a), cat(s) from t group by g order by g;
+➤ g[4,32,0]  ¦  s_b(a)[-5,64,0]  ¦  s_u(a)[-5,64,0]  ¦  cat(s)[-1,16383,0]  𝄀
+1  ¦  3  ¦  3  ¦  p:xy  𝄀
+2  ¦  5  ¦  5  ¦  p:z
+create snapshot uda_cp_acc_snap for account uda_cp_acc;
+drop database uda_cp_x;
+restore account uda_cp_acc{snapshot = 'uda_cp_acc_snap'};
+use uda_cp_x;
+select name, type from mo_catalog.mo_user_defined_function where db = 'uda_cp_x' order by name;
+➤ name[12,100,0]  ¦  type[12,10,0]  𝄀
+add2  ¦  FUNCTION  𝄀
+cat  ¦  AGGREGATE  𝄀
+s_b  ¦  AGGREGATE  𝄀
+s_u  ¦  AGGREGATE
+select g, s_b(a), s_u(a), cat(s) from t group by g order by g;
+➤ g[4,32,0]  ¦  s_b(a)[-5,64,0]  ¦  s_u(a)[-5,64,0]  ¦  cat(s)[-1,16383,0]  𝄀
+1  ¦  3  ¦  3  ¦  p:xy  𝄀
+2  ¦  5  ¦  5  ¦  p:z
+drop snapshot uda_cp_acc_snap;
+drop snapshot uda_cp_snap;
+drop account uda_cp_acc;
+drop database uda_cp_dst;

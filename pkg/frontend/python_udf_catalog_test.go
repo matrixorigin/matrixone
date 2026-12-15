@@ -1333,7 +1333,7 @@ const restoredHeadPageFixtureQuery = `with head_page as (
 			canonical_input_descriptor, return_descriptor, signature_key_schema_version,
 			signature_fingerprint, language, security_type
 		from mo_catalog.mo_user_defined_function
-		where lower(language) in ("python", "sql", "starlark", "jq") order by function_id limit 128)
+		where lower(language) in ("python", "sql", "starlark", "jq", "aggregate") order by function_id limit 128)
 		select cast(f.function_id as char), cast(f.active_revision as char), cast(f.namespace_version as char),
 		cast(coalesce(r.revision, 0) as char), cast(coalesce(r.namespace_version, 0) as char),
 		f.canonical_input_descriptor, f.return_descriptor,
@@ -1492,42 +1492,50 @@ func TestValidateRestoredSharedCatalogHeadsChecksSQLRevision(t *testing.T) {
 	)
 }
 
-func TestValidateRestoredSharedCatalogHeadsChecksStarlarkRevision(t *testing.T) {
+// An in-process head (Starlark, aggregate) binds its fingerprint to its
+// language and its active revision.
+func TestValidateRestoredSharedCatalogHeadsChecksInProcessRevision(t *testing.T) {
 	argTypes := `["bigint"]`
 	retType := "bigint"
-	body, err := function.EncodeStarlarkRoutineBody(function.NewStarlarkRoutineBody("", "def main(v): return v + 1"))
+	starlark, err := function.EncodeStarlarkRoutineBody(function.NewStarlarkRoutineBody("", "def main(v): return v + 1"))
 	require.NoError(t, err)
-	fingerprint, err := function.StarlarkRoutineFingerprint(body, argTypes, retType)
-	require.NoError(t, err)
-	sqlFingerprint, err := function.SQLRoutineFingerprint(body, argTypes, retType)
-	require.NoError(t, err)
-	newResult := func(body, digest, security string) *MysqlResultSet {
-		result := &MysqlResultSet{}
-		for index := 0; index < 16; index++ {
-			column := &MysqlColumn{}
-			column.SetName(fmt.Sprintf("column_%d", index))
-			column.SetColumnType(defines.MYSQL_TYPE_VAR_STRING)
-			result.AddColumn(column)
+	aggregate := `{"definition_schema_version":1,"stype":[{"oid":23,"width":64,"scale":-1}],"sfunc":{"builtin":"+"}}`
+	for _, c := range []struct{ language, body string }{
+		{string(tree.STARLARK), starlark},
+		{udf.LanguageAggregate, aggregate},
+	} {
+		fingerprint, err := function.InProcessRoutineFingerprint(c.language, c.body, argTypes, retType)
+		require.NoError(t, err)
+		sqlFingerprint, err := function.SQLRoutineFingerprint(c.body, argTypes, retType)
+		require.NoError(t, err)
+		newResult := func(body, digest, security string) *MysqlResultSet {
+			result := &MysqlResultSet{}
+			for index := 0; index < 16; index++ {
+				column := &MysqlColumn{}
+				column.SetName(fmt.Sprintf("column_%d", index))
+				column.SetColumnType(defines.MYSQL_TYPE_VAR_STRING)
+				result.AddColumn(column)
+			}
+			result.AddRow([]interface{}{
+				"46", "1", "1", "1", "1", "", "", "0", "",
+				argTypes, retType, body, c.language, digest,
+				security, security,
+			})
+			return result
 		}
-		result.AddRow([]interface{}{
-			"46", "1", "1", "1", "1", "", "", "0", "",
-			argTypes, retType, body, string(tree.STARLARK), digest,
-			security, security,
-		})
-		return result
-	}
-	validate := func(result *MysqlResultSet) error {
-		b := &backgroundExecTest{}
-		b.init()
-		b.sql2result[restoredHeadPageFixtureQuery] = result
-		return validateRestoredFunctionCatalogHeads(context.Background(), b, context.Background())
-	}
+		validate := func(result *MysqlResultSet) error {
+			b := &backgroundExecTest{}
+			b.init()
+			b.sql2result[restoredHeadPageFixtureQuery] = result
+			return validateRestoredFunctionCatalogHeads(context.Background(), b, context.Background())
+		}
 
-	require.NoError(t, validate(newResult(body, fingerprint, "DEFINER")))
-	require.ErrorContains(t, validate(newResult(body, sqlFingerprint, "DEFINER")),
-		"restored starlark function 46 head fingerprint does not match")
-	require.ErrorContains(t, validate(newResult(body, fingerprint, "INVOKER")),
-		"inconsistent security contract")
+		require.NoError(t, validate(newResult(c.body, fingerprint, "DEFINER")), c.language)
+		require.ErrorContains(t, validate(newResult(c.body, sqlFingerprint, "DEFINER")),
+			"restored "+c.language+" function 46 head fingerprint does not match")
+		require.ErrorContains(t, validate(newResult(c.body, fingerprint, "INVOKER")),
+			"inconsistent security contract")
+	}
 }
 
 func TestReadPythonRevisionRequiresPersistedIdentitySignature(t *testing.T) {

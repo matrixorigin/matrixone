@@ -856,10 +856,18 @@ SORTOP, PARALLEL, ordered-set aggregates and `agg(x ORDER BY y)`.
   regardless of arguments. An aggregate may not take a builtin function name.
   Scalar resolution (`ResolveUdf`) filters out `type='AGGREGATE'` rows, and
   aggregate resolution reads only those rows.
-- **Copy paths include aggregates:** clone database, account and database snapshot
-  restore, and `SHOW CREATE`/`SHOW FUNCTION STATUS`. Most of these copy
-  `mo_user_defined_function` rows wholesale, so the work is mainly tests plus the
-  language-specific queries, such as snapshot_catalog_restore.go's language list.
+- **Copy paths include aggregates:** clone database (within and across
+  accounts), account and database snapshot restore, and `SHOW FUNCTION STATUS`
+  (MatrixOne has no `SHOW CREATE FUNCTION`).
+  - Restore copies `mo_user_defined_function` rows wholesale. Its validation of
+    restored heads includes the `aggregate` language, whose revisions use the
+    in-process contract.
+  - Clone rebuilds each row; a row's type follows from its language, so a cloned
+    aggregate stays an AGGREGATE.
+  - Clone points a reference to a UDF of the source database at the target
+    database's copy, as it rewrites SQL function bodies; other references are
+    kept. The clone's dependency walker reads the same references, so an
+    aggregate whose UDF the clone omits is omitted too.
 - **Privileges.** These reuse the function rules: creating needs the privilege
   CREATE FUNCTION needs, and calling an aggregate checks the routine-level
   `EXECUTE` privilege (object type `objectTypeFunction`, authenticate.go:2639) on

@@ -13170,8 +13170,6 @@ type userDefinedFunctionDefinition struct {
 	lang                      string
 	sqlMode                   string
 	dbName                    string
-	// routineType is the row's type, FUNCTION when empty.
-	routineType string
 }
 
 // userDefinedFunctionArgumentTypes is the historical logical signature key
@@ -13390,9 +13388,11 @@ func persistUserDefinedFunction(
 	functionID *int64,
 ) error {
 	sqlMode := plan2.EscapeFormat(definition.sqlMode)
-	routineType := definition.routineType
-	if routineType == "" {
-		routineType = "FUNCTION"
+	// The row's type follows from its language, so every path that writes a
+	// definition (CREATE, clone) writes the same type.
+	routineType := "FUNCTION"
+	if strings.EqualFold(definition.lang, plan2.UdaLanguage) {
+		routineType = plan2.UdaRoutineType
 	}
 	securityType := "DEFINER"
 	if strings.EqualFold(definition.lang, string(tree.PYTHON)) {
