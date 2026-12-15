@@ -27,6 +27,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/query"
+	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
@@ -209,45 +210,36 @@ func init() {
 	gob.Register([]types.Float16{})
 }
 
-// The query service carries this snapshot only between CNs in the same
-// cluster. Values and their SQL types are copied without formatting SQL.
-func exportMigrationUserVars(ses *Session, supported bool) ([]byte, error) {
-	// Check after the routine's in-flight request gate. A SET in a
-	// multi-statement packet can be absent from the proxy's journal.
+// The proxy forwards UserDefinedVars as opaque bytes. Keep the read
+// minimum and evaluated values in one snapshot so a map-only decoder
+// rejects the transfer instead of silently dropping the read minimum.
+type migrationSnapshot struct {
+	LastCommitTS timestamp.Timestamp
+	UserVars     map[string]*UserDefinedVar
+}
+
+func exportMigrationSnapshot(ses *Session, supported bool) ([]byte, error) {
+	// Check after the routine's in-flight gate, including multi-statement SET.
 	if ses.hasSessionDefault.Load() {
 		return nil, moerr.GetOkExpectedNotSafeToStartTransfer()
 	}
+	snapshot := migrationSnapshot{LastCommitTS: ses.getLastCommitTS()}
 	ses.mu.Lock()
 	if !supported {
 		hasUserVars := len(ses.userDefinedVars) != 0
 		ses.mu.Unlock()
-		if hasUserVars {
+		if hasUserVars || !snapshot.LastCommitTS.IsEmpty() {
 			return nil, moerr.GetOkExpectedNotSafeToStartTransfer()
 		}
 		return nil, nil
 	}
-	vars := maps.Clone(ses.userDefinedVars)
+	snapshot.UserVars = maps.Clone(ses.userDefinedVars)
 	ses.mu.Unlock()
-	// Even an empty snapshot proves the source CN understands this protocol.
 	var data bytes.Buffer
-	if err := gob.NewEncoder(&data).Encode(vars); err != nil {
+	if err := gob.NewEncoder(&data).Encode(snapshot); err != nil {
 		return nil, err
 	}
 	return data.Bytes(), nil
-}
-
-func restoreMigrationUserVars(ses *Session, data []byte) error {
-	if len(data) == 0 {
-		return nil
-	}
-	vars := make(map[string]*UserDefinedVar)
-	if err := gob.NewDecoder(bytes.NewReader(data)).Decode(&vars); err != nil {
-		return err
-	}
-	ses.mu.Lock()
-	ses.userDefinedVars = vars
-	ses.mu.Unlock()
-	return nil
 }
 
 // Validate the whole SET before applying any assignments. In particular,

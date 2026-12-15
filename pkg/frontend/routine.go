@@ -632,7 +632,7 @@ func (rt *Routine) migrateConnectionFromWithContext(
 
 	ses := rt.getSession()
 	if resp == nil {
-		if _, err := exportMigrationUserVars(ses, false); err != nil {
+		if _, err := exportMigrationSnapshot(ses, false); err != nil {
 			return err
 		}
 		ses.userLevelLocksMigrated = true
@@ -671,11 +671,11 @@ func (rt *Routine) migrateConnectionFromWithContext(
 			return moerr.GetOkExpectedMigrationPolicyChanged()
 		}
 	}
-	userVars, err := exportMigrationUserVars(ses, userDefinedVarsSupported)
+	snapshot, err := exportMigrationSnapshot(ses, userDefinedVarsSupported)
 	if err != nil {
 		return err
 	}
-	resp.UserDefinedVars = userVars
+	resp.UserDefinedVars = snapshot
 	resp.PrepareStmts = prepared
 	resp.RoleState = roleState
 	resp.UserLevelLockReleaseSupported = true

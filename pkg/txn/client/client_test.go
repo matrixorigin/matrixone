@@ -2752,6 +2752,26 @@ func benchmarkTxnClientNewRollbackParallel(b *testing.B, parallelism int) {
 	b.StopTimer()
 }
 
+func TestFreshSnapshotsRespectSessionMinimum(t *testing.T) {
+	RunTxnTests(func(c TxnClient, _ rpc.TxnSender) {
+		ctx := t.Context()
+		now, _ := c.(*txnClient).clock.Now()
+		future := timestamp.Timestamp{PhysicalTime: now.PhysicalTime + int64(time.Hour), LogicalTime: 7}
+		for _, minimum := range []timestamp.Timestamp{{}, future} {
+			op, err := c.New(ctx, minimum)
+			require.NoError(t, err)
+			snapshot := op.SnapshotTS()
+			require.NoError(t, op.Rollback(ctx))
+			read, err := c.(ReadSnapshotClient).ReadSnapshot(ctx, minimum)
+			require.NoError(t, err)
+			for _, ts := range []timestamp.Timestamp{snapshot, read} {
+				require.True(t, ts.Greater(now), "fresh read must include local time")
+				require.True(t, ts.Greater(minimum), "read must include the remote commit")
+			}
+		}
+	}, WithTimestampWaiter(immediateTimestampWaiter{}))
+}
+
 func TestReadSnapshotAndFixedReadOnlyView(t *testing.T) {
 	tw := NewTimestampWaiter(runtime.DefaultRuntime().Logger())
 	defer tw.Close()

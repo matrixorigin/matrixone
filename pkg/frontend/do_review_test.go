@@ -15,7 +15,9 @@
 package frontend
 
 import (
+	"bytes"
 	"encoding/binary"
+	"encoding/gob"
 	"testing"
 	"time"
 
@@ -264,6 +266,34 @@ func TestSetNamesRejectsMismatchAtomicallyAndResetsDefault(t *testing.T) {
 	requireScalarText(t, scalarSQL(t, ses, wire, charsets), "utf8mb4/utf8mb4/utf8mb4/utf8mb4_0900_ai_ci")
 	scalarSQL(t, ses, wire, "set @names = 'user value'")
 	requireScalarText(t, scalarSQL(t, ses, wire, "select @names"), "user value")
+}
+
+func TestMigrationPreservesReadMinimumWithoutUserVariables(t *testing.T) {
+	source, _ := newScalarSQLTestSession(t, 45)
+	source.SetTenantInfo(getDefaultAccount())
+	dst, _ := newScalarSQLTestSession(t, 46)
+	dst.SetTenantInfo(getDefaultAccount())
+	rt := &Routine{mc: newMigrateController()}
+	rt.setSession(source)
+	ts := timestamp.Timestamp{PhysicalTime: 100, LogicalTime: 7}
+	source.updateLastCommitTS(ts)
+	exported := &query.MigrateConnFromResponse{}
+	require.ErrorIs(t, rt.migrateConnectionFromWithContext(t.Context(), exported, false), moerr.GetOkExpectedNotSafeToStartTransfer())
+	require.NoError(t, rt.migrateConnectionFromWithContext(t.Context(), exported, true))
+	req := &query.MigrateConnToRequest{ConnID: 46, RoleState: exported.RoleState, UserDefinedVars: exported.UserDefinedVars}
+	require.NoError(t, Migrate(t.Context(), dst, req))
+	require.Equal(t, ts, dst.getLastCommitTS())
+	dst.updateLastCommitTS(ts.Next())
+	require.NoError(t, Migrate(t.Context(), dst, req))
+	require.Equal(t, ts.Next(), dst.getLastCommitTS())
+
+	// A mixed-version transfer must not silently discard the minimum.
+	var legacy bytes.Buffer
+	var vars map[string]*UserDefinedVar
+	require.Error(t, gob.NewDecoder(bytes.NewReader(req.UserDefinedVars)).Decode(&vars))
+	require.NoError(t, gob.NewEncoder(&legacy).Encode(map[string]*UserDefinedVar{}))
+	req.UserDefinedVars = legacy.Bytes()
+	require.ErrorIs(t, Migrate(t.Context(), dst, req), moerr.GetOkExpectedNotSafeToStartTransfer())
 }
 
 func TestDoUserVariablesSurviveConnectionMigration(t *testing.T) {
