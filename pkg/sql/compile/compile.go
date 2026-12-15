@@ -7452,6 +7452,10 @@ func (c *Compile) compileBuildSideForBroadcastJoin(node *plan.Node, rs, buildSco
 			hb.MembershipGroup = addMembershipCollectors(node, rs[0], buildScopes, toEngineNode(c.currentCNWorker()), hb.ConsumesMembershipBatches())
 		}
 		buildScopes = []*Scope{c.newMergeScope(buildScopes)}
+		// The build reads its whole input before any probe, so merging delays no
+		// rows. A key filter leaves a scan a few rows per block: sent one by one,
+		// those batches make every scan worker wait on this one receiver.
+		mergeSmallInputBatches(buildScopes[0])
 	}
 
 	if len(rs) == 1 {
@@ -9560,11 +9564,7 @@ func (c *Compile) compileSinkNode(node *plan.Node, ss []*Scope, step int32) ([]*
 		rs = c.newMergeScope(ss)
 		// The source stores plain rows only: merge small batches in each
 		// producer pipeline, so all of them do not wait on this one scope.
-		for _, pre := range rs.PreScopes {
-			if conn, ok := pre.RootOp.(*connector.Connector); ok {
-				conn.MergeSmallBatches = true
-			}
-		}
+		mergeSmallInputBatches(rs)
 	} else if c.IsSingleScope(ss) {
 		rs = ss[0]
 	} else {
@@ -9665,6 +9665,17 @@ func (c *Compile) newMergeScope(ss []*Scope) *Scope {
 		j++
 	}
 	return rs
+}
+
+// mergeSmallInputBatches makes every pipeline that feeds the merge scope rs merge
+// its small batches before it sends them. The batches must be plain rows, and
+// rs must need its whole input before it produces anything.
+func mergeSmallInputBatches(rs *Scope) {
+	for _, pre := range rs.PreScopes {
+		if conn, ok := pre.RootOp.(*connector.Connector); ok {
+			conn.MergeSmallBatches = true
+		}
+	}
 }
 
 // newMergeTopScope connects one ordered stream from every input scope to a
