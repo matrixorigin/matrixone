@@ -605,6 +605,8 @@ func TestLegacySetMigrationPreservesDependencies(t *testing.T) {
 		readWait      = "SET interactive_timeout=@@session.wait_timeout"
 		computedWait  = "SET wait_timeout=100+100"
 		readZone      = "SET time_zone=@tz"
+		defaultColl   = "SET default_collation_for_utf8mb4='utf8mb4_general_ci'"
+		implicitNames = "SET NAMES utf8mb4"
 		migrationInit = "/* cloud_nonuser */ set transferred=1;"
 	)
 	cn := metadata.CNService{ServiceID: "s1", SQLAddress: "pipe"}
@@ -641,6 +643,12 @@ func TestLegacySetMigrationPreservesDependencies(t *testing.T) {
 				source:     []string{computedWait, wait100, computedWait},
 				raw:        []string{computedWait, wait100, computedWait},
 				systemOnly: []string{computedWait, wait100, computedWait},
+			},
+			{
+				name:       "implicit SET NAMES reads the default collation",
+				source:     []string{defaultColl, implicitNames, defaultColl},
+				raw:        []string{defaultColl, implicitNames, defaultColl},
+				systemOnly: []string{defaultColl, implicitNames, defaultColl},
 			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
@@ -699,6 +707,39 @@ func TestSetJournalSQLModeEquivalentPoolInit(t *testing.T) {
 			require.Equal(t, tc.want, cc.migration.systemSetVarStmts)
 			require.Equal(t, 2*wantBytes, cc.migration.journalBytes)
 			require.False(t, cc.tun.journalIncomplete.Load())
+		})
+	}
+}
+
+func TestSetJournalLiteralPoolInitByteLimit(t *testing.T) {
+	const mode = "SET @@session.sql_mode='NO_BACKSLASH_ESCAPES'"
+	const zone = `SET time_zone="+00:00"`
+	const names = "SET NAMES utf8mb4 COLLATE utf8mb4_unicode_ci"
+	for _, tc := range []struct {
+		name    string
+		repeats int
+		stmts   []string
+	}{
+		{"mode and double-quoted time zone", 600, []string{mode, zone}},
+		{"explicit charset and collation", 800, []string{names}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cc := &clientConn{tun: &tunnel{}}
+			for range tc.repeats {
+				for _, stmt := range tc.stmts {
+					trackSetForTest(t, cc, stmt)
+					cc.tun.trackServerResponse(makeOKPacket(8))
+				}
+			}
+			require.False(t, cc.migration.journalDropped)
+			require.False(t, cc.tun.journalIncomplete.Load())
+			require.Equal(t, tc.stmts, cc.migration.setVarStmts)
+			require.Equal(t, tc.stmts, cc.migration.systemSetVarStmts)
+			var wantBytes int
+			for _, stmt := range tc.stmts {
+				wantBytes += 2 * len(stmt)
+			}
+			require.Equal(t, wantBytes, cc.migration.journalBytes)
 		})
 	}
 }
@@ -1495,4 +1536,51 @@ func TestSetJournalByteLimit(t *testing.T) {
 		cc.tun.trackServerResponse(makeOKPacket(8))
 		require.Equal(t, migration{journalDropped: true}, cc.migration)
 	}
+}
+
+func TestSetJournalResetAfterOverflow(t *testing.T) {
+	cn := metadata.CNService{ServiceID: "s1", SQLAddress: "pipe"}
+	runTestWithQueryService(t, cn, func(cc *clientConn, _ string) {
+		cc.tun = &tunnel{cc: cc}
+		record := func(sql string) {
+			t.Helper()
+			trackSetForTest(t, cc, sql)
+			cc.tun.trackServerResponse(makeOKPacket(8))
+		}
+		largeSet := "SET @x='" + strings.Repeat("a", 8000) + "'"
+		for range maxSetJournalBytes/len(largeSet) + 1 {
+			record(largeSet)
+		}
+		require.True(t, cc.migration.journalDropped)
+		require.True(t, cc.tun.journalIncomplete.Load())
+
+		local, remote := net.Pipe()
+		defer remote.Close()
+		sc := &recordingMigrationServerConn{mockServerConn: newMockServerConn(local)}
+		defer sc.Close()
+		info := &pb.MigrateConnFromResponse{
+			Principal:            &pb.MigrateSessionPrincipal{},
+			LastAffectedRows:     7,
+			LastInsertIDExported: true,
+		}
+		require.ErrorIs(t, cc.migrateConnTo(sc, info), moerr.GetOkExpectedNotSafeToStartTransfer())
+		require.Empty(t, sc.statements)
+
+		reset := makePayloadPacket(0, byte(frontend.COM_RESET_CONNECTION))
+		cc.tun.trackClientRequest(reset)
+		cc.tun.trackServerResponse(makeErrPacket(8))
+		require.True(t, cc.migration.journalDropped)
+		require.True(t, cc.tun.journalIncomplete.Load())
+		cc.tun.trackClientRequest(reset)
+		cc.tun.trackServerResponse(makeOKPacket(8))
+		require.Equal(t, migration{}, cc.migration)
+		require.False(t, cc.tun.journalIncomplete.Load())
+
+		const zone = "SET time_zone='+00:00'"
+		record(zone)
+		require.Equal(t, []string{zone}, cc.migration.setVarStmts)
+		require.Equal(t, []string{zone}, cc.migration.systemSetVarStmts)
+		require.NoError(t, cc.migrateConnTo(sc, info))
+		require.Equal(t, []string{"/* cloud_nonuser */ set transferred=1;", zone}, sc.statements)
+	})
 }

@@ -260,7 +260,7 @@ type setVarEvent struct {
 	// Only the target's system-assignment filter may replay systemStmt,
 	// after it installs the evaluated user variables.
 	systemStmt string
-	// Only literal system assignments can participate in deduplication.
+	// Only literal writes without dependencies can participate in deduplication.
 	orderingBarrier bool
 	// A change of SQL mode controls how subsequent journal entries parse.
 	changesSQLMode bool
@@ -313,6 +313,16 @@ func makeSetVarEvent(stmt string, parsed *tree.SetVar, mode string) IEvent {
 
 func isLiteralSystemSet(set *tree.SetVar) bool {
 	for _, a := range set.Assignments {
+		if a.SetNames || a.CharsetRequest {
+			// SET NAMES without an explicit collation reads session or
+			// server defaults. Keep those reads in journal order.
+			_, literalCharset := a.Value.(*tree.NumVal)
+			_, literalCollation := a.Reserved.(*tree.NumVal)
+			if !literalCharset || (a.SetNames && !literalCollation) {
+				return false
+			}
+			continue
+		}
 		if !a.System {
 			return false
 		}
@@ -355,7 +365,19 @@ func sameSetTokens(sql string, parsedMode, alternateMode mysql.SQLModeFlags) boo
 	for {
 		token, value := parsed.Scan()
 		otherToken, otherValue := alternate.Scan()
-		if token != otherToken || parsed.Pos != alternate.Pos || (token != mysql.STRING && value != otherValue) {
+		if parsed.Pos != alternate.Pos {
+			return false
+		}
+		if token != otherToken {
+			// ANSI_QUOTES can reinterpret a single double-quoted string
+			// as a quoted name. With the same boundary and text it cannot
+			// introduce an assignment separator or a variable reference.
+			quotePair := token == mysql.STRING && otherToken == mysql.QUOTE_ID ||
+				token == mysql.QUOTE_ID && otherToken == mysql.STRING
+			if !quotePair || value != otherValue {
+				return false
+			}
+		} else if token != mysql.STRING && value != otherValue {
 			return false
 		}
 		switch token {

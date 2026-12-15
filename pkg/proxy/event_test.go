@@ -249,6 +249,11 @@ func TestSetJournalOrderingBarrierClassification(t *testing.T) {
 		{"SET wait_timeout=(SELECT 200)", true},
 		{"SET optimizer_hints=some_name", true},
 		{"SET NAMES utf8mb4", true},
+		{"SET NAMES utf8mb4 COLLATE DEFAULT", true},
+		{"SET NAMES DEFAULT", true},
+		{"SET NAMES utf8mb4 COLLATE utf8mb4_unicode_ci", false},
+		{"SET CHARSET utf8mb4", false},
+		{"SET CHARACTER SET utf8mb4", false},
 		{`SET optimizer_hints='C:\', time_zone=@zone, optimizer_hints='#fff'`, true},
 		{`SET optimizer_hints='C:\', wait_timeout=@@session.interactive_timeout, optimizer_hints='#fff'`, true},
 		{`SET optimizer_hints="C:\", wait_timeout=@@session.interactive_timeout, optimizer_hints="#fff"`, true},
@@ -269,6 +274,34 @@ func TestSetJournalOrderingBarrierClassification(t *testing.T) {
 			require.False(t, consumed)
 			require.IsType(t, &setVarEvent{}, event)
 			require.Equal(t, tc.orderingBarrier, event.(*setVarEvent).orderingBarrier)
+		})
+	}
+}
+
+func TestSetJournalAlternateDoubleQuoteTokens(t *testing.T) {
+	for _, tc := range []struct {
+		sql              string
+		ansiMatches      bool
+		noEscapesMatches bool
+	}{
+		{`SET time_zone="+00:00"`, true, true},
+		{`SET optimizer_hints="a""b"`, true, true},
+		{`SET optimizer_hints="@x, b=@@wait_timeout"`, true, true},
+		{`SET optimizer_hints="a\qb"`, false, true},
+		{`SET time_zone="a\", @x=1"`, false, false},
+		{`SET time_zone="a\", b=@@wait_timeout"`, false, false},
+	} {
+		t.Run(tc.sql, func(t *testing.T) {
+			require.Equal(t, tc.ansiMatches, sameSetTokens(tc.sql, 0, journalANSIQuotes))
+			require.Equal(t, tc.ansiMatches, sameSetTokens(tc.sql, journalANSIQuotes, 0))
+			require.Equal(t, tc.noEscapesMatches, sameSetTokens(tc.sql, 0, journalNoEscapes))
+			event, consumed := makeEvent(makeSimplePacket(tc.sql), nil)
+			require.False(t, consumed)
+			require.IsType(t, &setVarEvent{}, event)
+			set := event.(*setVarEvent)
+			barrier := !tc.ansiMatches || !tc.noEscapesMatches
+			require.Equal(t, barrier, set.orderingBarrier)
+			require.Equal(t, barrier, set.changesSQLMode)
 		})
 	}
 }
