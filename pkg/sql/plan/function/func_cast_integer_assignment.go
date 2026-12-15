@@ -101,6 +101,16 @@ func appendClampedIntegerAssignment[S, D constraints.Integer](proc *process.Proc
 	} else if bits < 64 {
 		maximum = (uint64(1) << bits) - 1
 	}
+	// Source signedness is fixed for the vector. Select conversion before the row loop.
+	var sourceZero S
+	sourceMagnitude := func(value S) (bool, uint64) {
+		return false, uint64(value)
+	}
+	if ^sourceZero < sourceZero {
+		sourceMagnitude = func(value S) (bool, uint64) {
+			return signedIntegerMagnitude(int64(value))
+		}
+	}
 	for row := 0; row < length; row++ {
 		value, isNull := source.GetValue(uint64(row))
 		if isNull {
@@ -109,7 +119,7 @@ func appendClampedIntegerAssignment[S, D constraints.Integer](proc *process.Proc
 			}
 			continue
 		}
-		negative, magnitude := integerAssignmentMagnitude(value)
+		negative, magnitude := sourceMagnitude(value)
 		clipped := negative && (!signed || magnitude > minimumMagnitude) ||
 			!negative && magnitude > maximum
 		var converted D
@@ -228,30 +238,6 @@ func binaryToIntegerAssignment[I constraints.Integer](ctx context.Context, proc 
 		}
 	}
 	return nil
-}
-
-func integerAssignmentMagnitude[S constraints.Integer](value S) (negative bool, magnitude uint64) {
-	switch v := any(value).(type) {
-	case int8:
-		return signedIntegerMagnitude(int64(v))
-	case int16:
-		return signedIntegerMagnitude(int64(v))
-	case types.MoYear:
-		return signedIntegerMagnitude(int64(v))
-	case int32:
-		return signedIntegerMagnitude(int64(v))
-	case int64:
-		return signedIntegerMagnitude(v)
-	case uint8:
-		return false, uint64(v)
-	case uint16:
-		return false, uint64(v)
-	case uint32:
-		return false, uint64(v)
-	case uint64:
-		return false, v
-	}
-	panic("unsupported integer assignment source")
 }
 
 func signedIntegerMagnitude(value int64) (bool, uint64) {
