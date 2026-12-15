@@ -802,6 +802,20 @@ func TestAlterTableInplaceColumnCollation(t *testing.T) {
 	}
 }
 
+func TestAlterTableInplaceModifyGeneratedColumnDependency(t *testing.T) {
+	mock := NewMockOptimizer(false)
+	const ddl = "CREATE TABLE t (c VARCHAR(10) COLLATE utf8mb4_unicode_ci, g VARCHAR(10) AS (c) STORED)"
+	built, err := buildSingleStmt(mock, t, ddl)
+	require.NoError(t, err)
+	table := built.GetDdl().GetCreateTable().GetTableDef()
+	table.Createsql = ddl
+	mock.ctxt.objects["t"] = &ObjectRef{SchemaName: "tpch", ObjName: "t"}
+	mock.ctxt.tables["t"] = table
+
+	_, err = buildSingleStmt(mock, t, "ALTER TABLE t MODIFY c VARCHAR(12), ALGORITHM=INPLACE")
+	require.ErrorContains(t, err, "Cannot modify column 'c': generated column 'g' depends on it")
+}
+
 func TestAlterTableAlgorithmValidation(t *testing.T) {
 	mock := NewMockOptimizer(false)
 

@@ -784,35 +784,75 @@ func TestShowColumnsANSIQuotesCollation(t *testing.T) {
 	mock := NewMockOptimizer(false)
 	addMockShowTable(t, mock, "ansi_collations", "ansi_collations", false, "")
 	table := mock.ctxt.tables["ansi_collations"]
-	table.Createsql = `CREATE TABLE ansi_collations ("pct%s" VARCHAR(10) COLLATE utf8mb4_unicode_ci)`
 	table.Cols = []*ColDef{{Name: "pct%s", Typ: plan.Type{Id: int32(types.T_varchar)}}}
 
-	built, err := runOneStmt(mock, t, "show full columns from ansi_collations")
-	require.NoError(t, err)
-	require.True(t, queryContainsStringLiteral(built.GetQuery(), "pct%s"))
-	require.True(t, queryContainsStringLiteral(built.GetQuery(), "utf8mb4_unicode_ci"))
+	for _, tc := range []struct{ mode, column string }{
+		{"ordinary", "`pct%s` VARCHAR(10) COLLATE utf8mb4_unicode_ci"},
+		{"ansi_quotes", `"pct%s" VARCHAR(10) COLLATE utf8mb4_unicode_ci`},
+		{"no_backslash_escapes", "`pct%s` VARCHAR(10) COLLATE utf8mb4_unicode_ci COMMENT 'x\\'"},
+		{"ansi_quotes_no_backslash_escapes", `"pct%s" VARCHAR(10) COLLATE utf8mb4_unicode_ci COMMENT 'x\'`},
+	} {
+		t.Run(tc.mode, func(t *testing.T) {
+			table.Createsql = "CREATE TABLE ansi_collations (" + tc.column + ")"
+			built, err := runOneStmt(mock, t, "show full columns from ansi_collations")
+			require.NoError(t, err)
+			require.True(t, queryContainsStringLiteral(built.GetQuery(), "pct%s"))
+			require.True(t, queryContainsStringLiteral(built.GetQuery(), "utf8mb4_unicode_ci"))
+		})
+	}
 }
 
 func TestShowCreateDeclaredColumnCollation(t *testing.T) {
 	mock := NewMockOptimizer(false)
-	const ddl = "CREATE TABLE replay_collation (c VARCHAR(10) COLLATE utf8mb4_unicode_ci, implicit VARCHAR(10)) COLLATE utf8mb4_general_ci"
+	const ddl = "CREATE TABLE replay_collation (c VARCHAR(10) COLLATE utf8mb4_unicode_ci, " +
+		"same_default VARCHAR(10) COLLATE UTF8MB4_GENERAL_CI, implicit VARCHAR(10)) " +
+		"DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci"
 	built, err := runOneStmt(mock, t, ddl)
 	require.NoError(t, err)
 	table := built.GetDdl().GetCreateTable().GetTableDef()
 	table.Createsql = ddl
 
-	rendered, parsed, err := ConstructCreateTableSQL(&mock.ctxt, table, nil, false, nil)
+	rendered, parsed, err := constructShowCreateTableSQL(&mock.ctxt, table, nil)
 	require.NoError(t, err)
 	defer parsed.Free()
 	require.Contains(t, rendered, "`c` varchar(10) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci")
+	require.Contains(t, rendered, "`same_default` varchar(10) DEFAULT NULL")
 	require.Contains(t, rendered, "`implicit` varchar(10) DEFAULT NULL")
+	require.Contains(t, rendered, "DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci")
 
 	replayed, err := BuildPlan(&mock.ctxt, parsed, false)
 	require.NoError(t, err)
 	replayedTable := replayed.GetDdl().GetCreateTable().GetTableDef()
 	replayedTable.Createsql = rendered
-	require.Equal(t, "case col.attname when 'c' then 'utf8mb4_unicode_ci' when 'implicit' then 'utf8mb4_general_ci' else null end",
+	require.Equal(t, "case col.attname when 'c' then 'utf8mb4_unicode_ci' when 'same_default' then 'utf8mb4_general_ci' when 'implicit' then 'utf8mb4_general_ci' else null end",
 		showColumnCollationSQL(t.Context(), replayedTable))
+}
+
+func TestShowCreateImplicitTableCollationReplay(t *testing.T) {
+	mock := NewMockOptimizer(false)
+	const ddl = `CREATE TABLE ansi_collation ("pct%s" VARCHAR(10) COLLATE utf8mb4_unicode_ci, plain VARCHAR(10))`
+	source, err := mysql.ParseOneWithSQLMode(t.Context(), ddl, 1, "ANSI_QUOTES")
+	require.NoError(t, err)
+	defer source.Free()
+	built, err := BuildPlan(&mock.ctxt, source, false)
+	require.NoError(t, err)
+	table := built.GetDdl().GetCreateTable().GetTableDef()
+	table.Createsql = ddl
+	require.Equal(t, uint32(types.EnumCollationUTF8Bin), table.DefaultCharset)
+
+	rendered, parsed, err := constructShowCreateTableSQL(&mock.ctxt, table, nil)
+	require.NoError(t, err)
+	defer parsed.Free()
+	require.NotContains(t, rendered, "DEFAULT CHARACTER SET")
+	require.Contains(t, rendered, "`pct%s` varchar(10) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci")
+
+	replayed, err := BuildPlan(&mock.ctxt, parsed, false)
+	require.NoError(t, err)
+	replayedTable := replayed.GetDdl().GetCreateTable().GetTableDef()
+	replayedTable.Createsql = rendered
+	const want = "case col.attname when 'pct%s' then 'utf8mb4_unicode_ci' when 'plain' then 'utf8_bin' else null end"
+	require.Equal(t, want, showColumnCollationSQL(t.Context(), table))
+	require.Equal(t, want, showColumnCollationSQL(t.Context(), replayedTable))
 }
 
 func TestStrToDateRuntimeFormatType(t *testing.T) {

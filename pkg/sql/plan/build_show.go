@@ -150,7 +150,7 @@ func buildShowCreateTable(stmt *tree.ShowCreateTable, ctx CompilerContext) (*Pla
 		tableDef = &newTableDef
 	}
 
-	ddlStr, _, err := ConstructCreateTableSQL(ctx, tableDef, snapshot, false, nil)
+	ddlStr, _, err := constructShowCreateTableSQL(ctx, tableDef, snapshot)
 	if err != nil {
 		return nil, err
 	}

@@ -103,14 +103,14 @@ name VARCHAR(100)
 );
 SHOW CREATE TABLE t_default;
 Table    Create Table
-t_default    CREATE TABLE `t_default` (\n  `id` int NOT NULL,\n  `name` varchar(100) DEFAULT NULL,\n  PRIMARY KEY (`id`)\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+t_default    CREATE TABLE `t_default` (\n  `id` int NOT NULL,\n  `name` varchar(100) DEFAULT NULL,\n  PRIMARY KEY (`id`)\n)
 CREATE TABLE t_utf8 (
 id INT PRIMARY KEY,
 name VARCHAR(100)
 ) CHARACTER SET utf8;
 SHOW CREATE TABLE t_utf8;
 Table    Create Table
-t_utf8    CREATE TABLE `t_utf8` (\n  `id` int NOT NULL,\n  `name` varchar(100) DEFAULT NULL,\n  PRIMARY KEY (`id`)\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+t_utf8    CREATE TABLE `t_utf8` (\n  `id` int NOT NULL,\n  `name` varchar(100) DEFAULT NULL,\n  PRIMARY KEY (`id`)\n) DEFAULT CHARACTER SET `utf8`
 CREATE TABLE t_utf8mb4_bin (
 id INT PRIMARY KEY,
 name VARCHAR(100)
@@ -142,7 +142,7 @@ name_utf8mb4_general VARCHAR(100) CHARACTER SET utf8mb4 COLLATE utf8mb4_general_
 );
 SHOW CREATE TABLE t_column_charset;
 Table    Create Table
-t_column_charset    CREATE TABLE `t_column_charset` (\n  `id` int NOT NULL,\n  `name_default` varchar(100) DEFAULT NULL,\n  `name_utf8` varchar(100) DEFAULT NULL,\n  `name_utf8mb4` varchar(100) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin DEFAULT NULL,\n  `name_utf8mb4_bin` varchar(100) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin DEFAULT NULL,\n  `name_utf8mb4_general` varchar(100) CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci DEFAULT NULL,\n  PRIMARY KEY (`id`)\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+t_column_charset    CREATE TABLE `t_column_charset` (\n  `id` int NOT NULL,\n  `name_default` varchar(100) DEFAULT NULL,\n  `name_utf8` varchar(100) DEFAULT NULL,\n  `name_utf8mb4` varchar(100) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin DEFAULT NULL,\n  `name_utf8mb4_bin` varchar(100) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin DEFAULT NULL,\n  `name_utf8mb4_general` varchar(100) CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci DEFAULT NULL,\n  PRIMARY KEY (`id`)\n)
 DESC t_column_charset;
 Field    Type    Null    Key    Default    Extra    Comment
 id    INT(32)    NO    PRI    null        
@@ -506,12 +506,12 @@ name VARCHAR(100)
 ALTER TABLE t_alter CHARACTER SET utf8mb4;
 SHOW CREATE TABLE t_alter;
 Table    Create Table
-t_alter    CREATE TABLE `t_alter` (\n  `id` int NOT NULL,\n  `name` varchar(100) DEFAULT NULL,\n  PRIMARY KEY (`id`)\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+t_alter    CREATE TABLE `t_alter` (\n  `id` int NOT NULL,\n  `name` varchar(100) DEFAULT NULL,\n  PRIMARY KEY (`id`)\n)
 ALTER TABLE t_alter COLLATE utf8mb4_bin;
 invalid input: unsupported alter option in inplace mode: Collate = utf8mb4_bin
 SHOW CREATE TABLE t_alter;
 Table    Create Table
-t_alter    CREATE TABLE `t_alter` (\n  `id` int NOT NULL,\n  `name` varchar(100) DEFAULT NULL,\n  PRIMARY KEY (`id`)\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+t_alter    CREATE TABLE `t_alter` (\n  `id` int NOT NULL,\n  `name` varchar(100) DEFAULT NULL,\n  PRIMARY KEY (`id`)\n)
 ALTER TABLE t_alter MODIFY COLUMN name VARCHAR(100) CHARACTER SET utf8mb4;
 SHOW CREATE TABLE t_alter;
 ➤ Table[12,-1,0]  ¦  Create Table[12,-1,0]  𝄀
@@ -519,14 +519,14 @@ t_alter  ¦  CREATE TABLE `t_alter` (
   `id` int NOT NULL,
   `name` varchar(100) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin DEFAULT NULL,
   PRIMARY KEY (`id`)
-) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+)
 INSERT INTO t_alter VALUES (1, '😀');
 ALTER TABLE t_alter MODIFY COLUMN name LONGTEXT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin COMMENT 'Publish Error Message';
 SHOW CREATE TABLE t_alter;
 ➤ Table[12,-1,0]  ¦  Create Table[12,-1,0]  𝄀
 t_alter  ¦  CREATE TABLE `t_alter` (
   `id` int NOT NULL,
-  `name` text CHARACTER SET utf8mb4 COLLATE utf8mb4_bin DEFAULT NULL COMMENT 'Publish Error Message',
+  `name` text DEFAULT NULL COMMENT 'Publish Error Message',
   PRIMARY KEY (`id`)
 ) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 SHOW FULL COLUMNS FROM t_alter LIKE 'name';

@@ -4761,20 +4761,13 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext) (*Plan, 
 
 			// update new column info to copy_table_def
 			original := FindColumn(tableDef.Cols, opt.NewColumn.Name.ColName())
-			err := updateNewColumnInTableDef(
-				ctx,
-				alterTable.CopyTableDef,
-				original,
-				opt.NewColumn,
-				opt.Position,
-			)
-			if err != nil {
+			if err := ModifyColumn(ctx, alterTable, opt); err != nil {
 				return nil, err
 			}
 			if len(tableDef.RefChildTbls) != 0 || len(tableDef.Fkeys) != 0 {
 				target := FindColumn(alterTable.CopyTableDef.Cols, original.Name)
 				if !alterCopyTypeValueUnchanged(original, target, false) {
-					err = checkAlterReferencedColumnChanges(ctx, tableDef, map[uint64]alterReferencedColumn{
+					err := checkAlterReferencedColumnChanges(ctx, tableDef, map[uint64]alterReferencedColumn{
 						original.ColId: {source: original, target: target},
 					})
 					if err != nil {

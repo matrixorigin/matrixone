@@ -789,7 +789,7 @@ func refreshInplaceCreateSQL(ctx CompilerContext, table *TableDef, collations ma
 	// The replay renderer normally includes the typed ENUM/SET default. Keep
 	// the original table declaration so implicit text columns keep their
 	// SHOW FULL COLUMNS collation when this metadata is read back.
-	sql, stmt, err := constructCreateTableSQLWithFormat(ctx, table, nil, false, nil, true, false, "", collations, &tableDefault)
+	sql, stmt, err := constructCreateTableSQLWithFormat(ctx, table, nil, false, nil, true, false, "", collations, &tableDefault, false)
 	if err != nil {
 		return err
 	}

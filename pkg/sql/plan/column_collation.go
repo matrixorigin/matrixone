@@ -58,12 +58,16 @@ func declaredColumnCollations(ctx context.Context, table *TableDef) (map[string]
 		!strings.Contains(sql, "charset") && !strings.Contains(sql, "character") {
 		return nil, enumDDLDefault{}
 	}
-	stmt, err := parsers.ParseOne(ctx, dialect.MYSQL, table.Createsql, 1)
-	if err != nil {
-		stmt, err = parsers.ParseOneWithSQLMode(ctx, dialect.MYSQL, table.Createsql, 1, "ANSI_QUOTES")
-		if err != nil {
-			return nil, enumDDLDefault{}
+	var stmt tree.Statement
+	for _, mode := range [...]string{"", "ANSI_QUOTES", "NO_BACKSLASH_ESCAPES", "ANSI_QUOTES,NO_BACKSLASH_ESCAPES"} {
+		parsed, err := parsers.ParseOneWithSQLMode(ctx, dialect.MYSQL, table.Createsql, 1, mode)
+		if err == nil {
+			stmt = parsed
+			break
 		}
+	}
+	if stmt == nil {
+		return nil, enumDDLDefault{}
 	}
 	defer stmt.Free()
 	create, ok := stmt.(*tree.CreateTable)

@@ -102,12 +102,7 @@ func ModifyColumn(
 		return err
 	}
 
-	err := updateNewColumnInTableDef(cctx, tableDef, oCol, nColSpec, nPos)
-	if err != nil {
-		return err
-	}
-
-	return nil
+	return updateNewColumnInTableDef(cctx, tableDef, oCol, nColSpec, nPos)
 }
 
 // modifyColPosition Check the position information of the newly formed column

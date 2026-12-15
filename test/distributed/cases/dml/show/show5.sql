@@ -69,9 +69,24 @@ SELECT c2 FROM inplace_collation;
 SET @show5_saved_sql_mode = @@sql_mode;
 SET sql_mode = 'ANSI_QUOTES';
 CREATE TABLE ansi_collation ("pct%s" VARCHAR(10) COLLATE utf8mb4_unicode_ci, plain VARCHAR(10));
-SET sql_mode = @show5_saved_sql_mode;
+SET sql_mode = '';
 SHOW FULL COLUMNS FROM ansi_collation;
 SHOW CREATE TABLE ansi_collation;
+CREATE TABLE ansi_collation_replay (
+  `pct%s` varchar(10) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci DEFAULT NULL,
+  `plain` varchar(10) DEFAULT NULL
+);
+SHOW FULL COLUMNS FROM ansi_collation_replay;
+
+SET sql_mode = 'ANSI_QUOTES,NO_BACKSLASH_ESCAPES';
+SET @ansi_comment_ddl = CONCAT('CREATE TABLE ansi_comment ("pct%s" VARCHAR(10) COLLATE utf8mb4_unicode_ci COMMENT ',
+  CHAR(39), 'x', CHAR(92), CHAR(39), ')');
+PREPARE ansi_comment_stmt FROM @ansi_comment_ddl;
+EXECUTE ansi_comment_stmt;
+DEALLOCATE PREPARE ansi_comment_stmt;
+SET sql_mode = '';
+SHOW FULL COLUMNS FROM ansi_comment;
+SET sql_mode = @show5_saved_sql_mode;
 CREATE TEMPORARY TABLE temp_floats (`pct%s` DOUBLE, f FLOAT, p FLOAT(16), s DOUBLE(8,2));
 DESC temp_floats;
 DROP TEMPORARY TABLE temp_floats;

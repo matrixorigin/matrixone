@@ -42,8 +42,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/util"
 )
 
-// ConstructCreateTableSQL renders CREATE TABLE for replay in the caller's
-// session mode. Internal DDL reconstruction uses constructCreateTableSQL.
+// ConstructCreateTableSQL renders replay DDL with the catalog's stored defaults.
 func ConstructCreateTableSQL(
 	ctx CompilerContext,
 	tableDef *plan.TableDef,
@@ -58,7 +57,12 @@ func ConstructCreateTableSQL(
 		sqlMode = *parserSQLModeFromContext(ctx)
 	}
 	columnCollations, _ := declaredColumnCollations(parseCtx, tableDef)
-	return constructCreateTableSQLWithFormat(ctx, tableDef, snapshot, useDbName, cloneStmt, true, false, sqlMode, columnCollations, nil)
+	return constructCreateTableSQLWithFormat(ctx, tableDef, snapshot, useDbName, cloneStmt, true, false, sqlMode, columnCollations, nil, false)
+}
+
+func constructShowCreateTableSQL(ctx CompilerContext, tableDef *plan.TableDef, snapshot *Snapshot) (string, tree.Statement, error) {
+	columnCollations, tableDefault := declaredColumnCollations(ctx.GetContext(), tableDef)
+	return constructCreateTableSQLWithFormat(ctx, tableDef, snapshot, false, nil, true, false, *parserSQLModeFromContext(ctx), columnCollations, &tableDefault, true)
 }
 
 func constructCreateTableSQL(
@@ -76,14 +80,14 @@ func constructCreateTableSQL(
 	if columnCollations == nil {
 		columnCollations, _ = declaredColumnCollations(ctx.GetContext(), tableDef)
 	}
-	return constructCreateTableSQLWithFormat(ctx, tableDef, snapshot, useDbName, cloneStmt, includeChecks, false, "", columnCollations, nil)
+	return constructCreateTableSQLWithFormat(ctx, tableDef, snapshot, useDbName, cloneStmt, includeChecks, false, "", columnCollations, nil, false)
 }
 
 // ConstructCreateTableSQLForSchemaHash preserves the 4.2 persisted DUMP
 // fingerprint. This is hash input, not executable DDL: its legacy default
 // escaping must not change when SHOW CREATE becomes replayable (#31066).
 func ConstructCreateTableSQLForSchemaHash(tableDef *plan.TableDef) (string, error) {
-	sql, _, err := constructCreateTableSQLWithFormat(nil, tableDef, nil, false, nil, true, true, "", nil, nil)
+	sql, _, err := constructCreateTableSQLWithFormat(nil, tableDef, nil, false, nil, true, true, "", nil, nil, false)
 	return sql, err
 }
 
@@ -98,9 +102,14 @@ func constructCreateTableSQLWithFormat(
 	sqlMode string,
 	columnCollations map[string]string,
 	savedTableDefault *enumDDLDefault,
+	omitRedundantCollations bool,
 ) (string, tree.Statement, error) {
 	var err error
 	var createStr string
+	var redundantCollation string
+	if omitRedundantCollations {
+		redundantCollation = savedTableDefault.collation
+	}
 	noBackslashEscapes := mysql.ParseSQLModeFlags(sqlMode).Has(mysql.SQLModeNoBackslashEscapes)
 	// Match the parser to the rendering mode. In 4.2 getRewriteSQLStmt always
 	// parses ordinary mode, which would corrupt a NO_BACKSLASH_ESCAPES AST.
@@ -211,9 +220,11 @@ func constructCreateTableSQLWithFormat(
 		if !legacySchemaHash {
 			name := columnCollations[col.Name]
 			if _, supported := textColumnCollationScale(name); name != "" && supported && supportsColumnCharset(&col.Typ) {
-				buf.WriteString(" CHARACTER SET utf8mb4 COLLATE " + name)
+				if !strings.EqualFold(name, redundantCollation) {
+					buf.WriteString(" CHARACTER SET utf8mb4 COLLATE " + name)
+				}
 			} else {
-				buf.WriteString(ColumnCharsetClause(&col.Typ))
+				buf.WriteString(columnCharsetClause(&col.Typ, redundantCollation))
 			}
 		}
 
@@ -932,6 +943,13 @@ func constructCreateTableSQLWithFormat(
 }
 
 func formatDeclaredTableDefault(d enumDDLDefault) string {
+	// Keep the canonical spelling for the built-in ENUM/SET defaults.
+	for _, id := range [...]uint32{types.EnumCollationUTF8Bin, types.EnumCollationGeneralCI} {
+		name := types.EnumCollationName(id)
+		if strings.EqualFold(d.collation, name) && (d.charset == "" || strings.EqualFold(d.charset, "utf8mb4")) {
+			return " DEFAULT CHARACTER SET utf8mb4 COLLATE " + name
+		}
+	}
 	var clause string
 	if d.charset != "" {
 		clause = " DEFAULT CHARACTER SET " + sqlquote.Ident(d.charset)
@@ -1215,13 +1233,18 @@ func skipBlockComment(s string, start int) int {
 
 // ColumnCharsetClause returns the explicit charset clause with its leading space.
 func ColumnCharsetClause(typ *plan.Type) string {
+	return columnCharsetClause(typ, "")
+}
+
+func columnCharsetClause(typ *plan.Type, redundantCollation string) string {
+	var name string
 	if isEnumOrSetPlanType(typ) {
-		if name := types.EnumCollationName(typ.EnumCollation); name != "" {
-			return " CHARACTER SET utf8mb4 COLLATE " + name
-		}
+		name = types.EnumCollationName(typ.EnumCollation)
+	} else if hasExplicitUTF8MB4Bin(typ) {
+		name = "utf8mb4_bin"
 	}
-	if hasExplicitUTF8MB4Bin(typ) {
-		return " CHARACTER SET utf8mb4 COLLATE utf8mb4_bin"
+	if name != "" && !strings.EqualFold(name, redundantCollation) {
+		return " CHARACTER SET utf8mb4 COLLATE " + name
 	}
 	return ""
 }

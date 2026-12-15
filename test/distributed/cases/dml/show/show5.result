@@ -161,14 +161,33 @@ AbC
 SET @show5_saved_sql_mode = @@sql_mode;
 SET sql_mode = 'ANSI_QUOTES';
 CREATE TABLE ansi_collation ("pct%s" VARCHAR(10) COLLATE utf8mb4_unicode_ci, plain VARCHAR(10));
-SET sql_mode = @show5_saved_sql_mode;
+SET sql_mode = '';
 SHOW FULL COLUMNS FROM ansi_collation;
 Field    Type    Collation    Null    Key    Default    Extra    Privileges    Comment
 pct%s    VARCHAR(10)    utf8mb4_unicode_ci    YES        null        select,insert,update,references
 plain    VARCHAR(10)    utf8_bin    YES        null        select,insert,update,references
 SHOW CREATE TABLE ansi_collation;
 Table    Create Table
-ansi_collation    CREATE TABLE `ansi_collation` (\n  `pct%s` varchar(10) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci DEFAULT NULL,\n  `plain` varchar(10) DEFAULT NULL\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+ansi_collation    CREATE TABLE `ansi_collation` (\n  `pct%s` varchar(10) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci DEFAULT NULL,\n  `plain` varchar(10) DEFAULT NULL\n)
+CREATE TABLE ansi_collation_replay (
+`pct%s` varchar(10) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci DEFAULT NULL,
+`plain` varchar(10) DEFAULT NULL
+);
+SHOW FULL COLUMNS FROM ansi_collation_replay;
+Field    Type    Collation    Null    Key    Default    Extra    Privileges    Comment
+pct%s    VARCHAR(10)    utf8mb4_unicode_ci    YES        null        select,insert,update,references
+plain    VARCHAR(10)    utf8_bin    YES        null        select,insert,update,references
+SET sql_mode = 'ANSI_QUOTES,NO_BACKSLASH_ESCAPES';
+SET @ansi_comment_ddl = CONCAT('CREATE TABLE ansi_comment ("pct%s" VARCHAR(10) COLLATE utf8mb4_unicode_ci COMMENT ',
+CHAR(39), 'x', CHAR(92), CHAR(39), ')');
+PREPARE ansi_comment_stmt FROM @ansi_comment_ddl;
+EXECUTE ansi_comment_stmt;
+DEALLOCATE PREPARE ansi_comment_stmt;
+SET sql_mode = '';
+SHOW FULL COLUMNS FROM ansi_comment;
+Field    Type    Collation    Null    Key    Default    Extra    Privileges    Comment
+pct%s    VARCHAR(10)    utf8mb4_unicode_ci    YES        null        select,insert,update,references    x\
+SET sql_mode = @show5_saved_sql_mode;
 CREATE TEMPORARY TABLE temp_floats (`pct%s` DOUBLE, f FLOAT, p FLOAT(16), s DOUBLE(8,2));
 DESC temp_floats;
 Field    Type    Null    Key    Default    Extra    Comment

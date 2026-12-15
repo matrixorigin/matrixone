@@ -166,9 +166,8 @@ func Test_buildTestShowCreateTable(t *testing.T) {
 				t.Fatalf("test name:%v, err: %+v, sql=%v", tt.name, err, tt.sql)
 			}
 
-			want := tt.want + " DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin"
-			if want != got {
-				t.Errorf("buildShow failed. \nExpected/Got:\n%s\n%s", want, got)
+			if tt.want != got {
+				t.Errorf("buildShow failed. \nExpected/Got:\n%s\n%s", tt.want, got)
 			}
 		})
 	}
@@ -190,9 +189,9 @@ func Test_buildShowCreateTableSpatialIndex(t *testing.T) {
 	})
 
 	var snapshot *plan.Snapshot
-	got, _, err := ConstructCreateTableSQL(&mock.ctxt, tableDef, snapshot, false, nil)
+	got, _, err := constructShowCreateTableSQL(&mock.ctxt, tableDef, snapshot)
 	require.NoError(t, err)
-	require.Equal(t, "CREATE TABLE `spatial_src` (\n  `id` int NOT NULL,\n  `g` point NOT NULL,\n  PRIMARY KEY (`id`),\n  SPATIAL KEY `idx_g` (`g`)\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin", got)
+	require.Equal(t, "CREATE TABLE `spatial_src` (\n  `id` int NOT NULL,\n  `g` point NOT NULL,\n  PRIMARY KEY (`id`),\n  SPATIAL KEY `idx_g` (`g`)\n)", got)
 }
 
 func TestShowCreateTablePreservesIndexPrefixLengths(t *testing.T) {
@@ -590,9 +589,8 @@ func Test_SingleShowCreateTable(t *testing.T) {
 				t.Fatalf("test name:%v, err: %+v, sql=%v", tt.name, err, tt.sql)
 			}
 
-			want := tt.want + " DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin"
-			if want != got {
-				t.Errorf("buildShow failed. \nExpected/Got:\n%s\n%s", want, got)
+			if tt.want != got {
+				t.Errorf("buildShow failed. \nExpected/Got:\n%s\n%s", tt.want, got)
 			}
 		})
 	}
@@ -625,7 +623,7 @@ func buildTestShowCreateTable(sql string) (string, error) {
 	}
 
 	var snapshot *plan.Snapshot
-	showSQL, _, err := ConstructCreateTableSQL(&mock.ctxt, tableDef, snapshot, false, nil)
+	showSQL, _, err := constructShowCreateTableSQL(&mock.ctxt, tableDef, snapshot)
 	if err != nil {
 		return "", err
 	}
