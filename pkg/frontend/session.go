@@ -20,6 +20,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"runtime"
 	"strconv"
@@ -821,11 +822,12 @@ func (e errInfo) length() int {
 	return len(e.records)
 }
 
+func (e *errInfo) addConditions(total uint64) {
+	e.total += min(total, math.MaxUint64-e.total)
+}
+
 func (e *errInfo) warningCount() uint16 {
-	if e.total >= uint64(^uint16(0)) {
-		return ^uint16(0)
-	}
-	return uint16(e.total)
+	return uint16(min(e.total, math.MaxUint16))
 }
 
 func NewSession(
@@ -1349,6 +1351,7 @@ func (ses *Session) appendErrorDiagnostic(code uint16, msg string) {
 	if info == nil {
 		return
 	}
+	info.addConditions(1)
 	info.maxCnt = limit
 	if info.sealed || len(info.records) >= limit {
 		return
@@ -1429,11 +1432,7 @@ func (ses *Session) PublishWarningDiagnosticBatch(batch *process.WarningDiagnost
 	info := ses.errInfo
 	previouslySealed := info.sealed
 	info.sealed = info.sealed || sealed
-	if ^uint64(0)-info.total < total {
-		info.total = ^uint64(0)
-	} else {
-		info.total += total
-	}
+	info.addConditions(total)
 	for _, record := range records {
 		recordCharge := process.WarningDiagnosticRecordBytes(record.Message)
 		if !previouslySealed && len(info.records) < info.maxCnt {
@@ -1464,6 +1463,15 @@ func (ses *Session) statementWarningCount() uint16 {
 		return 0
 	}
 	return ses.errInfo.warningCount()
+}
+
+func (ses *Session) statementWarningTotal() uint64 {
+	ses.mu.Lock()
+	defer ses.mu.Unlock()
+	if ses.errInfo == nil {
+		return 0
+	}
+	return ses.errInfo.total
 }
 
 func (ses *Session) diagnosticsSnapshot() errInfo {

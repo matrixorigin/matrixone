@@ -117,7 +117,8 @@ func (proc *Process) NewNoContextChildProc(dataEntryCount int) *Process {
 		// esql_tvf/sql_tvf foreign connection cache, Kafka scan progress)
 		// through proc.GetSession(). A remote proc is built from scratch on
 		// the receiving CN and correctly keeps a nil session.
-		Session: proc.Session,
+		Session:              proc.Session,
+		InsertWarningRowBase: proc.InsertWarningRowBase,
 	}
 	child.SetWarningDiagnosticBatch(proc.GetWarningDiagnosticBatch())
 

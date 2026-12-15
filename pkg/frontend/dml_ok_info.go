@@ -21,7 +21,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/util"
 )
 
-func dmlOKInfo(stmt tree.Statement, result *util.RunResult, warnings uint16) string {
+func dmlOKInfo(stmt tree.Statement, result *util.RunResult, warnings uint64) string {
 	if result == nil {
 		return ""
 	}
@@ -44,7 +44,7 @@ func dmlOKInfo(stmt tree.Statement, result *util.RunResult, warnings uint16) str
 	return ""
 }
 
-func insertOKInfo(rows *tree.Select, result *util.RunResult, warnings uint16, ignore, replace bool) string {
+func insertOKInfo(rows *tree.Select, result *util.RunResult, warnings uint64, ignore, replace bool) string {
 	if rows == nil {
 		return ""
 	}

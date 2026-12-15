@@ -851,11 +851,10 @@ func (preInsertUnique *PreInsertUnique) claimDirectInserts(proc *process.Process
 func (preInsertUnique *PreInsertUnique) finishODKUAction(proc *process.Process, weight uint64) error {
 	a, c := preInsertUnique.ctr.actions, preInsertUnique.PreInsertCtx.OdkuActions
 	preInsertUnique.ctr.lastOrdinal = vector.GetFixedAtNoTypeCheck[int64](a.source.Vecs[c.SourceOrdinal.GetCol().ColPos], a.sourceRow)
-	// Count the action before mapping a matched no-op to the same wire
-	// weight as an insert. FOUND_ROWS reports touched duplicates, otherwise
-	// only actually updated duplicates contribute to the info string.
+	// INSERT SELECT reports only changed duplicates in the OK info. VALUES
+	// also reports unchanged matches when CLIENT_FOUND_ROWS is negotiated.
 	a.records++
-	if weight == 2 || (weight == 0 && preInsertUnique.CountMatchedNoops) {
+	if weight == 2 || (weight == 0 && preInsertUnique.CountMatchedNoopsAsDuplicates) {
 		a.duplicates++
 	}
 	if weight == 0 && preInsertUnique.CountMatchedNoops {

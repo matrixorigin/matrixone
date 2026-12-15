@@ -42,6 +42,31 @@ func (c *insertOKConn) Read(p []byte) (int, error) {
 	return n, err
 }
 
+func checkInsertOK(t *testing.T, ctx context.Context, conn *sql.Conn, wire *insertOKConn, stmt, info string, affectedRows, warnings int) {
+	t.Helper()
+	var packet bytes.Buffer
+	wire.packet = &packet
+	result, err := conn.ExecContext(ctx, stmt)
+	wire.packet = nil
+	require.NoError(t, err)
+	affected, err := result.RowsAffected()
+	require.NoError(t, err)
+	require.EqualValues(t, affectedRows, affected)
+	payload := packet.Bytes()
+	// The small affected-row count and zero insert ID each occupy one byte.
+	require.GreaterOrEqual(t, len(payload), 11)
+	require.Equal(t, len(payload)-4, int(payload[0])|int(payload[1])<<8|int(payload[2])<<16)
+	require.Equal(t, []byte{0, byte(affectedRows), 0}, payload[4:7])
+	require.EqualValues(t, warnings, binary.LittleEndian.Uint16(payload[9:11]))
+	if len(payload) == 11 {
+		require.Empty(t, info)
+	} else {
+		require.Len(t, payload, 12+len(info))
+		require.EqualValues(t, len(info), payload[11])
+		require.Equal(t, info, string(payload[12:]))
+	}
+}
+
 func TestInsertIgnoreWireDiagnostics(t *testing.T) {
 	RunBaseClusterTests(t, func(cluster Cluster) {
 		cn, err := cluster.GetCNService(0)
@@ -95,12 +120,25 @@ func TestInsertIgnoreWireDiagnostics(t *testing.T) {
 			exec(t, stmt)
 		}
 
+		for _, limit := range []int{64, 0} {
+			t.Run(fmt.Sprintf("failed duplicate max_error_count=%d", limit), func(t *testing.T) {
+				exec(t, fmt.Sprintf("set max_error_count = %d", limit))
+				_, err := conn.ExecContext(ctx, "insert into target values (1,0)")
+				var duplicate *mysql.MySQLError
+				require.ErrorAs(t, err, &duplicate)
+				require.EqualValues(t, 1062, duplicate.Number)
+				var total int
+				require.NoError(t, conn.QueryRowContext(ctx, "select @@warning_count").Scan(&total))
+				require.Equal(t, 1, total)
+			})
+		}
+
 		for _, tc := range []struct {
 			name, stmt, info       string
 			limit, affected, total int
 			codes                  []int
 		}{
-			{"FK", "insert ignore into child values (10,1),(11,2)", "Records: 2  Duplicates: 1  Warnings: 1", 64, 1, 1, []int{1452}},
+			{"FK", "insert ignore into child values (15,1),(11,2)", "Records: 2  Duplicates: 1  Warnings: 1", 64, 1, 1, []int{1452}},
 			{"PK and FK", "insert ignore into child values (12,1),(10,1),(11,2)", "Records: 3  Duplicates: 2  Warnings: 2", 64, 1, 2, []int{1062, 1452}},
 			{"single FK", "insert ignore into child values (11,2)", "", 64, 0, 1, []int{1452}},
 			{"CHECK before write", "insert ignore into checked values (1,-1),(2,1)", "Records: 1  Duplicates: 0  Warnings: 1", 64, 1, 1, []int{3819}},
@@ -113,35 +151,27 @@ func TestInsertIgnoreWireDiagnostics(t *testing.T) {
 			{"zero retained", "insert ignore into target values (1,0),(2,cast('5x' as signed))", "Records: 2  Duplicates: 1  Warnings: 2", 0, 1, 2, nil},
 			{"SELECT ascending", "insert ignore into target select id,cast(v as signed) from source order by id", "Records: 3  Duplicates: 1  Warnings: 3", 64, 2, 3, []int{1062, 1292, 1292}},
 			{"SELECT descending", "insert ignore into target select id,cast(v as signed) from source order by id desc", "Records: 3  Duplicates: 1  Warnings: 3", 64, 2, 3, []int{1292, 1292, 1062}},
+			{"SELECT sequence", "insert ignore into seq_target select id,nextval('s'),cast(concat(currval('s'),v) as signed) from source where id <= 2 order by id", "Records: 2  Duplicates: 1  Warnings: 2", 1, 1, 2, []int{1062}},
 			{"SELECT conditional", "insert ignore into target select id,if(id=1,0,cast(v as signed)) from source order by id", "Records: 3  Duplicates: 1  Warnings: 3", 64, 2, 3, []int{1062, 1292, 1292}},
 			{"plain INSERT", "insert into target values (2,2),(3,3)", "Records: 2  Duplicates: 0  Warnings: 0", 64, 2, 0, nil},
 			{"ODKU", "insert into target values (1,2),(2,3) on duplicate key update v=values(v)", "Records: 2  Duplicates: 1  Warnings: 0", 64, 3, 0, nil},
+			{"ODKU SELECT unchanged", "insert into target select id,0 from source where id=1 on duplicate key update v=0", "Records: 1  Duplicates: 0  Warnings: 0", 64, 0, 0, nil},
+			{"ODKU VALUES unchanged", "insert into target values (1,0),(1,0) on duplicate key update v=0", "Records: 2  Duplicates: 0  Warnings: 0", 64, 0, 0, nil},
 			{"REPLACE", "replace into target values (1,2),(2,3)", "Records: 2  Duplicates: 1  Warnings: 0", 64, 3, 0, nil},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				exec(t, "delete from target")
 				exec(t, "insert into target values (1,0)")
-				exec(t, fmt.Sprintf("set max_error_count = %d", tc.limit))
-				var packet bytes.Buffer
-				wire.packet = &packet
-				result, err := conn.ExecContext(ctx, tc.stmt)
-				wire.packet = nil
-				require.NoError(t, err)
-				affected, err := result.RowsAffected()
-				require.NoError(t, err)
-				require.EqualValues(t, tc.affected, affected)
-				payload := packet.Bytes()
-				// The small affected-row count and zero insert ID each occupy one byte.
-				require.GreaterOrEqual(t, len(payload), 11)
-				require.Equal(t, len(payload)-4, int(payload[0])|int(payload[1])<<8|int(payload[2])<<16)
-				require.Equal(t, []byte{0, byte(tc.affected), 0}, payload[4:7])
-				require.EqualValues(t, tc.total, binary.LittleEndian.Uint16(payload[9:11]))
-				if len(payload) != 11 {
-					require.EqualValues(t, len(payload)-12, payload[11])
-					require.Equal(t, tc.info, string(payload[12:]))
-				} else {
-					require.Empty(t, tc.info)
+				switch tc.name {
+				case "PK and FK":
+					exec(t, "insert into child values (10,1)")
+				case "SELECT sequence":
+					exec(t, "create sequence s")
+					exec(t, "create table seq_target (id int primary key, seq bigint, v bigint)")
+					exec(t, "insert into seq_target values (1,0,0)")
 				}
+				exec(t, fmt.Sprintf("set max_error_count = %d", tc.limit))
+				checkInsertOK(t, ctx, conn, wire, tc.stmt, tc.info, tc.affected, tc.total)
 				rows, err := conn.QueryContext(ctx, "show warnings")
 				require.NoError(t, err)
 				defer rows.Close()
@@ -160,5 +190,31 @@ func TestInsertIgnoreWireDiagnostics(t *testing.T) {
 				require.Equal(t, tc.total, total)
 			})
 		}
+
+		t.Run("ODKU CLIENT_FOUND_ROWS", func(t *testing.T) {
+			foundCfg := cfg.Clone()
+			foundCfg.DBName = "insert_ignore_wire"
+			foundCfg.ClientFoundRows = true
+			foundDB, err := sql.Open("mysql", foundCfg.FormatDSN())
+			require.NoError(t, err)
+			defer foundDB.Close()
+			foundConn, err := foundDB.Conn(ctx)
+			require.NoError(t, err)
+			defer foundConn.Close()
+			exec(t, "delete from target")
+			exec(t, "insert into target values (1,0),(2,0)")
+			checkInsertOK(t, ctx, foundConn, wire,
+				"insert into target select id,0 from source where id=1 on duplicate key update v=0",
+				"Records: 1  Duplicates: 0  Warnings: 0", 1, 0)
+			checkInsertOK(t, ctx, foundConn, wire,
+				"insert into target values (1,0) on duplicate key update v=0",
+				"", 1, 0)
+			checkInsertOK(t, ctx, foundConn, wire,
+				"insert into target values (1,0),(1,0) on duplicate key update v=0",
+				"Records: 2  Duplicates: 2  Warnings: 0", 2, 0)
+			checkInsertOK(t, ctx, foundConn, wire,
+				"insert into target select id,0 from source order by id on duplicate key update v=if(target.id=1,0,7)",
+				"Records: 3  Duplicates: 1  Warnings: 0", 4, 0)
+		})
 	})
 }

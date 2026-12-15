@@ -155,8 +155,10 @@ func TestSequenceGateCancellationAndIsolation(t *testing.T) {
 func TestSequenceGateScope(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	parent := &Process{Base: &BaseProcess{}, Ctx: ctx}
+	parent := &Process{Base: &BaseProcess{}, Ctx: ctx, InsertWarningRowBase: 17}
 	err := parent.WithSequenceGate(func(child *Process) error {
+		require.EqualValues(t, 17, child.InsertWarningRowBase)
+		child.InsertWarningRowBase++
 		release, err := child.AcquireSequence(ctx)
 		require.NoError(t, err)
 		release()
@@ -168,6 +170,7 @@ func TestSequenceGateScope(t *testing.T) {
 		return err
 	})
 	require.ErrorIs(t, err, context.Canceled)
+	require.EqualValues(t, 17, parent.InsertWarningRowBase)
 	release, err := parent.AcquireSequence(ctx)
 	require.NoError(t, err)
 	release()

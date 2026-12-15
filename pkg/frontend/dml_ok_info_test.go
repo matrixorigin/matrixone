@@ -17,6 +17,8 @@ package frontend
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
+	"math"
 	"testing"
 
 	"github.com/golang/mock/gomock"
@@ -66,7 +68,7 @@ func TestDMLInfoOKPacket(t *testing.T) {
 			stmt, err := mysql.ParseOne(context.Background(), tc.sql, 1)
 			require.NoError(t, err)
 			defer stmt.Free()
-			got := dmlOKInfo(stmt, &tc.result, tc.warnings)
+			got := dmlOKInfo(stmt, &tc.result, uint64(tc.warnings))
 			require.Equal(t, tc.want, got)
 			for _, cap := range []uint32{CLIENT_PROTOCOL_41, CLIENT_PROTOCOL_41 | CLIENT_SESSION_TRACK} {
 				proto.capability = cap
@@ -82,4 +84,40 @@ func TestDMLInfoOKPacket(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestDMLInfoOKPacketWithUncappedWarnings(t *testing.T) {
+	ses := newSes(gomock.NewController(t))
+	defer ses.Close()
+	wire := &prepareResponseCaptureConn{}
+	ioSession, err := NewIOSession(wire, getPu(""), "")
+	require.NoError(t, err)
+	defer ioSession.Close()
+	proto := NewMysqlClientProtocol("", 42, ioSession, 1024, getPu("").SV)
+	proto.SetSession(ses)
+	proto.capability = CLIENT_PROTOCOL_41
+
+	ctx := t.Context()
+	stmt, err := mysql.ParseOne(ctx, "insert ignore into t select i from s", 1)
+	require.NoError(t, err)
+	defer stmt.Free()
+	const warningTotal = 100000
+	ses.errInfo.total = warningTotal
+	execCtx := &ExecCtx{
+		reqCtx:     ctx,
+		stmt:       stmt,
+		proc:       ses.GetProc(),
+		runResult:  &util.RunResult{Insert: &util.InsertRows{Records: warningTotal, Duplicates: warningTotal}},
+		isLastStmt: true,
+	}
+	require.NoError(t, NewMysqlResp(proto).respStatus(ses, execCtx))
+
+	packets := splitProtocolPackets(t, wire.writes)
+	require.Len(t, packets, 1)
+	payload := packets[0]
+	const info = "Records: 100000  Duplicates: 100000  Warnings: 100000"
+	require.Len(t, payload, 8+len(info))
+	require.EqualValues(t, math.MaxUint16, binary.LittleEndian.Uint16(payload[5:7]))
+	require.EqualValues(t, len(info), payload[7])
+	require.Equal(t, info, string(payload[8:]))
 }

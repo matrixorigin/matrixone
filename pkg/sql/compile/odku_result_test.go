@@ -19,6 +19,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/preinsertunique"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/stretchr/testify/require"
@@ -56,6 +57,7 @@ func TestODKUAttemptResultBindingAndRetry(t *testing.T) {
 	defer scope.release()
 	owner.PreInsertCtx = odkuProtocolLayout()
 	c := &Compile{proc: proc, addr: "local", scopes: []*Scope{scope}}
+	c.stmt = &tree.Insert{Rows: &tree.Select{Select: &tree.ValuesClause{}}}
 	c.SetClientFoundRows(true)
 	boundOwner, err := c.preflightODKU()
 	require.NoError(t, err)
@@ -64,12 +66,15 @@ func TestODKUAttemptResultBindingAndRetry(t *testing.T) {
 	first, delayed := c.odkuResult, owner.PublishAffectedRows
 	require.NotNil(t, first)
 	require.True(t, owner.CountMatchedNoops)
+	require.True(t, owner.CountMatchedNoopsAsDuplicates)
 	require.NoError(t, c.closeODKUPriorData())
 	require.Nil(t, owner.PublishAffectedRows)
 	require.False(t, owner.CountMatchedNoops)
+	require.False(t, owner.CountMatchedNoopsAsDuplicates)
 	require.NoError(t, c.bindODKUPriorData(boundOwner))
 	require.NotSame(t, first, c.odkuResult)
 	require.True(t, owner.CountMatchedNoops)
+	require.True(t, owner.CountMatchedNoopsAsDuplicates)
 	// Even an old callback cannot publish into a prepared/retried generation.
 	require.NoError(t, delayed(11, 11, 0))
 	_, err = c.odkuResult.result()
