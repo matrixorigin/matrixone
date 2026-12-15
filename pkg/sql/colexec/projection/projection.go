@@ -75,6 +75,12 @@ func (projection *Projection) Call(proc *process.Process) (vm.CallResult, error)
 
 	// keep shuffleIDX unchanged
 	projection.ctr.buf.ShuffleIDX = bat.ShuffleIDX
+	if projection.OrderWarnings {
+		previous := proc.InsertWarningRowBase
+		proc.InsertWarningRowBase = projection.warningRows + 1
+		projection.warningRows += uint64(bat.RowCount())
+		defer func() { proc.InsertWarningRowBase = previous }()
+	}
 	if err := projection.ctr.sequence.Eval(proc, bat, projection.ctr.projExecutors, projection.ctr.buf); err != nil {
 		return vm.CancelResult, err
 	}

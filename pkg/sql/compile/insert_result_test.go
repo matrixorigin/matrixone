@@ -43,24 +43,24 @@ func TestInsertActionCounts(t *testing.T) {
 		return v
 	}
 	for _, tc := range []struct {
-		name                              string
-		source, checked, fk, replacements int64
-		physical, affected, duplicates    uint64
-		warnings                          uint64
-		codes                             []uint16
+		name                                    string
+		source, checked, fk, replacements       int64
+		physical, affected, records, duplicates uint64
+		warnings                                uint64
+		codes                                   []uint16
 	}{
-		{"CHECK only", 1, 0, -1, -1, 0, 0, 0, 1, []uint16{3819}},
-		{"FK only", 1, -1, 0, -1, 0, 0, 0, 1, []uint16{1452}},
-		{"duplicate only", 2, -1, -1, -1, 1, 1, 1, 1, []uint16{1062}},
-		{"one of each", 4, 3, 2, -1, 1, 1, 1, 3, []uint16{3819, 1452, 1062}},
-		{"retention limit", 1000000, 999999, 999998, -1, 0, 0, 999998, 1000000, []uint16{3819, 1452, 1062}},
-		{"REPLACE within batch", 2, -1, -1, 1, 1, 3, 1, 0, nil},
-		{"REPLACE existing row", 2, -1, -1, 2, 3, 3, 1, 0, nil},
-		{"REPLACE both", 2, -1, -1, 1, 2, 4, 2, 0, nil},
-		{"REPLACE two conflicting old keys", 1, -1, -1, 1, 3, 3, 2, 0, nil},
-		{"REPLACE intersecting keys", 3, -1, -1, 1, 1, 5, 2, 0, nil},
-		{"REPLACE intersecting keys with stored rows", 3, -1, -1, 1, 4, 8, 5, 0, nil},
-		{"REPLACE empty SELECT", 0, -1, -1, 0, 0, 0, 0, 0, nil},
+		{"CHECK only", 1, 0, -1, -1, 0, 0, 0, 0, 1, []uint16{3819}},
+		{"FK only", 1, -1, 0, -1, 0, 0, 1, 1, 1, []uint16{1452}},
+		{"duplicate only", 2, -1, -1, -1, 1, 1, 2, 1, 1, []uint16{1062}},
+		{"one of each", 4, 3, 2, -1, 1, 1, 3, 2, 3, []uint16{3819, 1452, 1062}},
+		{"retention limit", 1000000, 999999, 999998, -1, 0, 0, 999999, 999999, 1000000, []uint16{3819, 1452, 1062}},
+		{"REPLACE within batch", 2, -1, -1, 1, 1, 3, 2, 1, 0, nil},
+		{"REPLACE existing row", 2, -1, -1, 2, 3, 3, 2, 1, 0, nil},
+		{"REPLACE both", 2, -1, -1, 1, 2, 4, 2, 2, 0, nil},
+		{"REPLACE two conflicting old keys", 1, -1, -1, 1, 3, 3, 1, 2, 0, nil},
+		{"REPLACE intersecting keys", 3, -1, -1, 1, 1, 5, 3, 2, 0, nil},
+		{"REPLACE intersecting keys with stored rows", 3, -1, -1, 1, 4, 8, 3, 5, 0, nil},
+		{"REPLACE empty SELECT", 0, -1, -1, 0, 0, 0, 0, 0, 0, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c, _ := newRunLifecycleCompile(t)
@@ -81,7 +81,7 @@ func TestInsertActionCounts(t *testing.T) {
 			result, err := c.Run(0)
 			require.NoError(t, err)
 			require.Equal(t, tc.affected, result.AffectRows)
-			require.Equal(t, &util.InsertRows{Records: uint64(tc.source), Duplicates: tc.duplicates}, result.Insert)
+			require.Equal(t, &util.InsertRows{Records: tc.records, Duplicates: tc.duplicates}, result.Insert)
 			total, records, budget, charge, _ := parent.Take()
 			budget.Release(charge)
 			require.Equal(t, tc.warnings, total)
@@ -223,11 +223,7 @@ func TestInsertIgnoreWarningsInSourceOrder(t *testing.T) {
 				codes = append(codes, record.Code)
 			}
 			require.Equal(t, tc.codes, codes)
-			candidates := len(tc.checked)
-			if tc.referenced != nil {
-				candidates = len(tc.referenced)
-			}
-			require.Equal(t, &util.InsertRows{Records: tc.records, Duplicates: uint64(candidates - len(tc.kept))}, result.Insert)
+			require.Equal(t, &util.InsertRows{Records: uint64(len(tc.checked)), Duplicates: uint64(len(tc.checked) - len(tc.kept))}, result.Insert)
 			require.LessOrEqual(t, len(r.allGaps.missing), tc.limit)
 			r.reset()
 			require.Equal(t, ordinalGaps{}, *r.allGaps)

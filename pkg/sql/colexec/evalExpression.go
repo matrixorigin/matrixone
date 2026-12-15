@@ -1039,6 +1039,11 @@ func (expr *FunctionExpressionExecutor) evalSelectedRows(
 	if err := expr.selectedResult.PreExtendAndReset(selectedCount); err != nil {
 		return nil, err
 	}
+	if proc.InsertWarningRowBase != 0 {
+		previous := proc.InsertWarningRowSelection
+		proc.InsertWarningRowSelection = expr.selectedRows
+		defer func() { proc.InsertWarningRowSelection = previous }()
+	}
 	if err := expr.evalFn(
 		expr.selectedParameterResults, expr.selectedResult, proc, selectedCount, nil); err != nil {
 		return nil, err

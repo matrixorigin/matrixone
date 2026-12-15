@@ -31,8 +31,9 @@ type ValueScan struct {
 
 	runningCtx container
 
-	ColCount int
-	NodeType plan2.Node_NodeType
+	OrderWarnings bool
+	ColCount      int
+	NodeType      plan2.Node_NodeType
 
 	Batchs        []*batch.Batch
 	RowsetData    *plan2.RowsetData

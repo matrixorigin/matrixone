@@ -1214,7 +1214,7 @@ func CastValueToIndex(ivecs []*vector.Vector, result vector.FunctionResultWrappe
 				invalid = !ok
 			}
 			if invalid {
-				if err := truncation.record(proc, input); err != nil {
+				if err := truncation.record(proc, i, input); err != nil {
 					return err
 				}
 				ordinal = 0
@@ -1251,7 +1251,7 @@ func castReleasedValueToIndex(ivecs []*vector.Vector, result vector.FunctionResu
 			var ok bool
 			ordinal, ok = target.lookup.TryParseReleased(input)
 			if !ok {
-				if err := truncation.record(proc, input); err != nil {
+				if err := truncation.record(proc, i, input); err != nil {
 					return err
 				}
 			}
@@ -1297,7 +1297,7 @@ func castEnumToEnum(ivecs []*vector.Vector, result vector.FunctionResultWrapper,
 			var ok bool
 			ordinal, ok = target.lookup.TryParse(label)
 			if !ok {
-				if err := truncation.record(proc, label); err != nil {
+				if err := truncation.record(proc, i, label); err != nil {
 					return err
 				}
 				ordinal = 0
@@ -1411,7 +1411,7 @@ func castNumericToEnum[T uint16 | int64 | uint64 | float64](ivecs []*vector.Vect
 		// conversion avoids wraparound, overflow, and rounding fractional input.
 		if numeric := float64(value); numeric >= 1 && numeric < float64(len(members)+1) {
 			index = types.Enum(numeric)
-		} else if err := truncation.record(proc, value); err != nil {
+		} else if err := truncation.record(proc, i, value); err != nil {
 			return err
 		}
 		if err := rs.Append(index, false); err != nil {
@@ -1430,12 +1430,12 @@ type enumTruncation struct {
 	resolved        bool
 }
 
-func (t *enumTruncation) record(proc *process.Process, value any) error {
+func (t *enumTruncation) record(proc *process.Process, row uint64, value any) error {
 	if !t.resolved {
 		t.warnings, t.allowAdjustment = enumAssignmentWarnings(proc)
 		t.resolved = true
 	}
-	return RecordEnumTruncation(proc, t.warnings, t.allowAdjustment, value)
+	return recordEnumTruncation(proc, t.warnings, t.allowAdjustment, row, value)
 }
 
 func enumAssignmentWarnings(proc *process.Process) (*process.WarningDiagnosticBatch, bool) {
@@ -1458,6 +1458,10 @@ func enumAssignmentWarnings(proc *process.Process) (*process.WarningDiagnosticBa
 // RecordEnumTruncation is shared by assignment expressions and LOAD DATA.
 // Message formatting and copying happen only for a retained warning or error.
 func RecordEnumTruncation(proc *process.Process, warnings *process.WarningDiagnosticBatch, allowAdjustment bool, value any) error {
+	return recordEnumTruncation(proc, warnings, allowAdjustment, 0, value)
+}
+
+func recordEnumTruncation(proc *process.Process, warnings *process.WarningDiagnosticBatch, allowAdjustment bool, row uint64, value any) error {
 	if allowAdjustment && warnings == nil {
 		return nil
 	}
@@ -1470,7 +1474,7 @@ func RecordEnumTruncation(proc *process.Process, warnings *process.WarningDiagno
 	}
 	if allowAdjustment {
 		if warnings != nil {
-			warnings.AddWarning(moerr.WARN_DATA_TRUNCATED, message)
+			proc.WarnOnInputRow(warnings, row, moerr.WARN_DATA_TRUNCATED, message)
 		}
 		return nil
 	}

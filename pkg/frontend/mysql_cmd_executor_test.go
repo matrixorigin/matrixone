@@ -132,7 +132,7 @@ func TestDoComQueryPrepareMultiReplacesPreviousDiagnostics(t *testing.T) {
 }
 
 func TestResetDiagnosticsForStatementLifecycle(t *testing.T) {
-	ses := &Session{errInfo: &errInfo{maxCnt: MoDefaultErrorCount}}
+	ses := &Session{errInfo: &errInfo{maxCnt: MoDefaultErrorCount, total: 65536}}
 	execCtx := &ExecCtx{}
 	input := &UserInput{}
 
@@ -144,6 +144,9 @@ func TestResetDiagnosticsForStatementLifecycle(t *testing.T) {
 
 	resetDiagnosticsForStatement(ses, execCtx, input, &tree.Select{})
 	require.Zero(t, ses.diagnosticsSnapshot().length())
+	count, err := ses.GetSessionSysVar("warning_count")
+	require.NoError(t, err)
+	require.Equal(t, uint64(65536), count)
 
 	ses.appendErrorDiagnostic(1001, "internal error")
 	input.isInternalInput = true

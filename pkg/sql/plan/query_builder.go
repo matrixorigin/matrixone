@@ -5166,7 +5166,13 @@ func (builder *QueryBuilder) bindSelect(stmt *tree.Select, ctx *BindContext, isR
 		ctx, nodeID, resultLen, len(boundHavingList) != 0, notCacheable, boundOrderBys,
 		boundCountExpr, boundOffsetExpr, rankOption,
 	)
-	if deferScalarProjection {
+	insertOrder, deferInsertProjection := builder.insertIgnoreOutputOrder(ctx, nodeID, boundOrderBys, boundCountExpr, boundOffsetExpr, rankOption)
+	if deferInsertProjection {
+		nodeID = builder.appendSortNode(ctx, nodeID, insertOrder)
+		node := builder.qry.Nodes[nodeID]
+		node.Limit, node.Offset = boundCountExpr, boundOffsetExpr
+		nodeID, err = builder.appendProjectionNode(ctx, nodeID, notCacheable, allowDemand)
+	} else if deferScalarProjection {
 		// ORDER BY is proven to use only the current input. Select the output
 		// rows first, then evaluate scalar-set projections for those rows.
 		// Keep pagination on its own node even without ORDER BY. The domain
@@ -5241,7 +5247,7 @@ func (builder *QueryBuilder) bindSelect(stmt *tree.Select, ctx *BindContext, isR
 	}
 
 	// append result PROJECT node
-	if builder.qry.Nodes[nodeID].NodeType != plan.Node_PROJECT {
+	if deferInsertProjection || builder.qry.Nodes[nodeID].NodeType != plan.Node_PROJECT {
 		nodeID = builder.appendResultProjectionNode(ctx, nodeID, resultLen, resultSourceTag, !isRoot)
 	} else {
 		ctx.results = ctx.projects

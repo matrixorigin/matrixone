@@ -54,6 +54,7 @@ const (
 	CountDistinctReplaceDeletes
 	CountOrderedChecks
 	CountAfterUniqueKeys
+	CountIgnoreSourceRows
 )
 
 func (builder *QueryBuilder) bindInsert(stmt *tree.Insert, bindCtx *BindContext) (int32, error) {
@@ -121,7 +122,7 @@ func (builder *QueryBuilder) bindInsert(stmt *tree.Insert, bindCtx *BindContext)
 
 	if builder.isInsertIgnore {
 		// Record the actual source before CHECK, FK and unique-key filters.
-		builder.qry.Nodes[lastNodeID].UpdateCountCtx = &plan.UpdateCountCtx{Column: CountSourceRows}
+		builder.qry.Nodes[lastNodeID].UpdateCountCtx = &plan.UpdateCountCtx{Column: CountIgnoreSourceRows}
 	}
 
 	// The irregular-index maintenance source is set up inside
@@ -2163,7 +2164,9 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 		if fkEnabled && slices.ContainsFunc(tableDef.Fkeys, func(fk *plan.ForeignKeyDef) bool { return fk.ForeignTbl == 0 }) {
 			self = &ignoreSelfPlan{}
 		}
-		if (mixed || self != nil) && !builder.odkuSourceAtMostOne(lastNodeID) {
+		warningProjects, warningValues := InsertWarningSources(builder.qry.Nodes, lastNodeID)
+		rowDiagnostics := len(warningProjects) != 0 || len(warningValues) != 0
+		if (mixed || self != nil || rowDiagnostics) && !builder.odkuSourceAtMostOne(lastNodeID) {
 			project := getProjectionByLastNodeWithTag(builder, lastNodeID, selectTag)
 			var ordinal *plan.Expr
 			lastNodeID, ordinal, err = builder.appendDMLSourceOrdinal(bindCtx, lastNodeID)
@@ -3570,6 +3573,7 @@ func (builder *QueryBuilder) initInsertReplaceStmtWithCTEReuse(bindCtx *BindCont
 		subCtx := NewBindContext(builder, bindCtx)
 		selectBindCtx = subCtx
 		subCtx.numericProjectionTypes = insertProjectionTypes(insertColumns, tableDef)
+		subCtx.insertIgnoreSource = builder.isInsertIgnore
 		lastNodeID, err = builder.bindSelect(astSelect, subCtx, false)
 		if err != nil {
 			return 0, nil, nil, err
@@ -3582,6 +3586,7 @@ func (builder *QueryBuilder) initInsertReplaceStmtWithCTEReuse(bindCtx *BindCont
 		subCtx := NewBindContext(builder, bindCtx)
 		selectBindCtx = subCtx
 		subCtx.numericProjectionTypes = insertProjectionTypes(insertColumns, tableDef)
+		subCtx.insertIgnoreSource = builder.isInsertIgnore
 		lastNodeID, err = builder.bindSelect(astSelect, subCtx, false)
 		if err != nil {
 			return 0, nil, nil, err

@@ -511,8 +511,9 @@ type aliasItem struct {
 }
 
 type BindContext struct {
-	binder        Binder
-	publishedView *publishedViewScope
+	insertIgnoreSource bool
+	binder             Binder
+	publishedView      *publishedViewScope
 	// The stored SQL of a subscribed view uses the publisher's table qualifiers.
 	viewSubscription *ObjectRef
 	// repeatedUpdateRole is set only while binding one repeated-target UPDATE

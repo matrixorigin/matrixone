@@ -174,10 +174,10 @@ func TestImplicitOnUpdateUsesStoredChange(t *testing.T) {
 }
 
 func TestDMLSourceCountBeforeDedup(t *testing.T) {
-	for _, sql := range []string{
-		"insert ignore into nation select * from nation",
-		"replace into nation select * from nation",
-		"replace into dept(deptno,dname,loc) values (1,'A','B'),(1,'B','C')",
+	for sql, stage := range map[string]int32{
+		"insert ignore into nation select * from nation":                     CountIgnoreSourceRows,
+		"replace into nation select * from nation":                           CountSourceRows,
+		"replace into dept(deptno,dname,loc) values (1,'A','B'),(1,'B','C')": CountSourceRows,
 	} {
 		mock := NewMockOptimizer(true)
 		p, err := runOneStmt(mock, t, sql)
@@ -192,7 +192,7 @@ func TestDMLSourceCountBeforeDedup(t *testing.T) {
 			seen[id] = true
 			n := p.GetQuery().Nodes[id]
 			if n.NodeType == planpb.Node_PROJECT && n.UpdateCountCtx != nil {
-				require.Equal(t, CountSourceRows, n.UpdateCountCtx.Column)
+				require.Equal(t, stage, n.UpdateCountCtx.Column)
 				owners++
 			}
 			for _, child := range n.Children {
@@ -310,7 +310,7 @@ func TestInsertIgnoreFilterCounts(t *testing.T) {
 	for _, step := range q.Steps {
 		visit(step)
 	}
-	require.Equal(t, []int32{CountSourceRows, CountOrderedChecks, CountAfterForeignKeys, CountAfterUniqueKeys}, stages)
+	require.Equal(t, []int32{CountIgnoreSourceRows, CountOrderedChecks, CountAfterForeignKeys, CountAfterUniqueKeys}, stages)
 }
 
 func TestInsertIgnoreSelfForeignKey(t *testing.T) {
@@ -349,6 +349,39 @@ func TestInsertIgnoreSelfForeignKey(t *testing.T) {
 				require.Len(t, n.ProjectList, int(n.UpdateCountCtx.Column)+6, "ordinal, self parent and primary key evidence")
 			}
 			require.Equal(t, tc.admission, count == 1)
+		})
+	}
+}
+
+func TestInsertIgnoreWarningSources(t *testing.T) {
+	for _, tc := range []struct {
+		name, sql string
+		values    bool
+	}{
+		{"VALUES", "insert ignore into nation values (1,'a',1,'x'),(2,'b',cast('2x' as signed),'y')", true},
+		{"SELECT", "insert ignore into nation select n_nationkey,n_name,cast(n_comment as signed),n_comment from nation order by n_nationkey limit 2", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, err := runOneStmt(NewMockOptimizer(true), t, tc.sql)
+			require.NoError(t, err)
+			q := p.GetQuery()
+			var found, gaps bool
+			for id, node := range q.Nodes {
+				switch node.GetUpdateCountCtx().GetColumn() {
+				case CountIgnoreSourceRows:
+					projections, values := InsertWarningSources(q.Nodes, int32(id))
+					if tc.values {
+						require.Len(t, values, 1)
+					} else {
+						require.Len(t, projections, 1)
+					}
+					found = true
+				case CountAfterUniqueKeys:
+					gaps = true
+				}
+			}
+			require.True(t, found)
+			require.True(t, gaps)
 		})
 	}
 }

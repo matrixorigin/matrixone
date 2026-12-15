@@ -422,10 +422,13 @@ func (c *Compile) Run(_ uint64) (queryResult *util2.RunResult, err error) {
 	resetStatsInfoPreRun(stats, isInExecutor)
 	for {
 		expressionCount := runC.pn.GetQuery().GetWarningExpressionCount()
-		if expressionCount > 0 || runC.needsWriteWarnings() {
+		if expressionCount > 0 || runC.insertCounts.orderWarnings || runC.needsWriteWarnings() {
 			batch := runC.ensureWarningBatch()
 			if batch != nil {
 				batch.SetExpressionCount(expressionCount)
+				if runC.insertCounts.orderWarnings {
+					batch.OrderByInsertRow()
+				}
 				runC.bindWarningBatch(batch)
 			}
 		}

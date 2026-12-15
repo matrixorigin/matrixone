@@ -784,12 +784,13 @@ func parseNoAutoValueOnZero(val interface{}) (bool, bool) {
 }
 
 type errInfo struct {
-	records []process.WarningDiagnostic
-	maxCnt  int
-	budget  *process.WarningDiagnosticBudget
-	charge  uint64
-	total   uint64
-	sealed  bool
+	records       []process.WarningDiagnostic
+	maxCnt        int
+	budget        *process.WarningDiagnosticBudget
+	charge        uint64
+	total         uint64
+	previousTotal uint64 // Count visible to @@warning_count after diagnostics reset.
+	sealed        bool
 }
 
 func (e *errInfo) reset() {
@@ -1335,6 +1336,7 @@ func (ses *Session) resetDiagnostics() {
 		return
 	}
 	if ses.errInfo != nil {
+		ses.errInfo.previousTotal = ses.errInfo.total
 		ses.errInfo.reset()
 	}
 }

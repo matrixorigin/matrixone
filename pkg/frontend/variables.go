@@ -1485,6 +1485,12 @@ var gSysVarsDefs = map[string]SystemVariable{
 		Type:              InitSystemVariableIntType("wait_timeout", 1, 2147483, false),
 		Default:           int64(86400),
 	},
+	"warning_count": {
+		Name:    "warning_count",
+		Scope:   ScopeSession,
+		Type:    InitSystemVariableUintType("warning_count", 0, ^uint64(0)),
+		Default: uint64(0),
+	},
 	"sql_safe_updates": {
 		Name:              "sql_safe_updates",
 		Scope:             ScopeBoth,

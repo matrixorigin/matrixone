@@ -1158,6 +1158,24 @@ func (c *Compile) shouldPrePipelineLockTable(target *plan.LockTarget) bool {
 func (c *Compile) compileQuery(qry *plan.Query) ([]*Scope, error) {
 	var err error
 	c.compiledRightSingleNodes = nil
+	for index, node := range qry.Nodes {
+		if node == nil || node.UpdateCountCtx == nil || node.UpdateCountCtx.Column != plan2.CountIgnoreSourceRows {
+			continue
+		}
+		projects, values := plan2.InsertWarningSources(qry.Nodes, int32(index))
+		c.insertWarningProjects = make(map[*plan.Node]bool, len(projects))
+		for _, project := range projects {
+			c.insertWarningProjects[project] = true
+		}
+		c.insertWarningValues = make(map[*plan.Node]bool, len(values))
+		for _, value := range values {
+			c.insertWarningValues[value] = true
+		}
+		break
+	}
+	defer func() {
+		c.insertWarningProjects, c.insertWarningValues = nil, nil
+	}()
 	var streams plan2.PublishedViewStreams
 	if c.publishedView != nil {
 		streams = c.publishedView.streams
@@ -4044,6 +4062,7 @@ func (c *Compile) compileValueScan(node *plan.Node) ([]*Scope, error) {
 	if err != nil {
 		return nil, err
 	}
+	op.OrderWarnings = c.insertWarningValues[node]
 	op.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 	ds.setRootOperator(op)
 	c.anal.isFirst = false
@@ -4288,6 +4307,19 @@ func (c *Compile) compileProjection(node *plan.Node, ss []*Scope) []*Scope {
 	}
 
 	ss = c.ensureCoordinatorOnlyFunctions(node, ss)
+
+	if c.insertWarningProjects[node] {
+		// Row offsets must count the same merged stream as the INSERT.
+		if !c.scopesRunOnCoordinator(ss) || ss[0].IsRemote {
+			ss = []*Scope{c.newMergeScope(c.groupShuffleBucketsByCNIfNeeded(ss))}
+		}
+		op := constructProjection(node)
+		op.OrderWarnings = true
+		op.SetAnalyzeControl(c.anal.curNodeIdx, c.anal.isFirst)
+		ss[0].setRootOperator(op)
+		c.anal.isFirst = false
+		return ss
+	}
 
 	for i := range ss {
 		rootOp := ss[i].RootOp

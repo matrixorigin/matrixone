@@ -6049,6 +6049,7 @@ func strToSigned[T constraints.Signed](
 				var r int64
 				var err error
 				if explicit {
+					diagnostics.row = i
 					r, err = parseSignedExplicitCastString(s, bitSize, &diagnostics)
 				} else {
 					r, err = parseSignedCastString(s, bitSize)
@@ -6412,6 +6413,7 @@ func MayWarnOnIntegerCast(fn *plan.Function) bool {
 // Resolve the statement policy only for the first truncated value of a
 // vector. Prepared executions can change both sql_mode and warning retention.
 type integerCastDiagnostics struct {
+	row      uint64
 	proc     *process.Process
 	warnings *process.WarningDiagnosticBatch
 	resolved bool
@@ -6431,7 +6433,7 @@ func (d *integerCastDiagnostics) input(s string) (string, error) {
 		d.resolved = true
 	}
 	if d.warnings != nil {
-		d.warnings.AddWarning(moerr.ER_TRUNCATED_WRONG_VALUE, func() string {
+		d.proc.WarnOnInputRow(d.warnings, d.row, moerr.ER_TRUNCATED_WRONG_VALUE, func() string {
 			return fmt.Sprintf("Truncated incorrect INTEGER value: '%.128s'", s)
 		})
 	}
@@ -6534,6 +6536,7 @@ func strToUnsigned[T constraints.Unsigned](
 				s := strings.TrimSpace(convertByteSliceToString(v))
 				res = &s
 				if explicit {
+					diagnostics.row = i
 					val, tErr = parseUnsignedExplicitCastString(s, bitSize, &diagnostics)
 				} else {
 					val, tErr = parseUnsignedCastString(s, bitSize)
@@ -8859,12 +8862,12 @@ func castToYear(proc *process.Process, from *vector.Vector, result vector.Functi
 // appendInvalidYear distinguishes an ordinary expression CAST from a write.
 // The warning batch is attempt-owned and formats details only if retained.
 func appendInvalidYear(proc *process.Process, rs *vector.FunctionResult[types.MoYear],
-	mode castMode, value any, warningCode uint16) error {
+	mode castMode, row uint64, value any, warningCode uint16) error {
 	switch mode {
 	case castModeAssignment, castModeAssignmentIgnore:
 		if proc != nil {
 			if warnings := proc.GetWarningDiagnosticBatch(); warnings != nil {
-				warnings.AddWarning(warningCode, func() string {
+				proc.WarnOnInputRow(warnings, row, warningCode, func() string {
 					return fmt.Sprintf("Invalid YEAR value %q", process.BoundWarningMessage(fmt.Sprint(value)))
 				})
 			}
@@ -8894,7 +8897,7 @@ func integerToYear[T constraints.Integer](proc *process.Process, source vector.F
 		}
 		year, err := types.ParseMoYearFromInt(int64(value))
 		if err != nil {
-			if err = appendInvalidYear(proc, rs, mode, value, moerr.ER_WARN_DATA_OUT_OF_RANGE); err != nil {
+			if err = appendInvalidYear(proc, rs, mode, i, value, moerr.ER_WARN_DATA_OUT_OF_RANGE); err != nil {
 				return err
 			}
 		} else if err = rs.Append(year, false); err != nil {
@@ -8923,14 +8926,14 @@ func floatToYear[T constraints.Float](proc *process.Process, source vector.Funct
 		}
 		n := float64(value)
 		if !yearFloatInRange(n) {
-			if err := appendInvalidYear(proc, rs, mode, value, moerr.ER_WARN_DATA_OUT_OF_RANGE); err != nil {
+			if err := appendInvalidYear(proc, rs, mode, i, value, moerr.ER_WARN_DATA_OUT_OF_RANGE); err != nil {
 				return err
 			}
 			continue
 		}
 		year, err := types.ParseMoYearFromInt(int64(math.Round(n)))
 		if err != nil {
-			if err = appendInvalidYear(proc, rs, mode, value, moerr.ER_WARN_DATA_OUT_OF_RANGE); err != nil {
+			if err = appendInvalidYear(proc, rs, mode, i, value, moerr.ER_WARN_DATA_OUT_OF_RANGE); err != nil {
 				return err
 			}
 		} else if err = rs.Append(year, false); err != nil {
@@ -8973,7 +8976,7 @@ func decimalToYear[T yearDecimal[T]](proc *process.Process, source vector.Functi
 				continue
 			}
 		}
-		if err = appendInvalidYear(proc, rs, mode, value.Format(scale), moerr.ER_WARN_DATA_OUT_OF_RANGE); err != nil {
+		if err = appendInvalidYear(proc, rs, mode, i, value.Format(scale), moerr.ER_WARN_DATA_OUT_OF_RANGE); err != nil {
 			return err
 		}
 	}
@@ -9009,7 +9012,7 @@ func strToYear(proc *process.Process, source vector.FunctionParameterWrapper[typ
 			if _, parseErr := strconv.ParseInt(text, 10, 64); kind.IsString() && parseErr != nil && !errors.Is(parseErr, strconv.ErrRange) {
 				code = moerr.ER_TRUNCATED_WRONG_VALUE_FOR_FIELD
 			}
-			if err = appendInvalidYear(proc, rs, mode, text, code); err != nil {
+			if err = appendInvalidYear(proc, rs, mode, i, text, code); err != nil {
 				return err
 			}
 		} else if err = rs.Append(year, false); err != nil {

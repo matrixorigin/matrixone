@@ -32,6 +32,7 @@ import (
 // Optional counters distinguish an absent filter from one that rejected
 // every row. Prepared executions retain their callbacks across Reset.
 type insertRowCounts struct {
+	orderWarnings                  bool
 	source, afterChecks, afterFK   *atomic.Uint64
 	replaceInserts, replaceDeletes *atomic.Uint64
 	afterUnique                    *atomic.Uint64
@@ -121,8 +122,9 @@ func (c *Compile) compileInsertCount(ss []*Scope, stage int32, ordinal int) ([]*
 		gaps = &ordinalGaps{}
 	}
 	switch stage {
-	case plan2.CountSourceRows:
+	case plan2.CountSourceRows, plan2.CountIgnoreSourceRows:
 		r.source = counter
+		r.orderWarnings = stage == plan2.CountIgnoreSourceRows
 	case plan2.CountAfterChecks, plan2.CountOrderedChecks:
 		r.afterChecks, r.checkGaps = counter, gaps
 	case plan2.CountAfterForeignKeys:
@@ -201,8 +203,9 @@ func (c *Compile) finishInsertRows(result *util.RunResult) error {
 		(r.afterUnique != nil && r.afterUnique.Load() != result.AffectRows) {
 		return moerr.NewInternalErrorNoCtx("invalid INSERT IGNORE row counts")
 	}
-	duplicates := referenced - result.AffectRows
-	result.Insert = &util.InsertRows{Records: records, Duplicates: duplicates}
+	// CHECK failures are skipped before MySQL attempts a write. FK and
+	// uniqueness failures are attempted writes that did not copy a row.
+	result.Insert = &util.InsertRows{Records: checked, Duplicates: checked - result.AffectRows}
 	total := records - result.AffectRows
 	if total == 0 {
 		return nil
@@ -224,18 +227,19 @@ func (c *Compile) finishInsertRows(result *util.RunResult) error {
 		}
 	}
 	for i := range limit {
+		ordinal := uint64(i) + 1
 		check, fk := uint64(i) < records-checked, uint64(i) < records-referenced
 		if r.allGaps != nil {
-			ordinal := r.allGaps.missing[i]
+			ordinal = r.allGaps.missing[i]
 			check, fk = r.checkGaps.contains(ordinal), r.fkGaps.contains(ordinal)
 		}
 		switch {
 		case check:
-			b.AddWarning(moerr.ER_CHECK_CONSTRAINT_VIOLATED, func() string { return "Check constraint is violated" })
+			b.AddInsertWarning(ordinal, true, moerr.ER_CHECK_CONSTRAINT_VIOLATED, func() string { return "Check constraint is violated" })
 		case fk:
-			b.AddWarning(moerr.ER_NO_REFERENCED_ROW_2, func() string { return "Cannot add or update a child row: a foreign key constraint fails" })
+			b.AddInsertWarning(ordinal, true, moerr.ER_NO_REFERENCED_ROW_2, func() string { return "Cannot add or update a child row: a foreign key constraint fails" })
 		default:
-			b.AddWarning(moerr.ER_DUP_ENTRY, func() string { return "Duplicate entry ignored" })
+			b.AddInsertWarning(ordinal, true, moerr.ER_DUP_ENTRY, func() string { return "Duplicate entry ignored" })
 		}
 	}
 	b.AppendBatch(total-uint64(limit), nil)

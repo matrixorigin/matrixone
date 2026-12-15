@@ -15,6 +15,7 @@
 package process
 
 import (
+	"container/heap"
 	"math/bits"
 	"strings"
 	"sync"
@@ -111,6 +112,8 @@ type WarningDiagnosticBatch struct {
 	closed          bool
 	expressionCount uint32
 	expressions     []uint64
+	ordered         *rowWarningHeap
+	firstOmitted    warningPosition
 }
 
 func NewWarningDiagnosticBatch(maxCount int, notes bool, budget *WarningDiagnosticBudget) *WarningDiagnosticBatch {
@@ -124,6 +127,26 @@ func (b *WarningDiagnosticBatch) AddNote(code uint16, message func() string) {
 
 func (b *WarningDiagnosticBatch) AddWarning(code uint16, message func() string) {
 	b.add("Warning", code, message)
+}
+
+// OrderByInsertRow enables ordered retention for a fresh INSERT IGNORE attempt.
+func (b *WarningDiagnosticBatch) OrderByInsertRow() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.ordered == nil && b.total == 0 {
+		b.ordered = &rowWarningHeap{}
+	}
+}
+
+// AddInsertWarning counts a warning and retains it in source-row order.
+// Untagged conditions (row zero) precede the per-row diagnostics.
+func (b *WarningDiagnosticBatch) AddInsertWarning(row uint64, rejection bool, code uint16, message func() string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if !b.closed {
+		b.countWarning()
+		b.retainLocked("Warning", 0, code, message, row, rejection)
+	}
 }
 
 func (b *WarningDiagnosticBatch) SetExpressionCount(count uint32) {
@@ -162,8 +185,21 @@ func (b *WarningDiagnosticBatch) add(level string, code uint16, message func() s
 }
 
 func (b *WarningDiagnosticBatch) addLocked(level string, id uint32, code uint16, message func() string) {
+	b.countWarning()
+	b.retainLocked(level, id, code, message, 0, false)
+}
+
+func (b *WarningDiagnosticBatch) countWarning() {
 	if b.total != ^uint64(0) {
 		b.total++
+	}
+}
+
+func (b *WarningDiagnosticBatch) retainLocked(level string, id uint32, code uint16, message func() string, row uint64, rejection bool) {
+	if b.ordered != nil {
+		b.retainByRow(WarningDiagnostic{Level: level, Code: code, ExpressionID: id}, message,
+			warningPosition{row: row, rejection: rejection, sequence: b.total})
+		return
 	}
 	if b.sealed || len(b.records) >= b.maxCount {
 		return
@@ -176,6 +212,81 @@ func (b *WarningDiagnosticBatch) addLocked(level string, id uint32, code uint16,
 	}
 	b.charge += charge
 	b.records = append(b.records, WarningDiagnostic{Level: level, Code: code, Message: msg, ExpressionID: id})
+}
+
+type warningPosition struct {
+	row       uint64
+	rejection bool
+	sequence  uint64
+}
+
+func (p warningPosition) before(other warningPosition) bool {
+	if p.row != other.row {
+		return p.row < other.row
+	}
+	if p.rejection != other.rejection {
+		return !p.rejection
+	}
+	return p.sequence < other.sequence
+}
+
+type rowWarning struct {
+	position warningPosition
+	record   WarningDiagnostic
+}
+
+// The latest retained condition is at the root, so a rejection discovered
+// after conversion can displace a later conversion without growing the queue.
+type rowWarningHeap []rowWarning
+
+func (h rowWarningHeap) Len() int           { return len(h) }
+func (h rowWarningHeap) Less(i, j int) bool { return h[j].position.before(h[i].position) }
+func (h rowWarningHeap) Swap(i, j int)      { h[i], h[j] = h[j], h[i] }
+func (h *rowWarningHeap) Push(x any)        { *h = append(*h, x.(rowWarning)) }
+func (h *rowWarningHeap) Pop() any {
+	last := len(*h) - 1
+	entry := (*h)[last]
+	(*h)[last] = rowWarning{}
+	*h = (*h)[:last]
+	return entry
+}
+
+func (b *WarningDiagnosticBatch) omitByRow(position warningPosition) {
+	if !b.sealed || position.before(b.firstOmitted) {
+		b.firstOmitted = position
+		b.sealed = true
+	}
+}
+
+func (b *WarningDiagnosticBatch) retainByRow(record WarningDiagnostic, message func() string, position warningPosition) {
+	h := b.ordered
+	if b.maxCount <= 0 || (b.sealed && !position.before(b.firstOmitted)) {
+		return
+	}
+	if h.Len() >= b.maxCount && !position.before((*h)[0].position) {
+		return
+	}
+	evict := func() rowWarning {
+		removed := heap.Pop(h).(rowWarning)
+		size := WarningDiagnosticRecordBytes(removed.record.Message)
+		b.budget.Release(size)
+		b.charge -= size
+		return removed
+	}
+	if h.Len() >= b.maxCount {
+		evict()
+	}
+	record.Message = BoundWarningMessage(message())
+	size := WarningDiagnosticRecordBytes(record.Message)
+	for !b.budget.Reserve(size) {
+		if h.Len() == 0 || !position.before((*h)[0].position) {
+			b.omitByRow(position)
+			return
+		}
+		b.omitByRow(evict().position)
+	}
+	b.charge += size
+	heap.Push(h, rowWarning{position: position, record: record})
 }
 
 func (b *WarningDiagnosticBatch) expressionSeen(id uint32) bool {
@@ -199,6 +310,10 @@ func (b *WarningDiagnosticBatch) AppendBatch(total uint64, records []WarningDiag
 // are sent independently of retained details so max_error_count can be zero.
 // The caller receives false for inconsistent fragment metadata.
 func (b *WarningDiagnosticBatch) AppendRemoteBatch(total uint64, records []WarningDiagnostic, expressions []uint64) bool {
+	return b.appendDiagnosticBatch(total, records, expressions, false)
+}
+
+func (b *WarningDiagnosticBatch) appendDiagnosticBatch(total uint64, records []WarningDiagnostic, expressions []uint64, sealed bool) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.closed {
@@ -234,8 +349,8 @@ func (b *WarningDiagnosticBatch) AppendRemoteBatch(total uint64, records []Warni
 		b.total += total
 	}
 	b.growExpressions(len(expressions))
-	for _, record := range records {
-		if b.sealed || len(b.records) >= b.maxCount {
+	for i, record := range records {
+		if b.ordered == nil && (b.sealed || len(b.records) >= b.maxCount) {
 			break
 		}
 		if record.Level == "Note" && !b.notes {
@@ -246,6 +361,11 @@ func (b *WarningDiagnosticBatch) AppendRemoteBatch(total uint64, records []Warni
 				continue
 			}
 			b.expressions[(id-1)/64] |= 1 << ((id - 1) % 64)
+		}
+		if b.ordered != nil {
+			sequence := b.total - min(b.total, uint64(len(records)-i-1))
+			b.retainByRow(record, func() string { return record.Message }, warningPosition{sequence: sequence})
+			continue
 		}
 		msg := BoundWarningMessage(record.Message)
 		charge := WarningDiagnosticRecordBytes(msg)
@@ -259,6 +379,9 @@ func (b *WarningDiagnosticBatch) AppendRemoteBatch(total uint64, records []Warni
 	}
 	for i, word := range expressions {
 		b.expressions[i] |= word
+	}
+	if b.ordered != nil && sealed {
+		b.omitByRow(warningPosition{sequence: b.total})
 	}
 	return true
 }
@@ -298,6 +421,14 @@ func (b *WarningDiagnosticBatch) PublishWarningDiagnosticBatch(child *WarningDia
 		return
 	}
 	b.mu.Lock()
+	if b.ordered != nil {
+		b.mu.Unlock()
+		if charge != 0 {
+			source.Release(charge)
+		}
+		b.appendDiagnosticBatch(total, records, nil, sealed)
+		return
+	}
 	if !b.closed {
 		if ^uint64(0)-b.total < total {
 			b.total = ^uint64(0)
@@ -340,6 +471,13 @@ func (b *WarningDiagnosticBatch) TakeRemote() (uint64, []WarningDiagnostic, []ui
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	total, records, budget, charge, sealed := b.total, b.records, b.budget, b.charge, b.sealed
+	if b.ordered != nil {
+		records = make([]WarningDiagnostic, b.ordered.Len())
+		for i := len(records) - 1; i >= 0; i-- {
+			records[i] = heap.Pop(b.ordered).(rowWarning).record
+		}
+		b.ordered = nil
+	}
 	expressions := b.expressions
 	b.expressions = nil
 	b.total, b.records, b.charge = 0, nil, 0

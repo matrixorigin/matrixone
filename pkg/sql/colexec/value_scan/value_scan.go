@@ -34,10 +34,17 @@ func (valueScan *ValueScan) String(buf *bytes.Buffer) {
 	buf.WriteString(thisOperator + ": value_scan")
 }
 
-func evalRowsetData(proc *process.Process, rowsetExpr []*plan.RowsetExpr, vec *vector.Vector, exprExecs []colexec.ExpressionExecutor,
+func evalRowsetData(proc *process.Process, rowsetExpr []*plan.RowsetExpr, vec *vector.Vector, exprExecs []colexec.ExpressionExecutor, orderWarnings bool,
 ) error {
+	previous := proc.InsertWarningRowBase
+	if orderWarnings {
+		defer func() { proc.InsertWarningRowBase = previous }()
+	}
 	bats := []*batch.Batch{batch.EmptyForConstFoldBatch}
 	for i, expr := range exprExecs {
+		if orderWarnings {
+			proc.InsertWarningRowBase = uint64(rowsetExpr[i].RowPos) + 1
+		}
 		val, err := expr.Eval(proc, bats, nil)
 		if err != nil {
 			return err
@@ -73,7 +80,7 @@ func (valueScan *ValueScan) makeValueScanBatch(proc *process.Process) (err error
 			continue
 		}
 		vec := bat.Vecs[i]
-		if err := evalRowsetData(proc, valueScan.RowsetData.Cols[i].Data, vec, exprList); err != nil {
+		if err := evalRowsetData(proc, valueScan.RowsetData.Cols[i].Data, vec, exprList, valueScan.OrderWarnings); err != nil {
 			return err
 		}
 	}
