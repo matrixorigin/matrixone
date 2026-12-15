@@ -448,32 +448,29 @@ func (s *Segment) residentBytes() int64 {
 	return 4*int64(len(s.docLen)+len(s.pkOffsets)+len(s.includeVarOffsets)) + s.heapBytes
 }
 
-// badPkKey stands for every pk whose stored bytes cannot be read, as decoding them
-// to nil does for a boxed key.
-const badPkKey = "\x00fulltext2:unreadable-pk"
-
-// pkKey is the pk's canonical encoded bytes as a map key. On a loaded segment it
-// views the docmap without copying and is valid while the segment is. A loaded
-// uuid is decoded and re-encoded, so equal uuids give equal keys.
-func (s *Segment) pkKey(ord int64) string {
+// pkKey is the pk's canonical encoded bytes as a map key, or false when its stored
+// bytes cannot be read. On a loaded segment it views the docmap without copying and
+// is valid while the segment is. A uuid is compared by value: it is parsed and
+// re-encoded, so equal uuids give equal keys.
+func (s *Segment) pkKey(ord int64) (string, bool) {
 	var b []byte
 	var err error
 	switch {
-	case s.pks != nil:
-		b, err = encodePk(s.PkType, s.pks[ord])
 	case s.PkType == int32(types.T_uuid):
 		v := s.pk(ord)
 		if v == nil {
-			return badPkKey
+			return "", false
 		}
-		b, err = encodePk(s.PkType, v)
+		b, err = encodePk(s.PkType, canonicalPk(s.PkType, v))
+	case s.pks != nil:
+		b, err = encodePk(s.PkType, s.pks[ord])
 	default:
 		b, err = s.pkContent(ord)
 	}
 	if err != nil {
-		return badPkKey
+		return "", false
 	}
-	return util.UnsafeBytesToString(b)
+	return util.UnsafeBytesToString(b), true
 }
 
 // pkContent returns the canonical PK content bytes for a loaded segment without

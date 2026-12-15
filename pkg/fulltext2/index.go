@@ -103,11 +103,21 @@ func (idx *Index) resolve() {
 	// its docmap (valid while the segment is), so no pk is boxed or copied. The map
 	// lives only for this call.
 	top := make(map[string]best, total)
+	// Every pk whose stored bytes cannot be read is one identity, as its nil boxed key
+	// was; no delete names it.
+	var unreadable best
+	hasUnreadable := false
 	for si, seg := range idx.segments {
 		nd := seg.numDocs()
 		for ord := 0; ord < nd; ord++ {
-			key := seg.pkKey(int64(ord))
 			cand := best{seg.Recency, docLoc{si, int64(ord)}}
+			key, ok := seg.pkKey(int64(ord))
+			if !ok {
+				if !hasUnreadable || cand.rec > unreadable.rec {
+					unreadable, hasUnreadable = cand, true
+				}
+				continue
+			}
 			if cur, ok := top[key]; !ok || cand.rec > cur.rec {
 				top[key] = cand
 			}
@@ -116,9 +126,13 @@ func (idx *Index) resolve() {
 	var deletes map[string]int64
 	if len(idx.deletes) > 0 && len(idx.segments) > 0 {
 		pkType := idx.segments[0].PkType
+		want := pkGoType(pkType)
 		deletes = make(map[string]int64, len(idx.deletes))
 		for k, rec := range idx.deletes {
-			if b, err := encodePk(pkType, k); err == nil {
+			if !pkValueFits(pkType, want, k) {
+				continue // a key of another type names no pk of this index
+			}
+			if b, err := encodePk(pkType, canonicalPk(pkType, k)); err == nil {
 				deletes[string(b)] = rec
 			}
 		}
@@ -134,14 +148,20 @@ func (idx *Index) resolve() {
 	}
 	liveCount := make([]int, len(idx.segments))
 	var sumDocLen int64
-	for key, b := range top {
-		if d, ok := deletes[key]; ok && b.rec < d {
-			continue // shadowed by a later delete
-		}
+	markLive := func(b best) {
 		idx.liveOrd[b.loc.si].set(int(b.loc.ord))
 		liveCount[b.loc.si]++
 		idx.globalN++
 		sumDocLen += int64(idx.segments[b.loc.si].docLen[b.loc.ord])
+	}
+	for key, b := range top {
+		if d, ok := deletes[key]; ok && b.rec < d {
+			continue // shadowed by a later delete
+		}
+		markLive(b)
+	}
+	if hasUnreadable {
+		markLive(unreadable)
 	}
 	if idx.globalN > 0 {
 		idx.globalAvgDocLen = float64(sumDocLen) / float64(idx.globalN)

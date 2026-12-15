@@ -58,6 +58,8 @@ Recorded exceptions to the scratch bound:
 - **Dense boolean shapes** (`~`, groups, prefix clauses, mixed exact/prefix
   phrases) hold per-document arrays of the segment being scanned. These arrays are
   reused across segments.
+- **Scheduling** keeps a visit order and a score ceiling per segment, a few words
+  per segment, as before.
 
 Load and resident memory follow the same rule: no boxed key per document, and a
 loaded index is charged for what it actually holds.
@@ -69,8 +71,8 @@ loaded index is charged for what it actually holds.
    Ranked WAND sums in cursor order, and the stream and dense paths in clause order.
    Different paths are not required to agree with each other.
 2. **Ties.** Rows scoring above the k-th score are identical to before. Which rows
-   tied at the k-th score are returned stays unspecified, as before. Equal scores in
-   the output are ordered by (segment, ordinal).
+   tied at the k-th score are returned, and the order of equal scores in the output,
+   stay unspecified, as before.
 3. **Semantics** of every query form are unchanged: `~`, groups, prefixes, phrases,
    position-free indexes, JSON value queries, the high-df cutoff, and score ranges.
 4. **Liveness and document frequency** are unchanged:

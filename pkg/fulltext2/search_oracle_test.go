@@ -75,3 +75,99 @@ func topKResults(results []Result, k int) []Result {
 	}
 	return out
 }
+
+// evalClause returns the weighted (doc ord → score) contribution of one clause.
+// A present doc is always a key (even at score 0, so MUST/presence is exact); an
+// absent term yields an empty map. The clause weight (> < ~) scales the result.
+// Term / prefix / phrase clauses all score with the global corpus idf (gs) — a phrase
+// clause via the cross-segment phrase df (gs.phraseDf), so ranking is consistent
+// across a base + CDC tail.
+//
+// scored=false skips the per-doc score computation (idf + scoreTerm) and returns a
+// presence-only map (all 0 values). MUST-NOT clauses use this: only the ord set is read
+// there, so scoring every doc of a common negated term (e.g. `-the`) was wasted work.
+func (s *Segment) evalClause(c clause, algo ScoreAlgo, avgDocLen float64, gs *globalStats, scored bool) (map[int64]float32, error) {
+	raw := make(map[int64]float32)
+	switch c.kind {
+	case clauseTerm:
+		if pl, ok := s.lookup(c.terms[0]); ok {
+			docs := pl.materializeDocIDs()
+			if !scored {
+				for _, ord := range docs {
+					raw[ord] = 0
+				}
+				break
+			}
+			idf2 := gs.idfFor(s, c.terms[0], pl)
+			tfs := pl.materializeTfs()
+			for i, ord := range docs {
+				// tf-aware BM25 (real within-doc occurrence count). Classic fulltext scores
+				// boolean matches with tf≡1, but ONLY because its SQL retrieval collapses
+				// GROUP BY doc_id to avoid a JOIN row blow-up (sql.go:493-496) — a
+				// restriction fulltext2's in-memory scorer does not have. Keeping tf gives
+				// better ranking among matched docs (BM25 saturation, k1, tames repetition)
+				// and tighter WAND max-impact bounds. This is an intentional divergence.
+				raw[ord] = s.scoreTerm(algo, float64(tfs[i]), idf2, ord, avgDocLen)
+			}
+		}
+	case clausePhrase:
+		var hits []docTf
+		if gs != nil {
+			hits = gs.phraseHits(s, c.phrase) // memoized; shared with gs.phraseDf
+		} else {
+			hits = s.matchPhrase(c.phrase)
+		}
+		if !scored {
+			for _, h := range hits {
+				raw[h.ord] = 0
+			}
+			break
+		}
+		idf2 := gs.phraseIdfFor(s, c.phrase, len(hits))
+		for _, h := range hits {
+			// tf-aware: real phrase-occurrence count (see clauseTerm for why fulltext2 keeps
+			// tf where classic's SQL forced tf≡1).
+			raw[h.ord] = s.scoreTerm(algo, float64(h.tf), idf2, h.ord, avgDocLen)
+		}
+	case clausePrefix:
+		err := s.forEachPrefixPosting(c.terms[0], func(t string, pl *termPostings) {
+			// Combined impact = MAX over expanded terms (§6).
+			docs := pl.materializeDocIDs()
+			if !scored {
+				for _, ord := range docs {
+					raw[ord] = 0
+				}
+				return
+			}
+			idf2 := gs.idfFor(s, t, pl)
+			tfs := pl.materializeTfs()
+			for i, ord := range docs {
+				sc := s.scoreTerm(algo, float64(tfs[i]), idf2, ord, avgDocLen)
+				if cur, seen := raw[ord]; !seen || sc > cur {
+					raw[ord] = sc
+				}
+			}
+		})
+		if err != nil {
+			return nil, err
+		}
+	case clauseGroup:
+		for _, ch := range c.children { // OR of children, score = MAX (§6)
+			m, err := s.evalClause(ch, algo, avgDocLen, gs, scored)
+			if err != nil {
+				return nil, err
+			}
+			for ord, sc := range m {
+				if cur, seen := raw[ord]; !seen || sc > cur {
+					raw[ord] = sc
+				}
+			}
+		}
+	}
+	if c.weight != 1.0 {
+		for ord := range raw {
+			raw[ord] *= c.weight
+		}
+	}
+	return raw, nil
+}

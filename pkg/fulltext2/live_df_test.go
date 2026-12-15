@@ -246,4 +246,39 @@ func TestResolveUuidPkByValue(t *testing.T) {
 	require.NoError(t, err)
 	idx = NewIndex([]*Segment{load("c", upper, 1)}, map[any]int64{u: 2})
 	require.Zero(t, idx.globalN)
+
+	// a build-side copy given as uppercase text is the same pk
+	b := NewBuilder("d", int32(types.T_uuid))
+	require.NoError(t, b.Add("x", 0, upper))
+	built, err := b.Finish()
+	require.NoError(t, err)
+	idx = NewIndex([]*Segment{built, cur}, nil)
+	require.EqualValues(t, 1, idx.globalN)
+	require.False(t, idx.isLive(0, 0))
+}
+
+// A delete key of another Go type names no pk, and pks whose bytes cannot be read
+// are not hidden by any delete.
+func TestResolveDeleteKeys(t *testing.T) {
+	intSeg := loadDAATTestSegment(t, buildDAATTestSegment(t, ParserDefault, []daatTestDoc{{1, "x", nil}}))
+	require.EqualValues(t, 1, NewIndex([]*Segment{intSeg}, map[any]int64{"1": 2}).globalN)
+	require.Zero(t, NewIndex([]*Segment{intSeg}, map[any]int64{int64(1): 2}).globalN)
+
+	b := NewBuilder("v", int32(types.T_varchar))
+	require.NoError(t, b.Add("x", 0, ""))
+	vSeg := loadedSeg(t, b)
+	require.EqualValues(t, 1, NewIndex([]*Segment{vSeg}, map[any]int64{int64(7): 2}).globalN)
+	require.Zero(t, NewIndex([]*Segment{vSeg}, map[any]int64{"": 2}).globalN)
+
+	b = NewBuilder("u", int32(types.T_uuid))
+	require.NoError(t, b.Add("x", 0, "6ba7b810-9dad-11d1-80b4-00c04fd430c8"))
+	require.NoError(t, b.Add("x", 0, "6ba7b811-9dad-11d1-80b4-00c04fd430c8"))
+	uSeg := loadedSeg(t, b)
+	raw, err := uSeg.pkContent(1)
+	require.NoError(t, err)
+	raw[0] = 'z' // the second pk no longer parses
+	require.Nil(t, uSeg.pk(1))
+	for _, key := range []any{"", "z", string(raw)} {
+		require.EqualValues(t, 2, NewIndex([]*Segment{uSeg}, map[any]int64{key: 2}).globalN, "%q", key)
+	}
 }
