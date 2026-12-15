@@ -101,7 +101,7 @@ func (rs *RemoteDataSource) Next(
 	if rs.cursor >= rs.data.DataCnt() {
 		return nil, engine.End, nil
 	}
-	rs.batchPrefetch(seqNums)
+	rs.batchPrefetch(ctx)
 	cur := rs.blockAt(rs.cursor)
 	rs.cursor++
 	return &cur, engine.Persisted, nil
@@ -114,7 +114,7 @@ func (rs *RemoteDataSource) blockAt(i int) objectio.BlockInfo {
 	return rs.data.GetBlockInfo(i)
 }
 
-func (rs *RemoteDataSource) batchPrefetch(seqNums []uint16) {
+func (rs *RemoteDataSource) batchPrefetch(ctx context.Context) {
 	// TODO: remove proc and don't GetService
 	if rs.proc == nil {
 		return
@@ -137,8 +137,8 @@ func (rs *RemoteDataSource) batchPrefetch(seqNums []uint16) {
 		bids[idx-begin] = blk.BlockID
 	}
 
-	err := ioutil.Prefetch(
-		rs.proc.GetService(), rs.fs, blks[0].MetaLocation())
+	err := PrefetchDataBlock(
+		rs.proc.GetService(), rs.fs, blks[0], DataPrefetchProjection(ctx))
 	if err != nil {
 		logutil.Errorf("pefetch block data: %s", err.Error())
 	}

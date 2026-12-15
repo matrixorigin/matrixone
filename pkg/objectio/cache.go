@@ -305,6 +305,21 @@ func LoadObjectMetaByExtent(
 	return
 }
 
+// TryLoadObjectMeta returns cached metadata without reading storage or waiting
+// for an in-flight load. A miss is left for the normal loader to account for.
+func TryLoadObjectMeta(location Location) (ObjectMeta, bool) {
+	if location.IsEmpty() {
+		return nil, false
+	}
+	v, ok := getMeta(encodeCacheKey(*location.ShortName(), cacheKeyTypeMeta))
+	if !ok {
+		return nil, false
+	}
+	metric.FSReadReadMetaCounter.Inc()
+	metric.FSReadHitMetaCounter.Inc()
+	return MustObjectMeta(v), true
+}
+
 func FastLoadBF(
 	ctx context.Context,
 	location Location,

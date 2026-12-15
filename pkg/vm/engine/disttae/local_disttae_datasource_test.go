@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -25,20 +26,26 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/common/runtime"
+	"github.com/matrixorigin/matrixone/pkg/compress"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
+	"github.com/matrixorigin/matrixone/pkg/lockservice"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae/logtailreplay"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/readutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/index"
+	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
 
 type fixedObjectIter struct {
@@ -859,4 +866,115 @@ func TestLocalDisttaeDataSource_getBlockZMs_ColumnNameExtraction(t *testing.T) {
 	// Verify that blockZMS was initialized (even if empty)
 	require.NotNil(t, ls.blockZMS, "blockZMS should be initialized")
 	require.Equal(t, 0, len(ls.blockZMS), "blockZMS should be empty when rangeSlice is empty")
+}
+
+type localPrefetchLockService struct {
+	lockservice.LockService
+	sid string
+}
+
+func (s localPrefetchLockService) GetConfig() lockservice.Config {
+	return lockservice.Config{ServiceID: s.sid}
+}
+
+type localPrefetchProbe struct {
+	transferPrefetchFS
+	metadata          chan string
+	queryMetadataRead atomic.Bool
+}
+
+func (fs *localPrefetchProbe) Read(ctx context.Context, v *fileservice.IOVector) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if _, query := ctx.Deadline(); query {
+		fs.queryMetadataRead.Store(true)
+	}
+	fs.metadata <- v.FilePath
+	return fs.readErr
+}
+
+// Stop the foreground after Next has chosen and queued prefetch so its
+// metadata read cannot win the shared metadata loader with the background job.
+type cancelAfterLocalNext struct {
+	*LocalDisttaeDataSource
+	cancel context.CancelFunc
+}
+
+func (s cancelAfterLocalNext) Next(
+	ctx context.Context, cols []string, typs []types.Type, seqs []uint16,
+	pk int32, filter any, mp *mpool.MPool, out *batch.Batch,
+) (*objectio.BlockInfo, engine.DataState, error) {
+	info, state, err := s.LocalDisttaeDataSource.Next(ctx, cols, typs, seqs, pk, filter, mp, out)
+	s.cancel()
+	return info, state, err
+}
+
+func TestLocalReaderPrefetchUsesBoundProjection(t *testing.T) {
+	sid := t.Name()
+	runtime.SetupServiceBasedRuntime(sid, runtime.DefaultRuntime())
+	ioutil.Start(sid)
+	t.Cleanup(func() { ioutil.Stop(sid) })
+	proc := &process.Process{Base: &process.BaseProcess{LockService: localPrefetchLockService{sid: sid}}}
+	table := &txnTable{tableName: "wide_table", db: &txnDatabase{databaseName: "test"}}
+	table.proc.Store(proc)
+	def := &plan.TableDef{
+		Name: table.tableName, TableType: catalog.SystemOrdinaryRel,
+		Name2ColIndex: map[string]int32{"id": 0, "embedding": 1},
+		Pkey:          &plan.PrimaryKeyDef{PkeyColName: "id", Names: []string{"id"}},
+		Cols: []*plan.ColDef{
+			{Name: "id", Seqnum: 0, Primary: true, Typ: plan.Type{Id: int32(types.T_int32)}},
+			{Name: "embedding", Seqnum: 1, Typ: plan.Type{Id: int32(types.T_array_float32), Width: 1024}},
+		},
+	}
+	for _, col := range []string{"id", "embedding"} {
+		t.Run(col, func(t *testing.T) {
+			obj := types.NewObjectid()
+			name := objectio.BuildObjectNameWithObjectID(&obj)
+			extent := objectio.NewExtent(compress.None, 16<<20, 64, 64)
+			ranges := objectio.MakeBlockInfoSlice(0)
+			for i := range uint16(4) {
+				var blk objectio.BlockInfo
+				blk.ConstructBlockID(name, i)
+				blk.SetMetaLocation(objectio.BuildLocation(name, extent, 1, i))
+				ranges.AppendBlockInfo(&blk)
+			}
+			fs := &localPrefetchProbe{
+				transferPrefetchFS: transferPrefetchFS{calls: make(chan string, 8), readErr: errors.New("test object has no file")},
+				metadata:           make(chan string, 8),
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			local := &LocalDisttaeDataSource{
+				table: table, fs: fs, rangeSlice: ranges, iteratePhase: engine.Persisted,
+				pState: logtailreplay.NewPartitionState(sid, false, 0, false), tombstonePolicy: engine.Policy_SkipAll,
+			}
+			mp := mpool.MustNewZero()
+			defer mpool.DeleteMPool(mp)
+			reader, err := readutil.NewReader(ctx, mp, nil, fs, def, timestamp.Timestamp{}, nil, cancelAfterLocalNext{local, cancel}, 0, engine.FilterHint{})
+			require.NoError(t, err)
+			defer reader.Close()
+			out := batch.NewWithSize(1)
+			out.Vecs[0] = vector.NewVec(types.T(def.Cols[def.Name2ColIndex[col]].Typ.Id).ToType())
+			defer out.Clean(mp)
+			_, err = reader.Read(ctx, []string{col}, nil, mp, out)
+			require.ErrorIs(t, err, context.Canceled)
+			require.False(t, fs.queryMetadataRead.Load(), "Next must not read the cold metadata synchronously")
+			require.Equal(t, 1, local.rangesCursor)
+			require.Equal(t, 4, local.rc.batchPrefetchCursor)
+
+			wait, stop := context.WithTimeout(t.Context(), 5*time.Second)
+			defer stop()
+			select {
+			case file := <-fs.metadata:
+				require.Equal(t, "id", col)
+				require.Equal(t, name.String(), file)
+			case file := <-fs.calls:
+				require.Equal(t, "embedding", col)
+				require.Equal(t, name.String(), file)
+			case <-wait.Done():
+				t.Fatal("local prefetch did not reach file service")
+			}
+		})
+	}
 }

@@ -33,6 +33,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
+	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/perfcounter"
@@ -61,9 +62,12 @@ func (mixin *withFilterMixin) reset() {
 	}
 	mixin.filterState.filter = objectio.BlockReadFilter{}
 	mixin.filterState.memFilter = MemPKFilter{}
+	mixin.filterState.seqnums = nil
+	mixin.filterState.colTypes = nil
 	mixin.columns.indexOfFirstSortedColumn = -1
 	mixin.columns.seqnums = nil
 	mixin.columns.colTypes = nil
+	mixin.columns.sparseProjection = nil
 }
 
 func (mixin *withFilterMixin) tryUpdateTombstoneColumns(cols []string) {
@@ -217,6 +221,7 @@ func (mixin *withFilterMixin) tryUpdateColumns(cols []string) {
 		colDef := mixin.tableDef.Cols[colIdx]
 		mixin.filterState.pkSeqNum = int32(colDef.Seqnum)
 	}
+	mixin.columns.sparseProjection = mixin.bindSparseProjection()
 }
 
 // -----------------------------------------------------------------
@@ -287,6 +292,8 @@ type withFilterMixin struct {
 		seqnums    []uint16
 		colTypes   []types.Type
 		phyAddrPos int
+
+		sparseProjection *objectio.SparseDataProjection
 
 		indexOfFirstSortedColumn int
 	}
@@ -835,8 +842,16 @@ func (r *reader) read(
 		}
 	}()
 
+	projection := r.columns.sparseProjection
+	if r.orderByLimit != nil {
+		projection = nil
+	}
+	nextCtx := ctx
+	if projection != nil {
+		nextCtx = sparsePrefetch{Context: ctx, projection: projection}
+	}
 	blkInfo, state, err := r.source.Next(
-		ctx,
+		nextCtx,
 		cols,
 		r.columns.colTypes,
 		r.columns.seqnums,
@@ -896,6 +911,10 @@ func (r *reader) read(
 		// try to store the blkReadStats CounterSet into ctx, so that
 		// it can record the mem cache hit stats when call MemCache.Read() later soon.
 		statsCtx, numRead, numHit = prepareGatherStats(ctx)
+	}
+
+	if projection.EligibleBlock(blkInfo) {
+		statsCtx = ioutil.WithSparseBlockRead(statsCtx, projection, blkInfo.MetaLocation())
 	}
 
 	var policy fileservice.Policy
