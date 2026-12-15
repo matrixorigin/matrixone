@@ -794,16 +794,23 @@ func (c *clientConn) recordSuccessfulSet(e *setVarEvent) {
 	if e.changesSQLMode {
 		// Unrelated SETs do not end a mode interval. Expressions and
 		// mixed assignments cannot establish a known literal mode.
-		if e.literalSQLMode && m.sqlModeKnown && m.sqlModeValue == e.sqlModeValue && (c.tun == nil || !c.tun.journalIncomplete.Load()) {
+		if !e.usesUserVars && e.literalSQLMode && m.sqlModeKnown && m.sqlModeValue == e.sqlModeValue && (c.tun == nil || !c.tun.journalIncomplete.Load()) {
 			return
 		}
 		m.sqlModeKnown, m.sqlModeValue = e.literalSQLMode, e.sqlModeValue
+	}
+	rawMap, systemMap := m.setVarStmtMap, m.systemSetVarStmtMap
+	if e.changesSQLMode || e.usesUserVars {
+		// Keep earlier writes ahead of any SET that can observe them.
 		clear(m.setVarStmtMap)
 		clear(m.systemSetVarStmtMap)
 	}
-	m.journalBytes += recordSetVarStmt(&m.setVarStmts, m.setVarStmtMap, e.stmt)
+	if e.usesUserVars {
+		rawMap, systemMap = nil, nil
+	}
+	m.journalBytes += recordSetVarStmt(&m.setVarStmts, rawMap, e.stmt)
 	if e.systemStmt != "" {
-		m.journalBytes += recordSetVarStmt(&m.systemSetVarStmts, m.systemSetVarStmtMap, e.systemStmt)
+		m.journalBytes += recordSetVarStmt(&m.systemSetVarStmts, systemMap, e.systemStmt)
 	}
 	if m.journalBytes > maxSetJournalBytes {
 		*m = migration{journalDropped: true}
@@ -825,7 +832,9 @@ func recordSetVarStmt(stmts *[]string, stmtMap map[string]struct{}, stmt string)
 			}
 		}
 	}
-	stmtMap[stmt] = struct{}{}
+	if stmtMap != nil {
+		stmtMap[stmt] = struct{}{}
+	}
 	*stmts = append(*stmts, stmt)
 	return len(stmt)
 }

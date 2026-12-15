@@ -129,24 +129,43 @@ func needsQueryCapture(msg []byte) bool {
 
 const noBackslashEscapes = "NO_BACKSLASH_ESCAPES"
 
+const (
+	journalANSIQuotes = mysql.SQLModeFlags(mysql.SQLModeANSIQuotes)
+	journalNoEscapes  = mysql.SQLModeFlags(mysql.SQLModeNoBackslashEscapes)
+)
+
+var journalQuoteModes = [...]mysql.SQLModeFlags{0, journalNoEscapes, journalANSIQuotes, journalANSIQuotes | journalNoEscapes}
+
 // A parser miss may still be a valid SET under the CN's session mode.
 // Only match statement starts, so UPDATE ... SET and quoted text are safe.
-func containsSetStatement(sql string) bool {
-	const ansi = mysql.SQLModeFlags(mysql.SQLModeANSIQuotes)
-	const noEscapes = mysql.SQLModeFlags(mysql.SQLModeNoBackslashEscapes)
-	for _, mode := range [...]mysql.SQLModeFlags{0, noEscapes, ansi, ansi | noEscapes} {
+// After a successful single-statement parse, only consider alternate modes,
+// and require a second statement.
+func containsSetStatement(sql string, alternateBatch bool) bool {
+	modes := journalQuoteModes[:]
+	if alternateBatch {
+		modes = modes[1:]
+	}
+	for _, mode := range modes {
 		scanner := mysql.NewScannerWithSQLMode(dialect.MYSQL, sql, mode)
-		start := true
+		start, seenStatement, seenSet := true, false, false
 		for {
 			token, _ := scanner.Scan()
-			if token == mysql.SET && start {
-				mysql.PutScanner(scanner)
-				return true
-			}
 			if token == mysql.LEX_ERROR || token == 0 || token == mysql.EofChar() {
 				break
 			}
-			start = token == ';'
+			if token == ';' {
+				start = true
+				continue
+			}
+			if start {
+				if seenSet || token == mysql.SET && (!alternateBatch || seenStatement) {
+					mysql.PutScanner(scanner)
+					return true
+				}
+				seenSet = token == mysql.SET
+				seenStatement = true
+				start = false
+			}
 		}
 		mysql.PutScanner(scanner)
 	}
@@ -165,6 +184,11 @@ func makeEvent(msg []byte, b *msgBuf) (IEvent, bool) {
 	if isCmdQuery(msg) {
 		sql := getStatement(msg)
 		stmts, err := parsers.Parse(context.Background(), dialect.MYSQL, sql, 0)
+		tracksJournal := b != nil && b.journalIncomplete != nil
+		if tracksJournal && len(stmts) <= 1 && strings.Contains(sql, ";") &&
+			strings.ContainsAny(sql, "\\\"") && containsSetStatement(sql, true) {
+			b.journalIncomplete.Store(true)
+		}
 		if err != nil {
 			// A trailing backslash can hide a closing quote in the default mode.
 			// Only recover a single SET. Never consume a command on this fallback.
@@ -176,7 +200,7 @@ func makeEvent(msg []byte, b *msgBuf) (IEvent, bool) {
 					}
 				}
 			}
-			if b != nil && b.journalIncomplete != nil && containsSetStatement(sql) {
+			if tracksJournal && containsSetStatement(sql, false) {
 				b.journalIncomplete.Store(true)
 			}
 			return nil, false
@@ -185,7 +209,7 @@ func makeEvent(msg []byte, b *msgBuf) (IEvent, bool) {
 		// statement before deciding whether the generation may be cached. Any
 		// administrative statement can change the authenticated principal or its
 		// grants, even when a later statement fails.
-		if len(stmts) > 1 && b != nil && b.journalIncomplete != nil && containsSetStatement(sql) {
+		if len(stmts) > 1 && tracksJournal && containsSetStatement(sql, false) {
 			b.journalIncomplete.Store(true)
 		}
 		for _, stmt := range stmts {
@@ -236,6 +260,8 @@ type setVarEvent struct {
 	// Only the target's system-assignment filter may replay systemStmt,
 	// after it installs the evaluated user variables.
 	systemStmt string
+	// User-variable reads and writes bound the journal's deduplication window.
+	usesUserVars bool
 	// A change of SQL mode controls how subsequent journal entries parse.
 	changesSQLMode bool
 	literalSQLMode bool
@@ -248,6 +274,7 @@ func makeSetVarEvent(stmt string, parsed *tree.SetVar, mode string) IEvent {
 		baseEvent:      baseEvent{typ: TypeSetVar, waitC: make(chan struct{})},
 		stmt:           stmt,
 		systemStmt:     systemSetSQL(stmt, parsed.Assignments, mode),
+		usesUserVars:   setUsesUserVariables(stmt, mode),
 		changesSQLMode: setsSQLMode(parsed),
 	}
 	// Only a single, mode-independent literal assignment is idempotent.
@@ -257,7 +284,19 @@ func makeSetVarEvent(stmt string, parsed *tree.SetVar, mode string) IEvent {
 		v, ok := a.Value.(*tree.NumVal)
 		e.literalSQLMode = !a.Global && ok && v.ValType == tree.P_char
 		if e.literalSQLMode {
-			e.sqlModeValue = strings.ToUpper(v.String())
+			// Compare mode sets after a successful CN response, where peers
+			// may differ in how they accept spaces around individual names.
+			value := v.String()
+			if strings.Contains(value, " ") {
+				tokens := strings.Split(value, ",")
+				for i := range tokens {
+					tokens[i] = strings.Trim(tokens[i], " ")
+				}
+				value = strings.Join(tokens, ",")
+			}
+			var err error
+			e.sqlModeValue, err = frontend.CanonicalSQLMode(value)
+			e.literalSQLMode = err == nil
 		}
 	}
 	// A successful default parse can still hide assignments inside a
@@ -278,6 +317,31 @@ func makeSetVarEvent(stmt string, parsed *tree.SetVar, mode string) IEvent {
 		}
 	}
 	return e
+}
+
+func setUsesUserVariables(sql, mode string) bool {
+	if !strings.Contains(sql, "@") {
+		return false
+	}
+	modes := []mysql.SQLModeFlags{mysql.ParseSQLModeFlags(mode)}
+	if strings.ContainsAny(sql, "\\\"") {
+		modes = journalQuoteModes[:]
+	}
+	for _, flags := range modes {
+		scanner := mysql.NewScannerWithSQLMode(dialect.MYSQL, sql, flags)
+		for {
+			token, _ := scanner.Scan()
+			if token == mysql.AT_ID || token == '@' {
+				mysql.PutScanner(scanner)
+				return true
+			}
+			if token == mysql.LEX_ERROR || token == 0 || token == mysql.EofChar() {
+				break
+			}
+		}
+		mysql.PutScanner(scanner)
+	}
+	return false
 }
 
 func setsSQLMode(set *tree.SetVar) bool {

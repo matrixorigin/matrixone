@@ -278,7 +278,7 @@ type queryMirror struct {
 
 func (m *queryMirror) Write(p []byte) (int, error) {
 	n, err := m.Buffer.Write(p)
-	if m.Len() == m.size && m.incomplete != nil && containsSetStatement(getStatement(m.Bytes())) {
+	if m.Len() == m.size && m.incomplete != nil && containsSetStatement(getStatement(m.Bytes()), false) {
 		m.incomplete.Store(true)
 	}
 	return n, err

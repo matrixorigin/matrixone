@@ -20,6 +20,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -200,6 +201,78 @@ func TestSetJournalAmbiguousQuotes(t *testing.T) {
 	// assignments under the SQL mode in effect when the SET was issued.
 	require.Equal(t, []string{sql}, cc.migration.setVarStmts)
 	require.Equal(t, []string{sql}, cc.migration.systemSetVarStmts)
+}
+
+func TestQueryJournalAlternateQuoteModes(t *testing.T) {
+	for _, tc := range []struct {
+		sql        string
+		incomplete bool
+	}{
+		{`SELECT 'a\'; SET @x=2; -- '`, true},
+		{`SELECT "a\"; SET @x=2; -- "`, true},
+		{`SELECT 'a\'; SET @x=; -- '`, true},
+		{"SELECT 'hello'", false},
+		{"SELECT 'a;b'", false},
+		{`SELECT "a;b"`, false},
+		{`SELECT 'a\'; UPDATE t SET x=2; -- '`, false},
+		{"UPDATE t SET a=1", false},
+	} {
+		t.Run(tc.sql, func(t *testing.T) {
+			stmt, err := mysql.ParseOne(t.Context(), tc.sql, 0)
+			require.NoError(t, err)
+			defer stmt.Free()
+			if tc.incomplete {
+				require.IsType(t, &tree.Select{}, stmt)
+			}
+
+			var incomplete atomic.Bool
+			event, consumed := makeEvent(makeSimplePacket(tc.sql), &msgBuf{journalIncomplete: &incomplete})
+			require.Nil(t, event)
+			require.False(t, consumed)
+			require.Equal(t, tc.incomplete, incomplete.Load())
+		})
+	}
+}
+
+func TestSetJournalUserVariableClassification(t *testing.T) {
+	for _, tc := range []struct {
+		sql          string
+		usesUserVars bool
+	}{
+		{"SET @a=1", true},
+		{"SET time_zone=CONCAT(@hours, ':00')", true},
+		{"SET @@session.time_zone=@zone", true},
+		{`SET optimizer_hints='C:\', time_zone=@zone, optimizer_hints='#fff'`, true},
+		{"SET @@session.time_zone='+00:00'", false},
+		{"SET optimizer_hints='@value' /* @comment */", false},
+	} {
+		t.Run(tc.sql, func(t *testing.T) {
+			event, consumed := makeEvent(makeSimplePacket(tc.sql), nil)
+			require.False(t, consumed)
+			require.IsType(t, &setVarEvent{}, event)
+			require.Equal(t, tc.usesUserVars, event.(*setVarEvent).usesUserVars)
+		})
+	}
+}
+
+func TestSetJournalCanonicalSQLMode(t *testing.T) {
+	const canonical = "ANSI_QUOTES,NO_BACKSLASH_ESCAPES"
+	for _, mode := range []string{
+		canonical,
+		"NO_BACKSLASH_ESCAPES,ANSI_QUOTES",
+		" NO_BACKSLASH_ESCAPES , ansi_quotes ",
+		"no_backslash_escapes,ANSI_QUOTES,ansi_quotes",
+	} {
+		sql := fmt.Sprintf("SET SESSION sql_mode='%s'", mode)
+		event, consumed := makeEvent(makeSimplePacket(sql), nil)
+		require.False(t, consumed)
+		require.IsType(t, &setVarEvent{}, event)
+		set := event.(*setVarEvent)
+		require.True(t, set.literalSQLMode)
+		require.Equal(t, canonical, set.sqlModeValue)
+		require.Equal(t, sql, set.stmt)
+		require.Equal(t, sql, set.systemStmt)
+	}
 }
 
 func TestSetJournalSQLModeOrder(t *testing.T) {

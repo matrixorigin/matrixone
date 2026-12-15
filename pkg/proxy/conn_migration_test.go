@@ -596,6 +596,73 @@ func TestSuccessfulSetMigrationOrder(t *testing.T) {
 	})
 }
 
+func TestLegacySetMigrationPreservesUserVariableDependencies(t *testing.T) {
+	cn := metadata.CNService{ServiceID: "s1", SQLAddress: "pipe"}
+	runTestWithQueryService(t, cn, func(cc *clientConn, _ string) {
+		const mode = "SET sql_mode=''"
+		source := []string{"SET @a=0", mode, "SET @a=1", "SET @b=@a", mode, "SET @a=1"}
+		cc.tun = &tunnel{}
+		for _, stmt := range source {
+			trackSetForTest(t, cc, stmt)
+			cc.tun.trackServerResponse(makeOKPacket(8))
+		}
+
+		local, remote := net.Pipe()
+		defer remote.Close()
+		sc := &recordingMigrationServerConn{mockServerConn: newMockServerConn(local)}
+		defer sc.Close()
+		info := &pb.MigrateConnFromResponse{
+			Principal:                     &pb.MigrateSessionPrincipal{},
+			LastAffectedRows:              7,
+			LastInsertIDExported:          true,
+			UserLevelLockReleaseSupported: true,
+		}
+		require.NoError(t, cc.migrateConnTo(sc, info))
+		// The first SET @a=1 must execute before SET @b=@a so @b sees 1.
+		require.Equal(t, []string{
+			"/* cloud_nonuser */ set transferred=1;",
+			"SET @a=0", mode, "SET @a=1", "SET @b=@a", "SET @a=1",
+		}, sc.statements)
+	})
+}
+
+func TestSetJournalSQLModeEquivalentPoolInit(t *testing.T) {
+	const first = "SET SESSION sql_mode='ANSI_QUOTES,NO_BACKSLASH_ESCAPES'"
+	const reordered = "SET SESSION sql_mode=' NO_BACKSLASH_ESCAPES , ansi_quotes '"
+	const zone = "SET time_zone='+00:00'"
+	for _, tc := range []struct {
+		name string
+		zone bool
+	}{
+		{name: "mode only"},
+		{name: "mode and time zone", zone: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cc := &clientConn{tun: &tunnel{}}
+			for range 50 {
+				for _, stmt := range []string{first, reordered} {
+					trackSetForTest(t, cc, stmt)
+					cc.tun.trackServerResponse(makeOKPacket(8))
+					if tc.zone {
+						trackSetForTest(t, cc, zone)
+						cc.tun.trackServerResponse(makeOKPacket(8))
+					}
+				}
+			}
+			want := []string{first}
+			wantBytes := len(first)
+			if tc.zone {
+				want = append(want, zone)
+				wantBytes += len(zone)
+			}
+			require.Equal(t, want, cc.migration.setVarStmts)
+			require.Equal(t, want, cc.migration.systemSetVarStmts)
+			require.Equal(t, 2*wantBytes, cc.migration.journalBytes)
+			require.False(t, cc.tun.journalIncomplete.Load())
+		})
+	}
+}
+
 func TestQueryServiceMigrateToCarriesTypedUserVariables(t *testing.T) {
 	cn := metadata.CNService{ServiceID: "s1", SQLAddress: "pipe"}
 	handler := func(ctx context.Context, req *pb.Request, resp *pb.Response, _ *morpc.Buffer) error {
@@ -1358,7 +1425,7 @@ func TestSetJournalByteLimit(t *testing.T) {
 			if modes {
 				sql = []string{"SET sql_mode=''", "SET sql_mode='NO_BACKSLASH_ESCAPES'"}[i%2]
 			} else {
-				sql = fmt.Sprintf("SET @x%d='%s'", i, strings.Repeat("a", 8000))
+				sql = "SET @x='" + strings.Repeat("a", 8000) + "'"
 			}
 			trackSetForTest(t, cc, sql)
 			cc.tun.trackServerResponse(makeOKPacket(8))
