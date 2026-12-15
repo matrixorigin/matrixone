@@ -616,6 +616,17 @@ func DeepCopyType(typ *plan.Type) *plan.Type {
 	return &result
 }
 
+func DeepCopyTypeList(list []*plan.Type) []*plan.Type {
+	if list == nil {
+		return nil
+	}
+	result := make([]*plan.Type, len(list))
+	for i, typ := range list {
+		result[i] = DeepCopyType(typ)
+	}
+	return result
+}
+
 func DeepCopyColDef(col *plan.ColDef) *plan.ColDef {
 	if col == nil {
 		return nil
@@ -1438,6 +1449,8 @@ func DeepCopyExpr(expr *Expr) *Expr {
 				AggConfig:          DeepCopyAggregateConfig(item.F.AggConfig),
 				SyntaxExplicitCast: item.F.SyntaxExplicitCast,
 				RoutineCall:        routineCall,
+				ReturnTypes:        DeepCopyTypeList(item.F.ReturnTypes),
+				ValueIndex:         item.F.ValueIndex,
 			},
 		}
 

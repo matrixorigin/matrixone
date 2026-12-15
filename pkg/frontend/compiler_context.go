@@ -1257,7 +1257,9 @@ func (tcc *TxnCompilerContext) resolveUdfInDatabase(name string, args []*plan.Ex
 			}
 			// Keep revision validation on the catalog bytes. Decode only the
 			// authoritative executable body after selecting the active revision.
-			udf.Body, udf.LegacyPower, udf.RadixMagnitude = function.DecodeUdfCatalogBodyWithRadix(udf.Language, udf.Body)
+			if err = udf.SetCatalogBody(udf.Body); err != nil {
+				return nil, err
+			}
 			// Known legacy rows contribute their logical signature to overload
 			// ranking. Their body is never eligible for execution.
 			legacyPython := udf.Language == string(tree.PYTHON) && udf.Revision == 0
@@ -1820,7 +1822,7 @@ func readPythonRevision(ctx context.Context, bh BackgroundExec, functionID int64
 	if fingerprint == "" || fingerprint != actualFingerprint {
 		return pythonRevisionCatalogRow{}, udferr.Newf("UNSUPPORTED_ROUTINE_VERSION: Python function %d revision fingerprint mismatch", functionID)
 	}
-	expectedInput, expectedReturn, expectedSignature, err := function.PythonSignatureMetadata(bodyDefinition.ArgTypes, bodyDefinition.ReturnType)
+	expectedInput, expectedReturn, expectedSignature, err := function.PythonSignatureMetadata(bodyDefinition.ArgTypes, bodyDefinition.ReturnDescriptors())
 	if err != nil {
 		return pythonRevisionCatalogRow{}, errutil.Wrapf(err, "UNSUPPORTED_ROUTINE_VERSION: Python function %d signature cannot be computed", functionID)
 	}

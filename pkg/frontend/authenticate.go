@@ -12719,7 +12719,8 @@ func validatePythonUdfDefinitionAtCreate(
 		Handler:                 body.Handler,
 		Source:                  body.Source,
 		Args:                    args,
-		ReturnType:              body.ReturnType.Type(),
+		ReturnType:              body.ReturnDescriptors()[0].Type(),
+		ReturnTypes:             pythonReturnTypes(body),
 		Mode:                    body.Mode,
 		NullPolicy:              body.NullPolicy,
 		ABIContract:             body.ABIContract,
@@ -12738,9 +12739,9 @@ func validatePythonUdfDefinitionAtCreate(
 // accidentally being used to match width/scale-sensitive Python signatures.
 func canonicalPythonInputDescriptor(
 	args []function.PythonTypeDescriptor,
-	returnType *function.PythonTypeDescriptor,
+	returns []function.PythonTypeDescriptor,
 ) (string, error) {
-	inputDescriptor, _, _, err := function.PythonSignatureMetadata(args, returnType)
+	inputDescriptor, _, _, err := function.PythonSignatureMetadata(args, returns)
 	return inputDescriptor, err
 }
 
@@ -12765,14 +12766,43 @@ func newScriptFunctionBody(ctx context.Context, cf *tree.CreateFunction, languag
 			argNames[i] = decl.Name.ColNameOrigin()
 		}
 	}
-	retType, err := plan2.GetFunctionTypeFromAst(cf.ReturnType.Type)
+	returns, err := multiReturnValues(cf)
 	if err != nil {
 		return "", err
 	}
-	if err := function.CheckScriptSignature(language, argTypes, retType); err != nil {
-		return "", err
+	if returns == nil {
+		retType, err := plan2.GetFunctionTypeFromAst(cf.ReturnType.SingleType())
+		if err != nil {
+			return "", err
+		}
+		if err := function.CheckScriptSignature(language, argTypes, retType); err != nil {
+			return "", err
+		}
+	} else {
+		for _, v := range returns {
+			if err := function.CheckScriptSignature(language, argTypes, v.Type()); err != nil {
+				return "", err
+			}
+		}
 	}
-	return function.NewScriptRoutineBody(ctx, language, cf.Handler, cf.Body, argNames, argTypes)
+	return function.NewScriptRoutineBody(ctx, language, cf.Handler, cf.Body, argNames, argTypes, returns)
+}
+
+// multiReturnValues is the values of a RETURNS (t1, ..., tN) declaration, nil
+// for a function that returns one value.
+func multiReturnValues(cf *tree.CreateFunction) ([]function.ReturnValue, error) {
+	if !cf.ReturnType.Multi() {
+		return nil, nil
+	}
+	values := make([]function.ReturnValue, len(cf.ReturnType.Values))
+	for i, v := range cf.ReturnType.Values {
+		typ, err := plan2.GetFunctionTypeFromAst(v.Type)
+		if err != nil {
+			return nil, err
+		}
+		values[i] = function.NewReturnValue(string(v.Name), typ)
+	}
+	return values, nil
 }
 
 func InitFunction(ses *Session, execCtx *ExecCtx, tenant *TenantInfo, cf *tree.CreateFunction) (err error) {
@@ -12791,7 +12821,8 @@ func InitFunction(ses *Session, execCtx *ExecCtx, tenant *TenantInfo, cf *tree.C
 	var typeList []string
 	var erArray []ExecResult
 	var pythonArgTypes []function.PythonTypeDescriptor
-	var pythonReturnType *function.PythonTypeDescriptor
+	// pythonReturns holds the return descriptors of a Python function.
+	var pythonReturns function.PythonRoutineBody
 	if isPython {
 		if err := ensurePythonUdfRuntimeReady(execCtx.reqCtx, ses); err != nil {
 			return err
@@ -12829,19 +12860,26 @@ func InitFunction(ses *Session, execCtx *ExecCtx, tenant *TenantInfo, cf *tree.C
 		if err = plan2.ValidateSQLTableUdfBody(execCtx.reqCtx, cf.Body, sessionSQLModeForParser(ses)); err != nil {
 			return err
 		}
-	} else if retTypeStr, err = plan2.GetFunctionTypeStrFromAst(cf.ReturnType.Type); err != nil {
+	} else if cf.ReturnType.Multi() {
+		retTypeStr = function.MultiReturnTypeName(len(cf.ReturnType.Values))
+	} else if retTypeStr, err = plan2.GetFunctionTypeStrFromAst(cf.ReturnType.SingleType()); err != nil {
 		return err
 	}
 	if isPython {
-		returnType, typeErr := plan2.GetFunctionTypeFromAst(cf.ReturnType.Type)
+		values, typeErr := multiReturnValues(cf)
 		if typeErr != nil {
 			return typeErr
 		}
-		descriptor, typeErr := function.NewPythonTypeDescriptor(returnType)
-		if typeErr != nil {
+		if values == nil {
+			returnType, typeErr := plan2.GetFunctionTypeFromAst(cf.ReturnType.SingleType())
+			if typeErr != nil {
+				return typeErr
+			}
+			values = []function.ReturnValue{function.NewReturnValue("", returnType)}
+		}
+		if typeErr = pythonReturns.SetReturnValues(values); typeErr != nil {
 			return typeErr
 		}
-		pythonReturnType = &descriptor
 		pythonArgTypes = make([]function.PythonTypeDescriptor, len(cf.Args))
 	}
 
@@ -12881,7 +12919,7 @@ func InitFunction(ses *Session, execCtx *ExecCtx, tenant *TenantInfo, cf *tree.C
 	}
 	logicalArgTypes = argTypes
 	if isPython {
-		exactArgTypes, err = canonicalPythonInputDescriptor(pythonArgTypes, pythonReturnType)
+		exactArgTypes, err = canonicalPythonInputDescriptor(pythonArgTypes, pythonReturns.ReturnDescriptors())
 		if err != nil {
 			return err
 		}
@@ -12900,6 +12938,15 @@ func InitFunction(ses *Session, execCtx *ExecCtx, tenant *TenantInfo, cf *tree.C
 		}
 	} else if !isPython {
 		body = encodeSQLUdfDefinitionBody(cf.Body, sqlMode)
+		returns, returnsErr := multiReturnValues(cf)
+		if returnsErr != nil {
+			return returnsErr
+		}
+		if returns != nil {
+			if body, err = function.EncodeSQLReturnsBody(body, returns); err != nil {
+				return err
+			}
+		}
 	} else {
 		if cf.Import {
 			return moerr.NewNotSupportedNoCtx("Python artifact import requires the immutable artifact catalog")
@@ -12929,7 +12976,12 @@ func InitFunction(ses *Session, execCtx *ExecCtx, tenant *TenantInfo, cf *tree.C
 			EnvironmentDigest:       environmentDigest,
 			SDKVersion:              udf.PythonSDKVersion,
 			ArgTypes:                pythonArgTypes,
-			ReturnType:              pythonReturnType,
+			ReturnType:              pythonReturns.ReturnType,
+			ReturnTypes:             pythonReturns.ReturnTypes,
+			ReturnNames:             pythonReturns.ReturnNames,
+		}
+		if err = nb.Validate(); err != nil {
+			return err
 		}
 		var byt []byte
 		byt, err = json.Marshal(nb)
@@ -13247,7 +13299,7 @@ func normalizePythonFunctionDefinition(definition userDefinedFunctionDefinition)
 			"UNSUPPORTED_ROUTINE_VERSION: Python definition rejected before publication: %v", err,
 		)
 	}
-	canonicalInput, returnDescriptor, signatureFingerprint, err := function.PythonSignatureMetadata(body.ArgTypes, body.ReturnType)
+	canonicalInput, returnDescriptor, signatureFingerprint, err := function.PythonSignatureMetadata(body.ArgTypes, body.ReturnDescriptors())
 	if err != nil {
 		return userDefinedFunctionDefinition{}, moerr.NewInvalidInputNoCtxf(
 			"UNSUPPORTED_ROUTINE_VERSION: Python signature rejected before publication: %v", err,
@@ -13299,10 +13351,10 @@ func normalizePythonFunctionDefinition(definition userDefinedFunctionDefinition)
 			logicalArgTypes, expectedLogicalArgTypes,
 		)
 	}
-	if !routineRevisionReturnTypeMatches(definition.retType, body.ReturnType.Type().Oid) {
+	if !pythonRevisionReturnTypeMatches(definition.retType, body) {
 		return userDefinedFunctionDefinition{}, moerr.NewInvalidInputNoCtxf(
-			"UNSUPPORTED_ROUTINE_VERSION: Python catalog return type %q does not match the typed body %q",
-			definition.retType, body.ReturnType.Type().Oid.String(),
+			"UNSUPPORTED_ROUTINE_VERSION: Python catalog return type %q does not match the typed body",
+			definition.retType,
 		)
 	}
 	// Keep arg_types canonicalized from the typed body. The exact Python
@@ -13626,7 +13678,8 @@ func samePythonRoutineSignature(left, right function.PythonRoutineBody) bool {
 			return false
 		}
 	}
-	return left.ReturnType != nil && right.ReturnType != nil && *left.ReturnType == *right.ReturnType
+	return slices.Equal(left.ReturnDescriptors(), right.ReturnDescriptors()) &&
+		len(left.ReturnDescriptors()) > 0
 }
 
 func readPythonRevisionHead(ctx context.Context, bh BackgroundExec, functionID int64) (uint64, uint64, error) {
@@ -13714,7 +13767,7 @@ func insertPythonRevision(ctx context.Context, bh BackgroundExec, definition use
 	if err != nil {
 		return err
 	}
-	canonicalInput, _, _, err := function.PythonSignatureMetadata(body.ArgTypes, body.ReturnType)
+	canonicalInput, _, _, err := function.PythonSignatureMetadata(body.ArgTypes, body.ReturnDescriptors())
 	if err != nil {
 		return moerr.NewInvalidInputNoCtxf("UNSUPPORTED_ROUTINE_VERSION: Python signature rejected before publication: %v", err)
 	}
@@ -14634,4 +14687,17 @@ func checkTimeStampValid(ctx context.Context, ses FeSession, snapshotTs int64) (
 	}
 
 	return true, nil
+}
+
+// pythonReturnTypes is the types of the values a multi-value Python function
+// returns, nil for a single-value one.
+func pythonReturnTypes(body function.PythonRoutineBody) []types.Type {
+	if body.ReturnTypes == nil {
+		return nil
+	}
+	returnTypes := make([]types.Type, len(body.ReturnTypes))
+	for i, descriptor := range body.ReturnTypes {
+		returnTypes[i] = descriptor.Type()
+	}
+	return returnTypes
 }

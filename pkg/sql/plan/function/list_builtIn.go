@@ -2881,7 +2881,8 @@ var supportedStringBuiltIns = []FuncNew{
 
 	// function `__mo_starlark_udf`: a CREATE FUNCTION ... LANGUAGE starlark
 	// call. Arguments are the catalog body, a NULL of the return type and the
-	// declared arguments; the result has the return type.
+	// declared arguments; the result has the return type. For f(x).k of a
+	// function that returns several values, the NULL has the type of value k.
 	{
 		functionId: STARLARK_UDF,
 		class:      plan.Function_INTERNAL,
@@ -2896,6 +2897,9 @@ var supportedStringBuiltIns = []FuncNew{
 				},
 				newOp: func() executeLogicOfOverload {
 					return newOpStarlarkUdf().eval
+				},
+				newMultiOp: func() executeMultiLogicOfOverload {
+					return newOpStarlarkUdf().evalMulti
 				},
 			},
 		},
@@ -2916,6 +2920,9 @@ var supportedStringBuiltIns = []FuncNew{
 				},
 				newOp: func() executeLogicOfOverload {
 					return newOpJqUdf().eval
+				},
+				newMultiOp: func() executeMultiLogicOfOverload {
+					return newOpJqUdf().evalMulti
 				},
 			},
 		},
