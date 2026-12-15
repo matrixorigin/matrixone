@@ -260,17 +260,17 @@ func TestRefreshTaskStorageCanRefresh(t *testing.T) {
 	defer func() { require.NoError(t, s.Close()) }()
 
 	address = "s2"
-	s.refresh(ctx, new("old"))
+	s.refresh(ctx, new("old"), nil)
 	require.Same(t, current, s.mu.current.store)
 	address = "s1"
-	s.refresh(ctx, s.mu.lastAddress) // The factory can return the active store.
+	s.refresh(ctx, s.mu.lastAddress, nil) // The factory can return the active store.
 	address, lookupErr = "s2", errors.New("address unavailable")
-	s.refresh(ctx, s.mu.lastAddress)
+	s.refresh(ctx, s.mu.lastAddress, nil)
 	address, lookupErr = "failed", nil
-	s.refresh(ctx, s.mu.lastAddress)
+	s.refresh(ctx, s.mu.lastAddress, nil)
 	for _, invalid := range []string{"unknown", "typed-nil"} {
 		address = invalid
-		s.refresh(ctx, s.mu.lastAddress)
+		s.refresh(ctx, s.mu.lastAddress, nil)
 		require.Same(t, current, s.mu.current.store)
 	}
 	require.Equal(t, "s1", *s.mu.lastAddress)
@@ -279,7 +279,7 @@ func TestRefreshTaskStorageCanRefresh(t *testing.T) {
 
 	mock.ExpectClose()
 	address = "s2"
-	s.refresh(ctx, s.mu.lastAddress)
+	s.refresh(ctx, s.mu.lastAddress, nil)
 	require.Equal(t, "s2", *s.mu.lastAddress)
 	require.Same(t, replacement, s.mu.current.store)
 	require.NoError(t, mock.ExpectationsWereMet())
@@ -298,14 +298,14 @@ func TestRefreshTaskStorageSameAddress(t *testing.T) {
 	old := s.mu.lastAddress
 	stores["s1"] = next
 	require.True(t, s.maybeRefresh(old))
-	s.refresh(t.Context(), old)
+	s.refresh(t.Context(), old, nil)
 	require.Equal(t, int32(1), current.closes.Load())
 	require.True(t, s.maybeRefresh(s.mu.lastAddress))
 	require.Same(t, s.mu.lastAddress, <-s.refreshC)
 	require.False(t, s.maybeRefresh(old))
 
 	stores["s1"] = current
-	s.refresh(t.Context(), old)
+	s.refresh(t.Context(), old, nil)
 	require.Same(t, next, s.mu.current.store)
 	require.Zero(t, next.closes.Load())
 }
@@ -331,7 +331,7 @@ func TestRefreshTaskStorageValueStore(t *testing.T) {
 		).(*refreshableTaskStorage)
 		address = "s2"
 		mock.ExpectClose()
-		s.refresh(t.Context(), s.mu.lastAddress)
+		s.refresh(t.Context(), s.mu.lastAddress, nil)
 		require.NoError(t, s.PingContext(t.Context()))
 		if !fixed {
 			require.NoError(t, mock.ExpectationsWereMet())
@@ -360,7 +360,7 @@ func TestRefreshTaskStorageCloseDuringLookup(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		s.refresh(context.Background(), s.mu.lastAddress)
+		s.refresh(context.Background(), s.mu.lastAddress, nil)
 	}()
 	select {
 	case <-started:
@@ -431,6 +431,7 @@ func TestRefreshTaskStorageHeartbeatDuringCDCTransaction(t *testing.T) {
 
 		// A fixed factory publishes a new installation of the same handle.
 		// The active transaction must neither block the refresh nor get closed.
+		require.True(t, s.maybeRefresh(old))
 		waitForStorageReplacement(t, s, old)
 		assert.False(t, s.maybeRefresh(old))
 		return 1, nil
@@ -524,7 +525,7 @@ func TestRefreshTaskStorageUpdateCDCConflictDoesNotRefresh(t *testing.T) {
 	require.Len(t, s.refreshC, 1, "the permanent error must enqueue exactly one refresh")
 	lastAddress := <-s.refreshC
 	require.Equal(t, "s1", *lastAddress)
-	s.refresh(ctx, lastAddress)
+	s.refresh(ctx, lastAddress, nil)
 	require.Equal(t, int32(1), store.closes.Load())
 	actualAddress, actualStore = snapshotState()
 	require.Equal(t, "s2", actualAddress)
@@ -870,4 +871,85 @@ func TestCDCLeaseRefreshClassification(t *testing.T) {
 			check(err)
 		})
 	}
+}
+
+func TestRefreshWithTwoBusyPools(t *testing.T) {
+	for _, first := range []int{0, 1} {
+		t.Run([]string{"oldest first", "newest first"}[first], func(t *testing.T) {
+			stores := make([]*leaseRefreshStorage, 4)
+			for i := range stores {
+				stores[i] = &leaseRefreshStorage{TaskStorage: NewMemTaskStorage()}
+			}
+			lookup := map[string]TaskStorage{"cn": stores[0]}
+			s := newRefreshableTaskStorage(runtime.DefaultRuntime(), func(context.Context, bool) (string, error) { return "cn", nil }, &testStorageFactory{stores: lookup}).(*refreshableTaskStorage)
+			defer func() { require.NoError(t, s.Close()) }()
+			var release [2]func()
+			for i := range release {
+				h, token := s.acquire()
+				require.NotNil(t, h)
+				release[i] = sync.OnceFunc(h.release)
+				defer release[i]()
+				lookup["cn"] = stores[i+1]
+				require.True(t, s.maybeRefresh(token))
+				waitForStorageReplacement(t, s, token)
+			}
+			require.Zero(t, stores[0].closes.Load())
+			require.Zero(t, stores[1].closes.Load())
+			// A third failure must remain queued until either old pool drains.
+			h, token := s.acquire()
+			require.NotNil(t, h)
+			h.release()
+			lookup["cn"] = stores[3]
+			require.True(t, s.maybeRefresh(token))
+			require.Len(t, s.refreshC, 1)
+			release[first]()
+			waitForStorageReplacement(t, s, token)
+			require.EqualValues(t, 1, stores[first].closes.Load())
+			require.Zero(t, stores[1-first].closes.Load())
+			require.Eventually(t, func() bool { return stores[2].closes.Load() == 1 }, 5*time.Second, time.Millisecond)
+			release[1-first]()
+			require.NoError(t, s.Close())
+			for _, store := range stores {
+				require.EqualValues(t, 1, store.closes.Load())
+			}
+		})
+	}
+}
+
+func TestCanceledTaskCallsDoNotRefresh(t *testing.T) {
+	store := &leaseRefreshStorage{TaskStorage: NewMemTaskStorage()}
+	s := newRefreshableTaskStorage(runtime.DefaultRuntime(), func(context.Context, bool) (string, error) { return "cn", nil }, NewFixedTaskStorageFactory(store)).(*refreshableTaskStorage)
+	defer func() { require.NoError(t, s.Close()) }()
+	s.stopper.Stop()
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+	expired, stop := context.WithDeadline(t.Context(), time.Unix(1, 0))
+	defer stop()
+	for _, ctx := range []context.Context{canceled, expired} {
+		_, err := s.UpdateDaemonTaskStatus(ctx, 1, task.TaskStatus_PauseRequested, time.Now(), time.Time{})
+		require.ErrorIs(t, err, ctx.Err())
+		_, err = s.HeartbeatDaemonTask(ctx, nil)
+		require.ErrorIs(t, err, ctx.Err())
+		_, err = s.AddCDCTask(ctx, task.DaemonTask{}, nil)
+		require.ErrorIs(t, err, ctx.Err())
+		_, err = s.UpdateCDCTask(ctx, task.TaskStatus_Running, nil)
+		require.ErrorIs(t, err, ctx.Err())
+		require.Empty(t, s.refreshC)
+	}
+}
+
+func TestCanceledTaskBeforeFirstInstallation(t *testing.T) {
+	s := newRefreshableTaskStorage(runtime.DefaultRuntime(),
+		func(context.Context, bool) (string, error) { return "", ErrNotReady },
+		NewFixedTaskStorageFactory(NewMemTaskStorage())).(*refreshableTaskStorage)
+	defer func() { require.NoError(t, s.Close()) }()
+	s.stopper.Stop()
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, err := s.QueryDaemonTask(ctx)
+	require.ErrorIs(t, err, ErrNotReady)
+	require.Empty(t, s.refreshC)
+	_, err = s.QueryDaemonTask(t.Context())
+	require.ErrorIs(t, err, ErrNotReady)
+	require.Len(t, s.refreshC, 1)
 }

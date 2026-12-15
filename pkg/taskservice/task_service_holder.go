@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"reflect"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-sql-driver/mysql"
@@ -126,8 +127,9 @@ func (h *taskServiceHolder) Get() (TaskService, bool) {
 // A handle lives until every call admitted on this physical store returns.
 // Reinstalling the same store changes the refresh token, not its lifetime.
 type taskStorageHandle struct {
-	store TaskStorage
-	users sync.WaitGroup
+	store   TaskStorage
+	refs    atomic.Int64
+	drained chan struct{}
 }
 
 type refreshableTaskStorage struct {
@@ -158,7 +160,7 @@ func newRefreshableTaskStorage(
 		stopper: stopper.NewStopper("refresh-taskstorage",
 			stopper.WithLogger(rt.Logger().RawLogger())),
 	}
-	s.refresh(context.Background(), nil)
+	s.refresh(context.Background(), nil, nil)
 	if err := s.stopper.RunTask(s.refreshTask); err != nil {
 		panic(err)
 	}
@@ -178,20 +180,29 @@ func (s *refreshableTaskStorage) Close() (err error) {
 		s.stopper.Stop()
 		close(s.refreshC)
 		if current != nil {
-			err = current.close()
+			current.release()
+			<-current.drained
+			err = current.store.Close()
 		}
 	})
 	return err
 }
 
-func (h *taskStorageHandle) close() error {
-	h.users.Wait()
-	return h.store.Close()
+// The installation owns one reference. Once detached, only in-flight calls
+// can still hold the handle. The final release only signals the worker.
+func (h *taskStorageHandle) release() {
+	if h.refs.Add(-1) == 0 {
+		close(h.drained)
+	}
 }
 
-// Pin under the publication lock. After replacement or shutdown no new
-// users can join the retired handle, so it is safe to wait outside the lock.
-// Never hold the lock across a ping, SQL operation or caller callback.
+func (s *refreshableTaskStorage) closeRetired(h *taskStorageHandle) {
+	if err := h.store.Close(); err != nil {
+		s.rt.Logger().Error("taskservice.holder.refresh.close-previous.failed", zap.Error(err))
+	}
+}
+
+// Pin under the publication lock, never across a ping, SQL or callback.
 func (s *refreshableTaskStorage) acquire() (*taskStorageHandle, *string) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -200,7 +211,7 @@ func (s *refreshableTaskStorage) acquire() (*taskStorageHandle, *string) {
 	}
 	current := s.mu.current
 	if current != nil {
-		current.users.Add(1)
+		current.refs.Add(1)
 	}
 	return current, s.mu.lastAddress
 }
@@ -214,7 +225,7 @@ func (s *refreshableTaskStorage) PingContext(ctx context.Context) error {
 		}
 		return ErrNotReady
 	}
-	defer h.users.Done()
+	defer h.release()
 	return h.store.PingContext(ctx)
 }
 
@@ -224,7 +235,7 @@ func callTaskStorage[T any](s *refreshableTaskStorage, ctx context.Context, call
 	if h == nil {
 		return zero, address, ErrNotReady
 	}
-	defer h.users.Done()
+	defer h.release()
 	if err := h.store.PingContext(ctx); err != nil {
 		return zero, address, err
 	}
@@ -234,7 +245,7 @@ func callTaskStorage[T any](s *refreshableTaskStorage, ctx context.Context, call
 
 func withTaskStorage[T any](s *refreshableTaskStorage, ctx context.Context, call func(TaskStorage) (T, error)) (T, error) {
 	value, address, err := callTaskStorage(s, ctx, call)
-	if err != nil {
+	if err != nil && ctx.Err() == nil {
 		s.maybeRefresh(address)
 	}
 	return value, err
@@ -390,7 +401,7 @@ func (s *refreshableTaskStorage) HeartbeatDaemonTask(ctx context.Context, tasks 
 	v, address, err := callTaskStorage(s, ctx, func(store TaskStorage) (int, error) {
 		return store.HeartbeatDaemonTask(ctx, tasks)
 	})
-	if err != nil && !isOrdinaryTaskStorageConflict(err) {
+	if err != nil && ctx.Err() == nil && !isOrdinaryTaskStorageConflict(err) {
 		s.maybeRefresh(address)
 	}
 	return v, err
@@ -398,7 +409,7 @@ func (s *refreshableTaskStorage) HeartbeatDaemonTask(ctx context.Context, tasks 
 
 func (s *refreshableTaskStorage) AddCDCTask(ctx context.Context, dt task.DaemonTask, callback func(context.Context, SqlExecutor) (int, error)) (int, error) {
 	v, address, err := s.AddCdcTaskSub(ctx, dt, callback)
-	if err != nil {
+	if err != nil && ctx.Err() == nil {
 		s.maybeRefresh(address)
 	}
 	return v, err
@@ -430,7 +441,7 @@ func (s *refreshableTaskStorage) withCDCLease(ctx context.Context, call func(Tas
 	if h == nil {
 		err = cdcTaskStorageError(ErrNotReady, false)
 	} else {
-		defer h.users.Done()
+		defer h.release()
 		if pingErr := h.store.PingContext(ctx); pingErr != nil {
 			err = cdcTaskStorageError(pingErr, false)
 		} else {
@@ -466,7 +477,7 @@ func isOrdinaryTaskStorageConflict(err error) bool {
 
 func (s *refreshableTaskStorage) UpdateCDCTask(ctx context.Context, targetStatus task.TaskStatus, callback func(context.Context, task.TaskStatus, map[CDCTaskKey]struct{}, SqlExecutor) (int, error), conditions ...Condition) (int, error) {
 	v, lastAddress, err := s.UpdateCdcTaskSub(ctx, targetStatus, callback, conditions...)
-	if err != nil && !isOrdinaryTaskStorageConflict(err) {
+	if err != nil && ctx.Err() == nil && !isOrdinaryTaskStorageConflict(err) {
 		s.maybeRefresh(lastAddress)
 	}
 	return v, err
@@ -501,18 +512,37 @@ func (s *refreshableTaskStorage) refreshTask(ctx context.Context) {
 	defer s.rt.Logger().LogAction("close refresh-task",
 		log.DefaultLogOptions().WithLevel(zap.DebugLevel))()
 
+	// Keep one busy retired pool off the refresh path. If another is
+	// displaced, service whichever drains first before admitting more work.
+	// This bounds the holder to the active pool and two retired pools.
+	var pending *taskStorageHandle
+	var drained <-chan struct{}
 	for {
 		select {
 		case <-ctx.Done():
-			return
-		case lastAddress := <-s.refreshC:
-			s.refresh(ctx, lastAddress)
-			// see pkg/logservice/service_commands.go#132
-			select {
-			case <-ctx.Done():
-				return
-			default:
+			if pending != nil {
+				<-drained
+				s.closeRetired(pending)
 			}
+			return
+		case <-drained:
+			s.closeRetired(pending)
+			pending, drained = nil, nil
+		case address := <-s.refreshC:
+			old := s.refresh(ctx, address, pending)
+			if old == nil {
+				continue
+			}
+			if pending != nil {
+				select {
+				case <-old.drained:
+					s.closeRetired(old)
+					continue
+				case <-drained:
+					s.closeRetired(pending)
+				}
+			}
+			pending, drained = old, old.drained
 		}
 	}
 }
@@ -529,12 +559,12 @@ func nilTaskStorage(store TaskStorage) bool {
 	}
 }
 
-func (s *refreshableTaskStorage) refresh(ctx context.Context, lastAddress *string) {
+func (s *refreshableTaskStorage) refresh(ctx context.Context, lastAddress *string, pending *taskStorageHandle) *taskStorageHandle {
 	s.mu.RLock()
 	stale := s.mu.closed || s.mu.lastAddress != lastAddress
 	s.mu.RUnlock()
 	if stale || ctx.Err() != nil {
-		return
+		return nil
 	}
 
 	// Keep the current store available while resolving and creating its replacement.
@@ -544,7 +574,7 @@ func (s *refreshableTaskStorage) refresh(ctx context.Context, lastAddress *strin
 			"taskservice.holder.refresh.failed",
 			zap.Stringp("address", lastAddress),
 			zap.Error(err))
-		return
+		return nil
 	}
 
 	s.rt.Logger().Debug(
@@ -560,7 +590,12 @@ func (s *refreshableTaskStorage) refresh(ctx context.Context, lastAddress *strin
 			"taskservice.holder.refresh.failed",
 			zap.String("address", connectAddress),
 			zap.Error(err))
-		return
+		return nil
+	}
+
+	// A factory must not reinstall a pool already draining on this worker.
+	if pending != nil && reflect.ValueOf(store).Comparable() && store == pending.store {
+		return nil
 	}
 
 	// The refresh worker serializes replacements. Recheck the installation and
@@ -573,7 +608,7 @@ func (s *refreshableTaskStorage) refresh(ctx context.Context, lastAddress *strin
 		if !same {
 			_ = store.Close()
 		}
-		return
+		return nil
 	}
 	// Any queued failure came from the previous installation. Leave room
 	// for a failure on the new store before releasing the lock.
@@ -582,23 +617,23 @@ func (s *refreshableTaskStorage) refresh(ctx context.Context, lastAddress *strin
 	default:
 	}
 	if !same {
-		s.mu.current = &taskStorageHandle{store: store}
+		s.mu.current = &taskStorageHandle{store: store, drained: make(chan struct{})}
+		s.mu.current.refs.Store(1)
 	}
 	s.mu.lastAddress = &connectAddress
 	s.mu.Unlock()
 
-	// Drain on the existing worker. This bounds retirement to one displaced
-	// pool while admitting calls on the replacement immediately.
+	s.rt.Logger().Debug("taskservice.holder.refresh.completed", zap.String("sql-address", connectAddress))
 	if previous != nil && !same {
-		if err := previous.close(); err != nil {
-			s.rt.Logger().Error("taskservice.holder.refresh.close-previous.failed",
-				zap.Stringp("address", lastAddress), zap.Error(err))
+		previous.release()
+		select {
+		case <-previous.drained:
+			s.closeRetired(previous)
+		default:
+			return previous
 		}
 	}
-	s.rt.Logger().Debug(
-		"taskservice.holder.refresh.completed",
-		zap.String("sql-address", connectAddress),
-	)
+	return nil
 }
 
 type mysqlBasedStorageFactory struct {
