@@ -439,6 +439,50 @@ func splitAstConjunction(astExpr tree.Expr) []tree.Expr {
 	return astExprs
 }
 
+// Parameters and session variables are statement inputs. Expressions with
+// their own evaluation scope (subqueries, windows) cannot be shared here.
+func evaluationCountMatters(expr *plan.Expr) bool {
+	return hasSensitiveEvaluation(expr, false)
+}
+
+// An unused generator result may be discarded even when separate calls
+// cannot be shared. Never apply that exception to a retained predicate.
+func mustEvaluate(expr *plan.Expr) bool {
+	return hasSensitiveEvaluation(expr, true)
+}
+
+func hasSensitiveEvaluation(expr *plan.Expr, discarding bool) bool {
+	var args []*plan.Expr
+	switch e := expr.GetExpr().(type) {
+	case *plan.Expr_Col, *plan.Expr_Corr, *plan.Expr_P, *plan.Expr_V,
+		*plan.Expr_T, *plan.Expr_Vec, *plan.Expr_Max:
+		return false
+	case *plan.Expr_Lit:
+		return e.Lit == nil || (e.Lit.Src != nil && hasSensitiveEvaluation(e.Lit.Src, discarding))
+	case *plan.Expr_F:
+		if e.F == nil || e.F.Func == nil {
+			return true
+		}
+		if function.EvaluationCountMatters(e.F.Func.Obj) && !(discarding && discardableGenerator(e.F)) {
+			return true
+		}
+		args = e.F.Args
+	case *plan.Expr_List:
+		if e.List == nil {
+			return true
+		}
+		args = e.List.List
+	default:
+		return true
+	}
+	for _, arg := range args {
+		if hasSensitiveEvaluation(arg, discarding) {
+			return true
+		}
+	}
+	return false
+}
+
 // applyDistributivity (X AND B) OR (X AND C) OR (X AND D) => X AND (B OR C OR D)
 // TODO: move it into optimizer
 //
@@ -458,6 +502,12 @@ func applyDistributivity(ctx context.Context, expr *plan.Expr) *plan.Expr {
 			break
 		}
 
+		// Keep single-input disjunctions intact for composite key merging.
+		// A shared join key must reference both inputs in the right arm too.
+		if HasColExpr(exprImpl.F.Args[1], -1) >= 0 {
+			return expr
+		}
+
 		leftConds := splitPlanConjunction(exprImpl.F.Args[0])
 		rightConds := splitPlanConjunction(exprImpl.F.Args[1])
 
@@ -472,27 +522,11 @@ func applyDistributivity(ctx context.Context, expr *plan.Expr) *plan.Expr {
 		rightBuckets := make(map[uint64][]*rightEntry, len(rightConds))
 		rightEntries := make([]*rightEntry, len(rightConds))
 
-		relPos := int32(-1)
 		for i, cond := range rightConds {
 			h := exprStructuralHash(cond)
 			entry := &rightEntry{cond: cond, side: JoinSideRight}
 			rightEntries[i] = entry
 			rightBuckets[h] = append(rightBuckets[h], entry)
-
-			args := cond.GetF().GetArgs()
-			if len(args) != 2 {
-				continue
-			}
-			if col := args[0].GetCol(); col != nil {
-				if relPos == -1 {
-					relPos = col.RelPos
-				} else if relPos != col.RelPos {
-					relPos = -2
-				}
-			}
-		}
-		if relPos >= 0 {
-			return expr
 		}
 
 		var commonConds, leftOnlyConds, rightOnlyConds []*plan.Expr
@@ -510,7 +544,8 @@ func applyDistributivity(ctx context.Context, expr *plan.Expr) *plan.Expr {
 					break
 				}
 			}
-			if matched != nil {
+			// Structurally identical calls may represent separate evaluations.
+			if matched != nil && !evaluationCountMatters(cond) {
 				commonConds = append(commonConds, cond)
 				matched.side = JoinSideBoth
 			} else {
@@ -528,11 +563,16 @@ func applyDistributivity(ctx context.Context, expr *plan.Expr) *plan.Expr {
 			return expr
 		}
 
-		expr, _ = combinePlanConjunction(ctx, commonConds)
-
 		if len(leftOnlyConds) == 0 || len(rightOnlyConds) == 0 {
-			return expr
+			// Absorption (X OR (X AND Y)) would discard Y entirely.
+			if evaluationCountMatters(expr) {
+				return expr
+			}
+			common, _ := combinePlanConjunction(ctx, commonConds)
+			return common
 		}
+
+		expr, _ = combinePlanConjunction(ctx, commonConds)
 
 		leftExpr, _ := combinePlanConjunction(ctx, leftOnlyConds)
 		rightExpr, _ := combinePlanConjunction(ctx, rightOnlyConds)
@@ -1759,6 +1799,13 @@ func decimal256IsZero(value types.Decimal256) bool {
 		value.B128_191 == 0 && value.B192_255 == 0
 }
 
+// integerDomainContains checks whether conversion preserves every source value.
+func integerDomainContains(target, source types.T) bool {
+	sw, ss, sok := integerTypeWidth(source)
+	tw, ts, tok := integerTypeWidth(target)
+	return sok && tok && (ss == ts && sw <= tw || !ss && ts && sw < tw)
+}
+
 // losslessIntegerCastInput proves that every cast in a chain preserves the
 // full domain of its original integer input, including round-trip casts.
 func losslessIntegerCastInput(expr *plan.Expr) (*plan.Expr, bool) {
@@ -1780,14 +1827,8 @@ func losslessIntegerCastInput(expr *plan.Expr) (*plan.Expr, bool) {
 	if current == nil || len(targets) == 0 {
 		return nil, false
 	}
-	sourceWidth, sourceSigned, sourceOK := integerTypeWidth(types.T(current.Typ.Id))
-	if !sourceOK {
-		return nil, false
-	}
 	for _, target := range targets {
-		width, signed, ok := integerTypeWidth(target)
-		if !ok || (signed == sourceSigned && width < sourceWidth) ||
-			(signed != sourceSigned && (!signed || width <= sourceWidth)) {
+		if !integerDomainContains(target, types.T(current.Typ.Id)) {
 			return nil, false
 		}
 	}
