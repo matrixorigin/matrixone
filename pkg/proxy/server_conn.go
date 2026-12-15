@@ -83,8 +83,8 @@ type serverConn struct {
 	cnServer *CNServer
 	// conn is the raw TCP connection between proxy and server.
 	conn net.Conn
-	// connID is the proxy connection ID, which is not useful in most case.
-	connID uint32
+	// connID is the current CN connection ID owned by this backend.
+	connID atomic.Uint32
 	// mysqlProto is used to build handshake info.
 	mysqlProto *frontend.MysqlProtocolImpl
 	// manager is set when the router registers this backend, before publishing it.
@@ -269,10 +269,10 @@ func newServerConnContext(
 	s := &serverConn{
 		cnServer:         cn,
 		conn:             c,
-		connID:           nextServerConnID(),
 		createTime:       time.Now(),
 		diagnosticLogger: diagnosticLogger,
 	}
+	s.connID.Store(nextServerConnID())
 	fp := config.FrontendParameters{}
 	fp.SetDefaultValues()
 	pu := config.NewParameterUnit(&fp, nil, nil, nil)
@@ -295,7 +295,7 @@ func newServerConnContext(
 	if err != nil {
 		return nil, err
 	}
-	s.mysqlProto = frontend.NewMysqlClientProtocol(cn.uuid, s.connID, ios, 0, &fp)
+	s.mysqlProto = frontend.NewMysqlClientProtocol(cn.uuid, s.connID.Load(), ios, 0, &fp)
 	owned = false
 	return s, nil
 }
@@ -325,7 +325,7 @@ func (w *wrappedConn) Close() error {
 
 // ConnID implements the ServerConn interface.
 func (s *serverConn) ConnID() uint32 {
-	return s.connID
+	return s.connID.Load()
 }
 
 // RawConn implements the ServerConn interface.
@@ -577,7 +577,7 @@ func (s *serverConn) logBackendHandshakeEvent(
 	stage, stageDuration := tracker.snapshot()
 	stageName := stage.String()
 	cn := ""
-	connID := s.connID
+	connID := s.connID.Load()
 	if s.cnServer != nil {
 		cn = s.cnServer.addr
 		// The handshake can fail before the greeting sets s.connID.
@@ -725,11 +725,12 @@ func checkoutCachedConnection(ctx context.Context, sc ServerConn, connID uint32)
 	return nil, nil
 }
 
-// cacheProfile distinguishes negotiated protocol shapes from ServerConn
-// implementations without capability information.
+// cacheProfile identifies the protocol shape and authenticated login sharing a
+// queue. ServerConn supplies the protocol fields; connCache adds the identity.
 type cacheProfile struct {
 	shape      uint32
 	negotiated bool
+	identity   cacheIdentity
 }
 
 type cacheProfileServerConn interface {
@@ -791,6 +792,14 @@ func (s *serverConn) checkout(ctx context.Context, connID uint32) ([]byte, error
 	joinInterrupt()
 	if cause := operationContextCause(ctx); cause != nil {
 		return nil, errors.Join(err, cause)
+	}
+	if err == nil {
+		s.connID.Store(connID)
+		if s.manager != nil {
+			s.manager.updateConnID(s.cnServer, connID)
+		} else if s.cnServer != nil {
+			s.cnServer.connID = connID
+		}
 	}
 	return payload, err
 }
