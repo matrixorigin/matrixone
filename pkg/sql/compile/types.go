@@ -150,6 +150,7 @@ type Source struct {
 	BlockFilterList []*plan.Expr //from node.BlockFilterList, use for range
 	// nil means not initialized; non-nil empty means this execution admitted no block filters.
 	remoteBlockFilters []*plan.Expr
+	allowReplayFilter  bool
 	node               *plan.Node
 	// indexSearchScanTemplate retains the immutable prepared-plan expressions.
 	// Each execution folds a fresh copy into node.IndexSearchScan.

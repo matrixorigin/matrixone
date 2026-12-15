@@ -595,6 +595,14 @@ func NewReaderWithSharedFilter(
 		return nil, err
 	}
 
+	if filterHint.AllowReplayFilter && !memFilter.Valid() && !clusterFilter.Valid() && filterHint.BF == nil {
+		if dst, ok := source.(replayFilterSource); ok && dst.HasReplayRows() && ctx.Value(defines.ReaderSummaryKey{}) == nil {
+			if pred, ok := bindReplayInt32(expr, tableDef); ok {
+				dst.SetReplayPredicate(pred)
+			}
+		}
+	}
+
 	r = &reader{
 		withFilterMixin: withFilterMixin{
 			fs:         fs,
