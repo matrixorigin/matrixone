@@ -276,8 +276,13 @@ func RequiredIVFPlacement(q *plan.Query) (vectorID, membershipID int32, localSca
 	if len(root.RuntimeFilterBuildList) == 1 {
 		outerBuild := root.RuntimeFilterBuildList[0]
 		rowFetch := nodes[root.Children[0]]
+		// A covering secondary index stores the source PK in __mo_index_pri_col.
+		// It is not the physical PK of the index table, so the exact filter
+		// carries NotOnPk on both endpoints. access verified the index owner
+		// above; the probe column and type are checked below.
+		covered := rowFetch.IndexScanInfo.IsIndexScan && !sameVectorPREObject(rowFetch.ObjRef, spec.SourceTable)
 		optionalPK := func(rf *plan.RuntimeFilterSpec) bool {
-			return rf != nil && !rf.MustApply && !rf.UseMembershipFilter && !rf.ScalarPredicate && !rf.MatchPrefix && !rf.NotOnPk
+			return rf != nil && !rf.MustApply && !rf.UseMembershipFilter && !rf.ScalarPredicate && !rf.MatchPrefix && (!rf.NotOnPk || covered)
 		}
 		pkSlot := func(expr *plan.Expr) bool {
 			col := expr.GetCol()
@@ -306,7 +311,7 @@ func RequiredIVFPlacement(q *plan.Query) (vectorID, membershipID int32, localSca
 					continue
 				}
 				col := rf.Expr.GetCol()
-				if n != rowFetch || !optionalPK(rf) || col == nil || col.RelPos != 0 || col.ColPos < 0 || int(col.ColPos) >= len(n.TableDef.Cols) || rf.Expr.Typ.Id != pkType {
+				if n != rowFetch || !optionalPK(rf) || rf.NotOnPk != outerBuild.NotOnPk || col == nil || col.RelPos != 0 || col.ColPos < 0 || int(col.ColPos) >= len(n.TableDef.Cols) || rf.Expr.Typ.Id != pkType {
 					return vectorID, membershipID, nil, false
 				}
 				expected := pk.PkeyColName
