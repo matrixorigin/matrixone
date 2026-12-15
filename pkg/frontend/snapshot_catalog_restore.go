@@ -34,6 +34,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/udf"
 	pythonudf "github.com/matrixorigin/matrixone/pkg/udf/python"
+	"github.com/matrixorigin/matrixone/pkg/util/fault"
 )
 
 type systemCatalogRestorePolicy uint8
@@ -1502,6 +1503,9 @@ func restoreDatabaseRoutineCatalogs(
 		if schema == "" {
 			continue
 		}
+		if err = validateDatabaseRoutinePrincipals(accountCtx, bh, snapshotTS, account, dbName, sourceSnapshot, catalogName); err != nil {
+			return err
+		}
 		mode, err := historicalRoutineSQLModeExpression(accountCtx, bh, catalogName, sourceSnapshot, account)
 		if err != nil {
 			return err
@@ -1542,16 +1546,21 @@ func restoreDatabaseRoutineCatalogs(
 			return err
 		}
 	}
-	if !revisionsReady {
-		return nil
+	if revisionsReady {
+		if err = validateRestoredFunctionRevisions(ctx, bh, accountCtx, scope); err != nil {
+			return err
+		}
+		if err = validateRestoredFunctionHeads(ctx, bh, accountCtx, scope); err != nil {
+			return err
+		}
+		if err = publishRestoredPythonArtifactsIn(ctx, sid, bh, accountCtx, account, scope); err != nil {
+			return err
+		}
 	}
-	if err = validateRestoredFunctionRevisions(ctx, bh, accountCtx, scope); err != nil {
-		return err
+	if _, db, enabled := fault.TriggerFaultWithContext(accountCtx, "restore-after-database-routines"); enabled && db == dbName {
+		return moerr.NewInternalError(ctx, "injected failure after database routine restore")
 	}
-	if err = validateRestoredFunctionHeads(ctx, bh, accountCtx, scope); err != nil {
-		return err
-	}
-	return publishRestoredPythonArtifactsIn(ctx, sid, bh, accountCtx, account, scope)
+	return nil
 }
 
 // historicalCatalogColumns lists a mo_catalog table's columns at a snapshot,
