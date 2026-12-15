@@ -1610,7 +1610,7 @@ const (
 					and rp.privilege_id in (%s)
 					and rp.privilege_level = "%s";`
 
-	checkUdfArgs = `select args,function_id,body from mo_catalog.mo_user_defined_function where name = "%s" and db = "%s" order by function_id;`
+	checkUdfArgs = `select args,function_id,body,type from mo_catalog.mo_user_defined_function where name = "%s" and db = "%s" order by function_id;`
 
 	checkUdfWithDb = `select function_id,body from mo_catalog.mo_user_defined_function where db = "%s" order by function_id;`
 
@@ -5161,8 +5161,19 @@ func doDropFunction(ctx context.Context, ses *Session, df *tree.DropFunction, rm
 			if err != nil {
 				return err
 			}
+			routineType, err := erArray[0].GetString(ctx, i, 3)
+			if err != nil {
+				return err
+			}
+			isAggregate := strings.EqualFold(routineType, plan2.UdaRoutineType)
 			argList := make([]*function.Arg, 0)
 			json.Unmarshal([]byte(argstr), &argList)
+			if len(argList) == len(df.Args) && isAggregate != df.Aggregate {
+				if isAggregate {
+					return moerr.NewInvalidInputNoCtxf("%s is an aggregate; use DROP AGGREGATE", df.Name.Name.ObjectName)
+				}
+				return moerr.NewInvalidInputNoCtxf("%s is not an aggregate; use DROP FUNCTION", df.Name.Name.ObjectName)
+			}
 			if len(argList) == len(df.Args) {
 				match := true
 				for j, arg := range argList {
@@ -5188,6 +5199,15 @@ func doDropFunction(ctx context.Context, ses *Session, df *tree.DropFunction, rm
 				}
 				if !pythonDropSignatureMatches(df.Args, body) {
 					continue
+				}
+				if !isAggregate {
+					signature := make([]string, len(argList))
+					for j, arg := range argList {
+						signature[j] = arg.Type
+					}
+					if err = checkUdaDependentsOnDrop(ctx, bh, dbName, string(df.Name.Name.ObjectName), signature); err != nil {
+						return err
+					}
 				}
 				handleArgMatch := func() (rtnErr error) {
 					sql = fmt.Sprintf(deleteUserDefinedFunctionFormat, funcId)
@@ -12806,6 +12826,9 @@ func multiReturnValues(cf *tree.CreateFunction) ([]function.ReturnValue, error) 
 }
 
 func InitFunction(ses *Session, execCtx *ExecCtx, tenant *TenantInfo, cf *tree.CreateFunction) (err error) {
+	if cf.Aggregate != nil {
+		return initAggregate(ses, execCtx, tenant, cf)
+	}
 	isPython := strings.EqualFold(cf.Language, string(tree.PYTHON))
 	scriptLanguage := strings.ToLower(cf.Language)
 	isScript := function.IsScriptLanguage(scriptLanguage)
@@ -13063,7 +13086,11 @@ func InitFunction(ses *Session, execCtx *ExecCtx, tenant *TenantInfo, cf *tree.C
 	if !dbExists {
 		return moerr.NewBadDB(execCtx.reqCtx, dbName)
 	}
-	if err = checkUdfNameKind(execCtx.reqCtx, bh, string(cf.Name.Name.ObjectName), dbName, isTable); err != nil {
+	kind := udfKindScalar
+	if isTable {
+		kind = udfKindTable
+	}
+	if err = checkUdfNameKind(execCtx.reqCtx, bh, string(cf.Name.Name.ObjectName), dbName, kind); err != nil {
 		return err
 	}
 
@@ -13096,6 +13123,15 @@ func InitFunction(ses *Session, execCtx *ExecCtx, tenant *TenantInfo, cf *tree.C
 	}
 	if len(matchedIDs) == 1 { // replace
 		id := matchedIDs[0]
+		if !isTable {
+			returns, err := createFunctionReturnTypes(cf)
+			if err != nil {
+				return err
+			}
+			if err = checkUdaDependentsOnReplace(execCtx.reqCtx, bh, dbName, string(cf.Name.Name.ObjectName), typeList, returns); err != nil {
+				return err
+			}
+		}
 		return persistUserDefinedFunction(
 			execCtx.reqCtx, bh, tenant, ses.GetTenantInfo().GetDefaultRoleID(), definition, &id,
 		)
@@ -13376,6 +13412,12 @@ func persistUserDefinedFunction(
 	functionID *int64,
 ) error {
 	sqlMode := plan2.EscapeFormat(definition.sqlMode)
+	// The row's type follows from its language, so every path that writes a
+	// definition (CREATE, clone) writes the same type.
+	routineType := "FUNCTION"
+	if strings.EqualFold(definition.lang, plan2.UdaLanguage) {
+		routineType = plan2.UdaRoutineType
+	}
 	securityType := "DEFINER"
 	if strings.EqualFold(definition.lang, string(tree.PYTHON)) {
 		// Python handlers run with the caller's execution frame in the current
@@ -13393,6 +13435,9 @@ func persistUserDefinedFunction(
 		}
 		if !revisionCatalogReady && plan2.IsTableUdfRetType(definition.retType) {
 			return moerr.NewNotSupportedNoCtx("RETURNS TABLE before the function revision catalog upgrade")
+		}
+		if !revisionCatalogReady && strings.EqualFold(definition.lang, plan2.UdaLanguage) {
+			return moerr.NewNotSupportedNoCtx("CREATE AGGREGATE before the function revision catalog upgrade")
 		}
 		if !revisionCatalogReady && function.IsScriptLanguage(strings.ToLower(definition.lang)) {
 			// Only SQL keeps a revision-less legacy path. A Starlark function
@@ -13474,7 +13519,7 @@ func persistUserDefinedFunction(
 			ownerRoleID,
 			definition.args,
 			definition.argTypes, definition.retType, body, definition.lang,
-			quoteSQLStringLiteral(definer), types.CurrentTimestamp().String2(time.UTC, 0), "FUNCTION", securityType, "", "utf8mb4", "utf8mb4_0900_ai_ci", "utf8mb4_0900_ai_ci", sqlMode,
+			quoteSQLStringLiteral(definer), types.CurrentTimestamp().String2(time.UTC, 0), routineType, securityType, "", "utf8mb4", "utf8mb4_0900_ai_ci", "utf8mb4_0900_ai_ci", sqlMode,
 			int32(*functionID))); err != nil {
 			return err
 		}
@@ -13541,7 +13586,7 @@ func persistUserDefinedFunction(
 			ownerRoleID,
 			definition.args,
 			definition.argTypes, definition.retType, body, definition.lang, definition.dbName,
-			quoteSQLStringLiteral(definer), created, created, "FUNCTION", "DEFINER", "", "utf8mb4", "utf8mb4_0900_ai_ci", "utf8mb4_0900_ai_ci", sqlMode)
+			quoteSQLStringLiteral(definer), created, created, routineType, "DEFINER", "", "utf8mb4", "utf8mb4_0900_ai_ci", "utf8mb4_0900_ai_ci", sqlMode)
 	}
 	if err := bh.Exec(ctx, insertSQL); err != nil {
 		return err
@@ -13574,10 +13619,29 @@ func persistUserDefinedFunction(
 	return activateFunctionRevision(ctx, bh, functionIDValue, 1, 1)
 }
 
-// checkUdfNameKind keeps a name within a database either scalar functions or
-// table functions, whatever their arguments: a call site decides which kind
-// it wants before overloads are ranked.
-func checkUdfNameKind(ctx context.Context, bh BackgroundExec, name, dbName string, isTable bool) error {
+// udfKind is the kind of routine a name of a database holds.
+type udfKind uint8
+
+const (
+	udfKindScalar udfKind = iota
+	udfKindTable
+	udfKindAggregate
+)
+
+func (k udfKind) String() string {
+	switch k {
+	case udfKindTable:
+		return "a table function"
+	case udfKindAggregate:
+		return "an aggregate"
+	}
+	return "a scalar function"
+}
+
+// checkUdfNameKind keeps a name within a database one kind of routine,
+// scalar functions, table functions or aggregates, whatever their arguments:
+// a call site decides which kind it wants before overloads are ranked.
+func checkUdfNameKind(ctx context.Context, bh BackgroundExec, name, dbName string, kind udfKind) error {
 	bh.ClearExecResultSet()
 	if err := bh.Exec(ctx, udfNameKindSQL(name, dbName)); err != nil {
 		return err
@@ -13595,20 +13659,27 @@ func checkUdfNameKind(ctx context.Context, bh BackgroundExec, name, dbName strin
 			if err != nil {
 				return err
 			}
-			if plan2.IsTableUdfRetType(retType) == isTable {
+			routineType, err := rs.GetString(ctx, i, 1)
+			if err != nil {
+				return err
+			}
+			existing := udfKindScalar
+			if strings.EqualFold(routineType, plan2.UdaRoutineType) {
+				existing = udfKindAggregate
+			} else if plan2.IsTableUdfRetType(retType) {
+				existing = udfKindTable
+			}
+			if existing == kind {
 				continue
 			}
-			if isTable {
-				return moerr.NewInvalidInputNoCtxf("%s.%s is a scalar function; a table function cannot share its name", dbName, name)
-			}
-			return moerr.NewInvalidInputNoCtxf("%s.%s is a table function; a scalar function cannot share its name", dbName, name)
+			return moerr.NewInvalidInputNoCtxf("%s.%s is %s; %s cannot share its name", dbName, name, existing, kind)
 		}
 	}
 	return nil
 }
 
 func udfNameKindSQL(name, dbName string) string {
-	return fmt.Sprintf("select rettype from mo_catalog.mo_user_defined_function where name = %s and db = %s;",
+	return fmt.Sprintf("select rettype, type from mo_catalog.mo_user_defined_function where name = %s and db = %s;",
 		quoteSQLStringLiteral(name), quoteSQLStringLiteral(dbName))
 }
 

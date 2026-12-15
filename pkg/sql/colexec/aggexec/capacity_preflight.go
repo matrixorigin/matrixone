@@ -1729,8 +1729,12 @@ func (ae *aggExec) preflightFixedDistinctBatchMergeArgs(
 
 type vectorAreaChunkCapacity struct {
 	chunk int
-	bytes [3]int
+	bytes [MaxVarlenaStateColumns]int
 }
+
+// MaxVarlenaStateColumns is how many varlena state columns a definition may
+// have: the preflight reserves their growth, the first ones of a chunk.
+const MaxVarlenaStateColumns = 3
 
 func addVectorAreaCapacity(
 	needs *[hashmap.UnitLimit]vectorAreaChunkCapacity,

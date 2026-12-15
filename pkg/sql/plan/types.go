@@ -606,8 +606,10 @@ type QueryBuilder struct {
 	// to refuse a function that reaches itself.
 	tableUdfPath []string
 	// tableUdfNodes are the output nodes of inlined SQL table functions.
-	tableUdfNodes               map[int32]struct{}
-	udfResolutionCount          uint64
+	tableUdfNodes      map[int32]struct{}
+	udfResolutionCount uint64
+	// udaNames: whether a "db.name" is a user-defined aggregate.
+	udaNames                    map[string]bool
 	udfExpansionDepth           uint32
 	zeroScalarRewriteGeneration uint64
 	zeroScalarArgumentWrappers  []int32
