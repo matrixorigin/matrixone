@@ -401,7 +401,7 @@ func (s *refreshableTaskStorage) HeartbeatDaemonTask(ctx context.Context, tasks 
 	v, address, err := callTaskStorage(s, ctx, func(store TaskStorage) (int, error) {
 		return store.HeartbeatDaemonTask(ctx, tasks)
 	})
-	if err != nil && ctx.Err() == nil && !isOrdinaryTaskStorageConflict(err) {
+	if err != nil && ctx.Err() == nil && !IsTaskStorageWriteConflict(err) {
 		s.maybeRefresh(address)
 	}
 	return v, err
@@ -458,17 +458,17 @@ func shouldRefreshCDCLease(err error) bool {
 	// Only unwrap the lease boundary itself. A joined failure may contain a
 	// second commit or rollback error even if the first error is a conflict.
 	if storageErr, ok := err.(*CDCTaskStorageError); ok {
-		return !isOrdinaryTaskStorageConflict(storageErr.Err)
+		return !IsTaskStorageWriteConflict(storageErr.Err)
 	}
 	var storageErr *CDCTaskStorageError
 	return errors.As(err, &storageErr)
 }
 
-// isOrdinaryTaskStorageConflict reports a bare transactional conflict. The
+// IsTaskStorageWriteConflict reports a bare transactional conflict. The
 // current store already executed the statement, so refreshing it cannot resolve
 // the conflict. Joined errors may also contain commit or rollback failures and
 // retain the existing refresh behavior.
-func isOrdinaryTaskStorageConflict(err error) bool {
+func IsTaskStorageWriteConflict(err error) bool {
 	if driverErr, ok := err.(*mysql.MySQLError); ok {
 		return driverErr.Number == moerr.ErrTxnWWConflict
 	}
@@ -477,7 +477,7 @@ func isOrdinaryTaskStorageConflict(err error) bool {
 
 func (s *refreshableTaskStorage) UpdateCDCTask(ctx context.Context, targetStatus task.TaskStatus, callback func(context.Context, task.TaskStatus, map[CDCTaskKey]struct{}, SqlExecutor) (int, error), conditions ...Condition) (int, error) {
 	v, lastAddress, err := s.UpdateCdcTaskSub(ctx, targetStatus, callback, conditions...)
-	if err != nil && ctx.Err() == nil && !isOrdinaryTaskStorageConflict(err) {
+	if err != nil && ctx.Err() == nil && !IsTaskStorageWriteConflict(err) {
 		s.maybeRefresh(lastAddress)
 	}
 	return v, err

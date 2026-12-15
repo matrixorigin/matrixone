@@ -27,11 +27,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
-	"testing/synctest"
 	"time"
 
-	"github.com/DATA-DOG/go-sqlmock"
-	sqlmysql "github.com/go-sql-driver/mysql"
 	"github.com/matrixorigin/matrixone/pkg/cdc"
 	"github.com/matrixorigin/matrixone/pkg/cnservice"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -169,187 +166,23 @@ func TestCDCTransactionAbortReplaysAllRowsOnMO(t *testing.T) {
 	})
 }
 
-const (
-	dropCDC   = "DROP CDC IF EXISTS"
-	pauseCDC  = "PAUSE CDC TASK"
-	resumeCDC = "RESUME CDC TASK"
-)
-
-func cdcTestWriteConflict(err error) bool {
-	e, ok := err.(*sqlmysql.MySQLError)
-	if !ok {
-		return false
+func dropCDCTestTask(ctx context.Context, db *sql.DB, name string) error {
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return err
 	}
-	// UpdateCDCTask joins commit errors. Accept only the exact wire error,
-	// never an arbitrary 1105 or a conflict joined with a rollback failure.
-	return e.Number == moerr.ErrTxnWWConflict ||
-		(e.Number == moerr.ER_UNKNOWN_ERROR && string(e.SQLState[:]) == moerr.MySQLDefaultSqlState &&
-			e.Message == "Error 20619 (HY000): w-w conflict")
-}
-
-// The fixtures own their task names exclusively. PAUSE and RESUME already
-// know the task ID and verify the resulting state and watermark separately.
-func controlCDCTestTask(t *testing.T, ctx context.Context, db *sql.DB, command, name, id string) error {
-	t.Helper()
-	lookup := func(ctx context.Context) (id, state string, err error) {
-		err = db.QueryRowContext(ctx,
-			"SELECT task_id, state FROM mo_catalog.mo_cdc_task WHERE account_id=0 AND task_name=?", name,
-		).Scan(&id, &state)
-		return
+	defer conn.Close()
+	if _, err = conn.ExecContext(ctx, "DROP CDC IF EXISTS "+name); err != nil {
+		return err
 	}
-	var from string
-	switch command {
-	case dropCDC:
-		// Cleanup can run before CREATE or after an interrupted test.
-		currentID, state, err := lookup(ctx)
-		if err == sql.ErrNoRows {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		id, from = currentID, state
-	case resumeCDC:
-		from = cdc.CDCState_Paused
-	case pauseCDC:
-		from = cdc.CDCState_Running
-	default:
-		return fmt.Errorf("unsupported CDC command %q", command)
+	var count int
+	if err = conn.QueryRowContext(ctx, "SELECT COUNT(*) FROM mo_catalog.mo_cdc_task WHERE account_id=0 AND task_name=?", name).Scan(&count); err != nil {
+		return err
 	}
-
-	const maxAttempts = 3
-	stmt := command + " " + name
-	for attempt := 1; ; attempt++ {
-		_, err := db.ExecContext(ctx, stmt)
-		if err == nil {
-			if command != dropCDC {
-				return nil
-			}
-			break
-		}
-		if !cdcTestWriteConflict(err) {
-			return err
-		}
-		t.Logf("%s (id=%s state=%s attempt=%d): %v", stmt, id, from, attempt, err)
-		currentID, state, lookupErr := lookup(ctx)
-		if lookupErr == sql.ErrNoRows && command == dropCDC {
-			return nil
-		}
-		if lookupErr != nil {
-			return fmt.Errorf("checking %s after %v: %w", stmt, err, lookupErr)
-		}
-		if currentID != id || state != from || (command == dropCDC && from != cdc.CDCState_Running) || attempt == maxAttempts {
-			return fmt.Errorf("cannot retry %s (id=%s state=%s): %w", stmt, currentID, state, err)
-		}
+	if count != 0 {
+		return fmt.Errorf("CDC task %s still visible immediately after DROP", name)
 	}
-
-	// The initial read keeps the caller's deadline. Only a visible row
-	// warrants a bounded wait for the querying CN to observe the deletion.
-	currentID, state, err := lookup(ctx)
-	if err == nil {
-		verifyCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-		defer cancel()
-		for err == nil {
-			if currentID != id || state != from {
-				return fmt.Errorf("CDC task %s changed after DROP (id=%s state=%s, now id=%s state=%s)", name, id, from, currentID, state)
-			}
-			select {
-			case <-verifyCtx.Done():
-				return fmt.Errorf("CDC task %s still present after DROP (id=%s state=%s): %w", name, currentID, state, verifyCtx.Err())
-			case <-time.After(100 * time.Millisecond):
-				currentID, state, err = lookup(verifyCtx)
-			}
-		}
-	}
-	if err == sql.ErrNoRows {
-		return nil
-	}
-	return err
-}
-
-func TestDropCDCTestTaskVisibility(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		db, mock, err := sqlmock.New()
-		require.NoError(t, err)
-		defer db.Close()
-		lookup := func() *sqlmock.ExpectedQuery {
-			return mock.ExpectQuery("SELECT task_id, state").WithArgs("fixture")
-		}
-		rows := func() *sqlmock.Rows { return sqlmock.NewRows([]string{"task_id", "state"}) }
-		lookup().WillReturnRows(rows().AddRow("original", "running"))
-		mock.ExpectExec("DROP CDC IF EXISTS fixture").WillReturnResult(sqlmock.NewResult(0, 1))
-		// A slow first read must not consume the visibility retry budget.
-		lookup().WillDelayFor(3 * time.Second).WillReturnRows(rows().AddRow("original", "running"))
-		lookup().WillReturnRows(rows())
-		ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
-		defer cancel()
-		require.NoError(t, controlCDCTestTask(t, ctx, db, dropCDC, "fixture", ""))
-		require.NoError(t, mock.ExpectationsWereMet())
-	})
-}
-
-func TestControlCDCTestTask(t *testing.T) {
-	state := [5]byte{'H', 'Y', '0', '0', '0'}
-	conflict := &sqlmysql.MySQLError{Number: moerr.ErrTxnWWConflict, SQLState: state, Message: "w-w conflict"}
-	commit := &sqlmysql.MySQLError{Number: moerr.ER_UNKNOWN_ERROR, SQLState: state, Message: conflict.Error()}
-	joined := *commit
-	joined.Message += "\nrollback failed"
-	other := &sqlmysql.MySQLError{Number: moerr.ER_UNKNOWN_ERROR, SQLState: state, Message: "commit failed"}
-	wrapped := fmt.Errorf("commit: %w", conflict)
-	type row struct{ id, state string }
-	running, paused := row{"original", "running"}, row{"original", "paused"}
-	gone := row{}
-	for _, tc := range []struct {
-		name, command string
-		calls         []error
-		reads         []row
-		wantErr       error
-	}{
-		{"drop recovered", dropCDC, []error{conflict, nil}, []row{running, gone}, nil},
-		{"drop commit conflict", dropCDC, []error{commit, nil}, []row{running, gone}, nil},
-		{"already gone", dropCDC, []error{conflict}, []row{gone}, nil},
-		{"replaced", dropCDC, []error{conflict}, []row{{"replacement", "running"}}, conflict},
-		{"paused", dropCDC, []error{conflict}, []row{paused}, conflict},
-		{"exhausted", dropCDC, []error{conflict, conflict, conflict}, []row{running, running, running}, conflict},
-		{"pause recovered", pauseCDC, []error{conflict, nil}, []row{running}, nil},
-		{"resume recovered", resumeCDC, []error{commit, nil}, []row{paused}, nil},
-		{"resume replaced", resumeCDC, []error{commit}, []row{{"replacement", "paused"}}, commit},
-		{"resume changed state", resumeCDC, []error{commit}, []row{running}, commit},
-		{"resume missing", resumeCDC, []error{commit}, []row{gone}, sql.ErrNoRows},
-		{"unrelated 1105", resumeCDC, []error{other}, nil, other},
-		{"rollback failed", dropCDC, []error{&joined}, nil, &joined},
-		{"unknown outcome", dropCDC, []error{wrapped}, nil, wrapped},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			db, mock, err := sqlmock.New()
-			require.NoError(t, err)
-			defer db.Close()
-			expectTask := func(r row) {
-				rows := sqlmock.NewRows([]string{"task_id", "state"})
-				if r != gone {
-					rows.AddRow(r.id, r.state)
-				}
-				mock.ExpectQuery("SELECT task_id, state").WithArgs("fixture").WillReturnRows(rows)
-			}
-			if tc.command == dropCDC {
-				expectTask(running)
-			}
-			for i, callErr := range tc.calls {
-				call := mock.ExpectExec(tc.command + " fixture")
-				if callErr != nil {
-					call.WillReturnError(callErr)
-				} else {
-					call.WillReturnResult(sqlmock.NewResult(0, 1))
-				}
-				if i < len(tc.reads) {
-					expectTask(tc.reads[i])
-				}
-			}
-			err = controlCDCTestTask(t, t.Context(), db, tc.command, "fixture", "original")
-			require.ErrorIs(t, err, tc.wantErr)
-			require.NoError(t, mock.ExpectationsWereMet())
-		})
-	}
+	return nil
 }
 
 func TestCDCBeginBusyRetriesOnMO(t *testing.T) {
@@ -365,7 +198,7 @@ func TestCDCBeginBusyRetriesOnMO(t *testing.T) {
 
 		cleanup := func(ctx context.Context) {
 			t.Helper()
-			require.NoError(t, controlCDCTestTask(t, ctx, db, dropCDC, "cdc_begin_busy", ""))
+			require.NoError(t, dropCDCTestTask(ctx, db, "cdc_begin_busy"))
 			for _, stmt := range []string{
 				"DROP PITR IF EXISTS cdc_busy_pitr",
 				"DROP DATABASE IF EXISTS cdc_busy_src", "DROP DATABASE IF EXISTS cdc_busy_dst",
@@ -584,7 +417,7 @@ func TestCDCReplayPendingWatermark(t *testing.T) {
 		defer func() {
 			cleanup, stop := context.WithTimeout(context.Background(), 15*time.Second)
 			defer stop()
-			assert.NoError(t, controlCDCTestTask(t, cleanup, db, dropCDC, "replay_gap", ""))
+			assert.NoError(t, dropCDCTestTask(cleanup, db, "replay_gap"))
 			for _, stmt := range []string{
 				"DROP PITR IF EXISTS replay_gap_pitr",
 				"DROP DATABASE IF EXISTS replay_src", "DROP DATABASE IF EXISTS replay_dst",
@@ -650,7 +483,8 @@ func TestCDCReplayPendingWatermark(t *testing.T) {
 			var got string
 			return db.QueryRowContext(ctx, sinkKeys).Scan(&got) == nil && got == "1,2,3"
 		}, 10*time.Second, 100*time.Millisecond)
-		require.NoError(t, controlCDCTestTask(t, ctx, db, pauseCDC, "replay_gap", taskID))
+		_, err = db.ExecContext(ctx, "PAUSE CDC TASK replay_gap")
+		require.NoError(t, err)
 		wait("paused", types.TS{})
 		require.NoError(t, updater.ForceFlush(ctx))
 		_, after, err := status()
@@ -662,7 +496,8 @@ func TestCDCReplayPendingWatermark(t *testing.T) {
 		exec("INSERT INTO replay_src.t VALUES (4),(5)")
 		target := types.TimestampToTS(cn.RawService().(cnservice.Service).GetTxnClient().GetLatestCommitTS())
 		require.False(t, target.IsEmpty())
-		require.NoError(t, controlCDCTestTask(t, ctx, db, resumeCDC, "replay_gap", taskID))
+		_, err = db.ExecContext(ctx, "RESUME CDC TASK replay_gap")
+		require.NoError(t, err)
 		wait("running", target)
 		// Once progress is durable, a stale key is divergence, not lag.
 		require.Equal(t, "1,4,5", keys("SELECT group_concat(id ORDER BY id) FROM replay_src.t"))
