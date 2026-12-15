@@ -101,6 +101,18 @@ func appendClampedIntegerAssignment[S, D constraints.Integer](proc *process.Proc
 	} else if bits < 64 {
 		maximum = (uint64(1) << bits) - 1
 	}
+	// Source signedness is fixed for the vector. Select conversion before the row loop.
+	var sourceZero S
+	sourceMagnitude := func(value S) (bool, uint64) {
+		return false, uint64(value)
+	}
+	if ^sourceZero < sourceZero {
+		sourceMagnitude = func(value S) (bool, uint64) {
+			return signedIntegerMagnitude(int64(value))
+		}
+	}
+	// The destination and diagnostic state are fixed for this vector; only the row varies.
+	rangeWarning := newIntegerAssignmentRangeWarning(proc, result.GetType())
 	for row := 0; row < length; row++ {
 		value, isNull := source.GetValue(uint64(row))
 		if isNull {
@@ -109,7 +121,7 @@ func appendClampedIntegerAssignment[S, D constraints.Integer](proc *process.Proc
 			}
 			continue
 		}
-		negative, magnitude := integerAssignmentMagnitude(value)
+		negative, magnitude := sourceMagnitude(value)
 		clipped := negative && (!signed || magnitude > minimumMagnitude) ||
 			!negative && magnitude > maximum
 		var converted D
@@ -126,7 +138,7 @@ func appendClampedIntegerAssignment[S, D constraints.Integer](proc *process.Proc
 			converted = D(magnitude)
 		}
 		if clipped {
-			appendIntegerAssignmentRangeWarning(proc, result.GetType(), uint64(row))
+			rangeWarning.append(uint64(row))
 		}
 		if err := result.Append(converted, false); err != nil {
 			return err
@@ -149,20 +161,45 @@ func mediumIntAssignmentTypeName(target types.Type) string {
 	return "mediumint"
 }
 
-func appendIntegerAssignmentRangeWarning(proc *process.Process, target types.Type, row uint64) {
+type integerAssignmentRangeWarning struct {
+	appender   warningDiagnosticAppender
+	targetName string
+	format     string
+	rowOffset  uint64
+}
+
+func newIntegerAssignmentRangeWarning(proc *process.Process, target types.Type) integerAssignmentRangeWarning {
 	if proc == nil {
+		return integerAssignmentRangeWarning{}
+	}
+	appender, ok := proc.GetWarningSink().(warningDiagnosticAppender)
+	if !ok {
+		return integerAssignmentRangeWarning{}
+	}
+	warning := integerAssignmentRangeWarning{
+		appender:  appender,
+		format:    "Out of range value for %s assignment at row %d",
+		rowOffset: proc.WarningRowOffset,
+	}
+	if target.IsMediumInt() {
+		warning.format = "Out of range value for column '%s' at row %d"
+		warning.targetName = "mediumint"
+	} else {
+		warning.targetName = target.Oid.String()
+	}
+	return warning
+}
+
+func (warning integerAssignmentRangeWarning) append(row uint64) {
+	if warning.appender == nil {
 		return
 	}
-	if appender, ok := proc.GetWarningSink().(warningDiagnosticAppender); ok {
-		message := "Out of range value for %s assignment at row %d"
-		targetName := target.Oid.String()
-		if target.IsMediumInt() {
-			message = "Out of range value for column '%s' at row %d"
-			targetName = "mediumint"
-		}
-		appender.AppendWarningDiagnostic(moerr.ER_WARN_DATA_OUT_OF_RANGE,
-			fmt.Sprintf(message, targetName, proc.WarningRowOffset+row+1))
-	}
+	warning.appender.AppendWarningDiagnostic(moerr.ER_WARN_DATA_OUT_OF_RANGE,
+		fmt.Sprintf(warning.format, warning.targetName, warning.rowOffset+row+1))
+}
+
+func appendIntegerAssignmentRangeWarning(proc *process.Process, target types.Type, row uint64) {
+	newIntegerAssignmentRangeWarning(proc, target).append(row)
 }
 
 // Quoted radix text follows the legacy integer grammar. If the narrower
@@ -228,28 +265,6 @@ func binaryToIntegerAssignment[I constraints.Integer](ctx context.Context, proc 
 		}
 	}
 	return nil
-}
-
-func integerAssignmentMagnitude[S constraints.Integer](value S) (negative bool, magnitude uint64) {
-	switch v := any(value).(type) {
-	case int8:
-		return signedIntegerMagnitude(int64(v))
-	case int16:
-		return signedIntegerMagnitude(int64(v))
-	case int32:
-		return signedIntegerMagnitude(int64(v))
-	case int64:
-		return signedIntegerMagnitude(v)
-	case uint8:
-		return false, uint64(v)
-	case uint16:
-		return false, uint64(v)
-	case uint32:
-		return false, uint64(v)
-	case uint64:
-		return false, v
-	}
-	panic("unsupported integer assignment source")
 }
 
 func signedIntegerMagnitude(value int64) (bool, uint64) {
