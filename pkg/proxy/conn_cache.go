@@ -193,7 +193,7 @@ type coldReturn struct {
 type ConnCache interface {
 	// Push pushes a server connection by the key to the cache.
 	// Returns if the connection is pushed into the cache.
-	Push(cacheKey, ServerConn) bool
+	Push(ctx context.Context, key cacheKey, sc ServerConn, silentPending bool) bool
 	// Pop pops a server connection from the cache.
 	Pop(cacheKey, uint32, []byte, []byte, clientInfo) ServerConn
 	// Count returns the total number of cached connections. It is
@@ -537,10 +537,21 @@ func (c *connCache) unusable(sc *serverConnAuth) bool {
 }
 
 // Push implements the ConnCache interface.
-func (c *connCache) Push(key cacheKey, sc ServerConn) bool {
+func (c *connCache) Push(ctx context.Context, key cacheKey, sc ServerConn, silentPending bool) bool {
 	profile := serverConnCacheProfile(sc)
 	if !c.admit(key, profile, sc, nil) {
 		return false
+	}
+
+	// ResetSession uses a separate RPC and can overtake a silent command.
+	// Order it on the original stream only after capacity admission.
+	if silentPending {
+		pingCtx, cancel := context.WithTimeout(ctx, defaultCacheResetTimeout)
+		ok, err := execStmtWithContext(pingCtx, sc, internalStmt{cmdType: MySQLCmd(frontend.COM_PING)}, nil)
+		cancel()
+		if err != nil || !ok || clearServerConnReadDeadline(sc) != nil {
+			return false
+		}
 	}
 
 	var authString []byte

@@ -847,21 +847,9 @@ func (c *clientConn) handleQuitEventInternal(ctx context.Context, waitClientPipe
 			discardBackend()
 			return
 		}
-		// ResetSession travels on a separate RPC connection and can overtake
-		// COM_STMT_CLOSE or SEND_LONG_DATA. Fence only an unconfirmed tail on
-		// the original MySQL stream, after both forwarding pipes have stopped.
-		if silentPending {
-			pingCtx, cancel := context.WithTimeout(pauseCtx, defaultCacheResetTimeout)
-			ok, err := execStmtWithContext(pingCtx, c.sc, internalStmt{cmdType: MySQLCmd(frontend.COM_PING)}, nil)
-			cancel()
-			if err != nil || !ok || clearServerConnReadDeadline(c.sc) != nil {
-				discardBackend()
-				return
-			}
-		}
 		// c2s is terminal and s2c is paused, so no pipe from the originating
 		// generation can issue a command or consume a reset response after Push.
-		if !c.connCache.Push(c.clientInfo.hash, c.sc) {
+		if !c.connCache.Push(pauseCtx, c.clientInfo.hash, c.sc, silentPending) {
 			discardBackend()
 		} else {
 			c.quit.cached = true
