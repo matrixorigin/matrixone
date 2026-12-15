@@ -32,6 +32,10 @@ import (
 type ByVectorsScratch struct {
 	Partitions []int64
 	Diffs      []bool
+	// RadixKeys and RadixRows hold the radix sort of the first vector; their lengths
+	// come from RadixScratchRows.
+	RadixKeys []uint64
+	RadixRows []uint32
 }
 
 // JSONOrderScratch carries decoded and validated JSON values across peer-group
@@ -146,14 +150,14 @@ func RowidLess(a, b types.Rowid) bool     { return a.LT(&b) }
 func BlockidLess(a, b types.Blockid) bool { return a.LT(&b) }
 
 func Sort(desc, nullsLast, hasNull bool, os []int64, vec *vector.Vector) {
-	sortByVector(desc, nullsLast, hasNull, os, vec, false, nil)
+	sortByVector(desc, nullsLast, hasNull, os, vec, false, nil, nil)
 }
 
 // SortForSQLOrder sorts selectors with the SQL ORDER BY relation. Keep Sort's
 // legacy floating-point behavior for physical/storage callers whose ordering
 // is part of an existing persisted-data contract.
 func SortForSQLOrder(desc, nullsLast, hasNull bool, os []int64, vec *vector.Vector) {
-	sortByVector(desc, nullsLast, hasNull, os, vec, true, nil)
+	sortByVector(desc, nullsLast, hasNull, os, vec, true, nil, nil)
 }
 
 // SortForSQLOrderWithScratch sorts one selector range using values prepared by
@@ -169,7 +173,7 @@ func SortForSQLOrderWithScratch(
 		SortForSQLOrder(desc, nullsLast, hasNull, os, vec)
 		return
 	}
-	sortByVector(desc, nullsLast, hasNull, os, vec, true, scratch.values)
+	sortByVector(desc, nullsLast, hasNull, os, vec, true, scratch.values, nil)
 }
 
 func sortByVector(
@@ -178,6 +182,7 @@ func sortByVector(
 	vec *vector.Vector,
 	sqlOrder bool,
 	jsonValues []jsonOrderValue,
+	radixScratch *ByVectorsScratch,
 ) {
 	if hasNull {
 		sz := len(os)
@@ -213,7 +218,7 @@ func sortByVector(
 		}
 	}
 	// sort only non-null rows
-	if tryRadixSort(desc, os, vec, sqlOrder) {
+	if trySortByKeys(desc, os, vec, sqlOrder, radixScratch) {
 		return
 	}
 	switch vec.GetType().Oid {
@@ -692,7 +697,7 @@ func SortByVectorsWithScratch(
 		panic("sort: mismatched multi-column sort metadata")
 	}
 
-	sortSelectorsByVector(os, vectors[0], desc[0], nullsLast[0], nil)
+	sortSelectorsByVector(os, vectors[0], desc[0], nullsLast[0], nil, scratch)
 	if len(vectors) == 1 {
 		return
 	}
@@ -728,7 +733,7 @@ func SortByVectorsWithScratch(
 					end = int(partitions[j+1])
 				}
 				start := int(partitions[j])
-				sortSelectorsByVector(os[start:end], vec, desc[i], nullsLast[i], jsonScratch)
+				sortSelectorsByVector(os[start:end], vec, desc[i], nullsLast[i], jsonScratch, scratch)
 			}
 		}
 		previous = vec
@@ -744,6 +749,7 @@ func sortSelectorsByVector(
 	vec *vector.Vector,
 	desc, nullsLast bool,
 	jsonScratch *JSONOrderScratch,
+	radixScratch *ByVectorsScratch,
 ) {
 	if vec.IsConst() {
 		return
@@ -754,7 +760,7 @@ func sortSelectorsByVector(
 			SortForSQLOrderWithScratch(desc, nullsLast, nullCount > 0, os, vec, jsonScratch)
 			return
 		}
-		SortForSQLOrder(desc, nullsLast, nullCount > 0, os, vec)
+		sortByVector(desc, nullsLast, nullCount > 0, os, vec, true, nil, radixScratch)
 	}
 }
 

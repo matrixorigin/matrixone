@@ -108,6 +108,8 @@ type container struct {
 	sortScratch            mosort.ByVectorsScratch
 	sortPartitionsMP       *mpool.MPool
 	sortDiffsMP            *mpool.MPool
+	sortRadixKeysMP        *mpool.MPool
+	sortRadixRowsMP        *mpool.MPool
 	appendScratch          *mpool.AccountedBuffer
 	growthParticipant      *process.ExecutionMemoryGrowthParticipant
 	recoveryCapacity       *process.ExecutionRecoveryCapacity
@@ -258,7 +260,9 @@ func (ctr *container) setAllocationAccount(account *mpool.AllocationAccount) err
 		len(ctr.sortExprExecutor) != 0 || cap(ctr.resultOrderList) != 0 ||
 		ctr.resultOrderMP != nil || cap(ctr.sortScratch.Partitions) != 0 ||
 		ctr.sortPartitionsMP != nil || cap(ctr.sortScratch.Diffs) != 0 ||
-		ctr.sortDiffsMP != nil {
+		ctr.sortDiffsMP != nil || cap(ctr.sortScratch.RadixKeys) != 0 ||
+		ctr.sortRadixKeysMP != nil || cap(ctr.sortScratch.RadixRows) != 0 ||
+		ctr.sortRadixRowsMP != nil {
 		return mpool.ErrAllocationAccountInvariant
 	}
 	recoveryCapacity := process.NewExecutionRecoveryCapacitySlot()
@@ -289,7 +293,9 @@ func (ctr *container) clearAllocationAccount(account *mpool.AllocationAccount) e
 		len(ctr.sortExprExecutor) != 0 || cap(ctr.resultOrderList) != 0 ||
 		ctr.resultOrderMP != nil || cap(ctr.sortScratch.Partitions) != 0 ||
 		ctr.sortPartitionsMP != nil || cap(ctr.sortScratch.Diffs) != 0 ||
-		ctr.sortDiffsMP != nil {
+		ctr.sortDiffsMP != nil || cap(ctr.sortScratch.RadixKeys) != 0 ||
+		ctr.sortRadixKeysMP != nil || cap(ctr.sortScratch.RadixRows) != 0 ||
+		ctr.sortRadixRowsMP != nil {
 		return mpool.ErrAllocationAccountInvariant
 	}
 	if err := ctr.clearRecoveryCapacity(account); err != nil {
@@ -475,12 +481,20 @@ func (ctr *container) releaseSlices() {
 		if cap(ctr.sortScratch.Diffs) != 0 {
 			mpool.FreeSlice(ctr.sortDiffsMP, ctr.sortScratch.Diffs)
 		}
+		if cap(ctr.sortScratch.RadixKeys) != 0 {
+			mpool.FreeSlice(ctr.sortRadixKeysMP, ctr.sortScratch.RadixKeys)
+		}
+		if cap(ctr.sortScratch.RadixRows) != 0 {
+			mpool.FreeSlice(ctr.sortRadixRowsMP, ctr.sortScratch.RadixRows)
+		}
 	}
 	ctr.resultOrderList = nil
 	ctr.resultOrderMP = nil
 	ctr.sortScratch = mosort.ByVectorsScratch{}
 	ctr.sortPartitionsMP = nil
 	ctr.sortDiffsMP = nil
+	ctr.sortRadixKeysMP = nil
+	ctr.sortRadixRowsMP = nil
 }
 
 func (ctr *container) releaseAttempt() {

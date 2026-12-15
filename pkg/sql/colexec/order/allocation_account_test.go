@@ -1021,3 +1021,62 @@ func benchmarkOrderResident(b *testing.B, accounted bool) {
 		b.StartTimer()
 	}
 }
+
+// TestAccountedOrderRadixScratchLifecycle sorts enough rows for the radix sort through an
+// accounted Order: the radix scratch is charged to the account while the run is held and
+// returns to zero, with the memory pool, after Free.
+func TestAccountedOrderRadixScratchLifecycle(t *testing.T) {
+	const rows = 5000
+	for _, oid := range []types.T{types.T_int64, types.T_int32} {
+		proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
+		op := newAccountedOrder(&plan.OrderBySpec{
+			Expr: newOrderColumnExpression(0, oid),
+			Flag: plan.OrderBySpec_DESC,
+		})
+		state := installOrderTestAllocation(t, op, 64<<20, nil)
+		bat := batch.NewWithSize(1)
+		bat.Vecs[0] = vector.NewVec(oid.ToType(), proc.Mp())
+		for i := 0; i < rows; i++ {
+			v := int64((i * 7919) % rows)
+			var err error
+			if oid == types.T_int64 {
+				err = vector.AppendFixed(bat.Vecs[0], v, false, proc.Mp())
+			} else {
+				err = vector.AppendFixed(bat.Vecs[0], int32(v), false, proc.Mp())
+			}
+			require.NoError(t, err)
+		}
+		bat.SetRowCount(rows)
+		op.AppendChild(colexec.NewMockOperator().WithBatchs([]*batch.Batch{bat}))
+		require.NoError(t, op.Prepare(proc))
+		result, err := vm.Exec(op, proc)
+		require.NoError(t, err)
+		require.Equal(t, rows, result.Batch.RowCount())
+		for i := 0; i < rows; i++ {
+			var got int64
+			if oid == types.T_int64 {
+				got = vector.GetFixedAtNoTypeCheck[int64](result.Batch.Vecs[0], i)
+			} else {
+				got = int64(vector.GetFixedAtNoTypeCheck[int32](result.Batch.Vecs[0], i))
+			}
+			require.Equal(t, int64(rows-1-i), got, "%s row %d", oid, i)
+		}
+		require.GreaterOrEqual(t, cap(op.ctr.sortScratch.RadixKeys), 2*rows, oid.String())
+		if oid == types.T_int64 {
+			require.GreaterOrEqual(t, cap(op.ctr.sortScratch.RadixRows), 2*rows)
+		} else {
+			require.Zero(t, cap(op.ctr.sortScratch.RadixRows))
+		}
+		require.GreaterOrEqual(t, op.ctr.orderScratchBytes(), uint64(16*rows))
+		owner, ok := state.account.OwnerUsage(mpool.AllocationOwnerOrder)
+		require.True(t, ok)
+		require.GreaterOrEqual(t, owner.Current, uint64(16*rows))
+
+		op.Children[0].Free(proc, false, nil)
+		op.Free(proc, false, nil)
+		require.Zero(t, cap(op.ctr.sortScratch.RadixKeys))
+		finalizeOrderTestAllocation(t, op, state)
+		proc.Free()
+		require.Zero(t, proc.Mp().CurrNB())
+	}
+}

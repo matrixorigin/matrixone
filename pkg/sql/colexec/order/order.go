@@ -89,7 +89,21 @@ func (ctr *container) orderScratchBytes() uint64 {
 	bytes = addOrderBytes(bytes,
 		multiplyOrderBytes(uint64(cap(ctr.sortScratch.Partitions)), 8))
 	bytes = addOrderBytes(bytes, uint64(cap(ctr.sortScratch.Diffs)))
+	bytes = addOrderBytes(bytes,
+		multiplyOrderBytes(uint64(cap(ctr.sortScratch.RadixKeys)), 8))
+	bytes = addOrderBytes(bytes,
+		multiplyOrderBytes(uint64(cap(ctr.sortScratch.RadixRows)), 4))
 	return bytes
+}
+
+// radixScratchRows is the radix scratch, in RadixKeys and RadixRows elements, that
+// sorting rows rows by the first sort key needs.
+func (ctr *container) radixScratchRows(rows uint64) (keys, rowIdx uint64) {
+	if ctr == nil || len(ctr.sortTypes) == 0 || rows > math.MaxInt32 {
+		return 0, 0
+	}
+	k, r := sort.RadixScratchRows(ctr.sortTypes[0], true, int(rows))
+	return uint64(k), uint64(r)
 }
 
 func (ctr *container) retainedOrderBytes() uint64 {
@@ -124,6 +138,9 @@ func (ctr *container) recoveryCapacityTarget(incoming *batch.Batch) uint64 {
 		requiredScratch = addOrderBytes(
 			requiredScratch, multiplyOrderBytes(rows, 9))
 	}
+	radixKeys, radixRows := ctr.radixScratchRows(rows)
+	requiredScratch = addOrderBytes(requiredScratch,
+		addOrderBytes(multiplyOrderBytes(radixKeys, 8), multiplyOrderBytes(radixRows, 4)))
 	// Scratch survives between emitted runs. It is already borrowed from this
 	// controller, so a small next run must reserve its data in addition to that
 	// live scratch rather than mistaking the old floor for unused headroom.
@@ -402,6 +419,34 @@ func (ctr *container) sortAndSend(proc *process.Process, result *vm.CallResult) 
 				proc,
 				ctr.allocationAccount,
 				ordersites.OrderSortDiffs,
+				ctr.recoveryCapacityClass,
+			)
+			if err != nil {
+				return err
+			}
+		}
+
+		if ctr.allocationAccount != nil {
+			radixKeys, radixRows := ctr.radixScratchRows(uint64(rowCount))
+			ctr.sortScratch.RadixKeys, ctr.sortRadixKeysMP, err = growOrderSliceWithCapacityClass(
+				ctr.sortScratch.RadixKeys,
+				ctr.sortRadixKeysMP,
+				int(radixKeys),
+				proc,
+				ctr.allocationAccount,
+				ordersites.OrderSortRadixKeys,
+				ctr.recoveryCapacityClass,
+			)
+			if err != nil {
+				return err
+			}
+			ctr.sortScratch.RadixRows, ctr.sortRadixRowsMP, err = growOrderSliceWithCapacityClass(
+				ctr.sortScratch.RadixRows,
+				ctr.sortRadixRowsMP,
+				int(radixRows),
+				proc,
+				ctr.allocationAccount,
+				ordersites.OrderSortRadixRows,
 				ctr.recoveryCapacityClass,
 			)
 			if err != nil {
