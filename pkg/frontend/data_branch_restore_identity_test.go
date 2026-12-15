@@ -49,7 +49,7 @@ func TestRestoreSnapshotPreflightUsesAuthorizedTimestampAcrossAccounts(t *testin
 				bh.sql2err[definitionSQL] = primary
 			}
 			err := preflightRestoreSnapshotEntry(ctx, &Session{}, bh,
-				&tree.RestoreSnapShot{Level: tree.RESTORELEVELACCOUNT},
+				&tree.RestoreSnapShot{Level: tree.RESTORELEVELACCOUNT, AccountName: "source", ToAccountName: "target"},
 				snapshotRecord{level: "account", objId: uint64(sourceAccount), ts: ts, snapshotName: snapshotName})
 			if failDefinition {
 				require.ErrorIs(t, err, primary)
