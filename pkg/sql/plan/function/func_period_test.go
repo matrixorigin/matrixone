@@ -17,7 +17,6 @@ package function
 import (
 	"testing"
 
-	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
@@ -80,10 +79,13 @@ func TestPeriodInvalidAndMaskedRows(t *testing.T) {
 				require.True(t, out.IsNull(uint64(i)))
 			}
 			require.NoError(t, rs.PreExtendAndReset(a.Length()))
-			err := tc.fn([]*vector.Vector{a, b}, rs, proc, a.Length(), nil)
-			require.True(t, moerr.IsMoErrCode(err, moerr.ErrWrongArguments))
-			require.Equal(t, moerr.ER_WRONG_ARGUMENTS, err.(*moerr.Error).MySQLCode())
-			require.ErrorContains(t, err, tc.name)
+			require.NoError(t, tc.fn([]*vector.Vector{a, b}, rs, proc, a.Length(), nil))
+			out = rs.GetResultVector()
+			require.Equal(t, a.Length(), out.Length())
+			require.Equal(t, want, vector.MustFixedColWithTypeCheck[int64](out)[0])
+			for i := 1; i < out.Length(); i++ {
+				require.True(t, out.IsNull(uint64(i)))
+			}
 		})
 	}
 }

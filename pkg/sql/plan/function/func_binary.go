@@ -8032,7 +8032,7 @@ func periodOperand(v *vector.Vector) (func(uint64) (int64, bool), error) {
 	}
 }
 
-func evalPeriod(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList, name string, eval func(int64, int64) (int64, bool)) error {
+func evalPeriod(ivecs []*vector.Vector, result vector.FunctionResultWrapper, length int, selectList *FunctionSelectList, eval func(int64, int64) (int64, bool)) error {
 	left, err := periodOperand(ivecs[0])
 	if err != nil {
 		return err
@@ -8052,26 +8052,19 @@ func evalPeriod(ivecs []*vector.Vector, result vector.FunctionResultWrapper, pro
 			continue
 		}
 		value, ok := eval(a, b)
-		if !ok {
-			ctx := context.Background()
-			if proc != nil {
-				ctx = proc.Ctx
-			}
-			return moerr.NewWrongArguments(ctx, name)
-		}
-		if err := rs.Append(value, false); err != nil {
+		if err := rs.Append(value, !ok); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func PeriodAdd(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
-	return evalPeriod(ivecs, result, proc, length, selectList, "PERIOD_ADD", addPeriodMonths)
+func PeriodAdd(ivecs []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int, selectList *FunctionSelectList) error {
+	return evalPeriod(ivecs, result, length, selectList, addPeriodMonths)
 }
 
-func PeriodDiff(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
-	return evalPeriod(ivecs, result, proc, length, selectList, "PERIOD_DIFF", diffPeriodMonths)
+func PeriodDiff(ivecs []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int, selectList *FunctionSelectList) error {
+	return evalPeriod(ivecs, result, length, selectList, diffPeriodMonths)
 }
 
 // SecToTime: SEC_TO_TIME(seconds) - Returns the seconds argument, converted to hours, minutes, and seconds, as a TIME value.
