@@ -792,10 +792,11 @@ func (t *tunnel) trackServerResponse(msg []byte) {
 	if s.ambiguous {
 		return
 	}
-	// Until a later reply fences a silent command, an ERR can belong to
-	// either command. Consuming it as the next reply would shift every
-	// subsequent acknowledgement, including the one that publishes a SET.
+	// A well-formed CLOSE or LONG_DATA never replies. A subsequent
+	// tracked command owns its ERR (including a deferred EXECUTE error).
+	// With no reply due, or an OK-only PING, an ERR is out of order.
 	if !s.responseContinuation && isErrPacket(msg) &&
+		(!s.inFlight || s.command == frontend.COM_STMT_CLOSE || s.command == frontend.COM_PING) &&
 		(s.command == frontend.COM_STMT_CLOSE || len(s.closedStatements) > 0 ||
 			s.closedStatementsOverflow || t.hasUnfencedLongDataLocked()) {
 		t.markAmbiguousLocked()
@@ -835,6 +836,11 @@ func (t *tunnel) trackServerResponse(msg []byte) {
 		return
 	}
 	if isErrPacket(msg) {
+		// SET applies assignments in order. An ERR can follow writes that
+		// neither replaying nor dropping the statement can reproduce.
+		if s.commitSet != nil {
+			t.journalIncomplete.Store(true)
+		}
 		t.finishTrackedResponseLocked(0, false)
 		return
 	}

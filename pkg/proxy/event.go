@@ -208,6 +208,7 @@ type setVarEvent struct {
 	systemStmt string
 	// A change of SQL mode controls how subsequent journal entries parse.
 	changesSQLMode bool
+	literalSQLMode bool
 }
 
 // makeSetVarEvent creates an event with TypeSetVar type.
@@ -217,6 +218,13 @@ func makeSetVarEvent(stmt string, parsed *tree.SetVar, mode string) IEvent {
 		stmt:           stmt,
 		systemStmt:     systemSetSQL(stmt, parsed.Assignments, mode),
 		changesSQLMode: setsSQLMode(parsed),
+	}
+	// Only a single, mode-independent literal assignment is idempotent.
+	// Expressions, mixed writes and escaped strings can change on replay.
+	if e.changesSQLMode && len(parsed.Assignments) == 1 && !strings.Contains(stmt, "\\") {
+		a := parsed.Assignments[0]
+		v, ok := a.Value.(*tree.NumVal)
+		e.literalSQLMode = !a.Global && ok && v.ValType == tree.P_char
 	}
 	// A successful default parse can still hide assignments inside a
 	// string. If the projections disagree, let migrationSystemSet split

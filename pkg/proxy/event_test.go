@@ -661,3 +661,24 @@ func TestQuitEvent(t *testing.T) {
 	default:
 	}
 }
+
+func TestSetJournalRepeatedLiteralSQLMode(t *testing.T) {
+	cc := &clientConn{tun: &tunnel{}}
+	const mode = "SET SESSION sql_mode='NO_BACKSLASH_ESCAPES'"
+	record := func(sql string) {
+		t.Helper()
+		trackSetForTest(t, cc, sql)
+		cc.tun.trackServerResponse(makeOKPacket(8))
+	}
+	for range 1000 {
+		record(mode)
+	}
+	require.Equal(t, []string{mode}, cc.migration.setVarStmts)
+	require.Equal(t, []string{mode}, cc.migration.systemSetVarStmts)
+	want := []string{mode, `SET optimizer_hints='a\qb'`, "SET sql_mode=''", mode}
+	for _, sql := range want[1:] {
+		record(sql)
+	}
+	require.Equal(t, want, cc.migration.setVarStmts)
+	require.Equal(t, want, cc.migration.systemSetVarStmts)
+}

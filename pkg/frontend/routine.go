@@ -32,6 +32,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/query"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/util/metric"
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
@@ -917,6 +918,11 @@ func (rt *Routine) migrateConnectionFromActionWithCapabilities(
 		// MigrateConnTo re-prepares every handle under the one exported DB.
 		// It cannot restore a different prepare-time database or a remap.
 		if st.defaultDatabase != resp.DB || len(st.remapDb) != 0 {
+			return moerr.GetOkExpectedNotSafeToStartTransfer()
+		}
+		// The wire carries SQL but no per-handle mode. Re-parsing DO under
+		// another mode can change the literal assigned to a user variable.
+		if _, ok := st.PrepareStmt.(*tree.Do); ok && st.schedulingSQLMode != sessionSQLModeForParser(ses) {
 			return moerr.GetOkExpectedNotSafeToStartTransfer()
 		}
 		features, err := plan.RequiredRemoteExpressionFeatures(st.PreparePlan)

@@ -2284,11 +2284,12 @@ func TestAmbiguousSilentCommandErrorBlocksSetReplay(t *testing.T) {
 			require.True(t, tun.hasUntransferableClientState())
 			require.True(t, tun.hasUnsafeClientState())
 		})
-		t.Run(name+" with pending SET", func(t *testing.T) {
+		t.Run(name+" with pipelined requests", func(t *testing.T) {
 			cc := &clientConn{tun: &tunnel{}}
 			tun := cc.tun
 			tun.commitClientRequest(tun.trackClientRequest(cmd))
 			trackSetForTest(t, cc, "set autocommit=0")
+			tun.trackClientRequest(makeSimplePacket("select 1"))
 			tun.trackServerResponse(makeErrPacket(8))
 			require.Nil(t, tun.requestBoundary.commitSet)
 			tun.trackServerResponse(makeOKPacket(8))
@@ -3018,6 +3019,51 @@ func TestSyncTransferPublicationDrainStop(t *testing.T) {
 			tun.mu.Lock()
 			require.False(t, tun.mu.inTransfer)
 			tun.mu.Unlock()
+		})
+	}
+}
+
+func TestSilentCommandReplyOwnership(t *testing.T) {
+	for name, cmd := range map[string][]byte{
+		"close":     makeStmtCommandPacket(frontend.COM_STMT_CLOSE, 41),
+		"long data": makeStmtCommandPacket(frontend.COM_STMT_SEND_LONG_DATA, 41, 0, 0, 'a'),
+	} {
+		t.Run(name, func(t *testing.T) {
+			tun := &tunnel{}
+			tun.commitClientRequest(tun.trackClientRequest(cmd))
+			tun.trackServerResponse(makeErrPacket(8))
+			require.True(t, tun.requestBoundary.ambiguous)
+			require.True(t, tun.hasUnsafeClientState())
+			for _, kind := range []string{"select", "set", "execute"} {
+				for _, status := range []string{"OK", "ERR"} {
+					t.Run(kind+"/"+status, func(t *testing.T) {
+						cc := &clientConn{tun: &tunnel{}}
+						tun := cc.tun
+						tun.commitClientRequest(tun.trackClientRequest(cmd))
+						switch kind {
+						case "select":
+							tun.trackClientRequest(makeSimplePacket("SELECT * FROM missing_tbl"))
+						case "set":
+							trackSetForTest(t, cc, "SET @x=1")
+						case "execute":
+							tun.trackClientRequest(makeStmtCommandPacket(frontend.COM_STMT_EXECUTE, 41, 0, 1, 0, 0, 0))
+						}
+						if status == "ERR" {
+							tun.trackServerResponse(makeErrPacket(8))
+						} else {
+							tun.trackServerResponse(makeOKPacket(8))
+						}
+						require.False(t, tun.hasUntransferableClientState())
+						require.Equal(t, name == "long data" && kind != "execute", tun.hasUnsafeClientState())
+						require.Equal(t, kind == "set" && status == "ERR", tun.journalIncomplete.Load())
+						if kind == "set" && status == "OK" {
+							require.Equal(t, []string{"SET @x=1"}, cc.migration.setVarStmts)
+						} else {
+							require.Empty(t, cc.migration.setVarStmts)
+						}
+					})
+				}
+			}
 		})
 	}
 }

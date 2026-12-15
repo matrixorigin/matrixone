@@ -545,6 +545,16 @@ func TestSetPacketCaptureMigration(t *testing.T) {
 }
 
 func TestRejectedSetMigration(t *testing.T) {
+	cc := &clientConn{tun: &tunnel{}}
+	trackSetForTest(t, cc, "set names latin1")
+	require.Empty(t, cc.migration.setVarStmts)
+	cc.tun.trackServerResponse([]byte{4, 0, 0, 1, 0xff, 0x5b, 4, 'x'})
+	require.False(t, cc.tun.hasUntransferableClientState())
+	require.Empty(t, cc.migration.systemSetVarStmts)
+	require.True(t, cc.tun.journalIncomplete.Load())
+}
+
+func TestSuccessfulSetMigrationOrder(t *testing.T) {
 	const mode = "SET sql_mode='NO_BACKSLASH_ESCAPES'"
 	const mixed = `SET @dir='C:\', sql_select_limit=7, @color='#fff'`
 	cn := metadata.CNService{ServiceID: "s1", SQLAddress: "pipe"}
@@ -558,11 +568,6 @@ func TestRejectedSetMigration(t *testing.T) {
 	}
 	runTestWithQueryServiceHandler(t, cn, handler, func(cc *clientConn, _ string) {
 		cc.tun = &tunnel{}
-		trackSetForTest(t, cc, "set names latin1")
-		require.Empty(t, cc.migration.setVarStmts)
-		cc.tun.trackServerResponse([]byte{4, 0, 0, 1, 0xff, 0x5b, 4, 'x'})
-		require.False(t, cc.tun.hasUntransferableClientState())
-		require.Empty(t, cc.migration.systemSetVarStmts)
 		trackSetForTest(t, cc, "set autocommit=1")
 		require.Empty(t, cc.migration.setVarStmts)
 		cc.tun.trackServerResponse([]byte{7, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0})
@@ -673,10 +678,18 @@ func TestQueryServiceMigrateToFallsBackForPreV22Target(t *testing.T) {
 		if migration == nil {
 			return moerr.NewInternalError(ctx, "bad request")
 		}
-		assert.False(t, migration.UserDefinedVarsExported)
-		assert.False(t, migration.SystemVariablesExported)
-		assert.Empty(t, migration.UserDefinedVars)
-		assert.Empty(t, migration.SystemVariables)
+		if migration.UserDefinedVarsExported {
+			assert.True(t, migration.SystemVariablesExported)
+			assert.Empty(t, migration.SetVarStmts)
+			if assert.Len(t, migration.UserDefinedVars, 1) {
+				assert.Equal(t, "x", migration.UserDefinedVars[0].Name)
+				assert.Equal(t, int64(2), migration.UserDefinedVars[0].Value.GetLit().GetI64Val())
+			}
+		} else {
+			assert.False(t, migration.SystemVariablesExported)
+			assert.Empty(t, migration.UserDefinedVars)
+			assert.Empty(t, migration.SystemVariables)
+		}
 		resp.MigrateConnToResponse = &pb.MigrateConnToResponse{PrincipalVerified: true, Success: true}
 		return nil
 	}
@@ -712,9 +725,17 @@ func TestQueryServiceMigrateToFallsBackForPreV22Target(t *testing.T) {
 
 		// Even two snapshots require a complete raw journal on a pre-v22 target.
 		cc.tun = &tunnel{}
-		cc.tun.journalIncomplete.Store(true)
+		trackSetForTest(t, cc, "SET @x=1")
+		cc.tun.trackServerResponse(makeOKPacket(8))
+		trackSetForTest(t, cc, "SET @x=2, no_such_system_variable=1")
+		cc.tun.trackServerResponse(makeErrPacket(8))
+		require.True(t, cc.tun.journalIncomplete.Load())
+		info.UserDefinedVars = []*pb.MigrateUserDefinedVar{{Name: "x", Value: &plan.Expr{Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_I64Val{I64Val: 2}}}}}}
 		require.ErrorIs(t, cc.migrateConnTo(sc, info), moerr.GetOkExpectedNotSafeToStartTransfer())
 		require.Len(t, sc.statements, 2)
+		targetRuntime.SetGlobalVariables(runtime.MOProtocolVersion, defines.MORPCVersion22)
+		require.NoError(t, cc.migrateConnTo(sc, info))
+		require.Equal(t, []string{"/* cloud_nonuser */ set transferred=1;"}, sc.statements[2:])
 	})
 }
 

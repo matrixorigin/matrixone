@@ -781,6 +781,12 @@ func (c *clientConn) recordSuccessfulSet(e *setVarEvent) {
 		c.migration.systemSetVarStmtMap = make(map[string]struct{})
 	}
 	if e.changesSQLMode {
+		// Collapse only adjacent identical literals in the full history.
+		// Even a user-only intervening SET must keep its original mode.
+		history := c.migration.setVarStmts
+		if e.literalSQLMode && len(history) > 0 && history[len(history)-1] == e.stmt {
+			return
+		}
 		// Deduplicate only within one SQL mode. Moving an earlier SET past
 		// this boundary can change how the destination parses its literals.
 		clear(c.migration.setVarStmtMap)

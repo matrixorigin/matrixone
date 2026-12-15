@@ -343,3 +343,46 @@ func TestDerivedAutocommitRestoresBothMasks(t *testing.T) {
 	require.Equal(t, options, th.optionBits)
 	require.Equal(t, status, th.serverStatus)
 }
+
+func TestPreparedDoMigrationSQLMode(t *testing.T) {
+	for _, changed := range []bool{false, true} {
+		t.Run(map[bool]string{false: "same", true: "changed"}[changed], func(t *testing.T) {
+			ses, wire := newScalarSQLTestSession(t, 48)
+			rt := &Routine{mc: newMigrateController()}
+			rt.setSession(ses)
+			scalarSQL(t, ses, wire, "set sql_mode=''")
+			packets, err := scalarSQLRequest(t, ses, wire, COM_STMT_PREPARE, []byte(`do @x := 'a\nb'`))
+			require.NoError(t, err)
+			require.NotEmpty(t, packets)
+			require.GreaterOrEqual(t, len(packets[0]), 5)
+			id := binary.LittleEndian.Uint32(packets[0][1:5])
+			payload := append(binary.LittleEndian.AppendUint32(nil, id), 0, 1, 0, 0, 0)
+			check := func() {
+				t.Helper()
+				_, err := scalarSQLRequest(t, ses, wire, COM_STMT_EXECUTE, payload)
+				require.NoError(t, err)
+				requireScalarText(t, scalarSQL(t, ses, wire, "select hex(@x)"), "610A62")
+			}
+			check()
+			scalarSQL(t, ses, wire, "set @x=null")
+			if changed {
+				scalarSQL(t, ses, wire, "set sql_mode='NO_BACKSLASH_ESCAPES'")
+			}
+			ses.SetTenantInfo(&TenantInfo{Tenant: GetDefaultTenant(), DefaultRole: moAdminRoleName})
+			ses.GetTxnCompileCtx().SetExecCtx(nil)
+			snapshot := &query.MigrateConnFromResponse{}
+			err = rt.migrateConnectionFrom(snapshot)
+			if changed {
+				require.ErrorIs(t, err, moerr.GetOkExpectedNotSafeToStartTransfer())
+				require.Empty(t, snapshot.PrepareStmts)
+			} else {
+				require.NoError(t, err)
+				require.Len(t, snapshot.PrepareStmts, 1)
+				st := snapshot.PrepareStmts[0]
+				require.True(t, ses.RemovePrepareStmt(st.Name))
+				require.NoError(t, newPrepareStmtMigration(st.Name, st.SQL, st.ParamTypes).Migrate(defines.AttachAccountId(t.Context(), sysAccountID), ses))
+			}
+			check()
+		})
+	}
+}
