@@ -31,6 +31,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/pubsub"
+	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	indexplugin "github.com/matrixorigin/matrixone/pkg/indexplugin"
 	"github.com/matrixorigin/matrixone/pkg/pb/lock"
@@ -1068,6 +1069,11 @@ func doRestoreSnapshot(ctx context.Context, ses *Session, stmt *tree.RestoreSnap
 		return stats, err
 	}
 	ctx = ownershipCtx
+	if stmt.Level == tree.RESTORELEVELDATABASE {
+		if err = validateRestoreDatabaseTarget(ctx, ses.GetService(), bh, snapshotName, dbName, toAccountId); err != nil {
+			return stats, err
+		}
+	}
 	var partialPrivileges *partialRestorePrivileges
 	if stmt.Level == tree.RESTORELEVELDATABASE || stmt.Level == tree.RESTORELEVELTABLE {
 		partialPrivileges, err = capturePartialRestorePrivileges(ctx, bh, toAccountId, dbName, tblName)
@@ -1165,6 +1171,16 @@ func doRestoreSnapshot(ctx context.Context, ses *Session, stmt *tree.RestoreSnap
 		}
 	}
 
+	viewCtx := ctx
+	if stmt.Level == tree.RESTORELEVELDATABASE && databaseRecreated {
+		// Routines before views: re-creating a view binds the functions it
+		// calls, in this uncommitted restore transaction.
+		if err = restoreDatabaseRoutineCatalogs(ctx, ses.GetService(), bh, dbName, snapshot.ts, toAccountId); err != nil {
+			return stats, err
+		}
+		viewCtx = withResolveUdfInCallerTxn(ctx)
+	}
+
 	if len(viewMap) > 0 {
 		var sortedView []string
 		if source != nil {
@@ -1177,7 +1193,7 @@ func doRestoreSnapshot(ctx context.Context, ses *Session, stmt *tree.RestoreSnap
 		}
 
 		if err = restoreViews(
-			ctx, ses, bh, snapshotName, viewMap, toAccountId, sortedView, false,
+			viewCtx, ses, bh, snapshotName, viewMap, toAccountId, sortedView, false,
 		); err != nil {
 			return
 		}
@@ -1732,6 +1748,9 @@ func restoreToDatabaseOrTable(
 			return false, err
 		}
 		if isMasterDb {
+			if source != nil {
+				return false, newRestoreDatabaseForeignKeyError(toCtx, dbName)
+			}
 			getLogger(sid).Debug(fmt.Sprintf("[%s] skip restore master db: %v, which has been referenced by foreign keys", snapshotName, dbName))
 			return
 		}
@@ -2441,6 +2460,31 @@ func shouldSkipRestoreTableInBulk(tblInfo *tableInfo) bool {
 	return isExternalTable(tblInfo)
 }
 
+// Check live inbound foreign keys even when the referenced table did not
+// exist at the restore point: replacing the database would still drop it.
+func validateRestoreDatabaseTarget(
+	ctx context.Context,
+	sid string,
+	bh BackgroundExec,
+	restoreName string,
+	dbName string,
+	toAccountId uint32,
+) error {
+	toCtx := defines.AttachAccountId(ctx, toAccountId)
+	referenced, err := checkDatabaseIsMaster(toCtx, sid, bh, restoreName, dbName)
+	if err != nil {
+		return err
+	}
+	if referenced {
+		return newRestoreDatabaseForeignKeyError(ctx, dbName)
+	}
+	return nil
+}
+
+func newRestoreDatabaseForeignKeyError(ctx context.Context, dbName string) error {
+	return moerr.NewNotSupportedf(ctx, "can not restore database '%s' referenced by a foreign key constraint from another database", dbName)
+}
+
 func validateRestoreTableTarget(
 	ctx context.Context,
 	sid string,
@@ -2676,7 +2720,8 @@ func getSqlForCreateSnapshot(ctx context.Context, snapshotId, snapshotName strin
 	if err != nil {
 		return "", err
 	}
-	return fmt.Sprintf(insertIntoMoSnapshots, snapshotId, snapshotName, ts, level, accountName, databaseName, tableName, objectId), nil
+	return fmt.Sprintf(insertIntoMoSnapshots, snapshotId, snapshotName, ts, level, accountName,
+		databaseName, sqlquote.EscapeString(tableName), objectId), nil
 }
 
 func getSqlForDropSnapshot(snapshotName string) string {

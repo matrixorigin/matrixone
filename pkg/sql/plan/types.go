@@ -599,9 +599,14 @@ type QueryBuilder struct {
 	// synthetic bindings must not make arbitrary carried estimates authoritative.
 	syntheticNDVCols map[[2]int32]struct{}
 
-	nextBindTag                 int32
-	nextMsgTag                  int32
-	nextSQLUdfCallID            uint64
+	nextBindTag      int32
+	nextMsgTag       int32
+	nextSQLUdfCallID uint64
+	// tableUdfPath lists the table functions being inlined, innermost last,
+	// to refuse a function that reaches itself.
+	tableUdfPath []string
+	// tableUdfNodes are the output nodes of inlined SQL table functions.
+	tableUdfNodes               map[int32]struct{}
 	udfResolutionCount          uint64
 	udfExpansionDepth           uint32
 	zeroScalarRewriteGeneration uint64

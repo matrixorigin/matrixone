@@ -26,18 +26,8 @@ select f.* from t1,unnest(t1.a) as f;
 col	seq	key	path	index	value	this
 t1.a	0	a	$.a	null	1	{"a": 1, "b": [{"c": 2, "d": 3}, false, 4], "e": {"f": true, "g": [null, true, 1.1]}}
 t1.a	1	b	$.b	null	[{"c": 2, "d": 3}, false, 4]	{"a": 1, "b": [{"c": 2, "d": 3}, false, 4], "e": {"f": true, "g": [null, true, 1.1]}}
-t1.a	2	e    $.e	null	{"f": true, "g": [null, true, 1.1]}	{"a": 1, "b": [{"c": 2, "d": 3}, false, 4], "e": {"f": true, "g": [null, true, 1.1]}}
-t1.a	0	null	$[0]	0    1	[1, true, false, null, "aaa", 1.1, {"t": false}]
-t1.a	1	null	$[1]	1	true	[1, true, false, null, "aaa", 1.1, {"t": false}]
-t1.a	2	null	$[2]	2	false	[1, true, false, null, "aaa", 1.1, {"t": false}]
-t1.a	3	null	$[3]	3	null	[1, true, false, null, "aaa", 1.1, {"t": false}]
-t1.a	4	null	$[4]	4	"aaa"	[1, true, false, null, "aaa", 1.1, {"t": false}]
-t1.a	5	null	$[5]	5	1.1	[1, true, false, null, "aaa", 1.1, {"t": false}]
-t1.a	6	null	$[6]	6	{"t": false}	[1, true, false, null, "aaa", 1.1, {"t": false}]
-t1.a	0	a	$.a	null	1	{"a": 1, "b": [{"c": 2, "d": 3}, false, 4], "e": {"f": true, "g": [null, true, 1.1]}}
-t1.a	1	b	$.b	null	[{"c": 2, "d": 3}, false, 4]	{"a": 1, "b": [{"c": 2, "d": 3}, false, 4], "e": {"f": true, "g": [null, true, 1.1]}}
-t1.a	2	e    $.e	null	{"f": true, "g": [null, true, 1.1]}	{"a": 1, "b": [{"c": 2, "d": 3}, false, 4], "e": {"f": true, "g": [null, true, 1.1]}}
-t1.a	0	null	$[0]	0    1	[1, true, false, null, "aaa", 1.1, {"t": false}]
+t1.a	2	e	$.e	null	{"f": true, "g": [null, true, 1.1]}	{"a": 1, "b": [{"c": 2, "d": 3}, false, 4], "e": {"f": true, "g": [null, true, 1.1]}}
+t1.a	0	null	$[0]	0	1	[1, true, false, null, "aaa", 1.1, {"t": false}]
 t1.a	1	null	$[1]	1	true	[1, true, false, null, "aaa", 1.1, {"t": false}]
 t1.a	2	null	$[2]	2	false	[1, true, false, null, "aaa", 1.1, {"t": false}]
 t1.a	3	null	$[3]	3	null	[1, true, false, null, "aaa", 1.1, {"t": false}]
@@ -46,17 +36,13 @@ t1.a	5	null	$[5]	5	1.1	[1, true, false, null, "aaa", 1.1, {"t": false}]
 t1.a	6	null	$[6]	6	{"t": false}	[1, true, false, null, "aaa", 1.1, {"t": false}]
 select f.* from t1,unnest(t1.a, "$.b") as f;
 col	seq	key	path	index	value	this
-t1.a	0	null	$.b[0]    0	{"c": 2, "d": 3}	[{"c": 2, "d": 3}, false, 4]
-t1.a	1	null	$.b[1]	1	false	[{"c": 2, "d": 3}, false, 4]
-t1.a	2	null	$.b[2]	2	4	[{"c": 2, "d": 3}, false, 4]
-t1.a	0	null	$.b[0]    0	{"c": 2, "d": 3}	[{"c": 2, "d": 3}, false, 4]
+t1.a	0	null	$.b[0]	0	{"c": 2, "d": 3}	[{"c": 2, "d": 3}, false, 4]
 t1.a	1	null	$.b[1]	1	false	[{"c": 2, "d": 3}, false, 4]
 t1.a	2	null	$.b[2]	2	4	[{"c": 2, "d": 3}, false, 4]
 select f.* from t1,unnest(t1.a, "$.a") as f;
 col	seq	key	path	index	value	this
 select f.* from t1,unnest(t1.a, "$.a", true) as f;
 col	seq	key	path	index	value	this
-t1.a	0	null	$.a	null	null	1
 t1.a	0	null	$.a	null	null	1
 select * from t1,unnest(t1.a);
 SQL syntax error: Every table function must have an alias
@@ -65,12 +51,8 @@ SQL syntax error: Every table function must have an alias
 select * from t1,unnest(t1.a, "$.a", true) as f;
 a	b	col	seq	key	path	index	value	this
 {"a": 1, "b": [{"c": 2, "d": 3}, false, 4], "e": {"f": true, "g": [null, true, 1.1]}}	1	t1.a	0	null	$.a	null	null	1
-[1, true, false, null, "aaa", 1.1, {"t": false}]	2	t1.a	0	null	$.a	null	null	1
 select col from t1,unnest(t1.a, "$.b") as f;
 col
-t1.a
-t1.a
-t1.a
 t1.a
 t1.a
 t1.a
@@ -79,14 +61,8 @@ col
 t1.a
 t1.a
 t1.a
-t1.a
-t1.a
-t1.a
 select f.seq, f.col from t1,unnest(t1.a, "$.b") as f;
 seq	col
-0	t1.a
-1	t1.a
-2	t1.a
 0	t1.a
 1	t1.a
 2	t1.a
@@ -111,80 +87,56 @@ null	$.e
 4	$[4]
 5	$[5]
 6	$[6]
-null	$.a
-null	$.b
-null	$.e
-0	$[0]
-1	$[1]
-2	$[2]
-3	$[3]
-4	$[4]
-5	$[5]
-6	$[6]
 select `index`,path from t1,unnest(t1.a, "$") u where u.`index` = 1;
 index	path
-1	$[1]
 1	$[1]
 select `index`,path from t1,unnest(t1.a, "$") u where u.`index` is null or u.path='$.b';
 index	path
 null	$.a
 null	$.b
 null	$.e
-null	$.a
-null	$.b
-null	$.e
 select `index`,path from t1,unnest(t1.a, "$") u where u.`index` is null and u.path='$.b';
 index	path
 null	$.b
-null	$.b
 select * from t1,unnest(t1.a, "$") u where u.`index` = 1;
 a	b	col	seq	key	path	index	value	this
-{"a": 1, "b": [{"c": 2, "d": 3}, false, 4], "e": {"f": true, "g": [null, true, 1.1]}}	1	t1.a	1	null	$[1]	1	true	[1, true, false, null, "aaa", 1.1, {"t": false}]
 [1, true, false, null, "aaa", 1.1, {"t": false}]	2	t1.a	1	null	$[1]	1	true	[1, true, false, null, "aaa", 1.1, {"t": false}]
 select `key`,path,value from t1, unnest(t1.a, "$") u where u.`index` is null or u.path='$.b';
 key	path	value
-a    $.a	1
-b    $.b	[{"c": 2, "d": 3}, false, 4]
-e    $.e	{"f": true, "g": [null, true, 1.1]}
-a    $.a	1
-b    $.b	[{"c": 2, "d": 3}, false, 4]
-e    $.e	{"f": true, "g": [null, true, 1.1]}
+a	$.a	1
+b	$.b	[{"c": 2, "d": 3}, false, 4]
+e	$.e	{"f": true, "g": [null, true, 1.1]}
 select seq,col,b from t1, unnest(t1.a, "$") u where u.`index` is null;
 seq	col	b
 0	t1.a	1
 1	t1.a	1
-2    t1.a	1
-0	t1.a	2
-1	t1.a	2
-2    t1.a	2
+2	t1.a	1
 select count(b),b from t1, unnest(t1.a, "$") u where u.`index` is null group by b;
 count(b)	b
-3    1
-3    2
+3	1
 insert into t1 values ('{"add":1}',1);
 select count(seq),seq from t1, unnest(t1.a, "$") u where u.`index` is null group by seq;
 count(seq)	seq
-6    0
-3    1
-3    2
+2	0
+1	1
+1	2
 select count(seq),seq from t1, unnest(t1.a, "$") u where u.`index` is null group by seq order by seq desc;
 count(seq)	seq
-3    2
-3    1
-6    0
+1	2
+1	1
+2	0
 select count(`index`),`index`,sum(`index`) from t1, unnest(t1.a, "$") u where u.`index` is not null group by `index` order by sum(`index`) desc;
 count(index)	index	sum(index)
-3    6    18
-3    5    15
-3    4    12
-3    3    9
-3    2    6
-3    1    3
-3    0    0
+1	6	6
+1	5	5
+1	4	4
+1	3	3
+1	2	2
+1	1	1
+1	0	0
 with u_table as (select * from t1,unnest(t1.a,"$.b",true) u where seq>1) select a,`index` from u_table where b=1;
 a	index
 {"a": 1, "b": [{"c": 2, "d": 3}, false, 4], "e": {"f": true, "g": [null, true, 1.1]}}	2
-{"add": 1}    2
 with myt as (select a from t1 where t1.b>1) select * from myt,unnest(myt.a) u;
 a	col	seq	key	path	index	value	this
 [1, true, false, null, "aaa", 1.1, {"t": false}]	myt.a	0	null	$[0]	0	1	[1, true, false, null, "aaa", 1.1, {"t": false}]
@@ -201,9 +153,9 @@ a	col	seq	key	path	index	value	this
 create view v1 as (select * from t1,unnest(t1.a) u);
 select count(seq),seq from v1 where `index` is null or json_unquote(value)='false' group by seq;
 count(seq)	seq
-6    0
-3    1
-6    2
+2	0
+1	1
+2	2
 select `key`,path,value from unnest(substring('{"a":1}...',1,7), '$') u;
 key	path	value
 a	$.a	1
@@ -238,3 +190,57 @@ select min(`key`), max(`key`), min(path), max(path)
 from unnest('{"a":1,"B":2}') u;
 min(key)	max(key)	min(path)	max(path)
 a	B	$.a	$.B
+drop table if exists lat;
+create table lat (id int primary key, payload json);
+insert into lat values (1, '[10, 11]'), (2, '[20]'), (3, '[[1,2], {"a":1,"b":"x"}, 7, [], {}]');
+select lat.id, u.value from lat, unnest(lat.payload, '$') u order by lat.id, u.`index`;
+id	value
+1	10
+1	11
+2	20
+3	[1, 2]
+3	{"a": 1, "b": "x"}
+3	7
+3	[]
+3	{}
+select lat.id, u.value from lat cross apply unnest(lat.payload, '$') u order by lat.id, u.`index`;
+id	value
+1	10
+1	11
+2	20
+3	[1, 2]
+3	{"a": 1, "b": "x"}
+3	7
+3	[]
+3	{}
+select lat.id, u.value from lat join unnest(lat.payload, '$') u on u.`index` > 0 order by lat.id, u.`index`;
+id	value
+1	11
+3	{"a": 1, "b": "x"}
+3	7
+3	[]
+3	{}
+select lat.id, u.`index` as i, v.`key`, v.`index` as j, v.value from lat, unnest(lat.payload, '$') u, unnest(u.value, '$') v order by lat.id, i, j, v.`key`;
+id	i	key	j	value
+3	0	null	0	1
+3	0	null	1	2
+3	1	a	null	1
+3	1	b	null	"x"
+select lat.id, u.`index` as i, v.`key`, v.value from lat cross apply unnest(lat.payload, '$') u left join unnest(u.value, '$') v on true where lat.id = 3 order by i, v.`key`;
+id	i	key	value
+3	0	null	1
+3	0	null	2
+3	1	a	1
+3	1	b	"x"
+3	2	null	null
+3	3	null	null
+3	4	null	null
+select lat.id, g.result from lat, generate_series(1, lat.id) g order by lat.id, g.result;
+id	result
+1	1
+2	1
+2	2
+3	1
+3	2
+3	3
+drop table lat;

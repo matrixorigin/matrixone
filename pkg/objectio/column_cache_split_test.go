@@ -129,7 +129,13 @@ func TestColumnCacheDataSplitsFullBlocks(t *testing.T) {
 				if algo == compress.Lz4 {
 					input = compressTestColumn(t, encoded)
 				}
-				data, err := columnCacheConstructorFactory(int64(len(encoded)), algo)(ctx, nil, input, allocator)
+				generic, err := constructorFactory(int64(len(encoded)), algo).Decode(ctx, nil, input, allocator)
+				require.NoError(t, err)
+				defer generic.Release()
+				require.True(t, isSplitColumn(generic), "the generic constructor must retain native split backing")
+				require.Equal(t, encoded, generic.Bytes())
+
+				data, err := columnCacheConstructorFactory(int64(len(encoded)), algo).Decode(ctx, nil, input, allocator)
 				require.NoError(t, err)
 				defer data.Release()
 
@@ -183,7 +189,7 @@ func TestSplitColumnCacheDataValidatedVarlenIsIsolated(t *testing.T) {
 	defer mpool.DeleteMPool(mp)
 	vec := newTestInlineVarcharColumn(t, mp, 8192)
 	encoded := encodeTestColumn(t, vec)
-	data, err := columnCacheConstructorFactory(int64(len(encoded)), compress.None)(
+	data, err := columnCacheConstructorFactory(int64(len(encoded)), compress.None).Decode(
 		context.Background(), nil, encoded, newSizeClassAllocator())
 	require.NoError(t, err)
 	defer data.Release()
@@ -233,7 +239,7 @@ func TestColumnCacheDataKeepsUnsplittableEntries(t *testing.T) {
 				if algo == compress.Lz4 {
 					input = compressTestColumn(t, tc.encoded)
 				}
-				data, err := constructorFactory(int64(len(tc.encoded)), algo)(ctx, nil, input, tc.allocator)
+				data, err := constructorFactory(int64(len(tc.encoded)), algo).Decode(ctx, nil, input, tc.allocator)
 				require.NoError(t, err)
 				require.False(t, isSplitColumn(data))
 				require.True(t, bytes.Equal(tc.encoded, data.Bytes()))
@@ -251,7 +257,7 @@ func TestSplitColumnCacheDataRehome(t *testing.T) {
 	vec := newTestInlineVarcharColumn(t, mp, 8192)
 	encoded := encodeTestColumn(t, vec)
 	allocator := newSizeClassAllocator()
-	data, err := columnCacheConstructorFactory(int64(len(encoded)), compress.None)(
+	data, err := columnCacheConstructorFactory(int64(len(encoded)), compress.None).Decode(
 		context.Background(), nil, encoded, allocator)
 	require.NoError(t, err)
 	defer data.Release()
