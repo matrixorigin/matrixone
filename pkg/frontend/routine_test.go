@@ -1247,3 +1247,19 @@ func TestMySQLWireSessionInitializationStatus(t *testing.T) {
 		}
 	}
 }
+
+func TestSessionResetExcludesActiveRequest(t *testing.T) {
+	rt := NewRoutine(t.Context(), &testMysqlWriter{}, &config.FrontendParameters{})
+	t.Cleanup(rt.cancelRoutineFunc)
+	require.True(t, rt.setInProcessRequest(true))
+	err := rt.resetSessionWithContext(t.Context(), "", &query.ResetSessionResponse{})
+	require.ErrorContains(t, err, "active request")
+	require.True(t, rt.mc.tryBeginOperation(), "rejected reset must release lifecycle admission")
+	rt.mc.endOperation()
+	require.True(t, rt.setInProcessRequest(false))
+	rt.resettingSession = true
+	require.False(t, rt.setInProcessRequest(true))
+	rt.resettingSession = false
+	require.True(t, rt.setInProcessRequest(true))
+	require.True(t, rt.setInProcessRequest(false))
+}

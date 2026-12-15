@@ -63,6 +63,7 @@ type Routine struct {
 	closeOnce sync.Once
 
 	inProcessRequest bool
+	resettingSession bool
 	// terminalRetired fences requests on a connection retired by the TCP probe.
 	terminalRetired  atomic.Bool
 	requestStartedAt atomic.Int64
@@ -148,7 +149,7 @@ func (rt *Routine) shouldCloseConnection() bool {
 func (rt *Routine) setInProcessRequest(b bool) bool {
 	rt.mu.Lock()
 	defer rt.mu.Unlock()
-	if b && rt.terminalRetired.Load() {
+	if b && (rt.terminalRetired.Load() || rt.resettingSession) {
 		return false
 	}
 	rt.inProcessRequest = b
@@ -718,8 +719,22 @@ func (rt *Routine) resetSessionWithContext(
 		return cause
 	}
 
-	// retrieve the old session.
-	oldSession := rt.getSession()
+	// Reset arrives over RPC, independently of the MySQL command stream.
+	// The old session must remain live until the request handler releases it.
+	// Refuse a busy backend instead of waiting on a request that may need I/O.
+	rt.mu.Lock()
+	if rt.inProcessRequest {
+		rt.mu.Unlock()
+		return moerr.NewInternalErrorNoCtx("cannot reset session during an active request")
+	}
+	rt.resettingSession = true
+	oldSession := rt.ses
+	rt.mu.Unlock()
+	defer func() {
+		rt.mu.Lock()
+		rt.resettingSession = false
+		rt.mu.Unlock()
+	}()
 
 	// create a new session with a new context.
 	cancelCtx := rt.getCancelRoutineCtx()

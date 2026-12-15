@@ -971,6 +971,11 @@ func TestCOMStatisticsPreservesTransferEligibility(t *testing.T) {
 		})
 	}
 
+	run("silent close followed by quit cannot race a cache reset", func(t *testing.T, wire exchange) {
+		wire.request(closeKnown)
+		wire.checkCache(false)
+	})
+
 	run("silent close then query error, statistics and ping", func(t *testing.T, wire exchange) {
 		wire.request(closeKnown)
 		wire.request(makeSimplePacket("select invalid"))
@@ -1422,9 +1427,15 @@ func TestTunnelRequestBoundaryTracker(t *testing.T) {
 		} {
 			packet := makeSimplePacket("no response")
 			packet[4] = byte(cmd)
-			tun.trackClientRequest(packet)
+			require.False(t, tun.trackClientRequest(packet))
+			require.Equal(t, cmd != frontend.COM_QUIT, tun.hasInFlightClientRequest())
 		}
-		require.False(t, tun.hasInFlightClientRequest())
+		tun.trackServerResponse(makeOKPacket(8))
+		require.True(t, tun.hasInFlightClientRequest(), "unsolicited packets cannot confirm a silent command")
+		require.True(t, tun.trackClientRequest(makeSimplePacket("select 1")))
+		tun.discardConsumedRequest()
+		require.True(t, tun.hasInFlightClientRequest(), "a proxy-local reply cannot confirm CN execution")
+		require.True(t, tun.trackClientRequest(makeSimplePacket("select 1")))
 		tun.trackServerResponse(makeOKPacket(8))
 		require.False(t, tun.hasInFlightClientRequest())
 	})

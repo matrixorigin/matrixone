@@ -156,6 +156,7 @@ type tunnel struct {
 	requestBoundary struct {
 		sync.Mutex
 		inFlight                 bool
+		silentPending            bool
 		ambiguous                bool
 		command                  frontend.CommandType
 		phase                    responsePhase
@@ -364,12 +365,22 @@ func (t *tunnel) trackClientRequest(msg []byte) bool {
 		return false
 	}
 	cmd := frontend.CommandType(msg[4])
-	if commandHasNoResponse(cmd) {
+	if cmd == frontend.COM_QUIT {
 		return false
 	}
 
 	t.requestBoundary.Lock()
 	defer t.requestBoundary.Unlock()
+	if commandHasNoResponse(cmd) {
+		// CLOSE and SEND_LONG_DATA have no success reply. A separate reset
+		// RPC can overtake them. Only a subsequent server response can
+		// confirm that the CN has advanced past the silent command.
+		t.requestBoundary.silentPending = true
+		if t.requestBoundary.inFlight {
+			t.requestBoundary.ambiguous = true
+		}
+		return false
+	}
 	if t.requestBoundary.inFlight {
 		// MySQL commands are sequential. Once a peer pipelines two commands we
 		// keep this generation non-cacheable instead of retaining an unbounded
@@ -401,7 +412,7 @@ func (t *tunnel) hasInFlightClientRequest() bool {
 	}
 	t.requestBoundary.Lock()
 	defer t.requestBoundary.Unlock()
-	return t.requestBoundary.inFlight || t.requestBoundary.ambiguous
+	return t.requestBoundary.inFlight || t.requestBoundary.ambiguous || t.requestBoundary.silentPending
 }
 
 func (t *tunnel) finishTrackedResponseLocked(status uint16) {
@@ -439,6 +450,7 @@ func (t *tunnel) trackServerResponse(msg []byte) trackedReply {
 	if !s.inFlight || s.ambiguous {
 		return trackedReply{}
 	}
+	s.silentPending = false
 	if isErrPacket(msg) {
 		preserve := s.command == frontend.COM_STATISTICS
 		t.finishTrackedResponseLocked(0)
