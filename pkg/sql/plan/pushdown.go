@@ -32,6 +32,52 @@ import (
 
 const maxVectorIndexTopPushdownLimit = uint64(^uint(0) >> 1)
 
+// A filter on a generated value must see the original result, not a second
+// evaluation. Independent predicates can cross a disposable generator. For
+// stateful expressions even filtering a different column can change which
+// rows receive sequence values.
+func splitPushdownFilters(node *plan.Node, filters []*plan.Expr) (push, keep []*plan.Expr) {
+	if node.Limit != nil || node.Offset != nil {
+		return nil, filters
+	}
+	var exprs []*plan.Expr
+	switch node.NodeType {
+	case plan.Node_PROJECT:
+		exprs = node.ProjectList
+	case plan.Node_AGG:
+		exprs = node.GroupBy
+	default:
+		return filters, nil
+	}
+	var allowed map[[2]int32]bool
+	for i, expr := range exprs {
+		if expr != nil && exprCanRemoveProject(expr) {
+			continue
+		}
+		if !discardableGenerator(expr.GetF()) || len(node.BindingTags) == 0 {
+			return nil, filters
+		}
+		if allowed == nil {
+			allowed = make(map[[2]int32]bool, len(exprs))
+			for j := range exprs {
+				allowed[[2]int32{node.BindingTags[0], int32(j)}] = true
+			}
+		}
+		delete(allowed, [2]int32{node.BindingTags[0], int32(i)})
+	}
+	if allowed == nil {
+		return filters, nil
+	}
+	for _, filter := range filters {
+		if exprColRefsSubsetOf(filter, allowed) && exprCanRemoveProject(filter) {
+			push = append(push, filter)
+		} else {
+			keep = append(keep, filter)
+		}
+	}
+	return push, keep
+}
+
 func (builder *QueryBuilder) pushdownFilters(nodeID int32, filters []*plan.Expr, separateNonEquiConds bool) (int32, []*plan.Expr) {
 	originalNodeID := nodeID
 	// Record before pushdownFilters
@@ -39,12 +85,16 @@ func (builder *QueryBuilder) pushdownFilters(nodeID int32, filters []*plan.Expr,
 		fmt.Sprintf("pushdownFilters:before (nodeID: %d, nodeType: %s, filters: %d)", nodeID, builder.qry.Nodes[nodeID].NodeType, len(filters)))
 	node := builder.qry.Nodes[nodeID]
 
+	// Legacy positional aggregates have no global binding tags. Keep filters
+	// above them because tag-based replacement cannot address their outputs.
+	if node.NodeType == plan.Node_AGG && len(node.BindingTags) < 2 {
+		return originalNodeID, filters
+	}
+
 	var canPushdown, cantPushdown []*plan.Expr
 
-	if node.Limit != nil || node.Offset != nil {
-		// Filtering before LIMIT or OFFSET changes which rows are selected.
-		cantPushdown = filters
-		filters = nil
+	if len(filters) > 0 {
+		filters, cantPushdown = splitPushdownFilters(node, filters)
 	}
 
 	switch node.NodeType {
@@ -59,17 +109,15 @@ func (builder *QueryBuilder) pushdownFilters(nodeID int32, filters []*plan.Expr,
 		return originalNodeID, filters
 
 	case plan.Node_AGG:
-		// Legacy positional aggregates have no global binding tags. Keep filters
-		// above them because tag-based replacement cannot address their outputs.
-		if len(node.BindingTags) < 2 {
-			return originalNodeID, filters
-		}
 		groupTag := node.BindingTags[0]
 		aggregateTag := node.BindingTags[1]
 
 		for _, filter := range filters {
+			// Moving a volatile predicate changes both the number of
+			// evaluations and the state it sees before grouping finishes.
 			if !containsTag(filter, aggregateTag) && !containGrouping(filter) &&
-				!referencesSyntheticGroupKey(filter, groupTag, len(node.GroupBy), node.GroupingFlag) {
+				!referencesSyntheticGroupKey(filter, groupTag, len(node.GroupBy), node.GroupingFlag) &&
+				!scalarResultMayChangeWhenRepeated(filter) {
 				canPushdown = append(canPushdown, replaceColRefs(filter, groupTag, node.GroupBy))
 			} else {
 				node.FilterList = append(node.FilterList, filter)
@@ -555,21 +603,6 @@ func (builder *QueryBuilder) pushdownFilters(nodeID int32, filters []*plan.Expr,
 		node.Children[1] = childID
 
 	case plan.Node_PROJECT:
-		// Substituting a non-removable projection into a filter would evaluate
-		// it again, possibly producing a different value or repeating a side
-		// effect. Keep the filter above the materialization boundary.
-		if len(filters) > 0 {
-			for _, expr := range node.ProjectList {
-				if expr == nil || !exprCanRemoveProject(expr) {
-					childID, residual := builder.pushdownFilters(node.Children[0], nil, separateNonEquiConds)
-					if len(residual) > 0 {
-						childID = builder.appendNode(&plan.Node{NodeType: plan.Node_FILTER, Children: []int32{childID}, FilterList: residual}, nil)
-					}
-					node.Children[0] = childID
-					return originalNodeID, filters
-				}
-			}
-		}
 		child := builder.qry.Nodes[node.Children[0]]
 		if (child.NodeType == plan.Node_VALUE_SCAN || child.NodeType == plan.Node_EXTERNAL_SCAN) && child.RowsetData == nil {
 			cantPushdown = append(cantPushdown, filters...)
