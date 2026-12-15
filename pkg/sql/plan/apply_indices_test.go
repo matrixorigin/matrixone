@@ -384,6 +384,138 @@ func TestUniqueIndexOrOfNarrowIntegerRanges(t *testing.T) {
 	})
 }
 
+type perTableStatsCompilerContext struct {
+	*MockCompilerContext
+	statsCache *StatsCache
+}
+
+func (ctx *perTableStatsCompilerContext) GetStatsCache() *StatsCache {
+	return ctx.statsCache
+}
+
+func (ctx *perTableStatsCompilerContext) Stats(obj *planpb.ObjectRef, _ *planpb.Snapshot) (*statsinfo.StatsInfo, error) {
+	if obj != nil && ctx.statsCache != nil {
+		w := ctx.statsCache.Get(uint64(obj.Obj))
+		if s := w.GetStats(); s != nil {
+			return s, nil
+		}
+	}
+	return nil, nil
+}
+
+func TestUniqueIndexWideBigIntDomainRangeSelectivity(t *testing.T) {
+	buildFixture := func(tableCnt float64, blockNum int64) *perTableStatsCompilerContext {
+		statsMock := NewMockCompilerContext(false)
+		tbl := statsMock.tables["single_idx_t"]
+		tbl.Cols[1].Typ = planpb.Type{Id: int32(types.T_int64), Width: 64}
+		// Add a non-indexed payload column so SELECT id, val, payload requires an index join.
+		payloadCol := &planpb.ColDef{
+			Name:  "payload",
+			ColId: 3,
+			Typ:   planpb.Type{Id: int32(types.T_varchar), Width: 64},
+		}
+		tbl.Cols = append(tbl.Cols, payloadCol)
+		if tbl.Name2ColIndex == nil {
+			tbl.Name2ColIndex = make(map[string]int32, len(tbl.Cols))
+			for i, c := range tbl.Cols {
+				tbl.Name2ColIndex[c.Name] = int32(i)
+			}
+		} else {
+			tbl.Name2ColIndex["payload"] = int32(len(tbl.Cols) - 1)
+		}
+
+		uk := tbl.Indexes[0]
+		uk.Unique = true
+		uk.IndexName = "uk_val"
+		idxTbl := statsMock.tables[uk.IndexTableName]
+		require.NotNil(t, idxTbl)
+		idxTbl.Cols[0].Typ = planpb.Type{Id: int32(types.T_int64), Width: 64}
+		idxKeyCol := idxTbl.Cols[0].Name
+
+		baseStats := NewStatsInfo()
+		baseStats.TableName = tbl.Name
+		baseStats.TableCnt = tableCnt
+		baseStats.BlockNumber = blockNum
+		baseStats.DataTypeMap["val"] = uint64(types.T_int64)
+		baseStats.MinValMap["val"] = -9e18
+		baseStats.MaxValMap["val"] = 9e18
+		baseStats.NdvMap["val"] = tableCnt
+		baseStats.ShuffleRangeMap["val"] = &statsinfo.ShuffleRange{Overlap: 0.99}
+
+		idxStats := NewStatsInfo()
+		idxStats.TableName = idxTbl.Name
+		idxStats.TableCnt = tableCnt
+		idxStats.BlockNumber = blockNum
+		idxStats.DataTypeMap[idxKeyCol] = uint64(types.T_int64)
+		idxStats.MinValMap[idxKeyCol] = -9e18
+		idxStats.MaxValMap[idxKeyCol] = 9e18
+		idxStats.NdvMap[idxKeyCol] = tableCnt
+		idxStats.ShuffleRangeMap[idxKeyCol] = &statsinfo.ShuffleRange{Overlap: 0}
+
+		cache := NewStatsCache()
+		statsMock.objects["single_idx_t"].Obj = int64(tbl.TblId)
+		statsMock.objects[uk.IndexTableName].Obj = int64(idxTbl.TblId)
+		cache.Set(tbl.TblId, baseStats)
+		cache.Set(idxTbl.TblId, idxStats)
+		return &perTableStatsCompilerContext{
+			MockCompilerContext: statsMock,
+			statsCache:          cache,
+		}
+	}
+
+	bounds := [...]int{15_000_000, 25_000_000, 35_000_000, 45_000_000, 55_000_000,
+		65_000_000, 75_000_000, 85_000_000, 95_000_000, 5_000_000}
+	arms := make([]string, 0, len(bounds))
+	for _, upper := range bounds {
+		arms = append(arms, fmt.Sprintf("(val < %d and val > %d)", upper, upper-10))
+	}
+
+	cases := []struct {
+		name     string
+		tableCnt float64
+		blockNum int64
+		sql      string
+	}{
+		{
+			name:     "1B_single_narrow_open_range_Q6_24",
+			tableCnt: 1_000_000_000,
+			blockNum: 123_948,
+			sql:      "select id, val, payload from single_idx_t where val > 34999900 and val < 35000000",
+		},
+		{
+			name:     "1B_ten_narrow_open_ranges_OR_Q6_25",
+			tableCnt: 1_000_000_000,
+			blockNum: 123_948,
+			sql:      "select id, val, payload from single_idx_t where " + strings.Join(arms, " or "),
+		},
+		{
+			name:     "60k_table_wide_bigint_two_arm_OR",
+			tableCnt: 60_000,
+			blockNum: 8,
+			sql:      "select id, val, payload from single_idx_t where (val > 9 and val < 20) or (val > 20 and val < 30)",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			compCtx := buildFixture(tc.tableCnt, tc.blockNum)
+			stmt, err := mysql.ParseOne(compCtx.GetContext(), tc.sql, 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+			p, err := BuildPlan(compCtx, stmt, false)
+			require.NoError(t, err)
+
+			idxScan := findFirstIndexScanNode(p)
+			require.NotNil(t, idxScan, "narrow BIGINT range must select unique index uk_val without float64 cancellation")
+			require.Equal(t, "uk_val", idxScan.IndexScanInfo.IndexName)
+			require.True(t, idxScan.IndexScanInfo.IsUnique)
+			require.Less(t, idxScan.Stats.Selectivity, 1e-4)
+			require.Equal(t, ExecTypeTP, GetExecType(p.GetQuery(), false, false),
+				"narrow unique-index range lookup must stay on the TP execution path")
+		})
+	}
+}
+
 func TestIndexOnlyScanGuard_RandomRangesScenario(t *testing.T) {
 	// Simulates sysbench random_ranges on a 10M-row table with secondary index on k.
 	// Query: SELECT count(k) FROM sbtest1 WHERE k BETWEEN ? AND ? OR k BETWEEN ? AND ? ...

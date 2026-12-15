@@ -35,6 +35,90 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 )
 
+func TestPitrRestoreLiveForeignKeyGuards(t *testing.T) {
+	const (
+		dbName   = "app"
+		tblName  = "parent"
+		pitrName = "pitr_guard"
+		ts       = int64(100)
+	)
+	dbDefinition := "select datname, dat_createsql, dat_type from mo_catalog.mo_database {MO_TS = 100} where datname = 'app' and account_id = 0"
+	dbReferences := fmt.Sprintf(checkDatabaseIsMasterFormat, quoteSQLStringLiteral(dbName), quoteSQLStringLiteral(dbName))
+	tableReferences := fmt.Sprintf(checkTableIsMasterFormat, quoteSQLStringLiteral(dbName), quoteSQLStringLiteral(tblName))
+	ctx := defines.AttachAccountId(t.Context(), sysAccountID)
+
+	t.Run("database scope rejects and account scope skips", func(t *testing.T) {
+		for _, tc := range []struct {
+			name  string
+			level tree.CloneLevelType
+			want  string
+		}{
+			{"database", tree.RestoreCloneLevelDatabase, "can not restore database 'app' referenced by a foreign key constraint from another database"},
+			{"account", tree.RestoreCloneLevelAccount, ""},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				bh := &backgroundExecTest{}
+				bh.init()
+				bh.sql2result[dbDefinition] = newMrsForRestoreStringRows(
+					[]string{"datname", "dat_createsql", "dat_type"}, [][]interface{}{{dbName, "create database app", ""}})
+				bh.sql2result[dbReferences] = newMrsForRestoreStringRows([]string{"db_name"}, [][]interface{}{{"other_db"}})
+
+				restoreCtx := context.WithValue(ctx, tree.CloneLevelCtxKey{}, tc.level)
+				err := restoreToDatabaseOrTableWithPitr(restoreCtx, "", bh, pitrName, ts, dbName, "",
+					map[string]*tableInfo{}, map[string]*tableInfo{}, sysAccountID)
+				if tc.want == "" {
+					require.NoError(t, err)
+				} else {
+					require.ErrorContains(t, err, tc.want)
+				}
+				require.Equal(t, []string{dbDefinition, dbReferences}, bh.executedSQLs)
+			})
+		}
+	})
+
+	t.Run("table replacement rejects live references", func(t *testing.T) {
+		bh := &backgroundExecTest{}
+		bh.init()
+		bh.sql2result[tableReferences] = newMrsForRestoreStringRows([]string{"db_name"}, [][]interface{}{{"other_db"}})
+		restoreCtx := context.WithValue(ctx, tree.CloneLevelCtxKey{}, tree.RestoreCloneLevelTable)
+		err := reCreateTableWithPitr(restoreCtx, "", bh, pitrName, ts, &tableInfo{dbName: dbName, tblName: tblName})
+		require.ErrorContains(t, err, "can not restore table 'app.parent' referenced by some foreign key constraint")
+		require.Equal(t, []string{tableReferences}, bh.executedSQLs)
+	})
+
+	t.Run("table replacement propagates catalog errors", func(t *testing.T) {
+		bh := &backgroundExecTest{}
+		bh.init()
+		catalogErr := errors.New("live foreign key lookup failed")
+		bh.sql2err[tableReferences] = catalogErr
+		restoreCtx := context.WithValue(ctx, tree.CloneLevelCtxKey{}, tree.RestoreCloneLevelTable)
+		err := reCreateTableWithPitr(restoreCtx, "", bh, pitrName, ts, &tableInfo{dbName: dbName, tblName: tblName})
+		require.ErrorIs(t, err, catalogErr)
+		require.Equal(t, []string{tableReferences}, bh.executedSQLs)
+	})
+
+	t.Run("table cleanup rejects a referenced table before drop", func(t *testing.T) {
+		bh := &backgroundExecTest{}
+		bh.init()
+		// The restore target references one table and is itself referenced by another.
+		dependencies := "select db_name, table_name, refer_db_name, refer_table_name from mo_catalog.mo_foreign_keys where db_name = 'app' and table_name = 'parent'"
+		tableInfo := buildTableInfoListSQL(dbName, tblName, timestamp.Timestamp{}, sysAccountID)
+		createTable := "show create table `app`.`parent`"
+		bh.sql2result[dependencies] = newMrsForRestoreStringRows(
+			[]string{"db_name", "table_name", "refer_db_name", "refer_table_name"},
+			[][]interface{}{{dbName, tblName, dbName, "grandparent"}})
+		bh.sql2result[tableInfo] = newMrsForRestoreStringRows(
+			[]string{"relname", "table_type", "relkind", "viewdef"}, [][]interface{}{{tblName, "BASE TABLE", "r", ""}})
+		bh.sql2result[createTable] = newMrsForRestoreStringRows(
+			[]string{"Table", "Create Table"}, [][]interface{}{{tblName, "create table parent (id int primary key)"}})
+		bh.sql2result[tableReferences] = newMrsForRestoreStringRows([]string{"db_name"}, [][]interface{}{{"other_db"}})
+
+		err := deleteCurFkTableInPitrRestore(ctx, "", bh, pitrName, dbName, tblName)
+		require.ErrorContains(t, err, "can not restore table 'app.parent' referenced by some foreign key constraint")
+		require.Equal(t, []string{dependencies, tableInfo, createTable, tableReferences}, bh.executedSQLs)
+	})
+}
+
 func Test_checkPitrInValidDurtion(t *testing.T) {
 	t.Run("check pitr unit is h", func(t *testing.T) {
 		pitr := &pitrRecord{
