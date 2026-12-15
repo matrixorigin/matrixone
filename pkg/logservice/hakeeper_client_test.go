@@ -1991,3 +1991,50 @@ func TestAllocateIDRejectsInvalidBatchWithoutCaching(t *testing.T) {
 		}
 	}
 }
+
+func TestAllocateIDCancellationDuringWrite(t *testing.T) {
+	runServiceTest(t, true, true, func(t *testing.T, s *Service) {
+		proceedHAKeeperToRunning(t, s.store)
+		entered, release := make(chan struct{}), make(chan struct{})
+		block := sync.OnceFunc(func() {
+			close(entered)
+			<-release
+		})
+		filter := morpc.WithBackendFilter(func(msg morpc.Message, _ string) bool {
+			if r, ok := msg.(*RPCRequest); ok && r.Method == pb.CN_ALLOCATE_ID {
+				block()
+			}
+			return true
+		})
+		ctx, stop := context.WithTimeout(t.Context(), testIOTimeout)
+		defer stop()
+		c, err := NewCNHAKeeperClient(SetBackendOptions(ctx, filter), "", HAKeeperClientConfig{
+			ServiceAddresses: []string{s.cfg.LogServiceServiceAddr()},
+		})
+		require.NoError(t, err)
+		defer func() { assert.NoError(t, c.Close()) }()
+		resume := sync.OnceFunc(func() { close(release) })
+		defer resume()
+
+		call, cancel := context.WithCancel(ctx)
+		defer cancel()
+		done := make(chan error, 1)
+		go func() { _, err := c.AllocateIDByKey(call, "key"); done <- err }()
+		select {
+		case <-entered:
+		case <-ctx.Done():
+			t.Fatal("allocation did not reach the writer")
+		}
+		cancel()
+		select {
+		case err := <-done:
+			require.ErrorIs(t, err, context.Canceled)
+		case <-ctx.Done():
+			t.Fatal("allocation waited for the writer after cancellation")
+		}
+		resume()
+		id, err := c.AllocateIDByKey(ctx, "key")
+		require.NoError(t, err)
+		require.Positive(t, id)
+	})
+}

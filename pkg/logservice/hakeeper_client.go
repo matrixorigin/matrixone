@@ -1426,6 +1426,9 @@ func (c *hakeeperClient) sendCNAllocateIDWithRequestID(
 			RequestID: requestID,
 		},
 	}
+	// The allocation owns its request and borrows no mutable caller data.
+	// Let the writer release it so cancellation need not wait for a write.
+	ctx = morpc.WithRequestRelease(ctx, releaseRPCRequest)
 	resp, err := c.request(ctx, req)
 	if err != nil {
 		return 0, err
@@ -1590,6 +1593,7 @@ func (c *hakeeperClient) request(ctx context.Context, req pb.Request) (pb.Respon
 	r.Request = req
 	future, err := c.client.Send(ctx, c.addr, r)
 	if err != nil {
+		r.Release()
 		return pb.Response{}, normalizeHAKeeperClientError(ctx, err)
 	}
 	defer future.Close()
