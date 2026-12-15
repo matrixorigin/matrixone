@@ -297,8 +297,13 @@ func (s *Scope) resetForReuse(c *Compile) (err error) {
 	s.resourceExecutedLocally = false
 
 	if err = vm.HandleAllOp(s.RootOp, func(parentOp vm.Operator, op vm.Operator) error {
-		if op.OpType() == vm.Output {
-			op.(*output.Output).Func = c.resultWriter()
+		switch op := op.(type) {
+		case *output.Output:
+			op.Func = c.resultWriter()
+		case *group.MergeGroup:
+			// A scan fallback on the next snapshot may not install new partials.
+			op.PartialResults = nil
+			op.PartialResultTypes = nil
 		}
 		return nil
 	}); err != nil {
@@ -330,9 +335,6 @@ func (s *Scope) resetForReuse(c *Compile) (err error) {
 
 	// Reset StarCount cache so next run re-executes StarCount with new snapshot.
 	s.StarCountOnly = false
-	if s.StarCountMergeGroup != nil {
-		s.StarCountMergeGroup.PartialResults = nil
-	}
 
 	return nil
 }
@@ -1883,7 +1885,6 @@ func (s *Scope) aggOptimize(c *Compile, rel engine.Relation, ctx context.Context
 						s.NodeInfo.Data = remaining
 						mergeGroup.PartialResults = []any{rows}
 						mergeGroup.PartialResultTypes = []types.T{types.T_int64}
-						s.StarCountMergeGroup = mergeGroup
 						if onSealedRows != nil {
 							onSealedRows(rows)
 						}
@@ -1907,7 +1908,6 @@ func (s *Scope) aggOptimize(c *Compile, rel engine.Relation, ctx context.Context
 				partialResultTypes := []types.T{types.T_int64}
 				mergeGroup.PartialResults = partialResults
 				mergeGroup.PartialResultTypes = partialResultTypes
-				s.StarCountMergeGroup = mergeGroup
 				s.StarCountOnly = true
 				return nil
 			}
