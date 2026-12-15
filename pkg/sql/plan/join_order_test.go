@@ -90,6 +90,39 @@ func TestJoinSideIncludesListReferences(t *testing.T) {
 	}
 }
 
+func TestBatchPairFilterEligibility(t *testing.T) {
+	for _, tc := range []struct {
+		filter string
+		batch  bool
+	}{
+		{"cast(nextval('s') as signed) < 0", true},
+		{"cast(nextval('s') as signed) % 2 = 1", true},
+		{"rand() < 0.5e0", true},
+		{"cast(nextval('s') as signed) = l.o_orderkey", false},
+		{"nextval('s') = nextval('s')", false},
+		{"nextval('s') = currval('s')", false},
+		{"cast(concat('bad', nextval('s')) as signed) < 0", false},
+	} {
+		t.Run(tc.filter, func(t *testing.T) {
+			p, err := runOneStmt(NewMockOptimizer(false), t,
+				"select count(r.o_orderkey) from tpch.orders l left join tpch.orders r "+
+					"on l.o_orderkey=r.o_orderkey and "+tc.filter)
+			require.NoError(t, err)
+			q := p.GetQuery()
+			var filters []*plan.Expr
+			for id := range cteReachablePlanNodes(q) {
+				for _, cond := range q.Nodes[id].OnList {
+					if HashJoinKeySide(cond) < 0 {
+						filters = append(filters, cond)
+					}
+				}
+			}
+			require.Len(t, filters, 1)
+			require.Equal(t, tc.batch, CanBatchPairFilter(filters[0]))
+		})
+	}
+}
+
 func TestHasColExprRejectsMixedInputs(t *testing.T) {
 	col := func(pos int32) *plan.Expr {
 		return &plan.Expr{Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: pos}}}

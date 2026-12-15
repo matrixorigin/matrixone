@@ -574,6 +574,30 @@ func (ctr *container) probe(hashJoin *HashJoin, proc *process.Process, result *v
 	}
 	var localAreas [8]outputArea
 	areas := ctr.outputAreas(localAreas[:0], ctr.checkBuildArea || ctr.checkProbeArea)
+	// Only regular outer joins visit every candidate pair. A byte-limited
+	// output can suspend mid-block, before all generated values are consumed.
+	batchPairs := residual && (hashJoin.IsLeftOuter() || hashJoin.IsRightOuter()) &&
+		ctr.outputTarget == 0 && len(areas) == 0 && plan2.CanBatchPairFilter(hashJoin.NonEqCond)
+	var pairFilter vector.FunctionParameterWrapper[bool]
+	var next, count int
+	matches := func(row, idx1, idx2 int64) (bool, error) {
+		if !batchPairs {
+			return ctr.evalNonEqCondition(ctr.leftBat, row, proc, idx1, idx2)
+		}
+		if next == count {
+			count = ctr.pairBatchSize(outputLimit - resRowCnt)
+			ctr.joinBats[0].SetRowCount(count)
+			vec, err := ctr.nonEqCondExec.Eval(proc, ctr.joinBats[:1], nil)
+			if err != nil {
+				return false, err
+			}
+			pairFilter = vector.GenerateFunctionFixedTypeParameter[bool](vec)
+			next = 0
+		}
+		keep, null := pairFilter.GetValue(uint64(next))
+		next++
+		return keep && !null, nil
+	}
 	full := false
 	emit := func(row outputRow) error {
 		if len(areas) > 0 && !areas.reserve(hashJoin.ResultCols, row, outputRow{}, resRowCnt > 0) {
@@ -597,13 +621,12 @@ func (ctr *container) probe(hashJoin *HashJoin, proc *process.Process, result *v
 		switch ctr.probeState {
 		case psNextBatch:
 			if ctr.lastIdx < leftRowCnt {
-				hashBatch := min(leftRowCnt-ctr.lastIdx, hashmap.UnitLimit)
-				var err error
-				ctr.vs, ctr.zvs, err = ctr.itr.Find(
-					ctr.lastIdx,
-					hashBatch,
-					ctr.eqCondVecs,
-				)
+				remaining := leftRowCnt - ctr.lastIdx
+				if batchPairs && remaining > hashmap.UnitLimit {
+					err = ctr.findPairLookups(min(remaining, colexec.DefaultBatchSize))
+				} else {
+					ctr.vs, ctr.zvs, err = ctr.itr.Find(ctr.lastIdx, min(remaining, hashmap.UnitLimit), ctr.eqCondVecs)
+				}
 				if err != nil {
 					return err
 				}
@@ -611,8 +634,8 @@ func (ctr *container) probe(hashJoin *HashJoin, proc *process.Process, result *v
 					if err := ctr.copyUniqueLeftBuildColumns(hashJoin, proc); err != nil {
 						return err
 					}
-					ctr.lastIdx += hashBatch
-					resRowCnt += hashBatch
+					ctr.lastIdx += len(ctr.vs)
+					resRowCnt += len(ctr.vs)
 					continue
 				}
 				ctr.vsIdx = 0
@@ -695,7 +718,7 @@ func (ctr *container) probe(hashJoin *HashJoin, proc *process.Process, result *v
 						ctr.rightRowsMatched.Add(uint64(idx))
 					}
 				} else {
-					ok, err := ctr.evalNonEqCondition(ctr.leftBat, row, proc, idx1, idx2)
+					ok, err := matches(row, idx1, idx2)
 					if err != nil {
 						return err
 					}
@@ -816,7 +839,7 @@ func (ctr *container) probe(hashJoin *HashJoin, proc *process.Process, result *v
 				for _, sel := range sels {
 					ctr.sels = ctr.sels[1:]
 					idx1, idx2 := ctr.locateBuildRow(int64(sel))
-					ok, err := ctr.evalNonEqCondition(ctr.leftBat, row, proc, idx1, idx2)
+					ok, err := matches(row, idx1, idx2)
 					if err != nil {
 						return err
 					}
@@ -1126,6 +1149,45 @@ func (ctr *container) locateBuildRow(ordinal int64) (int64, int64) {
 		return ctr.mp.LocateBatchRow(ordinal)
 	}
 	return ordinal / colexec.DefaultBatchSize, ordinal % colexec.DefaultBatchSize
+}
+
+// Find reuses its result slices and is limited to hashmap.UnitLimit rows.
+// Collect a vector of lookups so that limit does not become the SQL function
+// batch size. Only the lookup results are copied, never the input columns.
+func (ctr *container) findPairLookups(n int) error {
+	if ctr.lookups == nil {
+		ctr.lookups = new(pairLookups)
+	}
+	ctr.vs, ctr.zvs = ctr.lookups.values[:n], ctr.lookups.valid[:n]
+	for start := 0; start < n; start += hashmap.UnitLimit {
+		v, z, err := ctr.itr.Find(ctr.lastIdx+start, min(n-start, hashmap.UnitLimit), ctr.eqCondVecs)
+		if err != nil {
+			return err
+		}
+		copy(ctr.vs[start:], v)
+		copy(ctr.zvs[start:], z)
+	}
+	return nil
+}
+
+// The caller has consumed the current hit from sels. Count it and the
+// remaining candidates in this lookup block. Reserve an output slot for
+// each miss without evaluating the predicate for that row.
+func (ctr *container) pairBatchSize(capacity int) int {
+	n := 1
+	if !ctr.probeHashOnPK {
+		n += len(ctr.sels)
+	}
+	for i := ctr.vsIdx; i < len(ctr.vs) && n < capacity; i++ {
+		if ctr.zvs[i] == 0 || ctr.vs[i] == 0 {
+			capacity--
+		} else if ctr.probeHashOnPK {
+			n++
+		} else {
+			n += len(ctr.mp.GetSels(ctr.vs[i] - 1))
+		}
+	}
+	return min(n, capacity)
 }
 
 func (ctr *container) evalNonEqCondition(bat *batch.Batch, row int64, proc *process.Process, idx1, idx2 int64) (bool, error) {

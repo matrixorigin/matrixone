@@ -91,6 +91,11 @@ insert into dst select result, nextval('large_seq'), currval('large_seq'), lastv
 select count(*), count(distinct n), min(n), max(n), sum(if(n=c,0,1)), sum(if(n=l,0,1)) from dst;
 select currval('large_seq') as c, lastval() as l;
 
+-- 16,385 candidate pairs cross lookup and output boundaries. Key 3 is unmatched.
+create sequence hit_seq start 1;
+select count(*) as n, count(r.k) as kept from src l left join dst r on l.k=if(r.k<16385,1,2) and cast(nextval('hit_seq') as signed)%2=1;
+select nextval('hit_seq') as v;
+
 -- The filter sees the final allocation, not the last value of each input batch.
 select count(*) as matches_found from (select distinct k,nextval('large_seq') as x from dst) d where x = currval('large_seq');
 select nextval('large_seq') as v;

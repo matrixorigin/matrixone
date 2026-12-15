@@ -304,6 +304,60 @@ func (builder *QueryBuilder) markPredicatesNeverUnknown(left, right int32, predi
 	return true
 }
 
+// CanBatchPairFilter requires a single generator and no input columns.
+// Multiple calls would change evaluation order. A fallible wrapper could
+// also hide the first pair's error behind a later sequence exhaustion.
+func CanBatchPairFilter(expr *plan.Expr) bool {
+	generator := false
+	var visit func(*plan.Expr) bool
+	visit = func(e *plan.Expr) bool {
+		if lit := e.GetLit(); lit != nil {
+			return lit.Src == nil
+		}
+		f := e.GetF()
+		if f == nil || f.Func == nil {
+			return false
+		}
+		id, overload := function.DecodeOverloadID(f.Func.Obj)
+		switch id {
+		case function.NEXTVAL, function.RANDOM, function.UUID:
+			if generator {
+				return false
+			}
+			generator = true
+		case function.CAST:
+			if len(f.Args) != 2 || f.Args[1].GetT() == nil {
+				return false
+			}
+			// NEXTVAL returns the decimal text of a signed or unsigned integer.
+			// Explicit 64-bit casts accept both domains, including signed wrap.
+			src, _ := function.DecodeOverloadID(f.Args[0].GetF().GetFunc().GetObj())
+			target := types.T(e.Typ.Id)
+			sequenceCast := src == function.NEXTVAL && overload == 1 &&
+				(target == types.T_int64 || target == types.T_uint64)
+			return (sequenceCast || paginationCastConversionSafe(e) || paginationIntegerLiteralCastSafe(e)) && visit(f.Args[0])
+		case function.MOD:
+			if len(f.Args) != 2 || !types.T(e.Typ.Id).IsInteger() ||
+				f.Args[1].GetLit() == nil || !isPositiveIntegerLiteral(f.Args[1].GetLit()) {
+				return false
+			}
+		case function.IFF, function.CASE, function.COALESCE:
+			return false
+		default:
+			if !paginationBooleanOperator(f.Func.ObjName) || function.EvaluationCountMatters(f.Func.Obj) {
+				return false
+			}
+		}
+		for _, arg := range f.Args {
+			if !visit(arg) {
+				return false
+			}
+		}
+		return true
+	}
+	return visit(expr) && generator
+}
+
 // CanBatchProbeFilter accepts only probe-local, repeatable predicates.
 // A parameter conversion may fail, so evaluate only after the first hit.
 func CanBatchProbeFilter(expr *plan.Expr) bool {

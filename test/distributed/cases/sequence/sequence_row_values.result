@@ -155,6 +155,13 @@ select count(*), count(distinct n), min(n), max(n), sum(if(n=c,0,1)), sum(if(n=l
 select currval('large_seq') as c, lastval() as l;
 ➤ c[12,-1,0]  ¦  l[12,-1,0]  𝄀
 16385  ¦  16385
+create sequence hit_seq start 1;
+select count(*) as n, count(r.k) as kept from src l left join dst r on l.k=if(r.k<16385,1,2) and cast(nextval('hit_seq') as signed)%2=1;
+➤ n[-5,64,0]  ¦  kept[-5,64,0]  𝄀
+8194  ¦  8193
+select nextval('hit_seq') as v;
+➤ v[12,-1,0]  𝄀
+16386
 select count(*) as matches_found from (select distinct k,nextval('large_seq') as x from dst) d where x = currval('large_seq');
 ➤ matches_found[-5,64,0]  𝄀
 1
