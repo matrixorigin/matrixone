@@ -112,18 +112,77 @@ func integerExpressionBoundsWithColumns(expr *plan.Expr, columns integerColumnRa
 		if !leftOK || !rightOK {
 			return integerExpressionRange{}, false
 		}
-		var result integerExpressionRange
-		switch {
-		case fid == function.PLUS && item.F.Func.ObjName == "+":
-			result = integerExpressionRange{new(big.Int).Add(left.min, right.min), new(big.Int).Add(left.max, right.max)}
-		case fid == function.MINUS && item.F.Func.ObjName == "-":
-			result = integerExpressionRange{new(big.Int).Sub(left.min, right.max), new(big.Int).Sub(left.max, right.min)}
-		default:
-			return integerExpressionRange{}, false
-		}
-		return result, result.within(domain)
+		return integerAddSubBounds(fid, item.F.Func.ObjName, left, right, domain)
 	}
 	return integerExpressionRange{}, false
+}
+
+func integerAddSubBounds(fid int32, name string, left, right, domain integerExpressionRange) (integerExpressionRange, bool) {
+	var result integerExpressionRange
+	switch {
+	case fid == function.PLUS && name == "+":
+		result = integerExpressionRange{new(big.Int).Add(left.min, right.min), new(big.Int).Add(left.max, right.max)}
+	case fid == function.MINUS && name == "-":
+		result = integerExpressionRange{new(big.Int).Sub(left.min, right.max), new(big.Int).Sub(left.max, right.min)}
+	default:
+		return integerExpressionRange{}, false
+	}
+	return result, result.within(domain)
+}
+
+// Never mutate endpoints shared by different projection references.
+func (r integerExpressionRange) union(other integerExpressionRange) integerExpressionRange {
+	if r.min == nil {
+		return other
+	}
+	if other.min == nil {
+		return r
+	}
+	if other.min.Cmp(r.min) < 0 {
+		r.min = other.min
+	}
+	if other.max.Cmp(r.max) > 0 {
+		r.max = other.max
+	}
+	return r
+}
+
+// The operands have already been proved safe. Check the current operation
+// against its bound execution type without descending into them again.
+func groupingIntegerBounds(key *plan.Expr, left, right integerExpressionRange) (integerExpressionRange, bool) {
+	domain, ok := integerTypeRange(types.T(key.Typ.Id))
+	if !ok || left.min == nil {
+		return integerExpressionRange{}, false
+	}
+	fn := key.GetF()
+	id, _ := function.DecodeOverloadID(fn.Func.Obj)
+	switch {
+	case id == function.CAST && fn.Func.ObjName == "cast":
+		return left, len(fn.Args) == 2 && fn.Args[1].GetT() != nil && fn.Args[1].Typ.Id == key.Typ.Id && left.within(domain)
+	case id == function.ABS && fn.Func.ObjName == "abs" && len(fn.Args) == 1:
+		// The absolute value of the most negative signed integer may overflow.
+		lo, hi := new(big.Int).Abs(left.min), new(big.Int).Abs(left.max)
+		if lo.Cmp(hi) > 0 {
+			lo, hi = hi, lo
+		}
+		if left.min.Sign() <= 0 && left.max.Sign() >= 0 {
+			lo.SetInt64(0)
+		}
+		return integerExpressionRange{lo, hi}, hi.Cmp(domain.max) <= 0
+	case len(fn.Args) != 2 || right.min == nil:
+		return integerExpressionRange{}, false
+	case id == function.MULTI && fn.Func.ObjName == "*":
+		// The extrema of a product over two intervals occur at the corners.
+		v := new(big.Int).Mul(left.min, right.min)
+		product := integerExpressionRange{v, v}
+		for _, pair := range [][2]*big.Int{{left.min, right.max}, {left.max, right.min}, {left.max, right.max}} {
+			v = new(big.Int).Mul(pair[0], pair[1])
+			product = product.union(integerExpressionRange{v, v})
+		}
+		return product, product.within(domain)
+	default:
+		return integerAddSubBounds(id, fn.Func.ObjName, left, right, domain)
+	}
 }
 
 func correlatedSetExpressionSafe(expr *plan.Expr) bool {

@@ -242,6 +242,32 @@ func TestTimestamp_TruncateToScale(t *testing.T) {
 	require.Equal(t, int64(TimestampMinValue+130000), int64(truncated)) // rounds up to .13
 }
 
+func TestTimestampAndDatetimeTruncateToScaleWithoutRounding(t *testing.T) {
+	ts := FromClockUTC(2024, 1, 1, 23, 59, 59, 0)
+	dt := ts.ToDatetime(time.UTC)
+	fractionalTimestamp := ts + 999_999
+	fractionalDatetime := dt + 999_999
+	for _, tc := range []struct {
+		scale        int32
+		wantFraction int64
+	}{
+		{-1, 0},
+		{0, 0},
+		{1, 900_000},
+		{2, 990_000},
+		{3, 999_000},
+		{4, 999_900},
+		{5, 999_990},
+		{6, 999_999},
+		{7, 999_999},
+	} {
+		require.Equal(t, ts+Timestamp(tc.wantFraction), fractionalTimestamp.TruncateToScaleWithoutRounding(tc.scale), "scale %d", tc.scale)
+		require.Equal(t, dt+Datetime(tc.wantFraction), fractionalDatetime.TruncateToScaleWithoutRounding(tc.scale), "scale %d", tc.scale)
+		require.Equal(t, ZeroTimestamp, ZeroTimestamp.TruncateToScaleWithoutRounding(tc.scale))
+		require.Equal(t, ZeroDatetime, ZeroDatetime.TruncateToScaleWithoutRounding(tc.scale))
+	}
+}
+
 // TestTimestamp_String2_NoNewline tests that String2 output does not contain newline characters
 // This test ensures the fix for the String2 formatting bug (removing newline from %06d\n)
 func TestTimestamp_String2_NoNewline(t *testing.T) {
