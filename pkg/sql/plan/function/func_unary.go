@@ -1017,6 +1017,54 @@ func JsonUnquote(ivecs []*vector.Vector, result vector.FunctionResultWrapper, pr
 	return opUnaryBytesToStrWithErrorCheck(ivecs, result, proc, length, fSingle, selectList)
 }
 
+// Preserve v4.2.9 rune decoding and escaping for stored expressions.
+func quoteStringLegacy(str string) string {
+	var result strings.Builder
+	result.WriteByte('\'')
+
+	for _, r := range str {
+		switch r {
+		case '\'':
+			// Escape single quote by doubling it
+			result.WriteString("''")
+		case '\\':
+			// Escape backslash
+			result.WriteString("\\\\")
+		case '\n':
+			// Escape newline
+			result.WriteString("\\n")
+		case '\r':
+			// Escape carriage return
+			result.WriteString("\\r")
+		case '\t':
+			// Escape tab
+			result.WriteString("\\t")
+		case '\x00':
+			// Escape null byte
+			result.WriteString("\\0")
+		case '\x1a':
+			// Escape Ctrl+Z (EOF in Windows)
+			result.WriteString("\\Z")
+		default:
+			// Write the character as-is
+			result.WriteRune(r)
+		}
+	}
+
+	result.WriteByte('\'')
+	return result.String()
+}
+
+// QuoteLegacy propagates SQL NULL via opUnaryBytesToBytes. STRICT is
+// function-wide and cannot be set for newly bound QUOTE calls.
+func QuoteLegacy(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+	return opUnaryBytesToBytes(ivecs, result, proc, length, func(v []byte) []byte {
+		str := functionUtil.QuickBytesToStr(v)
+		quoted := quoteStringLegacy(str)
+		return functionUtil.QuickStrToBytes(quoted)
+	}, selectList)
+}
+
 // QuoteString quotes a byte string as a MySQL SQL literal.
 func QuoteString(str string) string {
 	var quoted strings.Builder
