@@ -3477,6 +3477,49 @@ func TestBuiltInCurrentTimeNoArgDefaultsToZeroFSP(t *testing.T) {
 	}
 }
 
+func TestBuiltInCurrentTimePrecisionValidation(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	proc.Base.UnixTime = 1704150245123456789
+	loc := time.FixedZone("current_time_test", 8*60*60)
+	proc.GetSessionInfo().TimeZone = loc
+
+	for _, name := range []string{"curtime", "current_time"} {
+		for _, scale := range []int64{-1, 0, 6, 7, 2147483648} {
+			t.Run(fmt.Sprintf("%s/%d", name, scale), func(t *testing.T) {
+				input, err := vector.NewConstFixed(types.T_int64.ToType(), scale, 1, proc.Mp())
+				require.NoError(t, err)
+				defer input.Free(proc.Mp())
+				fn, err := GetFunctionByName(proc.Ctx, name, []types.Type{types.T_int64.ToType()})
+				require.NoError(t, err)
+				out, err := RunFunctionDirectly(proc, fn.GetEncodedOverloadID(), []*vector.Vector{input}, 1)
+				if out != nil {
+					defer out.Free(proc.Mp())
+				}
+
+				if scale > 6 {
+					require.Error(t, err)
+					require.True(t, moerr.IsMoErrCode(err, moerr.ErrTooBigPrecision), err)
+					sqlErr := moerr.DowncastError(err)
+					require.Equal(t, moerr.ER_TOO_BIG_PRECISION, sqlErr.MySQLCode())
+					require.Equal(t, "42000", sqlErr.SqlState())
+					require.EqualError(t, err, fmt.Sprintf("Too-big precision %d specified for 'curtime'. Maximum is 6.", scale))
+					return
+				}
+
+				require.NoError(t, err)
+				wantScale := int32(scale)
+				if wantScale < 0 {
+					wantScale = 0
+				}
+				require.Equal(t, types.New(types.T_time, 0, wantScale), *out.GetType())
+				want := types.UnixNanoToTimestamp(proc.GetUnixTime()).TruncateToScale(wantScale).ToDatetime(loc).ToTime(wantScale)
+				require.Equal(t, want, vector.MustFixedColWithTypeCheck[types.Time](out)[0])
+			})
+		}
+	}
+}
+
 func TestTimestampFunctionsIgnoreNullPrecisionValue(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	defer proc.Free()

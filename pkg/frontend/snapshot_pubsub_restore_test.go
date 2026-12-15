@@ -187,10 +187,12 @@ func TestSnapshotDatabaseWorkerReportsRecreation(t *testing.T) {
 	for _, tc := range []struct {
 		name, failSQL string
 		externalFK    bool
+		bulkRestore   bool
 		wantRecreated bool
 	}{
 		{name: "recreated", wantRecreated: true},
-		{name: "external_fk_skipped", externalFK: true},
+		{name: "explicit_external_fk_rejected", externalFK: true},
+		{name: "bulk_external_fk_skipped", externalFK: true, bulkRestore: true},
 		{name: "master_check_failed", failSQL: masterSQL},
 		{name: "drop_failed", failSQL: dropDatabaseIfExistsSQL(db)},
 		{name: "create_failed", failSQL: createDatabaseIfNotExistsSQL(db)},
@@ -208,11 +210,18 @@ func TestSnapshotDatabaseWorkerReportsRecreation(t *testing.T) {
 			if tc.failSQL != "" {
 				bh.sql2err[tc.failSQL] = failure
 			}
-			recreated, err := restoreToDatabase(ctx, "", bh, "s", db, 0, map[string]*tableInfo{}, map[string]*tableInfo{}, ts, 0, false, nil, newPartialRestoreSource(nil))
-			if tc.failSQL == "" {
-				require.NoError(t, err)
-			} else {
+			var source *partialRestoreSource
+			if !tc.bulkRestore {
+				source = newPartialRestoreSource(nil)
+			}
+			recreated, err := restoreToDatabase(ctx, "", bh, "s", db, 0, map[string]*tableInfo{}, map[string]*tableInfo{}, ts, 0, false, nil, source)
+			switch {
+			case tc.externalFK && !tc.bulkRestore:
+				require.ErrorContains(t, err, "referenced by a foreign key constraint from another database")
+			case tc.failSQL != "":
 				require.ErrorIs(t, err, failure)
+			default:
+				require.NoError(t, err)
 			}
 			require.Equal(t, tc.wantRecreated, recreated)
 			if tc.externalFK {

@@ -1,0 +1,55 @@
+select timestampdiff(MONTH, date '2023-02-28', date '2024-02-29') as months,
+timestampdiff(QUARTER, date '2023-02-28', date '2024-02-29') as quarters,
+timestampdiff(YEAR, date '2023-02-28', date '2024-02-29') as years;
+➤ months[-5,64,0]  ¦  quarters[-5,64,0]  ¦  years[-5,64,0]  𝄀
+12  ¦  4  ¦  1
+select timestampdiff(MONTH, date '2024-02-29', date '2023-02-28') as months,
+timestampdiff(QUARTER, date '2024-02-29', date '2023-02-28') as quarters,
+timestampdiff(YEAR, date '2024-02-29', date '2023-02-28') as years;
+➤ months[-5,64,0]  ¦  quarters[-5,64,0]  ¦  years[-5,64,0]  𝄀
+-12  ¦  -4  ¦  -1
+select timestampdiff(MONTH, cast('2024-02-29 00:00:00.000000' as datetime(6)),
+cast('2025-02-28 00:00:00.000000' as datetime(6))) as months,
+timestampdiff(QUARTER, cast('2024-02-29 00:00:00.000000' as datetime(6)),
+cast('2025-02-28 00:00:00.000000' as datetime(6))) as quarters,
+timestampdiff(YEAR, cast('2024-02-29 00:00:00.000000' as datetime(6)),
+cast('2025-02-28 00:00:00.000000' as datetime(6))) as years;
+➤ months[-5,64,0]  ¦  quarters[-5,64,0]  ¦  years[-5,64,0]  𝄀
+11  ¦  3  ¦  0
+select timestampdiff(MONTH, cast('2025-02-28 00:00:00.000000' as datetime(6)),
+cast('2024-02-29 00:00:00.000000' as datetime(6))) as months,
+timestampdiff(QUARTER, cast('2025-02-28 00:00:00.000000' as datetime(6)),
+cast('2024-02-29 00:00:00.000000' as datetime(6))) as quarters,
+timestampdiff(YEAR, cast('2025-02-28 00:00:00.000000' as datetime(6)),
+cast('2024-02-29 00:00:00.000000' as datetime(6))) as years;
+➤ months[-5,64,0]  ¦  quarters[-5,64,0]  ¦  years[-5,64,0]  𝄀
+-11  ¦  -3  ¦  0
+select timestampdiff(MONTH, cast('2024-01-15 12:34:56.000001' as datetime(6)),
+cast('2025-01-15 12:34:56.000000' as datetime(6))) as months,
+timestampdiff(QUARTER, cast('2024-01-15 12:34:56.000001' as datetime(6)),
+cast('2025-01-15 12:34:56.000000' as datetime(6))) as quarters,
+timestampdiff(YEAR, cast('2024-01-15 12:34:56.000001' as datetime(6)),
+cast('2025-01-15 12:34:56.000000' as datetime(6))) as years;
+➤ months[-5,64,0]  ¦  quarters[-5,64,0]  ¦  years[-5,64,0]  𝄀
+11  ¦  3  ¦  0
+select timestampdiff(MONTH, cast('2025-01-15 12:34:56.000000' as datetime(6)),
+cast('2024-01-15 12:34:56.000001' as datetime(6))) as months,
+timestampdiff(QUARTER, cast('2025-01-15 12:34:56.000000' as datetime(6)),
+cast('2024-01-15 12:34:56.000001' as datetime(6))) as quarters,
+timestampdiff(YEAR, cast('2025-01-15 12:34:56.000000' as datetime(6)),
+cast('2024-01-15 12:34:56.000001' as datetime(6))) as years;
+➤ months[-5,64,0]  ¦  quarters[-5,64,0]  ¦  years[-5,64,0]  𝄀
+-11  ¦  -3  ¦  0
+select timestampdiff(MONTH, null, date '2024-01-01') as null_month,
+timestampdiff(QUARTER, date '2024-01-01', null) as null_quarter,
+timestampdiff(YEAR, null, cast('2024-01-01 00:00:00' as datetime(6))) as null_year;
+➤ null_month[-5,64,0]  ¦  null_quarter[-5,64,0]  ¦  null_year[-5,64,0]  𝄀
+null  ¦  null  ¦  null
+select timestampdiff(MONTH, cast('0000-00-00' as date), date '2024-01-01') as zero_date_first,
+timestampdiff(MONTH, date '2024-01-01', cast('0000-00-00' as date)) as zero_date_second,
+timestampdiff(MONTH, cast('0000-00-00 00:00:00' as datetime(6)),
+cast('2024-01-01 00:00:00' as datetime(6))) as zero_datetime_first,
+timestampdiff(MONTH, cast('2024-01-01 00:00:00' as datetime(6)),
+cast('0000-00-00 00:00:00' as datetime(6))) as zero_datetime_second;
+➤ zero_date_first[-5,64,0]  ¦  zero_date_second[-5,64,0]  ¦  zero_datetime_first[-5,64,0]  ¦  zero_datetime_second[-5,64,0]  𝄀
+null  ¦  null  ¦  null  ¦  null

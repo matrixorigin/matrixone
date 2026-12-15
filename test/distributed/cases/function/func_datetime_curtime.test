@@ -62,3 +62,20 @@ INSERT INTO t2 VALUES (1, CURTIME(0), CURTIME(3), CURTIME(6));
 SELECT id, t0, t3, t6 FROM t2;
 DROP TABLE t2;
 
+-- Explicit positive precision above 6 must match the sibling MySQL error contract.
+SELECT CURTIME(7);
+SELECT 'statement_after_error' AS recovery;
+SELECT CURRENT_TIME(7);
+SELECT CURTIME(2147483648);
+SELECT CURRENT_TIME(2147483648);
+
+-- Valid, omitted, NULL, and negative precision behavior remains unchanged.
+SELECT CURTIME(0) IS NOT NULL AS curtime_scale0;
+SELECT CURRENT_TIME(6) IS NOT NULL AS current_time_scale6;
+SELECT CURTIME() IS NOT NULL AS curtime_omitted;
+SELECT CURRENT_TIME IS NOT NULL AS current_time_omitted;
+SELECT CURTIME(NULL);
+SELECT CURRENT_TIME(NULL);
+SELECT CURTIME(-1);
+SELECT CURRENT_TIME(-1);
+

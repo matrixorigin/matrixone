@@ -800,7 +800,54 @@ func getUserDefinedFunctionInfos(
 			dbName:   dbName,
 		}
 	}
+	if err = fillTableUdfReturnDescriptors(ctx, bh, snapshot, dbName, functions); err != nil {
+		return nil, err
+	}
 	return functions, nil
+}
+
+// fillTableUdfReturnDescriptors copies the columns of table functions, which
+// only their return_descriptor holds. It reads that column only when the
+// database has a table function: tenants that predate the revision catalog
+// lack it.
+func fillTableUdfReturnDescriptors(
+	ctx context.Context,
+	bh BackgroundExec,
+	snapshot *plan.Snapshot,
+	dbName string,
+	functions []userDefinedFunctionDefinition,
+) error {
+	if !slices.ContainsFunc(functions, func(f userDefinedFunctionDefinition) bool {
+		return plan2.IsTableUdfRetType(f.retType)
+	}) {
+		return nil
+	}
+	queryCtx := ctx
+	sourceSnapshot := ""
+	if snapshot != nil {
+		if snapshot.TS != nil {
+			sourceSnapshot = moTimestampSQL(*snapshot.TS)
+		}
+		if snapshot.Tenant != nil {
+			queryCtx = defines.AttachAccountId(queryCtx, snapshot.Tenant.TenantID)
+		}
+	}
+	rows, err := getStringColsList(queryCtx, bh, fmt.Sprintf(
+		"select name, args, return_descriptor from mo_catalog.mo_user_defined_function%s where db = %s and retType like 'TABLE(%%'",
+		sourceSnapshot, quoteSQLStringLiteral(dbName)), 0, 1, 2)
+	if err != nil {
+		return err
+	}
+	descriptors := make(map[[2]string]string, len(rows))
+	for _, row := range rows {
+		descriptors[[2]string{row[0], row[1]}] = row[2]
+	}
+	for i := range functions {
+		if plan2.IsTableUdfRetType(functions[i].retType) {
+			functions[i].returnDescriptor = descriptors[[2]string{functions[i].name, functions[i].args}]
+		}
+	}
+	return nil
 }
 
 func getStoredProcedureInfos(
