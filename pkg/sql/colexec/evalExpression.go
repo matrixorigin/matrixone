@@ -572,7 +572,7 @@ func newExpressionExecutorWithAllocation(
 				}
 				parameters[i] = child
 			}
-			external, externalErr := newExternalRoutineEval(proc, routineCall, parameters, selection)
+			external, externalErr := newExternalRoutineValueEval(proc, routineCall, routineValuesOf(t.F), parameters, selection)
 			if externalErr != nil {
 				for _, parameter := range parameters {
 					if parameter != nil {
@@ -627,7 +627,11 @@ func newExpressionExecutorWithAllocation(
 				(function.IsTemporalTextDiagnosticCall(planExpr) && scope.temporalDiagnosticsPerRow(planExpr, deferDiagnostic))
 			executor.timeDependent = overload.IsRealTimeRelated()
 			executor.fid, _ = function.DecodeOverloadID(overloadID)
-			executor.evalFn, executor.resetFn, executor.freeFn, _ = overload.GetExecuteMethod()
+			executor.evalFn, executor.resetFn, executor.freeFn, _, err = overload.GetPlanExecuteMethod(t.F)
+			if err != nil {
+				executor.Free()
+				return nil, err
+			}
 		}
 		if err = executor.init(proc, len(t.F.Args), typ, selection); err != nil {
 			executor.Free()
