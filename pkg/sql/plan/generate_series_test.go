@@ -397,19 +397,21 @@ func TestTableFunctionInputDependency(t *testing.T) {
 			tableScans:     1,
 		},
 		{
-			name:           "JOIN right function with left expression is row dependent",
+			name:           "JOIN right function with left expression is APPLY",
 			sql:            "select * from nation n join generate_series(n.n_nationkey, n.n_nationkey + 1) g on n.n_nationkey = g.result",
 			functionName:   "generate_series",
-			dependsOnInput: true,
-			tableScans:     2,
+			dependsOnInput: false,
+			apply:          true,
+			tableScans:     1,
 		},
 		{
 			name: "JOIN chain discovers dependencies in the complete left subtree",
 			sql: "select * from nation n join region r on n.n_regionkey = r.r_regionkey " +
 				"join generate_series(r.r_regionkey, r.r_regionkey) g on r.r_regionkey = g.result",
 			functionName:   "generate_series",
-			dependsOnInput: true,
-			tableScans:     4,
+			dependsOnInput: false,
+			apply:          true,
+			tableScans:     2,
 		},
 		{
 			name:           "generic table function shares the source rule",

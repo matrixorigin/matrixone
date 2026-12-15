@@ -331,9 +331,9 @@ func TestConfigureGroupConcatTimeZone(t *testing.T) {
 
 	location := time.FixedZone("UTC+8", 8*60*60)
 	ConfigureGroupConcatTimeZone(agg, location)
-	require.Same(t, location, agg.(*groupConcatExec).timeZone)
+	require.Same(t, location, groupConcatOf(agg).timeZone)
 	ConfigureGroupConcatTimeZone(agg, nil)
-	require.Same(t, time.UTC, agg.(*groupConcatExec).timeZone)
+	require.Same(t, time.UTC, groupConcatOf(agg).timeZone)
 }
 
 func ptr[T any](v T) *T {

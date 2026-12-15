@@ -51,7 +51,7 @@ func validateByteDecode(ctx context.Context, v *IOVector, data []byte) error {
 		return moerr.NewInvalidInputNoCtx("byte decode requires one entry and no custom caches")
 	}
 	e := &v.Entries[0]
-	if e.Offset < 0 || e.Size <= 0 || e.Size != int64(len(data)) || e.ToCacheData == nil ||
+	if e.Offset < 0 || e.Size <= 0 || e.Size != int64(len(data)) || e.ToCacheData.Decode == nil ||
 		e.Data != nil || e.CachedData != nil || e.done || e.releaseData != nil || e.releaseCachedData != nil || e.decodeLease != nil ||
 		e.WriterForRead != nil || e.ReadCloserForRead != nil || e.ReaderForWrite != nil {
 		return moerr.NewInvalidInputNoCtx("invalid byte decode input or nonempty result entry")
@@ -67,7 +67,7 @@ func decodeEntryBytes(ctx context.Context, v *IOVector, data []byte, allocator C
 	var result fscache.Data
 	var err error
 	runCallerCode(ctx, func() {
-		result, err = e.ToCacheData(ctx, bytes.NewReader(data), data, e.allocatorForDecode(allocator))
+		result, err = e.ToCacheData.Decode(ctx, bytes.NewReader(data), data, e.allocatorForDecode(allocator))
 	})
 	if err == nil {
 		err = ctx.Err()
@@ -106,7 +106,7 @@ func (s *S3FS) DecodeFromBytes(ctx context.Context, v *IOVector, data []byte) (e
 	// A decode begun while its object is being deleted reads no cache, decodes its bytes
 	// outside the memory cache and caches nothing; one begun before holds the delete's
 	// completion until it ends.
-	deleting := s.ghosts.exist(key)
+	deleting := s.ghosts.exist(key) || s.cacheRetired(path.File)
 	v.resetCacheAdmission()
 	if deleting {
 		if s.memCache != nil {
@@ -115,6 +115,8 @@ func (s *S3FS) DecodeFromBytes(ctx context.Context, v *IOVector, data []byte) (e
 	} else if err = s.ReadCache(ctx, v); err != nil || v.allDone() {
 		return err
 	}
+	v.beginSourceRead(s.memCache)
+	defer v.releaseSourceRead()
 	var finish func()
 	if !deleting {
 		if finish, err = s.prepareSharedDecode(v); err != nil {
@@ -133,7 +135,7 @@ func (s *S3FS) DecodeFromBytes(ctx context.Context, v *IOVector, data []byte) (e
 	if err = decodeEntryBytes(ctx, v, data, s); err != nil {
 		return err
 	}
-	if s.memCache != nil && !deleting && !s.ghosts.exist(key) {
+	if s.memCache != nil && !deleting && !s.ghosts.exist(key) && !s.cacheRetired(path.File) {
 		err = s.memCache.Update(ctx, v, false)
 	}
 	return err

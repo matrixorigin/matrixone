@@ -113,7 +113,6 @@ func (r *chunkTopNReader) entry(offset, length, originSize uint32, algorithm uin
 	}
 	if column {
 		entry.ToCacheData = columnCacheConstructorFactory(int64(originSize), algorithm)
-		entry.ValidateCacheData = validateVectorCacheData
 		entry.DecodeSharing = fileservice.DecodeSharing{
 			Codec: "objectio-validated-column-v1", Parameters: [2]uint64{uint64(algorithm), uint64(originSize)},
 		}

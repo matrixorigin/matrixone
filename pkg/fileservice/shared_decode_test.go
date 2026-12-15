@@ -577,7 +577,7 @@ func TestS3FSSharedDecodeEligibility(t *testing.T) {
 		{"caller data", func(v *IOVector) { v.Entries[0].Data = []byte{1} }},
 		{"stream", func(v *IOVector) { var closer io.ReadCloser; v.Entries[0].ReadCloserForRead = &closer }},
 		{"writer", func(v *IOVector) { v.Entries[0].WriterForRead = io.Discard }},
-		{"no converter", func(v *IOVector) { v.Entries[0].ToCacheData = nil }},
+		{"no converter", func(v *IOVector) { v.Entries[0].ToCacheData = CacheDataConstructor{} }},
 		{"multiple marked entries", func(v *IOVector) { v.Entries = append(v.Entries, v.Entries[0]) }},
 		{"already done", func(v *IOVector) { v.Entries[0].done = true }},
 		{"custom cache", func(v *IOVector) { v.Caches = []IOVectorCache{nil} }},
@@ -610,6 +610,7 @@ func TestS3FSSelectedDecodeReadPaths(t *testing.T) {
 				t.Run(string(rune('0'+selected)), func(t *testing.T) {
 					if path == "stream" {
 						require.NoError(t, fs.diskCache.DeletePaths(ctx, []string{"columns"}))
+						fs.FlushCache(ctx)
 					}
 					var calls [3]int
 					makeVector := func() IOVector {
@@ -618,7 +619,7 @@ func TestS3FSSelectedDecodeReadPaths(t *testing.T) {
 							v.Policy = 0
 						}
 						for i := range v.Entries {
-							v.Entries[i].ToCacheData = func(ctx context.Context, _ io.Reader, data []byte, a CacheDataAllocator) (fscache.Data, error) {
+							v.Entries[i].ToCacheData.Decode = func(ctx context.Context, _ io.Reader, data []byte, a CacheDataAllocator) (fscache.Data, error) {
 								calls[i]++
 								return a.CopyToCacheData(ctx, data), nil
 							}
@@ -626,7 +627,7 @@ func TestS3FSSelectedDecodeReadPaths(t *testing.T) {
 						return v
 					}
 					read := func(v *IOVector) {
-						original := reflect.ValueOf(v.Entries[selected].ToCacheData).Pointer()
+						original := reflect.ValueOf(v.Entries[selected].ToCacheData.Decode).Pointer()
 						if path == "individual" {
 							finish, err := fs.prepareSharedDecode(v)
 							require.NoError(t, err)
@@ -640,7 +641,7 @@ func TestS3FSSelectedDecodeReadPaths(t *testing.T) {
 							}
 							require.NoError(t, fs.Read(ctx, v))
 						}
-						require.Equal(t, original, reflect.ValueOf(v.Entries[selected].ToCacheData).Pointer())
+						require.Equal(t, original, reflect.ValueOf(v.Entries[selected].ToCacheData.Decode).Pointer())
 					}
 					first, second := makeVector(), makeVector()
 					defer first.ReleaseReadResultOnError()
@@ -834,8 +835,8 @@ func TestS3FSSharedDecodeDiskFill(t *testing.T) {
 				return allocator.CopyToCacheData(ctx, data), nil
 			}
 			first, second = selectedDecodeVector(1), selectedDecodeVector(1)
-			first.Entries[1].ToCacheData = decode
-			second.Entries[1].ToCacheData = decode
+			first.Entries[1].ToCacheData.Decode = decode
+			second.Entries[1].ToCacheData.Decode = decode
 			beforeS3 := counters.FileService.S3.Get.Load()
 			beforeDisk := counters.FileService.Cache.Disk.Read.Load()
 			firstDone := make(chan error, 1)
@@ -920,9 +921,9 @@ func TestS3FSSharedDecodeDuringPrefetch(t *testing.T) {
 			v := selectedDecodeVector(column)
 			v.Entries = v.Entries[column : column+1]
 			defer v.ReleaseReadResultOnError()
-			v.Entries[0].ToCacheData = func(ctx context.Context, r io.Reader, data []byte, a CacheDataAllocator) (fscache.Data, error) {
+			v.Entries[0].ToCacheData.Decode = func(ctx context.Context, r io.Reader, data []byte, a CacheDataAllocator) (fscache.Data, error) {
 				calls.Add(1)
-				return CacheOriginalData(ctx, r, data, a)
+				return CacheOriginalData.Decode(ctx, r, data, a)
 			}
 			err := fs.Read(ctx, &v)
 			if err == nil && string(v.Entries[0].CachedData.Bytes()) != []string{"abc", "def"}[column] {
@@ -975,8 +976,11 @@ func TestS3FSSharedDecodeLateFollowerDeadline(t *testing.T) {
 		v := selectedDecodeVector(0)
 		v.Entries = v.Entries[:1]
 		defer v.ReleaseReadResultOnError()
+		source := beginCacheRead(&v, fs.memCache)
+		defer source.release()
 		leader, err := fs.decodedReads.acquireFill(decodedReadKey{
-			path: v.FilePath, size: 3, decoded: 3, policy: v.Policy, codec: v.Entries[0].DecodeSharing,
+			path: v.FilePath, size: 3, decoded: 3, policy: v.Policy,
+			codec: v.Entries[0].DecodeSharing, format: v.Entries[0].ToCacheData.Format, source: source,
 		}, true)
 		require.NoError(t, err)
 		defer leader.finish()
@@ -1040,8 +1044,8 @@ func TestS3FSSharedDecodeDiskFillFailureIsolation(t *testing.T) {
 				return allocator.CopyToCacheData(ctx, data), nil
 			}
 			first, second := selectedDecodeVector(1), selectedDecodeVector(1)
-			first.Entries[1].ToCacheData = leaderDecode
-			second.Entries[1].ToCacheData = followerDecode
+			first.Entries[1].ToCacheData.Decode = leaderDecode
+			second.Entries[1].ToCacheData.Decode = followerDecode
 			beforeDisk := counters.FileService.Cache.Disk.Read.Load()
 			beforeS3 := counters.FileService.S3.Get.Load()
 			leaderDone, followerDone := make(chan error, 1), make(chan error, 1)
@@ -1171,8 +1175,8 @@ func TestS3FSSharedDecodeDiskFillClose(t *testing.T) {
 		releaseVectors()
 	})
 	first, second = selectedDecodeVector(1), selectedDecodeVector(1)
-	first.Entries[1].ToCacheData = decode
-	second.Entries[1].ToCacheData = decode
+	first.Entries[1].ToCacheData.Decode = decode
+	second.Entries[1].ToCacheData.Decode = decode
 	firstDone := make(chan error, 1)
 	secondDone := make(chan error, 1)
 	workers.Add(1)
@@ -1249,10 +1253,10 @@ func TestS3FSSharedDecodeDiskFillSkipsColdPaths(t *testing.T) {
 			if tc.skipDisk {
 				v.Policy |= SkipDiskCacheReads
 			}
-			v.Entries[1].ToCacheData = func(ctx context.Context, r io.Reader, data []byte, allocator CacheDataAllocator) (fscache.Data, error) {
+			v.Entries[1].ToCacheData.Decode = func(ctx context.Context, r io.Reader, data []byte, allocator CacheDataAllocator) (fscache.Data, error) {
 				started.Do(func() { close(entered) })
 				<-release
-				return CacheOriginalData(ctx, r, data, allocator)
+				return CacheOriginalData.Decode(ctx, r, data, allocator)
 			}
 			var workers sync.WaitGroup
 			released := false
@@ -1336,7 +1340,7 @@ type failingDecodeCache struct {
 	calls int
 }
 
-func (f *failingDecodeCache) Set(context.Context, fscache.CacheKey, fscache.Data) (bool, error) {
+func (f *failingDecodeCache) Set(context.Context, fscache.CacheKey, fscache.Data, ...fscache.ReadVersion) (bool, error) {
 	f.calls++
 	return false, errors.New("injected cache update failure")
 }
@@ -1352,7 +1356,7 @@ func TestS3FSSelectedDecodeFailureIsolation(t *testing.T) {
 	for _, failed := range []int{0, 2} {
 		v := selectedDecodeVector(1)
 		t.Cleanup(v.ReleaseReadResultOnError)
-		v.Entries[failed].ToCacheData = func(context.Context, io.Reader, []byte, CacheDataAllocator) (fscache.Data, error) {
+		v.Entries[failed].ToCacheData.Decode = func(context.Context, io.Reader, []byte, CacheDataAllocator) (fscache.Data, error) {
 			return nil, errors.New("injected sibling failure")
 		}
 		require.ErrorContains(t, fs.Read(t.Context(), &v), "sibling failure")
@@ -1393,14 +1397,14 @@ func TestS3FSSelectedDecodeCloseDuringSibling(t *testing.T) {
 	unblockSibling := sync.OnceFunc(func() { close(unblock) })
 	t.Cleanup(unblockSibling)
 	v := selectedDecodeVector(1)
-	v.Entries[2].ToCacheData = func(ctx context.Context, r io.Reader, data []byte, a CacheDataAllocator) (fscache.Data, error) {
+	v.Entries[2].ToCacheData.Decode = func(ctx context.Context, r io.Reader, data []byte, a CacheDataAllocator) (fscache.Data, error) {
 		close(entered)
 		select {
 		case <-unblock:
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		}
-		return CacheOriginalData(ctx, r, data, a)
+		return CacheOriginalData.Decode(ctx, r, data, a)
 	}
 	var readErr error
 	done := make(chan struct{})
@@ -1468,7 +1472,7 @@ func TestS3FSSharedDecodeDiskHits(t *testing.T) {
 		return out, nil
 	}
 	makeVector := func() IOVector {
-		return IOVector{FilePath: "column", Entries: []IOEntry{{Size: int64(n), CachedDataSize: int64(len(raw)), ToCacheData: decode, DecodeSharing: DecodeSharing{Codec: "test-lz4-v1"}}}}
+		return IOVector{FilePath: "column", Entries: []IOEntry{{Size: int64(n), CachedDataSize: int64(len(raw)), ToCacheData: CacheDataConstructor{Format: "test/decoded", Decode: decode}, DecodeSharing: DecodeSharing{Codec: "test-lz4-v1"}}}}
 	}
 	before := counters.FileService.S3.Get.Load()
 	beforeDisk := counters.FileService.Cache.Disk.Read.Load()
@@ -1559,12 +1563,12 @@ func TestS3FSSharedDecodeCloseDefersCacheRetirement(t *testing.T) {
 	unblockLeader := sync.OnceFunc(func() { close(unblock) })
 	t.Cleanup(unblockLeader)
 	var original fscache.Data
-	vec := IOVector{FilePath: "column", Entries: []IOEntry{{Size: 3, CachedDataSize: 3, DecodeSharing: DecodeSharing{Codec: "test-copy"}, ToCacheData: func(ctx context.Context, _ io.Reader, data []byte, a CacheDataAllocator) (fscache.Data, error) {
+	vec := IOVector{FilePath: "column", Entries: []IOEntry{{Size: 3, CachedDataSize: 3, DecodeSharing: DecodeSharing{Codec: "test-copy"}, ToCacheData: CacheDataConstructor{Format: rawCacheFormat, Decode: func(ctx context.Context, _ io.Reader, data []byte, a CacheDataAllocator) (fscache.Data, error) {
 		original = a.CopyToCacheData(ctx, data)
 		close(entered)
 		<-unblock
 		return original, nil
-	}}}}
+	}}}}}
 	done := make(chan error, 1)
 	go func() { done <- fs.Read(ctx, &vec) }()
 	<-entered
@@ -1637,12 +1641,15 @@ func TestSharedDecodeInFlightOnly(t *testing.T) {
 	unblock := sync.OnceFunc(func() { close(resume) })
 	defer unblock()
 	var calls atomic.Int32
-	prepare := func(mode cacheAllocationMode) ToCacheDataFunc {
+	prepare := func(mode cacheAllocationMode, format string) ToCacheDataFunc {
 		v := selectedDecodeVector(1)
+		v.beginSourceRead(fs.memCache)
+		t.Cleanup(v.releaseSourceRead)
 		e := &v.Entries[1]
 		e.DecodeSharing.InFlightOnly = true
 		e.cacheAllocationMode = mode
-		e.ToCacheData = func(ctx context.Context, _ io.Reader, data []byte, a CacheDataAllocator) (fscache.Data, error) {
+		e.ToCacheData.Format = format
+		e.ToCacheData.Decode = func(ctx context.Context, _ io.Reader, data []byte, a CacheDataAllocator) (fscache.Data, error) {
 			if calls.Add(1) == 1 {
 				close(entered)
 				<-resume
@@ -1653,9 +1660,9 @@ func TestSharedDecodeInFlightOnly(t *testing.T) {
 		require.NoError(t, err)
 		require.NotNil(t, finish)
 		t.Cleanup(finish)
-		return e.ToCacheData
+		return e.ToCacheData.Decode
 	}
-	leader, follower, late := prepare(cacheAllocationTransient), prepare(cacheAllocationTransient), prepare(cacheAllocationTransient)
+	leader, follower, late := prepare(cacheAllocationTransient, rawCacheFormat), prepare(cacheAllocationTransient, rawCacheFormat), prepare(cacheAllocationTransient, rawCacheFormat)
 	run := func(c context.Context, f ToCacheDataFunc, a CacheDataAllocator) decodedTestResult {
 		d, err := f(c, nil, []byte("abc"), a)
 		return decodedTestResult{data: d, err: err}
@@ -1670,15 +1677,19 @@ func TestSharedDecodeInFlightOnly(t *testing.T) {
 	}
 	// Cacheable and transient misses must not inherit one another's
 	// admission policy, even for the same object and extent.
-	normal := &waitStartedContext{Context: ctx, started: make(chan struct{})}
-	independent := run(normal, prepare(cacheAllocationNormal), fs.memCache)
-	require.NoError(t, independent.err)
-	defer independent.data.Release()
-	select {
-	case <-normal.started:
-		t.Fatal("normal conversion joined transient allocation")
-	default:
+	independent := func(mode cacheAllocationMode, format string, allocator CacheDataAllocator, reason string) {
+		other := &waitStartedContext{Context: ctx, started: make(chan struct{})}
+		result := run(other, prepare(mode, format), allocator)
+		require.NoError(t, result.err)
+		t.Cleanup(result.data.Release)
+		select {
+		case <-other.started:
+			t.Fatal(reason)
+		default:
+		}
 	}
+	independent(cacheAllocationNormal, rawCacheFormat, fs.memCache, "normal conversion joined transient allocation")
+	independent(cacheAllocationTransient, "test/other-format", alloc, "different representation joined in-flight conversion")
 	wait := &waitStartedContext{Context: ctx, started: make(chan struct{})}
 	go func() { out <- run(wait, follower, alloc) }()
 	select {
@@ -1686,12 +1697,16 @@ func TestSharedDecodeInFlightOnly(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal("missing follower")
 	}
+	// A mutation detaches the old source generation even if its conversion
+	// still has a leader and follower.
+	require.NoError(t, fs.memCache.DeletePaths(ctx, []string{"columns"}))
+	independent(cacheAllocationTransient, rawCacheFormat, alloc, "new source generation joined old conversion")
 	unblock()
 	a, b := <-out, <-out
 	require.NoError(t, a.err)
 	require.NoError(t, b.err)
 	require.Same(t, a.data, b.data)
-	require.EqualValues(t, 2, calls.Load())
+	require.EqualValues(t, 4, calls.Load())
 	requireDecodeDrained(t, fs.decodedReads)
 	a.data.Release()
 	defer b.data.Release()
@@ -1700,7 +1715,7 @@ func TestSharedDecodeInFlightOnly(t *testing.T) {
 	require.NoError(t, c.err)
 	defer c.data.Release()
 	require.NotSame(t, b.data, c.data)
-	require.EqualValues(t, 3, calls.Load())
+	require.EqualValues(t, 5, calls.Load())
 	requireDecodeDrained(t, fs.decodedReads)
 }
 
