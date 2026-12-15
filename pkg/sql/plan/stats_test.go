@@ -24,6 +24,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	pb "github.com/matrixorigin/matrixone/pkg/pb/statsinfo"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	ivfflatplan "github.com/matrixorigin/matrixone/pkg/vectorindex/ivfflat/plugin/plan"
 	index2 "github.com/matrixorigin/matrixone/pkg/vm/engine/tae/index"
@@ -1901,4 +1902,244 @@ func TestCalcNodeDOPMergeableCountDistinct(t *testing.T) {
 			require.NotNil(t, agg.Stats)
 		})
 	}
+}
+
+type fixedStatsCompilerContext struct {
+	*statsCacheCompilerContext
+}
+
+func (ctx *fixedStatsCompilerContext) Stats(
+	obj *planpb.ObjectRef,
+	_ *planpb.Snapshot,
+) (*pb.StatsInfo, error) {
+	wrapper := ctx.statsCache.Get(uint64(obj.Obj))
+	return wrapper.GetStats(), nil
+}
+
+func TestEstimateAndSelectivityNormalizesSameColumnRanges(t *testing.T) {
+	statsCache := NewStatsCache()
+	stats := NewStatsInfo()
+	stats.TableCnt = 300_000
+	stats.DataTypeMap["price"] = uint64(types.T_decimal64)
+	stats.MinValMap["price"] = 0.09
+	stats.MaxValMap["price"] = 99.99
+	stats.DataTypeMap["other"] = uint64(types.T_decimal64)
+	stats.MinValMap["other"] = 0.09
+	stats.MaxValMap["other"] = 99.99
+	statsCache.Set(1, stats)
+	ctx := &statsCacheCompilerContext{
+		MockCompilerContext: &MockCompilerContext{ctx: context.Background()},
+		statsCache:          statsCache,
+	}
+	builder := NewQueryBuilder(planpb.Query_SELECT, ctx, false, false)
+	builder.tag2Table[0] = &planpb.TableDef{
+		TblId: 1,
+		Cols: []*planpb.ColDef{
+			{Name: "price", Typ: planpb.Type{Id: int32(types.T_decimal64), Scale: 2}},
+			{Name: "other", Typ: planpb.Type{Id: int32(types.T_decimal64), Scale: 2}},
+		},
+	}
+
+	decimalRange := func(column int32, name string, value int64) *planpb.Expr {
+		columnExpr := &planpb.Expr{
+			Typ: planpb.Type{Id: int32(types.T_decimal64), Scale: 2},
+			Expr: &planpb.Expr_Col{Col: &planpb.ColRef{
+				RelPos: 0, ColPos: column, Name: builder.tag2Table[0].Cols[column].Name,
+			}},
+		}
+		literalExpr := &planpb.Expr{
+			Typ: planpb.Type{Id: int32(types.T_decimal64), Scale: 2},
+			Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{
+				Value: &planpb.Literal_Decimal64Val{Decimal64Val: &planpb.Decimal64{A: value}},
+			}},
+		}
+		bound, err := BindFuncExprImplByPlanExpr(context.Background(), name, []*planpb.Expr{columnExpr, literalExpr})
+		require.NoError(t, err)
+		return bound
+	}
+	and := func(left, right *planpb.Expr) *planpb.Expr {
+		return &planpb.Expr{
+			Typ: planpb.Type{Id: int32(types.T_bool)},
+			Expr: &planpb.Expr_F{F: &planpb.Function{
+				Func: &planpb.ObjectRef{ObjName: "and"},
+				Args: []*planpb.Expr{left, right},
+			}},
+		}
+	}
+
+	// The four predicates represent one interval, [36, 45]. Their estimate
+	// must not shrink merely because equivalent, weaker bounds are repeated.
+	overlapping := and(
+		decimalRange(0, ">=", 3600),
+		and(decimalRange(0, ">=", 3500), and(
+			decimalRange(0, "<=", 4500), decimalRange(0, "<=", 5000))),
+	)
+	wantInterval := (45.0 - 36.0 + 1) / (99.99 - 0.09)
+	require.InDelta(t, wantInterval, estimateExprSelectivity(overlapping, builder, stats), 1e-12)
+
+	strongerLowerBound := and(decimalRange(0, ">=", 3500), decimalRange(0, ">=", 3600))
+	wantLowerBound := (99.99 - 36.0 + 1) / (99.99 - 0.09)
+	require.InDelta(t, wantLowerBound, estimateExprSelectivity(strongerLowerBound, builder, stats), 1e-12)
+
+	contradictory := and(decimalRange(0, ">=", 5000), decimalRange(0, "<=", 4500))
+	require.InDelta(t, 0.00000001, estimateExprSelectivity(contradictory, builder, stats), 1e-15)
+	exclusivePoint := and(decimalRange(0, ">", 4500), decimalRange(0, "<=", 4500))
+	require.InDelta(t, 0.00000001, estimateExprSelectivity(exclusivePoint, builder, stats), 1e-15)
+	inclusivePoint := and(decimalRange(0, ">=", 4500), decimalRange(0, "<=", 4500))
+	require.Greater(t, estimateExprSelectivity(inclusivePoint, builder, stats), 0.00000001)
+
+	// Predicates on different columns remain independent.
+	independent := and(decimalRange(0, ">=", 3600), decimalRange(1, "<=", 4500))
+	wantIndependent := andSelectivity(
+		(99.99-36.0+1)/(99.99-0.09),
+		(45.0-0.09+1)/(99.99-0.09),
+	)
+	require.InDelta(t, wantIndependent, estimateExprSelectivity(independent, builder, stats), 1e-12)
+
+	// Moving an out-of-domain endpoint to the observed boundary must preserve
+	// the fact that the boundary value satisfies the original predicate.
+	stats.MinValMap["price"] = 10
+	stats.MaxValMap["price"] = 10
+	redundantLowerBounds := and(decimalRange(0, ">", 100), decimalRange(0, ">", 200))
+	require.Equal(t, 1.0, estimateExprSelectivity(redundantLowerBounds, builder, stats))
+	redundantUpperBounds := and(decimalRange(0, "<", 2000), decimalRange(0, "<", 3000))
+	require.Equal(t, 1.0, estimateExprSelectivity(redundantUpperBounds, builder, stats))
+	// At this magnitude the statistics distinguish adjacent DECIMAL(18,2)
+	// values, so an exclusive bound at the observed maximum still proves emptiness.
+	exclusiveMaximum := and(decimalRange(0, ">", 1000), decimalRange(0, "<=", 1001))
+	require.Equal(t, 1e-8, estimateExprSelectivity(exclusiveMaximum, builder, stats))
+
+	// The decimal literals and both statistics endpoints round to one float64.
+	const lower int64 = 900000000000000000
+	stats.MinValMap["price"] = types.Decimal64ToFloat64(types.Decimal64(lower+1), 2)
+	stats.MaxValMap["price"] = types.Decimal64ToFloat64(types.Decimal64(lower+50), 2)
+	for _, tc := range []struct {
+		name             string
+		lowerOp, upperOp string
+		lower, upper     int64
+		want             float64
+	}{
+		{"covering open range", ">", "<", lower, lower + 51, 1},
+		{"reversed closed range", ">=", "<=", lower + 51, lower, 1e-8},
+		{"exclusive point", ">", "<=", lower, lower, 1e-8},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			lowerBound := decimalRange(0, tc.lowerOp, tc.lower)
+			upperBound := decimalRange(0, tc.upperOp, tc.upper)
+			require.Equal(t, tc.want, estimateExprSelectivity(and(lowerBound, upperBound), builder, stats))
+
+			var open uint8
+			if tc.lowerOp == ">" {
+				open |= 1
+			}
+			if tc.upperOp == "<" {
+				open |= 2
+			}
+			rangeExpr := &planpb.Expr{Expr: &planpb.Expr_F{F: &planpb.Function{
+				Func: &planpb.ObjectRef{ObjName: "in_range"},
+				Args: []*planpb.Expr{lowerBound.GetF().Args[0], lowerBound.GetF().Args[1],
+					upperBound.GetF().Args[1], MakePlan2Uint8ConstExprWithType(open)},
+			}}}
+			require.Equal(t, tc.want, calcSelectivityByMinMaxForDecimal("in_range",
+				stats.MinValMap["price"], stats.MaxValMap["price"], rangeExpr))
+			require.Equal(t, tc.want, rangeScanBoundSelectivity(rangeExpr.GetF(), stats, "price", tc.want))
+		})
+	}
+	// A stricter bound in the same float bucket can still make the group empty.
+	stricter := and(decimalRange(0, ">=", lower), and(decimalRange(0, ">=", lower+52), decimalRange(0, "<=", lower+51)))
+	require.Equal(t, 1e-8, estimateExprSelectivity(stricter, builder, stats))
+}
+
+func TestEstimateIntervalSelectivityPreservesClippedBoundaryMembership(t *testing.T) {
+	const emptySelectivity = 0.00000001
+	tests := []struct {
+		name                     string
+		lower, upper             float64
+		hasLower, lowerInclusive bool
+		hasUpper, upperInclusive bool
+		want                     float64
+	}{
+		{
+			name:  "exclusive lower below singleton domain",
+			lower: 1, hasLower: true,
+			want: 1,
+		},
+		{
+			name:  "exclusive upper above singleton domain",
+			upper: 20, hasUpper: true,
+			want: 1,
+		},
+		{
+			name:  "exclusive bounds outside singleton domain",
+			lower: 1, hasLower: true,
+			upper: 20, hasUpper: true,
+			want: 1,
+		},
+		{
+			name:  "exclusive lower at singleton boundary",
+			lower: 10, hasLower: true,
+			want: emptySelectivity,
+		},
+		{
+			name:  "exclusive upper at singleton boundary",
+			upper: 10, hasUpper: true,
+			want: emptySelectivity,
+		},
+		{
+			name:  "inclusive singleton",
+			lower: 10, hasLower: true, lowerInclusive: true,
+			upper: 10, hasUpper: true, upperInclusive: true,
+			want: 1,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			got := estimateIntervalSelectivity(
+				10, 10,
+				test.lower, test.hasLower, test.lowerInclusive,
+				test.upper, test.hasUpper, test.upperInclusive,
+			)
+			require.Equal(t, test.want, got)
+		})
+	}
+}
+
+func TestBoundFilterListNormalizesSameColumnRanges(t *testing.T) {
+	mock := NewMockCompilerContext(false)
+	part := mock.tables["part"]
+	require.NotNil(t, part)
+	part.TblId = 42002
+	statsCache := NewStatsCache()
+	stats := NewStatsInfo()
+	stats.TableName = "part"
+	stats.TableCnt = 200_000
+	stats.DataTypeMap["p_retailprice"] = uint64(types.T_decimal64)
+	stats.MinValMap["p_retailprice"] = 0.09
+	stats.MaxValMap["p_retailprice"] = 99.99
+	mock.objects["part"].Obj = int64(part.TblId)
+	statsCache.Set(part.TblId, stats)
+	ctx := &fixedStatsCompilerContext{statsCacheCompilerContext: &statsCacheCompilerContext{
+		MockCompilerContext: mock, statsCache: statsCache,
+	}}
+
+	stmts, err := mysql.Parse(ctx.GetContext(), `
+		select p_partkey from part
+		where p_retailprice >= 36.00 and p_retailprice >= 35.00
+		  and p_retailprice <= 45.00 and p_retailprice <= 50.00`, 1)
+	require.NoError(t, err)
+	require.Len(t, stmts, 1)
+	defer stmts[0].Free()
+	built, err := BuildPlan(ctx, stmts[0], false)
+	require.NoError(t, err)
+
+	var scan *planpb.Node
+	for _, node := range built.GetQuery().Nodes {
+		if node.NodeType == planpb.Node_TABLE_SCAN && node.TableDef.Name == "part" {
+			scan = node
+			break
+		}
+	}
+	require.NotNil(t, scan)
+	require.InDelta(t, (45.0-36.0+1)/(99.99-0.09), scan.Stats.Selectivity, 1e-12)
 }
