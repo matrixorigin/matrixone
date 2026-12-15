@@ -193,7 +193,7 @@ func TestClassicReadPublisherAndMembership(t *testing.T) {
 	spec.SourceTable = &plan.ObjectRef{SchemaName: "pub", ObjName: "src", SubscriptionName: "sub", PubInfo: pub}
 	spec.HiddenTables[0].Object = &plan.ObjectRef{SchemaName: "pub", ObjName: "idx", SubscriptionName: "sub", PubInfo: pub}
 	r, err := Hooks{}.NewReader(proc, spec, searchplugin.Request{
-		QueryPayload: []byte("apple"), HasMembershipFilter: true, MembershipFilter: testutil.RuntimeKeyPayload(t, data),
+		QueryPayload: []byte("apple"), HasMembershipFilter: true, MembershipFilter: testutil.RuntimeMembershipFilter(t, data),
 	})
 	require.NoError(t, err)
 	_, err = r.Read(context.Background(), nil, nil, mp, docScoreBatch(mp))

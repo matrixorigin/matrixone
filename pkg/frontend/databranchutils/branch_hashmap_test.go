@@ -21,6 +21,7 @@ import (
 	"math/rand"
 	"os"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -2457,7 +2458,8 @@ func TestBranchHashmapCoalescesDistributedDeniedRows(t *testing.T) {
 			return nil
 		})
 	}, 1))
-	require.ElementsMatch(t, ids, stored)
+	slices.Sort(stored)
+	require.Equal(t, ids, stored)
 }
 
 type stagingBudgetObserver struct {

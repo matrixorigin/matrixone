@@ -34,6 +34,10 @@ type charsetConversionCompilerContext struct {
 	replay *persistedDDLReplay
 }
 
+func (c *charsetConversionCompilerContext) unwrapCompilerContext() CompilerContext {
+	return c.CompilerContext
+}
+
 func (c *charsetConversionCompilerContext) getInternalSQLExecutor(proc *process.Process) (executor.SQLExecutor, bool) {
 	if provider, ok := c.CompilerContext.(interface {
 		getInternalSQLExecutor(*process.Process) (executor.SQLExecutor, bool)

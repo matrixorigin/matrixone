@@ -624,6 +624,7 @@ func (s *service) Lock(
 		rows,
 		LockOptions{
 			LockOptions:     options,
+			firstRemoteBind: admission.firstRemoteBind,
 			replaceTxnLocks: replaceTxnLocks,
 			originalRows:    originalRows,
 			originalOptions: originalOptions,
@@ -916,7 +917,7 @@ func (s *service) unlockRemoteLockTable(
 	}
 	recordedBind, touched := holder.tableBinds[bind.Table]
 	if !touched {
-		recordedBind, touched = holder.tableBindIntents[bind.Table]
+		recordedBind, touched = holder.intentBind(bind.Table)
 	}
 	if !touched {
 		return nil
@@ -1034,7 +1035,7 @@ func (s *service) unlockRemoteLockTables(
 			}
 			recorded, touched := holder.tableBinds[bind.Table]
 			if !touched {
-				recorded, touched = holder.tableBindIntents[bind.Table]
+				recorded, touched = holder.intentBind(bind.Table)
 			}
 			if touched && !recorded.Equal(bind) {
 				return moerr.NewInternalErrorNoCtx(
@@ -1276,7 +1277,7 @@ func (s *service) adoptRemoteHandoffLockTableRefs(
 			recordedBind, holdsTable := holder.tableBinds[bind.Table]
 			_, ownsRef := holder.tableBindIntents[bind.Table]
 			if holdsTable && recordedBind.Equal(bind) && !ownsRef {
-				holder.tableBindIntents[bind.Table] = recordedBind
+				holder.tableBindIntents[bind.Table] = bindIntent{LockTable: recordedBind}
 				adopted = true
 			}
 		}
@@ -1507,7 +1508,7 @@ func (s *service) acquireTxnBindRef(
 	admission *lockAdmission,
 ) error {
 	if bind.ServiceID != s.serviceID {
-		if !s.acquireRemoteTxnBindRef(txn, bind) {
+		if !s.acquireRemoteTxnBindRef(txn, bind, admission) {
 			return ErrLockTableBindChanged
 		}
 		return nil
@@ -1550,17 +1551,24 @@ func (s *service) detachRejectedRemoteBind(bind pb.LockTable) {
 // heartbeat eligibility of an exact remote bind. The caller holds txn's mutex
 // and bindChangeMu for reading, so an invalidation cannot fence existing users
 // between this check and publication of the new intent/ref pair.
-func (s *service) acquireRemoteTxnBindRef(txn *activeTxn, bind pb.LockTable) bool {
+func (s *service) acquireRemoteTxnBindRef(txn *activeTxn, bind pb.LockTable, admission *lockAdmission) bool {
 	key := makeRemoteBindKey(bind)
 	if holder := txn.lockHolders[bind.Group]; holder != nil {
 		if recorded, ok := holder.tableBindIntents[bind.Table]; ok {
-			if makeRemoteBindKey(recorded) != key {
+			if makeRemoteBindKey(recorded.LockTable) != key {
 				return false
 			}
 			s.mu.RLock()
 			ref, exists := s.mu.remoteBindRefs[key]
 			s.mu.RUnlock()
-			return exists && !ref.invalidated
+			if !exists || ref.invalidated {
+				return false
+			}
+			if _, held := holder.tableBinds[bind.Table]; !held {
+				recorded.shared = true
+				holder.tableBindIntents[bind.Table] = recorded
+			}
+			return true
 		}
 	}
 
@@ -1576,7 +1584,43 @@ func (s *service) acquireRemoteTxnBindRef(txn *activeTxn, bind pb.LockTable) boo
 	if s.mu.remoteBindRefs == nil {
 		s.mu.remoteBindRefs = make(map[remoteBindKey]remoteBindRef)
 	}
+	admission.firstRemoteBind = s
 	return s.acquireRemoteBindRefLocked(key, bind)
+}
+
+// A NewBind response rejects the request before admission. Only retire a
+// freshly published intent while it is still exclusive to that request.
+// The caller holds bindChangeMu for reading and txn's mutex.
+func (s *service) releaseRedirectedBind(txn *activeTxn, bind, successor pb.LockTable) {
+	// Check the refreshed route under the same publication barrier as admission.
+	current := s.tableGroups.get(bind.Group, bind.Table)
+	next := makeRemoteBindKey(successor)
+	if !successor.Valid || current == nil || makeRemoteBindKey(current.getBind()) != next {
+		txn.markBindChangedLocked(s.logger)
+		return
+	}
+	if txn.closing.Load() {
+		return
+	}
+	h := txn.lockHolders[bind.Group]
+	if h == nil || !h.tableBindIntents[bind.Table].Equal(bind) {
+		return
+	}
+	if _, held := h.tableBinds[bind.Table]; held || txn.isRemoteUnlockRequiredLocked(bind.Group, bind.Table) {
+		return
+	}
+	intent := h.tableBindIntents[bind.Table]
+	// The owner reply proves refusal, not the current generation. Only a
+	// confirmed restart observed during publication can justify a retry.
+	if intent.shared || !txn.matchesRestartLocked(bind, next) {
+		txn.markBindChangedLocked(s.logger)
+		return
+	}
+	delete(txn.restartFences, makeRemoteBindKey(bind))
+	delete(h.tableBindIntents, bind.Table)
+	s.mu.Lock()
+	s.releaseRemoteBindRefLocked(bind)
+	s.mu.Unlock()
 }
 
 func (s *service) acquireRemoteBindRef(bind pb.LockTable) bool {
@@ -1761,10 +1805,11 @@ func (s *service) canLockOnServiceStatusLocked(
 }
 
 type lockAdmission struct {
-	preDrain     bool
-	reservedBind pb.LockTable
-	reserved     bool
-	serviceCtx   context.Context
+	firstRemoteBind *service
+	preDrain        bool
+	reservedBind    pb.LockTable
+	reserved        bool
+	serviceCtx      context.Context
 }
 
 func (a *lockAdmission) consume(bind pb.LockTable) bool {
@@ -2432,9 +2477,13 @@ func (s *service) handleBindChangedFromAllocator(
 	// a non-nil result as a reason to retry the old owner, so an unpublishable
 	// replacement must not turn this authoritative change back into a retry.
 	publish := newBind.Valid && newBind.ServiceID != "" && s.canPublishRemoteRouteLocked(newBind, nil)
+	var duplicate remoteBindKey
 	current := s.tableGroups.get(newBind.Group, newBind.Table)
 	if current != nil {
 		currentBind := current.getBind()
+		if publish && currentBind.Valid && makeRemoteBindKey(currentBind) == makeRemoteBindKey(newBind) {
+			duplicate = makeRemoteBindKey(newBind)
+		}
 		if !currentBind.Changed(newBind) || currentBind.Changed(oldBind) {
 			// A concurrent publisher owns this route. Retire only the exact
 			// old generation; never fence or overwrite the replacement.
@@ -2442,7 +2491,7 @@ func (s *service) handleBindChangedFromAllocator(
 		}
 	}
 	if !publish {
-		s.fenceByExactBind(oldBind)
+		s.fenceByExactBind(oldBind, duplicate)
 		retired = s.tableGroups.detachExactBind(oldBind)
 		return nil
 	}
@@ -2470,12 +2519,12 @@ func (s *service) fenceByBindChanged(bind pb.LockTable) {
 	s.activeTxnHolder.fenceByBindChanged(bind)
 }
 
-func (s *service) fenceByExactBind(bind pb.LockTable) {
+func (s *service) fenceByExactBind(bind pb.LockTable, duplicate remoteBindKey) {
 	s.invalidateRemoteBindRef(bind)
 	if s.activeTxnHolder == nil {
 		return
 	}
-	s.activeTxnHolder.fenceByExactBind(bind)
+	s.activeTxnHolder.fenceByExactBind(bind, duplicate)
 }
 
 func (s *service) checkBindChangedBeforeLockSuccess(
@@ -2881,7 +2930,7 @@ type activeTxnHolder interface {
 	deleteActiveTxn(txnID []byte) *activeTxn
 	restoreActiveTxn(txn *activeTxn) bool
 	fenceByBindChanged(bind pb.LockTable) int
-	fenceByExactBind(bind pb.LockTable) int
+	fenceByExactBind(bind pb.LockTable, duplicate remoteBindKey) int
 	keepRemoteActiveTxn(remoteService string)
 	keepRemoteLockBindActive(remoteService string, bind pb.LockTable)
 	hasRemoteLockBind(remoteService string, bind pb.LockTable, maxKeepInterval time.Duration) bool
@@ -3134,14 +3183,14 @@ func (h *mapBasedTxnHolder) restoreActiveTxn(txn *activeTxn) bool {
 }
 
 func (h *mapBasedTxnHolder) fenceByBindChanged(bind pb.LockTable) int {
-	return h.fenceByBind(bind, false)
+	return h.fenceByBind(bind, nil)
 }
 
-func (h *mapBasedTxnHolder) fenceByExactBind(bind pb.LockTable) int {
-	return h.fenceByBind(bind, true)
+func (h *mapBasedTxnHolder) fenceByExactBind(bind pb.LockTable, duplicate remoteBindKey) int {
+	return h.fenceByBind(bind, &duplicate)
 }
 
-func (h *mapBasedTxnHolder) fenceByBind(bind pb.LockTable, exact bool) int {
+func (h *mapBasedTxnHolder) fenceByBind(bind pb.LockTable, exactReplacement *remoteBindKey) int {
 	n := 0
 	for i := range h.activeTxns {
 		shard := &h.activeTxns[i]
@@ -3184,8 +3233,8 @@ func (h *mapBasedTxnHolder) fenceByBind(bind pb.LockTable, exact bool) int {
 					continue
 				}
 				var fenced bool
-				if exact {
-					fenced = entry.txn.fenceByExactBindLocked(bind, h.logger)
+				if exactReplacement != nil {
+					fenced = entry.txn.fenceByExactBindLocked(bind, *exactReplacement, h.logger)
 				} else {
 					fenced = entry.txn.fenceByBindChangedLocked(bind, h.logger)
 				}

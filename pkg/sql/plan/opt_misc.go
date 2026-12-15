@@ -64,7 +64,14 @@ func (builder *QueryBuilder) singleConsumerCheck(rootID int32) func(int32) bool 
 
 func (builder *QueryBuilder) countColRefs(nodeID int32, colRefCnt map[[2]int32]int) {
 	node := builder.qry.Nodes[nodeID]
+	countNodeColRefs(node, colRefCnt)
+	for _, childID := range node.Children {
+		builder.countColRefs(childID, colRefCnt)
+	}
+}
 
+// countNodeColRefs counts the references of one node, without its children.
+func countNodeColRefs(node *plan.Node, colRefCnt map[[2]int32]int) {
 	increaseRefCntForExprList(node.ProjectList, 1, colRefCnt)
 	increaseRefCntForExprList(node.OnList, 1, colRefCnt)
 	increaseRefCntForExprList(node.DedupKeyExprs, 1, colRefCnt)
@@ -116,10 +123,6 @@ func (builder *QueryBuilder) countColRefs(nodeID int32, colRefCnt map[[2]int32]i
 		for _, lockTarget := range node.LockTargets {
 			colRefCnt[[2]int32{lockTarget.PrimaryColRelPos, lockTarget.PrimaryColIdxInBat}] += 1
 		}
-	}
-
-	for _, childID := range node.Children {
-		builder.countColRefs(childID, colRefCnt)
 	}
 }
 
@@ -294,7 +297,7 @@ func (builder *QueryBuilder) canRemoveProject(parentType plan.Node_NodeType, nod
 	if parentType == plan.Node_DISTINCT || parentType == plan.Node_UNKNOWN {
 		return false
 	}
-	if parentType == plan.Node_UNION || parentType == plan.Node_UNION_ALL || parentType == plan.Node_ADAPTIVE_TOP || parentType == plan.Node_VECTOR_QUERY_TOP {
+	if parentType == plan.Node_UNION || parentType == plan.Node_UNION_ALL || parentType == plan.Node_VECTOR_QUERY_TOP {
 		return false
 	}
 	if parentType == plan.Node_MINUS || parentType == plan.Node_MINUS_ALL {

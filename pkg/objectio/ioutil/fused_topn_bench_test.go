@@ -47,11 +47,11 @@ type fusedBenchFS struct {
 
 func (f *fusedBenchFS) track(v *fileservice.IOVector) {
 	for i := range v.Entries {
-		original := v.Entries[i].ToCacheData
+		original := v.Entries[i].ToCacheData.Decode
 		if original == nil {
 			continue
 		}
-		v.Entries[i].ToCacheData = func(ctx context.Context, r io.Reader, data []byte, a fileservice.CacheDataAllocator) (fscache.Data, error) {
+		v.Entries[i].ToCacheData.Decode = func(ctx context.Context, r io.Reader, data []byte, a fileservice.CacheDataAllocator) (fscache.Data, error) {
 			out, err := original(ctx, r, data, a)
 			if out != nil && out.Capacity() > 1<<20 {
 				f.decoded.Add(out.Capacity())

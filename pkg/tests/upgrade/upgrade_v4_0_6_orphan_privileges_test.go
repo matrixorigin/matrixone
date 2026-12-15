@@ -169,6 +169,15 @@ func TestV406MaintenanceCleansHistoricalOrphanObjectPrivileges(t *testing.T) {
 			t, ctx, conn, roleName, []uint64{malformedControlID},
 		))
 
+		// LIMIT 1 can read just one row from a flushed catalog block while
+		// a full page reads the whole block. Budget all non-bulk rows once.
+		var totalRows int
+		require.NoError(t, conn.QueryRowContext(ctx,
+			"select count(*) from mo_catalog.mo_role_privs",
+		).Scan(&totalRows))
+		const pageSize = 1000
+		pageScanBudget := totalRows - int(bulkDatabaseOrphanCount) + pageSize
+
 		var highWaterPhysicalKey string
 		require.NoError(t, conn.QueryRowContext(ctx,
 			"select hex(__mo_cpkey_col) from mo_catalog.mo_role_privs "+
@@ -184,7 +193,7 @@ func TestV406MaintenanceCleansHistoricalOrphanObjectPrivileges(t *testing.T) {
 					"order by __mo_cpkey_col limit %d", highWaterPhysicalKey, limit))
 		}
 		oneRowPlan := physicalPlan(1)
-		pagePlan := physicalPlan(1000)
+		pagePlan := physicalPlan(pageSize)
 		oneRowScanInput := orphanPrivilegeTableScanInputRows(t, oneRowPlan)
 		pageScanInput := orphanPrivilegeTableScanInputRows(t, pagePlan)
 		oneRowScanBlocks := orphanPrivilegeTableScanBlocks(t, oneRowPlan)
@@ -199,8 +208,8 @@ func TestV406MaintenanceCleansHistoricalOrphanObjectPrivileges(t *testing.T) {
 		require.Contains(t, oneRowPlan, "Limit: 1")
 		require.Contains(t, pagePlan, "Index Reader Param:")
 		require.Contains(t, pagePlan, "Limit: 1000")
-		require.LessOrEqual(t, pageScanInput, oneRowScanInput+1000,
-			"the 1,000-row physical limit may add at most one bounded reader page over the live-row baseline; plan:\n%s",
+		require.LessOrEqual(t, pageScanInput, pageScanBudget,
+			"the first page must read at most one page of bulk rows plus the non-bulk rows; plan:\n%s",
 			pagePlan)
 		require.Less(t, pageScanInput, int(bulkDatabaseOrphanCount),
 			"the candidate scan must not read the complete 10,036-row bulk fixture; plan:\n%s", pagePlan)
@@ -216,11 +225,11 @@ func TestV406MaintenanceCleansHistoricalOrphanObjectPrivileges(t *testing.T) {
 		cursorPlan := queryOrphanPrivilegeExplainAnalyze(t, ctx, conn, fmt.Sprintf(
 			"select role_id,obj_type,obj_id,privilege_id,privilege_level,hex(__mo_cpkey_col) "+
 				"from mo_catalog.mo_role_privs where __mo_cpkey_col > unhex('%s') "+
-				"and __mo_cpkey_col <= unhex('%s') order by __mo_cpkey_col limit 1000",
-			cursorPhysicalKey, highWaterPhysicalKey))
+				"and __mo_cpkey_col <= unhex('%s') order by __mo_cpkey_col limit %d",
+			cursorPhysicalKey, highWaterPhysicalKey, pageSize))
 		require.Contains(t, cursorPlan, "Index Reader Param:")
 		require.Contains(t, cursorPlan, "Limit: 1000")
-		require.LessOrEqual(t, orphanPrivilegeTableScanInputRows(t, cursorPlan), oneRowScanInput+1000,
+		require.LessOrEqual(t, orphanPrivilegeTableScanInputRows(t, cursorPlan), pageScanBudget,
 			"physical cursor bounds must retain ordered-limit pushdown; plan:\n%s", cursorPlan)
 		require.LessOrEqual(t, orphanPrivilegeTableScanBlocks(t, cursorPlan), oneRowScanBlocks+1,
 			"physical cursor bounds must retain bounded read-block behavior; plan:\n%s", cursorPlan)

@@ -81,8 +81,9 @@ func exactScalarName(id int32) string {
 }
 
 func (e *exporter) hasSemanticCapability(kind semanticCapabilityKind, name string, ref *planpb.ObjectRef, args []*planpb.Expr, out *planpb.Type) (bool, error) {
-	if (name == "like" || name == "starts_with") && len(args) != 0 && args[0] != nil && !bytewiseText(&args[0].Typ) {
-		// MO matches this value case-folded, Sirius by its bytes.
+	if name == "like" && len(args) != 0 && args[0] != nil && !bytewiseText(&args[0].Typ) && !e.generalCIText(&args[0].Typ) {
+		// MO matches this value by collation weights, Sirius by its bytes.
+		// (prefix_eq, exported as starts_with, compares bytes in MO too.)
 		return false, nil
 	}
 	if kind == semanticScalar && !decimalSignature(args, out) &&

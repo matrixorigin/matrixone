@@ -113,6 +113,14 @@ func readBranchRestoreOrigins(ctx context.Context, bh BackgroundExec, at types.T
 
 const restoreHistoryBatchSize = 256
 
+// Exercise partial history loss across real batches even in a small catalog.
+func restoreHistoryBatchLimit(ctx context.Context) int {
+	if n, _, ok := fault.TriggerFaultWithContext(ctx, "restore-history-batch-size"); ok && n > 0 && n < restoreHistoryBatchSize {
+		return int(n)
+	}
+	return restoreHistoryBatchSize
+}
+
 func readBranchRestoreOriginsByID(ctx context.Context, bh BackgroundExec, at types.TS, ids []uint64) (map[uint64]pickRestoreOrigin, error) {
 	ctx = defines.AttachAccountId(ctx, catalog.System_Account)
 	defer bh.ClearExecResultSet()
@@ -121,7 +129,7 @@ func readBranchRestoreOriginsByID(ctx context.Context, bh BackgroundExec, at typ
 		snapshot = fmt.Sprintf(" {MO_TS = '%s'}", at.ToString())
 	}
 	origins := make(map[uint64]pickRestoreOrigin, len(ids))
-	for chunk := range slices.Chunk(ids, restoreHistoryBatchSize) {
+	for chunk := range slices.Chunk(ids, restoreHistoryBatchLimit(ctx)) {
 		results, err := historicalLineageQuery(ctx, bh, fmt.Sprintf(
 			"select logical_id,root_logical_id from mo_catalog.%s%s where logical_id in (%s)",
 			catalog.MO_BRANCH_ORIGIN, snapshot, restoreHistoryIDList(chunk)))
@@ -271,7 +279,7 @@ func flushRestoredBranchOrigins(ctx context.Context, bh BackgroundExec) error {
 		// the restored table as a proven independent root.
 		values = append(values, fmt.Sprintf("(%d,%d)", table.target, roots[i]))
 	}
-	for chunk := range slices.Chunk(values, restoreHistoryBatchSize) {
+	for chunk := range slices.Chunk(values, restoreHistoryBatchLimit(ctx)) {
 		if err := writeBranchRestoreOrigins(ctx, bh, chunk); err != nil {
 			return err
 		}
@@ -431,7 +439,7 @@ func resolveRestoredForkOrigins(ctx context.Context, bh BackgroundExec, state *r
 
 func readRestoredForkParents(ctx context.Context, bh BackgroundExec, at types.TS, ids []uint64) (map[uint64]uint64, error) {
 	parents := make(map[uint64]uint64, len(ids))
-	for chunk := range slices.Chunk(ids, restoreHistoryBatchSize) {
+	for chunk := range slices.Chunk(ids, restoreHistoryBatchLimit(ctx)) {
 		results, err := historicalLineageQuery(ctx, bh, fmt.Sprintf(
 			"select rel_id,coalesce(nullif(rel_logical_id,0),rel_id) from mo_catalog.mo_tables {MO_TS = '%s'} where rel_id in (%s)",
 			at.ToString(), restoreHistoryIDList(chunk)))

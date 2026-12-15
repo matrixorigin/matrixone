@@ -139,10 +139,11 @@ func DeepCopyInsertCtx(ctx *plan.InsertCtx) *plan.InsertCtx {
 		return nil
 	}
 	newCtx := &plan.InsertCtx{
-		Ref:             DeepCopyObjectRef(ctx.Ref),
-		AddAffectedRows: ctx.AddAffectedRows,
-		IsClusterTable:  ctx.IsClusterTable,
-		TableDef:        DeepCopyTableDef(ctx.TableDef, true),
+		PartitionIndexRouting: ctx.PartitionIndexRouting,
+		Ref:                   DeepCopyObjectRef(ctx.Ref),
+		AddAffectedRows:       ctx.AddAffectedRows,
+		IsClusterTable:        ctx.IsClusterTable,
+		TableDef:              DeepCopyTableDef(ctx.TableDef, true),
 	}
 
 	return newCtx
@@ -1267,17 +1268,19 @@ func DeepCopyRuntimeFilterSpec(rf *plan.RuntimeFilterSpec) *plan.RuntimeFilterSp
 		return nil
 	}
 	return &plan.RuntimeFilterSpec{
-		Tag:                 rf.Tag,
-		MatchPrefix:         rf.MatchPrefix,
-		UpperLimit:          rf.UpperLimit,
-		Expr:                DeepCopyExpr(rf.Expr),
-		BuildExpr:           DeepCopyExpr(rf.BuildExpr),
-		NotOnPk:             rf.NotOnPk,
-		UseMembershipFilter: rf.UseMembershipFilter,
-		KeyEncoding:         rf.KeyEncoding,
-		ProbeType:           DeepCopyType(rf.ProbeType),
-		ScalarPredicate:     rf.ScalarPredicate,
-		MustApply:           rf.MustApply,
+		Tag:                  rf.Tag,
+		MatchPrefix:          rf.MatchPrefix,
+		UpperLimit:           rf.UpperLimit,
+		Expr:                 DeepCopyExpr(rf.Expr),
+		BuildExpr:            DeepCopyExpr(rf.BuildExpr),
+		NotOnPk:              rf.NotOnPk,
+		UseMembershipFilter:  rf.UseMembershipFilter,
+		KeyEncoding:          rf.KeyEncoding,
+		ProbeType:            DeepCopyType(rf.ProbeType),
+		ScalarPredicate:      rf.ScalarPredicate,
+		MustApply:            rf.MustApply,
+		ApproximateProbeKeys: rf.ApproximateProbeKeys,
+		BloomProbeRows:       rf.BloomProbeRows,
 		KeyComponentProbeTypes: slices.Clone(
 			rf.KeyComponentProbeTypes,
 		),

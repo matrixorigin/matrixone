@@ -255,10 +255,10 @@ func (tbl *txnTable) PrefetchAllMeta(ctx context.Context) bool {
 
 func (tbl *txnTable) Stats(ctx context.Context, sync bool) (*pb.StatsInfo, error) {
 	published, err := tbl.getPublishedStats(ctx, sync)
-	if err != nil || strings.ToUpper(tbl.relKind) == "V" {
+	if err != nil || catalog.IsCatalogOnlyRelation(tbl.relKind) {
 		return published, err
 	}
-	if published != nil && len(published.ByteRangeMap) > 0 && (tbl.db.op.IsSnapOp() || !tbl.getTxn().Readonly()) {
+	if published != nil && (len(published.ByteRangeMap) > 0 || published.JoinDistribution != nil) && (tbl.db.op.IsSnapOp() || !tbl.getTxn().Readonly()) {
 		published = transientTableStats(published, published.TableCnt)
 	}
 	if tbl.remoteWorkspace {
@@ -342,6 +342,7 @@ func transientTableStats(published *pb.StatsInfo, rows float64) *pb.StatsInfo {
 		}
 	}
 	stats.ByteRangeMap = nil
+	stats.JoinDistribution = nil
 	stats.TableName = ""
 	stats.TableCnt = rows
 	return &stats
@@ -422,7 +423,7 @@ func (tbl *txnTable) workspaceInsertRowEstimate() float64 {
 func (tbl *txnTable) getPublishedStats(ctx context.Context, sync bool) (*pb.StatsInfo, error) {
 	// Published statistics retain their original committed-data contract.
 	if tbl.db.getTxn().tableOps.existCreatedInTxn(tbl.tableId) ||
-		strings.ToUpper(tbl.relKind) == "V" {
+		catalog.IsCatalogOnlyRelation(tbl.relKind) {
 		return nil, nil
 	}
 	key := pb.StatsInfoKey{
@@ -3257,7 +3258,7 @@ func (tbl *txnTable) getLatestPartitionState(ctx context.Context) (*logtailrepla
 	if err != nil {
 		return nil, false, err
 	}
-	if createdInTxn || strings.ToUpper(tbl.relKind) == "V" {
+	if createdInTxn || catalog.IsCatalogOnlyRelation(tbl.relKind) {
 		ps := tbl.getTxn().engine.GetOrCreateLatestPart(ctx, uint64(tbl.accountId), tbl.db.databaseId, tbl.tableId).Snapshot()
 		return ps, true, nil
 	}

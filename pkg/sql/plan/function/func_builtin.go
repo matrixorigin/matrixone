@@ -313,13 +313,16 @@ func builtInCurrentTime(ivecs []*vector.Vector, result vector.FunctionResultWrap
 	// Get scale from optional parameter (default 0 for TIME type)
 	scale := int32(0)
 	if len(ivecs) == 1 && !ivecs[0].IsConstNull() {
-		scale = int32(vector.MustFixedColWithTypeCheck[int64](ivecs[0])[0])
-		// Clamp scale to valid range [0, 6]
-		if scale < 0 {
-			scale = 0
-		} else if scale > 6 {
-			scale = 6
+		rawScale := vector.MustFixedColWithTypeCheck[int64](ivecs[0])[0]
+		if rawScale > 6 {
+			return moerr.NewErrTooBigPrecision(proc.Ctx, rawScale, "curtime", 6)
 		}
+		// Preserve the existing negative behavior before narrowing, so every
+		// accepted scale is representable and within [0, 6].
+		if rawScale < 0 {
+			rawScale = 0
+		}
+		scale = int32(rawScale)
 	}
 	rs.TempSetType(types.New(types.T_time, 0, scale))
 

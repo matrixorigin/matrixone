@@ -265,14 +265,91 @@ What the contract deliberately leaves out:
   with special `groups` vectors (one group, or one row).
 - **No DISTINCT, ORDER BY or "save the arguments" flag in the aggregate.** These
   become state kinds and wrappers owned by the framework (section 2.4).
-- **No opaque `any` channel.** Configuration is decoded once, by the factory that
-  builds the definition (section 3.2).
+- **No opaque `any` channel.** Configuration is decoded once per executor, by the
+  definition's `Configure` (section 3.2).
 
 Specialization is kept, but moved: the fast SUM paths (int64 lanes, dense
 direct-index sums, narrow decimal state, run detection) become alternative `Step`
 and `Combine` kernels. The factory picks one per overload when it builds the
 definition. One SUM definition with several kernels replaces six executors, each
 with its own merge, flush, serializer and preflight.
+
+### 1.1 Object state, configuration and runtime
+
+Phase 3 builds the Object kind and two optional hooks:
+
+- **Object columns.** `StateColumn{Kind: StateObject, Object: &ObjectSpec{...}}`
+  is the last state column, at most one per definition. Each group holds an
+  `AggObject` (`MarshaledSize`/`MarshalTo`/`UnmarshalFromReader`/`Size`/`Free`),
+  made by `ObjectSpec.New` the first time a row or a partial state reaches the
+  group. A group without one is empty and encodes as zero bytes. `Strict` means a
+  row with a NULL argument does not reach its group. `ReserveFill` and
+  `ReserveMerge` reserve whatever Step and Combine will grow the objects by.
+  Under an allocation account, the executor makes the missing objects in the
+  preflight but keeps them pending: a group takes its object only when Step or
+  Combine reaches it, so a preflight changes no value and Group may spill after it
+  and retry the unit.
+- **`Configure func([]byte) error`** takes the encoded `AggregateConfig` before
+  any row. The executor merges only states whose configurations hash equal, and
+  whose argument and result types are equal (Object-only states have no typed
+  columns to compare).
+- **`Runtime AggRuntime`** is what an executor holds outside its groups: a charged
+  configuration, a device engine, rows Step buffers before they reach their groups.
+  The executor gives it the allocation account, adds its `Size`, frees it, and
+  calls `Sync` before it reads its groups: to flush or save them, and as a merge
+  source. VECTOR_MATMUL keeps its GPU engine and tile there.
+- **`Props.NoDistinct`** rejects DISTINCT for an aggregate that never took it.
+
+HLL (APPROX_COUNT, APPROX_COUNT_DISTINCT, HLL_ADD_AGG, HLL_MERGE_AGG),
+BITMAP_CONSTRUCT_AGG, BITMAP_OR_AGG, APPROX_PERCENTILE and VECTOR_MATMUL are
+definitions over Object columns.
+
+### 1.2 SavedArgs state, as built
+
+Phase 3 builds the SavedArgs kind without a spec:
+
+- **The column.** `StateColumn{Kind: StateSavedArgs}` is the definition's only
+  column. The executor keeps each group's argument rows in `aggExec`'s saved
+  arguments, deduplicated when the query says DISTINCT. A row with a NULL argument
+  is not kept. Combine is the executor's union, so the definition has none.
+- **Step and Final.** `Step` is `SaveArgs`, or a function that checks the rows and
+  then calls `States.Save`; quantileExactWeighted checks its weights this way.
+  Final reads a group through `States.SavedRows` and `States.EachSaved`; a row of
+  several arguments splits with `SplitSaved`. `States.Context` is the context of
+  the running Flush, for a long Final to stop on.
+- **One group, dense.** A single-group executor (no GROUP BY, or a window) of one
+  fixed-width argument keeps its rows in segments of up to 262,144 values instead
+  of the skiplist, and its Final selects in place. The two forms merge and
+  serialize into each other. MEDIAN and the ordered percentiles take this path.
+- **Spilling.** A definition's `Runtime` may be an `AggSpiller`: the executor
+  calls `Grown` after each batch it takes, and the spiller may move the saved
+  arguments to disk. A spilled state is no partial result: the executor refuses
+  to save one, or merge from one. Numeric PERCENTILE_CONT and PERCENTILE_DISC
+  keep their sorted runs this way when the group operator or a window configures
+  it (`ConfigureOrderedPercentileSpill`).
+- **Encoded entries.** A column with an `Encode` saves one entry per row that
+  the definition makes (`RowEncoder`: `Size`, negative for a row it skips, and
+  `Append`), with `SaveEncoded` as Step. The executor keeps every row in input
+  order and leaves DISTINCT to Final (`States.Distinct`). With `EncodeDistinct`,
+  the executor instead keeps each distinct entry once, in the order of its first
+  row and with that row's `Tag` (`EachSavedTagged`). GROUP_CONCAT encodes its
+  source row, concatenated fields and ORDER BY fields, and sorts in Final; this
+  replaces the spec's order-by keys. GROUP_CONCAT(DISTINCT) keeps distinct
+  entries, the source row being the tag. Ordered, an entry is a value with its
+  order-by fields, so a value can have several; at a batch boundary, once the
+  state has doubled, the runtime keeps only the first of each value in the order,
+  as Final does. Its memory stays within about twice the distinct values.
+- **Source rows.** A GROUP_CONCAT entry carries the row it came from, for its
+  truncation warnings. A process that does not know its rows' positions in the
+  statement (a remote CN) saves row 0 and numbers its warnings locally. The
+  wire switches and the provenance trailer are gone.
+- **Not yet.** `Distinct(def)`: `groupAggExec` still does its work
+  (`flushDistinct`).
+
+MEDIAN, PERCENTILE_CONT, PERCENTILE_DISC, quantileExactWeighted, GROUP_CONCAT,
+JSON_ARRAYAGG and JSON_OBJECTAGG are definitions over a SavedArgs column. Their
+DISTINCT partials merge (D8). JSON_OBJECTAGG(DISTINCT) removes duplicate pairs
+for every value type.
 
 ## 2. One executor
 
@@ -891,7 +968,9 @@ apply to every phase:
   including on cancel.
 - **Gates.** Each migration phase must show no regression beyond noise. It is checked
   with focused aggexec microbenchmarks (BatchFill and BatchMerge per aggregate and
-  type) and TPC-H SF100 on the fast cores, compared with the parent commit.
+  type) and TPC-H SF50 on the fast cores, compared with the parent commit: per-query
+  warm time and peak CN memory. An aggregate that TPC-H does not run is measured on
+  its own, against the parent commit.
 
 ## 7. Compatibility
 

@@ -27,9 +27,8 @@ import (
 // matched. The query therefore lists the graph and each matched base table,
 // with the views the GRAPH_TABLE was bound inside, so that the privilege is
 // checked as a scan's is: on behalf of a view's definer where the view says
-// so. A query that lists a graph is also bound again each time it runs,
-// because a graph can be dropped, recreated or become invalid without the
-// version of any table changing.
+// so. This list is deliberately narrower than the catalog dependencies:
+// a declared table that cannot match still participates in graph validity.
 func (builder *QueryBuilder) recordGraphAccess(ctx *BindContext, database, relation string) {
 	for _, access := range builder.qry.GraphAccesses {
 		if access.DatabaseName == database && access.RelationName == relation && sameViewPath(access.ViewPath, ctx.viewPath) {
@@ -51,6 +50,26 @@ func sameViewPath(a, b []*plan.ViewStep) bool {
 		}
 	}
 	return true
+}
+
+// graphDependencyContext records the persistent objects used to validate
+// the entire declaration, before enumeration and scan elimination. The graph
+// itself is a catalog relation: replacing it changes its object ID even when
+// every base table is unchanged.
+type graphDependencyContext struct {
+	CompilerContext
+	query *plan.Query
+}
+
+func (c *graphDependencyContext) unwrapCompilerContext() CompilerContext { return c.CompilerContext }
+
+func (c *graphDependencyContext) ResolvePersistentRelation(db, name string, snapshot *Snapshot) (*ObjectRef, *TableDef, error) {
+	obj, def, err := resolvePersistentRelation(c.CompilerContext, db, name, snapshot)
+	if err == nil && obj != nil && def != nil {
+		c.query.CatalogDependencies = appendPrepareSchemas(c.query.CatalogDependencies,
+			prepareSchemaRefWithSnapshot(obj, def, snapshot))
+	}
+	return obj, def, err
 }
 
 // resolvePropertyGraph binds the stored declaration of a graph at snapshot.

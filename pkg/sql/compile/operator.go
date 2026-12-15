@@ -62,6 +62,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/limit"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/lockop"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/loopjoin"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/membershipcollect"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/merge"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/mergeblock"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/mergecte"
@@ -180,6 +181,7 @@ func dupOperatorWithContext(sourceOp vm.Operator, index int, maxParallel int, du
 		op.HashOnPK = t.HashOnPK
 		op.NeedBatches = t.NeedBatches
 		op.NeedAllocateSels = t.NeedAllocateSels
+		op.MembershipProbe = t.MembershipProbe
 		op.IsShuffle = t.IsShuffle
 		op.Conditions = t.Conditions
 		op.OwnsConstantFilterDiagnostics = t.OwnsConstantFilterDiagnostics
@@ -536,6 +538,7 @@ func dupOperatorWithContext(sourceOp vm.Operator, index int, maxParallel int, du
 		op.OwnedOutput = sourceArg.OwnedOutput
 		op.OwnedColumnCount = sourceArg.OwnedColumnCount
 		op.StringHashKey = sourceArg.StringHashKey
+		op.GroupInputCols = sourceArg.GroupInputCols
 		op.ShuffleKeyColumns = append([]int32(nil), sourceArg.ShuffleKeyColumns...)
 		op.SetInfo(&info)
 		return op
@@ -808,6 +811,11 @@ func dupOperatorWithContext(sourceOp vm.Operator, index int, maxParallel int, du
 		t := sourceOp.(*postdml.PostDml)
 		op := postdml.NewArgument()
 		op.PostDmlCtx = t.PostDmlCtx
+		op.SetInfo(&info)
+		return op
+	case vm.MembershipCollect:
+		t := sourceOp.(*membershipcollect.MembershipCollect)
+		op := membershipcollect.NewArgument(t.KeyCol, t.KeyType, t.Required, t.Group)
 		op.SetInfo(&info)
 		return op
 	}
@@ -1118,6 +1126,12 @@ func hasPartitionedUpdateTarget(contexts []*plan.UpdateCtx) bool {
 	return false
 }
 
+func isPartitionIndexInsert(node *plan.Node) bool {
+	// Recursive FK actions can preserve extra projection columns on ordinary
+	// indexes. Only the planner knows whether those columns are routing keys.
+	return node.GetInsertCtx().GetPartitionIndexRouting()
+}
+
 func constructInsert(
 	proc *process.Process,
 	node *plan.Node,
@@ -1143,6 +1157,9 @@ func constructInsert(
 	arg.ToWriteS3 = toS3
 
 	ps := proc.GetPartitionService()
+	if ps.Enabled() && isPartitionIndexInsert(node) {
+		return insert.NewPartitionIndexInsert(arg, oldCtx.TableDef.TblId, int32(len(oldCtx.TableDef.Cols))), nil
+	}
 	if !ps.Enabled() || !features.IsPartitioned(oldCtx.TableDef.FeatureFlag) {
 		return arg, nil
 	}
@@ -3256,6 +3273,9 @@ func constructBroadcastHashBuild(op vm.Operator, proc *process.Process, mcpu int
 
 		ret.HashOnPK = arg.HashOnPK
 		ret.NeedAllocateSels = !arg.HashOnPK && !arg.IsMark() && !arg.ProbesBuildKeyOnly()
+		ret.MembershipProbe = arg.IsLeftSemi() && arg.ProbesBuildKeyOnly() && !arg.AsofBuildLeft &&
+			len(arg.EqConds[0]) == 1 && len(arg.EqConds[1]) == 1 &&
+			arg.EqConds[0][0].Typ.Id == arg.EqConds[1][0].Typ.Id
 		ret.TrackNullKeys = arg.IsMark() && !arg.ExistenceOnly
 		if !arg.AsofBuildLeft && len(arg.RuntimeFilterSpecs) > 0 {
 			ret.RuntimeFilterSpec = arg.RuntimeFilterSpecs[0]
