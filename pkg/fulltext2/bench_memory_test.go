@@ -114,7 +114,7 @@ func BenchmarkQueryMemory(b *testing.B) {
 		k       int
 		workers int
 	}
-	var dims []dim
+	dims := make([]dim, 0, 7)
 	for _, d := range []int{2000, 20000, 200000} { // documents per segment
 		dims = append(dims, dim{benchShape{d, 1}, 10, 1})
 	}

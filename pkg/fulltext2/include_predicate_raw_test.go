@@ -50,7 +50,7 @@ func TestIncludePredicateLoadedMatchesBuilt(t *testing.T) {
 	require.NoError(t, err)
 	loaded := loadDAATTestSegment(t, built)
 
-	var specs []string
+	specs := make([]string, 0, 65*len(incTypes)+3)
 	for col := range incTypes {
 		for _, op := range []string{"=", "!=", "<", "<=", ">", ">="} {
 			for _, v := range []string{"0", "5", "-5", "250", "65000", "-1", "4294967290", "18446744073709551610", `"a"`, `"ab"`} {

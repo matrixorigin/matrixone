@@ -17,9 +17,9 @@ package fulltext2
 import (
 	"bytes"
 	"sync"
-	"unsafe"
 
 	"github.com/blevesearch/vellum"
+	"github.com/matrixorigin/matrixone/pkg/common/util"
 )
 
 // termDict is the on-disk / loaded term dictionary of a segment: a vellum FST
@@ -82,7 +82,7 @@ func (d *termDict) get(term string) (val uint64, ok bool, err error) {
 		}
 	}
 	// vellum only reads the key, so it can view the string's bytes.
-	val, ok, err = r.Get(unsafe.Slice(unsafe.StringData(term), len(term)))
+	val, ok, err = r.Get(util.UnsafeStringToBytes(term))
 	d.readers.Put(r)
 	return val, ok, err
 }
@@ -165,7 +165,7 @@ func (s *Segment) forEachPrefixSource(prefix string, fn func([]byte, termSource)
 	if s.dict == nil {
 		for _, term := range s.PrefixRange(prefix) {
 			if tp, ok := s.terms[term]; ok {
-				fn(unsafe.Slice(unsafe.StringData(term), len(term)), sourceOf(tp))
+				fn(util.UnsafeStringToBytes(term), sourceOf(tp))
 			}
 		}
 		return nil

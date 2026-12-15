@@ -17,8 +17,10 @@ package fulltext2
 import (
 	"encoding/binary"
 	"fmt"
+	"strings"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/stretchr/testify/require"
 )
 
@@ -219,4 +221,29 @@ func BenchmarkLiveTermDF(b *testing.B) {
 			}
 		}
 	}
+}
+
+// Liveness compares loaded uuid pks by value, as the decoded keys did: copies
+// stored as differently cased text are one pk, and a delete hides either form.
+func TestResolveUuidPkByValue(t *testing.T) {
+	const upper = "6BA7B810-9DAD-11D1-80B4-00C04FD430C8"
+	load := func(id, pk string, recency int64) *Segment {
+		b := NewBuilder(id, int32(types.T_uuid))
+		require.NoError(t, b.Add("x", 0, pk))
+		seg, err := b.Finish()
+		require.NoError(t, err)
+		loaded := loadDAATTestSegment(t, seg)
+		loaded.Recency = recency
+		return loaded
+	}
+	old, cur := load("a", upper, 1), load("b", strings.ToLower(upper), 2)
+	idx := NewIndex([]*Segment{old, cur}, nil)
+	require.EqualValues(t, 1, idx.globalN)
+	require.False(t, idx.isLive(0, 0))
+	require.True(t, idx.isLive(1, 0))
+
+	u, err := types.ParseUuid(upper)
+	require.NoError(t, err)
+	idx = NewIndex([]*Segment{load("c", upper, 1)}, map[any]int64{u: 2})
+	require.Zero(t, idx.globalN)
 }

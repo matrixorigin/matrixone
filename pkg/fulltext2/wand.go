@@ -104,13 +104,6 @@ func (s *Segment) lookupRanking(term string) (termSource, *wandBuf, bool) {
 	return termSource{dir: dir, df: dir.df, maxTf: dir.maxTf, minDocLen: dir.minDocLen}, nil, true
 }
 
-func (src termSource) nblk() int {
-	if src.tp != nil {
-		return src.tp.nblk()
-	}
-	return src.dir.blockCount
-}
-
 // eachBlock decodes the term's doc IDs and capped tfs one block at a time into
 // docs and tfs (cap BlockSize) until fn returns false.
 func (src termSource) eachBlock(docs []int64, tfs []uint8, fn func(docs []int64, tfs []uint8) bool) {
@@ -183,15 +176,9 @@ type wandIter struct {
 	metaBlk   termDirectoryBlock
 }
 
-// newWandIter creates one block-decoding posting cursor. Scoring metadata is filled by
-// the owning search path: disjunctive WAND needs weight/maxImpact, while conjunctive
-// MUST intersection only needs idf2 and the ordered doc/tf cursor.
-func newWandIter(src termSource) *wandIter {
-	return newWandIterBuf(src, getWandBuf())
-}
-
-// newWandIterBuf creates the cursor over src with the buffer src was resolved
-// into, or a new one when b is nil.
+// newWandIterBuf creates one block-decoding posting cursor over src with the buffer
+// src was resolved into, or a new one when b is nil. Scoring metadata is filled by
+// the owning search path.
 func newWandIterBuf(src termSource, b *wandBuf) *wandIter {
 	it := new(wandIter)
 	initWandIter(it, src, b)

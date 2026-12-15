@@ -17,9 +17,10 @@ package fulltext2
 import (
 	"encoding/binary"
 	"sort"
-	"unsafe"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/util"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex"
 )
 
@@ -452,19 +453,27 @@ func (s *Segment) residentBytes() int64 {
 const badPkKey = "\x00fulltext2:unreadable-pk"
 
 // pkKey is the pk's canonical encoded bytes as a map key. On a loaded segment it
-// views the docmap without copying and is valid while the segment is.
+// views the docmap without copying and is valid while the segment is. A loaded
+// uuid is decoded and re-encoded, so equal uuids give equal keys.
 func (s *Segment) pkKey(ord int64) string {
 	var b []byte
 	var err error
-	if s.pks != nil {
+	switch {
+	case s.pks != nil:
 		b, err = encodePk(s.PkType, s.pks[ord])
-	} else {
+	case s.PkType == int32(types.T_uuid):
+		v := s.pk(ord)
+		if v == nil {
+			return badPkKey
+		}
+		b, err = encodePk(s.PkType, v)
+	default:
 		b, err = s.pkContent(ord)
 	}
 	if err != nil {
 		return badPkKey
 	}
-	return unsafe.String(unsafe.SliceData(b), len(b))
+	return util.UnsafeBytesToString(b)
 }
 
 // pkContent returns the canonical PK content bytes for a loaded segment without
