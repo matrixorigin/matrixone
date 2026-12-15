@@ -175,102 +175,56 @@ func (f *i30949Fixture) quotaRows(accountID int) [][2]int64 {
 	return out
 }
 
-type stmtOutcome struct{ err error }
+type asyncStatement struct {
+	done chan struct{}
+	err  error // published by closing done
+}
 
-// startAsync runs statement on db in its own goroutine under a cancellable
-// child of the fixture context. The cleanup (registered at the start, so it
-// runs before any earlier-registered pacer cleanup — LIFO) performs the
-// abandon sequence: cancel the client context, kill the server session so a
-// request parked inside the admission hook is server-cancelled BEFORE the
-// pacer releases the barrier (otherwise the released admission could run to
-// commit on a not-yet-cancelled context — observed as usage+1 in r13 run 2),
-// then join the goroutine. The join waits on done rather than draining ch a
-// second time: a phase that already consumed its outcome must not pay (and
-// fail) a 45s timeout here.
-func startAsync(t *testing.T, f *i30949Fixture, db *sql.DB, statement string) chan stmtOutcome {
+// Keep the session pinned through cleanup. processlist.info can retain a
+// completed statement for three seconds and concurrent statements can have
+// identical text, so it cannot identify the request to cancel.
+func startAsync(t *testing.T, f *i30949Fixture, db *sql.DB, statement string) *asyncStatement {
 	t.Helper()
+	conn, err := db.Conn(f.ctx)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		if err := conn.Close(); err != nil && !errors.Is(err, sql.ErrConnDone) {
+			t.Errorf("close async connection: %v", err)
+		}
+	})
+	var id uint64
+	require.NoError(t, conn.QueryRowContext(f.ctx, "select connection_id()").Scan(&id))
+
 	ctx, cancel := context.WithCancel(f.ctx)
-	ch := make(chan stmtOutcome, 1)
-	done := make(chan struct{})
+	stmt := &asyncStatement{done: make(chan struct{})}
 	go func() {
-		defer close(done)
-		_, err := db.ExecContext(ctx, statement)
-		ch <- stmtOutcome{err: err}
+		defer close(stmt.done)
+		_, stmt.err = conn.ExecContext(ctx, statement)
 	}()
 	t.Cleanup(func() {
-		cancel()
-		f.killStatement(t, statement)
 		select {
-		case <-done:
+		case <-stmt.done:
+			cancel()
+			return
+		default:
+		}
+		// A parked admission must be cancelled on the server before the
+		// earlier-registered pacer cleanup releases it. Client cancellation
+		// alone cannot guarantee that ordering.
+		killCtx, stop := context.WithTimeout(f.ctx, 30*time.Second)
+		_, err := f.sys.ExecContext(killCtx, fmt.Sprintf("kill query %d", id))
+		stop()
+		cancel()
+		if err != nil {
+			t.Errorf("cancel async statement %q on connection %d: %v", statement, id, err)
+		}
+		select {
+		case <-stmt.done:
 		case <-time.After(45 * time.Second):
 			t.Errorf("async statement did not finish after cancellation: %s", statement)
 		}
 	})
-	return ch
-}
-
-// killStatement server-cancels every session still executing statement. It
-// exists for the abandon path (client-side cancel alone does not reach a
-// request parked inside the admission hook deterministically); on any other
-// path the statement has already finished and it is a no-op.
-func (f *i30949Fixture) killStatement(t *testing.T, statement string) {
-	t.Helper()
-	probe := "select conn_id from information_schema.processlist where info = '" +
-		strings.ReplaceAll(statement, "'", "''") + "'"
-	// One bounded probe -> KILL pass: establish server-side cancellation on
-	// every session still executing statement. Waiting for the processlist
-	// row to disappear is NOT this helper's job: a request parked inside
-	// the admission hook keeps its row until the pacer cleanup releases
-	// the barrier (which runs after this cleanup by LIFO order), so the
-	// post-release drain belongs to requireStatementDrained. A killed or
-	// already-closing session reports an error from KILL (benign: the r13
-	// run-2 commit-after-release incident came from releasing WITHOUT the
-	// kill/closed session, and the residue assertions below verify the
-	// outcome). On any other path the statement already finished and this
-	// is a no-op.
-	ctx, cancel := context.WithTimeout(f.ctx, time.Minute)
-	// Consume and close every row BEFORE cancelling the query context:
-	// cancelling first empties the result set (observed: an active
-	// statement's row suppressed, its KILL skipped). The closure keeps the
-	// deferred rows.Close ahead of the cancel below on every path.
-	ids, readErr := func() (ids []int, readErr error) {
-		rows, err := f.sys.QueryContext(ctx, probe)
-		if err != nil {
-			return nil, fmt.Errorf("probe %q: %w", probe, err)
-		}
-		defer func() {
-			if cerr := rows.Close(); cerr != nil && readErr == nil {
-				readErr = fmt.Errorf("close processlist rows: %w", cerr)
-			}
-		}()
-		for rows.Next() {
-			var id int
-			if err := rows.Scan(&id); err != nil {
-				return nil, fmt.Errorf("scan conn_id: %w", err)
-			}
-			ids = append(ids, id)
-		}
-		if err := rows.Err(); err != nil {
-			return nil, fmt.Errorf("iterate processlist rows: %w", err)
-		}
-		return ids, nil
-	}()
-	cancel()
-	if readErr != nil {
-		// A failed probe cannot prove absence: mark the test but keep the
-		// cleanup chain alive (this runs inside t.Cleanup, where FailNow
-		// would skip the remaining releases).
-		t.Errorf("killStatement read for %q failed: %v", statement, readErr)
-		return
-	}
-	for _, id := range ids {
-		kctx, kcancel := context.WithTimeout(f.ctx, 30*time.Second)
-		_, err := f.sys.ExecContext(kctx, fmt.Sprintf("kill %d", id))
-		kcancel()
-		if err != nil {
-			t.Logf("kill %d for %q reported (benign when the client cancel already closed the session): %v", id, statement, err)
-		}
-	}
+	return stmt
 }
 
 // requireStatementDrained waits until no session is still executing (or
@@ -294,20 +248,20 @@ func (f *i30949Fixture) requireStatementDrained(t *testing.T, statement string) 
 	}
 }
 
-func requireBlockedFor(t *testing.T, ch chan stmtOutcome, what string) {
+func requireBlockedFor(t *testing.T, stmt *asyncStatement, what string) {
 	t.Helper()
 	select {
-	case got := <-ch:
-		t.Fatalf("%s finished with %v; expected it to stay blocked", what, got.err)
+	case <-stmt.done:
+		t.Fatalf("%s finished with %v; expected it to stay blocked", what, stmt.err)
 	case <-time.After(2600 * time.Millisecond):
 	}
 }
 
-func requireCompletes(t *testing.T, ch chan stmtOutcome, what string) error {
+func requireCompletes(t *testing.T, stmt *asyncStatement, what string) error {
 	t.Helper()
 	select {
-	case got := <-ch:
-		return got.err
+	case <-stmt.done:
+		return stmt.err
 	case <-time.After(90 * time.Second):
 		t.Fatalf("%s did not finish", what)
 		return nil
@@ -667,6 +621,26 @@ func runIssue30949PublicationSnapshotLifecycle(t *testing.T, c embed.Cluster) {
 	f.exec(f.pub, "create publication "+i30949PubName+" database "+i30949PubDB+" account "+i30949SubAccount)
 	f.exec(f.sub, "create database "+i30949SubDB+" from "+i30949PubAccount+" publication "+i30949PubName)
 	require.Equal(t, 2, f.count(f.sub, "select count(*) from "+i30949SubDB+".t"))
+
+	t.Run("completed async cleanup preserves the pooled session", func(t *testing.T) {
+		db, err := sql.Open("mysql", f.subDSN)
+		require.NoError(t, err)
+		defer func() { require.NoError(t, db.Close()) }()
+		db.SetMaxOpenConns(1)
+		connectionID := func() uint64 {
+			t.Helper()
+			var id uint64
+			require.NoError(t, db.QueryRowContext(f.ctx, "select connection_id()").Scan(&id))
+			return id
+		}
+		before := connectionID()
+		t.Run("complete", func(t *testing.T) {
+			result := startAsync(t, f, db, "select 30949 as async_cleanup_probe")
+			require.NoError(t, requireCompletes(t, result, "async cleanup probe"))
+		})
+		// A reconnect would hide a KILL against the idle session.
+		require.Equal(t, before, connectionID())
+	})
 
 	// newHeld pins one server session (the engine accepts DROP DATABASE
 	// inside an explicit transaction even though snapshot DDL is
