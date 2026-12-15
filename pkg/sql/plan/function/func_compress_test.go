@@ -270,6 +270,9 @@ func TestReleasedCompressionOverloads(t *testing.T) {
 	legacy, err := vector.NewConstBytes(types.T_blob.ToType(), []byte(releasedRepeatAFrame), 1, proc.Mp())
 	require.NoError(t, err)
 	t.Cleanup(func() { legacy.Free(proc.Mp()) })
+	empty, err := vector.NewConstBytes(types.T_blob.ToType(), nil, 1, proc.Mp())
+	require.NoError(t, err)
+	t.Cleanup(func() { empty.Free(proc.Mp()) })
 	for i := int32(0); i < 4; i++ {
 		encoder, ok := GetFunctionByIdWithoutError(encodeOverloadID(387, i))
 		require.True(t, ok)
@@ -283,16 +286,29 @@ func TestReleasedCompressionOverloads(t *testing.T) {
 		encoded = compressionResult(t, proc, writeZlib, input, fresh.retType(nil))
 		require.Equal(t, []byte{40, 0, 0, 0, 0x78}, encoded.GetBytesAt(0)[:5])
 		raw := input.GetBytesAt(0)
-		decoder, ok := GetFunctionByIdWithoutError(encodeOverloadID(388, i))
-		require.True(t, ok)
-		decode, _, _, _ := decoder.GetExecuteMethod()
-		require.Equal(t, raw, compressionResult(t, proc, decode, legacy, decoder.retType(nil)).GetBytesAt(0))
-		require.True(t, compressionResult(t, proc, decode, encoded, decoder.retType(nil)).IsNull(0))
-		decoder, ok = GetFunctionByIdWithoutError(encodeOverloadID(388, i+4))
-		require.True(t, ok)
-		decode, _, _, _ = decoder.GetExecuteMethod()
-		for _, frame := range []*vector.Vector{legacy, encoded} {
-			require.Equal(t, raw, compressionResult(t, proc, decode, frame, decoder.retType(nil)).GetBytesAt(0))
+		for _, tc := range []struct {
+			id          int64
+			zlibIsNull  bool
+			emptyIsNull bool
+		}{
+			{encodeOverloadID(UNCOMPRESS, i), false, true},
+			{encodeOverloadID(UNCOMPRESS, i+4), false, false},
+			{encodeOverloadID(UNCOMPRESS_V2, i), true, true},
+		} {
+			decoder, ok := GetFunctionByIdWithoutError(tc.id)
+			require.True(t, ok)
+			decode, _, _, _ := decoder.GetExecuteMethod()
+			decoded := compressionResult(t, proc, decode, legacy, decoder.retType(nil))
+			require.False(t, decoded.IsNull(0), "overload %d, raw frame", tc.id)
+			require.Equal(t, raw, decoded.GetBytesAt(0))
+			decoded = compressionResult(t, proc, decode, encoded, decoder.retType(nil))
+			require.Equal(t, tc.zlibIsNull, decoded.IsNull(0), "overload %d, zlib frame", tc.id)
+			if !tc.zlibIsNull {
+				require.Equal(t, raw, decoded.GetBytesAt(0))
+			}
+			decoded = compressionResult(t, proc, decode, empty, decoder.retType(nil))
+			require.Equal(t, tc.emptyIsNull, decoded.IsNull(0), "overload %d, empty input", tc.id)
+			require.Empty(t, decoded.GetBytesAt(0))
 		}
 	}
 }

@@ -54,18 +54,24 @@ mixed-version interpretation conflict. Deployment requires full shutdown.
 A stored CHECK, DEFAULT or generated expression can depend on the encoded
 bytes, decoded bytes or length returned by the released function.
 
-| Function | Argument order | v4.2.9 overloads | Fresh SQL overloads |
+| Function | Argument order | Persisted v4.2.9 overloads after upgrade | Fresh SQL overloads |
 | --- | --- | --- | --- |
 | COMPRESS | varchar, char, text, blob | 387/0–3, raw DEFLATE | 387/4–7, MySQL zlib |
-| UNCOMPRESS | blob, varchar, char, text | 388/0–3, complete raw DEFLATE after #34703, NULL on empty input | 388/4–7, zlib or complete raw DEFLATE, empty result on empty input |
+| UNCOMPRESS | blob, varchar, char, text | 388/0–3, MySQL zlib or raw DEFLATE, NULL on empty input | 388/4–7, MySQL zlib or raw DEFLATE, empty result on empty input |
 | UNCOMPRESSED_LENGTH | blob, varchar, char, text | 389/0–3, NULL below four bytes, full 32-bit header otherwise | 389/4–7, zero through four bytes, masked 30-bit header otherwise |
 | COMPRESS_V2 | varchar, char, text, blob | — | 639/0–3 |
-| UNCOMPRESS_V2 | varchar, char, text, blob | — | 640/0–3 |
+| UNCOMPRESS_V2 | varchar, char, text, blob | — | 640/0–3, raw DEFLATE |
 
-v4.2.9 consequently treats an empty BLOB as UNKNOWN in a CHECK that
-requires its uncompressed length to be positive. Fresh SQL sees zero.
+Persisted UNCOMPRESS reads raw DEFLATE from released COMPRESS and MySQL zlib
+from fresh COMPRESS. Upgraded generated columns and their indexes can
+therefore evaluate both old payloads and new writes. A persisted CHECK
+using `UNCOMPRESS('') IS NULL` still sees NULL from UNCOMPRESS. Persisted
+UNCOMPRESSED_LENGTH still returns NULL on an empty BLOB, so a CHECK that
+requires its length to be positive sees UNKNOWN. Fresh SQL sees zero.
 Fresh COMPRESS and all UNCOMPRESS paths use the 64 MiB decoded size limit.
-Both frame formats require the exact advertised length and complete stream.
+Both frame formats require the exact advertised length and stream EOF.
+The raw frame ends at DEFLATE EOF, and the MySQL zlib frame includes a
+checked Adler-32 trailer. Readers reject extra bytes after the frame.
 Follow the [UNCOMPRESS shutdown upgrade procedure](../cn/uncompress_upgrade_42.md)
 for persisted results affected by the former partial read.
 Reserve 387/4–7, 388/4–7 and 389/4–7 on main with identical semantics before

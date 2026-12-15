@@ -79,8 +79,14 @@ func compressVector(parameters []*vector.Vector, result vector.FunctionResultWra
 	}, selectList)
 }
 
-// uncompressLegacy reads the raw frame shared by released UNCOMPRESS and UNCOMPRESS_V2.
+// Persisted UNCOMPRESS 388/0..3 can receive either frame format after upgrade.
+// Keep the released NULL result for an empty input.
 func uncompressLegacy(parameters []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int, selectList *FunctionSelectList) error {
+	return uncompressVector(parameters, result, length, selectList, true)
+}
+
+// uncompressV2 reads the length-prefixed raw DEFLATE written by COMPRESS_V2.
+func uncompressV2(parameters []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int, selectList *FunctionSelectList) error {
 	var decoder compressionFrameDecoder
 	defer decoder.close()
 	return opUnaryBytesToBytesWithNullOnError(parameters, result, length, func(data []byte) ([]byte, error) {
@@ -122,6 +128,8 @@ func (d *compressionFrameDecoder) decodeRaw(data []byte, maxResultSize int) ([]b
 		return nil, err
 	}
 	decoded, err := d.readFrame(d.rawReader, int(declared))
+	// A raw frame ends with DEFLATE EOF. A zlib checksum, even after a
+	// valid DEFLATE stream, fails this check as trailing data.
 	if err == nil && d.src.Len() != 0 {
 		return nil, io.ErrUnexpectedEOF
 	}

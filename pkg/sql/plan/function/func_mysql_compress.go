@@ -125,7 +125,7 @@ func (d *compressionFrameDecoder) decodeZlib(data []byte, maxResultSize int) ([]
 	if len(data) == 0 {
 		return []byte{}, nil
 	}
-	// Avoid allocating a zlib reader for raw frames with an invalid zlib header.
+	// Released raw frames fail the zlib header check before reader allocation.
 	if len(data) < 6 || data[4]&0x0f != 8 || data[4]>>4 > 7 || binary.BigEndian.Uint16(data[4:6])%31 != 0 {
 		return nil, zlib.ErrHeader
 	}
@@ -143,6 +143,7 @@ func (d *compressionFrameDecoder) decodeZlib(data []byte, maxResultSize int) ([]
 	if err != nil {
 		return nil, err
 	}
+	// Reading through zlib EOF also verifies the Adler-32 checksum.
 	decoded, err := d.readFrame(d.zlibReader, int(originalLen))
 	if err != nil {
 		return nil, err
@@ -166,9 +167,16 @@ func Compress(parameters []*vector.Vector, result vector.FunctionResultWrapper, 
 
 // Uncompress decodes MySQL zlib frames and falls back to the released raw format.
 func Uncompress(parameters []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int, selectList *FunctionSelectList) error {
+	return uncompressVector(parameters, result, length, selectList, false)
+}
+
+func uncompressVector(parameters []*vector.Vector, result vector.FunctionResultWrapper, length int, selectList *FunctionSelectList, emptyIsNull bool) error {
 	var decoder compressionFrameDecoder
 	defer decoder.close()
 	return opUnaryBytesToBytesWithNullOnError(parameters, result, length, func(data []byte) ([]byte, error) {
+		if emptyIsNull && len(data) == 0 {
+			return nil, io.ErrUnexpectedEOF
+		}
 		decoded, err := decoder.decodeZlib(data, types.MaxBlobLen)
 		if err != nil {
 			return decoder.decodeRaw(data, types.MaxBlobLen)

@@ -171,10 +171,10 @@ func TestMySQLUncompressRequiresExactLengthAndEOF(t *testing.T) {
 	fixture := []byte{3, 0, 0, 0, 0x78, 0x9c, 0x4b, 0x4c, 0x4a, 0x06, 0x00, 0x02, 0x4d, 0x01, 0x27}
 	var decoder compressionFrameDecoder
 	t.Cleanup(decoder.close)
-	for _, advertised := range []uint32{4, types.MaxBlobLen} {
+	for _, advertised := range []uint32{2, 4, types.MaxBlobLen, types.MaxBlobLen + 1} {
 		input := bytes.Clone(fixture)
 		binary.LittleEndian.PutUint32(input, advertised)
-		_, err := decoder.decodeZlib(input, types.MaxBlobLen)
+		_, err := decoder.decodeZlib(input, types.MaxBlobLen+1)
 		require.Error(t, err)
 		require.Less(t, len(decoder.dst), 1024, "advertised size must not be eagerly allocated")
 	}
@@ -197,6 +197,14 @@ func TestMySQLUncompressRequiresExactLengthAndEOF(t *testing.T) {
 		require.Error(t, err)
 	}
 	decoded, err = decoder.decodeZlib(fixture, types.MaxBlobLen)
+	require.NoError(t, err)
+	require.Equal(t, []byte("abc"), decoded)
+
+	// The raw reader must reject a checksum even if the zlib header is removed.
+	rawWithChecksum := append(bytes.Clone(fixture[:4]), fixture[6:]...)
+	_, err = decoder.decodeRaw(rawWithChecksum, types.MaxBlobLen)
+	require.Error(t, err)
+	decoded, err = decoder.decodeRaw(rawWithChecksum[:len(rawWithChecksum)-4], types.MaxBlobLen)
 	require.NoError(t, err)
 	require.Equal(t, []byte("abc"), decoded)
 }

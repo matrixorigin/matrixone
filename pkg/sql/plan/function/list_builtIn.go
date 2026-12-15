@@ -3471,7 +3471,7 @@ var supportedStringBuiltIns = []FuncNew{
 	versionedCompressionBuiltin(UNCOMPRESS, uncompressLegacy, Uncompress),
 	versionedCompressionBuiltin(UNCOMPRESSED_LENGTH, uncompressedLengthLegacy, UncompressedLength),
 	compressionBuiltin(COMPRESS_V2, CompressV2),
-	compressionBuiltin(UNCOMPRESS_V2, uncompressLegacy),
+	compressionBuiltin(UNCOMPRESS_V2, uncompressV2),
 
 	// random_bytes
 	{
