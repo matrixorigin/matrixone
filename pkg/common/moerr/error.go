@@ -1140,6 +1140,12 @@ func NewGroupConcatCut(ctx context.Context, row uint64) *Error {
 	return newError(ctx, ErrGroupConcatCut, row)
 }
 
+// NewAssignmentValueTruncated returns a statement error with MySQL diagnostic
+// 1265/01000 using the same error code as ENUM and SET assignment truncation.
+func NewAssignmentValueTruncated(ctx context.Context, message string) *Error {
+	return newError(ctx, ErrEnumSetValueTruncated, message)
+}
+
 func NewEnumSetValueTruncated(ctx context.Context, message string) *Error {
 	return newError(ctx, ErrEnumSetValueTruncated, message)
 }

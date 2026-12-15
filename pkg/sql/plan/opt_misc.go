@@ -1117,10 +1117,15 @@ func (builder *QueryBuilder) rewriteEffectlessAggToProject(nodeID int32) {
 	if !containsAllPKs(groupCol, scan.TableDef) {
 		return
 	}
+	groupingToProject(node)
+}
+
+func groupingToProject(node *plan.Node) {
 	node.NodeType = plan.Node_PROJECT
 	node.BindingTags = node.BindingTags[:1]
 	node.ProjectList = node.GroupBy
 	node.GroupBy = nil
+	node.SpillMem = 0
 }
 
 func makeBetweenExprFromDateFormat(equalFunc *plan.Function, dateformatFunc *plan.Function, intervalStr string, builder *QueryBuilder) *plan.Expr {

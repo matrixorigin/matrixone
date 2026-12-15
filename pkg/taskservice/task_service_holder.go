@@ -18,7 +18,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-sql-driver/mysql"
@@ -37,6 +39,7 @@ var (
 )
 
 type taskServiceHolder struct {
+	closeOnce                  sync.Once
 	rt                         runtime.Runtime
 	addressFactory             func(context.Context, bool) (string, error)
 	taskStorageFactorySelector func(string, string, string) TaskStorageFactory
@@ -69,21 +72,20 @@ func NewTaskServiceHolderWithTaskStorageFactorySelector(
 	}
 }
 
-func (h *taskServiceHolder) Close() error {
-	defer h.rt.Logger().LogAction("close service-holder",
-		log.DefaultLogOptions().WithLevel(zap.DebugLevel))()
-
-	h.mu.Lock()
-	defer h.mu.Unlock()
-
-	if h.mu.closed {
-		return nil
-	}
-	h.mu.closed = true
-	if h.mu.service == nil {
-		return nil
-	}
-	return h.mu.service.Close()
+func (h *taskServiceHolder) Close() (err error) {
+	h.closeOnce.Do(func() {
+		defer h.rt.Logger().LogAction("close service-holder",
+			log.DefaultLogOptions().WithLevel(zap.DebugLevel))()
+		h.mu.Lock()
+		h.mu.closed = true
+		service := h.mu.service
+		h.mu.Unlock()
+		// A draining operation may still need to look up the service.
+		if service != nil {
+			err = service.Close()
+		}
+	})
+	return err
 }
 
 func (h *taskServiceHolder) Create(command logservicepb.CreateTaskService) error {
@@ -122,17 +124,27 @@ func (h *taskServiceHolder) Get() (TaskService, bool) {
 	return h.mu.service, true
 }
 
+// A handle lives until every call admitted on this physical store returns.
+// Reinstalling the same store changes the refresh token, not its lifetime.
+type taskStorageHandle struct {
+	store   TaskStorage
+	refs    atomic.Int64
+	drained chan struct{}
+}
+
 type refreshableTaskStorage struct {
+	closeOnce      sync.Once
 	rt             runtime.Runtime
-	refreshC       chan string
+	refreshC       chan *string
 	stopper        *stopper.Stopper
 	addressFactory func(context.Context, bool) (string, error)
 	storeFactory   TaskStorageFactory
 	mu             struct {
 		sync.RWMutex
-		closed      bool
-		lastAddress string
-		store       TaskStorage
+		closed bool
+		// Each installation gets a distinct pointer, even at the same address.
+		lastAddress *string
+		current     *taskStorageHandle
 	}
 }
 
@@ -142,199 +154,155 @@ func newRefreshableTaskStorage(
 	storeFactory TaskStorageFactory) TaskStorage {
 	s := &refreshableTaskStorage{
 		rt:             rt,
-		refreshC:       make(chan string, 1),
+		refreshC:       make(chan *string, 1),
 		addressFactory: addressFactory,
 		storeFactory:   storeFactory,
 		stopper: stopper.NewStopper("refresh-taskstorage",
 			stopper.WithLogger(rt.Logger().RawLogger())),
 	}
-	s.refresh(context.Background(), "")
+	s.refresh(context.Background(), nil, nil)
 	if err := s.stopper.RunTask(s.refreshTask); err != nil {
 		panic(err)
 	}
 	return s
 }
 
-func (s *refreshableTaskStorage) Close() error {
-	defer s.rt.Logger().LogAction("close refreshable-storage",
-		log.DefaultLogOptions().WithLevel(zap.DebugLevel))()
+func (s *refreshableTaskStorage) Close() (err error) {
+	s.closeOnce.Do(func() {
+		defer s.rt.Logger().LogAction("close refreshable-storage",
+			log.DefaultLogOptions().WithLevel(zap.DebugLevel))()
 
-	var err error
-	s.mu.Lock()
-	if s.mu.closed {
+		s.mu.Lock()
+		s.mu.closed = true
+		current := s.mu.current
 		s.mu.Unlock()
-		return nil
-	}
-	s.mu.closed = true
-	if s.mu.store != nil {
-		err = s.mu.store.Close()
-	}
-	s.mu.Unlock()
-	s.stopper.Stop()
-	close(s.refreshC)
+
+		s.stopper.Stop()
+		close(s.refreshC)
+		if current != nil {
+			current.release()
+			<-current.drained
+			err = current.store.Close()
+		}
+	})
 	return err
 }
 
-func (s *refreshableTaskStorage) PingContext(ctx context.Context) error {
+// The installation owns one reference. Once detached, only in-flight calls
+// can still hold the handle. The final release only signals the worker.
+func (h *taskStorageHandle) release() {
+	if h.refs.Add(-1) == 0 {
+		close(h.drained)
+	}
+}
+
+func (s *refreshableTaskStorage) closeRetired(h *taskStorageHandle) {
+	if err := h.store.Close(); err != nil {
+		s.rt.Logger().Error("taskservice.holder.refresh.close-previous.failed", zap.Error(err))
+	}
+}
+
+// Pin under the publication lock, never across a ping, SQL or callback.
+func (s *refreshableTaskStorage) acquire() (*taskStorageHandle, *string) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	if s.mu.store == nil {
-		return nil
+	if s.mu.closed {
+		return nil, s.mu.lastAddress
 	}
-	return s.mu.store.PingContext(ctx)
+	current := s.mu.current
+	if current != nil {
+		current.refs.Add(1)
+	}
+	return current, s.mu.lastAddress
+}
+
+func (s *refreshableTaskStorage) PingContext(ctx context.Context) error {
+	h, address := s.acquire()
+	if h == nil {
+		// Before the first successful installation there is no pool to ping.
+		if address == nil {
+			return nil
+		}
+		return ErrNotReady
+	}
+	defer h.release()
+	return h.store.PingContext(ctx)
+}
+
+func callTaskStorage[T any](s *refreshableTaskStorage, ctx context.Context, call func(TaskStorage) (T, error)) (T, *string, error) {
+	h, address := s.acquire()
+	var zero T
+	if h == nil {
+		return zero, address, ErrNotReady
+	}
+	defer h.release()
+	if err := h.store.PingContext(ctx); err != nil {
+		return zero, address, err
+	}
+	value, err := call(h.store)
+	return value, address, err
+}
+
+func withTaskStorage[T any](s *refreshableTaskStorage, ctx context.Context, call func(TaskStorage) (T, error)) (T, error) {
+	value, address, err := callTaskStorage(s, ctx, call)
+	if err != nil && ctx.Err() == nil {
+		s.maybeRefresh(address)
+	}
+	return value, err
 }
 
 func (s *refreshableTaskStorage) AddAsyncTask(ctx context.Context, tasks ...task.AsyncTask) (int, error) {
-	var v int
-	var err error
-	s.mu.RLock()
-	lastAddress := s.mu.lastAddress
-	if s.mu.store == nil {
-		err = ErrNotReady
-	} else if err = s.mu.store.PingContext(ctx); err == nil {
-		v, err = s.mu.store.AddAsyncTask(ctx, tasks...)
-	}
-	s.mu.RUnlock()
-	if err != nil {
-		s.maybeRefresh(lastAddress)
-	}
-	return v, err
+	return withTaskStorage(s, ctx, func(store TaskStorage) (int, error) {
+		return store.AddAsyncTask(ctx, tasks...)
+	})
 }
 
 func (s *refreshableTaskStorage) UpdateAsyncTask(ctx context.Context, tasks []task.AsyncTask, conditions ...Condition) (int, error) {
-	var v int
-	var err error
-	s.mu.RLock()
-	lastAddress := s.mu.lastAddress
-	if s.mu.store == nil {
-		err = ErrNotReady
-	} else if err = s.mu.store.PingContext(ctx); err == nil {
-		v, err = s.mu.store.UpdateAsyncTask(ctx, tasks, conditions...)
-	}
-	s.mu.RUnlock()
-	if err != nil {
-		s.maybeRefresh(lastAddress)
-	}
-	return v, err
+	return withTaskStorage(s, ctx, func(store TaskStorage) (int, error) {
+		return store.UpdateAsyncTask(ctx, tasks, conditions...)
+	})
 }
 
 func (s *refreshableTaskStorage) DeleteAsyncTask(ctx context.Context, conditions ...Condition) (int, error) {
-	var v int
-	var err error
-	s.mu.RLock()
-	lastAddress := s.mu.lastAddress
-	if s.mu.store == nil {
-		err = ErrNotReady
-	} else if err = s.mu.store.PingContext(ctx); err == nil {
-		v, err = s.mu.store.DeleteAsyncTask(ctx, conditions...)
-	}
-	s.mu.RUnlock()
-	if err != nil {
-		s.maybeRefresh(lastAddress)
-	}
-	return v, err
+	return withTaskStorage(s, ctx, func(store TaskStorage) (int, error) {
+		return store.DeleteAsyncTask(ctx, conditions...)
+	})
 }
 
 func (s *refreshableTaskStorage) QueryAsyncTask(ctx context.Context, conditions ...Condition) ([]task.AsyncTask, error) {
-	var v []task.AsyncTask
-	var err error
-	s.mu.RLock()
-	lastAddress := s.mu.lastAddress
-	if s.mu.store == nil {
-		err = ErrNotReady
-	} else if err = s.mu.store.PingContext(ctx); err == nil {
-		v, err = s.mu.store.QueryAsyncTask(ctx, conditions...)
-	}
-	s.mu.RUnlock()
-	if err != nil {
-		s.maybeRefresh(lastAddress)
-	}
-	return v, err
+	return withTaskStorage(s, ctx, func(store TaskStorage) ([]task.AsyncTask, error) {
+		return store.QueryAsyncTask(ctx, conditions...)
+	})
 }
 
 func (s *refreshableTaskStorage) AddCronTask(ctx context.Context, tasks ...task.CronTask) (int, error) {
-	var v int
-	var err error
-	s.mu.RLock()
-	lastAddress := s.mu.lastAddress
-	if s.mu.store == nil {
-		err = ErrNotReady
-	} else if err = s.mu.store.PingContext(ctx); err == nil {
-		v, err = s.mu.store.AddCronTask(ctx, tasks...)
-	}
-	s.mu.RUnlock()
-	if err != nil {
-		s.maybeRefresh(lastAddress)
-	}
-	return v, err
+	return withTaskStorage(s, ctx, func(store TaskStorage) (int, error) {
+		return store.AddCronTask(ctx, tasks...)
+	})
 }
 
 func (s *refreshableTaskStorage) QueryCronTask(ctx context.Context, c ...Condition) ([]task.CronTask, error) {
-	var v []task.CronTask
-	var err error
-	s.mu.RLock()
-	lastAddress := s.mu.lastAddress
-	if s.mu.store == nil {
-		err = ErrNotReady
-	} else if err = s.mu.store.PingContext(ctx); err == nil {
-		v, err = s.mu.store.QueryCronTask(ctx, c...)
-	}
-	s.mu.RUnlock()
-	if err != nil {
-		s.maybeRefresh(lastAddress)
-	}
-	return v, err
+	return withTaskStorage(s, ctx, func(store TaskStorage) ([]task.CronTask, error) {
+		return store.QueryCronTask(ctx, c...)
+	})
 }
 
 func (s *refreshableTaskStorage) UpdateCronTask(ctx context.Context, cronTask task.CronTask, task task.AsyncTask) (int, error) {
-	var v int
-	var err error
-	s.mu.RLock()
-	lastAddress := s.mu.lastAddress
-	if s.mu.store == nil {
-		err = ErrNotReady
-	} else if err = s.mu.store.PingContext(ctx); err == nil {
-		v, err = s.mu.store.UpdateCronTask(ctx, cronTask, task)
-	}
-	s.mu.RUnlock()
-	if err != nil {
-		s.maybeRefresh(lastAddress)
-	}
-	return v, err
+	return withTaskStorage(s, ctx, func(store TaskStorage) (int, error) {
+		return store.UpdateCronTask(ctx, cronTask, task)
+	})
 }
 
 func (s *refreshableTaskStorage) AddDaemonTask(ctx context.Context, tasks ...task.DaemonTask) (int, error) {
-	var v int
-	var err error
-	s.mu.RLock()
-	lastAddress := s.mu.lastAddress
-	if s.mu.store == nil {
-		err = ErrNotReady
-	} else if err = s.mu.store.PingContext(ctx); err == nil {
-		v, err = s.mu.store.AddDaemonTask(ctx, tasks...)
-	}
-	s.mu.RUnlock()
-	if err != nil {
-		s.maybeRefresh(lastAddress)
-	}
-	return v, err
+	return withTaskStorage(s, ctx, func(store TaskStorage) (int, error) {
+		return store.AddDaemonTask(ctx, tasks...)
+	})
 }
 
 func (s *refreshableTaskStorage) UpdateDaemonTask(ctx context.Context, tasks []task.DaemonTask, conditions ...Condition) (int, error) {
-	var v int
-	var err error
-	s.mu.RLock()
-	lastAddress := s.mu.lastAddress
-	if s.mu.store == nil {
-		err = ErrNotReady
-	} else if err = s.mu.store.PingContext(ctx); err == nil {
-		v, err = s.mu.store.UpdateDaemonTask(ctx, tasks, conditions...)
-	}
-	s.mu.RUnlock()
-	if err != nil {
-		s.maybeRefresh(lastAddress)
-	}
-	return v, err
+	return withTaskStorage(s, ctx, func(store TaskStorage) (int, error) {
+		return store.UpdateDaemonTask(ctx, tasks, conditions...)
+	})
 }
 
 func (s *refreshableTaskStorage) UpdateDaemonTaskStatus(
@@ -345,326 +313,155 @@ func (s *refreshableTaskStorage) UpdateDaemonTaskStatus(
 	endAt time.Time,
 	conditions ...Condition,
 ) (int, error) {
-	var v int
-	var err error
-	s.mu.RLock()
-	lastAddress := s.mu.lastAddress
-	if s.mu.store == nil {
-		err = ErrNotReady
-	} else if err = s.mu.store.PingContext(ctx); err == nil {
-		v, err = s.mu.store.UpdateDaemonTaskStatus(
+	return withTaskStorage(s, ctx, func(store TaskStorage) (int, error) {
+		return store.UpdateDaemonTaskStatus(
 			ctx, taskID, status, updateAt, endAt, conditions...)
-	}
-	s.mu.RUnlock()
-	if err != nil {
-		s.maybeRefresh(lastAddress)
-	}
-	return v, err
+	})
 }
 
 func (s *refreshableTaskStorage) DeleteDaemonTask(ctx context.Context, conditions ...Condition) (int, error) {
-	var v int
-	var err error
-	s.mu.RLock()
-	lastAddress := s.mu.lastAddress
-	if s.mu.store == nil {
-		err = ErrNotReady
-	} else if err = s.mu.store.PingContext(ctx); err == nil {
-		v, err = s.mu.store.DeleteDaemonTask(ctx, conditions...)
-	}
-	s.mu.RUnlock()
-	if err != nil {
-		s.maybeRefresh(lastAddress)
-	}
-	return v, err
+	return withTaskStorage(s, ctx, func(store TaskStorage) (int, error) {
+		return store.DeleteDaemonTask(ctx, conditions...)
+	})
 }
 
 func (s *refreshableTaskStorage) QueryDaemonTask(ctx context.Context, conditions ...Condition) ([]task.DaemonTask, error) {
-	var v []task.DaemonTask
-	var err error
-	s.mu.RLock()
-	lastAddress := s.mu.lastAddress
-	if s.mu.store == nil {
-		err = ErrNotReady
-	} else if err = s.mu.store.PingContext(ctx); err == nil {
-		v, err = s.mu.store.QueryDaemonTask(ctx, conditions...)
-	}
-	s.mu.RUnlock()
-	if err != nil {
-		s.maybeRefresh(lastAddress)
-	}
-	return v, err
+	return withTaskStorage(s, ctx, func(store TaskStorage) ([]task.DaemonTask, error) {
+		return store.QueryDaemonTask(ctx, conditions...)
+	})
 }
 
 func (s *refreshableTaskStorage) AddSQLTask(ctx context.Context, tasks ...SQLTask) (int, error) {
-	var v int
-	var err error
-	s.mu.RLock()
-	lastAddress := s.mu.lastAddress
-	if s.mu.store == nil {
-		err = ErrNotReady
-	} else if err = s.mu.store.PingContext(ctx); err == nil {
-		v, err = s.mu.store.AddSQLTask(ctx, tasks...)
-	}
-	s.mu.RUnlock()
-	if err != nil {
-		s.maybeRefresh(lastAddress)
-	}
-	return v, err
+	return withTaskStorage(s, ctx, func(store TaskStorage) (int, error) {
+		return store.AddSQLTask(ctx, tasks...)
+	})
 }
 
 func (s *refreshableTaskStorage) UpdateSQLTask(ctx context.Context, tasks []SQLTask, conditions ...Condition) (int, error) {
-	var v int
-	var err error
-	s.mu.RLock()
-	lastAddress := s.mu.lastAddress
-	if s.mu.store == nil {
-		err = ErrNotReady
-	} else if err = s.mu.store.PingContext(ctx); err == nil {
-		v, err = s.mu.store.UpdateSQLTask(ctx, tasks, conditions...)
-	}
-	s.mu.RUnlock()
-	if err != nil {
-		s.maybeRefresh(lastAddress)
-	}
-	return v, err
+	return withTaskStorage(s, ctx, func(store TaskStorage) (int, error) {
+		return store.UpdateSQLTask(ctx, tasks, conditions...)
+	})
 }
 
 func (s *refreshableTaskStorage) DeleteSQLTask(ctx context.Context, conditions ...Condition) (int, error) {
-	var v int
-	var err error
-	s.mu.RLock()
-	lastAddress := s.mu.lastAddress
-	if s.mu.store == nil {
-		err = ErrNotReady
-	} else if err = s.mu.store.PingContext(ctx); err == nil {
-		v, err = s.mu.store.DeleteSQLTask(ctx, conditions...)
-	}
-	s.mu.RUnlock()
-	if err != nil {
-		s.maybeRefresh(lastAddress)
-	}
-	return v, err
+	return withTaskStorage(s, ctx, func(store TaskStorage) (int, error) {
+		return store.DeleteSQLTask(ctx, conditions...)
+	})
 }
 
 func (s *refreshableTaskStorage) QuerySQLTask(ctx context.Context, conditions ...Condition) ([]SQLTask, error) {
-	var v []SQLTask
-	var err error
-	s.mu.RLock()
-	lastAddress := s.mu.lastAddress
-	if s.mu.store == nil {
-		err = ErrNotReady
-	} else if err = s.mu.store.PingContext(ctx); err == nil {
-		v, err = s.mu.store.QuerySQLTask(ctx, conditions...)
-	}
-	s.mu.RUnlock()
-	if err != nil {
-		s.maybeRefresh(lastAddress)
-	}
-	return v, err
+	return withTaskStorage(s, ctx, func(store TaskStorage) ([]SQLTask, error) {
+		return store.QuerySQLTask(ctx, conditions...)
+	})
 }
 
 func (s *refreshableTaskStorage) AddSQLTaskRun(ctx context.Context, runs ...SQLTaskRun) (int, error) {
-	var v int
-	var err error
-	s.mu.RLock()
-	lastAddress := s.mu.lastAddress
-	if s.mu.store == nil {
-		err = ErrNotReady
-	} else if err = s.mu.store.PingContext(ctx); err == nil {
-		v, err = s.mu.store.AddSQLTaskRun(ctx, runs...)
-	}
-	s.mu.RUnlock()
-	if err != nil {
-		s.maybeRefresh(lastAddress)
-	}
-	return v, err
+	return withTaskStorage(s, ctx, func(store TaskStorage) (int, error) {
+		return store.AddSQLTaskRun(ctx, runs...)
+	})
 }
 
 func (s *refreshableTaskStorage) UpdateSQLTaskRun(ctx context.Context, runs []SQLTaskRun, conditions ...Condition) (int, error) {
-	var v int
-	var err error
-	s.mu.RLock()
-	lastAddress := s.mu.lastAddress
-	if s.mu.store == nil {
-		err = ErrNotReady
-	} else if err = s.mu.store.PingContext(ctx); err == nil {
-		v, err = s.mu.store.UpdateSQLTaskRun(ctx, runs, conditions...)
-	}
-	s.mu.RUnlock()
-	if err != nil {
-		s.maybeRefresh(lastAddress)
-	}
-	return v, err
+	return withTaskStorage(s, ctx, func(store TaskStorage) (int, error) {
+		return store.UpdateSQLTaskRun(ctx, runs, conditions...)
+	})
 }
 
 func (s *refreshableTaskStorage) QuerySQLTaskRun(ctx context.Context, conditions ...Condition) ([]SQLTaskRun, error) {
-	var v []SQLTaskRun
-	var err error
-	s.mu.RLock()
-	lastAddress := s.mu.lastAddress
-	if s.mu.store == nil {
-		err = ErrNotReady
-	} else if err = s.mu.store.PingContext(ctx); err == nil {
-		v, err = s.mu.store.QuerySQLTaskRun(ctx, conditions...)
-	}
-	s.mu.RUnlock()
-	if err != nil {
-		s.maybeRefresh(lastAddress)
-	}
-	return v, err
+	return withTaskStorage(s, ctx, func(store TaskStorage) ([]SQLTaskRun, error) {
+		return store.QuerySQLTaskRun(ctx, conditions...)
+	})
 }
 
 func (s *refreshableTaskStorage) QueryLatestSQLTaskRun(ctx context.Context, accountID uint32, taskIDs []uint64) ([]SQLTaskRun, error) {
-	var v []SQLTaskRun
-	var err error
-	s.mu.RLock()
-	lastAddress := s.mu.lastAddress
-	if s.mu.store == nil {
-		err = ErrNotReady
-	} else if err = s.mu.store.PingContext(ctx); err == nil {
-		v, err = s.mu.store.QueryLatestSQLTaskRun(ctx, accountID, taskIDs)
-	}
-	s.mu.RUnlock()
-	if err != nil {
-		s.maybeRefresh(lastAddress)
-	}
-	return v, err
+	return withTaskStorage(s, ctx, func(store TaskStorage) ([]SQLTaskRun, error) {
+		return store.QueryLatestSQLTaskRun(ctx, accountID, taskIDs)
+	})
 }
 
 func (s *refreshableTaskStorage) AcquireSQLTaskRun(ctx context.Context, sqlTask SQLTask, run SQLTaskRun) (uint64, error) {
-	var v uint64
-	var err error
-	s.mu.RLock()
-	lastAddress := s.mu.lastAddress
-	if s.mu.store == nil {
-		err = ErrNotReady
-	} else if err = s.mu.store.PingContext(ctx); err == nil {
-		v, err = s.mu.store.AcquireSQLTaskRun(ctx, sqlTask, run)
-	}
-	s.mu.RUnlock()
-	if err != nil {
-		s.maybeRefresh(lastAddress)
-	}
-	return v, err
+	return withTaskStorage(s, ctx, func(store TaskStorage) (uint64, error) {
+		return store.AcquireSQLTaskRun(ctx, sqlTask, run)
+	})
 }
 
 func (s *refreshableTaskStorage) CompleteSQLTaskRun(ctx context.Context, run SQLTaskRun) (int, error) {
-	var v int
-	var err error
-	s.mu.RLock()
-	lastAddress := s.mu.lastAddress
-	if s.mu.store == nil {
-		err = ErrNotReady
-	} else if err = s.mu.store.PingContext(ctx); err == nil {
-		v, err = s.mu.store.CompleteSQLTaskRun(ctx, run)
-	}
-	s.mu.RUnlock()
-	if err != nil {
-		s.maybeRefresh(lastAddress)
-	}
-	return v, err
+	return withTaskStorage(s, ctx, func(store TaskStorage) (int, error) {
+		return store.CompleteSQLTaskRun(ctx, run)
+	})
 }
 
 func (s *refreshableTaskStorage) TriggerSQLTask(ctx context.Context, sqlTask SQLTask, asyncTask task.AsyncTask) (int, error) {
-	var v int
-	var err error
-	s.mu.RLock()
-	lastAddress := s.mu.lastAddress
-	if s.mu.store == nil {
-		err = ErrNotReady
-	} else if err = s.mu.store.PingContext(ctx); err == nil {
-		v, err = s.mu.store.TriggerSQLTask(ctx, sqlTask, asyncTask)
-	}
-	s.mu.RUnlock()
-	if err != nil {
-		s.maybeRefresh(lastAddress)
-	}
-	return v, err
+	return withTaskStorage(s, ctx, func(store TaskStorage) (int, error) {
+		return store.TriggerSQLTask(ctx, sqlTask, asyncTask)
+	})
 }
 
 func (s *refreshableTaskStorage) HeartbeatDaemonTask(ctx context.Context, tasks []task.DaemonTask) (int, error) {
-	var v int
-	var err error
-	s.mu.RLock()
-	lastAddress := s.mu.lastAddress
-	if s.mu.store == nil {
-		err = ErrNotReady
-	} else if err = s.mu.store.PingContext(ctx); err == nil {
-		v, err = s.mu.store.HeartbeatDaemonTask(ctx, tasks)
-	}
-	s.mu.RUnlock()
-	if err != nil {
-		s.maybeRefresh(lastAddress)
+	v, address, err := callTaskStorage(s, ctx, func(store TaskStorage) (int, error) {
+		return store.HeartbeatDaemonTask(ctx, tasks)
+	})
+	if err != nil && ctx.Err() == nil && !isOrdinaryTaskStorageConflict(err) {
+		s.maybeRefresh(address)
 	}
 	return v, err
 }
 
 func (s *refreshableTaskStorage) AddCDCTask(ctx context.Context, dt task.DaemonTask, callback func(context.Context, SqlExecutor) (int, error)) (int, error) {
-	v, lastAddress, err := s.AddCdcTaskSub(ctx, dt, callback)
-	if err != nil {
-		s.maybeRefresh(lastAddress)
+	v, address, err := s.AddCdcTaskSub(ctx, dt, callback)
+	if err != nil && ctx.Err() == nil {
+		s.maybeRefresh(address)
 	}
 	return v, err
 }
 
-func (s *refreshableTaskStorage) AddCdcTaskSub(ctx context.Context, dt task.DaemonTask, callback func(context.Context, SqlExecutor) (int, error)) (int, string, error) {
-	var v int
-	var err error
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	lastAddress := s.mu.lastAddress
-	if s.mu.store == nil {
-		err = ErrNotReady
-	} else if err = s.mu.store.PingContext(ctx); err == nil {
-		v, err = s.mu.store.AddCDCTask(ctx, dt, callback)
-	}
-	return v, lastAddress, err
+func (s *refreshableTaskStorage) AddCdcTaskSub(ctx context.Context, dt task.DaemonTask, callback func(context.Context, SqlExecutor) (int, error)) (int, *string, error) {
+	return callTaskStorage(s, ctx, func(store TaskStorage) (int, error) {
+		return store.AddCDCTask(ctx, dt, callback)
+	})
 }
 
 func (s *refreshableTaskStorage) UpdateOwnedCDCTask(ctx context.Context, owner CDCTaskOwner, target CDCTaskTransition, mutate func(context.Context, SqlExecutor) error) error {
-	var err error
-	var lastAddress string
-	func() {
-		s.mu.RLock()
-		defer s.mu.RUnlock()
-		lastAddress = s.mu.lastAddress
-		if s.mu.store == nil {
-			err = cdcTaskStorageError(ErrNotReady, false)
-		} else if err = s.mu.store.PingContext(ctx); err != nil {
-			err = cdcTaskStorageError(err, false)
-		} else {
-			err = s.mu.store.UpdateOwnedCDCTask(ctx, owner, target, mutate)
-		}
-	}()
-	var storeErr *CDCTaskStorageError
-	if errors.As(err, &storeErr) && ctx.Err() == nil {
-		s.maybeRefresh(lastAddress)
-	}
+	_, err := s.withCDCLease(ctx, func(store TaskStorage) (bool, error) {
+		return false, store.UpdateOwnedCDCTask(ctx, owner, target, mutate)
+	})
 	return err
 }
 
 func (s *refreshableTaskStorage) ClaimCDCRestart(ctx context.Context, task task.DaemonTask, previousRunner string, staleBefore time.Time) (bool, error) {
-	var claimed bool
+	return s.withCDCLease(ctx, func(store TaskStorage) (bool, error) {
+		return store.ClaimCDCRestart(ctx, task, previousRunner, staleBefore)
+	})
+}
+
+func (s *refreshableTaskStorage) withCDCLease(ctx context.Context, call func(TaskStorage) (bool, error)) (bool, error) {
+	h, address := s.acquire()
+	var ok bool
 	var err error
-	var lastAddress string
-	func() {
-		s.mu.RLock()
-		defer s.mu.RUnlock()
-		lastAddress = s.mu.lastAddress
-		if s.mu.store == nil {
-			err = cdcTaskStorageError(ErrNotReady, false)
-		} else if err = s.mu.store.PingContext(ctx); err != nil {
-			err = cdcTaskStorageError(err, false)
+	if h == nil {
+		err = cdcTaskStorageError(ErrNotReady, false)
+	} else {
+		defer h.release()
+		if pingErr := h.store.PingContext(ctx); pingErr != nil {
+			err = cdcTaskStorageError(pingErr, false)
 		} else {
-			claimed, err = s.mu.store.ClaimCDCRestart(ctx, task, previousRunner, staleBefore)
+			ok, err = call(h.store)
 		}
-	}()
-	var storeErr *CDCTaskStorageError
-	if errors.As(err, &storeErr) && ctx.Err() == nil {
-		s.maybeRefresh(lastAddress)
 	}
-	return claimed, err
+	if err != nil && ctx.Err() == nil && shouldRefreshCDCLease(err) {
+		s.maybeRefresh(address)
+	}
+	return ok, err
+}
+
+func shouldRefreshCDCLease(err error) bool {
+	// Only unwrap the lease boundary itself. A joined failure may contain a
+	// second commit or rollback error even if the first error is a conflict.
+	if storageErr, ok := err.(*CDCTaskStorageError); ok {
+		return !isOrdinaryTaskStorageConflict(storageErr.Err)
+	}
+	var storageErr *CDCTaskStorageError
+	return errors.As(err, &storageErr)
 }
 
 // isOrdinaryTaskStorageConflict reports a bare transactional conflict. The
@@ -680,30 +477,26 @@ func isOrdinaryTaskStorageConflict(err error) bool {
 
 func (s *refreshableTaskStorage) UpdateCDCTask(ctx context.Context, targetStatus task.TaskStatus, callback func(context.Context, task.TaskStatus, map[CDCTaskKey]struct{}, SqlExecutor) (int, error), conditions ...Condition) (int, error) {
 	v, lastAddress, err := s.UpdateCdcTaskSub(ctx, targetStatus, callback, conditions...)
-	if err != nil && !isOrdinaryTaskStorageConflict(err) {
+	if err != nil && ctx.Err() == nil && !isOrdinaryTaskStorageConflict(err) {
 		s.maybeRefresh(lastAddress)
 	}
 	return v, err
 }
 
-func (s *refreshableTaskStorage) UpdateCdcTaskSub(ctx context.Context, targetStatus task.TaskStatus, callback func(context.Context, task.TaskStatus, map[CDCTaskKey]struct{}, SqlExecutor) (int, error), conditions ...Condition) (int, string, error) {
-	var v int
-	var err error
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	lastAddress := s.mu.lastAddress
-	if s.mu.store == nil {
-		err = ErrNotReady
-	} else if err = s.mu.store.PingContext(ctx); err == nil {
-		v, err = s.mu.store.UpdateCDCTask(ctx, targetStatus, callback, conditions...)
-	}
-	return v, lastAddress, err
+func (s *refreshableTaskStorage) UpdateCdcTaskSub(ctx context.Context, targetStatus task.TaskStatus, callback func(context.Context, task.TaskStatus, map[CDCTaskKey]struct{}, SqlExecutor) (int, error), conditions ...Condition) (int, *string, error) {
+	return callTaskStorage(s, ctx, func(store TaskStorage) (int, error) {
+		return store.UpdateCDCTask(ctx, targetStatus, callback, conditions...)
+	})
 }
 
-func (s *refreshableTaskStorage) maybeRefresh(lastAddress string) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.mu.closed {
+func (s *refreshableTaskStorage) maybeRefresh(lastAddress *string) bool {
+	// The only writers publish a replacement or close the holder. In either
+	// case a failure on the previous store needs no further refresh.
+	if !s.mu.TryRLock() {
+		return false
+	}
+	defer s.mu.RUnlock()
+	if s.mu.closed || lastAddress != s.mu.lastAddress {
 		return false
 	}
 
@@ -719,63 +512,128 @@ func (s *refreshableTaskStorage) refreshTask(ctx context.Context) {
 	defer s.rt.Logger().LogAction("close refresh-task",
 		log.DefaultLogOptions().WithLevel(zap.DebugLevel))()
 
+	// Keep one busy retired pool off the refresh path. If another is
+	// displaced, service whichever drains first before admitting more work.
+	// This bounds the holder to the active pool and two retired pools.
+	var pending *taskStorageHandle
+	var drained <-chan struct{}
 	for {
 		select {
 		case <-ctx.Done():
-			return
-		case lastAddress := <-s.refreshC:
-			s.refresh(ctx, lastAddress)
-			// see pkg/logservice/service_commands.go#132
-			select {
-			case <-ctx.Done():
-				return
-			default:
+			if pending != nil {
+				<-drained
+				s.closeRetired(pending)
 			}
+			return
+		case <-drained:
+			s.closeRetired(pending)
+			pending, drained = nil, nil
+		case address := <-s.refreshC:
+			old := s.refresh(ctx, address, pending)
+			if old == nil {
+				continue
+			}
+			if pending != nil {
+				select {
+				case <-old.drained:
+					s.closeRetired(old)
+					continue
+				case <-drained:
+					s.closeRetired(pending)
+				}
+			}
+			pending, drained = old, old.drained
 		}
 	}
 }
 
-func (s *refreshableTaskStorage) refresh(ctx context.Context, lastAddress string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+func nilTaskStorage(store TaskStorage) bool {
+	v := reflect.ValueOf(store)
+	switch v.Kind() {
+	case reflect.Invalid:
+		return true
+	case reflect.Chan, reflect.Func, reflect.Map, reflect.Pointer, reflect.Slice:
+		return v.IsNil()
+	default:
+		return false
+	}
+}
 
-	if s.mu.store != nil {
-		_ = s.mu.store.Close()
+func (s *refreshableTaskStorage) refresh(ctx context.Context, lastAddress *string, pending *taskStorageHandle) *taskStorageHandle {
+	s.mu.RLock()
+	stale := s.mu.closed || s.mu.lastAddress != lastAddress
+	s.mu.RUnlock()
+	if stale || ctx.Err() != nil {
+		return nil
 	}
 
-	if s.mu.closed {
-		return
-	}
-	if lastAddress != "" && lastAddress != s.mu.lastAddress {
-		return
-	}
+	// Keep the current store available while resolving and creating its replacement.
 	connectAddress, err := s.addressFactory(ctx, true)
 	if err != nil {
 		s.rt.Logger().Error(
 			"taskservice.holder.refresh.failed",
-			zap.String("address", lastAddress),
+			zap.Stringp("address", lastAddress),
 			zap.Error(err))
-		return
+		return nil
 	}
 
-	s.mu.lastAddress = connectAddress
 	s.rt.Logger().Debug(
 		"taskservice.holder.refresh.trying",
 		zap.String("address", connectAddress),
 	)
 	store, err := s.storeFactory.Create(connectAddress)
+	if err == nil && nilTaskStorage(store) {
+		err = ErrNotReady
+	}
 	if err != nil {
 		s.rt.Logger().Error(
 			"taskservice.holder.refresh.failed",
 			zap.String("address", connectAddress),
 			zap.Error(err))
-		return
+		return nil
 	}
-	s.mu.store = store
-	s.rt.Logger().Debug(
-		"taskservice.holder.refresh.completed",
-		zap.String("sql-address", connectAddress),
-	)
+
+	// A factory must not reinstall a pool already draining on this worker.
+	if pending != nil && reflect.ValueOf(store).Comparable() && store == pending.store {
+		return nil
+	}
+
+	// The refresh worker serializes replacements. Recheck the installation and
+	// shutdown after lookup, and retire only the store we actually displace.
+	s.mu.Lock()
+	previous := s.mu.current
+	same := previous != nil && reflect.ValueOf(store).Comparable() && store == previous.store
+	if s.mu.closed || ctx.Err() != nil || s.mu.lastAddress != lastAddress {
+		s.mu.Unlock()
+		if !same {
+			_ = store.Close()
+		}
+		return nil
+	}
+	// Any queued failure came from the previous installation. Leave room
+	// for a failure on the new store before releasing the lock.
+	select {
+	case <-s.refreshC:
+	default:
+	}
+	if !same {
+		s.mu.current = &taskStorageHandle{store: store, drained: make(chan struct{})}
+		s.mu.current.refs.Store(1)
+	}
+	s.mu.lastAddress = &connectAddress
+	s.mu.Unlock()
+
+	s.rt.Logger().Debug("taskservice.holder.refresh.completed", zap.String("sql-address", connectAddress))
+	if previous != nil && !same {
+		previous.release()
+		select {
+		case <-previous.drained:
+			s.closeRetired(previous)
+		default:
+			return previous
+		}
+	}
+	return nil
 }
 
 type mysqlBasedStorageFactory struct {
@@ -800,11 +658,13 @@ type fixedTaskStorageFactory struct {
 	store TaskStorage
 }
 
-// NewFixedTaskStorageFactory creates a fixed task storage factory which always returns the special taskstorage
+// NewFixedTaskStorageFactory returns the same storage handle on every Create.
 func NewFixedTaskStorageFactory(store TaskStorage) TaskStorageFactory {
-	return &fixedTaskStorageFactory{
-		store: store,
+	// Give non-comparable values stable identity even through factory decorators.
+	if !nilTaskStorage(store) && !reflect.ValueOf(store).Comparable() {
+		store = &struct{ TaskStorage }{store}
 	}
+	return &fixedTaskStorageFactory{store: store}
 }
 
 func (f *fixedTaskStorageFactory) Create(address string) (TaskStorage, error) {
