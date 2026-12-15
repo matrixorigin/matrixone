@@ -948,6 +948,30 @@ func TestPathExists(t *testing.T) {
 	}
 }
 
+func TestUnnestArrayIndexOutOfRange(t *testing.T) {
+	cases := []struct {
+		name string
+		doc  string
+		path string
+	}{
+		{name: "empty_array", doc: `[]`, path: `$[0]`},
+		{name: "one_past_end", doc: `[1]`, path: `$[1]`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			doc, err := ParseFromString(tc.doc)
+			require.NoError(t, err)
+			path, err := ParseJsonPath(tc.path)
+			require.NoError(t, err)
+
+			out, count, err := doc.Unnest(&path, false, false, "both", nil)
+			require.NoError(t, err)
+			require.Zero(t, count)
+			require.Empty(t, out)
+		})
+	}
+}
+
 func TestUnnest(t *testing.T) {
 	kases := []struct {
 		jsonStr   string
