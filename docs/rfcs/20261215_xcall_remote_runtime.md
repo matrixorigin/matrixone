@@ -28,9 +28,9 @@ by the planner and stay so.
 
 C UDFs (#34644) are the native runtime's UDF languages: `LANGUAGE LIB` calls a
 function in a shared library loaded with purego, and `LANGUAGE C` compiles C
-source in the CN with libtcc (a JIT). Both are called batch by batch, through a
-batch interface for UDFs (`XBatchCall_`) with a per-instance context; for a
-function written per row, a tcc-generated wrapper runs the loop.
+source in the CN with libtcc (a JIT). Both are called batch by batch through the
+XCall interface, which gains a per-instance context; for a function written
+per row, a tcc-generated wrapper runs the loop.
 
 Existing UDF definitions, SQL and configuration keep working.
 
@@ -109,8 +109,9 @@ type Callable interface {
 ```
 
 - **Native backend**: today's `Func` (a symbol resolved with purego). It
-  ignores `ctx`: a running C kernel cannot be interrupted. Errors are the SDK
-  codes, as today.
+  ignores `ctx`: a running C kernel cannot be interrupted, though it may poll
+  its XCall context's cancel flag (9.1). Errors are the SDK codes with the
+  message from that context.
 - **Remote backend**: bound from the function's catalog definition plus the
   statement context, not looked up by symbol. Errors pass through unchanged
   (`RESOURCE_EXHAUSTED`, a user exception's message, deadline), not mapped to
@@ -463,10 +464,14 @@ batch, through the XCall ABI.
 
 ### 9.1 Two ways to write the function
 
-**Batch.** A UDF batch function uses the UDF batch interface:
+**Batch.** A batch function is an XCall function. XCall is already called once
+per batch; version 2 of its ABI adds a context, for the SDK's kernels and UDFs
+alike:
 
 ```c
-typedef struct XCBatchContext {        /* allocated by the SDK, one per function instance */
+#define XC_ABI_VERSION 2
+
+typedef struct XCContext {             /* allocated by the SDK, one per function instance */
     uint64_t struct_size;
     uint32_t abi_version;
     uint32_t reserved0;
@@ -475,23 +480,26 @@ typedef struct XCBatchContext {        /* allocated by the SDK, one per function
     char    *err;                      /* message for a failed call */
     uint64_t err_cap;
     uint64_t reserved[4];
-} XCBatchContext;
+} XCContext;
 
 /* required: called once per batch */
-int32_t XBatchCall_<name>(XCBatchContext *ctx, XCVector *in, int32_t nin,
-                          XCVector *out, int32_t nout);
+int32_t XCall_<name>(XCContext *ctx, XCVector *in, int32_t nin,
+                     XCVector *out, int32_t nout);
 /* optional: before the first call of a function instance */
-int32_t XBatchInit_<name>(XCBatchContext *ctx);
+int32_t XCallInit_<name>(XCContext *ctx);
 /* optional: when the instance ends: statement end, reset, error or cancel */
-void    XBatchFree_<name>(XCBatchContext *ctx);
+void    XCallFree_<name>(XCContext *ctx);
 ```
 
 - The function sees every vector class, handles NULLs itself (so it may be
   non-STRICT), takes and returns any type (varlena outputs through
   `xc_out_set_bytes`), may return several values (N outputs) and may fail with
-  a code and a message written to `ctx->err` (`xc_ctx_error`). The message
-  lives in the context, not in thread-local storage: purego calls from one
-  goroutine may run on different OS threads.
+  a code and a message written to `ctx->err` (`xc_ctx_error`).
+- The message lives in the context. Today `XCall_ErrDetail()` returns it from
+  a `_Thread_local` buffer in a second call, but two purego calls from one
+  goroutine may run on different OS threads, so the message can be lost or
+  belong to another call. Version 2 drops `XCall_ErrDetail` and
+  `xc_set_err_detail`; the SDK's kernels write to their context instead.
 - `ctx->user` is the function's opaque state: an init allocates it, a free
   releases it. MO never reads it. This is the opaque runtime-owned handle of
   #34391: it lives for the function instance in one statement, stays on one
@@ -503,13 +511,16 @@ void    XBatchFree_<name>(XCBatchContext *ctx);
 - A long call may poll `*ctx->cancelled` and return `XC_ERR_CANCELLED`.
 - The context is SDK memory (`malloc`), so C may keep pointers into it between
   calls.
+- The SDK's kernels (`l2distance` and the test kernels) take the new parameter
+  and ignore everything but `err`. `XCall_AbiInfo` reports version 2, and Go
+  refuses an SDK of version 1, as it refuses any mismatched SDK today. The SDK
+  ships with mo-service, so there is no other caller.
 
 **Scalar.** Any other handler is a per-row C function on fixed-width types. MO
-generates an `XBatchCall_` wrapper for it with libtcc (9.3).
+generates an XCall wrapper for it with libtcc (9.3).
 
-The handler's name decides: a name starting with `XBatchCall_` is a batch
-function, with its `XBatchInit_` and `XBatchFree_` found by the same suffix.
-The SDK's own kernels keep the internal `XCall_` interface unchanged.
+The handler's name decides: a name starting with `XCall_` is a batch
+function, with its `XCallInit_` and `XCallFree_` found by the same suffix.
 
 Scalar functions take and return `bool`, `int8`-`int64`, `uint8`-`uint64`,
 `float32` and `float64`, as `bool`, `int8_t`-`int64_t`, `uint8_t`-`uint64_t`,
@@ -530,7 +541,7 @@ written as a batch function.
   every CN is the administrator's job. The path is node-local; a CN that lacks
   the library fails the call with a clear error. Because a loaded library is
   never unloaded, a CN picks up a replaced file only after it restarts.
-- A batch handler (`XBatchCall_*`) and its hooks are called directly through
+- A batch handler (`XCall_*`) and its hooks are called directly through
   `xcall`'s C-call path. A scalar handler is called by a generated wrapper
   (9.3), which receives the handler's address from `Dlsym`.
 
@@ -557,7 +568,7 @@ in the shim and returned as text, so Go needs no callback. libtcc's global
 state is serialised by a lock in the shim.
 
 - **Preamble**: `stdint.h`/`stdbool.h`, `XCVector`, `XCType`,
-  `XCBatchContext` and the `static inline` readers of `xcall_sdk.h`. The
+  `XCContext` and the `static inline` readers of `xcall_sdk.h`. The
   output and error helpers (`xc_out_begin`, `xc_out_set_null`,
   `xc_out_set_bytes`, `xc_ctx_error`) are exported from the SDK and added by
   address, so JIT code allocates outputs exactly as `XCall_FreeVec` expects.
@@ -574,8 +585,8 @@ state is serialised by a lock in the shim.
 
 ```c
 /* generated: add_two_ints(FLAT bigint, CONST bigint) -> bigint */
-int32_t XBatchCall_jit_entry(XCBatchContext *ctx, XCVector *in, int32_t nin,
-                             XCVector *out, int32_t nout) {
+int32_t XCall_jit_entry(XCContext *ctx, XCVector *in, int32_t nin,
+                        XCVector *out, int32_t nout) {
     int32_t rc = xc_out_begin(&out[0]);
     if (rc) return rc;
     int64_t n = out[0].length, b = *(const int64_t *)in[1].data;
@@ -655,7 +666,7 @@ silicon) is to be verified in phase 5. Where it cannot, `LANGUAGE C` and scalar
 - **Native UDFs**: batch and scalar handlers, in `LIB` and `C`; every scalar
   type; CONST and DICT inputs (one variant per class pattern); NULL handling
   of a batch handler; a batch handler's error code and message in its
-  context; `XBatchInit_`/`XBatchFree_` called once per instance, including
+  context; `XCallInit_`/`XCallFree_` called once per instance, including
   after an error and a cancel; the cancel flag; one context per pipeline;
   several return values; a path outside `c-lib-dir`, a missing library or symbol; a compile
   error's text; cache reuse, idle
@@ -668,7 +679,9 @@ silicon) is to be verified in phase 5. Where it cannot, `LANGUAGE C` and scalar
 Each phase is one PR referencing #34808.
 
 1. `Callable`, the runtime registry and the generic evaluator; the native
-   runtime and the `_xc` builtins on it. No behaviour change.
+   runtime and the `_xc` builtins on it; XCall ABI version 2 (the context,
+   9.1), which fixes the thread-local error message. No other behaviour
+   change.
 2. The remote runtime: the client moved out of `pkg/udf/python`, protocol
    version 2 with the generic payload and actions, the Go test server and the
    conformance suite; Python UDFs on it; the configuration mapping.
@@ -677,8 +690,7 @@ Each phase is one PR referencing #34808.
 4. The `Runtime` interface for in-process languages; Starlark and jq on it,
    their hidden builtins and operators deleted. Depends on phase 1 only.
 5. Native UDFs, `LANGUAGE LIB` and `LANGUAGE C` (#34644): TinyCC in
-   `thirdparties`, the SDK's JIT shim, the `XBatchCall_` interface and its
-   context, the exported helpers, the wrapper generator, the code cache, the
+   `thirdparties`, the SDK's JIT shim, the exported helpers, the wrapper generator, the code cache, the
    sys-account gate. Depends on phases 1 and 4 (the
    `Runtime` interface).
 
@@ -703,10 +715,11 @@ Each phase is one PR referencing #34808.
 - C UDFs are the native runtime's languages (phase 5): libraries are opened
   with purego, C source is compiled with libtcc, and every call is a batch
   call.
-- UDF batch functions use a new interface, `XBatchCall_<name>`, with a
-  per-instance context holding an opaque state pointer, a cancel flag and an
-  error message, and optional `XBatchInit_`/`XBatchFree_` hooks; any other
-  handler is a scalar function wrapped by a tcc-generated loop (9.1).
+- There is one batch interface, XCall. Its ABI version 2 adds a per-instance
+  context holding an opaque state pointer, a cancel flag and the error
+  message, and optional `XCallInit_`/`XCallFree_` hooks. A UDF handler named
+  `XCall_*` is a batch function; any other is a scalar function wrapped by a
+  tcc-generated loop (9.1).
 - Only `root` or a holder of the sys account's `moadmin` role may create C and
   LIB functions; `[xcall] c-udf` defaults to `true` (9.5).
 - libtcc ships as a separate shared library opened at run time (9.3).
