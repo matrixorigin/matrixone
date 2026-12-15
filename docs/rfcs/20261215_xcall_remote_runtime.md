@@ -205,7 +205,7 @@ accounting and its lifetime is tied to the gRPC message.
 **Outputs, native.** `Eval` returns a read-only view (nil mpool) over the SDK's
 output buffers. `EvalWithoutResultReusing` copies into an mpool vector, because
 `malloc` memory cannot become an mpool vector. Its callers are spill,
-`mergeorder` and `mergetop`.
+`mergeorder` and `mergetop`, so the copy is rare; it is accepted.
 
 **Inputs, remote.** Every argument arrives as an `xcall.Vector`, with its class
 (FLAT, CONST or DICT) intact:
@@ -234,11 +234,19 @@ fingerprint; the old children age out.
 
 ### 5.2 Two budgets
 
-- **Active slots**: H per worker (8), per account (8), per principal (4), as
+- **Active slots**: H per worker. Each active slot is one CPU-bound Python
+  process, so H defaults to the number of CPUs the worker may run on
+  (`len(os.sched_getaffinity(0))`, else `os.cpu_count()`); today it is a
+  constant 8. Per account H, per principal max(1, H / 2), the same ratios as
   today. A slot is held only while a call runs on a child, and released when
   the exchange ends. Acquisition stays non-blocking.
 - **Live children**: P per worker (default 2 × H), and a per-account cap so
   one tenant's idle children cannot fill the pool.
+- **The CN side**: each CN bounds its active calls (K, today a constant 8).
+  The worker advertises H in `GetCapabilities`, and K defaults to H. When
+  several CNs share one worker, their K values must be set so that they add
+  up to at most H; otherwise the extra calls fail with `RESOURCE_EXHAUSTED`,
+  as they do today.
 
 To run a call, the worker takes a slot, then a child: the group's own child if
 it is idle (5.4), else the most recently used idle child with the same key,
@@ -250,10 +258,21 @@ Idle children hold no slot, so a statement cannot block on its own siblings.
 
 ### 5.3 Child lifecycle
 
-A child returns to the pool only after a clean finish: `Finish` acknowledged,
-no deadline, no cancel, no protocol error, no user exception, and nothing left
-unread in its pipe. Otherwise it is killed and its process group reaped, as
-today.
+A child returns to the pool only when its pipe is clean, nothing left unread,
+and the call ended in one of two ways:
+
+- a clean finish: `Finish` acknowledged;
+- a user error: an exception raised by the user's handler, or by the check of
+  what it returned (wrong type, wrong length), other than `MemoryError`. Today
+  the child writes the error frame and exits; now it writes the frame with a
+  "user error" status and waits for the next request. The protocol framing is
+  intact at that point, and the module's state is no more suspect than after
+  a successful call, whose globals are kept too.
+
+Any other ending kills the child and reaps its process group, as today: a
+deadline, a cancel, a protocol or validation error raised by the worker's own
+code, a `MemoryError`, or a `BaseException` (`SystemExit`,
+`KeyboardInterrupt`), which already ends the child.
 
 A pooled child is retired after:
 
@@ -318,8 +337,10 @@ address  = "127.0.0.1:50051"
 ```
 
 Setting both for one language is a startup error unless they agree. The
-worker's pool settings (P, idle time, maximum age, work budget, memory cap)
-go in `[python-udf-worker]`, with the defaults above.
+worker's slot and pool settings (H, P, idle time, maximum age, work budget,
+memory cap) go in `[python-udf-worker]`, with the defaults above. The CN's
+existing `max-active-invocations` keeps working; left unset, it follows the
+worker's advertised H.
 
 ## 7. Observability
 
@@ -333,7 +354,9 @@ age, budget, memory, error, eviction).
   transfer mode, reset, free); the remote runtime against the Go test server;
   the conformance suite; the config mapping, including both sections set.
 - **Unit, Python worker**: reuse on the same key; no reuse across account,
-  principal or fingerprint; discard after error, cancel and deadline; LRU
+  principal or fingerprint; reuse after a user exception; discard after a
+  `MemoryError`, a worker-side error, cancel and deadline; H from the CPU
+  affinity mask and K following the advertised H; LRU
   eviction; each retirement limit; group affinity and `CloseGroup`; a new
   statement context reaching a reused child; shutdown reaping every child; a
   version 1 CN against the new worker.
@@ -366,16 +389,15 @@ Each phase is one PR referencing #34808.
 - The warm pool is part of this change.
 - No extra copy: the remote runtime's output vector is the evaluator's result.
 - Existing configuration keeps working.
+- Native transfer mode keeps its one copy (section 4).
+- Handler slots follow the worker's CPUs; the CN's active-call bound follows
+  the worker's advertised slots (section 5.2).
+- A child is kept after a user exception when its pipe is clean (section 5.3).
+- The pool has no off switch.
 
 # Open questions
 
-1. Is the one copy in native transfer mode (`EvalWithoutResultReusing`)
-   acceptable?
-2. Pool defaults: P = 2 × H, idle 60 s, maximum age 10 min.
-3. Should a child be kept after a user exception when its pipe is clean? This
-   RFC discards it.
-4. Should the pool have an off switch (one child per call, for debugging)?
-   This RFC has none.
+1. Pool defaults: P = 2 × H, idle 60 s, maximum age 10 min.
 
 # Alternatives considered
 
