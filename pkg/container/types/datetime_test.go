@@ -334,6 +334,116 @@ func TestConvertToMonthHonorsTimeOfDay(t *testing.T) {
 	require.Equal(t, int64(0), end.ConvertToMonth(start))
 }
 
+func TestDateTimeDiffWithUnitCalendarBoundaries(t *testing.T) {
+	tests := []struct {
+		name                 string
+		start, end           string
+		month, quarter, year int64
+	}{
+		{
+			name:  "positive complete leap year",
+			start: "2023-02-28 00:00:00.000000",
+			end:   "2024-02-29 00:00:00.000000",
+			month: 12, quarter: 4, year: 1,
+		},
+		{
+			name:  "negative complete leap year",
+			start: "2024-02-29 00:00:00.000000",
+			end:   "2023-02-28 00:00:00.000000",
+			month: -12, quarter: -4, year: -1,
+		},
+		{
+			name:  "positive incomplete leap year",
+			start: "2024-02-29 00:00:00.000000",
+			end:   "2025-02-28 00:00:00.000000",
+			month: 11, quarter: 3, year: 0,
+		},
+		{
+			name:  "negative incomplete leap year",
+			start: "2025-02-28 00:00:00.000000",
+			end:   "2024-02-29 00:00:00.000000",
+			month: -11, quarter: -3, year: 0,
+		},
+		{
+			name:  "positive equal day microsecond",
+			start: "2024-01-15 12:34:56.000001",
+			end:   "2025-01-15 12:34:56.000000",
+			month: 11, quarter: 3, year: 0,
+		},
+		{
+			name:  "negative equal day microsecond",
+			start: "2025-01-15 12:34:56.000000",
+			end:   "2024-01-15 12:34:56.000001",
+			month: -11, quarter: -3, year: 0,
+		},
+	}
+	for _, tc := range tests {
+		start, err := ParseDatetime(tc.start, 6)
+		require.NoError(t, err, tc.name)
+		end, err := ParseDatetime(tc.end, 6)
+		require.NoError(t, err, tc.name)
+		for _, unit := range []struct {
+			name string
+			want int64
+		}{
+			{"month", tc.month},
+			{"quarter", tc.quarter},
+			{"year", tc.year},
+		} {
+			t.Run(tc.name+"/"+unit.name, func(t *testing.T) {
+				got, err := end.DateTimeDiffWithUnit(unit.name, start)
+				require.NoError(t, err)
+				require.Equal(t, unit.want, got)
+			})
+		}
+	}
+}
+
+var benchmarkDatetimeConvertToMonthResult int64
+
+func BenchmarkDatetimeConvertToMonth(b *testing.B) {
+	tests := []struct {
+		name       string
+		start, end string
+		want       int64
+	}{
+		{
+			name:  "nonzero",
+			start: "2024-01-01 00:00:00.000000",
+			end:   "2025-03-01 00:00:00.000000",
+			want:  14,
+		},
+		{
+			name:  "same_month",
+			start: "2024-01-31 23:59:59.999999",
+			end:   "2024-01-01 00:00:00.000000",
+			want:  0,
+		},
+	}
+	for _, tc := range tests {
+		b.Run(tc.name, func(b *testing.B) {
+			start, err := ParseDatetime(tc.start, 6)
+			if err != nil {
+				b.Fatal(err)
+			}
+			end, err := ParseDatetime(tc.end, 6)
+			if err != nil {
+				b.Fatal(err)
+			}
+			if got := end.ConvertToMonth(start); got != tc.want {
+				b.Fatalf("ConvertToMonth() = %d, want %d", got, tc.want)
+			}
+
+			var result int64
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				result = end.ConvertToMonth(start)
+			}
+			benchmarkDatetimeConvertToMonthResult = result
+		})
+	}
+}
+
 func TestParseDatetimeMalformedPrefixesNeverPanic(t *testing.T) {
 	for _, separator := range []string{" ", "T"} {
 		for prefixLength := 0; prefixLength < 8; prefixLength++ {

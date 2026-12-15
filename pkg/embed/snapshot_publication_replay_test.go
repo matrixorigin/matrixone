@@ -202,14 +202,18 @@ func TestSnapshotDatabasePublicationReplayBoundaries(t *testing.T) {
 						require.ElementsMatch(t, []string{tableName, "other-items", "scope_v"}, strings.Split(tables, ","))
 						continue
 					}
-					exec(restoreSQL)
-					var rows int
-					require.NoError(t, admin.QueryRowContext(ctx, "select count(*) from "+db+"."+table).Scan(&rows))
+					_, err := admin.ExecContext(ctx, restoreSQL)
 					if tc.externalFK {
-						require.Equal(t, 2, rows, "a skipped database must retain its live data")
-						require.NoError(t, admin.QueryRowContext(ctx, "select count(*) from "+external+".child_t").Scan(&rows))
-						require.Equal(t, 1, rows)
+						require.ErrorContains(t, err, "not supported: can not restore database '"+dbName+"' referenced by a foreign key constraint from another database")
+						var parentIDs, childKeys string
+						require.NoError(t, admin.QueryRowContext(ctx, "select group_concat(id order by id) from "+db+"."+table).Scan(&parentIDs))
+						require.Equal(t, "1,2", parentIDs)
+						require.NoError(t, admin.QueryRowContext(ctx, "select group_concat(concat(id, ':', parent_id) order by id) from "+external+".child_t").Scan(&childKeys))
+						require.Equal(t, "1:1", childKeys)
 					} else {
+						require.NoError(t, err, restoreSQL)
+						var rows int
+						require.NoError(t, admin.QueryRowContext(ctx, "select count(*) from "+db+"."+table).Scan(&rows))
 						require.Equal(t, 1, rows)
 					}
 					if tc.caseCollision {
@@ -224,13 +228,13 @@ func TestSnapshotDatabasePublicationReplayBoundaries(t *testing.T) {
 						require.ErrorContains(t, subscriber.QueryRowContext(ctx, "select count(*) from subscribed."+table).Scan(&subscribedRows), "not allowed", "existing subscriber must lose authorization")
 						_, err := subscriber.ExecContext(ctx, "create database denied_sub from sys publication "+publication)
 						require.ErrorContains(t, err, "not allowed", "an empty authorization set must not allow a new subscription")
+					} else if tc.externalFK {
+						var parentIDs string
+						require.NoError(t, subscriber.QueryRowContext(ctx, "select group_concat(id order by id) from subscribed."+table).Scan(&parentIDs))
+						require.Equal(t, "1,2", parentIDs)
 					} else {
 						require.NoError(t, subscriber.QueryRowContext(ctx, "select count(*) from subscribed."+table).Scan(&subscribedRows))
-						if tc.externalFK {
-							require.Equal(t, 2, subscribedRows)
-						} else {
-							require.Equal(t, 1, subscribedRows)
-						}
+						require.Equal(t, 1, subscribedRows)
 						if tc.explicitTables {
 							require.NoError(t, subscriber.QueryRowContext(ctx, "select count(*) from subscribed.`other-items`").Scan(&subscribedRows))
 							require.Equal(t, 1, subscribedRows)

@@ -1,7 +1,8 @@
+drop snapshot if exists sp01;
+drop database if exists test02;
 drop database if exists test03;
 create database test03;
 use test03;
-drop snapshot if exists sp01;
 create snapshot sp01 for account;
 drop table if exists pri01;
 create table pri01(
@@ -29,6 +30,43 @@ primary key(empno),
 constraint c1 foreign key (deptno) references test03.pri01(deptno));
 insert into aff01 values (7369,'SMITH','CLERK',7902,'1980-12-17',800,NULL,10);
 restore database test03{snapshot="sp01"};
+not supported: can not restore database 'test03' referenced by a foreign key constraint from another database
+select deptno from test03.pri01 order by deptno;
+➤ deptno[4,32,0]  𝄀
+10  𝄀
+20
+select empno, deptno from test02.aff01 order by empno;
+➤ empno[4,32,0]  ¦  deptno[4,32,0]  𝄀
+7369  ¦  10
+delete from test03.pri01 where deptno = 10;
+Cannot delete or update a parent row: a foreign key constraint fails
+insert into test02.aff01 (empno, deptno) values (7370, 99);
+Cannot add or update a child row: a foreign key constraint fails
+drop snapshot sp01;
+create table test03.audit_w (v varchar(20));
+insert into test03.audit_w values ('before');
+create snapshot sp01 for database test03;
+update test03.pri01 set dname = 'changed' where deptno = 10;
+update test03.audit_w set v = 'changed';
+insert into test03.pri01 values (30, 'post_point', 'BOSTON');
+insert into test02.aff01 (empno, deptno) values (7370, 30);
+restore database test03{snapshot="sp01"};
+not supported: can not restore database 'test03' referenced by a foreign key constraint from another database
+select deptno, dname from test03.pri01 order by deptno;
+➤ deptno[4,32,0]  ¦  dname[12,15,0]  𝄀
+10  ¦  changed  𝄀
+20  ¦  RESEARCH  𝄀
+30  ¦  post_point
+select v from test03.audit_w;
+➤ v[12,20,0]  𝄀
+changed
+select empno, deptno from test02.aff01 order by empno;
+➤ empno[4,32,0]  ¦  deptno[4,32,0]  𝄀
+7369  ¦  10  𝄀
+7370  ¦  30
+select count(*) as orphans from test02.aff01 c left join test03.pri01 p on c.deptno = p.deptno where c.deptno is not null and p.deptno is null;
+➤ orphans[-5,64,0]  𝄀
+0
 drop snapshot sp01;
 drop database if exists test02;
 drop database if exists test03;
