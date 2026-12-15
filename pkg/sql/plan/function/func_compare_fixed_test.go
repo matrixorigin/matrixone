@@ -46,8 +46,8 @@ var fixedComparisonOps = []struct {
 // TestFixedComparisonsMatchTheirOrder compares every pair of boundary values
 // of each fixed type with the six operators, in every argument shape: two
 // columns (the typed loop), with NULLs on either side, a constant on either
-// side or both (the generic path), a NULL constant, no rows, and a prefix of
-// the columns. The oracle is cmp.Compare plus NaN's IEEE rule.
+// side (the column-against-constant loop), both constant and a NULL constant
+// (the generic path), no rows, and a prefix of the columns. The oracle is cmp.Compare plus NaN's IEEE rule.
 func TestFixedComparisonsMatchTheirOrder(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	defer proc.Free()
@@ -105,6 +105,7 @@ func checkFixedComparisons[T fixedCompareT](t *testing.T, proc *process.Process,
 		{name: "both constant", leftConst: true, rightConst: true, length: rows},
 		{name: "NULL constant", leftConst: true, leftNulls: every(func(int) bool { return true }), length: rows},
 		{name: "prefix", leftNulls: every(func(i int) bool { return i%3 == 0 }), length: rows - 1},
+		{name: "left constant prefix", leftConst: true, rightNulls: every(func(i int) bool { return i%3 == 1 }), length: rows - 1},
 		{name: "empty", leftValues: []T{}, rightValues: []T{}},
 	}
 	for _, op := range fixedComparisonOps {
@@ -182,5 +183,43 @@ func TestCompareFixedColumnsLeavesConstantsToTheGenericPath(t *testing.T) {
 		before := append([]bool(nil), vector.MustFixedColNoTypeCheck[bool](result.GetResultVector())...)
 		require.False(t, compareFixedColumns(parameters, rs, 3, lessThanRows[int32]))
 		require.Equal(t, before, vector.MustFixedColNoTypeCheck[bool](result.GetResultVector()))
+	}
+}
+
+// TestCompareFixedColumnConstShapes: the column-against-constant loop takes
+// exactly one constant that is not NULL, on either side, mirroring the
+// operator for a constant on the left, and leaves the result untouched
+// otherwise.
+func TestCompareFixedColumnConstShapes(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	mp := proc.Mp()
+	column := vector.NewVec(types.T_int32.ToType(), mp)
+	defer column.Free(mp)
+	for _, v := range []int32{1, 2, 3} {
+		require.NoError(t, vector.AppendFixed(column, v, false, mp))
+	}
+	constant, err := vector.NewConstFixed(types.T_int32.ToType(), int32(2), 3, mp)
+	require.NoError(t, err)
+	defer constant.Free(mp)
+	null := vector.NewConstNull(types.T_int32.ToType(), 3, mp)
+	defer null.Free(mp)
+
+	result := vector.NewFunctionResultWrapper(types.T_bool.ToType(), mp)
+	defer result.Free()
+	rs := vector.MustFunctionResult[bool](result)
+	got := func() []bool { return vector.MustFixedColNoTypeCheck[bool](result.GetResultVector()) }
+	require.NoError(t, result.PreExtendAndReset(3))
+	require.True(t, compareFixedColumnConst([]*vector.Vector{column, constant}, rs, 3, lessThanConstRows[int32], greatThanConstRows[int32]))
+	require.Equal(t, []bool{true, false, false}, got(), "x < 2")
+	require.NoError(t, result.PreExtendAndReset(3))
+	require.True(t, compareFixedColumnConst([]*vector.Vector{constant, column}, rs, 3, lessThanConstRows[int32], greatThanConstRows[int32]))
+	require.Equal(t, []bool{false, false, true}, got(), "2 < x")
+
+	for _, parameters := range [][]*vector.Vector{{column, column}, {constant, constant}, {null, column}, {column, null}} {
+		require.NoError(t, result.PreExtendAndReset(3))
+		before := append([]bool(nil), got()...)
+		require.False(t, compareFixedColumnConst(parameters, rs, 3, lessThanConstRows[int32], greatThanConstRows[int32]))
+		require.Equal(t, before, got())
 	}
 }
