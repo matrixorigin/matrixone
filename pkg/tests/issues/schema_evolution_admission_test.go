@@ -25,6 +25,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-sql-driver/mysql"
 	"github.com/google/uuid"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/cnservice"
@@ -439,7 +440,7 @@ func TestPublicationWaitsForSchemaEvolutionAdmission(t *testing.T) {
 			}
 		}
 
-		t.Run("alter comment rejects publication dropped during admission wait", func(t *testing.T) {
+		t.Run("alter comment retries after publication is dropped during source lock wait", func(t *testing.T) {
 			holder, err := writer.BeginTx(ctx, nil)
 			require.NoError(t, err)
 			defer holder.Rollback()
@@ -461,14 +462,16 @@ func TestPublicationWaitsForSchemaEvolutionAdmission(t *testing.T) {
 			// ALTER already read the pre-wait publication via getPubInfo and is now
 			// blocked in lockPublicationDatabase. DROP PUBLICATION does not touch
 			// mo_database('evo_admit_db'), so it commits and removes mo_pubs/mo_subs
-			// before ALTER wakes up, takes the schema-evolution admission lock, and
-			// runs lockAndRevalidatePublicationForAlter.
+			// before ALTER acquires the admission lock and rechecks the publication.
+			// With scope metadata persisted, a missing row requires a transaction retry.
 			execSQLRequire(t, ctx, writer, "drop publication evo_admit_pub")
 			require.NoError(t, holder.Commit())
 
 			select {
 			case err := <-done:
-				require.ErrorContains(t, err, "publication 'evo_admit_pub' does not exist")
+				var mysqlErr *mysql.MySQLError
+				require.ErrorAs(t, err, &mysqlErr)
+				require.Equal(t, moerr.ErrTxnNeedRetry, mysqlErr.Number)
 			case <-queryCtx.Done():
 				t.Fatal("comment-only ALTER did not finish after source database lock released")
 			}
@@ -479,6 +482,9 @@ func TestPublicationWaitsForSchemaEvolutionAdmission(t *testing.T) {
 				"(select count(*) from mo_catalog.mo_subs where pub_name = 'evo_admit_pub')").Scan(&pubs, &subs))
 			require.Zero(t, pubs)
 			require.Zero(t, subs, "comment-only ALTER must not recreate mo_subs grant after DROP")
+
+			_, err = publisher.ExecContext(ctx, "alter publication evo_admit_pub comment 'after drop'")
+			require.ErrorContains(t, err, "publication 'evo_admit_pub' does not exist")
 		})
 	})
 }
