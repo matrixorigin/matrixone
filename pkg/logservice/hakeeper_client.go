@@ -325,26 +325,37 @@ type managedHAKeeperClient struct {
 	}
 
 	mu struct {
-		sync.Mutex
+		gate     chan struct{}
 		client   *hakeeperClient
 		closeErr error
 	}
-	initClosed sync.Once
-	closedCh   chan struct{}
+	signalsOnce sync.Once
+	closedCh    chan struct{}
 }
 
-// The same shutdown signal guards admission and wakes both retry and ID
-// waiters without requiring them to acquire the transport lock.
-func (c *managedHAKeeperClient) done() chan struct{} {
-	c.initClosed.Do(func() { c.closedCh = make(chan struct{}) })
-	return c.closedCh
+// The transport gate serializes construction, replacement and cleanup.
+// Admission can abandon the wait, but concurrent Close calls must join cleanup.
+func (c *managedHAKeeperClient) initSignals() {
+	c.signalsOnce.Do(func() {
+		c.mu.gate = make(chan struct{}, 1)
+		c.closedCh = make(chan struct{})
+	})
+}
+
+func (c *managedHAKeeperClient) lockClient() {
+	c.initSignals()
+	c.mu.gate <- struct{}{}
+}
+
+func (c *managedHAKeeperClient) unlockClient() {
+	<-c.mu.gate
 }
 
 func (c *managedHAKeeperClient) Close() error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	c.lockClient()
+	defer c.unlockClient()
 	select {
-	case <-c.done():
+	case <-c.closedCh:
 		return c.mu.closeErr
 	default:
 	}
@@ -360,15 +371,16 @@ func (c *managedHAKeeperClient) Close() error {
 // closeLocked ends admission and wakes retry waiters. The caller owns c.mu.
 func (c *managedHAKeeperClient) closeLocked(err error) {
 	c.mu.closeErr = err
-	close(c.done())
+	close(c.closedCh)
 }
 
 func (c *managedHAKeeperClient) checkAdmission(ctx context.Context) error {
+	c.initSignals()
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	select {
-	case <-c.done():
+	case <-c.closedCh:
 		return moerr.NewClientClosedNoCtx()
 	default:
 		return nil
@@ -550,7 +562,7 @@ func (c *managedHAKeeperClient) allocateID(ctx context.Context, key string, batc
 			select {
 			case <-ctx.Done():
 				return 0, ctx.Err()
-			case <-c.done():
+			case <-c.closedCh:
 				return 0, moerr.NewClientClosedNoCtx()
 			case <-ready:
 				continue
@@ -1078,8 +1090,15 @@ func shouldResetHAKeeperClient(err error) bool {
 // getPreparedClient acquires a stable generation under the same lock that
 // owns admission, publication and Close.
 func (c *managedHAKeeperClient) getPreparedClient(ctx context.Context) (*hakeeperClient, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	c.initSignals()
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-c.closedCh:
+		return nil, moerr.NewClientClosedNoCtx()
+	case c.mu.gate <- struct{}{}:
+	}
+	defer c.unlockClient()
 	if err := c.prepareClientLocked(ctx); err != nil {
 		return nil, err
 	}
@@ -1088,8 +1107,8 @@ func (c *managedHAKeeperClient) getPreparedClient(ctx context.Context) (*hakeepe
 
 // resetClientIfCurrent ignores late failures from a replaced generation.
 func (c *managedHAKeeperClient) resetClientIfCurrent(client *hakeeperClient) error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	c.lockClient()
+	defer c.unlockClient()
 	if client == nil || c.mu.client != client {
 		return nil
 	}
@@ -1156,7 +1175,7 @@ func (c *managedHAKeeperClient) waitRetry(ctx context.Context, cause error) erro
 	select {
 	case <-ctx.Done():
 		return ctx.Err()
-	case <-c.done():
+	case <-c.closedCh:
 		if err := ctx.Err(); err != nil {
 			return err
 		}

@@ -221,7 +221,13 @@ func TestManagedHAKeeperConcurrentCloseJoinsCleanup(t *testing.T) {
 	secondStarted := make(chan struct{})
 	go func() { close(secondStarted); second <- c.Close() }()
 	<-secondStarted
+	// New requests must see shutdown even while both Close calls are
+	// waiting for the transport to finish cleanup.
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	_, err := c.GetClusterDetails(ctx)
 	close(release)
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrClientClosed), "%v", err)
 	require.ErrorIs(t, <-first, cleanupErr)
 	require.ErrorIs(t, <-second, cleanupErr)
 	require.ErrorIs(t, c.Close(), cleanupErr)
@@ -578,5 +584,40 @@ func TestIDRefillBurstAfterFailure(t *testing.T) {
 		}
 		require.Len(t, seen, n)
 		require.Equal(t, uint64(1+n/batch), calls.Load())
+	})
+}
+
+func TestIDRefillDuringClientConstruction(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		old := newHAKeeperClientFunc
+		defer func() { newHAKeeperClientFunc = old }()
+		started, release := make(chan struct{}), make(chan struct{})
+		newHAKeeperClientFunc = func(ctx context.Context, _ string, _ HAKeeperClientConfig) (*hakeeperClient, error) {
+			close(started)
+			select {
+			case <-release:
+				return nil, context.Canceled
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+		c := &managedHAKeeperClient{cfg: HAKeeperClientConfig{AllocateIDBatch: 2}}
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		done := make(chan error, 1)
+		go func() {
+			_, err := c.AllocateIDByKey(ctx, "first")
+			done <- err
+		}()
+		defer func() {
+			close(release)
+			require.ErrorIs(t, <-done, context.Canceled)
+		}()
+		<-started
+		short, stop := context.WithTimeout(ctx, time.Second)
+		defer stop()
+		_, err := c.AllocateIDByKey(short, "second")
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.NoError(t, ctx.Err())
 	})
 }
