@@ -2678,6 +2678,8 @@ func (node *CheckIndex) Format(ctx *FmtCtx) {
 	ctx.WriteByte(')')
 	if node.Enforced {
 		ctx.WriteString(" enforced")
+	} else {
+		ctx.WriteString(" not enforced")
 	}
 }
 

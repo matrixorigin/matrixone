@@ -1008,11 +1008,55 @@ func parsePartitionCreate(ctx context.Context, def *plan.TableDef) (*tree.Create
 		parsed.Free()
 		return nil, moerr.NewInternalError(ctx, "invalid partition table CREATE metadata")
 	}
+	if err := inheritPartitionChecks(ctx, stmt, def); err != nil {
+		stmt.Free()
+		return nil, err
+	}
 	if err := inheritPartitionColumns(ctx, stmt, def); err != nil {
 		stmt.Free()
 		return nil, err
 	}
 	return stmt, nil
+}
+
+// INPLACE ALTER CHECK changes the catalog without rewriting CREATE text.
+// Walk inline and table checks in binder order so anonymous names survive.
+func inheritPartitionChecks(ctx context.Context, stmt *tree.CreateTable, def *plan.TableDef) error {
+	if len(def.Checks) == 0 {
+		return nil
+	}
+	index := 0
+	inherit := func(name string, enforced *bool) error {
+		if name == "" {
+			name = fmt.Sprintf("__mo_chk_%d", index+1)
+		}
+		if index >= len(def.Checks) || def.Checks[index] == nil || !sqlcompat.EqualFold(name, def.Checks[index].Name) {
+			return moerr.NewInternalErrorf(ctx, "partition CHECK metadata mismatch for %q", name)
+		}
+		*enforced = def.CheckEnforced(def.Checks[index].Name)
+		index++
+		return nil
+	}
+	for _, item := range stmt.Defs {
+		switch node := item.(type) {
+		case *tree.CheckIndex:
+			if err := inherit(node.ConstraintSymbol, &node.Enforced); err != nil {
+				return err
+			}
+		case *tree.ColumnTableDef:
+			for _, attr := range node.Attributes {
+				if check, ok := attr.(*tree.AttributeCheckConstraint); ok {
+					if err := inherit(check.Name, &check.Enforced); err != nil {
+						return err
+					}
+				}
+			}
+		}
+	}
+	if index != len(def.Checks) {
+		return moerr.NewInternalError(ctx, "incomplete partition CHECK metadata")
+	}
+	return nil
 }
 
 func inheritPartitionColumns(ctx context.Context, stmt *tree.CreateTable, def *plan.TableDef) error {

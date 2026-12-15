@@ -273,3 +273,26 @@ func TestPartitionCreatePreservesReleasedEnumMembers(t *testing.T) {
 	require.Equal(t, "create table `child` (`id` int, `e` enum('a','b','c'), `s` set('b','a') default 'missing')",
 		getPartitionTableCreateSQL(stmt, partition.Partition{PartitionTableName: "child"}))
 }
+
+func TestPartitionCreatePreservesCheckEnforcement(t *testing.T) {
+	for _, method := range []string{"hash", "key"} {
+		def := &plan.TableDef{
+			Createsql: "create table t (id int, qty int check(qty < 10), constraint Qty_OK check(qty >= 0), constraint cap check(id > 0)) partition by " + method + "(id) partitions 2",
+			Checks:    []*plan.CheckDef{{Name: "__mo_chk_1"}, {Name: "Qty_OK"}, {Name: "cap"}},
+		}
+		def.SetCheckEnforced("__mo_chk_1", false)
+		def.SetCheckEnforced("Qty_OK", false)
+		stmt, err := parsePartitionCreate(t.Context(), def)
+		require.NoError(t, err)
+		sql := getPartitionTableCreateSQL(stmt, partition.Partition{PartitionTableName: "target"})
+		stmt.Free()
+		target := getCreateTableStatement(t, sql)
+		defer target.Free()
+		require.False(t, target.Defs[1].(*tree.ColumnTableDef).Attributes[0].(*tree.AttributeCheckConstraint).Enforced)
+		require.False(t, target.Defs[2].(*tree.CheckIndex).Enforced)
+		require.True(t, target.Defs[3].(*tree.CheckIndex).Enforced)
+		def.Checks[1].Name = "different"
+		_, err = parsePartitionCreate(t.Context(), def)
+		require.Error(t, err)
+	}
+}
