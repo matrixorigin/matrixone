@@ -453,8 +453,6 @@ func TestUniqueIndexWideBigIntDomainRangeSelectivity(t *testing.T) {
 		idxStats.ShuffleRangeMap[idxKeyCol] = &statsinfo.ShuffleRange{Overlap: 0}
 
 		cache := NewStatsCache()
-		statsMock.objects["single_idx_t"].Obj = int64(tbl.TblId)
-		statsMock.objects[uk.IndexTableName].Obj = int64(idxTbl.TblId)
 		cache.Set(tbl.TblId, baseStats)
 		cache.Set(idxTbl.TblId, idxStats)
 		return &perTableStatsCompilerContext{

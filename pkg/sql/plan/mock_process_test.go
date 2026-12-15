@@ -19,10 +19,25 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/require"
 )
+
+func TestMockCompilerContextTableIDs(t *testing.T) {
+	ctx := NewMockCompilerContext(false)
+	for name, table := range ctx.tables {
+		if !catalog.IsSystemTableByName(name) {
+			require.Greater(t, table.TblId, uint64(catalog.MO_RESERVED_MAX), name)
+		}
+		ref, resolved, err := ctx.ResolveById(table.TblId, nil)
+		require.NoError(t, err)
+		require.NotNil(t, resolved, name)
+		require.Equal(t, name, resolved.Name)
+		require.Equal(t, int64(table.TblId), ref.Obj, name)
+	}
+}
 
 func TestMockCompilerContextReusesProcess(t *testing.T) {
 	tests := []struct {
