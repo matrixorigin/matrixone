@@ -2450,29 +2450,24 @@ func (exec *CDCTaskExecutor) removedReaderShutdownInProgress(tableKey string, re
 	}
 }
 
-func (exec *CDCTaskExecutor) initAesKeyByInternalExecutor(ctx context.Context, accountId uint32) (err error) {
-	if len(cdc.AesKey) > 0 {
-		return nil
-	}
-
-	querySql := cdc.CDCSQLBuilder.GetDataKeySQL(uint64(accountId), cdc.InitKeyId)
+func (exec *CDCTaskExecutor) loadTaskDataKey(ctx context.Context) (string, error) {
+	querySql := cdc.CDCSQLBuilder.GetDataKeySQL(uint64(catalog.System_Account), cdc.InitKeyId)
 	res := exec.ie.Query(ctx, querySql, ie.SessionOverrideOptions{})
 	if res.Error() != nil {
-		return res.Error()
+		return "", res.Error()
 	} else if res.RowCount() < 1 {
-		return moerr.NewInternalErrorf(ctx, "no data key record for account %d", accountId)
+		return "", moerr.NewInternalErrorf(ctx, "no data key record for account %d", catalog.System_Account)
 	}
 
 	encryptedKey, err := res.GetString(ctx, 0, 0)
 	if err != nil {
-		return err
+		return "", err
 	}
 
-	cdc.AesKey, err = cdc.AesCFBDecodeWithKey(
+	return cdc.AesCFBDecodeWithKey(
 		ctx, encryptedKey,
 		[]byte(getGlobalPuWrapper(exec.cnUUID).SV.KeyEncryptionKey),
 	)
-	return
 }
 
 func (exec *CDCTaskExecutor) updateErrMsg(ctx context.Context, errMsg string) (err error) {
@@ -3759,12 +3754,12 @@ func (exec *CDCTaskExecutor) retrieveCdcTask(ctx context.Context) error {
 			return err
 		}
 
-		// TODO replace with creatorAccountId
-		if err = exec.initAesKeyByInternalExecutor(ctx, catalog.System_Account); err != nil {
+		key, err := exec.loadTaskDataKey(ctx)
+		if err != nil {
 			return err
 		}
 
-		if exec.sinkUri.Password, err = cdc.AesCFBDecode(ctx, sinkPwd); err != nil {
+		if exec.sinkUri.Password, err = cdc.AesCFBDecodeWithKey(ctx, sinkPwd, []byte(key)); err != nil {
 			return err
 		}
 	}
