@@ -76,6 +76,11 @@ from unnest('{"a.b":{"c.d":1}}', '$.*') u order by u.seq;
 select u.seq, u.`key`, u.path, u.value, json_extract('{"a.b":{"target":{"c.d":1}}}', u.path) as roundtrip
 from unnest('{"a.b":{"target":{"c.d":1}}}', '$**.target') u order by u.seq;
 
+# #6350122664: UTF-8 member paths must obey the unquoted parser grammar.
+SELECT u.path, u.value, JSON_EXTRACT(u.this,u.path)
+FROM UNNEST('{"你好":1,"simple":2}') u;
+SELECT JSON_EXTRACT('{"你好":1}', '$."你好"') AS quoted_unicode_control;
+
 # #34649: a table function after a comma or JOIN that reads an earlier table
 # runs once per row of that table, as CROSS APPLY does.
 drop table if exists lat;

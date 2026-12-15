@@ -221,6 +221,14 @@ select u.seq, u.`key`, u.path, u.value, json_extract('{"a.b":{"target":{"c.d":1}
 from unnest('{"a.b":{"target":{"c.d":1}}}', '$**.target') u order by u.seq;
 seq	key	path	value	roundtrip
 0	c.d	$."a.b".target."c.d"	1	1
+SELECT u.path, u.value, JSON_EXTRACT(u.this,u.path)
+FROM UNNEST('{"你好":1,"simple":2}') u;
+path	value	json_extract(u.this, u.path)
+$.simple	2	2
+$."你好"	1	1
+SELECT JSON_EXTRACT('{"你好":1}', '$."你好"') AS quoted_unicode_control;
+quoted_unicode_control
+1
 drop table if exists lat;
 create table lat (id int primary key, payload json);
 insert into lat values (1, '[10, 11]'), (2, '[20]'), (3, '[[1,2], {"a":1,"b":"x"}, 7, [], {}]');
