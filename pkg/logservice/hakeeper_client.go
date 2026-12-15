@@ -324,63 +324,53 @@ type managedHAKeeperClient struct {
 		shared allocID
 	}
 
+	// A published client and an in-flight construction or cleanup are
+	// mutually exclusive. Never hold mu across transport I/O.
 	mu struct {
-		gate     chan struct{}
+		sync.Mutex
 		client   *hakeeperClient
+		pending  chan struct{}
 		closeErr error
 	}
-	signalsOnce sync.Once
-	closedCh    chan struct{}
+	closedOnce sync.Once
+	closedCh   chan struct{}
 }
 
-// The transport gate serializes construction, replacement and cleanup.
-// Admission can abandon the wait, but concurrent Close calls must join cleanup.
-func (c *managedHAKeeperClient) initSignals() {
-	c.signalsOnce.Do(func() {
-		c.mu.gate = make(chan struct{}, 1)
-		c.closedCh = make(chan struct{})
-	})
-}
-
-func (c *managedHAKeeperClient) lockClient() {
-	c.initSignals()
-	c.mu.gate <- struct{}{}
-}
-
-func (c *managedHAKeeperClient) unlockClient() {
-	<-c.mu.gate
+func (c *managedHAKeeperClient) done() chan struct{} {
+	c.closedOnce.Do(func() { c.closedCh = make(chan struct{}) })
+	return c.closedCh
 }
 
 func (c *managedHAKeeperClient) Close() error {
-	c.lockClient()
-	defer c.unlockClient()
-	select {
-	case <-c.closedCh:
-		return c.mu.closeErr
-	default:
-	}
-	client := c.mu.client
-	c.mu.client = nil
-	c.closeLocked(nil)
-	if client != nil {
-		c.mu.closeErr = client.close()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.stopAdmissionLocked()
+	if pending := c.mu.pending; pending != nil {
+		// No new work can start. Join the owner of the transport, including
+		// cleanup of a client constructed concurrently with Close.
+		c.mu.Unlock()
+		<-pending
+		c.mu.Lock()
+	} else if c.mu.client != nil {
+		return c.closeClientLocked()
 	}
 	return c.mu.closeErr
 }
 
-// closeLocked ends admission and wakes retry waiters. The caller owns c.mu.
-func (c *managedHAKeeperClient) closeLocked(err error) {
-	c.mu.closeErr = err
-	close(c.closedCh)
+func (c *managedHAKeeperClient) stopAdmissionLocked() {
+	select {
+	case <-c.done():
+	default:
+		close(c.closedCh)
+	}
 }
 
 func (c *managedHAKeeperClient) checkAdmission(ctx context.Context) error {
-	c.initSignals()
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	select {
-	case <-c.closedCh:
+	case <-c.done():
 		return moerr.NewClientClosedNoCtx()
 	default:
 		return nil
@@ -562,7 +552,7 @@ func (c *managedHAKeeperClient) allocateID(ctx context.Context, key string, batc
 			select {
 			case <-ctx.Done():
 				return 0, ctx.Err()
-			case <-c.closedCh:
+			case <-c.done():
 				return 0, moerr.NewClientClosedNoCtx()
 			case <-ready:
 				continue
@@ -1087,77 +1077,84 @@ func shouldResetHAKeeperClient(err error) bool {
 		!errors.Is(err, context.DeadlineExceeded)
 }
 
-// getPreparedClient acquires a stable generation under the same lock that
-// owns admission, publication and Close.
 func (c *managedHAKeeperClient) getPreparedClient(ctx context.Context) (*hakeeperClient, error) {
-	c.initSignals()
-	select {
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	case <-c.closedCh:
-		return nil, moerr.NewClientClosedNoCtx()
-	case c.mu.gate <- struct{}{}:
-	}
-	defer c.unlockClient()
-	if err := c.prepareClientLocked(ctx); err != nil {
-		return nil, err
-	}
-	return c.mu.client, nil
-}
-
-// resetClientIfCurrent ignores late failures from a replaced generation.
-func (c *managedHAKeeperClient) resetClientIfCurrent(client *hakeeperClient) error {
-	c.lockClient()
-	defer c.unlockClient()
-	if client == nil || c.mu.client != client {
-		return nil
-	}
-	return c.resetClientLocked()
-}
-
-func (c *managedHAKeeperClient) resetClientLocked() error {
-	client := c.mu.client
-	c.mu.client = nil
-	if client == nil {
-		return nil
-	}
-	if err := client.close(); err != nil {
-		logutil.Error("failed to close client", zap.Error(err))
-		c.closeLocked(err)
-		return err
-	}
-	return nil
-}
-
-func (c *managedHAKeeperClient) prepareClientLocked(ctx context.Context) error {
-	if err := c.checkAdmission(ctx); err != nil {
-		return err
-	}
-	if c.mu.client != nil {
-		return nil
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for {
+		if err := c.checkAdmission(ctx); err != nil {
+			return nil, err
+		}
+		if c.mu.client != nil {
+			return c.mu.client, nil
+		}
+		pending := c.mu.pending
+		if pending == nil {
+			break
+		}
+		c.mu.Unlock()
+		select {
+		case <-ctx.Done():
+		case <-c.done():
+		case <-pending:
+		}
+		c.mu.Lock()
 	}
 
-	// Preserve options across client generations.
+	c.mu.pending = make(chan struct{})
+	c.mu.Unlock()
 	ctx = SetBackendOptions(ctx, c.backendOptions...)
 	ctx = SetClientOptions(ctx, c.clientOptions...)
 	client, err := newHAKeeperClientFunc(ctx, c.sid, c.cfg)
-	if err != nil || ctx.Err() != nil {
-		if client != nil {
-			if closeErr := client.close(); closeErr != nil {
-				logutil.Error("failed to close unpublished client", zap.Error(closeErr))
-				c.closeLocked(closeErr)
-			}
+	c.mu.Lock()
+	if err != nil {
+		err = normalizeHAKeeperClientError(ctx, err)
+	} else {
+		err = c.checkAdmission(ctx)
+		if err == nil && client == nil {
+			err = moerr.NewNoHAKeeper(ctx)
 		}
-		if err != nil {
-			return normalizeHAKeeperClientError(ctx, err)
-		}
-		return ctx.Err()
 	}
-	if client == nil {
-		return moerr.NewNoHAKeeper(ctx)
+	if err == nil {
+		c.mu.client = client
+	} else if client != nil {
+		c.disposeLocked(client)
 	}
-	c.mu.client = client
-	return nil
+	close(c.mu.pending)
+	c.mu.pending = nil
+	return c.mu.client, err
+}
+
+// A late failure can see that its generation is gone even while the next
+// generation is being constructed. Only the owner closes the detached client.
+func (c *managedHAKeeperClient) resetClientIfCurrent(client *hakeeperClient) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if client == nil || c.mu.client != client {
+		return nil
+	}
+	return c.closeClientLocked()
+}
+
+func (c *managedHAKeeperClient) closeClientLocked() error {
+	client := c.mu.client
+	c.mu.client = nil
+	c.mu.pending = make(chan struct{})
+	c.disposeLocked(client)
+	close(c.mu.pending)
+	c.mu.pending = nil
+	return c.mu.closeErr
+}
+
+// The caller owns pending and holds mu on entry and return.
+func (c *managedHAKeeperClient) disposeLocked(client *hakeeperClient) {
+	c.mu.Unlock()
+	err := client.close()
+	c.mu.Lock()
+	if err != nil {
+		logutil.Error("failed to close client", zap.Error(err))
+		c.mu.closeErr = err
+		c.stopAdmissionLocked()
+	}
 }
 
 func (c *managedHAKeeperClient) waitRetry(ctx context.Context, cause error) error {
@@ -1175,7 +1172,7 @@ func (c *managedHAKeeperClient) waitRetry(ctx context.Context, cause error) erro
 	select {
 	case <-ctx.Done():
 		return ctx.Err()
-	case <-c.closedCh:
+	case <-c.done():
 		if err := ctx.Err(); err != nil {
 			return err
 		}

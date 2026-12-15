@@ -121,8 +121,9 @@ func TestManagedHAKeeperLateFailureKeepsReplacement(t *testing.T) {
 		hakeeperClientRetryInterval = 0
 		firstStarted, secondStarted := make(chan struct{}), make(chan struct{})
 		releaseFirst, releaseSecond := make(chan struct{}), make(chan struct{})
+		rebuilding, publish := make(chan struct{}), make(chan struct{})
 		defer func() {
-			for _, ch := range []chan struct{}{releaseFirst, releaseSecond} {
+			for _, ch := range []chan struct{}{releaseFirst, releaseSecond, publish} {
 				select {
 				case <-ch:
 				default:
@@ -140,6 +141,8 @@ func TestManagedHAKeeperLateFailureKeepsReplacement(t *testing.T) {
 				case 2:
 					close(secondStarted)
 					<-releaseSecond
+				case 3:
+					<-rebuilding
 				default:
 					panic("unexpected old-generation request")
 				}
@@ -152,16 +155,16 @@ func TestManagedHAKeeperLateFailureKeepsReplacement(t *testing.T) {
 			close: func() error { newCloses.Add(1); return nil },
 		}
 		oldClient, newClient := lifecycleHAKeeperClient(oldRPC), lifecycleHAKeeperClient(newRPC)
-		replaced := make(chan struct{})
 		var creates atomic.Int32
 		newHAKeeperClientFunc = func(context.Context, string, HAKeeperClientConfig) (*hakeeperClient, error) {
 			if creates.Add(1) != 1 {
 				return nil, context.Canceled
 			}
-			close(replaced)
+			close(rebuilding)
+			<-publish
 			return newClient, nil
 		}
-		c := &managedHAKeeperClient{}
+		c := &managedHAKeeperClient{cfg: HAKeeperClientConfig{AllocateIDBatch: 2}}
 		c.mu.client = oldClient
 		ctx, cancel := context.WithTimeout(context.Background(), time.Hour)
 		defer cancel()
@@ -170,8 +173,23 @@ func TestManagedHAKeeperLateFailureKeepsReplacement(t *testing.T) {
 		<-firstStarted
 		go func() { _, err := c.GetClusterDetails(ctx); secondDone <- err }()
 		<-secondStarted
+		// A failed reservation arrives while the replacement is still
+		// being constructed. Its deadline must not wait for publication.
+		short, stop := context.WithTimeout(ctx, time.Second)
+		defer stop()
+		reservation := make(chan error, 1)
+		go func() { _, err := c.AllocateIDByKey(short, "conn"); reservation <- err }()
+		synctest.Wait()
+		require.EqualValues(t, 3, sends.Load())
 		close(releaseFirst)
-		<-replaced
+		<-rebuilding
+		select {
+		case err := <-reservation:
+			require.ErrorIs(t, err, context.DeadlineExceeded)
+		case <-ctx.Done():
+			t.Fatal("stale failure waited for the replacement")
+		}
+		close(publish)
 		require.ErrorIs(t, <-firstDone, context.Canceled)
 		close(releaseSecond)
 		require.ErrorIs(t, <-secondDone, context.Canceled)
@@ -592,11 +610,13 @@ func TestIDRefillDuringClientConstruction(t *testing.T) {
 		old := newHAKeeperClientFunc
 		defer func() { newHAKeeperClientFunc = old }()
 		started, release := make(chan struct{}), make(chan struct{})
+		cleanupErr := errors.New("unpublished client cleanup failed")
+		client := lifecycleHAKeeperClient(&lifecycleRPCClient{close: func() error { return cleanupErr }})
 		newHAKeeperClientFunc = func(ctx context.Context, _ string, _ HAKeeperClientConfig) (*hakeeperClient, error) {
 			close(started)
 			select {
 			case <-release:
-				return nil, context.Canceled
+				return client, nil
 			case <-ctx.Done():
 				return nil, ctx.Err()
 			}
@@ -609,15 +629,28 @@ func TestIDRefillDuringClientConstruction(t *testing.T) {
 			_, err := c.AllocateIDByKey(ctx, "first")
 			done <- err
 		}()
-		defer func() {
-			close(release)
-			require.ErrorIs(t, <-done, context.Canceled)
-		}()
+		finish := sync.OnceFunc(func() { close(release) })
+		defer finish()
 		<-started
 		short, stop := context.WithTimeout(ctx, time.Second)
 		defer stop()
 		_, err := c.AllocateIDByKey(short, "second")
 		require.ErrorIs(t, err, context.DeadlineExceeded)
 		require.NoError(t, ctx.Err())
+
+		// Shutdown must reject the unpublished client and join its cleanup.
+		closed := make(chan error, 1)
+		go func() { closed <- c.Close() }()
+		synctest.Wait()
+		select {
+		case <-closed:
+			t.Fatal("Close returned before construction finished")
+		default:
+		}
+		finish()
+		require.True(t, moerr.IsMoErrCode(<-done, moerr.ErrClientClosed))
+		require.ErrorIs(t, <-closed, cleanupErr)
+		require.ErrorIs(t, c.Close(), cleanupErr)
+		require.Nil(t, c.mu.client)
 	})
 }
