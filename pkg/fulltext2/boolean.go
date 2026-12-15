@@ -120,21 +120,51 @@ func (s *Segment) SearchBoolean(q BoolQuery, algo ScoreAlgo, k int, allow Member
 	if k <= 0 || s.N == 0 || (len(q.must) == 0 && len(q.should) == 0 && len(q.adjust) == 0) {
 		return nil, nil
 	}
+	if c, ok := singleExactPhrase(q); ok && gs == nil && c.canDeferPhraseIDF() {
+		top := s.collectPhraseTopK(c.phrase, algo, k, allow)
+		return top.booleanResults([]*Segment{s}, s.N, c.weight), nil
+	}
+	if _, ok := singleExactPhrase(q); !ok && isDAATBoolean(q) {
+		if _, conj := conjunctiveTerms(q); !conj {
+			if _, disj := disjunctiveTerms(q); !disj {
+				return s.searchBooleanDAAT(q, algo, k, allow, gs), nil
+			}
+		}
+	}
+	h := newTopKHeap(k, s.N)
+	if err := s.searchBooleanInto(q, algo, k, allow, gs, h, 0); err != nil {
+		return nil, err
+	}
+	return heapToResults(s, h), nil
+}
+
+// searchBooleanInto adds the segment's top-k candidates for q to h under keys
+// segKey(si, ord). h may already hold other segments' candidates.
+func (s *Segment) searchBooleanInto(q BoolQuery, algo ScoreAlgo, k int, allow Membership, gs *globalStats, h *topKHeap, si int) error {
+	if k <= 0 || s.N == 0 || (len(q.must) == 0 && len(q.should) == 0 && len(q.adjust) == 0) {
+		return nil
+	}
 	// A single MUST or SHOULD phrase emits each matching ordinal once. With no other
 	// clauses to combine, feed those scores directly into the filtered top-k.
 	if c, ok := singleExactPhrase(q); ok {
-		return s.searchExactPhrase(c, algo, k, allow, gs), nil
+		s.searchExactPhraseInto(c, algo, allow, gs, h, si)
+		return nil
 	}
 	if terms, ok := conjunctiveTerms(q); ok {
-		return s.searchConjunctiveTerms(terms, algo, k, allow, gs), nil
+		s.searchConjunctiveTermsInto(terms, algo, k, allow, gs, h, si)
+		return nil
 	}
 	if terms, ok := disjunctiveTerms(q); ok {
-		return s.searchWAND(terms, algo, k, allow, gs), nil
+		s.searchWANDInto(terms, algo, k, allow, gs, h, si)
+		return nil
 	}
 	if isDAATBoolean(q) {
-		return s.searchBooleanDAAT(q, algo, k, allow, gs), nil
+		s.scanBooleanDAAT(q, algo, allow, gs, func(ord int64, score float32) {
+			h.Push(segKey(si, ord), -score)
+		})
+		return nil
 	}
-	return s.searchBooleanFull(q, algo, k, allow, gs)
+	return s.searchBooleanFullInto(q, algo, allow, gs, h, si)
 }
 
 func singleExactPhrase(q BoolQuery) (clause, bool) {
@@ -154,27 +184,20 @@ func (c clause) canDeferPhraseIDF() bool {
 	return c.weight > 0 && c.weight <= math.MaxFloat32
 }
 
-func (s *Segment) searchExactPhrase(c clause, algo ScoreAlgo, k int, allow Membership, gs *globalStats) []Result {
-	if gs == nil && c.canDeferPhraseIDF() {
-		top := s.collectPhraseTopK(c.phrase, algo, k, allow)
-		return top.booleanResults([]*Segment{s}, s.N, c.weight)
-	}
-
+func (s *Segment) searchExactPhraseInto(c clause, algo ScoreAlgo, allow Membership, gs *globalStats, h *topKHeap, si int) {
 	var localDF int
 	if gs == nil {
 		s.visitPhrase(c.phrase, func(int64, int) { localDF++ })
 	}
 	idf := gs.phraseIdfFor(s, c.phrase, localDF)
 	avg := gs.avgdl(s)
-	h := newTopKHeap(k, s.N)
 	s.visitPhrase(c.phrase, func(ord int64, tf int) {
 		if allowed(allow, ord) {
 			// Match evalBoolean's addition to an initially positive-zero score.
 			score := 0 + c.weight*s.scoreTerm(algo, float64(tf), idf, ord, avg)
-			h.Push(ord, -score)
+			h.Push(segKey(si, ord), -score)
 		}
 	})
-	return heapToResults(s, h)
 }
 
 // conjunctiveTerms reports whether q is a pure conjunction of single-term MUST
@@ -201,9 +224,9 @@ type conjunctiveTermState struct {
 // retain their original score contributions through clauseTermState. The rarest term
 // drives the walk and every other cursor skipTo-probes its candidates, so memory is
 // O(unique terms * BlockSize + k), independent of the segment's document count.
-func (s *Segment) searchConjunctiveTerms(clauses []clause, algo ScoreAlgo, k int, allow Membership, gs *globalStats) []Result {
+func (s *Segment) searchConjunctiveTermsInto(clauses []clause, algo ScoreAlgo, k int, allow Membership, gs *globalStats, h *topKHeap, si int) {
 	if k <= 0 || s.N == 0 || len(clauses) == 0 {
-		return nil
+		return
 	}
 
 	avgDocLen := gs.avgdl(s)
@@ -222,7 +245,7 @@ func (s *Segment) searchConjunctiveTerms(clauses []clause, algo ScoreAlgo, k int
 		}
 		src, buf, ok := s.lookupRanking(term)
 		if !ok {
-			return nil
+			return
 		}
 		it := newWandIterBuf(src, buf)
 		it.idf2 = gs.idfForDF(s, term, src.df)
@@ -254,7 +277,6 @@ func (s *Segment) searchConjunctiveTerms(clauses []clause, algo ScoreAlgo, k int
 		probeOrder[j+1] = v
 	}
 
-	h := newTopKHeap(k, s.N)
 	for !driverIter.atEnd() {
 		doc := driverIter.doc()
 		if !allowed(allow, doc) {
@@ -268,7 +290,7 @@ func (s *Segment) searchConjunctiveTerms(clauses []clause, algo ScoreAlgo, k int
 			probe := states[si].it
 			probe.skipTo(doc)
 			if probe.atEnd() {
-				return heapToResults(s, h)
+				return
 			}
 			if probe.doc() != doc {
 				driverIter.skipTo(probe.doc())
@@ -285,11 +307,10 @@ func (s *Segment) searchConjunctiveTerms(clauses []clause, algo ScoreAlgo, k int
 			it := states[clauseTermState[i]].it
 			score += c.weight * s.scoreTerm(algo, float64(it.tf()), it.idf2, doc, avgDocLen)
 		}
-		h.Push(doc, -score)
+		h.Push(segKey(si, doc), -score)
 		driverIter.idx++
 		driverIter.refresh()
 	}
-	return heapToResults(s, h)
 }
 
 // disjunctiveTerms reports whether q is a pure OR of single-term SHOULD clauses
@@ -396,17 +417,13 @@ func (s *Segment) evalBoolean(q BoolQuery, algo ScoreAlgo, allow Membership, gs 
 
 // searchBooleanFull returns the segment's top-k boolean hits by feeding evalBoolean's
 // admitted candidates into a bounded top-K heap (score desc; equal scores by ascending ord).
-func (s *Segment) searchBooleanFull(q BoolQuery, algo ScoreAlgo, k int, allow Membership, gs *globalStats) ([]Result, error) {
-	if s.N == 0 || k <= 0 {
-		return nil, nil
+func (s *Segment) searchBooleanFullInto(q BoolQuery, algo ScoreAlgo, allow Membership, gs *globalStats, h *topKHeap, si int) error {
+	if s.N == 0 {
+		return nil
 	}
-	h := newTopKHeap(k, s.N)
-	if err := s.evalBoolean(q, algo, allow, gs, func(ord int, score float32) {
-		h.Push(int64(ord), -score)
-	}); err != nil {
-		return nil, err
-	}
-	return heapToResults(s, h), nil
+	return s.evalBoolean(q, algo, allow, gs, func(ord int, score float32) {
+		h.Push(segKey(si, int64(ord)), -score)
+	})
 }
 
 // evalClauseInto streams one clause's weighted (doc, score) contributions to emit, WITHOUT

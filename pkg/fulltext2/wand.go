@@ -16,8 +16,6 @@ package fulltext2
 
 import (
 	"math"
-
-	"github.com/matrixorigin/matrixone/pkg/vectorindex"
 )
 
 // WAND (Weak-AND, Broder et al. 2003) disjunctive top-k for a pure OR of single
@@ -418,27 +416,103 @@ func chooseSkip(iters []*wandIter, pivot int, target int64) int {
 	return best
 }
 
-// topKHeap is the bounded top-k-by-score heap shared by the WAND and full boolean
-// evaluators: a SoA FastMaxHeap keyed by ord (int64) with distance = -score, so keeping
-// the k SMALLEST distances keeps the k HIGHEST scores with zero per-candidate allocation
-// and no interface dispatch. Its root distance is the current threshold θ (the k-th best
-// score, negated). Equal scores are equally relevant — ties are unspecified.
-type topKHeap = vectorindex.FastMaxHeap[float32, int64]
+// topKHeap is the bounded top-k-by-score heap shared by the ranked evaluators: keys
+// with distance = -score in a max-heap on distance, so keeping the k SMALLEST
+// distances keeps the k HIGHEST scores. Its root distance is the threshold θ (the
+// k-th best score, negated). Equal scores are equally relevant — ties are
+// unspecified. Its arrays grow on demand up to the limit, so a large pushed LIMIT
+// costs memory only for the candidates actually admitted.
+type topKHeap struct {
+	keys  []int64
+	dists []float32
+	limit int
+}
 
-// newTopKHeap allocates the bounded heap's backing buffers. k is capped to maxDocs (the
-// segment's live doc count) because the heap can never hold more than that many results:
-// FastMaxHeap needs pre-sized buffers, so an absurd pushed LIMIT (e.g. ORDER BY score
-// LIMIT 5e8) would otherwise eagerly allocate 2×k slices (~GBs) and OOM the CN, even on a
-// tiny table. Bounding to maxDocs is the FastMaxHeap analogue of bm25's lazily-grown topK.
+// newTopKHeap returns a heap of at most min(k, maxDocs) entries: it can never hold
+// more results than there are documents.
 func newTopKHeap(k int, maxDocs int64) *topKHeap {
 	if int64(k) > maxDocs {
 		k = int(maxDocs)
 	}
-	if k < 0 {
-		k = 0
-	}
-	return vectorindex.NewFastMaxHeap[float32, int64](k, make([]int64, k), make([]float32, k))
+	k = max(k, 0)
+	// start small so a large LIMIT costs memory only as candidates arrive
+	n := min(k, 64)
+	return &topKHeap{keys: make([]int64, 0, n), dists: make([]float32, 0, n), limit: k}
 }
+
+func (h *topKHeap) Len() int   { return len(h.keys) }
+func (h *topKHeap) Full() bool { return len(h.keys) >= h.limit }
+
+// Push admits key while the heap has room, then only when dist is below the root.
+func (h *topKHeap) Push(key int64, dist float32) {
+	if len(h.keys) < h.limit {
+		h.keys = append(h.keys, key)
+		h.dists = append(h.dists, dist)
+		h.siftUp(len(h.keys) - 1)
+	} else if h.limit > 0 && dist < h.dists[0] {
+		h.keys[0], h.dists[0] = key, dist
+		h.siftDown(0)
+	}
+}
+
+// Peek returns the root: the eviction candidate and the threshold.
+func (h *topKHeap) Peek() (int64, float32, bool) {
+	if len(h.keys) == 0 {
+		return 0, 0, false
+	}
+	return h.keys[0], h.dists[0], true
+}
+
+// Pop removes and returns the root (the lowest score).
+func (h *topKHeap) Pop() (int64, float32, bool) {
+	n := len(h.keys)
+	if n == 0 {
+		return 0, 0, false
+	}
+	key, dist := h.keys[0], h.dists[0]
+	n--
+	h.keys[0], h.dists[0] = h.keys[n], h.dists[n]
+	h.keys, h.dists = h.keys[:n], h.dists[:n]
+	h.siftDown(0)
+	return key, dist, true
+}
+
+func (h *topKHeap) siftUp(j int) {
+	for j > 0 {
+		i := (j - 1) / 2
+		if h.dists[j] <= h.dists[i] {
+			break
+		}
+		h.dists[i], h.dists[j] = h.dists[j], h.dists[i]
+		h.keys[i], h.keys[j] = h.keys[j], h.keys[i]
+		j = i
+	}
+}
+
+func (h *topKHeap) siftDown(i int) {
+	n := len(h.keys)
+	for {
+		j := 2*i + 1
+		if j >= n {
+			return
+		}
+		if j2 := j + 1; j2 < n && h.dists[j2] > h.dists[j] {
+			j = j2
+		}
+		if h.dists[j] <= h.dists[i] {
+			return
+		}
+		h.dists[i], h.dists[j] = h.dists[j], h.dists[i]
+		h.keys[i], h.keys[j] = h.keys[j], h.keys[i]
+		i = j
+	}
+}
+
+// segKey packs a segment index and an ordinal into one heap key, so one heap can
+// collect candidates from every segment a worker searches.
+func segKey(si int, ord int64) int64 { return int64(si)<<40 | ord }
+
+func splitSegKey(key int64) (int, int64) { return int(key >> 40), key & (1<<40 - 1) }
 
 // searchWAND runs WAND over the disjunctive single-term SHOULD clauses and
 // returns the top-k, score desc (ties by ascending ord). allow (nil = allow all) is
@@ -485,17 +559,21 @@ func (s *Segment) buildWandIters(clauses []clause, algo ScoreAlgo, gs *globalSta
 	return iters
 }
 
-func (s *Segment) searchWAND(clauses []clause, algo ScoreAlgo, k int, allow Membership, gs *globalStats) []Result {
+func (s *Segment) searchWANDInto(clauses []clause, algo ScoreAlgo, k int, allow Membership, gs *globalStats, h *topKHeap, si int) {
 	avgDocLen := gs.avgdl(s)
 
 	iters := s.buildWandIters(clauses, algo, gs, avgDocLen)
 	defer releaseWandIters(iters) // recycle the per-cursor block buffers
 	if len(iters) == 0 {
-		return nil
+		return
 	}
 
-	h := newTopKHeap(k, s.N)
-	theta := float32(math.Inf(-1)) // until the heap holds k, accept everything
+	// h may already hold other segments' candidates; until it is full, accept everything.
+	theta := float32(math.Inf(-1))
+	if h.Full() {
+		_, negRoot, _ := h.Peek()
+		theta = -negRoot
+	}
 
 	for {
 		// Order cursors by current doc ascending (exhausted ones, doc()==sentinel,
@@ -605,7 +683,7 @@ func (s *Segment) searchWAND(clauses []clause, algo ScoreAlgo, k int, allow Memb
 				// FastMaxHeap.Push fills until full, then admits iff -score < root
 				// distance (i.e. score > θ) with a single sift — the same replace-root
 				// behaviour, done internally. θ is the k-th best score = negated root.
-				h.Push(pivotDoc, -score)
+				h.Push(segKey(si, pivotDoc), -score)
 				if h.Full() {
 					_, negRoot, _ := h.Peek()
 					theta = -negRoot
@@ -630,8 +708,6 @@ func (s *Segment) searchWAND(clauses []clause, algo ScoreAlgo, k int, allow Memb
 			iters[chooseSkip(iters, pivot, pivotDoc)].skipTo(pivotDoc)
 		}
 	}
-
-	return heapToResults(s, h)
 }
 
 // termMaxImpact is the largest weighted-free score a term can contribute to any
@@ -650,7 +726,8 @@ func heapToResults(s *Segment, h *topKHeap) []Result {
 	n := h.Len()
 	results := make([]Result, n)
 	for i := n - 1; i >= 0; i-- {
-		ord, negScore, _ := h.Pop()
+		key, negScore, _ := h.Pop()
+		_, ord := splitSegKey(key)
 		results[i] = Result{Pk: s.pk(ord), Score: -negScore, Include: s.decodeInclude(ord)}
 	}
 	return results

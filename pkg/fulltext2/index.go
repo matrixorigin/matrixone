@@ -15,9 +15,11 @@
 package fulltext2
 
 import (
+	"cmp"
 	"fmt"
 	"iter"
 	"math"
+	"slices"
 	"sort"
 	"strconv"
 	"sync"
@@ -221,41 +223,6 @@ func (idx *Index) SearchPhrase(slots []phraseSlot, algo ScoreAlgo, k int, filter
 	return top.results(idx.segments, idx.globalN, func(idf2, factor float64) float32 {
 		return float32(factor) * float32(idf2)
 	})
-}
-
-// topKResults returns the top-k results ordered by score descending. Equal scores are
-// equally relevant, so their relative order is unspecified (SQL LIMIT over a tied ORDER
-// BY key is itself unspecified) — we do NOT impose an arbitrary pk tie-break, which would
-// force a sortKey string alloc for every matched doc (the alloc storm that dominated the
-// CPU/GC profile of a query matching far more than k docs, e.g. a common single-term NL
-// phrase or a boolean union).
-//
-// Selection is a bounded SoA FastMaxHeap keyed by result index with distance = -score:
-// keeping the k smallest distances yields the k highest scores in O(n) with ZERO
-// per-candidate allocation. Pop returns largest-distance (lowest-score) first, so
-// filling the output back-to-front lands it in score-descending order.
-func topKResults(results []Result, k int) []Result {
-	if k <= 0 || len(results) == 0 {
-		return nil
-	}
-	if k > len(results) {
-		k = len(results)
-	}
-	keysBuf := make([]int64, k)
-	distsBuf := make([]float32, k)
-	h := vectorindex.NewFastMaxHeap[float32, int64](k, keysBuf, distsBuf)
-	for i := range results {
-		h.Push(int64(i), -results[i].Score)
-	}
-	out := make([]Result, k)
-	for i := k - 1; i >= 0; i-- {
-		idx, _, ok := h.Pop()
-		if !ok { // fewer than k live entries (e.g. duplicate pushes were bounded out)
-			return out[i+1:]
-		}
-		out[i] = results[idx]
-	}
-	return out
 }
 
 // SearchText tokenizes query with tok and runs an NL exact-phrase search across
@@ -666,71 +633,99 @@ func (idx *Index) SearchBoolean(q BoolQuery, algo ScoreAlgo, k int, filter *pref
 		return top.results(idx.segments), nil
 	}
 	nseg := len(idx.segments)
-	// Each segment is a fully independent top-k search (own dense ord space, own WAND
-	// threshold, own per-segment heap), so the segment loop fans out across
-	// threadsSearch workers. The shared state is gs: its df caches are mutex-guarded,
-	// and its minScore floor is an atomic results-neutral pruning hint (a segment's WAND
-	// skips docs that cannot beat the best segment's k-th score). Each worker writes ONLY
-	// its own perSeg[si] slot (no shared result map during the walk). The merge below runs
-	// serially in segment order, so the winning live copy per pk is chosen exactly as the
-	// serial walk did -- parallelism is a perf hint that yields an identical top-k.
-	perSeg := make([][]Result, nseg)
-	errs := make([]error, nseg)
+	// Segments are searched on threadsSearch workers. Each worker collects into its own
+	// heap of k candidates keyed by (segment, ordinal) across every segment it claims,
+	// so the heaps hold workers×k entries, not segments×k. The shared state is gs: its
+	// df caches are mutex-guarded, and its minScore floor is an atomic results-neutral
+	// pruning hint, raised only from a full heap. Liveness is applied inside each walk,
+	// so every candidate is the one live copy of its pk; PK and INCLUDE values are
+	// decoded only for the final k.
 	workers := int(vectorindex.GetConcurrency(int64(idx.threadsSearch)))
-	if workers < 1 {
-		workers = 1
-	}
-	if workers > nseg {
-		workers = nseg
-	}
+	workers = max(1, min(workers, nseg))
 	// Keep the dense evaluator and the non-deferred single-phrase path serial.
 	if !conjunctive && !disjunctive {
 		workers = 1
 	}
+	heaps := make([]*topKHeap, workers)
+	errs := make([]error, workers)
 	// order is the segment visit order; ceil[si] (when non-nil) is seg si's query-score
 	// ceiling. With the WAND pre-pass on a disjunctive (bag-of-words) query, segments are
 	// visited highest-ceiling first so the shared floor climbs fastest, and a segment
 	// whose ceiling is below the floor is skipped whole (its docs cannot enter the top-k).
 	order, ceil := idx.wandPrepass(q, algo, gs, workers)
-	searchSeg := func(si int) {
-		if ceil != nil && ceil[si] < gs.floor() {
+	searchSeg := func(w, si int) {
+		if errs[w] != nil || (ceil != nil && ceil[si] < gs.floor()) {
 			return // whole-segment skip: ceiling below the global floor → no top-k doc here
+		}
+		if heaps[w] == nil {
+			heaps[w] = newTopKHeap(k, idx.globalN)
 		}
 		seg := idx.segments[si]
 		allow := andAllow(mkAllow(seg, filter), &livenessMembership{idx: idx, si: si})
-		res, err := seg.SearchBoolean(q, algo, k, allow, gs)
-		if err != nil {
-			errs[si] = err
-			return
-		}
-		perSeg[si] = res
+		errs[w] = seg.searchBooleanInto(q, algo, k, allow, gs, heaps[w], si)
 	}
-	if workers <= 1 || nseg <= 1 {
+	if workers <= 1 {
 		for _, si := range order {
-			searchSeg(si)
+			searchSeg(0, si)
 		}
 	} else {
-		fanOut(order, workers, func(_, si int) { searchSeg(si) })
+		fanOut(order, workers, searchSeg)
 	}
 	for _, e := range errs {
 		if e != nil {
 			return nil, e
 		}
 	}
-	matched := make(map[any]Result)
-	for _, res := range perSeg {
-		for _, r := range res {
-			matched[normalizeKey(r.Pk)] = r // liveness inside the walk → one live copy per pk
+	return idx.mergeTopK(heaps, k), nil
+}
+
+// mergeTopK selects the k best candidates from the worker heaps and decodes only
+// those, in descending score order; equal scores are ordered by (segment, ordinal).
+func (idx *Index) mergeTopK(heaps []*topKHeap, k int) []Result {
+	n := 0
+	for _, h := range heaps {
+		if h != nil {
+			n += h.Len()
 		}
 	}
-	if len(matched) == 0 {
-		return nil, nil
+	if n == 0 {
+		return nil
 	}
-	results := make([]Result, 0, len(matched))
-	for _, r := range matched {
-		results = append(results, r)
+	final := heaps[0]
+	if len(heaps) > 1 {
+		final = newTopKHeap(k, int64(n))
+		for _, h := range heaps {
+			if h != nil {
+				for i, key := range h.keys {
+					final.Push(key, h.dists[i])
+				}
+			}
+		}
 	}
-	return topKResults(results, k), nil
+	if final == nil {
+		return nil
+	}
+	type hit struct {
+		key  int64
+		dist float32
+	}
+	hits := make([]hit, final.Len())
+	for i, key := range final.keys {
+		hits[i] = hit{key, final.dists[i]}
+	}
+	slices.SortFunc(hits, func(a, b hit) int {
+		if a.dist != b.dist {
+			return cmp.Compare(a.dist, b.dist)
+		}
+		return cmp.Compare(a.key, b.key)
+	})
+	out := make([]Result, len(hits))
+	for i, h := range hits {
+		si, ord := splitSegKey(h.key)
+		seg := idx.segments[si]
+		out[i] = Result{Pk: seg.pk(ord), Score: -h.dist, Include: seg.decodeInclude(ord)}
+	}
+	return out
 }
 
 func (idx *Index) phraseWorkers(slots []phraseSlot) int {
