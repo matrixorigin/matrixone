@@ -4308,10 +4308,10 @@ func bindFuncExprImplByPlanExpr(ctx context.Context, name string, args []*Expr, 
 				sval := exprC.Value.(*plan.Literal_Sval)
 				tp, fsp = ExtractToDateReturnType(sval.Sval)
 			}
-			args = append(args, makePlan2DateConstNullExprWithScale(tp, int32(fsp)))
+			args = append(args, makeStrToDateResultMarker(tp, int32(fsp)))
 
 		} else if args[1].Typ.Id == int32(types.T_any) {
-			args = append(args, makePlan2DateConstNullExpr(types.T_datetime))
+			args = append(args, makeStrToDateResultMarker(types.T_datetime, 0))
 		} else {
 			return nil, moerr.NewInvalidArg(ctx, name+" function have invalid input args length", len(args))
 		}

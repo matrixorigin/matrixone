@@ -42,6 +42,24 @@ func ExtractToDateReturnType(format string) (tp types.T, fsp int) {
 	return tp, fsp
 }
 
+// The third STR_TO_DATE argument is an internal return-type marker, not a
+// SQL argument. Released plans stored a typed NULL there. A newly bound plan
+// uses a typed zero to opt into weekday/week parsing without changing either
+// the persisted overload identity or the legacy interpretation of NULLs.
+func makeStrToDateResultMarker(t types.T, scale int32) *Expr {
+	marker := makePlan2DateConstNullExpr(t)
+	marker.Typ.Scale = scale
+	switch t {
+	case types.T_date:
+		marker.Expr = makePlan2DateConstExpr(0)
+	case types.T_time:
+		marker.Expr = makePlan2TimeConstExpr(0)
+	case types.T_datetime:
+		marker.Expr = makePlan2DateTimeConstExpr(0)
+	}
+	return marker
+}
+
 func containsMicrosecondFormat(format string) bool {
 	format = trimWhiteSpace(format)
 	var token string
@@ -75,7 +93,7 @@ func getTimeFormatType(format string) (isTime, isDate bool) {
 			switch token[1] {
 			case 'h', 'H', 'i', 'I', 's', 'S', 'k', 'l', 'f', 'r', 'T':
 				isTime = true
-			case 'y', 'Y', 'm', 'M', 'c', 'b', 'D', 'd', 'e', 'j':
+			case 'y', 'Y', 'm', 'M', 'c', 'b', 'D', 'd', 'e', 'j', 'a', 'W', 'w', 'U', 'u', 'V', 'v', 'X', 'x':
 				isDate = true
 			}
 		}

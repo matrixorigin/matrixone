@@ -44,6 +44,7 @@ func builtInStrToDate(parameters []*vector.Vector, result vector.FunctionResultW
 	rs := vector.MustFunctionResult[types.Date](result)
 
 	time := NewGeneralTime()
+	parseWeek := !parameters[2].IsConstNull()
 	for i := uint64(0); i < uint64(length); i++ {
 		v1, null1 := p1.GetStrValue(i)
 		v2, null2 := p2.GetStrValue(i)
@@ -54,7 +55,7 @@ func builtInStrToDate(parameters []*vector.Vector, result vector.FunctionResultW
 		} else {
 			time.ResetTime()
 
-			success := coreStrToDate(proc.Ctx, time, functionUtil.QuickBytesToStr(v1), functionUtil.QuickBytesToStr(v2))
+			success := coreStrToDateWithCalendar(proc.Ctx, time, functionUtil.QuickBytesToStr(v1), functionUtil.QuickBytesToStr(v2), parseWeek)
 			if success {
 				if types.ValidDate(int32(time.year), time.month, time.day) {
 					value := types.DateFromCalendar(int32(time.year), time.month, time.day)
@@ -80,6 +81,7 @@ func builtInStrToDatetime(parameters []*vector.Vector, result vector.FunctionRes
 	rs := vector.MustFunctionResult[types.Datetime](result)
 
 	time := NewGeneralTime()
+	parseWeek := !parameters[2].IsConstNull()
 	for i := uint64(0); i < uint64(length); i++ {
 		v1, null1 := p1.GetStrValue(i)
 		v2, null2 := p2.GetStrValue(i)
@@ -90,7 +92,7 @@ func builtInStrToDatetime(parameters []*vector.Vector, result vector.FunctionRes
 		} else {
 			time.ResetTime()
 
-			success := coreStrToDate(proc.Ctx, time, functionUtil.QuickBytesToStr(v1), functionUtil.QuickBytesToStr(v2))
+			success := coreStrToDateWithCalendar(proc.Ctx, time, functionUtil.QuickBytesToStr(v1), functionUtil.QuickBytesToStr(v2), parseWeek)
 			if success {
 				if types.ValidDatetime(int32(time.year), time.month, time.day) && types.ValidTimeInDay(time.hour, time.minute, time.second) {
 					value := types.DatetimeFromClock(int32(time.year), time.month, time.day, time.hour, time.minute, time.second, time.microsecond)
@@ -116,6 +118,7 @@ func builtInStrToTime(parameters []*vector.Vector, result vector.FunctionResultW
 	rs := vector.MustFunctionResult[types.Time](result)
 
 	time := NewGeneralTime()
+	parseWeek := !parameters[2].IsConstNull()
 	for i := uint64(0); i < uint64(length); i++ {
 		v1, null1 := p1.GetStrValue(i)
 		v2, null2 := p2.GetStrValue(i)
@@ -126,7 +129,7 @@ func builtInStrToTime(parameters []*vector.Vector, result vector.FunctionResultW
 		} else {
 			time.ResetTime()
 
-			success := coreStrToDate(proc.Ctx, time, functionUtil.QuickBytesToStr(v1), functionUtil.QuickBytesToStr(v2))
+			success := coreStrToDateWithCalendar(proc.Ctx, time, functionUtil.QuickBytesToStr(v1), functionUtil.QuickBytesToStr(v2), parseWeek)
 			if success {
 				if types.ValidTime(uint64(time.hour), uint64(time.minute), uint64(time.second)) {
 					value := types.TimeFromClock(false, uint64(time.hour), time.minute, time.second, time.microsecond)
@@ -145,21 +148,25 @@ func builtInStrToTime(parameters []*vector.Vector, result vector.FunctionResultW
 	return nil
 }
 
-func coreStrToDate(cctx context.Context, t *GeneralTime, date string, format string) bool {
+func coreStrToDate(cctx context.Context, t *GeneralTime, date, format string) bool {
+	return coreStrToDateWithCalendar(cctx, t, date, format, false)
+}
+
+func coreStrToDateWithCalendar(cctx context.Context, t *GeneralTime, date string, format string, parseWeek bool) bool {
 	ctx := make(map[string]int)
-	success := strToDate2(cctx, t, date, format, ctx)
+	success := strToDate2(cctx, t, date, format, ctx, parseWeek)
 	if !success {
 		return false
 	}
 	if err := checkMysqlTime(cctx, t, ctx); err != nil {
 		return false
 	}
-	return resolveStrToDateOrdinal(t, ctx["%j"])
+	return resolveStrToDateOrdinal(t, ctx["%j"]) && (!parseWeek || resolveStrToDateWeek(t, ctx))
 }
 
 // strToDate converts date string according to format,
 // the value will be stored in argument ctx. the second return value is true when success
-func strToDate2(cctx context.Context, t *GeneralTime, date string, format string, ctx map[string]int) (success bool) {
+func strToDate2(cctx context.Context, t *GeneralTime, date string, format string, ctx map[string]int, parseWeek bool) (success bool) {
 	date = trimWhiteSpace(date)
 	format = trimWhiteSpace(format)
 
@@ -184,12 +191,12 @@ func strToDate2(cctx context.Context, t *GeneralTime, date string, format string
 		return true
 	}
 
-	dateRemain, succ := matchDateWithToken(t, date, token, ctx)
+	dateRemain, succ := matchDateWithToken(t, date, token, ctx, parseWeek)
 	if !succ {
 		return false
 	}
 
-	return strToDate2(cctx, t, dateRemain, formatRemain, ctx)
+	return strToDate2(cctx, t, dateRemain, formatRemain, ctx, parseWeek)
 }
 
 // resolveStrToDateOrdinal applies %j after the year and any directly parsed
@@ -236,9 +243,7 @@ func checkMysqlTime(cctx context.Context, t *GeneralTime, ctx map[string]int) er
 			case timeOfPM:
 				t.setHour(12)
 			}
-			return nil
-		}
-		if valueAMorPm == timeOfPM {
+		} else if valueAMorPm == timeOfPM {
 			t.setHour(t.getHour() + 12)
 		}
 	} else {
@@ -247,6 +252,94 @@ func checkMysqlTime(cctx context.Context, t *GeneralTime, ctx map[string]int) er
 		}
 	}
 	return nil
+}
+
+// resolveStrToDateWeek applies the parsed week and weekday after the
+// day-of-year and directly parsed month and day have been resolved.
+func resolveStrToDateWeek(t *GeneralTime, ctx map[string]int) bool {
+	year := int(t.year)
+	week, hasWeek := ctx["week"]
+	weekday, hasWeekday := ctx["weekday"]
+	if !hasWeek || !hasWeekday {
+		return true
+	}
+	mode := ctx["week_mode"]
+	weekYear, hasWeekYear := ctx["week_year"]
+	if mode >= 2 {
+		if !hasWeekYear || ctx["week_year_mode"] != mode {
+			return false
+		}
+		year = weekYear
+	} else if hasWeekYear {
+		return false
+	}
+	if year < 0 || year > 9999 {
+		return false
+	}
+	jan1 := int(types.DayOfWeekFromCalendar(int32(year), 1, 1))
+	first := 0
+	if mode == 0 || mode == 2 {
+		// Week 1 begins on the first Sunday of the calendar year.
+		first = (7 - jan1) % 7
+	} else {
+		// ISO week 1 is the Monday in the week containing January 4.
+		first = 3 - (jan1+3+6)%7
+	}
+	dayOffset := first + (week-1)*7
+	if mode == 0 || mode == 2 {
+		dayOffset += weekday
+	} else {
+		dayOffset += (weekday + 6) % 7
+	}
+	return setStrToDateOrdinal(t, year, dayOffset+1)
+}
+
+// MySQL allows day-of-year values through 999 and week 53 to cross a year
+// boundary. Normalize with its year-zero rule (year zero is not leap).
+func setStrToDateOrdinal(t *GeneralTime, year, ordinal int) bool {
+	for ordinal <= 0 {
+		year--
+		if year < 0 {
+			return false
+		}
+		ordinal += strToDateDaysInYear(year)
+	}
+	for ordinal > strToDateDaysInYear(year) {
+		ordinal -= strToDateDaysInYear(year)
+		year++
+		if year > 9999 {
+			return false
+		}
+	}
+	monthDays := [...]int{31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31}
+	if strToDateDaysInYear(year) == 366 {
+		monthDays[1] = 29
+	}
+	for month, days := range monthDays {
+		if ordinal <= days {
+			// MySQL's day-number conversion reserves year zero for the
+			// zero date. A later week directive may still replace it.
+			if year == 0 {
+				t.setYear(0)
+				t.setMonth(0)
+				t.setDay(0)
+				return true
+			}
+			t.setYear(uint16(year))
+			t.setMonth(uint8(month + 1))
+			t.setDay(uint8(ordinal))
+			return true
+		}
+		ordinal -= days
+	}
+	return false
+}
+
+func strToDateDaysInYear(year int) int {
+	if year != 0 && year%4 == 0 && (year%100 != 0 || year%400 == 0) {
+		return 366
+	}
+	return 365
 }
 
 // trim spaces in strings
