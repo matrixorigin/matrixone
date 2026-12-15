@@ -26,6 +26,13 @@ select * from dst order by k;
 1  ¦  7  ¦  7  ¦  7  𝄀
 2  ¦  8  ¦  8  ¦  8  𝄀
 3  ¦  9  ¦  9  ¦  9
+create sequence distinct_seq start 1;
+select min(n) as m from (select distinct n, x from (select n, cast(nextval('distinct_seq') as signed) as x from dst) a) q;
+➤ m[-5,64,0]  𝄀
+7
+select nextval('distinct_seq') as v;
+➤ v[12,-1,0]  𝄀
+4
 create sequence other_seq start 31;
 select k, nextval('s') as a, nextval('other_seq') as b, currval('s') as c, lastval() as l from src order by k;
 ➤ k[4,32,0]  ¦  a[12,-1,0]  ¦  b[12,-1,0]  ¦  c[12,-1,0]  ¦  l[12,-1,0]  𝄀

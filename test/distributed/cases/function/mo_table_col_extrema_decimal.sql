@@ -13,6 +13,8 @@ select mo_ctl('dn', 'flush', 'decimal_extrema_33205.extrema');
 -- Each flush has an all-NULL block for a different negative column.
 -- Neither block order may contribute a spurious zero (#34689).
 select min(d64), max(d64), min(dzero), max(dzero), min(d128), max(d128), max(neg_a), max(neg_b), count(neg_b) from decimal_extrema_33205.extrema;
+-- Derived DISTINCT elimination must preserve extrema across NULL blocks (#34057).
+select min(d64), max(d64), max(neg_a), max(neg_b) from (select distinct d64, neg_a, neg_b from decimal_extrema_33205.extrema) q;
 select mo_table_col_min('decimal_extrema_33205', 'extrema', 'd128'), mo_table_col_max('decimal_extrema_33205', 'extrema', 'd128');
 select mo_table_col_min('decimal_extrema_33205', 'extrema', 'd64'), mo_table_col_max('decimal_extrema_33205', 'extrema', 'd64');
 select mo_table_col_min('decimal_extrema_33205', 'extrema', 'dzero'), mo_table_col_max('decimal_extrema_33205', 'extrema', 'dzero');

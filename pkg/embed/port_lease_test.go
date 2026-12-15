@@ -82,7 +82,12 @@ func TestFailedClusterPortLeaseSurvivesGC(t *testing.T) {
 			runtime.GC()
 			runtime.Gosched()
 		}
-		require.NoError(t, os.WriteFile(os.Getenv(readyEnv), []byte(strconv.FormatUint(base, 10)), 0600))
+		// The parent treats a successful read as the GC barrier. Publish only
+		// the complete port number, never an empty or partially written file.
+		ready := os.Getenv(readyEnv)
+		tmp := ready + ".tmp"
+		require.NoError(t, os.WriteFile(tmp, []byte(strconv.FormatUint(base, 10)), 0600))
+		require.NoError(t, os.Rename(tmp, ready))
 		_, err := io.Copy(io.Discard, os.Stdin)
 		require.NoError(t, err)
 		close(service.stop)
