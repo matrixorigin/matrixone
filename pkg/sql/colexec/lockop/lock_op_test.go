@@ -1105,18 +1105,18 @@ func TestLockRetryStopsUnderCriticalMemoryPressure(t *testing.T) {
 	require.False(t, ok)
 	require.Equal(t, lockRetryMemoryPressureCritical, state.pressure)
 	state.backendRetryDeadline = time.Now().Add(-time.Second)
-	_, ok = getRetryWaitDuration(lockservice.ErrLockTableReboundLocally, &state)
+	_, ok = getRetryWaitDuration(lockservice.ErrLockTableOwnerChanged, &state)
 	require.False(t, ok)
 	require.Equal(t, lockRetryMemoryPressureNormal, state.pressure)
 }
 
-func TestLocalRebindRetriesOnlyOnceUnderCriticalPressure(t *testing.T) {
+func TestOwnerChangeRetriesOnlyOnceUnderCriticalPressure(t *testing.T) {
 	forceLockRetryMemoryPressure(t, lockRetryMemoryPressureCritical)
 	ctrl := gomock.NewController(t)
 	svc := mock_lock.NewMockLockService(ctrl)
 	txn := mock_frontend.NewMockTxnOperator(ctrl)
 	ctx, id := t.Context(), []byte("rebound")
-	rebound := lockservice.ErrLockTableReboundLocally
+	rebound := lockservice.ErrLockTableOwnerChanged
 	gomock.InOrder(
 		svc.EXPECT().Lock(ctx, uint64(1), gomock.Nil(), id, lock.LockOptions{}).Return(lock.Result{}, rebound),
 		txn.EXPECT().HasLockTable(uint64(1)).Return(false),

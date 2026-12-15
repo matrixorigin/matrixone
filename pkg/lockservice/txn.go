@@ -50,10 +50,10 @@ type tableLockHolder struct {
 }
 
 type lockTableIntent struct {
-	attempts       uint32 // remote attempts not known to have been rejected
-	reboundLocally bool   // settle the sole outstanding RPC before deciding whether to fence
-	bind           pb.LockTable
-	table          lockTable
+	attempts     uint32 // remote attempts not known to have been rejected
+	ownerChanged bool   // settle the sole outstanding RPC before deciding whether to fence
+	bind         pb.LockTable
+	table        lockTable
 }
 
 func (i lockTableIntent) remoteTable() *remoteLockTable {
@@ -854,16 +854,15 @@ func (txn *activeTxn) fenceByBindChangedLocked(bind pb.LockTable, logger *log.MO
 		return false
 	}
 
-	// Another transaction can publish the new local route before this
+	// Another transaction can publish a replacement owner before this
 	// request receives its drain rejection. Keep the intent pinned until
 	// the reply. Never defer a fence for prior grants or uncertain delivery.
 	if !actualOK && intent.attempts == 1 && txn.remoteInFlight == 1 &&
-		len(txn.proxyWaits) == 0 && len(txn.remoteCutoffs) == 0 {
-		if remote := intent.remoteTable(); remote != nil && remote.serviceID == bind.ServiceID {
-			intent.reboundLocally = true
-			h.tableBindIntents[bind.Table] = intent
-			return false
-		}
+		len(txn.proxyWaits) == 0 && len(txn.remoteCutoffs) == 0 &&
+		hasNewLockOwner(intent.bind, bind) && intent.remoteTable() != nil {
+		intent.ownerChanged = true
+		h.tableBindIntents[bind.Table] = intent
+		return false
 	}
 
 	txn.markBindChangedLocked(logger)

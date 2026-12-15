@@ -659,7 +659,9 @@ func TestHandleForwardLockRejectsWhenServiceCannotLock(t *testing.T) {
 			s.handleForwardLock(context.Background(), nil, req, resp, cs)
 			require.True(t, cs.writeCalled)
 			require.False(t, cs.closeCalled)
-			require.True(t, moerr.IsMoErrCode(resp.UnwrapError(), moerr.ErrRetryForCNRollingRestart))
+			err := resp.UnwrapError()
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrRetryForCNRollingRestart))
+			require.EqualError(t, err, moerr.NewRetryForCNRollingRestart().Error())
 		},
 	)
 }

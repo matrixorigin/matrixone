@@ -333,10 +333,15 @@ func (s *service) Lock(
 	return result, err
 }
 
+// Allocator invalidation can bump the version without publishing a new owner.
+func hasNewLockOwner(old, next pb.LockTable) bool {
+	return next.Valid && next.ServiceID != "" && next.ServiceID != old.ServiceID
+}
+
 // A request that never started or was definitively rejected has no remaining
 // intent. Held locks, uncertain delivery and sibling attempts retain theirs.
 func (s *service) bindChangeError(txn *activeTxn, old pb.LockTable, current lockTable) error {
-	if old.ServiceID == s.serviceID || current == nil || current.getBind().ServiceID != s.serviceID {
+	if old.ServiceID == s.serviceID || current == nil || !hasNewLockOwner(old, current.getBind()) {
 		return ErrLockTableBindChanged
 	}
 	if h := txn.lockHolders[old.Group]; h != nil {
@@ -344,7 +349,7 @@ func (s *service) bindChangeError(txn *activeTxn, old pb.LockTable, current lock
 			return ErrLockTableBindChanged
 		}
 	}
-	return ErrLockTableReboundLocally
+	return ErrLockTableOwnerChanged
 }
 
 // applyLockWaitTimeoutCeiling bounds missing or oversized wait budgets and

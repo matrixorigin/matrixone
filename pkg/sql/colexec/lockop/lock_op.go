@@ -1309,9 +1309,9 @@ func getRetryWaitDuration(err error, retryState *lockRetryState) (time.Duration,
 	now := time.Now()
 	if isBoundedRetryLockError(err) && retryState.backendRetryDeadline.IsZero() {
 		retryState.backendRetryDeadline = now.Add(defaultMaxWaitTimeOnRetryBackendLock)
-		// The rejected request now has a local route. Try it once without
+		// The rejected request has a new owner. Try it once without
 		// waiting for backend recovery. The same deadline bounds all retries.
-		if err == lockservice.ErrLockTableReboundLocally {
+		if err == lockservice.ErrLockTableOwnerChanged {
 			return 0, true
 		}
 	}

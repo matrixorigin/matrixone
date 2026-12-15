@@ -169,7 +169,7 @@ func (l *remoteLockTable) lock(
 	}()
 	var resp *pb.Response
 	var err error
-	var enqueued, rejected, reboundLocally bool
+	var enqueued, rejected, ownerChanged bool
 	retryDelay := 10 * time.Millisecond
 	for {
 		enqueued = true
@@ -181,8 +181,8 @@ func (l *remoteLockTable) lock(
 		txn.Lock()
 		rejected = !enqueued || remoteLockRejectedBeforeAdmission(err) || (err == nil && resp.NewBind != nil)
 		h := txn.lockHolders[l.bind.Group]
-		reboundLocally = h != nil && h.tableBindIntents[l.bind.Table].reboundLocally
-		if reboundLocally && (!rejected || moerr.IsFencedTxnLockRejected(err)) {
+		ownerChanged = h != nil && h.tableBindIntents[l.bind.Table].ownerChanged
+		if ownerChanged && (!rejected || moerr.IsFencedTxnLockRejected(err)) {
 			// A grant or uncertain delivery on the old route still needs
 			// the original rollback path. Never clear an owner fence.
 			txn.markBindChangedLocked(l.logger)
@@ -279,12 +279,12 @@ func (l *remoteLockTable) lock(
 	// Preserve the leader's intent on a terminal fence. Its own transaction
 	// must still be fenced when the new binding is published.
 	if rejected && !moerr.IsFencedTxnLockRejected(err) {
-		if txn.rejectRemoteAttempt(l) || reboundLocally {
+		if txn.rejectRemoteAttempt(l) || ownerChanged {
 			// A concurrent publisher already refreshed the route.
 			if err == nil {
 				releaseResponse(resp)
 			}
-			if err == nil || reboundLocally {
+			if err == nil || ownerChanged {
 				err = ErrLockTableBindChanged
 			}
 			cb(pb.Result{}, err)

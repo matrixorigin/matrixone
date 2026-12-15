@@ -7680,8 +7680,8 @@ func TestColdBindFenceRetirementIsGenerationScoped(t *testing.T) {
 	})
 }
 
-func TestLocalRebindWhileRemoteReplyPending(t *testing.T) {
-	runLockServiceTests(t, []string{"owner", "peer"}, func(_ *lockTableAllocator, services []*service) {
+func TestOwnerChangeWhileRemoteReplyPending(t *testing.T) {
+	runLockServiceTests(t, []string{"owner", "peer", "successor"}, func(_ *lockTableAllocator, services []*service) {
 		owner, peer := services[0], services[1]
 		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 		defer cancel()
@@ -7716,14 +7716,14 @@ func TestLocalRebindWhileRemoteReplyPending(t *testing.T) {
 						}
 					}
 					next := local.getBind()
-					next.ServiceID = peer.serviceID
+					next.ServiceID = services[2].serviceID
 					next.Version++
 					peer.handleBindChanged(next)
 					return resp, err
 				}}
 				_, err = peer.Lock(ctx, table, rows, id, opts)
 				if outcome == "rejected" {
-					require.ErrorIs(t, err, ErrLockTableReboundLocally)
+					require.ErrorIs(t, err, ErrLockTableOwnerChanged)
 				} else {
 					require.True(t, moerr.IsLockTableBindChangedForFencedTxn(err), err)
 					_, err = peer.Lock(ctx, table, rows, id, opts)
@@ -7757,6 +7757,7 @@ func TestCachedBindAfterOwnerDrain(t *testing.T) {
 				require.Equal(t, owner.serviceID, lock(owner, direct, "create").ServiceID)
 				require.Equal(t, owner.serviceID, lock(peer, direct, "warm").ServiceID)
 				mirror := services[2]
+				require.Equal(t, owner.serviceID, lock(mirror, direct, "warm-third").ServiceID)
 				require.Equal(t, owner.serviceID, lock(owner, forwarded, "create-forward").ServiceID)
 				require.Equal(t, owner.serviceID, lock(peer, forwarded, "warm-coordinator").ServiceID)
 				require.Equal(t, owner.serviceID, lock(mirror, forwarded, "warm-mirror").ServiceID)
@@ -7800,8 +7801,14 @@ func TestCachedBindAfterOwnerDrain(t *testing.T) {
 				}
 				// One attempt still had a sibling in flight. Only the last
 				// rejection can refresh the route and authorize a local retry.
-				require.NotEqual(t, first == ErrLockTableReboundLocally, second == ErrLockTableReboundLocally)
+				require.NotEqual(t, first == ErrLockTableOwnerChanged, second == ErrLockTableOwnerChanged)
 				require.Equal(t, peer.serviceID, lock(peer, direct, string(id)).ServiceID)
+				// The third CN still has the original binding. Its replacement
+				// is remote, but the rejection is just as definitive.
+				thirdID := []byte("third-after-drain")
+				_, err := mirror.Lock(ctx, direct, [][]byte{{1}}, thirdID, opts)
+				require.ErrorIs(t, err, ErrLockTableOwnerChanged)
+				require.Equal(t, peer.serviceID, lock(mirror, direct, string(thirdID)).ServiceID)
 				// The owner explicitly rejected the direct attempt. Now remove its
 				// address so the coordinator cannot enqueue the forwarded lock.
 				peer.remote.client.(*client).cluster.RemoveCN("s1")
@@ -8048,7 +8055,7 @@ func testSharedProxyAfterDrain(t *testing.T, firstID, secondID []byte, fenceLead
 			err := r.err
 			require.True(t, moerr.IsMoErrCode(err, moerr.ErrLockTableBindChanged), err)
 			if !fenceLeader {
-				require.ErrorIs(t, err, ErrLockTableReboundLocally)
+				require.ErrorIs(t, err, ErrLockTableOwnerChanged)
 			}
 			require.Equal(t, fenceLeader && r.id == leaderID, moerr.IsLockTableBindChangedForFencedTxn(err), "%v", err)
 		}
