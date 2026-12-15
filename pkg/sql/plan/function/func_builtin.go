@@ -839,8 +839,7 @@ func builtInInternalCharacterSet(parameters []*vector.Vector, result vector.Func
 				}
 				continue
 			}
-			if typ.Oid == types.T_varchar || typ.Oid == types.T_char ||
-				typ.Oid == types.T_blob || typ.Oid == types.T_text || typ.Oid == types.T_datalink {
+			if typ.Oid == types.T_varchar || typ.Oid == types.T_char || typ.Oid == types.T_text {
 				if err := rs.Append(int64(typ.Scale), false); err != nil {
 					return err
 				}

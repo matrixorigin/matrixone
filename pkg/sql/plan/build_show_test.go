@@ -15,10 +15,10 @@
 package plan
 
 import (
-	"context"
 	"testing"
 
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
+	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -357,6 +357,25 @@ func TestShowColumnsUsesTemporaryPhysicalName(t *testing.T) {
 	}
 }
 
+func TestShowTemporaryColumnsFloatingPointTypes(t *testing.T) {
+	mock := NewMockOptimizer(false)
+	addMockShowTable(t, mock, "temp_float", "__mo_tmp_physical_temp_float", true, "")
+	table := mock.ctxt.tables["temp_float"]
+	table.Cols = append(table.Cols,
+		&ColDef{Name: "d", Typ: plan.Type{Id: int32(types.T_float64), Scale: -1}},
+		&ColDef{Name: "f", Typ: plan.Type{Id: int32(types.T_float32), Width: 16, Scale: -1}},
+		&ColDef{Name: "scaled", Typ: plan.Type{Id: int32(types.T_float64), Width: 8, Scale: 2}},
+	)
+	temporary, err := runOneStmt(mock, t, "desc temp_float")
+	require.NoError(t, err)
+	permanent, err := runOneStmt(mock, t, "desc nation")
+	require.NoError(t, err)
+	for _, typeName := range []string{"double", "float", "double(8,2)"} {
+		require.True(t, queryContainsStringLiteral(temporary.GetQuery(), typeName))
+		require.False(t, queryContainsStringLiteral(permanent.GetQuery(), typeName))
+	}
+}
+
 func TestCoverage_buildShowTableStatus(t *testing.T) {
 	mock := NewMockOptimizer(false)
 
@@ -688,7 +707,41 @@ func TestShowColumnsDeclaredCollation(t *testing.T) {
 		{"CREATE TABLE t (c VARCHAR(8)) COLLATE utf8mb4_bin", "utf8mb4_bin"},
 		{"CREATE TABLE t (c VARCHAR(8)) COLLATE utf8mb4_general_ci", "utf8mb4_general_ci"},
 		{"CREATE TABLE t (c VARCHAR(8)) COLLATE utf8_general_ci", "utf8mb4_general_ci"},
+		{"CREATE TABLE t (c TEXT) COLLATE utf8mb4_unicode_ci", "utf8mb4_unicode_ci"},
+		{"CREATE TABLE t (c TEXT) COLLATE utf8mb4_0900_ai_ci", "utf8mb4_0900_ai_ci"},
 	} {
-		require.Equal(t, tc.want, showColumnsDefaultCollation(context.Background(), tc.createSQL), tc.createSQL)
+		require.Contains(t, showColumnCollationSQL(t.Context(), &TableDef{Createsql: tc.createSQL}), "when 0 then "+sqlquote.String(tc.want), tc.createSQL)
+	}
+	legacy := showColumnCollationSQL(t.Context(), &TableDef{
+		Createsql: "CREATE TABLE t (c VARCHAR(10) COLLATE utf8mb4_unicode_ci, b BLOB) COLLATE utf8mb4_bin",
+	})
+	require.Contains(t, legacy, "when 0 then case col.attname when 'c' then 'utf8mb4_unicode_ci' else 'utf8mb4_bin' end")
+	require.Contains(t, legacy, "mo_show_visible_bin(col.atttyp, 2) = 'BIGINT UNSIGNED' and length(col.attr_enum) > 0")
+	require.Contains(t, legacy, "then 'utf8mb4_bin' else null end end")
+	copied := showColumnCollationSQL(t.Context(), &TableDef{
+		Createsql:              "CREATE TABLE copied LIKE source",
+		EnumUnsupportedDefault: &plan.EnumUnsupportedDefault{Collation: "utf8mb4_unicode_ci"},
+	})
+	require.Contains(t, copied, "when 0 then 'utf8mb4_unicode_ci'")
+
+}
+
+func TestStrToDateRuntimeFormatType(t *testing.T) {
+	mock := NewMockOptimizer(false)
+	for _, tc := range []struct {
+		sql   string
+		typ   types.T
+		scale int32
+	}{
+		{"select str_to_date(n_name, n_comment) from nation", types.T_datetime, 6},
+		{"select str_to_date(n_name, '%Y-%m-%d') from nation", types.T_date, 0},
+	} {
+		logicPlan, err := runOneStmt(mock, t, tc.sql)
+		require.NoError(t, err)
+		query := logicPlan.GetQuery()
+		project := query.Nodes[query.Steps[len(query.Steps)-1]].ProjectList
+		require.Len(t, project, 1)
+		require.Equal(t, int32(tc.typ), project[0].Typ.Id)
+		require.Equal(t, tc.scale, project[0].Typ.Scale)
 	}
 }

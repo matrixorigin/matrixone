@@ -46,5 +46,19 @@ SELECT raw, STR_TO_DATE(raw,'%Y %j') AS parsed FROM inputs ORDER BY raw;
 null  ¦  null  𝄀
 2024 060  ¦  2024-02-29  𝄀
 2024 abc  ¦  null
+SELECT STR_TO_DATE('2024-02-20 060', '%Y-%m-%d %j') AS fresh_ordinal;
+➤ fresh_ordinal[91,64,0]  𝄀
+2024-02-29
+SELECT STR_TO_DATE('200442', '%X%V') AS incomplete_week_date;
+➤ incomplete_week_date[91,64,0]  𝄀
+null
+CREATE TABLE runtime_formats(s VARCHAR(32), fmt VARCHAR(32));
+INSERT INTO runtime_formats VALUES
+('2024-02-29 13:14:15', '%Y-%m-%d %H:%i:%s'),
+('2024-02-29 13:14:15.123456', '%Y-%m-%d %H:%i:%s.%f');
+SELECT STR_TO_DATE(s, fmt) AS parsed FROM runtime_formats ORDER BY s;
+➤ parsed[93,64,0]  𝄀
+2024-02-29 13:14:15  𝄀
+2024-02-29 13:14:15.123456000
 DROP DATABASE issue_29331_str_to_date;
 SET sql_mode=DEFAULT;

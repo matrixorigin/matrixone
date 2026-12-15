@@ -170,7 +170,7 @@ func TestPreparedJsonDepthOverMySQLProtocol(t *testing.T) {
 			{"blob-reuse", []byte(`[]`), byte(defines.MYSQL_TYPE_BLOB), true, 0, false, "Invalid data type for JSON data"},
 			{"null-with-cached-blob", nil, byte(defines.MYSQL_TYPE_BLOB), true, 0, true, ""},
 			{"blob-after-null", []byte(`{}`), byte(defines.MYSQL_TYPE_BLOB), true, 0, false, "Invalid data type for JSON data"},
-			{"malformed-text", `not-json`, byte(defines.MYSQL_TYPE_STRING), false, 0, false, "invalid JSON document"},
+			{"malformed-text", `not-json`, byte(defines.MYSQL_TYPE_STRING), false, 0, false, "Invalid JSON text in argument 1 to function json_depth"},
 			{"text-recovery", `{"a":{"b":[1]}}`, byte(defines.MYSQL_TYPE_STRING), true, 4, false, ""},
 		}
 		for _, tc := range cases {
@@ -192,6 +192,10 @@ func TestPreparedJsonDepthOverMySQLProtocol(t *testing.T) {
 					var mysqlErr *mysql.MySQLError
 					require.ErrorAs(t, err, &mysqlErr)
 					require.Contains(t, mysqlErr.Message, tc.errorText)
+					if tc.name == "malformed-text" {
+						require.EqualValues(t, 3141, mysqlErr.Number)
+						require.Equal(t, "22032", string(mysqlErr.SQLState[:]))
+					}
 					return
 				}
 				require.NoError(t, err)

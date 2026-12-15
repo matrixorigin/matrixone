@@ -67,5 +67,61 @@ show columns from v1 like 'e%';
 Field    Type    Null    Key    Default    Extra    Comment
 empno    INT UNSIGNED(32)    NO        null        
 ename    VARCHAR(15)    YES        null        
+CREATE TABLE collations (
+b1 TINYBLOB, b2 BLOB, b3 MEDIUMBLOB, b4 LONGBLOB,
+fixed_bytes BINARY(4), bytes VARBINARY(8), i INT, d DOUBLE,
+day_col DATE, dt DATETIME, doc JSON,
+explicit_unicode VARCHAR(10) COLLATE utf8mb4_unicode_ci,
+explicit_general ENUM('a','b') COLLATE utf8mb4_general_ci,
+explicit_set SET('a','b') COLLATE utf8mb4_bin,
+explicit_0900 CHAR(4) COLLATE utf8mb4_0900_ai_ci,
+t1 TINYTEXT, t2 TEXT, t3 MEDIUMTEXT, t4 LONGTEXT
+) COLLATE utf8mb4_bin;
+SHOW FULL COLUMNS FROM collations;
+Field    Type    Collation    Null    Key    Default    Extra    Privileges    Comment
+b1    BLOB(0)    null    YES        null        select,insert,update,references
+b2    BLOB(0)    null    YES        null        select,insert,update,references
+b3    BLOB(0)    null    YES        null        select,insert,update,references
+b4    BLOB(0)    null    YES        null        select,insert,update,references
+fixed_bytes    BINARY(4)    null    YES        null        select,insert,update,references
+bytes    VARBINARY(8)    null    YES        null        select,insert,update,references
+i    INT(32)    null    YES        null        select,insert,update,references
+d    DOUBLE(0)    null    YES        null        select,insert,update,references
+day_col    DATE(0)    null    YES        null        select,insert,update,references
+dt    DATETIME(0)    null    YES        null        select,insert,update,references
+doc    JSON(0)    null    YES        null        select,insert,update,references
+explicit_unicode    VARCHAR(10)    utf8mb4_unicode_ci    YES        null        select,insert,update,references
+explicit_general    ENUM('a','b')    utf8mb4_general_ci    YES        null        select,insert,update,references
+explicit_set    SET('a','b')    utf8mb4_bin    YES        null        select,insert,update,references
+explicit_0900    CHAR(4)    utf8mb4_0900_ai_ci    YES        null        select,insert,update,references
+t1    TEXT(0)    utf8mb4_bin    YES        null        select,insert,update,references
+t2    TEXT(0)    utf8mb4_bin    YES        null        select,insert,update,references
+t3    TEXT(0)    utf8mb4_bin    YES        null        select,insert,update,references
+t4    TEXT(0)    utf8mb4_bin    YES        null        select,insert,update,references
+CREATE TABLE inherited_collation (v VARCHAR(10), t TEXT) COLLATE utf8mb4_unicode_ci;
+SHOW FULL COLUMNS FROM inherited_collation;
+Field    Type    Collation    Null    Key    Default    Extra    Privileges    Comment
+v    VARCHAR(10)    utf8mb4_unicode_ci    YES        null        select,insert,update,references
+t    TEXT(0)    utf8mb4_unicode_ci    YES        null        select,insert,update,references
+ALTER TABLE inherited_collation ADD COLUMN a VARCHAR(10) COLLATE utf8mb4_general_ci;
+SHOW FULL COLUMNS FROM inherited_collation;
+Field    Type    Collation    Null    Key    Default    Extra    Privileges    Comment
+v    VARCHAR(10)    utf8mb4_unicode_ci    YES        null        select,insert,update,references
+t    TEXT(0)    utf8mb4_unicode_ci    YES        null        select,insert,update,references
+a    VARCHAR(10)    utf8mb4_general_ci    YES        null        select,insert,update,references
+CREATE TABLE copied_collation LIKE inherited_collation;
+SHOW FULL COLUMNS FROM copied_collation;
+Field    Type    Collation    Null    Key    Default    Extra    Privileges    Comment
+v    VARCHAR(10)    utf8mb4_unicode_ci    YES        null        select,insert,update,references
+t    TEXT(0)    utf8mb4_unicode_ci    YES        null        select,insert,update,references
+a    VARCHAR(10)    utf8mb4_general_ci    YES        null        select,insert,update,references
+CREATE TEMPORARY TABLE temp_floats (d DOUBLE, f FLOAT, p FLOAT(16), s DOUBLE(8,2));
+DESC temp_floats;
+Field    Type    Null    Key    Default    Extra    Comment
+d    double    YES        null
+f    float    YES        null
+p    float    YES        null
+s    double(8,2)    YES        null
+DROP TEMPORARY TABLE temp_floats;
 DROP TABLE emp;
 DROP database db9;

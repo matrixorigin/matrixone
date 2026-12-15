@@ -666,23 +666,30 @@ func buildShowColumns(stmt *tree.ShowColumns, ctx CompilerContext) (*Plan, error
 	}
 
 	ddlType := plan.DataDefinition_SHOW_COLUMNS
-	// Selectors 1 and 2 represent explicit utf8mb4_bin on text and ENUM,
-	// respectively. Selector 0 is the legacy text collation on 4.2-dev.
 	var showColumnsCollation string
 	if stmt.Full {
-		showColumnsCollation = "case internal_column_character_set(col.atttyp) " +
-			"when 0 then " + sqlquote.String(showColumnsDefaultCollation(ctx.GetContext(), tableDef.Createsql)) +
-			" when 1 then 'utf8mb4_bin' when 2 then 'utf8mb4_bin' " +
-			"when 3 then 'utf8mb4_general_ci' else null end"
+		showColumnsCollation = showColumnCollationSQL(ctx.GetContext(), tableDef)
 	}
 
 	columnType := "mo_show_visible_bin(col.atttyp, 3)"
 	if tableDef.IsTemporary {
 		// Temporary column metadata uses MySQL type names. ENUM labels are
 		// formatted by the separate branch.
+		var floatTypes strings.Builder
+		for _, col := range tableDef.Cols {
+			if col.Hidden || !types.T(col.Typ.Id).IsFloat() {
+				continue
+			}
+			rendered, err := FormatColType(col.Typ)
+			if err != nil {
+				return nil, err
+			}
+			fmt.Fprintf(&floatTypes, " when col.attname = %s then %s",
+				sqlquote.String(col.GetOriginCaseName()), sqlquote.String(strings.ToLower(rendered)))
+		}
 		const baseType = "lower(mo_show_visible_bin(col.atttyp, 2))"
 		fullType := "lower(" + columnType + ")"
-		columnType = "case when " + baseType +
+		columnType = "case" + floatTypes.String() + " when " + baseType +
 			" in ('tinyint','smallint','mediumint','int','bigint'," +
 			"'tinyint unsigned','smallint unsigned','mediumint unsigned','int unsigned','bigint unsigned'," +
 			"'blob','text','date') then " + baseType +
@@ -725,31 +732,61 @@ func buildShowColumns(stmt *tree.ShowColumns, ctx CompilerContext) (*Plan, error
 	return returnByRewriteSQL(ctx, sql, ddlType)
 }
 
-// SHOW reads the table-level declaration from the stored CREATE statement.
-// On this release line, legacy text columns have selector 0 even when the
-// CREATE TABLE statement specified a collation for the table as a whole.
-func showColumnsDefaultCollation(ctx context.Context, createSQL string) string {
-	const legacy = "utf8_bin"
-	if !strings.Contains(strings.ToLower(createSQL), "collate") {
-		return legacy
+// SHOW uses the column's catalog selector first. For older text columns that
+// have no selector, the original CREATE may retain an explicit declaration.
+func showColumnCollationSQL(ctx context.Context, table *TableDef) string {
+	defaultName := "utf8_bin"
+	var declarations strings.Builder
+	createSQL := strings.ToLower(table.Createsql)
+	if strings.Contains(createSQL, "collate") || strings.Contains(createSQL, "like") {
+		stmt, err := parsers.ParseOne(ctx, dialect.MYSQL, table.Createsql, 1)
+		if err == nil {
+			defer stmt.Free()
+			if create, ok := stmt.(*tree.CreateTable); ok {
+				name := enumCreateTableDefault(create.Options).collation
+				if create.IsAsLike {
+					// LIKE copies the source table default in catalog metadata.
+					if fallback := table.EnumUnsupportedDefault; fallback != nil {
+						name = fallback.Collation
+					} else {
+						name = types.EnumCollationName(table.DefaultCharset)
+					}
+				}
+				if name != "" {
+					defaultName = strings.ToLower(name)
+					if defaultName == "utf8_general_ci" {
+						defaultName = "utf8mb4_general_ci"
+					}
+				}
+				for _, def := range create.Defs {
+					col, ok := def.(*tree.ColumnTableDef)
+					if !ok {
+						continue
+					}
+					for _, attr := range col.Attributes {
+						if collate, ok := attr.(*tree.AttributeCollate); ok {
+							fmt.Fprintf(&declarations, " when %s then %s",
+								sqlquote.String(col.Name.ColNameOrigin()), sqlquote.String(strings.ToLower(collate.Collate)))
+						}
+					}
+				}
+			}
+		}
 	}
-	stmt, err := parsers.ParseOne(ctx, dialect.MYSQL, createSQL, 1)
-	if err != nil {
-		return legacy
+	fallback := sqlquote.String(defaultName)
+	unmarkedText := fallback
+	if declarations.Len() != 0 {
+		unmarkedText = "case col.attname" + declarations.String() + " else " + fallback + " end"
 	}
-	defer stmt.Free()
-	create, ok := stmt.(*tree.CreateTable)
-	if !ok {
-		return legacy
-	}
-	switch strings.ToLower(enumCreateTableDefault(create.Options).collation) {
-	case "utf8mb4_bin":
-		return "utf8mb4_bin"
-	case "utf8_general_ci", "utf8mb4_general_ci":
-		return "utf8mb4_general_ci"
-	default:
-		return legacy
-	}
+	// Released ENUM and SET columns may have no collation selector.
+	// SET uses BIGINT UNSIGNED with a domain. Geometry also uses attr_enum.
+	return "case internal_column_character_set(col.atttyp) when 0 then " + unmarkedText +
+		" when 1 then 'utf8mb4_bin' when 2 then 'utf8mb4_bin'" +
+		" when 3 then 'utf8mb4_general_ci' when 5 then 'utf8mb4_unicode_ci'" +
+		" when 6 then 'utf8mb4_0900_ai_ci'" +
+		" else case when mo_show_visible_bin(col.atttyp, 2) = 'ENUM' or " +
+		"(mo_show_visible_bin(col.atttyp, 2) = 'BIGINT UNSIGNED' and length(col.attr_enum) > 0)" +
+		" then " + fallback + " else null end end"
 }
 
 func buildShowTableStatus(stmt *tree.ShowTableStatus, ctx CompilerContext) (*Plan, error) {

@@ -164,7 +164,7 @@ var dateFormatParserTable = map[string]dateFormatParser{
 	"%H": hour24Numeric,         // Hour (00..23)
 	"%I": hour12Numeric,         // Hour (01..12)
 	"%i": minutesNumeric,        // Minutes, numeric (00..59)
-	"%j": dayOfYearNumeric,      // Day of year (001..366)
+	"%j": legacyOrdinal,         // Day of year (001..366)
 	"%k": hour24Numeric,         // Hour (0..23)
 	"%l": hour12Numeric,         // Hour (1..12)
 	"%M": fullNameMonth,         // Month name (January..December)
@@ -181,17 +181,18 @@ var dateFormatParserTable = map[string]dateFormatParser{
 	"%y": yearNumericTwoDigits,  // Year, numeric (two digits)
 }
 
-var strToDateWeekParsers = map[string]dateFormatParser{
+var strToDateCalendarParsers = map[string]dateFormatParser{
+	"%j": dayOfYearNumeric,
 	"%a": abbreviatedWeekday,
 	"%D": dayOfMonthWithSuffix,
-	"%U": parseWeek(0),
-	"%u": parseWeek(1),
-	"%V": parseWeek(2),
-	"%v": parseWeek(3),
+	"%U": parseCalendar(0),
+	"%u": parseCalendar(1),
+	"%V": parseCalendar(2),
+	"%v": parseCalendar(3),
 	"%W": fullWeekday,
 	"%w": numericWeekday,
-	"%X": parseWeekYear(2),
-	"%x": parseWeekYear(3),
+	"%X": parseCalendarYear(2),
+	"%x": parseCalendarYear(3),
 }
 
 var weekdayNames = [...]string{"Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"}
@@ -210,7 +211,7 @@ func dayOfMonthWithSuffix(t *GeneralTime, input string, ctx map[string]int) (str
 	return "", true
 }
 
-func parseWeek(mode int) dateFormatParser {
+func parseCalendar(mode int) dateFormatParser {
 	return func(_ *GeneralTime, input string, ctx map[string]int) (string, bool) {
 		week, n := parsePositiveDateDigits(input, 2)
 		if n == 0 || week > 53 || (mode >= 2 && week == 0) {
@@ -222,7 +223,7 @@ func parseWeek(mode int) dateFormatParser {
 	}
 }
 
-func parseWeekYear(mode int) dateFormatParser {
+func parseCalendarYear(mode int) dateFormatParser {
 	return func(_ *GeneralTime, input string, ctx map[string]int) (string, bool) {
 		year, n := parsePositiveDateDigits(input, 4)
 		if n == 0 {
@@ -235,14 +236,14 @@ func parseWeekYear(mode int) dateFormatParser {
 }
 
 func abbreviatedWeekday(_ *GeneralTime, input string, ctx map[string]int) (string, bool) {
-	return parseWeekdayName(input, ctx, true)
+	return parseCalendardayName(input, ctx, true)
 }
 
 func fullWeekday(_ *GeneralTime, input string, ctx map[string]int) (string, bool) {
-	return parseWeekdayName(input, ctx, false)
+	return parseCalendardayName(input, ctx, false)
 }
 
-func parseWeekdayName(input string, ctx map[string]int, abbreviated bool) (string, bool) {
+func parseCalendardayName(input string, ctx map[string]int, abbreviated bool) (string, bool) {
 	n := 0
 	// MySQL's check_word classifies input bytes with its Latin1 charset.
 	// A UTF-8 leading byte may therefore extend the word and make it invalid.
@@ -297,14 +298,14 @@ func numericWeekday(_ *GeneralTime, input string, ctx map[string]int) (string, b
 	return input[n:], true
 }
 
-func matchDateWithToken(t *GeneralTime, date string, token string, ctx map[string]int, parseWeek bool) (remain string, succ bool) {
-	if parse, ok := dateFormatParserTable[token]; ok {
-		return parse(t, date, ctx)
-	}
-	if parseWeek {
-		if parse, ok := strToDateWeekParsers[token]; ok {
+func matchDateWithToken(t *GeneralTime, date string, token string, ctx map[string]int, parseCalendar bool) (remain string, succ bool) {
+	if parseCalendar {
+		if parse, ok := strToDateCalendarParsers[token]; ok {
 			return parse(t, date, ctx)
 		}
+	}
+	if parse, ok := dateFormatParserTable[token]; ok {
+		return parse(t, date, ctx)
 	}
 
 	if strings.HasPrefix(date, token) {
@@ -597,6 +598,15 @@ func adjustYear(y int) int {
 		y = 1900 + y
 	}
 	return y
+}
+
+// Released plans consumed the ordinal without applying it to the date.
+func legacyOrdinal(_ *GeneralTime, input string, _ map[string]int) (string, bool) {
+	value, width := parseNDigits(input, 3)
+	if width == 0 || value == 0 {
+		return input, false
+	}
+	return input[width:], true
 }
 
 // Day of year (001..366)

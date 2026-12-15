@@ -44,8 +44,8 @@ func ExtractToDateReturnType(format string) (tp types.T, fsp int) {
 
 // The third STR_TO_DATE argument is an internal return-type marker, not a
 // SQL argument. Released plans stored a typed NULL there. A newly bound plan
-// uses a typed zero to opt into weekday/week parsing without changing either
-// the persisted overload identity or the legacy interpretation of NULLs.
+// uses a typed zero to opt into ordinal and week parsing while retaining the
+// persisted overload identity.
 func makeStrToDateResultMarker(t types.T, scale int32) *Expr {
 	marker := makePlan2DateConstNullExpr(t)
 	marker.Typ.Scale = scale

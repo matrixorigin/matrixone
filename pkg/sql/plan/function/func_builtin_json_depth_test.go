@@ -19,6 +19,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/bytejson"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -239,7 +240,12 @@ func TestJsonDepthLimitAndErrorRecovery(t *testing.T) {
 		return JsonDepth([]*vector.Vector{input}, result, proc, 1, nil)
 	}
 	require.NoError(t, run(`{"a":[1]}`))
-	require.Error(t, run(`not-json`))
+	for _, malformed := range []string{`not-json`, `{"a":`, `{} []`, ""} {
+		var invalid *moerr.Error
+		require.ErrorAs(t, run(malformed), &invalid, malformed)
+		require.EqualValues(t, 3141, invalid.MySQLCode())
+		require.Equal(t, "22032", invalid.SqlState())
+	}
 	require.NoError(t, run(`{"a": {"b": 1}}`))
 	value, isNull := vector.GenerateFunctionFixedTypeParameter[int64](result.GetResultVector()).GetValue(0)
 	require.False(t, isNull)

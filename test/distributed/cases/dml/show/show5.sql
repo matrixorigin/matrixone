@@ -26,5 +26,26 @@ show columns from v1;
 show full columns from v1;
 show columns from v1 like 'e%';
 
+CREATE TABLE collations (
+  b1 TINYBLOB, b2 BLOB, b3 MEDIUMBLOB, b4 LONGBLOB,
+  fixed_bytes BINARY(4), bytes VARBINARY(8), i INT, d DOUBLE,
+  day_col DATE, dt DATETIME, doc JSON,
+  explicit_unicode VARCHAR(10) COLLATE utf8mb4_unicode_ci,
+  explicit_general ENUM('a','b') COLLATE utf8mb4_general_ci,
+  explicit_set SET('a','b') COLLATE utf8mb4_bin,
+  explicit_0900 CHAR(4) COLLATE utf8mb4_0900_ai_ci,
+  t1 TINYTEXT, t2 TEXT, t3 MEDIUMTEXT, t4 LONGTEXT
+) COLLATE utf8mb4_bin;
+SHOW FULL COLUMNS FROM collations;
+CREATE TABLE inherited_collation (v VARCHAR(10), t TEXT) COLLATE utf8mb4_unicode_ci;
+SHOW FULL COLUMNS FROM inherited_collation;
+ALTER TABLE inherited_collation ADD COLUMN a VARCHAR(10) COLLATE utf8mb4_general_ci;
+SHOW FULL COLUMNS FROM inherited_collation;
+CREATE TABLE copied_collation LIKE inherited_collation;
+SHOW FULL COLUMNS FROM copied_collation;
+CREATE TEMPORARY TABLE temp_floats (d DOUBLE, f FLOAT, p FLOAT(16), s DOUBLE(8,2));
+DESC temp_floats;
+DROP TEMPORARY TABLE temp_floats;
+
 DROP TABLE emp;
 DROP database db9;

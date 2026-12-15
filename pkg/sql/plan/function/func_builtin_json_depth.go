@@ -129,10 +129,14 @@ func JsonDepth(
 			return 0, err
 		}
 		if err != nil {
-			if bytejson.IsJSONDocumentDepthError(err) {
+			if ivecs[0].GetType().Oid == types.T_json || bytejson.IsJSONDocumentDepthError(err) {
 				return 0, err
 			}
-			return 0, moerr.NewInvalidArgNoCtx("json_depth", "invalid JSON document")
+			ctx := context.Background()
+			if proc != nil && proc.Ctx != nil {
+				ctx = proc.Ctx
+			}
+			return 0, moerr.NewInvalidJSONTextInParam(ctx, 1, "json_depth")
 		}
 		valueDepth, err := document.DepthWithCheck(checkCancelled)
 		if err != nil {

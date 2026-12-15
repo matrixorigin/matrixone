@@ -44,7 +44,7 @@ func builtInStrToDate(parameters []*vector.Vector, result vector.FunctionResultW
 	rs := vector.MustFunctionResult[types.Date](result)
 
 	time := NewGeneralTime()
-	parseWeek := !parameters[2].IsConstNull()
+	parseCalendar := !parameters[2].IsConstNull()
 	for i := uint64(0); i < uint64(length); i++ {
 		v1, null1 := p1.GetStrValue(i)
 		v2, null2 := p2.GetStrValue(i)
@@ -55,7 +55,7 @@ func builtInStrToDate(parameters []*vector.Vector, result vector.FunctionResultW
 		} else {
 			time.ResetTime()
 
-			success := coreStrToDateWithCalendar(proc.Ctx, time, functionUtil.QuickBytesToStr(v1), functionUtil.QuickBytesToStr(v2), parseWeek)
+			success := coreStrToDateWithCalendar(proc.Ctx, time, functionUtil.QuickBytesToStr(v1), functionUtil.QuickBytesToStr(v2), parseCalendar)
 			if success {
 				if types.ValidDate(int32(time.year), time.month, time.day) {
 					value := types.DateFromCalendar(int32(time.year), time.month, time.day)
@@ -81,7 +81,7 @@ func builtInStrToDatetime(parameters []*vector.Vector, result vector.FunctionRes
 	rs := vector.MustFunctionResult[types.Datetime](result)
 
 	time := NewGeneralTime()
-	parseWeek := !parameters[2].IsConstNull()
+	parseCalendar := !parameters[2].IsConstNull()
 	for i := uint64(0); i < uint64(length); i++ {
 		v1, null1 := p1.GetStrValue(i)
 		v2, null2 := p2.GetStrValue(i)
@@ -92,7 +92,7 @@ func builtInStrToDatetime(parameters []*vector.Vector, result vector.FunctionRes
 		} else {
 			time.ResetTime()
 
-			success := coreStrToDateWithCalendar(proc.Ctx, time, functionUtil.QuickBytesToStr(v1), functionUtil.QuickBytesToStr(v2), parseWeek)
+			success := coreStrToDateWithCalendar(proc.Ctx, time, functionUtil.QuickBytesToStr(v1), functionUtil.QuickBytesToStr(v2), parseCalendar)
 			if success {
 				if types.ValidDatetime(int32(time.year), time.month, time.day) && types.ValidTimeInDay(time.hour, time.minute, time.second) {
 					value := types.DatetimeFromClock(int32(time.year), time.month, time.day, time.hour, time.minute, time.second, time.microsecond)
@@ -118,7 +118,7 @@ func builtInStrToTime(parameters []*vector.Vector, result vector.FunctionResultW
 	rs := vector.MustFunctionResult[types.Time](result)
 
 	time := NewGeneralTime()
-	parseWeek := !parameters[2].IsConstNull()
+	parseCalendar := !parameters[2].IsConstNull()
 	for i := uint64(0); i < uint64(length); i++ {
 		v1, null1 := p1.GetStrValue(i)
 		v2, null2 := p2.GetStrValue(i)
@@ -129,7 +129,7 @@ func builtInStrToTime(parameters []*vector.Vector, result vector.FunctionResultW
 		} else {
 			time.ResetTime()
 
-			success := coreStrToDateWithCalendar(proc.Ctx, time, functionUtil.QuickBytesToStr(v1), functionUtil.QuickBytesToStr(v2), parseWeek)
+			success := coreStrToDateWithCalendar(proc.Ctx, time, functionUtil.QuickBytesToStr(v1), functionUtil.QuickBytesToStr(v2), parseCalendar)
 			if success {
 				if types.ValidTime(uint64(time.hour), uint64(time.minute), uint64(time.second)) {
 					value := types.TimeFromClock(false, uint64(time.hour), time.minute, time.second, time.microsecond)
@@ -152,21 +152,21 @@ func coreStrToDate(cctx context.Context, t *GeneralTime, date, format string) bo
 	return coreStrToDateWithCalendar(cctx, t, date, format, false)
 }
 
-func coreStrToDateWithCalendar(cctx context.Context, t *GeneralTime, date string, format string, parseWeek bool) bool {
+func coreStrToDateWithCalendar(cctx context.Context, t *GeneralTime, date string, format string, parseCalendar bool) bool {
 	ctx := make(map[string]int)
-	success := strToDate2(cctx, t, date, format, ctx, parseWeek)
+	success := strToDate2(cctx, t, date, format, ctx, parseCalendar)
 	if !success {
 		return false
 	}
 	if err := checkMysqlTime(cctx, t, ctx); err != nil {
 		return false
 	}
-	return resolveStrToDateOrdinal(t, ctx["%j"]) && (!parseWeek || resolveStrToDateWeek(t, ctx))
+	return !parseCalendar || (resolveStrToDateOrdinal(t, ctx["%j"]) && resolveStrToDateWeek(t, ctx))
 }
 
 // strToDate converts date string according to format,
 // the value will be stored in argument ctx. the second return value is true when success
-func strToDate2(cctx context.Context, t *GeneralTime, date string, format string, ctx map[string]int, parseWeek bool) (success bool) {
+func strToDate2(cctx context.Context, t *GeneralTime, date string, format string, ctx map[string]int, parseCalendar bool) (success bool) {
 	date = trimWhiteSpace(date)
 	format = trimWhiteSpace(format)
 
@@ -185,18 +185,18 @@ func strToDate2(cctx context.Context, t *GeneralTime, date string, format string
 	}
 
 	if len(date) == 0 {
-		if token != "%j" {
+		if !parseCalendar || token != "%j" {
 			ctx[token] = 0
 		}
 		return true
 	}
 
-	dateRemain, succ := matchDateWithToken(t, date, token, ctx, parseWeek)
+	dateRemain, succ := matchDateWithToken(t, date, token, ctx, parseCalendar)
 	if !succ {
 		return false
 	}
 
-	return strToDate2(cctx, t, dateRemain, formatRemain, ctx, parseWeek)
+	return strToDate2(cctx, t, dateRemain, formatRemain, ctx, parseCalendar)
 }
 
 // resolveStrToDateOrdinal applies %j after the year and any directly parsed

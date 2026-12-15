@@ -816,23 +816,26 @@ func TestExplicitUTF8MB4ColumnType(t *testing.T) {
 	charset := &tree.AttributeCharset{Charset: "UTF8MB4"}
 	binaryCollation := &tree.AttributeCollate{Collate: "utf8mb4_bin"}
 	for _, tc := range []struct {
-		name     string
-		oid      types.T
-		attrs    []tree.ColumnAttribute
-		accepted bool
-		marked   bool
+		name          string
+		oid           types.T
+		attrs         []tree.ColumnAttribute
+		accepted      bool
+		nameInCatalog string
 	}{
 		{name: "implicit", oid: types.T_text, accepted: true},
-		{name: "explicit text", oid: types.T_text, attrs: []tree.ColumnAttribute{charset, binaryCollation}, accepted: true, marked: true},
-		{name: "charset only", oid: types.T_varchar, attrs: []tree.ColumnAttribute{charset}, accepted: true, marked: true},
-		{name: "unsupported collation", oid: types.T_char, attrs: []tree.ColumnAttribute{charset, &tree.AttributeCollate{Collate: "utf8mb4_general_ci"}}},
+		{name: "explicit text", oid: types.T_text, attrs: []tree.ColumnAttribute{charset, binaryCollation}, accepted: true, nameInCatalog: "utf8mb4_bin"},
+		{name: "charset only", oid: types.T_varchar, attrs: []tree.ColumnAttribute{charset}, accepted: true, nameInCatalog: "utf8mb4_bin"},
+		{name: "general CI", oid: types.T_char, attrs: []tree.ColumnAttribute{charset, &tree.AttributeCollate{Collate: "utf8mb4_general_ci"}}, accepted: true, nameInCatalog: "utf8mb4_general_ci"},
+		{name: "unicode CI", oid: types.T_varchar, attrs: []tree.ColumnAttribute{&tree.AttributeCollate{Collate: "utf8mb4_unicode_ci"}}, accepted: true, nameInCatalog: "utf8mb4_unicode_ci"},
+		{name: "0900 AI CI", oid: types.T_text, attrs: []tree.ColumnAttribute{&tree.AttributeCollate{Collate: "utf8mb4_0900_ai_ci"}}, accepted: true, nameInCatalog: "utf8mb4_0900_ai_ci"},
+		{name: "unsupported collation", oid: types.T_char, attrs: []tree.ColumnAttribute{charset, &tree.AttributeCollate{Collate: "latin1_swedish_ci"}}},
 		{name: "numeric", oid: types.T_int32, attrs: []tree.ColumnAttribute{charset}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			typ := plan.Type{Id: int32(tc.oid)}
 			require.Equal(t, tc.accepted, applyColumnCharset(&typ, tc.attrs))
-			require.Equal(t, tc.marked, hasExplicitUTF8MB4Bin(&typ))
-			if !tc.marked {
+			require.Equal(t, tc.nameInCatalog, types.TextColumnCollationName(tc.oid, typ.Scale))
+			if tc.nameInCatalog == "" {
 				require.Zero(t, typ.Scale)
 			}
 		})

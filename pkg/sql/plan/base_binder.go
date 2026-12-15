@@ -4301,20 +4301,21 @@ func bindFuncExprImplByPlanExpr(ctx context.Context, name string, args []*Expr, 
 			return nil, moerr.NewInvalidArg(ctx, name+" function have invalid input args length", len(args))
 		}
 
-		if args[1].Typ.Id == int32(types.T_varchar) || args[1].Typ.Id == int32(types.T_char) {
-			var tp = types.T_date
-			var fsp int
-			if exprC := args[1].GetLit(); exprC != nil {
-				sval := exprC.Value.(*plan.Literal_Sval)
-				tp, fsp = ExtractToDateReturnType(sval.Sval)
-			}
-			args = append(args, makeStrToDateResultMarker(tp, int32(fsp)))
-
-		} else if args[1].Typ.Id == int32(types.T_any) {
-			args = append(args, makeStrToDateResultMarker(types.T_datetime, 0))
-		} else {
-			return nil, moerr.NewInvalidArg(ctx, name+" function have invalid input args length", len(args))
+		formatType := types.T(args[1].Typ.Id)
+		if !formatType.IsMySQLString() && formatType != types.T_any {
+			return nil, moerr.NewInvalidArg(ctx, name+" format", args[1])
 		}
+
+		// A runtime format can contain both date and time, including %f.
+		tp, fsp := types.T_datetime, MaxFsp
+		if literal := args[1].GetLit(); literal != nil && !literal.Isnull {
+			format, ok := literal.Value.(*plan.Literal_Sval)
+			if !ok {
+				return nil, moerr.NewInvalidArg(ctx, name+" format", args[1])
+			}
+			tp, fsp = ExtractToDateReturnType(format.Sval)
+		}
+		args = append(args, makeStrToDateResultMarker(tp, int32(fsp)))
 	case "unix_timestamp":
 		if len(args) == 1 {
 			if types.T(args[0].Typ.Id).IsMySQLString() {

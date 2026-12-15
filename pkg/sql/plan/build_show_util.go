@@ -1198,8 +1198,8 @@ func ColumnCharsetClause(typ *plan.Type) string {
 			return " CHARACTER SET utf8mb4 COLLATE " + name
 		}
 	}
-	if hasExplicitUTF8MB4Bin(typ) {
-		return " CHARACTER SET utf8mb4 COLLATE utf8mb4_bin"
+	if name := types.TextColumnCollationName(types.T(typ.Id), typ.Scale); name != "" {
+		return " CHARACTER SET utf8mb4 COLLATE " + name
 	}
 	return ""
 }

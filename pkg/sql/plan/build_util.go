@@ -363,31 +363,33 @@ func ColumnStorageScalesEqual(left, right *plan.Type) bool {
 		types.TextStorageScale(types.T(left.Id), left.Scale) == types.TextStorageScale(types.T(right.Id), right.Scale)
 }
 
-func hasExplicitUTF8MB4Bin(typ *plan.Type) bool {
-	return supportsColumnCharset(typ) && typ.Scale == types.UTF8MB4BinColumnScale
-}
-
 func applyColumnCharset(typ *plan.Type, attrs []tree.ColumnAttribute) bool {
-	var explicit bool
+	var charset, collation string
 	for _, attr := range attrs {
 		switch a := attr.(type) {
 		case *tree.AttributeCharset:
-			if !strings.EqualFold(a.Charset, "utf8mb4") {
-				return false
-			}
-			explicit = true
+			charset = strings.ToLower(a.Charset)
 		case *tree.AttributeCollate:
-			if !strings.EqualFold(a.Collate, "utf8mb4_bin") {
-				return false
-			}
-			explicit = true
+			collation = strings.ToLower(a.Collate)
 		}
 	}
-	if explicit {
-		if !supportsColumnCharset(typ) {
-			return false
-		}
+	if charset == "" && collation == "" {
+		return true
+	}
+	if !supportsColumnCharset(typ) || (charset != "" && charset != "utf8mb4") {
+		return false
+	}
+	switch collation {
+	case "", "utf8mb4_bin":
 		typ.Scale = types.UTF8MB4BinColumnScale
+	case "utf8mb4_general_ci":
+		typ.Scale = types.UTF8MB4GeneralCIColumnScale
+	case "utf8mb4_unicode_ci":
+		typ.Scale = types.UTF8MB4UnicodeCIColumnScale
+	case "utf8mb4_0900_ai_ci":
+		typ.Scale = types.UTF8MB40900AICIColumnScale
+	default:
+		return false
 	}
 	return true
 }

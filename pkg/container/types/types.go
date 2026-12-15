@@ -518,13 +518,35 @@ func New(oid T, width, scale int32) Type {
 	return typ
 }
 
-// UTF8MB4BinColumnScale records an explicit utf8mb4_bin declaration.
-const UTF8MB4BinColumnScale = 1
+// Text column collation declarations use Scale as a catalog selector on 4.2.
+// Selector 2 belongs to ENUM in the released COLUMNS view.
+const (
+	UTF8MB4BinColumnScale       = 1
+	UTF8MB4GeneralCIColumnScale = 3
+	UTF8MB4UnicodeCIColumnScale = 5
+	UTF8MB40900AICIColumnScale  = 6
+)
 
-// TextStorageScale omits the charset selector when comparing text storage.
-// Explicit utf8mb4_bin and implicit UTF-8 text share the same representation.
+func TextColumnCollationName(oid T, scale int32) string {
+	if oid != T_char && oid != T_varchar && oid != T_text {
+		return ""
+	}
+	switch scale {
+	case UTF8MB4BinColumnScale:
+		return "utf8mb4_bin"
+	case UTF8MB4GeneralCIColumnScale:
+		return "utf8mb4_general_ci"
+	case UTF8MB4UnicodeCIColumnScale:
+		return "utf8mb4_unicode_ci"
+	case UTF8MB40900AICIColumnScale:
+		return "utf8mb4_0900_ai_ci"
+	}
+	return ""
+}
+
+// TextStorageScale removes declaration selectors when comparing text storage.
 func TextStorageScale(oid T, scale int32) int32 {
-	if scale == UTF8MB4BinColumnScale && (oid == T_char || oid == T_varchar || oid == T_text) {
+	if TextColumnCollationName(oid, scale) != "" {
 		return 0
 	}
 	return scale
