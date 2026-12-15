@@ -700,6 +700,7 @@ func TestQueryPublicationArithmeticCatalogSignatures(t *testing.T) {
 		{"smallu", types.T_uint16, 16, -1}, {"smalls", types.T_int16, 16, -1},
 		{"wideu", types.T_uint64, 64, -1}, {"wides", types.T_int64, 64, -1},
 		{"wideu2", types.T_uint64, 64, -1}, {"wides2", types.T_int64, 64, -1},
+		{"tinyu2", types.T_uint8, 8, -1}, {"smallu2", types.T_uint16, 16, -1},
 	} {
 		def.Cols = append(def.Cols, &ColDef{Name: c.name, Seqnum: uint32(i), Typ: Type{Id: int32(c.oid), Width: c.width, Scale: c.scale}})
 	}
@@ -716,7 +717,6 @@ func TestQueryPublicationArithmeticCatalogSignatures(t *testing.T) {
 		{"(a DIV b) + (b DIV a)", types.T_int64, 9, 0},
 		{"(b DIV a) * (a DIV b)", types.T_int64, 13, 0},
 		{"a % b", types.T_decimal64, 12, 2}, {"b % a", types.T_decimal64, 12, 2},
-		{"u-v", types.T_int64, 64, -1},
 		{"(-wideu)-wideu2", types.T_decimal256, 39, 0},
 		{"tinyu+wideu", types.T_uint64, 64, -1}, {"tinyu*wideu", types.T_uint64, 64, -1},
 		{"tinys+wides", types.T_int64, 64, -1}, {"tinys*wides", types.T_int64, 64, -1},
@@ -724,6 +724,15 @@ func TestQueryPublicationArithmeticCatalogSignatures(t *testing.T) {
 		{"u*2", types.T_uint64, 64, -1}, {"2*u", types.T_uint64, 64, -1},
 		{"u/v", types.T_float64, 0, 0}, {"u DIV v", types.T_int64, 0, 0}, {"u%v", types.T_uint32, 32, -1},
 		{"i-u", types.T_int64, 64, -1}, {"u-i", types.T_int64, 64, -1},
+		{"tinys-u", types.T_int64, 64, -1},
+		{"(u+1)-4", types.T_int64, 64, -1}, {"(u+1)-v", types.T_int64, 64, -1},
+		{"((u+1)-4)+1", types.T_int64, 64, -1},
+		{"(((wides-u)%4)+4)+u", types.T_uint64, 64, -1},
+		{"(((u-wides)%4)+4)+u", types.T_uint64, 64, -1},
+		{"(wides-u)*(u*0)", types.T_uint64, 64, -1},
+		{"(u-wides)*(u*0)", types.T_uint64, 64, -1},
+		{"(u*0)*(wides-u)", types.T_uint64, 64, -1},
+		{"(u*0)*(u-wides)", types.T_uint64, 64, -1},
 		{"a+i", types.T_decimal128, 13, 2}, {"a*i", types.T_decimal128, 18, 2},
 		{"a DIV i", types.T_int64, 7, 0},
 		{"a%i", types.T_decimal128, 10, 2}, {"w+b", types.T_decimal128, 35, 10},
@@ -758,6 +767,7 @@ func TestQueryPublicationArithmeticCatalogSignatures(t *testing.T) {
 	const mixedAdd = "mixed signed and unsigned integer + in a query publication"
 	const mixedMultiply = "mixed signed and unsigned integer * in a query publication"
 	const mixedSubtract = "mixed signed and unsigned integer - in a query publication"
+	const modeSubtract = "integer subtraction with incompatible result type under NO_UNSIGNED_SUBTRACTION in a query publication"
 	const narrowAdd = "narrow integer + in a query publication"
 	const narrowMultiply = "narrow integer * in a query publication"
 	const integerDerivedDecimalAdd = "integer-derived decimal + in a query publication"
@@ -809,6 +819,17 @@ func TestQueryPublicationArithmeticCatalogSignatures(t *testing.T) {
 		{"u+i", mixedAdd, types.T_uint64, 64, -1},
 		{"i*u", mixedMultiply, types.T_uint64, 64, -1},
 		{"u*i", mixedMultiply, types.T_uint64, 64, -1},
+		{"tinyu-tinyu2", modeSubtract, types.T_int64, 64, -1},
+		{"smallu-smallu2", modeSubtract, types.T_int64, 64, -1},
+		{"u-v", modeSubtract, types.T_int64, 64, -1},
+		{"wideu-wideu2", modeSubtract, types.T_int64, 64, -1},
+		{"wideu-wides", modeSubtract, types.T_int64, 64, -1},
+		{"wides-wideu", modeSubtract, types.T_int64, 64, -1},
+		{"tinys-tinyu", modeSubtract, types.T_int64, 64, -1},
+		{"tinyu-tinys", modeSubtract, types.T_int64, 64, -1},
+		{"u-tinys", modeSubtract, types.T_int64, 64, -1},
+		{"(u-v)+1", modeSubtract, types.T_int64, 64, -1},
+		{"(u+1)-wideu", modeSubtract, types.T_int64, 64, -1},
 	} {
 		t.Run(c.expr, func(t *testing.T) {
 			definition := &pubsub.QueryPublicationDefinition{
@@ -886,6 +907,7 @@ func TestQueryPublicationArithmeticCatalogSignatures(t *testing.T) {
 		{"select i-u as result from terms", ""},
 		{"select u%i as result from terms", ""},
 		{"select tinyu-tinyu as result from terms", ""},
+		{"select u-v as result from terms", ""},
 		{"select tinyu%tinyu as result from terms", ""},
 		{"select wides+wides as result from terms", ""},
 		{"select wideu*wideu as result from terms", ""},

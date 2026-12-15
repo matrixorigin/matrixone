@@ -223,10 +223,8 @@ func (b *queryPublicationBinding) checkIntegerArithmetic(ctx context.Context, na
 		return queryPublicationIntegerDomain{}, nil
 	}
 	left, right := types.T(args[0].Typ.Id), types.T(args[1].Typ.Id)
-	if name == "-" && left.IsInteger() && right.IsInteger() && (left.IsUnsignedInt() || right.IsUnsignedInt()) &&
-		mysql.HasSQLMode(b.sqlMode, "NO_UNSIGNED_SUBTRACTION") {
-		return queryPublicationIntegerDomain{}, nil
-	}
+	signedSubtraction := name == "-" && left.IsInteger() && right.IsInteger() &&
+		(left.IsUnsignedInt() || right.IsUnsignedInt()) && mysql.HasSQLMode(b.sqlMode, "NO_UNSIGNED_SUBTRACTION")
 
 	leftDomain, rightDomain := b.integerDomain(args[0]), b.integerDomain(args[1])
 	if !(left.IsInteger() || left.IsDecimal() && leftDomain.bounds.min != nil) ||
@@ -275,6 +273,19 @@ func (b *queryPublicationBinding) checkIntegerArithmetic(ctx context.Context, na
 	if ordinaryRange, ok := integerTypeRange(out.Oid); ok &&
 		(bounds.min == nil || !bounds.within(ordinaryRange)) {
 		bounds = integerExpressionRange{}
+	}
+	if signedSubtraction {
+		// The frozen subtraction uses signed BIGINT. The ordinary overload
+		// ignores this SQL mode and may still use unsigned or narrower arithmetic.
+		if out.Oid != types.T_int64 {
+			return queryPublicationIntegerDomain{}, moerr.NewNotSupported(ctx, "integer subtraction with incompatible result type under NO_UNSIGNED_SUBTRACTION in a query publication")
+		}
+		// Both bindings reject overflow. Each successful result fits in
+		// BIGINT even if the operands cannot prove a narrower range.
+		if bounds.min == nil {
+			bounds, _ = integerTypeRange(out.Oid)
+		}
+		return queryPublicationIntegerDomain{ordinary: out, bounds: bounds}, nil
 	}
 	if trackDecimal && name != "%" && (bounds.min == nil || !queryPublicationIntegerBoundsFitDecimal128(bounds)) {
 		return queryPublicationIntegerDomain{}, moerr.NewNotSupported(ctx, "integer-derived decimal "+name+" in a query publication")
