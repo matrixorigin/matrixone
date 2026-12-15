@@ -1,0 +1,394 @@
+- Status: draft
+- Start Date: 2026-12-15
+- Authors: fengttt
+- Implementation PR:
+- Issue for this RFC: #34808
+
+# XCall remote runtime: Python UDFs over Arrow Flight, with a warm handler pool
+
+# Summary
+
+XCall (#34224) is MatrixOne's one calling interface for functions that are
+not written in Go: `Call(in, out []Vector)` over one batch. Today it has native
+runtimes only (C, CUDA). This RFC adds a **remote** runtime: the call is sent
+to a server over Arrow Flight (gRPC + Arrow). The runtime knows nothing about
+the language of the server. The Python UDF worker becomes one server
+implementation, and a server written in Java (or anything else) works if it
+speaks the same contract.
+
+In the same change, the Python worker stops starting a new Python process for
+every call: it keeps a **warm pool** of handler processes and reuses them
+across calls and statements of the same function, account and principal.
+
+Existing Python UDF definitions, SQL and configuration keep working.
+
+# Motivation
+
+**Process per call.** `ExternalRoutineEval` makes one `Gateway.Execute`, one
+Flight `DoExchange`, per batch (about 8192 rows). For each exchange the worker
+starts `python worker.py --execute-handler` plus a `watchdog.py` process. The
+child imports pyarrow, compiles the UDF source, serves the call and is killed.
+Reuse exists only inside one call's "burst" (64 batches, 64 MiB or 30 s), but
+the Gateway splits a call into Arrow batches only above 65,536 rows or 16 MiB,
+so a normal call is one batch and gets its own child. A 1M-row scan starts
+about 122 handler children and 122 watchdogs.
+
+**Two call paths.** The `_xc` builtins (`newXCallOp`, `pkg/sql/plan/function/cxcall.go`)
+and Python UDFs (`ExternalRoutineEval`) each implement NULL handling, row
+selection, result ownership, retained bytes, reset and free. The C UDFs that
+XCall was designed for, and the UDAs of #34391, would add more. One evaluator
+over one interface serves all of them.
+
+**Python in the protocol.** The Flight protocol between the CN and the worker
+is not Python-specific in substance (Arrow batches, sequencing, fencing,
+limits), but its open payload carries Python fields (`handler`, `source`,
+`sdk_version`, `environment_digest`) and its actions are named
+`GetPythonCapabilities` and `ValidatePythonDefinition`. Separating the generic
+contract from the language's definition lets other servers implement it.
+
+# Goals
+
+1. One function-call interface for every non-Go runtime: native (C, CUDA) and
+   remote, `Call(ctx, in, out []xcall.Vector)`.
+2. A remote runtime that is Arrow Flight with a language-neutral protocol. The
+   CN has no Python-specific code on the call path; Python is configuration
+   (which endpoint serves `LANGUAGE PYTHON`) and a definition schema.
+3. No copy that the current Python path does not already do, and fewer where
+   the layouts allow it (section 4).
+4. A warm handler pool in the Python worker.
+5. Existing configuration keeps working unchanged.
+
+# Non-goals
+
+- Sandboxing. The worker remains process hygiene, not a security boundary.
+- A Java (or other) server. The protocol and its conformance tests make one
+  possible; none is written here.
+- Starlark. It runs in-process in Go today; it could implement `Callable`
+  directly later.
+- UDA state handles. This RFC defines the hook (a child pinned to an execution
+  group, section 5.4); #34391 uses it.
+
+# Design
+
+## 1. The interface
+
+```go
+// pkg/common/xcall: backend-neutral. No grpc or arrow imports here.
+type Callable interface {
+    // Call evaluates one batch. Every input and output has the same row
+    // count. in and out are values (XCVector mirrors), not pointers.
+    Call(ctx context.Context, in, out []Vector) error
+    // Reset is called at statement end: drop per-statement bindings,
+    // keep reusable buffers.
+    Reset()
+    // Free releases outputs and anything the runtime holds for this
+    // function instance. Idempotent.
+    Free()
+    // RetainedBytes is memory the callable holds outside the operator's
+    // mpool accounting.
+    RetainedBytes() uint64
+}
+```
+
+- **Native backend**: today's `Func` (a symbol resolved with purego). It
+  ignores `ctx`: a running C kernel cannot be interrupted. Errors are the SDK
+  codes, as today.
+- **Remote backend**: bound from the function's catalog definition plus the
+  statement context, not looked up by symbol. Errors pass through unchanged
+  (`RESOURCE_EXHAUSTED`, a user exception's message, deadline), not mapped to
+  int32 codes.
+- **Runtime registry**: a runtime is chosen per function, by its language.
+  `C`/`CUDA` resolve symbols as today. Any language configured with a remote
+  endpoint (section 6) resolves to the remote runtime.
+
+**Output ownership** changes from "the SDK owns outputs" to "the runtime that
+filled an output owns it". The native runtime owns `malloc` buffers, freed by
+`XCall_FreeVec`, as today. The remote runtime owns mpool vectors (section 4).
+`Free` goes to the owning runtime.
+
+## 2. One evaluator
+
+`ExternalRoutineEval` becomes the generic routine evaluator over `Callable`,
+and the `_xc` builtins use it too. It owns, once:
+
+- argument evaluation and casts (by the parent expression framework, as today);
+- STRICT NULL handling (`RETURNS NULL ON NULL INPUT`) and row selection:
+  compact the selected, non-NULL rows before the call and scatter the result
+  back only when rows were actually removed;
+- the execution group (one per evaluator per statement), statement context
+  and security frame;
+- result ownership under the `ExpressionExecutor` contract (section 4);
+- `ResetForNextQuery`, `Free`, retained bytes.
+
+## 3. The remote runtime and its protocol
+
+### 3.1 Code layout
+
+```
+pkg/common/xcall              Callable, Vector, runtime registry, native backend
+pkg/xcall/remote (new)        the Flight client: today's Gateway without the
+                              Python fields, the MO <-> Arrow conversion
+                              (pkg/udf/python/arrow.go), the call protocol
+                              (pkg/udf/protocol), admission, deadlines,
+                              fencing, group lifecycle
+pkg/udf/python                the Python definition schema (building and
+                              validating the definition object) and the worker
+```
+
+### 3.2 Open payload
+
+Today's `OpenInvocation` payload is split into the fields the runtime
+understands and one object only the server reads:
+
+| Generic: the remote runtime builds and checks these | Server-specific: `definition` |
+|---|---|
+| `function_ref`, `language`, `definition_fingerprint` | Python: `handler`, `mode` (SCALAR/VECTOR), `artifact_digest`, `sdk_version`, `adapter_version`, `abi_contract`, `environment_digest`, `definition_schema_version` |
+| argument and return types: Arrow schema with `mo.udf.type` metadata | |
+| `null_policy`, `may_error`, `security_mode`, `leakproof`, `callsite_id` | |
+| statement context, security frame, fencing tuple, sequences | |
+| batch and call limits, handler timeout | |
+
+The definition fingerprint keeps covering both columns, so a changed
+definition is a new function to the server.
+
+Code artifacts stay content-addressed blobs that the CN resolves and ships;
+what a blob means is the server's business.
+
+### 3.3 Actions and handshake
+
+| Today | Generic |
+|---|---|
+| `GetPythonCapabilities` | `GetCapabilities`: protocol versions, and for each language served, its definition-schema versions and limits |
+| `ValidatePythonDefinition` | `ValidateDefinition(language, definition)` |
+| (none) | `CloseGroup(group_id, last_epoch)`: section 5.4 |
+
+`AcknowledgeResults`, `AcknowledgeFinish` and the exchange messages
+(`OpenInvocation`, `InputBatch`, `EndInput`, `InputConsumed`, `ResultBatch`,
+`Finish`, ...) are already language-neutral and stay.
+
+### 3.4 Versions
+
+The split payload and the new actions are protocol version 2. The CN uses
+version 2 when the server advertises it. The Python worker of this release
+serves both 1 and 2, so the worker can be upgraded before the CNs. The CN of
+this release speaks 2 only; it refuses a worker that does not advertise 2,
+with a message that names the worker version needed.
+
+### 3.5 Language neutrality, tested
+
+- An in-process Go Flight server implementing a trivial test language (echo,
+  add one, fail, sleep) backs the remote runtime's unit tests, so they do not
+  need Python.
+- A protocol conformance suite (open, batches, flow control, cancellation,
+  deadline, fencing, group close, error shapes) runs against any server: the
+  Go test server and the Python worker now, a Java server later.
+
+## 4. Data path and copies
+
+Today, when no row is removed by selection or STRICT, the Python path decodes
+the Arrow result directly into the evaluator's result vector. The refactor
+must not add a copy from a runtime's output to that vector.
+
+**Outputs, remote.** The remote runtime allocates its output vectors from the
+statement mpool and decodes each Arrow result straight into them; `out[i]`
+describes that vector. The evaluator returns it:
+
+- `Eval`: the vector itself. The `ExpressionExecutor` contract is "read-only,
+  valid until the next `Eval`", which holds.
+- `EvalWithoutResultReusing` (ownership goes to the caller): the runtime
+  detaches the vector and allocates a new one on the next call. No copy.
+
+The decode is the one copy: from the gRPC message buffer into MO's layout. The
+received buffers are not aliased into MO vectors: that memory is outside mpool
+accounting and its lifetime is tied to the gRPC message.
+
+**Outputs, native.** `Eval` returns a read-only view (nil mpool) over the SDK's
+output buffers. `EvalWithoutResultReusing` copies into an mpool vector, because
+`malloc` memory cannot become an mpool vector. Its callers are spill,
+`mergeorder` and `mergetop`.
+
+**Inputs, remote.** Every argument arrives as an `xcall.Vector`, with its class
+(FLAT, CONST or DICT) intact:
+
+| Input | Sent as |
+|---|---|
+| int, uint, float, decimal128 | the MO data buffer wrapped as an Arrow buffer, no copy; only the validity bitmap is built (MO sets a bit per NULL, Arrow per valid row) |
+| DICT | an Arrow dictionary array: the code buffer wrapped, the dictionary converted once. The server decodes it before user code sees it (pyarrow `dictionary_decode`), so handlers see plain arrays as today. |
+| CONST | expanded to the batch length |
+| strings, bool, date, datetime, timestamp, decimal64, the rest | converted as today (`arrow.go`): the layouts differ |
+
+The remaining copy is the Flight serialization itself.
+
+**Selection.** Compaction and scatter run only when rows are removed. Then
+they are needed: the server must not see unselected rows.
+
+## 5. Warm pool in the Python worker
+
+### 5.1 Key
+
+`(account_id, principal, definition_fingerprint)`. The principal is today's
+`user:<id>/role:<id>` from the security frame, the same key the per-owner
+quota uses. A child is never shared across accounts, principals or
+definitions. `CREATE OR REPLACE FUNCTION` or a new environment gives a new
+fingerprint; the old children age out.
+
+### 5.2 Two budgets
+
+- **Active slots**: H per worker (8), per account (8), per principal (4), as
+  today. A slot is held only while a call runs on a child, and released when
+  the exchange ends. Acquisition stays non-blocking.
+- **Live children**: P per worker (default 2 × H), and a per-account cap so
+  one tenant's idle children cannot fill the pool.
+
+To run a call, the worker takes a slot, then a child: the group's own child if
+it is idle (5.4), else the most recently used idle child with the same key,
+else a new one. When P is reached, it kills the least recently used idle child
+first; if every live child is active, the call fails as it does today when
+slots run out.
+
+Idle children hold no slot, so a statement cannot block on its own siblings.
+
+### 5.3 Child lifecycle
+
+A child returns to the pool only after a clean finish: `Finish` acknowledged,
+no deadline, no cancel, no protocol error, no user exception, and nothing left
+unread in its pipe. Otherwise it is killed and its process group reaped, as
+today.
+
+A pooled child is retired after:
+
+- an idle time (default 60 s);
+- a maximum age (default 10 min);
+- a work budget: calls or bytes processed (today's burst limits, raised to
+  leak-guard values);
+- optionally, a resident-memory cap read from `/proc/<pid>/statm` after a call.
+
+The watchdog stays one per child, so its startup is paid once per child too.
+Worker shutdown kills every pooled child and its watchdog.
+
+The child protocol changes in one place. Today the first FULL request freezes
+the contract and a second one is rejected ("handler burst contract changed").
+Now a FULL request starts a new call on the same child: the child checks that
+its definition fingerprint is unchanged (else it is a protocol error and the
+child is killed), reads the new call's statement context, identity, limits and
+schemas, keeps the loaded module, and resets its per-call counters. Compact
+BATCH requests stay as they are.
+
+### 5.4 Execution groups
+
+An execution group is one evaluator in one statement; the CN already sends its
+`group_id` and a per-call `group_epoch`. The worker today only fences epochs;
+it never learns that a group has ended.
+
+- **Affinity**: while a group is open, its calls prefer the child that served
+  its previous call. The child goes back to the shared idle pool when the
+  group closes or after the idle time.
+- **`CloseGroup`**: the CN sends it from `Reset`, `Free` and cancellation, and
+  on a lost connection the server closes the group itself after the idle time.
+- **Pinning (for #34391)**: a group that holds runtime state (a UDA handle)
+  pins its child: the child does not return to the shared pool, or retire,
+  until the group closes. The slot is still released between calls.
+
+### 5.5 What users see
+
+Module-level state in a Python UDF (globals, a cache, a model loaded at import)
+may now persist across calls and statements of the same function, account and
+principal. A child can be retired at any time, so code must rely neither on
+that state persisting nor on it being fresh. `docs/design/python_udf.md` says
+the worker "does not pool user heaps across invocations"; that changes.
+
+## 6. Configuration
+
+Existing keys keep working with today's meaning:
+
+```toml
+[cn.python-udf-client]           # CN: enabled, allow-unisolated, server-address, limits
+[python-udf-worker]              # worker role: uuid, address, path, python
+```
+
+`[cn.python-udf-client]` is read as "the remote endpoint for `LANGUAGE
+PYTHON`" with its limits. A new generic section maps any language to an
+endpoint:
+
+```toml
+[cn.xcall-remote]
+[[cn.xcall-remote.endpoints]]
+language = "python"
+address  = "127.0.0.1:50051"
+```
+
+Setting both for one language is a startup error unless they agree. The
+worker's pool settings (P, idle time, maximum age, work budget, memory cap)
+go in `[python-udf-worker]`, with the defaults above.
+
+## 7. Observability
+
+The runtime status snapshot gains, per worker: children spawned, calls served
+by a reused child, idle and active children, and retirements by reason (idle,
+age, budget, memory, error, eviction).
+
+# Testing
+
+- **Unit, Go**: the evaluator over a fake `Callable` (selection, STRICT,
+  transfer mode, reset, free); the remote runtime against the Go test server;
+  the conformance suite; the config mapping, including both sections set.
+- **Unit, Python worker**: reuse on the same key; no reuse across account,
+  principal or fingerprint; discard after error, cancel and deadline; LRU
+  eviction; each retirement limit; group affinity and `CloseGroup`; a new
+  statement context reaching a reused child; shutdown reaping every child; a
+  version 1 CN against the new worker.
+- **Copy budget**: a test that runs a fixed-width UDF and asserts the result
+  vector is the runtime's output vector (no copy), for `Eval` and transfer
+  mode.
+- **Benchmark**: no-op SCALAR and VECTOR UDFs over 1M rows, before and after:
+  time, processes spawned; and 8 concurrent statements to exercise slot
+  release.
+- **BVT**: the existing Python UDF cases unchanged.
+
+# Phases
+
+Each phase is one PR referencing #34808.
+
+1. `Callable`, the runtime registry and the generic evaluator; the native
+   runtime and the `_xc` builtins on it. No behaviour change.
+2. The remote runtime: the client moved out of `pkg/udf/python`, protocol
+   version 2 with the generic payload and actions, the Go test server and the
+   conformance suite; Python UDFs on it; the configuration mapping.
+3. The warm pool in the Python worker, `CloseGroup`, affinity, the status
+   counters.
+
+# Decisions
+
+- The interface currency is `[]xcall.Vector` by value.
+- The wire format to remote servers stays Arrow.
+- The remote runtime is Arrow Flight and knows no language; Python is one
+  server.
+- The warm pool is part of this change.
+- No extra copy: the remote runtime's output vector is the evaluator's result.
+- Existing configuration keeps working.
+
+# Open questions
+
+1. Is the one copy in native transfer mode (`EvalWithoutResultReusing`)
+   acceptable?
+2. Pool defaults: P = 2 × H, idle 60 s, maximum age 10 min.
+3. Should a child be kept after a user exception when its pipe is clean? This
+   RFC discards it.
+4. Should the pool have an off switch (one child per call, for debugging)?
+   This RFC has none.
+
+# Alternatives considered
+
+- **A stream per evaluator, holding a child for the whole statement.** It
+  holds a handler slot while the pipeline is idle, so one query with more
+  parallelism than slots blocks on itself. The pool releases the slot between
+  calls and keeps the child, which gives the same reuse without that hazard.
+- **One stream for all calls of a CN.** gRPC already multiplexes streams on one
+  HTTP/2 connection; a single stream would need its own multiplexing, flow
+  control and cancellation, and adds head-of-line blocking.
+- **MO's vector layout on the wire** (as for Sirius). It moves the type
+  conversions (zero dates, decimals, JSON) into every server language and
+  changes what handlers receive. Sirius reads MO's layout because it is our
+  own C++ on the GPU; a UDF server consumes Arrow.
+- **Running user code in the worker process.** No way to stop runaway code
+  without killing the worker, and one crash takes every call down.
