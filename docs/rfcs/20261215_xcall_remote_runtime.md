@@ -26,6 +26,12 @@ as a function then runs through one evaluator, and a new UDF execution
 environment is one more runtime registered by language. SQL UDFs are inlined
 by the planner and stay so.
 
+C UDFs (#34644) are the native runtime's UDF languages: `LANGUAGE LIB` calls a
+function in a shared library loaded with purego, and `LANGUAGE C` compiles C
+source in the CN with libtcc (a JIT). Both are called batch by batch through
+the XCall ABI; for a function written per row, a tcc-generated wrapper runs
+the loop.
+
 Existing UDF definitions, SQL and configuration keep working.
 
 # Motivation
@@ -133,7 +139,7 @@ type Runtime interface {
 
 | Kind | Languages | Found by | Outputs owned as |
 |---|---|---|---|
-| native | C, CUDA (and `LANGUAGE C` later) | symbol, purego | SDK `malloc` buffers |
+| native | the `_xc` kernels; `LANGUAGE LIB` and `LANGUAGE C` (section 9) | symbol, purego; JIT by libtcc | SDK `malloc` buffers |
 | remote | Python (and others served over Flight) | language → endpoint | runtime's mpool vector |
 | in-process | Starlark, jq | language → Go implementation | runtime's mpool vector |
 
@@ -439,6 +445,153 @@ resolvable as an alias that binds to the new runtime.
 **Cost.** One `Callable` crossing per batch, against an interpreter call per
 row.
 
+## 9. Native UDFs: `LANGUAGE LIB` and `LANGUAGE C` (#34644)
+
+```sql
+-- LIB: a function in a shared library.
+CREATE FUNCTION add_two_ints(a bigint, b bigint) RETURNS bigint
+AS 'udf/add_nums.so', 'add_two_ints' LANGUAGE LIB STRICT;
+
+-- C: source compiled in the CN by libtcc.
+CREATE FUNCTION add_two_ints(a bigint, b bigint) RETURNS bigint
+AS 'int64_t add_two_ints(int64_t a, int64_t b) { return a + b; }', 'add_two_ints'
+LANGUAGE C STRICT;
+```
+
+Both are languages of the native runtime kind. MO always calls them batch by
+batch, through the XCall ABI.
+
+### 9.1 Two ways to write the function
+
+- **Batch**: the handler has the XCall signature,
+  `int32_t XCall_<name>(XCVector *in, int32_t nin, XCVector *out, int32_t nout)`,
+  and is called once per batch, as the `_xc` kernels are. It sees every vector
+  class, handles NULLs itself (so it may be non-STRICT), may take and return
+  any type (varlena outputs through `xc_out_set_bytes`), may return several
+  values (N outputs), may report an error code with a message, and is the form
+  a C UDA uses (an output that is also an input holds the state).
+- **Scalar**: any other handler is a per-row C function on fixed-width types.
+  MO generates a batch wrapper for it with libtcc (9.3).
+
+The handler's name decides: a name starting with `XCall_` is a batch function.
+
+Scalar functions take and return `bool`, `int8`-`int64`, `uint8`-`uint64`,
+`float32` and `float64`, as `bool`, `int8_t`-`int64_t`, `uint8_t`-`uint64_t`,
+`float` and `double`; they return one value, must be `STRICT` (the evaluator
+removes NULL rows before the call) and cannot report errors. Anything else is
+written as a batch function.
+
+### 9.2 Loading a library (`LIB`)
+
+- The path is relative to `[xcall] c-lib-dir`. MO resolves it, symlinks
+  included, and refuses a path outside that directory.
+- The library is opened with `purego.Dlopen` (`RTLD_NOW | RTLD_LOCAL`) and the
+  handler found with `purego.Dlsym`. No cgo.
+- A library stays loaded for the life of the process: `dlclose` is unsafe for
+  libraries with static constructors or thread-local storage (libtorch,
+  or-tools), and a library is small next to what it loads.
+- `CREATE FUNCTION` records the SHA-256 of the library file in the
+  definition. Binding on any CN checks it (cached by path, size, modification
+  time and inode), so a library replaced on disk is refused ("library changed
+  since CREATE FUNCTION") instead of silently changing results. Replacing a
+  library is `CREATE OR REPLACE FUNCTION`.
+- The path is node-local: the library must be installed on every CN. A CN that
+  lacks it fails the call with a clear error.
+- A batch handler is called directly through `xcall`'s C-call path. A scalar
+  handler is called by a generated wrapper (9.3), which receives the handler's
+  address from `Dlsym`.
+
+### 9.3 The JIT (`C`, and scalar `LIB`)
+
+libtcc is the compiler. It is LGPL, so it is not linked into MO: it is built
+from a pinned TinyCC commit in `thirdparties`, staged as `lib/libtcc.so` with
+its `libtcc1.a` and headers, and opened at run time by the SDK.
+
+The SDK gets a small JIT shim, so Go reaches libtcc through the same C-call
+path as every other XCall function:
+
+```c
+int32_t XCJit_Compile(const char *src, uint64_t len,
+                      const char *const *names, void *const *addrs, int32_t nsyms,
+                      const char *entry, XCJitUnit *unit);  /* unit: handle, entry, error text */
+void    XCJit_Free(XCJitUnit *unit);
+```
+
+`XCJit_Compile` creates a TCC state, adds a preamble, adds `nsyms` symbols by
+address (`tcc_add_symbol`), compiles the source in memory, relocates it and
+returns the entry point; compile errors are collected by a C error callback
+in the shim and returned as text, so Go needs no callback. libtcc's global
+state is serialised by a lock in the shim.
+
+- **Preamble**: `stdint.h`/`stdbool.h`, `XCVector`, `XCType` and the
+  `static inline` readers of `xcall_sdk.h`. The output helpers (`xc_out_begin`,
+  `xc_out_set_null`, `xc_out_set_bytes`, `xc_set_err_detail`) are exported
+  from the SDK and added by address, so JIT code allocates outputs exactly as
+  `XCall_FreeVec` expects.
+- **C source**: the user's source and, for a scalar handler, the generated
+  wrapper are compiled as one unit.
+- **Scalar LIB**: only the wrapper is compiled; the handler is added as a
+  symbol at its `Dlsym` address.
+- **The wrapper** reads each argument, calls the handler per row and writes the
+  result. It is specialised by the classes of its inputs: a CONST argument is
+  read once, outside the loop; a DICT argument is read through its codes. One
+  variant is compiled per class pattern seen, on demand, so the loop has no
+  class branch per row.
+
+```c
+/* generated: add_two_ints(FLAT bigint, CONST bigint) -> bigint */
+int32_t XCall_jit_entry(XCVector *in, int32_t nin, XCVector *out, int32_t nout) {
+    int32_t rc = xc_out_begin(&out[0]);
+    if (rc) return rc;
+    int64_t n = out[0].length, b = *(const int64_t *)in[1].data;
+    const int64_t *a = (const int64_t *)in[0].data;
+    int64_t *r = (int64_t *)out[0].data;
+    for (int64_t i = 0; i < n; i++) r[i] = add_two_ints(a[i], b);
+    return 0;
+}
+```
+
+tcc does not optimise much. A heavy function belongs in a library built with
+an optimising compiler (`LIB`); the wrapper's loop costs a direct call per row.
+
+### 9.4 Code cache
+
+Compiled units are cached per process.
+
+- **Key**: the function's definition fingerprint (SHA-256, already computed
+  for every catalog revision; for `LIB` it covers the library's digest), the
+  input-class pattern, the preamble's ABI version and the libtcc version.
+  #34644 suggested BLAKE3; the fingerprint already identifies the code, so no
+  second hash is needed.
+- **Entry**: the TCC state, the entry point, a reference count and the last
+  use time. `Bind` takes a reference; `Free` drops it.
+- **Release**: a unit with no reference that is idle longer than
+  `[xcall] jit-cache-idle` (default 10 min) is freed with `XCJit_Free`. A
+  bound (`[xcall] jit-cache-max-units`, default 1024) evicts the least
+  recently used unreferenced unit first. A unit in use is never freed.
+
+### 9.5 Who may use it
+
+Native code runs in the CN's address space: it can read any tenant's data and
+a crash takes the CN down, as for the `_xc` kernels. So C and LIB are
+untrusted languages, as in PostgreSQL:
+
+- off unless `[xcall] c-udf = true`;
+- `CREATE FUNCTION ... LANGUAGE C | LIB` is allowed only in the sys account,
+  by its administrator; other accounts get a permission error;
+- calling follows the ordinary routine privileges.
+
+Handlers must be reentrant: several pipelines call one function at once.
+Isolation, when needed, is the remote runtime: C or C++ code served behind an
+Arrow Flight server runs out of process.
+
+### 9.6 Platforms
+
+Linux on amd64 and arm64 is the target. On macOS, `LIB` works through
+purego; whether TinyCC can relocate executable code there (W^X on Apple
+silicon) is to be verified in phase 5. Where it cannot, `LANGUAGE C` and scalar
+`LIB` report "not supported on this platform" and batch `LIB` keeps working.
+
 # Testing
 
 - **Unit, Go**: the evaluator over a fake `Callable` (selection, STRICT,
@@ -462,6 +615,14 @@ row.
   cases unchanged (NULL handling, several return values, errors); a test that
   an existing catalog revision keeps its fingerprint; the persisted-expression
   check of section 8.
+- **Native UDFs**: batch and scalar handlers, in `LIB` and `C`; every scalar
+  type; CONST and DICT inputs (one variant per class pattern); NULL handling
+  of a batch handler; a batch handler's error code and message; several return
+  values; a path outside `c-lib-dir`, a missing library or symbol, a library
+  changed after `CREATE FUNCTION`; a compile error's text; cache reuse, idle
+  release and LRU eviction, never freeing a unit in use; the sys-account and
+  `c-udf` gates; a microbenchmark of a scalar `LIB` function over 1M rows
+  against the `_xc` kernel of the same work.
 
 # Phases
 
@@ -476,6 +637,10 @@ Each phase is one PR referencing #34808.
    counters.
 4. The `Runtime` interface for in-process languages; Starlark and jq on it,
    their hidden builtins and operators deleted. Depends on phase 1 only.
+5. Native UDFs, `LANGUAGE LIB` and `LANGUAGE C` (#34644): TinyCC in
+   `thirdparties`, the SDK's JIT shim and exported output helpers, the wrapper
+   generator, the code cache, the gates. Depends on phases 1 and 4 (the
+   `Runtime` interface).
 
 # Decisions
 
@@ -495,6 +660,21 @@ Each phase is one PR referencing #34808.
   10 min.
 - Starlark and jq move onto the same interface as in-process runtimes
   (phase 4); adding a UDF execution environment means registering a runtime.
+- C UDFs are the native runtime's languages (phase 5): libraries are opened
+  with purego, C source is compiled with libtcc, and every call is a batch
+  call through the XCall ABI.
+
+# Open questions
+
+1. Only the sys account's administrator may create C and LIB functions, and
+   only when `[xcall] c-udf = true` (9.5). Is that the right gate?
+2. libtcc (LGPL) ships as a separate shared library opened at run time, never
+   linked into MO (9.3). Is that acceptable?
+3. The code cache is keyed by the existing SHA-256 definition fingerprint
+   rather than BLAKE3 (9.4).
+4. A library's SHA-256 is recorded at `CREATE FUNCTION` and checked when the
+   function is bound, so replacing the file requires `CREATE OR REPLACE` (9.2).
+5. A handler named `XCall_*` is a batch function; any other is scalar (9.1).
 
 # Alternatives considered
 
