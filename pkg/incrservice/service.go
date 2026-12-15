@@ -361,9 +361,17 @@ func (s *service) CurrentValue(ctx context.Context, tableID uint64, col string) 
 		s.startGenerationBuildLocked(tableID)
 		s.builders.Add(1)
 		s.mu.Unlock()
-		cols, err = s.store.GetColumns(ctx, tableID, nil)
+		readCtx, cancel := context.WithTimeout(ctx, defaultAllocateTimeout)
+		stop := context.AfterFunc(s.buildCtx, cancel)
+		cols, err = s.store.GetColumns(readCtx, tableID, nil)
+		stop()
+		cancel()
 		s.mu.Lock()
-		if err == nil {
+		if callerErr := ctx.Err(); callerErr != nil {
+			err = callerErr
+		} else if s.mu.closed {
+			err = moerr.NewTxnNeedRetryWithDefChanged(ctx)
+		} else if err == nil {
 			cache, build, err = s.lookupCurrentLocked(ctx, key, view.txnID, known)
 		}
 		s.finishGenerationBuildLocked(tableID)
@@ -1099,7 +1107,10 @@ func (s *service) resumeTableCache(ctx context.Context, key cacheBuildKey, cache
 }
 
 func (s *service) buildCommittedTableCache(ctx context.Context, key cacheBuildKey) (incrTableCache, error) {
-	cols, err := s.store.GetColumns(ctx, key.tableID, nil)
+	// The independent SQL transaction requires a deadline, including on reads.
+	readCtx, cancel := context.WithTimeout(ctx, defaultAllocateTimeout)
+	cols, err := s.store.GetColumns(readCtx, key.tableID, nil)
+	cancel()
 	if err != nil {
 		return nil, err
 	}

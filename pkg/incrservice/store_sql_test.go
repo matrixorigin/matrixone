@@ -976,6 +976,38 @@ func TestAllocateChecksLockedCatalogEpoch(t *testing.T) {
 	}
 }
 
+func expectIndependentGetColumns(exec *mock_executor.MockSQLExecutor, accountID uint32, result executor.Result) {
+	exec.EXPECT().Exec(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
+		func(ctx context.Context, sql string, opts executor.Options) (executor.Result, error) {
+			var err error
+			if !strings.HasPrefix(sql, "select col_name, col_index, offset, step,") || opts.HasExistsTxn() {
+				err = errors.New("expected an independent GetColumns transaction")
+			} else if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+				err = moerr.NewInvalidInput(ctx, "txn operation context deadline not set")
+			} else if id, accountErr := defines.GetAccountId(ctx); accountErr != nil || id != accountID {
+				err = errors.New("GetColumns lost the caller's account ID")
+			}
+			if err != nil {
+				result.Close()
+				return executor.Result{}, err
+			}
+			return result, nil
+		})
+}
+
+func TestSQLStoreColdBuildGetColumnsDeadline(t *testing.T) {
+	const accountID = 12
+	ctx := defines.AttachAccountId(t.Context(), accountID)
+	exec := mock_executor.NewMockSQLExecutor(gomock.NewController(t))
+	// An empty result lets the cold build finish after the independent read.
+	expectIndependentGetColumns(exec, accountID, executor.Result{})
+	s := NewIncrService("", &sqlStore{exec: exec}, Config{})
+	defer s.Close()
+
+	_, err := s.GetLastAllocateTS(ctx, 42, 1, nil, "id")
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrNoSuchTable), "%v", err)
+}
+
 func TestColdReservationSurvivesCommitVisibilityError(t *testing.T) {
 	t.Run("detached wait succeeds", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) { testReservationVisibility(t, false) })
@@ -1003,7 +1035,7 @@ func testReservationVisibility(t *testing.T, failWait bool) {
 	require.NoError(t, executor.AppendFixedRows(cols, 1, []int32{0}))
 	require.NoError(t, executor.AppendFixedRows(cols, 2, []uint64{49}))
 	require.NoError(t, executor.AppendFixedRows(cols, 3, []uint64{1}))
-	exec.EXPECT().Exec(gomock.Any(), gomock.Any(), gomock.Any()).Return(cols.GetResult(), nil)
+	expectIndependentGetColumns(exec, 12, cols.GetResult())
 	locked, lockMP := newOffsetStepResult(t, [][]uint64{{49}}, [][]uint64{{1}})
 	defer mpool.DeleteMPool(lockMP)
 	epoch := executor.NewMemResult([]types.Type{types.T_varchar.ToType()}, mp)
@@ -1024,11 +1056,14 @@ func testReservationVisibility(t *testing.T, failWait bool) {
 	returnWaitError := make(chan struct{})
 	exec.EXPECT().ExecTxn(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
 		func(ctx context.Context, fn func(executor.TxnExecutor) error, opts executor.Options) error {
-			if err := fn(te); err != nil {
-				return err
-			}
 			if !opts.WaitCommittedLogApplied() || opts.HasExistsTxn() {
 				return errors.New("expected an independent allocation with a visibility wait")
+			}
+			if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+				return moerr.NewInvalidInput(ctx, "txn operation context deadline not set")
+			}
+			if err := fn(te); err != nil {
+				return err
 			}
 			close(committed)
 			// Advance to the allocator's deadline while publication remains blocked.

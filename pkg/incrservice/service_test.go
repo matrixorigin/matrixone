@@ -3034,6 +3034,42 @@ func TestColdReservationSurvivesHiddenKeyFailure(t *testing.T) {
 	require.Equal(t, uint64(10000), cols[1].Offset)
 }
 
+func TestCurrentValueMissInterruptedByClose(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := defines.AttachAccountId(t.Context(), catalog.System_Account)
+		_, hasDeadline := ctx.Deadline()
+		require.False(t, hasDeadline)
+		store := &blockingGetColumnsStore{IncrValueStore: NewMemStore()}
+		s := NewIncrService("", store, Config{}).(*service)
+		defer s.Close()
+		started, release := store.blockNext()
+		done := make(chan error, 1)
+		go func() {
+			_, err := s.CurrentValue(ctx, 0, "id")
+			done <- err
+		}()
+		<-started
+
+		closed := make(chan struct{})
+		go func() {
+			s.Close()
+			close(closed)
+		}()
+		defer func() {
+			close(release)
+			<-closed
+		}()
+		// Let the stopper's polling timers run on the fake clock.
+		select {
+		case <-closed:
+		case <-time.After(time.Second):
+			t.Fatal("Close did not interrupt the blocked CurrentValue read")
+		}
+		err := <-done
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetryWithDefChanged), "%v", err)
+	})
+}
+
 func TestCurrentValueRechecksColdReservation(t *testing.T) {
 	for _, scenario := range []string{"installed", "pending", "newer epoch", "reload"} {
 		t.Run(scenario, func(t *testing.T) {

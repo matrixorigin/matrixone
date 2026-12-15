@@ -62,8 +62,9 @@ also exposes an uncommitted reset and loses the previous range on abort.
 5. One cold builder per (table, generation, epoch) performs storage I/O
    outside the service mutex. Column reads and new or resumed reservations
    keep the initiating caller's context values. The service owns build
-   cancellation independently of caller cancellation and deadlines. Every
-   caller waits with its own context.
+   cancellation independently of caller cancellation and deadlines. The
+   independent column read has a service-owned three-minute timeout.
+   Every caller waits with its own context.
    Recheck ownership under the mutex before publishing and signal waiters on
    every exit. For a durable grant with CommitVisibilityError retain the
    range, CommitTS and waiter. The SQL store first retries visibility for
@@ -73,10 +74,11 @@ also exposes an uncommitted reset and loses the previous range on abort.
    allocation for that grant.
    If a later column fails, keep the reserved prefix and resume at the
    unfinished column. Uncommitted failures follow transaction rollback.
-6. SHOW TABLE STATUS uses CurrentValue. On a miss read offsets unlocked,
-   then recheck the cache and pending build under the mutex. Join a racing
-   reservation instead of reporting the end of its block. Metadata reads
-   never initiate reservations.
+6. SHOW TABLE STATUS uses CurrentValue. On a miss, read offsets unlocked
+   with a three-minute timeout that honors earlier caller deadlines.
+   Caller cancellation and service shutdown interrupt the read. Recheck
+   the cache and pending build under the mutex. Join a racing reservation
+   to report its next value. Metadata reads never initiate reservations.
 
 The allocator buffers 1,024 actions for a single consumer. When the queue
 fills, producers wait for space, caller cancellation or allocator shutdown.
@@ -88,10 +90,10 @@ build keys. Each unfinished column retains at most one pending grant.
 Warm inserts use the existing range cache. The service owns one goroutine
 per active cold build key, even if the first caller leaves. Waiters share
 its completion channel and receive the same storage error if the build fails.
-Close stops admission and cancels cold builds before joining builders
-without holding the mutex. Shutdown releases cold-build waiters with
-ErrTxnNeedRetryWithDefChanged. Close then retires caches and closes the
-allocator and store.
+Close stops admission and cancels cold builds and CurrentValue miss reads
+before joining builders without holding the mutex. Shutdown returns
+ErrTxnNeedRetryWithDefChanged to callers whose contexts are still active.
+Close then retires caches and closes the allocator and store.
 Main has separate range-cache, prefetch and pending
 commit machinery. This branch uses the 4.2 column caches and generation
 fences, including COPY offset handling in `pkg/incrservice/alter_copy.go`.
