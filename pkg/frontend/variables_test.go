@@ -170,7 +170,7 @@ func TestSetNumericBooleanAndDefault(t *testing.T) {
 		name             string
 		one, zero, reset any
 	}{
-		{"tx_read_only", int64(1), int64(0), int64(0)},
+		{"sql_safe_updates", int64(1), int64(0), int64(0)},
 		{"sql_select_limit", uint64(1), uint64(0), ^uint64(0)},
 		{"long_query_time", float64(1), float64(0), float64(10)},
 		{"autocommit", int8(1), int8(0), int8(1)},

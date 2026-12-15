@@ -250,7 +250,7 @@ func (preInsertUnique *PreInsertUnique) validateODKUSource(proc *process.Process
 		}
 		want := odkuType(e.Typ)
 		got := *b.Vecs[p].GetType()
-		if odkuKeyTypeEqual(got, want) || copied && odkuImageTypeEqual(got, want) {
+		if !copied && odkuKeyTypeEqual(got, want) || copied && odkuImageTypeEqual(got, want) {
 			return nil
 		}
 		if copied && odkuConstSourceCompatible(b.Vecs[p], want) {
@@ -261,14 +261,8 @@ func (preInsertUnique *PreInsertUnique) validateODKUSource(proc *process.Process
 		}
 		return moerr.NewInternalError(proc.Ctx, "invalid ODKU source vector layout")
 	}
-	// A folded constant in a source column may carry its generic literal type.
-	for _, list := range [][]*plan.Expr{c.SourceColumns, c.OldColumns} {
-		for _, e := range list {
-			if err := validate(e, true); err != nil {
-				return err
-			}
-		}
-	}
+	// Validate keys first. A source image can reference the same vector,
+	// and normalizing its metadata must not mask an invalid key layout.
 	for _, key := range c.Constraints {
 		if err := validate(key.InputKey, false); err != nil {
 			return err
@@ -277,7 +271,18 @@ func (preInsertUnique *PreInsertUnique) validateODKUSource(proc *process.Process
 			return err
 		}
 	}
-	return validate(c.SourceOrdinal, false)
+	if err := validate(c.SourceOrdinal, false); err != nil {
+		return err
+	}
+	// A folded constant in a source column may carry its generic literal type.
+	for _, list := range [][]*plan.Expr{c.SourceColumns, c.OldColumns} {
+		for _, e := range list {
+			if err := validate(e, true); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // odkuConstSourceCompatible reports whether a constant source column differs
@@ -293,9 +298,9 @@ func odkuConstSourceCompatible(v *vector.Vector, want types.Type) bool {
 	}
 	got := *v.GetType()
 	switch {
-	case odkuCharacterString(got.Oid) && odkuCharacterString(want.Oid):
+	case got.Oid == types.T_varchar && odkuCharacterString(want.Oid):
 		return true
-	case odkuBinaryString(got.Oid) && odkuBinaryString(want.Oid):
+	case got.Oid == types.T_varbinary && odkuBinaryString(want.Oid):
 		return true
 	case got.Oid == want.Oid && (got.Oid == types.T_float32 || got.Oid == types.T_float64):
 		return got.TypeSize() == want.TypeSize()

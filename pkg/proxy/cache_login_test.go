@@ -82,7 +82,8 @@ func TestConnCacheMatchesLoginWithinTenantLimit(t *testing.T) {
 	for _, backend := range []*loginTestBackend{firstEnabled, firstBase, secondEnabled, collationBackend} {
 		require.True(t, cache.Push(tenantBucket, backend))
 	}
-	require.False(t, cache.Push(tenantBucket, newBackend(otherRole)))
+	// A return to a full profile cannot displace the other profiles.
+	require.False(t, cache.Push(tenantBucket, newBackend(enabled)))
 	require.Equal(t, 4, cache.Count())
 	require.Equal(t, 4, resetCalls)
 

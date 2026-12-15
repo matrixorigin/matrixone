@@ -439,6 +439,7 @@ func TestMigrationPinsMultiStatementDefault(t *testing.T) {
 	} {
 		t.Run(packet, func(t *testing.T) {
 			src, wire := newScalarSQLTestSession(t, 59)
+			src.GetResponser().SetU32(CAPABILITY, CLIENT_PROTOCOL_41|CLIENT_MULTI_STATEMENTS)
 			src.gSysVars.Set("lock_wait_timeout", int64(33))
 			rt := &Routine{mc: newMigrateController()}
 			rt.setSession(src)

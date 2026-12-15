@@ -2732,10 +2732,18 @@ func TestClientConnCacheCheckoutFallback(t *testing.T) {
 
 // handshakeCacheWireBackend feeds a greeting and login OK to the normal
 // backend handshake. The capability bits are set only on the wire response.
+// Match the username, charset and net.Pipe origin in makeMinimalClientHandshakeResp.
+func minimalCacheLogin(capability uint32) cacheLoginIdentity {
+	return cacheLoginIdentity{
+		principal: "u", originIP: net.IP(nil).String(),
+		collationID: 45, capability: capability,
+	}
+}
+
 func handshakeCacheWireBackend(t *testing.T, capability uint32) (*serverConn, net.Conn) {
 	t.Helper()
 	sc, peer := newCacheWireBackend(t, 0)
-	sc.cnServer = &CNServer{connID: sc.mysqlProto.ConnectionID()}
+	sc.cnServer = &CNServer{connID: sc.mysqlProto.ConnectionID(), login: minimalCacheLogin(capability)}
 	login := makeMinimalClientHandshakeResp(1, capability)
 	greeting := sc.mysqlProto.MakeHandshakePayload()
 	header := binary.LittleEndian.AppendUint32(nil, uint32(len(greeting)))
@@ -2935,6 +2943,11 @@ func TestClientConnCachedLoginSequence(t *testing.T) {
 				// CLIENT_TRANSACTIONS has no effect on the 4.1 OK layout.
 				const capabilities = frontend.CLIENT_PROTOCOL_41 | frontend.CLIENT_SECURE_CONNECTION
 				backend, peer := newCacheWireBackend(t, capabilities|frontend.CLIENT_TRANSACTIONS)
+				loginProfile := minimalCacheLogin(capabilities)
+				if tc.authSwitch {
+					loginProfile.capability |= frontend.CLIENT_PLUGIN_AUTH
+				}
+				backend.cnServer = &CNServer{connID: backend.mysqlProto.ConnectionID(), login: loginProfile}
 				backend.SetConnResponse(cacheWireOK(0x0a10)[4:])
 				label := newLabelInfo(Tenant(frontend.GetDefaultTenant()), nil)
 				key, err := label.getHash()

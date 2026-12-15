@@ -220,6 +220,21 @@ func TestReadOnlyTransactionUnsupportedVariables(t *testing.T) {
 	require.NoError(t, unsupportedReadOnlyVariableSetting(ses, ec, "transaction_read_only", int64(1)))
 }
 
+func TestReadOnlyTransactionBooleanAssignments(t *testing.T) {
+	ses, wire := newScalarSQLTestSession(t, 62)
+	for _, sql := range []string{
+		"set session transaction_read_only = true",
+		"set session transaction_read_only = (1 = 1)",
+		"set session tx_read_only = true",
+	} {
+		_, err := scalarSQLRequest(t, ses, wire, COM_QUERY, []byte(sql))
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrNotSupported), "%s: %v", sql, err)
+	}
+	scalarSQL(t, ses, wire, "set session transaction_read_only = false")
+	scalarSQL(t, ses, wire, "set session transaction_read_only = default")
+	scalarSQL(t, ses, wire, "set @transaction_read_only = true")
+}
+
 func TestTransactionAdmissionUnsupportedBoundaries(t *testing.T) {
 	ses := readOnlyTestSession()
 	ses.txnHandler.readOnly = false

@@ -1224,7 +1224,9 @@ func TestSessionLockWaitTimeoutPreservesExplicitTxn(t *testing.T) {
 			stmt, err := mysql.ParseOne(context.Background(), sql, 1)
 			require.NoError(t, err)
 			defer stmt.Free()
-			require.True(t, NeedToBeCommittedInActiveTransaction(stmt))
+			// Only an actual OFF-to-ON transition in SetAutocommit commits.
+			// The SET statement itself cannot commit an existing transaction.
+			require.False(t, NeedToBeCommittedInActiveTransaction(stmt))
 		})
 	}
 }
@@ -1256,7 +1258,7 @@ func TestMixedLockWaitTimeoutSetErrorPreservesExplicitTxn(t *testing.T) {
 	ec := newTestExecCtx(ctx, ctrl)
 	ec.ses = ses
 	ec.stmt = stmt
-	ec.txnOpt = FeTxnOption{autoCommit: true}
+	ec.txnOpt = FeTxnOption{autoCommit: true, statementRollbackReady: true}
 
 	// Model the error returned by the second assignment after SET has started.
 	setErr := ses.SetSessionSysVar(ctx, "nonexistent_sysvar", int64(1))
