@@ -40,6 +40,9 @@ type definitionFingerprintBody struct {
 	SDKVersion              string           `json:"sdk_version"`
 	ArgTypes                []TypeDescriptor `json:"arg_types,omitempty"`
 	ReturnType              *TypeDescriptor  `json:"return_type,omitempty"`
+	// ReturnTypes replaces ReturnType for a function that returns several
+	// values.
+	ReturnTypes []TypeDescriptor `json:"return_types,omitempty"`
 }
 
 // DefinitionFingerprint computes the canonical current Python definition
@@ -51,7 +54,7 @@ func DefinitionFingerprint(
 	handler, mode, nullPolicy, abiContract, adapterVersion string,
 	artifactDigest, environmentDigest, sdkVersion string,
 	args []TypeDescriptor,
-	returnType TypeDescriptor,
+	returns []TypeDescriptor,
 ) (string, error) {
 	if definitionSchemaVersion <= 0 || handler == "" ||
 		mode == "" || nullPolicy == "" || abiContract == "" ||
@@ -64,8 +67,13 @@ func DefinitionFingerprint(
 			return "", errutil.Wrapf(err, "argument descriptor %d", index)
 		}
 	}
-	if err := returnType.Validate(); err != nil {
-		return "", errutil.Wrapf(err, "return descriptor")
+	if len(returns) == 0 {
+		return "", udferr.Newf("python definition fingerprint has no return descriptor")
+	}
+	for index, descriptor := range returns {
+		if err := descriptor.Validate(); err != nil {
+			return "", errutil.Wrapf(err, "return descriptor %d", index)
+		}
 	}
 	body := definitionFingerprintBody{
 		DefinitionSchemaVersion: definitionSchemaVersion,
@@ -78,7 +86,11 @@ func DefinitionFingerprint(
 		EnvironmentDigest:       environmentDigest,
 		SDKVersion:              sdkVersion,
 		ArgTypes:                args,
-		ReturnType:              &returnType,
+	}
+	if len(returns) == 1 {
+		body.ReturnType = &returns[0]
+	} else {
+		body.ReturnTypes = returns
 	}
 	canonical, err := json.Marshal(body)
 	if err != nil {

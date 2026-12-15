@@ -252,12 +252,17 @@ type Invocation struct {
 	// Function identity and revision are copied from the typed plan. They are
 	// part of the execution grant sent to the worker; the runtime never
 	// resolves a function name or latest revision.
-	FunctionRef    FunctionRef
-	Language       string
-	Handler        string
-	Source         string
-	Args           []types.Type
-	ReturnType     types.Type
+	FunctionRef FunctionRef
+	Language    string
+	Handler     string
+	Source      string
+	Args        []types.Type
+	ReturnType  types.Type
+	// ReturnTypes is every value of a function that returns several, nil
+	// otherwise. The invocation yields value ValueIndex (1-based), whose type
+	// is ReturnType.
+	ReturnTypes    []types.Type
+	ValueIndex     int
 	Inputs         []*vector.Vector
 	Length         int
 	Mode           string
@@ -395,12 +400,15 @@ type RuntimeStatusProvider interface {
 // source; a runtime with an ArtifactResolver must resolve the same immutable
 // artifact digest before sending source to the worker.
 type RoutineDefinition struct {
-	Language                string
-	AccountID               uint64
-	Handler                 string
-	Source                  string
-	Args                    []types.Type
-	ReturnType              types.Type
+	Language   string
+	AccountID  uint64
+	Handler    string
+	Source     string
+	Args       []types.Type
+	ReturnType types.Type
+	// ReturnTypes replaces ReturnType for a function that returns several
+	// values.
+	ReturnTypes             []types.Type
 	Mode                    string
 	NullPolicy              string
 	ABIContract             string
