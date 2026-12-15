@@ -15,8 +15,6 @@
 package function
 
 import (
-	"bytes"
-	"compress/flate"
 	"compress/zlib"
 	"encoding/binary"
 	"io"
@@ -123,54 +121,38 @@ func compressedOriginalLength(data []byte, maxResultSize int) (uint32, error) {
 	return originalLen, nil
 }
 
-func readCompressed(reader io.ReadCloser, maxResultSize int) ([]byte, error) {
-	buf := mysqlCompressBuffer{max: maxResultSize}
-	_, readErr := io.Copy(&buf, reader)
-	closeErr := reader.Close()
-	if readErr != nil {
-		return nil, readErr
-	}
-	if closeErr != nil {
-		return nil, closeErr
-	}
-	return buf.data, nil
-}
-
-func mysqlUncompress(data []byte, maxResultSize int) ([]byte, error) {
+func (d *compressionFrameDecoder) decodeZlib(data []byte, maxResultSize int) ([]byte, error) {
 	if len(data) == 0 {
 		return []byte{}, nil
 	}
-	originalLen, err := compressedOriginalLength(data, maxResultSize)
+	// Avoid allocating a zlib reader for raw frames with an invalid zlib header.
+	if len(data) < 6 || data[4]&0x0f != 8 || data[4]>>4 > 7 || binary.BigEndian.Uint16(data[4:6])%31 != 0 {
+		return nil, zlib.ErrHeader
+	}
+	originalLen, err := compressedOriginalLength(data, min(maxResultSize, types.MaxBlobLen))
 	if err != nil {
 		return nil, err
 	}
-	reader, err := zlib.NewReader(bytes.NewReader(data[4:]))
-	if err != nil {
-		return nil, err
-	}
-	// zlib's uncompress() treats the stored length as destination capacity and
-	// updates it to the actual output length. Match that MySQL behavior: shorter
-	// valid output is accepted, but output larger than the advertised length is
-	// rejected by the bounded writer.
-	return readCompressed(reader, int(originalLen))
-}
 
-func legacyMatrixOneUncompress(data []byte, maxResultSize int) ([]byte, error) {
-	if len(data) == 0 {
-		return []byte{}, nil
+	d.src.Reset(data[4:])
+	if d.zlibReader == nil {
+		d.zlibReader, err = zlib.NewReader(&d.src)
+	} else {
+		err = d.zlibReader.(zlib.Resetter).Reset(&d.src, nil)
 	}
-	originalLen, err := compressedOriginalLength(data, maxResultSize)
 	if err != nil {
 		return nil, err
 	}
-	decompressed, err := readCompressed(flate.NewReader(bytes.NewReader(data[4:])), int(originalLen))
+	decoded, err := d.readFrame(d.zlibReader, int(originalLen))
 	if err != nil {
 		return nil, err
 	}
-	if len(decompressed) != int(originalLen) {
+	// MySQL's single dot after a stream ending in a space is part of the frame.
+	remaining := d.src.Len()
+	if remaining != 0 && !(remaining == 1 && data[len(data)-2] == ' ' && data[len(data)-1] == '.') {
 		return nil, io.ErrUnexpectedEOF
 	}
-	return decompressed, nil
+	return decoded, nil
 }
 
 // Compress implements MySQL's 4-byte little-endian length prefix followed by
@@ -182,46 +164,17 @@ func Compress(parameters []*vector.Vector, result vector.FunctionResultWrapper, 
 	}, selectList)
 }
 
-// Uncompress also accepts the length-prefixed raw DEFLATE streams produced
-// by earlier MatrixOne versions. Both decoders bound output before appending.
+// Uncompress decodes MySQL zlib frames and falls back to the released raw format.
 func Uncompress(parameters []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int, selectList *FunctionSelectList) error {
+	var decoder compressionFrameDecoder
+	defer decoder.close()
 	return opUnaryBytesToBytesWithNullOnError(parameters, result, length, func(data []byte) ([]byte, error) {
-		decoded, err := mysqlUncompress(data, types.MaxBlobLen)
+		decoded, err := decoder.decodeZlib(data, types.MaxBlobLen)
 		if err != nil {
-			return legacyMatrixOneUncompress(data, types.MaxBlobLen)
+			return decoder.decodeRaw(data, types.MaxBlobLen)
 		}
 		return decoded, nil
 	}, selectList)
-}
-
-// uncompressLegacy retains the release's single raw-DEFLATE Read. In
-// particular, it returns NULL for empty input and can return the advertised
-// prefix without reading the rest of the stream.
-func uncompressLegacy(parameters []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int, selectList *FunctionSelectList) error {
-	return opUnaryBytesToBytesWithNullOnError(parameters, result, length, readReleasedCompressed, selectList)
-}
-
-func readReleasedCompressed(data []byte) ([]byte, error) {
-	if len(data) < 5 {
-		return nil, io.ErrUnexpectedEOF
-	}
-	originalLen := binary.LittleEndian.Uint32(data[:4])
-	// A single Go 1.26 flate Read returns at most one 32 KiB history
-	// window. Larger lengths could only have failed the release's n check.
-	if originalLen > 32<<10 {
-		return nil, io.ErrUnexpectedEOF
-	}
-	reader := flate.NewReader(bytes.NewReader(data[4:]))
-	decompressed := make([]byte, originalLen)
-	n, err := reader.Read(decompressed)
-	_ = reader.Close()
-	if err != nil && err != io.EOF {
-		return nil, err
-	}
-	if n != len(decompressed) {
-		return nil, io.ErrUnexpectedEOF
-	}
-	return decompressed, nil
 }
 
 func UncompressedLength(parameters []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int, selectList *FunctionSelectList) error {

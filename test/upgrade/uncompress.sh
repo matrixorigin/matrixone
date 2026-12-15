@@ -1,0 +1,63 @@
+#!/usr/bin/env bash
+# Run on an isolated cluster. See docs/cn/uncompress_upgrade_42.md.
+set -euo pipefail
+
+phase=${1:?expected seed, upgrade or verify followed by mysql client options}
+shift
+client=(mysql "$@" --batch --raw --skip-column-names)
+sql() { "${client[@]}" -D uncompress_upgrade -e "$1"; }
+expect() {
+    local actual
+    actual=$(sql "$1")
+    if [[ $actual != "$2" ]]; then
+        printf '%s\nexpected [%s], got [%s]\n' "$1" "$2" "$actual" >&2
+        exit 1
+    fi
+}
+
+# An index hint alone does not prove which access path was used.
+check_reads() {
+    local query plan
+    for hint in FORCE IGNORE; do
+        query="SELECT id FROM frames $hint INDEX (ix_n) WHERE n=40000 ORDER BY id"
+        plan=$(sql "EXPLAIN $query")
+        if [[ $hint == FORCE ]]; then
+            grep -F 'Index Table Scan on frames.ix_n' <<<"$plan"
+        else
+            grep -F 'Table Scan on uncompress_upgrade.frames' <<<"$plan"
+        fi
+        expect "$query" "$1"
+    done
+}
+
+case $phase in
+    seed)
+        "${client[@]}" -e 'SELECT VERSION()' | grep -F 'MatrixOne-v4.2.9'
+        "${client[@]}" -e 'CREATE DATABASE uncompress_upgrade'
+        sql "CREATE TABLE frames (
+            id INT PRIMARY KEY, payload BLOB,
+            n BIGINT GENERATED ALWAYS AS (OCTET_LENGTH(UNCOMPRESS(payload))) STORED,
+            KEY ix_n (n));
+            INSERT INTO frames (id,payload) VALUES
+            (1,COMPRESS(REPEAT('A',40000))),(2,COMPRESS('abc')),(3,NULL),(4,UNHEX('0100000007'));"
+        expect 'SELECT n FROM frames ORDER BY id' $'NULL\n3\nNULL\nNULL'
+        check_reads ''
+        exit 0
+        ;;
+    upgrade)
+        expect 'SELECT n,OCTET_LENGTH(UNCOMPRESS(payload)) FROM frames WHERE id=1' $'NULL\t40000'
+        # Replay the original raw frame for the persisted UNCOMPRESS overload.
+        sql 'INSERT INTO frames (id,payload) SELECT 5,payload FROM frames WHERE id=1'
+        check_reads 5
+        sql 'UPDATE frames SET payload=payload;
+             ALTER TABLE frames DROP INDEX ix_n;
+             CREATE INDEX ix_n ON frames(n);'
+        ;;
+    verify) ;;
+    *) echo 'expected seed, upgrade or verify' >&2; exit 2 ;;
+esac
+
+expect 'SELECT n FROM frames IGNORE INDEX (ix_n) ORDER BY id' $'40000\n3\nNULL\nNULL\n40000'
+expect 'SELECT COUNT(*) FROM frames IGNORE INDEX (ix_n)
+        WHERE NOT (n <=> OCTET_LENGTH(UNCOMPRESS(payload)))' 0
+check_reads $'1\n5'

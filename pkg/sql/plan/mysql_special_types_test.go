@@ -419,6 +419,7 @@ func TestMySQLSpecialOrderTypeReversibility(t *testing.T) {
 	require.False(t, mysqlSpecialOrderTypeReversible(duplicateEnum))
 	require.True(t, mysqlSpecialOrderTypeReversible(set))
 	require.False(t, mysqlSpecialOrderTypeReversible(ambiguousSet))
+	require.False(t, mysqlSpecialOrderTypeReversible(&plan.Type{Id: int32(types.T_uint64), Enumvalues: "a,A", EnumCollation: types.EnumCollationGeneralCI}))
 	require.False(t, mysqlSpecialOrderTypeReversible(&plan.Type{Id: int32(types.T_varchar)}))
 	require.False(t, mysqlSpecialOrderTypeReversible(&plan.Type{Id: int32(types.T_enum), Enumvalues: "K,K"}))
 	require.True(t, mysqlSpecialOrderTypeReversible(&plan.Type{Id: int32(types.T_enum), Enumvalues: "ɤ,Ɤ"}))

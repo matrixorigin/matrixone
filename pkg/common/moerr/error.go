@@ -1124,6 +1124,12 @@ func NewDataTruncatedf(ctx context.Context, typ string, format string, args ...a
 	return newError(ctx, ErrDataTruncated, typ, msg)
 }
 
+// NewAssignmentValueTruncated returns a statement error with MySQL diagnostic
+// 1265/01000 using the same error code as ENUM and SET assignment truncation.
+func NewAssignmentValueTruncated(ctx context.Context, message string) *Error {
+	return newError(ctx, ErrEnumSetValueTruncated, message)
+}
+
 func NewEnumSetValueTruncated(ctx context.Context, message string) *Error {
 	return newError(ctx, ErrEnumSetValueTruncated, message)
 }

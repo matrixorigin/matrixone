@@ -821,7 +821,7 @@ func initQuoteTestCase() []tcTemp {
 					[]bool{false, false, false}),
 			},
 			expect: NewFunctionTestResult(types.T_varchar.ToType(), false,
-				[]string{"'Don''t'", "'It''s'", "'O''Brien'"},
+				[]string{"'Don\\'t'", "'It\\'s'", "'O\\'Brien'"},
 				[]bool{false, false, false}),
 		},
 		{
@@ -843,7 +843,7 @@ func initQuoteTestCase() []tcTemp {
 					[]bool{false, false, false}),
 			},
 			expect: NewFunctionTestResult(types.T_varchar.ToType(), false,
-				[]string{"'line1\\nline2'", "'tab\\ttest'", "'null\\0byte'"},
+				[]string{"'line1\nline2'", "'tab\ttest'", "'null\\0byte'"},
 				[]bool{false, false, false}),
 		},
 		{
@@ -865,8 +865,8 @@ func initQuoteTestCase() []tcTemp {
 					[]bool{true}),
 			},
 			expect: NewFunctionTestResult(types.T_varchar.ToType(), false,
-				[]string{""},
-				[]bool{true}),
+				[]string{"NULL"},
+				[]bool{false}),
 		},
 		{
 			info: "test quote with carriage return",
@@ -876,7 +876,7 @@ func initQuoteTestCase() []tcTemp {
 					[]bool{false}),
 			},
 			expect: NewFunctionTestResult(types.T_varchar.ToType(), false,
-				[]string{"'line1\\rline2'"},
+				[]string{"'line1\rline2'"},
 				[]bool{false}),
 		},
 		{
@@ -899,9 +899,47 @@ func TestQuote(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	for _, tc := range testCases {
 		fcTC := NewFunctionTestCase(proc, tc.inputs, tc.expect, Quote)
-		s, info := fcTC.Run()
+		s, info := fcTC.RunAndFree()
 		require.True(t, s, fmt.Sprintf("case is '%s', err info is '%s'", tc.info, info))
 	}
+}
+
+func TestQuoteBindings(t *testing.T) {
+	ctx := context.Background()
+	proc := testutil.NewProcess(t)
+	varchar := types.T_varchar.ToType()
+	const releasedID int64 = 356 << 32
+	for i, typ := range []types.T{types.T_varchar, types.T_char, types.T_text} {
+		bound, err := GetFunctionByName(ctx, "quote", []types.Type{typ.ToType()})
+		require.NoError(t, err)
+		stored := releasedID | int64(i)
+		require.Equal(t, stored+3, bound.GetEncodedOverloadID())
+
+		input := NewFunctionTestInput(typ.ToType(),
+			[]string{"", "\n", "a'b", "a\x00b", "\x1a", "ab", "\xff", "\r\t", "\\"},
+			[]bool{true, false, false, false, false, false, false, false, false})
+		check := func(id int64, want []string, null bool) {
+			t.Helper()
+			ov, err := GetFunctionById(ctx, id)
+			require.NoError(t, err)
+			nulls := make([]bool, len(want))
+			nulls[0] = null
+			expected := NewFunctionTestResult(varchar, false, want, nulls)
+			tc := NewFunctionTestCase(proc, []FunctionTestInput{input}, expected, fEvalFn(ov.newOp()))
+			ok, info := tc.RunAndFree()
+			require.True(t, ok, "QUOTE id %d: %s", id, info)
+		}
+		check(stored, []string{"", "'\\n'", "'a''b'", "'a\\0b'", "'\\Z'", "'ab'", "'\ufffd'", "'\\r\\t'", "'\\\\'"}, true)
+		check(bound.GetEncodedOverloadID(), []string{"NULL", "'\n'", "'a\\'b'", "'a\\0b'", "'\\Z'", "'ab'", "'\xff'", "'\r\t'", "'\\\\'"}, false)
+	}
+
+	for _, typ := range []types.T{types.T_any, types.T_int64} {
+		bound, err := GetFunctionByName(ctx, "quote", []types.Type{typ.ToType()})
+		require.NoError(t, err)
+		require.Equal(t, releasedID+3, bound.GetEncodedOverloadID())
+	}
+	_, err := GetFunctionByName(ctx, "quote", nil)
+	require.Error(t, err)
 }
 
 // SOUNDEX

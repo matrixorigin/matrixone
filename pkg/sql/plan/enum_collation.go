@@ -158,15 +158,16 @@ func makeEnumType(ctx context.Context, members []string, identity uint32) (plan.
 	}, nil
 }
 
-// WalkEnumDuplicates visits all but the last member of each equal-key group
+// WalkEnumSetDuplicates visits all but the last member of each equal-key group
 // in declaration order. A visitor may stop early after finding a duplicate.
-func WalkEnumDuplicates(typ plan.Type, check func() error, visit func(string) (bool, error)) error {
-	if typ.Id != int32(types.T_enum) || typ.EnumCollation == types.EnumCollationLegacy {
+func WalkEnumSetDuplicates(typ plan.Type, check func() error, visit func(string) (bool, error)) error {
+	if typ.EnumCollation == types.EnumCollationLegacy || (typ.Id != int32(types.T_enum) && !isSetPlanType(&typ)) {
 		return nil
 	}
 	if err := check(); err != nil {
 		return err
 	}
+	// SET uses the comma-separated encoding shared with unframed ENUMs.
 	members, err := types.DecodeEnumMembers(typ.Enumvalues, typ.EnumEncoding)
 	if err != nil {
 		return err

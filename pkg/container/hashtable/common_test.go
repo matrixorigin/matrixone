@@ -534,3 +534,26 @@ func TestStringHashMapMultiSegmentGrowthPreservesEntries(t *testing.T) {
 		require.Equalf(t, values[i], found[i], "key index %d", i)
 	}
 }
+
+func TestSmallInitialHashMapsGrowWithoutRenumbering(t *testing.T) {
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	defer func() { require.Zero(t, mp.CurrNB()) }()
+	var ints Int64HashMap
+	require.NoError(t, ints.InitWithCapacity(mp, nil, 1))
+	defer ints.Free()
+	var strs StringHashMap
+	require.NoError(t, strs.InitWithCapacity(mp, nil, 3))
+	defer strs.Free()
+	require.Less(t, ints.cellCnt, uint64(kInitialCellCnt))
+	require.Less(t, strs.cellCnt, uint64(kInitialCellCnt))
+	// Force repeated growth past the default capacity, then probe in reverse.
+	for i := 1; i <= 2*kInitialCellCnt; i++ {
+		id := min(i, 2*kInitialCellCnt+1-i)
+		var a, b [1]uint64
+		require.NoError(t, ints.InsertBatch(1, []uint64{uint64(id)}, nil, a[:]))
+		require.NoError(t, strs.InsertStringBatch(make([][3]uint64, 1), [][]byte{padStringHashMapKey(strconv.AppendInt(nil, int64(id), 10))}, b[:]))
+		require.Equal(t, uint64(id), a[0])
+		require.Equal(t, a, b)
+	}
+}

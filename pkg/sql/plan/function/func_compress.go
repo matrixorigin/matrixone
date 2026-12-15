@@ -79,40 +79,76 @@ func compressVector(parameters []*vector.Vector, result vector.FunctionResultWra
 	}, selectList)
 }
 
-// UncompressV2 reads a complete V1 or V2 stream into a binary SQL value.
-func UncompressV2(parameters []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int, selectList *FunctionSelectList) error {
-	var src bytes.Reader
-	var dst bytes.Buffer
-	var reader io.ReadCloser
-	defer func() {
-		if reader != nil {
-			_ = reader.Close()
-		}
-	}()
-
+// uncompressLegacy reads the raw frame shared by released UNCOMPRESS and UNCOMPRESS_V2.
+func uncompressLegacy(parameters []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int, selectList *FunctionSelectList) error {
+	var decoder compressionFrameDecoder
+	defer decoder.close()
 	return opUnaryBytesToBytesWithNullOnError(parameters, result, length, func(data []byte) ([]byte, error) {
-		if len(data) < 5 {
-			return nil, io.ErrUnexpectedEOF
-		}
-		size := int64(binary.LittleEndian.Uint32(data))
-		if size > types.MaxBlobLen {
-			return nil, io.ErrShortBuffer
-		}
-
-		src.Reset(data[4:])
-		if reader == nil {
-			reader = flate.NewReader(&src)
-		} else if err := reader.(flate.Resetter).Reset(&src, nil); err != nil {
-			return nil, err
-		}
-		dst.Reset()
-		n, err := dst.ReadFrom(io.LimitReader(reader, size+1))
-		if err != nil {
-			return nil, err
-		}
-		if n != size || src.Len() != 0 {
-			return nil, io.ErrUnexpectedEOF
-		}
-		return dst.Bytes(), nil
+		return decoder.decodeRaw(data, types.MaxBlobLen)
 	}, selectList)
+}
+
+// The decoder owns its readers and scratch space for one vector call.
+type compressionFrameDecoder struct {
+	src        bytes.Reader
+	dst        []byte
+	probe      [1]byte
+	rawReader  io.ReadCloser
+	zlibReader io.ReadCloser
+}
+
+func (d *compressionFrameDecoder) close() {
+	if d.rawReader != nil {
+		_ = d.rawReader.Close()
+	}
+	if d.zlibReader != nil {
+		_ = d.zlibReader.Close()
+	}
+}
+
+func (d *compressionFrameDecoder) decodeRaw(data []byte, maxResultSize int) ([]byte, error) {
+	if len(data) < 5 {
+		return nil, io.ErrUnexpectedEOF
+	}
+	declared := binary.LittleEndian.Uint32(data)
+	if maxResultSize < 0 || declared > types.MaxBlobLen || uint64(declared) > uint64(maxResultSize) {
+		return nil, io.ErrShortBuffer
+	}
+
+	d.src.Reset(data[4:])
+	if d.rawReader == nil {
+		d.rawReader = flate.NewReader(&d.src)
+	} else if err := d.rawReader.(flate.Resetter).Reset(&d.src, nil); err != nil {
+		return nil, err
+	}
+	decoded, err := d.readFrame(d.rawReader, int(declared))
+	if err == nil && d.src.Len() != 0 {
+		return nil, io.ErrUnexpectedEOF
+	}
+	return decoded, err
+}
+
+func (d *compressionFrameDecoder) readFrame(reader io.Reader, size int) ([]byte, error) {
+	// Grow only as the stream produces bytes. The header is untrusted.
+	var n, read int
+	var err error
+	for n < size && err == nil {
+		if n == len(d.dst) {
+			buf := make([]byte, max(bytes.MinRead, 2*n))
+			copy(buf, d.dst)
+			d.dst = buf
+		}
+		read, err = reader.Read(d.dst[n:min(len(d.dst), size)])
+		n += read
+	}
+	// A full buffer does not prove EOF. Probe without growing it, including
+	// for empty frames, and reject any additional output.
+	if err == nil {
+		read, err = reader.Read(d.probe[:])
+		n += read
+	}
+	if err != io.EOF || n != size {
+		return nil, io.ErrUnexpectedEOF
+	}
+	return d.dst[:n], nil
 }

@@ -736,7 +736,7 @@ func (s *Scope) AlterTableInplace(c *Compile) error {
 		}
 	}
 
-	if err = c.validateAlterEnumDomains(qry); err != nil {
+	if err = c.validateAlterEnumSetDomains(qry); err != nil {
 		return err
 	}
 
@@ -2688,7 +2688,7 @@ func (s *Scope) CreateIndex(c *Compile) error {
 		return err
 	}
 	if !c.proc.IncrStatementDisabled() {
-		if err = c.validateEnumDomains(qry.TableDef.Cols); err != nil {
+		if err = c.validateEnumSetDomains(qry.TableDef.Cols); err != nil {
 			return err
 		}
 	}
@@ -3003,7 +3003,7 @@ func (s *Scope) DropIndex(c *Compile) error {
 	// old tabledef
 	oldTableDef := r.GetTableDef(c.proc.Ctx)
 	if !c.proc.IncrStatementDisabled() {
-		if err = c.validateEnumDomains(oldTableDef.Cols); err != nil {
+		if err = c.validateEnumSetDomains(oldTableDef.Cols); err != nil {
 			return err
 		}
 	}

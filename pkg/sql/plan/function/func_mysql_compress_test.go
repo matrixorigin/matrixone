@@ -32,6 +32,8 @@ import (
 )
 
 func TestMySQLCompressFormatAndRoundTrip(t *testing.T) {
+	var decoder compressionFrameDecoder
+	t.Cleanup(decoder.close)
 	incompressible := make([]byte, 1<<18)
 	_, err := rand.New(rand.NewSource(1)).Read(incompressible)
 	require.NoError(t, err)
@@ -53,7 +55,7 @@ func TestMySQLCompressFormatAndRoundTrip(t *testing.T) {
 		require.NoError(t, reader.Close())
 		require.Equal(t, input, decoded)
 
-		roundTrip, err := mysqlUncompress(compressed, types.MaxBlobLen)
+		roundTrip, err := decoder.decodeZlib(compressed, types.MaxBlobLen)
 		require.NoError(t, err)
 		require.Equal(t, input, roundTrip)
 	}
@@ -61,12 +63,14 @@ func TestMySQLCompressFormatAndRoundTrip(t *testing.T) {
 	empty, err := mysqlCompress(nil, types.MaxBlobLen)
 	require.NoError(t, err)
 	require.Empty(t, empty)
-	decoded, err := mysqlUncompress(empty, types.MaxBlobLen)
+	decoded, err := decoder.decodeZlib(empty, types.MaxBlobLen)
 	require.NoError(t, err)
 	require.Empty(t, decoded)
 }
 
 func TestMySQLCompressBufferBoundaries(t *testing.T) {
+	var decoder compressionFrameDecoder
+	t.Cleanup(decoder.close)
 	random := rand.New(rand.NewSource(2))
 	for _, size := range []int{0, 1, 2, 3, 4, 31, 32, 33, 255, 256, 257, (32 << 10) - 1, 32 << 10, (32 << 10) + 1} {
 		input := make([]byte, size)
@@ -75,7 +79,7 @@ func TestMySQLCompressBufferBoundaries(t *testing.T) {
 
 		compressed, err := mysqlCompress(input, types.MaxBlobLen)
 		require.NoError(t, err)
-		decoded, err := mysqlUncompress(compressed, types.MaxBlobLen)
+		decoded, err := decoder.decodeZlib(compressed, types.MaxBlobLen)
 		require.NoError(t, err)
 		require.Equal(t, input, decoded)
 
@@ -90,13 +94,15 @@ func TestMySQLCompressBufferBoundaries(t *testing.T) {
 }
 
 func TestMySQLCompressPreservesTrailingSpace(t *testing.T) {
+	var decoder compressionFrameDecoder
+	t.Cleanup(decoder.close)
 	// The Adler-32 checksum for this input ends in 0x20. MySQL appends a dot
 	// so a CHAR column cannot trim that byte from the zlib stream.
 	compressed, err := mysqlCompress([]byte{0x1f}, types.MaxBlobLen)
 	require.NoError(t, err)
 	require.Equal(t, []byte{' ', '.'}, compressed[len(compressed)-2:])
 
-	decoded, err := mysqlUncompress(compressed, types.MaxBlobLen)
+	decoded, err := decoder.decodeZlib(compressed, types.MaxBlobLen)
 	require.NoError(t, err)
 	require.Equal(t, []byte{0x1f}, decoded)
 }
@@ -130,6 +136,8 @@ func TestMySQLCompressFailuresAreBounded(t *testing.T) {
 }
 
 func TestMySQLUncompressRejectsInvalidAndOversizedInput(t *testing.T) {
+	var decoder compressionFrameDecoder
+	t.Cleanup(decoder.close)
 	valid, err := mysqlCompress([]byte("abc"), types.MaxBlobLen)
 	require.NoError(t, err)
 
@@ -152,87 +160,65 @@ func TestMySQLUncompressRejectsInvalidAndOversizedInput(t *testing.T) {
 		invalid = append(invalid, valid[:cut])
 	}
 	for _, input := range invalid {
-		_, err = mysqlUncompress(input, types.MaxBlobLen)
+		_, err = decoder.decodeZlib(input, types.MaxBlobLen)
 		require.Error(t, err)
 	}
-	_, err = mysqlUncompress(valid, -1)
+	_, err = decoder.decodeZlib(valid, -1)
 	require.Error(t, err)
 }
 
-func TestMySQLUncompressLengthIsCapacity(t *testing.T) {
+func TestMySQLUncompressRequiresExactLengthAndEOF(t *testing.T) {
 	fixture := []byte{3, 0, 0, 0, 0x78, 0x9c, 0x4b, 0x4c, 0x4a, 0x06, 0x00, 0x02, 0x4d, 0x01, 0x27}
-	for _, advertised := range []uint32{3, 4, 1 << 26, 0xc0000003} {
-		input := append([]byte(nil), fixture...)
-		binary.LittleEndian.PutUint32(input[:4], advertised)
-		decoded, err := mysqlUncompress(input, types.MaxBlobLen)
-		require.NoError(t, err)
-		require.Equal(t, []byte("abc"), decoded)
-		if advertised == 1<<26 {
-			require.Less(t, cap(decoded), 1024, "advertised capacity must not be eagerly allocated")
-		}
-	}
-
-	emptyStream := []byte{0x78, 0x9c, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01}
-	for _, advertised := range []uint32{0, 1} {
-		input := make([]byte, 4, 4+len(emptyStream))
+	var decoder compressionFrameDecoder
+	t.Cleanup(decoder.close)
+	for _, advertised := range []uint32{4, types.MaxBlobLen} {
+		input := bytes.Clone(fixture)
 		binary.LittleEndian.PutUint32(input, advertised)
-		input = append(input, emptyStream...)
-		decoded, err := mysqlUncompress(input, types.MaxBlobLen)
-		require.NoError(t, err)
-		require.Empty(t, decoded)
+		_, err := decoder.decodeZlib(input, types.MaxBlobLen)
+		require.Error(t, err)
+		require.Less(t, len(decoder.dst), 1024, "advertised size must not be eagerly allocated")
 	}
-
-	withTrailingGarbage := append(append([]byte(nil), fixture...), 0)
-	decoded, err := mysqlUncompress(withTrailingGarbage, types.MaxBlobLen)
+	masked := bytes.Clone(fixture)
+	binary.LittleEndian.PutUint32(masked, 0xc0000003)
+	decoded, err := decoder.decodeZlib(masked, types.MaxBlobLen)
 	require.NoError(t, err)
 	require.Equal(t, []byte("abc"), decoded)
 
-	withSecondStream := append(append([]byte(nil), fixture...), fixture[4:]...)
-	decoded, err = mysqlUncompress(withSecondStream, types.MaxBlobLen)
+	emptyFrame := []byte{0, 0, 0, 0, 0x78, 0x9c, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01}
+	decoded, err = decoder.decodeZlib(emptyFrame, types.MaxBlobLen)
+	require.NoError(t, err)
+	require.Empty(t, decoded)
+	emptyFrame[0] = 1
+	_, err = decoder.decodeZlib(emptyFrame, types.MaxBlobLen)
+	require.Error(t, err)
+
+	for _, suffix := range [][]byte{{0}, {'.'}, fixture[4:]} {
+		_, err = decoder.decodeZlib(append(bytes.Clone(fixture), suffix...), types.MaxBlobLen)
+		require.Error(t, err)
+	}
+	decoded, err = decoder.decodeZlib(fixture, types.MaxBlobLen)
 	require.NoError(t, err)
 	require.Equal(t, []byte("abc"), decoded)
-}
-
-type trackedReadCloser struct {
-	io.Reader
-	closeErr   error
-	closeCalls int
-}
-
-func (r *trackedReadCloser) Close() error {
-	r.closeCalls++
-	return r.closeErr
-}
-
-func TestReadCompressedClosesOnEveryTerminalPath(t *testing.T) {
-	closeFailure := errors.New("close failed")
-	reader := &trackedReadCloser{Reader: bytes.NewReader(nil), closeErr: closeFailure}
-	_, err := readCompressed(reader, 1)
-	require.ErrorIs(t, err, closeFailure)
-	require.Equal(t, 1, reader.closeCalls)
-
-	reader = &trackedReadCloser{Reader: bytes.NewReader([]byte{1})}
-	_, err = readCompressed(reader, 0)
-	require.ErrorIs(t, err, io.ErrShortWrite)
-	require.Equal(t, 1, reader.closeCalls)
 }
 
 func TestLegacyMatrixOneCompressedDataRemainsReadable(t *testing.T) {
+	var decoder compressionFrameDecoder
+	t.Cleanup(decoder.close)
 	legacy := []byte{3, 0, 0, 0, 0, 3, 0, 0xfc, 0xff, 'a', 'b', 'c', 3, 0}
-	decoded, err := legacyMatrixOneUncompress(legacy, types.MaxBlobLen)
+	decoded, err := decoder.decodeRaw(legacy, types.MaxBlobLen)
 	require.NoError(t, err)
 	require.Equal(t, []byte("abc"), decoded)
 
-	_, err = legacyMatrixOneUncompress([]byte{1, 2, 3, 4}, types.MaxBlobLen)
+	_, err = decoder.decodeRaw([]byte{1, 2, 3, 4}, types.MaxBlobLen)
 	require.Error(t, err)
 
 	longHeader := append([]byte(nil), legacy...)
 	binary.LittleEndian.PutUint32(longHeader[:4], 4)
-	_, err = legacyMatrixOneUncompress(longHeader, types.MaxBlobLen)
+	_, err = decoder.decodeRaw(longHeader, types.MaxBlobLen)
 	require.Error(t, err)
 
 	legacyHello := []byte{0x0b, 0, 0, 0, 0, 0x0b, 0, 0xf4, 0xff, 'H', 'e', 'l', 'l', 'o', ' ', 'W', 'o', 'r', 'l', 'd', 3, 0}
-	decoded, err = legacyMatrixOneUncompress(legacyHello, types.MaxBlobLen)
+	decoded, err = decoder.decodeRaw(legacyHello, types.MaxBlobLen)
 	require.NoError(t, err)
 	require.Equal(t, []byte("Hello World"), decoded)
 
@@ -241,7 +227,7 @@ func TestLegacyMatrixOneCompressedDataRemainsReadable(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, writer.Close())
 	oldEmpty := append(make([]byte, 4), rawEmpty.Bytes()...)
-	decoded, err = legacyMatrixOneUncompress(oldEmpty, types.MaxBlobLen)
+	decoded, err = decoder.decodeRaw(oldEmpty, types.MaxBlobLen)
 	require.NoError(t, err)
 	require.Empty(t, decoded)
 }
@@ -349,7 +335,7 @@ func TestMySQLCompressInputLimit(t *testing.T) {
 	vec, err := vector.NewConstBytes(types.T_blob.ToType(), input, 1, proc.Mp())
 	require.NoError(t, err)
 	defer vec.Free(proc.Mp())
-	require.True(t, compressionResult(t, proc, Compress, vec).IsNull(0))
+	require.True(t, compressionResult(t, proc, Compress, vec, types.T_blob.ToType()).IsNull(0))
 
 	frame, err := mysqlCompress(input[:types.MaxBlobLen], types.MaxBlobLen)
 	require.NoError(t, err)
@@ -390,7 +376,7 @@ func TestReleasedCompressionReaderBindings(t *testing.T) {
 	require.Equal(t, []int64{0, 0, 0, int64(mysqlCompressedLengthMask)}, vector.MustFixedColNoTypeCheck[int64](freshLength))
 
 	// The raw stream contains three bytes, but its header advertises two.
-	// The release reads a prefix while the fresh raw fallback checks the full stream.
+	// Both raw readers check the full stream.
 	shortRaw := "\x02\x00\x00\x00\x00\x03\x00\xfc\xffabc\x03\x00"
 	frameInput := testutil.NewVector(4, blob, proc.Mp(), false, []string{"", "abc", "abcd", shortRaw})
 	defer frameInput.Free(proc.Mp())
@@ -403,7 +389,7 @@ func TestReleasedCompressionReaderBindings(t *testing.T) {
 	require.True(t, legacyDecoded.IsNull(0))
 	require.True(t, legacyDecoded.IsNull(1))
 	require.True(t, legacyDecoded.IsNull(2))
-	require.Equal(t, "ab", string(legacyDecoded.GetBytesAt(3)))
+	require.True(t, legacyDecoded.IsNull(3))
 	freshDecoded, err := RunFunctionDirectly(proc, fresh.GetEncodedOverloadID(), []*vector.Vector{frameInput}, 4)
 	require.NoError(t, err)
 	defer freshDecoded.Free(proc.Mp())
@@ -422,18 +408,20 @@ func FuzzCompressedInputBounds(f *testing.F) {
 
 	const maxResultSize = 1 << 20
 	f.Fuzz(func(t *testing.T, input []byte) {
-		decoded, err := mysqlUncompress(input, maxResultSize)
+		var decoder compressionFrameDecoder
+		defer decoder.close()
+		decoded, err := decoder.decodeZlib(input, maxResultSize)
 		if err == nil {
 			require.LessOrEqual(t, len(decoded), maxResultSize)
 			if len(input) > 4 {
 				advertised := binary.LittleEndian.Uint32(input[:4]) & mysqlCompressedLengthMask
-				require.LessOrEqual(t, uint32(len(decoded)), advertised)
+				require.Equal(t, advertised, uint32(len(decoded)))
 			}
 		}
 
-		decoded, err = legacyMatrixOneUncompress(input, maxResultSize)
+		decoded, err = decoder.decodeRaw(input, maxResultSize)
 		if err == nil && len(input) > 4 {
-			advertised := binary.LittleEndian.Uint32(input[:4]) & mysqlCompressedLengthMask
+			advertised := binary.LittleEndian.Uint32(input[:4])
 			require.Equal(t, advertised, uint32(len(decoded)))
 			require.LessOrEqual(t, len(decoded), maxResultSize)
 		}

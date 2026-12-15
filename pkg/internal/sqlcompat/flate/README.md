@@ -6,7 +6,7 @@ bound expression. Each range below lists the ordinals in argument type order.
 | Function | Argument order | Released overloads | Fresh SQL overloads |
 | --- | --- | --- | --- |
 | COMPRESS | varchar, char, text, blob | 387/0–3, length-prefixed raw DEFLATE | 387/4–7, MySQL zlib |
-| UNCOMPRESS | blob, varchar, char, text | 388/0–3, one raw DEFLATE read | 388/4–7, MySQL zlib with a complete raw DEFLATE fallback |
+| UNCOMPRESS | blob, varchar, char, text | 388/0–3, complete raw DEFLATE | 388/4–7, MySQL zlib with a complete raw DEFLATE fallback |
 | UNCOMPRESSED_LENGTH | blob, varchar, char, text | 389/0–3, NULL below four bytes and an unmasked length otherwise | 389/4–7, zero through four bytes and a 30-bit length otherwise |
 | COMPRESS_V2 | varchar, char, text, blob | — | 639/0–3 |
 | UNCOMPRESS_V2 | varchar, char, text, blob | — | 640/0–3 |
@@ -15,7 +15,11 @@ The released UNCOMPRESS returns NULL on empty input. The fresh writer and
 reader both return an empty value for empty input. Fresh COMPRESS writes a
 little-endian length prefix and appends a dot if the stream ends in a space.
 It accepts up to 64 MiB of input and produces at most 64 MiB of output.
-Fresh UNCOMPRESS caps decoded output at 64 MiB.
+All UNCOMPRESS overloads cap decoded output at 64 MiB and require the
+advertised length and stream EOF. They reject trailing data. The single
+MySQL dot marker after a zlib stream ending in a space is part of its framing.
+Released UNCOMPRESS returns VARCHAR. Fresh UNCOMPRESS and UNCOMPRESS_V2
+return BLOB.
 
 Reserve 387/4–7, 388/4–7 and 389/4–7 on main with the same semantics before
 supporting an upgrade from this branch. Keep the released ordinals executable
@@ -32,6 +36,8 @@ directory. SQL decoding uses the standard library reader.
 The opt-in `COMPRESS_V2()` uses level 6 of klauspost/compress v1.18.7 and
 the legacy length prefix and raw DEFLATE framing. A dependency update
 must verify its exact output against the released V2 bytes.
-`UNCOMPRESS_V2()` reads a complete raw stream with a decoded size limit
-of 64 MiB. It returns a BLOB, or NULL for invalid input. The SQL registry
-holds the published IDs and overload assignments.
+Both raw decoders return NULL for malformed frames. Previously, a partial
+read could make valid multi-block inputs return NULL.
+Before resuming traffic, follow the [4.2 shutdown upgrade procedure](../../../../docs/cn/uncompress_upgrade_42.md)
+to recompute affected stored values, rebuild indexes and verify recovery.
+The SQL registry holds the published IDs and overload assignments.

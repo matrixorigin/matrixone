@@ -57,14 +57,17 @@ bytes, decoded bytes or length returned by the released function.
 | Function | Argument order | v4.2.9 overloads | Fresh SQL overloads |
 | --- | --- | --- | --- |
 | COMPRESS | varchar, char, text, blob | 387/0–3, raw DEFLATE | 387/4–7, MySQL zlib |
-| UNCOMPRESS | blob, varchar, char, text | 388/0–3, a single raw DEFLATE read, NULL on empty input | 388/4–7, zlib or complete raw DEFLATE, empty result on empty input |
+| UNCOMPRESS | blob, varchar, char, text | 388/0–3, complete raw DEFLATE after #34703, NULL on empty input | 388/4–7, zlib or complete raw DEFLATE, empty result on empty input |
 | UNCOMPRESSED_LENGTH | blob, varchar, char, text | 389/0–3, NULL below four bytes, full 32-bit header otherwise | 389/4–7, zero through four bytes, masked 30-bit header otherwise |
 | COMPRESS_V2 | varchar, char, text, blob | — | 639/0–3 |
 | UNCOMPRESS_V2 | varchar, char, text, blob | — | 640/0–3 |
 
 v4.2.9 consequently treats an empty BLOB as UNKNOWN in a CHECK that
 requires its uncompressed length to be positive. Fresh SQL sees zero.
-The fresh COMPRESS and UNCOMPRESS paths share the 64 MiB decoded size limit.
+Fresh COMPRESS and all UNCOMPRESS paths use the 64 MiB decoded size limit.
+Both frame formats require the exact advertised length and complete stream.
+Follow the [UNCOMPRESS shutdown upgrade procedure](../cn/uncompress_upgrade_42.md)
+for persisted results affected by the former partial read.
 Reserve 387/4–7, 388/4–7 and 389/4–7 on main with identical semantics before
 supporting an upgrade there. Keep those reservations separate from the view
 decoder's mode number.
