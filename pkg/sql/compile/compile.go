@@ -5907,6 +5907,7 @@ func (c *Compile) compileTableScanDataSource(s *Scope) error {
 	storageFilters := filterScanStorageExprs(c.proc, node.FilterList, c.preparedJoinDiagnosticFree)
 	blockFilters := filterScanStorageExprs(c.proc, node.BlockFilterList, c.preparedJoinDiagnosticFree)
 	storageFilters = appendCandidateStorageHints(storageFilters, blockFilters)
+	s.DataSource.allowReplayFilter = allowReplayFilter(node, storageFilters)
 	filters, executors, rebuilt, err := prepareFoldedFilterExprs(
 		c.proc, storageFilters, s.DataSource.FilterList, c.filterExprExes, true)
 	if err != nil {
@@ -5949,6 +5950,25 @@ func (c *Compile) compileTableScanDataSource(s *Scope) error {
 	s.DataSource.RecvMsgList = node.RecvMsgList
 
 	return nil
+}
+
+// Check the original residual before folding. A storage-only subset can omit
+// volatile or diagnostic siblings. Never allow it to change their input rows.
+func allowReplayFilter(node *plan.Node, storage []*plan.Expr) bool {
+	if len(node.FilterList) != 1 || len(storage) != 1 || node.FilterList[0] != storage[0] ||
+		node.IndexReaderParam != nil || len(node.OrderBy) != 0 || len(node.RuntimeFilterProbeList) != 0 ||
+		len(node.RecvMsgList) != 0 || storage[0].GetCandidateFilter() {
+		return false
+	}
+	f := storage[0].GetF()
+	if f == nil || f.Func.GetObjName() != "=" || len(f.Args) != 2 {
+		return false
+	}
+	col, val := f.Args[0], f.Args[1]
+	if val.GetCol() != nil {
+		col, val = val, col
+	}
+	return col.GetCol() != nil && (val.GetP() != nil || val.GetLit() != nil)
 }
 
 // appendCandidateStorageHints gives memtable/PK readers the same proved hints
