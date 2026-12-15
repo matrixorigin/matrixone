@@ -60,15 +60,17 @@ also exposes an uncommitted reset and loses the previous range on abort.
    epoch fence while older builders can return. Retired caches close after
    the last borrower releases them.
 5. One cold builder per (table, generation, epoch) performs storage I/O
-   outside the service mutex. Waiters can cancel independently. Recheck
-   ownership under the mutex before publishing and signal waiters on every
-   exit. For a durable grant with CommitVisibilityError retain the range,
-   CommitTS and waiter. The SQL store first retries visibility for up to
-   30 seconds, detached from the original caller's deadline and cancellation.
-   If visibility still fails, the column cache retains the grant. Each later
-   attempt uses the next caller's context, so cancellation or an earlier
-   deadline can end that wait before its own 30-second cap. These limits
-   apply per attempt. Never issue a second allocation for that grant.
+   outside the service mutex. Column reads and new or resumed reservations
+   keep the initiating caller's context values. The service owns build
+   cancellation independently of caller cancellation and deadlines. Every
+   caller waits with its own context.
+   Recheck ownership under the mutex before publishing and signal waiters on
+   every exit. For a durable grant with CommitVisibilityError retain the
+   range, CommitTS and waiter. The SQL store first retries visibility for
+   up to 30 seconds in a detached context. If visibility still fails, the
+   column cache retains the grant. Each later attempt uses the context of
+   the operation resuming it, with a 30-second cap. Never issue a second
+   allocation for that grant.
    If a later column fails, keep the reserved prefix and resume at the
    unfinished column. Uncommitted failures follow transaction rollback.
 6. SHOW TABLE STATUS uses CurrentValue. On a miss read offsets unlocked,
@@ -85,8 +87,11 @@ Space scales with resident table columns, active reset owners and in-flight
 build keys. Each unfinished column retains at most one pending grant.
 Warm inserts use the existing range cache. The service owns one goroutine
 per active cold build key, even if the first caller leaves. Waiters share
-its completion channel. Close stops admission, joins builders without
-holding the mutex, then retires caches and closes the allocator and store.
+its completion channel and receive the same storage error if the build fails.
+Close stops admission and cancels cold builds before joining builders
+without holding the mutex. Shutdown releases cold-build waiters with
+ErrTxnNeedRetryWithDefChanged. Close then retires caches and closes the
+allocator and store.
 Main has separate range-cache, prefetch and pending
 commit machinery. This branch uses the 4.2 column caches and generation
 fences, including COPY offset handling in `pkg/incrservice/alter_copy.go`.

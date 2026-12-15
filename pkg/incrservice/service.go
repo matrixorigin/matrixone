@@ -78,6 +78,9 @@ type service struct {
 	stopper   *stopper.Stopper
 	builders  sync.WaitGroup
 
+	buildCtx    context.Context
+	buildCancel context.CancelFunc
+
 	mu struct {
 		sync.Mutex
 		closed           bool
@@ -110,6 +113,7 @@ func NewIncrService(
 		allocator: newValueAllocator(sid, store),
 		stopper:   stopper.NewStopper("incr-service", stopper.WithLogger(getLogger(sid).RawLogger())),
 	}
+	s.buildCtx, s.buildCancel = context.WithCancel(context.Background())
 	s.mu.destroyed = make(map[uint64]deleteCtx)
 	s.mu.tables = make(map[uint64]incrTableCache, 1024)
 	s.mu.generation = make(map[uint64]uint64, 1024)
@@ -766,6 +770,7 @@ func (s *service) Close() {
 	s.mu.closed = true
 	s.mu.Unlock()
 
+	s.buildCancel()
 	s.stopper.Stop()
 	s.builders.Wait()
 
@@ -1019,17 +1024,24 @@ func (s *service) acquireTableCacheForEpoch(
 	s.startGenerationBuildLocked(tableID)
 	s.builders.Add(1)
 	s.mu.Unlock()
-	// Even the first caller may leave while its independent reservation
-	// is completing. Let the service own publication until the store replies.
+	// Keep the initiating caller's values while the service owns cancellation.
 	go func() {
 		defer s.builders.Done()
+		opCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+		defer cancel()
+		stop := context.AfterFunc(s.buildCtx, cancel)
+		defer stop()
+
 		if partial != nil {
 			defer partial.release()
-			build.cache, build.err = s.resumeTableCache(ctx, key, partial)
+			build.cache, build.err = s.resumeTableCache(opCtx, key, partial)
 		} else {
-			build.cache, build.err = s.buildCommittedTableCache(ctx, key)
+			build.cache, build.err = s.buildCommittedTableCache(opCtx, key)
 		}
 		s.mu.Lock()
+		if s.mu.closed {
+			build.err = moerr.NewTxnNeedRetryWithDefChanged(opCtx)
+		}
 		s.finishBuildLocked(key)
 		s.mu.Unlock()
 	}()

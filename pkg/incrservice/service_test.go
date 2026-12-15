@@ -125,7 +125,9 @@ func (s *blockingAllocateStore) Allocate(
 		select {
 		case <-release:
 		case <-ctx.Done():
-			return 0, 0, timestamp.Timestamp{}, context.Cause(ctx)
+		}
+		if err := context.Cause(ctx); err != nil {
+			return 0, 0, timestamp.Timestamp{}, err
 		}
 	}
 	return s.IncrValueStore.Allocate(ctx, tableID, col, count, txnOp)
@@ -229,7 +231,9 @@ func (s *blockingGetColumnsStore) GetColumns(
 		select {
 		case <-release:
 		case <-ctx.Done():
-			return nil, context.Cause(ctx)
+		}
+		if err := context.Cause(ctx); err != nil {
+			return nil, err
 		}
 	}
 	return s.IncrValueStore.GetColumns(ctx, tableID, txnOp)
@@ -2711,17 +2715,55 @@ func TestTinyIntReservationAtTransactionClose(t *testing.T) {
 }
 
 func TestColdEpochWaiterLifecycle(t *testing.T) {
-	for _, scenario := range []string{"waiter canceled", "leader canceled", "store error", "reload"} {
-		t.Run(scenario, func(t *testing.T) {
+	for _, test := range []struct {
+		scenario, phase string
+	}{
+		{scenario: "waiter canceled"},
+		{scenario: "leader canceled"},
+		{scenario: "leader canceled", phase: "allocation"},
+		{scenario: "leader canceled", phase: "resume"},
+		{scenario: "store error"},
+		{scenario: "reload"},
+		{scenario: "service close"},
+		{scenario: "service close", phase: "allocation"},
+		{scenario: "service close", phase: "resume"},
+	} {
+		name := test.scenario
+		if test.phase != "" {
+			name += "/" + test.phase
+		}
+		t.Run(name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(defines.AttachAccountId(t.Context(), catalog.System_Account), 10*time.Second)
 			defer cancel()
 			base := &failingGetColumnsStore{IncrValueStore: NewMemStore()}
-			store := &blockingGetColumnsStore{IncrValueStore: base}
+			columns := &blockingGetColumnsStore{IncrValueStore: base}
+			failure := &failHiddenKeyStore{IncrValueStore: columns}
+			store := &blockingAllocateStore{IncrValueStore: failure}
 			s := NewIncrService("", store, Config{}).(*service)
 			defer s.Close()
-			require.NoError(t, store.Create(ctx, 0, newTestTableDef(1), nil))
-			started, gate := store.blockNext()
-			release := sync.OnceFunc(func() { close(gate) })
+			def := newTestTableDef(1)
+			if test.phase == "resume" {
+				def = append(def, AutoColumn{ColName: catalog.FakePrimaryKeyColName, ColIndex: 1, Step: 1, isInternal: true})
+			}
+			require.NoError(t, store.Create(ctx, 0, def, nil))
+			if test.phase == "resume" {
+				// Leave the first grant installed so the next build resumes at the hidden key.
+				failed := errors.New("hidden key allocation failed")
+				failure.failure = failed
+				_, err := s.GetLastAllocateTS(ctx, 0, 1, nil, def[0].ColName)
+				require.ErrorIs(t, err, failed)
+				partial := s.getTableCache(0).(*tableCache)
+				require.Equal(t, 1, partial.reserved)
+			}
+			var started <-chan struct{}
+			var release func()
+			if test.phase == "" {
+				var gate chan<- struct{}
+				started, gate = columns.blockNext()
+				release = sync.OnceFunc(func() { close(gate) })
+			} else {
+				started, release = store.blockNext()
+			}
 			defer release()
 			acquire := func(ctx context.Context) <-chan error {
 				done := make(chan error, 1)
@@ -2751,7 +2793,7 @@ func TestColdEpochWaiterLifecycle(t *testing.T) {
 			case <-ctx.Done():
 				t.Fatal(ctx.Err())
 			}
-			switch scenario {
+			switch test.scenario {
 			case "waiter canceled":
 				stopWaiter()
 				require.ErrorIs(t, <-waiter, context.Canceled)
@@ -2760,7 +2802,8 @@ func TestColdEpochWaiterLifecycle(t *testing.T) {
 			case "leader canceled":
 				stopLeader()
 				require.ErrorIs(t, <-leader, context.Canceled)
-				require.ErrorIs(t, <-waiter, context.Canceled)
+				release()
+				require.NoError(t, <-waiter)
 			case "store error":
 				failed := errors.New("failed to load columns")
 				base.failWith(failed)
@@ -2775,8 +2818,37 @@ func TestColdEpochWaiterLifecycle(t *testing.T) {
 				release()
 				require.True(t, moerr.IsMoErrCode(<-leader, moerr.ErrTxnNeedRetryWithDefChanged))
 				require.True(t, moerr.IsMoErrCode(<-waiter, moerr.ErrTxnNeedRetryWithDefChanged))
+			case "service close":
+				closed := make(chan struct{})
+				go func() {
+					s.Close()
+					close(closed)
+				}()
+				defer func() {
+					release()
+					<-closed
+				}()
+				closeCtx, cancelClose := context.WithTimeout(ctx, 2*time.Second)
+				defer cancelClose()
+				select {
+				case <-closed:
+				case <-closeCtx.Done():
+					t.Fatalf("Close did not interrupt the blocked build: %v", closeCtx.Err())
+				}
+				for _, caller := range []<-chan error{leader, waiter} {
+					err := <-caller
+					require.True(t, moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetryWithDefChanged), "%v", err)
+				}
 			}
-			require.Equal(t, uint64(1), reviewInsertID[int8](t, ctx, s, nil, 1, types.T_int8))
+			if test.scenario != "service close" {
+				if test.phase == "resume" {
+					next, err := s.CurrentValue(WithAutoIncrementEpoch(ctx, 1, nil), 0, def[0].ColName)
+					require.NoError(t, err)
+					require.Equal(t, uint64(1), next)
+				} else {
+					require.Equal(t, uint64(1), reviewInsertID[int8](t, ctx, s, nil, 1, types.T_int8))
+				}
+			}
 			s.mu.Lock()
 			active := len(s.mu.coldBuilds)
 			s.mu.Unlock()

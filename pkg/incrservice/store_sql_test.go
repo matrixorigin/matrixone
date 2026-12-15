@@ -977,13 +977,17 @@ func TestAllocateChecksLockedCatalogEpoch(t *testing.T) {
 }
 
 func TestColdReservationSurvivesCommitVisibilityError(t *testing.T) {
-	t.Run("detached wait succeeds", func(t *testing.T) { testReservationVisibility(t, false) })
-	t.Run("retry after detached wait fails", func(t *testing.T) { testReservationVisibility(t, true) })
+	t.Run("detached wait succeeds", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) { testReservationVisibility(t, false) })
+	})
+	t.Run("retry after detached wait fails", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) { testReservationVisibility(t, true) })
+	})
 }
 
 func testReservationVisibility(t *testing.T, failWait bool) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(defines.AttachAccountId(t.Context(), 12), 10*time.Second)
+	ctx, cancel := context.WithTimeout(defines.AttachAccountId(t.Context(), 12), defaultAllocateTimeout+10*time.Second)
 	defer cancel()
 	commitTS := timestamp.Timestamp{PhysicalTime: 42, LogicalTime: 1}
 	ctrl := gomock.NewController(t)
@@ -1027,9 +1031,14 @@ func testReservationVisibility(t *testing.T, failWait bool) {
 				return errors.New("expected an independent allocation with a visibility wait")
 			}
 			close(committed)
+			// Advance to the allocator's deadline while publication remains blocked.
 			<-ctx.Done()
 			<-returnWaitError
-			return &executor.CommitVisibilityError{CommitTS: commitTS, Err: ctx.Err()}
+			err := ctx.Err()
+			if err != context.DeadlineExceeded {
+				return errors.New("expected the allocation visibility wait to time out")
+			}
+			return &executor.CommitVisibilityError{CommitTS: commitTS, Err: err}
 		})
 	var waits atomic.Int32
 	waitErr := errors.New("logtail temporarily unavailable")

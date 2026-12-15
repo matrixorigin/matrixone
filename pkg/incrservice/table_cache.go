@@ -39,6 +39,9 @@ type tableCacheBuild struct {
 func (b *tableCacheBuild) wait(ctx context.Context) error {
 	select {
 	case <-b.ready:
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		return b.err
 	case <-ctx.Done():
 		return ctx.Err()
