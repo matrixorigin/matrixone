@@ -283,7 +283,7 @@ func TestLoadCatalogRestorePrincipalIdentityMap(t *testing.T) {
 }
 
 func TestCreatePubsValidatesTargetAccount(t *testing.T) {
-	require.NoError(t, createPubs(t.Context(), "", nil, "snapshot", 42, nil))
+	require.NoError(t, createPubs(t.Context(), "", nil, "snapshot", 42, nil, nil))
 
 	pubInfo := &pubsub.PubInfo{PubAccountName: "publisher", PubName: "orders_pub"}
 	bh := &backgroundExecTest{}
@@ -291,14 +291,14 @@ func TestCreatePubsValidatesTargetAccount(t *testing.T) {
 	bh.sql2result[getAccountIdNamesSql] = newMrsForGetAllAccounts(
 		[][]interface{}{{uint64(1), "another_account", "open", uint64(1), nil}},
 	)
-	err := createPubs(t.Context(), "", bh, "snapshot", 42, []*pubsub.PubInfo{pubInfo})
+	err := createPubs(t.Context(), "", bh, "snapshot", 42, []*pubsub.PubInfo{pubInfo}, nil)
 	require.ErrorContains(t, err, "target account publisher does not exist")
 
 	bh = &backgroundExecTest{}
 	bh.init()
 	accountErr := errors.New("account lookup failed")
 	bh.sql2err[getAccountIdNamesSql] = accountErr
-	err = createPubs(t.Context(), "", bh, "snapshot", 42, []*pubsub.PubInfo{pubInfo})
+	err = createPubs(t.Context(), "", bh, "snapshot", 42, []*pubsub.PubInfo{pubInfo}, nil)
 	require.ErrorIs(t, err, accountErr)
 }
 
