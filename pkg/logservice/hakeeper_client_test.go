@@ -1313,7 +1313,6 @@ func TestAllocateBatchIDRetriesPrepareClientError(t *testing.T) {
 	c := &managedHAKeeperClient{
 		cfg: HAKeeperClientConfig{AllocateIDBatch: 2},
 	}
-	c.mu.allocIDByKey = make(map[string]*allocID)
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 	firstID, err := c.AllocateIDByKeyWithBatch(ctx, "x", 2)
@@ -1345,7 +1344,6 @@ func TestAllocateBatchIDRetriesPrepareClientErrorUntilContextDone(t *testing.T) 
 	c := &managedHAKeeperClient{
 		cfg: HAKeeperClientConfig{AllocateIDBatch: 2},
 	}
-	c.mu.allocIDByKey = make(map[string]*allocID)
 	ctx, cancel := context.WithTimeout(context.Background(), 55*time.Millisecond)
 	defer cancel()
 
@@ -1410,7 +1408,6 @@ func TestAllocateBatchIDRetriesTransportSendError(t *testing.T) {
 			c := &managedHAKeeperClient{
 				cfg: HAKeeperClientConfig{AllocateIDBatch: 2},
 			}
-			c.mu.allocIDByKey = make(map[string]*allocID)
 			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 			defer cancel()
 			firstID, err := c.AllocateIDByKeyWithBatch(ctx, "x", 2)
@@ -1459,7 +1456,6 @@ func TestAllocateBatchIDKeepsClientOnContextError(t *testing.T) {
 				cfg: HAKeeperClientConfig{AllocateIDBatch: 2},
 			}
 			c.mu.client = client
-			c.mu.allocIDByKey = make(map[string]*allocID)
 			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 			defer cancel()
 
@@ -1537,7 +1533,6 @@ func TestAllocateIDConsumesEntireBatch(t *testing.T) {
 				cfg: HAKeeperClientConfig{AllocateIDBatch: 3},
 			}
 			c.mu.client = &hakeeperClient{}
-			c.mu.allocIDByKey = make(map[string]*allocID)
 			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 			defer cancel()
 
@@ -1574,7 +1569,6 @@ func TestAllocateBatchOneIDsRemainUniqueAcrossClients(t *testing.T) {
 	newClient := func() *managedHAKeeperClient {
 		c := &managedHAKeeperClient{}
 		c.mu.client = &hakeeperClient{}
-		c.mu.allocIDByKey = make(map[string]*allocID)
 		return c
 	}
 	clientA := newClient()
@@ -1612,7 +1606,6 @@ func TestAllocateIDByKeyRejectsZeroBatchBeforeRPC(t *testing.T) {
 
 	c := &managedHAKeeperClient{}
 	c.mu.client = &hakeeperClient{}
-	c.mu.allocIDByKey = make(map[string]*allocID)
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 
@@ -1974,5 +1967,27 @@ func Test_NewLogHAKeeperClientWithRetry(t *testing.T) {
 		require.Nil(t, client)
 	case <-time.After(time.Second):
 		require.FailNow(t, "retry backoff did not observe context cancellation")
+	}
+}
+
+func TestAllocateIDRejectsInvalidBatchWithoutCaching(t *testing.T) {
+	old := sendCNAllocateIDFunc
+	defer func() { sendCNAllocateIDFunc = old }()
+	c := &managedHAKeeperClient{cfg: HAKeeperClientConfig{AllocateIDBatch: 2}}
+	c.mu.client = &hakeeperClient{}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	for _, first := range []uint64{0, ^uint64(0), 42} {
+		sendCNAllocateIDFunc = func(*hakeeperClient, context.Context, string, uint64) (uint64, error) {
+			return first, nil
+		}
+		id, err := c.AllocateID(ctx)
+		if first == 42 {
+			require.NoError(t, err)
+			require.Equal(t, first, id)
+		} else {
+			require.Error(t, err)
+			require.Zero(t, id)
+		}
 	}
 }

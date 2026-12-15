@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"math/rand"
 	"sync"
 	"syscall"
@@ -298,44 +299,54 @@ func newManagedHAKeeperClient(
 		clientOptions:  GetClientOptions(ctx),
 	}
 	mc.mu.client = c
-	mc.mu.allocIDByKey = make(map[string]*allocID)
 	return mc, nil
 }
 
-// allocID contains nextID and lastID.
+// Each ID namespace has at most one outstanding batch reservation.
 type allocID struct {
 	nextID uint64
 	lastID uint64
+	refill chan struct{}
 }
 
 type managedHAKeeperClient struct {
 	sid string
 	cfg HAKeeperClientConfig
 
-	// Method `prepareClient` may update moprc.Client.
-	// So we need to keep options for morpc.Client.
+	// Client replacement must preserve the original MORPC options.
 	backendOptions []morpc.BackendOption
 	clientOptions  []morpc.ClientOption
 
-	mu struct {
-		sync.RWMutex
-		// allocIDByKey is used to alloc IDs by different key.
-		allocIDByKey map[string]*allocID
-		// sharedAllocID is used to alloc global IDs.
-		sharedAllocID allocID
+	// Never hold the batch lock across discovery, RPC, or retry backoff.
+	alloc struct {
+		sync.Mutex
+		byKey  map[string]*allocID
+		shared allocID
+	}
 
+	mu struct {
+		sync.Mutex
 		client   *hakeeperClient
-		closed   bool
-		closedCh chan struct{}
 		closeErr error
 	}
+	initClosed sync.Once
+	closedCh   chan struct{}
+}
+
+// The same shutdown signal guards admission and wakes both retry and ID
+// waiters without requiring them to acquire the transport lock.
+func (c *managedHAKeeperClient) done() chan struct{} {
+	c.initClosed.Do(func() { c.closedCh = make(chan struct{}) })
+	return c.closedCh
 }
 
 func (c *managedHAKeeperClient) Close() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.mu.closed {
+	select {
+	case <-c.done():
 		return c.mu.closeErr
+	default:
 	}
 	client := c.mu.client
 	c.mu.client = nil
@@ -348,21 +359,20 @@ func (c *managedHAKeeperClient) Close() error {
 
 // closeLocked ends admission and wakes retry waiters. The caller owns c.mu.
 func (c *managedHAKeeperClient) closeLocked(err error) {
-	c.mu.closed = true
 	c.mu.closeErr = err
-	if c.mu.closedCh != nil {
-		close(c.mu.closedCh)
-	}
+	close(c.done())
 }
 
-func (c *managedHAKeeperClient) checkAdmissionLocked(ctx context.Context) error {
+func (c *managedHAKeeperClient) checkAdmission(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if c.mu.closed {
+	select {
+	case <-c.done():
 		return moerr.NewClientClosedNoCtx()
+	default:
+		return nil
 	}
-	return nil
 }
 
 // CheckLogServiceHealth implements the ClusterHAKeeperClient interface.
@@ -483,69 +493,11 @@ func (c *managedHAKeeperClient) AllocateID(ctx context.Context) (uint64, error) 
 	if err := validateHAKeeperClientContext(ctx); err != nil {
 		return 0, err
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	batchSize := c.cfg.AllocateIDBatch
-	for {
-		if err := c.checkAdmissionLocked(ctx); err != nil {
-			return 0, err
-		}
-		if c.mu.sharedAllocID.nextID != 0 &&
-			c.mu.sharedAllocID.nextID <= c.mu.sharedAllocID.lastID {
-			v := c.mu.sharedAllocID.nextID
-			c.mu.sharedAllocID.nextID++
-			if v == 0 {
-				logutil.Error("id should not be 0",
-					zap.Uint64("nextID", c.mu.sharedAllocID.nextID),
-					zap.Uint64("lastID", c.mu.sharedAllocID.lastID))
-			}
-			return v, nil
-		}
-
-		if err := c.prepareClientLocked(ctx); err != nil {
-			if c.isRetryableError(err) {
-				if err := c.waitRetryLocked(ctx, err); err != nil {
-					return 0, err
-				}
-				continue
-			}
-			return 0, err
-		}
-		firstID, err := sendCNAllocateIDFunc(c.mu.client, ctx, "", batchSize)
-
-		if err != nil {
-			if shouldResetHAKeeperClient(err) {
-				if resetErr := c.resetClientLocked(); resetErr != nil {
-					return 0, err
-				}
-			}
-			if c.isRetryableError(err) {
-				if err := c.waitRetryLocked(ctx, err); err != nil {
-					return 0, err
-				}
-				continue
-			}
-			logutil.Error("failed to allocate id",
-				zap.Error(err),
-				zap.Uint64("batch", c.cfg.AllocateIDBatch),
-				zap.Uint64("nextID", c.mu.sharedAllocID.nextID),
-				zap.Uint64("lastID", c.mu.sharedAllocID.lastID),
-			)
-			return 0, err
-		}
-
-		c.mu.sharedAllocID.nextID = firstID + 1
-		c.mu.sharedAllocID.lastID = firstID + batchSize - 1
-		return firstID, err
-	}
+	return c.allocateID(ctx, "", c.cfg.AllocateIDBatch)
 }
 
 // AllocateIDByKey implements the basicHAKeeperClient interface.
 func (c *managedHAKeeperClient) AllocateIDByKey(ctx context.Context, key string) (uint64, error) {
-	if err := validateHAKeeperClientContext(ctx); err != nil {
-		return 0, err
-	}
 	if key == "" {
 		return c.AllocateID(ctx)
 	}
@@ -563,57 +515,65 @@ func (c *managedHAKeeperClient) AllocateIDByKeyWithBatch(
 	if len(key) == 0 {
 		return 0, moerr.NewInternalError(ctx, "key should not be empty")
 	}
+	return c.allocateID(ctx, key, batchSize)
+}
+
+func (c *managedHAKeeperClient) allocateID(ctx context.Context, key string, batchSize uint64) (uint64, error) {
 	if batchSize == 0 {
 		return 0, moerr.NewInvalidInput(ctx, "batch size must be greater than zero")
 	}
-
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
 	for {
-		if err := c.checkAdmissionLocked(ctx); err != nil {
+		c.alloc.Lock()
+		if err := c.checkAdmission(ctx); err != nil {
+			c.alloc.Unlock()
 			return 0, err
 		}
-		allocIDs, ok := c.mu.allocIDByKey[key]
-		if !ok {
-			allocIDs = &allocID{nextID: 0, lastID: 0}
-			c.mu.allocIDByKey[key] = allocIDs
-		}
-
-		if allocIDs.nextID != 0 && allocIDs.nextID <= allocIDs.lastID {
-			v := allocIDs.nextID
-			allocIDs.nextID++
-			return v, nil
-		}
-
-		if err := c.prepareClientLocked(ctx); err != nil {
-			if c.isRetryableError(err) {
-				if err := c.waitRetryLocked(ctx, err); err != nil {
-					return 0, err
+		ids := &c.alloc.shared
+		if key != "" {
+			ids = c.alloc.byKey[key]
+			if ids == nil {
+				if c.alloc.byKey == nil {
+					c.alloc.byKey = make(map[string]*allocID)
 				}
+				ids = &allocID{}
+				c.alloc.byKey[key] = ids
+			}
+		}
+		if ids.nextID != 0 && ids.nextID <= ids.lastID {
+			id := ids.nextID
+			ids.nextID++
+			c.alloc.Unlock()
+			return id, nil
+		}
+		if ready := ids.refill; ready != nil {
+			c.alloc.Unlock()
+			select {
+			case <-ctx.Done():
+				return 0, ctx.Err()
+			case <-c.done():
+				return 0, moerr.NewClientClosedNoCtx()
+			case <-ready:
 				continue
 			}
-			return 0, err
 		}
-		firstID, err := sendCNAllocateIDFunc(c.mu.client, ctx, key, batchSize)
-		if err != nil {
-			if shouldResetHAKeeperClient(err) {
-				if resetErr := c.resetClientLocked(); resetErr != nil {
-					return 0, err
-				}
-			}
-			if c.isRetryableError(err) {
-				if err := c.waitRetryLocked(ctx, err); err != nil {
-					return 0, err
-				}
-				continue
-			}
-			return 0, err
-		}
+		ready := make(chan struct{})
+		ids.refill = ready
+		c.alloc.Unlock()
 
-		allocIDs.nextID = firstID + 1
-		allocIDs.lastID = firstID + batchSize - 1
-		return firstID, err
+		first, err := c.reserveIDs(ctx, key, batchSize, "")
+		c.alloc.Lock()
+		if err == nil {
+			ids.nextID, ids.lastID = first+1, first+(batchSize-1)
+		}
+		// A failed reservation belongs only to its caller. A live waiter
+		// may start a fresh reservation using its own deadline.
+		ids.refill = nil
+		c.alloc.Unlock()
+		close(ready)
+		if err != nil && key == "" {
+			logutil.Error("failed to allocate id", zap.Error(err), zap.Uint64("batch", batchSize))
+		}
+		return first, err
 	}
 }
 
@@ -640,38 +600,38 @@ func (c *managedHAKeeperClient) AllocateIDByKeyWithRequestID(
 		return 0, moerr.NewInvalidInput(ctx, "request ID should not be empty")
 	}
 
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	// Request IDs name persistent reservations and must bypass local batches.
+	return c.reserveIDs(ctx, key, batchSize, requestID)
+}
 
+func (c *managedHAKeeperClient) reserveIDs(ctx context.Context, key string, batchSize uint64, requestID string) (uint64, error) {
 	for {
-		if err := c.checkAdmissionLocked(ctx); err != nil {
-			return 0, err
-		}
-		if err := c.prepareClientLocked(ctx); err != nil {
-			if c.isRetryableError(err) {
-				if err := c.waitRetryLocked(ctx, err); err != nil {
-					return 0, err
-				}
-				continue
+		client, err := c.getPreparedClient(ctx)
+		if err == nil {
+			var first uint64
+			if requestID == "" {
+				first, err = sendCNAllocateIDFunc(client, ctx, key, batchSize)
+			} else {
+				first, err = sendCNAllocateIDWithRequestIDFunc(client, ctx, key, batchSize, requestID)
 			}
-			return 0, err
-		}
-		id, err := sendCNAllocateIDWithRequestIDFunc(c.mu.client, ctx, key, batchSize, requestID)
-		if err != nil {
+			if err == nil {
+				if first == 0 || batchSize-1 > math.MaxUint64-first {
+					return 0, moerr.NewInternalError(ctx, "HAKeeper returned an invalid ID reservation")
+				}
+				return first, nil
+			}
 			if shouldResetHAKeeperClient(err) {
-				if resetErr := c.resetClientLocked(); resetErr != nil {
+				if resetErr := c.resetClientIfCurrent(client); resetErr != nil {
 					return 0, err
 				}
 			}
-			if c.isRetryableError(err) {
-				if err := c.waitRetryLocked(ctx, err); err != nil {
-					return 0, err
-				}
-				continue
-			}
+		}
+		if !c.isRetryableError(err) {
 			return 0, err
 		}
-		return id, nil
+		if err := c.waitRetry(ctx, err); err != nil {
+			return 0, err
+		}
 	}
 }
 
@@ -1151,7 +1111,7 @@ func (c *managedHAKeeperClient) resetClientLocked() error {
 }
 
 func (c *managedHAKeeperClient) prepareClientLocked(ctx context.Context) error {
-	if err := c.checkAdmissionLocked(ctx); err != nil {
+	if err := c.checkAdmission(ctx); err != nil {
 		return err
 	}
 	if c.mu.client != nil {
@@ -1182,30 +1142,21 @@ func (c *managedHAKeeperClient) prepareClientLocked(ctx context.Context) error {
 }
 
 func (c *managedHAKeeperClient) waitRetry(ctx context.Context, cause error) error {
-	c.mu.Lock()
-	if err := c.checkAdmissionLocked(ctx); err != nil {
-		c.mu.Unlock()
+	if err := c.checkAdmission(ctx); err != nil {
 		return err
 	}
 	if _, limited := morpc.BackendWaitDeadline(ctx); limited && !isLegacyHAKeeperRetryableError(cause) {
 		// The existing synchronous client constructor cannot be interrupted by
 		// this deadline. Do not add a new retry for these errors when the caller
 		// supplied a backend-wait budget; retain the prior EOF retry policy.
-		c.mu.Unlock()
 		return cause
 	}
-	if c.mu.closedCh == nil {
-		c.mu.closedCh = make(chan struct{})
-	}
-	closedCh := c.mu.closedCh
-	c.mu.Unlock()
-
 	timer := time.NewTimer(hakeeperClientRetryInterval)
 	defer timer.Stop()
 	select {
 	case <-ctx.Done():
 		return ctx.Err()
-	case <-closedCh:
+	case <-c.done():
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -1220,12 +1171,6 @@ func backendWaitBudgetError(ctx context.Context) error {
 		return moerr.NewBackendCannotConnectNoCtx("backend availability retry budget exhausted")
 	}
 	return nil
-}
-
-func (c *managedHAKeeperClient) waitRetryLocked(ctx context.Context, cause error) error {
-	c.mu.Unlock()
-	defer c.mu.Lock()
-	return c.waitRetry(ctx, cause)
 }
 
 func normalizeHAKeeperClientError(ctx context.Context, err error) error {
