@@ -1137,11 +1137,24 @@ func diffMergeAgency(
 	}
 	defer tblStuff.worker.Release()
 
+	// Resolve BETWEEN SNAPSHOT timestamps for PICK.
+	// These are passed to constructChangeHandle which intersects them with the
+	// target collect range computed by decideCollectRange.
+	var betweenFrom, betweenTo *types.TS
+	if pickStmt != nil && pickStmt.BetweenFrom != "" && pickStmt.BetweenTo != "" {
+		betweenFrom, betweenTo, err = resolveBetweenSnapshots(ses, pickStmt.BetweenFrom, pickStmt.BetweenTo)
+		if err != nil {
+			return
+		}
+	}
 	dag, err := constructBranchDAG(ctx, ses, bh)
 	if err != nil {
 		return err
 	}
-	if dagInfo, err = decideLCABranchTSFromBranchDAG(ctx, tblStuff, dag); err != nil {
+	protectRestoredPick := pickStmt != nil && (pickStmt.ConflictOpt == nil || pickStmt.ConflictOpt.Opt != tree.CONFLICT_ACCEPT)
+	if dagInfo, err = decideLCABranchTSFromBranchDAG(
+		ctx, ses, bh, tblStuff, dag, betweenFrom, protectRestoredPick,
+	); err != nil {
 		return
 	}
 	catalogHistory.setLineageTables(dag, dagInfo)
@@ -1226,17 +1239,6 @@ func diffMergeAgency(
 			pickKeyHashmap.Close()
 		}
 	}()
-
-	// Resolve BETWEEN SNAPSHOT timestamps for PICK.
-	// These are passed to constructChangeHandle which intersects them with the
-	// target collect range computed by decideCollectRange.
-	var betweenFrom, betweenTo *types.TS
-	if pickStmt != nil && pickStmt.BetweenFrom != "" && pickStmt.BetweenTo != "" {
-		betweenFrom, betweenTo, err = resolveBetweenSnapshots(ses, pickStmt.BetweenFrom, pickStmt.BetweenTo)
-		if err != nil {
-			return
-		}
-	}
 
 	wg.Add(2)
 	outputCh := retBatCh
@@ -2811,14 +2813,14 @@ func decideCollectRange(
 		if tarCollectRange, _, err = buildSideCollectRange(
 			ctx, ses, bh, tables, tarSp, tarCTS,
 			dagInfo.pathFromLCAToTar, dagInfo.pathFromLCAToTarTS,
-			nil, nil, types.TS{}, true,
+			nil, nil, types.TS{}, true, dagInfo.tarPathStartsAtFork,
 		); err != nil {
 			return
 		}
 		if baseCollectRange, _, err = buildSideCollectRange(
 			ctx, ses, bh, tables, baseSp, baseCTS,
 			dagInfo.pathFromLCAToBase, dagInfo.pathFromLCAToBaseTS,
-			nil, nil, types.TS{}, true,
+			nil, nil, types.TS{}, true, false,
 		); err != nil {
 			return
 		}
@@ -2933,13 +2935,13 @@ func decideCollectRange(
 	var tarHasZeroHistory, baseHasZeroHistory bool
 	if tarCollectRange, tarHasZeroHistory, err = buildSideCollectRange(
 		ctx, ses, bh, tables, tarSp, tarCTS,
-		tarPath, tarPathTS, basePathTS, dagInfo.pathFromLCAToBaseLineageOnly, baseSp, false,
+		tarPath, tarPathTS, basePathTS, dagInfo.pathFromLCAToBaseLineageOnly, baseSp, false, false,
 	); err != nil {
 		return
 	}
 	if baseCollectRange, baseHasZeroHistory, err = buildSideCollectRange(
 		ctx, ses, bh, tables, baseSp, baseCTS,
-		basePath, basePathTS, tarPathTS, dagInfo.pathFromLCAToTarLineageOnly, tarSp, false,
+		basePath, basePathTS, tarPathTS, dagInfo.pathFromLCAToTarLineageOnly, tarSp, false, false,
 	); err != nil {
 		return
 	}
@@ -3027,6 +3029,7 @@ func buildSideCollectRange(
 	otherPathLineageOnly []bool,
 	otherSP types.TS,
 	wholeHistory bool,
+	firstIsFork bool,
 ) (cr collectRange, hasZeroHistory bool, err error) {
 
 	endpointID := selfPath[len(selfPath)-1]
@@ -3082,7 +3085,7 @@ func buildSideCollectRange(
 		// Start at creation only when the prefix materialized by a clone
 		// must be excluded. A whole-history root has no such prefix.
 		switch {
-		case wholeHistory && i == 0:
+		case wholeHistory && i == 0 && !firstIsFork:
 			windowFrom = types.MinTs()
 		case i == 0 && !tables.lcaStart.IsEmpty():
 			windowFrom = tables.lcaStart.Next()
@@ -3237,7 +3240,7 @@ func getTablesCreationCommitTS(
 
 		collectStart := time.Now()
 		replayed, collectErr := getTableCreationCommitTSByCollectChanges(
-			ctx, ses, tableID, snap, lowerBound, packMoDatabaseCPKey(key.accountID, key.database), history != nil,
+			ctx, ses, tableID, snap, lowerBound, packMoDatabaseCPKey(key.accountID, key.database), history != nil, false,
 		)
 		collectCost = time.Since(collectStart)
 		if collectErr == nil {
@@ -3678,13 +3681,8 @@ func readTableCatalogCommitTS(
 		filterExpr = readutil.ConstructInExpr(ctx, catalog.SystemRelAttr_ID, filterVec)
 	}
 
-	attrs := []string{catalog.SystemRelAttr_ID, objectio.DefaultCommitTS_Attr}
-	colTypes := []types.Type{types.T_uint64.ToType(), types.T_TS.ToType()}
-	checkVersion := len(catalogKey) != 0
-	if checkVersion {
-		attrs = append(attrs, catalog.SystemRelAttr_Version)
-		colTypes = append(colTypes, types.T_uint32.ToType())
-	}
+	attrs := []string{catalog.SystemRelAttr_ID, objectio.DefaultCommitTS_Attr, catalog.SystemRelAttr_Version}
+	colTypes := []types.Type{types.T_uint64.ToType(), types.T_TS.ToType(), types.T_uint32.ToType()}
 
 	found := false
 	err = scanSnapshotRelationByID(
@@ -3694,17 +3692,15 @@ func readTableCatalogCommitTS(
 		func(bat *batch.Batch) error {
 			ids := vector.MustFixedColWithTypeCheck[uint64](bat.Vecs[0])
 			cts := vector.MustFixedColWithTypeCheck[types.TS](bat.Vecs[1])
-			var versions []uint32
-			if checkVersion {
-				versions = vector.MustFixedColWithTypeCheck[uint32](bat.Vecs[2])
-			}
+			versions := vector.MustFixedColWithTypeCheck[uint32](bat.Vecs[2])
+
 			for i, id := range ids {
 				if id != tableID || bat.Vecs[1].IsNull(uint64(i)) {
 					continue
 				}
 				if !found || cts[i].LT(&ts) {
 					ts = cts[i]
-					original = checkVersion && !bat.Vecs[2].IsNull(uint64(i)) && versions[i] == 0
+					original = !bat.Vecs[2].IsNull(uint64(i)) && versions[i] == 0
 				}
 				found = true
 			}
@@ -3731,6 +3727,7 @@ func getTableCreationCommitTSByCollectChanges(
 	lowerBound types.TS,
 	databaseKey []byte,
 	prefetchObjectMeta bool,
+	requireOriginal bool,
 ) (types.TS, error) {
 	storage := ses.GetTxnHandler().GetStorage()
 	txnOp := ses.GetTxnHandler().GetTxn()
@@ -3820,6 +3817,13 @@ func getTableCreationCommitTSByCollectChanges(
 			if id != tableID || data.Vecs[commitTSIdx].IsNull(uint64(i)) {
 				continue
 			}
+			if requireOriginal {
+				const versionIndex = catalog.MO_TABLES_VERSION_IDX
+				if versionIndex >= len(data.Vecs) || data.Vecs[versionIndex].IsNull(uint64(i)) ||
+					vector.GetFixedAtWithTypeCheck[uint32](data.Vecs[versionIndex], i) != 0 {
+					continue
+				}
+			}
 			if !found || cts[i].LT(&result) {
 				result = cts[i]
 			}
@@ -3898,8 +3902,12 @@ func locateColumnsInChangeBatch(data *batch.Batch) (relIDIdx, commitTSIdx int) {
 // case-0 semantics.
 func decideLCABranchTSFromBranchDAG(
 	ctx context.Context,
+	ses *Session,
+	bh BackgroundExec,
 	tblStuff tableStuff,
 	dag *databranchutils.DataBranchDAG,
+	betweenFrom *types.TS,
+	protectRestoredPick bool,
 ) (
 	branchInfo branchMetaInfo,
 	err error,
@@ -3917,7 +3925,20 @@ func decideLCABranchTSFromBranchDAG(
 		return
 	}
 
-	if lcaTableID, _, _, hasLca := dag.FindLCA(tarLineageID, baseLineageID); hasLca {
+	lcaTableID, _, _, hasLCA := dag.FindLCA(tarLineageID, baseLineageID)
+	var sourceBoundary, targetBoundary uint64
+	if betweenFrom != nil && tarTableID != baseTableID {
+		sourceBoundary, targetBoundary, err = checkRestoredPickHistory(
+			ctx, ses, bh, dag, tblStuff.tarRel, tblStuff.baseRel, lcaTableID, *betweenFrom, protectRestoredPick,
+		)
+		if err != nil {
+			return
+		}
+		if sourceBoundary != 0 || targetBoundary != 0 {
+			hasLCA = false
+		}
+	}
+	if hasLCA {
 		tarIDs, tarTSs, ok := dag.PathFromAncestor(tarLineageID, lcaTableID)
 		if !ok {
 			err = moerr.NewInternalErrorNoCtxf(
@@ -3966,6 +3987,29 @@ func decideLCABranchTSFromBranchDAG(
 			branchInfo.pathFromLCAToBaseLineageOnly,
 			err = wholePath(baseLineageID, baseTableID); err != nil {
 			return
+		}
+	}
+
+	if sourceBoundary != 0 {
+		branchInfo.pathFromLCAToTar, branchInfo.pathFromLCAToTarTS, branchInfo.pathFromLCAToTarLineageOnly =
+			trimPickRestoreBoundary(branchInfo.pathFromLCAToTar, branchInfo.pathFromLCAToTarTS, branchInfo.pathFromLCAToTarLineageOnly, sourceBoundary)
+	}
+	if targetBoundary != 0 {
+		branchInfo.pathFromLCAToBase, branchInfo.pathFromLCAToBaseTS, branchInfo.pathFromLCAToBaseLineageOnly =
+			trimPickRestoreBoundary(branchInfo.pathFromLCAToBase, branchInfo.pathFromLCAToBaseTS, branchInfo.pathFromLCAToBaseLineageOnly, targetBoundary)
+	}
+	if betweenFrom != nil && len(branchInfo.pathFromLCAToTar) > 1 {
+		// Prune the path before opening generations outside the PICK bounds.
+		// The first retained segment is still a fork, so skip its copied rows.
+		start := len(branchInfo.pathFromLCAToTar) - 1
+		for start > 0 && branchInfo.pathFromLCAToTarLineageOnly[start] {
+			start--
+		}
+		if start > 0 && branchInfo.pathFromLCAToTarTS[start].LE(betweenFrom) {
+			branchInfo.tarPathStartsAtFork = true
+			branchInfo.pathFromLCAToTar = branchInfo.pathFromLCAToTar[start:]
+			branchInfo.pathFromLCAToTarTS = branchInfo.pathFromLCAToTarTS[start:]
+			branchInfo.pathFromLCAToTarLineageOnly = branchInfo.pathFromLCAToTarLineageOnly[start:]
 		}
 	}
 

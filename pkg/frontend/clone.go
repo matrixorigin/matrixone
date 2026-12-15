@@ -1414,7 +1414,9 @@ func updateBranchMetaTable(ctx context.Context, ses *Session, bh BackgroundExec,
 		return nil
 	}
 	prefix := fmt.Sprintf(insertIntoBranchMetadataSql, catalog.MO_CATALOG, catalog.MO_BRANCH_METADATA)
-	return execBranchCloneCatalogBatches(ctx, bh, prefix, receipts, func(receipt *cloneReceipt) (string, error) {
+	type cloneOriginIDs struct{ source, target uint64 }
+	bySnapshot := make(map[types.TS][]cloneOriginIDs)
+	if err := execBranchCloneCatalogBatches(ctx, bh, prefix, receipts, func(receipt *cloneReceipt) (string, error) {
 		srcCtx := defines.AttachAccountId(ctx, receipt.srcAccount)
 		tcc := ses.GetTxnCompileCtx()
 		previous := tcc.GetContext()
@@ -1440,8 +1442,39 @@ func updateBranchMetaTable(ctx context.Context, ses *Session, bh BackgroundExec,
 		if receipt.snapshot != nil {
 			receipt.snapshotTS = receipt.snapshot.TS.PhysicalTime
 		}
-		receipt.srcTableID, receipt.dstTableID = source.TblId, relation.GetTableDef(dstCtx).TblId
+		var at types.TS
+		if receipt.snapshot != nil && receipt.snapshot.TS != nil {
+			at = types.TimestampToTS(*receipt.snapshot.TS)
+		}
+		logicalSource := source.GetLogicalId()
+		if logicalSource == 0 {
+			logicalSource = source.GetTblId()
+		}
+		bySnapshot[at] = append(bySnapshot[at], cloneOriginIDs{logicalSource, relation.GetTableIdentity().LogicalID})
+		receipt.srcTableID, receipt.dstTableID = source.TblId, relation.GetTableID(dstCtx)
 		return fmt.Sprintf("(%d, %d, %d, %d, '%s', false)", receipt.dstTableID,
 			receipt.snapshotTS, receipt.srcTableID, receipt.toAccount, level), nil
-	})
+	}); err != nil {
+		return err
+	}
+	for at, clones := range bySnapshot {
+		ids := make([]uint64, len(clones))
+		for i, clone := range clones {
+			ids[i] = clone.source
+		}
+		origins, err := readBranchRestoreOriginsByID(ctx, bh, at, ids)
+		if err != nil {
+			return err
+		}
+		var values []string
+		for _, clone := range clones {
+			if origin := origins[clone.source]; origin.present {
+				values = append(values, fmt.Sprintf("(%d,%d,%d)", clone.target, origin.root, origin.boundary))
+			}
+		}
+		if err = writeBranchRestoreOrigins(ctx, bh, values); err != nil {
+			return err
+		}
+	}
+	return nil
 }

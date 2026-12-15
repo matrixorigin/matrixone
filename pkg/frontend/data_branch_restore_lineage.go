@@ -607,6 +607,13 @@ func restitchRestoredBranchLineage(
 	if err != nil {
 		return err
 	}
+	return publishRestoredBranchLineage(sysCtx, bh, receipt, preparedRestitch{lineage, directProtection, ancestors})
+}
+
+func publishRestoredBranchLineage(
+	sysCtx context.Context, bh BackgroundExec, receipt *cloneReceipt, history preparedRestitch,
+) error {
+	lineage, directProtection, ancestors := history.lineage, history.protection, history.ancestors
 	current, err := lockRestoredBranchLineageDAG(sysCtx, bh)
 	if err != nil {
 		return err

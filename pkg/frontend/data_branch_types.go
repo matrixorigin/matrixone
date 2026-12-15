@@ -139,7 +139,8 @@ func (r collectRange) startBoundary(i int) engine.Relation {
 //	pathFromLCAToTar  = [t0, t1, t4, t9]
 //	pathFromLCAToBase = [t0, t2, t6, t13]
 type branchMetaInfo struct {
-	lcaTableId uint64
+	tarPathStartsAtFork bool
+	lcaTableId          uint64
 
 	pathFromLCAToTar   []uint64
 	pathFromLCAToTarTS []types.TS
