@@ -19,7 +19,6 @@ import (
 	"database/sql"
 	"fmt"
 	"os"
-	"sync"
 	"testing"
 	"time"
 
@@ -59,8 +58,17 @@ func TestOwnedCDCTaskLeaseGuardsCatalog(t *testing.T) {
 	require.NoError(t, err)
 	second, err := cluster.GetCNService(1)
 	require.NoError(t, err)
-	var ts taskservice.TaskService
-	require.Eventually(t, func() bool { var ok bool; ts, ok = first.RawService().(cnservice.Service).GetTaskService(); return ok }, 90*time.Second, 100*time.Millisecond)
+	// A guarded callback holds its task storage's read lock. A queued refresh
+	// blocks new readers, so the competing transaction must use a different
+	// holder even when both SQL pools happen to connect to the same CN.
+	var ts, peer taskservice.TaskService
+	require.Eventually(t, func() bool {
+		var firstReady, secondReady bool
+		ts, firstReady = first.RawService().(cnservice.Service).GetTaskService()
+		peer, secondReady = second.RawService().(cnservice.Service).GetTaskService()
+		return firstReady && secondReady
+	}, 90*time.Second, 100*time.Millisecond)
+	require.NotSame(t, ts.GetStorage(), peer.GetStorage())
 	// Keep the scenario timeout independent of waiting for cluster admission.
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
 	defer cancel()
@@ -149,44 +157,42 @@ func TestOwnedCDCTaskLeaseGuardsCatalog(t *testing.T) {
 		row.TaskRunner = nextRunner
 		row.LastHeartbeat = time.Now()
 		withOptimisticTakeover(func() {
-			updated, updateErr := ts.UpdateDaemonTask(ctx, []task.DaemonTask{row},
+			updated, updateErr := peer.UpdateDaemonTask(ctx, []task.DaemonTask{row},
 				taskservice.WithTaskRunnerCond(taskservice.EQ, previousRunner),
 				taskservice.WithTaskStatusCond(status))
 			require.NoError(t, updateErr)
 			require.Equal(t, 1, updated)
 		})
 	}
-	waitOwner := func(expected string) {
-		t.Helper()
-		var visible string
-		var readErr error
-		require.Eventually(t, func() bool {
-			readErr = db.QueryRowContext(ctx, "select task_runner from mo_task.sys_daemon_task where task_id=?", owner.DaemonID).Scan(&visible)
-			return readErr != nil || visible == expected
-		}, 30*time.Second, 100*time.Millisecond, "successor owner must be visible before the stale transaction commits")
-		require.NoError(t, readErr)
-	}
 	// Task storage can commit and read through different CNs. Wait for a
 	// successful transition to reach the reader before asserting its fields.
-	waitTask := func(status task.TaskStatus, runner string) task.DaemonTask {
+	waitVisible := func(status task.TaskStatus, runner sql.NullString) {
 		t.Helper()
-		var observed []task.DaemonTask
 		var readErr error
 		require.Eventually(t, func() bool {
 			for _, reader := range []*sql.DB{db, secondDB} {
 				var actualStatus int32
-				var actualRunner string
-				readErr = reader.QueryRowContext(ctx, "select task_status,coalesce(task_runner,'') from mo_task.sys_daemon_task where task_id=?", owner.DaemonID).Scan(&actualStatus, &actualRunner)
+				var actualRunner sql.NullString
+				readErr = reader.QueryRowContext(ctx, "select task_status,task_runner from mo_task.sys_daemon_task where task_id=?", owner.DaemonID).Scan(&actualStatus, &actualRunner)
 				if readErr != nil || actualStatus != int32(status) || actualRunner != runner {
 					return readErr != nil
 				}
 			}
-			observed, readErr = ts.QueryDaemonTask(ctx, taskservice.WithTaskIDCond(taskservice.EQ, owner.DaemonID))
-			return readErr != nil || (len(observed) == 1 && observed[0].TaskStatus == status && observed[0].TaskRunner == runner)
+			return true
 		}, 30*time.Second, 100*time.Millisecond, "committed task state must reach both CNs")
 		require.NoError(t, readErr)
+	}
+	waitTask := func(status task.TaskStatus, runner string) task.DaemonTask {
+		t.Helper()
+		waitVisible(status, sql.NullString{String: runner, Valid: true})
+		observed, readErr := ts.QueryDaemonTask(ctx, taskservice.WithTaskIDCond(taskservice.EQ, owner.DaemonID))
+		require.NoError(t, readErr)
+		require.Len(t, observed, 1)
+		require.Equal(t, status, observed[0].TaskStatus)
+		require.Equal(t, runner, observed[0].TaskRunner)
 		return observed[0]
 	}
+	waitVisible(task.TaskStatus_Running, sql.NullString{String: owner.Runner, Valid: true})
 	require.NoError(t, ts.UpdateOwnedCDCTask(ctx, owner, taskservice.CDCTaskTransition{Status: task.TaskStatus_Running}, setState("running")), "matched owner no-op task status must commit")
 	waitCatalog("running")
 	// A successor may use an optimistic transaction and bypass the old CN's
@@ -216,13 +222,8 @@ func TestOwnedCDCTaskLeaseGuardsCatalog(t *testing.T) {
 	})
 	require.Eventually(t, func() bool { n, _, ok := fault.TriggerFault(waiters); return ok && n == 1 }, 30*time.Second, 100*time.Millisecond)
 	takeoverDaemon(rows[0], owner.Runner, second.ServiceID(), task.TaskStatus_Running)
-	var visibleOwner string
-	var visibilityErr error
-	require.Eventually(t, func() bool {
-		visibilityErr = db.QueryRowContext(ctx, "select task_runner from mo_task.sys_daemon_task where task_id=?", owner.DaemonID).Scan(&visibleOwner)
-		return visibilityErr != nil || visibleOwner == second.ServiceID()
-	}, 30*time.Second, 100*time.Millisecond, "successor must be visible on the first CN before the old commit")
-	require.NoError(t, visibilityErr)
+	// Only use independent SQL readers while the publication is parked.
+	waitVisible(task.TaskStatus_Running, sql.NullString{String: second.ServiceID(), Valid: true})
 	_, err = fault.RemoveFaultPoint(ctx, taskservice.CDCLeaseGuardBeforeCommitFault)
 	require.NoError(t, err)
 	select {
@@ -242,82 +243,48 @@ func TestOwnedCDCTaskLeaseGuardsCatalog(t *testing.T) {
 	n, err = ts.UpdateDaemonTask(ctx, rows, taskservice.WithTaskRunnerCond(taskservice.EQ, second.ServiceID()))
 	require.NoError(t, err)
 	require.Equal(t, 1, n)
+	waitVisible(task.TaskStatus_Running, sql.NullString{String: owner.Runner, Valid: true})
 	wrong := owner
 	wrong.Runner = second.ServiceID()
-	require.Error(t, ts.UpdateOwnedCDCTask(ctx, wrong, taskservice.CDCTaskTransition{Status: task.TaskStatus_Running}, setState("failed")))
+	var mismatch *taskservice.CDCTaskOwnerMismatch
+	require.ErrorAs(t, ts.UpdateOwnedCDCTask(ctx, wrong, taskservice.CDCTaskTransition{Status: task.TaskStatus_Running}, setState("failed")), &mismatch)
 	require.Equal(t, "running", readState(), "lost owner must roll back the catalog")
-	entered, release := make(chan struct{}), make(chan struct{})
-	var releaseOnce sync.Once
-	t.Cleanup(func() { releaseOnce.Do(func() { close(release) }) })
-	done := make(chan error, 1)
-	go func() {
-		done <- ts.UpdateOwnedCDCTask(ctx, owner, taskservice.CDCTaskTransition{Status: task.TaskStatus_Running}, func(c context.Context, tx taskservice.SqlExecutor) error {
-			if e := setState("restarting")(c, tx); e != nil {
-				return e
-			}
-			close(entered)
-			<-release
-			return nil
-		})
-	}()
-	select {
-	case <-entered:
-	case <-ctx.Done():
-		t.Fatal("catalog mutation did not reach guard")
+
+	// Commit the competing daemon change after the catalog write but before
+	// the lease guard. The fenced transaction must lose at commit. A failed
+	// peer write or a cancelled callback cannot satisfy this assertion.
+	checkSuperseded := func(state string, changeDaemon func(context.Context) (int, error)) {
+		t.Helper()
+		var affected int
+		var peerErr error
+		err := ts.UpdateOwnedCDCTask(ctx, owner, taskservice.CDCTaskTransition{Status: task.TaskStatus_Running},
+			func(c context.Context, tx taskservice.SqlExecutor) error {
+				if err := setState(state)(c, tx); err != nil {
+					return err
+				}
+				affected, peerErr = changeDaemon(c)
+				return peerErr
+			})
+		require.NoError(t, peerErr)
+		require.Equal(t, 1, affected, "competing daemon change must commit: %v", err)
+		var conflict *mysqlDriver.MySQLError
+		require.ErrorAs(t, err, &conflict)
+		require.EqualValues(t, moerr.ErrTxnWWConflict, conflict.Number)
+		require.Equal(t, "running", readState(), "superseded catalog write must roll back")
 	}
-	takeover := rows[0]
-	takeover.TaskRunner = second.ServiceID()
-	takeover.LastHeartbeat = time.Now()
-	n, err = ts.UpdateDaemonTask(ctx, []task.DaemonTask{takeover})
-	require.NoError(t, err)
-	require.Equal(t, 1, n)
-	releaseOnce.Do(func() { close(release) })
-	select {
-	case err = <-done:
-		require.Error(t, err)
-	case <-ctx.Done():
-		t.Fatal("guard did not finish")
-	}
-	require.Equal(t, "running", readState(), "superseded owner's catalog write must roll back")
-	rows, err = ts.QueryDaemonTask(ctx, taskservice.WithTaskIDCond(taskservice.EQ, owner.DaemonID))
-	require.NoError(t, err)
-	require.Len(t, rows, 1)
-	require.Equal(t, second.ServiceID(), rows[0].TaskRunner)
+	checkSuperseded("restarting", func(c context.Context) (int, error) {
+		takeover := rows[0]
+		takeover.TaskRunner = second.ServiceID()
+		takeover.LastHeartbeat = time.Now()
+		return peer.UpdateDaemonTask(c, []task.DaemonTask{takeover})
+	})
 	owner.Runner = second.ServiceID()
-	enteredControl, releaseControl := make(chan struct{}), make(chan struct{})
-	var releaseControlOnce sync.Once
-	t.Cleanup(func() { releaseControlOnce.Do(func() { close(releaseControl) }) })
-	done = make(chan error, 1)
-	go func() {
-		done <- ts.UpdateOwnedCDCTask(ctx, owner, taskservice.CDCTaskTransition{Status: task.TaskStatus_Running}, func(c context.Context, tx taskservice.SqlExecutor) error {
-			if e := setState("failed")(c, tx); e != nil {
-				return e
-			}
-			close(enteredControl)
-			<-releaseControl
-			return nil
-		})
-	}()
-	select {
-	case <-enteredControl:
-	case <-ctx.Done():
-		t.Fatal("failure publication did not reach guard")
-	}
-	n, err = ts.UpdateDaemonTaskStatus(ctx, owner.DaemonID, task.TaskStatus_PauseRequested,
-		time.Now(), time.Time{}, taskservice.WithTaskStatusCond(task.TaskStatus_Running), taskservice.WithTaskRunnerCond(taskservice.EQ, owner.Runner))
-	require.NoError(t, err)
-	require.Equal(t, 1, n)
-	releaseControlOnce.Do(func() { close(releaseControl) })
-	select {
-	case err = <-done:
-		require.Error(t, err)
-	case <-ctx.Done():
-		t.Fatal("failure guard did not finish")
-	}
-	require.Equal(t, "running", readState(), "a newer pause must roll back the old failure publication")
-	rows, err = ts.QueryDaemonTask(ctx, taskservice.WithTaskIDCond(taskservice.EQ, owner.DaemonID))
-	require.NoError(t, err)
-	require.Equal(t, task.TaskStatus_PauseRequested, rows[0].TaskStatus)
+	rows[0] = waitTask(task.TaskStatus_Running, owner.Runner)
+	checkSuperseded("failed", func(c context.Context) (int, error) {
+		return peer.UpdateDaemonTaskStatus(c, owner.DaemonID, task.TaskStatus_PauseRequested,
+			time.Now(), time.Time{}, taskservice.WithTaskStatusCond(task.TaskStatus_Running), taskservice.WithTaskRunnerCond(taskservice.EQ, owner.Runner))
+	})
+	rows[0] = waitTask(task.TaskStatus_PauseRequested, owner.Runner)
 	rows[0].TaskStatus = task.TaskStatus_Running
 	n, err = ts.UpdateDaemonTask(ctx, rows)
 	require.NoError(t, err)
@@ -353,7 +320,7 @@ func TestOwnedCDCTaskLeaseGuardsCatalog(t *testing.T) {
 		}))
 	rows[0] = waitTask(task.TaskStatus_Error, owner.Runner)
 	waitCatalog("failed")
-	require.Error(t, ts.UpdateOwnedCDCTask(ctx, owner, taskservice.CDCTaskTransition{Status: task.TaskStatus_Running}, setState("running")))
+	require.ErrorAs(t, ts.UpdateOwnedCDCTask(ctx, owner, taskservice.CDCTaskTransition{Status: task.TaskStatus_Running}, setState("running")), &mismatch)
 	require.Equal(t, "failed", readState(), "an old running owner must not erase a terminal failure")
 	var diagnostic string
 	require.NoError(t, db.QueryRowContext(ctx, "select err_msg from mo_catalog.mo_cdc_task where account_id=0 and task_id=?", taskID).Scan(&diagnostic))
@@ -384,7 +351,7 @@ func TestOwnedCDCTaskLeaseGuardsCatalog(t *testing.T) {
 				return 0, e
 			}
 			catalogAffected = count
-			if e = ts.HeartbeatDaemonTask(c, staleHeartbeat); e != nil {
+			if e = peer.HeartbeatDaemonTask(c, staleHeartbeat); e != nil {
 				return 0, e
 			}
 			heartbeatApplied = true
@@ -419,10 +386,12 @@ func TestOwnedCDCTaskLeaseGuardsCatalog(t *testing.T) {
 	// A replacement must not claim a failed restart without atomically
 	// preserving the restart marker, even if it crashes before Start.
 	setCatalogState := func(state string) {
+		t.Helper()
 		res, e := first.RawService().(cnservice.Service).GetSQLExecutor().Exec(ctx,
 			fmt.Sprintf("update mo_catalog.mo_cdc_task set state='%s' where account_id=0 and task_id='%s'", state, taskID), executor.Options{}.WithAccountID(0))
 		require.NoError(t, e)
 		res.Close()
+		waitCatalog(state)
 	}
 	rows[0].TaskStatus = task.TaskStatus_RestartRequested
 	rows[0].TaskRunner = first.ServiceID()
@@ -431,7 +400,6 @@ func TestOwnedCDCTaskLeaseGuardsCatalog(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, 1, n)
 	setCatalogState("failed")
-	waitCatalog("failed")
 	claim := rows[0]
 	claim.TaskStatus = task.TaskStatus_Running
 	claim.TaskRunner = second.ServiceID()
@@ -456,13 +424,11 @@ func TestOwnedCDCTaskLeaseGuardsCatalog(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, 1, n)
 	setCatalogState("paused")
-	waitCatalog("paused")
 	claimed, err = ts.GetStorage().ClaimCDCRestart(ctx, claim, first.ServiceID(), staleBefore)
 	require.NoError(t, err)
 	require.False(t, claimed, "a paused catalog must not be reopened by an old restart")
 	require.Equal(t, "paused", readState())
 	setCatalogState("failed")
-	waitCatalog("failed")
 	claimed, err = ts.GetStorage().ClaimCDCRestart(ctx, claim, first.ServiceID(), staleBefore)
 	require.NoError(t, err)
 	require.True(t, claimed)
@@ -511,7 +477,7 @@ func TestOwnedCDCTaskLeaseGuardsCatalog(t *testing.T) {
 	require.Eventually(t, func() bool { waiters, _, ok := fault.TriggerFault(claimWaiters); return ok && waiters == 1 }, 30*time.Second, 100*time.Millisecond)
 	rows[0].LastHeartbeat = time.Now()
 	takeoverDaemon(rows[0], first.ServiceID(), "successor-claim", task.TaskStatus_RestartRequested)
-	waitOwner("successor-claim")
+	waitVisible(task.TaskStatus_RestartRequested, sql.NullString{String: "successor-claim", Valid: true})
 	_, err = fault.RemoveFaultPoint(ctx, taskservice.CDCLeaseGuardBeforeCommitFault)
 	require.NoError(t, err)
 	var staleClaim claimResult
@@ -576,7 +542,7 @@ func TestOwnedCDCTaskLeaseGuardsCatalog(t *testing.T) {
 	})
 	require.Eventually(t, func() bool { waiters, _, ok := fault.TriggerFault(controlWaiters); return ok && waiters == 1 }, 30*time.Second, 100*time.Millisecond)
 	takeoverDaemon(rows[0], second.ServiceID(), "successor-control", task.TaskStatus_Running)
-	waitOwner("successor-control")
+	waitVisible(task.TaskStatus_Running, sql.NullString{String: "successor-control", Valid: true})
 	_, err = fault.RemoveFaultPoint(ctx, taskservice.CDCLeaseGuardBeforeCommitFault)
 	require.NoError(t, err)
 	var staleControl controlResult
@@ -593,7 +559,6 @@ func TestOwnedCDCTaskLeaseGuardsCatalog(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, task.TaskStatus_Running, rows[0].TaskStatus)
 	require.Equal(t, "successor-control", rows[0].TaskRunner)
-	setCatalogState("failed")
 
 	for _, nullRunner := range []bool{false, true} {
 		rows[0].TaskStatus = task.TaskStatus_RestartRequested
@@ -608,6 +573,9 @@ func TestOwnedCDCTaskLeaseGuardsCatalog(t *testing.T) {
 			require.NoError(t, e)
 			res.Close()
 		}
+		// A fixed-snapshot claim can use either CN. Check the exact runner
+		// representation and the later catalog write before taking its snapshot.
+		waitVisible(task.TaskStatus_RestartRequested, sql.NullString{Valid: !nullRunner})
 		setCatalogState("failed")
 		claim = rows[0]
 		claim.TaskStatus = task.TaskStatus_Running
