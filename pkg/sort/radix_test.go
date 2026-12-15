@@ -415,7 +415,7 @@ func TestSortByKeysAllocationsStringsDecimal128(t *testing.T) {
 		vecs := make([]*vector.Vector, 0, 3)
 		vecs = append(vecs,
 			radixStringVector(t, mp, types.CharsetUTF8, n, 0, func(int) string { return fmt.Sprintf("customer-%016x", r.Uint64()) }),
-			radixStringVector(t, mp, types.CharsetBinary, n, 0, func(int) string { return fmt.Sprintf("customer-%016x", r.Uint64()) }))
+			radixStringVector(t, mp, types.CharsetBinary, n, 0, func(int) string { return fmt.Sprintf("%016x-customer", r.Uint64()) }))
 		dec := vector.NewVec(types.New(types.T_decimal128, 38, 2), mp)
 		for i := 0; i < n; i++ {
 			require.NoError(t, vector.AppendFixed(dec, types.Decimal128{B0_63: r.Uint64(), B64_127: uint64(r.Int63n(1 << 30))}, false, mp))

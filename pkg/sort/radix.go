@@ -262,8 +262,10 @@ func fillStringKeys(dst []uint64, os []int64, vec *vector.Vector, kind keyKind, 
 }
 
 // sortStringRuns sorts each run of equal level keys of os (keys holds them, os sorted by
-// them) by the next level, and past stringKeyLevels, for a short run, or when the next
-// level has no key bytes, by the comparator. Buffers are as for sortByKeyBuffers.
+// them) by the next level, and past stringKeyLevels or for a short run by the
+// comparator. A run whose keys end before the next level holds equal values: a
+// general_ci key has no zero byte, and raw values are equal when their lengths are.
+// Buffers are as for sortByKeyBuffers.
 func sortStringRuns(os []int64, keys, tmp []uint64, rows, tmpRows []uint32, vec *vector.Vector,
 	kind keyKind, desc, sqlOrder bool, level int) {
 	n := len(os)
@@ -274,21 +276,36 @@ func sortStringRuns(os []int64, keys, tmp []uint64, rows, tmpRows []uint32, vec 
 		}
 		if e-s > 1 {
 			run := os[s:e]
-			if e-s < keyedMinRows || level+1 >= stringKeyLevels ||
-				!fillStringKeys(keys[s:e], run, vec, kind, desc, level+1) {
+			switch {
+			case e-s < keyedMinRows || level+1 >= stringKeyLevels:
 				sortVarlenaByCompare(desc, run, vec, sqlOrder)
-			} else {
+			case !fillStringKeys(keys[s:e], run, vec, kind, desc, level+1):
+				if kind == rawStringKeys && !equalLengths(run, vec) {
+					sortVarlenaByCompare(desc, run, vec, sqlOrder)
+				}
+			default:
 				var rr, tr []uint32
 				if rows != nil {
 					rr, tr = rows[s:e], tmpRows[s:e]
 				}
 				sortByKeyBuffers(run, keys[s:e], tmp[s:e], rr, tr, 64)
-				fillStringKeys(keys[s:e], run, vec, kind, desc, level+1)
 				sortStringRuns(run, keys[s:e], tmp[s:e], rr, tr, vec, kind, desc, sqlOrder, level+1)
 			}
 		}
 		s = e
 	}
+}
+
+// equalLengths reports whether every row of os has the same byte length.
+func equalLengths(os []int64, vec *vector.Vector) bool {
+	data, area := vector.MustVarlenaRawData(vec)
+	n := len(data[os[0]].GetByteSlice(area))
+	for _, row := range os[1:] {
+		if len(data[row].GetByteSlice(area)) != n {
+			return false
+		}
+	}
+	return true
 }
 
 // RadixScratchRows returns the lengths of ByVectorsScratch.RadixKeys and RadixRows that
@@ -365,21 +382,22 @@ func trySortByKeys(desc bool, os []int64, vec *vector.Vector, sqlOrder bool, scr
 	default:
 		fillStringKeys(keys, os, vec, kind, desc, 0)
 		sortByKeyBuffers(os, keys, tmp, rows, tmpRows, 64)
-		fillStringKeys(keys, os, vec, kind, desc, 0)
 		sortStringRuns(os, keys, tmp, rows, tmpRows, vec, kind, desc, sqlOrder, 0)
 	}
 	return true
 }
 
 // sortByKeyBuffers stably sorts os by keys (keys[i] is os[i]'s key, ascending unsigned
-// order). tmp has len(os) elements; rows and tmpRows too when bits > 32 and len(os) >=
-// radixMinRows. Ordered or strictly reversed keys need one pass.
+// order) and leaves keys sorted with it. tmp has len(os) elements; rows and tmpRows too
+// when bits > 32 and len(os) >= radixMinRows. Ordered or strictly reversed keys need one
+// pass.
 func sortByKeyBuffers(os []int64, keys, tmp []uint64, rows, tmpRows []uint32, bits uint) {
 	switch keysOrder(keys) {
 	case keysAscending:
 		return
 	case keysDescending:
 		slices.Reverse(os)
+		slices.Reverse(keys)
 		return
 	}
 	switch {
@@ -416,7 +434,9 @@ func keysOrder(keys []uint64) int {
 
 // inputOrdered reports whether radixSamplePairs neighbour pairs of os at pseudo-random
 // positions keep the ascending order of vec's keys (a string's first 8 key bytes) or
-// reverse it, with at least one pair that is not equal.
+// reverse it, with at least one pair that is not equal. For raw strings it also reports
+// true when at least half the pairs share their first 8 bytes: comparing such bytes
+// costs less than keying them level by level.
 func inputOrdered(kind keyKind, os []int64, vec *vector.Vector, bits uint) bool {
 	var rows [2 * radixSamplePairs]int64
 	var keys, low [2 * radixSamplePairs]uint64
@@ -449,6 +469,9 @@ func inputOrdered(kind keyKind, os []int64, vec *vector.Vector, bits uint) bool 
 		} else if a > b {
 			falls++
 		}
+	}
+	if kind == rawStringKeys && 2*(rises+falls) <= radixSamplePairs {
+		return true
 	}
 	return (rises == 0) != (falls == 0)
 }
@@ -483,12 +506,32 @@ func sortPackedKeys(os []int64, keys []uint64, bits uint, packed []uint64) {
 			s = e
 		}
 	}
-	// keys is free now: keep the original selectors there.
-	for i, row := range os {
-		keys[i] = uint64(row)
-	}
 	for i, p := range packed {
-		os[i] = int64(keys[uint32(p)])
+		packed[i] = uint64(uint32(p))
+	}
+	permuteInPlace(os, keys, packed)
+}
+
+// permuteInPlace moves os[from[i]] and keys[from[i]] to position i, following the
+// permutation's cycles; it marks from with its top bit.
+func permuteInPlace(os []int64, keys, from []uint64) {
+	const done = 1 << 63
+	for i := range from {
+		if from[i]&done != 0 {
+			continue
+		}
+		row, key := os[i], keys[i]
+		j := i
+		for {
+			k := int(from[j])
+			from[j] |= done
+			if k == i {
+				os[j], keys[j] = row, key
+				break
+			}
+			os[j], keys[j] = os[k], keys[k]
+			j = k
+		}
 	}
 }
 
@@ -572,12 +615,16 @@ func radixSortPacked(os []int64, keys, tmp []uint64, bits uint) {
 	for i, v := range src {
 		os[i] = int64(dst[uint32(v)])
 	}
+	for i, v := range src {
+		keys[i] = v >> 32
+	}
 }
 
 // radixSortWide stably sorts os by 64-bit keys, moving each key with its position.
 // tmpKeys, idx and tmpIdx have len(os) elements.
 func radixSortWide(os []int64, keys, tmpKeys []uint64, idx, tmpIdx []uint32, bits uint) {
 	n := len(os)
+	orig := keys
 	counts, digits := radixDigits(keys, bits)
 	for i := range idx {
 		idx[i] = uint32(i)
@@ -602,5 +649,8 @@ func radixSortWide(os []int64, keys, tmpKeys []uint64, idx, tmpIdx []uint32, bit
 	}
 	for i, j := range idx {
 		os[i] = int64(tmpKeys[j])
+	}
+	if &keys[0] != &orig[0] {
+		copy(orig, keys)
 	}
 }
