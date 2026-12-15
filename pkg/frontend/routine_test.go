@@ -25,6 +25,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/golang/mock/gomock"
@@ -333,19 +334,43 @@ func TestRoutineManagerClosedCancelsActiveLifecycleOperation(t *testing.T) {
 	}
 }
 
-func TestCanceledMigrationAdmissionDoesNotConsumeMigrateOnce(t *testing.T) {
-	routine := NewRoutine(context.Background(), &testMysqlWriter{}, &config.FrontendParameters{})
-	t.Cleanup(routine.cancelRoutineFunc)
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-
-	require.ErrorIs(t, routine.migrateConnectionTo(ctx, &query.MigrateConnToRequest{}), context.Canceled)
-
-	ran := false
-	routine.mc.migrateOnce.Do(func() {
-		ran = true
+func TestRequestWaitsForMigrationToReleaseSession(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		rt := &Routine{mc: newMigrateController()}
+		ctx, cancel := context.WithCancel(t.Context())
+		_, ok := rt.mc.beginOperationWithContext(ctx)
+		require.True(t, ok)
+		admitted := make(chan bool, 1)
+		go func() { admitted <- rt.setInProcessRequest(true) }()
+		synctest.Wait()
+		require.Empty(t, admitted)
+		// Cancellation signals the exporter, but it still owns the session
+		// until it has finished unwinding.
+		cancel()
+		synctest.Wait()
+		require.Empty(t, admitted)
+		rt.mc.endOperation()
+		require.True(t, <-admitted)
+		require.True(t, rt.setInProcessRequest(false))
 	})
-	require.True(t, ran, "caller cancellation before admission must allow a later migration retry")
+}
+
+func TestMigrationAdmissionAndDuplicateReplay(t *testing.T) {
+	ses, _ := newScalarSQLTestSession(t, 48)
+	ses.SetTenantInfo(getDefaultAccount())
+	rt := &Routine{mc: newMigrateController(), ses: ses}
+	req := &query.MigrateConnToRequest{ConnID: 48, RoleState: migrationRoleState(ses)}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	require.ErrorIs(t, rt.migrateConnectionTo(ctx, req), context.Canceled)
+	require.True(t, rt.setInProcessRequest(true))
+	require.ErrorIs(t, rt.migrateConnectionTo(t.Context(), req), moerr.GetOkExpectedMigrationPreparedState())
+	require.True(t, rt.setInProcessRequest(false))
+	require.NoError(t, rt.migrateConnectionTo(t.Context(), req))
+	// A duplicate RPC acknowledges the first replay even during a later SQL request.
+	require.True(t, rt.setInProcessRequest(true))
+	require.NoError(t, rt.migrateConnectionTo(t.Context(), req))
+	require.True(t, rt.setInProcessRequest(false))
 }
 
 func TestCanceledResetAdmissionDoesNotTouchSession(t *testing.T) {
@@ -431,7 +456,7 @@ func TestMigrateConnectionFromRejectsClosedRoutineBeforeReadingSession(t *testin
 	t.Cleanup(routine.cancelRoutineFunc)
 	routine.mc.waitAndClose()
 
-	err := routine.migrateConnectionFromWithContext(context.Background(), &query.MigrateConnFromResponse{}, false)
+	err := routine.migrateConnectionFromWithContext(context.Background(), &query.MigrateConnFromRequest{}, &query.MigrateConnFromResponse{})
 	require.Error(t, err)
 }
 

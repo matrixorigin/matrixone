@@ -23,6 +23,7 @@ import (
 	"maps"
 	"slices"
 	"sync"
+	"sync/atomic"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -37,13 +38,14 @@ import (
 // operations with routine cleanup.
 type migrateController struct {
 	sync.Mutex
-	migrateOnce sync.Once
-	// migrateErr is the stable result returned to duplicate migration calls.
-	migrateErr error
+	// Lifecycle operations are serialized. Only completed replay is cached,
+	// so a busy destination can refuse admission without consuming a retry.
+	migrateDone bool
+	migrateErr  error
 	// closed indicates if the session has been closed.
 	closed bool
 	// inProgress indicates if a lifecycle operation is in progress.
-	inProgress bool
+	inProgress atomic.Bool
 	// operationCancel cancels the active lifecycle operation. It is published
 	// together with inProgress while holding the controller lock.
 	operationCancel context.CancelFunc
@@ -64,9 +66,13 @@ func newMigrateController() *migrateController {
 // the routine closed.
 func (mc *migrateController) waitAndClose() {
 	mc.startClose()
+	mc.waitUntilIdle()
+}
+
+func (mc *migrateController) waitUntilIdle() {
 	mc.Lock()
 	defer mc.Unlock()
-	for mc.inProgress {
+	for mc.inProgress.Load() {
 		mc.cond.Wait()
 	}
 }
@@ -104,7 +110,7 @@ func (mc *migrateController) tryStartCloseWhenIdle() bool {
 		return false
 	}
 	defer mc.Unlock()
-	if mc.inProgress {
+	if mc.inProgress.Load() {
 		return false
 	}
 	mc.closed = true
@@ -135,7 +141,7 @@ func (mc *migrateController) beginOperationWithContext(ctx context.Context) (con
 
 	mc.Lock()
 	defer mc.Unlock()
-	for mc.inProgress && !mc.closed && ctx.Err() == nil {
+	for mc.inProgress.Load() && !mc.closed && ctx.Err() == nil {
 		mc.cond.Wait()
 	}
 	return mc.startOperationLocked(ctx)
@@ -161,12 +167,12 @@ func (mc *migrateController) startOperationLocked(ctx context.Context) (context.
 	if mc.closed || ctx.Err() != nil {
 		return nil, false
 	}
-	if mc.inProgress {
+	if mc.inProgress.Load() {
 		return nil, false
 	}
 	operationCtx, cancel := context.WithCancel(ctx)
 	mc.goroutineID = GetRoutineId()
-	mc.inProgress = true
+	mc.inProgress.Store(true)
 	mc.operationCancel = cancel
 	return operationCtx, true
 }
@@ -180,7 +186,7 @@ func (mc *migrateController) endOperation() {
 		mc.operationCancel()
 		mc.operationCancel = nil
 	}
-	mc.inProgress = false
+	mc.inProgress.Store(false)
 	mc.goroutineID = 0
 	mc.cond.Broadcast()
 }
@@ -389,14 +395,7 @@ func canReplayMigrationStatement(stmt tree.Statement) bool {
 	}
 }
 
-func (rt *Routine) exportMigrationPrepares(ses *Session) ([]*query.PrepareStmt, error) {
-	// A no-response command can still be running after the proxy has sent
-	// it. Keep the prepared metadata stable until its wire copy is complete.
-	rt.mu.Lock()
-	defer rt.mu.Unlock()
-	if rt.inProcessRequest {
-		return nil, moerr.GetOkExpectedMigrationPreparedState()
-	}
+func exportMigrationPrepares(ses *Session) ([]*query.PrepareStmt, error) {
 	statements := ses.GetPrepareStmts()
 	if len(statements) == 0 {
 		return nil, nil

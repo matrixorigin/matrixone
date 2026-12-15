@@ -35,7 +35,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/pb/query"
 	"github.com/matrixorigin/matrixone/pkg/queryservice"
-	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/util/metric"
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
 	"github.com/matrixorigin/matrixone/pkg/util/trace"
@@ -560,18 +559,7 @@ func (rm *RoutineManager) MigrateConnectionFromWithContext(
 	if routine == nil {
 		return moerr.NewInternalErrorf(rm.ctx, "cannot get routine to migrate connection %d", req.ConnID)
 	}
-	switch req.Action {
-	case query.MigrateConnFromAction_MigrateConnFromSkipUserLevelLockRelease:
-		if states := function.UserLevelLocksForMigration(routine.getSession().proc); len(states) > 0 {
-			return moerr.NewInternalErrorNoCtx("cannot migrate connection while user-level locks are held")
-		}
-		return routine.migrateConnectionFromWithContext(ctx, nil, false)
-	case query.MigrateConnFromAction_MigrateConnFromEnableUserLevelLockRelease:
-		routine.getSession().userLevelLocksMigrated = false
-		return nil
-	default:
-		return routine.migrateConnectionFromWithContext(ctx, resp, req.UserDefinedVarsSupported)
-	}
+	return routine.migrateConnectionFromWithContext(ctx, req, resp)
 }
 
 func (rm *RoutineManager) ResetSession(req *query.ResetSessionRequest, resp *query.ResetSessionResponse) error {

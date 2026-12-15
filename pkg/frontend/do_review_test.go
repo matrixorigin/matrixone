@@ -278,8 +278,8 @@ func TestMigrationPreservesReadMinimumWithoutUserVariables(t *testing.T) {
 	ts := timestamp.Timestamp{PhysicalTime: 100, LogicalTime: 7}
 	source.updateLastCommitTS(ts)
 	exported := &query.MigrateConnFromResponse{}
-	require.ErrorIs(t, rt.migrateConnectionFromWithContext(t.Context(), exported, false), moerr.GetOkExpectedNotSafeToStartTransfer())
-	require.NoError(t, rt.migrateConnectionFromWithContext(t.Context(), exported, true))
+	require.ErrorIs(t, rt.migrateConnectionFromWithContext(t.Context(), &query.MigrateConnFromRequest{}, exported), moerr.GetOkExpectedNotSafeToStartTransfer())
+	require.NoError(t, rt.migrateConnectionFromWithContext(t.Context(), &query.MigrateConnFromRequest{UserDefinedVarsSupported: true}, exported))
 	req := &query.MigrateConnToRequest{ConnID: 46, RoleState: exported.RoleState, UserDefinedVars: exported.UserDefinedVars}
 	require.NoError(t, Migrate(t.Context(), dst, req))
 	require.Equal(t, ts, dst.getLastCommitTS())
@@ -392,7 +392,7 @@ func TestMigrationReplaysSafeSystemVariableSet(t *testing.T) {
 	routine := &Routine{mc: newMigrateController()}
 	routine.setSession(source)
 	exported := &query.MigrateConnFromResponse{}
-	require.NoError(t, routine.migrateConnectionFromWithContext(t.Context(), exported, true))
+	require.NoError(t, routine.migrateConnectionFromWithContext(t.Context(), &query.MigrateConnFromRequest{UserDefinedVarsSupported: true}, exported))
 
 	dst, _ := newScalarSQLTestSession(t, 52)
 	dst.SetTenantInfo(getDefaultAccount())
@@ -475,7 +475,7 @@ func TestMigrationPinsMultiStatementDefault(t *testing.T) {
 			export := func() error {
 				src.SetTenantInfo(getDefaultAccount())
 				defer src.SetTenantInfo(nil)
-				return rt.migrateConnectionFromWithContext(t.Context(), &query.MigrateConnFromResponse{}, true)
+				return rt.migrateConnectionFromWithContext(t.Context(), &query.MigrateConnFromRequest{UserDefinedVarsSupported: true}, &query.MigrateConnFromResponse{})
 			}
 			scalarSQL(t, src, wire, "set lock_wait_timeout=5")
 			scalarSQL(t, src, wire, "do 'default'; do 1")
