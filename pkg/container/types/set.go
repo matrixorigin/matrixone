@@ -53,7 +53,12 @@ func NormalizeSetValues(values []string, identity uint32) ([]string, error) {
 		return nil, moerr.NewInvalidInputNoCtxf("set type out of max length %d", MaxSetMembers)
 	}
 
-	normalized := make(map[string]struct{}, len(values))
+	// Legacy definitions rejected duplicates at decode time. New definitions
+	// retain every bit position and diagnose duplicates at DDL execution.
+	var legacyKeys map[string]struct{}
+	if identity == EnumCollationLegacy {
+		legacyKeys = make(map[string]struct{}, len(values))
+	}
 	result := make([]string, 0, len(values))
 	for _, value := range values {
 		if strings.Contains(value, ",") {
@@ -61,15 +66,13 @@ func NormalizeSetValues(values []string, identity uint32) ([]string, error) {
 		}
 
 		trimmed := strings.TrimRight(value, " ")
-		key, err := setMemberKey(identity, trimmed)
-		if err != nil {
-			return nil, err
+		if legacyKeys != nil {
+			key := sqlcompat.ToLower(trimmed)
+			if _, ok := legacyKeys[key]; ok {
+				return nil, moerr.NewInvalidInputNoCtxf("duplicate set member %q", value)
+			}
+			legacyKeys[key] = struct{}{}
 		}
-		if _, ok := normalized[key]; ok {
-			return nil, moerr.NewInvalidInputNoCtxf("duplicate set member %q", value)
-		}
-
-		normalized[key] = struct{}{}
 		result = append(result, trimmed)
 	}
 	return result, nil
@@ -143,6 +146,9 @@ func NewSetMapping(source, target string, sourceIdentity, targetIdentity uint32)
 		return SetMapping{}, err
 	}
 	mapping := SetMapping{source: from, target: to}
+	if from == to {
+		return mapping, nil
+	}
 	for i, member := range from.values {
 		if bit, ok := to.lookupMember(member); ok {
 			mapping.bits[i] = bit
@@ -158,6 +164,10 @@ func NewSetMapping(source, target string, sourceIdentity, targetIdentity uint32)
 func (mapping *SetMapping) Convert(value uint64, ignore bool) (uint64, error) {
 	if _, err := mapping.source.ParseValue(value); err != nil {
 		return 0, err
+	}
+	// Identical cached domains preserve positions even when names repeat.
+	if mapping.source == mapping.target {
+		return value, nil
 	}
 	if missing := value & mapping.missing; missing != 0 && !ignore {
 		member := mapping.source.values[bits.TrailingZeros64(missing)]
@@ -220,7 +230,11 @@ func NewSetDomain(setStr string, identity uint32) (*SetDomain, error) {
 		if err != nil {
 			return nil, err
 		}
-		memberBits[key] = bit
+		// A name selects its first occurrence. Numeric masks can still
+		// address all declared positions, including equivalent labels.
+		if _, exists := memberBits[key]; !exists {
+			memberBits[key] = bit
+		}
 		validBitmap |= bit
 	}
 
@@ -230,6 +244,12 @@ func NewSetDomain(setStr string, identity uint32) (*SetDomain, error) {
 		identity:    identity,
 		validBitmap: validBitmap,
 	}, nil
+}
+
+// DisplayReversible reports whether a displayed SET uniquely identifies its bitmap.
+func (d *SetDomain) DisplayReversible() bool {
+	_, empty := d.memberBits[""]
+	return !empty && len(d.memberBits) == len(d.values)
 }
 
 func (d *SetDomain) lookupMember(item string) (uint64, bool) {

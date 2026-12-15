@@ -15,6 +15,7 @@
 package external
 
 import (
+	"fmt"
 	"io"
 	"strings"
 	"testing"
@@ -279,6 +280,64 @@ func TestJSONLineErrorModeTolerates(t *testing.T) {
 			{a: 2, s: "beta", line: 3},
 		})
 	})
+}
+
+func TestJSONLineRecordBoundaries(t *testing.T) {
+	for _, tc := range []struct {
+		shape, complete, partial, multiline string
+		invalid                             []string
+	}{
+		{
+			tree.OBJECT, `{"a":1,"s":"ok"}`, `{"a":2,"s":"`,
+			"{\"a\":\t1,\n\"s\":\"ok\",\n\t\"x\":[{\"k\":\"\\\"}]\"}]}",
+			[]string{"{\"a\":1\n2,\"s\":\"ok\"}", "{\"a\":1,\"s\":\"ab\ncd\"}", "{\"a\":\tNOT_JSON\n 42,\"s\":\"ok\"}"},
+		},
+		{
+			tree.ARRAY, `[1,"ok"]`, `[2,"unfinished"`,
+			"[\t1,\n\"ok\"\n]",
+			[]string{"[1\n2,\"ok\"]", "[1,\"ab\ncd\"]", "[\tNOT_JSON\n 42,\"ok\"]"},
+		},
+	} {
+		for _, ending := range []string{"", "\n"} {
+			t.Run(fmt.Sprintf("%s/newline=%t", tc.shape, ending != ""), func(t *testing.T) {
+				param, proc, bat := errorModeParam(t, tree.JSONLINE, tc.shape, colLine)
+				err := readAllText(t, param, proc, bat, tc.complete+"\n"+tc.partial+ending)
+				require.ErrorContains(t, err, "incomplete json record")
+			})
+		}
+		for _, input := range tc.invalid {
+			t.Run(tc.shape+"/"+input, func(t *testing.T) {
+				param, proc, bat := errorModeParam(t, tree.JSONLINE, tc.shape, colLine)
+				require.Error(t, readAllText(t, param, proc, bat, input+"\n"))
+				require.Zero(t, bat.Vecs[colA].Length())
+			})
+		}
+		t.Run(tc.shape+"/continued", func(t *testing.T) {
+			param, proc, bat := errorModeParam(t, tree.JSONLINE, tc.shape, colMsg)
+			require.NoError(t, readAllText(t, param, proc, bat, tc.multiline+"\n"+tc.complete))
+			require.Equal(t, 2, bat.RowCount())
+			require.Equal(t, int32(1), vector.GetFixedAtWithTypeCheck[int32](bat.Vecs[colA], 0))
+			require.Equal(t, "ok", bat.Vecs[colS].GetStringAt(0))
+			require.Equal(t, int64(1), vector.GetFixedAtWithTypeCheck[int64](bat.Vecs[colLine], 0))
+			require.Equal(t, int64(4), vector.GetFixedAtWithTypeCheck[int64](bat.Vecs[colLine], 1))
+		})
+	}
+}
+
+func TestJSONLineContinuationSizeLimit(t *testing.T) {
+	const record = "[1,\n2]"
+	param, proc, _ := errorModeParam(t, tree.JSONLINE, tree.ARRAY, colLine)
+	for _, limit := range []int{len(record), len(record) - 1} {
+		parser, err := newCSVParserFromReader(param.Extern, strings.NewReader("2]"))
+		require.NoError(t, err)
+		got, err := completeJSONRecord(proc.Ctx, parser, "[1,", limit)
+		if limit == len(record) {
+			require.NoError(t, err)
+			require.Equal(t, record, got)
+		} else {
+			require.ErrorContains(t, err, "txn-entry-size-limit")
+		}
+	}
 }
 
 // TestJSONLineWithoutErrorColumnsStillFails: pruned error columns restore the

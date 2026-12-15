@@ -679,6 +679,41 @@ func TestBinaryEnumAssignment32814(t *testing.T) {
 		require.ErrorContains(t, err, "duplicated value")
 		require.Equal(t, []witness{{1, "A", "41", 1}}, read(t, "padded_alter"))
 	})
+	t.Run("duplicate set diagnostics", func(t *testing.T) {
+		defer exec(t, "set sql_mode='STRICT_TRANS_TABLES'")
+		exec(t, "set sql_mode='STRICT_TRANS_TABLES'")
+		exec(t, "create table set_alter(id int primary key)")
+		exec(t, "insert into set_alter values (1)")
+		const create = "create table set_dup(id int primary key, e set('a','A ','b') collate utf8mb4_general_ci default 'A')"
+		const alter = "alter table set_alter add column e set('a','a','2') default 2"
+		const diagnostic = " 1291 Column 'e' has duplicated value 'a' in SET"
+		for _, ddl := range []string{create, alter} {
+			_, err := conn.ExecContext(ctx, ddl)
+			var sqlErr *mysql.MySQLError
+			require.ErrorAs(t, err, &sqlErr)
+			require.EqualValues(t, 1291, sqlErr.Number)
+			require.Equal(t, "HY000", string(sqlErr.SQLState[:]))
+			require.Equal(t, []string{"Error" + diagnostic}, warnings(t))
+		}
+		_, err := conn.ExecContext(ctx, "create table set_bad(e set('a','a') default 'missing')")
+		require.Error(t, err)
+		require.Equal(t, []string{"Error 1067 Invalid default value for 'e'"}, warnings(t))
+		stmt, err := conn.PrepareContext(ctx, "create table set_prepared(e set('a','a'))")
+		require.NoError(t, err)
+		defer stmt.Close()
+		exec(t, "set sql_mode=''")
+		for _, ddl := range []string{create, alter} {
+			exec(t, ddl)
+			require.Equal(t, []string{"Note" + diagnostic}, warnings(t))
+		}
+		_, err = stmt.ExecContext(ctx)
+		require.NoError(t, err)
+		require.Equal(t, []string{"Note" + diagnostic}, warnings(t))
+		exec(t, "insert into set_dup(id) values(1)")
+		exec(t, "insert into set_dup values(2,2),(3,3),(4,'b')")
+		require.Equal(t, []witness{{1, "a", "61", 1}, {2, "A", "41", 2}, {3, "a,A", "612C41", 3}, {4, "b", "62", 4}}, read(t, "set_dup"))
+		require.Equal(t, []witness{{1, "a", "61", 2}}, read(t, "set_alter"))
+	})
 	t.Run("duplicate enum diagnostics", func(t *testing.T) {
 		defer exec(t, "set sql_mode='STRICT_TRANS_TABLES'")
 		assertDuplicate := func(err error) {

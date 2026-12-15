@@ -3631,11 +3631,11 @@ func (c *Compile) compileExternScanParallelReadWrite(node *plan.Node, param *tre
 	}
 	// Splitting a file by byte offset is reserved for the single-file case;
 	// multiple files are distributed whole by multiFileFanoutEligible above.
-	if len(fileList) > 1 {
+	if len(fileList) != 1 || len(fileSize) != 1 {
 		return nil, moerr.NewInternalError(c.proc.Ctx, "byte-offset parallel read is reserved for a single file")
 	}
 	visibleCols := make([]*plan.ColDef, 0)
-	if param.Strict {
+	if param.Strict && param.Format != tree.JSONLINE {
 		for _, col := range node.TableDef.Cols {
 			if !col.Hidden {
 				visibleCols = append(visibleCols, col)
@@ -3670,16 +3670,14 @@ func (c *Compile) compileExternScanParallelReadWrite(node *plan.Node, param *tre
 
 	parallelSize := GetExternParallelSize(fileSize[0], mcpu)
 
-	var fileOffset [][]int64
-	for i := 0; i < len(fileList); i++ {
-		param.Filepath = fileList[i]
-		adjustEnum := param.ExternType == int32(plan.ExternType_LOAD) && !param.EnumAsOrdinal && (param.Local || !strictSqlMode)
-		arr, err := external.ReadFileOffset(param, parallelSize, fileSize[i], visibleCols, adjustEnum)
-		fileOffset = append(fileOffset, arr)
-		if err != nil {
-			return nil, err
-		}
+	param.Filepath = fileList[0]
+	adjustEnum := param.ExternType == int32(plan.ExternType_LOAD) && !param.EnumAsOrdinal && (param.Local || !strictSqlMode)
+	offsets, err := external.ReadFileOffset(param, parallelSize, fileSize[0], visibleCols, adjustEnum)
+	if err != nil {
+		return nil, err
 	}
+	// A probe may decline any cut. Schedule only the ranges actually found.
+	parallelSize = len(offsets) / 2
 
 	var ss []*Scope
 	pre := 0
@@ -3690,23 +3688,7 @@ func (c *Compile) compileExternScanParallelReadWrite(node *plan.Node, param *tre
 		scope.IsLoad = true
 		count := min(parallelSize, ID2Addr[i])
 		scope.NodeInfo.Mcpu = count
-		fileOffsetTmp := make([]*pipeline.FileOffset, len(fileList))
-		for j := range fileOffsetTmp {
-			preIndex := pre
-			fileOffsetTmp[j] = &pipeline.FileOffset{}
-			fileOffsetTmp[j].Offset = make([]int64, 0)
-			if param.Strict {
-				if 2*preIndex+2*count < len(fileOffset[j]) {
-					fileOffsetTmp[j].Offset = append(fileOffsetTmp[j].Offset, fileOffset[j][2*preIndex:2*preIndex+2*count]...)
-				} else if 2*preIndex < len(fileOffset[j]) {
-					fileOffsetTmp[j].Offset = append(fileOffsetTmp[j].Offset, fileOffset[j][2*preIndex:]...)
-				} else {
-					continue
-				}
-			} else {
-				fileOffsetTmp[j].Offset = append(fileOffsetTmp[j].Offset, fileOffset[j][2*preIndex:2*preIndex+2*count]...)
-			}
-		}
+		fileOffsetTmp := []*pipeline.FileOffset{{Offset: offsets[2*pre : 2*(pre+count)]}}
 		logutil.Infof("compileExternScanParallelReadWrite, len of cnList is %d, cn addr is %s, mcpu is %d, filepath is %s, file size is %d", len(stageNodes), stageNodes[i].Addr, scope.NodeInfo.Mcpu, param.ExParamConst.Filepath, param.ExParamConst.FileSize)
 		logutil.Infof("compileExternScanParallelReadWrite, %v\n", fileOffsetTmp)
 		op := constructExternal(node, param, c.proc.Ctx, fileList, fileSize, fileOffsetTmp, strictSqlMode)
@@ -7322,11 +7304,11 @@ func checkAggOptimize(node *plan.Node) ([]any, []types.T, map[int]int) {
 			}
 			col, ok := args.Expr.(*plan.Expr_Col)
 			if !ok {
-				if _, ok := args.Expr.(*plan.Expr_Lit); ok {
-					// COUNT(lit) e.g. count(1) from count(*): set ObjName+Obj so runtime uses countStarExec
+				if lit := args.GetLit(); lit != nil && !lit.Isnull {
+					// Only non-NULL constants contribute once per row.
 					agg.F.Func.ObjName = "starcount"
 					agg.F.Func.Obj = function.EncodeOverloadID(int32(function.STARCOUNT), 0)
-					return partialResults, partialResultTypes, columnMap
+					continue
 				}
 				return nil, nil, nil
 			} else {
@@ -7381,17 +7363,31 @@ func (c *Compile) evalAggOptimize(node *plan.Node, blk *objectio.BlockInfo, part
 	for i := range node.AggList {
 		agg := node.AggList[i].Expr.(*plan.Expr_F)
 		name := agg.F.Func.ObjName
+		if name == "starcount" {
+			partialResults[i] = partialResults[i].(int64) + int64(blkMeta.GetRows())
+			continue
+		}
+		col := agg.F.Args[0].Expr.(*plan.Expr_Col)
+		seq, ok := columnMap[int(col.Col.ColPos)]
+		if !ok || seq >= int(blkMeta.BlockHeader().MetaColumnCount()) {
+			return &moerr.Error{}
+		}
+		meta := blkMeta.ColumnMeta(uint16(seq))
+		if name == "count" {
+			partialResults[i] = partialResults[i].(int64) + int64(blkMeta.GetRows()) - int64(meta.NullCnt())
+			continue
+		}
+		// An all-NULL block contributes no extremum. An absent zone map
+		// alone cannot prove that, so fall back to scanning in that case.
+		if meta.NullCnt() == blkMeta.GetRows() {
+			continue
+		}
+		zm := meta.ZoneMap()
+		if !zm.IsInited() {
+			return &moerr.Error{}
+		}
 		switch name {
-		case "starcount":
-			partialResults[i] = partialResults[i].(int64) + int64(blkMeta.GetRows())
-		case "count":
-			partialResults[i] = partialResults[i].(int64) + int64(blkMeta.GetRows())
-			col := agg.F.Args[0].Expr.(*plan.Expr_Col)
-			nullCnt := blkMeta.ColumnMeta(uint16(columnMap[int(col.Col.ColPos)])).NullCnt()
-			partialResults[i] = partialResults[i].(int64) - int64(nullCnt)
 		case "min":
-			col := agg.F.Args[0].Expr.(*plan.Expr_Col)
-			zm := blkMeta.ColumnMeta(uint16(columnMap[int(col.Col.ColPos)])).ZoneMap()
 			if zm.GetType().FixedLength() < 0 {
 				return &moerr.Error{}
 			} else {
@@ -7484,7 +7480,7 @@ func (c *Compile) evalAggOptimize(node *plan.Node, blk *objectio.BlockInfo, part
 						}
 					case types.T_decimal64:
 						min := types.DecodeFixed[types.Decimal64](zm.GetMinBuf())
-						if min < partialResults[i].(types.Decimal64) {
+						if min.Compare(partialResults[i].(types.Decimal64)) < 0 {
 							partialResults[i] = min
 						}
 					case types.T_decimal128:
@@ -7519,8 +7515,6 @@ func (c *Compile) evalAggOptimize(node *plan.Node, blk *objectio.BlockInfo, part
 				}
 			}
 		case "max":
-			col := agg.F.Args[0].Expr.(*plan.Expr_Col)
-			zm := blkMeta.ColumnMeta(uint16(columnMap[int(col.Col.ColPos)])).ZoneMap()
 			if zm.GetType().FixedLength() < 0 {
 				return &moerr.Error{}
 			} else {
@@ -7613,7 +7607,7 @@ func (c *Compile) evalAggOptimize(node *plan.Node, blk *objectio.BlockInfo, part
 						}
 					case types.T_decimal64:
 						max := types.DecodeFixed[types.Decimal64](zm.GetMaxBuf())
-						if max > partialResults[i].(types.Decimal64) {
+						if max.Compare(partialResults[i].(types.Decimal64)) > 0 {
 							partialResults[i] = max
 						}
 					case types.T_decimal128:

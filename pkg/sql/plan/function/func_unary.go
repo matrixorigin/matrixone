@@ -15,8 +15,6 @@
 package function
 
 import (
-	"bytes"
-	"compress/flate"
 	"context"
 	"crypto/aes"
 	"crypto/cipher"
@@ -31,7 +29,6 @@ import (
 	"fmt"
 	"hash"
 	"hash/crc32"
-	"io"
 	"math"
 	"math/bits"
 	"net"
@@ -6061,73 +6058,6 @@ func VecFromBase64[T types.ArrayElement](parameters []*vector.Vector, result vec
 		}
 
 		if err = rs.AppendBytes(buf[:n], false); err != nil {
-			return err
-		}
-	}
-
-	return nil
-}
-
-// Uncompress: UNCOMPRESS(string) - Uncompresses a string compressed by COMPRESS()
-// Reads 4-byte length, then decompresses the rest
-func Uncompress(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
-	source := vector.GenerateFunctionStrParameter(parameters[0])
-	rs := vector.MustFunctionResult[types.Varlena](result)
-
-	rowCount := uint64(length)
-	for i := uint64(0); i < rowCount; i++ {
-		if selectList != nil && selectList.Contains(i) {
-			if err := rs.AppendBytes(nil, true); err != nil {
-				return err
-			}
-			continue
-		}
-
-		data, null := source.GetStrValue(i)
-		if null {
-			if err := rs.AppendBytes(nil, true); err != nil {
-				return err
-			}
-			continue
-		}
-
-		// Check minimum length (4 bytes for length + at least 1 byte for compressed data)
-		if len(data) < 5 {
-			// Not a valid compressed string, return NULL
-			if err := rs.AppendBytes(nil, true); err != nil {
-				return err
-			}
-			continue
-		}
-
-		// Read 4-byte length (little-endian)
-		originalLen := binary.LittleEndian.Uint32(data[0:4])
-		compressed := data[4:]
-
-		// Decompress using zlib (flate)
-		reader := flate.NewReader(bytes.NewReader(compressed))
-		decompressed := make([]byte, originalLen)
-		n, err := reader.Read(decompressed)
-		reader.Close()
-
-		if err != nil && err != io.EOF {
-			// Decompression failed, return NULL
-			if err := rs.AppendBytes(nil, true); err != nil {
-				return err
-			}
-			continue
-		}
-
-		// Check if we got the expected length
-		if uint32(n) != originalLen {
-			// Length mismatch, return NULL
-			if err := rs.AppendBytes(nil, true); err != nil {
-				return err
-			}
-			continue
-		}
-
-		if err := rs.AppendBytes(decompressed, false); err != nil {
 			return err
 		}
 	}
