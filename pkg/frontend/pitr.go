@@ -1213,6 +1213,15 @@ func doRestorePitr(ctx context.Context, ses *Session, stmt *tree.RestorePitr) (s
 		return stats, ownershipErr
 	}
 	ctx = ownershipCtx
+	switch restoreLevel {
+	case tree.RESTORELEVELDATABASE:
+		err = validateRestoreDatabaseTarget(ctx, ses.GetService(), bh, pitrName, dbName, tenantInfo.TenantID)
+	case tree.RESTORELEVELTABLE:
+		err = validateRestoreTableTarget(ctx, ses.GetService(), bh, pitrName, dbName, tblName, tenantInfo.TenantID)
+	}
+	if err != nil {
+		return stats, err
+	}
 	var partialPrivileges *partialRestorePrivileges
 	if restoreLevel == tree.RESTORELEVELDATABASE || restoreLevel == tree.RESTORELEVELTABLE {
 		partialPrivileges, err = capturePartialRestorePrivileges(ctx, bh, tenantInfo.TenantID, dbName, tblName)
@@ -1266,7 +1275,7 @@ func doRestorePitr(ctx context.Context, ses *Session, stmt *tree.RestorePitr) (s
 	}
 
 	if len(fkTableMap) > 0 {
-		if err = restoreTablesWithFkByPitr(ctx, ses.GetService(), bh, pitrName, ts, sortedFkTbls, fkTableMap); err != nil {
+		if err = restoreTablesWithFkByPitr(ctx, ses.GetService(), bh, pitrName, ts, sortedFkTbls, fkTableMap, restoreLevel == tree.RESTORELEVELTABLE); err != nil {
 			return
 		}
 	}
@@ -1513,10 +1522,9 @@ func restoreToTableWithPitr(
 }
 
 // restoreToDatabaseOrTableWithPitr reports whether it recreated the database.
-// It leaves a database alone, without an error, when the database is a system
-// one, is referenced by foreign keys from another database, or subscribes to a
-// publication that is gone. Objects that are replayed after it, such as
-// property graphs, belong only in a database it recreated.
+// System and unavailable subscription databases can be skipped. An explicit
+// database restore rejects inbound dependencies even if one appeared after the
+// entry check. Property graphs are replayed only in a recreated database.
 func restoreToDatabaseOrTableWithPitr(
 	ctx context.Context,
 	sid string,
@@ -1572,6 +1580,9 @@ func restoreToDatabaseOrTableWithPitr(
 			return databaseRecreated, err
 		}
 		if isMasterDb {
+			if source != nil {
+				return false, newRestoreDatabaseForeignKeyError(ctx, dbName)
+			}
 			getLogger(sid).Info(fmt.Sprintf("[%s] skip restore master db: %v, which has been referenced by foreign keys", pitrName, dbName))
 			return
 		}
@@ -1667,7 +1678,7 @@ func restoreToDatabaseOrTableWithPitr(
 			bh,
 			pitrName,
 			ts,
-			tblInfo); err != nil {
+			tblInfo, restoreToTbl); err != nil {
 			return
 		}
 	}
@@ -1688,7 +1699,9 @@ func reCreateTableWithPitr(
 	bh BackgroundExec,
 	pitrName string,
 	ts int64,
-	tblInfo *tableInfo) (err error) {
+	tblInfo *tableInfo,
+	rejectMasterTable bool,
+) (err error) {
 	if isExternalTable(tblInfo) {
 		return newExternalTableRestoreError(ctx, tblInfo, "pitr")
 	}
@@ -1753,6 +1766,9 @@ func reCreateTableWithPitr(
 		return err
 	}
 	if isMasterTable {
+		if rejectMasterTable {
+			return newRestoreTableForeignKeyError(ctx, tblInfo.dbName, tblInfo.tblName)
+		}
 		// skip restore the table which is master table
 		getLogger(sid).Info(fmt.Sprintf("[%s] skip restore master table: %v.%v", pitrName, tblInfo.dbName, tblInfo.tblName))
 		return
@@ -1943,6 +1959,9 @@ func deleteCurFkTableInPitrRestore(ctx context.Context,
 				return err
 			}
 			if isMasterTable {
+				if tblName != "" {
+					return newRestoreTableForeignKeyError(ctx, tblInfo.dbName, tblInfo.tblName)
+				}
 				continue
 			}
 
@@ -1977,7 +1996,9 @@ func restoreTablesWithFkByPitr(
 	pitrName string,
 	ts int64,
 	sortedFkTbls []string,
-	fkTableMap map[string]*tableInfo) (err error) {
+	fkTableMap map[string]*tableInfo,
+	rejectMasterTable bool,
+) (err error) {
 	getLogger(sid).Info(fmt.Sprintf("[%s] start to drop fk related tables", pitrName))
 
 	// recreate tables as topo order
@@ -1986,7 +2007,7 @@ func restoreTablesWithFkByPitr(
 		// e.g. t1.pk <- t2.fk, we only want to restore t2, fkTableMap[t1.key] is nil, ignore t1
 		if tblInfo := fkTableMap[key]; tblInfo != nil {
 			getLogger(sid).Info(fmt.Sprintf("[%s] start to restore table with fk: %v, restore timestamp: %d", pitrName, tblInfo.tblName, ts))
-			if err = reCreateTableWithPitr(ctx, sid, bh, pitrName, ts, tblInfo); err != nil {
+			if err = reCreateTableWithPitr(ctx, sid, bh, pitrName, ts, tblInfo, rejectMasterTable); err != nil {
 				return
 			}
 		}
@@ -2153,7 +2174,7 @@ func restoreSystemDatabaseWithPitr(
 			return
 		}
 
-		if err = reCreateTableWithPitr(ctx, sid, bh, pitrName, ts, tblInfo); err != nil {
+		if err = reCreateTableWithPitr(ctx, sid, bh, pitrName, ts, tblInfo, false); err != nil {
 			return
 		}
 	}

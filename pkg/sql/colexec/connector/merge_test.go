@@ -26,6 +26,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/runtimefilter"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
@@ -171,14 +172,48 @@ func TestConnectorMergeSmallBatches(t *testing.T) {
 	})
 	t.Run("on", func(t *testing.T) {
 		out, conn := runMergeTest(t, true, inputs(t), 0)
-		// 3+5+2 merged until the full batch; 2+4000+5000 sent once past the
-		// batch size; 7 sent before the recursive batch, which is never merged;
-		// the last row sent when the input ends.
-		require.Equal(t, []int{10, big, 9002, 7, 3, 1}, out.sizes)
+		// 3+5+2 merged until the full batch; 2+4000 sent before 5000, which is
+		// over half a batch and goes out as it is; 7 sent before the recursive
+		// batch, which is never merged; the last row sent when the input ends.
+		require.Equal(t, []int{10, big, 4002, 5000, 7, 3, 1}, out.sizes)
 		require.Equal(t, want.ints, out.ints)
 		require.Equal(t, want.strs, out.strs)
 		require.Nil(t, conn.ctr.pending)
 	})
+}
+
+// A merged batch never exceeds the usual batch size. A hash build adds each
+// batch to its local domain, which stops filtering the probe side for good
+// once one batch is larger than LocalDomainBatchRows.
+func TestConnectorMergedBatchSizeBound(t *testing.T) {
+	require.LessOrEqual(t, mergeRows, runtimefilter.LocalDomainBatchRows)
+	half := mergeRows / 2
+	for _, tc := range []struct{ rows, want []int }{
+		{[]int{3000, 3000, 3000, 3000, 3000}, []int{6000, 6000, 3000}},
+		{[]int{half, half, 1}, []int{mergeRows, 1}},
+		{[]int{half, half - 1, 2}, []int{mergeRows - 1, 2}},
+		{[]int{half + 1, half + 1, 1}, []int{half + 1, half + 1, 1}},
+		{[]int{1, half + 1, 1, 1}, []int{1, half + 1, 2}},
+	} {
+		// The last batch comes alone, or with ExecStop: both send all rows.
+		for _, stopWithLast := range []bool{false, true} {
+			t.Run(fmt.Sprint(tc.rows, stopWithLast), func(t *testing.T) {
+				proc := testutil.NewProcess(t)
+				inputs := make([]*batch.Batch, 0, len(tc.rows))
+				next := 0
+				for _, n := range tc.rows {
+					inputs = append(inputs, mergeTestBatch(t, proc, next, n, false))
+					next += n
+				}
+				out, _ := runMergeTestWith(t, true, inputs, 0, stopWithLast)
+				require.Equal(t, tc.want, out.sizes)
+				require.Len(t, out.ints, next)
+				for i, v := range out.ints {
+					require.EqualValues(t, i, v)
+				}
+			})
+		}
+	}
 }
 
 // Rows merged but not sent when the pipeline fails are freed by Reset.

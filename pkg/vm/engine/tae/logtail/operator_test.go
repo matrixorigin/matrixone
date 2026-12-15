@@ -170,3 +170,14 @@ func TestLogtailVisitorDoesNotHoldObjectTreeLock(t *testing.T) {
 		t.Fatal("logtail scan did not finish")
 	}
 }
+
+// A slow request can end before its scan, with no operator: its slow-pull
+// warning still asks for the report and must not panic.
+func TestBoundTableOperatorReportBeforeScan(t *testing.T) {
+	var op *BoundTableOperator
+	require.Equal(t, "not started", op.Report())
+
+	op = new(BoundTableOperator)
+	op.recordReport(false, true)
+	require.Equal(t, "dAScanCnt: 1, dSScanCnt: 0, tAScanCnt: 0, tSScanCnt: 0", op.Report())
+}
