@@ -7782,6 +7782,110 @@ func TestSharedProxyRejectedLeaderFenceAfterDrain(t *testing.T) {
 	testSharedProxyAfterDrain(t, []byte("first"), []byte("second"), true)
 }
 
+func TestSharedProxyBookkeepingFailurePreservesEarlierHolder(t *testing.T) {
+	runLockServiceTestsWithAdjustConfig(t, []string{"owner", "peer"}, 10*time.Second, func(_ *lockTableAllocator, services []*service) {
+		owner, peer := services[0], services[1]
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+		const table = 89
+		rows := [][]byte{{1}, {2}, {3}, {4}}
+		alpha, beta := []byte("alpha"), []byte("beta")
+		shared := newTestRowSharedOptions()
+		shared.SnapShotTs, _ = peer.clock.Now()
+		_, err := owner.getLockTableWithCreate(ctx, 0, table, rows, pb.Sharding_None)
+		require.NoError(t, err)
+		cached, err := peer.getLockTableWithCreate(ctx, 0, table, rows, pb.Sharding_None)
+		require.NoError(t, err)
+		proxy := cached.(*localLockTableProxy)
+		remote := proxy.remote.(*remoteLockTable)
+		for _, row := range rows[:3] {
+			_, err := peer.Lock(ctx, table, [][]byte{row}, alpha, shared)
+			require.NoError(t, err)
+		}
+
+		// Hold alpha's fourth RPC response after the owner grants it. Both a
+		// duplicate alpha call and beta can then join the same shared batch.
+		transport := remote.client
+		granted, release := make(chan struct{}), make(chan struct{})
+		remote.client = &forwardTestClient{Client: transport, send: func(ctx context.Context, req *pb.Request) (*pb.Response, error) {
+			resp, err := transport.Send(ctx, req)
+			if req.Method == pb.Method_Lock && bytes.Equal(req.Lock.TxnID, alpha) && err == nil {
+				select {
+				case <-granted:
+				default:
+					close(granted)
+					select {
+					case <-release:
+					case <-ctx.Done():
+					}
+				}
+			}
+			return resp, err
+		}}
+		type outcome struct {
+			id  string
+			err error
+		}
+		results := make(chan outcome, 3)
+		start := func(id string, txnID []byte) {
+			go func() {
+				_, err := peer.Lock(ctx, table, rows[3:], txnID, shared)
+				results <- outcome{id: id, err: err}
+			}()
+		}
+		start("alpha leader", alpha)
+		select {
+		case <-granted:
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+		start("alpha follower", alpha)
+		require.Eventually(t, func() bool {
+			proxy.mu.Lock()
+			defer proxy.mu.Unlock()
+			ops := proxy.mu.holders[string(rows[3])]
+			return ops != nil && len(ops.txns) == 2
+		}, time.Second, time.Millisecond)
+		start("beta follower", beta)
+		require.Eventually(t, func() bool {
+			proxy.mu.Lock()
+			defer proxy.mu.Unlock()
+			ops := proxy.mu.holders[string(rows[3])]
+			return ops != nil && len(ops.txns) == 3
+		}, time.Second, time.Millisecond)
+		close(release)
+		outcomes := make(map[string]error, 3)
+		for range 3 {
+			r := <-results
+			outcomes[r.id] = r.err
+		}
+		require.NoError(t, outcomes["alpha leader"])
+		require.True(t, moerr.IsMoErrCode(outcomes["alpha follower"], moerr.ErrLockNeedUpgrade), "%v", outcomes["alpha follower"])
+		require.NoError(t, outcomes["beta follower"])
+
+		require.NoError(t, peer.Unlock(ctx, alpha, timestamp.Timestamp{}))
+		holder, held, err := peer.GetLockHolder(ctx, table, rows[3], shared)
+		require.NoError(t, err)
+		require.True(t, held)
+		require.Equal(t, beta, holder.TxnID)
+
+		exclusive := newTestRowExclusiveOptions()
+		exclusive.Policy = pb.WaitPolicy_FastFail
+		exclusive.SnapShotTs, _ = peer.clock.Now()
+		_, err = peer.Lock(ctx, table, rows[3:], []byte("writer"), exclusive)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrLockConflict), "%v", err)
+		require.NoError(t, peer.Unlock(ctx, beta, timestamp.Timestamp{}))
+		_, err = peer.Lock(ctx, table, rows[3:], []byte("writer"), exclusive)
+		require.NoError(t, err)
+		require.NoError(t, peer.Unlock(ctx, []byte("writer"), timestamp.Timestamp{}))
+	}, func(cfg *Config) {
+		cfg.EnableRemoteLocalProxy = true
+		cfg.MaxFixedSliceSize = 4
+		cfg.MaxLockRowCount = 4
+		cfg.KeepRemoteLockDuration.Duration = time.Minute
+	})
+}
+
 func testSharedProxyAfterDrain(t *testing.T, firstID, secondID []byte, fenceLeader bool) {
 	t.Helper()
 	runLockServiceTestsWithAdjustConfig(t, []string{"s1", "s2"}, 10*time.Second, func(alloc *lockTableAllocator, services []*service) {

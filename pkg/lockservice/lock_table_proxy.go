@@ -189,7 +189,7 @@ func (lp *localLockTableProxy) lock(
 	err := txn.lockAdded(bind.Group, bind, rows, lp.logger)
 	if err != nil {
 		lp.mu.Lock()
-		v.remove(txn)
+		v.removeOne(txn)
 		lp.mu.Unlock()
 	}
 	cb(r, err)
@@ -431,6 +431,10 @@ func (s *sharedOps) done(
 	err error,
 	logger *log.MOLogger,
 ) {
+	var leaderTxnID []byte
+	if len(s.txns) > 0 {
+		leaderTxnID = s.txns[0].txnID
+	}
 	kept := 0
 	for idx, cb := range s.cbs {
 		retain := err == nil
@@ -440,7 +444,8 @@ func (s *sharedOps) done(
 			waiterErr := err
 			// A shared operation's leader may be fenced while other transactions
 			// remain valid. Only the leader can receive its terminal error.
-			if moerr.IsLockTableBindChangedForFencedTxn(waiterErr) {
+			if moerr.IsLockTableBindChangedForFencedTxn(waiterErr) &&
+				!bytes.Equal(s.txns[idx].txnID, leaderTxnID) {
 				waiterErr = ErrLockTableBindChanged
 			}
 			// Cancellation may win before the waiting goroutine can
@@ -532,4 +537,19 @@ func (s *sharedOps) remove(txn *activeTxn) bool {
 	s.waiters = newWaiters
 	s.cbs = newCbs
 	return found
+}
+
+// removeOne drops one duplicate registration after bookkeeping fails, preserving
+// the transaction's existing holder entry for the row.
+func (s *sharedOps) removeOne(txn *activeTxn) bool {
+	for idx := len(s.txns) - 1; idx >= 0; idx-- {
+		if s.txns[idx] != txn {
+			continue
+		}
+		s.txns = slices.Delete(s.txns, idx, idx+1)
+		s.waiters = slices.Delete(s.waiters, idx, idx+1)
+		s.cbs = slices.Delete(s.cbs, idx, idx+1)
+		return true
+	}
+	return false
 }
