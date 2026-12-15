@@ -71,7 +71,17 @@ func searchPitrTableWindows(
 	earliest := asOf
 
 	for _, record := range records {
-		if accountName == ses.GetTenantName() && record.accountID != opAccount {
+		accountID := record.accountID
+		if record.level == "account" {
+			// For both CREATE PITR paths, obj_id binds the policy to the
+			// target account incarnation. INTERNAL can store the creator
+			// in account_id instead.
+			accountID = uint32(record.objectID)
+			if uint64(accountID) != record.objectID {
+				return nil, moerr.NewInternalError(ctx, "invalid account ID in PITR policy")
+			}
+		}
+		if accountName == ses.GetTenantName() && accountID != opAccount {
 			continue
 		}
 		lower, err := databranchutils.PitrRetentionLowerBound(now, int(record.pitrValue), record.pitrUnit)
@@ -86,7 +96,7 @@ func searchPitrTableWindows(
 		if start > end {
 			continue
 		}
-		policies[record.accountID] = append(policies[record.accountID], recoveryPolicy{record, start, end})
+		policies[accountID] = append(policies[accountID], recoveryPolicy{record, start, end})
 		earliest = min(earliest, start)
 	}
 	if len(policies) == 0 {

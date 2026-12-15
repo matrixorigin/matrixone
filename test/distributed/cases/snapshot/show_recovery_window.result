@@ -232,3 +232,43 @@ database    sys    rw34772_objects    partitioned_t    [{'start_time':'2026-12-1
 drop pitr rw34772_seed;
 drop temporary table rw34772_objects.temp_t;
 drop database rw34772_objects;
+
+drop pitr if exists rw34772_cross_pitr;
+drop account if exists rw34772_cross;
+drop database if exists rw34772_sys_only;
+create database rw34772_sys_only;
+create table rw34772_sys_only.marker_t (id int);
+create account rw34772_cross admin_name 'admin' identified by '111';
+drop database if exists rw34772_target;
+create database rw34772_target;
+drop table if exists rw34772_target.before_t;
+create table rw34772_target.before_t (id int);
+create pitr rw34772_cross_pitr for account rw34772_cross range 1 'h' internal;
+drop table if exists rw34772_target.after_t;
+create table rw34772_target.after_t (id int);
+show recovery_window for account;
+RecoveryWindowLevel    AccountName    DatabaseName    TableName    RecoveryWindows
+account    rw34772_cross    rw34772_target    after_t    [{'start_time':'2026-12-15 00:00:00.1', 'end_time':'2026-12-15 00:00:00.2', 'source':'pitr', 'source_name':'rw34772_cross_pitr'}]
+account    rw34772_cross    rw34772_target    before_t    [{'start_time':'2026-12-15 00:00:00.1', 'end_time':'2026-12-15 00:00:00.2', 'source':'pitr', 'source_name':'rw34772_cross_pitr'}]
+show recovery_window for account rw34772_cross;
+RecoveryWindowLevel    AccountName    DatabaseName    TableName    RecoveryWindows
+account    rw34772_cross    rw34772_target    after_t    [{'start_time':'2026-12-15 00:00:00.1', 'end_time':'2026-12-15 00:00:00.2', 'source':'pitr', 'source_name':'rw34772_cross_pitr'}]
+account    rw34772_cross    rw34772_target    before_t    [{'start_time':'2026-12-15 00:00:00.1', 'end_time':'2026-12-15 00:00:00.2', 'source':'pitr', 'source_name':'rw34772_cross_pitr'}]
+drop account rw34772_cross;
+create account rw34772_cross admin_name 'admin' identified by '111';
+drop database if exists rw34772_target;
+create database rw34772_target;
+drop table if exists rw34772_target.before_t;
+create table rw34772_target.before_t (id int);
+show recovery_window for account;
+RecoveryWindowLevel    AccountName    DatabaseName    TableName    RecoveryWindows
+show recovery_window for account rw34772_cross;
+RecoveryWindowLevel    AccountName    DatabaseName    TableName    RecoveryWindows
+account    rw34772_cross    rw34772_target    after_t    [{'start_time':'2026-12-15 00:00:00.1', 'end_time':'2026-12-15 00:00:00.2', 'source':'pitr', 'source_name':'rw34772_cross_pitr'}]
+account    rw34772_cross    rw34772_target    before_t    [{'start_time':'2026-12-15 00:00:00.1', 'end_time':'2026-12-15 00:00:00.2', 'source':'pitr', 'source_name':'rw34772_cross_pitr'}]
+drop table if exists rw34772_target.after_t;
+drop table rw34772_target.before_t;
+drop database rw34772_target;
+drop pitr rw34772_cross_pitr;
+drop account rw34772_cross;
+drop database rw34772_sys_only;

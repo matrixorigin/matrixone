@@ -71,6 +71,7 @@ func TestPitrRecoveryWindowMatchesRestore(t *testing.T) {
 		cleanup := []string{
 			"drop pitr if exists recovery_window_34635_db",
 			"drop pitr if exists recovery_window_34635_account",
+			"drop pitr if exists recovery_window_34635_cross",
 			"drop database if exists recovery_window_34635",
 			"drop account if exists recovery_window_34635_other",
 		}
@@ -154,6 +155,29 @@ func TestPitrRecoveryWindowMatchesRestore(t *testing.T) {
 		assertID("t", 11)
 		require.NoError(t, restore("database recovery_window_34635 table t", "recovery_window_34635_account", tNew))
 		assertID("t", 22)
+
+		exec("drop pitr recovery_window_34635_account")
+		_, err = other.ExecContext(ctx, "drop pitr recovery_window_34635_other_pitr")
+		require.NoError(t, err)
+		beforePolicy := point()
+		exec("create pitr recovery_window_34635_cross for account recovery_window_34635_other range 1 'h' internal")
+		beforeTable := point()
+		_, err = other.ExecContext(ctx, "create table recovery_window_34635.after_t (id int primary key)")
+		require.NoError(t, err)
+		afterTable := point()
+		for db, query := range map[*sql.DB]string{
+			system: "show recovery_window for account recovery_window_34635_other",
+			other:  "show recovery_window for account",
+		} {
+			seed := readPitrWindows(t, ctx, db, query, "recovery_window_34635_other", "t", "recovery_window_34635_cross")
+			if assert.Len(t, seed, 1, query) {
+				assert.True(t, seed[0].start.After(beforePolicy) && seed[0].covers(beforeTable), query)
+			}
+			replay := readPitrWindows(t, ctx, db, query, "recovery_window_34635_other", "after_t", "recovery_window_34635_cross")
+			if assert.Len(t, replay, 1, query) {
+				assert.True(t, replay[0].start.After(beforeTable) && replay[0].covers(afterTable), query)
+			}
+		}
 	})
 }
 

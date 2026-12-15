@@ -230,3 +230,50 @@ show recovery_window for database rw34772_objects;
 drop pitr rw34772_seed;
 drop temporary table rw34772_objects.temp_t;
 drop database rw34772_objects;
+
+drop pitr if exists rw34772_cross_pitr;
+drop account if exists rw34772_cross;
+drop database if exists rw34772_sys_only;
+create database rw34772_sys_only;
+create table rw34772_sys_only.marker_t (id int);
+create account rw34772_cross admin_name 'admin' identified by '111';
+-- @session:id=3&user=rw34772_cross:admin&password=111
+drop database if exists rw34772_target;
+create database rw34772_target;
+drop table if exists rw34772_target.before_t;
+create table rw34772_target.before_t (id int);
+-- @session
+create pitr rw34772_cross_pitr for account rw34772_cross range 1 'h' internal;
+-- @session:id=4&user=rw34772_cross:admin&password=111
+drop table if exists rw34772_target.after_t;
+create table rw34772_target.after_t (id int);
+-- @regex("account +¦ +rw34772_cross +¦ ++(?!rw34772_target +¦)",false)
+-- @regex("account +¦ +rw34772_cross +¦ +rw34772_target +¦ +after_t +¦ +.*[{]'start_time':'[0-9-]+ [0-9:.]+', 'end_time':'[0-9-]+ [0-9:.]+', 'source':'pitr', 'source_name':'rw34772_cross_pitr'[}].*",true)
+-- @regex("account +¦ +rw34772_cross +¦ +rw34772_target +¦ +before_t +¦ +.*[{]'start_time':'[0-9-]+ [0-9:.]+', 'end_time':'[0-9-]+ [0-9:.]+', 'source':'pitr', 'source_name':'rw34772_cross_pitr'[}].*",true)
+show recovery_window for account;
+-- @session
+-- @regex("account +¦ +rw34772_cross +¦ ++(?!rw34772_target +¦)",false)
+-- @regex("account +¦ +rw34772_cross +¦ +rw34772_target +¦ +after_t +¦ +.*[{]'start_time':'[0-9-]+ [0-9:.]+', 'end_time':'[0-9-]+ [0-9:.]+', 'source':'pitr', 'source_name':'rw34772_cross_pitr'[}].*",true)
+-- @regex("account +¦ +rw34772_cross +¦ +rw34772_target +¦ +before_t +¦ +.*[{]'start_time':'[0-9-]+ [0-9:.]+', 'end_time':'[0-9-]+ [0-9:.]+', 'source':'pitr', 'source_name':'rw34772_cross_pitr'[}].*",true)
+show recovery_window for account rw34772_cross;
+drop account rw34772_cross;
+create account rw34772_cross admin_name 'admin' identified by '111';
+-- @session:id=5&user=rw34772_cross:admin&password=111
+drop database if exists rw34772_target;
+create database rw34772_target;
+drop table if exists rw34772_target.before_t;
+create table rw34772_target.before_t (id int);
+show recovery_window for account;
+-- @session
+-- @regex("account +¦ +rw34772_cross +¦ ++(?!rw34772_target +¦)",false)
+-- @regex("account +¦ +rw34772_cross +¦ +rw34772_target +¦ +after_t +¦ +.*[{]'start_time':'[0-9-]+ [0-9:.]+', 'end_time':'[0-9-]+ [0-9:.]+', 'source':'pitr', 'source_name':'rw34772_cross_pitr'[}].*",true)
+-- @regex("account +¦ +rw34772_cross +¦ +rw34772_target +¦ +before_t +¦ +.*[{]'start_time':'[0-9-]+ [0-9:.]+', 'end_time':'[0-9-]+ [0-9:.]+', 'source':'pitr', 'source_name':'rw34772_cross_pitr'[}].*",true)
+show recovery_window for account rw34772_cross;
+-- @session:id=6&user=rw34772_cross:admin&password=111
+drop table if exists rw34772_target.after_t;
+drop table rw34772_target.before_t;
+drop database rw34772_target;
+-- @session
+drop pitr rw34772_cross_pitr;
+drop account rw34772_cross;
+drop database rw34772_sys_only;
