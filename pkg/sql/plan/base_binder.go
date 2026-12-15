@@ -3878,6 +3878,14 @@ func (b *baseBinder) bindFuncExpr(astExpr *tree.FuncExpr, depth int32, isRoot bo
 		}
 	}
 
+	if isUda, err := b.isUdaCall(funcName); err != nil {
+		return nil, err
+	} else if isUda {
+		// The grammar has no DISTINCT or OVER for a name that is not a
+		// builtin aggregate.
+		return b.impl.BindAggFunc(funcName, astExpr, depth, isRoot)
+	}
+
 	if function.GetFunctionIsAggregateByName(funcName) && astExpr.WindowSpec == nil {
 
 		expr, err := b.impl.BindAggFunc(funcName, astExpr, depth, isRoot)
@@ -7136,6 +7144,18 @@ func (b *baseBinder) bindPythonUdf(udf *function.Udf, astArgs []tree.Expr, depth
 		if err != nil {
 			return nil, err
 		}
+		args[idx] = expr
+	}
+	return b.bindPythonUdfCall(udf, args, returnValues, valueIndex)
+}
+
+// bindPythonUdfCall is bindPythonUdf of bound arguments.
+func (b *baseBinder) bindPythonUdfCall(udf *function.Udf, args []*Expr, returnValues []function.ReturnValue, valueIndex int) (*plan.Expr, error) {
+	if len(args) != len(udf.GetArgsType()) {
+		return nil, moerr.NewInvalidInputf(b.GetContext(), "Python routine %s expects %d arguments, got %d", udf.Db, len(udf.GetArgsType()), len(args))
+	}
+	var err error
+	for idx, expr := range args {
 		required := udf.GetArgsType()[idx]
 		actual := makeTypeByPlan2Expr(expr)
 		if !actual.Eq(required) {

@@ -607,7 +607,7 @@ func validateRestoredFunctionRevisions(
 	})
 }
 
-// validateRestoredSQLFunctionRevision checks a restored SQL, Starlark or jq
+// validateRestoredSQLFunctionRevision checks a restored SQL, Starlark, jq or aggregate
 // revision row (the in-process revision contract).
 func validateRestoredSQLFunctionRevision(functionID, revision uint64, row []string, definitionSchema int) error {
 	language := row[8]
@@ -655,7 +655,7 @@ func validateRestoredFunctionHeads(
 			canonical_input_descriptor, return_descriptor, signature_key_schema_version,
 			signature_fingerprint, language, security_type
 		from mo_catalog.mo_user_defined_function
-		where lower(language) in ("python", "sql", "starlark", "jq")`
+		where lower(language) in ("python", "sql", "starlark", "jq", "aggregate")`
 	const validatePage = `
 		select cast(f.function_id as char), cast(f.active_revision as char), cast(f.namespace_version as char),
 		cast(coalesce(r.revision, 0) as char), cast(coalesce(r.namespace_version, 0) as char),
