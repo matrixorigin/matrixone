@@ -32,6 +32,10 @@ select g, cat(s), my_sum(a) from t where g >= 2 group by g order by g;
 select lax_avg(d) from t where g = 1;
 select lax_avg(d) from t;
 select g, my_sum(a) from t group by g having my_sum(a) > 2 order by my_sum(a);
+-- without a COMBINEFUNC an aggregate is order-sensitive: it takes its rows
+-- in the order of its input
+create aggregate cat_in_order (varchar) (sfunc = concat, stype = text, initcond = '');
+select cat_in_order(s) from (select s from t order by s desc) x;
 -- no rows: the state of an empty input
 select my_sum(a), my_avg(d), from_minus(a), quoted(s) from t where g > 3;
 select g, my_sum(a) from t where g > 3 group by g;

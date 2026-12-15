@@ -1012,8 +1012,9 @@ Props for a UDA:
 
 - `EmptyResult: Unsupported`, so the planner does not synthesize an empty-input
   value from user code; an empty input gives the INITCOND (through FINALFUNC);
-- `OrderSensitive: false`;
-- `SingleStage`: false with COMBINEFUNC, true without it;
+- `SingleStage` and `OrderSensitive`: false with COMBINEFUNC, true without it.
+  An aggregate without COMBINEFUNC takes its rows in order, one at a time, so
+  the planner keeps an ORDER BY that feeds it (as for GROUP_CONCAT);
 - `VarlenaGrowth: Reserved` if any state column is varlena.
 
 DISTINCT, OVER and ORDER BY are not supported for a UDA: the grammar admits

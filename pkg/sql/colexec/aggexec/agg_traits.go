@@ -124,17 +124,21 @@ func TraitsOfCall(id int64, config *plan.AggregateConfig) AggregateTraits {
 	return TraitsOf(id)
 }
 
-// udaTraits: a user-defined aggregate runs in two stages when it has a
-// COMBINEFUNC, and does not depend on the order of its rows. Nothing
-// synthesizes its empty result from user code.
+// udaTraits: a user-defined aggregate with a COMBINEFUNC runs in two stages
+// and does not depend on the order of its rows. One without runs in one
+// stage and takes its rows in order, which may matter to its SFUNC: the
+// planner keeps the order of its input. Nothing synthesizes its empty
+// result from user code.
 func udaTraits(uda *plan.UdaConfig) AggregateTraits {
 	var def plan.UdaDefinition
 	if err := def.Unmarshal(uda.Definition); err != nil {
 		return unknownAggregateTraits
 	}
+	single := len(def.Combinefunc) == 0
 	return AggregateTraits{
-		EmptyResult: EmptyResultUnsupported,
-		SingleStage: len(def.Combinefunc) == 0,
+		EmptyResult:    EmptyResultUnsupported,
+		SingleStage:    single,
+		OrderSensitive: single,
 	}
 }
 

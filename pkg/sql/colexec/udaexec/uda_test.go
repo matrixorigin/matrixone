@@ -538,7 +538,7 @@ func TestTraitsOfCall(t *testing.T) {
 			Uda: &plan.UdaConfig{Definition: encode(t, concatAgg(t, combine))}}}
 		traits := aggexec.TraitsOfCall(aggexec.AggIdOfUda, cfg)
 		require.Equal(t, !combine, traits.SingleStage)
-		require.False(t, traits.OrderSensitive)
+		require.Equal(t, !combine, traits.OrderSensitive)
 		require.Equal(t, aggexec.EmptyResultUnsupported, traits.EmptyResult)
 	}
 }
