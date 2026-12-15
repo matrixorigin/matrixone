@@ -24,6 +24,7 @@ import (
 	"io"
 	"net"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -40,11 +41,12 @@ import (
 )
 
 type fakeMySQLServer struct {
-	listener net.Listener
-	queries  chan string
-	errs     chan error
-	wg       sync.WaitGroup
-	reply    func(string) uint16
+	listener              net.Listener
+	queries               chan string
+	errs                  chan error
+	wg                    sync.WaitGroup
+	reply                 func(string) uint16
+	rejectSecondHandshake uint16
 }
 
 // blockingTargetLockConnector gives target-lock tests a deterministic barrier:
@@ -130,16 +132,21 @@ func startFakeMySQLServer(t *testing.T) *fakeMySQLServer {
 }
 
 func startFakeMySQLServerWithReply(t *testing.T, reply func(string) uint16) *fakeMySQLServer {
+	return startFakeMySQLServerWithReconnect(t, reply, 0)
+}
+
+func startFakeMySQLServerWithReconnect(t *testing.T, reply func(string) uint16, rejectSecondHandshake uint16) *fakeMySQLServer {
 	t.Helper()
 
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 
 	server := &fakeMySQLServer{
-		listener: listener,
-		queries:  make(chan string, 16),
-		errs:     make(chan error, 1),
-		reply:    reply,
+		listener:              listener,
+		queries:               make(chan string, 16),
+		errs:                  make(chan error, 1),
+		reply:                 reply,
+		rejectSecondHandshake: rejectSecondHandshake,
 	}
 	server.wg.Add(1)
 	go server.serve()
@@ -165,14 +172,29 @@ func (s *fakeMySQLServer) addr(t *testing.T) (string, int) {
 func (s *fakeMySQLServer) serve() {
 	defer s.wg.Done()
 
-	conn, err := s.listener.Accept()
-	if err != nil {
-		if !errorsIsNetClosed(err) {
+	for connection := 1; ; connection++ {
+		conn, err := s.listener.Accept()
+		if err != nil {
+			if !errorsIsNetClosed(err) {
+				s.reportErr(err)
+			}
+			return
+		}
+		s.serveConnection(conn, connection)
+		if s.rejectSecondHandshake == 0 {
+			return
+		}
+	}
+}
+
+func (s *fakeMySQLServer) serveConnection(conn net.Conn, connection int) {
+	defer conn.Close()
+	if connection == 2 && s.rejectSecondHandshake != 0 {
+		if err := writeMySQLError(conn, 0, s.rejectSecondHandshake); err != nil {
 			s.reportErr(err)
 		}
 		return
 	}
-	defer conn.Close()
 
 	if err := writeMySQLPacket(conn, 0, mysqlHandshakePayload()); err != nil {
 		s.reportErr(err)
@@ -207,14 +229,20 @@ func (s *fakeMySQLServer) serve() {
 			s.queries <- query
 			if s.reply != nil {
 				if code := s.reply(query); code != 0 {
-					reply := binary.LittleEndian.AppendUint16([]byte{0xff}, code)
-					reply = append(reply, "#HY000target rejected statement"...)
-					if err := writeMySQLPacket(conn, 1, reply); err != nil {
+					if err := writeMySQLError(conn, 1, code); err != nil {
 						s.reportErr(err)
 						return
 					}
 					continue
 				}
+			}
+			if s.rejectSecondHandshake != 0 && (strings.HasPrefix(query, "SELECT GET_LOCK(") ||
+				strings.HasPrefix(query, "SELECT RELEASE_LOCK(")) {
+				if err := writeMySQLLockResult(conn); err != nil {
+					s.reportErr(err)
+					return
+				}
+				continue
 			}
 			if err := writeMySQLOK(conn, 1); err != nil {
 				s.reportErr(err)
@@ -302,6 +330,23 @@ func writeMySQLPacket(conn net.Conn, sequence byte, payload []byte) error {
 
 func writeMySQLOK(conn net.Conn, sequence byte) error {
 	return writeMySQLPacket(conn, sequence, []byte{0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00})
+}
+
+func writeMySQLError(conn net.Conn, sequence byte, code uint16) error {
+	payload := binary.LittleEndian.AppendUint16([]byte{0xff}, code)
+	return writeMySQLPacket(conn, sequence, append(payload, "#HY000target rejected request"...))
+}
+
+func writeMySQLLockResult(conn net.Conn) error {
+	// One BIGINT column and one text-protocol row with the value 1.
+	column := []byte{3, 'd', 'e', 'f', 0, 0, 0, 1, 'v', 0, 12, 33, 0, 20, 0, 0, 0, 8, 0, 0, 0, 0, 0}
+	eof := []byte{0xfe, 0, 0, 2, 0}
+	for i, payload := range [][]byte{{1}, column, eof, {1, '1'}, eof} {
+		if err := writeMySQLPacket(conn, byte(i+1), payload); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func TestExecutor_BeginTx(t *testing.T) {

@@ -115,6 +115,10 @@ type TableChangeStream struct {
 	originalError   error         // Original error that triggered retry (preserved during retries)
 	originalErrType string        // Type of original error (for error type consistency check)
 
+	// BEGIN retry budget for the current source checkpoint, owned by Run.
+	beginBusyFrom  types.TS
+	beginBusyCount int
+
 	// Observability
 	progressTracker *ProgressTracker
 
@@ -606,9 +610,19 @@ func (s *TableChangeStream) Run(ctx context.Context, ar *ActiveRoutine) {
 					s.retryable = false
 				}
 			}
-			if s.lastErrorType == targetBeginBusyErrorType && s.retryCount > s.maxRetryCount {
-				// A replacement reader must not restart the same exhausted budget.
-				s.retryable = false
+			var beginBusy *targetBeginBusyError
+			beginBusyExhausted := false
+			if s.retryable && errors.As(err, &beginBusy) {
+				// Consecutive-error counters control backoff. A different
+				// transient error cannot replenish the BEGIN retry budget.
+				s.beginBusyCount++
+				beginBusyExhausted = s.beginBusyCount > s.maxRetryCount
+				if beginBusyExhausted {
+					// A replacement reader must not restart the exhausted budget.
+					s.retryable = false
+					s.originalError = err
+					s.originalErrType = targetBeginBusyErrorType
+				}
 			}
 			retryable := s.retryable
 			retryCount := s.retryCount
@@ -665,7 +679,7 @@ func (s *TableChangeStream) Run(ctx context.Context, ar *ActiveRoutine) {
 
 				// Record retry exhaustion
 				tableLabel := s.tableInfo.String()
-				if retryCount > s.maxRetryCount {
+				if beginBusyExhausted || retryCount > s.maxRetryCount {
 					v2.CdcTableStreamRetryCounter.WithLabelValues(tableLabel, errType, "exhausted").Inc()
 				} else {
 					v2.CdcTableStreamRetryCounter.WithLabelValues(tableLabel, errType, "failed").Inc()
@@ -1130,7 +1144,8 @@ func (s *TableChangeStream) isAuxiliaryError(err error, errType string) bool {
 // determineRetryable determines if an error is retryable based on error type and context
 func (s *TableChangeStream) determineRetryable(err error) bool {
 	if cdcBackendErrorCode(err) == moerr.ErrAllCNServersBusy &&
-		!IsRetryableOwnerFenceError(err) && !IsRetryableTargetLockError(err) {
+		!IsRetryableOwnerFenceError(err) && !IsRetryableTargetLockError(err) &&
+		!IsRetryableConnectionError(err) {
 		// The existing durable snapshot epoch makes replay safe even after
 		// earlier split groups have committed. Busy errors from DML, guards
 		// or COMMIT have no BEGIN marker and remain terminal.
@@ -1385,6 +1400,11 @@ func (s *TableChangeStream) processWithTxn(
 		if s.recoverySnapshot {
 			fromTs = s.recoveryStart
 		}
+	}
+
+	if !fromTs.Equal(&s.beginBusyFrom) {
+		s.beginBusyFrom = fromTs
+		s.beginBusyCount = 0
 	}
 
 	// Check if reached end time
