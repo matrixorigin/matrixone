@@ -28,6 +28,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/spillio"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/message"
@@ -142,7 +143,9 @@ func TestHashBuildTerminalRemovalReleasesWriterCache(t *testing.T) {
 	t.Cleanup(func() { h.close(t); h.generation.Close(); h.budget.Close() })
 	fault, view, base := hashBuildTerminalView(t)
 	h.op.ctr.spillFS = view
-	require.NoError(t, h.op.ctr.writeSpillPayload(h.proc, h.files, 0, []byte{1}, 1, nil))
+	// Cross the default write window so cleanup has a cache grant to release.
+	payload := make([]byte, spillio.DefaultWriteCacheBytes+1)
+	require.NoError(t, h.op.ctr.writeSpillPayload(h.proc, h.files, 0, payload, 1, nil))
 	bundle := h.op.ctr.spillBundle
 	entry := bundle.entries[0]
 	require.NotNil(t, entry.cacheToken)
@@ -171,7 +174,7 @@ func TestHashBuildTerminalRemovalReleasesWriterCache(t *testing.T) {
 	require.Nil(t, h.op.ctr.spillBundle)
 	require.Zero(t, h.generation.Used(), "terminal cleanup drops memory/FD ownership even when disk cannot be deleted")
 	require.Zero(t, h.generation.SpillFDUsed())
-	require.EqualValues(t, 1, h.generation.SpillDiskUsed())
+	require.EqualValues(t, len(payload), h.generation.SpillDiskUsed())
 	require.FileExists(t, filepath.Join(base, "spill", entry.name))
 	fault.blocked = false
 	require.NoError(t, bundle.release())

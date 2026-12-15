@@ -32,8 +32,8 @@ import (
 
 // LocalETLFS is a FileService implementation backed by local file system and suitable for ETL operations
 type LocalETLFS struct {
-	name     string
-	rootPath string
+	name      string
+	rootPath  string
 	spillRoot spillRootHolder
 }
 
