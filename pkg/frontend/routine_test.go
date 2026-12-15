@@ -511,8 +511,9 @@ func TestMigrateConnectionFromPreservesLastAffectedRows(t *testing.T) {
 func TestRoutineResetSessionKeepsReplacementRegistered(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	oldSession := newTestSession(t, ctrl)
-	timeZone := time.FixedZone("reset-session-test", 8*60*60)
-	oldSession.SetTimeZone(timeZone)
+	require.NoError(t, oldSession.SetSessionSysVar(t.Context(), "time_zone", "+05:30"))
+	timeZone := oldSession.GetTimeZone()
+	require.NotSame(t, time.Local, timeZone)
 	rm, err := NewRoutineManager(context.Background(), "")
 	require.NoError(t, err)
 	rm.sessionManager = queryservice.NewSessionManager()
@@ -528,6 +529,7 @@ func TestRoutineResetSessionKeepsReplacementRegistered(t *testing.T) {
 	require.True(t, routine.setInProcessRequest(true))
 	require.ErrorIs(t, routine.resetSession("", resp), moerr.GetOkExpectedMigrationPreparedState())
 	require.Same(t, oldSession, routine.getSession())
+	require.Same(t, timeZone, oldSession.GetTimeZone())
 	require.True(t, routine.setInProcessRequest(false))
 	require.NoError(t, routine.resetSession("", resp))
 
@@ -540,7 +542,10 @@ func TestRoutineResetSessionKeepsReplacementRegistered(t *testing.T) {
 
 	require.NotSame(t, oldSession, newSession)
 	require.Equal(t, oldSession.GetUUIDString(), newSession.GetUUIDString())
-	require.Same(t, timeZone, newSession.GetTimeZone())
+	zone, err := newSession.GetSessionSysVar("time_zone")
+	require.NoError(t, err)
+	require.Equal(t, "SYSTEM", zone)
+	require.Same(t, time.Local, newSession.GetTimeZone())
 
 	registered := rm.sessionManager.GetAllSessions()
 	require.Len(t, registered, 1, "successful reset must keep the replacement session registered")
