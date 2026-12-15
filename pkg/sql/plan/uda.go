@@ -439,10 +439,11 @@ func UdaSameType(a, b types.Type) bool {
 	if a.Oid != b.Oid {
 		return false
 	}
+	// typeswitch:partial only the temporal types with a fractional-second scale; date and year have none
 	switch {
 	case a.Oid.IsDecimal():
 		return a.Width == b.Width && a.Scale == b.Scale
-	case a.Oid == types.T_time || a.Oid == types.T_datetime || a.Oid == types.T_timestamp:
+	case a.Oid == types.T_time || a.Oid == types.T_datetime || a.Oid == types.T_timestamp: // typeswitch:partial date and year have no scale
 		return a.Scale == b.Scale
 	}
 	return true
