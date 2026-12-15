@@ -381,7 +381,7 @@ func sameSetTokens(sql string, parsedMode, alternateMode mysql.SQLModeFlags) boo
 			// across ANSI_QUOTES modes.
 			quotePair := token == mysql.STRING && otherToken == mysql.QUOTE_ID ||
 				token == mysql.QUOTE_ID && otherToken == mysql.STRING
-			if !quotePair || prevToken != '=' || value != otherValue || strings.ContainsAny(value, "\"\\") {
+			if !quotePair || (prevToken != '=' && prevToken != mysql.ASSIGNMENT) || value != otherValue || strings.ContainsAny(value, "\"\\") {
 				return false
 			}
 			raw := strings.TrimLeft(sql[parsed.PrePos:parsed.Pos], " \t\r\n")

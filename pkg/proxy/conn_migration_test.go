@@ -731,6 +731,7 @@ func TestSetJournalLiteralPoolInitByteLimit(t *testing.T) {
 		systemOnly bool
 	}{
 		{"mode and double-quoted time zone", 600, []string{mode, zone}, true},
+		{"mode and double-quoted time zone with colon assignment", 600, []string{mode, `SET time_zone:="+00:00"`}, true},
 		{"explicit charset and collation", 800, []string{names}, true},
 		{"implicit charset", 2000, []string{"SET NAMES utf8mb4"}, true},
 		{"default charset", 2000, []string{"SET NAMES DEFAULT"}, true},

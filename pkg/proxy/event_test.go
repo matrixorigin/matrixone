@@ -309,6 +309,8 @@ func TestSetJournalAlternateDoubleQuoteTokens(t *testing.T) {
 		{`SET time_zone = /* zone */ "+00:00"`, true, true},
 		{`SET a = "b"`, true, true},
 		{`SET time_zone="a""b"`, false, true},
+		{`SET time_zone:="+00:00"`, true, true},
+		{`SET time_zone:="a""b"`, false, true},
 		{`SET NAMES "utf8mb4"`, false, true},
 		{`SET NAMES utf8mb4 COLLATE "utf8mb4_general_ci"`, false, true},
 		{`SET optimizer_hints="@x, b=@@wait_timeout"`, true, true},
