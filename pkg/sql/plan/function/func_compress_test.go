@@ -16,6 +16,7 @@ package function
 
 import (
 	"bytes"
+	"compress/flate"
 	"crypto/sha256"
 	"encoding/binary"
 	"fmt"
@@ -120,8 +121,10 @@ func TestUncompressRejectsMalformedFramesAndResets(t *testing.T) {
 		valid[:4],
 		valid[:len(valid)-1],
 		append(bytes.Clone(valid), 0),
+		withLength(0),
 		withLength(39),
 		withLength(41),
+		withLength(types.MaxBlobLen),
 		withLength(types.MaxBlobLen + 1),
 		{1, 0, 0, 0, 0x07},
 		valid,
@@ -201,5 +204,41 @@ func TestSQLCompressionOverloadContract(t *testing.T) {
 			require.Equal(t, encodeOverloadID(function.id, int32(i)), f.GetEncodedOverloadID())
 			require.Equal(t, types.T_blob.ToType(), f.GetReturnType())
 		}
+	}
+}
+
+func BenchmarkUncompress(b *testing.B) {
+	for _, tc := range []struct{ size, rows int }{
+		{100, 256}, {32768, 16}, {40000, 16}, {1 << 20, 1}, {types.MaxBlobLen, 1},
+	} {
+		b.Run(fmt.Sprintf("%dx%d", tc.size, tc.rows), func(b *testing.B) {
+			proc := testutil.NewProcessWithMPool(b, "", mpool.MustNewZero())
+			b.Cleanup(proc.Free)
+			var frame bytes.Buffer
+			require.NoError(b, binary.Write(&frame, binary.LittleEndian, uint32(tc.size)))
+			w, err := flate.NewWriter(&frame, flate.DefaultCompression)
+			require.NoError(b, err)
+			_, err = w.Write(bytes.Repeat([]byte("A"), tc.size))
+			require.NoError(b, err)
+			require.NoError(b, w.Close())
+			input := vector.NewVec(types.T_blob.ToType())
+			b.Cleanup(func() { input.Free(proc.Mp()) })
+			for range tc.rows {
+				require.NoError(b, vector.AppendBytes(input, frame.Bytes(), false, proc.Mp()))
+			}
+			result := vector.NewFunctionResultWrapper(types.T_varchar.ToType(), proc.Mp())
+			b.Cleanup(result.Free)
+			b.SetBytes(int64(tc.size * tc.rows))
+			b.ReportAllocs()
+			for b.Loop() {
+				if err := result.PreExtendAndReset(tc.rows); err != nil {
+					b.Fatal(err)
+				}
+				if err := Uncompress([]*vector.Vector{input}, result, proc, tc.rows, nil); err != nil {
+					b.Fatal(err)
+				}
+			}
+			require.Len(b, result.GetResultVector().GetBytesAt(tc.rows-1), tc.size)
+		})
 	}
 }

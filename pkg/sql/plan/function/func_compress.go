@@ -83,7 +83,8 @@ func compressVector(parameters []*vector.Vector, result vector.FunctionResultWra
 // result types (VARCHAR for UNCOMPRESS and BLOB for UNCOMPRESS_V2).
 func Uncompress(parameters []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int, selectList *FunctionSelectList) error {
 	var src bytes.Reader
-	var dst bytes.Buffer
+	var dst []byte
+	var probe [1]byte
 	var reader io.ReadCloser
 	defer func() {
 		if reader != nil {
@@ -95,8 +96,8 @@ func Uncompress(parameters []*vector.Vector, result vector.FunctionResultWrapper
 		if len(data) < 5 {
 			return nil, io.ErrUnexpectedEOF
 		}
-		size := int64(binary.LittleEndian.Uint32(data))
-		if size > types.MaxBlobLen {
+		declared := binary.LittleEndian.Uint32(data)
+		if declared > types.MaxBlobLen {
 			return nil, io.ErrShortBuffer
 		}
 
@@ -106,14 +107,29 @@ func Uncompress(parameters []*vector.Vector, result vector.FunctionResultWrapper
 		} else if err := reader.(flate.Resetter).Reset(&src, nil); err != nil {
 			return nil, err
 		}
-		dst.Reset()
-		n, err := dst.ReadFrom(io.LimitReader(reader, size+1))
-		if err != nil {
-			return nil, err
+
+		// Grow only as the stream produces bytes. The header is untrusted.
+		size := int(declared)
+		var n, read int
+		var err error
+		for n < size && err == nil {
+			if n == len(dst) {
+				buf := make([]byte, max(bytes.MinRead, 2*n))
+				copy(buf, dst)
+				dst = buf
+			}
+			read, err = reader.Read(dst[n:min(len(dst), size)])
+			n += read
 		}
-		if n != size || src.Len() != 0 {
+		// A full buffer does not prove EOF. Probe without growing it, including
+		// for empty frames, and reject any additional output or trailing input.
+		if err == nil {
+			read, err = reader.Read(probe[:])
+			n += read
+		}
+		if err != io.EOF || n != size || src.Len() != 0 {
 			return nil, io.ErrUnexpectedEOF
 		}
-		return dst.Bytes(), nil
+		return dst[:n], nil
 	}, selectList)
 }
