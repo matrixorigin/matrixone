@@ -1101,6 +1101,19 @@ func doRestorePitr(ctx context.Context, ses *Session, stmt *tree.RestorePitr) (s
 			return stats, ownershipErr
 		}
 		ctx = ownershipCtx
+		switch restoreLevel {
+		case tree.RESTORELEVELDATABASE:
+			err = validateRestoreDatabaseTarget(ctx, ses.GetService(), bh, pitrName, dbName, tenantInfo.TenantID)
+		case tree.RESTORELEVELTABLE:
+			var referenced bool
+			referenced, err = checkTableIsMaster(ctx, ses.GetService(), bh, pitrName, dbName, tblName)
+			if err == nil && referenced {
+				err = newRestoreTableForeignKeyError(ctx, dbName, tblName)
+			}
+		}
+		if err != nil {
+			return stats, err
+		}
 		if restoreLevel == tree.RESTORELEVELDATABASE || restoreLevel == tree.RESTORELEVELTABLE {
 			partialPrivileges, err = capturePartialRestorePrivileges(ctx, bh, tenantInfo.TenantID, dbName, tblName)
 			if err != nil {
@@ -1398,6 +1411,9 @@ func restoreToDatabaseOrTableWithPitr(
 			return err
 		}
 		if isMasterDb {
+			if ctx.Value(tree.CloneLevelCtxKey{}) == tree.RestoreCloneLevelDatabase {
+				return newRestoreDatabaseForeignKeyError(ctx, dbName)
+			}
 			getLogger(sid).Info(fmt.Sprintf("[%s] skip restore master db: %v, which has been referenced by foreign keys", pitrName, dbName))
 			return
 		}
@@ -1520,9 +1536,15 @@ func reCreateTableWithPitr(
 		return err
 	}
 
-	var isMasterTable bool
-	isMasterTable, err = checkTableIsMaster(ctx, sid, bh, pitrName, tblInfo.dbName, tblInfo.tblName)
+	level, _ := ctx.Value(tree.CloneLevelCtxKey{}).(tree.CloneLevelType)
+	isMasterTable, err := checkTableIsMaster(ctx, sid, bh, pitrName, tblInfo.dbName, tblInfo.tblName)
+	if err != nil {
+		return err
+	}
 	if isMasterTable {
+		if level == tree.RestoreCloneLevelTable {
+			return newRestoreTableForeignKeyError(ctx, tblInfo.dbName, tblInfo.tblName)
+		}
 		// skip restore the table which is master table
 		getLogger(sid).Info(fmt.Sprintf("[%s] skip restore master table: %v.%v", pitrName, tblInfo.dbName, tblInfo.tblName))
 		return
@@ -1558,7 +1580,6 @@ func reCreateTableWithPitr(
 	}
 	getLogger(sid).Info(fmt.Sprintf("[%s] insert select table: %v, cost: %v", pitrName, tblInfo.tblName, time.Since(beginTime)))
 
-	level, _ := ctx.Value(tree.CloneLevelCtxKey{}).(tree.CloneLevelType)
 	if level != tree.RestoreCloneLevelTable && level != tree.RestoreCloneLevelDatabase {
 		return nil
 	}
@@ -1575,6 +1596,10 @@ func reCreateTableWithPitr(
 		toAccount:  accountID,
 		snapshotTS: ts,
 	})
+}
+
+func newRestoreTableForeignKeyError(ctx context.Context, dbName, tblName string) error {
+	return moerr.NewNotSupportedf(ctx, "can not restore table '%s.%s' referenced by some foreign key constraint", dbName, tblName)
 }
 
 func getTableInfoWithPitr(
@@ -1720,6 +1745,9 @@ func deleteCurFkTableInPitrRestore(ctx context.Context,
 				return err
 			}
 			if isMasterTable {
+				if tblName != "" {
+					return newRestoreTableForeignKeyError(ctx, tblInfo.dbName, tblInfo.tblName)
+				}
 				continue
 			}
 
