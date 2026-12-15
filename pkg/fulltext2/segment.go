@@ -415,6 +415,9 @@ type Segment struct {
 	// eviction write-lock (no reader in flight). nil on a build-side or in-memory
 	// (tail) segment, whose bytes are GC-managed Go slices.
 	mmapData []byte
+	// heapBytes is the size of the in-memory archive a Deserialized segment views
+	// (a CDC tail); 0 for an mmap'd base or a build-side segment.
+	heapBytes int64
 	// release drops the hold that keeps the index file mmapData maps in the index-file cache.
 	release func()
 }
@@ -435,6 +438,13 @@ func (s *Segment) pk(ord int64) any {
 	l := int(binary.LittleEndian.Uint32(s.pkRaw[off:]))
 	v, _ := decodePk(s.PkType, s.pkRaw[off+4:off+4+l])
 	return v
+}
+
+// residentBytes is the Go heap a loaded segment keeps per document (document
+// lengths, pk offsets, variable-width INCLUDE offsets) plus an in-memory archive
+// it views. A base's mapping is charged separately.
+func (s *Segment) residentBytes() int64 {
+	return 4*int64(len(s.docLen)+len(s.pkOffsets)+len(s.includeVarOffsets)) + s.heapBytes
 }
 
 // badPkKey stands for every pk whose stored bytes cannot be read, as decoding them

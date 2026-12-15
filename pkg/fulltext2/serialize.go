@@ -91,7 +91,7 @@ func Deserialize(id string, r io.Reader) (*Segment, error) {
 	if err != nil {
 		return nil, err
 	}
-	s := &Segment{Id: id}
+	s := &Segment{Id: id, heapBytes: int64(len(data))}
 	if err := s.decodeSegment(data); err != nil {
 		return nil, err
 	}
