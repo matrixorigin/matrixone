@@ -157,3 +157,36 @@ drop pitr pitr2;
 drop snapshot sp0;
 drop snapshot sp1;
 drop snapshot sp2;
+
+-- Dynamic interval bounds and matching RESTORE results are asserted by TestPitrRecoveryWindowMatchesRestore.
+drop pitr if exists rw34635_db;
+drop pitr if exists rw34635_account;
+drop database if exists recovery_window_34635;
+create database recovery_window_34635;
+create pitr rw34635_db for database recovery_window_34635 range 1 'h';
+create table recovery_window_34635.after_t (id int primary key);
+insert into recovery_window_34635.after_t values (1);
+-- @regex("account +¦ +sys +¦ +recovery_window_34635 +¦ +after_t +¦ +.*[{]'start_time':'[0-9-]+ [0-9:.]+', 'end_time':'[0-9-]+ [0-9:.]+', 'source':'pitr', 'source_name':'rw34635_db'[}].*",true)
+show recovery_window for account sys;
+-- @regex("database +¦ +sys +¦ +recovery_window_34635 +¦ +after_t +¦ +.*[{]'start_time':'[0-9-]+ [0-9:.]+', 'end_time':'[0-9-]+ [0-9:.]+', 'source':'pitr', 'source_name':'rw34635_db'[}].*",true)
+show recovery_window for database recovery_window_34635;
+-- @regex("table +¦ +sys +¦ +recovery_window_34635 +¦ +after_t +¦ +.*[{]'start_time':'[0-9-]+ [0-9:.]+', 'end_time':'[0-9-]+ [0-9:.]+', 'source':'pitr', 'source_name':'rw34635_db'[}].*",true)
+show recovery_window for table recovery_window_34635 after_t;
+drop pitr rw34635_db;
+drop database recovery_window_34635;
+create pitr rw34635_account for account range 1 'h';
+create database recovery_window_34635;
+create table recovery_window_34635.t (id int primary key);
+insert into recovery_window_34635.t values (11);
+drop database recovery_window_34635;
+create database recovery_window_34635;
+create table recovery_window_34635.t (id int primary key);
+insert into recovery_window_34635.t values (22);
+-- @regex("account +¦ +sys +¦ +recovery_window_34635 +¦ +t +¦ +.*[{]'start_time':'[0-9-]+ [0-9:.]+', 'end_time':'[0-9-]+ [0-9:.]+', 'source':'pitr', 'source_name':'rw34635_account'[}], [{]'start_time':'[0-9-]+ [0-9:.]+', 'end_time':'[0-9-]+ [0-9:.]+', 'source':'pitr', 'source_name':'rw34635_account'[}].*",true)
+show recovery_window for account sys;
+-- @regex("database +¦ +sys +¦ +recovery_window_34635 +¦ +t +¦ +.*[{]'start_time':'[0-9-]+ [0-9:.]+', 'end_time':'[0-9-]+ [0-9:.]+', 'source':'pitr', 'source_name':'rw34635_account'[}], [{]'start_time':'[0-9-]+ [0-9:.]+', 'end_time':'[0-9-]+ [0-9:.]+', 'source':'pitr', 'source_name':'rw34635_account'[}].*",true)
+show recovery_window for database recovery_window_34635;
+-- @regex("table +¦ +sys +¦ +recovery_window_34635 +¦ +t +¦ +.*[{]'start_time':'[0-9-]+ [0-9:.]+', 'end_time':'[0-9-]+ [0-9:.]+', 'source':'pitr', 'source_name':'rw34635_account'[}], [{]'start_time':'[0-9-]+ [0-9:.]+', 'end_time':'[0-9-]+ [0-9:.]+', 'source':'pitr', 'source_name':'rw34635_account'[}].*",true)
+show recovery_window for table recovery_window_34635 t;
+drop pitr rw34635_account;
+drop database recovery_window_34635;
