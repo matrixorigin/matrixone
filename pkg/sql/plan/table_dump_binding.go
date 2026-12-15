@@ -142,6 +142,8 @@ type tableDumpBindContext struct {
 	proc      *process.Process
 }
 
+func (c *tableDumpBindContext) unwrapCompilerContext() CompilerContext { return c.CompilerContext }
+
 func (c tableDumpBindContext) GetContext() context.Context { return c.ctx }
 
 func (c tableDumpBindContext) GetProcess() *process.Process {

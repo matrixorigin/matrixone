@@ -1,33 +1,37 @@
-drop account if exists restore_routines_34637;
-create account restore_routines_34637 admin_name 'root' identified by '111';
--- @session:id=1&user=restore_routines_34637:root&password=111
-drop snapshot if exists routine_sp;
-drop database if exists routine_db;
-create database routine_db;
-use routine_db;
-create table t(id int primary key);
-insert into t values (1);
-create procedure p_before() 'begin select id from t order by id; end';
-create function f_before() returns int language sql as 'select id from t limit 1';
-create function f_rev() returns int language sql as 'select 1';
-create snapshot routine_sp for database routine_db;
-drop procedure p_before;
-drop function f_before();
-create procedure p_after() 'begin select 99 as id; end';
-create function f_after() returns int language sql as 'select 99';
-create or replace function f_rev() returns int language sql as 'select 99';
-update t set id = 2;
-restore database routine_db{snapshot='routine_sp'};
-use routine_db;
-select id from t;
-select name from mo_catalog.mo_stored_procedure where db = 'routine_db' order by name;
-select name from mo_catalog.mo_user_defined_function where db = 'routine_db' order by name;
-call p_before();
-select f_before() as id;
-select f_rev() as id;
-call p_after();
-select f_after() as id;
-drop snapshot routine_sp;
-drop database routine_db;
--- @session
-drop account restore_routines_34637;
+-- RESTORE DATABASE brings back the database's functions and procedures, then
+-- its views, which may call them.
+drop snapshot if exists sn_rdr;
+drop database if exists rdr;
+create database rdr;
+use rdr;
+create table t(a int);
+insert into t values (1),(2);
+create function sf(x int) returns int language sql as '$1 + 1';
+create function slf(x int) returns int language starlark as 'def main(x): return x * 10';
+create function tf(n int) returns table(v int) language sql as 'select a + n from t';
+create procedure sp() 'begin select 42 as answer; end';
+create view v_sf as select a, sf(a) s, slf(a) l from t;
+create view v_tf as select * from tf(10) q;
+create snapshot sn_rdr for database rdr;
+
+-- after DROP DATABASE
+drop database rdr;
+restore database rdr{snapshot="sn_rdr"};
+use rdr;
+select * from v_sf order by a;
+select * from v_tf order by v;
+call sp();
+
+-- over the live database: routines are those of the snapshot
+create or replace function sf(x int) returns int language sql as '$1 + 100';
+create function extra(x int) returns int language sql as '$1';
+drop procedure sp;
+restore database rdr{snapshot="sn_rdr"};
+use rdr;
+select sf(1), slf(1);
+select name from mo_catalog.mo_user_defined_function where db = 'rdr' order by name;
+select * from v_sf order by a;
+call sp();
+
+drop snapshot sn_rdr;
+drop database rdr;

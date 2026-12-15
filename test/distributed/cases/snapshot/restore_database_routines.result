@@ -1,46 +1,49 @@
-drop account if exists restore_routines_34637;
-create account restore_routines_34637 admin_name 'root' identified by '111';
-drop snapshot if exists routine_sp;
-drop database if exists routine_db;
-create database routine_db;
-use routine_db;
-create table t(id int primary key);
-insert into t values (1);
-create procedure p_before() 'begin select id from t order by id; end';
-create function f_before() returns int language sql as 'select id from t limit 1';
-create function f_rev() returns int language sql as 'select 1';
-create snapshot routine_sp for database routine_db;
-drop procedure p_before;
-drop function f_before();
-create procedure p_after() 'begin select 99 as id; end';
-create function f_after() returns int language sql as 'select 99';
-create or replace function f_rev() returns int language sql as 'select 99';
-update t set id = 2;
-restore database routine_db{snapshot='routine_sp'};
-use routine_db;
-select id from t;
-id
-1
-select name from mo_catalog.mo_stored_procedure where db = 'routine_db' order by name;
-name
-p_before
-select name from mo_catalog.mo_user_defined_function where db = 'routine_db' order by name;
-name
-f_before
-f_rev
-call p_before();
-id
-1
-select f_before() as id;
-id
-1
-select f_rev() as id;
-id
-1
-call p_after();
-function p_after doesn't exist
-select f_after() as id;
-not supported: function or operator 'f_after'
-drop snapshot routine_sp;
-drop database routine_db;
-drop account restore_routines_34637;
+drop snapshot if exists sn_rdr;
+drop database if exists rdr;
+create database rdr;
+use rdr;
+create table t(a int);
+insert into t values (1),(2);
+create function sf(x int) returns int language sql as '$1 + 1';
+create function slf(x int) returns int language starlark as 'def main(x): return x * 10';
+create function tf(n int) returns table(v int) language sql as 'select a + n from t';
+create procedure sp() 'begin select 42 as answer; end';
+create view v_sf as select a, sf(a) s, slf(a) l from t;
+create view v_tf as select * from tf(10) q;
+create snapshot sn_rdr for database rdr;
+drop database rdr;
+restore database rdr{snapshot="sn_rdr"};
+use rdr;
+select * from v_sf order by a;
+➤ a[4,32,0]  ¦  s[-5,12,0]  ¦  l[4,32,0]  𝄀
+1  ¦  2  ¦  10  𝄀
+2  ¦  3  ¦  20
+select * from v_tf order by v;
+➤ v[4,32,0]  𝄀
+11  𝄀
+12
+call sp();
+➤ answer[-5,64,0]  𝄀
+42
+create or replace function sf(x int) returns int language sql as '$1 + 100';
+create function extra(x int) returns int language sql as '$1';
+drop procedure sp;
+restore database rdr{snapshot="sn_rdr"};
+use rdr;
+select sf(1), slf(1);
+➤ sf(1)[-5,21,0]  ¦  slf(1)[4,32,0]  𝄀
+2  ¦  10
+select name from mo_catalog.mo_user_defined_function where db = 'rdr' order by name;
+➤ name[12,100,0]  𝄀
+sf  𝄀
+slf  𝄀
+tf
+select * from v_sf order by a;
+➤ a[4,32,0]  ¦  s[-5,12,0]  ¦  l[4,32,0]  𝄀
+1  ¦  2  ¦  10  𝄀
+2  ¦  3  ¦  20
+call sp();
+➤ answer[-5,64,0]  𝄀
+42
+drop snapshot sn_rdr;
+drop database rdr;

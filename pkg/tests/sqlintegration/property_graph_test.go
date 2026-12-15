@@ -642,11 +642,8 @@ func TestPropertyGraphInformationSchema(t *testing.T) {
 	})
 }
 
-// A database PITR restore leaves a database alone when another database
-// references it by foreign key. Its graphs are then left alone too: a graph
-// dropped after the restore point does not come back. Once nothing references
-// the database, the same restore recreates it and its graphs.
-func TestPropertyGraphPitrSkipsReferencedDatabase(t *testing.T) {
+// A rejected database PITR restore leaves the database and its graphs intact.
+func TestPropertyGraphPitrRejectsReferencedDatabase(t *testing.T) {
 	runSQLIntegration(t, func(c embed.Cluster) {
 		cn, err := c.GetCNService(0)
 		require.NoError(t, err)
@@ -670,7 +667,9 @@ func TestPropertyGraphPitrSkipsReferencedDatabase(t *testing.T) {
 		}, 5*time.Second, 20*time.Millisecond)
 		restore := "restore database " + master + " from pitr " + pitr + " '" + at + "'"
 
-		pgExec(t, ctx, conn, "drop property graph "+master+".org_graph", "insert into "+master+".employee values (3, 'Pat', 2)", restore)
+		pgExec(t, ctx, conn, "drop property graph "+master+".org_graph", "insert into "+master+".employee values (3, 'Pat', 2)")
+		_, err = conn.ExecContext(ctx, restore)
+		require.ErrorContains(t, err, "referenced by a foreign key constraint from another database")
 		require.Equal(t, []string{"3"}, pgRows(t, ctx, conn, "select count(*) from "+master+".employee"), "the database was left alone")
 		require.Empty(t, pgRows(t, ctx, conn, pgGraphs(master)), "and so were its graphs")
 
