@@ -176,6 +176,7 @@ func TestUpgradeCheckConstraintsViewFromOffset7(t *testing.T) {
 	require.Contains(t, sysview.InitInformationSchemaSysTables, entry.UpgSql)
 	require.Contains(t, entry.UpgSql, "'CHECK'")
 	require.Contains(t, entry.UpgSql, "AS ENFORCED")
+	require.Contains(t, entry.UpgSql, "WHERE tbl.account_id = current_account_id() and ")
 	require.Contains(t, entry.UpgSql, "mo_show_visible_bin(tbl.extra_info, 8)")
 	require.NotContains(t, definition, "mo_show_visible_bin(tbl.extra_info, 8)")
 	var ddl []string

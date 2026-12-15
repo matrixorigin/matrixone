@@ -172,7 +172,7 @@ func InformationSchemaTableConstraintsWithChecksDDL() string {
 			"'CHECK', json_extract_string(ck.value, '$') "+
 			"FROM mo_catalog.mo_tables tbl "+
 			"CROSS APPLY unnest(cast(ifnull(mo_show_visible_bin(tbl.extra_info, 8), '{}') as json), '$') ck "+
-			"WHERE %s", catalog.NonTemporaryTableSQLPredicate("tbl"))
+			"WHERE tbl.account_id = current_account_id() and %s", catalog.NonTemporaryTableSQLPredicate("tbl"))
 }
 
 var (
