@@ -154,6 +154,7 @@ func CompileDependentExpressions(ctx context.Context, roots []*plan.Expr) (*Depe
 					}
 					executor.parameterTypes = parameterTypes
 					copy(executor.parameterExecutor, args)
+					executor.bindTextRows(f)
 					return executor, nil
 				}
 			} else if top.expr.GetDependent() == nil && top.expr.GetCol() == nil {
@@ -211,10 +212,11 @@ type DependentInput struct {
 }
 
 type dependentExprCell struct {
-	value    *vector.Vector
-	owned    bool
-	ready    bool
-	executor ExpressionExecutor
+	value     *vector.Vector
+	owned     bool
+	ready     bool
+	textInput bool
+	executor  ExpressionExecutor
 }
 
 type DependentExpressionFrame struct {
@@ -424,6 +426,13 @@ func (t *dependentExpressionTask) Step(ctx context.Context) (vm.ContinuationStep
 			return vm.ContinuationStep{}, moerr.NewInternalError(ctx, "dependent input row or column")
 		}
 		typ := instruction.typ
+		if src := projectedTextColumn(instruction.expr, typ); src != nil {
+			mask, err := textMaskVector(input.Batch, int(src.ColPos))
+			if err != nil {
+				return vm.ContinuationStep{}, err
+			}
+			cell.textInput = !mask.IsNull(uint64(input.Row)) && vector.GetFixedAtNoTypeCheck[bool](mask, input.Row)
+		}
 		if err := f.reserve(uint64(unsafe.Sizeof(vector.Vector{}))); err != nil {
 			return vm.ContinuationStep{}, err
 		}

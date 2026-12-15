@@ -4818,8 +4818,8 @@ func (b *baseBinder) bindFuncExprImplByAstExpr(name string, astArgs []tree.Expr,
 	expr, err := b.bindFuncExprImplByAstExprInner(name, astArgs, depth)
 	if err == nil && b.builder != nil {
 		switch name {
-		case "coalesce":
-			b.builder.mixedDomainCoalesce = b.builder.mixedDomainCoalesce || isMixedDomainCoalesce(expr)
+		case "coalesce", "case", "if", "iff", "ifnull", "nullif":
+			b.builder.binarySelectors = b.builder.binarySelectors || selectsTextArm(expr)
 		case "hex":
 			b.preserveProjectedTextHexWidth(expr)
 		}
@@ -8434,6 +8434,11 @@ func (b *baseBinder) stringSourceHasDeclarationBoundary(expr *Expr, scalarScope 
 		}
 	}
 	if isPreparedStringConditional(expr) {
+		// The common binary type does not materialize a selected text arm.
+		// An explicit COLLATE still owns the whole result.
+		if stringDerivationRank(expr) != 0 && selectedTextValue(expr, nil) {
+			return false
+		}
 		// A bound P/V value owns its frozen row domain; its binary transport
 		// type is not an independent SQL binary declaration. Reuse the result-
 		// operand witness, which excludes predicates and honors explicit casts.

@@ -2131,7 +2131,8 @@ func constantFoldWithPreparedExactSource(
 		return expr, nil
 	}
 
-	vec, free, warned, err := rule.EvaluateConstantExpression(proc, expr, bat)
+	var text bool
+	vec, free, warned, err := rule.EvaluateConstantWithDomain(proc, expr, bat, &text)
 	if err != nil {
 		return nil, err
 	}
@@ -2187,6 +2188,9 @@ func constantFoldWithPreparedExactSource(
 		return expr, nil
 	}
 	rule.PreserveFoldedLiteralStringDomain(expr, c)
+	if text && !c.Isnull {
+		c.LiteralForm = plan.StringLiteralForm_STRING_LITERAL_TEXT
+	}
 	rule.PreserveFoldedDecimalLiteralSemantics(expr, c)
 	rule.MarkFoldedLiteralSerialized(overloadID, fn.Args, c)
 	// This annotation is itself PREPARE provenance. An enclosing expression

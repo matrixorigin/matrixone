@@ -25,7 +25,9 @@ import (
 )
 
 func (expr *ColumnExpressionExecutor) ResetForNextQuery() {
-	// do nothing.
+	if expr.textColumn != nil {
+		expr.textColumn.rows = textRows{}
+	}
 }
 
 func (expr *FixedVectorExpressionExecutor) ResetForNextQuery() {
@@ -84,6 +86,9 @@ func (fI *functionInformationForEval) reset() {
 }
 
 func (expr *FunctionExpressionExecutor) ResetForNextQuery() {
+	if expr.textRows != nil {
+		expr.textRows.rows = textRows{}
+	}
 	// reset the constant folding state.
 	expr.folded.reset(expr.m)
 	// reset the function information.
@@ -312,7 +317,13 @@ func (expr *FunctionExpressionExecutor) finishFolding(proc *process.Process, exe
 	}
 	parameters := expr.parameterResults
 	expr.publishArgumentIsBin(expr.resultVector)
-	if err := expr.evalFn(parameters, expr.resultVector, evalProc, execLen); err != nil {
+	var err error
+	if expr.textRows != nil && expr.textRows.source >= 0 {
+		err = expr.evalStringKernel(parameters, expr.resultVector, evalProc, execLen, nil)
+	} else {
+		err = expr.evalFn(parameters, expr.resultVector, evalProc, execLen)
+	}
+	if err != nil {
 		if probe != nil {
 			// Selection owns failures as well as warnings. Leave the expression
 			// executable so an inactive branch never observes a probe failure.
@@ -345,6 +356,17 @@ func (expr *FunctionExpressionExecutor) doFold(proc *process.Process, atRuntime 
 		folded, err := expr.tryFoldFlowControl(proc, atRuntime)
 		if err != nil || !folded {
 			return err
+		}
+		if s := expr.textRows; s != nil {
+			// Lazy folding evaluated exactly one non-NULL value arm. Conditions
+			// and the typed placeholders for skipped arms never contribute.
+			for i, v := range expr.parameterResults {
+				if v == nil || v.IsNull(0) || !function.IsStringValueArm(expr.fid, i, len(expr.parameterResults)) {
+					continue
+				}
+				s.rows = textRows{all: expr.armRows(i).contains(0)}
+				break
+			}
 		}
 		cleanup := expr.fillSkippedFlowControlParameters()
 		defer cleanup()

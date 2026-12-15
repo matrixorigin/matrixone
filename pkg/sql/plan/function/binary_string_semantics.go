@@ -17,6 +17,7 @@ package function
 import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
 
@@ -98,3 +99,67 @@ func opUnaryBytesToBytesByStringDomain(
 	}
 	return opUnaryBytesToBytes(parameters, result, proc, length, fn)
 }
+
+// SelectedStringArgument describes the value path of a binary string call.
+// Case conversion must still run on the binary input. TRIM(mode, cuts, src)
+// and the one-sided trims operate on bytes. LPAD owns its output domain.
+func SelectedStringArgument(fid int32) (index int, consume, forward bool) {
+	switch fid {
+	case UPPER, LOWER, REPEAT, LTRIM, RTRIM, NULLIF:
+		return 0, false, true
+	case TRIM:
+		return 2, false, true
+	case LEFT, RIGHT, SUBSTRING, SUBSTR, REVERSE, INSERT, RPAD, QUOTE:
+		return 0, true, true
+	case LENGTH_UTF8, ORD, LPAD:
+		return 0, true, false
+	}
+	return -1, false, false
+}
+
+// IsStringValueArm excludes predicates from a selector's value inputs.
+func IsStringValueArm(fid int32, i, count int) bool {
+	switch fid {
+	case COALESCE:
+		return true
+	case IFF:
+		return i > 0
+	case CASE:
+		return i%2 != 0 || i == count-1
+	}
+	return false
+}
+
+// TextRowSource reports a text operand before implicit string reconciliation.
+// SQL casts and declaration casts deliberately end the value path.
+func TextRowSource(expr *plan.Expr) bool {
+	for expr != nil {
+		if lit := expr.GetLit(); lit != nil {
+			if lit.Isnull || lit.IsBin {
+				return false
+			}
+			switch lit.LiteralForm {
+			case plan.StringLiteralForm_STRING_LITERAL_TEXT:
+				return true
+			case plan.StringLiteralForm_STRING_LITERAL_BINARY_INTRODUCER, plan.StringLiteralForm_STRING_LITERAL_HEX, plan.StringLiteralForm_STRING_LITERAL_BIT:
+				return false
+			}
+		}
+		if !types.T(expr.Typ.Id).IsMySQLString() {
+			return false
+		}
+		if types.StaticStringDomain(types.MustTypeFromPlan(expr.Typ)) == types.StringDomainText {
+			return true
+		}
+		fn := expr.GetF()
+		if fn == nil || fn.SyntaxExplicitCast || fn.GetFunc().GetObj() != EncodeOverloadID(CAST, 0) || len(fn.Args) != 2 {
+			return false
+		}
+		expr = fn.Args[0]
+	}
+	return false
+}
+
+// TextRowsSibling addresses an earlier output of the current projection
+// inside a hidden BOOL's StringDomainSource, never an input batch.
+const TextRowsSibling int32 = -4
