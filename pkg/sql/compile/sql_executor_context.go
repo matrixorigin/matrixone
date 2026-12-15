@@ -258,7 +258,7 @@ func (c *compilerContext) ResolveViewUdf(name string, args []*plan.Expr, databas
 	if sub := c.GetQueryingSubscription(); sub != nil {
 		sp.WithExecutionIdentity(uint32(sub.AccountId), catalog.MO_CATALOG)
 	}
-	query := fmt.Sprintf("select args, body, language, rettype, db, cast(modified_time as varchar(64)), sql_mode "+
+	query := fmt.Sprintf("select args, body, language, rettype, db, cast(modified_time as varchar(64)), sql_mode, function_id "+
 		"from mo_catalog.mo_user_defined_function where name = %s and db = %s",
 		sqlquote.String(name), sqlquote.String(database))
 	result, err := sqlexec.RunSql(sp, query)
@@ -271,6 +271,7 @@ func (c *compilerContext) ResolveViewUdf(name string, args []*plan.Expr, databas
 		from[i] = types.Type{Oid: types.T(arg.Typ.Id), Width: arg.Typ.Width, Scale: arg.Typ.Scale}
 	}
 	var best *function.Udf
+	var bestID int64
 	bestCost := int(^uint(0) >> 1)
 	matches := 0
 	var decodeErr error
@@ -303,6 +304,7 @@ func (c *compilerContext) ResolveViewUdf(name string, args []*plan.Expr, databas
 			if ok, cost := function.UdfArgTypeMatch(from, to); ok {
 				if cost < bestCost {
 					best, bestCost, matches = udf, cost, 1
+					bestID = int64(vector.GetFixedAtNoTypeCheck[int32](cols[7], i))
 					best.ArgsType = function.UdfArgTypeCast(from, to)
 				} else if cost == bestCost {
 					matches++
@@ -319,6 +321,22 @@ func (c *compilerContext) ResolveViewUdf(name string, args []*plan.Expr, databas
 	}
 	if best == nil {
 		return nil, moerr.NewNotSupportedf(c.GetContext(), "function or operator '%s'", name)
+	}
+	if plan.IsTableUdfRetType(best.RetType) {
+		// Only table functions read return_descriptor, which tenants that
+		// predate the revision catalog lack.
+		descriptor, err := sqlexec.RunSql(sp, fmt.Sprintf(
+			"select return_descriptor from mo_catalog.mo_user_defined_function where function_id = %d", bestID))
+		if err != nil {
+			return nil, err
+		}
+		defer descriptor.Close()
+		descriptor.ReadRows(func(n int, cols []*vector.Vector) bool {
+			if n > 0 {
+				best.ReturnDescriptor = cols[0].GetStringAt(0)
+			}
+			return false
+		})
 	}
 	return best, nil
 }

@@ -6352,6 +6352,9 @@ func bindFuncExprImplUdf(
 	if udf == nil {
 		return nil, moerr.NewNotSupportedf(b.GetContext(), "function '%s'", name)
 	}
+	if IsTableUdfRetType(udf.RetType) {
+		return nil, moerr.NewInvalidInputf(b.GetContext(), "%s is a table function; call it in a FROM clause", name)
+	}
 	returnValues, valueIndex, err := selectUdfValue(b, name, udf, b.takeValueSelection(astArgs))
 	if err != nil {
 		return nil, err

@@ -1345,6 +1345,13 @@ func (tcc *TxnCompilerContext) resolveUdfInDatabase(name string, args []*plan.Ex
 			} else {
 				matchedList[0].Udf.ArgsType = function.UdfArgTypeCast(fromList, matchedList[0].TypeList)
 			}
+			if plan2.IsTableUdfRetType(matchedList[0].Udf.RetType) {
+				descriptor, descErr := readTableUdfReturnDescriptor(queryCtx, bh, snapshot, matchedList[0].Udf.FunctionID)
+				if descErr != nil {
+					return nil, descErr
+				}
+				matchedList[0].Udf.ReturnDescriptor = descriptor
+			}
 			if matchedList[0].Udf.Revision != 0 {
 				accountID, accountErr := tcc.GetAccountId()
 				if accountErr != nil {
@@ -1401,6 +1408,31 @@ func udfCatalogLookup(
 		name,
 		database,
 	)
+}
+
+// readTableUdfReturnDescriptor reads a table function's columns at the same
+// snapshot as its catalog row. It is a separate read because only tenants with
+// the revision catalog have return_descriptor, and only table functions use it.
+func readTableUdfReturnDescriptor(ctx context.Context, bh BackgroundExec, snapshot *plan2.Snapshot, functionID int64) (string, error) {
+	catalogTable := "mo_catalog.mo_user_defined_function"
+	if snapshot != nil && snapshot.TS != nil {
+		catalogTable += moTimestampSQL(*snapshot.TS)
+	}
+	bh.ClearExecResultSet()
+	if err := bh.Exec(ctx, fmt.Sprintf(
+		"select return_descriptor from %s where function_id = %d;", catalogTable, functionID,
+	)); err != nil {
+		return "", err
+	}
+	rows, err := getResultSet(ctx, bh)
+	if err != nil {
+		return "", err
+	}
+	row, err := exactlyOneCatalogRow(ctx, rows, fmt.Sprintf("table function %d return descriptor", functionID))
+	if err != nil {
+		return "", err
+	}
+	return row.GetString(ctx, 0, 0)
 }
 
 // exactlyOneCatalogResultSet is for catalog reads that must be interpreted

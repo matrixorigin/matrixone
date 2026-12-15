@@ -114,21 +114,33 @@ func (node *FunctionArgDecl) Free() {
 	reuse.Free[FunctionArgDecl](node, nil)
 }
 
-// ReturnType is what a function returns: one value, or with
-// RETURNS (t1, ..., tN) N values per call. Either every value has a name or
-// none has.
+// ReturnType is a function's declared result: one value; with
+// RETURNS (t1, ..., tN), N values per call (either every value has a name or
+// none has); or, for RETURNS TABLE, the named output columns, in order.
+// Values is empty for a table function, Columns for any other.
 type ReturnType struct {
-	Values []ReturnValue
+	Values  []ReturnValue
+	Columns []*ReturnColumn
 }
 
-// ReturnValue is one value of a ReturnType. Name is empty when unnamed.
+// ReturnValue is one value of a scalar ReturnType. Name is empty when
+// unnamed.
 type ReturnValue struct {
 	Name Identifier
 	Type ResolvableTypeReference
 }
 
-// SingleType is the type of a single-value return.
+// ReturnColumn is one output column of RETURNS TABLE.
+type ReturnColumn struct {
+	Name Identifier
+	Type ResolvableTypeReference
+}
+
+// SingleType is the type of a single-value return, nil for RETURNS TABLE.
 func (node *ReturnType) SingleType() ResolvableTypeReference {
+	if len(node.Values) == 0 {
+		return nil
+	}
 	return node.Values[0].Type
 }
 
@@ -137,7 +149,25 @@ func (node *ReturnType) Multi() bool {
 	return len(node.Values) > 1
 }
 
+// IsTable reports whether the function is declared RETURNS TABLE.
+func (node *ReturnType) IsTable() bool {
+	return node != nil && len(node.Columns) != 0
+}
+
 func (node *ReturnType) Format(ctx *FmtCtx) {
+	if node.IsTable() {
+		ctx.WriteString("table (")
+		for i, col := range node.Columns {
+			if i != 0 {
+				ctx.WriteString(", ")
+			}
+			col.Name.Format(ctx)
+			ctx.WriteByte(' ')
+			col.Type.(*T).InternalType.Format(ctx)
+		}
+		ctx.WriteByte(')')
+		return
+	}
 	if !node.Multi() {
 		node.Values[0].Type.(*T).InternalType.Format(ctx)
 		return
@@ -242,6 +272,19 @@ func NewCreateFunction(replace bool, name *FunctionName, args FunctionArgs, retu
 
 func (node *CreateFunction) Valid() error {
 	node.Language = strings.ToLower(node.Language)
+	if node.ReturnType.IsTable() {
+		if node.Language != string(SQL) {
+			return moerr.NewNotSupportedNoCtxf("RETURNS TABLE with LANGUAGE %s", node.Language)
+		}
+		seen := make(map[string]struct{}, len(node.ReturnType.Columns))
+		for _, col := range node.ReturnType.Columns {
+			name := strings.ToLower(string(col.Name))
+			if _, dup := seen[name]; dup {
+				return moerr.NewInvalidInputNoCtxf("duplicate column name '%s' in RETURNS TABLE", col.Name)
+			}
+			seen[name] = struct{}{}
+		}
+	}
 	switch node.Language {
 	case string(SQL):
 		if node.Import {
@@ -460,4 +503,9 @@ func ValidateReturnValues(values []ReturnValue) error {
 // NewMultiReturnType is RETURNS (v1, ..., vN).
 func NewMultiReturnType(values []ReturnValue) *ReturnType {
 	return &ReturnType{Values: values}
+}
+
+// NewTableReturnType is the result of RETURNS TABLE (col type, ...).
+func NewTableReturnType(cols []*ReturnColumn) *ReturnType {
+	return &ReturnType{Columns: cols}
 }

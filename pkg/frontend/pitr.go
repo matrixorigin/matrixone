@@ -127,7 +127,7 @@ func getSqlForCreatePitr(
 		pitrId, pitrName, createAcc,
 		createTime, createTime,
 		level, accountId, accountName,
-		databaseName, tableName, objectId,
+		databaseName, sqlquote.EscapeString(tableName), objectId,
 		pitrLength, pitrValue, createTime,
 	), nil
 }
@@ -157,15 +157,11 @@ func getSqlForCheckDatabaseWithPitr(ctx context.Context, ts int64, dbName string
 }
 
 func getSqlForCheckTableWithPitr(ctx context.Context, ts int64, dbName, tblName string) (string, error) {
-	err := inputNameIsInvalid(ctx, dbName)
-	if err != nil {
+	if err := inputNameIsInvalid(ctx, dbName); err != nil {
 		return "", err
 	}
-	err = inputNameIsInvalid(ctx, tblName)
-	if err != nil {
-		return "", err
-	}
-	return fmt.Sprintf(getSqlForCheckTableFmt, ts, dbName, tblName), nil
+	// The resolved table name is a catalog value and can contain identifier quotes.
+	return fmt.Sprintf(getSqlForCheckTableFmt, ts, dbName, sqlquote.EscapeString(tblName)), nil
 }
 
 func getSqlForCheckAccountWithPitr(ctx context.Context, ts int64, accountName string) (string, error) {
@@ -1283,11 +1279,21 @@ func doRestorePitr(ctx context.Context, ses *Session, stmt *tree.RestorePitr) (s
 		}
 	}
 
+	viewCtx := ctx
+	if restoreLevel == tree.RESTORELEVELDATABASE && databaseRecreated {
+		// Routines before views: re-creating a view binds the functions it
+		// calls, in this uncommitted restore transaction.
+		if err = restoreDatabaseRoutineCatalogs(ctx, ses.GetService(), bh, dbName, ts, tenantInfo.TenantID); err != nil {
+			return
+		}
+		viewCtx = withResolveUdfInCallerTxn(ctx)
+	}
+
 	if len(viewMap) > 0 {
 		if source != nil {
-			err = restoreViews(ctx, ses, bh, pitrName, viewMap, tenantInfo.TenantID, source.sortedViews, false)
+			err = restoreViews(viewCtx, ses, bh, pitrName, viewMap, tenantInfo.TenantID, source.sortedViews, false)
 		} else {
-			err = restoreViewsWithPitr(ctx, ses, bh, pitrName, ts, viewMap, tenantInfo.GetTenant(), tenantInfo.GetTenantID())
+			err = restoreViewsWithPitr(viewCtx, ses, bh, pitrName, ts, viewMap, tenantInfo.GetTenant(), tenantInfo.GetTenantID())
 		}
 		if err != nil {
 			return

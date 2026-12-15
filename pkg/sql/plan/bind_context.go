@@ -823,6 +823,17 @@ func (bc *BindContext) doUnfoldStar(root *BindingTreeNode, visitedUsingCols map[
 	}
 }
 
+// isSQLUdfArgument reports whether an unqualified name is an argument of a SQL
+// routine whose body is being bound here or in an enclosing scope.
+func (bc *BindContext) isSQLUdfArgument(name string) bool {
+	for ctx := bc; ctx != nil; ctx = ctx.parent {
+		if _, ok := ctx.sqlUdfArgs[name]; ok {
+			return true
+		}
+	}
+	return false
+}
+
 func (bc *BindContext) qualifyColumnNames(astExpr tree.Expr, expandAlias ExpandAliasMode) (tree.Expr, error) {
 	var err error
 
@@ -958,6 +969,11 @@ func (bc *BindContext) qualifyColumnNames(astExpr tree.Expr, expandAlias ExpandA
 					// falling back to the source-column visibility checks.
 					return astExpr, nil
 				}
+			}
+			if bc.isSQLUdfArgument(col) {
+				// A routine argument hides a column of the same name; the
+				// binder resolves it from the unqualified name.
+				return astExpr, nil
 			}
 			if binding, ok := bc.bindingByCol[col]; ok {
 				if binding != nil {
