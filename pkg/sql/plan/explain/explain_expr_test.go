@@ -23,6 +23,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/stretchr/testify/require"
 )
 
@@ -49,4 +50,33 @@ func TestDescribeExprEscapesNonTextBytes(t *testing.T) {
 	var out bytes.Buffer
 	require.NoError(t, describeExpr(context.Background(), expr, options, &out))
 	require.Equal(t, `[u\x00\xff plain]`, out.String())
+}
+
+func TestExplainSequenceGroupKey(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		argc int
+		want string
+	}{
+		{"nextval", 1, "nextval('s')"},
+		{"currval", 1, "currval('s')"},
+		{"setval", 2, "setval(t.src__mo_cpkey_tag, '7')"},
+		{"lastval", 0, "lastval()"},
+	} {
+		var args []*plan.Expr
+		var typs []types.Type
+		for _, val := range []string{"s", "7"}[:tc.argc] {
+			typs = append(typs, types.T_varchar.ToType())
+			args = append(args, &plan.Expr{Typ: plan.Type{Id: int32(types.T_varchar)}, Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_Sval{Sval: val}}}})
+		}
+		if tc.name == "setval" {
+			args[0].Expr = &plan.Expr_Col{Col: &plan.ColRef{Name: "t.src__mo_cpkey_tag"}}
+		}
+		f, err := function.GetFunctionByName(t.Context(), tc.name, typs)
+		require.NoError(t, err)
+		call := &plan.Function{Func: &plan.ObjectRef{Obj: f.GetEncodedOverloadID(), ObjName: tc.name}, Args: args}
+		var out bytes.Buffer
+		require.NoError(t, funcExprExplain(t.Context(), call, nil, NewExplainDefaultOptions(), &out))
+		require.Equal(t, tc.want, out.String())
+	}
 }

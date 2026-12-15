@@ -903,6 +903,10 @@ type teardownLog struct {
 func (s *teardownLog) Close() error { s.closed = true; return s.err }
 
 func TestNewClusterCloseAfterCNDrainTimeout(t *testing.T) {
+	if runInPrivateAdmissionProcess(t) {
+		return
+	}
+
 	cluster, err := NewCluster(context.Background(), t, DefaultOptions().WithRootDataDir(t.TempDir()))
 	require.NoError(t, err)
 	c := cluster.(*testCluster)

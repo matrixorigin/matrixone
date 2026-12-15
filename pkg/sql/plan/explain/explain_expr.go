@@ -255,9 +255,9 @@ func needSpecialHandling(funcExpr *plan.Function) bool {
 	if len(funcExpr.Args) > 1 {
 		col := funcExpr.Args[0].GetCol()
 		if col != nil && funcExpr.Args[1].GetCol() == nil {
-			if strings.Contains(col.Name, catalog.PrefixCBColName) || strings.Contains(col.Name, catalog.PrefixPriColName) {
-				return true
-			}
+			// Match the column component, not a substring of a user identifier.
+			name := col.Name[strings.LastIndexByte(col.Name, '.')+1:]
+			return strings.HasPrefix(name, catalog.PrefixCBColName) || strings.HasPrefix(name, catalog.PrefixPriColName)
 		}
 	}
 	return false

@@ -40,6 +40,19 @@ func TestRemoveDistinctOverProjectedPrimaryKey(t *testing.T) {
 			{NodeType: plan.Node_AGG, Children: []int32{1}, BindingTags: []int32{3, 4}, GroupBy: []*plan.Expr{column(2, 0), column(2, 1)}},
 		}}}
 	}
+	t.Run("shared input can also be consumed without the scalar aggregate", func(t *testing.T) {
+		b := makeBuilder()
+		key, err := BindFuncExprImplByPlanExpr(t.Context(), "nextval", []*plan.Expr{makePlan2StringConstExprWithType("s")})
+		require.NoError(t, err)
+		b.qry.Nodes[2].GroupBy = append(b.qry.Nodes[2].GroupBy, key)
+		b.qry.Nodes = append(b.qry.Nodes,
+			&Node{NodeType: plan.Node_PROJECT, Children: []int32{2}, BindingTags: []int32{5}, ProjectList: []*Expr{column(3, 0)}},
+			&Node{NodeType: plan.Node_AGG, Children: []int32{3}, AggList: []*Expr{column(5, 0)}},
+		)
+		b.qry.Steps = []int32{3, 4}
+		b.rewriteEffectlessAggToProject(4)
+		require.Equal(t, plan.Node_AGG, b.qry.Nodes[2].NodeType)
+	})
 	for _, tc := range []struct {
 		name   string
 		change func(*QueryBuilder)
@@ -54,6 +67,24 @@ func TestRemoveDistinctOverProjectedPrimaryKey(t *testing.T) {
 			b.qry.Nodes[2].Children[0] = 3
 			b.qry.Nodes[2].GroupBy = []*plan.Expr{column(5, 0), column(5, 1)}
 		}, plan.Node_PROJECT},
+		{"complete key with literal", func(b *QueryBuilder) {
+			agg := b.qry.Nodes[2]
+			agg.GroupBy = append(agg.GroupBy, makePlan2Int64ConstExprWithType(1))
+		}, plan.Node_PROJECT},
+		{"complete key with dynamic literal", func(b *QueryBuilder) {
+			key := makePlan2Int64ConstExprWithType(1)
+			key.GetLit().Src = &plan.Expr{Expr: &plan.Expr_P{P: &plan.ParamRef{Pos: 0}}}
+			agg := b.qry.Nodes[2]
+			agg.GroupBy = append(agg.GroupBy, key)
+		}, plan.Node_AGG},
+		{"complete key with projected cast", func(b *QueryBuilder) {
+			proj, agg := b.qry.Nodes[1], b.qry.Nodes[2]
+			raw := GetColExpr(plan.Type{Id: int32(types.T_varchar)}, 1, 2)
+			cast, err := makePlan2CastExpr(t.Context(), raw, plan.Type{Id: int32(types.T_int64)})
+			require.NoError(t, err)
+			proj.ProjectList = append(proj.ProjectList, cast)
+			agg.GroupBy = append(agg.GroupBy, GetColExpr(cast.Typ, 2, 2))
+		}, plan.Node_AGG},
 		{"missing key column", func(b *QueryBuilder) { b.qry.Nodes[2].GroupBy = b.qry.Nodes[2].GroupBy[:1] }, plan.Node_AGG},
 		{"no primary key", func(b *QueryBuilder) { b.qry.Nodes[0].TableDef.Pkey = nil }, plan.Node_AGG},
 		{"join input", func(b *QueryBuilder) { b.qry.Nodes[0].NodeType = plan.Node_JOIN }, plan.Node_AGG},
@@ -71,6 +102,72 @@ func TestRemoveDistinctOverProjectedPrimaryKey(t *testing.T) {
 			builder.rewriteEffectlessAggToProject(2)
 			require.Equal(t, tc.want, builder.qry.Nodes[2].NodeType)
 		})
+	}
+}
+
+func TestPrimaryKeyGroupingExpressions(t *testing.T) {
+	// LIMIT prevents the scalar consumer from guaranteeing full evaluation.
+	// Only expressions that can be dropped may lose their grouping here.
+	check := func(t *testing.T, source string, keep bool) {
+		t.Helper()
+		q, err := runOneStmt(NewMockOptimizer(true), t,
+			"select count(*) from (select distinct n_nationkey, "+source+" limit 1) d")
+		require.NoError(t, err)
+		for _, n := range q.GetQuery().Nodes {
+			if n.NodeType == plan.Node_AGG && len(n.GroupBy) != 0 {
+				require.True(t, keep, source)
+				return
+			}
+		}
+		require.False(t, keep, source)
+	}
+	for _, tc := range []struct {
+		expr      string
+		keepGroup bool
+	}{
+		{"rand()", false},
+		{"now()", false},
+		{"n_comment is null", false},
+		{"cast(n_regionkey as signed)", false},
+		{"(n_regionkey + 1) in (1,2,3)", false},
+		{"abs(n_regionkey) + 1", false},
+		{"(n_regionkey + 9223372036854775807) - 9223372036854775807", true},
+		{"abs(n_regionkey) + 9223372036854775807", true},
+		{"n_regionkey * 2", false},
+		{"coalesce(n_regionkey, 0) + 1", false},
+		{"n_regionkey > 7", false},
+		{"n_regionkey in (1,2,3)", false},
+		{"case when n_regionkey is null then 0 else n_regionkey + 1 end", false},
+		{"abs(n_regionkey) is null", false},
+		{"abs(cast(n_regionkey as signed) - 9223372036854775807)", true},
+		{"cast(n_comment as signed) is null", true},
+		{"cast(n_regionkey as signed) + 9223372036854775807", true},
+		{"n_regionkey * 9223372036854775807", true},
+		{"nextval('s') is null", true},
+	} {
+		t.Run(tc.expr, func(t *testing.T) {
+			for _, source := range []string{
+				tc.expr + " as x from nation",
+				tc.expr + " as x from (select n_nationkey,n_comment,n_regionkey from nation) a",
+				"v is null as x from (select n_nationkey, " + tc.expr + " as v from nation) a",
+			} {
+				check(t, source, tc.keepGroup)
+			}
+		})
+	}
+
+	// Both consumers need the projected range, not just its BIGINT type.
+	for _, tc := range []struct {
+		input string
+		keep  bool
+	}{
+		{"n_regionkey + 1", false},
+		{"cast(n_regionkey as signed)", false},
+		{"cast(n_comment as signed)", true},
+		{"n_regionkey + 9223372036854775807", true},
+		{"cast(nextval('s') as signed)", true},
+	} {
+		check(t, "x+1, abs(x) from (select n_nationkey, "+tc.input+" as x from nation) a", tc.keep)
 	}
 }
 
