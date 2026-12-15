@@ -2194,3 +2194,38 @@ func TestBuildShowWhereSelectSkipsGeneratedCatalogAuthorization(t *testing.T) {
 	require.NotNil(t, p)
 	require.Equal(t, []string{"tpch.root_v"}, authorized)
 }
+
+func TestGeneratedShowSelectHelpersEdges(t *testing.T) {
+	inner := &tree.Select{}
+	require.Nil(t, withGeneratedShowSelect(nil, inner))
+	require.False(t, isGeneratedShowSelect(nil, inner))
+	require.False(t, isGeneratedShowSelect(t.Context(), nil))
+
+	ctx := withGeneratedShowSelect(t.Context(), inner)
+	require.True(t, isGeneratedShowSelect(ctx, inner))
+	require.False(t, isGeneratedShowSelect(ctx, &tree.Select{}))
+
+	require.Nil(t, withSkipViewRootAuthorization(nil, true))
+	require.False(t, skipViewRootAuthorization(nil))
+	require.True(t, skipViewRootAuthorization(withSkipViewRootAuthorization(t.Context(), true)))
+	require.False(t, skipViewRootAuthorization(withSkipViewRootAuthorization(t.Context(), false)))
+
+	require.Nil(t, generatedShowBaseSelect(nil))
+	require.Nil(t, generatedShowBaseSelect(&tree.Select{Select: &tree.SelectClause{}}))
+	require.Nil(t, generatedShowBaseSelect(&tree.Select{Select: &tree.SelectClause{
+		From: &tree.From{Tables: tree.TableExprs{&tree.JoinTableExpr{Right: &tree.TableName{}}}},
+	}}))
+	require.Nil(t, generatedShowBaseSelect(&tree.Select{Select: &tree.SelectClause{
+		From: &tree.From{Tables: tree.TableExprs{&tree.TableName{}}},
+	}}))
+	require.Same(t, inner, generatedShowBaseSelect(&tree.Select{Select: &tree.SelectClause{
+		From: &tree.From{Tables: tree.TableExprs{
+			&tree.JoinTableExpr{Left: &tree.AliasedTableExpr{Expr: &tree.ParenTableExpr{Expr: &tree.ParenSelect{Select: inner}}}},
+		}},
+	}}))
+	require.Same(t, inner, generatedShowBaseSelect(&tree.Select{Select: &tree.SelectClause{
+		From: &tree.From{Tables: tree.TableExprs{
+			&tree.AliasedTableExpr{Expr: &tree.ParenTableExpr{Expr: inner}},
+		}},
+	}}))
+}

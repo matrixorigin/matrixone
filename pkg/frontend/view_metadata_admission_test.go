@@ -1347,3 +1347,144 @@ func TestAdmitQuerySurfacePreservesTableAndViewGrants(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, ViewAdmissionAdmitted, out)
 }
+
+func TestIsCatalogViewRelationAndAdmitQuerySurfaceEdges(t *testing.T) {
+	ses, _, cleanup := setupViewModeEpochSession(t, 12)
+	defer cleanup()
+	ses.SetTenantInfo(&TenantInfo{
+		Tenant:        "t1",
+		TenantID:      12,
+		User:          "u1",
+		UserID:        7,
+		DefaultRole:   "reader",
+		DefaultRoleID: 9,
+	})
+
+	// Admin and information_schema short-circuit.
+	out, err := admitQuerySurface(t.Context(), ses, "information_schema", "tables", nil)
+	require.NoError(t, err)
+	require.Equal(t, ViewAdmissionAdmitted, out)
+
+	ses.SetTenantInfo(&TenantInfo{Tenant: "t1", TenantID: 12, DefaultRole: accountAdminRoleName, DefaultRoleID: accountAdminRoleID})
+	out, err = admitQuerySurface(t.Context(), ses, "app", "v", nil)
+	require.NoError(t, err)
+	require.Equal(t, ViewAdmissionAdmitted, out)
+	ses.SetTenantInfo(&TenantInfo{Tenant: "t1", TenantID: 12, User: "u1", UserID: 7, DefaultRole: "reader", DefaultRoleID: 9})
+
+	// Cancelled context on isCatalogViewRelation.
+	cancelCtx, cancel := context.WithCancel(t.Context())
+	cancel()
+	isView, err := isCatalogViewRelation(cancelCtx, ses, "app", "v", nil)
+	require.ErrorIs(t, err, context.Canceled)
+	require.False(t, isView)
+
+	// Nil/uninitialized txn returns false, nil.
+	isView, err = isCatalogViewRelation(t.Context(), ses, "app", "v", nil)
+	require.NoError(t, err)
+	require.False(t, isView)
+
+	ses.GetTxnHandler().txnOp = &stubTxnOperator{ws: &stubTableCreationWorkspace{}}
+	var dbErr, pubDBErr, relErr error
+	var isSub bool
+	var relType string
+	stubEng := &stubSubscriptionEngine{
+		dbFn: func(ctx context.Context, name string, txn client.TxnOperator) (engine.Database, error) {
+			if name == "pub_db" {
+				if pubDBErr != nil {
+					return nil, pubDBErr
+				}
+				return &stubLocalViewDatabase{
+					relFn: func(_ context.Context, tbl string, _ any) (engine.Relation, error) {
+						if relErr != nil {
+							return nil, relErr
+						}
+						return &stubLocalViewRelation{tableID: 201, tableDef: &plan.TableDef{Name: tbl, TableType: relType}}, nil
+					},
+				}, nil
+			}
+			if dbErr != nil {
+				return nil, dbErr
+			}
+			return &stubLocalViewDatabase{
+				isSub: isSub,
+				relFn: func(_ context.Context, tbl string, _ any) (engine.Relation, error) {
+					if relErr != nil {
+						return nil, relErr
+					}
+					return &stubLocalViewRelation{tableID: 101, tableDef: &plan.TableDef{Name: tbl, TableType: relType}}, nil
+				},
+			}, nil
+		},
+	}
+	setPu(ses.GetService(), &config.ParameterUnit{StorageEngine: stubEng})
+
+	// BadDB -> false, nil; unexpected DB error -> propagated.
+	dbErr = moerr.NewBadDB(t.Context(), "app")
+	isView, err = isCatalogViewRelation(t.Context(), ses, "app", "v", nil)
+	require.NoError(t, err)
+	require.False(t, isView)
+
+	dbErr = moerr.NewInternalErrorNoCtx("db rpc err")
+	isView, err = isCatalogViewRelation(t.Context(), ses, "app", "v", nil)
+	require.ErrorContains(t, err, "db rpc err")
+	require.False(t, isView)
+	dbErr = nil
+
+	// Missing relation -> false, nil; unexpected rel error -> propagated.
+	relErr = moerr.NewNoSuchTable(t.Context(), "app", "v")
+	isView, err = isCatalogViewRelation(t.Context(), ses, "app", "v", nil)
+	require.NoError(t, err)
+	require.False(t, isView)
+
+	relErr = moerr.NewInternalErrorNoCtx("rel rpc err")
+	isView, err = isCatalogViewRelation(t.Context(), ses, "app", "v", nil)
+	require.ErrorContains(t, err, "rel rpc err")
+	require.False(t, isView)
+	relErr = nil
+
+	// Local view vs ordinary table with snapshot.
+	relType = "v"
+	isView, err = isCatalogViewRelation(t.Context(), ses, "app", "v", &plan.Snapshot{TS: &timestamp.Timestamp{PhysicalTime: 50}})
+	require.NoError(t, err)
+	require.True(t, isView)
+
+	relType = "r"
+	isView, err = isCatalogViewRelation(t.Context(), ses, "app", "t", nil)
+	require.NoError(t, err)
+	require.False(t, isView)
+
+	// Subscription DB: resolves publisher relation type.
+	isSub = true
+	bh := &backgroundExecTest{}
+	bh.init()
+	wrapper := &viewModeExecWrapper{
+		backgroundExecTest: bh,
+		onQuery: func(sql string) (*MysqlResultSet, error) {
+			if strings.Contains(sql, "FROM mo_catalog.mo_subs") {
+				mrs := &MysqlResultSet{}
+				for _, colName := range []string{"sub_account_id", "sub_name", "sub_time", "update_time", "pub_account_id", "pub_account_name", "pub_name", "pub_database", "pub_tables", "pub_comment", "status"} {
+					col := &MysqlColumn{}
+					col.SetName(colName)
+					mrs.AddColumn(col)
+				}
+				mrs.AddRow([]any{int32(12), "sub_db", "2026-01-01", "2026-01-01", int32(23), "pub_acc", "pub1", "pub_db", "*", "", int8(0)})
+				return mrs, nil
+			}
+			return newSingleInt64ResultSet(0, false), nil
+		},
+	}
+	stub := gostub.StubFunc(&NewBackgroundExec, wrapper)
+	defer stub.Reset()
+
+	subCtx := defines.AttachAccount(t.Context(), 12, 7, 9)
+	relType = "v"
+	isView, err = isCatalogViewRelation(subCtx, ses, "sub_db", "v", nil)
+	require.NoError(t, err)
+	require.False(t, isView)
+
+	pubDBErr = moerr.NewBadDB(subCtx, "pub_db")
+	isView, err = isCatalogViewRelation(subCtx, ses, "sub_db", "v", nil)
+	require.NoError(t, err)
+	require.False(t, isView)
+	pubDBErr = nil
+}
