@@ -26,6 +26,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/pubsub"
 	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	pbplan "github.com/matrixorigin/matrixone/pkg/pb/plan"
@@ -1014,6 +1015,10 @@ func doRestorePitr(ctx context.Context, ses *Session, stmt *tree.RestorePitr) (s
 			return stats, err
 		}
 
+		if err = checkAccountPublicationRestoreGeneration(ctx, bh, fromAccount, accountName, uint32(accountRecord.accountId), ts); err != nil {
+			return stats, err
+		}
+
 		restoreOtherAccount := func() (rtnErr error) {
 			var (
 				toAccountId uint32
@@ -1122,6 +1127,14 @@ func doRestorePitr(ctx context.Context, ses *Session, stmt *tree.RestorePitr) (s
 		}
 	}
 
+	var accountPubs []*pubsub.PubInfo
+	if restoreLevel == tree.RESTORELEVELACCOUNT {
+		accountPubs, err = prepareAccountPublicationRestore(ctx, bh, tenantInfo.TenantID, tenantInfo.TenantID, ts)
+		if err != nil {
+			return stats, err
+		}
+	}
+
 	//drop foreign key related tables first
 	if err = deleteCurFkTableInPitrRestore(ctx, ses.GetService(), bh, pitrName, dbName, tblName); err != nil {
 		return
@@ -1192,6 +1205,9 @@ func doRestorePitr(ctx context.Context, ses *Session, stmt *tree.RestorePitr) (s
 	}
 
 	if restoreLevel == tree.RESTORELEVELACCOUNT {
+		if err = replayAccountPublications(ctx, ses.GetService(), bh, accountPubs, ts); err != nil {
+			return stats, err
+		}
 		// Account PITR recreates databases and relations just like snapshot
 		// restore. Run the same catalog-owner phase only after FK tables and
 		// views exist, so every physical or logical source ID has a final target
@@ -1509,8 +1525,8 @@ func restoreToDatabaseOrTableWithPitr(
 		}
 	}
 
-	// restore publication record
-	if !restoreToTbl {
+	// Account PITR replays publications once after all databases and views exist.
+	if !restoreToTbl && ctx.Value(tree.CloneLevelCtxKey{}) != tree.RestoreCloneLevelAccount {
 		getLogger(sid).Info(fmt.Sprintf("[%s] start to create pub: %v", pitrName, dbName))
 		if err = createPubByPitr(ctx, sid, bh, pitrName, dbName, curAccount, ts); err != nil {
 			return
