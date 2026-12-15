@@ -1621,34 +1621,28 @@ func continuousRangeSelectivity(typ types.T, min, max float64, lower, upper rang
 	return math.Min(1-emptyRangeSelectivity, math.Max(emptyRangeSelectivity, clampSelectivity(sel, 0.1)))
 }
 
-// decimalStatsHideSteps reports whether an endpoint of a range on a decimal column is so near
-// the min or max statistic that the decimal the statistic was rounded from can lie on either
-// side of it: the statistic is the float64 of a decimal, and when its rounding error is not
-// below half a step of the range's scale, more than one decimal rounds to it.
+// decimalStatsHideSteps reports whether a bound of a range on a decimal column can fall on
+// either side of the decimal that a min or max statistic was rounded from. The float64 of a
+// decimal does not decrease as the decimal grows, so a bound whose float64 differs from the
+// statistic is on one side of every decimal that rounds to it; a bound whose float64 equals
+// the statistic is undecided unless no other decimal of its scale rounds to that float64.
 func decimalStatsHideSteps(typ types.T, min, max float64, lower, upper rangeEndpoint) bool {
 	// typeswitch:partial decimal256 range literals never reach here: getDecimalLiteralValue rejects them first
 	if typ != types.T_decimal64 && typ != types.T_decimal128 {
 		return false
 	}
-	scale := lower.scale
-	if !lower.set || upper.set && upper.scale > scale {
-		scale = upper.scale
-	}
-	step := math.Pow10(-int(scale))
-	for _, stat := range []float64{min, max} {
-		tol := decimalStatsError(typ, stat, scale)
-		if 2*tol < step {
+	for _, e := range []rangeEndpoint{lower, upper} {
+		if !e.set {
 			continue
 		}
-		for _, e := range []rangeEndpoint{lower, upper} {
-			if !e.set {
+		for _, stat := range []float64{min, max} {
+			if !decimalFloatMonotone(e) {
+				if math.Abs(e.val-stat) <= 4*statsULP(stat) {
+					return true
+				}
 				continue
 			}
-			litErr := 0.0
-			if !e.exact(typ) {
-				litErr = decimalStatsError(typ, e.val, scale)
-			}
-			if math.Abs(e.val-stat) <= tol+litErr {
+			if e.val == stat && !decimalOnlyValueAt(e) {
 				return true
 			}
 		}
@@ -1656,35 +1650,51 @@ func decimalStatsHideSteps(typ types.T, min, max float64, lower, upper rangeEndp
 	return false
 }
 
-// decimalStatsError bounds how far stat, a decimal at scale converted to float64 the way
-// Decimal64ToFloat64 and Decimal128ToFloat64 do, can be from that decimal.
-func decimalStatsError(typ types.T, stat float64, scale int32) float64 {
-	a := math.Abs(stat)
-	pow := math.Pow10(int(scale))
-	coeff := a * pow
-	err := 0.0
-	if coeff >= 1<<53 {
-		// the coefficient's float64
-		err = statsULP(coeff) / 2
-		if typ == types.T_decimal128 && coeff >= 0x1p64 {
-			// the float64s of its high and low words and their sum
-			err = 2 * statsULP(coeff)
-		}
+// decimalFloatMonotone reports whether the float64 conversion is non-decreasing around the
+// endpoint's literal: always for decimal64; for decimal128 while the high word of the
+// coefficient's magnitude is below 2^53, so that it converts exactly.
+func decimalFloatMonotone(e rangeEndpoint) bool {
+	v, ok := e.lit.GetValue().(*plan.Literal_Decimal128Val)
+	if !ok {
+		return true
 	}
-	err /= pow
-	// the divisions by powers of ten
-	if scale > 0 {
-		err += statsULP(a) / 2
+	x := types.Decimal128{B0_63: uint64(v.Decimal128Val.A), B64_127: uint64(v.Decimal128Val.B)}
+	if x.Sign() {
+		x = x.Minus()
 	}
-	if scale > 19 {
-		err += statsULP(a) / 2
-	}
-	return err
+	return x.B64_127 < 1<<53
 }
 
-// statsULP is the spacing of float64s at x, or of the next binade when x is near its top.
+// decimalOnlyValueAt reports whether the endpoint's literal is the only decimal of its scale
+// whose float64 is the endpoint's value: neither neighbour one step away converts to it.
+func decimalOnlyValueAt(e rangeEndpoint) bool {
+	switch v := e.lit.GetValue().(type) {
+	case *plan.Literal_Decimal64Val:
+		c := v.Decimal64Val.A
+		if c > math.MinInt64 && types.Decimal64ToFloat64(types.Decimal64(c-1), e.scale) == e.val {
+			return false
+		}
+		if c < math.MaxInt64 && types.Decimal64ToFloat64(types.Decimal64(c+1), e.scale) == e.val {
+			return false
+		}
+		return true
+	case *plan.Literal_Decimal128Val:
+		c := types.Decimal128{B0_63: uint64(v.Decimal128Val.A), B64_127: uint64(v.Decimal128Val.B)}
+		one := types.Decimal128{B0_63: 1}
+		if n, err := c.Sub128(one); err == nil && types.Decimal128ToFloat64(n, e.scale) == e.val {
+			return false
+		}
+		if n, err := c.Add128(one); err == nil && types.Decimal128ToFloat64(n, e.scale) == e.val {
+			return false
+		}
+		return true
+	}
+	return false
+}
+
+// statsULP is the spacing of float64s at x.
 func statsULP(x float64) float64 {
-	x += x * 0x1p-50
+	x = math.Abs(x)
 	return math.Nextafter(x, math.Inf(1)) - x
 }
 

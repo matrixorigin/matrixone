@@ -4784,6 +4784,11 @@ func TestEstimateRangeSelectivityRoundedDecimalStats(t *testing.T) {
 	// Statistics of small decimals are exact enough to decide.
 	require.Equal(t, 0.00000001, estimateRangeSelectivity(types.T_decimal64, 1.5, 9, bound(false, 900), rangeEndpoint{}))
 	require.Equal(t, 1.0, estimateRangeSelectivity(types.T_decimal64, 1.5, 9, bound(true, 150), rangeEndpoint{}))
+	// rows .00 up to 1000000000000000.00: the float64 of d < 1000000000000000.10 is the next
+	// float64 above the maximum, so every decimal recorded as that maximum is below it.
+	require.Equal(t, 1.0, estimateRangeSelectivity(types.T_decimal64, 0, stat(base), rangeEndpoint{}, bound(false, base+10)))
+	// ... while .08 still shares the maximum's float64.
+	require.Equal(t, 0.1, estimateRangeSelectivity(types.T_decimal64, 0, stat(base), rangeEndpoint{}, bound(false, base+8)))
 	// A bound far from the rounded statistics still decides.
 	require.Equal(t, 0.00000001, estimateRangeSelectivity(types.T_decimal64, stat(base+1), stat(base+2), bound(false, 2*base), rangeEndpoint{}))
 }
