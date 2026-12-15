@@ -93,6 +93,7 @@ func (lp *localLockTableProxy) lock(
 	lp.mu.Lock()
 	if err := ctx.Err(); err != nil {
 		lp.mu.Unlock()
+		txn.dropUnusedProxyIntent(lp, false)
 		cb(pb.Result{}, err)
 		return
 	}
@@ -152,7 +153,16 @@ func (lp *localLockTableProxy) lock(
 		txn.proxyWaits = append(txn.proxyWaits, v)
 		txn.remoteInFlight++
 		txn.Unlock()
-		value := w.wait(ctx, lp.logger)
+		// The RPC uses the leader's budget. Only a blocked follower needs
+		// its own deadline. A notification that won the race still owns the result.
+		waitCtx, cancel := newLockWaitContext(ctx, options.LockOptions)
+		value := w.wait(waitCtx, lp.logger)
+		if value.err == context.DeadlineExceeded {
+			value.err = lockWaitContextError(waitCtx, value.err)
+		}
+		if cancel != nil {
+			cancel()
+		}
 		txn.Lock()
 		txn.finishRemoteLock()
 		idx := slices.Index(txn.proxyWaits, v)

@@ -18,11 +18,11 @@ import (
 	"context"
 	"errors"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/reuse"
 	pb "github.com/matrixorigin/matrixone/pkg/pb/lock"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/stretchr/testify/require"
@@ -120,136 +120,103 @@ func (t *unlockBeforeApplyErrorTable) unlockWithContext(
 	return t.err
 }
 
-func TestProxySharedLockCancellationWhileFirstRemoteLockInFlight(t *testing.T) {
-	for _, remoteErr := range []error{nil, errors.New("remote lock failed")} {
-		name := "remote-success"
-		if remoteErr != nil {
-			name = "remote-failure"
-		}
-		t.Run(name, func(t *testing.T) {
-			bind := pb.LockTable{
-				Group:     0,
-				Table:     1,
-				ServiceID: "remote",
-				Valid:     true,
-			}
-			remote := &blockingProxyLockTable{
-				bind:    bind,
-				started: make(chan struct{}, 1),
-				release: make(chan struct{}),
-				err:     remoteErr,
-			}
-			proxy := newLockTableProxy("local", remote, getLogger("")).(*localLockTableProxy)
-			rows := [][]byte{[]byte("row")}
-			options := LockOptions{LockOptions: newTestRowSharedOptions()}
-			firstTxn := newActiveTxn([]byte("first"), "first", newFixedSlicePool(4), "")
-			secondTxn := newActiveTxn([]byte("second"), "second", newFixedSlicePool(4), "")
-
-			firstDone := make(chan error, 1)
-			go func() {
-				firstTxn.Lock()
-				defer firstTxn.Unlock()
-				proxy.lock(context.Background(), firstTxn, rows, options, func(_ pb.Result, err error) {
-					firstDone <- err
-				})
-			}()
-			select {
-			case <-remote.started:
-			case <-time.After(time.Second):
-				t.Fatal("first remote lock did not start")
-			}
-
-			ctx, cancel := context.WithCancel(context.Background())
-			defer cancel()
-			var secondCallbacks atomic.Int32
-			var secondLockAdded atomic.Int32
-			secondTxn.beforeLockAdded = func([]byte, [][]byte) error {
-				secondLockAdded.Add(1)
-				return nil
-			}
-			secondDone := make(chan error, 2)
-			go func() {
-				secondTxn.Lock()
-				defer secondTxn.Unlock()
-				proxy.lock(ctx, secondTxn, rows, options, func(_ pb.Result, err error) {
-					secondCallbacks.Add(1)
-					secondDone <- err
-				})
-			}()
-
-			require.Eventually(t, func() bool {
-				proxy.mu.Lock()
-				defer proxy.mu.Unlock()
-				ops := proxy.mu.holders[string(rows[0])]
-				return ops != nil && len(ops.txns) == 2 && ops.waiters[1] != nil
-			}, time.Second, time.Millisecond, "second shared lock was not admitted")
-
-			cancel()
-			select {
-			case err := <-secondDone:
-				require.ErrorIs(t, err, context.Canceled)
-			case <-time.After(time.Second):
-				t.Fatal("second shared lock ignored cancellation")
-			}
-			require.Equal(t, int32(1), secondCallbacks.Load())
-			require.Zero(t, secondLockAdded.Load())
-			proxy.mu.Lock()
-			ops := proxy.mu.holders[string(rows[0])]
-			require.Len(t, ops.txns, 1)
-			require.Same(t, firstTxn, ops.txns[0])
-			proxy.mu.Unlock()
-
-			close(remote.release)
-			select {
-			case err := <-firstDone:
-				if remoteErr == nil {
-					require.NoError(t, err)
-				} else {
-					require.ErrorIs(t, err, remoteErr)
+func TestProxySharedLockFollowers(t *testing.T) {
+	remoteErr := errors.New("remote lock failed")
+	fence := moerr.NewLockTableBindChangedForFencedTxnNoCtx()
+	reuse.RunReuseTests(func() {
+		for _, tc := range []struct {
+			name                   string
+			leaderErr, followerErr error
+		}{
+			{"grant", nil, nil},
+			{"remote error", remoteErr, remoteErr},
+			{"leader fenced", fence, ErrLockTableBindChanged},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				bind := pb.LockTable{Table: 1, ServiceID: "remote", Valid: true, Version: 1}
+				remote := &blockingProxyLockTable{
+					bind: bind, started: make(chan struct{}, 1), release: make(chan struct{}), err: tc.leaderErr,
 				}
-			case <-time.After(time.Second):
-				t.Fatal("first remote lock did not finish")
-			}
-			require.Equal(t, int32(1), secondCallbacks.Load())
-			require.Zero(t, secondLockAdded.Load())
-			select {
-			case err := <-secondDone:
-				t.Fatalf("second callback ran more than once: %v", err)
-			default:
-			}
-		})
-	}
-}
+				proxy := newLockTableProxy("local", remote, getLogger("")).(*localLockTableProxy)
+				rows := [][]byte{[]byte("row")}
+				ctx, stop := context.WithTimeout(t.Context(), 5*time.Second)
+				var wg sync.WaitGroup
+				start := func(ctx context.Context, id string, budget time.Duration) (*activeTxn, <-chan error) {
+					txn := newActiveTxn([]byte(id), id, newFixedSlicePool(4), "")
+					t.Cleanup(func() { reuse.Free(txn, nil) })
+					done := make(chan error, 1)
+					wg.Go(func() {
+						opts := LockOptions{LockOptions: newTestRowSharedOptions()}
+						if budget > 0 {
+							opts.LockWaitDeadline = time.Now().Add(budget).UnixNano()
+						}
+						txn.Lock()
+						txn.lockTableBindTouched(bind, proxy)
+						var result error
+						calls := 0
+						proxy.lock(ctx, txn, rows, opts, func(_ pb.Result, err error) {
+							calls++
+							result = err
+						})
+						txn.Unlock()
+						if calls != 1 {
+							t.Errorf("%s received %d callbacks", id, calls)
+						}
+						done <- result
+					})
+					return txn, done
+				}
+				defer wg.Wait()
+				defer stop()
+				first, leader := start(ctx, "leader", 0)
+				select {
+				case <-remote.started:
+				case <-ctx.Done():
+					t.Fatal(ctx.Err())
+				}
+				live, survivor := start(ctx, "survivor", 0)
+				cancelCtx, cancel := context.WithCancel(ctx)
+				defer cancel()
+				canceled, done := start(cancelCtx, "canceled", 0)
+				require.Eventually(t, func() bool {
+					proxy.mu.Lock()
+					defer proxy.mu.Unlock()
+					ops := proxy.mu.holders["row"]
+					return ops != nil && len(ops.txns) == 3
+				}, time.Second, time.Millisecond)
 
-func TestProxySharedLockFenceAppliesOnlyToLeader(t *testing.T) {
-	bind := pb.LockTable{ServiceID: "remote", Table: 1, Valid: true, Version: 1}
-	remote := &blockingProxyLockTable{bind: bind, started: make(chan struct{}, 1), release: make(chan struct{}), err: moerr.NewLockTableBindChangedForFencedTxnNoCtx()}
-	proxy := newLockTableProxy("local", remote, getLogger("")).(*localLockTableProxy)
-	rows := [][]byte{[]byte("row")}
-	options := LockOptions{LockOptions: newTestRowSharedOptions()}
-	first := newActiveTxn([]byte("first"), "first", newFixedSlicePool(4), "")
-	second := newActiveTxn([]byte("second"), "second", newFixedSlicePool(4), "")
-	firstDone := make(chan error, 1)
-	secondDone := make(chan error, 1)
-	lock := func(txn *activeTxn, done chan<- error) {
-		txn.Lock()
-		defer txn.Unlock()
-		proxy.lock(context.Background(), txn, rows, options, func(_ pb.Result, err error) { done <- err })
-	}
-	go lock(first, firstDone)
-	<-remote.started
-	go lock(second, secondDone)
-	require.Eventually(t, func() bool {
-		proxy.mu.Lock()
-		defer proxy.mu.Unlock()
-		ops := proxy.mu.holders[string(rows[0])]
-		return ops != nil && len(ops.txns) == 2 && ops.waiters[1] != nil
-	}, time.Second, time.Millisecond)
-	close(remote.release)
-	require.True(t, moerr.IsLockTableBindChangedForFencedTxn(<-firstDone))
-	err := <-secondDone
-	require.True(t, moerr.IsMoErrCode(err, moerr.ErrLockTableBindChanged))
-	require.False(t, moerr.IsLockTableBindChangedForFencedTxn(err))
+				// Both timeouts and explicit cancellation must leave the same
+				// shared RPC available to the surviving follower.
+				short, expired := start(ctx, "short", 20*time.Millisecond)
+				require.ErrorIs(t, <-expired, ErrLockTimeout)
+				callerCtx, end := context.WithTimeout(ctx, 20*time.Millisecond)
+				defer end()
+				caller, early := start(callerCtx, "caller", time.Second)
+				require.ErrorIs(t, <-early, context.DeadlineExceeded)
+				cancel()
+				require.ErrorIs(t, <-done, context.Canceled)
+				// Cancellation can also win before the proxy registers a waiter.
+				preCanceled, skipped := start(cancelCtx, "pre-canceled", 0)
+				require.ErrorIs(t, <-skipped, context.Canceled)
+				proxy.mu.Lock()
+				ops := proxy.mu.holders["row"]
+				intact := ops != nil && len(ops.txns) == 2 && ops.txns[0] == first && ops.txns[1] == live
+				proxy.mu.Unlock()
+				require.True(t, intact, "only the leader and surviving follower may receive the grant")
+				close(remote.release)
+				require.ErrorIs(t, <-leader, tc.leaderErr)
+				followerErr := <-survivor
+				require.ErrorIs(t, followerErr, tc.followerErr)
+				require.False(t, moerr.IsLockTableBindChangedForFencedTxn(followerErr))
+				for _, txn := range []*activeTxn{short, caller, canceled, preCanceled} {
+					require.Zero(t, txn.remoteInFlight)
+					require.Empty(t, txn.proxyWaits)
+					require.Empty(t, txn.lockHolders[bind.Group].tableBindIntents)
+					require.Empty(t, txn.lockHolders[bind.Group].tableBinds)
+				}
+			})
+		}
+	})
 }
 
 func TestProxySharedLock(t *testing.T) {
@@ -1179,18 +1146,20 @@ func TestProxyExactRowsUseOwnerThroughUnlock(t *testing.T) {
 }
 
 func TestProxySharedCompletionSkipsCanceledDuplicate(t *testing.T) {
-	logger := getLogger("")
-	txn := &activeTxn{txnID: []byte("same")}
-	ops := &sharedOps{}
-	ops.add("local", txn, nil, false, logger)
-	w := ops.add("local", txn, nil, false, logger)
-	defer w.close("test", logger)
-	ctx, cancel := context.WithCancel(t.Context())
-	cancel()
-	require.ErrorIs(t, w.wait(ctx, logger).err, context.Canceled)
-	ops.done(pb.Result{}, nil, logger)
-	require.Len(t, ops.txns, 1)
-	require.Same(t, txn, ops.txns[0])
-	require.Len(t, ops.waiters, 1)
-	require.Len(t, ops.cbs, 1)
+	reuse.RunReuseTests(func() {
+		logger := getLogger("")
+		txn := &activeTxn{txnID: []byte("same")}
+		ops := &sharedOps{}
+		ops.add("local", txn, nil, false, logger)
+		w := ops.add("local", txn, nil, false, logger)
+		defer w.close("test", logger)
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		require.ErrorIs(t, w.wait(ctx, logger).err, context.Canceled)
+		ops.done(pb.Result{}, nil, logger)
+		require.Len(t, ops.txns, 1)
+		require.Same(t, txn, ops.txns[0])
+		require.Len(t, ops.waiters, 1)
+		require.Len(t, ops.cbs, 1)
+	})
 }
