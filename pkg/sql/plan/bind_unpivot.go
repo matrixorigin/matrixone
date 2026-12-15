@@ -27,11 +27,13 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 )
 
-func (builder *QueryBuilder) buildUnpivot(tbl *tree.UnpivotTableExpr, outer *BindContext, input *tableFunctionInput) (int32, error) {
+func (builder *QueryBuilder) buildUnpivot(tbl *tree.UnpivotTableExpr, outer *BindContext) (int32, error) {
 	source := NewBindContext(builder, outer)
 	projection := NewProjectionBinder(builder, source, nil)
 	ctx := projection.GetContext()
-	sourceID, _, err := builder.buildTable(tbl.Source, source, input)
+	// A JOIN inside the source supplies its own table-function input. The
+	// enclosing JOIN sees the UNPIVOT projection and cannot supply that input.
+	sourceID, _, err := builder.buildTable(tbl.Source, source, nil)
 	if err != nil {
 		return 0, err
 	}

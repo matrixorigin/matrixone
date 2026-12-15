@@ -18391,7 +18391,7 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 		return builder.buildTable(tbl.Expr, ctx, tableInput)
 
 	case *tree.UnpivotTableExpr:
-		nodeID, err = builder.buildUnpivot(tbl, ctx, tableInput)
+		nodeID, err = builder.buildUnpivot(tbl, ctx)
 		return
 
 	case *tree.AliasedTableExpr: //allways AliasedTableExpr first

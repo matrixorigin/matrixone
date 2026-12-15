@@ -178,6 +178,20 @@ func TestUnpivotBindingErrors(t *testing.T) {
 	}
 }
 
+func TestUnpivotTableFunctionSourceScope(t *testing.T) {
+	ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+	_, err := buildOneQuery(t, ctx, `select s.n,u.v from
+		(select 1 as n union all select 2) s, generate_series(1,s.n) g
+		unpivot (v for k in (result)) u`, false)
+	require.ErrorContains(t, err, "missing FROM-clause entry for table 's'")
+
+	bound, err := buildOneQuery(t, ctx, `select u.n,u.v from
+		((select 1 as n union all select 2) s, generate_series(1,s.n) g)
+		unpivot (v for k in (result)) u`, false)
+	require.NoError(t, err)
+	require.Equal(t, []string{"n", "v"}, bound.GetQuery().GetHeadings())
+}
+
 func TestUnpivotRecursiveSourceScope(t *testing.T) {
 	const query = `with recursive t(n) as (
 		select 1 union all
