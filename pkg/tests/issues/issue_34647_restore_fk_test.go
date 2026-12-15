@@ -49,6 +49,7 @@ func TestIssue34647RestoreForeignKeyBoundaries(t *testing.T) {
 		}{
 			{name: "snapshot/no_fk"},
 			{name: "snapshot/same_db", childDB: "restore_fk_parent"},
+			{name: "snapshot/table_control", childDB: "restore_fk_parent", table: true},
 			{name: "snapshot/cross_db", childDB: "restore_fk_child"},
 			{name: "snapshot/cross_db_new_parent_key", childDB: "restore_fk_child", newRows: true},
 			{name: "pitr/no_fk", pitr: true},
@@ -135,15 +136,22 @@ func TestIssue34647RestoreForeignKeyBoundaries(t *testing.T) {
 					definitions[tc.childDB+".c"] = tableDefinition(tc.childDB + ".c")
 				}
 				if tc.table {
-					restore = "restore database restore_fk_parent table p" + pitrSuffix
+					if tc.pitr {
+						restore = "restore database restore_fk_parent table p" + pitrSuffix
+					} else {
+						restore = "restore table restore_fk_parent.audit_w {snapshot='restore_fk_point'}"
+					}
 				}
 				_, err := restorer.ExecContext(ctx, restore)
 
 				parentRows, auditValue, childRows := "1:before", "before", "1:1"
 				switch {
-				case tc.table:
+				case tc.table && tc.pitr:
 					assert.ErrorContains(t, err, "can not restore table 'restore_fk_parent.p' referenced by some foreign key constraint")
 					parentRows, auditValue = "1:changed", "changed"
+				case tc.table:
+					require.NoError(t, err)
+					parentRows = "1:changed"
 				case tc.childDB == "restore_fk_child":
 					assert.ErrorContains(t, err, "can not restore database 'restore_fk_parent' referenced by a foreign key constraint from another database")
 					parentRows, auditValue = "1:changed", "changed"
@@ -161,20 +169,30 @@ func TestIssue34647RestoreForeignKeyBoundaries(t *testing.T) {
 				if tc.childDB != "" {
 					require.Equal(t, childRows, value("select group_concat(concat(cid, ':', pid) order by cid) from "+tc.childDB+".c"))
 					require.Equal(t, "0", value("select count(*) from "+tc.childDB+".c c left join restore_fk_parent.p p on c.pid = p.id where p.id is null"))
+					const parentError = "Cannot delete or update a parent row: a foreign key constraint fails"
+					const childError = "Cannot add or update a child row: a foreign key constraint fails"
+					// The release branches preserve the generic DELETE and INSERT
+					// errors alongside the typed UPDATE errors.
 					for _, check := range []struct {
-						sql  string
-						code uint16
+						sql     string
+						code    uint16
+						state   string
+						message string
 					}{
-						{"delete from restore_fk_parent.p where id = 1", 1451},
-						{"insert into " + tc.childDB + ".c values (99, 99)", 1452},
+						{"delete from restore_fk_parent.p where id = 1", 20101, "HY000", "internal error: " + parentError},
+						{"insert into " + tc.childDB + ".c values (99, 99)", 20101, "HY000", "internal error: " + childError},
+						{"update restore_fk_parent.p set id = 99 where id = 1", 1217, "23000", parentError},
+						{"update " + tc.childDB + ".c set pid = 99 where cid = 1", 1452, "23000", childError},
 					} {
 						_, err := reader.ExecContext(ctx, check.sql)
 						var mysqlErr *mysql.MySQLError
 						require.ErrorAs(t, err, &mysqlErr, check.sql)
-						require.Equal(t, check.code, mysqlErr.Number, check.sql)
+						assert.Equal(t, check.code, mysqlErr.Number, check.sql)
+						assert.Equal(t, check.state, string(mysqlErr.SQLState[:]), check.sql)
+						assert.Equal(t, check.message, mysqlErr.Message, check.sql)
 					}
 				}
-				if tc.table {
+				if tc.table && tc.pitr {
 					_, err := restorer.ExecContext(ctx, "restore database restore_fk_parent table audit_w"+pitrSuffix)
 					require.NoError(t, err)
 					require.Equal(t, "before", value("select v from restore_fk_parent.audit_w"))
