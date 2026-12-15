@@ -1062,6 +1062,11 @@ func (v *legacyCollationVisitor) walkFunction(p *Function) error {
 	if err := v.walkRoutineCall(p.RoutineCall); err != nil {
 		return err
 	}
+	for _, item0 := range p.ReturnTypes {
+		if err := v.walkType(item0); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 func (v *legacyCollationVisitor) walkGeneratedCol(p *GeneratedCol) error {

@@ -59,6 +59,21 @@ func (bat *ReplayBatch) DataColumn(seq uint16, spec *objectio.ColumnReadSpec) (*
 	return bat.Vecs[pos], nil
 }
 
+// Int32Column returns only a complete, flat physical INT32 column. Never
+// flatten a dictionary in place on a batch shared by published snapshots.
+func (bat *ReplayBatch) Int32Column(seq uint16, name string) *vector.Vector {
+	pos := 2 + int(seq)
+	if bat == nil || bat.Batch == nil || pos >= len(bat.Attrs) || name == "" || bat.Attrs[pos] != name || pos >= len(bat.Vecs) {
+		return nil
+	}
+	v := bat.Vecs[pos]
+	if v == nil || v.IsConst() || v.IsDict() || v.GetType().Oid != types.T_int32 || v.GetType().Size != 4 ||
+		v.Length() != bat.RowCount() || len(v.GetData())/4 < v.Length() {
+		return nil
+	}
+	return v
+}
+
 type RowEntry struct {
 	BlockID objectio.Blockid // we need to iter by block id, so put it first to allow faster iteration
 	RowID   objectio.Rowid

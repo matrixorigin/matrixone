@@ -15255,7 +15255,8 @@ func (builder *QueryBuilder) bindValues(
 
 	ctx.hasSingleRow = rowCount == 1
 	rowSetData := &plan.RowsetData{
-		Cols: make([]*plan.ColData, colCnt),
+		Cols:     make([]*plan.ColData, colCnt),
+		RowCount: int32(rowCount),
 	}
 	tableDef := &plan.TableDef{
 		TblId: 0,

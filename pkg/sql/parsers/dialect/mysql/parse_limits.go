@@ -17,6 +17,8 @@ package mysql
 import (
 	"context"
 	"math"
+	"strconv"
+	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/util"
@@ -89,4 +91,20 @@ func typeLengthIntegral(lexer yyLexer, value any) (int32, bool) {
 		return 0, false
 	}
 	return int32(result), true
+}
+
+// valueIndexFromFloatToken reads k from f(x).k, which the scanner hands over
+// as the FLOAT token ".k". Only a dot followed by digits is a value index.
+func valueIndexFromFloatToken(lexer yyLexer, text string) (int64, bool) {
+	digits, ok := strings.CutPrefix(text, ".")
+	if !ok || digits == "" || strings.Trim(digits, "0123456789") != "" {
+		lexer.Error("syntax error: a value index is a dot followed by digits")
+		return 0, false
+	}
+	index, err := strconv.ParseInt(digits, 10, 64)
+	if err != nil {
+		lexer.Error("value index is out of range")
+		return 0, false
+	}
+	return index, true
 }

@@ -357,6 +357,12 @@ message Function {
   reserved 7;
   // Typed routine metadata. Ordinary builtin Function values leave this nil.
   RoutineCall routine_call = 6;
+  // The N result types of a function declared RETURNS (t1, ..., tN). Empty
+  // for an ordinary function.
+  repeated Type return_types = 9;
+  // f(x).k: the expression is value k (1-based) of the N values. 0 when the
+  // whole call is the expression.
+  int32 value_index = 10;
 }
 
 // PreparedNumericMetadata is sparse planner provenance for a numeric overload
