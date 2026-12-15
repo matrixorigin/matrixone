@@ -1404,6 +1404,17 @@ func TestCompileExternScanParallelReadWrite(t *testing.T) {
 	_, err = testCompile.compileExternScanParallelReadWrite(n, param, []string{filePath}, fileSize, false)
 	require.NoError(t, err)
 
+	// A custom line prefix prevents a safe byte split. Non-strict mode
+	// must schedule the one surviving range even when three were requested.
+	jsonParam := *param
+	jsonParam.Format = tree.JSONLINE
+	jsonParam.Tail = &tree.TailParameter{Lines: &tree.Lines{StartingBy: "record:"}}
+	jsonParam.Parallel = true
+	scopes, err := testCompile.compileExternScanParallelReadWrite(n, &jsonParam, []string{filePath}, fileSize, true)
+	require.NoError(t, err)
+	require.Len(t, scopes, 1)
+	require.Equal(t, 1, scopes[0].NodeInfo.Mcpu)
+
 	// Compressed files should not be split for parallel read.
 	gzPath := fmt.Sprintf("%s/../../../test/distributed/resources/load_data/parallel_1.txt.gz", GetFilePath())
 	gzPath = path.Clean("/" + gzPath)

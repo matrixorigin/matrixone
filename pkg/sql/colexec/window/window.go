@@ -385,7 +385,7 @@ func (ctr *container) processFunc(idx int, ap *Window, proc *process.Process, an
 	frame := ctr.frameAt(idx, w.Frame)
 	// In 4.2, Partition delivers one complete partition per input batch.
 	// Keep the generic path for callers supplying internal partition bounds.
-	fullPartition := !isWinOrder && ctr.ps == nil && fullPartitionFrame(frame, len(w.OrderBy))
+	fullPartition := !isWinOrder && ctr.ps == nil && fullPartitionFrame(frame, len(ctr.os))
 	groups := n
 	if fullPartition {
 		groups = 1
@@ -536,13 +536,15 @@ func (ctr *container) processFunc(idx int, ap *Window, proc *process.Process, an
 	return nil
 }
 
-func fullPartitionFrame(frame *plan.FrameClause, orderKeys int) bool {
+// RANGE CURRENT ROW ends at the last peer. With at most one peer group
+// the frame covers the whole partition, regardless of the ORDER BY expressions.
+func fullPartitionFrame(frame *plan.FrameClause, peerGroups int) bool {
 	if frame == nil || frame.Start == nil || frame.End == nil ||
 		frame.Start.Type != plan.FrameBound_PRECEDING || !frame.Start.UnBounded {
 		return false
 	}
 	return frame.End.Type == plan.FrameBound_FOLLOWING && frame.End.UnBounded ||
-		frame.Type == plan.FrameClause_RANGE && frame.End.Type == plan.FrameBound_CURRENT_ROW && orderKeys == 0
+		frame.Type == plan.FrameClause_RANGE && frame.End.Type == plan.FrameBound_CURRENT_ROW && peerGroups <= 1
 }
 
 func cumulativeFrame(frame *plan.FrameClause) bool {
@@ -561,7 +563,8 @@ func cumulativeAggregate(agg aggexec.AggFuncExec) bool {
 	switch agg.AggID() {
 	case aggexec.AggIdOfCountStar, aggexec.AggIdOfCountColumn, aggexec.AggIdOfSum, aggexec.AggIdOfAvg:
 		return true
-	case aggexec.AggIdOfMin, aggexec.AggIdOfMax:
+	case aggexec.AggIdOfMin, aggexec.AggIdOfMax,
+		aggexec.AggIdOfBitAnd, aggexec.AggIdOfBitOr, aggexec.AggIdOfBitXor:
 		args, _ := agg.TypesInfo()
 		return len(args) == 1 && !args[0].IsVarlen()
 	}

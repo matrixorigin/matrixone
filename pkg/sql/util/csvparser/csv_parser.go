@@ -59,6 +59,7 @@ type CSVConfig struct {
 	LinesStartingBy   string
 	LinesTerminatedBy string
 
+	// Empty disables field splitting, e.g. for JSON lines.
 	FieldsTerminatedBy string
 	FieldsEnclosedBy   string
 	FieldsEscapedBy    string
@@ -199,7 +200,7 @@ func NewCSVParser(
 	shouldParseHeader bool,
 ) (*CSVParser, error) {
 	// see csv.Reader
-	if !validDelim(rune(cfg.FieldsTerminatedBy[0])) {
+	if cfg.FieldsTerminatedBy != "" && !validDelim(rune(cfg.FieldsTerminatedBy[0])) {
 		return nil, moerr.NewInvalidInputNoCtx("invalid field delimiter")
 	}
 	// The comment marker is matched as a raw line prefix (see readRecord), so it
@@ -219,7 +220,10 @@ func NewCSVParser(
 	}
 
 	var quoteStopSet, newLineStopSet []byte
-	unquoteStopSet := []byte{separator[0]}
+	var unquoteStopSet []byte
+	if separator != "" {
+		unquoteStopSet = append(unquoteStopSet, separator[0])
+	}
 	if len(delimiter) > 0 {
 		quoteStopSet = []byte{delimiter[0]}
 		unquoteStopSet = append(unquoteStopSet, delimiter[0])
@@ -519,7 +523,7 @@ func (parser *CSVParser) tryReadCloseDelimiter(b byte) (bool, error) {
 }
 
 func (parser *CSVParser) tryReadComma(b byte) (bool, error) {
-	if parser.comma[0] != b {
+	if len(parser.comma) == 0 || parser.comma[0] != b {
 		return false, nil
 	}
 	return parser.tryReadExact(parser.comma[1:])
