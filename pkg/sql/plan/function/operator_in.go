@@ -275,22 +275,24 @@ func (op *opOperatorStrIn) operatorNotIn(parameters []*vector.Vector, result vec
 	return nil
 }
 
-// A sorted integer list can use a bounded exact bitmap. The embedded operator
-// remains the owner of readiness and fallback map construction.
+// An integer list is a bounded exact bitmap when it is sorted and dense, a
+// short slice compared in turn, or otherwise an integerSet. The embedded
+// operator holds readiness and the list's NULL flag; its map stays unused.
 type opOperatorIntegerIn[T constraints.Integer] struct {
 	opOperatorFixedIn[T]
 	lower uint64
 	bits  *bitmap.Bitmap
 	// linear marks a short list kept in small; a few comparisons per row cost
-	// less than a map lookup. small may be empty (an empty or all-NULL list).
+	// less than a hash lookup. small may be empty (an empty or all-NULL list).
 	linear bool
 	small  []T
+	set    *integerSet[T]
 }
 
 // maxLinearIntegerIn is the longest list probed by comparison. Longer lists
-// use the bitmap when it fits, otherwise the map. On arm64 (Neoverse X925)
-// eight comparisons beat a map lookup clearly; at 16 a probe that misses is
-// already slower than the map.
+// use the bitmap when it fits, otherwise the set. On arm64 (Neoverse X925)
+// eight comparisons beat a Go map lookup clearly; at 16 a probe that misses
+// is already slower than the map.
 const maxLinearIntegerIn = 8
 
 func newOpOperatorIntegerIn[T constraints.Integer]() *opOperatorIntegerIn[T] {
@@ -347,7 +349,7 @@ func (op *opOperatorIntegerIn[T]) initBitmap(tuple *vector.Vector, mp *mpool.MPo
 }
 
 // initLinear keeps a short list's non-NULL values, or reports false to use
-// the map. It copies them: the list vector may be reused after this call.
+// the set. It copies them: the list vector may be reused after this call.
 func (op *opOperatorIntegerIn[T]) initLinear(tuple *vector.Vector) bool {
 	if !tuple.IsConstNull() && !tuple.IsConst() && tuple.Length() > maxLinearIntegerIn {
 		return false
@@ -373,6 +375,22 @@ func (op *opOperatorIntegerIn[T]) initLinear(tuple *vector.Vector) bool {
 	return true
 }
 
+// initSet builds the set from a flat list's non-NULL values; initLinear has
+// taken constant lists. The set owns its copy of the values.
+func (op *opOperatorIntegerIn[T]) initSet(tuple *vector.Vector) {
+	op.ready, op.hasNull = true, false
+	values := vector.MustFixedColWithTypeCheck[T](tuple)
+	nulls := tuple.GetNulls()
+	op.set = newIntegerSet[T](len(values))
+	for i, v := range values {
+		if nulls.Contains(uint64(i)) {
+			op.hasNull = true
+			continue
+		}
+		op.set.add(v)
+	}
+}
+
 func (op *opOperatorIntegerIn[T]) containsLinear(v T) bool {
 	for _, member := range op.small {
 		if member == v {
@@ -390,8 +408,7 @@ func (op *opOperatorIntegerIn[T]) contains(v T) bool {
 	if op.linear {
 		return op.containsLinear(v)
 	}
-	_, found := op.mp[v]
-	return found
+	return op.set.contains(v)
 }
 
 func (op *opOperatorIntegerIn[T]) operatorIn(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
@@ -404,7 +421,7 @@ func (op *opOperatorIntegerIn[T]) operatorNotIn(parameters []*vector.Vector, res
 
 func (op *opOperatorIntegerIn[T]) eval(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, negate bool) error {
 	if !op.ready && !op.initBitmap(parameters[1], proc.Mp()) && !op.initLinear(parameters[1]) {
-		op.init(parameters[1])
+		op.initSet(parameters[1])
 	}
 	probe := parameters[0]
 	rs := result.GetResultVector()
@@ -458,8 +475,9 @@ func (op *opOperatorIntegerIn[T]) eval(parameters []*vector.Vector, result vecto
 			}
 		}
 	} else {
+		set := op.set
 		for i, v := range values[:length] {
-			_, found := op.mp[v]
+			found := set.contains(v)
 			output[i] = found != negate
 			if !found && op.hasNull {
 				resultNulls.Add(uint64(i))

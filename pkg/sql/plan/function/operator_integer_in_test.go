@@ -178,7 +178,7 @@ func TestIntegerMembershipBitmapAdmission(t *testing.T) {
 }
 
 // Each list shape gets exactly one representation: the bitmap where it fits,
-// comparisons for a short list, otherwise the map.
+// comparisons for a short list, otherwise the set.
 func TestIntegerMembershipRepresentation(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
@@ -194,9 +194,9 @@ func TestIntegerMembershipRepresentation(t *testing.T) {
 		{"linear_limit_unsorted", maxLinearIntegerIn, 1, false, false, "linear"},
 		{"linear_limit_sparse", maxLinearIntegerIn, 1 << 20, true, false, "linear"},
 		{"dense_sorted", 16, 1, true, false, "bitmap"},
-		{"over_limit_dense_short", maxLinearIntegerIn + 1, 1, true, false, "map"},
-		{"over_limit_unsorted", maxLinearIntegerIn + 1, 1, false, false, "map"},
-		{"over_limit_sparse", maxLinearIntegerIn + 1, 1 << 20, true, false, "map"},
+		{"over_limit_dense_short", maxLinearIntegerIn + 1, 1, true, false, "set"},
+		{"over_limit_unsorted", maxLinearIntegerIn + 1, 1, false, false, "set"},
+		{"over_limit_sparse", maxLinearIntegerIn + 1, 1 << 20, true, false, "set"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			proc := testutil.NewProcess(t)
@@ -218,12 +218,16 @@ func TestIntegerMembershipRepresentation(t *testing.T) {
 			op := newOpOperatorIntegerIn[int64]()
 			defer func() { require.NoError(t, op.free()) }()
 			require.NoError(t, op.operatorIn([]*vector.Vector{input, list}, out, proc, 1))
-			got := "map"
-			if op.bits != nil {
+			got := "none"
+			switch {
+			case op.bits != nil:
 				got = "bitmap"
-			} else if op.linear {
+			case op.linear:
 				got = "linear"
+			case op.set != nil:
+				got = "set"
 			}
+			require.Nil(t, op.mp, "the integer operator never builds the map")
 			require.Equal(t, tc.want, got)
 			require.Equal(t, tc.count > 0, vector.GetFixedAtWithTypeCheck[bool](out.GetResultVector(), 0))
 			if got == "linear" && tc.count > 0 && !tc.constant {
@@ -231,6 +235,11 @@ func TestIntegerMembershipRepresentation(t *testing.T) {
 				vector.MustFixedColWithTypeCheck[int64](list)[0] = -1
 				require.True(t, op.containsLinear(0))
 				require.False(t, op.containsLinear(-1))
+			}
+			if got == "set" {
+				vector.MustFixedColWithTypeCheck[int64](list)[0] = -1
+				require.True(t, op.set.contains(0))
+				require.False(t, op.set.contains(-1))
 			}
 		})
 	}
