@@ -21,7 +21,8 @@ and are ordinary bug fixes outside this gate.
 Review this file at its immutable commit in #34583. Record the revision,
 reviewer and approval decision in the PR before implementation approval.
 Re-review changes to the invariants below. The comparison uses 4.2 at
-`2ef5a64067` and main at `c581b52fb0`. Approval is pending.
+`2ef5a64067` and main at `c581b52fb0`. External design approval has been
+requested on PR #34583 and remains pending.
 
 ## 3. Contracts and verification
 
@@ -62,14 +63,23 @@ also exposes an uncommitted reset and loses the previous range on abort.
    outside the service mutex. Waiters can cancel independently. Recheck
    ownership under the mutex before publishing and signal waiters on every
    exit. For a durable grant with CommitVisibilityError retain the range,
-   CommitTS and waiter. Retry only visibility with the new caller's context
-   capped at 30 seconds per wait. Never issue a second allocation for that
-   grant. If a later column fails, keep the reserved prefix and resume at
-   the unfinished column. Uncommitted failures follow transaction rollback.
+   CommitTS and waiter. The SQL store first retries visibility for up to
+   30 seconds, detached from the original caller's deadline and cancellation.
+   If visibility still fails, the column cache retains the grant. Each later
+   attempt uses the next caller's context, so cancellation or an earlier
+   deadline can end that wait before its own 30-second cap. These limits
+   apply per attempt. Never issue a second allocation for that grant.
+   If a later column fails, keep the reserved prefix and resume at the
+   unfinished column. Uncommitted failures follow transaction rollback.
 6. SHOW TABLE STATUS uses CurrentValue. On a miss read offsets unlocked,
    then recheck the cache and pending build under the mutex. Join a racing
    reservation instead of reporting the end of its block. Metadata reads
    never initiate reservations.
+
+The allocator buffers 1,024 actions for a single consumer. When the queue
+fills, producers wait for space, caller cancellation or allocator shutdown.
+Cancellation returns the context cause and shutdown returns a retry error.
+A detached visibility wait can therefore delay unrelated queued actions.
 
 Space scales with resident table columns, active reset owners and in-flight
 build keys. Each unfinished column retains at most one pending grant.
@@ -127,12 +137,16 @@ Done. A queued QUIT wakes and stops. A refused migration can leave the
 original connection serving requests. It is distinct from a failed write.
 
 The request tracker adds constant space per tunnel and no command queue
-or worker. It retains the existing session SET journal. Pinning reduces
-load-balancing options for long-lived clients. Transfer refusal leaves
-session data on its owning CN. Backend pooling independently requires
-clean reply attribution and normal reset and tenant checks. Replay copies
+or worker. The existing SET journal lasts for the client connection. An
+identical confirmed SQL string moves to the end in a linear scan. Different
+strings, even assignments to the same variable, each retain an entry with
+no fixed cap. Memory grows with distinct SQL bytes and entry count.
+Pinning reduces load-balancing options for long-lived clients. Transfer
+refusal leaves session data on its owning CN. Backend pooling independently
+requires clean reply attribution and normal reset and tenant checks. Replay copies
 the confirmed journal under the boundary lock, then releases it before
-network I/O. Cost per attempt scales with confirmed entries. On transport
+network I/O. Each migration attempt copies and replays all retained entries
+in order, with work linear in entry count and SQL bytes sent. On transport
 failure close the tunnel, inspect proxy errors and reconnect with a fresh
 session. Do not retry an execution whose outcome is unknown.
 

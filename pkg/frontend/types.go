@@ -959,8 +959,9 @@ type ExecCtx struct {
 	input           *UserInput
 	//In the session migration, skip the response to the client
 	inMigration bool
-	// Expected query kind when read-only admission needs bound targets.
-	readOnlyPlanCheck plan.Query_StatementType
+	// Per-statement checks for the selected plan, including rebind and retry.
+	readOnlyLockCheck         bool
+	readOnlyUpdateTargetCheck bool
 	// Non-nil only during SET journal replay. Stage CN-wide side effects
 	// here while subsequent statements read the new session values.
 	migrationRuntimeVars map[string]any
@@ -1012,7 +1013,7 @@ func (execCtx *ExecCtx) Close() {
 	execCtx.rootSQLOverride = nil
 	execCtx.stmt = nil
 	execCtx.persistentDropTableTargets = nil
-	execCtx.readOnlyPlanCheck = plan.Query_UNKNOWN
+	execCtx.readOnlyLockCheck, execCtx.readOnlyUpdateTargetCheck = false, false
 	execCtx.tenant = ""
 	execCtx.userName = ""
 	execCtx.sqlOfStmt = ""

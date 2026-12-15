@@ -104,7 +104,7 @@ func (th *TxnHandler) readOnlyMode() (active, readOnly bool) {
 
 func enforceReadOnlyTxnAccessMode(ses *Session, execCtx *ExecCtx, input *UserInput, stmt tree.Statement) error {
 	// A multi-statement request reuses ExecCtx across transaction boundaries.
-	execCtx.readOnlyPlanCheck = plan.Query_UNKNOWN
+	execCtx.readOnlyLockCheck, execCtx.readOnlyUpdateTargetCheck = false, false
 	if execCtx.inMigration || ses.GetIsInternal() || input.isInternal() {
 		return nil
 	}
@@ -150,7 +150,11 @@ func checkReadOnlyStatement(ses FeSession, execCtx *ExecCtx, input *UserInput, s
 	if dst, ok := remap[db]; ok {
 		db = dst
 	}
-	execCtx.readOnlyPlanCheck = plan.Query_UNKNOWN
+	// Plain EXPLAIN only describes a plan. Executing EXPLAIN variants
+	// return the inner query directly, including its lock nodes.
+	_, describeOnly := stmt.(*tree.ExplainStmt)
+	execCtx.readOnlyLockCheck = !describeOnly
+	execCtx.readOnlyUpdateTargetCheck = false
 	if statementRequiresPersistentWriteAccess(ses, stmt, db, execCtx) {
 		return moerr.NewCantExecuteInReadOnlyTransaction(execCtx.reqCtx)
 	}
@@ -240,7 +244,7 @@ func statementRequiresPersistentWriteAccess(ses FeSession, stmt tree.Statement, 
 			for _, col := range assignment.Names {
 				if col.TblName() == "" {
 					// Only the binder knows which input owns this column.
-					ec.readOnlyPlanCheck = plan.Query_UPDATE
+					ec.readOnlyUpdateTargetCheck = true
 					continue
 				}
 				if !bindings[col.TblName()] {
@@ -268,17 +272,15 @@ func statementRequiresPersistentWriteAccess(ses FeSession, stmt tree.Statement, 
 	case *tree.LoadTable:
 		return !temporaryWriteTarget(ses, st.Table, db)
 	case *tree.Select:
-		// Reject direct permanent targets before opening a workspace. The
-		// plan check also covers locks inside nested query blocks.
-		if st.HasLockingRead {
-			ec.readOnlyPlanCheck = plan.Query_SELECT
-		}
 		if st.SelectLockInfo != nil {
 			switch st.SelectLockInfo.LockType {
 			case tree.SelectLockForUpdate, tree.SelectLockForUpdateNoWait, tree.SelectLockForUpdateWaitN, tree.SelectLockForUpdateSkipLocked:
-				ec.readOnlyPlanCheck = plan.Query_SELECT
 				if clause, ok := st.Select.(*tree.SelectClause); ok && clause.From != nil {
-					return !allTemporary(clause.From.Tables)
+					for _, table := range clause.From.Tables {
+						if namedPermanentTable(ses, table, db, st.With) {
+							return true
+						}
+					}
 				}
 			}
 		}
@@ -289,6 +291,29 @@ func statementRequiresPersistentWriteAccess(ses FeSession, stmt tree.Statement, 
 		return statementRequiresPersistentWriteAccess(ses, st.Statement, db, ec)
 	}
 	return stmt.GetQueryType() == tree.QueryTypeDDL || changesSessionCatalog(stmt, nil)
+}
+
+// Leave derived tables and CTE references to the binder. A qualified
+// table name cannot refer to a CTE.
+func namedPermanentTable(ses FeSession, expr tree.TableExpr, db string, with *tree.With) bool {
+	switch t := expr.(type) {
+	case *tree.TableName:
+		if t.SchemaName == "" && with != nil {
+			for _, cte := range with.CTEs {
+				if cte.Name.Alias == t.ObjectName {
+					return false
+				}
+			}
+		}
+		return !temporaryWriteTarget(ses, t, db)
+	case *tree.AliasedTableExpr:
+		return namedPermanentTable(ses, t.Expr, db, with)
+	case *tree.ParenTableExpr:
+		return namedPermanentTable(ses, t.Expr, db, with)
+	case *tree.JoinTableExpr:
+		return namedPermanentTable(ses, t.Left, db, with) || namedPermanentTable(ses, t.Right, db, with)
+	}
+	return false
 }
 
 func hasTemporaryBinding(bindings map[string]bool) bool {
@@ -303,20 +328,14 @@ func hasTemporaryBinding(bindings map[string]bool) bool {
 // Check the selected execution plan, including a prepared plan after rebind.
 // Scans are inputs. Only assignment targets and exclusive locks require writes.
 func (execCtx *ExecCtx) checkReadOnlyPlan(p *plan.Plan) error {
-	if execCtx.readOnlyPlanCheck == plan.Query_UNKNOWN {
+	if !execCtx.readOnlyLockCheck {
 		return nil
 	}
 	q := p.GetQuery()
-	if q.GetStmtType() != execCtx.readOnlyPlanCheck {
+	if execCtx.readOnlyUpdateTargetCheck && (q.GetStmtType() != plan.Query_UPDATE || !onlyTemporaryUpdateTargets(q)) {
 		return moerr.NewCantExecuteInReadOnlyTransaction(execCtx.reqCtx)
 	}
-	if q.StmtType == plan.Query_UPDATE {
-		if !onlyTemporaryUpdateTargets(q) {
-			return moerr.NewCantExecuteInReadOnlyTransaction(execCtx.reqCtx)
-		}
-		return nil
-	}
-	for _, n := range q.Nodes {
+	for _, n := range q.GetNodes() {
 		for _, target := range n.GetLockTargets() {
 			if target.GetMode() == lock.LockMode_Exclusive && !temporaryLockTarget(q, target.TableId) {
 				return moerr.NewCantExecuteInReadOnlyTransaction(execCtx.reqCtx)

@@ -25,6 +25,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
+	mock_frontend "github.com/matrixorigin/matrixone/pkg/frontend/test"
 	"github.com/matrixorigin/matrixone/pkg/pb/lock"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
@@ -369,6 +370,12 @@ func TestReadOnlyResolvedTargets(t *testing.T) {
 		{"update tmp join p on tmp.id=p.id set v=1,p_col=2", true},
 		{"update tmp join p on tmp.id=p.id set p.p_col=1", true},
 		{"select id from tmp for update", false},
+		{"select d.id from (select id from tmp) as d for update", false},
+		{"with d as (select id from tmp) select id from d for update", false},
+		{"explain analyze select d.id from (select id from p for update) as d", true},
+		{"insert into tmp select id,p_col from p for update", true},
+		{"delete tmp from tmp join p on tmp.id=p.id", false},
+		{"delete p from tmp join p on tmp.id=p.id", true},
 		{"select id from p for update", true},
 		{"select id from p for share", false},
 		{"select id from p lock in share mode", false},
@@ -391,7 +398,7 @@ func TestReadOnlyResolvedTargets(t *testing.T) {
 				{st, &UserInput{}}, {execute, &UserInput{}}, {st, &UserInput{isBinaryProtExecute: true, stmtName: "s"}},
 			} {
 				err := enforceReadOnlyTxnAccessMode(ses, ec, mode.input, mode.stmt)
-				if err == nil && ec.readOnlyPlanCheck != plan.Query_UNKNOWN {
+				if err == nil && ec.readOnlyLockCheck {
 					p, buildErr := plan2.BuildPlan(compiler, st, mode.stmt == execute || mode.input.isBinaryProtExecute)
 					require.NoError(t, buildErr)
 					err = ec.checkReadOnlyPlan(p)
@@ -409,7 +416,7 @@ func TestReadOnlyResolvedTargets(t *testing.T) {
 }
 
 func TestReadOnlyPlanBoundary(t *testing.T) {
-	ec := &ExecCtx{reqCtx: t.Context(), readOnlyPlanCheck: plan.Query_UPDATE}
+	ec := &ExecCtx{reqCtx: t.Context(), readOnlyLockCheck: true, readOnlyUpdateTargetCheck: true}
 	q := &plan.Query{StmtType: plan.Query_UPDATE}
 	p := &plan.Plan{Plan: &plan.Plan_Query{Query: q}}
 	denied := func() {
@@ -429,9 +436,12 @@ func TestReadOnlyPlanBoundary(t *testing.T) {
 	denied()
 	tmp.Indexes = []*plan.IndexDef{{IndexTableName: idx.Name}}
 	require.NoError(t, ec.checkReadOnlyPlan(p))
+	n.LockTargets = []*plan.LockTarget{{TableId: 2, Mode: lock.LockMode_Exclusive}}
+	denied()
+	n.LockTargets = nil
 	q.StmtType = plan.Query_SELECT
 	denied()
-	ec.readOnlyPlanCheck = plan.Query_SELECT
+	ec.readOnlyUpdateTargetCheck = false
 	target := &plan.LockTarget{TableId: 1, Mode: lock.LockMode_Exclusive}
 	q.Nodes = []*plan.Node{{NodeType: plan.Node_TABLE_SCAN, TableDef: tmp}, {NodeType: plan.Node_LOCK_OP, LockTargets: []*plan.LockTarget{target}}}
 	require.NoError(t, ec.checkReadOnlyPlan(p))
@@ -439,4 +449,139 @@ func TestReadOnlyPlanBoundary(t *testing.T) {
 	denied()
 	target.Mode = lock.LockMode_Shared
 	require.NoError(t, ec.checkReadOnlyPlan(p))
+}
+
+func TestReadOnlyExecutionPlans(t *testing.T) {
+	const nested = "select d.id from (select id from p for update) as d"
+	ses, prepared, binary, ec := newPreparedExecuteEnv(t, 112)
+	defer ses.Close()
+	ctrl := gomock.NewController(t)
+	eng := mock_frontend.NewMockEngine(ctrl)
+	// The fixture supplies table metadata only. Avoid unrelated privilege catalog SQL.
+	pu := getPu("")
+	pu.StorageEngine, pu.SV.SkipCheckPrivilege = eng, true
+	defer func() { pu.StorageEngine, pu.SV.SkipCheckPrivilege = nil, false }()
+	db := mock_frontend.NewMockDatabase(ctrl)
+	eng.EXPECT().Database(gomock.Any(), "mo_catalog", gomock.Any()).Return(db, nil).AnyTimes()
+	db.EXPECT().IsSubscription(gomock.Any()).Return(false).AnyTimes()
+	for i, name := range []string{"tmp", "p"} {
+		id := uint64(i + 1)
+		def := &plan.TableDef{Name: name, DbName: "mo_catalog", TblId: id, Cols: []*plan.ColDef{
+			{Name: "id", Primary: true, Typ: plan.Type{Id: int32(types.T_int64), NotNullable: true}},
+			{Name: catalog.Row_ID, Hidden: true, Typ: plan.Type{Id: int32(types.T_Rowid)}},
+		}, Pkey: &plan.PrimaryKeyDef{PkeyColName: "id", Names: []string{"id"}}, Name2ColIndex: map[string]int32{"id": 0, catalog.Row_ID: 1}}
+		rel := mock_frontend.NewMockRelation(ctrl)
+		db.EXPECT().Relation(gomock.Any(), name, gomock.Any()).Return(rel, nil).AnyTimes()
+		rel.EXPECT().GetTableDef(gomock.Any()).Return(def).AnyTimes()
+		rel.EXPECT().GetTableID(gomock.Any()).Return(id).AnyTimes()
+		rel.EXPECT().Stats(gomock.Any(), true).Return(nil, nil).AnyTimes()
+	}
+	th := ses.GetTxnHandler()
+	th.storage, th.txnOp, th.txnReadOnly = eng, newTestTxnOp(), true
+	defer th.invalidateTxnUnsafe()
+	ses.respr = NewMysqlResp(&countingMysqlWriter{testMysqlWriter: &testMysqlWriter{}, strProps: make(map[PropertyID]string)})
+	ec.resper = ses.respr
+	ses.SetDatabaseName("mo_catalog")
+	ses.AddTempTable("mo_catalog", "tmp", "tmp")
+	binaryInput := ec.input
+	ec.input = &UserInput{}
+	denied := func(err error) {
+		t.Helper()
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrCantExecuteInReadOnlyTransaction), "%v", err)
+		require.Equal(t, uint16(1792), err.(*moerr.Error).MySQLCode())
+		require.Equal(t, "25006", err.(*moerr.Error).SqlState())
+	}
+	for _, sql := range []string{"explain analyze " + nested, "insert into tmp select id from p for update"} {
+		ec.stmt = parseReadOnlyStatement(t, sql)
+		require.NoError(t, enforceReadOnlyTxnAccessMode(ses, ec, ec.input, ec.stmt), sql)
+		cw := InitTxnComputationWrapper(ses, ec.stmt, ec.proc)
+		ec.cw = cw
+		_, err := cw.Compile(ec, nil)
+		denied(err)
+		_, err = buildCurrentPlanForCompileRetry(ec.reqCtx, ses, ec.stmt, false)
+		denied(err)
+	}
+	for _, sql := range []string{"select d.id from (select id from tmp) as d for update", "delete tmp from tmp join p on tmp.id=p.id"} {
+		ec.stmt = parseReadOnlyStatement(t, sql)
+		require.NoError(t, enforceReadOnlyTxnAccessMode(ses, ec, ec.input, ec.stmt), sql)
+		_, err := buildCurrentPlanForCompileRetry(ec.reqCtx, ses, ec.stmt, false)
+		require.NoError(t, err)
+	}
+	denied(enforceReadOnlyTxnAccessMode(ses, ec, ec.input, parseReadOnlyStatement(t, "delete p from tmp join p on tmp.id=p.id")))
+
+	// PREPARE while p resolves to a temporary table, then remove the shadow.
+	ses.AddTempTable("mo_catalog", "p", "tmp")
+	prepared.Sql, prepared.defaultDatabase = nested, "mo_catalog"
+	st, err := parsers.ParseOne(ec.reqCtx, dialect.MYSQL, nested, 1)
+	require.NoError(t, err)
+	prepared.PrepareStmt.Free()
+	prepared.PrepareStmt = st
+	prepared.PreparePlan, err = rebuildPreparePlan(ec, ses, prepared, buildPlan)
+	require.NoError(t, err)
+	binary.stmt, binary.plan = st, prepared.PreparePlan.GetDcl().GetPrepare().Plan
+	require.NoError(t, ec.checkReadOnlyPlan(binary.plan))
+	prepared.tempTableVersion = ses.GetTempTableVersion()
+	ses.RemoveTempTable("mo_catalog", "p")
+	ec.cw, ec.input, ec.stmt = binary, binaryInput, st
+	require.NoError(t, enforceReadOnlyTxnAccessMode(ses, ec, ec.input, st))
+	_, err = binary.Compile(ec, nil)
+	denied(err)
+	require.Equal(t, ses.GetTempTableVersion(), prepared.tempTableVersion)
+	_, err = buildCurrentPlanForCompileRetry(ec.reqCtx, ses, st, false)
+	denied(err)
+
+	// Text EXECUTE selects the refreshed plan via the DCL wrapper.
+	execute, err := parsers.ParseOne(ec.reqCtx, dialect.MYSQL, "execute "+prepared.Name, 1)
+	require.NoError(t, err)
+	textCW := InitTxnComputationWrapper(ses, execute, ec.proc)
+	defer textCW.Free()
+	ec.cw, ec.input, ec.stmt = textCW, &UserInput{}, execute
+	ec.prepareStmt = nil
+	require.NoError(t, enforceReadOnlyTxnAccessMode(ses, ec, ec.input, execute))
+	_, err = textCW.Compile(ec, nil)
+	denied(err)
+}
+
+func TestReadOnlySessionModeDuringTransaction(t *testing.T) {
+	ctx := defines.AttachAccountId(t.Context(), sysAccountID)
+	ses := newMockErrSession2(t, ctx, gomock.NewController(t))
+	defer ses.Close()
+	th := ses.GetTxnHandler()
+	ec := &ExecCtx{reqCtx: ctx, ses: ses}
+	begin := parseReadOnlyStatement(t, "begin")
+	for _, mode := range []string{"only", "write"} {
+		ec.stmt, ec.txnOpt = begin, FeTxnOption{byBegin: true, autoCommit: true}
+		require.NoError(t, th.Create(ec))
+		current := th.GetTxn()
+		ec.stmt = parseReadOnlyStatement(t, "set session transaction read "+mode)
+		ec.txnOpt = FeTxnOption{}
+		require.NoError(t, executeStmtWithWorkspace(ses, nil, ec))
+		require.Same(t, current, th.GetTxn())
+		active, ro := th.readOnlyMode()
+		require.True(t, active)
+		require.Equal(t, mode == "write", ro)
+		ec.txnOpt.byRollback = true
+		require.NoError(t, th.Rollback(ec))
+		ec.stmt, ec.txnOpt = begin, FeTxnOption{byBegin: true, autoCommit: true}
+		require.NoError(t, th.Create(ec))
+		active, ro = th.readOnlyMode()
+		require.True(t, active)
+		require.Equal(t, mode == "only", ro)
+		ec.txnOpt.byRollback = true
+		require.NoError(t, th.Rollback(ec))
+	}
+}
+
+func TestReadOnlyMultiStatementReset(t *testing.T) {
+	ctx := defines.AttachAccountId(t.Context(), sysAccountID)
+	ctrl := gomock.NewController(t)
+	ses := newTestSession(t, ctrl)
+	defer ses.Close()
+	ses.SetCmd(COM_QUERY)
+	require.NoError(t, ses.SetSessionSysVar(ctx, "transaction_read_only", int64(1)))
+	ec := &ExecCtx{reqCtx: ctx, ses: ses, readOnlyUpdateTargetCheck: true}
+	require.NoError(t, doComQuery(ses, ec, &UserInput{sql: "set session transaction read write; set session transaction read only"}))
+	require.False(t, ec.readOnlyLockCheck)
+	require.False(t, ec.readOnlyUpdateTargetCheck)
+	require.True(t, resolveTxnReadOnlyAccessMode(ses, parseReadOnlyStatement(t, "begin")))
 }
