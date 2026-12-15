@@ -353,6 +353,9 @@ func (cwft *TxnComputationWrapper) Compile(any any, fill func(*batch.Batch, *per
 	_, isTextProtExecute := cwft.stmt.(*tree.Execute)
 	isPreparedExecution := isTextProtExecute || execCtx.input.isBinaryProtExecute
 	if !isPreparedExecution {
+		if err = execCtx.checkReadOnlyPlan(cwft.plan); err != nil {
+			return nil, err
+		}
 		if err = startMaxExecutionForPlan(execCtx, cwft.plan); err != nil {
 			return nil, err
 		}
@@ -453,6 +456,9 @@ func (cwft *TxnComputationWrapper) Compile(any any, fill func(*batch.Batch, *per
 				return nil, err
 			}
 			stats.PermissionAuth.Add(&authStats)
+		}
+		if err = execCtx.checkReadOnlyPlan(cwft.plan); err != nil {
+			return nil, err
 		}
 		refreshProcessStmtProfileForPreparedStmt(cwft.proc, stmt)
 		originSQL = sql
@@ -1462,18 +1468,25 @@ func buildCurrentPlanForCompileRetry(ctx context.Context, ses FeSession, stmt tr
 	execCtx := compilerCtx.execCtx
 	compilerCtx.mu.Unlock()
 	var prepared *PrepareStmt
+	var retryPlan *plan2.Plan
+	build := func() error {
+		var err error
+		retryPlan, err = buildPlanForCompileRetry(ctx, ses, compilerCtx, stmt, forcePrepare, prepared)
+		if err == nil && execCtx != nil {
+			err = execCtx.checkReadOnlyPlan(retryPlan)
+		}
+		return err
+	}
+	var err error
 	if execCtx != nil {
 		prepared = execCtx.prepareStmt
 		if cw, ok := execCtx.cw.(*TxnComputationWrapper); ok && cw.hasPreparedSchedulingSQLMode && prepared != nil {
-			var retryPlan *plan2.Plan
-			err := withPreparedPlanningContext(execCtx, compilerCtx, prepared, func() (err error) {
-				retryPlan, err = buildPlanForCompileRetry(ctx, ses, compilerCtx, stmt, forcePrepare, prepared)
-				return err
-			})
+			err = withPreparedPlanningContext(execCtx, compilerCtx, prepared, build)
 			return retryPlan, err
 		}
 	}
-	return buildPlanForCompileRetry(ctx, ses, compilerCtx, stmt, forcePrepare, prepared)
+	err = build()
+	return retryPlan, err
 }
 
 func buildPlanForCompileRetry(

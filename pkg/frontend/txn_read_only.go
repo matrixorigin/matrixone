@@ -16,6 +16,8 @@ package frontend
 
 import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/pb/lock"
+	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 )
 
@@ -29,7 +31,16 @@ func setTransactionAccessMode(ses *Session, ec *ExecCtx, st *tree.SetTransaction
 			if c.Access == tree.ACCESS_MODE_READ_ONLY {
 				value = 1
 			}
-			return ses.SetSessionSysVar(ec.reqCtx, "transaction_read_only", value)
+			if err := ses.SetSessionSysVar(ec.reqCtx, "transaction_read_only", value); err != nil {
+				return err
+			}
+			th := ses.GetTxnHandler()
+			th.mu.Lock()
+			if !th.inActiveTxnUnsafe() {
+				th.nextAccessMode = tree.ACCESS_MODE_NONE
+			}
+			th.mu.Unlock()
+			return nil
 		}
 		th := ses.GetTxnHandler()
 		th.mu.Lock()
@@ -92,6 +103,8 @@ func (th *TxnHandler) readOnlyMode() (active, readOnly bool) {
 }
 
 func enforceReadOnlyTxnAccessMode(ses *Session, execCtx *ExecCtx, input *UserInput, stmt tree.Statement) error {
+	// A multi-statement request reuses ExecCtx across transaction boundaries.
+	execCtx.readOnlyPlanCheck = plan.Query_UNKNOWN
 	if execCtx.inMigration || ses.GetIsInternal() || input.isInternal() {
 		return nil
 	}
@@ -137,7 +150,8 @@ func checkReadOnlyStatement(ses FeSession, execCtx *ExecCtx, input *UserInput, s
 	if dst, ok := remap[db]; ok {
 		db = dst
 	}
-	if statementRequiresPersistentWriteAccess(ses, stmt, db) {
+	execCtx.readOnlyPlanCheck = plan.Query_UNKNOWN
+	if statementRequiresPersistentWriteAccess(ses, stmt, db, execCtx) {
 		return moerr.NewCantExecuteInReadOnlyTransaction(execCtx.reqCtx)
 	}
 	return nil
@@ -200,7 +214,7 @@ func temporaryBindings(ses FeSession, tables tree.TableExprs, db string) map[str
 	return bindings
 }
 
-func statementRequiresPersistentWriteAccess(ses FeSession, stmt tree.Statement, db string) bool {
+func statementRequiresPersistentWriteAccess(ses FeSession, stmt tree.Statement, db string, ec *ExecCtx) bool {
 	allTemporary := func(tables tree.TableExprs) bool {
 		for _, target := range tables {
 			if !temporaryWriteTarget(ses, target, db) {
@@ -219,8 +233,16 @@ func statementRequiresPersistentWriteAccess(ses FeSession, stmt tree.Statement, 
 			return false
 		}
 		bindings := temporaryBindings(ses, st.Tables, db)
+		if !hasTemporaryBinding(bindings) {
+			return true
+		}
 		for _, assignment := range st.Exprs {
 			for _, col := range assignment.Names {
+				if col.TblName() == "" {
+					// Only the binder knows which input owns this column.
+					ec.readOnlyPlanCheck = plan.Query_UPDATE
+					continue
+				}
 				if !bindings[col.TblName()] {
 					return true
 				}
@@ -245,25 +267,117 @@ func statementRequiresPersistentWriteAccess(ses FeSession, stmt tree.Statement, 
 		return !temporaryWriteTarget(ses, st.Table, db)
 	case *tree.LoadTable:
 		return !temporaryWriteTarget(ses, st.Table, db)
-	case *tree.CreateTable:
-		return !st.Temporary
-	case *tree.DropTable:
-		if !st.Temporary {
-			for _, name := range st.Names {
-				if !temporaryWriteTarget(ses, name, db) {
+	case *tree.Select:
+		// Reject direct permanent targets before opening a workspace. The
+		// plan check also covers locks inside nested query blocks.
+		if st.HasLockingRead {
+			ec.readOnlyPlanCheck = plan.Query_SELECT
+		}
+		if st.SelectLockInfo != nil {
+			switch st.SelectLockInfo.LockType {
+			case tree.SelectLockForUpdate, tree.SelectLockForUpdateNoWait, tree.SelectLockForUpdateWaitN, tree.SelectLockForUpdateSkipLocked:
+				ec.readOnlyPlanCheck = plan.Query_SELECT
+				if clause, ok := st.Select.(*tree.SelectClause); ok && clause.From != nil {
+					return !allTemporary(clause.From.Tables)
+				}
+			}
+		}
+		return false
+	case *tree.ExplainAnalyze:
+		return statementRequiresPersistentWriteAccess(ses, st.Statement, db, ec)
+	case *tree.ExplainPhyPlan:
+		return statementRequiresPersistentWriteAccess(ses, st.Statement, db, ec)
+	}
+	return stmt.GetQueryType() == tree.QueryTypeDDL || changesSessionCatalog(stmt, nil)
+}
+
+func hasTemporaryBinding(bindings map[string]bool) bool {
+	for _, temporary := range bindings {
+		if temporary {
+			return true
+		}
+	}
+	return false
+}
+
+// Check the selected execution plan, including a prepared plan after rebind.
+// Scans are inputs. Only assignment targets and exclusive locks require writes.
+func (execCtx *ExecCtx) checkReadOnlyPlan(p *plan.Plan) error {
+	if execCtx.readOnlyPlanCheck == plan.Query_UNKNOWN {
+		return nil
+	}
+	q := p.GetQuery()
+	if q.GetStmtType() != execCtx.readOnlyPlanCheck {
+		return moerr.NewCantExecuteInReadOnlyTransaction(execCtx.reqCtx)
+	}
+	if q.StmtType == plan.Query_UPDATE {
+		if !onlyTemporaryUpdateTargets(q) {
+			return moerr.NewCantExecuteInReadOnlyTransaction(execCtx.reqCtx)
+		}
+		return nil
+	}
+	for _, n := range q.Nodes {
+		for _, target := range n.GetLockTargets() {
+			if target.GetMode() == lock.LockMode_Exclusive && !temporaryLockTarget(q, target.TableId) {
+				return moerr.NewCantExecuteInReadOnlyTransaction(execCtx.reqCtx)
+			}
+		}
+	}
+	return nil
+}
+
+func onlyTemporaryUpdateTargets(q *plan.Query) bool {
+	found := false
+	check := func(def *plan.TableDef) bool {
+		if def.GetIsTemporary() {
+			found = true
+			return true
+		}
+		// A hidden writer must belong to a temporary base table. A name
+		// prefix alone cannot establish that relationship.
+		if !isIndexTable(def.GetName()) {
+			return false
+		}
+		for _, node := range q.Nodes {
+			base := node.GetTableDef()
+			if !base.GetIsTemporary() || base.DbName != def.DbName {
+				continue
+			}
+			for _, idx := range base.Indexes {
+				if idx.GetIndexTableName() == def.Name {
 					return true
 				}
 			}
 		}
 		return false
-	case *tree.TruncateTable:
-		return !temporaryWriteTarget(ses, st.Name, db)
-	case *tree.AlterTable:
-		return !temporaryWriteTarget(ses, st.Table, db)
-	case *tree.ExplainAnalyze:
-		return statementRequiresPersistentWriteAccess(ses, st.Statement, db)
-	case *tree.ExplainPhyPlan:
-		return statementRequiresPersistentWriteAccess(ses, st.Statement, db)
 	}
-	return stmt.GetQueryType() == tree.QueryTypeDDL || changesSessionCatalog(stmt, nil)
+	for _, n := range q.Nodes {
+		switch n.GetNodeType() {
+		case plan.Node_MULTI_UPDATE:
+			for _, target := range n.UpdateCtxList {
+				if !check(target.GetTableDef()) {
+					return false
+				}
+			}
+		// The legacy planner splits multi-target updates into delete/insert pairs.
+		case plan.Node_DELETE:
+			if !check(n.DeleteCtx.GetTableDef()) {
+				return false
+			}
+		case plan.Node_INSERT:
+			if !check(n.InsertCtx.GetTableDef()) {
+				return false
+			}
+		}
+	}
+	return found
+}
+
+func temporaryLockTarget(q *plan.Query, id uint64) bool {
+	for _, n := range q.Nodes {
+		if def := n.GetTableDef(); def.GetIsTemporary() && def.TblId == id {
+			return true
+		}
+	}
+	return false
 }
