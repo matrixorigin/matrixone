@@ -3196,6 +3196,7 @@ func (tbl *txnTable) BuildReaders(
 		defer mainFilter.Free()
 	}
 
+	var sharedFilter readutil.SharedMemPKFilter
 	for i := 0; i < newNum; i++ {
 		hint := preparedHint
 		var readerFilter docfilter.MembershipFilter
@@ -3214,7 +3215,7 @@ func (tbl *txnTable) BuildReaders(
 			closeReaders(rds)
 			return nil, err
 		}
-		rd, err := readutil.NewReader(
+		rd, err := readutil.NewReaderWithSharedFilter(
 			ctx,
 			proc.Mp(),
 			tbl.getTxn().engine.packerPool,
@@ -3224,6 +3225,7 @@ func (tbl *txnTable) BuildReaders(
 			expr,
 			ds,
 			hint,
+			&sharedFilter,
 		)
 		if err != nil {
 			// NewReader consumes the current source and filter share on every
