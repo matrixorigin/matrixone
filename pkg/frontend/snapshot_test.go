@@ -548,7 +548,7 @@ func TestSequenceRestoreEntryPoints(t *testing.T) {
 			currentKind: catalog.SystemViewRel,
 			wantDropSQL: "drop view if exists `db1`.`seq1`",
 			run: func(bh BackgroundExec) error {
-				return reCreateTableWithPitr(accountCtx, "", bh, "pitr1", snapshotTS, sequence)
+				return reCreateTableWithPitr(accountCtx, "", bh, "pitr1", snapshotTS, sequence, false)
 			},
 		},
 		{
@@ -588,7 +588,7 @@ func TestSequenceRestoreEntryPoints(t *testing.T) {
 		require.Error(t, err)
 		require.Empty(t, bh.executedSQLs)
 
-		err = reCreateTableWithPitr(context.Background(), "", bh, "pitr1", snapshotTS, sequence)
+		err = reCreateTableWithPitr(context.Background(), "", bh, "pitr1", snapshotTS, sequence, false)
 		require.Error(t, err)
 		require.Empty(t, bh.executedSQLs)
 	})
@@ -1531,7 +1531,7 @@ func TestRestoreExternalTableDefensiveCloneGuards(t *testing.T) {
 
 		bh = &backgroundExecTest{}
 		bh.init()
-		err = reCreateTableWithPitr(ctx, "", bh, "pitr_ext", 100, tblInfo)
+		err = reCreateTableWithPitr(ctx, "", bh, "pitr_ext", 100, tblInfo, false)
 		convey.So(err, convey.ShouldNotBeNil)
 		convey.So(err.Error(), convey.ShouldContainSubstring, "external table db1.hive_ext cannot be restored from pitr")
 		convey.So(len(bh.executedSQLs), convey.ShouldEqual, 0)
@@ -2079,7 +2079,7 @@ func TestRecreateUserDefinedFunctionCatalogPreservesCurrentSchema(t *testing.T) 
 	t.Run("point in time recovery", func(t *testing.T) {
 		bh := newExec(" {MO_TS = 123}")
 		ctx := defines.AttachAccountId(t.Context(), sourceAccount)
-		require.NoError(t, reCreateTableWithPitr(ctx, "", bh, "udf_pitr", snapshotTS, udfTable))
+		require.NoError(t, reCreateTableWithPitr(ctx, "", bh, "udf_pitr", snapshotTS, udfTable, false))
 		require.Equal(t,
 			"insert into `mo_catalog`.`mo_user_defined_function` ("+userDefinedFunctionCatalogColumns+
 				") select "+userDefinedFunctionCatalogLegacySourceColumns+
@@ -2240,7 +2240,7 @@ func TestRecreatePythonFunctionRevisionCatalogPreservesCurrentSchema(t *testing.
 		bh.init()
 		bh.sql2result[validationSQL] = &MysqlResultSet{}
 		ctx := defines.AttachAccountId(t.Context(), sourceAccount)
-		require.NoError(t, reCreateTableWithPitr(ctx, "", bh, "python_revision_pitr", snapshotTS, currentTable))
+		require.NoError(t, reCreateTableWithPitr(ctx, "", bh, "python_revision_pitr", snapshotTS, currentTable, false))
 		require.Equal(t, []string{
 			dropTableIfExistsSQL(moCatalog, currentTable.tblName),
 			MoCatalogMoFunctionRevisionDDL,
@@ -3791,7 +3791,7 @@ func TestPitrRecreateTableStopsBeforeDropOnForeignKeyLookupFailure(t *testing.T)
 		bh.init()
 		wantErr := errors.New("injected foreign key metadata lookup failure")
 		bh.sql2err[lookup] = wantErr
-		err := reCreateTableWithPitr(ctx, "", bh, "pitr_30393", 123, info)
+		err := reCreateTableWithPitr(ctx, "", bh, "pitr_30393", 123, info, false)
 		require.ErrorIs(t, err, wantErr)
 		require.Equal(t, []string{lookup}, bh.executedSQLs,
 			"a failed metadata read must never be followed by USE, DROP, or CLONE")
@@ -3802,7 +3802,11 @@ func TestPitrRecreateTableStopsBeforeDropOnForeignKeyLookupFailure(t *testing.T)
 		bh.init()
 		bh.sql2result[lookup] = newMrsForRestoreStringRows(
 			[]string{"db_name", "table_name"}, [][]interface{}{{"child_db", "child_table"}})
-		require.NoError(t, reCreateTableWithPitr(ctx, "", bh, "pitr_30393", 123, info))
+		require.NoError(t, reCreateTableWithPitr(ctx, "", bh, "pitr_30393", 123, info, false))
+		require.Equal(t, []string{lookup}, bh.executedSQLs)
+		bh.executedSQLs = nil
+		err := reCreateTableWithPitr(ctx, "", bh, "pitr_30393", 123, info, true)
+		require.ErrorContains(t, err, "can not restore table 'issue_30393_db.issue_30393_table' referenced by some foreign key constraint")
 		require.Equal(t, []string{lookup}, bh.executedSQLs)
 	})
 
@@ -3810,7 +3814,7 @@ func TestPitrRecreateTableStopsBeforeDropOnForeignKeyLookupFailure(t *testing.T)
 		bh := &backgroundExecTest{}
 		bh.init()
 		bh.sql2result[lookup] = newMrsForRestoreStringRows([]string{"db_name"}, nil)
-		require.NoError(t, reCreateTableWithPitr(ctx, "", bh, "pitr_30393", 123, info))
+		require.NoError(t, reCreateTableWithPitr(ctx, "", bh, "pitr_30393", 123, info, false))
 		require.Equal(t, lookup, bh.executedSQLs[0])
 		require.Contains(t, bh.executedSQLs, useDatabaseSQL(info.dbName))
 		require.Contains(t, bh.executedSQLs, dropTableIfExistsSQL("", info.tblName))

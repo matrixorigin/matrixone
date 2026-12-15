@@ -166,6 +166,10 @@ func (c *Compile) Compile(
 				zap.String("sql", commonutil.Abbreviate(c.sql, 500)),
 				zap.String("error", err.Error()))
 		}
+		if err != nil {
+			c.discardLoadPromotionRanges()
+		}
+		c.loadPromotionRangeRetry = nil
 		task.End()
 		v2.TxnStatementCompileDurationHistogram.Observe(time.Since(compileStart).Seconds())
 	}()
@@ -462,6 +466,7 @@ func expressionsContainUnresolvedFullText(expressions []*plan.Expr) bool {
 // Run executes the pipeline and returns the result.
 func (c *Compile) Run(_ uint64) (queryResult *util2.RunResult, err error) {
 	defer func() { err = process.UnwrapPipelineFailure(err) }()
+	defer c.discardLoadPromotionRanges()
 	if err = validateTemporalResultContracts(c.pn); err != nil {
 		return nil, err
 	}
@@ -1086,6 +1091,7 @@ func measureRetryRemoteWait(total *time.Duration, wait func() error) (err error)
 // therefore a terminal outcome of that new attempt instead of disappearing
 // into the previous attempt's closing phase.
 func (c *Compile) buildRetryCompile(rebuildPlan, safeFallback bool, existingOffset *int) (*Compile, error) {
+	ranges := c.takeLoadPromotionRanges()
 	topContext := c.proc.GetTopContext()
 	if safeFallback {
 		rebuildPlan = true
@@ -1201,6 +1207,9 @@ func (c *Compile) buildRetryCompile(rebuildPlan, safeFallback bool, existingOffs
 	if c.createNamePinsAdmitted && !sameCreateNameDomain(createTableForNameAdmission(c.pn), createTableForNameAdmission(planForRetry)) {
 		e = moerr.NewLockConflictNoCtx()
 		return nil, e
+	}
+	if !rebuildPlan {
+		runC.loadPromotionRangeRetry = ranges
 	}
 	if e = runC.Compile(topContext, planForRetry, c.fill); e != nil {
 		if errors.Is(e, ErrExecutionIntentDrift) && !safeFallback {

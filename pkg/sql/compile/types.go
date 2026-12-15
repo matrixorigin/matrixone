@@ -446,6 +446,7 @@ type Compile struct {
 	// written back into the canonical logical plan.
 	loadUniqueIndexPromotion      *loadUniqueIndexPromotionState
 	loadUniqueIndexPromotionOwner bool
+	loadPromotionRangeRetry       *loadPromotionCSVRange
 
 	// Lazy scopes may register folds while another scope evaluates block filters.
 	// Protect both the registry and its mutable executors for the whole operation.

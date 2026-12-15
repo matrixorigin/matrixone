@@ -244,6 +244,7 @@ func (c *Compile) Release() {
 	if c == nil {
 		return
 	}
+	c.discardLoadPromotionRanges()
 	if c.preflightPending {
 		c.DiscardPreflight()
 		return
@@ -339,6 +340,7 @@ func (c *Compile) FreezeResultMetadata() {
 }
 
 func (c *Compile) Reset(proc *process.Process, startAt time.Time, fill func(*batch.Batch, *perfcounter.CounterSet) error, sql string, diagnosticProof ...bool) error {
+	c.discardLoadPromotionRanges()
 	// A cached Compile must never expose the previous execution's CTAS values.
 	c.preparedParamValues = nil
 	c.executionIntent = nil
@@ -3280,7 +3282,7 @@ func (c *Compile) compileExternScanSource(node *plan.Node, planNodeID int32, iso
 			param.FileSize = statParam.FileSize
 			fileSize[0] = statParam.FileSize
 		}
-		return c.compileExternScanParallelReadWrite(node, param, fileList, fileSize, strictSqlMode)
+		return c.compileExternScanParallelReadWrite(node, param, fileList, fileSize, strictSqlMode, planNodeID)
 	} else if writeParallel {
 		return c.compileExternScanParallelWrite(node, param, fileList, fileSize, strictSqlMode, arrowRuntime)
 	} else {
@@ -5187,7 +5189,7 @@ func makeWholeFileOffsets(count int) []*pipeline.FileOffset {
 	return offsets
 }
 
-func (c *Compile) compileExternScanParallelReadWrite(node *plan.Node, param *tree.ExternParam, fileList []string, fileSize []int64, strictSqlMode bool) ([]*Scope, error) {
+func (c *Compile) compileExternScanParallelReadWrite(node *plan.Node, param *tree.ExternParam, fileList []string, fileSize []int64, strictSqlMode bool, planNodeID int32) ([]*Scope, error) {
 	if param.Format == tree.PARQUET {
 		return nil, moerr.NewInternalError(c.proc.Ctx, "parquet load cannot use byte-offset parallel read")
 	}
@@ -5279,7 +5281,7 @@ func (c *Compile) compileExternScanParallelReadWrite(node *plan.Node, param *tre
 	var fileOffset [][]int64
 	for i := 0; i < len(fileList); i++ {
 		param.Filepath = fileList[i]
-		arr, err := external.ReadFileOffset(param, parallelSize, fileSize[i], visibleCols)
+		arr, err := c.readLoadFileOffsets(planNodeID, node, param, parallelSize, fileSize[i], visibleCols, strictSqlMode)
 		fileOffset = append(fileOffset, arr)
 		if err != nil {
 			return nil, err
@@ -7457,6 +7459,10 @@ func (c *Compile) compileBuildSideForBroadcastJoin(node *plan.Node, rs, buildSco
 			hb.MembershipGroup = addMembershipCollectors(node, rs[0], buildScopes, toEngineNode(c.currentCNWorker()), hb.ConsumesMembershipBatches())
 		}
 		buildScopes = []*Scope{c.newMergeScope(buildScopes)}
+		// The build reads its whole input before any probe, so merging delays no
+		// rows. A key filter leaves a scan a few rows per block: sent one by one,
+		// those batches make every scan worker wait on this one receiver.
+		mergeSmallInputBatches(buildScopes[0])
 	}
 
 	if len(rs) == 1 {
@@ -9565,11 +9571,7 @@ func (c *Compile) compileSinkNode(node *plan.Node, ss []*Scope, step int32) ([]*
 		rs = c.newMergeScope(ss)
 		// The source stores plain rows only: merge small batches in each
 		// producer pipeline, so all of them do not wait on this one scope.
-		for _, pre := range rs.PreScopes {
-			if conn, ok := pre.RootOp.(*connector.Connector); ok {
-				conn.MergeSmallBatches = true
-			}
-		}
+		mergeSmallInputBatches(rs)
 	} else if c.IsSingleScope(ss) {
 		rs = ss[0]
 	} else {
@@ -9670,6 +9672,17 @@ func (c *Compile) newMergeScope(ss []*Scope) *Scope {
 		j++
 	}
 	return rs
+}
+
+// mergeSmallInputBatches makes every pipeline that feeds the merge scope rs merge
+// its small batches before it sends them. The batches must be plain rows, and
+// rs must need its whole input before it produces anything.
+func mergeSmallInputBatches(rs *Scope) {
+	for _, pre := range rs.PreScopes {
+		if conn, ok := pre.RootOp.(*connector.Connector); ok {
+			conn.MergeSmallBatches = true
+		}
+	}
 }
 
 // newMergeTopScope connects one ordered stream from every input scope to a

@@ -255,7 +255,7 @@ func (tbl *txnTable) PrefetchAllMeta(ctx context.Context) bool {
 
 func (tbl *txnTable) Stats(ctx context.Context, sync bool) (*pb.StatsInfo, error) {
 	published, err := tbl.getPublishedStats(ctx, sync)
-	if err != nil || tbl.isLogicalView(ctx) {
+	if err != nil || tbl.isLogicalView(ctx) || strings.EqualFold(tbl.relKind, catalog.SystemGraphRel) {
 		return published, err
 	}
 	if published != nil && (len(published.ByteRangeMap) > 0 || published.JoinDistribution != nil) && (tbl.db.op.IsSnapOp() || !tbl.getTxn().Readonly()) {
@@ -432,7 +432,7 @@ func (tbl *txnTable) workspaceInsertRowEstimate() float64 {
 func (tbl *txnTable) getPublishedStats(ctx context.Context, sync bool) (*pb.StatsInfo, error) {
 	// Published statistics retain their original committed-data contract.
 	if tbl.db.getTxn().tableOps.existCreatedInTxn(tbl.tableId) ||
-		strings.ToUpper(tbl.relKind) == "V" {
+		catalog.IsCatalogOnlyRelation(tbl.relKind) {
 		return nil, nil
 	}
 	key := pb.StatsInfoKey{
@@ -3206,6 +3206,7 @@ func (tbl *txnTable) BuildReaders(
 		defer mainFilter.Free()
 	}
 
+	var sharedFilter readutil.SharedMemPKFilter
 	for i := 0; i < newNum; i++ {
 		hint := preparedHint
 		var readerFilter docfilter.MembershipFilter
@@ -3224,7 +3225,7 @@ func (tbl *txnTable) BuildReaders(
 			closeReaders(rds)
 			return nil, err
 		}
-		rd, err := readutil.NewReader(
+		rd, err := readutil.NewReaderWithSharedFilter(
 			ctx,
 			proc.Mp(),
 			tbl.getTxn().engine.packerPool,
@@ -3234,6 +3235,7 @@ func (tbl *txnTable) BuildReaders(
 			expr,
 			ds,
 			hint,
+			&sharedFilter,
 		)
 		if err != nil {
 			// NewReader consumes the current source and filter share on every
@@ -3268,7 +3270,7 @@ func (tbl *txnTable) getLatestPartitionState(ctx context.Context) (*logtailrepla
 	if err != nil {
 		return nil, false, err
 	}
-	if createdInTxn || tbl.isLogicalView(ctx) {
+	if createdInTxn || tbl.isLogicalView(ctx) || strings.EqualFold(tbl.relKind, catalog.SystemGraphRel) {
 		ps := tbl.getTxn().engine.GetOrCreateLatestPart(ctx, uint64(tbl.accountId), tbl.db.databaseId, tbl.tableId).Snapshot()
 		return ps, true, nil
 	}

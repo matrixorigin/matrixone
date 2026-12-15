@@ -1377,11 +1377,12 @@ func rePoliceUnsignedDecimalAssignmentBoundary(
 }
 
 // needsSameTypeAssignmentCast 判断相同规划器类型是否仍需要赋值检查。
-// DECIMAL、BLOB/TEXT 和扩展 TIME 可能携带超出目标列范围的值。
+// BIT、DECIMAL、BLOB/TEXT 和扩展 TIME 可能携带超出目标列范围的值。
 // 固定维度向量的实际载荷长度也可能不符合其声明宽度。
 // 这些类型都不能仅根据元数据相等省略赋值检查。
 func needsSameTypeAssignmentCast(targetType Type) bool {
 	return isMediumIntPlanType(targetType) ||
+		targetType.Id == int32(types.T_bit) ||
 		types.T(targetType.Id).IsDecimal() ||
 		targetType.Id == int32(types.T_binary) ||
 		targetType.Id == int32(types.T_varbinary) ||
