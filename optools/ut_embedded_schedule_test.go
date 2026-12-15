@@ -175,7 +175,9 @@ case "$1" in
   printf '{"Action":"pass","Package":"fallback"}\n'
   exit 0 ;;
  tool)
-  [[ "$2" == test2json && "$MO_TEST_CLUSTER_ADMISSION_POOL_SIZE" == 4 && "$GOMAXPROCS" == 2 ]] || exit 91
+  # The batched pool uses five slots; the whole-package fallback keeps four.
+  [[ "$2" == test2json && ( "$MO_TEST_CLUSTER_ADMISSION_POOL_SIZE" == 5 || "$MO_TEST_CLUSTER_ADMISSION_POOL_SIZE" == 4 ) && "$GOMAXPROCS" == 2 ]] || exit 91
+  printf '%s\n' "${GOGC:-unset}" >> "$CASE_DIR/gogc"
   package=""; selector=""
   while (( $# )); do
    if [[ "$1" == *.test ]]; then
@@ -276,6 +278,12 @@ if [[ "$MODE" == with-batches ]]; then
  ! grep -q 'label=batched embedded-cluster race-test package' "$UT_CHECKPOINT" || exit 112
  grep -q 'event=start stage=embedded label=github.com/matrixorigin/matrixone/pkg/tests/dml status= detail=package_index=0 ' "$UT_CHECKPOINT" || exit 113
  grep -Fxq 'github.com/matrixorigin/matrixone/pkg/tests/dml ^(TestC)$' "$CASE_DIR/events" || exit 114
+ # Pooled batch processes trade a little GC CPU for a lower memory peak.
+ [[ -s "$CASE_DIR/gogc" ]] && ! grep -qvFx 50 "$CASE_DIR/gogc" || exit 119
+fi
+if [[ "$MODE" == success ]]; then
+ # Without batched packages the pool keeps the default collector.
+ ! grep -qvFx unset "$CASE_DIR/gogc" || exit 120
 fi
 [[ -z "$CURRENT_UT_PID$CLUSTER_PREBUILD_JOB_PID$PREBUILT_RACE_REPORT$CLUSTER_PREBUILD_DIR" ]] || exit 103
 `

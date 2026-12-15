@@ -256,7 +256,7 @@ func TestMakeUTProcessPoolConfiguration(t *testing.T) {
 	}
 	ciPlanParallel := "1"
 	if ciParallel == 8 {
-		ciPlanParallel = "2"
+		ciPlanParallel = "4"
 	}
 
 	// CI uses a detached, untagged shallow checkout. Reproduce its real Git
@@ -296,7 +296,7 @@ func TestMakeUTProcessPoolConfiguration(t *testing.T) {
 		{name: "embedded-batches-invalid", args: []string{"UT_EMBEDDED_BATCHES=8"}, want: "8 2 2 0", embeddedBatches: "8", validationError: "UT_EMBEDDED_BATCHES must be"},
 		{name: "bounded-issues-default", want: "8 2 2 0", accepted: true},
 		{name: "ci-issues-budget", args: []string{"UT_PARALLEL=" + strconv.Itoa(ciParallel)}, want: "8 4 4 0", planParallel: ciPlanParallel, accepted: true},
-		{name: "eight-core-linux-default", args: []string{"UT_PARALLEL=8"}, want: "8 4 4 0", planParallel: "2", accepted: true},
+		{name: "eight-core-linux-default", args: []string{"UT_PARALLEL=8"}, want: "8 4 4 0", planParallel: "4", accepted: true},
 		{name: "eight-core-one-heavy-slot", args: []string{"UT_PARALLEL=8", "HEAVY_RACE_PARALLEL=1"}, want: "8 4 4 0", planParallel: "1", accepted: true},
 		{name: "eight-core-explicit-plan-overrides-heavy-slot", args: []string{"UT_PARALLEL=8", "HEAVY_RACE_PARALLEL=1", "PLAN_RACE_PARALLEL=2"}, want: "8 4 4 0", planParallel: "2", accepted: true},
 		{name: "eight-core-one-plan-shard", args: []string{"UT_PARALLEL=8", "PLAN_RACE_SHARDS=1"}, want: "8 4 4 0", planParallel: "1", accepted: true},
@@ -545,6 +545,9 @@ func TestHeavyPlanSchedulesEngineBeforeResourceWave(t *testing.T) {
 		{"profile-plan-failure", "", "8", "1", "2", "0", "0", "9", "1", "6", "linux", "2", "4"},
 		{"profile-plan-undrained", "", "8", "1", "2", "0", "0", "125", "1", "6", "linux", "2", "4"},
 		{"profile-engine-undrained", "", "8", "1", "2", "125", "0", "0", "1", "6", "linux", "2", "4"},
+		{"default-linux-four-plan-slots", "", "8", "1", "4", "0", "0", "0", "0", "6", "linux", "4", "6"},
+		{"four-plan-profile-plan-failure", "", "8", "1", "4", "0", "0", "9", "1", "6", "linux", "4", "6"},
+		{"four-plan-profile-plan-undrained", "", "8", "1", "4", "0", "0", "125", "1", "6", "linux", "4", "6"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()

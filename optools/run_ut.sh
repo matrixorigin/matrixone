@@ -73,6 +73,13 @@ UT_PREBUILD_MIN_FREE_KB=${UT_PREBUILD_MIN_FREE_KB:-"6291456"}
 # for TestMain cleanup and output drain. Tests may set a short explicit value.
 UT_EMBEDDED_HARD_TIMEOUT_SECONDS=${UT_EMBEDDED_HARD_TIMEOUT_SECONDS:-"0"}
 UT_OVERLAP_PLAN=${UT_OVERLAP_PLAN:-"1"}
+# The pooled embedded wave is bounded by memory, not CPU: four race batch
+# processes peaked near 10.6 GiB anonymous memory and left about two of eight
+# cores idle. GOGC=50 lowers one embed batch's peak RSS by about a quarter at
+# the same wall time and about 1% more CPU, so five slots fit the same memory.
+# A caller-supplied GOGC is kept.
+UT_EMBEDDED_POOL_PARALLEL=${UT_EMBEDDED_POOL_PARALLEL:-"5"}
+UT_EMBEDDED_POOL_GOGC=${UT_EMBEDDED_POOL_GOGC:-"50"}
 # Light/issues overlap is opt-in: the measured treatment regressed wall time
 # and did not meet the runner's memory-headroom gate.
 UT_OVERLAP_LIGHT=${UT_OVERLAP_LIGHT:-"0"}
@@ -1930,8 +1937,8 @@ function run_plan_race_shards(){
         return 2
     fi
     if ! [[ "${PLAN_RACE_PARALLEL}" =~ ^[1-9][0-9]*$ ]] ||
-        (( PLAN_RACE_PARALLEL > 2 )); then
-        logger "ERR" "PLAN_RACE_PARALLEL must be 1 or 2, got '${PLAN_RACE_PARALLEL}'"
+        (( PLAN_RACE_PARALLEL > 4 )); then
+        logger "ERR" "PLAN_RACE_PARALLEL must be an integer from 1 through 4, got '${PLAN_RACE_PARALLEL}'"
         return 2
     fi
 
@@ -3301,6 +3308,10 @@ function run_race_test_batches_impl(){
         local GOMAXPROCS=${child_go_budget}
         export GOMAXPROCS
     fi
+    if [[ -n "${UT_POOLED_BATCHED_PACKAGES}" && -z "${GOGC+x}" ]]; then
+        local GOGC=${UT_EMBEDDED_POOL_GOGC}
+        export GOGC
+    fi
     local profile_summary=""
     if [[ "${partition_layout}" == cost-lpt ]]; then
         profile_summary=", profiled=${profiled_count}/${test_count}"
@@ -3446,7 +3457,7 @@ function run_embedded_tests(){
         if (( pooled_ordinary )); then
             UT_POOLED_BATCHED_PACKAGES=${pooled_batched_specs}
             run_ut_command embedded "pooled embedded-cluster race-test packages" \
-                run_race_test_batches "${upgrade_package}" "${upgrade_binary}" 4 4 2 independent "${prebuild_scope}" "${report_base}" "${hard_timeout_seconds}"
+                run_race_test_batches "${upgrade_package}" "${upgrade_binary}" 4 "${UT_EMBEDDED_POOL_PARALLEL}" 2 independent "${prebuild_scope}" "${report_base}" "${hard_timeout_seconds}"
             test_status=$?
             UT_POOLED_BATCHED_PACKAGES=""
             (exit "${test_status}")
@@ -3534,11 +3545,18 @@ function run_embedded_tests(){
 }
 
 function default_heavy_race_parallel(){
-    # Only this overlap profile has complete joined-wall and resource evidence.
+    # Only these overlap profiles have joined-wall and resource evidence. Both
+    # leave two slots to the resource-heavy packages. Four plan processes
+    # (about 1 GiB each) split 5,800 small roots whose largest takes under 30s;
+    # with two, plan was the end-of-job tail at about three busy cores.
     if [[ "${OSTYPE_PREFIX}" == linux && "${UT_PARALLEL}" == 8 &&
           "${UT_OVERLAP_PLAN}" == 1 && "${PLAN_RACE_PARALLEL}" == 2 &&
           "${PLAN_RACE_SHARDS}" == 2 ]]; then
         printf '%s\n' 4
+    elif [[ "${OSTYPE_PREFIX}" == linux && "${UT_PARALLEL}" == 8 &&
+          "${UT_OVERLAP_PLAN}" == 1 && "${PLAN_RACE_PARALLEL}" == 4 &&
+          "${PLAN_RACE_SHARDS}" == 4 ]]; then
+        printf '%s\n' 6
     else
         printf '%s\n' 3
     fi
@@ -4059,7 +4077,7 @@ function run_tests(){
             resource_heavy_parallel=${HEAVY_RACE_PARALLEL}
             if (( UT_OVERLAP_PLAN == 1 )) && should_run_ut_stage plan &&
                 [[ "${PLAN_RACE_PARALLEL}" =~ ^[1-9][0-9]*$ ]] &&
-                (( PLAN_RACE_PARALLEL <= 2 && HEAVY_RACE_PARALLEL > PLAN_RACE_PARALLEL )); then
+                (( PLAN_RACE_PARALLEL <= 4 && HEAVY_RACE_PARALLEL > PLAN_RACE_PARALLEL )); then
                 resource_heavy_parallel=$(( HEAVY_RACE_PARALLEL - PLAN_RACE_PARALLEL ))
                 logger "INF" "Start plan race wave before resource-heavy tests; reserve ${PLAN_RACE_PARALLEL} of ${HEAVY_RACE_PARALLEL} heavy slots"
                 start_plan_race "${plan_package}"
