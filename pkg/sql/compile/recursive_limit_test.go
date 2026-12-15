@@ -56,18 +56,23 @@ func TestRecursiveCTEZeroLimitRetainsReceivers(t *testing.T) {
 	require.True(t, c.canUseLiteralLimitZeroFastPath(&plan.Node{NodeType: plan.Node_PROJECT, Limit: query.Nodes[0].Limit}))
 }
 
-func TestDerivedSortZeroLimitSkipsRecursiveProducers(t *testing.T) {
-	const cte = "with recursive r(n) as (select 1 union all select n + 1 from r where n < 3) "
+func TestResultSortZeroLimitSkipsRecursiveProducers(t *testing.T) {
+	const cte = "with recursive r(n) as (select 1 union all select n + 1 from r where n < 5) "
 	for _, tc := range []struct {
-		name string
-		sql  string
-		zero bool
+		name     string
+		sql      string
+		zero     bool
+		sortPage bool
 	}{
-		{"zero", "select * from (select n from r order by n) d limit 0", true},
-		{"zero with offset", "select * from (select n from r order by n) d limit 0 offset 1", true},
-		{"zero above inner page", "select * from (select n from r order by n limit 2 offset 1) d limit 0", true},
-		{"nested projections", "select * from (select * from (select n from r order by n) d) e limit 0", true},
-		{"positive control", "select * from (select n from r order by n) d limit 2", false},
+		{"derived zero", "select * from (select n from r order by n) d limit 0", true, false},
+		{"derived zero with offset", "select * from (select n from r order by n) d limit 0 offset 1", true, false},
+		{"zero above inner page", "select * from (select n from r order by n limit 2 offset 1) d limit 0", true, false},
+		{"nested projections", "select * from (select * from (select n from r order by n) d) e limit 0", true, false},
+		{"derived positive", "select * from (select n from r order by n) d limit 2", false, false},
+		{"direct zero", "select n from r order by n limit 0", true, true},
+		{"direct zero with offset", "select n from r order by n limit 0 offset 1", true, true},
+		{"direct positive", "select n from r order by n limit 1", false, true},
+		{"found rows", "select sql_calc_found_rows n from r order by n limit 0", false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := NewMockCompile(t)
@@ -81,17 +86,24 @@ func TestDerivedSortZeroLimitSkipsRecursiveProducers(t *testing.T) {
 			query := logical.GetQuery()
 			require.Greater(t, len(query.Steps), 1, "the public SQL must retain producer steps")
 			c.pn, c.stmt = logical, stmts[0]
+			c.foundRowsOwnerNode = c.selectFoundRowsOwnerNode(query)
 			c.anal = &AnalyzeModule{qry: query}
 			rootID := query.Steps[query.MainOutputStep()]
 			root := query.Nodes[rootID]
+			limitOwner := root
+			if tc.sortPage {
+				require.Nil(t, root.Limit)
+				require.Len(t, root.Children, 1)
+				limitOwner = query.Nodes[root.Children[0]]
+				require.Equal(t, plan.Node_SORT, limitOwner.NodeType)
+			}
+			require.Equal(t, tc.zero, c.canUseLiteralLimitZeroFastPath(limitOwner))
 			if !tc.zero {
-				require.Zero(t, c.firstStepToCompile(query), "positive demand must compile producers")
-				require.False(t, c.canUseLiteralLimitZeroFastPath(root))
+				require.Zero(t, c.firstStepToCompile(query), "results or FOUND_ROWS still need the producers")
 				return
 			}
 			require.Equal(t, len(query.Steps)-1, c.firstStepToCompile(query),
 				"zero demand must omit the entire producer graph, not only the final consumer")
-			require.True(t, c.canUseLiteralLimitZeroFastPath(root))
 			scopes, err := c.compilePlanScope(int32(query.MainOutputStep()), rootID, query.Nodes)
 			require.NoError(t, err)
 			t.Cleanup(func() { ReleaseScopes(scopes) })
