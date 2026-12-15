@@ -457,7 +457,7 @@ func (ls *LocalDisttaeDataSource) Next(
 	}
 
 	// bathed prefetch block data and deletes
-	ls.batchPrefetch(seqNums)
+	ls.batchPrefetch(ctx)
 
 	for {
 		switch ls.iteratePhase {
@@ -1524,7 +1524,7 @@ func (i *reusableObjectStatsIter) next() (*objectio.ObjectStats, error) {
 	return &i.current, nil
 }
 
-func (ls *LocalDisttaeDataSource) batchPrefetch(seqNums []uint16) {
+func (ls *LocalDisttaeDataSource) batchPrefetch(ctx context.Context) {
 	if ls.rc.prefetchDisabled {
 		return
 	}
@@ -1538,6 +1538,7 @@ func (ls *LocalDisttaeDataSource) batchPrefetch(seqNums []uint16) {
 	begin := ls.rangesCursor
 	end := ls.rangesCursor + batchSize
 
+	projection := readutil.DataPrefetchProjection(ctx)
 	var preObj types.Objectid
 	for idx := begin; idx < end; idx++ {
 		blk := ls.rangeSlice.Get(idx)
@@ -1548,8 +1549,8 @@ func (ls *LocalDisttaeDataSource) batchPrefetch(seqNums []uint16) {
 		preObj = *blk.BlockID.Object()
 
 		// prefetch blk data
-		err := ioutil.Prefetch(
-			ls.table.proc.Load().GetService(), ls.fs, blk.MetaLocation())
+		err := readutil.PrefetchDataBlock(
+			ls.table.proc.Load().GetService(), ls.fs, blk, projection)
 		if err != nil {
 			logutil.Errorf("pefetch block data: %s, blk:%s",
 				err.Error(),

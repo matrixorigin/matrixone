@@ -46,6 +46,7 @@ func LoadColumnsData(
 		return
 	}
 	dataMeta = meta.MustGetMeta(objectio.SchemaData)
+	policy = sparseBlockReadPolicy(ctx, location, columns, meta, policy)
 	if vectors, err = objectio.ReadOneBlock(
 		ctx,
 		&dataMeta,
@@ -120,6 +121,7 @@ func readColumnsData(
 		return ioVectors, false, err
 	}
 	dataMeta := meta.MustGetMeta(objectio.SchemaData)
+	policy = sparseBlockReadPolicy(ctx, location, readColumns, meta, policy)
 	ioVectors, err = objectio.ReadOneBlock(
 		ctx,
 		&dataMeta,
