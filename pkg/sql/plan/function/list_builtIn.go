@@ -14266,7 +14266,7 @@ var supportedOthersBuiltIns = []FuncNew{
 	{
 		functionId: NEXTVAL,
 		class:      plan.Function_STRICT,
-		layout:     UNKNOW_KIND_FUNCTION,
+		layout:     STANDARD_FUNCTION,
 		checkFn:    fixedTypeMatch,
 
 		Overloads: []overload{
@@ -14288,7 +14288,7 @@ var supportedOthersBuiltIns = []FuncNew{
 	{
 		functionId: SETVAL,
 		class:      plan.Function_STRICT,
-		layout:     UNKNOW_KIND_FUNCTION,
+		layout:     STANDARD_FUNCTION,
 		checkFn:    fixedTypeMatch,
 
 		Overloads: []overload{
@@ -14329,7 +14329,7 @@ var supportedOthersBuiltIns = []FuncNew{
 	{
 		functionId: CURRVAL,
 		class:      plan.Function_STRICT,
-		layout:     UNKNOW_KIND_FUNCTION,
+		layout:     STANDARD_FUNCTION,
 		checkFn:    fixedTypeMatch,
 
 		Overloads: []overload{
@@ -14351,7 +14351,7 @@ var supportedOthersBuiltIns = []FuncNew{
 	{
 		functionId: LASTVAL,
 		class:      plan.Function_STRICT,
-		layout:     UNKNOW_KIND_FUNCTION,
+		layout:     STANDARD_FUNCTION,
 		checkFn:    fixedTypeMatch,
 
 		Overloads: []overload{
