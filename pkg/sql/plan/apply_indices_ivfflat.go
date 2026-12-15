@@ -959,7 +959,8 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 		if value, ok := lit.Value.(*plan.Literal_U64Val); ok {
 			budget := value.U64Val
 			if postFilterOverFetch {
-				budget = overfetch.FilteredPostModeLimit(budget)
+				spec := tableFuncNode.IndexSearchScan
+				budget = overfetch.VectorPostLimit(budget, spec.InternalTopk, spec.MaxInternalTopk)
 			}
 			outcnt := float64(budget)
 			tableFuncNode.Stats.Outcnt = outcnt

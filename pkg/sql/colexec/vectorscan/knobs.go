@@ -109,6 +109,9 @@ func ApplySearchKnobs(req *searchplugin.Request, spec *plan.IndexSearchScan, res
 			floor = limitCandidateBudget(req)
 		}
 		req.CandidateBudget = max(itopk, floor)
+	} else if maxITopK != 0 && spec.GetPostFilterOverFetch() && indexplugin.IsVectorIndexAlgo(spec.GetIndex().GetIndexAlgo()) {
+		// A session cap can also constrain the default POST budget.
+		req.CandidateBudget = max(req.ResultLimit, min(maxITopK, req.CandidateBudget))
 	}
 	return nil
 }

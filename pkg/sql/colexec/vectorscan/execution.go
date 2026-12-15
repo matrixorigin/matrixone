@@ -24,6 +24,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	indexplugin "github.com/matrixorigin/matrixone/pkg/indexplugin"
 	searchplugin "github.com/matrixorigin/matrixone/pkg/indexplugin/search"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
@@ -360,7 +361,11 @@ func requestForValues(
 ) searchplugin.Request {
 	candidateBudget := resultLimit
 	if spec.PostFilterOverFetch {
-		candidateBudget = overfetch.FilteredPostModeLimit(resultLimit)
+		if indexplugin.IsVectorIndexAlgo(spec.GetIndex().GetIndexAlgo()) {
+			candidateBudget = overfetch.VectorPostLimit(resultLimit, spec.InternalTopk, spec.MaxInternalTopk)
+		} else {
+			candidateBudget = overfetch.FilteredPostModeLimit(resultLimit)
+		}
 	}
 	return searchplugin.Request{
 		QueryPayload:    query,

@@ -55,3 +55,16 @@ func TestConvenienceLimits(t *testing.T) {
 		require.GreaterOrEqual(t, FilteredPostModeLimit(k), k)
 	}
 }
+
+func TestVectorPostLimit(t *testing.T) {
+	for _, tc := range []struct{ k, want uint64 }{
+		{0, 0}, {2, 12}, {10, 50}, {49, 50}, {50, 50}, {51, 51},
+		{99, 99}, {100, 100}, {199, 199}, {200, 200}, {math.MaxUint64, math.MaxUint64},
+	} {
+		require.Equal(t, tc.want, VectorPostLimit(tc.k, 0, 0), "k=%d", tc.k)
+	}
+	require.Equal(t, uint64(10), VectorPostLimit(10, 10, 0))
+	require.Equal(t, uint64(30), VectorPostLimit(10, 0, 30))
+	require.Equal(t, uint64(70), VectorPostLimit(10, 80, 70))
+	require.Equal(t, uint64(10), VectorPostLimit(10, 1, 2))
+}

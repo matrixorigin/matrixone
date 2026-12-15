@@ -13,8 +13,8 @@
 // limitations under the License.
 
 // Package overfetch computes the candidate budget of an index search that sets
-// IndexSearchScan.PostFilterOverFetch (a fulltext search whose candidates the base-table
-// join may drop), so that k rows still survive the join. The multiplier depends only on k.
+// IndexSearchScan.PostFilterOverFetch when a join may discard candidates. Classic
+// fulltext and explicit filtered vector POST have different defaults.
 //
 // The math lives here — rather than in the planner — because for a prepared
 // statement k (LIMIT ?) is not known until EXECUTE. The index search scan
@@ -91,4 +91,20 @@ func Limit(k uint64, factor float64) uint64 {
 // FilteredPostModeLimit is Limit(k, FilteredPostModeFactor(k)).
 func FilteredPostModeLimit(k uint64) uint64 {
 	return Limit(k, FilteredPostModeFactor(k))
+}
+
+// VectorPostLimit reserves headroom for small pages within one search.
+// Limit the default expansion to the historical Top-10 budget. Larger
+// requests never lose candidates when LIMIT or OFFSET increases.
+func VectorPostLimit(k, itopk, maxItopk uint64) uint64 {
+	if k == 0 {
+		return 0
+	}
+	if itopk == 0 {
+		itopk = min(uint64(50), Limit(k, 5))
+	}
+	if maxItopk != 0 {
+		itopk = min(itopk, maxItopk)
+	}
+	return max(k, itopk)
 }

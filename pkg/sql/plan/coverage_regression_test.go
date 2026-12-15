@@ -52,6 +52,7 @@ func TestApplyIndicesForSortUsingIvfflat_PostModeOffsetCompensationUsesCompensat
 
 	vecCtx := newIvfIncludeModeVectorSortContext(scanNode, scanNodeID, "post", 0, 2, 4)
 	setIvfIncludeModeTestPagination(vecCtx, 2, 1)
+	vecCtx.rankOption.Itopk = 10
 
 	_, err := builder.applyIndicesForSortUsingIvfflat(scanNodeID, vecCtx, multiTableIndex, nil, nil)
 	require.NoError(t, err)
@@ -61,7 +62,7 @@ func TestApplyIndicesForSortUsingIvfflat_PostModeOffsetCompensationUsesCompensat
 	require.NotNil(t, tableFuncNode)
 	require.Equal(t, uint64(3), tableFuncNode.IndexSearchScan.GetCandidateLimit().GetLit().GetU64Val())
 	require.True(t, tableFuncNode.IndexSearchScan.GetPostFilterOverFetch())
-	require.Equal(t, float64(15), tableFuncNode.Stats.Outcnt)
+	require.Equal(t, float64(10), tableFuncNode.Stats.Outcnt)
 }
 
 func TestApplyIndicesForSortUsingIvfflat_DistancePredicateOwnership(t *testing.T) {

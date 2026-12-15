@@ -135,9 +135,18 @@ literal that is not one `key=value` pair, is an error. `LIMIT` rows are
 returned; the knobs only size the internal search.
 
 With `itopk` set, the candidate budget of a search is `max(itopk, LIMIT)`, lowered to
-`max_itopk`; without it, the budget is `LIMIT` in every mode, plus 2 + ⌈`LIMIT`/250⌉ when the
+`max_itopk`; without it, the usual budget is `LIMIT`, plus 2 + ⌈`LIMIT`/250⌉ when the
 membership is a bloom filter, for its false positives (2026-12-11, 2026-12-12); with `itopk` the
 budget is at least that.
+
+For explicit IVF-Flat `post` with a residual filter and no membership, let K be
+`LIMIT + OFFSET`. For positive K the default per-reader budget is
+`max(K, min(50, max(5*K, K+10)))`. This gives small pages room for rows
+discarded by the join. K=10 searches up to 50 candidates in the same lists.
+K at or above 50 gets no default expansion. A specified `itopk` replaces that
+default. A `max_itopk` cap cannot lower the budget below K. More candidates
+can increase ranking and row-fetch work. Short pages remain valid.
+
 `pre` and `post` run one search with that budget. Otherwise the caps bound only the widening of `iterative`. A
 budget above the indexed rows searches every row: hnsw and ivfpq bound it by the index rows,
 ivfflat by the rows of the probed lists.
@@ -146,7 +155,7 @@ Defaults and precedence (most specific wins):
 
 | knob | SQL option | session variable | index parameter | built-in |
 |---|---|---|---|---|
-| `itopk` | `itopk` | `vector_itopk` | `ef_search` (hnsw), `itopk_size` (cagra) | `LIMIT` (+2 with a bloom membership) |
+| `itopk` | `itopk` | `vector_itopk` | `ef_search` (hnsw), `itopk_size` (cagra) | `LIMIT` with the bloom and filtered IVF-Flat POST exceptions above |
 | `max_itopk` | `max_itopk` | `vector_max_itopk` | — | `iterative`: 20000 (hnsw), 1024 (cagra) |
 | `nprobe` | `nprobe` | `probe_limit` | — | `probe_limit` default |
 | `max_nprobe` | `max_nprobe` | `vector_max_nprobe` | — | `iterative`: every list |

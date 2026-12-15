@@ -191,3 +191,25 @@ func TestApplySearchKnobsInternalTopKLimit(t *testing.T) {
 	// hnsw has no limit
 	require.NoError(t, ApplySearchKnobs(&searchplugin.Request{ResultLimit: 10}, &plan.IndexSearchScan{Index: hnsw, InternalTopk: 20000}, resolve))
 }
+
+func TestFilteredPostCandidateBudget(t *testing.T) {
+	spec := &plan.IndexSearchScan{Index: &plan.IndexDef{IndexAlgo: "ivfflat"}, PostFilterOverFetch: true}
+	for _, tc := range []struct{ k, top, cap, sessionCap, want uint64 }{
+		{10, 0, 0, 0, 50}, {10, 10, 0, 0, 10}, {10, 80, 30, 0, 30},
+		{10, 0, 0, 20, 20}, {10, 0, 0, 5, 10}, {49, 0, 0, 0, 50}, {50, 0, 0, 0, 50},
+	} {
+		spec.InternalTopk, spec.MaxInternalTopk = tc.top, tc.cap
+		req := requestForValues(spec, nil, plan.Type{}, tc.k, searchplugin.ScanIdentity{})
+		resolve := func(name string, _, _ bool) (any, error) {
+			if name == SessionVarMaxITopK {
+				return int64(tc.sessionCap), nil
+			}
+			return nil, nil
+		}
+		require.NoError(t, ApplySearchKnobs(&req, spec, resolve))
+		require.Equal(t, tc.want, req.CandidateBudget)
+	}
+	spec.Index.IndexAlgo = "fulltext"
+	req := requestForValues(spec, nil, plan.Type{}, 49, searchplugin.ScanIdentity{})
+	require.Equal(t, uint64(245), req.CandidateBudget)
+}
