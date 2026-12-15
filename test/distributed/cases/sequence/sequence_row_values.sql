@@ -16,6 +16,11 @@ create table dst(k int primary key, n bigint, c bigint, l bigint);
 insert into dst select k, cast(nextval('s') as unsigned), cast(currval('s') as unsigned), cast(lastval() as unsigned) from src;
 select * from dst order by k;
 
+-- Removing DISTINCT must not prune the three sequence calls behind x.
+create sequence distinct_seq start 1;
+select min(n) as m from (select distinct n, x from (select n, cast(nextval('distinct_seq') as signed) as x from dst) a) q;
+select nextval('distinct_seq') as v;
+
 -- Multiple writes, dynamic names, skipped writes and a read before a write.
 create sequence other_seq start 31;
 select k, nextval('s') as a, nextval('other_seq') as b, currval('s') as c, lastval() as l from src order by k;

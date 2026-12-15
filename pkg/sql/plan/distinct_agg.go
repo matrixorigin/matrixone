@@ -47,14 +47,22 @@ func RequiresSingleStageDistinctAgg(node *plan.Node) bool {
 	return false
 }
 
-func (builder *QueryBuilder) optimizeDistinctAgg(nodeID int32) {
+func (builder *QueryBuilder) optimizeDistinctAgg(nodeID int32, single func(int32) bool) {
 	node := builder.qry.Nodes[nodeID]
 
 	for _, childID := range node.Children {
-		builder.optimizeDistinctAgg(childID)
+		builder.optimizeDistinctAgg(childID, single)
 	}
 
 	if node.NodeType == plan.Node_AGG {
+		if len(node.Children) == 1 {
+			child := builder.qry.Nodes[node.Children[0]]
+			if builder.redundantExtremaGrouping(node, child) && single(node.Children[0]) {
+				groupingToProject(child)
+				return
+			}
+		}
+
 		// This rewrite rebuilds the group list; retain the original operator
 		// when its logical payload has a different physical equality key.
 		if len(node.GroupByHashKey) != 0 {
@@ -127,4 +135,50 @@ func (builder *QueryBuilder) optimizeDistinctAgg(nodeID int32) {
 			},
 		}
 	}
+}
+
+// Scalar extrema ignore multiplicity. Require direct scan columns: a column
+// from another operator can hide an expression that would stop being evaluated
+// when its grouping key or an enclosing aggregate output is pruned.
+func (builder *QueryBuilder) redundantExtremaGrouping(agg, groups *plan.Node) bool {
+	if groups.NodeType != plan.Node_AGG || len(groups.Children) != 1 ||
+		len(groups.GroupBy) == 0 || len(groups.AggList) != 0 || len(groups.BindingTags) != 2 ||
+		len(groups.ProjectList) != 0 || len(groups.GroupByHashKey) != 0 ||
+		len(agg.GroupBy) != 0 || len(agg.AggList) == 0 || len(agg.ProjectList) != 0 {
+		return false
+	}
+	for _, n := range []*plan.Node{agg, groups} {
+		if len(n.FilterList) != 0 || len(n.GroupingFlag) != 0 || len(n.OrderBy) != 0 ||
+			n.Limit != nil || n.Offset != nil || n.RankOption != nil || n.IsEnd || n.RollupFilter {
+			return false
+		}
+	}
+	scan := builder.qry.Nodes[groups.Children[0]]
+	if scan.NodeType != plan.Node_TABLE_SCAN || len(scan.BindingTags) != 1 {
+		return false
+	}
+	for _, key := range groups.GroupBy {
+		col := key.GetCol()
+		if col == nil || col.RelPos != scan.BindingTags[0] ||
+			!(types.T(key.Typ.Id).IsInteger() || types.T(key.Typ.Id).IsDecimal()) {
+			return false
+		}
+	}
+	for _, expr := range agg.AggList {
+		fn := expr.GetF()
+		if fn == nil || fn.Func == nil || len(fn.Args) != 1 || uint64(fn.Func.Obj)&function.Distinct != 0 ||
+			len(fn.AggConfig) != 0 || fn.AggConfigType != 0 {
+			return false
+		}
+		id, _ := function.DecodeOverloadID(fn.Func.Obj)
+		if id != function.MIN && id != function.MAX {
+			return false
+		}
+		col := fn.Args[0].GetCol()
+		if col == nil || col.RelPos != groups.BindingTags[0] || col.ColPos < 0 ||
+			int(col.ColPos) >= len(groups.GroupBy) || !equalPlanType(&fn.Args[0].Typ, &groups.GroupBy[col.ColPos].Typ) {
+			return false
+		}
+	}
+	return true
 }

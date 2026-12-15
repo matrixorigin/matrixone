@@ -223,9 +223,9 @@ a    b    c
 1    3    null
 drop table row01;
 select (2930,291201) > (2189,1212,3232);
-invalid input: two tuples have different length(2,3)
+Operand should contain 2 column(s)
 select (1,2,4,5) < (1,2,4);
-invalid input: two tuples have different length(4,3)
+Operand should contain 4 column(s)
 select (null,null,2893.323) = ()
 drop table if exists row01;
 SQL parser error: You have an error in your SQL syntax; check the manual that corresponds to your MatrixOne server version for the right syntax to use. syntax error at line 1 column 32 near ")
