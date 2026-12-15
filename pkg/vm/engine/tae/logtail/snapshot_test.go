@@ -437,6 +437,8 @@ func TestDatabaseRoutineCatalogRetention(t *testing.T) {
 	addCatalog(1, 1004, "mo_role")
 	addCatalog(2, 2001, catalog.MO_STORED_PROCEDURE)
 	addCatalog(1, 1005, "mo_role_privs")
+	addCatalog(1, 1006, "mo_user_grant")
+	addCatalog(2, 2006, "mo_user_grant")
 
 	recoveryPoint := types.BuildTS(40, 0)
 	snapshot := NewSnapshotInfo()
@@ -446,7 +448,7 @@ func TestDatabaseRoutineCatalogRetention(t *testing.T) {
 	pitr.database[100] = []types.TS{recoveryPoint}
 	pitr.databaseCatalogPitr = map[uint32]types.TS{1: recoveryPoint}
 	snapshotTables, pitrTables := meta.AccountToTableSnapshots(snapshot, pitr)
-	for _, tid := range []uint64{1001, 1002, 1003, 1004} {
+	for _, tid := range []uint64{1001, 1002, 1003, 1004, 1006} {
 		require.Equal(t, []types.TS{recoveryPoint}, snapshotTables[tid])
 		require.Equal(t, recoveryPoint, *pitrTables[tid])
 	}
@@ -454,13 +456,19 @@ func TestDatabaseRoutineCatalogRetention(t *testing.T) {
 	require.Empty(t, snapshotTables[1005])
 	require.True(t, pitrTables[1005].IsEmpty())
 	require.True(t, pitrTables[2001].IsEmpty())
+	require.Empty(t, snapshotTables[2006])
+	require.True(t, pitrTables[2006].IsEmpty())
 
 	require.NoError(t, meta.MergeTableInfo(snapshot, NewPitrInfo()))
 	require.NotContains(t, meta.tableIDIndex, uint64(2001))
+	require.NotContains(t, meta.tableIDIndex, uint64(2006))
 	require.NotContains(t, meta.tableIDIndex, uint64(1005))
 	require.Contains(t, meta.tableIDIndex, uint64(1001))
+	require.Contains(t, meta.tableIDIndex, uint64(1006))
 	require.NoError(t, meta.MergeTableInfo(NewSnapshotInfo(), pitr))
 	require.Contains(t, meta.tableIDIndex, uint64(1001))
+	require.Contains(t, meta.tableIDIndex, uint64(1006))
 	require.NoError(t, meta.MergeTableInfo(NewSnapshotInfo(), NewPitrInfo()))
 	require.NotContains(t, meta.tableIDIndex, uint64(1001))
+	require.NotContains(t, meta.tableIDIndex, uint64(1006))
 }

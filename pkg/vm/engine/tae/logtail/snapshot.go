@@ -193,7 +193,10 @@ func (table *tableInfo) isDatabaseRoutineCatalog() bool {
 	if table.dbID != catalog2.MO_CATALOG_ID {
 		return false
 	}
-	for _, name := range [...]string{catalog2.MO_STORED_PROCEDURE, "mo_user_defined_function", catalog2.MO_USER, "mo_role"} {
+	for _, name := range [...]string{
+		catalog2.MO_STORED_PROCEDURE, "mo_user_defined_function",
+		catalog2.MO_USER, "mo_role", "mo_user_grant",
+	} {
 		if table.pk == (types.Tuple{table.accountID, catalog2.MO_CATALOG, name}).ErrString(nil) {
 			return true
 		}

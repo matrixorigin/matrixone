@@ -18,6 +18,8 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
@@ -26,6 +28,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/embed"
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
 	"github.com/matrixorigin/matrixone/pkg/util/fault"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -136,6 +139,147 @@ func TestDatabaseRoutineRestore42(t *testing.T) {
 			check(routineReader, "select f()", "1")
 		})
 	}
+}
+
+func TestDatabaseRoutineRestore42AcrossGrantCatalogGC(t *testing.T) {
+	dataPath := t.TempDir()
+	cluster, err := embed.StartTestCluster(embed.WithCNCount(1), embed.WithDataPath(dataPath), embed.WithPreStart(func(op embed.ServiceOperator) {
+		switch op.ServiceType() {
+		case metadata.ServiceType_CN:
+			op.Adjust(func(c *embed.ServiceConfig) { c.CN.Frontend.SkipCheckUser = false })
+		case metadata.ServiceType_TN:
+			op.Adjust(func(c *embed.ServiceConfig) {
+				tn := c.TN_please_use_getTNServiceConfig
+				if tn == nil {
+					tn = c.TNCompatible
+				}
+				tn.GCCfg.ScanGCInterval.Duration = 2 * time.Second
+				tn.GCCfg.GCTTL.Duration = time.Millisecond
+				tn.GCCfg.GCInMemoryTTL.Duration = time.Millisecond
+				tn.Ckp.IncrementalInterval.Duration = 2 * time.Second
+			})
+		}
+	}))
+	if cluster != nil {
+		t.Cleanup(func() { require.NoError(t, cluster.Close()) })
+	}
+	require.NoError(t, err)
+	ctx := t.Context()
+	cn, err := cluster.GetCNService(0)
+	require.NoError(t, err)
+	open := func(user string) *sql.DB {
+		db, err := sql.Open("mysql", fmt.Sprintf("%s:111@tcp(127.0.0.1:%d)/", user, cn.GetServiceConfig().CN.Frontend.Port))
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, db.Close()) })
+		require.Eventually(t, func() bool { return db.PingContext(ctx) == nil }, time.Minute, 100*time.Millisecond)
+		return db
+	}
+	exec := func(db *sql.DB, statements ...string) {
+		t.Helper()
+		for _, statement := range statements {
+			_, err := db.ExecContext(ctx, statement)
+			require.NoError(t, err, statement)
+		}
+	}
+	query := func(db *sql.DB, statement string) string {
+		t.Helper()
+		var result string
+		require.NoError(t, db.QueryRowContext(ctx, statement).Scan(&result), statement)
+		return result
+	}
+	objects := func(db *sql.DB, table, column string) []string {
+		t.Helper()
+		rows, err := db.QueryContext(ctx, fmt.Sprintf("select object_name from metadata_scan('%s','%s') m", table, column))
+		require.NoError(t, err)
+		defer rows.Close()
+		var files []string
+		for rows.Next() {
+			var name string
+			require.NoError(t, rows.Scan(&name))
+			files = append(files, filepath.Join(dataPath, "s3", name))
+		}
+		require.NoError(t, rows.Err())
+		require.NotEmpty(t, files, table)
+		return files
+	}
+
+	sys := open("dump")
+	exec(sys, "create account routine_gc admin_name 'admin' identified by '111'")
+	tenant := open("routine_gc#admin#accountadmin")
+	exec(tenant, "create database routines", "create table routines.t(id int primary key)",
+		"insert into routines.t values (1)", "create procedure routines.p() 'begin select id from routines.t; end'",
+		"create function routines.f() returns int language sql as 'select id from t limit 1'")
+	account := query(sys, "select account_id from mo_catalog.mo_account where account_name = 'routine_gc'")
+	const userTable = "select rel_id from mo_catalog.mo_tables where reldatabase = 'mo_catalog' and relname = 'mo_user' and account_id = "
+	const grantTable = "select rel_id from mo_catalog.mo_tables where reldatabase = 'mo_catalog' and relname = 'mo_user_grant' and account_id = "
+	oldUserID := query(tenant, userTable+account)
+	oldGrantID := query(tenant, grantTable+account)
+	flushGrants := fmt.Sprintf("select mo_ctl('dn','flush','mo_catalog.mo_user_grant.%s')", account)
+	exec(sys, flushGrants)
+	oldGrantFiles := objects(tenant, "mo_catalog.mo_user_grant", "user_id")
+	exec(tenant, "create snapshot routines_past for database routines",
+		"drop procedure routines.p", "drop function routines.f()", "update routines.t set id = 2",
+		"create user probe identified by '111'")
+	exec(sys, flushGrants)
+	catalogID := query(tenant, "select reldatabase_id from mo_catalog.mo_tables where rel_id = "+oldGrantID)
+	exec(sys, fmt.Sprintf("select mo_ctl('dn','inspect','merge trigger -t %s.%s --kind l0 --l0-oneshot')", catalogID, oldGrantID))
+	require.Eventually(t, func() bool {
+		files := objects(tenant, "mo_catalog.mo_user_grant", "user_id")
+		for _, file := range oldGrantFiles {
+			if slices.Contains(files, file) {
+				return false
+			}
+		}
+		return true
+	}, 45*time.Second, 200*time.Millisecond, "grant compaction must retire the original objects")
+	exec(tenant, "create snapshot routines_rebuild for account routine_gc",
+		"restore account routine_gc{snapshot='routines_rebuild'}", "drop snapshot routines_rebuild")
+	require.NotEqual(t, oldUserID, query(tenant, userTable+account))
+	require.NotEqual(t, oldGrantID, query(tenant, grantTable+account))
+	for _, file := range oldGrantFiles {
+		require.FileExists(t, file)
+	}
+
+	// The database snapshot is now the only recovery point. Observe actual disk
+	// reclamation of a newer, unprotected object before checking the old grants.
+	exec(sys, "create database routine_gc_probe", "create table routine_gc_probe.t(id int primary key)",
+		"insert into routine_gc_probe.t values (1)", "select mo_ctl('dn','flush','routine_gc_probe.t')")
+	probeFiles := objects(sys, "routine_gc_probe.t", "id")
+	for _, file := range probeFiles {
+		require.FileExists(t, file)
+	}
+	exec(sys, "select mo_ctl('dn','checkpoint','')", "drop table routine_gc_probe.t")
+	waitForGC := func(files []string) {
+		t.Helper()
+		exec(sys, "select mo_ctl('dn','checkpoint','')")
+		require.EventuallyWithT(t, func(c *assert.CollectT) {
+			_, err := sys.ExecContext(ctx, "select mo_ctl('dn','diskcleaner','force_gc')")
+			if !assert.NoError(c, err) {
+				return
+			}
+			for _, file := range files {
+				assert.NoFileExists(c, file)
+			}
+		}, 3*time.Minute, 2*time.Second)
+	}
+	waitForGC(probeFiles)
+	for _, file := range oldGrantFiles {
+		require.FileExists(t, file)
+	}
+	require.Equal(t, "2", query(tenant, "select id from routines.t"))
+	exec(tenant, "restore database routines{snapshot='routines_past'}")
+	require.Equal(t, "1", query(tenant, "select id from routines.t"))
+	require.Equal(t, "1", query(tenant, "call routines.p()"))
+	conn, err := tenant.Conn(ctx)
+	require.NoError(t, err)
+	defer conn.Close()
+	_, err = conn.ExecContext(ctx, "use routines")
+	require.NoError(t, err)
+	var restored int
+	require.NoError(t, conn.QueryRowContext(ctx, "select f()").Scan(&restored))
+	require.Equal(t, 1, restored)
+	exec(tenant, "drop snapshot routines_past")
+	waitForGC(oldGrantFiles)
 }
 
 func killDatabaseRoutineRestore42(t *testing.T, ctx context.Context, writer *sql.DB, restore, barrier string) {
