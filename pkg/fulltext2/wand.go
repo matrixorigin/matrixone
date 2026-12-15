@@ -111,6 +111,28 @@ func (src termSource) nblk() int {
 	return src.dir.blockCount
 }
 
+// eachBlock decodes the term's doc IDs and capped tfs one block at a time into
+// docs and tfs (cap BlockSize) until fn returns false.
+func (src termSource) eachBlock(docs []int64, tfs []uint8, fn func(docs []int64, tfs []uint8) bool) {
+	if src.tp != nil {
+		for b := range src.tp.nblk() {
+			n := src.tp.fillBlock(b, docs, tfs)
+			if !fn(docs[:n], tfs[:n]) {
+				return
+			}
+		}
+		return
+	}
+	r := src.dir
+	for b := range r.blockCount {
+		block, _ := r.next()
+		n := fillBlockData(block.docs, block.prevDoc, min(BlockSize, src.df-b*BlockSize), docs, tfs)
+		if !fn(docs[:n], tfs[:n]) {
+			return
+		}
+	}
+}
+
 // eachBlockDocs decodes the term's doc IDs one block at a time into buf (cap
 // BlockSize) until fn returns false.
 func (src termSource) eachBlockDocs(buf []int64, fn func(docs []int64) bool) {

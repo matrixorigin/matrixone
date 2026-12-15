@@ -158,6 +158,36 @@ func (s *Segment) forEachPrefixPosting(prefix string, fn func(string, *termPosti
 	}
 }
 
+// forEachPrefixSource calls fn for every term starting with prefix whose postings
+// pass validation, as forEachPrefixPosting does, without decoding block metadata.
+// The term bytes are valid only during fn.
+func (s *Segment) forEachPrefixSource(prefix string, fn func([]byte, termSource)) error {
+	if s.dict == nil {
+		for _, term := range s.PrefixRange(prefix) {
+			if tp, ok := s.terms[term]; ok {
+				fn(unsafe.Slice(unsafe.StringData(term), len(term)), sourceOf(tp))
+			}
+		}
+		return nil
+	}
+	it, ok, err := s.dict.prefixIter(prefix)
+	if err != nil || !ok {
+		return err
+	}
+	defer func() { _ = it.Close() }()
+	for {
+		term, off := it.Current()
+		if dir, valid := s.validatedPhraseDirectoryAt(off); valid {
+			fn(term, termSource{dir: dir, df: dir.df, maxTf: dir.maxTf, minDocLen: dir.minDocLen})
+		}
+		if err := it.Next(); err == vellum.ErrIteratorDone {
+			return nil
+		} else if err != nil {
+			return err
+		}
+	}
+}
+
 // forEachTermInRange streams every term in the inclusive [lo,hi] range through fn
 // WITHOUT materializing the range as a []string the way rangeTerms does. For a
 // high-cardinality key an inequality's range IS most of that key's vocabulary,

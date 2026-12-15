@@ -360,6 +360,25 @@ func (gs *globalStats) idfFor(seg *Segment, term string, pl *termPostings) float
 	return idfSquared(gs.n, gs.df(term))
 }
 
+// dfBytes is df for a term held as bytes; only a term not yet cached is copied.
+func (gs *globalStats) dfBytes(term []byte) int {
+	gs.mu.Lock()
+	d, ok := gs.dfCache[string(term)]
+	gs.mu.Unlock()
+	if ok {
+		return d
+	}
+	return gs.df(string(term))
+}
+
+// idfForDFBytes is idfForDF for a term held as bytes.
+func (gs *globalStats) idfForDFBytes(seg *Segment, term []byte, df int) float64 {
+	if gs == nil {
+		return idfSquared(seg.N, df)
+	}
+	return idfSquared(gs.n, gs.dfBytes(term))
+}
+
 // idfForDF is idfFor for a caller that holds only the term's segment df.
 func (gs *globalStats) idfForDF(seg *Segment, term string, df int) float64 {
 	if gs == nil {

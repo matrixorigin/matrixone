@@ -18,6 +18,7 @@ import (
 	"math"
 	"math/bits"
 	"slices"
+	"sync"
 
 	"github.com/matrixorigin/matrixone/pkg/monlp/tokenizer"
 )
@@ -357,10 +358,12 @@ func (s *Segment) evalBoolean(q BoolQuery, algo ScoreAlgo, allow Membership, gs 
 		return nil
 	}
 	avgDocLen := gs.avgdl(s)
-	score := make([]float32, n)
+	ds := getDenseScratch(n)
+	defer putDenseScratch(ds)
+	score := ds.score
 
 	// MUST-NOT: presence only, into an exclusion bitset.
-	mustNot := newDocBitset(n)
+	mustNot := ds.bits(0)
 	for _, c := range q.mustNot {
 		if err := s.evalClauseInto(c, algo, avgDocLen, gs, false, func(ord int64, _ float32) {
 			mustNot.set(int(ord))
@@ -378,8 +381,8 @@ func (s *Segment) evalBoolean(q BoolQuery, algo ScoreAlgo, allow Membership, gs 
 
 	if len(q.must) > 0 {
 		// A candidate must satisfy EVERY MUST clause: count hits per doc (intersection).
-		mustHit := make([]int32, n)
-		touched := newDocBitset(n)
+		mustHit := ds.counts()
+		touched := ds.bits(1)
 		for _, c := range q.must {
 			if err := s.evalClauseInto(c, algo, avgDocLen, gs, true, func(ord int64, sc float32) {
 				score[ord] += sc
@@ -413,7 +416,7 @@ func (s *Segment) evalBoolean(q BoolQuery, algo ScoreAlgo, allow Membership, gs 
 	// lowers a row's score but does NOT exclude it (MySQL: "rated lower ... but not
 	// excluded, as with -"), so a row matching only a ~term is still a candidate, ranked
 	// low by its negative contribution — matching classic fulltext.
-	cand := newDocBitset(n)
+	cand := ds.bits(1)
 	for _, cs := range [][]clause{q.should, q.adjust} {
 		for _, c := range cs {
 			if err := s.evalClauseInto(c, algo, avgDocLen, gs, true, func(ord int64, sc float32) {
@@ -448,22 +451,26 @@ func (s *Segment) evalClauseInto(c clause, algo ScoreAlgo, avgDocLen float64, gs
 	w := c.weight
 	switch c.kind {
 	case clauseTerm:
-		pl, ok := s.lookup(c.terms[0])
+		src, ok := s.lookupSource(c.terms[0])
 		if !ok {
 			return nil
 		}
-		docs := pl.materializeDocIDs()
-		if !scored {
-			for _, ord := range docs {
-				emit(ord, 0)
+		var idf2 float64
+		if scored {
+			idf2 = gs.idfForDF(s, c.terms[0], src.df)
+		}
+		var docs [BlockSize]int64
+		var tfs [BlockSize]uint8
+		src.eachBlock(docs[:], tfs[:], func(d []int64, f []uint8) bool {
+			for i, ord := range d {
+				if !scored {
+					emit(ord, 0)
+					continue
+				}
+				emit(ord, w*s.scoreTerm(algo, float64(f[i]), idf2, ord, avgDocLen))
 			}
-			return nil
-		}
-		idf2 := gs.idfFor(s, c.terms[0], pl)
-		tfs := pl.materializeTfs()
-		for i, ord := range docs {
-			emit(ord, w*s.scoreTerm(algo, float64(tfs[i]), idf2, ord, avgDocLen))
-		}
+			return true
+		})
 	case clausePhrase:
 		var hits []docTf
 		if gs != nil {
@@ -481,7 +488,9 @@ func (s *Segment) evalClauseInto(c clause, algo ScoreAlgo, avgDocLen float64, gs
 		for _, hh := range hits {
 			emit(hh.ord, w*s.scoreTerm(algo, float64(hh.tf), idf2, hh.ord, avgDocLen))
 		}
-	default: // clausePrefix, clauseGroup: per-doc MAX needs a temp (evalClause applies weight)
+	case clausePrefix:
+		return s.evalPrefixInto(c, algo, avgDocLen, gs, scored, emit)
+	default: // clauseGroup: per-doc MAX needs a temp (evalClause applies weight)
 		m, err := s.evalClause(c, algo, avgDocLen, gs, scored)
 		if err != nil {
 			return err
@@ -490,6 +499,126 @@ func (s *Segment) evalClauseInto(c clause, algo ScoreAlgo, avgDocLen float64, gs
 			emit(ord, sc)
 		}
 	}
+	return nil
+}
+
+// denseScratch holds evalBoolean's per-document arrays for one segment, reused
+// across the segments of a query through a pool.
+type denseScratch struct {
+	n       int
+	score   []float32
+	mustHit []int32
+	bitsets [2]docBitset
+}
+
+var denseScratchPool = sync.Pool{New: func() any { return new(denseScratch) }}
+
+// getDenseScratch returns a scratch whose score array is n zeros.
+func getDenseScratch(n int) *denseScratch {
+	ds := denseScratchPool.Get().(*denseScratch)
+	ds.n = n
+	if cap(ds.score) < n {
+		ds.score = make([]float32, n)
+	} else {
+		ds.score = ds.score[:n]
+		clear(ds.score)
+	}
+	return ds
+}
+
+// bits returns the i-th bitset (0 or 1), all clear, covering n documents.
+func (ds *denseScratch) bits(i int) docBitset {
+	w := (ds.n + 63) / 64
+	if cap(ds.bitsets[i]) < w {
+		ds.bitsets[i] = make(docBitset, w)
+	} else {
+		ds.bitsets[i] = ds.bitsets[i][:w]
+		clear(ds.bitsets[i])
+	}
+	return ds.bitsets[i]
+}
+
+// counts returns n zero counters.
+func (ds *denseScratch) counts() []int32 {
+	if cap(ds.mustHit) < ds.n {
+		ds.mustHit = make([]int32, ds.n)
+	} else {
+		ds.mustHit = ds.mustHit[:ds.n]
+		clear(ds.mustHit)
+	}
+	return ds.mustHit
+}
+
+func putDenseScratch(ds *denseScratch) {
+	if cap(ds.score) <= maxScratchPoolDocs {
+		denseScratchPool.Put(ds)
+	}
+}
+
+// maxScratch is a per-document MAX over a clause's expansion in one segment.
+type maxScratch struct {
+	max  []float32
+	seen docBitset
+}
+
+var maxScratchPool = sync.Pool{New: func() any { return new(maxScratch) }}
+
+// maxScratchPoolDocs bounds the scratch kept in the pool, so one very large segment
+// does not leave a large buffer behind.
+const maxScratchPoolDocs = 1 << 20
+
+// evalPrefixInto emits a prefix clause's contribution, as evalClause computes it: per
+// document the MAX over expanded terms (the first of equal scores kept), then the
+// clause weight. Postings are read block by block into a per-document array.
+func (s *Segment) evalPrefixInto(c clause, algo ScoreAlgo, avgDocLen float64, gs *globalStats, scored bool, emit func(int64, float32)) error {
+	n := s.numDocs()
+	m := maxScratchPool.Get().(*maxScratch)
+	if len(m.max) < n {
+		m.max, m.seen = make([]float32, n), newDocBitset(n)
+	}
+	seen := m.seen[:(n+63)/64]
+	defer func() {
+		clear(seen)
+		if len(m.max) <= maxScratchPoolDocs {
+			maxScratchPool.Put(m)
+		}
+	}()
+	var docs [BlockSize]int64
+	var tfs [BlockSize]uint8
+	err := s.forEachPrefixSource(c.terms[0], func(t []byte, src termSource) {
+		var idf2 float64
+		if scored {
+			idf2 = gs.idfForDFBytes(s, t, src.df)
+		}
+		src.eachBlock(docs[:], tfs[:], func(d []int64, f []uint8) bool {
+			for i, ord := range d {
+				if !scored {
+					seen.set(int(ord))
+					continue
+				}
+				sc := s.scoreTerm(algo, float64(f[i]), idf2, ord, avgDocLen)
+				if !seen.get(int(ord)) || sc > m.max[ord] {
+					m.max[ord] = sc
+					seen.set(int(ord))
+				}
+			}
+			return true
+		})
+	})
+	if err != nil {
+		return err
+	}
+	w := c.weight
+	seen.forEach(func(ord int) {
+		var sc float32
+		if scored {
+			sc = m.max[ord]
+		}
+		if w != 1.0 {
+			sc *= w
+		}
+		emit(int64(ord), sc)
+	})
 	return nil
 }
 

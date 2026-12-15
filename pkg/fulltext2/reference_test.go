@@ -247,6 +247,7 @@ func refTextQueries(pkFilter bool) []refQuery {
 		"pre*", "+pre* w3", "+w3 -pre*", "wz*", "+w1 wz*", "+w1 -wz*",
 		"+(w1 w2) w3", "+w1 +(>w2 <w3)", ">w1 <w2", "+(~w1 w2)", "+w1 +w1",
 		`"w1 w2"`, `+"w1 w2" w3`, `+"w2 prea*"`, `"rep rep"`, `+"rep"`, "+w1 -(w2 w3)",
+		"w1 >pre*", "+w1 <pre*", "+w1 ~pre*", "+w2 >wz*", "+(pre* w5) w1",
 	}
 	var qs []refQuery
 	for _, p := range nl {
