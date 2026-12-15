@@ -150,10 +150,10 @@ func searchPitrTableWindows(
 			if event.at.Logical() != 0 {
 				next++
 			}
-			result[key] = appendRecoveryPolicyWindows(result[key], active, start, next-1, policies[name.account])
+			result[key] = appendRecoveryPolicyWindows(result[key], name, active, start, next-1, policies[name.account])
 			active, start = event.table, next
 		}
-		result[key] = appendRecoveryPolicyWindows(result[key], active, start, asOf, policies[name.account])
+		result[key] = appendRecoveryPolicyWindows(result[key], name, active, start, asOf, policies[name.account])
 		if len(result[key]) == 0 {
 			delete(result, key)
 		}
@@ -286,7 +286,7 @@ func groupRecoveryTableChanges(events []recoveryTableChange) []recoveryTableChan
 	return out
 }
 
-func appendRecoveryPolicyWindows(items []pitrItem, table recoveryTableIdentity, start, end int64, policies []recoveryPolicy) []pitrItem {
+func appendRecoveryPolicyWindows(items []pitrItem, name recoveryTableName, table recoveryTableIdentity, start, end int64, policies []recoveryPolicy) []pitrItem {
 	if table.physical == 0 || start > end {
 		return items
 	}
@@ -298,6 +298,10 @@ func appendRecoveryPolicyWindows(items []pitrItem, table recoveryTableIdentity, 
 				continue
 			}
 		case "table":
+			// RESTORE requires the bound names even if a rename preserves the IDs.
+			if name.db != policy.databaseName || name.table != policy.tableName {
+				continue
+			}
 			if table.physical != policy.objectID && table.logical != policy.objectID {
 				continue
 			}

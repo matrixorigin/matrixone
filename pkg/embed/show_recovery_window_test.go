@@ -19,6 +19,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -156,6 +157,117 @@ func TestPitrRecoveryWindowMatchesRestore(t *testing.T) {
 	})
 }
 
+func TestTablePitrRecoveryWindowRetainsBoundName(t *testing.T) {
+	RunSingleCNBaseClusterTests(t, func(cluster Cluster) {
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		cn, err := cluster.GetCNService(0)
+		require.NoError(t, err)
+		db := openRecoveryWindowDB(t, cn.GetServiceConfig().CN.Frontend.Port, "dump")
+		exec := func(query string) {
+			t.Helper()
+			_, err := db.ExecContext(ctx, query)
+			require.NoError(t, err, query)
+		}
+		point := func() time.Time {
+			t.Helper()
+			var raw string
+			require.NoError(t, db.QueryRowContext(ctx, "select now(6)").Scan(&raw))
+			at, err := time.Parse("2006-01-02 15:04:05.999999", raw)
+			require.NoError(t, err)
+			return at
+		}
+		restore := func(table, policy string, at time.Time) error {
+			_, err := db.ExecContext(ctx, fmt.Sprintf("restore database recovery_window_34635 table %s from pitr %s '%s'",
+				table, policy, at.In(time.Local).Format("2006-01-02 15:04:05.999999")))
+			return err
+		}
+		const tablePolicy, dbPolicy, accountPolicy = "rw34635_table", "rw34635_db", "rw34635_account"
+		cleanup := []string{
+			"drop pitr if exists " + tablePolicy,
+			"drop pitr if exists " + dbPolicy,
+			"drop pitr if exists " + accountPolicy,
+			"drop database if exists recovery_window_34635",
+		}
+		defer func() {
+			cleanupCtx, cancel := context.WithTimeout(context.Background(), time.Minute)
+			defer cancel()
+			for _, statement := range cleanup {
+				_, err := db.ExecContext(cleanupCtx, statement)
+				assert.NoError(t, err, statement)
+			}
+		}()
+		for _, statement := range cleanup {
+			exec(statement)
+		}
+		exec("set time_zone = '+00:00'")
+		exec("create database recovery_window_34635")
+		exec("create table recovery_window_34635.t (id int primary key)")
+		exec("create pitr " + tablePolicy + " for table recovery_window_34635 t range 1 'h'")
+		exec("create pitr " + dbPolicy + " for database recovery_window_34635 range 1 'h'")
+		exec("create pitr " + accountPolicy + " for account range 1 'h'")
+		exec("insert into recovery_window_34635.t values (11)")
+		beforeRename := point()
+		exec("rename table recovery_window_34635.t to recovery_window_34635.u")
+		exec("insert into recovery_window_34635.u values (12)")
+		renamed := point()
+
+		checkRenamed := func() {
+			for _, query := range recoveryWindowQueries("u") {
+				policies := readRecoveryWindowPolicies(t, ctx, db, query, "sys", "u")
+				assert.NotContains(t, policies, tablePolicy, query)
+				for _, policy := range []string{dbPolicy, accountPolicy} {
+					if windows := policies[policy]; assert.Len(t, windows, 1, query) {
+						assert.True(t, windows[0].covers(renamed) && windows[0].start.After(beforeRename), query)
+					}
+				}
+			}
+		}
+		checkRenamed()
+
+		exec("create table recovery_window_34635.t (id int primary key)")
+		recreated := point()
+		for _, query := range recoveryWindowQueries("t") {
+			windows := readRecoveryWindowPolicies(t, ctx, db, query, "sys", "t")[tablePolicy]
+			if assert.Len(t, windows, 1, query) {
+				assert.True(t, windows[0].covers(beforeRename) && windows[0].end.Before(renamed), query)
+			}
+		}
+		exec("drop table recovery_window_34635.t")
+		exec("alter table recovery_window_34635.u rename to t")
+		renamedBack := point()
+		exec("truncate table recovery_window_34635.t")
+		exec("insert into recovery_window_34635.t values (13)")
+		truncated := point()
+
+		checkRenamed()
+		for _, query := range recoveryWindowQueries("t") {
+			policies := readRecoveryWindowPolicies(t, ctx, db, query, "sys", "t")
+			windows := policies[tablePolicy]
+			if assert.NotEmpty(t, windows, query) {
+				for _, at := range []time.Time{beforeRename, renamedBack} {
+					assert.True(t, slices.ContainsFunc(windows, func(w observedRecoveryWindow) bool { return w.covers(at) }), "%s: %v not covered by %v", query, at, windows)
+				}
+				for _, w := range windows {
+					// TRUNCATE replaces the physical table and retires the old table policy.
+					assert.False(t, w.covers(renamed) || w.covers(recreated) || w.covers(truncated), "%s: borrowed table policy window %v", query, w)
+				}
+			}
+			for _, policy := range []string{dbPolicy, accountPolicy} {
+				assert.True(t, slices.ContainsFunc(policies[policy], func(w observedRecoveryWindow) bool { return w.covers(truncated) }), "%s: %s does not cover the truncated table", query, policy)
+			}
+		}
+		require.ErrorContains(t, restore("u", tablePolicy, renamed), "is not allowed to restore table recovery_window_34635.u")
+		require.NoError(t, restore("u", dbPolicy, renamed))
+		var ids string
+		require.NoError(t, db.QueryRowContext(ctx, "select group_concat(id order by id) from recovery_window_34635.u").Scan(&ids))
+		require.Equal(t, "11,12", ids)
+		require.NoError(t, restore("t", tablePolicy, beforeRename))
+		require.NoError(t, db.QueryRowContext(ctx, "select group_concat(id order by id) from recovery_window_34635.t").Scan(&ids))
+		require.Equal(t, "11", ids)
+	})
+}
+
 func openRecoveryWindowDB(t *testing.T, port int64, user string) *sql.DB {
 	t.Helper()
 	db, err := sql.Open("mysql", fmt.Sprintf("%s:111@tcp(127.0.0.1:%d)/", user, port))
@@ -185,13 +297,23 @@ func readPitrWindows(t *testing.T, ctx context.Context, db *sql.DB,
 	query, wantAccount, wantTable, wantPolicy string,
 ) []observedRecoveryWindow {
 	t.Helper()
+	policies := readRecoveryWindowPolicies(t, ctx, db, query, wantAccount, wantTable)
+	assert.Len(t, policies, 1, query)
+	assert.Contains(t, policies, wantPolicy, query)
+	return policies[wantPolicy]
+}
+
+func readRecoveryWindowPolicies(t *testing.T, ctx context.Context, db *sql.DB,
+	query, wantAccount, wantTable string,
+) map[string][]observedRecoveryWindow {
+	t.Helper()
 	rows, err := db.QueryContext(ctx, query)
 	require.NoError(t, err, query)
 	defer rows.Close()
 	columns, err := rows.Columns()
 	require.NoError(t, err)
 	require.Equal(t, []string{"RecoveryWindowLevel", "AccountName", "DatabaseName", "TableName", "RecoveryWindows"}, columns)
-	var windows []observedRecoveryWindow
+	policies := make(map[string][]observedRecoveryWindow)
 	var matches int
 	for rows.Next() {
 		var level, account, database, table, encoded string
@@ -212,16 +334,15 @@ func readPitrWindows(t *testing.T, ctx context.Context, db *sql.DB,
 		require.NoError(t, json.Unmarshal([]byte(strings.ReplaceAll(encoded, "'", "\"")), &values), query)
 		for _, value := range values {
 			assert.Equal(t, "pitr", value.Source, query)
-			assert.Equal(t, wantPolicy, value.Name, query)
 			start, err := time.ParseInLocation("2006-01-02 15:04:05.999999999", value.Start, time.Local)
 			require.NoError(t, err)
 			end, err := time.ParseInLocation("2006-01-02 15:04:05.999999999", value.End, time.Local)
 			require.NoError(t, err)
 			assert.False(t, end.Before(start), query)
-			windows = append(windows, observedRecoveryWindow{start, end})
+			policies[value.Name] = append(policies[value.Name], observedRecoveryWindow{start, end})
 		}
 	}
 	require.NoError(t, rows.Err())
 	assert.Equal(t, 1, matches, query)
-	return windows
+	return policies
 }
