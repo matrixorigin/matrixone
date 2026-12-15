@@ -35,8 +35,8 @@ import (
 
 func TestConsolidatedTenantEntriesKeepWriterProtocolGates(t *testing.T) {
 	require.Equal(t, "4.0.7", Handler.Metadata().Version)
-	require.Equal(t, uint32(66), Handler.Metadata().VersionOffset)
-	require.Len(t, tenantUpgEntries, 46)
+	require.Equal(t, uint32(67), Handler.Metadata().VersionOffset)
+	require.Len(t, tenantUpgEntries, 47)
 	require.Len(t, clusterUpgEntries, 20)
 	require.Equal(t, catalog.MO_BRANCH_ORIGIN, clusterUpgEntries[19].TableName)
 	require.Contains(t, upgradeInformationSchemaStatistics().UpgSql, "sub_part")
@@ -331,6 +331,11 @@ func TestInformationSchemaMetadataVisibilityUpgradeChecks(t *testing.T) {
 	require.Equal(t, catalog.MO_CATALOG, allocatorIndex.Schema)
 	require.Equal(t, "mo_iceberg_catalogs", allocatorIndex.TableName)
 	require.Contains(t, strings.ToLower(allocatorIndex.UpgSql), "create index catalog_id_allocator")
+	admission := addIcebergPublishAdmissionToken()
+	require.Equal(t, versions.ADD_COLUMN, admission.UpgType)
+	require.Equal(t, catalog.MO_CATALOG, admission.Schema)
+	require.Equal(t, "mo_iceberg_publish_jobs", admission.TableName)
+	require.Equal(t, "alter table mo_catalog.mo_iceberg_publish_jobs add column admission_token varchar(36)", admission.UpgSql)
 }
 
 func TestMoColumnsUnsignedBackfillPredicate(t *testing.T) {

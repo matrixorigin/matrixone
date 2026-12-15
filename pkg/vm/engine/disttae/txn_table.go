@@ -258,7 +258,7 @@ func (tbl *txnTable) Stats(ctx context.Context, sync bool) (*pb.StatsInfo, error
 	if err != nil || tbl.isLogicalView(ctx) {
 		return published, err
 	}
-	if published != nil && len(published.ByteRangeMap) > 0 && (tbl.db.op.IsSnapOp() || !tbl.getTxn().Readonly()) {
+	if published != nil && (len(published.ByteRangeMap) > 0 || published.JoinDistribution != nil) && (tbl.db.op.IsSnapOp() || !tbl.getTxn().Readonly()) {
 		published = transientTableStats(published, published.TableCnt)
 	}
 	if tbl.remoteWorkspace {
@@ -351,6 +351,7 @@ func transientTableStats(published *pb.StatsInfo, rows float64) *pb.StatsInfo {
 		}
 	}
 	stats.ByteRangeMap = nil
+	stats.JoinDistribution = nil
 	stats.TableName = ""
 	stats.TableCnt = rows
 	return &stats

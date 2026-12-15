@@ -31,6 +31,7 @@ import (
 	indexplugin "github.com/matrixorigin/matrixone/pkg/indexplugin"
 	planplugin "github.com/matrixorigin/matrixone/pkg/indexplugin/plan"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
+	"github.com/matrixorigin/matrixone/pkg/partitionservice"
 	lockpb "github.com/matrixorigin/matrixone/pkg/pb/lock"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/features"
@@ -483,6 +484,10 @@ func buildIrregularIndexValueChangeFiltersWithResolver(
 			continue
 		}
 
+		// Unchanged index values can still belong to a different partition.
+		for _, pos := range PartitionRoutingColumns(tableDef) {
+			columnSet[tableDef.Cols[pos].Name] = struct{}{}
+		}
 		columns := make([]string, 0, len(columnSet))
 		for _, column := range tableDef.Cols {
 			if _, ok := columnSet[column.Name]; ok {
@@ -1140,13 +1145,56 @@ func (builder *QueryBuilder) irregularMaintenanceSourceStep(indexdef *plan.Index
 func (builder *QueryBuilder) buildIrregularIndexDeleteMaintenance(bindCtx *BindContext) error {
 	tableDef := builder.irregularMaintTableDef
 
+	if !features.IsPartitioned(tableDef.FeatureFlag) {
+		return builder.buildIrregularIndexDeletes(bindCtx, tableDef.Indexes)
+	}
+	// The old PK identifies the posting but does not identify its partition.
+	// Scan and delete from the same physical relation so each matching row ID
+	// is consumed by its owning table, including after a partition-key move.
+	ctx := builder.GetContext()
+	proc := builder.compCtx.GetProcess()
+	storage := proc.GetPartitionService().GetStorage()
+	meta, found, err := storage.GetMetadata(ctx, tableDef.TblId, proc.GetTxnOperator())
+	if err != nil {
+		return err
+	}
+	if !found || len(meta.Partitions) == 0 {
+		return moerr.NewInternalErrorf(ctx, "missing partition metadata for %s", tableDef.Name)
+	}
+	for _, part := range meta.Partitions {
+		child, err := storage.GetTableDef(ctx, part.PartitionID, proc.GetTxnOperator())
+		if err != nil {
+			return err
+		}
+		var indexes []*IndexDef
+		for _, idx := range tableDef.Indexes {
+			if !idx.TableExist {
+				continue
+			}
+			slot := slices.IndexFunc(child.GetIndexes(), func(c *IndexDef) bool {
+				return partitionservice.SameIndexLayout(idx, c)
+			})
+			if slot < 0 {
+				return moerr.NewInternalErrorf(ctx, "partition %s has no matching component for index %s", part.Name, idx.IndexName)
+			}
+			indexes = append(indexes, child.Indexes[slot])
+		}
+		if err := builder.buildIrregularIndexDeletes(bindCtx, indexes); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (builder *QueryBuilder) buildIrregularIndexDeletes(bindCtx *BindContext, indexes []*IndexDef) error {
+
 	ivfIndexes := make(map[string]*MultiTableIndex)
 	ivfSourceSteps := make(map[string]int32)
 	// As in the insert path, a multi-column fulltext index is several IndexDefs
 	// over one index table; its stale entries must be dropped once, not once per
 	// indexed column.
 	seenFullTextTbls := make(map[string]bool)
-	for _, indexdef := range tableDef.Indexes {
+	for _, indexdef := range indexes {
 		if !indexdef.TableExist {
 			continue
 		}

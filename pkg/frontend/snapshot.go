@@ -32,6 +32,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/catalog/mvdefinition"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/pubsub"
+	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	indexplugin "github.com/matrixorigin/matrixone/pkg/indexplugin"
 	"github.com/matrixorigin/matrixone/pkg/pb/lock"
@@ -1160,6 +1161,16 @@ func doRestoreSnapshot(ctx context.Context, ses *Session, stmt *tree.RestoreSnap
 		}
 	}
 
+	viewCtx := ctx
+	if stmt.Level == tree.RESTORELEVELDATABASE && databaseRecreated {
+		// Routines before views: re-creating a view binds the functions it
+		// calls, in this uncommitted restore transaction.
+		if err = restoreDatabaseRoutineCatalogs(ctx, ses.GetService(), bh, dbName, snapshot.ts, toAccountId); err != nil {
+			return stats, err
+		}
+		viewCtx = withResolveUdfInCallerTxn(ctx)
+	}
+
 	if len(viewMap) > 0 {
 		var sortedView []string
 		if source != nil {
@@ -1172,7 +1183,7 @@ func doRestoreSnapshot(ctx context.Context, ses *Session, stmt *tree.RestoreSnap
 		}
 
 		if err = restoreViews(
-			ctx, ses, bh, snapshotName, viewMap, toAccountId, sortedView, false,
+			viewCtx, ses, bh, snapshotName, viewMap, toAccountId, sortedView, false,
 		); err != nil {
 			return
 		}
@@ -2527,7 +2538,7 @@ func recreateTable(
 	if err != nil {
 		if curAccountId == toAccountId && tblInfo.dbName != moCatalog &&
 			moerr.IsMoErrCode(err, moerr.ErrNoSuchTable) && !strings.Contains(err.Error(), tblInfo.tblName) {
-			return ensureRestoredIcebergAllocator(ctx, bh, tblInfo)
+			return repairRestoredIcebergCatalogSchema(ctx, bh, tblInfo)
 		}
 		return err
 	}
@@ -2535,7 +2546,7 @@ func recreateTable(
 	if err = recordRestoredBranchOrigin(ctx, bh, toAccountId, tblInfo.dbName, tblInfo.tblName, receipt); err != nil {
 		return err
 	}
-	return ensureRestoredIcebergAllocator(ctx, bh, tblInfo)
+	return repairRestoredIcebergCatalogSchema(ctx, bh, tblInfo)
 }
 
 func needSkipDb(dbName string) bool {
@@ -2812,7 +2823,8 @@ func getSqlForCreateSnapshot(ctx context.Context, snapshotId, snapshotName strin
 	if err != nil {
 		return "", err
 	}
-	return fmt.Sprintf(insertIntoMoSnapshots, snapshotId, snapshotName, ts, level, accountName, databaseName, tableName, objectId), nil
+	return fmt.Sprintf(insertIntoMoSnapshots, snapshotId, snapshotName, ts, level, accountName,
+		databaseName, sqlquote.EscapeString(tableName), objectId), nil
 }
 
 func getSqlForDropSnapshot(snapshotName string) string {
