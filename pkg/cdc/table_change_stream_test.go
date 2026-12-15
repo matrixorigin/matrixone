@@ -1483,10 +1483,10 @@ func TestTableChangeStream_BeginFailure(t *testing.T) {
 			h := newTableStreamHarness(t)
 			beginErr := moerr.NewInternalError(h.Context(), tc.message)
 			h.Sinker().setBeginError(beginErr)
-			tail := createTestBatch(t, h.MP(), types.BuildTS(100, 0), []int32{1})
-			h.SetCollectBatches([]changeBatch{
-				{insert: tail, hint: engine.ChangesHandle_Tail_done},
-				{hint: engine.ChangesHandle_Tail_done},
+			h.SetCollectFactory(func(_, end types.TS) (engine.ChangesHandle, error) {
+				return newImmediateChangesHandle([]changeBatch{
+					{insert: createTestBatch(t, h.MP(), end, []int32{1}), hint: engine.ChangesHandle_Tail_done},
+				}), nil
 			})
 
 			err := h.RunStream(h.NewActiveRoutine())
@@ -1494,9 +1494,16 @@ func TestTableChangeStream_BeginFailure(t *testing.T) {
 			require.ErrorIs(t, h.Sinker().Error(), beginErr)
 			require.Equal(t, tc.retryable, h.Stream().GetRetryable())
 			ops := h.Sinker().opsSnapshot()
-			require.Contains(t, ops, "begin")
-			require.NotContains(t, ops, "commit")
-			require.NotContains(t, ops, "rollback")
+			attempts := 1
+			if tc.retryable {
+				attempts += h.Stream().maxRetryCount
+			}
+			require.Len(t, h.CollectCallsSnapshot(), attempts)
+			expected := make([]string, 0, 3*attempts-1)
+			for range attempts - 1 {
+				expected = append(expected, "begin", "dummy", "clear")
+			}
+			require.Equal(t, append(expected, "begin", "dummy"), ops)
 			tracker := h.Stream().txnManager.GetTracker()
 			require.NotNil(t, tracker)
 			require.False(t, tracker.NeedsRollback())
