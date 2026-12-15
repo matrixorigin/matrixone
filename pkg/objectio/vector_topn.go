@@ -28,6 +28,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/perfcounter"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/metric"
 )
@@ -462,7 +463,11 @@ func SearchCachedRankedVectorTopN(
 	}
 	destination.CleanOnlyData()
 	if len(sels) != 0 {
-		if err := destination.Union(&keys, sels, mp); err != nil {
+		reads := perfcounter.ScanReads(ctx)
+		started := reads.Start()
+		err = destination.Union(&keys, sels, mp)
+		reads.End(perfcounter.MaterializeNS, started)
+		if err != nil {
 			op.Ranked.Reset()
 			return nil, nil, err
 		}

@@ -26,6 +26,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/malloc"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/fileservice/fscache"
+	"github.com/matrixorigin/matrixone/pkg/perfcounter"
 	metric "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
 )
 
@@ -356,7 +357,10 @@ func (i *IOEntry) readFrom(ctx context.Context, from io.Reader, allocator CacheD
 
 	r := io.LimitReader(from, i.Size)
 	LogEvent(ctx, str_io_readfull_begin)
+	reads := perfcounter.ScanReads(ctx)
+	started := reads.Start()
 	n, err := io.ReadFull(r, i.Data)
+	reads.End(perfcounter.DiskCacheReadNS, started)
 	LogEvent(ctx, str_io_readfull_end)
 	if err != nil {
 		return err
