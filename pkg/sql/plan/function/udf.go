@@ -596,7 +596,7 @@ func (u *Udf) GetRoutineCall() (*plan.RoutineCall, error) {
 		arguments[i] = type2PlanType(typ)
 	}
 	// A multi-value routine is bound to the call of one value: the call's
-	// return type is that value's, see BindPythonValue.
+	// return type is that value's, set by the binder (bindPythonUdf).
 	returnType := type2PlanType(body.ReturnDescriptors()[0].Type())
 	return &plan.RoutineCall{
 		ContractVersion:      udf.PythonPlanContractVersion,

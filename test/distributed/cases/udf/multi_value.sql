@@ -58,6 +58,15 @@ show create view v;
 select * from v order by a;
 prepare s1 from 'select sl_pair(a, b).total from t order by a';
 execute s1;
+-- a second EXECUTE reuses the compiled plan: it still picks its value
+execute s1;
+prepare s2 from 'select jq_pair(a).2 from t where a is not null order by a';
+execute s2;
+execute s2;
+deallocate prepare s2;
+-- EXPLAIN shows the value picked
+-- @regex("Output: __mo_jq_udf[(].*[)][.]2 ",true)
+explain verbose select jq_pair(a).2 from t;
 create or replace function sl_pair(x int, s varchar(10)) returns (sum bigint, label varchar(20)) language starlark as 'def sl_pair(x, s): return (x, s)' handler 'sl_pair';
 execute s1;
 select * from v order by a;

@@ -101,6 +101,32 @@ null  𝄀
 2  𝄀
 4  𝄀
 8
+execute s1;
+➤ sl_pair(a, b).total[-5,64,0]  𝄀
+null  𝄀
+2  𝄀
+4  𝄀
+8
+prepare s2 from 'select jq_pair(a).2 from t where a is not null order by a';
+execute s2;
+➤ jq_pair(a).2[12,10,0]  𝄀
+1  𝄀
+2  𝄀
+4
+execute s2;
+➤ jq_pair(a).2[12,10,0]  𝄀
+1  𝄀
+2  𝄀
+4
+deallocate prepare s2;
+explain verbose select jq_pair(a).2 from t;
+-- @regex("Output: __mo_jq_udf[(].*[)][.]2 ", true)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project[1] (cost=4.00 outcnt=4.00 selectivity=1.0000 dop=0 blockNum=1 rowsize=100.00)  𝄀
+  Output: __mo_jq_udf('{"definition_schema_version":1,"source":"[$x + 1, ($x | tostring)]","arg_names":["x"],"returns":[{"oid":23,"width":64,"scale":-1},{"oid":61,"width":10,"charset":3}]}', cast((null) AS VARCHAR), t.a).2  𝄀
+  ->  Table Scan[0] on udf_multi_value.t (cost=4.00 outcnt=4.00 selectivity=1.0000 dop=0 blockNum=1 rowsize=33.60)  𝄀
+        Output: t.a  𝄀
+        Table: 't' (0:'a') shuffle: hash(__mo_fake_pk_col)
 create or replace function sl_pair(x int, s varchar(10)) returns (sum bigint, label varchar(20)) language starlark as 'def sl_pair(x, s): return (x, s)' handler 'sl_pair';
 execute s1;
 invalid input: sl_pair has no value named total; its values are sum, label
