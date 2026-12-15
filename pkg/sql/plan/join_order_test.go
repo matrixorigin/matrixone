@@ -98,7 +98,9 @@ func TestBatchPairFilterEligibility(t *testing.T) {
 		{"cast(nextval('s') as signed) < 0", true},
 		{"cast(nextval('s') as signed) % 2 = 1", true},
 		{"rand() < 0.5e0", true},
-		{"cast(nextval('s') as signed) = l.o_orderkey", false},
+		{"cast(nextval('s') as signed) = l.o_orderkey", true},
+		{"cast(nextval('s') as signed) > r.o_orderkey", true},
+		{"cast(nextval('s') as signed) > cast(r.o_orderkey as tinyint)", false},
 		{"nextval('s') = nextval('s')", false},
 		{"nextval('s') = currval('s')", false},
 		{"cast(concat('bad', nextval('s')) as signed) < 0", false},
@@ -118,7 +120,8 @@ func TestBatchPairFilterEligibility(t *testing.T) {
 				}
 			}
 			require.Len(t, filters, 1)
-			require.Equal(t, tc.batch, CanBatchPairFilter(filters[0]))
+			_, ok := BatchPairFilterColumns(filters[0])
+			require.Equal(t, tc.batch, ok)
 		})
 	}
 }

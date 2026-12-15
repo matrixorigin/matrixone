@@ -84,6 +84,10 @@ select nextval('elim_seq') as v;
 select count(*) as n from src l left join (select k from src where cast(nextval('elim_seq') as signed)<0) r on l.k=r.k;
 select nextval('elim_seq') as v;
 
+-- An INT column must not narrow an unbounded BIGINT operand.
+create sequence wide_seq as bigint start 2147483648;
+select count(r.k) as kept from src l left join src r on l.k=r.k and cast(nextval('wide_seq') as signed)>r.k;
+
 -- Cross input batch boundaries and verify all persisted values.
 create sequence large_seq start 1;
 truncate table dst;
@@ -94,6 +98,10 @@ select currval('large_seq') as c, lastval() as l;
 -- 16,385 candidate pairs cross lookup and output boundaries. Key 3 is unmatched.
 create sequence hit_seq start 1;
 select count(*) as n, count(r.k) as kept from src l left join dst r on l.k=if(r.k<16385,1,2) and cast(nextval('hit_seq') as signed)%2=1;
+select nextval('hit_seq') as v;
+
+-- The right input has three rows, but key 1 participates in 16,384 pairs.
+select count(*) as n, count(r.k) as kept from dst l left join src r on if(l.k<16385,1,4)=r.k and cast(nextval('hit_seq') as signed)%2=r.k;
 select nextval('hit_seq') as v;
 
 -- The filter sees the final allocation, not the last value of each input batch.

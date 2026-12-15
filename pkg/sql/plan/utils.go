@@ -1820,6 +1820,13 @@ func decimal256IsZero(value types.Decimal256) bool {
 		value.B128_191 == 0 && value.B192_255 == 0
 }
 
+// integerDomainContains checks whether conversion preserves every source value.
+func integerDomainContains(target, source types.T) bool {
+	sw, ss, sok := integerTypeWidth(source)
+	tw, ts, tok := integerTypeWidth(target)
+	return sok && tok && (ss == ts && sw <= tw || !ss && ts && sw < tw)
+}
+
 // losslessIntegerCastInput proves that every cast in a chain preserves the
 // full domain of its original integer input, including round-trip casts.
 func losslessIntegerCastInput(expr *plan.Expr) (*plan.Expr, bool) {
@@ -1841,14 +1848,8 @@ func losslessIntegerCastInput(expr *plan.Expr) (*plan.Expr, bool) {
 	if current == nil || len(targets) == 0 {
 		return nil, false
 	}
-	sourceWidth, sourceSigned, sourceOK := integerTypeWidth(types.T(current.Typ.Id))
-	if !sourceOK {
-		return nil, false
-	}
 	for _, target := range targets {
-		width, signed, ok := integerTypeWidth(target)
-		if !ok || (signed == sourceSigned && width < sourceWidth) ||
-			(signed != sourceSigned && (!signed || width <= sourceWidth)) {
+		if !integerDomainContains(target, types.T(current.Typ.Id)) {
 			return nil, false
 		}
 	}

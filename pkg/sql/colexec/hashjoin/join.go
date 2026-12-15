@@ -116,6 +116,10 @@ func (hashJoin *HashJoin) Prepare(proc *process.Process) (err error) {
 
 	if hashJoin.NonEqCond != nil && len(ctr.joinBats) == 0 {
 		ctr.joinBats = make([]*batch.Batch, 2)
+		// Only regular outer joins visit every candidate pair.
+		if hashJoin.IsLeftOuter() || hashJoin.IsRightOuter() {
+			ctr.pairCols, ctr.batchPairs = plan2.BatchPairFilterColumns(hashJoin.NonEqCond)
+		}
 	}
 
 	if len(ctr.eqCondVecs) == 0 {
@@ -574,10 +578,8 @@ func (ctr *container) probe(hashJoin *HashJoin, proc *process.Process, result *v
 	}
 	var localAreas [8]outputArea
 	areas := ctr.outputAreas(localAreas[:0], ctr.checkBuildArea || ctr.checkProbeArea)
-	// Only regular outer joins visit every candidate pair. A byte-limited
-	// output can suspend mid-block, before all generated values are consumed.
-	batchPairs := residual && (hashJoin.IsLeftOuter() || hashJoin.IsRightOuter()) &&
-		ctr.outputTarget == 0 && len(areas) == 0 && plan2.CanBatchPairFilter(hashJoin.NonEqCond)
+	// Byte-limited output may suspend before consuming all generated values.
+	batchPairs := ctr.batchPairs && ctr.outputTarget == 0 && len(areas) == 0
 	var pairFilter vector.FunctionParameterWrapper[bool]
 	var next, count int
 	matches := func(row, idx1, idx2 int64) (bool, error) {
@@ -585,9 +587,11 @@ func (ctr *container) probe(hashJoin *HashJoin, proc *process.Process, result *v
 			return ctr.evalNonEqCondition(ctr.leftBat, row, proc, idx1, idx2)
 		}
 		if next == count {
-			count = ctr.pairBatchSize(outputLimit - resRowCnt)
-			ctr.joinBats[0].SetRowCount(count)
-			vec, err := ctr.nonEqCondExec.Eval(proc, ctr.joinBats[:1], nil)
+			if err := ctr.gatherPairs(row, idx1, idx2, outputLimit-resRowCnt, proc.Mp()); err != nil {
+				return false, err
+			}
+			count = ctr.joinBats[0].RowCount()
+			vec, err := ctr.nonEqCondExec.Eval(proc, ctr.joinBats, nil)
 			if err != nil {
 				return false, err
 			}
@@ -1170,24 +1174,58 @@ func (ctr *container) findPairLookups(n int) error {
 	return nil
 }
 
-// The caller has consumed the current hit from sels. Count it and the
-// remaining candidates in this lookup block. Reserve an output slot for
-// each miss without evaluating the predicate for that row.
-func (ctr *container) pairBatchSize(capacity int) int {
-	n := 1
-	if !ctr.probeHashOnPK {
-		n += len(ctr.sels)
-	}
-	for i := ctr.vsIdx; i < len(ctr.vs) && n < capacity; i++ {
-		if ctr.zvs[i] == 0 || ctr.vs[i] == 0 {
-			capacity--
-		} else if ctr.probeHashOnPK {
-			n++
-		} else {
-			n += len(ctr.mp.GetSels(ctr.vs[i] - 1))
+// Gather only referenced columns in the same order as probe. The current
+// match has already been popped from sels. Misses reserve output capacity
+// for NULL extension without consuming a generator value.
+func (ctr *container) gatherPairs(row, block, offset int64, capacity int, mp *mpool.MPool) error {
+	for side, cols := range ctr.pairCols {
+		for _, col := range cols {
+			ctr.joinBats[side].Vecs[col].ResetWithSameType()
 		}
 	}
-	return min(n, capacity)
+	n := 0
+	add := func(block, offset int64) error {
+		for _, col := range ctr.pairCols[0] {
+			if err := ctr.joinBats[0].Vecs[col].UnionOne(ctr.leftBat.Vecs[col], row, mp); err != nil {
+				return err
+			}
+		}
+		for _, col := range ctr.pairCols[1] {
+			if err := ctr.joinBats[1].Vecs[col].UnionOne(ctr.rightBats[block].Vecs[col], offset, mp); err != nil {
+				return err
+			}
+		}
+		n++
+		return nil
+	}
+	if err := add(block, offset); err != nil {
+		return err
+	}
+	sels := ctr.sels
+	for i := ctr.vsIdx; n < capacity; i++ {
+		for _, sel := range sels[:min(len(sels), capacity-n)] {
+			if err := add(ctr.locateBuildRow(int64(sel))); err != nil {
+				return err
+			}
+		}
+		if n == capacity || i == len(ctr.vs) {
+			break
+		}
+		row++
+		if ctr.zvs[i] == 0 || ctr.vs[i] == 0 {
+			capacity--
+			sels = nil
+		} else if ctr.probeHashOnPK {
+			if err := add(ctr.locateBuildRow(int64(ctr.vs[i] - 1))); err != nil {
+				return err
+			}
+		} else {
+			sels = ctr.mp.GetSels(ctr.vs[i] - 1)
+		}
+	}
+	ctr.joinBats[0].SetRowCount(n)
+	ctr.joinBats[1].SetRowCount(n)
+	return nil
 }
 
 func (ctr *container) evalNonEqCondition(bat *batch.Batch, row int64, proc *process.Process, idx1, idx2 int64) (bool, error) {

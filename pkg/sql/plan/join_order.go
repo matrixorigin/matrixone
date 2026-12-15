@@ -304,13 +304,25 @@ func (builder *QueryBuilder) markPredicatesNeverUnknown(left, right int32, predi
 	return true
 }
 
-// CanBatchPairFilter requires a single generator and no input columns.
+// BatchPairFilterColumns returns the fixed-width inputs needed for a single
+// generator on join candidates. Variable-width fanout can exceed the vector
+// area limit, so leave those inputs on the scalar path.
 // Multiple calls would change evaluation order. A fallible wrapper could
 // also hide the first pair's error behind a later sequence exhaustion.
-func CanBatchPairFilter(expr *plan.Expr) bool {
+func BatchPairFilterColumns(expr *plan.Expr) ([2][]int32, bool) {
+	var cols [2][]int32
 	generator := false
 	var visit func(*plan.Expr) bool
 	visit = func(e *plan.Expr) bool {
+		if col := e.GetCol(); col != nil {
+			if col.RelPos < 0 || col.RelPos > 1 || col.ColPos < 0 || !types.T(e.Typ.Id).IsFixedLen() {
+				return false
+			}
+			if !slices.Contains(cols[col.RelPos], col.ColPos) {
+				cols[col.RelPos] = append(cols[col.RelPos], col.ColPos)
+			}
+			return true
+		}
 		if lit := e.GetLit(); lit != nil {
 			return lit.Src == nil
 		}
@@ -321,7 +333,7 @@ func CanBatchPairFilter(expr *plan.Expr) bool {
 		id, overload := function.DecodeOverloadID(f.Func.Obj)
 		switch id {
 		case function.NEXTVAL, function.RANDOM, function.UUID:
-			if generator {
+			if generator || (id == function.NEXTVAL && (len(f.Args) != 1 || f.Args[0].GetLit() == nil)) {
 				return false
 			}
 			generator = true
@@ -335,13 +347,13 @@ func CanBatchPairFilter(expr *plan.Expr) bool {
 			target := types.T(e.Typ.Id)
 			sequenceCast := src == function.NEXTVAL && overload == 1 &&
 				(target == types.T_int64 || target == types.T_uint64)
-			return (sequenceCast || paginationCastConversionSafe(e) || paginationIntegerLiteralCastSafe(e)) && visit(f.Args[0])
+			return (sequenceCast || integerDomainContains(target, types.T(f.Args[0].Typ.Id)) || paginationIntegerLiteralCastSafe(e)) && visit(f.Args[0])
 		case function.MOD:
 			if len(f.Args) != 2 || !types.T(e.Typ.Id).IsInteger() ||
 				f.Args[1].GetLit() == nil || !isPositiveIntegerLiteral(f.Args[1].GetLit()) {
 				return false
 			}
-		case function.IFF, function.CASE, function.COALESCE:
+		case function.IFF, function.CASE, function.COALESCE, function.AND, function.OR:
 			return false
 		default:
 			if !paginationBooleanOperator(f.Func.ObjName) || function.EvaluationCountMatters(f.Func.Obj) {
@@ -355,7 +367,10 @@ func CanBatchPairFilter(expr *plan.Expr) bool {
 		}
 		return true
 	}
-	return visit(expr) && generator
+	if !visit(expr) || !generator {
+		return [2][]int32{}, false
+	}
+	return cols, true
 }
 
 // CanBatchProbeFilter accepts only probe-local, repeatable predicates.

@@ -111,9 +111,11 @@ type container struct {
 
 	nonEqCondExec colexec.ExpressionExecutor
 
-	joinBats []*batch.Batch
-	cfs1     []func(*vector.Vector, *vector.Vector, int64, int) error
-	cfs2     []func(*vector.Vector, *vector.Vector, int64, int) error
+	batchPairs bool
+	pairCols   [2][]int32
+	joinBats   []*batch.Batch
+	cfs1       []func(*vector.Vector, *vector.Vector, int64, int) error
+	cfs2       []func(*vector.Vector, *vector.Vector, int64, int) error
 
 	eqCondExecs []colexec.ExpressionExecutor
 	eqCondVecs  []*vector.Vector

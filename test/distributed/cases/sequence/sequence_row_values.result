@@ -146,6 +146,10 @@ select count(*) as n from src l left join (select k from src where cast(nextval(
 select nextval('elim_seq') as v;
 ➤ v[12,-1,0]  𝄀
 11
+create sequence wide_seq as bigint start 2147483648;
+select count(r.k) as kept from src l left join src r on l.k=r.k and cast(nextval('wide_seq') as signed)>r.k;
+➤ kept[-5,64,0]  𝄀
+3
 create sequence large_seq start 1;
 truncate table dst;
 insert into dst select result, nextval('large_seq'), currval('large_seq'), lastval() from generate_series(1,16385) g;
@@ -162,6 +166,12 @@ select count(*) as n, count(r.k) as kept from src l left join dst r on l.k=if(r.
 select nextval('hit_seq') as v;
 ➤ v[12,-1,0]  𝄀
 16386
+select count(*) as n, count(r.k) as kept from dst l left join src r on if(l.k<16385,1,4)=r.k and cast(nextval('hit_seq') as signed)%2=r.k;
+➤ n[-5,64,0]  ¦  kept[-5,64,0]  𝄀
+16385  ¦  8192
+select nextval('hit_seq') as v;
+➤ v[12,-1,0]  𝄀
+32771
 select count(*) as matches_found from (select distinct k,nextval('large_seq') as x from dst) d where x = currval('large_seq');
 ➤ matches_found[-5,64,0]  𝄀
 1
