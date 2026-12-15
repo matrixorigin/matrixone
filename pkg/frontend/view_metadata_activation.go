@@ -239,22 +239,27 @@ func validatePersistedViewRowForDerivedMode(ctx context.Context, dbName, relName
 	if len(createSQL) > viewMetadataActivationMaxDefBytes {
 		return plan2.ErrViewSchemaLimit
 	}
-	if strings.EqualFold(dbName, "information_schema") && strings.EqualFold(relName, "columns") {
+	if strings.EqualFold(dbName, "information_schema") {
 		stmt := createSQL
 		var viewData plan2.ViewData
 		if err := json.Unmarshal([]byte(createSQL), &viewData); err == nil && viewData.Stmt != "" {
 			stmt = viewData.Stmt
 		}
-		if _, ok := sysview.ViewMetadataColumnsDDL(stmt); !ok {
-			return moerr.NewNotSupported(ctx, "unsupported information_schema.COLUMNS system template for derived view metadata")
+		if strings.EqualFold(relName, "columns") {
+			if _, ok := sysview.ViewMetadataColumnsDDL(stmt); !ok {
+				return moerr.NewNotSupported(ctx, "unsupported information_schema.COLUMNS system template for derived view metadata")
+			}
+			return nil
 		}
-		return nil
-	}
-	if isKnownSystemMetadataView(dbName, relName) {
-		if strings.TrimSpace(createSQL) == "" {
-			return moerr.NewNotSupportedf(ctx, "system view %s.%s has empty definition", dbName, relName)
+		if sysview.IsTrustedInformationSchemaViewName(relName) {
+			if strings.TrimSpace(stmt) == "" {
+				return moerr.NewNotSupportedf(ctx, "system view %s.%s has empty definition", dbName, relName)
+			}
+			if !sysview.IsTrustedInformationSchemaViewDefinition(relName, stmt) {
+				return moerr.NewNotSupportedf(ctx, "unsupported system view %s.%s template for derived view metadata", dbName, relName)
+			}
+			return nil
 		}
-		return nil
 	}
 	return plan2.ValidateViewDefinitionForDerivedMode(ctx, dbName, relName, createSQL)
 }
@@ -262,28 +267,6 @@ func validatePersistedViewRowForDerivedMode(ctx context.Context, dbName, relName
 func isKnownSystemMetadataDatabase(database string, _ uint64) bool {
 	switch strings.ToLower(database) {
 	case "information_schema", "mo_catalog", "mysql", "system", "system_metrics", "mo_task", "mo_debug":
-		return true
-	default:
-		return false
-	}
-}
-
-func isKnownSystemMetadataView(dbName, relName string) bool {
-	if !strings.EqualFold(dbName, "information_schema") {
-		return false
-	}
-	switch strings.ToLower(relName) {
-	case "schemata", "tables", "views", "statistics", "table_constraints",
-		"key_column_usage", "referential_constraints", "check_constraints",
-		"collations", "collation_character_set_applicability", "character_sets",
-		"engines", "events", "files", "global_status", "global_variables",
-		"keywords", "partitions", "plugins", "processlist", "profiling",
-		"routines", "session_status", "session_variables", "table_privileges",
-		"triggers", "user_privileges", "columns_extensions", "tables_extensions",
-		"parameters", "column_privileges", "schema_privileges", "user_attributes",
-		"administrable_role_authorizations", "applicable_roles", "enabled_roles",
-		"role_column_grants", "role_routine_grants", "role_table_grants",
-		"view_routine_usage", "view_table_usage", "optimizer_trace":
 		return true
 	default:
 		return false

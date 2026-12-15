@@ -900,3 +900,33 @@ func TestInformationSchemaCurrentColumnsFiltersPhysicalIndexes(t *testing.T) {
 	require.Len(t, statements, 1)
 	statements[0].Free()
 }
+
+func TestTrustedInformationSchemaViewDefinitions(t *testing.T) {
+	for _, ddl := range InitInformationSchemaSysTables {
+		if !strings.HasPrefix(strings.ToUpper(strings.TrimSpace(ddl)), "CREATE VIEW ") {
+			continue
+		}
+		stmt, err := mysql.ParseOne(context.Background(), ddl, 1)
+		require.NoError(t, err)
+		createView, ok := stmt.(*tree.CreateView)
+		require.True(t, ok, ddl)
+		viewName := string(createView.Name.ObjectName)
+		stmt.Free()
+		if strings.EqualFold(viewName, "columns") {
+			continue
+		}
+		require.True(t, IsTrustedInformationSchemaViewName(viewName), "missing trusted name %s", viewName)
+		require.True(t, IsTrustedInformationSchemaViewDefinition(viewName, ddl), "missing trusted ddl %s", viewName)
+	}
+
+	require.True(t, IsTrustedInformationSchemaViewDefinition("views", InformationSchemaViewsLegacyDDL))
+	require.True(t, IsTrustedInformationSchemaViewDefinition("views", strings.Replace(InformationSchemaViewsDDL, "CREATE VIEW ", "CREATE OR REPLACE VIEW ", 1)))
+	require.True(t, IsTrustedInformationSchemaViewDefinition("tables", InformationSchemaTablesV41DDL))
+	require.True(t, IsTrustedInformationSchemaViewDefinition("partitions", InformationSchemaPartitionsRelease428DDL))
+
+	// Same-name unknown templates and unknown view names must be rejected.
+	require.False(t, IsTrustedInformationSchemaViewDefinition("views", "CREATE VIEW information_schema.VIEWS AS SELECT 1"))
+	require.False(t, IsTrustedInformationSchemaViewDefinition("tables", ""))
+	require.False(t, IsTrustedInformationSchemaViewName("custom_bad"))
+	require.False(t, IsTrustedInformationSchemaViewDefinition("custom_bad", InformationSchemaViewsDDL))
+}

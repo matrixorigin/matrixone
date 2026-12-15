@@ -399,9 +399,50 @@ func TestActivationAdminRoleAndSystemTemplateValidation(t *testing.T) {
 	})
 	require.ErrorContains(t, doAlterAccountViewMetadata(t.Context(), ses, "t1", "DERIVED"), "system administrator")
 
-	// Known information_schema system views pass with non-empty definition and fail if empty.
-	require.NoError(t, validatePersistedViewRowForDerivedMode(t.Context(), "information_schema", "views", "CREATE VIEW information_schema.VIEWS AS SELECT 1"))
+	// Known information_schema system views pass only with trusted templates and reject unknown/empty definitions.
+	require.NoError(t, validatePersistedViewRowForDerivedMode(t.Context(), "information_schema", "views", sysview.InformationSchemaViewsDDL))
+	require.NoError(t, validatePersistedViewRowForDerivedMode(t.Context(), "information_schema", "views", mustEncodeViewDataJSON(t, sysview.InformationSchemaViewsLegacyDDL, nil, nil)))
+	require.NoError(t, validatePersistedViewRowForDerivedMode(t.Context(), "information_schema", "tables", sysview.InformationSchemaTablesV41DDL))
+	require.NoError(t, validatePersistedViewRowForDerivedMode(t.Context(), "information_schema", "partitions", sysview.InformationSchemaPartitionsRelease428DDL))
+	require.ErrorContains(t, validatePersistedViewRowForDerivedMode(t.Context(), "information_schema", "views", "CREATE VIEW information_schema.VIEWS AS SELECT 1"), "unsupported system view information_schema.views template")
 	require.ErrorContains(t, validatePersistedViewRowForDerivedMode(t.Context(), "information_schema", "tables", "   "), "empty definition")
+
+	// Same-name unknown template in activation leaves mode unchanged (never updates view_metadata_version = 1).
+	ses.SetTenantInfo(&TenantInfo{
+		Tenant:        sysAccountName,
+		TenantID:      sysAccountID,
+		User:          rootName,
+		DefaultRole:   moAdminRoleName,
+		DefaultRoleID: moAdminRoleID,
+	})
+	bhUnknown := &backgroundExecTest{}
+	bhUnknown.init()
+	var updatedToDerived bool
+	unknownWrapper := &viewModeExecWrapper{
+		backgroundExecTest: bhUnknown,
+		onQuery: func(sql string) (*MysqlResultSet, error) {
+			if strings.Contains(sql, "update mo_catalog.mo_account set view_metadata_version = 1") {
+				updatedToDerived = true
+			}
+			if strings.Contains(sql, "from mo_catalog.mo_account where account_name") {
+				return newActivationAccountRowResultSet([][]interface{}{{uint64(10), "t1", uint64(0)}}), nil
+			}
+			if strings.Contains(sql, "select viewdef from mo_catalog.mo_tables") {
+				return newActivationViewDefResultSet("CREATE VIEW information_schema.VIEWS AS SELECT 1"), nil
+			}
+			if strings.Contains(sql, "from mo_catalog.mo_tables") {
+				return newActivationViewsPageResultSet([][]interface{}{
+					{uint64(50), "information_schema", "views", "CREATE VIEW information_schema.VIEWS AS SELECT 1"},
+				}), nil
+			}
+			return nil, nil
+		},
+	}
+	stubUnknown := gostub.StubFunc(&NewBackgroundExec, unknownWrapper)
+	errUnknown := doAlterAccountViewMetadata(t.Context(), ses, "t1", "DERIVED")
+	stubUnknown.Reset()
+	require.ErrorContains(t, errUnknown, "unsupported system view information_schema.views template")
+	require.False(t, updatedToDerived)
 
 	// Unknown view inside system database is NOT exempted and must pass user-view validation.
 	lower := int64(1)
