@@ -502,6 +502,10 @@ func funcExprExplain(ctx context.Context, funcExpr *plan.Function, Typ *plan.Typ
 			}
 		}
 		buf.WriteString(")")
+		if k := funcExpr.GetValueIndex(); k > 0 {
+			// f(x).k: the value the call picks
+			buf.WriteString("." + strconv.Itoa(int(k)))
+		}
 	case function.UNARY_ARITHMETIC_OPERATOR:
 		var opertator string
 		if funcExpr.Func.GetObjName() == "UNARY_PLUS" {

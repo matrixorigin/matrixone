@@ -1054,6 +1054,8 @@ func remapDbInExpr(expr tree.Expr, remap remapDbContext) {
 		remapDbInExpr(e.Expr, remap)
 	case *tree.VarExpr:
 		remapDbInExpr(e.Expr, remap)
+	case *tree.ValueOf:
+		remapDbInExpr(e.Call, remap)
 	case *tree.FuncExpr:
 		if name, ok := e.Func.FunctionReference.(*tree.UnresolvedName); ok {
 			if remap.collectFunctionName != nil {

@@ -371,7 +371,7 @@ func validInvocation() *udf.Invocation {
 				udf.PythonABIContract, udf.PythonAdapterVersion,
 				udf.PythonInlineArtifactDigest("add", "def add(ctx, value): return value"),
 				func() string { digest, _ := udf.PythonEnvironmentDigest(); return digest }(),
-				udf.PythonSDKVersion, []TypeDescriptor{argument}, argument,
+				udf.PythonSDKVersion, []TypeDescriptor{argument}, []TypeDescriptor{argument},
 			)
 			return fingerprint
 		}(),
@@ -721,7 +721,7 @@ func TestValidateDefinitionRejectsMalformedCurrentContractsBeforeRPC(t *testing.
 		}
 		ret, err := NewTypeDescriptor(definition.ReturnType)
 		require.NoError(t, err)
-		definition.DefinitionFingerprint, err = DefinitionFingerprint(definition.DefinitionSchemaVersion, definition.Handler, definition.Mode, definition.NullPolicy, definition.ABIContract, definition.AdapterVersion, definition.ArtifactDigest, definition.EnvironmentDigest, definition.SDKVersion, args, ret)
+		definition.DefinitionFingerprint, err = DefinitionFingerprint(definition.DefinitionSchemaVersion, definition.Handler, definition.Mode, definition.NullPolicy, definition.ABIContract, definition.AdapterVersion, definition.ArtifactDigest, definition.EnvironmentDigest, definition.SDKVersion, args, []TypeDescriptor{ret})
 		require.NoError(t, err)
 		require.ErrorContains(t, gateway.ValidateDefinition(context.Background(), definition), "cannot fit execution control")
 		require.Nil(t, gateway.conn, "reject before capability or validation RPC")
@@ -1506,4 +1506,29 @@ func TestChooseInputBatchBoundsEncodingAttemptsAndPropagatesErrors(t *testing.T)
 		require.ErrorIs(t, err, errArrowBatchTooLarge)
 		require.Zero(t, got.Rows)
 	})
+}
+
+func TestValidateValueSelection(t *testing.T) {
+	i64, vc := types.T_int64.ToType(), types.New(types.T_varchar, 20, 0)
+	require.NoError(t, validateValueSelection(&udf.Invocation{ReturnType: i64}))
+	require.Error(t, validateValueSelection(&udf.Invocation{ReturnType: i64, ValueIndex: 1}))
+	multi := []types.Type{i64, vc}
+	require.NoError(t, validateValueSelection(&udf.Invocation{ReturnType: vc, ReturnTypes: multi, ValueIndex: 2}))
+	require.Error(t, validateValueSelection(&udf.Invocation{ReturnType: vc, ReturnTypes: multi, ValueIndex: 1}))
+	require.Error(t, validateValueSelection(&udf.Invocation{ReturnType: vc, ReturnTypes: multi, ValueIndex: 3}))
+	require.Error(t, validateValueSelection(&udf.Invocation{ReturnType: vc, ReturnTypes: multi}))
+
+	returns, err := returnDescriptors(vc, multi)
+	require.NoError(t, err)
+	require.Len(t, returns, 2)
+	require.Equal(t, returns, multiReturns(returns))
+	require.Equal(t, 2, multiValueIndex(returns, 2))
+	single, err := returnDescriptors(i64, nil)
+	require.NoError(t, err)
+	require.Nil(t, multiReturns(single))
+	require.Zero(t, multiValueIndex(single, 2))
+	_, err = returnDescriptors(i64, []types.Type{i64})
+	require.Error(t, err)
+	_, err = returnDescriptors(i64, []types.Type{i64, types.New(types.T_decimal256, 60, 0)})
+	require.Error(t, err)
 }

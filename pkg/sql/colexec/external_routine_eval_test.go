@@ -923,3 +923,76 @@ func TestExternalRoutineEvalRenewsExpiringGroup(t *testing.T) {
 	require.NoError(t, e.attachInvocationGroupAt(different, "different", now))
 	require.NotEqual(t, renewed["group_id"], different["group_id"])
 }
+
+// testMultiValueRoutineCall is a call of value k (1-based) of a Python routine
+// that returns (bigint, varchar(20)), with the values the plan function holds.
+func testMultiValueRoutineCall(t *testing.T, k int) (*planpb.RoutineCall, *planpb.Function) {
+	t.Helper()
+	argument, err := function.NewPythonTypeDescriptor(types.T_int64.ToType())
+	require.NoError(t, err)
+	values := []function.ReturnValue{
+		function.NewReturnValue("", types.T_int64.ToType()),
+		function.NewReturnValue("", types.New(types.T_varchar, 20, 0)),
+	}
+	source := "def add(ctx, value): return (value, str(value))"
+	body := function.PythonRoutineBody{
+		DefinitionSchemaVersion: udf.PythonDefinitionSchemaVersion,
+		Handler:                 "add",
+		Source:                  source,
+		Mode:                    python.ModeScalar,
+		NullPolicy:              udf.NullCallHandler,
+		ABIContract:             udf.PythonABIContract,
+		AdapterVersion:          udf.PythonAdapterVersion,
+		ArtifactDigest:          udf.PythonInlineArtifactDigest("add", source),
+		EnvironmentDigest:       func() string { digest, _ := udf.PythonEnvironmentDigest(); return digest }(),
+		SDKVersion:              udf.PythonSDKVersion,
+		ArgTypes:                []function.PythonTypeDescriptor{argument},
+	}
+	require.NoError(t, body.SetReturnValues(values))
+	raw, err := json.Marshal(body)
+	require.NoError(t, err)
+	routine := &function.Udf{
+		FunctionID: 100, DatabaseID: 2, Revision: 7, NamespaceVersion: 9,
+		Language: udf.LanguagePython, Body: string(raw),
+	}
+	call, err := routine.GetRoutineCall()
+	require.NoError(t, err)
+	call.CallsiteId = "python/test"
+	f := &planpb.Function{ValueIndex: int32(k)}
+	for _, v := range values {
+		typ := v.Type()
+		f.ReturnTypes = append(f.ReturnTypes, &planpb.Type{Id: int32(typ.Oid), Width: typ.Width, Scale: typ.Scale, Charset: uint32(typ.Charset)})
+	}
+	selected := f.ReturnTypes[k-1]
+	call.ReturnType = *selected
+	return call, f
+}
+
+func TestExternalRoutineValueCall(t *testing.T) {
+	for _, k := range []int{1, 2} {
+		call, f := testMultiValueRoutineCall(t, k)
+		values := routineValuesOf(f)
+		require.Equal(t, k, values.index)
+		require.Len(t, values.types, 2)
+		require.NoError(t, validateRoutineValueCall(call, values))
+		// the fingerprint covers every value: a single-value reading fails
+		require.ErrorContains(t, validateRoutineCall(call), "fingerprint mismatch")
+	}
+	call, f := testMultiValueRoutineCall(t, 1)
+	values := routineValuesOf(f)
+	values.index = 3
+	require.ErrorContains(t, validateRoutineValueCall(call, values), "selects no value")
+	values = routineValuesOf(f)
+	call.ReturnType = *f.ReturnTypes[1]
+	require.ErrorContains(t, validateRoutineValueCall(call, values), "selects no value")
+	require.Equal(t, routineValues{}, routineValuesOf(&planpb.Function{}))
+
+	proc := testutil.NewProcess(t)
+	call, f = testMultiValueRoutineCall(t, 2)
+	evaluator, err := newExternalRoutineValueEval(proc, call, routineValuesOf(f), []ExpressionExecutor{
+		&externalRoutineTestExecutor{vector: vector.NewVec(types.T_int64.ToType(), proc.Mp())},
+	}, nil)
+	require.NoError(t, err)
+	require.Equal(t, types.T_varchar, evaluator.resultType.Oid)
+	evaluator.Free()
+}
