@@ -35,6 +35,9 @@ func (builder *QueryBuilder) buildGenerateSeries(tbl *tree.TableFunction, ctx *B
 	if len(exprs) == 0 {
 		return 0, moerr.NewInvalidArg(builder.GetContext(), "generate_series requires at least one argument", len(exprs))
 	}
+	if len(exprs) > 3 {
+		return 0, moerr.NewInvalidArg(builder.GetContext(), "generate_series accepts at most three arguments", len(exprs))
+	}
 
 	boundExprs, retTyp, err := bindGenerateSeriesArgs(builder.GetContext(), exprs)
 	if err != nil {
