@@ -24,6 +24,7 @@ import (
 	"io"
 	"net"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -33,16 +34,19 @@ import (
 	"github.com/DATA-DOG/go-sqlmock"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
+	mysql "github.com/matrixorigin/mysql"
 	"github.com/prashantv/gostub"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
 type fakeMySQLServer struct {
-	listener net.Listener
-	queries  chan string
-	errs     chan error
-	wg       sync.WaitGroup
+	listener              net.Listener
+	queries               chan string
+	errs                  chan error
+	wg                    sync.WaitGroup
+	reply                 func(string) uint16
+	rejectSecondHandshake uint16
 }
 
 // blockingTargetLockConnector gives target-lock tests a deterministic barrier:
@@ -124,13 +128,25 @@ func (r *singleValueRows) Next(dest []driver.Value) error {
 func startFakeMySQLServer(t *testing.T) *fakeMySQLServer {
 	t.Helper()
 
+	return startFakeMySQLServerWithReply(t, nil)
+}
+
+func startFakeMySQLServerWithReply(t *testing.T, reply func(string) uint16) *fakeMySQLServer {
+	return startFakeMySQLServerWithReconnect(t, reply, 0)
+}
+
+func startFakeMySQLServerWithReconnect(t *testing.T, reply func(string) uint16, rejectSecondHandshake uint16) *fakeMySQLServer {
+	t.Helper()
+
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 
 	server := &fakeMySQLServer{
-		listener: listener,
-		queries:  make(chan string, 4),
-		errs:     make(chan error, 1),
+		listener:              listener,
+		queries:               make(chan string, 16),
+		errs:                  make(chan error, 1),
+		reply:                 reply,
+		rejectSecondHandshake: rejectSecondHandshake,
 	}
 	server.wg.Add(1)
 	go server.serve()
@@ -156,14 +172,29 @@ func (s *fakeMySQLServer) addr(t *testing.T) (string, int) {
 func (s *fakeMySQLServer) serve() {
 	defer s.wg.Done()
 
-	conn, err := s.listener.Accept()
-	if err != nil {
-		if !errorsIsNetClosed(err) {
+	for connection := 1; ; connection++ {
+		conn, err := s.listener.Accept()
+		if err != nil {
+			if !errorsIsNetClosed(err) {
+				s.reportErr(err)
+			}
+			return
+		}
+		s.serveConnection(conn, connection)
+		if s.rejectSecondHandshake == 0 {
+			return
+		}
+	}
+}
+
+func (s *fakeMySQLServer) serveConnection(conn net.Conn, connection int) {
+	defer conn.Close()
+	if connection == 2 && s.rejectSecondHandshake != 0 {
+		if err := writeMySQLError(conn, 0, s.rejectSecondHandshake); err != nil {
 			s.reportErr(err)
 		}
 		return
 	}
-	defer conn.Close()
 
 	if err := writeMySQLPacket(conn, 0, mysqlHandshakePayload()); err != nil {
 		s.reportErr(err)
@@ -194,7 +225,25 @@ func (s *fakeMySQLServer) serve() {
 		case 0x01: // COM_QUIT
 			return
 		case 0x03: // COM_QUERY
-			s.queries <- string(payload[1:])
+			query := string(payload[1:])
+			s.queries <- query
+			if s.reply != nil {
+				if code := s.reply(query); code != 0 {
+					if err := writeMySQLError(conn, 1, code); err != nil {
+						s.reportErr(err)
+						return
+					}
+					continue
+				}
+			}
+			if s.rejectSecondHandshake != 0 && (strings.HasPrefix(query, "SELECT GET_LOCK(") ||
+				strings.HasPrefix(query, "SELECT RELEASE_LOCK(")) {
+				if err := writeMySQLLockResult(conn); err != nil {
+					s.reportErr(err)
+					return
+				}
+				continue
+			}
 			if err := writeMySQLOK(conn, 1); err != nil {
 				s.reportErr(err)
 				return
@@ -281,6 +330,23 @@ func writeMySQLPacket(conn net.Conn, sequence byte, payload []byte) error {
 
 func writeMySQLOK(conn net.Conn, sequence byte) error {
 	return writeMySQLPacket(conn, sequence, []byte{0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00})
+}
+
+func writeMySQLError(conn net.Conn, sequence byte, code uint16) error {
+	payload := binary.LittleEndian.AppendUint16([]byte{0xff}, code)
+	return writeMySQLPacket(conn, sequence, append(payload, "#HY000target rejected request"...))
+}
+
+func writeMySQLLockResult(conn net.Conn) error {
+	// One BIGINT column and one text-protocol row with the value 1.
+	column := []byte{3, 'd', 'e', 'f', 0, 0, 0, 1, 'v', 0, 12, 33, 0, 20, 0, 0, 0, 8, 0, 0, 0, 0, 0}
+	eof := []byte{0xfe, 0, 0, 2, 0}
+	for i, payload := range [][]byte{{1}, column, eof, {1, '1'}, eof} {
+		if err := writeMySQLPacket(conn, byte(i+1), payload); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func TestExecutor_BeginTx(t *testing.T) {
@@ -407,6 +473,43 @@ func TestExecutorTargetOwnershipLock(t *testing.T) {
 		require.NoError(t, executor.RollbackTx(context.Background()))
 		require.Equal(t, 2, checks)
 
+		mock.ExpectClose()
+		require.NoError(t, executor.Close())
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("busy BEGIN releases ownership before replay", func(t *testing.T) {
+		ctx := t.Context()
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		executor := &Executor{conn: db}
+
+		for attempt := 0; attempt < 2; attempt++ {
+			mock.ExpectQuery("SELECT GET_LOCK").
+				WithArgs(sqlmock.AnyArg(), targetLockPollSeconds).
+				WillReturnRows(sqlmock.NewRows([]string{"acquired"}).AddRow(1))
+			if attempt == 0 {
+				require.NoError(t, executor.AcquireTargetLock(ctx, "account/task/db/table",
+					func(context.Context) error { return nil }, nil))
+				busy := &mysql.MySQLError{Number: moerr.ErrAllCNServersBusy}
+				mock.ExpectBegin().WillReturnError(busy)
+				mock.ExpectQuery("SELECT RELEASE_LOCK").WithArgs(sqlmock.AnyArg()).
+					WillReturnRows(sqlmock.NewRows([]string{"released"}).AddRow(1))
+				err := executor.BeginTx(ctx)
+				var rejected *targetBeginBusyError
+				require.ErrorAs(t, err, &rejected)
+				require.ErrorIs(t, err, busy)
+				require.Nil(t, executor.tx)
+				require.Nil(t, executor.targetLockConn)
+				continue
+			}
+			mock.ExpectBegin()
+			require.NoError(t, executor.BeginTx(ctx))
+			mock.ExpectRollback()
+			mock.ExpectQuery("SELECT RELEASE_LOCK").WithArgs(sqlmock.AnyArg()).
+				WillReturnRows(sqlmock.NewRows([]string{"released"}).AddRow(1))
+			require.NoError(t, executor.RollbackTx(ctx))
+		}
 		mock.ExpectClose()
 		require.NoError(t, executor.Close())
 		require.NoError(t, mock.ExpectationsWereMet())
