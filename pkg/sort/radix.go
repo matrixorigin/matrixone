@@ -15,9 +15,11 @@
 package sort
 
 import (
+	"encoding/binary"
 	"math"
 	"slices"
 
+	"github.com/matrixorigin/matrixone/pkg/common/collation"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 )
@@ -29,10 +31,64 @@ const (
 	keyedMinRows = 16
 	// radixSamplePairs is the number of neighbour pairs checked for order.
 	radixSamplePairs = 512
+	// stringKeyLevels is how many 8-byte key levels a string run is sorted by before
+	// the rest of its ties go to the comparator.
+	stringKeyLevels = 8
+)
+
+// keyKind is how a column turns into sort keys.
+type keyKind uint8
+
+const (
+	noKeys keyKind = iota
+	// fixedKeys: one exact key per value (integer-like, decimal64, a float in SQL order).
+	fixedKeys
+	// decimal128Keys: the high and the low word, sorted as two stable passes.
+	decimal128Keys
+	// rawStringKeys and generalCIStringKeys: 8 bytes at a time of the bytes or of the
+	// utf8mb4_general_ci comparison key; runs of equal keys go to the next 8 bytes, and
+	// past stringKeyLevels to the comparator.
+	rawStringKeys
+	generalCIStringKeys
 )
 
 type radixInt interface {
 	~int8 | ~int16 | ~int32 | ~int64 | ~uint8 | ~uint16 | ~uint32 | ~uint64
+}
+
+// keyKindOf returns how typ is keyed and the width of its keys. A float has keys only
+// in SQL order; a string orders by its bytes unless SQL order uses its case-insensitive
+// collation, of which only utf8mb4_general_ci has prefix keys.
+func keyKindOf(typ types.Type, sqlOrder bool) (keyKind, uint) {
+	// typeswitch:partial low-precision floats and decimal256 keep the comparator sort
+	switch typ.Oid {
+	case types.T_int8, types.T_uint8:
+		return fixedKeys, 8
+	case types.T_int16, types.T_uint16, types.T_year, types.T_enum:
+		return fixedKeys, 16
+	case types.T_int32, types.T_uint32, types.T_date:
+		return fixedKeys, 32
+	case types.T_int64, types.T_uint64, types.T_datetime, types.T_time, types.T_timestamp, types.T_decimal64:
+		return fixedKeys, 64
+	case types.T_float32:
+		if sqlOrder {
+			return fixedKeys, 32
+		}
+	case types.T_float64:
+		if sqlOrder {
+			return fixedKeys, 64
+		}
+	case types.T_decimal128:
+		return decimal128Keys, 64
+	case types.T_char, types.T_varchar, types.T_blob, types.T_text, types.T_binary, types.T_varbinary, types.T_datalink:
+		if !sqlOrder || !types.IsCaseInsensitiveCollation(typ.Charset) {
+			return rawStringKeys, 64
+		}
+		if typ.Charset == types.CharsetUTF8 {
+			return generalCIStringKeys, 64
+		}
+	}
+	return noKeys, 0
 }
 
 // float32SQLKey maps v to a key whose unsigned order is SQL ascending order: -0 equals +0
@@ -66,30 +122,6 @@ func float64SQLKey(v float64) uint64 {
 	return b | 1<<63
 }
 
-// keyBits returns the width of vec's keys, 0 for a type without them. A float has keys
-// only in SQL order.
-func keyBits(oid types.T, sqlOrder bool) uint {
-	switch oid {
-	case types.T_int8, types.T_uint8:
-		return 8
-	case types.T_int16, types.T_uint16, types.T_year, types.T_enum:
-		return 16
-	case types.T_int32, types.T_uint32, types.T_date:
-		return 32
-	case types.T_int64, types.T_uint64, types.T_datetime, types.T_time, types.T_timestamp, types.T_decimal64:
-		return 64
-	case types.T_float32:
-		if sqlOrder {
-			return 32
-		}
-	case types.T_float64:
-		if sqlOrder {
-			return 64
-		}
-	}
-	return 0
-}
-
 // intBias is the bias that flips the sign bit of a signed type of bits, so that unsigned
 // key order is value order.
 func intBias(oid types.T, bits uint) uint64 {
@@ -106,6 +138,7 @@ func intBias(oid types.T, bits uint) uint64 {
 func fillKeys(dst []uint64, os []int64, vec *vector.Vector, desc, asc bool, bits uint) {
 	oid := vec.GetType().Oid
 	invert := desc && !asc
+	// typeswitch:partial the other floats have no keys; see keyKindOf
 	switch oid {
 	case types.T_float32:
 		fillFloat32Keys(dst, os, vector.MustFixedColNoTypeCheck[float32](vec), invert)
@@ -119,6 +152,7 @@ func fillKeys(dst []uint64, os []int64, vec *vector.Vector, desc, asc bool, bits
 	if invert {
 		flip = ^flip & mask
 	}
+	// typeswitch:partial decimal128 is keyed by fillDecimal128Keys; decimal256 has no keys
 	switch oid {
 	case types.T_int8:
 		fillIntKeys(dst, os, vector.MustFixedColNoTypeCheck[int8](vec), mask, flip)
@@ -182,15 +216,90 @@ func fillFloat64Keys(dst []uint64, os []int64, col []float64, invert bool) {
 	}
 }
 
+// fillDecimal128Keys writes the high word (sign bit flipped) or the low word of each
+// row's two's complement coefficient: sorting by the low word and then, stably, by the
+// high word orders the values. invert reverses the order.
+func fillDecimal128Keys(dst []uint64, os []int64, col []types.Decimal128, invert, high bool) {
+	for i, row := range os {
+		x := col[row]
+		k := x.B0_63
+		if high {
+			k = x.B64_127 ^ 1<<63
+		}
+		if invert {
+			k = ^k
+		}
+		dst[i] = k
+	}
+}
+
+// fillStringKeys writes key bytes [8*level, 8*level+8) of each row, zero padded: of its
+// bytes for rawStringKeys, of its utf8mb4_general_ci comparison key for
+// generalCIStringKeys. It reports whether any row has key bytes at 8*level; when none
+// has, the rows' keys gave no order at this level.
+func fillStringKeys(dst []uint64, os []int64, vec *vector.Vector, kind keyKind, invert bool, level int) bool {
+	data, area := vector.MustVarlenaRawData(vec)
+	var buf [8*stringKeyLevels + 3]byte
+	off := 8 * level
+	any := false
+	for i, row := range os {
+		v := data[row].GetByteSlice(area)
+		if kind == generalCIStringKeys {
+			v, _ = collation.UTF8MB4GeneralCI.KeyPrefix(buf[:0], v, off+8)
+		}
+		var b [8]byte
+		if len(v) > off {
+			copy(b[:], v[off:])
+			any = true
+		}
+		k := binary.BigEndian.Uint64(b[:])
+		if invert {
+			k = ^k
+		}
+		dst[i] = k
+	}
+	return any
+}
+
+// sortStringRuns sorts each run of equal level keys of os (keys holds them, os sorted by
+// them) by the next level, and past stringKeyLevels, for a short run, or when the next
+// level has no key bytes, by the comparator. Buffers are as for sortByKeyBuffers.
+func sortStringRuns(os []int64, keys, tmp []uint64, rows, tmpRows []uint32, vec *vector.Vector,
+	kind keyKind, desc, sqlOrder bool, level int) {
+	n := len(os)
+	for s := 0; s < n; {
+		e := s + 1
+		for e < n && keys[e] == keys[s] {
+			e++
+		}
+		if e-s > 1 {
+			run := os[s:e]
+			if e-s < keyedMinRows || level+1 >= stringKeyLevels ||
+				!fillStringKeys(keys[s:e], run, vec, kind, desc, level+1) {
+				sortVarlenaByCompare(desc, run, vec, sqlOrder)
+			} else {
+				var rr, tr []uint32
+				if rows != nil {
+					rr, tr = rows[s:e], tmpRows[s:e]
+				}
+				sortByKeyBuffers(run, keys[s:e], tmp[s:e], rr, tr, 64)
+				fillStringKeys(keys[s:e], run, vec, kind, desc, level+1)
+				sortStringRuns(run, keys[s:e], tmp[s:e], rr, tr, vec, kind, desc, sqlOrder, level+1)
+			}
+		}
+		s = e
+	}
+}
+
 // RadixScratchRows returns the lengths of ByVectorsScratch.RadixKeys and RadixRows that
 // sorting rows non-null rows of typ needs: zero when they are not radix sorted.
 func RadixScratchRows(typ types.Type, sqlOrder bool, rows int) (keys, rowIdx int) {
 	if rows < radixMinRows {
 		return 0, 0
 	}
-	bits := keyBits(typ.Oid, sqlOrder)
+	kind, bits := keyKindOf(typ, sqlOrder)
 	switch {
-	case bits == 0:
+	case kind == noKeys:
 		return 0, 0
 	case bits <= 32:
 		return 2 * rows, 0
@@ -201,8 +310,9 @@ func RadixScratchRows(typ types.Type, sqlOrder bool, rows int) (keys, rowIdx int
 
 // trySortByKeys sorts the non-null selectors os by vec with keys and reports whether it
 // did: a radix sort from radixMinRows rows, a comparison sort of packed keys from
-// keyedMinRows. It declines a type without keys, a small range, and a large range whose
-// sampled neighbours all rise or all fall (pdqsort finishes those in about one pass). A
+// keyedMinRows. It declines a type without keys, a small range, a large range whose
+// sampled neighbours all rise or all fall (pdqsort finishes those in about one pass); os
+// is unchanged when it declines. A
 // large range uses scratch, or allocates when scratch is nil; it declines when scratch is
 // smaller than RadixScratchRows.
 func trySortByKeys(desc bool, os []int64, vec *vector.Vector, sqlOrder bool, scratch *ByVectorsScratch) bool {
@@ -210,43 +320,76 @@ func trySortByKeys(desc bool, os []int64, vec *vector.Vector, sqlOrder bool, scr
 	if n < keyedMinRows {
 		return false
 	}
-	bits := keyBits(vec.GetType().Oid, sqlOrder)
-	if bits == 0 {
+	kind, bits := keyKindOf(*vec.GetType(), sqlOrder)
+	if kind == noKeys {
 		return false
 	}
-	if n < radixMinRows {
-		var keys, packed [radixMinRows]uint64
-		fillKeys(keys[:n], os, vec, desc, false, bits)
-		switch keysOrder(keys[:n]) {
-		case keysAscending:
-		case keysDescending:
-			slices.Reverse(os)
-		default:
-			sortPackedKeys(os, keys[:n], bits, packed[:n])
-		}
-		return true
-	}
-	if radixInputOrdered(os, vec, bits) {
-		return false
-	}
-	nk, nr := RadixScratchRows(*vec.GetType(), sqlOrder, n)
-	var keys []uint64
-	var rows []uint32
-	if scratch == nil {
-		keys, rows = make([]uint64, nk), make([]uint32, nr)
+	var keys, tmp []uint64
+	var rows, tmpRows []uint32
+	if n <= 256 {
+		var small [512]uint64
+		keys, tmp = small[:n], small[n:2*n]
+	} else if n < radixMinRows {
+		var medium [2 * radixMinRows]uint64
+		keys, tmp = medium[:n], medium[n:2*n]
 	} else {
-		if cap(scratch.RadixKeys) < nk || cap(scratch.RadixRows) < nr {
+		if inputOrdered(kind, os, vec, bits) {
 			return false
 		}
-		keys, rows = scratch.RadixKeys[:nk], scratch.RadixRows[:nr]
+		nk, nr := RadixScratchRows(*vec.GetType(), sqlOrder, n)
+		var kb []uint64
+		var rb []uint32
+		if scratch == nil {
+			kb, rb = make([]uint64, nk), make([]uint32, nr)
+		} else {
+			if cap(scratch.RadixKeys) < nk || cap(scratch.RadixRows) < nr {
+				return false
+			}
+			kb, rb = scratch.RadixKeys[:nk], scratch.RadixRows[:nr]
+		}
+		keys, tmp = kb[:n], kb[n:]
+		if nr > 0 {
+			rows, tmpRows = rb[:n], rb[n:]
+		}
 	}
-	fillKeys(keys[:n], os, vec, desc, false, bits)
-	if bits <= 32 {
-		radixSortPacked(os, keys[:n], keys[n:], bits)
-	} else {
-		radixSortWide(os, keys[:n], keys[n:], rows[:n], rows[n:], bits)
+	switch kind {
+	case fixedKeys:
+		fillKeys(keys, os, vec, desc, false, bits)
+		sortByKeyBuffers(os, keys, tmp, rows, tmpRows, bits)
+	case decimal128Keys:
+		col := vector.MustFixedColNoTypeCheck[types.Decimal128](vec)
+		fillDecimal128Keys(keys, os, col, desc, false)
+		sortByKeyBuffers(os, keys, tmp, rows, tmpRows, 64)
+		fillDecimal128Keys(keys, os, col, desc, true)
+		sortByKeyBuffers(os, keys, tmp, rows, tmpRows, 64)
+	default:
+		fillStringKeys(keys, os, vec, kind, desc, 0)
+		sortByKeyBuffers(os, keys, tmp, rows, tmpRows, 64)
+		fillStringKeys(keys, os, vec, kind, desc, 0)
+		sortStringRuns(os, keys, tmp, rows, tmpRows, vec, kind, desc, sqlOrder, 0)
 	}
 	return true
+}
+
+// sortByKeyBuffers stably sorts os by keys (keys[i] is os[i]'s key, ascending unsigned
+// order). tmp has len(os) elements; rows and tmpRows too when bits > 32 and len(os) >=
+// radixMinRows. Ordered or strictly reversed keys need one pass.
+func sortByKeyBuffers(os []int64, keys, tmp []uint64, rows, tmpRows []uint32, bits uint) {
+	switch keysOrder(keys) {
+	case keysAscending:
+		return
+	case keysDescending:
+		slices.Reverse(os)
+		return
+	}
+	switch {
+	case len(os) < radixMinRows:
+		sortPackedKeys(os, keys, bits, tmp)
+	case bits <= 32:
+		radixSortPacked(os, keys, tmp, bits)
+	default:
+		radixSortWide(os, keys, tmp, rows, tmpRows, bits)
+	}
 }
 
 const (
@@ -271,11 +414,12 @@ func keysOrder(keys []uint64) int {
 	return keysDescending
 }
 
-// radixInputOrdered reports whether radixSamplePairs neighbour pairs of os at
-// pseudo-random positions all keep or all reverse the ascending key order.
-func radixInputOrdered(os []int64, vec *vector.Vector, bits uint) bool {
+// inputOrdered reports whether radixSamplePairs neighbour pairs of os at pseudo-random
+// positions keep the ascending order of vec's keys (a string's first 8 key bytes) or
+// reverse it, with at least one pair that is not equal.
+func inputOrdered(kind keyKind, os []int64, vec *vector.Vector, bits uint) bool {
 	var rows [2 * radixSamplePairs]int64
-	var keys [2 * radixSamplePairs]uint64
+	var keys, low [2 * radixSamplePairs]uint64
 	x := uint64(len(os))*0x9e3779b97f4a7c15 | 1
 	for k := 0; k < radixSamplePairs; k++ {
 		x ^= x << 13
@@ -284,16 +428,29 @@ func radixInputOrdered(os []int64, vec *vector.Vector, bits uint) bool {
 		i := int(x % uint64(len(os)-1))
 		rows[2*k], rows[2*k+1] = os[i], os[i+1]
 	}
-	fillKeys(keys[:], rows[:], vec, false, true, bits)
+	switch kind {
+	case fixedKeys:
+		fillKeys(keys[:], rows[:], vec, false, true, bits)
+	case decimal128Keys:
+		col := vector.MustFixedColNoTypeCheck[types.Decimal128](vec)
+		fillDecimal128Keys(keys[:], rows[:], col, false, true)
+		fillDecimal128Keys(low[:], rows[:], col, false, false)
+	default:
+		fillStringKeys(keys[:], rows[:], vec, kind, false, 0)
+	}
 	var rises, falls int
-	for k := 0; k < radixSamplePairs; k++ {
-		if keys[2*k] < keys[2*k+1] {
+	for k := 0; k < 2*radixSamplePairs; k += 2 {
+		a, b := keys[k], keys[k+1]
+		if a == b {
+			a, b = low[k], low[k+1]
+		}
+		if a < b {
 			rises++
-		} else if keys[2*k] > keys[2*k+1] {
+		} else if a > b {
 			falls++
 		}
 	}
-	return rises == 0 || falls == 0
+	return (rises == 0) != (falls == 0)
 }
 
 // sortPackedKeys sorts os (fewer than 2^32 rows) by keys with a comparison sort of key and

@@ -429,37 +429,7 @@ func sortByVector(
 			genericSort(col, os, uuidGreater)
 		}
 	case types.T_char, types.T_varchar, types.T_blob, types.T_text, types.T_binary, types.T_varbinary, types.T_datalink:
-		data, area := vector.MustVarlenaRawData(vec)
-		col := struct {
-			data []types.Varlena
-			area []byte
-		}{data: data, area: area}
-		if sqlOrder && types.IsCaseInsensitiveCollation(vec.GetType().Charset) {
-			// Case-insensitive collations must use the same resolved ORDER BY
-			// comparison domain as top/merge comparison and peer partitioning.
-			// The legacy byte comparator remains the fast path for all other
-			// string types, and physical/storage callers pass sqlOrder=false.
-			compare := types.StringOrderCompare(*vec.GetType())
-			if !desc {
-				genericSort(col, os, func(v struct {
-					data []types.Varlena
-					area []byte
-				}, i, j int64) bool {
-					return compare(v.data[i].GetByteSlice(v.area), v.data[j].GetByteSlice(v.area)) < 0
-				})
-			} else {
-				genericSort(col, os, func(v struct {
-					data []types.Varlena
-					area []byte
-				}, i, j int64) bool {
-					return compare(v.data[i].GetByteSlice(v.area), v.data[j].GetByteSlice(v.area)) > 0
-				})
-			}
-		} else if !desc {
-			genericSort(col, os, varlenaLess)
-		} else {
-			genericSort(col, os, varlenaGreater)
-		}
+		sortVarlenaByCompare(desc, os, vec, sqlOrder)
 	case types.T_array_float32:
 		col := vector.MustArrayCol[float32](vec)
 		if !desc {
@@ -1300,5 +1270,42 @@ func reverseRange(a, b int, os []int64) {
 		os[i], os[j] = os[j], os[i]
 		i++
 		j--
+	}
+}
+
+// sortVarlenaByCompare sorts the non-null selectors os of a string vector with its
+// comparator: the resolved collation in SQL order for a case-insensitive collation, the
+// bytes otherwise.
+func sortVarlenaByCompare(desc bool, os []int64, vec *vector.Vector, sqlOrder bool) {
+	data, area := vector.MustVarlenaRawData(vec)
+	col := struct {
+		data []types.Varlena
+		area []byte
+	}{data: data, area: area}
+	if sqlOrder && types.IsCaseInsensitiveCollation(vec.GetType().Charset) {
+		// Case-insensitive collations must use the same resolved ORDER BY
+		// comparison domain as top/merge comparison and peer partitioning.
+		// The legacy byte comparator remains the fast path for all other
+		// string types, and physical/storage callers pass sqlOrder=false.
+		compare := types.StringOrderCompare(*vec.GetType())
+		if !desc {
+			genericSort(col, os, func(v struct {
+				data []types.Varlena
+				area []byte
+			}, i, j int64) bool {
+				return compare(v.data[i].GetByteSlice(v.area), v.data[j].GetByteSlice(v.area)) < 0
+			})
+		} else {
+			genericSort(col, os, func(v struct {
+				data []types.Varlena
+				area []byte
+			}, i, j int64) bool {
+				return compare(v.data[i].GetByteSlice(v.area), v.data[j].GetByteSlice(v.area)) > 0
+			})
+		}
+	} else if !desc {
+		genericSort(col, os, varlenaLess)
+	} else {
+		genericSort(col, os, varlenaGreater)
 	}
 }

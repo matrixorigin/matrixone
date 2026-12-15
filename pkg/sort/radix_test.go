@@ -19,7 +19,9 @@ import (
 	"math"
 	"math/rand"
 	"testing"
+	"unicode/utf8"
 
+	"github.com/matrixorigin/matrixone/pkg/common/collation"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -248,6 +250,188 @@ func TestSortByKeysAllocations(t *testing.T) {
 				}
 			}
 			require.Equal(t, want, run(nil), "%s n=%d without scratch", oid, n)
+			vec.Free(mp)
+		}
+	}
+}
+
+// radixTestString builds a value from pieces that stress utf8mb4_general_ci: case, accents,
+// expansions it does not make (ß), CJK, a supplementary character, characters lighter
+// than space, inner and trailing spaces, and lengths past stringPrefixBytes.
+func radixTestString(r *rand.Rand) string {
+	pieces := []string{"a", "A", "b", "B", "z", "é", "É", "e", "ß", "ss", "中", "文", "😀", " ", "  ", "\t", "\x01", "0", "9", "-", "_", "doc-", "\xff", "\xc3"}
+	var b []byte
+	for k := r.Intn(14); k > 0; k-- {
+		b = append(b, pieces[r.Intn(len(pieces))]...)
+	}
+	return string(b)
+}
+
+func radixStringVector(t *testing.T, mp *mpool.MPool, charset uint8, n, nullEvery int, gen func(i int) string) *vector.Vector {
+	typ := types.New(types.T_varchar, 255, 0)
+	typ.Charset = charset
+	vec := vector.NewVec(typ, mp)
+	for i := 0; i < n; i++ {
+		require.NoError(t, vector.AppendBytes(vec, []byte(gen(i)), nullEvery > 0 && i%nullEvery == 0, mp))
+	}
+	return vec
+}
+
+// TestStringPrefixKeysAgreeWithCompare: the string keys of levels 0..2, taken in order,
+// never order two values against their comparator, in both directions.
+func TestStringPrefixKeysAgreeWithCompare(t *testing.T) {
+	mp := mpool.MustNewZero()
+	r := rand.New(rand.NewSource(7))
+	for _, charset := range []uint8{types.CharsetUTF8, types.CharsetUTF8MB4Bin, types.CharsetBinary} {
+		const n, levels = 3000, 3
+		vec := radixStringVector(t, mp, charset, n, 0, func(int) string { return radixTestString(r) })
+		kind, _ := keyKindOf(*vec.GetType(), true)
+		require.NotEqual(t, noKeys, kind)
+		os := make([]int64, n)
+		for i := range os {
+			os[i] = int64(i)
+		}
+		for _, desc := range []bool{false, true} {
+			var keys [levels][]uint64
+			for l := range keys {
+				keys[l] = make([]uint64, n)
+				fillStringKeys(keys[l], os, vec, kind, desc, l)
+			}
+			compare, err := vector.NewSQLCompare(*vec.GetType(), desc, false)
+			require.NoError(t, err)
+			rows := vector.NewSQLColumn(vec)
+			for k := 0; k < 200000; k++ {
+				i, j := r.Intn(n), r.Intn(n)
+				for l := 0; l < levels; l++ {
+					if keys[l][i] != keys[l][j] {
+						if keys[l][i] < keys[l][j] {
+							require.Negative(t, compare(rows, int64(i), rows, int64(j)),
+								"charset %d desc %v level %d: %q before %q", charset, desc, l, vec.GetStringAt(i), vec.GetStringAt(j))
+						}
+						break
+					}
+				}
+			}
+		}
+		vec.Free(mp)
+	}
+}
+
+// TestGeneralCIKeyPrefix: KeyPrefix is the leading bytes of Key for valid UTF-8.
+func TestGeneralCIKeyPrefix(t *testing.T) {
+	r := rand.New(rand.NewSource(11))
+	for k := 0; k < 20000; k++ {
+		v := []byte(radixTestString(r))
+		if !utf8.Valid(v) {
+			continue
+		}
+		full, err := collation.UTF8MB4GeneralCI.Key(nil, v)
+		require.NoError(t, err)
+		for _, limit := range []int{0, 1, 8, 16, 64} {
+			var buf [67]byte
+			got, err := collation.UTF8MB4GeneralCI.KeyPrefix(buf[:0], v, limit)
+			require.NoError(t, err)
+			want := full
+			if len(want) > limit {
+				want = want[:limit]
+			}
+			require.Equal(t, want, got, "%q limit %d", v, limit)
+		}
+	}
+}
+
+// TestSortByKeysStringsAndDecimal128 sorts strings of each collation and decimal128
+// values through the operator's entry point and checks every neighbour pair against the
+// SQL comparator: utf8mb4_unicode_ci and invalid UTF-8 under general_ci fall back to the
+// comparator sort.
+func TestSortByKeysStringsAndDecimal128(t *testing.T) {
+	mp := mpool.MustNewZero()
+	r := rand.New(rand.NewSource(9))
+	check := func(label string, vec *vector.Vector) {
+		n := vec.Length()
+		for _, desc := range []bool{false, true} {
+			for _, nullsLast := range []bool{false, true} {
+				os := make([]int64, n)
+				for i := range os {
+					os[i] = int64(i)
+				}
+				SortByVectorsWithTypes(os, []*vector.Vector{vec}, []bool{desc}, []bool{nullsLast}, []types.Type{*vec.GetType()})
+				seen := make([]bool, n)
+				for _, o := range os {
+					require.False(t, seen[o], label)
+					seen[o] = true
+				}
+				compare, err := vector.NewSQLCompare(*vec.GetType(), desc, nullsLast)
+				require.NoError(t, err)
+				rows := vector.NewSQLColumn(vec)
+				for i := 1; i < n; i++ {
+					require.LessOrEqual(t, compare(rows, os[i-1], rows, os[i]), 0, "%s desc=%v nullsLast=%v at %d", label, desc, nullsLast, i)
+				}
+			}
+		}
+	}
+	for _, n := range []int{100, 1500, 6000} {
+		for _, charset := range []uint8{types.CharsetUTF8, types.CharsetUTF8MB4Bin, types.CharsetBinary, types.CharsetLegacy, types.CharsetUTF8MB4UnicodeCI} {
+			vec := radixStringVector(t, mp, charset, n, 9, func(int) string { return radixTestString(r) })
+			check(fmt.Sprintf("varchar charset=%d n=%d", charset, n), vec)
+			vec.Free(mp)
+		}
+		bad := radixStringVector(t, mp, types.CharsetUTF8, n, 0, func(i int) string {
+			if i == n/2 {
+				return "ab\xff"
+			}
+			return radixTestString(r)
+		})
+		check(fmt.Sprintf("general_ci invalid utf8 n=%d", n), bad)
+		bad.Free(mp)
+
+		dec := vector.NewVec(types.New(types.T_decimal128, 38, 4), mp)
+		for i := 0; i < n; i++ {
+			var x types.Decimal128
+			switch r.Intn(4) {
+			case 0: // small, either sign: the high word is 0 or all ones
+				v := r.Int63n(1<<40) - 1<<39
+				x = types.Decimal128{B0_63: uint64(v), B64_127: uint64(v >> 63)}
+			case 1: // large positive
+				x = types.Decimal128{B0_63: r.Uint64(), B64_127: uint64(r.Int63n(1 << 60))}
+			case 2: // large negative
+				x = types.Decimal128{B0_63: r.Uint64(), B64_127: uint64(r.Int63n(1<<60)) | 1<<63}
+			default: // shares a high word with others
+				x = types.Decimal128{B0_63: r.Uint64(), B64_127: 7}
+			}
+			require.NoError(t, vector.AppendFixed(dec, x, i%13 == 0, mp))
+		}
+		check(fmt.Sprintf("decimal128 n=%d", n), dec)
+		dec.Free(mp)
+	}
+}
+
+// TestSortByKeysAllocationsStringsDecimal128: string and decimal128 key sorts allocate
+// nothing with a sized scratch.
+func TestSortByKeysAllocationsStringsDecimal128(t *testing.T) {
+	mp := mpool.MustNewZero()
+	r := rand.New(rand.NewSource(13))
+	for _, n := range []int{1000, 10000} {
+		vecs := make([]*vector.Vector, 0, 3)
+		vecs = append(vecs,
+			radixStringVector(t, mp, types.CharsetUTF8, n, 0, func(int) string { return fmt.Sprintf("customer-%016x", r.Uint64()) }),
+			radixStringVector(t, mp, types.CharsetBinary, n, 0, func(int) string { return fmt.Sprintf("customer-%016x", r.Uint64()) }))
+		dec := vector.NewVec(types.New(types.T_decimal128, 38, 2), mp)
+		for i := 0; i < n; i++ {
+			require.NoError(t, vector.AppendFixed(dec, types.Decimal128{B0_63: r.Uint64(), B64_127: uint64(r.Int63n(1 << 30))}, false, mp))
+		}
+		vecs = append(vecs, dec)
+		for _, vec := range vecs {
+			os := make([]int64, n)
+			nk, nr := RadixScratchRows(*vec.GetType(), true, n)
+			scratch := &ByVectorsScratch{RadixKeys: make([]uint64, nk), RadixRows: make([]uint32, nr)}
+			allocs := testing.AllocsPerRun(10, func() {
+				for i := range os {
+					os[i] = int64(i)
+				}
+				require.True(t, trySortByKeys(true, os, vec, true, scratch))
+			})
+			require.Zero(t, allocs, "%s charset %d n=%d", vec.GetType().Oid, vec.GetType().Charset, n)
 			vec.Free(mp)
 		}
 	}

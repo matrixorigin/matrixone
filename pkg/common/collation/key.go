@@ -103,9 +103,28 @@ func (d Domain) Key(scratch, value []byte) ([]byte, error) {
 	if d == UTF8MB40900Bin {
 		return value, nil
 	}
-	out := scratch[:0]
+	return d.appendPadKey(scratch[:0], value, -1), nil
+}
+
+// KeyPrefix appends to dst the first limit bytes of value's UTF8MB4Bin or
+// UTF8MB4GeneralCI comparison key, or the whole key when it is shorter. It does
+// not validate value: an invalid byte keeps the synthetic weight that
+// CompareGeneralCI orders it by. dst needs capacity limit+3 to never grow.
+func (d Domain) KeyPrefix(dst, value []byte, limit int) ([]byte, error) {
+	if d != UTF8MB4Bin && d != UTF8MB4GeneralCI || limit < 0 {
+		return nil, ErrDomain
+	}
+	return d.appendPadKey(dst, value, limit), nil
+}
+
+// appendPadKey appends the PAD SPACE key of value to out, stopping once out has
+// limit bytes when limit >= 0.
+func (d Domain) appendPadKey(out, value []byte, limit int) []byte {
 	spaces := 0
 	for len(value) != 0 {
+		if limit >= 0 && len(out) >= limit {
+			return out[:limit]
+		}
 		w, n := d.next(value)
 		value = value[n:]
 		if w == 0x20 {
@@ -119,7 +138,7 @@ func (d Domain) Key(scratch, value []byte) ([]byte, error) {
 		if w < 0x20 {
 			space = 0x21
 		}
-		for ; spaces > 0; spaces-- {
+		for ; spaces > 0 && (limit < 0 || len(out) < limit); spaces-- {
 			out = append(out, space)
 		}
 		switch {
@@ -133,7 +152,11 @@ func (d Domain) Key(scratch, value []byte) ([]byte, error) {
 	}
 	// Trailing spaces are implicit. The terminator is in the middle of
 	// the weight order, unlike a zero terminator or a shorter byte slice.
-	return append(out, 0x22), nil
+	out = append(out, 0x22)
+	if limit >= 0 && len(out) > limit {
+		out = out[:limit]
+	}
+	return out
 }
 
 // ValidateValue checks whether value can be encoded in this collation domain
