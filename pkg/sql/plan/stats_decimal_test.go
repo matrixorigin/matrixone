@@ -493,7 +493,7 @@ func TestFractionalRangeSelectivityClipsToDomain(t *testing.T) {
 
 			for _, decimal128 := range []bool{false, true} {
 				expr := makeDecimalBetweenExpr(tc.lower, tc.upper, 2)
-				// Each endpoint owns its scale; neither column scale nor the other endpoint's scale applies.
+				// Each endpoint has a scale of its own; the column's, 2, is the scale its values have.
 				for i, value := range []float64{tc.lower, tc.upper} {
 					arg := expr.GetF().Args[i+1]
 					scale := int32(1 + 2*i)
@@ -511,10 +511,10 @@ func TestFractionalRangeSelectivityClipsToDomain(t *testing.T) {
 						arg.GetLit().Value = &plan.Literal_Decimal64Val{Decimal64Val: &plan.Decimal64{A: int64(dec)}}
 					}
 				}
-				// A decimal range counts steps of its finest endpoint scale, 0.001.
+				// A decimal range counts steps of the column's scale, 0.01.
 				want := tc.want
 				if want > 1e-8 && want < 1 {
-					want = (want*10 + 0.001) / (10 + 0.001)
+					want = (want*10 + 0.01) / (10 + 0.01)
 				}
 				require.InDelta(t, want,
 					calcSelectivityByMinMaxForDecimal("between", 10, 20, expr), 1e-12,

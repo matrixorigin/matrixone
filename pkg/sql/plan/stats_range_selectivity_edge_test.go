@@ -21,6 +21,7 @@ package plan
 
 import (
 	"context"
+	"fmt"
 	"math"
 	"math/big"
 	"testing"
@@ -238,50 +239,60 @@ func TestRangeSelectivityEdgePlanMergedRoundedBounds(t *testing.T) {
 	}
 }
 
+// Bounds 0.5, 0.5+1e-38 and 0.5-1e-38 share the float64 of the recorded min and max 0.5. On
+// a DECIMAL(38,38) column many values record as 0.5, so no merge decides; on a DECIMAL(38,1)
+// column 0.5 is the only one, so the exact bound 0.5 keeps every row and 0.5-1e-38 none.
 func TestRangeSelectivityEdgeLargeScaleBounds(t *testing.T) {
-	cache := NewStatsCache()
-	stats := NewStatsInfo()
-	stats.TableName, stats.TableCnt = "lineitem", 1000
-	stats.DataTypeMap["d"] = uint64(types.T_decimal128)
-	stats.MinValMap["d"], stats.MaxValMap["d"] = 0.5, 0.5
-	cache.Set(1, stats)
-	ctx := &statsCacheCompilerContext{MockCompilerContext: &MockCompilerContext{ctx: context.Background()}, statsCache: cache}
-	builder := NewQueryBuilder(planpb.Query_SELECT, ctx, false, false)
-	colType := planpb.Type{Id: int32(types.T_decimal128), Width: 38, Scale: 38}
-	builder.tag2Table[0] = &planpb.TableDef{TblId: 1, Cols: []*planpb.ColDef{{Name: "d", Typ: colType}}}
-	makeBound := func(coefficient *big.Int, scale int32, narrow bool) *planpb.Expr {
-		col := &planpb.Expr{Typ: colType, Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: 0, ColPos: 0, Name: "d"}}}
-		lit := &planpb.Literal{}
-		typ := planpb.Type{Id: int32(types.T_decimal128), Width: 38, Scale: scale}
-		if narrow {
-			typ.Id, typ.Width = int32(types.T_decimal64), 18
-			lit.Value = &planpb.Literal_Decimal64Val{Decimal64Val: &planpb.Decimal64{A: coefficient.Int64()}}
-		} else {
-			lo := coefficient.Uint64()
-			hi := new(big.Int).Rsh(new(big.Int).Set(coefficient), 64).Uint64()
-			lit.Value = &planpb.Literal_Decimal128Val{Decimal128Val: &planpb.Decimal128{A: int64(lo), B: int64(hi)}}
-		}
-		return &planpb.Expr{Expr: &planpb.Expr_F{F: &planpb.Function{Func: &planpb.ObjectRef{ObjName: "<="}, Args: []*planpb.Expr{col, {Typ: typ, Expr: &planpb.Expr_Lit{Lit: lit}}}}}}
-	}
-	mid := new(big.Int).Mul(big.NewInt(5), new(big.Int).Exp(big.NewInt(10), big.NewInt(37), nil))
-	a := makeBound(big.NewInt(5), 1, true)
-	b := makeBound(new(big.Int).Add(mid, big.NewInt(1)), 38, false)
-	c := makeBound(new(big.Int).Sub(mid, big.NewInt(1)), 38, false)
-	for _, tc := range []struct {
-		name  string
-		exprs []*planpb.Expr
-		want  float64
+	for _, sc := range []struct {
+		scale int32
+		want  [4]float64
 	}{
-		{"exact first", []*planpb.Expr{a, b}, 1},
-		{"exact last", []*planpb.Expr{b, a}, 1},
-		{"rounded first", []*planpb.Expr{c, a, b}, 0.1},
-		{"rounded last", []*planpb.Expr{b, a, c}, 0.1},
+		{38, [4]float64{0.1, 0.1, 0.1, 0.1}},
+		{1, [4]float64{1, 1, 0.00000001, 0.00000001}},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			got, ok := estimateConjunctiveRangeSelectivity(tc.exprs, builder)
-			require.True(t, ok)
-			require.Equal(t, tc.want, got)
-		})
+		cache := NewStatsCache()
+		stats := NewStatsInfo()
+		stats.TableName, stats.TableCnt = "lineitem", 1000
+		stats.DataTypeMap["d"] = uint64(types.T_decimal128)
+		stats.MinValMap["d"], stats.MaxValMap["d"] = 0.5, 0.5
+		cache.Set(1, stats)
+		ctx := &statsCacheCompilerContext{MockCompilerContext: &MockCompilerContext{ctx: context.Background()}, statsCache: cache}
+		builder := NewQueryBuilder(planpb.Query_SELECT, ctx, false, false)
+		colType := planpb.Type{Id: int32(types.T_decimal128), Width: 38, Scale: sc.scale}
+		builder.tag2Table[0] = &planpb.TableDef{TblId: 1, Cols: []*planpb.ColDef{{Name: "d", Typ: colType}}}
+		makeBound := func(coefficient *big.Int, scale int32, narrow bool) *planpb.Expr {
+			col := &planpb.Expr{Typ: colType, Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: 0, ColPos: 0, Name: "d"}}}
+			lit := &planpb.Literal{}
+			typ := planpb.Type{Id: int32(types.T_decimal128), Width: 38, Scale: scale}
+			if narrow {
+				typ.Id, typ.Width = int32(types.T_decimal64), 18
+				lit.Value = &planpb.Literal_Decimal64Val{Decimal64Val: &planpb.Decimal64{A: coefficient.Int64()}}
+			} else {
+				lo := coefficient.Uint64()
+				hi := new(big.Int).Rsh(new(big.Int).Set(coefficient), 64).Uint64()
+				lit.Value = &planpb.Literal_Decimal128Val{Decimal128Val: &planpb.Decimal128{A: int64(lo), B: int64(hi)}}
+			}
+			return &planpb.Expr{Expr: &planpb.Expr_F{F: &planpb.Function{Func: &planpb.ObjectRef{ObjName: "<="}, Args: []*planpb.Expr{col, {Typ: typ, Expr: &planpb.Expr_Lit{Lit: lit}}}}}}
+		}
+		mid := new(big.Int).Mul(big.NewInt(5), new(big.Int).Exp(big.NewInt(10), big.NewInt(37), nil))
+		a := makeBound(big.NewInt(5), 1, true)
+		b := makeBound(new(big.Int).Add(mid, big.NewInt(1)), 38, false)
+		c := makeBound(new(big.Int).Sub(mid, big.NewInt(1)), 38, false)
+		for i, tc := range []struct {
+			name  string
+			exprs []*planpb.Expr
+		}{
+			{"exact first", []*planpb.Expr{a, b}},
+			{"exact last", []*planpb.Expr{b, a}},
+			{"rounded first", []*planpb.Expr{c, a, b}},
+			{"rounded last", []*planpb.Expr{b, a, c}},
+		} {
+			t.Run(fmt.Sprintf("scale %d %s", sc.scale, tc.name), func(t *testing.T) {
+				got, ok := estimateConjunctiveRangeSelectivity(tc.exprs, builder)
+				require.True(t, ok)
+				require.Equal(t, sc.want[i], got)
+			})
+		}
 	}
 }
 
