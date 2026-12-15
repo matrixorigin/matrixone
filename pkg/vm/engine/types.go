@@ -2083,6 +2083,8 @@ type MembershipFilter interface {
 }
 
 type FilterHint struct {
+	// AllowReplayFilter is local to a scan whose complete residual was checked by the compiler.
+	AllowReplayFilter     bool
 	Must                  bool
 	MembershipFilterBytes []byte
 	BF                    MembershipFilter

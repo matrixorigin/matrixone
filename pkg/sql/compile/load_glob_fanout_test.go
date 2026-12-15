@@ -405,7 +405,7 @@ func TestCompileExternScanParallelReadWriteRejectsMultipleFiles(t *testing.T) {
 		n, param,
 		[]string{"/load/a.csv", "/load/b.csv"},
 		[]int64{100, 100},
-		true,
+		true, -1,
 	)
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "reserved for a single file")

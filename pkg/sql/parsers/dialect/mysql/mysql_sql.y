@@ -862,7 +862,7 @@ func makeWindowSpec(refName *tree.CStr, partitionBy tree.Exprs, orderBy tree.Ord
 %type <str> comment_opt view_list_opt view_opt security_opt view_tail check_type ctas_conflict_opt ctas_conflict_required
 %type <str> iceberg_namespace_value iceberg_option_key iceberg_option_value iceberg_ref_name
 %type <subscriptionOption> subscription_opt
-%type <accountsSetOption> alter_publication_accounts_opt create_publication_accounts
+%type <accountsSetOption> alter_publication_accounts_opt create_publication_accounts query_publication_accounts
 %type <str> alter_publication_db_name_opt
 %type <statement> branch_stmt
 %type <toAccountOpt> to_account_opt
@@ -10080,6 +10080,12 @@ create_publication_stmt:
             Comment,
         )
     }
+|   CREATE PUBLICATION not_exists_opt ident DATABASE db_name QUERY '(' select_stmt ')' query_publication_accounts comment_opt
+    {
+        cp := tree.NewCreatePublication($3, tree.Identifier($4.Compare()), tree.Identifier($6), nil, $11, $12)
+        cp.Query = $9
+        $$ = cp
+    }
 |   CREATE PUBLICATION not_exists_opt ident DATABASE '*' create_publication_accounts comment_opt
     {
         var IfNotExists = $3
@@ -10095,6 +10101,16 @@ create_publication_stmt:
             AccountsSet,
             Comment,
         )
+    }
+
+query_publication_accounts:
+    create_publication_accounts
+    {
+        $$ = $1
+    }
+|   ACCOUNT '(' ')'
+    {
+        $$ = &tree.AccountsSetOption{}
     }
 
 create_publication_accounts:
@@ -16792,7 +16808,7 @@ decimal_type:
             goto ret1
         }
         if $2.Scale != tree.NotDefineDec && $2.Scale > $2.DisplayWith {
-            yylex.Error("For float(M,D), double(M,D) or decimal(M,D), M must be >= D (column 'a'))")
+            yylex.Error("For float(M,D), double(M,D) or decimal(M,D), M must be >= D")
                 goto ret1
         }
         $$ = &tree.T{
@@ -16820,7 +16836,7 @@ decimal_type:
             goto ret1
         }
         if $3.Scale != tree.NotDefineDec && $3.Scale > $3.DisplayWith {
-            yylex.Error("For float(M,D), double(M,D) or decimal(M,D), M must be >= D (column 'a'))")
+            yylex.Error("For float(M,D), double(M,D) or decimal(M,D), M must be >= D")
                 goto ret1
         }
         $$ = &tree.T{
@@ -16847,7 +16863,7 @@ decimal_type:
             goto ret1
         }
         if $2.Scale != tree.NotDefineDec && $2.Scale > $2.DisplayWith {
-        	yylex.Error("For float(M,D), double(M,D) or decimal(M,D), M must be >= D (column 'a'))")
+        yylex.Error("For float(M,D), double(M,D) or decimal(M,D), M must be >= D")
         	goto ret1
         }
         if $2.Scale == tree.NotDefineDec && $2.DisplayWith > 24 {
@@ -16881,7 +16897,7 @@ decimal_type:
     {
         locale := ""
         if $2.Scale != tree.NotDefineDec && $2.Scale > $2.DisplayWith {
-        yylex.Error("For float(M,D), double(M,D) or decimal(M,D), M must be >= D (column 'a'))")
+        yylex.Error("For float(M,D), double(M,D) or decimal(M,D), M must be >= D")
         goto ret1
         }
         if $2.DisplayWith > 65 || $2.DisplayWith < 0 {
@@ -16929,7 +16945,7 @@ decimal_type:
     {
         locale := ""
         if $2.Scale != tree.NotDefineDec && $2.Scale > $2.DisplayWith {
-        yylex.Error("For float(M,D), double(M,D) or decimal(M,D), M must be >= D (column 'a'))")
+        yylex.Error("For float(M,D), double(M,D) or decimal(M,D), M must be >= D")
         goto ret1
         }
         if $2.DisplayWith > 65 || $2.DisplayWith < 0 {

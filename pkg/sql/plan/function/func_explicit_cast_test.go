@@ -1334,6 +1334,99 @@ func TestFloatTextCastDiagnostics(t *testing.T) {
 	}
 }
 
+func TestEmptyFloatTextAssignmentDiagnostics(t *testing.T) {
+	for _, oid := range []types.T{types.T_float32, types.T_float64} {
+		typeName := "double"
+		if oid == types.T_float32 {
+			typeName = "float"
+		}
+		for _, tc := range []struct {
+			name, statement, query, sqlMode string
+			execute                         executeLogicOfOverload
+			code                            uint16
+			fail                            bool
+		}{
+			{"assignment strict", "Insert", "DML", "STRICT_TRANS_TABLES", NewAssignCast, moerr.ER_TRUNCATED_WRONG_VALUE_FOR_FIELD, true},
+			{"assignment lenient", "Insert", "DML", "", NewAssignCast, moerr.ER_TRUNCATED_WRONG_VALUE_FOR_FIELD, false},
+			{"assignment ignore", "Insert", "DML", "STRICT_TRANS_TABLES", NewAssignIgnoreCast, moerr.ER_TRUNCATED_WRONG_VALUE_FOR_FIELD, false},
+			{"select expression", "Select", "DQL", "STRICT_TRANS_TABLES", NewCast, 0, false},
+			{"explicit expression in DML", "Insert", "DML", "STRICT_TRANS_TABLES", NewExplicitCast, 0, false},
+		} {
+			t.Run(oid.String()+"/"+tc.name, func(t *testing.T) {
+				proc := testutil.NewProcess(t)
+				proc.SetStmtProfile(&process.StmtProfile{})
+				proc.GetStmtProfile().SetStatementRuntimeProfile(tc.statement, tc.query, false)
+				proc.SetResolveVariableFunc(func(string, bool, bool) (any, error) { return tc.sqlMode, nil })
+				sink := &numericWarningSession{}
+				proc.WarningSink = sink
+				target := oid.ToType()
+				var empty any = []float64{}
+				if oid == types.T_float32 {
+					empty = []float32{}
+				}
+				fc := NewFunctionTestCase(proc, []FunctionTestInput{
+					NewFunctionTestInput(types.T_varchar.ToType(), []string{""}, []bool{false}),
+					NewFunctionTestInput(target, empty, nil),
+				}, NewFunctionTestResult(target, false, nil, nil), tc.execute)
+				t.Cleanup(fc.Free)
+				got, err := fc.DebugRun()
+				if tc.fail {
+					var e *moerr.Error
+					require.ErrorAs(t, err, &e)
+					require.Equal(t, tc.code, e.MySQLCode())
+					require.Equal(t, "HY000", e.SqlState())
+					require.True(t, e.IsRealError())
+					require.Equal(t, fmt.Sprintf("truncated type %s value  for column value, 1", typeName), e.Error())
+					require.Empty(t, sink.warnings)
+					return
+				}
+				require.NoError(t, err)
+				require.False(t, got.IsNull(0))
+				if oid == types.T_float32 {
+					require.Zero(t, vector.GetFixedAtNoTypeCheck[float32](got, 0))
+				} else {
+					require.Zero(t, vector.GetFixedAtNoTypeCheck[float64](got, 0))
+				}
+				if tc.code == 0 {
+					require.Empty(t, sink.warnings)
+				} else {
+					require.Equal(t, []numericWarning{{
+						tc.code, fmt.Sprintf("Incorrect %s value: ''", strings.ToUpper(typeName)),
+					}}, sink.warnings)
+				}
+			})
+		}
+
+		t.Run(oid.String()+"/null and normal controls", func(t *testing.T) {
+			proc := testutil.NewProcess(t)
+			proc.SetStmtProfile(&process.StmtProfile{})
+			proc.GetStmtProfile().SetStatementRuntimeProfile("Insert", "DML", false)
+			proc.SetResolveVariableFunc(func(string, bool, bool) (any, error) { return "STRICT_TRANS_TABLES", nil })
+			sink := &numericWarningSession{}
+			proc.WarningSink = sink
+			target := oid.ToType()
+			var empty any = []float64{}
+			if oid == types.T_float32 {
+				empty = []float32{}
+			}
+			fc := NewFunctionTestCase(proc, []FunctionTestInput{
+				NewFunctionTestInput(types.T_varchar.ToType(), []string{"1.25", ""}, []bool{false, true}),
+				NewFunctionTestInput(target, empty, nil),
+			}, NewFunctionTestResult(target, false, nil, nil), NewAssignCast)
+			t.Cleanup(fc.Free)
+			got, err := fc.DebugRun()
+			require.NoError(t, err)
+			if oid == types.T_float32 {
+				require.Equal(t, float32(1.25), vector.GetFixedAtNoTypeCheck[float32](got, 0))
+			} else {
+				require.Equal(t, 1.25, vector.GetFixedAtNoTypeCheck[float64](got, 0))
+			}
+			require.True(t, got.IsNull(1))
+			require.Empty(t, sink.warnings)
+		})
+	}
+}
+
 func TestFloatTextSpecialTokensByCompatibility(t *testing.T) {
 	for _, input := range []string{"inf", "+INF", "-infinity", "NaN", " +nan ", "information", "nanny"} {
 		for _, bits := range []int{32, 64} {

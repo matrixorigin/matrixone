@@ -26,8 +26,9 @@ import (
 
 const opName = "connector"
 
-// Merged batches are sent once they reach the usual batch size in rows, or
-// this many bytes.
+// A merged batch never holds more rows than the usual batch size: operators
+// rely on that bound, and the runtime filter of a hash build gives up on a
+// larger batch. It is sent when it is full or holds this many bytes.
 const (
 	mergeRows  = colexec.DefaultBatchSize
 	mergeBytes = 8 << 20
@@ -103,7 +104,8 @@ func (connector *Connector) send(proc *process.Process, bat *batch.Batch) (done 
 // rows: many pipelines feeding one receiver then wait on its handoffs, not on
 // their own work. Rows keep their order. A batch that cannot be merged (with a
 // selection, extra state or a control marker) is sent as it is, after the
-// rows merged before it.
+// rows merged before it. So is one over half the usual size: no two of those
+// fit in one batch, so merging them would only copy them.
 func (connector *Connector) mergeSmallBatch(proc *process.Process, result vm.CallResult) (vm.CallResult, error) {
 	ctr := &connector.ctr
 	bat := result.Batch
@@ -128,13 +130,18 @@ func (connector *Connector) mergeSmallBatch(proc *process.Process, result vm.Cal
 		return result, nil
 	}
 	rows := bat.RowCount()
-	if rows >= mergeRows || bat.HasSelection() || len(bat.ExtraBuf()) != 0 || bat.Recursive != 0 ||
+	if rows > mergeRows/2 || bat.HasSelection() || len(bat.ExtraBuf()) != 0 || bat.Recursive != 0 ||
 		bat.ShuffleIDX != 0 || bat.Last() || (ctr.pending != nil && len(ctr.pending.Vecs) != len(bat.Vecs)) {
 		if err := connector.sendPending(proc); err != nil {
 			return result, err
 		}
 		_, err := connector.send(proc, bat)
 		return result, err
+	}
+	if ctr.pending != nil && ctr.pending.RowCount()+rows > mergeRows {
+		if err := connector.sendPending(proc); err != nil {
+			return result, err
+		}
 	}
 	if ctr.pending == nil {
 		ctr.pending = batch.NewWithTypes(bat.Types(), proc.Mp())
