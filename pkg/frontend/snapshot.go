@@ -1053,6 +1053,11 @@ func doRestoreSnapshot(ctx context.Context, ses *Session, stmt *tree.RestoreSnap
 		return stats, err
 	}
 	ctx = ownershipCtx
+	if stmt.Level == tree.RESTORELEVELDATABASE {
+		if err = validateRestoreDatabaseTarget(ctx, ses.GetService(), bh, snapshotName, dbName, toAccountId); err != nil {
+			return stats, err
+		}
+	}
 	var partialPrivileges *partialRestorePrivileges
 	if stmt.Level == tree.RESTORELEVELDATABASE || stmt.Level == tree.RESTORELEVELTABLE {
 		partialPrivileges, err = capturePartialRestorePrivileges(ctx, bh, toAccountId, dbName, tblName)
@@ -1724,6 +1729,9 @@ func restoreToDatabaseOrTable(
 			return false, err
 		}
 		if isMasterDb {
+			if source != nil {
+				return false, newRestoreDatabaseForeignKeyError(toCtx, dbName)
+			}
 			getLogger(sid).Debug(fmt.Sprintf("[%s] skip restore master db: %v, which has been referenced by foreign keys", snapshotName, dbName))
 			return
 		}
@@ -2394,6 +2402,31 @@ func isExternalTable(tblInfo *tableInfo) bool {
 func shouldSkipRestoreTableInBulk(tblInfo *tableInfo) bool {
 	// Database clone follows the same bulk-restore policy as snapshot and PITR.
 	return isExternalTable(tblInfo)
+}
+
+// Check live inbound foreign keys even when the referenced table did not
+// exist at the restore point: replacing the database would still drop it.
+func validateRestoreDatabaseTarget(
+	ctx context.Context,
+	sid string,
+	bh BackgroundExec,
+	restoreName string,
+	dbName string,
+	toAccountId uint32,
+) error {
+	toCtx := defines.AttachAccountId(ctx, toAccountId)
+	referenced, err := checkDatabaseIsMaster(toCtx, sid, bh, restoreName, dbName)
+	if err != nil {
+		return err
+	}
+	if referenced {
+		return newRestoreDatabaseForeignKeyError(ctx, dbName)
+	}
+	return nil
+}
+
+func newRestoreDatabaseForeignKeyError(ctx context.Context, dbName string) error {
+	return moerr.NewNotSupportedf(ctx, "can not restore database '%s' referenced by a foreign key constraint from another database", dbName)
 }
 
 func validateRestoreTableTarget(
