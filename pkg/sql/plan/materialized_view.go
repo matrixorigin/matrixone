@@ -27,6 +27,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/features"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 )
@@ -113,8 +114,9 @@ func materializedViewTimezoneSensitiveFunction(name string) bool {
 // cannot distinguish same-named columns from different sources and cannot see
 // expressions synthesized by the binder.
 type materializedViewExpressionRule struct {
-	ctx        context.Context
-	fastReason string
+	ctx                       context.Context
+	fastReason                string
+	rejectUnsignedSubtraction bool
 }
 
 func (materializedViewExpressionRule) MatchNode(*Node) bool  { return false }
@@ -122,6 +124,14 @@ func (materializedViewExpressionRule) IsApplyExpr() bool     { return true }
 func (materializedViewExpressionRule) ApplyNode(*Node) error { return nil }
 func (r *materializedViewExpressionRule) ApplyExpr(root *Expr) (*Expr, error) {
 	return root, visitExecutablePlanExprTree(root, func(expr *Expr) error {
+		if r.rejectUnsignedSubtraction && types.T(expr.Typ.Id) == types.T_uint64 {
+			if f := expr.GetF(); f != nil {
+				id, _ := function.DecodeOverloadID(f.Func.Obj)
+				if id == function.MINUS {
+					return moerr.NewNotSupportedNoCtx("materialized view refresh cannot preserve NO_UNSIGNED_SUBTRACTION for unsigned subtraction")
+				}
+			}
+		}
 		// DISTINCT keys are serialized bytewise. A floating-point argument
 		// can have equal values with different bit patterns (e.g. signed zero).
 		if f := expr.GetF(); f != nil && uint64(f.Func.Obj)&function.Distinct != 0 &&
@@ -197,6 +207,11 @@ func buildMaterializedViewDefinition(ctx CompilerContext, stmt *tree.CreateView,
 		}
 	}
 	admission := materializedViewExpressionRule{ctx: ctx.GetContext()}
+	if mode, err := ctx.ResolveVariable("sql_mode", true, false); err == nil {
+		if modeStr, ok := mode.(string); ok {
+			admission.rejectUnsignedSubtraction = mysql.HasSQLMode(modeStr, mysql.SQLModeNoUnsignedSubtraction)
+		}
+	}
 	if _, err := bindAndOptimizeSelectQueryWithValidator(
 		plan.Query_SELECT, materializedViewRefreshCompilerContext{ctx}, DeepCopySelect(stmt.AsSource), false, true, admission.validateQuery,
 	); err != nil {

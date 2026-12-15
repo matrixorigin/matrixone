@@ -2870,6 +2870,35 @@ func TestMaterializedViewRefreshRejectsSessionOnlyBooleanSum(t *testing.T) {
 	require.NoError(t, err)
 }
 
+func TestMaterializedViewRefreshRejectsUnsignedSubtractionModeMismatch(t *testing.T) {
+	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	for _, def := range mock.ctxt.tables {
+		def.DbName = "tpch"
+		def.DbId = 1
+	}
+	nation := mock.ctxt.tables["nation"]
+	require.NotNil(t, nation)
+	unsignedColumn := false
+	for _, column := range nation.Cols {
+		if column.Name == "n_nationkey" {
+			column.Typ.Id = int32(types.T_uint64)
+			column.Typ.Width = 64
+			unsignedColumn = true
+		}
+	}
+	require.True(t, unsignedColumn)
+
+	mock.ctxt.SetSqlModeOverride("NO_UNSIGNED_SUBTRACTION")
+	_, err := runOneStmt(mock, t, "create materialized view mv_unsigned refresh complete on change as select n_nationkey - n_regionkey delta from nation")
+	require.ErrorContains(t, err, "materialized view refresh cannot preserve NO_UNSIGNED_SUBTRACTION for unsigned subtraction")
+	_, err = runOneStmt(mock, t, "create materialized view mv_signed refresh complete on change as select n_regionkey - n_regionkey delta from nation")
+	require.NoError(t, err)
+
+	mock.ctxt.SetSqlModeOverride("")
+	_, err = runOneStmt(mock, t, "create materialized view mv_default refresh complete on change as select n_nationkey - n_regionkey delta from nation")
+	require.NoError(t, err)
+}
+
 func TestMaterializedViewUnionAllIncrementalPlan(t *testing.T) {
 	parse := func(query string) *tree.Select {
 		stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, query, 1)
