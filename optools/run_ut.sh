@@ -46,6 +46,11 @@ UT_HARD_TIMEOUT=${UT_HARD_TIMEOUT:-"120m"}
 UT_PARALLEL=${UT_PARALLEL:-"1"}
 UT_LIGHT_PARALLEL=${UT_LIGHT_PARALLEL:-"8"}
 UT_LINK_PARALLEL=${UT_LINK_PARALLEL:-"3"}
+# Link test binaries with gold when the host toolchain has it. Linking ~430
+# race test binaries is about a third of the light stage's CPU; gold cuts it by
+# about 16% without changing what is compiled or tested. Set 0 to keep the
+# toolchain's default linker.
+UT_GOLD_LINKER=${UT_GOLD_LINKER:-"1"}
 UT_RACE_COMPILE_DWARF=${UT_RACE_COMPILE_DWARF:-"0"}
 UT_LINK_DIR=""
 LIGHT_TOOL_FLAGS=()
@@ -3562,9 +3567,34 @@ function default_heavy_race_parallel(){
     fi
 }
 
+# cgo records CGO_LDFLAGS as linker directives, so every externally linked
+# test binary uses gold. Go picks CC or CXX as the external linker; enable gold
+# only when both accept it, so a host without gold keeps its default linker.
+function enable_gold_linker(){
+    [[ "${UT_GOLD_LINKER}" == 1 && " ${CGO_LDFLAGS} " != *' -fuse-ld='* ]] || return 0
+    local probe_dir="" compiler="" status=0
+    probe_dir=$(mktemp -d) || return 0
+    printf 'int main(void) { return 0; }\n' > "${probe_dir}/probe.c"
+    for compiler in "${CC:-cc}" "${CXX:-c++}"; do
+        if ! "${compiler}" -fuse-ld=gold -x c "${probe_dir}/probe.c" \
+            -o "${probe_dir}/probe" > /dev/null 2>&1; then
+            status=1
+            break
+        fi
+    done
+    rm -rf "${probe_dir}"
+    if (( status == 0 )); then
+        CGO_LDFLAGS="${CGO_LDFLAGS} -fuse-ld=gold"
+        logger "INF" "Link test binaries with gold"
+    else
+        logger "INF" "gold linker unavailable; keep the default linker"
+    fi
+}
+
 function run_tests(){
     if ut_drain_failed; then UT_TEST_STATUS=1; return 0; fi
     cd $BUILD_WKSP
+    enable_gold_linker
     horiz_rule
     echo "#  BUILD WORKSPACE: $BUILD_WKSP"
     echo "#  SKIPPED TEST:    $SKIP_TESTS"

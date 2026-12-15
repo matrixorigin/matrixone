@@ -2226,3 +2226,44 @@ printf 'TERMS %s\n' "$handled"
 		t.Fatalf("subshell did not identify its actual process: %s", out)
 	}
 }
+
+func TestGoldLinkerFollowsTheToolchain(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	// A fake compiler accepts -fuse-ld=gold unless it is named "nogold".
+	compiler := func(name string) string {
+		path := filepath.Join(dir, name)
+		body := "#!/bin/bash\n[[ \"$(basename \"$0\")\" != nogold* ]] || exit 1\nfor a; do [[ \"$a\" != -o ]] || out=1; done\n[[ -n \"$out\" ]] && exit 0 || exit 2\n"
+		if err := os.WriteFile(path, []byte(body), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	gold, noGold := compiler("gold-cc"), compiler("nogold-cc")
+	for _, tc := range []struct {
+		name, cc, cxx, knob, initial, want string
+	}{
+		{"both-accept", gold, gold, "1", "-lm", "-lm -fuse-ld=gold"},
+		{"cxx-lacks-gold", gold, noGold, "1", "-lm", "-lm"},
+		{"cc-lacks-gold", noGold, gold, "1", "-lm", "-lm"},
+		{"disabled", gold, gold, "0", "-lm", "-lm"},
+		{"caller-linker-kept", gold, gold, "1", "-lm -fuse-ld=lld", "-lm -fuse-ld=lld"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			script := `source ./run_ut.sh UT
+function logger() { :; }
+CGO_LDFLAGS="$INITIAL"
+enable_gold_linker
+printf 'flags=%s\n' "$CGO_LDFLAGS"
+`
+			out, err := scheduleHarness(t, script, "CC="+tc.cc, "CXX="+tc.cxx, "UT_GOLD_LINKER="+tc.knob, "INITIAL="+tc.initial)
+			if err != nil {
+				t.Fatalf("%v\n%s", err, out)
+			}
+			if !strings.Contains(string(out), "flags="+tc.want+"\n") {
+				t.Fatalf("got %s, want flags=%s", out, tc.want)
+			}
+		})
+	}
+}
