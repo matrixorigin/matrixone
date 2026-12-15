@@ -361,5 +361,21 @@ insert into t12 values (1,9),(2,10),(3,11),(4,19),(5,20),(6,21),(7,29),(8,30),(9
 select id from t12 force index(uk_k) where (k > 9 and k < 20) or (k > 20 and k < 30) order by id;
 select id from t12 ignore index(uk_k) where (k > 9 and k < 20) or (k > 20 and k < 30) order by id;
 
+-- Narrow open ranges on a wide BIGINT domain ([-9e18, +9e18]) must not suffer
+-- float64 cancellation in conjunctive range selectivity and must select uk_k.
+drop table if exists t13;
+create table t13 (id int primary key, k bigint, payload varchar(16), unique key uk_k(k));
+insert into t13 select result, case when result = 1 then -9000000000000000000 when result = 60000 then 9000000000000000000 else result end, concat('p', result) from generate_series(1, 60000) g;
+select mo_ctl('dn', 'flush', 'd1.t13');
+select Sleep(1);
+-- @regex("Index Table Scan on t13[.]uk_k",true)
+-- @regex("TP QUERY PLAN",true)
+explain select id, k, payload from t13 where k > 34995 and k < 34999;
+select id, k, payload from t13 where k > 34995 and k < 34999 order by id;
+-- @regex("Index Table Scan on t13[.]uk_k",true)
+-- @regex("TP QUERY PLAN",true)
+explain select id, k, payload from t13 where (k > 10 and k < 14) or (k > 20 and k < 24);
+select id, k, payload from t13 where (k > 10 and k < 14) or (k > 20 and k < 24) order by id;
+
 -- Cleanup
 drop database d1;
