@@ -19,6 +19,7 @@ import (
 	"context"
 	"slices"
 	"sync"
+	"sync/atomic"
 
 	"github.com/matrixorigin/matrixone/pkg/common/log"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -108,10 +109,7 @@ func (lp *localLockTableProxy) lock(
 	}
 	v, ok := lp.mu.holders[key]
 	if !ok {
-		v = &sharedOps{
-			rows: rows,
-			bind: lp.getBind(),
-		}
+		v = &sharedOps{proxy: lp}
 		lp.mu.holders[key] = v
 	}
 
@@ -128,6 +126,7 @@ func (lp *localLockTableProxy) lock(
 	lp.mu.Unlock()
 
 	if first {
+		options.shared = v
 		lp.remote.lock(
 			ctx,
 			txn,
@@ -138,6 +137,9 @@ func (lp *localLockTableProxy) lock(
 				defer lp.mu.Unlock()
 				if e == nil {
 					lp.mu.currentHolder[key] = v.txns[0].txnID
+				} else {
+					// A failed batch must never be reused by a later attempt.
+					delete(lp.mu.holders, key)
 				}
 				v.done(r, e, lp.logger)
 			})
@@ -147,12 +149,16 @@ func (lp *localLockTableProxy) lock(
 	// The leader needs txn.Lock to publish its result, and a bind refresh
 	// may need every follower's mutex. Pin this generation while waiting.
 	if w != nil {
+		txn.proxyWaits = append(txn.proxyWaits, v)
 		txn.remoteInFlight++
 		txn.Unlock()
 		value := w.wait(ctx, lp.logger)
 		txn.Lock()
 		txn.finishRemoteLock()
+		idx := slices.Index(txn.proxyWaits, v)
+		txn.proxyWaits = slices.Delete(txn.proxyWaits, idx, idx+1)
 		if value.err != nil {
+			txn.dropUnusedProxyIntent(lp, false)
 			// A duplicate request can share the leader's transaction. A
 			// canceled waiter must not remove that leader or a later attempt.
 			lp.mu.Lock()
@@ -400,12 +406,14 @@ func (lp *localLockTableProxy) close(reason closeReason) {
 }
 
 type sharedOps struct {
-	bind    pb.LockTable
-	result  pb.Result
-	rows    [][]byte
-	txns    []*activeTxn
-	waiters []*waiter
-	cbs     []func(pb.Result, error)
+	// Published before the leader refreshes the binding. Followers can check
+	// admission without taking the leader's transaction mutex.
+	rejected atomic.Bool
+	proxy    *localLockTableProxy
+	result   pb.Result
+	txns     []*activeTxn
+	waiters  []*waiter
+	cbs      []func(pb.Result, error)
 }
 
 func (s *sharedOps) done(

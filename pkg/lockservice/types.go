@@ -295,6 +295,7 @@ type Server interface {
 
 // LockOptions options for lock
 type LockOptions struct {
+	shared *sharedOps // local proxy batch, never sent to the owner
 	pb.LockOptions
 	async                      bool
 	remoteLockOwnerWaitTimeout time.Duration

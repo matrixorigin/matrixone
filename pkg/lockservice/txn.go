@@ -69,6 +69,9 @@ type activeTxn struct {
 	closing        atomic.Bool
 	generation     uint64
 
+	// A follower sends no RPC, but a grant can make it the next remote
+	// holder. Pin the original proxy until lockAdded takes over under txn.Lock.
+	proxyWaits     []*sharedOps
 	remoteInFlight int
 	remoteIdle     chan struct{}
 	remoteCutoffs  map[*remoteLockTable]int64
@@ -386,6 +389,39 @@ func (txn *activeTxn) lockTableBindTouched(bind pb.LockTable, table lockTable) b
 	return true
 }
 
+// During refresh, ignore only followers whose own batch was explicitly
+// rejected. Cancellation can also drop the last wait without a refresh.
+func (txn *activeTxn) dropUnusedProxyIntent(lp *localLockTableProxy, refreshing bool) bool {
+	b := lp.getBind()
+	h := txn.lockHolders[b.Group]
+	intent := h.tableBindIntents[b.Table]
+	if intent.table != lp || intent.attempts != 0 {
+		return false
+	}
+	if _, held := h.tableBinds[b.Table]; held {
+		return false
+	}
+	if remote, ok := lp.remote.(*remoteLockTable); ok {
+		if _, uncertain := txn.remoteCutoffs[remote]; uncertain {
+			return false
+		}
+	}
+	found := false
+	for _, batch := range txn.proxyWaits {
+		if batch.proxy == lp {
+			found = true
+			if !batch.rejected.Load() {
+				return false
+			}
+		}
+	}
+	if refreshing && !found {
+		return false
+	}
+	delete(h.tableBindIntents, b.Table)
+	return true
+}
+
 // Count actual remote requests only. Several shared proxy callers can join
 // one RPC. The transaction mutex protects this count and the binding evidence.
 func (txn *activeTxn) beginRemoteAttempt(l *remoteLockTable) {
@@ -426,6 +462,11 @@ func (txn *activeTxn) rejectRemoteAttempt(l *remoteLockTable) (deferRefresh bool
 	}
 	if _, ok := txn.remoteCutoffs[l]; ok {
 		return false
+	}
+	if proxy, ok := intent.table.(*localLockTableProxy); ok && len(txn.proxyWaits) > 0 {
+		intent.attempts--
+		h.tableBindIntents[table] = intent
+		return !txn.dropUnusedProxyIntent(proxy, false)
 	}
 	if intent.attempts > 1 {
 		intent.attempts--
@@ -799,6 +840,9 @@ func (txn *activeTxn) fenceByBindChangedLocked(bind pb.LockTable, logger *log.MO
 	}
 	actual, actualOK := h.tableBinds[bind.Table]
 	intent, intentOK := h.tableBindIntents[bind.Table]
+	if proxy, ok := intent.table.(*localLockTableProxy); ok && len(txn.proxyWaits) > 0 && intent.bind.Changed(bind) && txn.dropUnusedProxyIntent(proxy, true) {
+		return false
+	}
 	if (!actualOK || !actual.Changed(bind)) &&
 		(!intentOK || !intent.bind.Changed(bind)) {
 		return false

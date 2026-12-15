@@ -504,3 +504,38 @@ func TestRejectedIntentKeepsPriorLockEvidence(t *testing.T) {
 		}
 	})
 }
+
+func TestProxyBatchRejectionOnlyDiscardsUnownedBinding(t *testing.T) {
+	reuse.RunReuseTests(func() {
+		for _, tc := range []string{"rejected", "other-batch", "other-rpc", "held", "uncertain", "unrelated-proxy"} {
+			t.Run(tc, func(t *testing.T) {
+				txn := newActiveTxnLocked([]byte("t"), "t", newFixedSlicePool(8), "")
+				defer func() { txn.proxyWaits = nil; txn.Unlock(); reuse.Free(txn, nil) }()
+				bind := pb.LockTable{Group: 3, Table: 9, ServiceID: "old", Version: 1}
+				remote := &remoteLockTable{bind: bind}
+				proxy := newLockTableProxy("peer", remote, getLogger("")).(*localLockTableProxy)
+				txn.lockTableBindTouched(bind, proxy)
+				batch := &sharedOps{proxy: proxy}
+				batch.rejected.Store(true)
+				txn.proxyWaits = []*sharedOps{batch}
+				switch tc {
+				case "other-batch":
+					txn.proxyWaits = append(txn.proxyWaits, &sharedOps{proxy: proxy})
+				case "other-rpc":
+					txn.beginRemoteAttempt(remote)
+				case "held":
+					require.NoError(t, txn.lockAdded(bind.Group, bind, [][]byte{{1}}, getLogger("")))
+				case "uncertain":
+					txn.retainRemoteCleanup(remote, 123)
+				case "unrelated-proxy":
+					batch.proxy = newLockTableProxy("peer", remote, getLogger("")).(*localLockTableProxy)
+				}
+				bind.Version++
+				mustFence := tc != "rejected"
+				require.Equal(t, mustFence, txn.fenceByBindChangedLocked(bind, getLogger("")))
+				_, retained := txn.lockHolders[bind.Group].tableBindIntents[bind.Table]
+				require.Equal(t, mustFence, retained)
+			})
+		}
+	})
+}

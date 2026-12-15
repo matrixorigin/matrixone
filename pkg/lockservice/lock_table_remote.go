@@ -238,7 +238,13 @@ func (l *remoteLockTable) lock(
 	// A response from the owner completes this request even when earlier
 	// rows in a multi-row Lock still need release. A transport error leaves
 	// both delivery and completion uncertain.
-	if err != nil && enqueued && !remoteLockRejectedBeforeAdmission(err) {
+	rejected := !enqueued || remoteLockRejectedBeforeAdmission(err) || (err == nil && resp.NewBind != nil)
+	if rejected && opts.shared != nil {
+		// A pre-admission fence is terminal for the leader alone. Publish
+		// the no-grant result to distinct followers before any bind refresh.
+		opts.shared.rejected.Store(true)
+	}
+	if err != nil && !rejected {
 		if remoteLockResponseCompleted(err) {
 			cutoff = 0
 		}
@@ -263,10 +269,9 @@ func (l *remoteLockTable) lock(
 		return
 	}
 
-	// A failed response is ambiguous. Only a local enqueue failure or
-	// an explicit rejection before admission proves that no rows were locked.
-	if !enqueued || moerr.IsMoErrCode(err, moerr.ErrRetryForCNRollingRestart) ||
-		(err == nil && resp.NewBind != nil) {
+	// Preserve the leader's intent on a terminal fence. Its own transaction
+	// must still be fenced when the new binding is published.
+	if rejected && !moerr.IsFencedTxnLockRejected(err) {
 		if txn.rejectRemoteAttempt(l) {
 			if err == nil {
 				releaseResponse(resp)
