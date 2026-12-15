@@ -29,6 +29,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/DATA-DOG/go-sqlmock"
+	sqlmysql "github.com/go-sql-driver/mysql"
 	"github.com/matrixorigin/matrixone/pkg/cdc"
 	"github.com/matrixorigin/matrixone/pkg/cnservice"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -166,6 +168,116 @@ func TestCDCTransactionAbortReplaysAllRowsOnMO(t *testing.T) {
 	})
 }
 
+// The fixture owns this name exclusively. A DROP can conflict with a daemon
+// update after taking its lease snapshot. Retry only a write conflict
+// while the original running task is still visible.
+func dropCDCTestTask(t *testing.T, ctx context.Context, db *sql.DB, name string) error {
+	t.Helper()
+	lookup := func() (id, state string, err error) {
+		err = db.QueryRowContext(ctx,
+			"SELECT task_id, state FROM mo_catalog.mo_cdc_task WHERE account_id=0 AND task_name=?", name,
+		).Scan(&id, &state)
+		return
+	}
+	id, state, err := lookup()
+	if err == sql.ErrNoRows {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+
+	const maxAttempts = 3
+	for attempt := 1; ; attempt++ {
+		_, dropErr := db.ExecContext(ctx, "DROP CDC IF EXISTS "+name)
+		if dropErr != nil {
+			conflict, ok := dropErr.(*sqlmysql.MySQLError)
+			if !ok {
+				return dropErr
+			}
+			// UpdateCDCTask joins commit errors. The frontend sends the driver's
+			// full error as 1105 text. Reject extra context or rollback errors.
+			commitConflict := conflict.Number == moerr.ER_UNKNOWN_ERROR &&
+				string(conflict.SQLState[:]) == moerr.MySQLDefaultSqlState &&
+				conflict.Message == "Error 20619 (HY000): w-w conflict"
+			if conflict.Number != moerr.ErrTxnWWConflict && !commitConflict {
+				return dropErr
+			}
+			t.Logf("DROP CDC %s (id=%s state=%s attempt=%d): %v", name, id, state, attempt, dropErr)
+		}
+		currentID, currentState, err := lookup()
+		if err == sql.ErrNoRows {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if dropErr == nil {
+			return fmt.Errorf("CDC task %s still present after DROP (id=%s state=%s)", name, currentID, currentState)
+		}
+		if currentID != id || currentState != state || state != cdc.CDCState_Running || attempt == maxAttempts {
+			return fmt.Errorf("cannot retry DROP CDC %s (id=%s state=%s): %w", name, currentID, currentState, dropErr)
+		}
+	}
+}
+
+func TestDropCDCTestTask(t *testing.T) {
+	state := [5]byte{'H', 'Y', '0', '0', '0'}
+	conflict := &sqlmysql.MySQLError{Number: moerr.ErrTxnWWConflict, SQLState: state, Message: "w-w conflict"}
+	commit := &sqlmysql.MySQLError{Number: moerr.ER_UNKNOWN_ERROR, SQLState: state, Message: conflict.Error()}
+	joined := *commit
+	joined.Message += "\nrollback failed"
+	for _, tc := range []struct {
+		name              string
+		drops             []error
+		nextID, nextState string
+		wantErr           bool
+	}{
+		{"recovered", []error{conflict, nil}, "original", "running", false},
+		{"commit conflict", []error{commit, nil}, "original", "running", false},
+		{"unrelated 1105", []error{&sqlmysql.MySQLError{Number: moerr.ER_UNKNOWN_ERROR, SQLState: state, Message: "commit failed"}}, "", "", true},
+		{"rollback failed", []error{&joined}, "", "", true},
+		{"already gone", []error{conflict}, "", "", false},
+		{"replaced", []error{conflict}, "replacement", "running", true},
+		{"paused", []error{conflict}, "original", "paused", true},
+		{"exhausted", []error{conflict, conflict, conflict}, "original", "running", true},
+		{"unknown outcome", []error{fmt.Errorf("commit: %w", conflict)}, "", "", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db, mock, err := sqlmock.New()
+			require.NoError(t, err)
+			defer db.Close()
+			expectTask := func(id, state string) {
+				rows := sqlmock.NewRows([]string{"task_id", "state"})
+				if id != "" {
+					rows.AddRow(id, state)
+				}
+				mock.ExpectQuery("SELECT task_id, state").WithArgs("fixture").WillReturnRows(rows)
+			}
+			expectTask("original", "running")
+			for _, dropErr := range tc.drops {
+				drop := mock.ExpectExec("DROP CDC IF EXISTS fixture")
+				if dropErr == nil {
+					drop.WillReturnResult(sqlmock.NewResult(0, 1))
+					expectTask("", "")
+				} else {
+					drop.WillReturnError(dropErr)
+					if dropErr == conflict || dropErr == commit {
+						expectTask(tc.nextID, tc.nextState)
+					}
+				}
+			}
+			err = dropCDCTestTask(t, t.Context(), db, "fixture")
+			if tc.wantErr {
+				require.ErrorIs(t, err, tc.drops[len(tc.drops)-1])
+			} else {
+				require.NoError(t, err)
+			}
+			require.NoError(t, mock.ExpectationsWereMet())
+		})
+	}
+}
+
 func TestCDCBeginBusyRetriesOnMO(t *testing.T) {
 	RunBaseClusterTests(t, func(cluster Cluster) {
 		cn, err := cluster.GetCNService(0)
@@ -177,10 +289,11 @@ func TestCDCBeginBusyRetriesOnMO(t *testing.T) {
 		require.NoError(t, err)
 		defer db.Close()
 
-		const dropTask = "DROP CDC IF EXISTS cdc_begin_busy"
 		cleanup := func(ctx context.Context) {
+			t.Helper()
+			require.NoError(t, dropCDCTestTask(t, ctx, db, "cdc_begin_busy"))
 			for _, stmt := range []string{
-				dropTask, "DROP PITR IF EXISTS cdc_busy_pitr",
+				"DROP PITR IF EXISTS cdc_busy_pitr",
 				"DROP DATABASE IF EXISTS cdc_busy_src", "DROP DATABASE IF EXISTS cdc_busy_dst",
 			} {
 				_, err := db.ExecContext(ctx, stmt)
@@ -397,7 +510,11 @@ func TestCDCReplayPendingWatermark(t *testing.T) {
 		defer func() {
 			cleanup, stop := context.WithTimeout(context.Background(), 15*time.Second)
 			defer stop()
-			for _, stmt := range []string{"DROP CDC IF EXISTS replay_gap", "DROP PITR IF EXISTS replay_gap_pitr", "DROP DATABASE IF EXISTS replay_src", "DROP DATABASE IF EXISTS replay_dst"} {
+			assert.NoError(t, dropCDCTestTask(t, cleanup, db, "replay_gap"))
+			for _, stmt := range []string{
+				"DROP PITR IF EXISTS replay_gap_pitr",
+				"DROP DATABASE IF EXISTS replay_src", "DROP DATABASE IF EXISTS replay_dst",
+			} {
 				_, err := db.ExecContext(cleanup, stmt)
 				assert.NoError(t, err)
 			}
