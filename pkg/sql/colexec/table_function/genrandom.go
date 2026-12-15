@@ -96,6 +96,7 @@ func (st *genRandomState) start(tf *TableFunction, proc *process.Process, nthRow
 		return err
 	}
 	st.total = total
+	st.next = 0
 
 	// seed can be null
 	var seed int64

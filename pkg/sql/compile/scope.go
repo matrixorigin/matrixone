@@ -2132,7 +2132,7 @@ func (s *Scope) buildReaders(c *Compile) (readers []engine.Reader, cutoffDataSup
 		crs := new(perfcounter.CounterSet)
 		newCtx := perfcounter.AttachS3RequestKey(ctx, crs)
 
-		hint := engine.FilterHint{}
+		hint := engine.FilterHint{AllowReplayFilter: s.DataSource.allowReplayFilter}
 		// Pass runtime membership filter bytes to reader via FilterHint (for fulltext index table).
 		if n := s.DataSource.node; n != nil && n.TableDef != nil &&
 			catalog.IsFullTextIndexTableType(n.TableDef.TableType, n.TableDef.Name) {
@@ -2191,7 +2191,7 @@ func (s *Scope) buildReaders(c *Compile) (readers []engine.Reader, cutoffDataSup
 		crs := new(perfcounter.CounterSet)
 		newCtx := perfcounter.AttachS3RequestKey(ctx, crs)
 
-		hint := engine.FilterHint{}
+		hint := engine.FilterHint{AllowReplayFilter: s.DataSource.allowReplayFilter}
 		// Pass runtime membership filter bytes to reader via FilterHint (for fulltext index table).
 		if n := s.DataSource.node; n != nil && n.TableDef != nil &&
 			catalog.IsFullTextIndexTableType(n.TableDef.TableType, n.TableDef.Name) {

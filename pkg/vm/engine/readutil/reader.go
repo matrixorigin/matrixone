@@ -517,6 +517,24 @@ func NewReader(
 	source engine.DataSource,
 	filterHint engine.FilterHint,
 ) (r *reader, err error) {
+	return NewReaderWithSharedFilter(
+		ctx, mp, packerPool, fs, tableDef, ts, expr, source, filterHint, nil)
+}
+
+// NewReaderWithSharedFilter is NewReader for one of several readers of a scan:
+// they pass the same shared filter, and must have the same tableDef, ts and expr.
+func NewReaderWithSharedFilter(
+	ctx context.Context,
+	mp *mpool.MPool,
+	packerPool *fileservice.Pool[*types.Packer],
+	fs fileservice.FileService,
+	tableDef *plan.TableDef,
+	ts timestamp.Timestamp,
+	expr *plan.Expr,
+	source engine.DataSource,
+	filterHint engine.FilterHint,
+	shared *SharedMemPKFilter,
+) (r *reader, err error) {
 	defer func() {
 		if r != nil {
 			return
@@ -538,7 +556,7 @@ func NewReader(
 		return nil, err
 	}
 
-	memFilter, err := NewMemPKFilter(
+	memFilter, err := shared.reader(
 		tableDef,
 		ts,
 		packerPool,
@@ -575,6 +593,14 @@ func NewReader(
 	)
 	if err != nil {
 		return nil, err
+	}
+
+	if filterHint.AllowReplayFilter && !memFilter.Valid() && !clusterFilter.Valid() && filterHint.BF == nil {
+		if dst, ok := source.(replayFilterSource); ok && dst.HasReplayRows() && ctx.Value(defines.ReaderSummaryKey{}) == nil {
+			if pred, ok := bindReplayInt32(expr, tableDef); ok {
+				dst.SetReplayPredicate(pred)
+			}
+		}
 	}
 
 	r = &reader{

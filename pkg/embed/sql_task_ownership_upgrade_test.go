@@ -165,8 +165,10 @@ func TestSQLTaskOwnershipUpgradeFromReleasedCatalog(t *testing.T) {
 			return err
 		}, executor.Options{}.WithDatabase(catalog.MO_CATALOG).WithWaitCommittedLogApplied())
 	}
-	// The 4.0.7 cluster upgrade list assigns entries 14 through 16 to task ownership.
+	// The 4.0.7 cluster upgrade list assigns entries 14 through 16 to task
+	// ownership. Later entries append without moving these migrations.
 	const ownershipStart, ownershipEnd = 14, 17
+	require.GreaterOrEqual(t, v4_0_7.Handler.ClusterUpgradeEntryCount(), ownershipEnd)
 	_, err = taskDB.ExecContext(ctx, "alter table mo_task.sql_task add column schedule_generation bigint not null default 2")
 	require.NoError(t, err)
 	require.ErrorContains(t, applyEntry(ownershipStart+1), "incompatible definition")

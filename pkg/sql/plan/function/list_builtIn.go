@@ -1701,15 +1701,26 @@ var supportedStringBuiltIns = []FuncNew{
 		checkFn: func(_ []overload, inputs []types.Type) checkResult {
 			if len(inputs) == 1 {
 				if inputs[0].Oid == types.T_json || inputs[0].Oid.IsMySQLString() || inputs[0].Oid == types.T_any {
-					return newCheckResultWithSuccess(0)
+					return newCheckResultWithSuccess(1)
 				}
 			}
 			return newCheckResultWithFailure(failedFunctionParametersWrong)
 		},
 
+		// Persisted expressions decode the released 456/0 identity directly.
+		// Fresh SQL binds 456/1; neither overload ordinal can be moved or reused.
 		Overloads: []overload{
 			{
 				overloadId: 0,
+				retType: func(parameters []types.Type) types.Type {
+					return types.T_varchar.ToType()
+				},
+				newOp: func() executeLogicOfOverload {
+					return newOpBuiltInJsonType().jsonTypeLegacy
+				},
+			},
+			{
+				overloadId: 1,
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_varchar.ToType()
 				},
