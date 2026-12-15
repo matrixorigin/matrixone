@@ -29,7 +29,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/DATA-DOG/go-sqlmock"
+	sqlmysql "github.com/go-sql-driver/mysql"
 	"github.com/matrixorigin/matrixone/pkg/cdc"
+	"github.com/matrixorigin/matrixone/pkg/cnservice"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	mysql "github.com/matrixorigin/mysql"
@@ -165,6 +168,101 @@ func TestCDCTransactionAbortReplaysAllRowsOnMO(t *testing.T) {
 	})
 }
 
+// The fixture owns this name exclusively. A DROP can conflict with a daemon
+// update after taking its lease snapshot. Only retry a direct statement
+// conflict, and only while the original running task is still visible.
+func dropCDCTestTask(t *testing.T, ctx context.Context, db *sql.DB, name string) error {
+	t.Helper()
+	lookup := func() (id, state string, err error) {
+		err = db.QueryRowContext(ctx,
+			"SELECT task_id, state FROM mo_catalog.mo_cdc_task WHERE account_id=0 AND task_name=?", name,
+		).Scan(&id, &state)
+		return
+	}
+	id, state, err := lookup()
+	if err == sql.ErrNoRows {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+
+	const maxAttempts = 3
+	for attempt := 1; ; attempt++ {
+		_, dropErr := db.ExecContext(ctx, "DROP CDC IF EXISTS "+name)
+		if dropErr != nil {
+			conflict, ok := dropErr.(*sqlmysql.MySQLError)
+			if !ok || conflict.Number != moerr.ErrTxnWWConflict {
+				return dropErr
+			}
+			t.Logf("DROP CDC %s (id=%s state=%s attempt=%d): %v", name, id, state, attempt, dropErr)
+		}
+		currentID, currentState, err := lookup()
+		if err == sql.ErrNoRows {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if dropErr == nil {
+			return fmt.Errorf("CDC task %s still present after DROP (id=%s state=%s)", name, currentID, currentState)
+		}
+		if currentID != id || currentState != state || state != cdc.CDCState_Running || attempt == maxAttempts {
+			return fmt.Errorf("cannot retry DROP CDC %s (id=%s state=%s): %w", name, currentID, currentState, dropErr)
+		}
+	}
+}
+
+func TestDropCDCTestTask(t *testing.T) {
+	conflict := &sqlmysql.MySQLError{Number: moerr.ErrTxnWWConflict}
+	for _, tc := range []struct {
+		name              string
+		drops             []error
+		nextID, nextState string
+		wantErr           bool
+	}{
+		{"recovered", []error{conflict, nil}, "original", "running", false},
+		{"already gone", []error{conflict}, "", "", false},
+		{"replaced", []error{conflict}, "replacement", "running", true},
+		{"paused", []error{conflict}, "original", "paused", true},
+		{"exhausted", []error{conflict, conflict, conflict}, "original", "running", true},
+		{"unknown outcome", []error{fmt.Errorf("commit: %w", conflict)}, "", "", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db, mock, err := sqlmock.New()
+			require.NoError(t, err)
+			defer db.Close()
+			expectTask := func(id, state string) {
+				rows := sqlmock.NewRows([]string{"task_id", "state"})
+				if id != "" {
+					rows.AddRow(id, state)
+				}
+				mock.ExpectQuery("SELECT task_id, state").WithArgs("fixture").WillReturnRows(rows)
+			}
+			expectTask("original", "running")
+			for _, dropErr := range tc.drops {
+				drop := mock.ExpectExec("DROP CDC IF EXISTS fixture")
+				if dropErr == nil {
+					drop.WillReturnResult(sqlmock.NewResult(0, 1))
+					expectTask("", "")
+				} else {
+					drop.WillReturnError(dropErr)
+					if dropErr == conflict {
+						expectTask(tc.nextID, tc.nextState)
+					}
+				}
+			}
+			err = dropCDCTestTask(t, t.Context(), db, "fixture")
+			if tc.wantErr {
+				require.ErrorIs(t, err, conflict)
+			} else {
+				require.NoError(t, err)
+			}
+			require.NoError(t, mock.ExpectationsWereMet())
+		})
+	}
+}
+
 func TestCDCBeginBusyRetriesOnMO(t *testing.T) {
 	RunBaseClusterTests(t, func(cluster Cluster) {
 		cn, err := cluster.GetCNService(0)
@@ -176,10 +274,11 @@ func TestCDCBeginBusyRetriesOnMO(t *testing.T) {
 		require.NoError(t, err)
 		defer db.Close()
 
-		const dropTask = "DROP CDC IF EXISTS cdc_begin_busy"
 		cleanup := func(ctx context.Context) {
+			t.Helper()
+			require.NoError(t, dropCDCTestTask(t, ctx, db, "cdc_begin_busy"))
 			for _, stmt := range []string{
-				dropTask, "DROP PITR IF EXISTS cdc_busy_pitr",
+				"DROP PITR IF EXISTS cdc_busy_pitr",
 				"DROP DATABASE IF EXISTS cdc_busy_src", "DROP DATABASE IF EXISTS cdc_busy_dst",
 			} {
 				_, err := db.ExecContext(ctx, stmt)
@@ -379,4 +478,101 @@ func startCDCBeginFaultProxy(t *testing.T, ctx context.Context, targetPort int, 
 	}()
 	t.Cleanup(func() { cancel(); _ = listener.Close(); <-done })
 	return listener.Addr().(*net.TCPAddr).Port
+}
+
+// TestCDCReplayPendingWatermark reproduces a sink commit that is visible
+// when PAUSE suppresses publication of the corresponding checkpoint.
+func TestCDCReplayPendingWatermark(t *testing.T) {
+	RunBaseClusterTests(t, func(cluster Cluster) {
+		cn, err := cluster.GetCNService(0)
+		require.NoError(t, err)
+		port := cn.GetServiceConfig().CN.Frontend.Port
+		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", port))
+		require.NoError(t, err)
+		defer db.Close()
+		ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
+		defer cancel()
+		defer func() {
+			cleanup, stop := context.WithTimeout(context.Background(), 15*time.Second)
+			defer stop()
+			for _, stmt := range []string{"DROP CDC IF EXISTS replay_gap", "DROP PITR IF EXISTS replay_gap_pitr", "DROP DATABASE IF EXISTS replay_src", "DROP DATABASE IF EXISTS replay_dst"} {
+				_, err := db.ExecContext(cleanup, stmt)
+				assert.NoError(t, err)
+			}
+		}()
+		exec := func(stmt string) {
+			t.Helper()
+			_, err := db.ExecContext(ctx, stmt)
+			require.NoError(t, err)
+		}
+		exec("CREATE DATABASE replay_src")
+		exec("CREATE TABLE replay_src.t (id INT PRIMARY KEY)")
+		exec("INSERT INTO replay_src.t VALUES (1),(2)")
+		exec("CREATE PITR replay_gap_pitr FOR DATABASE replay_src RANGE 2 'h'")
+		uri := fmt.Sprintf("mysql://sys#dump:111@127.0.0.1:%d", port)
+		exec(fmt.Sprintf("CREATE CDC replay_gap '%s' 'matrixone' '%s' 'replay_src.t:replay_dst.t' {'Level'='table'}", uri, uri))
+
+		var taskID string
+		require.NoError(t, db.QueryRowContext(ctx, "SELECT task_id FROM mo_catalog.mo_cdc_task WHERE task_name='replay_gap'").Scan(&taskID))
+		status := func() (state, wm string, err error) {
+			err = db.QueryRowContext(ctx, `SELECT t.state, w.watermark
+				FROM mo_catalog.mo_cdc_task t JOIN mo_catalog.mo_cdc_watermark w
+				ON w.account_id=t.account_id AND w.task_id=t.task_id
+				WHERE t.task_id=? AND w.db_name='replay_src' AND w.table_name='t'`, taskID).Scan(&state, &wm)
+			return
+		}
+		const sinkKeys = "SELECT group_concat(id ORDER BY id) FROM replay_dst.t"
+		wait := func(state string, target types.TS) {
+			t.Helper()
+			require.EventuallyWithT(t, func(c *assert.CollectT) {
+				current, wm, err := status()
+				if !assert.NoError(c, err) || !assert.NotEmpty(c, wm) {
+					return
+				}
+				assert.Equal(c, state, current)
+				checkpoint := types.StringToTS(wm)
+				assert.False(c, checkpoint.IsEmpty())
+				assert.True(c, checkpoint.GE(&target), "watermark %s behind %s", wm, target.ToString())
+			}, 40*time.Second, 200*time.Millisecond)
+		}
+		keys := func(query string) string {
+			t.Helper()
+			var got string
+			require.NoError(t, db.QueryRowContext(ctx, query).Scan(&got))
+			return got
+		}
+		wait("running", types.TS{})
+		require.Equal(t, "1,2", keys(sinkKeys))
+
+		// Block only checkpoint publication, using the same gate as PAUSE.
+		// The real reader and sink still commit the insert.
+		updater := cdc.GetCDCWatermarkUpdater(cn.ServiceID(), nil)
+		updater.MarkTaskPaused(taskID)
+		defer updater.UnmarkTaskPaused(taskID)
+		require.NoError(t, updater.ForceFlush(ctx))
+		_, before, err := status()
+		require.NoError(t, err)
+		exec("INSERT INTO replay_src.t VALUES (3)")
+		require.Eventually(t, func() bool {
+			var got string
+			return db.QueryRowContext(ctx, sinkKeys).Scan(&got) == nil && got == "1,2,3"
+		}, 10*time.Second, 100*time.Millisecond)
+		exec("PAUSE CDC TASK replay_gap")
+		wait("paused", types.TS{})
+		require.NoError(t, updater.ForceFlush(ctx))
+		_, after, err := status()
+		require.NoError(t, err)
+		require.Equal(t, before, after, "the committed insert must still be pending at resume")
+		require.Equal(t, "1,2,3", keys(sinkKeys))
+
+		exec("DELETE FROM replay_src.t WHERE id IN (2,3)")
+		exec("INSERT INTO replay_src.t VALUES (4),(5)")
+		target := types.TimestampToTS(cn.RawService().(cnservice.Service).GetTxnClient().GetLatestCommitTS())
+		require.False(t, target.IsEmpty())
+		exec("RESUME CDC TASK replay_gap")
+		wait("running", target)
+		// Once progress is durable, a stale key is divergence, not lag.
+		require.Equal(t, "1,4,5", keys("SELECT group_concat(id ORDER BY id) FROM replay_src.t"))
+		require.Equal(t, "1,4,5", keys(sinkKeys))
+	})
 }
