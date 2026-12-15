@@ -47,9 +47,9 @@ func TestBoundedPickRestoreLevels(t *testing.T) {
 	scopes := []struct {
 		name, snapshotScope, restoreSnapshot, pitrScope, restorePitr string
 	}{
-		{"table", "table pick_scope.dst", "restore table pick_scope.dst", "table pick_scope dst", "restore database pick_scope table dst"},
+		{"table", "table pick_scope dst", "restore table pick_scope.dst", "table pick_scope dst", "restore database pick_scope table dst"},
 		{"database", "database pick_scope", "restore database pick_scope", "database pick_scope", "restore database pick_scope"},
-		{"sys_account", "account sys", "restore account sys", "account", "restore account sys"},
+		{"sys_account", "account sys", "restore account sys", "account", "restore"},
 		{"cluster", "cluster", "restore cluster", "cluster", "restore cluster"},
 	}
 	checkPick := func(t *testing.T, db *sql.DB) {
@@ -125,6 +125,11 @@ func TestBoundedPickRestoreLevels(t *testing.T) {
 		run(t, system, "create snapshot pick_scope_state for cluster",
 			"restore account pick_scope_source {snapshot=pick_scope_state} to account pick_scope_target",
 			"drop snapshot pick_scope_state")
+		checkPick(t, target)
+		run(t, system, "create pitr pick_scope_policy for cluster range 1 'h'")
+		at := time.Now().Format("2006-01-02 15:04:05.999999999")
+		run(t, system, "restore account pick_scope_target from pitr pick_scope_policy '"+at+"' pick_scope_source",
+			"drop pitr pick_scope_policy")
 		checkPick(t, target)
 		run(t, system, "drop account pick_scope_target", "drop account pick_scope_source")
 	})
