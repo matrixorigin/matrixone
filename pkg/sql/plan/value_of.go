@@ -44,7 +44,7 @@ type valueSelection struct {
 
 // errValuesLearned stops the binding of a call whose values were asked for
 // with learnOnly.
-var errValuesLearned = errors.New("the values of the call are known")
+var errValuesLearned = moerr.NewInternalErrorNoCtx("the values of the call are known")
 
 // bindValueOf binds f(x).k: the call, as value k of its N values. Only a
 // function that returns several values has values to pick.
