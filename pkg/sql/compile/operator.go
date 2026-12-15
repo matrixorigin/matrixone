@@ -2163,7 +2163,8 @@ func constructAggregateConfigWithError(
 		return constructEwmConfig(f, cfg.Ewm.Args, proc)
 
 	case *plan.AggregateConfig_Uda:
-		return nil, nil, moerr.NewNYINoCtx("running a user-defined aggregate")
+		// The definition: the operator's udaexec.Program runs it.
+		return args, cfg.Uda.Definition, nil
 	}
 	return nil, nil, moerr.NewInternalErrorNoCtxf(
 		"unknown configuration of aggregate %s", f.Func.ObjName)

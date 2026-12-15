@@ -1004,7 +1004,7 @@ func aggregateDependsOnInputOrder(expr *plan.Expr) bool {
 	if fn == nil || fn.Func == nil {
 		return false
 	}
-	return aggexec.TraitsOf(int64(uint64(fn.Func.Obj) & function.DistinctMask)).OrderSensitive
+	return aggexec.TraitsOfCall(int64(uint64(fn.Func.Obj)&function.DistinctMask), fn.AggConfig).OrderSensitive
 }
 
 type rowCarrierCost struct {

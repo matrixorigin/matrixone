@@ -413,10 +413,12 @@ a declared property rather than by re-running the STEP logic:
   to it. This covers MIN/MAX, ANY_VALUE, MAX_BY and binary bitops.
 - **`GrowthBounded(n)`:** at most `n` bytes per group per batch. This covers HLL
   (16 KiB fixed) and the KLL sketch.
-- **`GrowthUnbounded`:** saved arguments, bitmap, and any UDA with a varlena state
-  column. The executor measures the growth after each Step and charges it, and the
-  operator spills when the budget is crossed. That is the protocol saved-argument
-  aggregates use today.
+- **`GrowthUnbounded`:** saved arguments and bitmap. The executor measures the
+  growth after each Step and charges it, and the operator spills when the budget
+  is crossed. That is the protocol saved-argument aggregates use today.
+- **`GrowthReserved`:** the definition computes the new states before the Step
+  (`ReserveFill`, `ReserveMerge`) and reserves their bytes; the Step applies what
+  it computed. This is how a UDA with a varlena state column runs (section 5.5).
 
 Spill needs `Combine`: spilled partial states are merged back on reload. When an
 operator holds an aggregate without `Combine` and crosses its budget, it does not
@@ -942,15 +944,28 @@ rollup_cost.go, graph_expr.go and frontend/rewrite_rule.go.
 
 ### 5.5 How the definition runs a UDA
 
-The factory compiles the three expressions into (multi-)expression executors and
-returns an ordinary `AggregateDef`:
+The group or merge group operator builds one *program* per UDA (package
+`udaexec`) when it prepares, from the `UdaDefinition` in the plan. The program
+holds the compiled SFUNC, COMBINEFUNC and FINALFUNC executors, and the
+operator's executors of that aggregate share it; Reset readies it for the next
+execution and the operator frees it. It is not the definition's `Runtime`:
+scratch executors made on the same definition free their runtime.
 
-- **State:** N Typed columns. **Init:** the INITCOND constants.
+The program's factory returns an ordinary `AggregateDef`:
+
+- **State:** the N state columns, varlena ones first, plus a hidden BOOL column
+  that marks a group *touched*. All are `InitNull`. An untouched group's state is
+  the INITCOND, which the program substitutes when it loads the group, so the
+  framework needs no per-column constant initializer.
 - **Final:** evaluates FINALFUNC over the state columns of a chunk.
 - **Combine:** evaluates COMBINEFUNC over `(dst rows, src rows)` and writes the N
-  outputs back into dst. Without COMBINEFUNC, Combine is nil.
-- **Step.** Rows of one batch may share a group, and the semantics are sequential
-  per group. Let `m` be the largest number of rows any group has in the batch.
+  outputs back into dst. Without COMBINEFUNC, Combine is nil: merging such
+  states fails with "no combine function", the planner runs the aggregate in
+  one stage (traits come from `TraitsOfCall(id, config)`), and the group
+  operator does not spill it; the memory budget fails the query instead.
+- **Step.** Rows that reach Step may share a group, and the semantics are
+  sequential per group. Let `m` be the largest number of rows any group has in
+  the call.
   - `m == 1`: one SFUNC call over `(state[groups[i]], row i)` writes the new states
     back. This is the common case for high-cardinality GROUP BY.
   - `m > 1`:
@@ -960,41 +975,56 @@ returns an ordinary `AggregateDef`:
        states only, in ⌈log₂ m⌉ vectorized rounds (at most 13 for 8,192 rows);
     3. one COMBINEFUNC call folds each group's batch state into its stored state.
 
-  - Strict SFUNC: rows with a NULL argument get an *empty* slot (no SFUNC call).
-    When INITCOND is NULL, a row's own argument value is its state (the "first
-    input becomes the state" rule). Empty slots are the identity in the
-    reduction: no COMBINE call is made for them, and the other side is copied.
-    Strict COMBINE uses the same identity rule for NULL states (section 5.1).
+  - Strict SFUNC: rows with a NULL argument make no SFUNC call. When INITCOND is
+    NULL, a row's own argument value is its state (the "first input becomes the
+    state" rule). An untouched state is the identity in the reduction: no
+    COMBINE call is made for it, and the other side is copied. A strict COMBINE
+    keeps the left state when either side has a NULL.
 
   Without COMBINEFUNC, `m > 1` takes `m` rounds instead: round k makes one SFUNC
   call over `(state[g], row)` for the k-th row of every group g that has at least
-  k rows in the batch, and writes the new states back. That is sequential per
-  group and needs no combine law, but it costs `m` calls per batch; with one
-  group (no GROUP BY) that is one call per row.
+  k rows in the call, and writes the new states back. That is sequential per
+  group and needs no combine law, but it costs `m` calls; with one group (no
+  GROUP BY) that is one call per row.
 
   With COMBINEFUNC, the reduction is correct when COMBINE is associative and
   agrees with SFUNC, `combine(s, sfunc(init, x)) = sfunc(s, x)`. PostgreSQL
   requires the same of a combine function for parallel aggregation, and the
   two-phase plan relies on the same law anyway. Because only adjacent states
-  merge, row order within a batch is preserved. Across batches and CNs the order is unspecified, as for any aggregate
+  merge, row order within a call is preserved. Across batches and CNs the order is unspecified, as for any aggregate
   without ORDER BY.
+
+- **Buffering.** An evaluation's cost is mostly per call (a Python call is an
+  RPC), and the group operator steps 256 rows at a time. Each executor's
+  runtime therefore keeps Step's rows, in the program's pool, until it has 8,192
+  of them or its groups are read (`Sync`: before flush, save, and use as a merge
+  source or destination). Under an allocation account, a varlena state is not
+  buffered (below).
+- **Varlena state** is `GrowthReserved`: `ReserveFill`/`ReserveMerge` compute
+  the new states before the call, reserve their bytes, and keep them as a
+  pending set that the following Step or Combine applies. Preflight may name
+  groups the operator has not grown yet; they are untouched.
+- **SFUNC and COMBINEFUNC** are N expressions, one per state column. Common
+  subexpressions are shared, so a multi-value UDF called by all N is evaluated
+  once per call.
 
 Props for a UDA:
 
 - `EmptyResult: Unsupported`, so the planner does not synthesize an empty-input
-  value from user code;
+  value from user code; an empty input gives the INITCOND (through FINALFUNC);
 - `OrderSensitive: false`;
 - `SingleStage`: false with COMBINEFUNC, true without it;
-- `WindowMode: cumulative | full partition` (sliding recomputes the frame);
-- `VarlenaGrowth: Unbounded` if any state column is varlena.
+- `VarlenaGrowth: Reserved` if any state column is varlena.
 
-DISTINCT works through the generic wrapper.
+DISTINCT, OVER and ORDER BY are not supported for a UDA: the grammar admits
+them only for builtin names.
 
 Each Step, Combine and Final call is one vectorized call: one builtin function
-call, one Starlark or jq loop, or one Python RPC per batch. That is the same unit
-of work a scalar call does on one batch. An aggregate built only from builtins
-(`my_sum` above) therefore runs at expression-evaluation speed with no
-interpreter in the loop.
+call, one Starlark or jq loop, or one Python RPC per buffered batch. An
+aggregate built only from builtins (`my_sum` above) therefore runs at
+expression-evaluation speed with no interpreter in the loop. A Python call
+costs about 85 ms whatever its rows (the worker's per-call process), so a
+Python UDA makes about ⌈log₂ m⌉ + 2 calls per 8,192 rows.
 
 ## 6. Performance
 

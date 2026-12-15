@@ -19,6 +19,8 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/aggexec"
+
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
@@ -204,6 +206,16 @@ func NewUdaBody(db string, opts *tree.AggregateOptions, initcond []*string) (*Ud
 func ResolveUda(ctx context.Context, r ViewUdfResolver, body *UdaBody, inputs []types.Type) (*UdaResolved, error) {
 	state := body.StateTypes()
 	n := len(state)
+	varlena := 0
+	for _, t := range state {
+		if t.IsVarlen() {
+			varlena++
+		}
+	}
+	if varlena > aggexec.MaxVarlenaStateColumns {
+		return nil, moerr.NewNotSupportedf(ctx, "an aggregate state of more than %d variable-length values",
+			aggexec.MaxVarlenaStateColumns)
+	}
 	res := &UdaResolved{Body: body, Inputs: inputs, State: state}
 	var err error
 	if res.SFunc, err = resolveUdaFunc(ctx, r, &body.SFunc, "SFUNC", append(slices.Clone(state), inputs...), state); err != nil {
@@ -272,9 +284,6 @@ func resolveUdaFunc(ctx context.Context, r ViewUdfResolver, ref *UdaFuncRef, rol
 		}
 		f.Returns, f.Strict, f.Builtin = []types.Type{res.GetReturnType()}, strict, res
 	} else {
-		if r == nil {
-			return nil, moerr.NewInvalidInputf(ctx, "%s %s: user-defined functions cannot be resolved here", role, ref.String())
-		}
 		exprs := make([]*plan.Expr, len(args))
 		for i := range args {
 			exprs[i] = &plan.Expr{Typ: makePlan2Type(&args[i]), Expr: &plan.Expr_Lit{Lit: &plan.Literal{Isnull: true}}}
@@ -307,7 +316,16 @@ func resolveUdaFunc(ctx context.Context, r ViewUdfResolver, ref *UdaFuncRef, rol
 				f.Returns = append(f.Returns, v.Type())
 			}
 		}
-		f.Strict, f.Udf = strings.EqualFold(u.NullPolicy, udf.NullReturnNull), u
+		nullPolicy := u.NullPolicy
+		if strings.EqualFold(u.Language, udf.LanguagePython) {
+			// A Python routine keeps its NULL policy in its body.
+			body, err := function.DecodePythonRoutineBody(u.Body)
+			if err != nil {
+				return nil, err
+			}
+			nullPolicy = body.NullPolicy
+		}
+		f.Strict, f.Udf = strings.EqualFold(nullPolicy, udf.NullReturnNull), u
 	}
 	f.Ref = *ref
 	if want == nil {

@@ -518,15 +518,16 @@ func validateRoutinePlanDependencyShape(dependency *planpb.RoutinePlanDependency
 	if dependency.Volatility == "" || dependency.NullPolicy == "" || !dependency.MayError || dependency.Leakproof {
 		return udferr.Newf("UNSUPPORTED_ROUTINE_VERSION: routine plan dependency semantic contract is incomplete")
 	}
-	switch dependency.Language {
-	case udf.LanguagePython:
+	_, inProcess := udf.InProcessDefinitionSchemaVersion(dependency.Language)
+	switch {
+	case dependency.Language == udf.LanguagePython:
 		if dependency.SecurityMode != "INVOKER" {
 			return udferr.Newf("UNSUPPORTED_ROUTINE_VERSION: Python routine plan dependency must use INVOKER security")
 		}
 		if !udf.IsSHA256Digest(dependency.ArtifactDigest) || !udf.IsSHA256Digest(dependency.EnvironmentDigest) {
 			return udferr.Newf("UNSUPPORTED_ROUTINE_VERSION: Python routine plan dependency integrity is incomplete")
 		}
-	case udf.LanguageSQL, udf.LanguageStarlark, udf.LanguageJq:
+	case inProcess:
 		if dependency.SecurityMode == "" {
 			return udferr.Newf("UNSUPPORTED_ROUTINE_VERSION: %s routine plan dependency has no security mode", dependency.Language)
 		}

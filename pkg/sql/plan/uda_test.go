@@ -16,6 +16,7 @@ package plan
 
 import (
 	"context"
+	"encoding/json"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -63,6 +64,32 @@ func parseUda(t *testing.T, sql string) (*UdaBody, []types.Type) {
 		require.NoError(t, err)
 	}
 	return body, inputs
+}
+
+// strictPythonBody is the catalog body of a Python (bigint, bigint) ->
+// bigint routine that returns NULL on NULL input.
+func strictPythonBody(t *testing.T) string {
+	descriptor, err := function.NewPythonTypeDescriptor(types.T_int64.ToType())
+	require.NoError(t, err)
+	environment, err := udf.PythonEnvironmentDigest()
+	require.NoError(t, err)
+	const source = "def strict_step(ctx, s, x): return s + x"
+	body, err := json.Marshal(function.PythonRoutineBody{
+		DefinitionSchemaVersion: udf.PythonDefinitionSchemaVersion,
+		Handler:                 "strict_step",
+		Source:                  source,
+		Mode:                    "SCALAR",
+		NullPolicy:              udf.NullReturnNull,
+		ABIContract:             udf.PythonABIContract,
+		AdapterVersion:          udf.PythonAdapterVersion,
+		SDKVersion:              udf.PythonSDKVersion,
+		ArtifactDigest:          udf.PythonInlineArtifactDigest("strict_step", source),
+		EnvironmentDigest:       environment,
+		ArgTypes:                []function.PythonTypeDescriptor{descriptor, descriptor},
+		ReturnType:              &descriptor,
+	})
+	require.NoError(t, err)
+	return string(body)
 }
 
 func TestResolveUdaBuiltins(t *testing.T) {
@@ -133,7 +160,8 @@ func TestResolveUdaUdfs(t *testing.T) {
 		"d.avg_combine": {Language: udf.LanguageStarlark, RetType: function.MultiReturnTypeName(2), Body: pairBody,
 			Args: []*function.Arg{{Type: "double"}, {Type: "bigint"}, {Type: "double"}, {Type: "bigint"}}},
 		"d.one": {Language: "sql", RetType: "double", Args: []*function.Arg{{Type: "double"}, {Type: "bigint"}}},
-		"x.strict_step": {Language: udf.LanguagePython, RetType: "bigint", NullPolicy: udf.NullReturnNull,
+		// A Python routine keeps its NULL policy in its body.
+		"x.strict_step": {Language: udf.LanguagePython, RetType: "bigint", Body: strictPythonBody(t),
 			Args: []*function.Arg{{Type: "bigint"}, {Type: "bigint"}}},
 		"d.tab": {Language: "sql", RetType: TableUdfRetType(1), Args: []*function.Arg{{Type: "bigint"}, {Type: "bigint"}}},
 	}
@@ -151,6 +179,11 @@ func TestResolveUdaUdfs(t *testing.T) {
 	body.SFunc.Signature = []string{"float", "bigint", "double"}
 	_, err = ResolveUda(ctx, r, body, inputs)
 	require.ErrorContains(t, err, "no longer exists")
+
+	// At most MaxVarlenaStateColumns state values are variable-length.
+	body, inputs = parseUda(t, "create aggregate a (double) (sfunc = avg_step, stype = (text, text, text, text), finalfunc = one)")
+	_, err = ResolveUda(ctx, r, body, inputs)
+	require.ErrorContains(t, err, "more than 3 variable-length values")
 
 	// A multi-value state needs a FINALFUNC.
 	body, inputs = parseUda(t, "create aggregate a (double) (sfunc = avg_step, stype = (double, bigint))")

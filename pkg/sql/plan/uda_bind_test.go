@@ -124,6 +124,9 @@ func newUdaBindMockContext(t *testing.T) *udaBindMockContext {
 		"finalfunc = '/', initcond = (0, 0))", "double")
 	aggregate("plus_one", "create aggregate plus_one (bigint) (sfunc = '+', stype = bigint, finalfunc = add_one)", "bigint")
 	aggregate("leaks", "create aggregate leaks (bigint) (sfunc = '+', stype = bigint, finalfunc = add_column)", "bigint")
+	aggregate("cat", "create aggregate cat (varchar) (sfunc = concat, stype = text, initcond = 'it''s')", "text")
+	aggregate("cat0", "create aggregate cat0 (varchar) (sfunc = concat, stype = text, initcond = '')", "text")
+	aggregate("from_minus", "create aggregate from_minus (bigint) (sfunc = '+', stype = bigint, initcond = -5)", "bigint")
 	return c
 }
 
@@ -221,6 +224,31 @@ func TestBindUdaBuiltins(t *testing.T) {
 	require.Len(t, udaCalls(t, built), 1)
 }
 
+// TestBindUdaInitCond binds an INITCOND as the SQL literal CREATE kept,
+// not as its text.
+func TestBindUdaInitCond(t *testing.T) {
+	c := newUdaBindMockContext(t)
+	literal := func(e *plan.Expr) *plan.Literal {
+		for e.GetLit() == nil {
+			args := e.GetF().GetArgs()
+			require.NotEmpty(t, args, "%v", e)
+			e = args[0]
+		}
+		return e.GetLit()
+	}
+	for name, want := range map[string]string{"cat": "it's", "cat0": ""} {
+		built, err := buildUdaPlan(t, c, "select "+name+"(n_name) from nation")
+		require.NoError(t, err)
+		def := udaDefinitionOf(t, udaCalls(t, built)[0])
+		require.Len(t, def.Initcond, 1)
+		require.Equal(t, want, literal(def.Initcond[0]).GetSval(), name)
+	}
+	built, err := buildUdaPlan(t, c, "select from_minus(n_nationkey) from nation")
+	require.NoError(t, err)
+	def := udaDefinitionOf(t, udaCalls(t, built)[0])
+	require.Equal(t, int64(-5), literal(def.Initcond[0]).GetI64Val())
+}
+
 func TestBindUdaUdfs(t *testing.T) {
 	c := newUdaBindMockContext(t)
 	built, err := buildUdaPlan(t, c, "select my_avg(n_nationkey) from nation")
@@ -277,6 +305,10 @@ func TestUdaResolverForwarding(t *testing.T) {
 		u, err := w.ResolveUda("my_sum", nil, "tpch")
 		require.NoError(t, err)
 		require.Equal(t, udf.LanguageAggregate, u.Language)
+		// and the functions of an aggregate, in the aggregate's database
+		u, err = w.ResolveViewUdf("add_one", nil, "tpch")
+		require.NoError(t, err)
+		require.Equal(t, "sql", u.Language)
 	}
 	dep := &viewDescriptionDependencyContext{CompilerContext: c}
 	_, err := dep.ResolveUda("my_sum", nil, "tpch")
@@ -289,6 +321,8 @@ func TestUdaResolverForwarding(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, found)
 	_, err = plain.ResolveUda("my_sum", nil, "tpch")
+	require.Error(t, err)
+	_, err = (&tableDumpBindContext{CompilerContext: c.MockCompilerContext}).ResolveViewUdf("add_one", nil, "tpch")
 	require.Error(t, err)
 }
 

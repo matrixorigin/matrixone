@@ -8736,7 +8736,7 @@ func hasSingleStageAggregate(node *plan.Node) bool {
 			continue
 		}
 		if fn.GetAggConfig().GetGroupConcat().GetConcatArgCount() > 0 ||
-			aggexec.TraitsOf(int64(uint64(fn.Func.Obj)&function.DistinctMask)).SingleStage {
+			aggexec.TraitsOfCall(int64(uint64(fn.Func.Obj)&function.DistinctMask), fn.AggConfig).SingleStage {
 			return true
 		}
 	}

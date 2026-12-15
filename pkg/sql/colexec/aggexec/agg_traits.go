@@ -14,6 +14,8 @@
 
 package aggexec
 
+import "github.com/matrixorigin/matrixone/pkg/pb/plan"
+
 // WindowMode says how a window operator may evaluate an aggregate over a
 // frame that is the whole partition.
 type WindowMode uint8
@@ -108,6 +110,32 @@ var aggregateTraits = map[int64]AggregateTraits{
 	AggIdOfBitmapConstruct:     {EmptyResult: EmptyResultUnsupported, WindowMode: WindowFullPartition},
 	AggIdOfBitmapOr:            {EmptyResult: EmptyResultUnsupported, WindowMode: WindowFullPartition},
 	AggIdOfVectorMatmul:        {EmptyResult: EmptyResultUnsupported},
+}
+
+// TraitsOfCall returns the traits of a call of aggregate id with config:
+// those of a user-defined aggregate depend on its definition, which its
+// configuration carries; any other's are TraitsOf(id).
+func TraitsOfCall(id int64, config *plan.AggregateConfig) AggregateTraits {
+	if id == AggIdOfUda {
+		if uda := config.GetUda(); uda != nil {
+			return udaTraits(uda)
+		}
+	}
+	return TraitsOf(id)
+}
+
+// udaTraits: a user-defined aggregate runs in two stages when it has a
+// COMBINEFUNC, and does not depend on the order of its rows. Nothing
+// synthesizes its empty result from user code.
+func udaTraits(uda *plan.UdaConfig) AggregateTraits {
+	var def plan.UdaDefinition
+	if err := def.Unmarshal(uda.Definition); err != nil {
+		return unknownAggregateTraits
+	}
+	return AggregateTraits{
+		EmptyResult: EmptyResultUnsupported,
+		SingleStage: len(def.Combinefunc) == 0,
+	}
 }
 
 // TraitsOf returns the traits of aggregate id, an aggregate function's

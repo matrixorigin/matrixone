@@ -23,6 +23,8 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/udf"
@@ -42,6 +44,8 @@ type UdaResolver interface {
 	IsUda(name, database string) (bool, error)
 	// ResolveUda resolves a call of the aggregate name of database.
 	ResolveUda(name string, args []*Expr, database string) (*function.Udf, error)
+	// ViewUdfResolver resolves the aggregate's functions, in its database.
+	ViewUdfResolver
 }
 
 // udaColumnRelPos marks a column of a definition's expression while it
@@ -182,11 +186,7 @@ func (b *baseBinder) bindUdaCall(name string, astExpr *tree.FuncExpr, depth int3
 	if err != nil {
 		return nil, err
 	}
-	var resolver ViewUdfResolver
-	if r, ok := b.builder.compCtx.(ViewUdfResolver); ok {
-		resolver = r
-	}
-	resolved, err := ResolveUda(ctx, resolver, body, argTypes)
+	resolved, err := ResolveUda(ctx, b.builder.compCtx.(UdaResolver), body, argTypes)
 	if err != nil {
 		return nil, err
 	}
@@ -230,7 +230,10 @@ func (b *baseBinder) bindUdaDefinition(name string, res *UdaResolved, depth int3
 		for i, text := range res.Body.InitCond {
 			c := makePlan2NullConstExprWithType()
 			if text != nil {
-				c = makePlan2StringConstExprWithType(*text)
+				var err error
+				if c, err = b.bindUdaLiteral(*text, depth); err != nil {
+					return nil, err
+				}
 			}
 			cast, err := appendCastBeforeExpr(ctx, c, makePlan2Type(&state[i]))
 			if err != nil {
@@ -273,6 +276,30 @@ func (b *baseBinder) bindUdaDefinition(name string, res *UdaResolved, depth int3
 		releaseUdaColumns(e)
 	}
 	return def, nil
+}
+
+// bindUdaLiteral binds an INITCOND, the text of the SQL literal CREATE
+// AGGREGATE kept, as CREATE checked it: "select cast(<text> as STYPE)".
+func (b *baseBinder) bindUdaLiteral(text string, depth int32) (*plan.Expr, error) {
+	ctx := b.GetContext()
+	stmt, err := parsers.ParseOne(ctx, dialect.MYSQL, "select "+text, 1)
+	if err != nil {
+		return nil, err
+	}
+	defer stmt.Free()
+	if sel, ok := stmt.(*tree.Select); ok {
+		if clause, ok := sel.Select.(*tree.SelectClause); ok && len(clause.Exprs) == 1 {
+			e := clause.Exprs[0].Expr
+			literal := e
+			if u, ok := e.(*tree.UnaryExpr); ok && u.Op == tree.UNARY_MINUS {
+				literal = u.Expr
+			}
+			if _, ok := literal.(*tree.NumVal); ok {
+				return b.impl.BindExpr(e, depth, false)
+			}
+		}
+	}
+	return nil, moerr.NewInvalidInputf(ctx, "aggregate INITCOND %s is not a literal", text)
 }
 
 // udaColumns are the columns of a function's arguments: the types of each
@@ -406,6 +433,33 @@ func resolveUdaOf(c CompilerContext, name string, args []*Expr, database string)
 		return r.ResolveUda(name, args, database)
 	}
 	return nil, moerr.NewNotSupportedf(c.GetContext(), "function or operator '%s'", name)
+}
+
+func resolveViewUdfOf(c CompilerContext, name string, args []*Expr, database string) (*function.Udf, error) {
+	if r, ok := c.(ViewUdfResolver); ok {
+		return r.ResolveViewUdf(name, args, database)
+	}
+	return nil, moerr.NewNotSupportedf(c.GetContext(), "function or operator '%s'", name)
+}
+
+func (c *viewRegenerationContext) ResolveViewUdf(name string, args []*Expr, database string) (*function.Udf, error) {
+	return resolveViewUdfOf(c.CompilerContext, name, args, database)
+}
+
+func (c *viewDependencyCaptureContext) ResolveViewUdf(name string, args []*Expr, database string) (*function.Udf, error) {
+	return resolveViewUdfOf(c.CompilerContext, name, args, database)
+}
+
+func (c *graphDependencyContext) ResolveViewUdf(name string, args []*Expr, database string) (*function.Udf, error) {
+	return resolveViewUdfOf(c.CompilerContext, name, args, database)
+}
+
+func (c *charsetConversionCompilerContext) ResolveViewUdf(name string, args []*Expr, database string) (*function.Udf, error) {
+	return resolveViewUdfOf(c.CompilerContext, name, args, database)
+}
+
+func (c *tableDumpBindContext) ResolveViewUdf(name string, args []*Expr, database string) (*function.Udf, error) {
+	return resolveViewUdfOf(c.CompilerContext, name, args, database)
 }
 
 func (c *viewRegenerationContext) IsUda(name, database string) (bool, error) {

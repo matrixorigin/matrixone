@@ -62,6 +62,9 @@ const (
 	AggIdOfPercentileDisc        int64 = 648 << 32
 	AggIdOfQuantileExactWeighted int64 = 619 << 32
 	AggIdOfVectorMatmul          int64 = 629 << 32
+	// AggIdOfUda runs every user-defined aggregate; its configuration is
+	// the aggregate's definition (package udaexec).
+	AggIdOfUda int64 = 662 << 32
 )
 
 // AggIdOfCountNullRows is no SQL function: the group operator runs it for a

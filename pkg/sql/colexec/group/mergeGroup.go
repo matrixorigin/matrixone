@@ -62,6 +62,9 @@ func (mergeGroup *MergeGroup) Prepare(proc *process.Process) error {
 		}
 	}
 	mergeGroup.ctr.timeZone = proc.Base.SessionInfo.TimeZone
+	if err := mergeGroup.ctr.prepareUdas(proc); err != nil {
+		return err
+	}
 	mergeGroup.ctr.groupByTypes = nil
 	mergeGroup.ctr.keyNullable = false
 	mergeGroup.ctr.keyWidth = 0
@@ -703,6 +706,9 @@ func (mergeGroup *MergeGroup) retryBuildBatchAfterCapacity(
 	}
 	if mergeGroup.ctr.mtyp == H0 || mergeGroup.ctr.hr.IsEmpty() ||
 		mergeGroup.ctr.hr.Hash.GroupCount() == 0 {
+		return false, cause
+	}
+	if !mergeGroup.ctr.canSpill() {
 		return false, cause
 	}
 	before := mergeGroup.ctr.hr.Hash.GroupCount()
