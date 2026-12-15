@@ -614,14 +614,21 @@ HANDLER 'f';
   the marker `TUPLE(N)`, and the routine body holds the values: their exact
   types (oid, width, scale, charset) and names, in order (`returns` in the
   Starlark and jq bodies; `return_types`, the Arrow descriptors, and
-  `return_names` in place of `return_type` in the Python body, so the Python
-  definition fingerprint and signature metadata cover every value; for SQL, an
+  `return_names` in place of `return_type` in the Python body; for SQL, an
   outermost body marker `{mo_sql_udf_returns_v1:<json>}` around the existing
-  policy markers). Revision rows do the same with `rettype` and the body. The body is
-  already in every revision row and in every definition fingerprint, so
-  revisions, plan-cache validation, clone and restore carry the values with no
+  policy markers). Revision rows do the same with `rettype` and the body, so
+  every revision, clone and restore carries the values, names included, with no
   change, and the body of a single-value function is unchanged. There is no
   schema change, only a new value convention.
+- **What the fingerprints cover.** The Starlark, jq and SQL definition
+  fingerprints hash the whole body, so they cover the value types and names. The
+  Python definition fingerprint and signature metadata hash the handler and
+  runtime digests, the argument descriptors and the return descriptors: every
+  value's type, but not `return_names`. The names live only in the revision
+  body. A cached plan still sees a rename: `CREATE OR REPLACE` publishes a new
+  revision, and plan-cache validation compares revisions, so the statement
+  rebinds and `f(x).name` resolves against the new names. Leaving the names out
+  keeps the fingerprint of every existing Python function unchanged.
 - **Language contract.**
 
   | Language | Returns N values as |

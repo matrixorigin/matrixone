@@ -56,6 +56,13 @@ func (c *multiValueMockCompilerContext) ResolveUdf(name string, _ []*plan.Expr) 
 		raw, err := function.EncodeStarlarkRoutineBody(body)
 		require.NoError(c.t, err)
 		return identity(&function.Udf{Body: raw, RetType: function.MultiReturnTypeName(2)}, udf.LanguageStarlark), nil
+	case "nv":
+		// a value named `1`, which is not value 1
+		body := function.NewStarlarkRoutineBody("", "def main(a): return (a, a + 100)")
+		body.Returns = []function.ReturnValue{function.NewReturnValue("lo", i64), function.NewReturnValue("1", i64)}
+		raw, err := function.EncodeStarlarkRoutineBody(body)
+		require.NoError(c.t, err)
+		return identity(&function.Udf{Body: raw, RetType: function.MultiReturnTypeName(2)}, udf.LanguageStarlark), nil
 	case "jv":
 		body := function.NewJqRoutineBody("[$a, $a]", []string{"a"})
 		body.Returns = []function.ReturnValue{function.NewReturnValue("", i64), function.NewReturnValue("", i64)}
@@ -180,6 +187,35 @@ func TestBindValueOf(t *testing.T) {
 		}
 		require.ErrorContains(t, err, msg, sql)
 	}
+}
+
+// A value named `1` and value 1 are different expressions: GROUP BY keeps
+// both keys and each projection reads its own.
+func TestValueOfNumericName(t *testing.T) {
+	built, err := buildMultiValuePlan(t, "select nv(n_nationkey).1 as pos, nv(n_nationkey).`1` as named "+
+		"from nation group by nv(n_nationkey).1, nv(n_nationkey).`1`")
+	require.NoError(t, err)
+	var groupBy []*plan.Expr
+	for _, node := range built.GetQuery().Nodes {
+		if node.NodeType == plan.Node_AGG {
+			groupBy = node.GroupBy
+		}
+	}
+	require.Len(t, groupBy, 2)
+	require.Equal(t, int32(1), groupBy[0].GetF().ValueIndex)
+	require.Equal(t, int32(2), groupBy[1].GetF().ValueIndex)
+	var refs []int32
+	for _, node := range built.GetQuery().Nodes {
+		if node.NodeType == plan.Node_PROJECT && len(node.ProjectList) == 2 {
+			for _, e := range node.ProjectList {
+				if col := e.GetCol(); col != nil {
+					refs = append(refs, col.ColPos)
+				}
+			}
+		}
+	}
+	require.Len(t, refs, 2)
+	require.NotEqual(t, refs[0], refs[1], "each projection reads its own group key")
 }
 
 func TestValueOfIdentity(t *testing.T) {

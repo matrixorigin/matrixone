@@ -38,6 +38,9 @@ func TestMultiValueReturnParse(t *testing.T) {
 		// a keyword after ". k" is still a keyword
 		{"select f(x). 2 from t", "select f(x).2 from t"},
 		{"select f(x). 2 as k from t", "select f(x).2 as k from t"},
+		// a name that is not a plain identifier stays quoted, so `1` is not position 1
+		{"select f(x).1, f(x).`1`, f(x).`a b`, f(x).`a``b`, f(x).`Select` from t",
+			"select f(x).1, f(x).`1`, f(x).`a b`, f(x).`a``b`, f(x).select from t"},
 		// unchanged meanings
 		{"select t.a, 1.5, .5 from t", "select t.a, 1.5, .5 from t"},
 	}
