@@ -707,15 +707,16 @@ func buildShowColumns(stmt *tree.ShowColumns, ctx CompilerContext) (*Plan, error
 	}
 	fmt.Fprintf(&sql, "col.att_comment `Comment` FROM %s.mo_columns col left join %s.mo_tables tbl ON col.att_relname_id = tbl.rel_id WHERE col.att_database = %s AND col.att_relname = %s AND ",
 		MO_CATALOG_DB_NAME, MO_CATALOG_DB_NAME, sqlquote.String(dbName), sqlquote.String(catalogTblName))
-	fmt.Fprintf(&sql, "(col.account_id = %d", accountId)
+	// The catalog binder scopes tenant scans, including shared account-0 rows.
 	if accountId == catalog.System_Account {
+		fmt.Fprintf(&sql, "(col.account_id = %d", accountId)
 		sql.WriteString(" or (col.account_id = 0 and (col.att_relname = 'mo_database' or col.att_relname = 'mo_tables' or col.att_relname = 'mo_columns'")
 		if util.TableIsClusterTable(tableDef.GetTableType()) {
 			fmt.Fprintf(&sql, " or col.att_relname = %s", sqlquote.String(catalogTblName))
 		}
-		sql.WriteString("))")
+		sql.WriteString("))) AND ")
 	}
-	sql.WriteString(") AND col.att_is_hidden = 0 ORDER BY col.attnum")
+	sql.WriteString("col.att_is_hidden = 0 ORDER BY col.attnum")
 
 	if stmt.Where != nil {
 		return returnByWhereAndBaseSQL(ctx, sql.String(), stmt.Where, ddlType)
@@ -732,23 +733,28 @@ func buildShowColumns(stmt *tree.ShowColumns, ctx CompilerContext) (*Plan, error
 }
 
 func showColumnCollationSQL(ctx context.Context, table *TableDef) string {
-	declared, collation := declaredColumnCollations(ctx, table)
+	declared, tableDefault := declaredColumnCollations(ctx, table)
+	collation := tableDefault.collation
+	if collation == "utf8_general_ci" {
+		collation = "utf8mb4_general_ci"
+	}
 	var expr strings.Builder
 	for _, col := range table.Cols {
 		if col.Hidden || (!supportsColumnCharset(&col.Typ) && !isEnumOrSetPlanType(&col.Typ)) {
 			continue
 		}
-		name := declared[col.Name]
+		var name string
+		if isEnumOrSetPlanType(&col.Typ) {
+			name = types.EnumCollationName(col.Typ.EnumCollation)
+		}
+		if name == "" {
+			name = declared[col.Name]
+		}
 		if name == "" {
 			name = collation
 		}
-		if name == "" {
-			switch {
-			case hasExplicitUTF8MB4Bin(&col.Typ):
-				name = "utf8mb4_bin"
-			case isEnumOrSetPlanType(&col.Typ):
-				name = types.EnumCollationName(col.Typ.EnumCollation)
-			}
+		if name == "" && hasExplicitUTF8MB4Bin(&col.Typ) {
+			name = "utf8mb4_bin"
 		}
 		if name == "" {
 			name = "utf8_bin"

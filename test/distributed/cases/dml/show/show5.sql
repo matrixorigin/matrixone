@@ -53,6 +53,25 @@ ALTER TABLE inherited_collation RENAME COLUMN u TO u_renamed;
 SHOW FULL COLUMNS FROM inherited_collation;
 CREATE TABLE copied_collation LIKE inherited_collation;
 SHOW FULL COLUMNS FROM copied_collation;
+CREATE TABLE inplace_collation (
+  c1 VARCHAR(10) COLLATE utf8mb4_bin,
+  e ENUM('a') CHARACTER SET utf8mb4,
+  s SET('a') CHARACTER SET utf8mb4,
+  d DATALINK
+) COLLATE utf8mb4_general_ci;
+INSERT INTO inplace_collation VALUES ('AbC', 'a', 'a', NULL);
+ALTER TABLE inplace_collation RENAME COLUMN c1 TO c2, ALGORITHM=INPLACE;
+SHOW FULL COLUMNS FROM inplace_collation;
+ALTER TABLE inplace_collation MODIFY COLUMN c2 VARCHAR(10), ALGORITHM=INPLACE;
+SHOW FULL COLUMNS FROM inplace_collation;
+SELECT c2 FROM inplace_collation;
+
+SET @show5_saved_sql_mode = @@sql_mode;
+SET sql_mode = 'ANSI_QUOTES';
+CREATE TABLE ansi_collation ("pct%s" VARCHAR(10) COLLATE utf8mb4_unicode_ci, plain VARCHAR(10));
+SET sql_mode = @show5_saved_sql_mode;
+SHOW FULL COLUMNS FROM ansi_collation;
+SHOW CREATE TABLE ansi_collation;
 CREATE TEMPORARY TABLE temp_floats (`pct%s` DOUBLE, f FLOAT, p FLOAT(16), s DOUBLE(8,2));
 DESC temp_floats;
 DROP TEMPORARY TABLE temp_floats;

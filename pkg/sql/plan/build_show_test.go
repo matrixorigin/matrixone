@@ -17,6 +17,7 @@ package plan
 import (
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/catalog"
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -27,6 +28,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"github.com/matrixorigin/matrixone/pkg/sql/util"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -297,6 +299,51 @@ func TestCoverage_buildShowColumns(t *testing.T) {
 		"show columns from nation from tpch",
 	}
 	runTestShouldPass(mock, t, sqls, false, false)
+}
+
+func TestShowColumnsIncludesSharedCatalogForTenant(t *testing.T) {
+	// The frontend normally initializes this list before serving SHOW.
+	util.InitPredefinedTables([]string{catalog.MOAccountTable})
+	t.Cleanup(func() { util.InitPredefinedTables(nil) })
+	mock := NewMockOptimizer(false)
+	mock.ctxt.GetAccountIdFunc = func() (uint32, error) { return 9, nil }
+	built, err := runOneStmt(mock, t, "show columns from mo_catalog.mo_tables")
+	require.NoError(t, err)
+
+	var scan *plan.Node
+	for _, node := range built.GetQuery().Nodes {
+		if node.NodeType == plan.Node_TABLE_SCAN && node.GetTableDef().GetName() == catalog.MO_COLUMNS {
+			scan = node
+			break
+		}
+	}
+	require.NotNil(t, scan)
+
+	// Only the shared catalog and the current tenant's visible rows qualify.
+	accounts := []uint32{0, 9, 10, 0}
+	proc := mock.ctxt.GetProcess()
+	input := batch.NewWithSize(len(scan.TableDef.Cols))
+	defer input.Clean(proc.Mp())
+	input.SetRowCount(len(accounts))
+	for i, col := range scan.TableDef.Cols {
+		vec := vector.NewVec(types.T(col.Typ.Id).ToType())
+		input.Vecs[i] = vec
+		for row, account := range accounts {
+			switch col.Name {
+			case catalog.SystemColAttr_AccID:
+				require.NoError(t, vector.AppendFixed(vec, account, false, proc.Mp()))
+			case catalog.SystemColAttr_DBName:
+				require.NoError(t, vector.AppendBytes(vec, []byte(catalog.MO_CATALOG), false, proc.Mp()))
+			case catalog.SystemColAttr_RelName:
+				require.NoError(t, vector.AppendBytes(vec, []byte(catalog.MO_TABLES), false, proc.Mp()))
+			case catalog.SystemColAttr_IsHidden:
+				require.NoError(t, vector.AppendFixed(vec, row == 3, false, proc.Mp()))
+			default:
+				require.NoError(t, vector.AppendAny(vec, nil, true, proc.Mp()))
+			}
+		}
+	}
+	require.Equal(t, []bool{true, true, false, false}, showScanMatches(t, scan, &mock.ctxt, input, len(accounts)))
 }
 
 func addMockShowTable(t *testing.T, mock *MockOptimizer, alias, physical string, temporary bool, indexedColumn string) {
@@ -601,7 +648,7 @@ func publishedShowTestRows(t *testing.T, ctx *publishedShowContext, scan *plan.N
 	return showScanMatches(t, scan, ctx, input, len(names))
 }
 
-func showScanMatches(t *testing.T, scan *plan.Node, ctx *publishedShowContext, input *batch.Batch, rows int) []bool {
+func showScanMatches(t *testing.T, scan *plan.Node, ctx CompilerContext, input *batch.Batch, rows int) []bool {
 	t.Helper()
 	proc := ctx.GetProcess()
 	matched := make([]bool, rows)
@@ -703,14 +750,19 @@ func TestShowColumnsDeclaredCollation(t *testing.T) {
 	addMockShowTable(t, mock, "collations", "collations", false, "")
 	table := mock.ctxt.tables["collations"]
 	table.Createsql = "CREATE TABLE collations (`Pct%s` VARCHAR(10) COLLATE utf8mb4_unicode_ci, " +
-		"c CHAR(8), b BLOB, e ENUM('a') COLLATE utf8mb4_bin) COLLATE utf8mb4_general_ci"
+		"c CHAR(8), b BLOB, e ENUM('a') CHARACTER SET utf8mb4, " +
+		"s SET('a') CHARACTER SET utf8mb4, d DATALINK, x BINARY(4), y VARBINARY(8)) COLLATE utf8mb4_general_ci"
 	table.Cols = []*ColDef{
 		{Name: "pct%s", OriginName: "Pct%s", Typ: plan.Type{Id: int32(types.T_varchar), Scale: types.UTF8MB4BinColumnScale}},
 		{Name: "c", Typ: plan.Type{Id: int32(types.T_char), Scale: types.UTF8MB4BinColumnScale}},
 		{Name: "b", Typ: plan.Type{Id: int32(types.T_blob)}},
 		{Name: "e", Typ: plan.Type{Id: int32(types.T_enum), Enumvalues: "a", EnumCollation: types.EnumCollationUTF8Bin}},
+		{Name: "s", Typ: plan.Type{Id: int32(types.T_uint64), Enumvalues: "a", EnumCollation: types.EnumCollationUTF8Bin}},
+		{Name: "d", Typ: plan.Type{Id: int32(types.T_datalink)}},
+		{Name: "x", Typ: plan.Type{Id: int32(types.T_binary)}},
+		{Name: "y", Typ: plan.Type{Id: int32(types.T_varbinary)}},
 	}
-	require.Equal(t, "case col.attname when 'Pct%s' then 'utf8mb4_unicode_ci' when 'c' then 'utf8mb4_general_ci' when 'e' then 'utf8mb4_bin' else null end",
+	require.Equal(t, "case col.attname when 'Pct%s' then 'utf8mb4_unicode_ci' when 'c' then 'utf8mb4_general_ci' when 'e' then 'utf8mb4_bin' when 's' then 'utf8mb4_bin' else null end",
 		showColumnCollationSQL(t.Context(), table))
 	built, err := runOneStmt(mock, t, "show full columns from collations")
 	require.NoError(t, err)
@@ -720,12 +772,47 @@ func TestShowColumnsDeclaredCollation(t *testing.T) {
 	table.Createsql = "CREATE TABLE collations (`Pct%s` VARCHAR(10), c CHAR(8), b BLOB, e ENUM('a'))"
 	table.Cols[1].Typ.Scale = 0
 	table.Cols[3].Typ.EnumCollation = types.EnumCollationGeneralCI
-	require.Equal(t, "case col.attname when 'Pct%s' then 'utf8mb4_bin' when 'c' then 'utf8_bin' when 'e' then 'utf8mb4_general_ci' else null end",
+	require.Equal(t, "case col.attname when 'Pct%s' then 'utf8mb4_bin' when 'c' then 'utf8_bin' when 'e' then 'utf8mb4_general_ci' when 's' then 'utf8mb4_bin' else null end",
 		showColumnCollationSQL(t.Context(), table))
 
 	table.Createsql = "CREATE TABLE collations LIKE source"
 	table.EnumUnsupportedDefault = &plan.EnumUnsupportedDefault{Collation: "utf8mb4_0900_ai_ci"}
 	require.Contains(t, showColumnCollationSQL(t.Context(), table), "when 'c' then 'utf8mb4_0900_ai_ci'")
+}
+
+func TestShowColumnsANSIQuotesCollation(t *testing.T) {
+	mock := NewMockOptimizer(false)
+	addMockShowTable(t, mock, "ansi_collations", "ansi_collations", false, "")
+	table := mock.ctxt.tables["ansi_collations"]
+	table.Createsql = `CREATE TABLE ansi_collations ("pct%s" VARCHAR(10) COLLATE utf8mb4_unicode_ci)`
+	table.Cols = []*ColDef{{Name: "pct%s", Typ: plan.Type{Id: int32(types.T_varchar)}}}
+
+	built, err := runOneStmt(mock, t, "show full columns from ansi_collations")
+	require.NoError(t, err)
+	require.True(t, queryContainsStringLiteral(built.GetQuery(), "pct%s"))
+	require.True(t, queryContainsStringLiteral(built.GetQuery(), "utf8mb4_unicode_ci"))
+}
+
+func TestShowCreateDeclaredColumnCollation(t *testing.T) {
+	mock := NewMockOptimizer(false)
+	const ddl = "CREATE TABLE replay_collation (c VARCHAR(10) COLLATE utf8mb4_unicode_ci, implicit VARCHAR(10)) COLLATE utf8mb4_general_ci"
+	built, err := runOneStmt(mock, t, ddl)
+	require.NoError(t, err)
+	table := built.GetDdl().GetCreateTable().GetTableDef()
+	table.Createsql = ddl
+
+	rendered, parsed, err := ConstructCreateTableSQL(&mock.ctxt, table, nil, false, nil)
+	require.NoError(t, err)
+	defer parsed.Free()
+	require.Contains(t, rendered, "`c` varchar(10) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci")
+	require.Contains(t, rendered, "`implicit` varchar(10) DEFAULT NULL")
+
+	replayed, err := BuildPlan(&mock.ctxt, parsed, false)
+	require.NoError(t, err)
+	replayedTable := replayed.GetDdl().GetCreateTable().GetTableDef()
+	replayedTable.Createsql = rendered
+	require.Equal(t, "case col.attname when 'c' then 'utf8mb4_unicode_ci' when 'implicit' then 'utf8mb4_general_ci' else null end",
+		showColumnCollationSQL(t.Context(), replayedTable))
 }
 
 func TestStrToDateRuntimeFormatType(t *testing.T) {

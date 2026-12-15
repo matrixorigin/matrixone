@@ -51,11 +51,14 @@ func ConstructCreateTableSQL(
 	useDbName bool,
 	cloneStmt *tree.CloneTable,
 ) (string, tree.Statement, error) {
+	parseCtx := context.Background()
 	sqlMode := ""
 	if ctx != nil {
+		parseCtx = ctx.GetContext()
 		sqlMode = *parserSQLModeFromContext(ctx)
 	}
-	return constructCreateTableSQLWithFormat(ctx, tableDef, snapshot, useDbName, cloneStmt, true, false, sqlMode, nil)
+	columnCollations, _ := declaredColumnCollations(parseCtx, tableDef)
+	return constructCreateTableSQLWithFormat(ctx, tableDef, snapshot, useDbName, cloneStmt, true, false, sqlMode, columnCollations, nil)
 }
 
 func constructCreateTableSQL(
@@ -73,14 +76,14 @@ func constructCreateTableSQL(
 	if columnCollations == nil {
 		columnCollations, _ = declaredColumnCollations(ctx.GetContext(), tableDef)
 	}
-	return constructCreateTableSQLWithFormat(ctx, tableDef, snapshot, useDbName, cloneStmt, includeChecks, false, "", columnCollations)
+	return constructCreateTableSQLWithFormat(ctx, tableDef, snapshot, useDbName, cloneStmt, includeChecks, false, "", columnCollations, nil)
 }
 
 // ConstructCreateTableSQLForSchemaHash preserves the 4.2 persisted DUMP
 // fingerprint. This is hash input, not executable DDL: its legacy default
 // escaping must not change when SHOW CREATE becomes replayable (#31066).
 func ConstructCreateTableSQLForSchemaHash(tableDef *plan.TableDef) (string, error) {
-	sql, _, err := constructCreateTableSQLWithFormat(nil, tableDef, nil, false, nil, true, true, "", nil)
+	sql, _, err := constructCreateTableSQLWithFormat(nil, tableDef, nil, false, nil, true, true, "", nil, nil)
 	return sql, err
 }
 
@@ -94,6 +97,7 @@ func constructCreateTableSQLWithFormat(
 	legacySchemaHash bool,
 	sqlMode string,
 	columnCollations map[string]string,
+	savedTableDefault *enumDDLDefault,
 ) (string, tree.Statement, error) {
 	var err error
 	var createStr string
@@ -206,7 +210,7 @@ func constructCreateTableSQLWithFormat(
 		fmt.Fprintf(buf, "  %s %s", sqlquote.Ident(colNameOrigin), typeStr)
 		if !legacySchemaHash {
 			name := columnCollations[col.Name]
-			if textCollationNeedsDDL(name) && supportsColumnCharset(&col.Typ) {
+			if _, supported := textColumnCollationScale(name); name != "" && supported && supportsColumnCharset(&col.Typ) {
 				buf.WriteString(" CHARACTER SET utf8mb4 COLLATE " + name)
 			} else {
 				buf.WriteString(ColumnCharsetClause(&col.Typ))
@@ -666,16 +670,10 @@ func constructCreateTableSQLWithFormat(
 	}
 	createStr += ")"
 	if !legacySchemaHash && tableDef.TableType != catalog.SystemExternalRel {
-		if unsupported := tableDef.EnumUnsupportedDefault; unsupported != nil {
-			if unsupported.Charset != "" {
-				createStr += " DEFAULT CHARACTER SET " + sqlquote.Ident(unsupported.Charset)
-			}
-			if unsupported.Collation != "" {
-				if unsupported.Charset == "" {
-					createStr += " DEFAULT"
-				}
-				createStr += " COLLATE " + sqlquote.Ident(unsupported.Collation)
-			}
+		if savedTableDefault != nil {
+			createStr += formatDeclaredTableDefault(*savedTableDefault)
+		} else if unsupported := tableDef.EnumUnsupportedDefault; unsupported != nil {
+			createStr += formatDeclaredTableDefault(enumDDLDefault{charset: unsupported.Charset, collation: unsupported.Collation})
 		} else if name := types.EnumCollationName(tableDef.DefaultCharset); name != "" {
 			createStr += " DEFAULT CHARACTER SET utf8mb4 COLLATE " + name
 		}
@@ -931,6 +929,20 @@ func constructCreateTableSQLWithFormat(
 		stmt, err = parseRenderedSQL(rewriteStr)
 	}
 	return createStr, stmt, err
+}
+
+func formatDeclaredTableDefault(d enumDDLDefault) string {
+	var clause string
+	if d.charset != "" {
+		clause = " DEFAULT CHARACTER SET " + sqlquote.Ident(d.charset)
+	}
+	if d.collation != "" {
+		if clause == "" {
+			clause = " DEFAULT"
+		}
+		clause += " COLLATE " + sqlquote.Ident(d.collation)
+	}
+	return clause
 }
 
 func indexIncludeColumnsToString(includedColumns []string, colNameToOriginName map[string]string) string {

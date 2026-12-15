@@ -37,13 +37,6 @@ func textColumnCollationScale(name string) (int32, bool) {
 	}
 }
 
-// textCollationNeedsDDL reports whether the column type can only recover the
-// collation from the saved SQL declaration.
-func textCollationNeedsDDL(name string) bool {
-	scale, supported := textColumnCollationScale(name)
-	return supported && scale == 0
-}
-
 func columnCollationAttribute(attrs []tree.ColumnAttribute) string {
 	var name string
 	for _, attr := range attrs {
@@ -56,37 +49,38 @@ func columnCollationAttribute(attrs []tree.ColumnAttribute) string {
 
 // declaredColumnCollations reads display and replay metadata without changing
 // the released encoding of column types in mo_columns.
-func declaredColumnCollations(ctx context.Context, table *TableDef) (map[string]string, string) {
+func declaredColumnCollations(ctx context.Context, table *TableDef) (map[string]string, enumDDLDefault) {
 	if table == nil {
-		return nil, ""
+		return nil, enumDDLDefault{}
 	}
 	sql := strings.ToLower(table.Createsql)
-	if !strings.Contains(sql, "collate") && !strings.Contains(sql, "like") {
-		return nil, ""
+	if !strings.Contains(sql, "collate") && !strings.Contains(sql, "like") &&
+		!strings.Contains(sql, "charset") && !strings.Contains(sql, "character") {
+		return nil, enumDDLDefault{}
 	}
 	stmt, err := parsers.ParseOne(ctx, dialect.MYSQL, table.Createsql, 1)
 	if err != nil {
-		return nil, ""
+		stmt, err = parsers.ParseOneWithSQLMode(ctx, dialect.MYSQL, table.Createsql, 1, "ANSI_QUOTES")
+		if err != nil {
+			return nil, enumDDLDefault{}
+		}
 	}
 	defer stmt.Free()
 	create, ok := stmt.(*tree.CreateTable)
 	if !ok {
-		return nil, ""
+		return nil, enumDDLDefault{}
 	}
 
-	defaultName := enumCreateTableDefault(create.Options).collation
+	tableDefault := enumCreateTableDefault(create.Options)
 	if create.IsAsLike {
 		// Older CREATE LIKE statements retain the source default separately.
 		if fallback := table.EnumUnsupportedDefault; fallback != nil {
-			defaultName = fallback.Collation
+			tableDefault = enumDDLDefault{charset: fallback.Charset, collation: fallback.Collation}
 		} else {
-			defaultName = types.EnumCollationName(table.DefaultCharset)
+			tableDefault.collation = types.EnumCollationName(table.DefaultCharset)
 		}
 	}
-	defaultName = strings.ToLower(defaultName)
-	if defaultName == "utf8_general_ci" {
-		defaultName = "utf8mb4_general_ci"
-	}
+	tableDefault.collation = strings.ToLower(tableDefault.collation)
 
 	var declared map[string]string
 	for _, def := range create.Defs {
@@ -99,5 +93,5 @@ func declaredColumnCollations(ctx context.Context, table *TableDef) (map[string]
 			}
 		}
 	}
-	return declared, defaultName
+	return declared, tableDefault
 }

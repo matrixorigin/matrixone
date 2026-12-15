@@ -3186,7 +3186,8 @@ func TestBuiltInInternalCharacterSet(t *testing.T) {
 		want int64
 		null bool
 	}{
-		{types.New(types.T_blob, 0, 0), 0, true},
+		{types.T_blob.ToType(), 0, false},
+		{types.T_datalink.ToType(), 0, false},
 		{types.New(types.T_binary, 4, 0), 0, true},
 		{types.New(types.T_varbinary, 8, 0), 0, true},
 		{types.T_int32.ToType(), 0, true},

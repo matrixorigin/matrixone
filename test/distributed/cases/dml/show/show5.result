@@ -110,7 +110,7 @@ SELECT COLUMN_NAME, CHARACTER_SET_NAME, COLLATION_NAME FROM information_schema.C
 WHERE TABLE_SCHEMA = 'db9' AND TABLE_NAME = 'collations' AND COLUMN_NAME IN ('pct%s', 'b2')
 ORDER BY COLUMN_NAME;
 COLUMN_NAME    CHARACTER_SET_NAME    COLLATION_NAME
-b2    null    null
+b2    utf8    utf8_bin
 pct%s    utf8    utf8_bin
 CREATE TABLE inherited_collation (v VARCHAR(10), t TEXT) COLLATE utf8mb4_unicode_ci;
 SHOW FULL COLUMNS FROM inherited_collation;
@@ -134,6 +134,41 @@ v    VARCHAR(12)    utf8mb4_0900_ai_ci    YES        null        select,insert,u
 t    TEXT(0)    utf8mb4_unicode_ci    YES        null        select,insert,update,references
 a    VARCHAR(10)    utf8mb4_general_ci    YES        null        select,insert,update,references
 u_renamed    VARCHAR(10)    utf8mb4_unicode_ci    YES        null        select,insert,update,references
+CREATE TABLE inplace_collation (
+c1 VARCHAR(10) COLLATE utf8mb4_bin,
+e ENUM('a') CHARACTER SET utf8mb4,
+s SET('a') CHARACTER SET utf8mb4,
+d DATALINK
+) COLLATE utf8mb4_general_ci;
+INSERT INTO inplace_collation VALUES ('AbC', 'a', 'a', NULL);
+ALTER TABLE inplace_collation RENAME COLUMN c1 TO c2, ALGORITHM=INPLACE;
+SHOW FULL COLUMNS FROM inplace_collation;
+Field    Type    Collation    Null    Key    Default    Extra    Privileges    Comment
+c2    VARCHAR(10)    utf8mb4_bin    YES        null        select,insert,update,references
+e    ENUM('a')    utf8mb4_bin    YES        null        select,insert,update,references
+s    SET('a')    utf8mb4_bin    YES        null        select,insert,update,references
+d    DATALINK(0)    null    YES        null        select,insert,update,references
+ALTER TABLE inplace_collation MODIFY COLUMN c2 VARCHAR(10), ALGORITHM=INPLACE;
+SHOW FULL COLUMNS FROM inplace_collation;
+Field    Type    Collation    Null    Key    Default    Extra    Privileges    Comment
+c2    VARCHAR(10)    utf8mb4_general_ci    YES        null        select,insert,update,references
+e    ENUM('a')    utf8mb4_bin    YES        null        select,insert,update,references
+s    SET('a')    utf8mb4_bin    YES        null        select,insert,update,references
+d    DATALINK(0)    null    YES        null        select,insert,update,references
+SELECT c2 FROM inplace_collation;
+c2
+AbC
+SET @show5_saved_sql_mode = @@sql_mode;
+SET sql_mode = 'ANSI_QUOTES';
+CREATE TABLE ansi_collation ("pct%s" VARCHAR(10) COLLATE utf8mb4_unicode_ci, plain VARCHAR(10));
+SET sql_mode = @show5_saved_sql_mode;
+SHOW FULL COLUMNS FROM ansi_collation;
+Field    Type    Collation    Null    Key    Default    Extra    Privileges    Comment
+pct%s    VARCHAR(10)    utf8mb4_unicode_ci    YES        null        select,insert,update,references
+plain    VARCHAR(10)    utf8_bin    YES        null        select,insert,update,references
+SHOW CREATE TABLE ansi_collation;
+Table    Create Table
+ansi_collation    CREATE TABLE `ansi_collation` (\n  `pct%s` varchar(10) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci DEFAULT NULL,\n  `plain` varchar(10) DEFAULT NULL\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 CREATE TEMPORARY TABLE temp_floats (`pct%s` DOUBLE, f FLOAT, p FLOAT(16), s DOUBLE(8,2));
 DESC temp_floats;
 Field    Type    Null    Key    Default    Extra    Comment

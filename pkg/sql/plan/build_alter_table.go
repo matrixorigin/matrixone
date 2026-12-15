@@ -670,9 +670,7 @@ Loop:
 			if err != nil {
 				return plan.AlterTable_DEFAULT, err
 			}
-			// COPY rewrites rel_createsql with the new name.
-			declared, _ := declaredColumnCollations(ctx, tableDef)
-			if requiresRebuild || declared[option.OldColumnName.ColName()] != "" {
+			if requiresRebuild {
 				algorithm = plan.AlterTable_COPY
 			} else {
 				algorithm = plan.AlterTable_INPLACE
@@ -758,13 +756,6 @@ func isInplaceModifyColumn(
 		return
 	}
 
-	// A declaration change must also rewrite rel_createsql.
-	declared, _ := declaredColumnCollations(ctx, tableDef)
-	before, after := declared[oCol.Name], columnCollationAttribute(clause.NewColumn.Attributes)
-	if before != after && (textCollationNeedsDDL(before) || textCollationNeedsDDL(after)) {
-		return false, nil
-	}
-
 	ok, err = positionMatched(ctx, clause.Position, tableDef, oCol)
 	if err != nil {
 		return
@@ -790,6 +781,37 @@ func isInplaceModifyColumn(
 	}
 
 	return
+}
+
+// refreshInplaceCreateSQL publishes the declaration with the replacement column
+// definitions. The engine writes rel_createsql from the table properties.
+func refreshInplaceCreateSQL(ctx CompilerContext, table *TableDef, collations map[string]string, tableDefault enumDDLDefault) error {
+	// The replay renderer normally includes the typed ENUM/SET default. Keep
+	// the original table declaration so implicit text columns keep their
+	// SHOW FULL COLUMNS collation when this metadata is read back.
+	sql, stmt, err := constructCreateTableSQLWithFormat(ctx, table, nil, false, nil, true, false, "", collations, &tableDefault)
+	if err != nil {
+		return err
+	}
+	stmt.Free()
+
+	table.Createsql = sql
+	for _, def := range table.Defs {
+		for _, prop := range def.GetProperties().GetProperties() {
+			if prop.Key == catalog.SystemRelAttr_CreateSQL {
+				prop.Value = sql
+				return nil
+			}
+		}
+	}
+	table.Defs = append(table.Defs, &plan.TableDef_DefType{
+		Def: &plan.TableDef_DefType_Properties{
+			Properties: &plan.PropertiesDef{
+				Properties: []*plan.Property{{Key: catalog.SystemRelAttr_CreateSQL, Value: sql}},
+			},
+		},
+	})
+	return nil
 }
 
 func positionMatched(

@@ -4246,6 +4246,8 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext) (*Plan, 
 	}
 	unsupportedErrFmt := "unsupported alter option in inplace mode: %s"
 
+	columnCollations, tableDefault := declaredColumnCollations(ctx.GetContext(), tableDef)
+	var refreshCreateSQL bool
 	var detectSqls []string
 	var updateSqls []string
 	uniqueIndexInfos := make([]*tree.UniqueIndex, 0)
@@ -4780,6 +4782,14 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext) (*Plan, 
 					}
 				}
 			}
+			name := columnCollationAttribute(opt.NewColumn.Attributes)
+			if name != "" || columnCollations[original.Name] != "" {
+				refreshCreateSQL = true
+				if columnCollations == nil {
+					columnCollations = make(map[string]string)
+				}
+				columnCollations[original.Name] = name
+			}
 		case *tree.AlterTableRenameColumnClause:
 			if err := checkTableType(ctx.GetContext(), tableDef, ""); err != nil {
 				return nil, err
@@ -4817,6 +4827,13 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext) (*Plan, 
 				return nil, err
 			}
 
+			oldName, newName := opt.OldColumnName.ColName(), opt.NewColumnName.ColName()
+			if name := columnCollations[oldName]; name != "" {
+				refreshCreateSQL = true
+				delete(columnCollations, oldName)
+				columnCollations[newName] = name
+			}
+
 			if !IsFkBannedDatabase(databaseName) {
 				updateSqls = append(updateSqls,
 					getSqlForRenameColumn(tableDef.DbName,
@@ -4850,6 +4867,11 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext) (*Plan, 
 	}
 
 	if alterTable.CopyTableDef != nil {
+		if refreshCreateSQL {
+			if err := refreshInplaceCreateSQL(ctx, alterTable.CopyTableDef, columnCollations, tableDefault); err != nil {
+				return nil, err
+			}
+		}
 		alterTable.Actions = append(alterTable.Actions, &plan.AlterTable_Action{
 			Action: &plan.AlterTable_Action_AlterReplaceDef{
 				AlterReplaceDef: &plan.AlterReplaceDef{},
