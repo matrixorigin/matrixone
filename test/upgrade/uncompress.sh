@@ -46,13 +46,15 @@ case $phase in
         ;;
     upgrade)
         expect 'SELECT n,OCTET_LENGTH(UNCOMPRESS(payload)) FROM frames WHERE id=1' $'NULL\t40000'
-        # Fresh COMPRESS writes zlib. Replay the old raw frame as a control.
+        # Fresh COMPRESS writes zlib (empty string produces empty bytes).
+        # Replay the old raw frame as a control alongside an empty-payload row.
         sql "INSERT INTO frames (id,payload) VALUES
              (5,COMPRESS(REPEAT('A',40000))),
-             (6,COMPRESS(REPEAT('A',40)));
+             (6,COMPRESS(REPEAT('A',40))),
+             (8,COMPRESS(''));
              INSERT INTO frames (id,payload) SELECT 7,payload FROM frames WHERE id=1;"
         expect 'SELECT id,n,OCTET_LENGTH(UNCOMPRESS(payload)) FROM frames WHERE id>=5 ORDER BY id' \
-            $'5\t40000\t40000\n6\t40\t40\n7\t40000\t40000'
+            $'5\t40000\t40000\n6\t40\t40\n7\t40000\t40000\n8\tNULL\t0'
         check_reads 40000 $'5\n7'
         check_reads 40 6
         sql 'UPDATE frames SET payload=payload;
@@ -63,8 +65,9 @@ case $phase in
     *) echo 'expected seed, upgrade or verify' >&2; exit 2 ;;
 esac
 
-expect 'SELECT n FROM frames IGNORE INDEX (ix_n) ORDER BY id' $'40000\n3\nNULL\nNULL\n40000\n40\n40000'
+expect 'SELECT n FROM frames IGNORE INDEX (ix_n) ORDER BY id' $'40000\n3\nNULL\nNULL\n40000\n40\n40000\nNULL'
 expect 'SELECT COUNT(*) FROM frames IGNORE INDEX (ix_n)
-        WHERE NOT (n <=> OCTET_LENGTH(UNCOMPRESS(payload)))' 0
+        WHERE NOT (n <=> CASE WHEN OCTET_LENGTH(payload) = 0 THEN NULL
+                              ELSE OCTET_LENGTH(UNCOMPRESS(payload)) END)' 0
 check_reads 40000 $'1\n5\n7'
 check_reads 40 6

@@ -33,17 +33,25 @@ WHERE LOWER(generation_expression) LIKE '%uncompress%';
 
 以下示例针对普通表 `frames(id, payload, n)`，其中 `n` 是
 `OCTET_LENGTH(UNCOMPRESS(payload))` 的 STORED 生成列，`ix_n` 是其普通索引。
-按实际表达式从基础列重算，使用 NULL 安全比较。对于 UNIQUE，先按完整新键检查冲突，
+按实际表达式从基础列重算，使用 NULL 安全比较；由于升级前已持久化的 `UNCOMPRESS`
+（388/0–3）对空输入 `''` 仍返回 `NULL`（新绑定 388/4–7 返回 `''`，字节长度 0），
+核对和唯一键冲突预检需用 `CASE WHEN OCTET_LENGTH(payload) = 0 THEN NULL ELSE OCTET_LENGTH(UNCOMPRESS(payload)) END`
+对齐旧绑定语义，避免将空输入误报为差异或唯一键冲突。对于 UNIQUE，先按完整新键检查冲突，
 例如单列唯一键可执行第二条查询。检查新值是否违反 CHECK 或非空约束。
 
 ```sql
-SELECT id, n, OCTET_LENGTH(UNCOMPRESS(payload)) AS actual
+SELECT id, n,
+       CASE WHEN OCTET_LENGTH(payload) = 0 THEN NULL
+            ELSE OCTET_LENGTH(UNCOMPRESS(payload)) END AS actual
 FROM frames IGNORE INDEX (ix_n)
-WHERE NOT (n <=> OCTET_LENGTH(UNCOMPRESS(payload)));
+WHERE NOT (n <=> CASE WHEN OCTET_LENGTH(payload) = 0 THEN NULL
+                      ELSE OCTET_LENGTH(UNCOMPRESS(payload)) END);
 
-SELECT OCTET_LENGTH(UNCOMPRESS(payload)) AS new_n, COUNT(*)
+SELECT CASE WHEN OCTET_LENGTH(payload) = 0 THEN NULL
+            ELSE OCTET_LENGTH(UNCOMPRESS(payload)) END AS new_n,
+       COUNT(*)
 FROM frames IGNORE INDEX (ix_n)
-GROUP BY OCTET_LENGTH(UNCOMPRESS(payload))
+GROUP BY new_n
 HAVING new_n IS NOT NULL AND COUNT(*) > 1;
 ```
 
@@ -87,6 +95,8 @@ test/upgrade/uncompress.sh verify -h127.0.0.1 -P6001 -uroot -p
 ```
 
 升级阶段先验证旧行 1 的生成值仍为 NULL。新写入的 zlib 行 5 和 6 分别为 40000
-和 40，重放原始 DEFLATE 的行 7 为 40000。三行的生成值都必须与直接解压一致。
-重算和重建后，两种访问路径对 40000 都必须返回行 1、5、7，对 40 都必须返回行 6。
+和 40，重放原始 DEFLATE 的行 7 为 40000，新写入空载荷 `COMPRESS('')` 的行 8 在旧
+持久化绑定（388/0–3）中仍保留 NULL（新绑定 `UNCOMPRESS(payload)` 长度为 0）。
+重算和重建后，两种访问路径对 40000 都必须返回行 1、5、7，对 40 都必须返回行 6，
+差异查询按旧绑定空输入规则（`OCTET_LENGTH(payload) = 0` 对应 `NULL`）结果必须为 0。
 短输入、NULL 和损坏帧的对照值也必须符合预期。
