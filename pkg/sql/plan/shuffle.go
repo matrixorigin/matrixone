@@ -1216,7 +1216,16 @@ func dontShuffle(node *plan.Node, builder *QueryBuilder) bool {
 	return false
 }
 
-// to determine if groupby need to go shuffle
+func groupingKeyHasEffects(expr *plan.Expr) bool {
+	if f := expr.GetF().GetFunc(); f != nil {
+		id, _ := function.DecodeOverloadID(f.Obj)
+		if function.HasExecutionSideEffects(id) {
+			return true
+		}
+	}
+	return slices.ContainsFunc(scalarExprChildren(expr), groupingKeyHasEffects)
+}
+
 func determineShuffleForGroupBy(node *plan.Node, builder *QueryBuilder) {
 	// do not shuffle by default
 	node.Stats.HashmapStats.ShuffleColIdx = -1
@@ -1461,25 +1470,35 @@ func determineShuffleForScan(node *plan.Node, builder *QueryBuilder) {
 }
 
 func determineShuffleMethod(nodeID int32, builder *QueryBuilder) {
-	determineShuffleMethodWithColRefMode(nodeID, builder, false)
+	determineShuffleMethodWithColRefMode(nodeID, builder, false, false)
 }
 
 func determineShuffleMethodAfterRemap(nodeID int32, builder *QueryBuilder) {
-	determineShuffleMethodWithColRefMode(nodeID, builder, true)
+	determineShuffleMethodWithColRefMode(nodeID, builder, true, false)
 }
 
-func determineShuffleMethodWithColRefMode(nodeID int32, builder *QueryBuilder, afterRemap bool) {
+func determineShuffleMethodWithColRefMode(nodeID int32, builder *QueryBuilder, afterRemap, requireMerge bool) {
 	if builder.optimizerHints != nil && builder.optimizerHints.determineShuffle == 1 {
 		return
 	}
 	node := builder.qry.Nodes[nodeID]
-	if len(node.Children) > 0 {
-		for _, child := range node.Children {
-			determineShuffleMethodWithColRefMode(child, builder, afterRemap)
-		}
+	// Limiting the single output row cannot stop a scalar aggregate mid-input.
+	requireMerge = (requireMerge || node.Limit != nil) && !isScalarAggregate(node)
+	if len(node.Children) != 0 && !requireMerge {
+		requireMerge = hasVolatileGroupingConsumer(node)
+	}
+	for _, child := range node.Children {
+		determineShuffleMethodWithColRefMode(child, builder, afterRemap, requireMerge)
 	}
 	switch node.NodeType {
 	case plan.Node_AGG:
+		// One shuffle partition can emit rows while another still runs keys.
+		// A limit can cancel that work and a volatile consumer can observe it.
+		if requireMerge && slices.ContainsFunc(node.GroupBy, groupingKeyHasEffects) {
+			node.Stats.HashmapStats.Shuffle = false
+			node.Stats.HashmapStats.ShuffleColIdx = -1
+			return
+		}
 		determineShuffleForGroupBy(node, builder)
 	case plan.Node_TABLE_SCAN:
 		determineShuffleForScan(node, builder)
