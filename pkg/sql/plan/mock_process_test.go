@@ -27,6 +27,7 @@ import (
 
 func TestMockCompilerContextTableIDs(t *testing.T) {
 	ctx := NewMockCompilerContext(false)
+	require.Len(t, ctx.id2name, len(ctx.tables), "shadowed tables must not retain lookup IDs")
 	for name, table := range ctx.tables {
 		if !catalog.IsSystemTableByName(name) {
 			require.Greater(t, table.TblId, uint64(catalog.MO_RESERVED_MAX), name)
@@ -35,6 +36,7 @@ func TestMockCompilerContextTableIDs(t *testing.T) {
 		require.NoError(t, err)
 		require.NotNil(t, resolved, name)
 		require.Equal(t, name, resolved.Name)
+		require.NotNil(t, ref, name)
 		require.Equal(t, int64(table.TblId), ref.Obj, name)
 	}
 }
