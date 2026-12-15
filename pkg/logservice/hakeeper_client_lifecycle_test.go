@@ -114,6 +114,29 @@ func TestManagedHAKeeperAdmissionAfterClose(t *testing.T) {
 	require.NoError(t, c.Close())
 }
 
+func TestManagedHAKeeperCloseDuringSend(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		started, closed := make(chan struct{}), make(chan struct{})
+		c := &managedHAKeeperClient{}
+		c.mu.client = lifecycleHAKeeperClient(&lifecycleRPCClient{
+			send: func(context.Context, morpc.Message) (*morpc.Future, error) {
+				close(started)
+				<-closed
+				return nil, morpc.ErrClientClosing
+			},
+			close: func() error { close(closed); return nil },
+		})
+		ctx, cancel := context.WithTimeout(t.Context(), time.Hour)
+		defer cancel()
+		done := make(chan error, 1)
+		go func() { _, err := c.AllocateIDByKeyWithBatch(ctx, "key", 1); done <- err }()
+		<-started
+		require.NoError(t, c.Close())
+		require.True(t, moerr.IsMoErrCode(<-done, moerr.ErrClientClosed))
+		require.Nil(t, c.mu.client)
+	})
+}
+
 func TestManagedHAKeeperLateFailureKeepsReplacement(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		oldNew, oldInterval := newHAKeeperClientFunc, hakeeperClientRetryInterval
@@ -141,8 +164,10 @@ func TestManagedHAKeeperLateFailureKeepsReplacement(t *testing.T) {
 				case 2:
 					close(secondStarted)
 					<-releaseSecond
+					return nil, morpc.ErrClientClosing
 				case 3:
 					<-rebuilding
+					return nil, moerr.NewClientClosedNoCtx()
 				default:
 					panic("unexpected old-generation request")
 				}

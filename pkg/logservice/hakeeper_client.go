@@ -1594,6 +1594,12 @@ func (c *hakeeperClient) request(ctx context.Context, req pb.Request) (pb.Respon
 	future, err := c.client.Send(ctx, c.addr, r)
 	if err != nil {
 		r.Release()
+		// Send rejected the request before enqueue. This MORPC client is a
+		// replaceable transport. Managed Close is enforced by retry admission.
+		// Never reinterpret an error from a response as a failed send.
+		if moerr.IsMoErrCode(err, moerr.ErrClientClosed) {
+			return pb.Response{}, moerr.NewBackendClosedNoCtx()
+		}
 		return pb.Response{}, normalizeHAKeeperClientError(ctx, err)
 	}
 	defer future.Close()
