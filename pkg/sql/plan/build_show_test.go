@@ -15,6 +15,7 @@
 package plan
 
 import (
+	"context"
 	"testing"
 
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
@@ -619,4 +620,18 @@ func TestShowTablesAdmissionDowngradeDuringPlanning(t *testing.T) {
 	ctx := &showDowngradeCompilerContext{CompilerContext: mock.CurrentContext(), downgrade: func() { rt.SetGlobalVariables(moruntime.MOProtocolVersion, defines.MORPCVersion11) }}
 	_, err = BuildPlan(ctx, stmt, false)
 	require.ErrorContains(t, err, "protocol version 12")
+}
+
+func TestShowColumnsDeclaredCollation(t *testing.T) {
+	for _, tc := range []struct {
+		createSQL string
+		want      string
+	}{
+		{"CREATE TABLE t (c VARCHAR(8))", "utf8_bin"},
+		{"CREATE TABLE t (c VARCHAR(8)) COLLATE utf8mb4_bin", "utf8mb4_bin"},
+		{"CREATE TABLE t (c VARCHAR(8)) COLLATE utf8mb4_general_ci", "utf8mb4_general_ci"},
+		{"CREATE TABLE t (c VARCHAR(8)) COLLATE utf8_general_ci", "utf8mb4_general_ci"},
+	} {
+		require.Equal(t, tc.want, showColumnsDefaultCollation(context.Background(), tc.createSQL), tc.createSQL)
+	}
 }
