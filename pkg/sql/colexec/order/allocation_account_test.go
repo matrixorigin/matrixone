@@ -27,6 +27,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	mosort "github.com/matrixorigin/matrixone/pkg/sort"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/internal/ordersites"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
@@ -1131,4 +1132,69 @@ func TestAccountedOrderRadixScratchIsOptional(t *testing.T) {
 	// room for everything the comparator sort needs, not for the radix scratch
 	_, reserved = runAccountedInt64Order(t, rows, peakOrdered+(peakRadix-peakOrdered)/4, shuffled)
 	require.False(t, reserved, "the scratch did not fit, so the sort must not keep one")
+}
+
+// TestAccountedOrderRadixScratchKeptWhenGrowthIsRejected sorts three runs in one execution:
+// a small run grows the radix scratch, a larger run whose growth is rejected keeps it and
+// sorts with the comparator, and a third run grows it again. The account is back to zero
+// after cleanup.
+func TestAccountedOrderRadixScratchKeptWhenGrowthIsRejected(t *testing.T) {
+	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZeroNoFixed())
+	op := newAccountedOrder(&plan.OrderBySpec{Expr: newOrderColumnExpression(0, types.T_int64)})
+	const limit = 64 << 20
+	state := installOrderTestAllocation(t, op, limit, nil)
+	op.AppendChild(colexec.NewMockOperator().WithBatchs(nil))
+	require.NoError(t, op.Prepare(proc))
+	ctr := &op.ctr
+	run := func(rows int, reject bool) {
+		t.Helper()
+		vec := vector.NewVec(types.T_int64.ToType(), proc.Mp())
+		for i := 0; i < rows; i++ {
+			require.NoError(t, vector.AppendFixed(vec, int64((i*7919)%rows), false, proc.Mp()))
+		}
+		defer vec.Free(proc.Mp())
+		ctr.sortVectors, ctr.sortTypes = []*vector.Vector{vec}, []types.Type{types.T_int64.ToType()}
+		defer func() { ctr.sortVectors, ctr.sortTypes = nil, nil }()
+		keys, rowIdx := cap(ctr.sortScratch.RadixKeys), cap(ctr.sortScratch.RadixRows)
+		var filler []byte
+		var fillerMP *mpool.MPool
+		if reject {
+			// leave the account less room than either buffer's growth
+			room := int(limit - state.account.Snapshot().Used)
+			var err error
+			filler, fillerMP, err = growOrderSliceWithCapacityClass[byte](nil, nil, room-1024, proc,
+				state.account, ordersites.OrderSelections, mpool.AllocationCapacityClassDefault)
+			require.NoError(t, err)
+		}
+		require.NoError(t, ctr.growRadixScratch(proc))
+		if reject {
+			require.Equal(t, keys, cap(ctr.sortScratch.RadixKeys))
+			require.Equal(t, rowIdx, cap(ctr.sortScratch.RadixRows))
+			mpool.FreeSlice(fillerMP, filler)
+		}
+		require.GreaterOrEqual(t, cap(ctr.sortScratch.RadixKeys), keys, "growth dropped the keys")
+		require.GreaterOrEqual(t, cap(ctr.sortScratch.RadixRows), rowIdx, "growth dropped the rows")
+		require.Equal(t, cap(ctr.sortScratch.RadixKeys) != 0, ctr.sortRadixKeysMP != nil)
+		require.Equal(t, cap(ctr.sortScratch.RadixRows) != 0, ctr.sortRadixRowsMP != nil)
+		order := make([]int64, rows)
+		for i := range order {
+			order[i] = int64(i)
+		}
+		mosort.SortByVectorsWithTypesAndScratch(order, ctr.sortVectors, []bool{false}, []bool{false}, ctr.sortTypes, &ctr.sortScratch)
+		values := vector.MustFixedColWithTypeCheck[int64](vec)
+		for i := 1; i < rows; i++ {
+			require.LessOrEqual(t, values[order[i-1]], values[order[i]], "row %d", i)
+		}
+	}
+	run(5000, false)
+	require.NotZero(t, cap(ctr.sortScratch.RadixKeys))
+	run(20000, true)
+	run(20000, false)
+	require.GreaterOrEqual(t, cap(ctr.sortScratch.RadixKeys), 2*20000)
+	require.GreaterOrEqual(t, cap(ctr.sortScratch.RadixRows), 2*20000)
+	op.Children[0].Free(proc, false, nil)
+	op.Free(proc, false, nil)
+	finalizeOrderTestAllocation(t, op, state)
+	proc.Free()
+	require.Zero(t, proc.Mp().CurrNB())
 }

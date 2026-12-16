@@ -380,6 +380,8 @@ func (ctr *container) clearRecoveryCapacity(
 	return nil
 }
 
+// growOrderSliceWithCapacityClass returns values resized to required, grown through
+// account when it is too small. On an error it returns values and owner unchanged.
 func growOrderSliceWithCapacityClass[T any](
 	values []T,
 	owner *mpool.MPool,
@@ -392,7 +394,7 @@ func growOrderSliceWithCapacityClass[T any](
 	if required < 0 || proc == nil ||
 		(account == nil && owner != nil) ||
 		(account != nil && (cap(values) == 0) != (owner == nil)) {
-		return nil, owner, mpool.ErrAllocationAccountInvalid
+		return values, owner, mpool.ErrAllocationAccountInvalid
 	}
 	if required <= cap(values) {
 		return values[:required], owner, nil
@@ -404,13 +406,13 @@ func growOrderSliceWithCapacityClass[T any](
 	var value T
 	elementSize := uint64(unsafe.Sizeof(value))
 	if elementSize == 0 || uint64(required) > uint64(math.MaxInt64)/elementSize {
-		return nil, owner, mpool.ErrAllocationAllocatorLimit
+		return values, owner, mpool.ErrAllocationAllocatorLimit
 	}
 	oldBytes := int64(uint64(cap(values)) * elementSize)
 	requiredBytes := int64(uint64(required) * elementSize)
 	nextBytes, ok := mpool.GrowCapacity(oldBytes, requiredBytes)
 	if !ok || nextBytes < requiredBytes {
-		return nil, owner, mpool.ErrAllocationAllocatorLimit
+		return values, owner, mpool.ErrAllocationAllocatorLimit
 	}
 	capacity := int((uint64(nextBytes) + elementSize - 1) / elementSize)
 	next, err := mpool.MakeSliceAccountedWithCapacityClass[T](
@@ -422,7 +424,7 @@ func growOrderSliceWithCapacityClass[T any](
 		capacityClass,
 	)
 	if err != nil {
-		return nil, owner, err
+		return values, owner, err
 	}
 	copy(next, values)
 	if cap(values) != 0 {
