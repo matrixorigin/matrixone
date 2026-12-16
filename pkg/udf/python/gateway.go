@@ -359,7 +359,7 @@ func (g *Gateway) ValidateDefinition(ctx context.Context, definition *udf.Routin
 			return errutil.Wrapf(err, "UNSUPPORTED_ROUTINE_VERSION: Python argument descriptor %d", index)
 		}
 	}
-	returnDescriptor, err := NewTypeDescriptor(definition.ReturnType)
+	returns, err := returnDescriptors(definition.ReturnType, definition.ReturnTypes)
 	if err != nil {
 		return errutil.Wrapf(err, "UNSUPPORTED_ROUTINE_VERSION: Python return descriptor")
 	}
@@ -368,7 +368,7 @@ func (g *Gateway) ValidateDefinition(ctx context.Context, definition *udf.Routin
 		definition.Handler, definition.Mode, definition.NullPolicy,
 		definition.ABIContract, definition.AdapterVersion,
 		definition.ArtifactDigest, definition.EnvironmentDigest, definition.SDKVersion,
-		args, returnDescriptor,
+		args, returns,
 	)
 	if err != nil {
 		return errutil.Wrapf(err, "UNSUPPORTED_ROUTINE_VERSION: Python definition fingerprint cannot be computed")
@@ -414,7 +414,8 @@ func (g *Gateway) ValidateDefinition(ctx context.Context, definition *udf.Routin
 		AdapterVersion: definition.AdapterVersion, SDKVersion: definition.SDKVersion,
 		DefinitionSchemaVersion: definition.DefinitionSchemaVersion,
 		ArtifactDigest:          definition.ArtifactDigest, EnvironmentDigest: definition.EnvironmentDigest,
-		DefinitionFingerprint: definition.DefinitionFingerprint, Args: args, Return: returnDescriptor,
+		DefinitionFingerprint: definition.DefinitionFingerprint, Args: args,
+		Return: returns[0], Returns: multiReturns(returns), ValueIndex: multiValueIndex(returns, 1),
 		MaxBatchBytes: g.cfg.MaxBatchBytes, MaxBatchRows: g.cfg.MaxBatchRows,
 		MaxInvocationRows: g.cfg.MaxInvocationRows, MaxInvocationResultBytes: g.cfg.MaxInvocationResultBytes,
 		HandlerTimeoutSeconds: g.cfg.RequestTimeout.Seconds(),
@@ -435,7 +436,7 @@ func (g *Gateway) ValidateDefinition(ctx context.Context, definition *udf.Routin
 	if err != nil {
 		return err
 	}
-	payload, err := json.Marshal(definitionValidationPayload{
+	validation := definitionValidationPayload{
 		AccountID:               definition.AccountID,
 		Handler:                 definition.Handler,
 		Source:                  source,
@@ -449,8 +450,13 @@ func (g *Gateway) ValidateDefinition(ctx context.Context, definition *udf.Routin
 		EnvironmentDigest:       definition.EnvironmentDigest,
 		DefinitionFingerprint:   definition.DefinitionFingerprint,
 		Args:                    args,
-		Return:                  returnDescriptor,
-	})
+	}
+	if len(returns) == 1 {
+		validation.Return = &returns[0]
+	} else {
+		validation.Returns = returns
+	}
+	payload, err := json.Marshal(validation)
 	if err != nil {
 		return errutil.Wrapf(err, "python udf: encode definition validation")
 	}
@@ -603,32 +609,36 @@ func (g *Gateway) withLifecycleContext(parent context.Context) (context.Context,
 }
 
 type openPayload struct {
-	FunctionRef              udf.FunctionRef       `json:"function_ref"`
-	Handler                  string                `json:"handler"`
-	Source                   string                `json:"source"`
-	Mode                     string                `json:"mode"`
-	NullPolicy               string                `json:"null_policy"`
-	ABIContract              string                `json:"abi_contract"`
-	AdapterVersion           string                `json:"adapter_version"`
-	SDKVersion               string                `json:"sdk_version"`
-	DefinitionSchemaVersion  int                   `json:"definition_schema_version"`
-	ArtifactDigest           string                `json:"artifact_digest"`
-	EnvironmentDigest        string                `json:"environment_digest"`
-	DefinitionFingerprint    string                `json:"definition_fingerprint"`
-	Context                  map[string]string     `json:"context,omitempty"`
-	CallsiteID               string                `json:"callsite_id"`
-	MayError                 bool                  `json:"may_error"`
-	SecurityMode             string                `json:"security_mode"`
-	Leakproof                bool                  `json:"leakproof"`
-	StatementContext         *udf.StatementContext `json:"statement_context,omitempty"`
-	SecurityFrame            *udf.SecurityFrame    `json:"security_frame,omitempty"`
-	Args                     []TypeDescriptor      `json:"args"`
-	Return                   TypeDescriptor        `json:"return"`
-	MaxBatchBytes            int64                 `json:"max_batch_bytes"`
-	MaxBatchRows             int64                 `json:"max_batch_rows"`
-	MaxInvocationRows        int64                 `json:"max_invocation_rows"`
-	MaxInvocationResultBytes int64                 `json:"max_invocation_result_bytes"`
-	HandlerTimeoutSeconds    float64               `json:"handler_timeout_seconds"`
+	FunctionRef             udf.FunctionRef       `json:"function_ref"`
+	Handler                 string                `json:"handler"`
+	Source                  string                `json:"source"`
+	Mode                    string                `json:"mode"`
+	NullPolicy              string                `json:"null_policy"`
+	ABIContract             string                `json:"abi_contract"`
+	AdapterVersion          string                `json:"adapter_version"`
+	SDKVersion              string                `json:"sdk_version"`
+	DefinitionSchemaVersion int                   `json:"definition_schema_version"`
+	ArtifactDigest          string                `json:"artifact_digest"`
+	EnvironmentDigest       string                `json:"environment_digest"`
+	DefinitionFingerprint   string                `json:"definition_fingerprint"`
+	Context                 map[string]string     `json:"context,omitempty"`
+	CallsiteID              string                `json:"callsite_id"`
+	MayError                bool                  `json:"may_error"`
+	SecurityMode            string                `json:"security_mode"`
+	Leakproof               bool                  `json:"leakproof"`
+	StatementContext        *udf.StatementContext `json:"statement_context,omitempty"`
+	SecurityFrame           *udf.SecurityFrame    `json:"security_frame,omitempty"`
+	Args                    []TypeDescriptor      `json:"args"`
+	Return                  TypeDescriptor        `json:"return"`
+	// Returns is every value of a function that returns several; the
+	// invocation yields value ValueIndex (1-based), described by Return.
+	Returns                  []TypeDescriptor `json:"returns,omitempty"`
+	ValueIndex               int              `json:"value_index,omitempty"`
+	MaxBatchBytes            int64            `json:"max_batch_bytes"`
+	MaxBatchRows             int64            `json:"max_batch_rows"`
+	MaxInvocationRows        int64            `json:"max_invocation_rows"`
+	MaxInvocationResultBytes int64            `json:"max_invocation_result_bytes"`
+	HandlerTimeoutSeconds    float64          `json:"handler_timeout_seconds"`
 }
 
 func marshalOpenInvocation(tuple protocol.FencingTuple, payload openPayload) ([]byte, error) {
@@ -704,6 +714,10 @@ func (g *Gateway) Execute(ctx context.Context, invocation *udf.Invocation, resul
 			return err
 		}
 	}
+	returns, err := returnDescriptors(invocation.ReturnType, invocation.ReturnTypes)
+	if err != nil {
+		return err
+	}
 	returnDescriptor, err := NewTypeDescriptor(invocation.ReturnType)
 	if err != nil {
 		return err
@@ -776,6 +790,7 @@ func (g *Gateway) Execute(ctx context.Context, invocation *udf.Invocation, resul
 		MayError: execution.MayError, SecurityMode: execution.SecurityMode,
 		Leakproof: execution.Leakproof, StatementContext: execution.StatementContext,
 		SecurityFrame: execution.SecurityFrame, Args: args, Return: returnDescriptor,
+		Returns: multiReturns(returns), ValueIndex: multiValueIndex(returns, execution.ValueIndex),
 		MaxBatchBytes: g.cfg.MaxBatchBytes, MaxBatchRows: g.cfg.MaxBatchRows,
 		MaxInvocationRows: g.cfg.MaxInvocationRows, MaxInvocationResultBytes: g.cfg.MaxInvocationResultBytes,
 		HandlerTimeoutSeconds: g.cfg.RequestTimeout.Seconds(),
@@ -1308,7 +1323,10 @@ type definitionValidationPayload struct {
 	EnvironmentDigest       string           `json:"environment_digest"`
 	DefinitionFingerprint   string           `json:"definition_fingerprint"`
 	Args                    []TypeDescriptor `json:"args"`
-	Return                  TypeDescriptor   `json:"return"`
+	// Exactly one of Return and Returns: Returns for a function that returns
+	// several values.
+	Return  *TypeDescriptor  `json:"return,omitempty"`
+	Returns []TypeDescriptor `json:"returns,omitempty"`
 }
 
 type definitionValidationResponse struct {
@@ -2048,9 +2066,12 @@ func validateInvocationHeader(invocation *udf.Invocation) error {
 		}
 		args[index] = descriptor
 	}
-	returnDescriptor, err := NewTypeDescriptor(invocation.ReturnType)
+	returns, err := returnDescriptors(invocation.ReturnType, invocation.ReturnTypes)
 	if err != nil {
 		return errutil.Wrapf(err, "UNSUPPORTED_ROUTINE_VERSION: Python return descriptor")
+	}
+	if err := validateValueSelection(invocation); err != nil {
+		return err
 	}
 	if err := validateInvocationInputs(invocation, args); err != nil {
 		return err
@@ -2060,7 +2081,7 @@ func validateInvocationHeader(invocation *udf.Invocation) error {
 		invocation.Handler, invocation.Mode, invocation.NullPolicy,
 		invocation.ABIContract, invocation.AdapterVersion,
 		invocation.ArtifactDigest, invocation.EnvironmentDigest, invocation.SDKVersion,
-		args, returnDescriptor,
+		args, returns,
 	)
 	if err != nil {
 		return errutil.Wrapf(err, "UNSUPPORTED_ROUTINE_VERSION: Python definition fingerprint cannot be computed")
@@ -2175,4 +2196,64 @@ func cloneMap(input map[string]string) map[string]string {
 		out[k] = v
 	}
 	return out
+}
+
+// returnDescriptors is the descriptors of the values a routine returns:
+// returnType alone, or every one of returnTypes for a routine that returns
+// several values.
+func returnDescriptors(returnType types.Type, returnTypes []types.Type) ([]TypeDescriptor, error) {
+	if returnTypes == nil {
+		descriptor, err := NewTypeDescriptor(returnType)
+		if err != nil {
+			return nil, err
+		}
+		return []TypeDescriptor{descriptor}, nil
+	}
+	if len(returnTypes) < 2 {
+		return nil, udferr.Newf("python routine returns %d values; a multi-value routine returns at least two", len(returnTypes))
+	}
+	returns := make([]TypeDescriptor, len(returnTypes))
+	for index, typ := range returnTypes {
+		descriptor, err := NewTypeDescriptor(typ)
+		if err != nil {
+			return nil, errutil.Wrapf(err, "return value %d", index+1)
+		}
+		returns[index] = descriptor
+	}
+	return returns, nil
+}
+
+// validateValueSelection checks that an invocation of a routine that returns
+// several values yields one of them, of its declared type.
+func validateValueSelection(invocation *udf.Invocation) error {
+	if invocation.ReturnTypes == nil {
+		if invocation.ValueIndex != 0 {
+			return udferr.Newf("UNSUPPORTED_ROUTINE_VERSION: Python routine returns one value but the call selects value %d", invocation.ValueIndex)
+		}
+		return nil
+	}
+	if invocation.ValueIndex < 1 || invocation.ValueIndex > len(invocation.ReturnTypes) {
+		return udferr.Newf("UNSUPPORTED_ROUTINE_VERSION: Python routine returns %d values but the call selects value %d", len(invocation.ReturnTypes), invocation.ValueIndex)
+	}
+	if !invocation.ReturnType.Eq(invocation.ReturnTypes[invocation.ValueIndex-1]) {
+		return udferr.Newf("UNSUPPORTED_ROUTINE_VERSION: Python call result type does not match value %d", invocation.ValueIndex)
+	}
+	return nil
+}
+
+// multiReturns is returns on the wire: absent for a single-value routine.
+func multiReturns(returns []TypeDescriptor) []TypeDescriptor {
+	if len(returns) == 1 {
+		return nil
+	}
+	return returns
+}
+
+// multiValueIndex is valueIndex on the wire: absent for a single-value
+// routine.
+func multiValueIndex(returns []TypeDescriptor, valueIndex int) int {
+	if len(returns) == 1 {
+		return 0
+	}
+	return valueIndex
 }

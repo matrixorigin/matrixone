@@ -439,7 +439,7 @@ func routinePlanCatalogIdentityValidForLanguage(
 	if err != nil {
 		return false
 	}
-	expectedInput, expectedReturn, expectedFingerprint, err := function.PythonSignatureMetadata(decoded.ArgTypes, decoded.ReturnType)
+	expectedInput, expectedReturn, expectedFingerprint, err := function.PythonSignatureMetadata(decoded.ArgTypes, decoded.ReturnDescriptors())
 	if err != nil {
 		return false
 	}
@@ -452,7 +452,16 @@ func routinePlanCatalogIdentityValidForLanguage(
 		canonicalInput == expectedInput && returnDescriptor == expectedReturn && signatureFingerprint == expectedFingerprint &&
 		revisionArgTypes == expectedInput &&
 		routineRevisionMetadataMatches(decoded, definitionSchema, revisionABI, revisionAdapter, revisionSDK, revisionNullPolicy) &&
-		routineRevisionReturnTypeMatches(revisionRetType, decoded.ReturnType.Type().Oid)
+		pythonRevisionReturnTypeMatches(revisionRetType, decoded)
+}
+
+// pythonRevisionReturnTypeMatches reports whether the catalog rettype of a
+// Python revision matches its typed body: TUPLE(N) for N values.
+func pythonRevisionReturnTypeMatches(rettype string, body function.PythonRoutineBody) bool {
+	if body.ReturnTypes != nil {
+		return rettype == function.MultiReturnTypeName(len(body.ReturnTypes))
+	}
+	return body.ReturnType != nil && routineRevisionReturnTypeMatches(rettype, body.ReturnType.Type().Oid)
 }
 
 func routinePlanCatalogSQL(ids []uint64, accountID uint32) string {
@@ -509,15 +518,16 @@ func validateRoutinePlanDependencyShape(dependency *planpb.RoutinePlanDependency
 	if dependency.Volatility == "" || dependency.NullPolicy == "" || !dependency.MayError || dependency.Leakproof {
 		return udferr.Newf("UNSUPPORTED_ROUTINE_VERSION: routine plan dependency semantic contract is incomplete")
 	}
-	switch dependency.Language {
-	case udf.LanguagePython:
+	_, inProcess := udf.InProcessDefinitionSchemaVersion(dependency.Language)
+	switch {
+	case dependency.Language == udf.LanguagePython:
 		if dependency.SecurityMode != "INVOKER" {
 			return udferr.Newf("UNSUPPORTED_ROUTINE_VERSION: Python routine plan dependency must use INVOKER security")
 		}
 		if !udf.IsSHA256Digest(dependency.ArtifactDigest) || !udf.IsSHA256Digest(dependency.EnvironmentDigest) {
 			return udferr.Newf("UNSUPPORTED_ROUTINE_VERSION: Python routine plan dependency integrity is incomplete")
 		}
-	case udf.LanguageSQL, udf.LanguageStarlark, udf.LanguageJq:
+	case inProcess:
 		if dependency.SecurityMode == "" {
 			return udferr.Newf("UNSUPPORTED_ROUTINE_VERSION: %s routine plan dependency has no security mode", dependency.Language)
 		}

@@ -355,6 +355,27 @@ var supportedAggInNewFramework = []FuncNew{
 		},
 	},
 
+	// function `__mo_uda`: a call of a CREATE AGGREGATE aggregate. Only the
+	// binder creates one, with the aggregate's definition as its
+	// configuration and the result type the definition gives, so no
+	// argument types select it by name.
+	{
+		functionId: UDA,
+		class:      plan.Function_AGG | plan.Function_INTERNAL,
+		layout:     STANDARD_FUNCTION,
+		checkFn: func(overloads []overload, inputs []types.Type) checkResult {
+			return newCheckResultWithFailure(failedFunctionParametersWrong)
+		},
+		Overloads: []overload{
+			{
+				overloadId: 0,
+				isAgg:      true,
+				retType:    ReturnFirstArgType,
+				aggName:    UdaFunctionName,
+			},
+		},
+	},
+
 	{
 		functionId: ANY_VALUE,
 		class:      plan.Function_AGG,

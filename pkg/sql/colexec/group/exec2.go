@@ -323,6 +323,12 @@ func (group *Group) prepareGroupAndAggArg(proc *process.Process) (err error) {
 	// have not generated aggList agg exec yet, lets do it.
 	if len(group.ctr.aggExprs) > 0 {
 		if len(group.ctr.aggList) == len(group.ctr.aggExprs) {
+			// The aggregates keep their user-defined aggregates' programs.
+			for _, p := range group.ctr.udas {
+				if p != nil {
+					p.Reset(proc)
+				}
+			}
 			for _, ag := range group.ctr.aggList {
 				ag.Free()
 				if group.ctr.mtyp == H0 {
@@ -332,6 +338,9 @@ func (group *Group) prepareGroupAndAggArg(proc *process.Process) (err error) {
 				}
 			}
 		} else {
+			if err = group.ctr.prepareUdas(proc); err != nil {
+				return err
+			}
 			group.ctr.aggList, err = group.ctr.makeAggList(group.ctr.aggExprs)
 			if err != nil {
 				return err
@@ -994,6 +1003,9 @@ func (group *Group) retryBuildBatchAfterCapacity(
 	}
 	if group.ctr.mtyp == H0 || group.ctr.hr.IsEmpty() ||
 		group.ctr.hr.Hash.GroupCount() == 0 {
+		return false, cause
+	}
+	if !group.ctr.canSpill() {
 		return false, cause
 	}
 	before := group.ctr.hr.Hash.GroupCount()

@@ -16,6 +16,8 @@ package catalog
 
 import (
 	"fmt"
+	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
@@ -34,6 +36,14 @@ var userVisibleRelationKinds = [...]string{
 }
 
 var userVisibleRelationKindsSQL = "'" + strings.Join(userVisibleRelationKinds[:], "', '") + "'"
+
+var legacyTemporaryTableNamePattern = regexp.MustCompile(legacyTemporaryTableNameRegexp)
+
+// IsLegacyTemporaryDerivedRelation matches the name-and-kind fallback used by
+// NonTemporaryTableSQLPredicate for objects without reliable CREATE SQL.
+func IsLegacyTemporaryDerivedRelation(kind, name string) bool {
+	return legacyTemporaryTableNamePattern.MatchString(name) && !slices.Contains(userVisibleRelationKinds[:], kind)
+}
 
 // NonTemporaryTableSQLPredicate returns the catalog predicate used to exclude
 // temporary objects from metadata and clone/restore queries.

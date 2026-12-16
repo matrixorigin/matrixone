@@ -168,6 +168,9 @@ func (b *baseBinder) baseBindExpr(astExpr tree.Expr, depth int32, isRoot bool) (
 	case *tree.FuncExpr:
 		expr, err = b.bindFuncExpr(exprImpl, depth, isRoot)
 
+	case *tree.ValueOf:
+		expr, err = b.bindValueOf(exprImpl, depth, isRoot)
+
 	case *tree.RangeCond:
 		expr, err = b.bindRangeCond(exprImpl, depth, isRoot)
 
@@ -3883,6 +3886,14 @@ func (b *baseBinder) bindFuncExpr(astExpr *tree.FuncExpr, depth int32, isRoot bo
 		}
 	}
 
+	if isUda, err := b.isUdaCall(funcName); err != nil {
+		return nil, err
+	} else if isUda {
+		// The grammar has no DISTINCT or OVER for a name that is not a
+		// builtin aggregate.
+		return b.impl.BindAggFunc(funcName, astExpr, depth, isRoot)
+	}
+
 	if function.GetFunctionIsAggregateByName(funcName) && astExpr.WindowSpec == nil {
 
 		expr, err := b.impl.BindAggFunc(funcName, astExpr, depth, isRoot)
@@ -6370,6 +6381,10 @@ func bindFuncExprImplUdf(
 	if IsTableUdfRetType(udf.RetType) {
 		return nil, moerr.NewInvalidInputf(b.GetContext(), "%s is a table function; call it in a FROM clause", name)
 	}
+	returnValues, valueIndex, err := selectUdfValue(b, name, udf, b.takeValueSelection(astArgs))
+	if err != nil {
+		return nil, err
+	}
 	if defines.IsPublicationViewBinding(b.GetContext()) {
 		// A selected UDF is forbidden during publication-view validation,
 		// regardless of its arguments or any planner rewrite they trigger.
@@ -6450,6 +6465,23 @@ func bindFuncExprImplUdf(
 				stmt.Free()
 			}
 		}()
+		var valueQuery *tree.Select
+		if returnValues != nil {
+			// select e1, ..., eN: value k is column k of the body.
+			if valueQuery, err = selectSQLUdfValue(b.GetContext(), name, substmts, queryBody, len(returnValues), valueIndex); err != nil {
+				return nil, err
+			}
+			bound := validateBoundResult
+			validateBoundResult = func(expr *plan.Expr) (*plan.Expr, error) {
+				declared := returnValues[valueIndex].Type()
+				if !makeTypeByPlan2Expr(expr).Eq(declared) {
+					if expr, err = appendCastBeforeExpr(b.GetContext(), expr, makePlan2Type(&declared)); err != nil {
+						return nil, err
+					}
+				}
+				return bound(expr)
+			}
+		}
 		if requiresUDFSourceValidation {
 			used := make(map[*plan.Expr]struct{}, len(udfArgs))
 			for _, arg := range udfArgs {
@@ -6516,19 +6548,23 @@ func bindFuncExprImplUdf(
 			}
 			return validateBoundResult(expr)
 		}
-		expr, err := b.impl.BindSubquery(tree.NewSubquery(substmts[0], false), false)
+		query := substmts[0]
+		if valueQuery != nil {
+			query = valueQuery
+		}
+		expr, err := b.impl.BindSubquery(tree.NewSubquery(query, false), false)
 		if err != nil {
 			return nil, err
 		}
 		return validateBoundResult(expr)
 	case string(tree.PYTHON):
-		expr, err := b.bindPythonUdf(udf, astArgs, depth)
+		expr, err := b.bindPythonUdf(udf, astArgs, depth, returnValues, valueIndex)
 		if err != nil {
 			return nil, err
 		}
 		return expr, nil
 	case string(tree.STARLARK), string(tree.JQ):
-		expr, err := b.bindScriptUdf(udf, boundArgs)
+		expr, err := b.bindScriptUdf(udf, boundArgs, returnValues, valueIndex)
 		if err != nil {
 			return nil, err
 		}
@@ -7052,7 +7088,11 @@ func correlateSQLUdfArgument(arg *plan.Expr, depth int32) (*plan.Expr, bool) {
 // (function.ScriptUdfFunctionName): (catalog body, NULL of the return type, arguments cast to the
 // declared types). The revision enters the plan's routine dependencies, so a
 // cached plan is rebuilt after REPLACE or DROP.
-func (b *baseBinder) bindScriptUdf(udf *function.Udf, args []*plan.Expr) (*plan.Expr, error) {
+//
+// For value valueIndex (0-based) of a multi-value function, returnValues, the
+// NULL is of that value's type, and the call carries every value's type and
+// which one it yields.
+func (b *baseBinder) bindScriptUdf(udf *function.Udf, args []*plan.Expr, returnValues []function.ReturnValue, valueIndex int) (*plan.Expr, error) {
 	ctx := b.GetContext()
 	label := function.ScriptLanguageLabel(udf.Language)
 	name, err := function.ScriptUdfFunctionName(udf.Language)
@@ -7076,6 +7116,9 @@ func (b *baseBinder) bindScriptUdf(udf *function.Udf, args []*plan.Expr) (*plan.
 		return nil, moerr.NewInvalidInputf(ctx, "%s routine expects %d arguments, got %d", label, len(argTypes), len(args))
 	}
 	retType := udf.GetRetType()
+	if returnValues != nil {
+		retType = returnValues[valueIndex].Type()
+	}
 	carrier, err := appendCastBeforeExpr(ctx, makePlan2NullConstExprWithType(), makePlan2Type(&retType))
 	if err != nil {
 		return nil, err
@@ -7090,10 +7133,16 @@ func (b *baseBinder) bindScriptUdf(udf *function.Udf, args []*plan.Expr) (*plan.
 		}
 		callArgs = append(callArgs, arg)
 	}
-	return BindFuncExprImplByPlanExpr(ctx, name, callArgs)
+	expr, err := BindFuncExprImplByPlanExpr(ctx, name, callArgs)
+	if err != nil || returnValues == nil {
+		return expr, err
+	}
+	return selectFunctionValue(ctx, expr, returnValues, valueIndex)
 }
 
-func (b *baseBinder) bindPythonUdf(udf *function.Udf, astArgs []tree.Expr, depth int32) (*plan.Expr, error) {
+// For value valueIndex (0-based) of a multi-value function, returnValues, the
+// call yields that value, and carries every value's type.
+func (b *baseBinder) bindPythonUdf(udf *function.Udf, astArgs []tree.Expr, depth int32, returnValues []function.ReturnValue, valueIndex int) (*plan.Expr, error) {
 	if len(astArgs) != len(udf.GetArgsType()) {
 		return nil, moerr.NewInvalidInputf(b.GetContext(), "Python routine %s expects %d arguments, got %d", udf.Db, len(udf.GetArgsType()), len(astArgs))
 	}
@@ -7103,6 +7152,18 @@ func (b *baseBinder) bindPythonUdf(udf *function.Udf, astArgs []tree.Expr, depth
 		if err != nil {
 			return nil, err
 		}
+		args[idx] = expr
+	}
+	return b.bindPythonUdfCall(udf, args, returnValues, valueIndex)
+}
+
+// bindPythonUdfCall is bindPythonUdf of bound arguments.
+func (b *baseBinder) bindPythonUdfCall(udf *function.Udf, args []*Expr, returnValues []function.ReturnValue, valueIndex int) (*plan.Expr, error) {
+	if len(args) != len(udf.GetArgsType()) {
+		return nil, moerr.NewInvalidInputf(b.GetContext(), "Python routine %s expects %d arguments, got %d", udf.Db, len(udf.GetArgsType()), len(args))
+	}
+	var err error
+	for idx, expr := range args {
 		required := udf.GetArgsType()[idx]
 		actual := makeTypeByPlan2Expr(expr)
 		if !actual.Eq(required) {
@@ -7140,14 +7201,25 @@ func (b *baseBinder) bindPythonUdf(udf *function.Udf, astArgs []tree.Expr, depth
 			return nil, moerr.NewInvalidInputf(b.GetContext(), "%v", err)
 		}
 	}
-	return &plan.Expr{
-		Typ: *udf.GetRetPlanType(),
+	retType := udf.GetRetPlanType()
+	if returnValues != nil {
+		selected := returnValues[valueIndex].Type()
+		selectedType := makePlan2Type(&selected)
+		retType = &selectedType
+		routineCall.ReturnType = *DeepCopyType(retType)
+	}
+	expr := &plan.Expr{
+		Typ: *retType,
 		Expr: &plan.Expr_F{F: &plan.Function{
 			Func:        &plan.ObjectRef{Obj: function.EncodeOverloadID(function.PYTHON_UDF, 0), ObjName: "python_user_defined_function"},
 			Args:        args,
 			RoutineCall: routineCall,
 		}},
-	}, nil
+	}
+	if returnValues == nil {
+		return expr, nil
+	}
+	return selectFunctionValue(b.GetContext(), expr, returnValues, valueIndex)
 }
 
 func isFindInSetName(name string) bool {

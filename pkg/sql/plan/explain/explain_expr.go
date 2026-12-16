@@ -461,6 +461,18 @@ func needSpecialHandling(funcExpr *plan.Function) bool {
 	return false
 }
 
+// explainFunctionName is the name a call shows: a user-defined
+// aggregate's db.name rather than the aggregate that runs it.
+func explainFunctionName(funcExpr *plan.Function) string {
+	if uda := funcExpr.GetAggConfig().GetUda(); uda != nil {
+		var def plan.UdaDefinition
+		if def.Unmarshal(uda.Definition) == nil && def.Name != "" {
+			return def.Name
+		}
+	}
+	return funcExpr.Func.GetObjName()
+}
+
 // generator function expression(Expr_F) explain information
 func funcExprExplain(ctx context.Context, funcExpr *plan.Function, Typ *plan.Type, options *ExplainOptions, buf *bytes.Buffer) error {
 	// SysFunsAndOperatorsMap
@@ -480,7 +492,7 @@ func funcExprExplain(ctx context.Context, funcExpr *plan.Function, Typ *plan.Typ
 		if funcExpr.GetAggConfig().GetPercentile().GetWithinGroup() {
 			return explainOrderedPercentile(ctx, funcExpr, options, buf)
 		}
-		buf.WriteString(funcExpr.Func.GetObjName() + "(")
+		buf.WriteString(explainFunctionName(funcExpr) + "(")
 		if uint64(funcExpr.Func.Obj)&function.Distinct != 0 {
 			buf.WriteString("DISTINCT ")
 		}
@@ -504,6 +516,10 @@ func funcExprExplain(ctx context.Context, funcExpr *plan.Function, Typ *plan.Typ
 			}
 		}
 		buf.WriteString(")")
+		if k := funcExpr.GetValueIndex(); k > 0 {
+			// f(x).k: the value the call picks
+			buf.WriteString("." + strconv.Itoa(int(k)))
+		}
 	case function.UNARY_ARITHMETIC_OPERATOR:
 		var opertator string
 		if funcExpr.Func.GetObjName() == "UNARY_PLUS" {

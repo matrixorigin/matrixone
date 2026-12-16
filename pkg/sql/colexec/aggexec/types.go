@@ -337,7 +337,7 @@ func MakeGroupAgg(
 	param ...types.Type,
 ) (GroupAggFuncExec, error) {
 	return makeGroupAgg(
-		mg, aggID, isDistinct, false, allocation, config, param...)
+		mg, nil, aggID, isDistinct, false, allocation, config, param...)
 }
 
 // MakeSingleGroupAgg constructs an aggregate for an execution path whose
@@ -352,7 +352,24 @@ func MakeSingleGroupAgg(
 	param ...types.Type,
 ) (GroupAggFuncExec, error) {
 	return makeGroupAgg(
-		mg, aggID, isDistinct, true, allocation, config, param...)
+		mg, nil, aggID, isDistinct, true, allocation, config, param...)
+}
+
+// MakeDefinedGroupAgg is MakeGroupAgg, or MakeSingleGroupAgg when
+// singleGroup, for an aggregate whose definition factory the operator made:
+// a user-defined aggregate's, which evaluates expressions in the operator's
+// process (package udaexec).
+func MakeDefinedGroupAgg(
+	mg *mpool.MPool,
+	factory AggregateFactory,
+	aggID int64, isDistinct bool,
+	singleGroup bool,
+	allocation *AllocationAccount,
+	config []byte,
+	param ...types.Type,
+) (GroupAggFuncExec, error) {
+	return makeGroupAgg(
+		mg, factory, aggID, isDistinct, singleGroup, allocation, config, param...)
 }
 
 type singleGroupAggregate interface {
@@ -361,6 +378,7 @@ type singleGroupAggregate interface {
 
 func makeGroupAgg(
 	mg *mpool.MPool,
+	factory AggregateFactory,
 	aggID int64, isDistinct bool,
 	singleGroup bool,
 	allocation *AllocationAccount,
@@ -371,6 +389,11 @@ func makeGroupAgg(
 	var err error
 	// A group operator's SUM keeps no count.
 	switch {
+	case factory != nil:
+		var def *AggregateDef
+		if def, err = factory(param); err == nil {
+			exec, err = newGroupAggExec(mg, aggID, def, isDistinct)
+		}
 	case groupSum128(aggID, isDistinct, param):
 		exec, err = newGroupAggExec(mg, aggID, groupSum128Def(param[0]), false)
 	case groupSum64(aggID, isDistinct, param):

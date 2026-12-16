@@ -406,6 +406,12 @@ func TestApplyRemapDbExpressionContainers(t *testing.T) {
 			absent:   []string{"src.cte_t.a", "from src.cte_t", "src.nested_t.a", "from src.nested_t", "join src.join_t"},
 		},
 		{
+			name:     "value of a multi-value function",
+			sql:      "create view src.v as select f(src.t.a).1, f((select max(b) from src.u)).name from src.t",
+			contains: []string{"f(dst.t.a).1", "from dst.u", "from dst.t"},
+			absent:   []string{"src.t.a", "from src.u", "from src.t"},
+		},
+		{
 			name:     "aliases and string literals are unchanged",
 			sql:      "create view src.v as select src.a, 'src.t.a' as literal from src.t as src",
 			contains: []string{"src.a", "'src.t.a'", "from dst.t as src"},

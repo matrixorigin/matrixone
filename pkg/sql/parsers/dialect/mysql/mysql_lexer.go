@@ -556,9 +556,19 @@ func (l *Lexer) Lex(lval *yySymType) int {
 	switch typ {
 	case INTEGRAL:
 		lval.str = str // Preserve lexical precision independently of the integer value.
+		// A number ends any qualified name: f(x). 2 FROM must not scan FROM
+		// as the identifier after a dot.
+		l.lastToken = typ
 		l.recordSyntaxToken(typ)
 		return l.toInt(lval, str)
 	case FLOAT:
+		// f(x).k reads k from the token text. Only a ".k" written right
+		// after the call's ')' is a value index: f(x) .5 stays an error.
+		lval.str = ""
+		if start := l.scanner.Pos - len(str); start > 0 && start <= len(l.scanner.buf) && l.scanner.buf[start-1] == ')' {
+			lval.str = str
+		}
+		l.lastToken = typ
 		l.recordSyntaxToken(typ)
 		return l.toFloat(lval, str)
 	}
