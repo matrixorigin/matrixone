@@ -166,7 +166,7 @@ func (b *HavingBinder) lookupGroupByExpr(astExpr tree.Expr, astStr string) (int3
 			return false // A child query owns its own name resolution.
 		case *tree.FuncExpr:
 			name, _ := node.Func.FunctionReference.(*tree.UnresolvedName)
-			if node.WindowSpec != nil || name != nil && function.GetFunctionIsAggregateByName(strings.ToLower(name.ColName())) {
+			if node.WindowSpec != nil || name != nil && b.builder.isAggregateName(name.ColName()) {
 				return false // Aggregate/window arguments already use source scope.
 			}
 		case *tree.UnresolvedName:
@@ -454,15 +454,20 @@ func (b *HavingBinder) BindAggFunc(funcName string, astExpr *tree.FuncExpr, dept
 			"exact weighted percentile aggregates in time windows")
 	}
 
+	isUda, err := b.isUdaCall(funcName)
+	if err != nil {
+		return nil, err
+	}
 	b.insideAgg = true
 	var expr *plan.Expr
-	var err error
-	if spec, ok := orderedSetAggregateSpecFor(funcName, astExpr.WithinGroup); ok {
+	if isUda {
+		expr, err = b.bindUdaCall(funcName, astExpr, depth)
+	} else if spec, ok := orderedSetAggregateSpecFor(funcName, astExpr.WithinGroup); ok {
 		expr, err = b.bindOrderedSetAggregate(funcName, astExpr, spec, depth, isRoot)
 	} else {
 		expr, err = b.bindPreparedNumericFuncExpr(funcName, astExpr.Exprs, depth)
 	}
-	if err == nil {
+	if err == nil && !isUda {
 		err = SplitAggregateConfig(b.GetContext(), expr.GetF())
 	}
 	if err != nil {

@@ -185,6 +185,8 @@ func findNestedWindowFuncName(expr tree.Expr) (string, bool) {
 	switch e := expr.(type) {
 	case nil:
 		return "", false
+	case *tree.ValueOf:
+		return findNestedWindowFuncName(e.Call)
 	case *tree.FuncExpr:
 		if e.WindowSpec != nil {
 			return windowFuncAstName(e), true
@@ -1693,6 +1695,8 @@ func hasWindowFrameParam(expr tree.Expr) bool {
 	case *tree.Subquery:
 		// A frame bound cannot be folded through a subquery safely.
 		return true
+	case *tree.ValueOf:
+		return hasWindowFrameParam(expr.Call)
 	case *tree.FuncExpr:
 		return hasWindowFrameParamInExprs(expr.Exprs) || hasWindowFrameParamInOrderBy(expr.OrderBy)
 	case *tree.ExprList:

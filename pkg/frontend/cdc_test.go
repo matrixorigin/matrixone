@@ -42,6 +42,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"go.uber.org/zap"
 
+	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/cdc"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
@@ -59,17 +60,13 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/taskservice"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/util/errutil"
+	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	ie "github.com/matrixorigin/matrixone/pkg/util/internalExecutor"
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 )
 
-func TestCDCCheckPitrGranularityPrimaryKeyValidation(t *testing.T) {
-	stub := gostub.Stub(&getPitrLengthAndUnit, func(context.Context, BackgroundExec, string, string, string, string) (int64, string, bool, error) {
-		return 24, "h", true, nil
-	})
-	defer stub.Reset()
-
+func TestCheckCDCSourcePrimaryKeys(t *testing.T) {
 	ctx := defines.AttachAccountId(context.Background(), 1)
 	query := func(db, table string) string { return cdc.CollectCDCSourceCandidateSQL(1, db, table) }
 	for _, tc := range []struct {
@@ -87,7 +84,7 @@ func TestCDCCheckPitrGranularityPrimaryKeyValidation(t *testing.T) {
 			bh.init()
 			bh.sql2result[query(tc.db, tc.table)] = &MysqlResultSet{Columns: make([]Column, 8), Data: [][]interface{}{{uint64(1), tc.table, uint64(1), tc.db, "", uint32(1), []byte{}, tc.count}}}
 			pts := &cdc.PatternTuples{Pts: []*cdc.PatternTuple{{Source: cdc.PatternTable{Database: tc.db, Table: tc.table}}}}
-			err := CDCCheckPitrGranularity(ctx, bh, "acc", pts)
+			err := checkCDCSourcePrimaryKeys(ctx, bh, pts, "")
 			if tc.wantErr {
 				require.Error(t, err)
 			} else {
@@ -105,7 +102,7 @@ func TestCDCCheckPitrGranularityPrimaryKeyValidation(t *testing.T) {
 		bh.init()
 		bh.sql2result[query("db", "child")] = &MysqlResultSet{Columns: make([]Column, 8), Data: [][]interface{}{{uint64(1), "child", uint64(1), "db", "", uint32(1), constraint, false}}}
 		pts := &cdc.PatternTuples{Pts: []*cdc.PatternTuple{{Source: cdc.PatternTable{Database: "db", Table: "child"}}}}
-		require.NoError(t, CDCCheckPitrGranularity(ctx, bh, "acc", pts))
+		require.NoError(t, checkCDCSourcePrimaryKeys(ctx, bh, pts, ""))
 	})
 
 	t.Run("wildcard rejects discovered no primary key table", func(t *testing.T) {
@@ -117,7 +114,7 @@ func TestCDCCheckPitrGranularityPrimaryKeyValidation(t *testing.T) {
 		candidateSQL := cdc.CollectCDCSourceCandidateSQL(1, "db", cdc.CDCPitrGranularity_All)
 		bh.sql2result[candidateSQL] = &MysqlResultSet{Columns: make([]Column, 8), Data: [][]interface{}{{uint64(1), "without_pk", uint64(1), "db", "", uint32(1), []byte{}, false}}}
 		bh.sql2result[query("db", "without_pk")] = &MysqlResultSet{Columns: []Column{&MysqlColumn{}}, Data: [][]interface{}{{uint64(0)}}}
-		err := CDCCheckPitrGranularityWithExclude(ctx, bh, "acc", pts, "")
+		err := checkCDCSourcePrimaryKeys(ctx, bh, pts, "")
 		require.Error(t, err)
 		require.Contains(t, err.Error(), "db.without_pk")
 		require.Len(t, bh.executedSQLs, 1)
@@ -134,7 +131,7 @@ func TestCDCCheckPitrGranularityPrimaryKeyValidation(t *testing.T) {
 		candidateSQL := cdc.CollectCDCSourceCandidateSQL(1, "db", cdc.CDCPitrGranularity_All)
 		bh.sql2result[candidateSQL] = &MysqlResultSet{Columns: make([]Column, 8), Data: [][]interface{}{{uint64(1), "without_pk", uint64(1), "db", "", uint32(1), []byte{}, false}}}
 		ctx := defines.AttachAccountId(context.Background(), 1)
-		require.NoError(t, CDCCheckPitrGranularityWithExclude(ctx, bh, "acc", pts, `^db\.without_pk$`))
+		require.NoError(t, checkCDCSourcePrimaryKeys(ctx, bh, pts, `^db\.without_pk$`))
 		require.Len(t, bh.executedSQLs, 1)
 	})
 
@@ -151,7 +148,7 @@ func TestCDCCheckPitrGranularityPrimaryKeyValidation(t *testing.T) {
 		bh.sql2result[candidateSQL] = &MysqlResultSet{Columns: make([]Column, 8), Data: [][]interface{}{{
 			uint64(1), "Orders", uint64(1), "MixedDB", "", uint32(1), []byte{}, true,
 		}}}
-		require.NoError(t, CDCCheckPitrGranularity(ctx, bh, "acc", pts))
+		require.NoError(t, checkCDCSourcePrimaryKeys(ctx, bh, pts, ""))
 		require.Contains(t, bh.executedSQLs[0], "lower(tbl.reldatabase) IN ('mixeddb')")
 		require.Contains(t, bh.executedSQLs[0], "lower(tbl.relname) IN ('orders')")
 	})
@@ -171,7 +168,7 @@ func TestCDCCheckPitrGranularityPrimaryKeyValidation(t *testing.T) {
 			{uint64(1), "orders", uint64(1), "unrelated", "", uint32(1), []byte{}, false},
 			{uint64(2), "orders", uint64(1), string([]byte{'1', 0xe9, 'a'}), "", uint32(1), []byte{}, true},
 		}}
-		require.NoError(t, CDCCheckPitrGranularity(ctx, bh, "acc", pts))
+		require.NoError(t, checkCDCSourcePrimaryKeys(ctx, bh, pts, ""))
 		require.Len(t, bh.executedSQLs, 1)
 		require.NotContains(t, bh.executedSQLs[0], "lower(tbl.reldatabase)")
 	})
@@ -191,7 +188,7 @@ func TestCDCCheckPitrGranularityPrimaryKeyValidation(t *testing.T) {
 			{uint64(1), "without_pk", uint64(1), "unrelated", "", uint32(1), []byte{}, false},
 			{uint64(2), "with_pk", uint64(1), string([]byte{'1', 0xe9, 'a'}), "", uint32(1), []byte{}, true},
 		}}
-		require.NoError(t, CDCCheckPitrGranularity(ctx, bh, "acc", pts))
+		require.NoError(t, checkCDCSourcePrimaryKeys(ctx, bh, pts, ""))
 		require.Len(t, bh.executedSQLs, 1)
 		require.NotContains(t, bh.executedSQLs[0], "lower(tbl.reldatabase)")
 	})
@@ -202,14 +199,14 @@ func TestCDCCheckPitrGranularityPrimaryKeyValidation(t *testing.T) {
 		wantErr := errors.New("catalog unavailable")
 		bh.sql2err[query("db", "broken")] = wantErr
 		pts := &cdc.PatternTuples{Pts: []*cdc.PatternTuple{{Source: cdc.PatternTable{Database: "db", Table: "broken"}}}}
-		require.ErrorIs(t, CDCCheckPitrGranularity(ctx, bh, "acc", pts), wantErr)
+		require.ErrorIs(t, checkCDCSourcePrimaryKeys(ctx, bh, pts, ""), wantErr)
 	})
 
 	t.Run("missing result is rejected", func(t *testing.T) {
 		bh := &backgroundExecTest{}
 		bh.init()
 		pts := &cdc.PatternTuples{Pts: []*cdc.PatternTuple{{Source: cdc.PatternTable{Database: "db", Table: "missing_result"}}}}
-		require.Error(t, CDCCheckPitrGranularity(ctx, bh, "acc", pts))
+		require.Error(t, checkCDCSourcePrimaryKeys(ctx, bh, pts, ""))
 	})
 
 	t.Run("malformed count is returned", func(t *testing.T) {
@@ -217,7 +214,7 @@ func TestCDCCheckPitrGranularityPrimaryKeyValidation(t *testing.T) {
 		bh.init()
 		bh.sql2result[query("db", "malformed")] = &MysqlResultSet{Columns: make([]Column, 8), Data: [][]interface{}{{uint64(1), "malformed", uint64(1), "db", "", uint32(1), []byte{}, "not-a-bool"}}}
 		pts := &cdc.PatternTuples{Pts: []*cdc.PatternTuple{{Source: cdc.PatternTable{Database: "db", Table: "malformed"}}}}
-		require.Error(t, CDCCheckPitrGranularity(ctx, bh, "acc", pts))
+		require.Error(t, checkCDCSourcePrimaryKeys(ctx, bh, pts, ""))
 	})
 }
 
@@ -622,17 +619,79 @@ func Test_handleCreateCdc(t *testing.T) {
 		reqCtx: context.Background(),
 	}
 
-	db, mock, err := sqlmock.New()
-	assert.NoError(t, err)
-
-	mock.ExpectQuery("SELECT pending_source_table_id, target_identity FROM mo_catalog.mo_cdc_watermark LIMIT 0").
-		WillReturnRows(sqlmock.NewRows([]string{"pending_source_table_id", "target_identity"}))
-	sql4 := "INSERT INTO mo_catalog.mo_cdc_task .*"
-	mock.ExpectExec(sql4).WillReturnResult(sqlmock.NewResult(1, 1))
-
-	pu := config.ParameterUnit{}
+	const kek = "0123456789abcdef"
+	encryptedKey, err := cdc.AesCFBEncodeWithKey([]byte("abcdef0123456789"), []byte(kek))
+	require.NoError(t, err)
+	key := executor.NewMemResult([]types.Type{types.T_varchar.ToType()}, mpool.MustNewZero())
+	key.NewBatchWithRowCount(1)
+	require.NoError(t, executor.AppendStringRows(key, 0, []string{encryptedKey}))
+	sourceTableResult := func(relID uint64, tblName string) executor.Result {
+		res := executor.NewMemResult([]types.Type{
+			types.T_uint64.ToType(),
+			types.T_varchar.ToType(),
+			types.T_uint64.ToType(),
+			types.T_varchar.ToType(),
+			types.T_varchar.ToType(),
+			types.T_uint32.ToType(),
+			types.T_blob.ToType(),
+			types.T_bool.ToType(),
+		}, mpool.MustNewZero())
+		res.NewBatchWithRowCount(1)
+		require.NoError(t, executor.AppendFixedRows(res, 0, []uint64{relID}))
+		require.NoError(t, executor.AppendStringRows(res, 1, []string{tblName}))
+		require.NoError(t, executor.AppendFixedRows(res, 2, []uint64{100}))
+		require.NoError(t, executor.AppendStringRows(res, 3, []string{"db1"}))
+		require.NoError(t, executor.AppendStringRows(res, 4, []string{""}))
+		require.NoError(t, executor.AppendFixedRows(res, 5, []uint32{0}))
+		require.NoError(t, executor.AppendBytesRows(res, 6, [][]byte{nil}))
+		require.NoError(t, executor.AppendFixedRows(res, 7, []bool{true}))
+		return res.GetResult()
+	}
+	pitrResult := executor.NewMemResult([]types.Type{
+		types.T_uint64.ToType(),
+		types.T_varchar.ToType(),
+	}, mpool.MustNewZero())
+	pitrResult.NewBatchWithRowCount(1)
+	require.NoError(t, executor.AppendFixedRows(pitrResult, 0, []uint64{3}))
+	require.NoError(t, executor.AppendStringRows(pitrResult, 1, []string{"h"}))
+	var statements []string
+	pu := config.ParameterUnit{SV: &config.FrontendParameters{KeyEncryptionKey: kek}}
 	pu.TaskService = &testTaskService{
-		db: db,
+		createTxn: executor.NewMemTxnExecutor(func(sql string) (executor.Result, error) {
+			statements = append(statements, sql)
+			switch len(statements) {
+			case 1:
+				if !strings.Contains(sql, "target_identity FROM mo_catalog.mo_cdc_watermark") {
+					return executor.Result{}, fmt.Errorf("unexpected statement 1: %s", sql)
+				}
+				return executor.Result{}, nil
+			case 2:
+				if !strings.Contains(sql, "FROM `mo_catalog`.`mo_tables`") || !strings.Contains(sql, "'t1'") {
+					return executor.Result{}, fmt.Errorf("unexpected statement 2: %s", sql)
+				}
+				return sourceTableResult(101, "t1"), nil
+			case 3:
+				if !strings.Contains(sql, "FROM `mo_catalog`.`mo_tables`") || !strings.Contains(sql, "'t2'") {
+					return executor.Result{}, fmt.Errorf("unexpected statement 3: %s", sql)
+				}
+				return sourceTableResult(102, "t2"), nil
+			case 4:
+				if !strings.Contains(sql, "FROM mo_catalog.mo_pitr") {
+					return executor.Result{}, fmt.Errorf("unexpected statement 4: %s", sql)
+				}
+				return pitrResult.GetResult(), nil
+			case 5:
+				if sql != cdc.CDCSQLBuilder.GetDataKeySQL(0, cdc.InitKeyId) {
+					return executor.Result{}, fmt.Errorf("unexpected statement 5: %s", sql)
+				}
+				return key.GetResult(), nil
+			default:
+				if !strings.Contains(sql, "INSERT INTO mo_catalog.mo_cdc_task") {
+					return executor.Result{}, fmt.Errorf("unexpected statement %d: %s", len(statements), sql)
+				}
+				return executor.Result{AffectedRows: 1}, nil
+			}
+		}, nil),
 	}
 	setPu("", &pu)
 
@@ -665,21 +724,10 @@ func Test_handleCreateCdc(t *testing.T) {
 
 	ses.GetTxnCompileCtx().execCtx.stmt = create
 
-	cdc.AesKey = "test-aes-key-not-use-it-in-cloud"
-	defer func() { cdc.AesKey = "" }()
-	stub := gostub.Stub(&initAesKeyBySqlExecutor, func(context.Context, taskservice.SqlExecutor, uint32, string) (err error) {
+	stubCheckSourceKeys := gostub.Stub(&checkCDCSourcePrimaryKeys, func(ctx context.Context, bh BackgroundExec, pts *cdc.PatternTuples, exclude string) error {
 		return nil
 	})
-	defer stub.Reset()
-
-	stubCheckPitr := gostub.Stub(&CDCCheckPitrGranularity, func(ctx context.Context, bh BackgroundExec, accName string, pts *cdc.PatternTuples, minLength ...int64) error {
-		return nil
-	})
-	defer stubCheckPitr.Reset()
-	stubCheckPitrWithExclude := gostub.Stub(&CDCCheckPitrGranularityWithExclude, func(ctx context.Context, bh BackgroundExec, accName string, pts *cdc.PatternTuples, exclude string, minLength ...int64) error {
-		return nil
-	})
-	defer stubCheckPitrWithExclude.Reset()
+	defer stubCheckSourceKeys.Reset()
 
 	stubOpenDbConn := gostub.Stub(&cdc.OpenDbConn, func(_ context.Context, user, password string, ip string, port int, timeout string) (*sql.DB, error) {
 		db, mock, dbErr := sqlmock.New()
@@ -713,6 +761,7 @@ func Test_handleCreateCdc(t *testing.T) {
 		})
 	}
 
+	require.Len(t, statements, 6)
 }
 
 func Test_doCreateCdc_invalidStartTs(t *testing.T) {
@@ -726,14 +775,10 @@ func Test_doCreateCdc_invalidStartTs(t *testing.T) {
 	pu.TaskService = &testTaskService{}
 	setPu("", &pu)
 
-	stubCheckPitr := gostub.Stub(&CDCCheckPitrGranularity, func(ctx context.Context, bh BackgroundExec, accName string, pts *cdc.PatternTuples, minLength ...int64) error {
+	stubCheckSourceKeys := gostub.Stub(&checkCDCSourcePrimaryKeys, func(ctx context.Context, bh BackgroundExec, pts *cdc.PatternTuples, exclude string) error {
 		return nil
 	})
-	defer stubCheckPitr.Reset()
-	stubCheckPitrWithExclude := gostub.Stub(&CDCCheckPitrGranularityWithExclude, func(ctx context.Context, bh BackgroundExec, accName string, pts *cdc.PatternTuples, exclude string, minLength ...int64) error {
-		return nil
-	})
-	defer stubCheckPitrWithExclude.Reset()
+	defer stubCheckSourceKeys.Reset()
 
 	stubOpenDbConn := gostub.Stub(&cdc.OpenDbConn, func(_ context.Context, _, _, _ string, _ int, _ string) (*sql.DB, error) {
 		db, mock, dbErr := sqlmock.New()
@@ -785,21 +830,17 @@ func Test_doCreateCdc_invalidStartTs(t *testing.T) {
 }
 
 // setupCreateCDCTimestampTest stubs the source/sink connection probe and the
-// PITR admission so option validation reaches the StartTs/EndTs handling, and
+// source primary-key check so option validation reaches the StartTs/EndTs handling, and
 // returns a CreateCDC request builder that always carries a valid table level.
 func setupCreateCDCTimestampTest(t *testing.T) (newCreate func(option ...string) *tree.CreateCDC) {
 	pu := config.ParameterUnit{}
 	pu.TaskService = &testTaskService{}
 	setPu("", &pu)
 
-	stubCheckPitr := gostub.Stub(&CDCCheckPitrGranularity, func(ctx context.Context, bh BackgroundExec, accName string, pts *cdc.PatternTuples, minLength ...int64) error {
+	stubCheckSourceKeys := gostub.Stub(&checkCDCSourcePrimaryKeys, func(ctx context.Context, bh BackgroundExec, pts *cdc.PatternTuples, exclude string) error {
 		return nil
 	})
-	t.Cleanup(stubCheckPitr.Reset)
-	stubCheckPitrWithExclude := gostub.Stub(&CDCCheckPitrGranularityWithExclude, func(ctx context.Context, bh BackgroundExec, accName string, pts *cdc.PatternTuples, exclude string, minLength ...int64) error {
-		return nil
-	})
-	t.Cleanup(stubCheckPitrWithExclude.Reset)
+	t.Cleanup(stubCheckSourceKeys.Reset)
 
 	stubOpenDbConn := gostub.Stub(&cdc.OpenDbConn, func(_ context.Context, _, _, _ string, _ int, _ string) (*sql.DB, error) {
 		db, mock, dbErr := sqlmock.New()
@@ -880,6 +921,7 @@ type testTaskData struct {
 var _ taskservice.TaskService = new(testTaskService)
 
 type testTaskService struct {
+	createTxn             executor.TxnExecutor
 	data                  []testTaskData
 	db                    *sql.DB
 	dTask                 []task.DaemonTask
@@ -963,12 +1005,12 @@ func (ts *testTaskService) TruncateCompletedTasks(ctx context.Context) error {
 func (ts *testTaskService) AddCDCTask(ctx context.Context,
 	metadata task.TaskMetadata,
 	details *task.Details,
-	callback func(context.Context, taskservice.SqlExecutor) (int, error)) (int, error) {
+	callback taskservice.CDCTaskWriter) (int, error) {
 	ts.data = append(ts.data, testTaskData{
 		metadata: metadata,
 		details:  details,
 	})
-	return callback(ctx, ts.db)
+	return callback(ctx, ts.createTxn)
 }
 
 func (ts *testTaskService) UpdateCDCTask(
@@ -4529,11 +4571,22 @@ func TestCdcTask_retrieveCdcTask(t *testing.T) {
 		ctx context.Context
 	}
 
-	cdc.AesKey = "test-aes-key-not-use-it-in-cloud"
-	defer func() { cdc.AesKey = "" }()
+	t.Cleanup(gostub.Stub(&cdc.AesKey, strings.Repeat("s", 32)).Reset)
+	dataKey := strings.Repeat("d", 32)
+	keyEncryptionKey := strings.Repeat("k", 32)
+	t.Cleanup(gostub.Stub(&getGlobalPuWrapper, func(string) *config.ParameterUnit {
+		return &config.ParameterUnit{SV: &config.FrontendParameters{KeyEncryptionKey: keyEncryptionKey}}
+	}).Reset)
+	wrappedKey, err := cdc.AesCFBEncodeWithKey([]byte(dataKey), []byte(keyEncryptionKey))
+	require.NoError(t, err)
+	keySQL := cdc.CDCSQLBuilder.GetDataKeySQL(uint64(catalog.System_Account), cdc.InitKeyId)
 
 	db, mock, err := sqlmock.New()
 	assert.NoError(t, err)
+	expectDataKey := func() {
+		mock.ExpectQuery(regexp.QuoteMeta(keySQL)).
+			WillReturnRows(sqlmock.NewRows([]string{"encrypted_key"}).AddRow(wrappedKey))
+	}
 
 	targetGuardErr := error(&gomysql.MySQLError{Number: moerr.ER_SP_DOES_NOT_EXIST})
 	var targetMocks []sqlmock.Sqlmock
@@ -4563,7 +4616,7 @@ func TestCdcTask_retrieveCdcTask(t *testing.T) {
 		Port: 3306,
 	})
 	assert.NoError(t, err)
-	pwd, err := cdc.AesCFBEncode([]byte("111"))
+	pwd, err := cdc.AesCFBEncodeWithKey([]byte("111"), []byte(dataKey))
 	assert.NoError(t, err)
 	tables, err := cdc.JsonEncode(cdc.PatternTuples{ //tables
 		Pts: []*cdc.PatternTuple{
@@ -4612,6 +4665,9 @@ func TestCdcTask_retrieveCdcTask(t *testing.T) {
 	)
 
 	genIdx := func(s string) int {
+		if s == keySQL {
+			return mSqlIdx5
+		}
 		mSqlx, err := regexp.MatchString(sqlx, s)
 		assert.NoError(t, err)
 
@@ -4625,6 +4681,7 @@ func TestCdcTask_retrieveCdcTask(t *testing.T) {
 		db:     db,
 		genIdx: genIdx,
 	}
+	expectDataKey()
 	mock.ExpectQuery(regexp.QuoteMeta("SELECT pending_source_table_id, target_identity FROM mo_catalog.mo_cdc_watermark LIMIT 0")).
 		WillReturnRows(sqlmock.NewRows([]string{"pending_source_table_id", "target_identity"}))
 
@@ -4676,6 +4733,7 @@ func TestCdcTask_retrieveCdcTask(t *testing.T) {
 			err := executor.retrieveCdcTask(tt.args.ctx)
 			assert.NoError(t, err, fmt.Sprintf("retrieveCdcTask(%v)", tt.args.ctx))
 			require.Equal(t, cdc.CDCSinkType_MySQL, executor.sinkUri.SinkTyp)
+			require.Equal(t, "111", executor.sinkUri.Password)
 		})
 	}
 
@@ -4692,6 +4750,7 @@ func TestCdcTask_retrieveCdcTask(t *testing.T) {
 			cdc.CDCTaskExtraOptions_InitialSnapshotProtocol, cdc.CDCInitialSnapshotProtocolStableEpoch,
 			cdc.CDCTaskExtraOptions_GenerationProtocol, cdc.CDCGenerationAwareProtocolV2),
 	))
+	expectDataKey()
 	mock.ExpectQuery(regexp.QuoteMeta("SELECT pending_source_table_id, target_identity FROM mo_catalog.mo_cdc_watermark LIMIT 0")).
 		WillReturnRows(sqlmock.NewRows([]string{"pending_source_table_id", "target_identity"}))
 	matrixOneTarget := &CDCTaskExecutor{ie: tie, spec: &task.CreateCdcDetails{
@@ -4699,6 +4758,7 @@ func TestCdcTask_retrieveCdcTask(t *testing.T) {
 	}}
 	require.NoError(t, matrixOneTarget.retrieveCdcTask(context.Background()))
 	require.Equal(t, cdc.CDCSinkType_MO, matrixOneTarget.sinkUri.SinkTyp)
+	require.Equal(t, "111", matrixOneTarget.sinkUri.Password)
 	require.Len(t, targetMocks, 2)
 	for _, targetMock := range targetMocks {
 		require.NoError(t, targetMock.ExpectationsWereMet())
@@ -4715,6 +4775,7 @@ func TestCdcTask_retrieveCdcTask(t *testing.T) {
 	legacy := &CDCTaskExecutor{ie: tie, spec: &task.CreateCdcDetails{
 		TaskId: "taskID_legacy", Accounts: []*task.Account{{Id: 0, Name: "sys"}},
 	}}
+	expectDataKey()
 	require.ErrorContains(t, legacy.retrieveCdcTask(context.Background()), "no durable target identity")
 }
 
@@ -4843,91 +4904,6 @@ func TestCDCControlConcurrentTaskServicePublication(t *testing.T) {
 	defer func() { <-done }()
 	for i := 0; i < 100; i++ {
 		require.NoError(t, doUpdateCDCTask(context.Background(), task.TaskStatus_PauseRequested, 1, "task", false, service))
-	}
-}
-
-func Test_initAesKey(t *testing.T) {
-	{
-		cdc.AesKey = "test-aes-key-not-use-it-in-cloud"
-		err := initAesKeyBySqlExecutor(context.Background(), nil, 0, "")
-		assert.NoError(t, err)
-
-		cdc.AesKey = ""
-	}
-
-	{
-		e := moerr.NewInternalErrorNoCtx("error")
-		queryTableStub := gostub.Stub(
-			&ForeachQueriedRow,
-			func(
-				context.Context,
-				taskservice.SqlExecutor,
-				string,
-				func(context.Context, *sql.Rows) (bool, error),
-			) (int64, error) {
-				return 0, e
-			},
-		)
-		defer queryTableStub.Reset()
-
-		err := initAesKeyBySqlExecutor(context.Background(), nil, 0, "")
-		assert.Equal(t, e, err)
-	}
-
-	{
-		queryTableStub := gostub.Stub(
-			&ForeachQueriedRow,
-			func(
-				context.Context,
-				taskservice.SqlExecutor,
-				string,
-				func(ctx context.Context, rows *sql.Rows) (bool, error),
-			) (int64, error) {
-				return 0, nil
-			})
-		defer queryTableStub.Reset()
-
-		err := initAesKeyBySqlExecutor(context.Background(), nil, 0, "")
-		assert.Error(t, err)
-	}
-
-	{
-		queryTableStub := gostub.Stub(
-			&ForeachQueriedRow,
-			func(
-				context.Context,
-				taskservice.SqlExecutor,
-				string,
-				func(ctx context.Context, rows *sql.Rows) (bool, error),
-			) (int64, error) {
-				return 1, nil
-			})
-		defer queryTableStub.Reset()
-
-		decryptStub := gostub.Stub(
-			&cdc.AesCFBDecodeWithKey,
-			func(context.Context, string, []byte) (string, error) {
-				return "aesKey", nil
-			},
-		)
-		defer decryptStub.Reset()
-
-		getGlobalPuStub := gostub.Stub(
-			&getGlobalPuWrapper,
-			func(string) *config.ParameterUnit {
-				return &config.ParameterUnit{
-					SV: &config.FrontendParameters{
-						KeyEncryptionKey: "kek",
-					},
-				}
-			},
-		)
-		defer getGlobalPuStub.Reset()
-
-		err := initAesKeyBySqlExecutor(context.Background(), nil, 0, "")
-		assert.NoError(t, err)
-		assert.Equal(t, "aesKey", cdc.AesKey)
-		cdc.AesKey = ""
 	}
 }
 
@@ -5073,7 +5049,7 @@ func (r *mockIeResult) GetString(ctx context.Context, u uint64, u2 uint64) (stri
 	return "", nil
 }
 
-func TestTaskExecutor_initAesKeyByInternalExecutor(t *testing.T) {
+func TestTaskExecutor_loadTaskDataKey(t *testing.T) {
 	mie := &mockIe{}
 	taskExecutor := &CDCTaskExecutor{
 		ie: mie,
@@ -5093,17 +5069,17 @@ func TestTaskExecutor_initAesKeyByInternalExecutor(t *testing.T) {
 	})
 	defer getGlobalPuStub.Reset()
 
-	err := taskExecutor.initAesKeyByInternalExecutor(context.Background(), 0)
+	key, err := taskExecutor.loadTaskDataKey(context.Background())
 	assert.NoError(t, err)
-	cdc.AesKey = ""
+	assert.Equal(t, "aesKey", key)
 
-	err = taskExecutor.initAesKeyByInternalExecutor(context.Background(), 0)
+	_, err = taskExecutor.loadTaskDataKey(context.Background())
 	assert.Error(t, err)
 
-	err = taskExecutor.initAesKeyByInternalExecutor(context.Background(), 0)
+	_, err = taskExecutor.loadTaskDataKey(context.Background())
 	assert.Error(t, err)
 
-	err = taskExecutor.initAesKeyByInternalExecutor(context.Background(), 0)
+	_, err = taskExecutor.loadTaskDataKey(context.Background())
 	assert.Error(t, err)
 }
 
@@ -6278,58 +6254,6 @@ func (m *mockChangeReader) GetTableInfo() *cdc.DbTableInfo {
 	return m.info
 }
 
-func TestCdcTask_checkPitr(t *testing.T) {
-	pts := &cdc.PatternTuples{
-		Pts: []*cdc.PatternTuple{
-			{
-				Source: cdc.PatternTable{
-					Database: "db1",
-					Table:    "tb1",
-				},
-			},
-			{
-				Source: cdc.PatternTable{
-					Database: "db2",
-					Table:    cdc.CDCPitrGranularity_All,
-				},
-			},
-			{
-				Source: cdc.PatternTable{
-					Database: cdc.CDCPitrGranularity_All,
-					Table:    cdc.CDCPitrGranularity_All,
-				},
-			},
-		},
-	}
-
-	stubGetPitrLength := gostub.Stub(&getPitrLengthAndUnit,
-		func(_ context.Context, _ BackgroundExec, level, _, _, _ string) (int64, string, bool, error) {
-			return 0, "", level == "table", nil
-		},
-	)
-	err := CDCCheckPitrGranularity(context.Background(), nil, "acc1", pts, 0)
-	assert.Error(t, err)
-	stubGetPitrLength.Reset()
-
-	stubGetPitrLength = gostub.Stub(&getPitrLengthAndUnit,
-		func(_ context.Context, _ BackgroundExec, _, _, _, _ string) (int64, string, bool, error) {
-			return 0, "", false, moerr.NewInternalErrorNoCtx("")
-		},
-	)
-	err = CDCCheckPitrGranularity(context.Background(), nil, "acc1", pts, 0, 1)
-	assert.Error(t, err)
-	stubGetPitrLength.Reset()
-
-	stubGetPitrLength = gostub.Stub(&getPitrLengthAndUnit,
-		func(_ context.Context, _ BackgroundExec, _, _, _, _ string) (int64, string, bool, error) {
-			return 0, "", true, nil
-		},
-	)
-	err = CDCCheckPitrGranularity(context.Background(), nil, "acc1", pts)
-	assert.NoError(t, err)
-	stubGetPitrLength.Reset()
-}
-
 func Test_parseTimestamp(t *testing.T) {
 	_, err := CDCStrToTime("2006-01-02 15:04:05", time.Local)
 	assert.NoError(t, err)
@@ -6504,23 +6428,6 @@ func TestCDCCreateTaskOptions_handleLevel(t *testing.T) {
 	}
 	level := cdc.CDCPitrGranularity_Table
 	err = opts.handleLevel(context.Background(), nil, req, level)
-	require.EqualError(t, err,
-		"internal error: one db/table: db1.t1 can't be used as multi sources in a cdc task")
-	require.NotContains(t, err.Error(), "invalid level")
-}
-
-func TestCDCCreateTaskOptions_handleFrequency(t *testing.T) {
-	opts := &CDCCreateTaskOptions{}
-	err := opts.handleFrequency(context.Background(), nil, nil, "db", "1m")
-	assert.Error(t, err)
-
-	req := &CDCCreateTaskRequest{
-		Tables: "db1.t1:db2.t2,db1.t1:db4.t4",
-	}
-	level := cdc.CDCPitrGranularity_Table
-	err = opts.handleFrequency(context.Background(), nil, req, level, "abc")
-	assert.Error(t, err)
-	err = opts.handleFrequency(context.Background(), nil, req, level, "1h")
 	require.EqualError(t, err,
 		"internal error: one db/table: db1.t1 can't be used as multi sources in a cdc task")
 	require.NotContains(t, err.Error(), "invalid level")
