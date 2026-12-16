@@ -449,9 +449,11 @@ func (op *opOperatorIntegerIn[T]) eval(parameters []*vector.Vector, result vecto
 	// lookup can cost more than the entire NULL-result path.
 	probeNulls := probe.GetNulls()
 	if probeNulls.Any() {
+		// A NULL probe row is a NULL result. Set them all at once: a call per
+		// row to add each one cost more than the rest of the loop.
+		resultNulls.Or(probeNulls)
 		for i, v := range values[:length] {
 			if probeNulls.Contains(uint64(i)) {
-				resultNulls.Add(uint64(i))
 				continue
 			}
 			found := op.contains(v)
