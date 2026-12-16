@@ -256,31 +256,48 @@ func TestUpgradeV406ViewEntriesReplayIdempotently(t *testing.T) {
 		"statistics":  sysview.InformationSchemaStatisticsDDL,
 		"processlist": sysview.InformationSchemaProcesslistWithIDDDL,
 	}
-	var executedDDL []string
+	collationsPopulated := false
+	var mutations []string
 	txn := executor.NewMemTxnExecutor(func(sql string) (executor.Result, error) {
+		for _, name := range []string{"columns", "statistics", "processlist", "collation_character_set_applicability", "column_statistics"} {
+			if !strings.Contains(sql, "tbl.relname = '"+name+"'") {
+				continue
+			}
+			ddl, exists := views[name]
+			if !exists {
+				return executor.Result{}, nil
+			}
+			res := executor.NewMemResult([]types.Type{types.T_varchar.ToType()}, mpool.MustNewZero())
+			res.NewBatch()
+			executor.AppendStringRows(res, 0, []string{ddl})
+			return res.GetResult(), nil
+		}
 		switch {
-		case strings.Contains(sql, "tbl.relname = 'columns'"):
-			res := executor.NewMemResult([]types.Type{types.T_varchar.ToType()}, mpool.MustNewZero())
-			res.NewBatch()
-			executor.AppendStringRows(res, 0, []string{views["columns"]})
-			return res.GetResult(), nil
-		case strings.Contains(sql, "tbl.relname = 'statistics'"):
-			res := executor.NewMemResult([]types.Type{types.T_varchar.ToType()}, mpool.MustNewZero())
-			res.NewBatch()
-			executor.AppendStringRows(res, 0, []string{views["statistics"]})
-			return res.GetResult(), nil
-		case strings.Contains(sql, "tbl.relname = 'processlist'"):
-			res := executor.NewMemResult([]types.Type{types.T_varchar.ToType()}, mpool.MustNewZero())
-			res.NewBatch()
-			executor.AppendStringRows(res, 0, []string{views["processlist"]})
-			return res.GetResult(), nil
+		case sql == informationSchemaCollationsCheckSQL():
+			if collationsPopulated {
+				res := executor.NewMemResult(nil, nil)
+				res.NewBatchWithRowCount(1)
+				return res.GetResult(), nil
+			}
+		case sql == "DELETE FROM information_schema.COLLATIONS":
+			mutations = append(mutations, sql)
+			collationsPopulated = false
+		case sql == sysview.InformationSchemaCollationsData:
+			mutations = append(mutations, sql)
+			collationsPopulated = true
+		case sql == sysview.InformationSchemaCollationCharacterSetApplicabilityDDL:
+			mutations = append(mutations, sql)
+			views["collation_character_set_applicability"] = sql
+		case sql == sysview.InformationSchemaColumnStatisticsDDL:
+			mutations = append(mutations, sql)
+			views["column_statistics"] = sql
 		case strings.HasPrefix(sql, "DROP VIEW IF EXISTS"):
-			executedDDL = append(executedDDL, sql)
+			mutations = append(mutations, sql)
 		case sql == sysview.InformationSchemaColumnsDeclaredMetadataDDL():
-			executedDDL = append(executedDDL, sql)
+			mutations = append(mutations, sql)
 			views["columns"] = sql
 		case sql == sysview.InformationSchemaStatisticsPrefixSubPartDDL:
-			executedDDL = append(executedDDL, sql)
+			mutations = append(mutations, sql)
 			views["statistics"] = sql
 		default:
 			t.Fatalf("unexpected upgrade SQL %s", sql)
@@ -288,9 +305,9 @@ func TestUpgradeV406ViewEntriesReplayIdempotently(t *testing.T) {
 		return executor.Result{}, nil
 	}, nil)
 
-	viewEntries := tenantUpgEntries[4:]
-	// First run upgrades from offset 7 -> offset 8 (only COLUMNS and STATISTICS mutate).
-	for _, entry := range viewEntries {
+	entries := tenantUpgEntries[4:]
+	// Start with the previous view definitions and empty collation metadata.
+	for _, entry := range entries {
 		require.NoError(t, entry.Upgrade(txn, 42))
 	}
 	require.Equal(t, sysview.InformationSchemaColumnsDeclaredMetadataDDL(), views["columns"])
@@ -300,12 +317,18 @@ func TestUpgradeV406ViewEntriesReplayIdempotently(t *testing.T) {
 		sysview.InformationSchemaColumnsDeclaredMetadataDDL(),
 		"DROP VIEW IF EXISTS information_schema.STATISTICS;",
 		sysview.InformationSchemaStatisticsPrefixSubPartDDL,
-	}, executedDDL)
+		"DELETE FROM information_schema.COLLATIONS",
+		sysview.InformationSchemaCollationsData,
+		"DROP VIEW IF EXISTS information_schema.COLLATION_CHARACTER_SET_APPLICABILITY;",
+		sysview.InformationSchemaCollationCharacterSetApplicabilityDDL,
+		"DROP VIEW IF EXISTS information_schema.COLUMN_STATISTICS;",
+		sysview.InformationSchemaColumnStatisticsDDL,
+	}, mutations)
 
 	// Second full replay is a complete no-op (no historical downgrade or re-creation).
-	executedDDL = nil
-	for _, entry := range viewEntries {
+	mutations = nil
+	for _, entry := range entries {
 		require.NoError(t, entry.Upgrade(txn, 42))
 	}
-	require.Empty(t, executedDDL)
+	require.Empty(t, mutations)
 }
