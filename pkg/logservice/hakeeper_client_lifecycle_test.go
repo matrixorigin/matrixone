@@ -139,9 +139,8 @@ func TestManagedHAKeeperCloseDuringSend(t *testing.T) {
 
 func TestManagedHAKeeperLateFailureKeepsReplacement(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		oldNew, oldInterval := newHAKeeperClientFunc, hakeeperClientRetryInterval
-		defer func() { newHAKeeperClientFunc, hakeeperClientRetryInterval = oldNew, oldInterval }()
-		hakeeperClientRetryInterval = 0
+		oldNew := newHAKeeperClientFunc
+		defer func() { newHAKeeperClientFunc = oldNew }()
 		firstStarted, secondStarted := make(chan struct{}), make(chan struct{})
 		releaseFirst, releaseSecond := make(chan struct{}), make(chan struct{})
 		rebuilding, publish := make(chan struct{}), make(chan struct{})
@@ -206,8 +205,10 @@ func TestManagedHAKeeperLateFailureKeepsReplacement(t *testing.T) {
 		go func() { _, err := c.AllocateIDByKey(short, "conn"); reservation <- err }()
 		synctest.Wait()
 		require.EqualValues(t, 3, sends.Load())
+		before := time.Now()
 		close(releaseFirst)
 		<-rebuilding
+		require.Equal(t, hakeeperClientRetryInterval, time.Since(before), "reconstruction must back off")
 		select {
 		case err := <-reservation:
 			require.ErrorIs(t, err, context.DeadlineExceeded)
@@ -216,8 +217,10 @@ func TestManagedHAKeeperLateFailureKeepsReplacement(t *testing.T) {
 		}
 		close(publish)
 		require.ErrorIs(t, <-firstDone, context.Canceled)
+		before = time.Now()
 		close(releaseSecond)
 		require.ErrorIs(t, <-secondDone, context.Canceled)
+		require.Equal(t, before, time.Now(), "a published replacement is ready immediately")
 		require.EqualValues(t, 1, oldCloses.Load())
 		require.Zero(t, newCloses.Load())
 		require.Same(t, newClient, c.mu.client)
