@@ -37,26 +37,24 @@ func TestSequenceStateSharedByChildren(t *testing.T) {
 	require.Equal(t, "old", value)
 	child.Sequence().RecordValue(1, "new")
 	child.Sequence().RecordValue(2, "second")
-	child.Sequence().MarkDeleted(3)
+	child.Sequence().RecordDDL(3, 4)
 	child.Sequence().SetLastValue("second")
 	value, ok = parent.Sequence().Value(1)
 	require.True(t, ok)
 	require.Equal(t, "new", value)
 	require.Equal(t, "second", parent.Sequence().LastValue())
-	require.Equal(t, []uint64{3}, parent.Sequence().DeletedKeys())
+	require.Equal(t, []SequenceDDL{{3, 4}}, parent.Sequence().TakeDDL())
 	_, ok = other.Sequence().Value(1)
 	require.False(t, ok)
 
 	added := parent.Sequence().AddedValues()
 	added[1] = "changed"
-	deleted := parent.Sequence().DeletedKeys()
-	deleted[0] = 4
 	require.Equal(t, map[uint64]string{1: "new", 2: "second"}, child.Sequence().AddedValues())
-	require.Equal(t, []uint64{3}, child.Sequence().DeletedKeys())
+	require.Empty(t, child.Sequence().TakeDDL())
 
 	parent.InitSeq(map[uint64]string{4: "next"}, "next")
 	require.Empty(t, child.Sequence().AddedValues())
-	require.Empty(t, child.Sequence().DeletedKeys())
+	require.Empty(t, child.Sequence().TakeDDL())
 	_, ok = child.Sequence().Value(1)
 	require.False(t, ok)
 	value, ok = child.Sequence().Value(4)
@@ -78,11 +76,10 @@ func TestSequenceStateConcurrent(t *testing.T) {
 			for i := 0; i < iterations; i++ {
 				key := uint64(worker*iterations + i)
 				state.RecordValue(key, strconv.FormatUint(key, 10))
-				state.MarkDeleted(key)
+				state.RecordDDL(key, key+1)
 				state.SetLastValue(strconv.FormatUint(key, 10))
 				_, _ = parent.Sequence().Value(key)
 				_ = parent.Sequence().AddedValues()
-				_ = parent.Sequence().DeletedKeys()
 				_ = parent.Sequence().LastValue()
 			}
 		}(worker)
@@ -93,10 +90,12 @@ func TestSequenceStateConcurrent(t *testing.T) {
 	for key := uint64(0); key < workers*iterations; key++ {
 		require.Equal(t, strconv.FormatUint(key, 10), added[key])
 	}
-	deleted := parent.Sequence().DeletedKeys()
-	require.Len(t, deleted, workers*iterations)
-	seen := make(map[uint64]bool, len(deleted))
-	for _, key := range deleted {
+	changes := parent.Sequence().TakeDDL()
+	require.Len(t, changes, workers*iterations)
+	seen := make(map[uint64]bool, len(changes))
+	for _, change := range changes {
+		key := change.OldID
+		require.Equal(t, key+1, change.NewID)
 		require.False(t, seen[key])
 		seen[key] = true
 	}

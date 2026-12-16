@@ -221,4 +221,21 @@ select nextval('negative_limit') as v;
 select nextval('negative_limit') as v;
 select nextval('negative_limit') as v;
 
+create sequence revert_ddl as int start 3;
+select nextval('revert_ddl') as v;
+set autocommit=0;
+alter sequence revert_ddl increment by 2;
+select nextval('revert_ddl') as v;
+rollback;
+set autocommit=1;
+select currval('revert_ddl') as c, lastval() as l;
+select nextval('revert_ddl') as v;
+create sequence descending_seq as int increment by -1 minvalue 1 maxvalue 10 start 10 no cycle;
+select nextval('descending_seq') as v from generate_series(1,3) g;
+alter sequence descending_seq start 10;
+select nextval('descending_seq') as v;
+create sequence lowered as int increment by -1 minvalue 1 maxvalue 10 start 10;
+alter sequence lowered maxvalue 6 start 6;
+select nextval('lowered') as v;
+
 drop database seq_rows_33481;

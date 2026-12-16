@@ -3614,14 +3614,12 @@ func (s *Scope) DropSequence(c *Compile) error {
 		return err
 	}
 
-	return c.deleteSequence(dbSource, rel, tblName)
-}
-
-func (c *Compile) deleteSequence(dbSource engine.Database, rel engine.Relation, tblName string) error {
-	// Delete the stored session value.
-	c.proc.Sequence().MarkDeleted(rel.GetTableID(c.proc.Ctx))
-
-	return dbSource.Delete(c.proc.Ctx, tblName)
+	id := rel.GetTableID(c.proc.Ctx)
+	if err := dbSource.Delete(c.proc.Ctx, tblName); err != nil {
+		return err
+	}
+	c.proc.Sequence().RecordDDL(id, 0)
+	return nil
 }
 
 func (s *Scope) DropTable(c *Compile) error {
@@ -4102,8 +4100,10 @@ func (c *Compile) createSequence(dbName string, def *plan.TableDef) error {
 	if err := lockMoTable(c, dbName, name, lock.LockMode_Exclusive); err != nil {
 		return err
 	}
+	var oldID uint64
 	if prev != nil {
-		if err := c.deleteSequence(db, rel, name); err != nil {
+		oldID = rel.GetTableID(ctx)
+		if err := db.Delete(ctx, name); err != nil {
 			return err
 		}
 	}
@@ -4118,7 +4118,13 @@ func (c *Compile) createSequence(dbName string, def *plan.TableDef) error {
 	if rel == nil {
 		return moerr.NewLockTableNotFound(ctx)
 	}
-	return rel.Write(ctx, bat)
+	if err := rel.Write(ctx, bat); err != nil {
+		return err
+	}
+	if prev != nil {
+		c.proc.Sequence().RecordDDL(oldID, rel.GetTableID(ctx))
+	}
+	return nil
 }
 
 func (s *Scope) TableClone(c *Compile) error {
@@ -4372,8 +4378,12 @@ func sequenceBatch[T constraints.Integer](proc *process.Process, typ types.Type,
 		if opts.start == nil {
 			start = last
 		} else {
-			// ALTER START is a floor, not a restart.
-			start = max(last, start)
+			// ALTER START may move forward only in the direction of the new step.
+			if incr > 0 {
+				start = max(last, start)
+			} else {
+				start = min(last, start)
+			}
 		}
 	}
 	if err := validateSequenceBounds(ctx, minv, maxv, start); err != nil {
@@ -4386,7 +4396,7 @@ func sequenceBatch[T constraints.Integer](proc *process.Process, typ types.Type,
 	if called {
 		last, ok = function.AdvanceSequence(start, minv, maxv, incr)
 		called = !ok
-	} else if last < minv {
+	} else if last < minv || last > maxv {
 		last = start
 	}
 
