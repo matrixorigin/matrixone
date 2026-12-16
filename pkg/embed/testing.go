@@ -556,7 +556,6 @@ func startBasicCluster(
 	c, err := StartTestCluster(
 		WithCNCount(cnCount),
 		WithPreStart(adjustBasicClusterService),
-		withBootstrapTemplate(),
 	)
 	if trace != nil {
 		trace("cluster-start", time.Since(started), err)

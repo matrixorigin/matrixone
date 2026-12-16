@@ -95,18 +95,7 @@ type cluster struct {
 		testAdmissionContext        context.Context
 		heartbeatTimeout            time.Duration
 		storeTimeout                time.Duration
-		// bootstrapTemplate lets this cluster start from, or publish, a
-		// bootstrapped template; see ClusterTemplateDirEnv.
-		bootstrapTemplate bool
 	}
-	// ownsDataPath is set when adjust created the data directory.
-	ownsDataPath bool
-	// everStarted keeps a template from being applied over existing data.
-	everStarted bool
-	// templateApplied makes the first start wait for fresh store addresses.
-	templateApplied bool
-	// template holds the template instance ID lock until Close.
-	template *clusterTemplate
 
 	ports struct {
 		servicePort int
@@ -223,22 +212,7 @@ func (c *cluster) Start() (err error) {
 	}
 
 	phaseStarted = time.Now()
-	template := c.prepareTemplateLocked()
-	c.everStarted = true
-	c.template = template
-	c.templateApplied = template != nil && template.action == clusterTemplateApplied
-	err = c.doStartLocked(0)
-	if err == nil && template != nil && template.action == clusterTemplateCreate {
-		// Publish the freshly bootstrapped state, then restart from it.
-		if err = c.snapshotTemplateLocked(template); err == nil {
-			err = c.doStartLocked(0)
-		}
-	}
-	if err == nil && c.templateApplied {
-		err = c.waitTemplateAddressesLocked(
-			metadata.ServiceType_LOG, metadata.ServiceType_TN, metadata.ServiceType_CN)
-	}
-	if err != nil {
+	if err = c.doStartLocked(0); err != nil {
 		c.logTestSetup("service-start", time.Since(phaseStarted), err)
 		cleanupErr := c.closeServicesLocked()
 		if !c.needsCleanupLocked() {
@@ -246,12 +220,7 @@ func (c *cluster) Start() (err error) {
 		}
 		return errors.Join(err, cleanupErr)
 	}
-	phase := "service-start"
-	if c.templateApplied {
-		phase = "service-start-template"
-	}
-	c.logTestSetup(phase, time.Since(phaseStarted), nil)
-	c.templateApplied = false
+	c.logTestSetup("service-start", time.Since(phaseStarted), nil)
 	c.state = started
 	return nil
 }
@@ -263,18 +232,7 @@ func (c *cluster) doStartLocked(from int) error {
 	// configuration order regardless of completion order or concrete error type.
 	startErrors := make([]error, len(services))
 	var wg sync.WaitGroup
-	waitedForStores := false
 	for i, s := range services {
-		if s.serviceType == metadata.ServiceType_CN && c.templateApplied && from == 0 && !waitedForStores {
-			// The template's HAKeeper still lists the source cluster's TN and
-			// LogService ports; CNs must not resolve them before they refresh.
-			waitedForStores = true
-			if err := c.waitTemplateAddressesLocked(
-				metadata.ServiceType_LOG, metadata.ServiceType_TN); err != nil {
-				startErrors[i] = err
-				break
-			}
-		}
 		if s.serviceType != metadata.ServiceType_CN {
 			if err := c.startServiceLocked(s); err != nil {
 				startErrors[i] = err
@@ -344,8 +302,6 @@ func (c *cluster) shutdown(releasePorts bool) error {
 	admissionErr := c.releaseTestAdmissionLocked()
 	err = errors.Join(err, admissionErr)
 	if admissionErr == nil && releasePorts {
-		c.template.release()
-		c.template = nil
 		started = time.Now()
 		portErr := c.releasePortLeaseLocked()
 		c.logTestSetup("port-lease-release", time.Since(started), portErr)
@@ -543,7 +499,6 @@ func (c *cluster) adjust() error {
 		}
 		c.options.dataPath = dataPath
 		createdDataPath = true
-		c.ownsDataPath = true
 	}
 	lease, err := acquireClusterPortLease()
 	if err != nil {

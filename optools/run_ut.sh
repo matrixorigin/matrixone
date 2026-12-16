@@ -57,10 +57,6 @@ UT_PLAN_WARM=${UT_PLAN_WARM:-"1"}
 # Its tests now wait more than they compute (about 50 core-s over 15-60 s), so
 # an exclusive stage left seven of eight cores idle.
 UT_HNSW_IN_LIGHT=${UT_HNSW_IN_LIGHT:-"1"}
-# 1 lets shared embedded-cluster fixtures restart from a copy of a cluster this
-# run already bootstrapped (pkg/embed ClusterTemplateDirEnv): about 2 s instead
-# of 8-10 s per start under -race. Each shape still bootstraps in this run.
-UT_CLUSTER_TEMPLATE=${UT_CLUSTER_TEMPLATE:-"1"}
 # The engine wave must not share the runner with cluster or resource-heavy
 # tests (its ISCP watermark assertions depend on CPU). Linking the pooled
 # embedded binaries uses about 2.5 of 8 cores and no cluster, so run the engine
@@ -208,7 +204,6 @@ CGO_LDFLAGS="-Wl,-rpath,${THIRDPARTIES_INSTALL_DIR}/lib -L${THIRDPARTIES_INSTALL
 LD_LIBRARY_PATH="${THIRDPARTIES_INSTALL_DIR}/lib:${BUILD_WKSP}/cgo/xcall${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
 
 PYTHON_UDF_DEPS_DIR=""
-CLUSTER_TEMPLATE_DIR=""
 
 function cleanup_python_udf_dependencies(){
     if [[ -n "${PYTHON_UDF_DEPS_DIR}" ]]; then
@@ -220,26 +215,7 @@ function cleanup_python_udf_dependencies(){
 # UT starts the real Python UDF worker from the host's python3 executable.
 # Keep the fallback dependency installation outside the worktree and clean it
 # up even when the run exits through one of the script's signal handlers.
-function cleanup_cluster_templates(){
-    if [[ -n "${CLUSTER_TEMPLATE_DIR}" ]]; then
-        rm -rf -- "${CLUSTER_TEMPLATE_DIR}"
-        CLUSTER_TEMPLATE_DIR=""
-    fi
-}
-
-# Templates are valid only for this checkout and build, so each run starts
-# with an empty directory and removes it on every exit path.
-function prepare_cluster_templates(){
-    [[ "${UT_CLUSTER_TEMPLATE}" == 1 ]] || return 0
-    if ! CLUSTER_TEMPLATE_DIR=$(mktemp -d "${TMPDIR:-/tmp}/mo-ut-cluster-templates.XXXXXX"); then
-        logger "WRN" "cannot create a cluster template directory; every cluster bootstraps"
-        CLUSTER_TEMPLATE_DIR=""
-        return 0
-    fi
-    export MO_EMBED_CLUSTER_TEMPLATE_DIR="${CLUSTER_TEMPLATE_DIR}"
-}
-
-trap 'cleanup_python_udf_dependencies; cleanup_cluster_templates' EXIT
+trap cleanup_python_udf_dependencies EXIT
 
 function prepare_python_udf_dependencies(){
     local python3_bin
@@ -4468,7 +4444,6 @@ elif [[ 'UT' == $TEST_TYPE ]]; then
     echo "# Running UT"
     horiz_rule
     start_ut_heartbeat
-    prepare_cluster_templates
     run_tests
     stop_plan_warm
     if ut_drain_failed; then handle_ut_termination 125; fi
