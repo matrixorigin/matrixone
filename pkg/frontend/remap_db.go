@@ -449,6 +449,12 @@ func remapDbInStmt(stmt tree.Statement, remap remapDbContext) bool {
 	case *tree.ShowFunctionOrProcedureStatus:
 		remapDbInOptionalComparisonExpr(s.Like, remap)
 		remapDbInWhere(s.Where, remap)
+	case *tree.ShowCreateRoutine:
+		if s.Name.Name.ExplicitSchema {
+			if target, ok := remap.lookup(string(s.Name.Name.SchemaName)); ok {
+				s.Name.Name.SchemaName = tree.Identifier(target)
+			}
+		}
 	case *tree.ShowAccounts:
 		remapDbInOptionalComparisonExpr(s.Like, remap)
 	case *tree.ShowPublications:
