@@ -38,6 +38,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/iscp"
 	"github.com/matrixorigin/matrixone/pkg/monlp/tokenizer"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex"
@@ -81,7 +82,9 @@ type fulltext2CreateState struct {
 
 func (u *fulltext2CreateState) reset(tf *TableFunction, proc *process.Process) {
 	u.abortPipeline()
+	u.cur = nil
 	u.policy = nil
+	u.ignored.reset()
 	if u.batch != nil {
 		u.batch.CleanOnlyData()
 	}
@@ -202,12 +205,18 @@ func (u *fulltext2CreateState) start(tf *TableFunction, proc *process.Process, n
 	if u.threads > 1 {
 		return u.addToPipeline(tf, proc, nthRow)
 	}
-	terms, err := u.rowTerms(tf, proc, nthRow)
+	terms, hasNonNull, err := u.rowTermsWithNonNull(tf, proc, nthRow)
 	if err != nil {
 		return u.leaveOut(tf, proc, nthRow, err)
 	}
+	if hasNonNull && u.ignored != nil {
+		u.ignored.stored()
+	}
 	if len(terms) == 0 {
 		return nil
+	}
+	if u.cur == nil {
+		u.cur = fulltext2.NewBuilder(u.uid, u.pkType, u.bopts...)
 	}
 	// Feed this doc's tokens contiguously and in order, each with its BYTE position
 	// (positional phrase queries match by byte offset), mirroring the base build.
@@ -319,9 +328,12 @@ func (u *fulltext2CreateState) addToPipeline(tf *TableFunction, proc *process.Pr
 		u.cur = nil
 		u.pipe = u.newBuildPipeline(proc)
 	}
-	content, terms, direct, err := u.rowContent(tf, proc, nthRow)
+	content, terms, direct, hasNonNull, err := u.rowContent(tf, proc, nthRow)
 	if err != nil {
 		return u.leaveOut(tf, proc, nthRow, err)
+	}
+	if hasNonNull && u.ignored != nil {
+		u.ignored.stored()
 	}
 	if (direct && len(terms) == 0) || (!direct && len(content) == 0) {
 		return nil
@@ -387,20 +399,29 @@ func fulltext2SourceColumnBytes(vec *vector.Vector, proc *process.Process, row i
 // json columns to their flattened values; a SQL NULL column yields no tokens
 // while other columns in the row continue to contribute terms.
 func (u *fulltext2CreateState) rowTerms(tf *TableFunction, proc *process.Process, nthRow int) ([]fulltext2.WordPos, error) {
-	content, terms, direct, err := u.rowContent(tf, proc, nthRow)
+	terms, _, err := u.rowTermsWithNonNull(tf, proc, nthRow)
+	return terms, err
+}
+
+// rowTermsWithNonNull is rowTerms plus hasNonNull, which reports whether at least
+// one indexed text column in row nthRow is not SQL NULL.
+func (u *fulltext2CreateState) rowTermsWithNonNull(tf *TableFunction, proc *process.Process, nthRow int) ([]fulltext2.WordPos, bool, error) {
+	content, terms, direct, hasNonNull, err := u.rowContent(tf, proc, nthRow)
 	if err != nil || direct {
-		return terms, err
+		return terms, hasNonNull, err
 	}
 	if len(content) == 0 {
-		return nil, nil
+		return nil, hasNonNull, nil
 	}
-	return u.tokenizeContent(content)
+	terms, err = u.tokenizeContent(content)
+	return terms, hasNonNull, err
 }
 
 // rowContent returns source row nthRow's text to tokenize, or with direct set the terms the
 // parser produces without a tokenizer (json tuple terms, json_value values). It reads the
 // argument vectors, so it runs on the operator goroutine; the returned slices are owned.
-func (u *fulltext2CreateState) rowContent(tf *TableFunction, proc *process.Process, nthRow int) (content []byte, terms []fulltext2.WordPos, direct bool, err error) {
+// hasNonNull reports whether at least one indexed text column in [2, textEnd) is not SQL NULL.
+func (u *fulltext2CreateState) rowContent(tf *TableFunction, proc *process.Process, nthRow int) (content []byte, terms []fulltext2.WordPos, direct bool, hasNonNull bool, err error) {
 	argVecs := tf.ctr.argVecs
 	// Text columns are argVecs[2 : textEnd); the trailing len(IncludeTypes) args are INCLUDE
 	// columns (their values are stored verbatim, NOT tokenized). A SQL NULL text column
@@ -417,14 +438,15 @@ func (u *fulltext2CreateState) rowContent(tf *TableFunction, proc *process.Proce
 			if argVecs[i].IsNull(uint64(nthRow)) {
 				continue
 			}
+			hasNonNull = true
 
 			raw, binary, err := fulltext2SourceColumnBytes(argVecs[i], proc, nthRow)
 			if err != nil {
-				return nil, nil, false, err
+				return nil, nil, false, hasNonNull, err
 			}
 			ts, err := fulltext2.JSONTupleColumnTerms(raw, binary, opt)
 			if err != nil {
-				return nil, nil, false, fulltext2.JSONError(err)
+				return nil, nil, false, hasNonNull, fulltext2.JSONError(err)
 			}
 			for _, t := range ts {
 				// ordinal position: a tuple term has no meaningful byte offset,
@@ -432,7 +454,7 @@ func (u *fulltext2CreateState) rowContent(tf *TableFunction, proc *process.Proce
 				terms = append(terms, fulltext2.WordPos{Word: t, Pos: int32(len(terms))})
 			}
 		}
-		return nil, terms, true, nil
+		return nil, terms, true, hasNonNull, nil
 	}
 
 	jsonValue := fulltext2.IsJSONValueParser(u.tblcfg.Parser)
@@ -442,10 +464,11 @@ func (u *fulltext2CreateState) rowContent(tf *TableFunction, proc *process.Proce
 			if argVecs[i].IsNull(uint64(nthRow)) {
 				continue
 			}
+			hasNonNull = true
 
 			raw, binary, err := fulltext2SourceColumnBytes(argVecs[i], proc, nthRow)
 			if err != nil {
-				return nil, nil, false, err
+				return nil, nil, false, hasNonNull, err
 			}
 			// json: ngram over space-joined values; json_value: each value is one whole
 			// atomic token, so keep them '\n'-separated for jsonValueTokenize below.
@@ -456,7 +479,7 @@ func (u *fulltext2CreateState) rowContent(tf *TableFunction, proc *process.Proce
 				ft, err = fulltext2.FlattenJSON(raw, binary)
 			}
 			if err != nil {
-				return nil, nil, false, fulltext2.JSONError(err)
+				return nil, nil, false, hasNonNull, fulltext2.JSONError(err)
 			}
 			if buf.Len() > 0 {
 				buf.WriteByte('\n')
@@ -468,6 +491,7 @@ func (u *fulltext2CreateState) rowContent(tf *TableFunction, proc *process.Proce
 			if argVecs[i].IsNull(uint64(nthRow)) {
 				continue
 			}
+			hasNonNull = true
 			if buf.Len() > 0 {
 				buf.WriteByte('\n')
 			}
@@ -475,7 +499,7 @@ func (u *fulltext2CreateState) rowContent(tf *TableFunction, proc *process.Proce
 			if types.T(tf.Args[i].Typ.Id) == types.T_datalink {
 				b, _, err := fulltext2SourceColumnBytes(argVecs[i], proc, nthRow)
 				if err != nil {
-					return nil, nil, false, err
+					return nil, nil, false, hasNonNull, err
 				}
 				buf.Write(b)
 			} else {
@@ -484,14 +508,14 @@ func (u *fulltext2CreateState) rowContent(tf *TableFunction, proc *process.Proce
 		}
 	}
 	if buf.Len() == 0 {
-		return nil, nil, false, nil
+		return nil, nil, false, hasNonNull, nil
 	}
 
 	// json_value indexes each whole '\n'-separated value as one atomic token (no ngram).
 	if jsonValue {
-		return nil, fulltext2.JSONValueTokenize(buf.Bytes()), true, nil
+		return nil, fulltext2.JSONValueTokenize(buf.Bytes()), true, hasNonNull, nil
 	}
-	return buf.Bytes(), nil, false, nil
+	return buf.Bytes(), nil, false, hasNonNull, nil
 }
 
 // ignoredConfig returns the table config by which the build records the rows it leaves out.
@@ -511,20 +535,47 @@ func (u *fulltext2CreateState) leaveOut(tf *TableFunction, proc *process.Process
 	if u.ignored == nil {
 		return err
 	}
-	if _, ok := vectorindex.UnstorableCode(err); !ok {
+	code, ok := vectorindex.UnstorableCode(err)
+	if !ok {
 		return err
 	}
 	pkVec := tf.ctr.argVecs[1]
-	var pk string
+	var sqlPk, displayPk string
 	if u.tblcfg.PKey == catalog.CPrimaryKeyColName {
-		pk = vectorindex.SerialPkString(pkVec.GetBytesAt(nthRow))
+		sqlPk = vectorindex.SerialPkString(pkVec.GetBytesAt(nthRow))
+		displayPk = sqlPk
 	} else {
 		var lerr error
-		if pk, lerr = iscp.SqlLiteral(proc.Ctx, pkVec, nthRow); lerr != nil {
+		if sqlPk, lerr = iscp.SqlLiteral(proc.Ctx, pkVec, nthRow); lerr != nil {
+			return lerr
+		}
+		if displayPk, lerr = fulltext2DisplayPk(proc, pkVec, nthRow); lerr != nil {
 			return lerr
 		}
 	}
-	return u.ignored.leaveOut(pk, err)
+	detail := vectorindex.IgnoredReason(err)
+	if detail == "" {
+		detail = moerr.MessageOf(code)
+	}
+	return u.ignored.leaveOutWithDisplay(sqlPk, displayPk, detail, err)
+}
+
+// Use the same cast as SHOW INDEX IGNORED (for example, BIT keys cast to bytes).
+func fulltext2DisplayPk(proc *process.Process, pkVec *vector.Vector, nthRow int) (string, error) {
+	key, err := pkVec.WindowByLogicalRows(nthRow, nthRow+1)
+	if err != nil {
+		return "", err
+	}
+	target := types.T_varchar.ToType()
+	result := vector.NewFunctionResultWrapper(target, proc.Mp())
+	defer result.Free()
+	if err := result.PreExtendAndReset(1); err != nil {
+		return "", err
+	}
+	if err := function.NewExplicitCast([]*vector.Vector{key, vector.NewVec(target, nil)}, result, proc, 1); err != nil {
+		return "", err
+	}
+	return result.GetResultVector().GetStringAt(0), nil
 }
 
 // tokenizeContent tokenizes a row's text with the index parser and token_filter chain. It
@@ -574,6 +625,9 @@ func (u *fulltext2CreateState) end(tf *TableFunction, proc *process.Process) err
 		return err
 	}
 	if u.ignored != nil {
+		if err := u.ignored.allBad(); err != nil {
+			return err
+		}
 		sqlproc := sqlexec.NewSqlProcess(proc)
 		sqlproc.IndexRelationPolicy = u.policy
 		if err := u.ignored.sqls(u.ignoredConfig(), sqlproc.BuildSnapshotTS(), func(sql string) error {
