@@ -6523,6 +6523,42 @@ func dispatchStmt(ses FeSession,
 	}
 }
 
+func statementExportParam(stmt tree.Statement) *tree.ExportParam {
+	switch st := stmt.(type) {
+	case *tree.Select:
+		return st.Ep
+	case *tree.ExplainAnalyze:
+		if selectStmt, ok := st.Statement.(*tree.Select); ok {
+			return selectStmt.Ep
+		}
+	}
+	return nil
+}
+
+// initStatementExport admits and initializes the statement-scoped export owner.
+// The caller defers the returned cleanup for the rest of statement execution.
+func initStatementExport(ses *Session, execCtx *ExecCtx) (cleanup func(), err error) {
+	ep := statementExportParam(execCtx.stmt)
+	if ep == nil {
+		return nil, nil
+	}
+	if getPu(ses.GetService()).SV.DisableSelectInto {
+		return nil, moerr.NewSyntaxError(execCtx.reqCtx, "Unsupport select statement")
+	}
+	ses.InitExportConfig(ep)
+	initialized := false
+	defer func() {
+		if !initialized {
+			ses.ClearExportParam()
+		}
+	}()
+	if err = doCheckFilePath(execCtx.reqCtx, ses, ep); err != nil {
+		return nil, err
+	}
+	initialized = true
+	return ses.ClearExportParam, nil
+}
+
 func executeStmt(ses *Session,
 	execCtx *ExecCtx,
 ) (err error) {
@@ -6547,22 +6583,15 @@ func executeStmt(ses *Session,
 		//in the computation engine
 	}
 
+	clearExport, err := initStatementExport(ses, execCtx)
+	if err != nil {
+		return err
+	}
+	if clearExport != nil {
+		defer clearExport()
+	}
+
 	switch st := execCtx.stmt.(type) {
-	case *tree.Select:
-		if st.Ep != nil {
-			if getPu(ses.GetService()).SV.DisableSelectInto {
-				err = moerr.NewSyntaxError(execCtx.reqCtx, "Unsupport select statement")
-				return
-			}
-			ses.InitExportConfig(st.Ep)
-			defer func() {
-				ses.ClearExportParam()
-			}()
-			err = doCheckFilePath(execCtx.reqCtx, ses, st.Ep)
-			if err != nil {
-				return
-			}
-		}
 	case *tree.CreateDatabase:
 		err = inputNameIsInvalid(execCtx.reqCtx, string(st.Name))
 		if err != nil {
@@ -6644,6 +6673,17 @@ func executeStmt(ses *Session,
 	// cw.Compile may rewrite the stmt in the EXECUTE statement, we fetch the latest version
 	//need to check again.
 	execCtx.stmt = execCtx.cw.GetAst()
+	if ses.GetExportConfig() == nil {
+		// A prepared EXECUTE exposes its wrapped statement only after Compile.
+		// Admit and initialize its export owner before any pipeline can run.
+		clearExport, err = initStatementExport(ses, execCtx)
+		if err != nil {
+			return err
+		}
+		if clearExport != nil {
+			defer clearExport()
+		}
+	}
 	switch execCtx.stmt.StmtKind().ExecLocation() {
 	case tree.EXEC_IN_FRONTEND:
 		_, err = execInFrontend(ses, execCtx)
