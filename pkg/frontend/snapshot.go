@@ -295,6 +295,19 @@ var resolvePublicationSnapshotDatabaseID = func(ctx context.Context, ses *Sessio
 	return strconv.ParseUint(db.GetDatabaseId(ctx), 10, 64)
 }
 
+func snapshotTableIdentifiers(ctx context.Context, object tree.ObjectInfo) (string, string, error) {
+	if object.DatabaseName != "" && object.TableName != "" {
+		return string(object.DatabaseName), string(object.TableName), nil
+	}
+	// Keep compatibility with statements constructed before the parser retained
+	// the two components separately.
+	objects := strings.Split(string(object.ObjName), ".")
+	if len(objects) != 2 {
+		return "", "", moerr.NewInternalErrorf(ctx, "invalid table name %s", object.ObjName)
+	}
+	return objects[0], objects[1], nil
+}
+
 func doCreateSnapshot(ctx context.Context, ses *Session, stmt *tree.CreateSnapShot) (err error) {
 	var snapshotLevel tree.SnapshotLevel
 	var snapshotForAccount string
@@ -357,11 +370,10 @@ func doCreateSnapshot(ctx context.Context, ses *Session, stmt *tree.CreateSnapSh
 		if snapshotLevel == tree.SNAPSHOTLEVELDATABASE {
 			databaseName = string(stmt.Object.ObjName)
 		} else {
-			objects := strings.Split(string(stmt.Object.ObjName), ".")
-			if len(objects) != 2 {
-				return moerr.NewInternalErrorf(ctx, "invalid table name %s", stmt.Object.ObjName)
+			databaseName, tableName, err = snapshotTableIdentifiers(ctx, stmt.Object)
+			if err != nil {
+				return err
 			}
-			databaseName, tableName = objects[0], objects[1]
 		}
 		if !fromPublication && snapshotLevel == tree.SNAPSHOTLEVELTABLE {
 			// Subscription alias form (design §4.1/§4.4): classify N.t. A
