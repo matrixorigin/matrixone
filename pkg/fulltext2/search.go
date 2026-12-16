@@ -353,6 +353,12 @@ func (c *phraseCursor) advance() { c.idx++ }
 
 // visitPhrase reports hits in ordinal order without retaining a hit list.
 func (s *Segment) visitPhrase(slots []phraseSlot, visit func(int64, int)) {
+	s.visitPhraseUntil(slots, nil, visit)
+}
+
+// visitPhraseUntil is visitPhrase that ends the walk once stop (when non-nil) returns
+// true, checked before each document the walk considers.
+func (s *Segment) visitPhraseUntil(slots []phraseSlot, stop func() bool, visit func(int64, int)) {
 	if len(slots) == 0 {
 		return
 	}
@@ -363,6 +369,9 @@ func (s *Segment) visitPhrase(slots []phraseSlot, visit func(int64, int)) {
 		}
 		if p.posRaw == nil && p.docIDs != nil {
 			for i, ord := range p.docIDs {
+				if stop != nil && stop() {
+					return
+				}
 				tf := 0
 				if p.positions != nil {
 					tf = len(p.positions[i])
@@ -403,15 +412,18 @@ func (s *Segment) visitPhrase(slots []phraseSlot, visit func(int64, int)) {
 		exact = append(exact, c)
 		cursors[i] = phraseCursorSlot{c, sl, c.df, i}
 	}
-	s.visitPhraseCursors(cursors, uncertainAnchor, visit)
+	s.visitPhraseCursors(cursors, uncertainAnchor, stop, visit)
 }
 
-func (s *Segment) visitPhraseCursors(cursors []phraseCursorSlot, uncertainAnchor bool, visit func(int64, int)) {
+func (s *Segment) visitPhraseCursors(cursors []phraseCursorSlot, uncertainAnchor bool, stop func() bool, visit func(int64, int)) {
 	// Keep query order on ties: the anchor's duplicates contribute to tf.
 	slices.SortStableFunc(cursors, func(a, b phraseCursorSlot) int { return a.df - b.df })
 	rc := cursors[0]
 	if len(cursors) == 1 {
 		for d := rc.currentDoc(); d != math.MaxInt64; d = rc.currentDoc() {
+			if stop != nil && stop() {
+				return
+			}
 			tf := 1 // a lone prefix slot is presence-only
 			if !rc.slot.star {
 				tf = len(rc.positions())
@@ -430,6 +442,9 @@ func (s *Segment) visitPhraseCursors(cursors []phraseCursorSlot, uncertainAnchor
 	positionAnchor := 0
 nextDoc:
 	for d := rc.currentDoc(); d != math.MaxInt64; d = rc.currentDoc() {
+		if stop != nil && stop() {
+			return
+		}
 		for _, c := range cursors[1:] {
 			c.skipTo(d)
 			pd := c.currentDoc()

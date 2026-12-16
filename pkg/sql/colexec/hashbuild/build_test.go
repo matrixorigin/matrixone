@@ -161,6 +161,7 @@ func TestHashBuildRepeatedResetFinalizesRuntimeFilterOnce(t *testing.T) {
 
 func TestBroadcastBudgetFailurePublishesTerminalAndCleansBudget(t *testing.T) {
 	tc := newTestCase(t, []types.Type{types.T_int32.ToType()}, []*plan.Expr{newExpr(0, types.T_int32.ToType())})
+	tc.arg.RuntimeFilterSpec = &plan.RuntimeFilterSpec{Tag: 110, UseMembershipFilter: true, Expr: tc.arg.Conditions[0]}
 	budget := installTestProcessExecutionResourceBudget(t, tc.arg, tc.proc)
 	account := tc.arg.ctr.hashmapBuilder.mapAllocationAccount
 	require.NotNil(t, account)
@@ -190,6 +191,15 @@ func TestBroadcastBudgetFailurePublishesTerminalAndCleansBudget(t *testing.T) {
 	require.NoError(t, receiveErr)
 	require.True(t, terminal.IsBuildError())
 	require.Equal(t, buildErr.Error(), terminal.BuildError().AsMoErr().Error())
+	receiver := message.NewMessageReceiver([]int32{110}, message.AddrBroadCastOnCurrentCN(), tc.proc.GetMessageBoard())
+	msgs, _, err := receiver.ReceiveMessage(false, tc.proc.Ctx)
+	require.NoError(t, err)
+	require.Len(t, msgs, 1)
+	filter := msgs[0].(message.RuntimeFilterMessage)
+	require.EqualValues(t, message.RuntimeFilter_PASS, filter.Typ)
+	require.NotNil(t, filter.BuildError)
+	require.Equal(t, moerr.ErrOOM, filter.BuildError.ErrorCode())
+	require.EqualError(t, filter.BuildError.AsError(), buildErr.Error())
 	tc.arg.Reset(tc.proc, true, buildErr)
 	require.Zero(t, account.Snapshot().Used)
 	require.Zero(t, budget.Used())

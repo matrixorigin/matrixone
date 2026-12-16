@@ -79,6 +79,12 @@ func (b *stubWindowBinder) mysqlSpecialOrderKey(expr *planpb.Expr, typ *planpb.T
 	return makeMySQLSpecialOrderKey(b.GetContext(), expr, typ)
 }
 
+func (b *stubWindowBinder) isUdaCall(string) (bool, error) { return false, nil }
+
+func (b *stubWindowBinder) bindUdaCall(name string, _ *tree.FuncExpr, _ int32) (*planpb.Expr, error) {
+	return nil, moerr.NewInternalErrorNoCtxf("%s is not an aggregate", name)
+}
+
 func (b *stubWindowBinder) GetContext() context.Context {
 	return context.Background()
 }

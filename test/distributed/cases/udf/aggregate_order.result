@@ -1,0 +1,83 @@
+drop database if exists uda_order;
+create database uda_order;
+use uda_order;
+create table t (g int, k int, s varchar(10));
+insert into t values (1, 3, 'c'), (1, 1, 'a'), (1, 2, 'b'), (2, null, 'n'), (2, 5, 'e'), (2, 4, 'd'), (3, 7, 'q');
+create aggregate cat (varchar) (sfunc = concat, stype = text, initcond = '');
+create aggregate cat_c (varchar) (sfunc = concat, stype = text, initcond = '', combinefunc = concat);
+create aggregate my_sum1 (bigint) (sfunc = '+', stype = bigint);
+select g, cat(s order by k), cat(s order by k desc), cat_c(s order by s desc) from t group by g order by g;
+➤ g[4,32,0]  ¦  cat(s order by k)[-1,16383,0]  ¦  cat(s order by k desc)[-1,16383,0]  ¦  cat_c(s order by s desc)[-1,16383,0]  𝄀
+1  ¦  abc  ¦  cba  ¦  cba  𝄀
+2  ¦  nde  ¦  edn  ¦  ned  𝄀
+3  ¦  q  ¦  q  ¦  q
+select cat(s order by k), cat(s order by k desc) from t;
+➤ cat(s order by k)[-1,16383,0]  ¦  cat(s order by k desc)[-1,16383,0]  𝄀
+nabcdeq  ¦  qedcban
+select g, cat(s order by 1 desc) from t group by g order by g;
+➤ g[4,32,0]  ¦  cat(s order by 1 desc)[-1,16383,0]  𝄀
+1  ¦  cba  𝄀
+2  ¦  ned  𝄀
+3  ¦  q
+select cat(s order by -k), cat(s order by g desc, k) from t where k is not null;
+➤ cat(s order by -k)[-1,16383,0]  ¦  cat(s order by g desc, k)[-1,16383,0]  𝄀
+qedcba  ¦  qdeabc
+select cat(s order by 'x') from t where g = 3;
+➤ cat(s order by x)[-1,16383,0]  𝄀
+q
+select g, my_sum1(k order by s desc), sum(k) from t group by g order by g;
+➤ g[4,32,0]  ¦  my_sum1(k order by s desc)[-5,64,0]  ¦  sum(k)[3,32,0]  𝄀
+1  ¦  6  ¦  6  𝄀
+2  ¦  9  ¦  9  𝄀
+3  ¦  7  ¦  7
+explain select g, cat(s order by k desc) from t group by g;
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Aggregate  𝄀
+        Group Key: t.g  𝄀
+        Aggregate Functions: uda_order.cat(t.s ORDER BY t.k DESC)  𝄀
+        ->  Table Scan on uda_order.t
+select cat(s order by 2) from t;
+SQL syntax error: ORDER BY position 2 is not in cat arguments
+select abs(k order by s) from t;
+SQL syntax error: abs takes no ORDER BY
+select cat(s order by sum(k)) from t;
+SQL syntax error: aggregate function sum calls cannot be nested
+create view v as select g, cat(s order by k desc) c from t group by g;
+select * from v order by g;
+➤ g[4,32,0]  ¦  c[-1,16383,0]  𝄀
+1  ¦  cba  𝄀
+2  ¦  edn  𝄀
+3  ¦  q
+prepare s1 from 'select cat(s order by k desc) from t where g = ?';
+set @g = 1;
+execute s1 using @g;
+➤ cat(t.s order by k desc)[-1,16383,0]  𝄀
+cba
+deallocate prepare s1;
+create table big (g int, v bigint);
+insert into big select result % 100, result from generate_series(1, 10000) g;
+select count(*), sum(c = gc), sum(d = gc) from (select g, cat(cast(v as varchar) order by v desc) c, cat_c(cast(v as varchar) order by v desc) d, group_concat(v order by v desc separator '') gc from big group by g) x;
+➤ count(*)[-5,64,0]  ¦  sum(c = gc)[-5,64,0]  ¦  sum(d = gc)[-5,64,0]  𝄀
+100  ¦  100  ¦  100
+set @saved_dop = @@max_dop;
+set @saved_spill = @@agg_spill_mem;
+set @@max_dop = 1;
+set @@agg_spill_mem = 1000;
+select count(*), sum(c = gc) from (select v % 5000 g, cat(cast(v as varchar) order by v desc) c, group_concat(v order by v desc separator '') gc from big group by v % 5000) x;
+➤ count(*)[-5,64,0]  ¦  sum(c = gc)[-5,64,0]  𝄀
+5000  ¦  5000
+explain (analyze true) select v % 5000 g, cat(cast(v as varchar) order by v desc) from big group by v % 5000;
+-- @regex("SpillRows=[1-9][0-9]*", true)
+➤ tp query plan[12,-1,0]  𝄀
+Project  𝄀
+  Analyze: timeConsumed=0ms waitTime=0ms inputRows=5000 outputRows=5000 (min=5000, max=5000) InputSize=156.25 KiB OutputSize=156.25 KiB ReadSize=0 bytes|0 bytes|0 bytes MemorySize=5.59 KiB (min=5.59 KiB, max=5.59 KiB)  𝄀
+  ->  Aggregate  𝄀
+        Analyze: timeConsumed=18ms waitTime=0ms inputRows=10000 outputRows=5000 (min=5000, max=5000) InputSize=78.12 KiB OutputSize=156.25 KiB ReadSize=0 bytes|0 bytes|0 bytes MemorySize=2.72 MiB (min=2.72 MiB, max=2.72 MiB) SpillRows=6808 SpillSize=376.48 KiB (min=376.48 KiB, max=376.48 KiB)  𝄀
+        Group Key: (big.v % 5000)  𝄀
+        Aggregate Functions: uda_order.cat(cast(big.v AS VARCHAR) ORDER BY big.v DESC)  𝄀
+        ->  Table Scan on uda_order.big  𝄀
+              Analyze: timeConsumed=0ms waitTime=0ms inputBlocks=2 inputRows=10000 outputRows=10000 (min=10000, max=10000) InputSize=78.12 KiB OutputSize=78.12 KiB ReadSize=39.14 KiB|0 bytes|0 bytes MemorySize=128.00 KiB (min=128.00 KiB, max=128.00 KiB)
+set @@max_dop = @saved_dop;
+set @@agg_spill_mem = @saved_spill;
+drop database uda_order;

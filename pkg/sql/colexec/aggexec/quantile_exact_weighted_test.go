@@ -671,14 +671,10 @@ func TestQuantileExactWeightedIntermediateWireRoundTrip(t *testing.T) {
 		types.T_float64.ToType(), types.T_float64.ToType(), "0.5")
 	require.NoError(t, source.GroupGrow(1))
 	require.NoError(t, source.BulkFill(0, []*vector.Vector{values, weights}))
-	var encoded bytes.Buffer
-	require.NoError(t, source.SaveIntermediateResultOfChunk(0, &encoded))
-
 	target := makeWeightedExecForTest(t, mp, false,
 		types.T_float64.ToType(), types.T_float64.ToType(), "0.5")
 	require.NoError(t, target.GroupGrow(1))
-	require.NoError(t, target.UnmarshalFromReader(
-		bytes.NewReader(encoded.Bytes()), mp))
+	transferPartial(t, source, 0, target, mp)
 	results, err := target.Flush()
 	require.NoError(t, err)
 	require.Equal(t, 2.0, vector.GetFixedAtNoTypeCheck[float64](results[0], 0),

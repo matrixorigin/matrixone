@@ -15,7 +15,6 @@
 package aggexec
 
 import (
-	"bytes"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
@@ -66,11 +65,8 @@ func TestAnyValueIntermediateRoundTripPreservesStringValue(t *testing.T) {
 	source := makeAnyValueExec(mp, AggIdOfAny, typ)
 	require.NoError(t, source.GroupGrow(1))
 	require.NoError(t, source.BulkFill(0, []*vector.Vector{input}))
-	var wire bytes.Buffer
-	require.NoError(t, source.SaveIntermediateResultOfChunk(0, &wire))
-
 	restored := makeAnyValueExec(mp, AggIdOfAny, typ)
-	require.NoError(t, restored.UnmarshalFromReader(bytes.NewReader(wire.Bytes()), mp))
+	transferPartial(t, source, 0, restored, mp)
 	results, err := restored.Flush()
 	require.NoError(t, err)
 	require.Equal(t, typ.Oid, results[0].GetType().Oid)
