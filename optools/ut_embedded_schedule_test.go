@@ -227,8 +227,23 @@ elif [[ "$MODE" == inventory-timeout ]]; then
  function run_race_inventory_with_deadline() { deadline=1; return 124; }
 fi
 : > "$CASE_DIR/events"
+# run_tests owns these; the pooled path runs the engine wave while it links.
+shard_engine=1 engine_package=example/engine engine_race_parallel=3
+if [[ "$MODE" == success ]]; then UT_ENGINE_DURING_PREBUILD=0; fi
+function run_engine_stage() {
+ ENGINE_STAGE_DONE=1
+ [[ -n "$CLUSTER_PREBUILD_JOB_PID" && "$1 $2" == "example/engine 3" ]] || return 2
+ # No pooled test process has started yet.
+ [[ ! -s "$CASE_DIR/events" ]] || return 3
+ printf 'engine\n' >> "$CASE_DIR/engine"
+}
 status=0
 run_embedded_tests "$scope" || status=$?
+if [[ "$MODE" == with-batches || "$MODE" == pooled-testmain ]]; then
+ [[ "$(cat "$CASE_DIR/engine" 2>/dev/null)" == engine ]] || exit 121
+elif [[ "$MODE" == success ]]; then
+ [[ ! -e "$CASE_DIR/engine" ]] || exit 122
+fi
 if [[ "$MODE" == failure ]]; then [[ "$status" == 1 ]] || exit 94
 elif [[ "$MODE" == inventory-timeout || "$MODE" == pooled-inventory-timeout ]]; then [[ "$status" == 124 ]] || exit 104
 else [[ "$status" == 0 ]] || exit 95; fi

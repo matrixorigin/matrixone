@@ -51,6 +51,13 @@ UT_LINK_PARALLEL=${UT_LINK_PARALLEL:-"3"}
 # about 16% without changing what is compiled or tested. Set 0 to keep the
 # toolchain's default linker.
 UT_GOLD_LINKER=${UT_GOLD_LINKER:-"1"}
+# The engine wave must not share the runner with cluster or resource-heavy
+# tests (its ISCP watermark assertions depend on CPU). Linking the pooled
+# embedded binaries uses about 2.5 of 8 cores and no cluster, so run the engine
+# wave while they link instead of alone after the pool. Set 0 to keep it after.
+UT_ENGINE_DURING_PREBUILD=${UT_ENGINE_DURING_PREBUILD:-"1"}
+ENGINE_STAGE_DONE=0
+ENGINE_STAGE_STATUS=0
 UT_RACE_COMPILE_DWARF=${UT_RACE_COMPILE_DWARF:-"0"}
 UT_LINK_DIR=""
 LIGHT_TOOL_FLAGS=()
@@ -3410,6 +3417,13 @@ function run_embedded_tests(){
                 pooled_batched_specs+="${pooled_batched_specs:+$'\n'}${package} ${package_batches} ${main_contract}"
             done
             start_embedded_prebuild "${build_scope}" 2 || return $?
+            # run_tests owns the engine variables; this runs only from there.
+            if [[ -n "${CLUSTER_PREBUILD_JOB_PID}" && "${UT_ENGINE_DURING_PREBUILD}" == 1 &&
+                  "${shard_engine:-0}" == 1 && "${ENGINE_STAGE_DONE}" == 0 ]] &&
+                should_run_ut_stage heavy; then
+                logger "INF" "Run the engine race wave while embedded binaries link"
+                run_engine_stage "${engine_package}" "${engine_race_parallel}" || return 125
+            fi
             if [[ -n "${CLUSTER_PREBUILD_JOB_PID}" ]]; then
                 pooled_ordinary=1
                 prebuild_scope=${build_scope}
@@ -3589,6 +3603,42 @@ function enable_gold_linker(){
     else
         logger "INF" "gold linker unavailable; keep the default linker"
     fi
+}
+
+# engine/test is dominated by serial fixture lifecycles inside one process.
+# Build it once and split every discovered top-level test across fresh race
+# processes. Run the complete engine wave before any resource-heavy package or
+# embedded cluster starts: those lifecycles can otherwise delay the engine's
+# ISCP progress and make watermark assertions depend on which runner process
+# gets CPU first. Sets ENGINE_STAGE_STATUS; returns 125 only when draining.
+function run_engine_stage(){
+    local engine_package=$1
+    local engine_race_parallel=$2
+    local stage_status=0
+    local report_status=0
+
+    ENGINE_STAGE_DONE=1
+    ENGINE_RACE_TEST_BINARY="${G_WKSP}/${G_TS}-engine-race.test"
+    ENGINE_RACE_REPORT="${G_WKSP}/${G_TS}-engine-race-report.out"
+    ENGINE_RACE_REPORT_READY="${ENGINE_RACE_REPORT}.ready"
+
+    # Keep the helper in its own process group for cancellation, but wait for
+    # it before admitting cluster or resource-heavy work. A failed engine still
+    # releases the runner: all stages run and its status remains authoritative.
+    start_engine_race "${engine_package}" "${engine_race_parallel}"
+    join_ut_owner ENGINE_RACE_JOB_PID ENGINE_RACE_DRAIN_FAILED
+    stage_status=$?
+    if ut_drain_failed; then ENGINE_STAGE_STATUS=1; return 125; fi
+    consume_engine_race_report
+    report_status=$?
+    if (( report_status != 0 )); then
+        # A report transfer failure is a failed UT stage, even if all test
+        # processes themselves exited successfully. The source is intentionally
+        # retained for diagnostics.
+        stage_status=1
+    fi
+    ENGINE_STAGE_STATUS=${stage_status}
+    return 0
 }
 
 function run_tests(){
@@ -4070,33 +4120,12 @@ function run_tests(){
             if ut_drain_failed; then UT_TEST_STATUS=1; return 0; fi
         fi
 
-        if should_run_ut_stage heavy && (( shard_engine == 1 )); then
-            # engine/test is dominated by serial fixture lifecycles inside one
-            # process. Build it once and split every discovered top-level test
-            # across fresh race processes. Run the complete engine wave before
-            # any resource-heavy package starts: those package lifecycles can
-            # otherwise delay the engine's ISCP progress and make watermark
-            # assertions depend on which runner process gets CPU first.
-            ENGINE_RACE_TEST_BINARY="${G_WKSP}/${G_TS}-engine-race.test"
-            ENGINE_RACE_REPORT="${G_WKSP}/${G_TS}-engine-race-report.out"
-            ENGINE_RACE_REPORT_READY="${ENGINE_RACE_REPORT}.ready"
-
-            # Keep the helper in its own process group for cancellation, but
-            # wait for it before admitting the resource-heavy wave. A failed
-            # engine still releases the runner: all stages run and its status
-            # remains authoritative.
-            start_engine_race "${engine_package}" "${engine_race_parallel}"
-            join_ut_owner ENGINE_RACE_JOB_PID ENGINE_RACE_DRAIN_FAILED
-            engine_status=$?
-            if ut_drain_failed; then UT_TEST_STATUS=1; return 0; fi
-            consume_engine_race_report
-            report_status=$?
-            if (( report_status != 0 )); then
-                # A report transfer failure is a failed UT stage, even if all
-                # test processes themselves exited successfully. The source is
-                # intentionally retained for diagnostics.
-                engine_status=1
-            fi
+        if should_run_ut_stage heavy && (( shard_engine == 1 && ENGINE_STAGE_DONE == 0 )); then
+            run_engine_stage "${engine_package}" "${engine_race_parallel}" ||
+                { UT_TEST_STATUS=1; return 0; }
+        fi
+        if (( ENGINE_STAGE_DONE == 1 )); then
+            engine_status=${ENGINE_STAGE_STATUS}
         fi
 
         # The plan race wave is independent after the engine wave has completed.

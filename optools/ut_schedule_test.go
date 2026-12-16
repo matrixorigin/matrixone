@@ -637,11 +637,11 @@ printf '\nREPORT\n'
 	cat "$UT_REPORT"
 `
 			transform := func(text string) string {
-				const anchor = "            join_ut_owner ENGINE_RACE_JOB_PID ENGINE_RACE_DRAIN_FAILED\n            engine_status=$?\n"
+				const anchor = "    join_ut_owner ENGINE_RACE_JOB_PID ENGINE_RACE_DRAIN_FAILED\n    stage_status=$?\n"
 				if got := strings.Count(text, anchor); got != 1 {
 					t.Fatalf("engine join anchor count = %d, want 1", got)
 				}
-				return strings.Replace(text, anchor, anchor+"            ut_test_after_engine_wait\n", 1)
+				return strings.Replace(text, anchor, anchor+"    ut_test_after_engine_wait\n", 1)
 			}
 			script = "function ut_test_after_engine_wait() {\n touch \"$CASE_DIR/engine-joined\"\n [[ ! -e \"$CASE_DIR/heavy-started\" ]] || exit 97\n}\n" + script
 			expectedHeavyParallel := effectiveBudget
