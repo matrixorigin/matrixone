@@ -166,6 +166,9 @@ func (b *baseBinder) baseBindExpr(astExpr tree.Expr, depth int32, isRoot bool) (
 	case *tree.ValueOf:
 		expr, err = b.bindValueOf(exprImpl, depth, isRoot)
 
+	case *boundAst:
+		expr = exprImpl.take()
+
 	case *tree.RangeCond:
 		expr, err = b.bindRangeCond(exprImpl, depth, isRoot)
 
@@ -459,6 +462,9 @@ func (b *baseBinder) baseBindExpr(astExpr tree.Expr, depth int32, isRoot bool) (
 		expr, err = b.bindFuncExprImplByAstExpr("isnotfalse", []tree.Expr{exprImpl.Expr}, depth)
 
 	case *tree.Tuple:
+		if exprImpl, err = b.spreadTuple(exprImpl, depth); err != nil {
+			return
+		}
 		exprs := make([]*Expr, 0, len(exprImpl.Exprs))
 		var planItem *Expr
 		for _, astItem := range exprImpl.Exprs {
@@ -3003,6 +3009,10 @@ func bindingColumnType(binding *Binding, col string) (Type, bool) {
 }
 
 func (b *baseBinder) bindComparisonExpr(astExpr *tree.ComparisonExpr, depth int32, isRoot bool) (*Expr, error) {
+	astExpr, err := b.rowComparison(astExpr, depth)
+	if err != nil {
+		return nil, err
+	}
 	var op string
 	leftAst := unwrapParenExpr(astExpr.Left)
 	rightAst := unwrapParenExpr(astExpr.Right)
@@ -3790,6 +3800,27 @@ func (b *baseBinder) bindFuncExpr(astExpr *tree.FuncExpr, depth int32, isRoot bo
 		return nil, moerr.NewNYIf(b.GetContext(), "function expr '%v'", astExpr)
 	}
 	funcName := funcRef.ColName()
+	astExpr, err := b.spreadArgs(astExpr, funcName, depth)
+	if err != nil {
+		return nil, err
+	}
+	if len(astExpr.OrderBy) != 0 && !astExpr.WithinGroup && !strings.EqualFold(funcName, NameGroupConcat) {
+		// Only GROUP_CONCAT and user-defined aggregates take an ORDER BY of
+		// their own.
+		if isUda, err := b.isUdaCall(funcName); err != nil {
+			return nil, err
+		} else if !isUda {
+			return nil, moerr.NewSyntaxErrorf(b.GetContext(), "%s takes no ORDER BY", funcName)
+		}
+	}
+	if astExpr.WindowSpec != nil && !function.GetFunctionIsWinFunByName(funcName) {
+		// Only window functions and user-defined aggregates take an OVER.
+		if isUda, err := b.isUdaCall(funcName); err != nil {
+			return nil, err
+		} else if !isUda {
+			return nil, moerr.NewSyntaxErrorf(b.GetContext(), "%s is not a window function", funcName)
+		}
+	}
 	if function.IsScriptUdfBuiltin(funcName) {
 		// These run whatever body they are given. Only bindScriptUdf, after
 		// resolving the catalog revision and recording it as a plan
@@ -3881,8 +3912,11 @@ func (b *baseBinder) bindFuncExpr(astExpr *tree.FuncExpr, depth int32, isRoot bo
 	if isUda, err := b.isUdaCall(funcName); err != nil {
 		return nil, err
 	} else if isUda {
-		// The grammar has no DISTINCT or OVER for a name that is not a
-		// builtin aggregate.
+		// The grammar has no DISTINCT for a name that is not a builtin
+		// aggregate.
+		if astExpr.WindowSpec != nil {
+			return b.impl.BindWinFunc(funcName, astExpr, depth, isRoot)
+		}
 		return b.impl.BindAggFunc(funcName, astExpr, depth, isRoot)
 	}
 
@@ -3899,7 +3933,6 @@ func (b *baseBinder) bindFuncExpr(astExpr *tree.FuncExpr, depth int32, isRoot bo
 	} else if function.GetFunctionIsWinFunByName(funcName) {
 		return b.impl.BindWinFunc(funcName, astExpr, depth, isRoot)
 	}
-
 	expr, err := b.bindFuncExprImplByAstExpr(funcName, astExpr.Exprs, depth)
 	if err == nil && strings.EqualFold(funcName, "json_merge") {
 		appendJSONMergeWarning(b.GetContext(), astExpr)

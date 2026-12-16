@@ -22,7 +22,7 @@ null  ¦  null  ¦  null  𝄀
 2  ¦  1  ¦  3  𝄀
 4  ¦  3  ¦  5
 select py_pair(1, 'a');
-invalid input: py_pair returns 2 values; use py_pair(...).k to pick one
+invalid input: py_pair returns 2 values; use py_pair(...).k to pick one or py_pair(...).* to spread them
 select py_pair(1, 'a').3;
 invalid input: py_pair returns 2 values; value 3 does not exist
 create function py_short(x int) returns (bigint, bigint) language python as 'def py_short(ctx, x): return (x,)' handler 'py_short';

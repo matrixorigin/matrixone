@@ -701,9 +701,14 @@ func TestRemoteRunOperatorCodecRoundTrip(t *testing.T) {
 	t.Run("MergeGroupByHashKey", func(t *testing.T) {
 		original := group.NewArgumentMergeGroup()
 		original.GroupByHashKey = []int32{1}
+		original.PartialHashMode = group.HStr
+		original.PartialKeyNullable = true
 		restored := roundTrip(t, original)
 		defer restored.Release()
-		require.Equal(t, original.GroupByHashKey, restored.(*group.MergeGroup).GroupByHashKey)
+		merge := restored.(*group.MergeGroup)
+		require.Equal(t, original.GroupByHashKey, merge.GroupByHashKey)
+		require.Equal(t, int32(group.HStr), merge.PartialHashMode)
+		require.True(t, merge.PartialKeyNullable)
 	})
 
 	t.Run("MergeGroupGroupingSetMetadata", func(t *testing.T) {

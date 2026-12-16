@@ -280,6 +280,18 @@ message AggregateConfig {
 // columns of the query.
 message UdaConfig {
   bytes definition = 1;
+  // With an ORDER BY: the call's first arg_count arguments are the
+  // aggregate's, and each order key names one of the call's arguments.
+  uint32 arg_count = 2;
+  repeated AggregateOrderKey order = 3;
+}
+
+// AggregateOrderKey is a key of an aggregate's ORDER BY.
+message AggregateOrderKey {
+  // The function argument the key is.
+  uint32 arg_index = 1;
+  // OrderBySpec.OrderByFlag bits.
+  uint32 flag = 2;
 }
 
 // UdaDefinition is how a user-defined aggregate runs, bound when the query
@@ -304,6 +316,14 @@ message UdaDefinition {
   bool sfunc_strict = 9;
   bool combinefunc_strict = 10;
   bool finalfunc_strict = 11;
+  // The moving-aggregate definition (MSFUNC ...), which a window frame
+  // whose start moves runs: its state_types, initcond, sfunc and finalfunc
+  // are the moving ones, and its invfunc is MINVFUNC. Absent: none.
+  UdaDefinition moving = 12;
+  // Of a moving definition: one expression per state column, the state
+  // without a row, over the state then the arguments, as sfunc.
+  repeated Expr invfunc = 13;
+  bool invfunc_strict = 14;
 }
 
 // GroupConcatConfig: GROUP_CONCAT's separator and ORDER BY. With an ORDER
@@ -313,14 +333,7 @@ message GroupConcatConfig {
   string separator = 1;
   // The number of concatenated arguments; 0 without an ORDER BY.
   uint32 concat_arg_count = 2;
-  repeated GroupConcatOrderKey order = 3;
-}
-
-message GroupConcatOrderKey {
-  // The function argument the key is.
-  uint32 arg_index = 1;
-  // OrderBySpec.OrderByFlag bits.
-  uint32 flag = 2;
+  repeated AggregateOrderKey order = 3;
 }
 
 // PercentileConfig: APPROX_PERCENTILE, PERCENTILE_CONT and PERCENTILE_DISC.

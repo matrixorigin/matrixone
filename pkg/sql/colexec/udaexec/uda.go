@@ -45,6 +45,10 @@ type Program struct {
 	proc *process.Process
 	mp   *mpool.MPool
 	name string
+	// With the call's ORDER BY: its first argCount arguments are the
+	// aggregate's, and order sorts each group's rows.
+	argCount int
+	order    []aggexec.OrderKey
 
 	state  []types.Type
 	result types.Type
@@ -65,6 +69,13 @@ type Program struct {
 	final          colexec.ExpressionExecutor
 	sfuncShared    *colexec.SharedSubexpressions
 	combineShared  *colexec.SharedSubexpressions
+
+	// moving is the moving-aggregate program, nil without one. Of a moving
+	// program, inv is MINVFUNC, which takes a row out of the state.
+	moving    *Program
+	inv       []colexec.ExpressionExecutor
+	invShared *colexec.SharedSubexpressions
+	invStrict bool
 
 	// pending are the new states of a call, by group, which apply writes
 	// into the executor's state; key identifies the call they are for.
@@ -132,14 +143,39 @@ type stateSet struct {
 	compactAt []int
 }
 
-// New builds the program of the aggregate whose definition is config, the
-// encoded plan.UdaDefinition, in proc. Its executors allocate from mp, or
-// from the process's pool when mp is nil.
+// New builds the program of the aggregate call whose configuration is
+// config, the encoded plan.UdaConfig, in proc. Its executors allocate from
+// mp, or from the process's pool when mp is nil.
 func New(proc *process.Process, config []byte, mp *mpool.MPool) (p *Program, err error) {
-	var def plan.UdaDefinition
-	if err = def.Unmarshal(config); err != nil {
+	var call plan.UdaConfig
+	if err = call.Unmarshal(config); err != nil {
 		return nil, err
 	}
+	var def plan.UdaDefinition
+	if err = def.Unmarshal(call.Definition); err != nil {
+		return nil, err
+	}
+	var order []aggexec.OrderKey
+	for _, k := range call.Order {
+		key, err := aggexec.MakeOrderKey(int(k.ArgIndex), k.Flag)
+		if err != nil {
+			return nil, err
+		}
+		order = append(order, key)
+	}
+	if def.Moving != nil && (len(def.Moving.Invfunc) != len(def.Moving.StateTypes) ||
+		len(def.Moving.Combinefunc) != 0 || def.Moving.Moving != nil) {
+		return nil, moerr.NewInternalErrorNoCtxf("aggregate %s has an invalid moving definition", def.Name)
+	}
+	if p, err = newProgram(proc, &def, mp); err != nil {
+		return nil, err
+	}
+	p.argCount, p.order = int(call.ArgCount), order
+	return p, nil
+}
+
+// newProgram builds the program of def.
+func newProgram(proc *process.Process, def *plan.UdaDefinition, mp *mpool.MPool) (p *Program, err error) {
 	n := len(def.StateTypes)
 	if n == 0 || len(def.Sfunc) != n ||
 		(len(def.Combinefunc) != 0 && len(def.Combinefunc) != n) ||
@@ -158,6 +194,7 @@ func New(proc *process.Process, config []byte, mp *mpool.MPool) (p *Program, err
 		flag:          n,
 		sfuncStrict:   def.SfuncStrict,
 		combineStrict: def.CombinefuncStrict,
+		invStrict:     def.InvfuncStrict,
 		pendingAt:     make(map[uint64]int),
 		counts:        make(map[uint64]int32),
 		in:            batch.NewWithSize(0),
@@ -200,6 +237,16 @@ func New(proc *process.Process, config []byte, mp *mpool.MPool) (p *Program, err
 	}
 	if len(def.Combinefunc) != 0 {
 		if p.combine, p.combineShared, err = p.executors(def.Combinefunc); err != nil {
+			return nil, err
+		}
+	}
+	if len(def.Invfunc) != 0 {
+		if p.inv, p.invShared, err = p.executors(def.Invfunc); err != nil {
+			return nil, err
+		}
+	}
+	if def.Moving != nil {
+		if p.moving, err = newProgram(proc, def.Moving, mp); err != nil {
 			return nil, err
 		}
 	}
@@ -261,17 +308,18 @@ func (p *Program) makeInit(initcond []*plan.Expr) error {
 }
 
 func (p *Program) executors(exprs []*plan.Expr) ([]colexec.ExpressionExecutor, *colexec.SharedSubexpressions, error) {
-	executors, err := colexec.NewExpressionExecutorsFromPlanExpressionsWithAllocation(p.proc, exprs, p.allocation())
+	// A function of several values runs once for all of them: its value
+	// picks share one evaluation.
+	picks := colexec.BindValuePicks(exprs...)
+	executors, err := colexec.NewExpressionExecutorsSharingValues(p.proc, exprs, p.allocation(), picks)
 	if err != nil {
 		return nil, nil, err
 	}
-	// A function of several values runs once for all of them when it
-	// can be shared.
 	slots := make([]*colexec.ExpressionExecutor, len(executors))
 	for i := range executors {
 		slots[i] = &executors[i]
 	}
-	return executors, colexec.ShareCommonSubexpressions(exprs, slots), nil
+	return executors, colexec.ShareCommonSubexpressions(exprs, slots).WithValuePicks(picks), nil
 }
 
 // Reset readies the program for another execution of its operator, in
@@ -284,12 +332,19 @@ func (p *Program) Reset(proc *process.Process) {
 	for _, e := range p.combine {
 		e.ResetForNextQuery()
 	}
+	for _, e := range p.inv {
+		e.ResetForNextQuery()
+	}
 	if p.final != nil {
 		p.final.ResetForNextQuery()
 	}
 	p.sfuncShared.ResetForNextQuery()
 	p.combineShared.ResetForNextQuery()
+	p.invShared.ResetForNextQuery()
 	p.clearPending()
+	if p.moving != nil {
+		p.moving.Reset(proc)
+	}
 }
 
 // Free frees the program's executors and vectors.
@@ -304,10 +359,19 @@ func (p *Program) Free() {
 			e.Free()
 		}
 	}
+	for _, e := range p.inv {
+		if e != nil {
+			e.Free()
+		}
+	}
 	if p.final != nil {
 		p.final.Free()
 	}
-	p.sfunc, p.combine, p.final = nil, nil, nil
+	p.sfunc, p.combine, p.inv, p.final = nil, nil, nil, nil
+	if p.moving != nil {
+		p.moving.Free()
+		p.moving = nil
+	}
 	for _, s := range []*stateSet{&p.pending, &p.cur, &p.part, &p.tmp, &p.next, &p.out} {
 		s.free(p.mp)
 	}
@@ -328,6 +392,57 @@ func (p *Program) Free() {
 // Definition is the aggregate's AggregateDef for its argument types, an
 // AggregateFactory.
 func (p *Program) Definition(args []types.Type) (*aggexec.AggregateDef, error) {
+	if len(p.order) == 0 {
+		return p.definition(args), nil
+	}
+	if p.argCount > len(args) {
+		return nil, moerr.NewInternalErrorNoCtxf("aggregate %s has an invalid ORDER BY", p.name)
+	}
+	return aggexec.OrderedDef(p.definition(args[:p.argCount]), args, p.order)
+}
+
+// HasMoving reports whether the call has a moving definition, which
+// MovingDefinition makes: the aggregate has one, and the call no ORDER BY.
+func (p *Program) HasMoving() bool { return p.moving != nil && len(p.order) == 0 }
+
+// MovingDefinition is the AggregateDef of the aggregate's moving definition
+// for its argument types, an AggregateFactory: a window whose frame start
+// moves slides it, adding each row that enters the frame and taking out
+// with MINVFUNC each that leaves. Its Combine only copies a state into an
+// untouched group, as the window copies its frame's state to the output
+// row's.
+func (p *Program) MovingDefinition(args []types.Type) (*aggexec.AggregateDef, error) {
+	m := p.moving
+	def := m.definition(args)
+	rows := def.Runtime.(*rowBuffer)
+	def.Combine = func(dst *aggexec.States, groups []uint64, src *aggexec.States, offset int) error {
+		if err := rows.Sync(dst); err != nil {
+			return err
+		}
+		if m.key != mergeKey(dst, src, offset, groups) {
+			if err := m.computeCopy(dst, groups, src, offset); err != nil {
+				m.clearPending()
+				return err
+			}
+		}
+		return m.apply(dst)
+	}
+	if m.varlena {
+		def.ReserveMerge = func(dst *aggexec.States, groups []uint64, src *aggexec.States, offset int) error {
+			if err := m.computeCopy(dst, groups, src, offset); err != nil {
+				m.clearPending()
+				return err
+			}
+			return m.reserve(dst, mergeKey(dst, src, offset, groups))
+		}
+	}
+	def.Kernels.SlidingAdd = m.slidingAdd
+	def.Kernels.SlidingRemove = m.slidingRemove
+	return def, nil
+}
+
+// definition is the aggregate's AggregateDef for its argument types.
+func (p *Program) definition(args []types.Type) *aggexec.AggregateDef {
 	cols := make([]aggexec.StateColumn, len(p.state)+1)
 	for i, t := range p.state {
 		cols[p.phys[i]] = aggexec.StateColumn{Type: t, Init: aggexec.InitNull}
@@ -359,7 +474,7 @@ func (p *Program) Definition(args []types.Type) (*aggexec.AggregateDef, error) {
 		def.ReserveFill = p.reserveFill
 		def.ReserveMerge = p.reserveMerge
 	}
-	return def, nil
+	return def
 }
 
 // bufferRows is how many rows an executor's Step keeps before it evaluates
@@ -487,6 +602,16 @@ func (s *stateSet) free(mp *mpool.MPool) {
 }
 
 func (s *stateSet) len() int { return len(s.touched) }
+
+// allNull reports whether every column of state j is NULL.
+func (s *stateSet) allNull(j int) bool {
+	for _, v := range s.vecs {
+		if !v.IsNull(uint64(j)) {
+			return false
+		}
+	}
+	return true
+}
 
 func (s *stateSet) hasNull(j int) bool {
 	for _, v := range s.vecs {
@@ -1126,4 +1251,99 @@ func (p *Program) finalize(s *aggexec.States, chunk int, out *vector.Vector) err
 		return err
 	}
 	return appendResult(out, v, n, out.MPool())
+}
+
+// slidingGroup is the one group of a sliding executor.
+var slidingGroup = []uint64{1}
+
+// slidingAdd steps row into the one group. live counts the rows of the
+// state: a strict MSFUNC skips a row with a NULL argument. MSFUNC may not
+// return a state of all NULL, which MINVFUNC returns to ask for a recompute
+// (PostgreSQL's rule).
+func (p *Program) slidingAdd(s *aggexec.States, row int, args []*vector.Vector, live *int64) error {
+	if p.sfuncStrict && anyNull(args, int64(row)) {
+		return nil
+	}
+	*live++
+	if err := p.computeStep(s, row, slidingGroup, args); err != nil {
+		p.clearPending()
+		return err
+	}
+	if len(p.pendingGs) != 0 && p.pending.allNull(0) {
+		p.clearPending()
+		return moerr.NewInvalidInputNoCtxf("MSFUNC of aggregate %s returned NULL", p.name)
+	}
+	return p.applySliding(s)
+}
+
+// applySliding writes the new state of a sliding kernel, reserving its
+// growth first: the executor reserves none for a kernel.
+func (p *Program) applySliding(s *aggexec.States) error {
+	if p.varlena {
+		if err := p.reserve(s, callKey{}); err != nil {
+			return err
+		}
+	}
+	return p.apply(s)
+}
+
+// slidingRemove takes row, which slidingAdd added, out of the one group:
+// the last row leaves the INITCOND, and another MINVFUNC's state. A state
+// of all NULL from MINVFUNC means it cannot take the row out, and the
+// window recomputes the frame (aggexec.ErrWindowRecompute), as PostgreSQL.
+func (p *Program) slidingRemove(s *aggexec.States, row int, args []*vector.Vector, live *int64) error {
+	if p.invStrict && anyNull(args, int64(row)) {
+		return nil
+	}
+	*live--
+	chunk, at := s.Pos(0)
+	if *live == 0 {
+		s.Column(chunk, p.flag).SetNull(uint64(at))
+		return nil
+	}
+	p.clearPending()
+	cur := &p.cur
+	cur.reset()
+	if err := p.loadAt(cur, s, chunk, at); err != nil {
+		return err
+	}
+	if p.invStrict && cur.hasNull(0) {
+		// A strict MINVFUNC is not called on a NULL state, which a strict
+		// MSFUNC left alone: the frame is recomputed.
+		return aggexec.ErrWindowRecompute
+	}
+	p.sels = append(p.sels[:0], int64(row))
+	if err := p.gatherArgs(args, p.sels); err != nil {
+		return err
+	}
+	p.out.reset()
+	if err := p.eval(p.inv, p.invShared, cur.vecs, p.argCols, 1, &p.out); err != nil {
+		return err
+	}
+	if p.out.allNull(0) {
+		return aggexec.ErrWindowRecompute
+	}
+	if err := p.setPending(0, &p.out, 0); err != nil {
+		p.clearPending()
+		return err
+	}
+	return p.applySliding(s)
+}
+
+// computeCopy makes src's states the new states of groups of dst. The
+// window merges a frame's state into an output row's group once, so the
+// group is untouched and a copy is the merge.
+func (p *Program) computeCopy(dst *aggexec.States, groups []uint64, src *aggexec.States, offset int) error {
+	p.clearPending()
+	p.part.reset()
+	for i, g := range groups {
+		chunk, row := src.Pos(uint64(offset + i))
+		if err := p.loadAt(&p.part, src, chunk, row); err != nil {
+			return err
+		}
+		if err := p.setPending(g-1, &p.part, p.part.len()-1); err != nil {
+			return err
+		}
+	}
+	return nil
 }

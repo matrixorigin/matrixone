@@ -47,16 +47,7 @@ func parseUda(t *testing.T, sql string) (*UdaBody, []types.Type) {
 	require.NoError(t, err)
 	cf := stmt.(*tree.CreateFunction)
 	require.NoError(t, cf.Valid())
-	var initcond []*string
-	if cf.Aggregate.InitCond != nil {
-		initcond = make([]*string, len(cf.Aggregate.InitCond))
-		for i := range cf.Aggregate.InitCond {
-			if text, null := cf.Aggregate.InitCondText(i); !null {
-				initcond[i] = &text
-			}
-		}
-	}
-	body, err := NewUdaBody("d", cf.Aggregate, initcond)
+	body, err := NewUdaBody("d", cf.Aggregate)
 	require.NoError(t, err)
 	inputs := make([]types.Type, len(cf.Args))
 	for i, a := range cf.Args {
@@ -124,11 +115,24 @@ func TestResolveUdaBuiltins(t *testing.T) {
 		{sql: "create aggregate a (bigint) (sfunc = '+', stype = bigint, initcond = null)", result: types.T_int64, strict: true},
 		{sql: "create aggregate a (bigint, bigint) (sfunc = greatest, stype = bigint)", err: "needs an INITCOND with no NULL"},
 		{sql: "create aggregate a (bigint, bigint) (sfunc = greatest, stype = bigint, initcond = -5)", result: types.T_int64, strict: true},
+		// A moving definition: its own state, the same result, MINVFUNC
+		// returning the moving state, the strict rules with MINITCOND.
+		{sql: "create aggregate a (bigint) (sfunc = '+', stype = bigint, msfunc = '+', minvfunc = '-', mstype = bigint)", result: types.T_int64, strict: true},
+		{sql: "create aggregate a (bigint) (sfunc = '+', stype = bigint, msfunc = '+', minvfunc = '-', mstype = double, minitcond = 0)", err: "the moving aggregate returns DOUBLE"},
+		{sql: "create aggregate a (bigint) (sfunc = '+', stype = bigint, msfunc = '+', minvfunc = '-', mstype = double, minitcond = 0, mfinalfunc = 'round')", err: "the moving aggregate returns DOUBLE"},
+		{sql: "create aggregate a (bigint) (sfunc = '+', stype = bigint, msfunc = '+', minvfunc = '/', mstype = bigint)", err: "MINVFUNC / returns DOUBLE as value 1; MSTYPE must be that type"},
+		{sql: "create aggregate a (bigint) (sfunc = '+', stype = bigint, msfunc = '/', minvfunc = '-', mstype = bigint)", err: "MSFUNC / returns DOUBLE"},
+		{sql: "create aggregate a (int) (sfunc = '+', stype = bigint, initcond = 0, msfunc = '+', minvfunc = '-', mstype = bigint)", err: "MSFUNC + is strict, so the aggregate needs an MINITCOND"},
+		{sql: "create aggregate a (int) (sfunc = '+', stype = bigint, initcond = 0, msfunc = '+', minvfunc = '-', mstype = bigint, minitcond = 0)", result: types.T_int64, strict: true},
+		{sql: "create aggregate a (bigint) (sfunc = '+', stype = bigint, msfunc = '+', minvfunc = '-', mstype = (bigint, bigint), minitcond = (0, 0))", err: "is a builtin, which returns one value; the state has 2"},
 	}
 	for _, c := range cases {
 		t.Run(c.sql, func(t *testing.T) {
 			body, inputs := parseUda(t, c.sql)
 			res, err := ResolveUda(ctx, udaTestResolver{}, body, inputs)
+			if err == nil {
+				err = ResolveUdaMoving(ctx, udaTestResolver{}, res)
+			}
 			if c.err != "" {
 				require.ErrorContains(t, err, c.err)
 				return
@@ -218,6 +222,24 @@ func TestResolveUdaUdfs(t *testing.T) {
 	body.Result = &v
 	_, err = ResolveUda(ctx, r, body, inputs)
 	require.ErrorContains(t, err, "when created")
+
+	// MSFUNC and MINVFUNC are strict alike.
+	body, inputs = parseUda(t, "create aggregate a (bigint) (sfunc = '+', stype = bigint, "+
+		"msfunc = x.strict_step, minvfunc = x.lax_step, mstype = bigint, minitcond = 0)")
+	r["x.lax_step"] = &function.Udf{Language: "sql", RetType: "bigint", Args: []*function.Arg{{Type: "bigint"}, {Type: "bigint"}}}
+	// Only a window call resolves the moving definition.
+	res, err = ResolveUda(ctx, r, body, inputs)
+	require.NoError(t, err)
+	require.Nil(t, res.Moving)
+	require.ErrorContains(t, ResolveUdaMoving(ctx, r, res), "must both be strict or both not")
+	body, inputs = parseUda(t, "create aggregate a (bigint) (sfunc = '+', stype = bigint, "+
+		"msfunc = x.strict_step, minvfunc = x.strict_step, mstype = bigint, minitcond = 0)")
+	res, err = ResolveUda(ctx, r, body, inputs)
+	require.NoError(t, err)
+	require.NoError(t, ResolveUdaMoving(ctx, r, res))
+	require.True(t, res.Moving.SFunc.Strict)
+	require.True(t, res.Moving.InvFunc.Strict)
+	require.Equal(t, []string{"bigint", "bigint"}, body.Moving.InvFunc.Signature)
 }
 
 func TestUdaBodyRoundTrip(t *testing.T) {
@@ -236,12 +258,35 @@ func TestUdaBodyRoundTrip(t *testing.T) {
 	})
 	require.Equal(t, []string{"SFUNC x.f", "COMBINEFUNC d.g"}, refs)
 
+	// The moving definition's functions are the aggregate's too.
+	body, _ = parseUda(t, "create aggregate a (bigint) (sfunc = '+', stype = bigint, msfunc = f, minvfunc = x.g, mstype = (bigint, text), mfinalfunc = h, minitcond = (0, ''))")
+	raw, err = EncodeUdaBody(body)
+	require.NoError(t, err)
+	got, err = DecodeUdaBody(raw)
+	require.NoError(t, err)
+	require.Equal(t, body, got)
+	refs = refs[:0]
+	got.References(func(role string, ref *UdaFuncRef) bool {
+		refs = append(refs, role+" "+ref.String())
+		return true
+	})
+	require.Equal(t, []string{"MSFUNC d.f", "MFINALFUNC d.h", "MINVFUNC x.g"}, refs)
+	refs = refs[:0]
+	got.References(func(role string, ref *UdaFuncRef) bool {
+		refs = append(refs, role)
+		return false
+	})
+	require.Equal(t, []string{"MSFUNC"}, refs)
+
 	for _, bad := range []string{
 		"{",
 		`{"definition_schema_version":2,"stype":[{"oid":22}],"sfunc":{"builtin":"+"}}`,
 		`{"definition_schema_version":1,"stype":[],"sfunc":{"builtin":"+"}}`,
 		`{"definition_schema_version":1,"stype":[{"oid":22}],"sfunc":{}}`,
 		`{"definition_schema_version":1,"stype":[{"oid":22}],"initcond":[null,null],"sfunc":{"builtin":"+"}}`,
+		`{"definition_schema_version":1,"stype":[{"oid":22}],"sfunc":{"builtin":"+"},"moving":{"stype":[{"oid":22}],"sfunc":{"builtin":"+"}}}`,
+		`{"definition_schema_version":1,"stype":[{"oid":22}],"sfunc":{"builtin":"+"},"moving":{"stype":[],"sfunc":{"builtin":"+"},"invfunc":{"builtin":"-"}}}`,
+		`{"definition_schema_version":1,"stype":[{"oid":22}],"sfunc":{"builtin":"+"},"moving":{"stype":[{"oid":22}],"sfunc":{"builtin":"+"},"invfunc":{"builtin":"-"},"combinefunc":{"builtin":"+"}}}`,
 	} {
 		_, err := DecodeUdaBody(bad)
 		require.Error(t, err, bad)

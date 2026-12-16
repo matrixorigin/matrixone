@@ -399,10 +399,25 @@ All retired trailers, distinct tags (-1, -2, -3), legacy canonical keys and floa
 re-canonicalization are deleted (D9). Nothing persists this format, and in-cluster
 peers run the same binary.
 
-Later step (not required for UDA): send partial states as ordinary batch columns
-next to the group keys instead of `ExtraBuf` bytes. MergeGroup then becomes a group
-operator whose fill is `Combine`. This removes D10 entirely, but it touches
-remoterun and the merge operators, so it is a separate phase.
+That format is the spill format. Partial results do not use it (phase 6c): a
+partial Group sends its states as ordinary batch columns after the group keys,
+one row per group, instead of `ExtraBuf` bytes:
+
+- a state column goes as itself, in its declared type (a narrow decimal chunk is
+  widened first);
+- an Object column goes as a VARBINARY column holding each group's
+  `Codec.Marshal`, NULL for a group without an object;
+- a SavedArgs state goes as one VARBINARY column holding each group's saved
+  arguments.
+
+The executor's `PartialTypes`, `PartialColumns` and `LoadPartial` produce and
+consume these columns. MergeGroup splits a batch into its keys and the states
+of its aggregates, loads the states and combines them. The hash mode and key
+nullability that the header used to carry are computed by the partial Group
+from its plan node. Compile copies them to the MergeGroup it pairs with the
+Group, and they reach a remote CN in the pipeline's `Group` message. Remote
+batches are decoded, and their column types admitted, like any other batch.
+This removes D10.
 
 ### 2.3 Memory accounting and preflight
 
@@ -727,6 +742,103 @@ too: Starlark and Python return a tuple, jq an array.
   AST node, a binder check and a branch in the function-call executor, all on top
   of phase 4's plumbing.
 
+### 4.2 Whole N-value results (phase 6d)
+
+Today a whole N-value call where a scalar is expected is a bind error. Phase 6d
+gives it a meaning. **A whole call `f(x)` is a row value, as `(f(x).1, ...,
+f(x).N)`.** It is not a new SQL type: no column, vector or wire type holds it, and
+it cannot be stored. MatrixOne already evaluates row constructors in the binder,
+by rewriting them into scalar expressions. 6d reuses that.
+
+**Where it is accepted:**
+
+- **Comparison**, against another N-value call or a row constructor of N items:
+  - `=`, `<=>`, `!=`, `<`, `<=`, `>`, `>=`. Each has the row semantics MatrixOne
+    already uses for `(a, b) op (c, d)`: element-wise, lexicographic for
+    ordering, and SQL NULL rules (`(1, NULL) = (1, 2)` is NULL).
+  - `IN` with a list of rows or a subquery of N columns.
+  - Arity must match. A mismatch is the existing "two tuples have different
+    length" error.
+- **Passing on, with `f(x).*`**, which spreads the N values into a list:
+  - **In a select list:** N columns. Each is named by its value name, or `f.k`
+    when the function has no names. The rows can then feed a derived table,
+    `INSERT ... SELECT`, a view or a CTE as ordinary columns.
+  - **In a function's argument list:** N arguments. Examples are
+    `combine(f(x).*, g(y).*)`, and a UDF taking an SFUNC's output, which is how
+    COMBINEFUNC and SFUNC are tested by hand.
+  - **In a row constructor:** `(f(x).*, z)` has N+1 items.
+- **Still a bind error:** anywhere else a single value is required (arithmetic,
+  a scalar argument, CAST, a select-list item without `.*`, ORDER BY, GROUP BY,
+  DISTINCT). The message keeps "use f(...).k to pick one" and adds "or
+  f(...).* to spread it". ORDER BY, GROUP BY and DISTINCT over a whole result
+  can be added later as N keys, with no new machinery.
+
+**Binding.** The binder knows N once the function resolves. It rewrites a whole
+call into the item list `f(x).1, ..., f(x).N` (`tree.ValueOf` nodes) *before*
+the row-constructor code runs. Comparison, IN and argument lists then need no
+new logic. `f(x).*` is a new grammar arm, `function_call '.' '*'`; the parser
+tests must show no new conflicts, and that `t.*` keeps its meaning. A SQL-body
+function expands straight to its expressions `e1 ... eN`, as §4.1 does for one
+value.
+
+The binder learns N by binding the call where the row appears and reuses that
+binding as value 1. Where it cannot bind in place — a select list, which is
+expanded before its scope is set up, and the arguments of an aggregate or a
+window function, which bind in a scope of their own — it learns N with a probe
+that records nothing, so there `.*` refuses arguments that hold an aggregate, a
+window function, a subquery or another user-defined function (write
+`f(x).1, ..., f(x).N` instead). When an `f(x).k` of the same call was already
+bound in the query block (a GROUP BY key, say), N is known and the whole call
+binds no probe: each `f(x).k` binds on its own and meets its group key as when
+written by hand. The values of `.*` in a select list are column headings, not
+aliases, so ORDER BY, GROUP BY and HAVING do not resolve value names.
+
+**Evaluating once.** The rewrite produces N calls that differ only in
+`value_index`. Evaluated as written, a script UDF would run N times per row,
+and a non-deterministic one could return values from different calls. The
+expression compiler therefore groups calls that have the same function,
+overload and argument expressions and differ only in `value_index`, within
+one expression and across the lists an operator evaluates together on a
+batch: a projection's list, a filter's predicates, and a group's keys with its
+aggregate arguments (a UDA's SFUNC, COMBINEFUNC and MINVFUNC lists likewise).
+A group shares one evaluation of the arguments and of the call, which yields
+all N vectors (`newMultiOp`, §4), kept until the next batch. When a filter
+compacts the batch between predicates, the kept vectors are compacted with it.
+
+The first request evaluates its own rows. Under short-circuit AND/OR and CASE,
+a later request for rows already evaluated reuses them; a request for other
+rows evaluates only the rows not yet evaluated and adds them. So a row is
+evaluated at most once per batch, the picks of a row always agree, and a row
+that the query would skip is never evaluated: no error can appear that would
+not appear today.
+
+Not grouped: calls whose arguments hold a volatile function (`f(rand()).1` and
+`f(rand()).2` are two calls, as written); sort keys and join conditions, which
+only order or match rows and output no value of the call; Python routines,
+whose worker returns the one value asked for; builtin calls (one value) and
+SQL-body calls (inlined expressions).
+
+**Not in 6d:** a stored or declared row type (`CREATE TYPE`, a column of a
+composite type); a whole result as a UDA's return value (FINALFUNC stays
+single-valued); whole results across a remote boundary other than as their N
+scalar columns. The runtime carries none of these, so nothing in this design
+blocks adding them later.
+
+**Tests:**
+
+- parser: `.*` round trips, and no new conflicts;
+- binder:
+  - every accepted form and every refused form;
+  - arity errors;
+  - a SQL-body function;
+  - names in `.*` columns;
+- executor:
+  - a script UDF counted to run once per row under `=`, `<`, IN and `.*`;
+  - a short-circuit case (`x IS NOT NULL AND f(x) = (1, 2)`) never calls f on
+    a NULL row;
+  - a non-deterministic UDF yields consistent values;
+- BVT `udf/multi_value_whole.sql`.
+
 ## 5. User-defined aggregates
 
 ### 5.1 Syntax and validation
@@ -809,8 +921,9 @@ starts NULL.
   result, because a NULL state means "no rows yet".
 - A strict FINALFUNC returns NULL for a NULL state.
 
-**Options deferred, as in the issue:** MSFUNC/MINVFUNC (moving aggregates),
-SORTOP, PARALLEL, ordered-set aggregates and `agg(x ORDER BY y)`.
+**Options deferred, as in the issue:** SORTOP, PARALLEL and ordered-set
+aggregates. `agg(x ORDER BY y)` (section 5.6) and the moving-aggregate options
+(section 5.7) came in phase 6.
 
 ### 5.2 Catalog
 
@@ -896,7 +1009,8 @@ rollup_cost.go, graph_expr.go and frontend/rewrite_rule.go.
   the grouping-set ORDER BY rule. The ROLLUP-with-window-function rewrite has no
   builder and still uses the builtin names.
 - **Not callable.** `__mo_uda` is rejected by name in SQL text, as the script
-  builtins are. The grammar has no `DISTINCT` or `OVER` for a non-builtin name.
+  builtins are. The grammar has no `DISTINCT` for a non-builtin name; `OVER`
+  came in phase 6 (section 5.7).
 - **Binding a UDA call.**
   - `BindAggFunc` casts the arguments to the input types, with the cast-cost rules
     `ResolveUdf` uses for overloads.
@@ -1020,13 +1134,14 @@ Props for a UDA:
 
 - `EmptyResult: Unsupported`, so the planner does not synthesize an empty-input
   value from user code; an empty input gives the INITCOND (through FINALFUNC);
-- `SingleStage` and `OrderSensitive`: false with COMBINEFUNC, true without it.
-  An aggregate without COMBINEFUNC takes its rows in order, one at a time, so
-  the planner keeps an ORDER BY that feeds it (as for GROUP_CONCAT);
+- `SingleStage` and `OrderSensitive`: false with COMBINEFUNC or a call ORDER BY
+  (section 5.6), true otherwise. An aggregate without COMBINEFUNC takes its rows
+  in order, one at a time, so the planner keeps an ORDER BY that feeds it (as
+  for GROUP_CONCAT);
 - `VarlenaGrowth: Reserved` if any state column is varlena.
 
-DISTINCT, OVER and ORDER BY are not supported for a UDA: the grammar admits
-them only for builtin names.
+DISTINCT is not supported for a UDA: the grammar admits it only for builtin
+names. OVER is, since phase 6 (section 5.7).
 
 Each Step, Combine and Final call is one vectorized call: one builtin function
 call, one Starlark or jq loop, or one Python RPC per buffered batch. An
@@ -1034,6 +1149,87 @@ aggregate built only from builtins (`my_sum` above) therefore runs at
 expression-evaluation speed with no interpreter in the loop. A Python call
 costs about 85 ms whatever its rows (the worker's per-call process), so a
 Python UDA makes about ⌈log₂ m⌉ + 2 calls per 8,192 rows.
+
+### 5.6 ORDER BY in a call (phase 6)
+
+`my_agg(x, y ORDER BY k1 [ASC|DESC], k2 ...)` runs the aggregate over each
+group's rows in key order.
+
+- **Syntax.** The grammar takes an ORDER BY after the arguments of any
+  unqualified call. The binder keeps it for GROUP_CONCAT and UDAs and refuses
+  it on any other function ("abs takes no ORDER BY"). NULLs sort as ORDER BY
+  sorts them: first ascending, last descending.
+- **Binding.** The keys bind as GROUP_CONCAT's do, through the same code: an
+  integer literal is an argument position (ORDER BY 1, as GROUP_CONCAT takes
+  it; PostgreSQL would sort by the constant), a literal key is dropped, ENUM and
+  SET sort by their stored value and RuneX as the string type it stands for.
+  A key that is not an argument becomes an argument after the aggregate's own.
+  `UdaConfig` records the aggregate's argument count and the keys
+  (`AggregateOrderKey`, which GROUP_CONCAT's configuration now uses too).
+- **Execution.** udaexec wraps the aggregate's definition in
+  `aggexec.OrderedDef`: one SavedArgs column whose entries are every argument
+  of each row, NULLs included (the SFUNC's strictness decides what a NULL
+  does). Combine is the executor's union of rows. Final, per chunk, sorts each
+  group's rows by the keys and steps them, a unit at a time, into a scratch
+  state of the aggregate, then runs its Final. Rows with equal keys come in no
+  particular order.
+- **Properties.** A call with an ORDER BY sorts its own rows, so it is neither
+  single stage nor order sensitive, whether or not the aggregate has a
+  COMBINEFUNC: its partial states merge, it runs in two stages and it spills.
+  It is not shared across grouping sets (as an ordered GROUP_CONCAT is not).
+- **Not supported:** DISTINCT with ORDER BY (the grammar has no DISTINCT for a
+  UDA), WITHIN GROUP, and an ORDER BY in a window call.
+
+### 5.7 Window calls and moving aggregates (phase 6)
+
+`my_agg(x) OVER (...)` runs a UDA as a window function, and the options
+
+```sql
+CREATE AGGREGATE name (args) (SFUNC = ..., STYPE = ...,
+    MSFUNC = f, MINVFUNC = g, MSTYPE = t | (t1, ..., tN)
+    [, MFINALFUNC = h] [, MINITCOND = v | (v1, ..., vN)])
+```
+
+give it a moving definition, which a frame whose start moves runs in O(1) a
+row, as PostgreSQL's moving-aggregate mode.
+
+- **Syntax.** The grammar takes OVER after any unqualified call; the binder
+  routes it to the window binder for a UDA, and refuses it on a function that
+  is not a window function ("abs is not a window function"). The moving
+  options parse into `AggregateOptions.Moving`, whose MSFUNC, MSTYPE,
+  MFINALFUNC and MINITCOND are its SFunc, SType, FinalFunc and InitCond, and
+  MINVFUNC its InvFunc. MSFUNC, MINVFUNC and MSTYPE come together; MINITCOND
+  has one literal per MSTYPE value.
+- **Validation** (section 5.1's rules, with "M" names in errors). The moving
+  definition has a state of its own: MSFUNC and MINVFUNC take it and the
+  arguments and return it exactly; it must have the aggregate's result type
+  (MFINALFUNC's, or its one state value); MSFUNC and MINVFUNC are both strict
+  or both not; a strict MSFUNC needs a MINITCOND with no NULL unless the first
+  argument can become the state. The catalog body keeps it as `moving`, a
+  body with `invfunc`, whose functions `References` walks, so DROP FUNCTION
+  refuses a function a moving definition calls ("the MINVFUNC of aggregate
+  ...") and CREATE OR REPLACE FUNCTION may not change what it returns.
+- **Plan.** `UdaDefinition.moving` is the bound moving definition, whose
+  `invfunc` is MINVFUNC. Only a window call resolves and carries it, so a
+  REPLACE of one of its functions that breaks its rules (MSFUNC and MINVFUNC
+  strict alike) fails window calls of the aggregate, not the others.
+- **Execution.** The window operator builds the call's `udaexec.Program`, and
+  an executor from it as from a builtin's definition. A frame of the whole
+  partition evaluates the aggregate once a partition (`WindowFullPartition`); a
+  running frame takes its prefix snapshot path (which syncs the runtime's
+  buffered rows first) or, with a COMBINEFUNC, whose merge keeps its source,
+  the cumulative one; any other frame is evaluated per row. For a ROWS or RANGE frame whose start moves, an aggregate with
+  a moving definition (and no ORDER BY in the call) runs that instead, on the
+  sliding path builtin SUM and AVG take: `SlidingAdd` steps the entering row
+  with MSFUNC, `SlidingRemove` takes the leaving one out with MINVFUNC, and
+  Combine copies the frame's state to the output row's group. A strict
+  MSFUNC and MINVFUNC skip a row with a NULL argument; the last row out leaves
+  the MINITCOND. A MINVFUNC that returns NULL for every state value cannot take
+  the row out (PostgreSQL's rule): the window starts the frame over and adds
+  its rows. It does so too when a strict MINVFUNC would see a state with a NULL,
+  which a strict MSFUNC left alone. MSFUNC may not return a state of all NULL,
+  an error, as in PostgreSQL. Without a moving definition such a frame is
+  evaluated per row.
 
 ## 6. Performance
 
@@ -1178,9 +1374,9 @@ contract.**
     cancel during a long SFUNC, plan-cache invalidation on CREATE OR REPLACE
     FUNCTION, and DROP FUNCTION refusal.
 
-**Phase 6 (later).** Partial states as batch columns (section 2.2). Whole
-N-value results in general SQL (comparison, passing them on). MSFUNC/MINVFUNC. `agg(x ORDER BY y)` for UDAs on
-SavedArgs.
+**Phase 6.** `agg(x ORDER BY y)` for UDAs on SavedArgs (6a, section 5.6).
+UDA window calls and MSFUNC/MINVFUNC (6b, section 5.7). Partial states as batch columns (6c, section 2.2). Whole
+N-value results in general SQL: comparison, passing them on (6d).
 
 # Drawbacks
 
