@@ -1529,6 +1529,12 @@ func (s *service) handleBindChangedFromAllocator(
 	allocator allocatorState,
 	requestAllocator allocatorState,
 ) error {
+	// The allocator epoch can stay constant across multiple owner changes.
+	// A delayed reply must not roll back the request's binding, even if its
+	// cached table was evicted while the request was in flight.
+	if oldBind.AllocatorID != "" && oldBind.AllocatorID == newBind.AllocatorID && newBind.Version < oldBind.Version {
+		return ErrLockTableBindChanged
+	}
 	if !s.beginLockTablePublication() {
 		return ErrLockTableBindChanged
 	}

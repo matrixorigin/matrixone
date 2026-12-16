@@ -3980,6 +3980,11 @@ func TestAllocatorPublishRejectsOverwriteAfterConcurrentBindChanged(t *testing.T
 				requestAllocator)
 			require.True(t, moerr.IsMoErrCode(err, moerr.ErrLockTableBindChanged))
 			require.Nil(t, lt)
+
+			// A coordinator may have refreshed its own older route while
+			// the mirror already holds the next version in the same epoch.
+			err = l1.handleBindChangedFromAllocator("forward-lock", freshBind, delayedBind, allocator, requestAllocator)
+			require.ErrorIs(t, err, ErrLockTableBindChanged)
 			require.Equal(t, freshBind, l1.tableGroups.get(0, table).getBind())
 			require.Equal(t, allocator.id, l1.allocatorStateSnapshot().id)
 			require.Equal(t, allocator.version, l1.allocatorStateSnapshot().version)
