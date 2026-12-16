@@ -161,7 +161,30 @@ func TestDoExecutionScope(t *testing.T) {
 		exec(t, "call do_a.p_scope()")
 		var direct, bare, bound, mixed int
 		require.NoError(t, conn.QueryRowContext(ctx, "select @direct,@bare,@bound,@mixed").Scan(&direct, &bare, &bound, &mixed))
-		require.Equal(t, []int{7, 2, 7, 9}, []int{direct, bare, bound, mixed})
+		require.Equal(t, []int{7, 2, 2, 9}, []int{direct, bare, bound, mixed})
+	})
+	t.Run("procedure session settings and typed execute", func(t *testing.T) {
+		exec(t, "use do_b")
+		exec(t, "set session time_zone = '+02:00', sql_mode = 'NO_ENGINE_SUBSTITUTION'")
+		defer exec(t, "set session time_zone = default, sql_mode = default")
+		exec(t, "set @d = '99.00'")
+		exec(t, "create table bindings(b bit(64))")
+		exec(t, `create procedure p_settings() 'begin
+ declare d decimal(10,2) default 5.00;
+ do @tz := coalesce(@@session.time_zone, ''missing''), @mode := @@sql_mode, @local_d := d, @session_d := @d;
+ prepare pd from ''insert into bindings values (?)'';
+ execute pd using @d;
+ deallocate prepare pd;
+ end'`)
+		exec(t, "call p_settings()")
+		var zone, mode, localValue, sessionValue, bound string
+		require.NoError(t, conn.QueryRowContext(ctx, "select @tz, @mode, @local_d, @session_d, cast(b as unsigned) from bindings").
+			Scan(&zone, &mode, &localValue, &sessionValue, &bound))
+		require.Equal(t, "+02:00", zone)
+		require.Equal(t, "NO_ENGINE_SUBSTITUTION", mode)
+		require.Equal(t, "5.00", localValue)
+		require.Equal(t, "99.00", sessionValue)
+		require.Equal(t, "5", bound)
 	})
 	t.Run("procedure", func(t *testing.T) {
 		exec(t, "use do_b")

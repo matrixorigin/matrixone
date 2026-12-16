@@ -17,6 +17,7 @@ package plan
 import (
 	"context"
 	"math"
+	"strings"
 
 	"github.com/gogo/protobuf/proto"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -820,6 +821,16 @@ func buildExecute(stmt *tree.Execute, ctx CompilerContext) (*Plan, error) {
 
 	args := make([]*Expr, len(stmt.Variables))
 	for idx, variable := range stmt.Variables {
+		// In procedure EXECUTE USING, a same-named local supplies the
+		// value and type. The parameter builder resolves both at execution.
+		name := strings.ToLower(variable.Name)
+		if !variable.System && storedProcedureVariableScope(ctx.GetContext(), name) >= 0 {
+			local := *variable
+			local.Name = StoredProcedureVariablePrefix + name
+			typ, _ := binder.resolveUserVariableType(&local)
+			args[idx] = &Expr{Typ: typ, Expr: &plan.Expr_V{V: &plan.VarRef{Name: local.Name}}}
+			continue
+		}
 		arg, err := binder.baseBindExpr(variable, 0, true)
 		if err != nil {
 			return nil, err

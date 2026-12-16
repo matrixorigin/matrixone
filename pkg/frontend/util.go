@@ -278,8 +278,8 @@ func evalScalarExpression(
 
 	//2.run the select
 
-	// CALL owns a separate transaction and process. Only the user variables
-	// and connection properties belong to the upstream client.
+	// CALL owns the transaction and process. Session variables and connection
+	// properties come from the upstream client.
 	var execution FeSession = ses
 	state, proc := &ses.feSessionImpl, ses.proc
 	if back, ok := execCtx.ses.(*backSession); ok {
@@ -424,7 +424,7 @@ func evalScalarExpression(
 // copy is too: SET @lim = @@autocommit makes @lim the integer 1, which a
 // prepared LIMIT accepts. Every other assignment is returned unchanged.
 func systemVariableNumericCopy(
-	ses *Session, e tree.Expr, value any, valueType plan.Type,
+	ses FeSession, e tree.Expr, value any, valueType plan.Type,
 ) (any, plan.Type, error) {
 	for {
 		paren, ok := e.(*tree.ParenExpr)

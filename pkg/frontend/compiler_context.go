@@ -1945,8 +1945,7 @@ func (tcc *TxnCompilerContext) ResolveVariable(varName string, isSystemVar, isGl
 
 	ctx := tcc.execCtx.reqCtx
 
-	// Only a bare name bound to a procedure local can read lexical scope.
-	// Explicit @variables always use the caller's user-variable map.
+	// The planner marks lexical references, including local EXECUTE USING arguments.
 	if !isSystemVar {
 		if val, ok := resolveStoredProcedureVariable(ctx, varName); ok {
 			return val, nil
@@ -1962,9 +1961,11 @@ func (tcc *TxnCompilerContext) ResolveVariable(varName string, isSystemVar, isGl
 			if value, ok := tcc.execCtx.diagnosticCountSnapshot(varName); ok {
 				return value, nil
 			}
-			if varValue, err = tcc.GetSession().GetSessionSysVar(varName); err != nil {
-				return
+			session := tcc.GetSession()
+			if back, ok := session.(*backSession); ok {
+				return back.resolveSessionSystemVariable(ctx, varName)
 			}
+			return session.GetSessionSysVar(varName)
 		}
 	} else {
 		var udVar *UserDefinedVar
@@ -2171,7 +2172,7 @@ func resolveStoredProcedureVariableWithType(
 		return nil, plan.Type{}, false, false
 	}
 	tmpScope, ok := ctx.Value(defines.VarScopeKey{}).(*[]map[string]interface{})
-	if !ok {
+	if !ok || tmpScope == nil {
 		return nil, plan.Type{}, false, false
 	}
 	typeScopes, hasTypeScopes := ctx.Value(defines.VarScopeTypeKey{}).(*[]map[string]plan.Type)

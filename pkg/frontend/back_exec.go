@@ -1561,6 +1561,19 @@ func (backSes *backSession) SetUserDefinedVar(name string, value interface{}, sq
 	return backSes.upstream.SetUserDefinedVar(name, value, sql)
 }
 
+// SQL expressions in CALL read the owning connection's session settings.
+func (backSes *backSession) resolveSessionSystemVariable(ctx context.Context, name string) (interface{}, error) {
+	if ctx.Value(defines.InSp{}) == true {
+		if value, handled, err := databaseDefaultSystemVariable(backSes, strings.ToLower(name)); handled {
+			return value, err
+		}
+		if owner := upstreamUserSession(backSes); owner != nil {
+			return owner.GetSessionSysVar(name)
+		}
+	}
+	return backSes.GetSessionSysVar(name)
+}
+
 func (backSes *backSession) GetSessionSysVar(name string) (interface{}, error) {
 	if value, handled, err := databaseDefaultSystemVariable(backSes, strings.ToLower(name)); handled {
 		return value, err

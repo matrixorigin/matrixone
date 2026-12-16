@@ -2108,7 +2108,7 @@ func executeDo(ses *Session, execCtx *ExecCtx, stmt *tree.Do) error {
 		if item.Target == nil {
 			continue
 		}
-		value, typ, err = systemVariableNumericCopy(ses, item.Expr, value, typ)
+		value, typ, err = systemVariableNumericCopy(execCtx.ses, item.Expr, value, typ)
 		if err != nil {
 			return err
 		}

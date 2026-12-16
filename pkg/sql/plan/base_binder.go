@@ -182,39 +182,20 @@ func (b *baseBinder) baseBindExpr(astExpr tree.Expr, depth int32, isRoot bool) (
 			expr = udfArg
 			break
 		}
-		// check existence
-		if b.GetContext() != nil && b.GetContext().Value(defines.InSp{}) != nil && b.GetContext().Value(defines.InSp{}).(bool) {
-			tmpScope, scopeOK := b.GetContext().Value(defines.VarScopeKey{}).(*[]map[string]interface{})
-			typeScopes, typeScopeOK := b.GetContext().Value(defines.VarScopeTypeKey{}).(*[]map[string]plan.Type)
-			if scopeOK && tmpScope != nil {
-				name := strings.ToLower(exprImpl.ColName())
-				for i := len(*tmpScope) - 1; i >= 0; i-- {
-					curScope := (*tmpScope)[i]
-					if _, ok := curScope[name]; ok {
-						typ := types.T_text.ToType()
-						expr = &Expr{
-							Typ: makePlan2Type(&typ),
-							Expr: &plan.Expr_V{
-								V: &plan.VarRef{
-									Name:   StoredProcedureVariablePrefix + name,
-									System: false,
-									Global: false,
-								},
-							},
-						}
-						if typeScopeOK && typeScopes != nil && i < len(*typeScopes) {
-							if targetType, ok := (*typeScopes)[i][name]; ok {
-								expr, err = appendCastBeforeExpr(b.GetContext(), expr, targetType)
-							}
-							if err != nil {
-								return nil, err
-							}
-						}
-						err = nil
-						return
-					}
+		name := strings.ToLower(exprImpl.ColName())
+		if scope := storedProcedureVariableScope(b.GetContext(), name); scope >= 0 {
+			typ := types.T_text.ToType()
+			expr = &Expr{
+				Typ:  makePlan2Type(&typ),
+				Expr: &plan.Expr_V{V: &plan.VarRef{Name: StoredProcedureVariablePrefix + name}},
+			}
+			typeScopes, ok := b.GetContext().Value(defines.VarScopeTypeKey{}).(*[]map[string]plan.Type)
+			if ok && typeScopes != nil && scope < len(*typeScopes) {
+				if targetType, ok := (*typeScopes)[scope][name]; ok {
+					return appendCastBeforeExpr(b.GetContext(), expr, targetType)
 				}
 			}
+			return expr, nil
 		}
 		expr, err = b.impl.BindColRef(exprImpl, depth, isRoot)
 
@@ -4796,22 +4777,25 @@ func (b *baseBinder) bindFullTextMatchExpr(astExpr *tree.FullTextMatchExpr, dept
 	return expr, nil
 }
 
-func isStoredProcedureFullTextPattern(ctx context.Context, name *tree.UnresolvedName, pattern *plan.Expr) bool {
-	if ctx == nil || name.NumParts != 1 || ctx.Value(defines.InSp{}) != true {
-		return false
+func storedProcedureVariableScope(ctx context.Context, name string) int {
+	if ctx == nil || ctx.Value(defines.InSp{}) != true {
+		return -1
 	}
 	scopes, ok := ctx.Value(defines.VarScopeKey{}).(*[]map[string]interface{})
 	if !ok || scopes == nil {
-		return false
+		return -1
 	}
-	variableName := strings.ToLower(name.ColName())
-	found := false
 	for i := len(*scopes) - 1; i >= 0; i-- {
-		if _, found = (*scopes)[i][variableName]; found {
-			break
+		if _, ok := (*scopes)[i][name]; ok {
+			return i
 		}
 	}
-	if !found {
+	return -1
+}
+
+func isStoredProcedureFullTextPattern(ctx context.Context, name *tree.UnresolvedName, pattern *plan.Expr) bool {
+	variableName := strings.ToLower(name.ColName())
+	if name.NumParts != 1 || storedProcedureVariableScope(ctx, variableName) < 0 {
 		return false
 	}
 	variable := pattern

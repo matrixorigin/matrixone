@@ -203,16 +203,16 @@ func TestInformationSchemaStatisticsDDL_ContainsIdxAlgo(t *testing.T) {
 	assert.NotContains(t, InformationSchemaStatisticsDDL, "mo_index_sub_part(")
 	assert.Contains(t, InformationSchemaStatisticsDDL, "'A' AS `COLLATION`")
 	assert.NotContains(t, InformationSchemaStatisticsDDL, "key_part_order")
-	assert.Contains(t, InformationSchemaStatisticsPrefixSubPartDDL, IndexCollationExpr+" AS `COLLATION`")
-	statements, err := mysql.Parse(context.Background(), InformationSchemaStatisticsDDL, 1)
-	assert.NoError(t, err)
-	for _, statement := range statements {
-		statement.Free()
-	}
-	legacyStatements, err := mysql.Parse(context.Background(), InformationSchemaStatisticsPrefixSubPartDDL, 1)
-	assert.NoError(t, err)
-	for _, statement := range legacyStatements {
-		statement.Free()
+	assert.Contains(t, InformationSchemaStatisticsPrefixSubPartDDL, "'A' AS `COLLATION`")
+	assert.Contains(t, InformationSchemaStatisticsIndexOrderDDL, IndexCollationExpr+" AS `COLLATION`")
+	for _, ddl := range []string{
+		InformationSchemaStatisticsDDL, InformationSchemaStatisticsPrefixSubPartDDL, InformationSchemaStatisticsIndexOrderDDL,
+	} {
+		statements, err := mysql.Parse(context.Background(), ddl, 1)
+		assert.NoError(t, err)
+		for _, statement := range statements {
+			statement.Free()
+		}
 	}
 }
 

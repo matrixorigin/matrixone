@@ -281,7 +281,7 @@ func TestProcedureExecuteReleasesBorrowers(t *testing.T) {
 	require.Empty(t, bad.userParams.borrowers)
 }
 
-func TestProcedureDoUserVariableScope(t *testing.T) {
+func TestDoProcedureUserVariableScope(t *testing.T) {
 	ses, wire := newScalarSQLTestSession(t, 50)
 	ctx := defines.AttachAccountId(t.Context(), sysAccountID)
 	scopes := []map[string]any{{"x": int64(2), "unset": int64(9)}}
@@ -292,7 +292,22 @@ func TestProcedureDoUserVariableScope(t *testing.T) {
 	require.NoError(t, back.Exec(ctx, "do @direct := @x, @local := x, @absent := @unset"))
 	require.NoError(t, back.Exec(ctx, "prepare pd from 'do @bound := ?, @mixed := @x + x'"))
 	require.NoError(t, back.Exec(ctx, "execute pd using @x"))
-	requireScalarText(t, scalarSQL(t, ses, wire, "select @direct = 7 and @local = 2 and @absent is null and @bound = 7 and @mixed = 9"), "1")
+	requireScalarText(t, scalarSQL(t, ses, wire, "select @direct = 7 and @local = 2 and @absent is null and @bound = 2 and @mixed = 9"), "1")
+}
+
+func TestDoProcedureSessionVariables(t *testing.T) {
+	ses, wire := newScalarSQLTestSession(t, 51)
+	ctx := defines.AttachAccountId(t.Context(), sysAccountID)
+	scopes := []map[string]any{{"time_zone": int64(2)}}
+	ctx = context.WithValue(ctx, defines.VarScopeKey{}, &scopes)
+	ctx = context.WithValue(ctx, defines.InSp{}, true)
+	back := scalarProcedureExec(t, ctx, ses)
+
+	for _, zone := range []string{"+02:00", "-03:00"} {
+		scalarSQL(t, ses, wire, "set session time_zone = '"+zone+"', sql_mode = 'NO_ENGINE_SUBSTITUTION'")
+		require.NoError(t, back.Exec(ctx, "do @tz := coalesce(@@session.time_zone, 'missing'), @mode := @@sql_mode, @local_tz := time_zone"))
+		requireScalarText(t, scalarSQL(t, ses, wire, "select concat(@tz, '/', @mode, '/', @local_tz)"), zone+"/NO_ENGINE_SUBSTITUTION/2")
+	}
 }
 
 func TestDoUsesLiveConnectionID(t *testing.T) {

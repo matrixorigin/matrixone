@@ -1235,17 +1235,23 @@ var (
 	IndexCollationExpr = "case when startswith(substring(json_extract_string(nullif(`idx`.`algo_params`, ''), '$." + catalog.IndexAlgoParamKeyPartOrder +
 		"'), cast(`idx`.`ordinal_position` as signed)), 'D') then 'D' else 'A' end"
 
-	// The current definition reports the retained prefix length of each
+	// The v4.0.7 definition reports the retained prefix length of each
 	// index part from the canonical mo_indexes.algo_params metadata and
 	// remains SQL NULL when the whole column is indexed (#30935).
 	InformationSchemaStatisticsPrefixSubPartDDL = strings.NewReplacer(
-		"'A' AS `COLLATION`,",
-		IndexCollationExpr+" AS `COLLATION`,",
 		"NULL AS `SUB_PART`,",
 		"mo_index_sub_part(`idx`.`algo_params`, `idx`.`column_name`) AS `SUB_PART`,",
 		"`idx`.`ordinal_position`, `idx`.`column_name`, `tcl`.`attnotnull`,",
 		"`idx`.`ordinal_position`, `idx`.`column_name`, `idx`.`algo_params`, `tcl`.`attnotnull`,",
 	).Replace(InformationSchemaStatisticsDDL)
+
+	// The current definition also reports the declared key part order.
+	InformationSchemaStatisticsIndexOrderDDL = strings.Replace(
+		InformationSchemaStatisticsPrefixSubPartDDL,
+		"'A' AS `COLLATION`,",
+		IndexCollationExpr+" AS `COLLATION`,",
+		1,
+	)
 
 	InformationSchemaReferentialConstraintsDDL = "CREATE VIEW information_schema.REFERENTIAL_CONSTRAINTS AS " +
 		informationSchemaMetadataVisibilityCTE() + "SELECT " +

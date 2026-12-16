@@ -35,19 +35,17 @@ import (
 
 func TestConsolidatedTenantEntriesKeepWriterProtocolGates(t *testing.T) {
 	require.Equal(t, "4.0.7", Handler.Metadata().Version)
-	require.Equal(t, uint32(68), Handler.Metadata().VersionOffset)
-	require.Len(t, tenantUpgEntries, 48)
+	require.Equal(t, uint32(67), Handler.Metadata().VersionOffset)
+	require.Len(t, tenantUpgEntries, 47)
 	require.Len(t, clusterUpgEntries, 20)
 	require.Equal(t, catalog.MO_BRANCH_ORIGIN, clusterUpgEntries[19].TableName)
 	require.Contains(t, upgradeInformationSchemaStatistics().UpgSql, "sub_part")
-	require.Contains(t, upgradeInformationSchemaStatistics().UpgSql, sysview.IndexCollationExpr)
 	for _, tc := range []struct {
 		table   string
 		minimum int64
 	}{
 		{"CHARACTER_SETS", defines.MORPCVersion106},
 		{"STATISTICS", defines.MORPCVersion107},
-		{"PROCESSLIST", defines.MORPCVersion126},
 		{"COLLATIONS", defines.MORPCVersion118},
 		{"SCHEMATA", defines.MORPCVersion118},
 		{"COLUMNS", defines.MORPCVersion118},
@@ -278,7 +276,6 @@ func TestInformationSchemaMetadataVisibilityUpgradeChecks(t *testing.T) {
 		{versions.InformationSchemaTablesUpgradeEntry(), sysview.InformationSchemaTablesCurrentDDL},
 		{versions.InformationSchemaColumnsUpgradeEntry(), sysview.InformationSchemaColumnsDDL},
 		{upgradeInformationSchemaStatistics(), sysview.InformationSchemaStatisticsPrefixSubPartDDL},
-		{upgradeInformationSchemaProcesslist(), sysview.InformationSchemaProcesslistWithIDDDL},
 		{upgradeInformationSchemaTableConstraints(), sysview.InformationSchemaTableConstraintsDDL},
 		{upgradeInformationSchemaKeyColumnUsage(), sysview.InformationSchemaKeyColumnUsageDDL},
 		{upgradeInformationSchemaReferentialConstraints(), sysview.InformationSchemaReferentialConstraintsDDL},
