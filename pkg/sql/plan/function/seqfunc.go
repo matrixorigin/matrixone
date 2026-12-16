@@ -37,7 +37,7 @@ import (
 
 // Lock and update in the caller's statement. Only the outer compiler may
 // roll back its workspace and retry after a conflicting commit.
-func sequenceSQL(proc *process.Process, db, sql string) ([]any, error) {
+func sequenceSQL(proc *process.Process, db, sql string) (*SequenceMetadata, error) {
 	if proc.GetTxnOperator() == nil {
 		return nil, moerr.NewInternalError(proc.Ctx, "sequence: txn operator is nil")
 	}
@@ -82,10 +82,19 @@ func sequenceSQL(proc *process.Process, db, sql string) ([]any, error) {
 	return sequenceMetadata(proc.Ctx, res)
 }
 
+// SequenceMetadata owns the values and type from one locking read. The
+// executor releases the result vectors before the caller uses this snapshot.
+type SequenceMetadata struct {
+	ValueType      types.Type
+	Last, Min, Max any
+	Increment      int64
+	Cycle, Called  bool
+}
+
 // A write has no result. A metadata read has one row, with four sequence
 // values of the declared integer type followed by increment, cycle and called.
-func sequenceMetadata(ctx context.Context, res executor.Result) ([]any, error) {
-	var row []any
+func sequenceMetadata(ctx context.Context, res executor.Result) (*SequenceMetadata, error) {
+	var row *SequenceMetadata
 	var err error
 	res.ReadRows(func(rows int, cols []*vector.Vector) bool {
 		if rows == 0 {
@@ -95,7 +104,6 @@ func sequenceMetadata(ctx context.Context, res executor.Result) ([]any, error) {
 			err = moerr.NewInternalError(ctx, "invalid sequence metadata shape")
 			return false
 		}
-		row = make([]any, 7)
 		for i, col := range cols[:7] {
 			if col == nil || col.Length() != 1 || col.IsConstNull() || col.GetNulls().Contains(0) {
 				err = moerr.NewInternalError(ctx, "null sequence metadata")
@@ -114,7 +122,15 @@ func sequenceMetadata(ctx context.Context, res executor.Result) ([]any, error) {
 					return false
 				}
 			}
-			row[i] = vector.GetAny(col, 0, false)
+		}
+		row = &SequenceMetadata{
+			ValueType: *cols[0].GetType(),
+			Last:      vector.GetAny(cols[0], 0, false),
+			Min:       vector.GetAny(cols[1], 0, false),
+			Max:       vector.GetAny(cols[2], 0, false),
+			Increment: vector.GetFixedAtNoTypeCheck[int64](cols[4], 0),
+			Cycle:     vector.GetFixedAtNoTypeCheck[bool](cols[5], 0),
+			Called:    vector.GetFixedAtNoTypeCheck[bool](cols[6], 0),
 		}
 		return true
 	})
@@ -160,7 +176,7 @@ func requireSequence(ctx context.Context, rel engine.Relation) error {
 
 // ReadSequenceMetadata locks and validates the one sequence row in the caller's
 // transaction. ALTER and value allocation must observe the same position.
-func ReadSequenceMetadata(proc *process.Process, rel engine.Relation, db, table string) ([]any, error) {
+func ReadSequenceMetadata(proc *process.Process, rel engine.Relation, db, table string) (*SequenceMetadata, error) {
 	if err := requireSequence(proc.Ctx, rel); err != nil {
 		return nil, err
 	}
@@ -272,7 +288,7 @@ func openSequenceCursor(proc *process.Process, rel engine.Relation, db, table st
 		return nil, err
 	}
 	cur := &sequenceCursor{table: table}
-	switch values[0].(type) {
+	switch values.Last.(type) {
 	case int16:
 		cur.next = sequenceNext[int16](values)
 	case int32:
@@ -306,10 +322,10 @@ func AdvanceSequence[T constraints.Integer](last, minv, maxv T, incr int64) (T, 
 }
 
 // sequenceNext returns false when a non-cycling sequence runs out.
-func sequenceNext[T constraints.Integer](values []any) func() (string, bool) {
-	last, minv, maxv := values[0].(T), values[1].(T), values[2].(T)
-	incr := values[4].(int64)
-	cycle, called := values[5].(bool), values[6].(bool)
+func sequenceNext[T constraints.Integer](values *SequenceMetadata) func() (string, bool) {
+	last, minv, maxv := values.Last.(T), values.Min.(T), values.Max.(T)
+	incr := values.Increment
+	cycle, called := values.Cycle, values.Called
 	restart := minv
 	if incr < 0 {
 		restart = maxv
@@ -395,19 +411,19 @@ func setval(tblname, setnum string, iscalled bool, proc *process.Process, txn cl
 
 	// Compare at the input width so a narrow cast cannot wrap into range.
 	var value string
-	switch minv := values[1].(type) {
+	switch minv := values.Min.(type) {
 	case int16:
-		value, err = checkedSequenceValue(proc.Ctx, setnum, minv, values[2].(int16))
+		value, err = checkedSequenceValue(proc.Ctx, setnum, minv, values.Max.(int16))
 	case int32:
-		value, err = checkedSequenceValue(proc.Ctx, setnum, minv, values[2].(int32))
+		value, err = checkedSequenceValue(proc.Ctx, setnum, minv, values.Max.(int32))
 	case int64:
-		value, err = checkedSequenceValue(proc.Ctx, setnum, minv, values[2].(int64))
+		value, err = checkedSequenceValue(proc.Ctx, setnum, minv, values.Max.(int64))
 	case uint16:
-		value, err = checkedSequenceValue(proc.Ctx, setnum, minv, values[2].(uint16))
+		value, err = checkedSequenceValue(proc.Ctx, setnum, minv, values.Max.(uint16))
 	case uint32:
-		value, err = checkedSequenceValue(proc.Ctx, setnum, minv, values[2].(uint32))
+		value, err = checkedSequenceValue(proc.Ctx, setnum, minv, values.Max.(uint32))
 	case uint64:
-		value, err = checkedSequenceValue(proc.Ctx, setnum, minv, values[2].(uint64))
+		value, err = checkedSequenceValue(proc.Ctx, setnum, minv, values.Max.(uint64))
 	default:
 		return "", moerr.NewInternalError(proc.Ctx, "invalid sequence value type")
 	}

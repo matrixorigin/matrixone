@@ -56,6 +56,7 @@ import (
 	sqlmongodb "github.com/matrixorigin/matrixone/pkg/sql/mongodb"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	hnswruntime "github.com/matrixorigin/matrixone/pkg/vectorindex/hnsw/plugin/runtime"
@@ -2669,7 +2670,11 @@ func TestSequenceTypeChange(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	// The full signed domain intersects SMALLINT UNSIGNED at [0, 65535].
 	// The stored value must fit exactly even when the bounds can be clipped.
-	prev := []any{int64(65534), int64(math.MinInt64), int64(math.MaxInt64), int64(1), int64(1), false, true}
+	prev := &function.SequenceMetadata{
+		ValueType: types.T_int64.ToType(),
+		Last:      int64(65534), Min: int64(math.MinInt64), Max: int64(math.MaxInt64),
+		Increment: 1, Called: true,
+	}
 	typ := types.T_uint16.ToType()
 	bat, err := makeSequenceBatch(proc, typ, sequenceOptions{}, prev)
 	require.NoError(t, err)
@@ -2678,7 +2683,7 @@ func TestSequenceTypeChange(t *testing.T) {
 		require.Equal(t, want, vector.GetAny(bat.Vecs[i], 0, false), "column %d", i)
 	}
 	for _, last := range []int64{-1, 65536} {
-		prev[0] = last
+		prev.Last = last
 		_, err := makeSequenceBatch(proc, typ, sequenceOptions{}, prev)
 		require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidInput))
 	}

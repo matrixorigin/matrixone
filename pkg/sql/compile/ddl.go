@@ -4053,7 +4053,8 @@ func (c *Compile) createSequence(dbName string, def *plan.TableDef) error {
 	if err != nil && !moerr.IsMoErrCode(err, moerr.ErrNoSuchTable) {
 		return err
 	}
-	var prev []any
+	columns := def.Cols
+	var prev *function.SequenceMetadata
 	var opts sequenceOptions
 	switch stmt := c.stmt.(type) {
 	case *tree.CreateSequence:
@@ -4075,7 +4076,12 @@ func (c *Compile) createSequence(dbName string, def *plan.TableDef) error {
 		if err != nil {
 			return err
 		}
-		opts = sequenceOptions{stmt.IncrementBy, stmt.MinValue, stmt.MaxValue, stmt.StartWith, prev[5].(bool)}
+		// An ordinary RC retry can reuse the plan after a concurrent ALTER
+		// replaced the sequence. Keep inherited columns local to this attempt.
+		if stmt.Type == nil {
+			columns = plan2.SequenceColumns(vector.TypeToProtoType(prev.ValueType))
+		}
+		opts = sequenceOptions{stmt.IncrementBy, stmt.MinValue, stmt.MaxValue, stmt.StartWith, prev.Cycle}
 		if stmt.Cycle != nil {
 			opts.cycle = stmt.Cycle.Cycle
 		}
@@ -4087,7 +4093,7 @@ func (c *Compile) createSequence(dbName string, def *plan.TableDef) error {
 	if err != nil {
 		return err
 	}
-	bat, err := makeSequenceBatch(c.proc, plan2.MakeTypeByPlan2Type(def.Cols[0].Typ), opts, prev)
+	bat, err := makeSequenceBatch(c.proc, plan2.MakeTypeByPlan2Type(columns[0].Typ), opts, prev)
 	if err != nil {
 		return err
 	}
@@ -4101,7 +4107,7 @@ func (c *Compile) createSequence(dbName string, def *plan.TableDef) error {
 			return err
 		}
 	}
-	cols := engine.PlanColsToExeCols(def.GetCols())
+	cols := engine.PlanColsToExeCols(columns)
 	if err := db.Create(context.WithValue(ctx, defines.SqlKey{}, c.sql), name, append(cols, defs...)); err != nil {
 		return err
 	}
@@ -4249,7 +4255,7 @@ type sequenceOptions struct {
 	cycle     bool
 }
 
-func makeSequenceBatch(proc *process.Process, typ types.Type, opts sequenceOptions, prev []any) (*batch.Batch, error) {
+func makeSequenceBatch(proc *process.Process, typ types.Type, opts sequenceOptions, prev *function.SequenceMetadata) (*batch.Batch, error) {
 	switch typ.Oid {
 	case types.T_int16:
 		return sequenceBatch[int16](proc, typ, opts, prev, math.MinInt16, math.MaxInt16)
@@ -4307,11 +4313,11 @@ func sequenceInteger[T constraints.Integer](value any, minus bool, low, high T) 
 	return T(magnitude), true
 }
 
-func sequenceBatch[T constraints.Integer](proc *process.Process, typ types.Type, opts sequenceOptions, prev []any, low, high T) (*batch.Batch, error) {
+func sequenceBatch[T constraints.Integer](proc *process.Process, typ types.Type, opts sequenceOptions, prev *function.SequenceMetadata, low, high T) (*batch.Batch, error) {
 	ctx := proc.Ctx
 	incr := int64(1)
 	if prev != nil {
-		incr = prev[4].(int64)
+		incr = prev.Increment
 	}
 	var ok bool
 	if opt := opts.increment; opt != nil {
@@ -4326,8 +4332,8 @@ func sequenceBatch[T constraints.Integer](proc *process.Process, typ types.Type,
 
 	minv, maxv := low, high
 	if prev != nil {
-		minv, _ = sequenceInteger(prev[1], false, low, high)
-		maxv, _ = sequenceInteger(prev[2], false, low, high)
+		minv, _ = sequenceInteger(prev.Min, false, low, high)
+		maxv, _ = sequenceInteger(prev.Max, false, low, high)
 	} else if incr > 0 {
 		minv = 1
 	} else if low < 0 {
@@ -4358,11 +4364,11 @@ func sequenceBatch[T constraints.Integer](proc *process.Process, typ types.Type,
 	}
 	last, called := start, false
 	if prev != nil {
-		last, ok = sequenceInteger(prev[0], false, low, high)
+		last, ok = sequenceInteger(prev.Last, false, low, high)
 		if !ok {
 			return nil, moerr.NewInvalidInput(ctx, "current sequence value is out of range for sequence type")
 		}
-		called = prev[6].(bool)
+		called = prev.Called
 		if opts.start == nil {
 			start = last
 		} else {
