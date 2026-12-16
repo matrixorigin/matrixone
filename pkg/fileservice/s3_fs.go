@@ -1294,6 +1294,7 @@ func (s *S3FS) readBatch(ctx context.Context, file string, batch readBatch,
 		return err
 	}
 
+	prefetchedSparseWindows := false
 	getData := func(entry *IOEntry, span *s3ReadSpan, window []s3ReadSpan) ([]byte, error) {
 		LogEvent(ctx, str_get_data_begin)
 		started := time.Now()
@@ -1306,14 +1307,22 @@ func (s *S3FS) readBatch(ctx context.Context, file string, batch readBatch,
 			start, end = &window[0].start, &window[len(window)-1].end
 			content, dataOffset = &span.data, span.start
 		}
-		if *content == nil {
+		if *content == nil && !(prefetchedSparseWindows && span != nil) {
 			if err := load(ctx, start, end, window, content); err != nil {
 				return nil, err
 			}
 		}
 		return entry.sliceExtent(*content, dataOffset, file)
 	}
-	if !batch.hasWriters && len(plan.cuts) > 0 {
+	bufferedOnly := !batch.hasWriters
+	for i := range batch.entries {
+		entry := &batch.entries[i]
+		if !entry.done && (entry.WriterForRead != nil || entry.ReadCloserForRead != nil) {
+			bufferedOnly = false
+			break
+		}
+	}
+	if bufferedOnly && len(plan.cuts) > 0 {
 		// Sparse windows have disjoint spans. Fetch them together so object-store
 		// latency is paid once per batch instead of once per window. The planner
 		// caps each batch at eight windows, and entry callbacks remain serial.
@@ -1334,6 +1343,7 @@ func (s *S3FS) readBatch(ctx context.Context, file string, batch readBatch,
 		if err := group.Wait(); err != nil {
 			return err
 		}
+		prefetchedSparseWindows = true
 	}
 
 	numNotDoneEntries := 0
