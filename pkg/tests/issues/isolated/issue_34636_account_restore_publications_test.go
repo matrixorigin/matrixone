@@ -107,19 +107,24 @@ func TestIssue34636AccountRestorePublications(t *testing.T) {
 		return pubID
 	}
 
+	// Each variant restores only its publisher account, so one subscriber
+	// account holds every variant's subscriptions under per-variant names.
+	const subName = "sub_34636"
+	sub := account(t, subName, 1)
 	for _, variant := range []string{"snapshot", "pitr", "self_pitr", "cluster_snapshot"} {
 		t.Run(variant, func(t *testing.T) {
-			pubName, subName := "pub_34636_"+variant, "sub_34636_"+variant
-			pub, sub := account(t, pubName, 0), account(t, subName, 1)
+			pubName := "pub_34636_" + variant
+			sd, sq := "sd_"+variant, "sq_"+variant
+			pub := account(t, pubName, 0)
 			exec(t, pub, "create database d")
 			exec(t, pub, "create table d.t(id int primary key)")
 			exec(t, pub, "insert into d.t values (1)")
 			exec(t, pub, "create publication p database d account "+subName)
-			exec(t, sub, "create database sd from "+pubName+" publication p")
-			value(t, sub, "sd.t", 1)
+			exec(t, sub, "create database "+sd+" from "+pubName+" publication p")
+			value(t, sub, sd+".t", 1)
 			exec(t, pub, "create publication q database d query (select id + 100 as id from t) account "+subName)
-			exec(t, sub, "create database sq from "+pubName+" publication q")
-			value(t, sub, "sq.q", 101)
+			exec(t, sub, "create database "+sq+" from "+pubName+" publication q")
+			value(t, sub, sq+".q", 101)
 
 			restore, restorer := "", sys
 			switch variant {
@@ -146,7 +151,7 @@ func TestIssue34636AccountRestorePublications(t *testing.T) {
 				restore = "restore account " + pubName + "{snapshot='cs_34636'}"
 			}
 			exec(t, pub, "update d.t set id = 9")
-			value(t, sub, "sq.q", 109)
+			value(t, sub, sq+".q", 109)
 			if variant == "snapshot" {
 				currentID := publication(t, pub, pubName, "*", subName)
 				for _, barrier := range []string{"restore-before-view-metadata-lifecycle", "drop_database_after_table"} {
@@ -154,23 +159,23 @@ func TestIssue34636AccountRestorePublications(t *testing.T) {
 						killIssue34636Restore(t, ctx, sys, restore, barrier)
 						require.Equal(t, currentID, publication(t, pub, pubName, "*", subName))
 						value(t, pub, "d.t", 9)
-						status(t, sub, "sd", 0)
-						value(t, sub, "sd.t", 9)
+						status(t, sub, sd, 0)
+						value(t, sub, sd+".t", 9)
 					})
 				}
 			}
 			exec(t, pub, "drop publication p")
 			exec(t, pub, "drop publication q")
-			status(t, sub, "sq", int(pubsub.SubStatusDeleted))
+			status(t, sub, sq, int(pubsub.SubStatusDeleted))
 			var id int
-			require.Error(t, sub.QueryRowContext(ctx, "select id from sq.q").Scan(&id))
+			require.Error(t, sub.QueryRowContext(ctx, "select id from "+sq+".q").Scan(&id))
 			exec(t, restorer, restore)
 			value(t, pub, "d.t", 1)
 			publication(t, pub, pubName, "*", subName)
-			status(t, sub, "sd", 0)
-			value(t, sub, "sd.t", 1)
-			status(t, sub, "sq", int(pubsub.SubStatusNormal))
-			value(t, sub, "sq.q", 101)
+			status(t, sub, sd, 0)
+			value(t, sub, sd+".t", 1)
+			status(t, sub, sq, int(pubsub.SubStatusNormal))
+			value(t, sub, sq+".q", 101)
 		})
 	}
 

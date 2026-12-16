@@ -18,6 +18,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -162,7 +163,7 @@ func TestDatabaseRoutineRestore(t *testing.T) {
 					changeControls(otherTenant, "routine_db", 80)
 				}
 			}
-			restore := routineRestoreStatement(t, ctx, writer, account, tc.pitr, tc.account)
+			restore := routineRestoreStatement(t, ctx, writer, account+"_point", account, "routine_db", tc.pitr, tc.account)
 			changeOutside()
 			assertRoutineRestore(t, ctx, writer, reader, restore, tc.falsifier, value, catalog, missing, checkOutside)
 		})
@@ -173,6 +174,7 @@ func TestDatabaseRoutineRestore(t *testing.T) {
 			mode = "pitr"
 		}
 		t.Run(mode+"_routine_principals", func(t *testing.T) {
+			sharedAccounts := make(map[string]bool)
 			for _, test := range []struct {
 				name      string
 				create    string
@@ -198,11 +200,32 @@ func TestDatabaseRoutineRestore(t *testing.T) {
 				}, "identity continuity cannot be established"},
 			} {
 				t.Run(test.name, func(t *testing.T) {
-					account := "rp_" + mode + "_" + test.name
-					execSQLRequire(t, ctx, sys, "create account "+account+" admin_name 'root' identified by '111'")
+					// A database restore validates only the principals of the
+					// restored database's routines, so the database-scoped cases
+					// share one account per mode and give the database, user and
+					// role per-case names. catalog_rebuilt restores the whole
+					// account and therefore keeps an account of its own.
+					restorePoint := "rp_" + mode + "_" + test.name + "_point"
+					account, names := "rp_"+mode+"_"+test.name, strings.NewReplacer()
+					if test.name != "catalog_rebuilt" {
+						account = "rp_" + mode
+						suffix := "_" + test.name
+						names = strings.NewReplacer(
+							"routine_db", "routine_db"+suffix,
+							"routine_owner", "routine_owner"+suffix,
+							"author", "author"+suffix,
+							"renamed", "renamed"+suffix,
+							"replacement", "replacement"+suffix,
+						)
+					}
+					if !sharedAccounts[account] {
+						execSQLRequire(t, ctx, sys, "create account "+account+" admin_name 'root' identified by '111'")
+						sharedAccounts[account] = true
+					}
+					database := names.Replace("routine_db")
 					writer := open(t, account+"#root#accountadmin", writerCN, "")
-					reader := open(t, account+"#root#accountadmin", readerCN, "routine_db")
-					author := open(t, account+"#author#routine_owner", writerCN, "routine_db")
+					reader := open(t, account+"#root#accountadmin", readerCN, database)
+					author := open(t, account+"#"+names.Replace("author#routine_owner"), writerCN, database)
 					for _, statement := range []string{
 						"create database routine_db",
 						"create table routine_db.t(id int primary key)",
@@ -212,14 +235,14 @@ func TestDatabaseRoutineRestore(t *testing.T) {
 						"grant all on database routine_db to routine_owner",
 						"grant routine_owner to author",
 					} {
-						execSQLRequire(t, ctx, writer, statement)
+						execSQLRequire(t, ctx, writer, names.Replace(statement))
 					}
-					execSQLRequire(t, ctx, author, test.create)
-					restore := routineRestoreStatement(t, ctx, writer, account, pitr, false)
+					execSQLRequire(t, ctx, author, names.Replace(test.create))
+					restore := routineRestoreStatement(t, ctx, writer, restorePoint, account, database, pitr, false)
 					for _, statement := range test.mutations {
-						execSQLRequire(t, ctx, writer, statement)
+						execSQLRequire(t, ctx, writer, names.Replace(statement))
 					}
-					execSQLRequire(t, ctx, writer, "update routine_db.t set id = 2")
+					execSQLRequire(t, ctx, writer, names.Replace("update routine_db.t set id = 2"))
 					if test.name == "catalog_rebuilt" {
 						point := account + "_rebuild"
 						execSQLRequire(t, ctx, sys, "create snapshot "+point+" for account "+account)
@@ -232,16 +255,16 @@ func TestDatabaseRoutineRestore(t *testing.T) {
 						require.NoError(t, err)
 						require.NoError(t, reader.QueryRowContext(ctx, "select id from t").Scan(&id))
 						require.Equal(t, 1, id)
-						require.NoError(t, reader.QueryRowContext(ctx, test.call).Scan(&id))
+						require.NoError(t, reader.QueryRowContext(ctx, names.Replace(test.call)).Scan(&id))
 						require.Equal(t, 17, id)
 						return
 					}
 					require.ErrorContains(t, err, test.wantError)
 					require.NoError(t, reader.QueryRowContext(ctx, "select id from t").Scan(&id))
 					require.Equal(t, 2, id)
-					require.Error(t, reader.QueryRowContext(ctx, test.call).Scan(&id))
+					require.Error(t, reader.QueryRowContext(ctx, names.Replace(test.call)).Scan(&id))
 					if test.name == "reused" {
-						execSQLRequire(t, ctx, writer, "rename user author to replacement")
+						execSQLRequire(t, ctx, writer, names.Replace("rename user author to replacement"))
 					}
 				})
 			}
@@ -249,10 +272,9 @@ func TestDatabaseRoutineRestore(t *testing.T) {
 	}
 }
 
-func routineRestoreStatement(t *testing.T, ctx context.Context, writer *sql.DB, account string, pitr, wholeAccount bool) string {
+func routineRestoreStatement(t *testing.T, ctx context.Context, writer *sql.DB, name, account, database string, pitr, wholeAccount bool) string {
 	t.Helper()
-	name := account + "_point"
-	scope := "database routine_db"
+	scope := "database " + database
 	if wholeAccount {
 		scope = "account " + account
 	}
