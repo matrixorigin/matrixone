@@ -958,6 +958,9 @@ func (l *store) cnAllocateID(ctx context.Context,
 		l.runtime.Logger().Error("propose get id failed", zap.Error(err))
 		return 0, err
 	}
+	if len(result.Data) != 0 {
+		return 0, moerr.NewInternalError(ctx, string(result.Data))
+	}
 	if result.Value == 0 {
 		return 0, moerr.NewInternalError(ctx, "HAKeeper is not ready for ID allocation")
 	}

@@ -80,22 +80,22 @@ DROP DATABASE IF EXISTS charset_test_utf8;
 CREATE DATABASE charset_test_utf8 CHARACTER SET utf8;
 SHOW CREATE DATABASE charset_test_utf8;
 Database    Create Database
-charset_test_utf8    CREATE DATABASE `charset_test_utf8`
+charset_test_utf8    CREATE DATABASE `charset_test_utf8` /*!40100 DEFAULT CHARACTER SET utf8 COLLATE utf8_general_ci */
 DROP DATABASE IF EXISTS charset_test_utf8mb4;
 CREATE DATABASE charset_test_utf8mb4 CHARACTER SET utf8mb4;
 SHOW CREATE DATABASE charset_test_utf8mb4;
 Database    Create Database
-charset_test_utf8mb4    CREATE DATABASE `charset_test_utf8mb4`
+charset_test_utf8mb4    CREATE DATABASE `charset_test_utf8mb4` /*!40100 DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci */
 DROP DATABASE IF EXISTS charset_test_utf8mb4_bin;
 CREATE DATABASE charset_test_utf8mb4_bin CHARACTER SET utf8mb4 COLLATE utf8mb4_bin;
 SHOW CREATE DATABASE charset_test_utf8mb4_bin;
 Database    Create Database
-charset_test_utf8mb4_bin    CREATE DATABASE `charset_test_utf8mb4_bin`
+charset_test_utf8mb4_bin    CREATE DATABASE `charset_test_utf8mb4_bin` /*!40100 DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin */
 DROP DATABASE IF EXISTS charset_test_utf8mb4_general;
 CREATE DATABASE charset_test_utf8mb4_general CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci;
 SHOW CREATE DATABASE charset_test_utf8mb4_general;
 Database    Create Database
-charset_test_utf8mb4_general    CREATE DATABASE `charset_test_utf8mb4_general`
+charset_test_utf8mb4_general    CREATE DATABASE `charset_test_utf8mb4_general` /*!40100 DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci */
 USE charset_test;
 CREATE TABLE t_default (
 id INT PRIMARY KEY,

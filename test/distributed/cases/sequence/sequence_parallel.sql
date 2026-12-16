@@ -71,4 +71,23 @@ insert into batch_sink select nextval('batch_insert_limit') from batch_input;
 select count(*) from batch_sink;
 select nextval('batch_insert_limit') as v;
 
+-- A full-width step must not truncate to zero or a smaller step (#34831).
+create sequence wide_up as int increment by 4294967296 minvalue 1 maxvalue 10 start 3 no cycle;
+select nextval('wide_up') as v;
+select nextval('wide_up') as v;
+select currval('wide_up') as v;
+create sequence wide_down as int increment by -4294967296 minvalue 1 maxvalue 10 start 8 no cycle;
+select nextval('wide_down') as v;
+select nextval('wide_down') as v;
+
+create sequence wide_cycle as int increment by -4294967297 minvalue 1 maxvalue 10 start 8 cycle;
+select nextval('wide_cycle') as v from a;
+
+-- Both endpoints fit even when their distance exceeds MaxInt16 (#34832).
+create sequence cross_up as smallint increment by 40000 minvalue -32768 maxvalue 32767 start -32000 no cycle;
+select nextval('cross_up') as v from a;
+select nextval('cross_up') as v;
+create sequence cross_down as smallint increment by -65535 minvalue -32768 maxvalue 32767 start 32767 cycle;
+select nextval('cross_down') as v from batch_input;
+
 drop database seq_parallel_33895;

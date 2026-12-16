@@ -184,6 +184,9 @@ func GetFunctionByName(ctx context.Context, name string, args []types.Type) (r F
 	}
 
 	check := f.checkFn(f.Overloads, args)
+	if r.fid == MINUS && signedUnsignedSubtraction(ctx, args) {
+		check = newCheckResultWithCast(3, integerDomainOperands(args))
+	}
 	switch check.status {
 	case succeedMatched:
 		r.overloadId = int32(check.idx)
@@ -458,6 +461,32 @@ var executionEffectIDs = func() [FUNCTION_END_NUMBER]bool {
 // ordinary read-only SELECT evaluation.
 func HasExecutionSideEffects(fid int32) bool {
 	return fid >= 0 && fid < int32(len(executionEffectIDs)) && executionEffectIDs[fid]
+}
+
+// EvaluationCountMatters reports calls for which evaluating once per input
+// row instead of once per matching pair can change observable behavior.
+// CannotFold also covers stable conversions and session inputs, so it
+// cannot answer this question.
+func EvaluationCountMatters(overloadID int64) bool {
+	if _, ok := GetFunctionByIdWithoutError(overloadID); !ok {
+		return true
+	}
+	fid, index := DecodeOverloadID(overloadID)
+	if HasExecutionSideEffects(fid) || IsUserLevelLockFunctionID(fid) {
+		return true
+	}
+	switch fid {
+	case RANDOM, RANDOM_BYTES, UUID, SYSDATE, SLEEP, CURRVAL, LASTVAL:
+		return true
+	case UNIX_TIMESTAMP:
+		return index == 0 // only the no-argument overload reads the clock
+	case LOAD_FILE, LOAD_TEXT, ONNX_RUN, CHECK_ASYNC_DATALINK_SOURCE,
+		MO_CPU, MO_CPU_DUMP, MO_MEMORY, MO_MEMORY_USAGE, MO_LOGTAIL_APPLIED_TIME,
+		MO_TABLE_ROWS, MO_TABLE_SIZE, MO_TABLE_COL_MIN, MO_TABLE_COL_MAX, INTERNAL_AUTO_INCREMENT:
+		// These calls observe external state.
+		return true
+	}
+	return false
 }
 
 func getFunctionIdByName(ctx context.Context, name string) (int32, error) {

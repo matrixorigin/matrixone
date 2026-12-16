@@ -63,13 +63,13 @@ select mo_ctl('dn', 'flush', 'sum_pushdown.keys_many');
 }
 
 analyze table input_rows;
--- @regex("approx_count_distinct", true)
-➤ approx_count_distinct(id)[-5,64,0]  ¦  approx_count_distinct(k)[-5,64,0]  ¦  approx_count_distinct(phase)[-5,64,0]  ¦  approx_count_distinct(exact_value)[-5,64,0]  ¦  approx_count_distinct(small_decimal)[-5,64,0]  ¦  approx_count_distinct(exact_wide)[-5,64,0]  ¦  approx_count_distinct(distinct_value)[-5,64,0]  ¦  approx_count_distinct(wide_value)[-5,64,0]  ¦  approx_count_distinct(float_value)[-5,64,0]  𝄀
-8007  ¦  3979  ¦  2  ¦  3  ¦  3  ¦  3  ¦  3  ¦  2  ¦  1
+-- @regex("analyze", true)
+➤ Table[12,0,0]  ¦  Op[12,0,0]  ¦  Msg_type[12,0,0]  ¦  Msg_text[12,0,0]  𝄀
+sum_pushdown.input_rows  ¦  analyze  ¦  status  ¦  OK
 analyze table keys_many;
--- @regex("approx_count_distinct", true)
-➤ approx_count_distinct(id)[-5,64,0]  ¦  approx_count_distinct(k)[-5,64,0]  𝄀
-1996  ¦  1010
+-- @regex("analyze", true)
+➤ Table[12,0,0]  ¦  Op[12,0,0]  ¦  Msg_type[12,0,0]  ¦  Msg_text[12,0,0]  𝄀
+sum_pushdown.keys_many  ¦  analyze  ¦  status  ¦  OK
 select sum(i.id) from input_rows i join keys_once k on i.k = k.k;
 ➤ sum(i.id)[-5,64,0]  𝄀
 31988001
@@ -252,9 +252,9 @@ select mo_ctl('dn', 'flush', 'sum_pushdown.keys_near');
 }
 
 analyze table keys_near;
--- @regex("approx_count_distinct", true)
-➤ approx_count_distinct(id)[-5,64,0]  ¦  approx_count_distinct(k)[-5,64,0]  𝄀
-9986  ¦  9954
+-- @regex("analyze", true)
+➤ Table[12,0,0]  ¦  Op[12,0,0]  ¦  Msg_type[12,0,0]  ¦  Msg_text[12,0,0]  𝄀
+sum_pushdown.keys_near  ¦  analyze  ¦  status  ¦  OK
 explain select sum(i.id) from input_rows i join keys_near k on i.phase = k.k;
 -- @regex("Group Key: i.phase", true)
 ➤ TP QUERY PLAN[12,0,0]  𝄀
@@ -306,13 +306,13 @@ select mo_ctl('dn', 'flush', 'sum_pushdown.keys_text');
 }
 
 analyze table input_text;
--- @regex("approx_count_distinct", true)
-➤ approx_count_distinct(id)[-5,64,0]  ¦  approx_count_distinct(k)[-5,64,0]  ¦  approx_count_distinct(v)[-5,64,0]  𝄀
-8005  ¦  5  ¦  1
+-- @regex("analyze", true)
+➤ Table[12,0,0]  ¦  Op[12,0,0]  ¦  Msg_type[12,0,0]  ¦  Msg_text[12,0,0]  𝄀
+sum_pushdown.input_text  ¦  analyze  ¦  status  ¦  OK
 analyze table keys_text;
--- @regex("approx_count_distinct", true)
-➤ approx_count_distinct(id)[-5,64,0]  ¦  approx_count_distinct(k)[-5,64,0]  𝄀
-1996  ¦  5
+-- @regex("analyze", true)
+➤ Table[12,0,0]  ¦  Op[12,0,0]  ¦  Msg_type[12,0,0]  ¦  Msg_text[12,0,0]  𝄀
+sum_pushdown.keys_text  ¦  analyze  ¦  status  ¦  OK
 explain select sum(t.v) from input_text t join keys_text k on t.k = k.k;
 -- @regex("Group Key: t.k", true)
 ➤ TP QUERY PLAN[12,0,0]  𝄀

@@ -17,6 +17,7 @@ package logservice
 import (
 	"context"
 	"fmt"
+	"math"
 	"testing"
 	"time"
 
@@ -44,24 +45,6 @@ func TestIDAllocatorDefaultState(t *testing.T) {
 	v, ok := alloc.Next()
 	assert.False(t, ok)
 	assert.Equal(t, uint64(0), v)
-}
-
-func TestIDAllocatorCapacity(t *testing.T) {
-	tests := []struct {
-		next     uint64
-		last     uint64
-		capacity uint64
-	}{
-		{1, 1, 1},
-		{2, 1, 0},
-		{1, 2, 2},
-		{100, 200, 101},
-	}
-
-	for _, tt := range tests {
-		alloc := idAllocator{nextID: tt.next, lastID: tt.last}
-		assert.Equal(t, tt.capacity, alloc.Capacity())
-	}
 }
 
 func TestIDAllocatorSet(t *testing.T) {
@@ -114,23 +97,21 @@ func TestIDAllocatorNext(t *testing.T) {
 		{2, 1, 0},
 		{1, 2, 2},
 		{100, 200, 101},
+		{math.MaxUint64 - 1, math.MaxUint64, 2},
 	}
 
 	for _, tt := range tests {
-		expected := tt.next
 		alloc := idAllocator{nextID: tt.next, lastID: tt.last}
-		for {
-			hasID := alloc.Capacity() != 0
+		for i := uint64(0); i < tt.capacity; i++ {
+			require.Equal(t, tt.capacity-i, alloc.Capacity())
 			v, ok := alloc.Next()
-			assert.Equal(t, hasID, ok)
-			if hasID {
-				assert.Equal(t, expected, v)
-				expected++
-			} else {
-				assert.Equal(t, uint64(0), v)
-				break
-			}
+			require.True(t, ok)
+			require.Equal(t, tt.next+i, v)
 		}
+		require.Zero(t, alloc.Capacity())
+		v, ok := alloc.Next()
+		require.False(t, ok)
+		require.Zero(t, v)
 	}
 }
 
@@ -791,6 +772,62 @@ func TestRestoreIDWatermarksRejectsLateLogServiceRecovery(t *testing.T) {
 		require.False(t, state.LogServiceRecoveryPending)
 	}
 	runHAKeeperStoreTest(t, false, fn)
+}
+
+func TestIDReservationOverflowDoesNotReuseIDs(t *testing.T) {
+	runServiceTest(t, true, true, func(t *testing.T, service *Service) {
+		store := service.store
+		proceedHAKeeperToRunning(t, store)
+		ctx, cancel := context.WithTimeout(t.Context(), testIOTimeout)
+		defer cancel()
+		client, err := NewCNHAKeeperClient(ctx, "", HAKeeperClientConfig{
+			ServiceAddresses: []string{service.cfg.LogServiceServiceAddr()},
+		})
+		require.NoError(t, err)
+		defer func() { assert.NoError(t, client.Close()) }()
+
+		first, err := client.AllocateIDByKeyWithBatch(ctx, "key", 1)
+		require.NoError(t, err)
+		_, err = client.AllocateIDByKeyWithBatch(ctx, "key", math.MaxUint64)
+		require.ErrorContains(t, err, "invalid or exhausted ID range")
+		next, err := client.AllocateIDByKeyWithBatch(ctx, "key", 1)
+		require.NoError(t, err)
+		require.Equal(t, first+1, next)
+
+		// A rejected scheduler refill must preserve its remaining local IDs.
+		require.NoError(t, store.updateIDAlloc(2))
+		id, ok := store.alloc.Next()
+		require.True(t, ok)
+		err = store.updateIDAlloc(math.MaxUint64)
+		require.ErrorContains(t, err, "invalid or exhausted ID range")
+		next, ok = store.alloc.Next()
+		require.True(t, ok)
+		require.Equal(t, id+1, next)
+	})
+}
+
+func TestSchedulerDrainsFinalIDRange(t *testing.T) {
+	runServiceTest(t, true, true, func(t *testing.T, service *Service) {
+		store := service.store
+		proceedHAKeeperToRunning(t, store)
+		state, err := store.getCheckerState()
+		require.NoError(t, err)
+		// Leave one local ID and two still available globally.
+		ctx, cancel := context.WithTimeout(t.Context(), testIOTimeout)
+		defer cancel()
+		_, err = store.cnAllocateID(ctx, pb.CNAllocateID{Batch: math.MaxUint64 - state.NextId - 3})
+		require.NoError(t, err)
+		require.NoError(t, store.updateIDAlloc(1))
+		for _, want := range []uint64{math.MaxUint64 - 2, math.MaxUint64 - 1, math.MaxUint64, 0} {
+			state, err = store.getCheckerState()
+			require.NoError(t, err)
+			_, err = store.getScheduleCommand(true, 0, state)
+			require.NoError(t, err)
+			id, ok := store.alloc.Next()
+			require.Equal(t, want != 0, ok)
+			require.Equal(t, want, id)
+		}
+	})
 }
 
 func TestCNAllocateIDRejectsUninitializedHAKeeper(t *testing.T) {

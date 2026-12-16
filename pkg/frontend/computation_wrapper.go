@@ -807,6 +807,8 @@ func initExecuteStmtParamWithResolverInSession(
 		mode = sqlModeValue(owner.GetSessionSysVar("sql_mode"))
 	}
 	sqlMode := mysql.SessionSQLModeForParser(mode)
+	currentNoUnsignedSubtraction := mysql.HasSQLMode(sqlMode, mysql.SQLModeNoUnsignedSubtraction)
+	reqCtx = function.WithNoUnsignedSubtraction(reqCtx, currentNoUnsignedSubtraction)
 	if err := prepareStmt.checkRoleRulePolicy(reqCtx, owner, sqlMode); err != nil {
 		return nil, nil, nil, "", false, err
 	}
@@ -899,7 +901,8 @@ func initExecuteStmtParamWithResolverInSession(
 	// every EXECUTE so both enabled->disabled and disabled->enabled transitions
 	// observe the current setting.
 	fkSensitive := shouldRebuildPreparePlan(false, preparePlan.Plan)
-	modeMismatch := prepareStmt.NativeMode != currentNativeMode
+	modeMismatch := prepareStmt.NativeMode != currentNativeMode ||
+		prepareStmt.NoUnsignedSubtraction != currentNoUnsignedSubtraction
 	protocolVersion := currentProtocolVersion(cwft.proc)
 	protocolMismatch := prepareStmt.protocolVersion != 0 &&
 		prepareStmt.protocolVersion != protocolVersion
@@ -964,6 +967,7 @@ func initExecuteStmtParamWithResolverInSession(
 			execCtx.prepareColDef = newColDefData
 		}
 		prepareStmt.NativeMode = currentNativeMode
+		prepareStmt.NoUnsignedSubtraction = currentNoUnsignedSubtraction
 		prepareStmt.Ts = prepareTs
 		prepareStmt.tempTableVersion = currentTempTableVersion
 		prepareStmt.ddlVersion = currentDDLVersion
@@ -1468,6 +1472,19 @@ func buildCurrentPlanForCompileRetry(ctx context.Context, ses FeSession, stmt tr
 	return buildPlanForCompileRetry(ctx, ses, compilerCtx, stmt, forcePrepare, prepared)
 }
 
+func withSessionNoUnsignedSubtraction(ctx context.Context, ses FeSession) context.Context {
+	if ses == nil {
+		return ctx
+	}
+	var mode string
+	if scope := activeProcedureScope(ses); scope != nil {
+		mode = scope.sqlMode
+	} else {
+		mode = sqlModeValue(ses.GetSessionSysVar("sql_mode"))
+	}
+	return function.WithNoUnsignedSubtraction(ctx, mysql.HasSQLMode(mode, mysql.SQLModeNoUnsignedSubtraction))
+}
+
 func buildPlanForCompileRetry(
 	ctx context.Context,
 	ses FeSession,
@@ -1476,6 +1493,7 @@ func buildPlanForCompileRetry(
 	forcePrepare bool,
 	prepared *PrepareStmt,
 ) (*plan2.Plan, error) {
+	ctx = withSessionNoUnsignedSubtraction(ctx, ses)
 	// No permission verification is required when retry execute buildPlan.
 	retryPlan, err := buildPlanWithPrepareOptions(
 		ctx, ses, compilerContext, stmt, forcePrepare || prepared != nil, forcePrepare)

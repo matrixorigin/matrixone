@@ -16,6 +16,7 @@ package hakeeper
 
 import (
 	"bytes"
+	"math"
 	"sort"
 	"testing"
 
@@ -26,13 +27,6 @@ import (
 	pb "github.com/matrixorigin/matrixone/pkg/pb/logservice"
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
 )
-
-func TestAssignID(t *testing.T) {
-	tsm := NewStateMachine(0, 1).(*stateMachine)
-	assert.Equal(t, uint64(0), tsm.state.NextID)
-	assert.Equal(t, uint64(1), tsm.assignID())
-	assert.Equal(t, uint64(1), tsm.state.NextID)
-}
 
 func TestHAKeeperStateMachineCanBeCreated(t *testing.T) {
 	defer func() {
@@ -200,21 +194,55 @@ func TestHandleCNHeartbeat(t *testing.T) {
 	assert.Equal(t, hb.CommitID, cninfo.CommitID)
 }
 
-func TestGetIDCmd(t *testing.T) {
-	tsm1 := NewStateMachine(0, 1).(*stateMachine)
-	tsm1.state.State = pb.HAKeeperRunning
-	cmd := GetAllocateIDCmd(pb.CNAllocateID{Batch: 100})
-	result, err := tsm1.Update(sm.Entry{Cmd: cmd})
-	assert.NoError(t, err)
-	assert.Equal(t, sm.Result{Value: 1}, result)
-	result, err = tsm1.Update(sm.Entry{Cmd: cmd})
-	assert.NoError(t, err)
-	assert.Equal(t, sm.Result{Value: 101}, result)
-	assert.Equal(t, uint64(201), tsm1.assignID())
+func TestIDReservationBounds(t *testing.T) {
+	s := NewStateMachine(0, 1).(*stateMachine)
+	s.state.State = pb.HAKeeperRunning
+	reserve := func(key string, batch uint64, requestID string) sm.Result {
+		t.Helper()
+		cmd := GetAllocateIDCmd(pb.CNAllocateID{Key: key, Batch: batch, RequestID: requestID})
+		result, err := s.Update(sm.Entry{Cmd: cmd})
+		require.NoError(t, err)
+		return result
+	}
+	for _, key := range []string{"", "key"} {
+		require.Equal(t, sm.Result{Value: 1}, reserve(key, 100, ""))
+		for _, batch := range []uint64{0, math.MaxUint64} {
+			rejected := reserve(key, batch, "")
+			require.Zero(t, rejected.Value)
+			require.NotEmpty(t, rejected.Data)
+		}
+		require.Equal(t, sm.Result{Value: 101}, reserve(key, math.MaxUint64-100, ""))
+		require.Zero(t, reserve(key, 1, "").Value)
+		require.Zero(t, reserve(key, 1, "").Value)
+	}
+	// A replay needs no free IDs. An exhausted counter must not record a failed request.
+	require.Equal(t, sm.Result{Value: 1}, reserve("other", math.MaxUint64-1, ""))
+	require.Equal(t, uint64(math.MaxUint64), reserve("other", 1, "last").Value)
+	require.Zero(t, reserve("other", 1, "overflow").Value)
+	require.NotContains(t, s.state.NextIDByKey, bootstrapAllocationRequestKey("other", "overflow"))
+	require.Equal(t, uint64(math.MaxUint64), reserve("other", 1, "last").Value)
+}
 
-	result, err = tsm1.Update(sm.Entry{Cmd: cmd})
-	assert.NoError(t, err)
-	assert.Equal(t, sm.Result{Value: 202}, result)
+func TestIDReservationReplaysOldLog(t *testing.T) {
+	// An old snapshot at 8 followed by a committed batch of MaxUint64-3
+	// must reach the same watermark (4) as a snapshot after that entry.
+	s := NewStateMachine(0, 1).(*stateMachine)
+	s.state.State = pb.HAKeeperRunning
+	s.state.NextIDByKey["k"] = 8
+	req := pb.CNAllocateID{Key: "k", Batch: math.MaxUint64 - 3}
+	// Construct the historical wire format independently of the proposer.
+	payload, err := req.Marshal()
+	require.NoError(t, err)
+	old := binaryEnc.AppendUint32(nil, uint32(pb.GetIDUpdate))
+	result, err := s.Update(sm.Entry{Cmd: append(old, payload...)})
+	require.NoError(t, err)
+	require.Equal(t, sm.Result{Value: 9}, result)
+	require.Equal(t, uint64(4), s.state.NextIDByKey["k"])
+
+	result, err = s.Update(sm.Entry{Cmd: GetAllocateIDCmd(req)})
+	require.NoError(t, err)
+	require.NotEmpty(t, result.Data)
+	require.Equal(t, uint64(4), s.state.NextIDByKey["k"])
 }
 
 func TestGetIDCmdRejectedDuringBootstrapCommandsReceived(t *testing.T) {
@@ -234,39 +262,6 @@ func TestGetIDCmdRejectedDuringBootstrapCommandsReceived(t *testing.T) {
 	assert.NoError(t, err)
 	assert.Equal(t, sm.Result{}, result)
 	assert.Equal(t, uint64(900), tsm1.state.NextIDByKey["____server_conn_id"])
-}
-
-func TestAllocateIDByKeyCmd(t *testing.T) {
-	tsm1 := NewStateMachine(0, 1).(*stateMachine)
-	tsm1.state.State = pb.HAKeeperRunning
-
-	cmd := GetAllocateIDCmd(pb.CNAllocateID{Key: "k1", Batch: 100})
-
-	result, err := tsm1.Update(sm.Entry{Cmd: cmd})
-	assert.NoError(t, err)
-	assert.Equal(t, sm.Result{Value: 1}, result)
-
-	result, err = tsm1.Update(sm.Entry{Cmd: cmd})
-	assert.NoError(t, err)
-	assert.Equal(t, sm.Result{Value: 101}, result)
-
-	assert.Equal(t, uint64(201), tsm1.assignIDByKey("k1"))
-
-	result, err = tsm1.Update(sm.Entry{Cmd: cmd})
-	assert.NoError(t, err)
-	assert.Equal(t, sm.Result{Value: 202}, result)
-
-	cmd = GetAllocateIDCmd(pb.CNAllocateID{Key: "k2", Batch: 50})
-
-	result, err = tsm1.Update(sm.Entry{Cmd: cmd})
-	assert.NoError(t, err)
-	assert.Equal(t, sm.Result{Value: 1}, result)
-
-	result, err = tsm1.Update(sm.Entry{Cmd: cmd})
-	assert.NoError(t, err)
-	assert.Equal(t, sm.Result{Value: 51}, result)
-
-	assert.Equal(t, uint64(101), tsm1.assignIDByKey("k2"))
 }
 
 func TestAllocateIDByKeyWithRequestIDIsIdempotentAcrossSnapshot(t *testing.T) {
