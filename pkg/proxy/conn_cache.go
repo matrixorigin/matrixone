@@ -17,7 +17,6 @@ package proxy
 import (
 	"container/list"
 	"context"
-	"errors"
 	"sync"
 	"time"
 
@@ -358,7 +357,7 @@ func (c *connCache) resetSession(ctx context.Context, sc ServerConn) error {
 
 // Either rejection is final for this login. Backend failures, in contrast,
 // allow Pop to try another candidate.
-var errCacheLoginRejected = errors.New("cached login rejected")
+var errCacheLoginRejected = moerr.NewInvalidInputNoCtx("cached login rejected")
 
 // refreshSessionAuth revalidates a cached backend against the current CN
 // catalog. A failed refresh makes this generation unusable and lets the caller
