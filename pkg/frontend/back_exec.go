@@ -454,6 +454,11 @@ func doComQueryInBack(
 		StorageEngine: pu.StorageEngine,
 		IsRestore:     backSes.GetRestore(),
 	}
+	// Keep expression evaluation and retry restoration on the same caller snapshot.
+	lastInsertID := backSes.GetLastInsertID()
+	proc.SetLastInsertID(lastInsertID)
+	proc.Base.SessionInfo.LastInsertID = lastInsertID
+	proc.Base.SessionInfo.LastInsertIDSet = true
 	proc.SetAffectedRows(backSes.lastAffectedRows)
 	bindBackExecSession(proc, backSes, execCtx.reqCtx)
 	proc.SetStmtProfile(&backSes.stmtProfile)
@@ -1466,6 +1471,9 @@ func (backSes *backSession) GetProc() *process.Process {
 }
 
 func (backSes *backSession) GetLastInsertID() uint64 {
+	if owner := upstreamUserSession(backSes); owner != nil {
+		return owner.GetLastInsertID()
+	}
 	return 0
 }
 

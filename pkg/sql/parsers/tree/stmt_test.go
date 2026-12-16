@@ -226,4 +226,6 @@ func TestDoFormatsQuotedUserVariables(t *testing.T) {
 		{Target: &VarExpr{Name: "a`b"}, Expr: &VarExpr{Name: "v"}},
 	}}
 	require.Equal(t, "do @v := @`a-1`, @`a``b` := @v", String(stmt, dialect.MYSQL))
+	keyword := &Do{Exprs: []DoExpr{{Target: &VarExpr{Name: "begin"}, Expr: NewNumVal(int64(42), "42", false, P_int64)}}}
+	require.Equal(t, "do @`begin` := 42", String(keyword, dialect.MYSQL))
 }

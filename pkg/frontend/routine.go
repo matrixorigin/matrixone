@@ -967,12 +967,13 @@ func (rt *Routine) migrateConnectionFromActionWithCapabilities(
 	resp.PreparedStmtCursorsChecked = true
 	resp.PreparedStmtLongDataChecked = true
 	resp.FoundRows = ses.GetLastFoundRows()
+	hasUnreplayableSystemVars := ses.hasUnreplayableMigrationSystemVars()
 	if currentProtocolVersion(ses.proc) >= defines.MORPCVersion22 {
 		// Typed snapshots can only be replayed by a v22 target when the proxy's
 		// raw COM_QUERY history did not observe every assignment (for example,
 		// prepared SET values). Keep that fact explicit for target negotiation.
 		resp.UserDefinedVarsReplayable = !ses.hasUnreplayableMigrationUserVars()
-		resp.SystemVariablesReplayable = !ses.hasUnreplayableMigrationSystemVars()
+		resp.SystemVariablesReplayable = !hasUnreplayableSystemVars
 		var userVars []*query.MigrateUserDefinedVar
 		var userVarsExported bool
 		vars, err := ses.snapshotUserDefinedVars(operationCtx)
@@ -997,7 +998,7 @@ func (rt *Routine) migrateConnectionFromActionWithCapabilities(
 			// v22 target cannot safely consume the system-only projection. Keep
 			// the reason explicit so the proxy can negotiate that distinction.
 			if needsSystemSnapshot || !isMigrationSnapshotSizeLimitError(err) ||
-				ses.hasUnreplayableMigrationSystemVars() {
+				hasUnreplayableSystemVars {
 				return err
 			}
 			resp.SystemVariablesSnapshotTooLarge = true
@@ -1008,8 +1009,9 @@ func (rt *Routine) migrateConnectionFromActionWithCapabilities(
 		resp.UserDefinedVarsExported = userVarsExported
 		resp.SystemVariables = systemVars
 		resp.SystemVariablesExported = systemVarsExported
-	} else if ses.hasDoAssignments.Load() || needsSystemSnapshot {
-		// Preserve pre-v22 SET replay, but never lose a DO assignment.
+	} else if ses.hasDoAssignments.Load() || needsSystemSnapshot || hasUnreplayableSystemVars {
+		// Pre-v22 source exports rely on the proxy journal for session
+		// assignments. Reject state that journal cannot reconstruct.
 		return moerr.GetOkExpectedNotSafeToStartTransfer()
 	}
 	for i, st := range prepareStmts {

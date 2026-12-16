@@ -155,8 +155,8 @@ type tunnel struct {
 	// COM_CHANGE_USER and SET ROLE alter CN-side identity that ResetSession does
 	// not reconstruct from the original handshake.
 	cacheIdentityChanged atomic.Bool
-	// A streamed command may have changed variables without a SET event.
-	// This gap lasts for the client connection, even across backend changes.
+	// A command may have changed variables without a safe SET replay.
+	// This gap lasts until the session is reset, even across backend changes.
 	journalIncomplete atomic.Bool
 	// requestBoundary is the authoritative request/response ownership state.
 	// It deliberately becomes permanently unsafe for this tunnel generation if
@@ -483,6 +483,10 @@ func (t *tunnel) trackClientRequest(msg []byte) clientRequestCommit {
 		// The backend generation cannot be safely reconstructed by ResetSession,
 		// so never publish it to the cache after this command is observed.
 		t.cacheIdentityChanged.Store(true)
+	case frontend.COM_STMT_EXECUTE:
+		// The wire command contains a handle and parameters. Even an error
+		// reply or a subsequent CLOSE cannot account for partial SET effects.
+		t.journalIncomplete.Store(true)
 	case frontend.COM_STMT_SEND_LONG_DATA:
 		if mysqlPacketPayloadLength(msg) < 7 || len(msg) < mysqlHeadLen+7 {
 			t.markAmbiguousLocked()

@@ -149,7 +149,7 @@ func TestDoExecutionScope(t *testing.T) {
 		exec(t, "create table do_a.scope_values(x int)")
 		exec(t, "insert into do_a.scope_values values (9)")
 		exec(t, "set @x=7, @a=10, @`a-1`=42, @`a``b`=43")
-		const quotedAssignments = "do @v := @`a-1`, @escaped := @`a``b`;"
+		const quotedAssignments = "do @v := @`a-1`, @escaped := @`a``b`; do @`begin` := 42;"
 		exec(t, `create procedure do_a.p_scope() 'begin
  declare x int default 2;
  declare i int default 0;
@@ -164,11 +164,11 @@ func TestDoExecutionScope(t *testing.T) {
  deallocate prepare pd;
  end'`)
 		exec(t, "call do_a.p_scope()")
-		var direct, bare, bound, mixed, qualified, local, quoted, escaped int
-		require.NoError(t, conn.QueryRowContext(ctx, "select @direct,@bare,@bound,@mixed,@r,@l,@v,@escaped").
-			Scan(&direct, &bare, &bound, &mixed, &qualified, &local, &quoted, &escaped))
-		require.Equal(t, []int{7, 2, 2, 9, 9, 2, 42, 43},
-			[]int{direct, bare, bound, mixed, qualified, local, quoted, escaped})
+		var direct, bare, bound, mixed, qualified, local, quoted, escaped, keyword int
+		require.NoError(t, conn.QueryRowContext(ctx, "select @direct,@bare,@bound,@mixed,@r,@l,@v,@escaped,@`begin`").
+			Scan(&direct, &bare, &bound, &mixed, &qualified, &local, &quoted, &escaped, &keyword))
+		require.Equal(t, []int{7, 2, 2, 9, 9, 2, 42, 43, 42},
+			[]int{direct, bare, bound, mixed, qualified, local, quoted, escaped, keyword})
 	})
 	t.Run("procedure session settings and typed execute", func(t *testing.T) {
 		exec(t, "use do_b")
@@ -200,6 +200,17 @@ func TestDoExecutionScope(t *testing.T) {
 		require.Equal(t, "5.00", localValue)
 		require.Equal(t, "99.00", sessionValue)
 		require.Equal(t, "5", bound)
+	})
+	t.Run("procedure last insert ID", func(t *testing.T) {
+		exec(t, "use do_b")
+		exec(t, "create table last_id(id int auto_increment primary key) auto_increment=47")
+		exec(t, "create procedure p_last_id() 'begin do @id := last_insert_id(); end'")
+		exec(t, "insert into last_id values (default)")
+		exec(t, "call p_last_id()")
+		var assigned, session uint64
+		require.NoError(t, conn.QueryRowContext(ctx, "select @id, last_insert_id()").Scan(&assigned, &session))
+		require.Equal(t, uint64(47), assigned)
+		require.Equal(t, uint64(47), session)
 	})
 	t.Run("procedure", func(t *testing.T) {
 		exec(t, "use do_b")

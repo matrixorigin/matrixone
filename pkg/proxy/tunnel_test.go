@@ -3056,7 +3056,7 @@ func TestSilentCommandReplyOwnership(t *testing.T) {
 						}
 						require.False(t, tun.hasUntransferableClientState())
 						require.Equal(t, name == "long data" && kind != "execute", tun.hasUnsafeClientState())
-						require.Equal(t, kind == "set" && status == "ERR", tun.journalIncomplete.Load())
+						require.Equal(t, kind == "execute" || kind == "set" && status == "ERR", tun.journalIncomplete.Load())
 						if kind == "set" && status == "OK" {
 							require.Equal(t, []string{"SET @x=1"}, cc.migration.setVarStmts)
 						} else {

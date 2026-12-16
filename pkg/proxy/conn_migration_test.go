@@ -707,6 +707,71 @@ func TestTransactionReadOnlyLegacySetJournal(t *testing.T) {
 	}
 }
 
+func TestLegacyMigrationRequiresSystemSnapshot(t *testing.T) {
+	cn := metadata.CNService{ServiceID: "s1", SQLAddress: "pipe"}
+	runTestWithQueryService(t, cn, func(cc *clientConn, _ string) {
+		for _, sql := range []string{
+			`SET @d='C:\', SESSION "transaction_read_only"=DEFAULT, @c='#fff'`,
+			"SET SESSION TRANSACTION READ ONLY",
+			"SET SESSION TRANSACTION READ WRITE",
+			"SET TRANSACTION ISOLATION LEVEL READ COMMITTED",
+			"SET SESSION transaction_read_only=1",
+		} {
+			t.Run(sql, func(t *testing.T) {
+				tun := newTunnel(t.Context(), runtime.DefaultRuntime().Logger(), nil)
+				t.Cleanup(func() { require.NoError(t, tun.Close()) })
+				cc.tun, cc.migration = tun, migration{}
+				tun.cc = cc
+				query := func(sql string) {
+					wire := makeSimplePacket(sql)
+					forwardClientCommand(t, cc, bytes.NewReader(wire), wire)
+					tun.trackServerResponse(makeOKPacket(8))
+				}
+				switch sql {
+				case "SET SESSION transaction_read_only=1":
+					wire := makeSimplePacket(sql)
+					wire[4] = byte(frontend.COM_STMT_PREPARE)
+					forwardClientCommand(t, cc, bytes.NewReader(wire), wire)
+					tun.trackServerResponse(makePrepareOKPacket(0, 0))
+					require.False(t, tun.journalIncomplete.Load())
+					wire = makeStmtCommandPacket(frontend.COM_STMT_EXECUTE, 1, 0, 1, 0, 0, 0)
+					forwardClientCommand(t, cc, bytes.NewReader(wire), wire)
+					require.True(t, tun.journalIncomplete.Load())
+					tun.trackServerResponse(makeOKPacket(8))
+					wire = makeStmtCommandPacket(frontend.COM_STMT_CLOSE, 1)
+					forwardClientCommand(t, cc, bytes.NewReader(wire), wire)
+					require.Empty(t, cc.migration.setVarStmts)
+				default:
+					query("SET sql_mode='ANSI_QUOTES,NO_BACKSLASH_ESCAPES'")
+					query(sql)
+				}
+				require.True(t, tun.journalIncomplete.Load())
+				require.False(t, tun.hasInFlightClientRequest())
+
+				local, remote := net.Pipe()
+				t.Cleanup(func() { _ = remote.Close() })
+				sc := &recordingMigrationServerConn{mockServerConn: newMockServerConn(local)}
+				t.Cleanup(func() { require.NoError(t, sc.Close()) })
+				info := &pb.MigrateConnFromResponse{
+					Principal: &pb.MigrateSessionPrincipal{}, LastInsertIDExported: true, LastAffectedRows: 7,
+				}
+				require.ErrorIs(t, cc.migrateConnTo(sc, info), moerr.GetOkExpectedNotSafeToStartTransfer())
+				require.Empty(t, sc.statements)
+
+				info.UserDefinedVarsExported = true
+				info.SystemVariablesExported = true
+				require.NoError(t, cc.migrateConnTo(sc, info))
+				require.Equal(t, []string{"/* cloud_nonuser */ set transferred=1;"}, sc.statements)
+
+				wire := makePayloadPacket(0, byte(frontend.COM_RESET_CONNECTION))
+				forwardClientCommand(t, cc, bytes.NewReader(wire), wire)
+				tun.trackServerResponse(makeOKPacket(8))
+				require.False(t, tun.journalIncomplete.Load())
+			})
+		}
+	})
+}
+
 func TestSetJournalSQLModeEquivalentPoolInit(t *testing.T) {
 	const first = "SET SESSION sql_mode='ANSI_QUOTES,NO_BACKSLASH_ESCAPES'"
 	const reordered = "SET SESSION sql_mode='NO_BACKSLASH_ESCAPES ,ansi_quotes '"

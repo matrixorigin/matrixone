@@ -1964,8 +1964,9 @@ func (node *VarExpr) Format(ctx *FmtCtx) {
 		ctx.WriteString(node.Name)
 		return
 	}
-	// Preserve a single user-variable token when reparsing formatted SQL.
-	if ctx.quoteIdentifier || strings.ContainsFunc(node.Name, func(ch rune) bool {
+	// BEGIN has scanner lookahead that can consume the assignment delimiter.
+	// Quote it and names that need quoting to remain a single variable token.
+	if ctx.quoteIdentifier || strings.EqualFold(node.Name, "begin") || strings.ContainsFunc(node.Name, func(ch rune) bool {
 		return !(ch >= 'a' && ch <= 'z' || ch >= 'A' && ch <= 'Z' ||
 			ch >= '0' && ch <= '9' || ch == '_' || ch == '.')
 	}) {

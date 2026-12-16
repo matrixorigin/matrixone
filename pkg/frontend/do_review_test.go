@@ -311,6 +311,105 @@ func TestDoProcedureSessionVariables(t *testing.T) {
 	}
 }
 
+func TestDoProcedureLastInsertID(t *testing.T) {
+	ses, wire := newScalarSQLTestSession(t, 54)
+	ctx := defines.AttachAccountId(t.Context(), sysAccountID)
+	ctx = context.WithValue(ctx, defines.InSp{}, true)
+	back := scalarProcedureExec(t, ctx, ses)
+
+	ses.SetLastInsertID(47)
+	require.NoError(t, back.Exec(ctx, "DO @id := LAST_INSERT_ID()"))
+	requireScalarText(t, scalarSQL(t, ses, wire, "SELECT @id"), "47")
+	require.Equal(t, uint64(47), ses.GetLastInsertID())
+
+	ses.SetLastInsertID(49)
+	require.NoError(t, back.Exec(ctx, "DO @id := LAST_INSERT_ID()"))
+	requireScalarText(t, scalarSQL(t, ses, wire, "SELECT @id"), "49")
+	// The registered function accepts zero arguments.
+	require.Error(t, back.Exec(ctx, "DO @id := LAST_INSERT_ID(51)"))
+	require.Equal(t, uint64(49), ses.GetLastInsertID())
+}
+
+func TestTransactionReadOnlyLegacyExport(t *testing.T) {
+	const combinedModeSQL = `SET @d='C:\', SESSION "transaction_read_only"=DEFAULT, @c='#fff'`
+	ctx := defines.AttachAccountId(t.Context(), sysAccountID)
+	tenant := &TenantInfo{Tenant: GetDefaultTenant(), DefaultRole: moAdminRoleName}
+
+	for _, tc := range []struct {
+		name, sql string
+		binary    bool
+	}{
+		{name: "combined quote modes", sql: combinedModeSQL},
+		{name: "session transaction", sql: "SET SESSION TRANSACTION READ ONLY"},
+		{name: "binary prepared SET", sql: "SET SESSION transaction_read_only=1", binary: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			source, sourceWire := newScalarSQLTestSession(t, 55)
+			source.SetTenantInfo(tenant)
+			setProtocolVersionForTest(t, source.GetService(), defines.MORPCVersion21)
+			source.gSysVars.Set(transactionReadOnlySystemVariable, int64(0))
+			scalarSQL(t, source, sourceWire, "SET SESSION transaction_read_only=0")
+			rt := &Routine{mc: newMigrateController()}
+			rt.setSession(source)
+			require.NoError(t, rt.migrateConnectionFromWithContext(ctx, &query.MigrateConnFromResponse{}))
+
+			if tc.sql == combinedModeSQL {
+				source.gSysVars.Set(transactionReadOnlySystemVariable, int64(1))
+				scalarSQL(t, source, sourceWire, "SET SESSION sql_mode='ANSI_QUOTES,NO_BACKSLASH_ESCAPES'")
+			}
+			if tc.binary {
+				packets, err := scalarSQLRequest(t, source, sourceWire, COM_STMT_PREPARE, []byte(tc.sql))
+				require.NoError(t, err)
+				require.NotEmpty(t, packets)
+				require.GreaterOrEqual(t, len(packets[0]), 5)
+				stmtID := binary.LittleEndian.Uint32(packets[0][1:5])
+				id := binary.LittleEndian.AppendUint32(nil, stmtID)
+				_, err = scalarSQLRequest(t, source, sourceWire, COM_STMT_EXECUTE, append(id, 0, 1, 0, 0, 0))
+				require.NoError(t, err)
+				_, err = scalarSQLRequest(t, source, sourceWire, COM_STMT_CLOSE, id)
+				require.NoError(t, err)
+				_, err = source.GetPrepareStmt(ctx, GetPrepareStmtName(stmtID))
+				require.Error(t, err)
+			} else {
+				scalarSQL(t, source, sourceWire, tc.sql)
+			}
+			source.gSysVars.Set(transactionReadOnlySystemVariable, int64(0))
+			requireScalarText(t, scalarSQL(t, source, sourceWire, "SELECT @@session.transaction_read_only"), "1")
+			source.GetTxnCompileCtx().SetExecCtx(nil)
+
+			var out query.MigrateConnFromResponse
+			require.ErrorIs(t, rt.migrateConnectionFromWithContext(ctx, &out), moerr.GetOkExpectedNotSafeToStartTransfer())
+
+			setProtocolVersionForTest(t, source.GetService(), defines.MORPCVersion22)
+			out = query.MigrateConnFromResponse{}
+			require.NoError(t, rt.migrateConnectionFromWithContext(ctx, &out))
+			require.True(t, out.UserDefinedVarsExported)
+			require.True(t, out.SystemVariablesExported)
+			require.False(t, out.SystemVariablesReplayable)
+			require.Empty(t, out.PrepareStmts)
+
+			target, _ := newScalarSQLTestSession(t, 56)
+			target.SetTenantInfo(tenant)
+			target.gSysVars = source.gSysVars
+			target.sesSysVars = target.gSysVars.Clone()
+			value, err := target.GetSessionSysVar(transactionReadOnlySystemVariable)
+			require.NoError(t, err)
+			require.Equal(t, int64(0), value)
+			require.NoError(t, Migrate(ctx, target, &query.MigrateConnToRequest{
+				Principal:               out.Principal,
+				LastInsertIDExported:    true,
+				UserDefinedVars:         out.UserDefinedVars,
+				UserDefinedVarsExported: true,
+				SystemVariables:         out.SystemVariables,
+				SystemVariablesExported: true,
+			}))
+			value, err = target.GetSessionSysVar(transactionReadOnlySystemVariable)
+			require.NoError(t, err)
+			require.Equal(t, int64(1), value)
+		})
+	}
+}
+
 func TestTransactionReadOnlyMigrationRequiresSnapshot(t *testing.T) {
 	const defaultSQL = "set session transaction_read_only = default"
 	ctx := defines.AttachAccountId(t.Context(), sysAccountID)

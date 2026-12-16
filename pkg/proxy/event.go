@@ -128,8 +128,6 @@ func needsQueryCapture(msg []byte) bool {
 	return false
 }
 
-const noBackslashEscapes = "NO_BACKSLASH_ESCAPES"
-
 const (
 	journalANSIQuotes = mysql.SQLModeFlags(mysql.SQLModeANSIQuotes)
 	journalNoEscapes  = mysql.SQLModeFlags(mysql.SQLModeNoBackslashEscapes)
@@ -191,21 +189,38 @@ func makeEvent(msg []byte, b *msgBuf) (IEvent, bool) {
 			b.journalIncomplete.Store(true)
 		}
 		if err != nil {
-			// A trailing backslash can hide a closing quote in the default mode.
-			// Only recover a single SET. Never consume a command on this fallback.
-			if strings.Contains(sql, "\\") {
-				if stmt, err := mysql.ParseOneWithSQLMode(context.Background(), sql, 0, noBackslashEscapes); err == nil {
-					defer stmt.Free()
-					if set, ok := stmt.(*tree.SetVar); ok {
-						return makeSetVarEvent(sql, set, noBackslashEscapes), false
-					}
-				}
+			if !containsSetStatement(sql, false) {
+				return nil, false
 			}
-			if tracksJournal && containsSetStatement(sql, false) {
+			if tracksJournal {
 				b.journalIncomplete.Store(true)
+			}
+			if !strings.ContainsAny(sql, "\\\"") {
+				return nil, false
+			}
+			// Recover a SET event when possible. The default parse already
+			// failed, so even a successful alternate parse cannot prove replay.
+			for _, mode := range journalQuoteModes[1:] {
+				stmt, err := mysql.ParseOneWithSQLModeFlags(context.Background(), sql, 0, mode)
+				if err != nil {
+					continue
+				}
+				set, ok := stmt.(*tree.SetVar)
+				if ok {
+					event := makeSetVarEvent(sql, set, mode)
+					stmt.Free()
+					event.requiresSystemSnapshot = true
+					return event, false
+				}
+				stmt.Free()
 			}
 			return nil, false
 		}
+		defer func() {
+			for _, stmt := range stmts {
+				stmt.Free()
+			}
+		}()
 		// A multi-statement packet is forwarded as one request, so inspect every
 		// statement before deciding whether the generation may be cached. Any
 		// administrative statement can change the authenticated principal or its
@@ -224,7 +239,14 @@ func makeEvent(msg []byte, b *msgBuf) (IEvent, bool) {
 		switch s := stmts[0].(type) {
 		case *tree.SetVar:
 			// This event should be sent to dst, so return false,
-			return makeSetVarEvent(sql, s, ""), false
+			return makeSetVarEvent(sql, s, 0), false
+		case *tree.SetTransaction:
+			// Transaction characteristics can change session or next-transaction
+			// state without a variable-assignment event.
+			if tracksJournal {
+				b.journalIncomplete.Store(true)
+			}
+			return nil, false
 		case *tree.UpgradeStatement:
 			return makeUpgradeEvent(sql), true
 		default:
@@ -263,7 +285,7 @@ type setVarEvent struct {
 	systemStmt string
 	// An ordering barrier ends the current statement deduplication interval.
 	orderingBarrier bool
-	// A transaction access mode evaluated on the source needs a typed snapshot.
+	// The statement cannot be replayed safely without typed session state.
 	requiresSystemSnapshot bool
 	// A standalone charset SET can repeat without adding a journal entry.
 	coalesceConsecutive bool
@@ -274,16 +296,45 @@ type setVarEvent struct {
 }
 
 // makeSetVarEvent creates an event with TypeSetVar type.
-func makeSetVarEvent(stmt string, parsed *tree.SetVar, mode string) IEvent {
-	alternateTokens := strings.ContainsAny(stmt, "\\\"") && setHasAlternateTokens(stmt, mode)
+func makeSetVarEvent(stmt string, parsed *tree.SetVar, mode mysql.SQLModeFlags) *setVarEvent {
+	literalSystemSet := isLiteralSystemSet(parsed)
+	alternateLayout, alternateMeaning := false, false
+	if strings.ContainsAny(stmt, "\\\"") {
+		for _, alternate := range journalQuoteModes {
+			if alternate == mode {
+				continue
+			}
+			// Identical token streams prove the same parse. Any mode that
+			// cannot prove equivalence needs typed snapshots, including a
+			// mode in which the statement would fail to parse.
+			sameLayout, sameMeaning := compareSetTokens(stmt, mode, alternate)
+			if sameLayout && !sameMeaning && literalSystemSet && !strings.Contains(stmt, "\\") {
+				// The only difference here is a plain double-quoted RHS.
+				// SET evaluates a standalone identifier and a string literal
+				// as the same text before converting the system variable.
+				other, err := mysql.ParseOneWithSQLModeFlags(context.Background(), stmt, 0, alternate)
+				if err == nil {
+					if alternateSet, ok := other.(*tree.SetVar); ok {
+						sameMeaning = sameQuotedSetValues(parsed, alternateSet)
+					}
+					other.Free()
+				}
+			}
+			alternateLayout = alternateLayout || !sameLayout
+			alternateMeaning = alternateMeaning || !sameMeaning
+		}
+	}
+	if !alternateMeaning && !literalSystemSet {
+		alternateMeaning = setHasModeSensitiveExpression(stmt, mode)
+	}
 	e := &setVarEvent{
 		baseEvent:              baseEvent{typ: TypeSetVar, waitC: make(chan struct{})},
 		stmt:                   stmt,
 		systemStmt:             systemSetSQL(stmt, parsed.Assignments, mode),
-		orderingBarrier:        alternateTokens || !isLiteralSystemSet(parsed),
-		requiresSystemSnapshot: slices.ContainsFunc(parsed.Assignments, frontend.RequiresTransactionReadOnlySnapshot),
+		orderingBarrier:        alternateLayout || !literalSystemSet,
+		requiresSystemSnapshot: alternateMeaning || slices.ContainsFunc(parsed.Assignments, frontend.RequiresTransactionReadOnlySnapshot),
 		// A different token layout can also hide a sql_mode assignment.
-		changesSQLMode: alternateTokens || setsSQLMode(parsed),
+		changesSQLMode: alternateLayout || setsSQLMode(parsed),
 	}
 	if !e.changesSQLMode && len(parsed.Assignments) == 1 {
 		a := parsed.Assignments[0]
@@ -301,26 +352,56 @@ func makeSetVarEvent(stmt string, parsed *tree.SetVar, mode string) IEvent {
 			e.literalSQLMode = err == nil
 		}
 	}
-	// A successful default parse can still hide assignments inside a
-	// string. If the projections disagree, let migrationSystemSet split
-	// the original SQL under the destination's restored mode.
-	if mode != "" || (!strings.Contains(stmt, `\'`) && !strings.Contains(stmt, `\"`)) {
-		return e
-	}
-	other, err := mysql.ParseOneWithSQLMode(context.Background(), stmt, 0, noBackslashEscapes)
-	if err != nil {
-		return e
-	}
-	defer other.Free()
-	if set, ok := other.(*tree.SetVar); ok {
-		e.changesSQLMode = e.changesSQLMode || setsSQLMode(set)
-		e.requiresSystemSnapshot = e.requiresSystemSnapshot ||
-			slices.ContainsFunc(set.Assignments, frontend.RequiresTransactionReadOnlySnapshot)
-		if systemSetSQL(stmt, set.Assignments, noBackslashEscapes) != e.systemStmt {
-			e.systemStmt = stmt
-		}
+	// A different token layout can hide assignments in a string. Keep
+	// the complete SQL when the default parse cannot locate their boundaries.
+	if mode == 0 && alternateLayout {
+		e.systemStmt = stmt
 	}
 	return e
+}
+
+// Token comparison already matched the assignment layout. Verify that an
+// identifier introduced by ANSI_QUOTES has the same SET value after folding.
+func sameQuotedSetValues(parsed, alternate *tree.SetVar) bool {
+	if len(parsed.Assignments) != len(alternate.Assignments) {
+		return false
+	}
+	for i, assignment := range parsed.Assignments {
+		if name, ok := alternate.Assignments[i].Value.(*tree.UnresolvedName); ok {
+			if literal, ok := assignment.Value.(*tree.NumVal); ok &&
+				(name.NumParts != 1 || name.Star || name.ColName() != literal.String()) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func setHasModeSensitiveExpression(sql string, mode mysql.SQLModeFlags) bool {
+	scanner := mysql.NewScannerWithSQLMode(dialect.MYSQL, sql, mode)
+	defer mysql.PutScanner(scanner)
+	for {
+		token, value := scanner.Scan()
+		switch token {
+		case mysql.LEX_ERROR, mysql.NOT, mysql.REAL, mysql.PIPE_CONCAT:
+			// HIGH_NOT_PRECEDENCE and REAL_AS_FLOAT change expression meaning.
+			return true
+		case mysql.OR:
+			// The scanner returns no word for the || spelling.
+			if value == "" {
+				return true
+			}
+		case 0, mysql.EofChar():
+			return false
+		case mysql.AT_ID, mysql.AT_AT_ID, mysql.STRING, mysql.QUOTE_ID:
+		default:
+			// IGNORE_SPACE can change how an unquoted name is parsed.
+			if mysql.IsSQLModeSensitiveFunctionName(value) &&
+				(scanner.CommentFlag || scanner.Pos >= len(sql) || sql[scanner.Pos] != '(') {
+				return true
+			}
+		}
+	}
 }
 
 func isLiteralSystemSet(set *tree.SetVar) bool {
@@ -356,52 +437,46 @@ func isLiteralSystemSet(set *tree.SetVar) bool {
 	return true
 }
 
-// An alternate quote mode can expose @ writes or @@ reads inside a
-// parsed literal. Matching token boundaries preserves the AST's proof
-// that any @@ tokens belong to literal system assignment targets.
-func setHasAlternateTokens(sql, mode string) bool {
-	parsedMode := mysql.ParseSQLModeFlags(mode)
-	for _, alternateMode := range journalQuoteModes {
-		if alternateMode != parsedMode && !sameSetTokens(sql, parsedMode, alternateMode) {
-			return true
-		}
-	}
-	return false
-}
-
-func sameSetTokens(sql string, parsedMode, alternateMode mysql.SQLModeFlags) bool {
+// Layout equivalence is enough for journal ordering and deduplication.
+// Legacy migration also needs identical token types and decoded values.
+func compareSetTokens(sql string, parsedMode, alternateMode mysql.SQLModeFlags) (sameLayout, sameMeaning bool) {
 	parsed := mysql.NewScannerWithSQLMode(dialect.MYSQL, sql, parsedMode)
 	defer mysql.PutScanner(parsed)
 	alternate := mysql.NewScannerWithSQLMode(dialect.MYSQL, sql, alternateMode)
 	defer mysql.PutScanner(alternate)
 	var prevToken int
+	sameMeaning = true
 	for {
 		token, value := parsed.Scan()
 		otherToken, otherValue := alternate.Scan()
 		if parsed.Pos != alternate.Pos {
-			return false
+			return false, false
 		}
 		if token != otherToken {
+			sameMeaning = false
 			// The CN treats a standalone RHS name as text in SET.
 			// Only plain double-quoted tokens in that position can match
 			// across ANSI_QUOTES modes.
 			quotePair := token == mysql.STRING && otherToken == mysql.QUOTE_ID ||
 				token == mysql.QUOTE_ID && otherToken == mysql.STRING
 			if !quotePair || (prevToken != '=' && prevToken != mysql.ASSIGNMENT) || value != otherValue || strings.ContainsAny(value, "\"\\") {
-				return false
+				return false, false
 			}
 			raw := strings.TrimLeft(sql[parsed.PrePos:parsed.Pos], " \t\r\n")
 			if len(raw) != len(value)+2 || raw[0] != '"' || raw[len(raw)-1] != '"' {
-				return false
+				return false, false
 			}
-		} else if token != mysql.STRING && value != otherValue {
-			return false
+		} else if value != otherValue {
+			if token != mysql.STRING {
+				return false, false
+			}
+			sameMeaning = false
 		}
 		switch token {
 		case mysql.LEX_ERROR:
-			return false
+			return false, false
 		case 0, mysql.EofChar():
-			return true
+			return true, sameMeaning
 		}
 		prevToken = token
 	}
@@ -418,7 +493,7 @@ func setsSQLMode(set *tree.SetVar) bool {
 
 // The proxy doesn't know the session's SQL mode. Keep literal bytes intact
 // so the destination parses them after replaying preceding sql_mode changes.
-func systemSetSQL(sql string, assignments []*tree.VarAssignmentExpr, mode string) string {
+func systemSetSQL(sql string, assignments []*tree.VarAssignmentExpr, mode mysql.SQLModeFlags) string {
 	systems := 0
 	for _, a := range assignments {
 		if a.System || a.SetNames {
@@ -436,7 +511,7 @@ func systemSetSQL(sql string, assignments []*tree.VarAssignmentExpr, mode string
 	// assignments, ignoring commas inside strings, comments and arguments.
 	// If a boundary crosses an executable comment, leave the entire statement
 	// to the destination's migrationSystemSet, which also filters user writes.
-	s := mysql.NewScannerWithSQLMode(dialect.MYSQL, sql, mysql.ParseSQLModeFlags(mode))
+	s := mysql.NewScannerWithSQLMode(dialect.MYSQL, sql, mode)
 	defer mysql.PutScanner(s)
 	if token, _ := s.Scan(); token != mysql.SET || s.CommentFlag {
 		return sql

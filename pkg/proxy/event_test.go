@@ -203,6 +203,51 @@ func TestSetJournalAmbiguousQuotes(t *testing.T) {
 	require.Equal(t, []string{sql}, cc.migration.systemSetVarStmts)
 }
 
+func TestSetJournalCombinedQuoteModes(t *testing.T) {
+	const sql = `SET @d='C:\', SESSION "transaction_read_only"=DEFAULT, @c='#fff'`
+	stmt, err := mysql.ParseOne(t.Context(), sql, 0)
+	require.NoError(t, err)
+	defer stmt.Free()
+	require.Len(t, stmt.(*tree.SetVar).Assignments, 1)
+
+	_, err = mysql.ParseOneWithSQLModeFlags(t.Context(), sql, 0, journalNoEscapes)
+	require.Error(t, err)
+	combined, err := mysql.ParseOneWithSQLModeFlags(t.Context(), sql, 0, journalANSIQuotes|journalNoEscapes)
+	require.NoError(t, err)
+	defer combined.Free()
+	assignments := combined.(*tree.SetVar).Assignments
+	require.Len(t, assignments, 3)
+	require.Equal(t, "transaction_read_only", assignments[1].Name)
+	require.True(t, frontend.RequiresTransactionReadOnlySnapshot(assignments[1]))
+
+	event, consumed := makeEvent(makeSimplePacket(sql), nil)
+	require.False(t, consumed)
+	require.IsType(t, &setVarEvent{}, event)
+	require.True(t, event.(*setVarEvent).requiresSystemSnapshot)
+
+	// Equal token boundaries can still carry different decoded values.
+	event, consumed = makeEvent(makeSimplePacket(`SET optimizer_hints='a\qb'`), nil)
+	require.False(t, consumed)
+	require.IsType(t, &setVarEvent{}, event)
+	require.True(t, event.(*setVarEvent).requiresSystemSnapshot)
+}
+
+func TestSetJournalModeSensitiveValues(t *testing.T) {
+	for _, sql := range []string{
+		`SET optimizer_hints="MiXeD"`,
+		"SET @flag=NOT 1=2",
+		"SET @value='a'||'b'",
+		"SET @value=cast(1 as real)",
+	} {
+		t.Run(sql, func(t *testing.T) {
+			event, consumed := makeEvent(makeSimplePacket(sql), nil)
+			require.False(t, consumed)
+			require.IsType(t, &setVarEvent{}, event)
+			require.True(t, event.(*setVarEvent).requiresSystemSnapshot)
+		})
+	}
+}
+
 func TestQueryJournalAlternateQuoteModes(t *testing.T) {
 	for _, tc := range []struct {
 		sql        string
@@ -319,9 +364,14 @@ func TestSetJournalAlternateDoubleQuoteTokens(t *testing.T) {
 		{`SET time_zone="a\", b=@@wait_timeout"`, false, false},
 	} {
 		t.Run(tc.sql, func(t *testing.T) {
-			require.Equal(t, tc.ansiMatches, sameSetTokens(tc.sql, 0, journalANSIQuotes))
-			require.Equal(t, tc.ansiMatches, sameSetTokens(tc.sql, journalANSIQuotes, 0))
-			require.Equal(t, tc.noEscapesMatches, sameSetTokens(tc.sql, 0, journalNoEscapes))
+			ansiLayout, ansiMeaning := compareSetTokens(tc.sql, 0, journalANSIQuotes)
+			reverseLayout, reverseMeaning := compareSetTokens(tc.sql, journalANSIQuotes, 0)
+			noEscapesLayout, _ := compareSetTokens(tc.sql, 0, journalNoEscapes)
+			require.Equal(t, tc.ansiMatches, ansiLayout)
+			require.False(t, ansiMeaning)
+			require.Equal(t, ansiLayout, reverseLayout)
+			require.Equal(t, ansiMeaning, reverseMeaning)
+			require.Equal(t, tc.noEscapesMatches, noEscapesLayout)
 			event, consumed := makeEvent(makeSimplePacket(tc.sql), nil)
 			require.False(t, consumed)
 			require.IsType(t, &setVarEvent{}, event)
@@ -329,6 +379,7 @@ func TestSetJournalAlternateDoubleQuoteTokens(t *testing.T) {
 			barrier := !tc.ansiMatches || !tc.noEscapesMatches
 			require.Equal(t, barrier, set.orderingBarrier)
 			require.Equal(t, barrier, set.changesSQLMode)
+			require.Equal(t, barrier, set.requiresSystemSnapshot)
 		})
 	}
 }
@@ -370,7 +421,7 @@ func TestSetJournalCanonicalSQLMode(t *testing.T) {
 
 func TestSetJournalSQLModeOrder(t *testing.T) {
 	const (
-		hints  = `SET optimizer_hints='a\qb'`
+		hints  = `SET optimizer_hints='a,b'`
 		mode   = "SET sql_mode='NO_BACKSLASH_ESCAPES'"
 		scoped = "SET @@session.SQL_MODE='NO_BACKSLASH_ESCAPES'"
 		hidden = `SET @dir='C:\', sql_mode=DEFAULT, @color='#fff'`
