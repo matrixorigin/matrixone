@@ -347,8 +347,8 @@ func (s *service) enqueueDeferredUnlock(txnID []byte, commitTS timestamp.Timesta
 	c.mu.Unlock()
 
 	if needStart {
-		if err := s.stopper.RunNamedTask("deferred-txn-unlock", func(serviceCtx context.Context) {
-			s.runDeferredUnlockSweeper(serviceCtx, gen)
+		if err := s.stopper.RunNamedTask("deferred-txn-unlock", func(stopperCtx context.Context) {
+			s.runDeferredUnlockSweeper(stopperCtx, gen)
 		}); err != nil {
 			c.mu.Lock()
 			if c.workerRunning && c.workerGen == gen {
@@ -380,7 +380,10 @@ func (s *service) enqueueDeferredUnlock(txnID []byte, commitTS timestamp.Timesta
 	return true, nil
 }
 
-func (s *service) runDeferredUnlockSweeper(serviceCtx context.Context, gen uint64) {
+func (s *service) runDeferredUnlockSweeper(stopperCtx context.Context, gen uint64) {
+	// Close seals admission and cancels the service context before joining
+	// RPCs and resolver admissions. It owns any entries left in the queue.
+	serviceCtx := s.lifecycle.ctx
 	c := &s.deferredUnlock
 	c.mu.Lock()
 	c.sweeperRuns++
@@ -402,7 +405,7 @@ func (s *service) runDeferredUnlockSweeper(serviceCtx context.Context, gen uint6
 	}()
 
 	for {
-		if serviceCtx.Err() != nil {
+		if serviceCtx.Err() != nil || stopperCtx.Err() != nil {
 			return
 		}
 		now := time.Now()
@@ -443,6 +446,9 @@ func (s *service) runDeferredUnlockSweeper(serviceCtx context.Context, gen uint6
 			case <-serviceCtx.Done():
 				timer.Stop()
 				return
+			case <-stopperCtx.Done():
+				timer.Stop()
+				return
 			case <-wake:
 				timer.Stop()
 			case <-timer.C:
@@ -450,11 +456,12 @@ func (s *service) runDeferredUnlockSweeper(serviceCtx context.Context, gen uint6
 			continue
 		}
 
-		s.sweepDeferredUnlocks(serviceCtx, due)
+		s.sweepDeferredUnlocks(stopperCtx, due)
 	}
 }
 
-func (s *service) sweepDeferredUnlocks(serviceCtx context.Context, due []deferredUnlockEntry) {
+func (s *service) sweepDeferredUnlocks(stopperCtx context.Context, due []deferredUnlockEntry) {
+	serviceCtx := s.lifecycle.ctx
 	workers := min(len(due), maxDeferredUnlockConcurrency)
 	jobs := make(chan deferredUnlockEntry, len(due))
 	for _, entry := range due {
@@ -471,13 +478,13 @@ func (s *service) sweepDeferredUnlocks(serviceCtx context.Context, due []deferre
 		go func() {
 			defer wg.Done()
 			for entry := range jobs {
-				if serviceCtx.Err() != nil {
+				if serviceCtx.Err() != nil || stopperCtx.Err() != nil {
 					return
 				}
-				attemptCtx, cancel := context.WithTimeout(serviceCtx, attemptTimeout)
+				attemptCtx, cancel := context.WithTimeout(stopperCtx, attemptTimeout)
 				admitted, err := s.unlockWithContextAdmitted(attemptCtx, entry.txnID, entry.commitTS)
 				cancel()
-				if !admitted || serviceCtx.Err() != nil {
+				if !admitted || serviceCtx.Err() != nil || stopperCtx.Err() != nil {
 					return
 				}
 				if err == nil {

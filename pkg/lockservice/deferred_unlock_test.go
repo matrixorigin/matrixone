@@ -565,6 +565,7 @@ func TestDeferredUnlockCloseWakesWaitersAndStopsCleanly(t *testing.T) {
 				tableID    = uint64(4203)
 				maxPending = 2
 			)
+			basePending := testutil.ToFloat64(v2.LockServiceDeferredUnlockPendingGauge)
 			origin.deferredUnlock.mu.Lock()
 			origin.deferredUnlock.maxPending = maxPending
 			origin.deferredUnlock.maxTotal = 8
@@ -603,15 +604,19 @@ func TestDeferredUnlockCloseWakesWaitersAndStopsCleanly(t *testing.T) {
 			case <-time.After(80 * time.Millisecond):
 			}
 
+			// Hold Close between sealing service admission and stopping the task
+			// runner, while the sweeper still has pending work.
+			require.True(t, origin.beginResolverAdmission())
+			releaseAdmission := sync.OnceFunc(origin.endResolverAdmission)
+			defer releaseAdmission()
 			closed := make(chan error, 1)
 			go func() {
 				closed <- origin.Close()
 			}()
 			select {
-			case err := <-closed:
-				require.NoError(t, err)
-			case <-time.After(5 * time.Second):
-				t.Fatal("lockservice Close stalled on pending deferred unlocks")
+			case <-origin.lifecycle.ctx.Done():
+			case <-ctx.Done():
+				t.Fatal("service admission was not sealed")
 			}
 			select {
 			case err := <-waiterDone:
@@ -619,6 +624,25 @@ func TestDeferredUnlockCloseWakesWaitersAndStopsCleanly(t *testing.T) {
 			case <-time.After(2 * time.Second):
 				t.Fatal("waiter did not wake on lockservice Close")
 			}
+			require.Eventually(t, func() bool {
+				origin.deferredUnlock.mu.Lock()
+				defer origin.deferredUnlock.mu.Unlock()
+				return !origin.deferredUnlock.workerRunning && origin.deferredUnlock.activeSweepers == 0
+			}, 3*time.Second, 10*time.Millisecond, "deferred unlock sweeper kept running after service admission closed")
+			require.Equal(t, maxPending, origin.deferredUnlock.pendingCount())
+			require.True(t, origin.externalTxns.contains([]byte("close-stuck-00")))
+			require.Equal(t, basePending+maxPending, testutil.ToFloat64(v2.LockServiceDeferredUnlockPendingGauge))
+
+			releaseAdmission()
+			select {
+			case err := <-closed:
+				require.NoError(t, err)
+			case <-time.After(5 * time.Second):
+				t.Fatal("lockservice Close stalled on pending deferred unlocks")
+			}
+			require.Zero(t, origin.deferredUnlock.pendingCount())
+			require.False(t, origin.externalTxns.contains([]byte("close-stuck-00")))
+			require.Equal(t, basePending, testutil.ToFloat64(v2.LockServiceDeferredUnlockPendingGauge))
 		}, func(cfg *Config) {
 			cfg.KeepBindDuration.Duration = time.Hour
 			if cfg.ServiceID == "close-owner" {
