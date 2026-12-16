@@ -160,7 +160,7 @@ func TestLocalCSVParallelCancelBlockedRead(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	source := &localCSVBlockingSource{entered: make(chan struct{}), closed: make(chan struct{})}
-	p := &localCSVParallel{workers: 2, param: localCSVTestParam(), source: source}
+	p := &localCSVParallel{workers: 2, param: localCSVTestParam(), source: source, interrupt: func() { _ = source.Close() }}
 	b := localCSVTestBatch(proc)
 	defer b.Clean(proc.Mp())
 	defer p.close()
@@ -171,7 +171,19 @@ func TestLocalCSVParallelCancelBlockedRead(t *testing.T) {
 	require.ErrorIs(t, <-done, context.Canceled)
 	require.NoError(t, p.close())
 }
+
+// Tests with a simulated upload pipe need the parallel reader to own
+// cancellation. They have no frontend goroutine to close the writer.
+func enableCSVTestWorkers(t *testing.T) {
+	t.Helper()
+	if n := runtime.GOMAXPROCS(0); n < 2 {
+		runtime.GOMAXPROCS(2)
+		t.Cleanup(func() { runtime.GOMAXPROCS(n) })
+	}
+}
+
 func TestLocalCSVReaderReopenAndAdmission(t *testing.T) {
+	enableCSVTestWorkers(t)
 	proc := localCSVTestProcess(t)
 	defer proc.Free()
 	p := localCSVTestParam()
@@ -213,6 +225,20 @@ func TestLocalCSVReaderReopenAndAdmission(t *testing.T) {
 	}
 }
 
+func TestLocalCSVWorkerSnapshot(t *testing.T) {
+	// External.Call flushes its counters even when another worker handled
+	// the entire batch. Do not synchronize with this idle worker first.
+	p := &localCSVParallel{
+		param: localCSVTestParam(), ctx: t.Context(), jobs: make(chan *localCSVSlot),
+	}
+	parser, err := newCSVLoadParser(p.param.Extern, strings.NewReader(""))
+	require.NoError(t, err)
+	p.startWorker(parser)
+	p.param.flushParquetProfile(process.NewAnalyzer(0, true, true, "external"))
+	close(p.jobs)
+	p.wg.Wait()
+}
+
 func TestLocalCSVParallelPublishesInputOrder(t *testing.T) {
 	proc := localCSVTestProcess(t)
 	defer proc.Free()
@@ -227,8 +253,7 @@ func TestLocalCSVParallelPublishesInputOrder(t *testing.T) {
 		parser, err := newCSVLoadParser(p.param.Extern, strings.NewReader(""))
 		require.NoError(t, err)
 		parser.SetWorkerFastPath(true)
-		p.wg.Add(1)
-		go p.worker(parser)
+		p.startWorker(parser)
 	}
 	b := localCSVTestBatch(proc)
 	defer b.Clean(proc.Mp())
@@ -321,6 +346,7 @@ func TestLocalCSVParallelReplayParity(t *testing.T) {
 }
 
 func TestLocalCSVParallelCancelAcceptedPipe(t *testing.T) {
+	enableCSVTestWorkers(t)
 	proc := localCSVTestProcess(t)
 	defer proc.Free()
 	pr, pw := io.Pipe()

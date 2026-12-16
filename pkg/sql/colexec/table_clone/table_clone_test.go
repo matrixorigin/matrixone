@@ -17,6 +17,7 @@ package table_clone
 import (
 	"bytes"
 	"context"
+	"errors"
 	"math"
 	"testing"
 
@@ -35,6 +36,56 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
+
+type cleanupTestReader struct {
+	engine.Reader
+	closes int
+}
+
+func (r *cleanupTestReader) Close() error {
+	r.closes++
+	return nil
+}
+
+func TestTableCloneCleanupPartialReaders(t *testing.T) {
+	cleanup := map[string]func(*TableClone){
+		"Reset": func(tc *TableClone) { tc.Reset(nil, true, errors.New("checkpoint unavailable")) },
+		"Free":  func(tc *TableClone) { tc.Free(nil, true, errors.New("checkpoint unavailable")) },
+	}
+	for name, run := range cleanup {
+		for _, state := range []string{"uninitialized", "nil readers", "partial readers", "healthy readers"} {
+			t.Run(name+"/"+state, func(t *testing.T) {
+				mainReader, indexReader := &cleanupTestReader{}, &cleanupTestReader{}
+				tc := &TableClone{Ctx: &TableCloneCtx{}}
+				if state != "uninitialized" {
+					tc.srcReader = map[string]engine.Reader{"pending": nil}
+					tc.srcIdxReader = map[string]engine.Reader{"pending": nil}
+				}
+				wantCloses := 0
+				if state == "partial readers" || state == "healthy readers" {
+					tc.srcReader["ready"] = mainReader
+					tc.srcIdxReader["ready"] = indexReader
+					wantCloses = 1
+				}
+				if state == "healthy readers" {
+					delete(tc.srcReader, "pending")
+					delete(tc.srcIdxReader, "pending")
+				}
+				require.NotPanics(t, func() { run(tc) })
+				require.Nil(t, tc.srcReader)
+				require.Nil(t, tc.srcIdxReader)
+				// Pipeline reset can be followed by Free. Neither repeated
+				// cleanup nor final release should close a reader twice.
+				require.NotPanics(t, func() {
+					run(tc)
+					tc.Free(nil, true, nil)
+				})
+				require.Equal(t, wantCloses, mainReader.closes)
+				require.Equal(t, wantCloses, indexReader.closes)
+			})
+		}
+	}
+}
 
 func TestTableCloneOperatorMetadata(t *testing.T) {
 	tc := &TableClone{}

@@ -93,6 +93,9 @@ type Snapshot struct {
 	ManifestList     string            `json:"manifest-list,omitempty"`
 	SchemaID         *int              `json:"schema-id,omitempty"`
 	Summary          map[string]string `json:"summary,omitempty"`
+	// InlineManifests is the v1 fallback when no manifest-list is available.
+	// Only readers that use the fallback need to decode it.
+	InlineManifests json.RawMessage `json:"manifests,omitempty"`
 }
 
 type SnapshotLogEntry struct {
