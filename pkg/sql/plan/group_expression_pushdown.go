@@ -240,7 +240,7 @@ func groupExpressionSubstring(expr *planpb.Expr) bool {
 		return false
 	}
 	fn := expr.GetF()
-	if fn == nil || fn.Func == nil || len(fn.Args) != 3 || len(fn.AggConfig) != 0 || fn.AggConfigType != 0 || fn.SyntaxExplicitCast {
+	if fn == nil || fn.Func == nil || len(fn.Args) != 3 || fn.AggConfig != nil || fn.SyntaxExplicitCast {
 		return false
 	}
 	id, overload := function.DecodeOverloadID(fn.Func.Obj)
@@ -280,7 +280,7 @@ func groupExpressionSubstring(expr *planpb.Expr) bool {
 	}
 	decl := witness.GetF()
 	if decl == nil || decl.Func == nil || decl.Func.Obj != fn.Func.Obj || len(decl.Args) != 3 ||
-		len(decl.AggConfig) != 0 || decl.AggConfigType != 0 || decl.SyntaxExplicitCast {
+		decl.AggConfig != nil || decl.SyntaxExplicitCast {
 		return false
 	}
 	// Declaration witnesses describe an unknown value with a nullable typed

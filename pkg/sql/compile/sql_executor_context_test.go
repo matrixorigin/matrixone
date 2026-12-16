@@ -432,9 +432,11 @@ func TestInternalExecutorViewUdfCatalogBody(t *testing.T) {
 	)
 	for _, tc := range []struct {
 		name, language, storedBody, decodedBody string
-		legacy                                  bool
+		legacy, radix                           bool
 	}{
 		{name: "marked SQL", language: "sql", storedBody: function.EncodeSQLUdfBody(body), decodedBody: body},
+		{name: "radix + POW SQL", language: "sql", storedBody: function.EncodeSQLRadixBody(function.EncodeSQLUdfBody(body), true), decodedBody: body, radix: true},
+		{name: "radix only SQL", language: "sql", storedBody: function.EncodeSQLRadixBody(body, true), decodedBody: body, legacy: true, radix: true},
 		{name: "unmarked SQL", language: "sql", storedBody: body, decodedBody: body, legacy: true},
 		{
 			name: "opaque Python", language: "python",
@@ -452,8 +454,10 @@ func TestInternalExecutorViewUdfCatalogBody(t *testing.T) {
 				result := executor.NewMemResult([]types.Type{
 					types.T_json.ToType(), types.T_text.ToType(), types.T_varchar.ToType(),
 					types.T_varchar.ToType(), types.T_varchar.ToType(), types.T_varchar.ToType(), types.T_varchar.ToType(),
+					types.T_int32.ToType(),
 				}, proc.Mp())
 				result.NewBatchWithRowCount(1)
+				require.NoError(t, executor.AppendFixedRows(result, 7, []int32{1}))
 				args, err := types.ParseStringToByteJson(`[{"name":"x","type":"double"}]`)
 				require.NoError(t, err)
 				rawArgs, err := args.Marshal()
@@ -480,6 +484,7 @@ func TestInternalExecutorViewUdfCatalogBody(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, tc.decodedBody, udf.Body)
 			require.Equal(t, tc.legacy, udf.LegacyPower)
+			require.Equal(t, tc.radix, udf.RadixMagnitude)
 			require.Equal(t, tc.language, udf.Language)
 			require.NotNil(t, udf.SQLMode)
 			require.Equal(t, sqlMode, *udf.SQLMode)

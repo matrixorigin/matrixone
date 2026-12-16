@@ -697,6 +697,9 @@ func (tcc *TxnCompilerContext) ResolveById(tableId uint64, snapshot *plan2.Snaps
 }
 
 func (tcc *TxnCompilerContext) ResolveSubscriptionTableById(tableId uint64, subMeta *plan.SubscriptionMeta) (*plan2.ObjectRef, *plan2.TableDef, error) {
+	if subMeta != nil && subMeta.QueryDefinition != "" {
+		return nil, nil, moerr.NewNotSupported(tcc.GetContext(), "physical table ID for a query publication")
+	}
 	txn := tcc.GetTxnHandler().GetTxn()
 	snapshot := tcc.GetSnapshot()
 	if plan2.IsSnapshotValid(snapshot) && snapshot.TS.Less(txn.Txn().SnapshotTS) {
@@ -1065,14 +1068,74 @@ func (tcc *TxnCompilerContext) resolveIndexTableByRef(
 }
 
 func (tcc *TxnCompilerContext) ResolveUdf(name string, args []*plan.Expr) (*function.Udf, error) {
-	return tcc.resolveUdfInDatabase(name, args, tcc.DefaultDatabase())
+	return tcc.resolveUdfInDatabase(name, args, tcc.DefaultDatabase(), false)
 }
 
 func (tcc *TxnCompilerContext) ResolveViewUdf(name string, args []*plan.Expr, database string) (*function.Udf, error) {
-	return tcc.resolveUdfInDatabase(name, args, database)
+	return tcc.resolveUdfInDatabase(name, args, database, false)
 }
 
-func (tcc *TxnCompilerContext) resolveUdfInDatabase(name string, args []*plan.Expr, database string) (udf *function.Udf, err error) {
+// ResolveUda resolves a call of the user-defined aggregate name of database.
+func (tcc *TxnCompilerContext) ResolveUda(name string, args []*plan.Expr, database string) (*function.Udf, error) {
+	return tcc.resolveUdfInDatabase(name, args, database, true)
+}
+
+// IsUda reports whether name in database is a user-defined aggregate. A name
+// is one kind of routine, so the binder asks before it binds the arguments of
+// a call, which an aggregate binds in its own scope.
+func (tcc *TxnCompilerContext) IsUda(name, database string) (found bool, err error) {
+	ses := tcc.GetSession()
+	ctx := tcc.execCtx.reqCtx
+	if err = inputNameIsInvalid(ctx, name); err != nil {
+		return false, err
+	}
+	useCallerTxn := resolvesUdfInCallerTxn(ctx)
+	var bh BackgroundExec
+	if useCallerTxn {
+		bh = ses.GetShareTxnBackgroundExec(ctx, false)
+	} else {
+		bh = ses.GetBackgroundExec(ctx)
+	}
+	defer bh.Close()
+	if !useCallerTxn {
+		if err = bh.Exec(ctx, "begin;"); err != nil {
+			return false, err
+		}
+		defer func() {
+			err = finishTxn(ctx, bh, err)
+		}()
+	}
+	defer pinRoutineCatalogReads(bh)()
+	queryCtx, sql := udfCatalogLookupKind(ctx, tcc.routineCatalogSnapshot(), name, database, true)
+	bh.ClearExecResultSet()
+	if err = bh.Exec(queryCtx, sql); err != nil {
+		if isMissingCatalogObjectError(err) {
+			// An account being created has no routines yet.
+			return false, nil
+		}
+		return false, err
+	}
+	rows, err := getResultSet(ctx, bh)
+	if err != nil {
+		return false, err
+	}
+	return execResultArrayHasData(rows), nil
+}
+
+// routineCatalogSnapshot is the snapshot routines are read at: a subscriber
+// reads the publisher's catalog at the subscription's time.
+func (tcc *TxnCompilerContext) routineCatalogSnapshot() *plan2.Snapshot {
+	snapshot := tcc.GetSnapshot()
+	if sub := tcc.GetQueryingSubscription(); sub != nil && snapshot != nil {
+		// The subscriber owns the snapshot name; publisher UDFs live in the
+		// publisher catalog at that historical timestamp.
+		snapshot = plan2.DeepCopySnapshot(snapshot)
+		snapshot.Tenant = &plan.SnapshotTenant{TenantID: uint32(sub.AccountId)}
+	}
+	return snapshot
+}
+
+func (tcc *TxnCompilerContext) resolveUdfInDatabase(name string, args []*plan.Expr, database string, aggregate bool) (udf *function.Udf, err error) {
 	var matchNum int
 	var argTypeStr string
 	var sql string
@@ -1119,14 +1182,8 @@ func (tcc *TxnCompilerContext) resolveUdfInDatabase(name string, args []*plan.Ex
 	}
 
 	defer pinRoutineCatalogReads(bh)()
-	snapshot := tcc.GetSnapshot()
-	if sub := tcc.GetQueryingSubscription(); sub != nil && snapshot != nil {
-		// The subscriber owns the snapshot name; publisher UDFs live in the
-		// publisher catalog at that historical timestamp.
-		snapshot = plan2.DeepCopySnapshot(snapshot)
-		snapshot.Tenant = &plan.SnapshotTenant{TenantID: uint32(sub.AccountId)}
-	}
-	queryCtx, sql := udfCatalogLookup(ctx, snapshot, name, database)
+	snapshot := tcc.routineCatalogSnapshot()
+	queryCtx, sql := udfCatalogLookupKind(ctx, snapshot, name, database, aggregate)
 	bh.ClearExecResultSet()
 	err = bh.Exec(queryCtx, sql)
 	if err != nil {
@@ -1254,7 +1311,9 @@ func (tcc *TxnCompilerContext) resolveUdfInDatabase(name string, args []*plan.Ex
 			}
 			// Keep revision validation on the catalog bytes. Decode only the
 			// authoritative executable body after selecting the active revision.
-			udf.Body, udf.LegacyPower = function.DecodeUdfCatalogBody(udf.Language, udf.Body)
+			if err = udf.SetCatalogBody(udf.Body); err != nil {
+				return nil, err
+			}
 			// Known legacy rows contribute their logical signature to overload
 			// ranking. Their body is never eligible for execution.
 			legacyPython := udf.Language == string(tree.PYTHON) && udf.Revision == 0
@@ -1343,6 +1402,13 @@ func (tcc *TxnCompilerContext) resolveUdfInDatabase(name string, args []*plan.Ex
 			} else {
 				matchedList[0].Udf.ArgsType = function.UdfArgTypeCast(fromList, matchedList[0].TypeList)
 			}
+			if plan2.IsTableUdfRetType(matchedList[0].Udf.RetType) {
+				descriptor, descErr := readTableUdfReturnDescriptor(queryCtx, bh, snapshot, matchedList[0].Udf.FunctionID)
+				if descErr != nil {
+					return nil, descErr
+				}
+				matchedList[0].Udf.ReturnDescriptor = descriptor
+			}
 			if matchedList[0].Udf.Revision != 0 {
 				accountID, accountErr := tcc.GetAccountId()
 				if accountErr != nil {
@@ -1384,6 +1450,22 @@ func udfCatalogLookup(
 	name string,
 	database string,
 ) (context.Context, string) {
+	return udfCatalogLookupKind(ctx, snapshot, name, database, false)
+}
+
+// udfCatalogLookupKind is udfCatalogLookup of the aggregates, or of the
+// other routines.
+func udfCatalogLookupKind(
+	ctx context.Context,
+	snapshot *plan2.Snapshot,
+	name string,
+	database string,
+	aggregate bool,
+) (context.Context, string) {
+	languageFilter := "language != 'aggregate'"
+	if aggregate {
+		languageFilter = "language = 'aggregate'"
+	}
 	catalogTable := "mo_catalog.mo_user_defined_function"
 	if snapshot != nil {
 		if snapshot.TS != nil {
@@ -1394,11 +1476,37 @@ func udfCatalogLookup(
 		}
 	}
 	return ctx, fmt.Sprintf(
-		`select function_id, args, body, language, rettype, db, modified_time, sql_mode from %s where name = "%s" and db = "%s";`,
+		`select function_id, args, body, language, rettype, db, modified_time, sql_mode from %s where name = "%s" and db = "%s" and %s;`,
 		catalogTable,
 		name,
 		database,
+		languageFilter,
 	)
+}
+
+// readTableUdfReturnDescriptor reads a table function's columns at the same
+// snapshot as its catalog row. It is a separate read because only tenants with
+// the revision catalog have return_descriptor, and only table functions use it.
+func readTableUdfReturnDescriptor(ctx context.Context, bh BackgroundExec, snapshot *plan2.Snapshot, functionID int64) (string, error) {
+	catalogTable := "mo_catalog.mo_user_defined_function"
+	if snapshot != nil && snapshot.TS != nil {
+		catalogTable += moTimestampSQL(*snapshot.TS)
+	}
+	bh.ClearExecResultSet()
+	if err := bh.Exec(ctx, fmt.Sprintf(
+		"select return_descriptor from %s where function_id = %d;", catalogTable, functionID,
+	)); err != nil {
+		return "", err
+	}
+	rows, err := getResultSet(ctx, bh)
+	if err != nil {
+		return "", err
+	}
+	row, err := exactlyOneCatalogRow(ctx, rows, fmt.Sprintf("table function %d return descriptor", functionID))
+	if err != nil {
+		return "", err
+	}
+	return row.GetString(ctx, 0, 0)
 }
 
 // exactlyOneCatalogResultSet is for catalog reads that must be interpreted
@@ -1785,7 +1893,7 @@ func readPythonRevision(ctx context.Context, bh BackgroundExec, functionID int64
 	if fingerprint == "" || fingerprint != actualFingerprint {
 		return pythonRevisionCatalogRow{}, udferr.Newf("UNSUPPORTED_ROUTINE_VERSION: Python function %d revision fingerprint mismatch", functionID)
 	}
-	expectedInput, expectedReturn, expectedSignature, err := function.PythonSignatureMetadata(bodyDefinition.ArgTypes, bodyDefinition.ReturnType)
+	expectedInput, expectedReturn, expectedSignature, err := function.PythonSignatureMetadata(bodyDefinition.ArgTypes, bodyDefinition.ReturnDescriptors())
 	if err != nil {
 		return pythonRevisionCatalogRow{}, errutil.Wrapf(err, "UNSUPPORTED_ROUTINE_VERSION: Python function %d signature cannot be computed", functionID)
 	}

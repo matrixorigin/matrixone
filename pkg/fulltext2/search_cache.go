@@ -46,10 +46,10 @@ type Fulltext2Query struct {
 	// BagOfWords and Boolean — the payload must never reach a pattern parser.
 	JSONProbe bool
 	Algo      ScoreAlgo
-	// FilterBytes is the optional serialized docfilter membership — the WHERE-clause
-	// prefilter pushed down as a runtime filter (built in C from the eligible pks),
-	// applied INSIDE the search so a pushed LIMIT bounds the filtered set. nil = none.
-	FilterBytes []byte
+	// Filter is the optional docfilter membership — the WHERE-clause prefilter pushed
+	// down as a runtime filter, borrowed for the search and applied INSIDE it so a
+	// pushed LIMIT bounds the filtered set. nil = none.
+	Filter docfilter.MembershipFilter
 	// ScoreRange is the optional pushed-down relevance interval from a
 	// `MATCH(...) <op> const` predicate. Applied inside the search so out-of-range rows
 	// never cross into the join above. nil = no bound.
@@ -57,7 +57,7 @@ type Fulltext2Query struct {
 	// IncludePredsJSON is the optional pushed-down predicate set on INCLUDE columns
 	// (IncludePredicateSpec JSON), evaluated in Go against the stored per-doc INCLUDE
 	// values INSIDE the search — so a WHERE on an INCLUDE column needs no second base scan.
-	// nil = none. ANDed with FilterBytes.
+	// nil = none. ANDed with Filter.
 	IncludePredsJSON []byte
 }
 
@@ -111,18 +111,17 @@ type Fulltext2Search struct {
 	// Load. A generation with neither serves no docs (see EmptyGeneration).
 	baseSegs int
 	tailSegs int
-
-	// threadsSearch is the fulltext2_threads_search degree of parallelism for the
-	// multi-segment top-k search, set by the reader (SetThreadsSearch) before Load and
-	// baked onto the Index at Load. 0 = use GOMAXPROCS. Perf-only hint.
-	threadsSearch int
 }
 
-// SetThreadsSearch records the per-query search parallelism (fulltext2_threads_search)
-// before Load bakes it onto the Index. Called by the search reader on the handle it
-// hands the cache; a warm cache entry keeps the value from its own cold Load (like the
-// vector plugins' ThreadsSearch), which is safe because it is a perf-only hint.
-func (s *Fulltext2Search) SetThreadsSearch(n int) { s.threadsSearch = n }
+// queryIndex returns a copy of the loaded index that searches with this query's
+// fulltext2_threads_search (rt.NThreads; 0 = GOMAXPROCS). The copy shares the
+// loaded segments.
+func (s *Fulltext2Search) queryIndex(rt vectorindex.RuntimeConfig) *Index {
+	idx := *s.idx
+	idx.threadsSearch = int(rt.NThreads)
+	idx.streamDone = rt.EmitDone
+	return &idx
+}
 
 var _ veccache.VectorIndexSearchIf = (*Fulltext2Search)(nil)
 
@@ -195,7 +194,6 @@ func (s *Fulltext2Search) Load(sqlproc *sqlexec.SqlProcess) error {
 	}
 	segs := append(bases, tails...)
 	s.idx = NewIndex(segs, deletes)
-	s.idx.threadsSearch = s.threadsSearch
 	// Bake the token_filter chain from the index's config so every query path
 	// strips the same tokens (stopwords) the build/CDC paths stripped.
 	filters, ferr := tokenfilter.Build(s.cfg.TokenFilters)
@@ -334,11 +332,12 @@ func (s *Fulltext2Search) prepare(proc *sqlexec.SqlProcess, query any, rt vector
 	} else if k <= 0 {
 		k = int(s.idx.NumDocs())
 	}
-	if len(q.FilterBytes) > 0 || len(q.IncludePredsJSON) > 0 || q.ScoreRange != nil {
+	if q.Filter != nil || len(q.IncludePredsJSON) > 0 || q.ScoreRange != nil {
 		pf = &prefilter{scoreRange: q.ScoreRange}
-		if len(q.FilterBytes) > 0 {
-			var filter docfilter.MembershipFilter
-			if filter, err = docfilter.New(q.FilterBytes); err != nil {
+		if q.Filter != nil {
+			filter := docfilter.TryShare(q.Filter)
+			if filter == nil {
+				err = moerr.NewInvalidStateNoCtx("fulltext2 membership filter was released")
 				return
 			}
 			free = filter.Free // freed via the caller's defer, incl. the error paths below
@@ -358,17 +357,18 @@ func (s *Fulltext2Search) prepare(proc *sqlexec.SqlProcess, query any, rt vector
 // runTopK dispatches the bounded top-k search (ranked bag-of-words vs positional query).
 // dfCutoff is the per-query high-df term cutoff (fulltext2_search_df_cutoff), applied only
 // on the ranked bag-of-words path.
-func (s *Fulltext2Search) runTopK(q Fulltext2Query, k int, pf *prefilter, dfCutoff float64) ([]Result, error) {
+func (s *Fulltext2Search) runTopK(q Fulltext2Query, k int, pf *prefilter, rt vectorindex.RuntimeConfig) ([]Result, error) {
 	var (
 		res []Result
 		err error
 	)
+	idx := s.queryIndex(rt)
 	if q.JSONProbe {
-		res, err = s.idx.SearchJSONProbe(q.Pattern, q.Algo, k, pf)
+		res, err = idx.SearchJSONProbe(q.Pattern, q.Algo, k, pf)
 	} else if q.BagOfWords {
-		res, err = s.idx.SearchBagOfWords(q.Pattern, s.cfg.Parser, q.Algo, k, pf, dfCutoff)
+		res, err = idx.SearchBagOfWords(q.Pattern, s.cfg.Parser, q.Algo, k, pf, rt.SearchDFCutoff)
 	} else {
-		res, err = s.idx.SearchQuery(q.Pattern, q.Boolean, s.cfg.Parser, q.Algo, k, pf)
+		res, err = idx.SearchQuery(q.Pattern, q.Boolean, s.cfg.Parser, q.Algo, k, pf)
 	}
 	if err != nil || pf == nil || pf.scoreRange == nil {
 		return res, err
@@ -408,13 +408,14 @@ func (s *Fulltext2Search) Search(proc *sqlexec.SqlProcess, query any, rt vectori
 	// values (segment order) through Emit's 3rd arg.
 	if rt.Emit != nil {
 		wantInclude := len(rt.RequestedIncludeColumns) > 0
+		idx := s.queryIndex(rt)
 		var serr error
 		if q.JSONProbe {
-			serr = s.idx.StreamJSONProbe(q.Pattern, q.Algo, pf, wantInclude, rt.Emit)
+			serr = idx.StreamJSONProbe(q.Pattern, q.Algo, pf, wantInclude, rt.Emit)
 		} else if q.BagOfWords {
-			serr = s.idx.StreamBagOfWords(q.Pattern, s.cfg.Parser, q.Algo, pf, wantInclude, rt.Emit, rt.SearchDFCutoff)
+			serr = idx.StreamBagOfWords(q.Pattern, s.cfg.Parser, q.Algo, pf, wantInclude, rt.Emit, rt.SearchDFCutoff)
 		} else {
-			serr = s.idx.StreamQuery(q.Pattern, q.Boolean, s.cfg.Parser, q.Algo, pf, wantInclude, rt.Emit)
+			serr = idx.StreamQuery(q.Pattern, q.Boolean, s.cfg.Parser, q.Algo, pf, wantInclude, rt.Emit)
 		}
 		if serr != nil {
 			return nil, nil, serr
@@ -422,7 +423,7 @@ func (s *Fulltext2Search) Search(proc *sqlexec.SqlProcess, query any, rt vectori
 		return []any{}, []float64{}, nil
 	}
 
-	results, err := s.runTopK(q, k, pf, rt.SearchDFCutoff)
+	results, err := s.runTopK(q, k, pf, rt)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -464,7 +465,7 @@ func (s *Fulltext2Search) SearchInto(proc *sqlexec.SqlProcess, query any, rt vec
 		return nil
 	}
 
-	results, err := s.runTopK(q, k, pf, rt.SearchDFCutoff)
+	results, err := s.runTopK(q, k, pf, rt)
 	if err != nil {
 		return err
 	}

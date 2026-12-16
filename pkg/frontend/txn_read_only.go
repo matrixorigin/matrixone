@@ -268,7 +268,7 @@ func classifyStatementWrite(
 	case *tree.CreateTable:
 		return dispositionForPersistentWrite(!st.Temporary)
 	case *tree.DropTable:
-		return dispositionForPersistentWrite(len(capturePersistentDropTableTargets(ses, st, defaultDatabase)) > 0)
+		return dispositionForPersistentWrite(dropsPersistentTable(ses, st, defaultDatabase))
 	case *tree.TruncateTable:
 		return dispositionForPersistentWrite(st.Name == nil || !isSessionTemporaryTable(ses, st.Name, defaultDatabase))
 	case *tree.AlterTable:
@@ -585,6 +585,8 @@ func exprMentionsSequenceMutation(expr tree.Expr) bool {
 		return exprMentionsSequenceMutation(e.Expr)
 	case *tree.VarExpr:
 		return exprMentionsSequenceMutation(e.Expr)
+	case *tree.ValueOf:
+		return exprMentionsSequenceMutation(e.Call)
 	case *tree.FuncExpr:
 		if sequenceFuncExprMutates(e) {
 			return true

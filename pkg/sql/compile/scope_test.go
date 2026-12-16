@@ -29,6 +29,7 @@ import (
 
 	"github.com/golang/mock/gomock"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/common/docfilter"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/morpc"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
@@ -44,6 +45,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/pb/pipeline"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/pb/txn"
 	"github.com/matrixorigin/matrixone/pkg/perfcounter"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/aggexec"
@@ -106,8 +108,7 @@ func TestRefreshGroupConcatMaxLenForPreparedCompileReuse(t *testing.T) {
 			aggexec.AggIdOfGroupConcat,
 			false,
 			nil,
-			aggexec.EncodeGroupConcatOrderedConfig(orderConfig, 1024),
-			plan.AggregateConfigType_AGG_CONFIG_GROUP_CONCAT_ORDER)
+			aggexec.EncodeGroupConcatOrderedConfig(orderConfig, 1024))
 	}
 	groupArg := group.NewArgument()
 	groupArg.Aggs = []aggexec.AggFuncExecExpression{
@@ -1505,10 +1506,10 @@ func TestCompileExternScanParallelReadWrite(t *testing.T) {
 	filePath := fmt.Sprintf("%s/../../../test/distributed/resources/load_data/parallel_1.txt", GetFilePath())
 	filePath = path.Clean("/" + filePath)
 	fileSize := []int64{int64(colexec.WriteS3Threshold) * 2}
-	_, err := testCompile.compileExternScanParallelReadWrite(n, param, []string{filePath}, fileSize, true)
+	_, err := testCompile.compileExternScanParallelReadWrite(n, param, []string{filePath}, fileSize, true, -1)
 	require.NoError(t, err)
 	param.Strict = false
-	ss, err := testCompile.compileExternScanParallelReadWrite(n, param, []string{filePath}, fileSize, false)
+	ss, err := testCompile.compileExternScanParallelReadWrite(n, param, []string{filePath}, fileSize, false, -1)
 	require.NoError(t, err)
 	// This fixture is shorter than the nominal split, so the fast probe
 	// reaches EOF. The compiler must pass on only the remaining whole range.
@@ -1516,10 +1517,10 @@ func TestCompileExternScanParallelReadWrite(t *testing.T) {
 	ext := ss[0].RootOp.(*external.External)
 	require.Equal(t, []int64{0, -1}, ext.Es.FileOffsetTotal[0].Offset)
 	fileSize = []int64{int64(colexec.WriteS3Threshold) * 3}
-	_, err = testCompile.compileExternScanParallelReadWrite(n, param, []string{filePath}, fileSize, false)
+	_, err = testCompile.compileExternScanParallelReadWrite(n, param, []string{filePath}, fileSize, false, -1)
 	require.NoError(t, err)
 	fileSize = []int64{int64(colexec.WriteS3Threshold) * 8}
-	ss, err = testCompile.compileExternScanParallelReadWrite(n, param, []string{filePath}, fileSize, false)
+	ss, err = testCompile.compileExternScanParallelReadWrite(n, param, []string{filePath}, fileSize, false, -1)
 	require.NoError(t, err)
 	require.Len(t, ss, 2)
 	require.Equal(t, []int64{0, -1}, ss[0].RootOp.(*external.External).Es.FileOffsetTotal[0].Offset)
@@ -1528,7 +1529,7 @@ func TestCompileExternScanParallelReadWrite(t *testing.T) {
 	// Compressed files should not be split for parallel read.
 	gzPath := fmt.Sprintf("%s/../../../test/distributed/resources/load_data/parallel_1.txt.gz", GetFilePath())
 	gzPath = path.Clean("/" + gzPath)
-	_, err = testCompile.compileExternScanParallelReadWrite(n, param, []string{gzPath}, fileSize, false)
+	_, err = testCompile.compileExternScanParallelReadWrite(n, param, []string{gzPath}, fileSize, false, -1)
 	require.Error(t, err)
 }
 
@@ -1553,7 +1554,7 @@ func TestCompileExternScanParallelReadWriteRejectsParquet(t *testing.T) {
 		ExternScan: &plan.ExternScan{},
 	}
 
-	_, err := testCompile.compileExternScanParallelReadWrite(n, param, []string{"test.parq"}, []int64{int64(colexec.WriteS3Threshold) * 2}, true)
+	_, err := testCompile.compileExternScanParallelReadWrite(n, param, []string{"test.parq"}, []int64{int64(colexec.WriteS3Threshold) * 2}, true, -1)
 	require.Error(t, err)
 	require.True(t, moerr.IsMoErrCode(err, moerr.ErrInternal))
 	require.Contains(t, err.Error(), "parquet load cannot use byte-offset parallel read")
@@ -3507,12 +3508,13 @@ func TestWaitForRuntimeFiltersPreservesUniqueJoinKeyPayloadForVectorScan(t *test
 	require.NoError(t, vector.AppendFixed(keys, int64(7), false, proc.Mp()))
 	payload, err := keys.MarshalBinary()
 	require.NoError(t, err)
-	keyPayload := testutil.RuntimeKeyPayload(t, payload)
+	filter, _ := testutil.RuntimeMembership(t, payload)
 	message.SendMessage(message.RuntimeFilterMessage{
-		Tag:  spec.Tag,
-		Typ:  message.RuntimeFilter_UNIQUEJOINKEYS,
-		Keys: keyPayload,
-		Card: 1,
+		Tag:     spec.Tag,
+		Typ:     message.RuntimeFilter_MEMBERSHIP,
+		Filter:  filter,
+		KeyType: types.T_int64,
+		Card:    1,
 	}, board)
 
 	filters, empty, err := scope.waitForRuntimeFilters(&Compile{proc: proc})
@@ -3522,7 +3524,47 @@ func TestWaitForRuntimeFiltersPreservesUniqueJoinKeyPayloadForVectorScan(t *test
 	require.Len(t, filters, 1)
 	require.Same(t, spec, filters[0].spec)
 	require.Nil(t, filters[0].expr)
-	require.Same(t, keyPayload, filters[0].data)
+	require.Equal(t, filter, filters[0].filter)
+	require.Equal(t, uint64(1), filters[0].card)
+}
+
+func TestIVFFlatPreservesMembershipBuildFailure(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	board := message.NewMessageBoard()
+	defer board.Reset()
+	proc.SetMessageBoard(board)
+	ctrl := gomock.NewController(t)
+	op := mock_frontend.NewMockTxnOperator(ctrl)
+	op.EXPECT().Txn().Return(txn.TxnMeta{}).AnyTimes()
+	proc.Base.TxnOperator = op
+	proc.Base.SessionInfo.StorageEngine = mock_frontend.NewMockEngine(ctrl)
+	spec := &plan.RuntimeFilterSpec{Tag: 110, UseMembershipFilter: true}
+	build := hashbuild.NewArgument()
+	defer build.Release()
+	build.JoinMapTag = 111
+	build.RuntimeFilterSpec = spec
+	cause := moerr.NewResourceExhaustedf(proc.Ctx, "hash build memory budget exceeded")
+	build.Reset(proc, true, cause)
+	defer build.Free(proc, true, cause)
+	scan := &plan.IndexSearchScan{
+		Index:       &plan.IndexDef{IndexAlgo: "ivfflat"},
+		SourceTable: &plan.ObjectRef{},
+		QueryPayload: &plan.Expr{
+			Typ: plan.Type{Id: int32(types.T_array_float32), Width: 2},
+			Expr: &plan.Expr_Lit{Lit: &plan.Literal{
+				Value: &plan.Literal_VecVal{VecVal: string(types.ArrayToBytes([]float32{1, 2}))},
+			}},
+		},
+		CandidateLimit: plan2.MakePlan2Uint64ConstExprWithType(1),
+	}
+	scope := &Scope{Proc: proc, DataSource: &Source{
+		RuntimeFilterSpecs: []*plan.RuntimeFilterSpec{spec},
+		node:               &plan.Node{NodeType: plan.Node_INDEX_SEARCH_SCAN, IndexSearchScan: scan},
+	}}
+	readers, _, err := scope.buildReaders(&Compile{proc: proc})
+	require.Empty(t, readers)
+	require.EqualError(t, err, cause.Error())
+	require.True(t, moerr.IsMoErrCode(err, cause.ErrorCode()))
 }
 
 func TestWaitForRuntimeFiltersRejectsPassForRequiredFilter(t *testing.T) {
@@ -3550,41 +3592,34 @@ func TestWaitForRuntimeFiltersRejectsPassForRequiredFilter(t *testing.T) {
 
 func TestRequiredVectorDomainRejectsMalformedPayload(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	v := testutil.MakeInt64Vector([]int64{9}, nil, proc.Mp())
+	defer v.Free(proc.Mp())
+	data, err := v.MarshalBinary()
+	require.NoError(t, err)
+	exact, _ := testutil.RuntimeMembership(t, data)
+	bloom, err := docfilter.NewBloom(func(fn func(*vector.Vector) error) error { return fn(v) }, 1, 0, nil)
+	require.NoError(t, err)
+	defer bloom.Free()
 	for _, tc := range []struct {
-		name    string
-		oid     types.T
-		null    bool
-		card    int32
-		corrupt bool
+		name   string
+		oid    types.T
+		filter docfilter.MembershipFilter
+		card   int32
 	}{
-		{"valid", types.T_int64, false, 1, false},
-		{"wrong_type", types.T_int32, false, 1, false},
-		{"null", types.T_int64, true, 1, false},
-		{"overclaimed", types.T_int64, false, 2, false},
-		{"zero_card", types.T_int64, false, 0, false},
-		{"corrupt", types.T_int64, false, 1, true},
+		{"valid", types.T_int64, exact, 1},
+		{"wrong_type", types.T_int32, exact, 1},
+		{"not_exact", types.T_int64, bloom, 1},
+		{"missing_filter", types.T_int64, nil, 1},
+		{"zero_card", types.T_int64, exact, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			v := vector.NewVec(tc.oid.ToType(), proc.Mp())
-			defer v.Free(proc.Mp())
-			if tc.oid == types.T_int64 {
-				require.NoError(t, vector.AppendFixed(v, int64(9), tc.null, proc.Mp()))
-			} else {
-				require.NoError(t, vector.AppendFixed(v, int32(9), tc.null, proc.Mp()))
-			}
-			data, err := v.MarshalBinary()
-			require.NoError(t, err)
-			if tc.corrupt {
-				testutil.AssertInvalidRuntimeKeys(t, data[:3])
-				return
-			}
 			board := message.NewMessageBoard()
 			defer board.Reset()
 			proc.SetMessageBoard(board)
 			spec := &plan.RuntimeFilterSpec{Tag: 112, MustApply: true, UseMembershipFilter: true,
 				Expr: plan2.GetColExpr(plan.Type{Id: int32(types.T_int64)}, 1, 0)}
 			s := &Scope{Proc: proc, DataSource: &Source{RuntimeFilterSpecs: []*plan.RuntimeFilterSpec{spec}}}
-			message.SendMessage(message.RuntimeFilterMessage{Tag: spec.Tag, Typ: message.RuntimeFilter_UNIQUEJOINKEYS, Keys: testutil.RuntimeKeyPayload(t, data), Card: tc.card}, board)
+			message.SendMessage(message.RuntimeFilterMessage{Tag: spec.Tag, Typ: message.RuntimeFilter_MEMBERSHIP, Filter: tc.filter, KeyType: tc.oid, Card: tc.card}, board)
 			filters, empty, err := s.waitForRuntimeFilters(&Compile{proc: proc})
 			defer releaseRuntimeKeyFilters(filters)
 			require.False(t, empty)
@@ -3597,24 +3632,53 @@ func TestRequiredVectorDomainRejectsMalformedPayload(t *testing.T) {
 			}
 		})
 	}
+	testutil.AssertInvalidRuntimeKeys(t, data[:3])
 }
 
-func TestRequiredVectorDomainAcceptsNormalizedCharMembership(t *testing.T) {
+func TestOptionalMembershipAcceptsBloomAndReleasesShare(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	v := testutil.MakeInt64Vector([]int64{9}, nil, proc.Mp())
+	defer v.Free(proc.Mp())
+	bloom, err := docfilter.NewBloom(func(fn func(*vector.Vector) error) error { return fn(v) }, 1, 0, nil)
+	require.NoError(t, err)
+	board := message.NewMessageBoard()
+	proc.SetMessageBoard(board)
+	spec := &plan.RuntimeFilterSpec{Tag: 113, UseMembershipFilter: true,
+		Expr: plan2.GetColExpr(plan.Type{Id: int32(types.T_int64)}, 1, 0)}
+	msg := message.RuntimeFilterMessage{Tag: spec.Tag, Typ: message.RuntimeFilter_MEMBERSHIP, Filter: bloom, KeyType: types.T_int64, Card: 1}
+	msg.SetMemoryRelease(bloom.Free)
+	message.SendMessage(msg, board)
+	s := &Scope{Proc: proc, DataSource: &Source{RuntimeFilterSpecs: []*plan.RuntimeFilterSpec{spec}}}
+	filters, empty, err := s.waitForRuntimeFilters(&Compile{proc: proc})
+	require.NoError(t, err)
+	require.False(t, empty)
+	require.Len(t, filters, 1)
+	board.Reset()
+	require.True(t, filters[0].filter.Valid(), "the receipt holds its own share")
+	require.True(t, filters[0].filter.Test(types.EncodeFixed(int64(9))))
+	releaseRuntimeKeyFilters(filters)
+	require.False(t, filters[0].filter.Valid())
+}
+
+func TestRequiredVectorDomainRejectsCharBloomMembership(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	keys := vector.NewVec(types.T_varchar.ToType(), proc.Mp())
 	defer keys.Free(proc.Mp())
 	require.NoError(t, vector.AppendBytes(keys, []byte("c1      "), false, proc.Mp()))
 	data, err := keys.MarshalBinary()
 	require.NoError(t, err)
+	filter, _ := testutil.RuntimeMembership(t, data)
 	spec := &plan.RuntimeFilterSpec{
-		Expr: plan2.GetColExpr(plan.Type{Id: int32(types.T_char), Width: 8}, 1, 0),
+		MustApply: true,
+		Expr:      plan2.GetColExpr(plan.Type{Id: int32(types.T_char), Width: 8}, 1, 0),
 	}
 	err = validateRequiredVectorMembership(spec, message.RuntimeFilterMessage{
-		Typ:  message.RuntimeFilter_UNIQUEJOINKEYS,
-		Card: 1,
-		Keys: testutil.RuntimeKeyPayload(t, data),
+		Typ:     message.RuntimeFilter_MEMBERSHIP,
+		Card:    1,
+		Filter:  filter,
+		KeyType: types.T_varchar,
 	})
-	require.NoError(t, err)
+	require.ErrorContains(t, err, "not an exact set")
 }
 
 func TestWaitForRuntimeFiltersRejectsCanceledRequiredFilter(t *testing.T) {
@@ -3645,12 +3709,13 @@ func TestVectorScanMembershipFilterExtractsTypedPayload(t *testing.T) {
 	defer v.Free(proc.Mp())
 	data, err := v.MarshalBinary()
 	require.NoError(t, err)
-	payload := testutil.RuntimeKeyPayload(t, data)
+	filter, count := testutil.RuntimeMembership(t, data)
 	spec := &plan.RuntimeFilterSpec{UseMembershipFilter: true, MustApply: true}
-	membership, hasMembership, required := vectorScanMembershipFilter([]receivedRuntimeFilter{{spec: spec, data: payload}})
+	membership, card, hasMembership, required := vectorScanMembershipFilter([]receivedRuntimeFilter{{spec: spec, filter: filter, card: count}})
 	require.True(t, hasMembership)
 	require.True(t, required)
-	require.Same(t, payload, membership)
+	require.Equal(t, filter, membership)
+	require.Equal(t, uint64(4), card)
 }
 
 // noSearchTestAlgo is a registered index algorithm without a scan reader.
@@ -3742,24 +3807,24 @@ func TestBuildVectorIndexReadersRejectsIncompleteRuntimeState(t *testing.T) {
 	_, err = newScopeFor(unknownPlugin).buildVectorIndexReaders(nil, false)
 	require.ErrorContains(t, err, "is not registered")
 
-	membership, hasMembership, required := vectorScanMembershipFilter(nil)
+	membership, _, hasMembership, required := vectorScanMembershipFilter(nil)
 	require.Nil(t, membership)
 	require.False(t, hasMembership)
 	require.False(t, required)
-	membership, hasMembership, required = vectorScanMembershipFilter([]receivedRuntimeFilter{{
+	membership, _, hasMembership, required = vectorScanMembershipFilter([]receivedRuntimeFilter{{
 		spec: &plan.RuntimeFilterSpec{UseMembershipFilter: true, MustApply: true},
 		expr: &plan.Expr{},
 	}})
 	require.Nil(t, membership)
 	require.True(t, hasMembership)
 	require.True(t, required)
-	membership, hasMembership, required = vectorScanMembershipFilter([]receivedRuntimeFilter{{
+	membership, _, hasMembership, required = vectorScanMembershipFilter([]receivedRuntimeFilter{{
 		expr: &plan.Expr{Expr: &plan.Expr_F{F: &plan.Function{}}},
 	}})
 	require.Nil(t, membership)
 	require.False(t, hasMembership)
 	require.False(t, required)
-	membership, hasMembership, required = vectorScanMembershipFilter([]receivedRuntimeFilter{{
+	membership, _, hasMembership, required = vectorScanMembershipFilter([]receivedRuntimeFilter{{
 		expr: &plan.Expr{Expr: &plan.Expr_F{F: &plan.Function{Args: []*plan.Expr{
 			{}, {Expr: &plan.Expr_Vec{Vec: &plan.LiteralVec{Data: []byte{9, 8, 7}}}},
 		}}}},

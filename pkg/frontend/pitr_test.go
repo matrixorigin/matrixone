@@ -3767,35 +3767,6 @@ func Test_RestoreOtherAccount(t *testing.T) {
 	})
 }
 
-func Test_getPitrLengthAndUnit(t *testing.T) {
-	ctx := defines.AttachAccountId(context.Background(), sysAccountID)
-
-	bh := &backgroundExecTest{}
-	bh.init()
-
-	bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-	defer bhStub.Reset()
-
-	sql := getSqlForGetLengthAndUnitFmt(0, "account", "acc1", "", "")
-	bh.sql2result[sql] = newMrsForPitrRecord([][]interface{}{
-		{1, "h"},
-	})
-	length, unit, ok, err := getPitrLengthAndUnit(ctx, bh, "account", "acc1", "", "")
-	assert.NoError(t, err)
-	assert.Equal(t, int64(1), length)
-	assert.Equal(t, "h", unit)
-	assert.True(t, ok)
-
-	sql = getSqlForGetLengthAndUnitFmt(0, "database", "", "db", "")
-	bh.sql2result[sql] = newMrsForPitrRecord([][]interface{}{})
-	_, _, ok, err = getPitrLengthAndUnit(ctx, bh, "database", "", "db", "")
-	assert.NoError(t, err)
-	assert.False(t, ok)
-
-	_, _, _, err = getPitrLengthAndUnit(ctx, bh, "table", "", "", "tbl")
-	assert.Error(t, err)
-}
-
 func newPitrLifecycleTestSession(
 	t *testing.T,
 ) (*Session, *backgroundExecTest, context.Context) {
@@ -3918,6 +3889,7 @@ func TestRestorePitrPreflightsBeforeAccountCreation(t *testing.T) {
 		"select account_id, account_name, admin_name, comments from mo_catalog.mo_account {MO_TS = %d } where account_name = '%s';",
 		ts, account,
 	)
+	cdcTaskSQL := registerEmptyHistoricalCDCTasks(bh, ts, uint32(accountID))
 	showDatabasesSQL := fmt.Sprintf("show databases {MO_TS = %d}", ts)
 	createDatabaseSQL := fmt.Sprintf(
 		"select datname, dat_createsql, dat_type from mo_catalog.mo_database {MO_TS = %d} where datname = '%s' and account_id = %d",
@@ -3940,6 +3912,7 @@ func TestRestorePitrPreflightsBeforeAccountCreation(t *testing.T) {
 		TimeStamp:   timeText,
 	})
 	require.ErrorContains(t, err, "requires MORPC protocol version 75", bh.executedSQLs)
+	require.Contains(t, bh.executedSQLs, cdcTaskSQL)
 	require.Contains(t, bh.executedSQLs, createDatabaseSQL)
 	require.Contains(t, bh.executedSQLs, "rollback;")
 	require.NotContains(t, bh.executedSQLs, "commit;")
@@ -3973,6 +3946,7 @@ func TestRestorePitrPreflightsBeforeExistingAccountSideEffects(t *testing.T) {
 	bh.sql2result[accountExistsSQL] = newMrsForPitrRecord([][]interface{}{{uint64(sysAccountID)}})
 	cdcSQL := fmt.Sprintf("select attname from mo_catalog.mo_columns {MO_TS = %d} where account_id = 0 and att_database = 'mo_catalog' and att_relname = 'mo_cdc_watermark' and attname in ('source_table_id','owner_generation','pending_source_table_id','target_identity')", ts)
 	bh.sql2result[cdcSQL] = newMrsForRestoreStringRows([]string{"attname"}, [][]interface{}{{"source_table_id"}, {"owner_generation"}, {"pending_source_table_id"}, {"target_identity"}})
+	cdcTaskSQL := registerEmptyHistoricalCDCTasks(bh, ts, sysAccountID)
 	showDatabasesSQL := fmt.Sprintf("show databases {MO_TS = %d}", ts)
 	createDatabaseSQL := fmt.Sprintf(
 		"select datname, dat_createsql, dat_type from mo_catalog.mo_database {MO_TS = %d} where datname = '%s' and account_id = 0",
@@ -3990,6 +3964,7 @@ func TestRestorePitrPreflightsBeforeExistingAccountSideEffects(t *testing.T) {
 		TimeStamp: timeText,
 	})
 	require.ErrorContains(t, err, "requires MORPC protocol version 75", bh.executedSQLs)
+	require.Contains(t, bh.executedSQLs, cdcTaskSQL)
 	require.Contains(t, bh.executedSQLs, createDatabaseSQL)
 	require.Contains(t, bh.executedSQLs, "rollback;")
 	require.NotContains(t, bh.executedSQLs, "commit;")

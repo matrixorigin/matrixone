@@ -35,6 +35,8 @@ const (
 type SharedSubexpressions struct {
 	states []*memoExpressionState
 	exprs  []*plan.Expr
+	// picks are the roots' value picks (WithValuePicks).
+	picks *ValuePicks
 }
 
 // ShareCommonSubexpressions makes every structurally identical subexpression
@@ -108,6 +110,19 @@ func (s *SharedSubexpressions) Specialize(specialize func(*plan.Expr, Expression
 	}
 }
 
+// WithValuePicks makes NewBatch start picks too, the value picks the roots
+// were built with (BindValuePicks).
+func (s *SharedSubexpressions) WithValuePicks(picks *ValuePicks) *SharedSubexpressions {
+	if picks == nil {
+		return s
+	}
+	if s == nil {
+		s = &SharedSubexpressions{}
+	}
+	s.picks = picks
+	return s
+}
+
 // NewBatch forgets the shared results of the previous batch.
 func (s *SharedSubexpressions) NewBatch() {
 	if s == nil {
@@ -116,6 +131,7 @@ func (s *SharedSubexpressions) NewBatch() {
 	for _, state := range s.states {
 		state.clear()
 	}
+	s.picks.NewBatch()
 }
 
 // ResetForNextQuery resets the shared executors, which the references in the

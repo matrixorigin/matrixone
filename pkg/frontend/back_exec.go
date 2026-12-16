@@ -819,10 +819,6 @@ func executeStmtInBack(backSes *backSession,
 		if err != nil {
 			return
 		}
-		// if the droped database is the same as the one in use, database must be reseted to empty.
-		if string(st.Name) == backSes.GetDatabaseName() {
-			backSes.SetDatabaseName("")
-		}
 	}
 
 	cmpBegin = time.Now()
@@ -1206,6 +1202,7 @@ type backSession struct {
 	effectiveMatrixOneNativeMode      bool
 	hasEffectiveMatrixOneNativeMode   bool
 	forcePessimisticRC                bool
+	txnUnlockWait                     time.Duration
 	cloneSnapshotUsesBackgroundTxn    bool
 	cancelTxnCreateWithRequest        bool
 	authorizationSnapshot             *txnclient.SnapshotAdmission

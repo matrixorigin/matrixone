@@ -4,7 +4,8 @@ Ordinary CPU-only MatrixOne builds do not require Pixi or CUDA. GPU builds
 (`MO_CL_CUDA=1`) use Pixi as their only toolchain and dependency provider;
 system CUDA/Conda GPU builds are no longer supported.
 
-The Linux x86_64 profile provides CUDA 13.3, cuVS 26.10, RMM, and GCC 14
+The standalone profile provides CUDA 13.3, cuVS 26.10, RMM, and GCC 14 on
+Linux x86_64 and aarch64 (including Grace/GB10 hosts such as DGX Spark),
 without a system CUDA installation or Sirius checkout:
 
 ```sh
@@ -13,8 +14,7 @@ pixi run --frozen make -C ../.. MO_CL_CUDA=1 -j8
 ```
 
 For a combined MO/Sirius build, use Sirius's frozen `mo` Pixi environment for
-both components on Linux amd64 or arm64. The standalone profile above is amd64.
-Do not build MO under its standalone profile and Sirius under
+both components on Linux amd64 or arm64. Do not build MO under its standalone profile and Sirius under
 another prefix. The embedding bridge PR will verify that the native MO
 artifacts and Sirius SDK use the same activated prefix before packaging.
 
@@ -45,7 +45,8 @@ cd optools/gpu && pixi lock --check
 ```
 
 The helper updates MO's manifest and lock only when the shared constraints
-change; it leaves MO-only dependencies in place. If the CUDA minor version
+change, including each platform's compiler pair; it leaves MO-only
+dependencies in place. If the CUDA minor version
 changes, the helper first requests the shown `pixi workspace platform edit`
 command for MO's `__cuda` virtual package; rerun the helper after that edit.
 Build MO under both its own GPU-only profile and Sirius's single `mo` profile,

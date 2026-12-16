@@ -966,6 +966,82 @@ func TestCancellableBackgroundTxnCreationUsesRequestContext(t *testing.T) {
 	}
 }
 
+func TestBoundedUnlockBackgroundTxnCreation(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		createTimeout time.Duration
+		cancelRequest bool
+		wantErr       error
+	}{
+		{"request cancellation", 5 * time.Second, true, context.Canceled},
+		{"creation timeout", 100 * time.Millisecond, false, context.DeadlineExceeded},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			ses := newTestSession(t, ctrl)
+			defer ses.Close()
+
+			pu := getPu(ses.GetService())
+			previousClient, previousTimeout := pu.TxnClient, pu.SV.CreateTxnOpTimeout.Duration
+			t.Cleanup(func() {
+				pu.TxnClient, pu.SV.CreateTxnOpTimeout.Duration = previousClient, previousTimeout
+			})
+			pu.SV.CreateTxnOpTimeout.Duration = tc.createTimeout
+
+			reqCtx, cancel := context.WithCancel(defines.AttachAccountId(context.Background(), sysAccountID))
+			defer cancel()
+			entered := make(chan time.Time, 1)
+			txnClient := mock_frontend.NewMockTxnClient(ctrl)
+			txnClient.EXPECT().New(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
+				func(ctx context.Context, _ timestamp.Timestamp, _ ...client.TxnOption) (client.TxnOperator, error) {
+					deadline, _ := ctx.Deadline()
+					entered <- deadline
+					<-ctx.Done()
+					return nil, ctx.Err()
+				},
+			)
+			pu.TxnClient = txnClient
+
+			bh := ses.InitBackExec(nil, "", fakeDataSetFetcher2, &BackgroundExecOption{
+				forcePessimisticRC: true,
+				internalExecution:  true,
+				txnUnlockWait:      publicationTxnUnlockWait,
+			}).(*backExec)
+			defer bh.Close()
+			handler := bh.backSes.GetTxnHandler()
+			started := time.Now()
+			errC := make(chan error, 1)
+			go func() {
+				errC <- handler.createTxnOpUnsafe(&ExecCtx{reqCtx: reqCtx, ses: bh.backSes})
+			}()
+
+			select {
+			case deadline := <-entered:
+				require.False(t, deadline.Before(started.Add(tc.createTimeout)))
+				require.False(t, deadline.After(time.Now().Add(tc.createTimeout)))
+			case <-time.After(2 * time.Second):
+				t.Fatal("transaction creation did not enter txn client")
+			}
+			if tc.cancelRequest {
+				cancel()
+			}
+
+			select {
+			case err := <-errC:
+				require.ErrorIs(t, err, tc.wantErr)
+				if !tc.cancelRequest {
+					require.ErrorIs(t, err, moerr.CauseCreateTxnOpUnsafe)
+					require.NoError(t, reqCtx.Err())
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("transaction creation did not stop")
+			}
+			require.NoError(t, handler.GetTxnCtx().Err())
+			require.Nil(t, handler.GetTxn())
+		})
+	}
+}
+
 func TestPrincipalNamespaceDDLBoundsTxnCreation(t *testing.T) {
 	for _, tc := range []struct {
 		name                 string

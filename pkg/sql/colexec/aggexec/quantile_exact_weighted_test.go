@@ -62,15 +62,14 @@ func buildWeightedFixtureVecs(
 func makeWeightedExecForTest(
 	t *testing.T, mp *mpool.MPool, distinct bool,
 	valueType, weightType types.Type, level string,
-) *quantileExactWeightedExec {
+) *groupAggExec {
 	t.Helper()
 	exec, err := makeQuantileExactWeightedExec(mp,
 		AggIdOfQuantileExactWeighted, distinct,
 		[]types.Type{valueType, weightType})
 	require.NoError(t, err)
-	require.NoError(t, exec.SetExtraInformation(
-		EncodeQuantileExactWeightedConfig([]byte(level)), 0))
-	return exec.(*quantileExactWeightedExec)
+	require.NoError(t, exec.Configure(EncodeQuantileExactWeightedConfig([]byte(level))))
+	return exec.(*groupAggExec)
 }
 
 // TestQuantileExactWeightedIssueFixture proves the issue's exact weighted
@@ -106,8 +105,7 @@ func TestQuantileExactWeightedIssueFixture(t *testing.T) {
 	control, err := makeOrderedPercentileExec(mp, AggIdOfPercentileCont,
 		false, types.T_float64.ToType(), orderedPercentileContinuous)
 	require.NoError(t, err)
-	require.NoError(t, control.SetExtraInformation(
-		EncodeOrderedPercentileConfig([]byte("0.5"), false), 0))
+	require.NoError(t, control.Configure(EncodeOrderedPercentileConfig([]byte("0.5"), false)))
 	require.NoError(t, control.GroupGrow(1))
 	require.NoError(t, control.BulkFill(0, []*vector.Vector{controlVec}))
 	controlResults, err := control.Flush()
@@ -673,14 +671,10 @@ func TestQuantileExactWeightedIntermediateWireRoundTrip(t *testing.T) {
 		types.T_float64.ToType(), types.T_float64.ToType(), "0.5")
 	require.NoError(t, source.GroupGrow(1))
 	require.NoError(t, source.BulkFill(0, []*vector.Vector{values, weights}))
-	var encoded bytes.Buffer
-	require.NoError(t, source.SaveIntermediateResultOfChunk(0, &encoded))
-
 	target := makeWeightedExecForTest(t, mp, false,
 		types.T_float64.ToType(), types.T_float64.ToType(), "0.5")
 	require.NoError(t, target.GroupGrow(1))
-	require.NoError(t, target.UnmarshalFromReader(
-		bytes.NewReader(encoded.Bytes()), mp))
+	transferPartial(t, source, 0, target, mp)
 	results, err := target.Flush()
 	require.NoError(t, err)
 	require.Equal(t, 2.0, vector.GetFixedAtNoTypeCheck[float64](results[0], 0),
@@ -828,7 +822,7 @@ func fillWeightedEqualGroupInputs(
 // so a later case can cancel between groups after the large group's row is
 // already appended to the result.
 func fillWeightedFollowUpGroup(
-	t *testing.T, mp *mpool.MPool, exec *quantileExactWeightedExec,
+	t *testing.T, mp *mpool.MPool, exec *groupAggExec,
 ) {
 	t.Helper()
 	require.NoError(t, exec.GroupGrow(1))
@@ -1232,7 +1226,7 @@ func TestQuantileExactWeightedDispatchAndConfigGuards(t *testing.T) {
 	exec, err := MakeAgg(mp, AggIdOfQuantileExactWeighted, false,
 		types.T_float64.ToType(), types.T_uint64.ToType())
 	require.NoError(t, err)
-	require.Equal(t, EmptyResultNull, GetEmptyResultKind(AggIdOfQuantileExactWeighted))
+	require.Equal(t, EmptyResultNull, TraitsOf(AggIdOfQuantileExactWeighted).EmptyResult)
 	require.Equal(t, []types.Type{
 		types.T_float64.ToType(), types.T_uint64.ToType(),
 	}, nilCheckTypes(exec))
@@ -1240,10 +1234,9 @@ func TestQuantileExactWeightedDispatchAndConfigGuards(t *testing.T) {
 
 	for _, tc := range []struct {
 		name string
-		raw  any
+		raw  []byte
 	}{
 		{name: "empty", raw: []byte(nil)},
-		{name: "wrong type", raw: "0.5"},
 		{name: "out of range", raw: []byte("1.5")},
 		{name: "negative", raw: []byte("-0.5")},
 		{name: "not numeric", raw: []byte("abc")},

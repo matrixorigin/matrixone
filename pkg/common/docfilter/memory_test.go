@@ -251,7 +251,6 @@ func TestReconstructAllocationCoversWireAndLiveFilter(t *testing.T) {
 		{name: "cbitmap", tag: TagCbitmap, want: 2 * payloadBytes},
 		{name: "sorted64", tag: TagSorted64, want: payloadBytes},
 		{name: "bloom", tag: TagBloom, want: 2 * payloadBytes},
-		{name: "legacy croaring", tag: TagCRoaring, want: 32*payloadBytes + 64<<10},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got, ok := reconstructAllocationBytes(tc.tag, payload)
@@ -276,25 +275,6 @@ func TestNewSorted64ChargesConsumerForPayloadBytes(t *testing.T) {
 	require.Equal(t, int64(len(payload)-1), admission.acquired[0],
 		"Sored64 consumer must charge the payload size")
 	f.Free()
-}
-
-func TestLegacyCRoaringMemoryLeaseFollowsLastReader(t *testing.T) {
-	mp := mpool.MustNewZero()
-	v := buildIntVec(t, mp, types.T_int64.ToType(), []int64{1, 1 << 30}, nil)
-	defer v.Free(mp)
-	payload, err := BuildCRoaringBytes(v)
-	require.NoError(t, err)
-	payload = append([]byte{TagCRoaring}, payload...)
-	admission := &recordingMemoryAdmission{grant: true}
-
-	f, err := NewWithMemoryAdmission(payload, admission)
-	require.NoError(t, err)
-	require.Len(t, admission.acquired, 1)
-	shared := f.Share()
-	f.Free()
-	require.Empty(t, admission.released)
-	shared.Free()
-	require.Equal(t, admission.acquired, admission.released)
 }
 
 func TestNewDecodeFailureReleasesAdmission(t *testing.T) {

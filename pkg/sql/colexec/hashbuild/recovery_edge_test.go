@@ -53,13 +53,13 @@ func TestRecoveryArithmeticAndProjectionRejectInvalidShapes(t *testing.T) {
 		{},
 		{maxRows: -1},
 		{maxRows: 1, columns: -1},
-		{maxRows: math.MaxInt, columns: math.MaxInt, maxSelected: math.MaxUint64},
+		{maxRows: math.MaxInt, columns: math.MaxInt, rowBytes: math.MaxUint64},
 	} {
 		_, err = spillRecoveryPeak(projection)
 		require.ErrorIs(t, err, process.ErrExecutionResourceInvalid)
 	}
 	peak, err := spillRecoveryPeak(recoveryBatchProjection{
-		maxRows: 1, columns: 1, maxSelected: 1,
+		maxRows: 1, columns: 1, rowBytes: 1,
 	})
 	require.NoError(t, err)
 	require.Positive(t, peak)
@@ -74,72 +74,36 @@ func TestRecoveryArithmeticAndProjectionRejectInvalidShapes(t *testing.T) {
 	projection, err := builder.projectRetainedRecovery(empty)
 	require.NoError(t, err)
 	require.Equal(t, 1, projection.maxRows)
-	require.Zero(t, projection.maxSelected)
+	require.Zero(t, projection.rowBytes)
 
-	_, err = projectedSelectedRange(nil, 0, 0)
-	require.ErrorIs(t, err, process.ErrExecutionResourceInvalid)
-	_, err = projectedSelectedRange(empty, -1, 1)
-	require.ErrorIs(t, err, process.ErrExecutionResourceInvalid)
-	_, err = projectedSelectedRange(empty, 0, 2)
-	require.ErrorIs(t, err, process.ErrExecutionResourceInvalid)
 	withNil := batch.NewWithSize(1)
 	withNil.SetRowCount(1)
-	_, err = projectedSelectedRange(withNil, 0, 1)
+	_, err = builder.projectRetainedRecovery(withNil)
 	require.ErrorIs(t, err, process.ErrExecutionResourceInvalid)
 }
 
-func TestUnionAreaProjectionBoundaryMatrix(t *testing.T) {
+func TestSpillRecoveryBoundsSkewWithoutFlattening(t *testing.T) {
 	mp := mpool.MustNewZero()
 	defer func() { require.Zero(t, mp.CurrNB()) }()
-
-	physical, selected, err := unionBatchAreaProjection(nil, 0, 0)
-	require.NoError(t, err)
-	require.Zero(t, physical)
-	require.Zero(t, selected)
-	fixed := vector.NewVec(types.T_int64.ToType(), mp)
-	physical, selected, err = unionBatchAreaProjection(fixed, 0, 0)
-	require.NoError(t, err)
-	require.Zero(t, physical)
-	require.Zero(t, selected)
-	fixed.Free(mp)
-
 	flat := vector.NewVec(types.T_varchar.ToType(), mp)
-	for _, value := range [][]byte{
-		[]byte("inline"),
-		make([]byte, types.VarlenaInlineSize+9),
-		make([]byte, types.VarlenaInlineSize+17),
-	} {
+	defer flat.Free(mp)
+	for i := range 1024 {
+		value := []byte("inline")
+		if i == 511 {
+			value = make([]byte, 128<<10)
+		}
 		require.NoError(t, vector.AppendBytes(flat, value, false, mp))
 	}
-	_, _, err = unionBatchAreaProjection(flat, -1, 1)
-	require.ErrorIs(t, err, process.ErrExecutionResourceInvalid)
-	_, _, err = unionBatchAreaProjection(flat, 2, 2)
-	require.ErrorIs(t, err, process.ErrExecutionResourceInvalid)
-	physical, selected, err = unionBatchAreaProjection(flat, 0, 0)
+	require.Equal(t, uint64(128<<10), maxExternalValueBytes(flat))
+	dict := vector.NewVec(types.T_varchar.ToType(), mp)
+	defer dict.Free(mp)
+	ok, err := vector.EncodeDict(dict, flat, mp)
 	require.NoError(t, err)
-	require.Zero(t, physical)
-	require.Zero(t, selected)
-	physical, selected, err = unionBatchAreaProjection(flat, 1, 1)
-	require.NoError(t, err)
-	require.Positive(t, physical)
-	require.Equal(t, uint64(physical), selected)
-	physical, selected, err = unionBatchAreaProjection(flat, 0, flat.Length())
-	require.NoError(t, err)
-	require.GreaterOrEqual(t, uint64(physical), selected)
-	flat.Free(mp)
-
-	constant := vector.NewConstNull(types.T_varchar.ToType(), 0, mp)
-	_, _, err = unionBatchAreaProjection(constant, 0, 1)
-	require.ErrorIs(t, err, process.ErrExecutionResourceInvalid)
-	constant.Free(mp)
-	constant, err = vector.NewConstBytes(
-		types.T_varchar.ToType(), make([]byte, types.VarlenaInlineSize+9), 3, mp)
-	require.NoError(t, err)
-	physical, selected, err = unionBatchAreaProjection(constant, 0, 3)
-	require.NoError(t, err)
-	require.Positive(t, physical)
-	require.Equal(t, uint64(physical*3), selected)
-	constant.Free(mp)
+	require.True(t, ok)
+	require.Equal(t, uint64(128<<10), maxExternalValueBytes(dict))
+	require.True(t, dict.IsDict())
+	flat.SetNull(511)
+	require.Zero(t, maxExternalValueBytes(flat))
 }
 
 func TestSerializedRuntimeFilterBoundsNullAndAreaModes(t *testing.T) {

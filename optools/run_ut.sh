@@ -161,10 +161,11 @@ GO_TEST_BINARY_FLAGS="-ldflags=-w"
 export GOWORK=off
 
 THIRDPARTIES_INSTALL_DIR=${BUILD_WKSP}/thirdparties/install
-CGO_CFLAGS="-I${BUILD_WKSP}/cgo -I${THIRDPARTIES_INSTALL_DIR}/include"
-CGO_LDFLAGS="-Wl,-rpath,${THIRDPARTIES_INSTALL_DIR}/lib:${BUILD_WKSP}/cgo -L${THIRDPARTIES_INSTALL_DIR}/lib -L${BUILD_WKSP}/cgo -lmo -lusearch_c -lm"
-# Keep the runner's shared libraries available to tools such as setup-python's interpreter.
-LD_LIBRARY_PATH="${THIRDPARTIES_INSTALL_DIR}/lib:${BUILD_WKSP}/cgo${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+CGO_CFLAGS="-I${THIRDPARTIES_INSTALL_DIR}/include"
+CGO_LDFLAGS="-Wl,-rpath,${THIRDPARTIES_INSTALL_DIR}/lib -L${THIRDPARTIES_INSTALL_DIR}/lib -lusearch_c -lm"
+# Keep the runner's shared libraries available to tools such as setup-python's
+# interpreter. cgo/xcall puts the XCall SDK on the loader path of test processes.
+LD_LIBRARY_PATH="${THIRDPARTIES_INSTALL_DIR}/lib:${BUILD_WKSP}/cgo/xcall${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
 
 PYTHON_UDF_DEPS_DIR=""
 
@@ -222,8 +223,9 @@ if [[ -n "${MO_CL_CUDA:-}" ]] ; then
     if [[ ${MO_CL_CUDA} == "1" ]] ; then
          . "${BUILD_WKSP}/cgo/mo-gpu-env" || exit 1
          CGO_CFLAGS="${CGO_CFLAGS} ${MO_GPU_CFLAGS}"
-         CGO_LDFLAGS="${CGO_LDFLAGS} ${MO_GPU_LDFLAGS}"
-         LD_LIBRARY_PATH="${MO_GPU_RUNTIME_PATH}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+         # pkg/cuvs links cgo/cuvs/libmocuvs.so; test binaries find it here.
+         CGO_LDFLAGS="${CGO_LDFLAGS} ${MO_GPU_LDFLAGS} -Wl,-rpath,${BUILD_WKSP}/cgo/cuvs"
+         LD_LIBRARY_PATH="${BUILD_WKSP}/cgo/cuvs:${MO_GPU_RUNTIME_PATH}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
 	 TAGS="${TAGS},gpu"
     fi
 fi
@@ -3136,7 +3138,7 @@ function run_embedded_tests(){
     local prebuild_status=1
     local test_status=0
     local report_base="${CLUSTER_PREBUILD_REPORT}"
-    local prebuild_scope=${package_scope} pooled_ordinary=0
+    local prebuild_scope=${package_scope} pooled_ordinary=0 exclusive_scope=""
     local hard_timeout_seconds=0
     local package_dir=""
     local package_import=""
@@ -3165,20 +3167,25 @@ function run_embedded_tests(){
         prebuild_status=$?
         if (( prebuild_status == 125 )); then return 125; fi
     elif [[ "${OSTYPE_PREFIX}" == linux && "${UT_PARALLEL}" == 8 &&
-            "${UT_EMBEDDED_BATCHES}" == 4 && "${UT_EMBEDDED_PACKAGE_PARALLEL}" == 4 ]] &&
-        grep -Fxq "${upgrade_package}" <<< "${ordinary_scope}" &&
-        grep -Fxq "${multicn_package}" <<< "${ordinary_scope}"; then
-        local pool_safe=1 effective_go_flags
+            "${UT_EMBEDDED_BATCHES}" == 4 && "${UT_EMBEDDED_PACKAGE_PARALLEL}" == 4 ]]; then
+        # Keep unclassified owners exclusive without serializing the audited
+        # pool. Preserve ordinary_scope for fallback until the pool runs.
+        local effective_go_flags
+        prebuild_scope=""
         for package in ${ordinary_scope}; do
-            if prebuilt_race_package_is_high_footprint "${package}"; then pool_safe=0; break; fi
+            if prebuilt_race_package_is_high_footprint "${package}"; then
+                exclusive_scope+="${exclusive_scope:+$'\n'}${package}"
+            else
+                prebuild_scope+="${prebuild_scope:+$'\n'}${package}"
+            fi
         done
         # Prebuilt binaries must not bypass caller-supplied Go selection flags.
-        effective_go_flags=$(go env GOFLAGS 2>/dev/null) || pool_safe=0
-        if [[ -n "${GOFLAGS:-}" || -n "${effective_go_flags:-}" ]]; then pool_safe=0; fi
-        if (( pool_safe )); then
-            # Start the other long package first; the existing dispatcher then
-            # shares four slots between it, upgrade batches and remaining work.
-            prebuild_scope="${multicn_package}"$'\n'"$(remove_packages_from_scope "${ordinary_scope}" "${multicn_package}")"
+        if grep -Fxq "${upgrade_package}" <<< "${prebuild_scope}" &&
+            grep -Fxq "${multicn_package}" <<< "${prebuild_scope}" &&
+            [[ -z "${GOFLAGS:-}" ]] && effective_go_flags=$(go env GOFLAGS 2>/dev/null) &&
+            [[ -z "${effective_go_flags}" ]]; then
+            # Start multicn first alongside the upgrade batches.
+            prebuild_scope="${multicn_package}"$'\n'"$(remove_packages_from_scope "${prebuild_scope}" "${multicn_package}")"
             # Link the audited packages in the same bounded wave. They keep
             # their separate execution phases and per-package deadlines.
             build_scope=${prebuild_scope}
@@ -3249,7 +3256,7 @@ function run_embedded_tests(){
             cleanup_embedded_prebuild || return 1
             return "${test_status}"
         fi
-        ordinary_scope=""
+        ordinary_scope=${exclusive_scope}
     elif [[ -n "${report_base}" ]]; then
         logger "WRN" "embedded prebuild failed with status ${prebuild_status}; use the authoritative complete-scope go test"
         cleanup_embedded_prebuild || return 1
@@ -3279,8 +3286,9 @@ function run_embedded_tests(){
             env ${ordinary_env[@]+"${ordinary_env[@]}"} LD_LIBRARY_PATH="${LD_LIBRARY_PATH}" CGO_CFLAGS="${CGO_CFLAGS}" CGO_LDFLAGS="${CGO_LDFLAGS}" \
             go test ${GO_MODULE_MODE} "${GO_RACE_TEST_FLAGS[@]}" -short -v -json -tags "${TAGS}" \
             -p "${ordinary_parallel}" -timeout "${UT_TIMEOUT}m" ${ordinary_scope}
-        test_status=$?
-        if (( test_status == 125 )); then return 125; fi
+        package_status=$?
+        if (( package_status == 125 )); then return 125; fi
+        if (( package_status != 0 )); then test_status=${package_status}; fi
     fi
     for package in ${batched_packages[@]+"${batched_packages[@]}"}; do
         # Publish ownership only after the preceding command has joined. Its
@@ -3498,16 +3506,16 @@ function run_tests(){
         return 0
     fi
 
-    # Compile and link a CGo-transitive package through the same deterministic
-    # CPU wrapper documented for local development. This catches drift between
-    # libmo's declared native dependencies and the wrapper before the full UT
-    # matrix obscures it among unrelated package output. GPU builds have a
+    # Link a CGo package and run its search through the XCall SDK with the
+    # same deterministic CPU wrapper documented for local development. This
+    # catches drift between the native build and the wrapper before the full
+    # UT matrix obscures it among unrelated package output. GPU builds have a
     # separate, explicit CUDA/cuVS link contract.
     if [[ "${MO_CL_CUDA:-0}" != "1" ]]; then
         logger "INF" "Smoke test the deterministic CGo test wrapper"
         mark_ut_stage "build" "CGo wrapper smoke test" start
         if ! .agents/skills/mo-dev/scripts/mo-cgo-test \
-            -count=1 -timeout=120s ./optools/testdata/mo_cgo_transitive; then
+            -count=1 -timeout=120s ./pkg/vectorindex/usearchex; then
             logger "ERR" "Deterministic CGo test wrapper smoke failed"
             mark_ut_stage "build" "CGo wrapper smoke test" finish 1
             UT_TEST_STATUS=1

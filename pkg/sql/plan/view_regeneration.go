@@ -15,6 +15,8 @@
 package plan
 
 import (
+	"context"
+
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/defines"
@@ -71,9 +73,33 @@ type viewRegenerationContext struct {
 	parserSQLMode                   string
 	lowerCaseTableNames             int64
 	powerNullOnNonFinite            bool
+	radixMagnitude                  bool
 	publishedViewSource             PublishedViewSource
 	publishedViewSubscription       *SubscriptionMeta
 	publishedViewInPublisherCatalog bool
+	legacyCTEScope                  bool
+	restoredLegacy                  restoredViewDefinition
+}
+
+func (c *viewRegenerationContext) unwrapCompilerContext() CompilerContext { return c.CompilerContext }
+
+// GetContext is the view-facing scoped getter: it exposes the authored
+// generation's ambient - the released legacy masked-CTE scope for a
+// marker-free definition and the restored released-definition metadata -
+// as soon as the wrapper is constructed, before any inference dance
+// publishes its own binding. The inference dance in bindViewColumnInference
+// composes the same ambients into its published binding and saves/restores
+// the UNDERLYING owner's exact context, so the caller-object contracts of
+// power publish/restore hold unchanged alongside this one.
+func (c *viewRegenerationContext) GetContext() context.Context {
+	binding := c.CompilerContext.GetContext()
+	if c.legacyCTEScope {
+		binding = defines.WithLegacyViewCTEScope(binding)
+	}
+	if c.restoredLegacy.definition != "" {
+		return context.WithValue(binding, restoredViewDefinitionKey{}, c.restoredLegacy)
+	}
+	return binding
 }
 
 // Use the error-returning catalog lookup rather than DatabaseExists: the
@@ -309,6 +335,14 @@ func parsePersistedViewDefinition(
 		parserSQLMode:        parserSQLMode,
 		lowerCaseTableNames:  lowerCaseTableNames,
 		powerNullOnNonFinite: viewData.PowerNullOnNonFinite,
+		radixMagnitude:       viewData.RadixMagnitude,
+		legacyCTEScope:       viewData.CTEScopeProtocol == nil,
+	}
+	regenerationCtx.restoredLegacy = restoredViewDefinition{
+		database:   viewDatabase,
+		name:       viewName,
+		definition: persistedViewData,
+		createSQL:  viewData.Stmt,
 	}
 	parsed.ctx, parsed.data = regenerationCtx, viewData
 	parsed.selectStmt, parsed.columnNames = selectStmt, columnNames

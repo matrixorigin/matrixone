@@ -25,6 +25,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/perfcounter"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/group"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/table_scan"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/util/resource"
@@ -59,7 +60,7 @@ func TestCheckAggOptimize_CountNotNull(t *testing.T) {
 					{
 						Expr: &plan.Expr_F{
 							F: &plan.Function{
-								Func: &plan.ObjectRef{ObjName: "count"},
+								Func: testAggObjectRef("count"),
 								Args: []*plan.Expr{
 									{
 										Expr: &plan.Expr_Col{
@@ -84,7 +85,7 @@ func TestCheckAggOptimize_CountNotNull(t *testing.T) {
 					{
 						Expr: &plan.Expr_F{
 							F: &plan.Function{
-								Func: &plan.ObjectRef{ObjName: "count"},
+								Func: testAggObjectRef("count"),
 								Args: []*plan.Expr{
 									{Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_I64Val{I64Val: 1}}}},
 								},
@@ -110,7 +111,7 @@ func TestCheckAggOptimize_CountNotNull(t *testing.T) {
 					{
 						Expr: &plan.Expr_F{
 							F: &plan.Function{
-								Func: &plan.ObjectRef{ObjName: "count"},
+								Func: testAggObjectRef("count"),
 								Args: []*plan.Expr{
 									{
 										Expr: &plan.Expr_Col{
@@ -135,7 +136,7 @@ func TestCheckAggOptimize_CountNotNull(t *testing.T) {
 					{
 						Expr: &plan.Expr_F{
 							F: &plan.Function{
-								Func: &plan.ObjectRef{ObjName: "count"},
+								Func: testAggObjectRef("count"),
 								Args: []*plan.Expr{
 									{Expr: &plan.Expr_Lit{Lit: &plan.Literal{Isnull: true}}},
 								},
@@ -160,10 +161,7 @@ func TestCheckAggOptimize_CountNotNull(t *testing.T) {
 					{
 						Expr: &plan.Expr_F{
 							F: &plan.Function{
-								Func: &plan.ObjectRef{
-									ObjName: "count",
-									Obj:     0,
-								},
+								Func: testAggObjectRef("count"),
 								Args: []*plan.Expr{
 									{
 										Expr: &plan.Expr_Col{
@@ -257,9 +255,17 @@ func zmAggConstExpr() *plan.Expr {
 
 func zmAggFuncExpr(name string, arg *plan.Expr, obj int64) *plan.Expr {
 	return &plan.Expr{Expr: &plan.Expr_F{F: &plan.Function{
-		Func: &plan.ObjectRef{ObjName: name, Obj: obj},
+		Func: zmAggObjectRef(name, obj),
 		Args: []*plan.Expr{arg},
 	}}}
+}
+
+// zmAggObjectRef keeps an explicit id and otherwise takes the name's.
+func zmAggObjectRef(name string, obj int64) *plan.ObjectRef {
+	if obj == 0 {
+		return testAggObjectRef(name)
+	}
+	return &plan.ObjectRef{ObjName: name, Obj: obj}
 }
 
 func TestCheckAggOptimize_ZmMinMaxEligibility(t *testing.T) {
@@ -549,7 +555,12 @@ func TestScopeAggOptimizeDeclinesWholeNode(t *testing.T) {
 			require.Equal(t, 2, data.DataCnt())
 
 			node := zmAggNode(tt.cols, tt.aggs...)
+			groupOp := &group.Group{}
+			groupOp.AppendChild(&table_scan.TableScan{})
+			merge := &group.MergeGroup{}
+			merge.AppendChild(groupOp)
 			s := &Scope{
+				RootOp:     merge,
 				DataSource: &Source{node: node},
 				NodeInfo:   engine.Node{Mcpu: 1, Data: data},
 			}
@@ -560,7 +571,8 @@ func TestScopeAggOptimizeDeclinesWholeNode(t *testing.T) {
 			require.Same(t, data, s.NodeInfo.Data, "declined node must keep the exact relation data")
 			require.Equal(t, 2, s.NodeInfo.Data.DataCnt())
 			require.False(t, s.StarCountOnly)
-			require.Nil(t, s.StarCountMergeGroup)
+			require.Nil(t, merge.PartialResults)
+			require.Nil(t, merge.PartialResultTypes)
 			require.Zero(t, rel.rangesCalls, "no range collection on a declined node")
 			require.Zero(t, rel.buildReadersCalls, "no reader construction on a declined node")
 
@@ -571,6 +583,18 @@ func TestScopeAggOptimizeDeclinesWholeNode(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestIssue34689ReuseClearsPreviousSnapshot(t *testing.T) {
+	// The next snapshot can scan rows without installing replacement partials.
+	merge := &group.MergeGroup{
+		PartialResults:     []any{types.Decimal64(42), int64(2)},
+		PartialResultTypes: []types.T{types.T_decimal64, types.T_int64},
+	}
+	scope := &Scope{RootOp: merge}
+	require.NoError(t, scope.resetForReuse(&Compile{}))
+	require.Nil(t, merge.PartialResults)
+	require.Nil(t, merge.PartialResultTypes)
 }
 
 func TestScopeAggOptimizeWithSeparateAggregateKeepsInput(t *testing.T) {

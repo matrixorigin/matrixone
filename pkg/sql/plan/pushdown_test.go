@@ -29,6 +29,45 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestPushdownVolatileSourceSteps(t *testing.T) {
+	ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
+	producer := &plan.Node{NodeType: plan.Node_FILTER, Children: []int32{1}}
+	builder := &QueryBuilder{qry: &plan.Query{
+		Steps: []int32{2, 3},
+		Nodes: []*plan.Node{
+			{NodeType: plan.Node_JOIN, Children: []int32{1, 4}},
+			{NodeType: plan.Node_RECURSIVE_SCAN, SourceStep: []int32{0}},
+			{NodeType: plan.Node_RECURSIVE_CTE, SourceStep: []int32{1}},
+			producer,
+			{NodeType: plan.Node_SINK_SCAN, SourceStep: []int32{0}},
+		},
+	}}
+	require.False(t, builder.planSubtreeContainsVolatile(0, nil))
+	producer.FilterList = []*plan.Expr{makeVolatileJoinFilter(t, ctx, nil)}
+	require.True(t, builder.planSubtreeContainsVolatile(0, nil))
+}
+
+func TestVolatileWindowExpressions(t *testing.T) {
+	ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
+	volatile := makeVolatileJoinFilter(t, ctx, nil).GetF().Args[0]
+	stable := makePlan2Float64ConstExprWithType(1)
+	for _, tc := range []struct {
+		name   string
+		window *plan.WindowSpec
+	}{
+		{"argument", &plan.WindowSpec{WindowFunc: volatile}},
+		{"partition", &plan.WindowSpec{WindowFunc: stable, PartitionBy: []*plan.Expr{volatile}}},
+		{"order", &plan.WindowSpec{WindowFunc: stable, OrderBy: []*plan.OrderBySpec{{Expr: volatile}}}},
+		{"frame start", &plan.WindowSpec{WindowFunc: stable, Frame: &plan.FrameClause{Start: &plan.FrameBound{Val: volatile}}}},
+		{"frame end", &plan.WindowSpec{WindowFunc: stable, Frame: &plan.FrameClause{End: &plan.FrameBound{Val: volatile}}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.True(t, ContainsVolatileFunction(&plan.Expr{Expr: &plan.Expr_W{W: tc.window}}))
+		})
+	}
+	require.False(t, ContainsVolatileFunction(&plan.Expr{Expr: &plan.Expr_W{W: &plan.WindowSpec{WindowFunc: stable}}}))
+}
+
 func makeVolatileJoinFilter(t *testing.T, ctx *MockCompilerContext, tag *int32) *plan.Expr {
 	t.Helper()
 	randFn, err := function.GetFunctionByName(context.Background(), "rand", nil)
@@ -1094,7 +1133,7 @@ func TestBarrierFilterIsFilterPushdownBoundary(t *testing.T) {
 	parentFilter := DeepCopyExpr(barrierExpr)
 	builder.qry.Nodes = []*plan.Node{
 		{
-			NodeType:    plan.Node_PRE_INSERT,
+			NodeType:    plan.Node_TABLE_SCAN,
 			BindingTags: []int32{tag},
 			ProjectList: []*plan.Expr{DeepCopyExpr(barrierExpr)},
 		},
@@ -1103,7 +1142,6 @@ func TestBarrierFilterIsFilterPushdownBoundary(t *testing.T) {
 			Children:        []int32{0},
 			FilterList:      []*plan.Expr{barrierExpr},
 			FilterIsBarrier: true,
-			Limit:           MakePlan2Uint64ConstExprWithType(1),
 		},
 	}
 
@@ -1112,6 +1150,11 @@ func TestBarrierFilterIsFilterPushdownBoundary(t *testing.T) {
 	require.Equal(t, []*plan.Expr{parentFilter}, cantPushdown)
 	require.Equal(t, []*plan.Expr{barrierExpr}, builder.qry.Nodes[1].FilterList)
 	require.Empty(t, builder.qry.Nodes[0].FilterList)
+
+	builder.qry.Nodes[1].FilterIsBarrier = false
+	_, cantPushdown = builder.pushdownFilters(1, []*plan.Expr{parentFilter}, false)
+	require.Empty(t, cantPushdown)
+	require.Contains(t, builder.qry.Nodes[0].FilterList, parentFilter)
 }
 
 func TestDedupUpdateIsFilterPushdownBoundary(t *testing.T) {

@@ -26,14 +26,13 @@ import (
 	"github.com/google/uuid"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/cnservice/cnclient"
-	"github.com/matrixorigin/matrixone/pkg/common/hashmap/keycodec"
+	"github.com/matrixorigin/matrixone/pkg/common/docfilter"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/common/reuse"
 	"github.com/matrixorigin/matrixone/pkg/common/runtime"
 	commonutil "github.com/matrixorigin/matrixone/pkg/common/util"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
-	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	indexplugin "github.com/matrixorigin/matrixone/pkg/indexplugin"
@@ -60,6 +59,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/vectorscan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/window"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/sql/util"
 	metricv2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
 	"github.com/matrixorigin/matrixone/pkg/util/trace/impl/motrace/statistic"
@@ -297,8 +297,13 @@ func (s *Scope) resetForReuse(c *Compile) (err error) {
 	s.resourceExecutedLocally = false
 
 	if err = vm.HandleAllOp(s.RootOp, func(parentOp vm.Operator, op vm.Operator) error {
-		if op.OpType() == vm.Output {
-			op.(*output.Output).Func = c.resultWriter()
+		switch op := op.(type) {
+		case *output.Output:
+			op.Func = c.resultWriter()
+		case *group.MergeGroup:
+			// A scan fallback on the next snapshot may not install new partials.
+			op.PartialResults = nil
+			op.PartialResultTypes = nil
 		}
 		return nil
 	}); err != nil {
@@ -330,9 +335,6 @@ func (s *Scope) resetForReuse(c *Compile) (err error) {
 
 	// Reset StarCount cache so next run re-executes StarCount with new snapshot.
 	s.StarCountOnly = false
-	if s.StarCountMergeGroup != nil {
-		s.StarCountMergeGroup.PartialResults = nil
-	}
 
 	return nil
 }
@@ -1352,9 +1354,10 @@ func localRangesPolicy(node *plan.Node, cnidx int32) engine.DataCollectPolicy {
 }
 
 type receivedRuntimeFilter struct {
-	spec *plan.RuntimeFilterSpec
-	expr *plan.Expr
-	data *keycodec.KeyPayload
+	spec   *plan.RuntimeFilterSpec
+	expr   *plan.Expr
+	filter docfilter.MembershipFilter
+	card   uint64
 }
 
 func (s *Scope) waitForRuntimeFilters(c *Compile) (out []receivedRuntimeFilter, empty bool, retErr error) {
@@ -1388,16 +1391,11 @@ func (s *Scope) waitForRuntimeFilters(c *Compile) (out []receivedRuntimeFilter, 
 				if !ok {
 					panic("expect runtime filter message, receive unknown message!")
 				}
-				var keyGuard *keycodec.KeyPayload
-				if msg.Typ == message.RuntimeFilter_UNIQUEJOINKEYS && msg.Keys != nil {
-					if !msg.Keys.Retain() {
-						return nil, false, moerr.NewInvalidStateNoCtx("runtime keys were released before receipt")
-					}
-					keyGuard = msg.Keys
+				if msg.BuildError != nil {
+					return nil, false, msg.BuildError.AsError()
 				}
 				if spec.MustApply && spec.UseMembershipFilter {
 					if err := validateRequiredVectorMembership(spec, msg); err != nil {
-						keyGuard.Release()
 						return nil, false, err
 					}
 				}
@@ -1414,26 +1412,25 @@ func (s *Scope) waitForRuntimeFilters(c *Compile) (out []receivedRuntimeFilter, 
 					inExpr := util.MakeInExpr(c.proc.Ctx, spec.Expr, msg.Card, msg.Data, spec.MatchPrefix)
 					runtimeFilters = append(runtimeFilters, receivedRuntimeFilter{spec: spec, expr: inExpr})
 					requiredSatisfied = true
-				case message.RuntimeFilter_UNIQUEJOINKEYS:
+				case message.RuntimeFilter_MEMBERSHIP:
 					if spec.UseMembershipFilter {
-						if spec.MustApply && msg.Keys == nil {
-							return nil, false, moerr.NewInternalErrorf(
-								c.proc.Ctx, "required runtime filter %d has an empty key payload", spec.Tag)
-						}
-						if msg.Keys == nil {
+						if msg.Filter == nil {
 							continue
 						}
+						filter := docfilter.TryShare(msg.Filter)
+						if filter == nil {
+							return nil, false, moerr.NewInvalidStateNoCtx("runtime membership filter was released before receipt")
+						}
 						runtimeFilters = append(runtimeFilters, receivedRuntimeFilter{
-							spec: spec,
-							data: msg.Keys,
+							spec:   spec,
+							filter: filter,
+							card:   uint64(msg.Card),
 						})
 						requiredSatisfied = true
-						keyGuard = nil // ownership transferred to runtimeFilters
 					}
 
 					// TODO: implement BETWEEN expression
 				}
-				keyGuard.Release()
 			}
 			if spec.MustApply && !requiredSatisfied {
 				return nil, false, moerr.NewInternalErrorf(
@@ -1450,24 +1447,21 @@ func validateRequiredVectorMembership(spec *plan.RuntimeFilterSpec, msg message.
 		// The caller handles terminal DROP and rejects required PASS.
 		return nil
 	}
-	if msg.Typ != message.RuntimeFilter_UNIQUEJOINKEYS || msg.Card <= 0 || spec.Expr == nil {
+	if msg.Typ != message.RuntimeFilter_MEMBERSHIP || msg.Card <= 0 || spec.Expr == nil {
 		return moerr.NewInvalidStateNoCtx("required vector membership is unavailable or malformed")
 	}
-	if msg.Keys == nil || msg.Keys.Rows() != uint64(msg.Card) ||
-		!types.MembershipKeyTypeCompatible(msg.Keys.Type().Oid, types.T(spec.Expr.Typ.Id)) {
-		return moerr.NewInvalidStateNoCtx("required vector membership has invalid cardinality or key type")
+	if msg.Filter == nil || !msg.Filter.Valid() || !msg.Filter.Exact() ||
+		!types.MembershipKeyTypeCompatible(msg.KeyType, types.T(spec.Expr.Typ.Id)) {
+		return moerr.NewInvalidStateNoCtx("required vector membership is not an exact set of the key type")
 	}
-	return msg.Keys.Visit(context.Background(), func(v *vector.Vector) error {
-		if v.HasNull() {
-			return moerr.NewInvalidStateNoCtx("required vector membership contains NULL")
-		}
-		return nil
-	})
+	return nil
 }
 
 func releaseRuntimeKeyFilters(filters []receivedRuntimeFilter) {
 	for _, filter := range filters {
-		filter.data.Release()
+		if filter.filter != nil {
+			filter.filter.Free()
+		}
 	}
 }
 
@@ -1848,8 +1842,7 @@ func isSingleStarCountNoFilterNoGroupBy(node *plan.Node) bool {
 	if node == nil || len(node.AggList) != 1 || len(node.FilterList) != 0 || len(node.GroupBy) != 0 {
 		return false
 	}
-	agg, ok := node.AggList[0].Expr.(*plan.Expr_F)
-	return ok && agg.F.Func.ObjName == "starcount"
+	return plan2.IsBuiltinFunction(node.AggList[0].GetF(), function.STARCOUNT)
 }
 
 func (s *Scope) aggOptimize(c *Compile, rel engine.Relation, ctx context.Context) error {
@@ -1895,7 +1888,6 @@ func (s *Scope) aggOptimize(c *Compile, rel engine.Relation, ctx context.Context
 						s.NodeInfo.Data = remaining
 						mergeGroup.PartialResults = []any{rows}
 						mergeGroup.PartialResultTypes = []types.T{types.T_int64}
-						s.StarCountMergeGroup = mergeGroup
 						if onSealedRows != nil {
 							onSealedRows(rows)
 						}
@@ -1919,7 +1911,6 @@ func (s *Scope) aggOptimize(c *Compile, rel engine.Relation, ctx context.Context
 				partialResultTypes := []types.T{types.T_int64}
 				mergeGroup.PartialResults = partialResults
 				mergeGroup.PartialResultTypes = partialResultTypes
-				s.StarCountMergeGroup = mergeGroup
 				s.StarCountOnly = true
 				return nil
 			}
@@ -2144,7 +2135,7 @@ func (s *Scope) buildReaders(c *Compile) (readers []engine.Reader, cutoffDataSup
 		crs := new(perfcounter.CounterSet)
 		newCtx := perfcounter.AttachS3RequestKey(ctx, crs)
 
-		hint := engine.FilterHint{}
+		hint := engine.FilterHint{AllowReplayFilter: s.DataSource.allowReplayFilter}
 		// Pass runtime membership filter bytes to reader via FilterHint (for fulltext index table).
 		if n := s.DataSource.node; n != nil && n.TableDef != nil &&
 			catalog.IsFullTextIndexTableType(n.TableDef.TableType, n.TableDef.Name) {
@@ -2203,7 +2194,7 @@ func (s *Scope) buildReaders(c *Compile) (readers []engine.Reader, cutoffDataSup
 		crs := new(perfcounter.CounterSet)
 		newCtx := perfcounter.AttachS3RequestKey(ctx, crs)
 
-		hint := engine.FilterHint{}
+		hint := engine.FilterHint{AllowReplayFilter: s.DataSource.allowReplayFilter}
 		// Pass runtime membership filter bytes to reader via FilterHint (for fulltext index table).
 		if n := s.DataSource.node; n != nil && n.TableDef != nil &&
 			catalog.IsFullTextIndexTableType(n.TableDef.TableType, n.TableDef.Name) {
@@ -2275,7 +2266,7 @@ func (s *Scope) buildVectorIndexReaders(runtimeFilters []receivedRuntimeFilter, 
 		return nil, moerr.NewNotSupportedNoCtxf("vector index algorithm %q has no scan reader", spec.GetIndex().GetIndexAlgo())
 	}
 
-	membership, hasMembership, membershipRequired := vectorScanMembershipFilter(runtimeFilters)
+	membership, membershipCount, hasMembership, membershipRequired := vectorScanMembershipFilter(runtimeFilters)
 	currentSnapshot := timestamp.Timestamp{}
 	if s.Proc != nil && s.Proc.GetTxnOperator() != nil {
 		currentSnapshot = s.Proc.GetTxnOperator().Txn().SnapshotTS
@@ -2288,7 +2279,7 @@ func (s *Scope) buildVectorIndexReaders(runtimeFilters []receivedRuntimeFilter, 
 	}
 	identity.IsRemote = s.IsRemote
 	req, hasQuery, err := vectorscan.RequestFromScalar(
-		spec, identity, membership, hasMembership, membershipRequired)
+		spec, identity, membership, membershipCount, hasMembership, membershipRequired)
 	if err != nil {
 		return nil, err
 	}
@@ -2347,13 +2338,13 @@ func emptyScanReaders(count int) []engine.Reader {
 	return readers
 }
 
-func vectorScanMembershipFilter(runtimeFilters []receivedRuntimeFilter) (*keycodec.KeyPayload, bool, bool) {
+func vectorScanMembershipFilter(runtimeFilters []receivedRuntimeFilter) (docfilter.MembershipFilter, uint64, bool, bool) {
 	for _, filter := range runtimeFilters {
 		if filter.spec != nil && filter.spec.UseMembershipFilter {
-			return filter.data, true, filter.spec.MustApply
+			return filter.filter, filter.card, true, filter.spec.MustApply
 		}
 	}
-	return nil, false, false
+	return nil, 0, false, false
 }
 
 func (s Scope) TypeName() string {

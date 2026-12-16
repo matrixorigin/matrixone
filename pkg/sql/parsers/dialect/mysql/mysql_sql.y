@@ -239,6 +239,7 @@ func makeWindowSpec(refName *tree.CStr, partitionBy tree.Exprs, orderBy tree.Ord
     tableNames tree.TableNames
     columnTableDef *tree.ColumnTableDef
     tableOption tree.TableOption
+    charsetNameOrigin tree.CharsetNameOrigin
     tableOptions []tree.TableOption
     tableExprs tree.TableExprs
     tableExpr tree.TableExpr
@@ -274,6 +275,11 @@ func makeWindowSpec(refName *tree.CStr, partitionBy tree.Exprs, orderBy tree.Ord
     funcArgs tree.FunctionArgs
     funcArgDecl *tree.FunctionArgDecl
     funcReturn *tree.ReturnType
+    aggOptions *tree.AggregateOptions
+    aggFuncRef *tree.AggregateFuncRef
+    typeRefs []tree.ResolvableTypeReference
+    funcReturnColumn *tree.ReturnColumn
+    funcReturnColumns []*tree.ReturnColumn
     pythonFunctionOptions tree.PythonFunctionOptions
 
     procName *tree.ProcedureName
@@ -760,6 +766,10 @@ func makeWindowSpec(refName *tree.CStr, partitionBy tree.Exprs, orderBy tree.Ord
 // python udf
 %token <str> HANDLER
 
+// user-defined aggregates
+%token <str> AGGREGATE SFUNC STYPE COMBINEFUNC FINALFUNC INITCOND
+%token <str> MSFUNC MINVFUNC MSTYPE MFINALFUNC MINITCOND
+
 // Sample Related.
 %token <str> PERCENT SAMPLE
 
@@ -859,7 +869,7 @@ func makeWindowSpec(refName *tree.CStr, partitionBy tree.Exprs, orderBy tree.Ord
 %type <str> comment_opt view_list_opt view_opt security_opt view_tail check_type ctas_conflict_opt ctas_conflict_required
 %type <str> iceberg_namespace_value iceberg_option_key iceberg_option_value iceberg_ref_name
 %type <subscriptionOption> subscription_opt
-%type <accountsSetOption> alter_publication_accounts_opt create_publication_accounts
+%type <accountsSetOption> alter_publication_accounts_opt create_publication_accounts query_publication_accounts
 %type <str> alter_publication_db_name_opt
 %type <statement> branch_stmt
 %type <toAccountOpt> to_account_opt
@@ -925,7 +935,15 @@ func makeWindowSpec(refName *tree.CStr, partitionBy tree.Exprs, orderBy tree.Ord
 %type <funcArgs> func_args_list_opt func_args_list
 %type <funcArg> func_arg
 %type <funcArgDecl> func_arg_decl
-%type <funcReturn> func_return
+%type <aggOptions> aggregate_option_list aggregate_option
+%type <aggFuncRef> aggregate_func_ref
+%type <typeRefs> aggregate_stype_list
+%type <exprs> aggregate_init_list
+%type <expr> aggregate_init_value
+%type <statement> create_aggregate_stmt drop_aggregate_stmt
+%type <funcReturn> func_return func_return_list func_return_value
+%type <funcReturnColumn> func_return_column
+%type <funcReturnColumns> func_return_column_list
 %type <boolVal> func_body_import internal_opt
 %type <str> func_lang extension_lang extension_name func_null_policy func_mode
 %type <pythonFunctionOptions> func_python_options_opt
@@ -968,6 +986,8 @@ func makeWindowSpec(refName *tree.CStr, partitionBy tree.Exprs, orderBy tree.Ord
 %type <foreignTableOption> foreign_option
 %type <str> foreign_engine_kind
 %type <str> charset_name storage_opt collate_name column_format storage_media algorithm_type able_type space_type lock_type with_type rename_type algorithm_type_2 load_charset
+%type <charsetNameOrigin> table_charset_name
+%type <str> table_charset_bare_ident
 %type <rowFormatType> row_format_options
 %type <int64Val> field_length_opt max_file_size_opt
 %type <matchType> match match_opt
@@ -1004,7 +1024,7 @@ func makeWindowSpec(refName *tree.CStr, partitionBy tree.Exprs, orderBy tree.Ord
 %type <funcExpr> function_call_window
 %type <expr> sample_function_expr
 
-%type <unresolvedName> column_name column_name_unresolved normal_ident
+%type <unresolvedName> column_name column_name_unresolved column_decl_name normal_ident
 %type <strs> enum_values force_quote_opt force_quote_list infile_or_s3_param infile_or_s3_params credentialsparams credentialsparam create_cdc_opt create_cdc_opts
 %type <str> charset_keyword db_name db_name_opt
 %type <str> backup_type_opt backup_timestamp_opt
@@ -1012,7 +1032,7 @@ func makeWindowSpec(refName *tree.CStr, partitionBy tree.Exprs, orderBy tree.Ord
 %type <str> non_reserved_keyword
 %type <str> equal_opt column_keyword_opt
 %type <str> as_opt_id name_string
-%type <cstr> ident as_name_opt db_name_ident
+%type <cstr> ident as_name_opt db_name_ident ident_or_end
 %type <str> table_alias explain_sym prepare_sym deallocate_sym stmt_name reset_sym
 %type <unresolvedObjectName> unresolved_object_name table_column_name
 %type <unresolvedObjectName> table_name_unresolved
@@ -1076,6 +1096,9 @@ func makeWindowSpec(refName *tree.CStr, partitionBy tree.Exprs, orderBy tree.Ord
 %type <privilegeType> priv_type
 %type <privilegeLevel> priv_level
 %type <unresolveNames> column_name_list
+%type <unresolveNames> partition_column_name_list
+%type <unresolveNames> include_decl_name_list
+%type <unresolveNames> cluster_decl_name_list
 %type <partitionOption> partition_by_opt
 %type <clusterByOption> cluster_by_opt
 %type <partitionBy> partition_method sub_partition_method sub_partition_opt
@@ -1595,6 +1618,8 @@ snapshot_object_opt:
         $$ = tree.ObjectInfo{
             SLevel: spLevel,
             ObjName: tree.Identifier($2.Compare() + "." + $3.Compare()),
+            DatabaseName: tree.Identifier($2.Compare()),
+            TableName: tree.Identifier($3.Compare()),
         }
     }
 |   TABLE ident ident FROM ident PUBLICATION ident
@@ -1605,6 +1630,8 @@ snapshot_object_opt:
         $$ = tree.ObjectInfo{
             SLevel: spLevel,
             ObjName: tree.Identifier($2.Compare() + "." + $3.Compare()),
+            DatabaseName: tree.Identifier($2.Compare()),
+            TableName: tree.Identifier($3.Compare()),
             AccountName: tree.Identifier($5.Compare()),
             PubName: tree.Identifier($7.Compare()),
         }
@@ -2321,6 +2348,10 @@ normal_ident:
         tblNameCStr := yylex.(*Lexer).GetDbOrTblNameCStr($3.Origin())
         $$ = tree.NewUnresolvedName(dbNameCStr, tblNameCStr, $5)
     }
+|   END
+    {
+        $$ = tree.NewUnresolvedName(tree.NewCStr($1, 1))
+    }
 
 columns_or_variable_list_opt:
     {
@@ -2356,7 +2387,7 @@ columns_or_variable_list:
     }
 
 columns_or_variable:
-    column_name_unresolved
+    column_decl_name
     {
         $$ = $1
     }
@@ -3738,6 +3769,15 @@ update_value:
     {
         $$ = &tree.UpdateExpr{Names: []*tree.UnresolvedName{$1}, Expr: $3}
     }
+|   END '=' expr_or_default
+    {
+        $$ = &tree.UpdateExpr{
+            Names: []*tree.UnresolvedName{
+                tree.NewUnresolvedName(tree.NewCStr($1, 1)),
+            },
+            Expr: $3,
+        }
+    }
 
 lock_stmt:
     lock_table_stmt
@@ -3860,6 +3900,7 @@ explainable_stmt:
 |   insert_stmt
 |   replace_stmt
 |   update_stmt
+|   values_stmt
 |   select_stmt
     {
         $$ = $1
@@ -4700,7 +4741,7 @@ alter_option:
         opt := tree.NewAlterTableModifyColumnClause(typ, newColumn, position)
 	    $$ = tree.AlterTableOption(opt)
     }
-|   CHANGE column_keyword_opt column_name column_def column_position
+|   CHANGE column_keyword_opt column_decl_name column_def column_position
     {
         // Type OldColumnName NewColumn Position
         var typ = tree.AlterTableChangeColumn
@@ -4710,7 +4751,7 @@ alter_option:
         opt := tree.NewAlterTableChangeColumnClause(typ, oldColumnName, newColumn, position)
     	$$ = tree.AlterTableOption(opt)
     }
-|  RENAME COLUMN column_name TO column_name
+|  RENAME COLUMN column_decl_name TO column_decl_name
     {
         var typ = tree.AlterTableRenameColumn
         var oldColumnName = $3
@@ -4718,7 +4759,7 @@ alter_option:
         opt := tree.NewAlterTableRenameColumnClause(typ, oldColumnName, newColumnName)
 	    $$ = tree.AlterTableOption(opt)
     }
-|  ALTER column_keyword_opt column_name SET DEFAULT bit_expr
+|  ALTER column_keyword_opt column_decl_name SET DEFAULT bit_expr
     {
         var typ = tree.AlterTableAlterColumn
         var columnName = $3
@@ -4728,7 +4769,7 @@ alter_option:
         opt := tree.NewAlterTableAlterColumnClause(typ, columnName, defaultExpr, visibility, optionType)
 	    $$ = tree.AlterTableOption(opt)
     }
-|  ALTER column_keyword_opt column_name SET visibility
+|  ALTER column_keyword_opt column_decl_name SET visibility
     {
         var typ = tree.AlterTableAlterColumn
         var columnName = $3
@@ -4738,7 +4779,7 @@ alter_option:
         opt := tree.NewAlterTableAlterColumnClause(typ, columnName, defaultExpr, visibility, optionType)
 	    $$ = tree.AlterTableOption(opt)
     }
-|  ALTER column_keyword_opt column_name DROP DEFAULT
+|  ALTER column_keyword_opt column_decl_name DROP DEFAULT
     {
         var typ = tree.AlterTableAlterColumn
         var columnName = $3
@@ -4784,38 +4825,38 @@ alter_option:
     }
 |   default_opt charset_keyword equal_opt charset_name COLLATE equal_opt charset_name
     {
-        opt := tree.NewTableOptionCharset($4)
+        opt := tree.NewTableOptionCharset($4, false)
         opt.Collate = $7
         $$ = opt
     }
 |   CONVERT TO charset_keyword charset_name
     {
-        opt := tree.NewTableOptionCharset($4)
+        opt := tree.NewTableOptionCharset($4, false)
         opt.Convert = true
         $$ = opt
     }
 |   CONVERT TO charset_keyword charset_name COLLATE equal_opt charset_name
     {
-        opt := tree.NewTableOptionCharset($4)
+        opt := tree.NewTableOptionCharset($4, false)
         opt.Collate = $7
         opt.Convert = true
         $$ = opt
     }
 |   able_type KEYS
     {
-        opt := tree.NewTableOptionCharset($1)
+        opt := tree.NewTableOptionCharset($1, false)
         opt.NonCharsetSyntax = true
         $$ = opt
     }
 |   space_type TABLESPACE
     {
-        opt := tree.NewTableOptionCharset($1)
+        opt := tree.NewTableOptionCharset($1, false)
         opt.NonCharsetSyntax = true
         $$ = opt
     }
 |   FORCE
     {
-        opt := tree.NewTableOptionCharset($1)
+        opt := tree.NewTableOptionCharset($1, false)
         opt.NonCharsetSyntax = true
         $$ = opt
     }
@@ -4825,7 +4866,7 @@ alter_option:
     }
 |   with_type VALIDATION
     {
-        opt := tree.NewTableOptionCharset($1)
+        opt := tree.NewTableOptionCharset($1, false)
         opt.NonCharsetSyntax = true
         $$ = opt
     }
@@ -4882,7 +4923,7 @@ column_position:
         var relativeColumn *tree.UnresolvedName
         $$ = tree.NewColumnPosition(typ, relativeColumn);
     }
-|   AFTER column_name
+|   AFTER column_decl_name
     {
         var typ = tree.ColumnPositionAfter;
         var relativeColumn = $2
@@ -4900,7 +4941,7 @@ alter_column_order_list:
     }
 
 alter_column_order:
-    column_name asc_desc_opt
+    column_decl_name asc_desc_opt
     {
         var column = $1
         var direction = $2
@@ -4912,6 +4953,16 @@ alter_table_rename:
     {
         var name = $1
         $$ = tree.NewAlterOptionTableName(name)
+    }
+
+ident_or_end:
+    ident
+    {
+        $$ = $1
+    }
+|   END
+    {
+        $$ = tree.NewCStr($1, 1)
     }
 
 alter_table_drop:
@@ -4927,13 +4978,13 @@ alter_table_drop:
         var name = tree.Identifier($2.Compare());
         $$ = tree.NewAlterOptionDrop(dropType, name);
     }
-|   ident
+|   ident_or_end
     {
         var dropType = tree.AlterTableDropColumn;
         var name = tree.Identifier($1.Compare());
         $$ = tree.NewAlterOptionDrop(dropType, name);
     }
-|   COLUMN ident
+|   COLUMN ident_or_end
     {
         var dropType = tree.AlterTableDropColumn;
         var name = tree.Identifier($2.Compare());
@@ -6153,6 +6204,7 @@ drop_ddl_stmt:
 |   drop_user_stmt
 |   drop_account_stmt
 |   drop_function_stmt
+|   drop_aggregate_stmt
 |   drop_sequence_stmt
 |   drop_publication_stmt
 |   drop_ccpr_subscription_stmt
@@ -6277,13 +6329,13 @@ drop_view_stmt:
 drop_database_stmt:
     DROP DATABASE exists_opt db_name_ident
     {
-        var name = tree.Identifier($4.Compare())
+        var name = tree.Identifier(yylex.(*Lexer).GetDbOrTblName($4.Origin()))
         var ifExists = $3
         $$ = tree.NewDropDatabase(name, ifExists)
     }
 |   DROP SCHEMA exists_opt db_name_ident
     {
-        var name = tree.Identifier($4.Compare())
+        var name = tree.Identifier(yylex.(*Lexer).GetDbOrTblName($4.Origin()))
         var ifExists = $3
         $$ = tree.NewDropDatabase(name, ifExists)
     }
@@ -6302,6 +6354,15 @@ drop_function_stmt:
         var args = $6
         var dropFunction = tree.NewDropFunction(name, args)
         dropFunction.IfExists = ifExists
+        $$ = dropFunction
+    }
+
+drop_aggregate_stmt:
+    DROP AGGREGATE exists_opt func_name '(' func_args_list_opt ')'
+    {
+        var dropFunction = tree.NewDropFunction($4, $6)
+        dropFunction.IfExists = $3
+        dropFunction.Aggregate = true
         $$ = dropFunction
     }
 
@@ -7040,6 +7101,10 @@ insert_target_column:
     {
         $$ = tree.NewUnresolvedName(yylex.(*Lexer).GetDbOrTblNameCStr($1.Origin()))
     }
+|   END
+    {
+        $$ = tree.NewUnresolvedName(yylex.(*Lexer).GetDbOrTblNameCStr($1))
+    }
 |   ident '.' ident
     {
         tblName := yylex.(*Lexer).GetDbOrTblNameCStr($1.Origin())
@@ -7053,19 +7118,19 @@ insert_target_column:
     }
 
 merge_insert_column_list:
-    ident
+    ident_or_end
     {
         $$ = tree.IdentifierList{tree.Identifier($1.Compare())}
     }
-|   ident '.' ident
+|   ident_or_end '.' ident_or_end
     {
         $$ = tree.IdentifierList{tree.Identifier($3.Compare())}
     }
-|   merge_insert_column_list ',' ident
+|   merge_insert_column_list ',' ident_or_end
     {
         $$ = append($1, tree.Identifier($3.Compare()))
     }
-|   merge_insert_column_list ',' ident '.' ident
+|   merge_insert_column_list ',' ident_or_end '.' ident_or_end
     {
         $$ = append($1, tree.Identifier($5.Compare()))
     }
@@ -7604,6 +7669,19 @@ select_no_parens:
             return 1
         }
     }
+|   with_clause select_with_parens
+    {
+        intoVars, deprecatedInto, intoErr := tree.SelectIntoVariablesForTopLevel($2)
+        if intoErr != "" {
+            yylex.Error(intoErr)
+            return 1
+        }
+        $$ = &tree.Select{Select: $2, Ep: tree.SelectIntoExportOr($2, nil), IntoVars: intoVars, DeprecatedInto: deprecatedInto, With: $1}
+        if intoErr := tree.ValidateSelectIntoPlacement($$); intoErr != "" {
+            yylex.Error(intoErr)
+            return 1
+        }
+    }
 
 time_window_opt:
 	{
@@ -7626,7 +7704,7 @@ time_window:
 	}
 
 interval:
-	INTERVAL '(' column_name ',' INTEGRAL ',' time_unit ')'
+	INTERVAL '(' column_decl_name ',' INTEGRAL ',' time_unit ')'
 	{
 		str := fmt.Sprintf("%v", $5)
 		v, errStr := util.GetInt64($5)
@@ -8722,11 +8800,11 @@ join_condition:
     }
 
 column_list:
-    ident
+    ident_or_end
     {
         $$ = tree.IdentifierList{tree.Identifier($1.Compare())}
     }
-|   column_list ',' ident
+|   column_list ',' ident_or_end
     {
         $$ = append($1, tree.Identifier($3.Compare()))
     }
@@ -8942,6 +9020,19 @@ table_function:
         	        Exprs: $3,
         	        Type: tree.FUNC_TYPE_TABLE,
                 },
+        }
+    }
+|   ident '.' ident '(' expression_list_opt ')'
+    {
+        // Only a user-defined table function has a database.
+        name := tree.NewUnresolvedName($1, $3)
+        $$ = &tree.TableFunction{
+            Func: &tree.FuncExpr{
+                Func: tree.FuncName2ResolvableFunctionReference(name),
+                FuncName: $3,
+                Exprs: $5,
+                Type: tree.FUNC_TYPE_TABLE,
+            },
         }
     }
 
@@ -9167,6 +9258,7 @@ create_ddl_stmt:
 |   create_index_stmt
 |   create_view_stmt
 |   create_function_stmt
+|   create_aggregate_stmt
 |   create_extension_stmt
 |   create_sequence_stmt
 |   create_procedure_stmt
@@ -9540,6 +9632,124 @@ create_function_stmt:
         $$ = node
     }
 
+create_aggregate_stmt:
+    CREATE replace_opt AGGREGATE func_name '(' func_args_list_opt ')' '(' aggregate_option_list ')'
+    {
+        $$ = tree.NewCreateAggregate($2, $4, $6, $9)
+    }
+
+aggregate_option_list:
+    aggregate_option
+    {
+        $$ = $1
+    }
+|   aggregate_option_list ',' aggregate_option
+    {
+        if err := $1.Merge($3); err != nil {
+            yylex.Error(err.Error())
+            goto ret1
+        }
+        $$ = $1
+    }
+
+aggregate_option:
+    SFUNC '=' aggregate_func_ref
+    {
+        $$ = &tree.AggregateOptions{SFunc: $3}
+    }
+|   COMBINEFUNC '=' aggregate_func_ref
+    {
+        $$ = &tree.AggregateOptions{CombineFunc: $3}
+    }
+|   FINALFUNC '=' aggregate_func_ref
+    {
+        $$ = &tree.AggregateOptions{FinalFunc: $3}
+    }
+|   STYPE '=' column_type
+    {
+        $$ = &tree.AggregateOptions{SType: []tree.ResolvableTypeReference{$3}}
+    }
+|   STYPE '=' '(' aggregate_stype_list ')'
+    {
+        $$ = &tree.AggregateOptions{SType: $4, Multi: true}
+    }
+|   INITCOND '=' aggregate_init_value
+    {
+        $$ = &tree.AggregateOptions{InitCond: tree.Exprs{$3}}
+    }
+|   INITCOND '=' '(' aggregate_init_list ')'
+    {
+        $$ = &tree.AggregateOptions{InitCond: $4}
+    }
+|   MSFUNC '=' aggregate_func_ref
+    {
+        $$ = &tree.AggregateOptions{Moving: &tree.AggregateOptions{SFunc: $3}}
+    }
+|   MINVFUNC '=' aggregate_func_ref
+    {
+        $$ = &tree.AggregateOptions{Moving: &tree.AggregateOptions{InvFunc: $3}}
+    }
+|   MFINALFUNC '=' aggregate_func_ref
+    {
+        $$ = &tree.AggregateOptions{Moving: &tree.AggregateOptions{FinalFunc: $3}}
+    }
+|   MSTYPE '=' column_type
+    {
+        $$ = &tree.AggregateOptions{Moving: &tree.AggregateOptions{SType: []tree.ResolvableTypeReference{$3}}}
+    }
+|   MSTYPE '=' '(' aggregate_stype_list ')'
+    {
+        $$ = &tree.AggregateOptions{Moving: &tree.AggregateOptions{SType: $4, Multi: true}}
+    }
+|   MINITCOND '=' aggregate_init_value
+    {
+        $$ = &tree.AggregateOptions{Moving: &tree.AggregateOptions{InitCond: tree.Exprs{$3}}}
+    }
+|   MINITCOND '=' '(' aggregate_init_list ')'
+    {
+        $$ = &tree.AggregateOptions{Moving: &tree.AggregateOptions{InitCond: $4}}
+    }
+
+aggregate_func_ref:
+    func_name
+    {
+        $$ = &tree.AggregateFuncRef{Name: $1}
+    }
+|   STRING
+    {
+        $$ = &tree.AggregateFuncRef{Quoted: $1}
+    }
+
+aggregate_stype_list:
+    column_type
+    {
+        $$ = []tree.ResolvableTypeReference{$1}
+    }
+|   aggregate_stype_list ',' column_type
+    {
+        $$ = append($1, $3)
+    }
+
+aggregate_init_list:
+    aggregate_init_value
+    {
+        $$ = tree.Exprs{$1}
+    }
+|   aggregate_init_list ',' aggregate_init_value
+    {
+        $$ = append($1, $3)
+    }
+
+aggregate_init_value:
+    literal
+    {
+        $$ = $1
+    }
+|   '-' literal
+    {
+        $$ = tree.NewUnaryExpr(tree.UNARY_MINUS, $2)
+    }
+
 func_name:
     ident
     {
@@ -9603,6 +9813,55 @@ func_return:
     column_type
     {
         $$ = tree.NewReturnType($1)
+    }
+|   '(' func_return_list ')'
+    {
+        if err := tree.ValidateReturnValues($2.Values); err != nil {
+            yylex.Error(err.Error())
+            goto ret1
+        }
+        $$ = $2
+    }
+|   TABLE '(' func_return_column_list ')'
+    {
+        $$ = tree.NewTableReturnType($3)
+    }
+
+func_return_list:
+    func_return_value
+    {
+        $$ = $1
+    }
+|   func_return_list ',' func_return_value
+    {
+        $1.Values = append($1.Values, $3.Values...)
+        $$ = $1
+    }
+
+func_return_value:
+    column_type
+    {
+        $$ = tree.NewReturnType($1)
+    }
+|   ident column_type
+    {
+        $$ = tree.NewMultiReturnType([]tree.ReturnValue{{Name: tree.Identifier($1.Compare()), Type: $2}})
+    }
+
+func_return_column_list:
+    func_return_column
+    {
+        $$ = []*tree.ReturnColumn{$1}
+    }
+|   func_return_column_list ',' func_return_column
+    {
+        $$ = append($1, $3)
+    }
+
+func_return_column:
+    ident column_type
+    {
+        $$ = &tree.ReturnColumn{Name: tree.Identifier($1.Origin()), Type: $2}
     }
 
 func_body_import:
@@ -9967,6 +10226,12 @@ create_publication_stmt:
             Comment,
         )
     }
+|   CREATE PUBLICATION not_exists_opt ident DATABASE db_name QUERY '(' select_stmt ')' query_publication_accounts comment_opt
+    {
+        cp := tree.NewCreatePublication($3, tree.Identifier($4.Compare()), tree.Identifier($6), nil, $11, $12)
+        cp.Query = $9
+        $$ = cp
+    }
 |   CREATE PUBLICATION not_exists_opt ident DATABASE '*' create_publication_accounts comment_opt
     {
         var IfNotExists = $3
@@ -9982,6 +10247,16 @@ create_publication_stmt:
             AccountsSet,
             Comment,
         )
+    }
+
+query_publication_accounts:
+    create_publication_accounts
+    {
+        $$ = $1
+    }
+|   ACCOUNT '(' ')'
+    {
+        $$ = &tree.AccountsSetOption{}
     }
 
 create_publication_accounts:
@@ -10825,7 +11100,7 @@ index_option:
         io.ITopkSize = val
         $$ = io
      }
-|   INCLUDE '(' column_name_list ')'
+|   INCLUDE '(' include_decl_name_list ')'
     {
         io := tree.NewIndexOption()
         io.IncludeColumns = $3
@@ -11044,6 +11319,22 @@ index_column:
         $$ = tree.NewKeyPart(
             ColName,
             Length, 
+            Direction,
+            Expr,
+        )
+    }
+|   END length_opt asc_desc_opt
+    {
+        // A bare END column name is already accepted at declaration sites
+        // (column_def) and by inline primary keys; extend the same name
+        // resolution to the unambiguous table-level key position. END stays a block terminator everywhere else.
+        var ColName = tree.NewUnresolvedName(tree.NewCStr($1, 1))
+        var Length = int($2)
+        var Direction = $3
+        var Expr tree.Expr
+        $$ = tree.NewKeyPart(
+            ColName,
+            Length,
             Direction,
             Expr,
         )
@@ -11658,6 +11949,60 @@ create_table_stmt:
         if intoErr := tree.ValidateSelectIntoNotAllowed($11); intoErr != "" { yylex.Error(intoErr); goto ret1 }
         t := tree.NewCreateTable(); t.IsAsSelect = true; t.Temporary = $2; t.IfNotExists = $4; t.Table = *$5; t.Defs = $7; t.CTASConflict = $9; t.AsSource = $11; $$ = t
     }
+// MySQL orders table options before [IGNORE|REPLACE] [AS] query_expression
+// (options after the query stay rejected). The option list is the non-empty
+// table_option_list so an empty list can never compete with '(' (#32542).
+|   CREATE temporary_opt TABLE not_exists_opt table_name table_option_list ctas_select_stmt
+    {
+        if intoErr := tree.ValidateSelectIntoNotAllowed($7); intoErr != "" {
+            yylex.Error(intoErr)
+            goto ret1
+        }
+        t := tree.NewCreateTable()
+        t.IsAsSelect = true
+        t.Temporary = $2
+        t.IfNotExists = $4
+        t.Table = *$5
+        t.Options = $6
+        t.AsSource = $7
+        $$ = t
+    }
+|   CREATE temporary_opt TABLE not_exists_opt table_name '(' table_elem_list_opt ')' table_option_list ctas_select_stmt
+    {
+        if intoErr := tree.ValidateSelectIntoNotAllowed($10); intoErr != "" {
+            yylex.Error(intoErr)
+            goto ret1
+        }
+        t := tree.NewCreateTable()
+        t.IsAsSelect = true
+        t.Temporary = $2
+        t.IfNotExists = $4
+        t.Table = *$5
+        t.Defs = $7
+        t.Options = $9
+        t.AsSource = $10
+        $$ = t
+    }
+|   CREATE temporary_opt TABLE not_exists_opt table_name table_option_list ctas_conflict_required ctas_select_stmt
+    {
+        if intoErr := tree.ValidateSelectIntoNotAllowed($8); intoErr != "" { yylex.Error(intoErr); goto ret1 }
+        t := tree.NewCreateTable(); t.IsAsSelect = true; t.Temporary = $2; t.IfNotExists = $4; t.Table = *$5; t.Options = $6; t.CTASConflict = $7; t.AsSource = $8; $$ = t
+    }
+|   CREATE temporary_opt TABLE not_exists_opt table_name '(' table_elem_list_opt ')' table_option_list ctas_conflict_required ctas_select_stmt
+    {
+        if intoErr := tree.ValidateSelectIntoNotAllowed($11); intoErr != "" { yylex.Error(intoErr); goto ret1 }
+        t := tree.NewCreateTable(); t.IsAsSelect = true; t.Temporary = $2; t.IfNotExists = $4; t.Table = *$5; t.Defs = $7; t.Options = $9; t.CTASConflict = $10; t.AsSource = $11; $$ = t
+    }
+|   CREATE temporary_opt TABLE not_exists_opt table_name table_option_list ctas_conflict_opt AS ctas_select_stmt
+    {
+        if intoErr := tree.ValidateSelectIntoNotAllowed($9); intoErr != "" { yylex.Error(intoErr); goto ret1 }
+        t := tree.NewCreateTable(); t.IsAsSelect = true; t.Temporary = $2; t.IfNotExists = $4; t.Table = *$5; t.Options = $6; t.CTASConflict = $7; t.AsSource = $9; $$ = t
+    }
+|   CREATE temporary_opt TABLE not_exists_opt table_name '(' table_elem_list_opt ')' table_option_list ctas_conflict_opt AS ctas_select_stmt
+    {
+        if intoErr := tree.ValidateSelectIntoNotAllowed($12); intoErr != "" { yylex.Error(intoErr); goto ret1 }
+        t := tree.NewCreateTable(); t.IsAsSelect = true; t.Temporary = $2; t.IfNotExists = $4; t.Table = *$5; t.Defs = $7; t.Options = $9; t.CTASConflict = $10; t.AsSource = $12; $$ = t
+    }
 |   CREATE temporary_opt TABLE not_exists_opt table_name LIKE table_name
     {
         t := tree.NewCreateTable()
@@ -12102,7 +12447,7 @@ cluster_by_opt:
     {
         $$ = nil
     }
-|   CLUSTER BY column_name
+|   CLUSTER BY column_decl_name
     {
         var ColumnList = []*tree.UnresolvedName{$3}
         $$ = tree.NewClusterByOption(
@@ -12110,12 +12455,54 @@ cluster_by_opt:
         )
 
     }
-    | CLUSTER BY '(' column_name_list ')'
+    | CLUSTER BY '(' cluster_decl_name_list ')'
     {
         var ColumnList = $4
         $$ = tree.NewClusterByOption(
             ColumnList,
         )
+    }
+
+// partition_column_name_list is confined to the PARTITION BY name lists of
+// KEY, RANGE COLUMNS and LIST COLUMNS: it accepts the same declaration
+// identifier rule (including the unquoted END column) without widening the
+// shared column_name_list used by privilege/INCLUDE contexts.
+partition_column_name_list:
+    column_decl_name
+    {
+        $$ = []*tree.UnresolvedName{$1}
+    }
+|   partition_column_name_list ',' column_decl_name
+    {
+        $$ = append($1, $3)
+    }
+
+// include_decl_name_list is confined to the index INCLUDE option: it
+// accepts the same declaration identifier rule (including the unquoted
+// END column this compatibility work admits at its true column-reference
+// positions) without widening the shared column_name_list used by
+// privilege contexts.
+include_decl_name_list:
+    column_decl_name
+    {
+        $$ = []*tree.UnresolvedName{$1}
+    }
+|   include_decl_name_list ',' column_decl_name
+    {
+        $$ = append($1, $3)
+    }
+
+// cluster_decl_name_list is confined to CLUSTER BY: it accepts the same
+// declaration identifier rule (including the unquoted END column) without
+// widening the shared column_name_list used by privilege/INCLUDE contexts.
+cluster_decl_name_list:
+    column_decl_name
+    {
+        $$ = []*tree.UnresolvedName{$1}
+    }
+|   cluster_decl_name_list ',' column_decl_name
+    {
+        $$ = append($1, $3)
     }
 
 sub_partition_opt:
@@ -12305,7 +12692,7 @@ partition_method:
             rangeTyp,
         )
     }
-|   RANGE fields_or_columns '(' column_name_list ')'
+|   RANGE fields_or_columns '(' partition_column_name_list ')'
     {
         rangeTyp := tree.NewRangeType()
         rangeTyp.ColumnList = $4
@@ -12321,7 +12708,7 @@ partition_method:
             listTyp,
         )
     }
-|   LIST fields_or_columns '(' column_name_list ')'
+|   LIST fields_or_columns '(' partition_column_name_list ')'
     {
         listTyp := tree.NewListType()
         listTyp.ColumnList = $4
@@ -12341,7 +12728,7 @@ sub_partition_method:
             keyTyp,
         )
     }
-|   linear_opt KEY algorithm_opt '(' column_name_list ')'
+|   linear_opt KEY algorithm_opt '(' partition_column_name_list ')'
     {
         keyTyp := tree.NewKeyType()
         keyTyp.Linear = $1
@@ -12646,13 +13033,13 @@ table_option:
     {
         $$ = tree.NewTableOptionAvgRowLength(integralToUint64($3))
     }
-|   default_opt charset_keyword equal_opt charset_name
+|   default_opt charset_keyword equal_opt table_charset_name
     {
-        $$ = tree.NewTableOptionCharset($4)
+        $$ = tree.NewTableOptionCharsetFrom($4)
     }
-|   default_opt COLLATE equal_opt charset_name
+|   default_opt COLLATE equal_opt table_charset_name
     {
-        $$ = tree.NewTableOptionCollate($4)
+        $$ = tree.NewTableOptionCollateFrom($4)
     }
 |   CHECKSUM equal_opt INTEGRAL
     {
@@ -12855,6 +13242,44 @@ row_format_options:
 charset_name:
     name_string { $$ = yylex.(*Lexer).rewriteMergeName($1) }
 |   BINARY
+
+// table_charset_name captures the authored charset/collate name together
+// with the grammar alternative that produced it: the CREATE-side table
+// options carry that origin into the tree so the canonical catalog render
+// re-emits every accepted spelling - bare identifier keywords folded
+// exactly as before, backtick identifiers re-quoted, string literals
+// escaped - instead of a bare token the parser cannot consume back.
+table_charset_name:
+      table_charset_bare_ident
+    {
+        $$ = tree.CharsetNameOrigin{Kind: tree.CharsetNameBare, Value: $1}
+    }
+|   QUOTE_ID
+    {
+        $$ = tree.CharsetNameOrigin{Kind: tree.CharsetNameBacktick, Value: yylex.(*Lexer).rewriteMergeName(tree.NewCStr($1, 1).Compare())}
+    }
+|   STRING
+    {
+        $$ = tree.CharsetNameOrigin{Kind: tree.CharsetNameString, Value: yylex.(*Lexer).rewriteMergeName($1)}
+    }
+|   BINARY
+    {
+        $$ = tree.CharsetNameOrigin{Kind: tree.CharsetNameBare, Value: $1}
+    }
+
+table_charset_bare_ident:
+      ID
+    {
+		if rejectSQLModeReservedFunctionName(yylex, $1) { goto ret1 }; $$ = yylex.(*Lexer).rewriteMergeName(tree.NewCStr($1, 1).Compare())
+    }
+|   not_keyword
+    {
+		if rejectSQLModeReservedFunctionName(yylex, $1) { goto ret1 }; $$ = yylex.(*Lexer).rewriteMergeName(tree.NewCStr($1, 1).Compare())
+    }
+|   non_reserved_keyword
+    {
+		if rejectSQLModeReservedFunctionName(yylex, $1) { goto ret1 }; $$ = yylex.(*Lexer).rewriteMergeName(tree.NewCStr($1, 1).Compare())
+    }
 
 collate_name:
     name_string { $$ = yylex.(*Lexer).rewriteMergeName($1) }
@@ -13314,11 +13739,11 @@ index_name:
 	}
 
 column_def:
-    column_name column_type column_attribute_list_opt
+    column_decl_name column_type column_attribute_list_opt
     {
         $$ = tree.NewColumnTableDef($1, $2, $3)
     }
-|   column_name SERIAL column_attribute_list_opt
+|   column_decl_name SERIAL column_attribute_list_opt
     {
         // MySQL SERIAL is the alias for BIGINT UNSIGNED NOT NULL
         // AUTO_INCREMENT UNIQUE. Expanding at the column-definition owner
@@ -13342,6 +13767,19 @@ column_def:
             tree.NewAttributeUnique(),
         }
         $$ = tree.NewColumnTableDef($1, typ, append(serialAttrs, $3...))
+    }
+
+// The bare END declaration name shares one owner rule across the ordinary
+// column_type alternative and the SERIAL alias alternative, so `end SERIAL`
+// parses exactly like the quoted name and the expanded type. END outside a declaration position is untouched.
+column_decl_name:
+    column_name
+    {
+        $$ = $1
+    }
+|   END
+    {
+        $$ = tree.NewUnresolvedName(tree.NewCStr($1, 1))
     }
 
 column_name_unresolved:
@@ -14047,6 +14485,26 @@ simple_expr:
 |   function_call_generic
     {
         $$ = $1
+    }
+|   function_call_generic '.' INTEGRAL
+    {
+        index, ok := signedIntegral(yylex, $3)
+        if !ok { goto ret1 }
+        $$ = tree.NewValueOfIndex($1, index)
+    }
+|   function_call_generic FLOAT
+    {
+        index, ok := valueIndexFromFloatToken(yylex, $<str>2)
+        if !ok { goto ret1 }
+        $$ = tree.NewValueOfIndex($1, index)
+    }
+|   function_call_generic '.' ident
+    {
+        $$ = tree.NewValueOfName($1, tree.Identifier($3.Compare()))
+    }
+|   function_call_generic '.' '*'
+    {
+        $$ = tree.NewValueOfAll($1)
     }
 |   function_call_keyword
     {
@@ -15308,6 +15766,30 @@ function_call_generic:
             Exprs: $3,
         }
     }
+|   generic_function_name '(' expression_list_opt ')' window_spec
+    {
+        // A user-defined aggregate over a window: the binder refuses OVER on
+        // any other function that is not a window function.
+        name := tree.NewUnresolvedColName($1)
+        $$ = &tree.FuncExpr{
+            Func: tree.FuncName2ResolvableFunctionReference(name),
+            FuncName: tree.NewCStr($1, 1),
+            Exprs: $3,
+            WindowSpec: $5,
+        }
+    }
+|   generic_function_name '(' expression_list order_by_clause ')'
+    {
+        // An aggregate's ORDER BY: the binder takes it for a user-defined
+        // aggregate and refuses it elsewhere.
+        name := tree.NewUnresolvedColName($1)
+        $$ = &tree.FuncExpr{
+            Func: tree.FuncName2ResolvableFunctionReference(name),
+            FuncName: tree.NewCStr($1, 1),
+            Exprs: $3,
+            OrderBy: $4,
+        }
+    }
 |   FLUSH '(' expression_list_opt ')'
     {
         name := tree.NewUnresolvedColName($1)
@@ -15503,6 +15985,20 @@ function_call_generic:
             Func: tree.FuncName2ResolvableFunctionReference(name),
             FuncName: tree.NewCStr($1, 1),
             Exprs: tree.Exprs{$3},
+        }
+    }
+|   VALUES '(' END ')'
+    {
+        // Syntax: VALUES(<column>) in INSERT ... ON DUPLICATE KEY UPDATE
+        // resolves the conflicting row's column value. The ON DUPLICATE KEY
+        // UPDATE binder owns this accessor, and the bare END keyword resolves
+        // as that column reference only here; every other END use outside its
+        // explicitly admitted positions stays rejected.
+        name := tree.NewUnresolvedColName($1)
+        $$ = &tree.FuncExpr{
+            Func: tree.FuncName2ResolvableFunctionReference(name),
+            FuncName: tree.NewCStr($1, 1),
+            Exprs: tree.Exprs{tree.NewUnresolvedName(tree.NewCStr($3, 1))},
         }
     }
 
@@ -16504,7 +17000,7 @@ decimal_type:
             goto ret1
         }
         if $2.Scale != tree.NotDefineDec && $2.Scale > $2.DisplayWith {
-            yylex.Error("For float(M,D), double(M,D) or decimal(M,D), M must be >= D (column 'a'))")
+            yylex.Error("For float(M,D), double(M,D) or decimal(M,D), M must be >= D")
                 goto ret1
         }
         $$ = &tree.T{
@@ -16532,7 +17028,7 @@ decimal_type:
             goto ret1
         }
         if $3.Scale != tree.NotDefineDec && $3.Scale > $3.DisplayWith {
-            yylex.Error("For float(M,D), double(M,D) or decimal(M,D), M must be >= D (column 'a'))")
+            yylex.Error("For float(M,D), double(M,D) or decimal(M,D), M must be >= D")
                 goto ret1
         }
         $$ = &tree.T{
@@ -16559,7 +17055,7 @@ decimal_type:
             goto ret1
         }
         if $2.Scale != tree.NotDefineDec && $2.Scale > $2.DisplayWith {
-        	yylex.Error("For float(M,D), double(M,D) or decimal(M,D), M must be >= D (column 'a'))")
+        yylex.Error("For float(M,D), double(M,D) or decimal(M,D), M must be >= D")
         	goto ret1
         }
         if $2.Scale == tree.NotDefineDec && $2.DisplayWith > 24 {
@@ -16593,7 +17089,7 @@ decimal_type:
     {
         locale := ""
         if $2.Scale != tree.NotDefineDec && $2.Scale > $2.DisplayWith {
-        yylex.Error("For float(M,D), double(M,D) or decimal(M,D), M must be >= D (column 'a'))")
+        yylex.Error("For float(M,D), double(M,D) or decimal(M,D), M must be >= D")
         goto ret1
         }
         if $2.DisplayWith > 65 || $2.DisplayWith < 0 {
@@ -16641,7 +17137,7 @@ decimal_type:
     {
         locale := ""
         if $2.Scale != tree.NotDefineDec && $2.Scale > $2.DisplayWith {
-        yylex.Error("For float(M,D), double(M,D) or decimal(M,D), M must be >= D (column 'a'))")
+        yylex.Error("For float(M,D), double(M,D) or decimal(M,D), M must be >= D")
         goto ret1
         }
         if $2.DisplayWith > 65 || $2.DisplayWith < 0 {
@@ -18066,6 +18562,17 @@ non_reserved_keyword:
 |	SERVERS
 |	CREDENTIALS
 |	HANDLER
+|	AGGREGATE
+|	SFUNC
+|	STYPE
+|	COMBINEFUNC
+|	FINALFUNC
+|	INITCOND
+|	MSFUNC
+|	MINVFUNC
+|	MSTYPE
+|	MFINALFUNC
+|	MINITCOND
 |	SAMPLE
 |	PERCENT
 |	OWNERSHIP

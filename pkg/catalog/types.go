@@ -515,6 +515,13 @@ const (
 	MOPartitionTables   = "mo_partition_tables"
 )
 
+// IsCatalogOnlyRelation reports whether relations of this kind, views and
+// property graphs, have a catalog entry but no data. They have no statistics
+// and no primary key, not even a fake one, so the TN has no logtail for them.
+func IsCatalogOnlyRelation(kind string) bool {
+	return strings.EqualFold(kind, SystemViewRel) || strings.EqualFold(kind, SystemGraphRel)
+}
+
 // Key/Index related constants
 const (
 	UniqueIndexSuffix             = "unique_"

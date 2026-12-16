@@ -82,7 +82,7 @@ func bindAndOptimizeSelectQueryWithValidator(
 	validate func(*Query) error,
 ) (*Plan, error) {
 	return bindAndOptimizeSelectQueryWithValidatorAndCapture(
-		stmtType, ctx, stmt, isPrepareStmt, skipStats, validate, nil, false, "", zeroScalarExecutable, nil, false,
+		stmtType, ctx, stmt, isPrepareStmt, skipStats, validate, nil, false, "", zeroScalarExecutable, nil, false, nil,
 	)
 }
 
@@ -99,6 +99,13 @@ func bindAndOptimizeSelectQueryWithValidatorAndCapture(
 	zeroScalarPolicy zeroScalarPolicy,
 	planningInput *PlanningInput,
 	standaloneSelect bool,
+	// rootExecutableSelect is the genuinely owning statement identity when
+	// this binding IS the frontend/executor route (BuildPlan's direct and
+	// parenthesized SELECT entries), and nil for every non-owning internal
+	// consumer (recursive EXPLAIN/DCL helpers, view/CTAS inference, restore
+	// probes). The pagination wrap exempts exactly the threaded identity's
+	// own Ep; a nil keeps the wrap's strict nested-Ep decline.
+	rootExecutableSelect *tree.Select,
 ) (*Plan, error) {
 	start := time.Now()
 	defer func() {
@@ -141,7 +148,14 @@ func bindAndOptimizeSelectQueryWithValidatorAndCapture(
 	// createQuery parses the same setting again for the optimizer passes.
 	builder.parseOptimizeHints()
 
-	rootId, err := builder.bindSelect(stmt, bindCtx, true)
+	// The executable export owner enters ONLY here, at the initial bind of
+	// the statement the frontend actually routed; every nested bindSelect
+	// recursion below threads the neutral nil. A threaded identity that is
+	// not this very statement carries no authority at all.
+	if rootExecutableSelect != nil && rootExecutableSelect != stmt {
+		rootExecutableSelect = nil
+	}
+	rootId, err := builder.bindSelect(stmt, bindCtx, true, rootExecutableSelect)
 	if err != nil {
 		return nil, err
 	}
@@ -669,6 +683,9 @@ func buildExplainPlan(ctx CompilerContext, stmt tree.Statement, isPrepareStmt bo
 	if query == nil {
 		return nil, moerr.NewNotSupported(ctx.GetContext(), "the sql query plan does not support explain.")
 	}
+	if len(query.GetQueryPublicationReferences()) != 0 {
+		return nil, moerr.NewNotSupported(ctx.GetContext(), "EXPLAIN for a query publication")
+	}
 	if err := CheckDMLRewriteExplain(ctx.GetContext(), query); err != nil {
 		return nil, err
 	}
@@ -777,7 +794,24 @@ func newUnsupportedExtensionError(ctx context.Context) error {
 
 // BuildPlan forwards a single-attempt planning input only
 // through the root SELECT and its transparent statement wrappers.
+// BuildPlan is the general planning entry. It is deliberately
+// export-ownership-neutral: recursive diagnostics (EXPLAIN/EXPLAIN ANALYZE
+// and PHYPLAN), SHOW helpers, restore/CTAS inference, background and internal
+// executors all reach this entry, so the pagination wrap never sees an
+// executable Ep owner through them.
 func BuildPlan(ctx CompilerContext, stmt tree.Statement, isPrepareStmt bool, planningInput *PlanningInput) (result *Plan, err error) {
+	return buildPlan(ctx, stmt, isPrepareStmt, planningInput, nil)
+}
+
+// BuildPlanWithExecutionOwner carries the genuinely executable SELECT
+// identity from the real frontend execution boundary (direct and prepared
+// statement routes) so the pagination wrap exempts exactly that statement's
+// own INTO OUTFILE Ep. Non-owning callers keep using BuildPlan.
+func BuildPlanWithExecutionOwner(ctx CompilerContext, stmt tree.Statement, isPrepareStmt bool, planningInput *PlanningInput, execOwner *tree.Select) (result *Plan, err error) {
+	return buildPlan(ctx, stmt, isPrepareStmt, planningInput, execOwner)
+}
+
+func buildPlan(ctx CompilerContext, stmt tree.Statement, isPrepareStmt bool, planningInput *PlanningInput, execOwner *tree.Select) (result *Plan, err error) {
 	defer func() {
 		if err == nil {
 			err = plan.RequireLegacyCollations(result)
@@ -800,14 +834,14 @@ func BuildPlan(ctx CompilerContext, stmt tree.Statement, isPrepareStmt bool, pla
 		if stmt.IsPerform && selectHasExportParam(stmt) {
 			return nil, moerr.NewNotSupported(ctx.GetContext(), "PERFORM SELECT INTO OUTFILE")
 		}
-		queryPlan, err := bindAndOptimizeSelectQueryWithValidatorAndCapture(plan.Query_SELECT, ctx, stmt, isPrepareStmt, false, nil, nil, false, "", zeroScalarExecutable, planningInput, true)
+		queryPlan, err := bindAndOptimizeSelectQueryWithValidatorAndCapture(plan.Query_SELECT, ctx, stmt, isPrepareStmt, false, nil, nil, false, "", zeroScalarExecutable, planningInput, true, execOwner)
 		if err != nil {
 			return nil, err
 		}
 		applySQLSelectLimit(stmt, queryPlan)
 		return queryPlan, nil
 	case *tree.ParenSelect:
-		queryPlan, err := bindAndOptimizeSelectQueryWithValidatorAndCapture(plan.Query_SELECT, ctx, stmt.Select, isPrepareStmt, false, nil, nil, false, "", zeroScalarExecutable, planningInput, true)
+		queryPlan, err := bindAndOptimizeSelectQueryWithValidatorAndCapture(plan.Query_SELECT, ctx, stmt.Select, isPrepareStmt, false, nil, nil, false, "", zeroScalarExecutable, planningInput, true, execOwner)
 		if err != nil {
 			return nil, err
 		}
@@ -1083,6 +1117,7 @@ func GetResultColumnsFromPlan(p *Plan) []*ColDef {
 		// Only BOOLEAN wire metadata consumes expression kind. Keep all other
 		// result types on the existing origin/key path.
 		var kinds *resultColumnKinds
+		publicationOutputs := query.QueryPublicationResultColumns
 		for idx, expr := range lastNode.ProjectList {
 			columns[idx] = &ColDef{
 				Name: query.Headings[idx],
@@ -1113,7 +1148,14 @@ func GetResultColumnsFromPlan(p *Plan) []*ColDef {
 				}
 			}
 
-			source := findResultColumnSource(query, query.Steps[step], expr)
+			var source *resultColumnSource
+			if len(publicationOutputs) > 0 && publicationOutputs[0].Position == uint32(idx) {
+				source = resultColumnSourceFromQueryPublication(query, publicationOutputs[0])
+				publicationOutputs = publicationOutputs[1:]
+			}
+			if source == nil {
+				source = findResultColumnSource(query, query.Steps[step], expr)
+			}
 			if expr.Typ.Id == int32(types.T_bool) {
 				if source != nil {
 					columns[idx].ResultColumnKind = plan.ResultColumnKind_RESULT_COLUMN_KIND_STORED
@@ -1125,6 +1167,12 @@ func GetResultColumnsFromPlan(p *Plan) []*ColDef {
 				}
 			}
 			if source != nil {
+				if source.queryPublication {
+					columns[idx].TblName = source.tableName
+					columns[idx].DbName = source.dbName
+					columns[idx].Typ.AutoIncr = false
+					columns[idx].Typ.Table = ""
+				}
 				if columns[idx].TblName == "" {
 					columns[idx].TblName = source.tableName
 				}
@@ -1136,8 +1184,8 @@ func GetResultColumnsFromPlan(p *Plan) []*ColDef {
 				columns[idx].Primary = source.primary
 				columns[idx].Unique = source.unique
 				columns[idx].NotNull = source.notNull
-				if source.nullExtended {
-					columns[idx].Typ.NotNullable = false
+				if source.queryPublication || source.nullExtended {
+					columns[idx].Typ.NotNullable = source.notNull
 				} else {
 					columns[idx].Typ.NotNullable = columns[idx].Typ.NotNullable || source.notNull
 				}
@@ -1204,14 +1252,15 @@ func GetResultColumnsFromPlan(p *Plan) []*ColDef {
 }
 
 type resultColumnSource struct {
-	dbName       string
-	tableName    string
-	columnName   string
-	primary      bool
-	unique       bool
-	notNull      bool
-	autoIncr     bool
-	nullExtended bool
+	dbName           string
+	tableName        string
+	columnName       string
+	primary          bool
+	unique           bool
+	notNull          bool
+	autoIncr         bool
+	nullExtended     bool
+	queryPublication bool
 }
 
 // findResultColumnSource follows a result projection through transparent plan
@@ -1243,6 +1292,12 @@ func findResultColumnSourceAtNode(
 	visited[nodeID] = true
 	node := query.Nodes[nodeID]
 	if node == nil {
+		return nil
+	}
+
+	if node.GetQueryPublicationRef() != 0 {
+		// Even a plan path that cannot identify a public projection slot must
+		// not pass through to the publisher's physical key or relation fields.
 		return nil
 	}
 
@@ -1327,6 +1382,20 @@ func findResultColumnSourceAtNode(
 		found = candidate
 	}
 	return found
+}
+
+func resultColumnSourceFromQueryPublication(query *plan.Query, output plan.QueryPublicationResultColumn) *resultColumnSource {
+	if output.Reference == 0 || uint64(output.Reference) > uint64(len(query.QueryPublicationReferences)) || output.Name == "" {
+		return nil
+	}
+	reference := query.QueryPublicationReferences[output.Reference-1]
+	if reference == nil {
+		return nil
+	}
+	return &resultColumnSource{
+		dbName: reference.SubscriptionName, tableName: reference.PublicationName,
+		columnName: output.Name, notNull: output.NotNullable, queryPublication: true,
+	}
 }
 
 // resultColumnChildPrefersLocal reports whether a reference a transparent

@@ -264,15 +264,15 @@ select d.id from t_ft_cagra d join query_vectors q on q.name = 'hi' where match(
 select d.id from t_ref_ft d join query_vectors q on q.name = 'hi' where match(d.body) against('needle') order by l2_distance(d.v, q.v) limit 3;
 -- rank mode clause: cagra accepts mode=pre and mode=auto; tag is not an INCLUDE column:
 -- mode=pre runs it through membership and returns a full page of tag = 1 rows (its
--- ranking may differ from the post-filtered default); mode=post and no clause filter after
--- the search and return the same
+-- ranking may differ from the post-filtered default); mode=post filters after
+-- the search and may return a short page; its rows are among the rows of no clause
 select count(*), sum(tag = 1) from (select id, tag from t_ft_cagra where tag = 1 order by l2_distance(v,'[0,0,0]') limit 3 by rank with option 'mode=pre') x;
 select id from t_ft_cagra where tag = 1 order by l2_distance(v,'[0,0,0]') limit 3 by rank with option 'mode=auto';
 -- @separator:table
 -- @regex("Join Type: SEMI", false)
 -- @regex("Vector Index Scan on", true)
 explain select id from t_ft_cagra where tag = 1 order by l2_distance(v,'[0,0,0]') limit 3 by rank with option 'mode=post';
-select (select group_concat(id order by id) from (select id from t_ft_cagra where tag = 1 order by l2_distance(v,'[0,0,0]') limit 3 by rank with option 'mode=post') x) = (select group_concat(id order by id) from (select id from t_ft_cagra where tag = 1 order by l2_distance(v,'[0,0,0]') limit 3) x) as same_post;
+select count(*) <= 3 and count(y.id) = count(*) as post_in_default from (select id from t_ft_cagra where tag = 1 order by l2_distance(v,'[0,0,0]') limit 3 by rank with option 'mode=post') x left join (select id from t_ft_cagra where tag = 1 order by l2_distance(v,'[0,0,0]') limit 3) y on x.id = y.id;
 
 -- Top-K over a primary-key join with another table: ivfpq uses the vector index with the
 -- joined keys as a membership, with or without a MATCH
@@ -301,15 +301,15 @@ select count(*) from (select d.id from t_ft_ivfpq d join query_vectors q on q.na
 select count(*) from (select d.id from t_ft_ivfpq d join query_vectors q on q.name = 'hi' where match(d.body) against('needle') order by l2_distance(d.v, q.v) limit 3) x where x.id not in (select d.id from t_ref_ft d join query_vectors q on q.name = 'hi' where match(d.body) against('needle'));
 -- rank mode clause: ivfpq accepts mode=pre and mode=auto; tag is not an INCLUDE column:
 -- mode=pre runs it through membership and returns a full page of tag = 1 rows (its
--- ranking may differ from the post-filtered default); mode=post and no clause filter after
--- the search and return the same
+-- ranking may differ from the post-filtered default); mode=post filters after
+-- the search and may return a short page; its rows are among the rows of no clause
 select count(*), sum(tag = 1) from (select id, tag from t_ft_ivfpq where tag = 1 order by l2_distance(v,'[0,0,0]') limit 3 by rank with option 'mode=pre') x;
 select id from t_ft_ivfpq where tag = 1 order by l2_distance(v,'[0,0,0]') limit 3 by rank with option 'mode=auto';
 -- @separator:table
 -- @regex("Join Type: SEMI", false)
 -- @regex("Vector Index Scan on", true)
 explain select id from t_ft_ivfpq where tag = 1 order by l2_distance(v,'[0,0,0]') limit 3 by rank with option 'mode=post';
-select (select group_concat(id order by id) from (select id from t_ft_ivfpq where tag = 1 order by l2_distance(v,'[0,0,0]') limit 3 by rank with option 'mode=post') x) = (select group_concat(id order by id) from (select id from t_ft_ivfpq where tag = 1 order by l2_distance(v,'[0,0,0]') limit 3) x) as same_post;
+select count(*) <= 3 and count(y.id) = count(*) as post_in_default from (select id from t_ft_ivfpq where tag = 1 order by l2_distance(v,'[0,0,0]') limit 3 by rank with option 'mode=post') x left join (select id from t_ft_ivfpq where tag = 1 order by l2_distance(v,'[0,0,0]') limit 3) y on x.id = y.id;
 
 drop database hybrid_ft_vec_gpu;
 set experimental_fulltext_index = 0;

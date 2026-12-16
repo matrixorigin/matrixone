@@ -91,6 +91,16 @@ func initAllSupportedFunctions() {
 	}
 }
 
+// AggregateIDByName returns the aggregate id (overload id) of the builtin
+// aggregate named name. ok is false when name is no builtin aggregate.
+func AggregateIDByName(name string) (id int64, ok bool) {
+	fid, exists := getFunctionIdByNameWithoutErr(name)
+	if !exists || !allSupportedFunctions[fid].isAggregate() {
+		return 0, false
+	}
+	return EncodeOverloadID(fid, 0), true
+}
+
 func GetFunctionIsAggregateByName(name string) bool {
 	fid, exists := getFunctionIdByNameWithoutErr(name)
 	if !exists {
@@ -98,6 +108,18 @@ func GetFunctionIsAggregateByName(name string) bool {
 	}
 	f := allSupportedFunctions[fid]
 	return f.isAggregate()
+}
+
+// GetAggregateFunctionIdByName returns the id of the builtin aggregate a
+// function name resolves to; ok is false when the name is not a builtin
+// aggregate. Rules that look at an unbound call use it to switch on the id
+// rather than on the spelling, so aliases share one answer.
+func GetAggregateFunctionIdByName(name string) (fid int32, ok bool) {
+	fid, exists := getFunctionIdByNameWithoutErr(name)
+	if !exists || !allSupportedFunctions[fid].isAggregate() {
+		return 0, false
+	}
+	return fid, true
 }
 
 func GetFunctionIsWinFunByName(name string) bool {
@@ -711,13 +733,26 @@ func getFunctionByName(
 		// v4.2 bound the signed and unsigned overloads with ordinary casts.
 		check = fixedTypeMatch(f.Overloads[:2], args)
 	}
+	if r.fid == JSON_TYPE && V42TableDumpBinding(ctx) &&
+		(check.status == succeedMatched || check.status == succeedWithCast) {
+		// The released physical overload remains executable for stored expressions.
+		// Only DUMP/LOAD origin replay selects it; fresh SQL keeps the current bind.
+		check.idx = 0
+	}
 	if legacyIntegerDecimalCoercions(ctx) {
 		check = legacyIntegerDecimalCheck(r.fid, args, check)
 	} else if LegacyDecimalIntermediatePrecision(ctx) {
 		check = legacyDecimalPrecisionCheck(r.fid, args, check)
 	}
-	if r.fid == UNIX_TIMESTAMP && LegacyUnixTimestampDatetime(ctx) {
-		check = fixedTypeMatch(f.Overloads[:4], args)
+	var unixBinding UnixTimestampBinding
+	if r.fid == UNIX_TIMESTAMP {
+		unixBinding = UnixTimestampBindingFromContext(ctx)
+		switch unixBinding {
+		case UnixTimestampV42, UnixTimestampBeforeDatetime:
+			check = fixedTypeMatch(f.Overloads[:4], args)
+		case UnixTimestampBeforeBounds:
+			check = legacyUnixTimestampTypeMatch(f.Overloads, args)
+		}
 	}
 	if r.fid == POW {
 		if LegacyPowerForTableDump(ctx) {
@@ -799,6 +834,11 @@ func getFunctionByName(
 	if err == nil {
 		if releasedRandomBytes {
 			r.retType.Charset = types.CharsetLegacy
+		}
+		// v4.2 returned whole seconds even for TIMESTAMP(6). A later
+		// registry reused overload 1 with a scale-dependent result.
+		if unixBinding == UnixTimestampV42 && r.overloadId == 1 {
+			r.retType = types.T_int64.ToType()
 		}
 		if LegacyDecimalIntermediatePrecision(ctx) {
 			r.applyLegacyDecimalArithmeticReturnType(args)
@@ -1397,6 +1437,12 @@ type executeLogicOfOverload func(parameters []*vector.Vector,
 	result vector.FunctionResultWrapper,
 	proc *process.Process, length int) error
 
+// executeMultiLogicOfOverload fills results[i] with value i of each row, for
+// a function that returns len(results) values per row.
+type executeMultiLogicOfOverload func(parameters []*vector.Vector,
+	results []vector.FunctionResultWrapper,
+	proc *process.Process, length int) error
+
 // executeFreeOfOverload is used to free the resources allocated by the execution logic.
 // It is mainly used in SERIAL and SERIAL_FULL.
 // NOTE: right now, we are not throwing an error when the free logic failed. However, it is still included
@@ -1443,6 +1489,10 @@ type overload struct {
 		executeFreeOfOverload,
 		executeRetainedBytesOfOverload,
 	)
+
+	// newMultiOp is the execution logic of a function that returns several
+	// values per row (RETURNS (t1, ..., tN)): it fills one result per value.
+	newMultiOp func() executeMultiLogicOfOverload
 
 	// in fact, the function framework does not directly run aggregate functions and window functions.
 	// we use two flags to mark whether function is one of them.

@@ -1701,15 +1701,26 @@ var supportedStringBuiltIns = []FuncNew{
 		checkFn: func(_ []overload, inputs []types.Type) checkResult {
 			if len(inputs) == 1 {
 				if inputs[0].Oid == types.T_json || inputs[0].Oid.IsMySQLString() || inputs[0].Oid == types.T_any {
-					return newCheckResultWithSuccess(0)
+					return newCheckResultWithSuccess(1)
 				}
 			}
 			return newCheckResultWithFailure(failedFunctionParametersWrong)
 		},
 
+		// Persisted expressions decode the released 456/0 identity directly.
+		// Fresh SQL binds 456/1; neither overload ordinal can be moved or reused.
 		Overloads: []overload{
 			{
 				overloadId: 0,
+				retType: func(parameters []types.Type) types.Type {
+					return types.T_varchar.ToType()
+				},
+				newOp: func() executeLogicOfOverload {
+					return newOpBuiltInJsonType().jsonTypeLegacy
+				},
+			},
+			{
+				overloadId: 1,
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_varchar.ToType()
 				},
@@ -2870,7 +2881,8 @@ var supportedStringBuiltIns = []FuncNew{
 
 	// function `__mo_starlark_udf`: a CREATE FUNCTION ... LANGUAGE starlark
 	// call. Arguments are the catalog body, a NULL of the return type and the
-	// declared arguments; the result has the return type.
+	// declared arguments; the result has the return type. For f(x).k of a
+	// function that returns several values, the NULL has the type of value k.
 	{
 		functionId: STARLARK_UDF,
 		class:      plan.Function_INTERNAL,
@@ -2885,6 +2897,9 @@ var supportedStringBuiltIns = []FuncNew{
 				},
 				newOp: func() executeLogicOfOverload {
 					return newOpStarlarkUdf().eval
+				},
+				newMultiOp: func() executeMultiLogicOfOverload {
+					return newOpStarlarkUdf().evalMulti
 				},
 			},
 		},
@@ -2905,6 +2920,9 @@ var supportedStringBuiltIns = []FuncNew{
 				},
 				newOp: func() executeLogicOfOverload {
 					return newOpJqUdf().eval
+				},
+				newMultiOp: func() executeMultiLogicOfOverload {
+					return newOpJqUdf().evalMulti
 				},
 			},
 		},
@@ -12732,7 +12750,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 					return types.T_int64.ToType()
 				},
 				newOp: func() executeLogicOfOverload {
-					return builtInUnixTimestamp
+					return builtInUnixTimestampLegacy
 				},
 			},
 			{
@@ -12744,7 +12762,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 					return types.T_int64.ToType()
 				},
 				newOp: func() executeLogicOfOverload {
-					return builtInUnixTimestampVarcharToInt64
+					return builtInUnixTimestampVarcharToInt64Legacy
 				},
 			},
 			{
@@ -12756,11 +12774,67 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 					return types.New(types.T_decimal128, 38, 6)
 				},
 				newOp: func() executeLogicOfOverload {
-					return builtInUnixTimestampVarcharToDecimal128
+					return builtInUnixTimestampVarcharToDecimal128Legacy
 				},
 			},
 			{
 				overloadId:      4,
+				volatile:        true,
+				executionStable: true,
+				args:            []types.T{types.T_datetime},
+				retType: func(parameters []types.Type) types.Type {
+					if parameters[0].Scale > 0 {
+						return types.New(types.T_decimal128, 38, 6)
+					}
+					return types.T_int64.ToType()
+				},
+				newOp: func() executeLogicOfOverload {
+					return builtInUnixTimestampDatetimeLegacy
+				},
+			},
+			// IDs 0..4 belong to persisted expressions. New bindings use these
+			// range-corrected overloads without changing old defaults on upgrade.
+			{
+				overloadId:      5,
+				volatile:        true,
+				executionStable: true,
+				args:            []types.T{types.T_timestamp},
+				retType: func(parameters []types.Type) types.Type {
+					if len(parameters) > 0 && parameters[0].Scale > 0 {
+						return types.New(types.T_decimal128, 38, 6)
+					}
+					return types.T_int64.ToType()
+				},
+				newOp: func() executeLogicOfOverload {
+					return builtInUnixTimestamp
+				},
+			},
+			{
+				overloadId:      6,
+				volatile:        true,
+				executionStable: true,
+				args:            []types.T{types.T_varchar, types.T_int64},
+				retType: func(parameters []types.Type) types.Type {
+					return types.T_int64.ToType()
+				},
+				newOp: func() executeLogicOfOverload {
+					return builtInUnixTimestampVarcharToInt64
+				},
+			},
+			{
+				overloadId:      7,
+				volatile:        true,
+				executionStable: true,
+				args:            []types.T{types.T_varchar, types.T_decimal128},
+				retType: func(parameters []types.Type) types.Type {
+					return types.New(types.T_decimal128, 38, 6)
+				},
+				newOp: func() executeLogicOfOverload {
+					return builtInUnixTimestampVarcharToDecimal128
+				},
+			},
+			{
+				overloadId:      8,
 				volatile:        true,
 				executionStable: true,
 				args:            []types.T{types.T_datetime},

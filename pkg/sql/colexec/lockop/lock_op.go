@@ -314,6 +314,12 @@ func callNonBlocking(
 			}
 			return result, lockOp.ctr.retryError
 		}
+		// A feedback round marker bypasses row locking.
+		// If a retry is pending, a read past it would wait on this same round.
+		if result.Batch.Last() {
+			return result, lockOp.ctr.retryError
+		}
+
 		if !result.Batch.IsEmpty() {
 			lockOp.ctr.lockCount += int64(result.Batch.RowCount())
 			if err := performLock(result.Batch, proc, lockOp, analyzer, -1); err != nil {
@@ -771,6 +777,19 @@ func LockSharedRowsWithoutWidening(
 	bat *batch.Batch, idx int32, pkType types.Type, group uint32,
 ) error {
 	return lockRows(eng, proc, rel, tableID, bat, idx, pkType, true, LockOptions{
+		mode: lock.LockMode_Shared, group: group, reuseOwnedRange: true,
+	})
+}
+
+// LockSharedRowsForSnapshotRefresh acquires the supplied keys without widening
+// the request and accepts an RC snapshot refresh before the caller reads them.
+// A covering lock already held by the transaction is sufficient. The caller
+// must verify the rows under the same transaction.
+func LockSharedRowsForSnapshotRefresh(
+	eng engine.Engine, proc *process.Process, rel engine.Relation, tableID uint64,
+	bat *batch.Batch, idx int32, pkType types.Type, group uint32,
+) error {
+	return lockRows(eng, proc, rel, tableID, bat, idx, pkType, false, LockOptions{
 		mode: lock.LockMode_Shared, group: group, reuseOwnedRange: true,
 	})
 }

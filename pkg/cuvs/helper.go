@@ -17,6 +17,10 @@
 package cuvs
 
 /*
+// libmocuvs.so (cgo/cuvs, built by make with MO_CL_CUDA=1) holds the cuVS
+// wrappers this package calls. mo-service finds it in lib/ through its rpath;
+// test binaries get cgo/cuvs on their run path from mo-cgo-test and run_ut.sh.
+#cgo LDFLAGS: -L${SRCDIR}/../../cgo/cuvs -lmocuvs
 #include "../../cgo/cuvs/helper.h"
 #include <stdlib.h>
 */

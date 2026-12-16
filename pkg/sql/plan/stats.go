@@ -38,6 +38,7 @@ import (
 	pb "github.com/matrixorigin/matrixone/pkg/pb/statsinfo"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/internal/materialized"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/sql/util"
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/options"
@@ -1658,6 +1659,9 @@ func ReCalcNodeStats(nodeID int32, builder *QueryBuilder, recursive bool, leafNo
 					outcnt = rightStats.Outcnt
 				}
 			}
+			if exact, ok := estimateExactJoinRows(node, builder); ok {
+				outcnt = exact
+			}
 			node.Stats.Outcnt = outcnt
 			node.Stats.Cost = leftStats.Cost + rightStats.Cost
 			node.Stats.HashmapStats.HashmapSize = rightStats.Outcnt
@@ -2552,6 +2556,325 @@ func resetHashMapStats(stats *plan.Stats) {
 	stats.HashmapStats.Shuffle = false
 }
 
+// fanoutAwareRows raises a node's row estimate for INNER equality joins whose
+// key is unique on neither side. The ordinary estimate divides by the smaller
+// input, as if its key were unique: two hops over a friendship table then look
+// no larger than one. With both key NDVs known the textbook estimate
+// |L| * |R| / max(NDV(L), NDV(R)) applies. It never lowers Outcnt, so joins
+// with a unique side keep their estimate, and unknown statistics change nothing.
+// A literal LIMIT caps the raised estimate, as it caps Outcnt.
+func (builder *QueryBuilder) fanoutAwareRows(nodeID int32) float64 {
+	node := builder.qry.Nodes[nodeID]
+	rows := builder.fanoutAwareRowsBeforeLimit(node)
+	if node.Limit != nil {
+		if limit, ok := literalUint64ForStats(node.Limit, builder); ok {
+			rows = min(rows, float64(limit))
+		}
+	}
+	return max(rows, node.Stats.Outcnt)
+}
+
+func (builder *QueryBuilder) fanoutAwareRowsBeforeLimit(node *plan.Node) float64 {
+	rows := node.Stats.Outcnt
+	switch node.NodeType {
+	case plan.Node_FILTER:
+		// Outcnt assumes that any residual filter keeps 5% of its input.
+		input := builder.fanoutAwareRows(node.Children[0])
+		if input <= builder.qry.Nodes[node.Children[0]].Stats.Outcnt {
+			return rows
+		}
+		return max(rows, input*estimateAndSelectivity(node.FilterList, builder, nil))
+	case plan.Node_PROJECT, plan.Node_SORT:
+		return max(rows, builder.fanoutAwareRows(node.Children[0]))
+	case plan.Node_JOIN:
+		if node.JoinType != plan.Node_INNER || len(node.OnList) == 0 {
+			return rows
+		}
+		// A key that is unique in its table, as join ordering judges it, joins
+		// each row of the other side to at most one row: there is no fan-out to
+		// count. The formula below would still exceed Outcnt there, because it
+		// leaves out the selectivity Outcnt applies to filtered inputs.
+		domains, unique, known := builder.joinKeyDomains(node)
+		if !known || unique {
+			return rows
+		}
+		domain := 1.0
+		for _, ndv := range domains {
+			domain *= ndv
+		}
+		estimate := builder.fanoutAwareRows(node.Children[0]) * builder.fanoutAwareRows(node.Children[1]) / domain
+		if !math.IsNaN(estimate) && !math.IsInf(estimate, 0) {
+			return max(rows, estimate)
+		}
+	}
+	return rows
+}
+
+// joinKeyDomains returns max(NDV(L), NDV(R)) of each key column, and whether
+// the key is unique in one of its tables. They are not known when a condition
+// is not a plain column equality or when a column has no NDV.
+func (builder *QueryBuilder) joinKeyDomains(node *plan.Node) (domains []float64, unique, known bool) {
+	keyCols := make(map[int32][]int32, 2)
+	for _, condition := range node.OnList {
+		ok, first, second := checkStrictJoinPred(condition)
+		if !ok {
+			return nil, false, false
+		}
+		firstNDV, secondNDV := builder.getColNdv(first), builder.getColNdv(second)
+		if firstNDV <= 0 || secondNDV <= 0 {
+			return nil, false, false
+		}
+		domains = append(domains, max(firstNDV, secondNDV))
+		keyCols[first.RelPos] = append(keyCols[first.RelPos], first.ColPos)
+		keyCols[second.RelPos] = append(keyCols[second.RelPos], second.ColPos)
+	}
+	for tag, cols := range keyCols {
+		if isHighNdvCols(cols, builder.tag2Table[tag], builder) {
+			return domains, true, true
+		}
+	}
+	return domains, false, true
+}
+
+// fanoutCeilingRows is the size to assume for a node before building a hash
+// table on it against the ordinary choice. fanoutAwareRows keeps Outcnt when
+// the statistics do not give the size; here that would pass a hidden product
+// off as a small input. So each operator gets the most rows its inputs allow,
+// and +Inf if that is not known. Only column NDVs and the estimates of scans are
+// taken as they are. A literal LIMIT is a bound.
+func (builder *QueryBuilder) fanoutCeilingRows(nodeID int32) float64 {
+	node := builder.qry.Nodes[nodeID]
+	rows, product, raised := node.Stats.Outcnt, 1.0, false
+	inputs := make([]float64, len(node.Children))
+	for i, childID := range node.Children {
+		inputs[i] = builder.fanoutCeilingRows(childID)
+		product *= inputs[i]
+		raised = raised || inputs[i] > builder.qry.Nodes[childID].Stats.Outcnt
+	}
+
+	// Outcnt is derived from the Outcnt of the inputs: it holds only if theirs
+	// does. A leaf without statistics has a made-up one.
+	ceiling := rows
+	if raised || len(node.Children) == 0 && IsDefaultStats(node.Stats) {
+		ceiling = math.Inf(1)
+	}
+	switch node.NodeType {
+	case plan.Node_FILTER:
+		// A filter left above a join can keep every row: the statistics of a
+		// column do not count the NULLs an outer join adds to it.
+		ceiling = inputs[0]
+	case plan.Node_PROJECT, plan.Node_SORT:
+		ceiling = inputs[0]
+		// This projection emits its input once for each grouping set.
+		if sets, ok := DecodeGroupingSetExpandOption(node.ExtraOptions); ok {
+			ceiling *= float64(sets)
+		}
+	case plan.Node_AGG:
+		// There are never more groups than input rows, nor than combinations of
+		// their keys. Outcnt can be lower than both.
+		groups := 1.0
+		for _, key := range node.GroupBy {
+			groups *= builder.groupKeyCeiling(node, key)
+		}
+		ceiling = min(inputs[0], groups)
+	case plan.Node_UNION, plan.Node_UNION_ALL:
+		ceiling = inputs[0] + inputs[1]
+	case plan.Node_MINUS, plan.Node_MINUS_ALL, plan.Node_INTERSECT, plan.Node_INTERSECT_ALL:
+		ceiling = inputs[0]
+	case plan.Node_JOIN:
+		switch node.JoinType {
+		case plan.Node_SEMI, plan.Node_ANTI, plan.Node_SINGLE, plan.Node_MARK:
+			ceiling = inputs[0]
+		case plan.Node_INNER, plan.Node_LEFT, plan.Node_RIGHT, plan.Node_OUTER:
+			ceiling = math.Inf(1)
+			if domains, _, known := builder.joinKeyDomains(node); known {
+				// Key columns can be correlated, so only the most selective
+				// one is certain to divide the product.
+				ceiling = product
+				if len(domains) > 0 {
+					ceiling /= slices.Max(domains)
+				}
+			}
+			// An outer join adds the unmatched rows of its preserved inputs to
+			// the matches. A few rows can have all the matches, so up to all of
+			// a preserved input comes on top.
+			switch node.JoinType {
+			case plan.Node_LEFT:
+				ceiling += inputs[0]
+			case plan.Node_RIGHT:
+				ceiling += inputs[1]
+			case plan.Node_OUTER:
+				ceiling += inputs[0] + inputs[1]
+			}
+		}
+	case plan.Node_FUNCTION_SCAN:
+		if len(node.Children) > 0 {
+			ceiling = math.Inf(1)
+		}
+	case plan.Node_APPLY, plan.Node_TIME_WINDOW,
+		plan.Node_SINK_SCAN, plan.Node_RECURSIVE_SCAN, plan.Node_RECURSIVE_CTE:
+		// The rows come from a correlated input, from the window definition or
+		// from another step.
+		ceiling = math.Inf(1)
+	}
+	if math.IsNaN(ceiling) {
+		ceiling = math.Inf(1)
+	}
+	if node.Limit != nil {
+		if limit, ok := literalUint64ForStats(node.Limit, builder); ok {
+			ceiling = min(ceiling, float64(limit))
+		}
+	}
+	return max(ceiling, rows)
+}
+
+// groupKeyCeiling returns the most values a group key can have, +Inf if that is
+// not known. Only the statistics of a table column are a bound: the NDV of an
+// expression is a guess, also where a rewrite copied it to the column it made
+// of the expression. A column that is a group key of the aggregate below, as
+// the DISTINCT rewrite creates, has no more values than that key.
+func (builder *QueryBuilder) groupKeyCeiling(node *plan.Node, key *plan.Expr) float64 {
+	for col := key.GetCol(); col != nil; col = key.GetCol() {
+		if ndv := builder.getColNdv(col); ndv > 0 {
+			// NULL is one more value, which the NDV does not count: an outer
+			// join or a grouping set can add it.
+			return ndv + 1
+		}
+		node = builder.qry.Nodes[node.Children[0]]
+		if node.NodeType != plan.Node_AGG || len(node.BindingTags) == 0 ||
+			node.BindingTags[0] != col.RelPos || int(col.ColPos) >= len(node.GroupBy) {
+			break
+		}
+		key = node.GroupBy[col.ColPos]
+	}
+	return math.Inf(1)
+}
+
+// needsMoreBuildMemory reports whether a hash table on the left input of a join
+// takes at least as much memory as one on the right input, for the given rows.
+// Each row takes a cell, and its columns that the join or a node above it
+// reads. A width the statistics do not give counts against the right input.
+func (builder *QueryBuilder) needsMoreBuildMemory(join *plan.Node, leftRows, rightRows float64) bool {
+	reads := make(map[[2]int32]int)
+	countNodeColRefs(join, reads)
+	found := false
+	for _, rootID := range builder.qry.Steps {
+		inStep, _, known := builder.countColRefsAbove(rootID, join.NodeId, reads)
+		if !known {
+			return false
+		}
+		found = found || inStep
+	}
+	if !found {
+		return false
+	}
+	return leftRows*builder.buildRowBytes(join.Children[0], reads, 0) >=
+		rightRows*builder.buildRowBytes(join.Children[1], reads, math.Inf(1))
+}
+
+// countColRefsAbove counts the references of the nodes between nodeID and a
+// join below it that can read the output of that join. A projection or an
+// aggregate reads it for the last time and hides it from the nodes above.
+// known is false when another kind of node can read it, perhaps by position.
+func (builder *QueryBuilder) countColRefsAbove(nodeID, joinID int32, reads map[[2]int32]int) (found, hidden, known bool) {
+	if nodeID == joinID {
+		return true, false, true
+	}
+	node := builder.qry.Nodes[nodeID]
+	visible := false
+	for _, childID := range node.Children {
+		below, hiddenBelow, knownBelow := builder.countColRefsAbove(childID, joinID, reads)
+		if !knownBelow {
+			return true, false, false
+		}
+		found = found || below
+		visible = visible || below && !hiddenBelow
+	}
+	if !visible {
+		return found, true, true
+	}
+	switch node.NodeType {
+	case plan.Node_PROJECT, plan.Node_AGG:
+		hidden = true
+	case plan.Node_JOIN, plan.Node_FILTER, plan.Node_SORT, plan.Node_PARTITION, plan.Node_WINDOW:
+	default:
+		return true, false, false
+	}
+	countNodeColRefs(node, reads)
+	return true, hidden, true
+}
+
+// buildRowBytes is the memory a hash table on a node takes for each row: a hash
+// cell and the columns of the node that are read. unknown is the width of a
+// column that the statistics do not give.
+func (builder *QueryBuilder) buildRowBytes(nodeID int32, reads map[[2]int32]int, unknown float64) float64 {
+	const cell = 16 // of an integer key, the smallest one
+	owners := make(map[int32]*plan.Node)
+	var collect func(int32)
+	collect = func(id int32) {
+		node := builder.qry.Nodes[id]
+		for _, tag := range node.BindingTags {
+			owners[tag] = node
+		}
+		for _, childID := range node.Children {
+			collect(childID)
+		}
+	}
+	collect(nodeID)
+
+	bytes := float64(cell)
+	for col := range reads {
+		if owners[col[0]] == nil {
+			continue
+		}
+		if width, ok := builder.columnBytes(owners, col[0], col[1]); ok {
+			bytes += width
+		} else {
+			bytes += unknown
+		}
+	}
+	return bytes
+}
+
+// columnBytes returns the bytes a column takes in memory for each row, and
+// whether they are known: the size of a fixed-size type, or else the average of
+// the table column that it passes on.
+func (builder *QueryBuilder) columnBytes(owners map[int32]*plan.Node, tag, pos int32) (float64, bool) {
+	node := owners[tag]
+	if node == nil || pos < 0 {
+		return 0, false
+	}
+	var exprs []*plan.Expr
+	switch {
+	case node.NodeType == plan.Node_TABLE_SCAN:
+		if node.TableDef == nil || int(pos) >= len(node.TableDef.Cols) {
+			return 0, false
+		}
+		if width, ok := fixedTypeRetainedBytes(types.T(node.TableDef.Cols[pos].Typ.Id)); ok {
+			return width, true
+		}
+		// No size in the statistics means that it is missing.
+		width, ok := builder.estimatedTableScanColumnRetainedBytes(node, pos)
+		return max(width, types.VarlenaSize), ok && width > 0
+	case node.NodeType == plan.Node_PROJECT:
+		exprs = node.ProjectList
+	case node.NodeType == plan.Node_AGG && tag == node.BindingTags[0]:
+		exprs = node.GroupBy
+	case node.NodeType == plan.Node_AGG && len(node.BindingTags) > 1 && tag == node.BindingTags[1]:
+		exprs = node.AggList
+	}
+	if int(pos) >= len(exprs) {
+		return 0, false
+	}
+	if width, ok := fixedTypeRetainedBytes(types.T(exprs[pos].Typ.Id)); ok {
+		return width, true
+	}
+	if col := exprs[pos].GetCol(); col != nil {
+		return builder.columnBytes(owners, col.RelPos, col.ColPos)
+	}
+	return 0, false
+}
+
 func (builder *QueryBuilder) determineBuildAndProbeSide(nodeID int32, recursive bool) {
 	if builder.optimizerHints != nil && builder.optimizerHints.joinOrdering != 0 {
 		return
@@ -2681,6 +3004,23 @@ func (builder *QueryBuilder) determineBuildAndProbeSide(nodeID int32, recursive 
 			node.IsRightJoin = false
 		} else if builder.IsEquiJoin(node) && leftBuildRows*1.2 < rightChild.Stats.Outcnt {
 			node.IsRightJoin = true
+		}
+		// A right-sided join builds its hash table on the left input. Joins on
+		// non-unique keys multiply rows, which Outcnt does not model. When the
+		// left input is such a product, compare fan-out aware sizes and keep the
+		// product on the probe side unless it is still the smaller input. The
+		// right input then becomes the hash side, so its size must be known too:
+		// otherwise the ordinary choice stands. So it does when the right input
+		// has fewer rows but needs more memory. This check only ever removes a
+		// right-sided choice, on the estimates of the current pass; it never
+		// makes one.
+		if node.IsRightJoin {
+			if leftFanout := builder.fanoutAwareRows(node.Children[0]); leftFanout > leftBuildRows {
+				rightCeiling := builder.fanoutCeilingRows(node.Children[1])
+				if leftFanout*1.2 >= rightCeiling && builder.needsMoreBuildMemory(node, leftFanout*1.2, rightCeiling) {
+					node.IsRightJoin = false
+				}
+			}
 		}
 
 	case plan.Node_ASOF, plan.Node_ASOF_LEFT:
@@ -3692,50 +4032,6 @@ func CalcQueryDOP(p *plan.Plan, ncpu int32, lencn int, typ ExecType) {
 	}
 }
 
-func adaptiveDeferredOnlyNodes(qry *plan.Query) map[int32]struct{} {
-	deferred := make(map[int32]struct{})
-	if qry == nil || len(qry.Steps) == 0 {
-		return deferred
-	}
-	active := make(map[int32]struct{})
-	var walk func(int32, map[int32]struct{}, bool)
-	walk = func(id int32, seen map[int32]struct{}, firstCandidateOnly bool) {
-		if id < 0 || int(id) >= len(qry.Nodes) {
-			return
-		}
-		if _, ok := seen[id]; ok {
-			return
-		}
-		seen[id] = struct{}{}
-		node := qry.Nodes[id]
-		if node == nil {
-			return
-		}
-		children := node.Children
-		if firstCandidateOnly && node.NodeType == plan.Node_ADAPTIVE_TOP && len(children) > 0 {
-			children = children[:1]
-		}
-		for _, child := range children {
-			walk(child, seen, firstCandidateOnly)
-		}
-	}
-	for _, node := range qry.Nodes {
-		if node == nil || node.NodeType != plan.Node_ADAPTIVE_TOP || len(node.Children) < 2 {
-			continue
-		}
-		for _, child := range node.Children[1:] {
-			walk(child, deferred, false)
-		}
-	}
-	for _, step := range qry.Steps {
-		walk(step, active, true)
-	}
-	for id := range active {
-		delete(deferred, id)
-	}
-	return deferred
-}
-
 func GetExecType(qry *plan.Query, txnHaveDDL bool, isPrepare bool) ExecType {
 	if GetForceScanOnMultiCN() {
 		return ExecTypeAP_MULTICN
@@ -3747,12 +4043,8 @@ func GetExecType(qry *plan.Query, txnHaveDDL bool, isPrepare bool) ExecType {
 	hasExprBasedShuffle := false
 	hasForceOneCN := false
 	vectorID, _, localIndexScans, distributedPRE := RequiredIVFPlacement(qry)
-	deferredOnly := adaptiveDeferredOnlyNodes(qry)
 	for id, node := range qry.GetNodes() {
 		if node == nil || IsValidationPrivilegeCarrier(node) {
-			continue
-		}
-		if _, deferred := deferredOnly[int32(id)]; deferred {
 			continue
 		}
 		if node.GetStats().GetForceOneCN() {
@@ -3797,9 +4089,6 @@ func GetExecType(qry *plan.Query, txnHaveDDL bool, isPrepare bool) ExecType {
 	ret := ExecTypeTP
 	for id, node := range qry.GetNodes() {
 		if node == nil || IsValidationPrivilegeCarrier(node) {
-			continue
-		}
-		if _, deferred := deferredOnly[int32(id)]; deferred {
 			continue
 		}
 		switch node.NodeType {
@@ -4011,7 +4300,7 @@ func queryCanSkipStats(qry *plan.Query) bool {
 		if len(agg.AggList) != 1 || len(agg.GroupBy) != 0 {
 			return false
 		}
-		if agg.AggList[0].GetF() == nil || agg.AggList[0].GetF().Func.ObjName != "starcount" {
+		if !IsBuiltinFunction(agg.AggList[0].GetF(), function.STARCOUNT) {
 			return false
 		}
 		scan := qry.Nodes[agg.Children[0]]
@@ -4061,8 +4350,11 @@ func CachedPlanStatsChanged(p *plan.Plan, ctx CompilerContext) (bool, error) {
 		return false, nil
 	}
 	strict := cachedPlanRequiresExactStats(qry)
-	checkedHints := false
+	checkedHints, skipTableStats := false, false
 	for _, node := range qry.Nodes {
+		if node.NodeType == plan.Node_INDEX_SEARCH_SCAN && ivfCacheHintChanged(ctx, node.IndexSearchScan) {
+			return true, nil
+		}
 		if node.NodeType != plan.Node_TABLE_SCAN || node.Stats == nil || node.TableDef == nil ||
 			InternalTable(node.TableDef) {
 			continue
@@ -4070,10 +4362,12 @@ func CachedPlanStatsChanged(p *plan.Plan, ctx CompilerContext) (bool, error) {
 		if !checkedHints {
 			builder := &QueryBuilder{qry: qry, compCtx: ctx}
 			builder.parseOptimizeHints()
-			if builder.optimizerHints != nil && builder.optimizerHints.execType != 0 {
-				return false, nil
-			}
+			// execType overrides scan costs, not the IVF cache hint on a later node.
+			skipTableStats = builder.optimizerHints != nil && builder.optimizerHints.execType != 0
 			checkedHints = true
+		}
+		if skipTableStats {
+			continue
 		}
 		stats, err := statsForTableDef(ctx, node.ObjRef, node.TableDef, node.ScanSnapshot)
 		if err != nil {
