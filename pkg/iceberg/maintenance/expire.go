@@ -24,6 +24,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/iceberg/api"
 	"github.com/matrixorigin/matrixone/pkg/iceberg/metadata"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 )
 
 const (
@@ -205,6 +206,44 @@ func (p ExpireSnapshotsPlanner) expiredSnapshotFiles(ctx context.Context, expire
 		}
 		return data, err
 	}
+	scanManifest := func(manifestPath string, keep bool) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if manifestPath == "" {
+			return nil
+		}
+		recordPath(manifestPath, keep)
+		if _, seen := seenManifests[manifestPath]; seen {
+			return nil
+		}
+		seenManifests[manifestPath] = struct{}{}
+		manifestData, err := readObject(manifestPath, "manifest", "manifest")
+		if err != nil {
+			return err
+		}
+		entries, err := readMaintenanceManifest(
+			ctx, facade, manifestData,
+			maintenanceRecordLimit(memoryLimit-memoryUsed, 1024),
+			memoryLimit-memoryUsed,
+		)
+		if err != nil {
+			return err
+		}
+		// Keep the cumulative charge for both sides because the path sets
+		// retain strings from the decoded metadata.
+		if err := reserveMaintenanceMemory(&memoryUsed, metadata.ManifestEntriesMemoryWeight(cap(manifestData), entries), memoryLimit); err != nil {
+			return err
+		}
+		for _, entry := range entries {
+			recordPath(entry.DataFile.FilePath, keep)
+			recordPath(entry.DataFile.DeletionVectorPath, keep)
+			if keep {
+				recordPath(entry.DataFile.ReferencedDataFile, true)
+			}
+		}
+		return nil
+	}
 	scan := func(snapshots []api.Snapshot, keep bool) error {
 		for _, snapshot := range snapshots {
 			if err := ctx.Err(); err != nil {
@@ -212,10 +251,33 @@ func (p ExpireSnapshotsPlanner) expiredSnapshotFiles(ctx context.Context, expire
 			}
 			manifestListPath := strings.TrimSpace(snapshot.ManifestList)
 			if manifestListPath == "" {
-				if keep {
-					return api.NewError(api.ErrMetadataInvalid, "Iceberg retained snapshot is missing manifest-list", map[string]string{
-						"snapshot_id": strconv.FormatInt(snapshot.SnapshotID, 10),
-					})
+				// Only retained snapshots need the v1 fallback to establish reachability.
+				if !keep {
+					continue
+				}
+				fields := map[string]string{"snapshot_id": strconv.FormatInt(snapshot.SnapshotID, 10)}
+				if len(snapshot.InlineManifests) == 0 {
+					return api.NewError(api.ErrMetadataInvalid, "Iceberg retained snapshot is missing manifest-list", fields)
+				}
+				if err := checkMaintenanceMemory(memoryUsed, int64(len(snapshot.InlineManifests)), memoryLimit); err != nil {
+					return err
+				}
+				var inlinePaths []string
+				if err := json.Unmarshal(snapshot.InlineManifests, &inlinePaths); err != nil || inlinePaths == nil {
+					return api.NewError(api.ErrMetadataInvalid, "Iceberg retained snapshot has invalid inline manifests", fields)
+				}
+				for _, path := range inlinePaths {
+					manifestPath := strings.TrimSpace(path)
+					if manifestPath == "" {
+						return api.NewError(api.ErrMetadataInvalid, "Iceberg retained snapshot has an empty inline manifest path", fields)
+					}
+					// Account for the decoded string and its path index entries.
+					if err := reserveMaintenanceMemory(&memoryUsed, int64(len(path))+64, memoryLimit); err != nil {
+						return err
+					}
+					if err := scanManifest(manifestPath, true); err != nil {
+						return err
+					}
 				}
 				continue
 			}
@@ -239,41 +301,8 @@ func (p ExpireSnapshotsPlanner) expiredSnapshotFiles(ctx context.Context, expire
 				return err
 			}
 			for _, manifest := range manifests {
-				if err := ctx.Err(); err != nil {
+				if err := scanManifest(strings.TrimSpace(manifest.Path), keep); err != nil {
 					return err
-				}
-				manifestPath := strings.TrimSpace(manifest.Path)
-				if manifestPath == "" {
-					continue
-				}
-				recordPath(manifestPath, keep)
-				if _, seen := seenManifests[manifestPath]; seen {
-					continue
-				}
-				seenManifests[manifestPath] = struct{}{}
-				manifestData, err := readObject(manifestPath, "manifest", "manifest")
-				if err != nil {
-					return err
-				}
-				entries, err := readMaintenanceManifest(
-					ctx, facade, manifestData,
-					maintenanceRecordLimit(memoryLimit-memoryUsed, 1024),
-					memoryLimit-memoryUsed,
-				)
-				if err != nil {
-					return err
-				}
-				// Keep the cumulative charge for both sides because the path sets
-				// retain strings from the decoded metadata.
-				if err := reserveMaintenanceMemory(&memoryUsed, metadata.ManifestEntriesMemoryWeight(cap(manifestData), entries), memoryLimit); err != nil {
-					return err
-				}
-				for _, entry := range entries {
-					recordPath(entry.DataFile.FilePath, keep)
-					recordPath(entry.DataFile.DeletionVectorPath, keep)
-					if keep {
-						recordPath(entry.DataFile.ReferencedDataFile, true)
-					}
 				}
 			}
 		}

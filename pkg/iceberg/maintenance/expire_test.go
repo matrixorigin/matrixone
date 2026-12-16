@@ -17,6 +17,7 @@ package maintenance
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"math"
 	"testing"
 	"time"
@@ -300,7 +301,7 @@ func TestExpireSnapshotsRunnerRetainsInlineManifestAfterTableUpgrade(t *testing.
 		"sort-orders":[{"order-id":0,"fields":[]}],"default-sort-order-id":0,
 		"current-snapshot-id":3,"refs":{"main":{"snapshot-id":3,"type":"branch"},"legacy":{"snapshot-id":1,"type":"tag"}},
 		"snapshots":[
-			{"snapshot-id":1,"timestamp-ms":1767225600000,"manifests":["s3://warehouse/orders/metadata/legacy.avro"]},
+			{"snapshot-id":1,"timestamp-ms":1767225600000,%s},
 			{"snapshot-id":2,"parent-snapshot-id":1,"timestamp-ms":1767312000000,"sequence-number":1,"manifest-list":"s3://warehouse/orders/metadata/snap-2.avro"},
 			{"snapshot-id":3,"parent-snapshot-id":2,"timestamp-ms":1767398400000,"sequence-number":2,"manifest-list":"s3://warehouse/orders/metadata/snap-3.avro"}
 		]
@@ -317,6 +318,8 @@ func TestExpireSnapshotsRunnerRetainsInlineManifestAfterTableUpgrade(t *testing.
 			{"name":"block_size_in_bytes","type":"long","field-id":105}
 		]}}
 	]}`
+	const legacyManifestPath = "s3://warehouse/orders/metadata/legacy.avro"
+	const legacyData = "s3://warehouse/orders/data/legacy.parquet"
 	var legacyManifest bytes.Buffer
 	encoder, err := ocf.NewEncoder(legacyManifestSchema, &legacyManifest, ocf.WithMetadata(map[string][]byte{
 		"format-version": []byte("1"),
@@ -327,7 +330,7 @@ func TestExpireSnapshotsRunnerRetainsInlineManifestAfterTableUpgrade(t *testing.
 	require.NoError(t, encoder.Encode(map[string]any{
 		"status": int32(api.ManifestEntryAdded), "snapshot_id": int64(1),
 		"data_file": map[string]any{
-			"file_path": "s3://warehouse/orders/data/legacy.parquet", "file_format": "PARQUET",
+			"file_path": legacyData, "file_format": "PARQUET",
 			"partition": map[string]any{"region": nil}, "record_count": int64(1),
 			"file_size_in_bytes": int64(10), "block_size_in_bytes": int64(64 << 20),
 		},
@@ -336,34 +339,72 @@ func TestExpireSnapshotsRunnerRetainsInlineManifestAfterTableUpgrade(t *testing.
 	legacyEntries, err := icebergmetadata.ReadManifest(legacyManifest.Bytes())
 	require.NoError(t, err)
 	require.Len(t, legacyEntries, 1)
-	reader := expireObjectReader{objects: map[string][]byte{"s3://warehouse/orders/metadata/legacy.avro": legacyManifest.Bytes()}}
-	catalog := &icebergcatalog.MockClient{LoadTableFunc: func(_ context.Context, req api.LoadTableRequest) (*api.LoadTableResponse, error) {
-		require.Equal(t, "all", req.Snapshots)
-		return &api.LoadTableResponse{MetadataJSON: []byte(tableJSON), MetadataLocation: "s3://warehouse/orders/metadata/v3.json"}, nil
-	}}
-	loader := CatalogMetadataLoader{Client: catalog}
-	req := expireRequest("older_than=2026-01-03,retain_last=1")
-	meta, err := loader.LoadMaintenanceTableMetadata(t.Context(), req)
-	require.NoError(t, err)
+	const inline = `"manifests":["` + legacyManifestPath + `"]`
+	const legacyListPath = "s3://warehouse/orders/metadata/snap-1.avro"
 	const expiredManifest = "s3://warehouse/orders/metadata/expired.avro"
 	const expiredData = "s3://warehouse/orders/data/expired.parquet"
-	expired, current := meta.Snapshots[1], meta.Snapshots[2]
-	writeExpireTestManifestList(t, reader, expired, writeExpireTestManifest(t, reader, meta, expired, expiredManifest, expiredData))
-	writeExpireTestManifestList(t, reader, current, writeExpireTestManifest(t, reader, meta, current,
-		"s3://warehouse/orders/metadata/current.avro", "s3://warehouse/orders/data/current.parquet"))
-	planner := expireTestPlanner(meta, reader)
-	planner.Loader = loader
-	committer := &fakeMaintenanceCommitter{result: &api.CommitResult{SnapshotID: 3}}
-	recorder := &fakeMaintenanceOrphanRecorder{}
-	result, err := (CommitRunner{Planner: planner, Committer: committer, OrphanRecorder: recorder}).RunMaintenance(t.Context(), req)
-	require.NoError(t, err, "upgraded table expiration: result=%+v commits=%d candidates=%d", result, len(committer.requests), len(recorder.candidates))
-	require.Equal(t, uint64(3), result.RemovedFileCount)
-	require.Len(t, committer.requests, 1)
-	require.Equal(t, []api.CommitUpdate{{Type: "remove-snapshots", SnapshotIDs: []int64{2}}}, committer.requests[0].Updates)
-	require.Len(t, recorder.candidates, 3)
-	require.Equal(t, expired.ManifestList, recorder.candidates[0].FilePath)
-	require.Equal(t, expiredManifest, recorder.candidates[1].FilePath)
-	require.Equal(t, expiredData, recorder.candidates[2].FilePath)
+	for _, tc := range []struct {
+		name           string
+		legacyFields   string
+		expiredFiles   []string
+		extraCandidate string
+		invalid        bool
+	}{
+		{name: "independent", legacyFields: inline, expiredFiles: []string{expiredData}},
+		{name: "shared_data", legacyFields: inline, expiredFiles: []string{expiredData, legacyData}},
+		{name: "empty_inline", legacyFields: `"manifests":[]`, expiredFiles: []string{expiredData, legacyData}, extraCandidate: legacyData},
+		{name: "external_list_preferred", legacyFields: `"manifest-list":"` + legacyListPath + `","manifests":["unreadable.avro"]`, expiredFiles: []string{expiredData, legacyData}},
+		{name: "invalid_inline", legacyFields: `"manifests":[null]`, expiredFiles: []string{expiredData}, invalid: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reader := expireObjectReader{objects: map[string][]byte{legacyManifestPath: legacyManifest.Bytes()}}
+			catalog := &icebergcatalog.MockClient{LoadTableFunc: func(_ context.Context, req api.LoadTableRequest) (*api.LoadTableResponse, error) {
+				require.Equal(t, "all", req.Snapshots)
+				return &api.LoadTableResponse{
+					MetadataJSON:     []byte(fmt.Sprintf(tableJSON, tc.legacyFields)),
+					MetadataLocation: "s3://warehouse/orders/metadata/v3.json",
+				}, nil
+			}}
+			loader := CatalogMetadataLoader{Client: catalog}
+			req := expireRequest("older_than=2026-01-03,retain_last=1")
+			meta, err := loader.LoadMaintenanceTableMetadata(t.Context(), req)
+			require.NoError(t, err)
+			legacy, expired, current := meta.Snapshots[0], meta.Snapshots[1], meta.Snapshots[2]
+			if legacy.ManifestList != "" {
+				writeExpireTestManifestList(t, reader, legacy, api.ManifestFile{Path: legacyManifestPath, Content: api.ManifestContentData})
+			}
+			writeExpireTestManifestList(t, reader, expired, writeExpireTestManifest(t, reader, meta, expired, expiredManifest, tc.expiredFiles...))
+			writeExpireTestManifestList(t, reader, current, writeExpireTestManifest(t, reader, meta, current,
+				"s3://warehouse/orders/metadata/current.avro", "s3://warehouse/orders/data/current.parquet"))
+			planner := expireTestPlanner(meta, reader)
+			planner.Loader = loader
+			committer := &fakeMaintenanceCommitter{result: &api.CommitResult{SnapshotID: 3}}
+			recorder := &fakeMaintenanceOrphanRecorder{}
+			result, err := (CommitRunner{Planner: planner, Committer: committer, OrphanRecorder: recorder}).RunMaintenance(t.Context(), req)
+			if tc.invalid {
+				var icebergErr *api.IcebergError
+				require.ErrorAs(t, err, &icebergErr)
+				require.Equal(t, api.ErrMetadataInvalid, icebergErr.Code)
+				require.Equal(t, "1", icebergErr.Fields["snapshot_id"])
+				require.Zero(t, result)
+				require.Empty(t, committer.requests)
+				require.Empty(t, recorder.candidates)
+				return
+			}
+			require.NoError(t, err, "upgraded table expiration: result=%+v commits=%d candidates=%d", result, len(committer.requests), len(recorder.candidates))
+			want := []string{expired.ManifestList, expiredManifest, expiredData}
+			if tc.extraCandidate != "" {
+				want = append(want, tc.extraCandidate)
+			}
+			require.Equal(t, uint64(len(want)), result.RemovedFileCount)
+			require.Len(t, committer.requests, 1)
+			require.Equal(t, []api.CommitUpdate{{Type: "remove-snapshots", SnapshotIDs: []int64{2}}}, committer.requests[0].Updates)
+			require.Len(t, recorder.candidates, len(want))
+			for i, path := range want {
+				require.Equal(t, path, recorder.candidates[i].FilePath)
+			}
+		})
+	}
 }
 
 func TestExpireSnapshotsPlannerRequiresRetainedMetadata(t *testing.T) {
