@@ -17,7 +17,6 @@ package function
 import (
 	"context"
 	"fmt"
-	"math"
 	"strconv"
 	"strings"
 	"time"
@@ -272,62 +271,52 @@ func openSequenceCursor(proc *process.Process, rel engine.Relation, db, table st
 		return nil, err
 	}
 	cur := &sequenceCursor{table: table}
-	incr := values[4].(int64)
 	switch values[0].(type) {
 	case int16:
-		cur.next = sequenceNext[int16](values, incr > math.MaxInt16 || incr < math.MinInt16)
+		cur.next = sequenceNext[int16](values)
 	case int32:
-		cur.next = sequenceNext[int32](values, false)
+		cur.next = sequenceNext[int32](values)
 	case int64:
-		cur.next = sequenceNext[int64](values, false)
+		cur.next = sequenceNext[int64](values)
 	case uint16:
-		cur.next = sequenceNext[uint16](values, incr > math.MaxUint16 || -incr > math.MaxUint16)
+		cur.next = sequenceNext[uint16](values)
 	case uint32:
-		cur.next = sequenceNext[uint32](values, incr > math.MaxUint32 || -incr > math.MaxUint32)
+		cur.next = sequenceNext[uint32](values)
 	case uint64:
-		cur.next = sequenceNext[uint64](values, false)
+		cur.next = sequenceNext[uint64](values)
 	default:
 		return nil, moerr.NewInternalError(proc.Ctx, "invalid sequence value type")
 	}
 	return cur, nil
 }
 
-func makePosIncr[T constraints.Integer](incr int64) T {
-	if incr < 0 {
-		return T(-incr)
-	}
-	return T(incr)
-}
-
-// sequenceNext retains the declared integer width for overflow and cycle
-// checks. The second result is false when a non-cycling sequence runs out.
-func sequenceNext[T constraints.Integer](values []any, tooWide bool) func() (string, bool) {
+// sequenceNext returns false when a non-cycling sequence runs out.
+func sequenceNext[T constraints.Integer](values []any) func() (string, bool) {
 	last, minv, maxv := values[0].(T), values[1].(T), values[2].(T)
 	incr := values[4].(int64)
 	cycle, called := values[5].(bool), values[6].(bool)
-	step, minus := makePosIncr[T](incr), incr < 0
+	step, restart := uint64(incr), minv
+	if incr < 0 {
+		step, restart = -step, maxv
+	}
 	return func() (string, bool) {
-		if called {
-			var next T
-			if minus {
-				next = last - step
-			} else {
-				next = last + step
-			}
-			outOfRange := tooWide || (minus && (next < minv || next > last)) || (!minus && (next > maxv || next < last))
-			if outOfRange {
-				if !cycle {
-					return "", false
-				}
-				if minus {
-					next = maxv
-				} else {
-					next = minv
-				}
-			}
-			last = next
-		} else {
+		if !called {
 			called = true
+			return fmt.Sprint(last), true
+		}
+		// Unsigned subtraction gives the exact distance between ordered endpoints,
+		// even across zero or the full int64 range. Never narrow the step first.
+		exhausted := last > maxv || step > uint64(maxv)-uint64(last)
+		if incr < 0 {
+			exhausted = last < minv || step > uint64(last)-uint64(minv)
+		}
+		if exhausted {
+			if !cycle {
+				return "", false
+			}
+			last = restart
+		} else {
+			last = T(uint64(last) + uint64(incr))
 		}
 		return fmt.Sprint(last), true
 	}
