@@ -1,6 +1,8 @@
 -- Database replay is owned by RESTORE DATABASE, not the shared database worker
 -- used by RESTORE ACCOUNT/CLUSTER. Cluster replay-once is also covered by
 -- cluster/restore_pub.sql and restore_cluster_privileges.sql.
+drop snapshot if exists restore_db_pub_snapshot;
+drop database if exists restore_db_external;
 drop publication if exists restore_db_pub;
 drop database if exists restore_db_source;
 drop account if exists restore_db_subscriber;
@@ -35,18 +37,21 @@ select count(*) from mo_catalog.mo_pubs where pub_name='restore_db_pub';
 -- @session:id=1&user=restore_db_subscriber:admin&password=111
 select id from restore_db_sub.child_t;
 -- @session
--- An external FK makes the database worker skip recreation. Keep both the
--- live data and live publication metadata, rather than replaying the snapshot.
+-- An external FK blocks explicit database restore before replay. The live
+-- parent, external child, and subscription must still expose their live rows.
 create database restore_db_external;
 create table restore_db_external.child_t(id int primary key, parent_id int, foreign key(parent_id) references restore_db_source.parent_t(id));
 insert into restore_db_external.child_t values(1,1);
 insert into restore_db_source.parent_t values(2);
 alter publication restore_db_pub comment 'live comment';
 restore database restore_db_source{snapshot='restore_db_pub_snapshot'};
-select count(*) from restore_db_source.parent_t;
+select id from restore_db_source.parent_t order by id;
 select count(*) from mo_catalog.mo_pubs where pub_name='restore_db_pub';
 select comment from mo_catalog.mo_pubs where pub_name='restore_db_pub';
 select * from restore_db_external.child_t;
+-- @session:id=1&user=restore_db_subscriber:admin&password=111
+select id from restore_db_sub.parent_t order by id;
+-- @session
 drop database restore_db_external;
 drop snapshot restore_db_pub_snapshot;
 drop account restore_db_subscriber;
@@ -54,6 +59,10 @@ drop publication restore_db_pub;
 drop database restore_db_source;
 
 -- Replay must quote each identifier, not the comma-separated table list.
+drop snapshot if exists restore_named_snapshot;
+drop account if exists restore_named_subscriber;
+drop publication if exists `review-pub`;
+drop database if exists `review-db`;
 create account restore_named_subscriber admin_name 'admin' identified by '111';
 create database `review-db`;
 create table `review-db`.`review-items`(id int primary key);
@@ -85,6 +94,10 @@ drop publication `review-pub`;
 drop database `review-db`;
 
 -- Removing the final account is a valid empty authorization set, not ALL.
+drop snapshot if exists restore_empty_snapshot;
+drop account if exists restore_empty_subscriber;
+drop publication if exists restore_empty_pub;
+drop database if exists restore_empty_db;
 create account restore_empty_subscriber admin_name 'admin' identified by '111';
 create database restore_empty_db;
 create table restore_empty_db.t(id int primary key);
@@ -109,6 +122,9 @@ drop publication restore_empty_pub;
 drop database restore_empty_db;
 
 -- Dropping the final selected table leaves zero tables, not TABLE ALL.
+drop snapshot if exists restore_zero_tables_snapshot;
+drop publication if exists restore_zero_tables_pub;
+drop database if exists restore_zero_tables_db;
 create database restore_zero_tables_db;
 create table restore_zero_tables_db.private_t(id int primary key);
 insert into restore_zero_tables_db.private_t values(1);

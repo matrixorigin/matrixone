@@ -326,9 +326,9 @@ func TestStringCommonValueDeclarationBoundary(t *testing.T) {
 		{"if(n_nationkey=1,_binary 'a',n_name)", false},
 		{"case when n_nationkey=1 then _binary 'a' else n_name end", false},
 		{"ifnull(n_name,_binary '')", false},
-		{"if(n_nationkey=1,cast('a' as binary(1)),n_name)", false},
-		{"case when n_nationkey=1 then cast('a' as binary(1)) else n_name end", false},
-		{"ifnull(n_name,cast('' as binary(1)))", false},
+		{"if(n_nationkey=1,cast('a' as binary(1)),n_name)", true},
+		{"case when n_nationkey=1 then cast('a' as binary(1)) else n_name end", true},
+		{"ifnull(n_name,cast('' as binary(1)))", true},
 	} {
 		t.Run(tc.value, func(t *testing.T) {
 			stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL,

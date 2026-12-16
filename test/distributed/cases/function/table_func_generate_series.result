@@ -200,6 +200,7 @@ result
 3
 4
 5
+drop table if exists t;
 create table t(a int, b text);
 insert into t select result, repeat('foobarzoo', 500) t from generate_series(1, 200000) t;
 select count(*) as ttl, min(a) as min_value, max(a) as max_value, count(distinct a) as unique_values from t;
@@ -229,6 +230,7 @@ insert into t select result from generate_series(1,1e2) g;
 invalid input: generate_series end must be int32 or int64
 insert into t select result from generate_series(1,100, "step") g;
 invalid input: generate_series step must be int32 or int64
+drop table t;
 select * from generate_random_int64() t;
 invalid input: random tvf: at least one argument is required
 select * from generate_random_int64(10, 42, 'foo') t;
@@ -380,3 +382,77 @@ cross apply generate_series(1, 5) g;
 apply_count
 15
 drop table issue_26431;
+select * from generate_series() g;
+invalid argument generate_series requires at least one argument, bad value 0
+select * from generate_series(1, 3, 1, 999) g;
+invalid argument generate_series accepts at most three arguments, bad value 4
+select * from generate_series(1, 3, 1, 999, 1000) g;
+invalid argument generate_series accepts at most three arguments, bad value 5
+select nth, i64 from generate_random_int64(2, 42) g order by nth;
+nth    i64
+1    3440579354231278675
+2    608747136543856411
+select nth, f64 from generate_random_float64(2, 42) g order by nth;
+nth    f64
+1    0.3730283610466326
+2    0.06600049679351791
+select n.result as outer_n, g.nth, g.i64
+from generate_series(1, 3) n
+cross apply generate_random_int64(n.result, 42) g
+order by n.result, g.nth;
+outer_n    nth    i64
+1    1    3440579354231278675
+2    1    3440579354231278675
+2    2    608747136543856411
+3    1    3440579354231278675
+3    2    608747136543856411
+3    3    5571782338101878760
+select n.result as outer_n, g.nth, g.f64
+from generate_series(1, 3) n
+cross apply generate_random_float64(n.result, 42) g
+order by n.result, g.nth;
+outer_n    nth    f64
+1    1    0.3730283610466326
+2    1    0.3730283610466326
+2    2    0.06600049679351791
+3    1    0.3730283610466326
+3    2    0.06600049679351791
+3    3    0.604093851558642
+select n.result as outer_n, g.nth, g.i64
+from generate_series(3, 1, -1) n
+cross apply generate_random_int64(n.result, 42) g
+order by n.result, g.nth;
+outer_n    nth    i64
+1    1    3440579354231278675
+2    1    3440579354231278675
+2    2    608747136543856411
+3    1    3440579354231278675
+3    2    608747136543856411
+3    3    5571782338101878760
+select n.result as outer_n, g.nth, g.f64
+from generate_series(3, 1, -1) n
+cross apply generate_random_float64(n.result, 42) g
+order by n.result, g.nth;
+outer_n    nth    f64
+1    1    0.3730283610466326
+2    1    0.3730283610466326
+2    2    0.06600049679351791
+3    1    0.3730283610466326
+3    2    0.06600049679351791
+3    3    0.604093851558642
+select n.result as outer_n, g.nth, g.i64
+from (select 2 as result union all select 0 union all select 1) n
+cross apply generate_random_int64(n.result, 42) g
+order by n.result, g.nth;
+outer_n    nth    i64
+1    1    3440579354231278675
+2    1    3440579354231278675
+2    2    608747136543856411
+select n.result as outer_n, g.nth, g.f64
+from (select 2 as result union all select 0 union all select 1) n
+cross apply generate_random_float64(n.result, 42) g
+order by n.result, g.nth;
+outer_n    nth    f64
+1    1    0.3730283610466326
+2    1    0.3730283610466326
+2    2    0.06600049679351791

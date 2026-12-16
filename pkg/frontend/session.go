@@ -2460,6 +2460,21 @@ func (ses *Session) isCached(sql string) bool {
 	return true
 }
 
+// retireCachedPlan prevents reuse without releasing ASTs still borrowed by the
+// executing request. Insertion or the next lookup owns the eventual release.
+func (ses *Session) retireCachedPlan(sql string) {
+	if sql == "" {
+		return
+	}
+	ses.mu.Lock()
+	defer ses.mu.Unlock()
+	if pc := ses.planCache; pc != nil {
+		if elem := pc.cachePool[sql]; elem != nil {
+			elem.Value.(*cachedPlan).invalid = true
+		}
+	}
+}
+
 func (ses *Session) removeCachedPlan(sql string) {
 	if len(sql) == 0 {
 		return
@@ -2780,6 +2795,7 @@ func (ses *Session) InitBackExec(txnOp TxnOperator, db string, callBack outputCa
 	if len(opts) > 0 && opts[0] != nil {
 		be.backSes.fromRealUser = opts[0].fromRealUser
 		be.backSes.forcePessimisticRC = opts[0].forcePessimisticRC
+		be.backSes.txnUnlockWait = opts[0].txnUnlockWait
 		be.backSes.cloneSnapshotUsesBackgroundTxn = opts[0].cloneSnapshotUsesBackgroundTxn
 		be.backSes.cancelTxnCreateWithRequest = opts[0].cancelTxnCreateWithRequest
 		be.backSes.authorizationSnapshot = opts[0].authorizationSnapshot

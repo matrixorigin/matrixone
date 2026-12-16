@@ -24,6 +24,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/aggexec"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/udaexec"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
@@ -50,6 +51,9 @@ type container struct {
 
 	bat     *batch.Batch
 	batAggs []aggexec.AggFuncExec
+	// udas[i] is the program of Aggs[i] when it is a user-defined
+	// aggregate: its executors' definition. Built in each Prepare.
+	udas []*udaexec.Program
 	// ewmAggs carries the EWM window-statistics dispatch state, one entry
 	// per window slot: the decoded per-execution configuration, the
 	// staged partition row view, the per-partition accounts and the
@@ -250,6 +254,7 @@ func (window *Window) Free(proc *process.Process, pipelineFailed bool, err error
 	ctr.freeEwmState()
 	ctr.freeBatch(proc)
 	ctr.freeExes()
+	ctr.freeUdas()
 	ctr.freeVector(proc)
 	ctr.orderVecs, ctr.aggVecs = nil, nil
 	ctr.clearSortState()
@@ -378,6 +383,15 @@ func (ctr *container) freeEwmState() {
 		}
 	}
 	ctr.ewmAggs = nil
+}
+
+func (ctr *container) freeUdas() {
+	for _, p := range ctr.udas {
+		if p != nil {
+			p.Free()
+		}
+	}
+	ctr.udas = nil
 }
 
 func (ctr *container) freeExes() {

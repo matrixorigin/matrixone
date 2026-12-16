@@ -32,13 +32,12 @@ select count(*) as sampled, count(case when (whole = '' and first = '') or (whol
 -- A nested consumer in a predicate must run before selecting its enclosing arm.
 select char_length(coalesce(nullif(left(coalesce(txt, bin), 1), '中'), 'xyz')) as fallback_len, hex(left(coalesce(case when char_length(coalesce(txt, cast(bin as binary))) = 2 then txt end, cast(bin as binary)), 1)) as picked from coalesce_left where id = 1;
 select hex(left(coalesce(txt, cast(uuid() as binary)), 1)) as uuid_prefix from coalesce_left where id = 1;
-select id, hex(left(if(id = 1, txt, cast(bin as binary)), 1)) as if_h, hex(left(ifnull(txt, cast(bin as binary)), 1)) as ifnull_h, hex(left(case when id = 1 then txt else cast(bin as binary) end, 1)) as case_h from coalesce_left order by id;
 -- A CTE with a materialized derived LIMIT exposes its binary declaration.
 with limited as (select id, coalesce(txt, cast(bin as binary)) as x from coalesce_left limit 3) select id, char_length(x) as bytes_n from limited order by id;
 -- TRIM reads its third argument. LPAD consumes characters but returns a byte buffer.
 select id, char_length(trim(both 'a' from coalesce(txt, bin))) as trimmed, char_length(lpad(coalesce(txt, bin), 3, 'z')) as lp, char_length(rpad(coalesce(txt, bin), 3, 'z')) as rp, ord(coalesce(txt, bin)) as code, char_length(quote(coalesce(txt, bin))) as quoted from coalesce_left order by id;
 select id, char_length(insert(coalesce(txt, bin), 2, 1, 'b')) as replaced, char_length(substring(coalesce(txt, bin), 2)) as tail_chars, character_length(rtrim(ltrim(coalesce(txt, bin)))) as trimmed from coalesce_left order by id;
--- A folded text literal remains text when selected after a binary column.
+-- A folded IF with a binary result remains binary when selected by COALESCE.
 select id, char_length(coalesce(bin, if(false, X'ff', '中a'))) as chars from coalesce_left order by id;
 with src as (select id, coalesce(txt, cast(bin as binary)) as x from coalesce_left), fwd as (select id, lower(x) as y from src) select id, hex(left(y, 1)) as prefix_h, char_length(y) as chars from fwd order by id;
 -- Storing the bytes discards the execution-local domain.

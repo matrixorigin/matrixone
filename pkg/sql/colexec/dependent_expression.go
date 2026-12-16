@@ -138,7 +138,8 @@ func CompileDependentExpressions(ctx context.Context, roots []*plan.Expr) (*Depe
 					}
 				}
 				overloadID := f.Func.Obj
-				stringToNumericCast := !overload.CannotFold() && isStringToNumericCast(top.expr, false)
+				expression := top.expr
+				stringToNumericCast := !overload.CannotFold() && isStringToNumericCast(expression, false)
 				instruction.native = func(proc *process.Process, allocation *mpool.MPool, args []ExpressionExecutor) (ExpressionExecutor, error) {
 					executor := NewFunctionExpressionExecutor()
 					executor.overloadID = overloadID
@@ -147,14 +148,19 @@ func CompileDependentExpressions(ctx context.Context, roots []*plan.Expr) (*Depe
 					executor.timeDependent = overload.IsRealTimeRelated()
 					executor.volatile = true // Frame demand already owns memoization.
 					executor.folded.needFoldingCheck = false
-					executor.evalFn, executor.resetFn, executor.freeFn, _ = overload.GetExecuteMethod()
+					var err error
+					executor.evalFn, executor.resetFn, executor.freeFn, _, err = overload.GetPlanExecuteMethod(f)
+					if err != nil {
+						executor.Free()
+						return nil, err
+					}
 					if err := executor.init(proc, len(args), typ, allocation); err != nil {
 						executor.Free()
 						return nil, err
 					}
 					executor.parameterTypes = parameterTypes
 					copy(executor.parameterExecutor, args)
-					executor.bindTextRows(f)
+					executor.bindTextRows(expression)
 					return executor, nil
 				}
 			} else if top.expr.GetDependent() == nil && top.expr.GetCol() == nil {

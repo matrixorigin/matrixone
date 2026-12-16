@@ -70,7 +70,7 @@ func TestPythonSignatureMetadataIsCanonicalAndSensitiveToShape(t *testing.T) {
 	require.NoError(t, err)
 	returnType, err := NewPythonTypeDescriptor(types.T_varchar.ToType())
 	require.NoError(t, err)
-	input, output, fingerprint, err := PythonSignatureMetadata([]PythonTypeDescriptor{argument}, &returnType)
+	input, output, fingerprint, err := PythonSignatureMetadata([]PythonTypeDescriptor{argument}, []PythonTypeDescriptor{returnType})
 	require.NoError(t, err)
 	require.Equal(t, `[{"type_id":32,"width":18,"scale":2,"offset_width":32}]`, input)
 	encodedReturn, err := json.Marshal(returnType)
@@ -80,7 +80,7 @@ func TestPythonSignatureMetadataIsCanonicalAndSensitiveToShape(t *testing.T) {
 
 	otherArgument, err := NewPythonTypeDescriptor(types.New(types.T_decimal64, 18, 6))
 	require.NoError(t, err)
-	_, _, otherFingerprint, err := PythonSignatureMetadata([]PythonTypeDescriptor{otherArgument}, &returnType)
+	_, _, otherFingerprint, err := PythonSignatureMetadata([]PythonTypeDescriptor{otherArgument}, []PythonTypeDescriptor{returnType})
 	require.NoError(t, err)
 	require.NotEqual(t, fingerprint, otherFingerprint)
 }

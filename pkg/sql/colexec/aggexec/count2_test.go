@@ -21,7 +21,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/matrixorigin/matrixone/pkg/common"
 	"github.com/matrixorigin/matrixone/pkg/common/hashmap"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -178,7 +177,7 @@ func TestCountDistinctSignedZeroUsesOneValue(t *testing.T) {
 
 func TestCountDistinctFloat64SignedZeroSurvivesIntermediateMerge(t *testing.T) {
 	mp := mpool.MustNewZero()
-	makePartial := func(value float64) []byte {
+	makePartial := func(value float64) []*vector.Vector {
 		exec := newCountColumnExec(
 			mp, AggIdOfCountColumn, true, []types.Type{types.T_float64.ToType()},
 		).(*groupAggExec)
@@ -186,11 +185,10 @@ func TestCountDistinctFloat64SignedZeroSurvivesIntermediateMerge(t *testing.T) {
 		vec := testutil.NewFloat64Vector(
 			1, types.T_float64.ToType(), mp, false, nil, []float64{value})
 		require.NoError(t, exec.BatchFill(0, []uint64{1}, []*vector.Vector{vec}))
-		var encoded bytes.Buffer
-		require.NoError(t, exec.SaveIntermediateResultOfChunk(0, &encoded))
+		partial := partialColumns(t, exec, 0, mp)
 		vec.Free(mp)
 		exec.Free()
-		return bytes.Clone(encoded.Bytes())
+		return partial
 	}
 
 	minusZero := makePartial(math.Copysign(0, -1))
@@ -201,8 +199,10 @@ func TestCountDistinctFloat64SignedZeroSurvivesIntermediateMerge(t *testing.T) {
 	other := newCountColumnExec(
 		mp, AggIdOfCountColumn, true, []types.Type{types.T_float64.ToType()},
 	).(*groupAggExec)
-	require.NoError(t, target.UnmarshalFromReader(bytes.NewReader(minusZero), mp))
-	require.NoError(t, other.UnmarshalFromReader(bytes.NewReader(plusZero), mp))
+	require.NoError(t, target.LoadPartial(minusZero, mp))
+	require.NoError(t, other.LoadPartial(plusZero, mp))
+	freeVecs(minusZero, mp)
+	freeVecs(plusZero, mp)
 	require.NoError(t, target.BatchMerge(other, 0, []uint64{1}))
 	result, err := target.Flush()
 	require.NoError(t, err)
@@ -552,14 +552,11 @@ func TestCountMultiColumnDistinct(t *testing.T) {
 		require.NoError(t, execA.GroupGrow(1))
 		require.NoError(t, execA.BatchFill(0, []uint64{1, 1, 1}, []*vector.Vector{colA1, colA2}))
 
-		buf := bytes.NewBuffer(make([]byte, 0, common.MiB))
-		require.NoError(t, execA.SaveIntermediateResultOfChunk(0, buf))
-		execA.Free()
-
 		execB := newCountColumnExec(mp, AggIdOfCountColumn, true,
 			[]types.Type{types.T_int64.ToType(), types.T_int64.ToType()})
 		execB.GetOptResult().modifyChunkSize(1)
-		require.NoError(t, execB.UnmarshalFromReader(bytes.NewReader(buf.Bytes()), mp))
+		transferPartial(t, execA, 0, execB, mp)
+		execA.Free()
 
 		// Deduplication must survive the marshal round trip: (3,30) is a dup
 		// of a pair already recorded before serialization.
@@ -719,14 +716,11 @@ func TestCountDistinctFixedIndexBatchAndMerge(t *testing.T) {
 	}))
 	require.Equal(t, 3, drained)
 	drain.Abort()
-	var encoded bytes.Buffer
-	require.NoError(t, target.SaveIntermediateResultOfChunk(0, &encoded))
 	restored := newCountColumnExec(
 		mp, AggIdOfCountColumn, true,
 		[]types.Type{types.T_int64.ToType()},
 	).(*groupAggExec)
-	require.NoError(t, restored.UnmarshalFromReader(
-		bytes.NewReader(encoded.Bytes()), mp))
+	transferPartial(t, target, 0, restored, mp)
 	require.True(t, restored.state[0].distinctFixedDeferred)
 	restoredResult, err := restored.Flush()
 	require.NoError(t, err)
@@ -881,15 +875,15 @@ func testAggExec(t *testing.T,
 							}
 						}
 						require.NoError(t, source.GroupGrow(shape.rows))
-						var wire bytes.Buffer
 						if shape.chunk {
 							require.NoError(t, source.BulkFill(0, inputs))
-							require.NoError(t, source.SaveIntermediateResultOfChunk(0, &wire))
+							transferPartial(t, source, 0, restored[side], mp)
 						} else {
+							var wire bytes.Buffer
 							require.NoError(t, source.BatchFill(0, shape.groups, inputs))
 							require.NoError(t, source.SaveIntermediateResult(1, [][]uint8{shape.mask}, &wire))
+							require.NoError(t, restored[side].UnmarshalFromReader(bytes.NewReader(wire.Bytes()), mp))
 						}
-						require.NoError(t, restored[side].UnmarshalFromReader(bytes.NewReader(wire.Bytes()), mp))
 					}
 					if shape.chunk {
 						require.NoError(t, restored[0].BatchMerge(restored[1], 0, []uint64{1}))
@@ -1006,8 +1000,8 @@ func testAggExec(t *testing.T,
 				for side := range encoded {
 					require.NoError(t, source.SaveIntermediateResult(AggBatchSize+1, flags[side], &encoded[side]))
 				}
-				var tail bytes.Buffer
-				require.NoError(t, source.SaveIntermediateResultOfChunk(2, &tail))
+				tail := partialColumns(t, source, 2, mp)
+				t.Cleanup(func() { freeVecs(tail, mp) })
 				check := func(t *testing.T, exec AggFuncExec, expected []int64) {
 					t.Helper()
 					results, err := exec.Flush()
@@ -1060,7 +1054,7 @@ func testAggExec(t *testing.T,
 				t.Run("ShortChunk", func(t *testing.T) {
 					exec := makeAgg(t, mp, typ)
 					defer exec.Free()
-					require.NoError(t, exec.UnmarshalFromReader(bytes.NewReader(tail.Bytes()), mp))
+					require.NoError(t, exec.LoadPartial(tail, mp))
 					check(t, exec, want[2*AggBatchSize:])
 				})
 				t.Run("FilteredDecode", func(t *testing.T) {

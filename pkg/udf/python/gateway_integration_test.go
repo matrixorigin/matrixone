@@ -135,6 +135,10 @@ func TestGatewayExecutesAgainstRealPythonWorker(t *testing.T) {
 		require.Equal(t, []int64{11, 12, 13}, vector.MustFixedColNoTypeCheck[int64](result.GetResultVector()))
 	})
 
+	t.Run("multi-value", func(t *testing.T) {
+		testRealWorkerMultiValue(t, gateway, artifactStore)
+	})
+
 	for _, mode := range []string{ModeScalar, ModeVector} {
 		t.Run("JSON canonical text/"+mode, func(t *testing.T) {
 			mp := mpool.MustNewZeroNoFixed()
@@ -167,7 +171,7 @@ func TestGatewayExecutesAgainstRealPythonWorker(t *testing.T) {
 				invocation.DefinitionSchemaVersion, invocation.Handler, invocation.Mode,
 				invocation.NullPolicy, invocation.ABIContract, invocation.AdapterVersion,
 				invocation.ArtifactDigest, invocation.EnvironmentDigest, invocation.SDKVersion,
-				[]TypeDescriptor{descriptor}, descriptor,
+				[]TypeDescriptor{descriptor}, []TypeDescriptor{descriptor},
 			)
 			require.NoError(t, err)
 			publishIntegrationArtifact(t, artifactStore, invocation)
@@ -844,7 +848,7 @@ func integrationInvocationForArgs(
 				handler, mode, NullCallHandler,
 				udf.PythonABIContract, udf.PythonAdapterVersion,
 				udf.PythonInlineArtifactDigest(handler, source), environmentDigest,
-				udf.PythonSDKVersion, argumentDescriptors, returnDescriptor,
+				udf.PythonSDKVersion, argumentDescriptors, []TypeDescriptor{returnDescriptor},
 			)
 			return fingerprint
 		}(),
@@ -868,6 +872,7 @@ func routineDefinitionForIntegration(invocation *udf.Invocation) *udf.RoutineDef
 		Handler:                 invocation.Handler,
 		Args:                    append([]types.Type(nil), invocation.Args...),
 		ReturnType:              invocation.ReturnType,
+		ReturnTypes:             invocation.ReturnTypes,
 		Mode:                    invocation.Mode,
 		NullPolicy:              invocation.NullPolicy,
 		ABIContract:             invocation.ABIContract,
@@ -891,4 +896,106 @@ func TestRealWorkerStopRecordsCompletion(t *testing.T) {
 	completed := cmd.ProcessState
 	stopRealWorker(cmd)
 	require.Same(t, completed, cmd.ProcessState)
+}
+
+// multiValueInvocation makes invocation a call of value valueIndex (1-based)
+// of a routine that returns returnTypes.
+func multiValueInvocation(t *testing.T, invocation *udf.Invocation, returnTypes []types.Type, valueIndex int) {
+	invocation.ReturnTypes = returnTypes
+	invocation.ValueIndex = valueIndex
+	invocation.ReturnType = returnTypes[valueIndex-1]
+	args := make([]TypeDescriptor, len(invocation.Args))
+	for i, typ := range invocation.Args {
+		descriptor, err := NewTypeDescriptor(typ)
+		require.NoError(t, err)
+		args[i] = descriptor
+	}
+	returns, err := returnDescriptors(invocation.ReturnType, returnTypes)
+	require.NoError(t, err)
+	invocation.DefinitionFingerprint, err = DefinitionFingerprint(
+		invocation.DefinitionSchemaVersion, invocation.Handler, invocation.Mode,
+		invocation.NullPolicy, invocation.ABIContract, invocation.AdapterVersion,
+		invocation.ArtifactDigest, invocation.EnvironmentDigest, invocation.SDKVersion,
+		args, returns,
+	)
+	require.NoError(t, err)
+}
+
+func testRealWorkerMultiValue(t *testing.T, gateway *Gateway, artifactStore *FileArtifactStore) {
+	returnTypes := []types.Type{types.T_int64.ToType(), types.T_varchar.ToType()}
+	sources := map[string]string{
+		ModeScalar: "def add(ctx, value):\n    return None if value == 2 else (value + 10, 'v' + str(value))\n",
+		ModeVector: "import pyarrow as pa\nimport pyarrow.compute as pc\n" +
+			"def add(ctx, value):\n    return (pc.add(value, 10), pa.array(['v' + str(v) for v in value.to_pylist()]))\n",
+	}
+	run := func(t *testing.T, mode, source string, valueIndex int, id string) (*vector.Vector, func(), error) {
+		input, mp := integrationInput(t, []int64{1, 2, 3})
+		result := vector.NewFunctionResultWrapper(returnTypes[valueIndex-1], mp)
+		invocation := integrationInvocation(mode, source, input, protocol.FencingTuple{
+			AccountID: 1, StatementID: "multi-" + id, GroupID: testGroupID("multi-group-" + id),
+			GroupEpoch: 1, InvocationID: "multi-invocation-" + id, LeaseEpoch: 1,
+		})
+		multiValueInvocation(t, invocation, returnTypes, valueIndex)
+		publishIntegrationArtifact(t, artifactStore, invocation)
+		err := gateway.Execute(context.Background(), invocation, result, mp)
+		return result.GetResultVector(), func() {
+			result.Free()
+			input.Free(mp)
+			mpool.DeleteMPool(mp)
+		}, err
+	}
+	for _, mode := range []string{ModeScalar, ModeVector} {
+		t.Run(mode, func(t *testing.T) {
+			first, free, err := run(t, mode, sources[mode], 1, mode+"-1")
+			require.NoError(t, err)
+			defer free()
+			second, free2, err := run(t, mode, sources[mode], 2, mode+"-2")
+			require.NoError(t, err)
+			defer free2()
+			ints := vector.MustFixedColNoTypeCheck[int64](first)
+			if mode == ModeScalar {
+				// None is a row whose values are all NULL
+				require.Equal(t, []bool{false, true, false}, []bool{first.IsNull(0), first.IsNull(1), first.IsNull(2)})
+				require.Equal(t, []int64{11, 13}, []int64{ints[0], ints[2]})
+				require.Equal(t, "v1", second.GetStringAt(0))
+				require.True(t, second.IsNull(1))
+				require.Equal(t, "v3", second.GetStringAt(2))
+			} else {
+				require.Equal(t, []int64{11, 12, 13}, ints)
+				require.Equal(t, []string{"v1", "v2", "v3"}, vector.InefficientMustStrCol(second))
+			}
+		})
+	}
+	for name, tc := range map[string]struct{ mode, source, want string }{
+		"short tuple": {ModeScalar, "def add(ctx, value): return (value,)", "tuple of 2 values"},
+		// value 2 is checked even when the call yields value 1
+		"wrong type": {ModeScalar, "def add(ctx, value): return (value, value)", "TYPE_CONTRACT"},
+		"one array":  {ModeVector, "def add(ctx, value): return value", "2 Arrow arrays"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, free, err := run(t, tc.mode, tc.source, 1, strings.ReplaceAll(name, " ", "-"))
+			defer free()
+			require.ErrorContains(t, err, tc.want)
+		})
+	}
+	t.Run("definition validation", func(t *testing.T) {
+		input, mp := integrationInput(t, []int64{1})
+		defer func() {
+			input.Free(mp)
+			mpool.DeleteMPool(mp)
+		}()
+		invocation := integrationInvocation(ModeScalar, sources[ModeScalar], input, protocol.FencingTuple{
+			AccountID: 1, StatementID: "multi-definition", GroupID: testGroupID("multi-definition-group"),
+			GroupEpoch: 1, InvocationID: "multi-definition", LeaseEpoch: 1,
+		})
+		multiValueInvocation(t, invocation, returnTypes, 1)
+		publishIntegrationArtifact(t, artifactStore, invocation)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		require.NoError(t, gateway.ValidateDefinition(ctx, routineDefinitionForIntegration(invocation)))
+		// a fingerprint of the single-value contract does not validate
+		definition := routineDefinitionForIntegration(invocation)
+		definition.ReturnTypes = nil
+		require.ErrorContains(t, gateway.ValidateDefinition(ctx, definition), "fingerprint")
+	})
 }

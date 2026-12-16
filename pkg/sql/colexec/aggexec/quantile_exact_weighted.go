@@ -20,6 +20,7 @@ import (
 	"math"
 	"math/big"
 	"math/bits"
+	"slices"
 	"strconv"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -27,26 +28,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 )
-
-// quantileExactWeightedExec is the exact weighted percentile aggregate
-// quantileExactWeighted(value, weight, level). Retained state keeps every
-// surviving (value, weight) pair as typed rows in the generic saved-argument
-// arena, so the framework's DISTINCT, merge, interim-wire and spill protocols
-// round-trip the payload without aggregate-specific serialization (design
-// decision D11). The level reaches the executor as configuration. Finalize
-// restores one group's typed values while converting every stored weight
-// exactly once in the same arena scan, sums with an overflow check, computes
-// k = ceil(level * W) once with math/big and
-// returns the smallest present value whose cumulative weight reaches k (no
-// interpolation; the result type is the value's own type). The sort and the
-// cumulative scan carry their own bounded cancellation checkpoints (decision
-// D12), so cancelling a large group or window partition's finalization
-// surfaces without running the sort or scan to completion.
-type quantileExactWeightedExec struct {
-	aggExec
-	level      *big.Rat
-	arithmetic percentileArithmeticScratch
-}
 
 const quantileExactWeightedConfigVersion byte = 1
 
@@ -127,347 +108,6 @@ func decodeQuantileExactWeightedConfig(b []byte) (*big.Rat, error) {
 			"quantileExactWeighted: invalid level %q", text)
 	}
 	return level, nil
-}
-
-func makeQuantileExactWeightedExec(
-	mp *mpool.MPool, aggID int64, isDistinct bool, params []types.Type,
-) (AggFuncExec, error) {
-	if len(params) != 2 {
-		return nil, moerr.NewInternalErrorNoCtx(
-			"quantileExactWeighted requires a value and a weight argument")
-	}
-	if !QuantileExactWeightedSupportedValueType(params[0]) {
-		return nil, moerr.NewInvalidInputNoCtxf(
-			"quantileExactWeighted does not support %s values", params[0].Oid)
-	}
-	if !QuantileExactWeightedSupportedWeightType(params[1]) {
-		return nil, moerr.NewInvalidInputNoCtxf(
-			"quantileExactWeighted does not support %s weights", params[1].Oid)
-	}
-	exec := &quantileExactWeightedExec{}
-	exec.mp = mp
-	exec.aggInfo = aggInfo{
-		aggId:      aggID,
-		isDistinct: isDistinct,
-		argTypes:   append([]types.Type(nil), params...),
-		retType:    params[0],
-		emptyNull:  true,
-		saveArg:    true,
-	}
-	return exec, nil
-}
-
-func (exec *quantileExactWeightedExec) Configure(config []byte) error {
-	level, err := decodeQuantileExactWeightedConfig(config)
-	if err != nil {
-		return err
-	}
-	exec.level = level
-	return nil
-}
-
-func (exec *quantileExactWeightedExec) Fill(
-	groupIndex int, row int, vectors []*vector.Vector,
-) error {
-	return exec.BatchFill(row, []uint64{uint64(groupIndex + 1)}, vectors)
-}
-
-func (exec *quantileExactWeightedExec) BulkFill(
-	groupIndex int, vectors []*vector.Vector,
-) error {
-	if len(vectors) != 2 || vectors[0] == nil || vectors[1] == nil {
-		return mpool.ErrAllocationAccountInvalid
-	}
-	groups, err := makeAccountedScratch[uint64](
-		exec.allocation, exec.mp, vectors[0].Length())
-	if err != nil {
-		return err
-	}
-	defer mpool.FreeSlice(exec.mp, groups)
-	for i := range groups {
-		groups[i] = uint64(groupIndex + 1)
-	}
-	return exec.BatchFill(0, groups, vectors)
-}
-
-func (exec *quantileExactWeightedExec) BatchFill(
-	offset int, groups []uint64, vectors []*vector.Vector,
-) error {
-	if len(vectors) != 2 || vectors[0] == nil || vectors[1] == nil {
-		return mpool.ErrAllocationAccountInvalid
-	}
-	// Weights are validated in their own argument type before any conversion,
-	// so an invalid row aborts the query at fill time (decision D4). The scan
-	// alone performs no allocations and cannot perturb the preflight contract.
-	if err := exec.validateWeightRows(offset, groups, vectors); err != nil {
-		return err
-	}
-	// The generic saved-argument admission enforces the paired-NULL rule for
-	// multi-argument rows and deduplicates exact typed pairs under DISTINCT.
-	return exec.batchFillArgs(offset, groups, vectors, exec.isDistinct)
-}
-
-func (exec *quantileExactWeightedExec) validateWeightRows(
-	offset int, groups []uint64, vectors []*vector.Vector,
-) error {
-	for i, group := range groups {
-		if group == GroupNotMatched {
-			continue
-		}
-		logicalRow := offset + i
-		valueRow, err := preflightPhysicalRow(vectors[0], logicalRow)
-		if err != nil {
-			return err
-		}
-		weightRow, err := preflightPhysicalRow(vectors[1], logicalRow)
-		if err != nil {
-			return err
-		}
-		if vectors[0].IsNull(uint64(valueRow)) ||
-			vectors[1].IsNull(uint64(weightRow)) {
-			continue
-		}
-		raw := vectors[1].GetRawBytesAt(weightRow)
-		if _, err = quantileExactWeightedWeightBytes(
-			exec.argTypes[1], raw); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func (exec *quantileExactWeightedExec) BatchMerge(
-	next AggFuncExec, offset int, groups []uint64,
-) error {
-	other, ok := next.(*quantileExactWeightedExec)
-	if !ok || !exec.compatible(other) {
-		return mpool.ErrAllocationAccountMismatch
-	}
-	return exec.batchMergeArgs(&other.aggExec, offset, groups, exec.isDistinct)
-}
-
-func (exec *quantileExactWeightedExec) PreflightBatchMerge(
-	next AggFuncExec, offset int, groups []uint64,
-) error {
-	other, ok := next.(*quantileExactWeightedExec)
-	if !ok || !exec.compatible(other) {
-		return mpool.ErrAllocationAccountMismatch
-	}
-	return exec.aggExec.PreflightBatchMerge(other, offset, groups)
-}
-
-func (exec *quantileExactWeightedExec) compatible(
-	other *quantileExactWeightedExec,
-) bool {
-	return other != nil && exec.aggId == other.aggId &&
-		len(exec.argTypes) == 2 && len(other.argTypes) == 2 &&
-		exec.argTypes[0].Eq(other.argTypes[0]) &&
-		exec.argTypes[1].Eq(other.argTypes[1]) &&
-		exec.retType.Eq(other.retType) &&
-		exec.level != nil && other.level != nil &&
-		exec.level.Cmp(other.level) == 0
-}
-
-func (exec *quantileExactWeightedExec) Flush() ([]*vector.Vector, error) {
-	return exec.FlushWithContext(context.Background())
-}
-
-// FlushWithContext finalizes every group. SCRATCH is allocation-accounted and
-// released on the success path and every error path; RESULT VECTORS are freed
-// only on an error return through the framework's error-only cleanup, and a
-// successful return transfers them to the caller (decision D12: the window
-// and group-merge consumers retain, read, and later release returned output).
-func (exec *quantileExactWeightedExec) FlushWithContext(
-	ctx context.Context,
-) (_ []*vector.Vector, retErr error) {
-	if exec.level == nil {
-		return nil, moerr.NewInternalErrorNoCtx(
-			"quantileExactWeighted: level configuration is not set")
-	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	results := make([]*vector.Vector, len(exec.state))
-	defer freeAggregateResultsOnError(exec.mp, results, &retErr)
-	for chunk := range exec.state {
-		if err := context.Cause(ctx); err != nil {
-			return nil, err
-		}
-		state := &exec.state[chunk]
-		result, err := exec.newFinalVector(exec.retType)
-		if err != nil {
-			return nil, err
-		}
-		results[chunk] = result
-		if err = result.PreExtend(int(state.length), exec.mp); err != nil {
-			return nil, err
-		}
-		for row := uint16(0); row < uint16(state.length); row++ {
-			if err := context.Cause(ctx); err != nil {
-				return nil, err
-			}
-			if state.argCnt[row] == 0 {
-				if err := vector.AppendNull(result, exec.mp); err != nil {
-					return nil, err
-				}
-				continue
-			}
-			if err := exec.appendGroupResult(ctx, result, state, row); err != nil {
-				return nil, err
-			}
-		}
-	}
-	return results, nil
-}
-
-// appendGroupResult finalizes one non-empty group and appends its selected
-// value (or NULL) to the chunk's result vector. It owns the group's restored
-// value rows and the converted-weight collapse scratch (both freed on every
-// return); the completed result vector belongs to FlushWithContext's
-// caller-owned contract.
-func (exec *quantileExactWeightedExec) appendGroupResult(
-	ctx context.Context, result *vector.Vector, state *aggState, row uint16,
-) error {
-	values, rowWeights, total, err := exec.restorePairs(ctx, state, row)
-	if err != nil {
-		return err
-	}
-	defer values.Free(exec.mp)
-	defer mpool.FreeSlice(exec.mp, rowWeights)
-	resultRow, err := exec.weightedResultRow(ctx, values, rowWeights, total)
-	if err != nil {
-		return err
-	}
-	if resultRow < 0 {
-		return vector.AppendNull(result, exec.mp)
-	}
-	return result.UnionOne(values, resultRow, exec.mp)
-}
-
-// restorePairs materializes one group's typed values from the saved-argument
-// arena and converts every retained weight exactly once during the same
-// single scan, accumulating the group's exact total W. The typed weight
-// COLUMN is never materialized a second time (decision D12's resource model):
-// per-group temporary data is the restored value rows plus the 8-byte-per-
-// row sort selectors and converted collapse weights, never a second copy of
-// the pair payload. Cancellation is checked at a bounded row cadence so a
-// cancelled context aborts the scan of a large group without finishing it.
-func (exec *quantileExactWeightedExec) restorePairs(
-	ctx context.Context, state *aggState, row uint16,
-) (*vector.Vector, []uint64, uint64, error) {
-	count := int(state.argCnt[row])
-	values, err := exec.newFinalVector(exec.argTypes[0])
-	if err != nil {
-		return nil, nil, 0, err
-	}
-	rowWeights, err := makeAccountedScratch[uint64](
-		exec.allocation, exec.mp, count)
-	if err != nil {
-		values.Free(exec.mp)
-		return nil, nil, 0, err
-	}
-	freeBoth := func() {
-		values.Free(exec.mp)
-		mpool.FreeSlice(exec.mp, rowWeights)
-	}
-	if err = values.PreExtend(count, exec.mp); err != nil {
-		freeBoth()
-		return nil, nil, 0, err
-	}
-	values.SetLength(count)
-	var total uint64
-	index := 0
-	err = state.iterWithValue(row, func(key, value []byte) error {
-		if index&1023 == 0 {
-			if err := context.Cause(ctx); err != nil {
-				return err
-			}
-		}
-		payload := aggPayloadFromKeyValue(&exec.aggInfo, key, value)
-		valueBytes, weightBytes, err := parseQuantileExactWeightedPair(
-			payload,
-			exec.argTypes[0].TypeSize(),
-			exec.argTypes[1].TypeSize(),
-		)
-		if err != nil {
-			return err
-		}
-		if index >= count {
-			return moerr.NewInternalErrorNoCtx(
-				"quantileExactWeighted retained argument count mismatch")
-		}
-		if err := values.SetRawBytesAt(index, valueBytes, exec.mp); err != nil {
-			return err
-		}
-		weight, err := quantileExactWeightedWeightBytes(exec.argTypes[1], weightBytes)
-		if err != nil {
-			return err
-		}
-		summed := total + weight
-		if summed < total {
-			return moerr.NewInvalidInputNoCtx(
-				"quantileExactWeighted: total weight exceeds the uint64 range")
-		}
-		total = summed
-		rowWeights[index] = weight
-		index++
-		return nil
-	})
-	if err == nil && index != count {
-		err = moerr.NewInternalErrorNoCtx(
-			"quantileExactWeighted retained argument count mismatch")
-	}
-	if err != nil {
-		freeBoth()
-		return nil, nil, 0, err
-	}
-	return values, rowWeights, total, nil
-}
-
-// weightedResultRow returns the physical row of the selected value, or -1
-// when the group retained no pair. The sort renames the group's rows into
-// ascending value order through quantileSortSelectors, whose heap steps carry
-// the cancellation checkpoints decision D12 requires inside sorting, and the
-// cumulative scan checks cancellation at the same bounded row cadence. It owns
-// the allocation-accounted sort selector scratch and frees it on every
-// return; the restored values and converted weights stay owned by the caller.
-func (exec *quantileExactWeightedExec) weightedResultRow(
-	ctx context.Context, values *vector.Vector,
-	rowWeights []uint64, total uint64,
-) (int64, error) {
-	count := len(rowWeights)
-	if count == 0 {
-		return -1, nil
-	}
-	selectors, err := makeAccountedScratch[int64](
-		exec.allocation, exec.mp, count)
-	if err != nil {
-		return 0, err
-	}
-	defer mpool.FreeSlice(exec.mp, selectors)
-	for i := range selectors {
-		selectors[i] = int64(i)
-	}
-	if err := quantileSortSelectors(ctx, values, selectors); err != nil {
-		return 0, err
-	}
-	threshold, err := exec.weightedThreshold(total)
-	if err != nil {
-		return 0, err
-	}
-	var cumulative uint64
-	for i := 0; i < count; i++ {
-		if i&1023 == 0 {
-			if err := context.Cause(ctx); err != nil {
-				return 0, err
-			}
-		}
-		cumulative += rowWeights[selectors[i]]
-		if cumulative >= threshold {
-			return selectors[i], nil
-		}
-	}
-	return selectors[0], nil
 }
 
 // quantileValueLessFunc returns the ascending SQL-order comparison between
@@ -607,37 +247,6 @@ func quantileSortSelectors(
 	return nil
 }
 
-// weightedThreshold computes k = ceil(level * W) exactly once per group with
-// arbitrary-precision arithmetic. level <= 1 guarantees k <= W, so k always
-// fits uint64 even for levels like 1e-100 whose rational denominator is huge.
-func (exec *quantileExactWeightedExec) weightedThreshold(total uint64) (uint64, error) {
-	if total == 0 {
-		return 0, nil
-	}
-	scratch := &exec.arithmetic
-	scratch.constants()
-	scratch.rank.SetUint64(total)
-	scratch.rank.Mul(&scratch.rank, exec.level.Num())
-	scratch.quotient.QuoRem(&scratch.rank, exec.level.Denom(), &scratch.remainder)
-	if scratch.remainder.Sign() != 0 {
-		scratch.quotient.Add(&scratch.quotient, &scratch.one)
-	}
-	if !scratch.quotient.IsUint64() {
-		return 0, moerr.NewInternalErrorNoCtx(
-			"quantileExactWeighted: level threshold exceeds the total weight")
-	}
-	return scratch.quotient.Uint64(), nil
-}
-
-func (exec *quantileExactWeightedExec) newFinalVector(
-	typ types.Type,
-) (*vector.Vector, error) {
-	if exec.allocation != nil {
-		return exec.allocation.newVector(typ, exec.mp)
-	}
-	return vector.NewVec(typ, exec.mp), nil
-}
-
 // parseQuantileExactWeightedPair splits one retained multi-argument member,
 // which the arena stores as length-delimited raw segments
 // [len][value][len][weight] for both saved and canonical DISTINCT forms.
@@ -665,19 +274,6 @@ func parseQuantileExactWeightedPair(
 		return nil, nil, badRetainedPair()
 	}
 	return payload[4 : 4+valueLen], payload[weightAt+4 : weightAt+4+weightLen], nil
-}
-
-func (exec *quantileExactWeightedExec) Size() int64 {
-	var size int64
-	for _, state := range exec.state {
-		size += int64(cap(state.argCnt))*4 +
-			int64(cap(state.argbuf)) + int64(cap(state.argScratch))
-	}
-	for _, state := range exec.standby {
-		size += int64(cap(state.argCnt))*4 +
-			int64(cap(state.argbuf)) + int64(cap(state.argScratch))
-	}
-	return size
 }
 
 func invalidQuantileExactWeightedWeight(reason string) error {
@@ -834,4 +430,206 @@ func quantileExactWeightedDecimal128Weight(
 			"within the uint64 range")
 	}
 	return quotient, nil
+}
+
+// quantileExactWeightedDef is quantileExactWeighted(level)(value, weight):
+// the smallest value whose cumulative weight, in value order, reaches
+// ceil(level * total weight); no interpolation. It keeps its (value, weight)
+// pairs, and checks each weight as it saves the pair, so an invalid weight
+// fails the query at fill time (decision D4).
+func quantileExactWeightedDef(args []types.Type) (*AggregateDef, error) {
+	if len(args) != 2 {
+		return nil, moerr.NewInternalErrorNoCtx(
+			"quantileExactWeighted requires a value and a weight argument")
+	}
+	if !QuantileExactWeightedSupportedValueType(args[0]) {
+		return nil, moerr.NewInvalidInputNoCtxf(
+			"quantileExactWeighted does not support %s values", args[0].Oid)
+	}
+	if !QuantileExactWeightedSupportedWeightType(args[1]) {
+		return nil, moerr.NewInvalidInputNoCtxf(
+			"quantileExactWeighted does not support %s weights", args[1].Oid)
+	}
+	q := &quantileExactWeighted{value: args[0], weight: args[1]}
+	return &AggregateDef{
+		Name:   "quantileExactWeighted",
+		Args:   slices.Clone(args),
+		Result: args[0],
+		State:  []StateColumn{{Kind: StateSavedArgs, Init: InitNull}},
+		Step:   q.step,
+		Configure: func(config []byte) (err error) {
+			q.level, err = decodeQuantileExactWeightedConfig(config)
+			return err
+		},
+		Final: q.final,
+	}, nil
+}
+
+type quantileExactWeighted struct {
+	value, weight types.Type
+	level         *big.Rat
+	arithmetic    percentileArithmeticScratch
+}
+
+// step checks the weight of each pair, in its own type and before any
+// conversion, then saves the pairs. The check allocates nothing.
+func (q *quantileExactWeighted) step(s *States, offset int, groups []uint64, args []*vector.Vector) error {
+	for i, group := range groups {
+		if group == GroupNotMatched {
+			continue
+		}
+		valueRow, err := preflightPhysicalRow(args[0], offset+i)
+		if err != nil {
+			return err
+		}
+		weightRow, err := preflightPhysicalRow(args[1], offset+i)
+		if err != nil {
+			return err
+		}
+		if args[0].IsNull(uint64(valueRow)) || args[1].IsNull(uint64(weightRow)) {
+			continue
+		}
+		if _, err = quantileExactWeightedWeightBytes(q.weight, args[1].GetRawBytesAt(weightRow)); err != nil {
+			return err
+		}
+	}
+	return s.Save(offset, groups, args)
+}
+
+// final appends each group's result. Per group it restores the values into
+// a vector and converts each weight once, sorts the rows by value, and scans
+// the cumulative weight; the sort and the scans check the context at a
+// bounded cadence (decision D12).
+func (q *quantileExactWeighted) final(s *States, chunk int, out *vector.Vector) error {
+	if q.level == nil {
+		return moerr.NewInternalErrorNoCtx("quantileExactWeighted: level configuration is not set")
+	}
+	ctx := s.Context()
+	mp := out.MPool()
+	values, err := s.ae.allocation.newVector(q.value, mp)
+	if err != nil {
+		return err
+	}
+	defer values.Free(mp)
+	var weights []uint64
+	var selectors []int64
+	defer func() {
+		if weights != nil {
+			mpool.FreeSlice(s.ae.mp, weights)
+		}
+		if selectors != nil {
+			mpool.FreeSlice(s.ae.mp, selectors)
+		}
+	}()
+	for row := range s.Rows(chunk) {
+		if err = context.Cause(ctx); err != nil {
+			return err
+		}
+		n := s.SavedRows(chunk, row)
+		if n == 0 {
+			if err = vector.AppendNull(out, mp); err != nil {
+				return err
+			}
+			continue
+		}
+		values.CleanOnlyData()
+		if err = values.PreExtend(n, mp); err != nil {
+			return err
+		}
+		values.SetLength(n)
+		if err = grow(s, &weights, n); err != nil {
+			return err
+		}
+		var total uint64
+		index := 0
+		err = s.EachSaved(chunk, row, func(pair []byte) error {
+			if index&1023 == 0 {
+				if err := context.Cause(ctx); err != nil {
+					return err
+				}
+			}
+			value, weightBytes, err := parseQuantileExactWeightedPair(
+				pair, q.value.TypeSize(), q.weight.TypeSize())
+			if err != nil {
+				return err
+			}
+			if index >= n {
+				return moerr.NewInternalErrorNoCtx("quantileExactWeighted retained argument count mismatch")
+			}
+			if err = values.SetRawBytesAt(index, value, mp); err != nil {
+				return err
+			}
+			weight, err := quantileExactWeightedWeightBytes(q.weight, weightBytes)
+			if err != nil {
+				return err
+			}
+			if total+weight < total {
+				return moerr.NewInvalidInputNoCtx(
+					"quantileExactWeighted: total weight exceeds the uint64 range")
+			}
+			total += weight
+			weights[index] = weight
+			index++
+			return nil
+		})
+		if err == nil && index != n {
+			err = moerr.NewInternalErrorNoCtx("quantileExactWeighted retained argument count mismatch")
+		}
+		if err != nil {
+			return err
+		}
+		if err = grow(s, &selectors, n); err != nil {
+			return err
+		}
+		for i := range selectors {
+			selectors[i] = int64(i)
+		}
+		if err = quantileSortSelectors(ctx, values, selectors); err != nil {
+			return err
+		}
+		threshold, err := q.threshold(total)
+		if err != nil {
+			return err
+		}
+		pick := selectors[0]
+		var cumulative uint64
+		for i, selected := range selectors {
+			if i&1023 == 0 {
+				if err = context.Cause(ctx); err != nil {
+					return err
+				}
+			}
+			cumulative += weights[selected]
+			if cumulative >= threshold {
+				pick = selected
+				break
+			}
+		}
+		if err = out.UnionOne(values, pick, mp); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// threshold computes k = ceil(level * W) exactly with arbitrary-precision
+// arithmetic. level <= 1 guarantees k <= W, so k always fits uint64 even for
+// levels like 1e-100 whose rational denominator is huge.
+func (q *quantileExactWeighted) threshold(total uint64) (uint64, error) {
+	if total == 0 {
+		return 0, nil
+	}
+	scratch := &q.arithmetic
+	scratch.constants()
+	scratch.rank.SetUint64(total)
+	scratch.rank.Mul(&scratch.rank, q.level.Num())
+	scratch.quotient.QuoRem(&scratch.rank, q.level.Denom(), &scratch.remainder)
+	if scratch.remainder.Sign() != 0 {
+		scratch.quotient.Add(&scratch.quotient, &scratch.one)
+	}
+	if !scratch.quotient.IsUint64() {
+		return 0, moerr.NewInternalErrorNoCtx(
+			"quantileExactWeighted: level threshold exceeds the total weight")
+	}
+	return scratch.quotient.Uint64(), nil
 }

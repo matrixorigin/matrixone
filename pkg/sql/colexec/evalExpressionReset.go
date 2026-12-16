@@ -361,7 +361,7 @@ func (expr *FunctionExpressionExecutor) doFold(proc *process.Process, atRuntime 
 			// Lazy folding evaluated exactly one non-NULL value arm. Conditions
 			// and the typed placeholders for skipped arms never contribute.
 			for i, v := range expr.parameterResults {
-				if v == nil || v.IsNull(0) || !function.IsStringValueArm(expr.fid, i, len(expr.parameterResults)) {
+				if v == nil || v.IsNull(0) || (expr.fid == function.CASE && i != len(expr.parameterResults)-1) {
 					continue
 				}
 				s.rows = textRows{all: expr.armRows(i).contains(0)}

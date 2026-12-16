@@ -76,6 +76,7 @@ type PartitionState struct {
 	tombstoneObjectsNameIndex *btree.BTreeG[objectio.ObjectEntry]
 
 	rowPrimaryKeyIndex *btree.BTreeG[*PrimaryIndexEntry]
+	blockRanges        *btree.BTreeG[*blockRangeSummary]
 	rowClusterIndex    *btree.BTreeG[*PrimaryIndexEntry]
 
 	// The optional index is Fresh (zero key), Active, or permanently Disabled.
@@ -517,6 +518,7 @@ func (p *PartitionState) handleDataObjectEntry(
 			// aobj has only one blk
 			BlockID: blkID,
 		}
+		var rangeDropper rowRangeDropper
 		for ok := iter.Seek(pivot); ok; ok = iter.Next() {
 			entry := iter.Item()
 			if entry.BlockID != blkID {
@@ -533,7 +535,7 @@ func (p *PartitionState) handleDataObjectEntry(
 			// the deletes for it.
 			if entry.Time.LE(&objEntry.DeleteTime) {
 				// delete the row
-				p.rows.Delete(entry)
+				p.removeReplayRow(entry, &rangeDropper)
 
 				// delete the row's primary index
 				p.deleteRowIndexes(entry, &clusterPacker)
@@ -619,6 +621,7 @@ func (p *PartitionState) handleTombstoneObjectEntry(
 		truncatePoint := objEntry.DeleteTime
 
 		var deletedRow *RowEntry
+		var rangeDropper rowRangeDropper
 		var tbIter = p.inMemTombstoneRowIdIndex.Copy().Iter()
 		defer tbIter.Release()
 
@@ -643,7 +646,7 @@ func (p *PartitionState) handleTombstoneObjectEntry(
 				continue
 			}
 
-			p.rows.Delete(deletedRow)
+			p.removeReplayRow(deletedRow, &rangeDropper)
 			p.inMemTombstoneRowIdIndex.Delete(tbIter.Item())
 			p.deleteRowIndexes(deletedRow, &clusterPacker)
 		}
@@ -785,6 +788,7 @@ func (p *PartitionState) HandleDataObjectList(
 			objID := objEntry.ObjectStats.ObjectName().ObjectId()
 			trunctPoint := startTSCol[idx]
 			blkCnt := objEntry.ObjectStats.BlkCnt()
+			var rangeDropper rowRangeDropper
 			for i := uint32(0); i < blkCnt; i++ {
 				blkID := objectio.NewBlockidWithObjectID(objID, uint16(i))
 				pivot := &RowEntry{
@@ -799,7 +803,7 @@ func (p *PartitionState) HandleDataObjectList(
 						continue
 					}
 					if entry.Time.LE(&trunctPoint) {
-						p.rows.Delete(entry)
+						p.removeReplayRow(entry, &rangeDropper)
 						p.deleteRowIndexes(entry, &clusterPacker)
 						numDeleted++
 						blockDeleted++
@@ -886,6 +890,7 @@ func (p *PartitionState) HandleTombstoneObjectList(
 		truncatePoint := startTSCol[idx]
 
 		var deletedRow *RowEntry
+		var rangeDropper rowRangeDropper
 
 		for ok := tbIter.Seek(&PrimaryIndexEntry{
 			Bytes: objEntry.ObjectName().ObjectId()[:],
@@ -908,7 +913,7 @@ func (p *PartitionState) HandleTombstoneObjectList(
 				continue
 			}
 
-			p.rows.Delete(deletedRow)
+			p.removeReplayRow(deletedRow, &rangeDropper)
 			p.inMemTombstoneRowIdIndex.Delete(tbIter.Item())
 			p.deleteRowIndexes(deletedRow, &clusterPacker)
 		}
@@ -1055,9 +1060,22 @@ func (p *PartitionState) HandleRowsInsert(
 	)
 	clusterKeys := p.encodeClusterKeys(sourceBatch, attrs, packer, keys)
 
+	// A new singleton fragment costs more to index than it can save.
+	// Existing summaries must still observe even a one-row extension.
+	var inputs [replayRangeColumns]rangeInput
+	nextRange := len(rowIDVector)
+	if replayed != nil && (len(rowIDVector) > 1 || p.blockRanges != nil) {
+		inputs = replayRangeInputs(replayed, primarySeqnum)
+		if inputs[0].vec != nil || p.blockRanges != nil {
+			nextRange = 0
+		}
+	}
 	var numInserted int64
 	for i, rowID := range rowIDVector {
 		blockID := rowID.CloneBlockID()
+		if i == nextRange {
+			nextRange = p.addRowRanges(rowIDVector, i, blockID, inputs)
+		}
 		pivot := &RowEntry{
 			BlockID: blockID,
 			RowID:   rowID,
@@ -1229,6 +1247,9 @@ func (p *PartitionState) Copy() *PartitionState {
 		end:                       p.end,
 		appliedTo:                 p.appliedTo,
 		prefetch:                  p.prefetch,
+	}
+	if p.blockRanges != nil {
+		state.blockRanges = p.blockRanges.Copy()
 	}
 	if len(p.checkpoints) > 0 {
 		state.checkpoints = make([]string, len(p.checkpoints))

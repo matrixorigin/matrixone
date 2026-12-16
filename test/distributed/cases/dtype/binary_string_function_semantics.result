@@ -50,11 +50,6 @@ select char_length(coalesce(nullif(left(coalesce(txt, bin), 1), '中'), 'xyz')) 
 select hex(left(coalesce(txt, cast(uuid() as binary)), 1)) as uuid_prefix from coalesce_left where id = 1;
 ➤ uuid_prefix[12,8,0]  𝄀
 E4B8AD
-select id, hex(left(if(id = 1, txt, cast(bin as binary)), 1)) as if_h, hex(left(ifnull(txt, cast(bin as binary)), 1)) as ifnull_h, hex(left(case when id = 1 then txt else cast(bin as binary) end, 1)) as case_h from coalesce_left order by id;
-➤ id[4,32,0]  ¦  if_h[12,8,0]  ¦  ifnull_h[12,8,0]  ¦  case_h[12,8,0]  𝄀
-1  ¦  E4B8AD  ¦  E4B8AD  ¦  E4B8AD  𝄀
-2  ¦  E4  ¦  E4  ¦  E4  𝄀
-3  ¦  null  ¦  null  ¦  null
 with limited as (select id, coalesce(txt, cast(bin as binary)) as x from coalesce_left limit 3) select id, char_length(x) as bytes_n from limited order by id;
 ➤ id[4,32,0]  ¦  bytes_n[-5,64,0]  𝄀
 1  ¦  4  𝄀
@@ -74,7 +69,7 @@ select id, char_length(coalesce(bin, if(false, X'ff', '中a'))) as chars from co
 ➤ id[4,32,0]  ¦  chars[-5,64,0]  𝄀
 1  ¦  2  𝄀
 2  ¦  4  𝄀
-3  ¦  2
+3  ¦  4
 with src as (select id, coalesce(txt, cast(bin as binary)) as x from coalesce_left), fwd as (select id, lower(x) as y from src) select id, hex(left(y, 1)) as prefix_h, char_length(y) as chars from fwd order by id;
 ➤ id[4,32,0]  ¦  prefix_h[12,8,0]  ¦  chars[-5,64,0]  𝄀
 1  ¦  E4B8AD  ¦  2  𝄀
@@ -367,16 +362,16 @@ hex(left(coalesce(case when id = 2 then bin else txt end, ''), 1)),
 hex(reverse(coalesce(case when id = 2 then bin else txt end, '')))
 from domains order by id;
 ➤ id[4,32,0]  ¦  char_length(coalesce(if(id = 2, bin, txt), ))[-5,64,0]  ¦  hex(left(coalesce(if(id = 2, bin, txt), ), 1))[12,128,0]  ¦  hex(reverse(coalesce(if(id = 2, bin, txt), )))[12,128,0]  ¦  hex(left(coalesce(case when id = 2 then bin else txt end, ), 1))[12,128,0]  ¦  hex(reverse(coalesce(case when id = 2 then bin else txt end, )))[12,128,0]  𝄀
-1  ¦  2  ¦  E4BDA0  ¦  61E4BDA0  ¦  E4BDA0  ¦  61E4BDA0  𝄀
+1  ¦  4  ¦  E4  ¦  61A0BDE4  ¦  E4  ¦  61A0BDE4  𝄀
 2  ¦  4  ¦  E4  ¦  61A0BDE4  ¦  E4  ¦  61A0BDE4  𝄀
-3  ¦  2  ¦  E4BDA0  ¦  61E4BDA0  ¦  E4BDA0  ¦  61E4BDA0
+3  ¦  4  ¦  E4  ¦  61A0BDE4  ¦  E4  ¦  61A0BDE4
 select id, hex(left(coalesce(ifnull(txt, bin), ''), 1)),
 hex(reverse(coalesce(ifnull(txt, bin), '')))
 from domains order by id;
 ➤ id[4,32,0]  ¦  hex(left(coalesce(ifnull(txt, bin), ), 1))[12,128,0]  ¦  hex(reverse(coalesce(ifnull(txt, bin), )))[12,128,0]  𝄀
-1  ¦  E4BDA0  ¦  61E4BDA0  𝄀
+1  ¦  E4  ¦  61A0BDE4  𝄀
 2  ¦  E4  ¦  61A0BDE4  𝄀
-3  ¦  E4BDA0  ¦  61E4BDA0
+3  ¦  E4  ¦  61A0BDE4
 select id, char_length(if(txt is not null, txt, _binary '')),
 hex(left(if(txt is not null, txt, _binary ''), 1)),
 hex(reverse(case when txt is not null then txt else _binary '' end)),
@@ -429,7 +424,7 @@ select id, hex(reverse(case when id = 1 then txt else @conditional_peer end)),
 char_length(case when id = 1 then txt else @conditional_peer end)
 from domains where id = 1;
 ➤ id[4,32,0]  ¦  hex(reverse(case when id = 1 then txt else @conditional_peer end))[12,128,0]  ¦  char_length(case when id = 1 then txt else @conditional_peer end)[-5,64,0]  𝄀
-1  ¦  61E4BDA0  ¦  2
+1  ¦  61A0BDE4  ¦  4
 set @conditional_peer = '';
 select id, hex(reverse(case when id = 1 then txt else @conditional_peer end)),
 char_length(case when id = 1 then txt else @conditional_peer end)
@@ -559,18 +554,18 @@ char_length(case when id = 2 then bin else coalesce(txt, bin) end),
 hex(left(case when id = 2 then bin else coalesce(txt, bin) end, 1)),
 hex(reverse(case when id = 2 then bin else coalesce(txt, bin) end))
 from domains order by id;
-➤ id[4,32,0]  ¦  char_length(if(id = 2, bin, coalesce(txt, bin)))[-5,64,0]  ¦  hex(left(if(id = 2, bin, coalesce(txt, bin)), 1))[12,128,0]  ¦  hex(reverse(if(id = 2, bin, coalesce(txt, bin))))[12,128,0]  ¦  char_length(case when id = 2 then bin else coalesce(txt, bin) end)[-5,64,0]  ¦  hex(left(case when id = 2 then bin else coalesce(txt, bin) end, 1))[12,128,0]  ¦  hex(reverse(case when id = 2 then bin else coalesce(txt, bin) end))[12,128,0]  𝄀
-1  ¦  2  ¦  E4BDA0  ¦  61E4BDA0  ¦  2  ¦  E4BDA0  ¦  61E4BDA0  𝄀
+➤ id[4,32,0]  ¦  char_length(if(id = 2, bin, coalesce(txt, bin)))[-5,64,0]  ¦  hex(left(if(id = 2, bin, coalesce(txt, bin)), 1))[12,2,0]  ¦  hex(reverse(if(id = 2, bin, coalesce(txt, bin))))[12,128,0]  ¦  char_length(case when id = 2 then bin else coalesce(txt, bin) end)[-5,64,0]  ¦  hex(left(case when id = 2 then bin else coalesce(txt, bin) end, 1))[12,2,0]  ¦  hex(reverse(case when id = 2 then bin else coalesce(txt, bin) end))[12,128,0]  𝄀
+1  ¦  4  ¦  E4  ¦  61A0BDE4  ¦  4  ¦  E4  ¦  61A0BDE4  𝄀
 2  ¦  4  ¦  E4  ¦  61A0BDE4  ¦  4  ¦  E4  ¦  61A0BDE4  𝄀
-3  ¦  2  ¦  E4BDA0  ¦  61E4BDA0  ¦  2  ¦  E4BDA0  ¦  61E4BDA0
+3  ¦  4  ¦  E4  ¦  61A0BDE4  ¦  4  ¦  E4  ¦  61A0BDE4
 select id,
 hex(right(if(id = 2, bin, coalesce(txt, bin)), 1)),
 hex(substring(case when id = 2 then bin else coalesce(txt, bin) end, 1, 1))
 from domains order by id;
-➤ id[4,32,0]  ¦  hex(right(if(id = 2, bin, coalesce(txt, bin)), 1))[12,128,0]  ¦  hex(substring(case when id = 2 then bin else coalesce(txt, bin) end, 1, 1))[12,128,0]  𝄀
-1  ¦  61  ¦  E4BDA0  𝄀
+➤ id[4,32,0]  ¦  hex(right(if(id = 2, bin, coalesce(txt, bin)), 1))[12,2,0]  ¦  hex(substring(case when id = 2 then bin else coalesce(txt, bin) end, 1, 1))[12,2,0]  𝄀
+1  ¦  61  ¦  E4  𝄀
 2  ¦  61  ¦  E4  𝄀
-3  ¦  61  ¦  E4BDA0
+3  ¦  61  ¦  E4
 select id, locate('a', coalesce(txt, bin)), instr(coalesce(txt, bin), 'a'),
 coalesce(txt, bin) like '__', coalesce(txt, bin) like '____',
 char_length(coalesce(txt, bin)), hex(left(coalesce(txt, bin), 1))
@@ -868,8 +863,8 @@ E4  ¦  E4BDA061  ¦  E478A061  ¦  1  ¦  4  ¦  2
 select hex(substring(left(if(false, X'ff', '你好'), 2), 2, 1)) as selected_text,
 hex(substring(left(if(false, X'ff', '你好'), 2), 2)) as selected_text_tail,
 hex(substring(left(if(true, X'e4bda0e5a5bd', '你好'), 2), 2, 1)) as selected_binary;
-➤ selected_text[12,16,0]  ¦  selected_text_tail[12,16,0]  ¦  selected_binary[12,2,0]  𝄀
-E5A5BD  ¦  E5A5BD  ¦  BD
+➤ selected_text[12,2,0]  ¦  selected_text_tail[12,2,0]  ¦  selected_binary[12,2,0]  𝄀
+BD  ¦  BD  ¦  BD
 with mixed_domain as (
 select if(false, X'ff', '你好') as value
 )

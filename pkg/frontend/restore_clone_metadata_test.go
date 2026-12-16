@@ -18,6 +18,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/golang/mock/gomock"
@@ -92,6 +93,33 @@ func TestRecordRestoredBranchOriginWithUnavailableHistory(t *testing.T) {
 			require.Equal(t, []uint32{0, 42, 0, 0}, bh.executionAccountIDs)
 		})
 	}
+}
+
+func TestRestoreHistoryFullBatchAndTail(t *testing.T) {
+	// Keep the real catalog query and insert boundaries covered independently
+	// of the small-batch RESTORE/PICK integration tests.
+	bh := &backgroundExecTest{}
+	bh.init()
+	state := &restoreBranchHistory{snapshot: types.BuildTS(123, 0), dag: databranchutils.NewDAG(nil)}
+	var ids, values []string
+	for i := 1; i <= 257; i++ {
+		state.tables = append(state.tables, restoredBranchTable{
+			source: restoreTableIdentity{logical: uint64(i)}, target: uint64(1000 + i),
+		})
+		ids = append(ids, fmt.Sprint(i))
+		values = append(values, fmt.Sprintf("(%d,%d)", 1000+i, i))
+	}
+	read := fmt.Sprintf("select logical_id,root_logical_id from mo_catalog.%s {MO_TS = '%s'} where logical_id in (",
+		catalog.MO_BRANCH_ORIGIN, state.snapshot.ToString())
+	write := fmt.Sprintf("insert into mo_catalog.%s (logical_id,root_logical_id) values ", catalog.MO_BRANCH_ORIGIN)
+	first := read + strings.Join(ids[:256], ",") + ")"
+	last := read + "257)"
+	bh.sql2result[first] = newMrsForRestoreStringRows([]string{"logical_id", "root_logical_id"}, [][]interface{}{{"1", "501"}})
+	bh.sql2err[last] = moerr.NewFileNotFound(t.Context(), "historical origin catalog")
+	ctx := context.WithValue(t.Context(), restoreBranchHistoryKey{}, state)
+	require.NoError(t, flushRestoredBranchOrigins(ctx, bh))
+	values[0] = "(1001,501)"
+	require.Equal(t, []string{first, last, write + strings.Join(values[:256], ","), write + "(1257,0)"}, bh.executedSQLs)
 }
 
 func TestRestoredForkOriginsRetainCompletedParentBatch(t *testing.T) {

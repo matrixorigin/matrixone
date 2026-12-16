@@ -97,13 +97,11 @@ type projectedCoalesceRef struct {
 // The first selector able to produce text must have a direct text arm.
 // Inspect each operand only once while binding, including nested calls.
 func selectsTextArm(e *Expr) bool {
-	if !isStaticBinaryString(e) || e.GetF() == nil {
+	if !isStaticBinaryString(e) || funcName(e) != "coalesce" {
 		return false
 	}
-	fid, _ := function.DecodeOverloadID(e.GetF().GetFunc().GetObj())
-	args := e.GetF().Args
-	for i, arg := range args {
-		if function.IsStringValueArm(fid, i, len(args)) && function.TextRowSource(arg) {
+	for _, arg := range e.GetF().Args {
+		if function.TextRowSource(arg) {
 			return true
 		}
 	}
@@ -128,15 +126,18 @@ func selectedTextValue(expr *Expr, resolve func(*Expr) bool) bool {
 	}
 	fid, _ := function.DecodeOverloadID(fn.Func.Obj)
 	switch fid {
-	case function.COALESCE, function.CASE, function.IFF:
-		for i, arg := range fn.Args {
-			if function.IsStringValueArm(fid, i, len(fn.Args)) && (function.TextRowSource(arg) || selectedTextValue(arg, resolve)) {
+	case function.COALESCE:
+		for _, arg := range fn.Args {
+			if function.TextRowSource(arg) || selectedTextValue(arg, resolve) {
 				return true
 			}
 		}
 	default:
-		i, _, forward := function.SelectedStringArgument(fid)
-		return forward && i < len(fn.Args) && selectedTextValue(fn.Args[i], resolve)
+		i, _, forward := function.SelectedStringArgument(expr, fid)
+		if !forward || i >= len(fn.Args) {
+			return false
+		}
+		return fid == function.CASE && function.TextRowSource(fn.Args[i]) || selectedTextValue(fn.Args[i], resolve)
 	}
 	return false
 }
@@ -316,13 +317,13 @@ func bindProjectedTextRows(q *Query) {
 			return
 		}
 		fid, _ := function.DecodeOverloadID(fn.GetFunc().GetObj())
-		src, consume, forward := function.SelectedStringArgument(fid)
+		src, consume, forward := function.SelectedStringArgument(e, fid)
 		if isBinderConversion(e) {
 			src, forward = 0, true
 		}
 		for i, arg := range fn.Args {
 			if arg.GetCol() != nil && isStaticBinaryString(arg) &&
-				(i == src && (consume || forward) || function.IsStringValueArm(fid, i, len(fn.Args))) {
+				(i == src && (consume || forward) || fid == function.COALESCE) {
 				bind(n, arg)
 			}
 		}

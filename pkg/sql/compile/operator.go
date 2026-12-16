@@ -1126,6 +1126,12 @@ func hasPartitionedUpdateTarget(contexts []*plan.UpdateCtx) bool {
 	return false
 }
 
+func isPartitionIndexInsert(node *plan.Node) bool {
+	// Recursive FK actions can preserve extra projection columns on ordinary
+	// indexes. Only the planner knows whether those columns are routing keys.
+	return node.GetInsertCtx().GetPartitionIndexRouting()
+}
+
 func constructInsert(
 	proc *process.Process,
 	node *plan.Node,
@@ -1151,6 +1157,9 @@ func constructInsert(
 	arg.ToWriteS3 = toS3
 
 	ps := proc.GetPartitionService()
+	if ps.Enabled() && isPartitionIndexInsert(node) {
+		return insert.NewPartitionIndexInsert(arg, oldCtx.TableDef.TblId, int32(len(oldCtx.TableDef.Cols))), nil
+	}
 	if !ps.Enabled() || !features.IsPartitioned(oldCtx.TableDef.FeatureFlag) {
 		return arg, nil
 	}
@@ -2152,6 +2161,11 @@ func constructAggregateConfigWithError(
 
 	case *plan.AggregateConfig_Ewm:
 		return constructEwmConfig(f, cfg.Ewm.Args, proc)
+
+	case *plan.AggregateConfig_Uda:
+		// The call: the operator's udaexec.Program runs it.
+		config, err := cfg.Uda.Marshal()
+		return args, config, err
 	}
 	return nil, nil, moerr.NewInternalErrorNoCtxf(
 		"unknown configuration of aggregate %s", f.Func.ObjName)

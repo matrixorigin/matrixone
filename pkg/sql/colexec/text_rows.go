@@ -85,18 +85,24 @@ type stringSelection struct {
 	split            *stringSplit
 }
 
-func (e *FunctionExpressionExecutor) bindTextRows(fn *plan.Function) {
+func (e *FunctionExpressionExecutor) bindTextRows(expr *plan.Expr) {
+	fn := expr.GetF()
 	binary := types.StaticStringDomain(e.resultType) == types.StringDomainBinary
 	switch e.fid {
-	case function.COALESCE, function.CASE, function.IFF:
+	case function.COALESCE, function.CASE:
 		if !binary {
 			return
 		}
-		for i, arg := range fn.Args {
-			if !function.IsStringValueArm(e.fid, i, len(fn.Args)) {
-				continue
+		first := 0
+		if e.fid == function.CASE {
+			var forward bool
+			first, _, forward = function.SelectedStringArgument(expr, e.fid)
+			if !forward {
+				return
 			}
-			text := function.TextRowSource(arg)
+		}
+		for i := first; i < len(fn.Args); i++ {
+			text := function.TextRowSource(fn.Args[i])
 			if _, ok := executorTextRows(e.parameterExecutor[i]); !text && !ok {
 				continue
 			}
@@ -106,7 +112,7 @@ func (e *FunctionExpressionExecutor) bindTextRows(fn *plan.Function) {
 			e.textRows.textArms[i] = text
 		}
 	default:
-		i, consume, forward := function.SelectedStringArgument(e.fid)
+		i, consume, forward := function.SelectedStringArgument(expr, e.fid)
 		if e.fid == function.CAST && !fn.SyntaxExplicitCast && int32(e.overloadID) == 0 && binary {
 			i, forward = 0, true
 		}
@@ -127,9 +133,8 @@ func (e *FunctionExpressionExecutor) armRows(i int) textRows {
 	return r
 }
 
-// For CASE and IF the existing branch mask is already the exact set of
-// chosen rows. COALESCE additionally excludes rows still NULL after this arm.
-func (e *FunctionExpressionExecutor) recordArm(i int, chosen *bitmap.Bitmap, coalesce bool, n int) error {
+// recordTextArm marks the chosen non-NULL values from an operand.
+func (e *FunctionExpressionExecutor) recordTextArm(i int, chosen *bitmap.Bitmap, n int) error {
 	s := e.textRows
 	if s == nil || chosen.IsEmpty() || e.parameterResults[i].IsConstNull() {
 		return nil
@@ -148,7 +153,7 @@ func (e *FunctionExpressionExecutor) recordArm(i int, chosen *bitmap.Bitmap, coa
 	for w := 0; w < s.selected.NumWords(); w++ {
 		picked := chosen.Word(w)
 		// remaining_before & ~remaining_after == remaining_before & ~nulls.
-		if coalesce && !nulls.IsEmpty() {
+		if !nulls.IsEmpty() {
 			picked &^= nulls.GetBitmap().Word(w)
 		}
 		if !child.all {

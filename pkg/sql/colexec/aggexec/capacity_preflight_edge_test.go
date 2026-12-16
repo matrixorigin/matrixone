@@ -658,9 +658,7 @@ func TestConcreteAggregatePreflightsRejectOversizedWorkUnits(t *testing.T) {
 				require.Error(t, invalidTargetFill)
 			}
 			if tc.name == "bit-fixed" || tc.name == "count-column" ||
-				tc.name == "min-fixed" ||
-				tc.name == "bitmap-construct" || tc.name == "bitmap-or" ||
-				tc.name == "approx-percentile" {
+				tc.name == "min-fixed" {
 				require.NoError(t, invalidTargetMerge)
 			} else {
 				require.Error(t, invalidTargetMerge)
@@ -991,7 +989,7 @@ func TestAccountedOrderedGroupConcatPreflightAndResult(t *testing.T) {
 				retType:   types.T_text.ToType(),
 				emptyNull: true,
 			}
-			exec := newGroupConcatExec(mp, info, ",").(*groupConcatExec)
+			exec := newGroupConcatExec(mp, info, ",")
 			require.NoError(t, exec.SetAllocationAccount(allocation))
 			require.NoError(t, exec.Configure(testGroupConcatOrderConfig(1, []byte{groupConcatOrderAsc | groupConcatOrderNullsLast}, "|")))
 			SyncAggregatorsToChunkSize([]AggFuncExec{exec}, AggBatchSize)

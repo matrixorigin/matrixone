@@ -198,7 +198,7 @@ func TestResolveUdfBindsExactPythonRevisionAndNamespace(t *testing.T) {
 		[]interface{}{int64(44), logicalArgs, body, "python", "bigint", "app", "2026-09-20 00:00:00", ""},
 	)
 
-	inputDescriptor, returnDescriptor, signatureFingerprint, err := function.PythonSignatureMetadata(decoded.ArgTypes, decoded.ReturnType)
+	inputDescriptor, returnDescriptor, signatureFingerprint, err := function.PythonSignatureMetadata(decoded.ArgTypes, decoded.ReturnDescriptors())
 	require.NoError(t, err)
 	definitionFingerprint, err := function.PythonRoutineFingerprint(body)
 	require.NoError(t, err)

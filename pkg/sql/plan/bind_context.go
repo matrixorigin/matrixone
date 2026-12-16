@@ -823,6 +823,17 @@ func (bc *BindContext) doUnfoldStar(root *BindingTreeNode, visitedUsingCols map[
 	}
 }
 
+// isSQLUdfArgument reports whether an unqualified name is an argument of a SQL
+// routine whose body is being bound here or in an enclosing scope.
+func (bc *BindContext) isSQLUdfArgument(name string) bool {
+	for ctx := bc; ctx != nil; ctx = ctx.parent {
+		if _, ok := ctx.sqlUdfArgs[name]; ok {
+			return true
+		}
+	}
+	return false
+}
+
 func (bc *BindContext) qualifyColumnNames(astExpr tree.Expr, expandAlias ExpandAliasMode) (tree.Expr, error) {
 	var err error
 
@@ -872,7 +883,7 @@ func (bc *BindContext) qualifyColumnNames(astExpr tree.Expr, expandAlias ExpandA
 		if having, ok := bc.binder.(*HavingBinder); ok &&
 			expandAlias == AliasAfterColumn && having.resolvesAggregateAliases() {
 			name, _ := exprImpl.Func.FunctionReference.(*tree.UnresolvedName)
-			if exprImpl.WindowSpec != nil || name != nil && function.GetFunctionIsAggregateByName(strings.ToLower(name.ColName())) {
+			if exprImpl.WindowSpec != nil || name != nil && having.builder.isAggregateName(name.ColName()) {
 				// Aggregate/window inputs use source names, including when a
 				// projected alias collides. Qualify before aggregate AST reuse.
 				expandAlias = NoAlias
@@ -897,6 +908,15 @@ func (bc *BindContext) qualifyColumnNames(astExpr tree.Expr, expandAlias ExpandA
 					return nil, err
 				}
 			}
+		}
+
+	case *tree.ValueOf:
+		var call tree.Expr
+		if call, err = bc.qualifyColumnNames(exprImpl.Call, expandAlias); err != nil {
+			return nil, err
+		}
+		if fn, ok := call.(*tree.FuncExpr); ok {
+			exprImpl.Call = fn
 		}
 
 	case *tree.RangeCond:
@@ -949,6 +969,11 @@ func (bc *BindContext) qualifyColumnNames(astExpr tree.Expr, expandAlias ExpandA
 					// falling back to the source-column visibility checks.
 					return astExpr, nil
 				}
+			}
+			if bc.isSQLUdfArgument(col) {
+				// A routine argument hides a column of the same name; the
+				// binder resolves it from the unqualified name.
+				return astExpr, nil
 			}
 			if binding, ok := bc.bindingByCol[col]; ok {
 				if binding != nil {

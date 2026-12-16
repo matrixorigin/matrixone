@@ -103,8 +103,14 @@ func opUnaryBytesToBytesByStringDomain(
 // SelectedStringArgument describes the value path of a binary string call.
 // Case conversion must still run on the binary input. TRIM(mode, cuts, src)
 // and the one-sided trims operate on bytes. LPAD owns its output domain.
-func SelectedStringArgument(fid int32) (index int, consume, forward bool) {
+func SelectedStringArgument(expr *plan.Expr, fid int32) (index int, consume, forward bool) {
 	switch fid {
+	case CASE:
+		// The binder lowers NULLIF to CASE and marks its sole value
+		// source. A regular binary CASE owns its result domain.
+		if len(expr.GetF().GetArgs()) == 3 && expr.GetPreparedNumeric().GetStringDomainSource() != nil {
+			return 2, false, true
+		}
 	case UPPER, LOWER, REPEAT, LTRIM, RTRIM, NULLIF:
 		return 0, false, true
 	case TRIM:
@@ -115,19 +121,6 @@ func SelectedStringArgument(fid int32) (index int, consume, forward bool) {
 		return 0, true, false
 	}
 	return -1, false, false
-}
-
-// IsStringValueArm excludes predicates from a selector's value inputs.
-func IsStringValueArm(fid int32, i, count int) bool {
-	switch fid {
-	case COALESCE:
-		return true
-	case IFF:
-		return i > 0
-	case CASE:
-		return i%2 != 0 || i == count-1
-	}
-	return false
 }
 
 // TextRowSource reports a text operand before implicit string reconciliation.

@@ -438,6 +438,9 @@ func splitAndBindCondition(astExpr tree.Expr, expandAlias ExpandAliasMode, ctx *
 		// expr must be bool type, if not, try to do type convert
 		// but just ignore the subQuery. It will be solved at optimizer.
 		if expr.GetSub() == nil && needCast {
+			if ctx.builder != nil && ctx.builder.queryPublication != nil && !queryPublicationTruthType(expr.Typ) {
+				return nil, moerr.NewNotSupported(ctx.binder.GetContext(), "session-dependent predicate in a query publication")
+			}
 			// A GROUP BY can flatten a bare HAVING ENUM/SET condition into its
 			// display reference. Restore the stored ordinal/bitmap before the
 			// BOOL cast so truth follows MySQL numeric semantics. Ungrouped
@@ -2132,7 +2135,7 @@ func constantFoldWithPreparedExactSource(
 	}
 
 	var text bool
-	vec, free, warned, err := rule.EvaluateConstantWithDomain(proc, expr, bat, &text)
+	vec, free, warned, err := rule.EvaluateConstantExpression(proc, expr, bat, &text)
 	if err != nil {
 		return nil, err
 	}
