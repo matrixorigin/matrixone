@@ -122,7 +122,7 @@ func (builder *QueryBuilder) tryRewriteLeftJoinNullFilter(
 			found = true
 			continue
 		}
-		if exprRefsAnyTag(filter, rightTags) {
+		if exprRefsAnyTag(filter, rightTags) || ContainsVolatileFunction(filter) {
 			return nodeID, false
 		}
 		kept = append(kept, filter)
@@ -1906,6 +1906,13 @@ func (builder *QueryBuilder) pushdownLimitToTableScan(nodeID int32) {
 	}
 	if node.NodeType == plan.Node_PROJECT && len(node.Children) > 0 &&
 		(node.Limit != nil || node.Offset != nil) {
+		for _, expr := range node.ProjectList {
+			if ContainsVolatileFunction(expr) {
+				// Moving pagination below the projection would skip volatile
+				// evaluations for rows beyond the requested window.
+				return
+			}
+		}
 		child := builder.qry.Nodes[node.Children[0]]
 		if (child.NodeType == plan.Node_TABLE_SCAN && !scanHasFullTextBooleanComposition(child)) ||
 			builder.canPushLimitToSort(node, child) {
