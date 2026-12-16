@@ -1083,15 +1083,8 @@ func determineShuffleForGroupBy(node *plan.Node, builder *QueryBuilder, afterRem
 		return
 	}
 
-	// Each partial Group sees only its worker's share of the input, so the
-	// reduction that saves a MergeGroup is per worker, not over the whole input:
-	// 11M rows into 500k groups on 8 workers leaves 8 x 500k partial groups.
-	reduction := node.Stats.Outcnt / node.Stats.Selectivity / child.Stats.Outcnt
-	if workers := groupShuffleWorkers(child, builder); workers > 1 && reduction < 1 {
-		reduction = min(1, reduction*float64(workers))
-	}
-	factor := 1 / math.Pow(reduction, 0.8)
-	standardShuffle := node.Stats.HashmapStats.HashmapSize >= threshHoldForShuffleGroup*factor
+	standardShuffle := groupShuffleByCardinality(node.Stats.HashmapStats.HashmapSize,
+		node.Stats.Outcnt/node.Stats.Selectivity/child.Stats.Outcnt, groupShuffleWorkers(child, builder))
 
 	// The ordinary group estimate only accounts for the final number of groups.
 	// A mergeable COUNT(DISTINCT) also retains its exact argument set, which can
@@ -1232,10 +1225,18 @@ func groupShuffleKeyRank(
 	return groupShuffleKeyDependent
 }
 
-// shouldShuffleGroupState recognizes replicated fixed-size group state that is
-// expected to spill locally but fit with complete ownership after shuffle. This
-// is a cost estimate, not allocation admission: runtime Group owns that budget.
-// Unknown state layouts retain the existing cardinality-based policy.
+// groupShuffleByCardinality reports whether groups are enough to shuffle a
+// Group whose output is reduction times its input. Each of the workers partial
+// Groups sees only its share of the input, so the reduction that saves a
+// MergeGroup is per worker, not over the whole input: 11M rows into 500k
+// groups on 8 workers leaves 8 x 500k partial groups.
+func groupShuffleByCardinality(groups, reduction float64, workers int32) bool {
+	if workers > 1 && reduction < 1 {
+		reduction = min(1, reduction*float64(workers))
+	}
+	return groups >= threshHoldForShuffleGroup/math.Pow(reduction, 0.8)
+}
+
 // groupShuffleWorkers is the number of partial Group operators over child.
 func groupShuffleWorkers(child *plan.Node, builder *QueryBuilder) int32 {
 	if builder == nil || builder.qry == nil || child.Stats == nil {
@@ -1248,6 +1249,10 @@ func groupShuffleWorkers(child *plan.Node, builder *QueryBuilder) int32 {
 	return calcDOP(cpus, child.Stats, builder.isPrepareStatement)
 }
 
+// shouldShuffleGroupState recognizes replicated fixed-size group state that is
+// expected to spill locally but fit with complete ownership after shuffle. This
+// is a cost estimate, not allocation admission: runtime Group owns that budget.
+// Unknown state layouts retain the existing cardinality-based policy.
 func shouldShuffleGroupState(node, child *plan.Node, builder *QueryBuilder) bool {
 	if builder == nil || builder.qry == nil || node.Stats == nil ||
 		node.Stats.HashmapStats == nil || child.Stats == nil ||

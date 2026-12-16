@@ -103,26 +103,26 @@ func TestSingleRowEquiJoinRows(t *testing.T) {
 
 // Each partial Group sees its worker's share of the input: 200M rows into 2M
 // groups is a 100x reduction overall but only 12.5x per worker on 8 workers,
-// which leaves 8 x 2M partial groups for one MergeGroup.
-func TestDetermineShuffleForGroupByUsesPerWorkerReduction(t *testing.T) {
-	for _, tc := range []struct {
-		name   string
-		maxDop int64
-		want   bool
-	}{
-		{"eight-workers", 8, true},
-		{"one-worker", 1, false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			child := &plan.Node{NodeType: plan.Node_TABLE_SCAN, Stats: &plan.Stats{Outcnt: 200_000_000, Selectivity: 1, BlockNum: 25_000}}
-			key := &plan.Expr{Typ: plan.Type{Id: int32(types.T_int32)}, Ndv: 2_000_000, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: 1}}}
-			node := &plan.Node{
-				NodeType: plan.Node_AGG, Children: []int32{0}, GroupBy: []*plan.Expr{key},
-				Stats: &plan.Stats{Outcnt: 2_000_000, Selectivity: 1, HashmapStats: &plan.HashMapStats{HashmapSize: 2_000_000}},
-			}
-			builder := &QueryBuilder{qry: &plan.Query{Nodes: []*plan.Node{child, node}, MaxDop: tc.maxDop}}
-			determineShuffleForGroupBy(node, builder, false)
-			require.Equal(t, tc.want, node.Stats.HashmapStats.Shuffle)
-		})
+// which leaves 8 x 2M partial groups for one MergeGroup. The worker count is
+// given explicitly: the planner caps it by the host's CPUs.
+func TestGroupShuffleUsesPerWorkerReduction(t *testing.T) {
+	const groups, reduction = 2_000_000, 2_000_000.0 / 200_000_000
+	require.True(t, groupShuffleByCardinality(groups, reduction, 8), "eight workers")
+	require.False(t, groupShuffleByCardinality(groups, reduction, 1), "one worker")
+	require.False(t, groupShuffleByCardinality(groups, reduction, 0), "no worker count")
+	require.True(t, groupShuffleByCardinality(groups, 0.5, 8), "a reduction past 1 per worker counts as 1")
+	require.Equal(t, groupShuffleByCardinality(groups, 0.5, 8), groupShuffleByCardinality(groups, 1, 1))
+
+	// The planner applies it with the workers MaxDop allows: one worker
+	// whatever the host's CPUs.
+	child := &plan.Node{NodeType: plan.Node_TABLE_SCAN, Stats: &plan.Stats{Outcnt: 200_000_000, Selectivity: 1, BlockNum: 25_000}}
+	key := &plan.Expr{Typ: plan.Type{Id: int32(types.T_int32)}, Ndv: groups, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: 1}}}
+	node := &plan.Node{
+		NodeType: plan.Node_AGG, Children: []int32{0}, GroupBy: []*plan.Expr{key},
+		Stats: &plan.Stats{Outcnt: groups, Selectivity: 1, HashmapStats: &plan.HashMapStats{HashmapSize: groups}},
 	}
+	builder := &QueryBuilder{qry: &plan.Query{Nodes: []*plan.Node{child, node}, MaxDop: 1}}
+	require.Equal(t, int32(1), groupShuffleWorkers(child, builder))
+	determineShuffleForGroupBy(node, builder, false)
+	require.False(t, node.Stats.HashmapStats.Shuffle)
 }
