@@ -346,6 +346,7 @@ type QueryBuilder struct {
 	sqlCalcFoundRows      bool
 	isPrepareStatement    bool
 	mysqlCompatible       bool
+	noUnsignedSubtraction bool
 	isForUpdate           bool // if it's a query plan for update
 	isRestore             bool
 	isRestoreByTs         bool

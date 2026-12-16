@@ -247,6 +247,22 @@ func (c *compilerContext) GetDatabaseId(dbName string, snapshot *plan.Snapshot) 
 	return databaseId, nil
 }
 
+func (c *compilerContext) GetDatabaseCreateSql(dbName string, snapshot *plan.Snapshot) (string, error) {
+	ctx := c.GetContext()
+	txnOpt := c.proc.GetTxnOperator()
+	if plan.IsSnapshotValid(snapshot) && snapshot.TS.Less(c.proc.GetTxnOperator().Txn().SnapshotTS) {
+		txnOpt = c.proc.GetTxnOperator().CloneSnapshotOp(*snapshot.TS)
+		if snapshot.Tenant != nil {
+			ctx = context.WithValue(ctx, defines.TenantIDKey{}, snapshot.Tenant.TenantID)
+		}
+	}
+	database, err := c.engine.Database(ctx, dbName, txnOpt)
+	if err != nil {
+		return "", err
+	}
+	return database.GetCreateSql(ctx), nil
+}
+
 func (c *compilerContext) GetConfig(varName, dbName, tblName string) (string, error) {
 	switch varName {
 	// For scenarios that are background SQL, use the default configuration to avoid triggering background SQL again.

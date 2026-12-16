@@ -615,8 +615,9 @@ where relname in (select index_table_name from mo_catalog.mo_indexes where name=
 }
 
 analyze table bounded_top;
--- @regex("approx_count_distinct", true)
-➤ approx_count_distinct(id)[-5,64,0]  ¦  approx_count_distinct(a)[-5,64,0]  ¦  approx_count_distinct(b)[-5,64,0]  ¦  approx_count_distinct(payload)[-5,64,0]  𝄀
+-- @regex("analyze", true)
+➤ Table[12,0,0]  ¦  Op[12,0,0]  ¦  Msg_type[12,0,0]  ¦  Msg_text[12,0,0]  𝄀
+force_index_order.bounded_top  ¦  analyze  ¦  status  ¦  OK
 select id from bounded_top force index(ix_bounded) order by a,b,id limit 3 offset 1;
 ➤ id[4,32,0]  𝄀
 2  𝄀
@@ -806,8 +807,9 @@ select mo_ctl('dn','flush',cast(rel_id as varchar(32))) from mo_catalog.mo_table
 }
 
 analyze table decimal_top;
--- @regex("approx_count_distinct", true)
-➤ approx_count_distinct(id)[-5,64,0]  ¦  approx_count_distinct(p)[-5,64,0]  ¦  approx_count_distinct(q)[-5,64,0]  ¦  approx_count_distinct(payload)[-5,64,0]  𝄀
+-- @regex("analyze", true)
+➤ Table[12,0,0]  ¦  Op[12,0,0]  ¦  Msg_type[12,0,0]  ¦  Msg_text[12,0,0]  𝄀
+force_index_order.decimal_top  ¦  analyze  ¦  status  ¦  OK
 explain select id,payload from decimal_top force index(ix_decimal_top) where p=1.250000 and q>=2.001 order by id limit 2;
 -- @regex("Index Table Scan.*ix_decimal_top", true)
 -- @regex("serial_extract.*>= 2.001", true)

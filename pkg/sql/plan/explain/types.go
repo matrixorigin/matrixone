@@ -144,6 +144,10 @@ type ExplainOptions struct {
 	Format    ExplainFormat
 	NodeType  plan.Node_NodeType
 	CheckExpr []string
+	// CompleteLiteralVectors keeps SQL JSON literals and their function arguments
+	// complete, including folded vectors. Text EXPLAIN retains its existing
+	// bounded vector rendering.
+	CompleteLiteralVectors bool
 }
 
 func NewExplainDefaultOptions() *ExplainOptions {

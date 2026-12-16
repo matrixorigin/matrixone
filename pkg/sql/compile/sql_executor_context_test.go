@@ -18,6 +18,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"testing"
 	"time"
@@ -28,6 +29,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/pb/txn"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
@@ -394,4 +396,161 @@ func TestCompilerContextBuildTableDefByMoColumnsNoSuchTable(t *testing.T) {
 	require.Nil(t, actual)
 	require.Error(t, err)
 	require.True(t, moerr.IsMoErrCode(err, moerr.ErrNoSuchTable))
+}
+
+// showCreateDatabaseTenantCtx matches a context derived for a historical
+// snapshot read: it must carry defines.TenantIDKey{} == tenant.
+type showCreateDatabaseTenantCtx struct {
+	tenant uint32
+}
+
+func (m showCreateDatabaseTenantCtx) Matches(x any) bool {
+	ctx, ok := x.(context.Context)
+	if !ok {
+		return false
+	}
+	id, ok := ctx.Value(defines.TenantIDKey{}).(uint32)
+	return ok && id == m.tenant
+}
+
+func (m showCreateDatabaseTenantCtx) String() string {
+	return fmt.Sprintf("context with defines.TenantIDKey == %d", m.tenant)
+}
+
+// showCreateDatabaseSameCtx matches only the exact context instance (no
+// derived context).
+type showCreateDatabaseSameCtx struct{ ctx context.Context }
+
+func (m showCreateDatabaseSameCtx) Matches(x any) bool {
+	ctx, ok := x.(context.Context)
+	return ok && ctx == m.ctx
+}
+
+func (m showCreateDatabaseSameCtx) String() string { return "the unchanged process top context" }
+
+func newShowCreateDatabaseCompilerContext(
+	t *testing.T,
+	eng *mock_frontend.MockEngine,
+	txnOp *mock_frontend.MockTxnOperator,
+) *compilerContext {
+	proc := testutil.NewProcessWithMPool(t, "", mpool.MustNewZero())
+	proc.Base.TxnOperator = txnOp
+	return &compilerContext{proc: proc, engine: eng}
+}
+
+func TestCompilerContextGetDatabaseCreateSqlUsesCurrentTxnWithoutSnapshot(t *testing.T) {
+	const createSQL = "CREATE DATABASE `db1` /*!40100 DEFAULT CHARACTER SET latin1 COLLATE latin1_swedish_ci */"
+	for _, tc := range []struct {
+		name     string
+		snapshot *plan.Snapshot
+	}{
+		{name: "nil snapshot", snapshot: nil},
+		{name: "snapshot without ts", snapshot: &plan.Snapshot{}},
+		{name: "zero ts snapshot", snapshot: &plan.Snapshot{TS: &timestamp.Timestamp{}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			txnOp := mock_frontend.NewMockTxnOperator(ctrl)
+			txnOp.EXPECT().CloneSnapshotOp(gomock.Any()).Times(0)
+			database := mock_frontend.NewMockDatabase(ctrl)
+			eng := mock_frontend.NewMockEngine(ctrl)
+			c := newShowCreateDatabaseCompilerContext(t, eng, txnOp)
+			topCtx := showCreateDatabaseSameCtx{ctx: c.GetContext()}
+			database.EXPECT().GetCreateSql(topCtx).Return(createSQL)
+			eng.EXPECT().Database(topCtx, "db1", txnOp).Return(database, nil)
+
+			got, err := c.GetDatabaseCreateSql("db1", tc.snapshot)
+			require.NoError(t, err)
+			require.Equal(t, createSQL, got)
+		})
+	}
+}
+
+func TestCompilerContextGetDatabaseCreateSqlReadsHistoricalSnapshotAsTenant(t *testing.T) {
+	const createSQL = "CREATE DATABASE `db1` /*!40100 DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin */"
+	ctrl := gomock.NewController(t)
+	snapshotTS := timestamp.Timestamp{PhysicalTime: 10}
+	txnOp := mock_frontend.NewMockTxnOperator(ctrl)
+	txnOp.EXPECT().Txn().Return(txn.TxnMeta{SnapshotTS: timestamp.Timestamp{PhysicalTime: 20}})
+	snapshotOp := mock_frontend.NewMockTxnOperator(ctrl)
+	txnOp.EXPECT().CloneSnapshotOp(snapshotTS).Return(snapshotOp)
+	tenantCtx := showCreateDatabaseTenantCtx{tenant: 7}
+	database := mock_frontend.NewMockDatabase(ctrl)
+	database.EXPECT().GetCreateSql(tenantCtx).Return(createSQL)
+	eng := mock_frontend.NewMockEngine(ctrl)
+	eng.EXPECT().Database(tenantCtx, "db1", snapshotOp).Return(database, nil)
+
+	c := newShowCreateDatabaseCompilerContext(t, eng, txnOp)
+	got, err := c.GetDatabaseCreateSql("db1", &plan.Snapshot{
+		TS:     &snapshotTS,
+		Tenant: &plan.SnapshotTenant{TenantName: "acc7", TenantID: 7},
+	})
+	require.NoError(t, err)
+	require.Equal(t, createSQL, got)
+}
+
+func TestCompilerContextGetDatabaseCreateSqlHistoricalSnapshotWithoutTenantKeepsCtx(t *testing.T) {
+	const createSQL = "CREATE DATABASE `db1`"
+	ctrl := gomock.NewController(t)
+	snapshotTS := timestamp.Timestamp{PhysicalTime: 10}
+	txnOp := mock_frontend.NewMockTxnOperator(ctrl)
+	txnOp.EXPECT().Txn().Return(txn.TxnMeta{SnapshotTS: timestamp.Timestamp{PhysicalTime: 20}})
+	snapshotOp := mock_frontend.NewMockTxnOperator(ctrl)
+	txnOp.EXPECT().CloneSnapshotOp(snapshotTS).Return(snapshotOp)
+	database := mock_frontend.NewMockDatabase(ctrl)
+	eng := mock_frontend.NewMockEngine(ctrl)
+	c := newShowCreateDatabaseCompilerContext(t, eng, txnOp)
+	topCtx := showCreateDatabaseSameCtx{ctx: c.GetContext()}
+	database.EXPECT().GetCreateSql(topCtx).Return(createSQL)
+	eng.EXPECT().Database(topCtx, "db1", snapshotOp).Return(database, nil)
+
+	got, err := c.GetDatabaseCreateSql("db1", &plan.Snapshot{TS: &snapshotTS})
+	require.NoError(t, err)
+	require.Equal(t, createSQL, got)
+}
+
+func TestCompilerContextGetDatabaseCreateSqlSnapshotNotOlderThanTxnUsesCurrentTxn(t *testing.T) {
+	const createSQL = "CREATE DATABASE `db1`"
+	for _, tc := range []struct {
+		name       string
+		snapshotTS timestamp.Timestamp
+	}{
+		{name: "equal to txn snapshot", snapshotTS: timestamp.Timestamp{PhysicalTime: 20}},
+		{name: "newer than txn snapshot", snapshotTS: timestamp.Timestamp{PhysicalTime: 30}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			txnOp := mock_frontend.NewMockTxnOperator(ctrl)
+			txnOp.EXPECT().Txn().Return(txn.TxnMeta{SnapshotTS: timestamp.Timestamp{PhysicalTime: 20}})
+			txnOp.EXPECT().CloneSnapshotOp(gomock.Any()).Times(0)
+			database := mock_frontend.NewMockDatabase(ctrl)
+			eng := mock_frontend.NewMockEngine(ctrl)
+			c := newShowCreateDatabaseCompilerContext(t, eng, txnOp)
+			topCtx := showCreateDatabaseSameCtx{ctx: c.GetContext()}
+			database.EXPECT().GetCreateSql(topCtx).Return(createSQL)
+			eng.EXPECT().Database(topCtx, "db1", txnOp).Return(database, nil)
+
+			ts := tc.snapshotTS
+			got, err := c.GetDatabaseCreateSql("db1", &plan.Snapshot{
+				TS:     &ts,
+				Tenant: &plan.SnapshotTenant{TenantName: "acc7", TenantID: 7},
+			})
+			require.NoError(t, err)
+			require.Equal(t, createSQL, got)
+		})
+	}
+}
+
+func TestCompilerContextGetDatabaseCreateSqlPropagatesDatabaseError(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	dbErr := moerr.NewBadDBNoCtx("missing_db")
+	txnOp := mock_frontend.NewMockTxnOperator(ctrl)
+	eng := mock_frontend.NewMockEngine(ctrl)
+	eng.EXPECT().Database(gomock.Any(), "missing_db", txnOp).Return(nil, dbErr)
+
+	c := newShowCreateDatabaseCompilerContext(t, eng, txnOp)
+	got, err := c.GetDatabaseCreateSql("missing_db", nil)
+	require.ErrorIs(t, err, dbErr)
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrBadDB))
+	require.Empty(t, got)
 }

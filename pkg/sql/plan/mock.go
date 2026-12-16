@@ -52,15 +52,16 @@ type MockCompilerContext struct {
 	ctx context.Context
 
 	// Add function fields for test overrides
-	GetAccountNameFunc    func() string
-	GetAccountIdFunc      func() (uint32, error)
-	DatabaseExistsFunc    func(string, *Snapshot) bool
-	GetDatabaseIdFunc     func(string, *Snapshot) (uint64, error)
-	ResolveAccountIdsFunc func([]string) ([]uint32, error)
-	ResolveFunc           func(string, string, *Snapshot) (*ObjectRef, *TableDef)
-	ResolveVariableFunc   func(string, bool, bool) (interface{}, error)
-	GetProcessFunc        func() *process.Process
-	processHolder         *mockProcessHolder
+	GetAccountNameFunc       func() string
+	GetAccountIdFunc         func() (uint32, error)
+	DatabaseExistsFunc       func(string, *Snapshot) bool
+	GetDatabaseIdFunc        func(string, *Snapshot) (uint64, error)
+	GetDatabaseCreateSqlFunc func(string, *Snapshot) (string, error)
+	ResolveAccountIdsFunc    func([]string) ([]uint32, error)
+	ResolveFunc              func(string, string, *Snapshot) (*ObjectRef, *TableDef)
+	ResolveVariableFunc      func(string, bool, bool) (interface{}, error)
+	GetProcessFunc           func() *process.Process
+	processHolder            *mockProcessHolder
 }
 
 type mockProcessHolder struct {
@@ -1831,6 +1832,13 @@ func (m *MockCompilerContext) GetDatabaseId(dbName string, snapshot *Snapshot) (
 		return m.GetDatabaseIdFunc(dbName, snapshot)
 	}
 	return 0, nil
+}
+
+func (m *MockCompilerContext) GetDatabaseCreateSql(dbName string, snapshot *Snapshot) (string, error) {
+	if m.GetDatabaseCreateSqlFunc != nil {
+		return m.GetDatabaseCreateSqlFunc(dbName, snapshot)
+	}
+	return "", nil
 }
 
 func (m *MockCompilerContext) DefaultDatabase() string {

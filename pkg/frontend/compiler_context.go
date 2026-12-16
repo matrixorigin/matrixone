@@ -354,6 +354,26 @@ func (tcc *TxnCompilerContext) GetDatabaseId(dbName string, snapshot *plan2.Snap
 	return databaseId, nil
 }
 
+func (tcc *TxnCompilerContext) GetDatabaseCreateSql(dbName string, snapshot *plan2.Snapshot) (string, error) {
+	dbName, _, err := tcc.ensureDatabaseIsNotEmpty(dbName, false, snapshot)
+	if err != nil {
+		return "", err
+	}
+	tempCtx := tcc.execCtx.reqCtx
+	txn := tcc.GetTxnHandler().GetTxn()
+	if plan2.IsSnapshotValid(snapshot) && snapshot.TS.Less(txn.Txn().SnapshotTS) {
+		txn = txn.CloneSnapshotOp(*snapshot.TS)
+		if snapshot.Tenant != nil {
+			tempCtx = context.WithValue(tempCtx, defines.TenantIDKey{}, snapshot.Tenant.TenantID)
+		}
+	}
+	database, err := tcc.GetTxnHandler().GetStorage().Database(tempCtx, dbName, txn)
+	if err != nil {
+		return "", err
+	}
+	return database.GetCreateSql(tempCtx), nil
+}
+
 func (tcc *TxnCompilerContext) GetConfig(varName string, dbName string, tblName string) (string, error) {
 	switch varName {
 	case "unique_check_on_autoincr":
