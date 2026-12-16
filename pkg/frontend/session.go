@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/gob"
 	"errors"
 	"fmt"
 	"math"
@@ -945,7 +946,7 @@ func (ses *Session) dropTemporaryTables(ctx context.Context) error {
 		return nil
 	}
 
-	ctx, cancel := context.WithTimeout(ctx, time.Minute)
+	ctx, cancel := context.WithTimeoutCause(ctx, time.Minute, nil)
 	defer cancel()
 	if cause := context.Cause(ctx); cause != nil {
 		return cause
@@ -2384,11 +2385,6 @@ func (ses *Session) reset(ctx context.Context, prev *Session) error {
 	for k, v := range prev.label {
 		ses.label[k] = v
 	}
-	// Callers treat time.Location values as immutable and share them by pointer.
-	// New sessions default to time.Local, so copying into the pointed value
-	// would mutate the process-wide location while loggers and other sessions
-	// read it.
-	ses.timeZone = prev.timeZone
 	ses.uuid = prev.uuid
 	ses.fromRealUser = prev.fromRealUser
 	ses.rm = prev.rm
@@ -2577,6 +2573,15 @@ func Migrate(ctx context.Context, ses *Session, req *query.MigrateConnToRequest)
 	if len(req.UserLevelLocks) > 0 {
 		return moerr.NewInternalError(ctx, "cannot migrate connection while user-level locks are held")
 	}
+	// Replayed statements must observe at least the source session's commits.
+	var snapshot migrationSnapshot
+	if len(req.UserDefinedVars) != 0 {
+		snapshot.UserVars = make(map[string]*UserDefinedVar)
+		if err := gob.NewDecoder(bytes.NewReader(req.UserDefinedVars)).Decode(&snapshot); err != nil {
+			return moerr.GetOkExpectedNotSafeToStartTransfer()
+		}
+		ses.updateLastCommitTS(snapshot.LastCommitTS)
+	}
 	pending, err := replayMigrationVariables(migrationCtx, ses, req.SetVarStmts)
 	if err != nil {
 		return err
@@ -2597,8 +2602,10 @@ func Migrate(ctx context.Context, ses *Session, req *query.MigrateConnToRequest)
 	}
 	// Restore final values after the SET journal and before preparing statements
 	// that may bind user-variable type metadata.
-	if err := restoreMigrationUserVars(ses, req.UserDefinedVars); err != nil {
-		return err
+	if snapshot.UserVars != nil {
+		ses.mu.Lock()
+		ses.userDefinedVars = snapshot.UserVars
+		ses.mu.Unlock()
 	}
 	if err := replayMigrationPrepares(migrationCtx, ses, req.PrepareStmts); err != nil {
 		return err

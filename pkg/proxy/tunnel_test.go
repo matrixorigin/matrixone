@@ -1428,9 +1428,14 @@ func TestTunnelRequestBoundaryTracker(t *testing.T) {
 			packet[4] = byte(cmd)
 			tun.trackClientRequest(packet)
 		}
-		require.False(t, tun.hasInFlightClientRequest())
+		blocked, pending := tun.cacheReuseStatus()
+		require.False(t, blocked)
+		require.True(t, pending)
+		tun.trackClientRequest(makeSimplePacket("select 1"))
 		tun.trackServerResponse(makeOKPacket(8))
-		require.False(t, tun.hasInFlightClientRequest())
+		blocked, pending = tun.cacheReuseStatus()
+		require.False(t, blocked)
+		require.False(t, pending, "a later CN response confirms the silent commands")
 	})
 
 	t.Run("error response", func(t *testing.T) {

@@ -7671,7 +7671,7 @@ func userLevelLockCleanupAttemptContext(ctx context.Context) (context.Context, c
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	return context.WithTimeout(ctx, userLevelLockDetachedCleanupAttemptTimeout)
+	return context.WithTimeoutCause(ctx, userLevelLockDetachedCleanupAttemptTimeout, nil)
 }
 
 func detachedUserLevelLockOverflowCleanupKey(key detachedUserLevelLockCleanupKey, shard uint64) detachedUserLevelLockCleanupKey {
@@ -8280,7 +8280,7 @@ func runRetainedUserLevelLockCleanupPassForGeneration(generation *uint64) (bool,
 		if generation != nil && !retainedUserLevelLockCleanupGenerationActive(*generation) {
 			return progress, false
 		}
-		attemptCtx, cancel := context.WithTimeout(context.Background(), userLevelLockDetachedCleanupAttemptTimeout)
+		attemptCtx, cancel := context.WithTimeoutCause(context.Background(), userLevelLockDetachedCleanupAttemptTimeout, nil)
 		err := unlockUserLevelLockTxnIDs(attemptCtx, req.ls, req.txnIDs)
 		cancel()
 		if err == nil {
@@ -8290,7 +8290,7 @@ func runRetainedUserLevelLockCleanupPassForGeneration(generation *uint64) (bool,
 			progress = true
 			continue
 		}
-		handoffCtx, handoffCancel := context.WithTimeout(context.Background(), userLevelLockDetachedCleanupAttemptTimeout)
+		handoffCtx, handoffCancel := context.WithTimeoutCause(context.Background(), userLevelLockDetachedCleanupAttemptTimeout, nil)
 		handoffOK := handoffDetachedUserLevelLockTxnCleanup(handoffCtx, req.ls, req.key, req.txnIDs)
 		handoffCancel()
 		if handoffOK {
@@ -8315,7 +8315,7 @@ func runRetainedUserLevelLockCleanupPassForGeneration(generation *uint64) (bool,
 			progress = true
 			continue
 		}
-		handoffCtx, handoffCancel := context.WithTimeout(context.Background(), userLevelLockDetachedCleanupAttemptTimeout)
+		handoffCtx, handoffCancel := context.WithTimeoutCause(context.Background(), userLevelLockDetachedCleanupAttemptTimeout, nil)
 		handoffOK := handoffDetachedUserLevelLockCleanups(handoffCtx, retained.ls, retained.owners, retained.connID, states)
 		handoffCancel()
 		if handoffOK {
@@ -8414,7 +8414,7 @@ func runDetachedUserLevelLockCleanupAttempt(key detachedUserLevelLockCleanupKey)
 	txnIDs := append([][]byte(nil), entry.txnIDs...)
 	detachedUserLevelLockCleanups.Unlock()
 
-	attemptCtx, cancel := context.WithTimeout(context.Background(), userLevelLockDetachedCleanupAttemptTimeout)
+	attemptCtx, cancel := context.WithTimeoutCause(context.Background(), userLevelLockDetachedCleanupAttemptTimeout, nil)
 	processed := make([][]byte, 0, len(txnIDs))
 	var err error
 	for _, txnID := range txnIDs {
@@ -8523,7 +8523,7 @@ func userLevelLockContext(proc *process.Process, timeout float64) (context.Conte
 		return ctx, func() {}, lockpb.WaitPolicy_FastFail
 	}
 	if timeout > 0 {
-		ctx, cancel := context.WithTimeout(ctx, time.Duration(timeout*float64(time.Second)))
+		ctx, cancel := context.WithTimeoutCause(ctx, time.Duration(timeout*float64(time.Second)), nil)
 		return ctx, cancel, lockpb.WaitPolicy_Wait
 	}
 	return ctx, func() {}, lockpb.WaitPolicy_Wait
@@ -8986,7 +8986,7 @@ func ReleaseUserLevelLocksOnSessionClose(proc *process.Process) {
 func releaseUserLevelLocksOnSessionCloseWithTimeout(proc *process.Process, timeout time.Duration) {
 	backoff := userLevelLockDetachedCleanupInitialBackoff
 	for {
-		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		ctx, cancel := context.WithTimeoutCause(context.Background(), timeout, nil)
 		_, err := releaseAllUserLevelLocksWithContext(ctx, proc)
 		cancel()
 		if err == nil {
@@ -8999,7 +8999,7 @@ func releaseUserLevelLocksOnSessionCloseWithTimeout(proc *process.Process, timeo
 			return
 		}
 		connID := userLevelLockConnectionID(proc)
-		handoffCtx, handoffCancel := context.WithTimeout(context.Background(), timeout)
+		handoffCtx, handoffCancel := context.WithTimeoutCause(context.Background(), timeout, nil)
 		handoffOK := handoffDetachedUserLevelLockCleanups(handoffCtx, proc.GetLockService(), userLevelLockOwnerCandidates(proc), connID, states)
 		handoffCancel()
 		if handoffOK {

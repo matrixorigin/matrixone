@@ -160,22 +160,37 @@ func checkSrcOpsWithDst(srcRoot vm.Operator, dstRoot vm.Operator) bool {
 	return true
 }
 
-func TestLogtailWatermarkProjectionStaysOnCoordinator(t *testing.T) {
+func TestSessionProjectionStaysOnCoordinator(t *testing.T) {
 	c := NewMockCompile(t)
 	c.addr = "coordinator:6001"
 	c.anal = &AnalyzeModule{curNodeIdx: 1, isFirst: true}
-	expr := &plan.Expr{Expr: &plan.Expr_F{F: &plan.Function{
-		Func: &plan.ObjectRef{Obj: function.EncodeOverloadID(function.MO_LOGTAIL_APPLIED_TIME, 0)},
-	}}}
-	node := &plan.Node{ProjectList: []*plan.Expr{expr}}
-	scan := table_scan.NewArgument()
-	worker := &Scope{Magic: Remote, Proc: c.proc, NodeInfo: engine.Node{Addr: "worker:6001", Mcpu: 1}, RootOp: scan}
+	for _, id := range []int32{function.MO_LOGTAIL_APPLIED_TIME, function.NEXTVAL, function.SETVAL, function.CURRVAL, function.LASTVAL} {
+		expr := &plan.Expr{Expr: &plan.Expr_F{F: &plan.Function{
+			Func: &plan.ObjectRef{Obj: function.EncodeOverloadID(id, 0)},
+		}}}
+		node := &plan.Node{ProjectList: []*plan.Expr{expr}}
+		scan := table_scan.NewArgument()
+		worker := &Scope{Magic: Remote, Proc: c.proc, NodeInfo: engine.Node{Addr: "worker:6001", Mcpu: 1}, RootOp: scan}
 
-	out := c.compileProjection(node, []*Scope{worker})
-	require.Len(t, out, 1)
-	require.True(t, c.scopesRunOnCoordinator(out))
-	require.IsType(t, &projection.Projection{}, out[0].RootOp)
-	require.Nil(t, scan.ProjectList, "the remote scan must not evaluate the watermark")
+		out := c.compileProjection(node, []*Scope{worker})
+		require.Len(t, out, 1)
+		require.True(t, c.scopesRunOnCoordinator(out), "function %d", id)
+		require.IsType(t, &projection.Projection{}, out[0].RootOp)
+		require.Nil(t, scan.ProjectList, "the remote scan must not evaluate function %d", id)
+	}
+}
+
+func TestShuffleCannotRedistributeSequenceEvaluation(t *testing.T) {
+	c := newCompileForShuffleGroupTest(t)
+	node, _ := newShuffleGroupTestNodes(4)
+	require.True(t, c.canCompileShuffleGroup(node))
+
+	// The group still has a valid shuffle key, but a second key requires
+	// the coordinator even when the sequence call is nested.
+	key := makeBuiltinExpr(function.ISNULL)
+	key.GetF().Args = []*plan.Expr{makeBuiltinExpr(function.NEXTVAL)}
+	node.GroupBy = append(node.GroupBy, key)
+	require.False(t, c.canCompileShuffleGroup(node))
 }
 
 func TestCompileProjectionUserLevelLockRunsOnCoordinator(t *testing.T) {

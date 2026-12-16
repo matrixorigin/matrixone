@@ -684,7 +684,8 @@ func TestSilentCommandErrorCannotConfirmSet(t *testing.T) {
 	unknown := makeErrPacket(9)
 	binary.LittleEndian.PutUint16(unknown[5:7], 1243)
 	tun.trackServerResponse(unknown)
-	require.False(t, tun.canReuseBackend(), "ambiguous ERR cannot release the backend to the pool")
+	blocked, _ := tun.cacheReuseStatus()
+	require.True(t, blocked, "ambiguous ERR cannot release the backend to the pool")
 	stageSetPacket(t, cc, "INSERT INTO p VALUES(7); SET SESSION transaction_read_only=0")
 	for _, status := range []uint16{frontend.SERVER_MORE_RESULTS_EXISTS, 0} {
 		tun.trackServerResponse([]byte{1, 0, 0, 1, 1})
@@ -710,7 +711,9 @@ func TestSilentCommandOrdering(t *testing.T) {
 		cc.migration.setVarStmtMap = make(map[string]struct{})
 		silent := []byte{7, 0, 0, 0, byte(cmd), 1, 0, 0, 0, 0, 0}
 		require.False(t, cc.tun.trackClientRequest(silent))
-		require.False(t, cc.tun.canReuseBackend())
+		blocked, pending := cc.tun.cacheReuseStatus()
+		require.False(t, blocked)
+		require.True(t, pending)
 		stageSetPacket(t, cc, "SET SESSION transaction_read_only=1")
 		cc.tun.trackServerResponse(makeOKPacket(7))
 		replay, err := cc.migrationReplay()
@@ -878,11 +881,15 @@ func TestSilentCommandTransferBarrier(t *testing.T) {
 	tun.discardConsumedRequest()
 	require.False(t, tun.hasInFlightClientRequest())
 	require.ErrorIs(t, tun.transferSync(ctx), moerr.GetOkExpectedNotSafeToStartTransfer())
-	require.False(t, tun.canReuseBackend())
+	blocked, pending := tun.cacheReuseStatus()
+	require.False(t, blocked)
+	require.True(t, pending)
 
 	require.True(t, tun.trackClientRequest([]byte{1, 0, 0, 0, byte(frontend.COM_PING)}))
 	require.False(t, tun.canStartTransfer(true))
 	tun.trackServerResponse(makeOKPacket(7))
 	require.True(t, tun.canStartTransfer(true))
-	require.True(t, tun.canReuseBackend())
+	blocked, pending = tun.cacheReuseStatus()
+	require.False(t, blocked)
+	require.False(t, pending)
 }

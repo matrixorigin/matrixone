@@ -463,7 +463,7 @@ func (c *clientConn) BuildConnWithServer(ctx context.Context, prevAddr string) (
 	}
 	if prevAddr != "" {
 		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, defaultTransferTimeout)
+		ctx, cancel = context.WithTimeoutCause(ctx, defaultTransferTimeout, nil)
 		defer cancel()
 	}
 	var transientLease *protocolMemoryLease
@@ -715,7 +715,7 @@ func (c *clientConn) KillCurrentBackendConn(sc ServerConn) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	ctx, cancel := context.WithTimeout(ctx, defaultTransferTimeout)
+	ctx, cancel := context.WithTimeoutCause(ctx, defaultTransferTimeout, nil)
 	defer cancel()
 	return c.connAndExec(
 		ctx,
@@ -758,7 +758,7 @@ func (c *clientConn) handleKill(
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	ctx, cancel := context.WithTimeout(ctx, defaultTransferTimeout)
+	ctx, cancel := context.WithTimeoutCause(ctx, defaultTransferTimeout, nil)
 	defer cancel()
 	return c.connAndExec(ctx, cn, e.stmt, resp, protocolMemoryCritical)
 }
@@ -832,7 +832,7 @@ func (c *clientConn) handleQuitEventInternal(ctx context.Context, waitClientPipe
 		if pauseCtx == nil {
 			pauseCtx = context.Background()
 		}
-		pauseCtx, cancel := context.WithTimeout(pauseCtx, defaultTransferTimeout)
+		pauseCtx, cancel := context.WithTimeoutCause(pauseCtx, defaultTransferTimeout, nil)
 		defer cancel()
 		if csp != nil {
 			if err := csp.seal(); err != nil {
@@ -855,15 +855,17 @@ func (c *clientConn) handleQuitEventInternal(ctx context.Context, waitClientPipe
 		// COM_QUIT is cacheable only at a clean request/response boundary. A
 		// client can pipeline QUIT behind an outstanding query; pausing s2c then
 		// publishing that backend would leave the old response in the socket for
-		// the next generation's SET CONNECTION ID to consume. With c2s sealed and
-		// s2c stopped this state can no longer change, so discard conservatively.
-		if !c.tun.canReuseBackend() {
+		// the next generation's SET CONNECTION ID to consume. Once both pipes
+		// are quiescent, discard an uncertain stream. The cache can establish
+		// ordering with a PING when only silent commands are pending.
+		blocked, silentPending := c.tun.cacheReuseStatus()
+		if blocked {
 			discardBackend()
 			return
 		}
 		// c2s is terminal and s2c is paused, so no pipe from the originating
 		// generation can issue a command or consume a reset response after Push.
-		if !c.connCache.Push(c.clientInfo.hash, c.sc) {
+		if !c.connCache.Push(pauseCtx, c.clientInfo.hash, c.sc, silentPending) {
 			discardBackend()
 		} else {
 			c.quit.cached = true
@@ -1008,7 +1010,7 @@ func (c *clientConn) connectToBackendContext(
 			goto skipConnCache
 		}
 		if contextual, ok := c.connCache.(contextConnCache); ok {
-			cacheCtx, cancel := context.WithTimeout(ctx, defaultTransferTimeout)
+			cacheCtx, cancel := context.WithTimeoutCause(ctx, defaultTransferTimeout, nil)
 			sc = contextual.PopContext(
 				cacheCtx,
 				c.clientInfo.hash,

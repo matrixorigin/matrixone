@@ -250,7 +250,7 @@ func isSubscribedTable(
 		}
 
 		// check passed, get acc, db, tbl info
-		ctx, cancel := context.WithTimeout(proc.Ctx, time.Minute)
+		ctx, cancel := context.WithTimeoutCause(proc.Ctx, time.Minute, nil)
 		defer cancel()
 		ctx = defines.AttachAccount(ctx, catalog.System_Account, catalog.System_User, catalog.System_Role)
 

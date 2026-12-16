@@ -2096,9 +2096,10 @@ func (m *mysqlTaskStorage) UpdateCDCTask(
 			}
 			return
 		}
-		if e := tx.Commit(); e != nil {
-			err = errors.Join(e, err)
-		}
+		// A direct TN write conflict is a confirmed abort, even at COMMIT.
+		// Preserve its type for the caller. A failed rollback above must
+		// remain joined with the statement error.
+		err = tx.Commit()
 	}()
 
 	taskKeyMap := make(map[CDCTaskKey]struct{}, 0)

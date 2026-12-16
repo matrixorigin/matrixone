@@ -154,6 +154,9 @@ message CNAllocateID {
   // RequestID makes a keyed allocation idempotent when a caller cannot tell
   // whether a prior request was committed. It is used by CN bootstrap locks.
   string RequestID = 3;
+  // Set by LogService when proposing a reservation. Older Raft entries
+  // must replay their original unsigned arithmetic after snapshot restore.
+  bool CheckRange = 4;
 }
 
 // LogStoreHeartbeat is the periodic message sent to the HAKeeper by Log Stores.

@@ -98,8 +98,8 @@ func TestManagedHAKeeperCloseDuringRetry(t *testing.T) {
 
 func TestManagedHAKeeperAdmissionAfterClose(t *testing.T) {
 	c := &managedHAKeeperClient{cfg: HAKeeperClientConfig{AllocateIDBatch: 2}}
-	c.mu.sharedAllocID = allocID{nextID: 1, lastID: 2}
-	c.mu.allocIDByKey = map[string]*allocID{"key": {nextID: 1, lastID: 2}}
+	c.alloc.shared = allocID{nextID: 1, lastID: 2}
+	c.alloc.byKey = map[string]*allocID{"key": {nextID: 1, lastID: 2}}
 	require.NoError(t, c.Close())
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
@@ -121,8 +121,9 @@ func TestManagedHAKeeperLateFailureKeepsReplacement(t *testing.T) {
 		hakeeperClientRetryInterval = 0
 		firstStarted, secondStarted := make(chan struct{}), make(chan struct{})
 		releaseFirst, releaseSecond := make(chan struct{}), make(chan struct{})
+		rebuilding, publish := make(chan struct{}), make(chan struct{})
 		defer func() {
-			for _, ch := range []chan struct{}{releaseFirst, releaseSecond} {
+			for _, ch := range []chan struct{}{releaseFirst, releaseSecond, publish} {
 				select {
 				case <-ch:
 				default:
@@ -140,6 +141,8 @@ func TestManagedHAKeeperLateFailureKeepsReplacement(t *testing.T) {
 				case 2:
 					close(secondStarted)
 					<-releaseSecond
+				case 3:
+					<-rebuilding
 				default:
 					panic("unexpected old-generation request")
 				}
@@ -152,16 +155,16 @@ func TestManagedHAKeeperLateFailureKeepsReplacement(t *testing.T) {
 			close: func() error { newCloses.Add(1); return nil },
 		}
 		oldClient, newClient := lifecycleHAKeeperClient(oldRPC), lifecycleHAKeeperClient(newRPC)
-		replaced := make(chan struct{})
 		var creates atomic.Int32
 		newHAKeeperClientFunc = func(context.Context, string, HAKeeperClientConfig) (*hakeeperClient, error) {
 			if creates.Add(1) != 1 {
 				return nil, context.Canceled
 			}
-			close(replaced)
+			close(rebuilding)
+			<-publish
 			return newClient, nil
 		}
-		c := &managedHAKeeperClient{}
+		c := &managedHAKeeperClient{cfg: HAKeeperClientConfig{AllocateIDBatch: 2}}
 		c.mu.client = oldClient
 		ctx, cancel := context.WithTimeout(context.Background(), time.Hour)
 		defer cancel()
@@ -170,8 +173,23 @@ func TestManagedHAKeeperLateFailureKeepsReplacement(t *testing.T) {
 		<-firstStarted
 		go func() { _, err := c.GetClusterDetails(ctx); secondDone <- err }()
 		<-secondStarted
+		// A failed reservation arrives while the replacement is still
+		// being constructed. Its deadline must not wait for publication.
+		short, stop := context.WithTimeout(ctx, time.Second)
+		defer stop()
+		reservation := make(chan error, 1)
+		go func() { _, err := c.AllocateIDByKey(short, "conn"); reservation <- err }()
+		synctest.Wait()
+		require.EqualValues(t, 3, sends.Load())
 		close(releaseFirst)
-		<-replaced
+		<-rebuilding
+		select {
+		case err := <-reservation:
+			require.ErrorIs(t, err, context.DeadlineExceeded)
+		case <-ctx.Done():
+			t.Fatal("stale failure waited for the replacement")
+		}
+		close(publish)
 		require.ErrorIs(t, <-firstDone, context.Canceled)
 		close(releaseSecond)
 		require.ErrorIs(t, <-secondDone, context.Canceled)
@@ -221,7 +239,13 @@ func TestManagedHAKeeperConcurrentCloseJoinsCleanup(t *testing.T) {
 	secondStarted := make(chan struct{})
 	go func() { close(secondStarted); second <- c.Close() }()
 	<-secondStarted
+	// New requests must see shutdown even while both Close calls are
+	// waiting for the transport to finish cleanup.
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	_, err := c.GetClusterDetails(ctx)
 	close(release)
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrClientClosed), "%v", err)
 	require.ErrorIs(t, <-first, cleanupErr)
 	require.ErrorIs(t, <-second, cleanupErr)
 	require.ErrorIs(t, c.Close(), cleanupErr)
@@ -263,8 +287,8 @@ func TestManagedHAKeeperCanceledConstructorCleansClient(t *testing.T) {
 
 func TestManagedHAKeeperCanceledAdmissionPreservesCache(t *testing.T) {
 	c := &managedHAKeeperClient{cfg: HAKeeperClientConfig{AllocateIDBatch: 2}}
-	c.mu.sharedAllocID = allocID{nextID: 1, lastID: 2}
-	c.mu.allocIDByKey = map[string]*allocID{"key": {nextID: 5, lastID: 6}}
+	c.alloc.shared = allocID{nextID: 1, lastID: 2}
+	c.alloc.byKey = map[string]*allocID{"key": {nextID: 5, lastID: 6}}
 	canceled, cancel := context.WithTimeout(context.Background(), time.Second)
 	cancel()
 	_, err := c.AllocateID(canceled)
@@ -373,7 +397,7 @@ func TestManagedHAKeeperHonorsBackendWaitDeadline(t *testing.T) {
 		c := &managedHAKeeperClient{cfg: HAKeeperClientConfig{AllocateIDBatch: 2}}
 		_, err := newManagedHAKeeperClient(ctx, "", HAKeeperClientConfig{})
 		require.True(t, moerr.IsMoErrCode(err, moerr.ErrBackendCannotConnect), "%v", err)
-		c.mu.sharedAllocID = allocID{nextID: 1, lastID: 1}
+		c.alloc.shared = allocID{nextID: 1, lastID: 1}
 		id, err := c.AllocateID(ctx)
 		require.NoError(t, err)
 		require.Equal(t, uint64(1), id)
@@ -474,4 +498,200 @@ func TestHAKeeperDiscoveryPropagatesCancellation(t *testing.T) {
 	cancel()
 	_, err := connectByReverseProxy(ctx, "", "discovery", HAKeeperClientConfig{})
 	require.ErrorIs(t, err, context.Canceled)
+}
+
+func TestIDRefillIsolation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		old := sendCNAllocateIDFunc
+		defer func() { sendCNAllocateIDFunc = old }()
+		c := &managedHAKeeperClient{cfg: HAKeeperClientConfig{AllocateIDBatch: 2}}
+		c.mu.client = &hakeeperClient{}
+		started, release := make(chan struct{}), make(chan struct{})
+		sendCNAllocateIDFunc = func(_ *hakeeperClient, ctx context.Context, key string, _ uint64) (uint64, error) {
+			if key == "slow" {
+				close(started)
+				<-release
+				return 0, context.DeadlineExceeded
+			}
+			return 1, nil
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		id, err := c.AllocateIDByKey(ctx, "cached")
+		require.NoError(t, err)
+		require.Equal(t, uint64(1), id)
+		allocate := func() <-chan error {
+			done := make(chan error, 1)
+			go func() {
+				_, err := c.AllocateIDByKey(ctx, "slow")
+				done <- err
+			}()
+			return done
+		}
+		owner := allocate()
+		defer func() {
+			close(release)
+			require.ErrorIs(t, <-owner, context.DeadlineExceeded)
+		}()
+		<-started
+		id, err = c.AllocateIDByKey(ctx, "cached")
+		require.NoError(t, err)
+		require.Equal(t, uint64(2), id)
+		id, err = c.AllocateID(ctx)
+		require.NoError(t, err)
+		require.Equal(t, uint64(1), id)
+
+		short, stop := context.WithTimeout(ctx, time.Second)
+		defer stop()
+		_, err = c.AllocateIDByKey(short, "slow")
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		waiter := allocate()
+		synctest.Wait()
+		require.NoError(t, c.Close())
+		require.True(t, moerr.IsMoErrCode(<-waiter, moerr.ErrClientClosed))
+	})
+}
+
+func TestIDRefillBurstAfterFailure(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		old := sendCNAllocateIDFunc
+		defer func() { sendCNAllocateIDFunc = old }()
+		const batch, n = 16, 128
+		c := &managedHAKeeperClient{cfg: HAKeeperClientConfig{AllocateIDBatch: batch}}
+		c.mu.client = &hakeeperClient{}
+		var calls atomic.Uint64
+		started, release := make(chan struct{}), make(chan struct{})
+		sendCNAllocateIDFunc = func(_ *hakeeperClient, _ context.Context, _ string, size uint64) (uint64, error) {
+			call := calls.Add(1)
+			if call == 1 {
+				close(started)
+				<-release
+				return 0, context.DeadlineExceeded
+			}
+			return 1 + (call-2)*size, nil
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		type result struct {
+			id  uint64
+			err error
+		}
+		results := make(chan result, n+1)
+		allocate := func() {
+			id, err := c.AllocateIDByKey(ctx, "conn")
+			results <- result{id, err}
+		}
+		go allocate()
+		<-started
+		for range n {
+			go allocate()
+		}
+		synctest.Wait()
+		beforeRelease := calls.Load()
+		close(release)
+		require.Equal(t, uint64(1), beforeRelease)
+		seen := make(map[uint64]bool)
+		for range n + 1 {
+			r := <-results
+			if r.err != nil {
+				require.ErrorIs(t, r.err, context.DeadlineExceeded)
+				continue
+			}
+			require.True(t, r.id > 0 && r.id <= n)
+			seen[r.id] = true
+		}
+		require.Len(t, seen, n)
+		require.Equal(t, uint64(1+n/batch), calls.Load())
+	})
+}
+
+func TestIDRefillDuringClientConstruction(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		old := newHAKeeperClientFunc
+		defer func() { newHAKeeperClientFunc = old }()
+		started, release := make(chan struct{}), make(chan struct{})
+		cleanupErr := errors.New("unpublished client cleanup failed")
+		client := lifecycleHAKeeperClient(&lifecycleRPCClient{close: func() error { return cleanupErr }})
+		newHAKeeperClientFunc = func(ctx context.Context, _ string, _ HAKeeperClientConfig) (*hakeeperClient, error) {
+			close(started)
+			select {
+			case <-release:
+				return client, nil
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+		c := &managedHAKeeperClient{cfg: HAKeeperClientConfig{AllocateIDBatch: 2}}
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		done := make(chan error, 1)
+		go func() {
+			_, err := c.AllocateIDByKey(ctx, "first")
+			done <- err
+		}()
+		finish := sync.OnceFunc(func() { close(release) })
+		defer finish()
+		<-started
+		short, stop := context.WithTimeout(ctx, time.Second)
+		defer stop()
+		_, err := c.AllocateIDByKey(short, "second")
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.NoError(t, ctx.Err())
+
+		// Shutdown must reject the unpublished client and join its cleanup.
+		closed := make(chan error, 1)
+		go func() { closed <- c.Close() }()
+		synctest.Wait()
+		select {
+		case <-closed:
+			t.Fatal("Close returned before construction finished")
+		default:
+		}
+		finish()
+		require.True(t, moerr.IsMoErrCode(<-done, moerr.ErrClientClosed))
+		require.ErrorIs(t, <-closed, cleanupErr)
+		require.ErrorIs(t, c.Close(), cleanupErr)
+		require.Nil(t, c.mu.client)
+	})
+}
+
+func TestIDRefillAfterPanic(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		oldNew, oldSend := newHAKeeperClientFunc, sendCNAllocateIDFunc
+		defer func() { newHAKeeperClientFunc, sendCNAllocateIDFunc = oldNew, oldSend }()
+		c := &managedHAKeeperClient{cfg: HAKeeperClientConfig{AllocateIDBatch: 2}}
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		allocate := func() (uint64, error) { return c.AllocateIDByKey(ctx, "key") }
+		newHAKeeperClientFunc = func(context.Context, string, HAKeeperClientConfig) (*hakeeperClient, error) {
+			panic("discovery")
+		}
+		require.PanicsWithValue(t, "discovery", func() { _, _ = allocate() })
+
+		newHAKeeperClientFunc = func(context.Context, string, HAKeeperClientConfig) (*hakeeperClient, error) {
+			return &hakeeperClient{}, nil
+		}
+		var attempts atomic.Int32
+		waiter := make(chan uint64, 1)
+		sendCNAllocateIDFunc = func(*hakeeperClient, context.Context, string, uint64) (uint64, error) {
+			if attempts.Add(1) == 1 {
+				go func() {
+					id, err := allocate()
+					if err != nil {
+						t.Errorf("waiting allocation failed: %v", err)
+					}
+					waiter <- id
+				}()
+				synctest.Wait()
+				panic("send")
+			}
+			return 42, nil
+		}
+		require.PanicsWithValue(t, "send", func() { _, _ = allocate() })
+		require.Equal(t, uint64(42), <-waiter)
+		id, err := allocate()
+		require.NoError(t, err)
+		require.Equal(t, uint64(43), id)
+		require.EqualValues(t, 2, attempts.Load())
+	})
 }

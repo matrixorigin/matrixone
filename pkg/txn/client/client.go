@@ -925,22 +925,18 @@ func (client *txnClient) updateLastCommitTS(ctx context.Context, txnOp TxnOperat
 	}
 }
 
-// determineTxnSnapshot assuming we determine the timestamp to be ts, the final timestamp
-// returned will be ts+1. This is because we need to see the submitted data for ts, and the
-// timestamp for all things is ts+1.
+// determineTxnSnapshot selects the minimum timestamp for local logtail apply.
+// A freshness policy may raise the caller's lower bound, never discard it.
 func (client *txnClient) determineTxnSnapshot(minTS timestamp.Timestamp) timestamp.Timestamp {
 	start := time.Now()
 	defer func() {
 		v2.TxnDetermineSnapshotDurationHistogram.Observe(time.Since(start).Seconds())
 	}()
 
-	// always use the current ts as txn's snapshot ts is enableSacrificingFreshness
 	if !client.enableSacrificingFreshness {
-		// TODO: Consider how to handle clock offsets. If use Clock-SI, can use the current
-		// time minus the maximum clock offset as the transaction's snapshotTimestamp to avoid
-		// conflicts due to clock uncertainty.
-		now, _ := client.clock.Now()
-		minTS = now
+		if now, _ := client.clock.Now(); now.Greater(minTS) {
+			return now
+		}
 	} else if client.enableCNBasedConsistency {
 		minTS = client.adjustTimestamp(minTS)
 	}

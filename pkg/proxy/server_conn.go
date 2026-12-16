@@ -655,6 +655,10 @@ func (s *serverConn) ExecStmt(stmt internalStmt, resp chan<- []byte) (bool, erro
 	req := make([]byte, 1, len(stmt.s)+1)
 	req[0] = byte(stmt.cmdType)
 	req = append(req, []byte(stmt.s)...)
+	if stmt.cmdType == MySQLCmd(frontend.COM_PING) {
+		_, err := s.execCacheControl(req, true)
+		return err == nil, err
+	}
 	s.mysqlProto.SetSequenceID(0)
 	if err := s.mysqlProto.WritePacket(req); err != nil {
 		return false, err
@@ -784,7 +788,8 @@ func (s *serverConn) checkout(ctx context.Context, connID uint32) ([]byte, error
 	}
 	joinInterrupt := interruptConnectionOnDone(ctx, s.conn)
 	defer joinInterrupt()
-	payload, err := s.setConnectionID(connID)
+	request := fmt.Appendf([]byte{byte(cmdQuery)}, setConnectionIDSQL, connID)
+	payload, err := s.execCacheControl(request, false)
 	joinInterrupt()
 	if cause := operationContextCause(ctx); cause != nil {
 		return nil, errors.Join(err, cause)
@@ -792,15 +797,17 @@ func (s *serverConn) checkout(ctx context.Context, connID uint32) ([]byte, error
 	return payload, err
 }
 
-func (s *serverConn) setConnectionID(connID uint32) ([]byte, error) {
+// PING before reset and SET CONNECTION ID on checkout each require one
+// complete OK packet. A generic statement can accept EOF or consume extra
+// results, which would leave the next connection owner at an unknown boundary.
+func (s *serverConn) execCacheControl(request []byte, allowInTransaction bool) ([]byte, error) {
 	conn := s.mysqlProto.GetTcpConnection()
 	// Writing in IOSession resets the shared buffer. A leftover response
 	// from an earlier phase must cause eviction, even before the new query.
 	if conn.HasUnreadData() {
-		return nil, moerr.NewInternalErrorNoCtx("unread bytes before SET CONNECTION ID")
+		return nil, moerr.NewInternalErrorNoCtx("unread bytes before cache control command")
 	}
 	s.mysqlProto.SetSequenceID(0)
-	request := fmt.Appendf([]byte{byte(cmdQuery)}, setConnectionIDSQL, connID)
 	if err := s.mysqlProto.WritePacket(request); err != nil {
 		return nil, err
 	}
@@ -824,12 +831,13 @@ func (s *serverConn) setConnectionID(connID uint32) ([]byte, error) {
 	}
 	if payload[0] != defines.OKHeader || payload[1] != 0 || payload[2] != 0 ||
 		(s.capability&frontend.CLIENT_SESSION_TRACK == 0 && payload[size-1] != 0) {
-		return nil, moerr.NewInternalErrorNoCtx("invalid SET CONNECTION ID OK payload")
+		return nil, moerr.NewInternalErrorNoCtx("invalid cache control OK payload")
 	}
 	if statusSize != 0 {
 		status := binary.LittleEndian.Uint16(payload[3:5])
-		if status&(frontend.SERVER_MORE_RESULTS_EXISTS|frontend.SERVER_STATUS_IN_TRANS) != 0 {
-			return nil, moerr.NewInternalErrorNoCtx("invalid SET CONNECTION ID status")
+		if status&frontend.SERVER_MORE_RESULTS_EXISTS != 0 ||
+			(!allowInTransaction && status&frontend.SERVER_STATUS_IN_TRANS != 0) {
+			return nil, moerr.NewInternalErrorNoCtx("invalid cache control status")
 		}
 	}
 	return payload, nil
@@ -969,7 +977,7 @@ func (s *CNServer) connectContext(
 	ctx := parent
 	cancel := func() {}
 	if timeout > 0 {
-		ctx, cancel = context.WithTimeout(parent, timeout)
+		ctx, cancel = context.WithTimeoutCause(parent, timeout, nil)
 	}
 	defer cancel()
 

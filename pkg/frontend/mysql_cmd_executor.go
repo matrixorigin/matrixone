@@ -1702,7 +1702,7 @@ func previewQuerySchedulingWithSQLMode(
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	previewCtx, cancel := context.WithTimeout(ctx, schedulingPreviewTimeout)
+	previewCtx, cancel := context.WithTimeoutCause(ctx, schedulingPreviewTimeout, nil)
 	defer cancel()
 	if ses == nil {
 		return compile.PreviewQueryScheduling(compile.SchedulingPreviewRequest{

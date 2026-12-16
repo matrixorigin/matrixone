@@ -150,6 +150,13 @@ func (rt *Routine) shouldCloseConnection() bool {
 func (rt *Routine) setInProcessRequest(b bool) bool {
 	rt.mu.Lock()
 	defer rt.mu.Unlock()
+	// A silent COM_STMT_CLOSE may arrive while the proxy is exporting the
+	// session. Wait without holding rt.mu so cancellation and cleanup can run.
+	for b && rt.mc != nil && rt.mc.inProgress.Load() {
+		rt.mu.Unlock()
+		rt.mc.waitUntilIdle()
+		rt.mu.Lock()
+	}
 	if b && rt.terminalRetired.Load() {
 		return false
 	}
@@ -602,6 +609,18 @@ func (rt *Routine) cleanup() {
 	})
 }
 
+// After lifecycle admission, pair with setInProcessRequest under rt.mu.
+// Earlier requests must drain before we read any session state. Later ones
+// wait for endOperation, including during policy checks and snapshot encoding.
+func (rt *Routine) idleSessionForLifecycle() (*Session, error) {
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	if rt.inProcessRequest {
+		return nil, moerr.GetOkExpectedMigrationPreparedState()
+	}
+	return rt.ses, nil
+}
+
 func (rt *Routine) migrateConnectionTo(ctx context.Context, req *query.MigrateConnToRequest) error {
 	operationCtx, ok := rt.mc.beginOperationWithContext(ctx)
 	if !ok {
@@ -614,22 +633,27 @@ func (rt *Routine) migrateConnectionTo(ctx context.Context, req *query.MigrateCo
 	}
 	defer rt.mc.endOperation()
 
-	rt.mc.migrateOnce.Do(func() {
-		ses := rt.getSession()
-		ses.UpdateDebugString()
-		rt.mc.migrateErr = Migrate(operationCtx, ses, req)
-	})
+	if rt.mc.migrateDone {
+		return rt.mc.migrateErr
+	}
+	ses, err := rt.idleSessionForLifecycle()
+	if err != nil {
+		return err
+	}
+	ses.UpdateDebugString()
+	rt.mc.migrateErr = Migrate(operationCtx, ses, req)
+	rt.mc.migrateDone = true
 	return rt.mc.migrateErr
 }
 
 func (rt *Routine) migrateConnectionFrom(resp *query.MigrateConnFromResponse) error {
-	return rt.migrateConnectionFromWithContext(rt.getCancelRoutineCtx(), resp, false)
+	return rt.migrateConnectionFromWithContext(rt.getCancelRoutineCtx(), &query.MigrateConnFromRequest{}, resp)
 }
 
 func (rt *Routine) migrateConnectionFromWithContext(
 	ctx context.Context,
+	req *query.MigrateConnFromRequest,
 	resp *query.MigrateConnFromResponse,
-	userDefinedVarsSupported bool,
 ) error {
 	operationCtx, ok := rt.mc.beginOperationWithContext(ctx)
 	if !ok {
@@ -642,19 +666,26 @@ func (rt *Routine) migrateConnectionFromWithContext(
 	}
 	defer rt.mc.endOperation()
 
-	ses := rt.getSession()
-	if resp == nil {
-		if _, err := exportMigrationUserVars(ses, false); err != nil {
-			return err
-		}
-		ses.userLevelLocksMigrated = true
-		return nil
+	ses, err := rt.idleSessionForLifecycle()
+	if err != nil {
+		return err
 	}
 	if cause := context.Cause(operationCtx); cause != nil {
 		return cause
 	}
+	if req.Action == query.MigrateConnFromAction_MigrateConnFromEnableUserLevelLockRelease {
+		ses.userLevelLocksMigrated = false
+		return nil
+	}
 	if states := function.UserLevelLocksForMigration(ses.proc); len(states) > 0 {
 		return moerr.NewInternalErrorNoCtx("cannot migrate connection while user-level locks are held")
+	}
+	if req.Action == query.MigrateConnFromAction_MigrateConnFromSkipUserLevelLockRelease {
+		if _, err := exportMigrationSnapshot(ses, false); err != nil {
+			return err
+		}
+		ses.userLevelLocksMigrated = true
+		return nil
 	}
 	// Foreign connections (esql_tvf/sql_tvf and ENGINE=ESQL|SQL scans) are
 	// session-CN-local: neither the pools/transports nor the handle->conn map
@@ -668,7 +699,7 @@ func (rt *Routine) migrateConnectionFromWithContext(
 	if roleState == nil {
 		return moerr.GetOkExpectedNotSafeToStartTransfer()
 	}
-	prepared, err := rt.exportMigrationPrepares(ses)
+	prepared, err := exportMigrationPrepares(ses)
 	if err != nil {
 		return err
 	}
@@ -683,11 +714,11 @@ func (rt *Routine) migrateConnectionFromWithContext(
 			return moerr.GetOkExpectedMigrationPolicyChanged()
 		}
 	}
-	userVars, err := exportMigrationUserVars(ses, userDefinedVarsSupported)
+	snapshot, err := exportMigrationSnapshot(ses, req.UserDefinedVarsSupported)
 	if err != nil {
 		return err
 	}
-	resp.UserDefinedVars = userVars
+	resp.UserDefinedVars = snapshot
 	resp.PrepareStmts = prepared
 	resp.RoleState = roleState
 	resp.UserLevelLockReleaseSupported = true
@@ -722,8 +753,12 @@ func (rt *Routine) resetSessionWithContext(
 		return cause
 	}
 
-	// retrieve the old session.
-	oldSession := rt.getSession()
+	// Reset rolls back and closes the old session. A silent command may
+	// still be using its transaction even after the proxy has seen QUIT.
+	oldSession, err := rt.idleSessionForLifecycle()
+	if err != nil {
+		return err
+	}
 
 	// create a new session with a new context.
 	cancelCtx := rt.getCancelRoutineCtx()

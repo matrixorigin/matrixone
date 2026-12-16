@@ -344,29 +344,6 @@ func (t *tunnel) markCacheReuseReady() {
 	})
 }
 
-// A silent command does not claim a response slot. Its optional errors
-// must still be drained before returning the backend to the pool.
-func (t *tunnel) canReuseBackend() bool {
-	if t == nil {
-		return true
-	}
-	s := &t.requestBoundary
-	s.Lock()
-	defer s.Unlock()
-	return !s.inFlight && !s.ambiguous && !s.silentPending && !s.responseUncertain
-}
-
-func (t *tunnel) trackSilentCommand() {
-	s := &t.requestBoundary
-	s.Lock()
-	defer s.Unlock()
-	if s.inFlight {
-		s.ambiguous = true
-		s.pendingSet = pendingSet{}
-	}
-	s.silentPending = true
-}
-
 // The sequential protocol needs only one pending SET per tunnel. A failed
 // packet may have applied a prefix, so its journal is unsafe for the
 // remainder of this client session, even after later commands succeed.
@@ -385,14 +362,6 @@ const (
 	responsePhasePrepareMetadata
 )
 
-func commandHasNoResponse(cmd frontend.CommandType) bool {
-	// A successful COM_STMT_CLOSE is silent. Its optional ERR cannot be
-	// reliably distinguished from an ERR for the next command.
-	return cmd == frontend.COM_QUIT ||
-		cmd == frontend.COM_STMT_SEND_LONG_DATA ||
-		cmd == frontend.COM_STMT_CLOSE
-}
-
 // trackClientRequest reports whether this command claimed the request slot.
 func (t *tunnel) trackClientRequest(msg []byte) bool {
 	msg = firstMySQLPacketPrefix(msg)
@@ -400,32 +369,31 @@ func (t *tunnel) trackClientRequest(msg []byte) bool {
 		return false
 	}
 	cmd := frontend.CommandType(msg[4])
-	if cmd != frontend.COM_QUIT && commandHasNoResponse(cmd) {
-		t.trackSilentCommand()
-	}
-	if commandHasNoResponse(cmd) {
-		return false
-	}
-
-	t.requestBoundary.Lock()
-	defer t.requestBoundary.Unlock()
-	if t.requestBoundary.inFlight {
+	s := &t.requestBoundary
+	s.Lock()
+	defer s.Unlock()
+	silent := cmd == frontend.COM_STMT_CLOSE || cmd == frontend.COM_STMT_SEND_LONG_DATA
+	s.silentPending = s.silentPending || silent
+	if s.inFlight {
 		// MySQL commands are sequential. Once a peer pipelines two commands we
 		// keep this generation non-cacheable instead of retaining an unbounded
 		// command queue or guessing which response belongs to which request.
-		t.requestBoundary.pendingSet = pendingSet{}
-		t.requestBoundary.ambiguous = true
+		s.pendingSet = pendingSet{}
+		s.ambiguous = true
 		return false
 	}
-	t.requestBoundary.inFlight = true
-	t.requestBoundary.command = cmd
+	if cmd == frontend.COM_QUIT || silent {
+		return false
+	}
+	s.inFlight = true
+	s.command = cmd
 	if cmd == frontend.COM_STMT_EXECUTE {
 		// Binary execution has no SQL for the session journal to inspect.
-		t.requestBoundary.replayUnsafe = true
+		s.replayUnsafe = true
 	}
-	t.requestBoundary.phase = responsePhaseFirst
-	t.requestBoundary.legacyResultEOFSeen = false
-	t.requestBoundary.prepareMetadataRemaining = 0
+	s.phase = responsePhaseFirst
+	s.legacyResultEOFSeen = false
+	s.prepareMetadataRemaining = 0
 	return true
 }
 
@@ -443,9 +411,22 @@ func (t *tunnel) hasInFlightClientRequest() bool {
 	if t == nil {
 		return false
 	}
-	t.requestBoundary.Lock()
-	defer t.requestBoundary.Unlock()
-	return t.requestBoundary.inFlight || t.requestBoundary.ambiguous
+	s := &t.requestBoundary
+	s.Lock()
+	defer s.Unlock()
+	return s.inFlight || s.ambiguous
+}
+
+// cacheReuseStatus distinguishes a stream that must be discarded from one
+// whose silent commands can be ordered with a PING before the cache resets it.
+func (t *tunnel) cacheReuseStatus() (blocked, silentPending bool) {
+	if t == nil {
+		return false, false
+	}
+	s := &t.requestBoundary
+	s.Lock()
+	defer s.Unlock()
+	return s.inFlight || s.ambiguous || s.responseUncertain, s.silentPending
 }
 
 func (t *tunnel) finishTrackedResponseLocked(status uint16) {
@@ -506,6 +487,8 @@ func (t *tunnel) trackServerResponse(msg []byte) (preserveTxnStatus bool) {
 		s.replayUnsafe = true
 		s.pendingSet = pendingSet{}
 	}
+	// Only a response from CN can order earlier silent commands. An
+	// ambiguous ERR has already marked this stream unsafe for reuse.
 	s.silentPending = false
 	if !s.inFlight || s.ambiguous {
 		return false

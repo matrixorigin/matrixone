@@ -230,7 +230,7 @@ type mockConnCache struct {
 	popFn  func(cacheKey, uint32, []byte, []byte) ServerConn
 }
 
-func (m *mockConnCache) Push(key cacheKey, sc ServerConn) bool {
+func (m *mockConnCache) Push(_ context.Context, key cacheKey, sc ServerConn, _ bool) bool {
 	if m.pushFn != nil {
 		return m.pushFn(key, sc)
 	}
@@ -2680,7 +2680,7 @@ func TestClientConnCacheCheckoutFallback(t *testing.T) {
 				client.router = &shortHandshakeRouter{response: freshOK, sc: fresh}
 
 				cached, peer := newCacheWireBackend(t, tc.capability)
-				require.True(t, cache.Push(client.clientInfo.hash, cached))
+				require.True(t, cache.Push(t.Context(), client.clientInfo.hash, cached, false))
 				var done <-chan error
 				if tc.expectCheckout {
 					done = sendCacheCheckoutReply(peer, client.connID, tc.reply)
@@ -2774,8 +2774,8 @@ func checkCacheHandshakeProfiles(t *testing.T, cached, incoming uint32) {
 		first, firstPeer := handshakeCacheWireBackend(t, cached)
 		oldest, oldestPeer := handshakeCacheWireBackend(t, cached)
 		wrapped := &protocolMemoryServerConn{ServerConn: first}
-		require.True(t, cache.Push("other-tenant", oldest))
-		require.True(t, cache.Push(key, wrapped))
+		require.True(t, cache.Push(t.Context(), "other-tenant", oldest, false))
+		require.True(t, cache.Push(t.Context(), key, wrapped, false))
 
 		var checks []*CNServer
 		ccache := cache.(*connCache)
@@ -2856,10 +2856,10 @@ func checkCacheHandshakeProfiles(t *testing.T, cached, incoming uint32) {
 		require.Empty(t, checks)
 
 		probe, _ := handshakeCacheWireBackend(t, incoming)
-		require.False(t, cache.Push(key, probe))
+		require.False(t, cache.Push(t.Context(), key, probe, false))
 		require.False(t, oldest.cacheClosed())
 		second, secondPeer := handshakeCacheWireBackend(t, incoming)
-		require.True(t, cache.Push(key, second))
+		require.True(t, cache.Push(t.Context(), key, second, false))
 		require.Equal(t, 2, cache.Count())
 		_, err = oldestPeer.Read(make([]byte, 1))
 		require.ErrorIs(t, err, io.EOF)
@@ -2933,7 +2933,7 @@ func TestClientConnCachedLoginSequence(t *testing.T) {
 				label := newLabelInfo(Tenant(frontend.GetDefaultTenant()), nil)
 				key, err := label.getHash()
 				require.NoError(t, err)
-				require.True(t, cache.Push(key, backend))
+				require.True(t, cache.Push(t.Context(), key, backend, false))
 				cnOK := cacheWireOK(0x0812)
 				replyDone := sendCacheCheckoutReply(peer, c.connID, cnOK)
 

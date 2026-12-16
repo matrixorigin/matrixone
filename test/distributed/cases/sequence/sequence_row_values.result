@@ -92,6 +92,64 @@ from generate_series(1,8193) g order by k desc limit 1
 ) q;
 ➤ k[-5,64,0]  ¦  n[12,-1,0]  ¦  prec[12,-1,0]  ¦  width[-5,64,0]  ¦  same_value[-7,1,0]  ¦  cast_width[-5,64,0]  𝄀
 8193  ¦  null  ¦  6  ¦  26  ¦  1  ¦  22
+create sequence join_seq start 1;
+select count(*) as n from src l join dst r on l.k=r.k where cast(nextval('join_seq') as signed)<=3;
+➤ n[-5,64,0]  𝄀
+3
+select nextval('join_seq') as v;
+➤ v[12,-1,0]  𝄀
+4
+truncate table dst;
+insert into dst(k,n) values (1,1),(2,1),(3,2),(4,2),(5,4);
+select count(*) as n from src l join dst r on l.k=r.n and nextval('join_seq') is not null;
+➤ n[-5,64,0]  𝄀
+4
+select nextval('join_seq') as v;
+➤ v[12,-1,0]  𝄀
+9
+create sequence or_seq start 1;
+select count(*) as n from src l join dst r on l.k=r.k and l.k=1 where (cast(nextval('or_seq') as signed)=2 or cast(nextval('or_seq') as signed)=2);
+➤ n[-5,64,0]  𝄀
+1
+select nextval('or_seq') as v;
+➤ v[12,-1,0]  𝄀
+3
+select count(*) as n from src l join dst r on l.k=r.k and l.k=1 and (cast(nextval('or_seq') as signed)=5 or cast(nextval('or_seq') as signed)=5);
+➤ n[-5,64,0]  𝄀
+1
+select nextval('or_seq') as v;
+➤ v[12,-1,0]  𝄀
+6
+select count(*) as n from src l join dst r on (l.k=r.n and cast(nextval('or_seq') as signed)<0) or (l.k=r.n and cast(nextval('or_seq') as signed)<0);
+➤ n[-5,64,0]  𝄀
+0
+select nextval('or_seq') as v;
+➤ v[12,-1,0]  𝄀
+15
+create sequence pair_seq start 1;
+select count(r.k) as n from src l left join dst r on l.k=r.n and l.k+cast(nextval('pair_seq') as signed)=r.n+1;
+➤ n[-5,64,0]  𝄀
+1
+select nextval('pair_seq') as v;
+➤ v[12,-1,0]  𝄀
+5
+create sequence elim_seq start 1;
+select count(*) as n from src l left join src r on (l.k=r.k and cast(nextval('elim_seq') as signed)<0) or (l.k=r.k and cast(nextval('elim_seq') as signed)<0);
+➤ n[-5,64,0]  𝄀
+3
+select nextval('elim_seq') as v;
+➤ v[12,-1,0]  𝄀
+7
+select count(*) as n from src l left join (select k from src where cast(nextval('elim_seq') as signed)<0) r on l.k=r.k;
+➤ n[-5,64,0]  𝄀
+3
+select nextval('elim_seq') as v;
+➤ v[12,-1,0]  𝄀
+11
+create sequence wide_seq as bigint start 2147483648;
+select count(r.k) as kept from src l left join src r on l.k=r.k and cast(nextval('wide_seq') as signed)>r.k;
+➤ kept[-5,64,0]  𝄀
+3
 create sequence large_seq start 1;
 truncate table dst;
 insert into dst select result, nextval('large_seq'), currval('large_seq'), lastval() from generate_series(1,16385) g;
@@ -101,4 +159,53 @@ select count(*), count(distinct n), min(n), max(n), sum(if(n=c,0,1)), sum(if(n=l
 select currval('large_seq') as c, lastval() as l;
 ➤ c[12,-1,0]  ¦  l[12,-1,0]  𝄀
 16385  ¦  16385
+create sequence hit_seq start 1;
+select count(*) as n, count(r.k) as kept from src l left join dst r on l.k=if(r.k<16385,1,2) and cast(nextval('hit_seq') as signed)%2=1;
+➤ n[-5,64,0]  ¦  kept[-5,64,0]  𝄀
+8194  ¦  8193
+select nextval('hit_seq') as v;
+➤ v[12,-1,0]  𝄀
+16386
+select count(*) as n, count(r.k) as kept from dst l left join src r on if(l.k<16385,1,4)=r.k and cast(nextval('hit_seq') as signed)%2=r.k;
+➤ n[-5,64,0]  ¦  kept[-5,64,0]  𝄀
+16385  ¦  8192
+select nextval('hit_seq') as v;
+➤ v[12,-1,0]  𝄀
+32771
+create table pair_input(k int primary key, s varchar(32), v varchar(2048));
+insert into pair_input values (1,'hit_seq',repeat('x',2048)),(2,null,'x'),(3,'wide_seq','x');
+select count(r.k) as kept from dst l left join pair_input r on if(l.k<=8192,1,if(l.k<16385,2,3))=r.k and nextval(r.s)<>r.v;
+➤ kept[-5,64,0]  𝄀
+8193
+select nextval('hit_seq') as v;
+➤ v[12,-1,0]  𝄀
+40964
+select nextval('wide_seq') as v;
+➤ v[12,-1,0]  𝄀
+2147483652
+select count(*) as matches_found from (select distinct k,nextval('large_seq') as x from dst) d where x = currval('large_seq');
+➤ matches_found[-5,64,0]  𝄀
+1
+select nextval('large_seq') as v;
+➤ v[12,-1,0]  𝄀
+32771
+select count(*) as matches_found from (select distinct k,x from (select k,nextval('large_seq') as x from dst) a) d where x = currval('large_seq');
+➤ matches_found[-5,64,0]  𝄀
+1
+create sequence pk_seq start 1;
+select min(k) as m from (select distinct k, x from (select k, cast(nextval('pk_seq') as signed) as x from src) a) q;
+➤ m[4,32,0]  𝄀
+1
+select nextval('pk_seq') as v;
+➤ v[12,-1,0]  𝄀
+4
+truncate table dst;
+insert into dst(k,n) select k,x from (select distinct k,cast(nextval('pk_seq') as signed) as x from src) d where x <= 6;
+select n from dst order by n;
+➤ n[-5,64,0]  𝄀
+5  𝄀
+6
+select nextval('pk_seq') as v;
+➤ v[12,-1,0]  𝄀
+8
 drop database seq_rows_33481;

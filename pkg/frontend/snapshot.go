@@ -715,9 +715,22 @@ func doRestoreSnapshot(ctx context.Context, ses *Session, stmt *tree.RestoreSnap
 		return stats, err
 	}
 	ctx = ownershipCtx
+	if stmt.Level == tree.RESTORELEVELDATABASE {
+		if err = validateRestoreDatabaseTarget(ctx, ses.GetService(), bh, snapshotName, dbName, toAccountId); err != nil {
+			return stats, err
+		}
+	}
 	var partialPrivileges *partialRestorePrivileges
 	if stmt.Level == tree.RESTORELEVELDATABASE || stmt.Level == tree.RESTORELEVELTABLE {
 		partialPrivileges, err = capturePartialRestorePrivileges(ctx, bh, toAccountId, dbName, tblName)
+		if err != nil {
+			return stats, err
+		}
+	}
+
+	var accountPubs []*pubsub.PubInfo
+	if stmt.Level == tree.RESTORELEVELACCOUNT {
+		accountPubs, err = prepareAccountPublicationRestore(ctx, bh, restoreAccount, toAccountId, snapshot.ts)
 		if err != nil {
 			return stats, err
 		}
@@ -837,6 +850,9 @@ func doRestoreSnapshot(ctx context.Context, ses *Session, stmt *tree.RestoreSnap
 	}
 
 	if stmt.Level == tree.RESTORELEVELACCOUNT {
+		if err = replayAccountPublications(ctx, ses.GetService(), bh, accountPubs, snapshot.ts); err != nil {
+			return stats, err
+		}
 		if err = restoreAccountPrivileges(ctx, bh, snapshot.ts, restoreAccount, toAccountId); err != nil {
 			return stats, err
 		}
@@ -1233,6 +1249,9 @@ func restoreToDatabaseOrTable(
 			return err
 		}
 		if isMasterDb {
+			if ctx.Value(tree.CloneLevelCtxKey{}) == tree.RestoreCloneLevelDatabase {
+				return newRestoreDatabaseForeignKeyError(toCtx, dbName)
+			}
 			getLogger(sid).Debug(fmt.Sprintf("[%s] skip restore master db: %v, which has been referenced by foreign keys", snapshotName, dbName))
 			return
 		}
@@ -2981,6 +3000,14 @@ func restoreAccountUsingClusterSnapshotToNew(ctx context.Context,
 	}
 	ctx = ownershipCtx
 
+	var accountPubs []*pubsub.PubInfo
+	if !isRestoreCluster {
+		accountPubs, err = prepareAccountPublicationRestore(ctx, bh, uint32(fromAccount), uint32(toAccountId), snapshotTs)
+		if err != nil {
+			return err
+		}
+	}
+
 	// drop foreign key related tables first
 	if isNeedToCleanToDatabase {
 		if err = deleteCurFkTables(ctx, ses.GetService(), bh, "", "", uint32(toAccountId)); err != nil {
@@ -3078,6 +3105,9 @@ func restoreAccountUsingClusterSnapshotToNew(ctx context.Context,
 	}
 
 	if !isRestoreCluster {
+		if err = replayAccountPublications(ctx, ses.GetService(), bh, accountPubs, snapshotTs); err != nil {
+			return err
+		}
 		if err = restoreAccountPrivileges(
 			ctx,
 			bh,
@@ -3275,6 +3305,23 @@ func checkTableIsMaster(
 		return true, nil
 	}
 	return false, nil
+}
+
+// Validate live dependencies before deleting foreign-key tables or replacing the database.
+func validateRestoreDatabaseTarget(ctx context.Context, sid string, bh BackgroundExec, restoreName, dbName string, accountID uint32) error {
+	ctx = defines.AttachAccountId(ctx, accountID)
+	referenced, err := checkDatabaseIsMaster(ctx, sid, bh, restoreName, dbName)
+	if err != nil {
+		return err
+	}
+	if referenced {
+		return newRestoreDatabaseForeignKeyError(ctx, dbName)
+	}
+	return nil
+}
+
+func newRestoreDatabaseForeignKeyError(ctx context.Context, dbName string) error {
+	return moerr.NewNotSupportedf(ctx, "can not restore database '%s' referenced by a foreign key constraint from another database", dbName)
 }
 
 // checkDatabaseIsMaster check if the database is master database

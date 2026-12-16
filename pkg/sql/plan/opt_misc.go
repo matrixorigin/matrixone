@@ -21,6 +21,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/rule"
@@ -268,7 +269,7 @@ func increaseRefCntForColRefList(cols []plan.ColRef, inc int, colRefCnt map[[2]i
 
 // FIXME: We should remove PROJECT node for more cases, but keep them now to avoid intricate issues.
 func (builder *QueryBuilder) canRemoveProject(parentType plan.Node_NodeType, node *plan.Node) bool {
-	if node.NodeType != plan.Node_PROJECT || node.UpdateCountCtx != nil || node.Limit != nil || node.Offset != nil {
+	if node.NodeType != plan.Node_PROJECT || node.UpdateCountCtx != nil || node.Limit != nil || node.Offset != nil || builder.groupingProjections[node] {
 		return false
 	}
 
@@ -659,6 +660,27 @@ func (builder *QueryBuilder) removeRedundantJoinCond(nodeID int32, colMap map[[2
 	return colGroup
 }
 
+// determineHashOnPK propagates uniqueness through scans and joins only.
+// Check the expressions that disappear with the input, including predicates
+// already pushed into a scan. Do not assume other operators are discardable.
+func (builder *QueryBuilder) canDiscardJoinInput(nodeID int32) bool {
+	node := builder.qry.Nodes[nodeID]
+	if node.NodeType != plan.Node_TABLE_SCAN && node.NodeType != plan.Node_JOIN {
+		return false
+	}
+	for _, exprs := range [][]*plan.Expr{node.OnList, node.FilterList, node.BlockFilterList, node.ProjectList} {
+		if slices.ContainsFunc(exprs, mustEvaluate) {
+			return false
+		}
+	}
+	for _, child := range node.Children {
+		if !builder.canDiscardJoinInput(child) {
+			return false
+		}
+	}
+	return true
+}
+
 func (builder *QueryBuilder) removeEffectlessLeftJoins(nodeID int32, tagCnt map[int32]int) int32 {
 	if builder.optimizerHints != nil && builder.optimizerHints.removeEffectLessLeftJoins != 0 {
 		return nodeID
@@ -706,8 +728,11 @@ func (builder *QueryBuilder) removeEffectlessLeftJoins(nodeID int32, tagCnt map[
 		}
 	}
 
-	//reuse hash on primary key logic
-	if !node.Stats.HashmapStats.HashOnPK {
+	// Uniqueness preserves row counts, but dropping the join also skips ON
+	// and the entire right input. The left input still runs.
+	if !node.Stats.HashmapStats.HashOnPK ||
+		slices.ContainsFunc(node.OnList, mustEvaluate) ||
+		!builder.canDiscardJoinInput(node.Children[1]) {
 		goto END
 	}
 
@@ -1060,24 +1085,199 @@ func (builder *QueryBuilder) distinctGroupKeys(project *plan.Node) ([]*Expr, []i
 	return CompactPhysicalGroupKeys(groups, physical)
 }
 
-// reuse removeSimpleProjections to delete this plan node
-func (builder *QueryBuilder) rewriteEffectlessAggToProject(nodeID int32) {
-	node := builder.qry.Nodes[nodeID]
-	if len(node.Children) > 0 {
-		for _, child := range node.Children {
-			builder.rewriteEffectlessAggToProject(child)
+// These zero-argument generators cannot fail on input data or change session
+// state. An unused result can be dropped even when it cannot be copied (RAND)
+// or folded at prepare time (the statement clock). Precision arguments require
+// validation, so the same proof does not apply to those overloads.
+func discardableGenerator(fn *plan.Function) bool {
+	if fn.GetFunc() == nil || len(fn.Args) != 0 {
+		return false
+	}
+	id, _ := function.DecodeOverloadID(fn.Func.Obj)
+	switch id {
+	case function.RANDOM, function.CURRENT_TIMESTAMP, function.LOCALTIME,
+		function.CURRENT_DATE, function.CURRENT_TIME, function.UTC_DATE, function.UTC_TIME, function.UTC_TIMESTAMP:
+		return true
+	}
+	return false
+}
+
+// Only unchanged scan columns prove uniqueness. Computed keys can still
+// carry a tighter range than their declared type through a projection.
+type groupingKeyInfo struct {
+	column *plan.ColRef
+	bounds integerExpressionRange
+}
+
+// A plain key never needs a range. At an arithmetic use, an unconstrained
+// input can still be bounded by its execution type.
+func (info groupingKeyInfo) integerBounds(expr *plan.Expr) integerExpressionRange {
+	if info.bounds.min != nil {
+		return info.bounds
+	}
+	domain, _ := integerTypeRange(types.T(expr.Typ.Id))
+	return domain
+}
+
+func (builder *QueryBuilder) analyzeGroupingKey(key *plan.Expr, input *plan.Node, checked map[[2]int32]groupingKeyInfo) (groupingKeyInfo, bool) {
+	if col := key.GetCol(); col != nil {
+		if col.RelPos != input.BindingTags[0] || col.ColPos < 0 {
+			return groupingKeyInfo{}, false
+		}
+		if input.NodeType == plan.Node_TABLE_SCAN {
+			return groupingKeyInfo{column: col}, true
+		}
+		if int(col.ColPos) >= len(input.ProjectList) {
+			return groupingKeyInfo{}, false
+		}
+		projected := input.ProjectList[col.ColPos]
+		if projected == nil || !equalPlanType(&key.Typ, &projected.Typ) {
+			return groupingKeyInfo{}, false
+		}
+		// A projected expression may be referenced more than once. Never
+		// expand a shared expression tree once per path through the aliases.
+		slot := [2]int32{col.RelPos, col.ColPos}
+		if base, ok := checked[slot]; ok {
+			return base, true
+		}
+		base, ok := builder.analyzeGroupingKey(projected, builder.qry.Nodes[input.Children[0]], checked)
+		if ok {
+			checked[slot] = base
+		}
+		return base, ok
+	}
+	if lit := key.GetLit(); lit != nil {
+		var info groupingKeyInfo
+		if bounds, ok := integerExpressionBounds(key); ok {
+			info.bounds = bounds
+		}
+		return info, lit.Src == nil
+	}
+	fn := key.GetF()
+	if fn == nil || fn.Func == nil {
+		return groupingKeyInfo{}, false
+	}
+	if discardableGenerator(fn) {
+		return groupingKeyInfo{}, true
+	}
+	name := fn.Func.ObjName
+	if name == "in" || name == "not_in" {
+		if len(fn.Args) != 2 || !constantGroupingList(fn.Args[1]) {
+			return groupingKeyInfo{}, false
+		}
+		_, safe := builder.analyzeGroupingKey(fn.Args[0], input, checked)
+		return groupingKeyInfo{}, safe
+	}
+	if paginationBooleanOperator(name) {
+		var result groupingKeyInfo
+		trackRange := types.T(key.Typ.Id).IsInteger() && (name == "case" || name == "coalesce" || name == "ifnull")
+		// Check every branch, but only result arms contribute to the range.
+		for i, arg := range fn.Args {
+			child, safe := builder.analyzeGroupingKey(arg, input, checked)
+			if !safe {
+				return groupingKeyInfo{}, false
+			}
+			if !trackRange || name == "case" && i%2 == 0 && i != len(fn.Args)-1 {
+				continue
+			}
+			if arg.Typ.Id != key.Typ.Id {
+				trackRange = false
+				result.bounds = integerExpressionRange{}
+				continue
+			}
+			result.bounds = result.bounds.union(child.integerBounds(arg))
+		}
+		return result, true
+	}
+
+	var operands [2]integerExpressionRange
+	if len(fn.Args) > len(operands) {
+		return groupingKeyInfo{}, false
+	}
+	for i, arg := range fn.Args {
+		if name == "cast" && i == 1 && arg.GetT() != nil {
+			continue
+		}
+		child, safe := builder.analyzeGroupingKey(arg, input, checked)
+		if !safe {
+			return groupingKeyInfo{}, false
+		}
+		operands[i] = child.integerBounds(arg)
+	}
+	bounds, ok := groupingIntegerBounds(key, operands[0], operands[1])
+	if !ok && (paginationCastConversionSafe(key) || paginationIntegerLiteralCastSafe(key)) {
+		return groupingKeyInfo{}, true
+	}
+	return groupingKeyInfo{bounds: bounds}, ok
+}
+
+func constantGroupingList(expr *plan.Expr) bool {
+	if expr.GetVec() != nil {
+		return true
+	}
+	if expr.GetList() == nil {
+		return false
+	}
+	for _, value := range expr.GetList().List {
+		if paginationIntegerLiteralCastSafe(value) {
+			value = value.GetF().Args[0]
+		}
+		if lit := value.GetLit(); lit == nil || lit.Src != nil {
+			return false
 		}
 	}
-	if node.NodeType != plan.Node_AGG {
-		return
+	return true
+}
+
+func isScalarAggregate(node *plan.Node) bool {
+	return node.NodeType == plan.Node_AGG && len(node.GroupBy) == 0 && len(node.AggList) > 0
+}
+
+func hasVolatileGroupingConsumer(node *plan.Node) bool {
+	// Aggregate IDs may carry DISTINCT flags. Only their arguments run per row.
+	for _, agg := range node.AggList {
+		if agg.GetF() == nil || slices.ContainsFunc(agg.GetF().Args, scalarResultMayChangeWhenRepeated) {
+			return true
+		}
 	}
-	if node.AggList != nil || node.ProjectList != nil || node.FilterList != nil ||
+	return slices.ContainsFunc(node.FilterList, scalarResultMayChangeWhenRepeated) ||
+		slices.ContainsFunc(node.ProjectList, scalarResultMayChangeWhenRepeated)
+}
+
+// A scalar aggregate drains its input. A projection can then evaluate every
+// key without building a hash table. Only pass this guarantee through unary
+// filters and projections, and never through a row limit.
+func (builder *QueryBuilder) rewriteEffectlessAggToProject(rootID int32) {
+	single := builder.singleConsumerCheck(rootID)
+	var visit func(int32, int32)
+	visit = func(id, drainRoot int32) {
+		node := builder.qry.Nodes[id]
+		if node.Limit != nil || node.Offset != nil {
+			drainRoot = -1
+		}
+		for _, child := range node.Children {
+			switch {
+			case isScalarAggregate(node):
+				visit(child, id)
+			case len(node.Children) == 1 && (node.NodeType == plan.Node_PROJECT || node.NodeType == plan.Node_FILTER):
+				visit(child, drainRoot)
+			default:
+				visit(child, -1)
+			}
+		}
+		if node.NodeType == plan.Node_AGG {
+			builder.projectUniqueGroups(id, drainRoot, single)
+		}
+	}
+	visit(rootID, -1)
+}
+
+func (builder *QueryBuilder) projectUniqueGroups(id, drainRoot int32, single func(int32) bool) {
+	node := builder.qry.Nodes[id]
+	if len(node.Children) != 1 || len(node.BindingTags) < 2 || node.AggList != nil || node.ProjectList != nil || node.FilterList != nil ||
 		len(node.GroupByHashKey) != 0 || slices.Contains(node.GroupingFlag, false) {
 		return
 	}
-	// A projection that forwards a primary-key column unchanged preserves its
-	// uniqueness. Follow those columns through projections before checking
-	// the scan; computed expressions and type changes do not prove uniqueness.
 	input := builder.qry.Nodes[node.Children[0]]
 	scan := input
 	for scan.NodeType == plan.Node_PROJECT {
@@ -1089,33 +1289,43 @@ func (builder *QueryBuilder) rewriteEffectlessAggToProject(nodeID int32) {
 	if scan.NodeType != plan.Node_TABLE_SCAN || len(scan.BindingTags) != 1 || scan.TableDef == nil || scan.TableDef.Pkey == nil {
 		return
 	}
-	groups := node.GroupBy
-	for input.NodeType == plan.Node_PROJECT {
-		forwarded := make([]*plan.Expr, 0, len(groups))
-		for _, expr := range groups {
-			col := expr.GetCol()
-			if col == nil || col.RelPos != input.BindingTags[0] || col.ColPos < 0 || int(col.ColPos) >= len(input.ProjectList) {
-				continue
+	groupCol := make([]int32, 0, len(node.GroupBy))
+	checked := make(map[[2]int32]groupingKeyInfo)
+	keepKeys := false
+	for _, key := range node.GroupBy {
+		info, safe := builder.analyzeGroupingKey(key, input, checked)
+		if !safe {
+			if drainRoot < 0 || key == nil {
+				return
 			}
-			projected := input.ProjectList[col.ColPos]
-			if projected != nil && projected.GetCol() != nil && equalPlanType(&expr.Typ, &projected.Typ) {
-				forwarded = append(forwarded, projected)
-			}
+			keepKeys = true
 		}
-		if len(forwarded) == 0 {
-			return
-		}
-		groups = forwarded
-		input = builder.qry.Nodes[input.Children[0]]
-	}
-	groupCol := make([]int32, 0, len(groups))
-	for _, expr := range groups {
-		if col := expr.GetCol(); col != nil && col.RelPos == scan.BindingTags[0] {
-			groupCol = append(groupCol, col.ColPos)
+		if info.column != nil {
+			groupCol = append(groupCol, info.column.ColPos)
 		}
 	}
 	if !containsAllPKs(groupCol, scan.TableDef) {
 		return
+	}
+	if keepKeys {
+		// Full consumption alone is insufficient. A streaming projection
+		// exposes each batch before later keys run. A volatile consumer
+		// (e.g. CURRVAL after NEXTVAL) can observe that difference.
+		for cur := drainRoot; ; cur = builder.qry.Nodes[cur].Children[0] {
+			if !single(cur) {
+				return
+			}
+			if cur == id {
+				break
+			}
+			if hasVolatileGroupingConsumer(builder.qry.Nodes[cur]) {
+				return
+			}
+		}
+		if builder.groupingProjections == nil {
+			builder.groupingProjections = make(map[*plan.Node]bool)
+		}
+		builder.groupingProjections[node] = true
 	}
 	groupingToProject(node)
 }
