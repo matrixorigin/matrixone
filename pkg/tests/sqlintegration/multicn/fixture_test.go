@@ -23,6 +23,12 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// go test runs files in name order and each file's tests in source order.
+// Tests that use the shared two-CN fixture (embed.RunBaseClusterTests) live in
+// shared_*_test.go so they run back to back on one fixture generation. Tests
+// that need a private cluster live in other files and use
+// startPrivateMultiCNCluster, which releases the shared fixture first; a
+// private test placed among the shared ones would force a fixture restart.
 func TestMain(m *testing.M) {
 	code := m.Run()
 	if err := embed.CloseBaseClusterTests(); err != nil {
