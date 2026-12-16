@@ -763,6 +763,8 @@ func binaryProtocolPrepareParamKind(mysqlType defines.MysqlType) vector.PrepareP
 		return vector.PrepareParamFloat
 	case defines.MYSQL_TYPE_DECIMAL, defines.MYSQL_TYPE_NEWDECIMAL:
 		return vector.PrepareParamDecimal
+	case defines.MYSQL_TYPE_DATE, defines.MYSQL_TYPE_TIME, defines.MYSQL_TYPE_DATETIME, defines.MYSQL_TYPE_TIMESTAMP:
+		return vector.PrepareParamTemporal
 	default:
 		return vector.PrepareParamNone
 	}

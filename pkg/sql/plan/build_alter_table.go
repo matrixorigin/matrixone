@@ -195,12 +195,11 @@ func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext) (*Plan, er
 		return nil, moerr.NewInternalError(ctx, "only the sys account can alter the cluster table")
 	}
 
-	// Recover SQL-only CHECKs before mapping any references to the replacement.
-	source := *tableDef
-	if err := recoverLegacyChecks(cctx, &source); err != nil {
+	// Recover legacy declarations before mapping references to the replacement.
+	tableDef, err = tableDefForSchemaReplay(cctx, tableDef)
+	if err != nil {
 		return nil, err
 	}
-	tableDef = &source
 
 	// 2. split alter_option list
 	copyTableDef, err := buildCopyTableDef(ctx, tableDef)
@@ -231,7 +230,7 @@ func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext) (*Plan, er
 	}
 
 	const unsupportedErrorFmt = "unsupported alter option in copy mode: %s"
-	columnCollations, _ := declaredColumnCollations(ctx, tableDef)
+	columnCollations, tableDefault := declaredColumnCollations(ctx, tableDef)
 	if columnCollations == nil {
 		columnCollations = make(map[string]string)
 	}
@@ -319,7 +318,16 @@ func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext) (*Plan, er
 
 	// COPY executes this SQL with the ordinary-mode internal parser, regardless
 	// of the initiating session's SQL mode.
-	createTmpDdl, _, err := constructCreateTableSQL(cctx, copyTableDef, snapshot, true, nil, true, columnCollations)
+	var savedTableDefault *enumDDLDefault
+	if tableDefault != (enumDDLDefault{}) {
+		savedTableDefault = &tableDefault
+	}
+	createTmpDdl, createTmpStmt, err := constructCreateTableSQLWithFormat(
+		cctx, copyTableDef, snapshot, true, nil, true, false, "", columnCollations, savedTableDefault, false,
+	)
+	if createTmpStmt != nil {
+		createTmpStmt.Free()
+	}
 	if err != nil {
 		return nil, err
 	}

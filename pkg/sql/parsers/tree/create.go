@@ -963,6 +963,7 @@ type CreateTable struct {
 	LikeTableName      TableName
 	SubscriptionOption *SubscriptionOption
 
+	InheritedTableDefault *InheritedTableDefault
 	// InheritedEnumSetTypes carries types from an internally reconstructed DDL.
 	InheritedEnumSetTypes map[string]planpb.Type
 	// InheritedDefaults is populated only for internal schema reconstruction.
@@ -970,6 +971,19 @@ type CreateTable struct {
 	// Bound expressions for internal schema reconstruction.
 	InheritedChecks    map[string]InheritedSchemaExpr
 	InheritedGenerated map[string]InheritedSchemaExpr
+}
+
+// InheritedTableDefault carries the persisted ENUM/SET defaults during replay.
+type InheritedTableDefault struct {
+	DefaultCharset         uint32
+	EnumUnsupportedDefault *planpb.EnumUnsupportedDefault
+}
+
+func NewInheritedTableDefault(table *planpb.TableDef) *InheritedTableDefault {
+	return &InheritedTableDefault{
+		DefaultCharset:         table.DefaultCharset,
+		EnumUnsupportedDefault: table.EnumUnsupportedDefault,
+	}
 }
 
 // InheritedSchemaExpr retains the source order used by its bound column references.
@@ -2731,6 +2745,10 @@ func (node *CheckIndex) Format(ctx *FmtCtx) {
 
 // Use the parser's lexical decision only while it matches the current name.
 func (ctx *FmtCtx) writeCheckConstraintName(name, bareName string) {
+	if ctx.legacyCheckConstraintNames {
+		ctx.WriteString(name)
+		return
+	}
 	if name == bareName {
 		ctx.WriteIdentifier(Identifier(name))
 		return

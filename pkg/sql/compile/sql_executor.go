@@ -77,9 +77,10 @@ func newInternalStatementContext(parent context.Context) context.Context {
 
 // attachInheritedSchema pairs the reconstructed AST with the catalog's bindings.
 func attachInheritedSchema(ctx context.Context, stmts []tree.Statement, opts executor.StatementOption) error {
+	tableDefault := opts.InheritedTableDefault()
 	domains, defaults := opts.InheritedEnumSetTypes(), opts.InheritedDefaults()
 	checks, generated := opts.InheritedChecks(), opts.InheritedGenerated()
-	if len(domains) > 0 || len(defaults) > 0 || len(checks) > 0 || len(generated) > 0 {
+	if tableDefault != nil || len(domains) > 0 || len(defaults) > 0 || len(checks) > 0 || len(generated) > 0 {
 		if len(stmts) != 1 {
 			return moerr.NewInternalError(ctx, "inherited schema definitions require one CREATE TABLE")
 		}
@@ -87,6 +88,7 @@ func attachInheritedSchema(ctx context.Context, stmts []tree.Statement, opts exe
 		if !ok {
 			return moerr.NewInternalError(ctx, "inherited schema definitions require CREATE TABLE")
 		}
+		create.InheritedTableDefault = tableDefault
 		create.InheritedEnumSetTypes = domains
 		create.InheritedDefaults = defaults
 		create.InheritedChecks = checks

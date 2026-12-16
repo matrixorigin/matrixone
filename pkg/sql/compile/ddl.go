@@ -3479,9 +3479,14 @@ func (s *Scope) TruncateTable(c *Compile) error {
 	}
 
 	// delete from tables => truncate, need keep increment value
-	tableDef := rel.GetTableDef(c.proc.Ctx)
+	ddlCtx := &compilerContext{ctx: c.proc.Ctx, defaultDB: db, engine: c.e, proc: c.proc, lower: c.getLower()}
+	createSQL, tableDef, err := plan2.ConstructCreateTableSQLForTruncate(ddlCtx, rel.GetTableDef(c.proc.Ctx))
+	if err != nil {
+		return err
+	}
 	dropOpts := executor.StatementOption{}.WithIgnoreForeignKey().WithIgnorePublish().WithIgnoreCheckExperimental()
 	createOpts := executor.StatementOption{}.WithIgnoreForeignKey().WithIgnorePublish().WithIgnoreCheckExperimental().
+		WithInheritedTableDefault(tree.NewInheritedTableDefault(tableDef)).
 		WithInheritedEnumSetTypes(tree.InheritedEnumSetTypes(tableDef)).
 		WithInheritedDefaults(tree.InheritedDefaults(tableDef)).
 		WithInheritedChecks(tree.InheritedChecks(tableDef)).
@@ -3496,12 +3501,6 @@ func (s *Scope) TruncateTable(c *Compile) error {
 		c.addAffectedRows(rows)
 		dropOpts = dropOpts.WithDisableDropIncrStatement()
 		createOpts = createOpts.WithKeepAutoIncrement(oldID)
-	}
-
-	ddlCtx := &compilerContext{ctx: c.proc.Ctx, defaultDB: db, engine: c.e, proc: c.proc, lower: c.getLower()}
-	createSQL, err := plan2.ConstructCreateTableSQLForTruncate(ddlCtx, tableDef)
-	if err != nil {
-		return err
 	}
 
 	// drop table

@@ -858,7 +858,7 @@ func TestShowCreateImplicitTableCollationReplay(t *testing.T) {
 	require.Equal(t, "case col.attname when 'a' then 'utf8mb4_general_ci' when 'pct%s' then 'utf8mb4_unicode_ci' when 'plain' then 'utf8mb4_bin' else null end",
 		showColumnCollationSQL(t.Context(), replayedTable))
 
-	truncateDDL, err := ConstructCreateTableSQLForTruncate(&mock.ctxt, table)
+	truncateDDL, _, err := ConstructCreateTableSQLForTruncate(&mock.ctxt, table)
 	require.NoError(t, err)
 	require.NotContains(t, truncateDDL, "DEFAULT CHARACTER SET")
 	replacement, err := buildTestCreateTableStmt(mock, truncateDDL)
@@ -917,7 +917,7 @@ func TestTruncatePreservesCharsetOnlyColumnCollation(t *testing.T) {
 	table.Createsql = ddl
 	const expected = "case col.attname when 'c' then 'utf8mb4_general_ci' when 'b' then 'utf8mb4_bin' else null end"
 	require.Equal(t, expected, showColumnCollationSQL(t.Context(), table))
-	truncateDDL, err := ConstructCreateTableSQLForTruncate(&mock.ctxt, table)
+	truncateDDL, _, err := ConstructCreateTableSQLForTruncate(&mock.ctxt, table)
 	require.NoError(t, err)
 	require.Contains(t, truncateDDL, "`c` varchar(8) CHARACTER SET utf8mb4 DEFAULT NULL")
 	replacement, err := buildTestCreateTableStmt(mock, truncateDDL)
@@ -930,6 +930,7 @@ func TestCreateTableLikePreservesTextCollation(t *testing.T) {
 	for _, ddl := range []string{
 		"CREATE TABLE collation_source (a VARCHAR(16) COLLATE utf8mb4_general_ci, b VARCHAR(16) COLLATE utf8mb4_unicode_ci, c VARCHAR(16))",
 		"CREATE TABLE collation_source (c VARCHAR(16))",
+		"CREATE TABLE collation_source (b VARCHAR(8) COLLATE utf8_bin, g VARCHAR(8) COLLATE utf8_general_ci, u VARCHAR(8) COLLATE utf8_unicode_ci, mb3 VARCHAR(8) COLLATE utf8mb3_bin) COLLATE=utf8mb4_general_ci",
 		"CREATE TABLE collation_source (c VARCHAR(16) CHARACTER SET utf8mb4) COLLATE=utf8mb4_general_ci",
 	} {
 		t.Run(ddl, func(t *testing.T) {
@@ -958,4 +959,55 @@ func TestCreateTableLikePreservesTextCollation(t *testing.T) {
 			require.Equal(t, showColumnCollationSQL(t.Context(), source), showColumnCollationSQL(t.Context(), target))
 		})
 	}
+}
+
+func TestTruncatePreservesExplicitUTF8BinAlias(t *testing.T) {
+	mock := NewMockOptimizer(false)
+	const ddl = "CREATE TABLE t (c VARCHAR(8) COLLATE utf8_bin) COLLATE=utf8mb4_general_ci"
+	source, err := buildTestCreateTableStmt(mock, ddl)
+	require.NoError(t, err)
+	source.Createsql = ddl
+	rebuiltSQL, _, err := ConstructCreateTableSQLForTruncate(&mock.ctxt, source)
+	require.NoError(t, err)
+	require.Contains(t, rebuiltSQL, "COLLATE utf8_bin")
+	rebuilt, err := buildTestCreateTableStmt(mock, rebuiltSQL)
+	require.NoError(t, err)
+	rebuilt.Createsql = rebuiltSQL
+	require.Equal(t, "case col.attname when 'c' then 'utf8_bin' else null end",
+		showColumnCollationSQL(t.Context(), rebuilt))
+}
+
+func TestAlterCopyPreservesDeclaredTableCollation(t *testing.T) {
+	mock := NewMockOptimizer(false)
+	const ddl = "CREATE TABLE t (c VARCHAR(8) CHARACTER SET utf8mb4) COLLATE=utf8mb4_general_ci"
+	source, err := buildTestCreateTableStmt(mock, ddl)
+	require.NoError(t, err)
+	source.Createsql = ddl
+	mock.ctxt.objects[source.Name] = &plan.ObjectRef{SchemaName: "tpch", ObjName: source.Name}
+	mock.ctxt.tables[source.Name] = source
+	p, err := runOneStmt(mock, t, "ALTER TABLE t ADD COLUMN n INT, ALGORITHM=COPY")
+	require.NoError(t, err)
+	copySQL := p.GetDdl().GetAlterTable().CreateTmpTableSql
+	require.Contains(t, copySQL, "`c` varchar(8) CHARACTER SET utf8mb4 DEFAULT NULL")
+	rebuilt, err := buildTestCreateTableStmt(mock, copySQL)
+	require.NoError(t, err)
+	rebuilt.Createsql = copySQL
+	require.Equal(t, "case col.attname when 'c' then 'utf8mb4_general_ci' else null end",
+		showColumnCollationSQL(t.Context(), rebuilt))
+}
+
+func TestShowCreateGeneratedIdentifiersWithoutBackslashEscapes(t *testing.T) {
+	mock := NewMockOptimizer(false)
+	const ddl = "CREATE TABLE t (`a b` VARCHAR(8), g VARCHAR(20) AS (concat(`a b`, '\\\\')) STORED)"
+	source, err := buildTestCreateTableStmt(mock, ddl)
+	require.NoError(t, err)
+	mock.ctxt.SetSqlModeOverride("ANSI_QUOTES,NO_BACKSLASH_ESCAPES")
+	show, stmt, err := constructShowCreateTableSQL(&mock.ctxt, source, nil)
+	require.NoError(t, err)
+	defer stmt.Free()
+	require.Contains(t, show, "concat(`a b`, '\\')")
+	built, err := BuildPlan(mock.CurrentContext(), stmt, false)
+	require.NoError(t, err)
+	got := FindColumn(built.GetDdl().GetCreateTable().GetTableDef().Cols, "g")
+	require.Equal(t, FindColumn(source.Cols, "g").GeneratedCol.Expr, got.GeneratedCol.Expr)
 }

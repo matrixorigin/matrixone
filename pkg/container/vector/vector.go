@@ -58,10 +58,14 @@ const (
 	PrepareParamBoolean
 	PrepareParamFloat32
 	PrepareParamBinaryString
+	PrepareParamTemporal
 )
 
+// IsString reports whether conversions should consume the parameter's text
+// representation directly. Temporal values retain a distinct source kind for
+// functions that require an actual SQL string.
 func (kind PrepareParamKind) IsString() bool {
-	return kind == PrepareParamNone || kind == PrepareParamBinaryString
+	return kind == PrepareParamNone || kind == PrepareParamBinaryString || kind == PrepareParamTemporal
 }
 
 // Vector represent a column

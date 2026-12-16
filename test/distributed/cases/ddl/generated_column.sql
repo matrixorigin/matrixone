@@ -225,15 +225,15 @@ desc t20;
 create table t21 (a int, b int, c int generated always as (a + b) stored);
 -- Should fail: column 'a' is referenced by generated column 'c' (name change)
 alter table t21 change column a a2 int;
--- Should succeed: no name change, just type change (not dependent)
+-- Changing a's type is rejected because c references it.
 alter table t21 change column a a bigint;
 desc t21;
 
 -- ============================================================
--- 27. ALTER TABLE CHANGE - circular dependency detection
+-- 27. ALTER TABLE CHANGE - reject a change that would create a cycle
 -- ============================================================
 create table t22 (a int, b int generated always as (a + 1) stored);
--- Should fail: changing 'a' to reference 'b' creates a cycle (a -> b -> a)
+-- The dependency on a blocks the change before binding the proposed expression.
 alter table t22 change column a a int generated always as (b + 1) stored;
 
 -- ============================================================

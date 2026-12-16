@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -867,6 +868,82 @@ func getColumnNullAbility(col *tree.ColumnTableDef) bool {
 	return true
 }
 
+// recoverLegacyGeneratedOrigins repairs origins whose released formatter
+// dropped identifier quotes. Only use declarations that reproduce the saved
+// origin under that formatter, such as a matching declaration in rel_createsql
+// after unrelated ALTER operations.
+func recoverLegacyGeneratedOrigins(ctx context.Context, table *plan.TableDef) {
+	if !strings.ContainsAny(table.Createsql, "`\"") {
+		return
+	}
+	remaining := make(map[string]int)
+	for pos, col := range table.Cols {
+		if col.GetGeneratedCol().GetExpr() != nil {
+			remaining[col.Name] = pos
+		}
+	}
+	if len(remaining) == 0 {
+		return
+	}
+	copied := false
+	for _, mode := range mysql.ParserSQLModeCombinations() {
+		stmt, err := mysql.ParseOneWithSQLMode(ctx, table.Createsql, 1, mode)
+		if err != nil {
+			continue
+		}
+		if create, ok := stmt.(*tree.CreateTable); ok {
+			for _, def := range create.Defs {
+				column, ok := def.(*tree.ColumnTableDef)
+				if !ok {
+					continue
+				}
+				pos, ok := remaining[column.Name.ColName()]
+				if !ok {
+					continue
+				}
+				col := table.Cols[pos]
+				gen := col.GeneratedCol
+				for _, attr := range column.Attributes {
+					decl, ok := attr.(*tree.AttributeGeneratedAlways)
+					if !ok || decl.Stored != gen.IsStored {
+						continue
+					}
+					quoted := generatedExprSQL(decl.Expr, tree.WithQuoteIdentifier())
+					if gen.OriginString == quoted {
+						delete(remaining, col.Name)
+						break
+					}
+					if generatedExprSQL(decl.Expr) != gen.OriginString {
+						continue
+					}
+					delete(remaining, col.Name)
+					if !schemaExprMatchesSQL(ctx, decl.Expr, gen.OriginString) {
+						updatedGen, updatedCol := *gen, *col
+						updatedGen.OriginString = quoted
+						updatedCol.GeneratedCol = &updatedGen
+						if !copied {
+							table.Cols = slices.Clone(table.Cols)
+							copied = true
+						}
+						table.Cols[pos] = &updatedCol
+					}
+					break
+				}
+			}
+		}
+		stmt.Free()
+		if len(remaining) == 0 {
+			return
+		}
+	}
+}
+
+func generatedExprSQL(expr tree.Expr, opts ...tree.FmtCtxOption) string {
+	fmtCtx := tree.NewFmtCtx(dialect.MYSQL, append(opts, tree.WithSingleQuoteString())...)
+	fmtCtx.PrintExpr(expr, expr, false)
+	return fmtCtx.String()
+}
+
 func buildGeneratedExpr(
 	col *tree.ColumnTableDef,
 	typ plan.Type,
@@ -906,15 +983,11 @@ func buildGeneratedExpr(
 		}
 	}
 
-	fmtCtx := tree.NewFmtCtx(dialect.MYSQL, tree.WithSingleQuoteString())
-	fmtCtx.PrintExpr(genAttr.Expr, genAttr.Expr, false)
-	originString := fmtCtx.String()
+	originString := generatedExprSQL(genAttr.Expr)
 	// Keep the usual spelling when it round-trips. Quote identifiers when
 	// dropping their quotes would change the expression, as with a column `1`.
 	if !schemaExprMatchesSQL(proc.Ctx, genAttr.Expr, originString) {
-		fmtCtx = tree.NewFmtCtx(dialect.MYSQL, tree.WithSingleQuoteString(), tree.WithQuoteIdentifier())
-		fmtCtx.PrintExpr(genAttr.Expr, genAttr.Expr, false)
-		originString = fmtCtx.String()
+		originString = generatedExprSQL(genAttr.Expr, tree.WithQuoteIdentifier())
 	}
 
 	columnName := col.Name.ColName()

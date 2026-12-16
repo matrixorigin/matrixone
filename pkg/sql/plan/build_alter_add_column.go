@@ -135,6 +135,8 @@ func buildAddColumnAndConstraint(ctx CompilerContext, alterPlan *plan.AlterTable
 	auto_incr := false
 	for _, attr := range specNewColumn.Attributes {
 		switch attribute := attr.(type) {
+		case *tree.AttributeCheckConstraint:
+			return nil, moerr.NewNotSupported(ctx.GetContext(), "ALTER TABLE ADD COLUMN with CHECK constraints")
 		case *tree.AttributePrimaryKey, *tree.AttributeKey:
 			err = checkPrimaryKeyPartType(ctx.GetContext(), colType, newColName)
 			if err != nil {

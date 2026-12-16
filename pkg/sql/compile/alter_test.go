@@ -2541,3 +2541,14 @@ func TestAttachInheritedCopyExpressions(t *testing.T) {
 	require.Error(t, attachInheritedSchema(t.Context(), []tree.Statement{&tree.Select{}}, opts))
 	require.Error(t, attachInheritedSchema(t.Context(), []tree.Statement{stmt, stmt}, opts))
 }
+
+func TestAttachInheritedTableDefaultWithoutEnumSetColumns(t *testing.T) {
+	persisted := &tree.InheritedTableDefault{
+		EnumUnsupportedDefault: &plan2.EnumUnsupportedDefault{Collation: "utf8mb4_0900_ai_ci"},
+	}
+	opts := executor.StatementOption{}.WithInheritedTableDefault(persisted)
+	stmt := &tree.CreateTable{}
+	require.NoError(t, attachInheritedSchema(t.Context(), []tree.Statement{stmt}, opts))
+	require.Same(t, persisted, stmt.InheritedTableDefault)
+	require.Error(t, attachInheritedSchema(t.Context(), []tree.Statement{&tree.Select{}}, opts))
+}

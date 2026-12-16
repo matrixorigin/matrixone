@@ -946,6 +946,16 @@ func recoverLegacyChecks(ctx CompilerContext, tableDef *plan.TableDef) error {
 	return nil
 }
 
+// Copy the table header before attaching schema recovered from its declaration.
+func tableDefForSchemaReplay(ctx CompilerContext, tableDef *plan.TableDef) (*plan.TableDef, error) {
+	source := *tableDef
+	if err := recoverLegacyChecks(ctx, &source); err != nil {
+		return nil, err
+	}
+	recoverLegacyGeneratedOrigins(ctx.GetContext(), &source)
+	return &source, nil
+}
+
 func buildCreateTable(
 	ctx CompilerContext,
 	stmt *tree.CreateTable,
@@ -986,7 +996,8 @@ func buildCreateTable(
 			return nil, moerr.NewNoSuchTable(ctx.GetContext(), dbName, tblName)
 		}
 		hadStructuredChecks := len(tableDef.Checks) > 0
-		if err := recoverLegacyChecks(ctx, tableDef); err != nil {
+		tableDef, err = tableDefForSchemaReplay(ctx, tableDef)
+		if err != nil {
 			return nil, err
 		}
 		recoveredLegacyChecks := !hadStructuredChecks && len(tableDef.Checks) > 0
@@ -1030,6 +1041,7 @@ func buildCreateTable(
 			// `CREATE TABLE IF NOT EXISTS T LIKE S` errors with "table already
 			// exists" when T exists instead of being a no-op (issue #25119).
 			stmtLike.IfNotExists = stmt.IfNotExists
+			stmtLike.InheritedTableDefault = tree.NewInheritedTableDefault(tableDef)
 			stmtLike.InheritedEnumSetTypes = tree.InheritedEnumSetTypes(tableDef)
 			stmtLike.InheritedDefaults = tree.InheritedDefaults(tableDef)
 			stmtLike.InheritedGenerated = tree.InheritedGenerated(tableDef)
@@ -1040,8 +1052,6 @@ func buildCreateTable(
 			if err != nil {
 				return nil, err
 			}
-			p.GetDdl().GetCreateTable().TableDef.DefaultCharset = tableDef.DefaultCharset
-			p.GetDdl().GetCreateTable().TableDef.EnumUnsupportedDefault = plan.CloneEnumUnsupportedDefault(tableDef.EnumUnsupportedDefault)
 			// ConstructCreateTableSQL above rebuilds each index from its flat
 			// options only (session_vars is not an index option), so re-attach the
 			// source's algo_params.session_vars onto the clone — otherwise the
@@ -1059,9 +1069,17 @@ func buildCreateTable(
 		return nil, moerr.NewInternalError(ctx.GetContext(), "rewrite for create table like failed")
 	}
 
-	defaultCharset, unsupportedDefault, defaultErr := enumTableDefault(ctx, stmt.Options)
-	if defaultErr != nil {
-		return nil, defaultErr
+	var defaultCharset uint32
+	var unsupportedDefault *plan.EnumUnsupportedDefault
+	if inherited := stmt.InheritedTableDefault; inherited != nil {
+		defaultCharset = inherited.DefaultCharset
+		unsupportedDefault = plan.CloneEnumUnsupportedDefault(inherited.EnumUnsupportedDefault)
+	} else {
+		var err error
+		defaultCharset, unsupportedDefault, err = enumTableDefault(ctx, stmt.Options)
+		if err != nil {
+			return nil, err
+		}
 	}
 	createTable := &plan.CreateTable{
 		IfNotExists: stmt.IfNotExists,

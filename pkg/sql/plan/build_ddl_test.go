@@ -1111,6 +1111,24 @@ func TestBuildCreateIndexOnExternalTableError(t *testing.T) {
 	}
 }
 
+func TestAlterCopyRejectsInlineCheckOnAddColumn(t *testing.T) {
+	mock := NewMockOptimizer(false)
+	source, err := buildTestCreateTableStmt(mock, "CREATE TABLE checked_add (id INT)")
+	require.NoError(t, err)
+	mock.ctxt.objects[source.Name] = &plan.ObjectRef{SchemaName: "tpch", ObjName: source.Name}
+	mock.ctxt.tables[source.Name] = source
+	for _, sql := range []string{
+		"ALTER TABLE checked_add ADD COLUMN x INT CHECK(x>0)",
+		"ALTER TABLE checked_add ADD COLUMN x INT CHECK(x>0), RENAME COLUMN x TO y, ADD COLUMN x INT, ALGORITHM=COPY",
+	} {
+		t.Run(sql, func(t *testing.T) {
+			_, err := runOneStmt(mock, t, sql)
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrNotSupported), "%v", err)
+			require.ErrorContains(t, err, "ADD COLUMN with CHECK constraints")
+		})
+	}
+}
+
 func TestBuildAlterTableRejectsMongoDBExternalTable(t *testing.T) {
 	mock := NewEmptyMockOptimizer()
 	ctx := mock.CurrentContext().(*MockCompilerContext)
@@ -2268,7 +2286,8 @@ func TestReconstructedSchemaPreservesLegacyStrToDate(t *testing.T) {
 	const expr = "STR_TO_DATE(Raw, '%Y-%m-%d %j')"
 	const ddl = "CREATE TABLE date_fixture (id INT PRIMARY KEY, Raw VARCHAR(64) COLLATE utf8mb4_bin, " +
 		"g DATE AS (" + expr + ") STORED, " +
-		"CONSTRAINT `Named's ``check` CHECK (" + expr + " = '2024-02-20'), CHECK (" + expr + " IS NOT NULL))"
+		"CONSTRAINT `a'b` CHECK (" + expr + " = '2024-02-20'), " +
+		"CONSTRAINT `Named's ``check` CHECK (" + expr + " IS NOT NULL), CHECK (" + expr + " IS NOT NULL))"
 	source := build(t, parse(t, ddl))
 	dateCall := func(t *testing.T, expr *plan.Expr, ordinal int32) *plan.Function {
 		t.Helper()
@@ -2288,10 +2307,11 @@ func TestReconstructedSchemaPreservesLegacyStrToDate(t *testing.T) {
 	}
 	checkMarkers := func(t *testing.T, def *plan.TableDef, generated string, ordinal int32, legacy bool) {
 		t.Helper()
-		require.Len(t, def.Checks, 2)
-		require.Equal(t, "named's `check", def.Checks[0].Name)
-		require.Equal(t, "__mo_chk_2", def.Checks[1].Name)
-		for _, expr := range []*plan.Expr{def.Checks[0].Check, def.Checks[1].Check, FindColumn(def.Cols, generated).GetGeneratedCol().GetExpr()} {
+		require.Len(t, def.Checks, 3)
+		require.Equal(t, "a'b", def.Checks[0].Name)
+		require.Equal(t, "named's `check", def.Checks[1].Name)
+		require.Equal(t, "__mo_chk_3", def.Checks[2].Name)
+		for _, expr := range []*plan.Expr{def.Checks[0].Check, def.Checks[1].Check, def.Checks[2].Check, FindColumn(def.Cols, generated).GetGeneratedCol().GetExpr()} {
 			call := dateCall(t, expr, ordinal)
 			require.NotNil(t, call.Args[2].GetLit())
 			require.Equal(t, legacy, call.Args[2].GetLit().GetIsnull())
@@ -2299,28 +2319,31 @@ func TestReconstructedSchemaPreservesLegacyStrToDate(t *testing.T) {
 	}
 
 	checkMarkers(t, source, "g", 1, false)
-	for _, expr := range []*plan.Expr{source.Checks[0].Check, source.Checks[1].Check, source.Cols[2].GeneratedCol.Expr} {
+	for _, expr := range []*plan.Expr{source.Checks[0].Check, source.Checks[1].Check, source.Checks[2].Check, source.Cols[2].GeneratedCol.Expr} {
 		// Released DATE overloads used a typed NULL result marker.
 		dateCall(t, expr, 1).Args[2] = makePlan2DateConstNullExpr(types.T_date)
 	}
 	rendered, stmt, err := constructShowCreateTableSQL(&mock.ctxt, source, nil)
 	require.NoError(t, err)
 	stmt.Free()
-	require.Contains(t, rendered, "CONSTRAINT `named's ``check`")
+	require.Contains(t, rendered, "CONSTRAINT `a'b`")
+	truncateSQL, truncateSource, err := ConstructCreateTableSQLForTruncate(&mock.ctxt, source)
+	require.NoError(t, err)
+	require.Contains(t, truncateSQL, "CONSTRAINT `a'b`")
 	for _, tc := range []struct {
 		name, sql string
 		inherit   bool
 	}{
 		{"fresh SQL", rendered, false},
-		{"truncate reconstruction", rendered, true},
+		{"truncate reconstruction", truncateSQL, true},
 		{"case and quoting", strings.ReplaceAll(ddl, expr, "str_to_date(`raw`, '%Y-%m-%d %j')"), true},
 		{"changed expression", strings.ReplaceAll(rendered, "'%Y-%m-%d %j'", "'%Y-%m-%d %j %W'"), false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			stmt := parse(t, tc.sql)
 			if tc.name != "fresh SQL" {
-				stmt.InheritedChecks = tree.InheritedChecks(source)
-				stmt.InheritedGenerated = tree.InheritedGenerated(source)
+				stmt.InheritedChecks = tree.InheritedChecks(truncateSource)
+				stmt.InheritedGenerated = tree.InheritedGenerated(truncateSource)
 			}
 			checkMarkers(t, build(t, stmt), "g", 1, tc.inherit)
 		})

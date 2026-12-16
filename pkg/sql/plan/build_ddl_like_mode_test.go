@@ -23,6 +23,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/stretchr/testify/require"
 )
 
@@ -312,4 +313,64 @@ func TestCreateTableLikePreservesLegacyCheck(t *testing.T) {
 			require.Contains(t, createSQL, tc.persistedText)
 		})
 	}
+}
+
+func TestTruncateRecoversLegacyInlineCheckForLike(t *testing.T) {
+	mock := NewMockOptimizer(false)
+	source, err := buildTestCreateTableStmt(mock, "create table source_t(a int)")
+	require.NoError(t, err)
+	source.Createsql = "create table source_t(a int check (a > 0))"
+	ddl, recovered, err := ConstructCreateTableSQLForTruncate(&mock.ctxt, source)
+	require.NoError(t, err)
+	require.Empty(t, source.Checks)
+	require.Len(t, recovered.Checks, 1)
+	require.Contains(t, ddl, "CONSTRAINT `__mo_chk_1` CHECK (`a` > 0)")
+
+	stmt, err := mysql.ParseOne(t.Context(), ddl, 1)
+	require.NoError(t, err)
+	defer stmt.Free()
+	create := stmt.(*tree.CreateTable)
+	create.InheritedChecks = tree.InheritedChecks(recovered)
+	built, err := BuildPlan(mock.CurrentContext(), create, false)
+	require.NoError(t, err)
+	mock.ctxt.tables["source_t"] = built.GetDdl().GetCreateTable().GetTableDef()
+	cloned, err := runOneStmt(mock, t, "create table d like source_t")
+	require.NoError(t, err)
+	checks := cloned.GetDdl().GetCreateTable().GetTableDef().Checks
+	require.Len(t, checks, 1)
+	require.True(t, proto.Equal(recovered.Checks[0].Check, checks[0].Check))
+}
+
+func TestTruncateAndLikeRecoverReleasedGeneratedOrigin(t *testing.T) {
+	mock := NewMockOptimizer(false)
+	const createSQL = "CREATE TABLE source_t (`a b` INT, g INT AS (`a b` + 1) STORED)"
+	source, err := buildTestCreateTableStmt(mock, createSQL)
+	require.NoError(t, err)
+	source.Createsql = createSQL
+	gen := FindColumn(source.Cols, "g").GeneratedCol
+	// v4.2.9 wrapped binary expression roots and omitted identifier quotes.
+	gen.OriginString = "(a b + 1)"
+	mock.ctxt.tables[source.Name] = source
+	mock.ctxt.objects[source.Name] = &plan.ObjectRef{SchemaName: "tpch", ObjName: source.Name}
+
+	ddl, recovered, err := ConstructCreateTableSQLForTruncate(&mock.ctxt, source)
+	require.NoError(t, err)
+	require.Contains(t, ddl, "AS ((`a b` + 1))")
+	stmt, err := mysql.ParseOne(t.Context(), ddl, 1)
+	require.NoError(t, err)
+	defer stmt.Free()
+	create := stmt.(*tree.CreateTable)
+	create.InheritedGenerated = tree.InheritedGenerated(recovered)
+	truncated, err := BuildPlan(mock.CurrentContext(), create, false)
+	require.NoError(t, err)
+	like, err := runOneStmt(mock, t, "CREATE TABLE d LIKE source_t")
+	require.NoError(t, err)
+	for _, replay := range []*Plan{like, truncated} {
+		table := replay.GetDdl().GetCreateTable().GetTableDef()
+		generated := FindColumn(table.Cols, "g").GeneratedCol
+		require.Equal(t, "(`a b` + 1)", generated.OriginString)
+		require.Equal(t, []int32{0}, collectRefColPos(generated.Expr))
+		require.True(t, proto.Equal(gen.Expr, generated.Expr))
+	}
+	require.Equal(t, "(a b + 1)", gen.OriginString)
 }

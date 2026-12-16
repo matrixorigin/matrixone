@@ -60,7 +60,7 @@ func jsonDepthCheckFn(_ []overload, inputs []types.Type) checkResult {
 
 // jsonDepthCheckPreparedInput preserves the concrete source domain of a
 // prepared parameter after its text wire transport. The executor sees only
-// bytes, so numeric, boolean, binary, and other non-text sources are rejected
+// bytes, so numeric, boolean, temporal and binary sources are rejected
 // before those bytes can be interpreted as JSON text. SQL NULL is still
 // accepted and is handled by the ordinary strict-function NULL path.
 func jsonDepthCheckPreparedInput(

@@ -529,6 +529,15 @@ func (opts StatementOption) WithInheritedDefaults(defaults map[string]*plan.Defa
 	return opts
 }
 
+func (opts StatementOption) InheritedTableDefault() *tree.InheritedTableDefault {
+	return opts.inheritedTableDefault
+}
+
+func (opts StatementOption) WithInheritedTableDefault(tableDefault *tree.InheritedTableDefault) StatementOption {
+	opts.inheritedTableDefault = tableDefault
+	return opts
+}
+
 func (opts StatementOption) InheritedEnumSetTypes() map[string]plan.Type {
 	return opts.inheritedEnumSetTypes
 }

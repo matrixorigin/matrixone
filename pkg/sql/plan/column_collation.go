@@ -28,7 +28,9 @@ func textColumnCollationScale(name string) (int32, bool) {
 	switch name {
 	case "", "utf8mb4_bin":
 		return types.UTF8MB4BinColumnScale, true
-	case "utf8mb4_general_ci", "utf8mb4_unicode_ci", "utf8mb4_0900_ai_ci":
+	case "utf8_bin", "utf8_general_ci", "utf8_unicode_ci",
+		"utf8mb3_bin", "utf8mb3_general_ci", "utf8mb3_unicode_ci",
+		"utf8mb4_general_ci", "utf8mb4_unicode_ci", "utf8mb4_0900_ai_ci":
 		// The declaration lives in rel_createsql. The released COLUMNS view
 		// only reads text selectors 0 and 1.
 		return 0, true

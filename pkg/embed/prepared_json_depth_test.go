@@ -32,7 +32,7 @@ import (
 
 // jsonDepthExecuteConn only rewrites the small, single-parameter EXECUTE
 // packets in this test. The driver sends STRING for both string and []byte,
-// so BLOB cases explicitly change that wire type without changing its encoding.
+// so BLOB and DATE cases supply the intended wire type and DATE payload.
 // Reuse cases remove the type vector, exercising the server's cached types.
 type jsonDepthExecuteConn struct {
 	net.Conn
@@ -76,7 +76,10 @@ func (c *jsonDepthExecuteConn) Write(data []byte) (int, error) {
 		}
 		actual := packet[16]
 		if !isNull {
-			if c.wantType == byte(defines.MYSQL_TYPE_BLOB) && actual == byte(defines.MYSQL_TYPE_STRING) {
+			if c.wantType == byte(defines.MYSQL_TYPE_DATE) && actual == byte(defines.MYSQL_TYPE_STRING) {
+				packet[16] = c.wantType
+				packet = append(packet[:18], 4, 0xe8, 0x07, 2, 29) // 2024-02-29
+			} else if c.wantType == byte(defines.MYSQL_TYPE_BLOB) && actual == byte(defines.MYSQL_TYPE_STRING) {
 				packet[16] = c.wantType
 			} else if actual != c.wantType {
 				return 0, fmt.Errorf("unexpected parameter type %d", actual)
@@ -91,8 +94,6 @@ func (c *jsonDepthExecuteConn) Write(data []byte) (int, error) {
 			}
 			packet[15] = 0
 			packet = append(packet[:16], packet[18:]...)
-			size := len(packet) - 4
-			packet[0], packet[1], packet[2] = byte(size), byte(size>>8), byte(size>>16)
 		}
 	} else if !c.reuse || !c.haveStatement || c.cachedType != c.wantType {
 		return 0, fmt.Errorf("unexpected cached-type EXECUTE")
@@ -100,6 +101,8 @@ func (c *jsonDepthExecuteConn) Write(data []byte) (int, error) {
 	if (packet[15] == 0) != c.reuse {
 		return 0, fmt.Errorf("incorrect transmitted reuse flag")
 	}
+	size := len(packet) - 4
+	packet[0], packet[1], packet[2] = byte(size), byte(size>>8), byte(size>>16)
 	n, err := c.Conn.Write(packet)
 	if err != nil {
 		return 0, err
@@ -150,6 +153,11 @@ func TestPreparedJsonDepthOverMySQLProtocol(t *testing.T) {
 		case <-ctx.Done():
 			t.Fatal(ctx.Err())
 		}
+		var directDateErr *mysql.MySQLError
+		err = conn.QueryRowContext(ctx, "SELECT JSON_DEPTH(CAST('2024-02-29' AS DATE))").Scan(new(int64))
+		require.ErrorAs(t, err, &directDateErr)
+		require.Contains(t, directDateErr.Message, "Invalid data type for JSON data")
+
 		stmt, err := conn.PrepareContext(ctx, "SELECT JSON_DEPTH(?) AS result")
 		require.NoError(t, err)
 		defer stmt.Close()
@@ -170,6 +178,8 @@ func TestPreparedJsonDepthOverMySQLProtocol(t *testing.T) {
 			{"blob-reuse", []byte(`[]`), byte(defines.MYSQL_TYPE_BLOB), true, 0, false, "Invalid data type for JSON data"},
 			{"null-with-cached-blob", nil, byte(defines.MYSQL_TYPE_BLOB), true, 0, true, ""},
 			{"blob-after-null", []byte(`{}`), byte(defines.MYSQL_TYPE_BLOB), true, 0, false, "Invalid data type for JSON data"},
+			{"date", "2024-02-29", byte(defines.MYSQL_TYPE_DATE), false, 0, false, "Invalid data type for JSON data"},
+			{"date-reuse", "2024-02-29", byte(defines.MYSQL_TYPE_DATE), true, 0, false, "Invalid data type for JSON data"},
 			{"malformed-text", `not-json`, byte(defines.MYSQL_TYPE_STRING), false, 0, false, "Invalid JSON text in argument 1 to function json_depth"},
 			{"text-recovery", `{"a":{"b":[1]}}`, byte(defines.MYSQL_TYPE_STRING), true, 4, false, ""},
 		}
@@ -192,6 +202,10 @@ func TestPreparedJsonDepthOverMySQLProtocol(t *testing.T) {
 					var mysqlErr *mysql.MySQLError
 					require.ErrorAs(t, err, &mysqlErr)
 					require.Contains(t, mysqlErr.Message, tc.errorText)
+					if tc.typ == byte(defines.MYSQL_TYPE_DATE) {
+						require.Equal(t, directDateErr.Number, mysqlErr.Number)
+						require.Equal(t, directDateErr.SQLState, mysqlErr.SQLState)
+					}
 					if tc.name == "malformed-text" {
 						require.EqualValues(t, 3141, mysqlErr.Number)
 						require.Equal(t, "22032", string(mysqlErr.SQLState[:]))

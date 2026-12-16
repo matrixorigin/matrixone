@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -172,6 +173,8 @@ func TestTestingFileServiceFactoryIsolatesTmpOwners(t *testing.T) {
 }
 
 func TestResolveGossipSeedAddresses(t *testing.T) {
+	// An overlong DNS label fails locally, including with wildcard resolvers.
+	unresolvable := strings.Repeat("a", 64) + ".invalid:32001"
 	tests := []struct {
 		addrs   []string
 		results []string
@@ -193,8 +196,8 @@ func TestResolveGossipSeedAddresses(t *testing.T) {
 			nil,
 		},
 		{
-			[]string{"localhost:32001", "of-course-no-such-address42033.io:32001"},
-			[]string{"127.0.0.1:32001", "of-course-no-such-address42033.io:32001"},
+			[]string{"localhost:32001", unresolvable},
+			[]string{"127.0.0.1:32001", unresolvable},
 			nil,
 		},
 	}

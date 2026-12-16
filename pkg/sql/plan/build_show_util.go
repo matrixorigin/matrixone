@@ -62,35 +62,25 @@ func ConstructCreateTableSQL(
 
 // ConstructCreateTableSQLForTruncate preserves the catalog's declarations
 // when rebuilding a table with the ordinary-mode internal executor.
-func ConstructCreateTableSQLForTruncate(ctx CompilerContext, tableDef *plan.TableDef) (string, error) {
-	columnCollations, tableDefault := declaredColumnCollations(ctx.GetContext(), tableDef)
-	sql, stmt, err := constructCreateTableSQLWithFormat(ctx, tableDef, nil, false, nil, true, false, "", columnCollations, &tableDefault, false)
+func ConstructCreateTableSQLForTruncate(ctx CompilerContext, tableDef *plan.TableDef) (string, *plan.TableDef, error) {
+	source, err := tableDefForSchemaReplay(ctx, tableDef)
+	if err != nil {
+		return "", nil, err
+	}
+	columnCollations, tableDefault := declaredColumnCollations(ctx.GetContext(), source)
+	sql, stmt, err := constructCreateTableSQLWithFormat(ctx, source, nil, false, nil, true, false, "", columnCollations, &tableDefault, false)
 	if stmt != nil {
 		stmt.Free()
 	}
-	return sql, err
+	return sql, source, err
 }
 
 func constructShowCreateTableSQL(ctx CompilerContext, tableDef *plan.TableDef, snapshot *Snapshot) (string, tree.Statement, error) {
+	source := *tableDef
+	recoverLegacyGeneratedOrigins(ctx.GetContext(), &source)
+	tableDef = &source
 	columnCollations, tableDefault := declaredColumnCollations(ctx.GetContext(), tableDef)
 	return constructCreateTableSQLWithFormat(ctx, tableDef, snapshot, false, nil, true, false, *parserSQLModeFromContext(ctx), columnCollations, &tableDefault, true)
-}
-
-func constructCreateTableSQL(
-	ctx CompilerContext,
-	tableDef *plan.TableDef,
-	snapshot *Snapshot,
-	useDbName bool,
-	cloneStmt *tree.CloneTable,
-	includeChecks bool,
-	columnCollations map[string]string,
-) (string, tree.Statement, error) {
-	// ALTER COPY reconstructs catalog metadata in the ordinary mode used
-	// by its internal SQL executor.
-	if columnCollations == nil {
-		columnCollations, _ = declaredColumnCollations(ctx.GetContext(), tableDef)
-	}
-	return constructCreateTableSQLWithFormat(ctx, tableDef, snapshot, useDbName, cloneStmt, includeChecks, false, "", columnCollations, nil, false)
 }
 
 // ConstructCreateTableSQLForSchemaHash preserves the 4.2 persisted DUMP
@@ -155,7 +145,7 @@ func constructCreateTableSQLWithFormat(
 	}, 0)
 	var checkDefs []string
 	if includeChecks {
-		checkDefs = constructCheckDefs(tableDef)
+		checkDefs = constructCheckDefs(tableDef, legacySchemaHash)
 	}
 	var mongoEnvelope sqlmongodb.CreateSQLEnvelope
 	mongoColumns := make(map[string]sqlmongodb.ColumnMapping)
@@ -254,7 +244,10 @@ func constructCreateTableSQLWithFormat(
 			name := columnCollations[col.Name]
 			if _, supported := textColumnCollationScale(name); name != "" && supported &&
 				supportsColumnCharset(&col.Typ) && !strings.EqualFold(name, redundantCollation) {
-				buf.WriteString(" CHARACTER SET utf8mb4 COLLATE " + name)
+				if strings.HasPrefix(name, "utf8mb4_") {
+					buf.WriteString(" CHARACTER SET utf8mb4")
+				}
+				buf.WriteString(" COLLATE " + name)
 			} else if name == "" && hasExplicitUTF8MB4Bin(&col.Typ) &&
 				savedTableDefault != nil && savedTableDefault.collation != "" {
 				// The type selector is shared by an explicit binary collation
@@ -275,7 +268,7 @@ func constructCreateTableSQLWithFormat(
 			if noBackslashEscapes && strings.Contains(generatedSQL, "\\") {
 				// Catalog origins use ordinary escaping; format the expression
 				// for the session parser without changing its stored AST.
-				generatedSQL, err = formatDefaultWithoutBackslashEscapes(generatedSQL)
+				generatedSQL, err = formatExprWithoutBackslashEscapes(generatedSQL, tree.WithQuoteIdentifier())
 				if err != nil {
 					return "", nil, err
 				}
@@ -306,7 +299,7 @@ func constructCreateTableSQLWithFormat(
 				if legacySchemaHash {
 					defaultSQL = formatDefaultExpr(col.Default.OriginString)
 				} else if noBackslashEscapes && strings.Contains(defaultSQL, "\\") {
-					defaultSQL, err = formatDefaultWithoutBackslashEscapes(defaultSQL)
+					defaultSQL, err = formatExprWithoutBackslashEscapes(defaultSQL)
 					if err != nil {
 						return "", nil, err
 					}
@@ -1031,7 +1024,7 @@ func extractTopLevelCheckDefs(tableDef *plan.TableDef) []string {
 	return checks
 }
 
-func constructCheckDefs(tableDef *plan.TableDef) []string {
+func constructCheckDefs(tableDef *plan.TableDef, legacySchemaHash bool) []string {
 	if tableDef == nil || tableDef.TableType == catalog.SystemExternalRel {
 		return nil
 	}
@@ -1044,14 +1037,11 @@ func constructCheckDefs(tableDef *plan.TableDef) []string {
 		if check == nil || check.OriginSql == "" {
 			continue
 		}
-		checks = append(
-			checks,
-			fmt.Sprintf(
-				"CONSTRAINT %s CHECK (%s)",
-				sqlquote.Ident(check.Name),
-				check.OriginSql,
-			),
-		)
+		name := sqlquote.Ident(check.Name)
+		if legacySchemaHash {
+			name = "`" + formatStr(check.Name) + "`"
+		}
+		checks = append(checks, fmt.Sprintf("CONSTRAINT %s CHECK (%s)", name, check.OriginSql))
 	}
 	if len(checks) == 0 {
 		return extractTopLevelCheckDefs(tableDef)
@@ -1789,8 +1779,8 @@ func formatDefaultExpr(expr string) string {
 }
 
 // Catalog origins use ordinary backslash escaping regardless of the reader's
-// mode. Reformat the scalar AST without evaluating or rebinding its default.
-func formatDefaultWithoutBackslashEscapes(origin string) (string, error) {
+// mode. Reformat the scalar AST without evaluating or rebinding it.
+func formatExprWithoutBackslashEscapes(origin string, opts ...tree.FmtCtxOption) (string, error) {
 	stmt, err := mysql.ParseOne(context.Background(), "select "+origin, 1)
 	if err != nil {
 		return "", err
@@ -1818,8 +1808,8 @@ func formatDefaultWithoutBackslashEscapes(origin string) (string, error) {
 	if !ok || name.ObjectName != "" {
 		return "", moerr.NewInternalErrorNoCtx("invalid stored default expression")
 	}
-	return tree.StringWithOpts(clause.Exprs[0].Expr, dialect.MYSQL,
-		tree.WithSingleQuoteString(), tree.WithNoBackslashEscape()), nil
+	opts = append(opts, tree.WithSingleQuoteString(), tree.WithNoBackslashEscape())
+	return tree.StringWithOpts(clause.Exprs[0].Expr, dialect.MYSQL, opts...), nil
 }
 
 func getTimeStampByTsHint(ctx CompilerContext, AtTsExpr *tree.AtTimeStamp) (snapshot *plan.Snapshot, err error) {
