@@ -18,6 +18,7 @@ import (
 	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -32,6 +33,11 @@ import (
 // input row starts an invocation: INITFUNC turns its arguments into a
 // state, or the arguments are the state. Each NEXTFUNC call over the state
 // says whether the invocation yields a row, the row, and the next state.
+//
+// The invocations of a batch of input rows run in lockstep: a round is one
+// NEXTFUNC call over the states of every live invocation, so a vectorized
+// callback is called once per round, not once per row. A single
+// invocation, as a standalone call or a per-row start, is the case n = 1.
 type udtfState struct {
 	def plan.UdtfDefinition
 	// out[i] is the definition column that output vector i carries.
@@ -42,15 +48,21 @@ type udtfState struct {
 	next       []colexec.ExpressionExecutor
 	nextShared *colexec.SharedSubexpressions
 
-	// in is the one-row batch a call reads: args or state. It borrows them.
+	// in is the batch a callback reads: args or state. It borrows them.
 	in *batch.Batch
-	// args, state and nextState hold one row each; the state owns them.
-	// nextState receives NEXTFUNC's new state, and then the two swap.
+	// args holds the argument rows of the invocations INITFUNC starts.
+	// state holds one row per live invocation, and src[i] is the input row
+	// that started invocation i. A round writes the state of the
+	// invocations that go on into nextState and nextSrc, and the pairs
+	// swap. The state owns all of them.
 	args, state, nextState []*vector.Vector
-	// live: the invocation has not ended.
-	live bool
+	src, nextSrc           []int64
+	// rows, sels and iota are scratch row lists; iota[i] = i.
+	rows, sels, iota []int64
+	// outSrc[i] is the input row of output row i.
+	outSrc []int64
 	// limited: a LIMIT pushed down to this source caps the rows; remaining
-	// is how many it still lets through. NEXTFUNC is not called past it.
+	// is how many it still lets through. No round starts past it.
 	limited   bool
 	remaining uint64
 	// batch is the output; the state owns it.
@@ -132,7 +144,7 @@ func udtfExecutors(proc *process.Process, exprs []*plan.Expr) ([]colexec.Express
 
 // start begins the invocation of input row nthRow.
 func (s *udtfState) start(tf *TableFunction, proc *process.Process, nthRow int, analyzer process.Analyzer) error {
-	s.live = false
+	s.src = s.src[:0]
 	if nthRow == 0 {
 		// The planner pushes a LIMIT only to a source call, which has one
 		// input row; the cap is evaluated once per execution.
@@ -149,141 +161,244 @@ func (s *udtfState) start(tf *TableFunction, proc *process.Process, nthRow int, 
 		// LIMIT 0, or the rows of earlier invocations used up the cap.
 		return nil
 	}
+	s.rows = append(s.rows[:0], int64(nthRow))
+	return s.startRows(tf, proc, s.rows)
+}
+
+// startAll starts an invocation for each of the n input rows.
+func (s *udtfState) startAll(tf *TableFunction, proc *process.Process, n int) error {
+	return s.startRows(tf, proc, s.identity(n))
+}
+
+// startRows starts an invocation for each of rows, input rows of the
+// argument vectors.
+func (s *udtfState) startRows(tf *TableFunction, proc *process.Process, rows []int64) error {
+	s.src = s.src[:0]
+	if s.init != nil && s.def.InitfuncStrict {
+		// A strict INITFUNC yields no rows for a NULL argument.
+		kept := s.sels[:0]
+		for _, r := range rows {
+			if !anyNullAt(tf.ctr.argVecs, r) {
+				kept = append(kept, r)
+			}
+		}
+		s.sels, rows = kept, kept
+	}
+	if len(rows) == 0 {
+		return nil
+	}
 	mp := proc.Mp()
-	for i, v := range tf.ctr.argVecs {
-		s.args[i].CleanOnlyData()
-		if err := s.args[i].UnionOne(v, int64(nthRow), mp); err != nil {
+	if s.init == nil {
+		// The arguments are the state.
+		if err := gather(s.state, tf.ctr.argVecs, rows, mp); err != nil {
 			return err
 		}
-	}
-	if s.init == nil {
-		for i := range s.state {
+	} else {
+		if err := gather(s.args, tf.ctr.argVecs, rows, mp); err != nil {
+			return err
+		}
+		s.in.Vecs = append(s.in.Vecs[:0], s.args...)
+		s.in.SetRowCount(len(rows))
+		s.initShared.NewBatch()
+		all := s.identity(len(rows))
+		for i, e := range s.init {
+			v, err := e.Eval(proc, []*batch.Batch{s.in}, nil)
+			if err != nil {
+				return err
+			}
 			s.state[i].CleanOnlyData()
-			if err := s.state[i].UnionOne(s.args[i], 0, mp); err != nil {
+			if err = s.state[i].Union(v, all, mp); err != nil {
 				return err
 			}
 		}
-		s.live = true
-		return nil
 	}
-	if s.def.InitfuncStrict && anyNullRow(s.args) {
-		// A strict INITFUNC yields no rows for a NULL argument.
-		return nil
-	}
-	if err := s.eval(proc, s.init, s.initShared, s.args, s.state); err != nil {
-		return err
-	}
-	s.live = true
+	s.src = append(s.src, rows...)
 	return nil
 }
 
-// eval evaluates exprs over the one row of from into to, which it clears.
-func (s *udtfState) eval(proc *process.Process, exprs []colexec.ExpressionExecutor, shared *colexec.SharedSubexpressions,
-	from, to []*vector.Vector) error {
-	s.in.Vecs = append(s.in.Vecs[:0], from...)
-	s.in.SetRowCount(1)
-	shared.NewBatch()
-	for i, e := range exprs {
-		v, err := e.Eval(proc, []*batch.Batch{s.in}, nil)
-		if err != nil {
-			return err
-		}
+// gather sets each to[i] to the rows of from[i].
+func gather(to, from []*vector.Vector, rows []int64, mp *mpool.MPool) error {
+	for i, v := range from {
 		to[i].CleanOnlyData()
-		if err = to[i].UnionOne(v, 0, proc.Mp()); err != nil {
+		if err := to[i].Union(v, rows, mp); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// call returns the invocation's next rows, up to a batch.
+func (s *udtfState) identity(n int) []int64 {
+	for len(s.iota) < n {
+		s.iota = append(s.iota, int64(len(s.iota)))
+	}
+	return s.iota[:n]
+}
+
+// call returns the next rows of the live invocations, up to a batch.
 func (s *udtfState) call(tf *TableFunction, proc *process.Process) (vm.CallResult, error) {
-	if !s.live {
-		return vm.CancelResult, nil
+	b, err := s.fill(tf, proc)
+	if err != nil || b == nil {
+		return vm.CancelResult, err
+	}
+	return vm.CallResult{Status: vm.ExecNext, Batch: b}, nil
+}
+
+// callBatch is call, with the input row of each output row.
+func (s *udtfState) callBatch(tf *TableFunction, proc *process.Process) (*batch.Batch, []int64, error) {
+	b, err := s.fill(tf, proc)
+	return b, s.outSrc, err
+}
+
+// fill runs rounds until the output batch is full or every invocation has
+// ended. It returns nil when no invocation yielded a row.
+func (s *udtfState) fill(tf *TableFunction, proc *process.Process) (*batch.Batch, error) {
+	if len(s.src) == 0 {
+		return nil, nil
 	}
 	if s.batch == nil {
 		s.batch = tf.createResultBatch(proc.Mp())
 	} else {
 		s.batch.CleanOnlyData()
 	}
-	budget := colexec.DefaultBatchSize
-	if s.limited && s.remaining < uint64(budget) {
-		budget = int(s.remaining)
-	}
-	k := len(s.def.Columns)
+	s.outSrc = s.outSrc[:0]
 	rows := 0
-	for rows < budget {
+	// A round yields at most one row per live invocation: stop before one
+	// could overflow the batch.
+	for len(s.src) > 0 && (rows == 0 || rows+len(s.src) <= colexec.DefaultBatchSize) {
 		if err := proc.Ctx.Err(); err != nil {
-			return vm.CancelResult, err
+			return nil, err
 		}
-		more, err := s.step(proc, k)
+		n, err := s.round(proc)
 		if err != nil {
-			return vm.CancelResult, err
+			return nil, err
 		}
-		if !more {
-			s.live = false
-			break
-		}
-		rows++
-	}
-	if s.limited {
-		s.remaining -= uint64(rows)
-		if s.remaining == 0 {
-			s.live = false
-		}
+		rows += n
 	}
 	if rows == 0 {
-		return vm.CancelResult, nil
+		return nil, nil
 	}
 	s.batch.SetRowCount(rows)
-	return vm.CallResult{Status: vm.ExecNext, Batch: s.batch}, nil
+	return s.batch, nil
 }
 
-// step makes one NEXTFUNC call. When it yields a row, step appends the row
-// to the output and advances the state.
-func (s *udtfState) step(proc *process.Process, k int) (bool, error) {
-	if s.def.NextfuncStrict && anyNullRow(s.state) {
+// round makes one NEXTFUNC call over the states of the live invocations.
+// It appends the rows they yield to the output and keeps the invocations
+// that go on, and returns the number of rows.
+func (s *udtfState) round(proc *process.Process) (int, error) {
+	if s.def.NextfuncStrict {
 		// A strict NEXTFUNC ends an invocation whose state has a NULL.
-		return false, nil
+		kept := s.sels[:0]
+		for i := range s.src {
+			if !anyNullAt(s.state, int64(i)) {
+				kept = append(kept, int64(i))
+			}
+		}
+		s.sels = kept
+		if len(kept) < len(s.src) {
+			if err := s.keep(proc, s.state, kept); err != nil {
+				return 0, err
+			}
+		}
+		if len(s.src) == 0 {
+			return 0, nil
+		}
 	}
 	mp := proc.Mp()
 	s.in.Vecs = append(s.in.Vecs[:0], s.state...)
-	s.in.SetRowCount(1)
+	s.in.SetRowCount(len(s.src))
 	s.nextShared.NewBatch()
 	inputs := []*batch.Batch{s.in}
 	more, err := s.next[0].Eval(proc, inputs, nil)
 	if err != nil {
-		return false, err
+		return 0, err
 	}
-	if more.IsNull(0) || !vector.GetFixedAtNoTypeCheck[bool](more, 0) {
-		return false, nil
+	// The invocations whose `more` is TRUE yield a row and go on.
+	kept := s.sels[:0]
+	switch {
+	case more.IsConstNull():
+	case more.IsConst():
+		if vector.GetFixedAtNoTypeCheck[bool](more, 0) {
+			kept = append(kept, s.identity(len(s.src))...)
+		}
+	default:
+		values := vector.MustFixedColNoTypeCheck[bool](more)
+		if nulls := more.GetNulls(); nulls.Any() {
+			for i := range s.src {
+				if values[i] && !nulls.Contains(uint64(i)) {
+					kept = append(kept, int64(i))
+				}
+			}
+		} else {
+			for i := range s.src {
+				if values[i] {
+					kept = append(kept, int64(i))
+				}
+			}
+		}
+	}
+	s.sels = kept
+	if s.limited && uint64(len(kept)) > s.remaining {
+		kept = kept[:s.remaining]
+	}
+	if len(kept) == 0 {
+		s.src = s.src[:0]
+		return 0, nil
 	}
 	for i, col := range s.out {
 		v, err := s.next[1+col].Eval(proc, inputs, nil)
 		if err != nil {
-			return false, err
+			return 0, err
 		}
-		if err = s.batch.Vecs[i].UnionOne(v, 0, mp); err != nil {
-			return false, err
+		if err = s.batch.Vecs[i].Union(v, kept, mp); err != nil {
+			return 0, err
 		}
 	}
+	for _, r := range kept {
+		s.outSrc = append(s.outSrc, s.src[r])
+	}
+	k := len(s.def.Columns)
 	for i := range s.nextState {
 		v, err := s.next[1+k+i].Eval(proc, inputs, nil)
 		if err != nil {
-			return false, err
+			return 0, err
 		}
 		s.nextState[i].CleanOnlyData()
-		if err = s.nextState[i].UnionOne(v, 0, mp); err != nil {
-			return false, err
+		if err = s.nextState[i].Union(v, kept, mp); err != nil {
+			return 0, err
 		}
 	}
-	s.state, s.nextState = s.nextState, s.state
-	return true, nil
+	s.advance(kept)
+	if s.limited {
+		s.remaining -= uint64(len(kept))
+		if s.remaining == 0 {
+			s.src = s.src[:0]
+		}
+	}
+	return len(kept), nil
 }
 
-func anyNullRow(vecs []*vector.Vector) bool {
+// keep keeps the invocations at rows of the state, from.
+func (s *udtfState) keep(proc *process.Process, from []*vector.Vector, rows []int64) error {
+	if err := gather(s.nextState, from, rows, proc.Mp()); err != nil {
+		return err
+	}
+	s.advance(rows)
+	return nil
+}
+
+// advance makes nextState the state of the invocations at rows.
+func (s *udtfState) advance(rows []int64) {
+	s.nextSrc = s.nextSrc[:0]
+	for _, r := range rows {
+		s.nextSrc = append(s.nextSrc, s.src[r])
+	}
+	s.state, s.nextState = s.nextState, s.state
+	s.src, s.nextSrc = s.nextSrc, s.src
+}
+
+func anyNullAt(vecs []*vector.Vector, row int64) bool {
 	for _, v := range vecs {
-		if v.IsNull(0) {
+		if v.IsNull(uint64(row)) {
 			return true
 		}
 	}
@@ -295,7 +410,7 @@ func (s *udtfState) end(tf *TableFunction, proc *process.Process) error {
 }
 
 func (s *udtfState) reset(tf *TableFunction, proc *process.Process) {
-	s.live, s.limited = false, false
+	s.src, s.limited = s.src[:0], false
 	for _, e := range s.init {
 		e.ResetForNextQuery()
 	}

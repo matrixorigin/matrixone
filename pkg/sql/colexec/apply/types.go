@@ -53,6 +53,16 @@ type container struct {
 	conditionColumns    []conditionColumn
 	conditionLeft       *batch.Batch
 	conditionRowBound   bool
+
+	// batchSource is the source when it starts a whole left batch at once.
+	// batchLive: its invocations for inbat have not all ended. matched[i]
+	// says left row i produced a row (OUTER), leftRows is the left row of
+	// each output row, and conditionGather the ON columns gathered by it.
+	batchSource     BatchAppliedSource
+	batchLive       bool
+	matched         []bool
+	leftRows        []int64
+	conditionGather *batch.Batch
 }
 
 type conditionColumn struct {
@@ -88,6 +98,18 @@ type AppliedSource interface {
 	ApplyEnd(*process.Process) error
 	Reset(*process.Process, bool, error)
 	Free(*process.Process, bool, error)
+}
+
+// BatchAppliedSource is an AppliedSource that can start an invocation for
+// every row of a left batch at once, after ApplyArgsEval. ApplyBatchCall
+// returns the next output rows with the left row of each, valid until the
+// next call; a nil batch means every invocation has ended. ApplyBatch says
+// whether the prepared source supports it.
+type BatchAppliedSource interface {
+	AppliedSource
+	ApplyBatch() bool
+	ApplyBatchStart(*batch.Batch, *process.Process) error
+	ApplyBatchCall(*process.Process) (*batch.Batch, []int64, error)
 }
 
 func (apply *Apply) GetOperatorBase() *vm.OperatorBase {
@@ -132,6 +154,7 @@ func (apply *Apply) Reset(proc *process.Process, pipelineFailed bool, err error)
 
 	ctr.inbat = nil
 	ctr.conditionRowBound = false
+	ctr.batchLive = false
 	for _, exec := range ctr.conditionExecutors {
 		exec.ResetForNextQuery()
 	}
@@ -159,6 +182,11 @@ func (apply *Apply) Free(proc *process.Process, pipelineFailed bool, err error) 
 		ctr.conditionLeft.Clean(proc.Mp())
 		ctr.conditionLeft = nil
 	}
+	if ctr.conditionGather != nil {
+		ctr.conditionGather.Clean(proc.Mp())
+		ctr.conditionGather = nil
+	}
+	ctr.batchSource, ctr.matched, ctr.leftRows = nil, nil, nil
 
 	if apply.Source != nil {
 		apply.Source.Free(proc, pipelineFailed, err)

@@ -16,6 +16,7 @@ package table_function
 
 import (
 	"context"
+	"sort"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
@@ -285,4 +286,64 @@ func TestUdtfLimit(t *testing.T) {
 		tf.Free(proc, false, nil)
 	}
 	require.Equal(t, before, proc.Mp().CurrNB())
+}
+
+// A batch start runs the invocations of every input row in lockstep. Rows
+// with a strict NULL drop out without stopping the others.
+func TestUdtfBatchStrict(t *testing.T) {
+	type out struct{ src, n int64 }
+	for _, c := range []struct {
+		name string
+		def  *plan.UdtfDefinition
+		cols [][]int64
+		null [][]bool
+		want []out
+	}{
+		// countdown(x): INITFUNC abs, strict; NEXTFUNC (x > 0, x, x - 1).
+		{"strict initfunc", countdownDef(t, true),
+			[][]int64{{-3, 0, 2, 1}}, [][]bool{{false, true, false, false}},
+			[]out{{0, 1}, {0, 2}, {0, 3}, {2, 1}, {2, 2}, {3, 1}}},
+		// series(lo, hi), strict NEXTFUNC: a NULL hi ends that invocation.
+		{"strict nextfunc", seriesDef(t, true),
+			[][]int64{{1, 5, 7}, {3, 0, 8}}, [][]bool{nil, {false, true, false}},
+			[]out{{0, 1}, {0, 2}, {0, 3}, {2, 7}, {2, 8}}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			proc := testutil.NewProc(t)
+			before := proc.Mp().CurrNB()
+			rows := len(c.cols[0])
+			var args []*plan.Expr
+			left := batch.NewWithSize(len(c.cols))
+			for i, col := range c.cols {
+				args = append(args, udtfCol(i))
+				left.Vecs[i] = testutil.NewInt64Vector(rows, udtfInt, proc.Mp(), false, c.null[i], col)
+			}
+			left.SetRowCount(rows)
+			tf := newUdtf(t, c.def, []string{"n"}, args...)
+			require.NoError(t, tf.ApplyPrepare(proc))
+			require.True(t, tf.ApplyBatch())
+			require.NoError(t, tf.ApplyArgsEval(left, proc))
+			require.NoError(t, tf.ApplyBatchStart(left, proc))
+			var got []out
+			for {
+				b, src, err := tf.ApplyBatchCall(proc)
+				require.NoError(t, err)
+				if b == nil {
+					break
+				}
+				require.Len(t, src, b.RowCount())
+				for i, n := range vector.MustFixedColWithTypeCheck[int64](b.Vecs[0]) {
+					got = append(got, out{src[i], n})
+				}
+			}
+			// Invocations interleave; each keeps its own order.
+			sort.Slice(got, func(i, j int) bool {
+				return got[i].src < got[j].src || got[i].src == got[j].src && got[i].n < got[j].n
+			})
+			require.Equal(t, c.want, got)
+			left.Clean(proc.Mp())
+			tf.Free(proc, false, nil)
+			require.Equal(t, before, proc.Mp().CurrNB())
+		})
+	}
 }

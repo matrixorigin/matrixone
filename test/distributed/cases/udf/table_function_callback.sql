@@ -6,6 +6,8 @@ use udtf_cb;
 -- NEXTFUNC alone: the arguments are the state
 create function series_next(cur bigint, hi bigint) returns (more bool, n bigint, cur bigint, hi bigint) language sql as 'select $1 <= $2, $1, $1 + 1, $2';
 create function my_series(lo bigint, hi bigint) returns table (n bigint) (nextfunc = series_next);
+create function st_next(cur bigint, hi bigint) returns (bool, bigint, bigint, bigint) language starlark as 'def f(c, h): return (c <= h, c, c + 1, h)' handler 'f';
+create function st_series(lo bigint, hi bigint) returns table (n bigint) (nextfunc = st_next);
 select * from my_series(1, 3) s order by n;
 select n from my_series(1, 5) as s where n % 2 = 1 order by n;
 select my_series.n from my_series(2, 3) order by 1;
@@ -36,6 +38,14 @@ select t.id, s.n from t cross apply my_series(1, t.k) s order by 1, 2;
 select t.id, s.n from t outer apply my_series(1, t.k) s order by 1, 2;
 select count(*) from t cross apply my_series(1, 100) s;
 select count(*) from (select s.n from t cross apply my_series(1, t.k) s limit 4) x;
+-- the invocations of a left batch run together; ON sees each row's own left values
+select t.id, s.n from t left join my_series(1, t.k) s on s.n > 1 order by 1, 2;
+select t.id, s.n from t left join my_series(1, t.k) s on s.n < t.id order by 1, 2;
+create table big(id int, k int);
+insert into big select result, result % 5 from generate_series(1, 12000) g;
+select count(*), sum(s.n), count(distinct big.id) from big cross apply my_series(1, big.k) s;
+select count(*), sum(s.n is null) from big outer apply my_series(1, big.k) s;
+select count(*), sum(s.n) from big cross apply st_series(1, big.k) s;
 
 -- INITFUNC, a state of two columns, and a Starlark NEXTFUNC
 create function w_init(s varchar(100)) returns (varchar(100), int) language sql as 'select $1, 0';

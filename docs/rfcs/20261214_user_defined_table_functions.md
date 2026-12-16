@@ -339,11 +339,15 @@ interface instead:
 ```go
 type BatchAppliedSource interface {
     AppliedSource
+    // ApplyBatch says whether the prepared source supports the batch calls;
+    // every TableFunction has the methods, only some states implement them.
+    ApplyBatch() bool
     // ApplyBatchStart starts an invocation for every row of inbat.
     ApplyBatchStart(inbat *batch.Batch, proc *process.Process) error
     // ApplyBatchCall returns the next output batch, with the left row that
-    // produced each output row. A nil batch means every invocation ended.
-    ApplyBatchCall(proc *process.Process) (out *batch.Batch, srcRows []int32, err error)
+    // produced each output row (a selection list for Union). A nil batch
+    // means every invocation ended.
+    ApplyBatchCall(proc *process.Process) (out *batch.Batch, srcRows []int64, err error)
 }
 ```
 

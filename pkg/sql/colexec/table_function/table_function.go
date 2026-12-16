@@ -284,6 +284,34 @@ func (tableFunction *TableFunction) ApplyEnd(proc *process.Process) error {
 	return tableFunction.ctr.state.end(tableFunction, proc)
 }
 
+// batchApplyState is a tvfState that starts an invocation for every row of
+// an input batch at once, and reports the input row of each output row.
+type batchApplyState interface {
+	startAll(tf *TableFunction, proc *process.Process, n int) error
+	// callBatch returns nil when every invocation has ended.
+	callBatch(tf *TableFunction, proc *process.Process) (*batch.Batch, []int64, error)
+}
+
+// ApplyBatch reports whether APPLY may start a whole input batch at once,
+// with ApplyBatchStart and ApplyBatchCall. Call it after ApplyPrepare.
+func (tableFunction *TableFunction) ApplyBatch() bool {
+	_, ok := tableFunction.ctr.state.(batchApplyState)
+	return ok
+}
+
+// ApplyBatchStart starts an invocation for every row of inbat, whose
+// arguments ApplyArgsEval has evaluated.
+func (tableFunction *TableFunction) ApplyBatchStart(inbat *batch.Batch, proc *process.Process) error {
+	return tableFunction.ctr.state.(batchApplyState).startAll(tableFunction, proc, inbat.RowCount())
+}
+
+// ApplyBatchCall returns the next output rows and the input row of each.
+// The batch and the rows are valid until the next call. A nil batch means
+// every invocation has ended.
+func (tableFunction *TableFunction) ApplyBatchCall(proc *process.Process) (*batch.Batch, []int64, error) {
+	return tableFunction.ctr.state.(batchApplyState).callBatch(tableFunction, proc)
+}
+
 func (tableFunction *TableFunction) GenerateSeriesCtrNumState(start, end, step, next int64) {
 	tableFunction.ctr.state = &generateSeriesArg{i64State: genNumState[int64]{start: start, end: end, step: step, next: next}}
 }
