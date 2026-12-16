@@ -629,10 +629,19 @@ func generalMathMultiWithError[T mathMultiT](funcName string, ivecs []*vector.Ve
 	})
 }
 
+// At 308 decimal places the step is 1e-308. Above 2^-970 in magnitude,
+// the gap on both sides of a float64 is at least 2^-1022, so even truncation
+// by a full decimal step rounds back to the original float64.
+const float64Scale308Limit = 0x1p-970
+
 func roundFloat64(x float64, digits int64) (float64, error) {
 	if digits == 0 {
 		x = math.RoundToEven(x)
-	} else if digits >= 308 { // the range of float64
+	} else if digits >= 308 {
+		// 10^308 is finite; higher positive precisions preserve the input.
+		if digits == 308 && math.Abs(x) <= float64Scale308Limit {
+			x = math.RoundToEven(x*1e308) / 1e308
+		}
 	} else if digits <= -309 {
 		// |x| < 0.17977e309, so any scale coarser than -308 rounds to zero.
 		x = 0
@@ -695,8 +704,10 @@ func TruncateInt64(ivecs []*vector.Vector, result vector.FunctionResultWrapper, 
 func truncateFloat64(x float64, digits int64) (float64, error) {
 	if digits == 0 {
 		x = math.Trunc(x)
-	} else if digits >= 308 { // the range of float64
-		// No truncation needed
+	} else if digits >= 308 {
+		if digits == 308 && math.Abs(x) <= float64Scale308Limit {
+			x = math.Trunc(x*1e308) / 1e308
+		}
 	} else if digits <= -309 {
 		// |x| < 0.17977e309, so any scale coarser than -308 truncates to zero.
 		x = 0
