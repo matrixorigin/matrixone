@@ -446,6 +446,12 @@ type sharedOps struct {
 	waiters  []*waiter
 }
 
+func (s *sharedOps) reject() {
+	if s != nil {
+		s.rejected.Store(true)
+	}
+}
+
 func (s *sharedOps) done(
 	r pb.Result,
 	err error,
@@ -454,11 +460,15 @@ func (s *sharedOps) done(
 	// A confirmed rejection lets other transactions retry independently.
 	// An uncertain send must never be converted into a retry.
 	followerErr := err
-	switch {
-	case moerr.IsLockTableBindChangedForFencedTxn(err):
-		followerErr = ErrLockTableBindChanged
-	case (err == context.Canceled || err == context.DeadlineExceeded) && s.rejected.Load():
-		followerErr = errSharedLockRetry
+	switch err {
+	case context.Canceled, context.DeadlineExceeded, ErrLockTimeout, ErrTxnNotFound:
+		if s.rejected.Load() {
+			followerErr = errSharedLockRetry
+		}
+	default:
+		if moerr.IsLockTableBindChangedForFencedTxn(err) {
+			followerErr = ErrLockTableBindChanged
+		}
 	}
 	kept := 0
 	for idx, w := range s.waiters {

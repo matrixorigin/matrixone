@@ -120,6 +120,83 @@ func (t *unlockBeforeApplyErrorTable) unlockWithContext(
 	return t.err
 }
 
+func TestSharedLockLeaderExit(t *testing.T) {
+	reuse.RunReuseTests(func() {
+		for _, tc := range []struct {
+			name    string
+			want    error
+			sendErr error
+		}{
+			{"canceled at entry", context.Canceled, nil},
+			{"caller deadline", context.DeadlineExceeded, nil},
+			{"lock deadline", ErrLockTimeout, nil},
+			{"closing", ErrTxnNotFound, nil},
+			{"canceled after admission expiry", context.Canceled, moerr.NewRemoteLockAdmissionExpired(t.Context())},
+			{"delivery unknown", context.Canceled, context.Canceled},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				logger := getLogger("")
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				leader := newActiveTxnLocked([]byte("leader"), "leader", newFixedSlicePool(4), "")
+				defer reuse.Free(leader, nil)
+				defer leader.Unlock()
+				batch := &sharedOps{}
+				batch.add("local", leader, false, logger)
+				same := batch.add("local", leader, false, logger)
+				defer same.close("test", logger)
+				other := batch.add("local", &activeTxn{txnID: []byte("other")}, false, logger)
+				defer other.close("test", logger)
+				opts := LockOptions{LockOptions: newTestRowSharedOptions(), shared: batch}
+				sends := 0
+				client := &forwardTestClient{send: func(context.Context, *pb.Request) (*pb.Response, error) {
+					sends++
+					cancel()
+					return nil, tc.sendErr
+				}}
+				bind := pb.LockTable{ServiceID: "remote", Valid: true}
+				remote := newRemoteLockTable("local", time.Second, bind, client, nil, logger)
+				leader.lockTableBindTouched(remote.bind, remote)
+				switch tc.want {
+				case context.Canceled:
+					if tc.sendErr == nil {
+						cancel()
+					}
+				case context.DeadlineExceeded:
+					var stop context.CancelFunc
+					ctx, stop = context.WithDeadline(ctx, time.Now().Add(-time.Second))
+					defer stop()
+				case ErrLockTimeout:
+					opts.LockWaitDeadline = time.Now().Add(-time.Second).UnixNano()
+				case ErrTxnNotFound:
+					leader.closing.Store(true)
+				}
+				remote.lock(ctx, leader, [][]byte{{1}}, opts, func(r pb.Result, err error) {
+					require.ErrorIs(t, err, tc.want)
+					batch.done(r, err, logger)
+				})
+				require.ErrorIs(t, same.wait(t.Context(), logger).err, tc.want)
+				err := other.wait(t.Context(), logger).err
+				cutoff, cleanup := leader.remoteCutoffs[remote]
+				if tc.sendErr == context.Canceled {
+					require.ErrorIs(t, err, context.Canceled)
+					require.Positive(t, cutoff, "delivery is uncertain")
+				} else {
+					require.True(t, moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetry), "%v", err)
+					require.Zero(t, cutoff)
+				}
+				if tc.sendErr == nil {
+					require.Zero(t, sends)
+					require.Empty(t, leader.lockHolders[bind.Group].tableBindIntents)
+				} else {
+					require.Equal(t, 1, sends)
+				}
+				require.Equal(t, tc.sendErr != nil, cleanup)
+			})
+		}
+	})
+}
+
 func TestProxySharedLockFollowers(t *testing.T) {
 	remoteErr := errors.New("remote lock failed")
 	fence := moerr.NewLockTableBindChangedForFencedTxnNoCtx()
@@ -127,14 +204,10 @@ func TestProxySharedLockFollowers(t *testing.T) {
 		for _, tc := range []struct {
 			name                   string
 			leaderErr, followerErr error
-			rejected               bool
 		}{
-			{"grant", nil, nil, false},
-			{"remote error", remoteErr, remoteErr, false},
-			{"leader fenced", fence, ErrLockTableBindChanged, true},
-			{"leader canceled before enqueue", context.Canceled, errSharedLockRetry, true},
-			{"leader deadline before enqueue", context.DeadlineExceeded, errSharedLockRetry, true},
-			{"delivery unknown", context.Canceled, context.Canceled, false},
+			{"grant", nil, nil},
+			{"remote error", remoteErr, remoteErr},
+			{"leader fenced", fence, ErrLockTableBindChanged},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				bind := pb.LockTable{Table: 1, ServiceID: "remote", Valid: true, Version: 1}
@@ -220,7 +293,6 @@ func TestProxySharedLockFollowers(t *testing.T) {
 				intact := ops != nil && len(ops.txns) == 2 && ops.txns[0] == first && ops.txns[1] == live
 				proxy.mu.Unlock()
 				require.True(t, intact, "only the leader and surviving follower may receive the grant")
-				ops.rejected.Store(tc.rejected)
 				close(remote.release)
 				require.ErrorIs(t, <-leader, tc.leaderErr)
 				followerErr := <-survivor

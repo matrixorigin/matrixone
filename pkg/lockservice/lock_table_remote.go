@@ -126,20 +126,25 @@ func (l *remoteLockTable) lock(
 	req.Lock.ServiceID = l.serviceID
 	req.Lock.Rows = rows
 
-	if err := ctx.Err(); err != nil {
+	// Before the first send and between expired admissions no row can
+	// have been granted to this batch. A published remote holder still
+	// belongs to the leader and is protected by its cleanup record.
+	reject := func(err error) {
+		opts.shared.reject()
 		txn.rejectRemoteAttempt(l)
-		logRemoteLockFailed(l.logger, txn, rows, opts, l.bind, err)
 		cb(pb.Result{}, err)
+	}
+	if err := ctx.Err(); err != nil {
+		logRemoteLockFailed(l.logger, txn, rows, opts, l.bind, err)
+		reject(err)
 		return
 	}
 	if lockWaitDeadlineExpired(opts.LockOptions, time.Now()) {
-		txn.rejectRemoteAttempt(l)
-		cb(pb.Result{}, ErrLockTimeout)
+		reject(ErrLockTimeout)
 		return
 	}
-
 	if txn.closing.Load() {
-		cb(pb.Result{}, ErrTxnNotFound)
+		reject(ErrTxnNotFound)
 		return
 	}
 	start := time.Now()
@@ -196,11 +201,11 @@ func (l *remoteLockTable) lock(
 		// its original positive cutoff.
 		txn.retainRemoteCleanup(l, 0)
 		if txn.isFenced() {
-			cb(pb.Result{}, moerr.NewLockTableBindChangedForFencedTxnNoCtx())
+			reject(moerr.NewLockTableBindChangedForFencedTxnNoCtx())
 			return
 		}
 		if txn.closing.Load() {
-			cb(pb.Result{}, ErrTxnNotFound)
+			reject(ErrTxnNotFound)
 			return
 		}
 		waitDeadline := time.Unix(0, opts.LockWaitDeadline)
@@ -221,20 +226,20 @@ func (l *remoteLockTable) lock(
 		cancel()
 		txn.Lock()
 		if txn.isFenced() {
-			cb(pb.Result{}, moerr.NewLockTableBindChangedForFencedTxnNoCtx())
+			reject(moerr.NewLockTableBindChangedForFencedTxnNoCtx())
 			return
 		}
 		if txn.closing.Load() {
-			cb(pb.Result{}, ErrTxnNotFound)
+			reject(ErrTxnNotFound)
 			return
 		}
 		if err != nil {
-			cb(pb.Result{}, err)
+			reject(err)
 			return
 		}
 		now := time.Now()
 		if !now.Before(waitDeadline) {
-			cb(pb.Result{}, ErrLockTimeout)
+			reject(ErrLockTimeout)
 			return
 		}
 		cutoff = min(now.Add(remoteLockAdmissionWindow).UnixNano(), waitDeadline.UnixNano())
@@ -246,10 +251,10 @@ func (l *remoteLockTable) lock(
 	// A response from the owner completes this request even when earlier
 	// rows in a multi-row Lock still need release. A transport error leaves
 	// both delivery and completion uncertain.
-	if rejected && opts.shared != nil {
+	if rejected {
 		// A pre-admission fence is terminal for the leader alone. Publish
 		// the no-grant result to distinct followers before any bind refresh.
-		opts.shared.rejected.Store(true)
+		opts.shared.reject()
 	}
 	if err != nil && !rejected {
 		if remoteLockResponseCompleted(err) {
