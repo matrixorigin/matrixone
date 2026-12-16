@@ -135,3 +135,41 @@ drop snapshot if exists pick_fork_state;
 drop snapshot if exists pick_fork_hi;
 drop snapshot if exists pick_fork_lo;
 drop database if exists pick_restore_new_fork;
+
+drop snapshot if exists pick_gap_state;
+drop snapshot if exists pick_gap_lo;
+drop snapshot if exists pick_gap_hi;
+drop database if exists pick_restore_gap;
+create database pick_restore_gap;
+use pick_restore_gap;
+create table root(k int primary key,v int);
+insert into root values(1,10),(2,20);
+data branch create table src from root;
+data branch create table dst from root;
+truncate table dst;
+insert into dst values(1,10);
+data branch create table child from dst;
+create snapshot pick_gap_state for database pick_restore_gap;
+drop database pick_restore_gap;
+restore database pick_restore_gap {snapshot=pick_gap_state};
+use pick_restore_gap;
+create snapshot pick_gap_lo for database pick_restore_gap;
+update src set v=52 where k=2;
+insert into src values(3,80);
+create snapshot pick_gap_hi for database pick_restore_gap;
+data branch pick src into dst between snapshot pick_gap_lo and pick_gap_hi;
+-- @regex("branch history unavailable after restore", true)
+not supported: DATA BRANCH PICK with FAIL or SKIP requires branch history unavailable after restore
+data branch pick src into dst between snapshot pick_gap_lo and pick_gap_hi when conflict fail;
+-- @regex("branch history unavailable after restore", true)
+not supported: DATA BRANCH PICK with FAIL or SKIP requires branch history unavailable after restore
+data branch pick src into dst between snapshot pick_gap_lo and pick_gap_hi when conflict skip;
+-- @regex("branch history unavailable after restore", true)
+not supported: DATA BRANCH PICK with FAIL or SKIP requires branch history unavailable after restore
+select k,v from dst order by k;
+➤ k[4,32,0]  ¦  v[4,32,0]  𝄀
+1  ¦  10
+drop snapshot if exists pick_gap_state;
+drop snapshot if exists pick_gap_hi;
+drop snapshot if exists pick_gap_lo;
+drop database if exists pick_restore_gap;

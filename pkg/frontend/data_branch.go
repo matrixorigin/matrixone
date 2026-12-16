@@ -3916,16 +3916,7 @@ func decideLCABranchTSFromBranchDAG(
 	tarTableID := tblStuff.tarRel.GetTableID(ctx)
 	baseTableID := tblStuff.baseRel.GetTableID(ctx)
 
-	tarLineageID, tarLegacyAlias := dataBranchLineageTableID(ctx, dag, tblStuff.tarRel)
-	baseLineageID, baseLegacyAlias := dataBranchLineageTableID(ctx, dag, tblStuff.baseRel)
-	if tarLegacyAlias || baseLegacyAlias {
-		err = moerr.NewInternalErrorNoCtx(
-			"data branch: schema-evolution lineage metadata is missing for a legacy ALTER; recreate the branch before DIFF/MERGE",
-		)
-		return
-	}
-
-	lcaTableID, _, _, hasLCA := dag.FindLCA(tarLineageID, baseLineageID)
+	lcaTableID, _, _, hasLCA := dag.FindLCA(tarTableID, baseTableID)
 	var sourceBoundary, targetBoundary uint64
 	if betweenFrom != nil && tarTableID != baseTableID {
 		sourceBoundary, targetBoundary, err = checkRestoredPickHistory(
@@ -3938,6 +3929,16 @@ func decideLCABranchTSFromBranchDAG(
 			hasLCA = false
 		}
 	}
+
+	tarLineageID, tarLegacyAlias := dataBranchLineageTableID(ctx, dag, tblStuff.tarRel)
+	baseLineageID, baseLegacyAlias := dataBranchLineageTableID(ctx, dag, tblStuff.baseRel)
+	if tarLegacyAlias || baseLegacyAlias {
+		err = moerr.NewInternalErrorNoCtx(
+			"data branch: schema-evolution lineage metadata is missing for a legacy ALTER; recreate the branch before DIFF/MERGE",
+		)
+		return
+	}
+
 	if hasLCA {
 		tarIDs, tarTSs, ok := dag.PathFromAncestor(tarLineageID, lcaTableID)
 		if !ok {

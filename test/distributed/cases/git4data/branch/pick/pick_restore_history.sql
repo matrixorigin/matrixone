@@ -114,3 +114,37 @@ drop snapshot if exists pick_fork_state;
 drop snapshot if exists pick_fork_hi;
 drop snapshot if exists pick_fork_lo;
 drop database if exists pick_restore_new_fork;
+
+-- @testcase: a new fork from a truncated generation does not prove independence after restore
+drop snapshot if exists pick_gap_state;
+drop snapshot if exists pick_gap_lo;
+drop snapshot if exists pick_gap_hi;
+drop database if exists pick_restore_gap;
+create database pick_restore_gap;
+use pick_restore_gap;
+create table root(k int primary key,v int);
+insert into root values(1,10),(2,20);
+data branch create table src from root;
+data branch create table dst from root;
+truncate table dst;
+insert into dst values(1,10);
+data branch create table child from dst;
+create snapshot pick_gap_state for database pick_restore_gap;
+drop database pick_restore_gap;
+restore database pick_restore_gap {snapshot=pick_gap_state};
+use pick_restore_gap;
+create snapshot pick_gap_lo for database pick_restore_gap;
+update src set v=52 where k=2;
+insert into src values(3,80);
+create snapshot pick_gap_hi for database pick_restore_gap;
+-- @regex("branch history unavailable after restore", true)
+data branch pick src into dst between snapshot pick_gap_lo and pick_gap_hi;
+-- @regex("branch history unavailable after restore", true)
+data branch pick src into dst between snapshot pick_gap_lo and pick_gap_hi when conflict fail;
+-- @regex("branch history unavailable after restore", true)
+data branch pick src into dst between snapshot pick_gap_lo and pick_gap_hi when conflict skip;
+select k,v from dst order by k;
+drop snapshot if exists pick_gap_state;
+drop snapshot if exists pick_gap_hi;
+drop snapshot if exists pick_gap_lo;
+drop database if exists pick_restore_gap;

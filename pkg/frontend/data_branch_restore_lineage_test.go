@@ -21,6 +21,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/frontend/databranchutils"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
@@ -747,6 +750,60 @@ func TestReadRestoredCloneTarget(t *testing.T) {
 			}
 			require.Equal(t, []string{query}, bh.executedSQLs)
 			require.Equal(t, []uint32{account}, bh.executionAccountIDs)
+		})
+	}
+}
+
+func TestRestoreOriginPathUsesOldForkAcrossGenerationGap(t *testing.T) {
+	dag := databranchutils.NewDAG([]databranchutils.DataBranchMetadata{
+		{TableID: 20, PTableID: 10, CloneTS: 7},
+		{TableID: 31, PTableID: 30, CloneTS: 11},
+		{TableID: 41, PTableID: 40, CloneTS: 12},
+	})
+	path, times, proven := restoreOriginPath(dag, restoreTableIdentity{30, 20})
+	require.True(t, proven)
+	require.Equal(t, []uint64{10, 20}, path)
+	require.EqualValues(t, 7, times[1])
+
+	path, _, proven = restoreOriginPath(dag, restoreTableIdentity{40, 39})
+	require.False(t, proven)
+	require.Empty(t, path)
+
+	path, _, proven = restoreOriginPath(dag, restoreTableIdentity{92, 92})
+	require.True(t, proven)
+	require.Empty(t, path)
+}
+
+func TestRestoreBranchHistoryRequiresActiveDAGForRestitch(t *testing.T) {
+	ctx := defines.AttachAccountId(context.Background(), 17)
+	const snapshotTS = 123456
+	at := types.BuildTS(snapshotTS, 0)
+	catalogQuery := fmt.Sprintf("select rel_id,coalesce(nullif(rel_logical_id,0),rel_id) from mo_catalog.mo_tables {MO_TS = %d} where relkind = '%s' and account_id = 17 and reldatabase = 'db'", snapshotTS, catalog.SystemOrdinaryRel)
+	dagQuery := fmt.Sprintf("select table_id,p_table_id,clone_ts,level from mo_catalog.%s {MO_TS = %d}", catalog.MO_BRANCH_METADATA, snapshotTS)
+	originQuery := fmt.Sprintf("select logical_id,root_logical_id,boundary_logical_id from mo_catalog.%s {MO_TS = '%s'} where logical_id in (22)", catalog.MO_BRANCH_ORIGIN, at.ToString())
+	for _, table := range []string{"", "t"} {
+		t.Run("scope="+table, func(t *testing.T) {
+			bh := &backgroundExecTest{}
+			bh.init()
+			query := catalogQuery
+			if table != "" {
+				query += " and relname = 't'"
+			}
+			bh.sql2result[query] = newMrsForRestoreStringRows([]string{"rel_id", "logical_id"}, [][]interface{}{{"22", "22"}})
+			bh.sql2err[originQuery] = moerr.NewErrStaleReadNoCtx("10-0", "9-0")
+			for _, err := range []error{moerr.NewErrStaleReadNoCtx("10-0", "9-0"), moerr.NewFileNotFoundNoCtx("branch history")} {
+				bh.sql2err[dagQuery] = err
+				next, got := prepareRestoreBranchHistory(ctx, bh, snapshotTS, 17, false, "db", table)
+				require.ErrorIs(t, got, err)
+				require.Nil(t, next.Value(restoreBranchHistoryKey{}))
+			}
+			delete(bh.sql2err, dagQuery)
+			bh.sql2result[dagQuery] = newMrsForRestoreStringRows([]string{"table_id", "p_table_id", "clone_ts", "level"}, nil)
+			next, err := prepareRestoreBranchHistory(ctx, bh, snapshotTS, 17, false, "db", table)
+			require.NoError(t, err)
+			state := next.Value(restoreBranchHistoryKey{}).(*restoreBranchHistory)
+			require.Contains(t, state.roots, restoreTableIdentity{22, 22})
+			require.Zero(t, state.roots[restoreTableIdentity{22, 22}])
 		})
 	}
 }

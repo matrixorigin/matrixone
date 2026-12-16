@@ -182,6 +182,24 @@ type restoreBranchHistory struct {
 // take the branch graph lock. Individual restores consume this evidence using
 // the identity selected by the actual CLONE. Only current catalog work remains
 // after the restore begins writing.
+// restoreOriginPath follows provenance only. A replacement that has children
+// can appear as a DAG root even though its original generation was a fork.
+func restoreOriginPath(dag *databranchutils.DataBranchDAG, source restoreTableIdentity) ([]uint64, []int64, bool) {
+	path, times, ok := dag.PathFromRoot(source.physical)
+	if !ok && dag.Exists(source.physical) {
+		return nil, nil, false
+	}
+	if source.physical == source.logical || (ok && slices.Contains(path, source.logical)) {
+		return path, times, true
+	}
+	for i := 1; i < len(path); i++ {
+		if !dag.IsLineageOnly(path[i]) {
+			return path, times, true
+		}
+	}
+	return dag.PathFromRoot(source.logical)
+}
+
 func prepareRestoreBranchHistory(ctx context.Context, bh BackgroundExec, snapshotTS int64,
 	sourceAccount uint32, cluster bool, database, table string,
 ) (context.Context, error) {
@@ -233,7 +251,7 @@ func prepareRestoreBranchHistory(ctx context.Context, bh BackgroundExec, snapsho
 	if err != nil {
 		return ctx, err
 	}
-	dag, err := readSnapshotBranchDAG(sysCtx, bh, snapshotTS)
+	dag, err := readSnapshotBranchDAG(sysCtx, bh, snapshotTS, database != "")
 	if err != nil {
 		return ctx, err
 	}
@@ -250,19 +268,11 @@ func prepareRestoreBranchHistory(ctx context.Context, bh BackgroundExec, snapsho
 		if dag == nil {
 			continue
 		}
-		path, times, ok := dag.PathFromRoot(source.physical)
-		if !ok && !dag.Exists(source.physical) && source.physical != source.logical {
-			// A legacy physical gap may hide a logical fork. Use the old ID
-			// here only to recover provenance, never as a replay endpoint.
-			path, times, ok = dag.PathFromRoot(source.logical)
-		}
-		state.roots[source] = source.logical
-		if !ok {
-			if dag.Exists(source.physical) || dag.Exists(source.logical) {
-				state.roots[source] = 0
-			}
+		path, times, proven := restoreOriginPath(dag, source)
+		if !proven {
 			continue
 		}
+		state.roots[source] = source.logical
 		for i := 1; i < len(path); i++ {
 			if dag.IsLineageOnly(path[i]) {
 				continue
@@ -310,10 +320,7 @@ func prepareRestoreBranchHistory(ctx context.Context, bh BackgroundExec, snapsho
 			return ctx, err
 		}
 		for physical, logical := range parents {
-			root := logical
-			if origin := origins[logical]; origin.present {
-				root = origin.root
-			}
+			root := restoredForkRoot(dag, physical, logical, origins[logical])
 			historicalRoots[forkParent{physical, forkTS}] = root
 		}
 	}
@@ -330,10 +337,7 @@ func prepareRestoreBranchHistory(ctx context.Context, bh BackgroundExec, snapsho
 	for fork, tables := range unresolved {
 		root := historicalRoots[fork]
 		if logical := physicalToLogical[fork.physical]; logical != 0 {
-			root = logical
-			if origin := parentOrigins[logical]; origin.present {
-				root = origin.root
-			}
+			root = restoredForkRoot(dag, fork.physical, logical, parentOrigins[logical])
 		}
 		for _, source := range tables {
 			state.roots[source] = root
@@ -357,11 +361,32 @@ func prepareRestoreBranchHistory(ctx context.Context, bh BackgroundExec, snapsho
 	return context.WithValue(ctx, restoreBranchHistoryKey{}, state), nil
 }
 
-func readSnapshotBranchDAG(ctx context.Context, bh BackgroundExec, snapshotTS int64) (*databranchutils.DataBranchDAG, error) {
+// A physical parent with a generation gap may itself descend from a fork.
+func restoredForkRoot(dag *databranchutils.DataBranchDAG, physical, logical uint64, origin pickRestoreOrigin) uint64 {
+	if origin.present {
+		return origin.root
+	}
+	if physical == logical {
+		return logical
+	}
+	path, _, ok := dag.PathFromRoot(physical)
+	if ok && len(path) > 0 && path[0] == logical {
+		for _, id := range path[1:] {
+			if !dag.IsLineageOnly(id) {
+				return 0
+			}
+		}
+		return logical
+	}
+	return 0
+}
+
+func readSnapshotBranchDAG(ctx context.Context, bh BackgroundExec, snapshotTS int64, requireRestitch bool) (*databranchutils.DataBranchDAG, error) {
 	results, err := historicalLineageQuery(ctx, bh, fmt.Sprintf(
 		"select table_id,p_table_id,clone_ts,level from mo_catalog.%s {MO_TS = %d}", catalog.MO_BRANCH_METADATA, snapshotTS))
 	if err != nil {
-		if ctx.Err() == nil && (restoreBranchHistoryUnavailable(err) || moerr.IsMoErrCode(err, moerr.ErrNoSuchTable)) {
+		// Table and database restore must preserve the active branch DAG.
+		if !requireRestitch && ctx.Err() == nil && (restoreBranchHistoryUnavailable(err) || moerr.IsMoErrCode(err, moerr.ErrNoSuchTable)) {
 			return nil, nil
 		}
 		return nil, err
@@ -524,7 +549,7 @@ func checkRestoredPickHistory(ctx context.Context, ses *Session, bh BackgroundEx
 	}
 	for i, other := range rels {
 		restored := rels[1-i]
-		if !origins[i].present && origins[1-i].present && roots[1-i] == 0 &&
+		if !origins[i].present && origins[1-i].present &&
 			provePickRootCreatedAfterRestore(ctx, ses, bh, dag, other, restored, lower, snapshot) {
 			return sourceBoundary, targetBoundary, nil
 		}
@@ -588,22 +613,33 @@ func readPickPhysicalLogicalID(ctx context.Context, bh BackgroundExec, physical 
 func pickUnrestoredRoot(ctx context.Context, bh BackgroundExec, dag *databranchutils.DataBranchDAG,
 	rel engine.Relation, snapshot types.TS,
 ) (uint64, error) {
-	physical := rel.GetTableID(ctx)
-	path, times, ok := dag.PathFromRoot(physical)
-	if !ok && dag.Exists(physical) {
+	source := restoreTableIdentity{rel.GetTableID(ctx), rel.GetTableIdentity().LogicalID}
+	path, times, proven := restoreOriginPath(dag, source)
+	if !proven {
 		return 0, nil
 	}
 	for i := 1; i < len(path); i++ {
 		if dag.IsLineageOnly(path[i]) {
 			continue
 		}
-		logical, err := readPickPhysicalLogicalID(ctx, bh, path[i-1], snapshot)
-		if err != nil || logical != 0 {
-			return logical, err
+		physical := path[i-1]
+		for _, at := range []types.TS{snapshot, types.BuildTS(times[i], 0)} {
+			logical, err := readPickPhysicalLogicalID(ctx, bh, physical, at)
+			if err != nil {
+				return 0, err
+			}
+			if logical == 0 {
+				continue
+			}
+			origins, err := readBranchRestoreOrigins(ctx, bh, at, logical)
+			if err != nil {
+				return 0, err
+			}
+			return restoredForkRoot(dag, physical, logical, origins[0]), nil
 		}
-		return readPickPhysicalLogicalID(ctx, bh, path[i-1], types.BuildTS(times[i], 0))
+		return 0, nil
 	}
-	return rel.GetTableIdentity().LogicalID, nil
+	return source.logical, nil
 }
 
 func provePickRootCreatedAfterRestore(ctx context.Context, ses *Session, bh BackgroundExec, dag *databranchutils.DataBranchDAG,
