@@ -112,6 +112,7 @@ func TestDatabaseRoutineRestore(t *testing.T) {
 				exec(viewWriter, "create view v as select f_before() as id")
 				otherAccount := account + "_other"
 				exec(sys, "create account "+otherAccount+" admin_name 'root' identified by '111'")
+				waitCrossCN(t, writerCN, readerCN)
 				otherTenant := open(t, otherAccount+"#root#accountadmin", readerCN, "")
 				exec(writer, "create database other_db")
 				exec(otherTenant, "create database routine_db")
@@ -164,7 +165,8 @@ func TestDatabaseRoutineRestore(t *testing.T) {
 			}
 			restore := routineRestoreStatement(t, ctx, writer, account, "routine_db", tc.pitr, tc.account)
 			changeOutside()
-			assertRoutineRestore(t, ctx, writer, reader, restore, tc.falsifier, value, catalog, missing, checkOutside)
+			waitReader := func() { waitCrossCN(t, writerCN, readerCN) }
+			assertRoutineRestore(t, ctx, writer, reader, restore, tc.falsifier, waitReader, value, catalog, missing, checkOutside)
 		})
 	}
 	for _, pitr := range []bool{false, true} {
@@ -246,6 +248,7 @@ func TestDatabaseRoutineRestore(t *testing.T) {
 						execSQLRequire(t, ctx, sys, "drop snapshot "+point)
 					}
 					_, err := writer.ExecContext(ctx, restore)
+					waitCrossCN(t, writerCN, readerCN)
 					var id int
 					if test.wantError == "" {
 						require.NoError(t, err)
@@ -301,7 +304,7 @@ func routineRestoreStatement(t *testing.T, ctx context.Context, writer *sql.DB, 
 
 func assertRoutineRestore(
 	t *testing.T, ctx context.Context, writer, reader *sql.DB, restore string, falsifier bool,
-	value func(*sql.DB, string, any), catalog func(string, string), missing func(string, string), checkOutside func(),
+	waitReader func(), value func(*sql.DB, string, any), catalog func(string, string), missing func(string, string), checkOutside func(),
 ) {
 	t.Helper()
 	for _, stmt := range []string{
@@ -319,6 +322,7 @@ func assertRoutineRestore(
 	const functions = "mo_user_defined_function"
 
 	if falsifier {
+		waitReader()
 		var afterID uint64
 		require.NoError(t, reader.QueryRowContext(ctx,
 			"select function_id from mo_catalog.mo_user_defined_function where db = 'routine_db' and name = 'f_after'").Scan(&afterID))
@@ -349,6 +353,7 @@ func assertRoutineRestore(
 		checkRollback()
 		for range 2 {
 			execSQLRequire(t, ctx, writer, restore)
+			waitReader()
 			assertRestoredRoutineValues(reader, tableRows, value, catalog, missing)
 			value(reader, "select id from routine_db.v", 1)
 			value(reader, fmt.Sprintf("select count(*) from mo_catalog.mo_function_revisions where function_id = %d", afterID), 0)
@@ -358,6 +363,7 @@ func assertRoutineRestore(
 		return
 	}
 	execSQLRequire(t, ctx, writer, restore)
+	waitReader()
 	assertRestoredRoutineValues(reader, tableRows, value, catalog, missing)
 }
 
