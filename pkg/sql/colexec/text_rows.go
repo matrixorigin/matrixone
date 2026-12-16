@@ -85,71 +85,71 @@ type stringSelection struct {
 	split            *stringSplit
 }
 
-func (e *FunctionExpressionExecutor) bindTextRows(expr *plan.Expr) {
-	fn := expr.GetF()
-	binary := types.StaticStringDomain(e.resultType) == types.StringDomainBinary
-	switch e.fid {
+func (expr *FunctionExpressionExecutor) bindTextRows(planExpr *plan.Expr) {
+	fn := planExpr.GetF()
+	binary := types.StaticStringDomain(expr.resultType) == types.StringDomainBinary
+	switch expr.fid {
 	case function.COALESCE, function.CASE:
 		if !binary {
 			return
 		}
 		first := 0
-		if e.fid == function.CASE {
+		if expr.fid == function.CASE {
 			var forward bool
-			first, _, forward = function.SelectedStringArgument(expr, e.fid)
+			first, _, forward = function.SelectedStringArgument(planExpr, expr.fid)
 			if !forward {
 				return
 			}
 		}
 		for i := first; i < len(fn.Args); i++ {
 			text := function.TextRowSource(fn.Args[i])
-			if _, ok := executorTextRows(e.parameterExecutor[i]); !text && !ok {
+			if _, ok := executorTextRows(expr.parameterExecutor[i]); !text && !ok {
 				continue
 			}
-			if e.textRows == nil {
-				e.textRows = &stringSelection{source: -1, forward: true, textArms: make([]bool, len(fn.Args))}
+			if expr.textRows == nil {
+				expr.textRows = &stringSelection{source: -1, forward: true, textArms: make([]bool, len(fn.Args))}
 			}
-			e.textRows.textArms[i] = text
+			expr.textRows.textArms[i] = text
 		}
 	default:
-		i, consume, forward := function.SelectedStringArgument(expr, e.fid)
-		if e.fid == function.CAST && !fn.SyntaxExplicitCast && int32(e.overloadID) == 0 && binary {
+		i, consume, forward := function.SelectedStringArgument(planExpr, expr.fid)
+		if expr.fid == function.CAST && !fn.SyntaxExplicitCast && int32(expr.overloadID) == 0 && binary {
 			i, forward = 0, true
 		}
-		if i < 0 || i >= len(e.parameterExecutor) || types.StaticStringDomain(e.parameterTypes[i]) != types.StringDomainBinary {
+		if i < 0 || i >= len(expr.parameterExecutor) || types.StaticStringDomain(expr.parameterTypes[i]) != types.StringDomainBinary {
 			return
 		}
-		if _, ok := executorTextRows(e.parameterExecutor[i]); ok {
-			e.textRows = &stringSelection{source: i, consume: consume, forward: forward}
+		if _, ok := executorTextRows(expr.parameterExecutor[i]); ok {
+			expr.textRows = &stringSelection{source: i, consume: consume, forward: forward}
 		}
 	}
 }
 
-func (e *FunctionExpressionExecutor) armRows(i int) textRows {
-	if e.textRows.textArms[i] {
+func (expr *FunctionExpressionExecutor) armRows(i int) textRows {
+	if expr.textRows.textArms[i] {
 		return textRows{all: true}
 	}
-	r, _ := executorTextRows(e.parameterExecutor[i])
+	r, _ := executorTextRows(expr.parameterExecutor[i])
 	return r
 }
 
 // recordTextArm marks the chosen non-NULL values from an operand.
-func (e *FunctionExpressionExecutor) recordTextArm(i int, chosen *bitmap.Bitmap, n int) error {
-	s := e.textRows
-	if s == nil || chosen.IsEmpty() || e.parameterResults[i].IsConstNull() {
+func (expr *FunctionExpressionExecutor) recordTextArm(i int, chosen *bitmap.Bitmap, n int) error {
+	s := expr.textRows
+	if s == nil || chosen.IsEmpty() || expr.parameterResults[i].IsConstNull() {
 		return nil
 	}
-	child := e.armRows(i)
+	child := expr.armRows(i)
 	if !child.all && child.mask == nil {
 		return nil
 	}
 	if s.rows.mask == nil {
-		if err := s.selected.InitWithSize(int64(n), e.m); err != nil {
+		if err := s.selected.InitWithSize(int64(n), expr.m); err != nil {
 			return err
 		}
 		s.rows.mask = &s.selected
 	}
-	nulls := e.parameterResults[i].GetNulls()
+	nulls := expr.parameterResults[i].GetNulls()
 	for w := 0; w < s.selected.NumWords(); w++ {
 		picked := chosen.Word(w)
 		// remaining_before & ~remaining_after == remaining_before & ~nulls.
@@ -199,12 +199,12 @@ func textViewType(typ types.Type) types.Type {
 
 // Only the kernel sees the text view. The output OID also controls byte
 // limits in the padding, INSERT and QUOTE kernels.
-func (e *FunctionExpressionExecutor) runTextKernel(params []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, n int) error {
-	e.publishArgumentIsBin(result)
+func (expr *FunctionExpressionExecutor) runTextKernel(params []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, n int) error {
+	expr.publishArgumentIsBin(result)
 	if result.ArgumentIsBin(0) {
-		saved := e.argumentIsBin[0]
-		defer func() { e.argumentIsBin[0] = saved }()
-		e.argumentIsBin[0] = false
+		saved := expr.argumentIsBin[0]
+		defer func() { expr.argumentIsBin[0] = saved }()
+		expr.argumentIsBin[0] = false
 	}
 	input := params[0]
 	view := *input
@@ -217,33 +217,33 @@ func (e *FunctionExpressionExecutor) runTextKernel(params []*vector.Vector, resu
 		params[0] = input
 		out.SetType(typ)
 	}()
-	return e.evalFn(params, result, proc, n)
+	return expr.evalFn(params, result, proc, n)
 }
 
 // The parent selection has already been gathered. Translate its physical
 // positions once, then split only the kernel arguments, never their executors.
-func (e *FunctionExpressionExecutor) evalStringKernel(params []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, n int, active *bitmap.Bitmap) error {
-	s := e.textRows
-	r, _ := executorTextRows(e.parameterExecutor[s.source])
+func (expr *FunctionExpressionExecutor) evalStringKernel(params []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, n int, active *bitmap.Bitmap) error {
+	s := expr.textRows
+	r, _ := executorTextRows(expr.parameterExecutor[s.source])
 	if s.forward {
 		s.rows = r
 	}
 	if !s.consume || !r.all && (r.mask == nil || r.mask.IsEmpty()) {
-		return e.evalFn(params, result, proc, n)
+		return expr.evalFn(params, result, proc, n)
 	}
 	if r.all || active == nil && r.mask.Count() == n {
-		return e.runTextKernel(params, result, proc, n)
+		return expr.runTextKernel(params, result, proc, n)
 	}
 	if s.split == nil {
 		s.split = &stringSplit{
-			textResult:   vector.NewFunctionResultWrapper(e.resultType, e.m),
-			binaryResult: vector.NewFunctionResultWrapper(e.resultType, e.m),
+			textResult:   vector.NewFunctionResultWrapper(expr.resultType, expr.m),
+			binaryResult: vector.NewFunctionResultWrapper(expr.resultType, expr.m),
 		}
 	}
 	x := s.split
 	mask := r.mask
 	if active != nil {
-		if err := x.text.InitWithSize(int64(n), e.m); err != nil {
+		if err := x.text.InitWithSize(int64(n), expr.m); err != nil {
 			return err
 		}
 		it := active.IteratorValue()
@@ -254,38 +254,38 @@ func (e *FunctionExpressionExecutor) evalStringKernel(params []*vector.Vector, r
 		}
 		mask = &x.text
 		if mask.IsEmpty() {
-			return e.evalFn(params, result, proc, n)
+			return expr.evalFn(params, result, proc, n)
 		}
 		if mask.Count() == n {
-			return e.runTextKernel(params, result, proc, n)
+			return expr.runTextKernel(params, result, proc, n)
 		}
 	}
-	if err := x.binary.InitWith(mask, e.m); err != nil {
+	if err := x.binary.InitWith(mask, expr.m); err != nil {
 		return err
 	}
 	x.binary.Negate()
-	text, err := x.gather.gather(e, params, mask)
+	text, err := x.gather.gather(expr, params, mask)
 	if err != nil {
 		return err
 	}
 	if err = x.textResult.PreExtendAndReset(mask.Count()); err != nil {
 		return err
 	}
-	if err = e.runTextKernel(text, x.textResult, proc, mask.Count()); err != nil {
+	if err = expr.runTextKernel(text, x.textResult, proc, mask.Count()); err != nil {
 		return err
 	}
-	bin, err := x.gather.gather(e, params, &x.binary)
+	bin, err := x.gather.gather(expr, params, &x.binary)
 	if err != nil {
 		return err
 	}
 	if err = x.binaryResult.PreExtendAndReset(x.binary.Count()); err != nil {
 		return err
 	}
-	e.publishArgumentIsBin(x.binaryResult)
-	if err = e.evalFn(bin, x.binaryResult, proc, x.binary.Count()); err != nil {
+	expr.publishArgumentIsBin(x.binaryResult)
+	if err = expr.evalFn(bin, x.binaryResult, proc, x.binary.Count()); err != nil {
 		return err
 	}
-	return mergeMaskedVectors(result.GetResultVector(), x.textResult.GetResultVector(), x.binaryResult.GetResultVector(), mask, n, e.m)
+	return mergeMaskedVectors(result.GetResultVector(), x.textResult.GetResultVector(), x.binaryResult.GetResultVector(), mask, n, expr.m)
 }
 
 func mergeMaskedVectors(dst, textVec, binVec *vector.Vector, textMask *bitmap.Bitmap, length int, mp *mpool.MPool) error {
