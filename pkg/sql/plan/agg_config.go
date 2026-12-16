@@ -179,13 +179,16 @@ func AggregateCallArgs(fn *plan.Function) []*plan.Expr {
 }
 
 // aggregateConfigOrdersInput reports whether an aggregate's configuration
-// orders its input: a GROUP_CONCAT ORDER BY, or a percentile's WITHIN GROUP.
+// orders its input: a GROUP_CONCAT or user-defined aggregate ORDER BY, or a
+// percentile's WITHIN GROUP.
 func aggregateConfigOrdersInput(fn *plan.Function) bool {
 	switch k := fn.GetAggConfig().GetKind().(type) {
 	case *plan.AggregateConfig_GroupConcat:
 		return k.GroupConcat.ConcatArgCount > 0
 	case *plan.AggregateConfig_Percentile:
 		return k.Percentile.WithinGroup
+	case *plan.AggregateConfig_Uda:
+		return len(k.Uda.Order) != 0
 	}
 	return false
 }

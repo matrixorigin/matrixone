@@ -22,10 +22,11 @@ import (
 
 func TestAggregateTraits(t *testing.T) {
 	orderSensitive := map[int64]bool{
-		AggIdOfGroupConcat: true, AggIdOfJsonArrayAgg: true, AggIdOfJsonObjectAgg: true,
+		AggIdOfGroupConcat: true, AggIdOfJsonArrayAgg: true, AggIdOfJsonObjectAgg: true, AggIdOfUda: true,
 	}
 	singleStage := map[int64]bool{
 		AggIdOfPercentileCont: true, AggIdOfPercentileDisc: true, AggIdOfQuantileExactWeighted: true,
+		AggIdOfUda: true,
 	}
 	windowMode := map[int64]WindowMode{
 		AggIdOfCountStar: WindowFullPartition, AggIdOfCountColumn: WindowFullPartition,
@@ -35,6 +36,7 @@ func TestAggregateTraits(t *testing.T) {
 		AggIdOfMedian: WindowAllPartitions, AggIdOfApproxPercentile: WindowAllPartitions,
 		AggIdOfPercentileCont: WindowAllPartitions, AggIdOfPercentileDisc: WindowAllPartitions,
 		AggIdOfQuantileExactWeighted: WindowAllPartitions,
+		AggIdOfUda:                   WindowFullPartition,
 	}
 	for id, traits := range aggregateTraits {
 		require.Equal(t, orderSensitive[id], traits.OrderSensitive, "aggregate %d", id)
@@ -45,7 +47,7 @@ func TestAggregateTraits(t *testing.T) {
 	}
 
 	// Window functions that are not aggregates, and aggregates without an
-	// entry (a UDA, the internal COUNT of NULL rows), get the traits that
+	// entry (the internal COUNT of NULL rows), get the traits that
 	// keep a plan correct: input order kept, one stage, no merged DISTINCT,
 	// per-row window state.
 	for _, id := range []int64{-1, 0, AggIdOfCountNullRows, WinIdOfRank, 1 << 62} {

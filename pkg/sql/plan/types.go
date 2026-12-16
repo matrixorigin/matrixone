@@ -1262,7 +1262,11 @@ type BindContext struct {
 
 	groupByAst          map[string]int32
 	groupByCanonicalAst map[string]int32
-	groupByParamAst     map[string]int32
+	// callValues holds the values of each N-value call whose f(x).k was
+	// bound in this block, by the call's AST key: a whole f(x) later in the
+	// block is then the row of its values without binding f(x) to learn them.
+	callValues      map[string][]function.ReturnValue
+	groupByParamAst map[string]int32
 	// sampleGroupByAst retains the logical identity of stable GROUP BY
 	// literals removed from the physical key. SAMPLE must still reject those
 	// expressions even though ordinary projection binding should see literals.

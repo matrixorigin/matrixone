@@ -15,7 +15,6 @@
 package aggexec
 
 import (
-	"bytes"
 	"fmt"
 	"math"
 	"math/big"
@@ -339,9 +338,9 @@ func testNarrowDenseMatchesFill(
 			errs = append(errs, countedExec.(Int64DecimalFiller).BatchFillInt64(offset, groups, vals, &counts))
 		}
 	}
-	var want bytes.Buffer
+	var want [][]byte
 	if scalarErr == nil {
-		require.NoError(t, scalar.SaveIntermediateResultOfChunk(0, &want))
+		want = partialBytes(t, scalar, 0, mp)
 	}
 	for i, exec := range execs {
 		if scalarErr != nil {
@@ -349,9 +348,7 @@ func testNarrowDenseMatchesFill(
 			continue
 		}
 		require.NoError(t, errs[i])
-		var got bytes.Buffer
-		require.NoError(t, exec.SaveIntermediateResultOfChunk(0, &got))
-		require.Equal(t, want.Bytes(), got.Bytes(), "exec %d", i)
+		require.Equal(t, want, partialBytes(t, exec, 0, mp), "exec %d", i)
 	}
 }
 
@@ -381,12 +378,9 @@ func TestNarrowDenseCountStar(t *testing.T) {
 		var counts [RowCountSlots]int64
 		require.True(t, CountGroupRows(&counts, groups))
 		require.NoError(t, counted.(RowCountFiller).BatchFillCounted(0, groups, nil, &counts))
-		var want bytes.Buffer
-		require.NoError(t, scalar.SaveIntermediateResultOfChunk(0, &want))
+		want := partialBytes(t, scalar, 0, mp)
 		for _, exec := range []AggFuncExec{batch, counted} {
-			var got bytes.Buffer
-			require.NoError(t, exec.SaveIntermediateResultOfChunk(0, &got))
-			require.Equal(t, want.Bytes(), got.Bytes(), "groups=%d %p", groupCount, exec)
+			require.Equal(t, want, partialBytes(t, exec, 0, mp), "groups=%d %p", groupCount, exec)
 		}
 		scalar.Free()
 		batch.Free()
@@ -445,10 +439,8 @@ func TestCountColumnCounted(t *testing.T) {
 				var counts [RowCountSlots]int64
 				require.True(t, CountGroupRows(&counts, groups))
 				require.NoError(t, counted.(RowCountFiller).BatchFillCounted(0, groups, vecs, &counts))
-				var want, got bytes.Buffer
-				require.NoError(t, batch.SaveIntermediateResultOfChunk(0, &want))
-				require.NoError(t, counted.SaveIntermediateResultOfChunk(0, &got))
-				require.Equal(t, want.Bytes(), got.Bytes(), "agg=%d groups=%d %s", aggID, groupCount, mode)
+				require.Equal(t, partialBytes(t, batch, 0, mp), partialBytes(t, counted, 0, mp),
+					"agg=%d groups=%d %s", aggID, groupCount, mode)
 				batch.Free()
 				counted.Free()
 				vec.Free(mp)

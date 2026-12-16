@@ -16,8 +16,8 @@ package group
 
 import (
 	"context"
-	"io"
 	"math"
+	"slices"
 
 	"github.com/matrixorigin/matrixone/pkg/common/hashmap"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -169,73 +169,108 @@ func (group *Group) Prepare(proc *process.Process) (err error) {
 	return nil
 }
 
+// hashKeyExprs are the expressions of the Group's hash keys.
+func (group *Group) hashKeyExprs() []*plan.Expr {
+	if len(group.GroupByHashKey) == 0 {
+		return group.GroupBy
+	}
+	exprs := make([]*plan.Expr, len(group.GroupByHashKey))
+	for i, idx := range group.GroupByHashKey {
+		exprs[i] = group.GroupBy[idx]
+	}
+	return exprs
+}
+
+// PartialHashMode is the hash mode and key nullability of the Group's
+// partial results. The MergeGroup that takes them is given these values.
+func (group *Group) PartialHashMode() (int32, bool) {
+	mtyp, _, nullable := group.hashMode()
+	return mtyp, nullable
+}
+
+// hashMode returns the Group's hash mode, key width and key nullability: H0
+// without hash keys, H8 when fixed-length keys fit in eight bytes, and HStr
+// otherwise. A rolled-up key is a NULL constant even when its expression is
+// NOT NULL.
+func (group *Group) hashMode() (mtyp int32, keyWidth int32, nullable bool) {
+	keys := group.hashKeyExprs()
+	nullable = group.ProducesGroupingSets()
+	for _, expr := range keys {
+		nullable = nullable || !expr.Typ.NotNullable
+	}
+	compactHashKey := true
+	for _, expr := range keys {
+		if types.T(expr.Typ.Id).FixedLength() < 0 {
+			// IntHashMap has one eight-byte slot per key and cannot encode
+			// field boundaries for variable-length composite keys. Keep all
+			// variable-length keys on the length-delimited HStr codec, even
+			// when their declared width happens to fit in eight bytes.
+			compactHashKey = false
+		}
+		width := GetKeyWidth(types.T(expr.Typ.Id), expr.Typ.Width, nullable)
+		// Width only selects the hash-key codec. A LONGTEXT key plus its
+		// NULL marker already exceeds int32; wrapping a composite width can
+		// misclassify real keys as H0 or H8. Saturate wide estimates
+		// while preserving exact widths for the eight-byte fast path.
+		if width < 0 || width > math.MaxInt32-int(keyWidth) {
+			keyWidth = math.MaxInt32
+		} else {
+			keyWidth += int32(width)
+		}
+	}
+	switch {
+	case len(keys) == 0:
+		mtyp = H0
+	case compactHashKey && keyWidth <= 8:
+		mtyp = H8
+	default:
+		mtyp = HStr
+	}
+	return mtyp, keyWidth, nullable
+}
+
 func (group *Group) prepareGroupAndAggArg(proc *process.Process) (err error) {
-	if len(group.ctr.groupByEvaluate.Executor) == len(group.GroupBy) {
+	needMakeAggArg := true
+	if len(group.ctr.aggArgEvaluate) == len(group.ctr.aggExprs) {
+		needMakeAggArg = false
+		for i := range group.ctr.aggArgEvaluate {
+			if len(group.ctr.aggArgEvaluate[i].Vec) != len(group.ctr.aggExprs[i].GetArgExpressions()) {
+				needMakeAggArg = true
+				break
+			}
+		}
+	}
+	// The keys and the aggregate arguments share their value picks f(x).k,
+	// so they are built together.
+	if !needMakeAggArg && len(group.ctr.groupByEvaluate.Executor) == len(group.GroupBy) {
 		group.ctr.groupByEvaluate.ResetForNextQuery()
+		for i := range group.ctr.aggArgEvaluate {
+			group.ctr.aggArgEvaluate[i].ResetForNextQuery()
+		}
+		group.ctr.aggArgShared.ResetForNextQuery()
 	} else {
-		// calculate the key width and key nullable, and hash table type.
-		// A rolled-up key is a NULL constant even when its expression is NOT NULL.
-		group.ctr.keyWidth, group.ctr.keyNullable = 0, group.ProducesGroupingSets()
-		hashKeyCount := len(group.GroupBy)
-		if len(group.GroupByHashKey) > 0 {
-			hashKeyCount = len(group.GroupByHashKey)
-		}
-		compactHashKey := true
-		for i := 0; i < hashKeyCount; i++ {
-			exprIdx := i
-			if len(group.GroupByHashKey) > 0 {
-				exprIdx = int(group.GroupByHashKey[i])
+		needMakeAggArg = true
+		exprs := slices.Clone(group.GroupBy)
+		for i, ag := range group.ctr.aggExprs {
+			if group.ctr.aggPlan.ArgumentSource(i) == i {
+				exprs = append(exprs, ag.GetArgExpressions()...)
 			}
-			group.ctr.keyNullable = group.ctr.keyNullable ||
-				!group.GroupBy[exprIdx].Typ.NotNullable
 		}
-		for i := 0; i < hashKeyCount; i++ {
-			exprIdx := i
-			if len(group.GroupByHashKey) > 0 {
-				exprIdx = int(group.GroupByHashKey[i])
-			}
-			expr := group.GroupBy[exprIdx]
+		group.ctr.valuePicks = colexec.BindValuePicks(exprs...)
+		for _, expr := range group.hashKeyExprs() {
 			if expr.Typ.Id == int32(types.T_tuple) {
 				return moerr.NewInternalErrorNoCtx("tuple is not supported as group by column")
 			}
-			if types.T(expr.Typ.Id).FixedLength() < 0 {
-				// IntHashMap has one eight-byte slot per key and cannot encode
-				// field boundaries for variable-length composite keys. Keep all
-				// variable-length keys on the length-delimited HStr codec, even
-				// when their declared width happens to fit in eight bytes.
-				compactHashKey = false
-			}
-			width := GetKeyWidth(types.T(expr.Typ.Id), expr.Typ.Width, group.ctr.keyNullable)
-			// Width only selects the hash-key codec. A LONGTEXT key plus its
-			// NULL marker already exceeds int32; wrapping a composite width can
-			// misclassify real keys as H0 or H8. Saturate wide estimates
-			// while preserving exact widths for the eight-byte fast path.
-			if width < 0 || width > math.MaxInt32-int(group.ctr.keyWidth) {
-				group.ctr.keyWidth = math.MaxInt32
-			} else {
-				group.ctr.keyWidth += int32(width)
-			}
 		}
-
-		if hashKeyCount == 0 {
-			group.ctr.mtyp = H0
-		} else if compactHashKey && group.ctr.keyWidth <= 8 {
-			group.ctr.mtyp = H8
-		} else {
-			group.ctr.mtyp = HStr
-		}
-		// HStr is the v78 length-delimited partial grammar. During a rolling
-		// upgrade, an old coordinator can still send this new worker a plan that
-		// expects the historical H8 producer behavior. Keep that legacy wire until
-		// the shared rollout gate reaches v78; the planner prevents new plans from
-		// creating a new short-varlen remote boundary before then.
+		group.ctr.mtyp, group.ctr.keyWidth, group.ctr.keyNullable = group.hashMode()
 
 		// create group by evaluate
 		group.ctr.groupByEvaluate.Free()
-		group.ctr.groupByEvaluate, err = colexec.MakeEvalVectorWithAllocation(
+		group.ctr.groupByEvaluate, err = colexec.MakeEvalVectorSharingValues(
 			proc,
 			group.GroupBy,
 			group.ctr.expressionAllocation,
+			group.ctr.valuePicks,
 		)
 		if err != nil {
 			return err
@@ -260,22 +295,6 @@ func (group *Group) prepareGroupAndAggArg(proc *process.Process) (err error) {
 		}
 	}
 
-	needMakeAggArg := true
-	if len(group.ctr.aggArgEvaluate) == len(group.ctr.aggExprs) {
-		needMakeAggArg = false
-		for i := range group.ctr.aggArgEvaluate {
-			if len(group.ctr.aggArgEvaluate[i].Vec) != len(group.ctr.aggExprs[i].GetArgExpressions()) {
-				needMakeAggArg = true
-				break
-			} else {
-				group.ctr.aggArgEvaluate[i].ResetForNextQuery()
-			}
-		}
-		if !needMakeAggArg {
-			group.ctr.aggArgShared.ResetForNextQuery()
-		}
-	}
-
 	if needMakeAggArg {
 		for i := range group.ctr.aggArgEvaluate {
 			group.ctr.aggArgEvaluate[i].Free()
@@ -295,10 +314,11 @@ func (group *Group) prepareGroupAndAggArg(proc *process.Process) (err error) {
 				})
 				continue
 			}
-			e, err := colexec.MakeEvalVectorWithAllocation(
+			e, err := colexec.MakeEvalVectorSharingValues(
 				proc,
 				ag.GetArgExpressions(),
 				group.ctr.expressionAllocation,
+				group.ctr.valuePicks,
 			)
 			if err != nil {
 				return err
@@ -1412,40 +1432,6 @@ func (group *Group) outputOneBatch(proc *process.Process) (vm.CallResult, error)
 	}
 }
 
-// pooledWriter is an io.Writer over memory allocated from mp, for partial
-// results written without an allocation account. detach hands the bytes to a
-// new owner; free releases whatever was not detached.
-type pooledWriter struct {
-	mp   *mpool.MPool
-	data []byte
-}
-
-func (w *pooledWriter) Write(p []byte) (int, error) {
-	n := len(w.data)
-	if n+len(p) > cap(w.data) {
-		grown, err := w.mp.Grow(w.data, n+len(p), true)
-		if err != nil {
-			return 0, err
-		}
-		w.data = grown
-	}
-	w.data = append(w.data[:n], p...)
-	return len(p), nil
-}
-
-func (w *pooledWriter) detach() []byte {
-	data := w.data
-	w.data = nil
-	return data
-}
-
-func (w *pooledWriter) free() {
-	if cap(w.data) != 0 {
-		w.mp.Free(w.data)
-	}
-	w.data = nil
-}
-
 func (group *Group) getNextIntermediateResult(proc *process.Process) (vm.CallResult, bool, error) {
 	// the groupby batches are now in groupbybatches, partial agg result is in agglist.
 	// now, we need to stream the partial results in the group by batch as aggs.
@@ -1459,51 +1445,17 @@ func (group *Group) getNextIntermediateResult(proc *process.Process) (vm.CallRes
 
 	batch := group.ctr.groupByBatches[curr]
 
-	// XXX: Serialize chunk of aggList entries to batch.
-	// This is also a pretty bad design, we would really like to
-	// dump group state to a vector and put the vector into the batch.
-	// But well,
-	var (
-		pooled    = pooledWriter{mp: proc.Mp()}
-		accounted *mpool.AccountedBuffer
-		writer    io.Writer = &pooled
-	)
-	defer pooled.free()
-	if group.ctr.allocationAccount != nil {
-		var err error
-		accounted, err = mpool.NewAccountedBuffer(
-			proc.Mp(),
-			group.ctr.allocationAccount,
-			mpool.AllocationOwnerGroup,
-			GroupAllocationSitePartialOutput,
-		)
-		if err != nil {
-			return vm.CancelResult, false, err
-		}
-		defer accounted.Free()
-		writer = accounted
-	}
-	if err := types.WriteInt32(writer, group.ctr.mtyp); err != nil {
-		return vm.CancelResult, false, err
-	}
-	if err := writeSpillBool(writer, group.ctr.keyNullable); err != nil {
-		return vm.CancelResult, false, err
-	}
-	nAggs := int32(len(group.ctr.aggList))
-	if err := types.WriteInt32(writer, nAggs); err != nil {
-		return vm.CancelResult, false, err
-	}
+	// The aggregates' states follow the group keys as columns, one row per
+	// group (RFC section 2.2). The batch owns them, as it owns the keys.
+	mp := group.ctr.groupByMP()
 	for _, ag := range group.ctr.aggList {
-		if err := ag.SaveIntermediateResultOfChunk(curr, writer); err != nil {
+		first := len(batch.Vecs)
+		for _, typ := range ag.PartialTypes() {
+			batch.Vecs = append(batch.Vecs, vector.NewVec(typ, mp))
+		}
+		if err := ag.PartialColumns(curr, batch.Vecs[first:], mp); err != nil {
 			return vm.CancelResult, false, err
 		}
-	}
-	if accounted != nil {
-		if err := batch.SetAccountedExtraBuffer(accounted); err != nil {
-			return vm.CancelResult, false, err
-		}
-	} else {
-		batch.AdoptExtraBuf(pooled.mp, pooled.detach())
 	}
 
 	res := vm.NewCallResult()
