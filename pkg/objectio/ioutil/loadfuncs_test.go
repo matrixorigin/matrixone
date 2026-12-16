@@ -30,6 +30,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/fileservice/fscache"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
+	"github.com/matrixorigin/matrixone/pkg/perfcounter"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/util/toml"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
@@ -459,8 +460,9 @@ func TestLoadColumnsDataIntoSelectedRowsUsesHotSealedCache(t *testing.T) {
 	// selected-row materialization path.
 	warmMP := mpool.MustNewZero()
 	warm := newDestinations()
+	warmCtx, coldReads := perfcounter.WithScanReadStats(ctx)
 	deleteMask, _, err := LoadColumnsDataInto(
-		ctx,
+		warmCtx,
 		[]uint16{0, 1, 2, 3},
 		typs,
 		fs,
@@ -476,14 +478,18 @@ func TestLoadColumnsDataIntoSelectedRowsUsesHotSealedCache(t *testing.T) {
 	freeDestinations(warm, warmMP)
 	require.Zero(t, warmMP.CurrNB())
 	mpool.DeleteMPool(warmMP)
+	require.Positive(t, coldReads.Load(perfcounter.DecompressNS))
+	require.Positive(t, coldReads.Load(perfcounter.DecompressedBytes))
+	require.Positive(t, coldReads.Load(perfcounter.MaterializeNS))
 
 	queryMP, err := mpool.NewMPool(t.Name(), 1<<20, mpool.NoFixed)
 	require.NoError(t, err)
 	defer mpool.DeleteMPool(queryMP)
 	sels := []int64{0, 7, 511, 1024, 2047, 4096, 6143, 7001, 8000, 8191}
 	selected := newDestinations()
+	hotCtx, hotReads := perfcounter.WithScanReadStats(ctx)
 	deleteMask, fromCache, err := LoadColumnsDataInto(
-		ctx,
+		hotCtx,
 		[]uint16{0, 1, 2, 3},
 		typs,
 		fs,
@@ -497,6 +503,9 @@ func TestLoadColumnsDataIntoSelectedRowsUsesHotSealedCache(t *testing.T) {
 	require.NoError(t, err)
 	deleteMask.Release()
 	require.True(t, fromCache)
+	require.Positive(t, hotReads.Load(perfcounter.MemoryCacheReadNS))
+	require.Positive(t, hotReads.Load(perfcounter.MaterializeNS))
+	require.Zero(t, hotReads.Load(perfcounter.DecompressedBytes))
 	require.Equal(t, len(sels), selected[0].Length())
 	ids := vector.MustFixedColWithTypeCheck[int32](selected[0])
 	keys := vector.MustFixedColWithTypeCheck[int32](selected[1])
