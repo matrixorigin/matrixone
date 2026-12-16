@@ -706,10 +706,10 @@ func TestRewriteCheckpointPreservesSparseAndNonMonotonicDataObjects(t *testing.T
 		wantMaxSeqnum     uint16
 		// Per-column rows before filtering (4 rows: row 1 aborted, row 3 > backupTS).
 		// Surviving rows are row 0 (PK=30) and row 2 (PK=20), sorted to PK=[20, 30].
-		colRows     [][]int64
-		wantBySeq   map[uint16][]int64
-		wantPKMin   int64
-		wantPKMax   int64
+		colRows   [][]int64
+		wantBySeq map[uint16][]int64
+		wantPKMin int64
+		wantPKMax int64
 	}{
 		{
 			name:              "sparse dropped column",
