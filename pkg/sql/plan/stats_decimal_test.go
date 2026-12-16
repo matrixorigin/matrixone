@@ -119,12 +119,12 @@ func TestCalcSelectivityByMinMaxForDecimal(t *testing.T) {
 	t.Run("greater than or equal", func(t *testing.T) {
 		// Column: l_quantity range [1.0, 50.0]
 		// Filter: l_quantity >= 5.0
-		// Expected: (50 - 5 + 1) / (50 - 1) = 46/49 ≈ 0.939
+		// Expected: the proportion of the domain kept, (50 - 5) / (50 - 1) = 45/49 ≈ 0.918
 		expr := makeDecimalComparisonExpr(">=", 5.0, 2)
 
 		result := calcSelectivityByMinMaxForDecimal(">=", 1.0, 50.0, expr)
 
-		expected := (50.0 - 5.0 + 1) / (50.0 - 1.0)
+		expected := (50.0 - 5.0) / (50.0 - 1.0)
 		require.InDelta(t, expected, result, 0.01)
 		require.Greater(t, result, 0.9) // Should be close to 1
 	})
@@ -132,24 +132,24 @@ func TestCalcSelectivityByMinMaxForDecimal(t *testing.T) {
 	t.Run("less than or equal", func(t *testing.T) {
 		// Column: l_quantity range [1.0, 50.0]
 		// Filter: l_quantity <= 15.0
-		// Expected: (15 - 1 + 1) / (50 - 1) = 15/49 ≈ 0.306
+		// Expected: the proportion of the domain kept, (15 - 1) / (50 - 1) = 14/49 ≈ 0.286
 		expr := makeDecimalComparisonExpr("<=", 15.0, 2)
 
 		result := calcSelectivityByMinMaxForDecimal("<=", 1.0, 50.0, expr)
 
-		expected := (15.0 - 1.0 + 1) / (50.0 - 1.0)
+		expected := (15.0 - 1.0) / (50.0 - 1.0)
 		require.InDelta(t, expected, result, 0.01)
 	})
 
 	t.Run("between", func(t *testing.T) {
 		// Column: l_quantity range [1.0, 50.0]
 		// Filter: l_quantity BETWEEN 5.0 AND 15.0
-		// Expected: (15 - 5 + 1) / (50 - 1) = 11/49 ≈ 0.224
+		// Expected: a decimal(_, 2) holds multiples of 0.01, (15 - 5 + 0.01) / (50 - 1 + 0.01) ≈ 0.204
 		expr := makeDecimalBetweenExpr(5.0, 15.0, 2)
 
 		result := calcSelectivityByMinMaxForDecimal("between", 1.0, 50.0, expr)
 
-		expected := (15.0 - 5.0 + 1) / (50.0 - 1.0)
+		expected := (15.0 - 5.0 + 0.01) / (50.0 - 1.0 + 0.01)
 		require.InDelta(t, expected, result, 0.01)
 	})
 
@@ -287,22 +287,19 @@ func TestCalcSelectivityByMinMaxForDecimal(t *testing.T) {
 
 	t.Run("greater than (single >)", func(t *testing.T) {
 		// Test ">" (not ">=")
-		// Note: The current implementation treats ">" and ">=" the same
-		// Both use: (max - val1 + 1) / (max - min)
+		// ">" and ">=" keep the same proportion of a continuous domain: (max - val1) / (max - min)
 		expr := makeDecimalComparisonExpr(">", 5.0, 2)
 		result := calcSelectivityByMinMaxForDecimal(">", 1.0, 50.0, expr)
-		// Actual implementation uses same formula as >=
-		expected := (50.0 - 5.0 + 1) / (50.0 - 1.0)
+		expected := (50.0 - 5.0) / (50.0 - 1.0)
 		require.InDelta(t, expected, result, 0.01)
 	})
 
 	t.Run("less than (single <)", func(t *testing.T) {
 		// Test "<" (not "<=")
-		// Note: The current implementation treats "<" and "<=" the same
+		// "<" and "<=" keep the same proportion of a continuous domain: (val1 - min) / (max - min)
 		expr := makeDecimalComparisonExpr("<", 15.0, 2)
 		result := calcSelectivityByMinMaxForDecimal("<", 1.0, 50.0, expr)
-		// Actual implementation uses same formula as <=
-		expected := (15.0 - 1.0 + 1) / (50.0 - 1.0)
+		expected := (15.0 - 1.0) / (50.0 - 1.0)
 		require.InDelta(t, expected, result, 0.01)
 	})
 
@@ -480,9 +477,9 @@ func TestFractionalRangeSelectivityClipsToDomain(t *testing.T) {
 	}{
 		{name: "below domain", lower: 9.5, upper: 9.75, want: 1e-8},
 		{name: "above domain", lower: 20.5, upper: 20.75, want: 1e-8},
-		{name: "left overlap", lower: 5.5, upper: 12.25, want: 0.325},
-		{name: "right overlap", lower: 17.5, upper: 25.25, want: 0.35},
-		{name: "inside domain", lower: 12.5, upper: 14.25, want: 0.275},
+		{name: "left overlap", lower: 5.5, upper: 12.25, want: 0.225},
+		{name: "right overlap", lower: 17.5, upper: 25.25, want: 0.25},
+		{name: "inside domain", lower: 12.5, upper: 14.25, want: 0.175},
 		{name: "covers domain", lower: 5.5, upper: 25.25, want: 1},
 		{name: "reversed subunit range", lower: 12.5, upper: 12.25, want: 1e-8},
 	} {
@@ -496,7 +493,7 @@ func TestFractionalRangeSelectivityClipsToDomain(t *testing.T) {
 
 			for _, decimal128 := range []bool{false, true} {
 				expr := makeDecimalBetweenExpr(tc.lower, tc.upper, 2)
-				// Each endpoint owns its scale; neither column scale nor the other endpoint's scale applies.
+				// Each endpoint has a scale of its own; the column's, 2, is the scale its values have.
 				for i, value := range []float64{tc.lower, tc.upper} {
 					arg := expr.GetF().Args[i+1]
 					scale := int32(1 + 2*i)
@@ -514,7 +511,12 @@ func TestFractionalRangeSelectivityClipsToDomain(t *testing.T) {
 						arg.GetLit().Value = &plan.Literal_Decimal64Val{Decimal64Val: &plan.Decimal64{A: int64(dec)}}
 					}
 				}
-				require.InDelta(t, tc.want,
+				// A decimal range counts steps of the column's scale, 0.01.
+				want := tc.want
+				if want > 1e-8 && want < 1 {
+					want = (want*10 + 0.01) / (10 + 0.01)
+				}
+				require.InDelta(t, want,
 					calcSelectivityByMinMaxForDecimal("between", 10, 20, expr), 1e-12,
 					"decimal128=%t", decimal128)
 			}
@@ -676,8 +678,8 @@ func TestDecimalLiteralScaleBugScenario(t *testing.T) {
 			"BUG: Selectivity for 'l_quantity >= 5' should be >50%%, got %.6f", result)
 		require.Less(t, result, 1.0)
 
-		// More precise check
-		expected := (max - 5.0 + 1) / (max - min)
+		// More precise check: the proportion of the domain kept
+		expected := (max - 5.0) / (max - min)
 		require.InDelta(t, expected, result, 0.01,
 			"Expected selectivity %.4f, got %.4f", expected, result)
 	})

@@ -23,7 +23,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
-	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/fulltext2"
 	fulltext2runtime "github.com/matrixorigin/matrixone/pkg/fulltext2/plugin/runtime"
 	"github.com/matrixorigin/matrixone/pkg/fulltext2/tokenfilter"
@@ -159,18 +158,11 @@ func buildAndRegisterCDC(ctx compileplugin.CompileContext, storeDef, metaDef, ig
 			}
 		}
 	}
-	// buildFromSource clears the prior tag=0 bases (idempotent) and rebuilds them.
+	// buildFromSource clears the prior tag=0 bases (idempotent), rebuilds them, and
+	// validates ignored-row bounds (MAX_BAD_RECORDS and all-bad) inside the single-instance
+	// fulltext2_create TVF without rescanning the source table.
 	if err := buildFromSource(ctx, storeDef, metaDef, origTable, db, ignoredDef); err != nil {
 		return err
-	}
-	if ignoredDef != nil {
-		rows, err := countTextRows(ctx, storeDef, origTable, db)
-		if err != nil {
-			return err
-		}
-		if err = compileplugin.CheckIgnoredRows(ctx, ignoredDef, db, rows); err != nil {
-			return err
-		}
 	}
 	sinkerType := ctx.SinkerTypeFromAlgo(catalog.MoIndexFullText2Algo.ToString())
 	if err := ctx.DropIndexCdcTask(origTable, db, origTable.Name, storeDef.IndexName); err != nil {
@@ -180,28 +172,6 @@ func buildAndRegisterCDC(ctx compileplugin.CompileContext, storeDef, metaDef, ig
 		return err
 	}
 	return registerFulltext2Idxcron(ctx, storeDef, db, origTable)
-}
-
-// countTextRows returns the number of source rows with an indexed column that is not NULL.
-func countTextRows(ctx compileplugin.CompileContext, storeDef *plan.IndexDef, origTable *plan.TableDef, db string) (int64, error) {
-	conds := make([]string, 0, len(storeDef.Parts))
-	for _, p := range storeDef.Parts {
-		conds = append(conds, sqlquote.Ident(p)+" IS NOT NULL")
-	}
-	rs, err := ctx.RunSqlWithResult(fmt.Sprintf("SELECT COUNT(*) FROM %s WHERE %s",
-		sqlquote.QualifiedIdent(db, origTable.Name), strings.Join(conds, " OR ")))
-	if err != nil {
-		return 0, err
-	}
-	defer rs.Close()
-	var n int64
-	rs.ReadRows(func(rows int, cols []*vector.Vector) bool {
-		if rows > 0 {
-			n = vector.GetFixedAtNoTypeCheck[int64](cols[0], 0)
-		}
-		return false
-	})
-	return n, nil
 }
 
 // DefaultMaxIndexCapacity caps each tag=0 sub-index's doc count when the
