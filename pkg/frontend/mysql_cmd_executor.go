@@ -5328,6 +5328,20 @@ func nextSQLModeStatementInput(
 	return newSQLStatementInput(input, first), next, nil
 }
 
+// dispatchNextSQLModeStatementInput marks the next statement as a question
+// before parsing it. A SQL mode change in an earlier statement can make this
+// parse fail, but MySQL still counts the reached statement attempt.
+func dispatchNextSQLModeStatementInput(
+	ctx context.Context,
+	ses FeSession,
+	p *mysql.MySQLParser,
+	input *UserInput,
+	sql mysql.SQLContinuation,
+) (*UserInput, mysql.SQLContinuation, error) {
+	frontendQuestions.Add(1)
+	return nextSQLModeStatementInput(ctx, ses, p, input, sql)
+}
+
 func newSQLStatementInput(input *UserInput, sql string) *UserInput {
 	statementInput := *input
 	statementInput.sql = sql
@@ -7108,7 +7122,7 @@ func doComQuery(ses *Session, execCtx *ExecCtx, input *UserInput) (retErr error)
 	for i := 0; i < len(cws); i++ {
 		cw := cws[i]
 		stmt := cw.GetAst()
-		if i > 0 && ses.GetCmd() == COM_QUERY {
+		if i > 0 && ses.GetCmd() == COM_QUERY && !stagedSQLMode {
 			// The COM_QUERY packet counted its first statement. Every further
 			// statement of the batch is a question when it is reached, even if
 			// it later fails, like MySQL's per-statement Questions advance.
@@ -7445,7 +7459,7 @@ func doComQuery(ses *Session, execCtx *ExecCtx, input *UserInput) (retErr error)
 			// replaces the compiler context's ExecCtx. Restore this outer query
 			// before planning the next staged statement.
 			ses.GetTxnCompileCtx().SetExecCtx(execCtx)
-			nextInput, remaining, nextErr := nextSQLModeStatementInput(
+			nextInput, remaining, nextErr := dispatchNextSQLModeStatementInput(
 				execCtx.reqCtx,
 				ses,
 				ses.GetMySQLParser(),
