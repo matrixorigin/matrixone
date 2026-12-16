@@ -16,15 +16,21 @@ package iscp
 
 import (
 	"context"
+	"fmt"
+	"strings"
 	"testing"
 
+	"github.com/golang/mock/gomock"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	mock_frontend "github.com/matrixorigin/matrixone/pkg/frontend/test"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
+	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/stretchr/testify/require"
@@ -389,80 +395,116 @@ func (c *recordingISCPConsumer) Consume(ctx context.Context, r DataRetriever) er
 	}
 }
 
-func TestISCPAtomicBatch_EvolvedCompositePKPreservesDistinctRowsWithSameTailCol(t *testing.T) {
+func TestISCPExecuteIteration_EvolvedCompositePKTail(t *testing.T) {
 	mp, err := mpool.NewMPool(t.Name(), 0, mpool.NoFixed)
 	require.NoError(t, err)
-	defer func() {
+	t.Cleanup(func() {
 		require.Zero(t, mp.CurrNB()+mp.OnHeapCurrNB())
 		mpool.DeleteMPool(mp)
-	}()
+	})
 
+	const (
+		cnUUID      = "iscp-evolved-cpk-tail-cn"
+		jobName     = "job_cpk_tail"
+		jobID       = uint64(1)
+		dbName      = "db1"
+		targetTable = "test_table_42_job_cpk_tail"
+	)
 	tableDef := makeEvolvedCompositePKTableDef()
-	insTSColIdx, insPKColIdx, err := resolveInsertBatchColIndices(tableDef)
+	from, commitTS, to := types.BuildTS(100, 0), types.BuildTS(150, 0), types.BuildTS(200, 0)
+	iterCtx := NewIterationContext(catalog.System_Account, tableDef.TblId, []string{jobName}, []uint64{jobID}, []uint64{2}, from, to)
+	jobSpec, err := MarshalJobSpec(&JobSpec{
+		ConsumerInfo: ConsumerInfo{
+			ConsumerType: int8(ConsumerType_CNConsumer),
+			SrcTable:     TableInfo{DBName: dbName, TableName: tableDef.Name, TableID: tableDef.TblId},
+		},
+	})
 	require.NoError(t, err)
-	require.Equal(t, 4, insTSColIdx)
-	require.Equal(t, 2, insPKColIdx)
+	jobResult, jobMP := newISCPLogResult(t, []iscpLogBatch{{
+		jobNames:   []string{jobName},
+		jobIDs:     []uint64{jobID},
+		jobSpecs:   []string{jobSpec},
+		jobStatuss: []string{mustMarshalJobStatus(t, 1, JobStage_Running)},
+		watermarks: []string{from.ToString()},
+	}})
+	t.Cleanup(func() {
+		jobResult.Close()
+		require.Zero(t, jobMP.CurrNB()+jobMP.OnHeapCurrNB())
+		mpool.DeleteMPool(jobMP)
+	})
 
-	ts := types.BuildTS(100, 1)
-	// Two rows with distinct composite PKs (1,10) and (2,20) but identical x=999.
-	// With the old len(Cols)-2 bug, AtomicBatch keyed on x=999 and overwrote row 1 with row 2.
-	rows := [][3]int32{
-		{1, 10, 999},
-		{2, 20, 999},
-	}
-
-	// 1. Direct AtomicBatch verification.
-	bat := makeEvolvedCompositePKInsertBatch(t, mp, rows, ts)
-	atm := NewAtomicBatch(mp)
-	packer := types.NewPacker()
-	atm.Append(packer, bat, insTSColIdx, insPKColIdx)
-	packer.Close()
-	require.Equal(t, 2, atm.Rows.Len(), "both distinct composite-PK rows must survive despite identical x")
-	atm.Close()
-
-	// 2. Full runISCPTaskIterationConsumers Tail pipeline verification.
-	tailBat := makeEvolvedCompositePKInsertBatch(t, mp, rows, ts)
+	// The old PK index collapsed these rows because both commit TS and x match.
+	tailBatch := makeEvolvedCompositePKInsertBatch(t, mp, [][3]int32{{1, 10, 999}, {2, 20, 999}}, commitTS)
 	changes := &scriptedChangesHandle{
 		steps: []struct {
 			insert *batch.Batch
 			del    *batch.Batch
 			hint   engine.ChangesHandle_Hint
 		}{
-			{insert: tailBat, hint: engine.ChangesHandle_Tail_done},
+			{insert: tailBatch, hint: engine.ChangesHandle_Tail_done},
 		},
 	}
-	consumer := &recordingISCPConsumer{}
-	iterCtx := testIterationContext("job_cpk_tail")
-	statuses := []*JobStatus{{}}
-	runPacker := types.NewPacker()
-	runISCPTaskIterationConsumers(
-		context.Background(),
-		nil,
-		iterCtx,
-		changes,
-		[]Consumer{consumer},
-		statuses,
-		ISCPDataType_Tail,
-		runPacker,
-		mp,
-		insTSColIdx,
-		insPKColIdx,
-		1,
-		0,
-	)
-	runPacker.Close()
-	require.NoError(t, consumer.err)
-	require.Zero(t, statuses[0].ErrorCode)
-	require.Len(t, consumer.rows, 2)
-	require.Equal(t, int32(1), consumer.rows[0][0])
-	require.Equal(t, int32(10), consumer.rows[0][1])
-	require.Equal(t, int32(999), consumer.rows[0][3])
-	require.Equal(t, int32(2), consumer.rows[1][0])
-	require.Equal(t, int32(20), consumer.rows[1][1])
-	require.Equal(t, int32(999), consumer.rows[1][3])
+	t.Cleanup(func() {
+		if changes.idx == 0 {
+			tailBatch.Clean(mp)
+		}
+	})
+
+	ctrl := gomock.NewController(t)
+	eng := mock_frontend.NewMockEngine(ctrl)
+	db := mock_frontend.NewMockDatabase(ctrl)
+	targetDB := mock_frontend.NewMockDatabase(ctrl)
+	rel := mock_frontend.NewMockRelation(ctrl)
+	txnClient := mock_frontend.NewMockTxnClient(ctrl)
+	txn := mock_frontend.NewMockTxnOperator(ctrl)
+	eng.EXPECT().LatestLogtailAppliedTime().Return(timestamp.Timestamp{}).AnyTimes()
+	txnClient.EXPECT().New(gomock.Any(), gomock.Any(), gomock.Any()).Return(txn, nil).AnyTimes()
+	eng.EXPECT().New(gomock.Any(), txn).Return(nil).AnyTimes()
+	txn.EXPECT().Commit(gomock.Any()).Return(nil).AnyTimes()
+	txn.EXPECT().Rollback(gomock.Any()).Return(nil).AnyTimes()
+	eng.EXPECT().Database(gomock.Any(), dbName, txn).Return(db, nil)
+	db.EXPECT().Relation(gomock.Any(), tableDef.Name, nil).Return(rel, nil)
+	rel.EXPECT().CopyTableDef(gomock.Any()).Return(tableDef).Times(2)
+	rel.EXPECT().GetTableID(gomock.Any()).Return(tableDef.TblId)
+	rel.EXPECT().CollectChanges(gomock.Any(), from, to, false, mp).Return(changes, nil)
+	eng.EXPECT().Database(gomock.Any(), TargetDbName, txn).Return(targetDB, nil)
+	targetDB.EXPECT().RelationExists(gomock.Any(), targetTable, nil).Return(true, nil)
+
+	rt := moruntime.DefaultRuntime()
+	rt.SetGlobalVariables(moruntime.InternalSQLExecutor, executor.SQLExecutor(targetDDLExecutor{
+		exec: func(_ context.Context, sql string, _ executor.Options) (executor.Result, error) {
+			return executor.Result{}, fmt.Errorf("unexpected non-transactional SQL: %s", sql)
+		},
+	}))
+	moruntime.SetupServiceBasedRuntime(cnUUID, rt)
+	t.Cleanup(func() { moruntime.CompareAndDeleteServiceBasedRuntime(cnUUID, rt) })
+
+	var insertSQL []string
+	oldExec := ExecWithResult
+	t.Cleanup(func() { ExecWithResult = oldExec })
+	ExecWithResult = func(_ context.Context, sql, _ string, _ client.TxnOperator, _ ...executor.StatementOption) (executor.Result, error) {
+		switch {
+		case strings.HasPrefix(sql, "SELECT job_name, job_id, job_spec, job_status, watermark FROM mo_catalog.mo_iscp_log"):
+			result := jobResult
+			jobResult = executor.Result{}
+			return result, nil
+		case strings.HasPrefix(sql, "UPDATE mo_catalog.mo_iscp_log"):
+			return executor.Result{AffectedRows: 1}, nil
+		case strings.HasPrefix(sql, "Insert INTO "):
+			insertSQL = append(insertSQL, sql)
+			return executor.Result{AffectedRows: 2}, nil
+		default:
+			return executor.Result{}, fmt.Errorf("unexpected transactional SQL: %s", sql)
+		}
+	}
+
+	require.NoError(t, ExecuteIterationWithRuntime(context.Background(), nil, cnUUID, eng, txnClient, iterCtx, mp))
+	require.Equal(t, []string{
+		"Insert INTO `test_intra_system_change_propagation`.`test_table_42_job_cpk_tail` VALUES (1,10,999),(2,20,999)",
+	}, insertSQL)
 }
 
-func TestISCPInternalSQLConsumer_EvolvedCompositePKProjectsTailColumn(t *testing.T) {
+func TestISCPInternalSQLConsumer_EvolvedCompositePKProjectsSnapshotColumn(t *testing.T) {
 	mp, err := mpool.NewMPool(t.Name(), 0, mpool.NoFixed)
 	require.NoError(t, err)
 	defer func() {
@@ -481,6 +523,7 @@ func TestISCPInternalSQLConsumer_EvolvedCompositePKProjectsTailColumn(t *testing
 	rt := moruntime.DefaultRuntime()
 	rt.SetGlobalVariables(moruntime.InternalSQLExecutor, executor.SQLExecutor(execStub))
 	moruntime.SetupServiceBasedRuntime(testUUID, rt)
+	t.Cleanup(func() { moruntime.CompareAndDeleteServiceBasedRuntime(testUUID, rt) })
 
 	tableDef := makeEvolvedCompositePKTableDef()
 	c, err := NewInteralSqlConsumer(
@@ -507,27 +550,11 @@ func TestISCPInternalSQLConsumer_EvolvedCompositePKProjectsTailColumn(t *testing
 	snapAtm := NewAtomicBatch(mp)
 	packer := types.NewPacker()
 	snapAtm.Append(packer, snapBat, insTSColIdx, insPKColIdx)
+	packer.Close()
+	defer snapAtm.Close()
 	require.NoError(t, sqlConsumer.sinkSnapshot(context.Background(), snapAtm))
-	snapAtm.Close()
 	require.Len(t, executedSQL, 1)
 	require.Equal(t, "Replace INTO `test_intra_system_change_propagation`.`test_table_42_job1` VALUES (1,10,999),(2,20,999)", executedSQL[0])
-
-	// Tail path: projected AtomicBatch iterator must also emit both rows with x=999.
-	tailBat := makeEvolvedCompositePKInsertBatch(t, mp, rows, ts)
-	tailAtm := NewAtomicBatch(mp)
-	tailAtm.Append(packer, tailBat, insTSColIdx, insPKColIdx)
-	packer.Close()
-	defer tailAtm.Close()
-
-	iter := tailAtm.GetProjectedRowIterator(sqlConsumer.insertColSrcIdx)
-	defer iter.Close()
-	var got [][3]int32
-	row := make([]any, 3)
-	for iter.Next() {
-		require.NoError(t, iter.Row(context.Background(), row))
-		got = append(got, [3]int32{row[0].(int32), row[1].(int32), row[2].(int32)})
-	}
-	require.Equal(t, rows, got)
 }
 
 func TestISCPRunConsumers_InvalidBatchIndicesFailClosedWithoutLeak(t *testing.T) {
