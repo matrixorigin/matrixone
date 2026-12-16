@@ -1123,12 +1123,12 @@ func TestQueryPublicationAlterLockOrderExpansionVsRevocation(t *testing.T) {
 
 func TestQueryPublicationReplayLockOrderAndPostBarrierVerification(t *testing.T) {
 	const (
-		accountID     = uint32(7)
-		accountName   = "tenant_pub"
-		dbName        = "sales"
-		oldDBID       = uint64(42)
-		restoredDBID  = uint64(84)
-		snapshotTS    = int64(500)
+		accountID    = uint32(7)
+		accountName  = "tenant_pub"
+		dbName       = "sales"
+		oldDBID      = uint64(42)
+		restoredDBID = uint64(84)
+		snapshotTS   = int64(500)
 	)
 	runReplay := func(t *testing.T, unavailable bool, mutateOnAdmission func(map[string]*plan.TableDef)) (error, []string, []string) {
 		t.Helper()
