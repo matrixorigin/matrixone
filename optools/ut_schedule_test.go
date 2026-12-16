@@ -17,6 +17,7 @@ package optools
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -2355,6 +2356,80 @@ order_scope_by_cost "$scope" "$PROFILE" | paste -sd, - | sed 's/^/order=/'
 			}
 			if !strings.Contains(string(out), "order="+want+"\n") {
 				t.Fatalf("got %s, want order=%s", out, want)
+			}
+		})
+	}
+}
+
+func TestPlanWarmBuildsThePlanWaveBinary(t *testing.T) {
+	t.Parallel()
+	// The mock go writes the -o file, records its arguments and niceness, and
+	// fails or blocks on request.
+	mock := `#!/bin/bash
+[[ "$1" == test && " $* " == *" -c "* ]] || exit 0
+out=""
+prev=""
+for a; do [[ "$prev" == -o ]] && out=$a; prev=$a; done
+printf '%s\n' "$*" > "$CASE_DIR/warm-args"
+printf '%s\n' "$(ps -o ni= -p $$ | tr -d ' ')" > "$CASE_DIR/warm-nice"
+case "$WARM_MODE" in
+ fail) printf partial > "$out"; exit 7 ;;
+ block) printf ready > "$CASE_DIR/warm-ready"; while :; do sleep 0.05; done ;;
+esac
+printf binary > "$out"
+`
+	for _, tc := range []struct {
+		name, knob, mode string
+		wantStarted      bool
+		wantBinary       bool
+	}{
+		{"built", "1", "ok", true, true},
+		{"failed-build-removed", "1", "fail", true, false},
+		{"disabled", "0", "ok", false, false},
+		{"stopped", "1", "block", true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			script := `source ./run_ut.sh UT
+function logger() { echo "logger $*"; }
+G_WKSP=$CASE_DIR G_TS=ts
+GO_RACE_TEST_FLAGS=(-race) TAGS=matrixone_test
+start_plan_warm github.com/matrixorigin/matrixone/pkg/sql/plan
+[[ -n "$PLAN_WARM_PID" ]] && echo started=1 || echo started=0
+if [[ "$WARM_MODE" == block ]]; then
+  until [[ -e "$CASE_DIR/warm-ready" ]]; do sleep 0.05; done
+  stop_plan_warm
+else
+  join_plan_warm
+fi
+echo "pid=$PLAN_WARM_PID"
+[[ -e "$(plan_race_test_binary_path)" ]] && echo binary=1 || echo binary=0
+[[ "$(plan_race_test_binary_path)" == "$CASE_DIR/ts-plan-race.test" ]] && echo path=ok
+[[ -e "$CASE_DIR/warm-nice" ]] && echo "nice=$(cat "$CASE_DIR/warm-nice")"
+[[ -e "$CASE_DIR/warm-args" ]] && echo "args=$(cat "$CASE_DIR/warm-args")"
+true
+`
+			out, err := scheduleHarnessWithMock(t, script, mock, "UT_PLAN_WARM="+tc.knob, "WARM_MODE="+tc.mode)
+			if err != nil {
+				t.Fatalf("%v\n%s", err, out)
+			}
+			text := string(out)
+			want := []string{"pid=\n", "path=ok\n",
+				fmt.Sprintf("started=%d\n", map[bool]int{false: 0, true: 1}[tc.wantStarted]),
+				fmt.Sprintf("binary=%d\n", map[bool]int{false: 0, true: 1}[tc.wantBinary])}
+			for _, w := range want {
+				if !strings.Contains(text, w) {
+					t.Fatalf("missing %q in\n%s", w, text)
+				}
+			}
+			if tc.wantStarted && (!strings.Contains(text, "nice=19\n") ||
+				!strings.Contains(text, " -race ") ||
+				!strings.Contains(text, " -c -o ") ||
+				!strings.Contains(text, "/ts-plan-race.test github.com/matrixorigin/matrixone/pkg/sql/plan\n")) {
+				t.Fatalf("warm build must run at nice 19 as the plan wave's go test -c:\n%s", text)
+			}
+			if tc.mode == "fail" && !strings.Contains(text, "plan race warm build exited 7") {
+				t.Fatalf("failed warm build not reported:\n%s", text)
 			}
 		})
 	}

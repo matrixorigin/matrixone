@@ -51,6 +51,8 @@ UT_LINK_PARALLEL=${UT_LINK_PARALLEL:-"3"}
 # about 16% without changing what is compiled or tested. Set 0 to keep the
 # toolchain's default linker.
 UT_GOLD_LINKER=${UT_GOLD_LINKER:-"1"}
+# 1 compiles the plan race test binary at low priority during the light wave.
+UT_PLAN_WARM=${UT_PLAN_WARM:-"1"}
 # The engine wave must not share the runner with cluster or resource-heavy
 # tests (its ISCP watermark assertions depend on CPU). Linking the pooled
 # embedded binaries uses about 2.5 of 8 cores and no cluster, so run the engine
@@ -142,6 +144,7 @@ UT_TEST_STATUS=0
 UT_SHARD_ROUTING_ERROR=0
 PLAN_RACE_TEST_BINARY=""
 PLAN_RACE_JOB_PID=""
+PLAN_WARM_PID=""
 PLAN_RACE_REPORT=""
 CLUSTER_PREBUILD_JOB_PID=""
 CLUSTER_PREBUILD_REPORT=""
@@ -729,12 +732,68 @@ function finish_light_race(){
     return "${status}"
 }
 
+# The plan wave builds its race test binary at this path. The warm build
+# writes the same file with the same flags, so the wave's own go test -c finds
+# it current (Go compares build IDs) and neither compiles nor links again.
+function plan_race_test_binary_path(){
+    printf '%s\n' "${G_WKSP}/${G_TS}-plan-race.test"
+}
+
+# The plan test variant takes about 100 s to compile and link at the start of
+# the heavy/plan wave. Build it during the light wave instead, at nice 19 so it
+# only takes cycles the light wave leaves idle. It is a pure cache warmer: on
+# any failure the plan wave builds exactly as before.
+function start_plan_warm(){
+    local plan_package=$1 saved_term_trap term_pending=0
+    [[ "${UT_PLAN_WARM}" == 1 && -n "${plan_package}" && -z "${PLAN_WARM_PID}" ]] || return 0
+    logger "INF" "Build the plan race test binary at low priority during the light wave"
+    saved_term_trap=$(trap -p TERM)
+    trap 'term_pending=1' TERM
+    set -m
+    nice -n 19 env LD_LIBRARY_PATH="${LD_LIBRARY_PATH}" \
+        CGO_CFLAGS="${CGO_CFLAGS}" \
+        CGO_LDFLAGS="${CGO_LDFLAGS}" \
+        go test ${GO_MODULE_MODE} "${GO_RACE_TEST_FLAGS[@]}" ${GO_TEST_BINARY_FLAGS} -short -tags "${TAGS}" \
+        -p 1 -c -o "$(plan_race_test_binary_path)" "${plan_package}" \
+        > "${G_WKSP}/${G_TS}-plan-race-warm.out" 2>&1 &
+    PLAN_WARM_PID=$!
+    set +m
+    restore_ut_term_trap "${saved_term_trap}"
+    if (( term_pending != 0 )); then handle_ut_termination; fi
+}
+
+# Wait for the warm build before the plan wave writes the same binary. A failed
+# warm build only costs the plan wave its normal build.
+function join_plan_warm(){
+    [[ -n "${PLAN_WARM_PID}" ]] || return 0
+    local warm_status=0
+    wait "${PLAN_WARM_PID}" || warm_status=$?
+    wait_for_ut_process_group "${PLAN_WARM_PID}" 20 || warm_status=125
+    PLAN_WARM_PID=""
+    if (( warm_status != 0 )); then
+        logger "WRN" "plan race warm build exited ${warm_status}; the plan wave builds its own binary"
+        tail -n 20 "${G_WKSP}/${G_TS}-plan-race-warm.out"
+        rm -f "$(plan_race_test_binary_path)"
+    fi
+    return 0
+}
+
+# Stop an unjoined warm build: the plan wave did not start.
+function stop_plan_warm(){
+    [[ -n "${PLAN_WARM_PID}" ]] || return 0
+    terminate_ut_process_group "${PLAN_WARM_PID}" TERM
+    wait "${PLAN_WARM_PID}" 2>/dev/null || true
+    wait_for_ut_process_group "${PLAN_WARM_PID}" 20 || true
+    PLAN_WARM_PID=""
+}
+
 function start_plan_race(){
     ut_drain_failed && return 125
     local package=$1
+    join_plan_warm
     local saved_term_trap
     local term_pending=0
-    PLAN_RACE_TEST_BINARY="${G_WKSP}/${G_TS}-plan-race.test"
+    PLAN_RACE_TEST_BINARY=$(plan_race_test_binary_path)
     PLAN_RACE_REPORT="${G_WKSP}/${G_TS}-plan-race-report.out"
     prepare_ut_helper_completion PLAN_RACE_JOB_PID PLAN_RACE_DRAIN_FAILED || return 125
     saved_term_trap=$(trap -p TERM)
@@ -1540,7 +1599,7 @@ function handle_ut_termination(){
 
     # Notify every group before waiting, so the concurrent plan/helper cleanup
     # gets the same grace window as the foreground writer.
-    for pid in "${CURRENT_UT_PID}" "${LIGHT_RACE_JOB_PID}" "${ENGINE_RACE_JOB_PID}" "${PLAN_RACE_JOB_PID}" "${CLUSTER_PREBUILD_JOB_PID}"; do
+    for pid in "${CURRENT_UT_PID}" "${LIGHT_RACE_JOB_PID}" "${ENGINE_RACE_JOB_PID}" "${PLAN_RACE_JOB_PID}" "${CLUSTER_PREBUILD_JOB_PID}" "${PLAN_WARM_PID}"; do
         [[ -n "${pid}" ]] && terminate_ut_process_group "${pid}" TERM
     done
     stop_ut_heartbeat
@@ -1576,6 +1635,12 @@ function handle_ut_termination(){
                 logger "ERR" "UT cancellation: preserving current command artifacts because the command did not establish descendant drainage"
             fi
         fi
+    fi
+    # The warm build owns no report; only its process group must stop.
+    if [[ -n "${PLAN_WARM_PID}" ]]; then
+        wait_for_ut_process_group "${PLAN_WARM_PID}" 20 ||
+            logger "ERR" "UT cancellation: plan warm build ${PLAN_WARM_PID} did not drain"
+        PLAN_WARM_PID=""
     fi
     if [[ -n "${LIGHT_RACE_JOB_PID}" ]]; then
         if ! wait_for_ut_process_group "${LIGHT_RACE_JOB_PID}" "${UT_HELPER_TERM_GRACE_TICKS}"; then
@@ -1925,7 +1990,8 @@ function run_plan_race_shards(){
     local test_list="${G_WKSP}/${G_TS}-plan-race-tests.out"
     local build_log="${G_WKSP}/${G_TS}-plan-race-build.out"
     local metadata_file="${G_WKSP}/${G_TS}-plan-race-package.out"
-    local plan_test_binary="${G_WKSP}/${G_TS}-plan-race.test"
+    local plan_test_binary
+    plan_test_binary=$(plan_race_test_binary_path)
     local plan_package_dir=""
     local plan_package_import=""
     local build_status=0
@@ -4082,6 +4148,7 @@ function run_tests(){
             fi
         else
             if should_run_ut_stage light && [[ -n "${light_test_scope}" ]]; then
+                if should_run_ut_stage plan; then start_plan_warm "${plan_package}"; fi
                 logger "INF" "Run light race-test packages with parallelism ${light_stage_parallel} (requested ${UT_LIGHT_PARALLEL}, global ${UT_PARALLEL})"
                 run_ut_command "light" "light race-test packages" env LD_LIBRARY_PATH="${LD_LIBRARY_PATH}" CGO_CFLAGS="${CGO_CFLAGS}" CGO_LDFLAGS="${CGO_LDFLAGS}" go test ${GO_MODULE_MODE} "${GO_RACE_TEST_FLAGS[@]}" ${LIGHT_TOOL_FLAGS[@]+"${LIGHT_TOOL_FLAGS[@]}"} -short -v -json -tags "${TAGS}" -p ${light_stage_parallel} -timeout "${UT_TIMEOUT}m" $light_test_scope
                 light_status=$?
@@ -4367,6 +4434,7 @@ elif [[ 'UT' == $TEST_TYPE ]]; then
     horiz_rule
     start_ut_heartbeat
     run_tests
+    stop_plan_warm
     if ut_drain_failed; then handle_ut_termination 125; fi
     stop_ut_heartbeat
 
