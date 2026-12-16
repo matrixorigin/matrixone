@@ -1739,7 +1739,10 @@ func (builder *QueryBuilder) pushdownTopThroughLeftJoin(nodeID int32) {
 	}
 
 	//before join order, only left join
-	if joinnode.JoinType != plan.Node_LEFT || builder.joinOwnsConstantDiagnostic(joinnode) {
+	// TopN can cut off ON evaluation for later left rows. Keep any predicate
+	// whose errors or side effects belong to that evaluation domain.
+	if joinnode.JoinType != plan.Node_LEFT || builder.joinOwnsConstantDiagnostic(joinnode) ||
+		!areTruncationSafePredicates(joinnode.OnList) {
 		goto END
 	}
 
