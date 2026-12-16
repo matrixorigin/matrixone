@@ -1184,41 +1184,47 @@ func estimateConjunctiveRangeSelectivity(
 	// An incomparable tie leaves the bound unknown among the tied literals until a strictly
 	// stronger float64 replaces it.
 	var lowerTieUnknown, upperTieUnknown bool
-	// addLower keeps the stronger of two lower bounds. Bounds whose float64 values tie are
-	// compared as the original literals; an exact tie, or literals that cannot be compared,
-	// keeps the stricter comparison.
-	addLower := func(val float64, expr *plan.Expr, inclusive bool) {
-		tie := hasLower && val == lower
-		c, comparable := 0, false
-		if tie {
-			c, comparable = compareRangeLiterals(expr, lowerExpr)
+	// stronger reports whether a bound of literal expr and float64 val replaces the bound of
+	// literal cur and float64 curVal, sign 1 for a lower bound and -1 for an upper, and
+	// whether the two literals are equal or unordered. Comparable literals are ordered as
+	// written, since their float64s may order the other way; others by their float64s.
+	stronger := func(sign int, val float64, expr *plan.Expr, curVal float64, cur *plan.Expr) (replace, tie, unknown bool) {
+		if c, ok := compareRangeLiterals(expr, cur); ok {
+			return sign*c > 0, c == 0, false
 		}
-		switch {
-		case !hasLower || val > lower:
+		if val == curVal {
+			return false, true, true
+		}
+		return float64(sign)*(val-curVal) > 0, false, false
+	}
+	addLower := func(val float64, expr *plan.Expr, inclusive bool) {
+		if !hasLower {
 			lower, lowerExpr, lowerInclusive, hasLower = val, expr, inclusive, true
-			lowerTieUnknown = false
-		case tie && comparable && c > 0:
-			lowerExpr, lowerInclusive = expr, inclusive
-		case tie && (!comparable || c == 0):
+			return
+		}
+		replace, tie, unknown := stronger(1, val, expr, lower, lowerExpr)
+		switch {
+		case replace:
+			lowerTieUnknown = lowerTieUnknown && !(val > lower)
+			lower, lowerExpr, lowerInclusive = val, expr, inclusive
+		case tie:
 			lowerInclusive = lowerInclusive && inclusive
-			lowerTieUnknown = lowerTieUnknown || !comparable
+			lowerTieUnknown = lowerTieUnknown || unknown
 		}
 	}
 	addUpper := func(val float64, expr *plan.Expr, inclusive bool) {
-		tie := hasUpper && val == upper
-		c, comparable := 0, false
-		if tie {
-			c, comparable = compareRangeLiterals(expr, upperExpr)
-		}
-		switch {
-		case !hasUpper || val < upper:
+		if !hasUpper {
 			upper, upperExpr, upperInclusive, hasUpper = val, expr, inclusive, true
-			upperTieUnknown = false
-		case tie && comparable && c < 0:
-			upperExpr, upperInclusive = expr, inclusive
-		case tie && (!comparable || c == 0):
+			return
+		}
+		replace, tie, unknown := stronger(-1, val, expr, upper, upperExpr)
+		switch {
+		case replace:
+			upperTieUnknown = upperTieUnknown && !(val < upper)
+			upper, upperExpr, upperInclusive = val, expr, inclusive
+		case tie:
 			upperInclusive = upperInclusive && inclusive
-			upperTieUnknown = upperTieUnknown || !comparable
+			upperTieUnknown = upperTieUnknown || unknown
 		}
 	}
 	for _, expr := range exprs {

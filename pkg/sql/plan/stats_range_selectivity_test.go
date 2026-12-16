@@ -17,6 +17,8 @@ package plan
 import (
 	"context"
 	"math"
+	"math/big"
+	"math/rand"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
@@ -522,5 +524,128 @@ func TestEstimateConjunctiveRangeTiedDecimalScales(t *testing.T) {
 		got, ok := estimateConjunctiveRangeSelectivity(order, builder)
 		require.True(t, ok)
 		require.Equal(t, 0.1, got)
+	}
+}
+
+// Two same-direction bounds whose float64 values order opposite to their decimals: on a
+// DECIMAL(20,2) column with min = max = 0.11, d > 0.11 AND d > 0.10999999999999999999
+// (scale 20, whose float64 is the larger) is as d > 0.11 alone, in either order; so is the
+// negative upper mirror.
+func TestEstimateConjunctiveRangeMixedScaleKeepsStrongerDecimal(t *testing.T) {
+	colType := planpb.Type{Id: int32(types.T_decimal128), Width: 20, Scale: 2}
+	newBuilder := func(value float64) *QueryBuilder {
+		statsCache := NewStatsCache()
+		stats := NewStatsInfo()
+		stats.TableName = "t"
+		stats.TableCnt = 1000
+		stats.DataTypeMap["d"] = uint64(types.T_decimal128)
+		stats.MinValMap["d"], stats.MaxValMap["d"] = value, value
+		statsCache.Set(1, stats)
+		ctx := &statsCacheCompilerContext{MockCompilerContext: &MockCompilerContext{ctx: context.Background()}, statsCache: statsCache}
+		builder := NewQueryBuilder(planpb.Query_SELECT, ctx, false, false)
+		builder.tag2Table[0] = &planpb.TableDef{TblId: 1, Cols: []*planpb.ColDef{{Name: "d", Typ: colType}}}
+		return builder
+	}
+	cmpExpr := func(op string, value types.Decimal128, scale int32) *planpb.Expr {
+		col := &planpb.Expr{Typ: colType, Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: 0, ColPos: 0, Name: "d"}}}
+		lit := &planpb.Expr{Typ: planpb.Type{Id: int32(types.T_decimal128), Width: 38, Scale: scale},
+			Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{Value: &planpb.Literal_Decimal128Val{
+				Decimal128Val: &planpb.Decimal128{A: int64(value.B0_63), B: int64(value.B64_127)}}}}}
+		return &planpb.Expr{Typ: planpb.Type{Id: int32(types.T_bool)}, Expr: &planpb.Expr_F{F: &planpb.Function{
+			Func: &planpb.ObjectRef{ObjName: op}, Args: []*planpb.Expr{col, lit}}}}
+	}
+	strong := types.Decimal128{B0_63: 11}                       // 0.11 at scale 2
+	weak := types.Decimal128{B0_63: 10_999_999_999_999_999_999} // 0.10999999999999999999 at scale 20
+	for _, tc := range []struct {
+		name         string
+		op           string
+		value        float64
+		strong, weak types.Decimal128
+	}{
+		{"lower", ">", 0.11, strong, weak},
+		{"negative upper", "<", -0.11, strong.Minus(), weak.Minus()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			builder := newBuilder(tc.value)
+			s, w := cmpExpr(tc.op, tc.strong, 2), cmpExpr(tc.op, tc.weak, 20)
+			want, ok := estimateConjunctiveRangeSelectivity([]*planpb.Expr{s}, builder)
+			require.True(t, ok)
+			require.Less(t, want, 0.01)
+			for _, order := range [][]*planpb.Expr{{s, w}, {w, s}} {
+				got, ok := estimateConjunctiveRangeSelectivity(order, builder)
+				require.True(t, ok)
+				require.Equal(t, want, got)
+			}
+		})
+	}
+}
+
+// TestEstimateConjunctiveRangeKeepsExactStrongerBound checks the merge of two same-direction
+// decimal bounds against the exactly stronger one: at random column and literal scales, with
+// values a few units apart at the finer scale, the merged estimate equals the estimate of the
+// stronger bound alone (the stricter one when they are equal).
+func TestEstimateConjunctiveRangeKeepsExactStrongerBound(t *testing.T) {
+	r := rand.New(rand.NewSource(decimalOracleSeed()))
+	ops := []string{">", ">=", "<", "<="}
+	for iter := 0; iter < 2000; iter++ {
+		colScale := int32(r.Intn(21))
+		colType := planpb.Type{Id: int32(types.T_decimal128), Width: 38, Scale: colScale}
+		statsCache := NewStatsCache()
+		stats := NewStatsInfo()
+		stats.TableName = "t"
+		stats.TableCnt = 1000
+		stats.DataTypeMap["d"] = uint64(types.T_decimal128)
+		base := int64(r.Intn(2000) - 1000)
+		v := float64(base) / 100
+		stats.MinValMap["d"], stats.MaxValMap["d"] = v, v+float64(r.Intn(3))/100
+		statsCache.Set(1, stats)
+		ctx := &statsCacheCompilerContext{MockCompilerContext: &MockCompilerContext{ctx: context.Background()}, statsCache: statsCache}
+		builder := NewQueryBuilder(planpb.Query_SELECT, ctx, false, false)
+		builder.tag2Table[0] = &planpb.TableDef{TblId: 1, Cols: []*planpb.ColDef{{Name: "d", Typ: colType}}}
+		// literal: base/100 moved by delta units of 10^-scale
+		lit := func(scale int32, delta int64) (*planpb.Expr, *big.Rat) {
+			c := new(big.Int).Mul(big.NewInt(base), new(big.Int).Exp(big.NewInt(10), big.NewInt(int64(scale)), nil))
+			c.Quo(c, big.NewInt(100))
+			c.Add(c, big.NewInt(delta))
+			x, ok := bigIntDecimal128(c)
+			require.True(t, ok)
+			e := &planpb.Expr{Typ: planpb.Type{Id: int32(types.T_decimal128), Width: 38, Scale: scale},
+				Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{Value: &planpb.Literal_Decimal128Val{
+					Decimal128Val: &planpb.Decimal128{A: int64(x.B0_63), B: int64(x.B64_127)}}}}}
+			return e, new(big.Rat).SetFrac(c, new(big.Int).Exp(big.NewInt(10), big.NewInt(int64(scale)), nil))
+		}
+		cmpExpr := func(op string, l *planpb.Expr) *planpb.Expr {
+			col := &planpb.Expr{Typ: colType, Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: 0, ColPos: 0, Name: "d"}}}
+			return &planpb.Expr{Typ: planpb.Type{Id: int32(types.T_bool)}, Expr: &planpb.Expr_F{F: &planpb.Function{
+				Func: &planpb.ObjectRef{ObjName: op}, Args: []*planpb.Expr{col, l}}}}
+		}
+		lower := r.Intn(2) == 0
+		pick := func() string {
+			if lower {
+				return ops[r.Intn(2)]
+			}
+			return ops[2+r.Intn(2)]
+		}
+		s1, s2 := 2+int32(r.Intn(19)), 2+int32(r.Intn(19))
+		l1, v1 := lit(s1, int64(r.Intn(7)-3))
+		l2, v2 := lit(s2, int64(r.Intn(7)-3))
+		op1, op2 := pick(), pick()
+		e1, e2 := cmpExpr(op1, l1), cmpExpr(op2, l2)
+		c := v1.Cmp(v2)
+		if !lower {
+			c = -c
+		}
+		stronger := e1
+		if c < 0 || (c == 0 && len(op2) == 1) {
+			stronger = e2
+		}
+		want, ok := estimateConjunctiveRangeSelectivity([]*planpb.Expr{stronger}, builder)
+		require.True(t, ok)
+		for _, order := range [][]*planpb.Expr{{e1, e2}, {e2, e1}} {
+			got, ok := estimateConjunctiveRangeSelectivity(order, builder)
+			require.True(t, ok)
+			require.Equal(t, want, got, "seed %d iter %d: col scale %d, d %s %s (scale %d) AND d %s %s (scale %d)",
+				decimalOracleSeed(), iter, colScale, op1, v1.FloatString(int(s1)), s1, op2, v2.FloatString(int(s2)), s2)
+		}
 	}
 }
