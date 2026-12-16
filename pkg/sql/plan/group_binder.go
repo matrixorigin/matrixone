@@ -241,6 +241,32 @@ func (bc *BindContext) appendMySQLSpecialGroupStorageSlot(expr *plan.Expr) {
 	bc.groups = append(bc.groups, raw)
 }
 
+// groupByOrdinalNumVal recognizes only a bare or unary-plus integer literal.
+// Parentheses around that literal are transparent; arithmetic, unary minus,
+// decimal and NULL expressions remain ordinary constant GROUP BY keys.
+func groupByOrdinalNumVal(astExpr tree.Expr) (*tree.NumVal, bool) {
+	var numVal *tree.NumVal
+	switch expr := unwrapParenExpr(astExpr).(type) {
+	case *tree.NumVal:
+		numVal = expr
+	case *tree.UnaryExpr:
+		if expr.Op != tree.UNARY_PLUS {
+			return nil, false
+		}
+		var ok bool
+		numVal, ok = unwrapParenExpr(expr.Expr).(*tree.NumVal)
+		if !ok {
+			return nil, false
+		}
+	default:
+		return nil, false
+	}
+	if numVal.Kind() != tree.Int {
+		return nil, false
+	}
+	return numVal, true
+}
+
 func (b *GroupBinder) BindExpr(astExpr tree.Expr, depth int32, isRoot bool) (*plan.Expr, error) {
 	var numericTarget *plan.Type
 	reusesProjection := false
@@ -259,18 +285,21 @@ func (b *GroupBinder) BindExpr(astExpr tree.Expr, depth int32, isRoot bool) (*pl
 	// Do not interpret a numeric literal inside that expression as an ordinal a
 	// second time.
 	if isRoot && !reusesProjection {
-		// A bare integer literal is a positional reference into the select list
-		// (MySQL ordinal). Every other literal -- string, decimal, float,
-		// boolean, NULL, ... -- is a legal constant GROUP BY key and falls
-		// through to the regular expression binding below, exactly like its
+		// A bare or unary-plus integer literal is a positional reference into
+		// the select list (MySQL ordinal). Every other literal or constant
+		// expression remains a legal constant GROUP BY key and falls through
+		// to the regular expression binding below, exactly like its
 		// parenthesized form and like a selected alias.
-		if numVal, ok := astExpr.(*tree.NumVal); ok && numVal.Kind() == tree.Int {
+		if numVal, ok := groupByOrdinalNumVal(astExpr); ok {
 			reusesProjection = true
 			colPos, _ := numVal.Int64()
 			if numVal.Negative() {
 				colPos = -colPos
 			}
-			if colPos < 1 || int(colPos) > len(b.selectList) {
+			// Grouping-set branches append generated ORDER BY expressions after
+			// the authored select list. Those hidden slots are not GROUP BY ordinals.
+			visibleArity := len(b.selectList) - b.ctx.groupingSetOrderHiddenCount
+			if colPos < 1 || int(colPos) > visibleArity {
 				return nil, moerr.NewSyntaxErrorf(b.GetContext(), "GROUP BY position %v is not in select list", colPos)
 			}
 
