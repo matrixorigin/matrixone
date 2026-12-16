@@ -161,6 +161,10 @@ message Group {
   repeated int64 empty_grouping_set_ids = 14;
   // MERGE_GROUP only: the legacy/static all-rolled branch owns one empty row.
   bool empty_grouping_set = 15;
+  // MERGE_GROUP only: the hash mode and key nullability of the partial
+  // results, as the partial Group computes them from the same plan node.
+  int32 partial_hash_mode = 16;
+  bool partial_key_nullable = 17;
 }
 
 message Insert {

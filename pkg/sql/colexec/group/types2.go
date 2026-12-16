@@ -73,7 +73,7 @@ const (
 	_ // reserved: was GroupAllocationSiteAggregateGrouping
 	GroupAllocationSiteAggregateArgumentCount
 	GroupAllocationSiteAggregateArgumentArena
-	GroupAllocationSitePartialOutput
+	_ // reserved: was GroupAllocationSitePartialOutput
 	GroupAllocationSiteSpillHashCodes
 	GroupAllocationSiteSpillFlags
 	GroupAllocationSiteSpillMetadata
@@ -302,6 +302,9 @@ type container struct {
 	// aggArgShared holds the subexpressions the aggregate arguments share;
 	// it lives and is reset with aggArgEvaluate.
 	aggArgShared *colexec.SharedSubexpressions
+	// valuePicks groups the value picks the keys and the aggregate
+	// arguments share; it lives with groupByEvaluate and aggArgEvaluate.
+	valuePicks *colexec.ValuePicks
 	// aggArgInt64[i], when not nil, is aggregate i's argument for the
 	// current batch as int64 (aggexec.Int64DecimalFiller), in place of
 	// aggArgEvaluate[i].Vec[0], which is then nil.
@@ -325,6 +328,9 @@ type container struct {
 	// survive resident spills, because later partials and queued spill records
 	// still belong to that same hash-key domain.
 	mergePartialMetadataSet bool
+	// partialWidth is the number of aggregate state columns that follow the
+	// group keys in a partial result (MergeGroup); -1 until measured.
+	partialWidth int
 	// groupConcatSourceRowsUntrusted: this process does not know its rows'
 	// positions in the statement's input (a remote CN), so its GROUP_CONCAT
 	// entries carry no source row; their warnings number rows locally.
@@ -881,6 +887,7 @@ func (ctr *container) free(expressionMP *mpool.MPool) {
 	}
 	ctr.aggArgEvaluate = nil
 	ctr.aggArgShared = nil
+	ctr.valuePicks = nil
 	ctr.aggArgInt64 = nil
 	ctr.freeUdas()
 
@@ -1008,6 +1015,7 @@ func (group *Group) evaluateGroupByAndAggArgs(proc *process.Process, bat *batch.
 	input := []*batch.Batch{bat}
 
 	group.ctr.freeGroupingRollups()
+	group.ctr.valuePicks.NewBatch()
 
 	// group.
 	for i := range group.ctr.groupByEvaluate.Vec {
@@ -1293,6 +1301,12 @@ type MergeGroup struct {
 
 	PartialResults     []any
 	PartialResultTypes []types.T
+
+	// PartialHashMode and PartialKeyNullable describe the partial results'
+	// keys. They are the values the partial Group computes from the same
+	// plan node (Group.PartialHashMode).
+	PartialHashMode    int32
+	PartialKeyNullable bool
 }
 
 func (mergeGroup *MergeGroup) ExecProjection(proc *process.Process, input *batch.Batch) (*batch.Batch, error) {

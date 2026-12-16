@@ -15,8 +15,6 @@
 package group
 
 import (
-	"bytes"
-
 	"github.com/matrixorigin/matrixone/pkg/common/hashmap"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
@@ -70,6 +68,7 @@ func (mergeGroup *MergeGroup) Prepare(proc *process.Process) error {
 	mergeGroup.ctr.keyWidth = 0
 	mergeGroup.ctr.mtyp = 0
 	mergeGroup.ctr.setGroupByHashKey(mergeGroup.GroupByHashKey)
+	mergeGroup.ctr.partialWidth = -1
 	if mergeGroup.EmptyGroupingSet || len(mergeGroup.EmptyGroupingSetIDs) > 0 {
 		if !mergeGroup.GroupingAware || len(mergeGroup.GroupByTypes) == 0 ||
 			(mergeGroup.EmptyGroupingSet && len(mergeGroup.EmptyGroupingSetIDs) > 0) {
@@ -280,21 +279,33 @@ func (mergeGroup *MergeGroup) buildOneBatch(proc *process.Process, bat *batch.Ba
 				"invalid merge-group partial column %d length", i)
 		}
 	}
-	if err := mergeGroup.ctr.validateGroupByHashKey(len(bat.Vecs)); err != nil {
+	if mergeGroup.ctr.partialWidth < 0 {
+		if err := mergeGroup.ctr.measurePartialWidth(mergeGroup.PartialHashMode == H0); err != nil {
+			return false, err
+		}
+	}
+	if len(bat.Vecs) < mergeGroup.ctr.partialWidth {
+		return false, moerr.NewInvalidInputNoCtx(
+			"merge-group partial lacks its aggregate state columns")
+	}
+	keyCount := len(bat.Vecs) - mergeGroup.ctr.partialWidth
+	keys, states := bat.Vecs[:keyCount], bat.Vecs[keyCount:]
+	rows := bat.RowCount()
+	if err := mergeGroup.ctr.validateGroupByHashKey(len(keys)); err != nil {
 		return false, err
 	}
 	defer mergeGroup.ctr.freeSpillAggList()
 
 	for {
 		var err error
-		if len(bat.Vecs) != 0 {
+		if len(keys) != 0 {
 			err = mergeGroup.ctr.ensureRecoveryCapacity(
 				bat.RowCount(),
 				mergeGroup.OpAnalyzer,
 			)
 		}
 		if err == nil {
-			err = mergeGroup.prepareBuildBatch(proc, bat)
+			err = mergeGroup.prepareBuildBatch(proc, keys, states, rows)
 		}
 		if err == nil {
 			break
@@ -312,7 +323,7 @@ func (mergeGroup *MergeGroup) buildOneBatch(proc *process.Process, bat *batch.Ba
 	}
 
 	// merge intermediate results with only Aggregation.
-	if len(bat.Vecs) == 0 {
+	if len(keys) == 0 {
 		groups := []uint64{1}
 		for i, agg := range mergeGroup.ctr.aggList {
 			if err := agg.PreflightBatchMerge(
@@ -328,7 +339,7 @@ func (mergeGroup *MergeGroup) buildOneBatch(proc *process.Process, bat *batch.Ba
 		}
 	} else {
 		rowCount := bat.RowCount()
-		hashKeyVecs := mergeGroup.ctr.hashKeyVectors(bat.Vecs)
+		hashKeyVecs := mergeGroup.ctr.hashKeyVectors(keys)
 		for i := 0; i < rowCount; i += hashmap.UnitLimit {
 			n := min(rowCount-i, hashmap.UnitLimit)
 			var preview groupInsertPreview
@@ -360,7 +371,7 @@ func (mergeGroup *MergeGroup) buildOneBatch(proc *process.Process, bat *batch.Ba
 									proc, mpool.ErrAllocationAccountCapacity); !retried {
 									return false, retryErr
 								}
-								if err = mergeGroup.prepareBuildBatch(proc, bat); err != nil {
+								if err = mergeGroup.prepareBuildBatch(proc, keys, states, rows); err != nil {
 									return false, err
 								}
 								continue
@@ -380,7 +391,7 @@ func (mergeGroup *MergeGroup) buildOneBatch(proc *process.Process, bat *batch.Ba
 					}
 					if err == nil {
 						err = mergeGroup.ctr.preflightBuildChunk(
-							bat.Vecs, i, n, preview.inserted, preview.newGroups)
+							keys, i, n, preview.inserted, preview.newGroups)
 					}
 					if err == nil {
 						for j, agg := range mergeGroup.ctr.aggList {
@@ -397,7 +408,7 @@ func (mergeGroup *MergeGroup) buildOneBatch(proc *process.Process, bat *batch.Ba
 				}
 				if err == nil {
 					vals, more, insertErr := mergeGroup.ctr.commitGroupByChunk(
-						bat.Vecs, i, n, preview)
+						keys, i, n, preview)
 					if insertErr != nil {
 						if !isGroupPrePublicationError(insertErr) {
 							return false, insertErr
@@ -430,7 +441,7 @@ func (mergeGroup *MergeGroup) buildOneBatch(proc *process.Process, bat *batch.Ba
 					proc, err); !retried {
 					return false, retryErr
 				}
-				if err = mergeGroup.prepareBuildBatch(proc, bat); err != nil {
+				if err = mergeGroup.prepareBuildBatch(proc, keys, states, rows); err != nil {
 					return false, err
 				}
 			}
@@ -470,112 +481,65 @@ func (mergeGroup *MergeGroup) buildOneBatch(proc *process.Process, bat *batch.Ba
 	return needSpill, nil
 }
 
-// prepareBuildBatch decodes one immutable partial. The caller subsequently
-// preflights exact hash, key, and aggregate capacity before publishing groups,
-// so any retryable rejection can replay the partial without duplicate state.
+// prepareBuildBatch loads one immutable partial: the keys, and the aggregate
+// states that follow them as columns. The caller subsequently preflights
+// exact hash, key, and aggregate capacity before publishing groups, so any
+// retryable rejection can replay the partial without duplicate state.
 func (mergeGroup *MergeGroup) prepareBuildBatch(
 	proc *process.Process,
-	bat *batch.Batch,
+	keys, states []*vector.Vector,
+	rows int,
 ) error {
 	ctr := &mergeGroup.ctr
-	if len(bat.ExtraBuf()) == 0 {
-		return moerr.NewInvalidInputNoCtx("merge-group partial metadata is missing")
-	}
 	ctr.freeSpillAggList()
-	reader := bytes.NewReader(bat.ExtraBuf())
-	incomingType, err := types.ReadInt32(reader)
-	if err != nil {
-		return err
-	}
-	incomingNullable, err := types.ReadBool(reader)
-	if err != nil {
-		return err
-	}
-	if incomingType < H0 || incomingType > HStr {
-		return moerr.NewInvalidInputNoCtxf(
-			"invalid merge-group hash type %d", incomingType)
-	}
-	if incomingType == H0 && len(bat.Vecs) != 0 ||
-		incomingType != H0 && len(bat.Vecs) == 0 {
+	mtyp, nullable := mergeGroup.PartialHashMode, mergeGroup.PartialKeyNullable
+	if mtyp == H0 && (len(keys) != 0 || rows != 1) {
 		return moerr.NewInvalidInputNoCtx(
-			"merge-group hash type does not match group columns")
-	}
-	if incomingType == H0 && bat.RowCount() != 1 {
-		return moerr.NewInvalidInputNoCtx(
-			"merge-group H0 partial must contain exactly one row")
-	}
-	incomingHashVectors := ctr.hashKeyVectors(bat.Vecs)
-	if incomingType == H8 && mergeGroupShortVariableHashKey(incomingHashVectors, incomingNullable) {
-		return moerr.NewInvalidInputNoCtx(
-			"merge-group H8 partial has a variable-length hash key")
-	}
-	if ctr.mergePartialMetadataSet &&
-		(ctr.mtyp != incomingType || ctr.keyNullable != incomingNullable) {
-		return moerr.NewInvalidInputNoCtx(
-			"inconsistent merge-group partial metadata")
+			"merge-group H0 partial must be one row without group columns")
 	}
 	if err := validateMergeGroupHashMetadata(
-		incomingType,
-		incomingNullable,
-		incomingHashVectors,
-	); err != nil {
+		mtyp, nullable, ctr.hashKeyVectors(keys)); err != nil {
 		return err
 	}
 
-	// The wire header is authoritative for the aggregate state grammar. Build
-	// the temporary list from that mode before publishing ctr.mtyp; a fresh
-	// MergeGroup starts at H0 even when its first partial is grouped (H8/HStr).
-	nAggs, err := types.ReadInt32(reader)
-	if err != nil {
-		return err
-	}
-	if nAggs < 0 {
-		return moerr.NewInvalidInputNoCtx("negative merge-group aggregate count")
-	}
+	// Build the temporary list in the partials' mode before publishing
+	// ctr.mtyp; a fresh MergeGroup starts at H0 even when its first partial
+	// is grouped.
+	var err error
 	ctr.spillAggList, err = ctr.makeSpillAggListForMode(
-		mergeGroup.ctr.aggExprs, incomingType == H0)
+		mergeGroup.ctr.aggExprs, mtyp == H0)
 	if err != nil {
 		return err
 	}
 	if len(ctr.aggList) != len(mergeGroup.ctr.aggExprs) {
 		ctr.aggList, err = ctr.makeAggListForMode(
-			mergeGroup.ctr.aggExprs, ctr.aggregateAllocation, incomingType == H0)
+			mergeGroup.ctr.aggExprs, ctr.aggregateAllocation, mtyp == H0)
 		if err != nil {
 			return err
 		}
 		// Grouped destinations can still enter generic hash spill, whose wire
 		// grammar does not include local ordered runs. Configure those only
 		// at the terminal reload pass, or here for an incoming H0 partial.
-		if incomingType == H0 {
+		if mtyp == H0 {
 			ctr.configureOrderedAggSpill(proc, mergeGroup.OpAnalyzer, ctr.aggList)
 		}
 	}
-	if int(nAggs) != len(ctr.spillAggList) {
-		return moerr.NewInternalError(
-			proc.Ctx, "nAggs != len(mergeGroup.ctr.spillAggList)")
-	}
-	for i := int32(0); i < nAggs; i++ {
-		if err := ctr.spillAggList[i].UnmarshalFromReader(reader, ctr.mp); err != nil {
+	for _, ag := range ctr.spillAggList {
+		width := len(ag.PartialTypes())
+		if err := ag.LoadPartial(states[:width], ctr.mp); err != nil {
 			return err
 		}
-		if err := validateDecodedAggregateGroupCount(
-			ctr.spillAggList[i], bat.RowCount()); err != nil {
-			return err
-		}
-	}
-	if reader.Len() > 0 {
-		return moerr.NewInternalErrorNoCtx(
-			"unexpected bytes after the aggregate partial")
+		states = states[width:]
 	}
 
-	// Publish the validated header only after its aggregate payload has been
-	// decoded. A rejected partial must not poison the mode used by a retry.
-	ctr.mtyp = incomingType
-	ctr.keyNullable = incomingNullable
+	// Publish the mode only after the states have loaded. A rejected partial
+	// must not poison the mode used by a retry.
+	ctr.mtyp = mtyp
+	ctr.keyNullable = nullable
 	ctr.mergePartialMetadataSet = true
 
 	if ctr.mtyp == H0 && len(ctr.groupByBatches) == 0 {
-		gb, err := ctr.createNewGroupByBatch(bat.Vecs, 1)
+		gb, err := ctr.createNewGroupByBatch(keys, 1)
 		if err != nil {
 			return err
 		}
@@ -583,17 +547,32 @@ func (mergeGroup *MergeGroup) prepareBuildBatch(
 		ctr.groupByBatches = append(ctr.groupByBatches, gb)
 	}
 
-	if ctr.mtyp == H0 || len(bat.Vecs) == 0 {
+	if ctr.mtyp == H0 || len(keys) == 0 {
 		return nil
 	}
-	if err := validateMergeGroupColumnTypes(ctr.groupByTypes, bat.Vecs); err != nil {
+	if err := validateMergeGroupColumnTypes(ctr.groupByTypes, keys); err != nil {
 		return err
 	}
 	if ctr.hr.IsEmpty() {
-		ctr.initGroupKeyTypesFromBatch(bat.Vecs)
+		ctr.initGroupKeyTypesFromBatch(keys)
 		if err := ctr.buildHashTable(proc.Ctx, 0); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+// measurePartialWidth counts the state columns that follow the group keys in
+// a partial result. MergeGroup measures it when the first partial arrives.
+func (ctr *container) measurePartialWidth(singleGroup bool) error {
+	aggs, err := ctr.makeSpillAggListForMode(ctr.aggExprs, singleGroup)
+	if err != nil {
+		return err
+	}
+	defer freeAggList(aggs)
+	ctr.partialWidth = 0
+	for _, ag := range aggs {
+		ctr.partialWidth += len(ag.PartialTypes())
 	}
 	return nil
 }
@@ -635,29 +614,6 @@ func mergeGroupHashKeyHasNull(vec *vector.Vector) bool {
 		return vec.Length() > 0
 	}
 	return vec.GetNulls().GetBitmap().CountRange(0, uint64(vec.Length())) > 0
-}
-
-func mergeGroupHashKeyHasVariableLength(vectors []*vector.Vector) bool {
-	for _, vec := range vectors {
-		if vec != nil && vec.GetType().Oid.FixedLength() < 0 {
-			return true
-		}
-	}
-	return false
-}
-
-func mergeGroupShortVariableHashKey(vectors []*vector.Vector, nullable bool) bool {
-	if !mergeGroupHashKeyHasVariableLength(vectors) {
-		return false
-	}
-	width := 0
-	for _, vec := range vectors {
-		if vec == nil {
-			return false
-		}
-		width += GetKeyWidth(vec.GetType().Oid, vec.GetType().Width, nullable)
-	}
-	return width <= 8
 }
 
 func validateMergeGroupColumnTypes(

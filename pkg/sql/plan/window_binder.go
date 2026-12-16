@@ -46,6 +46,8 @@ type windowFuncExprBinder interface {
 	mysqlSpecialOrderKey(*plan.Expr, *plan.Type) (*plan.Expr, error)
 	GetContext() context.Context
 	GetProcess() *process.Process
+	isUdaCall(string) (bool, error)
+	bindUdaCall(string, *tree.FuncExpr, int32) (*plan.Expr, error)
 }
 
 const maxWindowsPerQueryBlock = 127
@@ -1444,7 +1446,16 @@ func bindWindowFuncExpr(b windowFuncExprBinder, ctx *BindContext, funcName strin
 	}
 
 	// window function
-	windowFunc, err := b.bindPreparedNumericFuncExpr(funcName, windowArgs, depth)
+	isUda, err := b.isUdaCall(funcName)
+	if err != nil {
+		return nil, err
+	}
+	var windowFunc *plan.Expr
+	if isUda {
+		windowFunc, err = b.bindUdaCall(funcName, astExpr, depth)
+	} else {
+		windowFunc, err = b.bindPreparedNumericFuncExpr(funcName, windowArgs, depth)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -1499,8 +1510,10 @@ func bindWindowFuncExpr(b windowFuncExprBinder, ctx *BindContext, funcName strin
 			return nil, err
 		}
 	}
-	if err := SplitAggregateConfig(b.GetContext(), windowFunc.GetF()); err != nil {
-		return nil, err
+	if !isUda {
+		if err := SplitAggregateConfig(b.GetContext(), windowFunc.GetF()); err != nil {
+			return nil, err
+		}
 	}
 
 	if colPos, ok := ctx.windowByAst[astStr]; ok {

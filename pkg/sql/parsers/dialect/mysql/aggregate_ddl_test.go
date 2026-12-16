@@ -35,9 +35,14 @@ func TestAggregateDDLParse(t *testing.T) {
 			"create aggregate m (varchar(10)) (sfunc = db1.f, stype = (varchar(10)), initcond = ('it''s'))"},
 		{"drop aggregate if exists my_avg (double)", "drop aggregate if exists my_avg (double)"},
 		{"drop aggregate d.my_avg (double, int)", "drop aggregate d.my_avg (double, int)"},
+		// the moving-aggregate options, after the others whatever their order
+		{"create aggregate m (bigint) (minvfunc = '-', sfunc = '+', mstype = (bigint, int), msfunc = f, stype = bigint, minitcond = (0, null), mfinalfunc = g)",
+			"create aggregate m (bigint) (sfunc = '+', stype = bigint, msfunc = f, minvfunc = '-', mstype = (bigint, int), mfinalfunc = g, minitcond = (0, null))"},
+		{"create aggregate m (bigint) (sfunc = '+', stype = bigint, msfunc = '+', minvfunc = '-', mstype = bigint, minitcond = 0)",
+			"create aggregate m (bigint) (sfunc = '+', stype = bigint, msfunc = '+', minvfunc = '-', mstype = bigint, minitcond = 0)"},
 		// the option names stay identifiers
-		{"select sfunc, stype, combinefunc, finalfunc, initcond, aggregate from aggregate",
-			"select sfunc, stype, combinefunc, finalfunc, initcond, aggregate from aggregate"},
+		{"select sfunc, stype, combinefunc, finalfunc, initcond, aggregate, msfunc, minvfunc, mstype, mfinalfunc, minitcond from aggregate",
+			"select sfunc, stype, combinefunc, finalfunc, initcond, aggregate, msfunc, minvfunc, mstype, mfinalfunc, minitcond from aggregate"},
 	}
 	for _, c := range ok {
 		stmts, err := Parse(context.Background(), c.in, 1)
@@ -55,6 +60,10 @@ func TestAggregateDDLParse(t *testing.T) {
 		"create aggregate a (bigint) (sfunc = f, stype = bigint, finalfunc = f, finalfunc = g)",
 		"create aggregate a (bigint) (sfunc = f, stype = bigint, initcond = 1, initcond = 2)",
 		"create aggregate a (bigint) (sfunc = f, stype = bigint, initcond = f(1))",
+		"create aggregate a (bigint) (sfunc = f, stype = bigint, msfunc = f, msfunc = g)",
+		"create aggregate a (bigint) (sfunc = f, stype = bigint, minvfunc = f, minvfunc = g)",
+		"create aggregate a (bigint) (sfunc = f, stype = bigint, mstype = int, mstype = int)",
+		"create aggregate a (bigint) (sfunc = f, stype = bigint, minitcond = 1, minitcond = 2)",
 		"create aggregate a (bigint) (bogus = f, stype = bigint)",
 		"create aggregate a (bigint)",
 	}
@@ -78,6 +87,11 @@ func TestAggregateDDLParse(t *testing.T) {
 		"create aggregate a (bigint) (sfunc = f)",
 		"create aggregate a (bigint) (sfunc = f, stype = (bigint, int), initcond = 0)",
 		"create aggregate a (bigint) (sfunc = f, stype = bigint, initcond = ?)",
+		// MSFUNC, MINVFUNC and MSTYPE come together
+		"create aggregate a (bigint) (sfunc = f, stype = bigint, msfunc = f, mstype = bigint)",
+		"create aggregate a (bigint) (sfunc = f, stype = bigint, minvfunc = f, mstype = bigint)",
+		"create aggregate a (bigint) (sfunc = f, stype = bigint, msfunc = f, minvfunc = g)",
+		"create aggregate a (bigint) (sfunc = f, stype = bigint, msfunc = f, minvfunc = g, mstype = bigint, minitcond = (1, 2))",
 	} {
 		stmts, err := Parse(context.Background(), in, 1)
 		require.NoError(t, err, in)

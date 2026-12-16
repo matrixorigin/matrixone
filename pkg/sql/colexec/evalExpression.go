@@ -208,11 +208,16 @@ func (expr *memoExpressionExecutor) TypeName() string   { return "memo expressio
 type memoRootExpressionExecutor struct {
 	executor ExpressionExecutor
 	states   []*memoExpressionState
+	// values are the root's shared value-pick evaluations.
+	values []*valueCallState
 }
 
 func (expr *memoRootExpressionExecutor) resetCachedValues() {
 	for _, state := range expr.states {
 		state.clear()
+	}
+	for _, state := range expr.values {
+		state.newBatch()
 	}
 }
 
@@ -246,6 +251,19 @@ type expressionExecutorBuildContext struct {
 	states         []*memoExpressionState
 	joinActivation *[]ExpressionExecutor
 	jsonBindings   map[*plan.Function]*jsonProjectionBinding
+	// valueCalls groups the value picks that share an evaluation
+	// (bindValueCalls); values are the root's groups (not a list's).
+	valueCalls map[*plan.Function]*valueCallGroup
+	values     []*valueCallState
+}
+
+// root is the root executor built with buildCtx: wrapped to start each
+// evaluation with new memo and value-pick results when it has any.
+func (buildCtx *expressionExecutorBuildContext) root(executor ExpressionExecutor) ExpressionExecutor {
+	if len(buildCtx.states) == 0 && len(buildCtx.values) == 0 {
+		return executor
+	}
+	return &memoRootExpressionExecutor{executor: executor, states: buildCtx.states, values: buildCtx.values}
 }
 
 type temporalDiagnosticMode uint8
@@ -280,6 +298,42 @@ func NewOwnedConstantFilterExecutors(proc *process.Process, exprs []*plan.Expr) 
 		foldOwnedLiteralNumericCast: true,
 		temporalMode:                temporalOwnedFilter,
 	})
+}
+
+// NewFilterExecutors builds a filter's predicates, as
+// NewOwnedConstantFilterExecutors does when ownsConstantCastWarnings, else
+// with allocation. The value picks f(x).k of one call in them share one
+// evaluation: the filter calls picks.NewBatch before evaluating them on a
+// batch, and picks.Compact when it compacts the batch.
+func NewFilterExecutors(
+	proc *process.Process,
+	exprs []*plan.Expr,
+	allocation *mpool.MPool,
+	ownsConstantCastWarnings bool,
+) ([]ExpressionExecutor, *ValuePicks, error) {
+	var scope expressionDiagnosticScope
+	if ownsConstantCastWarnings {
+		allocation = nil
+		scope = expressionDiagnosticScope{foldOwnedLiteralNumericCast: true, temporalMode: temporalOwnedFilter}
+	}
+	picks := BindValuePicks(exprs...)
+	executors, err := newExpressionExecutorsWithBindings(proc, exprs, allocation, scope, nil, picks)
+	if err != nil {
+		return nil, nil, err
+	}
+	return executors, picks, nil
+}
+
+// NewExpressionExecutorsSharingValues is
+// NewExpressionExecutorsFromPlanExpressionsWithAllocation for an owner's
+// list whose value picks picks groups (BindValuePicks).
+func NewExpressionExecutorsSharingValues(
+	proc *process.Process,
+	exprs []*plan.Expr,
+	selection *mpool.MPool,
+	picks *ValuePicks,
+) ([]ExpressionExecutor, error) {
+	return newExpressionExecutorsWithBindings(proc, exprs, selection, expressionDiagnosticScope{}, nil, picks)
 }
 
 func NewExpressionExecutorsFromPlanExpressions(proc *process.Process, planExprs []*plan.Expr) (executors []ExpressionExecutor, err error) {
@@ -334,7 +388,7 @@ func NewJoinProbeExpressionExecutors(
 	execs := make([]ExpressionExecutor, len(planExprs))
 	scope := expressionDiagnosticScope{foldOwnedLiteralNumericCast: true, joinOwner: owner}
 	for i, expr := range planExprs {
-		buildCtx := &expressionExecutorBuildContext{joinActivation: &activation}
+		buildCtx := &expressionExecutorBuildContext{joinActivation: &activation, valueCalls: bindValueCalls(nil, expr)}
 		var err error
 		execs[i], err = newExpressionExecutorWithAllocation(proc, expr, selection, buildCtx, scope)
 		if err != nil {
@@ -343,9 +397,7 @@ func NewJoinProbeExpressionExecutors(
 			}
 			return nil, nil, err
 		}
-		if len(buildCtx.states) > 0 {
-			execs[i] = &memoRootExpressionExecutor{executor: execs[i], states: buildCtx.states}
-		}
+		execs[i] = buildCtx.root(execs[i])
 	}
 	return execs, activation, nil
 }
@@ -356,15 +408,19 @@ func newExpressionExecutorsWithScope(
 	selection *mpool.MPool,
 	scope expressionDiagnosticScope,
 ) ([]ExpressionExecutor, error) {
-	return newExpressionExecutorsWithBindings(proc, planExprs, selection, scope, nil)
+	return newExpressionExecutorsWithBindings(proc, planExprs, selection, scope, nil, nil)
 }
 
+// newExpressionExecutorsWithBindings builds the executors of planExprs. The
+// value picks that picks groups share an evaluation across them; with nil,
+// picks share within each root.
 func newExpressionExecutorsWithBindings(
 	proc *process.Process,
 	planExprs []*plan.Expr,
 	selection *mpool.MPool,
 	scope expressionDiagnosticScope,
 	bindings map[*plan.Function]*jsonProjectionBinding,
+	picks *ValuePicks,
 ) (executors []ExpressionExecutor, err error) {
 	if err := plan.RequireLegacyCollations(planExprs); err != nil {
 		return nil, err
@@ -372,6 +428,11 @@ func newExpressionExecutorsWithBindings(
 	executors = make([]ExpressionExecutor, len(planExprs))
 	for i := range executors {
 		buildCtx := &expressionExecutorBuildContext{jsonBindings: bindings}
+		if picks != nil {
+			buildCtx.valueCalls = picks.groups
+		} else {
+			buildCtx.valueCalls = bindValueCalls(nil, planExprs[i])
+		}
 		executors[i], err = newExpressionExecutorWithAllocation(proc, planExprs[i], selection, buildCtx, scope)
 		if err != nil {
 			for j := 0; j < i; j++ {
@@ -379,9 +440,7 @@ func newExpressionExecutorsWithBindings(
 			}
 			return nil, err
 		}
-		if len(buildCtx.states) > 0 {
-			executors[i] = &memoRootExpressionExecutor{executor: executors[i], states: buildCtx.states}
-		}
+		executors[i] = buildCtx.root(executors[i])
 	}
 	return executors, err
 }
@@ -398,12 +457,12 @@ func NewExpressionExecutorWithAllocation(
 	if err := plan.RequireLegacyCollations(planExpr); err != nil {
 		return nil, err
 	}
-	buildCtx := &expressionExecutorBuildContext{}
+	buildCtx := &expressionExecutorBuildContext{valueCalls: bindValueCalls(nil, planExpr)}
 	executor, err := newExpressionExecutorWithAllocation(proc, planExpr, selection, buildCtx, expressionDiagnosticScope{})
-	if err != nil || len(buildCtx.states) == 0 {
-		return executor, err
+	if err != nil {
+		return nil, err
 	}
-	return &memoRootExpressionExecutor{executor: executor, states: buildCtx.states}, nil
+	return buildCtx.root(executor), nil
 }
 
 func newExpressionExecutorWithAllocation(
@@ -605,6 +664,12 @@ func newExpressionExecutorWithAllocation(
 		if err != nil {
 			return nil, err
 		}
+		group := buildCtx.valueCalls[t.F]
+		if group != nil && group.state != nil {
+			group.state.refs.Retain()
+			return &valuePickExecutor{state: group.state, pick: int(t.F.ValueIndex) - 1}, nil
+		}
+		var call *function.ValueCall
 
 		deferDiagnostic := scope.joinOwner != nil &&
 			function.IsStatementConstantInput(planExpr) && !function.ContainsRowScopedConversion(planExpr)
@@ -627,7 +692,14 @@ func newExpressionExecutorWithAllocation(
 				(function.IsTemporalTextDiagnosticCall(planExpr) && scope.temporalDiagnosticsPerRow(planExpr, deferDiagnostic))
 			executor.timeDependent = overload.IsRealTimeRelated()
 			executor.fid, _ = function.DecodeOverloadID(overloadID)
-			executor.evalFn, executor.resetFn, executor.freeFn, _, err = overload.GetPlanExecuteMethod(t.F)
+			if group != nil {
+				call, err = overload.GetValueCall(t.F, ownerMP)
+				if err == nil {
+					executor.evalFn, executor.resetFn, executor.freeFn = call.Eval, call.Reset, call.Free
+				}
+			} else {
+				executor.evalFn, executor.resetFn, executor.freeFn, _, err = overload.GetPlanExecuteMethod(t.F)
+			}
 			if err != nil {
 				executor.Free()
 				return nil, err
@@ -676,6 +748,15 @@ func newExpressionExecutorWithAllocation(
 				*buildCtx.joinActivation = append(*buildCtx.joinActivation, wrapped)
 			}
 			return wrapped, nil
+		}
+		if group != nil {
+			group.state = newValueCallState(executor, call, t.F)
+			if group.picks == nil {
+				buildCtx.values = append(buildCtx.values, group.state)
+			} else {
+				group.picks.states = append(group.picks.states, group.state)
+			}
+			return &valuePickExecutor{state: group.state, pick: group.state.pick}, nil
 		}
 		return executor, nil
 	}
@@ -1760,7 +1841,7 @@ func isRowAlignedExpressionExecutor(executor ExpressionExecutor) bool {
 			executor = source.executor
 		case fusedExpressionExecutor:
 			executor = source.genericRoot()
-		case *ColumnExpressionExecutor, *ExternalRoutineEval:
+		case *ColumnExpressionExecutor, *ExternalRoutineEval, *valuePickExecutor:
 			return true
 		case *FunctionExpressionExecutor:
 			return !source.folded.canFold
@@ -4066,15 +4147,22 @@ func MakeEvalVectorWithAllocation(
 	expressions []*plan.Expr,
 	selection *mpool.MPool,
 ) (ev ExprEvalVector, err error) {
+	return MakeEvalVectorSharingValues(proc, expressions, selection, nil)
+}
+
+// MakeEvalVectorSharingValues is MakeEvalVectorWithAllocation for an owner's
+// list whose value picks picks groups (BindValuePicks).
+func MakeEvalVectorSharingValues(
+	proc *process.Process,
+	expressions []*plan.Expr,
+	selection *mpool.MPool,
+	picks *ValuePicks,
+) (ev ExprEvalVector, err error) {
 	if len(expressions) == 0 {
 		return
 	}
 
-	ev.Executor, err = NewExpressionExecutorsFromPlanExpressionsWithAllocation(
-		proc,
-		expressions,
-		selection,
-	)
+	ev.Executor, err = NewExpressionExecutorsSharingValues(proc, expressions, selection, picks)
 	if err != nil {
 		return
 	}

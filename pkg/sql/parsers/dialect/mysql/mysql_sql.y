@@ -768,6 +768,7 @@ func makeWindowSpec(refName *tree.CStr, partitionBy tree.Exprs, orderBy tree.Ord
 
 // user-defined aggregates
 %token <str> AGGREGATE SFUNC STYPE COMBINEFUNC FINALFUNC INITCOND
+%token <str> MSFUNC MINVFUNC MSTYPE MFINALFUNC MINITCOND
 
 // Sample Related.
 %token <str> PERCENT SAMPLE
@@ -9676,6 +9677,34 @@ aggregate_option:
     {
         $$ = &tree.AggregateOptions{InitCond: $4}
     }
+|   MSFUNC '=' aggregate_func_ref
+    {
+        $$ = &tree.AggregateOptions{Moving: &tree.AggregateOptions{SFunc: $3}}
+    }
+|   MINVFUNC '=' aggregate_func_ref
+    {
+        $$ = &tree.AggregateOptions{Moving: &tree.AggregateOptions{InvFunc: $3}}
+    }
+|   MFINALFUNC '=' aggregate_func_ref
+    {
+        $$ = &tree.AggregateOptions{Moving: &tree.AggregateOptions{FinalFunc: $3}}
+    }
+|   MSTYPE '=' column_type
+    {
+        $$ = &tree.AggregateOptions{Moving: &tree.AggregateOptions{SType: []tree.ResolvableTypeReference{$3}}}
+    }
+|   MSTYPE '=' '(' aggregate_stype_list ')'
+    {
+        $$ = &tree.AggregateOptions{Moving: &tree.AggregateOptions{SType: $4, Multi: true}}
+    }
+|   MINITCOND '=' aggregate_init_value
+    {
+        $$ = &tree.AggregateOptions{Moving: &tree.AggregateOptions{InitCond: tree.Exprs{$3}}}
+    }
+|   MINITCOND '=' '(' aggregate_init_list ')'
+    {
+        $$ = &tree.AggregateOptions{Moving: &tree.AggregateOptions{InitCond: $4}}
+    }
 
 aggregate_func_ref:
     func_name
@@ -14451,6 +14480,10 @@ simple_expr:
     {
         $$ = tree.NewValueOfName($1, tree.Identifier($3.Compare()))
     }
+|   function_call_generic '.' '*'
+    {
+        $$ = tree.NewValueOfAll($1)
+    }
 |   function_call_keyword
     {
         $$ = $1
@@ -15709,6 +15742,30 @@ function_call_generic:
             FuncName: tree.NewCStr($1, 1),
             IsGeneric: isSQLModeSensitiveFunctionName($1),
             Exprs: $3,
+        }
+    }
+|   generic_function_name '(' expression_list_opt ')' window_spec
+    {
+        // A user-defined aggregate over a window: the binder refuses OVER on
+        // any other function that is not a window function.
+        name := tree.NewUnresolvedColName($1)
+        $$ = &tree.FuncExpr{
+            Func: tree.FuncName2ResolvableFunctionReference(name),
+            FuncName: tree.NewCStr($1, 1),
+            Exprs: $3,
+            WindowSpec: $5,
+        }
+    }
+|   generic_function_name '(' expression_list order_by_clause ')'
+    {
+        // An aggregate's ORDER BY: the binder takes it for a user-defined
+        // aggregate and refuses it elsewhere.
+        name := tree.NewUnresolvedColName($1)
+        $$ = &tree.FuncExpr{
+            Func: tree.FuncName2ResolvableFunctionReference(name),
+            FuncName: tree.NewCStr($1, 1),
+            Exprs: $3,
+            OrderBy: $4,
         }
     }
 |   FLUSH '(' expression_list_opt ')'
@@ -18489,6 +18546,11 @@ non_reserved_keyword:
 |	COMBINEFUNC
 |	FINALFUNC
 |	INITCOND
+|	MSFUNC
+|	MINVFUNC
+|	MSTYPE
+|	MFINALFUNC
+|	MINITCOND
 |	SAMPLE
 |	PERCENT
 |	OWNERSHIP

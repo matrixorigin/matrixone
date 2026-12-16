@@ -15,7 +15,6 @@
 package aggexec
 
 import (
-	"bytes"
 	"fmt"
 	"math"
 	"testing"
@@ -247,11 +246,9 @@ func TestGroupSumPartialRoundTrip(t *testing.T) {
 			require.NoError(t, err)
 			require.NoError(t, source.GroupGrow(41)) // group 41 has no row
 			fillSum(t, source, batches)
-			var partial bytes.Buffer
-			require.NoError(t, source.SaveIntermediateResultOfChunk(0, &partial))
 			restored, err := MakeGroupAgg(mp, AggIdOfSum, false, nil, nil, arg.typ)
 			require.NoError(t, err)
-			require.NoError(t, restored.UnmarshalFromReader(bytes.NewReader(partial.Bytes()), mp))
+			transferPartial(t, source, 0, restored, mp)
 			require.Equal(t, sumRows(t, mp, source), sumRows(t, mp, restored))
 			for _, b := range batches {
 				b.vec.Free(mp)
