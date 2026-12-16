@@ -296,7 +296,10 @@ func (b *GroupBinder) BindExpr(astExpr tree.Expr, depth int32, isRoot bool) (*pl
 			if numVal.Negative() {
 				colPos = -colPos
 			}
-			if colPos < 1 || int(colPos) > len(b.selectList) {
+			// Grouping-set branches append generated ORDER BY expressions after
+			// the authored select list. Those hidden slots are not GROUP BY ordinals.
+			visibleArity := len(b.selectList) - b.ctx.groupingSetOrderHiddenCount
+			if colPos < 1 || int(colPos) > visibleArity {
 				return nil, moerr.NewSyntaxErrorf(b.GetContext(), "GROUP BY position %v is not in select list", colPos)
 			}
 

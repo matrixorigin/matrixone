@@ -134,6 +134,30 @@ func TestGroupOrderSelectPositionSQL(t *testing.T) {
 			}
 		})
 
+		t.Run("34733 rollup hidden order slot", func(t *testing.T) {
+			conn := connect(t, false)
+			for _, ordinal := range []string{"2", "+2", "(+2)"} {
+				var value any
+				err := conn.QueryRowContext(ctx,
+					"select count(*) from c group by "+ordinal+" with rollup order by b+1").Scan(&value)
+				require.ErrorContains(t, err, "GROUP BY position 2 is not in select list", ordinal)
+			}
+			require.Equal(t, [][]string{{"1", "2"}, {"2", "2"}, {"NULL", "4"}}, query(t, conn,
+				"select a,count(*) from c group by +1 with rollup order by sum(b)+1,1"))
+		})
+		t.Run("34733 rollup window unary plus", func(t *testing.T) {
+			conn := connect(t, false)
+			const prefix = "select row_number() over (order by a) as rn,a as x,count(*) from c group by x,"
+			const suffix = " with rollup order by x,rn"
+			want := query(t, conn, prefix+"a"+suffix)
+			// x and a are independent grouping items, so ROLLUP also emits
+			// one subtotal per x in addition to the detail and grand-total rows.
+			require.Len(t, want, 5)
+			for _, ordinal := range []string{"2", "+2", "(+2)"} {
+				require.Equal(t, want, query(t, conn, prefix+ordinal+suffix), ordinal)
+			}
+		})
+
 		t.Run("34734 permissive duplicate alias", func(t *testing.T) {
 			require.Equal(t, [][]string{{"1", "10", "2"}, {"2", "10", "2"}}, query(t, connect(t, true),
 				"select a+0 as k,b+0 as k,count(*) as cnt from c group by k order by 1"))
@@ -144,6 +168,31 @@ func TestGroupOrderSelectPositionSQL(t *testing.T) {
 			require.NoError(t, err)
 			defer conn.ExecContext(context.Background(), "deallocate prepare p")
 			require.Equal(t, [][]string{{"1", "10", "2"}, {"2", "10", "2"}}, query(t, conn, "execute p"))
+		})
+		t.Run("34734 parenthesized duplicate alias", func(t *testing.T) {
+			require.Equal(t, [][]string{{"1", "10", "2"}, {"2", "10", "2"}}, query(t, connect(t, true),
+				"select a+0 as k,b+0 as k,count(*) as cnt from c group by (k) order by 1"))
+		})
+		t.Run("34734 prepared parenthesized duplicate alias", func(t *testing.T) {
+			conn := connect(t, true)
+			_, err := conn.ExecContext(ctx, "prepare p from 'select a+0 as k,b+0 as k,count(*) as cnt from c group by (k) order by 1'")
+			require.NoError(t, err)
+			defer conn.ExecContext(context.Background(), "deallocate prepare p")
+			require.Equal(t, [][]string{{"1", "10", "2"}, {"2", "10", "2"}}, query(t, conn, "execute p"))
+		})
+		t.Run("34734 parenthesized constant alias", func(t *testing.T) {
+			conn := connect(t, true)
+			require.Equal(t, [][]string{{"99", "4"}}, query(t, conn,
+				"select +99 as k,count(*) from c group by k"))
+			require.Equal(t, [][]string{{"99", "4"}}, query(t, conn,
+				"select +99 as k,count(*) from c group by (k)"))
+		})
+		t.Run("34734 prepared parenthesized constant alias", func(t *testing.T) {
+			conn := connect(t, true)
+			_, err := conn.ExecContext(ctx, "prepare p from 'select +99 as k,count(*) from c group by (k)'")
+			require.NoError(t, err)
+			defer conn.ExecContext(context.Background(), "deallocate prepare p")
+			require.Equal(t, [][]string{{"99", "4"}}, query(t, conn, "execute p"))
 		})
 		t.Run("34734 explicit and positional controls", func(t *testing.T) {
 			conn := connect(t, true)
@@ -165,9 +214,15 @@ func TestGroupOrderSelectPositionSQL(t *testing.T) {
 			require.Equal(t, [][]string{{"1", "4"}}, query(t, conn,
 				"select a+0 as b,count(*) from c group by b order by 1"))
 			require.Equal(t, [][]string{{"1", "4"}}, query(t, conn,
+				"select a+0 as b,count(*) from c group by (b) order by 1"))
+			require.Equal(t, [][]string{{"1", "4"}}, query(t, conn,
 				"select 1 as k,count(*) from c group by k"))
 			require.Equal(t, [][]string{{"1", "10", "10", "4"}}, query(t, conn,
 				"select a+0 as k,b+0 as k,b as k,count(*) from c group by k"))
+			require.Equal(t, [][]string{{"1", "99", "4"}}, query(t, conn,
+				"select a as k,+99 as k,count(*) from c group by k"))
+			require.Equal(t, [][]string{{"1", "99", "4"}}, query(t, conn,
+				"select a as k,+99 as k,count(*) from c group by (k)"))
 			var first, second, third any
 			err := connect(t, false).QueryRowContext(ctx,
 				"select a+0 as k,b+0 as k,count(*) from c group by k").Scan(&first, &second, &third)

@@ -11975,11 +11975,14 @@ func (state *rollupWindowRewriteState) remapGroupingOrdinals(selectExprs tree.Se
 	for i, list := range groupingSets {
 		remapped[i] = append(tree.Exprs(nil), list...)
 		for j, group := range list {
-			ordinal, ok := unwrapParenExpr(group).(*tree.NumVal)
-			if !ok || ordinal.Kind() != tree.Int {
+			ordinal, ok := groupByOrdinalNumVal(group)
+			if !ok {
 				continue
 			}
 			pos, _ := ordinal.Int64()
+			if ordinal.Negative() {
+				pos = -pos
+			}
 			if pos < 1 || pos > int64(len(selectExprs)) {
 				return nil, moerr.NewSyntaxErrorNoCtxf("GROUP BY position %v is not in select list", pos)
 			}
@@ -13671,7 +13674,9 @@ func (builder *QueryBuilder) bindGroupBy(
 		!clause.Apart && !clause.Cube && !clause.GroupingSets && !clause.Rollup
 	groupBinder := NewGroupBinder(builder, ctx, selectList, allowScalarSubquery)
 	bindGroup := func(group tree.Expr) error {
-		if name, ok := group.(*tree.UnresolvedName); ok && name.TblName() == "" {
+		// Parentheses around a group identifier do not change alias selection.
+		// Keep the original expression for the non-identifier fallback below.
+		if name, ok := unwrapParenExpr(group).(*tree.UnresolvedName); ok && name.TblName() == "" {
 			col := name.ColName()
 			_, sourceColumn := ctx.bindingByCol[col]
 			alias, aliasExists := ctx.aliasMap[col]
@@ -13682,7 +13687,8 @@ func (builder *QueryBuilder) bindGroupBy(
 				}
 				// GROUP BY resolves expression-only duplicate aliases to the first
 				// expression, without changing alias behavior in other clauses.
-				// Mixed/direct duplicate lists retain the preexisting fallback.
+				// Mixed/direct duplicate lists retain the preexisting last-alias
+				// selection, bound through its projection to preserve provenance.
 				firstExpression := int32(-1)
 				expressionOnly := true
 				for i := range selectList {
@@ -13702,6 +13708,8 @@ func (builder *QueryBuilder) bindGroupBy(
 					_, bindErr := groupBinder.BindProjectionExpr(firstExpression)
 					return bindErr
 				}
+				_, bindErr := groupBinder.BindProjectionExpr(alias.idx)
+				return bindErr
 			}
 		}
 		// ROLLUP prefixes and repeated CTE references share grouping AST nodes.

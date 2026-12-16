@@ -62,6 +62,13 @@ func TestGroupByUnaryPlusUsesSelectOrdinal(t *testing.T) {
 			plannedGroupKeys(t, "select ename, count(*) from constraint_test.emp group by (+1)"),
 		)
 	})
+
+	t.Run("parenthesized bare integer keeps ordinal behavior", func(t *testing.T) {
+		require.Equal(t,
+			plannedGroupKeys(t, "select ename, count(*) from constraint_test.emp group by 1"),
+			plannedGroupKeys(t, "select ename, count(*) from constraint_test.emp group by (1)"),
+		)
+	})
 }
 
 func TestGroupByUnaryPlusOrdinalPassesStrictGrouping(t *testing.T) {
@@ -89,12 +96,45 @@ func TestGroupByUnaryPlusPreservesConstantAndErrorBoundaries(t *testing.T) {
 	}
 }
 
+func TestGroupByOrdinalRejectsGroupingSetHiddenOrderProjection(t *testing.T) {
+	for _, ordinal := range []string{"2", "+2", "(+2)"} {
+		t.Run("hidden position "+ordinal, func(t *testing.T) {
+			_, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t,
+				"select count(*) from nation group by "+ordinal+" with rollup order by n_nationkey+1")
+			require.ErrorContains(t, err, "GROUP BY position 2 is not in select list")
+		})
+	}
+
+	t.Run("visible ordinal remains usable", func(t *testing.T) {
+		_, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t,
+			"select n_regionkey, count(*) from nation group by +1 with rollup order by sum(n_nationkey)+1")
+		require.NoError(t, err)
+	})
+}
+
+func TestGroupByUnaryPlusOrdinalRollupWindowRemapping(t *testing.T) {
+	for _, ordinal := range []string{"2", "+2", "(+2)"} {
+		t.Run("visible projection "+ordinal, func(t *testing.T) {
+			_, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t,
+				"select row_number() over () as rn, n_regionkey as x, count(*) from nation group by x, "+ordinal+" with rollup")
+			require.NoError(t, err)
+		})
+	}
+
+	t.Run("out of range", func(t *testing.T) {
+		_, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t,
+			"select row_number() over () as rn, n_regionkey as x, count(*) from nation group by x, +4 with rollup")
+		require.ErrorContains(t, err, "GROUP BY position 4 is not in select list")
+	})
+}
+
 func TestGroupByDuplicateExpressionAliasUsesFirst(t *testing.T) {
 	const prefix = "select ename+0 as k, deptno+0 as k, count(*) from constraint_test.emp group by "
 	first := plannedGroupKeys(t, prefix+"ename+0")
 	second := plannedGroupKeys(t, prefix+"deptno+0")
 	require.NotEqual(t, first, second, "the independent controls must discriminate the alias owner")
 	require.Equal(t, first, plannedGroupKeys(t, prefix+"k"))
+	require.Equal(t, first, plannedGroupKeys(t, prefix+"(k)"), "parenthesized alias control")
 	require.Equal(t, first, plannedGroupKeys(t, prefix+"1"), "ordinal control")
 	require.Equal(t, second, plannedGroupKeys(t, prefix+"2"), "explicit second-position control")
 }
@@ -104,6 +144,13 @@ func TestGroupByAliasPrecedenceAndConstants(t *testing.T) {
 		require.Equal(t,
 			plannedGroupKeys(t, "select ename+0 as deptno, count(*) from constraint_test.emp group by emp.deptno"),
 			plannedGroupKeys(t, "select ename+0 as deptno, count(*) from constraint_test.emp group by deptno"),
+		)
+	})
+
+	t.Run("parenthesized input column precedes aliases", func(t *testing.T) {
+		require.Equal(t,
+			plannedGroupKeys(t, "select ename+0 as deptno, count(*) from constraint_test.emp group by emp.deptno"),
+			plannedGroupKeys(t, "select ename+0 as deptno, count(*) from constraint_test.emp group by (deptno)"),
 		)
 	})
 
@@ -121,6 +168,21 @@ func TestGroupByAliasPrecedenceAndConstants(t *testing.T) {
 			plannedGroupKeys(t, prefix+"job"),
 			plannedGroupKeys(t, prefix+"k"),
 		)
+	})
+
+	t.Run("parenthesized unary plus alias remains a constant", func(t *testing.T) {
+		const prefix = "select +99 as k, count(*) from constraint_test.emp group by "
+		require.Equal(t,
+			plannedGroupKeys(t, prefix+"k"),
+			plannedGroupKeys(t, prefix+"(k)"),
+		)
+	})
+
+	t.Run("mixed expression fallback keeps projection provenance", func(t *testing.T) {
+		const prefix = "select ename as k, +99 as k, count(*) from constraint_test.emp group by "
+		constant := plannedGroupKeys(t, "select +99 as k, count(*) from constraint_test.emp group by k")
+		require.Equal(t, constant, plannedGroupKeys(t, prefix+"k"))
+		require.Equal(t, constant, plannedGroupKeys(t, prefix+"(k)"))
 	})
 
 	t.Run("unique integer alias remains a constant", func(t *testing.T) {
