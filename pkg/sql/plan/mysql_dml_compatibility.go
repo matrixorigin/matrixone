@@ -733,6 +733,8 @@ func mysqlTableExprReferencesOuterQualifier(
 		return mysqlTableExprReferencesOuterQualifier(tableExpr.Expr, qualifiers, shadowed)
 	case *tree.ParenTableExpr:
 		return mysqlTableExprReferencesOuterQualifier(tableExpr.Expr, qualifiers, shadowed)
+	case *tree.UnpivotTableExpr:
+		return mysqlTableExprReferencesOuterQualifier(tableExpr.Source, qualifiers, shadowed)
 	case *tree.JoinTableExpr:
 		if mysqlTableExprReferencesOuterQualifier(tableExpr.Left, qualifiers, shadowed) ||
 			mysqlTableExprReferencesOuterQualifier(tableExpr.Right, qualifiers, shadowed) {
@@ -769,6 +771,8 @@ func mysqlCollectLocalTableQualifiers(expr tree.TableExpr, names map[string]stru
 		mysqlCollectLocalTableQualifiers(tableExpr.Expr, names)
 	case *tree.ParenTableExpr:
 		mysqlCollectLocalTableQualifiers(tableExpr.Expr, names)
+	case *tree.UnpivotTableExpr:
+		names[strings.ToLower(string(tableExpr.Alias))] = struct{}{}
 	case *tree.JoinTableExpr:
 		mysqlCollectLocalTableQualifiers(tableExpr.Left, names)
 		mysqlCollectLocalTableQualifiers(tableExpr.Right, names)
