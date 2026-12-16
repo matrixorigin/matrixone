@@ -490,6 +490,12 @@ func (v *Vector) Flatten() error {
 // panics, like any other pool exhaustion there.
 func (v *Vector) mustFlatten() {
 	if err := v.flatten(); err != nil {
+		// A capacity rejection panics as a direct MPool capacity error, as
+		// mpool reports one at an operator boundary: it survives remote
+		// pipeline encoding and stays retryable for spilling operators.
+		if mpool.IsRetryableAllocationCapacity(err) {
+			panic(moerr.NewMPoolCapacityNoCtxf("dictionary flatten: %v", err))
+		}
 		panic(err)
 	}
 }

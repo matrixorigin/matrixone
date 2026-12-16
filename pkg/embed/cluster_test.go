@@ -469,6 +469,8 @@ func TestClusterLifecycleAndCNExpansion(t *testing.T) {
 	}
 }
 
+// The test code is sequential, but it runs a second cluster beside the shared one.
+// ut:race
 func TestSharedBaseClusterCanWorkWithConcurrentCluster(t *testing.T) {
 	var first Cluster
 	RunSingleCNBaseClusterTests(t,
