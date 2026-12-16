@@ -5536,6 +5536,16 @@ var (
 			input: "show create publication pub1",
 		},
 		{
+			input: "show create function f1",
+		},
+		{
+			input:  "SHOW CREATE FUNCTION db1.F1",
+			output: "show create function db1.f1",
+		},
+		{
+			input: "show create procedure db1.p1",
+		},
+		{
 			input: "show publications",
 		},
 		{

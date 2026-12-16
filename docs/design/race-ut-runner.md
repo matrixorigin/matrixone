@@ -163,6 +163,29 @@ upgrade and multi-CN packages are selected and every package is classified as
 ordinary. Unsupported flags, unknown packages or preparation failures keep the
 complete ordinary execution path before tests start.
 
+### Race detector scope in the pooled wave
+
+Most embedded-cluster roots drive a cluster through SQL one statement at a
+time. Under `-race` such a root costs several times the CPU (about 7x for
+`pkg/tests/dml`) without detecting more than a root whose own code runs work
+concurrently. With `UT_EMBEDDED_RACE_SCOPE=racy` (the default) the prebuild also
+compiles each package without `-race`. Before dispatch,
+[racyroots](../../optools/racyroots/main.go) classifies the roots from source: a
+root is racy when its body, closures or test helpers (the package's test files
+and `pkg/tests` packages) start a goroutine, use `errgroup` or `sync.WaitGroup`,
+call a `Go` method, `time.AfterFunc` or `context.AfterFunc`, or call
+`Parallel`. A `// ut:race` line in the root's doc comment marks a root whose
+concurrency is inside the server, such as parallel operators or interleaved
+sessions. Files with a `race` build constraint stay under `-race`.
+
+Every pooled job then runs its roots from the binary without `-race` and skips
+its package's racy roots; one extra job per package runs exactly those roots
+from the race binary. The cost profile stays measured under `-race`; jobs
+without it are ordered at `1/UT_NORACE_COST_DIVISOR` of their profiled cost.
+A failed build without `-race`, a classifier failure or
+`UT_EMBEDDED_RACE_SCOPE=all` keeps every root under `-race`. Packages outside
+the embedded-cluster wave always run under `-race`.
+
 ## Native preparation and temporary linking
 
 Make owns its CGo prerequisite. Its invocation-local prepared indication is
@@ -272,6 +295,7 @@ evidence, not approval to change current defaults.
 | --- | --- |
 | Make/CI budgets, group precedence and stage scheduling | [Scheduler tests](../../optools/ut_schedule_test.go) |
 | Prebuilt execution, high-footprint admission, fallback and deadlines | [Embedded scheduler tests](../../optools/ut_embedded_schedule_test.go) |
+| Race detector scope: classification, job split and fallbacks | [Race scope tests](../../optools/ut_race_scope_test.go) and [classifier tests](../../optools/racyroots/main_test.go) |
 | Inventory, batch partition, remaining-budget fallback and helper ownership | [Inventory tests](../../optools/ut_inventory_test.go) |
 | Forced cleanup, status 125 and stale process identity | [Cleanup tests](../../optools/ut_schedule_cleanup_test.go) |
 | Atomic report transfer, native preparation and diagnostic summaries | [Tool tests](../../optools/ut_tools_test.go) and [native owner](../../optools/ut_native_test.go) |
