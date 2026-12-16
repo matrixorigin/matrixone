@@ -656,6 +656,56 @@ func TestCeilDecimal128RequestedScale(t *testing.T) {
 	}
 }
 
+func TestCeilDecimal128Int64ScaleBoundary(t *testing.T) {
+	proc := newMemoryFunctionTestProcess(t)
+	t.Cleanup(func() { proc.Free(); require.Zero(t, proc.Mp().CurrNB()) })
+	decimalType := types.New(types.T_decimal128, 38, 20)
+	value, err := types.ParseDecimal128("1.00000000000000000001", decimalType.Width, decimalType.Scale)
+	require.NoError(t, err)
+
+	t.Run("positive scale above int32", func(t *testing.T) {
+		testCase := NewFunctionTestCase(proc,
+			[]FunctionTestInput{
+				NewFunctionTestInput(decimalType, []types.Decimal128{value}, []bool{false}),
+				NewFunctionTestConstInput(types.T_int64.ToType(), []int64{2147483648}, []bool{false}),
+			},
+			NewFunctionTestResult(decimalType, false, []types.Decimal128{value}, []bool{false}),
+			CeilDecimal128)
+		succeeded, info := testCase.RunAndFree()
+		require.True(t, succeeded, info)
+	})
+
+	for _, tc := range []struct {
+		name   string
+		digits int64
+	}{
+		{name: "negative scale", digits: -19},
+		{name: "negative scale wraps int32", digits: -2147483649},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testCase := NewFunctionTestCase(proc,
+				[]FunctionTestInput{
+					NewFunctionTestInput(decimalType, []types.Decimal128{value}, []bool{false}),
+					NewFunctionTestConstInput(types.T_int64.ToType(), []int64{tc.digits}, []bool{false}),
+				},
+				NewFunctionTestResult(decimalType, true, nil, nil),
+				CeilDecimal128)
+			defer testCase.Free()
+			require.NoError(t, testCase.result.PreExtendAndReset(testCase.fnLength))
+			var err error
+			var failure any
+			func() {
+				defer func() { failure = recover() }()
+				err = CeilDecimal128(testCase.parameters, testCase.result, proc, testCase.fnLength)
+			}()
+			require.Nil(t, failure)
+			require.Error(t, err)
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrOutOfRange), err)
+			require.Contains(t, err.Error(), fmt.Sprintf("ceil(decimal128(38,20),%d)", tc.digits), err)
+		})
+	}
+}
+
 func TestCeilFloorDecimal128Int64Boundaries(t *testing.T) {
 	proc := newMemoryFunctionTestProcess(t)
 	t.Cleanup(func() { proc.Free(); require.Zero(t, proc.Mp().CurrNB()) })
