@@ -119,10 +119,10 @@ func TestMigrationPublishesRuntimeFiltersOnlyOnSuccess(t *testing.T) {
 		check(9)
 		// A later failure outside the SET journal must also discard pending changes.
 		req.SetVarStmts = []string{set}
-		req.UserDefinedVars = []byte("invalid snapshot")
+		req.PrepareStmts = []*query.PrepareStmt{{Name: "p", SQL: "select ("}}
 		require.Error(t, Migrate(t.Context(), dst, req))
 		check(9)
-		req.UserDefinedVars = nil
+		req.PrepareStmts = nil
 		req.SetVarStmts = []string{set, "set " + name + "=true"}
 		require.NoError(t, Migrate(t.Context(), dst, req))
 		check(1)

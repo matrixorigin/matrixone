@@ -644,8 +644,14 @@ func encodedPrimaryKeyAt(bat *batch.Batch, pkIdx, row int, packer *types.Packer)
 // Zone maps can only prune persisted blocks approximately. The exact replay
 // predicate also has to be applied to their rows, including tombstones.
 func filterExactReplayBatch(bat *batch.Batch, primarySeqnum int, tombstone bool, filter *engine.PKFilter) error {
-	if bat == nil || filter == nil || filter.ReplaySpec == nil ||
-		filter.ReplaySpec.Op != function.EQUAL || len(filter.ReplaySpec.Keys) != 1 {
+	if bat == nil || filter == nil {
+		return nil
+	}
+	if lookup := filter.CatalogCreation; lookup != nil && !tombstone {
+		filterCatalogReplayBatch(bat, lookup.TableID)
+		return nil
+	}
+	if filter.ReplaySpec == nil || filter.ReplaySpec.Op != function.EQUAL || len(filter.ReplaySpec.Keys) != 1 {
 		return nil
 	}
 	pkIdx := batchPrimaryKeyIndex(bat, primarySeqnum, tombstone)
@@ -665,6 +671,34 @@ func filterExactReplayBatch(bat *batch.Batch, primarySeqnum int, tombstone bool,
 		bat.Shrink(deletes, true)
 	}
 	return nil
+}
+
+func catalogTableIDVector(bat *batch.Batch, idx int) *vector.Vector {
+	if idx < 0 || idx >= len(bat.Vecs) {
+		return nil
+	}
+	vec := bat.Vecs[idx]
+	if vec == nil || vec.GetType().Oid != types.T_uint64 {
+		return nil
+	}
+	return vec
+}
+
+func filterCatalogReplayBatch(bat *batch.Batch, tableID uint64) {
+	idIdx := batchPrimaryKeyIndex(bat, catalog.MO_TABLES_REL_ID_IDX, false)
+	ids := catalogTableIDVector(bat, idIdx)
+	if ids == nil {
+		return
+	}
+	var discarded []int64
+	for row := 0; row < bat.RowCount(); row++ {
+		if ids.IsNull(uint64(row)) || vector.GetFixedAtNoTypeCheck[uint64](ids, row) != tableID {
+			discarded = append(discarded, int64(row))
+		}
+	}
+	if len(discarded) > 0 {
+		bat.Shrink(discarded, true)
+	}
 }
 
 func sortBatchByPrimaryKeyAndTS(bat *batch.Batch, pkIdx int, mp *mpool.MPool) error {
@@ -1807,7 +1841,7 @@ func (h *AObjectHandle) pruneByCommitTS(obj *objectio.ObjectEntry) bool {
 
 func (h *AObjectHandle) needsBlockPlan(obj *objectio.ObjectEntry) bool {
 	filter := h.p.changesHandle.pkFilter
-	return h.pruneByCommitTS(obj) || (filter != nil && len(filter.Segments) > 0)
+	return h.pruneByCommitTS(obj) || (filter != nil && (len(filter.Segments) > 0 || filter.CatalogCreation != nil))
 }
 
 func (h *AObjectHandle) buildBlockPlan(
@@ -1862,26 +1896,15 @@ func (h *AObjectHandle) buildBlockPlan(
 					fmt.Sprintf("blk=%d reason=%s %s", i, reason, detail),
 				)
 			}
-			// Even for non-evaluable blocks, PK pruning can still skip them.
-			if pkf != nil && len(pkf.Segments) > 0 {
-				pkZM := blk.MustGetColumn(pkSeqnum).ZoneMap()
-				if pkZM.IsInited() && !index.AnySegmentOverlaps(pkZM, pkf.Segments) {
-					plan.shouldReadByBlks[i] = false
-					plan.prunedBlocks++
-				}
+			if !replayBlockMayMatch(blk, pkf, pkSeqnum) {
+				plan.shouldReadByBlks[i] = false
+				plan.prunedBlocks++
 			}
 			continue
 		}
 		evaluableBlockCnt++
+		overlap = overlap && replayBlockMayMatch(blk, pkf, pkSeqnum)
 		plan.shouldReadByBlks[i] = overlap
-		// Apply PK pruning as a secondary filter on blocks that survived commit-TS check.
-		if overlap && pkf != nil && len(pkf.Segments) > 0 {
-			pkZM := blk.MustGetColumn(pkSeqnum).ZoneMap()
-			if pkZM.IsInited() && !index.AnySegmentOverlaps(pkZM, pkf.Segments) {
-				plan.shouldReadByBlks[i] = false
-				overlap = false
-			}
-		}
 		if overlap {
 			overlapBlockCnt++
 		} else {
@@ -1941,6 +1964,21 @@ func (h *AObjectHandle) buildBlockPlan(
 		logutil.Info("ChangesHandle-CommitTSBlockPlan summary", fields...)
 	}
 	return nil
+}
+
+func replayBlockMayMatch(blk objectio.BlockObject, filter *engine.PKFilter, pkSeqnum uint16) bool {
+	if filter == nil {
+		return true
+	}
+	if lookup := filter.CatalogCreation; lookup != nil {
+		zm := blk.MustGetColumn(catalog.MO_TABLES_REL_ID_IDX).ZoneMap()
+		return !zm.IsInited() || zm.GetType() != types.T_uint64 || zm.Contains(lookup.TableID)
+	}
+	if len(filter.Segments) == 0 {
+		return true
+	}
+	zm := blk.MustGetColumn(pkSeqnum).ZoneMap()
+	return !zm.IsInited() || index.AnySegmentOverlaps(zm, filter.Segments)
 }
 
 // blockCommitTSOverlapsRange checks whether one block's commit-ts zonemap
@@ -2442,6 +2480,9 @@ const (
 )
 
 func NewBaseHandler(state *PartitionState, changesHandle *ChangeHandler, start, end types.TS, mp *mpool.MPool, tombstone bool, fs fileservice.FileService, ctx context.Context) (p *baseHandle, err error) {
+	if filter := changesHandle.pkFilter; tombstone && filter != nil && filter.CatalogCreation != nil {
+		return NewBaseHandlerWithObjEntries(ctx, changesHandle, start, end, nil, nil, true, mp, fs)
+	}
 	p = &baseHandle{
 		skipTS:        make(map[types.TS]struct{}),
 		changesHandle: changesHandle,
@@ -2723,6 +2764,10 @@ func (p *baseHandle) newBatchHandleWithRowIterator(
 		return nil
 	}
 	chunkRows, chunkBytes := p.changesHandle.rangeSpillChunkLimits()
+	var catalogLookup *engine.CatalogCreationLookup
+	if filter := p.changesHandle.pkFilter; filter != nil {
+		catalogLookup = filter.CatalogCreation
+	}
 	for iter.Next() {
 		select {
 		case <-ctx.Done():
@@ -2740,6 +2785,14 @@ func (p *baseHandle) newBatchHandleWithRowIterator(
 		}
 		if _, skip := p.skipTS[entry.Time]; tombstone && skip {
 			continue
+		}
+		if catalogLookup != nil && !tombstone {
+			// In-memory inserts start with row ID and commit timestamp.
+			ids := catalogTableIDVector(entry.Batch, 2+catalog.MO_TABLES_REL_ID_IDX)
+			if ids != nil && (ids.IsNull(uint64(entry.Offset)) ||
+				vector.GetFixedAtNoTypeCheck[uint64](ids, int(entry.Offset)) != catalogLookup.TableID) {
+				continue
+			}
 		}
 		if rangeChunkFull(bat, chunkRows, chunkBytes) {
 			if err = flush(); err != nil {
@@ -2908,7 +2961,20 @@ func (p *baseHandle) getObjectEntries(
 // Unknown object zonemaps stay eligible; block pruning can still inspect the
 // actual PK column before loading row data.
 func objectMayMatchPK(obj objectio.ObjectEntry, filter *engine.PKFilter, tombstone bool) bool {
-	if tombstone || filter == nil || !filter.ObjectZMIsPK || len(filter.Segments) == 0 {
+	if filter == nil {
+		return true
+	}
+	if lookup := filter.CatalogCreation; lookup != nil {
+		if tombstone {
+			return false
+		}
+		if !filter.ObjectZMIsPK || len(lookup.DatabasePrefix) == 0 {
+			return true
+		}
+		zm := obj.SortKeyZoneMap()
+		return !zm.IsInited() || !zm.IsString() || zm.MaxTruncated() || zm.PrefixEq(lookup.DatabasePrefix)
+	}
+	if tombstone || !filter.ObjectZMIsPK || len(filter.Segments) == 0 {
 		return true
 	}
 	zm := obj.SortKeyZoneMap()

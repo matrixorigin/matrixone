@@ -45,7 +45,7 @@ func TestConnCacheMatchesLoginWithinTenantLimit(t *testing.T) {
 	resetCalls := 0
 	cache := newConnCache(t.Context(), "", rt.Logger(),
 		withMaxNumTotal(10), withMaxNumPerTenant(4), withAuthConstructor(nil),
-		withResetSessionFunc(func(ServerConn) ([]byte, error) {
+		withResetSessionFunc(func(context.Context, ServerConn) ([]byte, error) {
 			resetCalls++
 			return nil, nil
 		}),
@@ -80,10 +80,10 @@ func TestConnCacheMatchesLoginWithinTenantLimit(t *testing.T) {
 	secondEnabled := newBackend(enabled)
 	collationBackend := newBackend(otherCollation)
 	for _, backend := range []*loginTestBackend{firstEnabled, firstBase, secondEnabled, collationBackend} {
-		require.True(t, cache.Push(tenantBucket, backend))
+		require.True(t, cache.Push(t.Context(), tenantBucket, backend, false))
 	}
 	// A return to a full profile cannot displace the other profiles.
-	require.False(t, cache.Push(tenantBucket, newBackend(enabled)))
+	require.False(t, cache.Push(t.Context(), tenantBucket, newBackend(enabled), false))
 	require.Equal(t, 4, cache.Count())
 	require.Equal(t, 4, resetCalls)
 

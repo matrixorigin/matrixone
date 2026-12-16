@@ -25,6 +25,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/golang/mock/gomock"
@@ -333,19 +334,43 @@ func TestRoutineManagerClosedCancelsActiveLifecycleOperation(t *testing.T) {
 	}
 }
 
-func TestCanceledMigrationAdmissionDoesNotConsumeMigrateOnce(t *testing.T) {
-	routine := NewRoutine(context.Background(), &testMysqlWriter{}, &config.FrontendParameters{})
-	t.Cleanup(routine.cancelRoutineFunc)
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-
-	require.ErrorIs(t, routine.migrateConnectionTo(ctx, &query.MigrateConnToRequest{}), context.Canceled)
-
-	ran := false
-	routine.mc.migrateOnce.Do(func() {
-		ran = true
+func TestRequestWaitsForMigrationToReleaseSession(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		rt := &Routine{mc: newMigrateController()}
+		ctx, cancel := context.WithCancel(t.Context())
+		_, ok := rt.mc.beginOperationWithContext(ctx)
+		require.True(t, ok)
+		admitted := make(chan bool, 1)
+		go func() { admitted <- rt.setInProcessRequest(true) }()
+		synctest.Wait()
+		require.Empty(t, admitted)
+		// Cancellation signals the exporter, but it still owns the session
+		// until it has finished unwinding.
+		cancel()
+		synctest.Wait()
+		require.Empty(t, admitted)
+		rt.mc.endOperation()
+		require.True(t, <-admitted)
+		require.True(t, rt.setInProcessRequest(false))
 	})
-	require.True(t, ran, "caller cancellation before admission must allow a later migration retry")
+}
+
+func TestMigrationAdmissionAndDuplicateReplay(t *testing.T) {
+	ses, _ := newScalarSQLTestSession(t, 48)
+	ses.SetTenantInfo(getDefaultAccount())
+	rt := &Routine{mc: newMigrateController(), ses: ses}
+	req := &query.MigrateConnToRequest{ConnID: 48, RoleState: migrationRoleState(ses)}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	require.ErrorIs(t, rt.migrateConnectionTo(ctx, req), context.Canceled)
+	require.True(t, rt.setInProcessRequest(true))
+	require.ErrorIs(t, rt.migrateConnectionTo(t.Context(), req), moerr.GetOkExpectedMigrationPreparedState())
+	require.True(t, rt.setInProcessRequest(false))
+	require.NoError(t, rt.migrateConnectionTo(t.Context(), req))
+	// A duplicate RPC acknowledges the first replay even during a later SQL request.
+	require.True(t, rt.setInProcessRequest(true))
+	require.NoError(t, rt.migrateConnectionTo(t.Context(), req))
+	require.True(t, rt.setInProcessRequest(false))
 }
 
 func TestCanceledResetAdmissionDoesNotTouchSession(t *testing.T) {
@@ -431,7 +456,7 @@ func TestMigrateConnectionFromRejectsClosedRoutineBeforeReadingSession(t *testin
 	t.Cleanup(routine.cancelRoutineFunc)
 	routine.mc.waitAndClose()
 
-	err := routine.migrateConnectionFromWithContext(context.Background(), &query.MigrateConnFromResponse{}, false)
+	err := routine.migrateConnectionFromWithContext(context.Background(), &query.MigrateConnFromRequest{}, &query.MigrateConnFromResponse{})
 	require.Error(t, err)
 }
 
@@ -486,8 +511,9 @@ func TestMigrateConnectionFromPreservesLastAffectedRows(t *testing.T) {
 func TestRoutineResetSessionKeepsReplacementRegistered(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	oldSession := newTestSession(t, ctrl)
-	timeZone := time.FixedZone("reset-session-test", 8*60*60)
-	oldSession.SetTimeZone(timeZone)
+	require.NoError(t, oldSession.SetSessionSysVar(t.Context(), "time_zone", "+05:30"))
+	timeZone := oldSession.GetTimeZone()
+	require.NotSame(t, time.Local, timeZone)
 	rm, err := NewRoutineManager(context.Background(), "")
 	require.NoError(t, err)
 	rm.sessionManager = queryservice.NewSessionManager()
@@ -500,6 +526,11 @@ func TestRoutineResetSessionKeepsReplacementRegistered(t *testing.T) {
 	require.Len(t, rm.sessionManager.GetAllSessions(), 1)
 
 	resp := &query.ResetSessionResponse{}
+	require.True(t, routine.setInProcessRequest(true))
+	require.ErrorIs(t, routine.resetSession("", resp), moerr.GetOkExpectedMigrationPreparedState())
+	require.Same(t, oldSession, routine.getSession())
+	require.Same(t, timeZone, oldSession.GetTimeZone())
+	require.True(t, routine.setInProcessRequest(false))
 	require.NoError(t, routine.resetSession("", resp))
 
 	newSession := routine.getSession()
@@ -511,7 +542,10 @@ func TestRoutineResetSessionKeepsReplacementRegistered(t *testing.T) {
 
 	require.NotSame(t, oldSession, newSession)
 	require.Equal(t, oldSession.GetUUIDString(), newSession.GetUUIDString())
-	require.Same(t, timeZone, newSession.GetTimeZone())
+	zone, err := newSession.GetSessionSysVar("time_zone")
+	require.NoError(t, err)
+	require.Equal(t, "SYSTEM", zone)
+	require.Same(t, time.Local, newSession.GetTimeZone())
 
 	registered := rm.sessionManager.GetAllSessions()
 	require.Len(t, registered, 1, "successful reset must keep the replacement session registered")
@@ -1253,13 +1287,8 @@ func TestSessionResetExcludesActiveRequest(t *testing.T) {
 	t.Cleanup(rt.cancelRoutineFunc)
 	require.True(t, rt.setInProcessRequest(true))
 	err := rt.resetSessionWithContext(t.Context(), "", &query.ResetSessionResponse{})
-	require.ErrorContains(t, err, "active request")
+	require.ErrorIs(t, err, moerr.GetOkExpectedMigrationPreparedState())
 	require.True(t, rt.mc.tryBeginOperation(), "rejected reset must release lifecycle admission")
 	rt.mc.endOperation()
-	require.True(t, rt.setInProcessRequest(false))
-	rt.resettingSession = true
-	require.False(t, rt.setInProcessRequest(true))
-	rt.resettingSession = false
-	require.True(t, rt.setInProcessRequest(true))
 	require.True(t, rt.setInProcessRequest(false))
 }

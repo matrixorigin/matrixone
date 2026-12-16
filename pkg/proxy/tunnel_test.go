@@ -971,11 +971,6 @@ func TestCOMStatisticsPreservesTransferEligibility(t *testing.T) {
 		})
 	}
 
-	run("silent close followed by quit cannot race a cache reset", func(t *testing.T, wire exchange) {
-		wire.request(closeKnown)
-		wire.checkCache(false)
-	})
-
 	run("silent close then query error, statistics and ping", func(t *testing.T, wire exchange) {
 		wire.request(closeKnown)
 		wire.request(makeSimplePacket("select invalid"))
@@ -1427,17 +1422,23 @@ func TestTunnelRequestBoundaryTracker(t *testing.T) {
 		} {
 			packet := makeSimplePacket("no response")
 			packet[4] = byte(cmd)
-			require.False(t, tun.trackClientRequest(packet))
-			require.Equal(t, cmd != frontend.COM_QUIT, tun.hasInFlightClientRequest())
+			tun.trackClientRequest(packet)
 		}
+		busy, pending := tun.requestStatus()
+		require.False(t, busy)
+		require.True(t, pending)
 		tun.trackServerResponse(makeOKPacket(8))
-		require.True(t, tun.hasInFlightClientRequest(), "unsolicited packets cannot confirm a silent command")
+		_, pending = tun.requestStatus()
+		require.True(t, pending, "unsolicited packets cannot confirm a silent command")
 		require.True(t, tun.trackClientRequest(makeSimplePacket("select 1")))
 		tun.discardConsumedRequest()
-		require.True(t, tun.hasInFlightClientRequest(), "a proxy-local reply cannot confirm CN execution")
-		require.True(t, tun.trackClientRequest(makeSimplePacket("select 1")))
+		_, pending = tun.requestStatus()
+		require.True(t, pending, "a proxy-local reply cannot confirm CN execution")
+		tun.trackClientRequest(makeSimplePacket("select 1"))
 		tun.trackServerResponse(makeOKPacket(8))
-		require.False(t, tun.hasInFlightClientRequest())
+		busy, pending = tun.requestStatus()
+		require.False(t, busy)
+		require.False(t, pending, "a later CN response confirms the silent commands")
 	})
 
 	t.Run("error response", func(t *testing.T) {

@@ -28,13 +28,13 @@ import (
 var Handler *versionHandle
 
 func init() {
-	// Reconcile both offset 7 catalogs before publishing the combined views.
+	// Refresh persisted information_schema views for accounts on the released offset.
 	Handler = &versionHandle{metadata: versions.Version{
 		Version:           "4.0.6",
 		MinUpgradeVersion: "4.0.5",
 		UpgradeCluster:    versions.Yes,
 		UpgradeTenant:     versions.Yes,
-		VersionOffset:     8,
+		VersionOffset:     7,
 	}}
 }
 

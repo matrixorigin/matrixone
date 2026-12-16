@@ -36,6 +36,7 @@ const (
 	defaultMaxNumTotal       = 1024
 	defaultMaxNumPerTenant   = 128
 	defaultConnTimeout       = time.Hour * 12
+	defaultCacheResetTimeout = 3 * time.Second
 	cacheMaintenanceInterval = time.Minute
 	minColdReturnHistory     = 64
 	// At balanced capacity, remember a cold return through five maintenance
@@ -192,7 +193,7 @@ type coldReturn struct {
 type ConnCache interface {
 	// Push pushes a server connection by the key to the cache.
 	// Returns if the connection is pushed into the cache.
-	Push(cacheKey, ServerConn) bool
+	Push(ctx context.Context, key cacheKey, sc ServerConn, silentPending bool) bool
 	// Pop pops a server connection from the cache.
 	Pop(cacheKey, uint32, []byte, []byte, clientInfo) ServerConn
 	// Count returns the total number of cached connections. It is
@@ -232,7 +233,7 @@ type connCache struct {
 	retiringWG sync.WaitGroup
 	closeDone  chan struct{}
 	// resetSessionFunc is the function used to reset session.
-	resetSessionFunc func(ServerConn) ([]byte, error)
+	resetSessionFunc func(context.Context, ServerConn) ([]byte, error)
 	// connTimeout is the timeout for all connections in cache.
 	connTimeout time.Duration
 	// moCluster is the cluster service instance.
@@ -266,7 +267,7 @@ func withAuthConstructor(ac authenticatorConstructor) connCacheOption {
 }
 
 // withResetSessionFunc is the option to set resetSessionFunc of connCache.
-func withResetSessionFunc(f func(ServerConn) ([]byte, error)) connCacheOption {
+func withResetSessionFunc(f func(context.Context, ServerConn) ([]byte, error)) connCacheOption {
 	return func(c *connCache) {
 		c.resetSessionFunc = f
 	}
@@ -328,14 +329,12 @@ func newConnCache(
 	return cc
 }
 
-func (c *connCache) resetSession(sc ServerConn) ([]byte, error) {
+func (c *connCache) resetSession(ctx context.Context, sc ServerConn) ([]byte, error) {
 	// Clear the session in frontend.
 	req := c.queryClient.NewRequest(query.CmdMethod_ResetSession)
 	req.ResetSessionRequest = &query.ResetSessionRequest{
 		ConnID: sc.ConnID(),
 	}
-	ctx, cancel := context.WithTimeoutCause(c.ctx, time.Second*3, moerr.CauseResetSession)
-	defer cancel()
 	addr := getQueryAddress(c.moCluster, sc.RawConn().RemoteAddr().String())
 	if addr == "" {
 		return nil, moerr.NewInternalErrorf(ctx,
@@ -536,18 +535,29 @@ func (c *connCache) unusable(sc *serverConnAuth) bool {
 }
 
 // Push implements the ConnCache interface.
-func (c *connCache) Push(key cacheKey, sc ServerConn) bool {
+func (c *connCache) Push(ctx context.Context, key cacheKey, sc ServerConn, silentPending bool) bool {
 	profile := serverConnCacheProfile(sc)
 	if !c.admit(key, profile, sc, nil) {
 		return false
 	}
 
-	var authString []byte
-	if c.resetSessionFunc != nil {
-		var err error
-		if authString, err = c.resetSessionFunc(sc); err != nil {
+	// ResetSession uses a separate RPC and can overtake a silent command.
+	// Order it on the original stream and share one return budget with the RPC.
+	ctx, cancel := context.WithTimeoutCause(ctx, defaultCacheResetTimeout, moerr.CauseResetSession)
+	defer cancel()
+	if silentPending {
+		ok, err := execStmtWithContext(ctx, sc, internalStmt{cmdType: MySQLCmd(frontend.COM_PING)}, nil)
+		if err != nil || !ok || clearServerConnReadDeadline(sc) != nil {
 			return false
 		}
+	}
+
+	if operationContextCause(ctx) != nil {
+		return false
+	}
+	authString, err := c.resetSessionFunc(ctx, sc)
+	if err != nil || operationContextCause(ctx) != nil {
+		return false
 	}
 
 	var auth Authenticator
