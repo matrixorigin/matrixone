@@ -40,8 +40,8 @@ func cacheTestClient() clientInfo {
 	return clientInfo{originIP: net.ParseIP("127.0.0.1")}
 }
 
-func allowCacheAuth(context.Context, ServerConn, clientInfo, []byte, []byte) ([]byte, error) {
-	return nil, nil
+func allowCacheAuth(context.Context, ServerConn, clientInfo, []byte, []byte) error {
+	return nil
 }
 
 type identityCheckoutServerConn struct {
@@ -90,8 +90,8 @@ func TestConnCacheSeparatesLoginIdentities(t *testing.T) {
 }
 
 func TestConnCacheRefreshFailureDiscardsBackend(t *testing.T) {
-	runTestWithNewConnCacheWithRefresh(t, func(context.Context, ServerConn, clientInfo, []byte, []byte) ([]byte, error) {
-		return nil, fmt.Errorf("authentication rejected")
+	runTestWithNewConnCacheWithRefresh(t, func(context.Context, ServerConn, clientInfo, []byte, []byte) error {
+		return fmt.Errorf("backend unavailable")
 	}, func(cache ConnCache) {
 		client := cacheTestClient()
 		backend := &identityCheckoutServerConn{mockServerConn: newMockServerConn(nil)}
@@ -104,9 +104,9 @@ func TestConnCacheRefreshFailureDiscardsBackend(t *testing.T) {
 
 func TestConnCacheRequestRejectedStopsWithoutDraining(t *testing.T) {
 	refreshCalls := 0
-	runTestWithNewConnCacheWithRefresh(t, func(context.Context, ServerConn, clientInfo, []byte, []byte) ([]byte, error) {
+	runTestWithNewConnCacheWithRefresh(t, func(context.Context, ServerConn, clientInfo, []byte, []byte) error {
 		refreshCalls++
-		return nil, &cacheRequestRejectedError{cause: fmt.Errorf("inaccessible database")}
+		return errCacheLoginRejected
 	}, func(cache ConnCache) {
 		client := cacheTestClient()
 		first := &identityCheckoutServerConn{mockServerConn: newMockServerConn(nil)}
@@ -323,7 +323,7 @@ func runTestWithNewConnCache(
 	maxNumTotal int,
 	maxNumPerTenant int,
 	connTimeout time.Duration,
-	refresh func(context.Context, ServerConn, clientInfo, []byte, []byte) ([]byte, error),
+	refresh func(context.Context, ServerConn, clientInfo, []byte, []byte) error,
 	qt qclient.QueryClient,
 	fn func(cc ConnCache),
 ) {
@@ -358,7 +358,7 @@ func runTestWithNewConnCacheWithMaxNum(t *testing.T, maxNumTotal int, maxNumPerT
 
 func runTestWithNewConnCacheWithRefresh(
 	t *testing.T,
-	refresh func(context.Context, ServerConn, clientInfo, []byte, []byte) ([]byte, error),
+	refresh func(context.Context, ServerConn, clientInfo, []byte, []byte) error,
 	fn func(cc ConnCache),
 ) {
 	runTestWithNewConnCache(t, 100, 50, defaultConnTimeout, refresh, nil, fn)
@@ -459,21 +459,6 @@ func TestConnCache(t *testing.T) {
 		})
 	})
 
-	t.Run("pop - refresh failure discards backend", func(t *testing.T) {
-		runTestWithNewConnCacheWithRefresh(t, func(context.Context, ServerConn, clientInfo, []byte, []byte) ([]byte, error) {
-			return nil, fmt.Errorf("authentication rejected")
-		}, func(cc ConnCache) {
-			c1, _ := net.Pipe()
-			mockConn1 := newMockServerConn(c1)
-			assert.True(t, cc.Push(context.Background(), "k100", mockConn1, false, cacheTestClient()))
-			assert.Equal(t, 1, cc.Count())
-
-			sc := cc.Pop(context.Background(), "k100", 1, nil, nil, cacheTestClient())
-			assert.Nil(t, sc)
-			assert.Equal(t, 0, cc.Count())
-		})
-	})
-
 	t.Run("pop - timeout", func(t *testing.T) {
 		runTestWithNewConnCacheWithConnTimeout(t, 0, func(cc ConnCache) {
 			c1, _ := net.Pipe()
@@ -525,6 +510,41 @@ func TestConnCachePopClearsReadDeadlineAfterConnectionID(t *testing.T) {
 		require.True(t, raw.readDeadline().IsZero(),
 			"cache Pop must clear the deadline armed by SET CONNECTION ID")
 		assert.NoError(t, popped.Close())
+	})
+}
+
+type cancelOnHandoffConn struct {
+	net.Conn
+	cancel context.CancelFunc
+}
+
+func (c cancelOnHandoffConn) SetReadDeadline(d time.Time) error {
+	if d.IsZero() {
+		c.cancel()
+	}
+	return c.Conn.SetReadDeadline(d)
+}
+
+func TestConnCachePopCanceledAtHandoff(t *testing.T) {
+	runTestWithNewConnCacheWithRefresh(t, nil, func(cache ConnCache) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		local, peer := net.Pipe()
+		defer local.Close()
+		defer peer.Close()
+		client := cacheTestClient()
+		first := newMockServerConn(cancelOnHandoffConn{local, cancel})
+		second := newMockServerConn(nil)
+		require.True(t, cache.Push(ctx, "tenant", first, false, client))
+		require.True(t, cache.Push(ctx, "tenant", second, false, client))
+
+		// Cancel after checkout succeeds, while clearing its read deadline.
+		require.Nil(t, cache.Pop(ctx, "tenant", 1, nil, nil, client))
+		require.ErrorIs(t, ctx.Err(), context.Canceled)
+		require.ErrorIs(t, local.SetDeadline(time.Time{}), io.ErrClosedPipe)
+		require.Equal(t, 1, cache.Count())
+		require.Same(t, second, cache.Pop(t.Context(), "tenant", 2, nil, nil, client))
+		require.NoError(t, second.Close())
 	})
 }
 

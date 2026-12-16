@@ -24,6 +24,7 @@ import (
 	"time"
 
 	_ "github.com/go-sql-driver/mysql"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	mruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
@@ -144,14 +145,9 @@ func TestProxyCacheSamePasswordUsersUseCurrentIdentity(t *testing.T) {
 	}
 	waitCacheCount := func(want int) {
 		t.Helper()
-		deadline := time.Now().Add(10 * time.Second)
-		for time.Now().Before(deadline) {
-			if s.ConnCacheCountForTest() == want {
-				return
-			}
-			time.Sleep(50 * time.Millisecond)
-		}
-		require.Equal(t, want, s.ConnCacheCountForTest())
+		require.EventuallyWithT(t, func(c *assert.CollectT) {
+			assert.Equal(c, want, s.ConnCacheCountForTest())
+		}, 10*time.Second, 50*time.Millisecond)
 	}
 
 	alice := connectProxy("issue34806_alice")
@@ -185,6 +181,5 @@ func TestProxyCacheSamePasswordUsersUseCurrentIdentity(t *testing.T) {
 	require.Equal(t, 1, s.ConnCacheCountForTest(),
 		"Alice's reconnect must pop her cached backend")
 	require.NoError(t, aliceAgain.Close())
-	require.NoError(t, bob.Close())
-	time.Sleep(300 * time.Millisecond)
+	waitCacheCount(2)
 }
