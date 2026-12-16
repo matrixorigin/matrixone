@@ -1395,7 +1395,7 @@ func (s *Scope) waitForRuntimeFilters(c *Compile) (out []receivedRuntimeFilter, 
 					return nil, false, msg.BuildError.AsError()
 				}
 				if spec.MustApply && spec.UseMembershipFilter {
-					if err := validateRequiredVectorMembership(spec, msg); err != nil {
+					if err := vectorscan.ValidateRequiredMembership(spec, msg); err != nil {
 						return nil, false, err
 					}
 				}
@@ -1440,21 +1440,6 @@ func (s *Scope) waitForRuntimeFilters(c *Compile) (out []receivedRuntimeFilter, 
 	}
 
 	return runtimeFilters, false, nil
-}
-
-func validateRequiredVectorMembership(spec *plan.RuntimeFilterSpec, msg message.RuntimeFilterMessage) error {
-	if msg.Typ == message.RuntimeFilter_DROP || msg.Typ == message.RuntimeFilter_PASS {
-		// The caller handles terminal DROP and rejects required PASS.
-		return nil
-	}
-	if msg.Typ != message.RuntimeFilter_MEMBERSHIP || msg.Card <= 0 || spec.Expr == nil {
-		return moerr.NewInvalidStateNoCtx("required vector membership is unavailable or malformed")
-	}
-	if msg.Filter == nil || !msg.Filter.Valid() || !msg.Filter.Exact() ||
-		!types.MembershipKeyTypeCompatible(msg.KeyType, types.T(spec.Expr.Typ.Id)) {
-		return moerr.NewInvalidStateNoCtx("required vector membership is not an exact set of the key type")
-	}
-	return nil
 }
 
 func releaseRuntimeKeyFilters(filters []receivedRuntimeFilter) {
