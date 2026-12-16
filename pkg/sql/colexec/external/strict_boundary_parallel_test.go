@@ -657,3 +657,135 @@ func TestStrictParallelProofBudget(t *testing.T) {
 	attempt.calls = strictProbeMaxRecords
 	require.False(t, strictProofFits(guess, target, target+h+1, attempt))
 }
+
+func TestStrictWindowProof(t *testing.T) {
+	allowStrictProofTestWorkers(t)
+	const limit = 128 << 10
+	const guess = 2 << 20
+	// Literal JSON quotes are not field openers. The two worker windows
+	// each cover one block, with a one-byte overlap at their seam.
+	row := strings.Repeat("x", 244) + `{"a":12}|42` + "\n"
+	require.Len(t, row, 256)
+	data := strings.Repeat(row, 2*guess/len(row))
+	const target = guess + 256
+	cols := strictTextCols(2)
+	p, ordinary, fs := strictProofTestParam(t, data, 0)
+	p.CSVRecordLimit = limit
+	got, proof, err := ReadFileOffsetWithProof(p, 2, int64(len(data)), cols, nil)
+	require.NoError(t, err)
+	require.NotNil(t, proof)
+	require.Equal(t, []int64{0, target, target, -1}, got)
+	requireStrictRangesEqual(t, p, data, got)
+	require.Empty(t, ordinary.stages)
+	fs.requireClosed(t)
+	var total int
+	for _, read := range fs.reads {
+		total += read.reader.bytes
+	}
+	require.Less(t, total, limit+strictProbeSoftBytes, "must not replay from byte zero")
+
+	for _, tc := range []struct {
+		name     string
+		position int
+	}{
+		{"first byte", target - limit - 2},
+		{"worker seam", target - limit - 2 + limit/2},
+		{"just before guess", guess - 256},
+		{"oversized", guess - limit - 256},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Put a legal-looking two-field row inside a quoted field. The
+			// opening quote is immediately after a field separator.
+			before := data[:tc.position-1] + "|\"" + strings.Repeat("x", guess-tc.position-1)
+			input := before + row + "\"|42\n" + data[target+5:]
+			p, _, fs := strictProofTestParam(t, input, 0)
+			p.CSVRecordLimit = limit
+			p.Parallel = true
+			ranges, err := ReadFileOffset(p, 2, int64(len(input)), cols)
+			require.NoError(t, err)
+			fs.requireClosed(t)
+			if tc.name == "oversized" || tc.name == "first byte" {
+				end := ranges[1]
+				if end < 0 {
+					end = int64(len(input))
+				}
+				parser, err := newCSVLoadParser(p, strings.NewReader(input[:end]))
+				require.NoError(t, err)
+				for err == nil {
+					_, err = parser.Read(nil)
+				}
+				require.ErrorContains(t, err, "largest-entry-limit")
+				return
+			}
+			require.Equal(t, []int64{0, -1}, ranges)
+			requireStrictRangesEqual(t, p, input, ranges)
+		})
+	}
+}
+
+func TestStrictWindowChecks(t *testing.T) {
+	for _, tc := range []struct {
+		name, input string
+		ok          bool
+	}{
+		{"literal", "x\"abc\nxyz", true},
+		{"separator", "|\"abc\nxyz", false},
+		{"line start", "\n\"abc\nxyz", false},
+		{"buffer seam", strings.Repeat("x", 64<<10) + "|\"abc\nxyz", false},
+		{"escaped LF", "abc\\\nxyz", false},
+		{"CRLF", "abc\r\nxyz", false},
+		{"restart BOM", "abc\n\ufeff", false},
+		{"not LF", "abc|xyz", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := checkStrictWindow(t.Context(), strings.NewReader(tc.input), '|', int64(len(tc.input)-1), true)
+			if tc.ok {
+				require.NoError(t, err)
+			} else {
+				require.ErrorIs(t, err, errStrictBoundaryUnverified)
+			}
+		})
+	}
+}
+
+func TestStrictWindowFailure(t *testing.T) {
+	allowStrictProofTestWorkers(t)
+	data := strictProofTestCSV()
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"short read", io.ErrUnexpectedEOF},
+		{"object replaced", fileservice.ErrObjectChanged},
+		{"canceled", context.Canceled},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, _, fs := strictProofTestParam(t, data, int64(len(strictProofTestHeader)))
+			p.CSVRecordLimit = 128 << 10
+			ctx, cancel := context.WithCancel(p.Ctx)
+			defer cancel()
+			p.Ctx = ctx
+			var injected atomic.Bool
+			fs.configure = func(_ context.Context, call strictProofTestRead) error {
+				if call.size == p.CSVRecordLimit/2+1 && injected.CompareAndSwap(false, true) {
+					if tc.err == context.Canceled {
+						cancel()
+					}
+					call.reader.readErr = tc.err
+				}
+				return nil
+			}
+			got, err := ReadFileOffset(p, 3, int64(len(data)), strictTextCols(2))
+			require.True(t, injected.Load())
+			fs.requireClosed(t)
+			if tc.err == io.ErrUnexpectedEOF {
+				require.NoError(t, err)
+				require.Len(t, got, 6)
+				requireStrictRangesEqual(t, p, data, got)
+			} else {
+				require.ErrorIs(t, err, tc.err)
+				require.Nil(t, got)
+			}
+		})
+	}
+}
