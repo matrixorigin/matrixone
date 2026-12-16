@@ -83,8 +83,8 @@ func TestHandleShowCreateRoutine(t *testing.T) {
 	require.Equal(t, fmt.Sprintf(showCreateFunctionSQL, "'d''b'", "'f'"), queries[len(queries)-1])
 	require.Equal(t, "Create Function", mrs.Columns[2].Name())
 	require.Equal(t, [][]interface{}{
-		{"f", "", "CREATE FUNCTION `f`(a int) RETURNS int LANGUAGE sql AS '$1 + 1'", "utf8mb4", "c1", "c2"},
-		{"f", "", "CREATE FUNCTION `f`(a varchar) RETURNS varchar LANGUAGE sql AS '$1'", "", "", ""},
+		{"f", "", "CREATE FUNCTION `f`(`a` int) RETURNS int LANGUAGE sql AS '$1 + 1'", "utf8mb4", "c1", "c2"},
+		{"f", "", "CREATE FUNCTION `f`(`a` varchar) RETURNS varchar LANGUAGE sql AS '$1'", "", "", ""},
 	}, mrs.Data)
 
 	// A procedure in a named database.

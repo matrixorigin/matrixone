@@ -188,7 +188,7 @@ func ShowCreateProcedureSQL(ctx context.Context, row ProcedureCatalogRow) (strin
 		}
 		fmtCtx.Reset()
 		arg.Type.InternalType.Format(fmtCtx)
-		b.WriteString(inOut[arg.InOutType] + arg.ArgName + " " + fmtCtx.String())
+		b.WriteString(inOut[arg.InOutType] + sqlquote.Ident(arg.ArgName) + " " + fmtCtx.String())
 	}
 	b.WriteString(") LANGUAGE ")
 	b.WriteString(routineLiteral(row.Lang, row.SQLMode))
@@ -198,7 +198,7 @@ func ShowCreateProcedureSQL(ctx context.Context, row ProcedureCatalogRow) (strin
 }
 
 // writeRoutineArgs writes the parenthesized arguments of a function: each
-// one's catalog name, when it has one, and its type.
+// one's quoted catalog name, when it has one, and its type.
 func writeRoutineArgs(b *strings.Builder, args []function.Arg, argTypes []string) {
 	b.WriteByte('(')
 	for i, arg := range args {
@@ -206,7 +206,7 @@ func writeRoutineArgs(b *strings.Builder, args []function.Arg, argTypes []string
 			b.WriteString(", ")
 		}
 		if arg.Name != "" {
-			b.WriteString(arg.Name)
+			b.WriteString(sqlquote.Ident(arg.Name))
 			b.WriteByte(' ')
 		}
 		b.WriteString(argTypes[i])

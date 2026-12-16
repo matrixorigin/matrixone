@@ -42,8 +42,32 @@ end';
 show create procedure p_dml;
 show create procedure show_create_routine.p_dml;
 
+-- parameters whose names need quoting, next to an unnamed one: the shown
+-- statement replays to the same routine
+create function f_quoted(`unit price` int, `a``b` int, int) returns int language sql as '$1 + $2 + $3';
+show create function f_quoted;
+drop function f_quoted(int, int, int);
+create function `f_quoted`(`unit price` int, `a``b` int, int) returns int language sql as '$1 + $2 + $3';
+show create function f_quoted;
+select f_quoted(1, 2, 3);
+create procedure p_quoted(in `unit price` int, out `select` int)
+'begin
+set `select` = `unit price` * 2;
+end';
+show create procedure p_quoted;
+drop procedure p_quoted;
+create procedure `p_quoted`(IN `unit price` int, OUT `select` int) LANGUAGE 'sql' 'begin
+set `select` = `unit price` * 2;
+end';
+show create procedure p_quoted;
+call p_quoted(21, @doubled);
+select @doubled;
+
 show create function no_such_function;
 show create procedure no_such_procedure;
 show create function no_such_db.f_lookup;
 
 drop database show_create_routine;
+-- teardown: dropping the database removes its routines
+select count(*) from mo_catalog.mo_user_defined_function where db = 'show_create_routine';
+select count(*) from mo_catalog.mo_stored_procedure where db = 'show_create_routine';

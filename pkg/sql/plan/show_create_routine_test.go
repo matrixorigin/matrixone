@@ -75,18 +75,18 @@ func TestShowCreateFunctionSQL(t *testing.T) {
 		row: FunctionCatalogRow{Name: "add2", Language: "sql", RetType: "int",
 			Args: catalogArgs(t, function.Arg{Name: "a", Type: "int"}, function.Arg{Name: "b", Type: "int"}),
 			Body: function.EncodeSQLUdfBody(sqlSource)},
-		want: "CREATE FUNCTION `add2`(a int, b int) RETURNS int LANGUAGE sql AS 'select a + b\n  from t where s = ''x\\\\y'''",
+		want: "CREATE FUNCTION `add2`(`a` int, `b` int) RETURNS int LANGUAGE sql AS 'select a + b\n  from t where s = ''x\\\\y'''",
 	}, {
 		name: "sql no backslash escapes",
 		row: FunctionCatalogRow{Name: "add2", Language: "sql", RetType: "int", SQLMode: "NO_BACKSLASH_ESCAPES",
 			Args: catalogArgs(t, function.Arg{Name: "a", Type: "int"}, function.Arg{Name: "b", Type: "int"}),
 			Body: sqlSource},
-		want: "CREATE FUNCTION `add2`(a int, b int) RETURNS int LANGUAGE sql AS 'select a + b\n  from t where s = ''x\\y'''",
+		want: "CREATE FUNCTION `add2`(`a` int, `b` int) RETURNS int LANGUAGE sql AS 'select a + b\n  from t where s = ''x\\y'''",
 	}, {
 		name: "sql multi-value",
 		row: FunctionCatalogRow{Name: "pair", Language: "sql", RetType: function.MultiReturnTypeName(2),
 			Args: catalogArgs(t, function.Arg{Name: "a", Type: "int"}), Body: multiSQL},
-		want: "CREATE FUNCTION `pair`(a int) RETURNS (`total` BIGINT, `label` VARCHAR(10)) LANGUAGE sql AS 'select a + b\n  from t where s = ''x\\\\y'''",
+		want: "CREATE FUNCTION `pair`(`a` int) RETURNS (`total` BIGINT, `label` VARCHAR(10)) LANGUAGE sql AS 'select a + b\n  from t where s = ''x\\\\y'''",
 	}, {
 		name: "sql table",
 		row: FunctionCatalogRow{Name: "rows_of", Language: "sql", RetType: TableUdfRetType(2), ReturnDescriptor: table,
@@ -96,17 +96,17 @@ func TestShowCreateFunctionSQL(t *testing.T) {
 		name: "starlark",
 		row: FunctionCatalogRow{Name: "inc", Language: "starlark", RetType: "bigint",
 			Args: catalogArgs(t, function.Arg{Name: "a", Type: "bigint"}), Body: starlark},
-		want: "CREATE FUNCTION `inc`(a bigint) RETURNS bigint LANGUAGE starlark AS 'def f(a):\n  return a' HANDLER 'f'",
+		want: "CREATE FUNCTION `inc`(`a` bigint) RETURNS bigint LANGUAGE starlark AS 'def f(a):\n  return a' HANDLER 'f'",
 	}, {
 		name: "jq multi-value",
 		row: FunctionCatalogRow{Name: "j", Language: "jq", RetType: function.MultiReturnTypeName(2),
 			Args: catalogArgs(t, function.Arg{Name: "a", Type: "json"}), Body: jqBody},
-		want: "CREATE FUNCTION `j`(a json) RETURNS (`total` BIGINT, `label` VARCHAR(10)) LANGUAGE jq AS '.a + 1'",
+		want: "CREATE FUNCTION `j`(`a` json) RETURNS (`total` BIGINT, `label` VARCHAR(10)) LANGUAGE jq AS '.a + 1'",
 	}, {
 		name: "python",
 		row: FunctionCatalogRow{Name: "py", Language: "python", RetType: function.MultiReturnTypeName(2),
 			Args: catalogArgs(t, function.Arg{Name: "a", Type: "decimal"}), Body: py},
-		want: "CREATE FUNCTION `py`(a DECIMAL(10,2)) RETURNS (`total` BIGINT, `label` VARCHAR(10)) LANGUAGE python AS 'def h(a):\n  return a, ''x''' HANDLER 'h' MODE SCALAR RETURNS NULL ON NULL INPUT",
+		want: "CREATE FUNCTION `py`(`a` DECIMAL(10,2)) RETURNS (`total` BIGINT, `label` VARCHAR(10)) LANGUAGE python AS 'def h(a):\n  return a, ''x''' HANDLER 'h' MODE SCALAR RETURNS NULL ON NULL INPUT",
 	}} {
 		t.Run(c.name, func(t *testing.T) {
 			got, err := ShowCreateFunctionSQL(ctx, c.row)
@@ -171,7 +171,7 @@ func TestShowCreateRoutineSQLErrors(t *testing.T) {
 }
 
 func TestShowCreateProcedureSQL(t *testing.T) {
-	cp, ok := reparse(t, "create procedure p (in a int, out b varchar(10), inout c decimal(8,2)) 'begin set b = ''x''; end'", "").(*tree.CreateProcedure)
+	cp, ok := reparse(t, "create procedure p (in a int, out `unit price` varchar(10), inout `a``b` decimal(8,2)) 'begin set b = ''x''; end'", "").(*tree.CreateProcedure)
 	require.True(t, ok)
 	args := make([]tree.ProcedureArgForMarshal, len(cp.Args))
 	for i, a := range cp.Args {
@@ -184,11 +184,42 @@ func TestShowCreateProcedureSQL(t *testing.T) {
 		Body: function.EncodeSQLRadixBody(cp.Body, true)}
 	got, err := ShowCreateProcedureSQL(t.Context(), row)
 	require.NoError(t, err)
-	require.Equal(t, "CREATE PROCEDURE `p`(IN a int, OUT b varchar(10), INOUT c decimal(8, 2)) LANGUAGE 'sql' 'begin set b = ''x''; end'", got)
+	require.Equal(t, "CREATE PROCEDURE `p`(IN `a` int, OUT `unit price` varchar(10), INOUT `a``b` decimal(8, 2)) LANGUAGE 'sql' 'begin set b = ''x''; end'", got)
 	again, ok := reparse(t, got, "").(*tree.CreateProcedure)
 	require.True(t, ok)
 	require.Equal(t, cp.Body, again.Body)
 	require.Len(t, again.Args, 3)
+	for i, a := range again.Args {
+		decl := a.(*tree.ProcedureArgDecl)
+		require.Equal(t, args[i].ArgName, decl.GetName(tree.NewFmtCtx(dialect.MYSQL)))
+		require.Equal(t, args[i].InOutType, decl.InOutType)
+	}
+}
+
+// TestShowCreateFunctionQuotedArgs replays a function whose parameters need
+// identifier quoting, next to an unnamed one: the catalog keeps names as the
+// frontend writes them (unquoted), and SHOW CREATE must quote them back.
+func TestShowCreateFunctionQuotedArgs(t *testing.T) {
+	cf, ok := reparse(t, "create function f(`unit price` int, `a``b` int, int, `select` int) returns int language sql as 'select 1'", "").(*tree.CreateFunction)
+	require.True(t, ok)
+	args := make([]function.Arg, len(cf.Args))
+	for i, a := range cf.Args {
+		typ, err := GetFunctionArgTypeStrFromAst(a)
+		require.NoError(t, err)
+		args[i] = function.Arg{Name: a.GetName(tree.NewFmtCtx(dialect.MYSQL)), Type: typ}
+	}
+	require.Equal(t, []string{"unit price", "a`b", "", "select"}, []string{args[0].Name, args[1].Name, args[2].Name, args[3].Name})
+	row := FunctionCatalogRow{Name: "f", Language: "sql", RetType: "int",
+		Args: catalogArgs(t, args...), Body: function.EncodeSQLUdfBody("select 1")}
+	got, err := ShowCreateFunctionSQL(t.Context(), row)
+	require.NoError(t, err)
+	require.Equal(t, "CREATE FUNCTION `f`(`unit price` int, `a``b` int, int, `select` int) RETURNS int LANGUAGE sql AS 'select 1'", got)
+	again, ok := reparse(t, got, "").(*tree.CreateFunction)
+	require.True(t, ok)
+	require.Len(t, again.Args, len(args))
+	for i, a := range again.Args {
+		require.Equal(t, args[i].Name, a.GetName(tree.NewFmtCtx(dialect.MYSQL)))
+	}
 }
 
 // pythonBody is the catalog body of a Python function taking a and
