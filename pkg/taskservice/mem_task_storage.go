@@ -962,6 +962,6 @@ func (s *memTaskStorage) UpdateCDCTask(ctx context.Context, targetStatus task.Ta
 	return 0, nil
 }
 
-func (s *memTaskStorage) AddCDCTask(ctx context.Context, dt task.DaemonTask, callback func(context.Context, SqlExecutor) (int, error)) (int, error) {
+func (s *memTaskStorage) AddCDCTask(ctx context.Context, dt task.DaemonTask, callback CDCTaskWriter) (int, error) {
 	return 0, nil
 }
