@@ -737,6 +737,14 @@ func (c *PushClient) toSubscribeTable(
 		}
 		return ps, nil
 	}
+	// A failed attempt cannot leave a checkpoint received from the old TN
+	// subscription available for replay by a later query. The next query will
+	// retire that subscription before asking TN for a fresh checkpoint.
+	defer func() {
+		if err != nil {
+			c.subscribed.markRetrySubscribe(dbID, tableID)
+		}
+	}()
 
 	state, err = c.toSubIfUnsubscribed(ctx, dbID, tableID)
 	if err != nil {
@@ -1367,8 +1375,10 @@ func (c *PushClient) doGCUnusedTable(ctx context.Context) {
 
 	// Phase 1: read phase, collect candidates
 	type unsubJob struct {
-		dbID uint64
-		tId  uint64
+		dbID  uint64
+		tId   uint64
+		state SubscribeState
+		entry *subEntry
 	}
 	var toClean []unsubJob
 
@@ -1378,8 +1388,9 @@ func (c *PushClient) doGCUnusedTable(ctx context.Context) {
 			// never unsubscribe the mo_databases, mo_tables, mo_columns.
 			continue
 		}
-		if ent.state == Subscribed && ent.lastTs.Load() <= cutoff {
-			toClean = append(toClean, unsubJob{dbID: ent.dbID, tId: k})
+		if ent.lastTs.Load() <= cutoff &&
+			(ent.state == Subscribed || (ent.state == SubRspReceived && ent.retrySubscribe)) {
+			toClean = append(toClean, unsubJob{dbID: ent.dbID, tId: k, state: ent.state, entry: ent})
 		}
 	}
 	c.subscribed.rw.RUnlock()
@@ -1393,7 +1404,7 @@ func (c *PushClient) doGCUnusedTable(ctx context.Context) {
 	c.subscribed.rw.Lock()
 	for _, job := range toClean {
 		ent, ok := c.subscribed.m[job.tId]
-		if !ok || ent.state != Subscribed {
+		if !ok || ent != job.entry || ent.state != job.state {
 			continue // state changed
 		}
 		// Re-check timestamp: table may have been accessed between Phase 1 and Phase 2
@@ -1406,7 +1417,7 @@ func (c *PushClient) doGCUnusedTable(ctx context.Context) {
 	c.subscribed.rw.Unlock()
 
 	// Phase 3: send RPCs without holding the lock
-	// On failure, revert state to Subscribed so GC can retry next round
+	// On failure, restore the prior state so GC can retry next round.
 	var failedJobs []unsubJob
 	for _, job := range jobs {
 		if err := c.subscriber.sendUnSubscribe(
@@ -1426,20 +1437,21 @@ func (c *PushClient) doGCUnusedTable(ctx context.Context) {
 		}
 	}
 
-	// Phase 4: revert failed jobs to Subscribed state for retry with backoff
+	// Phase 4: restore failed jobs for retry with backoff.
 	// Set timestamp to (now - unsubscribeTimer + unsubscribeProcessTicker) so it will be
 	// retried after one GC cycle (20 min) instead of waiting full unsubscribeTimer (1 hour)
 	if len(failedJobs) > 0 {
 		backoffTs := time.Now().Add(-unsubscribeTimer + unsubscribeProcessTicker).UnixNano()
 		c.subscribed.rw.Lock()
 		for _, job := range failedJobs {
-			if ent, ok := c.subscribed.m[job.tId]; ok && ent.state == Unsubscribing {
-				ent.state = Subscribed
+			if ent, ok := c.subscribed.m[job.tId]; ok && ent == job.entry && ent.state == Unsubscribing {
+				ent.state = job.state
 				ent.lastTs.Store(backoffTs)
-				logutil.Infof("%s reverted tbl[db: %d, tbl: %d] to Subscribed for retry (backoff ~20min)",
+				logutil.Infof("%s reverted tbl[db: %d, tbl: %d] to %d for retry (backoff ~20min)",
 					logTag,
 					job.dbID,
-					job.tId)
+					job.tId,
+					job.state)
 			}
 		}
 		c.subscribed.rw.Unlock()
@@ -1550,12 +1562,22 @@ type subscribedTable struct {
 type subEntry struct {
 	indexPrefixes *analyzedIndexPrefixes // protected by subscribedTable.rw
 
-	incarnation uint64
-	partition   *logtailreplay.Partition
-	dbID        uint64
-	state       SubscribeState
-	lastTs      atomic.Int64 // UnixNano, for GC to check if table is still in use
-	pendingTo   atomic.Pointer[timestamp.Timestamp]
+	incarnation    uint64
+	partition      *logtailreplay.Partition
+	dbID           uint64
+	state          SubscribeState
+	retrySubscribe bool         // protected by subscribedTable.rw
+	lastTs         atomic.Int64 // UnixNano, for GC to check if table is still in use
+	pendingTo      atomic.Pointer[timestamp.Timestamp]
+}
+
+func (s *subscribedTable) markRetrySubscribe(dbID, tableID uint64) {
+	s.rw.Lock()
+	defer s.rw.Unlock()
+	if ent := s.m[tableID]; ent != nil && ent.dbID == dbID &&
+		(ent.state == Subscribing || ent.state == SubRspReceived) {
+		ent.retrySubscribe = true
+	}
 }
 
 // newEntry requires the subscription write lock. Each replacement gets a
@@ -1816,7 +1838,7 @@ func (c *PushClient) loadAndConsumeLatestCkp(
 	tableName string,
 	dbID uint64,
 	dbName string,
-) (SubscribeState, error) {
+) (state SubscribeState, retErr error) {
 
 	c.subscribed.rw.Lock()
 	if c.checkpointReplay == nil {
@@ -1826,8 +1848,15 @@ func (c *PushClient) loadAndConsumeLatestCkp(
 	c.subscribed.rw.Unlock()
 	select {
 	case gate <- struct{}{}:
-		defer func() { <-gate }()
+		defer func() {
+			// Publish the failed replay before another query enters the gate.
+			if retErr != nil {
+				c.subscribed.markRetrySubscribe(dbID, tableID)
+			}
+			<-gate
+		}()
 	case <-ctx.Done():
+		c.subscribed.markRetrySubscribe(dbID, tableID)
 		return InvalidSubState, ctx.Err()
 	}
 
@@ -1842,6 +1871,19 @@ func (c *PushClient) loadAndConsumeLatestCkp(
 			return InvalidSubState, moerr.NewInternalErrorf(ctx, "subscription database mismatch for table %d", tableID)
 		}
 		if exist && (ent.state == SubRspReceived || ent.state == Subscribed) {
+			if ent.state == SubRspReceived && ent.retrySubscribe {
+				ent.state = Unsubscribing
+				c.subscribed.rw.Unlock()
+				if err := c.subscriber.sendUnSubscribe(ctx, api.TableID{DbId: dbID, TbId: tableID}); err != nil {
+					c.subscribed.rw.Lock()
+					if c.subscribed.m[tableID] == ent && ent.state == Unsubscribing {
+						ent.state = SubRspReceived
+					}
+					c.subscribed.rw.Unlock()
+					return InvalidSubState, err
+				}
+				return Unsubscribing, nil
+			}
 			// Pin the partition under the subscription generation, before I/O.
 			incarnation := ent.incarnation
 			part := c.eng.GetOrCreateLatestPart(ctx, accId, dbID, tableID)
@@ -1875,6 +1917,7 @@ func (c *PushClient) loadAndConsumeLatestCkp(
 				ent.partition = part
 			}
 			ent.state = Subscribed
+			ent.retrySubscribe = false
 			ent.lastTs.Store(time.Now().UnixNano())
 			c.eng.Unlock()
 			c.subscribed.rw.Unlock()
@@ -1908,16 +1951,19 @@ func (c *PushClient) waitUntilSubscribingChanged(ctx context.Context, dbId, tblI
 	for i := 0; i < maxCheckRangeTableSubscribeSucceed; i++ {
 		select {
 		case <-ctx.Done():
+			c.subscribed.markRetrySubscribe(dbId, tblId)
 			return InvalidSubState, ctx.Err()
 		case <-ticker.C:
 			ok, state, err := c.isNotSubscribing(ctx, dbId, tblId)
 			if err != nil {
+				c.subscribed.markRetrySubscribe(dbId, tblId)
 				return state, err
 			} else if ok {
 				return state, nil
 			}
 		}
 	}
+	c.subscribed.markRetrySubscribe(dbId, tblId)
 	return InvalidSubState, moerr.NewInternalErrorf(
 		ctx,
 		"wait for table subscribing changed timeout: db-id: %d, tbl-id: %d, timeout: %s",
@@ -2041,7 +2087,14 @@ func (s *subscribedTable) setTableSubscribed(dbId, tblId uint64) {
 func (s *subscribedTable) setTableSubRspReceived(dbId, tblId uint64) {
 	s.rw.Lock()
 	defer s.rw.Unlock()
+	previous := s.m[tblId]
+	if previous != nil && previous.dbID == dbId && previous.state == Unsubscribing {
+		return
+	}
 	ent := s.newEntry(dbId, tblId, SubRspReceived)
+	if previous != nil && previous.dbID == dbId {
+		ent.retrySubscribe = previous.retrySubscribe
+	}
 	ent.lastTs.Store(time.Now().UnixNano())
 	s.m[tblId] = ent
 	logutil.Info(
