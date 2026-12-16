@@ -59,6 +59,37 @@ func fixtureBaseline(t *testing.T, f *seqRouteFixture, id process.WatchIdentity)
 	return tuple
 }
 
+func TestSequenceCallerLockTimeoutStopsAllocation(t *testing.T) {
+	for _, route := range []string{"frontend", "remote"} {
+		t.Run(route, func(t *testing.T) {
+			f := newSeqRouteFixture(t, 7, newSeqMetadataState(1, 1, 100, 1, 1, false, false))
+			f.expectCommittedRoute()
+			expectTier2Envelope(f, true, false, txn.TxnIsolation_RC)
+			retry := process.NewSequenceRetryState()
+			f.proc.GetSessionInfo().SeqRetry = retry
+			f.proc.Base.IsFrontend = route == "frontend"
+			if route == "remote" {
+				f.proc.GetSessionInfo().LockWaitTimeout = 1
+			}
+			f.exec.allocLockBlocked = true
+			_, err := nextvalRow(f.proc)
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrLockWaitTimeout), "%v", err)
+			_, err = setvalRow(f.proc, "60", true)
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrLockWaitTimeout), "%v", err)
+			require.Equal(t, 2, f.exec.attempts)
+			if route == "remote" {
+				require.Equal(t, time.Second, f.exec.lockWait)
+			}
+			require.Empty(t, retry.ConsumePendings())
+			require.Empty(t, f.proc.GetSessionInfo().SeqAddValues)
+			f.exec.allocLockBlocked = false
+			value, err := nextvalRow(f.proc)
+			require.NoError(t, err)
+			require.Equal(t, "1", value)
+		})
+	}
+}
+
 // Conversion under a full admission envelope: an exhausted transient-conflict
 // class becomes the compiler's RC retry signal; the pending payload carries
 // the named terminal error (for the decline path), the conflict residue and

@@ -348,6 +348,16 @@ func execSeqAutonomous(proc *process.Process, env *seqExecEnv, db, tblname strin
 			}
 		}
 	}
+	// Frontend lock waits use the session resolver. Remote execution carries
+	// the resolved value in SessionInfo instead. Only a wrapper-owned timeout
+	// may be retried without restarting the caller's lock wait budget.
+	lockWait := seqAutonomousLockWait
+	callerWait := env.tier2Eligible && proc.Base.IsFrontend
+	if seconds := proc.GetSessionInfo().LockWaitTimeout; env.tier2Eligible && seconds > 0 {
+		lockWait = time.Duration(seconds) * time.Second
+		callerWait = true
+	}
+	opts := env.opts.WithLockWaitTimeout(lockWait)
 	var lastErr error
 	// Each iteration binds its own attempt context and cancels exactly that
 	// binding on every path out of the iteration: the tier-2 renewal cannot
@@ -387,15 +397,22 @@ func execSeqAutonomous(proc *process.Process, env *seqExecEnv, db, tblname strin
 			}
 			break
 		}
-		boundedEnv := &seqExecEnv{exec: env.exec, ctx: boundedCtx, opts: env.opts, stmt: env.stmt}
-		err := boundedEnv.exec.ExecTxn(boundedCtx, func(te executor.TxnExecutor) error {
+		err := env.exec.ExecTxn(boundedCtx, func(te executor.TxnExecutor) error {
 			return fn(boundedCtx, te)
-		}, boundedEnv.opts.WithLockWaitTimeout(seqAutonomousLockWait))
+		}, opts)
 		if err == nil || errors.Is(err, errSeqLocalGeneration) {
 			cancel()
 			return err
 		}
-		if boundedCtx.Err() != nil && env.ctx.Err() == nil {
+		if ctxErr := env.ctx.Err(); ctxErr != nil {
+			cancel()
+			return ctxErr
+		}
+		if callerWait && (seqHasMoErrCode(err, moerr.ErrLockWaitTimeout) || seqHasMoErrCode(err, moerr.ErrRemoteLockWaitTimeout)) {
+			cancel()
+			return moerr.NewLockWaitTimeout(proc.Ctx)
+		}
+		if boundedCtx.Err() != nil {
 			// The budget fired while this attempt was in flight: tag the
 			// attempt error with its D-derived cancellation provenance (A2).
 			// The plain context error would fail the transient classifier
