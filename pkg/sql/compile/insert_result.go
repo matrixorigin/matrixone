@@ -23,6 +23,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/updateunique"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/util"
@@ -37,6 +38,8 @@ type insertRowCounts struct {
 	replaceInserts, replaceDeletes *atomic.Uint64
 	afterUnique                    *atomic.Uint64
 	checkGaps, fkGaps, allGaps     *ordinalGaps
+	duplicateMessages              map[uint64]string
+	duplicateBytes                 int
 }
 
 // The first K missing ordinals at each filter suffice to classify the
@@ -74,33 +77,61 @@ func (g *ordinalGaps) observeOne(n int64, limit int) error {
 	return nil
 }
 
-// Self parents and uniqueness are decided together. Feed the same ordered
-// diagnostic prefixes as the two independent stages on non-self tables.
-func (c *Compile) compileSelfIgnore(ss []*Scope, node *plan.Node) ([]*Scope, error) {
+// Uniqueness and any self parents share one ordered admission stage.
+func (c *Compile) compileOrderedIgnore(ss []*Scope, node *plan.Node) ([]*Scope, error) {
 	s := &updateunique.IgnoreSelfReferences{}
 	for _, fk := range node.GetTableDef().GetFkeys() {
 		if fk.ForeignTbl == 0 {
 			s.ForeignKeys++
 		}
 	}
-	if s.ForeignKeys == 0 {
-		return nil, moerr.NewInternalErrorNoCtx("missing INSERT IGNORE self references")
+	keys := node.UpdateCountCtx.GetIgnoreUniqueKeys()
+	if s.ForeignKeys == 0 && len(keys) < 2 {
+		return nil, moerr.NewInternalErrorNoCtx("missing INSERT IGNORE admission constraints")
 	}
 	r := &c.insertCounts
-	r.afterFK, r.afterUnique = &atomic.Uint64{}, &atomic.Uint64{}
-	r.fkGaps, r.allGaps = &ordinalGaps{}, &ordinalGaps{}
+	r.afterUnique, r.allGaps = &atomic.Uint64{}, &ordinalGaps{}
+	if s.ForeignKeys > 0 {
+		r.afterFK, r.fkGaps = &atomic.Uint64{}, &ordinalGaps{}
+	}
 	s.Observe = func(n int64, duplicate bool) error {
 		limit := ignoreRetentionLimit(c.ensureWarningBatch())
-		if err := r.fkGaps.observeOne(n, limit); err != nil {
-			return err
+		if s.ForeignKeys > 0 && len(r.fkGaps.missing) < limit {
+			if err := r.fkGaps.observeOne(n, limit); err != nil {
+				return err
+			}
 		}
-		if duplicate {
+		if duplicate || len(r.allGaps.missing) >= limit {
 			return nil
 		}
 		return r.allGaps.observeOne(n, limit)
 	}
+	if len(keys) > 0 {
+		s.ReportDuplicate = func(ordinal int64, key int, value *vector.Vector, row int) {
+			limit := ignoreRetentionLimit(c.ensureWarningBatch())
+			if key >= len(keys) || len(r.duplicateMessages) >= limit ||
+				r.duplicateBytes >= process.WarningDiagnosticMaxBytes {
+				return
+			}
+			entry, err := colexec.FormatDedupKey(value, row, keys[key].Types)
+			if err != nil {
+				return
+			}
+			if r.duplicateMessages == nil {
+				r.duplicateMessages = make(map[uint64]string)
+			}
+			message := process.BoundWarningMessage(moerr.NewDuplicateEntryNoCtx(entry, keys[key].Name).Error())
+			cost := len(message) + process.WarningDiagnosticRecordOverhead
+			if cost <= process.WarningDiagnosticMaxBytes-r.duplicateBytes {
+				r.duplicateMessages[uint64(ordinal)] = message
+				r.duplicateBytes += cost
+			}
+		}
+	}
 	op := &updateunique.Count{Mode: updateunique.CountRows, Column: int(node.UpdateCountCtx.Column), Self: s, Publish: func(n uint64) {
-		r.afterFK.Store(n + s.Duplicates)
+		if s.ForeignKeys > 0 {
+			r.afterFK.Store(n + s.Duplicates)
+		}
 		r.afterUnique.Store(n)
 	}}
 	return c.compileDMLCount(ss, op), nil
@@ -155,6 +186,8 @@ func ignoreRetentionLimit(b *process.WarningDiagnosticBatch) int {
 }
 
 func (r *insertRowCounts) reset() {
+	clear(r.duplicateMessages)
+	r.duplicateBytes = 0
 	for _, g := range []*ordinalGaps{r.checkGaps, r.fkGaps, r.allGaps} {
 		if g != nil {
 			*g = ordinalGaps{}
@@ -239,7 +272,12 @@ func (c *Compile) finishInsertRows(result *util.RunResult) error {
 		case fk:
 			b.AddInsertWarning(ordinal, true, moerr.ER_NO_REFERENCED_ROW_2, func() string { return "Cannot add or update a child row: a foreign key constraint fails" })
 		default:
-			b.AddInsertWarning(ordinal, true, moerr.ER_DUP_ENTRY, func() string { return "Duplicate entry ignored" })
+			b.AddInsertWarning(ordinal, true, moerr.ER_DUP_ENTRY, func() string {
+				if message := r.duplicateMessages[ordinal]; message != "" {
+					return message
+				}
+				return "Duplicate entry ignored"
+			})
 		}
 	}
 	b.AppendBatch(total-uint64(limit), nil)

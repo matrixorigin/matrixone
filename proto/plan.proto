@@ -2163,6 +2163,12 @@ message UpdateUniqueCtx {
 
 message UpdateCountCtx {
   int32 column = 1;
+  repeated IgnoreUniqueKey ignore_unique_keys = 2;
+}
+
+message IgnoreUniqueKey {
+  string name = 1;
+  repeated Type types = 2 [(gogoproto.nullable) = false];
 }
 
 message UpdateUniqueValue {

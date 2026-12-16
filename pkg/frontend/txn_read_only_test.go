@@ -166,7 +166,16 @@ func TestReviewTransactionScope(t *testing.T) {
 		ec.txnOpt.byRollback = true
 		require.NoError(t, th.Rollback(ec))
 	}
-	for _, sql := range []string{"begin", "start transaction", "select 1"} {
+	set("set transaction read only")
+	for _, sql := range []string{"select 1", "select @@transaction_read_only, @@session.tx_read_only"} {
+		ec.stmt = parseReadOnlyStatement(t, sql)
+		ec.txnOpt = FeTxnOption{autoCommit: false}
+		require.NoError(t, th.Create(ec))
+		require.True(t, ses.hasPendingTxnAccessMode())
+		require.NoError(t, th.Commit(ec))
+		require.False(t, th.InActiveTxn())
+	}
+	for _, sql := range []string{"begin", "start transaction", "select * from t"} {
 		set("set transaction read only")
 		ec.stmt = parseReadOnlyStatement(t, sql)
 		_, begin := ec.stmt.(*tree.BeginTransaction)

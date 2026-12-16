@@ -27,23 +27,25 @@ import (
 
 func setTransactionAccessMode(ses *Session, ec *ExecCtx, st *tree.SetTransaction) error {
 	for _, c := range st.CharacterList {
-		if c.IsLevel || c.Access == tree.ACCESS_MODE_NONE || st.Global {
+		if c.IsLevel || c.Access == tree.ACCESS_MODE_NONE {
 			continue
 		}
-		if st.Session {
+		if st.Session || st.Global {
 			var value int64
 			if c.Access == tree.ACCESS_MODE_READ_ONLY {
 				value = 1
 			}
-			if err := ses.SetSessionSysVar(ec.reqCtx, "transaction_read_only", value); err != nil {
+			if err := setSystemVariable(ses, ec, "transaction_read_only", value, st.Global); err != nil {
 				return err
 			}
-			th := ses.GetTxnHandler()
-			th.mu.Lock()
-			if !th.inActiveTxnUnsafe() {
-				th.nextAccessMode = tree.ACCESS_MODE_NONE
+			if st.Session {
+				th := ses.GetTxnHandler()
+				th.mu.Lock()
+				if !th.inActiveTxnUnsafe() {
+					th.nextAccessMode = tree.ACCESS_MODE_NONE
+				}
+				th.mu.Unlock()
 			}
-			th.mu.Unlock()
 			return nil
 		}
 		th := ses.GetTxnHandler()
@@ -69,25 +71,136 @@ func (th *TxnHandler) setNextTransactionAccessMode(mode tree.AccessModeType) {
 	th.mu.Unlock()
 }
 
-// The binary protocol already provides the underlying SET AST. Text EXECUTE
-// needs its target before Create can consume any pending transaction mode.
-func setsNextTransactionReadOnly(ses *Session, ec *ExecCtx) (bool, error) {
-	stmt := ec.stmt
-	if execute, ok := stmt.(*tree.Execute); ok {
+// Both forms of EXECUTE use the transaction semantics of the prepared SQL.
+func transactionStatement(ses *Session, ec *ExecCtx) (tree.Statement, error) {
+	if execute, ok := ec.stmt.(*tree.Execute); ok {
 		prepared, err := getSQLExecutePreparedStmt(ec.reqCtx, ses, string(execute.Name))
 		if err != nil {
-			return false, err
+			return nil, err
 		}
-		stmt = prepared.PrepareStmt
+		return prepared.PrepareStmt, nil
 	}
+	return ec.stmt, nil
+}
+
+func setsNextTransactionReadOnly(stmt tree.Statement) bool {
 	if set, ok := stmt.(*tree.SetVar); ok {
 		for _, a := range set.Assignments {
 			if a.SetsNextTransactionReadOnly() {
-				return true, nil
+				return true
 			}
 		}
 	}
-	return false, nil
+	return false
+}
+
+func statementContainsTransactionCharacteristic(stmt tree.Statement) bool {
+	switch st := stmt.(type) {
+	case *tree.SetTransaction:
+		return true
+	case *tree.SetVar:
+		for _, a := range st.Assignments {
+			if a != nil && a.System && canonicalSystemVariableName(a.Name) == "transaction_read_only" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// These statements may use a workspace to evaluate an expression or compile SQL,
+// while leaving the next application transaction pending.
+func usesSessionWorkspace(stmt tree.Statement) bool {
+	switch st := stmt.(type) {
+	case *tree.SetVar, *tree.SetTransaction, *tree.PrepareStmt, *tree.PrepareString,
+		*tree.PrepareVar, *tree.Deallocate, *tree.Reset, *tree.Use,
+		*tree.ShowVariables, *tree.ShowWarnings, *tree.ShowErrors, *tree.ShowStatus:
+		return true
+	case *tree.Select:
+		return sessionOnlySelect(st)
+	default:
+		return false
+	}
+}
+
+func sessionOnlySelect(stmt *tree.Select) bool {
+	if stmt.IsPerform || stmt.With != nil || stmt.SelectLockInfo != nil || stmt.HasLockingRead ||
+		stmt.HasExecutionEffectCall || stmt.Ep != nil || stmt.TimeWindow != nil || stmt.RankOption != nil {
+		return false
+	}
+	for _, order := range stmt.OrderBy {
+		if !sessionScalarExpr(order.Expr) {
+			return false
+		}
+	}
+	if limit := stmt.Limit; limit != nil && (!sessionScalarExpr(limit.Count) || !sessionScalarExpr(limit.Offset)) {
+		return false
+	}
+	return sessionOnlySelectBody(stmt.Select)
+}
+
+func sessionOnlySelectBody(stmt tree.SelectStatement) bool {
+	switch stmt := stmt.(type) {
+	case *tree.Select:
+		return sessionOnlySelect(stmt)
+	case *tree.ParenSelect:
+		return sessionOnlySelect(stmt.Select)
+	case *tree.UnionClause:
+		return sessionOnlySelectBody(stmt.Left) && sessionOnlySelectBody(stmt.Right)
+	case *tree.SelectClause:
+		return sessionOnlySelectClause(stmt)
+	default:
+		return false
+	}
+}
+
+func sessionOnlySelectClause(clause *tree.SelectClause) bool {
+	if clause.GroupBy != nil || clause.InternalIndexBackfillSourceID != 0 ||
+		(clause.Where != nil && !sessionScalarExpr(clause.Where.Expr)) ||
+		(clause.Having != nil && !sessionScalarExpr(clause.Having.Expr)) {
+		return false
+	}
+	if clause.From != nil && len(clause.From.Tables) != 0 {
+		if len(clause.From.Tables) != 1 {
+			return false
+		}
+		from, ok := clause.From.Tables[0].(*tree.AliasedTableExpr)
+		if !ok {
+			return false
+		}
+		name, ok := from.Expr.(*tree.TableName)
+		if !ok || name.ExplicitSchema || name.ExplicitCatalog || name.AtTsExpr != nil ||
+			name.IcebergRef != nil || (name.ObjectName != "" && !strings.EqualFold(string(name.ObjectName), "dual")) {
+			return false
+		}
+	}
+	for _, item := range clause.Exprs {
+		if !sessionScalarExpr(item.Expr) {
+			return false
+		}
+	}
+	return true
+}
+
+func sessionScalarExpr(expr tree.Expr) bool {
+	switch e := expr.(type) {
+	case nil, *tree.VarExpr, *tree.NumVal, *tree.StrVal, *tree.ParamExpr:
+		return true
+	case *tree.ParenExpr:
+		return sessionScalarExpr(e.Expr)
+	case *tree.UnaryExpr:
+		return sessionScalarExpr(e.Expr)
+	case *tree.BinaryExpr:
+		return sessionScalarExpr(e.Left) && sessionScalarExpr(e.Right)
+	case *tree.ComparisonExpr:
+		return sessionScalarExpr(e.Left) && sessionScalarExpr(e.Right) && sessionScalarExpr(e.Escape)
+	case *tree.CastExpr:
+		return sessionScalarExpr(e.Expr)
+	case *tree.Subquery:
+		return sessionOnlySelectBody(e.Select)
+	default:
+		return rowLocalExpr(expr, true)
+	}
 }
 
 func nextTransactionReadOnlyMode(ctx context.Context, name string, value any) (tree.AccessModeType, error) {

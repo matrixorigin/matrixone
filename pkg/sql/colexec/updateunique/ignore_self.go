@@ -27,15 +27,17 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
 
-// IgnoreSelfReferences admits one ordered stream, including across batches.
+// IgnoreSelfReferences arbitrates unique keys and optional self-referencing
+// foreign keys in one ordered stream, including across batches.
 // A rejected row must neither supply a parent nor consume a unique key.
 type IgnoreSelfReferences struct {
-	ForeignKeys int
-	Observe     func(ordinal int64, duplicate bool) error
-	Duplicates  uint64
-	sets        []*updateKeyLedger
-	buf         *batch.Batch
-	alloc       *updateKeyLedgerAllocations
+	ForeignKeys     int
+	Observe         func(ordinal int64, duplicate bool) error
+	ReportDuplicate func(ordinal int64, key int, value *vector.Vector, row int)
+	Duplicates      uint64
+	sets            []*updateKeyLedger
+	buf             *batch.Batch
+	alloc           *updateKeyLedgerAllocations
 }
 
 func (s *IgnoreSelfReferences) reset(proc *process.Process) {
@@ -121,14 +123,14 @@ rows:
 			}
 		}
 
-		duplicate := false
+		duplicate := -1
 		for i := 0; i < len(keys); i += 2 {
 			hit, key := keys[i], keys[i+1]
 			if key.IsNull(uint64(row)) {
 				continue
 			}
 			if !hit.IsNull(uint64(row)) && vector.GetFixedAtNoTypeCheck[bool](hit, row) {
-				duplicate = true
+				duplicate = i / 2
 				break
 			}
 			found, err := s.sets[s.ForeignKeys+i/2].find(key, row)
@@ -136,14 +138,18 @@ rows:
 				return nil, err
 			}
 			if found >= 0 {
-				duplicate = true
+				duplicate = i / 2
 				break
 			}
 		}
-		if err := s.Observe(vector.GetFixedAtNoTypeCheck[int64](ordinal, row), duplicate); err != nil {
+		position := vector.GetFixedAtNoTypeCheck[int64](ordinal, row)
+		if err := s.Observe(position, duplicate >= 0); err != nil {
 			return nil, err
 		}
-		if duplicate {
+		if duplicate >= 0 {
+			if s.ReportDuplicate != nil {
+				s.ReportDuplicate(position, duplicate, keys[2*duplicate+1], row)
+			}
 			s.Duplicates++
 			continue
 		}

@@ -166,7 +166,9 @@ func NeedToBeCommittedInActiveTransaction(stmt tree.Statement) bool {
 	if set, ok := stmt.(*tree.SetVar); ok {
 		// User variables never end the transaction (#30909), and neither
 		// does a lock-wait timeout change without autocommit (#29906).
-		return IsParameterModificationStatement(set) && !setsLockWaitTimeoutWithoutAutocommit(set)
+		return IsParameterModificationStatement(set) &&
+			!statementContainsTransactionCharacteristic(set) &&
+			!setsLockWaitTimeoutWithoutAutocommit(set)
 	}
 	return IsCreateDropSequence(stmt) || IsAdministrativeStatement(stmt) || isLockTableStatement(stmt)
 }

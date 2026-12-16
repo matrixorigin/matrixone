@@ -14049,3 +14049,53 @@ func TestDatetimeIntervalArithmeticPreservesInputScale(t *testing.T) {
 		})
 	}
 }
+
+func TestStoredAndFreshFromUnixTime(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	proc.GetSessionInfo().TimeZone = time.UTC
+	typ := types.T_float64.ToType()
+	arg, err := vector.NewConstFixed(typ, 32536771199.5, 1, proc.Mp())
+	require.NoError(t, err)
+	defer arg.Free(proc.Mp())
+	decimalType := types.T_decimal256.ToTypeWithScale(6)
+	decimal, err := types.ParseDecimal256("32536771199.500000", decimalType.Width, decimalType.Scale)
+	require.NoError(t, err)
+	decimalArg, err := vector.NewConstFixed(decimalType, decimal, 1, proc.Mp())
+	require.NoError(t, err)
+	defer decimalArg.Free(proc.Mp())
+	formatType := types.T_varchar.ToType()
+	format, err := vector.NewConstBytes(formatType, []byte("%Y-%m-%d %H:%i:%s.%f"), 1, proc.Mp())
+	require.NoError(t, err)
+	defer format.Free(proc.Mp())
+
+	for _, tc := range []struct {
+		id    int32
+		input []*vector.Vector
+		types []types.Type
+	}{
+		{2, []*vector.Vector{arg}, []types.Type{typ}},
+		{3, []*vector.Vector{decimalArg}, []types.Type{decimalType}},
+		{6, []*vector.Vector{arg, format}, []types.Type{typ, formatType}},
+		{7, []*vector.Vector{decimalArg, format}, []types.Type{decimalType, formatType}},
+	} {
+		legacy, err := RunFunctionDirectly(proc, EncodeOverloadID(FROM_UNIXTIME, tc.id), tc.input, 1)
+		require.NoError(t, err)
+		defer legacy.Free(proc.Mp())
+		require.True(t, legacy.IsNull(0))
+
+		fresh, err := GetFunctionByName(proc.Ctx, "from_unixtime", tc.types)
+		require.NoError(t, err)
+		result, err := RunFunctionDirectly(proc, fresh.GetEncodedOverloadID(), tc.input, 1)
+		require.NoError(t, err)
+		defer result.Free(proc.Mp())
+		require.False(t, result.IsNull(0))
+		if len(tc.input) == 1 {
+			require.EqualValues(t, 6, result.GetType().Scale)
+			datetime := vector.GetFixedAtNoTypeCheck[types.Datetime](result, 0)
+			require.True(t, strings.HasSuffix(datetime.String2(6), ".500000"))
+		} else {
+			require.True(t, strings.HasSuffix(result.GetStringAt(0), ".500000"))
+		}
+	}
+}

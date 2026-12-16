@@ -395,7 +395,7 @@ func Test_GetFunctionByName(t *testing.T) {
 		{
 			name: "from_unixtime", args: []types.Type{types.New(types.T_decimal256, 65, 0)},
 			shouldErr:  false,
-			requireFid: FROM_UNIXTIME, requireOid: 3,
+			requireFid: FROM_UNIXTIME, requireOid: 9,
 			shouldCast: false,
 			requireRet: types.T_datetime.ToType(),
 		},

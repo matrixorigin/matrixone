@@ -191,6 +191,49 @@ func TestInsertIgnoreWireDiagnostics(t *testing.T) {
 			})
 		}
 
+		t.Run("rejected row does not reserve primary key", func(t *testing.T) {
+			exec(t, "create table ordered_unique (i int primary key, v int unique)")
+			exec(t, "set max_error_count = 64")
+			checkInsertOK(t, ctx, conn, wire, "insert ignore into ordered_unique values (1,10),(2,10),(2,20)",
+				"Records: 3  Duplicates: 1  Warnings: 1", 2, 1)
+			func() {
+				warnings, err := conn.QueryContext(ctx, "show warnings")
+				require.NoError(t, err)
+				defer warnings.Close()
+				require.True(t, warnings.Next())
+				var level, message string
+				var code int
+				require.NoError(t, warnings.Scan(&level, &code, &message))
+				require.Equal(t, "Warning", level)
+				require.Equal(t, 1062, code)
+				require.Contains(t, message, "'10'")
+				require.Contains(t, message, "'v'")
+				require.False(t, warnings.Next())
+				require.NoError(t, warnings.Err())
+			}()
+			func() {
+				rows, err := conn.QueryContext(ctx, "select i,v from ordered_unique order by i")
+				require.NoError(t, err)
+				defer rows.Close()
+				for _, want := range [][2]int{{1, 10}, {2, 20}} {
+					require.True(t, rows.Next())
+					var i, v int
+					require.NoError(t, rows.Scan(&i, &v))
+					require.Equal(t, want, [2]int{i, v})
+				}
+				require.False(t, rows.Next())
+				require.NoError(t, rows.Err())
+			}()
+
+			// The existing v=10 must reject the first candidate without
+			// reserving i=3 for the later candidate.
+			checkInsertOK(t, ctx, conn, wire, "insert ignore into ordered_unique values (3,10),(3,30)",
+				"Records: 2  Duplicates: 1  Warnings: 1", 1, 1)
+			var v int
+			require.NoError(t, conn.QueryRowContext(ctx, "select v from ordered_unique where i = 3").Scan(&v))
+			require.Equal(t, 30, v)
+		})
+
 		t.Run("ODKU CLIENT_FOUND_ROWS", func(t *testing.T) {
 			foundCfg := cfg.Clone()
 			foundCfg.DBName = "insert_ignore_wire"

@@ -26,6 +26,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/golang/mock/gomock"
 	"github.com/lni/goutils/leaktest"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -33,9 +34,12 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
+	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/txn/rpc"
+	"github.com/matrixorigin/matrixone/pkg/util/executor"
+	mock_executor "github.com/matrixorigin/matrixone/pkg/util/executor/test"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -2973,6 +2977,88 @@ func TestColdReservationSurvivesLeaderCancellation(t *testing.T) {
 	require.NoError(t, <-waiter)
 	require.Equal(t, uint64(50), reviewInsertID[int8](t, ctx, s, nil, 1, types.T_int8))
 	require.Equal(t, uint64(51), reviewInsertID[int8](t, ctx, s, nil, 1, types.T_int8))
+}
+
+type manualIDSQLStore struct {
+	IncrValueStore
+	sql *sqlStore
+}
+
+func (s *manualIDSQLStore) UpdateMinValue(ctx context.Context, tableID uint64, column string, value uint64, op client.TxnOperator) error {
+	return s.sql.UpdateMinValue(ctx, tableID, column, value, op)
+}
+
+func TestUpdateMinValueRejectsStaleEpoch(t *testing.T) {
+	ctx, cancel := context.WithTimeout(defines.AttachAccountId(t.Context(), catalog.System_Account), 10*time.Second)
+	defer cancel()
+	ctrl := gomock.NewController(t)
+	exec := mock_executor.NewMockSQLExecutor(ctrl)
+	sqlTxn := mock_executor.NewMockTxnExecutor(ctrl)
+	store := &manualIDSQLStore{IncrValueStore: NewMemStore(), sql: &sqlStore{exec: exec}}
+	cfg := Config{CountPerAllocate: 10, LowCapacity: 1}
+	a := NewIncrService("", store, cfg).(*service)
+	defer a.Close()
+	b := NewIncrService("", store, cfg)
+	defer b.Close()
+	entered, resume := make(chan struct{}), make(chan struct{})
+	release := sync.OnceFunc(func() { close(resume) })
+	defer release()
+	cols := newTestTableDef(1)
+	require.NoError(t, store.Create(ctx, 0, cols, nil))
+	require.EqualValues(t, 1, reviewInsertID[int64](t, ctx, a, nil, 0, types.T_int64))
+	require.EqualValues(t, 0, a.getTableCache(0).epoch())
+
+	exec.EXPECT().ExecTxn(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
+		func(callCtx context.Context, fn func(executor.TxnExecutor) error, _ executor.Options) error {
+			close(entered)
+			select {
+			case <-resume:
+				return fn(sqlTxn)
+			case <-callCtx.Done():
+				return callCtx.Err()
+			}
+		})
+	mp := mpool.MustNewZero()
+	readEpoch := executor.NewMemResult([]types.Type{types.T_varchar.ToType()}, mp)
+	readEpoch.NewBatchWithRowCount(1)
+	require.NoError(t, executor.AppendBytesRows(readEpoch, 0, [][]byte{api.MustMarshalTblExtra(&api.SchemaExtra{AutoIncrEpoch: 1})}))
+	gomock.InOrder(
+		sqlTxn.EXPECT().Exec("select offset from mo_increment_columns where table_id = 0 and col_name = 'auto_0' for update", gomock.Any()).
+			Return(executor.Result{}, nil),
+		sqlTxn.EXPECT().Exec("select extra_info from mo_tables where rel_id = 0", gomock.Any()).
+			Return(readEpoch.GetResult(), nil),
+	)
+
+	input, err := vector.NewConstFixed(types.T_int64.ToType(), int64(1000), 1, mp)
+	require.NoError(t, err)
+	done := make(chan error, 1)
+	go func() {
+		defer input.Free(mp)
+		// InsertValues mutates the input vector, so this goroutine owns it
+		// until the result has been received.
+		_, err := a.InsertValues(ctx, 0, 0, nil, []*vector.Vector{input}, 1, 0)
+		done <- err
+	}()
+	select {
+	case <-entered:
+	case err := <-done:
+		t.Fatalf("stale CN did not enter manual allocation: %v", err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	require.NoError(t, b.SetOffset(WithAutoIncrementEpoch(ctx, 1, nil), 0, cols[0].ColName, 5, nil))
+	release()
+	select {
+	case err := <-done:
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetryWithDefChanged), "%v", err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	stored, err := store.GetColumns(ctx, 0, nil)
+	require.NoError(t, err)
+	require.Len(t, stored, 1)
+	require.EqualValues(t, 1, stored[0].epoch)
+	require.EqualValues(t, 5, stored[0].Offset)
 }
 
 type failHiddenKeyStore struct {

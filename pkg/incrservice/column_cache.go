@@ -328,7 +328,7 @@ func (col *columnCache) updateTo(
 	}
 
 	return col.allocator.updateMinValue(
-		ctx,
+		col.allocationContext(ctx, txnOp),
 		tableID,
 		col.col.ColName,
 		manualValue,

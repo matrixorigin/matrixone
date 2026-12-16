@@ -2776,7 +2776,7 @@ func Test_strToSigned_Binary(t *testing.T) {
 			err := to.PreExtendAndReset(len(tt.inputs))
 			require.NoError(t, err)
 
-			err = strToSigned(proc, from, to, tt.bitSize, len(tt.inputs), nil, false)
+			err = strToSigned(proc, from, to, tt.bitSize, len(tt.inputs), nil, castModeNormal)
 
 			if tt.wantErr {
 				require.Error(t, err)
@@ -2828,7 +2828,7 @@ func Test_strToUnsigned_BinaryIntroducedHexText(t *testing.T) {
 		defer to.Free()
 		require.NoError(t, to.PreExtendAndReset(1))
 
-		require.NoError(t, strToUnsigned(proc, from, to, 64, 1, nil, false))
+		require.NoError(t, strToUnsigned(proc, from, to, 64, 1, nil, castModeNormal))
 
 		resultVec := to.GetResultVector()
 		result := vector.GenerateFunctionFixedTypeParameter[uint64](resultVec)
@@ -2913,7 +2913,7 @@ func Benchmark_strToSigned_Binary(b *testing.B) {
 
 				from := vector.GenerateFunctionStrParameter(inputVec)
 
-				err = strToSigned(proc, from, to, bc.bitSize, len(bc.inputs), nil, false)
+				err = strToSigned(proc, from, to, bc.bitSize, len(bc.inputs), nil, castModeNormal)
 				if err != nil {
 					b.Fatalf("strToSigned failed: %v", err)
 				}

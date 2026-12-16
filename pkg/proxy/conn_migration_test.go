@@ -610,6 +610,43 @@ func TestReviewReadOnlyMigration(t *testing.T) {
 	})
 }
 
+func TestMigrationReplaysDependentSetsInOrder(t *testing.T) {
+	const literal = "set session transaction_read_only=1"
+	const toggle = "SET SESSION transaction_read_only = 1 - @@session.transaction_read_only"
+	want := []string{literal, toggle, toggle}
+	handler := func(_ context.Context, req *pb.Request, resp *pb.Response, _ *morpc.Buffer) error {
+		assert.Equal(t, want, req.MigrateConnToRequest.SetVarStmts)
+		resp.MigrateConnToResponse = &pb.MigrateConnToResponse{Success: true}
+		return nil
+	}
+	runTestWithQueryServiceHandler(t, metadata.CNService{ServiceID: "s1", SQLAddress: "pipe"}, handler, func(cc *clientConn, addr string) {
+		cc.tun = &tunnel{}
+		for _, stmt := range []string{literal, literal, toggle, toggle} {
+			stageSetPacket(t, cc, stmt)
+			cc.tun.trackServerResponse(makeOKPacket(7))
+		}
+		require.Equal(t, want, cc.migration.setVarStmts)
+		source, err := cc.migrationSourceContext(t.Context(), addr)
+		require.NoError(t, err)
+		local, remote := net.Pipe()
+		defer local.Close()
+		defer remote.Close()
+		require.NoError(t, cc.migrateConnTo(newMockServerConn(local), source))
+
+		stageSetPacket(t, cc, literal)
+		cc.tun.trackServerResponse(makeOKPacket(7))
+		require.Equal(t, []string{literal, toggle, toggle, literal}, cc.migration.setVarStmts)
+
+		// A journal that cannot retain the whole dependency chain pins the
+		// connection and releases the buffered SQL.
+		stageSetPacket(t, cc, "SET @large = '"+strings.Repeat("x", maxSetJournalBytes)+"'")
+		cc.tun.trackServerResponse(makeOKPacket(7))
+		require.Empty(t, cc.migration.setVarStmts)
+		_, err = cc.migrationSourceContext(t.Context(), addr)
+		require.ErrorIs(t, err, moerr.GetOkExpectedNotSafeToStartTransfer())
+	})
+}
+
 func TestUnconfirmedSetRefusesMigration(t *testing.T) {
 	for _, tt := range []struct {
 		name, sql string

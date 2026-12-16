@@ -7223,9 +7223,12 @@ func sleepSeconds(proc *process.Process, sec float64) (uint8, error) {
 	if sec < 0 {
 		return 0, moerr.NewInvalidArg(proc.Ctx, "sleep", "input contains negative")
 	}
-
-	sleepNano := time.Nanosecond * time.Duration(sec*1e9)
-	timer := time.NewTimer(sleepNano)
+	if math.IsNaN(sec) {
+		return 0, moerr.NewInvalidArg(proc.Ctx, "sleep", "input is NaN")
+	}
+	const maxSleepChunk = time.Hour
+	chunkSeconds := maxSleepChunk.Seconds()
+	timer := time.NewTimer(time.Duration(min(sec, chunkSeconds) * float64(time.Second)))
 	defer timer.Stop()
 	var wake <-chan struct{}
 	var end func()
@@ -7236,11 +7239,21 @@ func sleepSeconds(proc *process.Process, sec float64) (uint8, error) {
 	// can wake SLEEP. Cancellation also releases the fault point.
 	_, _, _ = fault.TriggerFaultWithContext(proc.Ctx, "sleepSeconds_wait")
 	var interrupted uint8
-	select {
-	case <-timer.C:
-	case <-wake:
-		interrupted = 1
-	case <-proc.Ctx.Done():
+wait:
+	for {
+		select {
+		case <-timer.C:
+			if sec <= chunkSeconds {
+				break wait
+			}
+			sec -= chunkSeconds
+			timer.Reset(time.Duration(min(sec, chunkSeconds) * float64(time.Second)))
+		case <-wake:
+			interrupted = 1
+			break wait
+		case <-proc.Ctx.Done():
+			break wait
+		}
 	}
 	if end != nil {
 		end()

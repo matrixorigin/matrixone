@@ -9484,24 +9484,20 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				overloadId: 2,
 				args:       []types.T{types.T_float64},
 				retType: func(parameters []types.Type) types.Type {
-					return types.T_datetime.ToTypeWithScale(6)
+					return types.T_datetime.ToType()
 				},
 				newOp: func() executeLogicOfOverload {
-					return FromUnixTimeFloat64
+					return legacyFromUnixTimeFloat64
 				},
 			},
 			{
 				overloadId: 3,
 				args:       []types.T{types.T_decimal256},
 				retType: func(parameters []types.Type) types.Type {
-					// Native clients use the declared scale for the round trip.
-					if exactUnixTimeFraction(parameters) {
-						return types.New(types.T_datetime, 0, parameters[0].Scale)
-					}
 					return types.T_datetime.ToType()
 				},
 				newOp: func() executeLogicOfOverload {
-					return FromUnixTimeDecimal256
+					return legacyFromUnixTimeDecimal256
 				},
 			},
 			{
@@ -9531,11 +9527,57 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 					return types.T_varchar.ToType()
 				},
 				newOp: func() executeLogicOfOverload {
-					return FromUnixTimeFloat64Format
+					return legacyFromUnixTimeFloat64Format
 				},
 			},
 			{
 				overloadId: 7,
+				args:       []types.T{types.T_decimal256, types.T_varchar},
+				retType: func(parameters []types.Type) types.Type {
+					return types.T_varchar.ToType()
+				},
+				newOp: func() executeLogicOfOverload {
+					return legacyFromUnixTimeDecimal256Format
+				},
+			},
+			// 0 through 7 retain their persisted v4.2.9 semantics.
+			// Main currently uses the same 0 through 7 overload IDs.
+			{
+				overloadId: 8,
+				args:       []types.T{types.T_float64},
+				retType: func(parameters []types.Type) types.Type {
+					return types.T_datetime.ToTypeWithScale(6)
+				},
+				newOp: func() executeLogicOfOverload {
+					return FromUnixTimeFloat64
+				},
+			},
+			{
+				overloadId: 9,
+				args:       []types.T{types.T_decimal256},
+				retType: func(parameters []types.Type) types.Type {
+					// Native clients use the declared scale for the round trip.
+					if exactUnixTimeFraction(parameters) {
+						return types.New(types.T_datetime, 0, parameters[0].Scale)
+					}
+					return types.T_datetime.ToType()
+				},
+				newOp: func() executeLogicOfOverload {
+					return FromUnixTimeDecimal256
+				},
+			},
+			{
+				overloadId: 10,
+				args:       []types.T{types.T_float64, types.T_varchar},
+				retType: func(parameters []types.Type) types.Type {
+					return types.T_varchar.ToType()
+				},
+				newOp: func() executeLogicOfOverload {
+					return FromUnixTimeFloat64Format
+				},
+			},
+			{
+				overloadId: 11,
 				args:       []types.T{types.T_decimal256, types.T_varchar},
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_varchar.ToType()
@@ -11273,6 +11315,7 @@ func exactUnixTimeFraction(inputs []types.Type) bool {
 }
 
 func fromUnixTimeTypeCheck(overloads []overload, inputs []types.Type) checkResult {
+	const legacyCount = 8
 	// Quoted values and prepared parameters can carry all six fractional
 	// digits. An integer cast rejects them and a double loses precision at
 	// the last representable second.
@@ -11281,7 +11324,7 @@ func fromUnixTimeTypeCheck(overloads []overload, inputs []types.Type) checkResul
 		case types.T_char, types.T_varchar, types.T_text:
 			targets := append([]types.Type(nil), inputs...)
 			targets[0] = types.T_decimal256.ToTypeWithScale(6)
-			match := fixedTypeMatch(overloads, targets)
+			match := fromUnixTimeTypeCheck(overloads, targets)
 			if match.status == succeedMatched {
 				return newCheckResultWithCast(match.idx, targets)
 			}
@@ -11289,7 +11332,8 @@ func fromUnixTimeTypeCheck(overloads []overload, inputs []types.Type) checkResul
 		}
 	}
 	if exactUnixTimeFraction(inputs) {
-		for i, candidate := range overloads {
+		for i := legacyCount; i < len(overloads); i++ {
+			candidate := overloads[i]
 			if len(candidate.args) == len(inputs) && candidate.args[0] == types.T_decimal256 {
 				matched := fixedTypeMatch(overloads[i:i+1], inputs)
 				matched.idx = i
@@ -11297,7 +11341,20 @@ func fromUnixTimeTypeCheck(overloads []overload, inputs []types.Type) checkResul
 			}
 		}
 	}
-	return fixedTypeMatch(overloads, inputs)
+	match := fixedTypeMatch(overloads[:legacyCount], inputs)
+	if match.status == succeedMatched || match.status == succeedWithCast {
+		switch match.idx {
+		case 2:
+			match.idx = 8
+		case 3:
+			match.idx = 9
+		case 6:
+			match.idx = 10
+		case 7:
+			match.idx = 11
+		}
+	}
+	return match
 }
 
 func makeTimeReturnType(parameters []types.Type) types.Type {

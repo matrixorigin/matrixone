@@ -207,6 +207,10 @@ func (s *memStore) UpdateMinValue(
 		panic("missing incr column record")
 	}
 
+	if view, ok := ctx.Value(autoIncrementEpochKey{}).(autoIncrementEpoch); ok && txnOp == nil &&
+		c.epoch != 0 && c.epoch != view.epoch {
+		return moerr.NewTxnNeedRetryWithDefChanged(ctx)
+	}
 	if c.Offset < minValue {
 		c.Offset = minValue
 	}

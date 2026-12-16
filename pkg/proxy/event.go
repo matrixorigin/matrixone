@@ -20,6 +20,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 )
 
@@ -167,8 +168,10 @@ func makeEvent(msg []byte, b *msgBuf) (IEvent, bool) {
 					return unsupportedSetEvent(), false
 				}
 			}
-			// This event should be sent to dst, so return false,
-			return makeSetVarEvent(sql), false
+			e := makeSetVarEvent(sql)
+			e.orderingBarrier = !isLiteralSet(s) ||
+				(strings.ContainsAny(sql, `\"`) && setHasAlternateTokens(sql))
+			return e, false
 		case *tree.UpgradeStatement:
 			return makeUpgradeEvent(sql), true
 		default:
@@ -181,6 +184,89 @@ func makeEvent(msg []byte, b *msgBuf) (IEvent, bool) {
 		return makeQuitEvent(), true
 	}
 	return nil, false
+}
+
+// A replayable expression can read state produced by any earlier SET.
+func isLiteralSet(set *tree.SetVar) bool {
+	for _, a := range set.Assignments {
+		if a.Global || (a.System && strings.EqualFold(a.Name, "sql_mode")) {
+			return false
+		}
+		if a.SetNames {
+			switch a.Reserved.(type) {
+			case *tree.NumVal, *tree.StrVal:
+			default:
+				return false
+			}
+		}
+		switch v := a.Value.(type) {
+		case *tree.NumVal, *tree.StrVal:
+			continue
+		case *tree.UnaryExpr:
+			if _, ok := v.Expr.(*tree.NumVal); ok && (v.Op == tree.UNARY_PLUS || v.Op == tree.UNARY_MINUS) {
+				continue
+			}
+		case *tree.UnresolvedName:
+			if v.NumParts == 1 && !v.Star && strings.EqualFold(v.ColName(), "off") {
+				continue
+			}
+		}
+		return false
+	}
+	return true
+}
+
+// We parse the journal with the default SQL mode. Verify that quoting
+// cannot hide an assignment or variable read before coalescing its SQL.
+func setHasAlternateTokens(sql string) bool {
+	const (
+		ansi      = mysql.SQLModeFlags(mysql.SQLModeANSIQuotes)
+		noEscapes = mysql.SQLModeFlags(mysql.SQLModeNoBackslashEscapes)
+	)
+	for _, mode := range [...]mysql.SQLModeFlags{ansi, noEscapes, ansi | noEscapes} {
+		if !sameSetTokens(sql, 0, mode) {
+			return true
+		}
+	}
+	return false
+}
+
+func sameSetTokens(sql string, parsedMode, alternateMode mysql.SQLModeFlags) bool {
+	parsed := mysql.NewScannerWithSQLMode(dialect.MYSQL, sql, parsedMode)
+	defer mysql.PutScanner(parsed)
+	alternate := mysql.NewScannerWithSQLMode(dialect.MYSQL, sql, alternateMode)
+	defer mysql.PutScanner(alternate)
+	var prevToken int
+	for {
+		token, value := parsed.Scan()
+		otherToken, otherValue := alternate.Scan()
+		if parsed.Pos != alternate.Pos {
+			return false
+		}
+		if token != otherToken {
+			// The CN treats a standalone RHS name as text in SET.
+			// Only plain double-quoted tokens in that position can match
+			// across ANSI_QUOTES modes.
+			quotePair := token == mysql.STRING && otherToken == mysql.QUOTE_ID ||
+				token == mysql.QUOTE_ID && otherToken == mysql.STRING
+			if !quotePair || (prevToken != '=' && prevToken != mysql.ASSIGNMENT) || value != otherValue || strings.ContainsAny(value, "\"\\") {
+				return false
+			}
+			raw := strings.TrimLeft(sql[parsed.PrePos:parsed.Pos], " \t\r\n")
+			if len(raw) != len(value)+2 || raw[0] != '"' || raw[len(raw)-1] != '"' {
+				return false
+			}
+		} else if token != mysql.STRING && value != otherValue {
+			return false
+		}
+		switch token {
+		case mysql.LEX_ERROR:
+			return false
+		case 0, mysql.EofChar():
+			return true
+		}
+		prevToken = token
+	}
 }
 
 // Normalize both spellings to the SetVar accepted by older CNs. Do not
@@ -202,7 +288,7 @@ func sessionAccessModeSQL(stmt tree.Statement) string {
 	case *tree.SetVar:
 		if len(st.Assignments) == 1 {
 			a := st.Assignments[0]
-			if a.System && !a.Global && !a.SetsNextTransactionReadOnly() && strings.EqualFold(a.Name, "transaction_read_only") {
+			if a.System && !a.Global && !a.SetsNextTransactionReadOnly() && (strings.EqualFold(a.Name, "transaction_read_only") || strings.EqualFold(a.Name, "tx_read_only")) {
 				if n, ok := a.Value.(*tree.NumVal); ok && (n.String() == "1" || n.String() == "0") {
 					return prefix + n.String()
 				}
@@ -244,9 +330,10 @@ func (e *killEvent) wait() {}
 // then keep the variable and its value to clientConn.
 type setVarEvent struct {
 	baseEvent
-	stmt        string
-	statements  int
-	unsupported bool
+	stmt            string
+	statements      int
+	unsupported     bool
+	orderingBarrier bool
 }
 
 // makeSetVarEvent creates an event with TypeSetVar type.

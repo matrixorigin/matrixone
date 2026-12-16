@@ -2906,7 +2906,7 @@ var supportedOperators = []FuncNew{
 					return parameters[1]
 				},
 				newOp: func() executeLogicOfOverload {
-					return NewExplicitCast
+					return newLegacyExplicitCast
 				},
 			},
 			// IDs 2 and 3 are comparison and set-operation casts on main.
@@ -2920,6 +2920,11 @@ var supportedOperators = []FuncNew{
 				overloadId: int(ExactDecimalCastOverload),
 				retType:    func(parameters []types.Type) types.Type { return parameters[1] },
 				newOp:      func() executeLogicOfOverload { return exactDecimal256To128 },
+			},
+			DiagnosticExplicitCastOverload: {
+				overloadId: int(DiagnosticExplicitCastOverload),
+				retType:    func(parameters []types.Type) types.Type { return parameters[1] },
+				newOp:      func() executeLogicOfOverload { return NewExplicitCast },
 			},
 		},
 	},

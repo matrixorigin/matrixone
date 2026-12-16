@@ -507,7 +507,7 @@ func TestPercentileCastDiagnosticsPerAttempt(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	defer proc.Free()
 	fn, err := function.GetFunctionByNameWithOverload(proc.Ctx, "cast",
-		[]types.Type{types.T_varchar.ToType(), types.T_int64.ToType()}, 1)
+		[]types.Type{types.T_varchar.ToType(), types.T_int64.ToType()}, function.DiagnosticExplicitCastOverload)
 	require.NoError(t, err)
 	typ := plan.Type{Id: int32(types.T_int64)}
 	percentile := &plan.Expr{

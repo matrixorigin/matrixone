@@ -345,7 +345,7 @@ func BatchPairFilterColumns(expr *plan.Expr) ([2][]int32, bool) {
 			// Explicit 64-bit casts accept both domains, including signed wrap.
 			src, _ := function.DecodeOverloadID(f.Args[0].GetF().GetFunc().GetObj())
 			target := types.T(e.Typ.Id)
-			sequenceCast := src == function.NEXTVAL && overload == 1 &&
+			sequenceCast := src == function.NEXTVAL && (overload == 1 || overload == function.DiagnosticExplicitCastOverload) &&
 				(target == types.T_int64 || target == types.T_uint64)
 			source := types.T(f.Args[0].Typ.Id)
 			// Normal and explicit string-to-VARCHAR casts copy or truncate.

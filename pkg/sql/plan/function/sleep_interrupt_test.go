@@ -17,7 +17,10 @@ package function
 import (
 	"context"
 	"testing"
+	"testing/synctest"
 
+	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
 )
@@ -44,4 +47,32 @@ func TestSleepInterrupt(t *testing.T) {
 	cancel()
 	_, err = sleepSeconds(proc, 3600)
 	require.ErrorIs(t, err, context.Canceled)
+}
+
+func TestSleepHugeDurationWaitsForCancellation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		proc := testutil.NewProcess(t)
+		defer proc.Free()
+		ctx, cancel := context.WithCancel(proc.Ctx)
+		defer cancel()
+		proc.Ctx = ctx
+		input, err := vector.NewConstFixed(types.T_uint64.ToType(), uint64(5000000000+5000000000), 1, proc.Mp())
+		require.NoError(t, err)
+		defer input.Free(proc.Mp())
+		result := vector.NewFunctionResultWrapper(types.T_uint8.ToType(), proc.Mp())
+		defer result.Free()
+		require.NoError(t, result.PreExtendAndReset(1))
+		done := make(chan error, 1)
+		go func() {
+			done <- Sleep[uint64]([]*vector.Vector{input}, result, proc, 1, nil)
+		}()
+		synctest.Wait()
+		select {
+		case err := <-done:
+			t.Fatalf("SLEEP returned before cancellation: %v", err)
+		default:
+		}
+		cancel()
+		require.ErrorIs(t, <-done, context.Canceled)
+	})
 }

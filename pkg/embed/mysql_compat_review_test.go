@@ -80,6 +80,57 @@ func TestTxnReadOnlyAssignmentSQL(t *testing.T) {
 			require.Equal(t, want, unqualified)
 			require.Equal(t, want, session)
 		}
+		run("session mode preserves the active transaction", func(t *testing.T, exec func(string) error, conn *sql.Conn) {
+			require.NoError(t, exec("begin"))
+			require.NoError(t, exec("insert into t values (20)"))
+			require.NoError(t, exec("set session transaction_read_only = 1"))
+			require.NoError(t, exec("rollback"))
+			var rows int
+			require.NoError(t, conn.QueryRowContext(ctx, "select count(*) from t").Scan(&rows))
+			require.Zero(t, rows)
+			mysqlError(t, exec("insert into t values (20)"), 1792, "25006")
+		})
+		run("session-only statements preserve next mode", func(t *testing.T, exec func(string) error, conn *sql.Conn) {
+			require.NoError(t, exec("set @@transaction_read_only = 1"))
+			checkDefaults(t, conn, 0)
+			require.NoError(t, exec("set @mode = 1"))
+			require.NoError(t, exec("prepare probe from 'select 1'"))
+			require.NoError(t, exec("deallocate prepare probe"))
+			require.NoError(t, exec("begin"))
+			mysqlError(t, exec("insert into t values (21)"), 1792, "25006")
+			require.NoError(t, exec("rollback"))
+			require.NoError(t, exec("insert into t values (21)"))
+		})
+		run("table read consumes next mode", func(t *testing.T, exec func(string) error, conn *sql.Conn) {
+			require.NoError(t, exec("set @@transaction_read_only = 1"))
+			var rows int
+			require.NoError(t, conn.QueryRowContext(ctx, "select count(*) from t").Scan(&rows))
+			require.NoError(t, exec("insert into t values (22)"))
+		})
+		run("binary statement close preserves next mode", func(t *testing.T, exec func(string) error, conn *sql.Conn) {
+			func() {
+				stmt, err := conn.PrepareContext(ctx, "set @@transaction_read_only = 1")
+				require.NoError(t, err)
+				defer func() { require.NoError(t, stmt.Close()) }()
+				_, err = stmt.ExecContext(ctx)
+				require.NoError(t, err)
+			}()
+			require.NoError(t, exec("begin"))
+			mysqlError(t, exec("insert into t values (23)"), 1792, "25006")
+			require.NoError(t, exec("rollback"))
+			require.NoError(t, exec("insert into t values (23)"))
+		})
+		run("session alias", func(t *testing.T, exec func(string) error, conn *sql.Conn) {
+			require.NoError(t, exec("set session tx_read_only = 1"))
+			checkDefaults(t, conn, 1)
+			require.NoError(t, exec("begin"))
+			mysqlError(t, exec("insert into t values (24)"), 1792, "25006")
+			require.NoError(t, exec("rollback"))
+			require.NoError(t, exec("set session transaction_read_only = 0"))
+			var alias int
+			require.NoError(t, conn.QueryRowContext(ctx, "select @@session.tx_read_only").Scan(&alias))
+			require.Zero(t, alias)
+		})
 		run("empty transaction consumes the setting", func(t *testing.T, exec func(string) error, conn *sql.Conn) {
 			require.NoError(t, exec("set @@transaction_read_only = 1"))
 			require.NoError(t, exec("begin"))
@@ -177,6 +228,34 @@ func TestTxnReadOnlyAssignmentSQL(t *testing.T) {
 			mysqlError(t, exec("execute ro using @mode"), 1568, "25001")
 			require.NoError(t, exec("rollback"))
 			require.NoError(t, exec("insert into t values (8)"))
+		})
+		run("global modes and alias", func(t *testing.T, exec func(string) error, conn *sql.Conn) {
+			t.Cleanup(func() {
+				cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+				defer cancel()
+				_, err := db.ExecContext(cleanup, "set global transaction read write")
+				require.NoError(t, err)
+			})
+			checkGlobal := func(want int) {
+				var canonical, alias int
+				require.NoError(t, conn.QueryRowContext(ctx, "select @@global.transaction_read_only, @@global.tx_read_only").Scan(&canonical, &alias))
+				require.Equal(t, want, canonical)
+				require.Equal(t, want, alias)
+			}
+			require.NoError(t, exec("set global transaction read only"))
+			checkGlobal(1)
+			fresh, err := db.Conn(ctx)
+			require.NoError(t, err)
+			defer fresh.Close()
+			checkDefaults(t, fresh, 1)
+			_, err = fresh.ExecContext(ctx, "insert into read_only_assignment.t values (25)")
+			mysqlError(t, err, 1792, "25006")
+			require.NoError(t, exec("set global tx_read_only = 0"))
+			checkGlobal(0)
+			require.NoError(t, exec("set global tx_read_only = 1"))
+			checkGlobal(1)
+			require.NoError(t, exec("set global transaction read write"))
+			checkGlobal(0)
 		})
 	})
 }

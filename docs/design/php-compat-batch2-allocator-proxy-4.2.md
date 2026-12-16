@@ -44,7 +44,11 @@ also exposes an uncommitted reset and loses the previous range on abort.
 2. The compiler pairs each SetOffset with an ordered catalog request.
    DistTAE assigns the successor epoch. TAE accepts only the next uint32
    epoch and rejects overflow. Offsets and the catalog change commit
-   together. Independent reservations validate the locked catalog epoch.
+   together. Independent reservations and manual-ID `UpdateMinValue` calls
+   lock the allocator row before verifying the table cache's epoch against
+   the catalog in the same transaction. An epoch mismatch requests a retry
+   before the offset can change. Updates in the creating transaction use
+   its own uncommitted allocator rows.
    A stale writer must retry from fresh metadata.
 3. In incrservice, (transaction ID, table ID) owns one lazy reset and one
    close registration across replacement ALTERs. ALTER alone reserves no
@@ -110,6 +114,7 @@ before retrying. A visibility failure warrants checking logtail progress.
 | --- | --- |
 | Respect stored maxima, reject unsupported TN and overflow, discard canceled resets | `pkg/sql/compile` — TestAppendAlterAutoIncrementReqsRespectsMax, TestAppendAlterAutoIncrementReqsRejectsLegacyTNBeforeQuery, TestAppendAlterAutoIncrementReqsRejectsNarrowedOverflow, TestAppendAlterAutoIncrementReqsDiscardsResetAfterCancellation |
 | Abort restores ownership, delayed close preserves successors, stale allocation fails | `pkg/incrservice` — TestInsertValuesRollbackDiscardsPrivateEpoch, TestResetClosePreservesSuccessorEpoch, TestAllocateChecksLockedCatalogEpoch |
+| Manual-ID updates from an old CN leave the successor offset intact | `pkg/incrservice` — TestUpdateMinValueRejectsStaleEpoch |
 | One tinyint reservation, no lost grants or stuck waiters, SHOW sees the next value | `pkg/incrservice` — TestColdEpochSharesTinyIntReservation, TestColdEpochWaiterLifecycle, TestColdReservationSurvivesCommitVisibilityError, TestColdReservationSurvivesHiddenKeyFailure, TestCurrentValueRechecksColdReservation |
 
 Before rollout, also restart after a committed reset and restore a matching
@@ -176,6 +181,6 @@ Run these tests under race detection in `pkg/proxy` before rollout.
 - Scope covers both subsystems in #34155 and #34583 under the triggers above.
 - Proposed tradeoffs are epoch-fenced range reuse with possible restart gaps
   and conservative session pinning with fewer migration opportunities.
-- Decision remains REQUEST_CHANGES pending explicit approval of this revision.
+- @XuPeng-SH approved the design in review [6365527010](https://github.com/matrixorigin/matrixone/pull/34583#pullrequestreview-6365527010).
   No technical question is deferred to implementation.
 - Check implementation deviations against this record after design approval.

@@ -4628,11 +4628,13 @@ func executeStmtWithWorkspace(ses FeSession,
 	}
 	th := ses.GetTxnHandler()
 	var setsNextMode bool
+	txnStmt := execCtx.stmt
 	if client, ok := ses.(*Session); ok {
-		setsNextMode, err = setsNextTransactionReadOnly(client, execCtx)
+		txnStmt, err = transactionStatement(client, execCtx)
 		if err != nil {
 			return err
 		}
+		setsNextMode = setsNextTransactionReadOnly(txnStmt)
 		if setsNextMode {
 			if err = th.checkNextTransactionAccessMode(execCtx.reqCtx); err != nil {
 				return err
@@ -4715,10 +4717,7 @@ func executeStmtWithWorkspace(ses FeSession,
 	}
 
 	execCtx.txnOpt.autoCommit = autocommit
-	// Scalar SET expressions and prepared execution use a workspace. That
-	// workspace is private to SET and must leave the next mode pending.
-	execCtx.txnOpt.forNextAccessModeSet = setsNextMode
-	err = th.Create(execCtx)
+	err = th.create(execCtx, txnStmt, nil)
 	if err != nil {
 		return err
 	}

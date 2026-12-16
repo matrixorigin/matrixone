@@ -5350,7 +5350,12 @@ func appendCastBeforeExpr(ctx context.Context, expr *Expr, toType Type, isBin ..
 }
 
 func appendExplicitCastBeforeExpr(ctx context.Context, expr *Expr, toType Type) (*Expr, error) {
-	return appendCastBeforeExprWithOverload(ctx, expr, toType, 1)
+	overload := int32(1)
+	source := types.T(expr.Typ.Id)
+	if types.T(toType.Id).IsInteger() && (source.IsMySQLString() || source == types.T_datalink) {
+		overload = function.DiagnosticExplicitCastOverload
+	}
+	return appendCastBeforeExprWithOverload(ctx, expr, toType, overload)
 }
 
 // A string consumer reads the value held by the session without first

@@ -2174,6 +2174,8 @@ func (ses *Session) getGlobalSysVars(ctx context.Context, bh BackgroundExec) (gS
 		gSysVars[name] = sysVar.Default
 	}
 
+	var legacyReadOnly any
+	var hasCanonicalReadOnly bool
 	for _, execResult := range execResults {
 		for i := uint64(0); i < execResult.GetRowCount(); i++ {
 			var varName, varValue string
@@ -2190,9 +2192,18 @@ func (ses *Session) getGlobalSysVars(ctx context.Context, bh BackgroundExec) (gS
 				if val, err = sv.GetType().ConvertFromString(varValue); err != nil {
 					return
 				}
+				switch varName {
+				case "tx_read_only":
+					legacyReadOnly = val
+				case "transaction_read_only":
+					hasCanonicalReadOnly = true
+				}
 				gSysVars[varName] = val
 			}
 		}
+	}
+	if !hasCanonicalReadOnly && legacyReadOnly != nil {
+		gSysVars["transaction_read_only"] = legacyReadOnly
 	}
 
 	return

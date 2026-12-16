@@ -191,7 +191,7 @@ func DeepCopyUpdateCountCtx(ctx *plan.UpdateCountCtx) *plan.UpdateCountCtx {
 	if ctx == nil {
 		return nil
 	}
-	return &plan.UpdateCountCtx{Column: ctx.Column}
+	return proto.Clone(ctx).(*plan.UpdateCountCtx)
 }
 
 func DeepCopyLockTarget(target *plan.LockTarget) *plan.LockTarget {

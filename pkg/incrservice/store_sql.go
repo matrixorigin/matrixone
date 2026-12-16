@@ -369,15 +369,30 @@ func (s *sqlStore) UpdateMinValue(
 	} else {
 		opts = opts.WithDisableIncrStatement()
 	}
-	res, err := s.exec.Exec(
-		ctx,
-		fmt.Sprintf("update %s set offset = %d where table_id = %d and col_name = '%s' and offset < %d",
-			incrTableName,
-			minValue,
-			tableID,
-			sqlquote.EscapeString(col),
-			minValue),
-		opts)
+	updateSQL := fmt.Sprintf("update %s set offset = %d where table_id = %d and col_name = '%s' and offset < %d",
+		incrTableName, minValue, tableID, sqlquote.EscapeString(col), minValue)
+	if view, fenced := ctx.Value(autoIncrementEpochKey{}).(autoIncrementEpoch); fenced && txnOp == nil {
+		return s.exec.ExecTxn(ctx, func(te executor.TxnExecutor) error {
+			// The reset holds this same row lock until its catalog epoch is
+			// committed. Read the epoch after locking, including refreshes.
+			lockSQL := fmt.Sprintf("select offset from %s where table_id = %d and col_name = '%s' for update",
+				incrTableName, tableID, sqlquote.EscapeString(col))
+			res, err := te.Exec(lockSQL, executor.StatementOption{}.WithDisableLog())
+			if err != nil {
+				return err
+			}
+			res.Close()
+			if err := checkAllocationEpoch(ctx, te, tableID, view.epoch); err != nil {
+				return err
+			}
+			res, err = te.Exec(updateSQL, executor.StatementOption{}.WithDisableLog())
+			if err == nil {
+				res.Close()
+			}
+			return err
+		}, opts)
+	}
+	res, err := s.exec.Exec(ctx, updateSQL, opts)
 	if err != nil {
 		return err
 	}

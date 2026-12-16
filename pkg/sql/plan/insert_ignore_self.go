@@ -19,28 +19,47 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 )
 
-// A self-referencing child can depend on an earlier accepted input. Ordinary
-// DEDUP cannot run before that check (an orphan must not reserve a key), or
-// after it (a duplicate must not provide a parent). Probe the locked snapshot
-// without dropping rows, then make both decisions on the ordered input.
+// Probe the locked snapshot for every key before admitting rows in order.
+// Only accepted rows provide self-referencing parents and reserve unique keys.
 type ignoreSelfPlan struct {
-	marks []int32
-	keys  []*plan.Expr
+	table       *plan.TableDef
+	marks       []int32
+	keys        []*plan.Expr
+	diagnostics []*plan.IgnoreUniqueKey
 }
 
-func (s *ignoreSelfPlan) probe(b *QueryBuilder, ctx *BindContext, join *plan.Node, key *plan.Expr) (int32, error) {
-	id, hit, err := b.insertMarkJoin(join.Children[1], join.Children[0], join.OnList, nil, false, ctx)
+func (s *ignoreSelfPlan) probe(b *QueryBuilder, ctx *BindContext, join *plan.Node, storedKey, key *plan.Expr) (int32, error) {
+	var id int32
+	var hit *plan.Expr
+	var err error
+	if s.table != nil {
+		id, hit, err = b.insertMarkJoinWithNullablePredicates(join.Children[1], join.Children[0], join.OnList, nil, false, true, ctx)
+	} else {
+		// The stored key is the physical PK of its table, so this join
+		// preserves candidate cardinality. The planner can build the
+		// smaller incoming side and filter the stored scan on those keys.
+		id = b.appendNode(&plan.Node{
+			NodeType: plan.Node_JOIN,
+			JoinType: plan.Node_LEFT,
+			Children: []int32{join.Children[1], join.Children[0]},
+			OnList:   join.OnList,
+		}, ctx)
+		joinedKey := DeepCopyExpr(storedKey)
+		joinedKey.Typ.NotNullable = false
+		hit, err = BindFuncExprImplByPlanExpr(b.GetContext(), "isnotnull", []*plan.Expr{joinedKey})
+	}
 	if err != nil {
 		return 0, err
 	}
 	s.keys = append(s.keys, hit, DeepCopyExpr(key))
+	s.diagnostics = append(s.diagnostics, &plan.IgnoreUniqueKey{Name: join.DedupColName, Types: join.DedupColTypes})
 	return id, nil
 }
 
 // The admission projector preserves the normal row positions. Its private
 // suffix is ordinal, (stored parent or NULL, child, parent) per self FK,
 // then (stored conflict, candidate) per active unique key.
-func (s *ignoreSelfPlan) admit(b *QueryBuilder, ctx *BindContext, id, tag, ordinal int32, input []*plan.Expr, table *plan.TableDef, positions map[string]int32) (int32, int32, error) {
+func (s *ignoreSelfPlan) admit(b *QueryBuilder, ctx *BindContext, id, tag, ordinal int32, input []*plan.Expr, positions map[string]int32) (int32, int32, error) {
 	project := make([]*plan.Expr, len(input))
 	for i, e := range input {
 		project[i] = GetColExpr(e.Typ, tag, int32(i))
@@ -52,9 +71,9 @@ func (s *ignoreSelfPlan) admit(b *QueryBuilder, ctx *BindContext, id, tag, ordin
 		ord = DeepCopyExpr(project[ordinal])
 	}
 	project = append(project, ord)
-	cols := make(map[uint64]int32, len(table.Cols))
-	for _, col := range table.Cols {
-		if i, ok := positions[table.Name+"."+col.Name]; ok {
+	cols := make(map[uint64]int32, len(s.table.GetCols()))
+	for _, col := range s.table.GetCols() {
+		if i, ok := positions[s.table.Name+"."+col.Name]; ok {
 			cols[col.ColId] = i
 		}
 	}
@@ -70,7 +89,7 @@ func (s *ignoreSelfPlan) admit(b *QueryBuilder, ctx *BindContext, id, tag, ordin
 		return BindFuncExprImplByPlanExpr(b.GetContext(), "serial", parts)
 	}
 	index := 0
-	for _, fk := range table.Fkeys {
+	for _, fk := range s.table.GetFkeys() {
 		if fk.ForeignTbl != 0 {
 			continue
 		}
@@ -88,7 +107,8 @@ func (s *ignoreSelfPlan) admit(b *QueryBuilder, ctx *BindContext, id, tag, ordin
 	newTag := b.genNewBindTag()
 	id = b.appendNode(&plan.Node{
 		NodeType: plan.Node_PROJECT, Children: []int32{id}, BindingTags: []int32{newTag},
-		ProjectList: append(project, s.keys...), TableDef: table, UpdateCountCtx: &plan.UpdateCountCtx{Column: pos},
+		ProjectList: append(project, s.keys...), TableDef: s.table,
+		UpdateCountCtx: &plan.UpdateCountCtx{Column: pos, IgnoreUniqueKeys: s.diagnostics},
 	}, ctx)
 	return id, newTag, nil
 }

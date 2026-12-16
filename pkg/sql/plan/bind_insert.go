@@ -2116,7 +2116,7 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 	// INSERT IGNORE applies CHECK constraints as a FILTER. Materialize unique-key
 	// lock columns before that filter so its pass-through projection preserves the
 	// physical vectors consumed by LockOp.
-	var self *ignoreSelfPlan
+	var self, admission *ignoreSelfPlan
 	ignoreOrdinal := int32(-1)
 	lockKeysMaterializedBeforeChecks := false
 	if onDupAction == plan.Node_IGNORE && len(tableDef.Checks) > 0 {
@@ -2159,14 +2159,25 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 		// Stage totals suffice for a singleton or a single rejection class.
 		// Otherwise carry one source ordinal through all the filters.
 		hasChecks := len(tableDef.Checks) != 0
-		hasUnique := !isFakePK || firstUniqueIdxPos >= 0
-		mixed := hasChecks && fkEnabled || (hasChecks || fkEnabled) && hasUnique
+		uniqueKeys := 0
+		if !isFakePK {
+			uniqueKeys++
+		}
+		for i, idx := range tableDef.Indexes {
+			if idx.Unique && !skipUniqueIdx[i] {
+				uniqueKeys++
+			}
+		}
+		mixed := hasChecks && fkEnabled || (hasChecks || fkEnabled) && uniqueKeys != 0
 		if fkEnabled && slices.ContainsFunc(tableDef.Fkeys, func(fk *plan.ForeignKeyDef) bool { return fk.ForeignTbl == 0 }) {
-			self = &ignoreSelfPlan{}
+			self = &ignoreSelfPlan{table: tableDef}
+			admission = self
+		} else if uniqueKeys > 1 && !builder.canSkipDedup(tableDef) && !builder.odkuSourceAtMostOne(lastNodeID) {
+			admission = &ignoreSelfPlan{}
 		}
 		warningProjects, warningValues := InsertWarningSources(builder.qry.Nodes, lastNodeID)
 		rowDiagnostics := len(warningProjects) != 0 || len(warningValues) != 0
-		if (mixed || self != nil || rowDiagnostics) && !builder.odkuSourceAtMostOne(lastNodeID) {
+		if (mixed || admission != nil || rowDiagnostics) && !builder.odkuSourceAtMostOne(lastNodeID) {
 			project := getProjectionByLastNodeWithTag(builder, lastNodeID, selectTag)
 			var ordinal *plan.Expr
 			lastNodeID, ordinal, err = builder.appendDMLSourceOrdinal(bindCtx, lastNodeID)
@@ -2642,8 +2653,8 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 				DedupColTypes:     dedupColTypes,
 			}
 
-			if self != nil {
-				lastNodeID, err = self.probe(builder, bindCtx, dedupJoinNode, rightPK)
+			if admission != nil {
+				lastNodeID, err = admission.probe(builder, bindCtx, dedupJoinNode, leftPK, rightPK)
 				if err != nil {
 					return 0, err
 				}
@@ -2818,8 +2829,14 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 				DedupColName:      dedupColName,
 				DedupColTypes:     dedupColTypes,
 			}
-			if self != nil {
-				lastNodeID, err = self.probe(builder, bindCtx, join, rightExpr)
+			if admission != nil {
+				if admission.table == nil {
+					join.OnList[0], err = bindStoredKeyEquality(builder, leftExpr, rightExpr, pkTyp)
+					if err != nil {
+						return 0, err
+					}
+				}
+				lastNodeID, err = admission.probe(builder, bindCtx, join, leftExpr, rightExpr)
 				if err != nil {
 					return 0, err
 				}
@@ -2829,9 +2846,9 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 		}
 	}
 
-	if self != nil {
+	if admission != nil {
 		oldTag := selectTag
-		lastNodeID, selectTag, err = self.admit(builder, bindCtx, lastNodeID, selectTag, ignoreOrdinal, selectNode.ProjectList, tableDef, colName2Idx)
+		lastNodeID, selectTag, err = admission.admit(builder, bindCtx, lastNodeID, selectTag, ignoreOrdinal, selectNode.ProjectList, colName2Idx)
 		if err != nil {
 			return 0, err
 		}

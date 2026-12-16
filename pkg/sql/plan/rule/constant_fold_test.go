@@ -96,7 +96,7 @@ func TestConstantFoldPreservesExplicitIntegerWarnings(t *testing.T) {
 	defer proc.Free()
 	source := types.T_varchar.ToType()
 	for _, target := range []types.Type{types.T_int64.ToType(), types.T_uint64.ToType()} {
-		overload, err := function.GetFunctionByNameWithOverload(proc.Ctx, "cast", []types.Type{source, target}, 1)
+		overload, err := function.GetFunctionByNameWithOverload(proc.Ctx, "cast", []types.Type{source, target}, function.DiagnosticExplicitCastOverload)
 		require.NoError(t, err)
 		for _, prepared := range []bool{false, true} {
 			for _, value := range []string{"5x", "  5 ", "0x2a"} {

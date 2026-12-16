@@ -348,9 +348,10 @@ func (t *tunnel) markCacheReuseReady() {
 // packet may have applied a prefix, so its journal is unsafe for the
 // remainder of this client session, even after later commands succeed.
 type pendingSet struct {
-	journal   *migration
-	stmt      string
-	remaining int
+	journal         *migration
+	stmt            string
+	remaining       int
+	orderingBarrier bool
 }
 
 type responsePhase uint8
@@ -441,7 +442,7 @@ func (t *tunnel) finishTrackedResponseLocked(status uint16) {
 		}
 		if !more || s.replayUnsafe {
 			if !s.replayUnsafe && pending.stmt != "" {
-				pending.journal.recordSetVar(pending.stmt)
+				s.replayUnsafe = !pending.journal.recordSetVar(pending.stmt, pending.orderingBarrier)
 			}
 			s.pendingSet = pendingSet{}
 		}

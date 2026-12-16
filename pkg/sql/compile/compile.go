@@ -1437,7 +1437,7 @@ func (c *Compile) compilePlanScope(step int32, curNodeIdx int32, nodes []*plan.N
 		ss = c.compileSort(node, c.compileProjection(node, c.compileRestrict(node, ss)))
 		if node.UpdateCountCtx != nil {
 			if node.UpdateCountCtx.Column >= 0 {
-				return c.compileSelfIgnore(ss, node)
+				return c.compileOrderedIgnore(ss, node)
 			}
 			ordinal := -1
 			if node.UpdateCountCtx.Column == plan2.CountOrderedChecks {

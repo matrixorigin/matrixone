@@ -114,9 +114,15 @@ type ClientConn interface {
 	Close() error
 }
 
+// Match main's replay budget. Once exceeded, transfer cannot reconstruct
+// the session, so keep the client on the current CN.
+const maxSetJournalBytes = 64 << 10
+
 type migration struct {
-	setVarStmtMap map[string]struct{}
-	setVarStmts   []string
+	setVarStmtMap       map[string]struct{}
+	setVarStmts         []string
+	setVarIntervalStart int
+	setVarJournalBytes  int
 }
 
 type clientConnOption func(*clientConn)
@@ -777,23 +783,36 @@ func (c *clientConn) handleSetVar(e *setVarEvent) error {
 		s.replayUnsafe = true
 	}
 	if !s.replayUnsafe {
-		s.pendingSet = pendingSet{journal: &c.migration, stmt: e.stmt, remaining: e.statements}
+		s.pendingSet = pendingSet{journal: &c.migration, stmt: e.stmt, remaining: e.statements, orderingBarrier: e.orderingBarrier}
 	}
 	return nil
 }
 
-func (m *migration) recordSetVar(stmt string) {
-	if _, ok := m.setVarStmtMap[stmt]; ok {
-		for i, old := range m.setVarStmts {
-			if old == stmt {
-				m.setVarStmts = append(m.setVarStmts[:i], m.setVarStmts[i+1:]...)
-				break
+func (m *migration) recordSetVar(stmt string, orderingBarrier bool) bool {
+	if !orderingBarrier {
+		if _, ok := m.setVarStmtMap[stmt]; ok {
+			for i := m.setVarIntervalStart; i < len(m.setVarStmts); i++ {
+				if m.setVarStmts[i] == stmt {
+					copy(m.setVarStmts[i:], m.setVarStmts[i+1:])
+					m.setVarStmts[len(m.setVarStmts)-1] = stmt
+					return true
+				}
 			}
 		}
+	}
+	if len(stmt) > maxSetJournalBytes-m.setVarJournalBytes {
+		m.setVarStmtMap, m.setVarStmts = nil, nil
+		return false
+	}
+	m.setVarJournalBytes += len(stmt)
+	m.setVarStmts = append(m.setVarStmts, stmt)
+	if orderingBarrier {
+		clear(m.setVarStmtMap)
+		m.setVarIntervalStart = len(m.setVarStmts)
 	} else {
 		m.setVarStmtMap[stmt] = struct{}{}
 	}
-	m.setVarStmts = append(m.setVarStmts, stmt)
+	return true
 }
 
 func (c *clientConn) handleQuitEvent(ctx context.Context) error {

@@ -897,13 +897,23 @@ type castMode uint8
 // 10 are already assigned on main and must retain their cross-branch identity.
 const ExactDecimalCastOverload int32 = 11
 
+// DiagnosticExplicitCastOverload is for fresh SQL. Stored expressions keep
+// CAST 1's v4.2.9 text-to-integer behavior. CAST IDs 2 through 11 are
+// assigned on main.
+const DiagnosticExplicitCastOverload int32 = 12
+
 const (
 	castModeNormal castMode = iota
 	castModeStrictStringWidth
 	castModeExplicit
+	castModeLegacyExplicit
 	castModeAssignment
 	castModeAssignmentIgnore
 )
+
+func (m castMode) explicit() bool {
+	return m == castModeExplicit || m == castModeLegacyExplicit
+}
 
 func (m castMode) strictStringWidth() bool {
 	return m == castModeStrictStringWidth
@@ -971,6 +981,10 @@ func NewExplicitCast(parameters []*vector.Vector, result vector.FunctionResultWr
 	return newCast(parameters, result, proc, length, selectList, castModeExplicit, false)
 }
 
+func newLegacyExplicitCast(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+	return newCast(parameters, result, proc, length, selectList, castModeLegacyExplicit, false)
+}
+
 func newCast(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList, mode castMode, allowTrailingSpaceTrim bool) error {
 	var err error
 	execProc := proc
@@ -1001,12 +1015,12 @@ func newCast(parameters []*vector.Vector, result vector.FunctionResultWrapper, p
 			}
 		}
 	}
-	if mode == castModeExplicit && toType.IsDecimal() && fromType.IsNumeric() {
+	if mode.explicit() && toType.IsDecimal() && fromType.IsNumeric() {
 		if handled, err := explicitNumericToDecimal(from, *toType, result, length); handled {
 			return err
 		}
 	}
-	if mode == castModeExplicit && toType.Oid == types.T_uint64 {
+	if mode.explicit() && toType.Oid == types.T_uint64 {
 		switch fromType.Oid {
 		case types.T_int8:
 			return signedToUint64Explicit(vector.GenerateFunctionFixedTypeParameter[int8](from), result, length, selectList)
@@ -1031,7 +1045,7 @@ func newCast(parameters []*vector.Vector, result vector.FunctionResultWrapper, p
 				func(v types.Decimal256) string { return decimal256RoundedIntegerString(v, fromType.Scale) })
 		}
 	}
-	if mode == castModeExplicit && toType.Oid == types.T_int64 {
+	if mode.explicit() && toType.Oid == types.T_int64 {
 		switch fromType.Oid {
 		case types.T_uint8:
 			return unsignedToInt64Explicit(vector.GenerateFunctionFixedTypeParameter[uint8](from), result, length, selectList)
@@ -1223,7 +1237,7 @@ func castToDecimal256(proc *process.Process, from *vector.Vector, toType types.T
 		return decimal256ToDecimal256(s, rs, length, selectList)
 	case types.T_char, types.T_varchar, types.T_binary, types.T_varbinary, types.T_blob, types.T_text, types.T_datalink:
 		s := vector.GenerateFunctionStrParameter(from)
-		return strToDecimal256(s, rs, length, selectList, mode == castModeExplicit)
+		return strToDecimal256(s, rs, length, selectList, mode.explicit())
 	default:
 		return moerr.NewInternalError(proc.Ctx, fmt.Sprintf("unsupported cast from %s to %s", from.GetType(), toType))
 	}
@@ -2544,7 +2558,7 @@ func strTypeToOthers(proc *process.Process,
 	mode castMode, allowTrailingSpaceTrim bool, reportDataTooLong bool) error {
 	ctx := proc.Ctx
 	strictStringWidth := mode.strictStringWidth()
-	explicit := mode == castModeExplicit
+	explicit := mode.explicit()
 	assignmentCast := mode == castModeStrictStringWidth
 
 	fromType := source.GetType()
@@ -2603,28 +2617,28 @@ func strTypeToOthers(proc *process.Process,
 		return strToBit(ctx, proc, source, rs, int(toType.Width), length, selectList)
 	case types.T_int8:
 		rs := vector.MustFunctionResult[int8](result)
-		return strToSigned(proc, source, rs, 8, length, selectList, explicit)
+		return strToSigned(proc, source, rs, 8, length, selectList, mode)
 	case types.T_int16:
 		rs := vector.MustFunctionResult[int16](result)
-		return strToSigned(proc, source, rs, 16, length, selectList, explicit)
+		return strToSigned(proc, source, rs, 16, length, selectList, mode)
 	case types.T_int32:
 		rs := vector.MustFunctionResult[int32](result)
-		return strToSigned(proc, source, rs, 32, length, selectList, explicit)
+		return strToSigned(proc, source, rs, 32, length, selectList, mode)
 	case types.T_int64:
 		rs := vector.MustFunctionResult[int64](result)
-		return strToSigned(proc, source, rs, 64, length, selectList, explicit)
+		return strToSigned(proc, source, rs, 64, length, selectList, mode)
 	case types.T_uint8:
 		rs := vector.MustFunctionResult[uint8](result)
-		return strToUnsigned(proc, source, rs, 8, length, selectList, explicit)
+		return strToUnsigned(proc, source, rs, 8, length, selectList, mode)
 	case types.T_uint16:
 		rs := vector.MustFunctionResult[uint16](result)
-		return strToUnsigned(proc, source, rs, 16, length, selectList, explicit)
+		return strToUnsigned(proc, source, rs, 16, length, selectList, mode)
 	case types.T_uint32:
 		rs := vector.MustFunctionResult[uint32](result)
-		return strToUnsigned(proc, source, rs, 32, length, selectList, explicit)
+		return strToUnsigned(proc, source, rs, 32, length, selectList, mode)
 	case types.T_uint64:
 		rs := vector.MustFunctionResult[uint64](result)
-		return strToUnsigned(proc, source, rs, 64, length, selectList, explicit)
+		return strToUnsigned(proc, source, rs, 64, length, selectList, mode)
 	case types.T_float32:
 		rs := vector.MustFunctionResult[float32](result)
 		return strToFloat(ctx, CompatibilityModeFromProcess(proc), source, rs, 32, length, selectList)
@@ -6010,9 +6024,10 @@ func strToSigned[T constraints.Signed](
 	proc *process.Process,
 	from vector.FunctionParameterWrapper[types.Varlena],
 	to *vector.FunctionResult[T], bitSize int,
-	length int, selectList *FunctionSelectList, explicit bool) error {
+	length int, selectList *FunctionSelectList, mode castMode) error {
 	ctx := proc.Ctx
-	diagnostics := integerCastDiagnostics{proc: proc}
+	explicit := mode.explicit()
+	diagnostics := integerCastDiagnostics{proc: proc, enabled: mode == castModeExplicit}
 	var i uint64
 	var l = uint64(length)
 	isBinary := from.GetSourceVector().GetIsBin()
@@ -6395,7 +6410,7 @@ func explicitIntegerCastInput(s string) (prefix string, truncated bool) {
 // MayWarnOnIntegerCast keeps a potentially lossy explicit cast in the
 // execution attempt that owns its diagnostics. Lossless literals can still fold.
 func MayWarnOnIntegerCast(fn *plan.Function) bool {
-	if fn.GetFunc().GetObj() != encodeOverloadID(CAST, 1) || len(fn.Args) != 2 ||
+	if fn.GetFunc().GetObj() != encodeOverloadID(CAST, DiagnosticExplicitCastOverload) || len(fn.Args) != 2 ||
 		!types.T(fn.Args[0].Typ.Id).IsMySQLString() || !types.T(fn.Args[1].Typ.Id).IsInteger() {
 		return false
 	}
@@ -6413,6 +6428,7 @@ func MayWarnOnIntegerCast(fn *plan.Function) bool {
 // Resolve the statement policy only for the first truncated value of a
 // vector. Prepared executions can change both sql_mode and warning retention.
 type integerCastDiagnostics struct {
+	enabled  bool
 	row      uint64
 	proc     *process.Process
 	warnings *process.WarningDiagnosticBatch
@@ -6422,7 +6438,7 @@ type integerCastDiagnostics struct {
 func (d *integerCastDiagnostics) input(s string) (string, error) {
 	prefix, truncated := explicitIntegerCastInput(s)
 	// A missing prefix still follows the existing conversion error path.
-	if !truncated || d == nil {
+	if !truncated || d == nil || !d.enabled {
 		return prefix, nil
 	}
 	if !d.resolved {
@@ -6511,9 +6527,10 @@ func strToUnsigned[T constraints.Unsigned](
 	proc *process.Process,
 	from vector.FunctionParameterWrapper[types.Varlena],
 	to *vector.FunctionResult[T], bitSize int,
-	length int, selectList *FunctionSelectList, explicit bool) error {
+	length int, selectList *FunctionSelectList, mode castMode) error {
 	ctx := proc.Ctx
-	diagnostics := integerCastDiagnostics{proc: proc}
+	explicit := mode.explicit()
+	diagnostics := integerCastDiagnostics{proc: proc, enabled: mode == castModeExplicit}
 	var i uint64
 	var l = uint64(length)
 	isBinary := from.GetSourceVector().GetIsBin()

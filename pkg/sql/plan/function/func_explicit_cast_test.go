@@ -22,6 +22,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/require"
@@ -785,4 +786,29 @@ func TestMatrixOneExtendedIntegerTargetsRemainStrict(t *testing.T) {
 			require.True(t, succeed, info)
 		})
 	}
+}
+
+func TestStoredAndFreshExplicitIntegerCast(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	proc.SetStmtProfile(&process.StmtProfile{})
+	proc.GetStmtProfile().SetStatementRuntimeProfile("Insert", "DML", false)
+	proc.SetResolveVariableFunc(func(string, bool, bool) (any, error) { return "STRICT_TRANS_TABLES", nil })
+	source, target := types.T_varchar.ToType(), types.T_int64.ToType()
+	arg, err := vector.NewConstBytes(source, []byte("5x"), 1, proc.Mp())
+	require.NoError(t, err)
+	defer arg.Free(proc.Mp())
+	targetArg := vector.NewConstNull(target, 1, proc.Mp())
+	defer targetArg.Free(proc.Mp())
+	args := []*vector.Vector{arg, targetArg}
+	legacy, err := RunFunctionDirectly(proc, EncodeOverloadID(CAST, 1), args, 1)
+	require.NoError(t, err)
+	defer legacy.Free(proc.Mp())
+	require.EqualValues(t, 5, vector.GetFixedAtNoTypeCheck[int64](legacy, 0))
+	fresh, err := GetFunctionByNameWithOverload(proc.Ctx, "cast", []types.Type{source, target}, DiagnosticExplicitCastOverload)
+	require.NoError(t, err)
+	_, err = RunFunctionDirectly(proc, fresh.GetEncodedOverloadID(), args, 1)
+	var sqlErr *moerr.Error
+	require.ErrorAs(t, err, &sqlErr)
+	require.EqualValues(t, 1292, sqlErr.MySQLCode())
 }
