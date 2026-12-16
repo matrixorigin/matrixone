@@ -135,8 +135,8 @@ loaded index is charged for what it actually holds.
 - **Per-worker state** lives for one query.
 - **Memory per query.** Heaps hold workers × k entries and grow only as candidates
   are admitted, so a large LIMIT costs memory only for admitted rows.
-- **Load.** One map over the primary keys lives only for the load. Liveness takes
-  one bit per document.
+- **Load.** One map over the primary keys and the delete set live only for the
+  load. Liveness takes one bit per document.
 
 ## Compatibility and rollout
 

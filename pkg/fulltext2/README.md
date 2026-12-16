@@ -132,14 +132,14 @@ The queryable handle over a set of segments.
 ```go
 type Index struct {
     segments []*Segment
-    deletes  map[any]int64   // normalizeKey(pk) → recency at/after which older copies are dead
     globalN         int64    // total live docs across segments
     globalAvgDocLen float64  // global average doc length (for BM25 length normalization)
     liveOrd [][]bool         // liveOrd[si][ord] = is that doc live?  nil ⇒ whole segment live
 }
 ```
 
-- `NewIndex(segments, deletes)` builds it; `resolve()` (lazy, once) computes `globalN`,
+- `NewIndex(segments, deletes)` builds it; `deletes` maps `normalizeKey(pk)` to the recency at/after
+  which older copies are dead and is not kept. `resolve(deletes)` (once) computes `globalN`,
   `globalAvgDocLen`, and the per-segment `liveOrd` bitmaps.
 - **Global stats matter**: a term's IDF and the corpus `avgDocLen` are computed *across all
   segments*, not per-segment — otherwise appending a CDC tail would shift every score. WAND uses

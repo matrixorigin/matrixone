@@ -43,7 +43,6 @@ import (
 //     results and never contribute to a phrase's document frequency.
 type Index struct {
 	segments []*Segment
-	deletes  map[any]int64 // normalizeKey(pk) -> recency at/after which older copies are dead
 
 	globalN         int64
 	globalAvgDocLen float64
@@ -80,17 +79,18 @@ type docLoc struct {
 
 // NewIndex builds an index over the given loaded segments (each carrying its
 // Recency) and delete set, computing global stats and the liveness map. deletes
-// may be nil.
+// maps normalizeKey(pk) to the recency at/after which older copies are dead; it may
+// be nil. The index does not keep it.
 func NewIndex(segments []*Segment, deletes map[any]int64) *Index {
-	idx := &Index{segments: segments, deletes: deletes}
-	idx.resolve()
+	idx := &Index{segments: segments}
+	idx.resolve(deletes)
 	return idx
 }
 
 // resolve computes the live copy of each pk (highest Recency, not delete-shadowed),
 // then the global doc count + average document length; each segment's AvgDocLen is
 // set to the global value (§4) so BM25 length-normalizes consistently.
-func (idx *Index) resolve() {
+func (idx *Index) resolve(deleteSet map[any]int64) {
 	type best struct {
 		rec int64
 		loc docLoc
@@ -124,11 +124,11 @@ func (idx *Index) resolve() {
 		}
 	}
 	var deletes map[string]int64
-	if len(idx.deletes) > 0 && len(idx.segments) > 0 {
+	if len(deleteSet) > 0 && len(idx.segments) > 0 {
 		pkType := idx.segments[0].PkType
 		want := pkGoType(pkType)
-		deletes = make(map[string]int64, len(idx.deletes))
-		for k, rec := range idx.deletes {
+		deletes = make(map[string]int64, len(deleteSet))
+		for k, rec := range deleteSet {
 			if !pkValueFits(pkType, want, k) {
 				continue // a key of another type names no pk of this index
 			}

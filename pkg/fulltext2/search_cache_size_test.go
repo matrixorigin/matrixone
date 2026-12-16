@@ -16,10 +16,12 @@ package fulltext2
 
 import (
 	"bytes"
-	"github.com/matrixorigin/matrixone/pkg/container/types"
-	"github.com/matrixorigin/matrixone/pkg/vectorindex"
+	"runtime"
 	"strings"
 	"testing"
+
+	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/vectorindex"
 
 	"github.com/stretchr/testify/require"
 
@@ -384,4 +386,38 @@ func TestGetIndexSizeChargesTailArchive(t *testing.T) {
 	s := &Fulltext2Search{idx: NewIndex([]*Segment{tail}, nil), loaded: true}
 	host, _ := s.GetIndexSize()
 	require.GreaterOrEqual(t, host, int64(len(blob)))
+}
+
+// A delete-heavy load retains no more heap than the liveness bitsets GetIndexSize charges:
+// the delete set is consumed by NewIndex, not kept.
+func TestNewIndexRetainsNoDeleteSet(t *testing.T) {
+	docs := make([]Doc, 1000)
+	for i := range docs {
+		docs[i] = Doc{int64(i), []byte("alpha")}
+	}
+	seg := buildSeg(t, "base", 0, docs)
+	newDeletes := func() map[any]int64 {
+		d := make(map[any]int64, 200000)
+		for pk := int64(0); pk < 200000; pk++ {
+			d[normalizeKey(pk*2)] = 1
+		}
+		return d
+	}
+
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	idx := NewIndex([]*Segment{seg}, newDeletes())
+	runtime.GC()
+	runtime.ReadMemStats(&after)
+
+	require.Equal(t, int64(500), idx.NumDocs())
+	var charged int64
+	for _, live := range idx.liveOrd {
+		charged += 8 * int64(len(live))
+	}
+	require.NotZero(t, charged)
+	retained := int64(after.HeapAlloc) - int64(before.HeapAlloc)
+	require.Less(t, retained, charged+1<<20, "the index keeps heap the cache does not charge")
+	runtime.KeepAlive(idx)
 }
