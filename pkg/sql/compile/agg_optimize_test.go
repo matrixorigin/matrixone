@@ -25,6 +25,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/perfcounter"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/group"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/table_scan"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/util/resource"
@@ -554,7 +555,12 @@ func TestScopeAggOptimizeDeclinesWholeNode(t *testing.T) {
 			require.Equal(t, 2, data.DataCnt())
 
 			node := zmAggNode(tt.cols, tt.aggs...)
+			groupOp := &group.Group{}
+			groupOp.AppendChild(&table_scan.TableScan{})
+			merge := &group.MergeGroup{}
+			merge.AppendChild(groupOp)
 			s := &Scope{
+				RootOp:     merge,
 				DataSource: &Source{node: node},
 				NodeInfo:   engine.Node{Mcpu: 1, Data: data},
 			}
@@ -565,7 +571,8 @@ func TestScopeAggOptimizeDeclinesWholeNode(t *testing.T) {
 			require.Same(t, data, s.NodeInfo.Data, "declined node must keep the exact relation data")
 			require.Equal(t, 2, s.NodeInfo.Data.DataCnt())
 			require.False(t, s.StarCountOnly)
-			require.Nil(t, s.StarCountMergeGroup)
+			require.Nil(t, merge.PartialResults)
+			require.Nil(t, merge.PartialResultTypes)
 			require.Zero(t, rel.rangesCalls, "no range collection on a declined node")
 			require.Zero(t, rel.buildReadersCalls, "no reader construction on a declined node")
 
@@ -576,6 +583,18 @@ func TestScopeAggOptimizeDeclinesWholeNode(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestIssue34689ReuseClearsPreviousSnapshot(t *testing.T) {
+	// The next snapshot can scan rows without installing replacement partials.
+	merge := &group.MergeGroup{
+		PartialResults:     []any{types.Decimal64(42), int64(2)},
+		PartialResultTypes: []types.T{types.T_decimal64, types.T_int64},
+	}
+	scope := &Scope{RootOp: merge}
+	require.NoError(t, scope.resetForReuse(&Compile{}))
+	require.Nil(t, merge.PartialResults)
+	require.Nil(t, merge.PartialResultTypes)
 }
 
 func TestScopeAggOptimizeWithSeparateAggregateKeepsInput(t *testing.T) {

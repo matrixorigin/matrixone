@@ -275,6 +275,9 @@ func makeWindowSpec(refName *tree.CStr, partitionBy tree.Exprs, orderBy tree.Ord
     funcArgs tree.FunctionArgs
     funcArgDecl *tree.FunctionArgDecl
     funcReturn *tree.ReturnType
+    aggOptions *tree.AggregateOptions
+    aggFuncRef *tree.AggregateFuncRef
+    typeRefs []tree.ResolvableTypeReference
     funcReturnColumn *tree.ReturnColumn
     funcReturnColumns []*tree.ReturnColumn
     pythonFunctionOptions tree.PythonFunctionOptions
@@ -763,6 +766,9 @@ func makeWindowSpec(refName *tree.CStr, partitionBy tree.Exprs, orderBy tree.Ord
 // python udf
 %token <str> HANDLER
 
+// user-defined aggregates
+%token <str> AGGREGATE SFUNC STYPE COMBINEFUNC FINALFUNC INITCOND
+
 // Sample Related.
 %token <str> PERCENT SAMPLE
 
@@ -862,7 +868,7 @@ func makeWindowSpec(refName *tree.CStr, partitionBy tree.Exprs, orderBy tree.Ord
 %type <str> comment_opt view_list_opt view_opt security_opt view_tail check_type ctas_conflict_opt ctas_conflict_required
 %type <str> iceberg_namespace_value iceberg_option_key iceberg_option_value iceberg_ref_name
 %type <subscriptionOption> subscription_opt
-%type <accountsSetOption> alter_publication_accounts_opt create_publication_accounts
+%type <accountsSetOption> alter_publication_accounts_opt create_publication_accounts query_publication_accounts
 %type <str> alter_publication_db_name_opt
 %type <statement> branch_stmt
 %type <toAccountOpt> to_account_opt
@@ -928,7 +934,13 @@ func makeWindowSpec(refName *tree.CStr, partitionBy tree.Exprs, orderBy tree.Ord
 %type <funcArgs> func_args_list_opt func_args_list
 %type <funcArg> func_arg
 %type <funcArgDecl> func_arg_decl
-%type <funcReturn> func_return
+%type <aggOptions> aggregate_option_list aggregate_option
+%type <aggFuncRef> aggregate_func_ref
+%type <typeRefs> aggregate_stype_list
+%type <exprs> aggregate_init_list
+%type <expr> aggregate_init_value
+%type <statement> create_aggregate_stmt drop_aggregate_stmt
+%type <funcReturn> func_return func_return_list func_return_value
 %type <funcReturnColumn> func_return_column
 %type <funcReturnColumns> func_return_column_list
 %type <boolVal> func_body_import internal_opt
@@ -6187,6 +6199,7 @@ drop_ddl_stmt:
 |   drop_user_stmt
 |   drop_account_stmt
 |   drop_function_stmt
+|   drop_aggregate_stmt
 |   drop_sequence_stmt
 |   drop_publication_stmt
 |   drop_ccpr_subscription_stmt
@@ -6336,6 +6349,15 @@ drop_function_stmt:
         var args = $6
         var dropFunction = tree.NewDropFunction(name, args)
         dropFunction.IfExists = ifExists
+        $$ = dropFunction
+    }
+
+drop_aggregate_stmt:
+    DROP AGGREGATE exists_opt func_name '(' func_args_list_opt ')'
+    {
+        var dropFunction = tree.NewDropFunction($4, $6)
+        dropFunction.IfExists = $3
+        dropFunction.Aggregate = true
         $$ = dropFunction
     }
 
@@ -9231,6 +9253,7 @@ create_ddl_stmt:
 |   create_index_stmt
 |   create_view_stmt
 |   create_function_stmt
+|   create_aggregate_stmt
 |   create_extension_stmt
 |   create_sequence_stmt
 |   create_procedure_stmt
@@ -9604,6 +9627,96 @@ create_function_stmt:
         $$ = node
     }
 
+create_aggregate_stmt:
+    CREATE replace_opt AGGREGATE func_name '(' func_args_list_opt ')' '(' aggregate_option_list ')'
+    {
+        $$ = tree.NewCreateAggregate($2, $4, $6, $9)
+    }
+
+aggregate_option_list:
+    aggregate_option
+    {
+        $$ = $1
+    }
+|   aggregate_option_list ',' aggregate_option
+    {
+        if err := $1.Merge($3); err != nil {
+            yylex.Error(err.Error())
+            goto ret1
+        }
+        $$ = $1
+    }
+
+aggregate_option:
+    SFUNC '=' aggregate_func_ref
+    {
+        $$ = &tree.AggregateOptions{SFunc: $3}
+    }
+|   COMBINEFUNC '=' aggregate_func_ref
+    {
+        $$ = &tree.AggregateOptions{CombineFunc: $3}
+    }
+|   FINALFUNC '=' aggregate_func_ref
+    {
+        $$ = &tree.AggregateOptions{FinalFunc: $3}
+    }
+|   STYPE '=' column_type
+    {
+        $$ = &tree.AggregateOptions{SType: []tree.ResolvableTypeReference{$3}}
+    }
+|   STYPE '=' '(' aggregate_stype_list ')'
+    {
+        $$ = &tree.AggregateOptions{SType: $4, Multi: true}
+    }
+|   INITCOND '=' aggregate_init_value
+    {
+        $$ = &tree.AggregateOptions{InitCond: tree.Exprs{$3}}
+    }
+|   INITCOND '=' '(' aggregate_init_list ')'
+    {
+        $$ = &tree.AggregateOptions{InitCond: $4}
+    }
+
+aggregate_func_ref:
+    func_name
+    {
+        $$ = &tree.AggregateFuncRef{Name: $1}
+    }
+|   STRING
+    {
+        $$ = &tree.AggregateFuncRef{Quoted: $1}
+    }
+
+aggregate_stype_list:
+    column_type
+    {
+        $$ = []tree.ResolvableTypeReference{$1}
+    }
+|   aggregate_stype_list ',' column_type
+    {
+        $$ = append($1, $3)
+    }
+
+aggregate_init_list:
+    aggregate_init_value
+    {
+        $$ = tree.Exprs{$1}
+    }
+|   aggregate_init_list ',' aggregate_init_value
+    {
+        $$ = append($1, $3)
+    }
+
+aggregate_init_value:
+    literal
+    {
+        $$ = $1
+    }
+|   '-' literal
+    {
+        $$ = tree.NewUnaryExpr(tree.UNARY_MINUS, $2)
+    }
+
 func_name:
     ident
     {
@@ -9668,9 +9781,38 @@ func_return:
     {
         $$ = tree.NewReturnType($1)
     }
+|   '(' func_return_list ')'
+    {
+        if err := tree.ValidateReturnValues($2.Values); err != nil {
+            yylex.Error(err.Error())
+            goto ret1
+        }
+        $$ = $2
+    }
 |   TABLE '(' func_return_column_list ')'
     {
         $$ = tree.NewTableReturnType($3)
+    }
+
+func_return_list:
+    func_return_value
+    {
+        $$ = $1
+    }
+|   func_return_list ',' func_return_value
+    {
+        $1.Values = append($1.Values, $3.Values...)
+        $$ = $1
+    }
+
+func_return_value:
+    column_type
+    {
+        $$ = tree.NewReturnType($1)
+    }
+|   ident column_type
+    {
+        $$ = tree.NewMultiReturnType([]tree.ReturnValue{{Name: tree.Identifier($1.Compare()), Type: $2}})
     }
 
 func_return_column_list:
@@ -10051,6 +10193,12 @@ create_publication_stmt:
             Comment,
         )
     }
+|   CREATE PUBLICATION not_exists_opt ident DATABASE db_name QUERY '(' select_stmt ')' query_publication_accounts comment_opt
+    {
+        cp := tree.NewCreatePublication($3, tree.Identifier($4.Compare()), tree.Identifier($6), nil, $11, $12)
+        cp.Query = $9
+        $$ = cp
+    }
 |   CREATE PUBLICATION not_exists_opt ident DATABASE '*' create_publication_accounts comment_opt
     {
         var IfNotExists = $3
@@ -10066,6 +10214,16 @@ create_publication_stmt:
             AccountsSet,
             Comment,
         )
+    }
+
+query_publication_accounts:
+    create_publication_accounts
+    {
+        $$ = $1
+    }
+|   ACCOUNT '(' ')'
+    {
+        $$ = &tree.AccountsSetOption{}
     }
 
 create_publication_accounts:
@@ -14277,6 +14435,22 @@ simple_expr:
     {
         $$ = $1
     }
+|   function_call_generic '.' INTEGRAL
+    {
+        index, ok := signedIntegral(yylex, $3)
+        if !ok { goto ret1 }
+        $$ = tree.NewValueOfIndex($1, index)
+    }
+|   function_call_generic FLOAT
+    {
+        index, ok := valueIndexFromFloatToken(yylex, $<str>2)
+        if !ok { goto ret1 }
+        $$ = tree.NewValueOfIndex($1, index)
+    }
+|   function_call_generic '.' ident
+    {
+        $$ = tree.NewValueOfName($1, tree.Identifier($3.Compare()))
+    }
 |   function_call_keyword
     {
         $$ = $1
@@ -18309,6 +18483,12 @@ non_reserved_keyword:
 |	SERVERS
 |	CREDENTIALS
 |	HANDLER
+|	AGGREGATE
+|	SFUNC
+|	STYPE
+|	COMBINEFUNC
+|	FINALFUNC
+|	INITCOND
 |	SAMPLE
 |	PERCENT
 |	OWNERSHIP

@@ -435,7 +435,7 @@ func (ts *testTS) GetStorage() taskservice.TaskStorage {
 	panic("implement me")
 }
 
-func (ts *testTS) AddCDCTask(ctx context.Context, metadata task.TaskMetadata, details *task.Details, f func(context.Context, taskservice.SqlExecutor) (int, error)) (int, error) {
+func (ts *testTS) AddCDCTask(ctx context.Context, metadata task.TaskMetadata, details *task.Details, f taskservice.CDCTaskWriter) (int, error) {
 	//TODO implement me
 	panic("implement me")
 }

@@ -37,6 +37,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/aggexec"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/udaexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/util/trace"
 	"github.com/matrixorigin/matrixone/pkg/vm"
@@ -295,6 +296,9 @@ type container struct {
 	groupByEvaluate colexec.ExprEvalVector
 	// m, n of `select agg1(m, n), agg2(m, n)`.
 	aggArgEvaluate []colexec.ExprEvalVector
+	// udas[i] runs aggExprs[i] when it is a user-defined aggregate; nil
+	// when none is.
+	udas []*udaexec.Program
 	// aggArgShared holds the subexpressions the aggregate arguments share;
 	// it lives and is reset with aggArgEvaluate.
 	aggArgShared *colexec.SharedSubexpressions
@@ -878,6 +882,7 @@ func (ctr *container) free(expressionMP *mpool.MPool) {
 	ctr.aggArgEvaluate = nil
 	ctr.aggArgShared = nil
 	ctr.aggArgInt64 = nil
+	ctr.freeUdas()
 
 	ctr.freeGroupByBatches()
 	ctr.freeGroupingRollups()
