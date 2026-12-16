@@ -77,6 +77,10 @@ func readSnapshotPublicationRow(
 	queryPubSQL := fmt.Sprintf(`SELECT account_id, account_name, pub_name, database_name, database_id, table_list, account_list 
 			FROM mo_catalog.mo_pubs 
 			WHERE account_name = '%s' AND pub_name = '%s'`, strings.ReplaceAll(pubAccountName, "'", "''"), strings.ReplaceAll(pubName, "'", "''"))
+	if scope, definition := publicationCatalogColumns(ctx, bh, 0); scope != "" {
+		queryPubSQL = strings.Replace(queryPubSQL, "table_list, account_list", "table_list, account_list, "+scope+", "+definition, 1)
+	}
+
 	if lock {
 		// ALTER/DROP PUBLICATION updates this row. Hold its lock through the
 		// snapshot transaction so membership cannot change after authorization.
@@ -105,6 +109,13 @@ func readSnapshotPublicationRow(
 	var accountList string
 	var accountID uint64
 	for i := uint64(0); i < erArray[0].GetRowCount(); i++ {
+		if erArray[0].GetColumnCount() >= 9 {
+			scope, scopeErr := erArray[0].GetUint64(ctx, i, 7)
+			empty, defErr := erArray[0].ColumnIsNull(ctx, i, 8)
+			if scopeErr != nil || defErr != nil || scope != pubsub.PublicationScopeTables || !empty {
+				return nil, moerr.NewNotSupported(ctx, "snapshot of a query publication")
+			}
+		}
 		if accountID, err = erArray[0].GetUint64(ctx, i, 0); err != nil {
 			return nil, err
 		}

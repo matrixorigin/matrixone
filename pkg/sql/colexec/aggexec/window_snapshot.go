@@ -72,6 +72,12 @@ func SnapshotWindowPrefix(dst, src AggFuncExec, dstGroup, srcGroup int) error {
 		return moerr.NewInternalErrorNoCtx("aggregate does not support window prefix snapshots")
 	}
 	s := src.(windowPrefixState)
+	if g, ok := src.(*groupAggExec); ok {
+		// A definition's runtime may keep rows it has not stepped yet.
+		if err := g.sync(); err != nil {
+			return err
+		}
+	}
 	dState, sState := d.windowPrefixState(), s.windowPrefixState()
 	// The snapshot copies state bytes, so both sides must store them alike.
 	if err := dState.widenIfNarrow(); err != nil {

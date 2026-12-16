@@ -235,6 +235,19 @@ func TestValidateRoutinePlanDependencyShapeRejectsCrossAccountAndUnknownContract
 	}
 }
 
+// An in-process routine, a user-defined aggregate included, has a security
+// mode and no external integrity fields.
+func TestValidateRoutinePlanDependencyShapeInProcess(t *testing.T) {
+	for _, language := range []string{udf.LanguageSQL, udf.LanguageStarlark, udf.LanguageJq, udf.LanguageAggregate} {
+		dependency := testRoutinePlanDependency()
+		dependency.Language, dependency.SecurityMode = language, "DEFINER"
+		dependency.ArtifactDigest, dependency.EnvironmentDigest = "", ""
+		require.NoError(t, validateRoutinePlanDependencyShape(dependency, 9), language)
+		dependency.ArtifactDigest = strings.Repeat("b", 64)
+		require.ErrorContains(t, validateRoutinePlanDependencyShape(dependency, 9), "external integrity", language)
+	}
+}
+
 func TestRoutinePlanDependenciesChangedRequiresCanonicalLanguage(t *testing.T) {
 	dependency := testRoutinePlanDependency()
 	dependency.Language = "PYTHON"
@@ -414,7 +427,7 @@ func TestRoutinePlanCatalogIdentityRejectsTamperedRevisionBody(t *testing.T) {
 	raw := pythonCatalogTestBody(t, types.T_int64)
 	body, err := function.DecodePythonRoutineBody(raw)
 	require.NoError(t, err)
-	input, output, signature, err := function.PythonSignatureMetadata(body.ArgTypes, body.ReturnType)
+	input, output, signature, err := function.PythonSignatureMetadata(body.ArgTypes, body.ReturnDescriptors())
 	require.NoError(t, err)
 	fingerprint, err := function.PythonRoutineBodyFingerprint(body)
 	require.NoError(t, err)

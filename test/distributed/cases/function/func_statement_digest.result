@@ -225,3 +225,33 @@ SELECT `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` , `aaa
 SELECT STATEMENT_DIGEST_TEXT(CONCAT('SELECT ', REPEAT(CONCAT(REPEAT('a', 64), ', '), 14), REPEAT('+ ', 21), '1'));
 ➤ STATEMENT_DIGEST_TEXT(CONCAT(SELECT , REPEAT(CONCAT(REPEAT(a, 64), , ), 14), REPEAT(+ , 21), 1))[-1,16383,0]  𝄀
 SELECT `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` , `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` , `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` , `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` , `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` , `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` , `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` , `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` , `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` , `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` , `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` , `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` , `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` , `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` , ?
+DROP TABLE IF EXISTS t_json_agg_space;
+CREATE TABLE t_json_agg_space (k VARCHAR(10), v INT);
+INSERT INTO t_json_agg_space VALUES ('a', 1), ('b', 2);
+SELECT JSON_ARRAYAGG (v) OVER () FROM t_json_agg_space;
+➤ JSON_ARRAYAGG(v) over ()[-1,2147483647,0]  𝄀
+[1, 2]  𝄀
+[1, 2]
+SELECT JSON_OBJECTAGG (k, v) OVER () FROM t_json_agg_space;
+➤ JSON_OBJECTAGG(k, v) over ()[-1,2147483647,0]  𝄀
+{"a": 1, "b": 2}  𝄀
+{"a": 1, "b": 2}
+DROP TABLE t_json_agg_space;
+SET sql_mode = 'IGNORE_SPACE';
+SELECT STATEMENT_DIGEST_TEXT('SELECT json_arrayagg (a) FROM t'), STATEMENT_DIGEST_TEXT('SELECT json_objectagg (a, b) FROM t');
+➤ STATEMENT_DIGEST_TEXT(SELECT json_arrayagg (a) FROM t)[-1,16383,0]  ¦  STATEMENT_DIGEST_TEXT(SELECT json_objectagg (a, b) FROM t)[-1,16383,0]  𝄀
+SELECT JSON_ARRAYAGG ( `a` ) FROM `t`  ¦  SELECT JSON_OBJECTAGG ( `a` , `b` ) FROM `t`
+SET sql_mode = @saved_sql_mode;
+SELECT STATEMENT_DIGEST_TEXT('SELECT @@GLOBAL /*!80000 + 1 */ . max_digest_length');
+Could not parse argument to digest function: "You have an error in your SQL syntax; check the manual that corresponds to your MatrixOne server version for the right syntax to use. syntax error at line 1 column 33 near " . max_digest_length";".
+SET sql_mode = 'ANSI_QUOTES';
+SELECT STATEMENT_DIGEST_TEXT('SELECT @@GLOBAL. "max_digest_length"'), STATEMENT_DIGEST_TEXT('SELECT @@GLOBAL."max_digest_length"');
+➤ STATEMENT_DIGEST_TEXT(SELECT @@GLOBAL. "max_digest_length")[-1,16383,0]  ¦  STATEMENT_DIGEST_TEXT(SELECT @@GLOBAL."max_digest_length")[-1,16383,0]  𝄀
+SELECT @@GLOBAL . `max_digest_length`  ¦  SELECT @@GLOBAL . `max_digest_length`
+SELECT STATEMENT_DIGEST('SELECT @@GLOBAL. "max_digest_length"') = STATEMENT_DIGEST('SELECT @@GLOBAL.`max_digest_length`'), STATEMENT_DIGEST('SELECT @@GLOBAL."max_digest_length"') = STATEMENT_DIGEST('SELECT @@GLOBAL.`max_digest_length`');
+➤ STATEMENT_DIGEST(SELECT @@GLOBAL. "max_digest_length") = STATEMENT_DIGEST(SELECT @@GLOBAL.`max_digest_length`)[-6,8,0]  ¦  STATEMENT_DIGEST(SELECT @@GLOBAL."max_digest_length") = STATEMENT_DIGEST(SELECT @@GLOBAL.`max_digest_length`)[-6,8,0]  𝄀
+1  ¦  1
+SET sql_mode = @saved_sql_mode;
+SELECT STATEMENT_DIGEST_TEXT('SELECT ~-1'), STATEMENT_DIGEST('SELECT ~-1') != STATEMENT_DIGEST('SELECT ~1');
+➤ STATEMENT_DIGEST_TEXT(SELECT ~-1)[-1,16383,0]  ¦  STATEMENT_DIGEST(SELECT ~-1) != STATEMENT_DIGEST(SELECT ~1)[-6,8,0]  𝄀
+SELECT ~ - ?  ¦  1

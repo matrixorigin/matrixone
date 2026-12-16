@@ -106,6 +106,7 @@ type LocalDisttaeDataSource struct {
 	rangeSlice      objectio.BlockInfoSlice
 	pState          *logtailreplay.PartitionState
 
+	replay      replayFilter
 	memPKFilter *readutil.MemPKFilter
 	pStateRows  struct {
 		insIter logtailreplay.RowsIter
@@ -478,6 +479,7 @@ func (ls *LocalDisttaeDataSource) Close() {
 	ls.rc.prefetch.End()
 	ls.cachedBat = nil
 	ls.cachedSels.Free()
+	ls.replay = replayFilter{}
 	if ls.pStateRows.insIter != nil {
 		ls.pStateRows.insIter.Close()
 		ls.pStateRows.insIter = nil
@@ -1028,6 +1030,77 @@ func (ls *LocalDisttaeDataSource) filterInMemUnCommittedInserts(
 	return nil
 }
 
+type replayFilter struct {
+	pred  readutil.ReplayInt32Equal
+	batch *logtailreplay.ReplayBatch
+	vec   *vector.Vector
+}
+
+func (ls *LocalDisttaeDataSource) HasReplayRows() bool {
+	return ls.iteratePhase == engine.InMem && ls.pState != nil && ls.pState.ApproxInMemRows() > 0
+}
+
+func (ls *LocalDisttaeDataSource) SetReplayPredicate(pred readutil.ReplayInt32Equal) {
+	ls.replay = replayFilter{pred: pred}
+}
+
+// Never report a layout error here. The normal path may hide this row
+// behind a workspace delete, or synthesize a historical missing column.
+func (r *replayFilter) rejects(e *logtailreplay.RowEntry) bool {
+	if e.Batch != r.batch {
+		r.batch = e.Batch
+		r.vec = e.Batch.Int32Column(r.pred.Seq, r.pred.Name)
+	}
+	if r.vec == nil || uint64(e.Offset) >= uint64(r.vec.Length()) {
+		return false
+	}
+	return r.vec.IsNull(uint64(e.Offset)) || vector.GetFixedAtNoTypeCheck[int32](r.vec, int(e.Offset)) != r.pred.Value
+}
+
+// The committed iterator already resolves in-memory committed deletes.
+// Check every remaining source used by ApplyTombstones for this scan.
+// A zero workspace prefix alone says nothing about flushed or raw deletes.
+func (ls *LocalDisttaeDataSource) hasUncommittedDeletes() bool {
+	if ls.category == engine.ShardingRemoteDataSource && ls.extraTombstones != nil {
+		return true
+	}
+	memory := ls.tombstonePolicy&engine.Policy_SkipUncommitedInMemory == 0
+	files := ls.tombstonePolicy&engine.Policy_SkipUncommitedS3 == 0
+	if !memory && !files {
+		return false
+	}
+	txn := ls.table.getTxn()
+	id := ls.table.tableId
+	if memory && ls.txnOffset > 0 {
+		txn.Lock()
+		has := len(ls.workspaceDeleteEntriesLocked()) != 0
+		txn.Unlock()
+		if has {
+			return true
+		}
+	}
+	if files {
+		t := &txn.flushedTombstones
+		t.mu.RLock()
+		has := len(t.tables[id]) != 0
+		t.mu.RUnlock()
+		if has {
+			return true
+		}
+	}
+	if memory {
+		d := txn.deletedBlocks
+		if d == nil {
+			return false
+		}
+		d.RLock()
+		has := len(d.offsets[id]) != 0
+		d.RUnlock()
+		return has
+	}
+	return false
+}
+
 func (ls *LocalDisttaeDataSource) filterInMemCommittedInserts(
 	ctx context.Context,
 	colTypes []types.Type,
@@ -1049,6 +1122,7 @@ func (ls *LocalDisttaeDataSource) filterInMemCommittedInserts(
 	if v := ctx.Value(defines.ReaderSummaryKey{}); v != nil {
 		summaryBuf = v.(*bytes.Buffer)
 	}
+	filter := ls.replay.pred.Name != "" && summaryBuf == nil
 	if ls.pStateRows.insIter == nil {
 		switch {
 		case ls.memPKFilter.Valid():
@@ -1060,6 +1134,8 @@ func (ls *LocalDisttaeDataSource) filterInMemCommittedInserts(
 				ls.memPKFilter.ClusterKeyTS(),
 				ls.memPKFilter.ClusterKeyDescriptor(),
 				ls.memPKFilter.ClusterKeySpecs())
+		case filter:
+			ls.pStateRows.insIter = ls.pState.NewPrunedRowsIter(ls.ctx, ls.snapshotTS, ls.replay.pred)
 		default:
 			ls.pStateRows.insIter = ls.pState.NewRowsIter(ls.snapshotTS, nil, false)
 		}
@@ -1113,32 +1189,51 @@ func (ls *LocalDisttaeDataSource) filterInMemCommittedInserts(
 		delInFile int
 	)
 
+	checkDeletes := ls.pState.ApproxInMemRows() > 0 && ls.hasUncommittedDeletes()
+
 	for goNext && outBatch.Vecs[0].Length() < int(objectio.BlockMaxRows) {
 		for outBatch.Vecs[0].Length() < int(objectio.BlockMaxRows) {
 			if goNext = ls.pStateRows.insIter.Next(); !goNext {
+				if filter {
+					if err := ls.ctx.Err(); err != nil {
+						return err
+					}
+					if err := ctx.Err(); err != nil {
+						return err
+					}
+				}
 				break
 			}
 
 			entry := ls.pStateRows.insIter.Entry()
-			b, o := entry.RowID.Decode()
 			scan++
-
-			// The one-row selection reuses row's words across entries.
-			if row.Len() <= int64(o) {
-				if err = row.InitWithSize(max(int64(o)+1, int64(objectio.BlockMaxRows)), ls.mp.Base()); err != nil {
-					return err
+			if filter {
+				if scan%1024 == 0 && ctx.Err() != nil {
+					return ctx.Err()
+				}
+				if ls.replay.rejects(entry) {
+					continue
 				}
 			}
-			row.Add(uint64(o))
-			if err = ls.ApplyTombstones(ls.ctx, b, &row, applyPolicy); err != nil {
-				return err
-			}
-			visible := row.Contains(uint64(o))
-			row.Remove(uint64(o))
-			if !visible {
-				continue
-			}
+			if checkDeletes {
+				b, o := entry.RowID.Decode()
 
+				// The one-row selection reuses row's words across entries.
+				if row.Len() <= int64(o) {
+					if err = row.InitWithSize(max(int64(o)+1, int64(objectio.BlockMaxRows)), ls.mp.Base()); err != nil {
+						return err
+					}
+				}
+				row.Add(uint64(o))
+				if err = ls.ApplyTombstones(ls.ctx, b, &row, applyPolicy); err != nil {
+					return err
+				}
+				visible := row.Contains(uint64(o))
+				row.Remove(uint64(o))
+				if !visible {
+					continue
+				}
+			}
 			// apply bf filter on committed entries
 			if ls.memPKFilter.HasBF && ls.memPKFilter.BFSeqNum != -1 {
 				bfSeq := uint16(ls.memPKFilter.BFSeqNum)
@@ -1235,7 +1330,7 @@ func (ls *LocalDisttaeDataSource) filterInMemCommittedInserts(
 		summaryBuf.WriteString(fmt.Sprintf("[PScan] scan:%d, inserted:%d, delInFile:%d, outBatchRowCnt: %v\n", scan, inserted, delInFile, outBatch.RowCount()))
 	}
 
-	if outBatch.RowCount()-inputRowCnt == 1 {
+	if !filter && outBatch.RowCount()-inputRowCnt == 1 {
 		// found one row in InMemCommitted for the pk equal, record it
 		ls.memPKFilter.RecordExactHit()
 	}
@@ -1378,6 +1473,12 @@ func (ls *LocalDisttaeDataSource) applyWorkspaceEntryDeletes(
 	deletedRows *objectio.Bitmap,
 ) {
 
+	// Only the reader's writes[:txnOffset] can contribute entry deletes.
+	// Raw row IDs and flushed tombstones are independent checks in the caller.
+	if ls.txnOffset == 0 {
+		return
+	}
+
 	// may have locked in `filterInMemUnCommittedInserts`
 	if !ls.rc.WorkspaceLocked {
 		ls.table.getTxn().Lock()
@@ -1387,6 +1488,9 @@ func (ls *LocalDisttaeDataSource) applyWorkspaceEntryDeletes(
 	// A bitmap or a multi-row scan can consume the existing batches directly.
 	pointRead := deletedRows == nil && rows != nil && rows.Count() == 1
 	blockEntries := ls.workspaceDeleteEntriesForBlockLocked(bid)
+	if len(blockEntries) == 0 {
+		return
+	}
 	if pointRead {
 		offset64, _ := rows.First()
 		if offset64 >= 1<<32 {

@@ -2101,7 +2101,7 @@ func TestExternalRoutineTypeRejectsUnrepresentableDecimalAttributes(t *testing.T
 			require.NoError(t, err)
 			defer stmt.Free()
 			cf := stmt.(*tree.CreateFunction)
-			for _, ref := range []tree.ResolvableTypeReference{cf.Args[0].(*tree.FunctionArgDecl).Type, cf.ReturnType.Type} {
+			for _, ref := range []tree.ResolvableTypeReference{cf.Args[0].(*tree.FunctionArgDecl).Type, cf.ReturnType.SingleType()} {
 				typ, err := GetFunctionTypeFromAst(ref)
 				if suffix == "" {
 					require.NoError(t, err)

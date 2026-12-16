@@ -17,7 +17,10 @@ package fulltext2
 import (
 	"encoding/binary"
 	"math"
+	"sync"
+	"sync/atomic"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex"
 )
@@ -25,6 +28,11 @@ import (
 // streamBatch is the max rows a streamSink buffers before flushing to emit
 // (matches bm25's streamBatch).
 const streamBatch = 8192
+
+// maxStreamWorkers caps the segment workers of a no-LIMIT stream.
+const maxStreamWorkers = 8
+
+var errStreamStopped = moerr.NewInternalErrorNoCtx("fulltext2 stream stopped")
 
 // streamSink batches (pk, score) results into a TYPED, box-free vectorindex.ColumnBuffer
 // and flushes to emit in bounded chunks, so a no-LIMIT query returns every matching doc
@@ -49,6 +57,20 @@ type streamSink struct {
 	// scoreRange drops a scored doc outside the pushed relevance interval before it is
 	// batched, so out-of-range rows never leave the TVF. nil ⇒ keep everything.
 	scoreRange *ScoreRange
+	// halt is shared by the worker sinks of a parallel stream; set when any of them
+	// must stop. nil on a serial sink.
+	halt *atomic.Bool
+}
+
+// done reports whether the walk feeding this sink should stop.
+func (s *streamSink) done() bool {
+	return s.stopped || (s.halt != nil && s.halt.Load())
+}
+
+// fork returns a sink with s's output settings that hands its batches to emit.
+func (s *streamSink) fork(emit func(out *vectorindex.SearchOutput) error, halt *atomic.Bool) *streamSink {
+	return &streamSink{emit: emit, pkType: s.pkType, fixedW: s.fixedW, wantInclude: s.wantInclude,
+		includeTypes: s.includeTypes, scoreRange: s.scoreRange, halt: halt}
 }
 
 // newStreamSink resolves the index's pk type (all segments share it). The batch buffer
@@ -117,27 +139,6 @@ func (s *streamSink) pushPk(seg *Segment, ord int64, score float32) {
 	}
 }
 
-// pushAny appends an already-boxed pk (the materialized-fallback path: NL phrase / full
-// boolean) by re-encoding its concrete value into ColumnBuffer.Data — no NEW box. When the
-// covered fast path is on, the INCLUDE values are pulled box-free from (seg, ord).
-func (s *streamSink) pushAny(seg *Segment, ord int64, pk any, score float32) {
-	if s.stopped || !s.scoreRange.contains(score) {
-		return
-	}
-	s.ensure()
-	appendAnyPk(s.keys, s.fixedW, pk)
-	s.scores = append(s.scores, score)
-	if s.wantInclude {
-		s.appendIncludes(seg, ord)
-		if s.stopped {
-			return
-		}
-	}
-	if s.keys.N >= streamBatch {
-		s.flush()
-	}
-}
-
 func (s *streamSink) flush() {
 	if s.stopped || s.keys == nil || s.keys.N == 0 {
 		return
@@ -193,7 +194,7 @@ func (s *Segment) streamWAND(clauses []clause, algo ScoreAlgo, gs *globalStats, 
 	if len(iters) == 0 {
 		return
 	}
-	for !sink.stopped {
+	for !sink.done() {
 		minDoc := int64(math.MaxInt64)
 		for _, it := range iters {
 			if d := it.doc(); d < minDoc {
@@ -288,37 +289,27 @@ func (idx *Index) streamPhrase(slots []phraseSlot, algo ScoreAlgo, filter *prefi
 		return nil
 	}
 	// Pass 1: distinct live phrase df (filter-independent, matching SearchPhrase's df).
-	df := 0
-	for si, seg := range idx.segments {
-		for _, h := range seg.matchPhrase(slots) {
-			if idx.isLive(si, h.ord) {
-				df++
-			}
-		}
-	}
+	gs := idx.newGlobalStats()
+	gs.parallelPhraseDF = true
+	df := gs.phraseDf(slots)
 	if df == 0 {
 		return nil
 	}
 	idf2 := float32(idfSquared(idx.globalN, df))
 
-	// Pass 2: score + stream each live, WHERE-admitted match in doc order per segment.
-	for si, seg := range idx.segments {
+	// Pass 2: score + stream each live, WHERE-admitted match.
+	workers := min(idx.streamWorkers(), idx.phraseWorkers(slots))
+	return idx.streamSegments(sink, workers, func(s *streamSink, si int) {
+		seg := idx.segments[si]
 		allow := mkAllow(seg, filter)
-		for _, h := range seg.matchPhrase(slots) {
-			if !idx.isLive(si, h.ord) {
-				continue
+		seg.visitPhraseUntil(slots, s.done, func(ord int64, tf int) {
+			if !idx.isLive(si, ord) || !allowed(allow, ord) {
+				return
 			}
-			if allowed(allow, h.ord) {
-				partial := seg.scoreTerm(algo, float64(h.tf), 1.0, h.ord, idx.globalAvgDocLen)
-				sink.pushAny(seg, h.ord, seg.pk(h.ord), partial*idf2)
-				if sink.err != nil {
-					return sink.err
-				}
-			}
-		}
-	}
-	sink.flush()
-	return sink.err
+			partial := seg.scoreTerm(algo, float64(tf), 1.0, ord, idx.globalAvgDocLen)
+			s.pushPk(seg, ord, partial*idf2)
+		})
+	})
 }
 
 // StreamBagOfWords is the no-LIMIT IN BM25 MODE path: it tokenizes the pattern into a
@@ -350,13 +341,138 @@ func (idx *Index) StreamBagOfWords(pattern []byte, parser string, algo ScoreAlgo
 func (idx *Index) streamDisjunction(terms []clause, algo ScoreAlgo, filter *prefilter, sink *streamSink, dfCutoff float64) error {
 	gs := idx.newGlobalStats()
 	terms = idx.highDFKept(terms, gs, dfCutoff) // no-op when dfCutoff==0 (the boolean-mode caller)
-	for si, seg := range idx.segments {
+	return idx.streamSegments(sink, idx.streamWorkers(), func(s *streamSink, si int) {
+		seg := idx.segments[si]
 		allow := andAllow(mkAllow(seg, filter), &livenessMembership{idx: idx, si: si})
-		seg.streamWAND(terms, algo, gs, allow, sink)
-		if sink.err != nil {
-			return sink.err
+		seg.streamWAND(terms, algo, gs, allow, s)
+	})
+}
+
+// streamWorkers is the worker count of a no-LIMIT stream: fulltext2_threads_search,
+// at most maxStreamWorkers and the segment count.
+func (idx *Index) streamWorkers() int {
+	workers := int(vectorindex.GetConcurrency(int64(idx.threadsSearch)))
+	return max(1, min(workers, maxStreamWorkers, len(idx.segments)))
+}
+
+// streamSegments runs visit over every segment and flushes the results to sink's emit.
+// With one worker it runs on the calling goroutine. With more, the workers run on the
+// calling goroutine's fanOut, each filling its own sink and sending full batches over a
+// channel of at most workers batches to one consumer goroutine, the only one that calls
+// emit; a slow consumer blocks the workers. An emit or worker error stops every worker;
+// a worker panic is re-raised by fanOut after the consumer has stopped.
+func (idx *Index) streamSegments(sink *streamSink, workers int, visit func(s *streamSink, si int)) error {
+	var halt atomic.Bool
+	stop := make(chan struct{})
+	var stopOnce sync.Once
+	stopAll := func() {
+		stopOnce.Do(func() {
+			halt.Store(true)
+			close(stop)
+		})
+	}
+	var canceled atomic.Bool
+	if idx.streamDone != nil {
+		finished := make(chan struct{})
+		defer close(finished)
+		go func() {
+			select {
+			case <-idx.streamDone:
+				canceled.Store(true)
+				stopAll()
+			case <-finished:
+			}
+		}()
+	}
+
+	if workers <= 1 || len(idx.segments) <= 1 {
+		sink.halt = &halt
+		for si := range idx.segments {
+			if sink.done() {
+				break
+			}
+			visit(sink, si)
+			if sink.err != nil {
+				return sink.err
+			}
+		}
+		if canceled.Load() {
+			PutColumnBuffer(sink.keys)
+			sink.keys = nil
+			return errStreamStopped
+		}
+		sink.flush()
+		return sink.err
+	}
+
+	batches := make(chan *vectorindex.SearchOutput, workers)
+	send := func(out *vectorindex.SearchOutput) error {
+		select {
+		case batches <- out:
+			return nil
+		case <-stop:
+			return errStreamStopped
 		}
 	}
-	sink.flush()
-	return sink.err
+	sinks := make([]*streamSink, workers)
+	for w := range sinks {
+		sinks[w] = sink.fork(send, &halt)
+	}
+	order := make([]int, len(idx.segments))
+	for si := range order {
+		order[si] = si
+	}
+
+	var emitErr error
+	consumed := make(chan struct{})
+	go func() {
+		defer close(consumed)
+		for out := range batches {
+			if emitErr != nil || canceled.Load() {
+				PutColumnBuffer(out.Keys)
+				continue
+			}
+			if e := sink.emit(out); e != nil {
+				emitErr = e
+				PutColumnBuffer(out.Keys)
+				stopAll()
+			}
+		}
+	}()
+	func() {
+		defer func() {
+			close(batches)
+			<-consumed
+			for _, s := range sinks { // a worker stopped before its final flush
+				PutColumnBuffer(s.keys)
+				s.keys = nil
+			}
+		}()
+		fanOut(order, workers, func(w, si int) {
+			s := sinks[w]
+			if s.done() {
+				return
+			}
+			visit(s, si)
+			if s.err != nil {
+				stopAll()
+			}
+		})
+		for _, s := range sinks {
+			s.flush()
+		}
+	}()
+
+	if emitErr != nil {
+		return emitErr
+	}
+	for _, s := range sinks {
+		if s.err != nil && s.err != errStreamStopped {
+			return s.err
+		}
+	}
+	if canceled.Load() {
+		return errStreamStopped
+	}
+	return nil
 }

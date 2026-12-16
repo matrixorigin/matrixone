@@ -399,8 +399,11 @@ type RuntimeConfig struct {
 	// segment order) or empty when the caller requested no include columns — so a
 	// million-row stream boxes nothing.
 	Emit func(out *SearchOutput) error
+	// EmitDone, when non-nil with Emit, is closed once the Emit consumer stops: the stream
+	// then stops without waiting for its next batch.
+	EmitDone <-chan struct{}
 
-	NThreads uint // Brute Force Index
+	NThreads uint // worker threads: brute-force index; fulltext2 per-query fulltext2_threads_search (0 = GOMAXPROCS)
 
 	// Query-scoped IVF search state. These fields must not be cached on the
 	// shared index object because every query can ask for different output

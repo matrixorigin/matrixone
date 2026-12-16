@@ -135,14 +135,15 @@ func BulkFillSingleGroupRange(agg AggFuncExec, offset, rows int, vectors []*vect
 
 // A definition whose one fixed-width state column is its result can reuse
 // the state: the result is a copy of the state, and resetting the state is
-// writing its initial value.
+// writing its initial value. A definition with a runtime cannot: what the
+// runtime holds (rows Step buffers) is not in the state.
 func (exec *groupAggExec) singleGroupReuseState() (*aggExec, bool) {
 	if exec == nil {
 		return nil, false
 	}
 	// The reuse path fills from one argument vector, or none.
 	args := len(exec.argTypes)
-	if exec.seed != nil || exec.IsDistinct() || len(exec.varlena) != 0 ||
+	if exec.seed != nil || exec.def.Runtime != nil || exec.IsDistinct() || len(exec.varlena) != 0 ||
 		args > 1 || (args == 0 && !exec.def.Props.RowsOnly) ||
 		len(exec.state) != 1 || exec.widenIfNarrow() != nil {
 		return nil, false

@@ -50,45 +50,51 @@ var parserSQLModeTokens = []string{
 }
 
 var sqlModeSensitiveFunctionNames = map[string]struct{}{
-	"adddate":        {},
-	"bit_and":        {},
-	"bit_or":         {},
-	"bit_xor":        {},
-	"cast":           {},
-	"count":          {},
-	"curdate":        {},
-	"curtime":        {},
-	"date_add":       {},
-	"date_sub":       {},
-	"extract":        {},
-	"group_concat":   {},
-	"json_arrayagg":  {},
-	"json_objectagg": {},
-	"max":            {},
-	"mid":            {},
-	"min":            {},
-	"now":            {},
-	"position":       {},
-	"session_user":   {},
-	"std":            {},
-	"stddev":         {},
-	"stddev_pop":     {},
-	"stddev_samp":    {},
-	"subdate":        {},
-	"substr":         {},
-	"substring":      {},
-	"sum":            {},
-	"sysdate":        {},
-	"system_user":    {},
-	"trim":           {},
-	"variance":       {},
-	"var_pop":        {},
-	"var_samp":       {},
+	"adddate":      {},
+	"bit_and":      {},
+	"bit_or":       {},
+	"bit_xor":      {},
+	"cast":         {},
+	"count":        {},
+	"curdate":      {},
+	"curtime":      {},
+	"date_add":     {},
+	"date_sub":     {},
+	"extract":      {},
+	"group_concat": {},
+	"max":          {},
+	"mid":          {},
+	"min":          {},
+	"now":          {},
+	"position":     {},
+	"session_user": {},
+	"std":          {},
+	"stddev":       {},
+	"stddev_pop":   {},
+	"stddev_samp":  {},
+	"subdate":      {},
+	"substr":       {},
+	"substring":    {},
+	"sum":          {},
+	"sysdate":      {},
+	"system_user":  {},
+	"trim":         {},
+	"variance":     {},
+	"var_pop":      {},
+	"var_samp":     {},
 }
 
 func isSQLModeSensitiveFunctionName(name string) bool {
 	_, ok := sqlModeSensitiveFunctionNames[strings.ToLower(name)]
 	return ok
+}
+
+func isDigestSQLModeSensitiveFunctionName(name string) bool {
+	lower := strings.ToLower(name)
+	if _, ok := sqlModeSensitiveFunctionNames[lower]; ok {
+		return true
+	}
+	return lower == "json_arrayagg" || lower == "json_objectagg"
 }
 
 // IsSQLModeSensitiveFunctionName reports whether MySQL's function-name

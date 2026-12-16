@@ -330,6 +330,7 @@ func prepareDigestStorage(ctx context.Context, sql string, sqlMode string, maxDi
 	flags := ParseSQLModeFlags(sqlMode)
 	scanner := NewScannerWithSQLMode(dialect.MYSQL, sql, flags)
 	scanner.preserveCharsetIntroducer = true
+	scanner.digestSQLModeSensitiveFunctions = true
 	defer PutScanner(scanner)
 
 	rawTokens := make([]digestToken, 0, 32)
@@ -619,7 +620,7 @@ func unquoteBacktickIdent(ident string) string {
 func isUnarySignPrefixToken(tok int) bool {
 	switch tok {
 	case 0, '(', ',', '+', '-', '*', '/', '%', '=', NE, LE, GE, NULL_SAFE_EQUAL,
-		'<', '>', SHIFT_LEFT, SHIFT_RIGHT, '&', '|', '^', '~',
+		'<', '>', SHIFT_LEFT, SHIFT_RIGHT, '&', '|', '^',
 		ASSIGNMENT, AND, OR, XOR, NOT, PIPE_CONCAT,
 		SELECT, WHERE, HAVING, ON, SET, VALUES, VALUE,
 		CASE, WHEN, THEN, ELSE, IN, BETWEEN, LIKE, REGEXP,
@@ -843,7 +844,7 @@ func appendRawDigestTokens(s *digestStorage, raw []digestToken, flags SQLModeFla
 		default:
 			unaryRun = 0
 			if !inHint && tok.id != ID && tok.id != QUOTE_ID && tok.text != "" &&
-				isSQLModeSensitiveFunctionName(tok.text) && nextNonCommentTokenID(raw, i+1) != '(' {
+				isDigestSQLModeSensitiveFunctionName(tok.text) && nextNonCommentTokenID(raw, i+1) != '(' {
 				appendNormalizedDigestToken(s, digestToken{id: ID, text: quoteDigestIdent(tok.text), rawText: tok.text, isIdentAt: tok.isIdentAt})
 				logicalTokID = ID
 				break

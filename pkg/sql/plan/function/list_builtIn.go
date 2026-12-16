@@ -1701,15 +1701,26 @@ var supportedStringBuiltIns = []FuncNew{
 		checkFn: func(_ []overload, inputs []types.Type) checkResult {
 			if len(inputs) == 1 {
 				if inputs[0].Oid == types.T_json || inputs[0].Oid.IsMySQLString() || inputs[0].Oid == types.T_any {
-					return newCheckResultWithSuccess(0)
+					return newCheckResultWithSuccess(1)
 				}
 			}
 			return newCheckResultWithFailure(failedFunctionParametersWrong)
 		},
 
+		// Persisted expressions decode the released 456/0 identity directly.
+		// Fresh SQL binds 456/1; neither overload ordinal can be moved or reused.
 		Overloads: []overload{
 			{
 				overloadId: 0,
+				retType: func(parameters []types.Type) types.Type {
+					return types.T_varchar.ToType()
+				},
+				newOp: func() executeLogicOfOverload {
+					return newOpBuiltInJsonType().jsonTypeLegacy
+				},
+			},
+			{
+				overloadId: 1,
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_varchar.ToType()
 				},
@@ -2870,7 +2881,8 @@ var supportedStringBuiltIns = []FuncNew{
 
 	// function `__mo_starlark_udf`: a CREATE FUNCTION ... LANGUAGE starlark
 	// call. Arguments are the catalog body, a NULL of the return type and the
-	// declared arguments; the result has the return type.
+	// declared arguments; the result has the return type. For f(x).k of a
+	// function that returns several values, the NULL has the type of value k.
 	{
 		functionId: STARLARK_UDF,
 		class:      plan.Function_INTERNAL,
@@ -2885,6 +2897,9 @@ var supportedStringBuiltIns = []FuncNew{
 				},
 				newOp: func() executeLogicOfOverload {
 					return newOpStarlarkUdf().eval
+				},
+				newMultiOp: func() executeMultiLogicOfOverload {
+					return newOpStarlarkUdf().evalMulti
 				},
 			},
 		},
@@ -2905,6 +2920,9 @@ var supportedStringBuiltIns = []FuncNew{
 				},
 				newOp: func() executeLogicOfOverload {
 					return newOpJqUdf().eval
+				},
+				newMultiOp: func() executeMultiLogicOfOverload {
+					return newOpJqUdf().evalMulti
 				},
 			},
 		},

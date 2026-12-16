@@ -225,6 +225,27 @@ message SubscriptionMeta {
   string account_name = 4; // pubAccountName
   string sub_name = 5; // subName(subscription side db name)
   string tables = 6; // pubTables (separated by ',')
+  // Empty for physical table publications.
+  string query_definition = 7;
+  uint64 query_database_id = 8;
+}
+
+message QueryPublicationReference {
+  string subscription_name = 1;
+  uint64 subscription_id = 2;
+  uint32 publisher_id = 3;
+  string publication_name = 4;
+  string definition_id = 5;
+  repeated ViewStep view_path = 6;
+}
+
+// Public result identity captured before rewriting the executable plan.
+message QueryPublicationResultColumn {
+  uint32 position = 1;
+  uint32 reference = 2;
+  string name = 3;
+  reserved 4; // Branches with separate protocol type metadata use this field.
+  bool not_nullable = 5;
 }
 
 message IndexScanInfo {
@@ -249,7 +270,60 @@ message AggregateConfig {
     QuantileExactWeightedConfig quantile_exact_weighted = 3;
     VectorMatmulConfig vector_matmul = 4;
     EwmConfig ewm = 5;
+    UdaConfig uda = 6;
   }
+}
+
+// UdaConfig: a user-defined aggregate (CREATE AGGREGATE) of the call. The
+// definition is a marshaled UdaDefinition, opaque to plan walkers: its
+// column references are the aggregate's own state and argument columns, not
+// columns of the query.
+message UdaConfig {
+  bytes definition = 1;
+  // With an ORDER BY: the call's first arg_count arguments are the
+  // aggregate's, and each order key names one of the call's arguments.
+  uint32 arg_count = 2;
+  repeated AggregateOrderKey order = 3;
+}
+
+// AggregateOrderKey is a key of an aggregate's ORDER BY.
+message AggregateOrderKey {
+  // The function argument the key is.
+  uint32 arg_index = 1;
+  // OrderBySpec.OrderByFlag bits.
+  uint32 flag = 2;
+}
+
+// UdaDefinition is how a user-defined aggregate runs, bound when the query
+// was. Its revisions are pinned by the plan, so a CN runs it with no catalog
+// access. With N state columns and M arguments:
+message UdaDefinition {
+  // The aggregate's catalog identity, for errors.
+  string name = 1;
+  int64 function_id = 2;
+  uint64 revision = 3;
+  repeated Type state_types = 4;
+  // One constant per state column, cast to its type; empty: all NULL.
+  repeated Expr initcond = 5;
+  // One expression per state column, the new state, over the columns
+  // 0..N-1 (the state) then N..N+M-1 (the arguments).
+  repeated Expr sfunc = 6;
+  // One expression per state column, the merged state, over 0..N-1 (state
+  // x) then N..2N-1 (state y). Empty: no COMBINEFUNC, so one stage.
+  repeated Expr combinefunc = 7;
+  // The result, over 0..N-1. Absent: state column 0.
+  Expr finalfunc = 8;
+  bool sfunc_strict = 9;
+  bool combinefunc_strict = 10;
+  bool finalfunc_strict = 11;
+  // The moving-aggregate definition (MSFUNC ...), which a window frame
+  // whose start moves runs: its state_types, initcond, sfunc and finalfunc
+  // are the moving ones, and its invfunc is MINVFUNC. Absent: none.
+  UdaDefinition moving = 12;
+  // Of a moving definition: one expression per state column, the state
+  // without a row, over the state then the arguments, as sfunc.
+  repeated Expr invfunc = 13;
+  bool invfunc_strict = 14;
 }
 
 // GroupConcatConfig: GROUP_CONCAT's separator and ORDER BY. With an ORDER
@@ -259,14 +333,7 @@ message GroupConcatConfig {
   string separator = 1;
   // The number of concatenated arguments; 0 without an ORDER BY.
   uint32 concat_arg_count = 2;
-  repeated GroupConcatOrderKey order = 3;
-}
-
-message GroupConcatOrderKey {
-  // The function argument the key is.
-  uint32 arg_index = 1;
-  // OrderBySpec.OrderByFlag bits.
-  uint32 flag = 2;
+  repeated AggregateOrderKey order = 3;
 }
 
 // PercentileConfig: APPROX_PERCENTILE, PERCENTILE_CONT and PERCENTILE_DISC.
@@ -336,6 +403,12 @@ message Function {
   reserved 7;
   // Typed routine metadata. Ordinary builtin Function values leave this nil.
   RoutineCall routine_call = 6;
+  // The N result types of a function declared RETURNS (t1, ..., tN). Empty
+  // for an ordinary function.
+  repeated Type return_types = 9;
+  // f(x).k: the expression is value k (1-based) of the N values. 0 when the
+  // whole call is the expression.
+  int32 value_index = 10;
 }
 
 // PreparedNumericMetadata is sparse planner provenance for a numeric overload
@@ -1488,6 +1561,11 @@ message Node {
   // A guarded MERGE invocation's capture-free CTE seed can be read by
   // its recursive rounds without re-evaluating the declaration.
   bool invocation_shared_cte = 100;
+
+  reserved "query_publication_output";
+
+  // One-based index into Query.query_publication_references.
+  uint32 query_publication_ref = 200;
 }
 
 message SnapshotExtraInfo {
@@ -2052,6 +2130,15 @@ message Query {
   // has no node for the graph, and the optimizer may remove the scan of a
   // table the pattern matched.
   repeated GraphAccess graph_accesses = 27;
+
+  // SHOW materializes the current query publication metadata during binding.
+  bool has_query_publication_metadata = 28;
+
+  // Sparse list sorted by final SELECT output position.
+  repeated QueryPublicationResultColumn query_publication_result_columns = 29 [(gogoproto.nullable) = false];
+
+  // Logical reads survive elimination of their executable scans.
+  repeated QueryPublicationReference query_publication_references = 30;
 }
 
 // GraphAccess names a property graph that a GRAPH_TABLE read, or a base table

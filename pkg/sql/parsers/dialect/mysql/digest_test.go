@@ -686,6 +686,8 @@ func TestComputeStatementDigestMySQLCompatibility(t *testing.T) {
 		{sql: "SELECT json_objectagg (a, b) FROM t", want: "SELECT `json_objectagg` ( `a` , `b` ) FROM `t`"},
 		{sql: "SELECT json_arrayagg(a) FROM t", want: "SELECT JSON_ARRAYAGG ( `a` ) FROM `t`"},
 		{sql: "SELECT json_objectagg(a, b) FROM t", want: "SELECT JSON_OBJECTAGG ( `a` , `b` ) FROM `t`"},
+		{sql: "SELECT json_arrayagg (a) FROM t", mode: "IGNORE_SPACE", want: "SELECT JSON_ARRAYAGG ( `a` ) FROM `t`"},
+		{sql: "SELECT json_objectagg (a, b) FROM t", mode: "IGNORE_SPACE", want: "SELECT JSON_OBJECTAGG ( `a` , `b` ) FROM `t`"},
 		{sql: "SELECT array_agg FROM t", want: "SELECT ARRAY_AGG FROM `t`"},
 		{sql: "SELECT current_timestamp FROM t", want: "SELECT CURRENT_TIMESTAMP FROM `t`"},
 	} {
@@ -717,6 +719,10 @@ func TestComputeStatementDigestMySQLCompatibility(t *testing.T) {
 		{sql: "SELECT @@PERSIST_ONLY . max_connections", want: "SELECT @@PERSIST_ONLY . `max_connections`"},
 		{sql: "SET @@GLOBAL. max_digest_length = 1024", want: "SET @@GLOBAL . `max_digest_length` = ?"},
 		{sql: "SET @@GLOBAL . max_digest_length = 1024", want: "SET @@GLOBAL . `max_digest_length` = ?"},
+		{sql: "SELECT @@global.validate_password.policy", want: "SELECT @@GLOBAL . `validate_password.policy`"},
+		{sql: "SELECT @@global . validate_password.policy", want: "SELECT @@GLOBAL . `validate_password.policy`"},
+		{sql: "SELECT @@validate_password.policy", want: "SELECT @@`validate_password.policy`"},
+		{sql: "SET @@global.validate_password.policy = 1", want: "SET @@GLOBAL . `validate_password.policy` = ?"},
 	} {
 		got, _, err := ComputeStatementDigestText(ctx, tc.sql, "", 1024)
 		require.NoError(t, err, tc.sql)
@@ -744,6 +750,60 @@ func TestComputeStatementDigestMySQLCompatibility(t *testing.T) {
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "line 1")
 
+	// Executable comments must stop scoped-variable lookahead and fail parsing.
+	_, _, err = ComputeStatementDigestText(ctx, "SELECT @@GLOBAL /*!80000 + 1 */ . max_digest_length", "", 1024)
+	require.Error(t, err)
+	_, _, err = ComputeStatementDigestText(ctx, "SELECT @@GLOBAL . /*!80000 max_digest_length */", "", 1024)
+	require.Error(t, err)
+
+	// ANSI_QUOTES allows double-quoted scoped system variable names.
+	for _, tc := range []struct {
+		sql      string
+		wantText string
+		equivSQL string
+	}{
+		{
+			sql:      `SELECT @@GLOBAL. "max_digest_length"`,
+			wantText: "SELECT @@GLOBAL . `max_digest_length`",
+			equivSQL: "SELECT @@GLOBAL.`max_digest_length`",
+		},
+		{
+			sql:      `SELECT @@GLOBAL."max_digest_length"`,
+			wantText: "SELECT @@GLOBAL . `max_digest_length`",
+			equivSQL: "SELECT @@GLOBAL.`max_digest_length`",
+		},
+		{
+			sql:      `SELECT @@GLOBAL."a""b"`,
+			wantText: "SELECT @@GLOBAL . `a\"b`",
+			equivSQL: "SELECT @@GLOBAL.`a\"b`",
+		},
+		{
+			sql:      "SELECT @@GLOBAL.\"a`b\"",
+			wantText: "SELECT @@GLOBAL . `a``b`",
+			equivSQL: "SELECT @@GLOBAL.`a``b`",
+		},
+	} {
+		gotText, _, err := ComputeStatementDigestText(ctx, tc.sql, "ANSI_QUOTES", 1024)
+		require.NoError(t, err, tc.sql)
+		require.Equal(t, tc.wantText, gotText, tc.sql)
+		gotHash, _, err := ComputeStatementDigest(ctx, tc.sql, "ANSI_QUOTES", 1024)
+		require.NoError(t, err, tc.sql)
+		equivHash, _, err := ComputeStatementDigest(ctx, tc.equivSQL, "", 1024)
+		require.NoError(t, err, tc.equivSQL)
+		require.Equal(t, equivHash, gotHash, tc.sql)
+	}
+	_, _, err = ComputeStatementDigestText(ctx, `SELECT @@GLOBAL."max_digest_length"`, "", 1024)
+	require.Error(t, err)
+	_, _, err = ComputeStatementDigestText(ctx, `SELECT @@GLOBAL. "max_digest_length"`, "", 1024)
+	require.Error(t, err)
+	_, _, err = ComputeStatementDigestText(ctx, `SELECT @@GLOBAL.""`, "ANSI_QUOTES", 1024)
+	require.Error(t, err)
+	_, _, err = ComputeStatementDigestText(ctx, `SELECT @@GLOBAL."unterminated`, "ANSI_QUOTES", 1024)
+	require.Error(t, err)
+	_, _, err = ComputeStatementDigestText(ctx, "SELECT @@GLOBAL.\"a\nb\" FROM", "ANSI_QUOTES", 1024)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "line 2")
+
 	// Bounded digest storage applies max_digest_length while reducing unary signs.
 	prefix982 := "SELECT " + strings.Repeat(longIdent+", ", 14)
 	tUnary22, _, err := ComputeStatementDigestText(ctx, prefix982+strings.Repeat("+ ", 22)+"1", "", 1024)
@@ -759,4 +819,20 @@ func TestComputeStatementDigestMySQLCompatibility(t *testing.T) {
 	tUnaryTooTiny, _, err := ComputeStatementDigestText(ctx, "SELECT + 1", "", 2)
 	require.NoError(t, err)
 	require.Equal(t, "SELECT", tUnaryTooTiny)
+
+	// Bitwise negation does not absorb following unary +/- signs.
+	tBitNotNeg, _, err := ComputeStatementDigestText(ctx, "SELECT ~-1", "", 1024)
+	require.NoError(t, err)
+	require.Equal(t, "SELECT ~ - ?", tBitNotNeg)
+	tBitNotPos, _, err := ComputeStatementDigestText(ctx, "SELECT ~+1", "", 1024)
+	require.NoError(t, err)
+	require.Equal(t, "SELECT ~ + ?", tBitNotPos)
+	tBitNotPlain, _, err := ComputeStatementDigestText(ctx, "SELECT ~1", "", 1024)
+	require.NoError(t, err)
+	require.Equal(t, "SELECT ~ ?", tBitNotPlain)
+	hBitNotNeg, _, err := ComputeStatementDigest(ctx, "SELECT ~-1", "", 1024)
+	require.NoError(t, err)
+	hBitNotPlain, _, err := ComputeStatementDigest(ctx, "SELECT ~1", "", 1024)
+	require.NoError(t, err)
+	require.NotEqual(t, hBitNotPlain, hBitNotNeg)
 }

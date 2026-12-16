@@ -141,3 +141,27 @@ SELECT STATEMENT_DIGEST('SELECT @@GLOBAL. max_digest_length') = STATEMENT_DIGEST
 # Bounded digest storage applies max_digest_length while reducing unary signs
 SELECT STATEMENT_DIGEST_TEXT(CONCAT('SELECT ', REPEAT(CONCAT(REPEAT('a', 64), ', '), 14), REPEAT('+ ', 22), '1'));
 SELECT STATEMENT_DIGEST_TEXT(CONCAT('SELECT ', REPEAT(CONCAT(REPEAT('a', 64), ', '), 14), REPEAT('+ ', 21), '1'));
+
+# JSON aggregate calls with space before '(' in ordinary SQL and IGNORE_SPACE digest mode
+DROP TABLE IF EXISTS t_json_agg_space;
+CREATE TABLE t_json_agg_space (k VARCHAR(10), v INT);
+INSERT INTO t_json_agg_space VALUES ('a', 1), ('b', 2);
+SELECT JSON_ARRAYAGG (v) OVER () FROM t_json_agg_space;
+SELECT JSON_OBJECTAGG (k, v) OVER () FROM t_json_agg_space;
+DROP TABLE t_json_agg_space;
+SET sql_mode = 'IGNORE_SPACE';
+SELECT STATEMENT_DIGEST_TEXT('SELECT json_arrayagg (a) FROM t'), STATEMENT_DIGEST_TEXT('SELECT json_objectagg (a, b) FROM t');
+SET sql_mode = @saved_sql_mode;
+
+# Executable comments stop scoped-variable lookahead
+--error 3676
+SELECT STATEMENT_DIGEST_TEXT('SELECT @@GLOBAL /*!80000 + 1 */ . max_digest_length');
+
+# ANSI_QUOTES honors double-quoted scoped system variable names
+SET sql_mode = 'ANSI_QUOTES';
+SELECT STATEMENT_DIGEST_TEXT('SELECT @@GLOBAL. "max_digest_length"'), STATEMENT_DIGEST_TEXT('SELECT @@GLOBAL."max_digest_length"');
+SELECT STATEMENT_DIGEST('SELECT @@GLOBAL. "max_digest_length"') = STATEMENT_DIGEST('SELECT @@GLOBAL.`max_digest_length`'), STATEMENT_DIGEST('SELECT @@GLOBAL."max_digest_length"') = STATEMENT_DIGEST('SELECT @@GLOBAL.`max_digest_length`');
+SET sql_mode = @saved_sql_mode;
+
+# Bitwise negation preserves following unary sign
+SELECT STATEMENT_DIGEST_TEXT('SELECT ~-1'), STATEMENT_DIGEST('SELECT ~-1') != STATEMENT_DIGEST('SELECT ~1');

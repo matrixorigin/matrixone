@@ -56,13 +56,14 @@ type Scanner struct {
 	buf                  string
 	executableCommentEnd int
 
-	strBuilder                bytes.Buffer
-	parseControl              *parseControl
-	aliasFollowerLookahead    bool
-	soundsPhraseLookahead     bool
-	identifierAfterDot        bool
-	preserveCharsetIntroducer bool
-	lastAtQuoted              bool
+	strBuilder                      bytes.Buffer
+	parseControl                    *parseControl
+	aliasFollowerLookahead          bool
+	soundsPhraseLookahead           bool
+	identifierAfterDot              bool
+	preserveCharsetIntroducer       bool
+	digestSQLModeSensitiveFunctions bool
+	lastAtQuoted                    bool
 }
 
 func (s *Scanner) reset(clearLargeOnly bool, oversized bool) {
@@ -83,6 +84,7 @@ func (s *Scanner) reset(clearLargeOnly bool, oversized bool) {
 	s.soundsPhraseLookahead = false
 	s.identifierAfterDot = false
 	s.preserveCharsetIntroducer = false
+	s.digestSQLModeSensitiveFunctions = false
 	s.lastAtQuoted = false
 
 	if clearLargeOnly {
@@ -205,7 +207,7 @@ func (s *Scanner) scanToken(comments bool) (int, string) {
 		} else if s.cur() == eofChar {
 			return LEX_ERROR, ""
 		} else {
-			tID, tBytes = s.scanIdentifier(true)
+			tID, tBytes = s.scanIdentifier(tokenID != AT_AT_ID)
 		}
 		if tID == LEX_ERROR {
 			return tID, ""
@@ -1046,7 +1048,11 @@ func (s *Scanner) scanIdentifierToken(isVariable bool) (int, string) {
 	}
 	lower := strings.ToLower(keywordName)
 	if keywordID, found := keywords[lower]; found {
-		if isSQLModeSensitiveFunctionName(lower) && !s.sqlMode.Has(SQLModeIgnoreSpace) {
+		isSensitive := isSQLModeSensitiveFunctionName(lower)
+		if !isSensitive && s.digestSQLModeSensitiveFunctions {
+			isSensitive = isDigestSQLModeSensitiveFunctionName(lower)
+		}
+		if isSensitive && !s.sqlMode.Has(SQLModeIgnoreSpace) {
 			pos := s.skipBlankAndCommentsFrom(s.Pos)
 			if pos != s.Pos && pos < len(s.buf) && s.buf[pos] == '(' {
 				return ID, keywordName
@@ -1233,6 +1239,14 @@ func (s *Scanner) scanScopedSystemVarIdent() (string, bool) {
 		}
 		return s.buf[quoteStart:s.Pos], true
 	}
+	if s.cur() == '"' && s.sqlMode.Has(SQLModeANSIQuotes) {
+		s.inc()
+		varID, varName := s.scanLiteralIdentifierWithDelim('"')
+		if varID == LEX_ERROR || varName == "" {
+			return "", false
+		}
+		return quoteDigestIdent(varName), true
+	}
 	if isUnquotedIdentifierLetterAt(s.buf, s.Pos) {
 		varID, varName := s.scanIdentifierToken(false)
 		if varID == LEX_ERROR || varName == "" {
@@ -1243,38 +1257,41 @@ func (s *Scanner) scanScopedSystemVarIdent() (string, bool) {
 	return "", false
 }
 
-func (s *Scanner) scanScopedSystemVarTail(prefix string) string {
-	savedPos, savedLine, savedCol := s.Pos, s.Line, s.Col
-	if strings.HasSuffix(prefix, ".") {
-		scope := strings.TrimSuffix(prefix, ".")
-		if !isSystemVarScopeName(scope) {
-			return prefix
+func (s *Scanner) scanDottedSystemVarSuffix() string {
+	var sb strings.Builder
+	for s.cur() == '.' && isUnquotedIdentifierLetterAt(s.buf, s.Pos+1) {
+		savedPos, savedLine, savedCol := s.Pos, s.Line, s.Col
+		s.inc()
+		segID, segName := s.scanIdentifierToken(false)
+		if segID == LEX_ERROR || segName == "" {
+			s.Pos, s.Line, s.Col = savedPos, savedLine, savedCol
+			break
 		}
-		pos := s.skipBlankAndCommentsFrom(s.Pos)
-		if pos >= len(s.buf) {
-			return prefix
-		}
-		s.incN(pos - s.Pos)
-		if varName, ok := s.scanScopedSystemVarIdent(); ok {
-			return prefix + varName
-		}
-		s.Pos, s.Line, s.Col = savedPos, savedLine, savedCol
-		return prefix
+		sb.WriteByte('.')
+		sb.WriteString(segName)
 	}
+	return sb.String()
+}
 
-	if strings.Contains(prefix, ".") || !isSystemVarScopeName(prefix) {
-		return prefix
+func (s *Scanner) scanScopedSystemVarTail(prefix string) string {
+	if !isSystemVarScopeName(prefix) {
+		return prefix + s.scanDottedSystemVarSuffix()
 	}
-	pos := s.skipBlankAndCommentsFrom(s.Pos)
+	savedPos, savedLine, savedCol := s.Pos, s.Line, s.Col
+	pos := s.skipBlankAndComments(s.Pos, true)
 	if pos >= len(s.buf) || s.buf[pos] != '.' {
 		return prefix
 	}
-	pos = s.skipBlankAndCommentsFrom(pos + 1)
+	pos = s.skipBlankAndComments(pos+1, true)
 	if pos >= len(s.buf) {
 		return prefix
 	}
 	s.incN(pos - s.Pos)
+	isQuoted := s.cur() == '`' || (s.cur() == '"' && s.sqlMode.Has(SQLModeANSIQuotes))
 	if varName, ok := s.scanScopedSystemVarIdent(); ok {
+		if !isQuoted {
+			varName += s.scanDottedSystemVarSuffix()
+		}
 		return prefix + "." + varName
 	}
 	s.Pos, s.Line, s.Col = savedPos, savedLine, savedCol
@@ -1282,6 +1299,10 @@ func (s *Scanner) scanScopedSystemVarTail(prefix string) string {
 }
 
 func (s *Scanner) skipBlankAndCommentsFrom(pos int) int {
+	return s.skipBlankAndComments(pos, false)
+}
+
+func (s *Scanner) skipBlankAndComments(pos int, stopAtExecutable bool) int {
 	for {
 		for pos < len(s.buf) {
 			switch s.buf[pos] {
@@ -1296,6 +1317,9 @@ func (s *Scanner) skipBlankAndCommentsFrom(pos int) int {
 		}
 		switch {
 		case strings.HasPrefix(s.buf[pos:], "/*"):
+			if stopAtExecutable && strings.HasPrefix(s.buf[pos:], "/*!") {
+				return pos
+			}
 			end := strings.Index(s.buf[pos+2:], "*/")
 			if end < 0 {
 				return pos
