@@ -57,10 +57,10 @@ func (f *failOnceObjectDelete) Delete(ctx context.Context, paths ...string) erro
 
 func TestLocalInsertObjectsHandoffAndRetry(t *testing.T) {
 	ctx := t.Context()
-	disk, err := fileservice.NewLocalFS(ctx, "shared", t.TempDir(), fileservice.DisabledCacheConfig, nil)
+	mem, err := fileservice.NewMemoryFS("shared", fileservice.DisabledCacheConfig, nil)
 	require.NoError(t, err)
-	defer disk.Close(context.Background())
-	fs := &failOnceObjectDelete{FileService: disk, fail: true}
+	defer mem.Close(context.Background())
+	fs := &failOnceObjectDelete{FileService: mem, fail: true}
 	workerCtx, stopWorker := context.WithCancel(ctx)
 	stopWorker()
 	registry := NewLocalInsertObjectRegistry(workerCtx, fs, 2)
@@ -128,7 +128,7 @@ func TestLocalInsertObjectsTimeoutDoesNotStarveOtherDeletes(t *testing.T) {
 func TestLocalInsertObjectsCloseDrainsFinishedWriters(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	fs, err := fileservice.NewLocalFS(ctx, "shared", t.TempDir(), fileservice.DisabledCacheConfig, nil)
+	fs, err := fileservice.NewMemoryFS("shared", fileservice.DisabledCacheConfig, nil)
 	require.NoError(t, err)
 	defer fs.Close(context.Background())
 	registry := NewLocalInsertObjectRegistry(ctx, fs, 1)

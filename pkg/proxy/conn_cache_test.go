@@ -33,7 +33,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/config"
 	"github.com/matrixorigin/matrixone/pkg/frontend"
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
-	qclient "github.com/matrixorigin/matrixone/pkg/queryservice/client"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -203,13 +202,16 @@ func (s *blockingContextServerConn) Close() error {
 	return nil
 }
 
+func successfulCacheReset(context.Context, ServerConn) ([]byte, error) {
+	return nil, nil
+}
+
 func runTestWithNewConnCache(
 	t *testing.T,
 	maxNumTotal int,
 	maxNumPerTenant int,
 	connTimeout time.Duration,
 	ac authenticatorConstructor,
-	qt qclient.QueryClient,
 	fn func(cc ConnCache),
 ) {
 	ctx := context.Background()
@@ -220,10 +222,7 @@ func runTestWithNewConnCache(
 	logger := rt.Logger()
 
 	cc := newConnCache(ctx, "", logger,
-		withQueryClient(qt),
-		withResetSessionFunc(func(conn ServerConn) ([]byte, error) {
-			return nil, nil
-		}),
+		withResetSessionFunc(successfulCacheReset),
 		withMaxNumTotal(maxNumTotal),
 		withMaxNumPerTenant(maxNumPerTenant),
 		withAuthConstructor(ac),
@@ -235,19 +234,15 @@ func runTestWithNewConnCache(
 	fn(cc)
 }
 func runTestWithNewConnCacheWithMaxNum(t *testing.T, maxNumTotal int, maxNumPerTenant int, fn func(cc ConnCache)) {
-	runTestWithNewConnCache(t, maxNumTotal, maxNumPerTenant, defaultConnTimeout, nil, nil, fn)
+	runTestWithNewConnCache(t, maxNumTotal, maxNumPerTenant, defaultConnTimeout, nil, fn)
 }
 
 func runTestWithNewConnCacheWithAuthConstructor(t *testing.T, ac authenticatorConstructor, fn func(cc ConnCache)) {
-	runTestWithNewConnCache(t, 100, 50, defaultConnTimeout, ac, nil, fn)
+	runTestWithNewConnCache(t, 100, 50, defaultConnTimeout, ac, fn)
 }
 
 func runTestWithNewConnCacheWithConnTimeout(t *testing.T, timeout time.Duration, fn func(cc ConnCache)) {
-	runTestWithNewConnCache(t, 100, 50, timeout, nil, nil, fn)
-}
-
-func runTestWithNewConnCacheWithQueryClient(t *testing.T, qt qclient.QueryClient, fn func(cc ConnCache)) {
-	runTestWithNewConnCache(t, 100, 50, defaultConnTimeout, nil, qt, fn)
+	runTestWithNewConnCache(t, 100, 50, timeout, nil, fn)
 }
 
 func TestConnCache(t *testing.T) {
@@ -257,8 +252,8 @@ func TestConnCache(t *testing.T) {
 		runTestWithNewConnCacheWithMaxNum(t, 10, 3, func(cc ConnCache) {
 			c1, _ := net.Pipe()
 			mockConn1 := newMockServerConn(c1)
-			assert.True(t, cc.Push("k100", mockConn1))
-			assert.False(t, cc.Push("k100", mockConn1))
+			assert.True(t, cc.Push(t.Context(), "k100", mockConn1, false))
+			assert.False(t, cc.Push(t.Context(), "k100", mockConn1, false))
 		})
 	})
 
@@ -268,9 +263,9 @@ func TestConnCache(t *testing.T) {
 				tempC, _ := net.Pipe()
 				tempMockConn := newMockServerConn(tempC)
 				if i < 10 {
-					assert.True(t, cc.Push(cacheKey(fmt.Sprintf("k%d", i)), tempMockConn))
+					assert.True(t, cc.Push(t.Context(), cacheKey(fmt.Sprintf("k%d", i)), tempMockConn, false))
 				} else {
-					assert.False(t, cc.Push(cacheKey(fmt.Sprintf("k%d", i)), tempMockConn))
+					assert.False(t, cc.Push(t.Context(), cacheKey(fmt.Sprintf("k%d", i)), tempMockConn, false))
 				}
 			}
 		})
@@ -282,9 +277,9 @@ func TestConnCache(t *testing.T) {
 				tempC, _ := net.Pipe()
 				tempMockConn := newMockServerConn(tempC)
 				if i < 3 {
-					assert.True(t, cc.Push("k1", tempMockConn))
+					assert.True(t, cc.Push(t.Context(), "k1", tempMockConn, false))
 				} else {
-					assert.False(t, cc.Push("k1", tempMockConn))
+					assert.False(t, cc.Push(t.Context(), "k1", tempMockConn, false))
 				}
 			}
 		})
@@ -294,7 +289,7 @@ func TestConnCache(t *testing.T) {
 		runTestWithNewConnCacheWithAuthConstructor(t, nil, func(cc ConnCache) {
 			c1, _ := net.Pipe()
 			mockConn1 := newMockServerConn(c1)
-			assert.True(t, cc.Push("k100", mockConn1))
+			assert.True(t, cc.Push(t.Context(), "k100", mockConn1, false))
 			assert.Equal(t, 1, cc.Count())
 
 			sc := cc.Pop("k100", 1, nil, nil, clientInfo{})
@@ -306,6 +301,10 @@ func TestConnCache(t *testing.T) {
 	t.Run("pop - skip route-ineligible cn before reuse", func(t *testing.T) {
 		runTestWithNewConnCacheWithAuthConstructor(t, nil, func(cc ConnCache) {
 			ccc := cc.(*connCache)
+			// Keep discovery from rejecting the CN before the route check.
+			ccc.moCluster = &cacheTestDiscovery{states: []metadata.CNService{
+				{ServiceID: "bad-cn", WorkState: metadata.WorkState_Working},
+			}}
 			var checkedClient clientInfo
 			ccc.canReuseCN = func(cn *CNServer, client clientInfo) bool {
 				checkedClient = client
@@ -315,7 +314,7 @@ func TestConnCache(t *testing.T) {
 			c1, _ := net.Pipe()
 			mockConn1 := newMockServerConn(c1)
 			mockConn1.setCN(&CNServer{uuid: "bad-cn"})
-			assert.True(t, cc.Push("k100", mockConn1))
+			assert.True(t, cc.Push(t.Context(), "k100", mockConn1, false))
 			assert.Equal(t, 1, cc.Count())
 
 			login := clientInfo{username: "ordinary"}
@@ -332,7 +331,7 @@ func TestConnCache(t *testing.T) {
 			mockConn1 := newMockServerConn(c1)
 			// mock server error
 			mockConn1.setReturnErr(context.DeadlineExceeded)
-			assert.True(t, cc.Push("k100", mockConn1))
+			assert.True(t, cc.Push(t.Context(), "k100", mockConn1, false))
 			assert.Equal(t, 1, cc.Count())
 
 			sc := cc.Pop("k100", 1, nil, nil, clientInfo{})
@@ -345,7 +344,7 @@ func TestConnCache(t *testing.T) {
 		runTestWithNewConnCacheWithAuthConstructor(t, newPwdAuthenticator, func(cc ConnCache) {
 			c1, _ := net.Pipe()
 			mockConn1 := newMockServerConn(c1)
-			assert.True(t, cc.Push("k100", mockConn1))
+			assert.True(t, cc.Push(t.Context(), "k100", mockConn1, false))
 			assert.Equal(t, 1, cc.Count())
 
 			sc := cc.Pop("k100", 1, nil, nil, clientInfo{})
@@ -358,7 +357,7 @@ func TestConnCache(t *testing.T) {
 		runTestWithNewConnCacheWithConnTimeout(t, 0, func(cc ConnCache) {
 			c1, _ := net.Pipe()
 			mockConn1 := newMockServerConn(c1)
-			assert.True(t, cc.Push("k100", mockConn1))
+			assert.True(t, cc.Push(t.Context(), "k100", mockConn1, false))
 			assert.Equal(t, 1, cc.Count())
 
 			sc := cc.Pop("k100", 1, nil, nil, clientInfo{})
@@ -373,7 +372,7 @@ func TestConnCache(t *testing.T) {
 		runTestWithNewConnCacheWithAuthConstructor(t, nil, func(cc ConnCache) {
 			c1, _ := net.Pipe()
 			mockConn1 := newMockServerConn(c1)
-			assert.True(t, cc.Push("k100", mockConn1))
+			assert.True(t, cc.Push(t.Context(), "k100", mockConn1, false))
 			assert.Equal(t, 1, cc.Count())
 
 			assert.NoError(t, cc.Close())
@@ -384,7 +383,7 @@ func TestConnCache(t *testing.T) {
 
 			c2, _ := net.Pipe()
 			mockConn2 := newMockServerConn(c2)
-			assert.False(t, cc.Push("k100", mockConn2))
+			assert.False(t, cc.Push(t.Context(), "k100", mockConn2, false))
 		})
 	})
 }
@@ -398,7 +397,7 @@ func TestConnCachePopClearsReadDeadlineAfterConnectionID(t *testing.T) {
 			ServerConn: newMockServerConn(raw),
 			raw:        raw,
 		}
-		assert.True(t, cc.Push("tenant-a", sc))
+		assert.True(t, cc.Push(t.Context(), "tenant-a", sc, false))
 
 		popped := cc.Pop("tenant-a", 1, nil, nil, clientInfo{})
 		require.Same(t, sc, popped)
@@ -417,7 +416,7 @@ func TestConnCachePopDiscardsReadDeadlineClearFailure(t *testing.T) {
 			ServerConn: newMockServerConn(raw),
 			raw:        raw,
 		}
-		assert.True(t, cc.Push("tenant-a", sc))
+		assert.True(t, cc.Push(t.Context(), "tenant-a", sc, false))
 
 		assert.Nil(t, cc.Pop("tenant-a", 1, nil, nil, clientInfo{}))
 		assert.Zero(t, cc.Count(),
@@ -430,14 +429,14 @@ func TestConnCacheBlockedPopDoesNotBlockOtherTenantsOrClose(t *testing.T) {
 	ctx := context.Background()
 	logger := runtime.DefaultRuntime().Logger()
 	cache := newConnCache(ctx, "", logger,
-		withResetSessionFunc(func(ServerConn) ([]byte, error) { return nil, nil }),
+		withResetSessionFunc(successfulCacheReset),
 		withAuthConstructor(nil),
 	)
 
 	clientSide, serverSide := net.Pipe()
 	defer clientSide.Close()
 	blocked := newBlockingContextServerConn(serverSide)
-	require.True(t, cache.Push("tenant-a", blocked))
+	require.True(t, cache.Push(t.Context(), "tenant-a", blocked, false))
 
 	popDone := make(chan ServerConn, 1)
 	go func() {
@@ -454,7 +453,7 @@ func TestConnCacheBlockedPopDoesNotBlockOtherTenantsOrClose(t *testing.T) {
 	other := newMockServerConn(otherServer)
 	pushDone := make(chan bool, 1)
 	go func() {
-		pushDone <- cache.Push("tenant-b", other)
+		pushDone <- cache.Push(t.Context(), "tenant-b", other, false)
 	}()
 	select {
 	case pushed := <-pushDone:
@@ -483,13 +482,13 @@ func TestConnCacheBlockedPopDoesNotBlockOtherTenantsOrClose(t *testing.T) {
 
 func TestConnCachePopContextCancelsBackendValidation(t *testing.T) {
 	cache := newConnCache(context.Background(), "", runtime.DefaultRuntime().Logger(),
-		withResetSessionFunc(func(ServerConn) ([]byte, error) { return nil, nil }),
+		withResetSessionFunc(successfulCacheReset),
 		withAuthConstructor(nil),
 	)
 	clientSide, serverSide := net.Pipe()
 	defer clientSide.Close()
 	blocked := newBlockingContextServerConn(serverSide)
-	require.True(t, cache.Push("tenant-a", &protocolMemoryServerConn{ServerConn: blocked}))
+	require.True(t, cache.Push(t.Context(), "tenant-a", &protocolMemoryServerConn{ServerConn: blocked}, false))
 
 	ctx, cancel := context.WithCancel(context.Background())
 	popDone := make(chan ServerConn, 1)
@@ -518,7 +517,7 @@ func TestConnCacheCloseDoesNotWaitForPushReset(t *testing.T) {
 	resetEntered := make(chan struct{})
 	releaseReset := make(chan struct{})
 	cache := newConnCache(ctx, "", logger,
-		withResetSessionFunc(func(ServerConn) ([]byte, error) {
+		withResetSessionFunc(func(context.Context, ServerConn) ([]byte, error) {
 			close(resetEntered)
 			<-releaseReset
 			return nil, nil
@@ -531,7 +530,7 @@ func TestConnCacheCloseDoesNotWaitForPushReset(t *testing.T) {
 	conn := newMockServerConn(serverSide)
 	pushDone := make(chan bool, 1)
 	go func() {
-		pushDone <- cache.Push("tenant-a", conn)
+		pushDone <- cache.Push(t.Context(), "tenant-a", conn, false)
 	}()
 	select {
 	case <-resetEntered:
@@ -565,14 +564,14 @@ func TestConnCachePopWaitsForOriginGenerationCleanup(t *testing.T) {
 		context.Background(),
 		"",
 		runtime.DefaultRuntime().Logger(),
-		withResetSessionFunc(func(ServerConn) ([]byte, error) { return nil, nil }),
+		withResetSessionFunc(successfulCacheReset),
 		withAuthConstructor(nil),
 	)
 	defer cache.Close()
 
 	backend := newCacheReuseBarrierServerConn()
 	t.Cleanup(backend.releaseOrigin)
-	require.True(t, cache.Push("tenant-a", backend))
+	require.True(t, cache.Push(t.Context(), "tenant-a", backend, false))
 
 	result := make(chan ServerConn, 1)
 	go func() {
@@ -602,7 +601,7 @@ func TestConnCachePopWaitsForOriginGenerationCleanup(t *testing.T) {
 
 	blocked := newCacheReuseBarrierServerConn()
 	t.Cleanup(blocked.releaseOrigin)
-	require.True(t, cache.Push("tenant-b", blocked))
+	require.True(t, cache.Push(t.Context(), "tenant-b", blocked, false))
 	cancelCtx, cancel := context.WithCancel(context.Background())
 	canceledResult := make(chan ServerConn, 1)
 	go func() {
@@ -631,14 +630,12 @@ func TestConnCachePopWaitsForOriginGenerationCleanup(t *testing.T) {
 }
 
 func TestResetSession(t *testing.T) {
-	c1, _ := net.Pipe()
-	cn := metadata.CNService{ServiceID: "s1", SQLAddress: c1.RemoteAddr().String()}
-	runTestWithQueryService(t, cn, func(cc *clientConn, addr string) {
-		runTestWithNewConnCacheWithQueryClient(t, cc.queryClient, func(cc ConnCache) {
-			mockConn1 := newMockServerConn(c1)
-			_, err := cc.(*connCache).resetSession(mockConn1)
-			assert.NoError(t, err)
-		})
+	sc, _ := newCacheWireBackend(t, frontend.CLIENT_PROTOCOL_41)
+	cn := metadata.CNService{ServiceID: "s1", SQLAddress: sc.RawConn().RemoteAddr().String()}
+	runTestWithQueryService(t, cn, func(cc *clientConn, _ string) {
+		cache := newConnCache(t.Context(), "", runtime.ServiceRuntime("").Logger(), withQueryClient(cc.queryClient))
+		defer cache.Close()
+		require.True(t, cache.Push(t.Context(), "tenant", sc, false))
 	})
 }
 
@@ -686,6 +683,110 @@ func cacheWireOK(status uint16) []byte {
 	return response
 }
 
+func TestCacheQuitAfterSilentCommand(t *testing.T) {
+	wrongSequence := makeOKPacket(8)
+	wrongSequence[3] = 2
+	for _, tc := range []struct {
+		name    string
+		command frontend.CommandType
+		reply   []byte
+		cache   bool
+	}{
+		{"close", frontend.COM_STMT_CLOSE, makeOKPacket(8), true},
+		{"close in transaction", frontend.COM_STMT_CLOSE, cacheWireOK(frontend.SERVER_STATUS_IN_TRANS), true},
+		{"long data", frontend.COM_STMT_SEND_LONG_DATA, makeOKPacket(8), true},
+		{"error", frontend.COM_STMT_CLOSE, makeErrPacket(8), false},
+		{"wrong sequence", frontend.COM_STMT_CLOSE, wrongSequence, false},
+		{"extra response", frontend.COM_STMT_CLOSE, append(makeOKPacket(8), makeOKPacket(8)...), false},
+		{"interrupted", frontend.COM_STMT_CLOSE, nil, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sc, peer := newCacheWireBackend(t, frontend.CLIENT_PROTOCOL_41)
+			tun := &tunnel{}
+			tun.trackClientRequest([]byte{5, 0, 0, 0, byte(tc.command), 1, 0, 0, 0})
+			// A local command cannot acknowledge a previous backend write.
+			tun.trackClientRequest(makeSimplePacket("select 1"))
+			tun.discardConsumedRequest()
+			reset := false
+			cache := newConnCache(t.Context(), "", runtime.DefaultRuntime().Logger(),
+				withResetSessionFunc(func(context.Context, ServerConn) ([]byte, error) {
+					reset = true
+					return nil, nil
+				}), withAuthConstructor(nil))
+			defer cache.Close()
+			c := &clientConn{tun: tun, sc: sc, connCache: cache}
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			done := make(chan error, 1)
+			go func() { done <- c.handleQuitCommand(ctx) }()
+
+			var packet [5]byte
+			_, err := io.ReadFull(peer, packet[:])
+			require.NoError(t, err)
+			require.Equal(t, [5]byte{1, 0, 0, 0, byte(frontend.COM_PING)}, packet)
+			if tc.reply == nil {
+				cancel()
+			} else {
+				_, err = peer.Write(tc.reply)
+				require.NoError(t, err)
+			}
+			require.NoError(t, <-done)
+			require.Equal(t, tc.cache, reset)
+			require.Equal(t, tc.cache, c.isConnCached())
+		})
+	}
+}
+
+func TestCacheReturnSharesResetBudget(t *testing.T) {
+	for _, limit := range []time.Duration{time.Second, 2 * defaultCacheResetTimeout} {
+		synctest.Test(t, func(t *testing.T) {
+			sc, peer := newCacheWireBackend(t, frontend.CLIENT_PROTOCOL_41)
+			cache := newConnCache(t.Context(), "", runtime.DefaultRuntime().Logger(),
+				withResetSessionFunc(func(ctx context.Context, _ ServerConn) ([]byte, error) {
+					// A late successful reply must not put the backend into the cache.
+					<-ctx.Done()
+					return nil, nil
+				}))
+			defer cache.Close()
+			ctx, cancel := context.WithTimeout(t.Context(), limit)
+			defer cancel()
+			budget := min(limit, defaultCacheResetTimeout)
+			start := time.Now()
+			done := make(chan bool, 1)
+			go func() { done <- cache.Push(ctx, "tenant", sc, true) }()
+			var ping [5]byte
+			_, err := io.ReadFull(peer, ping[:])
+			require.NoError(t, err)
+			time.Sleep(budget / 2)
+			_, err = peer.Write(makeOKPacket(8))
+			require.NoError(t, err)
+			require.False(t, <-done)
+			require.Equal(t, budget, time.Since(start))
+			require.Zero(t, cache.Count())
+		})
+	}
+}
+
+func TestCacheQuitSkipsUnnecessaryPing(t *testing.T) {
+	runTestWithNewConnCacheWithMaxNum(t, 1, 1, func(cache ConnCache) {
+		for _, full := range []bool{false, true} {
+			local, peer := net.Pipe()
+			defer peer.Close()
+			writer := &writeCountingConn{Conn: local}
+			sc := newCacheWireServerConn(t, writer)
+			tun := &tunnel{}
+			if full {
+				tun.trackClientRequest([]byte{5, 0, 0, 0, byte(frontend.COM_STMT_CLOSE), 1, 0, 0, 0})
+			}
+			c := &clientConn{tun: tun, sc: sc, connCache: cache}
+			require.NoError(t, c.handleQuitCommand(t.Context()))
+			require.Zero(t, writer.writeCount)
+			require.Equal(t, !full, c.isConnCached())
+			require.Equal(t, 1, cache.Count())
+		}
+	})
+}
+
 func readCacheCheckout(conn net.Conn, connID uint32) error {
 	want := makeSimplePacket(fmt.Sprintf(setConnectionIDSQL, connID))
 	got := make([]byte, len(want))
@@ -721,8 +822,8 @@ func TestConnCacheCheckoutTriesNextBackend(t *testing.T) {
 		first, firstPeer := newCacheWireBackend(t, capability)
 		second, secondPeer := newCacheWireBackend(t, capability)
 		wrapped := &protocolMemoryServerConn{ServerConn: second}
-		require.True(t, cache.Push("tenant-a", first))
-		require.True(t, cache.Push("tenant-a", wrapped))
+		require.True(t, cache.Push(t.Context(), "tenant-a", first, false))
+		require.True(t, cache.Push(t.Context(), "tenant-a", wrapped, false))
 		firstDone := sendCacheCheckoutReply(firstPeer, connID, makeErrPacket(8))
 		secondOK := cacheWireOK(0x0812)
 		secondDone := sendCacheCheckoutReply(secondPeer, connID, secondOK)
@@ -745,8 +846,8 @@ func TestConnCacheReclaimsUnusableBackendsOnMatchingPop(t *testing.T) {
 		expired, expiredPeer := newCacheWireBackend(t, capability)
 		expired.createTime = time.Now().Add(-2 * defaultConnTimeout)
 		closed, _ := newCacheWireBackend(t, capability)
-		require.True(t, cache.Push("tenant-a", expired))
-		require.True(t, cache.Push("tenant-a", closed))
+		require.True(t, cache.Push(t.Context(), "tenant-a", expired, false))
+		require.True(t, cache.Push(t.Context(), "tenant-a", closed, false))
 		require.NoError(t, closed.Close())
 
 		require.Nil(t, cache.Pop("tenant-a", 42, nil, nil, clientInfo{capability: frontend.CLIENT_PROTOCOL_41}))
@@ -826,7 +927,7 @@ func TestConnCacheEvictsDrainingBackendWithoutOriginReady(t *testing.T) {
 						checked = append(checked, cn.uuid)
 						return true
 					}
-					require.True(t, cache.Push(key, probe))
+					require.True(t, cache.Push(t.Context(), key, probe, false))
 					discovery.states[0].WorkState = metadata.WorkState_Draining
 
 					login := clientInfo{capability: plain}
@@ -835,7 +936,7 @@ func TestConnCacheEvictsDrainingBackendWithoutOriginReady(t *testing.T) {
 					require.Empty(t, discovery.selected)
 					require.Empty(t, checked)
 
-					require.True(t, cache.Push(key, healthy))
+					require.True(t, cache.Push(t.Context(), key, healthy, false))
 					reply := sendCacheCheckoutReply(healthyPeer, connID, cacheWireOK(0x0812))
 					require.Same(t, healthy, cache.Pop(key, connID, nil, nil, login))
 					require.NoError(t, <-reply)
@@ -861,8 +962,8 @@ func TestConnCacheEvictsDrainingBackendWithoutOriginReady(t *testing.T) {
 					case "saturated-push":
 						bystander, _ := newCacheWireBackend(t, eof)
 						fresh, _ := newCacheWireBackend(t, plain)
-						require.True(t, cache.Push("tenant-b", bystander))
-						require.True(t, cache.Push("tenant-c", fresh))
+						require.True(t, cache.Push(t.Context(), "tenant-b", bystander, false))
+						require.True(t, cache.Push(t.Context(), "tenant-c", fresh, false))
 						require.Equal(t, start, time.Now(), "draining origin delayed return")
 						require.Equal(t, 2, cache.Count())
 					}
@@ -892,9 +993,9 @@ func TestConnCacheMaintenancePreservesFIFO(t *testing.T) {
 			{ServiceID: first.cnServer.uuid, WorkState: metadata.WorkState_Working},
 			{ServiceID: draining.cnServer.uuid, WorkState: metadata.WorkState_Draining},
 		}}
-		require.True(t, cache.Push(key, first))
-		require.True(t, cache.Push(key, draining))
-		require.True(t, cache.Push(key, second))
+		require.True(t, cache.Push(t.Context(), key, first, false))
+		require.True(t, cache.Push(t.Context(), key, draining, false))
+		require.True(t, cache.Push(t.Context(), key, second, false))
 		cc.reclaimExpired(t.Context())
 		require.Equal(t, 2, cache.Count())
 		_, err := drainingPeer.Read(make([]byte, 1))
@@ -948,18 +1049,18 @@ func TestConnCacheMixedProfilesAtCapacity(t *testing.T) {
 					if tc.expiredDonor && i == 1 {
 						donor.createTime = time.Now().Add(-2 * defaultConnTimeout)
 					}
-					require.True(t, cache.Push(key, donor))
+					require.True(t, cache.Push(t.Context(), key, donor, false))
 					donorPeers = append(donorPeers, peer)
 				}
 				if tc.bystander {
 					other, _ := newCacheWireBackend(t, eof)
-					require.True(t, cache.Push("tenant-b", other))
+					require.True(t, cache.Push(t.Context(), "tenant-b", other, false))
 				}
 				assertCounts()
 
 				for i := 0; i < tc.replacements; i++ {
 					fresh, _ := newCacheWireBackend(t, plain)
-					require.True(t, cache.Push(key, fresh))
+					require.True(t, cache.Push(t.Context(), key, fresh, false))
 					assertCounts()
 					victim := i
 					if tc.expiredDonor {
@@ -971,14 +1072,14 @@ func TestConnCacheMixedProfilesAtCapacity(t *testing.T) {
 
 				if tc.fill == 1 {
 					fresh, _ := newCacheWireBackend(t, eof)
-					require.True(t, cache.Push(key, fresh))
+					require.True(t, cache.Push(t.Context(), key, fresh, false))
 					assertCounts()
 					return
 				}
 
 				for _, capability := range []uint32{plain, eof} {
 					fresh, _ := newCacheWireBackend(t, capability)
-					require.False(t, cache.Push(key, fresh), "balanced bucket should retain its entries")
+					require.False(t, cache.Push(t.Context(), key, fresh, false), "balanced bucket should retain its entries")
 					assertCounts()
 				}
 			})
@@ -993,18 +1094,18 @@ func TestConnCacheReclaimsGloballySaturatedBuckets(t *testing.T) {
 	)
 	synctest.Test(t, func(t *testing.T) {
 		const ttl = time.Minute
-		runTestWithNewConnCache(t, 3, 3, ttl, nil, nil, func(cache ConnCache) {
+		runTestWithNewConnCache(t, 3, 3, ttl, nil, func(cache ConnCache) {
 			expired, expiredPeer := newCacheWireBackend(t, eof)
 			closed, closedPeer := newCacheWireBackend(t, eof)
-			require.True(t, cache.Push("tenant-a", expired))
+			require.True(t, cache.Push(t.Context(), "tenant-a", expired, false))
 			time.Sleep(ttl) // Age only the first backend on the virtual clock.
-			require.True(t, cache.Push("tenant-a", closed))
+			require.True(t, cache.Push(t.Context(), "tenant-a", closed, false))
 			live, livePeer := newCacheWireBackend(t, eof)
-			require.True(t, cache.Push("tenant-a", live))
+			require.True(t, cache.Push(t.Context(), "tenant-a", live, false))
 			require.NoError(t, closed.Close())
 			require.Equal(t, 3, cache.Count())
 			fresh, freshPeer := newCacheWireBackend(t, plain)
-			require.True(t, cache.Push("tenant-b", fresh))
+			require.True(t, cache.Push(t.Context(), "tenant-b", fresh, false))
 			require.Equal(t, 2, cache.Count())
 			for _, peer := range []net.Conn{expiredPeer, closedPeer} {
 				_, err := peer.Read(make([]byte, 1))
@@ -1045,10 +1146,10 @@ func TestConnCacheBalancesGloballySaturatedBuckets(t *testing.T) {
 				peers := make([]net.Conn, limit)
 				for i, key := range tc.fill {
 					entries[i], peers[i] = newCacheWireBackend(t, eof)
-					require.True(t, cache.Push(key, entries[i]))
+					require.True(t, cache.Push(t.Context(), key, entries[i], false))
 				}
 				fresh, freshPeer := newCacheWireBackend(t, plain)
-				require.True(t, cache.Push(tc.incoming, fresh))
+				require.True(t, cache.Push(t.Context(), tc.incoming, fresh, false))
 				require.Equal(t, limit, cache.Count())
 				_, err := peers[tc.wantVictim].Read(make([]byte, 1))
 				require.ErrorIs(t, err, io.EOF)
@@ -1059,11 +1160,11 @@ func TestConnCacheBalancesGloballySaturatedBuckets(t *testing.T) {
 				if tc.name == "largest-donor" {
 					for _, key := range []cacheKey{"tenant-a", "tenant-b", "tenant-c", "tenant-d"} {
 						extra, _ := newCacheWireBackend(t, plain)
-						require.False(t, cache.Push(key, extra), "one-off returns must not displace idle connections")
+						require.False(t, cache.Push(t.Context(), key, extra, false), "one-off returns must not displace idle connections")
 					}
 					require.False(t, entries[0].cacheClosed())
 					returning, peer := newCacheWireBackend(t, plain)
-					require.True(t, cache.Push("tenant-a", returning))
+					require.True(t, cache.Push(t.Context(), "tenant-a", returning, false))
 					require.Equal(t, limit, cache.Count())
 					_, err := peers[0].Read(make([]byte, 1))
 					require.ErrorIs(t, err, io.EOF)
@@ -1116,13 +1217,13 @@ func TestConnCacheTurnsOverBalancedCapacity(t *testing.T) {
 				for i, item := range tc.fill {
 					entries[i], peers[i] = newCacheWireBackend(t, item.capability)
 					if !tc.fillDuringReset || i != total-1 {
-						require.True(t, cache.Push(item.key, entries[i]))
+						require.True(t, cache.Push(t.Context(), item.key, entries[i], false))
 					}
 				}
 				if tc.fillDuringReset {
-					cc.resetSessionFunc = func(sc ServerConn) ([]byte, error) {
+					cc.resetSessionFunc = func(_ context.Context, sc ServerConn) ([]byte, error) {
 						if sc == probe {
-							require.True(t, cache.Push(tc.fill[total-1].key, entries[total-1]))
+							require.True(t, cache.Push(t.Context(), tc.fill[total-1].key, entries[total-1], false))
 						}
 						return nil, nil
 					}
@@ -1134,7 +1235,7 @@ func TestConnCacheTurnsOverBalancedCapacity(t *testing.T) {
 						require.LessOrEqual(t, store.count(), tc.perKey)
 					}
 				}
-				require.False(t, cache.Push(tc.incoming.key, probe))
+				require.False(t, cache.Push(t.Context(), tc.incoming.key, probe, false))
 				assertCounts()
 				for _, entry := range entries {
 					require.False(t, entry.cacheClosed())
@@ -1144,7 +1245,7 @@ func TestConnCacheTurnsOverBalancedCapacity(t *testing.T) {
 				require.Nil(t, cache.Pop(tc.incoming.key, connID, nil, nil, login))
 
 				returning, peer := newCacheWireBackend(t, tc.incoming.capability)
-				require.True(t, cache.Push(tc.incoming.key, returning))
+				require.True(t, cache.Push(t.Context(), tc.incoming.key, returning, false))
 				assertCounts()
 				require.Empty(t, cc.mu.coldReturns)
 				for i, entry := range entries {
@@ -1172,19 +1273,19 @@ func TestConnCacheRetainsInterleavedDemandAtHistoryLimit(t *testing.T) {
 		cc := cache.(*connCache)
 		for _, key := range []cacheKey{"tenant-a", "tenant-b"} {
 			entry, _ := newCacheWireBackend(t, plain)
-			require.True(t, cache.Push(key, entry))
+			require.True(t, cache.Push(t.Context(), key, entry, false))
 		}
 
 		first := cacheKey("first-probe")
 		probe, probePeer := newCacheWireBackend(t, plain)
-		require.False(t, cache.Push(first, probe))
+		require.False(t, cache.Push(t.Context(), first, probe, false))
 		for i := range 2 * minColdReturnHistory {
-			require.False(t, cache.Push(cacheKey(fmt.Sprintf("probe-%d", i)), probe))
+			require.False(t, cache.Push(t.Context(), cacheKey(fmt.Sprintf("probe-%d", i)), probe, false))
 		}
 		historyLimit := minColdReturnHistory + minColdReturnHistory/2
 		require.Len(t, cc.mu.coldReturns, historyLimit)
 		require.Equal(t, minColdReturnHistory, cc.mu.recentColdReturns.Len())
-		require.True(t, cache.Push(first, probe), "interleaved demand must not erase the first return")
+		require.True(t, cache.Push(t.Context(), first, probe, false), "interleaved demand must not erase the first return")
 		require.Equal(t, 2, cache.Count())
 		require.Len(t, cc.mu.coldReturns, historyLimit-1)
 
@@ -1202,23 +1303,23 @@ func TestConnCacheLearnsRecentDemandAtHistoryLimit(t *testing.T) {
 		cc := cache.(*connCache)
 		oldest, _ := newCacheWireBackend(t, plain)
 		retained, _ := newCacheWireBackend(t, plain)
-		require.True(t, cache.Push("tenant-a", oldest))
-		require.True(t, cache.Push("tenant-b", retained))
+		require.True(t, cache.Push(t.Context(), "tenant-a", oldest, false))
+		require.True(t, cache.Push(t.Context(), "tenant-b", retained, false))
 
 		active, peer := newCacheWireBackend(t, plain)
 		for i := range minColdReturnHistory {
-			require.False(t, cache.Push(cacheKey(fmt.Sprintf("probe-%d", i)), active))
+			require.False(t, cache.Push(t.Context(), cacheKey(fmt.Sprintf("probe-%d", i)), active, false))
 		}
-		require.False(t, cache.Push("tenant-c", active))
+		require.False(t, cache.Push(t.Context(), "tenant-c", active, false))
 		for i := range minColdReturnHistory - 1 {
-			require.False(t, cache.Push(cacheKey(fmt.Sprintf("intervening-%d", i)), active))
+			require.False(t, cache.Push(t.Context(), cacheKey(fmt.Sprintf("intervening-%d", i)), active, false))
 		}
 		require.Equal(t, minColdReturnHistory, cc.mu.recentColdReturns.Len())
 		require.Len(t, cc.mu.coldReturns, minColdReturnHistory+minColdReturnHistory/2)
 		require.False(t, oldest.cacheClosed())
 		require.False(t, retained.cacheClosed())
 
-		require.True(t, cache.Push("tenant-c", active))
+		require.True(t, cache.Push(t.Context(), "tenant-c", active, false))
 		require.True(t, oldest.cacheClosed())
 		require.False(t, retained.cacheClosed())
 		require.Equal(t, 2, cache.Count())
@@ -1236,24 +1337,24 @@ func TestConnCacheRecurringDemandAcrossMaintenance(t *testing.T) {
 			const plain = frontend.CLIENT_PROTOCOL_41
 			oldest, _ := newCacheWireBackend(t, plain)
 			retained, _ := newCacheWireBackend(t, plain)
-			require.True(t, cache.Push("tenant-a", oldest))
-			require.True(t, cache.Push("tenant-b", retained))
+			require.True(t, cache.Push(t.Context(), "tenant-a", oldest, false))
+			require.True(t, cache.Push(t.Context(), "tenant-b", retained, false))
 
 			go cache.(*connCache).runMaintenance(t.Context())
 			synctest.Wait()
 			first, _ := newCacheWireBackend(t, plain)
-			require.False(t, cache.Push("recurring", first))
+			require.False(t, cache.Push(t.Context(), "recurring", first, false))
 			for range 5 {
 				time.Sleep(cacheMaintenanceInterval)
 				synctest.Wait()
 			}
 
 			oneOff, _ := newCacheWireBackend(t, plain)
-			require.False(t, cache.Push("one-off", oneOff))
+			require.False(t, cache.Push(t.Context(), "one-off", oneOff, false))
 			require.False(t, oldest.cacheClosed())
 			require.False(t, retained.cacheClosed())
 			second, peer := newCacheWireBackend(t, plain)
-			require.True(t, cache.Push("recurring", second))
+			require.True(t, cache.Push(t.Context(), "recurring", second, false))
 			require.True(t, oldest.cacheClosed())
 			require.False(t, retained.cacheClosed())
 			require.Equal(t, 2, cache.Count())
@@ -1272,26 +1373,26 @@ func TestConnCacheMaintenanceExpiresColdDemand(t *testing.T) {
 		cc := cache.(*connCache)
 		oldest, _ := newCacheWireBackend(t, plain)
 		retained, retainedPeer := newCacheWireBackend(t, plain)
-		require.True(t, cache.Push("tenant-a", oldest))
-		require.True(t, cache.Push("tenant-b", retained))
+		require.True(t, cache.Push(t.Context(), "tenant-a", oldest, false))
+		require.True(t, cache.Push(t.Context(), "tenant-b", retained, false))
 
 		cc.mu.coldReturnEpoch = 254 // Exercise expiry across the counter wrap.
 		newcomer, newcomerPeer := newCacheWireBackend(t, plain)
 		for i := range minColdReturnHistory {
-			require.False(t, cache.Push(cacheKey(fmt.Sprintf("probe-%d", i)), newcomer))
+			require.False(t, cache.Push(t.Context(), cacheKey(fmt.Sprintf("probe-%d", i)), newcomer, false))
 		}
 		for range coldReturnWindow {
 			cc.reclaimExpired(t.Context())
 		}
 		require.Len(t, cc.mu.coldReturns, minColdReturnHistory)
-		require.False(t, cache.Push("recent-probe", newcomer))
+		require.False(t, cache.Push(t.Context(), "recent-probe", newcomer, false))
 
 		cc.reclaimExpired(t.Context())
 		require.Len(t, cc.mu.coldReturns, 1)
-		require.False(t, cache.Push("tenant-c", newcomer), "one-off pressure must not evict a hot backend")
+		require.False(t, cache.Push(t.Context(), "tenant-c", newcomer, false), "one-off pressure must not evict a hot backend")
 		require.False(t, oldest.cacheClosed())
 		require.False(t, retained.cacheClosed())
-		require.True(t, cache.Push("tenant-c", newcomer))
+		require.True(t, cache.Push(t.Context(), "tenant-c", newcomer, false))
 		require.True(t, oldest.cacheClosed())
 		require.Equal(t, 2, cache.Count())
 
@@ -1316,11 +1417,11 @@ func TestConnCacheWarmsColdBucketFromSplitProfiles(t *testing.T) {
 	runTestWithNewConnCacheWithMaxNum(t, 2, 2, func(cache ConnCache) {
 		oldest, oldestPeer := newCacheWireBackend(t, plain)
 		retained, retainedPeer := newCacheWireBackend(t, eof)
-		require.True(t, cache.Push(donorKey, oldest))
-		require.True(t, cache.Push(donorKey, retained))
+		require.True(t, cache.Push(t.Context(), donorKey, oldest, false))
+		require.True(t, cache.Push(t.Context(), donorKey, retained, false))
 
 		fresh, freshPeer := newCacheWireBackend(t, plain)
-		require.True(t, cache.Push(coldKey, fresh))
+		require.True(t, cache.Push(t.Context(), coldKey, fresh, false))
 		_, err := oldestPeer.Read(make([]byte, 1))
 		require.ErrorIs(t, err, io.EOF)
 		require.Equal(t, 2, cache.Count())
@@ -1328,10 +1429,10 @@ func TestConnCacheWarmsColdBucketFromSplitProfiles(t *testing.T) {
 		// Returns in either direction must preserve the 1/1 split, even
 		// when the returning connection uses a different protocol profile.
 		extraPlain, _ := newCacheWireBackend(t, plain)
-		require.False(t, cache.Push(donorKey, extraPlain))
+		require.False(t, cache.Push(t.Context(), donorKey, extraPlain, false))
 		extraEOF, _ := newCacheWireBackend(t, eof)
-		require.False(t, cache.Push(coldKey, extraEOF))
-		require.False(t, cache.Push("tenant-c", extraPlain))
+		require.False(t, cache.Push(t.Context(), coldKey, extraEOF, false))
+		require.False(t, cache.Push(t.Context(), "tenant-c", extraPlain, false))
 		require.Equal(t, 2, cache.Count())
 
 		const connID = 42
@@ -1364,20 +1465,20 @@ func TestConnCacheCloseWaitsForRetiringDonor(t *testing.T) {
 			slow := &cacheSlowCloseConn{serverConn: donor, started: make(chan struct{}), release: make(chan struct{})}
 			release := sync.OnceFunc(func() { close(slow.release) })
 			defer release()
-			require.True(t, cache.Push("tenant-a", slow))
+			require.True(t, cache.Push(t.Context(), "tenant-a", slow, false))
 			bystander, _ := newCacheWireBackend(t, plain)
-			require.True(t, cache.Push("tenant-b", bystander))
+			require.True(t, cache.Push(t.Context(), "tenant-b", bystander, false))
 			probe, _ := newCacheWireBackend(t, plain)
-			require.False(t, cache.Push("tenant-c", probe))
+			require.False(t, cache.Push(t.Context(), "tenant-c", probe, false))
 
 			failed, _ := newCacheWireBackend(t, plain)
-			cache.(*connCache).resetSessionFunc = func(sc ServerConn) ([]byte, error) {
+			cache.(*connCache).resetSessionFunc = func(_ context.Context, sc ServerConn) ([]byte, error) {
 				if sc == failed {
 					return nil, io.ErrUnexpectedEOF
 				}
 				return nil, nil
 			}
-			require.False(t, cache.Push("tenant-c", failed))
+			require.False(t, cache.Push(t.Context(), "tenant-c", failed, false))
 			select {
 			case <-slow.started:
 				t.Fatal("failed reset tried to retire the donor")
@@ -1387,7 +1488,7 @@ func TestConnCacheCloseWaitsForRetiringDonor(t *testing.T) {
 			fresh, freshPeer := newCacheWireBackend(t, plain)
 
 			pushed := make(chan bool, 1)
-			go func() { pushed <- cache.Push("tenant-c", fresh) }()
+			go func() { pushed <- cache.Push(t.Context(), "tenant-c", fresh, false) }()
 			synctest.Wait()
 			select {
 			case <-slow.started:
@@ -1429,14 +1530,14 @@ func TestConnCacheRechecksReplacementAfterReset(t *testing.T) {
 			const plain = frontend.CLIENT_PROTOCOL_41
 			first, firstPeer := newCacheWireBackend(t, plain|frontend.CLIENT_DEPRECATE_EOF)
 			second, _ := newCacheWireBackend(t, plain|frontend.CLIENT_DEPRECATE_EOF)
-			require.True(t, cache.Push(key, first))
-			require.True(t, cache.Push(key, second))
+			require.True(t, cache.Push(t.Context(), key, first, false))
+			require.True(t, cache.Push(t.Context(), key, second, false))
 
 			accept, _ := newCacheWireBackend(t, plain)
 			reject, _ := newCacheWireBackend(t, plain)
 			releaseAccept := make(chan struct{})
 			releaseReject := make(chan struct{})
-			cache.(*connCache).resetSessionFunc = func(sc ServerConn) ([]byte, error) {
+			cache.(*connCache).resetSessionFunc = func(_ context.Context, sc ServerConn) ([]byte, error) {
 				if sc == accept {
 					<-releaseAccept
 				} else {
@@ -1445,8 +1546,8 @@ func TestConnCacheRechecksReplacementAfterReset(t *testing.T) {
 				return nil, nil
 			}
 			accepted, rejected := make(chan bool, 1), make(chan bool, 1)
-			go func() { accepted <- cache.Push(key, accept) }()
-			go func() { rejected <- cache.Push(key, reject) }()
+			go func() { accepted <- cache.Push(t.Context(), key, accept, false) }()
+			go func() { rejected <- cache.Push(t.Context(), key, reject, false) }()
 			synctest.Wait()
 			close(releaseAccept)
 			gotAccept := <-accepted
@@ -1488,7 +1589,7 @@ func TestConnCacheCheckoutCloseInterruptsRealBackend(t *testing.T) {
 		readStarted := make(chan struct{})
 		sc := newCacheWireServerConn(t, &checkoutReadConn{Conn: local, readStarted: readStarted})
 		sc.capability = frontend.CLIENT_PROTOCOL_41
-		require.True(t, cache.Push("tenant-a", sc))
+		require.True(t, cache.Push(t.Context(), "tenant-a", sc, false))
 
 		result := make(chan ServerConn, 1)
 		popExited := make(chan struct{})

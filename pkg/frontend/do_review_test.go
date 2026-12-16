@@ -15,8 +15,10 @@
 package frontend
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
+	"encoding/gob"
 	"testing"
 	"time"
 
@@ -413,6 +415,34 @@ func TestSetNamesRejectsMismatchAtomicallyAndResetsDefault(t *testing.T) {
 	requireScalarText(t, scalarSQL(t, ses, wire, "select @names"), "user value")
 }
 
+func TestMigrationPreservesReadMinimumWithoutUserVariables(t *testing.T) {
+	source, _ := newScalarSQLTestSession(t, 45)
+	source.SetTenantInfo(getDefaultAccount())
+	dst, _ := newScalarSQLTestSession(t, 46)
+	dst.SetTenantInfo(getDefaultAccount())
+	rt := &Routine{mc: newMigrateController()}
+	rt.setSession(source)
+	ts := timestamp.Timestamp{PhysicalTime: 100, LogicalTime: 7}
+	source.updateLastCommitTS(ts)
+	exported := &query.MigrateConnFromResponse{}
+	require.ErrorIs(t, rt.migrateConnectionFromWithContext(t.Context(), &query.MigrateConnFromRequest{}, exported), moerr.GetOkExpectedNotSafeToStartTransfer())
+	require.NoError(t, rt.migrateConnectionFromWithContext(t.Context(), &query.MigrateConnFromRequest{UserDefinedVarsSupported: true}, exported))
+	req := &query.MigrateConnToRequest{ConnID: 46, RoleState: exported.RoleState, UserDefinedVars: exported.UserDefinedVars}
+	require.NoError(t, Migrate(t.Context(), dst, req))
+	require.Equal(t, ts, dst.getLastCommitTS())
+	dst.updateLastCommitTS(ts.Next())
+	require.NoError(t, Migrate(t.Context(), dst, req))
+	require.Equal(t, ts.Next(), dst.getLastCommitTS())
+
+	// A mixed-version transfer must not silently discard the minimum.
+	var legacy bytes.Buffer
+	var vars map[string]*UserDefinedVar
+	require.Error(t, gob.NewDecoder(bytes.NewReader(req.UserDefinedVars)).Decode(&vars))
+	require.NoError(t, gob.NewEncoder(&legacy).Encode(map[string]*UserDefinedVar{}))
+	req.UserDefinedVars = legacy.Bytes()
+	require.ErrorIs(t, Migrate(t.Context(), dst, req), moerr.GetOkExpectedNotSafeToStartTransfer())
+}
+
 func TestDoUserVariablesSurviveConnectionMigration(t *testing.T) {
 	source, wire := newScalarSQLTestSession(t, 47)
 	scalarSQL(t, source, wire, "do @x := 7, @source_id := connection_id(), @bin := x'ff00', @n := cast(null as decimal(10,2))")
@@ -509,7 +539,7 @@ func TestMigrationReplaysSafeSystemVariableSet(t *testing.T) {
 	routine := &Routine{mc: newMigrateController()}
 	routine.setSession(source)
 	exported := &query.MigrateConnFromResponse{}
-	require.NoError(t, routine.migrateConnectionFromWithContext(t.Context(), exported, true))
+	require.NoError(t, routine.migrateConnectionFromWithContext(t.Context(), &query.MigrateConnFromRequest{UserDefinedVarsSupported: true}, exported))
 
 	dst, _ := newScalarSQLTestSession(t, 52)
 	dst.SetTenantInfo(getDefaultAccount())
@@ -595,7 +625,7 @@ func TestMigrationPinsMultiStatementDefault(t *testing.T) {
 			export := func() error {
 				src.SetTenantInfo(getDefaultAccount())
 				defer src.SetTenantInfo(nil)
-				return rt.migrateConnectionFromWithContext(t.Context(), &query.MigrateConnFromResponse{}, true)
+				return rt.migrateConnectionFromWithContext(t.Context(), &query.MigrateConnFromRequest{UserDefinedVarsSupported: true}, &query.MigrateConnFromResponse{})
 			}
 			scalarSQL(t, src, wire, "set lock_wait_timeout=5")
 			scalarSQL(t, src, wire, "do 'default'; do 1")

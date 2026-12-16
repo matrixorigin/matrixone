@@ -1073,7 +1073,7 @@ func doLock(
 type lockRetryState struct {
 	backendRetryDeadline time.Time
 	forwardBindBackoff   time.Duration
-	useMemoryRetrySlot   bool
+	pressure             lockRetryMemoryPressureLevel
 }
 
 func lockWaitTimeout(proc *process.Process, txnOp client.TxnOperator) time.Duration {
@@ -1254,7 +1254,7 @@ func canRetryLock(
 
 	wait, ok := getRetryWaitDuration(err, retryState)
 	if !ok {
-		logLockRetryBudgetStop(err, table, txn, *retryState)
+		logLockRetryStop(err, table, txn, *retryState)
 		return false
 	}
 	if moerr.IsMoErrCode(err, moerr.ErrForwardBindBusy) && lockWaitDeadline > 0 {
@@ -1266,7 +1266,7 @@ func canRetryLock(
 }
 
 func waitToRetryLock(ctx context.Context, wait time.Duration, retryState *lockRetryState) bool {
-	if retryState.useMemoryRetrySlot {
+	if retryState.pressure == lockRetryMemoryPressureHigh {
 		if !retryState.backendRetryDeadline.IsZero() {
 			remaining := time.Until(retryState.backendRetryDeadline)
 			if remaining <= 0 {
@@ -1314,7 +1314,7 @@ func waitToRetryLock(ctx context.Context, wait time.Duration, retryState *lockRe
 }
 
 func getRetryWaitDuration(err error, retryState *lockRetryState) (time.Duration, bool) {
-	retryState.useMemoryRetrySlot = false
+	retryState.pressure = lockRetryMemoryPressureNormal
 	if defaultMaxWaitTimeOnRetryBackendLock <= 0 {
 		return 0, false
 	}
@@ -1331,12 +1331,11 @@ func getRetryWaitDuration(err error, retryState *lockRetryState) (time.Duration,
 	}
 
 	remaining := time.Until(retryState.backendRetryDeadline)
-	switch getLockRetryMemoryPressureLevel() {
+	retryState.pressure = getLockRetryMemoryPressureLevel()
+	switch retryState.pressure {
 	case lockRetryMemoryPressureCritical:
-		logLockRetryMemoryPressureStop(err, *retryState)
 		return 0, false
 	case lockRetryMemoryPressureHigh:
-		retryState.useMemoryRetrySlot = true
 		if remaining < lockRetryMemoryBackoff {
 			return remaining, true
 		}
@@ -1408,7 +1407,7 @@ func defaultLockRetryMemoryPressureLevel() lockRetryMemoryPressureLevel {
 	if total == 0 {
 		return lockRetryMemoryPressureNormal
 	}
-	used := system.MemoryUsed()
+	used := system.MemoryUsedForPressure()
 	if used >= total*lockRetryCriticalMemoryPercent/100 {
 		return lockRetryMemoryPressureCritical
 	}
@@ -1418,7 +1417,7 @@ func defaultLockRetryMemoryPressureLevel() lockRetryMemoryPressureLevel {
 	return lockRetryMemoryPressureNormal
 }
 
-func logLockRetryBudgetStop(
+func logLockRetryStop(
 	err error,
 	table uint64,
 	txn client.TxnOperator,
@@ -1437,21 +1436,11 @@ func logLockRetryBudgetStop(
 		return
 	}
 	fields = append(fields, zap.Time("retry-deadline", retryState.backendRetryDeadline))
+	if retryState.pressure == lockRetryMemoryPressureCritical {
+		logutil.Warn("lock retry stopped under memory pressure", fields...)
+		return
+	}
 	logutil.Warn("lock retry budget exhausted for backend availability error", fields...)
-}
-
-func logLockRetryMemoryPressureStop(
-	err error,
-	retryState lockRetryState,
-) {
-	fields := []zap.Field{
-		zap.Error(err),
-		zap.Duration("retry-budget", defaultMaxWaitTimeOnRetryBackendLock),
-	}
-	if !retryState.backendRetryDeadline.IsZero() {
-		fields = append(fields, zap.Time("retry-deadline", retryState.backendRetryDeadline))
-	}
-	logutil.Warn("lock retry stopped under memory pressure", fields...)
 }
 
 // DefaultLockOptions create a default lock operation. The parker is used to

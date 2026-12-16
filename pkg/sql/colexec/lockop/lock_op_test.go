@@ -1054,7 +1054,7 @@ func TestLockRetryBacksOffUnderHighMemoryPressure(t *testing.T) {
 	wait, ok := getRetryWaitDuration(moerr.NewLockTableBindChangedNoCtx(), &state)
 	require.True(t, ok)
 	require.Equal(t, lockRetryMemoryBackoff, wait)
-	require.True(t, state.useMemoryRetrySlot)
+	require.Equal(t, lockRetryMemoryPressureHigh, state.pressure)
 }
 
 func TestLockRetryHighMemoryUsesBoundedQueue(t *testing.T) {
@@ -1072,7 +1072,7 @@ func TestLockRetryHighMemoryUsesBoundedQueue(t *testing.T) {
 
 	state := lockRetryState{
 		backendRetryDeadline: time.Now().Add(time.Second),
-		useMemoryRetrySlot:   true,
+		pressure:             lockRetryMemoryPressureHigh,
 	}
 	start := time.Now()
 	require.True(t, waitToRetryLock(context.Background(), time.Millisecond, &state))
@@ -1090,7 +1090,7 @@ func TestLockRetryHighMemoryQueueHonorsBackendRetryDeadline(t *testing.T) {
 
 	state := lockRetryState{
 		backendRetryDeadline: time.Now().Add(20 * time.Millisecond),
-		useMemoryRetrySlot:   true,
+		pressure:             lockRetryMemoryPressureHigh,
 	}
 	start := time.Now()
 	require.False(t, waitToRetryLock(context.Background(), time.Second, &state))
@@ -1113,6 +1113,11 @@ func TestLockRetryStopsUnderCriticalMemoryPressure(t *testing.T) {
 
 	state := lockRetryState{}
 	_, ok := getRetryWaitDuration(moerr.NewLockTableBindChangedNoCtx(), &state)
+	require.Equal(t, lockRetryMemoryPressureCritical, state.pressure)
+	require.False(t, ok)
+	state.backendRetryDeadline = time.Now().Add(-time.Second)
+	_, ok = getRetryWaitDuration(moerr.NewLockTableBindChangedNoCtx(), &state)
+	require.Equal(t, lockRetryMemoryPressureNormal, state.pressure)
 	require.False(t, ok)
 }
 
