@@ -21,6 +21,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
@@ -177,6 +178,48 @@ func TestIntLiteralIntoColumnKeepsDecimalWidth(t *testing.T) {
 		_, _, err := SetInsertValueDecimal64(proc, tree.NewNumVal("1102", "1102", false, tree.P_char), &dec10)
 		require.Error(t, err)
 		require.Contains(t, err.Error(), "beyond the range, can't be converted to Decimal64(1,0).")
+	})
+
+	t.Run("decimal64 signed scale overflow", func(t *testing.T) {
+		for _, tc := range []struct {
+			width, scale int32
+			values       []*tree.NumVal
+		}{
+			{16, 16, []*tree.NumVal{
+				intVal(1844), intVal(-1844), uintVal(1844),
+				tree.NewNumVal("0x734", "0x734", false, tree.P_hexnum),
+				tree.NewNumVal("0b11100110100", "0b11100110100", false, tree.P_bit),
+				tree.NewNumVal("1844", "1844", false, tree.P_char),
+			}},
+			{16, 2, []*tree.NumVal{intVal(184467440737095516), intVal(-184467440737095516), uintVal(184467440737095516)}},
+			{18, 2, []*tree.NumVal{intVal(184467440737095516)}},
+			{18, 1, []*tree.NumVal{intVal(1844674407370955161), intVal(-1844674407370955161), uintVal(1844674407370955161)}},
+		} {
+			typ := types.New(types.T_decimal64, tc.width, tc.scale)
+			for _, value := range tc.values {
+				_, got, err := SetInsertValueDecimal64(proc, value, &typ)
+				require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidInput), "%s DECIMAL(%d,%d) yielded %s: %v",
+					value.String(), tc.width, tc.scale, got.Format(tc.scale), err)
+			}
+		}
+
+		for _, tc := range []struct {
+			width, scale int32
+			value        *tree.NumVal
+			want         string
+		}{
+			{16, 16, uintVal(0), "0.0000000000000000"},
+			{16, 2, intVal(99999999999999), "99999999999999.00"},
+			{16, 2, tree.NewNumVal("0x734", "0x734", false, tree.P_hexnum), "1844.00"},
+			{16, 2, tree.NewNumVal("0b11100110100", "0b11100110100", false, tree.P_bit), "1844.00"},
+			{18, 1, intVal(-99999999999999999), "-99999999999999999.0"},
+		} {
+			typ := types.New(types.T_decimal64, tc.width, tc.scale)
+			canInsert, got, err := SetInsertValueDecimal64(proc, tc.value, &typ)
+			require.NoError(t, err)
+			require.True(t, canInsert)
+			require.Equal(t, tc.want, got.Format(tc.scale))
+		}
 	})
 
 	t.Run("decimal64 boundaries are accepted", func(t *testing.T) {

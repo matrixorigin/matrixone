@@ -95,7 +95,52 @@ func TestIntToDecimalWidthContract(t *testing.T) {
 			values: []uint64{1000000000000000000}, wantErr: "Decimal64(18,0)"},
 		{name: "scale_overflow_is_reported",
 			source: types.T_int64.ToType(), target: types.New(types.T_decimal64, 18, 18),
-			values: []int64{1 << 62}, wantErr: ""},
+			values: []int64{1 << 62}, wantErr: "Decimal64(18,18)"},
+		{name: "decimal64_18_1_positive_sign_wrap",
+			source: types.T_int64.ToType(), target: types.New(types.T_decimal64, 18, 1),
+			values: []int64{1844674407370955161}, wantErr: "Decimal64(18,1)"},
+		{name: "decimal64_18_1_negative_sign_wrap",
+			source: types.T_int64.ToType(), target: types.New(types.T_decimal64, 18, 1),
+			values: []int64{-1844674407370955161}, wantErr: "Decimal64(18,1)"},
+		{name: "decimal64_18_1_unsigned_sign_wrap",
+			source: types.T_uint64.ToType(), target: types.New(types.T_decimal64, 18, 1),
+			values: []uint64{1844674407370955161}, wantErr: "Decimal64(18,1)"},
+		{name: "decimal64_18_1_bit_sign_wrap",
+			source: types.New(types.T_bit, 64, 0), target: types.New(types.T_decimal64, 18, 1),
+			values: []uint64{1844674407370955161}, wantErr: "Decimal64(18,1)"},
+		{name: "decimal64_undeclared_width_scaled_overflow",
+			source: types.T_int64.ToType(), target: types.New(types.T_decimal64, 0, 16),
+			values: []int64{1844}, wantErr: "Decimal64 scale overflow"},
+		{name: "decimal64_undeclared_width_scaled_fit",
+			source: types.T_int64.ToType(), target: types.New(types.T_decimal64, 0, 16),
+			values: []int64{0, 922, -922}, want: []types.Decimal64{0, 9220000000000000000, types.Decimal64(9220000000000000000).Minus()}},
+		{name: "decimal64_min_int64",
+			source: types.T_int64.ToType(), target: types.New(types.T_decimal64, 18, 1),
+			values: []int64{math.MinInt64}, wantErr: "Decimal64(18,1)"},
+		{name: "decimal64_scale_greater_than_width_accept_zero",
+			source: types.T_uint64.ToType(), target: types.New(types.T_decimal64, 9, 10),
+			values: []uint64{0}, want: []types.Decimal64{0}},
+		{name: "decimal64_scale_greater_than_width_reject_nonzero",
+			source: types.T_uint64.ToType(), target: types.New(types.T_decimal64, 9, 10),
+			values: []uint64{1}, wantErr: "Decimal64(9,10)"},
+		{name: "decimal128_38_25_unsigned_carrier_overflow",
+			source: types.T_uint64.ToType(), target: types.New(types.T_decimal128, 38, 25),
+			values: []uint64{math.MaxUint64}, wantErr: "Decimal128(38,25)"},
+		{name: "decimal128_38_38_signed_sign_bit",
+			source: types.T_int64.ToType(), target: types.New(types.T_decimal128, 38, 38),
+			values: []int64{-2}, wantErr: "Decimal128(38,38)"},
+		{name: "decimal128_38_38_bit_sign_bit",
+			source: types.New(types.T_bit, 8, 0), target: types.New(types.T_decimal128, 38, 38),
+			values: []uint64{2}, wantErr: "Decimal128(38,38)"},
+		{name: "decimal256_76_76_signed_sign_bit",
+			source: types.T_int64.ToType(), target: types.New(types.T_decimal256, 76, 76),
+			values: []int64{-6}, wantErr: "Decimal256(76,76)"},
+		{name: "decimal256_76_76_unsigned_sign_bit",
+			source: types.T_uint64.ToType(), target: types.New(types.T_decimal256, 76, 76),
+			values: []uint64{6}, wantErr: "Decimal256(76,76)"},
+		{name: "decimal256_76_76_bit_carrier_overflow",
+			source: types.New(types.T_bit, 8, 0), target: types.New(types.T_decimal256, 76, 76),
+			values: []uint64{12}, wantErr: "Decimal256(76,76)"},
 		{name: "int64_max_decimal128_19_0_accept",
 			source: types.T_int64.ToType(), target: types.New(types.T_decimal128, 19, 0),
 			values: []int64{math.MaxInt64}, want: []types.Decimal128{{B0_63: math.MaxInt64}}},
@@ -153,15 +198,65 @@ func TestIntToDecimalWidthContract(t *testing.T) {
 				require.NoError(t, fc.result.PreExtendAndReset(fc.fnLength))
 				_, err := fc.DebugRun()
 				require.Error(t, err)
-				if tc.wantErr != "" {
-					require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidInput), "error %v", err)
-					require.ErrorContains(t, err, tc.wantErr)
-				}
+				require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidInput), "error %v", err)
+				require.ErrorContains(t, err, tc.wantErr)
 				return
 			}
 			ok, info := fc.Run()
 			require.True(t, ok, info)
 		})
+	}
+}
+
+func TestIntToDecimalScaledSourceTypes(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	d128, err := types.ParseDecimal128("9", 38, 37)
+	require.NoError(t, err)
+	d256, err := types.ParseDecimal256("9", 65, 64)
+	require.NoError(t, err)
+
+	for _, dest := range []struct {
+		typ  types.Type
+		want any
+	}{
+		{types.New(types.T_decimal64, 16, 15), []types.Decimal64{9_000_000_000_000_000, 0}},
+		{types.New(types.T_decimal128, 38, 37), []types.Decimal128{d128, {}}},
+		{types.New(types.T_decimal256, 65, 64), []types.Decimal256{d256, {}}},
+	} {
+		for _, source := range []struct {
+			typ    types.Type
+			values any // 9 fits, 10 is the first integer outside the range
+		}{
+			{types.T_int8.ToType(), []int8{9, 10}},
+			{types.T_int16.ToType(), []int16{9, 10}},
+			{types.T_int32.ToType(), []int32{9, 10}},
+			{types.T_int64.ToType(), []int64{9, 10}},
+			{types.T_uint8.ToType(), []uint8{9, 10}},
+			{types.T_uint16.ToType(), []uint16{9, 10}},
+			{types.T_uint32.ToType(), []uint32{9, 10}},
+			{types.T_uint64.ToType(), []uint64{9, 10}},
+			{types.New(types.T_bit, 8, 0), []uint64{9, 10}},
+		} {
+			t.Run(fmt.Sprintf("%s_to_%s", source.typ.Oid, dest.typ.Oid), func(t *testing.T) {
+				target := NewFunctionTestInput(dest.typ, integerDecimalCastTarget(dest.typ), nil)
+				nulls := []bool{false, true}
+				fit := NewFunctionTestCase(proc,
+					[]FunctionTestInput{NewFunctionTestInput(source.typ, source.values, nulls), target},
+					NewFunctionTestResult(dest.typ, false, dest.want, nulls), NewCast)
+				defer fit.Free()
+				ok, info := fit.Run()
+				require.True(t, ok, info)
+
+				overflow := NewFunctionTestCase(proc,
+					[]FunctionTestInput{NewFunctionTestInput(source.typ, source.values, nil), target},
+					NewFunctionTestResult(dest.typ, true, nil, nil), NewCast)
+				defer overflow.Free()
+				require.NoError(t, overflow.result.PreExtendAndReset(overflow.fnLength))
+				_, err := overflow.DebugRun()
+				require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidInput), "error %v", err)
+				require.ErrorContains(t, err, "10 beyond the range")
+			})
+		}
 	}
 }
 

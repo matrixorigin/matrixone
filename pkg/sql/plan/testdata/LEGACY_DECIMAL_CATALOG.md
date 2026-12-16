@@ -1,10 +1,32 @@
-# Persisted decimal coercions: 4.2-dev base catalog
+# Persisted decimal coercions in the v4.2.9 catalog
 
 `legacy_decimal_catalog_bf93e48cd3.json` maps fixture keys to protobuf
-`TableDef` bytes (base64 in JSON). The real CREATE TABLE planner bound and
-encoded them at `bf93e48cd372a513476c60eaf9cf8f3f6b897516`, the 4.2-dev base
-before integer -> DECIMAL casts enforced their declared width (#34559). They are
-not head plans with injected casts.
+`TableDef` bytes (base64 in JSON). The CREATE TABLE planner bound and encoded
+them at 4.2-dev base `bf93e48cd372a513476c60eaf9cf8f3f6b897516`.
+
+Released tag `v4.2.9` (`6c05e42f9f660a207077b050b8ec285ccf3f8103`) was built
+and run against a fresh data directory. `SELECT git_version()` identified that
+commit. Running the fixture DDL on the release created 70 tables. The expression
+protobuf bytes extracted from `mo_catalog.mo_columns` (DEFAULT and GENERATED)
+and `mo_catalog.mo_tables.extra_info` (CHECK) matched all 75 fixtures byte for
+byte (12 DEFAULT, 41 GENERATED, 22 CHECK). The existing TableDef fixtures
+therefore retain the expressions read by the upgrade path from the release
+catalog.
+
+## Upgrading tables with out-of-range legacy values
+
+The upgrade keeps historical rows readable. New writes must fit the declared
+precision, including writes that apply a legacy default or recompute a
+generated column. Before a COPY migration, inspect stored values, defaults
+and generated expressions against the target precision. For example, remediate
+a stored `10` and `DEFAULT 10` on a `DECIMAL(1,0)` column by choosing an
+in-range value for the row and changing the default. For generated columns,
+correct the source values or widen the declaration to fit the intended result.
+Verify the resulting definition and rows after COPY and after restart.
+
+Keep a stopped pre-upgrade backup before changing legacy rows, defaults, or
+definitions. Restoring that backup rolls back the upgrade and discards writes
+made after the backup.
 
 The integer/TIME fixtures use `create table legacy_cmp(i bigint, tm time(0), ...)`
 (`i bigint unsigned` for `unsigned_compare`, `i bit(64)` for `bit_compare`)

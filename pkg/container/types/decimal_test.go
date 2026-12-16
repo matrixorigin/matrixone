@@ -20,6 +20,7 @@ import (
 	"math/rand"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/stretchr/testify/require"
 )
 
@@ -77,6 +78,100 @@ func TestParseDecimalRejectsBothPrecisionEndpoints(t *testing.T) {
 			require.Error(t, test.parse("-"+test.overflow))
 		})
 	}
+}
+
+func TestDecimal64ScaleSignedCoefficient(t *testing.T) {
+	for _, tc := range []struct {
+		coefficient int64
+		scale       int32
+	}{
+		{1844, 16},
+		{184467440737095516, 2},
+		{1844674407370955161, 1},
+		{922337203685477581, 1}, // Crosses bit 63 without coming close to uint64 overflow.
+		{1, 19},
+	} {
+		for _, value := range []int64{tc.coefficient, -tc.coefficient} {
+			x := Decimal64(uint64(value))
+			got, err := x.Scale(tc.scale)
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidInput), "%d scale %d: %v", value, tc.scale, err)
+			require.Equal(t, x, got)
+		}
+	}
+
+	for _, tc := range []struct {
+		coefficient int64
+		scale       int32
+		want        int64
+	}{
+		{0, 38, 0},
+		{math.MaxInt64, 0, math.MaxInt64},
+		{math.MinInt64, 0, math.MinInt64},
+		{922337203685477580, 1, 9223372036854775800},
+		{-922337203685477580, 1, -9223372036854775800},
+		{-15, -1, -2},
+		{math.MinInt64, -1, -922337203685477581},
+	} {
+		got, err := Decimal64(uint64(tc.coefficient)).Scale(tc.scale)
+		require.NoError(t, err)
+		require.Equal(t, tc.want, int64(got))
+	}
+
+	// Division and modulo reduce unsigned intermediates above MaxInt64.
+	quotient, scale, err := Decimal64(18446744073709).Div(100, 0, 0)
+	require.NoError(t, err)
+	require.Equal(t, int32(6), scale)
+	require.Equal(t, int64(184467440737090000), int64(quotient))
+	remainder, scale, err := Decimal64(184467440737095516).Mod(100, 0, 2)
+	require.NoError(t, err)
+	require.Equal(t, int32(2), scale)
+	require.Zero(t, remainder)
+}
+
+func TestParseDecimal64SignedScale(t *testing.T) {
+	for _, tc := range []struct {
+		input        string
+		width, scale int32
+	}{
+		{"1844", 16, 16},
+		{"184467440737095516", 16, 2},
+		{"1844674407370955161", 18, 1},
+		{"1844", 0, 16},
+		{"0x734", 16, 16},
+		{"0xfffffffffffffff0", 16, 2},
+		{"1844e16", 16, 0},
+	} {
+		for _, input := range []string{tc.input, "-" + tc.input} {
+			_, err := ParseDecimal64(input, tc.width, tc.scale)
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidInput), "%q DECIMAL(%d,%d): %v", input, tc.width, tc.scale, err)
+		}
+	}
+	for _, tc := range []struct {
+		input        string
+		width, scale int32
+		want         string
+	}{
+		{"0", 0, 16, "0.0000000000000000"},
+		{"0", 16, 16, "0.0000000000000000"},
+		{"0.9999999999999999", 16, 16, "0.9999999999999999"},
+		{"-99999999999999.99", 16, 2, "-99999999999999.99"},
+		{"99999999999999", 16, 2, "99999999999999.00"},
+		{"99999999999999999", 18, 1, "99999999999999999.0"},
+		{"0x734", 16, 2, "1844.00"},
+	} {
+		got, err := ParseDecimal64(tc.input, tc.width, tc.scale)
+		require.NoError(t, err)
+		require.Equal(t, tc.want, got.Format(tc.scale))
+	}
+}
+
+func TestParseDecimal64FromByteSignedCoefficient(t *testing.T) {
+	got, err := ParseDecimal64FromByte("\x7f\xff\xff\xff\xff\xff\xff\xff", 18, 0)
+	require.NoError(t, err)
+	require.Equal(t, int64(math.MaxInt64), int64(got))
+
+	_, err = ParseDecimal64FromByte("\x80\x00\x00\x00\x00\x00\x00\x00", 18, 0)
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidInput), "%v", err)
 }
 
 func TestParse64(t *testing.T) {

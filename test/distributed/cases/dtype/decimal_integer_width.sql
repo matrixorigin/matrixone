@@ -239,6 +239,93 @@ create table identity_cast (id int primary key, tm time(0),
 insert into identity_cast (id, tm) values (1, '00:00:01'), (2, '838:59:59'), (3, '-838:59:59');
 select id, g from identity_cast order by id;
 
+-- ============================================================
+-- (16) Integer casts check precision before scaling. Width 16 is the
+--      largest SQL Decimal64. The overflow used to write -0.6 or 0.6.
+-- ============================================================
+create table scaled_s (id int primary key, n bigint);
+create table scaled_u (id int primary key, n bigint unsigned);
+insert into scaled_s values (1, 1844674407370955161), (2, -1844674407370955161),
+    (3, 999999999999999), (4, -999999999999999), (5, 9999999999999), (6, -9999999999999), (7, 0);
+insert into scaled_u values (8, 1844674407370955161), (9, 999999999999999), (10, 9999999999999), (11, 0);
+show create table scaled_s;
+show create table scaled_u;
+
+create table scaled_16_1 (id int primary key, n decimal(16,1));
+insert into scaled_16_1 select * from scaled_s where id in (3, 4);
+insert into scaled_16_1 select * from scaled_u where id = 9;
+insert into scaled_16_1 select * from scaled_s where id in (1, 7);
+insert into scaled_16_1 select * from scaled_s where id = 2;
+insert into scaled_16_1 select * from scaled_u where id = 8;
+select * from scaled_16_1 order by id;
+show create table scaled_16_1;
+alter table scaled_s modify column n decimal(16,1), algorithm=copy;
+alter table scaled_u modify column n decimal(16,1), algorithm=copy;
+
+create table scaled_10_10 (id int primary key, n decimal(10,10));
+insert into scaled_10_10 select * from scaled_s where id = 7;
+insert into scaled_10_10 select * from scaled_u where id = 11;
+insert into scaled_10_10 select * from scaled_s where id = 1;
+insert into scaled_10_10 select * from scaled_s where id = 2;
+insert into scaled_10_10 select * from scaled_u where id = 8;
+select * from scaled_10_10 order by id;
+show create table scaled_10_10;
+alter table scaled_s modify column n decimal(10,10), algorithm=copy;
+alter table scaled_u modify column n decimal(10,10), algorithm=copy;
+
+create table scaled_38_25 (id int primary key, n decimal(38,25));
+insert into scaled_38_25 select * from scaled_s where id in (5, 6);
+insert into scaled_38_25 select * from scaled_u where id = 10;
+insert into scaled_38_25 select * from scaled_s where id in (1, 7);
+insert into scaled_38_25 select * from scaled_s where id = 2;
+insert into scaled_38_25 select * from scaled_u where id = 8;
+select * from scaled_38_25 order by id;
+show create table scaled_38_25;
+alter table scaled_s modify column n decimal(38,25), algorithm=copy;
+alter table scaled_u modify column n decimal(38,25), algorithm=copy;
+
+create table scaled_38_38 (id int primary key, n decimal(38,38));
+insert into scaled_38_38 select * from scaled_s where id = 7;
+insert into scaled_38_38 select * from scaled_u where id = 11;
+insert into scaled_38_38 select * from scaled_s where id = 1;
+insert into scaled_38_38 select * from scaled_s where id = 2;
+insert into scaled_38_38 select * from scaled_u where id = 8;
+select * from scaled_38_38 order by id;
+show create table scaled_38_38;
+alter table scaled_s modify column n decimal(38,38), algorithm=copy;
+alter table scaled_u modify column n decimal(38,38), algorithm=copy;
+
+create table scaled_65_60 (id int primary key, n decimal(65,60));
+insert into scaled_65_60 select id, n from scaled_s where id = 7;
+insert into scaled_65_60 select * from scaled_s where id = 1;
+insert into scaled_65_60 select * from scaled_s where id = 2;
+insert into scaled_65_60 select * from scaled_u where id = 8;
+select * from scaled_65_60 order by id;
+show create table scaled_65_60;
+alter table scaled_s modify column n decimal(65,60), algorithm=copy;
+alter table scaled_u modify column n decimal(65,60), algorithm=copy;
+
+show create table scaled_s;
+show create table scaled_u;
+select * from scaled_s order by id;
+select * from scaled_u order by id;
+
+-- An INSERT VALUES literal must reject an out-of-range coefficient before
+-- it can wrap into the declared precision with the opposite sign.
+create table values_16_16 (id int primary key, d decimal(16,16));
+insert into values_16_16 values (1, 0);
+insert into values_16_16 values (2, 1844);
+insert into values_16_16 values (2, -1844);
+insert into values_16_16 values (2, 0x734);
+insert into values_16_16 values (2, '1844');
+select id, d from values_16_16 order by id;
+
+create table values_16_2 (id int primary key, d decimal(16,2));
+insert into values_16_2 values (1, 99999999999999.99), (2, 99999999999999);
+insert into values_16_2 values (3, 184467440737095516);
+insert into values_16_2 values (3, -184467440737095516);
+select id, d from values_16_2 order by id;
+
 set session sql_mode = @old_sql_mode;
 select @@sql_mode = @old_sql_mode;
 drop database decimal_int_width_34559;
