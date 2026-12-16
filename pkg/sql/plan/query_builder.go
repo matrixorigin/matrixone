@@ -17255,6 +17255,7 @@ func (builder *QueryBuilder) bindView(
 	if obj.ObjName != "" {
 		step.ViewName = obj.ObjName
 	}
+	reuseKey := builder.viewReuseKey(ctx, obj, metadataSubscription, viewDependencyKey, viewLowerCaseTableNames)
 	viewCtx.viewPath = append(append([]*plan.ViewStep(nil), ctx.viewPath...), step)
 
 	if viewCtx.viewInBinding(schema, table, viewStmt) {
@@ -17347,6 +17348,9 @@ func (builder *QueryBuilder) bindView(
 	})
 	ctx.recordViews([]string{viewDependencyKey})
 	ctx.recordViews(viewCtx.views)
+	if reuseKey != "" {
+		builder.recordViewOccurrence(reuseKey, table, nodeID, viewCtx)
+	}
 	return
 }
 
