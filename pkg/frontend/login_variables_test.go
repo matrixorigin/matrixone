@@ -78,3 +78,33 @@ func TestLoginVariablesUseOneAccountSnapshot(t *testing.T) {
 	assertMode(newBorrower, false)
 	assertZone(newBorrower, "+03:00", 3*60*60)
 }
+
+func TestLoginWithLegacyInvalidTimeZone(t *testing.T) {
+	ctx := t.Context()
+	account := &SystemVariables{mp: map[string]any{"time_zone": "+1", "autocommit": int8(0)}}
+	ses := &Session{}
+	ses.txnHandler = InitTxnHandler("", nil, ctx, nil)
+	t.Cleanup(ses.txnHandler.Close)
+	require.NoError(t, ses.initializeLoginVariables(ctx, account, account.Clone()))
+	require.Same(t, time.Local, ses.GetTimeZone())
+	require.Equal(t, "SYSTEM", ses.GetSessionSysVars().Get("time_zone"))
+	require.Equal(t, "+1", account.Get("time_zone"))
+	require.True(t, ses.txnHandler.InMultiStmtTransactionMode())
+	for _, bad := range []string{"+1", " ", "Not/AZone", "+14:01", "-14:00"} {
+		// No catalog executor is installed. Invalid values must fail before persistence.
+		err := ses.SetGlobalSysVar(ctx, "time_zone", bad)
+		require.Error(t, err, bad)
+		require.Equal(t, "+1", account.Get("time_zone"))
+	}
+}
+
+func TestGlobalTimeZoneDoesNotChangeCurrentSession(t *testing.T) {
+	_, _, ses, _ := newTestServerWithRoutine(t, CLIENT_PROTOCOL_41)
+	defer ses.Close()
+	stubGlobalSysVarPersistence(t, sysVarSet{"time_zone", "+08:00"})
+	require.NoError(t, ses.SetSessionSysVar(t.Context(), "time_zone", "UTC"))
+	require.NoError(t, ses.SetGlobalSysVar(t.Context(), "time_zone", "+08:00"))
+	require.Equal(t, "+08:00", ses.GetGlobalSysVars().Get("time_zone"))
+	require.Equal(t, "UTC", ses.GetSessionSysVars().Get("time_zone"))
+	require.Same(t, time.UTC, ses.GetTimeZone())
+}

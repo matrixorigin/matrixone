@@ -299,3 +299,16 @@ func TestReadOnlyTransactionModeLifetime(t *testing.T) {
 	ec.txnOpt = FeTxnOption{byCommit: true, autoCommit: true}
 	require.NoError(t, ses.txnHandler.Commit(ec))
 }
+
+func TestReadOnlyTransactionRejectsSequenceWrites(t *testing.T) {
+	ses := readOnlyTestSession()
+	helper := &SqlHelper{ses: ses}
+	op := ses.txnHandler.GetTxn()
+	err := helper.CheckDatabaseWrite(t.Context(), "testdb")
+	var dbErr *moerr.Error
+	require.ErrorAs(t, err, &dbErr)
+	require.Equal(t, uint16(1792), dbErr.MySQLCode())
+	require.Equal(t, "25006", dbErr.SqlState())
+	require.Same(t, op, ses.txnHandler.GetTxn())
+	require.True(t, ses.txnHandler.isReadOnlyAccessMode())
+}
