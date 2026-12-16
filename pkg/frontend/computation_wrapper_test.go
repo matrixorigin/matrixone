@@ -1174,29 +1174,66 @@ func TestInitExecuteStmtParamRebuildsPreparedPlanWhenSQLModePresenceChanges(t *t
 }
 
 func TestInitExecuteStmtParamRebuildsWhenTimeZoneChanges(t *testing.T) {
-	ses, prepareStmt, cw, execCtx := newPreparedExecuteEnv(t, 107)
-	defer prepareStmt.Close()
-	execCtx.reqCtx = defines.AttachAccountId(execCtx.reqCtx, catalog.System_Account)
+	ses, wire := newScalarSQLTestSession(t, 107)
+	scalarSQL(t, ses, wire, "set time_zone = '+00:00'")
+	scalarSQL(t, ses, wire, "prepare s from 'select 1'")
+	prepareStmt, err := ses.GetPrepareStmt(t.Context(), "s")
+	require.NoError(t, err)
+	require.Same(t, ses.GetTimeZone(), prepareStmt.timeZone)
 
-	for _, zone := range []string{"+08:00", "+00:00"} {
+	for _, tc := range []struct {
+		sql  string
+		zone string
+	}{
+		{"set time_zone = '+08:00'", "+08:00"},
+		{"set @@time_zone = '+00:00'", "+00:00"},
+		{"set session time_zone = default", "SYSTEM"},
+	} {
 		oldPlan := prepareStmt.PreparePlan
 		cached := &trackedStatement{}
 		ses.cacheTestPlan("cached-time-zone", []tree.Statement{cached}, []*plan.Plan{{}})
-		require.NoError(t, ses.SetSessionSysVar(execCtx.reqCtx, "time_zone", zone))
-		require.False(t, ses.planCache.isCached("cached-time-zone"))
-		require.Equal(t, 1, cached.freed)
-		refreshStatementScopedSessionInfo(ses, cw.proc)
-		require.Same(t, ses.GetTimeZone(), cw.proc.GetSessionInfo().TimeZone)
-		_, _, _, _, _, err := initExecuteStmtParam(execCtx, ses, cw, nil, prepareStmt.Name)
+		scalarSQL(t, ses, wire, tc.sql)
+		zone, err := ses.GetSessionSysVar("time_zone")
 		require.NoError(t, err)
-		require.NotSame(t, oldPlan, prepareStmt.PreparePlan)
-		require.Same(t, ses.GetTimeZone(), prepareStmt.timeZone)
+		require.Equal(t, tc.zone, zone, tc.sql)
+		require.False(t, ses.planCache.isCached("cached-time-zone"), tc.sql)
+		require.Equal(t, 1, cached.freed, tc.sql)
+
+		requireScalarText(t, scalarSQL(t, ses, wire, "execute s"), "1")
+		require.NotSame(t, oldPlan, prepareStmt.PreparePlan, tc.sql)
+		require.Same(t, ses.GetTimeZone(), prepareStmt.timeZone, tc.sql)
+		require.Same(t, ses.GetTimeZone(), ses.GetProc().GetSessionInfo().TimeZone, tc.sql)
 
 		rebuilt := prepareStmt.PreparePlan
-		_, _, _, _, _, err = initExecuteStmtParam(execCtx, ses, cw, nil, prepareStmt.Name)
-		require.NoError(t, err)
-		require.Same(t, rebuilt, prepareStmt.PreparePlan)
+		requireScalarText(t, scalarSQL(t, ses, wire, "execute s"), "1")
+		require.Same(t, rebuilt, prepareStmt.PreparePlan, tc.sql)
 	}
+}
+
+func TestInitExecuteStmtParamRebuildsPreparedPlanWhenNoUnsignedSubtractionChanges(t *testing.T) {
+	ses, prepareStmt, cw, execCtx := newPreparedExecuteEnv(t, 112)
+	defer prepareStmt.Close()
+
+	execCtx.reqCtx = defines.AttachAccountId(execCtx.reqCtx, catalog.System_Account)
+	require.NoError(t, ses.SetSessionSysVar(execCtx.reqCtx, "sql_mode", "ONLY_FULL_GROUP_BY"))
+	prepareStmt.NoUnsignedSubtraction = false
+	originalPlan := prepareStmt.PreparePlan
+	require.NoError(t, ses.SetSessionSysVar(execCtx.reqCtx, "sql_mode", "ONLY_FULL_GROUP_BY,NO_UNSIGNED_SUBTRACTION"))
+
+	retComp, retPlan, retStmt, _, _, err := initExecuteStmtParam(execCtx, ses, cw, nil, prepareStmt.Name)
+	require.NoError(t, err)
+	require.Nil(t, retComp)
+	require.NotNil(t, retPlan)
+	require.NotNil(t, retStmt)
+	require.True(t, prepareStmt.NoUnsignedSubtraction)
+	require.NotSame(t, originalPlan, prepareStmt.PreparePlan)
+
+	rebuiltPlan := prepareStmt.PreparePlan
+	require.NoError(t, ses.SetSessionSysVar(execCtx.reqCtx, "sql_mode", "ONLY_FULL_GROUP_BY"))
+	_, _, _, _, _, err = initExecuteStmtParam(execCtx, ses, cw, nil, prepareStmt.Name)
+	require.NoError(t, err)
+	require.False(t, prepareStmt.NoUnsignedSubtraction)
+	require.NotSame(t, rebuiltPlan, prepareStmt.PreparePlan)
 }
 
 func TestInitExecuteStmtParamBypassesButRetainsCachedTopologyForExplicitSchedulingIntent(t *testing.T) {

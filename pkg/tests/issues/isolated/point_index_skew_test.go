@@ -127,19 +127,39 @@ func testAnalyzedIndexCorrelation(t *testing.T, cn embed.ServiceOperator) {
 	narrow := tablesUsed("force index (ix_c)", 102)
 	require.NotEqual(t, native, narrow)
 	require.Equal(t, native, tablesUsed("", 102))
-	rows, err := writer.QueryContext(ctx, "analyze table point_correlation.t")
+	// Whole-table ANALYZE returns the MySQL-compatible 4-column status result
+	// set (Table / Op / Msg_type / Msg_text) while still running the full
+	// prefix-correlation measurement used by the plan checks below.
+	statusRows, err := writer.QueryContext(ctx, "analyze table point_correlation.t")
 	require.NoError(t, err)
-	defer rows.Close()
-	cols, err := rows.Columns()
+	defer statusRows.Close()
+	statusCols, err := statusRows.Columns()
 	require.NoError(t, err)
-	require.Len(t, cols, 6)
-	require.True(t, rows.Next())
+	require.Equal(t, []string{"Table", "Op", "Msg_type", "Msg_text"}, statusCols)
+	require.True(t, statusRows.Next())
+	var tbl, op, msgType, msgText string
+	require.NoError(t, statusRows.Scan(&tbl, &op, &msgType, &msgText))
+	require.Equal(t, "point_correlation.t", tbl)
+	require.Equal(t, "analyze", op)
+	require.Equal(t, "status", msgType)
+	require.Equal(t, "OK", msgText)
+	require.False(t, statusRows.Next())
+	require.NoError(t, statusRows.Err())
+
+	// Explicit-column ANALYZE returns the original 6-column NDV result set.
+	ndvRows, err := writer.QueryContext(ctx, "analyze table point_correlation.t(id, a, b, d, c, payload)")
+	require.NoError(t, err)
+	defer ndvRows.Close()
+	ndvCols, err := ndvRows.Columns()
+	require.NoError(t, err)
+	require.Len(t, ndvCols, 6)
+	require.True(t, ndvRows.Next())
 	var ndv [6]uint64
-	require.NoError(t, rows.Scan(&ndv[0], &ndv[1], &ndv[2], &ndv[3], &ndv[4], &ndv[5]))
+	require.NoError(t, ndvRows.Scan(&ndv[0], &ndv[1], &ndv[2], &ndv[3], &ndv[4], &ndv[5]))
 	require.InDelta(t, 100, ndv[1], 5)
 	require.InDelta(t, ndv[1], ndv[3], 1)
-	require.False(t, rows.Next())
-	require.NoError(t, rows.Err())
+	require.False(t, ndvRows.Next())
+	require.NoError(t, ndvRows.Err())
 	require.Equal(t, narrow, tablesUsed("", 102), "another connection analyzed this cached SELECT")
 	checkPlan := func(conn *sql.Conn, pred, idx string, scanned, matches int) {
 		t.Helper()

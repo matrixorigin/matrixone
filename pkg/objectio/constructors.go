@@ -30,6 +30,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/fileservice/fscache"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
+	"github.com/matrixorigin/matrixone/pkg/perfcounter"
 	"go.uber.org/zap"
 )
 
@@ -171,7 +172,13 @@ func constructorFactory(size int64, algo uint8) CacheConstructor {
 		}
 
 		decompressedData := allocator.AllocateCacheDataWithHint(ctx, int(size), malloc.NoClear)
+		reads := perfcounter.ScanReads(ctx)
+		started := reads.Start()
 		bs, err := compress.Decompress(data, decompressedData.Bytes(), compress.Lz4)
+		reads.End(perfcounter.DecompressNS, started)
+		if err == nil {
+			reads.Add(perfcounter.DecompressedBytes, int64(len(bs)))
+		}
 		if err != nil {
 			decompressedData.Release()
 			return

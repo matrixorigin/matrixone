@@ -871,7 +871,7 @@ read_disk_cache:
 			// Give the selected range one chance to join before opening the
 			// file. Later disk passes keep their existing fallback behavior.
 			beforeFullFileRead = func(ctx context.Context, entry *IOEntry, diskPath string) error {
-				if entry != &vector.Entries[scope.index] || !s.diskCache.cache.Contains(diskPath) && s.diskCache.download(diskPath) == nil {
+				if entry != &vector.Entries[scope.index] || !s.diskCache.hasFullFileOrDownload(ctx, diskPath) {
 					return nil
 				}
 				attempted, err := scope.acquireDiskFill(s.memCache)
@@ -1178,14 +1178,18 @@ func (s *S3FS) read(ctx context.Context, vector *IOVector, allowFullFile bool, s
 			return nil, err
 		}
 		key := s.pathToKey(path.File)
+		reads := perfcounter.ScanReads(ctx)
+		started := reads.Start()
 		r, err := s.storage.Read(ctx, key, min, max)
+		reads.End(perfcounter.S3ReadNS, started)
 		if err != nil {
 			return nil, err
 		}
 		return &readCloser{
 			r: &countingReader{
-				R: r,
-				C: bytesCounter,
+				R:     r,
+				C:     bytesCounter,
+				reads: reads,
 			},
 			closeFunc: func() error {
 				LogEvent(ctx, str_reader_close)
@@ -1459,6 +1463,18 @@ func (s *S3FS) readFullObjectToDiskCacheStreaming(
 	// when the staging budget refuses a cache fill. Other reads can join the
 	// bytes already staged in the disk cache.
 	fillCtx, cancelFill := context.WithCancel(context.WithoutCancel(ctx))
+	// The fill may outlive this read. Only charge transport completed before
+	// handoff, never the background tail or concurrent foreground decode.
+	parent := perfcounter.ScanReads(ctx)
+	var transport *perfcounter.ScanReadStats
+	if parent != nil && asyncUpdate {
+		fillCtx, transport = perfcounter.WithScanReadStats(fillCtx)
+	}
+	accountFill := func() {
+		if transport != nil {
+			parent.Add(perfcounter.S3ReadNS, transport.Load(perfcounter.S3ReadNS))
+		}
+	}
 	stopRequest := context.AfterFunc(ctx, cancelFill)
 	defer stopRequest()
 	stopClose := context.AfterFunc(s.diskCache.downloadContext, cancelFill)
@@ -1486,6 +1502,7 @@ func (s *S3FS) readFullObjectToDiskCacheStreaming(
 					<-setDone
 					<-backgroundFills
 				}()
+				accountFill()
 				return true, stream.fillVector(ctx, s, file)
 			default:
 			}
@@ -1494,9 +1511,11 @@ func (s *S3FS) readFullObjectToDiskCacheStreaming(
 	case <-ctx.Done():
 		cancelFill()
 		<-setDone
+		accountFill()
 		return true, ctx.Err()
 	case err = <-setDone:
 	}
+	accountFill()
 	if err := ctx.Err(); err != nil {
 		return true, err
 	}
