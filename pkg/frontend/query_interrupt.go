@@ -74,9 +74,24 @@ func isStandaloneSleep(stmt tree.Statement) bool {
 	if !ok || name.NumParts != 1 || !strings.EqualFold(name.ColName(), "sleep") {
 		return false
 	}
-	switch unwrapSleepParens(fn.Exprs[0]).(type) {
+	return isStandaloneSleepDuration(fn.Exprs[0])
+}
+
+func isStandaloneSleepDuration(expr tree.Expr) bool {
+	switch e := expr.(type) {
 	case *tree.NumVal, *tree.ParamExpr:
 		return true
+	case *tree.ParenExpr:
+		return isStandaloneSleepDuration(e.Expr)
+	case *tree.UnaryExpr:
+		return (e.Op == tree.UNARY_PLUS || e.Op == tree.UNARY_MINUS) && isStandaloneSleepDuration(e.Expr)
+	case *tree.BinaryExpr:
+		switch e.Op {
+		case tree.PLUS, tree.MINUS, tree.MULTI, tree.DIV, tree.INTEGER_DIV, tree.MOD:
+			return isStandaloneSleepDuration(e.Left) && isStandaloneSleepDuration(e.Right)
+		}
+	case *tree.CastExpr:
+		return isStandaloneSleepDuration(e.Expr)
 	}
 	return false
 }

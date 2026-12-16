@@ -1678,6 +1678,15 @@ func TestJsonArrayAppend(t *testing.T) {
 		require.Equal(t, `null`, jsonVectorRowString(t, vec, 1))
 	})
 
+	t.Run("JSON escaped slash in quoted member", func(t *testing.T) {
+		vec := runJsonFunctionWithSelectList(t, proc, []FunctionTestInput{
+			NewFunctionTestInput(types.T_varchar.ToType(), []string{`{"a/b":[1]}`}, nil),
+			NewFunctionTestConstInput(types.T_varchar.ToType(), []string{`$."a\/b"`}, nil),
+			NewFunctionTestConstInput(types.T_int64.ToType(), []int64{2}, nil),
+		}, types.T_json.ToType(), newOpBuiltInJsonSet().buildJsonArrayAppend, nil)
+		require.Equal(t, `{"a/b": [1, 2]}`, jsonVectorRowString(t, vec, 0))
+	})
+
 	t.Run("incomplete quoted path escape", func(t *testing.T) {
 		tc := NewFunctionTestCase(proc, []FunctionTestInput{
 			NewFunctionTestInput(types.T_varchar.ToType(), []string{`{"abc":[]}`}, nil),

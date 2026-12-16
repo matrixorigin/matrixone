@@ -101,6 +101,32 @@ func parseReadOnlyStatement(t *testing.T, sql string) tree.Statement {
 	return st
 }
 
+func TestTxnReadOnlyAssignmentValues(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		value any
+		mode  tree.AccessModeType
+	}{
+		{int64(1), tree.ACCESS_MODE_READ_ONLY},
+		{"ON", tree.ACCESS_MODE_READ_ONLY},
+		{true, tree.ACCESS_MODE_READ_ONLY},
+		{int64(0), tree.ACCESS_MODE_READ_WRITE},
+		{"OFF", tree.ACCESS_MODE_READ_WRITE},
+		{false, tree.ACCESS_MODE_READ_WRITE},
+		{int64(2), tree.ACCESS_MODE_NONE},
+		{int64(256), tree.ACCESS_MODE_NONE},
+		{"bad", tree.ACCESS_MODE_NONE},
+	} {
+		mode, err := nextTransactionReadOnlyMode(ctx, "transaction_read_only", tc.value)
+		require.Equal(t, tc.mode, mode, "%v", tc.value)
+		if tc.mode == tree.ACCESS_MODE_NONE {
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrWrongValueForVar), "%v", err)
+		} else {
+			require.NoError(t, err)
+		}
+	}
+}
+
 func TestReviewTransactionScope(t *testing.T) {
 	ctx := defines.AttachAccountId(context.Background(), sysAccountID)
 	ses := newMockErrSession2(t, ctx, gomock.NewController(t))

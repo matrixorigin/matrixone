@@ -15,6 +15,10 @@
 package frontend
 
 import (
+	"context"
+	"fmt"
+	"strings"
+
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/pb/lock"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
@@ -43,15 +47,66 @@ func setTransactionAccessMode(ses *Session, ec *ExecCtx, st *tree.SetTransaction
 			return nil
 		}
 		th := ses.GetTxnHandler()
-		th.mu.Lock()
-		defer th.mu.Unlock()
-		if th.inActiveTxnUnsafe() {
-			return moerr.NewInvalidInput(ec.reqCtx, "Transaction characteristics can't be changed while a transaction is in progress")
+		if err := th.checkNextTransactionAccessMode(ec.reqCtx); err != nil {
+			return err
 		}
-		th.nextAccessMode = c.Access
+		th.setNextTransactionAccessMode(c.Access)
 		return nil
 	}
 	return nil
+}
+
+func (th *TxnHandler) checkNextTransactionAccessMode(ctx context.Context) error {
+	if th.InActiveTxn() {
+		return moerr.NewCantChangeTxCharacteristics(ctx)
+	}
+	return nil
+}
+
+func (th *TxnHandler) setNextTransactionAccessMode(mode tree.AccessModeType) {
+	th.mu.Lock()
+	th.nextAccessMode = mode
+	th.mu.Unlock()
+}
+
+// The binary protocol already provides the underlying SET AST. Text EXECUTE
+// needs its target before Create can consume any pending transaction mode.
+func setsNextTransactionReadOnly(ses *Session, ec *ExecCtx) (bool, error) {
+	stmt := ec.stmt
+	if execute, ok := stmt.(*tree.Execute); ok {
+		prepared, err := getSQLExecutePreparedStmt(ec.reqCtx, ses, string(execute.Name))
+		if err != nil {
+			return false, err
+		}
+		stmt = prepared.PrepareStmt
+	}
+	if set, ok := stmt.(*tree.SetVar); ok {
+		for _, a := range set.Assignments {
+			if a.SetsNextTransactionReadOnly() {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
+}
+
+func nextTransactionReadOnlyMode(ctx context.Context, name string, value any) (tree.AccessModeType, error) {
+	if s, ok := value.(string); ok {
+		switch strings.ToLower(s) {
+		case "on", "true":
+			value = int64(1)
+		case "off", "false":
+			value = int64(0)
+		}
+	}
+	converted, err := gSysVarsDefs["transaction_read_only"].Type.Convert(value)
+	if err != nil {
+		return tree.ACCESS_MODE_NONE, moerr.NewWrongValueForVar(ctx, name, fmt.Sprint(value))
+	}
+	if converted == int64(1) {
+		return tree.ACCESS_MODE_READ_ONLY, nil
+	}
+	return tree.ACCESS_MODE_READ_WRITE, nil
 }
 
 // The migration protocol can replay session variables, but not a pending

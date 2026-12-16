@@ -7232,6 +7232,9 @@ func sleepSeconds(proc *process.Process, sec float64) (uint8, error) {
 	if begin := proc.GetSessionInfo().BeginSleep; begin != nil {
 		wake, end = begin()
 	}
+	// Let integration tests synchronize with the point at which KILL QUERY
+	// can wake SLEEP. Cancellation also releases the fault point.
+	_, _, _ = fault.TriggerFaultWithContext(proc.Ctx, "sleepSeconds_wait")
 	var interrupted uint8
 	select {
 	case <-timer.C:

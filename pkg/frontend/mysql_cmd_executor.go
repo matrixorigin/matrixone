@@ -947,7 +947,33 @@ func doSetVar(
 			return err
 		}
 	}
+	// Validate all next-transaction assignments before applying any changes.
+	// The last one wins, and a failed companion assignment leaves the
+	// existing next-transaction mode in place.
+	var nextMode tree.AccessModeType
 	for _, assign := range assignments {
+		if !assign.SetsNextTransactionReadOnly() {
+			continue
+		}
+		var value any
+		var err error
+		if _, useDefault := assign.Value.(*tree.DefaultVal); useDefault {
+			value, err = ses.sessionSysVarDefault(execCtx.reqCtx, "transaction_read_only")
+		} else {
+			value, err = getExprValueWithPrepareMeta(assign.Value, ses, execCtx, preparedExpression, nil)
+		}
+		if err != nil {
+			return err
+		}
+		nextMode, err = nextTransactionReadOnlyMode(execCtx.reqCtx, assign.Name, value)
+		if err != nil {
+			return err
+		}
+	}
+	for _, assign := range assignments {
+		if assign.SetsNextTransactionReadOnly() {
+			continue
+		}
 		_, useDefault := assign.Value.(*tree.DefaultVal)
 		if assign.SetNames {
 			var charset string
@@ -1013,6 +1039,7 @@ func doSetVar(
 			ses.hasSessionDefault.Store(true)
 		}
 	}
+	execCtx.txnOpt.nextAccessMode = nextMode
 	return nil
 }
 
@@ -4397,6 +4424,19 @@ func executeStmtWithWorkspace(ses FeSession,
 			return err
 		}
 	}
+	th := ses.GetTxnHandler()
+	var setsNextMode bool
+	if client, ok := ses.(*Session); ok {
+		setsNextMode, err = setsNextTransactionReadOnly(client, execCtx)
+		if err != nil {
+			return err
+		}
+		if setsNextMode {
+			if err = th.checkNextTransactionAccessMode(execCtx.reqCtx); err != nil {
+				return err
+			}
+		}
+	}
 	var autocommit bool
 	var finishMaxExecutionTimer func(error) error
 	finishTxn := true
@@ -4421,6 +4461,9 @@ func executeStmtWithWorkspace(ses FeSession,
 		}
 		if finishTxn {
 			err = finishTxnFunc(ses, err, execCtx)
+		}
+		if mode := execCtx.txnOpt.nextAccessMode; setsNextMode && err == nil && mode != tree.ACCESS_MODE_NONE {
+			th.setNextTransactionAccessMode(mode)
 		}
 	}()
 
@@ -4470,7 +4513,10 @@ func executeStmtWithWorkspace(ses FeSession,
 	}
 
 	execCtx.txnOpt.autoCommit = autocommit
-	err = ses.GetTxnHandler().Create(execCtx)
+	// Scalar SET expressions and prepared execution use a workspace. That
+	// workspace is private to SET and must leave the next mode pending.
+	execCtx.txnOpt.forNextAccessModeSet = setsNextMode
+	err = th.Create(execCtx)
 	if err != nil {
 		return err
 	}

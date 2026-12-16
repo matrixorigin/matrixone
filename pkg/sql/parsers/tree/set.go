@@ -14,7 +14,10 @@
 
 package tree
 
-import "fmt"
+import (
+	"fmt"
+	"strings"
+)
 
 type SetVar struct {
 	statementImpl
@@ -48,11 +51,22 @@ func NewSetVar(a []*VarAssignmentExpr) *SetVar {
 	}
 }
 
+type TransactionScope int
+
+const (
+	TransactionScopeSession TransactionScope = iota
+	TransactionScopeGlobal
+	TransactionScopeNext
+)
+
 // for variable = expr
 type VarAssignmentExpr struct {
 	NodeFormatter
-	System   bool
-	Global   bool
+	System bool
+	Global bool
+	// TxnScope preserves the distinction between an unqualified @@ assignment
+	// and a session assignment for transaction characteristics.
+	TxnScope TransactionScope
 	SetNames bool
 	Name     string
 	Value    Expr
@@ -62,6 +76,8 @@ type VarAssignmentExpr struct {
 func (node *VarAssignmentExpr) Format(ctx *FmtCtx) {
 	if node.Global {
 		ctx.WriteString("global ")
+	} else if node.SetsNextTransactionReadOnly() {
+		ctx.WriteString("@@")
 	}
 	ctx.WriteString(node.Name)
 	ctx.WriteString(" =")
@@ -76,13 +92,23 @@ func (node *VarAssignmentExpr) Format(ctx *FmtCtx) {
 }
 
 func NewVarAssignmentExpr(s bool, g bool, n string, v Expr, r Expr) *VarAssignmentExpr {
+	scope := TransactionScopeSession
+	if g {
+		scope = TransactionScopeGlobal
+	}
 	return &VarAssignmentExpr{
 		System:   s,
 		Global:   g,
+		TxnScope: scope,
 		Name:     n,
 		Value:    v,
 		Reserved: r,
 	}
+}
+
+func (node *VarAssignmentExpr) SetsNextTransactionReadOnly() bool {
+	return node.System && !node.Global && node.TxnScope == TransactionScopeNext &&
+		(strings.EqualFold(node.Name, "transaction_read_only") || strings.EqualFold(node.Name, "tx_read_only"))
 }
 
 type SetDefaultRoleType int

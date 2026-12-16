@@ -5638,6 +5638,40 @@ func TestLimitByRankOptionStructure(t *testing.T) {
 	require.Equal(t, "2", stmt.(*tree.Select).RankOption.Option["nprobe"])
 }
 
+func TestTxnReadOnlyAssignmentScope(t *testing.T) {
+	for _, tc := range []struct {
+		lhs   string
+		scope tree.TransactionScope
+	}{
+		{"@@transaction_read_only", tree.TransactionScopeNext},
+		{"@@TX_READ_ONLY", tree.TransactionScopeNext},
+		{"transaction_read_only", tree.TransactionScopeSession},
+		{"session transaction_read_only", tree.TransactionScopeSession},
+		{"local transaction_read_only", tree.TransactionScopeSession},
+		{"@@session.transaction_read_only", tree.TransactionScopeSession},
+		{"@@local.transaction_read_only", tree.TransactionScopeSession},
+		{"global transaction_read_only", tree.TransactionScopeGlobal},
+		{"persist transaction_read_only", tree.TransactionScopeGlobal},
+		{"@@global.transaction_read_only", tree.TransactionScopeGlobal},
+	} {
+		t.Run(tc.lhs, func(t *testing.T) {
+			stmt, err := ParseOne(t.Context(), "set "+tc.lhs+" = 1", 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+			a := stmt.(*tree.SetVar).Assignments[0]
+			require.Equal(t, tc.scope, a.TxnScope)
+			require.Equal(t, tc.scope == tree.TransactionScopeNext, a.SetsNextTransactionReadOnly())
+			if a.SetsNextTransactionReadOnly() {
+				reparsed, err := ParseOne(t.Context(), tree.String(stmt, dialect.MYSQL), 1)
+				require.NoError(t, err)
+				defer reparsed.Free()
+				require.True(t, reparsed.(*tree.SetVar).Assignments[0].SetsNextTransactionReadOnly())
+			}
+		})
+	}
+
+}
+
 func TestSetNamesCollateDefault(t *testing.T) {
 	for _, tc := range []struct {
 		sql  string

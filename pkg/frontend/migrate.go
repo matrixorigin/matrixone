@@ -256,7 +256,7 @@ func migrationSetAssignments(sv *tree.SetVar) ([]*tree.VarAssignmentExpr, error)
 		if !assign.SetNames && (!assign.System || assign.Global) {
 			continue
 		}
-		if !migrationReplayableSetValue(assign.Value) ||
+		if assign.SetsNextTransactionReadOnly() || !migrationReplayableSetValue(assign.Value) ||
 			(assign.Reserved != nil && !migrationReplayableSetValue(assign.Reserved)) {
 			return nil, moerr.GetOkExpectedNotSafeToStartTransfer()
 		}

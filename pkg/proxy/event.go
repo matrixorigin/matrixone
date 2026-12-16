@@ -136,7 +136,7 @@ func makeEvent(msg []byte, b *msgBuf) (IEvent, bool) {
 				case *tree.SetVar:
 					hasSet = true
 					for _, a := range st.Assignments {
-						if a.System && !a.Global {
+						if a.System && !a.Global && !a.SetsNextTransactionReadOnly() {
 							unsupported = true
 						}
 					}
@@ -159,6 +159,14 @@ func makeEvent(msg []byte, b *msgBuf) (IEvent, bool) {
 		case *tree.Kill:
 			return makeKillEvent(sql, s.ConnectionId), true
 		case *tree.SetVar:
+			for _, a := range s.Assignments {
+				if a.SetsNextTransactionReadOnly() {
+					if len(s.Assignments) == 1 {
+						return makeSetVarEvent(""), false
+					}
+					return unsupportedSetEvent(), false
+				}
+			}
 			// This event should be sent to dst, so return false,
 			return makeSetVarEvent(sql), false
 		case *tree.UpgradeStatement:
@@ -194,7 +202,7 @@ func sessionAccessModeSQL(stmt tree.Statement) string {
 	case *tree.SetVar:
 		if len(st.Assignments) == 1 {
 			a := st.Assignments[0]
-			if a.System && !a.Global && strings.EqualFold(a.Name, "transaction_read_only") {
+			if a.System && !a.Global && !a.SetsNextTransactionReadOnly() && strings.EqualFold(a.Name, "transaction_read_only") {
 				if n, ok := a.Value.(*tree.NumVal); ok && (n.String() == "1" || n.String() == "0") {
 					return prefix + n.String()
 				}

@@ -177,6 +177,10 @@ type FeTxnOption struct {
 	//byRollback denotes the txn rolled back by the ROLLBACK.
 	//or error types that need to roll back the whole txn.
 	byRollback bool
+	// A SET of a one-shot mode can use a workspace for expression evaluation.
+	// Its workspace always ends with SET and leaves the pending mode intact.
+	forNextAccessModeSet bool
+	nextAccessMode       tree.AccessModeType
 }
 
 func (opt *FeTxnOption) Close() {
@@ -184,6 +188,8 @@ func (opt *FeTxnOption) Close() {
 	opt.autoCommit = true
 	opt.byCommit = false
 	opt.byRollback = false
+	opt.forNextAccessModeSet = false
+	opt.nextAccessMode = tree.ACCESS_MODE_NONE
 }
 
 const (
@@ -316,7 +322,11 @@ func (th *TxnHandler) create(execCtx *ExecCtx, inherited *bool) error {
 	// check BEGIN stmt
 	if execCtx.txnOpt.byBegin || !th.inActiveTxnUnsafe() {
 		//commit existed txn anyway
-		readOnly := txnAccessMode(execCtx.ses, execCtx.stmt, th.nextAccessMode)
+		nextMode := tree.ACCESS_MODE_NONE
+		if !execCtx.txnOpt.forNextAccessModeSet {
+			nextMode = th.nextAccessMode
+		}
+		readOnly := txnAccessMode(execCtx.ses, execCtx.stmt, nextMode)
 		if inherited != nil {
 			readOnly = *inherited
 		}
@@ -325,7 +335,9 @@ func (th *TxnHandler) create(execCtx *ExecCtx, inherited *bool) error {
 			return err
 		}
 		th.txnReadOnly = readOnly
-		th.nextAccessMode = tree.ACCESS_MODE_NONE
+		if !execCtx.txnOpt.forNextAccessModeSet {
+			th.nextAccessMode = tree.ACCESS_MODE_NONE
+		}
 		resetBits(&th.serverStatus, defaultServerStatus)
 		resetBits(&th.optionBits, defaultOptionBits)
 		setBits(&th.serverStatus, uint32(SERVER_STATUS_IN_TRANS))
@@ -585,7 +597,7 @@ func (th *TxnHandler) Commit(execCtx *ExecCtx) error {
 	*/
 	if !bitsIsSet(th.optionBits, OPTION_BEGIN|OPTION_NOT_AUTOCOMMIT) ||
 		th.inActiveTxnUnsafe() && NeedToBeCommittedInActiveTransaction(execCtx.stmt) ||
-		execCtx.txnOpt.byCommit {
+		execCtx.txnOpt.forNextAccessModeSet || execCtx.txnOpt.byCommit {
 		execCtx.ses.EnterFPrint(FPCommitBeforeCommitUnsafe)
 		defer execCtx.ses.ExitFPrint(FPCommitBeforeCommitUnsafe)
 		err = th.commitUnsafe(execCtx)
@@ -751,7 +763,7 @@ func (th *TxnHandler) rollback(
 	// implicit-commit statement, or when the error policy requires it.
 	if !bitsIsSet(th.optionBits, OPTION_BEGIN|OPTION_NOT_AUTOCOMMIT) ||
 		th.inActiveTxnUnsafe() && NeedToBeCommittedInActiveTransaction(execCtx.stmt) ||
-		execCtx.txnOpt.byRollback {
+		execCtx.txnOpt.forNextAccessModeSet || execCtx.txnOpt.byRollback {
 		execCtx.ses.EnterFPrint(FPRollbackUnsafe1)
 		defer execCtx.ses.ExitFPrint(FPRollbackUnsafe1)
 		//Case1.1: autocommit && not_begin

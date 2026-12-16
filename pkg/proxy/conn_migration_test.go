@@ -557,6 +557,10 @@ func TestReviewReadOnlyMigration(t *testing.T) {
 		"SET SESSION transaction_read_only=1; SET SESSION transaction_read_only=0": "0",
 		"SET SESSION TRANSACTION READ WRITE":                                       "0",
 		"SET TRANSACTION READ ONLY; SELECT 1":                                      "",
+		"SET @@transaction_read_only=1":                                            "",
+		"SET @@tx_read_only=0":                                                     "",
+		"SET @@transaction_read_only=1; BEGIN; COMMIT":                             "",
+		"SET @@session.transaction_read_only=1":                                    "1",
 		"SET @transaction_read_only=1; SELECT 1":                                   "",
 		"SET GLOBAL transaction_read_only=1; SELECT 1":                             "",
 	} {

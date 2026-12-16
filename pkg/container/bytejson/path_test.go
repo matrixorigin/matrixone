@@ -109,6 +109,28 @@ func TestValid(t *testing.T) {
 		}
 	}
 }
+func TestQuotedJSONPathEscapes(t *testing.T) {
+	for path, key := range map[string]string{
+		`$."a\/b"`:         "a/b",
+		`$."a\"b"`:         `a"b`,
+		`$."a\\b"`:         `a\b`,
+		`$."\u0061\/b"`:    "a/b",
+		`$."\uD83D\uDE00"`: "😀",
+		`$.\u0061`:         "a",
+	} {
+		t.Run(path, func(t *testing.T) {
+			parsed, err := ParseJsonPath(path)
+			require.NoError(t, err)
+			require.Len(t, parsed.paths, 1)
+			require.Equal(t, key, parsed.paths[0].key)
+		})
+	}
+	for _, path := range []string{`$."a\xb"`, "$.\"a\nb\"", `$."a\/b`, `$.a\/b`} {
+		_, err := ParseJsonPath(path)
+		require.Error(t, err, path)
+	}
+}
+
 func TestStar(t *testing.T) {
 	var kases = []struct {
 		path string
