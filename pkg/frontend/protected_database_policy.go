@@ -17,12 +17,10 @@ package frontend
 import (
 	"context"
 	"fmt"
-	"math"
 	"strconv"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
-	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
@@ -110,63 +108,13 @@ func prepareProtectedPolicyCertificate(ctx context.Context, ses *Session, bh Bac
 	return proof, true
 }
 
-func protectedPolicyEngine(storage engine.Engine) engine.Engine {
-	for {
-		entire, ok := storage.(*engine.EntireEngine)
-		if !ok {
-			return storage
-		}
-		if entire == nil {
-			return nil
-		}
-		storage = entire.Engine
-	}
-}
-
-// protectedPolicyFrontier orders authorization after completed policy updates.
-// The HLC upper-bound fallback is the same rolling-upgrade mechanism used for
-// the role-grant graph when a TN does not support an ordered logtail barrier.
 func protectedPolicyFrontier(ctx context.Context, ses *Session) (timestamp.Timestamp, error) {
-	if err := ctx.Err(); err != nil {
-		return timestamp.Timestamp{}, context.Cause(ctx)
+	service := ses.GetService()
+	pu := getPu(service)
+	if pu == nil {
+		return timestamp.Timestamp{}, moerr.NewInternalError(ctx, "missing service for committed read")
 	}
-	pu := getPu(ses.GetService())
-	if pu == nil || pu.StorageEngine == nil {
-		return timestamp.Timestamp{}, moerr.NewInternalError(ctx, "missing storage engine for protected database policy")
-	}
-	eng := protectedPolicyEngine(pu.StorageEngine)
-	peerAvailable := false
-	if eng != nil {
-		if barrier, ok := eng.(engine.PeerLogtailReadBarrier); ok {
-			peerAvailable = true
-			frontier, supported, err := barrier.AcquirePeerLogtailReadBarrier(ctx)
-			if err != nil {
-				return timestamp.Timestamp{}, err
-			}
-			if supported && frontier.IsEmpty() {
-				return timestamp.Timestamp{}, moerr.NewInternalError(ctx, "empty protected database policy frontier")
-			}
-			if supported {
-				return frontier, nil
-			}
-		}
-	}
-	rt := moruntime.ServiceRuntime(ses.GetService())
-	if rt == nil || rt.Clock() == nil || rt.Clock().MaxOffset() < 0 {
-		return timestamp.Timestamp{}, moerr.NewInternalError(ctx, "invalid transaction clock for protected database policy")
-	}
-	if !peerAvailable {
-		if value, ok := rt.GetGlobalVariables(moruntime.MOProtocolVersion); ok {
-			if version, valid := value.(int64); valid && version >= defines.MORPCVersion11 {
-				return timestamp.Timestamp{}, moerr.NewInternalError(ctx, "protected database policy peer barrier is unavailable")
-			}
-		}
-	}
-	_, upper := rt.Clock().Now()
-	if upper.PhysicalTime < 0 || upper.PhysicalTime == math.MaxInt64 {
-		return timestamp.Timestamp{}, moerr.NewInternalError(ctx, "protected database policy timestamp overflow")
-	}
-	return timestamp.Timestamp{PhysicalTime: upper.PhysicalTime + 1}, nil
+	return engine.CommittedReadFrontier(ctx, service, pu.StorageEngine)
 }
 
 func protectedPolicyReadSnapshot(ctx context.Context, ses *Session, min timestamp.Timestamp) (timestamp.Timestamp, error) {
@@ -181,7 +129,7 @@ func protectedPolicyReadSnapshot(ctx context.Context, ses *Session, min timestam
 }
 
 func waitProtectedPolicySnapshot(ctx context.Context, ses *Session, min timestamp.Timestamp) (timestamp.Timestamp, error) {
-	storage := protectedPolicyEngine(getPu(ses.GetService()).StorageEngine)
+	storage := engine.UnwrapEntireEngine(getPu(ses.GetService()).StorageEngine)
 	waiter, ok := storage.(engine.LogtailAppliedSnapshot)
 	if !ok {
 		return timestamp.Timestamp{}, moerr.NewInternalError(ctx, "current logtail snapshot is unavailable for protected database policy")
@@ -205,7 +153,7 @@ func protectedPolicyCachedSnapshot(ctx context.Context, ses *Session, cached pro
 		cached.dependency[0].DatabaseID != catalog.MO_CATALOG_ID || cached.dependency[0].TableID == 0 {
 		return timestamp.Timestamp{}, false, nil
 	}
-	storage := protectedPolicyEngine(getPu(ses.GetService()).StorageEngine)
+	storage := engine.UnwrapEntireEngine(getPu(ses.GetService()).StorageEngine)
 	reader, ok := storage.(engine.PeerTableReadSnapshot)
 	if !ok {
 		return timestamp.Timestamp{}, false, nil

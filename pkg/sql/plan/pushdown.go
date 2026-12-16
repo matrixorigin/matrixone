@@ -290,49 +290,28 @@ func (builder *QueryBuilder) pushdownFilters(nodeID int32, filters []*plan.Expr,
 			getJoinSideForPushdown = getJoinSideWithOuterScope
 		}
 
+		if node.JoinType == plan.Node_LEFT {
+			for _, filter := range filters {
+				if builder.rejectsNullExtendedRightSide(node, filter, leftTags, rightTags, separateNonEquiConds) {
+					node.JoinType = plan.Node_INNER
+					break
+				}
+			}
+		}
+
+		var leftPushdown, rightPushdown []*plan.Expr
 		if node.JoinType == plan.Node_INNER {
 			for _, cond := range node.OnList {
 				filters = append(filters, splitPlanConjunction(applyDistributivity(builder.GetContext(), cond))...)
 			}
-
 			node.OnList = nil
-		}
-
-		var leftPushdown, rightPushdown []*plan.Expr
-		var turnInner bool
-
-		joinSides := make([]int8, len(filters))
-
-		for i, filter := range filters {
-			joinSides[i] = getJoinSideForPushdown(filter, leftTags, rightTags, markTag)
-			if builder.rejectsNullExtendedRightSide(node, filter, leftTags, rightTags, separateNonEquiConds) {
-				for _, cond := range node.OnList {
-					filters = append(filters, splitPlanConjunction(applyDistributivity(builder.GetContext(), cond))...)
-				}
-
-				node.JoinType = plan.Node_INNER
-				node.OnList = nil
-				turnInner = true
-
-				break
-			}
-
-			// TODO: FULL OUTER join should be handled here. However we don't have FULL OUTER join now.
-		}
-
-		if turnInner {
-			joinSides = make([]int8, len(filters))
-
-			for i, filter := range filters {
-				joinSides[i] = getJoinSideForPushdown(filter, leftTags, rightTags, markTag)
-			}
 		} else if node.JoinType == plan.Node_LEFT {
 			var newOnList []*plan.Expr
 			for _, cond := range node.OnList {
 				conj := splitPlanConjunction(applyDistributivity(builder.GetContext(), cond))
 				for _, conjElem := range conj {
 					side := getJoinSideForPushdown(conjElem, leftTags, rightTags, markTag)
-					if side&JoinSideLeft == 0 {
+					if side&JoinSideLeft == 0 && !evaluationCountMatters(conjElem) {
 						rightPushdown = append(rightPushdown, conjElem)
 					} else {
 						newOnList = append(newOnList, conjElem)
@@ -342,6 +321,20 @@ func (builder *QueryBuilder) pushdownFilters(nodeID int32, filters []*plan.Expr,
 
 			node.OnList = newOnList
 		}
+
+		// A join may drop or multiply input rows. Keep non-repeatable predicates
+		// on the joined rows, before deriving or copying any input filters.
+		var postJoin []*plan.Expr
+		joinSides := make([]int8, 0, len(filters))
+		for _, filter := range filters {
+			if evaluationCountMatters(filter) {
+				postJoin = append(postJoin, filter)
+				continue
+			}
+			filters[len(joinSides)] = filter
+			joinSides = append(joinSides, getJoinSideForPushdown(filter, leftTags, rightTags, markTag))
+		}
+		filters = filters[:len(joinSides)]
 
 		if !separateNonEquiConds {
 			var extraFilters []*plan.Expr
@@ -464,13 +457,13 @@ func (builder *QueryBuilder) pushdownFilters(nodeID int32, filters []*plan.Expr,
 				}
 			}
 
-		case plan.Node_LEFT, plan.Node_SEMI, plan.Node_ANTI, plan.Node_SINGLE:
+		case plan.Node_SEMI, plan.Node_ANTI, plan.Node_SINGLE:
 			if len(node.OnList) > 0 {
 				var newOnList []*plan.Expr
 
 				for _, cond := range node.OnList {
 					joinSide := getJoinSideForPushdown(cond, leftTags, rightTags, markTag)
-					if joinSide == JoinSideRight {
+					if joinSide == JoinSideRight && !evaluationCountMatters(cond) {
 						rightPushdown = append(rightPushdown, cond)
 					} else {
 						newOnList = append(newOnList, cond)
@@ -519,6 +512,8 @@ func (builder *QueryBuilder) pushdownFilters(nodeID int32, filters []*plan.Expr,
 				}
 			}
 		}
+
+		cantPushdown = append(cantPushdown, postJoin...)
 
 		wrapChildFilters := func(childID int32, childFilters []*plan.Expr, childTags map[int32]bool) int32 {
 			var filtersForChild []*plan.Expr
@@ -710,7 +705,7 @@ func (builder *QueryBuilder) rejectsNullExtendedRightSide(
 	if separateNonEquiConds {
 		joinSide = getJoinSideWithOuterScope
 	}
-	if joinSide(filter, leftTags, rightTags, 0) != JoinSideRight {
+	if joinSide(filter, leftTags, rightTags, 0) != JoinSideRight || evaluationCountMatters(filter) {
 		return false
 	}
 	if f := filter.GetF(); f != nil {

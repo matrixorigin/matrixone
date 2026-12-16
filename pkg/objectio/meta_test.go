@@ -46,11 +46,13 @@ func TestDedupLoadCleansUpAfterPanic(t *testing.T) {
 	key[0] = 1
 	started := make(chan struct{})
 	release := make(chan struct{})
-	panicDone := make(chan any, 1)
+	ownerDone := make(chan struct{})
+	var panicValue any
 
 	go func() {
 		defer func() {
-			panicDone <- recover()
+			panicValue = recover()
+			close(ownerDone)
 		}()
 		_, _ = dedupLoad(context.Background(), key, func() ([]byte, error) {
 			close(started)
@@ -60,20 +62,9 @@ func TestDedupLoadCleansUpAfterPanic(t *testing.T) {
 	}()
 
 	<-started
-	waiterDone := make(chan error, 1)
-	go func() {
-		_, err := dedupLoad(context.Background(), key, func() ([]byte, error) {
-			return nil, errors.New("unexpected waiter load")
-		})
-		waiterDone <- err
-	}()
-
-	time.Sleep(10 * time.Millisecond)
-	close(release)
-	assert.Equal(t, "boom", <-panicDone)
-	err := <-waiterDone
-	assert.Error(t, err)
-	assert.Contains(t, err.Error(), "dedup load did not complete")
+	_, err := runDedupLoadWaiter(t, key, release, ownerDone)
+	assert.Equal(t, "boom", panicValue)
+	assert.ErrorContains(t, err, "dedup load did not complete")
 
 	metaLoadMu.Lock()
 	_, ok := metaLoadCalls[key]
@@ -98,13 +89,11 @@ func TestDedupLoadWaiterGetsSuccessfulOwnerValue(t *testing.T) {
 	key[0] = 8
 	started := make(chan struct{})
 	release := make(chan struct{})
-	waiterDone := make(chan struct {
-		val []byte
-		err error
-	}, 1)
-
+	ownerDone := make(chan struct{})
+	var ownerErr error
 	go func() {
-		_, _ = dedupLoad(context.Background(), key, func() ([]byte, error) {
+		defer close(ownerDone)
+		_, ownerErr = dedupLoad(context.Background(), key, func() ([]byte, error) {
 			close(started)
 			<-release
 			return []byte("ok"), nil
@@ -112,21 +101,33 @@ func TestDedupLoadWaiterGetsSuccessfulOwnerValue(t *testing.T) {
 	}()
 	<-started
 
+	value, err := runDedupLoadWaiter(t, key, release, ownerDone)
+	assert.NoError(t, ownerErr)
+	assert.NoError(t, err)
+	assert.Equal(t, []byte("ok"), value)
+}
+
+// A late caller could become a new loader after a panic or hit the cache
+// after success. Release the owner only after this caller joins its load.
+func runDedupLoadWaiter(t *testing.T, key mataCacheKey, release chan<- struct{}, ownerDone <-chan struct{}) ([]byte, error) {
+	t.Helper()
+	waiterCtx, cancelWaiter := newDedupLoadWaiterContext()
+	defer cancelWaiter()
+	waiterDone := make(chan struct{})
+	var value []byte
+	var err error
 	go func() {
-		v, err := dedupLoad(context.Background(), key, func() ([]byte, error) {
+		defer close(waiterDone)
+		value, err = dedupLoad(waiterCtx, key, func() ([]byte, error) {
 			return nil, errors.New("unexpected waiter load")
 		})
-		waiterDone <- struct {
-			val []byte
-			err error
-		}{v, err}
 	}()
-
-	time.Sleep(10 * time.Millisecond)
-	close(release)
-	result := <-waiterDone
-	assert.NoError(t, result.err)
-	assert.Equal(t, []byte("ok"), result.val)
+	releaseOwner := func() { close(release) }
+	waitForDedupLoadWaiterAdmission(t, waiterCtx, waiterDone, ownerDone, releaseOwner, cancelWaiter)
+	releaseOwner()
+	<-ownerDone
+	<-waiterDone
+	return value, err
 }
 
 func TestDedupLoadWaiterTimeoutWhileOwnerStillLoading(t *testing.T) {
