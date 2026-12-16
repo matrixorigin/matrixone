@@ -41,26 +41,31 @@ func TestIssue34636AccountRestorePublications(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
 	defer cancel()
-	open := func(t *testing.T, index int, user string) *sql.DB {
+	publisherCN, err := cluster.GetCNService(0)
+	require.NoError(t, err)
+	subscriberCN, err := cluster.GetCNService(1)
+	require.NoError(t, err)
+	open := func(t *testing.T, cn embed.ServiceOperator, user string) *sql.DB {
 		t.Helper()
-		cn, err := cluster.GetCNService(index)
-		require.NoError(t, err)
 		db, err := sql.Open("mysql", fmt.Sprintf("%s:111@tcp(127.0.0.1:%d)/", user, cn.GetServiceConfig().CN.Frontend.Port))
 		require.NoError(t, err)
 		t.Cleanup(func() { require.NoError(t, db.Close()) })
 		return db
 	}
-	sys := open(t, 0, "dump")
+	sys := open(t, publisherCN, "dump")
 	require.NoError(t, waitSystemBootstrap(ctx, sys))
-	require.NoError(t, waitSystemBootstrap(ctx, open(t, 1, "dump")))
+	require.NoError(t, waitSystemBootstrap(ctx, open(t, subscriberCN, "dump")))
 
 	exec := func(t *testing.T, db *sql.DB, query string) {
 		t.Helper()
 		execSQLRequire(t, ctx, db, query)
 	}
-	account := func(t *testing.T, name string, cn int) *sql.DB {
+	account := func(t *testing.T, name string, cn embed.ServiceOperator) *sql.DB {
 		t.Helper()
 		exec(t, sys, "create account "+name+" admin_name 'admin' identified by '111'")
+		if cn == subscriberCN {
+			waitCrossCN(t, publisherCN, subscriberCN)
+		}
 		return open(t, cn, name+"#admin#accountadmin")
 	}
 	value := func(t *testing.T, db *sql.DB, table string, want int) {
@@ -110,15 +115,19 @@ func TestIssue34636AccountRestorePublications(t *testing.T) {
 	for _, variant := range []string{"snapshot", "pitr", "self_pitr", "cluster_snapshot"} {
 		t.Run(variant, func(t *testing.T) {
 			pubName, subName := "pub_34636_"+variant, "sub_34636_"+variant
-			pub, sub := account(t, pubName, 0), account(t, subName, 1)
+			pub, sub := account(t, pubName, publisherCN), account(t, subName, subscriberCN)
 			exec(t, pub, "create database d")
 			exec(t, pub, "create table d.t(id int primary key)")
 			exec(t, pub, "insert into d.t values (1)")
 			exec(t, pub, "create publication p database d account "+subName)
+			waitCrossCN(t, publisherCN, subscriberCN)
 			exec(t, sub, "create database sd from "+pubName+" publication p")
+			waitCrossCN(t, subscriberCN, publisherCN)
 			value(t, sub, "sd.t", 1)
 			exec(t, pub, "create publication q database d query (select id + 100 as id from t) account "+subName)
+			waitCrossCN(t, publisherCN, subscriberCN)
 			exec(t, sub, "create database sq from "+pubName+" publication q")
+			waitCrossCN(t, subscriberCN, publisherCN)
 			value(t, sub, "sq.q", 101)
 
 			restore, restorer := "", sys
@@ -146,12 +155,14 @@ func TestIssue34636AccountRestorePublications(t *testing.T) {
 				restore = "restore account " + pubName + "{snapshot='cs_34636'}"
 			}
 			exec(t, pub, "update d.t set id = 9")
+			waitCrossCN(t, publisherCN, subscriberCN)
 			value(t, sub, "sq.q", 109)
 			if variant == "snapshot" {
 				currentID := publication(t, pub, pubName, "*", subName)
 				for _, barrier := range []string{"restore-before-view-metadata-lifecycle", "drop_database_after_table"} {
 					t.Run("kill/"+barrier, func(t *testing.T) {
 						killIssue34636Restore(t, ctx, sys, restore, barrier)
+						waitCrossCN(t, publisherCN, subscriberCN)
 						require.Equal(t, currentID, publication(t, pub, pubName, "*", subName))
 						value(t, pub, "d.t", 9)
 						status(t, sub, "sd", 0)
@@ -161,10 +172,12 @@ func TestIssue34636AccountRestorePublications(t *testing.T) {
 			}
 			exec(t, pub, "drop publication p")
 			exec(t, pub, "drop publication q")
+			waitCrossCN(t, publisherCN, subscriberCN)
 			status(t, sub, "sq", int(pubsub.SubStatusDeleted))
 			var id int
 			require.Error(t, sub.QueryRowContext(ctx, "select id from sq.q").Scan(&id))
 			exec(t, restorer, restore)
+			waitCrossCN(t, publisherCN, subscriberCN)
 			value(t, pub, "d.t", 1)
 			publication(t, pub, pubName, "*", subName)
 			status(t, sub, "sd", 0)
@@ -176,8 +189,8 @@ func TestIssue34636AccountRestorePublications(t *testing.T) {
 
 	t.Run("database identity and authorization", func(t *testing.T) {
 		const publisher, other, a, b = "pub_34636_scope", "pub_34636_other", "sub_34636_a", "sub_34636_b"
-		pub, otherPub := account(t, publisher, 0), account(t, other, 0)
-		subA, subB := account(t, a, 1), account(t, b, 1)
+		pub, otherPub := account(t, publisher, publisherCN), account(t, other, publisherCN)
+		subA, subB := account(t, a, subscriberCN), account(t, b, subscriberCN)
 		for _, db := range []*sql.DB{pub, otherPub} {
 			exec(t, db, "create database d")
 			exec(t, db, "create table d.t(id int primary key)")
@@ -186,10 +199,14 @@ func TestIssue34636AccountRestorePublications(t *testing.T) {
 		exec(t, pub, "create table d.private_t(id int primary key)")
 		exec(t, pub, "insert into d.private_t values (5)")
 		exec(t, pub, "create publication p database d table t account "+a)
+		waitCrossCN(t, publisherCN, subscriberCN)
 		exec(t, subA, "create database sd from "+publisher+" publication p")
+		waitCrossCN(t, subscriberCN, publisherCN)
 		exec(t, otherPub, "insert into d.t values (8)")
 		exec(t, otherPub, "create publication p database d account "+b)
+		waitCrossCN(t, publisherCN, subscriberCN)
 		exec(t, subB, "create database sd_other from "+other+" publication p")
+		waitCrossCN(t, subscriberCN, publisherCN)
 		otherID := publication(t, otherPub, other, "*", b)
 		exec(t, sys, "create snapshot scope_34636 for account "+publisher)
 
@@ -201,13 +218,16 @@ func TestIssue34636AccountRestorePublications(t *testing.T) {
 		exec(t, pub, "create table d.private_t(id int primary key)")
 		exec(t, pub, "insert into d.private_t values (7)")
 		exec(t, pub, "create publication p database d account "+a+", "+b)
+		waitCrossCN(t, publisherCN, subscriberCN)
 		exec(t, subB, "create database sd_b from "+publisher+" publication p")
+		waitCrossCN(t, subscriberCN, publisherCN)
 		priorID := publication(t, pub, publisher, "*", a+","+b)
 		value(t, subB, "sd_b.t", 9)
 		value(t, subB, "sd_b.private_t", 7)
 
 		for range 2 {
 			exec(t, sys, "restore account "+publisher+"{snapshot='scope_34636'}")
+			waitCrossCN(t, publisherCN, subscriberCN)
 			value(t, pub, "d.t", 1)
 			restoredID := publication(t, pub, publisher, "t", a)
 			require.NotEqual(t, priorID, restoredID)
@@ -225,15 +245,18 @@ func TestIssue34636AccountRestorePublications(t *testing.T) {
 		}
 
 		exec(t, subA, "drop database sd")
+		waitCrossCN(t, subscriberCN, publisherCN)
 		exec(t, sys, "restore account "+publisher+"{snapshot='scope_34636'}")
+		waitCrossCN(t, publisherCN, subscriberCN)
 		var count int
 		require.NoError(t, subA.QueryRowContext(ctx, "select count(*) from information_schema.schemata where schema_name = 'sd'").Scan(&count))
 		require.Zero(t, count)
 
 		exec(t, pub, "alter publication p account "+b)
 		exec(t, pub, "update d.t set id = 9")
+		waitCrossCN(t, publisherCN, subscriberCN)
 		exec(t, sys, "drop account "+a)
-		account(t, a, 1)
+		account(t, a, subscriberCN)
 		priorID = publication(t, pub, publisher, "t", b)
 		_, err := sys.ExecContext(ctx, "restore account "+publisher+"{snapshot='scope_34636'}")
 		require.ErrorContains(t, err, "cannot restore publication")
