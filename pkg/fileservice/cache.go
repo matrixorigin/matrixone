@@ -97,8 +97,6 @@ type CacheConfig struct {
 	MetricScope string `toml:"-" json:"-"`
 
 	enableDiskCacheForLocalFS bool // for testing only
-	// retirementRetryInterval is the disk cache's retirement retry interval; for testing only.
-	retirementRetryInterval time.Duration
 }
 
 // fileServiceCaches owns the cache resources constructed for one FileService.
@@ -207,8 +205,6 @@ func newFileServiceCaches(
 				objectSplit:       config.diskObjectSplit(),
 				memoryPrefetchMax: config.diskPrefetchMemoryMax(),
 				openFilesMax:      config.diskOpenFilesMax(),
-
-				retirementRetryInterval: config.retirementRetryInterval,
 			},
 		)
 		if err != nil {

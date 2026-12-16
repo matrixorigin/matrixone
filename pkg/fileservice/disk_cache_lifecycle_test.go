@@ -1852,15 +1852,9 @@ func TestCanceledDeletesBehindWaitingDeletesShareTheSweep(t *testing.T) {
 
 func newWriteCacheFS(t *testing.T, capacity int64) *S3FS {
 	t.Helper()
-	return newWriteCacheFSWithConfig(t, CacheConfig{DiskCapacity: ptrTo(toml.ByteSize(capacity))})
-}
-
-func newWriteCacheFSWithConfig(t *testing.T, config CacheConfig) *S3FS {
-	t.Helper()
 	ctx := context.Background()
-	config.DiskPath = ptrTo(t.TempDir())
 	fs, err := NewS3FS(ctx, ObjectStorageArguments{Name: "write-cache", Endpoint: "disk", Bucket: t.TempDir()},
-		config, nil, false, false)
+		CacheConfig{DiskPath: ptrTo(t.TempDir()), DiskCapacity: ptrTo(toml.ByteSize(capacity))}, nil, false, false)
 	require.NoError(t, err)
 	require.NotNil(t, fs.diskCache)
 	<-fs.diskCache.load.done
@@ -2120,11 +2114,7 @@ func TestRemovalsPastTheBoundCountOnlyTakenPublications(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			const extra = 64
 			ctx := context.Background()
-			// No retirement retry: its removal would take a slot of the fill below.
-			fs := newWriteCacheFSWithConfig(t, CacheConfig{
-				DiskCapacity:            ptrTo(toml.ByteSize(64 << 20)),
-				retirementRetryInterval: time.Hour,
-			})
+			fs := newWriteCacheFS(t, 64<<20)
 			d := fs.diskCache
 			release := make(chan struct{})
 			var once sync.Once
@@ -2163,16 +2153,31 @@ func TestRemovalsPastTheBoundCountOnlyTakenPublications(t *testing.T) {
 					return n == extra
 				}, 10*time.Second, time.Millisecond)
 			}
-			// Fill the removal queue.
+			// Fill the removal queue. A retirement retry queued meanwhile takes a slot; the
+			// delete that then finds the queue full queues the sweep once its context ends.
 			for i := 0; i < publisherQueueSize; i++ {
-				require.NoError(t, fs.Delete(ctx, fmt.Sprintf("r%d", i)))
+				fctx, cancel := context.WithTimeout(ctx, diskCacheLifecycleTestTimeout)
+				require.NoError(t, fs.Delete(fctx, fmt.Sprintf("r%d", i)))
+				cancel()
 			}
-			queued := func() int {
+			queuedLen := func() int {
 				d.pub.mu.Lock()
 				defer d.pub.mu.Unlock()
 				return d.pub.mu.queued.Len()
 			}
-			require.Equal(t, publisherQueueSize, queued())
+			// queued counts the queued removals of deletes and the sweep.
+			queued := func() int {
+				d.pub.mu.Lock()
+				defer d.pub.mu.Unlock()
+				n := 0
+				for e := d.pub.mu.queued.Front(); e != nil; e = e.Next() {
+					if q := e.Value.(*publication); q.sweep || q.job.kind == rangeDeleteJobKind {
+						n++
+					}
+				}
+				return n
+			}
+			require.GreaterOrEqual(t, queuedLen(), publisherQueueSize)
 			// Deletes whose context ends while the queue is full.
 			for i := 0; i < extra; i++ {
 				name := fmt.Sprintf("p%d", i)
