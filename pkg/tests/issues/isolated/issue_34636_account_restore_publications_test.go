@@ -117,25 +117,32 @@ func TestIssue34636AccountRestorePublications(t *testing.T) {
 		return pubID
 	}
 
-	for _, variant := range []string{"snapshot", "pitr", "self_pitr", "cluster_snapshot"} {
+	// Only publishers are restored. Distinct aliases and values expose cross-publisher reads.
+	const subName = "sub_34636_restore"
+	setupCtx, cancelSetup := context.WithTimeout(t.Context(), sqlTimeout)
+	sub := account(t, setupCtx, subName, subscriberCN)
+	cancelSetup()
+	for i, variant := range []string{"snapshot", "pitr", "self_pitr", "cluster_snapshot"} {
 		t.Run(variant, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), sqlTimeout)
 			defer cancel()
-			pubName, subName := "pub_34636_"+variant, "sub_34636_"+variant
-			pub, sub := account(t, ctx, pubName, publisherCN), account(t, ctx, subName, subscriberCN)
+			pubName := "pub_34636_" + variant
+			pub := account(t, ctx, pubName, publisherCN)
+			sd, sq := "sd_"+variant, "sq_"+variant
+			initial := i + 1
 			exec(t, ctx, pub, "create database d")
 			exec(t, ctx, pub, "create table d.t(id int primary key)")
-			exec(t, ctx, pub, "insert into d.t values (1)")
+			exec(t, ctx, pub, fmt.Sprintf("insert into d.t values (%d)", initial))
 			exec(t, ctx, pub, "create publication p database d account "+subName)
 			waitCrossCN(t, publisherCN, subscriberCN)
-			exec(t, ctx, sub, "create database sd from "+pubName+" publication p")
+			exec(t, ctx, sub, "create database "+sd+" from "+pubName+" publication p")
 			waitCrossCN(t, subscriberCN, publisherCN)
-			value(t, ctx, sub, "sd.t", 1)
+			value(t, ctx, sub, sd+".t", initial)
 			exec(t, ctx, pub, "create publication q database d query (select id + 100 as id from t) account "+subName)
 			waitCrossCN(t, publisherCN, subscriberCN)
-			exec(t, ctx, sub, "create database sq from "+pubName+" publication q")
+			exec(t, ctx, sub, "create database "+sq+" from "+pubName+" publication q")
 			waitCrossCN(t, subscriberCN, publisherCN)
-			value(t, ctx, sub, "sq.q", 101)
+			value(t, ctx, sub, sq+".q", initial+100)
 
 			restore, restorer := "", sys
 			switch variant {
@@ -163,7 +170,7 @@ func TestIssue34636AccountRestorePublications(t *testing.T) {
 			}
 			exec(t, ctx, pub, "update d.t set id = 9")
 			waitCrossCN(t, publisherCN, subscriberCN)
-			value(t, ctx, sub, "sq.q", 109)
+			value(t, ctx, sub, sq+".q", 109)
 			if variant == "snapshot" {
 				currentID := publication(t, ctx, pub, pubName, "*", subName)
 				for _, barrier := range []string{"restore-before-view-metadata-lifecycle", "drop_database_after_table"} {
@@ -172,25 +179,25 @@ func TestIssue34636AccountRestorePublications(t *testing.T) {
 						waitCrossCN(t, publisherCN, subscriberCN)
 						require.Equal(t, currentID, publication(t, ctx, pub, pubName, "*", subName))
 						value(t, ctx, pub, "d.t", 9)
-						status(t, ctx, sub, "sd", 0)
-						value(t, ctx, sub, "sd.t", 9)
+						status(t, ctx, sub, sd, 0)
+						value(t, ctx, sub, sd+".t", 9)
 					})
 				}
 			}
 			exec(t, ctx, pub, "drop publication p")
 			exec(t, ctx, pub, "drop publication q")
 			waitCrossCN(t, publisherCN, subscriberCN)
-			status(t, ctx, sub, "sq", int(pubsub.SubStatusDeleted))
+			status(t, ctx, sub, sq, int(pubsub.SubStatusDeleted))
 			var id int
-			require.Error(t, sub.QueryRowContext(ctx, "select id from sq.q").Scan(&id))
+			require.Error(t, sub.QueryRowContext(ctx, "select id from "+sq+".q").Scan(&id))
 			exec(t, ctx, restorer, restore)
 			waitCrossCN(t, publisherCN, subscriberCN)
-			value(t, ctx, pub, "d.t", 1)
+			value(t, ctx, pub, "d.t", initial)
 			publication(t, ctx, pub, pubName, "*", subName)
-			status(t, ctx, sub, "sd", 0)
-			value(t, ctx, sub, "sd.t", 1)
-			status(t, ctx, sub, "sq", int(pubsub.SubStatusNormal))
-			value(t, ctx, sub, "sq.q", 101)
+			status(t, ctx, sub, sd, 0)
+			value(t, ctx, sub, sd+".t", initial)
+			status(t, ctx, sub, sq, int(pubsub.SubStatusNormal))
+			value(t, ctx, sub, sq+".q", initial+100)
 		})
 	}
 
