@@ -93,6 +93,7 @@ func NewQueryBuilder(queryType plan.Query_StatementType, ctx CompilerContext, is
 	// FUBAR.
 
 	var mysqlCompatible bool
+	var noUnsignedSubtraction bool
 
 	mode, err := ctx.ResolveVariable("sql_mode", true, false)
 	if err == nil {
@@ -100,6 +101,7 @@ func NewQueryBuilder(queryType plan.Query_StatementType, ctx CompilerContext, is
 			if !strings.Contains(modeStr, "ONLY_FULL_GROUP_BY") {
 				mysqlCompatible = true
 			}
+			noUnsignedSubtraction = mysql.HasSQLMode(modeStr, mysql.SQLModeNoUnsignedSubtraction)
 		}
 	}
 
@@ -153,6 +155,7 @@ func NewQueryBuilder(queryType plan.Query_StatementType, ctx CompilerContext, is
 		indexHintOwnerByNode:             make(map[int32]int32),
 		nextBindTag:                      0,
 		mysqlCompatible:                  mysqlCompatible,
+		noUnsignedSubtraction:            noUnsignedSubtraction,
 		aggSpillMem:                      aggSpillMem,
 		joinSpillMem:                     joinSpillMem,
 		sortSpillMem:                     sortSpillMem,
@@ -7352,7 +7355,7 @@ func (builder *QueryBuilder) bindResultOrigins(ctx *BindContext) []plan.ResultCo
 		*origin = plan.ResultColumnOrigin{Schema: binding.db, Table: table.Name, Alias: binding.table,
 			Column: source.GetOriginCaseName(), TypeId: source.Typ.Id, EnumCollation: source.Typ.EnumCollation}
 		for _, index := range table.Indexes {
-			if !index.Unique && len(index.Parts) > 0 && index.Parts[0] == source.Name {
+			if len(index.Parts) > 0 && strings.EqualFold(index.Parts[0], source.Name) && (!index.Unique || len(index.Parts) > 1) {
 				origin.MultipleKey = true
 				break
 			}
@@ -11004,7 +11007,7 @@ func (builder *QueryBuilder) GetContext() context.Context {
 	if builder == nil {
 		return context.TODO()
 	}
-	return builder.compCtx.GetContext()
+	return function.WithNoUnsignedSubtraction(builder.compCtx.GetContext(), builder.noUnsignedSubtraction)
 }
 
 // parseRankOption parses rank options from a map of option key-value pairs.

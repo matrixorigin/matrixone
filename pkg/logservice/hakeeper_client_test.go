@@ -1419,7 +1419,7 @@ func TestAllocateBatchIDRetriesTransportSendError(t *testing.T) {
 	}
 }
 
-func TestAllocateBatchIDKeepsClientOnContextError(t *testing.T) {
+func TestAllocateBatchIDKeepsClientOnTimeoutOrCancellation(t *testing.T) {
 	originalSend := sendCNAllocateIDFunc
 	defer func() {
 		sendCNAllocateIDFunc = originalSend
@@ -1431,6 +1431,7 @@ func TestAllocateBatchIDKeepsClientOnContextError(t *testing.T) {
 	}{
 		{name: "canceled", err: context.Canceled},
 		{name: "deadline exceeded", err: context.DeadlineExceeded},
+		{name: "raft timeout", err: toError(t.Context(), pb.Response{ErrorCode: uint32(moerr.ErrDragonboatTimeout)})},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -1462,7 +1463,7 @@ func TestAllocateBatchIDKeepsClientOnContextError(t *testing.T) {
 			_, err := c.AllocateIDByKeyWithBatch(ctx, "x", 2)
 			require.ErrorIs(t, err, tt.err)
 			require.Same(t, client, c.mu.client,
-				"a caller-scoped context error must not close the shared client")
+				"a request timeout or cancellation must not close the shared client")
 
 			firstID, err := c.AllocateIDByKeyWithBatch(ctx, "x", 2)
 			require.NoError(t, err)
