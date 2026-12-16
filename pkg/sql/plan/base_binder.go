@@ -522,7 +522,15 @@ func (b *baseBinder) baseBindExpr(astExpr tree.Expr, depth int32, isRoot bool) (
 		if err != nil {
 			return nil, err
 		}
-		if expr != nil && isEnumOrSetPlanType(&expr.Typ) && !b.bindRawMySQLSpecialType {
+		if expr != nil && isEnumOrSetPlanType(&expr.Typ) {
+			if b.bindRawMySQLSpecialType {
+				if isSetPlanType(&expr.Typ) {
+					raw := DeepCopyExpr(expr)
+					raw.Typ.Enumvalues = ""
+					return raw, nil
+				}
+				return expr, nil
+			}
 			preserveSpecialValue := b.mysqlSpecialTargetType != nil &&
 				expr.Typ.Enumvalues == b.mysqlSpecialTargetType.Enumvalues &&
 				((isEnumPlanType(&expr.Typ) && isEnumPlanType(b.mysqlSpecialTargetType)) ||
@@ -2960,6 +2968,63 @@ func (b *baseBinder) numericColumnType(astExpr *tree.UnresolvedName) (Type, bool
 	return Type{}, false
 }
 
+func (b *baseBinder) defaultFuncColumnType(astExpr *tree.UnresolvedName) (Type, bool) {
+	if astExpr == nil {
+		return Type{}, false
+	}
+	if b.ctx == nil {
+		if typ, ok := b.numericColumnTypeForPersistedExpressionBinder(astExpr); ok {
+			return typ, true
+		}
+	} else {
+		ctx := b.ctx
+		for ctx != nil {
+			if typ, found, stop := b.numericColumnTypeInContext(ctx, astExpr); found || stop {
+				return typ, found
+			}
+			ctx = ctx.parentQuery()
+		}
+	}
+	provider, ok := b.impl.(interface {
+		defaultFuncTableDef() *TableDef
+	})
+	if !ok {
+		return Type{}, false
+	}
+	td := provider.defaultFuncTableDef()
+	if td == nil {
+		return Type{}, false
+	}
+	lowerCaseTableNames := int64(1)
+	if b.ctx != nil {
+		lowerCaseTableNames = b.ctx.lower
+	} else if b.builder != nil && b.builder.compCtx != nil {
+		lowerCaseTableNames = b.builder.compCtx.GetLowerCaseTableNames()
+	}
+	if err := validateInsertColumnQualifiers(b.GetContext(), []*tree.UnresolvedName{astExpr},
+		td.DbName, td.Name, lowerCaseTableNames); err != nil {
+		return Type{}, false
+	}
+	colName := astExpr.ColName()
+	var colDef *plan.ColDef
+	if td.Name2ColIndex != nil {
+		if idx, ok := td.Name2ColIndex[colName]; ok && int(idx) < len(td.Cols) {
+			colDef = td.Cols[idx]
+		}
+	} else {
+		for _, c := range td.Cols {
+			if c != nil && strings.EqualFold(c.Name, colName) {
+				colDef = c
+				break
+			}
+		}
+	}
+	if colDef == nil || colDef.Hidden {
+		return Type{}, false
+	}
+	return colDef.Typ, true
+}
+
 // numericColumnTypeForPersistedExpressionBinder resolves a column's declared
 // type for the display-opt-in persisted-expression binder (CHECK constraints
 // and generated columns), which binds without a BindContext but carries the
@@ -3650,12 +3715,22 @@ func mysqlSpecialTypeInExprs(b *baseBinder, exprs []tree.Expr) bool {
 }
 
 func (b *baseBinder) mysqlSpecialTypeAst(expr tree.Expr) bool {
-	name, ok := unwrapParenExpr(expr).(*tree.UnresolvedName)
-	if !ok {
-		return false
+	switch v := unwrapParenExpr(expr).(type) {
+	case *tree.UnresolvedName:
+		typ, ok := b.numericColumnType(v)
+		return ok && isEnumOrSetPlanType(&typ)
+	case *tree.DefaultVal:
+		if v.Expr == nil {
+			return false
+		}
+		name, ok := v.Expr.(*tree.UnresolvedName)
+		if !ok {
+			return false
+		}
+		typ, ok := b.defaultFuncColumnType(name)
+		return ok && isEnumOrSetPlanType(&typ)
 	}
-	typ, ok := b.numericColumnType(name)
-	return ok && isEnumOrSetPlanType(&typ)
+	return false
 }
 
 func (b *baseBinder) mysqlSpecialTypeInAst(expr tree.Expr) bool {

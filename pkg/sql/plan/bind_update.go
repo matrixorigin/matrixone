@@ -392,11 +392,14 @@ func (builder *QueryBuilder) appendSequentialSingleTableUpdateAssignments(
 		)
 		unwrapped := unwrapParenExpr(astExpr)
 		_, columnAssignment := unwrapped.(*tree.UnresolvedName)
-		if defVal, ok := unwrapped.(*tree.DefaultVal); ok && defVal.Expr != nil {
+		defVal, isDefaultFunc := unwrapped.(*tree.DefaultVal)
+		isDefaultFunc = isDefaultFunc && defVal.Expr != nil
+		if isDefaultFunc {
 			columnAssignment = true
 		}
 		if target := tableDef.Cols[columnIndex].Typ; (useNumericAssignmentContext(target, ignore) ||
-			columnAssignment && isEnumOrSetPlanType(&target)) &&
+			columnAssignment && isEnumOrSetPlanType(&target) ||
+			isDefaultFunc && isNumericAssignmentTarget(target)) &&
 			!isPreparedAssignmentParam(builder, astExpr) && !builder.deferSetUpdateNumericContext(target, astExpr) {
 			rhsBinder.numericTargetType = &target
 		} else if columnAssignment && isEnumOrSetPlanType(&target) {
@@ -737,11 +740,14 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext,
 			oldPos := oldColName2Idx[alias+"."+colName]
 			unwrappedUpdate := unwrapParenExpr(updateExpr)
 			_, isColumnAssignment := unwrappedUpdate.(*tree.UnresolvedName)
-			if defVal, ok := unwrappedUpdate.(*tree.DefaultVal); ok && defVal.Expr != nil {
+			defVal, isDefaultFunc := unwrappedUpdate.(*tree.DefaultVal)
+			isDefaultFunc = isDefaultFunc && defVal.Expr != nil
+			if isDefaultFunc {
 				isColumnAssignment = true
 			}
 			if typ := tableDef.Cols[tableDef.Name2ColIndex[colName]].Typ; (useNumericAssignmentContext(typ, stmt.Ignore) ||
-				columnAssignment && isEnumOrSetPlanType(&typ)) && !deferNumericContext && !isPreparedAssignmentParam(builder, updateExpr) {
+				columnAssignment && isEnumOrSetPlanType(&typ) ||
+				isDefaultFunc && isNumericAssignmentTarget(typ)) && !deferNumericContext && !isPreparedAssignmentParam(builder, updateExpr) {
 				updateNumericTargets[oldPos] = typ
 			} else if isColumnAssignment && isEnumOrSetPlanType(&typ) {
 				updateMysqlSpecialTargets[oldPos] = typ

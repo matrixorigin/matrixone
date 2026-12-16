@@ -298,10 +298,16 @@ func (b *OndupUpdateBinder) BindExpr(astExpr tree.Expr, depth int32, isRoot bool
 }
 
 func (b *OndupUpdateBinder) BindAssignmentExpr(astExpr tree.Expr, target Type) (*plan.Expr, error) {
-	if defVal, ok := unwrapParenExpr(astExpr).(*tree.DefaultVal); ok && defVal.Expr != nil && isEnumOrSetPlanType(&target) {
-		previousTarget := b.mysqlSpecialTargetType
-		b.mysqlSpecialTargetType = &target
-		defer func() { b.mysqlSpecialTargetType = previousTarget }()
+	if defVal, ok := unwrapParenExpr(astExpr).(*tree.DefaultVal); ok && defVal.Expr != nil {
+		if isEnumOrSetPlanType(&target) {
+			previousTarget := b.mysqlSpecialTargetType
+			b.mysqlSpecialTargetType = &target
+			defer func() { b.mysqlSpecialTargetType = previousTarget }()
+		} else if isNumericAssignmentTarget(target) {
+			return b.bindWithRawMySQLSpecialTypes(func() (*plan.Expr, error) {
+				return b.BindExpr(astExpr, 0, true)
+			})
+		}
 	}
 	if !useNumericAssignmentContext(target, b.builder.isInsertIgnore) {
 		return b.BindExpr(astExpr, 0, true)
@@ -501,4 +507,8 @@ func (b *OndupUpdateBinder) BindDefaultFunc(astExpr *tree.UnresolvedName, _ int3
 
 func (b *OndupUpdateBinder) BindTimeWindowFunc(funcName string, astExpr *tree.FuncExpr, depth int32, isRoot bool) (*plan.Expr, error) {
 	return nil, moerr.NewInvalidInputf(b.GetContext(), "cannot bind time window functions '%s'", funcName)
+}
+
+func (b *OndupUpdateBinder) defaultFuncTableDef() *TableDef {
+	return b.tableDef
 }

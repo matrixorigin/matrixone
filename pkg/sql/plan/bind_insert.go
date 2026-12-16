@@ -7152,7 +7152,7 @@ func (builder *QueryBuilder) buildValueScan(
 						valueBinder = funcBinder
 					}
 					if !boundWithNumericContext {
-						defExpr, err = valueBinder.BindExpr(r[i], 0, true)
+						defExpr, err = bindInsertValueExpr(valueBinder, r[i], col.Typ)
 						if err != nil {
 							return 0, nil, err
 						}

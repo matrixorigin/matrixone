@@ -835,4 +835,43 @@ func TestComputeStatementDigestMySQLCompatibility(t *testing.T) {
 	hBitNotPlain, _, err := ComputeStatementDigest(ctx, "SELECT ~1", "", 1024)
 	require.NoError(t, err)
 	require.NotEqual(t, hBitNotPlain, hBitNotNeg)
+
+	// Align unary sign folding strictly with MySQL 8.4 start_expr tokens.
+	unaryAlignCases := []struct {
+		sql      string
+		sqlMode  string
+		wantText string
+	}{
+		{sql: "SELECT 1 FROM t WHERE -1", wantText: "SELECT ? FROM `t` WHERE - ?"},
+		{sql: "SELECT 1 FROM t WHERE +1", wantText: "SELECT ? FROM `t` WHERE + ?"},
+		{sql: "SELECT 1 FROM t WHERE - -1", wantText: "SELECT ? FROM `t` WHERE - ?"},
+		{sql: "SELECT DISTINCT -1", wantText: "SELECT DISTINCT - ?"},
+		{sql: "SELECT ALL -1", wantText: "SELECT ALL - ?"},
+		{sql: "SELECT 1 FROM t HAVING -1", wantText: "SELECT ? FROM `t` HAVING - ?"},
+		{sql: "SELECT 1 FROM t JOIN t2 ON -1", wantText: "SELECT ? FROM `t` JOIN `t2` ON - ?"},
+		{sql: "SELECT a = -1, a != -1, a <> -1, a <= -1, a >= -1, a <=> -1, a < -1, a > -1", wantText: "SELECT `a` = - ? , `a` != - ? , `a` != - ? , `a` <= - ? , `a` >= - ? , `a` <=> - ? , `a` < - ? , `a` > - ?"},
+		{sql: "UPDATE t SET a = -1", wantText: "UPDATE `t` SET `a` = - ?"},
+		{sql: "SELECT 1 FROM t ORDER BY -1, -2", wantText: "SELECT ? FROM `t` ORDER BY - ?, ..."},
+		{sql: "SELECT 1 FROM t GROUP BY -1", wantText: "SELECT ? FROM `t` GROUP BY - ?"},
+		{sql: "SELECT CASE -1 WHEN -1 THEN -1 ELSE -1 END", wantText: "SELECT CASE ? WHEN ? THEN - ? ELSE - ? END"},
+		{sql: "SELECT 1 || -1", wantText: "SELECT ? || ?"},
+		{sql: "SELECT 1 || -1", sqlMode: "PIPES_AS_CONCAT", wantText: "SELECT ? || - ?"},
+		{sql: "SELECT (-1), 1 IN (-1), 1 BETWEEN -1 AND -2, a + -1, a DIV -1, a MOD -1, a << -1, a & -1, a AND -1, a LIKE -1, a REGEXP -1", wantText: "SELECT (?) , ? IN (...) , ? BETWEEN ? AND ? , `a` + ? , `a` DIV ? , `a` MOD ? , `a` << ? , `a` & ? , `a` AND ? , `a` LIKE ? , `a` REGEXP ?"},
+		{sql: "INSERT INTO t VALUES (-1)", wantText: "INSERT INTO `t` VALUES (?)"},
+	}
+	for _, tc := range unaryAlignCases {
+		got, _, err := ComputeStatementDigestText(ctx, tc.sql, tc.sqlMode, 1024)
+		require.NoError(t, err, tc.sql)
+		require.Equal(t, tc.wantText, got, tc.sql)
+	}
+	hWhereNeg, _, err := ComputeStatementDigest(ctx, "SELECT 1 FROM t WHERE -1", "", 1024)
+	require.NoError(t, err)
+	hWherePos, _, err := ComputeStatementDigest(ctx, "SELECT 1 FROM t WHERE 1", "", 1024)
+	require.NoError(t, err)
+	require.NotEqual(t, hWherePos, hWhereNeg)
+	hDistinctNeg, _, err := ComputeStatementDigest(ctx, "SELECT DISTINCT -1", "", 1024)
+	require.NoError(t, err)
+	hDistinctPos, _, err := ComputeStatementDigest(ctx, "SELECT DISTINCT 1", "", 1024)
+	require.NoError(t, err)
+	require.NotEqual(t, hDistinctPos, hDistinctNeg)
 }

@@ -177,5 +177,20 @@ INSERT INTO t_def_set_empty_member VALUES (1, 'a'), (2, 'a'), (3, 'a');
 UPDATE t_def_set_empty_member SET s = DEFAULT WHERE id = 1;
 UPDATE t_def_set_empty_member SET s = DEFAULT(s) WHERE id = 2;
 INSERT INTO t_def_set_empty_member VALUES (3, 'a') ON DUPLICATE KEY UPDATE s = DEFAULT(s);
+INSERT INTO t_def_set_empty_member (id, s) VALUES (4, DEFAULT(s));
 SELECT id, s, s + 0 FROM t_def_set_empty_member ORDER BY id;
 DROP TABLE t_def_set_empty_member;
+
+# DEFAULT(ENUM/SET) preserves ordinal/bitmap in numeric contexts and display string in string contexts
+CREATE TABLE t_def_enum_num (id INT PRIMARY KEY, e ENUM('a','17') DEFAULT '17', s SET('a','17') DEFAULT '17', n INT, n2 INT, u BIGINT UNSIGNED, str VARCHAR(20));
+INSERT INTO t_def_enum_num (id, n, n2, u, str) VALUES (1, DEFAULT(e), DEFAULT(s), DEFAULT(s), DEFAULT(e));
+SELECT id, n, n2, u, str, DEFAULT(e), DEFAULT(e) + 0, DEFAULT(s) + 0, DEFAULT(e) = 2 FROM t_def_enum_num;
+INSERT INTO t_def_enum_num (id, n, n2, str) VALUES (2, DEFAULT(e) + 10, DEFAULT(s) + 10, DEFAULT(s));
+REPLACE INTO t_def_enum_num (id, n, n2, str) VALUES (3, DEFAULT(e), DEFAULT(s), DEFAULT(e));
+REPLACE INTO t_def_enum_num SET id = 4, n = DEFAULT(e), n2 = DEFAULT(s), str = DEFAULT(e);
+SELECT id, n, n2, str FROM t_def_enum_num ORDER BY id;
+UPDATE t_def_enum_num SET n = DEFAULT(e), n2 = DEFAULT(s), str = DEFAULT(e) WHERE id = 2;
+SELECT id, n, n2, str FROM t_def_enum_num ORDER BY id;
+INSERT INTO t_def_enum_num (id, n, n2) VALUES (1, 99, 99) ON DUPLICATE KEY UPDATE n = DEFAULT(e), n2 = DEFAULT(s);
+SELECT id, n, n2, str FROM t_def_enum_num ORDER BY id;
+DROP TABLE t_def_enum_num;

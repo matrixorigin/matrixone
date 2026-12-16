@@ -133,3 +133,10 @@ func (b *DefaultBinder) BindDefaultFunc(astExpr *tree.UnresolvedName, depth int3
 	}
 	return b.baseBinder.BindDefaultFunc(astExpr, depth)
 }
+
+func (b *DefaultBinder) defaultFuncTableDef() *TableDef {
+	if b.columns != nil {
+		return nil
+	}
+	return b.tableDef
+}

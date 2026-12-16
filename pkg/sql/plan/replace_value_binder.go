@@ -88,3 +88,7 @@ func (b *ReplaceValueBinder) BindTimeWindowFunc(funcName string, astExpr *tree.F
 func (b *ReplaceValueBinder) BindDefaultFunc(astExpr *tree.UnresolvedName, _ int32) (*plan.Expr, error) {
 	return resolveTableDefColumnDefaultFuncExpr(b.GetContext(), b.builder, b.ctx, b.tableDef, astExpr)
 }
+
+func (b *ReplaceValueBinder) defaultFuncTableDef() *TableDef {
+	return b.tableDef
+}

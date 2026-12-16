@@ -745,5 +745,182 @@ func TestDefaultFunctionBindAndPlan(t *testing.T) {
 		odkuSetDefaultFunc, err := buildSingleStmt(mock, t, "INSERT INTO set_empty_member_t VALUES (1, 'a') ON DUPLICATE KEY UPDATE s = DEFAULT(s)")
 		require.NoError(t, err)
 		require.NotNil(t, odkuSetDefaultFunc)
+
+		// DEFAULT(ENUM/SET) assigned to integer or evaluated in arithmetic/comparison
+		// contexts must preserve ordinal/bitmap rather than display text.
+		registerDefaultFuncTestTable(t, mock, "CREATE TABLE enum_int_t (id INT PRIMARY KEY, e ENUM('a','17') DEFAULT '17', s SET('a','17') DEFAULT '17', n INT, n2 INT, str VARCHAR(20))")
+		var containsDisplayCall func(*planpb.Expr, string) bool
+		containsDisplayCall = func(e *planpb.Expr, fnName string) bool {
+			if e == nil {
+				return false
+			}
+			if fn := e.GetF(); fn != nil {
+				if fn.GetFunc().GetObjName() == fnName {
+					return true
+				}
+				for _, arg := range fn.Args {
+					if containsDisplayCall(arg, fnName) {
+						return true
+					}
+				}
+			}
+			return false
+		}
+		var containsEnumValTwo func(*planpb.Expr) bool
+		containsEnumValTwo = func(e *planpb.Expr) bool {
+			if e == nil {
+				return false
+			}
+			if lit := e.GetLit(); lit != nil && isEnumPlanType(&e.Typ) && lit.GetEnumVal() == 2 {
+				return true
+			}
+			if fn := e.GetF(); fn != nil {
+				if fn.GetFunc().GetObjName() == moEnumCastValueToIndexFun && isEnumPlanType(&e.Typ) {
+					return true
+				}
+				for _, arg := range fn.Args {
+					if containsEnumValTwo(arg) {
+						return true
+					}
+				}
+			}
+			return false
+		}
+
+		insEnumInt, err := buildSingleStmt(mock, t, "INSERT INTO enum_int_t (id, n, n2, str) VALUES (1, DEFAULT(e), DEFAULT(s), DEFAULT(e))")
+		require.NoError(t, err)
+		insNodes := resolveQueryPlan(insEnumInt).GetQuery().GetNodes()
+		var insValueScan *planpb.Node
+		for _, n := range insNodes {
+			if n.GetNodeType() == planpb.Node_VALUE_SCAN {
+				insValueScan = n
+				break
+			}
+		}
+		require.NotNil(t, insValueScan)
+		require.Len(t, insValueScan.GetRowsetData().GetCols(), 4)
+		colNExpr := insValueScan.GetRowsetData().GetCols()[1].GetData()[0].GetExpr()
+		colN2Expr := insValueScan.GetRowsetData().GetCols()[2].GetData()[0].GetExpr()
+		colStrExpr := insValueScan.GetRowsetData().GetCols()[3].GetData()[0].GetExpr()
+		require.False(t, containsDisplayCall(colNExpr, moEnumCastIndexToValueFun), "INSERT INTO n DEFAULT(e) must not wrap display string")
+		require.True(t, containsEnumValTwo(colNExpr), "INSERT INTO n DEFAULT(e) must preserve ordinal 2")
+		require.False(t, containsDisplayCall(colN2Expr, moSetCastIndexToValueFun), "INSERT INTO n2 DEFAULT(s) must not wrap display string")
+		require.True(t, containsDisplayCall(colStrExpr, moEnumCastIndexToValueFun), "INSERT INTO str DEFAULT(e) must keep display string")
+
+		insEnumArith, err := buildSingleStmt(mock, t, "INSERT INTO enum_int_t (id, n) VALUES (2, DEFAULT(e) + 0)")
+		require.NoError(t, err)
+		require.NotNil(t, insEnumArith)
+		for _, n := range resolveQueryPlan(insEnumArith).GetQuery().GetNodes() {
+			if n.GetNodeType() == planpb.Node_VALUE_SCAN {
+				arithExpr := n.GetRowsetData().GetCols()[1].GetData()[0].GetExpr()
+				require.False(t, containsDisplayCall(arithExpr, moEnumCastIndexToValueFun))
+				require.True(t, containsEnumValTwo(arithExpr))
+			}
+		}
+
+		updEnumInt, err := buildSingleStmt(mock, t, "UPDATE enum_int_t SET n = DEFAULT(e), n2 = DEFAULT(s), str = DEFAULT(e)")
+		require.NoError(t, err)
+		var foundStrDisplay, foundRawTwo bool
+		for _, n := range resolveQueryPlan(updEnumInt).GetQuery().GetNodes() {
+			if n.GetNodeType() == planpb.Node_PROJECT {
+				for _, e := range n.GetProjectList() {
+					if containsDisplayCall(e, moEnumCastIndexToValueFun) {
+						foundStrDisplay = true
+					}
+					if containsEnumValTwo(e) && !containsDisplayCall(e, moEnumCastIndexToValueFun) {
+						foundRawTwo = true
+					}
+				}
+			}
+		}
+		require.True(t, foundStrDisplay, "UPDATE SET str = DEFAULT(e) must keep display string")
+		require.True(t, foundRawTwo, "UPDATE SET n = DEFAULT(e) must preserve raw ordinal 2")
+
+		odkuEnumInt, err := buildSingleStmt(mock, t, "INSERT INTO enum_int_t (id, n, n2) VALUES (1, 9, 9) ON DUPLICATE KEY UPDATE n = DEFAULT(e), n2 = DEFAULT(s)")
+		require.NoError(t, err)
+		require.NotNil(t, odkuEnumInt)
+		var odkuFoundRawTwo bool
+		for _, n := range resolveQueryPlan(odkuEnumInt).GetQuery().GetNodes() {
+			for _, e := range n.GetProjectList() {
+				if containsEnumValTwo(e) && !containsDisplayCall(e, moEnumCastIndexToValueFun) {
+					odkuFoundRawTwo = true
+				}
+			}
+		}
+		require.True(t, odkuFoundRawTwo, "ODKU n = DEFAULT(e) must preserve raw ordinal 2")
+
+		selEnumArith, err := buildSingleStmt(mock, t, "SELECT DEFAULT(e) + 0, DEFAULT(e) = 2, -DEFAULT(e), DEFAULT(e) BETWEEN 1 AND 3, DEFAULT(e) FROM enum_int_t")
+		require.NoError(t, err)
+		selNodes := resolveQueryPlan(selEnumArith).GetQuery().GetNodes()
+		var selProj *planpb.Node
+		for _, n := range selNodes {
+			if n.GetNodeType() == planpb.Node_PROJECT {
+				selProj = n
+			}
+		}
+		require.NotNil(t, selProj)
+		require.Len(t, selProj.GetProjectList(), 5)
+		for idx := 0; idx < 4; idx++ {
+			require.False(t, containsDisplayCall(selProj.GetProjectList()[idx], moEnumCastIndexToValueFun), "expr %d must use ordinal", idx)
+		}
+		require.True(t, containsDisplayCall(selProj.GetProjectList()[4], moEnumCastIndexToValueFun), "SELECT DEFAULT(e) must keep display string")
+
+		// REPLACE INTO VALUES and REPLACE INTO SET must preserve ordinal/bitmap for numeric targets
+		// and keep display string for string targets.
+		for _, sql := range []string{
+			"REPLACE INTO enum_int_t (id, n, n2, str) VALUES (3, DEFAULT(e), DEFAULT(s), DEFAULT(e))",
+			"REPLACE INTO enum_int_t SET id = 4, n = DEFAULT(e), n2 = DEFAULT(s), str = DEFAULT(e)",
+		} {
+			repPlan, err := buildSingleStmt(mock, t, sql)
+			require.NoError(t, err, sql)
+			var repValScan *planpb.Node
+			for _, n := range resolveQueryPlan(repPlan).GetQuery().GetNodes() {
+				if n.GetNodeType() == planpb.Node_VALUE_SCAN && n.GetRowsetData() != nil {
+					repValScan = n
+					break
+				}
+			}
+			require.NotNil(t, repValScan, sql)
+			require.Len(t, repValScan.GetRowsetData().GetCols(), 4, sql)
+			repN := repValScan.GetRowsetData().GetCols()[1].GetData()[0].GetExpr()
+			repN2 := repValScan.GetRowsetData().GetCols()[2].GetData()[0].GetExpr()
+			repStr := repValScan.GetRowsetData().GetCols()[3].GetData()[0].GetExpr()
+			require.False(t, containsDisplayCall(repN, moEnumCastIndexToValueFun), sql)
+			require.True(t, containsEnumValTwo(repN), sql)
+			require.False(t, containsDisplayCall(repN2, moSetCastIndexToValueFun), sql)
+			require.True(t, containsDisplayCall(repStr, moEnumCastIndexToValueFun), sql)
+		}
+
+		// Raw DEFAULT(SET) assigned to BIGINT UNSIGNED (T_uint64) must clear Typ.Enumvalues.
+		registerDefaultFuncTestTable(t, mock, "CREATE TABLE enum_u64_t (id INT PRIMARY KEY, s SET('a','17') DEFAULT '17', u BIGINT UNSIGNED)")
+		insU64, err := buildSingleStmt(mock, t, "INSERT INTO enum_u64_t (id, u) VALUES (1, DEFAULT(s))")
+		require.NoError(t, err)
+		var u64Expr *planpb.Expr
+		for _, n := range resolveQueryPlan(insU64).GetQuery().GetNodes() {
+			if n.GetNodeType() == planpb.Node_VALUE_SCAN && n.GetRowsetData() != nil {
+				u64Expr = n.GetRowsetData().GetCols()[1].GetData()[0].GetExpr()
+				break
+			}
+		}
+		require.NotNil(t, u64Expr)
+		require.Empty(t, u64Expr.Typ.Enumvalues, "BIGINT UNSIGNED target must not leak SET Enumvalues")
+		require.False(t, containsDisplayCall(u64Expr, moSetCastIndexToValueFun))
+
+		// INSERT INTO SET('', 'a') DEFAULT 1 with DEFAULT(s) must preserve bitmap 1 (no display wrapper).
+		insSetEmpty, err := buildSingleStmt(mock, t, "INSERT INTO set_empty_member_t (id, s) VALUES (4, DEFAULT(s))")
+		require.NoError(t, err)
+		var insSetExpr *planpb.Expr
+		for _, n := range resolveQueryPlan(insSetEmpty).GetQuery().GetNodes() {
+			if n.GetNodeType() == planpb.Node_VALUE_SCAN && n.GetRowsetData() != nil {
+				insSetExpr = n.GetRowsetData().GetCols()[1].GetData()[0].GetExpr()
+				break
+			}
+		}
+		require.NotNil(t, insSetExpr)
+		require.True(t, hasSetBitmapOne(insSetExpr), "INSERT INTO SET('', 'a') DEFAULT(s) must preserve bitmap 1")
+
+		// Wrong table qualifier in DEFAULT(wrong_tbl.e) + 0 must fail cleanly rather than matching target table.
+		_, err = buildSingleStmt(mock, t, "INSERT INTO enum_int_t (id, n) VALUES (5, DEFAULT(wrong_tbl.e) + 0)")
+		require.Error(t, err)
 	})
 }

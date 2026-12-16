@@ -619,12 +619,11 @@ func unquoteBacktickIdent(ident string) string {
 
 func isUnarySignPrefixToken(tok int) bool {
 	switch tok {
-	case 0, '(', ',', '+', '-', '*', '/', '%', '=', NE, LE, GE, NULL_SAFE_EQUAL,
-		'<', '>', SHIFT_LEFT, SHIFT_RIGHT, '&', '|', '^',
-		ASSIGNMENT, AND, OR, XOR, NOT, PIPE_CONCAT,
-		SELECT, WHERE, HAVING, ON, SET, VALUES, VALUE,
-		CASE, WHEN, THEN, ELSE, IN, BETWEEN, LIKE, REGEXP,
-		IS, LIMIT, OFFSET, ORDER, BY, GROUP, DISTINCT, ALL, ANY, SOME, EXISTS,
+	case 0, '(', ',', '+', '-', '*', '/', '%',
+		SHIFT_LEFT, SHIFT_RIGHT, '&', '|', '^',
+		AND, OR, XOR, NOT,
+		SELECT,
+		CASE, WHEN, BETWEEN, LIKE, REGEXP,
 		DIV, MOD, INTERVAL, DEFAULT:
 		return true
 	default:
