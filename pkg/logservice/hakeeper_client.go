@@ -25,6 +25,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/lni/dragonboat/v4"
 	"go.uber.org/zap"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -1076,12 +1077,12 @@ func isLegacyHAKeeperRetryableError(err error) bool {
 }
 
 func shouldResetHAKeeperClient(err error) bool {
-	// A caller-scoped cancellation does not mean the shared transport is broken.
-	// MORPC discards the timed-out future, while its read loop independently
-	// detects and reconnects a failed transport.
+	// Caller cancellation and a Raft timeout concern one request. Neither
+	// indicates a broken transport, and a timed-out proposal may have committed.
 	return err != nil &&
 		!errors.Is(err, context.Canceled) &&
-		!errors.Is(err, context.DeadlineExceeded)
+		!errors.Is(err, context.DeadlineExceeded) &&
+		!errors.Is(err, dragonboat.ErrTimeout)
 }
 
 func (c *managedHAKeeperClient) getPreparedClient(ctx context.Context) (*hakeeperClient, error) {
