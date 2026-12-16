@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"math"
 	"testing"
 	"time"
@@ -1118,15 +1119,18 @@ func TestForwardedOwnerChangeUnderCriticalPressure(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 			defer cancel()
 			owner, peer, mirror := services[0], services[1], services[2]
-			const table = uint64(43)
+			const fresh, stale = uint64(43), uint64(44)
+			tables := []uint64{fresh, stale}
 			rows := [][]byte{{1}}
 			opts := lock.LockOptions{Mode: lock.LockMode_Exclusive, Granularity: lock.Granularity_Row}
-			for _, svc := range services {
-				id := []byte(svc.GetServiceID())
-				result, err := svc.Lock(ctx, table, rows, id, opts)
-				require.NoError(t, err)
-				require.Equal(t, owner.GetServiceID(), result.LockedOn.ServiceID)
-				require.NoError(t, svc.Unlock(ctx, id, timestamp.Timestamp{}))
+			for _, table := range tables {
+				for _, svc := range services {
+					id := []byte(svc.GetServiceID())
+					result, err := svc.Lock(ctx, table, rows, id, opts)
+					require.NoError(t, err)
+					require.Equal(t, owner.GetServiceID(), result.LockedOn.ServiceID)
+					require.NoError(t, svc.Unlock(ctx, id, timestamp.Timestamp{}))
+				}
 			}
 			control, err := lockservice.NewClient("", morpc.Config{})
 			require.NoError(t, err)
@@ -1142,20 +1146,33 @@ func TestForwardedOwnerChangeUnderCriticalPressure(t *testing.T) {
 				defer reuse.Free(resp, nil)
 				return resp.CanRestartService.OK
 			}, 5*time.Second, 20*time.Millisecond)
-			// Only the coordinator learns the replacement. The mirror needs
-			// one bounded retry after the coordinator rejects its stale route.
-			id := []byte("forward")
-			_, err = peer.Lock(ctx, table, rows, []byte("refresh"), opts)
-			require.ErrorIs(t, err, lockservice.ErrLockTableOwnerChanged)
-			require.NoError(t, peer.Unlock(ctx, []byte("refresh"), timestamp.Timestamp{}))
-			opts.ForwardTo = peer.GetServiceID()
-			txn := mock_frontend.NewMockTxnOperator(gomock.NewController(t))
-			txn.EXPECT().HasLockTable(table).Return(false)
-			txn.EXPECT().Txn().Return(txnpb.TxnMeta{ID: id}).AnyTimes()
-			result, err := lockWithRetry(ctx, mirror, table, rows, id, opts, txn, nil, nil, LockOptions{}, types.Type{})
-			require.NoError(t, err)
-			require.Equal(t, peer.GetServiceID(), result.LockedOn.ServiceID)
-			require.NoError(t, peer.Unlock(ctx, id, timestamp.Timestamp{}))
+			// Exercise both discovery orders through the SQL retry gate.
+			for _, table := range tables {
+				t.Run(fmt.Sprintf("coordinatorFresh=%t", table == fresh), func(t *testing.T) {
+					opts := opts
+					id := []byte(t.Name())
+					if table == fresh {
+						_, err := peer.Lock(ctx, table, rows, []byte("refresh"), opts)
+						require.ErrorIs(t, err, lockservice.ErrLockTableOwnerChanged)
+						require.NoError(t, peer.Unlock(ctx, []byte("refresh"), timestamp.Timestamp{}))
+					}
+					opts.ForwardTo = peer.GetServiceID()
+					txn := mock_frontend.NewMockTxnOperator(gomock.NewController(t))
+					txn.EXPECT().HasLockTable(table).Return(false)
+					txn.EXPECT().Txn().Return(txnpb.TxnMeta{ID: id}).AnyTimes()
+					result, err := lockWithRetry(ctx, mirror, table, rows, id, opts, txn, nil, nil, LockOptions{}, types.Type{})
+					require.NoError(t, err)
+					require.Equal(t, peer.GetServiceID(), result.LockedOn.ServiceID)
+					holder, held, err := peer.GetLockHolder(ctx, table, rows[0], opts)
+					require.NoError(t, err)
+					require.True(t, held)
+					require.Equal(t, id, holder.TxnID)
+					require.NoError(t, peer.Unlock(ctx, id, timestamp.Timestamp{}))
+					_, held, err = peer.GetLockHolder(ctx, table, rows[0], opts)
+					require.NoError(t, err)
+					require.False(t, held)
+				})
+			}
 		}, func(cfg *lockservice.Config) { cfg.KeepRemoteLockDuration.Duration = time.Minute })
 	})
 }

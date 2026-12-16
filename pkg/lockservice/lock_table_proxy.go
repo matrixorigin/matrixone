@@ -167,10 +167,10 @@ func (lp *localLockTableProxy) lock(
 		txn.finishRemoteLock()
 		idx := slices.Index(txn.proxyWaits, v)
 		txn.proxyWaits = slices.Delete(txn.proxyWaits, idx, idx+1)
-		// A late grant still needs normal registration and rollback. Only
-		// confirmed rejection can release a deferred owner-change fence.
+		// A canceled waiter learned nothing about the RPC. The leader and
+		// any remaining waiters still own its outcome and rollback.
 		intent := h.tableBindIntents[bind.Table]
-		if intent.table == lp && intent.ownerChanged && !v.rejected.Load() {
+		if !value.waitCanceled && intent.table == lp && intent.ownerChanged && !v.rejected.Load() {
 			txn.markBindChangedLocked(lp.logger)
 			if value.err == ErrLockTableBindChanged {
 				value.err = moerr.NewLockTableBindChangedForFencedTxnNoCtx()

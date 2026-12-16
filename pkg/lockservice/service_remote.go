@@ -592,9 +592,7 @@ func (s *service) handleForwardLock(
 		refreshed, allocator, err := s.refreshForwardBinding(bindCtx, currentBind, originTable, req.Lock.TxnID)
 		if err == nil {
 			if refreshed.Changed(req.LockTable) {
-				resp.NewBind = &refreshed
-				resp.GetBind.AllocatorID = allocator.id
-				resp.GetBind.AllocatorVersion = allocator.version
+				setForwardBinding(resp, refreshed, allocator)
 			} else {
 				err = ErrLockTableBindChanged
 			}
@@ -666,11 +664,31 @@ func (s *service) handleForwardLock(
 					result = pb.Result{}
 					err = e
 				}
+			} else if err == ErrLockTableBindChanged {
+				// A downstream rejection may have refreshed the coordinator
+				// during this RPC. Send the accepted route back to the mirror
+				// without a second allocator lookup or another SQL retry.
+				current := s.tableGroups.get(bind.Group, bind.Table)
+				err = s.bindChangeError(txn, bind, current)
+				if err == ErrLockTableOwnerChanged {
+					next := current.getBind()
+					allocator := s.allocatorStateSnapshot()
+					if next.AllocatorID == allocator.id && next.Version >= allocator.version {
+						setForwardBinding(resp, next, allocator)
+						err = nil
+					}
+				}
 			}
 			resp.Lock.Result = result
 			_ = writeResponseWithDeadline(s.logger, cancel, resp, err, cs, logFields)
 		})
 	handlerOwnsAdmission = !completion.transferToCallbackIfPending()
+}
+
+func setForwardBinding(resp *pb.Response, bind pb.LockTable, allocator allocatorState) {
+	resp.NewBind = &bind
+	resp.GetBind.AllocatorID = allocator.id
+	resp.GetBind.AllocatorVersion = allocator.version
 }
 
 func remoteLockResponseLogFields(req *pb.Request) func() []zap.Field {

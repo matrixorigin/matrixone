@@ -7719,6 +7719,15 @@ func TestOwnerChangeWhileRemoteReplyPending(t *testing.T) {
 							resp, err = nil, context.DeadlineExceeded
 						}
 					}
+					// A duplicate request can cancel after publication but
+					// before the leader receives its reply.
+					dupCtx, cancelDup := context.WithCancel(ctx)
+					defer cancelDup()
+					duplicate := make(chan error, 1)
+					go func() {
+						_, err := peer.Lock(dupCtx, table, rows, id, opts)
+						duplicate <- err
+					}()
 					go func() {
 						_, err := peer.Lock(ctx, table, rows, follower, opts)
 						done <- err
@@ -7727,12 +7736,14 @@ func TestOwnerChangeWhileRemoteReplyPending(t *testing.T) {
 						proxy.mu.Lock()
 						defer proxy.mu.Unlock()
 						batch := proxy.mu.holders[string(rows[0])]
-						return batch != nil && len(batch.txns) == 2
+						return batch != nil && len(batch.txns) == 3
 					}, time.Second, time.Millisecond)
 					next := local.getBind()
 					next.ServiceID = services[2].serviceID
 					next.Version++
 					peer.handleBindChanged(next)
+					cancelDup()
+					require.ErrorIs(t, <-duplicate, context.Canceled)
 					return resp, err
 				}}
 				_, err = peer.Lock(ctx, table, rows, id, opts)
@@ -7838,20 +7849,16 @@ func TestCachedBindAfterOwnerDrain(t *testing.T) {
 				id = []byte("forward-after-drain")
 				opts.ForwardTo = peer.serviceID
 				defer peer.Unlock(ctx, id, timestamp.Timestamp{})
-				// Both coordinator and mirror start with stale bindings.
-				for attempt := 0; attempt < 3; attempt++ {
-					result, err := mirror.Lock(ctx, forwarded, [][]byte{{1}}, id, opts)
-					if err == nil {
-						latest := alloc.GetLatest(0, forwarded)
-						require.True(t, latest.Valid)
-						require.NotEqual(t, owner.serviceID, latest.ServiceID)
-						require.True(t, result.LockedOn.Equal(latest), "got %v, allocator %v", result.LockedOn, latest)
-						return
-					}
-					require.True(t, moerr.IsMoErrCode(err, moerr.ErrLockTableBindChanged), err)
-					require.False(t, moerr.IsLockTableBindChangedForFencedTxn(err))
-				}
-				t.Fatal("forwarded lock did not converge")
+				// Both caches are stale. The first response must already
+				// identify the replacement, even when the send never queued.
+				_, err = mirror.Lock(ctx, forwarded, [][]byte{{1}}, id, opts)
+				require.ErrorIs(t, err, ErrLockTableOwnerChanged)
+				result, err := mirror.Lock(ctx, forwarded, [][]byte{{1}}, id, opts)
+				require.NoError(t, err)
+				latest := alloc.GetLatest(0, forwarded)
+				require.True(t, latest.Valid)
+				require.NotEqual(t, owner.serviceID, latest.ServiceID)
+				require.True(t, result.LockedOn.Equal(latest), "got %v, allocator %v", result.LockedOn, latest)
 			}, func(cfg *Config) {
 				cfg.EnableRemoteLocalProxy = proxy
 				// Make the lock attempt, not a background heartbeat, discover the stale route.
@@ -7862,7 +7869,11 @@ func TestCachedBindAfterOwnerDrain(t *testing.T) {
 }
 
 func TestSharedProxyDuplicateAfterDrain(t *testing.T) {
-	testSharedProxyAfterDrain(t, []byte("shared"), []byte("shared"), false, false)
+	for _, publishFirst := range []bool{false, true} {
+		t.Run(fmt.Sprintf("publishFirst=%t", publishFirst), func(t *testing.T) {
+			testSharedProxyAfterDrain(t, []byte("shared"), []byte("shared"), false, publishFirst)
+		})
+	}
 }
 
 func TestSharedProxyDistinctTransactionsAfterDrain(t *testing.T) {
@@ -8039,8 +8050,10 @@ func testSharedProxyAfterDrain(t *testing.T, firstID, secondID []byte, fenceLead
 		var calls atomic.Int32
 		leader := make(chan string, 1)
 		remote.client = &forwardTestClient{Client: transport, send: func(ctx context.Context, req *pb.Request) (*pb.Response, error) {
+			resp, err := transport.Send(ctx, req)
 			if req.Method == pb.Method_Lock && bytes.Equal(req.Lock.Rows[0], rows[0]) {
 				if calls.Add(1) == 1 {
+					assert.True(t, moerr.IsMoErrCode(err, moerr.ErrRetryForCNRollingRestart), err)
 					leader <- string(req.Lock.TxnID)
 				}
 				select {
@@ -8049,7 +8062,6 @@ func testSharedProxyAfterDrain(t *testing.T, firstID, secondID []byte, fenceLead
 					return nil, ctx.Err()
 				}
 			}
-			resp, err := transport.Send(ctx, req)
 			// Model a fenced leader on a real pre-admission rejection. The
 			// allocator lookup and bind publication still use the live services.
 			if fenceLeader && req.Method == pb.Method_Lock && moerr.IsMoErrCode(err, moerr.ErrRetryForCNRollingRestart) {
@@ -8074,6 +8086,12 @@ func testSharedProxyAfterDrain(t *testing.T, firstID, secondID []byte, fenceLead
 			ops := proxy.mu.holders[string(rows[0])]
 			return ops != nil && len(ops.txns) == 2
 		}, 3*time.Second, time.Millisecond)
+		var leaderID string
+		select {
+		case leaderID = <-leader:
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
 		if publishFirst {
 			// A different row discovers the drain while both readers wait.
 			publisher := []byte("publisher")
@@ -8084,7 +8102,6 @@ func testSharedProxyAfterDrain(t *testing.T, firstID, secondID []byte, fenceLead
 		close(release)
 		first, second := <-results, <-results
 		require.Equal(t, int32(1), calls.Load())
-		leaderID := <-leader
 		for _, r := range []outcome{first, second} {
 			err := r.err
 			require.True(t, moerr.IsMoErrCode(err, moerr.ErrLockTableBindChanged), err)

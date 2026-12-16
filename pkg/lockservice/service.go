@@ -341,6 +341,9 @@ func hasNewLockOwner(old, next pb.LockTable) bool {
 // A request that never started or was definitively rejected has no remaining
 // intent. Held locks, uncertain delivery and sibling attempts retain theirs.
 func (s *service) bindChangeError(txn *activeTxn, old pb.LockTable, current lockTable) error {
+	if txn.isFenced() {
+		return moerr.NewLockTableBindChangedForFencedTxnNoCtx()
+	}
 	if old.ServiceID == s.serviceID || current == nil || !hasNewLockOwner(old, current.getBind()) {
 		return ErrLockTableBindChanged
 	}
