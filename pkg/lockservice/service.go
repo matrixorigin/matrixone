@@ -1376,9 +1376,18 @@ func (s *service) unlockWithContext(
 	txnID []byte,
 	commitTS timestamp.Timestamp,
 	mutations ...pb.ExtraMutation) error {
+	_, err := s.unlockWithContextAdmitted(ctx, txnID, commitTS, mutations...)
+	return err
+}
+
+func (s *service) unlockWithContextAdmitted(
+	ctx context.Context,
+	txnID []byte,
+	commitTS timestamp.Timestamp,
+	mutations ...pb.ExtraMutation) (bool, error) {
 	serviceCtx, admitted := s.beginTxnClosure()
 	if !admitted {
-		return nil
+		return false, nil
 	}
 	defer s.endTxnClosure()
 	ctx, cancelServiceClose := contextWithServiceClose(ctx, serviceCtx)
@@ -1390,13 +1399,13 @@ func (s *service) unlockWithContext(
 	}()
 
 	if err := ctx.Err(); err != nil {
-		return err
+		return true, err
 	}
 	if err := s.wait(ctx); err != nil {
-		return err
+		return true, err
 	}
 	if err := ctx.Err(); err != nil {
-		return err
+		return true, err
 	}
 	// This cleanup is cancellation-aware and therefore retryable. Keep the
 	// transaction registered until every table acknowledges release, and fence
@@ -1404,24 +1413,24 @@ func (s *service) unlockWithContext(
 	txn, txnGeneration, closureState := s.lockSynchronousTxnClosure(
 		txnID, mutations)
 	if closureState == synchronousTxnClosureStale {
-		return nil
+		return true, nil
 	}
 	if closureState == synchronousTxnClosureFallback {
 		releaseClosure, err := s.acquireTxnClosureAdmission(ctx, txnID, mutations)
 		if err != nil {
-			return err
+			return true, err
 		}
 		defer releaseClosure.release()
 
 		txn, txnGeneration, _ = s.lockActiveTxnGeneration(txnID)
 		if txn == nil {
-			return nil
+			return true, nil
 		}
 	}
 	defer txn.Unlock()
 	txn.beginClosingLocked(s.logger)
 	if !txn.waitAsyncLockOpsLocked(txnID, txnGeneration) {
-		return nil
+		return true, nil
 	}
 
 	defer logUnlockTxn(s.logger, txn)()
@@ -1433,10 +1442,10 @@ func (s *service) unlockWithContext(
 		return s.getLockTableForTxnUnlock(bind), nil
 	}, s.logger, mutations...)
 	if err != nil {
-		return err
+		return true, err
 	}
 	if s.activeTxnHolder.deleteActiveTxn(txnID) != txn {
-		return moerr.NewInternalErrorNoCtx(
+		return true, moerr.NewInternalErrorNoCtx(
 			"retryable transaction changed while finalizing closure")
 	}
 	s.releaseTxnBindRefs(binds)
@@ -1446,7 +1455,7 @@ func (s *service) unlockWithContext(
 	// needs to be notified to release memory.
 	s.deadlockDetector.txnClosed(txnID)
 	s.activeTxnHolder.freeActiveTxn(txn)
-	return nil
+	return true, nil
 }
 
 func (s *service) IsOrphanTxn(
