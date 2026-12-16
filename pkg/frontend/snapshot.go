@@ -713,6 +713,11 @@ func doRestoreSnapshot(ctx context.Context, ses *Session, stmt *tree.RestoreSnap
 		return stats, err
 	}
 	ctx = ownershipCtx
+	if stmt.Level == tree.RESTORELEVELDATABASE {
+		if err = validateRestoreDatabaseTarget(ctx, ses.GetService(), bh, snapshotName, dbName, toAccountId); err != nil {
+			return stats, err
+		}
+	}
 	var partialPrivileges *partialRestorePrivileges
 	if stmt.Level == tree.RESTORELEVELDATABASE || stmt.Level == tree.RESTORELEVELTABLE {
 		partialPrivileges, err = capturePartialRestorePrivileges(ctx, bh, toAccountId, dbName, tblName)
@@ -1231,6 +1236,9 @@ func restoreToDatabaseOrTable(
 			return err
 		}
 		if isMasterDb {
+			if ctx.Value(tree.CloneLevelCtxKey{}) == tree.RestoreCloneLevelDatabase {
+				return newRestoreDatabaseForeignKeyError(toCtx, dbName)
+			}
 			getLogger(sid).Debug(fmt.Sprintf("[%s] skip restore master db: %v, which has been referenced by foreign keys", snapshotName, dbName))
 			return
 		}
@@ -3268,6 +3276,23 @@ func checkTableIsMaster(
 		return true, nil
 	}
 	return false, nil
+}
+
+// Validate live dependencies before deleting foreign-key tables or replacing the database.
+func validateRestoreDatabaseTarget(ctx context.Context, sid string, bh BackgroundExec, restoreName, dbName string, accountID uint32) error {
+	ctx = defines.AttachAccountId(ctx, accountID)
+	referenced, err := checkDatabaseIsMaster(ctx, sid, bh, restoreName, dbName)
+	if err != nil {
+		return err
+	}
+	if referenced {
+		return newRestoreDatabaseForeignKeyError(ctx, dbName)
+	}
+	return nil
+}
+
+func newRestoreDatabaseForeignKeyError(ctx context.Context, dbName string) error {
+	return moerr.NewNotSupportedf(ctx, "can not restore database '%s' referenced by a foreign key constraint from another database", dbName)
 }
 
 // checkDatabaseIsMaster check if the database is master database
