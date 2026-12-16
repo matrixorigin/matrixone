@@ -394,8 +394,14 @@ func (b *OrderBinder) BindExpr(astExpr tree.Expr) (*plan.Expr, error) {
 		if numVal.Negative() {
 			colPos = -colPos
 		}
+		visibleArity := b.ctx.ordinaryVisibleArity
+		if visibleArity == 0 && len(b.selectList) > 0 {
+			// The expanded select list is the ordinary authored visible width.
+			// Hidden sort expressions appended below must never extend it.
+			visibleArity = len(b.selectList) - b.ctx.groupingSetOrderHiddenCount
+		}
 		if colPos < 1 || int(colPos) > len(b.ctx.projects) ||
-			(b.ctx.ordinaryVisibleArity > 0 && int(colPos) > b.ctx.ordinaryVisibleArity) {
+			(visibleArity > 0 && int(colPos) > visibleArity) {
 			return nil, moerr.NewSyntaxErrorf(b.GetContext(), "ORDER BY position %v is not in select list", colPos)
 		}
 
