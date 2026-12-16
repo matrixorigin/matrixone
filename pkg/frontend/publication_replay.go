@@ -369,8 +369,8 @@ func replayQueryPublication(ctx context.Context, bh BackgroundExec, pub *pubsub.
 		return moerr.NewInvalidInputf(ctx, "cannot restore query publication %s: source identity or schema changed", pub.PubName)
 	}
 	state := queryPublicationRestoreState(ctx)
-	back, ok := bh.(*backExec)
-	if state == nil || !ok || ts <= 0 {
+	ses := queryPublicationSessionFromExec(bh)
+	if state == nil || ses == nil || ts <= 0 {
 		return fail()
 	}
 	definition, err := pubsub.DecodeQueryPublication(pub.QueryDefinition)
@@ -387,7 +387,7 @@ func replayQueryPublication(ctx context.Context, bh BackgroundExec, pub *pubsub.
 		return err
 	}
 	tcc := InitTxnCompilerContext(pub.DbName)
-	tcc.SetExecCtx(&ExecCtx{reqCtx: ctx, ses: back.backSes})
+	tcc.SetExecCtx(&ExecCtx{reqCtx: ctx, ses: ses})
 	historicalMeta := &plan.SubscriptionMeta{DbName: pub.DbName, AccountId: int32(pub.PubAccountId), QueryDatabaseId: pub.DbId}
 	snapshot := &plan.Snapshot{TS: &timestamp.Timestamp{PhysicalTime: ts}}
 	if !definition.Unavailable {
@@ -408,7 +408,7 @@ func replayQueryPublication(ctx context.Context, bh BackgroundExec, pub *pubsub.
 		definition.Unavailable = !available
 	}
 
-	handler := back.backSes.GetTxnHandler()
+	handler := ses.GetTxnHandler()
 	db, err := handler.GetStorage().Database(ctx, pub.DbName, handler.GetTxn())
 	if err != nil {
 		return fail()
@@ -419,7 +419,7 @@ func replayQueryPublication(ctx context.Context, bh BackgroundExec, pub *pubsub.
 	}
 	restored := definition
 	if definition.Unavailable {
-		getLogger(back.backSes.GetService()).Warn("query publication is unavailable in the restored snapshot",
+		getLogger(ses.GetService()).Warn("query publication is unavailable in the restored snapshot",
 			zap.String("database", pub.DbName), zap.String("publication", pub.PubName), zap.Int64("snapshot-ts", ts))
 	} else {
 		meta := &plan.SubscriptionMeta{DbName: pub.DbName, AccountId: int32(target), QueryDatabaseId: dbID}

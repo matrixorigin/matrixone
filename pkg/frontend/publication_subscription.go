@@ -442,47 +442,28 @@ func createPublicationWithTableSelection(ctx context.Context, bh BackgroundExec,
 		}
 	}
 
-	if err = lockPublicationSchemaEvolution(ctx, bh); err != nil {
-		return err
-	}
-
+	var (
+		querySes  FeSession
+		queryMeta *plan.SubscriptionMeta
+		queryDef  *pubsub.QueryPublicationDefinition
+	)
 	if cp.Query != nil {
-		back, ok := bh.(*backExec)
-		if !ok {
+		querySes = queryPublicationSessionFromExec(bh)
+		if querySes == nil {
 			return moerr.NewInternalError(ctx, "query publication binding requires a SQL transaction")
 		}
-		binding := InitTxnCompilerContext(dbName)
-		binding.SetExecCtx(&ExecCtx{reqCtx: ctx, ses: back.backSes})
-		meta := &plan.SubscriptionMeta{Name: pubName, DbName: dbName, AccountId: int32(accountId), QueryDatabaseId: dbId}
-
-		var encoded []byte
+		queryMeta = &plan.SubscriptionMeta{Name: pubName, DbName: dbName, AccountId: int32(accountId), QueryDatabaseId: dbId}
 		if len(queryReplay) != 0 {
-			expected := queryReplay[0]
-			if !expected.Unavailable {
-				current, bindErr := plan2.RebindQueryPublicationDefinition(binding, cp.Query, meta, nil, expected)
-				if bindErr != nil {
-					return bindErr
-				}
-				if !plan2.QueryPublicationContractMatches(expected, current, true) {
-					return moerr.NewInvalidInput(ctx, "restored query publication source changed")
-				}
-				for i, source := range current.Sources {
-					if source.PhysicalID != expected.Sources[i].PhysicalID {
-						return moerr.NewInvalidInput(ctx, "restored query publication table was replaced")
-					}
-				}
-			}
-			encoded, err = pubsub.MarshalQueryPublication(expected)
-			if err != nil {
-				return err
-			}
-			if len(encoded) > pubsub.MaxStoredQueryPublicationDefinitionBytes {
-				return moerr.NewInvalidInput(ctx, "query publication definition is too large")
+			queryDef = queryReplay[0]
+			if queryDef == nil {
+				return moerr.NewInternalError(ctx, "query publication definition is missing")
 			}
 		} else {
+			binding := InitTxnCompilerContext(dbName)
+			binding.SetExecCtx(&ExecCtx{reqCtx: ctx, ses: querySes})
 			var mode string
 			divPrecision := function.DefaultDivPrecisionIncrement
-			if owner := upstreamUserSession(back.backSes); owner != nil {
+			if owner := upstreamUserSession(querySes); owner != nil {
 				rawMode, _ := owner.GetSessionSysVar("sql_mode")
 				mode, _ = rawMode.(string)
 				rawPrecision, _ := owner.GetSessionSysVar("div_precision_increment")
@@ -490,14 +471,39 @@ func createPublicationWithTableSelection(ctx context.Context, bh BackgroundExec,
 					divPrecision = int32(value)
 				}
 			}
-			definition, bindErr := plan2.BuildQueryPublicationDefinition(binding, cp.Query, meta, sessionLowerCaseTableNames, mode, divPrecision)
+			var bindErr error
+			queryDef, bindErr = plan2.BuildQueryPublicationDefinition(binding, cp.Query, queryMeta, sessionLowerCaseTableNames, mode, divPrecision)
 			if bindErr != nil {
 				return bindErr
 			}
-			if err = lockQueryPublicationSources(ctx, bh, binding, meta, definition); err != nil {
+		}
+		if err = lockQueryPublicationSources(ctx, bh, queryMeta, queryDef); err != nil {
+			return err
+		}
+	}
+
+	if err = lockPublicationSchemaEvolution(ctx, bh); err != nil {
+		return err
+	}
+
+	if cp.Query != nil {
+		var encoded []byte
+		if len(queryReplay) != 0 {
+			if err = verifyQueryPublicationForReplay(ctx, querySes, cp.Query, queryMeta, queryDef); err != nil {
 				return err
 			}
-			encoded, err = pubsub.MarshalNewQueryPublication(definition)
+			encoded, err = pubsub.MarshalQueryPublication(queryDef)
+			if err != nil {
+				return err
+			}
+			if len(encoded) > pubsub.MaxStoredQueryPublicationDefinitionBytes {
+				return moerr.NewInvalidInput(ctx, "query publication definition is too large")
+			}
+		} else {
+			if err = verifyQueryPublicationForCreate(ctx, querySes, cp.Query, queryMeta, queryDef); err != nil {
+				return err
+			}
+			encoded, err = pubsub.MarshalNewQueryPublication(queryDef)
 			if err != nil {
 				return err
 			}
@@ -577,7 +583,7 @@ func createPublicationWithTableSelection(ctx context.Context, bh BackgroundExec,
 
 // Keep the recipient and physical source locks first. The shared admission
 // lock is held by the background transaction through the catalog write.
-func lockPublicationSchemaEvolution(ctx context.Context, bh BackgroundExec) error {
+var lockPublicationSchemaEvolution = func(ctx context.Context, bh BackgroundExec) error {
 	locker, ok := bh.(catalogLockBackgroundExec)
 	if !ok {
 		return moerr.NewInternalError(ctx, "publication admission requires a native background executor")
@@ -802,9 +808,51 @@ func doAlterPublication(ctx context.Context, ses *Session, ap *tree.AlterPublica
 		dbName = ap.DbName
 	}
 	databaseCtx := ctx
-	var dbId uint64
+	var (
+		dbId                     uint64
+		queryAlterSes            FeSession
+		queryAlterMeta           *plan.SubscriptionMeta
+		queryAlterDef            *pubsub.QueryPublicationDefinition
+		queryAlterPrePhysicalIDs map[string]uint64
+		queryAlterPreHealthy     bool
+	)
 	if pub.IsQuery() || pub.InvalidScope {
 		dbId = pub.DbId
+		if alterQueryPublicationNeedsSourceValidation(pub, ap, accountNamesStr, newSubAccounts, oldSubAccounts) {
+			if pub.InvalidScope {
+				return moerr.NewInvalidInputf(ctx, "publication %s is unavailable", pub.PubName)
+			}
+			queryAlterDef, err = pubsub.DecodeQueryPublication(pub.QueryDefinition)
+			if err != nil || queryAlterDef.Unavailable {
+				return moerr.NewInvalidInputf(ctx, "query publication result %s is unavailable", pub.PubName)
+			}
+			queryAlterSes = queryPublicationSessionFromExec(bh)
+			if queryAlterSes == nil {
+				return moerr.NewInternalError(ctx, "query publication binding requires a SQL transaction")
+			}
+			databaseCtx = defines.AttachAccountId(ctx, pub.PubAccountId)
+			if dbType, err = lockPublicationDatabase(databaseCtx, bh, dbName, dbId); err != nil {
+				return err
+			}
+			if !isUserDatabaseType(dbType, currentProtocolVersionForService(bh.Service())) {
+				return moerr.NewInternalErrorf(ctx, "database '%s' is not a user database", dbName)
+			}
+			queryAlterMeta = &plan.SubscriptionMeta{
+				Name:            pubName,
+				DbName:          dbName,
+				AccountId:       int32(pub.PubAccountId),
+				QueryDatabaseId: dbId,
+			}
+			if err = lockQueryPublicationSources(databaseCtx, bh, queryAlterMeta, queryAlterDef); err != nil {
+				return err
+			}
+			queryAlterPrePhysicalIDs, queryAlterPreHealthy, err = observeQueryPublicationSourcePhysicalIDs(
+				databaseCtx, queryAlterSes, queryAlterMeta, queryAlterDef,
+			)
+			if err != nil {
+				return err
+			}
+		}
 	} else if dbName != pubsub.TableAll {
 		if _, ok := sysDatabases[dbName]; ok {
 			return moerr.NewInternalErrorf(ctx, "Unknown database name '%s', not support publishing system database", dbName)
@@ -917,6 +965,14 @@ func doAlterPublication(ctx context.Context, ses *Session, ap *tree.AlterPublica
 		}
 	} else if err = lockAndRevalidatePublicationForAlter(ctx, bh, pub); err != nil {
 		return err
+	}
+	if queryAlterDef != nil {
+		if err = verifyQueryPublicationForAlter(
+			databaseCtx, queryAlterSes, pub, queryAlterMeta, queryAlterDef,
+			queryAlterPrePhysicalIDs, queryAlterPreHealthy,
+		); err != nil {
+			return err
+		}
 	}
 
 	if pub.IsQuery() || pub.InvalidScope {
