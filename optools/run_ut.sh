@@ -53,6 +53,10 @@ UT_LINK_PARALLEL=${UT_LINK_PARALLEL:-"3"}
 UT_GOLD_LINKER=${UT_GOLD_LINKER:-"1"}
 # 1 compiles the plan race test binary at low priority during the light wave.
 UT_PLAN_WARM=${UT_PLAN_WARM:-"1"}
+# 1 runs the HNSW package inside the light wave when both run in this shard.
+# Its tests now wait more than they compute (about 50 core-s over 15-60 s), so
+# an exclusive stage left seven of eight cores idle.
+UT_HNSW_IN_LIGHT=${UT_HNSW_IN_LIGHT:-"1"}
 # The engine wave must not share the runner with cluster or resource-heavy
 # tests (its ISCP watermark assertions depend on CPU). Linking the pooled
 # embedded binaries uses about 2.5 of 8 cores and no cluster, so run the engine
@@ -4146,15 +4150,22 @@ function run_tests(){
                 overlap_light=0
             fi
         else
+            local light_run_scope=${light_test_scope} hnsw_in_light=0
+            if [[ "${UT_HNSW_IN_LIGHT}" == 1 && -n "${light_test_scope}" ]] &&
+                should_run_ut_stage light && should_run_ut_stage hnsw; then
+                hnsw_in_light=1
+                light_run_scope=$(order_scope_by_cost \
+                    "${light_test_scope}"$'\n'"${hnsw_package}" "${UT_LIGHT_COST_PROFILE:-}")
+            fi
             if should_run_ut_stage light && [[ -n "${light_test_scope}" ]]; then
                 if should_run_ut_stage plan; then start_plan_warm "${plan_package}"; fi
-                logger "INF" "Run light race-test packages with parallelism ${light_stage_parallel} (requested ${UT_LIGHT_PARALLEL}, global ${UT_PARALLEL})"
-                run_ut_command "light" "light race-test packages" env LD_LIBRARY_PATH="${LD_LIBRARY_PATH}" CGO_CFLAGS="${CGO_CFLAGS}" CGO_LDFLAGS="${CGO_LDFLAGS}" go test ${GO_MODULE_MODE} "${GO_RACE_TEST_FLAGS[@]}" ${LIGHT_TOOL_FLAGS[@]+"${LIGHT_TOOL_FLAGS[@]}"} -short -v -json -tags "${TAGS}" -p ${light_stage_parallel} -timeout "${UT_TIMEOUT}m" $light_test_scope
+                logger "INF" "Run light race-test packages with parallelism ${light_stage_parallel} (requested ${UT_LIGHT_PARALLEL}, global ${UT_PARALLEL}, hnsw included ${hnsw_in_light})"
+                run_ut_command "light" "light race-test packages" env LD_LIBRARY_PATH="${LD_LIBRARY_PATH}" CGO_CFLAGS="${CGO_CFLAGS}" CGO_LDFLAGS="${CGO_LDFLAGS}" go test ${GO_MODULE_MODE} "${GO_RACE_TEST_FLAGS[@]}" ${LIGHT_TOOL_FLAGS[@]+"${LIGHT_TOOL_FLAGS[@]}"} -short -v -json -tags "${TAGS}" -p ${light_stage_parallel} -timeout "${UT_TIMEOUT}m" $light_run_scope
                 light_status=$?
                 if ut_drain_failed; then UT_TEST_STATUS=1; return 0; fi
             fi
 
-            if should_run_ut_stage hnsw; then
+            if should_run_ut_stage hnsw && (( hnsw_in_light == 0 )); then
                 logger "INF" "Run HNSW race-test package with exclusive runner CPU"
                 run_ut_command "hnsw" "HNSW race-test package" env LD_LIBRARY_PATH="${LD_LIBRARY_PATH}" CGO_CFLAGS="${CGO_CFLAGS}" CGO_LDFLAGS="${CGO_LDFLAGS}" go test ${GO_MODULE_MODE} "${GO_RACE_TEST_FLAGS[@]}" -short -v -json -tags "${TAGS}" -p 1 -timeout "${UT_TIMEOUT}m" "${hnsw_package}"
                 hnsw_status=$?

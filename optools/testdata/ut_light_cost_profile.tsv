@@ -1,6 +1,7 @@
 # Light race wave, integer milliseconds: median package test time over the
 # UT diagnostics of runs 49530250425 49535053438 49538149071 49543821662 49551346121 49554512230 49555342900 49574732901 49578004597 49579810181 49606942227 49610678368 49616131156 49621223118 49637324230 49674880271 49679273079.
 # Only packages of 5 s or more are listed; order_scope_by_cost starts them first.
+# pkg/vectorindex/hnsw runs in the light wave under UT_HNSW_IN_LIGHT=1.
 github.com/matrixorigin/matrixone/pkg/sql/colexec/aggexec	199860
 github.com/matrixorigin/matrixone/pkg/logservice	185787
 github.com/matrixorigin/matrixone/pkg/lockservice	78365
@@ -21,6 +22,7 @@ github.com/matrixorigin/matrixone/pkg/taskservice	24631
 github.com/matrixorigin/matrixone/pkg/vm/engine/tae/rpc	23658
 github.com/matrixorigin/matrixone/pkg/vm/engine/disttae/logtailreplay	23536
 github.com/matrixorigin/matrixone/pkg/cdc	23496
+github.com/matrixorigin/matrixone/pkg/vectorindex/hnsw	23011
 github.com/matrixorigin/matrixone/pkg/common/morpc	22320
 github.com/matrixorigin/matrixone/pkg/sql/colexec/window	22028
 github.com/matrixorigin/matrixone/pkg/udf/python	21994

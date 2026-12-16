@@ -1987,6 +1987,11 @@ func TestRunTestsPlacesHNSWBeforeLightIssuesOverlap(t *testing.T) {
 	t.Parallel()
 	mock := `#!/bin/bash
 if [[ "$1" == version ]]; then exit 0; fi
+if [[ "$*" == *pkg/vectorindex/hnsw* && "$*" == *pkg/light-package* ]]; then
+ printf 'light-with-hnsw\n'
+ touch "$CASE_DIR/hnsw-done"
+ exit 0
+fi
 if [[ "$*" == *pkg/vectorindex/hnsw* ]]; then
  printf 'hnsw\n'
  touch "$CASE_DIR/hnsw-done"
@@ -2040,6 +2045,8 @@ exit 0
 `
 	type lightScheduleCase struct {
 		name, parallel, lightParallel, expectedLightParallel, overlap, overlapParallel, expectOverlap, expected, expectedStatus, forceLaunchFailure, prebuild, expectPrebuildActive, embeddedStatus string
+		// hnswInLight is UT_HNSW_IN_LIGHT; empty keeps the exclusive HNSW stage.
+		hnswInLight string
 	}
 	cases := []lightScheduleCase{
 		{name: "default-off", parallel: "6", lightParallel: "__default__", expectedLightParallel: "6", overlap: "__default__", overlapParallel: "2", expectOverlap: "0", expected: "light\nlight-end\nhnsw\nserial\nserial-end", expectedStatus: "0", forceLaunchFailure: "0"},
@@ -2103,7 +2110,12 @@ if [[ "$PREBUILD_VALUE" == 1 ]]; then
 fi
 `
 			runCase := func(caseData lightScheduleCase) ([]byte, error) {
+				hnswInLight := caseData.hnswInLight
+				if hnswInLight == "" {
+					hnswInLight = "0"
+				}
 				return scheduleHarnessWithMock(t, script, mock,
+					"UT_HNSW_IN_LIGHT="+hnswInLight,
 					"UT_PARALLEL_VALUE="+caseData.parallel,
 					"UT_LIGHT_PARALLEL_VALUE="+caseData.lightParallel,
 					"UT_OVERLAP_VALUE="+caseData.overlap,
@@ -2131,6 +2143,9 @@ fi
 			// Keep the existing subtest identity set stable while adding the
 			// new budget and fallback counterexamples as same-test harness runs.
 			for _, extra := range []lightScheduleCase{
+				// HNSW joins the light wave: one light command carries it and no
+				// exclusive HNSW command runs.
+				{name: "hnsw-in-light", parallel: "8", lightParallel: "__default__", expectedLightParallel: "8", overlap: "0", overlapParallel: "2", expectOverlap: "0", expected: "light-with-hnsw\nserial\nserial-end", expectedStatus: "0", forceLaunchFailure: "0", hnswInLight: "1"},
 				{name: "explicit-light-six", parallel: "6", lightParallel: "6", expectedLightParallel: "6", overlap: "0", overlapParallel: "2", expectOverlap: "0", expected: "light\nlight-end\nhnsw\nserial\nserial-end", expectedStatus: "0", forceLaunchFailure: "0"},
 				{name: "overlap-capped", parallel: "6", lightParallel: "1", expectedLightParallel: "1", overlap: "1", overlapParallel: "4", expectOverlap: "1", expected: "hnsw\nserial\nserial-end\nlight\nlight-end", expectedStatus: "0", forceLaunchFailure: "0"},
 				{name: "overlap-fallback-capped", parallel: "6", lightParallel: "1", expectedLightParallel: "1", overlap: "1", overlapParallel: "4", expectOverlap: "0", expected: "hnsw\nlight\nlight-end\nserial\nserial-end", expectedStatus: "0", forceLaunchFailure: "1"},
