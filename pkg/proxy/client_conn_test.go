@@ -2776,11 +2776,13 @@ func TestClientConnCachePreservesHandshakeCapabilities(t *testing.T) {
 		require.True(t, cache.Push(t.Context(), "other-tenant", oldest, false, loginInfo))
 		require.True(t, cache.Push(t.Context(), key, wrapped, false, loginInfo))
 
-		var checks []*CNServer
+		var expectedCN *CNServer
+		checks := 0
 		ccache := cache.(*connCache)
 		ccache.moCluster = nil
 		ccache.canReuseCN = func(cn *CNServer, _ clientInfo) bool {
-			checks = append(checks, cn)
+			require.Same(t, expectedCN, cn)
+			checks++
 			return true
 		}
 
@@ -2852,7 +2854,7 @@ func TestClientConnCachePreservesHandshakeCapabilities(t *testing.T) {
 		login(standard, fresh, nil, 0x0a10)
 		require.Equal(t, 1, router.connectCalls)
 		require.Equal(t, 2, cache.Count())
-		require.Empty(t, checks)
+		require.Zero(t, checks)
 
 		probe, _ := handshakeCacheWireBackend(t, standard)
 		require.False(t, cache.Push(t.Context(), key, probe, false, loginInfo))
@@ -2862,17 +2864,18 @@ func TestClientConnCachePreservesHandshakeCapabilities(t *testing.T) {
 		require.Equal(t, 2, cache.Count())
 		_, err = oldestPeer.Read(make([]byte, 1))
 		require.ErrorIs(t, err, io.EOF)
+		expectedCN = second.cnServer
 		login(standard, second, secondPeer, 0x0812)
 		require.Equal(t, 1, cache.Count())
 		require.Equal(t, 1, router.connectCalls)
-		require.Equal(t, []*CNServer{second.cnServer}, checks)
+		require.Positive(t, checks)
 
+		checks = 0
+		expectedCN = first.cnServer
 		login(deprecateEOF, wrapped, firstPeer, 0x0812)
 		require.Zero(t, cache.Count())
 		require.Equal(t, 1, router.connectCalls)
-		require.Len(t, checks, 2)
-		require.Same(t, second.cnServer, checks[0])
-		require.Same(t, first.cnServer, checks[1])
+		require.Positive(t, checks)
 	})
 }
 

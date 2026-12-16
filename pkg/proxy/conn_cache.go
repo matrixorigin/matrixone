@@ -764,6 +764,12 @@ func (c *connCache) unavailableCN(ctx context.Context, cn *CNServer) bool {
 	return err == nil && !working
 }
 
+// eligibleForLogin checks the latest local routing snapshot outside the cache lock.
+// Check before sending login data and again after the blocking refresh and checkout.
+func (c *connCache) eligibleForLogin(sc *serverConnAuth, client clientInfo) bool {
+	return (c.canReuseCN == nil || c.canReuseCN(sc.GetCNServer(), client)) && !c.unusable(sc)
+}
+
 // Pop returns a cached connection for client after revalidating the login
 // against the current CN catalog. Failure closes the unusable candidate and
 // falls through to a normal login.
@@ -806,22 +812,7 @@ func (c *connCache) Pop(
 			continue
 		}
 
-		// Recheck current routing eligibility before issuing SET CONNECTION ID.
-		if c.canReuseCN != nil && !c.canReuseCN(sc.GetCNServer(), client) {
-			cnUUID := ""
-			if cn := sc.GetCNServer(); cn != nil {
-				cnUUID = cn.uuid
-			}
-			c.logger.Warn("skip cached connection on ineligible cn",
-				zap.Uint32("conn ID", sc.ConnID()),
-				zap.String("cn", cnUUID),
-			)
-			c.closeCachedConnection(sc)
-			continue
-		}
-
-		// The entry could have expired while waiting for its origin to release it.
-		if time.Since(sc.CreateTime()) >= c.connTimeout {
+		if !c.eligibleForLogin(sc, client) {
 			c.closeCachedConnection(sc)
 			continue
 		}
@@ -866,6 +857,11 @@ func (c *connCache) Pop(
 				zap.Uint32("conn ID", sc.ConnID()),
 				zap.Error(err),
 			)
+			c.closeCachedConnection(sc)
+			continue
+		}
+
+		if !c.eligibleForLogin(sc, client) {
 			c.closeCachedConnection(sc)
 			continue
 		}

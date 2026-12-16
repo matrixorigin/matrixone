@@ -513,16 +513,66 @@ func TestConnCachePopClearsReadDeadlineAfterConnectionID(t *testing.T) {
 	})
 }
 
-type cancelOnHandoffConn struct {
+type onHandoffConn struct {
 	net.Conn
-	cancel context.CancelFunc
+	onClear func()
 }
 
-func (c cancelOnHandoffConn) SetReadDeadline(d time.Time) error {
+func (c onHandoffConn) SetReadDeadline(d time.Time) error {
 	if d.IsZero() {
-		c.cancel()
+		c.onClear()
 	}
 	return c.Conn.SetReadDeadline(d)
+}
+
+func TestConnCachePopRechecksHandoff(t *testing.T) {
+	for _, phase := range []string{"before refresh", "during refresh", "after checkout", "expired during refresh"} {
+		t.Run(phase, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				local, peer := net.Pipe()
+				defer local.Close()
+				defer peer.Close()
+				eligible := phase != "before refresh"
+				first := newMockServerConn(onHandoffConn{local, func() {
+					if phase == "after checkout" {
+						eligible = false
+					}
+				}})
+				first.setCN(&CNServer{uuid: "first"})
+				second := newMockServerConn(nil)
+				second.setCN(&CNServer{uuid: "second"})
+				if phase == "expired during refresh" {
+					first.createTime = time.Now().Add(-defaultConnTimeout + time.Second)
+				}
+				refresh := func(_ context.Context, sc ServerConn, _ clientInfo, _, _ []byte) error {
+					if sc == first {
+						switch phase {
+						case "before refresh":
+							t.Fatal("ineligible backend received a refresh")
+						case "during refresh":
+							eligible = false
+						case "expired during refresh":
+							time.Sleep(time.Second)
+						}
+					}
+					return nil
+				}
+				runTestWithNewConnCacheWithRefresh(t, refresh, func(cache ConnCache) {
+					cache.(*connCache).canReuseCN = func(cn *CNServer, _ clientInfo) bool {
+						return cn == second.cn || eligible
+					}
+					client := cacheTestClient()
+					require.True(t, cache.Push(t.Context(), "tenant", first, false, client))
+					require.True(t, cache.Push(t.Context(), "tenant", second, false, client))
+					got := cache.Pop(t.Context(), "tenant", 1, nil, nil, client)
+					require.Same(t, second, got)
+					require.NoError(t, got.Close())
+					require.ErrorIs(t, local.SetDeadline(time.Time{}), io.ErrClosedPipe)
+					require.Zero(t, cache.Count())
+				})
+			})
+		})
+	}
 }
 
 func TestConnCachePopCanceledAtHandoff(t *testing.T) {
@@ -533,7 +583,7 @@ func TestConnCachePopCanceledAtHandoff(t *testing.T) {
 		defer local.Close()
 		defer peer.Close()
 		client := cacheTestClient()
-		first := newMockServerConn(cancelOnHandoffConn{local, cancel})
+		first := newMockServerConn(onHandoffConn{local, cancel})
 		second := newMockServerConn(nil)
 		require.True(t, cache.Push(ctx, "tenant", first, false, client))
 		require.True(t, cache.Push(ctx, "tenant", second, false, client))
@@ -1084,7 +1134,7 @@ func TestConnCacheEvictsDrainingBackendWithoutOriginReady(t *testing.T) {
 					require.Equal(t, start, time.Now(), "incompatible origin delayed checkout")
 					require.Zero(t, probe.visits, "incompatible FIFO was scanned")
 					require.Equal(t, []string{healthy.cnServer.uuid}, discovery.selected)
-					require.Equal(t, []string{healthy.cnServer.uuid}, checked)
+					require.Equal(t, []string{healthy.cnServer.uuid, healthy.cnServer.uuid}, checked)
 					require.Equal(t, 1, cache.Count())
 
 					switch reclaim {
@@ -1108,7 +1158,7 @@ func TestConnCacheEvictsDrainingBackendWithoutOriginReady(t *testing.T) {
 						require.Equal(t, start, time.Now(), "draining origin delayed return")
 						require.Equal(t, 2, cache.Count())
 					}
-					require.Equal(t, []string{healthy.cnServer.uuid}, checked)
+					require.Equal(t, []string{healthy.cnServer.uuid, healthy.cnServer.uuid}, checked)
 					require.True(t, draining.cacheClosed())
 					_, err := drainingPeer.Read(make([]byte, 1))
 					require.ErrorIs(t, err, io.EOF)
