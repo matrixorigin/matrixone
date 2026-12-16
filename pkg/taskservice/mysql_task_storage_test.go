@@ -2139,7 +2139,7 @@ func TestUpdateCDCTaskBranchesInSqlMock(t *testing.T) {
 		})
 		require.ErrorIs(t, err, commitErr)
 		_, direct := err.(*mysqlDriver.MySQLError)
-		require.False(t, direct, "commit failure must retain its transaction boundary")
+		require.True(t, direct, "a confirmed commit conflict must remain identifiable")
 		mock.ExpectClose()
 		require.NoError(t, storage.Close())
 	})

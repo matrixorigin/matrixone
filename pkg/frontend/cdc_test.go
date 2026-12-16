@@ -570,7 +570,6 @@ type testTaskService struct {
 	db                  *sql.DB
 	dTask               []task.DaemonTask
 	curDTaskId          int
-	taskKeyMap          map[taskservice.CDCTaskKey]struct{}
 	sqlExec             taskservice.SqlExecutor
 	updateCDCTaskErrors []error
 	updateCDCTaskCalls  int
@@ -610,7 +609,7 @@ func (ts *testTaskService) UpdateCDCTask(
 	ts.data = append(ts.data, testTaskData{
 		status: status,
 	})
-	return callback(ctx, status, ts.taskKeyMap, ts.sqlExec)
+	return callback(ctx, status, make(map[taskservice.CDCTaskKey]struct{}), ts.sqlExec)
 }
 
 func (ts *testTaskService) Close() error {
@@ -704,25 +703,6 @@ func (ts *testTaskService) StopScheduleSQLTask() {
 func (ts *testTaskService) GetStorage() taskservice.TaskStorage {
 	//TODO implement me
 	panic("implement me")
-}
-
-var _ taskservice.SqlExecutor = new(testSqlExecutor)
-
-type testSqlExecutor struct {
-	db     *sql.DB
-	genIdx func(sql string) int
-}
-
-func (sExec *testSqlExecutor) PrepareContext(ctx context.Context, query string) (*sql.Stmt, error) {
-	return sExec.db.PrepareContext(ctx, query)
-}
-
-func (sExec *testSqlExecutor) ExecContext(ctx context.Context, query string, args ...interface{}) (sql.Result, error) {
-	return sExec.db.ExecContext(ctx, query, args...)
-}
-
-func (sExec *testSqlExecutor) QueryContext(ctx context.Context, query string, args ...interface{}) (*sql.Rows, error) {
-	return sExec.db.QueryContext(ctx, query, args...)
 }
 
 var _ ie.InternalExecutor = new(testIE)
@@ -1023,52 +1003,7 @@ const (
 	mSqlIdx1 int = iota
 	mSqlIdx2
 	mSqlIdx3
-	mSqlIdx4
 	mSqlIdx5
-	mSqlIdx6
-	mSqlIdx7
-	mSqlIdx8
-	mSqlIdx9
-	mSqlIdx10
-	mSqlIdx11
-	mSqlIdx12
-	mSqlIdx13
-	mSqlIdx14
-	mSqlIdx15
-	mSqlIdx16
-	mSqlIdx17
-	mSqlIdx18
-	mSqlIdx19
-	mSqlIdx20
-	mSqlIdx21
-	mSqlIdx22
-	mSqlIdx23
-	mSqlIdx24
-	mSqlIdx25
-	mSqlIdx26
-	mSqlIdx27
-	mSqlIdx28
-	mSqlIdx29
-	mSqlIdx30
-	mSqlIdx31
-	mSqlIdx32
-	mSqlIdx33
-	mSqlIdx34
-	mSqlIdx35
-	mSqlIdx36
-	mSqlIdx37
-	mSqlIdx38
-	mSqlIdx39
-	mSqlIdx40
-	mSqlIdx41
-	mSqlIdx42
-	mSqlIdx43
-	mSqlIdx44
-	mSqlIdx45
-	mSqlIdx46
-	mSqlIdx47
-	mSqlIdx48
-	mSqlIdx49
 	mSqlIdx50
 )
 
@@ -1289,817 +1224,133 @@ func TestRegisterCdcExecutor(t *testing.T) {
 	}
 }
 
-func Test_updateCdcTask_cancel(t *testing.T) {
-	type args struct {
-		ctx          context.Context
-		targetStatus task.TaskStatus
-		taskKeyMap   map[taskservice.CDCTaskKey]struct{}
-		tx           taskservice.SqlExecutor
-		accountId    uint64
-		taskName     string
-	}
+type cdcReadBarrier struct {
+	engine.Engine
+	err error
+}
 
-	db, mock, err := sqlmock.New()
-	assert.NoError(t, err)
+func (b cdcReadBarrier) AcquirePeerLogtailReadBarrier(context.Context) (timestamp.Timestamp, bool, error) {
+	return timestamp.Timestamp{PhysicalTime: 42}, true, b.err
+}
 
-	sql7 := "SELECT task_id FROM `mo_catalog`.`mo_cdc_task` WHERE 1=1 AND account_id = 0 AND task_name = 'task1'"
-
-	mock.ExpectQuery(sql7).WillReturnRows(
-		sqlmock.NewRows([]string{"task_id"}).AddRow("taskID-1"))
-
-	sql8 := "DELETE FROM `mo_catalog`.`mo_cdc_task` WHERE 1=1 AND account_id = 0 AND task_name = 'task1'"
-	mock.ExpectExec(sql8).WillReturnResult(sqlmock.NewResult(1, 1))
-
-	sql9 := "DELETE FROM `mo_catalog`.`mo_cdc_watermark` WHERE account_id = 0 AND task_id = 'taskID-1'"
-	mock.ExpectExec(sql9).WillReturnResult(sqlmock.NewResult(1, 1))
-
-	genSqlIdx := func(sql string) int {
-		mSql7, err := regexp.MatchString(sql7, sql)
-		assert.NoError(t, err)
-
-		mSql8, err := regexp.MatchString(sql8, sql)
-		assert.NoError(t, err)
-
-		if mSql7 {
-			return mSqlIdx7
-		} else if mSql8 {
-			return mSqlIdx8
-		}
-		return -1
-	}
-
-	tx := &testSqlExecutor{
-		db:     db,
-		genIdx: genSqlIdx,
-	}
-
-	tests := []struct {
-		name    string
-		args    args
-		want    int
-		wantErr assert.ErrorAssertionFunc
+func TestCDCControlStatements(t *testing.T) {
+	named := &tree.AllOrNotCDC{TaskName: "task1"}
+	all := &tree.AllOrNotCDC{All: true}
+	for _, tc := range []struct {
+		name   string
+		stmt   tree.Statement
+		all    bool
+		status task.TaskStatus
+		state  string
 	}{
-		{
-			name: "t1",
-			args: args{
-				ctx:          context.Background(),
-				targetStatus: task.TaskStatus_CancelRequested,
-				taskKeyMap:   map[taskservice.CDCTaskKey]struct{}{},
-				tx:           tx,
-				accountId:    sysAccountID,
-				taskName:     "task1",
-			},
-		},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			_, err := onPreUpdateCDCTasks(tt.args.ctx, tt.args.targetStatus, tt.args.taskKeyMap, tt.args.tx, tt.args.accountId, tt.args.taskName, false)
-			assert.NoError(t, err, "updateCdcTask(%v, %v, %v, %v, %v, %v)", tt.args.ctx, tt.args.targetStatus, tt.args.taskKeyMap, tt.args.tx, tt.args.accountId, tt.args.taskName)
+		{"drop", &tree.DropCDC{Option: named}, false, task.TaskStatus_CancelRequested, ""},
+		{"drop all", &tree.DropCDC{Option: all}, true, task.TaskStatus_CancelRequested, ""},
+		{"pause", &tree.PauseCDC{Option: named}, false, task.TaskStatus_PauseRequested, cdc.CDCState_Pausing},
+		{"pause all", &tree.PauseCDC{Option: all}, true, task.TaskStatus_PauseRequested, cdc.CDCState_Pausing},
+		{"resume", &tree.ResumeCDC{TaskName: "task1"}, false, task.TaskStatus_ResumeRequested, cdc.CDCState_Running},
+		{"restart", &tree.RestartCDC{TaskName: "task1"}, false, task.TaskStatus_RestartRequested, cdc.CDCState_Restarting},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ses := newTestSession(t, gomock.NewController(t))
+			defer ses.Close()
+			db, mock, err := sqlmock.New()
+			require.NoError(t, err)
+			defer db.Close()
+			service := &testTaskService{sqlExec: db}
+			old := getPu("")
+			defer setPu("", old)
+			setPu("", &config.ParameterUnit{TaskService: service, StorageEngine: cdcReadBarrier{}})
+			filter := " WHERE 1=1 AND account_id = 0"
+			if !tc.all {
+				filter += " AND task_name = 'task1'"
+			}
+			mock.ExpectQuery("SELECT task_id FROM .*mo_cdc_task." + filter + "$").WillReturnRows(sqlmock.NewRows([]string{"task_id"}).AddRow("id1"))
+			if tc.status == task.TaskStatus_CancelRequested {
+				mock.ExpectExec("DELETE FROM .*mo_cdc_task." + filter + "$").WillReturnResult(sqlmock.NewResult(0, 1))
+				mock.ExpectExec("DELETE FROM .*mo_cdc_watermark.*task_id = 'id1'").WillReturnResult(sqlmock.NewResult(0, 1))
+			} else {
+				mock.ExpectExec("UPDATE .*mo_cdc_task. SET state = .*" + filter + "$").WithArgs(tc.state).WillReturnResult(sqlmock.NewResult(0, 1))
+			}
+			ses.GetTxnCompileCtx().execCtx = &ExecCtx{reqCtx: t.Context(), stmt: tc.stmt}
+			_, err = execInFrontend(ses, ses.GetTxnCompileCtx().execCtx)
+			require.NoError(t, err)
+			require.Len(t, service.data, 1)
+			require.Equal(t, tc.status, service.data[0].status)
+			require.NoError(t, mock.ExpectationsWereMet())
 		})
 	}
 }
 
-func Test_updateCdcTask_pause(t *testing.T) {
-	type args struct {
-		ctx          context.Context
-		targetStatus task.TaskStatus
-		taskKeyMap   map[taskservice.CDCTaskKey]struct{}
-		tx           taskservice.SqlExecutor
-		accountId    uint64
-		taskName     string
-	}
-
+func TestCDCControlLookup(t *testing.T) {
 	db, mock, err := sqlmock.New()
-	assert.NoError(t, err)
-
-	sql10 := "SELECT task_id FROM `mo_catalog`.`mo_cdc_task` WHERE 1=1 AND account_id = 0 AND task_name = 'task1'"
-	mock.ExpectQuery(sql10).WillReturnRows(
-		sqlmock.NewRows([]string{"task_id"}).AddRow("taskID-1"))
-
-	sql11 := "UPDATE `mo_catalog`.`mo_cdc_task` SET state = .* WHERE 1=1 AND account_id = 0 AND task_name = 'task1'"
-	mock.ExpectPrepare(sql11)
-
-	sql12 := "UPDATE `mo_catalog`.`mo_cdc_task` SET state = .* WHERE 1=1 AND account_id = 0 AND task_name = 'task1'"
-	mock.ExpectExec(sql12).WithArgs("pausing").WillReturnResult(sqlmock.NewResult(1, 1))
-
-	sql13 := "DELETE FROM `mo_catalog`.`mo_cdc_task` WHERE 1=1 AND account_id = 0 AND task_name = 'task1'"
-	mock.ExpectExec(sql13).WillReturnResult(sqlmock.NewResult(1, 1))
-
-	sql14 := "DELETE FROM `mo_catalog`.`mo_cdc_watermark` WHERE account_id = 0 AND task_id = 'taskID-1'"
-	mock.ExpectExec(sql14).WillReturnResult(sqlmock.NewResult(1, 1))
-
-	genSqlIdx := func(sql string) int {
-		mSql10, err := regexp.MatchString(sql10, sql)
-		assert.NoError(t, err)
-		mSql11, err := regexp.MatchString(sql11, sql)
-		assert.NoError(t, err)
-		mSql12, err := regexp.MatchString(sql12, sql)
-		assert.NoError(t, err)
-		mSql13, err := regexp.MatchString(sql13, sql)
-		assert.NoError(t, err)
-
-		if mSql10 {
-			return mSqlIdx10
-		} else if mSql11 {
-			return mSqlIdx11
-		} else if mSql12 {
-			return mSqlIdx12
-		} else if mSql13 {
-			return mSqlIdx13
-		}
-
-		return -1
-	}
-
-	tx := &testSqlExecutor{
-		db:     db,
-		genIdx: genSqlIdx,
-	}
-
-	tests := []struct {
-		name    string
-		args    args
-		want    int
-		wantErr assert.ErrorAssertionFunc
-	}{
-		{
-			name: "t1",
-			args: args{
-				ctx:          context.Background(),
-				targetStatus: task.TaskStatus_PauseRequested,
-				taskKeyMap:   map[taskservice.CDCTaskKey]struct{}{},
-				tx:           tx,
-				accountId:    sysAccountID,
-				taskName:     "task1",
-			},
-		},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			_, err := onPreUpdateCDCTasks(tt.args.ctx, tt.args.targetStatus, tt.args.taskKeyMap, tt.args.tx, tt.args.accountId, tt.args.taskName, false)
-			assert.NoError(t, err, "updateCdcTask(%v, %v, %v, %v, %v, %v)", tt.args.ctx, tt.args.targetStatus, tt.args.taskKeyMap, tt.args.tx, tt.args.accountId, tt.args.taskName)
-		})
-	}
-}
-
-func Test_updateCdcTask_restart(t *testing.T) {
-	type args struct {
-		ctx          context.Context
-		targetStatus task.TaskStatus
-		taskKeyMap   map[taskservice.CDCTaskKey]struct{}
-		tx           taskservice.SqlExecutor
-		accountId    uint64
-		taskName     string
-	}
-
-	db, mock, err := sqlmock.New()
-	assert.NoError(t, err)
-
-	sql15 := "SELECT task_id FROM `mo_catalog`.`mo_cdc_task` WHERE 1=1 AND account_id = 0 AND task_name = 'task1'"
-	mock.ExpectQuery(sql15).WillReturnRows(
-		sqlmock.NewRows([]string{"task_id"}).AddRow("taskID-1"))
-	sql16 := "UPDATE `mo_catalog`.`mo_cdc_task` SET state = .* WHERE 1=1 AND account_id = 0 AND task_name = 'task1'"
-	mock.ExpectPrepare(sql16)
-	mock.ExpectExec(sql16).WithArgs(cdc.CDCState_Restarting).WillReturnResult(sqlmock.NewResult(1, 1))
-
-	genSqlIdx := func(sql string) int {
-		mSql15, err := regexp.MatchString(sql15, sql)
-		assert.NoError(t, err)
-
-		if mSql15 {
-			return mSqlIdx15
-		}
-
-		return -1
-	}
-
-	tx := &testSqlExecutor{
-		db:     db,
-		genIdx: genSqlIdx,
-	}
-
-	tests := []struct {
-		name    string
-		args    args
-		want    int
-		wantErr assert.ErrorAssertionFunc
-	}{
-		{
-			name: "t1",
-			args: args{
-				ctx:          context.Background(),
-				targetStatus: task.TaskStatus_RestartRequested,
-				taskKeyMap:   map[taskservice.CDCTaskKey]struct{}{},
-				tx:           tx,
-				accountId:    sysAccountID,
-				taskName:     "task1",
-			},
-		},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			_, err := onPreUpdateCDCTasks(tt.args.ctx, tt.args.targetStatus, tt.args.taskKeyMap, tt.args.tx, tt.args.accountId, tt.args.taskName, false)
-			assert.NoError(t, err, "updateCdcTask(%v, %v, %v, %v, %v, %v)", tt.args.ctx, tt.args.targetStatus, tt.args.taskKeyMap, tt.args.tx, tt.args.accountId, tt.args.taskName)
-			assert.NoError(t, mock.ExpectationsWereMet())
-		})
-	}
-}
-
-func Test_updateCdcTask_resume(t *testing.T) {
-	type args struct {
-		ctx          context.Context
-		targetStatus task.TaskStatus
-		taskKeyMap   map[taskservice.CDCTaskKey]struct{}
-		tx           taskservice.SqlExecutor
-		accountId    uint64
-		taskName     string
-	}
-
-	db, mock, err := sqlmock.New()
-	assert.NoError(t, err)
-
-	sql20 := "SELECT task_id FROM `mo_catalog`.`mo_cdc_task` WHERE 1=1 AND account_id = 0 AND task_name = 'task1'"
-	mock.ExpectQuery(sql20).WillReturnRows(
-		sqlmock.NewRows([]string{"task_id"}).AddRow("taskID-1"))
-
-	sql21 := "UPDATE `mo_catalog`.`mo_cdc_task` SET state = .* WHERE 1=1 AND account_id = 0 AND task_name = 'task1'"
-	mock.ExpectPrepare(sql21)
-
-	sql22 := "UPDATE `mo_catalog`.`mo_cdc_task` SET state = .* WHERE 1=1 AND account_id = 0 AND task_name = 'task1'"
-	mock.ExpectExec(sql22).WillReturnResult(sqlmock.NewResult(1, 1))
-
-	sql23 := "DELETE FROM `mo_catalog`.`mo_cdc_watermark` WHERE account_id = 0 AND task_id = 'taskID-1'"
-	mock.ExpectExec(sql23).WillReturnResult(sqlmock.NewResult(1, 1))
-
-	sql24 := "DELETE FROM `mo_catalog`.`mo_cdc_task` WHERE account_id = 0 AND task_name = 'task1'"
-	mock.ExpectExec(sql24).WillReturnResult(sqlmock.NewResult(1, 1))
-
-	genSqlIdx := func(sql string) int {
-		mSql20, err := regexp.MatchString(sql20, sql)
-		assert.NoError(t, err)
-		mSql21, err := regexp.MatchString(sql21, sql)
-		assert.NoError(t, err)
-		mSql22, err := regexp.MatchString(sql22, sql)
-		assert.NoError(t, err)
-		mSql24, err := regexp.MatchString(sql24, sql)
-		assert.NoError(t, err)
-
-		if mSql20 {
-			return mSqlIdx20
-		} else if mSql21 {
-			return mSqlIdx21
-		} else if mSql22 {
-			return mSqlIdx22
-		} else if mSql24 {
-			return mSqlIdx24
-		}
-
-		return -1
-	}
-
-	tx := &testSqlExecutor{
-		db:     db,
-		genIdx: genSqlIdx,
-	}
-
-	tests := []struct {
-		name    string
-		args    args
-		want    int
-		wantErr assert.ErrorAssertionFunc
-	}{
-		{
-			name: "t1",
-			args: args{
-				ctx:          context.Background(),
-				targetStatus: task.TaskStatus_ResumeRequested,
-				taskKeyMap:   map[taskservice.CDCTaskKey]struct{}{},
-				tx:           tx,
-				accountId:    sysAccountID,
-				taskName:     "task1",
-			},
-		},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			_, err := onPreUpdateCDCTasks(tt.args.ctx, tt.args.targetStatus, tt.args.taskKeyMap, tt.args.tx, tt.args.accountId, tt.args.taskName, false)
-			assert.NoError(t, err, "updateCdcTask(%v, %v, %v, %v, %v, %v)", tt.args.ctx, tt.args.targetStatus, tt.args.taskKeyMap, tt.args.tx, tt.args.accountId, tt.args.taskName)
-		})
-	}
-}
-
-func Test_updateCdc_cancel(t *testing.T) {
-	type args struct {
-		ctx context.Context
-		ses *Session
-		st  tree.Statement
-	}
-
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
-
-	ses := newTestSession(t, ctrl)
-	defer ses.Close()
-
-	drop := &tree.DropCDC{
-		Option: &tree.AllOrNotCDC{
-			TaskName: "task1",
-		},
-	}
-
-	ses.GetTxnCompileCtx().execCtx = &ExecCtx{
-		reqCtx: context.Background(),
-		stmt:   drop,
-	}
-
-	db, mock, err := sqlmock.New()
-	assert.NoError(t, err)
-
-	//////////////////mock result
-	sql25 := "SELECT task_id FROM `mo_catalog`.`mo_cdc_task` WHERE 1=1 AND account_id = 0 AND task_name = 'task1'"
-	mock.ExpectQuery(sql25).WillReturnRows(sqlmock.NewRows([]string{"task_id"}).AddRow("taskID-1"))
-
-	sql26 := "DELETE FROM `mo_catalog`.`mo_cdc_task` WHERE 1=1 AND account_id = 0 AND task_name = 'task1'"
-	mock.ExpectExec(sql26).WillReturnResult(sqlmock.NewResult(1, 1))
-
-	sql27 := "DELETE FROM `mo_catalog`.`mo_cdc_watermark` WHERE account_id = 0 AND task_id = 'taskID-1'"
-	mock.ExpectExec(sql27).WillReturnResult(sqlmock.NewResult(1, 1))
-
-	genSqlIdx := func(sql string) int {
-		mSql25, err := regexp.MatchString(sql25, sql)
-		assert.NoError(t, err)
-
-		mSql26, err := regexp.MatchString(sql26, sql)
-		assert.NoError(t, err)
-
-		if mSql25 {
-			return mSqlIdx25
-		} else if mSql26 {
-			return mSqlIdx26
-		}
-		return -1
-	}
-	//////////////////
-
-	pu := config.ParameterUnit{}
-
-	taskKeyMap := make(map[taskservice.CDCTaskKey]struct{})
-	taskKeyMap[taskservice.CDCTaskKey{
-		AccountId: sysAccountID,
-		TaskId:    "taskID-1",
-	}] = struct{}{}
-
-	pu.TaskService = &testTaskService{
-		db:         db,
-		taskKeyMap: taskKeyMap,
-		sqlExec: &testSqlExecutor{
-			db:     db,
-			genIdx: genSqlIdx,
-		},
-	}
-
-	setPu("", &pu)
-
-	tests := []struct {
-		name    string
-		args    args
-		wantErr assert.ErrorAssertionFunc
-	}{
-		{
-			name: "t1",
-			args: args{
-				ctx: ses.GetTxnCompileCtx().execCtx.reqCtx,
-				ses: ses,
-				st:  drop,
-			},
-		},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			_, err = execInFrontend(tt.args.ses, tt.args.ses.GetTxnCompileCtx().execCtx)
-			assert.NoError(t, err, fmt.Sprintf("updateCdc(%v, %v, %v)", tt.args.ctx, tt.args.ses, tt.args.st))
-		})
-	}
-}
-
-func Test_updateCdc_cancelIfExistsIgnoresMissingTask(t *testing.T) {
-	db, mock, err := sqlmock.New()
-	assert.NoError(t, err)
+	require.NoError(t, err)
 	defer db.Close()
-
-	sqlSelectTask := "SELECT task_id FROM `mo_catalog`.`mo_cdc_task` WHERE 1=1 AND account_id = 0 AND task_name = 'missing_task'"
-	mock.ExpectQuery(sqlSelectTask).WillReturnRows(sqlmock.NewRows([]string{"task_id"}))
-
-	sqlDeleteTask := "DELETE FROM `mo_catalog`.`mo_cdc_task` WHERE 1=1 AND account_id = 0 AND task_name = 'missing_task'"
-	mock.ExpectExec(sqlDeleteTask).WillReturnResult(sqlmock.NewResult(0, 0))
-
-	tx := &testSqlExecutor{db: db}
-	_, err = onPreUpdateCDCTasks(
-		context.Background(),
-		task.TaskStatus_CancelRequested,
-		map[taskservice.CDCTaskKey]struct{}{},
-		tx,
-		sysAccountID,
-		"missing_task",
-		true,
-	)
-	assert.NoError(t, err)
-	assert.NoError(t, mock.ExpectationsWereMet())
+	service := &testTaskService{sqlExec: db}
+	drop := func(name string, ifExists bool) error {
+		_, err := cdc.ControlTasks(t.Context(), service, task.TaskStatus_CancelRequested, 0, name, ifExists)
+		return err
+	}
+	mock.ExpectQuery("SELECT task_id").WillReturnRows(sqlmock.NewRows([]string{"task_id"}))
+	require.NoError(t, drop("missing", true))
+	mock.ExpectQuery("SELECT task_id").WillReturnRows(sqlmock.NewRows([]string{"task_id"}))
+	require.ErrorContains(t, drop("missing", false), "no cdc task found")
+	readErr := errors.New("incomplete task list")
+	mock.ExpectQuery("SELECT task_id").WillReturnRows(sqlmock.NewRows([]string{"task_id"}).AddRow("first").AddRow("second").RowError(1, readErr))
+	require.ErrorIs(t, drop("", false), readErr)
+	mock.ExpectQuery("SELECT task_id").WillReturnRows(sqlmock.NewRows([]string{"task_id"}).AddRow("first"))
+	mock.ExpectExec("DELETE FROM .*mo_cdc_task").WillReturnError(&mysql.MySQLError{Number: moerr.ErrTxnWWConflict})
+	mock.ExpectQuery("SELECT task_id").WillReturnRows(sqlmock.NewRows([]string{"task_id"}).AddRow("first").AddRow("new"))
+	require.ErrorContains(t, drop("", false), "selection changed")
+	require.NoError(t, mock.ExpectationsWereMet())
 }
 
-func Test_updateCdc_cancel_all(t *testing.T) {
-	type args struct {
-		ctx context.Context
-		ses *Session
-		st  tree.Statement
-	}
-
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
-
-	ses := newTestSession(t, ctrl)
-	defer ses.Close()
-
-	ses.GetTxnCompileCtx().execCtx = &ExecCtx{
-		reqCtx: context.Background(),
-	}
-
-	db, mock, err := sqlmock.New()
-	assert.NoError(t, err)
-
-	//////////////////mock result
-	sql28 := "SELECT task_id FROM `mo_catalog`.`mo_cdc_task` WHERE 1=1 AND account_id = 0"
-	mock.ExpectQuery(sql28).WillReturnRows(sqlmock.NewRows([]string{"task_id"}).AddRow("taskID-1"))
-
-	sql29 := "DELETE FROM `mo_catalog`.`mo_cdc_task` WHERE 1=1 AND account_id = 0"
-	mock.ExpectExec(sql29).WillReturnResult(sqlmock.NewResult(1, 1))
-
-	sql30 := "DELETE FROM `mo_catalog`.`mo_cdc_watermark` WHERE account_id = 0 AND task_id = 'taskID-1'"
-	mock.ExpectExec(sql30).WillReturnResult(sqlmock.NewResult(1, 1))
-
-	genSqlIdx := func(sql string) int {
-		mSql28, err := regexp.MatchString(sql28, sql)
-		assert.NoError(t, err)
-
-		mSql29, err := regexp.MatchString(sql29, sql)
-		assert.NoError(t, err)
-
-		if mSql28 {
-			return mSqlIdx28
-		} else if mSql29 {
-			return mSqlIdx29
-		}
-		return -1
-	}
-	//////////////////
-
-	pu := config.ParameterUnit{}
-
-	taskKeyMap := make(map[taskservice.CDCTaskKey]struct{})
-	taskKeyMap[taskservice.CDCTaskKey{
-		AccountId: sysAccountID,
-		TaskId:    "taskID-1",
-	}] = struct{}{}
-
-	pu.TaskService = &testTaskService{
-		db:         db,
-		taskKeyMap: taskKeyMap,
-		sqlExec: &testSqlExecutor{
-			db:     db,
-			genIdx: genSqlIdx,
-		},
-	}
-
-	setPu("", &pu)
-
-	tests := []struct {
-		name    string
-		args    args
-		wantErr assert.ErrorAssertionFunc
+func TestCDCControlRetrySelectionAndVisibility(t *testing.T) {
+	conflict := &mysql.MySQLError{Number: moerr.ErrTxnWWConflict}
+	for _, tc := range []struct {
+		name, nextID string
+		barrierErr   error
+		wantErr      string
 	}{
-		{
-			name: "t1",
-			args: args{
-				ctx: ses.GetTxnCompileCtx().execCtx.reqCtx,
-				ses: ses,
-				st: &tree.DropCDC{
-					Option: &tree.AllOrNotCDC{
-						All: true,
-					},
-				},
-			},
-		},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			err = handleUpdateCDCTaskRequest(tt.args.ctx, tt.args.ses, tt.args.st)
-			assert.NoError(t, err, fmt.Sprintf("updateCdc(%v, %v, %v)", tt.args.ctx, tt.args.ses, tt.args.st))
+		{"same task", "first", nil, ""},
+		{"recreated task", "replacement", nil, "selection changed"},
+		{"post-commit failure", "first", conflict, "committed but could not confirm"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db, mock, err := sqlmock.New()
+			require.NoError(t, err)
+			defer db.Close()
+			service := &testTaskService{sqlExec: db}
+			old := getPu("")
+			defer setPu("", old)
+			setPu("", &config.ParameterUnit{TaskService: service, StorageEngine: cdcReadBarrier{err: tc.barrierErr}})
+			lookup := func(id string) {
+				mock.ExpectQuery("SELECT task_id FROM").WillReturnRows(sqlmock.NewRows([]string{"task_id"}).AddRow(id))
+			}
+			lookup("first")
+			mock.ExpectExec("DELETE FROM .*mo_cdc_task").WillReturnError(conflict)
+			lookup(tc.nextID)
+			if tc.nextID == "first" {
+				mock.ExpectExec("DELETE FROM .*mo_cdc_task").WillReturnResult(sqlmock.NewResult(0, 1))
+				mock.ExpectExec("DELETE FROM .*mo_cdc_watermark").WillReturnResult(sqlmock.NewResult(0, 1))
+			}
+			ses := &Session{}
+			err = doUpdateCDCTask(t.Context(), task.TaskStatus_CancelRequested, 0, "fixture", false, ses)
+			if tc.wantErr == "" {
+				require.NoError(t, err)
+				require.Equal(t, int64(42), ses.getLastCommitTS().PhysicalTime)
+			} else {
+				require.ErrorContains(t, err, tc.wantErr)
+				require.True(t, ses.getLastCommitTS().IsEmpty())
+			}
+			require.Equal(t, 2, service.updateCDCTaskCalls)
+			require.NoError(t, mock.ExpectationsWereMet())
 		})
 	}
 }
 
-func Test_updateCdc_pause(t *testing.T) {
-	type args struct {
-		ctx context.Context
-		ses *Session
-		st  tree.Statement
-	}
-
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
-
-	ses := newTestSession(t, ctrl)
-	defer ses.Close()
-
-	pause := &tree.PauseCDC{
-		Option: &tree.AllOrNotCDC{
-			TaskName: "task1",
-		},
-	}
-
-	ses.GetTxnCompileCtx().execCtx = &ExecCtx{
-		reqCtx: context.Background(),
-		stmt:   pause,
-	}
-
-	db, mock, err := sqlmock.New()
-	assert.NoError(t, err)
-
-	//////////////////mock result
-	sql30 := "SELECT task_id FROM `mo_catalog`.`mo_cdc_task` WHERE 1=1 AND account_id = 0 AND task_name = 'task1'"
-	mock.ExpectQuery(sql30).WillReturnRows(sqlmock.NewRows([]string{"task_id"}).AddRow("taskID-1"))
-
-	sql33 := "UPDATE `mo_catalog`.`mo_cdc_task` SET state = .* WHERE 1=1 AND account_id = 0 AND task_name = 'task1'"
-	mock.ExpectPrepare(sql33)
-
-	sql34 := "UPDATE `mo_catalog`.`mo_cdc_task` SET state = .* WHERE 1=1 AND account_id = 0 AND task_name = 'task1'"
-	mock.ExpectExec(sql34).WillReturnResult(sqlmock.NewResult(1, 1))
-
-	sql31 := "DELETE FROM `mo_catalog`.`mo_cdc_task` WHERE 1=1 AND account_id = 0 AND task_name = 'task1'"
-	mock.ExpectExec(sql31).WillReturnResult(sqlmock.NewResult(1, 1))
-
-	sql32 := "DELETE FROM `mo_catalog`.`mo_cdc_watermark` WHERE account_id = 0 AND task_id = 'taskID-1'"
-	mock.ExpectExec(sql32).WillReturnResult(sqlmock.NewResult(1, 1))
-
-	genSqlIdx := func(sql string) int {
-		mSql30, err := regexp.MatchString(sql30, sql)
-		assert.NoError(t, err)
-
-		mSql31, err := regexp.MatchString(sql31, sql)
-		assert.NoError(t, err)
-
-		if mSql30 {
-			return mSqlIdx30
-		} else if mSql31 {
-			return mSqlIdx31
-		}
-		return -1
-	}
-	//////////////////
-
-	pu := config.ParameterUnit{}
-
-	taskKeyMap := make(map[taskservice.CDCTaskKey]struct{})
-	taskKeyMap[taskservice.CDCTaskKey{
-		AccountId: sysAccountID,
-		TaskId:    "taskID-1",
-	}] = struct{}{}
-
-	pu.TaskService = &testTaskService{
-		db:         db,
-		taskKeyMap: taskKeyMap,
-		sqlExec: &testSqlExecutor{
-			db:     db,
-			genIdx: genSqlIdx,
-		},
-	}
-
-	setPu("", &pu)
-
-	tests := []struct {
-		name    string
-		args    args
-		wantErr assert.ErrorAssertionFunc
-	}{
-		{
-			name: "t1",
-			args: args{
-				ctx: ses.GetTxnCompileCtx().execCtx.reqCtx,
-				ses: ses,
-				st:  pause,
-			},
-		},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			_, err = execInFrontend(tt.args.ses, tt.args.ses.GetTxnCompileCtx().execCtx)
-			assert.NoError(t, err, fmt.Sprintf("updateCdc(%v, %v, %v)", tt.args.ctx, tt.args.ses, tt.args.st))
-		})
-	}
-}
-
-func Test_updateCdc_pause_all(t *testing.T) {
-	type args struct {
-		ctx context.Context
-		ses *Session
-		st  tree.Statement
-	}
-
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
-
-	ses := newTestSession(t, ctrl)
-	defer ses.Close()
-
-	ses.GetTxnCompileCtx().execCtx = &ExecCtx{
-		reqCtx: context.Background(),
-	}
-
-	db, mock, err := sqlmock.New()
-	assert.NoError(t, err)
-
-	//////////////////mock result
-	sql35 := "SELECT task_id FROM `mo_catalog`.`mo_cdc_task` WHERE 1=1 AND account_id = 0"
-	mock.ExpectQuery(sql35).WillReturnRows(sqlmock.NewRows([]string{"task_id"}).AddRow("taskID-1"))
-
-	sql36 := "UPDATE `mo_catalog`.`mo_cdc_task` SET state = .* WHERE 1=1 AND account_id = 0"
-	mock.ExpectPrepare(sql36)
-
-	sql37 := "UPDATE `mo_catalog`.`mo_cdc_task` SET state = .* WHERE 1=1 AND account_id = 0"
-	mock.ExpectExec(sql37).WillReturnResult(sqlmock.NewResult(1, 1))
-
-	sql38 := "DELETE FROM `mo_catalog`.`mo_cdc_task` WHERE 1=1 AND account_id = 0"
-	mock.ExpectExec(sql38).WillReturnResult(sqlmock.NewResult(1, 1))
-
-	sql39 := "DELETE FROM `mo_catalog`.`mo_cdc_watermark` WHERE account_id = 0 AND task_id = 'taskID-1'"
-	mock.ExpectExec(sql39).WillReturnResult(sqlmock.NewResult(1, 1))
-
-	genSqlIdx := func(sql string) int {
-		mSql35, err := regexp.MatchString(sql35, sql)
-		assert.NoError(t, err)
-
-		mSql38, err := regexp.MatchString(sql38, sql)
-		assert.NoError(t, err)
-
-		if mSql35 {
-			return mSqlIdx35
-		} else if mSql38 {
-			return mSqlIdx38
-		}
-		return -1
-	}
-	//////////////////
-
-	pu := config.ParameterUnit{}
-
-	taskKeyMap := make(map[taskservice.CDCTaskKey]struct{})
-	taskKeyMap[taskservice.CDCTaskKey{
-		AccountId: sysAccountID,
-		TaskId:    "taskID-1",
-	}] = struct{}{}
-
-	pu.TaskService = &testTaskService{
-		db:         db,
-		taskKeyMap: taskKeyMap,
-		sqlExec: &testSqlExecutor{
-			db:     db,
-			genIdx: genSqlIdx,
-		},
-	}
-
-	setPu("", &pu)
-
-	tests := []struct {
-		name    string
-		args    args
-		wantErr assert.ErrorAssertionFunc
-	}{
-		{
-			name: "t1",
-			args: args{
-				ctx: ses.GetTxnCompileCtx().execCtx.reqCtx,
-				ses: ses,
-				st: &tree.PauseCDC{
-					Option: &tree.AllOrNotCDC{
-						All: true,
-					},
-				},
-			},
-		},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			err = handleUpdateCDCTaskRequest(tt.args.ctx, tt.args.ses, tt.args.st)
-			assert.NoError(t, err, fmt.Sprintf("updateCdc(%v, %v, %v)", tt.args.ctx, tt.args.ses, tt.args.st))
-		})
-	}
-}
-
-func Test_updateCdc_restart(t *testing.T) {
-	type args struct {
-		ctx context.Context
-		ses *Session
-		st  tree.Statement
-	}
-
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
-
-	ses := newTestSession(t, ctrl)
-	defer ses.Close()
-
-	restart := &tree.RestartCDC{
-		TaskName: "task1",
-	}
-
-	ses.GetTxnCompileCtx().execCtx = &ExecCtx{
-		reqCtx: context.Background(),
-		stmt:   restart,
-	}
-
-	db, mock, err := sqlmock.New()
-	assert.NoError(t, err)
-
-	//////////////////mock result
-	sql40 := "SELECT task_id FROM `mo_catalog`.`mo_cdc_task` WHERE 1=1 AND account_id = 0 AND task_name = 'task1'"
-	mock.ExpectQuery(sql40).WillReturnRows(sqlmock.NewRows([]string{"task_id"}).AddRow("taskID-1"))
-
-	sql41 := "UPDATE `mo_catalog`.`mo_cdc_task` SET state = .* WHERE 1=1 AND account_id = 0 AND task_name = 'task1'"
-	mock.ExpectPrepare(sql41)
-
-	sql42 := "UPDATE `mo_catalog`.`mo_cdc_task` SET state = .* WHERE 1=1 AND account_id = 0 AND task_name = 'task1'"
-	mock.ExpectExec(sql42).WillReturnResult(sqlmock.NewResult(1, 1))
-
-	sql44 := "DELETE FROM `mo_catalog`.`mo_cdc_watermark` WHERE account_id = 0 AND task_id = 'taskID-1'"
-	mock.ExpectExec(sql44).WillReturnResult(sqlmock.NewResult(1, 1))
-
-	sql43 := "DELETE FROM `mo_catalog`.`mo_cdc_task` WHERE 1=1 AND account_id = 0 AND task_name = 'task1'"
-	mock.ExpectExec(sql43).WillReturnResult(sqlmock.NewResult(1, 1))
-
-	genSqlIdx := func(sql string) int {
-		mSql40, err := regexp.MatchString(sql40, sql)
-		assert.NoError(t, err)
-
-		mSql43, err := regexp.MatchString(sql43, sql)
-		assert.NoError(t, err)
-
-		if mSql40 {
-			return mSqlIdx30
-		} else if mSql43 {
-			return mSqlIdx31
-		}
-		return -1
-	}
-	//////////////////
-
-	pu := config.ParameterUnit{}
-
-	taskKeyMap := make(map[taskservice.CDCTaskKey]struct{})
-	taskKeyMap[taskservice.CDCTaskKey{
-		AccountId: sysAccountID,
-		TaskId:    "taskID-1",
-	}] = struct{}{}
-
-	taskService := &testTaskService{
-		db:         db,
-		taskKeyMap: taskKeyMap,
-		sqlExec: &testSqlExecutor{
-			db:     db,
-			genIdx: genSqlIdx,
-		},
-		updateCDCTaskErrors: []error{&mysql.MySQLError{
-			Number:  moerr.ErrTxnWWConflict,
-			Message: "w-w conflict",
-		}},
-	}
-	pu.TaskService = taskService
-
-	setPu("", &pu)
-
-	tests := []struct {
-		name    string
-		args    args
-		wantErr assert.ErrorAssertionFunc
-	}{
-		{
-			name: "t1",
-			args: args{
-				ctx: ses.GetTxnCompileCtx().execCtx.reqCtx,
-				ses: ses,
-				st:  restart,
-			},
-		},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			_, err = execInFrontend(tt.args.ses, tt.args.ses.GetTxnCompileCtx().execCtx)
-			assert.NoError(t, err, fmt.Sprintf("updateCdc(%v, %v, %v)", tt.args.ctx, tt.args.ses, tt.args.st))
-		})
-	}
-	require.Equal(t, 2, taskService.updateCDCTaskCalls)
-}
-
-func Test_updateCdc_restartConflictRetryBoundaries(t *testing.T) {
+func TestCDCControlConflictRetryBoundaries(t *testing.T) {
+	old := getPu("")
+	defer setPu("", old)
 	conflict := &mysql.MySQLError{Number: moerr.ErrTxnWWConflict, Message: "w-w conflict"}
 	permanent := errors.New("permanent failure")
 	canceledCtx, cancel := context.WithCancel(context.Background())
@@ -2122,12 +1373,12 @@ func Test_updateCdc_restartConflictRetryBoundaries(t *testing.T) {
 			wantError: conflict,
 		},
 		{
-			name:      "pause conflict is not retried",
+			name:      "pause stops on permanent failure after conflict",
 			ctx:       context.Background(),
 			status:    task.TaskStatus_PauseRequested,
 			errors:    []error{conflict, permanent},
-			wantCalls: 1,
-			wantError: conflict,
+			wantCalls: 2,
+			wantError: permanent,
 		},
 		{
 			name:      "permanent restart error is not retried",
@@ -2159,107 +1410,9 @@ func Test_updateCdc_restartConflictRetryBoundaries(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			taskService := &testTaskService{updateCDCTaskErrors: tt.errors}
 			setPu("", &config.ParameterUnit{TaskService: taskService})
-			err := doUpdateCDCTask(tt.ctx, tt.status, 0, "task1", false, "")
+			err := doUpdateCDCTask(tt.ctx, tt.status, 0, "task1", false, &Session{})
 			require.ErrorIs(t, err, tt.wantError)
 			require.Equal(t, tt.wantCalls, taskService.updateCDCTaskCalls)
-		})
-	}
-}
-
-func Test_updateCdc_resume(t *testing.T) {
-	type args struct {
-		ctx context.Context
-		ses *Session
-		st  tree.Statement
-	}
-
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
-
-	ses := newTestSession(t, ctrl)
-	defer ses.Close()
-
-	resume := &tree.ResumeCDC{
-		TaskName: "task1",
-	}
-
-	ses.GetTxnCompileCtx().execCtx = &ExecCtx{
-		reqCtx: context.Background(),
-		stmt:   resume,
-	}
-
-	db, mock, err := sqlmock.New()
-	assert.NoError(t, err)
-
-	//////////////////mock result
-	sql45 := "SELECT task_id FROM `mo_catalog`.`mo_cdc_task` WHERE 1=1 AND account_id = 0 AND task_name = 'task1'"
-	mock.ExpectQuery(sql45).WillReturnRows(sqlmock.NewRows([]string{"task_id"}).AddRow("taskID-1"))
-
-	sql46 := "UPDATE `mo_catalog`.`mo_cdc_task` SET state = .* WHERE 1=1 AND account_id = 0 AND task_name = 'task1'"
-	mock.ExpectPrepare(sql46)
-
-	sql47 := "UPDATE `mo_catalog`.`mo_cdc_task` SET state = .* WHERE 1=1 AND account_id = 0 AND task_name = 'task1'"
-	mock.ExpectExec(sql47).WillReturnResult(sqlmock.NewResult(1, 1))
-
-	sql48 := "DELETE FROM `mo_catalog`.`mo_cdc_watermark` WHERE account_id = 0 AND task_id = 'taskID-1'"
-	mock.ExpectExec(sql48).WillReturnResult(sqlmock.NewResult(1, 1))
-
-	sql49 := "DELETE FROM `mo_catalog`.`mo_cdc_task` WHERE account_id = 0 AND task_name = 'task1'"
-	mock.ExpectExec(sql49).WillReturnResult(sqlmock.NewResult(1, 1))
-
-	genSqlIdx := func(sql string) int {
-		mSql45, err := regexp.MatchString(sql45, sql)
-		assert.NoError(t, err)
-
-		mSql49, err := regexp.MatchString(sql49, sql)
-		assert.NoError(t, err)
-
-		if mSql45 {
-			return mSqlIdx30
-		} else if mSql49 {
-			return mSqlIdx31
-		}
-		return -1
-	}
-	//////////////////
-
-	pu := config.ParameterUnit{}
-
-	taskKeyMap := make(map[taskservice.CDCTaskKey]struct{})
-	taskKeyMap[taskservice.CDCTaskKey{
-		AccountId: sysAccountID,
-		TaskId:    "taskID-1",
-	}] = struct{}{}
-
-	pu.TaskService = &testTaskService{
-		db:         db,
-		taskKeyMap: taskKeyMap,
-		sqlExec: &testSqlExecutor{
-			db:     db,
-			genIdx: genSqlIdx,
-		},
-	}
-
-	setPu("", &pu)
-
-	tests := []struct {
-		name    string
-		args    args
-		wantErr assert.ErrorAssertionFunc
-	}{
-		{
-			name: "t1",
-			args: args{
-				ctx: ses.GetTxnCompileCtx().execCtx.reqCtx,
-				ses: ses,
-				st:  resume,
-			},
-		},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			_, err = execInFrontend(tt.args.ses, tt.args.ses.GetTxnCompileCtx().execCtx)
-			assert.NoError(t, err, fmt.Sprintf("updateCdc(%v, %v, %v)", tt.args.ctx, tt.args.ses, tt.args.st))
 		})
 	}
 }

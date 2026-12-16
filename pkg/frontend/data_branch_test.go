@@ -2368,3 +2368,38 @@ func TestBranchMetaInfoLCASnapshotIgnoresAlterLineageEdges(t *testing.T) {
 	require.Equal(t, forkTS, info.tarLCASnapshot(baseSP))
 	require.Equal(t, forkTS, info.baseLCASnapshot(tarSP))
 }
+
+func TestLCAStartFromVisibility(t *testing.T) {
+	earlyFork := types.BuildTS(100, 0)
+	laterFork := types.BuildTS(150, 0)
+	endpoint := types.BuildTS(200, 0)
+	siblings := branchMetaInfo{
+		pathFromLCAToTar:    []uint64{1, 2},
+		pathFromLCAToTarTS:  []types.TS{{}, laterFork},
+		pathFromLCAToBase:   []uint64{1, 3},
+		pathFromLCAToBaseTS: []types.TS{{}, earlyFork},
+	}
+
+	t.Run("earlier sibling visibility proves the shared history boundary", func(t *testing.T) {
+		require.Equal(t, earlyFork, siblings.lcaStartFromVisibility(endpoint, endpoint, laterFork, earlyFork))
+	})
+	t.Run("later sibling alone has no evidence at the earlier fork", func(t *testing.T) {
+		require.Equal(t, types.TS{}, siblings.lcaStartFromVisibility(endpoint, endpoint, laterFork, types.TS{}))
+	})
+	t.Run("historical parent endpoint comes before the fork", func(t *testing.T) {
+		info := siblings
+		info.pathFromLCAToBase = []uint64{1}
+		info.pathFromLCAToBaseTS = []types.TS{{}}
+		parentSnapshot := types.BuildTS(120, 0)
+		require.Equal(t, types.TS{}, info.lcaStartFromVisibility(endpoint, parentSnapshot, laterFork, types.TS{}))
+	})
+	t.Run("physical transition precedes the logical forks", func(t *testing.T) {
+		info := siblings
+		transition := types.BuildTS(80, 0)
+		info.pathFromLCAToTar = []uint64{1, 4, 2}
+		info.pathFromLCAToTarTS = []types.TS{{}, transition, laterFork}
+		info.pathFromLCAToTarLineageOnly = []bool{false, true, false}
+		require.Equal(t, transition, info.lcaStartFromVisibility(endpoint, endpoint, transition, earlyFork))
+		require.Equal(t, types.TS{}, info.lcaStartFromVisibility(endpoint, endpoint, types.TS{}, earlyFork))
+	})
+}
