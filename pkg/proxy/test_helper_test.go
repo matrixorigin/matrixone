@@ -52,7 +52,7 @@ type popCountConnCache struct {
 	lastClient clientInfo
 }
 
-func (c *popCountConnCache) Push(cacheKey, ServerConn) bool {
+func (c *popCountConnCache) Push(context.Context, cacheKey, ServerConn, bool) bool {
 	return false
 }
 

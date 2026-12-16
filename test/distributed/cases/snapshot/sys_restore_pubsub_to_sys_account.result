@@ -499,6 +499,7 @@ internal error: there is no publication pub07
 restore account sys{snapshot="sp101"};
 select * from mo_catalog.mo_pubs;
 account_id    account_name    pub_name    database_name    database_id    all_table    table_list    account_list    created_time    update_time    owner    creator    comment
+0    sys    pub07    test01    319282    1    *    acc01    2025-07-18 22:52:30    null    0    1    publish test01
 show databases;
 Database
 information_schema
@@ -508,12 +509,11 @@ sub07
 system
 system_metrics
 use sub07;
-internal error: there is no publication pub07
 select sum(a) from test01;
-internal error: there is no publication pub07
+sum(a)
+5050
 drop database sub07;
 drop publication pub07;
-internal error: publication 'pub07' does not exist
 drop database test01;
 drop snapshot sp100;
 drop snapshot sp101;
@@ -569,12 +569,13 @@ sub07
 system
 system_metrics
 use sub07;
-internal error: there is no publication pub08
 select * from t1;
-internal error: there is no publication pub08
+col1    col2
+1    2
+2    3
+3    4
 drop database sub07;
 drop publication pub08;
-internal error: publication 'pub08' does not exist
 drop database test02;
 drop snapshot sp102;
 drop snapshot sp103;

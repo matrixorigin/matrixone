@@ -842,13 +842,14 @@ func (c *clientConn) handleQuitEventInternal(ctx context.Context, waitClientPipe
 		// publishing that backend would leave the old response in the socket for
 		// the next generation's SET CONNECTION ID to consume. With c2s sealed and
 		// s2c stopped this state can no longer change, so discard conservatively.
-		if c.tun.hasInFlightClientRequest() {
+		busy, silentPending := c.tun.requestStatus()
+		if busy {
 			discardBackend()
 			return
 		}
 		// c2s is terminal and s2c is paused, so no pipe from the originating
 		// generation can issue a command or consume a reset response after Push.
-		if !c.connCache.Push(c.clientInfo.hash, c.sc) {
+		if !c.connCache.Push(pauseCtx, c.clientInfo.hash, c.sc, silentPending) {
 			discardBackend()
 		} else {
 			c.quit.cached = true

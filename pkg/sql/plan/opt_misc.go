@@ -660,6 +660,27 @@ func (builder *QueryBuilder) removeRedundantJoinCond(nodeID int32, colMap map[[2
 	return colGroup
 }
 
+// determineHashOnPK propagates uniqueness through scans and joins only.
+// Check the expressions that disappear with the input, including predicates
+// already pushed into a scan. Do not assume other operators are discardable.
+func (builder *QueryBuilder) canDiscardJoinInput(nodeID int32) bool {
+	node := builder.qry.Nodes[nodeID]
+	if node.NodeType != plan.Node_TABLE_SCAN && node.NodeType != plan.Node_JOIN {
+		return false
+	}
+	for _, exprs := range [][]*plan.Expr{node.OnList, node.FilterList, node.BlockFilterList, node.ProjectList} {
+		if slices.ContainsFunc(exprs, mustEvaluate) {
+			return false
+		}
+	}
+	for _, child := range node.Children {
+		if !builder.canDiscardJoinInput(child) {
+			return false
+		}
+	}
+	return true
+}
+
 func (builder *QueryBuilder) removeEffectlessLeftJoins(nodeID int32, tagCnt map[int32]int) int32 {
 	if builder.optimizerHints != nil && builder.optimizerHints.removeEffectLessLeftJoins != 0 {
 		return nodeID
@@ -707,8 +728,11 @@ func (builder *QueryBuilder) removeEffectlessLeftJoins(nodeID int32, tagCnt map[
 		}
 	}
 
-	//reuse hash on primary key logic
-	if !node.Stats.HashmapStats.HashOnPK {
+	// Uniqueness preserves row counts, but dropping the join also skips ON
+	// and the entire right input. The left input still runs.
+	if !node.Stats.HashmapStats.HashOnPK ||
+		slices.ContainsFunc(node.OnList, mustEvaluate) ||
+		!builder.canDiscardJoinInput(node.Children[1]) {
 		goto END
 	}
 

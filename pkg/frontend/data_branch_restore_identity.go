@@ -29,19 +29,21 @@ func preflightRestoreSnapshotEntry(ctx context.Context, ses *Session, bh Backgro
 		// restoreToCluster preflights every source account before account effects.
 		return nil
 	case tree.RESTORELEVELACCOUNT:
+		accountID := uint32(snapshot.objId)
 		if snapshot.level == tree.RESTORELEVELCLUSTER.String() {
 			account, err := getAccountRecordByTs(ctx, ses, bh, snapshot.snapshotName, snapshot.ts, string(stmt.AccountName))
 			if err != nil {
 				return err
 			}
-			accountID := uint32(account.accountId)
-			return preflightLogicalRestoreAccountFromTS(ctx, ses.GetService(), bh, snapshot.ts, accountID, accountID)
+			accountID = uint32(account.accountId)
 		}
 		// Authorization has resolved this snapshot in the caller's namespace.
 		// Its source account may differ from that owner (sys -> tenant restore).
 		// Use the authorized timestamp when reading under the source account;
 		// re-resolving the name there would look for a different snapshot owner.
-		accountID := uint32(snapshot.objId)
+		if err := checkAccountPublicationRestoreGeneration(ctx, bh, string(stmt.AccountName), string(stmt.ToAccountName), accountID, snapshot.ts); err != nil {
+			return err
+		}
 		return preflightLogicalRestoreAccountFromTS(ctx, ses.GetService(), bh, snapshot.ts, accountID, accountID)
 	case tree.RESTORELEVELDATABASE, tree.RESTORELEVELTABLE:
 		return preflightLogicalRestoreDatabases(ctx, []string{string(stmt.DatabaseName)}, func(dbName string) (logicalRestoreDatabaseDefinition, error) {

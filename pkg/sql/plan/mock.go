@@ -1590,14 +1590,15 @@ func NewMockCompilerContext(isDml bool) *MockCompilerContext {
 	tables := make(map[string]*TableDef)
 	stats := make(map[string]*Stats)
 	pks := make(map[string][]int)
-	id2name := make(map[uint64]string)
-	// build tpch/mo context data(schema)
+	// Stats and ResolveById key tables across schemas. Keep generated IDs
+	// outside the catalog range so user tables get normal scan estimates.
+	nextTableID := int64(catalog.MO_RESERVED_MAX + 1)
 	for db, schema := range schemas {
-		tableIdx := 0
 		for tableName, table := range schema {
 			tblId := table.tblId
 			if tblId == 0 {
-				tblId = int64(tableIdx)
+				tblId = nextTableID
+				nextTableID++
 			}
 			colDefs := make([]*ColDef, 0, len(table.cols))
 
@@ -1657,7 +1658,7 @@ func NewMockCompilerContext(isDml bool) *MockCompilerContext {
 				Server:     0,
 				Db:         0,
 				Schema:     0,
-				Obj:        int64(tableIdx),
+				Obj:        tblId,
 				ServerName: "",
 				DbName:     "",
 				SchemaName: db,
@@ -1784,8 +1785,6 @@ func NewMockCompilerContext(isDml bool) *MockCompilerContext {
 			}
 
 			tables[tableName] = tableDef
-			id2name[tableDef.TblId] = tableName
-			tableIdx++
 
 			if table.outcnt == 0 {
 				table.outcnt = 1
@@ -1796,6 +1795,13 @@ func NewMockCompilerContext(isDml bool) *MockCompilerContext {
 
 			pks[tableName] = table.pks
 		}
+	}
+
+	// The mock resolves by unqualified name. Index only the definitions
+	// that remain visible when schemas share a table name.
+	id2name := make(map[uint64]string, len(tables))
+	for name, table := range tables {
+		id2name[table.TblId] = name
 	}
 
 	return &MockCompilerContext{
