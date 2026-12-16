@@ -4,7 +4,7 @@
 - Tracking issue: [#34822](https://github.com/matrixorigin/matrixone/issues/34822)
 - Builds on: [#34711](https://github.com/matrixorigin/matrixone/pull/34711)
 - Design revision: 1
-- Last updated: 2026-12-15
+- Last updated: 2026-12-16
 
 ## Design-gate classification
 
@@ -184,5 +184,14 @@ loaded index is charged for what it actually holds.
 | `+a p*` | 23.3 ms, 30.6 MB, 139,073 allocations | 6.8 ms, 541 KB, 4,129 allocations |
 | Load, 256k docs | 47 ms, 74 MB | 16 ms, 25 MB |
 
-Across all benchmark shapes: time −34.6%, bytes −88.8%, allocations −83.4%. The
-one slower shape is OR on a single 200k-document segment, at +1.8%.
+Across all benchmark shapes: time −34.6%, bytes −88.8%, allocations −83.4%.
+
+On a single 200k-document segment, latency stays within about 2% of before: AND
++2.1%, streamed OR −3.9%, and OR, phrase and streamed phrase within noise (±3%).
+Bytes per ranked query fall 54–65%. Accepted on 2026-12-16: a single large segment
+has no per-segment work to remove, so a change within 2% there is expected.
+
+- **Acceptance (pmc25, 143,550 documents).** Rankings, match sets, stream counts and
+  score sums are identical to before on every query kind. Ranked queries
+  (`IN BOOLEAN MODE` and `IN BM25 MODE`) gain about 17% QPS, and the other kinds
+  stay within noise.
