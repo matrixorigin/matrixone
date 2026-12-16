@@ -69,9 +69,16 @@ func TestInsertParenthesizedSourcePagination(t *testing.T) {
 				require.Equal(t, tc.want, readWindowNullRows(t, rows))
 			})
 		}
+		execSQLRequire(t, ctx, db, "truncate table "+target)
+		result, err := db.ExecContext(ctx, "replace into "+target+" (select 1 union all select 2) limit 0")
+		require.NoError(t, err)
+		affected, err := result.RowsAffected()
+		require.NoError(t, err)
+		require.Zero(t, affected)
+		_, err = db.ExecContext(ctx, "replace into "+target+" (select 1) limit 1 by rank with option 'unknown_knob=1'")
+		require.ErrorContains(t, err, "unsupported rank option 'unknown_knob'")
 		// An ORDER BY without LIMIT still has to resolve its column, and
 		// duplicate bounds are rejected just as in an ordinary SELECT.
-		execSQLRequire(t, ctx, db, "truncate table "+target)
 		_, err = db.ExecContext(ctx, "insert into "+target+" "+source+" order by missing_sort_column")
 		require.ErrorContains(t, err, "missing_sort_column")
 		const duplicate = "(select 1 union all select 2 limit 2) limit 0"

@@ -101,6 +101,26 @@ func TestLegacyDirectInsertSetOperationSource(t *testing.T) {
 	require.True(t, insertPlanHasNodeType(logicPlan, planpb.Node_UNION_ALL))
 }
 
+func TestParenthesizedInsertSourcePreservesOuterLock(t *testing.T) {
+	for _, legacy := range []bool{false, true} {
+		mock := NewMockOptimizer(true, newPlanTestProcess(t))
+		stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL,
+			"insert into nation (select * from nation union all select * from nation2)", 1)
+		require.NoError(t, err)
+		t.Cleanup(stmt.Free)
+		insert := stmt.(*tree.Insert)
+		// Exercise the binding boundary directly: the SQL grammar does not
+		// accept a trailing FOR UPDATE on a parenthesized UNION.
+		insert.Rows.SelectLockInfo = &tree.SelectLockInfo{LockType: tree.SelectLockForUpdate}
+		if legacy {
+			_, err = buildInsert(insert, mock.CurrentContext(), false, false)
+		} else {
+			_, err = BuildPlan(mock.CurrentContext(), insert, false, nil)
+		}
+		require.ErrorContains(t, err, "not support select union for update", "legacy=%t", legacy)
+	}
+}
+
 func TestDirectInsertSetOperationReportsBranchWidthError(t *testing.T) {
 	mock := NewMockOptimizer(true, newPlanTestProcess(t))
 	stmt, err := parsers.ParseOne(

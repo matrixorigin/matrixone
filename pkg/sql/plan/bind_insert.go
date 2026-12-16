@@ -5769,7 +5769,6 @@ func (builder *QueryBuilder) initInsertReplaceStmt(bindCtx *BindContext, astRows
 		}
 	}
 
-	var astSelect *tree.Select
 	switch selectImpl := rowsForInsert.Select.(type) {
 	// rewrite 'insert into tbl values (1,1)' to 'insert into tbl select * from (values row(1,1))'
 	case *tree.ValuesClause:
@@ -5805,39 +5804,16 @@ func (builder *QueryBuilder) initInsertReplaceStmt(bindCtx *BindContext, astRows
 		}
 		insertColumns = valueScanColumns
 
-	case *tree.SelectClause, *tree.UnionClause:
-		astSelect = astRows
-
+	case *tree.SelectClause, *tree.UnionClause, *tree.ParenSelect:
 		subCtx := NewBindContext(builder, bindCtx)
 		subCtx.numericProjectionTypes = insertProjectionTypes(insertColumns, tableDef, builder.isInsertIgnore)
-		lastNodeID, err = builder.bindSelect(astSelect, subCtx, false)
+		lastNodeID, err = builder.bindSelect(rowsForInsert, subCtx, false)
 		if err != nil {
 			return 0, nil, nil, -1, err
 		}
 		if !isReplace && builder.localProtocolEnablesRightDedupInputKeysUnique() {
 			builder.insertInputKeysUnique = builder.proveInsertInputKeysUnique(lastNodeID, insertColumns, tableDef)
 		}
-		//ifInsertFromUniqueColMap = make(map[string]bool)
-
-	case *tree.ParenSelect:
-		// Keep the node that owns the source's WITH or INSERT pagination.
-		// REPLACE retains its existing choice of source scope.
-		astSelect = selectImpl.Select
-		insertPagination := !isReplace && (len(rowsForInsert.OrderBy) > 0 || rowsForInsert.Limit != nil)
-		if rowsForInsert.With != nil || insertPagination || astSelect == nil {
-			astSelect = rowsForInsert
-		}
-
-		subCtx := NewBindContext(builder, bindCtx)
-		subCtx.numericProjectionTypes = insertProjectionTypes(insertColumns, tableDef, builder.isInsertIgnore)
-		lastNodeID, err = builder.bindSelect(astSelect, subCtx, false)
-		if err != nil {
-			return 0, nil, nil, -1, err
-		}
-		if !isReplace && builder.localProtocolEnablesRightDedupInputKeysUnique() {
-			builder.insertInputKeysUnique = builder.proveInsertInputKeysUnique(lastNodeID, insertColumns, tableDef)
-		}
-		// ifInsertFromUniqueColMap = make(map[string]bool)
 
 	default:
 		return 0, nil, nil, -1, moerr.NewInvalidInput(builder.GetContext(), "insert has unknown select statement")

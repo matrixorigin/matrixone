@@ -40,8 +40,8 @@ func p132ParseOne(t *testing.T, sql string) tree.Statement {
 
 // The INSERT source owner: a root WITH preceding the parenthesized body puts
 // the WITH on the enclosing statement-level select (rowsForInsert), while a
-// WITH inside the parentheses puts it on the body. The guard must keep the
-// complete source in the first case and only the body in the second.
+// WITH inside the parentheses puts it on the body. Binding the complete
+// source preserves both lexical scopes.
 func TestInsertParenSourceOwnerKeepsBothWithShapes(t *testing.T) {
 	root := p132ParseOne(t, "insert into t(a) with w as (select 9 as a) (select a from w)")
 	ins := root.(*tree.Insert)
