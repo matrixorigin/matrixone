@@ -46,9 +46,16 @@ import (
 //   its k-th score must be exactly the recorded rows above that score, and the rows at
 //   the k-th score must be recorded rows with the same bits;
 // - every result must be the same at 1 and 4 search threads.
-// Regenerate with: go test -run TestReference ./pkg/fulltext2/ -update-reference
+// The record is kept outside the repository. Write it with the code to compare against,
+// then check the current code:
+//   go test -run TestReference ./pkg/fulltext2/ -reference-dir=DIR -update-reference
+//   go test -run TestReference ./pkg/fulltext2/ -reference-dir=DIR
+// Without -reference-dir the test is skipped.
 
-var updateReference = flag.Bool("update-reference", false, "rewrite testdata/reference")
+var (
+	referenceDir    = flag.String("reference-dir", "", "directory of the reference record")
+	updateReference = flag.Bool("update-reference", false, "write the reference record")
+)
 
 const refAll = 1 << 20
 
@@ -458,7 +465,7 @@ func checkLimited(t *testing.T, name string, all, got []refRow, k int) {
 // --- record file -----------------------------------------------------------------
 
 func refPath(layout string) string {
-	return filepath.Join("testdata", "reference", layout+".txt.gz")
+	return filepath.Join(*referenceDir, layout+".txt.gz")
 }
 
 func writeRef(t *testing.T, layout string, rec map[string][]refRow, order []string) {
@@ -529,6 +536,9 @@ func TestReferenceDirectoryCursor(t *testing.T) {
 }
 
 func runReference(t *testing.T) {
+	if *referenceDir == "" {
+		t.Skip("no -reference-dir")
+	}
 	algos := []struct {
 		name string
 		algo ScoreAlgo
