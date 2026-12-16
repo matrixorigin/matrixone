@@ -144,11 +144,11 @@ func TestProxyWriterFairSharedBypassesCache(t *testing.T) {
 
 		require.NoError(t, resultErr)
 		require.Equal(t, int32(1), remote.calls.Load())
-		proxy.mu.RLock()
+		proxy.mu.Lock()
 		require.Empty(t, proxy.mu.holders,
 			"the proxy cannot decide fairness without the owner's waiter queue")
 		require.Empty(t, proxy.mu.currentHolder)
-		proxy.mu.RUnlock()
+		proxy.mu.Unlock()
 		closeProxyTestTxn(t, txn, proxy)
 	})
 }
@@ -257,18 +257,18 @@ func TestProxySameTxnSharedReentryJoinsInFlightGeneration(t *testing.T) {
 				// subscribe to its result, but it must not append the same transaction
 				// as another holder.
 				require.Eventually(t, func() bool {
-					proxy.mu.RLock()
-					defer proxy.mu.RUnlock()
+					proxy.mu.Lock()
+					defer proxy.mu.Unlock()
 					ops := proxy.mu.holders[string(rows[0])]
 					return ops != nil && proxyReentrantWaiterCount(ops) == 1
 				}, time.Second, time.Millisecond)
-				proxy.mu.RLock()
+				proxy.mu.Lock()
 				ops := proxy.mu.holders[string(rows[0])]
 				require.Empty(t, ops.txns)
 				require.Len(t, ops.pending, 1)
 				require.Same(t, txn, ops.pending[0].txn)
 				require.Equal(t, 1, proxyReentrantWaiterCount(ops))
-				proxy.mu.RUnlock()
+				proxy.mu.Unlock()
 				require.Equal(t, int32(1), remote.calls.Load())
 
 				if cancelReentry {
@@ -279,13 +279,13 @@ func TestProxySameTxnSharedReentryJoinsInFlightGeneration(t *testing.T) {
 					case <-time.After(time.Second):
 						t.Fatal("same-transaction re-entry ignored cancellation")
 					}
-					proxy.mu.RLock()
+					proxy.mu.Lock()
 					ops = proxy.mu.holders[string(rows[0])]
 					require.Empty(t, ops.txns)
 					require.Len(t, ops.pending, 1)
 					require.Same(t, txn, ops.pending[0].txn)
 					require.Zero(t, proxyReentrantWaiterCount(ops))
-					proxy.mu.RUnlock()
+					proxy.mu.Unlock()
 				}
 
 				close(remote.release)
@@ -348,8 +348,8 @@ func TestProxyOwnerReuseRetriesIndependentWaiterWithoutCaching(t *testing.T) {
 		}
 		secondDone := lockAsync(secondTxn)
 		require.Eventually(t, func() bool {
-			proxy.mu.RLock()
-			defer proxy.mu.RUnlock()
+			proxy.mu.Lock()
+			defer proxy.mu.Unlock()
 			ops := proxy.mu.holders[string(rows[0])]
 			return ops != nil && len(ops.pending) == 2
 		}, time.Second, time.Millisecond)
@@ -365,10 +365,10 @@ func TestProxyOwnerReuseRetriesIndependentWaiterWithoutCaching(t *testing.T) {
 		}
 		require.Equal(t, int32(2), remote.calls.Load(),
 			"an independent waiter must retry under its own owner identity")
-		proxy.mu.RLock()
+		proxy.mu.Lock()
 		require.Empty(t, proxy.mu.holders)
 		require.Empty(t, proxy.mu.currentHolder)
-		proxy.mu.RUnlock()
+		proxy.mu.Unlock()
 
 		closeProxyTestTxn(t, firstTxn, proxy)
 		closeProxyTestTxn(t, secondTxn, proxy)
@@ -425,8 +425,8 @@ func TestProxyQueuedFollowerReentryWaitsForFollowerAdmission(t *testing.T) {
 		}
 		followerDone := lockAsync(followerTxn)
 		require.Eventually(t, func() bool {
-			proxy.mu.RLock()
-			defer proxy.mu.RUnlock()
+			proxy.mu.Lock()
+			defer proxy.mu.Unlock()
 			ops := proxy.mu.holders[string(rows[0])]
 			return ops != nil && len(ops.pending) == 2 &&
 				ops.pending[1].waiter != nil
@@ -434,8 +434,8 @@ func TestProxyQueuedFollowerReentryWaitsForFollowerAdmission(t *testing.T) {
 
 		reentryDone := lockAsync(followerTxn)
 		require.Eventually(t, func() bool {
-			proxy.mu.RLock()
-			defer proxy.mu.RUnlock()
+			proxy.mu.Lock()
+			defer proxy.mu.Unlock()
 			ops := proxy.mu.holders[string(rows[0])]
 			return ops != nil && proxyReentrantWaiterCount(ops) == 1
 		}, time.Second, time.Millisecond,
@@ -462,14 +462,14 @@ func TestProxyQueuedFollowerReentryWaitsForFollowerAdmission(t *testing.T) {
 		require.Equal(t, int32(1), remote.calls.Load(),
 			"a failed follower admission must not be reported as an owner success")
 
-		proxy.mu.RLock()
+		proxy.mu.Lock()
 		ops := proxy.mu.holders[string(rows[0])]
 		require.NotNil(t, ops)
 		require.Len(t, ops.txns, 1)
 		require.Same(t, firstTxn, ops.txns[0])
 		require.Empty(t, ops.pending)
 		require.Zero(t, proxyReentrantWaiterCount(ops))
-		proxy.mu.RUnlock()
+		proxy.mu.Unlock()
 
 		followerTxn.Lock()
 		followerTxn.beforeLockAdded = nil
@@ -525,8 +525,8 @@ func TestProxyFollowerClosureCancelsBeforeOwnerCompletion(t *testing.T) {
 				func(_ pb.Result, err error) { followerDone <- err })
 		}()
 		require.Eventually(t, func() bool {
-			proxy.mu.RLock()
-			defer proxy.mu.RUnlock()
+			proxy.mu.Lock()
+			defer proxy.mu.Unlock()
 			ops := proxy.mu.holders[string(rows[0])]
 			return ops != nil && len(ops.pending) == 2
 		}, time.Second, time.Millisecond)
@@ -608,9 +608,9 @@ func TestExistingProxyBypassesCacheWhenProtocolDowngrades(t *testing.T) {
 
 			require.Equal(t, int32(2), remote.calls.Load(),
 				"a downgraded proxy must send every new sharer to the owner")
-			proxy.mu.RLock()
+			proxy.mu.Lock()
 			require.Empty(t, proxy.mu.holders)
-			proxy.mu.RUnlock()
+			proxy.mu.Unlock()
 		})
 	})
 }
@@ -779,9 +779,9 @@ func TestProxySharedLockCancellationWhileFirstRemoteLockInFlight(t *testing.T) {
 				default:
 				}
 				if remoteErr != nil {
-					proxy.mu.RLock()
+					proxy.mu.Lock()
 					_, retained := proxy.mu.holders[string(rows[0])]
-					proxy.mu.RUnlock()
+					proxy.mu.Unlock()
 					require.False(t, retained,
 						"a failed first generation must not retain an empty row entry")
 				}
@@ -904,10 +904,10 @@ func TestProxySharedUnlock(t *testing.T) {
 			require.NoError(t, s2.Unlock(ctx, txn2, timestamp.Timestamp{}))
 			checkLock(t, lt, rows[0], [][]byte{}, nil, nil)
 			ltp := s2.tableGroups.get(0, tableID).(*localLockTableProxy)
-			ltp.mu.RLock()
+			ltp.mu.Lock()
 			_, retained := ltp.mu.holders[string(rows[0])]
 			_, current := ltp.mu.currentHolder[string(rows[0])]
-			ltp.mu.RUnlock()
+			ltp.mu.Unlock()
 			require.False(t, retained,
 				"the last acknowledged unlock must reclaim the empty row entry")
 			require.False(t, current)
@@ -985,14 +985,14 @@ func TestProxyUnlockCleansBookkeepingAfterContextExpiry(t *testing.T) {
 			// The failed handoff cannot publish survivor as the remote holder.
 			// Keeping the old source txn active makes CheckActiveTxn report it as
 			// live even after the frontend transaction is gone.
-			proxy.mu.RLock()
+			proxy.mu.Lock()
 			shared := proxy.mu.holders[string(row)]
 			require.NotNil(t, shared)
 			require.Len(t, shared.txns, 2)
 			require.Same(t, timedOut, shared.txns[0])
 			require.Same(t, survivor, shared.txns[1])
 			require.Equal(t, timedOutTxn, proxy.mu.currentHolder[string(row)])
-			proxy.mu.RUnlock()
+			proxy.mu.Unlock()
 
 			holder, ok, err := s1.tableGroups.get(0, tableID).getLockHolder(ctx, row)
 			require.NoError(t, err)
@@ -1115,9 +1115,9 @@ func TestProxyLostLastHolderResponseRoutesLateSharerThroughOwner(t *testing.T) {
 			_, ok, err := owner.getLockHolder(ctx, row)
 			require.NoError(t, err)
 			require.False(t, ok)
-			proxy.mu.RLock()
+			proxy.mu.Lock()
 			_, pending := proxy.mu.pendingLastHolderUnlocks[string(row)]
-			proxy.mu.RUnlock()
+			proxy.mu.Unlock()
 			require.True(t, pending)
 
 			// An owner-local exclusive can acquire before the proxy retries.
@@ -1141,9 +1141,9 @@ func TestProxyLostLastHolderResponseRoutesLateSharerThroughOwner(t *testing.T) {
 			require.NoError(t, err)
 			require.True(t, ok)
 			require.Equal(t, exclusiveTxn, holder.TxnID)
-			proxy.mu.RLock()
+			proxy.mu.Lock()
 			_, pending = proxy.mu.pendingLastHolderUnlocks[string(row)]
-			proxy.mu.RUnlock()
+			proxy.mu.Unlock()
 			require.False(t, pending)
 
 			require.NoError(t, s1.Unlock(ctx, exclusiveTxn, timestamp.Timestamp{}))
@@ -1202,10 +1202,10 @@ func TestProxySurvivorUnlockReleasesLostHandoffHolder(t *testing.T) {
 			require.NoError(t, err)
 			require.True(t, ok)
 			require.Equal(t, survivorTxn, holder.TxnID)
-			proxy.mu.RLock()
+			proxy.mu.Lock()
 			require.Equal(t, unknownTxn, proxy.mu.currentHolder[string(row)])
 			require.Equal(t, survivorTxn, proxy.mu.pendingRemoteHolders[string(row)])
-			proxy.mu.RUnlock()
+			proxy.mu.Unlock()
 			require.True(t, s1.activeTxnHolder.hasActiveTxn(survivorTxn))
 
 			// Match the keeper's published-table scan while the injection changes.
@@ -1352,10 +1352,10 @@ func TestProxyRetryPreservesAppliedHandoffRepresentative(t *testing.T) {
 			require.NoError(t, err)
 			require.True(t, ok)
 			require.Equal(t, firstReplacementTxn, holder.TxnID)
-			proxy.mu.RLock()
+			proxy.mu.Lock()
 			currentHolder := append([]byte(nil), proxy.mu.currentHolder[string(row)]...)
 			pendingHolders := len(proxy.mu.pendingRemoteHolders)
-			proxy.mu.RUnlock()
+			proxy.mu.Unlock()
 			require.Equal(t, firstReplacementTxn, currentHolder)
 			require.Zero(t, pendingHolders)
 
@@ -1510,11 +1510,12 @@ func dumpProxyHandoffWait(t *testing.T, owner *localLockTable, proxy *localLockT
 	} else {
 		t.Log("handoff owner mutex unavailable")
 	}
-	if proxy.mu.TryRLock() {
+	select {
+	case proxy.mu.proxyMutex <- struct{}{}:
 		state := fmt.Sprintf("holder=%x pending=%v", proxy.mu.currentHolder[string(row)], proxy.mu.pendingRemoteHolders)
-		proxy.mu.RUnlock()
+		proxy.mu.Unlock()
 		t.Logf("handoff proxy: %s", state)
-	} else {
+	default:
 		t.Log("handoff proxy mutex unavailable")
 	}
 	t.Logf("handoff event queue: %d", len(owner.events.eventC))
@@ -1560,10 +1561,10 @@ func TestProxyAmbiguousDirectLockForcesTxnIDUnlock(t *testing.T) {
 			require.Error(t, err)
 
 			proxy := origin.tableGroups.get(0, table).(*localLockTableProxy)
-			proxy.mu.RLock()
+			proxy.mu.Lock()
 			require.False(t, proxy.isRemoteHolderLocked(string(newTestRows(1)[0]), txnID),
 				"txnID must remain only a local proxy sharer")
-			proxy.mu.RUnlock()
+			proxy.mu.Unlock()
 
 			// Its only retained probe key belongs to the local proxy cache and
 			// would normally make unlock skip the owner RPC. Direct-remote
@@ -1663,19 +1664,19 @@ func TestDirectSharedOverlapThenProxyCleansLocalHolder(t *testing.T) {
 				newTestRowSharedOptions())
 			require.NoError(t, err)
 			proxy := origin.tableGroups.get(0, table).(*localLockTableProxy)
-			proxy.mu.RLock()
+			proxy.mu.Lock()
 			_, holderPublished := proxy.mu.holders[string(newTestRows(1)[0])]
 			_, currentPublished := proxy.mu.currentHolder[string(newTestRows(1)[0])]
-			proxy.mu.RUnlock()
+			proxy.mu.Unlock()
 			require.False(t, holderPublished,
 				"reused owner-side ownership must not seed the Shared proxy cache")
 			require.False(t, currentPublished)
 
 			require.NoError(t, origin.Unlock(ctx, txnID, timestamp.Timestamp{}))
-			proxy.mu.RLock()
+			proxy.mu.Lock()
 			_, holderRetained := proxy.mu.holders[string(newTestRows(1)[0])]
 			_, currentRetained := proxy.mu.currentHolder[string(newTestRows(1)[0])]
-			proxy.mu.RUnlock()
+			proxy.mu.Unlock()
 			require.False(t, holderRetained,
 				"transaction close must remove the local proxy holder")
 			require.False(t, currentRetained,
@@ -1723,11 +1724,11 @@ func TestDirectExclusiveThenProxySharedDoesNotBypassOwnerMode(t *testing.T) {
 				"same-transaction weaker re-entry remains successful")
 
 			proxy := origin.tableGroups.get(0, table).(*localLockTableProxy)
-			proxy.mu.RLock()
+			proxy.mu.Lock()
 			require.Empty(t, proxy.mu.holders,
 				"an effective Exclusive owner cannot become a Shared proxy representative")
 			require.Empty(t, proxy.mu.currentHolder)
-			proxy.mu.RUnlock()
+			proxy.mu.Unlock()
 
 			blockedTxn := []byte("shared-probe-behind-exclusive")
 			shared := newTestRowSharedOptions()
@@ -2146,13 +2147,13 @@ func TestProxyCachedFollowerCapacityFallsBackToOwner(t *testing.T) {
 			ownerKeys.unref()
 
 			proxy := origin.tableGroups.get(0, table).(*localLockTableProxy)
-			proxy.mu.RLock()
+			proxy.mu.Lock()
 			overflowGeneration := proxy.mu.holders[string(rows[4])]
 			require.NotNil(t, overflowGeneration)
 			_, overflowAdmitted := overflowGeneration.admissionState(originTxn)
 			require.False(t, overflowAdmitted,
 				"a direct fallback must not become a proxy handoff target")
-			proxy.mu.RUnlock()
+			proxy.mu.Unlock()
 
 			require.NoError(t, origin.Unlock(
 				ctx, followerTxnID, timestamp.Timestamp{}))
@@ -2267,10 +2268,10 @@ func TestProxyPendingFollowerIsNotHandoffEligible(t *testing.T) {
 				ctx, followerTxnID, timestamp.Timestamp{}))
 
 			proxy := origin.tableGroups.get(0, table).(*localLockTableProxy)
-			proxy.mu.RLock()
+			proxy.mu.Lock()
 			_, retainedHolder := proxy.mu.holders[string(row[0])]
 			_, retainedRepresentative := proxy.mu.currentHolder[string(row[0])]
-			proxy.mu.RUnlock()
+			proxy.mu.Unlock()
 			require.False(t, retainedHolder,
 				"a failed follower admission must not retain proxy membership")
 			require.False(t, retainedRepresentative,

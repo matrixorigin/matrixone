@@ -154,7 +154,7 @@ var checkPrivilegeInCache = func(ctx context.Context, ses *Session, priv *privil
 						if mi.privilegeTyp == PrivilegeTypeCanGrantRoleToOthersInCreateUser {
 							yes = false
 						} else {
-							if len(mi.viewPath) > 0 {
+							if len(mi.viewPath) > 0 || mi.queryPublication {
 								// View chains require metadata checks; skip cache-only evaluation.
 								return false, nil
 							}

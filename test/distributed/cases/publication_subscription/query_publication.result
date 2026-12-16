@@ -1,0 +1,604 @@
+drop snapshot if exists query_publication_revoked_snapshot;
+drop snapshot if exists query_publication_alias_snapshot;
+drop snapshot if exists query_publication_invalid_snapshot;
+drop snapshot if exists query_publication_snapshot;
+drop publication if exists paid_orders;
+drop publication if exists order_projection;
+drop publication if exists query_legacy_control;
+drop publication if exists query_set_projection;
+drop publication if exists query_stale_export;
+drop publication if exists query_renamed_export;
+drop publication if exists query_copy_export;
+drop publication if exists query_replaced_denied;
+drop publication if exists query_replaced_allowed;
+drop database if exists query_sales;
+drop account if exists query_reader;
+drop account if exists query_reader_two;
+create account query_reader admin_name 'admin' identified by '111';
+create account query_reader_two admin_name 'admin' identified by '111';
+create database query_sales;
+create table query_sales.orders(id int primary key, customer_id int, status varchar(12), amount int, private_note varchar(30));
+create table query_sales.customers(id int primary key, region varchar(10));
+create table query_sales.paid_orders(physical_only int primary key);
+insert into query_sales.orders values (1,10,'paid',12,'first'),(2,20,'due',0,'hidden'),(3,30,'paid',4,'unmatched');
+insert into query_sales.customers values (10,'west'),(20,'east');
+insert into query_sales.paid_orders values (900);
+create table query_sales.mode_sensitive(id int primary key, flag enum('no','yes') not null, flags set('no','yes') not null, text_number varchar(8), empty_label enum('') not null);
+insert into query_sales.mode_sensitive values (1,'yes','yes','1','');
+set @publication_old_sql_mode = @@sql_mode;
+set sql_mode = '';
+create publication mode_predicate database query_sales query
+(select id from mode_sensitive where flag) account query_reader;
+not supported: session-dependent predicate in a query publication
+create publication mode_not database query_sales query
+(select id from mode_sensitive where not flag) account query_reader;
+not supported: session-dependent implicit conversion in a query publication
+create publication mode_numeric database query_sales query
+(select id from mode_sensitive where id = text_number) account query_reader;
+not supported: session-dependent implicit conversion in a query publication
+create publication mode_set_not database query_sales query
+(select id from mode_sensitive where not flags) account query_reader;
+not supported: session-dependent implicit conversion in a query publication
+create publication mode_set_bang database query_sales query
+(select id from mode_sensitive where !flags) account query_reader;
+not supported: session-dependent implicit conversion in a query publication
+create publication mode_set_and database query_sales query
+(select id from mode_sensitive where flags and id=1) account query_reader;
+not supported: session-dependent predicate in a query publication
+create publication mode_bit_not database query_sales query
+(select id from mode_sensitive where not b'0') account query_reader;
+not supported: query publication SELECT
+create publication mode_hex_on database query_sales query
+(select d.id from mode_sensitive d join mode_sensitive r on (x'01')) account query_reader;
+not supported: query publication SELECT
+set sql_mode = 'MATRIXONE_NATIVE';
+create publication mode_predicate_native database query_sales query
+(select id from mode_sensitive where flag) account query_reader;
+not supported: session-dependent predicate in a query publication
+create publication mode_not_native database query_sales query
+(select id from mode_sensitive where not flag) account query_reader;
+not supported: session-dependent implicit conversion in a query publication
+create publication mode_numeric_native database query_sales query
+(select id from mode_sensitive where id = text_number) account query_reader;
+not supported: session-dependent implicit conversion in a query publication
+create publication mode_set_not_native database query_sales query
+(select id from mode_sensitive where not flags) account query_reader;
+not supported: session-dependent implicit conversion in a query publication
+create publication mode_set_bang_native database query_sales query
+(select id from mode_sensitive where !flags) account query_reader;
+not supported: session-dependent implicit conversion in a query publication
+create publication mode_set_and_native database query_sales query
+(select id from mode_sensitive where flags and id=1) account query_reader;
+not supported: session-dependent predicate in a query publication
+create publication mode_bit_not_native database query_sales query
+(select id from mode_sensitive where not b'0') account query_reader;
+not supported: query publication SELECT
+create publication mode_hex_on_native database query_sales query
+(select d.id from mode_sensitive d join mode_sensitive r on (x'01')) account query_reader;
+not supported: query publication SELECT
+create publication query_set_projection database query_sales query
+(select d.flag, d.flags as named_flags, r.flag as nullable_flag, r.flags as nullable_flags,
+d.empty_label, x'01' as raw_payload
+from mode_sensitive d left join mode_sensitive r on d.id = r.id + 1
+where d.flags = 'yes' and d.flags = 2) account query_reader;
+set sql_mode = @publication_old_sql_mode;
+select pub_name from mo_catalog.mo_pubs where account_id = 0 and database_name = 'query_sales' order by pub_name;
+➤ pub_name[12,64,0]  𝄀
+query_set_projection
+select id from query_sales.orders
+where json_extract(if(amount = 0, 'invalid json', '{"x": 1}'), '$.x') is not null;
+invalid input: json text invalid json
+create publication paid_orders database query_sales query
+(select o.id as order_id, c.region, c.id as matched_customer, o.amount from orders o left join query_sales.customers c
+on o.customer_id = c.id where o.status = 'paid') account query_reader, query_reader_two;
+select p.order_id, m.label, p.region, p.amount + 1 as adjusted
+from (select o.id as order_id, c.region, c.id as matched_customer, o.amount
+from query_sales.orders o left join query_sales.customers c on o.customer_id = c.id where o.status = 'paid') p
+left join (select 1 as id, 'a' as label union all select 1, 'b' union all select 1, 'd' union all select 3, 'c') m on p.matched_customer = m.id * 10
+where p.amount >= 4 order by p.order_id desc, m.label limit 3;
+➤ order_id[4,32,0]  ¦  label[12,1,0]  ¦  region[12,10,0]  ¦  adjusted[-5,12,0]  𝄀
+3  ¦  null  ¦  null  ¦  5  𝄀
+1  ¦  a  ¦  west  ¦  13  𝄀
+1  ¦  b  ¦  west  ¦  13
+select order_id from (select o.id as order_id, c.region, c.id as matched_customer, o.amount
+from query_sales.orders o left join query_sales.customers c on o.customer_id = c.id where o.status = 'paid') p
+where json_extract(if(amount = 0, 'invalid json', '{"x": 1}'), '$.x') is not null order by order_id;
+➤ order_id[4,32,0]  𝄀
+1  𝄀
+3
+select order_id from (select o.id as order_id, c.region, c.id as matched_customer, o.amount
+from query_sales.orders o left join query_sales.customers c on o.customer_id = c.id where o.status = 'paid') p
+where json_extract(if(amount = 4, 'invalid json', '{"x": 1}'), '$.x') is not null order by order_id;
+invalid input: json text invalid json
+create publication order_projection database query_sales query
+(select * from paid_orders) account query_reader;
+create publication query_legacy_control database query_sales table paid_orders account query_reader;
+create publication if not exists paid_orders database missing_database query
+(select bad from missing_table) account query_reader;
+create publication unsupported_query database query_sales query
+(select id from orders where 0 = 1 and rand() > 0) account query_reader;
+not supported: query publication SELECT
+create publication unsupported_query database query_sales query
+(select (select 1) from orders) account query_reader;
+not supported: query publication SELECT
+create publication unsupported_query database query_sales query
+(select o.id, c.id from orders o join customers c on c.id = o.customer_id) account query_reader;
+invalid input: query publication output requires unique column names
+show create publication paid_orders;
+➤ Publication[12,11,0]  ¦  Create Publication[12,319,0]  𝄀
+paid_orders  ¦  CREATE PUBLICATION `paid_orders` DATABASE `query_sales` QUERY (select `o`.`id` as `order_id`, `c`.`region`, `c`.`id` as `matched_customer`, `o`.`amount` from `orders` as `o` left join `query_sales`.`customers` as `c` on `o`.`customer_id` = `c`.`id` where `o`.`status` = 'paid') ACCOUNT `query_reader`,`query_reader_two`
+select pub_name, scope_kind, all_table, table_list, query_definition is not null
+from mo_catalog.mo_pubs where account_id = 0
+and pub_name in ('paid_orders','order_projection','query_legacy_control') order by pub_name;
+➤ pub_name[12,64,0]  ¦  scope_kind[-6,8,0]  ¦  all_table[-7,1,0]  ¦  table_list[-1,16383,0]  ¦  query_definition is not null[-6,8,0]  𝄀
+order_projection  ¦  1  ¦  0  ¦    ¦  1  𝄀
+paid_orders  ¦  1  ¦  0  ¦    ¦  1  𝄀
+query_legacy_control  ¦  0  ¦  0  ¦  paid_orders  ¦  0
+show publication coverage paid_orders;
+➤ Database[12,-1,0]  ¦  Table[12,-1,0]
+show publication coverage query_legacy_control;
+➤ Database[12,-1,0]  ¦  Table[12,-1,0]  𝄀
+query_sales  ¦  paid_orders
+create snapshot query_publication_physical_table for table query_sales paid_orders from sys publication paid_orders;
+not supported: snapshot of a query publication
+create snapshot query_publication_physical_db for database query_sales from sys publication paid_orders;
+not supported: snapshot of a query publication
+create database query_sub from sys publication paid_orders;
+create database query_sub_star from sys publication order_projection;
+create database query_sub_legacy from sys publication query_legacy_control;
+create database query_sub_set from sys publication query_set_projection;
+select flag, named_flags, nullable_flag, nullable_flags, empty_label, hex(raw_payload) from query_sub_set.query_set_projection;
+➤ flag[1,3,0]  ¦  named_flags[1,6,0]  ¦  nullable_flag[1,3,0]  ¦  nullable_flags[1,6,0]  ¦  empty_label[1,0,0]  ¦  hex(raw_payload)[12,8,0]  𝄀
+yes  ¦  yes  ¦  null  ¦  null  ¦    ¦  01
+select flag, named_flags, flag + 1 as flag_number, named_flags + 1 as flags_number,
+nullable_flag + 1 as nullable_flag_number, nullable_flags + 1 as nullable_flags_number
+from query_sub_set.query_set_projection where flag = 2 and named_flags = 2;
+➤ flag[1,3,0]  ¦  named_flags[1,6,0]  ¦  flag_number[-5,6,0]  ¦  flags_number[-5,21,0]  ¦  nullable_flag_number[-5,6,0]  ¦  nullable_flags_number[-5,21,0]  𝄀
+yes  ¦  yes  ¦  3  ¦  3  ¦  null  ¦  null
+desc query_sub_set.query_set_projection;
+➤ Field[12,64,0]  ¦  Type[-1,16777215,0]  ¦  Null[12,3,0]  ¦  Key[1,3,0]  ¦  Default[-1,65535,0]  ¦  Extra[12,256,0]  ¦  Comment[-1,6144,0]  𝄀
+flag  ¦  enum('no','yes')  ¦  NO  ¦    ¦  null  ¦    ¦    𝄀
+named_flags  ¦  set('no','yes')  ¦  NO  ¦    ¦  null  ¦    ¦    𝄀
+nullable_flag  ¦  enum('no','yes')  ¦  YES  ¦    ¦  null  ¦    ¦    𝄀
+nullable_flags  ¦  set('no','yes')  ¦  YES  ¦    ¦  null  ¦    ¦    𝄀
+empty_label  ¦  enum('')  ¦  NO  ¦    ¦  null  ¦    ¦    𝄀
+raw_payload  ¦  varchar(1)  ¦  NO  ¦    ¦  null  ¦    ¦  
+select column_name, data_type, column_type, character_maximum_length, is_nullable from information_schema.columns
+where table_schema = 'query_sub_set' order by ordinal_position;
+➤ column_name[12,256,0]  ¦  data_type[12,65535,0]  ¦  column_type[12,65535,0]  ¦  character_maximum_length[-5,64,0]  ¦  is_nullable[12,3,0]  𝄀
+flag  ¦  enum  ¦  enum('no','yes')  ¦  3  ¦  NO  𝄀
+named_flags  ¦  set  ¦  set('no','yes')  ¦  6  ¦  NO  𝄀
+nullable_flag  ¦  enum  ¦  enum('no','yes')  ¦  3  ¦  YES  𝄀
+nullable_flags  ¦  set  ¦  set('no','yes')  ¦  6  ¦  YES  𝄀
+empty_label  ¦  enum  ¦  enum('')  ¦  0  ¦  NO  𝄀
+raw_payload  ¦  varchar  ¦  varchar(1)  ¦  1  ¦  NO
+select * from query_sub.paid_orders order by order_id;
+➤ order_id[4,32,0]  ¦  region[12,10,0]  ¦  matched_customer[4,32,0]  ¦  amount[4,32,0]  𝄀
+1  ¦  west  ¦  10  ¦  12  𝄀
+3  ¦  null  ¦  null  ¦  4
+select p.order_id, m.label, p.region, p.amount + 1 as adjusted
+from query_sub.paid_orders p
+left join (select 1 as id, 'a' as label union all select 1, 'b' union all select 1, 'd' union all select 3, 'c') m on p.matched_customer = m.id * 10
+where p.amount >= 4 order by p.order_id desc, m.label limit 3;
+➤ order_id[4,32,0]  ¦  label[12,1,0]  ¦  region[12,10,0]  ¦  adjusted[-5,12,0]  𝄀
+3  ¦  null  ¦  null  ¦  5  𝄀
+1  ¦  a  ¦  west  ¦  13  𝄀
+1  ¦  b  ¦  west  ¦  13
+select order_id from query_sub.paid_orders
+where json_extract(if(amount = 0, 'invalid json', '{"x": 1}'), '$.x') is not null order by order_id;
+➤ order_id[4,32,0]  𝄀
+1  𝄀
+3
+select order_id from query_sub.paid_orders
+where json_extract(if(amount = 4, 'invalid json', '{"x": 1}'), '$.x') is not null order by order_id;
+invalid input: json text invalid json
+with orders as (select 99 as id)
+select group_concat(order_id order by order_id) from query_sub.paid_orders;
+➤ group_concat(order_id order by order_id separator ,)[-1,16383,0]  𝄀
+1,3
+select * from query_sub.orders;
+no such table query_sub.orders
+select physical_only from query_sub.paid_orders;
+invalid input: column physical_only does not exist
+insert into query_sub.paid_orders (order_id, amount) values (77, 555);
+no such table query_sub.paid_orders
+update query_sub.paid_orders set amount = 555 where order_id = 1;
+no such table query_sub.paid_orders
+delete from query_sub.paid_orders;
+no such table query_sub.paid_orders
+select order_id, amount from query_sub.paid_orders order by order_id;
+➤ order_id[4,32,0]  ¦  amount[4,32,0]  𝄀
+1  ¦  12  𝄀
+3  ¦  4
+select * from query_sub_legacy.paid_orders;
+➤ physical_only[4,32,0]  𝄀
+900
+select * from query_sub_star.order_projection;
+➤ physical_only[4,32,0]  𝄀
+900
+show full tables from query_sub like 'paid%';
+➤ Tables_in_query_sub[12,11,0]  ¦  Table_type[12,4,0]  𝄀
+paid_orders  ¦  VIEW
+show full tables from query_sub where Table_type = 'VIEW';
+➤ Tables_in_query_sub[12,11,0]  ¦  Table_type[12,4,0]  𝄀
+paid_orders  ¦  VIEW
+show columns from query_sub.paid_orders;
+➤ Field[12,64,0]  ¦  Type[-1,16777215,0]  ¦  Null[12,3,0]  ¦  Key[1,3,0]  ¦  Default[-1,65535,0]  ¦  Extra[12,256,0]  ¦  Comment[-1,6144,0]  𝄀
+order_id  ¦  int  ¦  NO  ¦    ¦  null  ¦    ¦    𝄀
+region  ¦  varchar(10)  ¦  YES  ¦    ¦  null  ¦    ¦    𝄀
+matched_customer  ¦  int  ¦  YES  ¦    ¦  null  ¦    ¦    𝄀
+amount  ¦  int  ¦  YES  ¦    ¦  null  ¦    ¦  
+show full columns from query_sub.paid_orders like 'order_%';
+➤ Field[12,64,0]  ¦  Type[-1,16777215,0]  ¦  Collation[12,64,0]  ¦  Null[12,3,0]  ¦  Key[1,3,0]  ¦  Default[-1,65535,0]  ¦  Extra[12,256,0]  ¦  Privileges[12,154,0]  ¦  Comment[-1,6144,0]  𝄀
+order_id  ¦  int  ¦  null  ¦  NO  ¦    ¦  null  ¦    ¦  select  ¦  
+desc query_sub.paid_orders region;
+➤ Field[12,64,0]  ¦  Type[-1,16777215,0]  ¦  Null[12,3,0]  ¦  Key[1,3,0]  ¦  Default[-1,65535,0]  ¦  Extra[12,256,0]  ¦  Comment[-1,6144,0]  𝄀
+region  ¦  varchar(10)  ¦  YES  ¦    ¦  null  ¦    ¦  
+select table_name, table_type, engine, data_length from information_schema.tables
+where table_schema = 'query_sub' order by table_name;
+➤ table_name[12,5000,0]  ¦  table_type[12,14,0]  ¦  engine[12,3,0]  ¦  data_length[-5,64,0]  𝄀
+paid_orders  ¦  VIEW  ¦  null  ¦  null
+select column_name, ordinal_position, column_type, is_nullable, column_key from information_schema.columns
+where table_schema = 'query_sub' order by ordinal_position;
+➤ column_name[12,256,0]  ¦  ordinal_position[4,32,0]  ¦  column_type[12,65535,0]  ¦  is_nullable[12,3,0]  ¦  column_key[12,3,0]  𝄀
+order_id  ¦  1  ¦  int  ¦  NO  ¦    𝄀
+region  ¦  2  ¦  varchar(10)  ¦  YES  ¦    𝄀
+matched_customer  ¦  3  ¦  int  ¦  YES  ¦    𝄀
+amount  ¦  4  ¦  int  ¦  YES  ¦  
+select table_schema, column_name, privileges from information_schema.columns
+where (table_schema = 'query_sub' and column_name = 'order_id')
+or (table_schema = 'query_sub_legacy' and column_name = 'physical_only')
+order by table_schema;
+➤ table_schema[12,256,0]  ¦  column_name[12,256,0]  ¦  privileges[12,31,0]  𝄀
+query_sub  ¦  order_id  ¦  select  𝄀
+query_sub_legacy  ¦  physical_only  ¦  select,insert,update,references
+select count(*) from information_schema.statistics where table_schema = 'query_sub';
+➤ count(*)[-5,64,0]  𝄀
+0
+show create table query_sub.paid_orders;
+not supported: SHOW CREATE TABLE for a query publication
+show create view query_sub.paid_orders;
+not supported: SHOW CREATE VIEW for a query publication
+explain select * from query_sub.paid_orders;
+not supported: EXPLAIN for a query publication
+select * from query_sub.paid_orders for update;
+not supported: historical reads or locking reads of a query publication
+create database query_local;
+create table query_local.related(id int primary key);
+insert into query_local.related values (3), (900);
+select p.order_id from query_sub.paid_orders p join query_local.related l on p.order_id = l.id;
+➤ order_id[4,32,0]  𝄀
+3
+create view query_local.proxy as select order_id from query_sub.paid_orders;
+select order_id from query_local.proxy order by order_id;
+➤ order_id[4,32,0]  𝄀
+1  𝄀
+3
+select order_id from query_local.proxy for update;
+not supported: locking reads of a query publication
+select order_id from (select order_id from query_sub.paid_orders) published_source for update;
+not supported: locking reads of a query publication
+select id from query_local.related order by id for update;
+➤ id[4,32,0]  𝄀
+3  𝄀
+900
+create table query_local.exported as select * from query_sub.paid_orders;
+select order_id from query_local.exported order by order_id;
+➤ order_id[4,32,0]  𝄀
+1  𝄀
+3
+create table query_local.physical_like like query_sub.paid_orders;
+no such table query_sub.paid_orders
+create table query_local.physical_clone clone query_sub.paid_orders;
+SQL parser error: table query_sub-paid_orders does not exist
+create database query_physical_database clone query_sub;
+not supported: cloning a query publication database
+data branch create table query_local.physical_branch from query_sub.paid_orders;
+not supported: data branch access to a query publication
+create role query_allowed;
+create role query_denied;
+create user query_user identified by '111' default role query_denied;
+grant query_allowed to query_user;
+grant select on query_sub.* to query_allowed;
+prepare cached_query from 'select order_id from query_sub.paid_orders order by order_id';
+prepare cached_tables from "show full tables from query_sub where Table_type = 'VIEW'";
+prepare cached_columns from "show columns from query_sub.paid_orders where Field != 'ignored'";
+execute cached_query;
+➤ order_id[4,32,0]  𝄀
+1  𝄀
+3
+execute cached_tables;
+➤ Tables_in_query_sub[12,11,0]  ¦  Table_type[12,4,0]  𝄀
+paid_orders  ¦  VIEW
+execute cached_columns;
+➤ Field[12,64,0]  ¦  Type[-1,16777215,0]  ¦  Null[12,3,0]  ¦  Key[1,3,0]  ¦  Default[-1,65535,0]  ¦  Extra[12,256,0]  ¦  Comment[-1,6144,0]  𝄀
+order_id  ¦  int  ¦  NO  ¦    ¦  null  ¦    ¦    𝄀
+region  ¦  varchar(10)  ¦  YES  ¦    ¦  null  ¦    ¦    𝄀
+matched_customer  ¦  int  ¦  YES  ¦    ¦  null  ¦    ¦    𝄀
+amount  ¦  int  ¦  YES  ¦    ¦  null  ¦    ¦  
+create database query_sub_two from sys publication paid_orders;
+select count(*) from query_sub_two.paid_orders;
+➤ count(*)[-5,64,0]  𝄀
+2
+select * from query_sub.paid_orders limit 0;
+internal error: do not have privilege to execute the statement
+select count(*) from information_schema.tables where table_schema = 'query_sub';
+➤ count(*)[-5,64,0]  𝄀
+0
+set role query_allowed;
+select count(*) from query_sub.paid_orders;
+➤ count(*)[-5,64,0]  𝄀
+2
+select p.order_id from query_sub.paid_orders p join query_local.related l on p.order_id = l.id;
+internal error: do not have privilege to execute the statement
+prepare role_query from 'select * from query_sub.paid_orders limit 0';
+execute role_query;
+➤ order_id[4,32,0]  ¦  region[12,10,0]  ¦  matched_customer[4,32,0]  ¦  amount[4,32,0]
+revoke select on query_sub.* from query_allowed;
+begin;
+execute cached_query;
+➤ order_id[4,32,0]  𝄀
+1  𝄀
+3
+execute role_query;
+internal error: do not have privilege to execute the statement
+deallocate prepare role_query;
+alter publication paid_orders account drop query_reader;
+alter table query_sales.paid_orders add column newly_added int;
+insert into query_sales.orders values (4,10,'paid',8,'new');
+execute cached_query;
+internal error: the account query_reader is not allowed to subscribe the publication paid_orders
+execute cached_tables;
+internal error: the account query_reader is not allowed to subscribe the publication paid_orders
+execute cached_columns;
+internal error: the account query_reader is not allowed to subscribe the publication paid_orders
+select * from query_sub.paid_orders limit 0;
+internal error: the account query_reader is not allowed to subscribe the publication paid_orders
+commit;
+select * from query_sub_star.order_projection;
+➤ physical_only[4,32,0]  𝄀
+900
+select order_id from query_sub_two.paid_orders order by order_id;
+➤ order_id[4,32,0]  𝄀
+1  𝄀
+3  𝄀
+4
+alter publication paid_orders account add query_reader;
+execute cached_query;
+➤ order_id[4,32,0]  𝄀
+1  𝄀
+3  𝄀
+4
+create snapshot query_publication_snapshot for database query_sales;
+insert into query_sales.orders values (5,10,'paid',1,'after snapshot');
+restore database query_sales{snapshot='query_publication_snapshot'};
+execute cached_query;
+➤ order_id[4,32,0]  𝄀
+1  𝄀
+3  𝄀
+4
+create table query_sales.copy_source(id int primary key, label varchar(12));
+insert into query_sales.copy_source values (1,'retained');
+create table query_sales.stale_source(id int primary key, label varchar(12));
+insert into query_sales.stale_source values (1,'original');
+create table query_sales.renamed_source(id int primary key, label varchar(12));
+insert into query_sales.renamed_source values (1,'renamed');
+create publication query_renamed_export database query_sales query
+(select label from renamed_source) account query_reader;
+create publication query_copy_export database query_sales query
+(select label from copy_source) account query_reader;
+create publication query_stale_export database query_sales query
+(select label from stale_source) account query_reader, query_reader_two;
+create publication query_replaced_denied database query_sales query
+(select label from stale_source) account query_reader_two;
+create publication query_replaced_allowed database query_sales query
+(select label from stale_source) account query_reader_two;
+create database query_sub_stale_two from sys publication query_stale_export;
+select label from query_sub_stale_two.query_stale_export;
+➤ label[12,12,0]  𝄀
+original
+create database query_sub_replaced_denied from sys publication query_replaced_denied;
+create database query_sub_replaced_allowed from sys publication query_replaced_allowed;
+select label from query_sub_replaced_denied.query_replaced_denied;
+➤ label[12,12,0]  𝄀
+original
+select label from query_sub_replaced_allowed.query_replaced_allowed;
+➤ label[12,12,0]  𝄀
+original
+create database query_restore_local;
+create table query_restore_local.marker (id int primary key);
+insert into query_restore_local.marker values (17);
+create snapshot query_publication_revoked_snapshot for account;
+update query_restore_local.marker set id = 99;
+create database query_sub_copy from sys publication query_copy_export;
+create database query_sub_renamed from sys publication query_renamed_export;
+select * from query_sub_renamed.query_renamed_export;
+➤ label[12,12,0]  𝄀
+renamed
+create database query_sub_stale from sys publication query_stale_export;
+create snapshot query_publication_alias_snapshot for account;
+select * from query_sub_copy.query_copy_export;
+➤ label[12,12,0]  𝄀
+retained
+select * from query_sub_stale.query_stale_export;
+➤ label[12,12,0]  𝄀
+original
+set session transaction isolation level repeatable read;
+begin;
+select * from query_sub_copy.query_copy_export;
+➤ label[12,12,0]  𝄀
+retained
+select table_name, table_type from information_schema.tables where table_schema = 'query_sub_copy';
+➤ table_name[12,5000,0]  ¦  table_type[12,14,0]  𝄀
+query_copy_export  ¦  VIEW
+select column_name, column_type from information_schema.columns where table_schema = 'query_sub_copy';
+➤ column_name[12,256,0]  ¦  column_type[12,65535,0]  𝄀
+label  ¦  varchar(12)
+alter table query_sales.copy_source rename to query_sales.copy_held;
+alter table query_sales.copy_held add column marker int default 7 first, algorithm=copy;
+alter table query_sales.copy_held drop column label, algorithm=copy;
+invalid input: cannot change source column copy_held.label used by query publication query_copy_export
+alter table query_sales.copy_held rename to query_sales.copy_source;
+select * from query_sub_copy.query_copy_export;
+➤ label[12,12,0]  𝄀
+retained
+select table_name, table_type from information_schema.tables where table_schema = 'query_sub_copy';
+➤ table_name[12,5000,0]  ¦  table_type[12,14,0]  𝄀
+query_copy_export  ¦  VIEW
+select column_name, column_type from information_schema.columns where table_schema = 'query_sub_copy';
+➤ column_name[12,256,0]  ¦  column_type[12,65535,0]  𝄀
+label  ¦  varchar(12)
+commit;
+set session transaction_isolation = default;
+select * from query_sub_copy.query_copy_export;
+➤ label[12,12,0]  𝄀
+retained
+truncate table query_sales.copy_source;
+insert into query_sales.copy_source (id, label) values (1,'retained');
+alter table query_sales.renamed_source rename column label to archived_label, algorithm=inplace;
+alter table query_sales.renamed_source add column audit_tag int default 0, algorithm=copy;
+drop table query_sales.stale_source;
+create snapshot query_publication_invalid_snapshot for database query_sales;
+insert into query_sales.orders values (10,10,'paid',6,'after stale snapshot');
+restore database query_sales{snapshot='query_publication_invalid_snapshot'};
+select count(*) from query_sales.orders where id = 10;
+➤ count(*)[-5,64,0]  𝄀
+0
+select pub_name, scope_kind, json_extract(query_definition, '$.Unavailable') is not null as unavailable
+from mo_catalog.mo_pubs where pub_name in ('query_copy_export','query_renamed_export','query_stale_export') order by pub_name;
+➤ pub_name[12,64,0]  ¦  scope_kind[-6,8,0]  ¦  unavailable[-6,8,0]  𝄀
+query_copy_export  ¦  1  ¦  0  𝄀
+query_renamed_export  ¦  1  ¦  1  𝄀
+query_stale_export  ¦  1  ¦  1
+drop snapshot query_publication_invalid_snapshot;
+select * from query_sub_copy.query_copy_export;
+➤ label[12,12,0]  𝄀
+retained
+select * from query_sub_stale.query_stale_export;
+invalid input: publication query_stale_export is unavailable
+drop database query_sub_stale;
+restore database query_sub_stale{snapshot='query_publication_alias_snapshot'};
+show databases like 'query_sub_stale';
+➤ Database[12,5000,0]  𝄀
+query_sub_stale
+select * from query_sub_stale.query_stale_export;
+invalid input: publication query_stale_export is unavailable
+create database query_sub_stale_new from sys publication query_stale_export;
+invalid input: publication query_stale_export is unavailable
+drop snapshot query_publication_alias_snapshot;
+select * from query_sub_renamed.query_renamed_export;
+invalid input: publication query_renamed_export is unavailable
+execute cached_query;
+➤ order_id[4,32,0]  𝄀
+1  𝄀
+3  𝄀
+4
+deallocate prepare cached_query;
+drop database query_sub_copy;
+drop database query_sub_stale;
+drop database query_sub_renamed;
+alter publication query_stale_export account drop query_reader_two;
+drop publication query_replaced_denied;
+create publication query_replaced_denied database query_sales table paid_orders account query_reader;
+drop publication query_replaced_allowed;
+create publication query_replaced_allowed database query_sales table paid_orders account query_reader_two;
+select id from query_restore_local.marker;
+➤ id[4,32,0]  𝄀
+99
+drop database query_sub_two;
+drop database query_sub_replaced_allowed;
+restore account query_reader_two{snapshot='query_publication_revoked_snapshot'};
+select id from query_restore_local.marker;
+➤ id[4,32,0]  𝄀
+17
+show databases like 'query_sub_stale_two';
+➤ Database[12,5000,0]
+show databases like 'query_sub_replaced_denied';
+➤ Database[12,5000,0]
+select physical_only from query_sub_replaced_allowed.paid_orders;
+➤ physical_only[4,32,0]  𝄀
+900
+create database query_sub_stale_two from sys publication query_stale_export;
+internal error: the account query_reader_two is not allowed to subscribe the publication query_stale_export
+show databases like 'query_sub_stale_two';
+➤ Database[12,5000,0]
+select order_id from query_sub_two.paid_orders order by order_id;
+➤ order_id[4,32,0]  𝄀
+1  𝄀
+3  𝄀
+4
+drop snapshot query_publication_revoked_snapshot;
+drop database query_sub_two;
+drop database query_sub_replaced_allowed;
+drop database query_restore_local;
+select count(*) as remaining_reader_two_databases from mo_catalog.mo_database
+where datname in ('query_sub_two', 'query_sub_stale_two', 'query_sub_replaced_denied',
+'query_sub_replaced_allowed', 'query_restore_local');
+➤ remaining_reader_two_databases[-5,64,0]  𝄀
+0
+alter publication paid_orders account drop query_reader;
+alter publication paid_orders database query_sales table orders;
+not supported: altering the source of a query publication
+drop snapshot query_publication_snapshot;
+drop publication paid_orders;
+create publication paid_orders database query_sales query
+(select id as updated_id from orders) account query_reader;
+execute cached_tables;
+➤ Tables_in_query_sub[12,11,0]  ¦  Table_type[12,4,0]  𝄀
+paid_orders  ¦  VIEW
+execute cached_columns;
+➤ Field[12,64,0]  ¦  Type[-1,16777215,0]  ¦  Null[12,3,0]  ¦  Key[1,3,0]  ¦  Default[-1,65535,0]  ¦  Extra[12,256,0]  ¦  Comment[-1,6144,0]  𝄀
+updated_id  ¦  int  ¦  NO  ¦    ¦  null  ¦    ¦  
+deallocate prepare cached_tables;
+deallocate prepare cached_columns;
+drop database query_sub_star;
+drop database query_sub_set;
+drop database query_sub_legacy;
+drop database query_sub;
+drop database query_local;
+select count(*) as remaining_reader_databases from mo_catalog.mo_database
+where datname in ('query_sub', 'query_sub_star', 'query_sub_set', 'query_sub_legacy',
+'query_sub_copy', 'query_sub_stale', 'query_sub_stale_new', 'query_sub_renamed',
+'query_local', 'query_physical_database');
+➤ remaining_reader_databases[-5,64,0]  𝄀
+0
+drop publication paid_orders;
+drop publication order_projection;
+drop publication query_legacy_control;
+drop publication query_set_projection;
+drop publication query_copy_export;
+drop publication query_stale_export;
+drop publication query_renamed_export;
+drop publication query_replaced_denied;
+drop publication query_replaced_allowed;
+drop database query_sales;
+drop account query_reader;
+drop account query_reader_two;
+select count(*) as remaining_query_accounts from mo_catalog.mo_account
+where account_name in ('query_reader', 'query_reader_two');
+➤ remaining_query_accounts[-5,64,0]  𝄀
+0
+select count(*) as remaining_query_snapshots from mo_catalog.mo_snapshots
+where sname in ('query_publication_snapshot', 'query_publication_alias_snapshot',
+'query_publication_invalid_snapshot', 'query_publication_revoked_snapshot',
+'query_publication_physical_table', 'query_publication_physical_db');
+➤ remaining_query_snapshots[-5,64,0]  𝄀
+0
+select count(*) as remaining_query_publications from mo_catalog.mo_pubs
+where account_id = 0 and (database_name = 'query_sales'
+or pub_name in ('paid_orders', 'order_projection', 'query_legacy_control', 'query_set_projection',
+'query_copy_export', 'query_stale_export', 'query_renamed_export', 'unsupported_query',
+'query_replaced_denied', 'query_replaced_allowed'));
+➤ remaining_query_publications[-5,64,0]  𝄀
+0
+select count(*) as remaining_query_subscriptions from mo_catalog.mo_subs
+where sub_account_name in ('query_reader', 'query_reader_two')
+or (pub_account_name = 'sys' and pub_name in ('paid_orders', 'order_projection', 'query_legacy_control',
+'query_set_projection', 'query_copy_export', 'query_stale_export', 'query_renamed_export',
+'query_replaced_denied', 'query_replaced_allowed'));
+➤ remaining_query_subscriptions[-5,64,0]  𝄀
+0
+select count(*) as remaining_query_sales_databases from mo_catalog.mo_database
+where account_id = 0 and datname = 'query_sales';
+➤ remaining_query_sales_databases[-5,64,0]  𝄀
+0

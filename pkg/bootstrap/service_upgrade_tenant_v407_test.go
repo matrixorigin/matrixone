@@ -102,15 +102,7 @@ func TestManualFinalReadyAccountDoesNotReplay(t *testing.T) {
 						return executor.Result{}, nil
 					}
 				}, &testTxnOperator{})
-				s := newServiceForTest("", &memLocker{}, clock.NewHLCClock(func() int64 { return 0 }, 0), nil, exec, func(s *service) {
-					s.initUpgrade()
-					for i, h := range s.handles {
-						if h.Metadata().Version == "4.0.7" {
-							s.handles = s.handles[:i+1]
-							break
-						}
-					}
-				})
+				s := newServiceForTest("", &memLocker{}, clock.NewHLCClock(func() int64 { return 0 }, 0), nil, exec, initFrozenV407Upgrade)
 				t.Cleanup(s.stopper.Stop)
 				err := s.UpgradeOneTenant(t.Context(), 7)
 				if mismatch {

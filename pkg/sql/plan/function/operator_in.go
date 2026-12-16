@@ -281,7 +281,17 @@ type opOperatorIntegerIn[T constraints.Integer] struct {
 	opOperatorFixedIn[T]
 	lower uint64
 	bits  *bitmap.Bitmap
+	// linear marks a short list kept in small; a few comparisons per row cost
+	// less than a map lookup. small may be empty (an empty or all-NULL list).
+	linear bool
+	small  []T
 }
+
+// maxLinearIntegerIn is the longest list probed by comparison. Longer lists
+// use the bitmap when it fits, otherwise the map. On arm64 (Neoverse X925)
+// eight comparisons beat a map lookup clearly; at 16 a probe that misses is
+// already slower than the map.
+const maxLinearIntegerIn = 8
 
 func newOpOperatorIntegerIn[T constraints.Integer]() *opOperatorIntegerIn[T] {
 	return new(opOperatorIntegerIn[T])
@@ -336,6 +346,54 @@ func (op *opOperatorIntegerIn[T]) initBitmap(tuple *vector.Vector, mp *mpool.MPo
 	return true
 }
 
+// initLinear keeps a short list's non-NULL values, or reports false to use
+// the map. It copies them: the list vector may be reused after this call.
+func (op *opOperatorIntegerIn[T]) initLinear(tuple *vector.Vector) bool {
+	if !tuple.IsConstNull() && !tuple.IsConst() && tuple.Length() > maxLinearIntegerIn {
+		return false
+	}
+	op.ready, op.linear, op.hasNull = true, true, false
+	if tuple.IsConstNull() {
+		op.hasNull = true
+		return true
+	}
+	values := vector.MustFixedColWithTypeCheck[T](tuple)
+	if tuple.IsConst() {
+		values = values[:1]
+	}
+	nulls := tuple.GetNulls()
+	op.small = make([]T, 0, len(values))
+	for i, v := range values {
+		if !tuple.IsConst() && nulls.Contains(uint64(i)) {
+			op.hasNull = true
+			continue
+		}
+		op.small = append(op.small, v)
+	}
+	return true
+}
+
+func (op *opOperatorIntegerIn[T]) containsLinear(v T) bool {
+	for _, member := range op.small {
+		if member == v {
+			return true
+		}
+	}
+	return false
+}
+
+// contains is the per-row lookup for the paths outside the flat loops.
+func (op *opOperatorIntegerIn[T]) contains(v T) bool {
+	if op.bits != nil {
+		return op.bits.Contains(uint64(v) - op.lower)
+	}
+	if op.linear {
+		return op.containsLinear(v)
+	}
+	_, found := op.mp[v]
+	return found
+}
+
 func (op *opOperatorIntegerIn[T]) operatorIn(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 	return op.eval(parameters, result, proc, length, false)
 }
@@ -345,7 +403,7 @@ func (op *opOperatorIntegerIn[T]) operatorNotIn(parameters []*vector.Vector, res
 }
 
 func (op *opOperatorIntegerIn[T]) eval(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, negate bool) error {
-	if !op.ready && !op.initBitmap(parameters[1], proc.Mp()) {
+	if !op.ready && !op.initBitmap(parameters[1], proc.Mp()) && !op.initLinear(parameters[1]) {
 		op.init(parameters[1])
 	}
 	probe := parameters[0]
@@ -358,12 +416,7 @@ func (op *opOperatorIntegerIn[T]) eval(parameters []*vector.Vector, result vecto
 	values := vector.MustFixedColWithTypeCheck[T](probe)
 	output := vector.MustFixedColWithTypeCheck[bool](rs)[:length]
 	if probe.IsConst() {
-		var found bool
-		if op.bits != nil {
-			found = op.bits.Contains(uint64(values[0]) - op.lower)
-		} else {
-			_, found = op.mp[values[0]]
-		}
+		found := op.contains(values[0])
 		if !found && op.hasNull {
 			resultNulls.AddRange(0, uint64(length))
 		} else {
@@ -382,12 +435,7 @@ func (op *opOperatorIntegerIn[T]) eval(parameters []*vector.Vector, result vecto
 				resultNulls.Add(uint64(i))
 				continue
 			}
-			var found bool
-			if op.bits != nil {
-				found = op.bits.Contains(uint64(v) - op.lower)
-			} else {
-				_, found = op.mp[v]
-			}
+			found := op.contains(v)
 			output[i] = found != negate
 			if !found && op.hasNull {
 				resultNulls.Add(uint64(i))
@@ -400,6 +448,14 @@ func (op *opOperatorIntegerIn[T]) eval(parameters []*vector.Vector, result vecto
 	if op.bits != nil {
 		for i, v := range values[:length] {
 			output[i] = op.bits.Contains(uint64(v)-op.lower) != negate
+		}
+	} else if op.linear {
+		for i, v := range values[:length] {
+			found := op.containsLinear(v)
+			output[i] = found != negate
+			if !found && op.hasNull {
+				resultNulls.Add(uint64(i))
+			}
 		}
 	} else {
 		for i, v := range values[:length] {

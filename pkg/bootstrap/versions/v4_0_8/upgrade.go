@@ -16,65 +16,98 @@ package v4_0_8
 
 import (
 	"context"
-	"time"
-
-	"go.uber.org/zap"
+	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/bootstrap/versions"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
-	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
+	dbholder "github.com/matrixorigin/matrixone/pkg/util/export/etl/db"
 )
 
-var Handler *versionHandle
+// QueryPublicationPreviewOffset identifies a ready 4.0.7 catalog from the
+// earlier QUERY preview. Main also uses this offset after adding the metric
+// tables, so the upgrade reconciles both schemas.
+const QueryPublicationPreviewOffset uint32 = 55
 
-func init() {
-	Handler = &versionHandle{
-		metadata: versions.Version{
-			Version:                 "4.0.8",
-			MinUpgradeVersion:       "4.0.7",
-			UpgradeCluster:          versions.Yes,
-			UpgradeTenant:           versions.No,
-			VersionOffset:           uint32(len(clusterUpgEntries)),
-			RequiredProtocolVersion: defines.MORPCVersion126,
-		},
+var Handler = &versionHandle{}
+
+type versionHandle struct{}
+
+func (*versionHandle) Metadata() versions.Version {
+	return versions.Version{
+		Version:           "4.0.8",
+		MinUpgradeVersion: "4.0.7",
+		UpgradeCluster:    versions.Yes,
+		UpgradeTenant:     versions.No,
+		VersionOffset:     2,
 	}
 }
 
-type versionHandle struct {
-	metadata versions.Version
-}
-
-func (v *versionHandle) Metadata() versions.Version {
-	return v.metadata
-}
-
-func (v *versionHandle) Prepare(_ context.Context, txn executor.TxnExecutor, _ bool) error {
+func (*versionHandle) Prepare(_ context.Context, txn executor.TxnExecutor, _ bool) error {
 	txn.Use(catalog.MO_CATALOG)
 	return nil
 }
 
-func (v *versionHandle) HandleTenantUpgrade(_ context.Context, _ int32, _ executor.TxnExecutor) error {
+func (*versionHandle) HandleTenantUpgrade(context.Context, int32, executor.TxnExecutor) error {
 	return nil
 }
 
-func (v *versionHandle) HandleClusterUpgrade(_ context.Context, txn executor.TxnExecutor) error {
-	for _, entry := range clusterUpgEntries {
-		start := time.Now()
-		if err := entry.Upgrade(txn, uint32(txn.Txn().TxnOptions().AccountID)); err != nil {
-			versions.StrictServiceLogger(txn.Txn().TxnOptions().CN).Error("cluster upgrade entry execute error",
-				zap.Error(err), zap.String("version", v.Metadata().Version), zap.String("upgrade entry", entry.String()))
+func (*versionHandle) HandleClusterUpgrade(_ context.Context, txn executor.TxnExecutor) error {
+	const scopeColumn = "scope_kind"
+	const definitionColumn = "query_definition"
+	scope, err := versions.CheckTableColumn(txn, catalog.System_Account, catalog.MO_CATALOG, catalog.MO_PUBS, scopeColumn)
+	if err != nil {
+		return err
+	}
+	if scope.IsExits && (!strings.EqualFold(scope.ColType, "tinyint unsigned") || scope.Nullable || scope.Default != "0") {
+		return moerr.NewInvalidStateNoCtx("incompatible mo_pubs column scope_kind")
+	}
+	definition, err := versions.CheckTableColumn(txn, catalog.System_Account, catalog.MO_CATALOG, catalog.MO_PUBS, definitionColumn)
+	if err != nil {
+		return err
+	}
+
+	var definitionDDL string
+	switch {
+	case !definition.IsExits:
+		definitionDDL = "add column query_definition mediumtext default null"
+	case !definition.Nullable || (definition.Default != "" && !strings.EqualFold(definition.Default, "null")):
+		return moerr.NewInvalidStateNoCtx("incompatible mo_pubs column query_definition")
+	case strings.EqualFold(definition.ColType, "text"):
+		definitionDDL = "modify column query_definition mediumtext default null"
+	case !strings.EqualFold(definition.ColType, "mediumtext"):
+		return moerr.NewInvalidStateNoCtx("incompatible mo_pubs column query_definition")
+	}
+
+	if !scope.IsExits {
+		if err := execClusterDDL(txn, "alter table mo_catalog.mo_pubs add column scope_kind tinyint unsigned not null default 0"); err != nil {
 			return err
 		}
-		versions.StrictServiceLogger(txn.Txn().TxnOptions().CN).Info("cluster upgrade entry complete",
-			zap.String("upgrade entry", entry.String()), zap.Int64("time cost(ms)", time.Since(start).Milliseconds()), zap.String("toVersion", v.Metadata().Version))
 	}
-	versions.StrictServiceLogger(txn.Txn().TxnOptions().CN).Info("cluster upgrade success",
-		zap.String("toVersion", v.Metadata().Version))
+	if definitionDDL != "" {
+		if err := execClusterDDL(txn, "alter table mo_catalog.mo_pubs "+definitionDDL); err != nil {
+			return err
+		}
+	}
+
+	for _, ddl := range [...]string{dbholder.CreateMetricBatchReceipt, dbholder.CreateMetricFileProgress} {
+		if err := execClusterDDL(txn, ddl); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
-func (v *versionHandle) HandleCreateFrameworkDeps(_ executor.TxnExecutor) error {
-	return moerr.NewInternalErrorNoCtxf("Only v1.2.0 can initialize upgrade framework, current version is:%s", v.metadata.Version)
+func (*versionHandle) HandleCreateFrameworkDeps(executor.TxnExecutor) error {
+	return moerr.NewInternalErrorNoCtx("only v1.2.0 can initialize the upgrade framework")
+}
+
+func execClusterDDL(txn executor.TxnExecutor, sql string) error {
+	result, err := txn.Exec(sql, versions.UpgradeStatementOption(catalog.System_Account))
+	if err != nil {
+		return err
+	}
+	result.Close()
+	return nil
 }

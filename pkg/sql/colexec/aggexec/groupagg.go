@@ -140,11 +140,21 @@ func (exec *groupAggExec) SaveIntermediateResult(cnt int64, flags [][]uint8, wri
 	return exec.aggExec.SaveIntermediateResult(cnt, flags, writer)
 }
 
-func (exec *groupAggExec) SaveIntermediateResultOfChunk(chunk int, writer io.Writer) error {
+func (exec *groupAggExec) PartialColumns(chunk int, vecs []*vector.Vector, mp *mpool.MPool) error {
 	if err := exec.syncPartial(); err != nil {
 		return err
 	}
-	return exec.aggExec.SaveIntermediateResultOfChunk(chunk, writer)
+	return exec.aggExec.PartialColumns(chunk, vecs, mp)
+}
+
+func (exec *groupAggExec) LoadPartial(vecs []*vector.Vector, mp *mpool.MPool) error {
+	if err := exec.aggExec.LoadPartial(vecs, mp); err != nil {
+		return err
+	}
+	if exec.spiller != nil {
+		exec.spiller.Free()
+	}
+	return nil
 }
 
 func (exec *groupAggExec) SaveSpillIntermediateRows(chunk int, rows []int64, writer io.Writer) error {
@@ -182,7 +192,10 @@ const varlenaCompactionSlack = 1 << 20
 func newGroupAggExec(mp *mpool.MPool, id int64, def *AggregateDef, distinct bool) (*groupAggExec, error) {
 	saved := def != nil && len(def.State) != 0 && def.State[0].Kind == StateSavedArgs
 	if def == nil || def.Step == nil || len(def.State) == 0 ||
-		(def.Combine == nil) != saved || (saved && (len(def.State) != 1 || def.Final == nil)) {
+		(saved && (def.Combine != nil || len(def.State) != 1 || def.Final == nil)) ||
+		(def.Props.StatsSeed != nil && def.Combine == nil) ||
+		((def.Props.VarlenaGrowth == GrowthReserved) !=
+			(def.ReserveFill != nil && def.ReserveMerge != nil)) {
 		return nil, moerr.NewInternalErrorNoCtxf("aggregate %d has an incomplete definition", id)
 	}
 	if def.Final == nil && !def.State[0].Type.Eq(def.Result) {
@@ -217,9 +230,10 @@ func newGroupAggExec(mp *mpool.MPool, id int64, def *AggregateDef, distinct bool
 			continue
 		}
 		if col.Type.IsVarlen() {
-			// The preflight reserves at most three varlena columns per chunk.
-			if def.Props.VarlenaGrowth != GrowthArgBytes || i >= len(def.Args) ||
-				!def.Args[i].Eq(col.Type) || i >= len(vectorAreaChunkCapacity{}.bytes) {
+			// The preflight reserves the first MaxVarlenaStateColumns of a chunk.
+			bounded := def.Props.VarlenaGrowth == GrowthReserved ||
+				(def.Props.VarlenaGrowth == GrowthArgBytes && i < len(def.Args) && def.Args[i].Eq(col.Type))
+			if !bounded || i >= MaxVarlenaStateColumns {
 				return nil, moerr.NewNotSupportedNoCtxf(
 					"aggregate %d: varlena state column %d without a growth bound", id, i)
 			}
@@ -261,6 +275,7 @@ func newGroupAggExec(mp *mpool.MPool, id int64, def *AggregateDef, distinct bool
 	if !distinct {
 		// A DISTINCT executor keeps arguments, not state columns.
 		exec.varlena = varlena
+		exec.states.varlena = varlena
 		exec.narrowState = def.Props.NarrowState
 		exec.mayHoldNarrow = def.Props.NarrowState
 	}
@@ -445,9 +460,35 @@ func (exec *groupAggExec) BatchMerge(next AggFuncExec, offset int, groups []uint
 		}
 		return exec.grown()
 	}
+	if exec.def.Combine == nil {
+		return exec.cannotMerge()
+	}
 	err = exec.def.Combine(&exec.states, groups, &other.states, offset)
 	exec.compactGroups(groups)
 	return err
+}
+
+// MergeError is nil when partial states of agg merge, and otherwise the
+// error merging them fails with: an aggregate whose definition has no
+// Combine runs in one stage, and its operator must not spill it.
+func MergeError(agg AggFuncExec) error {
+	if exec, ok := agg.(*groupAggExec); ok && !exec.saveArg && exec.def.Combine == nil {
+		return exec.cannotMerge()
+	}
+	return nil
+}
+
+// ReservesFromState reports whether agg reserves a Step's growth from its
+// groups' current states (GrowthReserved): each reservation must be followed
+// by its Step before the next one, so a caller cannot reserve several
+// batches ahead.
+func ReservesFromState(agg AggFuncExec) bool {
+	exec, ok := agg.(*groupAggExec)
+	return ok && exec.def.Props.VarlenaGrowth == GrowthReserved
+}
+
+func (exec *groupAggExec) cannotMerge() error {
+	return moerr.NewNotSupportedNoCtxf("merging partial states of %s, which has no combine function", exec.def.Name)
 }
 
 // compactGroups compacts the varlena state of the chunks groups touch when
@@ -899,6 +940,18 @@ func (exec *groupAggExec) PreflightBatchFill(offset int, groups []uint64, vector
 		}
 		return nil
 	}
+	if exec.def.Props.VarlenaGrowth == GrowthReserved {
+		if exec.allocation == nil {
+			return nil
+		}
+		if len(groups) > hashmap.UnitLimit || len(vectors) < len(exec.argTypes) {
+			return mpool.ErrAllocationAccountInvalid
+		}
+		if err := validatePreflightVectors(vectors, offset, len(groups)); err != nil {
+			return err
+		}
+		return exec.def.ReserveFill(&exec.states, offset, groups, vectors)
+	}
 	return exec.preflightVarlenaFill(offset, groups, vectors)
 }
 
@@ -914,7 +967,7 @@ func (exec *groupAggExec) preflightVarlenaFill(offset int, groups []uint64, vect
 			return err
 		}
 	}
-	return exec.preflightArgBytes(groups, func(col, i int) ([]byte, error) {
+	return exec.reserveVarlena(exec.varlena, groups, func(col, i int) ([]byte, error) {
 		row, err := preflightPhysicalRow(vectors[col], offset+i)
 		if err != nil || vectors[col].IsNull(uint64(row)) {
 			return nil, err
@@ -934,6 +987,9 @@ func (exec *groupAggExec) PreflightBatchMerge(next AggFuncExec, offset int, grou
 		}
 		return exec.aggExec.PreflightBatchMerge(other, offset, groups)
 	}
+	if exec.def.Combine == nil {
+		return exec.cannotMerge()
+	}
 	if len(exec.varlena) == 0 {
 		return exec.aggExec.PreflightBatchMerge(next, offset, groups)
 	}
@@ -948,7 +1004,10 @@ func (exec *groupAggExec) PreflightBatchMerge(next AggFuncExec, offset int, grou
 		offset > other.GetNumGroups()-len(groups) {
 		return mpool.ErrAllocationAccountInvalid
 	}
-	return exec.preflightArgBytes(groups, func(col, i int) ([]byte, error) {
+	if exec.def.Props.VarlenaGrowth == GrowthReserved {
+		return exec.def.ReserveMerge(&exec.states, groups, &other.states, offset)
+	}
+	return exec.reserveVarlena(exec.varlena, groups, func(col, i int) ([]byte, error) {
 		x, y := other.getXY(uint64(offset + i))
 		if x >= len(other.state) || int(y) >= int(other.state[x].length) {
 			return nil, mpool.ErrAllocationAccountInvariant
@@ -961,9 +1020,11 @@ func (exec *groupAggExec) PreflightBatchMerge(next AggFuncExec, offset int, grou
 	})
 }
 
-// preflightArgBytes reserves, in each varlena state column, the bytes of
-// every value routed to a group: GrowthArgBytes bounds the growth by them.
-func (exec *groupAggExec) preflightArgBytes(
+// reserveVarlena reserves, in each varlena state column, the bytes of
+// every value routed to a group: value(col, i) is the value stored in column
+// col of group groups[i], or nil.
+func (ae *aggExec) reserveVarlena(
+	varlena []int,
 	groups []uint64,
 	value func(col, i int) ([]byte, error),
 ) error {
@@ -973,11 +1034,11 @@ func (exec *groupAggExec) preflightArgBytes(
 		if group == GroupNotMatched {
 			continue
 		}
-		x, _, _, err := exec.validatePreflightTarget(group)
+		x, _, _, err := ae.validatePreflightTarget(group)
 		if err != nil {
 			return err
 		}
-		for _, col := range exec.varlena {
+		for _, col := range varlena {
 			v, err := value(col, i)
 			if err == nil {
 				err = addVectorAreaCapacity(&needs, &needCount, x, col, v)
@@ -987,7 +1048,7 @@ func (exec *groupAggExec) preflightArgBytes(
 			}
 		}
 	}
-	return exec.applyVectorAreaCapacity(&needs, needCount)
+	return ae.applyVectorAreaCapacity(&needs, needCount)
 }
 
 // preflightObjectFill makes the object of each group a row reaches that has

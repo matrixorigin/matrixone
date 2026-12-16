@@ -34,11 +34,11 @@ type planReuseDecision struct {
 
 func preparedLogicalPlanReusable(stmt tree.Statement, p *plan.Plan) bool {
 	switch stmt.(type) {
-	case *tree.ShowTables, *tree.ShowTableStatus:
+	case *tree.ShowTables, *tree.ShowTableStatus, *tree.ShowTableNumber:
 		// These rewrites embed the database route and publication table list.
 		// Rebind against the executing transaction and current publication
 		// authorization. A table version alone cannot validate these inputs.
-		// The AST identifies both forms even when WHERE produces a SELECT plan.
+		// Use the AST because a WHERE filter can produce a SELECT plan.
 		return false
 	case *tree.CreatePropertyGraph, *tree.DropPropertyGraph:
 		// The plan holds what binding found: whether the declaration fits its
@@ -94,28 +94,46 @@ func planReuse(schemaChanged bool, p *plan.Plan, layer planReuseLayer) planReuse
 func planReuseWithViewMode(schemaChanged bool, p *plan.Plan, layer planReuseLayer, viewMode ViewMetadataMode) planReuseDecision {
 	allow := planReuseDecision{valid: true, reusable: true}
 	deny := planReuseDecision{valid: true}
+	var query *plan.Query
+	var ddl *plan.DataDefinition
+	switch envelope := p.GetPlan().(type) {
+	case *plan.Plan_Query:
+		if envelope == nil {
+			return planReuseDecision{}
+		}
+		query = envelope.Query
+	case *plan.Plan_Ddl:
+		if envelope == nil {
+			return planReuseDecision{}
+		}
+		ddl = envelope.Ddl
+	}
+	queryPublicationReuse := func(q *plan.Query) bool {
+		return !q.GetHasQueryPublicationMetadata() && len(q.GetQueryPublicationReferences()) == 0
+	}
+	reusablePublication := queryPublicationReuse(query) && queryPublicationReuse(ddl.GetQuery())
+
 	switch layer {
 	case ordinaryPlanGeneration:
 		if p == nil {
 			return planReuseDecision{}
 		}
-		if query, ok := p.Plan.(*plan.Plan_Query); ok {
-			if query == nil || query.Query == nil {
+		if _, ok := p.Plan.(*plan.Plan_Query); ok {
+			if query == nil {
 				return planReuseDecision{}
 			}
-			q := query.Query
-			return planReuseDecision{valid: true, reusable: !q.ExecutionDependentAccess &&
-				(!planDependsOnPropertyGraph(q) || reusableGraphSelect(q))}
+			return planReuseDecision{valid: true, reusable: reusablePublication && !query.ExecutionDependentAccess &&
+				(!planDependsOnPropertyGraph(query) || reusableGraphSelect(query))}
 		}
-		return allow
+		return planReuseDecision{valid: true, reusable: reusablePublication}
 	case preparedLogicalPlan:
-		if schemaChanged {
+		if schemaChanged || !reusablePublication {
 			return deny
 		}
 		if p == nil {
 			return allow
 		}
-		if ddl := p.GetDdl(); ddl != nil {
+		if ddl != nil {
 			if create := ddl.GetCreateTable(); create != nil && (create.DatabaseDefaults != nil || create.GetTemporary()) {
 				return deny
 			}
@@ -126,7 +144,6 @@ func planReuseWithViewMode(schemaChanged bool, p *plan.Plan, layer planReuseLaye
 				return deny
 			}
 		}
-		query := p.GetQuery()
 		if query != nil && (planDependsOnPropertyGraph(query) || query.GetHasForeignKeyAction() ||
 			query.GetViewMetadataDependsOnUdf() || plan2.PreparedPlanDependsOnSubscriptionMetadata(p) ||
 			plan2.PreparedPlanDependsOnIndexCoverage(p)) {
@@ -134,6 +151,9 @@ func planReuseWithViewMode(schemaChanged bool, p *plan.Plan, layer planReuseLaye
 		}
 		return allow
 	case preparedPhysicalCompile:
+		if !reusablePublication {
+			return deny
+		}
 		if p == nil {
 			return allow
 		}
@@ -142,10 +162,6 @@ func planReuseWithViewMode(schemaChanged bool, p *plan.Plan, layer planReuseLaye
 		if plan2.PreparedPlanHasPercentileParams(p) || plan2.PreparedPlanHasEwmParams(p) {
 			return deny
 		}
-		if plan2.PreparedPlanDependsOnSubscriptionMetadata(p) {
-			return deny
-		}
-		query := p.GetQuery()
 		if query == nil {
 			return allow
 		}

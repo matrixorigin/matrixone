@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package v4_0_8
+package v4_0_10
 
 import (
 	"context"
@@ -118,10 +118,10 @@ func newColumnExistsResult(t *testing.T, exists bool) executor.Result {
 	}
 }
 
-func TestV408MetadataAndBasicMethods(t *testing.T) {
+func TestV4010MetadataAndBasicMethods(t *testing.T) {
 	meta := Handler.Metadata()
-	require.Equal(t, "4.0.8", meta.Version)
-	require.Equal(t, "4.0.7", meta.MinUpgradeVersion)
+	require.Equal(t, "4.0.10", meta.Version)
+	require.Equal(t, "4.0.9", meta.MinUpgradeVersion)
 	require.Equal(t, versions.Yes, meta.UpgradeCluster)
 	require.Equal(t, versions.No, meta.UpgradeTenant)
 	require.Equal(t, uint32(1), meta.VersionOffset)
@@ -133,7 +133,7 @@ func TestV408MetadataAndBasicMethods(t *testing.T) {
 	require.Error(t, Handler.HandleCreateFrameworkDeps(exec))
 }
 
-func TestV408ClusterUpgradeAddColumnAndIdempotent(t *testing.T) {
+func TestV4010ClusterUpgradeAddColumnAndIdempotent(t *testing.T) {
 	var altered bool
 	exec := &stubTxnExecutor{
 		execFn: func(sql string) (executor.Result, error) {
