@@ -1506,6 +1506,12 @@ func (ses *Session) SetGlobalSysVar(ctx context.Context, name string, val interf
 		}
 	}
 
+	if name == "time_zone" {
+		if _, _, err = resolveTimeZone(ctx, val); err != nil {
+			return err
+		}
+	}
+
 	// save to table first
 	if err = doSetGlobalSystemVariable(ctx, ses, name, val); err != nil {
 		return

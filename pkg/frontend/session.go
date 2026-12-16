@@ -323,19 +323,29 @@ func (ses *Session) GetMySQLParser() *mysql.MySQLParser {
 }
 
 func (ses *Session) InitSystemVariables(ctx context.Context, bh BackgroundExec) error {
-	sv, err := GSysVarsMgr.Get(ses.GetTenantInfo().TenantID, ses, ctx, bh)
+	snapshot := &SystemVariables{}
+	sv, err := GSysVarsMgr.load(ses.GetTenantInfo().TenantID, ses, ctx, bh, snapshot)
 	if err != nil {
 		return err
 	}
-	return ses.initializeLoginVariables(ctx, sv)
+	return ses.initializeLoginVariables(ctx, sv, snapshot)
+}
+
+// A cached CN may not have observed SET GLOBAL committed on another CN.
+// Order the independent catalog read after committed writes before sending OK.
+func (ses *Session) refreshProxyLogin(ctx context.Context) error {
+	ctx = defines.AttachAccountId(ctx, ses.GetTenantInfo().GetTenantID())
+	ts, err := accountPolicyReadSnapshot(ctx, ses, ses.getLastCommitTS())
+	if err != nil {
+		return err
+	}
+	bh := ses.GetBackgroundExec(ctx, &BackgroundExecOption{forcePessimisticRC: true, readSnapshot: ts})
+	defer bh.Close()
+	return ses.InitSystemVariables(ctx, bh)
 }
 
 // Use one account snapshot for both the SQL variables and transaction mode.
-func (ses *Session) initializeLoginVariables(ctx context.Context, sv *SystemVariables) error {
-	if sv == nil {
-		return moerr.NewInternalError(ctx, "account variables unavailable on login")
-	}
-	snapshot := sv.Clone()
+func (ses *Session) initializeLoginVariables(ctx context.Context, sv, snapshot *SystemVariables) error {
 	value := snapshot.Get("autocommit")
 	if value == nil {
 		value = gSysVarsDefs["autocommit"].Default
@@ -348,11 +358,11 @@ func (ses *Session) initializeLoginVariables(ctx context.Context, sv *SystemVari
 	if zone == nil {
 		zone = gSysVarsDefs["time_zone"].Default
 	}
-	if _, ok := zone.(string); !ok {
-		return moerr.NewInternalErrorf(ctx, "invalid time_zone value %T", zone)
-	}
 	if err := updateTimeZone(ctx, ses, snapshot, "time_zone", zone); err != nil {
-		return err
+		// Older releases persisted arbitrary strings. Keep the account
+		// accessible without overwriting the administrator's catalog value.
+		snapshot.Set("time_zone", "SYSTEM")
+		ses.SetTimeZone(time.Local)
 	}
 	ses.mu.Lock()
 	ses.gSysVars, ses.sesSysVars = sv, snapshot
@@ -2369,7 +2379,7 @@ func (ses *Session) reset(ctx context.Context, prev *Session) error {
 	// update information in the new session.
 	ses.tenant = prev.tenant.Copy()
 	ses.accountId = prev.accountId
-	// A cache entry may sit idle across SET GLOBAL. Clone only when borrowed.
+	// The checkout control statement reloads account settings before login OK.
 	ses.gSysVars = prev.gSysVars
 	ses.awaitingProxyCheckout = true
 	ses.label = make(map[string]string, len(prev.label))

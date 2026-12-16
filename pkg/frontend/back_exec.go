@@ -1623,6 +1623,11 @@ type SqlHelper struct {
 }
 
 func (sh *SqlHelper) CheckDatabaseWrite(ctx context.Context, db string) error {
+	// Sequence expressions also run under SELECT and prepared statements.
+	// Check the caller before NEXTVAL/SETVAL change either cursor or metadata.
+	if handler := sh.ses.GetTxnHandler(); handler != nil && handler.isReadOnlyAccessMode() {
+		return moerr.NewCantExecuteInReadOnlyTransaction(ctx)
+	}
 	allowed, err := checkProtectedDatabaseWrite(ctx, sh.ses, db)
 	if err != nil {
 		return err

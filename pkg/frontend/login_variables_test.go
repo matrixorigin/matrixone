@@ -31,7 +31,7 @@ func TestLoginVariablesUseOneAccountSnapshot(t *testing.T) {
 		session := &Session{}
 		session.txnHandler = InitTxnHandler("", nil, ctx, nil)
 		t.Cleanup(session.txnHandler.Close)
-		require.NoError(t, session.initializeLoginVariables(ctx, account))
+		require.NoError(t, session.initializeLoginVariables(ctx, account, account.Clone()))
 		return session
 	}
 	assertMode := func(session *Session, on bool) {

@@ -4405,7 +4405,7 @@ func executeStmtWithWorkspace(ses FeSession,
 	}
 	if _, assigningID := execCtx.stmt.(*tree.SetConnectionID); assigningID {
 		if session, ok := ses.(*Session); ok && session.awaitingProxyCheckout {
-			if err := session.initializeLoginVariables(execCtx.reqCtx, session.gSysVars); err != nil {
+			if err := session.refreshProxyLogin(execCtx.reqCtx); err != nil {
 				return err
 			}
 			session.awaitingProxyCheckout = false
