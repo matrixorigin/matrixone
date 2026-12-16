@@ -1185,6 +1185,14 @@ func (c *managedHAKeeperClient) waitRetry(ctx context.Context, cause error) erro
 		// supplied a backend-wait budget; retain the prior EOF retry policy.
 		return cause
 	}
+	// A failed transport has already been detached. If another caller
+	// published a replacement, there is no reconnect to back off.
+	c.mu.Lock()
+	ready := c.mu.client != nil
+	c.mu.Unlock()
+	if ready {
+		return nil
+	}
 	timer := time.NewTimer(hakeeperClientRetryInterval)
 	defer timer.Stop()
 	select {
@@ -1594,6 +1602,12 @@ func (c *hakeeperClient) request(ctx context.Context, req pb.Request) (pb.Respon
 	future, err := c.client.Send(ctx, c.addr, r)
 	if err != nil {
 		r.Release()
+		// Send rejected the request before enqueue. This MORPC client is a
+		// replaceable transport. Managed Close is enforced by retry admission.
+		// Never reinterpret an error from a response as a failed send.
+		if moerr.IsMoErrCode(err, moerr.ErrClientClosed) {
+			return pb.Response{}, moerr.NewBackendClosedNoCtx()
+		}
 		return pb.Response{}, normalizeHAKeeperClientError(ctx, err)
 	}
 	defer future.Close()
