@@ -2533,15 +2533,15 @@ func TestDateAddOverflowNegativeQuarter(t *testing.T) {
 
 func initConvertTzTestCase() []tcTemp {
 	d1, _ := types.ParseDatetime("2023-01-01 00:00:00", 6)
-	r1 := "2022-12-31 13:07:00"
+	r1, _ := types.ParseDatetime("2022-12-31 13:07:00", 0)
 	d2, _ := types.ParseDatetime("2022-01-01 00:00:00", 6)
-	r2 := "2021-12-31 16:00:00"
+	r2, _ := types.ParseDatetime("2021-12-31 16:00:00", 0)
 	d3, _ := types.ParseDatetime("9999-12-31 23:00:00", 6)
-	r3 := "9999-12-31 23:00:00"
+	r3, _ := types.ParseDatetime("9999-12-31 23:00:00", 0)
 	d4, _ := types.ParseDatetime("9999-12-31 22:00:00", 6)
-	r4 := "9999-12-31 22:00:00"
+	r4, _ := types.ParseDatetime("9999-12-31 22:00:00", 0)
 	d5, _ := types.ParseDatetime("9999-12-31 10:00:00", 6)
-	r5 := "9999-12-31 18:00:00"
+	r5, _ := types.ParseDatetime("9999-12-31 18:00:00", 0)
 	return []tcTemp{
 		{ // select convert_tz('2023-01-01 00:00:00', '+08:21', '-02:32');
 			info: "test ConvertTz correct1",
@@ -2557,8 +2557,8 @@ func initConvertTzTestCase() []tcTemp {
 					[]string{"-02:32"},
 					[]bool{false}),
 			},
-			expect: NewFunctionTestResult(types.T_varchar.ToType(), false,
-				[]string{r1},
+			expect: NewFunctionTestResult(types.T_datetime.ToType(), false,
+				[]types.Datetime{r1},
 				[]bool{false}),
 		},
 		{ // select convert_tz('2022-01-01 00:00:00', 'Asia/Shanghai', '+00:00');
@@ -2575,8 +2575,8 @@ func initConvertTzTestCase() []tcTemp {
 					[]string{"+00:00"},
 					[]bool{false}),
 			},
-			expect: NewFunctionTestResult(types.T_varchar.ToType(), false,
-				[]string{r2},
+			expect: NewFunctionTestResult(types.T_datetime.ToType(), false,
+				[]types.Datetime{r2},
 				[]bool{false}),
 		},
 		{ // select convert_tz('2022-01-01 00:00:00', 'Europe/London', 'Asia/Shanghai');
@@ -2593,8 +2593,8 @@ func initConvertTzTestCase() []tcTemp {
 					[]string{"Europe/London"},
 					[]bool{false}),
 			},
-			expect: NewFunctionTestResult(types.T_varchar.ToType(), false,
-				[]string{r2},
+			expect: NewFunctionTestResult(types.T_datetime.ToType(), false,
+				[]types.Datetime{r2},
 				[]bool{false}),
 		},
 		{ // select convert_tz('9999-12-31 23:00:00', '-02:00', '+11:00');
@@ -2611,8 +2611,8 @@ func initConvertTzTestCase() []tcTemp {
 					[]string{"+11:00"},
 					[]bool{false}),
 			},
-			expect: NewFunctionTestResult(types.T_varchar.ToType(), false,
-				[]string{r3},
+			expect: NewFunctionTestResult(types.T_datetime.ToType(), false,
+				[]types.Datetime{r3},
 				[]bool{false}),
 		},
 		{ // select convert_tz('9999-12-31 22:00:00', 'Europe/London', 'Asia/Shanghai');
@@ -2629,8 +2629,8 @@ func initConvertTzTestCase() []tcTemp {
 					[]string{"Asia/Shanghai"},
 					[]bool{false}),
 			},
-			expect: NewFunctionTestResult(types.T_varchar.ToType(), false,
-				[]string{r4},
+			expect: NewFunctionTestResult(types.T_datetime.ToType(), false,
+				[]types.Datetime{r4},
 				[]bool{false}),
 		},
 		{ // select convert_tz('9999-12-31 10:00:00', 'Europe/London', 'Asia/Shanghai');
@@ -2647,8 +2647,8 @@ func initConvertTzTestCase() []tcTemp {
 					[]string{"Asia/Shanghai"},
 					[]bool{false}),
 			},
-			expect: NewFunctionTestResult(types.T_varchar.ToType(), false,
-				[]string{r5},
+			expect: NewFunctionTestResult(types.T_datetime.ToType(), false,
+				[]types.Datetime{r5},
 				[]bool{false}),
 		},
 		{
@@ -2665,8 +2665,8 @@ func initConvertTzTestCase() []tcTemp {
 					[]string{"GMT"},
 					[]bool{false}),
 			},
-			expect: NewFunctionTestResult(types.T_varchar.ToType(), false,
-				[]string{""},
+			expect: NewFunctionTestResult(types.T_datetime.ToType(), false,
+				[]types.Datetime{types.ZeroDatetime},
 				[]bool{true}),
 		},
 		{
@@ -2683,8 +2683,8 @@ func initConvertTzTestCase() []tcTemp {
 					[]string{"ABC"},
 					[]bool{false}),
 			},
-			expect: NewFunctionTestResult(types.T_varchar.ToType(), false,
-				[]string{""},
+			expect: NewFunctionTestResult(types.T_datetime.ToType(), false,
+				[]types.Datetime{types.ZeroDatetime},
 				[]bool{true}),
 		},
 		{
@@ -2701,8 +2701,8 @@ func initConvertTzTestCase() []tcTemp {
 					[]string{"+08:00"},
 					[]bool{false}),
 			},
-			expect: NewFunctionTestResult(types.T_varchar.ToType(), false,
-				[]string{""},
+			expect: NewFunctionTestResult(types.T_datetime.ToType(), false,
+				[]types.Datetime{types.ZeroDatetime},
 				[]bool{true}),
 		},
 		{
@@ -2719,8 +2719,8 @@ func initConvertTzTestCase() []tcTemp {
 					[]string{"+08:00"},
 					[]bool{false}),
 			},
-			expect: NewFunctionTestResult(types.T_varchar.ToType(), false,
-				[]string{""},
+			expect: NewFunctionTestResult(types.T_datetime.ToType(), false,
+				[]types.Datetime{types.ZeroDatetime},
 				[]bool{true}),
 		},
 		{
@@ -2737,8 +2737,8 @@ func initConvertTzTestCase() []tcTemp {
 					[]string{"+18:00"},
 					[]bool{false}),
 			},
-			expect: NewFunctionTestResult(types.T_varchar.ToType(), false,
-				[]string{""},
+			expect: NewFunctionTestResult(types.T_datetime.ToType(), false,
+				[]types.Datetime{types.ZeroDatetime},
 				[]bool{true}),
 		},
 		{
@@ -2755,8 +2755,8 @@ func initConvertTzTestCase() []tcTemp {
 					[]string{""},
 					[]bool{false}),
 			},
-			expect: NewFunctionTestResult(types.T_varchar.ToType(), false,
-				[]string{""},
+			expect: NewFunctionTestResult(types.T_datetime.ToType(), false,
+				[]types.Datetime{types.ZeroDatetime},
 				[]bool{true}),
 		},
 	}
@@ -2767,11 +2767,49 @@ func TestConvertTz(t *testing.T) {
 
 	// do the test work.
 	proc := testutil.NewProcess(t)
+	defer proc.Free()
 	for _, tc := range testCases {
 		fcTC := NewFunctionTestCase(proc,
 			tc.inputs, tc.expect, ConvertTz)
 		s, info := fcTC.Run()
 		require.True(t, s, fmt.Sprintf("case is '%s', err info is '%s'", tc.info, info))
+	}
+}
+
+func TestConvertTzLegacyVarcharResult(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	dt, err := types.ParseDatetime("2024-01-02 03:04:05.987654", 6)
+	require.NoError(t, err)
+	inputs := []FunctionTestInput{
+		NewFunctionTestInput(types.T_datetime.ToTypeWithScale(6), []types.Datetime{dt, dt, types.ZeroDatetime}, nil),
+		NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"+00:00"}, nil),
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{"+08:00", "+14:01", "+08:00"}, nil),
+	}
+	expect := NewFunctionTestResult(types.T_varchar.ToType(), false,
+		[]string{"2024-01-02 11:04:05", "2024-01-02 17:05:05", ""}, []bool{false, false, true})
+	testCase := NewFunctionTestCase(proc, inputs, expect, ConvertTz)
+	succeed, info := testCase.Run()
+	require.True(t, succeed, info)
+}
+
+func TestConvertTzOffsetBounds(t *testing.T) {
+	for _, tc := range []struct {
+		offset  string
+		minutes int
+	}{
+		{"-13:59", -13*60 - 59},
+		{"+14:00", 14 * 60},
+		{"+05:30", 5*60 + 30},
+		{"-00:30", -30},
+	} {
+		loc := convertTimezone(tc.offset, true)
+		require.NotNil(t, loc, tc.offset)
+		_, seconds := time.Unix(0, 0).In(loc).Zone()
+		require.Equal(t, tc.minutes*60, seconds, tc.offset)
+	}
+	for _, offset := range []string{"-14:00", "+14:01", "+23:00", "+05:60", "+05:-1", "-05:60", "+05:30:00"} {
+		require.Nil(t, convertTimezone(offset, true), offset)
 	}
 }
 
@@ -13815,6 +13853,7 @@ func TestParameterIntervalsCoverSegmentNearEpsilonBoundary(t *testing.T) {
 
 func TestConvertTzZeroDatetimeReturnsNull(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	defer proc.Free()
 	testCase := NewFunctionTestCase(
 		proc,
 		[]FunctionTestInput{
@@ -13822,7 +13861,7 @@ func TestConvertTzZeroDatetimeReturnsNull(t *testing.T) {
 			NewFunctionTestInput(types.T_varchar.ToType(), []string{"+00:00"}, nil),
 			NewFunctionTestInput(types.T_varchar.ToType(), []string{"+01:00"}, nil),
 		},
-		NewFunctionTestResult(types.T_varchar.ToType(), false, []string{""}, []bool{true}),
+		NewFunctionTestResult(types.T_datetime.ToType(), false, []types.Datetime{types.ZeroDatetime}, []bool{true}),
 		ConvertTz,
 	)
 	succeed, info := testCase.Run()
@@ -13831,14 +13870,19 @@ func TestConvertTzZeroDatetimeReturnsNull(t *testing.T) {
 
 func TestConvertTzKeepsBatchShapeForInvalidRows(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	defer proc.Free()
 	first, err := types.ParseDatetime("2024-01-01 00:00:00", 6)
 	require.NoError(t, err)
 	third, err := types.ParseDatetime("2024-01-03 00:00:00", 6)
 	require.NoError(t, err)
 
-	validResult := []string{"2024-01-01 01:00:00", "", "2024-01-03 01:00:00"}
+	firstResult, err := types.ParseDatetime("2024-01-01 01:00:00", 0)
+	require.NoError(t, err)
+	thirdResult, err := types.ParseDatetime("2024-01-03 01:00:00", 0)
+	require.NoError(t, err)
+	validResult := []types.Datetime{firstResult, types.ZeroDatetime, thirdResult}
 	validNulls := []bool{false, true, false}
-	allNullResult := []string{"", "", ""}
+	allNullResult := make([]types.Datetime, 3)
 	allNulls := []bool{true, true, true}
 	validDates := []types.Datetime{first, first, third}
 	utc := NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"+00:00"}, nil)
@@ -13856,7 +13900,7 @@ func TestConvertTzKeepsBatchShapeForInvalidRows(t *testing.T) {
 				utc,
 				plusOne,
 			},
-			expect: NewFunctionTestResult(types.T_varchar.ToType(), false, validResult, validNulls),
+			expect: NewFunctionTestResult(types.T_datetime.ToType(), false, validResult, validNulls),
 		},
 		{
 			name: "SQL null datetime in the middle does not truncate later rows",
@@ -13865,7 +13909,7 @@ func TestConvertTzKeepsBatchShapeForInvalidRows(t *testing.T) {
 				utc,
 				plusOne,
 			},
-			expect: NewFunctionTestResult(types.T_varchar.ToType(), false, validResult, validNulls),
+			expect: NewFunctionTestResult(types.T_datetime.ToType(), false, validResult, validNulls),
 		},
 		{
 			name: "empty timezone in the middle does not truncate later rows",
@@ -13874,7 +13918,7 @@ func TestConvertTzKeepsBatchShapeForInvalidRows(t *testing.T) {
 				NewFunctionTestInput(types.T_varchar.ToType(), []string{"+00:00", "", "+00:00"}, nil),
 				plusOne,
 			},
-			expect: NewFunctionTestResult(types.T_varchar.ToType(), false, validResult, validNulls),
+			expect: NewFunctionTestResult(types.T_datetime.ToType(), false, validResult, validNulls),
 		},
 		{
 			name: "invalid timezone in the middle does not truncate later rows",
@@ -13883,7 +13927,7 @@ func TestConvertTzKeepsBatchShapeForInvalidRows(t *testing.T) {
 				NewFunctionTestInput(types.T_varchar.ToType(), []string{"+00:00", "invalid", "+00:00"}, nil),
 				plusOne,
 			},
-			expect: NewFunctionTestResult(types.T_varchar.ToType(), false, validResult, validNulls),
+			expect: NewFunctionTestResult(types.T_datetime.ToType(), false, validResult, validNulls),
 		},
 		{
 			name: "constant invalid timezone returns null for every row",
@@ -13892,7 +13936,7 @@ func TestConvertTzKeepsBatchShapeForInvalidRows(t *testing.T) {
 				NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"invalid"}, nil),
 				plusOne,
 			},
-			expect: NewFunctionTestResult(types.T_varchar.ToType(), false, allNullResult, allNulls),
+			expect: NewFunctionTestResult(types.T_datetime.ToType(), false, allNullResult, allNulls),
 		},
 		{
 			name: "constant empty timezone returns null for every row without panic",
@@ -13901,7 +13945,7 @@ func TestConvertTzKeepsBatchShapeForInvalidRows(t *testing.T) {
 				NewFunctionTestConstInput(types.T_varchar.ToType(), []string{""}, nil),
 				plusOne,
 			},
-			expect: NewFunctionTestResult(types.T_varchar.ToType(), false, allNullResult, allNulls),
+			expect: NewFunctionTestResult(types.T_datetime.ToType(), false, allNullResult, allNulls),
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {

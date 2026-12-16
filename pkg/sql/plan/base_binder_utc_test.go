@@ -16,12 +16,18 @@ package plan
 
 import (
 	"context"
+	"fmt"
 	"testing"
+	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
 )
 
@@ -140,6 +146,121 @@ func TestBuildUTCFunctionReturnTypePrecision(t *testing.T) {
 				require.Equal(t, int32(test.oid), result.Typ.Id)
 				require.Equal(t, int32(fsp*3), result.Typ.Width)
 				require.Equal(t, int32(fsp*3), result.Typ.Scale)
+			}
+		})
+	}
+}
+
+func TestConvertTzBindAndEvalPrecision(t *testing.T) {
+	const inputBase = "2024-01-02 03:04:05"
+	const outputBase = "2024-01-02 11:04:05"
+	for fsp := int32(0); fsp <= MaxFsp; fsp++ {
+		suffix := ""
+		if fsp > 0 {
+			suffix = "." + "123456"[:fsp]
+		}
+		for _, inputType := range []types.T{types.T_datetime, types.T_timestamp, types.T_varchar} {
+			t.Run(fmt.Sprintf("%s/%d", inputType, fsp), func(t *testing.T) {
+				proc := testutil.NewProcess(t)
+				defer proc.Free()
+				proc.GetSessionInfo().TimeZone = time.UTC
+				typ := inputType.ToTypeWithScale(fsp)
+				input := makePlan2StringConstExprWithType(inputBase + suffix)
+				bat := batch.EmptyForConstFoldBatch
+				switch inputType {
+				case types.T_datetime, types.T_timestamp:
+					input = &Expr{Typ: makePlan2Type(&typ), Expr: &planpb.Expr_Col{Col: &planpb.ColRef{ColPos: 0}}}
+					bat = batch.NewWithSize(1)
+					defer bat.Clean(proc.Mp())
+					bat.SetRowCount(1)
+					if inputType == types.T_datetime {
+						dt, err := types.ParseDatetime(inputBase+suffix, fsp)
+						require.NoError(t, err)
+						bat.Vecs[0], err = vector.NewConstFixed(typ, dt, 1, proc.Mp())
+						require.NoError(t, err)
+					} else {
+						ts, err := types.ParseTimestamp(time.UTC, inputBase+suffix, fsp)
+						require.NoError(t, err)
+						bat.Vecs[0], err = vector.NewConstFixed(typ, ts, 1, proc.Mp())
+						require.NoError(t, err)
+					}
+				}
+
+				expr, err := BindFuncExprImplByPlanExpr(t.Context(), "convert_tz", []*Expr{
+					input, makePlan2StringConstExprWithType("+00:00"), makePlan2StringConstExprWithType("+08:00"),
+				})
+				require.NoError(t, err)
+				require.Equal(t, int32(types.T_datetime), expr.Typ.Id)
+				require.Equal(t, fsp, expr.Typ.Scale)
+				require.Equal(t, fsp, expr.GetF().Args[0].Typ.Scale)
+				executor, err := colexec.NewExpressionExecutor(proc, expr)
+				require.NoError(t, err)
+				defer executor.Free()
+				out, err := executor.Eval(proc, []*batch.Batch{bat}, nil)
+				require.NoError(t, err)
+				require.False(t, out.IsNull(0))
+				require.Equal(t, fsp, out.GetType().Scale)
+				require.Equal(t, outputBase+suffix, vector.GetFixedAtWithTypeCheck[types.Datetime](out, 0).String2(fsp))
+			})
+		}
+	}
+}
+
+func TestNowAndUTCConvertTzBindAndEval(t *testing.T) {
+	for tz, offset := range map[string]int{
+		"+08:00": 8 * 3600,
+		"+00:00": 0,
+		"-05:00": -5 * 3600,
+		"+05:30": 5*3600 + 30*60,
+	} {
+		t.Run(tz, func(t *testing.T) {
+			proc := testutil.NewProcess(t)
+			defer proc.Free()
+			proc.GetSessionInfo().TimeZone = time.FixedZone(tz, offset)
+			proc.Base.UnixTime = time.Date(2024, 1, 1, 23, 4, 5, 123456000, time.UTC).UnixNano()
+
+			for _, tc := range []struct {
+				utcFSP, nowFSP int
+				equal          bool
+			}{
+				{-1, -1, true},
+				{0, 0, true}, {1, 1, true}, {2, 2, true}, {3, 3, true}, {4, 4, true}, {5, 5, true}, {6, 6, true},
+				{6, -1, false}, {0, 6, false},
+			} {
+				t.Run(fmt.Sprintf("utc=%d/now=%d", tc.utcFSP, tc.nowFSP), func(t *testing.T) {
+					bindClock := func(name string, fsp int, typ types.T) *Expr {
+						t.Helper()
+						var args []*Expr
+						if fsp >= 0 {
+							args = []*Expr{makePlan2Int64ConstExprWithType(int64(fsp))}
+						}
+						expr, err := BindFuncExprImplByPlanExpr(t.Context(), name, args)
+						require.NoError(t, err)
+						require.Equal(t, int32(typ), expr.Typ.Id)
+						require.Equal(t, int32(max(fsp, 0)), expr.Typ.Scale, name)
+						return expr
+					}
+					utc := bindClock("utc_timestamp", tc.utcFSP, types.T_datetime)
+					converted, err := BindFuncExprImplByPlanExpr(t.Context(), "convert_tz", []*Expr{
+						utc, makePlan2StringConstExprWithType("+00:00"), makePlan2StringConstExprWithType(tz),
+					})
+					require.NoError(t, err)
+					require.Equal(t, utc.Typ.Scale, converted.Typ.Scale)
+					for _, name := range []string{"now", "current_timestamp", "localtime", "localtimestamp"} {
+						t.Run(name, func(t *testing.T) {
+							now := bindClock(name, tc.nowFSP, types.T_timestamp)
+							predicate, err := BindFuncExprImplByPlanExpr(t.Context(), "=", []*Expr{converted, now})
+							require.NoError(t, err)
+							executor, err := colexec.NewExpressionExecutor(proc, predicate)
+							require.NoError(t, err)
+							defer executor.Free()
+							out, err := executor.Eval(proc, []*batch.Batch{batch.EmptyForConstFoldBatch}, nil)
+							require.NoError(t, err)
+							require.False(t, out.IsNull(0))
+							require.Equal(t, tc.equal, vector.GetFixedAtWithTypeCheck[bool](out, 0))
+						})
+					}
+				})
 			}
 		})
 	}

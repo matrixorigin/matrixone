@@ -4509,6 +4509,22 @@ func bindFuncExprImplByPlanExpr(ctx context.Context, name string, args []*Expr, 
 	funcID = fGet.GetEncodedOverloadID()
 	returnType = fGet.GetReturnType()
 	argsCastType, _ = fGet.ShouldDoImplicitTypeCast()
+	if name == "convert_tz" {
+		scale := argsType[0].Scale
+		if argsType[0].Oid.IsMySQLString() {
+			scale = 0
+			if literal := args[0].GetLit(); literal != nil && !literal.Isnull {
+				if value, ok := literal.Value.(*plan.Literal_Sval); ok {
+					if _, err := types.ParseDatetime(value.Sval, MaxFsp); err == nil {
+						scale = datetimeLiteralScale(value.Sval)
+						argsCastType[0].Scale = scale
+					}
+				}
+			}
+		}
+		returnType.Scale = scale
+		returnType.Width = scale
+	}
 	adjustControlFlowStringMetadata(name, args, argsType, &returnType)
 	resultStringType := Type{Id: int32(returnType.Oid)}
 	stringResultCollation(name, args, &resultStringType)
@@ -4738,6 +4754,16 @@ func bindFuncExprImplByPlanExpr(ctx context.Context, name string, args []*Expr, 
 			returnType.Scale = fsp
 		}
 
+	case "current_timestamp", "now", "localtime", "localtimestamp":
+		// Explicit runtime precision retains the overload's conservative bound.
+		if len(args) == 1 {
+			if literal := args[0].GetLit(); literal != nil && !literal.Isnull {
+				if fsp, ok := literal.Value.(*plan.Literal_I64Val); ok && fsp.I64Val >= 0 && fsp.I64Val <= MaxFsp {
+					returnType.Scale = int32(fsp.I64Val)
+				}
+			}
+		}
+
 	case "timestampadd":
 		switch argsType[2].Oid {
 		case types.T_date, types.T_datetime, types.T_timestamp:
@@ -4855,7 +4881,9 @@ func bindFuncExprImplByPlanExpr(ctx context.Context, name string, args []*Expr, 
 // operands as keys instead of invoking the scalar comparison function, so raw
 // DATETIME and TIMESTAMP encodings cannot safely remain cross-typed there.
 // Column-versus-runtime-constant predicates stay cross-typed so storage can
-// see the raw column and apply the timezone-aware pruning path.
+// see the raw column and apply the timezone-aware pruning path. With two
+// runtime constants, widen the conversion when the DATETIME has more precision
+// than the TIMESTAMP so scalar comparison retains the fractional seconds.
 func normalizeNonConstantTemporalComparisonArgs(
 	ctx context.Context,
 	name string,
@@ -4869,8 +4897,7 @@ func normalizeNonConstantTemporalComparisonArgs(
 	}
 	if len(args) != 2 || len(argsType) != 2 ||
 		!((argsType[0].Oid == types.T_datetime && argsType[1].Oid == types.T_timestamp) ||
-			(argsType[0].Oid == types.T_timestamp && argsType[1].Oid == types.T_datetime)) ||
-		isRuntimeConstExpr(args[0]) || isRuntimeConstExpr(args[1]) {
+			(argsType[0].Oid == types.T_timestamp && argsType[1].Oid == types.T_datetime)) {
 		return nil
 	}
 
@@ -4878,7 +4905,12 @@ func normalizeNonConstantTemporalComparisonArgs(
 	if argsType[0].Oid == types.T_timestamp {
 		datetimeIndex, timestampIndex = 1, 0
 	}
+	datetimeConst, timestampConst := isRuntimeConstExpr(args[datetimeIndex]), isRuntimeConstExpr(args[timestampIndex])
 	targetType := argsType[timestampIndex]
+	if datetimeConst != timestampConst || (datetimeConst && argsType[datetimeIndex].Scale <= targetType.Scale) {
+		return nil
+	}
+	targetType.Scale = max(targetType.Scale, argsType[datetimeIndex].Scale)
 	casted, err := appendCastBeforeExpr(ctx, args[datetimeIndex], makePlan2Type(&targetType))
 	if err != nil {
 		return err
