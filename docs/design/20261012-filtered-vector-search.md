@@ -466,8 +466,8 @@ probe keys against that exact set: the hash build then builds no hash map, and w
 membership keeps no build batches either (`HashBuildMembershipProbe` in the hash build's
 operator stats). Without an exact set it builds the hash map as before.
 
-A query vector from a provider row puts the search under `CROSS APPLY(provider,
-IndexSearchScan)`, the left side of the membership join, on hnsw and ivfflat (cagra and ivfpq
+A query vector from a provider row that returns at most one row (#29702) puts the search
+under `CROSS APPLY(provider, IndexSearchScan)`, the left side of the membership join, on hnsw and ivfflat (cagra and ivfpq
 take a literal query vector only). The APPLY receives the membership once per run, at its
 first provider row, and every row's search applies it as a literal query vector's search does,
 so each row's page is filled from qualifying rows. The membership is built on the APPLY's CN:
@@ -620,7 +620,7 @@ partitions routes its centroid search on the CPU (`ivfflat/plan_reader.go`).
 | 23 | Rows whose vector is NULL: a `BY RANK` query returns none in `auto`, `post`, `pre` and `force`, under `DESC`, through an alias, an argument alias, a join, `UNION ALL`, `GROUP BY` and a window function in the select list (whose values match the `v IS NOT NULL` query), and `LIMIT`/`OFFSET` pages count only rows with a vector; without `BY RANK` an ivfflat-indexed column returns none in the default mode, `pre`, implicit `auto`, with a tie-break key and over a join; `DESC`, another metric, an unindexed column and no `LIMIT` keep them. | `cases/vector/vector_null_vector_rank.sql`, `cases/vector/vector_ivf_equi_join.sql`; `pkg/sql/plan/apply_indices_vector_null_test.go` (hnsw, ivfflat plans) |
 | 24 | A paged bitmap returns exactly the keys added (count, range, membership, iteration, ascending key list, serialization) for dense, sparse, clustered, duplicated and NULL keys, at any thresholds; with a byte budget it stops at a row and resumes there, never holding more than the budget; merging collectors' sets gives the set of all their keys, with at most a few reservations per merge. | `tests/test_pbitmap.c`, `tests/test_pbitmap_comb.c` of github.com/cpegeric/pbitmap (the design against a sorted reference and a sorted64 build, single and 8 collectors); `pkg/common/docfilter/cbitmap_test.go` `TestPagedBitmap*`; `pkg/sql/colexec/membershipcollect/collect_test.go` |
 | 25 | A join that builds a membership is not shuffled however large its build side; the same join without a membership is. | `pkg/sql/plan/shuffle_test.go` `TestDetermineShuffleForJoinKeepsMembershipBuildWhole` |
-| 26 | A query vector from a provider row: hnsw and ivfflat `pre`, `iterative`, `auto` and the default return the `force` rows for each provider row when the nearest rows fail the filter, and no rows when no row qualifies; `post` returns a short page. The search inside the APPLY probes the membership, required for an integer key; a received membership is shared by every row's search and released with the APPLY's run. | `cases/vector/vector_filtered_search_hnsw.sql`, `cases/vector/vector_filtered_search_ivfflat.sql`, `cases/vector/vector_hybrid_fulltext.sql`; `pkg/sql/plan/apply_indices_provider_child_limit_test.go` `TestProviderChildPreFilterBuildsMembership`; `pkg/sql/colexec/vectorscan/membership_test.go`; `pkg/sql/compile/runtime_filter_topology_apply_test.go` |
+| 26 | A query vector from a provider row that returns at most one row: hnsw and ivfflat `pre`, `iterative`, `auto` and the default return the `force` rows when the nearest rows fail the filter, and no rows when no row qualifies; `post` returns a short page. The search inside the APPLY probes the membership, required for an integer key; a received membership is shared by every row's search and released with the APPLY's run. | `cases/vector/vector_filtered_search_hnsw.sql`, `cases/vector/vector_filtered_search_ivfflat.sql`, `cases/vector/vector_hybrid_fulltext.sql`; `pkg/sql/plan/apply_indices_provider_child_limit_test.go` `TestProviderChildPreFilterBuildsMembership`; `pkg/sql/colexec/vectorscan/membership_test.go`; `pkg/sql/compile/runtime_filter_topology_apply_test.go` |
 
 ## Decision log
 
@@ -726,7 +726,7 @@ partitions routes its centroid search on the CPU (`ivfflat/plan_reader.go`).
   query vector getting the membership inside each search is #34376.
 - 2026-12-16 (#34376): a query vector from a provider row builds the PRE shape on hnsw and
   ivfflat, and every row's search in the APPLY applies the membership, so it is no longer one
-  of `auto`'s one-search fallbacks. The membership is required for an integer key, as for a
+  of `auto`'s one-search fallbacks. A provider of several rows keeps the exact sort (#29702). The membership is required for an integer key, as for a
   literal query vector. The APPLY receives it on the CN that builds it; a query with such an
   APPLY runs on one CN.
 - 2026-12-12 (#34195 review): a bloom membership is sized for the rows it is tested against,

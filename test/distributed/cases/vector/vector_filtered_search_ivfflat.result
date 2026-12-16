@@ -896,6 +896,20 @@ select d.id from t_prov d join qv on qv.name = 'lo' where d.category = 49 order 
 249
 select d.id from t_prov d join qv on qv.name = 'lo' where d.category = 49 order by l2_distance(d.v, qv.v) limit 5 by rank with option 'mode=post', 'nprobe=8';
 ➤ id[-5,64,0]
+explain select d.id from t_prov d join qv where d.category = 49 order by l2_distance(d.v, qv.v) limit 5 by rank with option 'mode=pre', 'nprobe=8';
+-- @regex("CROSS APPLY", false)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Sort  𝄀
+        Sort Key: l2_distance(d.v, qv.v) INTERNAL  𝄀
+        Limit: 5  𝄀
+        ->  Join  𝄀
+              Join Type: INNER  𝄀
+              ->  Table Scan on vector_filtered_search_ivfflat.t_prov  𝄀
+                    Filter Cond: (d.category = 49), (d.v IS NOT NULL)  𝄀
+                    Block Filter Cond: (d.category = 49)  𝄀
+              ->  Table Scan on vector_filtered_search_ivfflat.qv  𝄀
+                    Filter Cond: (qv.v IS NOT NULL)
 select d.id from t_prov d join qv where d.category = 49 order by l2_distance(d.v, qv.v) limit 5 by rank with option 'mode=pre', 'nprobe=8';
 ➤ id[-5,64,0]  𝄀
 3999  𝄀

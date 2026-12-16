@@ -317,7 +317,11 @@ select d.id from t_prov d join qv on qv.name = 'lo' where d.category = 49 order 
 select d.id from t_prov d join qv on qv.name = 'lo' where d.category = 49 order by l2_distance(d.v, qv.v) limit 5 by rank with option 'mode=force';
 -- post filters the unfiltered candidates after the search: a short page
 select d.id from t_prov d join qv on qv.name = 'lo' where d.category = 49 order by l2_distance(d.v, qv.v) limit 5 by rank with option 'mode=post', 'nprobe=8';
--- two provider rows: each row searches the qualifying keys
+-- a provider of several rows keeps the exact sort: only a provider of at most one row
+-- runs the search per row (#29702)
+-- @separator:table
+-- @regex("CROSS APPLY", false)
+explain select d.id from t_prov d join qv where d.category = 49 order by l2_distance(d.v, qv.v) limit 5 by rank with option 'mode=pre', 'nprobe=8';
 select d.id from t_prov d join qv where d.category = 49 order by l2_distance(d.v, qv.v) limit 5 by rank with option 'mode=pre', 'nprobe=8';
 select d.id from t_prov d join qv where d.category = 49 order by l2_distance(d.v, qv.v) limit 5 by rank with option 'mode=force';
 -- no qualifying row
