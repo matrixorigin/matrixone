@@ -382,6 +382,41 @@ func TestDictBorrowedFlattenIsChargedAndOwned(t *testing.T) {
 	}
 }
 
+func TestDictSQLCompareReadsValues(t *testing.T) {
+	for _, c := range dictCases {
+		t.Run(c.name, func(t *testing.T) {
+			mp := mpool.MustNewZero()
+			makePair := func(seed int64) (*Vector, *Vector) {
+				src := buildDictSource(t, c, mp, rand.New(rand.NewSource(seed)))
+				dict := NewVec(c.typ, mp)
+				ok, err := EncodeDict(dict, src, mp)
+				require.NoError(t, err)
+				require.True(t, ok)
+				t.Cleanup(func() { src.Free(mp); dict.Free(mp) })
+				return src, dict
+			}
+			x, dx := makePair(1)
+			y, dy := makePair(2)
+			a, b := NewSQLColumn(x), NewSQLColumn(y)
+			da, db := NewSQLColumn(dx), NewSQLColumn(dy)
+			for _, cmp := range []SQLCompare{
+				mustSQLCompare(t, c.typ, false, false),
+				mustSQLCompare(t, c.typ, true, true),
+				mustSQLIdentityCompare(t, c.typ),
+			} {
+				for i := range int64(c.rows) {
+					j := (i + 1) % int64(c.rows)
+					want := cmp(a, i, b, j)
+					require.Equal(t, want, cmp(da, i, db, j))
+					require.Equal(t, want, cmp(a, i, db, j))
+					require.Equal(t, want, cmp(da, i, b, j))
+				}
+			}
+			require.True(t, dx.IsDict() && dy.IsDict())
+		})
+	}
+}
+
 func TestDictSQLColumnAccountCapacity(t *testing.T) {
 	cache := mpool.MustNewZero()
 	query := mpool.MustNewZero()
@@ -407,7 +442,13 @@ func TestDictSQLColumnAccountCapacity(t *testing.T) {
 	v.ChargeFlattenTo(q)
 	require.ErrorIs(t, v.Flatten(), mpool.ErrAllocationAccountCapacity)
 
-	// Like pipeline recovery, turn the accessor panic into the client-facing error.
+	cmp, err := NewSQLCompare(c.typ, false, false)
+	require.NoError(t, err)
+	col := NewSQLColumn(&v)
+	require.Zero(t, cmp(col, 0, NewSQLColumn(src), 0))
+	require.True(t, v.IsDict())
+
+	// A whole-slice accessor still has to materialize the column.
 	var recovered *moerr.Error
 	func() {
 		defer func() {
@@ -415,7 +456,7 @@ func TestDictSQLColumnAccountCapacity(t *testing.T) {
 				recovered = moerr.ConvertPanicError(t.Context(), p)
 			}
 		}()
-		NewSQLColumn(&v)
+		MustFixedColNoTypeCheck[int32](&v)
 	}()
 	require.NotNil(t, recovered)
 	require.Equal(t, moerr.ErrOOM, recovered.ErrorCode())
