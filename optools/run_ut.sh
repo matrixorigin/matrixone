@@ -56,6 +56,11 @@ UT_GOLD_LINKER=${UT_GOLD_LINKER:-"1"}
 # embedded binaries uses about 2.5 of 8 cores and no cluster, so run the engine
 # wave while they link instead of alone after the pool. Set 0 to keep it after.
 UT_ENGINE_DURING_PREBUILD=${UT_ENGINE_DURING_PREBUILD:-"1"}
+# On the measured pooled profile, run pkg/tests/issues as eight batches of the
+# embedded pool instead of its own wave: the wave started at about four busy
+# cores and ended at five, and its build could not share the pool's prebuild.
+# Set 0 to keep the separate serial stage.
+UT_POOL_ISSUES=${UT_POOL_ISSUES:-"1"}
 ENGINE_STAGE_DONE=0
 ENGINE_STAGE_STATUS=0
 UT_RACE_COMPILE_DWARF=${UT_RACE_COMPILE_DWARF:-"0"}
@@ -3360,6 +3365,7 @@ function run_embedded_tests(){
         for package in ${package_scope}; do
             case "${package}" in
                 github.com/matrixorigin/matrixone/pkg/embed|\
+                github.com/matrixorigin/matrixone/pkg/tests/issues|\
                 github.com/matrixorigin/matrixone/pkg/tests/dml|\
                 github.com/matrixorigin/matrixone/pkg/tests/issues/isolated|\
                 github.com/matrixorigin/matrixone/pkg/tests/sqlintegration)
@@ -3409,7 +3415,10 @@ function run_embedded_tests(){
                 build_scope+=$'\n'"${package}"
                 package_batches=4
                 # Shorter process generations reduce retained race-test memory.
-                if [[ "${package}" == github.com/matrixorigin/matrixone/pkg/embed ]]; then package_batches=8; fi
+                if [[ "${package}" == github.com/matrixorigin/matrixone/pkg/embed ||
+                      "${package}" == github.com/matrixorigin/matrixone/pkg/tests/issues ]]; then
+                    package_batches=8
+                fi
                 main_contract=independent
                 if [[ "${package}" == github.com/matrixorigin/matrixone/pkg/tests/sqlintegration ]]; then
                     main_contract=cleanup-only
@@ -4062,7 +4071,18 @@ function run_tests(){
         # exercising its already-started shared cluster. `go test -c` only
         # compiles and links; it does not execute TestMain or any test, so this
         # overlaps build/link work without creating another active cluster.
-        if (( UT_PREBUILD_EMBEDDED == 1 )) &&
+        # Fold issues into the embedded pool only where the pool runs: both
+        # stages selected and the measured pooled profile. Otherwise, and for
+        # every fallback inside the embedded stage, it remains a batched package.
+        local pool_issues=0
+        if [[ "${UT_POOL_ISSUES}" == 1 && "${OSTYPE_PREFIX}" == linux && "${UT_PARALLEL}" == 8 &&
+              "${UT_EMBEDDED_BATCHES}" == 4 && "${UT_EMBEDDED_PACKAGE_PARALLEL}" == 4 &&
+              "${UT_ISSUES_BATCHES}" == 8 && -n "${serial_test_scope}" ]] &&
+            should_run_ut_stage serial && should_run_ut_stage embedded; then
+            pool_issues=1
+            logger "INF" "Run ${serial_test_scope//$'\n'/ } in the embedded-cluster pool"
+        fi
+        if (( UT_PREBUILD_EMBEDDED == 1 && pool_issues == 0 )) &&
             (( overlap_light == 0 )) &&
             should_run_ut_stage serial && should_run_ut_stage embedded &&
             [[ -n "${cluster_test_scope}" ]]; then
@@ -4072,7 +4092,7 @@ function run_tests(){
             start_embedded_prebuild "${cluster_test_scope}" 1
         fi
 
-        if should_run_ut_stage serial; then
+        if should_run_ut_stage serial && (( pool_issues == 0 )); then
             logger "INF" "Run exclusive race-test packages serially"
             for package in ${serial_test_scope}; do
                 logger "INF" "Run exclusive race-test package ${package}"
@@ -4115,7 +4135,11 @@ function run_tests(){
         # on constrained runners.
         if should_run_ut_stage embedded; then
             logger "INF" "Run embedded-cluster race-test packages with bounded package parallelism ${UT_EMBEDDED_PACKAGE_PARALLEL}"
-            run_embedded_tests "${cluster_test_scope}"
+            if (( pool_issues == 1 )); then
+                run_embedded_tests "${cluster_test_scope}"$'\n'"${serial_test_scope}"
+            else
+                run_embedded_tests "${cluster_test_scope}"
+            fi
             cluster_status=$?
             if ut_drain_failed; then UT_TEST_STATUS=1; return 0; fi
         fi

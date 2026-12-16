@@ -164,6 +164,8 @@ case "$1" in
    while [[ "$1" != -o ]]; do shift; done
    if [[ "$MODE" == bad-inventory && "$leaf" == upgrade ]]; then
     printf '#!/bin/bash\nprintf "TestA\\nTestA\\n"\n' > "$2"
+   elif [[ "$leaf" == issues ]]; then
+    printf '#!/bin/bash\nprintf "TestA\\nTestB\\nTestC\\nTestD\\nTestE\\nTestF\\nTestG\\nTestH\\n"\n' > "$2"
    else
     printf '#!/bin/bash\nprintf "TestA\\nTestB\\nTestC\\nTestD\\n"\n' > "$2"
    fi
@@ -213,7 +215,7 @@ if [[ "$MODE" == pooled-inventory-timeout ]]; then
  function run_race_inventory_with_deadline() { deadline=1; return 124; }
 fi
 if [[ "$MODE" == with-batches ]]; then
- scope+=$'\ngithub.com/matrixorigin/matrixone/pkg/tests/dml\ngithub.com/matrixorigin/matrixone/pkg/tests/sqlintegration'
+ scope+=$'\ngithub.com/matrixorigin/matrixone/pkg/tests/dml\ngithub.com/matrixorigin/matrixone/pkg/tests/sqlintegration\ngithub.com/matrixorigin/matrixone/pkg/tests/issues'
  # One measured dml root outweighs every other job: its batch starts first.
  UT_RACE_COST_PROFILE="$CASE_DIR/profile.tsv"
  printf 'github.com/matrixorigin/matrixone/pkg/tests/dml\tTestC\t900000\n' > "$UT_RACE_COST_PROFILE"
@@ -293,6 +295,8 @@ if [[ "$MODE" == with-batches ]]; then
  ! grep -q 'label=batched embedded-cluster race-test package' "$UT_CHECKPOINT" || exit 112
  grep -q 'event=start stage=embedded label=github.com/matrixorigin/matrixone/pkg/tests/dml status= detail=package_index=0 ' "$UT_CHECKPOINT" || exit 113
  grep -Fxq 'github.com/matrixorigin/matrixone/pkg/tests/dml ^(TestC)$' "$CASE_DIR/events" || exit 114
+ # pkg/tests/issues joins the pool as eight batches, one root each here.
+ [[ $(grep -c '/issues ' "$CASE_DIR/events") == 8 ]] || exit 123
  # Pooled batch processes trade a little GC CPU for a lower memory peak.
  [[ -s "$CASE_DIR/gogc" ]] && ! grep -qvFx 50 "$CASE_DIR/gogc" || exit 119
 fi

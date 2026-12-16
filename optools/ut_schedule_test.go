@@ -2267,3 +2267,61 @@ printf 'flags=%s\n' "$CGO_LDFLAGS"
 		})
 	}
 }
+
+func TestIssuesJoinEmbeddedPoolOnPooledProfile(t *testing.T) {
+	t.Parallel()
+	mock := "#!/bin/bash\nexit 0\n"
+	for _, tc := range []struct {
+		name, poolIssues, issuesBatches string
+		wantPooled                      bool
+	}{
+		{"pooled-profile", "1", "8", true},
+		{"opt-out", "0", "8", false},
+		{"four-issue-batches", "1", "4", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			script := `source ./run_ut.sh UT
+function logger() { :; }
+function make() { :; }
+function egrep() { echo fake.pb.go; }
+MO_CL_CUDA=1
+UT_SHARD=all
+UT_PARALLEL=8 OSTYPE_PREFIX=linux UT_EMBEDDED_BATCHES=4 UT_EMBEDDED_PACKAGE_PARALLEL=4
+UT_ISSUES_BATCH_PARALLEL=4 UT_OVERLAP_PLAN=0 UT_PREBUILD_EMBEDDED=0
+function go() {
+ if [[ "$1" != list ]]; then return 0; fi
+ if [[ "$*" == *"./pkg/sql/plan"* ]]; then echo github.com/matrixorigin/matrixone/pkg/sql/plan; return 0; fi
+ if [[ "$*" == *"./pkg/vm/engine/test"* ]]; then echo github.com/matrixorigin/matrixone/pkg/vm/engine/test; return 0; fi
+ if [[ "$*" == *"./pkg/vectorindex/hnsw"* ]]; then echo github.com/matrixorigin/matrixone/pkg/vectorindex/hnsw; return 0; fi
+ if [[ "$*" == *"./pkg/tests/issues"* ]]; then echo github.com/matrixorigin/matrixone/pkg/tests/issues; return 0; fi
+ if [[ "$*" == *"./pkg/backup"* ]]; then echo github.com/matrixorigin/matrixone/pkg/backup; return 0; fi
+ if [[ "$*" == *"./..."* ]]; then
+  printf '%s\n' github.com/matrixorigin/matrixone/pkg/{sql/plan,vm/engine/test,vectorindex/hnsw,tests/issues,tests/embedded,light-package,backup}
+ fi
+}
+function list_embedded_cluster_test_packages() { echo github.com/matrixorigin/matrixone/pkg/tests/embedded; }
+function run_engine_race_shards() { printf 'engine\n' > "$ENGINE_RACE_REPORT"; return 0; }
+function run_plan_race_shards() { return 0; }
+function run_race_test_batches() { printf '%s\n' "$1" >> "$CASE_DIR/serial"; : > "$PREBUILT_RACE_REPORT"; return 0; }
+function run_embedded_tests() { printf '%s\n' "$1" > "$CASE_DIR/embedded-scope"; return 0; }
+trap handle_ut_termination TERM
+run_tests
+[[ "$UT_TEST_STATUS" == 0 ]] || exit 90
+grep -Fxq github.com/matrixorigin/matrixone/pkg/tests/embedded "$CASE_DIR/embedded-scope" || exit 91
+if [[ "$WANT_POOLED" == true ]]; then
+ grep -Fxq github.com/matrixorigin/matrixone/pkg/tests/issues "$CASE_DIR/embedded-scope" || exit 92
+ [[ ! -e "$CASE_DIR/serial" ]] || exit 93
+else
+ ! grep -Fxq github.com/matrixorigin/matrixone/pkg/tests/issues "$CASE_DIR/embedded-scope" || exit 94
+ [[ "$(cat "$CASE_DIR/serial")" == github.com/matrixorigin/matrixone/pkg/tests/issues ]] || exit 95
+fi
+`
+			out, err := scheduleHarnessWithMock(t, script, mock, "UT_POOL_ISSUES="+tc.poolIssues,
+				"UT_ISSUES_BATCHES="+tc.issuesBatches, "WANT_POOLED="+strconv.FormatBool(tc.wantPooled))
+			if err != nil {
+				t.Fatalf("%v\n%s", err, out)
+			}
+		})
+	}
+}
