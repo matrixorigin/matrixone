@@ -17,7 +17,6 @@ package plan
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"iter"
 	"path"
@@ -2315,7 +2314,7 @@ func schemaSelectExpr(stmt tree.Statement) tree.Expr {
 	return nil
 }
 
-var errInheritedSchemaColumn = errors.New("inherited schema expression references a changed column")
+var errInheritedSchemaColumn = moerr.NewInternalErrorNoCtx("inherited schema expression references a changed column")
 
 func inheritBoundSchemaExpr(
 	ctx context.Context,

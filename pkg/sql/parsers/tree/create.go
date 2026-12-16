@@ -1750,6 +1750,7 @@ func NewAttributeStorage(s string) *AttributeStorage {
 type AttributeCheckConstraint struct {
 	columnAttributeImpl
 	Name     string
+	BareName string // Name when the parser verified it can be written unquoted.
 	Expr     Expr
 	Enforced bool
 }
@@ -1758,7 +1759,7 @@ func (node *AttributeCheckConstraint) Format(ctx *FmtCtx) {
 	ctx.WriteString("constraint")
 	if node.Name != "" {
 		ctx.WriteByte(' ')
-		ctx.WriteString(sqlquote.Ident(node.Name))
+		ctx.writeCheckConstraintName(node.Name, node.BareName)
 	}
 	ctx.WriteString(" check")
 	ctx.WriteString(" (")
@@ -2708,14 +2709,17 @@ func NewFullTextIndex(k []*KeyPart, n string, e bool, io *IndexOption) *FullText
 
 type CheckIndex struct {
 	tableDefImpl
-	Expr             Expr
-	Enforced         bool
-	ConstraintSymbol string
+	Expr                 Expr
+	Enforced             bool
+	ConstraintSymbol     string
+	BareConstraintSymbol string // ConstraintSymbol when the parser verified it can be written unquoted.
 }
 
 func (node *CheckIndex) Format(ctx *FmtCtx) {
 	if node.ConstraintSymbol != "" {
-		ctx.WriteString("constraint " + sqlquote.Ident(node.ConstraintSymbol) + " ")
+		ctx.WriteString("constraint ")
+		ctx.writeCheckConstraintName(node.ConstraintSymbol, node.BareConstraintSymbol)
+		ctx.WriteByte(' ')
 	}
 	ctx.WriteString("check (")
 	node.Expr.Format(ctx)
@@ -2725,6 +2729,15 @@ func (node *CheckIndex) Format(ctx *FmtCtx) {
 	} else {
 		ctx.WriteString(" not enforced")
 	}
+}
+
+// Use the parser's lexical decision only while it matches the current name.
+func (ctx *FmtCtx) writeCheckConstraintName(name, bareName string) {
+	if name == bareName {
+		ctx.WriteIdentifier(Identifier(name))
+		return
+	}
+	ctx.WriteString(sqlquote.Ident(name))
 }
 
 func (node CheckIndex) TypeName() string { return "tree.CheckIndex" }
