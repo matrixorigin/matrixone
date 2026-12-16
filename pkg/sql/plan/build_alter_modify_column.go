@@ -134,6 +134,7 @@ func modifyColPosition(
 		})
 		if oldPos >= 0 {
 			remapGeneratedColExprsAfterDrop(tableDef, oldPos)
+			shiftColPosInExpr(nCol.GeneratedCol.GetExpr(), oldPos+1, -1)
 		}
 
 		targetPos, err := findPositionRelativeColumn(ctx, tableDef.Cols, pos)

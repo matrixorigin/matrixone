@@ -75,7 +75,7 @@ func TestDatetimeTimestampComparisonPreservesInstantSemantics(t *testing.T) {
 		require.True(t, ok, info)
 	})
 
-	t.Run("timestamp scale remains the comparison precision", func(t *testing.T) {
+	t.Run("datetime microseconds survive a lower timestamp scale", func(t *testing.T) {
 		preciseDatetime, err := types.ParseDatetime("2024-01-10 12:00:00.123456", 6)
 		require.NoError(t, err)
 		millisecondTimestamp := preciseDatetime.ToTimestamp(zone).TruncateToScale(3)
@@ -83,7 +83,7 @@ func TestDatetimeTimestampComparisonPreservesInstantSemantics(t *testing.T) {
 			NewFunctionTestInput(types.T_datetime.ToTypeWithScale(6), []types.Datetime{preciseDatetime}, nil),
 			NewFunctionTestInput(types.T_timestamp.ToTypeWithScale(3), []types.Timestamp{millisecondTimestamp}, nil),
 		}
-		expect := NewFunctionTestResult(types.T_bool.ToType(), false, []bool{true}, nil)
+		expect := NewFunctionTestResult(types.T_bool.ToType(), false, []bool{false}, nil)
 		testCase := NewFunctionTestCase(proc, inputs, expect, equalFn)
 		ok, info := testCase.Run()
 		require.True(t, ok, info)

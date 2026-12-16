@@ -2136,6 +2136,7 @@ func createPrepareStmtInSession(
 		rebindPublishedView:  protected != nil,
 		recheckPublishedView: manifestChanged,
 		NativeMode:           mysql.HasMatrixOneNativeSQLMode(sqlMode),
+		timeZone:             executionSes.GetTimeZone(),
 		remapDb:              maps.Clone(execCtx.remapDb),
 		defaultDatabase:      executionSes.GetTxnCompileCtx().GetDatabase(),
 		tempTableVersion:     owner.GetTempTableVersion(),
@@ -3628,6 +3629,7 @@ func refreshStatementScopedSessionInfo(ses FeSession, proc *process.Process) {
 	// session's TenantInfo, so refresh the trusted names at the same boundary
 	// as the other statement-scoped fields before planning or execution.
 	if ses != nil {
+		proc.Base.SessionInfo.TimeZone = ses.GetTimeZone()
 		if tenant := ses.GetTenantInfo(); tenant != nil {
 			// Read both names under one lock. Besides avoiding two lock
 			// acquisitions on every statement, this keeps the account/role pair

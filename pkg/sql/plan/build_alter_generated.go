@@ -96,7 +96,7 @@ func alterCopyPreservedGeneratedColumns(old, target *TableDef, alterCtx *AlterTa
 		}
 		// An ordinary destination reads the materialized source value. Only a
 		// generated destination depends on the expression and its inputs.
-		if gen := dst.GeneratedCol; gen != nil && (src.GeneratedCol == nil ||
+		if gen := dst.GeneratedCol; gen != nil && (alterCtx.modifiedGenerated[src.ColId] || src.GeneratedCol == nil ||
 			src.GeneratedCol.IsStored != gen.IsStored || src.GeneratedCol.OriginString != gen.OriginString ||
 			!expressionUnchanged(src.GeneratedCol.Expr)) {
 			return false

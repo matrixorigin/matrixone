@@ -224,7 +224,7 @@ func TestCreateTableLikePreservesLegacyCheck(t *testing.T) {
 			legacySQL:     "create table source_t(a int, constraint legacy_positive check (a > 0))",
 			checkName:     "legacy_positive",
 			checkOrigin:   "`a` > 0",
-			persistedText: "constraint legacy_positive check (`a` > 0) enforced",
+			persistedText: "constraint `legacy_positive` check (`a` > 0) enforced",
 		},
 		{
 			name:          "column level",
@@ -232,7 +232,7 @@ func TestCreateTableLikePreservesLegacyCheck(t *testing.T) {
 			legacySQL:     "create table source_t(a int check (a > 0))",
 			checkName:     "__mo_chk_1",
 			checkOrigin:   "`a` > 0",
-			persistedText: "constraint __mo_chk_1 check (`a` > 0) enforced",
+			persistedText: "constraint `__mo_chk_1` check (`a` > 0) enforced",
 		},
 		{
 			name:          "comment before top level",
@@ -240,7 +240,7 @@ func TestCreateTableLikePreservesLegacyCheck(t *testing.T) {
 			legacySQL:     "create table source_t(a int, /* retained */ constraint c check (a > 0))",
 			checkName:     "c",
 			checkOrigin:   "`a` > 0",
-			persistedText: "constraint c check (`a` > 0) enforced",
+			persistedText: "constraint `c` check (`a` > 0) enforced",
 		},
 		{
 			name:          "no backslash escapes source",
@@ -272,7 +272,7 @@ func TestCreateTableLikePreservesLegacyCheck(t *testing.T) {
 			legacySQL:     "create table source_t(r real, check (r > 0))",
 			checkName:     "__mo_chk_1",
 			checkOrigin:   "`r` > 0",
-			persistedText: "constraint __mo_chk_1 check (`r` > 0) enforced",
+			persistedText: "constraint `__mo_chk_1` check (`r` > 0) enforced",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

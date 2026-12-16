@@ -2771,7 +2771,7 @@ func TestConvertTz(t *testing.T) {
 	for _, tc := range testCases {
 		fcTC := NewFunctionTestCase(proc,
 			tc.inputs, tc.expect, ConvertTz)
-		s, info := fcTC.Run()
+		s, info := fcTC.RunAndFree()
 		require.True(t, s, fmt.Sprintf("case is '%s', err info is '%s'", tc.info, info))
 	}
 }
@@ -13909,7 +13909,7 @@ func TestConvertTzZeroDatetimeReturnsNull(t *testing.T) {
 		NewFunctionTestResult(types.T_datetime.ToType(), false, []types.Datetime{types.ZeroDatetime}, []bool{true}),
 		ConvertTz,
 	)
-	succeed, info := testCase.Run()
+	succeed, info := testCase.RunAndFree()
 	require.True(t, succeed, info)
 }
 
@@ -13996,7 +13996,7 @@ func TestConvertTzKeepsBatchShapeForInvalidRows(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			testCase := NewFunctionTestCase(proc, test.inputs, test.expect, ConvertTz)
 			require.NotPanics(t, func() {
-				succeed, info := testCase.Run()
+				succeed, info := testCase.RunAndFree()
 				require.True(t, succeed, info)
 			})
 		})

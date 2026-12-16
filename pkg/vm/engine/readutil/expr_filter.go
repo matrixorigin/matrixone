@@ -513,11 +513,16 @@ func compileScalarDomainFilterExpr(
 			matchers[i] = makeDecimalFilterMatcher(columnType, values[i], valueExprs[i].Typ, comparisonOp)
 			continue
 		}
-		timestampScale := valueExprs[i].Typ.Scale
-		if columnType == types.T_timestamp {
-			timestampScale = colDef.Typ.Scale
-		} else if commonBetweenScale >= 0 {
-			timestampScale = commonBetweenScale
+		// Binary temporal comparisons use the full microsecond values.
+		// BETWEEN keeps the conversion scale of its dedicated row operator.
+		timestampScale := int32(6)
+		if op == "between" {
+			timestampScale = valueExprs[i].Typ.Scale
+			if columnType == types.T_timestamp {
+				timestampScale = colDef.Typ.Scale
+			} else if commonBetweenScale >= 0 {
+				timestampScale = commonBetweenScale
+			}
 		}
 		matchers[i], ok = makeTemporalFilterMatcher(
 			columnType,
@@ -548,9 +553,8 @@ func compileScalarDomainFilterExpr(
 		util.GetClusterByColumnOrder(tableDef.ClusterBy.Name, colDef.Name) == 0 {
 		// The object summary stores the packed cluster key. Convert its leading
 		// DATETIME range with the same time zone and precision as the row comparison.
-		cutoff, ok := temporalFilterRangeFromValue(values[0], types.T_timestamp, valueExprs[0].Typ.Scale, zone)
+		cutoff, ok := temporalFilterRangeFromValue(values[0], types.T_timestamp, 6, zone)
 		if ok {
-			timestampScale := valueExprs[0].Typ.Scale
 			fastFilterOp = func(obj *objectio.ObjectStats) (bool, error) {
 				zm := obj.SortKeyZoneMap()
 				if !zm.Valid() || zm.GetType() != types.T_varchar || zm.MaxTruncated() {
@@ -561,7 +565,7 @@ func compileScalarDomainFilterExpr(
 				if !minOK || !maxOK {
 					return true, nil
 				}
-				valueRange, ok := temporalFilterRangeFromDatetimes(minValue, maxValue, timestampScale, zone)
+				valueRange, ok := temporalFilterRangeFromDatetimes(minValue, maxValue, 6, zone)
 				return !ok || temporalFilterMatch(op, valueRange, cutoff).mayMatch(), nil
 			}
 		}

@@ -207,6 +207,7 @@ func newPreparedExecuteEnvForSQL(t testing.TB, stmtID uint32, sql string) (*Sess
 		PrepareStmt:         stmts[0],
 		getFromSendLongData: make(map[int]struct{}),
 		protocolVersion:     currentProtocolVersion(proc),
+		timeZone:            ses.GetTimeZone(),
 	}
 	require.NoError(t, ses.SetPrepareStmt(ctx, stmtName, prepareStmt))
 
@@ -1170,6 +1171,32 @@ func TestInitExecuteStmtParamRebuildsPreparedPlanWhenSQLModePresenceChanges(t *t
 	require.NotNil(t, retStmt)
 	require.True(t, prepareStmt.NativeMode)
 	require.NotSame(t, originalPlan, prepareStmt.PreparePlan)
+}
+
+func TestInitExecuteStmtParamRebuildsWhenTimeZoneChanges(t *testing.T) {
+	ses, prepareStmt, cw, execCtx := newPreparedExecuteEnv(t, 107)
+	defer prepareStmt.Close()
+	execCtx.reqCtx = defines.AttachAccountId(execCtx.reqCtx, catalog.System_Account)
+
+	for _, zone := range []string{"+08:00", "+00:00"} {
+		oldPlan := prepareStmt.PreparePlan
+		cached := &trackedStatement{}
+		ses.cacheTestPlan("cached-time-zone", []tree.Statement{cached}, []*plan.Plan{{}})
+		require.NoError(t, ses.SetSessionSysVar(execCtx.reqCtx, "time_zone", zone))
+		require.False(t, ses.planCache.isCached("cached-time-zone"))
+		require.Equal(t, 1, cached.freed)
+		refreshStatementScopedSessionInfo(ses, cw.proc)
+		require.Same(t, ses.GetTimeZone(), cw.proc.GetSessionInfo().TimeZone)
+		_, _, _, _, _, err := initExecuteStmtParam(execCtx, ses, cw, nil, prepareStmt.Name)
+		require.NoError(t, err)
+		require.NotSame(t, oldPlan, prepareStmt.PreparePlan)
+		require.Same(t, ses.GetTimeZone(), prepareStmt.timeZone)
+
+		rebuilt := prepareStmt.PreparePlan
+		_, _, _, _, _, err = initExecuteStmtParam(execCtx, ses, cw, nil, prepareStmt.Name)
+		require.NoError(t, err)
+		require.Same(t, rebuilt, prepareStmt.PreparePlan)
+	}
 }
 
 func TestInitExecuteStmtParamBypassesButRetainsCachedTopologyForExplicitSchedulingIntent(t *testing.T) {

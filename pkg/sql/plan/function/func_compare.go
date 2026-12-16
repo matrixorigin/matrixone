@@ -111,18 +111,16 @@ func compareDatetimeAndTimestamp(
 ) error {
 	zone := proc.GetSessionInfo().TimeZone
 	if parameters[0].GetType().Oid == types.T_datetime {
-		timestampScale := parameters[1].GetType().Scale
 		return opBinaryFixedFixedToFixed[types.Datetime, types.Timestamp, bool](
 			parameters, result, proc, length,
 			func(left types.Datetime, right types.Timestamp) bool {
-				return cmp(left.ToTimestamp(zone).TruncateToScale(timestampScale), right)
+				return cmp(left.ToTimestamp(zone), right)
 			}, selectList)
 	}
-	timestampScale := parameters[0].GetType().Scale
 	return opBinaryFixedFixedToFixed[types.Timestamp, types.Datetime, bool](
 		parameters, result, proc, length,
 		func(left types.Timestamp, right types.Datetime) bool {
-			return cmp(left, right.ToTimestamp(zone).TruncateToScale(timestampScale))
+			return cmp(left, right.ToTimestamp(zone))
 		}, selectList)
 }
 
@@ -215,14 +213,13 @@ func nullSafeEqualFn(parameters []*vector.Vector, result vector.FunctionResultWr
 	rs := vector.MustFunctionResult[bool](result)
 	if isDatetimeTimestampComparison(*paramType, *rightType) {
 		zone := proc.GetSessionInfo().TimeZone
-		scale := max(paramType.Scale, rightType.Scale)
 		if paramType.Oid == types.T_datetime {
 			return opBinaryFixedFixedToFixedNullSafe(parameters, rs, proc, length, func(a types.Datetime, b types.Timestamp) bool {
-				return a.ToTimestamp(zone).TruncateToScale(scale) == b
+				return a.ToTimestamp(zone) == b
 			}, selectList)
 		}
 		return opBinaryFixedFixedToFixedNullSafe(parameters, rs, proc, length, func(a types.Timestamp, b types.Datetime) bool {
-			return a == b.ToTimestamp(zone).TruncateToScale(scale)
+			return a == b.ToTimestamp(zone)
 		}, selectList)
 	}
 

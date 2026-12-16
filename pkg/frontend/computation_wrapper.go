@@ -907,15 +907,17 @@ func initExecuteStmtParamWithResolverInSession(
 	// observe the current setting.
 	fkSensitive := shouldRebuildPreparePlan(false, preparePlan.Plan)
 	modeMismatch := prepareStmt.NativeMode != currentNativeMode
+	currentTimeZone := executionSes.GetTimeZone()
+	timeZoneChanged := prepareStmt.timeZone != nil && prepareStmt.timeZone != currentTimeZone
 	protocolVersion := currentProtocolVersion(cwft.proc)
 	protocolMismatch := prepareStmt.protocolVersion != 0 &&
 		prepareStmt.protocolVersion != protocolVersion
 	variableTypes, variableTypesChanged := preparedVariableTypes(executionSes, prepareStmt.userVariableTypes)
 	needRebuild := mustRebindPublishedView || prepareStmt.needsRebuild || preparePlanNeedsRebuild(change, modeMismatch, protocolMismatch) || fkSensitive ||
-		prepareStmt.optimizerHints != currentOptimizerHints || variableTypesChanged
+		prepareStmt.optimizerHints != currentOptimizerHints || variableTypesChanged || timeZoneChanged
 
-	// Rebuild the plan when catalog schema, session temporary-table name
-	// resolution, FK-check state, protocol, or compatibility mode changed.
+	// Folds and index probes may contain TIMESTAMP values interpreted in the
+	// prepare-time zone. Refresh the plan and compiled operators together.
 	if needRebuild {
 		var manifestChanged bool
 		planningStmt := *prepareStmt
@@ -971,6 +973,7 @@ func initExecuteStmtParamWithResolverInSession(
 			execCtx.prepareColDef = newColDefData
 		}
 		prepareStmt.NativeMode = currentNativeMode
+		prepareStmt.timeZone = currentTimeZone
 		prepareStmt.Ts = prepareTs
 		prepareStmt.tempTableVersion = currentTempTableVersion
 		prepareStmt.ddlVersion = currentDDLVersion

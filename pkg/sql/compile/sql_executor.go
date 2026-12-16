@@ -401,7 +401,8 @@ func (exec *txnExecutor) Exec(
 	}
 
 	domains, defaults := statementOption.InheritedEnumSetTypes(), statementOption.InheritedDefaults()
-	if len(domains) > 0 || len(defaults) > 0 {
+	checks, generated := statementOption.InheritedChecks(), statementOption.InheritedGenerated()
+	if len(domains) > 0 || len(defaults) > 0 || len(checks) > 0 || len(generated) > 0 {
 		if len(stmts) != 1 {
 			return executor.Result{}, moerr.NewInternalError(exec.ctx, "inherited column definitions require one CREATE TABLE")
 		}
@@ -411,6 +412,8 @@ func (exec *txnExecutor) Exec(
 		}
 		create.InheritedEnumSetTypes = domains
 		create.InheritedDefaults = defaults
+		create.InheritedChecks = checks
+		create.InheritedGenerated = generated
 	}
 	if err := markIndexBackfillSource(exec.ctx, stmts, statementOption.IndexBackfillSourceID()); err != nil {
 		return executor.Result{}, err

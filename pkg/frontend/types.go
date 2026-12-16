@@ -299,6 +299,7 @@ type PrepareStmt struct {
 	PreparePlan       *plan.Plan
 	PrepareStmt       tree.Statement
 	NativeMode        bool
+	timeZone          *time.Location
 	ParamTypes        []byte
 	ColDefData        [][]byte
 	IsCloudNonuser    bool
@@ -1555,6 +1556,7 @@ func (ses *Session) setSessionSysVar(ctx context.Context, name string, val any, 
 	name = canonicalSystemVariableName(name)
 	oldMatrixOneNative := false
 	oldOptimizerHints := ""
+	oldTimeZone := ses.GetTimeZone()
 	if name == "sql_mode" {
 		oldMatrixOneNative = ses.sqlModeHasMatrixOneNative()
 	} else if name == "optimizer_hints" {
@@ -1633,6 +1635,9 @@ func (ses *Session) setSessionSysVar(ctx context.Context, name string, val any, 
 		ses.updateSqlModeCaches(oldMatrixOneNative, val)
 	}
 	if err == nil && name == "optimizer_hints" && oldOptimizerHints != val.(string) {
+		ses.cleanCache()
+	}
+	if err == nil && name == "time_zone" && oldTimeZone != ses.GetTimeZone() {
 		ses.cleanCache()
 	}
 	if err == nil && foreignKeyChecks && oldForeignKeyChecks != val {

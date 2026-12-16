@@ -8699,7 +8699,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 	// function `convert_tz`
 	{
 		functionId: CONVERT_TZ,
-		class:      plan.Function_STRICT,
+		class:      plan.Function_NONE,
 		layout:     STANDARD_FUNCTION,
 		checkFn:    fixedTypeMatch,
 

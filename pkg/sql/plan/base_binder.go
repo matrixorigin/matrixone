@@ -4761,6 +4761,7 @@ func bindFuncExprImplByPlanExpr(ctx context.Context, name string, args []*Expr, 
 			if literal := args[0].GetLit(); literal != nil && !literal.Isnull {
 				if fsp, ok := literal.Value.(*plan.Literal_I64Val); ok && fsp.I64Val >= 0 && fsp.I64Val <= MaxFsp {
 					returnType.Scale = int32(fsp.I64Val)
+					returnType.Width = returnType.Scale
 				}
 			}
 		}
@@ -4900,24 +4901,18 @@ func normalizeTemporalComparisonArgs(
 	if argsType[0].Oid == types.T_timestamp {
 		datetimeIndex, timestampIndex = 1, 0
 	}
+	// Keep a DATETIME column visible for timezone-aware zonemap pruning.
+	if args[datetimeIndex].GetCol() != nil && isRuntimeConstExpr(args[timestampIndex]) {
+		return nil
+	}
 	targetType := argsType[timestampIndex]
 	targetType.Scale = max(targetType.Scale, argsType[datetimeIndex].Scale)
-	castIndex := datetimeIndex
-	if args[datetimeIndex].GetCol() != nil && isRuntimeConstExpr(args[timestampIndex]) {
-		// Keep a DATETIME column visible to timezone-aware zonemap pruning.
-		// The mixed comparison converts DATETIME at the scale of the
-		// TIMESTAMP bound, so widen the bound without changing its value.
-		castIndex = timestampIndex
-		if argsType[castIndex].Scale == targetType.Scale {
-			return nil
-		}
-	}
-	casted, err := appendCastBeforeExpr(ctx, args[castIndex], makePlan2Type(&targetType))
+	casted, err := appendCastBeforeExpr(ctx, args[datetimeIndex], makePlan2Type(&targetType))
 	if err != nil {
 		return err
 	}
-	args[castIndex] = casted
-	argsType[castIndex] = targetType
+	args[datetimeIndex] = casted
+	argsType[datetimeIndex] = targetType
 	return nil
 }
 

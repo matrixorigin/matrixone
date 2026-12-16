@@ -768,30 +768,22 @@ func preserveIndexSessionVars(p *Plan, src *plan.TableDef) error {
 	return nil
 }
 
-// preserveChecksForCreateLike installs deep copies of the source table's
-// structured CHECK metadata after the LIKE table skeleton has been rebuilt.
-// OriginSql is formatted for the source table's creation SQL mode, so it must
-// not be reparsed in the LIKE session's mode.
-func preserveChecksForCreateLike(p *Plan, src *plan.TableDef) {
-	if p == nil || src == nil || len(src.Checks) == 0 {
-		return
-	}
-	ct := p.GetDdl().GetCreateTable()
-	if ct == nil || ct.GetTableDef() == nil {
-		return
-	}
-	dstChecks := make([]*plan.CheckDef, len(src.Checks))
-	for i, srcCheck := range src.Checks {
-		if srcCheck == nil {
+// preserveChecksForCreateLike installs the source's structured CHECK metadata
+// without reparsing expressions written under a different SQL mode.
+func preserveChecksForCreateLike(ctx context.Context, target, source *TableDef) error {
+	for _, check := range source.Checks {
+		if check == nil {
 			continue
 		}
-		dstChecks[i] = &plan.CheckDef{
-			Name:      srcCheck.Name,
-			Check:     DeepCopyExpr(srcCheck.Check),
-			OriginSql: srcCheck.OriginSql,
+		bound, err := replayBoundSchemaExpr(ctx, check.Check, source.Cols, target.Cols)
+		if err != nil {
+			return err
 		}
+		target.Checks = append(target.Checks, &plan.CheckDef{
+			Name: check.Name, Check: bound, OriginSql: check.OriginSql,
+		})
 	}
-	ct.GetTableDef().Checks = dstChecks
+	return nil
 }
 
 func bindLegacyChecksForCreateLike(
@@ -837,7 +829,7 @@ func bindLegacyChecksForCreateLike(
 					"NOT ENFORCED CHECK constraints",
 				)
 			}
-			if err := appendCheckDef(ctx, scratch, typedDef.ConstraintSymbol, typedDef.Expr, -1); err != nil {
+			if err := appendCheckDef(ctx, scratch, typedDef.ConstraintSymbol, typedDef.Expr, -1, nil); err != nil {
 				return nil, true, err
 			}
 		case *tree.ColumnTableDef:
@@ -863,7 +855,7 @@ func bindLegacyChecksForCreateLike(
 						"NOT ENFORCED CHECK constraints",
 					)
 				}
-				if err := appendCheckDef(ctx, scratch, check.Name, check.Expr, columnPos); err != nil {
+				if err := appendCheckDef(ctx, scratch, check.Name, check.Expr, columnPos, nil); err != nil {
 					return nil, true, err
 				}
 			}
@@ -1032,6 +1024,10 @@ func buildCreateTable(
 			stmtLike.IfNotExists = stmt.IfNotExists
 			stmtLike.InheritedEnumSetTypes = tree.InheritedEnumSetTypes(tableDef)
 			stmtLike.InheritedDefaults = tree.InheritedDefaults(tableDef)
+			stmtLike.InheritedGenerated = tree.InheritedGenerated(tableDef)
+			if recoveredLegacyChecks {
+				stmtLike.InheritedChecks = tree.InheritedChecks(tableDef)
+			}
 			p, err := buildCreateTable(ctx, stmtLike, nil, isPrepareStmt)
 			if err != nil {
 				return nil, err
@@ -1046,7 +1042,11 @@ func buildCreateTable(
 			if err := preserveIndexSessionVars(p, tableDef); err != nil {
 				return nil, err
 			}
-			preserveChecksForCreateLike(p, tableDef)
+			if !recoveredLegacyChecks {
+				if err := preserveChecksForCreateLike(ctx.GetContext(), p.GetDdl().GetCreateTable().TableDef, tableDef); err != nil {
+					return nil, err
+				}
+			}
 			return p, nil
 		}
 
@@ -1620,7 +1620,18 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 			if isGenerated {
 				// Build generated column expression using the full column list
 				// so that base columns defined later can be referenced (forward reference).
-				generatedCol, err = buildGeneratedExpr(def, colType, allColDefs, ctx.GetProcess())
+				inherited := stmt.InheritedGenerated[sqlcompat.ToLower(colName)]
+				if inherited.Expr != nil {
+					bound, replayErr := replayBoundSchemaExpr(ctx.GetContext(), inherited.Expr, inherited.Columns, allColDefs)
+					if replayErr != nil {
+						return replayErr
+					}
+					generatedCol = &plan.GeneratedCol{
+						Expr: bound, OriginString: inherited.SQL, IsStored: inherited.ResultColumn.GeneratedCol.IsStored,
+					}
+				} else {
+					generatedCol, err = buildGeneratedExpr(def, colType, allColDefs, ctx.GetProcess())
+				}
 				if err != nil {
 					return err
 				}
@@ -1975,7 +1986,7 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 				)
 			}
 		}
-		if err := appendCheckDef(ctx, createTable.TableDef, check.name, check.expr, columnPos); err != nil {
+		if err := appendCheckDef(ctx, createTable.TableDef, check.name, check.expr, columnPos, stmt.InheritedChecks); err != nil {
 			return err
 		}
 	}
@@ -2232,62 +2243,10 @@ func appendCheckDef(
 	name string,
 	astExpr tree.Expr,
 	columnPos int,
+	inherited map[string]tree.InheritedSchemaExpr,
 ) error {
 	if err := requireCheckConstraintProtocol(ctx.GetContext(), ctx.GetProcess()); err != nil {
 		return err
-	}
-	colNames := make([]string, 0, len(tableDef.Cols))
-	colTypes := make([]plan.Type, 0, len(tableDef.Cols))
-	for _, col := range tableDef.Cols {
-		if col.Name == catalog.Row_ID {
-			continue
-		}
-		colNames = append(colNames, col.Name)
-		colTypes = append(colTypes, col.Typ)
-	}
-
-	originSQL := formatCheckConstraintExpr(astExpr)
-	canonicalStmt, err := parsers.ParseOne(
-		ctx.GetContext(),
-		dialect.MYSQL,
-		"select "+originSQL,
-		1,
-	)
-	if err != nil {
-		return err
-	}
-	defer canonicalStmt.Free()
-	canonicalSelect, ok := canonicalStmt.(*tree.Select)
-	if !ok {
-		return moerr.NewInternalError(ctx.GetContext(), "invalid canonical check constraint")
-	}
-	canonicalClause, ok := canonicalSelect.Select.(*tree.SelectClause)
-	if !ok || len(canonicalClause.Exprs) != 1 {
-		return moerr.NewInternalError(ctx.GetContext(), "invalid canonical check constraint expression")
-	}
-
-	binder := NewGeneratedColBinder(ctx.GetContext(), colNames, colTypes)
-	binder.enableCanonicalNameConstValueCast()
-	checkExpr, err := binder.BindExpr(canonicalClause.Exprs[0].Expr, 0, true)
-	if err != nil {
-		return err
-	}
-	if err = validateCheckExpr(ctx.GetContext(), tableDef, checkExpr, columnPos); err != nil {
-		return err
-	}
-	checkExpr, err = bindMySQLSpecialTruthOperand(ctx.GetContext(), nil, nil, canonicalClause.Exprs[0].Expr, checkExpr)
-	if err != nil {
-		return err
-	}
-	if checkExpr.Typ.Id != int32(types.T_bool) {
-		checkExpr, err = makePlan2CastExpr(
-			ctx.GetContext(),
-			checkExpr,
-			plan.Type{Id: int32(types.T_bool)},
-		)
-		if err != nil {
-			return err
-		}
 	}
 	if name == "" {
 		name = fmt.Sprintf("__mo_chk_%d", len(tableDef.Checks)+1)
@@ -2297,12 +2256,112 @@ func appendCheckDef(
 			return moerr.NewInvalidInputf(ctx.GetContext(), "duplicate check constraint name '%s'", name)
 		}
 	}
-	tableDef.Checks = append(tableDef.Checks, &plan.CheckDef{
-		Name:      name,
-		Check:     checkExpr,
-		OriginSql: originSQL,
-	})
+
+	var checkExpr *plan.Expr
+	var err error
+	originSQL := formatCheckConstraintExpr(astExpr)
+	if source := inherited[name]; source.Expr != nil {
+		originSQL = source.SQL
+		checkExpr, err = replayBoundSchemaExpr(ctx.GetContext(), source.Expr, source.Columns, tableDef.Cols)
+	} else {
+		checkExpr, err = bindCheckExpr(ctx.GetContext(), tableDef, originSQL, columnPos)
+	}
+	if err != nil {
+		return err
+	}
+	tableDef.Checks = append(tableDef.Checks, &plan.CheckDef{Name: name, Check: checkExpr, OriginSql: originSQL})
 	return nil
+}
+
+func bindCheckExpr(ctx context.Context, tableDef *TableDef, originSQL string, columnPos int) (*plan.Expr, error) {
+	colNames := make([]string, len(tableDef.Cols))
+	colTypes := make([]plan.Type, len(tableDef.Cols))
+	for i, col := range tableDef.Cols {
+		if col.Name != catalog.Row_ID {
+			colNames[i], colTypes[i] = col.Name, col.Typ
+		}
+	}
+
+	canonicalStmt, err := parsers.ParseOne(
+		ctx,
+		dialect.MYSQL,
+		"select "+originSQL,
+		1,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer canonicalStmt.Free()
+	canonicalExpr := schemaSelectExpr(canonicalStmt)
+	if canonicalExpr == nil {
+		return nil, moerr.NewInternalError(ctx, "invalid canonical check constraint expression")
+	}
+
+	binder := NewGeneratedColBinder(ctx, colNames, colTypes)
+	binder.enableCanonicalNameConstValueCast()
+	checkExpr, err := binder.BindExpr(canonicalExpr, 0, true)
+	if err != nil {
+		return nil, err
+	}
+	if err = validateCheckExpr(ctx, tableDef, checkExpr, columnPos); err != nil {
+		return nil, err
+	}
+	checkExpr, err = bindMySQLSpecialTruthOperand(ctx, nil, nil, canonicalExpr, checkExpr)
+	if err != nil {
+		return nil, err
+	}
+	if checkExpr.Typ.Id != int32(types.T_bool) {
+		checkExpr, err = makePlan2CastExpr(
+			ctx,
+			checkExpr,
+			plan.Type{Id: int32(types.T_bool)},
+		)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return checkExpr, nil
+}
+
+func schemaSelectExpr(stmt tree.Statement) tree.Expr {
+	if sel, ok := stmt.(*tree.Select); ok {
+		if clause, ok := sel.Select.(*tree.SelectClause); ok && len(clause.Exprs) == 1 {
+			return clause.Exprs[0].Expr
+		}
+	}
+	return nil
+}
+
+// Reconstructed CREATE statements emit visible columns in catalog order. The
+// slot in that stream identifies the source column even though the destination
+// has no catalog IDs yet. Verify the layout before translating any references.
+func replayBoundSchemaExpr(ctx context.Context, bound *plan.Expr, source, target []*ColDef) (*plan.Expr, error) {
+	positions := make([]int32, len(source))
+	dest := 0
+	for i, col := range source {
+		positions[i] = -1
+		if col.Hidden || col.Name == catalog.Row_ID {
+			continue
+		}
+		if dest == len(target) || !sqlcompat.EqualFold(col.Name, target[dest].Name) {
+			return nil, moerr.NewInternalError(ctx, "schema reconstruction changed the column order")
+		}
+		positions[i] = int32(dest)
+		dest++
+	}
+	expr := DeepCopyExpr(bound)
+	err := visitPlanExprTree(expr, func(node *plan.Expr) error {
+		ref := node.GetCol()
+		if ref == nil {
+			return nil
+		}
+		if ref.RelPos != 0 || ref.ColPos < 0 || int(ref.ColPos) >= len(positions) || positions[ref.ColPos] < 0 {
+			return moerr.NewInternalError(ctx, "invalid bound column reference in schema reconstruction")
+		}
+		ref.ColPos = positions[ref.ColPos]
+		return nil
+	})
+	return expr, err
 }
 
 func formatCheckConstraintExpr(expr tree.Expr) string {

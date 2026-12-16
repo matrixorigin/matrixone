@@ -353,7 +353,7 @@ func TestConvertTzMixedTemporalComparisons(t *testing.T) {
 					}
 					if operands.name == "datetime column" {
 						require.Same(t, dtColumn, dtArg)
-						require.Equal(t, int32(6), tsArg.Typ.Scale)
+						require.Same(t, tsConstant, tsArg)
 					} else {
 						require.Same(t, operands.ts, tsArg)
 						require.Equal(t, int32(types.T_timestamp), dtArg.Typ.Id)
@@ -417,6 +417,7 @@ func TestNowAndUTCConvertTzBindAndEval(t *testing.T) {
 						require.NoError(t, err)
 						require.Equal(t, int32(typ), expr.Typ.Id)
 						require.Equal(t, int32(max(fsp, 0)), expr.Typ.Scale, name)
+						require.Equal(t, expr.Typ.Scale, expr.Typ.Width, name)
 						return expr
 					}
 					utc := bindClock("utc_timestamp", tc.utcFSP, types.T_datetime)
@@ -439,6 +440,59 @@ func TestNowAndUTCConvertTzBindAndEval(t *testing.T) {
 							require.Equal(t, tc.equal, vector.GetFixedAtWithTypeCheck[bool](out, 0))
 						})
 					}
+				})
+			}
+		})
+	}
+}
+
+func TestNowDynamicPrecisionComparison(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	proc.GetSessionInfo().TimeZone = time.UTC
+	proc.Base.UnixTime = time.Date(2024, 1, 2, 3, 4, 5, 123456000, time.UTC).UnixNano()
+
+	datetime, err := types.ParseDatetime("2024-01-02 03:04:05.123456", 6)
+	require.NoError(t, err)
+	datetimeType := types.T_datetime.ToTypeWithScale(6)
+	input := batch.NewWithSize(1)
+	defer input.Clean(proc.Mp())
+	input.SetRowCount(1)
+	input.Vecs[0] = vector.NewVec(datetimeType)
+	require.NoError(t, vector.AppendFixed(input.Vecs[0], datetime, false, proc.Mp()))
+
+	param, err := (&baseBinder{}).baseBindParam(&tree.ParamExpr{}, 0, false)
+	require.NoError(t, err)
+	length, err := BindFuncExprImplByPlanExpr(t.Context(), "length", []*Expr{param})
+	require.NoError(t, err)
+	now, err := BindFuncExprImplByPlanExpr(t.Context(), "now", []*Expr{length})
+	require.NoError(t, err)
+	require.Equal(t, int32(6), now.Typ.Scale)
+
+	for _, tc := range []struct {
+		op         string
+		fsp3, fsp6 bool
+	}{
+		{"=", false, true}, {"<=>", false, true}, {"<>", true, false},
+		{"<", false, false}, {"<=", false, true}, {">", true, false}, {">=", true, true},
+	} {
+		t.Run(tc.op, func(t *testing.T) {
+			predicate, err := BindFuncExprImplByPlanExpr(t.Context(), tc.op, []*Expr{
+				GetColExpr(makePlan2Type(&datetimeType), 0, 0), DeepCopyExpr(now),
+			})
+			require.NoError(t, err)
+			for i, text := range []string{"abc", "abcdef"} {
+				t.Run(text, func(t *testing.T) {
+					params := vector.NewVec(types.T_text.ToType())
+					defer params.Free(proc.Mp())
+					require.NoError(t, vector.AppendBytes(params, []byte(text), false, proc.Mp()))
+					proc.SetPrepareParams(params)
+					defer proc.SetPrepareParams(nil)
+					out, free, err := colexec.GetReadonlyResultFromExpression(proc, predicate, []*batch.Batch{input})
+					require.NoError(t, err)
+					defer free()
+					require.False(t, out.IsNull(0))
+					require.Equal(t, []bool{tc.fsp3, tc.fsp6}[i], vector.GetFixedAtWithTypeCheck[bool](out, 0))
 				})
 			}
 		})
