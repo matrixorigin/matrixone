@@ -92,6 +92,7 @@ func TestPublishedProjectionIndependentOracle(t *testing.T) {
 	}
 	got := item.ReadPlanTableDef()
 	require.Equal(t, want, got)
+	checkSchemaImage(t, item)
 	defs, err := source.EngineDefs(item)
 	require.NoError(t, err)
 	wantDefs := []engine.TableDef{
@@ -122,4 +123,5 @@ func TestPublishedProjectionEmptyOracle(t *testing.T) {
 	item.Defs = nil
 	want := &plan.TableDef{Name: "empty", Cols: []*plan.ColDef{}, Name2ColIndex: map[string]int32{}, Checks: []*plan.CheckDef{}, Defs: []*plan.TableDef_DefType{{Def: &plan.TableDef_DefType_Properties{Properties: &plan.PropertiesDef{Properties: []*plan.Property{{Key: catalog.SystemRelAttr_Kind}}}}}}}
 	require.Equal(t, want, item.ReadPlanTableDef())
+	checkSchemaImage(t, item)
 }
