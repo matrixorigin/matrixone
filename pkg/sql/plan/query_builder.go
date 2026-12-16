@@ -9716,9 +9716,9 @@ func (builder *QueryBuilder) bindSelect(stmt *tree.Select, ctx *BindContext, isR
 				withStmt = nil
 				break
 			}
-			// INSERT hints are attached to both the wrapper and its child. Only
-			// peel a hinted wrapper when the policy stays the same across it.
-			if policy := withStmt.RewriteOption; policy != nil && (policy != ctx.remapOption || policy != paren.Select.RewriteOption) {
+			// Each parenthesis inherits the active rewrite policy unless its
+			// child explicitly introduces a different one.
+			if policy := paren.Select.RewriteOption; policy != nil && policy != ctx.remapOption {
 				withStmt = nil
 				break
 			}

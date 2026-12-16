@@ -122,14 +122,16 @@ func TestParenthesizedInsertSourcePreservesOuterLock(t *testing.T) {
 }
 
 func TestParenthesizedInsertCTEPaginationKeepsRewrite(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
-	const query = `/*+ {"rewrites":{"tpch.dept":"select 7 as rewritten_value"}} */
-		insert into constraint_test.emp (sal)
-		(with w as (select rewritten_value from tpch.dept)
-		 (select rewritten_value from w limit 2) limit 1)`
-	p, err := runOneStmtWithRewriteHints(mock, t, query)
-	require.NoError(t, err)
-	require.True(t, p.GetQuery().GetHasTableRewrite())
+	const insert = `/*+ {"rewrites":{"tpch.dept":"select 7 as rewritten_value"}} */
+		insert into constraint_test.emp (sal) `
+	const source = `(with w as (select rewritten_value from tpch.dept)
+		(select rewritten_value from w limit 2) limit 1)`
+	for _, query := range []string{source, "(" + source + ")"} {
+		mock := NewMockOptimizer(true, newPlanTestProcess(t))
+		p, err := runOneStmtWithRewriteHints(mock, t, insert+query)
+		require.NoError(t, err, query)
+		require.True(t, p.GetQuery().GetHasTableRewrite(), query)
+	}
 }
 
 func TestDirectInsertSetOperationReportsBranchWidthError(t *testing.T) {
