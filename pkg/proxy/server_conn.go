@@ -89,7 +89,7 @@ type serverConn struct {
 	mysqlProto *frontend.MysqlProtocolImpl
 	// manager is set when the router registers this backend, before publishing it.
 	manager *connManager
-	// tunnelOwner linearizes terminal Close with cache-generation rebinding.
+	// tunnelOwner serializes terminal close, ID publication and tunnel rebinding.
 	// The backend may outlive its originating tunnel while cached, but it must
 	// have exactly one manager/tunnel owner at every instant.
 	tunnelOwner struct {
@@ -776,10 +776,7 @@ func (s *serverConn) cacheClosed() bool {
 func (s *serverConn) checkout(ctx context.Context, connID uint32) ([]byte, error) {
 	s.checkoutMu.Lock()
 	defer s.checkoutMu.Unlock()
-	s.tunnelOwner.Lock()
-	closed := s.tunnelOwner.closed
-	s.tunnelOwner.Unlock()
-	if closed {
+	if s.cacheClosed() {
 		return nil, net.ErrClosed
 	}
 	if cause := operationContextCause(ctx); cause != nil {
@@ -793,15 +790,24 @@ func (s *serverConn) checkout(ctx context.Context, connID uint32) ([]byte, error
 	if cause := operationContextCause(ctx); cause != nil {
 		return nil, errors.Join(err, cause)
 	}
-	if err == nil {
-		s.connID.Store(connID)
-		if s.manager != nil {
-			s.manager.updateConnID(s.cnServer, connID)
-		} else if s.cnServer != nil {
-			s.cnServer.connID = connID
-		}
+	if err != nil {
+		return nil, err
 	}
-	return payload, err
+
+	// Close may have disconnected this backend while the OK was in flight.
+	// Publish under the same lock as disconnect, never across network I/O.
+	s.tunnelOwner.Lock()
+	defer s.tunnelOwner.Unlock()
+	if s.tunnelOwner.closed {
+		return nil, net.ErrClosed
+	}
+	if s.manager != nil {
+		s.manager.updateConnID(s.cnServer, connID)
+	} else if s.cnServer != nil {
+		s.cnServer.connID = connID
+	}
+	s.connID.Store(connID)
+	return payload, nil
 }
 
 // PING before reset and SET CONNECTION ID on checkout each require one

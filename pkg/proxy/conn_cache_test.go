@@ -1755,6 +1755,47 @@ func TestConnCacheRechecksReplacementAfterReset(t *testing.T) {
 	})
 }
 
+type closeAfterReplyConn struct {
+	net.Conn
+	closeBackend func() error
+}
+
+func (c *closeAfterReplyConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	if err == nil {
+		err = c.closeBackend()
+	}
+	return n, err
+}
+
+func TestConnCacheCheckoutDoesNotRepublishClosedBackend(t *testing.T) {
+	const oldID, newID = 10, 42
+	local, peer := net.Pipe()
+	defer peer.Close()
+	wire := &closeAfterReplyConn{Conn: local}
+	sc := newCacheWireServerConn(t, wire)
+	sc.capability = frontend.CLIENT_PROTOCOL_41
+	sc.cnServer = &CNServer{uuid: "cn1", connID: oldID}
+	sc.connID.Store(oldID)
+	manager := newConnManager()
+	sc.register(manager, nil)
+
+	// Close through the tunnel's transport after the OK has reached the
+	// read buffer, before checkout can publish the new connection ID.
+	wire.closeBackend = sc.RawConn().Close
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	reply := sendCacheCheckoutReply(peer, newID, cacheWireOK(2))
+	_, err := sc.checkout(ctx, newID)
+	require.NoError(t, <-reply)
+	for _, id := range []uint32{oldID, newID} {
+		cn, lookupErr := manager.GetCNServerByConnID(id)
+		require.NoError(t, lookupErr)
+		require.Nil(t, cn, "closed backend indexed under %d", id)
+	}
+	require.ErrorIs(t, err, net.ErrClosed)
+}
+
 type checkoutReadConn struct {
 	net.Conn
 	readStarted chan<- struct{}
