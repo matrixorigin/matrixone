@@ -27,6 +27,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/morpc"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/common/reuse"
 	"github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/common/stopper"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
@@ -1108,6 +1109,55 @@ func TestLockRetryStopsUnderCriticalMemoryPressure(t *testing.T) {
 	_, ok = getRetryWaitDuration(lockservice.ErrLockTableOwnerChanged, &state)
 	require.False(t, ok)
 	require.Equal(t, lockRetryMemoryPressureNormal, state.pressure)
+}
+
+func TestForwardedOwnerChangeUnderCriticalPressure(t *testing.T) {
+	forceLockRetryMemoryPressure(t, lockRetryMemoryPressureCritical)
+	runtime.RunTest("", func(runtime.Runtime) {
+		lockservice.RunLockServicesForTest(zap.WarnLevel, []string{"owner", "peer", "mirror"}, 10*time.Second, func(_ lockservice.LockTableAllocator, services []lockservice.LockService) {
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			owner, peer, mirror := services[0], services[1], services[2]
+			const table = uint64(43)
+			rows := [][]byte{{1}}
+			opts := lock.LockOptions{Mode: lock.LockMode_Exclusive, Granularity: lock.Granularity_Row}
+			for _, svc := range services {
+				id := []byte(svc.GetServiceID())
+				result, err := svc.Lock(ctx, table, rows, id, opts)
+				require.NoError(t, err)
+				require.Equal(t, owner.GetServiceID(), result.LockedOn.ServiceID)
+				require.NoError(t, svc.Unlock(ctx, id, timestamp.Timestamp{}))
+			}
+			control, err := lockservice.NewClient("", morpc.Config{})
+			require.NoError(t, err)
+			defer control.Close()
+			resp, err := control.Send(ctx, &lock.Request{Method: lock.Method_SetRestartService, SetRestartService: lock.SetRestartServiceRequest{ServiceID: "owner"}})
+			require.NoError(t, err)
+			reuse.Free(resp, nil)
+			require.Eventually(t, func() bool {
+				resp, err := control.Send(ctx, &lock.Request{Method: lock.Method_CanRestartService, CanRestartService: lock.CanRestartServiceRequest{ServiceID: "owner"}})
+				if err != nil {
+					return false
+				}
+				defer reuse.Free(resp, nil)
+				return resp.CanRestartService.OK
+			}, 5*time.Second, 20*time.Millisecond)
+			// Only the coordinator learns the replacement. The mirror needs
+			// one bounded retry after the coordinator rejects its stale route.
+			id := []byte("forward")
+			_, err = peer.Lock(ctx, table, rows, []byte("refresh"), opts)
+			require.ErrorIs(t, err, lockservice.ErrLockTableOwnerChanged)
+			require.NoError(t, peer.Unlock(ctx, []byte("refresh"), timestamp.Timestamp{}))
+			opts.ForwardTo = peer.GetServiceID()
+			txn := mock_frontend.NewMockTxnOperator(gomock.NewController(t))
+			txn.EXPECT().HasLockTable(table).Return(false)
+			txn.EXPECT().Txn().Return(txnpb.TxnMeta{ID: id}).AnyTimes()
+			result, err := lockWithRetry(ctx, mirror, table, rows, id, opts, txn, nil, nil, LockOptions{}, types.Type{})
+			require.NoError(t, err)
+			require.Equal(t, peer.GetServiceID(), result.LockedOn.ServiceID)
+			require.NoError(t, peer.Unlock(ctx, id, timestamp.Timestamp{}))
+		}, func(cfg *lockservice.Config) { cfg.KeepRemoteLockDuration.Duration = time.Minute })
+	})
 }
 
 func TestOwnerChangeRetriesOnlyOnceUnderCriticalPressure(t *testing.T) {

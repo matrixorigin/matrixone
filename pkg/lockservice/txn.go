@@ -51,7 +51,7 @@ type tableLockHolder struct {
 
 type lockTableIntent struct {
 	attempts     uint32 // remote attempts not known to have been rejected
-	ownerChanged bool   // settle the sole outstanding RPC before deciding whether to fence
+	ownerChanged bool   // settle the sole outstanding request before deciding whether to fence
 	bind         pb.LockTable
 	table        lockTable
 }
@@ -857,9 +857,12 @@ func (txn *activeTxn) fenceByBindChangedLocked(bind pb.LockTable, logger *log.MO
 	// Another transaction can publish a replacement owner before this
 	// request receives its drain rejection. Keep the intent pinned until
 	// the reply. Never defer a fence for prior grants or uncertain delivery.
-	if !actualOK && intent.attempts == 1 && txn.remoteInFlight == 1 &&
-		len(txn.proxyWaits) == 0 && len(txn.remoteCutoffs) == 0 &&
-		hasNewLockOwner(intent.bind, bind) && intent.remoteTable() != nil {
+	// A distinct follower has no RPC of its own. Its wait pins the same
+	// proxy until the leader publishes the batch's admission outcome.
+	ownRPC := intent.attempts == 1 && len(txn.proxyWaits) == 0
+	follower := intent.attempts == 0 && len(txn.proxyWaits) == 1 && txn.proxyWaits[0].proxy == intent.table
+	if !actualOK && txn.remoteInFlight == 1 && len(txn.remoteCutoffs) == 0 &&
+		(ownRPC || follower) && hasNewLockOwner(intent.bind, bind) && intent.remoteTable() != nil {
 		intent.ownerChanged = true
 		h.tableBindIntents[bind.Table] = intent
 		return false

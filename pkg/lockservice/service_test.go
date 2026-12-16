@@ -7681,12 +7681,13 @@ func TestColdBindFenceRetirementIsGenerationScoped(t *testing.T) {
 }
 
 func TestOwnerChangeWhileRemoteReplyPending(t *testing.T) {
-	runLockServiceTests(t, []string{"owner", "peer", "successor"}, func(_ *lockTableAllocator, services []*service) {
+	runLockServiceTestsWithAdjustConfig(t, []string{"owner", "peer", "successor"}, 10*time.Second, func(_ *lockTableAllocator, services []*service) {
 		owner, peer := services[0], services[1]
 		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 		defer cancel()
 		rows := [][]byte{{1}}
-		opts := newTestRowExclusiveOptions()
+		opts := newTestRowSharedOptions()
+		opts.SnapShotTs, _ = peer.clock.Now()
 		for i, outcome := range []string{"rejected", "granted", "lost"} {
 			t.Run(outcome, func(t *testing.T) {
 				id, table := []byte(outcome), uint64(901+i)
@@ -7695,7 +7696,10 @@ func TestOwnerChangeWhileRemoteReplyPending(t *testing.T) {
 				require.NoError(t, err)
 				cached, err := peer.getLockTableWithCreate(ctx, 0, table, rows, pb.Sharding_None)
 				require.NoError(t, err)
-				remote := cached.(*remoteLockTable)
+				proxy := cached.(*localLockTableProxy)
+				remote := proxy.remote.(*remoteLockTable)
+				follower := []byte("follower-" + outcome)
+				done := make(chan error, 1)
 				transport := remote.client
 				remote.client = &forwardTestClient{Client: transport, send: func(ctx context.Context, req *pb.Request) (*pb.Response, error) {
 					if req.Method != pb.Method_Lock {
@@ -7715,6 +7719,16 @@ func TestOwnerChangeWhileRemoteReplyPending(t *testing.T) {
 							resp, err = nil, context.DeadlineExceeded
 						}
 					}
+					go func() {
+						_, err := peer.Lock(ctx, table, rows, follower, opts)
+						done <- err
+					}()
+					require.Eventually(t, func() bool {
+						proxy.mu.Lock()
+						defer proxy.mu.Unlock()
+						batch := proxy.mu.holders[string(rows[0])]
+						return batch != nil && len(batch.txns) == 2
+					}, time.Second, time.Millisecond)
 					next := local.getBind()
 					next.ServiceID = services[2].serviceID
 					next.Version++
@@ -7722,19 +7736,28 @@ func TestOwnerChangeWhileRemoteReplyPending(t *testing.T) {
 					return resp, err
 				}}
 				_, err = peer.Lock(ctx, table, rows, id, opts)
+				followerErr := <-done
 				if outcome == "rejected" {
+					require.False(t, peer.activeTxnHolder.isTxnFenced(follower))
+					require.ErrorIs(t, followerErr, ErrLockTableOwnerChanged)
 					require.ErrorIs(t, err, ErrLockTableOwnerChanged)
 				} else {
 					require.True(t, moerr.IsLockTableBindChangedForFencedTxn(err), err)
-					_, err = peer.Lock(ctx, table, rows, id, opts)
-					require.True(t, moerr.IsLockTableBindChangedForFencedTxn(err), err)
+					require.True(t, moerr.IsLockTableBindChangedForFencedTxn(followerErr), followerErr)
+					for _, txnID := range [][]byte{id, follower} {
+						_, err = peer.Lock(ctx, table, rows, txnID, opts)
+						require.True(t, moerr.IsLockTableBindChangedForFencedTxn(err), err)
+					}
 				}
+				require.NoError(t, peer.Unlock(ctx, follower, timestamp.Timestamp{}))
 				require.NoError(t, peer.Unlock(ctx, id, timestamp.Timestamp{}))
 				_, held, err := local.getLockHolder(ctx, rows[0])
 				require.NoError(t, err)
 				require.False(t, held)
 			})
 		}
+	}, func(cfg *Config) {
+		cfg.EnableRemoteLocalProxy = true
 	})
 }
 
@@ -7839,19 +7862,23 @@ func TestCachedBindAfterOwnerDrain(t *testing.T) {
 }
 
 func TestSharedProxyDuplicateAfterDrain(t *testing.T) {
-	testSharedProxyAfterDrain(t, []byte("shared"), []byte("shared"), false)
+	testSharedProxyAfterDrain(t, []byte("shared"), []byte("shared"), false, false)
 }
 
 func TestSharedProxyDistinctTransactionsAfterDrain(t *testing.T) {
-	testSharedProxyAfterDrain(t, []byte("first"), []byte("second"), false)
+	for _, publishFirst := range []bool{false, true} {
+		t.Run(fmt.Sprintf("publishFirst=%t", publishFirst), func(t *testing.T) {
+			testSharedProxyAfterDrain(t, []byte("first"), []byte("second"), false, publishFirst)
+		})
+	}
 }
 
 func TestSharedProxyRejectedLeaderFenceAfterDrain(t *testing.T) {
-	testSharedProxyAfterDrain(t, []byte("first"), []byte("second"), true)
+	testSharedProxyAfterDrain(t, []byte("first"), []byte("second"), true, false)
 }
 
 func TestSharedProxySameTxnFenceAfterDrain(t *testing.T) {
-	testSharedProxyAfterDrain(t, []byte("shared"), []byte("shared"), true)
+	testSharedProxyAfterDrain(t, []byte("shared"), []byte("shared"), true, false)
 }
 
 func TestSharedProxyBookkeepingFailurePreservesEarlierHolder(t *testing.T) {
@@ -7991,7 +8018,7 @@ func TestSharedProxyBookkeepingFailurePreservesEarlierHolder(t *testing.T) {
 	})
 }
 
-func testSharedProxyAfterDrain(t *testing.T, firstID, secondID []byte, fenceLeader bool) {
+func testSharedProxyAfterDrain(t *testing.T, firstID, secondID []byte, fenceLeader, publishFirst bool) {
 	t.Helper()
 	runLockServiceTestsWithAdjustConfig(t, []string{"s1", "s2"}, 10*time.Second, func(alloc *lockTableAllocator, services []*service) {
 		owner, peer := services[0], services[1]
@@ -8012,7 +8039,7 @@ func testSharedProxyAfterDrain(t *testing.T, firstID, secondID []byte, fenceLead
 		var calls atomic.Int32
 		leader := make(chan string, 1)
 		remote.client = &forwardTestClient{Client: transport, send: func(ctx context.Context, req *pb.Request) (*pb.Response, error) {
-			if req.Method == pb.Method_Lock {
+			if req.Method == pb.Method_Lock && bytes.Equal(req.Lock.Rows[0], rows[0]) {
 				if calls.Add(1) == 1 {
 					leader <- string(req.Lock.TxnID)
 				}
@@ -8047,6 +8074,13 @@ func testSharedProxyAfterDrain(t *testing.T, firstID, secondID []byte, fenceLead
 			ops := proxy.mu.holders[string(rows[0])]
 			return ops != nil && len(ops.txns) == 2
 		}, 3*time.Second, time.Millisecond)
+		if publishFirst {
+			// A different row discovers the drain while both readers wait.
+			publisher := []byte("publisher")
+			_, err := peer.Lock(ctx, table, [][]byte{{2}}, publisher, opts)
+			require.ErrorIs(t, err, ErrLockTableOwnerChanged)
+			require.NoError(t, peer.Unlock(ctx, publisher, timestamp.Timestamp{}))
+		}
 		close(release)
 		first, second := <-results, <-results
 		require.Equal(t, int32(1), calls.Load())
