@@ -6138,6 +6138,14 @@ show_create_stmt:
     {
 	    $$ = &tree.ShowCreatePublications{Name: $4}
     }
+|   SHOW CREATE FUNCTION proc_name
+    {
+        $$ = &tree.ShowCreateRoutine{IsFunction: true, Name: $4}
+    }
+|   SHOW CREATE PROCEDURE proc_name
+    {
+        $$ = &tree.ShowCreateRoutine{Name: $4}
+    }
 
 show_servers_stmt:
     SHOW BACKEND SERVERS

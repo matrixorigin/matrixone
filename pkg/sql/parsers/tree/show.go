@@ -672,6 +672,32 @@ func NewShowFunctionOrProcedureStatus(l *ComparisonExpr, w *Where, i bool) *Show
 	}
 }
 
+// ShowCreateRoutine is SHOW CREATE FUNCTION or SHOW CREATE PROCEDURE. A
+// function's name may have several overloads, one row each.
+type ShowCreateRoutine struct {
+	showImpl
+	IsFunction bool
+	Name       *ProcedureName
+}
+
+func (node *ShowCreateRoutine) Format(ctx *FmtCtx) {
+	if node.IsFunction {
+		ctx.WriteString("show create function ")
+	} else {
+		ctx.WriteString("show create procedure ")
+	}
+	node.Name.Format(ctx)
+}
+
+func (node *ShowCreateRoutine) GetStatementType() string {
+	if node.IsFunction {
+		return "Show Create Function"
+	}
+	return "Show Create Procedure"
+}
+func (*ShowCreateRoutine) GetQueryType() string { return QueryTypeOth }
+func (*ShowCreateRoutine) StmtKind() StmtKind   { return compositeResRowType }
+
 // show node list
 type ShowNodeList struct {
 	showImpl
