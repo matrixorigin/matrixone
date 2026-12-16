@@ -190,6 +190,52 @@ func TestComStatisticsDispatchSequence(t *testing.T) {
 	checkStatus(before + 4)
 }
 
+// A later statement in a staged COM_QUERY counts when dispatch reaches it,
+// even if an earlier SQL mode change makes that statement fail to parse.
+func TestComStatisticsCountsStagedStatementParseAttempts(t *testing.T) {
+	ctx := defines.AttachAccountId(context.Background(), sysAccountID)
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+	ses := newTestSession(t, ctrl)
+	defer ses.Close()
+	ec := newTestExecCtx(ctx, ctrl)
+
+	checkStatus := func(want uint64) {
+		t.Helper()
+		resp, err := ExecRequest(ses, ec, &Request{cmd: COM_STATISTICS})
+		require.NoError(t, err)
+		require.NotNil(t, resp)
+		require.Contains(t, resp.GetData(), fmt.Sprintf(" Questions: %d ", want))
+	}
+
+	// Successful next-statement parse.
+	require.NoError(t, ses.SetSessionSysVar(ctx, "sql_mode", ""))
+	input := &UserInput{sql: `set sql_mode='ANSI_QUOTES'; select "c"`}
+	_, remaining, staged, err := prepareSQLModeStagedExecution(ctx, ses, ses.GetMySQLParser(), input.sql)
+	require.NoError(t, err)
+	require.True(t, staged)
+	require.NoError(t, ses.SetSessionSysVar(ctx, "sql_mode", "ANSI_QUOTES"))
+	before := frontendQuestions.Load()
+	next, rest, err := dispatchNextSQLModeStatementInput(ctx, ses, ses.GetMySQLParser(), input, remaining)
+	require.NoError(t, err)
+	require.NotNil(t, next)
+	require.Empty(t, rest.SQL)
+	checkStatus(before + 2) // reached statement + this status command
+
+	// The batch is valid under NO_BACKSLASH_ESCAPES. The first statement then
+	// restores the default mode, making the reached continuation unterminated.
+	require.NoError(t, ses.SetSessionSysVar(ctx, "sql_mode", "NO_BACKSLASH_ESCAPES"))
+	input = &UserInput{sql: `set sql_mode=''; select 'a\'; select 2`}
+	_, remaining, staged, err = prepareSQLModeStagedExecution(ctx, ses, ses.GetMySQLParser(), input.sql)
+	require.NoError(t, err)
+	require.True(t, staged)
+	require.NoError(t, ses.SetSessionSysVar(ctx, "sql_mode", ""))
+	before = frontendQuestions.Load()
+	_, _, err = dispatchNextSQLModeStatementInput(ctx, ses, ses.GetMySQLParser(), input, remaining)
+	require.Error(t, err)
+	checkStatus(before + 2) // failed parse attempt + this status command
+}
+
 // Repeated native executes each advance the command sequence.
 func TestComStatisticsQuestionsCountNativeExecute(t *testing.T) {
 	ctx := context.TODO()
