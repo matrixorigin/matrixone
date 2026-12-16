@@ -147,6 +147,12 @@ grant all on table *.* to role1;
 grant create table, drop table on database *.* to role1;
 create user user1 identified by 'pass1';
 grant role1 to user1;
+show grants for current_user() using 'ungranted_role';
+not supported: SHOW GRANTS ... USING
+show grants for current_user using role1, 'ungranted_role';
+not supported: SHOW GRANTS ... USING
+show grants for 'user1'@'localhost' using role1;
+not supported: SHOW GRANTS ... USING
 show grants for 'user1'@'localhost';
 ➤ Grants for user1@localhost[12,-1,0]  𝄀
 GRANT table all ON table *.* `user1`@`localhost`  𝄀

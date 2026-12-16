@@ -1134,6 +1134,11 @@ func buildShowIndex(stmt *tree.ShowIndex, ctx CompilerContext) (*Plan, error) {
 
 // TODO: Improve SQL. Currently, Lack of the mata of grants
 func buildShowGrants(stmt *tree.ShowGrants, ctx CompilerContext) (*Plan, error) {
+	// The user-grants rewrite expands every granted role. Reject USING until
+	// we can validate membership and restrict the expansion to the requested roles.
+	if stmt.ShowGrantType == tree.GrantForUser && len(stmt.Roles) > 0 {
+		return nil, moerr.NewNotSupported(ctx.GetContext(), "SHOW GRANTS ... USING")
+	}
 
 	ddlType := plan.DataDefinition_SHOW_TARGET
 	if stmt.ShowGrantType == tree.GrantForRole {

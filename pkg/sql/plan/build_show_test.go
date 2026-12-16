@@ -17,6 +17,7 @@ package plan
 import (
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -38,6 +39,21 @@ func TestCoverage_buildShowGrants_ForRole(t *testing.T) {
 		"show grants for ROLE role1",
 	}
 	runTestShouldPass(mock, t, sqls, false, false)
+}
+
+func TestShowGrantsRejectsUnsupportedUsing(t *testing.T) {
+	for _, sql := range []string{
+		"show grants for current_user() using 'ungranted_role'",
+		"show grants for current_user using r1, r2",
+		"show grants for 'testuser'@'localhost' using 'r1'",
+	} {
+		t.Run(sql, func(t *testing.T) {
+			p, err := runOneStmt(NewMockOptimizer(false), t, sql)
+			require.Nil(t, p)
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrNotSupported), "got %v", err)
+			require.ErrorContains(t, err, "SHOW GRANTS ... USING")
+		})
+	}
 }
 
 func TestCoverage_buildShowGrants_ForUser(t *testing.T) {

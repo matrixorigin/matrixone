@@ -5638,6 +5638,22 @@ func TestLimitByRankOptionStructure(t *testing.T) {
 	require.Equal(t, "2", stmt.(*tree.Select).RankOption.Option["nprobe"])
 }
 
+func TestShowGrantsCurrentUserUsingRoundTrip(t *testing.T) {
+	stmt, err := ParseOne(t.Context(), "show grants for current_user() using 'r1', r2", 1)
+	require.NoError(t, err)
+	defer stmt.Free()
+	formatted := tree.String(stmt, dialect.MYSQL)
+	require.Equal(t, "show grants for current_user using r1, r2", formatted)
+	reparsed, err := ParseOne(t.Context(), formatted, 1)
+	require.NoError(t, err)
+	defer reparsed.Free()
+	grants := reparsed.(*tree.ShowGrants)
+	require.True(t, grants.CurrentUser)
+	require.Len(t, grants.Roles, 2)
+	require.Equal(t, "r1", grants.Roles[0].UserName)
+	require.Equal(t, "r2", grants.Roles[1].UserName)
+}
+
 func TestShowGrantsForCurrentUser(t *testing.T) {
 	tests := []struct {
 		sql string

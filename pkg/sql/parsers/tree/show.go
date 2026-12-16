@@ -329,8 +329,8 @@ func (node *ShowGrants) Format(ctx *FmtCtx) {
 				ctx.WriteString(node.Hostname)
 			}
 		}
-		if node.Roles != nil {
-			prefix := ""
+		if len(node.Roles) > 0 {
+			prefix := " using "
 			for _, r := range node.Roles {
 				ctx.WriteString(prefix)
 				r.Format(ctx)
