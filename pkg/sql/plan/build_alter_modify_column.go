@@ -34,6 +34,9 @@ func updateNewColumnInTableDef(
 	nPos *tree.ColumnPosition,
 ) error {
 	ctx := cctx.GetContext()
+	if err := checkColumnWithGeneratedDependency(ctx, tableDef, oCol.Name); err != nil {
+		return err
+	}
 
 	nTy, err := getTableDDLColumnType(cctx, nColSpec, tableDef)
 	if err != nil {
@@ -95,11 +98,6 @@ func ModifyColumn(
 			nColSpec.Name.ColNameOrigin(),
 			alterPlan.TableDef.Name,
 		)
-	}
-
-	// If the column is referenced by a generated column, block the modification
-	if err := checkColumnWithGeneratedDependency(cctx.GetContext(), tableDef, nColName); err != nil {
-		return err
 	}
 
 	return updateNewColumnInTableDef(cctx, tableDef, oCol, nColSpec, nPos)

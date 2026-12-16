@@ -65,13 +65,6 @@ func ChangeColumn(
 		return moerr.NewErrDupFieldName(ctx, newColName)
 	}
 
-	// If renaming the column, check if any generated column depends on it
-	if newColName != oldColName {
-		if err := checkColumnWithGeneratedDependency(ctx, tableDef, oldColName); err != nil {
-			return err
-		}
-	}
-
 	//change the name of the column in the foreign key constraint
 	if newColNameOrigin != oldColNameOrigin {
 		alterCtx.UpdateSqls = append(alterCtx.UpdateSqls,

@@ -15,9 +15,11 @@
 package plan
 
 import (
+	"context"
 	"unicode"
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 )
 
 // From old function code, and they were only used by plan.
@@ -28,7 +30,11 @@ const (
 )
 
 func ExtractToDateReturnType(format string) (tp types.T, fsp int) {
-	isTime, isDate := getTimeFormatType(format)
+	return extractToDateReturnType(format, false)
+}
+
+func extractToDateReturnType(format string, legacy bool) (tp types.T, fsp int) {
+	isTime, isDate := getTimeFormatType(format, legacy)
 	if isTime && !isDate {
 		tp = types.T_time
 	} else if !isTime && isDate {
@@ -40,6 +46,25 @@ func ExtractToDateReturnType(format string) (tp types.T, fsp int) {
 		fsp = MaxFsp
 	}
 	return tp, fsp
+}
+
+type legacyStrToDateBindingKey struct{}
+
+// Rebinding the original schema SQL must keep the calendar mode of its
+// persisted STR_TO_DATE calls. The released binder used the same mode for
+// every call in an expression.
+func schemaExprRebindContext(ctx context.Context, expr *Expr) context.Context {
+	var legacy bool
+	_ = visitPlanExprTree(expr, func(node *Expr) error {
+		call := node.GetF()
+		id, _ := function.DecodeOverloadID(call.GetFunc().GetObj())
+		legacy = legacy || (id == function.STR_TO_DATE && len(call.Args) == 3 && call.Args[2].GetLit().GetIsnull())
+		return nil
+	})
+	if legacy {
+		return context.WithValue(ctx, legacyStrToDateBindingKey{}, true)
+	}
+	return ctx
 }
 
 // The third STR_TO_DATE argument is an internal return-type marker, not a
@@ -76,7 +101,7 @@ func containsMicrosecondFormat(format string) bool {
 }
 
 // getTimeFormatType checks the type(Time, Date or Datetime) of a format string.
-func getTimeFormatType(format string) (isTime, isDate bool) {
+func getTimeFormatType(format string, legacy bool) (isTime, isDate bool) {
 	format = trimWhiteSpace(format)
 	var token string
 	var succ bool
@@ -93,8 +118,10 @@ func getTimeFormatType(format string) (isTime, isDate bool) {
 			switch token[1] {
 			case 'h', 'H', 'i', 'I', 's', 'S', 'k', 'l', 'f', 'r', 'T':
 				isTime = true
-			case 'y', 'Y', 'm', 'M', 'c', 'b', 'D', 'd', 'e', 'j', 'a', 'W', 'w', 'U', 'u', 'V', 'v', 'X', 'x':
+			case 'y', 'Y', 'm', 'M', 'c', 'b', 'D', 'd', 'e':
 				isDate = true
+			case 'j', 'a', 'W', 'w', 'U', 'u', 'V', 'v', 'X', 'x':
+				isDate = isDate || !legacy
 			}
 		}
 		if isTime && isDate {

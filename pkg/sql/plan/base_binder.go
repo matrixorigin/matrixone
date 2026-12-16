@@ -4310,16 +4310,27 @@ func bindFuncExprImplByPlanExpr(ctx context.Context, name string, args []*Expr, 
 			return nil, moerr.NewInvalidArg(ctx, name+" format", args[1])
 		}
 
+		legacy, _ := ctx.Value(legacyStrToDateBindingKey{}).(bool)
 		// A runtime format can contain both date and time, including %f.
 		tp, fsp := types.T_datetime, MaxFsp
+		if legacy {
+			fsp = 0
+			if formatType != types.T_any {
+				tp = types.T_date
+			}
+		}
 		if literal := args[1].GetLit(); literal != nil && !literal.Isnull {
 			format, ok := literal.Value.(*plan.Literal_Sval)
 			if !ok {
 				return nil, moerr.NewInvalidArg(ctx, name+" format", args[1])
 			}
-			tp, fsp = ExtractToDateReturnType(format.Sval)
+			tp, fsp = extractToDateReturnType(format.Sval, legacy)
 		}
-		args = append(args, makeStrToDateResultMarker(tp, int32(fsp)))
+		if legacy {
+			args = append(args, makePlan2DateConstNullExprWithScale(tp, int32(fsp)))
+		} else {
+			args = append(args, makeStrToDateResultMarker(tp, int32(fsp)))
+		}
 	case "unix_timestamp":
 		if len(args) == 1 {
 			if types.T(args[0].Typ.Id).IsMySQLString() {

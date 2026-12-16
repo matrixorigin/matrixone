@@ -85,9 +85,8 @@ func constructCreateTableSQL(
 	includeChecks bool,
 	columnCollations map[string]string,
 ) (string, tree.Statement, error) {
-	// CREATE LIKE and ALTER COPY reconstruct catalog metadata, not display
-	// text. Keep their SQL and parser in ordinary mode independently of
-	// the caller so ordinary-mode spellings keep their original meaning.
+	// ALTER COPY reconstructs catalog metadata in the ordinary mode used
+	// by its internal SQL executor.
 	if columnCollations == nil {
 		columnCollations, _ = declaredColumnCollations(ctx.GetContext(), tableDef)
 	}
@@ -256,6 +255,11 @@ func constructCreateTableSQLWithFormat(
 			if _, supported := textColumnCollationScale(name); name != "" && supported &&
 				supportsColumnCharset(&col.Typ) && !strings.EqualFold(name, redundantCollation) {
 				buf.WriteString(" CHARACTER SET utf8mb4 COLLATE " + name)
+			} else if name == "" && hasExplicitUTF8MB4Bin(&col.Typ) &&
+				savedTableDefault != nil && savedTableDefault.collation != "" {
+				// The type selector is shared by an explicit binary collation
+				// and a charset-only column. Preserve table collation inheritance.
+				buf.WriteString(" CHARACTER SET utf8mb4")
 			} else {
 				buf.WriteString(ColumnCharsetClause(&col.Typ))
 			}

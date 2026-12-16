@@ -908,3 +908,54 @@ func TestStrToDateRuntimeFormatType(t *testing.T) {
 		require.Equal(t, tc.scale, project[0].Typ.Scale)
 	}
 }
+
+func TestTruncatePreservesCharsetOnlyColumnCollation(t *testing.T) {
+	mock := NewMockOptimizer(false)
+	const ddl = "CREATE TABLE charset_only (c VARCHAR(8) CHARACTER SET utf8mb4, b VARCHAR(8) COLLATE utf8mb4_bin) COLLATE=utf8mb4_general_ci"
+	table, err := buildTestCreateTableStmt(mock, ddl)
+	require.NoError(t, err)
+	table.Createsql = ddl
+	const expected = "case col.attname when 'c' then 'utf8mb4_general_ci' when 'b' then 'utf8mb4_bin' else null end"
+	require.Equal(t, expected, showColumnCollationSQL(t.Context(), table))
+	truncateDDL, err := ConstructCreateTableSQLForTruncate(&mock.ctxt, table)
+	require.NoError(t, err)
+	require.Contains(t, truncateDDL, "`c` varchar(8) CHARACTER SET utf8mb4 DEFAULT NULL")
+	replacement, err := buildTestCreateTableStmt(mock, truncateDDL)
+	require.NoError(t, err)
+	replacement.Createsql = truncateDDL
+	require.Equal(t, expected, showColumnCollationSQL(t.Context(), replacement))
+}
+
+func TestCreateTableLikePreservesTextCollation(t *testing.T) {
+	for _, ddl := range []string{
+		"CREATE TABLE collation_source (a VARCHAR(16) COLLATE utf8mb4_general_ci, b VARCHAR(16) COLLATE utf8mb4_unicode_ci, c VARCHAR(16))",
+		"CREATE TABLE collation_source (c VARCHAR(16))",
+		"CREATE TABLE collation_source (c VARCHAR(16) CHARACTER SET utf8mb4) COLLATE=utf8mb4_general_ci",
+	} {
+		t.Run(ddl, func(t *testing.T) {
+			mock := NewMockOptimizer(false)
+			source, err := buildTestCreateTableStmt(mock, ddl)
+			require.NoError(t, err)
+			source.Createsql = ddl
+			mock.ctxt.objects[source.Name] = &plan.ObjectRef{SchemaName: "tpch", ObjName: source.Name}
+			mock.ctxt.tables[source.Name] = source
+			const likeSQL = "CREATE TABLE collation_copy LIKE collation_source"
+			stmt, err := mysql.ParseOne(t.Context(), likeSQL, 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+			p, err := BuildPlan(&rootSQLCompilerContext{MockCompilerContext: &mock.ctxt, rootSQL: likeSQL}, stmt, false)
+			require.NoError(t, err)
+			target := p.GetDdl().GetCreateTable().GetTableDef()
+			for _, def := range target.Defs {
+				for _, prop := range def.GetProperties().GetProperties() {
+					if prop.Key == catalog.SystemRelAttr_CreateSQL {
+						target.Createsql = prop.Value
+					}
+				}
+			}
+			require.NotEmpty(t, target.Createsql)
+			require.NotContains(t, strings.ToLower(target.Createsql), " like ")
+			require.Equal(t, showColumnCollationSQL(t.Context(), source), showColumnCollationSQL(t.Context(), target))
+		})
+	}
+}

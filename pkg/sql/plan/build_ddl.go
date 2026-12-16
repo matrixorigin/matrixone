@@ -141,12 +141,8 @@ func createTableSQLForCatalog(ctx CompilerContext, stmt *tree.CreateTable) strin
 			}()
 			if len(statements) == 1 {
 				if create, ok := statements[0].(*tree.CreateTable); ok && create.IsAsLike {
-					// The rewritten statement contains the source column declarations.
-					for _, def := range stmt.Defs {
-						if col, ok := def.(*tree.ColumnTableDef); ok && columnCollationAttribute(col.Attributes) != "" {
-							return canonicalCreateTableSQL(stmt)
-						}
-					}
+					// Only the rewritten statement carries the source declarations.
+					return canonicalCreateTableSQL(stmt)
 				}
 				return rootSQL
 			}
@@ -1019,16 +1015,11 @@ func buildCreateTable(
 		tableDef.IsTemporary = stmt.Temporary
 
 		// Partition rebuilds replay the canonical SQL, including its CHECKs.
-		// For ordinary LIKE, keep the catalog SQL and structured-copy behavior.
+		// Ordinary LIKE can carry CHECKs as structured metadata.
 		includeChecks := recoveredLegacyChecks || tableDef.Partition != nil
-		_, newStmt, err := constructCreateTableSQL(
-			ctx,
-			tableDef,
-			snapshot,
-			true,
-			cloneStmt,
-			includeChecks,
-			nil,
+		columnCollations, tableDefault := declaredColumnCollations(ctx.GetContext(), tableDef)
+		_, newStmt, err := constructCreateTableSQLWithFormat(
+			ctx, tableDef, snapshot, true, cloneStmt, includeChecks, false, "", columnCollations, &tableDefault, false,
 		)
 		if err != nil {
 			return nil, err
@@ -2257,10 +2248,10 @@ func appendCheckDef(
 	}
 
 	originSQL := formatCheckConstraintExpr(astExpr)
-	checkExpr := inheritBoundSchemaExpr(ctx.GetContext(), inherited[sqlcompat.ToLower(name)], astExpr, originSQL, tableDef.Cols)
+	checkExpr, bindCtx := inheritBoundSchemaExpr(ctx.GetContext(), inherited[sqlcompat.ToLower(name)], astExpr, originSQL, tableDef.Cols, true)
 	if checkExpr == nil {
 		var err error
-		checkExpr, err = bindCheckExpr(ctx.GetContext(), tableDef, originSQL, columnPos)
+		checkExpr, err = bindCheckExpr(bindCtx, tableDef, originSQL, columnPos)
 		if err != nil {
 			return err
 		}
@@ -2338,12 +2329,16 @@ func inheritBoundSchemaExpr(
 	targetAST tree.Expr,
 	targetSQL string,
 	target []*ColDef,
-) *plan.Expr {
+	sameResultType bool,
+) (*plan.Expr, context.Context) {
 	if source.Expr == nil || source.SQL == "" {
-		return nil
+		return nil, ctx
 	}
 	if source.SQL != targetSQL && !schemaExprMatchesSQL(ctx, targetAST, source.SQL) {
-		return nil
+		return nil, ctx
+	}
+	if !sameResultType {
+		return nil, schemaExprRebindContext(ctx, source.Expr)
 	}
 
 	// ALTER can change ordinals while keeping the original SQL. Copy the
@@ -2365,9 +2360,9 @@ func inheritBoundSchemaExpr(
 		ref.ColPos = int32(pos)
 		return nil
 	}); err != nil {
-		return nil
+		return nil, schemaExprRebindContext(ctx, source.Expr)
 	}
-	return expr
+	return expr, ctx
 }
 
 // Compare parsed expressions with quoted identifiers so an identifier such as

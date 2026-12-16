@@ -63,7 +63,7 @@ func TestAlterCopyChangeTracksGeneratedDependencies(t *testing.T) {
 		wantErr              bool
 		preserveGeneratedIdx bool
 	}{
-		{"ALTER TABLE dept ALGORITHM=COPY, CHANGE COLUMN loc loc INT", false, false},
+		{"ALTER TABLE dept ALGORITHM=COPY, CHANGE COLUMN loc loc INT", true, false},
 		{"ALTER TABLE dept ALGORITHM=COPY, CHANGE COLUMN loc renamed VARCHAR(50)", true, false},
 		{"ALTER TABLE dept ALGORITHM=COPY, ADD COLUMN extra INT", false, true},
 	} {

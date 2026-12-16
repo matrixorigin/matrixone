@@ -919,14 +919,14 @@ func buildGeneratedExpr(
 
 	columnName := col.Name.ColName()
 	source := inherited[sqlcompat.ToLower(columnName)]
-	if previous := source.ResultColumn; previous != nil && sameInheritedColumnType(previous.Typ, typ) {
-		expr := inheritBoundSchemaExpr(proc.Ctx, source, genAttr.Expr, originString, existingCols)
-		if expr != nil {
-			if err := checkGeneratedExprReferences(proc.Ctx, expr, colNameOrigin, existingCols, make(map[int32]bool)); err != nil {
-				return nil, err
-			}
-			return &plan.GeneratedCol{Expr: expr, OriginString: originString, IsStored: genAttr.Stored}, nil
+	previous := source.ResultColumn
+	expr, bindCtx := inheritBoundSchemaExpr(proc.Ctx, source, genAttr.Expr, originString, existingCols,
+		previous != nil && sameInheritedColumnType(previous.Typ, typ))
+	if expr != nil {
+		if err := checkGeneratedExprReferences(proc.Ctx, expr, colNameOrigin, existingCols, make(map[int32]bool)); err != nil {
+			return nil, err
 		}
+		return &plan.GeneratedCol{Expr: expr, OriginString: originString, IsStored: genAttr.Stored}, nil
 	}
 
 	// Collect column names and types from existing (non-generated or already-defined generated) columns
@@ -937,7 +937,7 @@ func buildGeneratedExpr(
 		colTypes[i] = c.Typ
 	}
 
-	binder := NewGeneratedColBinder(proc.Ctx, colNames, colTypes)
+	binder := NewGeneratedColBinder(bindCtx, colNames, colTypes)
 	planExpr, err := binder.BindExpr(genAttr.Expr, 0, false)
 	if err != nil {
 		return nil, err

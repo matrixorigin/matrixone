@@ -750,7 +750,7 @@ func exprReferencesColumn(expr *plan.Expr, colName string, cols []*ColDef) bool 
 	}
 	switch e := expr.Expr.(type) {
 	case *plan.Expr_Col:
-		if int(e.Col.ColPos) < len(cols) {
+		if e.Col != nil && e.Col.RelPos == 0 && e.Col.ColPos >= 0 && int(e.Col.ColPos) < len(cols) {
 			return sqlcompat.EqualFold(cols[e.Col.ColPos].Name, colName)
 		}
 	case *plan.Expr_F:
@@ -765,8 +765,8 @@ func exprReferencesColumn(expr *plan.Expr, colName string, cols []*ColDef) bool 
 				return true
 			}
 		}
-	case *plan.Expr_Lit, *plan.Expr_Max, *plan.Expr_Vec:
-		// Leaf nodes – nothing to recurse into.
+	case *plan.Expr_Lit:
+		return exprReferencesColumn(e.Lit.GetSrc(), colName, cols)
 	}
 	return false
 }

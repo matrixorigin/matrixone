@@ -403,7 +403,11 @@ func remapAlterCopyChecks(ctx context.Context, source, target *TableDef, columns
 			return err
 		}
 		if rebind {
-			check.Check = nil
+			var err error
+			check.Check, err = bindCheckExpr(schemaExprRebindContext(ctx, check.Check), target, check.OriginSql, -1)
+			if err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -628,6 +632,9 @@ func buildAlterTable(stmt *tree.AlterTable, ctx CompilerContext) (*Plan, error) 
 		return buildAlterTableInplace(stmt, ctx)
 	}
 
+	if err := checkAlterColumnCheckDependencies(ctx, tableDef, stmt.Options); err != nil {
+		return nil, err
+	}
 	algorithm, err := ResolveAlterTableAlgorithm(ctx.GetContext(), stmt.Options, tableDef)
 	if err != nil {
 		return nil, err
@@ -642,6 +649,49 @@ func buildAlterTable(stmt *tree.AlterTable, ctx CompilerContext) (*Plan, error) 
 	} else {
 		return buildAlterTableInplace(stmt, ctx)
 	}
+}
+
+// CHECK SQL is persisted with the original column names. Reject changes that
+// would make that SQL resolve differently before either ALTER algorithm runs.
+func checkAlterColumnCheckDependencies(ctx CompilerContext, table *TableDef, options []tree.AlterTableOption) error {
+	var checks []*plan.CheckDef
+	for _, option := range options {
+		var name string
+		switch opt := option.(type) {
+		case *tree.AlterTableRenameColumnClause:
+			if opt.OldColumnName.ColName() != opt.NewColumnName.ColName() {
+				name = opt.OldColumnName.ColName()
+			}
+		case *tree.AlterTableChangeColumnClause:
+			if opt.OldColumnName.ColName() != opt.NewColumn.Name.ColName() {
+				name = opt.OldColumnName.ColName()
+			}
+		case *tree.AlterOptionDrop:
+			if opt.Typ == tree.AlterTableDropColumn {
+				name = string(opt.Name)
+			}
+		}
+		if name == "" {
+			continue
+		}
+		if checks == nil {
+			source := *table
+			if err := recoverLegacyChecks(ctx, &source); err != nil {
+				return err
+			}
+			checks = source.Checks
+			if len(checks) == 0 {
+				return nil
+			}
+		}
+		for _, check := range checks {
+			if exprReferencesColumn(check.GetCheck(), name, table.Cols) {
+				return moerr.NewInvalidInputf(ctx.GetContext(),
+					"Cannot rename or drop column '%s': CHECK constraint '%s' depends on it", name, check.Name)
+			}
+		}
+	}
+	return nil
 }
 
 // allowTempTableAlterForIndex returns true if the alter table statement

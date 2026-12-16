@@ -2325,6 +2325,34 @@ func TestReconstructedSchemaPreservesLegacyStrToDate(t *testing.T) {
 			checkMarkers(t, build(t, stmt), "g", 1, tc.inherit)
 		})
 	}
+	t.Run("rebind changed input types", func(t *testing.T) {
+		stmt := parse(t, strings.ReplaceAll(ddl, "VARCHAR(64)", "VARCHAR(128)"))
+		stmt.InheritedChecks = tree.InheritedChecks(source)
+		stmt.InheritedGenerated = tree.InheritedGenerated(source)
+		rebound := build(t, stmt)
+		require.EqualValues(t, 128, rebound.Cols[1].Typ.Width)
+		checkMarkers(t, rebound, "g", 1, true)
+		for _, expr := range []*plan.Expr{rebound.Checks[0].Check, rebound.Cols[2].GeneratedCol.Expr} {
+			require.EqualValues(t, 128, dateCall(t, expr, 1).Args[0].Typ.Width)
+		}
+	})
+	t.Run("alter copy widens checked input", func(t *testing.T) {
+		checked := build(t, parse(t, "CREATE TABLE checked_date (Raw VARCHAR(32), CHECK ("+expr+" = '2024-02-20'))"))
+		dateCall(t, checked.Checks[0].Check, 0).Args[2] = makePlan2DateConstNullExpr(types.T_date)
+		mock.ctxt.objects[checked.Name] = &plan.ObjectRef{SchemaName: "tpch", ObjName: checked.Name}
+		mock.ctxt.tables[checked.Name] = checked
+		p, err := runOneStmt(mock, t, "ALTER TABLE checked_date MODIFY COLUMN raw VARCHAR(64), ALGORITHM=COPY")
+		require.NoError(t, err)
+		alter := p.GetDdl().GetAlterTable()
+		stmt := parse(t, alter.CreateTmpTableSql)
+		stmt.InheritedChecks = tree.InheritedChecks(alter.CopyTableDef)
+		rebound := build(t, stmt)
+		bound := dateCall(t, rebound.Checks[0].Check, 0)
+		require.True(t, bound.Args[2].GetLit().GetIsnull())
+		require.EqualValues(t, 64, bound.Args[0].Typ.Width)
+		require.EqualValues(t, 32, dateCall(t, checked.Checks[0].Check, 0).Args[0].Typ.Width)
+	})
+
 	t.Run("alter copy remaps source and renamed generated column", func(t *testing.T) {
 		source.TblId = 817
 		for i, col := range source.Cols {
@@ -2408,6 +2436,61 @@ func TestAlterCopyCheckRejectsReplacedColumnIdentity(t *testing.T) {
 			_, err = runOneStmt(mock, t, "ALTER TABLE checked_identity "+ddl+", ALGORITHM=COPY")
 			require.ErrorContains(t, err, "CHECK constraint '__mo_chk_1' depends on it")
 			require.Equal(t, []int32{0}, collectRefColPos(source.Checks[0].Check))
+		})
+	}
+}
+
+func TestAlterCheckedColumnDependencies(t *testing.T) {
+	mock := NewMockOptimizer(false)
+	source, err := buildTestCreateTableStmt(mock, "CREATE TABLE checked_column (x INT CHECK (x > 0), padding INT)")
+	require.NoError(t, err)
+	mock.ctxt.objects[source.Name] = &plan.ObjectRef{SchemaName: "tpch", ObjName: source.Name}
+	mock.ctxt.tables[source.Name] = source
+	for _, algorithm := range []string{"INPLACE", "COPY"} {
+		for _, clause := range []string{"RENAME COLUMN x TO y", "CHANGE COLUMN x y INT", "DROP COLUMN x"} {
+			t.Run(algorithm+"/"+clause, func(t *testing.T) {
+				_, err := runOneStmt(mock, t, "ALTER TABLE checked_column "+clause+", ALGORITHM="+algorithm)
+				require.ErrorContains(t, err, "CHECK constraint '__mo_chk_1' depends on it")
+			})
+		}
+	}
+	_, err = runOneStmt(mock, t, "ALTER TABLE checked_column RENAME COLUMN padding TO spare, ALGORITHM=INPLACE")
+	require.NoError(t, err)
+	require.Equal(t, []int32{0}, collectRefColPos(source.Checks[0].Check))
+}
+
+func TestAlterCopyChangeColumnGeneratedDependency(t *testing.T) {
+	for _, domain := range []string{"ENUM", "SET"} {
+		t.Run(domain, func(t *testing.T) {
+			mock := NewMockOptimizer(false)
+			source, err := buildTestCreateTableStmt(mock, "CREATE TABLE generated_domain (x "+domain+"('a','b'), g VARCHAR(8) AS (x) STORED)")
+			require.NoError(t, err)
+			mock.ctxt.objects[source.Name] = &plan.ObjectRef{SchemaName: "tpch", ObjName: source.Name}
+			mock.ctxt.tables[source.Name] = source
+			for _, clause := range []string{"CHANGE COLUMN x x", "MODIFY COLUMN x"} {
+				_, err = runOneStmt(mock, t, "ALTER TABLE generated_domain "+clause+" "+domain+"('b','a'), ALGORITHM=COPY")
+				require.ErrorContains(t, err, "generated column 'g' depends on it")
+			}
+			require.Equal(t, []int32{0}, collectRefColPos(source.Cols[1].GeneratedCol.Expr))
+
+			plain, err := buildTestCreateTableStmt(mock, "CREATE TABLE plain_domain (x "+domain+"('a','b'))")
+			require.NoError(t, err)
+			mock.ctxt.objects[plain.Name] = &plan.ObjectRef{SchemaName: "tpch", ObjName: plain.Name}
+			mock.ctxt.tables[plain.Name] = plain
+			p, err := runOneStmt(mock, t, "ALTER TABLE plain_domain CHANGE COLUMN x x "+domain+"('b','a'), ALGORITHM=COPY")
+			require.NoError(t, err)
+			alter := p.GetDdl().GetAlterTable()
+			replay, err := mysql.ParseOne(t.Context(), alter.CreateTmpTableSql, 1)
+			require.NoError(t, err)
+			defer replay.Free()
+			stmt := replay.(*tree.CreateTable)
+			stmt.InheritedEnumSetTypes = tree.InheritedEnumSetTypes(alter.CopyTableDef)
+			p, err = BuildPlan(&mock.ctxt, stmt, false)
+			require.NoError(t, err)
+			got := p.GetDdl().GetCreateTable().GetTableDef().Cols[0].Typ
+			require.Equal(t, alter.CopyTableDef.Cols[0].Typ.Enumvalues, got.Enumvalues)
+			require.NotEqual(t, plain.Cols[0].Typ.Enumvalues, got.Enumvalues)
+			require.Contains(t, alter.CreateTmpTableSql, "('b','a')")
 		})
 	}
 }
