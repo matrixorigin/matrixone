@@ -5475,14 +5475,7 @@ func (s *Scope) AlterSequence(c *Compile) error {
 	s.ScopeAnalyzer.Start()
 	defer s.ScopeAnalyzer.Stop()
 
-	var values []interface{}
-	var curval string
-	var oldLogicalID uint64
 	qry := s.Plan.GetDdl().GetAlterSequence()
-	// convert the plan's cols to the execution's cols
-	planCols := qry.GetTableDef().GetCols()
-	exeCols := engine.PlanColsToExeCols(planCols)
-
 	// convert the plan's defs to the execution's defs
 	exeDefs, _, err := engine.PlanDefsToExeDefs(qry.GetTableDef())
 	if err != nil {
@@ -5502,92 +5495,76 @@ func (s *Scope) AlterSequence(c *Compile) error {
 		return err
 	}
 
-	var bat *batch.Batch
-	var effDef plan2.AlterSequenceEffectiveDefinition
-	if rel, err := dbSource.Relation(c.proc.Ctx, tblName, nil); err == nil {
-		// The exclusive mo_tables catalog lock fences the row capture and the
-		// drop/recreate below against concurrent ALTER/DROP and allocators
-		// (design §4 D: catalog key before data row). The nested DROP SEQUENCE
-		// re-locks the same key inside this transaction; same-txn re-entry is
-		// compatible (lockservice tryHold re-entry).
-		if err := lockMoTable(c, dbName, tblName, lock.LockMode_Exclusive); err != nil {
+	ctx := c.proc.Ctx
+	rel, err := dbSource.Relation(ctx, tblName, nil)
+	if err != nil {
+		if !moerr.IsMoErrCode(err, moerr.ErrNoSuchTable) {
 			return err
 		}
-		// ALTER SEQUENCE replaces the physical relation but preserves the logical
-		// privilege identity, like ALTER VIEW/TABLE replacement.
-		oldLogicalID = plan2.SnapshotTableID(rel.GetTableDef(c.proc.Ctx))
-		// sequence table exists
-		// get pre sequence table row values
-		ctx := process.ContextWithWarningSink(c.proc.Ctx, c.proc.WarningSink)
-		_values, err := c.proc.GetSessionInfo().SqlHelper.ExecSqlWithCtx(ctx, fmt.Sprintf("select * from `%s`.`%s`", dbName, tblName))
-		if err != nil {
-			return err
-		}
-		if _values == nil {
-			return moerr.NewInternalError(c.proc.Ctx, "Failed to get sequence meta data.")
-		}
-		values = _values[0]
-
-		// get pre curval
-
-		curval = c.proc.GetSessionInfo().SeqCurValues[rel.GetTableID(c.proc.Ctx)]
-		// Compute the replacement row and the validated effective definition
-		// BEFORE the drop+create, so the catalog CREATE text below derives
-		// from the same computation that persists the row (#30679;
-		// v12-review F2). The plan-time synthesis only knows the clauses the
-		// ALTER itself named.
-		bat, effDef, err = makeSequenceAlterBatch(c.proc.Ctx, c.stmt.(*tree.AlterSequence), qry.GetTableDef(), c.proc, values, curval)
-		if err != nil {
-			return err
-		}
-		defer func() {
-			if bat != nil {
-				bat.Clean(c.proc.Mp())
-			}
-		}()
-		for _, def := range exeDefs {
-			props, ok := def.(*engine.PropertiesDef)
-			if !ok {
-				continue
-			}
-			for i := range props.Properties {
-				if props.Properties[i].Key == catalog.SystemRelAttr_CreateSQL {
-					props.Properties[i].Value = plan2.AlterSequenceEffectiveCreateSQL(dbName, tblName, effDef)
-				}
-			}
-		}
-		// dorp the pre sequence
-		if err = c.runSqlWithOptions(
-			fmt.Sprintf("DROP SEQUENCE %s", quoteAlterCopyTableName(dbName, tblName)),
-			executor.StatementOption{}.WithDisableLog().WithIgnoreForeignKey(),
-		); err != nil {
-			return err
-		}
-	} else {
-		// sequence table not exists
 		if qry.GetIfExists() {
 			return nil
 		}
-		return moerr.NewInternalErrorf(c.proc.Ctx, "sequence %s not exists", tblName)
+		return moerr.NewNoSuchSequence(ctx, dbName, tblName)
 	}
-
+	// Fence the generation before reading its definition and position.
+	if err := lockMoTable(c, dbName, tblName, lock.LockMode_Exclusive); err != nil {
+		return err
+	}
+	if err := function.RequireSequenceRel(ctx, rel); err != nil {
+		return err
+	}
+	oldDef := rel.GetTableDef(ctx)
+	if len(oldDef.GetCols()) == 0 || oldDef.Cols[0] == nil {
+		return moerr.NewInternalError(ctx, "missing sequence value column")
+	}
+	oldLogicalID := plan2.SnapshotTableID(oldDef)
+	cols := qry.GetTableDef().GetCols()
+	if len(cols) == 0 {
+		cols = plan2.SequenceColumns(oldDef.Cols[0].Typ)
+	}
+	exeCols := engine.PlanColsToExeCols(cols)
+	values, err := function.ReadSequenceForUpdate(c.proc, dbName, tblName)
+	if err != nil {
+		return err
+	}
+	// Validate before replacing the relation. The catalog CREATE text and
+	// stored row must describe the same effective definition.
+	bat, effDef, err := makeSequenceAlterBatch(ctx, c.stmt.(*tree.AlterSequence), plan2.MakeTypeByPlan2Type(cols[0].Typ), c.proc, values)
+	if err != nil {
+		return err
+	}
+	defer bat.Clean(c.proc.Mp())
+	for _, def := range exeDefs {
+		props, ok := def.(*engine.PropertiesDef)
+		if !ok {
+			continue
+		}
+		for i := range props.Properties {
+			if props.Properties[i].Key == catalog.SystemRelAttr_CreateSQL {
+				props.Properties[i].Value = plan2.AlterSequenceEffectiveCreateSQL(dbName, tblName, effDef)
+			}
+		}
+	}
+	if err = c.runSqlWithOptions(
+		fmt.Sprintf("DROP SEQUENCE %s", quoteAlterCopyTableName(dbName, tblName)),
+		executor.StatementOption{}.WithDisableLog().WithIgnoreForeignKey(),
+	); err != nil {
+		return err
+	}
 	createCtx := context.WithValue(c.proc.Ctx, defines.SqlKey{}, c.sql)
 	createCtx = context.WithValue(createCtx, defines.LogicalIdKey{}, oldLogicalID)
 	if err := dbSource.Create(createCtx, tblName, append(exeCols, exeDefs...)); err != nil {
 		return err
 	}
 
-	//Init the only row of sequence.
-	if rel, err := dbSource.Relation(c.proc.Ctx, tblName, nil); err == nil {
-		if rel == nil {
-			return moerr.NewLockTableNotFound(c.proc.Ctx)
-		}
-		err = rel.Write(c.proc.Ctx, bat, plan2.Sequence_cols_name)
-		if err != nil {
-			return err
-		}
+	rel, err = dbSource.Relation(ctx, tblName, nil)
+	if err != nil {
+		return err
 	}
-	return nil
+	if rel == nil {
+		return moerr.NewLockTableNotFound(ctx)
+	}
+	return rel.Write(ctx, bat, plan2.Sequence_cols_name)
 }
 
 // RestoreCloneReceipt identifies the source generation bound by the clone plan.
@@ -5803,10 +5780,10 @@ last_seq_num | min_value| max_value| start_value| increment_value| cycle| is_cal
 // definition in canonical-clause form — the same computation the persisted
 // row comes from, so the catalog CREATE text can never drift from the row
 // (#30679; v12-review F2).
-func makeAlterSequenceArm[T constraints.Integer](ctx context.Context, stmt *tree.AlterSequence, result []interface{}, curval string,
+func makeAlterSequenceArm[T constraints.Integer](ctx context.Context, stmt *tree.AlterSequence, result []interface{},
 	vecs []*vector.Vector, typ types.Type, proc *process.Process) (plan2.AlterSequenceEffectiveDefinition, error) {
 	var def plan2.AlterSequenceEffectiveDefinition
-	lastV, incr, minV, maxV, startN, cycle, isCalled, err := makeAlterSequenceParam[T](ctx, stmt, result, curval)
+	lastV, incr, minV, maxV, startN, cycle, isCalled, err := makeAlterSequenceParam[T](ctx, stmt, result)
 	if err != nil {
 		return def, err
 	}
@@ -5825,29 +5802,27 @@ func makeAlterSequenceArm[T constraints.Integer](ctx context.Context, stmt *tree
 	return def, nil
 }
 
-func makeSequenceAlterBatch(ctx context.Context, stmt *tree.AlterSequence, tableDef *plan.TableDef, proc *process.Process, result []interface{}, curval string) (*batch.Batch, plan2.AlterSequenceEffectiveDefinition, error) {
+func makeSequenceAlterBatch(ctx context.Context, stmt *tree.AlterSequence, typ types.Type, proc *process.Process, result []interface{}) (*batch.Batch, plan2.AlterSequenceEffectiveDefinition, error) {
 	var def plan2.AlterSequenceEffectiveDefinition
 	var bat batch.Batch
 	bat.SetRowCount(1)
 
-	// typ is sequenece's type now
-	typ := plan2.MakeTypeByPlan2Type(tableDef.Cols[0].Typ)
 	vecs := make([]*vector.Vector, len(plan2.Sequence_cols_name))
 
 	var err error
 	switch typ.Oid {
 	case types.T_int16:
-		def, err = makeAlterSequenceArm[int16](ctx, stmt, result, curval, vecs, typ, proc)
+		def, err = makeAlterSequenceArm[int16](ctx, stmt, result, vecs, typ, proc)
 	case types.T_int32:
-		def, err = makeAlterSequenceArm[int32](ctx, stmt, result, curval, vecs, typ, proc)
+		def, err = makeAlterSequenceArm[int32](ctx, stmt, result, vecs, typ, proc)
 	case types.T_int64:
-		def, err = makeAlterSequenceArm[int64](ctx, stmt, result, curval, vecs, typ, proc)
+		def, err = makeAlterSequenceArm[int64](ctx, stmt, result, vecs, typ, proc)
 	case types.T_uint16:
-		def, err = makeAlterSequenceArm[uint16](ctx, stmt, result, curval, vecs, typ, proc)
+		def, err = makeAlterSequenceArm[uint16](ctx, stmt, result, vecs, typ, proc)
 	case types.T_uint32:
-		def, err = makeAlterSequenceArm[uint32](ctx, stmt, result, curval, vecs, typ, proc)
+		def, err = makeAlterSequenceArm[uint32](ctx, stmt, result, vecs, typ, proc)
 	case types.T_uint64:
-		def, err = makeAlterSequenceArm[uint64](ctx, stmt, result, curval, vecs, typ, proc)
+		def, err = makeAlterSequenceArm[uint64](ctx, stmt, result, vecs, typ, proc)
 	default:
 		err = moerr.NewNotSupported(ctx, "Unsupported type for sequence")
 	}
@@ -6175,17 +6150,9 @@ func makeSequenceParam[T constraints.Integer](ctx context.Context, stmt *tree.Cr
 	return incrNum, minValue, maxValue, startNum, nil
 }
 
-func makeAlterSequenceParam[T constraints.Integer](ctx context.Context, stmt *tree.AlterSequence, result []interface{}, curval string) (T, int64, T, T, T, bool, bool, error) {
-	var minValue, maxValue, startNum, lastNum T
-	var incrNum int64
-	var cycle bool
-	var isCalled bool
-
-	if incr, ok := result[4].(int64); ok {
-		incrNum = incr
-	}
-
-	// if alter increment value
+func makeAlterSequenceParam[T constraints.Integer](ctx context.Context, stmt *tree.AlterSequence, result []interface{}) (T, int64, T, T, T, bool, bool, error) {
+	var minValue, maxValue T
+	incrNum := result[4].(int64)
 	if stmt.IncrementBy != nil {
 		switch stmt.IncrementBy.Num.(type) {
 		case uint64:
@@ -6197,9 +6164,8 @@ func makeAlterSequenceParam[T constraints.Integer](ctx context.Context, stmt *tr
 		return 0, 0, 0, 0, 0, false, false, moerr.NewInvalidInput(ctx, "Incr value for sequence must not be 0")
 	}
 
-	_, sameType := result[0].(T)
 	preLastSeqNum, positionRange, positionErr := getStoredSequenceValue[T](ctx, "LASTVALUE", result[0])
-	preIsCalled, _ := result[6].(bool)
+	preIsCalled := result[6].(bool)
 	if positionErr != nil && stmt.StartWith == nil {
 		return 0, 0, 0, 0, 0, false, false, positionErr
 	}
@@ -6222,123 +6188,39 @@ func makeAlterSequenceParam[T constraints.Integer](ctx context.Context, stmt *tr
 	if err != nil {
 		return 0, 0, 0, 0, 0, false, false, err
 	}
-	if sameType {
-		maxValue = alterEffectiveMaxBound(maxValue)
+	cycle := result[5].(bool)
+	if stmt.Cycle != nil {
+		cycle = stmt.Cycle.Cycle
 	}
 
-	// Cycle state of the final definition first: a declared override wins,
-	// otherwise the stored state is preserved. The never-issued guard below
-	// needs the final cycle state, so it is computed before the arms.
-	preCycle := result[5]
-	if preCycleVal, ok := preCycle.(bool); ok {
-		if stmt.Cycle != nil {
-			cycle = stmt.Cycle.Cycle
-		} else {
-			cycle = preCycleVal
-		}
-	}
-
+	// ALTER never issues a value. Only NEXTVAL advances the stored position,
+	// checks exhaustion and wraps a cycling sequence.
+	lastNum, startNum, isCalled := preLastSeqNum, preLastSeqNum, preIsCalled
 	if stmt.StartWith != nil {
-		// START WITH follows a direction-aware restart rule (#30679): the
-		// effective increment (possibly replaced by this statement) fixes the
-		// direction, and a start strictly ahead of the stored position
-		// (ascending n > f, descending n < f) restarts the sequence. The
-		// restart is persisted in the row, so the next NEXTVAL in every
-		// session returns exactly n; the altering session's curval cache is
-		// irrelevant here.
-		startVal, startValErr := getSequenceValue[T](ctx, "STARTVALUE", stmt.StartWith.Minus, stmt.StartWith.Num)
-		if startValErr != nil {
-			return 0, 0, 0, 0, 0, false, false, startValErr
+		start, err := getSequenceValue[T](ctx, "STARTVALUE", stmt.StartWith.Minus, stmt.StartWith.Num)
+		if err != nil {
+			return 0, 0, 0, 0, 0, false, false, err
 		}
+		// Validate the requested start before clamping to an issued position.
+		if err := valueCheckOut(maxValue, minValue, start, ctx); err != nil {
+			return 0, 0, 0, 0, 0, false, false, err
+		}
+		ahead := (incrNum > 0 && start > preLastSeqNum) || (incrNum < 0 && start < preLastSeqNum)
 		if positionErr != nil {
-			// A valid start is ahead of a position below the target range
-			// when ascending, or above the target range when descending.
-			// An unissued position outside the range can always restart.
-			ahead := (incrNum > 0 && positionRange < 0) || (incrNum < 0 && positionRange > 0)
+			ahead = (incrNum > 0 && positionRange < 0) || (incrNum < 0 && positionRange > 0)
 			if positionRange == 0 || (preIsCalled && !ahead) {
 				return 0, 0, 0, 0, 0, false, false, positionErr
 			}
 		}
-		startNum = startVal
-		if positionErr != nil || (incrNum > 0 && startNum > preLastSeqNum) || (incrNum < 0 && startNum < preLastSeqNum) {
-			lastNum = startNum
-			isCalled = false
-		} else {
-			// A start at or behind the stored position keeps the position;
-			// only the recorded start boundary moves, so a consumed range is
-			// never re-entered. For an issued sequence the boundary clamps to
-			// the direction-aware frontier (ascending max(n, f), descending
-			// min(n, f)). A never-issued sequence (is_called=false) has an
-			// empty consumed range, so the declared start itself is the
-			// boundary and is recorded unclamped; M2 then validates it
-			// against the final bounds. This keeps wholesale-redefinition
-			// ALTERs on fresh sequences (flip increment, tighten MIN/MAX and
-			// START WITH in one statement) legal instead of spuriously
-			// rejecting on the stale start (#27049 clone preserves them).
-			lastNum = preLastSeqNum
-			isCalled = preIsCalled
-			if preIsCalled {
-				if incrNum > 0 && startNum < preLastSeqNum {
-					startNum = preLastSeqNum
-				} else if incrNum < 0 && startNum > preLastSeqNum {
-					startNum = preLastSeqNum
-				}
-			} else if preLastSeqNum < minValue || preLastSeqNum > maxValue {
-				// The kept pending value lies outside the final bounds.
-				// An uncalled sequence emits the stored last value as-is
-				// (the uncalled arm of the emission engine applies no
-				// wrap), so keeping it would let the next NEXTVAL return a
-				// value the tightened definition no longer admits — for
-				// CYCLE too: the wrap only applies to emissions after the
-				// first one. Restart at the declared start instead, exactly
-				// as the NO CYCLE arm did. The declared start still passes
-				// the final-state validation below, which rejects the whole
-				// ALTER atomically when it is itself out of bounds, and
-				// wholesale-redefinition ALTERs (#27049 clone) stay legal
-				// because a legal definition supplies an in-range start.
-				lastNum = startNum
-				isCalled = false
-			}
+		switch {
+		case ahead || positionErr != nil || (!preIsCalled && (preLastSeqNum < minValue || preLastSeqNum > maxValue)):
+			lastNum, startNum, isCalled = start, start, false
+		case !preIsCalled:
+			// A pending value still in range is retained until first use.
+			startNum = start
 		}
-	} else if sameType && len(curval) != 0 {
-		// Keep the legacy same-type ALTER behavior.
-		startNum = preLastSeqNum
-		lastNum = preLastSeqNum + T(incrNum)
-	} else {
-		// A type change preserves the stored frontier regardless of which
-		// session performs it. NEXTVAL applies the increment and cycle
-		// rules in the target domain. Same-type ALTERs without a cached
-		// curval also keep the persisted is_called flag (#30371).
-		startNum = preLastSeqNum
-		lastNum = preLastSeqNum
-		isCalled = preIsCalled
 	}
-
 	return lastNum, incrNum, minValue, maxValue, startNum, cycle, isCalled, nil
-}
-
-// alterEffectiveMaxBound preserves the legacy same-type ALTER behavior
-// of normalizing negative signed maxima.
-func alterEffectiveMaxBound[T constraints.Integer](maxV T) T {
-	if maxV >= 0 {
-		return maxV
-	}
-	// The kind maxima come from variables, not constant expressions:
-	// converting a constant to the type parameter T would require it to be
-	// representable in every integer kind of the constraint (int8 included),
-	// while a typed variable converts freely to any integer instantiation.
-	switch any(maxV).(type) {
-	case int16:
-		var v int16 = math.MaxInt16
-		return T(v)
-	case int32:
-		var v int32 = math.MaxInt32
-		return T(v)
-	case int64:
-		var v int64 = math.MaxInt64
-		return T(v)
-	}
-	return maxV
 }
 
 // Checkout values.
