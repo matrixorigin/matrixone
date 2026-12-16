@@ -2518,7 +2518,6 @@ function prebuilt_race_package_is_high_footprint(){
             ;;
         github.com/matrixorigin/matrixone/pkg/tests/arrowload|\
         github.com/matrixorigin/matrixone/pkg/tests/dml|\
-        github.com/matrixorigin/matrixone/pkg/tests/issues/isolated/correlatedexists|\
         github.com/matrixorigin/matrixone/pkg/tests/partition|\
         github.com/matrixorigin/matrixone/pkg/tests/shard|\
         github.com/matrixorigin/matrixone/pkg/tests/sqlintegration/multicn|\
