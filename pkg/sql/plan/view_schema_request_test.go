@@ -2229,3 +2229,60 @@ func TestGeneratedShowSelectHelpersEdges(t *testing.T) {
 		}},
 	}}))
 }
+
+func TestUpdateAndDeleteSkipWriteTargetQueryRootAuthorization(t *testing.T) {
+	f := newViewSchemaTestFixture(t)
+	f.addView(t, "root_v", "select n_name from nation")
+
+	var authorized []string
+	r := NewViewSchemaRequest(t.Context(), viewSchemaTestProvider(func(openCtx context.Context) (*ViewSchemaBinding, error) {
+		binding, err := f.provider(openCtx)
+		if err != nil {
+			return nil, err
+		}
+		origAuth := binding.Authorize
+		binding.Authorize = func(authCtx context.Context, database, name string, snapshot *Snapshot) error {
+			authorized = append(authorized, database+"."+name)
+			if origAuth != nil {
+				return origAuth(authCtx, database, name, snapshot)
+			}
+			return nil
+		}
+		return binding, nil
+	}))
+	defer r.Close()
+
+	for _, tc := range []struct {
+		name     string
+		sql      string
+		wantAuth []string
+	}{
+		{
+			name:     "update target skipped while view predicate authorized",
+			sql:      "update tpch.nation set n_name = 'x' where exists (select 1 from tpch.root_v)",
+			wantAuth: []string{"tpch.root_v"},
+		},
+		{
+			name:     "delete target skipped while view predicate authorized",
+			sql:      "delete from tpch.nation where exists (select 1 from tpch.root_v)",
+			wantAuth: []string{"tpch.root_v"},
+		},
+		{
+			name:     "subquery read table still authorized",
+			sql:      "update tpch.nation set n_name = 'x' where n_regionkey in (select r_regionkey from tpch.region) and exists (select 1 from tpch.root_v)",
+			wantAuth: []string{"tpch.region", "tpch.root_v"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			authorized = nil
+			stmt, err := mysql.ParseOne(t.Context(), tc.sql, 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+
+			p, err := r.BuildPlan(stmt, false)
+			require.NoError(t, err)
+			require.NotNil(t, p)
+			require.Equal(t, tc.wantAuth, authorized)
+		})
+	}
+}

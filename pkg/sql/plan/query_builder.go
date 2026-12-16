@@ -11190,6 +11190,7 @@ func storeNumericTableProjectionTargetsWithMerge(
 
 type numericProjectionSourceInfo struct {
 	source                        *tree.Select
+	sourceTable                   *tree.TableName
 	sourceName                    string
 	sourceSchema                  string
 	deferMetadata                 bool
@@ -11213,7 +11214,7 @@ func numericPhysicalTableVisibleCols(builder *QueryBuilder, source numericProjec
 	if schema == "" {
 		schema = builder.compCtx.DefaultDatabase()
 	}
-	if state, _ := builder.GetContext().Value(viewSchemaContextKey{}).(*viewSchemaDerivation); state != nil && state.planning && state.depth == 0 {
+	if state, _ := builder.GetContext().Value(viewSchemaContextKey{}).(*viewSchemaDerivation); state != nil && state.planning && state.depth == 0 && !skipViewRootAuthorization(builder.GetContext()) && !builder.isDMLWriteTarget(source.sourceTable) {
 		// This optional name/type probe can run before buildTable, including
 		// for a plain prepared SELECT. It is still a user-root catalog read.
 		if err := state.authorizeRoot(schema, source.sourceName, ctx.snapshot); err != nil {
@@ -11282,7 +11283,7 @@ func collectNumericProjectionSources(
 			alias = sourceName
 		}
 		return []numericProjectionSourceInfo{{
-			sourceName: sourceName, sourceSchema: string(expr.SchemaName), alias: alias, aliasCols: aliasCols,
+			sourceTable: expr, sourceName: sourceName, sourceSchema: string(expr.SchemaName), alias: alias, aliasCols: aliasCols,
 			deferMetadata: expr.AtTsExpr != nil,
 		}}
 	default:
@@ -17842,7 +17843,7 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 			snapshot = ctx.snapshot
 		}
 
-		if state, _ := builder.GetContext().Value(viewSchemaContextKey{}).(*viewSchemaDerivation); state != nil && state.planning && state.depth == 0 && !skipViewRootAuthorization(builder.GetContext()) {
+		if state, _ := builder.GetContext().Value(viewSchemaContextKey{}).(*viewSchemaDerivation); state != nil && state.planning && state.depth == 0 && !skipViewRootAuthorization(builder.GetContext()) && !builder.isDMLWriteTarget(tbl) {
 			// Root visibility precedes database/publication metadata probes too.
 			// Nested source execution privileges remain in ViewReferences.
 			// Authorization can run catalog SQL. As in Describe, give it the
@@ -19458,6 +19459,51 @@ func (builder *QueryBuilder) checkExprCanPushdown(expr *Expr, node *Node) bool {
 			}
 		}
 		return false
+	}
+}
+
+func (builder *QueryBuilder) isDMLWriteTarget(tbl *tree.TableName) bool {
+	if builder == nil || tbl == nil || len(builder.dmlWriteTargets) == 0 {
+		return false
+	}
+	_, ok := builder.dmlWriteTargets[tbl]
+	return ok
+}
+
+func (builder *QueryBuilder) markDMLWriteTargets(tables tree.TableExprs) func() {
+	if builder == nil || len(tables) == 0 {
+		return func() {}
+	}
+	prev := builder.dmlWriteTargets
+	next := make(map[*tree.TableName]struct{}, len(tables))
+	for k := range prev {
+		next[k] = struct{}{}
+	}
+	var collect func(tree.TableExpr)
+	collect = func(expr tree.TableExpr) {
+		for expr != nil {
+			switch node := expr.(type) {
+			case *tree.TableName:
+				next[node] = struct{}{}
+				return
+			case *tree.AliasedTableExpr:
+				expr = node.Expr
+			case *tree.ParenTableExpr:
+				expr = node.Expr
+			case *tree.JoinTableExpr:
+				collect(node.Left)
+				expr = node.Right
+			default:
+				return
+			}
+		}
+	}
+	for _, tbl := range tables {
+		collect(tbl)
+	}
+	builder.dmlWriteTargets = next
+	return func() {
+		builder.dmlWriteTargets = prev
 	}
 }
 

@@ -421,6 +421,7 @@ type QueryBuilder struct {
 	graphNames        map[*tree.AliasedTableExpr]string
 	dmlRewriteTargets map[*tree.TableName]*dmlTargetRewrite
 	dmlRewriteFilters map[int32]struct{}
+	dmlWriteTargets   map[*tree.TableName]struct{}
 	// syntheticPageSelects marks the exact *tree.Select nodes the ordinary
 	// pagination wrap generated as internal page stages: pointer identity of
 	// the generated page owner, not any alias spelling or shared flag.

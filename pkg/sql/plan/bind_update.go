@@ -763,6 +763,7 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext,
 	previousScope := builder.updateTargetScope
 	builder.updateTargetScope = targetScope
 	defer func() { builder.updateTargetScope = previousScope }()
+	defer builder.markDMLWriteTargets(stmt.Tables)()
 	lastNodeID, err := builder.bindSelect(selectAst, bindCtx, false)
 	if err != nil {
 		return 0, err

@@ -109,6 +109,14 @@ v  𝄀
 v2  𝄀
 v_empty  𝄀
 v_star
+CREATE ROLE r_view_upd;
+CREATE USER u_view_upd IDENTIFIED BY '111' DEFAULT ROLE r_view_upd;
+GRANT UPDATE ON TABLE app.sink TO r_view_upd;
+GRANT SELECT ON VIEW app.v TO r_view_upd;
+UPDATE app.sink SET a = 2 WHERE EXISTS (SELECT 1 FROM app.v);
+SELECT a, b FROM app.sink ORDER BY a;
+➤ a[4,32,0]  ¦  b[12,50,0]  𝄀
+2  ¦  hello
 DROP ACCOUNT bvt_view_mode_acc;
 DROP PUBLICATION bvt_view_mode_pub;
 DROP DATABASE bvt_view_mode_pub_db;

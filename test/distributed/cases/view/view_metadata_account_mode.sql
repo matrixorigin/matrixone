@@ -77,6 +77,18 @@ GRANT ALL ON TABLE app.t TO r_view_user;
 SELECT t.a FROM app.t AS t JOIN app.v AS v ON t.a = v.a;
 SHOW TABLES FROM app WHERE EXISTS (SELECT 1 FROM app.v);
 
+-- @session:id=1&user=bvt_view_mode_acc:root&password=111
+CREATE ROLE r_view_upd;
+CREATE USER u_view_upd IDENTIFIED BY '111' DEFAULT ROLE r_view_upd;
+GRANT UPDATE ON TABLE app.sink TO r_view_upd;
+GRANT SELECT ON VIEW app.v TO r_view_upd;
+
+-- @session:id=3&user=bvt_view_mode_acc:u_view_upd:r_view_upd&password=111
+UPDATE app.sink SET a = 2 WHERE EXISTS (SELECT 1 FROM app.v);
+
+-- @session:id=1&user=bvt_view_mode_acc:root&password=111
+SELECT a, b FROM app.sink ORDER BY a;
+
 -- @session
 DROP ACCOUNT bvt_view_mode_acc;
 DROP PUBLICATION bvt_view_mode_pub;
