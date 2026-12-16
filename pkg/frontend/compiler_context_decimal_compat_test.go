@@ -15,8 +15,11 @@
 package frontend
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
 	"os"
+	"sync"
 	"testing"
 
 	"github.com/gogo/protobuf/proto"
@@ -281,6 +284,84 @@ func TestDataBranchSchemaNormalizesPersistedDecimalCoercions(t *testing.T) {
 				require.Equal(t, wire, after, "engine TableDef must stay unchanged")
 			}
 		})
+	}
+}
+
+func TestConcurrentGeneratedDecimalResolution(t *testing.T) {
+	data, err := os.ReadFile("../sql/plan/testdata/legacy_decimal_catalog_bf93e48cd3.json")
+	require.NoError(t, err)
+	var fixtures map[string][]byte
+	require.NoError(t, json.Unmarshal(data, &fixtures))
+	raw := new(pbplan.TableDef)
+	require.NoError(t, raw.Unmarshal(fixtures["old_greatest"]))
+	wire, err := raw.Marshal()
+	require.NoError(t, err)
+
+	start := make(chan struct{})
+	var readers sync.WaitGroup
+	var shells [2]*pbplan.TableDef
+	var resolveErrors [2]error
+	for i := range shells {
+		readers.Go(func() {
+			<-start
+			shells[i], resolveErrors[i] = dataBranchPlannerTableDef(t.Context(), raw)
+		})
+	}
+	var concurrentWire []byte
+	var readErr error
+	readers.Go(func() {
+		<-start
+		for range 32 {
+			concurrentWire, readErr = raw.Marshal()
+			if readErr != nil || !bytes.Equal(concurrentWire, wire) {
+				return
+			}
+		}
+	})
+	close(start)
+	readers.Wait()
+	require.NoError(t, readErr)
+	require.Equal(t, wire, concurrentWire)
+	require.NotSame(t, shells[0], shells[1])
+	for i, shell := range shells {
+		require.NoError(t, resolveErrors[i])
+		require.NotSame(t, raw.Cols[3].GeneratedCol, shell.Cols[3].GeneratedCol)
+		normalized := shell.Cols[3].GeneratedCol
+		require.NoError(t, plan2.MigrateLegacyCatalogTableDef(t.Context(), shell))
+		require.Same(t, normalized, shell.Cols[3].GeneratedCol)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	discarded, err := dataBranchPlannerTableDef(ctx, raw)
+	require.ErrorIs(t, err, context.Canceled)
+	require.Nil(t, discarded)
+	after, err := raw.Marshal()
+	require.NoError(t, err)
+	require.Equal(t, wire, after)
+}
+
+func TestDataBranchGeneratedDecimalMembership(t *testing.T) {
+	build := func(expr string) *pbplan.TableDef {
+		t.Helper()
+		sql := "create table t(id int primary key, d decimal(4,2), e decimal(4,2), g bool generated always as (" + expr + ") stored)"
+		stmts, err := mysql.Parse(t.Context(), sql, 1)
+		require.NoError(t, err)
+		defer stmts[0].Free()
+		p, err := plan2.BuildPlan(plan2.NewMockOptimizer(false).CurrentContext(), stmts[0], false)
+		require.NoError(t, err)
+		return p.GetDdl().GetCreateTable().GetTableDef()
+	}
+	for _, tc := range []struct{ fresh, split, different string }{
+		{"d in (5, 2147483648, 500, NULL)", "d in (5, NULL) or d = 500 or d = 2147483648", "d in (5, NULL) or e = 500 or d = 2147483648"},
+		{"d not in (5, 2147483648, 500, NULL)", "d not in (5, NULL) and d <> 500 and d <> 2147483648", "d not in (5, NULL) and d <> 501 and d <> 2147483648"},
+	} {
+		fresh, split, different := build(tc.fresh), build(tc.split), build(tc.different)
+		for _, endpoints := range [][2]*pbplan.TableDef{{fresh, split}, {split, fresh}} {
+			_, _, _, err := checkSchemaCompatibility(endpoints[0], endpoints[1])
+			require.NoError(t, err)
+		}
+		_, _, _, err := checkSchemaCompatibility(fresh, different)
+		require.ErrorContains(t, err, "different generated definitions")
 	}
 }
 

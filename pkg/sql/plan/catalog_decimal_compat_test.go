@@ -245,7 +245,7 @@ func TestPersistedDecimalMigrationPreservesDeclaredAndExplicitCasts(t *testing.T
 		for _, i := range []uint64{9, tooWide, math.MaxInt64} {
 			_, err = evalLegacyDecimalExpr(t, owned, ownedRoot, i)
 			requireDecimalWidthError(t, err)
-			require.Contains(t, err.Error(), "Decimal64(1,0)", "i=%d", i)
+			require.Contains(t, err.Error(), "DECIMAL(1,0)", "i=%d", i)
 		}
 	})
 
@@ -461,11 +461,16 @@ func TestPersistedGreatestKeepsDeclaredAndExplicitCasts(t *testing.T) {
 		ownedWire, err := root.Marshal()
 		require.NoError(t, err)
 		require.Equal(t, freshWire, ownedWire, "the migrated tree is the fresh head binding")
-		for _, b := range []uint64{0, 99, 100, 255} {
-			want, wantErr := evalBitDecimalExpr(t, fresh, bitDecimalFixtureExpr(fresh), b, "12.34")
-			got, err := evalBitDecimalExpr(t, owned, root, b, "12.34")
-			require.Equal(t, wantErr, err, "b=%d", b)
-			require.Equal(t, want, got, "b=%d", b)
+		for _, def := range []*pb.TableDef{owned, fresh} {
+			for b, want := range map[uint64]string{0: "12.34", 99: "99.00"} {
+				got, err := evalBitDecimalExpr(t, def, bitDecimalFixtureExpr(def), b, "12.34")
+				require.NoError(t, err)
+				require.Equal(t, want, got)
+			}
+			for _, b := range []uint64{100, 255} {
+				_, err := evalBitDecimalExpr(t, def, bitDecimalFixtureExpr(def), b, "12.34")
+				requireDecimalWidthError(t, err)
+			}
 		}
 	})
 

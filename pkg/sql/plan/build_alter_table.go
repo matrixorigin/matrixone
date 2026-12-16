@@ -178,12 +178,25 @@ func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext) (*Plan, er
 	}
 
 	var snapshot *Snapshot
-	_, tableDef, err := cctx.Resolve(schemaName, tableName, snapshot)
+	var tableDef *TableDef
+	var err error
+	if resolver, ok := cctx.(interface {
+		ResolveForAlterCopy(string, string) (*ObjectRef, *TableDef, error)
+	}); ok {
+		_, tableDef, err = resolver.ResolveForAlterCopy(schemaName, tableName)
+	} else {
+		_, tableDef, err = cctx.Resolve(schemaName, tableName, snapshot)
+		tableDef = CloneTableDefForPlan(tableDef, true)
+	}
 	if err != nil {
 		return nil, err
 	}
 	if tableDef == nil {
 		return nil, moerr.NewNoSuchTable(ctx, schemaName, tableName)
+	}
+	storedCols := tableDef.Cols
+	if err := MigrateLegacyCatalogTableDef(ctx, tableDef); err != nil {
+		return nil, err
 	}
 
 	isClusterTable := util.TableIsClusterTable(tableDef.GetTableType())
@@ -201,6 +214,14 @@ func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext) (*Plan, er
 		return nil, err
 	}
 	alterTableCtx := initAlterTableContext(tableDef, copyTableDef, schemaName)
+	for i, col := range tableDef.Cols {
+		if col.GetGeneratedCol() != storedCols[i].GetGeneratedCol() {
+			if alterTableCtx.recomputeGenerated == nil {
+				alterTableCtx.recomputeGenerated = make(map[string]bool)
+			}
+			alterTableCtx.recomputeGenerated[col.Name] = true
+		}
+	}
 
 	// 3. check alter_option list
 	// set name for anonymous foreign key.
@@ -393,6 +414,7 @@ func buildAlterInsertDataSQL(
 const UnKnownColId uint64 = math.MaxUint64
 
 type AlterTableContext struct {
+	recomputeGenerated map[string]bool
 	// key   --> Copy table column name, letter case: lower
 	// value --> Original table column name
 	alterColMap     map[string]selectExpr

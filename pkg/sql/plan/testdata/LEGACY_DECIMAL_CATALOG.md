@@ -15,18 +15,43 @@ catalog.
 
 ## Upgrading tables with out-of-range legacy values
 
-The upgrade keeps historical rows readable. New writes must fit the declared
-precision, including writes that apply a legacy default or recompute a
-generated column. Before a COPY migration, inspect stored values, defaults
-and generated expressions against the target precision. For example, remediate
-a stored `10` and `DEFAULT 10` on a `DECIMAL(1,0)` column by choosing an
-in-range value for the row and changing the default. For generated columns,
-correct the source values or widen the declaration to fit the intended result.
-Verify the resulting definition and rows after COPY and after restart.
+Same-type COPY preserves historical coefficients in unmodified columns and can
+keep an out-of-range folded default. A subsequent INSERT that applies that
+default fails with 20301. For example, replace a stored `10` and `DEFAULT 10`
+in a `DECIMAL(1,0)` column with the intended in-range values. COPY also
+preserves materialized generated values when their definitions and inputs are
+unchanged. If the persisted binding needs decimal repair, COPY recomputes
+that generated column and its generated dependents and validates their
+declared types and keys.
 
-Keep a stopped pre-upgrade backup before changing legacy rows, defaults, or
-definitions. Restoring that backup rolls back the upgrade and discards writes
-made after the backup.
+### Generated values and keys during shutdown upgrade
+
+The `4.0.6` tenant upgrade at offset 9 checks persisted generated definitions
+that require decimal normalization. It compares existing materializations
+with the repaired expressions using NULL-safe equality. Where the values
+differ, ALTER COPY builds a replacement with recomputed values, checks their
+declared types and validates unique keys before it publishes the rows,
+indexes and catalog together. The original table remains intact if the
+tenant transaction fails. Tables whose materializations already agree retain
+their stored data and receive repaired bindings at resolution.
+
+Before production upgrade, stop v4.2.9 and back up the entire data directory
+**before the first target start**. Rehearse on a copy of that backup. For a
+reported table, compare each generated value to its expression and check
+that the results fit the declared types. Group the proposed values by every
+affected primary or unique key to identify collisions, accounting for nullable
+unique-key parts. Check the upgrade log for the tenant, table and underlying
+range or duplicate-key error. For example, BIT(64) scaled into a released
+Decimal64 intermediate could make two distinct materialized keys converge
+after repair. Resolve the duplicate source rows, correct source values or
+widen the generated declaration on the restored source release, then stop it,
+take a fresh backup and retry. Keep applications disconnected until
+`mo_catalog.mo_version` reports the target offset ready. Verify new and
+former key lookups after upgrade and again after restarting the target.
+
+To roll back, stop every upgraded service, restore the full stopped backup
+and start v4.2.9 on the restored directory. This discards all writes made
+after the backup.
 
 The integer/TIME fixtures use `create table legacy_cmp(i bigint, tm time(0), ...)`
 (`i bigint unsigned` for `unsigned_compare`, `i bit(64)` for `bit_compare`)
@@ -197,7 +222,7 @@ coefficients.
 The base admitted every integer literal in the INT32 range to a typed IN or
 NOT IN list. `d in (5, 500)`, `d not in (5, 500)`, `d in (5, 500, 7)` and
 `abs(d) in (5, 500)` stored every item as `CAST(lit AS DECIMAL64(4,2))`, 500
-included, which the head cast rejects for every row. The base returned
+included. Evaluating that tree before normalization rejects 500 on HEAD. The base returned
 `true` for `d in (5, 500)` with `d = 5.00` and `false` for `6.00` and
 `99.99`, `false` for `d not in (5, 500)` with `5.00` and `true` with `6.00`,
 `true` for `7.00` in the mixed list, and `true` for `abs(d) in (5, 500)` with

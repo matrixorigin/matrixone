@@ -103,6 +103,14 @@ func MigrateLegacyCatalogTableDef(ctx context.Context, tableDef *plan.TableDef) 
 	return nil
 }
 
+// LegacyCatalogGeneratedExprChanged lets a tenant upgrade identify affected
+// tables directly from the persisted generated-column definitions. Use the
+// same normalization as the DDL and DML planners.
+func LegacyCatalogGeneratedExprChanged(ctx context.Context, generated *plan.GeneratedCol) (bool, error) {
+	_, changed, err := normalizeCatalogColumnExpr(ctx, generated.GetExpr())
+	return changed, err
+}
+
 // Only the operator that synthesized a coercion may remove it. A top-level
 // column assignment and an explicit CAST keep their declared target domains.
 // GREATEST and LEAST synthesize one common DECIMAL target for their operands;

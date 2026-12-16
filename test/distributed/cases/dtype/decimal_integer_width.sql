@@ -29,10 +29,15 @@ select i from direct_decimal order by i;
 -- (2) COPY ALTER narrowing INT -> DECIMAL(1,0)
 -- ============================================================
 create table d (id int primary key, k int);
-insert into d values (1, 1101), (2, -1102);
+insert into d values (1, 1101), (2, -9);
 alter table d modify column k decimal(1,0), algorithm=copy;
 show create table d;
 select id, k from d order by id;
+create table d_negative (id int primary key, k int);
+insert into d_negative values (1, 9), (2, -1102);
+alter table d_negative modify column k decimal(1,0), algorithm=copy;
+show create table d_negative;
+select id, k from d_negative order by id;
 -- in-range rows still convert
 create table d_ok (id int primary key, k int);
 insert into d_ok values (1, 9), (2, -9), (3, null);
@@ -251,6 +256,16 @@ insert into scaled_u values (8, 1844674407370955161), (9, 999999999999999), (10,
 show create table scaled_s;
 show create table scaled_u;
 
+-- Separate copy sources keep exactly one invalid value per physical scan.
+create table scaled_copy_s (id int primary key, n bigint);
+create table scaled_copy_n (id int primary key, n bigint);
+insert into scaled_copy_s select * from scaled_s where id in (1, 7);
+insert into scaled_copy_n select * from scaled_s where id in (2, 7);
+create table scaled_copy_ok (id int primary key, n bigint);
+insert into scaled_copy_ok select * from scaled_s where id in (3, 4, 7);
+alter table scaled_copy_ok modify column n decimal(16,1), algorithm=copy;
+select * from scaled_copy_ok order by id;
+
 create table scaled_16_1 (id int primary key, n decimal(16,1));
 insert into scaled_16_1 select * from scaled_s where id in (3, 4);
 insert into scaled_16_1 select * from scaled_u where id = 9;
@@ -259,7 +274,8 @@ insert into scaled_16_1 select * from scaled_s where id = 2;
 insert into scaled_16_1 select * from scaled_u where id = 8;
 select * from scaled_16_1 order by id;
 show create table scaled_16_1;
-alter table scaled_s modify column n decimal(16,1), algorithm=copy;
+alter table scaled_copy_s modify column n decimal(16,1), algorithm=copy;
+alter table scaled_copy_n modify column n decimal(16,1), algorithm=copy;
 alter table scaled_u modify column n decimal(16,1), algorithm=copy;
 
 create table scaled_10_10 (id int primary key, n decimal(10,10));
@@ -270,7 +286,8 @@ insert into scaled_10_10 select * from scaled_s where id = 2;
 insert into scaled_10_10 select * from scaled_u where id = 8;
 select * from scaled_10_10 order by id;
 show create table scaled_10_10;
-alter table scaled_s modify column n decimal(10,10), algorithm=copy;
+alter table scaled_copy_s modify column n decimal(10,10), algorithm=copy;
+alter table scaled_copy_n modify column n decimal(10,10), algorithm=copy;
 alter table scaled_u modify column n decimal(10,10), algorithm=copy;
 
 create table scaled_38_25 (id int primary key, n decimal(38,25));
@@ -281,7 +298,8 @@ insert into scaled_38_25 select * from scaled_s where id = 2;
 insert into scaled_38_25 select * from scaled_u where id = 8;
 select * from scaled_38_25 order by id;
 show create table scaled_38_25;
-alter table scaled_s modify column n decimal(38,25), algorithm=copy;
+alter table scaled_copy_s modify column n decimal(38,25), algorithm=copy;
+alter table scaled_copy_n modify column n decimal(38,25), algorithm=copy;
 alter table scaled_u modify column n decimal(38,25), algorithm=copy;
 
 create table scaled_38_38 (id int primary key, n decimal(38,38));
@@ -292,7 +310,8 @@ insert into scaled_38_38 select * from scaled_s where id = 2;
 insert into scaled_38_38 select * from scaled_u where id = 8;
 select * from scaled_38_38 order by id;
 show create table scaled_38_38;
-alter table scaled_s modify column n decimal(38,38), algorithm=copy;
+alter table scaled_copy_s modify column n decimal(38,38), algorithm=copy;
+alter table scaled_copy_n modify column n decimal(38,38), algorithm=copy;
 alter table scaled_u modify column n decimal(38,38), algorithm=copy;
 
 create table scaled_65_60 (id int primary key, n decimal(65,60));
@@ -302,7 +321,8 @@ insert into scaled_65_60 select * from scaled_s where id = 2;
 insert into scaled_65_60 select * from scaled_u where id = 8;
 select * from scaled_65_60 order by id;
 show create table scaled_65_60;
-alter table scaled_s modify column n decimal(65,60), algorithm=copy;
+alter table scaled_copy_s modify column n decimal(65,60), algorithm=copy;
+alter table scaled_copy_n modify column n decimal(65,60), algorithm=copy;
 alter table scaled_u modify column n decimal(65,60), algorithm=copy;
 
 show create table scaled_s;
@@ -325,6 +345,62 @@ insert into values_16_2 values (1, 99999999999999.99), (2, 99999999999999);
 insert into values_16_2 values (3, 184467440737095516);
 insert into values_16_2 values (3, -184467440737095516);
 select id, d from values_16_2 order by id;
+
+-- Decimal same-scale assignment checks its target, including wider carriers.
+create table narrow_g (id int primary key, b bit(8), d decimal(4,2),
+    g decimal(4,2) generated always as (greatest(b,d)) stored, unique key uk_g(g));
+insert into narrow_g (id,b,d) values (1,99,12.34);
+insert into narrow_g (id,b,d) values (2,100,12.34);
+update narrow_g set b=255 where id=1;
+select id,g from narrow_g force index (uk_g) where g=99.00;
+select count(*) from narrow_g;
+create table narrow128 (id int primary key, b bit(64), d decimal(4,2),
+    g decimal(18,2) generated always as (greatest(b,d)) stored);
+insert into narrow128 (id,b,d) values (1,184467440737095516,12.34);
+select count(*) from narrow128;
+create table narrow256 (id int primary key, b bit(64), d decimal(65,60),
+    g decimal(65,60) generated always as (greatest(b,d)) stored);
+insert into narrow256 (id,b,d) values (1,100000,0);
+select count(*) from narrow256;
+
+-- Hex and bit literals are unsigned integers even on the wide VALUES path.
+create table hx (id int primary key, d decimal(65,60));
+insert into hx values (1,1), (2,0x01), (3,0b1), (4,0x00), (5,(0x01)), (6,(0b1));
+insert into hx values (7,131072);
+insert into hx values (7,0x020000);
+insert into hx values (7,1), (8,(0x020000));
+select id,d from hx order by id;
+create table hx64 (id int primary key, d decimal(4,2));
+insert into hx64 values (1,(0x09)), (2,(0b1001));
+select id,d from hx64 order by id;
+create table hx128 (id int primary key, d decimal(18,2));
+insert into hx128 values (1,(0x09)), (2,(0b1001));
+select id,d from hx128 order by id;
+
+-- Both fractions must survive the nested comparison and the unique index.
+create table precise_g (id int primary key, b bit(64), a decimal(16,0), d decimal(65,60),
+    g decimal(65,60) generated always as (least(greatest(b,a),d)) stored, unique key uk_g(g));
+insert into precise_g (id,b,a,d) values (1,1,0,'0.5'),
+    (2,1,0,'0.500000000000000000000000000000000000000000000000000000000001');
+insert into precise_g (id,b,a,d) values (3,10000000000000000,0,'0.4');
+select id, g, g=d from precise_g order by id;
+
+-- Selected-value oracles exercise the binders, including the UNION coercion.
+create table resolution_values (id int primary key, b bit(8), d decimal(4,2));
+insert into resolution_values values (1,99,12.34);
+select case when id=1 then b else d end, if(id=1,d,b), iff(id=1,b,d),
+    coalesce(b,d), greatest(b,d), least(b,d) from resolution_values;
+select b as n from resolution_values union all select d from resolution_values order by n;
+create table case_lazy (id int primary key, b bit(64), a decimal(16,0), d decimal(65,60));
+insert into case_lazy values (1,10000000000000000,0,'0.5');
+select case when id=1 then d else least(greatest(b,a),d) end from case_lazy;
+select case when id=2 then d else least(greatest(b,a),d) end from case_lazy;
+create table enum_ordinal (id int primary key, e enum('a','b','c','d','e','f','g','h','i','j'));
+insert into enum_ordinal values (1,'i'), (2,'j');
+create table enum_scaled (id int primary key, d decimal(3,2));
+insert into enum_scaled select id,e from enum_ordinal where id=1;
+insert into enum_scaled select id,e from enum_ordinal where id=2;
+select * from enum_scaled order by id;
 
 set session sql_mode = @old_sql_mode;
 select @@sql_mode = @old_sql_mode;

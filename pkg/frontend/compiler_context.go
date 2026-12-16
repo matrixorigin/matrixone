@@ -591,18 +591,24 @@ func (tcc *TxnCompilerContext) ResolveSubscriptionTableById(tableId uint64, subM
 }
 
 func (tcc *TxnCompilerContext) Resolve(dbName string, tableName string, snapshot *plan2.Snapshot) (*plan2.ObjectRef, *plan2.TableDef, error) {
-	return tcc.resolveTable(dbName, tableName, snapshot, nil)
+	return tcc.resolveTable(dbName, tableName, snapshot, nil, true)
 }
 
 // ResolvePublishedViewRelation uses ordinary resolution and reports whether the
 // relation came from a non-subscription database in the effective binder context.
 func (tcc *TxnCompilerContext) ResolvePublishedViewRelation(dbName, tableName string, snapshot *plan2.Snapshot) (*plan2.ObjectRef, *plan2.TableDef, bool, error) {
 	var local bool
-	ref, def, err := tcc.resolveTable(dbName, tableName, snapshot, &local)
+	ref, def, err := tcc.resolveTable(dbName, tableName, snapshot, &local, true)
 	return ref, def, local, err
 }
 
-func (tcc *TxnCompilerContext) resolveTable(dbName, tableName string, snapshot *plan2.Snapshot, local *bool) (*plan2.ObjectRef, *plan2.TableDef, error) {
+// ResolveForAlterCopy exposes the persisted bindings so the COPY planner can
+// identify materialized values whose definitions need recomputing.
+func (tcc *TxnCompilerContext) ResolveForAlterCopy(dbName, tableName string) (*plan2.ObjectRef, *plan2.TableDef, error) {
+	return tcc.resolveTable(dbName, tableName, nil, nil, false)
+}
+
+func (tcc *TxnCompilerContext) resolveTable(dbName, tableName string, snapshot *plan2.Snapshot, local *bool, normalize bool) (*plan2.ObjectRef, *plan2.TableDef, error) {
 	start := time.Now()
 	defer func() {
 		end := time.Since(start).Seconds()
@@ -645,8 +651,10 @@ func (tcc *TxnCompilerContext) resolveTable(dbName, tableName string, snapshot *
 		return nil, nil, nil
 	}
 	tableDef := plan2.CloneTableDefForPlan(table.GetTableDef(ctx), true)
-	if err := plan2.MigrateLegacyCatalogTableDef(ctx, tableDef); err != nil {
-		return nil, nil, err
+	if normalize {
+		if err := plan2.MigrateLegacyCatalogTableDef(ctx, tableDef); err != nil {
+			return nil, nil, err
+		}
 	}
 	tableDef.IsTemporary = isTmpTable
 

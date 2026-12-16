@@ -19,6 +19,11 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 )
 
+func multiplyNeedsWideDecimal(typ types.Type) bool {
+	return typ.Oid == types.T_int64 || typ.Oid == types.T_uint64 ||
+		(typ.Oid == types.T_bit && (typ.Width <= 0 || typ.Width > 59))
+}
+
 func comparisonTypeCastRule(left, right types.Type) (bool, types.Type, types.Type) {
 	if isDatetimeTimestampComparison(left, right) {
 		return false, left, right
@@ -1953,15 +1958,13 @@ var supportedOperators = []FuncNew{
 					// D128×D128, downgrade to D64×D64. The d64Mul kernel produces
 					// D128 output so overflow is impossible, and it's ~4× faster
 					// than d128Mul (1 vs 4 hardware MUL instructions).
-					// Exclude BIGINT/UINT64/BIT: their full declared decimal
-					// domains need 19/20 digits, beyond a D64 target (#34559).
+					// A signed/unsigned BIGINT or BIT(60..64) needs
+					// more than 18 decimal digits. BIT(59) still fits.
 					if t1.Oid == types.T_decimal128 && t2.Oid == types.T_decimal128 {
 						i0, i1 := inputs[0].Oid, inputs[1].Oid
 						hasD64 := i0 == types.T_decimal64 || i1 == types.T_decimal64
 						noD128 := i0 != types.T_decimal128 && i1 != types.T_decimal128
-						noWideInt := i0 != types.T_uint64 && i1 != types.T_uint64 &&
-							i0 != types.T_int64 && i1 != types.T_int64 &&
-							i0 != types.T_bit && i1 != types.T_bit
+						noWideInt := !multiplyNeedsWideDecimal(inputs[0]) && !multiplyNeedsWideDecimal(inputs[1])
 						if hasD64 && noD128 && noWideInt {
 							t1 = types.T_decimal64.ToType()
 							t2 = types.T_decimal64.ToType()

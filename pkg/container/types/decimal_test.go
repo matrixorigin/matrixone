@@ -128,6 +128,29 @@ func TestDecimal64ScaleSignedCoefficient(t *testing.T) {
 	require.Zero(t, remainder)
 }
 
+func TestDecimal64ModMagnitudeOverflow(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		x, y           int64
+		scaleX, scaleY int32
+		want           int64
+	}{
+		{"dividend fallback", 2000000000000000, 3, 0, 4, 2},
+		{"negative dividend fallback", -2000000000000000, 3, 0, 4, -2},
+		{"divisor fallback", 17, 1 << 60, 4, 0, 17},
+		{"negative dividend with negative divisor fallback", -17, -(1 << 60), 4, 0, -17},
+		{"last fast dividend", 1844674407370955, 3, 0, 4, 2},
+		{"first fallback dividend", 1844674407370956, 3, 0, 4, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, scale, err := Decimal64(tc.x).Mod(Decimal64(tc.y), tc.scaleX, tc.scaleY)
+			require.NoError(t, err)
+			require.Equal(t, int32(4), scale)
+			require.Equal(t, tc.want, int64(got))
+		})
+	}
+}
+
 func TestParseDecimal64SignedScale(t *testing.T) {
 	for _, tc := range []struct {
 		input        string

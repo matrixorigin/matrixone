@@ -498,6 +498,31 @@ func TestPersistedWideBitLeastKeepsExactScale(t *testing.T) {
 	}
 }
 
+func TestNestedBitLeastKeepsExactScale(t *testing.T) {
+	p, err := runOneStmt(NewMockOptimizer(false), t, `CREATE TABLE precise_g (
+		id INT PRIMARY KEY, b BIT(64), a DECIMAL(16,0), d DECIMAL(65,60),
+		g DECIMAL(65,60) GENERATED ALWAYS AS (LEAST(GREATEST(b,a),d)) STORED,
+		UNIQUE KEY uk_g(g))`)
+	require.NoError(t, err)
+	def := p.GetDdl().GetCreateTable().GetTableDef()
+	expr := def.Cols[4].GetGeneratedCol().GetExpr()
+	inner := requireCastOverload(t, expr, 0, decimalPlanType(types.T_decimal256, 65, 60))
+	require.True(t, sameCatalogDecimalType(inner.Typ, decimalPlanType(types.T_decimal256, 76, 60)))
+	row := map[string]string{"id": "1", "b": "1", "a": "0"}
+	for _, fraction := range []string{
+		"0.500000000000000000000000000000000000000000000000000000000000",
+		"0.500000000000000000000000000000000000000000000000000000000001",
+	} {
+		row["d"] = fraction
+		got, err := evalLegacyRow(t, def, expr, row)
+		require.NoError(t, err)
+		require.Equal(t, fraction, got)
+	}
+	row["b"] = "10000000000000000"
+	_, err = evalLegacyRow(t, def, expr, row)
+	requireDecimalWidthError(t, err)
+}
+
 // The base cast an integer literal to the other operand's DECIMAL type
 // whenever the literal fit an int32, e.g. CAST(500 AS DECIMAL64(4,2)) in
 // CHECK(d < 500). With the width check that stored cast fails for every row.

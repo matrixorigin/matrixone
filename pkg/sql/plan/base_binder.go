@@ -3992,6 +3992,28 @@ func normalizePrefixInCandidateTypes(ctx context.Context, args []*Expr) error {
 	return nil
 }
 
+// A decimal LEAST/GREATEST returns one of its operands. Recover the operand
+// domains from nested calls so a BIT-induced widening remains visible when
+// choosing an exact outer comparison. Do not look through explicit casts or
+// functions that can produce values outside their operands' domains.
+func appendLeastGreatestOperandTypes(dst []types.Type, expr *Expr) ([]types.Type, bool) {
+	if source := catalogExactCastSource(expr); source != nil {
+		expr = source
+	}
+	typ := makeTypeByPlan2Expr(expr)
+	if fn := expr.GetF(); typ.IsDecimal() && fn != nil && fn.Func != nil &&
+		(fn.Func.ObjName == "least" || fn.Func.ObjName == "greatest") {
+		hasBit := false
+		for _, arg := range fn.Args {
+			var bit bool
+			dst, bit = appendLeastGreatestOperandTypes(dst, arg)
+			hasBit = hasBit || bit
+		}
+		return dst, hasBit
+	}
+	return append(dst, typ), typ.Oid == types.T_bit
+}
+
 func BindFuncExprImplByPlanExpr(ctx context.Context, name string, args []*Expr) (*plan.Expr, error) {
 	return bindFuncExprImplByPlanExpr(ctx, name, args, nil)
 }
@@ -4509,6 +4531,26 @@ func bindFuncExprImplByPlanExpr(ctx context.Context, name string, args []*Expr, 
 	funcID = fGet.GetEncodedOverloadID()
 	returnType = fGet.GetReturnType()
 	argsCastType, _ = fGet.ShouldDoImplicitTypeCast()
+	if (name == "least" || name == "greatest") && returnType.Oid == types.T_float64 {
+		domains := make([]types.Type, 0, len(args))
+		nestedBit := false
+		for i, arg := range args {
+			if !argsType[i].IsDecimal() {
+				domains = append(domains, argsType[i])
+				continue
+			}
+			var bit bool
+			domains, bit = appendLeastGreatestOperandTypes(domains, arg)
+			nestedBit = nestedBit || bit
+		}
+		if target, ok := function.LeastGreatestWideBitDecimalType(domains); nestedBit && ok {
+			returnType = target
+			argsCastType = make([]types.Type, len(args))
+			for i := range argsCastType {
+				argsCastType[i] = target
+			}
+		}
+	}
 	adjustControlFlowStringMetadata(name, args, argsType, &returnType)
 	resultStringType := Type{Id: int32(returnType.Oid)}
 	stringResultCollation(name, args, &resultStringType)

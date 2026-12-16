@@ -1005,6 +1005,15 @@ func newCast(parameters []*vector.Vector, result vector.FunctionResultWrapper, p
 			return err
 		}
 	}
+	if fromType.IsDecimal() && toType.IsDecimal() && toType.Width > 0 {
+		delta := toType.Scale - fromType.Scale
+		// Compare the unscaled coefficient before an exact scale increase.
+		// This also covers same-scale assignment into a narrower declaration.
+		digits := toType.Width - delta
+		if delta >= 0 && (fromType.Width <= 0 || fromType.Width > digits) {
+			return castNarrowDecimal(from, *toType, result, length, selectList, digits, delta)
+		}
+	}
 	if mode == castModeExplicit && toType.Oid == types.T_uint64 {
 		switch fromType.Oid {
 		case types.T_int8:
@@ -1211,7 +1220,7 @@ func castToDecimal256(proc *process.Process, from *vector.Vector, toType types.T
 		return decimal128ToDecimal256(s, rs, length, selectList)
 	case types.T_decimal256:
 		s := vector.GenerateFunctionFixedTypeParameter[types.Decimal256](from)
-		if s.GetType().Scale == toType.Scale && s.GetType().Width >= toType.Width {
+		if canCopyDecimalCast(s.GetType(), toType) {
 			if err := rs.DupFromParameter(s, length); err != nil {
 				return err
 			}
@@ -2283,7 +2292,7 @@ func decimal64ToOthers(proc *process.Process,
 		return decimal64ToUnsigned(ctx, source, rs, 64, length, selectList)
 	case types.T_decimal64:
 		rs := vector.MustFunctionResult[types.Decimal64](result)
-		if source.GetType().Scale == toType.Scale && source.GetType().Width >= toType.Width {
+		if canCopyDecimalCast(source.GetType(), toType) {
 			if err := rs.DupFromParameter(source, length); err != nil {
 				return err
 			}
@@ -2356,12 +2365,11 @@ func decimal128ToOthers(proc *process.Process,
 		return decimal128ToDecimal64(ctx, source, rs, length, selectList)
 	case types.T_decimal128:
 		rs := vector.MustFunctionResult[types.Decimal128](result)
-		if source.GetType().Scale == toType.Scale && source.GetType().Width >= toType.Width {
+		if canCopyDecimalCast(source.GetType(), toType) {
 			if err := rs.DupFromParameter(source, length); err != nil {
 				return err
 			}
-			v := source.GetSourceVector()
-			v.SetType(toType)
+			rs.GetResultVector().SetType(toType)
 			return nil
 		}
 		return decimal128ToDecimal128(source, rs, length, selectList)
@@ -2446,7 +2454,7 @@ func decimal256ToOthersWithContext(
 		return decimal256ToDecimal128(source, rs, length, selectList)
 	case types.T_decimal256:
 		rs := vector.MustFunctionResult[types.Decimal256](result)
-		if source.GetType().Scale == toType.Scale && source.GetType().Width >= toType.Width {
+		if canCopyDecimalCast(source.GetType(), toType) {
 			if err := rs.DupFromParameter(source, length); err != nil {
 				return err
 			}
@@ -3447,6 +3455,75 @@ func bitToStr(
 		}
 	}
 	return nil
+}
+
+func canCopyDecimalCast(source, target types.Type) bool {
+	return source.Scale == target.Scale &&
+		(target.Width <= 0 || (source.Width > 0 && source.Width <= target.Width))
+}
+
+func castNarrowDecimal(
+	from *vector.Vector, target types.Type, result vector.FunctionResultWrapper,
+	length int, selectList *FunctionSelectList, digits, delta int32,
+) error {
+	limit, err := (types.Decimal256{B0_63: 1}).Scale(max(digits, 0))
+	if err != nil {
+		return err
+	}
+	lower := limit.Minus()
+	var coefficient func(uint64) (types.Decimal256, bool)
+	switch from.GetType().Oid {
+	case types.T_decimal64:
+		input := vector.GenerateFunctionFixedTypeParameter[types.Decimal64](from)
+		coefficient = func(i uint64) (types.Decimal256, bool) {
+			v, null := input.GetValue(i)
+			return types.Decimal256FromInt64(int64(v)), null
+		}
+	case types.T_decimal128:
+		input := vector.GenerateFunctionFixedTypeParameter[types.Decimal128](from)
+		coefficient = func(i uint64) (types.Decimal256, bool) {
+			v, null := input.GetValue(i)
+			return types.Decimal256FromDecimal128(v), null
+		}
+	case types.T_decimal256:
+		coefficient = vector.GenerateFunctionFixedTypeParameter[types.Decimal256](from).GetValue
+	}
+
+	appendValue := decimalCoefficientAppender(target, result)
+	for i := uint64(0); i < uint64(length); i++ {
+		value, null := coefficient(i)
+		null = null || functionRowSkipped(selectList, i)
+		if !null {
+			if !lower.Less(value) || !value.Less(limit) {
+				return moerr.NewInvalidInputNoCtxf("value beyond the range, can't be converted to DECIMAL(%d,%d)", target.Width, target.Scale)
+			}
+			if delta != 0 {
+				value, err = value.Scale(delta)
+				if err != nil {
+					return err
+				}
+			}
+		}
+		if err := appendValue(value, null); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func decimalCoefficientAppender(target types.Type, result vector.FunctionResultWrapper) func(types.Decimal256, bool) error {
+	switch target.Oid {
+	case types.T_decimal64:
+		to := vector.MustFunctionResult[types.Decimal64](result)
+		return func(v types.Decimal256, null bool) error { return to.Append(types.Decimal64(v.B0_63), null) }
+	case types.T_decimal128:
+		to := vector.MustFunctionResult[types.Decimal128](result)
+		return func(v types.Decimal256, null bool) error {
+			return to.Append(types.Decimal128{B0_63: v.B0_63, B64_127: v.B64_127}, null)
+		}
+	default:
+		return vector.MustFunctionResult[types.Decimal256](result).Append
+	}
 }
 
 // An integer fits DECIMAL(p,s) when its magnitude is below 10^(p-s).
@@ -6514,6 +6591,64 @@ func strToFloat[T constraints.Float](
 	return nil
 }
 
+// Binary literals are unsigned integers. Decode them before applying the SQL
+// domain, so neither a large value nor a scaled value can be mistaken for a
+// raw stored coefficient.
+func binaryToDecimal(
+	from vector.FunctionParameterWrapper[types.Varlena], result vector.FunctionResultWrapper,
+	target types.Type, length int, selectList *FunctionSelectList, explicit bool,
+) error {
+	carrier := target.Oid.ToType().Width
+	width := min(target.Width, carrier)
+	one := types.Decimal256{B0_63: 1}
+	var limit, precision types.Decimal256
+	if width > 0 {
+		var err error
+		limit, err = one.Scale(max(width-target.Scale, 0))
+		if err != nil {
+			return err
+		}
+		if explicit {
+			precision, err = one.Scale(width)
+			if err != nil {
+				return err
+			}
+		}
+	}
+	appendValue := decimalCoefficientAppender(target, result)
+	for i := uint64(0); i < uint64(length); i++ {
+		raw, null := from.GetStrValue(i)
+		null = null || functionRowSkipped(selectList, i)
+		var value types.Decimal256
+		if !null {
+			var err error
+			value, err = types.ParseDecimal256FromByte(convertByteSliceToString(raw), 0, 0)
+			if err != nil {
+				return err
+			}
+			if width > 0 && !value.Less(limit) {
+				if !explicit {
+					return moerr.NewInvalidInputNoCtxf("binary value beyond the range, can't be converted to DECIMAL(%d,%d)", width, target.Scale)
+				}
+				value, err = precision.Sub256(one)
+			} else {
+				value, err = value.Scale(target.Scale)
+			}
+			if err != nil {
+				return err
+			}
+			if (target.Oid == types.T_decimal64 && (value.B64_127 != 0 || value.B128_191 != 0 || value.B192_255 != 0 || value.B0_63 > math.MaxInt64)) ||
+				(target.Oid == types.T_decimal128 && (value.B128_191 != 0 || value.B192_255 != 0 || value.B64_127 > math.MaxInt64)) {
+				return moerr.NewInvalidInputNoCtx("binary value beyond the range of the DECIMAL carrier")
+			}
+		}
+		if err := appendValue(value, null); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func strToDecimal64(
 	from vector.FunctionParameterWrapper[types.Varlena],
 	to *vector.FunctionResult[types.Decimal64], length int, selectList *FunctionSelectList,
@@ -6523,7 +6658,9 @@ func strToDecimal64(
 	var l = uint64(length)
 	var dft types.Decimal64
 	totype := to.GetType()
-	isb := from.GetSourceVector().GetIsBin()
+	if from.GetSourceVector().GetIsBin() {
+		return binaryToDecimal(from, to, totype, length, selectList, len(explicit) > 0 && explicit[0])
+	}
 	for i = 0; i < l; i++ {
 		v, null := from.GetStrValue(i)
 		if null {
@@ -6532,34 +6669,24 @@ func strToDecimal64(
 			}
 		} else {
 			s := convertByteSliceToString(v)
-			if !isb {
-				isExplicit := len(explicit) > 0 && explicit[0]
-				var result types.Decimal64
-				var err error
-				if isExplicit {
-					result, err = parseExplicitDecimal64CastString(s, totype.Width, totype.Scale)
-				} else {
-					result, err = parseDecimal64CastString(s, totype.Width, totype.Scale)
-				}
-				if err != nil && isExplicit {
-					if clamped, clampErr := clampDecimal64CastString(s, totype.Width, totype.Scale); clampErr == nil {
-						result, err = clamped, nil
-					}
-				}
-				if err != nil {
-					return err
-				}
-				if err = to.Append(result, false); err != nil {
-					return err
-				}
+			isExplicit := len(explicit) > 0 && explicit[0]
+			var result types.Decimal64
+			var err error
+			if isExplicit {
+				result, err = parseExplicitDecimal64CastString(s, totype.Width, totype.Scale)
 			} else {
-				result, err := types.ParseDecimal64FromByte(s, totype.Width, totype.Scale)
-				if err != nil {
-					return err
+				result, err = parseDecimal64CastString(s, totype.Width, totype.Scale)
+			}
+			if err != nil && isExplicit {
+				if clamped, clampErr := clampDecimal64CastString(s, totype.Width, totype.Scale); clampErr == nil {
+					result, err = clamped, nil
 				}
-				if err = to.Append(result, false); err != nil {
-					return err
-				}
+			}
+			if err != nil {
+				return err
+			}
+			if err = to.Append(result, false); err != nil {
+				return err
 			}
 		}
 	}
@@ -6718,7 +6845,9 @@ func strToDecimal128(
 	var l = uint64(length)
 	var dft types.Decimal128
 	totype := to.GetType()
-	isb := from.GetSourceVector().GetIsBin()
+	if from.GetSourceVector().GetIsBin() {
+		return binaryToDecimal(from, to, totype, length, selectList, len(explicit) > 0 && explicit[0])
+	}
 	for i = 0; i < l; i++ {
 		v, null := from.GetStrValue(i)
 		if null {
@@ -6727,34 +6856,24 @@ func strToDecimal128(
 			}
 		} else {
 			s := convertByteSliceToString(v)
-			if !isb {
-				isExplicit := len(explicit) > 0 && explicit[0]
-				var result types.Decimal128
-				var err error
-				if isExplicit {
-					result, err = parseExplicitDecimal128CastString(s, totype.Width, totype.Scale)
-				} else {
-					result, err = parseDecimal128CastString(s, totype.Width, totype.Scale)
-				}
-				if err != nil && isExplicit {
-					if clamped, clampErr := clampDecimal128CastString(s, totype.Width, totype.Scale); clampErr == nil {
-						result, err = clamped, nil
-					}
-				}
-				if err != nil {
-					return err
-				}
-				if err = to.Append(result, false); err != nil {
-					return err
-				}
+			isExplicit := len(explicit) > 0 && explicit[0]
+			var result types.Decimal128
+			var err error
+			if isExplicit {
+				result, err = parseExplicitDecimal128CastString(s, totype.Width, totype.Scale)
 			} else {
-				result, err := types.ParseDecimal128FromByte(s, totype.Width, totype.Scale)
-				if err != nil {
-					return err
+				result, err = parseDecimal128CastString(s, totype.Width, totype.Scale)
+			}
+			if err != nil && isExplicit {
+				if clamped, clampErr := clampDecimal128CastString(s, totype.Width, totype.Scale); clampErr == nil {
+					result, err = clamped, nil
 				}
-				if err = to.Append(result, false); err != nil {
-					return err
-				}
+			}
+			if err != nil {
+				return err
+			}
+			if err = to.Append(result, false); err != nil {
+				return err
 			}
 		}
 	}
@@ -6801,7 +6920,9 @@ func strToDecimal256(
 	var l = uint64(length)
 	var dft types.Decimal256
 	totype := to.GetType()
-	isb := from.GetSourceVector().GetIsBin()
+	if from.GetSourceVector().GetIsBin() {
+		return binaryToDecimal(from, to, totype, length, selectList, len(explicit) > 0 && explicit[0])
+	}
 	for i = 0; i < l; i++ {
 		v, null := from.GetStrValue(i)
 		if null {
@@ -6810,34 +6931,24 @@ func strToDecimal256(
 			}
 		} else {
 			s := convertByteSliceToString(v)
-			if !isb {
-				isExplicit := len(explicit) > 0 && explicit[0]
-				var result types.Decimal256
-				var err error
-				if isExplicit {
-					result, err = parseExplicitDecimal256CastString(s, totype.Width, totype.Scale)
-				} else {
-					result, err = parseDecimal256CastString(s, totype.Width, totype.Scale)
-				}
-				if err != nil && isExplicit {
-					if clamped, clampErr := clampDecimal256CastString(s, totype.Width, totype.Scale); clampErr == nil {
-						result, err = clamped, nil
-					}
-				}
-				if err != nil {
-					return err
-				}
-				if err = to.Append(result, false); err != nil {
-					return err
-				}
+			isExplicit := len(explicit) > 0 && explicit[0]
+			var result types.Decimal256
+			var err error
+			if isExplicit {
+				result, err = parseExplicitDecimal256CastString(s, totype.Width, totype.Scale)
 			} else {
-				result, err := types.ParseDecimal256FromByte(s, totype.Width, totype.Scale)
-				if err != nil {
-					return err
+				result, err = parseDecimal256CastString(s, totype.Width, totype.Scale)
+			}
+			if err != nil && isExplicit {
+				if clamped, clampErr := clampDecimal256CastString(s, totype.Width, totype.Scale); clampErr == nil {
+					result, err = clamped, nil
 				}
-				if err = to.Append(result, false); err != nil {
-					return err
-				}
+			}
+			if err != nil {
+				return err
+			}
+			if err = to.Append(result, false); err != nil {
+				return err
 			}
 		}
 	}

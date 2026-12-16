@@ -1488,12 +1488,19 @@ func (x Decimal64) Mod(y Decimal64, scale1, scale2 int32) (z Decimal64, scale in
 		y1 = y1.Minus()
 	}
 	var overflow bool
+	var scaled Decimal64
 	if scale1 > scale2 {
 		scale = scale1
-		y1, overflow = y1.scaleMagnitude(scale - scale2)
+		scaled, overflow = y1.scaleMagnitude(scale - scale2)
+		if !overflow {
+			y1 = scaled
+		}
 	} else {
 		scale = scale2
-		x1, overflow = x1.scaleMagnitude(scale - scale1)
+		scaled, overflow = x1.scaleMagnitude(scale - scale1)
+		if !overflow {
+			x1 = scaled
+		}
 	}
 	if overflow {
 		x2 := Decimal128{uint64(x1), 0}
@@ -1945,17 +1952,11 @@ func ParseDecimal64(x string, width, scale int32) (y Decimal64, err error) {
 	return
 }
 
-func ParseDecimal64FromByte(x string, width, scale int32) (y Decimal64, err error) {
-	if x == "" {
-		return 0, moerr.NewInvalidInputNoCtx("can't cast empty string to Decimal64")
-	}
-	for i := 0; i < len(x); i++ {
-		if y > math.MaxInt64/256 {
-			return 0, moerr.NewInvalidInputNoCtx("binary value beyond the range, can't be converted to Decimal64")
-		}
-		y = y*256 + Decimal64(x[i])
-	}
-	return
+// ParseDecimal64FromByte decodes a raw unsigned coefficient. SQL numeric
+// conversion applies its declared precision and scale separately.
+func ParseDecimal64FromByte(x string, _, _ int32) (Decimal64, error) {
+	value, err := decodeDecimalCoefficient(x, 8)
+	return Decimal64(value.B0_63), err
 }
 
 func Parse128(x string) (y Decimal128, scale int32, err error) {
@@ -2340,43 +2341,33 @@ func ParseDecimal256(x string, width, scale int32) (y Decimal256, err error) {
 	return
 }
 
-func ParseDecimal128FromByte(x string, width, scale int32) (y Decimal128, err error) {
-	if x == "" {
-		return Decimal128{0, 0}, moerr.NewInvalidInputNoCtx("can't cast empty string to Decimal128")
-	}
-	y = Decimal128{0, 0}
-	err = nil
-	n := len(x)
-	for i := 0; i < n; i++ {
-		y, err = y.Mul128(Decimal128{256, 0})
-		if err != nil {
-			return
-		}
-		y, err = y.Add128(Decimal128{uint64(x[i]), 0})
-		if err != nil {
-			return
-		}
-	}
-	return
+// ParseDecimal128FromByte decodes a raw unsigned coefficient.
+func ParseDecimal128FromByte(x string, _, _ int32) (Decimal128, error) {
+	value, err := decodeDecimalCoefficient(x, 16)
+	return Decimal128{value.B0_63, value.B64_127}, err
 }
 
-func ParseDecimal256FromByte(x string, width, scale int32) (y Decimal256, err error) {
+// ParseDecimal256FromByte decodes a raw unsigned coefficient.
+func ParseDecimal256FromByte(x string, _, _ int32) (Decimal256, error) {
+	return decodeDecimalCoefficient(x, 32)
+}
+
+func decodeDecimalCoefficient(x string, size int) (Decimal256, error) {
 	if x == "" {
-		return Decimal256{}, moerr.NewInvalidInputNoCtx("can't cast empty string to Decimal256")
+		return Decimal256{}, moerr.NewInvalidInputNoCtx("can't cast empty binary value to DECIMAL")
 	}
-	y = Decimal256{}
-	n := len(x)
-	for i := 0; i < n; i++ {
-		y, err = y.Mul256(Decimal256{256, 0, 0, 0})
-		if err != nil {
-			return
-		}
-		y, err = y.Add256(Decimal256{uint64(x[i]), 0, 0, 0})
-		if err != nil {
-			return
-		}
+	for len(x) > 0 && x[0] == 0 {
+		x = x[1:]
 	}
-	return
+	if len(x) > size || (len(x) == size && x[0] >= 0x80) {
+		return Decimal256{}, moerr.NewInvalidInputNoCtx("binary value beyond the range of the DECIMAL carrier")
+	}
+	var value Decimal256
+	for i := range len(x) {
+		value = value.Left(8)
+		value.B0_63 |= uint64(x[i])
+	}
+	return value, nil
 }
 
 func (x Decimal64) Format(scale int32) string {

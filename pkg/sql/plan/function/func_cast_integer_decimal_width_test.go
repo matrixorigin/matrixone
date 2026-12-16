@@ -236,6 +236,7 @@ func TestIntToDecimalScaledSourceTypes(t *testing.T) {
 			{types.T_uint32.ToType(), []uint32{9, 10}},
 			{types.T_uint64.ToType(), []uint64{9, 10}},
 			{types.New(types.T_bit, 8, 0), []uint64{9, 10}},
+			{types.T_enum.ToType(), []types.Enum{9, 10}},
 		} {
 			t.Run(fmt.Sprintf("%s_to_%s", source.typ.Oid, dest.typ.Oid), func(t *testing.T) {
 				target := NewFunctionTestInput(dest.typ, integerDecimalCastTarget(dest.typ), nil)
@@ -255,6 +256,84 @@ func TestIntToDecimalScaledSourceTypes(t *testing.T) {
 				_, err := overflow.DebugRun()
 				require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidInput), "error %v", err)
 				require.ErrorContains(t, err, "10 beyond the range")
+			})
+		}
+	}
+}
+
+func TestBinaryLiteralDecimalAssignment(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	for _, oid := range []types.T{types.T_decimal64, types.T_decimal128, types.T_decimal256} {
+		for _, tc := range []struct {
+			name   string
+			target types.Type
+			input  []string
+			want   []string
+			cast   fEvalFn
+		}{
+			{"scaled", types.New(oid, 4, 2), []string{"\x09", "\x00\x09"}, []string{"9.00", "9.00"}, NewCast},
+			{"zero", types.New(oid, 2, 2), []string{"\x00", string(make([]byte, 40))}, []string{"0.00", "0.00"}, NewCast},
+			{"mixed batch over width", types.New(oid, 1, 0), []string{"\x09", "\x0a"}, nil, NewCast},
+			{"no integral digits", types.New(oid, 2, 2), []string{"\x01"}, nil, NewCast},
+			{"oversized", types.New(oid, 1, 0), []string{"\x01" + string(make([]byte, 32))}, nil, NewCast},
+			{"explicit clamp", types.New(oid, 1, 0), []string{"\x0a"}, []string{"9"}, NewExplicitCast},
+		} {
+			t.Run(oid.String()+"/"+tc.name, func(t *testing.T) {
+				want := tc.want
+				if want == nil {
+					want = []string{}
+				}
+				fc := NewFunctionTestCase(proc, []FunctionTestInput{
+					NewFunctionTestInput(types.T_varchar.ToType(), tc.input, nil),
+					NewFunctionTestInput(tc.target, integerDecimalCastTarget(tc.target), nil),
+				}, NewFunctionTestResult(tc.target, tc.want == nil, decimalTestValues(t, tc.target, want...), nil), tc.cast)
+				defer fc.Free()
+				fc.parameters[0].SetIsBin(true)
+				if tc.want == nil {
+					require.NoError(t, fc.result.PreExtendAndReset(fc.fnLength))
+					_, err := fc.DebugRun()
+					require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidInput), "%v", err)
+					return
+				}
+				ok, info := fc.Run()
+				require.True(t, ok, info)
+			})
+		}
+	}
+}
+
+func TestSameScaleDecimalNarrowing(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	for _, pair := range [][2]types.T{
+		{types.T_decimal64, types.T_decimal64}, {types.T_decimal64, types.T_decimal128},
+		{types.T_decimal128, types.T_decimal64}, {types.T_decimal128, types.T_decimal128},
+		{types.T_decimal256, types.T_decimal128}, {types.T_decimal256, types.T_decimal256},
+	} {
+		for _, width := range []int32{0, 5} {
+			t.Run(fmt.Sprintf("%s/%s/width%d", pair[0], pair[1], width), func(t *testing.T) {
+				source, target := types.New(pair[0], width, 2), types.New(pair[1], 4, 2)
+				valType := types.New(pair[0], 5, 2)
+				for _, value := range []string{"99.99", "-99.99", "100.00", "-100.00"} {
+					outside := value == "100.00" || value == "-100.00"
+					var want any
+					if !outside {
+						want = decimalTestValues(t, target, value)
+					}
+					fc := NewFunctionTestCase(proc, []FunctionTestInput{
+						NewFunctionTestInput(source, decimalTestValues(t, valType, value), nil),
+						NewFunctionTestInput(target, integerDecimalCastTarget(target), nil),
+					}, NewFunctionTestResult(target, outside, want, nil), NewCast)
+					if outside {
+						require.NoError(t, fc.result.PreExtendAndReset(fc.fnLength))
+						_, err := fc.DebugRun()
+						require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidInput), "%v", err)
+					} else {
+						ok, info := fc.Run()
+						require.True(t, ok, info)
+					}
+					require.Equal(t, source, *fc.parameters[0].GetType())
+					fc.Free()
+				}
 			})
 		}
 	}
@@ -723,53 +802,68 @@ func TestLeastGreatestWideBitKeepsDecimalScale(t *testing.T) {
 	}
 }
 
-// Every multi-argument resolver that derives a DECIMAL result through
-// setSafeDecimalWidthAndScaleFromSource must hold the declared BIT domain.
+// Assert each resolver's return type, coercion, and evaluated value through
+// its registered overload, including the existing unsigned BIT control flow.
 func TestMultiArgDecimalTargetsHoldBitDomain(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	bit := types.New(types.T_bit, 8, 0)
+	dec := types.New(types.T_decimal64, 4, 2)
+	decimal := types.New(types.T_decimal64, 5, 2)
+	unsigned := types.T_uint64.ToType()
 	boolType := types.T_bool.ToType()
-	checked := 0
-	for _, bit := range []types.Type{types.New(types.T_bit, 1, 0), types.New(types.T_bit, 8, 0), types.New(types.T_bit, 64, 0)} {
-		for _, dec := range []types.Type{
-			types.New(types.T_decimal64, 1, 0), types.New(types.T_decimal64, 4, 2),
-			types.New(types.T_decimal64, 18, 2), types.New(types.T_decimal128, 20, 4),
-			types.New(types.T_decimal256, 65, 60),
-		} {
-			for _, call := range []struct {
-				name string
-				args []types.Type
-				bit  int
-			}{
-				{"greatest", []types.Type{bit, dec}, 0}, {"greatest", []types.Type{dec, bit}, 1},
-				{"least", []types.Type{bit, dec}, 0}, {"least", []types.Type{dec, bit}, 1},
-				{"greatest", []types.Type{bit, dec, types.T_uint8.ToType()}, 0},
-				{"coalesce", []types.Type{bit, dec}, 0}, {"coalesce", []types.Type{dec, bit}, 1},
-				{"case", []types.Type{boolType, bit, dec}, 1}, {"case", []types.Type{boolType, dec, bit}, 2},
-				{"iff", []types.Type{boolType, bit, dec}, 1}, {"if", []types.Type{boolType, dec, bit}, 2},
-			} {
-				resolved, err := GetFunctionByName(t.Context(), call.name, call.args)
-				if err != nil {
+	for _, call := range []struct {
+		name  string
+		args  []types.Type
+		want  types.Type
+		value string
+	}{
+		{"greatest", []types.Type{bit, dec}, decimal, "99.00"},
+		{"greatest", []types.Type{dec, bit}, decimal, "99.00"},
+		{"least", []types.Type{bit, dec}, decimal, "12.34"},
+		{"least", []types.Type{dec, bit}, decimal, "12.34"},
+		{"coalesce", []types.Type{bit, dec}, unsigned, "99"},
+		{"coalesce", []types.Type{dec, bit}, unsigned, "12"},
+		{"case", []types.Type{boolType, bit, dec}, unsigned, "99"},
+		{"case", []types.Type{boolType, dec, bit}, unsigned, "12"},
+		{"iff", []types.Type{boolType, bit, dec}, unsigned, "99"},
+		{"if", []types.Type{boolType, dec, bit}, unsigned, "12"},
+	} {
+		t.Run(fmt.Sprintf("%s%v", call.name, call.args), func(t *testing.T) {
+			resolved, err := GetFunctionByName(t.Context(), call.name, call.args)
+			require.NoError(t, err)
+			require.Equal(t, call.want, resolved.GetReturnType())
+			targets, cast := resolved.ShouldDoImplicitTypeCast()
+			require.True(t, cast)
+			inputs := make([]*vector.Vector, len(targets))
+			for i, source := range call.args {
+				if source.Oid == types.T_bool {
+					require.Equal(t, boolType, targets[i])
+					inputs[i], err = vector.NewConstFixed(boolType, true, 1, proc.Mp())
+					require.NoError(t, err)
+					defer inputs[i].Free(proc.Mp())
 					continue
 				}
-				targets, cast := resolved.ShouldDoImplicitTypeCast()
-				if !cast || !targets[call.bit].Oid.IsDecimal() {
-					continue
+				require.Equal(t, call.want, targets[i])
+				if call.want.IsDecimal() {
+					value := types.Decimal64(1234)
+					if source.Oid == types.T_bit {
+						value = 9900
+					}
+					inputs[i], err = vector.NewConstFixed(call.want, value, 1, proc.Mp())
+				} else {
+					value := uint64(12)
+					if source.Oid == types.T_bit {
+						value = 99
+					}
+					inputs[i], err = vector.NewConstFixed(call.want, value, 1, proc.Mp())
 				}
-				checked++
-				if (call.name == "greatest" || call.name == "least") &&
-					decimalIntegerSourceDigits(bit)+dec.Scale > types.T_decimal256.ToType().Width {
-					// No DECIMAL256 holds the whole BIT domain at this scale
-					// (see TestLeastGreatestWideBitKeepsDecimalScale).
-					require.Equal(t, types.New(types.T_decimal256, 76, dec.Scale), targets[call.bit], "%s%v", call.name, call.args)
-					continue
-				}
-				require.GreaterOrEqual(t, targets[call.bit].Width-targets[call.bit].Scale, decimalIntegerSourceDigits(bit),
-					"%s%v -> %v", call.name, call.args, targets)
-				if dec.Oid == types.T_decimal256 {
-					require.Equal(t, types.T_decimal256, targets[call.bit].Oid, "%s%v", call.name, call.args)
-					require.Equal(t, dec.Scale, targets[call.bit].Scale, "%s%v", call.name, call.args)
-				}
+				require.NoError(t, err)
+				defer inputs[i].Free(proc.Mp())
 			}
-		}
+			got, err := RunFunctionDirectly(proc, resolved.GetEncodedOverloadID(), inputs, 1)
+			require.NoError(t, err)
+			defer got.Free(proc.Mp())
+			require.Equal(t, call.value, got.RowToString(0))
+		})
 	}
-	require.GreaterOrEqual(t, checked, 30, "the matrix must select BIT -> DECIMAL targets")
 }

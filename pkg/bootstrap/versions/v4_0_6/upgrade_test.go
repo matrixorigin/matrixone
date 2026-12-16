@@ -15,6 +15,8 @@
 package v4_0_6
 
 import (
+	"encoding/json"
+	"os"
 	"strings"
 	"testing"
 
@@ -22,8 +24,10 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/bootstrap/versions"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	pbplan "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/mongodb"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/matrixorigin/matrixone/pkg/util/sysview"
@@ -87,7 +91,7 @@ func TestUpgradeEntries(t *testing.T) {
 	require.Equal(t, "4.0.6", meta.Version)
 	require.Equal(t, "4.0.5", meta.MinUpgradeVersion)
 	require.Equal(t, versions.Yes, meta.UpgradeTenant)
-	require.Equal(t, uint32(8), meta.VersionOffset)
+	require.Equal(t, uint32(9), meta.VersionOffset)
 }
 
 func TestUpgradeColumnCharsetViewIsIdempotent(t *testing.T) {
@@ -304,4 +308,68 @@ func TestUpgradeV406ViewEntriesReplayIdempotently(t *testing.T) {
 		require.NoError(t, entry.Upgrade(txn, 42))
 	}
 	require.Empty(t, executedDDL)
+}
+
+func TestReconcileGeneratedDecimals(t *testing.T) {
+	data, err := os.ReadFile("../../../sql/plan/testdata/legacy_decimal_catalog_bf93e48cd3.json")
+	require.NoError(t, err)
+	var fixtures map[string][]byte
+	require.NoError(t, json.Unmarshal(data, &fixtures))
+	var stored pbplan.TableDef
+	require.NoError(t, stored.Unmarshal(fixtures["old_greatest"]))
+	raw, err := stored.Cols[3].GeneratedCol.Marshal()
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		name     string
+		differs  bool
+		conflict bool
+	}{
+		{"consistent", false, false},
+		{"changed", true, false},
+		{"duplicate key", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var ddl int
+			txn := executor.NewMemTxnExecutor(func(sql string) (executor.Result, error) {
+				switch {
+				case strings.HasPrefix(sql, "select c.att_database"):
+					result := executor.NewMemResult([]types.Type{
+						types.T_varchar.ToType(), types.T_varchar.ToType(),
+						types.T_varchar.ToType(), types.T_varchar.ToType(),
+					}, mpool.MustNewZero())
+					result.NewBatchWithRowCount(1)
+					require.NoError(t, executor.AppendStringRows(result, 0, []string{"legacy"}))
+					require.NoError(t, executor.AppendStringRows(result, 1, []string{"drift"}))
+					require.NoError(t, executor.AppendStringRows(result, 2, []string{"g"}))
+					require.NoError(t, executor.AppendStringRows(result, 3, []string{string(raw)}))
+					return result.GetResult(), nil
+				case strings.HasPrefix(sql, "SELECT 1 FROM `legacy`.`drift` WHERE NOT (`g` <=>"):
+					result := executor.NewMemResult(nil, nil)
+					if tc.differs {
+						result.NewBatchWithRowCount(1)
+					}
+					return result.GetResult(), nil
+				default:
+					require.Equal(t, "ALTER TABLE `legacy`.`drift` ALGORITHM=COPY", sql)
+					ddl++
+					if tc.conflict {
+						return executor.Result{}, moerr.NewDuplicateEntry(t.Context(), "184467440737095516.00", "uk_g")
+					}
+					return executor.Result{}, nil
+				}
+			}, nil)
+			err := reconcileGeneratedDecimals(t.Context(), txn, 42)
+			if tc.conflict {
+				require.True(t, moerr.IsMoErrCode(err, moerr.ErrDuplicateEntry), "%v", err)
+				require.ErrorContains(t, err, "uk_g")
+			} else {
+				require.NoError(t, err)
+			}
+			if tc.differs {
+				require.Equal(t, 1, ddl)
+			} else {
+				require.Zero(t, ddl)
+			}
+		})
+	}
 }

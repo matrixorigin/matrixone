@@ -98,6 +98,7 @@ func alterCopyPreservedGeneratedColumns(old, target *TableDef, alterCtx *AlterTa
 		// generated destination depends on the expression and its inputs.
 		if gen := dst.GeneratedCol; gen != nil && (src.GeneratedCol == nil ||
 			src.GeneratedCol.IsStored != gen.IsStored || src.GeneratedCol.OriginString != gen.OriginString ||
+			alterCtx.recomputeGenerated[src.Name] ||
 			!expressionUnchanged(src.GeneratedCol.Expr)) {
 			return false
 		}
