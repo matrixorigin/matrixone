@@ -1331,7 +1331,7 @@ func (builder *QueryBuilder) setOperationOutputCanPrune(node *plan.Node, pos int
 		return true
 	}
 	expr := node.ProjectList[pos]
-	result := exprCanRemoveProject(expr) && builder.setOperationAliasesCanPrune(expr, memo)
+	result := canDiscardProjection(expr, inInformationSchemaTables(node)) && builder.setOperationAliasesCanPrune(expr, memo)
 	memo[key] = result
 	return result
 }
