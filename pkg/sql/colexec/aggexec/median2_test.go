@@ -696,10 +696,7 @@ func TestSingleGroupMedianChunkIntermediateRoundTrip(t *testing.T) {
 	require.NoError(t, source.(BatchCapacityPreflight).PreflightBatchFill(
 		0, groups, []*vector.Vector{input}))
 	require.NoError(t, source.BatchFill(0, groups, []*vector.Vector{input}))
-	var encoded bytes.Buffer
-	require.NoError(t, source.SaveIntermediateResultOfChunk(0, &encoded))
-	require.NoError(t, target.UnmarshalFromReader(
-		bytes.NewReader(encoded.Bytes()), mp))
+	transferPartial(t, source, 0, target, mp)
 
 	result, err := target.Flush()
 	require.NoError(t, err)
@@ -1062,13 +1059,10 @@ func TestAccountedMedianChunkIntermediateCompatibility(t *testing.T) {
 	require.NoError(t, source.BatchFill(
 		0, []uint64{1, 1, AggBatchSize + 1, AggBatchSize + 1}, []*vector.Vector{input}))
 
-	var encoded bytes.Buffer
-	require.NoError(t, source.SaveIntermediateResultOfChunk(1, &encoded))
 	target, err := MakeAgg(
 		mp, AggIdOfMedian, false, types.T_int64.ToType())
 	require.NoError(t, err)
-	require.NoError(t, target.UnmarshalFromReader(
-		bytes.NewReader(encoded.Bytes()), mp))
+	transferPartial(t, source, 1, target, mp)
 	results, err := target.Flush()
 	require.NoError(t, err)
 	require.Len(t, results, 1)

@@ -110,6 +110,11 @@ var aggregateTraits = map[int64]AggregateTraits{
 	AggIdOfBitmapConstruct:     {EmptyResult: EmptyResultUnsupported, WindowMode: WindowFullPartition},
 	AggIdOfBitmapOr:            {EmptyResult: EmptyResultUnsupported, WindowMode: WindowFullPartition},
 	AggIdOfVectorMatmul:        {EmptyResult: EmptyResultUnsupported},
+	// A user-defined aggregate's call traits are udaTraits; without its
+	// configuration, the traits that keep any plan correct, and its window
+	// mode.
+	AggIdOfUda: {EmptyResult: EmptyResultUnsupported, OrderSensitive: true, SingleStage: true,
+		WindowMode: WindowFullPartition},
 }
 
 // TraitsOfCall returns the traits of a call of aggregate id with config:
@@ -127,18 +132,21 @@ func TraitsOfCall(id int64, config *plan.AggregateConfig) AggregateTraits {
 // udaTraits: a user-defined aggregate with a COMBINEFUNC runs in two stages
 // and does not depend on the order of its rows. One without runs in one
 // stage and takes its rows in order, which may matter to its SFUNC: the
-// planner keeps the order of its input. Nothing synthesizes its empty
-// result from user code.
+// planner keeps the order of its input. A call with an ORDER BY keeps each
+// group's rows and sorts them (OrderedDef): its partial states merge, and
+// its input order does not matter. Nothing synthesizes its empty result
+// from user code. A window evaluates a frame of the whole partition once.
 func udaTraits(uda *plan.UdaConfig) AggregateTraits {
 	var def plan.UdaDefinition
 	if err := def.Unmarshal(uda.Definition); err != nil {
 		return unknownAggregateTraits
 	}
-	single := len(def.Combinefunc) == 0
+	single := len(def.Combinefunc) == 0 && len(uda.Order) == 0
 	return AggregateTraits{
 		EmptyResult:    EmptyResultUnsupported,
 		SingleStage:    single,
 		OrderSensitive: single,
+		WindowMode:     WindowFullPartition,
 	}
 }
 

@@ -1080,7 +1080,7 @@ func TestExplainOrderedGroupConcat(t *testing.T) {
 					GroupConcat: &plan2.GroupConcatConfig{
 						Separator:      "~",
 						ConcatArgCount: 1,
-						Order: []*plan2.GroupConcatOrderKey{{
+						Order: []*plan2.AggregateOrderKey{{
 							ArgIndex: 1,
 							Flag:     uint32(plan2.OrderBySpec_DESC | plan2.OrderBySpec_NULLS_FIRST),
 						}},
@@ -1124,7 +1124,7 @@ func TestExplainOrderedGroupConcat(t *testing.T) {
 				AggConfig: &plan2.AggregateConfig{Kind: &plan2.AggregateConfig_GroupConcat{
 					GroupConcat: &plan2.GroupConcatConfig{
 						ConcatArgCount: 1,
-						Order:          []*plan2.GroupConcatOrderKey{{ArgIndex: 1}},
+						Order:          []*plan2.AggregateOrderKey{{ArgIndex: 1}},
 					},
 				}},
 			},

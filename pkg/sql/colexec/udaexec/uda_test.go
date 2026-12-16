@@ -15,9 +15,12 @@
 package udaexec
 
 import (
+	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"math/rand/v2"
+	"slices"
 	"strings"
 	"testing"
 
@@ -117,8 +120,22 @@ func sumCount(t *testing.T) *plan.UdaDefinition {
 	}
 }
 
-func encode(t *testing.T, def *plan.UdaDefinition) []byte {
+func encodeDef(t *testing.T, def *plan.UdaDefinition) []byte {
 	b, err := def.Marshal()
+	require.NoError(t, err)
+	return b
+}
+
+// encode is the configuration of a call of def: its first argCount
+// arguments are def's, and order, if any, sorts each group's rows.
+func encode(t *testing.T, def *plan.UdaDefinition, argCount int, order ...*plan.AggregateOrderKey) []byte {
+	encoded, err := def.Marshal()
+	require.NoError(t, err)
+	call := &plan.UdaConfig{Definition: encoded, Order: order}
+	if len(order) != 0 {
+		call.ArgCount = uint32(argCount)
+	}
+	b, err := call.Marshal()
 	require.NoError(t, err)
 	return b
 }
@@ -134,8 +151,15 @@ type harness struct {
 }
 
 func newHarness(t *testing.T, def *plan.UdaDefinition, args ...types.Type) *harness {
+	return newOrderedHarness(t, def, len(args), nil, args...)
+}
+
+// newOrderedHarness is a harness of a call of def with ORDER BY order,
+// whose first argCount arguments are def's, then the keys that are not one
+// of them.
+func newOrderedHarness(t *testing.T, def *plan.UdaDefinition, argCount int, order []*plan.AggregateOrderKey, args ...types.Type) *harness {
 	proc := testutil.NewProcess(t)
-	cfg := encode(t, def)
+	cfg := encode(t, def, argCount, order...)
 	prog, err := New(proc, cfg, nil)
 	require.NoError(t, err)
 	t.Cleanup(prog.Free)
@@ -535,7 +559,7 @@ func TestPendingStaysCompact(t *testing.T) {
 func TestTraitsOfCall(t *testing.T) {
 	for _, combine := range []bool{true, false} {
 		cfg := &plan.AggregateConfig{Kind: &plan.AggregateConfig_Uda{
-			Uda: &plan.UdaConfig{Definition: encode(t, concatAgg(t, combine))}}}
+			Uda: &plan.UdaConfig{Definition: encodeDef(t, concatAgg(t, combine))}}}
 		traits := aggexec.TraitsOfCall(aggexec.AggIdOfUda, cfg)
 		require.Equal(t, !combine, traits.SingleStage)
 		require.Equal(t, !combine, traits.OrderSensitive)
@@ -562,4 +586,414 @@ func TestReserveBeforeGrow(t *testing.T) {
 	require.NoError(t, exec.GroupGrow(1))
 	require.NoError(t, exec.BatchFill(1, groups, args))
 	require.Equal(t, []any{"a-long-value-0", "b-long-value-1b-long-value-1", "c-long-value-2d-long-value-3"}, h.flush(exec))
+}
+
+// orderedOracle is, for each group, the concatenation of its rows' values
+// sorted by key, NULL keys first ascending and last descending, then by
+// value ascending: ORDER BY k [DESC], v.
+func orderedOracle(vals []string, keys []*int64, gs []uint64, groups int, desc bool) []any {
+	type row struct {
+		val string
+		key *int64
+	}
+	byGroup := make([][]row, groups)
+	for i, g := range gs {
+		if g != aggexec.GroupNotMatched {
+			byGroup[g-1] = append(byGroup[g-1], row{vals[i], keys[i]})
+		}
+	}
+	want := make([]any, groups)
+	for g, rows := range byGroup {
+		slices.SortFunc(rows, func(a, b row) int {
+			var c int
+			switch {
+			case a.key == nil && b.key == nil:
+				return cmp.Compare(a.val, b.val)
+			case a.key == nil:
+				c = -1
+			case b.key == nil:
+				c = 1
+			default:
+				c = cmp.Compare(*a.key, *b.key)
+			}
+			if desc {
+				c = -c
+			}
+			if c == 0 {
+				c = cmp.Compare(a.val, b.val)
+			}
+			return c
+		})
+		s := ""
+		for _, r := range rows {
+			s += r.val
+		}
+		want[g] = s
+	}
+	return want
+}
+
+// orderedInput is rows distinct values and their keys, one in seven NULL,
+// in shuffled order.
+func orderedInput(rows int) ([]string, []*int64) {
+	r := rand.New(rand.NewPCG(3, 4))
+	vals := make([]string, rows)
+	keys := make([]*int64, rows)
+	for i, k := range r.Perm(rows) {
+		vals[i] = fmt.Sprintf("<%d>", k)
+		if k%7 != 0 {
+			x := int64(k)
+			keys[i] = &x
+		}
+	}
+	return vals, keys
+}
+
+// TestOrderedAgainstOracle: concat_agg(v ORDER BY k), with and without a
+// COMBINEFUNC, takes each group's rows in key order whatever order they
+// arrive in. NULL keys follow ORDER BY's default placement, and a group of
+// more than a unit of rows is stepped a unit at a time.
+func TestOrderedAgainstOracle(t *testing.T) {
+	const rows, groups = 3000, 300
+	vals, keys := orderedInput(rows)
+	dists := distributions(rows, groups)
+	for _, combine := range []bool{true, false} {
+		for _, desc := range []bool{false, true} {
+			for name, gs := range dists {
+				t.Run(fmt.Sprintf("%s/combine=%v/desc=%v", name, combine, desc), func(t *testing.T) {
+					flag := plan.OrderBySpec_ASC
+					if desc {
+						flag = plan.OrderBySpec_DESC
+					}
+					h := newOrderedHarness(t, concatAgg(t, combine), 1, []*plan.AggregateOrderKey{
+						{ArgIndex: 1, Flag: uint32(flag)}, {ArgIndex: 0}}, tStr, tInt)
+					arg, key := strVec(t, h.mp, vals), intVec(t, h.mp, keys)
+					defer arg.Free(h.mp)
+					defer key.Free(h.mp)
+					exec := h.exec(groups)
+					h.fill(exec, gs, []*vector.Vector{arg, key})
+					require.Equal(t, orderedOracle(vals, keys, gs, groups, desc), h.flush(exec))
+				})
+			}
+		}
+	}
+}
+
+// TestOrderedMerge: partial states of an ordered call merge though the
+// aggregate has no COMBINEFUNC, and the merged group takes all its rows in
+// key order.
+func TestOrderedMerge(t *testing.T) {
+	const rows, groups = 1000, 50
+	vals, keys := orderedInput(rows)
+	gs := distributions(rows, groups)["mixed"]
+	h := newOrderedHarness(t, concatAgg(t, false), 1, []*plan.AggregateOrderKey{
+		{ArgIndex: 1, Flag: uint32(plan.OrderBySpec_ASC | plan.OrderBySpec_NULLS_LAST)}, {ArgIndex: 0}}, tStr, tInt)
+	arg, key := strVec(t, h.mp, vals), intVec(t, h.mp, keys)
+	defer arg.Free(h.mp)
+	defer key.Free(h.mp)
+	half := rows / 2
+	a, b := h.exec(groups), h.exec(groups)
+	require.NoError(t, aggexec.MergeError(a))
+	args := []*vector.Vector{arg, key}
+	h.fill(a, gs[:half], args)
+	for offset := half; offset < rows; offset += hashmap.UnitLimit {
+		unit := gs[offset:min(offset+hashmap.UnitLimit, rows)]
+		require.NoError(t, b.BatchFill(offset, unit, args))
+	}
+	all := make([]uint64, groups)
+	for g := range all {
+		all[g] = uint64(g + 1)
+	}
+	require.NoError(t, a.BatchMerge(b, 0, all))
+	// NULLS LAST ascending: the oracle's descending order of negated keys.
+	neg := make([]*int64, rows)
+	for i, k := range keys {
+		if k != nil {
+			x := -*k
+			neg[i] = &x
+		}
+	}
+	require.Equal(t, orderedOracle(vals, neg, gs, groups, true), h.flush(a))
+}
+
+// TestOrderedByArgument: ORDER BY one of the aggregate's own arguments
+// (concat_agg(v ORDER BY 1)) sorts by it, with no hidden key.
+func TestOrderedByArgument(t *testing.T) {
+	h := newOrderedHarness(t, concatAgg(t, false), 1,
+		[]*plan.AggregateOrderKey{{ArgIndex: 0, Flag: uint32(plan.OrderBySpec_DESC)}}, tStr)
+	arg := strVec(t, h.mp, []string{"b", "d", "a", "c", "e"})
+	defer arg.Free(h.mp)
+	exec := h.exec(2)
+	h.fill(exec, []uint64{1, 2, 1, 2, 1}, []*vector.Vector{arg})
+	require.Equal(t, []any{"eba", "dc"}, h.flush(exec))
+}
+
+func TestOrderedTraits(t *testing.T) {
+	cfg := &plan.AggregateConfig{Kind: &plan.AggregateConfig_Uda{Uda: &plan.UdaConfig{
+		Definition: encodeDef(t, concatAgg(t, false)),
+		ArgCount:   1,
+		Order:      []*plan.AggregateOrderKey{{ArgIndex: 1}},
+	}}}
+	traits := aggexec.TraitsOfCall(aggexec.AggIdOfUda, cfg)
+	require.False(t, traits.SingleStage)
+	require.False(t, traits.OrderSensitive)
+}
+
+// TestOrderedInvalidConfig: a configuration whose keys or argument count
+// do not fit the call fails to build.
+func TestOrderedInvalidConfig(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	for name, c := range map[string]struct {
+		argCount int
+		key      *plan.AggregateOrderKey
+	}{
+		"key past the arguments":   {1, &plan.AggregateOrderKey{ArgIndex: 2}},
+		"args past the call":       {3, &plan.AggregateOrderKey{ArgIndex: 1}},
+		"ascending and descending": {1, &plan.AggregateOrderKey{ArgIndex: 1, Flag: uint32(plan.OrderBySpec_ASC | plan.OrderBySpec_DESC)}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			prog, err := New(proc, encode(t, concatAgg(t, false), c.argCount, c.key), nil)
+			if err == nil {
+				defer prog.Free()
+				_, err = prog.Definition([]types.Type{tStr, tInt})
+			}
+			require.Error(t, err)
+		})
+	}
+}
+
+// slidingConcat is concatAgg with a moving definition whose MINVFUNC takes
+// the leaving value off the front of the state, and cannot take a "z" off
+// (NULL), which makes the window recompute its frame.
+func slidingConcat(t *testing.T) *plan.UdaDefinition {
+	def := concatAgg(t, false)
+	def.Moving = &plan.UdaDefinition{
+		Name:       def.Name,
+		StateTypes: []*plan.Type{planType(tStr)},
+		Initcond:   []*plan.Expr{lit(tStr, "")},
+		Sfunc:      []*plan.Expr{call(t, "concat", col(tStr, 0), col(tStr, 1))},
+		Invfunc: []*plan.Expr{call(t, "iff", call(t, "=", col(tStr, 1), lit(tStr, "z")),
+			&plan.Expr{Typ: *planType(tStr), Expr: &plan.Expr_Lit{Lit: &plan.Literal{Isnull: true}}},
+			call(t, "substring", col(tStr, 0), call(t, "+", call(t, "length", col(tStr, 1)), lit(tInt, int64(1)))))},
+	}
+	return def
+}
+
+// slidingSum is strictSum with a strict moving definition: MINVFUNC
+// subtracts, a NULL argument is skipped, and a frame of none sums to NULL.
+func slidingSum(t *testing.T) *plan.UdaDefinition {
+	def := strictSum(t, false)
+	def.Moving = &plan.UdaDefinition{
+		Name:          def.Name,
+		StateTypes:    []*plan.Type{planType(tInt)},
+		Sfunc:         []*plan.Expr{call(t, "+", col(tInt, 0), col(tInt, 1))},
+		SfuncStrict:   true,
+		Invfunc:       []*plan.Expr{call(t, "-", col(tInt, 0), col(tInt, 1))},
+		InvfuncStrict: true,
+	}
+	return def
+}
+
+// slide evaluates the call over ROWS BETWEEN width-1 PRECEDING AND CURRENT
+// ROW of n rows as the window operator does: one executor of the moving
+// definition slides, and its state is copied to each output row's group.
+func (h *harness) slide(args []*vector.Vector, n, width int) []any {
+	newExec := func(groups int) aggexec.GroupAggFuncExec {
+		exec, err := aggexec.MakeDefinedGroupAgg(h.mp, h.prog.MovingDefinition, aggexec.AggIdOfUda,
+			false, false, h.alloc, h.cfg, h.args...)
+		require.NoError(h.t, err)
+		require.NoError(h.t, exec.GroupGrow(groups))
+		return exec
+	}
+	out := newExec(n)
+	defer out.Free()
+	running := newExec(1)
+	defer func() { running.Free() }()
+	require.True(h.t, aggexec.SupportsWindowSliding(running))
+	require.True(h.t, aggexec.MergePreservesSource(out))
+	left, right := 0, 0
+	for j := range n {
+		l, r := max(0, j-width+1), j+1
+		for row := left; row < l; row++ {
+			err := aggexec.RemoveWindowRow(running, row, args)
+			if errors.Is(err, aggexec.ErrWindowRecompute) {
+				running.Free()
+				running = newExec(1)
+				right = l
+				break
+			}
+			require.NoError(h.t, err)
+		}
+		for row := max(right, l); row < r; row++ {
+			require.NoError(h.t, aggexec.AddWindowRow(running, row, args))
+		}
+		left, right = l, r
+		group := []uint64{uint64(j + 1)}
+		if h.alloc != nil {
+			require.NoError(h.t, out.PreflightBatchMerge(running, 0, group))
+		}
+		require.NoError(h.t, out.BatchMerge(running, 0, group))
+	}
+	return h.flush(out)
+}
+
+func TestMovingConcat(t *testing.T) {
+	vals := []string{"a", "bc", "z", "d", "", "ef", "z", "z", "g", "h", "ij", "k"}
+	for _, withAlloc := range []bool{false, true} {
+		for _, width := range []int{1, 2, 3, 5, len(vals) + 1} {
+			h := newHarness(t, slidingConcat(t), tStr)
+			require.True(t, h.prog.HasMoving())
+			if withAlloc {
+				h.alloc = testAllocation(t)
+			}
+			arg := strVec(t, h.mp, vals)
+			got := h.slide([]*vector.Vector{arg}, len(vals), width)
+			arg.Free(h.mp)
+			want := make([]any, len(vals))
+			for j := range vals {
+				want[j] = strings.Join(vals[max(0, j-width+1):j+1], "")
+			}
+			require.Equal(t, want, got, "width %d alloc %v", width, withAlloc)
+		}
+	}
+}
+
+func TestMovingStrictSum(t *testing.T) {
+	v := func(x int64) *int64 { return &x }
+	vals := []*int64{nil, v(1), nil, nil, v(2), v(-3), nil, nil, nil, v(4), v(5)}
+	for _, width := range []int{1, 2, 3, 4} {
+		h := newHarness(t, slidingSum(t), tInt)
+		arg := intVec(t, h.mp, vals)
+		got := h.slide([]*vector.Vector{arg}, len(vals), width)
+		arg.Free(h.mp)
+		want := make([]any, len(vals))
+		for j := range vals {
+			var sum *int64
+			for _, x := range vals[max(0, j-width+1) : j+1] {
+				if x != nil {
+					sum = v(*x + func() int64 {
+						if sum == nil {
+							return 0
+						}
+						return *sum
+					}())
+				}
+			}
+			if sum != nil {
+				want[j] = *sum
+			}
+		}
+		require.Equal(t, want, got, "width %d", width)
+	}
+}
+
+func TestMovingNotForOrderedCall(t *testing.T) {
+	h := newOrderedHarness(t, slidingConcat(t), 1,
+		[]*plan.AggregateOrderKey{{ArgIndex: 0}}, tStr)
+	require.False(t, h.prog.HasMoving())
+	require.False(t, newHarness(t, concatAgg(t, false), tStr).prog.HasMoving())
+}
+
+func TestMovingInvalidDefinition(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	for _, mutate := range []func(*plan.UdaDefinition){
+		func(d *plan.UdaDefinition) { d.Moving.Invfunc = nil },
+		func(d *plan.UdaDefinition) { d.Moving.Combinefunc = d.Moving.Sfunc },
+		func(d *plan.UdaDefinition) { d.Moving.Moving = &plan.UdaDefinition{} },
+	} {
+		def := slidingConcat(t)
+		mutate(def)
+		_, err := New(proc, encode(t, def, 1), nil)
+		require.ErrorContains(t, err, "invalid moving definition")
+	}
+}
+
+// stickySum is a strict moving aggregate whose state (sum, count) takes a
+// NULL sum from a 0: a strict MSFUNC then leaves the state alone, and a
+// strict MINVFUNC cannot take a row out of it, so the frame is recomputed.
+func stickySum(t *testing.T) *plan.UdaDefinition {
+	null := &plan.Expr{Typ: *planType(tInt), Expr: &plan.Expr_Lit{Lit: &plan.Literal{Isnull: true}}}
+	def := slidingSum(t)
+	def.Moving = &plan.UdaDefinition{
+		Name:       def.Name,
+		StateTypes: []*plan.Type{planType(tInt), planType(tInt)},
+		Initcond:   []*plan.Expr{lit(tInt, int64(0)), lit(tInt, int64(0))},
+		Sfunc: []*plan.Expr{
+			call(t, "iff", call(t, "=", col(tInt, 2), lit(tInt, int64(0))), null, call(t, "+", col(tInt, 0), col(tInt, 2))),
+			call(t, "+", col(tInt, 1), lit(tInt, int64(1))),
+		},
+		SfuncStrict: true,
+		Invfunc: []*plan.Expr{
+			call(t, "-", col(tInt, 0), col(tInt, 2)),
+			call(t, "-", col(tInt, 1), lit(tInt, int64(1))),
+		},
+		InvfuncStrict: true,
+		Finalfunc:     col(tInt, 0),
+	}
+	return def
+}
+
+func TestMovingStrictNullState(t *testing.T) {
+	v := func(x int64) *int64 { return &x }
+	vals := []*int64{v(1), v(2), v(0), v(3), nil, v(4), v(5), v(0), v(0), v(6), v(7), v(8)}
+	for _, width := range []int{1, 2, 3, 5} {
+		h := newHarness(t, stickySum(t), tInt)
+		arg := intVec(t, h.mp, vals)
+		got := h.slide([]*vector.Vector{arg}, len(vals), width)
+		arg.Free(h.mp)
+		want := make([]any, len(vals))
+		for j := range vals {
+			// A fresh evaluation of the frame.
+			sum, null := int64(0), false
+			for _, x := range vals[max(0, j-width+1) : j+1] {
+				switch {
+				case x == nil || null:
+				case *x == 0:
+					null = true
+				default:
+					sum += *x
+				}
+			}
+			if !null {
+				want[j] = sum
+			}
+		}
+		require.Equal(t, want, got, "width %d", width)
+	}
+}
+
+func TestMovingSfuncNull(t *testing.T) {
+	def := slidingSum(t)
+	// MSFUNC returns NULL for a 2.
+	def.Moving.Sfunc = []*plan.Expr{call(t, "iff", call(t, "=", col(tInt, 1), lit(tInt, int64(2))),
+		&plan.Expr{Typ: *planType(tInt), Expr: &plan.Expr_Lit{Lit: &plan.Literal{Isnull: true}}},
+		call(t, "+", col(tInt, 0), col(tInt, 1)))}
+	h := newHarness(t, def, tInt)
+	v := func(x int64) *int64 { return &x }
+	arg := intVec(t, h.mp, []*int64{v(1), v(2)})
+	defer arg.Free(h.mp)
+	exec, err := aggexec.MakeDefinedGroupAgg(h.mp, h.prog.MovingDefinition, aggexec.AggIdOfUda,
+		false, false, nil, h.cfg, h.args...)
+	require.NoError(t, err)
+	defer exec.Free()
+	require.NoError(t, exec.GroupGrow(1))
+	args := []*vector.Vector{arg}
+	require.NoError(t, aggexec.AddWindowRow(exec, 0, args))
+	require.ErrorContains(t, aggexec.AddWindowRow(exec, 1, args), "MSFUNC of aggregate strict_sum returned NULL")
+}
+
+// TestWindowPrefixSnapshotSyncs: a running window copies the prefix state
+// of a UDA, whose Fill keeps rows until it syncs them.
+func TestWindowPrefixSnapshotSyncs(t *testing.T) {
+	h := newHarness(t, strictSum(t, true), tInt)
+	v := func(x int64) *int64 { return &x }
+	arg := intVec(t, h.mp, []*int64{v(3), v(4)})
+	defer arg.Free(h.mp)
+	src, dst := h.exec(1), h.exec(2)
+	require.True(t, aggexec.SupportsWindowPrefixSnapshot(src))
+	for row := range 2 {
+		require.NoError(t, src.Fill(0, row, []*vector.Vector{arg}))
+		require.NoError(t, aggexec.SnapshotWindowPrefix(dst, src, row, 0))
+	}
+	require.Equal(t, []any{int64(3), int64(7)}, h.flush(dst))
 }

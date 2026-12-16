@@ -82,16 +82,7 @@ func initAggregate(ses *Session, execCtx *ExecCtx, tenant *TenantInfo, cf *tree.
 	}
 
 	opts := cf.Aggregate
-	var initcond []*string
-	if opts.InitCond != nil {
-		initcond = make([]*string, len(opts.InitCond))
-		for i := range opts.InitCond {
-			if text, null := opts.InitCondText(i); !null {
-				initcond[i] = &text
-			}
-		}
-	}
-	body, err := plan2.NewUdaBody(dbName, opts, initcond)
+	body, err := plan2.NewUdaBody(dbName, opts)
 	if err != nil {
 		return err
 	}
@@ -101,7 +92,10 @@ func initAggregate(ses *Session, execCtx *ExecCtx, tenant *TenantInfo, cf *tree.
 	if err != nil {
 		return err
 	}
-	if err = checkUdaInitCond(ctx, ses, opts, initcond); err != nil {
+	if err = plan2.ResolveUdaMoving(ctx, ses.GetTxnCompileCtx(), resolved); err != nil {
+		return err
+	}
+	if err = checkUdaInitCond(ctx, ses, opts); err != nil {
 		return err
 	}
 	encoded, err := plan2.EncodeUdaBody(body)
@@ -174,12 +168,21 @@ func udaRetTypeName(t types.Type) string {
 	return name
 }
 
-// checkUdaInitCond casts each INITCOND literal to its state type, as a bind
-// of the aggregate later does, so a value that does not convert fails the
-// CREATE.
-func checkUdaInitCond(ctx context.Context, ses *Session, opts *tree.AggregateOptions, initcond []*string) error {
+// checkUdaInitCond casts each INITCOND and MINITCOND literal to its state
+// type, as a bind of the aggregate later does, so a value that does not
+// convert fails the CREATE.
+func checkUdaInitCond(ctx context.Context, ses *Session, opts *tree.AggregateOptions) error {
+	if err := checkUdaInitCondOf(ctx, ses, opts, ""); err != nil || opts.Moving == nil {
+		return err
+	}
+	return checkUdaInitCondOf(ctx, ses, opts.Moving, "M")
+}
+
+// checkUdaInitCondOf is checkUdaInitCond of opts, whose option names take
+// prefix ("M" for the moving ones).
+func checkUdaInitCondOf(ctx context.Context, ses *Session, opts *tree.AggregateOptions, prefix string) error {
 	var casts []string
-	for i, text := range initcond {
+	for i, text := range plan2.UdaInitCond(opts) {
 		if text == nil {
 			continue
 		}
@@ -193,7 +196,7 @@ func checkUdaInitCond(ctx context.Context, ses *Session, opts *tree.AggregateOpt
 	bh := ses.GetBackgroundExec(ctx)
 	defer bh.Close()
 	if err := bh.Exec(ctx, "select "+strings.Join(casts, ", ")); err != nil {
-		return moerr.NewInvalidInputNoCtxf("INITCOND does not convert to STYPE: %v", err)
+		return moerr.NewInvalidInputNoCtxf("%sINITCOND does not convert to %sSTYPE: %v", prefix, prefix, err)
 	}
 	return nil
 }
@@ -271,8 +274,14 @@ func checkUdaDependentsOnReplace(ctx context.Context, bh BackgroundExec, db, nam
 		return err
 	}
 	for _, dep := range deps {
-		want := dep.body.StateTypes()
-		if dep.role == "FINALFUNC" {
+		// A function returns its definition's state, or a FINALFUNC the
+		// result; a moving one (MSFUNC ...) the moving state.
+		state := dep.body
+		if strings.HasPrefix(dep.role, "M") {
+			state = dep.body.Moving
+		}
+		want := state.StateTypes()
+		if strings.HasSuffix(dep.role, "FINALFUNC") {
 			if dep.body.Result == nil {
 				continue
 			}

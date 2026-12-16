@@ -210,6 +210,14 @@ func newMergeGroupOp(aggs []aggexec.AggFuncExecExpression) *MergeGroup {
 	return mg
 }
 
+// newMergeGroupOf builds the MergeGroup that takes partial's results. Like
+// compile, it gives the MergeGroup the partial's hash mode.
+func newMergeGroupOf(partial *Group, aggs []aggexec.AggFuncExecExpression) *MergeGroup {
+	mg := newMergeGroupOp(aggs)
+	mg.PartialHashMode, mg.PartialKeyNullable = partial.PartialHashMode()
+	return mg
+}
+
 func TestGroupConcatFinalResultReportsWarning(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	session := &groupConcatWarningSession{}
@@ -607,7 +615,6 @@ func cloneBatch(t *testing.T, proc *process.Process, bat *batch.Batch) *batch.Ba
 
 	cloned, err := bat.Dup(proc.Mp())
 	require.NoError(t, err)
-	require.NoError(t, cloned.SetExtraBuf(proc.Mp(), bat.ExtraBuf()))
 	return cloned
 }
 
@@ -744,7 +751,7 @@ func TestMergeGroupPreservesHeterogeneousPartialProvenance(t *testing.T) {
 	partial.Free(proc, false, nil)
 	input.Clean(proc.Mp())
 
-	merge := newMergeGroupOp([]aggexec.AggFuncExecExpression{minTextColumnAgg(1)})
+	merge := newMergeGroupOf(partial, []aggexec.AggFuncExecExpression{minTextColumnAgg(1)})
 	merge.AppendChild(colexec.NewMockOperator().WithBatchs([]*batch.Batch{partialBatch}))
 	require.NoError(t, merge.Prepare(proc))
 	outputs := collectBatches(t, merge, proc)
@@ -759,24 +766,25 @@ func TestMergeGroupPreservesHeterogeneousPartialProvenance(t *testing.T) {
 	require.Zero(t, proc.Mp().CurrNB())
 }
 
-// A current partial carries nothing after its aggregate states; MergeGroup
-// rejects a partial that does.
-func TestMergeGroupPartialRejectsTrailingBytes(t *testing.T) {
-	for _, trailing := range []bool{false, true} {
-		t.Run(fmt.Sprintf("trailing=%t", trailing), func(t *testing.T) {
+// A partial's aggregate states follow its group keys as columns; MergeGroup
+// rejects a partial that lacks them.
+func TestMergeGroupRejectsPartialWithoutStateColumns(t *testing.T) {
+	for _, stripped := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stripped=%t", stripped), func(t *testing.T) {
 			proc := testutil.NewProcess(t)
 			t.Cleanup(func() {
 				require.Zero(t, proc.Mp().CurrNB())
 				proc.Free()
 			})
 			partial := buildPreparedMinPartial(t, proc, preparedPartialSpec{rows: 1})
-			if !trailing {
+			if !stripped {
 				output := mergePreparedMinPartial(t, proc, partial)
 				require.Equal(t, "5", output.Vecs[0].GetStringAt(0))
 				return
 			}
-			require.NoError(t, partial.SetExtraBuf(proc.Mp(),
-				append(append([]byte(nil), partial.ExtraBuf()...), 'P', 'P', 'K', 1)))
+			require.Len(t, partial.Vecs, 1)
+			partial.Vecs[0].Free(proc.Mp())
+			partial.Vecs = partial.Vecs[:0]
 			child := colexec.NewMockOperator().WithBatchs([]*batch.Batch{partial})
 			t.Cleanup(func() { child.Free(proc, false, nil) })
 			merge := newMergeGroupOp([]aggexec.AggFuncExecExpression{minPreparedParamAgg()})
@@ -785,7 +793,7 @@ func TestMergeGroupPartialRejectsTrailingBytes(t *testing.T) {
 			require.NoError(t, merge.Prepare(proc))
 			result, err := vm.Exec(merge, proc)
 			require.Nil(t, result.Batch)
-			require.ErrorContains(t, err, "unexpected bytes after the aggregate partial")
+			require.ErrorContains(t, err, "lacks its aggregate state columns")
 		})
 	}
 }
@@ -804,7 +812,14 @@ func TestOrdinaryGroupPartialKeepsLegacyWireFormat(t *testing.T) {
 	current := buildPartialH0Batch(t, proc, []int32{1, 2})
 	t.Cleanup(func() { current.Clean(proc.Mp()) })
 
-	require.Equal(t, legacy.ExtraBuf(), current.ExtraBuf())
+	require.Len(t, current.Vecs, len(legacy.Vecs))
+	for i := range legacy.Vecs {
+		want, err := legacy.Vecs[i].MarshalBinary()
+		require.NoError(t, err)
+		got, err := current.Vecs[i].MarshalBinary()
+		require.NoError(t, err)
+		require.Equal(t, want, got)
+	}
 }
 
 func TestPartialMergeFollowsAllAggregateStates(t *testing.T) {
@@ -849,11 +864,14 @@ func TestPartialMergeFollowsAllAggregateStates(t *testing.T) {
 	}
 }
 
-func buildPartialGroupBatches(t *testing.T, proc *process.Process, sources []*batch.Batch, forceGroupTypesNotNull bool) []*batch.Batch {
+// buildPartialGroupBatches returns the partials of sources, and the (freed)
+// Group that produced them, for newMergeGroupOf.
+func buildPartialGroupBatches(t *testing.T, proc *process.Process, sources []*batch.Batch, forceGroupTypesNotNull bool) ([]*batch.Batch, *Group) {
 	t.Helper()
 
 	groupBy := []*plan.Expr{colExpr(0, types.T_int32), colExpr(1, types.T_int32)}
 	partialBatches := make([]*batch.Batch, 0, len(sources))
+	var producer *Group
 	for _, source := range sources {
 		partial := newGroupOp(proc, groupBy, []aggexec.AggFuncExecExpression{countStarAgg()})
 		partial.NeedEval = false
@@ -870,8 +888,9 @@ func buildPartialGroupBatches(t *testing.T, proc *process.Process, sources []*ba
 			partialBatches = append(partialBatches, cloned)
 		}
 		partial.Free(proc, false, nil)
+		producer = partial
 	}
-	return partialBatches
+	return partialBatches, producer
 }
 
 func assertMergedTicketCounts(t *testing.T, finals []*batch.Batch, wantNull, wantNonNull int64) {
@@ -1929,7 +1948,7 @@ func TestGroupConsumesReusableGroupingSetProjectionBatches(t *testing.T) {
 	child.Free(proc, false, nil)
 
 	mergeChild := colexec.NewMockOperator().WithBatchs(partials)
-	merge := newMergeGroupOp([]aggexec.AggFuncExecExpression{sumAgg(2)})
+	merge := newMergeGroupOf(g, []aggexec.AggFuncExecExpression{sumAgg(2)})
 	merge.GroupingAware = true
 	merge.AppendChild(mergeChild)
 	require.NoError(t, merge.Prepare(proc))
@@ -2011,7 +2030,7 @@ func TestGroupPreservesEmptyGroupingSetAcrossPartialMerge(t *testing.T) {
 	mergeChild := colexec.NewMockOperator().WithBatchs(partials)
 	t.Cleanup(func() { mergeChild.Free(proc, false, nil) })
 	partialsOwned = false
-	merge := newMergeGroupOp(aggs)
+	merge := newMergeGroupOf(partialGroup, aggs)
 	t.Cleanup(func() { merge.Free(proc, false, nil) })
 	merge.GroupingAware = true
 	merge.EmptyGroupingSetIDs = []int64{1}
@@ -2171,6 +2190,7 @@ func TestMergeGroupRejectsMalformedEmptyGroupingSetMetadata(t *testing.T) {
 func TestMergeGroupUsesDeclaredGroupingDomainAcrossPartialBatches(t *testing.T) {
 	proc := testutil.NewProcess(t)
 
+	var producer *Group
 	makePartial := func(key *vector.Vector, setID int64, value int32) *batch.Batch {
 		input := batch.NewWithSize(4)
 		input.Vecs[0] = key
@@ -2192,6 +2212,7 @@ func TestMergeGroupUsesDeclaredGroupingDomainAcrossPartialBatches(t *testing.T) 
 		partial := cloneBatch(t, proc, outputs[0])
 		partialGroup.Free(proc, false, nil)
 		child.Free(proc, false, nil)
+		producer = partialGroup
 		return partial
 	}
 
@@ -2205,7 +2226,7 @@ func TestMergeGroupUsesDeclaredGroupingDomainAcrossPartialBatches(t *testing.T) 
 
 	mergeChild := colexec.NewMockOperator().WithBatchs(
 		[]*batch.Batch{active, rolled})
-	merge := newMergeGroupOp([]aggexec.AggFuncExecExpression{sumAgg(2)})
+	merge := newMergeGroupOf(producer, []aggexec.AggFuncExecExpression{sumAgg(2)})
 	merge.GroupingAware = true
 	merge.AppendChild(mergeChild)
 	require.NoError(t, merge.Prepare(proc))
@@ -2237,6 +2258,7 @@ func TestMergeGroupUsesReducedHashKey(t *testing.T) {
 	}
 
 	partials := make([]*batch.Batch, 0, 2)
+	var producer *Group
 	for _, payload := range []int32{10, 11} {
 		input := makeInput(payload)
 		partial := newGroupOp(proc,
@@ -2251,9 +2273,10 @@ func TestMergeGroupUsesReducedHashKey(t *testing.T) {
 		partials = append(partials, cloneBatch(t, proc, outputs[0]))
 		partial.Free(proc, false, nil)
 		input.Clean(proc.Mp())
+		producer = partial
 	}
 
-	merge := newMergeGroupOp([]aggexec.AggFuncExecExpression{countStarAgg()})
+	merge := newMergeGroupOf(producer, []aggexec.AggFuncExecExpression{countStarAgg()})
 	merge.GroupByHashKey = []int32{0, 2, 3}
 	merge.AppendChild(colexec.NewMockOperator().WithBatchs(partials))
 	require.NoError(t, merge.Prepare(proc))
@@ -2274,6 +2297,7 @@ func TestMergeGroupDeduplicatesCountDistinctAcrossPartialGroups(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	defer proc.Free()
 
+	var producer *Group
 	buildPartial := func(groups, values []int32, nulls []uint64) *batch.Batch {
 		input := batch.NewWithSize(2)
 		input.Vecs[0] = testutil.MakeInt32Vector(groups, nil, proc.Mp())
@@ -2293,6 +2317,7 @@ func TestMergeGroupDeduplicatesCountDistinctAcrossPartialGroups(t *testing.T) {
 		result := cloneBatch(t, proc, outputs[0])
 		partial.Free(proc, false, nil)
 		child.Free(proc, false, nil)
+		producer = partial
 		return result
 	}
 
@@ -2301,7 +2326,7 @@ func TestMergeGroupDeduplicatesCountDistinctAcrossPartialGroups(t *testing.T) {
 		buildPartial([]int32{1, 1, 2, 2, 3}, []int32{2, 3, 7, 8, 0}, []uint64{4}),
 	}
 	child := colexec.NewMockOperator().WithBatchs(partials)
-	merge := newMergeGroupOp([]aggexec.AggFuncExecExpression{countDistinctAgg(1)})
+	merge := newMergeGroupOf(producer, []aggexec.AggFuncExecExpression{countDistinctAgg(1)})
 	merge.AppendChild(child)
 	require.NoError(t, merge.Prepare(proc))
 	finals := collectBatches(t, merge, proc)
@@ -2745,7 +2770,7 @@ func TestGroupStreamingDoesNotPublishAfterInputCancellation(t *testing.T) {
 	require.Equal(t, vm.Eval, g.ctr.state)
 	require.Zero(t, g.ctr.currBatchIdx)
 	require.NotEmpty(t, g.ctr.groupByBatches)
-	require.Empty(t, g.ctr.groupByBatches[0].ExtraBuf())
+	require.Len(t, g.ctr.groupByBatches[0].Vecs, 1, "no aggregate state columns are appended")
 
 	g.Reset(proc, true, context.Canceled)
 	require.Nil(t, g.ctr.mp)
@@ -3221,9 +3246,9 @@ func TestMergeGroupPreservesLateNullableGroupKeys(t *testing.T) {
 	second.Vecs[1] = testutil.MakeInt32Vector([]int32{0, 0}, []uint64{0, 1}, proc.Mp())
 	second.SetRowCount(2)
 
-	partialBatches := buildPartialGroupBatches(t, proc, []*batch.Batch{first, second}, true)
+	partialBatches, producer := buildPartialGroupBatches(t, proc, []*batch.Batch{first, second}, true)
 
-	merge := newMergeGroupOp([]aggexec.AggFuncExecExpression{countStarAgg()})
+	merge := newMergeGroupOf(producer, []aggexec.AggFuncExecExpression{countStarAgg()})
 	merge.AppendChild(colexec.NewMockOperator().WithBatchs(partialBatches))
 	require.NoError(t, merge.Prepare(proc))
 	finalBatches := collectBatches(t, merge, proc)
@@ -3283,40 +3308,6 @@ func TestGroupCompositeShortCharKeysPreserveFieldBoundaries(t *testing.T) {
 		"CHAR canonicalization must not merge distinct composite fields")
 	g.Free(proc, false, nil)
 	child.Free(proc, false, nil)
-}
-
-func TestMergeGroupKeepsLegacyLongHStrCompatibleBeforeV78(t *testing.T) {
-	proc := testutil.NewProcess(t)
-	defer proc.Free()
-	proc.Ctx = context.WithValue(proc.Ctx, defines.RemoteRunContext{}, true)
-	setGroupProtocolVersionForTest(t, proc, defines.MORPCVersion77)
-
-	longType := types.New(types.T_varchar, 64, 0)
-	partial := batch.NewWithSize(1)
-	partial.Vecs[0] = vector.NewVec(longType, proc.Mp())
-	require.NoError(t, vector.AppendBytes(
-		partial.Vecs[0], []byte("already-compatible-long-key"), false, proc.Mp()))
-	partial.SetRowCount(1)
-	var extra bytes.Buffer
-	mtyp := int32(HStr)
-	extra.Write(types.EncodeInt32(&mtyp))
-	nullable := false
-	extra.Write(types.EncodeBool(&nullable))
-	nAggs := int32(0)
-	extra.Write(types.EncodeInt32(&nAggs))
-	require.NoError(t, partial.SetExtraBuf(proc.Mp(), extra.Bytes()))
-
-	merge := newMergeGroupOp(nil)
-	t.Cleanup(func() {
-		merge.Free(proc, false, nil)
-		partial.Clean(proc.Mp())
-	})
-	require.NoError(t, merge.Prepare(proc))
-	needSpill, err := merge.buildOneBatch(proc, partial)
-	require.NoError(t, err)
-	require.False(t, needSpill)
-	require.Equal(t, int32(HStr), merge.ctr.mtyp)
-	require.Equal(t, uint64(1), merge.ctr.hr.Hash.GroupCount())
 }
 
 func TestGroupDuplicateInputDoesNotOverallocateAggregateState(t *testing.T) {
@@ -3380,23 +3371,12 @@ func TestMergeGroupRejectsHashMetadataIncompatibleWithVectors(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	defer proc.Free()
 
-	makePartialForType := func(mtyp int32, vectors ...*vector.Vector) *batch.Batch {
+	// The partials have no aggregates, so they are their key columns.
+	makePartial := func(vectors ...*vector.Vector) *batch.Batch {
 		partial := batch.NewWithSize(len(vectors))
 		copy(partial.Vecs, vectors)
-		if len(vectors) != 0 {
-			partial.SetRowCount(vectors[0].Length())
-		}
-		var extra bytes.Buffer
-		nullable := false
-		nAggs := int32(0)
-		extra.Write(types.EncodeInt32(&mtyp))
-		extra.Write(types.EncodeBool(&nullable))
-		extra.Write(types.EncodeInt32(&nAggs))
-		require.NoError(t, partial.SetExtraBuf(proc.Mp(), extra.Bytes()))
+		partial.SetRowCount(vectors[0].Length())
 		return partial
-	}
-	makePartial := func(vectors ...*vector.Vector) *batch.Batch {
-		return makePartialForType(H8, vectors...)
 	}
 	tests := []struct {
 		name    string
@@ -3412,14 +3392,14 @@ func TestMergeGroupRejectsHashMetadataIncompatibleWithVectors(t *testing.T) {
 			want: "H8 hash key width exceeds 8 bytes",
 		},
 		{
-			name: "non-nullable metadata contains NULL",
+			name: "non-nullable mode receives NULL",
 			partial: makePartial(
 				testutil.MakeInt32Vector([]int32{0}, []uint64{0}, proc.Mp()),
 			),
 			want: "marks keys non-nullable",
 		},
 		{
-			name: "non-nullable metadata contains const NULL",
+			name: "non-nullable mode receives const NULL",
 			partial: makePartial(
 				vector.NewConstNull(types.T_int32.ToType(), 1, proc.Mp()),
 			),
@@ -3430,6 +3410,7 @@ func TestMergeGroupRejectsHashMetadataIncompatibleWithVectors(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			merge := newMergeGroupOp(nil)
+			merge.PartialHashMode = H8
 			t.Cleanup(func() {
 				merge.Free(proc, true, nil)
 				test.partial.Clean(proc.Mp())
@@ -3480,8 +3461,8 @@ func TestMergeGroupAcceptsNotNullableGroupingPartial(t *testing.T) {
 			partial.Clean(proc.Mp())
 		}
 	})
-	// Exercise the actual cross-CN representation, including aggregate/hash
-	// metadata in ExtraBuf.
+	// Exercise the actual cross-CN representation, including the aggregate
+	// state columns.
 	var wire bytes.Buffer
 	_, err := partial.MarshalBinaryWithBuffer(&wire, true)
 	require.NoError(t, err)
@@ -3501,7 +3482,7 @@ func TestMergeGroupAcceptsNotNullableGroupingPartial(t *testing.T) {
 	mergeChild := colexec.NewMockOperator().WithBatchs([]*batch.Batch{partial})
 	t.Cleanup(func() { mergeChild.Free(proc, false, nil) })
 	partial = nil
-	merge := newMergeGroupOp([]aggexec.AggFuncExecExpression{countStarAgg()})
+	merge := newMergeGroupOf(partialGroup, []aggexec.AggFuncExecExpression{countStarAgg()})
 	t.Cleanup(func() { merge.Free(proc, false, nil) })
 	merge.AppendChild(mergeChild)
 	require.NoError(t, merge.Prepare(proc))
@@ -3583,6 +3564,7 @@ func TestMergeGroupAccountedOrderedPercentileSpillModes(t *testing.T) {
 			}
 			var generation *process.ExecutionResourceGeneration
 			var partials []*batch.Batch
+			var lastPartial *Group
 			for producer := 0; producer < producers; producer++ {
 				input := batch.NewWithSize(int(valueCol) + 1)
 				values := make([]int64, rows)
@@ -3616,6 +3598,7 @@ func TestMergeGroupAccountedOrderedPercentileSpillModes(t *testing.T) {
 					partials = append(partials, cloneBatch(t, proc, bat))
 				}
 				partial.Free(proc, false, nil)
+				lastPartial = partial
 				require.NoError(t, partial.ctr.clearAllocationAccount(allocation.account))
 				// Dup retains the allocation owner for transported key vectors.
 				// Finalize the producer account after the merge child frees them.
@@ -3626,7 +3609,7 @@ func TestMergeGroupAccountedOrderedPercentileSpillModes(t *testing.T) {
 				child.Free(proc, false, nil)
 			}
 			child := colexec.NewMockOperator().WithBatchs(partials)
-			merge := newMergeGroupOp(aggs)
+			merge := newMergeGroupOf(lastPartial, aggs)
 			merge.SpillMem = 1
 			merge.AppendChild(child)
 			allocation := installGroupTestAllocation(t, merge, proc, 128<<20, generation)
@@ -3711,7 +3694,7 @@ func TestMergeGroupUsesIncomingGroupedModeForMedian(t *testing.T) {
 	child.Free(proc, false, nil)
 
 	mergeChild := colexec.NewMockOperator().WithBatchs([]*batch.Batch{partial})
-	merge := newMergeGroupOp([]aggexec.AggFuncExecExpression{aggexec.MakeAggFunctionExpression(
+	merge := newMergeGroupOf(partialGroup, []aggexec.AggFuncExecExpression{aggexec.MakeAggFunctionExpression(
 		aggexec.AggIdOfMedian,
 		false,
 		[]*plan.Expr{colExpr(1, types.T_int64)},
@@ -3759,19 +3742,11 @@ func TestMergeGroupHonorsCancellationAfterInput(t *testing.T) {
 	partial.Vecs[0] = testutil.MakeInt32Vector([]int32{1, 2, 3}, nil, proc.Mp())
 	partial.SetRowCount(3)
 
-	var extra bytes.Buffer
-	mtyp := int32(H8)
-	nullable := false
-	nAggs := int32(0)
-	extra.Write(types.EncodeInt32(&mtyp))
-	extra.Write(types.EncodeBool(&nullable))
-	extra.Write(types.EncodeInt32(&nAggs))
-	require.NoError(t, partial.SetExtraBuf(proc.Mp(), extra.Bytes()))
-
 	ctx, cancel := context.WithCancel(proc.Ctx)
 	proc.Ctx = ctx
 	child := colexec.NewMockOperator().WithBatchs([]*batch.Batch{partial}).WithEndOfDataCallback(cancel)
 	merge := newMergeGroupOp(nil)
+	merge.PartialHashMode = H8
 	merge.AppendChild(child)
 	require.NoError(t, merge.Prepare(proc))
 
@@ -3795,7 +3770,6 @@ func TestMergeGroupHonorsCancellationAfterInput(t *testing.T) {
 	freshPartial := batch.NewWithSize(1)
 	freshPartial.Vecs[0] = testutil.MakeInt32Vector([]int32{3, 1, 2}, nil, proc.Mp())
 	freshPartial.SetRowCount(3)
-	require.NoError(t, freshPartial.SetExtraBuf(proc.Mp(), extra.Bytes()))
 	child = colexec.NewMockOperator().WithBatchs([]*batch.Batch{freshPartial})
 	merge.Children = nil
 	merge.AppendChild(child)
@@ -3813,21 +3787,13 @@ func TestMergeGroupSpillWriteHonorsCancellationAfterInputBatch(t *testing.T) {
 	partial.Vecs[0] = testutil.MakeInt32Vector([]int32{1, 2, 3}, nil, proc.Mp())
 	partial.SetRowCount(3)
 
-	var extra bytes.Buffer
-	mtyp := int32(H8)
-	nullable := false
-	nAggs := int32(0)
-	extra.Write(types.EncodeInt32(&mtyp))
-	extra.Write(types.EncodeBool(&nullable))
-	extra.Write(types.EncodeInt32(&nAggs))
-	require.NoError(t, partial.SetExtraBuf(proc.Mp(), extra.Bytes()))
-
 	ctx, cancel := context.WithCancel(baseCtx)
 	proc.Ctx = ctx
 	child := colexec.NewMockOperator().
 		WithBatchs([]*batch.Batch{partial}).
 		WithBatchCallback(func(int) { cancel() })
 	merge := newMergeGroupOp(nil)
+	merge.PartialHashMode = H8
 	merge.SpillMem = 1
 	merge.AppendChild(child)
 	require.NoError(t, merge.Prepare(proc))
@@ -3861,9 +3827,9 @@ func TestMergeGroupFreesSpillAggListAfterBatchMerge(t *testing.T) {
 	second.Vecs[1] = testutil.MakeInt32Vector([]int32{20, 20}, nil, proc.Mp())
 	second.SetRowCount(2)
 
-	partialBatches := buildPartialGroupBatches(t, proc, []*batch.Batch{first, second}, false)
+	partialBatches, producer := buildPartialGroupBatches(t, proc, []*batch.Batch{first, second}, false)
 
-	merge := newMergeGroupOp([]aggexec.AggFuncExecExpression{countStarAgg()})
+	merge := newMergeGroupOf(producer, []aggexec.AggFuncExecExpression{countStarAgg()})
 	require.NoError(t, merge.Prepare(proc))
 	defer merge.Free(proc, false, nil)
 
@@ -3874,7 +3840,9 @@ func TestMergeGroupFreesSpillAggListAfterBatchMerge(t *testing.T) {
 	}
 }
 
-func TestMergeGroupRejectsAggregateStateRowCountMismatch(t *testing.T) {
+// Each state column holds one row per group, as the keys do; MergeGroup
+// rejects a partial whose state columns disagree with its keys.
+func TestMergeGroupRejectsStateColumnRowCountMismatch(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	defer proc.Free()
 
@@ -3887,17 +3855,18 @@ func TestMergeGroupRejectsAggregateStateRowCountMismatch(t *testing.T) {
 	}
 	threeRows := makeSource([]int32{1, 2, 3})
 	twoRows := makeSource([]int32{4, 5})
-	partials := buildPartialGroupBatches(
+	partials, producer := buildPartialGroupBatches(
 		t, proc, []*batch.Batch{threeRows, twoRows}, false)
 	threeRows.Clean(proc.Mp())
 	twoRows.Clean(proc.Mp())
 	require.Len(t, partials, 2)
+	require.Len(t, partials[0].Vecs, 3)
 
-	require.NoError(t, partials[0].SetExtraBuf(proc.Mp(), partials[1].ExtraBuf()))
-	merge := newMergeGroupOp([]aggexec.AggFuncExecExpression{countStarAgg()})
+	partials[0].Vecs[2], partials[1].Vecs[2] = partials[1].Vecs[2], partials[0].Vecs[2]
+	merge := newMergeGroupOf(producer, []aggexec.AggFuncExecExpression{countStarAgg()})
 	require.NoError(t, merge.Prepare(proc))
 	_, err := merge.buildOneBatch(proc, partials[0])
-	require.ErrorContains(t, err, "does not match record row count")
+	require.ErrorContains(t, err, "invalid merge-group partial column 2 length")
 	merge.Free(proc, true, err)
 	for _, partial := range partials {
 		partial.Clean(proc.Mp())
@@ -3905,20 +3874,46 @@ func TestMergeGroupRejectsAggregateStateRowCountMismatch(t *testing.T) {
 	require.Zero(t, proc.Mp().CurrNB())
 }
 
-func TestMergeGroupRejectsMultiRowH0Partial(t *testing.T) {
-	proc := testutil.NewProcess(t)
-	defer proc.Free()
+// An H0 partial is one row of aggregate states and no group keys.
+func TestMergeGroupRejectsMalformedH0Partial(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		mangle func(t *testing.T, proc *process.Process, partial *batch.Batch)
+	}{
+		{
+			name: "two rows",
+			mangle: func(t *testing.T, proc *process.Process, partial *batch.Batch) {
+				state := partial.Vecs[0]
+				require.NoError(t, state.UnionOne(state, 0, proc.Mp()))
+				partial.SetRowCount(2)
+			},
+		},
+		{
+			name: "group key",
+			mangle: func(t *testing.T, proc *process.Process, partial *batch.Batch) {
+				key := testutil.MakeInt32Vector([]int32{1}, nil, proc.Mp())
+				partial.Vecs = append([]*vector.Vector{key}, partial.Vecs...)
+			},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			proc := testutil.NewProcess(t)
+			defer proc.Free()
 
-	partial := buildPartialH0Batch(t, proc, []int32{1, 2})
-	partial.SetRowCount(2)
+			partial := buildPartialH0Batch(t, proc, []int32{1, 2})
+			require.Len(t, partial.Vecs, 1)
+			test.mangle(t, proc, partial)
 
-	merge := newMergeGroupOp([]aggexec.AggFuncExecExpression{countStarAgg()})
-	require.NoError(t, merge.Prepare(proc))
-	_, err := merge.buildOneBatch(proc, partial)
-	require.ErrorContains(t, err, "H0 partial must contain exactly one row")
-	merge.Free(proc, true, err)
-	partial.Clean(proc.Mp())
-	require.Zero(t, proc.Mp().CurrNB())
+			merge := newMergeGroupOp([]aggexec.AggFuncExecExpression{countStarAgg()})
+			require.NoError(t, merge.Prepare(proc))
+			_, err := merge.buildOneBatch(proc, partial)
+			require.ErrorContains(t, err, "H0 partial must be one row without group columns")
+			require.False(t, merge.ctr.mergePartialMetadataSet)
+			merge.Free(proc, true, err)
+			partial.Clean(proc.Mp())
+			require.Zero(t, proc.Mp().CurrNB())
+		})
+	}
 }
 
 func TestValidateDecodedAggregateGroupCount(t *testing.T) {
@@ -3932,53 +3927,6 @@ func TestValidateDecodedAggregateGroupCount(t *testing.T) {
 		"row count 2 does not match record row count 3")
 	exec.Free()
 	require.Zero(t, mp.CurrNB())
-}
-
-func TestMergeGroupRejectsMissingOrChangedPartialMetadataAcrossSpill(t *testing.T) {
-	proc := testutil.NewProcess(t)
-	defer proc.Free()
-
-	missing := batch.NewWithSize(1)
-	missing.Vecs[0] = testutil.MakeInt32Vector([]int32{1}, nil, proc.Mp())
-	missing.SetRowCount(1)
-	merge := newMergeGroupOp(nil)
-	require.NoError(t, merge.Prepare(proc))
-	_, err := merge.buildOneBatch(proc, missing)
-	require.ErrorContains(t, err, "partial metadata is missing")
-	merge.Free(proc, true, err)
-	missing.Clean(proc.Mp())
-
-	newSource := func(value int32) *batch.Batch {
-		source := batch.NewWithSize(2)
-		source.Vecs[0] = testutil.MakeInt32Vector([]int32{value}, nil, proc.Mp())
-		source.Vecs[1] = testutil.MakeInt32Vector([]int32{value}, nil, proc.Mp())
-		source.SetRowCount(1)
-		return source
-	}
-	first, second := newSource(1), newSource(2)
-	partials := buildPartialGroupBatches(
-		t, proc, []*batch.Batch{first, second}, false)
-	first.Clean(proc.Mp())
-	second.Clean(proc.Mp())
-	require.Len(t, partials, 2)
-	require.GreaterOrEqual(t, len(partials[1].ExtraBuf()), 4)
-	firstType := int32(binary.LittleEndian.Uint32(partials[0].ExtraBuf()[:4]))
-	changedType := int32(H8)
-	if firstType == changedType {
-		changedType = HStr
-	}
-	binary.LittleEndian.PutUint32(partials[1].ExtraBuf()[:4], uint32(changedType))
-
-	merge = newMergeGroupOp([]aggexec.AggFuncExecExpression{countStarAgg()})
-	merge.SpillMem = 1
-	merge.AppendChild(colexec.NewMockOperator().WithBatchs(partials))
-	require.NoError(t, merge.Prepare(proc))
-	_, err = vm.Exec(merge, proc)
-	require.ErrorContains(t, err, "inconsistent merge-group partial metadata")
-	merge.Free(proc, true, err)
-	for _, partial := range partials {
-		partial.Clean(proc.Mp())
-	}
 }
 
 func TestFreeAggListPartial(t *testing.T) {
@@ -4139,6 +4087,7 @@ func TestJSONMinMaxGroupAndMergeGroupPhysicalSpillReload(t *testing.T) {
 		proc.Free()
 		require.Zero(t, proc.Mp().CurrNB())
 	})
+	var producer *Group
 	for _, value := range []int64{1, 256} {
 		input := batch.NewWithSize(2)
 		input.Vecs[0] = vector.NewVec(types.T_int32.ToType(), proc.Mp())
@@ -4165,9 +4114,10 @@ func TestJSONMinMaxGroupAndMergeGroupPhysicalSpillReload(t *testing.T) {
 		// Partial groups emit encoded states instead of writing finalized spill files.
 		g.Free(proc, false, nil)
 		child.Free(proc, false, nil)
+		producer = g
 	}
 	child := colexec.NewMockOperator().WithBatchs(partials)
-	mg := newMergeGroupOp(aggs)
+	mg := newMergeGroupOf(producer, aggs)
 	mg.SpillMem = 2
 	mg.AppendChild(child)
 	t.Cleanup(func() { mg.Free(proc, false, nil) })
@@ -4290,7 +4240,7 @@ func TestGroupJointGroupingFlagsPreserveStorageTruthOnActiveArms(t *testing.T) {
 			child.Free(proc, false, nil)
 
 			mergeChild := colexec.NewMockOperator().WithBatchs(partials)
-			merge := newMergeGroupOp([]aggexec.AggFuncExecExpression{sumAgg(2)})
+			merge := newMergeGroupOf(partial, []aggexec.AggFuncExecExpression{sumAgg(2)})
 			merge.GroupingAware = true
 			merge.AppendChild(mergeChild)
 			require.NoError(t, merge.Prepare(proc))

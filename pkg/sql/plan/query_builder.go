@@ -16302,6 +16302,12 @@ func appendSelectListWithGroupingOrder(
 			}
 			return ctx.qualifyColumnNames(expr, NoAlias)
 		}
+		if all, ok := selectExpr.Expr.(*tree.ValueOf); ok && all.All {
+			if selectList, err = spreadSelectValues(builder, ctx, selectList, all, selectExpr.As, qualifyExpr); err != nil {
+				return nil, err
+			}
+			continue
+		}
 		switch expr := selectExpr.Expr.(type) {
 		case tree.UnqualifiedStar:
 			var cols []tree.SelectExpr
