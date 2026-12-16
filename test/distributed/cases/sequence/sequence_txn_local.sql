@@ -193,7 +193,10 @@ insert into csrc values (7), (7);
 -- @regex("Duplicate", true)
 create table cfail (primary key (v)) as select nextval('s') as id, v from csrc;
 show tables like 'cfail';
--- the retry continues past the failed statement's issued values:
+-- the retry continues past the failed statement's issued values. LIMIT 1
+-- bounds output rows, not NEXTVAL evaluation: both source rows are evaluated
+-- before the limit, so the retry issues 5 and 6, retains the row with id 5,
+-- and commits position 6. Default and disabled limit pushdown agree.
 create table cfix (primary key (v)) as select nextval('s') as id, v from csrc where v = 7 limit 1;
 select id, v from cfix order by id;
 select last_seq_num, is_called from s;

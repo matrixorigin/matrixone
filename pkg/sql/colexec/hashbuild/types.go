@@ -841,14 +841,11 @@ func (hashBuild *HashBuild) Reset(proc *process.Process, pipelineFailed bool, er
 	hashBuild.ctr.runtimeFilterIn = false
 	if !hashBuild.ctr.runtimeFilterDone {
 		if pipelineFailed || err != nil {
-			// A failed build must complete the runtime-filter dependency with
-			// PASS.  DROP would incorrectly filter all probe rows because no
-			// unique keys were published.
-			message.FinalizeRuntimeFilterOnBuildError(hashBuild.RuntimeFilterSpec, proc.GetMessageBoard())
+			hashBuild.finalizeFailedRuntimeFilter(proc, err)
 		} else {
 			message.FinalizeRuntimeFilter(hashBuild.RuntimeFilterSpec, runtimeSucceed, proc.GetMessageBoard())
+			hashBuild.ctr.runtimeFilterDone = hashBuild.RuntimeFilterSpec != nil
 		}
-		hashBuild.ctr.runtimeFilterDone = hashBuild.RuntimeFilterSpec != nil
 	}
 	// The domain belongs to this execution; compile binds a new one per run.
 	hashBuild.completeLocalDomain(true)

@@ -20,14 +20,14 @@ select count(*) as matches from ranges where d between -50.00 and -10.00;
 explain verbose select id from ranges where wide between -50.000 and -10.000;
 select count(*) as matches from ranges where wide between -50.000 and -10.000;
 
--- 部分重叠只估算交集；全覆盖应为 1，而不是异常回退值。
--- @regex("Table Scan.*selectivity=0[.]2000.*",true)
+-- 部分重叠只估算交集：整数列按取值个数计数（[0,100] 共 101 个值），decimal(18,2) 按 0.01 步长计数；全覆盖应为 1，而不是异常回退值。
+-- @regex("Table Scan.*selectivity=0[.]1980.*",true)
 explain verbose select id from ranges where v between -20 and 19;
 select id from ranges where v between -20 and 19 order by id;
 -- @regex("Table Scan.*selectivity=1[.]0000.*",true)
 explain verbose select id from ranges where v between -20 and 120;
 select count(*) as matches from ranges where v between -20 and 120;
--- @regex("Table Scan.*selectivity=0[.]2000.*",true)
+-- @regex("Table Scan.*selectivity=0[.]1901.*",true)
 explain verbose select id from ranges where d between -20.00 and 19.00;
 select id from ranges where d between -20.00 and 19.00 order by id;
 -- @regex("Table Scan.*selectivity=1[.]0000.*",true)
