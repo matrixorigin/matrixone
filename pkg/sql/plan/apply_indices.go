@@ -2249,7 +2249,7 @@ func (builder *QueryBuilder) indexOrRangeCandidate(expr *plan.Expr) (*plan.Expr,
 // boundedUniqueOrRange counts the largest possible number of keys represented
 // by a synthesized union of integer ranges. It deliberately rejects dynamic
 // bounds and ranges wider than the index lookup budget.
-func boundedUniqueOrRange(expr *plan.Expr, maxKeys int) bool {
+func boundedUniqueOrRange(expr *plan.Expr, maxKeys int) (int, bool) {
 	remaining := uint64(maxKeys)
 	var visit func(*plan.Expr) bool
 	visit = func(e *plan.Expr) bool {
@@ -2335,7 +2335,10 @@ func boundedUniqueOrRange(expr *plan.Expr, maxKeys int) bool {
 		remaining -= keys
 		return true
 	}
-	return maxKeys > 0 && expr != nil && visit(expr)
+	if maxKeys <= 0 || expr == nil || !visit(expr) {
+		return 0, false
+	}
+	return maxKeys - int(remaining), true
 }
 
 func hasOrderedPrimaryKey(table *plan.TableDef) bool {
@@ -2507,12 +2510,28 @@ func (builder *QueryBuilder) applyIndicesForFiltersRegularIndexCandidates(nodeID
 			node.Stats.Outcnt >= float64(GetInFilterCardLimitOnPK(builder.compCtx.GetProcess().GetService(), node.Stats.TableCnt)))
 	}
 	// The OR estimate can be much broader than the actual number of keys in
-	// bounded integer ranges. Admit a unique-index lookup when the literal
-	// bounds prove a small candidate set, even if scan statistics arrived late.
+	// bounded integer ranges. Reconsider a unique-index lookup using the
+	// proven key count under the usual cost and sorted-scan guards.
 	applyBoundedOrRange := func() (int32, bool) {
 		for synthIdx := origFilterLen; synthIdx < len(expandedFilters); synthIdx++ {
 			binding, ok := synthBindings[synthIdx]
-			if !ok || !boundedUniqueOrRange(expandedFilters[synthIdx], InFilterCardLimitNonPK) {
+			if !ok {
+				continue
+			}
+			keyCount, ok := boundedUniqueOrRange(expandedFilters[synthIdx], InFilterCardLimitNonPK)
+			if !ok || !hasKnownScanCardinality(node.Stats) ||
+				!indexKeySetWorthwhile(builder.indexKeySetCostStats(node.Stats), keyCount, forceIndex) {
+				continue
+			}
+			rows := float64(keyCount)
+			selectivity := rows / node.Stats.TableCnt
+			if catalog.IsFakePkName(node.TableDef.Pkey.PkeyColName) &&
+				(selectivity >= InFilterSelectivityLimit/2 || rows >= InFilterCardLimitNonPK) {
+				continue
+			}
+			if selectivity >= InFilterSelectivityLimit ||
+				rows >= float64(GetInFilterCardLimitOnPK(builder.compCtx.GetProcess().GetService(), node.Stats.TableCnt)) ||
+				selectivity >= sortedSelectivity {
 				continue
 			}
 			for _, idxDef := range indexes {
