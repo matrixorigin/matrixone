@@ -613,6 +613,41 @@ func TestPushdownLimitToTableScanComposesExistingPagination(t *testing.T) {
 	}
 }
 
+func TestPushdownLimitToTableScanPreservesVolatileProjection(t *testing.T) {
+	for _, test := range []struct {
+		name       string
+		sql        string
+		wantPushed bool
+	}{
+		{
+			name: "nested volatile projection",
+			sql:  "select rand() + 1 from constraint_test.emp limit 1",
+		},
+		{
+			name:       "nonvolatile projection control",
+			sql:        "select empno + 1 from constraint_test.emp limit 1",
+			wantPushed: true,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			logical, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, test.sql)
+			require.NoError(t, err)
+			query := logical.GetQuery()
+			scan := firstReachableNode(query, plan.Node_TABLE_SCAN)
+			project := firstReachableNode(query, plan.Node_PROJECT)
+			require.NotNil(t, scan)
+			require.NotNil(t, project)
+			if test.wantPushed {
+				require.Equal(t, uint64(1), scan.Limit.GetLit().GetU64Val())
+				require.Nil(t, project.Limit)
+				return
+			}
+			require.Nil(t, scan.Limit, "the scan must not truncate rows before a volatile projection")
+			require.Equal(t, uint64(1), project.Limit.GetLit().GetU64Val())
+		})
+	}
+}
+
 func TestNestedLimitPushdownPreservesInnerWindow(t *testing.T) {
 	tests := []struct {
 		name                            string
