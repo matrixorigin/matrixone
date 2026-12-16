@@ -491,7 +491,7 @@ func preparePublicationCreate(
 	}
 	finish := func() error {
 		return finishPublicationCreate(ctx, bh, ifNotExists, sql, accountId, accountName, pubName,
-			dbName, tablesStr, comment, subAccounts, accIdInfoMap, querySes, query, queryMeta, queryDef, queryReplay != nil)
+			dbName, tablesStr, comment, subAccounts, querySes, query, queryMeta, queryDef, queryReplay != nil)
 	}
 	if batch != nil {
 		batch.add(queryMeta, queryDef, finish)
@@ -505,7 +505,7 @@ func preparePublicationCreate(
 
 func finishPublicationCreate(
 	ctx context.Context, bh BackgroundExec, ifNotExists bool, sql string, accountId uint32,
-	accountName, pubName, dbName, tablesStr, comment string, subAccounts, accIdInfoMap map[int32]*pubsub.AccountInfo,
+	accountName, pubName, dbName, tablesStr, comment string, subAccounts map[int32]*pubsub.AccountInfo,
 	querySes FeSession, query *tree.Select, queryMeta *plan.SubscriptionMeta, queryDef *pubsub.QueryPublicationDefinition, replay bool,
 ) (err error) {
 	if err = lockPublicationSchemaEvolution(ctx, bh); err != nil {
