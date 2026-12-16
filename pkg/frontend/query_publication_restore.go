@@ -68,7 +68,7 @@ func createPublicationFromRestoreInfo(ctx context.Context, bh BackgroundExec, pu
 	}
 	statement := publicationStatementForReplay(pub)
 	defer statement.Free()
-	return createPublicationWithTableSelection(ctx, bh, statement, pub.TablesStr == pubsub.TableAll, nil)
+	return createPublicationWithTableSelection(ctx, bh, statement, pub.TablesStr == pubsub.TableAll, false, nil)
 }
 
 type queryPublicationRestoreKey struct{}
@@ -103,6 +103,7 @@ type queryPublicationRestore struct {
 	needed              map[queryPublicationRestoreSource]struct{}
 	recreated           map[queryPublicationRestoreTarget]uint64
 	publications        []*pubsub.PubInfo
+	accountRecipients   map[int32]*pubsub.AccountInfo
 	physicalPITR        map[string][]*pubsub.PubInfo
 	table               *tableQueryPublicationRestore
 	subscriptionAliases map[queryPublicationRestoreSource]queryPublicationRestoreAlias
@@ -268,16 +269,23 @@ func loadPublicationRestoreDependencies(
 			continue
 		}
 		state.publications = append(state.publications, pub)
-		definition, err := pubsub.DecodeQueryPublication(pub.QueryDefinition)
-		if err != nil {
+		if err := trackRestoredQueryPublicationSources(state, pub); err != nil {
 			return err
 		}
-		if state.needed == nil {
-			state.needed = make(map[queryPublicationRestoreSource]struct{})
-		}
-		for _, rel := range definition.Sources {
-			state.needed[queryPublicationRestoreSource{account: pub.PubAccountId, db: pub.DbName, table: rel.Name}] = struct{}{}
-		}
+	}
+	return nil
+}
+
+func trackRestoredQueryPublicationSources(state *queryPublicationRestore, pub *pubsub.PubInfo) error {
+	definition, err := pubsub.DecodeQueryPublication(pub.QueryDefinition)
+	if err != nil {
+		return err
+	}
+	if state.needed == nil {
+		state.needed = make(map[queryPublicationRestoreSource]struct{})
+	}
+	for _, rel := range definition.Sources {
+		state.needed[queryPublicationRestoreSource{account: pub.PubAccountId, db: pub.DbName, table: rel.Name}] = struct{}{}
 	}
 	return nil
 }
@@ -1098,7 +1106,7 @@ func replayQueryPublication(ctx context.Context, bh BackgroundExec, pub *pubsub.
 	statement := publicationStatementForReplay(pub)
 	defer statement.Free()
 	statement.Query = selectStmt
-	return createPublicationWithTableSelection(ctx, bh, statement, false, definition)
+	return createPublicationWithTableSelection(ctx, bh, statement, false, false, definition)
 }
 
 // remapReplayedQueryPublication preserves the frozen catalog definition while

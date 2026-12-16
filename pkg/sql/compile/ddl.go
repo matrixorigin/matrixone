@@ -5854,204 +5854,30 @@ func (s *Scope) CreateCDC(c *Compile) error {
 }
 
 func (s *Scope) DropCDC(c *Compile) error {
-	planCDC := s.Plan.GetDdl().GetDropCdc()
-	var (
-		targetTaskStatus task.TaskStatus
-		// task name may be empty
-		taskName  string
-		accountId = planCDC.AccountId
-		conds     = make([]taskservice.Condition, 0)
-	)
-
-	targetTaskStatus = task.TaskStatus_CancelRequested
-	conds = append(
-		conds,
-		taskservice.WithAccountID(taskservice.EQ, accountId),
-		taskservice.WithTaskType(taskservice.EQ, task.TaskType_CreateCdc.String()),
-	)
-	if !planCDC.All {
-		taskName = planCDC.TaskName
-		conds = append(
-			conds,
-			taskservice.WithTaskName(taskservice.EQ, taskName),
-		)
-	}
-	return doUpdateCDCTask(
-		c.proc,
-		targetTaskStatus,
-		uint64(accountId),
-		taskName,
-		planCDC.IfExists,
-		conds...,
-	)
-}
-
-func doUpdateCDCTask(
-	proc *process.Process,
-	targetTaskStatus task.TaskStatus,
-	accountId uint64,
-	taskName string,
-	ifExists bool,
-	conds ...taskservice.Condition,
-) (err error) {
-	ts := proc.GetTaskService()
+	plan := s.Plan.GetDdl().GetDropCdc()
+	ts := c.proc.GetTaskService()
 	if ts == nil {
-		return nil
+		return moerr.NewInternalError(c.proc.Ctx, "CDC task service unavailable")
 	}
-	_, err = ts.UpdateCDCTask(proc.Ctx,
-		targetTaskStatus,
-		func(
-			ctx context.Context,
-			targetStatus task.TaskStatus,
-			keys map[taskservice.CDCTaskKey]struct{},
-			tx taskservice.SqlExecutor,
-		) (int, error) {
-			return onPreUpdateCDCTasks(
-				ctx,
-				targetStatus,
-				keys,
-				tx,
-				accountId,
-				taskName,
-				ifExists,
-			)
-		},
-		conds...,
-	)
-	return
-}
-
-func onPreUpdateCDCTasks(
-	ctx context.Context,
-	targetTaskStatus task.TaskStatus,
-	keys map[taskservice.CDCTaskKey]struct{},
-	tx taskservice.SqlExecutor,
-	accountId uint64,
-	taskName string,
-	ifExists bool,
-) (affectedCdcRow int, err error) {
-	var cnt int64
-
-	// Get task keys count
-	if cnt, err = getTaskKeysCount(ctx, tx, accountId, taskName, keys, ifExists); err != nil {
-		return
+	name := plan.TaskName
+	if plan.All {
+		name = ""
+	} else if name == "" {
+		return moerr.NewInternalError(c.proc.Ctx, "invalid drop cdc option")
 	}
-	affectedCdcRow = int(cnt)
-
-	// Cancel cdc task
-	if targetTaskStatus == task.TaskStatus_CancelRequested {
-		// Delete mo_cdc_task
-		if cnt, err = ExecuteAndGetRowsAffected(ctx, tx, cdc.CDCSQLBuilder.DeleteTaskSQL(accountId, taskName)); err != nil {
-			return
-		}
-		affectedCdcRow += int(cnt)
-
-		// Delete mo_cdc_watermark
-		if cnt, err = deleteManyWatermark(ctx, tx, keys); err != nil {
-			return
-		}
-		affectedCdcRow += int(cnt)
-		return
+	n, err := cdc.ControlTasks(c.proc.Ctx, ts, task.TaskStatus_CancelRequested, uint64(plan.AccountId), name, plan.IfExists)
+	if err != nil || n == 0 {
+		return err
 	}
-
-	// Step2: update or cancel cdc task
-	var targetCDCStatus string
-	if targetTaskStatus == task.TaskStatus_PauseRequested {
-		targetCDCStatus = cdc.CDCState_Pausing
-	} else {
-		targetCDCStatus = cdc.CDCState_Running
+	// INTERNAL has no frontend session on which to record a minimum timestamp.
+	frontier, err := engine.CommittedReadFrontier(c.proc.Ctx, c.proc.GetService(), c.e)
+	if err == nil {
+		_, err = c.proc.Base.TxnClient.WaitLogTailAppliedAt(c.proc.Ctx, frontier)
 	}
-
-	if cnt, err = ExecuteAndGetRowsAffected(ctx, tx, cdc.CDCSQLBuilder.UpdateTaskStateSQL(accountId, taskName), targetCDCStatus); err != nil {
-		return
+	if err != nil {
+		return moerr.NewInternalErrorf(c.proc.Ctx, "CDC control committed but could not confirm local visibility: %v", err)
 	}
-
-	affectedCdcRow += int(cnt)
-
-	// Restart cdc task
-	if targetTaskStatus == task.TaskStatus_RestartRequested {
-		if cnt, err = deleteManyWatermark(ctx, tx, keys); err != nil {
-			return
-		}
-		affectedCdcRow += int(cnt)
-	}
-	return
-}
-
-// getTaskKeysCount gets the count of task keys and populates the keys map
-func getTaskKeysCount(
-	ctx context.Context,
-	tx taskservice.SqlExecutor,
-	accountId uint64,
-	taskName string,
-	keys map[taskservice.CDCTaskKey]struct{},
-	ifExists bool,
-) (cnt int64, err error) {
-	var (
-		rows *sql.Rows
-	)
-
-	querySQL := cdc.CDCSQLBuilder.GetTaskIdSQL(accountId, taskName)
-	if rows, err = tx.QueryContext(ctx, querySQL); err != nil {
-		return
-	}
-	defer rows.Close()
-
-	if rows.Err() != nil {
-		return 0, rows.Err()
-	}
-
-	for rows.Next() {
-		var taskId string
-		if err = rows.Scan(&taskId); err != nil {
-			return
-		}
-		key := taskservice.CDCTaskKey{
-			AccountId: accountId,
-			TaskId:    taskId,
-		}
-		keys[key] = struct{}{}
-		cnt++
-	}
-
-	if cnt == 0 && taskName != "" && !ifExists {
-		err = moerr.NewInternalErrorf(
-			ctx,
-			"no cdc task found, accountId: %d, taskName: %s",
-			accountId,
-			taskName,
-		)
-	}
-	return
-}
-
-// deleteManyWatermark deletes multiple watermark records
-func deleteManyWatermark(
-	ctx context.Context,
-	tx taskservice.SqlExecutor,
-	keys map[taskservice.CDCTaskKey]struct{},
-) (deletedCnt int64, err error) {
-	var (
-		cnt int64
-	)
-
-	for key := range keys {
-		sql := cdc.CDCSQLBuilder.DeleteWatermarkSQL(
-			key.AccountId,
-			key.TaskId,
-		)
-		logutil.Info(
-			"cdc.compile.delete_watermark_sql",
-			zap.Uint64("account-id", key.AccountId),
-			zap.String("task-id", key.TaskId),
-			zap.String("sql", sql),
-		)
-		if cnt, err = ExecuteAndGetRowsAffected(ctx, tx, sql); err != nil {
-			return
-		}
-		deletedCnt += cnt
-	}
-	return
+	return nil
 }
 
 const (

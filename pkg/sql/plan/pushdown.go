@@ -32,6 +32,52 @@ import (
 
 const maxVectorIndexTopPushdownLimit = uint64(^uint(0) >> 1)
 
+// A filter on a generated value must see the original result, not a second
+// evaluation. Independent predicates can cross a disposable generator. For
+// stateful expressions even filtering a different column can change which
+// rows receive sequence values.
+func splitPushdownFilters(node *plan.Node, filters []*plan.Expr) (push, keep []*plan.Expr) {
+	if node.Limit != nil || node.Offset != nil {
+		return nil, filters
+	}
+	var exprs []*plan.Expr
+	switch node.NodeType {
+	case plan.Node_PROJECT:
+		exprs = node.ProjectList
+	case plan.Node_AGG:
+		exprs = node.GroupBy
+	default:
+		return filters, nil
+	}
+	var allowed map[[2]int32]bool
+	for i, expr := range exprs {
+		if expr != nil && exprCanRemoveProject(expr) {
+			continue
+		}
+		if !discardableGenerator(expr.GetF()) || len(node.BindingTags) == 0 {
+			return nil, filters
+		}
+		if allowed == nil {
+			allowed = make(map[[2]int32]bool, len(exprs))
+			for j := range exprs {
+				allowed[[2]int32{node.BindingTags[0], int32(j)}] = true
+			}
+		}
+		delete(allowed, [2]int32{node.BindingTags[0], int32(i)})
+	}
+	if allowed == nil {
+		return filters, nil
+	}
+	for _, filter := range filters {
+		if exprColRefsSubsetOf(filter, allowed) && exprCanRemoveProject(filter) {
+			push = append(push, filter)
+		} else {
+			keep = append(keep, filter)
+		}
+	}
+	return push, keep
+}
+
 func (builder *QueryBuilder) pushdownFilters(nodeID int32, filters []*plan.Expr, separateNonEquiConds bool) (int32, []*plan.Expr) {
 	originalNodeID := nodeID
 	// Record before pushdownFilters
@@ -46,12 +92,16 @@ func (builder *QueryBuilder) pushdownFilters(nodeID int32, filters []*plan.Expr,
 		return nodeID, filters
 	}
 
+	// Legacy positional aggregates have no global binding tags. Keep filters
+	// above them because tag-based replacement cannot address their outputs.
+	if node.NodeType == plan.Node_AGG && len(node.BindingTags) < 2 {
+		return originalNodeID, filters
+	}
+
 	var canPushdown, cantPushdown []*plan.Expr
 
-	if node.Limit != nil || node.Offset != nil {
-		// Filtering before LIMIT or OFFSET changes which rows are selected.
-		cantPushdown = filters
-		filters = nil
+	if len(filters) > 0 {
+		filters, cantPushdown = splitPushdownFilters(node, filters)
 	}
 
 	switch node.NodeType {
@@ -66,17 +116,15 @@ func (builder *QueryBuilder) pushdownFilters(nodeID int32, filters []*plan.Expr,
 		return originalNodeID, filters
 
 	case plan.Node_AGG:
-		// Legacy positional aggregates have no global binding tags. Keep filters
-		// above them because tag-based replacement cannot address their outputs.
-		if len(node.BindingTags) < 2 {
-			return originalNodeID, filters
-		}
 		groupTag := node.BindingTags[0]
 		aggregateTag := node.BindingTags[1]
 
 		for _, filter := range filters {
+			// Moving a volatile predicate changes both the number of
+			// evaluations and the state it sees before grouping finishes.
 			if !containsTag(filter, aggregateTag) && !containGrouping(filter) &&
-				!referencesSyntheticGroupKey(filter, groupTag, len(node.GroupBy), node.GroupingFlag) {
+				!referencesSyntheticGroupKey(filter, groupTag, len(node.GroupBy), node.GroupingFlag) &&
+				!scalarResultMayChangeWhenRepeated(filter) {
 				canPushdown = append(canPushdown, replaceColRefs(filter, groupTag, node.GroupBy))
 			} else {
 				node.FilterList = append(node.FilterList, filter)
@@ -251,49 +299,28 @@ func (builder *QueryBuilder) pushdownFilters(nodeID int32, filters []*plan.Expr,
 			getJoinSideForPushdown = getJoinSideWithOuterScope
 		}
 
+		if node.JoinType == plan.Node_LEFT {
+			for _, filter := range filters {
+				if builder.rejectsNullExtendedRightSide(node, filter, leftTags, rightTags, separateNonEquiConds, publicationScope) {
+					node.JoinType = plan.Node_INNER
+					break
+				}
+			}
+		}
+
+		var leftPushdown, rightPushdown []*plan.Expr
 		if node.JoinType == plan.Node_INNER {
 			for _, cond := range node.OnList {
 				filters = append(filters, builder.splitPushdownConjunction(cond, publicationScope)...)
 			}
-
 			node.OnList = nil
-		}
-
-		var leftPushdown, rightPushdown []*plan.Expr
-		var turnInner bool
-
-		joinSides := make([]int8, len(filters))
-
-		for i, filter := range filters {
-			joinSides[i] = getJoinSideForPushdown(filter, leftTags, rightTags, markTag)
-			if builder.rejectsNullExtendedRightSide(node, filter, leftTags, rightTags, separateNonEquiConds, publicationScope) {
-				for _, cond := range node.OnList {
-					filters = append(filters, builder.splitPushdownConjunction(cond, publicationScope)...)
-				}
-
-				node.JoinType = plan.Node_INNER
-				node.OnList = nil
-				turnInner = true
-
-				break
-			}
-
-			// TODO: FULL OUTER join should be handled here. However we don't have FULL OUTER join now.
-		}
-
-		if turnInner {
-			joinSides = make([]int8, len(filters))
-
-			for i, filter := range filters {
-				joinSides[i] = getJoinSideForPushdown(filter, leftTags, rightTags, markTag)
-			}
 		} else if node.JoinType == plan.Node_LEFT {
 			var newOnList []*plan.Expr
 			for _, cond := range node.OnList {
 				conj := builder.splitPushdownConjunction(cond, publicationScope)
 				for _, conjElem := range conj {
 					side := getJoinSideForPushdown(conjElem, leftTags, rightTags, markTag)
-					if side&JoinSideLeft == 0 {
+					if side&JoinSideLeft == 0 && !evaluationCountMatters(conjElem) {
 						rightPushdown = append(rightPushdown, conjElem)
 					} else {
 						newOnList = append(newOnList, conjElem)
@@ -303,6 +330,20 @@ func (builder *QueryBuilder) pushdownFilters(nodeID int32, filters []*plan.Expr,
 
 			node.OnList = newOnList
 		}
+
+		// A join may drop or multiply input rows. Keep non-repeatable predicates
+		// on the joined rows, before deriving or copying any input filters.
+		var postJoin []*plan.Expr
+		joinSides := make([]int8, 0, len(filters))
+		for _, filter := range filters {
+			if evaluationCountMatters(filter) {
+				postJoin = append(postJoin, filter)
+				continue
+			}
+			filters[len(joinSides)] = filter
+			joinSides = append(joinSides, getJoinSideForPushdown(filter, leftTags, rightTags, markTag))
+		}
+		filters = filters[:len(joinSides)]
 
 		if !separateNonEquiConds {
 			var extraFilters []*plan.Expr
@@ -429,13 +470,13 @@ func (builder *QueryBuilder) pushdownFilters(nodeID int32, filters []*plan.Expr,
 				}
 			}
 
-		case plan.Node_LEFT, plan.Node_SEMI, plan.Node_ANTI, plan.Node_SINGLE:
+		case plan.Node_SEMI, plan.Node_ANTI, plan.Node_SINGLE:
 			if len(node.OnList) > 0 {
 				var newOnList []*plan.Expr
 
 				for _, cond := range node.OnList {
 					joinSide := getJoinSideForPushdown(cond, leftTags, rightTags, markTag)
-					if joinSide == JoinSideRight {
+					if joinSide == JoinSideRight && !evaluationCountMatters(cond) {
 						rightPushdown = append(rightPushdown, cond)
 					} else {
 						newOnList = append(newOnList, cond)
@@ -484,6 +525,8 @@ func (builder *QueryBuilder) pushdownFilters(nodeID int32, filters []*plan.Expr,
 				}
 			}
 		}
+
+		cantPushdown = append(cantPushdown, postJoin...)
 
 		wrapChildFilters := func(childID int32, childFilters []*plan.Expr, childTags map[int32]bool) int32 {
 			var filtersForChild []*plan.Expr
@@ -568,21 +611,6 @@ func (builder *QueryBuilder) pushdownFilters(nodeID int32, filters []*plan.Expr,
 		node.Children[1] = childID
 
 	case plan.Node_PROJECT:
-		// Substituting a non-removable projection into a filter would evaluate
-		// it again, possibly producing a different value or repeating a side
-		// effect. Keep the filter above the materialization boundary.
-		if len(filters) > 0 {
-			for _, expr := range node.ProjectList {
-				if expr == nil || !exprCanRemoveProject(expr) {
-					childID, residual := builder.pushdownFilters(node.Children[0], nil, separateNonEquiConds)
-					if len(residual) > 0 {
-						childID = builder.appendNode(&plan.Node{NodeType: plan.Node_FILTER, Children: []int32{childID}, FilterList: residual}, nil)
-					}
-					node.Children[0] = childID
-					return originalNodeID, filters
-				}
-			}
-		}
 		child := builder.qry.Nodes[node.Children[0]]
 		if (child.NodeType == plan.Node_VALUE_SCAN || child.NodeType == plan.Node_EXTERNAL_SCAN) && child.RowsetData == nil {
 			cantPushdown = append(cantPushdown, filters...)
@@ -700,7 +728,7 @@ func (builder *QueryBuilder) rejectsNullExtendedRightSide(
 	if separateNonEquiConds {
 		joinSide = getJoinSideWithOuterScope
 	}
-	if joinSide(filter, leftTags, rightTags, 0) != JoinSideRight {
+	if joinSide(filter, leftTags, rightTags, 0) != JoinSideRight || evaluationCountMatters(filter) {
 		return false
 	}
 	if f := filter.GetF(); f != nil {

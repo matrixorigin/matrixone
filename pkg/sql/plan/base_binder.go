@@ -4578,12 +4578,10 @@ func bindFuncExprImplByPlanExpr(ctx context.Context, name string, args []*Expr, 
 						if otherExpr != nil && otherExpr.GetLit() != nil {
 							return checkNoNeedCast(otherType, colType, otherExpr)
 						}
-						if otherExpr != nil && hasCorrCol(otherExpr) {
-							otherWidth, otherSigned, otherOK := integerTypeWidth(otherOid)
-							colWidth, colSigned, colOK := integerTypeWidth(colOid)
-							return otherOK && colOK &&
-								(otherSigned == colSigned && otherWidth <= colWidth ||
-									!otherSigned && colSigned && otherWidth < colWidth)
+						// Correlated and evaluation-sensitive operands vary at runtime.
+						// Avoiding a column cast must not narrow their comparison domain.
+						if otherExpr != nil && (hasCorrCol(otherExpr) || evaluationCountMatters(otherExpr)) {
+							return integerDomainContains(colOid, otherOid)
 						}
 						// Keep the common numeric domain when a SET bitmap is
 						// compared with an expression that can produce negative values.

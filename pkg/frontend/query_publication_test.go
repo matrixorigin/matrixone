@@ -1114,6 +1114,218 @@ func TestQueryPublicationRestoreLocksTargetBeforeCatalogChanges(t *testing.T) {
 	require.Len(t, backend.executedSQLs, 4)
 }
 
+func TestAccountRestoreReservesMixedPublicationRecipients(t *testing.T) {
+	const (
+		target                  = uint32(4)
+		ts                      = int64(1234)
+		historicalPublisherPubs = getAllPubInfoSql + " {MO_TS = 1234} where account_id = 4 order by pub_name"
+		historicalDB            = "select datname from mo_catalog.mo_database {MO_TS = 1234} where account_id = 4 and dat_id = 11 and datname = 'd'"
+		lowerIdentity           = "select account_id from mo_catalog.mo_account {MO_TS = 1234} where account_name = 'lower'"
+		higherIdentity          = "select account_id from mo_catalog.mo_account {MO_TS = 1234} where account_name = 'higher'"
+	)
+	definition, err := pubsub.EncodeQueryPublication(&pubsub.QueryPublicationDefinition{
+		Version: pubsub.QueryPublicationVersion, ID: "fddc9123-3f05-4c09-a397-39dfa4413731",
+		SQL:     "select id from t",
+		Sources: []pubsub.QueryPublicationSource{{Name: "t", LogicalID: 11}},
+		Columns: []pubsub.QueryPublicationColumn{{Name: "id", Type: plan.Type{Id: int32(types.T_int64)}}},
+	})
+	require.NoError(t, err)
+
+	for _, tc := range []struct {
+		name               string
+		allAccounts        bool
+		lowerHistoricalID  int64
+		historicalDBExists bool
+		invalidScope       bool
+		wantError          string
+	}{
+		{name: "explicit grants", lowerHistoricalID: 2, historicalDBExists: true},
+		{name: "dynamic grant", allAccounts: true, lowerHistoricalID: 2, historicalDBExists: true},
+		{name: "dynamic grant still verifies explicit recipient", allAccounts: true, lowerHistoricalID: 1,
+			historicalDBExists: true, wantError: "subscriber account lower identity changed"},
+		{name: "query database outside account", lowerHistoricalID: 2,
+			wantError: "historical database is outside the account restore"},
+		{name: "invalid historical scope", lowerHistoricalID: 2, historicalDBExists: true,
+			invalidScope: true, wantError: "invalid scope"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := trackQueryPublicationRestore(defines.AttachAccountId(t.Context(), target))
+			backend := &queryPublicationAccountLockTestExec{queryPublicationMetadataTestExec: &queryPublicationMetadataTestExec{t: t}}
+			backend.init()
+			historical := [][]any{
+				{int64(4), "owner", "all_databases", "*", uint64(0), "*", "lower", "2026-12-01", nil, uint64(1), uint64(2), "", true, pubsub.PublicationScopeTables, nil},
+				{int64(4), "owner", "query", "d", uint64(11), "", "higher", "2026-12-01", nil, uint64(1), uint64(2), "", false, pubsub.PublicationScopeQuery, string(definition)},
+			}
+			if tc.allAccounts {
+				historical = append([][]any{
+					{int64(4), "owner", "all_accounts", "*", uint64(0), "*", pubsub.AccountAll, "2026-12-01", nil, uint64(1), uint64(2), "", true, pubsub.PublicationScopeTables, nil},
+				}, historical...)
+			}
+			if tc.invalidScope {
+				historical[1][14] = "corrupt"
+			}
+			if tc.historicalDBExists {
+				backend.sql2result[historicalDB] = &MysqlResultSet{Columns: make([]Column, 1), Data: [][]any{{"d"}}}
+			} else {
+				backend.sql2result[historicalDB] = &MysqlResultSet{}
+			}
+			currentPublisherPubs := fmt.Sprintf(getPubInfoSql, target) + " order by update_time desc, created_time desc"
+			publisherLock := pubsub.QueryPublicationPublisherLockSQL(target)
+			lowerLock := "select account_id from mo_catalog.mo_account where account_id in (2) for share"
+			higherLock := "select account_id from mo_catalog.mo_account where account_id in (7) for share"
+			if tc.allAccounts {
+				lowerLock = "select account_id from mo_catalog.mo_account where account_id in (1,2) for share"
+			}
+			backend.read = func(ctx context.Context, sql string) (ExecResult, error) {
+				switch sql {
+				case historicalPublisherPubs:
+					return &MysqlResultSet{Columns: make([]Column, 15), Data: historical}, nil
+				case getAccountIdNamesSql:
+					return newMrsForGetAllAccounts([][]any{
+						{int64(7), "higher", "open", uint64(1), nil},
+						{int64(4), "owner", "open", uint64(1), nil},
+						{int64(2), "lower", "open", uint64(1), nil},
+						{int64(1), "other", "open", uint64(1), nil},
+					}), nil
+				case lowerIdentity:
+					return &MysqlResultSet{Columns: make([]Column, 1), Data: [][]any{{tc.lowerHistoricalID}}}, nil
+				case higherIdentity:
+					return &MysqlResultSet{Columns: make([]Column, 1), Data: [][]any{{int64(7)}}}, nil
+				case lowerLock:
+					require.True(t, defines.ExactCatalogRows(ctx))
+					rows := [][]any{{int64(2)}}
+					if tc.allAccounts {
+						rows = append([][]any{{int64(1)}}, rows...)
+					}
+					return &MysqlResultSet{Columns: make([]Column, 1), Data: rows}, nil
+				case publisherLock:
+					require.True(t, defines.ExactCatalogRows(ctx))
+					backend.SetLastAffectedRows(1)
+					return &MysqlResultSet{}, nil
+				case higherLock:
+					require.True(t, defines.ExactCatalogRows(ctx))
+					return &MysqlResultSet{Columns: make([]Column, 1), Data: [][]any{{int64(7)}}}, nil
+				case currentPublisherPubs:
+					return &MysqlResultSet{}, nil
+				default:
+					t.Fatalf("unexpected catalog query %s", sql)
+					return nil, nil
+				}
+			}
+
+			restoreCtx, err := prepareAccountPublicationRestore(ctx, backend, target, target, ts)
+			if tc.wantError != "" {
+				require.ErrorContains(t, err, tc.wantError)
+				require.NotContains(t, backend.executedSQLs, publisherLock)
+				require.NotContains(t, backend.executedSQLs, currentPublisherPubs)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, []string{historicalPublisherPubs, getAccountIdNamesSql, lowerIdentity,
+				historicalDB, higherIdentity, lowerLock, publisherLock, higherLock, currentPublisherPubs}, backend.executedSQLs)
+			require.True(t, defines.QueryPublicationPublisherLocked(restoreCtx, target))
+			state := queryPublicationRestoreState(restoreCtx)
+			require.Equal(t, tc.allAccounts, state.accountRecipients[1] != nil)
+			require.NotContains(t, state.accountRecipients, int32(target))
+			require.Contains(t, state.accountRecipients, int32(2))
+			require.Contains(t, state.accountRecipients, int32(7))
+			require.Contains(t, state.needed, queryPublicationRestoreSource{account: target, db: "d", table: "t"})
+		})
+	}
+}
+
+func TestAccountRestoreAllPublicationChecksCurrentRecipients(t *testing.T) {
+	const (
+		target         = uint32(catalog.System_Account)
+		ts             = int64(1234)
+		historicalPubs = getAllPubInfoSql + " {MO_TS = 1234} where account_id = 0 order by pub_name"
+		lowerIdentity  = "select account_id from mo_catalog.mo_account {MO_TS = 1234} where account_name = 'reader'"
+	)
+
+	for _, tc := range []struct {
+		name                    string
+		secondRecipientReserved bool
+		secondRecipientAppears  bool
+	}{
+		{name: "same recipients"},
+		{name: "new recipient requires retry", secondRecipientAppears: true},
+		{name: "retry includes new recipient", secondRecipientReserved: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := trackQueryPublicationRestore(defines.AttachAccountId(t.Context(), target))
+			backend := &queryPublicationAccountLockTestExec{queryPublicationMetadataTestExec: &queryPublicationMetadataTestExec{t: t}}
+			backend.init()
+
+			accountReads := 0
+			var pubWrites, subWrites []string
+			accountRows := [][]any{
+				{int64(0), "sys", "open", uint64(1), nil},
+				{int64(2), "reader", "open", uint64(1), nil},
+			}
+			shareIDs := []int32{2}
+			shareRows := [][]any{{int64(2)}}
+			if tc.secondRecipientReserved {
+				shareIDs = append(shareIDs, 7)
+				shareRows = append(shareRows, []any{int64(7)})
+			}
+			shareSQL := "select account_id from mo_catalog.mo_account where account_id in (" + pubsub.JoinAccountIds(shareIDs) + ") for share"
+			backend.read = func(ctx context.Context, sql string) (ExecResult, error) {
+				switch {
+				case sql == historicalPubs:
+					return &MysqlResultSet{Columns: make([]Column, 12), Data: [][]any{
+						{int64(0), "sys", "p_all", "*", uint64(0), "*", pubsub.AccountAll, "2026-12-01", nil, uint64(1), uint64(2), ""},
+						{int64(0), "sys", "p_named", "*", uint64(0), "*", "reader", "2026-12-01", nil, uint64(1), uint64(2), ""},
+					}}, nil
+				case sql == getAccountIdNamesSql:
+					accountReads++
+					rows := accountRows
+					if tc.secondRecipientReserved || tc.secondRecipientAppears && accountReads > 1 {
+						rows = append(rows, []any{int64(7), "new_reader", "open", uint64(1), nil})
+					}
+					return newMrsForGetAllAccounts(rows), nil
+				case sql == lowerIdentity:
+					return &MysqlResultSet{Columns: make([]Column, 1), Data: [][]any{{int64(2)}}}, nil
+				case sql == pubsub.QueryPublicationPublisherLockSQL(target):
+					require.Equal(t, 1, accountReads)
+					backend.SetLastAffectedRows(1)
+				case sql == shareSQL:
+					require.Equal(t, 1, accountReads)
+					require.True(t, defines.ExactCatalogRows(ctx))
+					return &MysqlResultSet{Columns: make([]Column, 1), Data: shareRows}, nil
+				case sql == fmt.Sprintf(getPubInfoSql, target)+" order by update_time desc, created_time desc":
+				case strings.HasPrefix(sql, getSubsSql):
+				case strings.HasPrefix(sql, "insert into mo_catalog.mo_pubs "):
+					pubWrites = append(pubWrites, sql)
+				case strings.HasPrefix(sql, "insert into mo_catalog.mo_subs "):
+					subWrites = append(subWrites, sql)
+				default:
+					t.Fatalf("unexpected catalog query %s", sql)
+				}
+				return &MysqlResultSet{}, nil
+			}
+
+			restoreCtx, err := prepareAccountPublicationRestore(ctx, backend, target, target, ts)
+			require.NoError(t, err)
+			err = replayAccountPublications(restoreCtx, "", backend)
+			if tc.secondRecipientAppears {
+				require.True(t, moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetry), "%v", err)
+				require.Equal(t, 2, accountReads)
+				require.Empty(t, pubWrites)
+				require.Empty(t, subWrites)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, 3, accountReads)
+			require.Len(t, pubWrites, 2)
+			require.Len(t, subWrites, 2)
+			require.Contains(t, subWrites[0], "(2, 'reader', 0, 'sys', 'p_all'")
+			require.Equal(t, tc.secondRecipientReserved, strings.Contains(subWrites[0], "(7, 'new_reader', 0, 'sys', 'p_all'"))
+			require.Contains(t, subWrites[1], "(2, 'reader', 0, 'sys', 'p_named'")
+			require.NotContains(t, subWrites[1], "'new_reader'")
+		})
+	}
+}
+
 func TestQueryPublicationClusterRestoreLocksExistingTargetsInIDOrder(t *testing.T) {
 	ctx := defines.AttachAccountId(t.Context(), catalog.System_Account)
 	for _, failAt := range []uint32{0, 3} {

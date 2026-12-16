@@ -26,6 +26,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/malloc"
@@ -1031,10 +1032,19 @@ func TestS3FSSharedDecodeDiskFill(t *testing.T) {
 }
 
 func TestS3FSSharedDecodeDiskFillAfterFullFileWait(t *testing.T) {
+	synctest.Test(t, testSharedDecodeDiskFillAfterFullFileWait)
+}
+
+func testSharedDecodeDiskFillAfterFullFileWait(t *testing.T) {
 	const readers = 8
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	fs, counters := newSharedDecodeDiskFillFS(t, CacheCallbacks{}, false)
+	// The global allocator pools channels that cannot cross synctest bubbles.
+	allocator := malloc.NewClassAllocator(malloc.NewFixedSizeMakeAllocator)
+	ctx = context.WithValue(ctx, ioEntryAllocatorKey{}, allocator)
+	fs.memCache.allocator.allocator = allocator
+	fs.memCache.uncachedAllocator.allocator = allocator
 	// This case exercises a publication that finishes within the path wait
 	// budget. A slow host fsync exercises the separate timeout/fallback path.
 	fs.diskCache.fileSync = func(*os.File) error { return nil }
@@ -1108,29 +1118,23 @@ func TestS3FSSharedDecodeDiskFillAfterFullFileWait(t *testing.T) {
 		}()
 	}
 
-	// Every read passed the initial miss and the entry-file probe and is
-	// waiting for the full-file update. Keep the production wait budget.
-	require.Eventually(t, func() bool {
-		for _, logger := range loggers {
-			logger.mu.Lock()
-			var begins, ends int
-			if logger.events != nil {
-				for _, e := range *logger.events {
-					switch e.ev {
-					case str_disk_cache_wait_update_complete_begin:
-						begins++
-					case str_disk_cache_wait_update_complete_end:
-						ends++
-					}
-				}
-			}
-			logger.mu.Unlock()
-			if begins != 2 || ends != 1 {
-				return false
+	// Hold virtual time while all readers enter the full-file wait. Real
+	// staging latency must not select the separate timeout/fallback path.
+	synctest.Wait()
+	for _, logger := range loggers {
+		require.NotNil(t, logger.events)
+		var begins, ends int
+		for _, e := range *logger.events {
+			switch e.ev {
+			case str_disk_cache_wait_update_complete_begin:
+				begins++
+			case str_disk_cache_wait_update_complete_end:
+				ends++
 			}
 		}
-		return true
-	}, time.Second, 100*time.Microsecond)
+		require.Equal(t, 2, begins)
+		require.Equal(t, 1, ends)
+	}
 	require.True(t, fs.diskCache.isUpdating(fullPath))
 	require.False(t, fs.diskCache.cache.Contains(fullPath))
 	requireDecodeDrained(t, fs.decodedReads)
@@ -1149,7 +1153,11 @@ func TestS3FSSharedDecodeDiskFillAfterFullFileWait(t *testing.T) {
 	// A different range of the same file must complete even while the
 	// first range's conversion is still blocked.
 	await(results[readers])
-	waitForSharedDecodeFillParticipants(t, fs.decodedReads, readers)
+	synctest.Wait()
+	require.Len(t, fs.decodedReads.fills, 1)
+	for _, fill := range fs.decodedReads.fills {
+		require.EqualValues(t, readers, fill.participants)
+	}
 	releaseDecode()
 	for _, result := range results[:readers] {
 		await(result)

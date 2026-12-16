@@ -1014,6 +1014,10 @@ func doRestorePitr(ctx context.Context, ses *Session, stmt *tree.RestorePitr) (s
 			return stats, err
 		}
 
+		if err = checkAccountPublicationRestoreGeneration(ctx, bh, fromAccount, accountName, uint32(accountRecord.accountId), ts); err != nil {
+			return stats, err
+		}
+
 		restoreOtherAccount := func() (rtnErr error) {
 			var (
 				toAccountId uint32
@@ -1039,13 +1043,6 @@ func doRestorePitr(ctx context.Context, ses *Session, stmt *tree.RestorePitr) (s
 				}
 			}
 
-			if fromAccount == accountName {
-				source := uint32(accountRecord.accountId)
-				if rtnErr = loadPublicationRestoreDependencies(ctx, bh, ts, &source, "", false); rtnErr != nil {
-					return rtnErr
-				}
-			}
-
 			// check account exists or not
 			ctx = context.WithValue(ctx, tree.CloneLevelCtxKey{}, tree.RestoreCloneLevelAccount)
 			rtnErr = restoreAccountUsingClusterSnapshotToNew(
@@ -1061,10 +1058,6 @@ func doRestorePitr(ctx context.Context, ses *Session, stmt *tree.RestorePitr) (s
 				isNeedToCleanToDatabase,
 			)
 			if rtnErr != nil {
-				return rtnErr
-			}
-
-			if rtnErr = replayScopedQueryPublications(ctx, bh, toAccountId); rtnErr != nil {
 				return rtnErr
 			}
 
@@ -1094,7 +1087,7 @@ func doRestorePitr(ctx context.Context, ses *Session, stmt *tree.RestorePitr) (s
 		return stats, moerr.NewInternalErrorf(ctx, "account `%s` does not exists at timestamp: %v", tenantInfo.GetTenant(), nanoTimeFormat(ts))
 	}
 
-	if restoreLevel != tree.RESTORELEVELTABLE {
+	if restoreLevel == tree.RESTORELEVELDATABASE || restoreLevel == tree.RESTORELEVELCLUSTER {
 		var owner *uint32
 		if restoreLevel != tree.RESTORELEVELCLUSTER {
 			owner = &tenantInfo.TenantID
@@ -1115,7 +1108,11 @@ func doRestorePitr(ctx context.Context, ses *Session, stmt *tree.RestorePitr) (s
 		return stats, err
 	}
 
-	if restoreLevel == tree.RESTORELEVELDATABASE || restoreLevel == tree.RESTORELEVELACCOUNT {
+	if restoreLevel == tree.RESTORELEVELACCOUNT {
+		if ctx, err = prepareAccountPublicationRestore(ctx, bh, tenantInfo.TenantID, tenantInfo.TenantID, ts); err != nil {
+			return stats, err
+		}
+	} else if restoreLevel == tree.RESTORELEVELDATABASE {
 		if ctx, err = lockQueryPublicationRestoreTarget(ctx, bh, tenantInfo.TenantID); err != nil {
 			return stats, err
 		}
@@ -1132,6 +1129,19 @@ func doRestorePitr(ctx context.Context, ses *Session, stmt *tree.RestorePitr) (s
 			return stats, ownershipErr
 		}
 		ctx = ownershipCtx
+		switch restoreLevel {
+		case tree.RESTORELEVELDATABASE:
+			err = validateRestoreDatabaseTarget(ctx, ses.GetService(), bh, pitrName, dbName, tenantInfo.TenantID)
+		case tree.RESTORELEVELTABLE:
+			var referenced bool
+			referenced, err = checkTableIsMaster(ctx, ses.GetService(), bh, pitrName, dbName, tblName)
+			if err == nil && referenced {
+				err = newRestoreTableForeignKeyError(ctx, dbName, tblName)
+			}
+		}
+		if err != nil {
+			return stats, err
+		}
 		if restoreLevel == tree.RESTORELEVELDATABASE || restoreLevel == tree.RESTORELEVELTABLE {
 			partialPrivileges, err = capturePartialRestorePrivileges(ctx, bh, tenantInfo.TenantID, dbName, tblName)
 			if err != nil {
@@ -1217,6 +1227,9 @@ func doRestorePitr(ctx context.Context, ses *Session, stmt *tree.RestorePitr) (s
 	}
 
 	if restoreLevel == tree.RESTORELEVELACCOUNT {
+		if err = replayAccountPublications(ctx, ses.GetService(), bh); err != nil {
+			return stats, err
+		}
 		// Account PITR recreates databases and relations just like snapshot
 		// restore. Run the same catalog-owner phase only after FK tables and
 		// views exist, so every physical or logical source ID has a final target
@@ -1436,6 +1449,9 @@ func restoreToDatabaseOrTableWithPitr(
 			return err
 		}
 		if isMasterDb {
+			if ctx.Value(tree.CloneLevelCtxKey{}) == tree.RestoreCloneLevelDatabase {
+				return newRestoreDatabaseForeignKeyError(ctx, dbName)
+			}
 			getLogger(sid).Info(fmt.Sprintf("[%s] skip restore master db: %v, which has been referenced by foreign keys", pitrName, dbName))
 			return
 		}
@@ -1527,8 +1543,8 @@ func restoreToDatabaseOrTableWithPitr(
 		}
 	}
 
-	// restore publication record
-	if !restoreToTbl {
+	// Account PITR replays publications once after all databases and views exist.
+	if !restoreToTbl && ctx.Value(tree.CloneLevelCtxKey{}) != tree.RestoreCloneLevelAccount {
 		getLogger(sid).Info(fmt.Sprintf("[%s] start to create pub: %v", pitrName, dbName))
 		if err = createPubByPitr(ctx, sid, bh, pitrName, dbName, curAccount, ts); err != nil {
 			return
@@ -1554,9 +1570,15 @@ func reCreateTableWithPitr(
 		return err
 	}
 
-	var isMasterTable bool
-	isMasterTable, err = checkTableIsMaster(ctx, sid, bh, pitrName, tblInfo.dbName, tblInfo.tblName)
+	level, _ := ctx.Value(tree.CloneLevelCtxKey{}).(tree.CloneLevelType)
+	isMasterTable, err := checkTableIsMaster(ctx, sid, bh, pitrName, tblInfo.dbName, tblInfo.tblName)
+	if err != nil {
+		return err
+	}
 	if isMasterTable {
+		if level == tree.RestoreCloneLevelTable {
+			return newRestoreTableForeignKeyError(ctx, tblInfo.dbName, tblInfo.tblName)
+		}
 		// skip restore the table which is master table
 		getLogger(sid).Info(fmt.Sprintf("[%s] skip restore master table: %v.%v", pitrName, tblInfo.dbName, tblInfo.tblName))
 		return
@@ -1598,7 +1620,6 @@ func reCreateTableWithPitr(
 		return err
 	}
 	var receipt *cloneReceipt
-	level, _ := ctx.Value(tree.CloneLevelCtxKey{}).(tree.CloneLevelType)
 	if level == tree.RestoreCloneLevelTable || level == tree.RestoreCloneLevelDatabase {
 		receipt = &cloneReceipt{
 			srcDb:      tblInfo.dbName,
@@ -1614,6 +1635,10 @@ func reCreateTableWithPitr(
 		}
 	}
 	return recordQueryPublicationRestoreTable(ctx, bh, accountID, accountID, tblInfo, receipt)
+}
+
+func newRestoreTableForeignKeyError(ctx context.Context, dbName, tblName string) error {
+	return moerr.NewNotSupportedf(ctx, "can not restore table '%s.%s' referenced by some foreign key constraint", dbName, tblName)
 }
 
 func getTableInfoWithPitr(
@@ -1760,6 +1785,9 @@ func deleteCurFkTableInPitrRestore(ctx context.Context,
 				return err
 			}
 			if isMasterTable {
+				if tblName != "" {
+					return newRestoreTableForeignKeyError(ctx, tblInfo.dbName, tblInfo.tblName)
+				}
 				continue
 			}
 

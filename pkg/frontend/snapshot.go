@@ -688,7 +688,7 @@ func doRestoreSnapshot(ctx context.Context, ses *Session, stmt *tree.RestoreSnap
 	restoreOriginalAccount := restoreAccount == toAccountId ||
 		(stmt.ToAccountName == "" || stmt.ToAccountName == stmt.AccountName)
 	if stmt.Level == tree.RESTORELEVELCLUSTER ||
-		(stmt.Level == tree.RESTORELEVELDATABASE || stmt.Level == tree.RESTORELEVELACCOUNT) && restoreOriginalAccount {
+		stmt.Level == tree.RESTORELEVELDATABASE && restoreOriginalAccount {
 		var owner *uint32
 		if stmt.Level != tree.RESTORELEVELCLUSTER {
 			owner = &restoreAccount
@@ -721,7 +721,11 @@ func doRestoreSnapshot(ctx context.Context, ses *Session, stmt *tree.RestoreSnap
 		return
 	}
 
-	if stmt.Level == tree.RESTORELEVELDATABASE || stmt.Level == tree.RESTORELEVELACCOUNT {
+	if stmt.Level == tree.RESTORELEVELACCOUNT {
+		if ctx, err = prepareAccountPublicationRestore(ctx, bh, restoreAccount, toAccountId, snapshot.ts); err != nil {
+			return stats, err
+		}
+	} else if stmt.Level == tree.RESTORELEVELDATABASE {
 		if ctx, err = lockQueryPublicationRestoreTarget(ctx, bh, toAccountId); err != nil {
 			return stats, err
 		}
@@ -736,6 +740,11 @@ func doRestoreSnapshot(ctx context.Context, ses *Session, stmt *tree.RestoreSnap
 		return stats, err
 	}
 	ctx = ownershipCtx
+	if stmt.Level == tree.RESTORELEVELDATABASE {
+		if err = validateRestoreDatabaseTarget(ctx, ses.GetService(), bh, snapshotName, dbName, toAccountId); err != nil {
+			return stats, err
+		}
+	}
 	var partialPrivileges *partialRestorePrivileges
 	if stmt.Level == tree.RESTORELEVELDATABASE || stmt.Level == tree.RESTORELEVELTABLE {
 		partialPrivileges, err = capturePartialRestorePrivileges(ctx, bh, toAccountId, dbName, tblName)
@@ -865,6 +874,9 @@ func doRestoreSnapshot(ctx context.Context, ses *Session, stmt *tree.RestoreSnap
 	}
 
 	if stmt.Level == tree.RESTORELEVELACCOUNT {
+		if err = replayAccountPublications(ctx, ses.GetService(), bh); err != nil {
+			return stats, err
+		}
 		if err = restoreAccountPrivileges(ctx, bh, snapshot.ts, restoreAccount, toAccountId); err != nil {
 			return stats, err
 		}
@@ -1261,6 +1273,9 @@ func restoreToDatabaseOrTable(
 			return err
 		}
 		if isMasterDb {
+			if ctx.Value(tree.CloneLevelCtxKey{}) == tree.RestoreCloneLevelDatabase {
+				return newRestoreDatabaseForeignKeyError(toCtx, dbName)
+			}
 			getLogger(sid).Debug(fmt.Sprintf("[%s] skip restore master db: %v, which has been referenced by foreign keys", snapshotName, dbName))
 			return
 		}
@@ -2988,18 +3003,7 @@ func restoreToAccountUsingCluster(
 		}
 	}
 
-	if destAccount == "" || destAccount == srcAccount {
-		historicalAccount := uint32(ar.accountId)
-		if err = loadPublicationRestoreDependencies(ctx, bh, snapshotTs, &historicalAccount, "", false); err != nil {
-			return err
-		}
-	}
-
-	err = restoreAccountUsingClusterSnapshotToNew(ctx, ses, bh, snapshotName, snapshotTs, *ar, uint64(toAccountId), nil, isRestoreToCluster, isNeedToCleanToDatabase)
-	if err != nil {
-		return err
-	}
-	return replayScopedQueryPublications(ctx, bh, toAccountId)
+	return restoreAccountUsingClusterSnapshotToNew(ctx, ses, bh, snapshotName, snapshotTs, *ar, uint64(toAccountId), nil, isRestoreToCluster, isNeedToCleanToDatabase)
 }
 
 func createDroppedAccount(ctx context.Context, ses *Session, bh BackgroundExec, snapshotName string, account accountRecord) (err error) {
@@ -3098,8 +3102,8 @@ func restoreAccountUsingClusterSnapshotToNew(ctx context.Context,
 
 	getLogger(ses.GetService()).Debug(fmt.Sprintf("[%s] start to restore dropped account: %v, account id: %d to new account id: %d, restore timestamp: %d", snapshotName, account.accountName, account.accountId, toAccountId, snapshotTs))
 	fromAccount := account.accountId
-	if isNeedToCleanToDatabase && !isRestoreCluster {
-		if ctx, err = lockQueryPublicationRestoreTarget(ctx, bh, uint32(toAccountId)); err != nil {
+	if !isRestoreCluster && (isNeedToCleanToDatabase || fromAccount == toAccountId) {
+		if ctx, err = prepareAccountPublicationRestore(ctx, bh, uint32(fromAccount), uint32(toAccountId), snapshotTs); err != nil {
 			return err
 		}
 	}
@@ -3191,6 +3195,12 @@ func restoreAccountUsingClusterSnapshotToNew(ctx context.Context,
 		}
 	}
 
+	if !isRestoreCluster {
+		if err = replayScopedQueryPublications(ctx, bh, uint32(toAccountId)); err != nil {
+			return err
+		}
+	}
+
 	if len(viewMap) > 0 {
 		if err = restoreViewsFromTS(
 			ctx,
@@ -3206,6 +3216,9 @@ func restoreAccountUsingClusterSnapshotToNew(ctx context.Context,
 	}
 
 	if !isRestoreCluster {
+		if err = replayAccountPublications(ctx, ses.GetService(), bh); err != nil {
+			return err
+		}
 		if err = restoreAccountPrivileges(
 			ctx,
 			bh,
@@ -3403,6 +3416,23 @@ func checkTableIsMaster(
 		return true, nil
 	}
 	return false, nil
+}
+
+// Validate live dependencies before deleting foreign-key tables or replacing the database.
+func validateRestoreDatabaseTarget(ctx context.Context, sid string, bh BackgroundExec, restoreName, dbName string, accountID uint32) error {
+	ctx = defines.AttachAccountId(ctx, accountID)
+	referenced, err := checkDatabaseIsMaster(ctx, sid, bh, restoreName, dbName)
+	if err != nil {
+		return err
+	}
+	if referenced {
+		return newRestoreDatabaseForeignKeyError(ctx, dbName)
+	}
+	return nil
+}
+
+func newRestoreDatabaseForeignKeyError(ctx context.Context, dbName string) error {
+	return moerr.NewNotSupportedf(ctx, "can not restore database '%s' referenced by a foreign key constraint from another database", dbName)
 }
 
 // checkDatabaseIsMaster check if the database is master database

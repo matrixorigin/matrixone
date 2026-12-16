@@ -36,11 +36,6 @@ import (
 	"go.uber.org/zap"
 )
 
-const (
-	ExecutorType_BGExecutor  = 1
-	ExecutorType_SQLExecutor = 2
-)
-
 type CDCDaoOption func(*CDCDao)
 
 func WithBGExecutor(bgExecutor BackgroundExec) CDCDaoOption {
@@ -49,23 +44,10 @@ func WithBGExecutor(bgExecutor BackgroundExec) CDCDaoOption {
 	}
 }
 
-func WithSQLExecutor(sqlExecutor taskservice.SqlExecutor) CDCDaoOption {
-	return func(t *CDCDao) {
-		t.sqlExecutor = sqlExecutor
-	}
-}
-
 type CDCDao struct {
-	ses         *Session
-	ts          taskservice.TaskService
-	bgExecutor  BackgroundExec
-	sqlExecutor taskservice.SqlExecutor
-}
-
-type DeleteCDCArtifactsResult struct {
-	TaskRows       int64
-	WatermarkRows  int64
-	LocalTxnOpened bool
+	ses        *Session
+	ts         taskservice.TaskService
+	bgExecutor BackgroundExec
 }
 
 func NewCDCDao(
@@ -99,12 +81,6 @@ func (t *CDCDao) MustGetBGExecutor(ctx context.Context) BackgroundExec {
 	return t.bgExecutor
 }
 
-func (t *CDCDao) MustGetSQLExecutor(ctx context.Context) taskservice.SqlExecutor {
-	if t.sqlExecutor == nil {
-		panic("sqlExecutor is nil")
-	}
-	return t.sqlExecutor
-}
 func (t *CDCDao) BuildCreateOpts(
 	ctx context.Context, req *CDCCreateTaskRequest,
 ) (opts CDCCreateTaskOptions, err error) {
@@ -363,155 +339,6 @@ func (t *CDCDao) GetTaskWatermark(
 	}
 
 	res += "}"
-
-	return
-}
-
-func (t *CDCDao) DeleteManyWatermark(
-	ctx context.Context,
-	keys map[taskservice.CDCTaskKey]struct{},
-) (deletedCnt int64, err error) {
-	var (
-		cnt      int64
-		executor = t.MustGetSQLExecutor(ctx)
-	)
-	for key := range keys {
-		sql := cdc.CDCSQLBuilder.DeleteWatermarkSQL(
-			key.AccountId,
-			key.TaskId,
-		)
-		logutil.Debug(
-			"cdc.dao.delete_watermark_sql",
-			zap.Uint64("account-id", key.AccountId),
-			zap.String("task-id", key.TaskId),
-			zap.String("sql", sql),
-		)
-		if cnt, err = ExecuteAndGetRowsAffected(ctx, executor, sql); err != nil {
-			return
-		}
-		deletedCnt += cnt
-	}
-
-	return
-}
-
-// if taskName is empty, delete all tasks belong to accountId
-func (t *CDCDao) DeleteTaskByName(
-	ctx context.Context,
-	accountId uint64,
-	taskName string,
-) (deletedCnt int64, err error) {
-	var (
-		executor = t.MustGetSQLExecutor(ctx)
-	)
-	sql := cdc.CDCSQLBuilder.DeleteTaskSQL(accountId, taskName)
-	deletedCnt, err = ExecuteAndGetRowsAffected(ctx, executor, sql)
-	return
-}
-
-func (t *CDCDao) DeleteTaskAndWatermark(
-	ctx context.Context,
-	accountId uint64,
-	taskName string,
-	keys map[taskservice.CDCTaskKey]struct{},
-) (res DeleteCDCArtifactsResult, err error) {
-	var (
-		executor = t.MustGetSQLExecutor(ctx)
-	)
-
-	_, isTxn := executor.(*sql.Tx)
-	res.LocalTxnOpened = false
-
-	logutil.Debug(
-		"cdc.dao.delete_task_and_watermark.begin",
-		zap.Uint64("account-id", accountId),
-		zap.String("task-name", taskName),
-		zap.Int("key-count", len(keys)),
-		zap.Bool("executor-is-tx", isTxn),
-	)
-
-	if res.TaskRows, err = t.DeleteTaskByName(ctx, accountId, taskName); err != nil {
-		return
-	}
-
-	if res.WatermarkRows, err = t.DeleteManyWatermark(ctx, keys); err != nil {
-		return
-	}
-
-	logutil.Debug(
-		"cdc.dao.delete_task_and_watermark.done",
-		zap.Uint64("account-id", accountId),
-		zap.String("task-name", taskName),
-		zap.Int64("task-rows", res.TaskRows),
-		zap.Int64("watermark-rows", res.WatermarkRows),
-		zap.Bool("executor-is-tx", isTxn),
-	)
-
-	return
-}
-
-func (t *CDCDao) GetTaskKeys(
-	ctx context.Context,
-	accountId uint64,
-	taskName string,
-	keys map[taskservice.CDCTaskKey]struct{},
-	ifExists bool,
-) (cnt int64, err error) {
-	var (
-		executor = t.MustGetSQLExecutor(ctx)
-	)
-	if cnt, err = ForeachQueriedRow(
-		ctx,
-		executor,
-		cdc.CDCSQLBuilder.GetTaskIdSQL(accountId, taskName),
-		func(ctx context.Context, rows *sql.Rows) (bool, error) {
-			var (
-				key  taskservice.CDCTaskKey
-				err2 error
-			)
-			if err2 = rows.Scan(&key.TaskId); err2 != nil {
-				return false, err2
-			}
-			key.AccountId = accountId
-			keys[key] = struct{}{}
-			return true, nil
-		},
-	); err != nil {
-		return
-	}
-	if cnt == 0 && taskName != "" && !ifExists {
-		err = moerr.NewInternalErrorf(
-			ctx,
-			"no cdc task found, accountId: %d, taskName: %s",
-			accountId,
-			taskName,
-		)
-	}
-	return
-}
-
-// update `state` only
-func (t *CDCDao) PrepareUpdateTask(
-	ctx context.Context,
-	accountId uint64,
-	taskName string,
-	targetState string,
-) (affectedRows int64, err error) {
-	var (
-		executor = t.MustGetSQLExecutor(ctx)
-		prepare  *sql.Stmt
-		result   sql.Result
-	)
-	sql := cdc.CDCSQLBuilder.UpdateTaskStateSQL(accountId, taskName)
-	if prepare, err = executor.PrepareContext(ctx, sql); err != nil {
-		return
-	}
-	defer prepare.Close()
-
-	if result, err = prepare.ExecContext(ctx, targetState); err != nil {
-		return
-	}
-	affectedRows, err = result.RowsAffected()
 
 	return
 }

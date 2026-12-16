@@ -157,6 +157,7 @@ type tunnel struct {
 		sync.Mutex
 		inFlight                 bool
 		ambiguous                bool
+		silentPending            bool
 		command                  frontend.CommandType
 		phase                    responsePhase
 		legacyResultEOFSeen      bool
@@ -349,14 +350,6 @@ const (
 	responsePhasePrepareMetadata
 )
 
-func commandHasNoResponse(cmd frontend.CommandType) bool {
-	// A successful COM_STMT_CLOSE is silent. Its optional ERR cannot be
-	// reliably distinguished from an ERR for the next command.
-	return cmd == frontend.COM_QUIT ||
-		cmd == frontend.COM_STMT_SEND_LONG_DATA ||
-		cmd == frontend.COM_STMT_CLOSE
-}
-
 // trackClientRequest reports whether this command claimed the request slot.
 func (t *tunnel) trackClientRequest(msg []byte) bool {
 	msg = firstMySQLPacketPrefix(msg)
@@ -364,10 +357,6 @@ func (t *tunnel) trackClientRequest(msg []byte) bool {
 		return false
 	}
 	cmd := frontend.CommandType(msg[4])
-	if commandHasNoResponse(cmd) {
-		return false
-	}
-
 	t.requestBoundary.Lock()
 	defer t.requestBoundary.Unlock()
 	if t.requestBoundary.inFlight {
@@ -375,6 +364,13 @@ func (t *tunnel) trackClientRequest(msg []byte) bool {
 		// keep this generation non-cacheable instead of retaining an unbounded
 		// command queue or guessing which response belongs to which request.
 		t.requestBoundary.ambiguous = true
+		return false
+	}
+	switch cmd {
+	case frontend.COM_QUIT:
+		return false
+	case frontend.COM_STMT_CLOSE, frontend.COM_STMT_SEND_LONG_DATA:
+		t.requestBoundary.silentPending = true
 		return false
 	}
 	t.requestBoundary.inFlight = true
@@ -396,12 +392,17 @@ func (t *tunnel) discardConsumedRequest() {
 }
 
 func (t *tunnel) hasInFlightClientRequest() bool {
+	busy, _ := t.requestStatus()
+	return busy
+}
+
+func (t *tunnel) requestStatus() (busy, silentPending bool) {
 	if t == nil {
-		return false
+		return false, false
 	}
 	t.requestBoundary.Lock()
 	defer t.requestBoundary.Unlock()
-	return t.requestBoundary.inFlight || t.requestBoundary.ambiguous
+	return t.requestBoundary.inFlight || t.requestBoundary.ambiguous, t.requestBoundary.silentPending
 }
 
 func (t *tunnel) finishTrackedResponseLocked(status uint16) {
@@ -433,6 +434,9 @@ func (t *tunnel) trackServerResponse(msg []byte) (preserveTxnStatus bool) {
 	if !s.inFlight || s.ambiguous {
 		return false
 	}
+	// A response from CN orders earlier silent commands. A command consumed
+	// by the proxy does not establish that ordering.
+	s.silentPending = false
 	if isErrPacket(msg) {
 		preserve := s.command == frontend.COM_STATISTICS
 		t.finishTrackedResponseLocked(0)

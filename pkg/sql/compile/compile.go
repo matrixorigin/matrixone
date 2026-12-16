@@ -4325,7 +4325,13 @@ func (c *Compile) scopesRunOnCoordinator(ss []*Scope) bool {
 
 func nodeHasCoordinatorOnlyFunction(node *plan.Node) bool {
 	return nodeHasFunction(node, func(id int32) bool {
-		return id == function.MO_LOGTAIL_APPLIED_TIME || function.IsUserLevelLockFunctionID(id)
+		// Sequence writes need the frontend SQL helper for privilege checks.
+		// Readers must observe the same session's allocations.
+		switch id {
+		case function.NEXTVAL, function.SETVAL, function.CURRVAL, function.LASTVAL, function.MO_LOGTAIL_APPLIED_TIME:
+			return true
+		}
+		return function.IsUserLevelLockFunctionID(id)
 	})
 }
 
@@ -4697,7 +4703,7 @@ func (c *Compile) compileUnionAll(node *plan.Node, ss []*Scope, children []*Scop
 }
 
 func (c *Compile) compileJoin(node, left, right *plan.Node, probeScopes, buildScopes []*Scope) []*Scope {
-	if node.Stats.HashmapStats.Shuffle && scopesContainWindow(probeScopes, buildScopes) {
+	if node.Stats.HashmapStats.Shuffle && (nodeHasCoordinatorOnlyFunction(node) || scopesContainWindow(probeScopes, buildScopes)) {
 		probeScopes = c.singleCoordinatorInput(probeScopes)
 		buildScopes = c.singleCoordinatorInput(buildScopes)
 		node.Stats.HashmapStats.Shuffle = false
@@ -5704,6 +5710,7 @@ func (c *Compile) canCompileShuffleGroup(node *plan.Node) bool {
 	return node.Stats.HashmapStats != nil &&
 		!plan2.RequiresSingleStageDistinctAgg(node) &&
 		node.Stats.HashmapStats.Shuffle &&
+		!nodeHasCoordinatorOnlyFunction(node) &&
 		(!hasOrderedGroupConcat(node) || c.supportsRemoteOrderedAggregates())
 }
 

@@ -316,6 +316,7 @@ type QueryBuilder struct {
 	mysqlSpecialStorageByDisplayNode map[[2]int32]int32
 	indexHintsByScan                 map[int32]*indexHintSet
 	indexHintOwnerByNode             map[int32]int32
+	groupingProjections              map[*plan.Node]bool
 	preserveSinkProjection           map[int32]struct{}
 	preserveLockProjection           map[int32]struct{}
 	preservePreInsertProjection      map[int32]struct{}

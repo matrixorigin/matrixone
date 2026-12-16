@@ -16,8 +16,11 @@ package engine
 
 import (
 	"context"
+	"math"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
+	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	pb "github.com/matrixorigin/matrixone/pkg/pb/statsinfo"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
@@ -129,4 +132,59 @@ func (e *EntireEngine) GetService() string {
 func (e *EntireEngine) ReadTableContentVersions(ctx context.Context, snapshot timestamp.Timestamp, dependencies []TableContentDependency, versions []TableContentVersion) bool {
 	reader, ok := e.Engine.(TableContentReader)
 	return ok && reader.ReadTableContentVersions(ctx, snapshot, dependencies, versions)
+}
+
+// UnwrapEntireEngine returns the storage engine behind any session wrappers.
+func UnwrapEntireEngine(storage Engine) Engine {
+	for {
+		entire, ok := storage.(*EntireEngine)
+		if !ok {
+			return storage
+		}
+		if entire == nil {
+			return nil
+		}
+		storage = entire.Engine
+	}
+}
+
+// CommittedReadFrontier orders a local read after completed remote writes.
+// The HLC upper-bound fallback is the same rolling-upgrade mechanism used for
+// the role-grant graph when a TN does not support an ordered logtail barrier.
+func CommittedReadFrontier(ctx context.Context, service string, storage Engine) (timestamp.Timestamp, error) {
+	if err := ctx.Err(); err != nil {
+		return timestamp.Timestamp{}, context.Cause(ctx)
+	}
+	if storage == nil {
+		return timestamp.Timestamp{}, moerr.NewInternalError(ctx, "missing storage engine for committed read")
+	}
+	barrier, peerAvailable := UnwrapEntireEngine(storage).(PeerLogtailReadBarrier)
+	if peerAvailable {
+		frontier, supported, err := barrier.AcquirePeerLogtailReadBarrier(ctx)
+		if err != nil {
+			return timestamp.Timestamp{}, err
+		}
+		if supported && frontier.IsEmpty() {
+			return timestamp.Timestamp{}, moerr.NewInternalError(ctx, "empty committed read frontier")
+		}
+		if supported {
+			return frontier, nil
+		}
+	}
+	rt := moruntime.ServiceRuntime(service)
+	if rt == nil || rt.Clock() == nil || rt.Clock().MaxOffset() < 0 {
+		return timestamp.Timestamp{}, moerr.NewInternalError(ctx, "invalid transaction clock for committed read")
+	}
+	if !peerAvailable {
+		if value, ok := rt.GetGlobalVariables(moruntime.MOProtocolVersion); ok {
+			if version, valid := value.(int64); valid && version >= defines.MORPCVersion11 {
+				return timestamp.Timestamp{}, moerr.NewInternalError(ctx, "committed read peer barrier is unavailable")
+			}
+		}
+	}
+	_, upper := rt.Clock().Now()
+	if upper.PhysicalTime < 0 || upper.PhysicalTime == math.MaxInt64 {
+		return timestamp.Timestamp{}, moerr.NewInternalError(ctx, "committed read timestamp overflow")
+	}
+	return timestamp.Timestamp{PhysicalTime: upper.PhysicalTime + 1}, nil
 }

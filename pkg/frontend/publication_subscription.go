@@ -255,10 +255,10 @@ func doCreatePublication(ctx context.Context, ses *Session, cp *tree.CreatePubli
 
 // createPublication creates a publication, bh should be in a transaction
 func createPublication(ctx context.Context, bh BackgroundExec, cp *tree.CreatePublication) error {
-	return createPublicationWithTableSelection(ctx, bh, cp, cp.Query == nil && len(cp.Table) == 0, nil)
+	return createPublicationWithTableSelection(ctx, bh, cp, cp.Query == nil && len(cp.Table) == 0, false, nil)
 }
 
-func createPublicationWithTableSelection(ctx context.Context, bh BackgroundExec, cp *tree.CreatePublication, allTables bool, replay *pubsub.QueryPublicationDefinition) (err error) {
+func createPublicationWithTableSelection(ctx context.Context, bh BackgroundExec, cp *tree.CreatePublication, allTables, publisherDBOnly bool, replay *pubsub.QueryPublicationDefinition) (err error) {
 	var (
 		sql             string
 		dbId            uint64
@@ -274,7 +274,15 @@ func createPublicationWithTableSelection(ctx context.Context, bh BackgroundExec,
 	if err != nil {
 		return err
 	}
-	accountName := accIdInfoMap[int32(accountId)].Name
+	publisher := accIdInfoMap[int32(accountId)]
+	if publisher == nil {
+		return moerr.NewTxnNeedRetry(ctx)
+	}
+	accountName := publisher.Name
+	var reservedRecipients map[int32]*pubsub.AccountInfo
+	if state := queryPublicationRestoreState(ctx); state != nil && defines.QueryPublicationPublisherLocked(ctx, accountId) {
+		reservedRecipients = state.accountRecipients
+	}
 	// delete current tenant
 	delete(accIdInfoMap, int32(accountId))
 
@@ -306,9 +314,20 @@ func createPublicationWithTableSelection(ctx context.Context, bh BackgroundExec,
 	if cp.Query != nil && replay == nil {
 		queryPublisher = &accountId
 	}
-	lockAllRecipients := cp.AccountsSet.All && queryPublicationRestoreState(ctx) == nil
-	if err = lockPublicationAccounts(ctx, bh, subAccounts, lockAllRecipients, queryPublisher); err != nil {
-		return err
+	if reservedRecipients == nil {
+		lockAllRecipients := cp.AccountsSet.All && queryPublicationRestoreState(ctx) == nil
+		if err = lockPublicationAccounts(ctx, bh, subAccounts, lockAllRecipients, queryPublisher); err != nil {
+			return err
+		}
+	} else {
+		// ACCOUNT ALL includes accounts visible now. If one appeared after
+		// preparation, retry the restore so it can reserve every recipient
+		// in the same order before touching publication or database rows.
+		for id := range subAccounts {
+			if reservedRecipients[id] == nil {
+				return moerr.NewTxnNeedRetry(ctx)
+			}
+		}
 	}
 	if cp.Query != nil && cp.IfNotExists {
 		existing, err := getPubInfo(ctx, bh, pubName)
@@ -334,7 +353,7 @@ func createPublicationWithTableSelection(ctx context.Context, bh BackgroundExec,
 		}
 
 		targetAccountIDs := make([]uint32, 0, len(cp.AccountsSet.SetAccounts))
-		if !cp.AccountsSet.All {
+		if !publisherDBOnly && !cp.AccountsSet.All {
 			for _, accName := range cp.AccountsSet.SetAccounts {
 				if accInfo, ok := accNameInfoMap[string(accName)]; ok {
 					targetAccountIDs = append(targetAccountIDs, uint32(accInfo.Id))
@@ -357,9 +376,9 @@ func createPublicationWithTableSelection(ctx context.Context, bh BackgroundExec,
 		dbId = 0
 	}
 
-	tablesStr := pubsub.TableAll
-	if !allTables {
-		tablesStr = ""
+	tablesStr := ""
+	if allTables {
+		tablesStr = pubsub.TableAll
 	}
 	if len(cp.Table) > 0 {
 		if isAccountLevel {
@@ -367,7 +386,7 @@ func createPublicationWithTableSelection(ctx context.Context, bh BackgroundExec,
 			err = moerr.NewInternalErrorf(ctx, "account level publication (DATABASE *) cannot specify tables")
 			return
 		}
-		if tablesStr, err = genPubTablesStr(ctx, bh, dbName, dbId, cp.Table); err != nil {
+		if tablesStr, err = resolvePubTablesStr(ctx, bh, dbName, dbId, cp.Table, publisherDBOnly); err != nil {
 			return
 		}
 	}
@@ -2418,9 +2437,11 @@ func getDbIdAndTypeForAccount(ctx context.Context, bh BackgroundExec, dbName str
 	return
 }
 
-func showTablesFromDb(ctx context.Context, bh BackgroundExec, dbName string) (tables map[string]bool, err error) {
-	sql := "show tables from " + sqlquote.Ident(dbName)
+func showTablesFromDb(ctx context.Context, bh BackgroundExec, dbName string) (map[string]bool, error) {
+	return readPublicationTableNames(ctx, bh, "show tables from "+sqlquote.Ident(dbName))
+}
 
+func readPublicationTableNames(ctx context.Context, bh BackgroundExec, sql string) (tables map[string]bool, err error) {
 	bh.ClearExecResultSet()
 	if err = bh.Exec(ctx, sql); err != nil {
 		return
@@ -2445,7 +2466,11 @@ func showTablesFromDb(ctx context.Context, bh BackgroundExec, dbName string) (ta
 	return
 }
 
-func genPubTablesStr(ctx context.Context, bh BackgroundExec, dbName string, dbID uint64, table tree.TableNames) (pubTablesStr string, err error) {
+func genPubTablesStr(ctx context.Context, bh BackgroundExec, dbName string, dbID uint64, table tree.TableNames) (string, error) {
+	return resolvePubTablesStr(ctx, bh, dbName, dbID, table, false)
+}
+
+func resolvePubTablesStr(ctx context.Context, bh BackgroundExec, dbName string, dbID uint64, table tree.TableNames, restoringPublisher bool) (pubTablesStr string, err error) {
 	wildcard := len(table) == 1 && string(table[0].ObjectName) == pubsub.TableAll && !table[0].ExplicitSchema
 	tablesNames := make([]string, 0, len(table))
 	for _, tableName := range table {
@@ -2474,7 +2499,23 @@ func genPubTablesStr(ctx context.Context, bh BackgroundExec, dbName string, dbID
 		tablesNames = append(tablesNames, name)
 	}
 
-	tablesInDb, err := showTablesFromDb(ctx, bh, dbName)
+	var tablesInDb map[string]bool
+	if restoringPublisher {
+		accountID, err := defines.GetAccountId(ctx)
+		if err != nil {
+			return "", err
+		}
+		// RESTORE may run from sys while rebuilding a tenant database.
+		// SHOW TABLES uses the issuing session's role context, so validate
+		// against the rebuilt publisher database's catalog rows directly.
+		query := fmt.Sprintf("select relname from mo_catalog.mo_tables where account_id = %d and reldatabase_id = %d", accountID, dbID)
+		tablesInDb, err = readPublicationTableNames(ctx, bh, query)
+		if err != nil {
+			return "", err
+		}
+	} else {
+		tablesInDb, err = showTablesFromDb(ctx, bh, dbName)
+	}
 	if err != nil {
 		return
 	}

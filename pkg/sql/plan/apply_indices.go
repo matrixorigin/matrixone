@@ -3740,6 +3740,15 @@ func (builder *QueryBuilder) replaceRangePairCondition(idxDef *IndexDef, filterL
 	upperVal := DeepCopyExpr(rangeFilterConstValue(upperFn))
 
 	compositeFilterSel := filterList[filterIdx[0]].Selectivity * filterList[filterIdx[1]].Selectivity
+	if k0, ok0 := rangeSelectivityGroupKey(filterList[filterIdx[0]]); ok0 {
+		if k1, ok1 := rangeSelectivityGroupKey(filterList[filterIdx[1]]); ok1 && k0 == k1 {
+			if sel, ok := estimateConjunctiveRangeSelectivity(
+				[]*plan.Expr{filterList[filterIdx[0]], filterList[filterIdx[1]]}, builder,
+			); ok {
+				compositeFilterSel = sel
+			}
+		}
+	}
 
 	if numParts > 1 {
 		serialFunc := indexTableLookupSerialFunc(idxDef)

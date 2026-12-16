@@ -16,6 +16,7 @@ package disttae
 
 import (
 	"bufio"
+	"context"
 	"errors"
 	"io"
 	"os"
@@ -25,6 +26,8 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 )
+
+const bufferedChangeBatchOverhead = int64(256)
 
 type queuedChangeBatch struct {
 	data          *batch.Batch
@@ -59,9 +62,10 @@ type changeRangeBuffer struct {
 	spilled   int
 }
 
-func (s *changeRangeBuffer) add(next queuedChangeBatch) error {
+func (s *changeRangeBuffer) add(ctx context.Context, next queuedChangeBatch) error {
 	if s.file == nil {
-		bytes := bufferedChangeBatchBytes(next.data, next.tombstone)
+		// A short replay batch can retain the reader's full vector capacity.
+		bytes := bufferedChangeBatchOverhead + int64(next.data.Allocated()) + int64(next.tombstone.Allocated())
 		err := s.resources.ReserveBuffer(bytes)
 		if err == nil {
 			next.reservedBytes = bytes
@@ -72,16 +76,16 @@ func (s *changeRangeBuffer) add(next queuedChangeBatch) error {
 			next.clean(nil)
 			return err
 		}
-		if err = s.startSpill(); err != nil {
+		if err = s.startSpill(ctx); err != nil {
 			next.clean(nil)
 			return err
 		}
 	}
 	defer next.clean(nil)
-	return s.writeSpill(next)
+	return s.writeSpill(ctx, next)
 }
 
-func (s *changeRangeBuffer) startSpill() error {
+func (s *changeRangeBuffer) startSpill(ctx context.Context) error {
 	file, err := os.CreateTemp("", "mo-change-replay-*")
 	if err != nil {
 		return err
@@ -89,7 +93,7 @@ func (s *changeRangeBuffer) startSpill() error {
 	s.file = file
 	s.writer = bufio.NewWriter(file)
 	for i, item := range s.queued {
-		if err = s.writeSpill(item); err != nil {
+		if err = s.writeSpill(ctx, item); err != nil {
 			return err
 		}
 		item.clean(nil)
@@ -105,7 +109,10 @@ const (
 	changeSpillHasTombstone
 )
 
-func (s *changeRangeBuffer) writeSpill(item queuedChangeBatch) error {
+func (s *changeRangeBuffer) writeSpill(ctx context.Context, item queuedChangeBatch) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	header := [2]byte{byte(item.hint), 0}
 	if item.data != nil {
 		header[1] |= changeSpillHasData
@@ -205,17 +212,4 @@ func (s *changeRangeBuffer) release(bytes int64) {
 	if bytes > 0 && s.resources != nil {
 		s.resources.ReleaseBuffer(bytes)
 	}
-}
-
-const bufferedChangeBatchOverhead = int64(256)
-
-func bufferedChangeBatchBytes(data, tombstone *batch.Batch) int64 {
-	bytes := bufferedChangeBatchOverhead
-	if data != nil {
-		bytes += int64(data.Size())
-	}
-	if tombstone != nil {
-		bytes += int64(tombstone.Size())
-	}
-	return bytes
 }

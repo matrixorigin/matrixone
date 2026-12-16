@@ -212,6 +212,66 @@ func pushdownFilterVisitCount(builder *QueryBuilder) int {
 	return visits
 }
 
+func TestGroupingKeyFilterEvaluation(t *testing.T) {
+	for _, tc := range []struct {
+		key, predicate string
+		push           bool
+	}{
+		{"rand()", "x < 0.5", false},
+		{"rand()", "k = 2", true},
+		{"rand()", "k = 2 and x < 0.5", true},
+		{"rand()", "k = 2 or x < 0.5", false},
+		{"now()", "k = 2", true},
+		{"lastval()", "k = 2", false},
+		{"cast(nextval('s') as signed)", "x <= 2", false},
+		{"cast(nextval('s') as signed)", "k = 2", false},
+		{"abs(n_regionkey)", "k = 2", true},
+		{"abs(n_regionkey)", "x = cast(currval('s') as signed)", false},
+		{"abs(n_regionkey)", "cast(nextval('s') as signed) <= 2", false},
+	} {
+		t.Run(tc.key+"/"+tc.predicate, func(t *testing.T) {
+			q, err := runOneStmt(NewMockOptimizer(true), t, "select k,x from (select distinct n_regionkey k, "+
+				tc.key+" x from nation) d where "+tc.predicate)
+			require.NoError(t, err)
+			query := q.GetQuery()
+			scan := onlyTableScanBelow(t, query, query.Nodes[query.Steps[0]])
+			require.Equal(t, tc.push, len(scan.FilterList) != 0)
+		})
+	}
+}
+
+func TestPrimaryKeyGroupingMustEvaluateKeys(t *testing.T) {
+	for _, tc := range []struct {
+		key, suffix, aggregate, predicate string
+		group                             bool
+	}{
+		{"n_nationkey", "", "count(*)", "k = 2", false},
+		{"n_nationkey", " limit 1", "count(*)", "k = 2", true},
+		{"n_regionkey", "", "count(*)", "k = 2", true},
+		{"n_nationkey", "", "count(*)", "x = currval('s')", true},
+		{"n_nationkey", "", "max(if(x = lastval(), k, 0))", "k = 2", true},
+	} {
+		stmt := "select " + tc.aggregate + " from (select distinct " + tc.key + " k, nextval('s') x from nation" + tc.suffix + ") d where " + tc.predicate
+		p, err := runOneStmt(NewMockOptimizer(true), t, stmt)
+		require.NoError(t, err)
+		q := p.GetQuery()
+		n := q.Nodes[q.Steps[0]]
+		evaluations := 0
+		for {
+			if containsFilterFunction(n.ProjectList, "nextval") || containsFilterFunction(n.GroupBy, "nextval") {
+				evaluations++
+				require.Equal(t, tc.group, n.NodeType == plan.Node_AGG, stmt)
+			}
+			if len(n.Children) == 0 {
+				break
+			}
+			n = q.Nodes[n.Children[0]]
+		}
+		require.Equal(t, 1, evaluations, stmt)
+		require.Empty(t, n.FilterList, stmt)
+	}
+}
+
 func TestPushdownFiltersSkipsEmptyDeduction(t *testing.T) {
 	for _, joinType := range []plan.Node_JoinType{
 		plan.Node_INNER, plan.Node_SEMI, plan.Node_RIGHT,
@@ -533,10 +593,23 @@ func TestQueryPublicationLeftJoinNullRejection(t *testing.T) {
 					require.Equal(t, !tc.partial, queryPublicationExprIsTotal(filter))
 
 					if entry == "pushdown" {
-						_, remaining := builder.pushdownFilters(2, []*plan.Expr{filter}, false)
+						filters := []*plan.Expr{filter}
+						var wantRemaining []*plan.Expr
 						if tc.wantJoin == plan.Node_LEFT {
-							require.Equal(t, []*plan.Expr{filter}, remaining)
+							wantRemaining = append(wantRemaining, filter)
 						}
+						if tc.publication {
+							random, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "rand", nil)
+							require.NoError(t, err)
+							volatile, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), ">", []*plan.Expr{rightCol, random})
+							require.NoError(t, err)
+							require.True(t, evaluationCountMatters(volatile))
+							filters = append(filters, volatile)
+							wantRemaining = append(wantRemaining, volatile)
+						}
+						_, remaining := builder.pushdownFilters(2, filters, false)
+						require.Equal(t, wantRemaining, remaining)
+						require.Len(t, join.OnList, 1)
 					} else {
 						outer := &plan.Expr{
 							Typ:  rightCol.Typ,
@@ -560,6 +633,64 @@ func TestQueryPublicationLeftJoinNullRejection(t *testing.T) {
 					}
 					require.Equal(t, tc.wantJoin, join.JoinType)
 				})
+			}
+		})
+	}
+}
+
+func TestLeftJoinEliminationPreservesEffects(t *testing.T) {
+	for _, tc := range []struct {
+		predicate string
+		joins     int
+	}{
+		{"r.o_orderkey > 0", 0},
+		{"rand() < 0.5", 0},
+		{"cast(nextval('s') as signed) < 0", 1},
+		{"rand() < cast(nextval('s') as signed)", 1},
+	} {
+		t.Run(tc.predicate, func(t *testing.T) {
+			p, err := runOneStmt(NewMockOptimizer(false), t,
+				"select l.o_orderkey from tpch.orders l left join tpch.orders r "+
+					"on l.o_orderkey=r.o_orderkey and "+tc.predicate)
+			require.NoError(t, err)
+			require.Equal(t, tc.joins, countReachableNodeType(p.GetQuery(), plan.Node_JOIN))
+		})
+	}
+}
+
+func TestJoinKeyEvaluationScope(t *testing.T) {
+	for _, tc := range []struct {
+		key     string
+		perPair bool
+	}{
+		{"o.o_orderkey + @delta = n.n_nationkey", false},
+		{"concat(database(), o.o_clerk) = n.n_name", false},
+		{"concat(user(), o.o_clerk) = n.n_name", false},
+		{"datediff(o.o_orderdate, '2000-01-01') = n.n_nationkey", false},
+		{"inet_aton(o.o_clerk) = n.n_nationkey", false},
+		{"unix_timestamp(o.o_orderdate) = n.n_nationkey", false},
+		{"o.o_orderkey + unix_timestamp() = n.n_nationkey", true},
+		{"o.o_orderkey + rand() = n.n_nationkey", true},
+		{"o.o_orderkey + cast(nextval('s') as signed) = n.n_nationkey", true},
+	} {
+		t.Run(tc.key, func(t *testing.T) {
+			p, err := runOneStmt(NewMockOptimizer(false), t,
+				"select count(*) from tpch.orders o join tpch.nation n on "+tc.key)
+			require.NoError(t, err)
+			q := p.GetQuery()
+			node := q.Nodes[q.Steps[0]]
+			var filters []*plan.Expr
+			for len(node.Children) == 1 {
+				filters = append(filters, node.FilterList...)
+				node = q.Nodes[node.Children[0]]
+			}
+			require.Equal(t, plan.Node_JOIN, node.NodeType)
+			if tc.perPair {
+				require.Empty(t, node.OnList)
+				require.Len(t, filters, 1)
+			} else {
+				require.Empty(t, filters)
+				require.Len(t, node.OnList, 1, "a stable equality must remain a join key")
 			}
 		})
 	}

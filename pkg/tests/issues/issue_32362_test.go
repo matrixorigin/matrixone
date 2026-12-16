@@ -19,6 +19,8 @@ package issues
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
+	"errors"
 	"fmt"
 	"net"
 	"sync/atomic"
@@ -35,14 +37,13 @@ var issue32362DialID atomic.Uint64
 func issue32362Conn(t *testing.T, ctx context.Context, addr string) (*sql.Conn, *net.TCPConn) {
 	t.Helper()
 	dialName := fmt.Sprintf("issue32362_%d", issue32362DialID.Add(1))
-	captured := make(chan *net.TCPConn, 1)
+	// database/sql may redial after a failed handshake. With one open
+	// connection, the last dial is the socket backing the returned session.
+	var captured atomic.Pointer[net.TCPConn]
 	mysql.RegisterDialContext(dialName, func(ctx context.Context, address string) (net.Conn, error) {
 		conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", address)
 		if err == nil {
-			select {
-			case captured <- conn.(*net.TCPConn):
-			default:
-			}
+			captured.Store(conn.(*net.TCPConn))
 		}
 		return conn, err
 	})
@@ -52,15 +53,16 @@ func issue32362Conn(t *testing.T, ctx context.Context, addr string) (*sql.Conn, 
 	db.SetMaxOpenConns(1)
 	t.Cleanup(func() { _ = db.Close() })
 	conn, err := db.Conn(ctx)
+	// A slow HAKeeper ID allocation can close the socket before the greeting.
+	// Retry setup once under the original deadline, never an active statement.
+	if errors.Is(err, driver.ErrBadConn) && ctx.Err() == nil {
+		conn, err = db.Conn(ctx)
+	}
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = conn.Close() })
-	select {
-	case raw := <-captured:
-		return conn, raw
-	case <-ctx.Done():
-		t.Fatal("connection dial did not produce a TCP socket")
-		return nil, nil
-	}
+	raw := captured.Load()
+	require.NotNil(t, raw)
+	return conn, raw
 }
 
 func TestIssue32362TerminalConnectionCancellation(t *testing.T) {
@@ -108,6 +110,7 @@ func TestIssue32362TerminalConnectionCancellation(t *testing.T) {
 				ctx, cancel := context.WithCancel(ctx)
 				defer cancel()
 				holder, raw := issue32362Conn(t, ctx, addr)
+				waiter, _ := issue32362Conn(t, ctx, addr)
 				var holderID uint32
 				require.NoError(t, holder.QueryRowContext(ctx, "select connection_id()").Scan(&holderID))
 				needKill := true
@@ -130,7 +133,6 @@ func TestIssue32362TerminalConnectionCancellation(t *testing.T) {
 					holderDone <- holder.QueryRowContext(ctx, "select sleep(60),323620993").Scan(&sleep, &marker)
 				}()
 				visible(t, "323620993")
-				waiter, _ := issue32362Conn(t, ctx, addr)
 				_, err = waiter.ExecContext(ctx, "begin")
 				require.NoError(t, err)
 				type result struct {

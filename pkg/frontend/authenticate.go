@@ -65,7 +65,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/util"
 	"github.com/matrixorigin/matrixone/pkg/stage"
 	"github.com/matrixorigin/matrixone/pkg/stage/stageutil"
-	"github.com/matrixorigin/matrixone/pkg/taskservice"
 	"github.com/matrixorigin/matrixone/pkg/util/metric/mometric"
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
 	"github.com/matrixorigin/matrixone/pkg/util/sysview"
@@ -3587,7 +3586,7 @@ func doAlterAccount(ctx context.Context, ses *Session, aa *alterAccount) (err er
 				ses.Errorf(ctx, "post alter account suspend error: %s", err.Error())
 			}
 
-			if err = postProcessCdc(ctx, ses, aa.Name, targetAccountId, tree.AccountStatusSuspend.String()); err != nil {
+			if err = postProcessCdc(ctx, ses, targetAccountId, tree.AccountStatusSuspend.String()); err != nil {
 				ses.Errorf(ctx, "post pause cdc of alter accound suspend error: %s", err.Error())
 			}
 		}
@@ -3605,7 +3604,7 @@ func doAlterAccount(ctx context.Context, ses *Session, aa *alterAccount) (err er
 				ses.Errorf(ctx, "post alter account restricted error: %s", err.Error())
 			}
 
-			if err = postProcessCdc(ctx, ses, aa.Name, targetAccountId, tree.AccountStatusRestricted.String()); err != nil {
+			if err = postProcessCdc(ctx, ses, targetAccountId, tree.AccountStatusRestricted.String()); err != nil {
 				ses.Errorf(ctx, "post pause cdc of alter accound restricted error: %s", err.Error())
 			}
 		}
@@ -3628,7 +3627,7 @@ func doAlterAccount(ctx context.Context, ses *Session, aa *alterAccount) (err er
 			aa.StatusOption.Option == tree.AccountStatusOpen &&
 			(accountStatus == tree.AccountStatusRestricted.String() ||
 				accountStatus == tree.AccountStatusSuspend.String()) {
-			if err = postProcessCdc(ctx, ses, aa.Name, targetAccountId, tree.AccountStatusOpen.String()); err != nil {
+			if err = postProcessCdc(ctx, ses, targetAccountId, tree.AccountStatusOpen.String()); err != nil {
 				ses.Errorf(ctx, "post resume cdc of alter accound not restricted or not suspend error: %s", err.Error())
 			}
 		}
@@ -4458,7 +4457,7 @@ func doDropAccount(ctx context.Context, bh BackgroundExec, ses *Session, da *dro
 		ses.Errorf(ctx, "post drop account error: %s", err.Error())
 	}
 
-	if err = postProcessCdc(ctx, ses, da.Name, uint64(accountId), "drop"); err != nil {
+	if err = postProcessCdc(ctx, ses, uint64(accountId), "drop"); err != nil {
 		ses.Errorf(ctx, "post drop cdc of the accound error: %s", err.Error())
 	}
 
@@ -4508,51 +4507,23 @@ func postDropSuspendAccount(
 	return errors.Join(err, retErr)
 }
 
-func postProcessCdc(
-	ctx context.Context,
-	ses *Session,
-	targetAccountName string,
-	targetAccountID uint64,
-	targetAccountStatus string,
-) (err error) {
-	// drop or pause cdc
+func postProcessCdc(ctx context.Context, ses *Session, targetAccountID uint64, targetAccountStatus string) error {
+	// Account maintenance also runs on installations without a task service.
+	if getPu(ses.GetService()).TaskService == nil {
+		return nil
+	}
+	var status task.TaskStatus
 	switch targetAccountStatus {
 	case "drop":
-		return doUpdateCDCTask(
-			ctx,
-			task.TaskStatus_CancelRequested,
-			targetAccountID,
-			"",
-			false,
-			ses.GetService(),
-			taskservice.WithAccountID(taskservice.EQ, uint32(targetAccountID)),
-			taskservice.WithTaskType(taskservice.EQ, task.TaskType_CreateCdc.String()),
-		)
+		status = task.TaskStatus_CancelRequested
 	case tree.AccountStatusSuspend.String(), tree.AccountStatusRestricted.String():
-		return doUpdateCDCTask(
-			ctx,
-			task.TaskStatus_PauseRequested,
-			targetAccountID,
-			"",
-			false,
-			ses.GetService(),
-			taskservice.WithAccountID(taskservice.EQ, uint32(targetAccountID)),
-			taskservice.WithTaskType(taskservice.EQ, task.TaskType_CreateCdc.String()),
-		)
+		status = task.TaskStatus_PauseRequested
 	case tree.AccountStatusOpen.String():
-		return doUpdateCDCTask(
-			ctx,
-			task.TaskStatus_ResumeRequested,
-			targetAccountID,
-			"",
-			false,
-			ses.GetService(),
-			taskservice.WithAccountID(taskservice.EQ, uint32(targetAccountID)),
-			taskservice.WithTaskType(taskservice.EQ, task.TaskType_CreateCdc.String()),
-		)
+		status = task.TaskStatus_ResumeRequested
+	default:
+		return nil
 	}
-
-	return
+	return doUpdateCDCTask(ctx, status, targetAccountID, "", false, ses)
 }
 
 // doDropUser accomplishes the DropUser statement
