@@ -756,7 +756,7 @@ func TestV407RejectsDifferentOffsetBeforeCreatingRoute(t *testing.T) {
 		{name: "66 before repair version", wantError: "4.0.7 is frozen", offset: 66, state: versions.StateReady, targetV408: true},
 		{name: "66 in progress", wantError: "because version 4.0.7 is in upgrading", offset: 66, state: versions.StateCreated},
 	}
-	unknownOffsets := [...]uint32{1, 54, 56, 64, 68, 1000}
+	unknownOffsets := [...]uint32{1, 54, 56, 64, 67, 1000}
 	tests := make([]recoveryCase, 0, len(historical)+len(unknownOffsets))
 	tests = append(tests, historical[:]...)
 	for _, offset := range unknownOffsets {
