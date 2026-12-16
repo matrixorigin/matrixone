@@ -377,6 +377,13 @@ func (dp *DataProcessor) processTailWip(ctx context.Context, data *ChangeData) e
 		zap.Int("delete-rows", deleteRows),
 	)
 
+	if err := validateAtomicBatchColIndices(data.InsertBatch, dp.insTsColIdx, dp.insCompositedPkColIdx); err != nil {
+		return err
+	}
+	if err := validateAtomicBatchColIndices(data.DeleteBatch, dp.delTsColIdx, dp.delCompositedPkColIdx); err != nil {
+		return err
+	}
+
 	// Get packer from pool
 	var packer *types.Packer
 	put := dp.packerPool.Get(&packer)
@@ -413,6 +420,13 @@ func (dp *DataProcessor) processTailWip(ctx context.Context, data *ChangeData) e
 
 // processTailDone processes tail done data (accumulate and send)
 func (dp *DataProcessor) processTailDone(ctx context.Context, data *ChangeData) error {
+	if err := validateAtomicBatchColIndices(data.InsertBatch, dp.insTsColIdx, dp.insCompositedPkColIdx); err != nil {
+		return err
+	}
+	if err := validateAtomicBatchColIndices(data.DeleteBatch, dp.delTsColIdx, dp.delCompositedPkColIdx); err != nil {
+		return err
+	}
+
 	// Get packer from pool
 	var packer *types.Packer
 	put := dp.packerPool.Get(&packer)
