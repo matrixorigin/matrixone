@@ -662,6 +662,13 @@ func TestPreparedNumericContextUsesInsertSelectTarget(t *testing.T) {
 			paramCount: 2,
 		},
 		{
+			name: "sibling reads enclosing cte before its namesake is declared",
+			sql: "insert into constraint_test.emp (sal, empno) with x as (select ? + ? as v) " +
+				"(with d as (select v from x), x as (select 1 as v) select d.v, x.v from d cross join x)",
+			want:       types.T_decimal64,
+			paramCount: 2,
+		},
+		{
 			name:       "parenthesized cte passthrough",
 			sql:        "insert into constraint_test.emp (sal) (with c as (select ? + ? as x) select x from c)",
 			want:       types.T_decimal64,
@@ -880,17 +887,18 @@ func TestSeedNumericSourceTargetKeepsAmbiguousPositionEmpty(t *testing.T) {
 func TestStoreNumericTableProjectionTargetsKeepsConflictAmbiguous(t *testing.T) {
 	decimal72 := planpb.Type{Id: int32(types.T_decimal64), Width: 7, Scale: 2}
 	uint32Type := planpb.Type{Id: int32(types.T_uint32)}
-	targets := make(map[string][]planpb.Type)
-	ambiguous := make(map[string][]bool)
+	source := &tree.Select{}
+	targets := make(map[*tree.Select][]planpb.Type)
+	ambiguous := make(map[*tree.Select][]bool)
 
-	storeNumericTableProjectionTargetsWithMerge(targets, ambiguous, "c", []planpb.Type{decimal72}, false)
-	storeNumericTableProjectionTargetsWithMerge(targets, ambiguous, "c", []planpb.Type{uint32Type}, false)
-	require.Equal(t, planpb.Type{}, targets["c"][0])
-	require.True(t, ambiguous["c"][0])
+	storeNumericTableProjectionTargetsWithMerge(targets, ambiguous, source, []planpb.Type{decimal72}, false)
+	storeNumericTableProjectionTargetsWithMerge(targets, ambiguous, source, []planpb.Type{uint32Type}, false)
+	require.Equal(t, planpb.Type{}, targets[source][0])
+	require.True(t, ambiguous[source][0])
 
-	storeNumericTableProjectionTargetsWithMerge(targets, ambiguous, "c", []planpb.Type{uint32Type}, false)
-	require.Equal(t, planpb.Type{}, targets["c"][0])
-	require.True(t, ambiguous["c"][0])
+	storeNumericTableProjectionTargetsWithMerge(targets, ambiguous, source, []planpb.Type{uint32Type}, false)
+	require.Equal(t, planpb.Type{}, targets[source][0])
+	require.True(t, ambiguous[source][0])
 }
 
 func TestPreparedNumericContextUsesClusterTableStarVisibility(t *testing.T) {

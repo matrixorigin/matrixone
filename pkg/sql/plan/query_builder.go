@@ -6093,7 +6093,7 @@ func (builder *QueryBuilder) bindNoRecursiveCte(
 	if cteRef.snapshot != nil {
 		subCtx.snapshot = cteRef.snapshot
 	}
-	if targets := ctx.numericTableProjectionTypes[numericProjectionTableKey(ctx, table)]; len(targets) > 0 {
+	if targets := ctx.numericTableProjectionTypes[cteBodySelect(cteRef)]; len(targets) > 0 {
 		subCtx.numericProjectionTypes = targets
 	}
 	subCtx.recordCteInBinding(table,
@@ -6285,7 +6285,7 @@ func (builder *QueryBuilder) bindRecursiveCte(
 		return 0, nil, moerr.NewNotSupported(builder.GetContext(), "SELECT ... FOR UPDATE on a recursive CTE")
 	}
 	//1. bind initial statement
-	targets := ctx.numericTableProjectionTypes[numericProjectionTableKey(ctx, table)]
+	targets := ctx.numericTableProjectionTypes[cteBodySelect(cteRef)]
 	initParent := cteRef.declarationCtx
 	if bodyScope != nil {
 		initParent = bodyScope
@@ -7266,13 +7266,23 @@ func ordinaryPaginationWrap(builder *QueryBuilder, s *tree.Select, captureOrigin
 	if nonEmpty == 0 {
 		return nil, nil, nil, false
 	}
-	if nonEmpty < 2 && !withStopped && cur.Limit == nil && len(cur.OrderBy) == 0 {
+	singlePage := nonEmpty == 1 && !withStopped && cur.Limit == nil && len(cur.OrderBy) == 0
+	if singlePage {
 		// One enclosing page over a plain, clause-free innermost select keeps
 		// the native flattened binding: the inner projection never passes
 		// through a synthetic star, so an explicit CTE column list still
 		// renames duplicate inner headings by position, and a single stage
 		// applied on one flattened select stays one legal clause set.
-		return nil, nil, nil, false
+		// An ORDER subquery outside the WITH may need its own scope. Let the
+		// adoption check below decide whether flattening would capture it.
+		hasOuterSubquery := slices.ContainsFunc(enclosing, func(wrapper *tree.Select) bool {
+			return slices.ContainsFunc(wrapper.OrderBy, func(order *tree.Order) bool {
+				return order != nil && valueExprContainsSubquery(order.Expr)
+			})
+		})
+		if !hasOuterSubquery {
+			return nil, nil, nil, false
+		}
 	}
 	if withLevel != nil {
 		content, withClauseMemo := cloneTreeSelectCorrespondence(withLevel, captureOrigins)
@@ -8933,6 +8943,9 @@ func ordinaryPaginationWrap(builder *QueryBuilder, s *tree.Select, captureOrigin
 		capDeclined := false
 		if len(orderBy) > 0 {
 			adopted, memo, ok, capDecl := adoptAuthoredPageClauses(inner, limit, orderBy, captureOrigins)
+			if singlePage && !capDecl {
+				return nil, nil, nil, false
+			}
 			if ok {
 				if len(memo) > 0 {
 					if clauseMemo == nil {
@@ -9250,14 +9263,9 @@ func (builder *QueryBuilder) bindCte(
 	}
 	viewCount := len(cteRef.declarationCtx.views)
 	var s *tree.Select
-	var fullBody *tree.Select
-	switch stmt := cteRef.ast.Stmt.(type) {
-	case *tree.Select:
-		fullBody = stmt
-	case *tree.ParenSelect:
-		fullBody = stmt.Select
-	default:
-		err = moerr.NewParseErrorf(builder.GetContext(), "unexpected statement: '%v'", tree.String(stmt, dialect.MYSQL))
+	fullBody := cteBodySelect(cteRef)
+	if fullBody == nil {
+		err = moerr.NewParseErrorf(builder.GetContext(), "unexpected statement: '%v'", tree.String(cteRef.ast.Stmt, dialect.MYSQL))
 		return
 	}
 
@@ -10752,24 +10760,18 @@ func storeNumericProjectionSourceTargets(
 			continue
 		}
 		if ctx.numericTableProjectionTypes == nil {
-			ctx.numericTableProjectionTypes = make(map[string][]Type)
+			ctx.numericTableProjectionTypes = make(map[*tree.Select][]Type)
 		}
 		if ctx.numericTableProjectionAmbiguous == nil {
-			ctx.numericTableProjectionAmbiguous = make(map[string][]bool)
+			ctx.numericTableProjectionAmbiguous = make(map[*tree.Select][]bool)
 		}
+		// Multiple references to a declaration share targets. A same-name
+		// declaration in another WITH has its own projection.
 		if storeNumericTableProjectionTargetsWithMerge(
 			ctx.numericTableProjectionTypes, ctx.numericTableProjectionAmbiguous,
-			numericProjectionTableKey(ctx, sources[i].alias), sources[i].targets, mergeCompatibleNumericTargets,
-		) {
-			changed = append(changed, sources[i].alias)
-		}
-		if sources[i].sourceName != "" && sources[i].sourceSchema == "" {
-			if storeNumericTableProjectionTargetsWithMerge(
-				ctx.numericTableProjectionTypes, ctx.numericTableProjectionAmbiguous,
-				numericProjectionTableKey(ctx, sources[i].sourceName), sources[i].targets, mergeCompatibleNumericTargets,
-			) {
-				changed = append(changed, sources[i].sourceName)
-			}
+			sources[i].source, sources[i].targets, mergeCompatibleNumericTargets,
+		) && sources[i].sourceName != "" {
+			changed = append(changed, sources[i].sourceName)
 		}
 	}
 	return changed
@@ -11169,18 +11171,13 @@ func mergeNumericProjectionTargets(left, right Type) (Type, bool) {
 	return makePlan2Type(&resolved), true
 }
 
-func numericProjectionTableKey(ctx *BindContext, table string) string {
-	return tree.NewCStr(table, ctx.lower).Compare()
-}
-
 func storeNumericTableProjectionTargetsWithMerge(
-	targetsByTable map[string][]Type,
-	ambiguousByTable map[string][]bool,
-	table string,
+	targetsByTable map[*tree.Select][]Type,
+	ambiguousByTable map[*tree.Select][]bool,
+	key *tree.Select,
 	targets []Type,
 	mergeCompatibleNumericTargets bool,
 ) bool {
-	key := table
 	existing, ok := targetsByTable[key]
 	if !ok {
 		targetsByTable[key] = append([]Type(nil), targets...)
@@ -11492,14 +11489,20 @@ func numericProjectionCteSource(
 	if len(existingCols) == 0 {
 		existingCols = cte.Name.Cols
 	}
-	scope := numericCteBindingContext(ctx, ref)
-	switch source := cte.Stmt.(type) {
+	if source := cteBodySelect(ref); source != nil {
+		return source, existingCols, numericCteBindingContext(ctx, ref)
+	}
+	return nil, existingCols, ctx
+}
+
+func cteBodySelect(ref *CTERef) *tree.Select {
+	switch source := ref.ast.Stmt.(type) {
 	case *tree.Select:
-		return source, existingCols, scope
+		return source
 	case *tree.ParenSelect:
-		return source.Select, existingCols, scope
+		return source.Select
 	default:
-		return nil, existingCols, ctx
+		return nil
 	}
 }
 
@@ -11559,36 +11562,26 @@ func seedNumericCteProjectionTypes(builder *QueryBuilder, ctx *BindContext) {
 		return
 	}
 	type workItem struct {
-		name  string
+		ref   *CTERef
 		scope *BindContext
 	}
 	queue := make([]workItem, 0, len(ctx.numericCteByName))
 	pending := make(map[*CTERef]bool, len(ctx.numericCteByName))
 	for name := range ctx.numericCteByName {
 		ref := ctx.findCTE(name)
-		if ref != nil && len(ctx.numericTableProjectionTypes[numericProjectionTableKey(ctx, name)]) > 0 {
-			queue = append(queue, workItem{name, ctx})
+		if ref != nil && len(ctx.numericTableProjectionTypes[cteBodySelect(ref)]) > 0 {
+			queue = append(queue, workItem{ref, ctx})
 			pending[ref] = true
 		}
 	}
 	for len(queue) > 0 {
 		item := queue[0]
 		queue = queue[1:]
-		name, scope := item.name, item.scope
-		ref := scope.findCTE(name)
+		ref, scope := item.ref, item.scope
 		pending[ref] = false
-		targets := scope.numericTableProjectionTypes[numericProjectionTableKey(scope, name)]
-		if ref == nil || len(targets) == 0 {
-			continue
-		}
-		var source *tree.Select
-		switch stmt := ref.ast.Stmt.(type) {
-		case *tree.Select:
-			source = stmt
-		case *tree.ParenSelect:
-			source = stmt.Select
-		}
-		if source == nil {
+		source := cteBodySelect(ref)
+		targets := scope.numericTableProjectionTypes[source]
+		if len(targets) == 0 {
 			continue
 		}
 		subCtx := numericCteBindingContext(scope, ref)
@@ -11600,7 +11593,7 @@ func seedNumericCteProjectionTypes(builder *QueryBuilder, ctx *BindContext) {
 		}
 		for _, changed := range seedNumericTableProjectionTypes(builder, source, subCtx) {
 			if next := subCtx.findCTE(changed); next != nil && !pending[next] {
-				queue = append(queue, workItem{changed, subCtx})
+				queue = append(queue, workItem{next, subCtx})
 				pending[next] = true
 			}
 		}
@@ -18402,7 +18395,7 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 		if derivedSelect != nil && tbl.As.Alias == "" {
 			return 0, "", moerr.NewDerivedMustHaveAlias(builder.GetContext())
 		}
-		targets := ctx.numericTableProjectionTypes[numericProjectionTableKey(ctx, string(tbl.As.Alias))]
+		targets := ctx.numericTableProjectionTypes[derivedSelect]
 		writePolicy := builder.dmlRewriteTarget(tbl.Expr)
 		if writePolicy != nil {
 			// Resolve the physical write target once. Its policy is applied to

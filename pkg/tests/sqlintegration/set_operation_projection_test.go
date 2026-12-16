@@ -41,6 +41,25 @@ func TestInsertParenthesizedSourcePagination(t *testing.T) {
 		execSQLRequire(t, ctx, db, "create database insert_source_pagination")
 		defer cleanupSQLIntegration(t, cn, "drop database insert_source_pagination")
 		execSQLRequire(t, ctx, db, "create table "+target+"(i int)")
+		t.Run("outer order subquery uses physical table", func(t *testing.T) {
+			conn, err := db.Conn(ctx)
+			require.NoError(t, err)
+			defer conn.Close()
+			for _, statement := range []string{
+				"use insert_source_pagination",
+				"create table sort_direction(dir int)",
+				"insert into sort_direction values (-1)",
+				`insert into dst (i)
+				 (with sort_direction as (select 1 as dir) select i from (select 1 as i union all select 2) src)
+				 order by i * (select max(dir) from sort_direction) limit 1`,
+			} {
+				_, err := conn.ExecContext(ctx, statement)
+				require.NoError(t, err, statement)
+			}
+			rows, err := conn.QueryContext(ctx, "select i from dst")
+			require.NoError(t, err)
+			require.Equal(t, []string{"2"}, readWindowNullRows(t, rows))
+		})
 		const source = "(select 2 as i union all select 1 union all select 3)"
 		for _, tc := range []struct {
 			query string
