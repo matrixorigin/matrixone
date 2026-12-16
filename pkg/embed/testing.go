@@ -632,6 +632,9 @@ func adjustTestingClusterTiming(svc ServiceOperator) {
 			}
 			if tn != nil {
 				tn.LockService.KeepBindTimeout.Duration = testLockBindTimeout
+				// Small local flushes usually finish well before the default
+				// 500ms retry. Check once early without enqueuing more work.
+				tn.Ckp.EarlyTableFlushCheck = 50 * time.Millisecond
 				// Functional fixtures use small object sets; explicit estimates
 				// remain available for capacity and large-data scenarios.
 				if tn.GCCfg.GCestimateRows == 0 {

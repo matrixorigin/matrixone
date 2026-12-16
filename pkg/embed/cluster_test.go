@@ -1062,12 +1062,18 @@ func TestTestingServiceDefaultsPreserveOverrides(t *testing.T) {
 						want = 5 * time.Second
 					}
 					require.Equal(t, want, cfg.getTNServiceConfig().LockService.KeepBindTimeout.Duration)
+					wantCheck := time.Duration(0)
+					if testingMode {
+						wantCheck = 50 * time.Millisecond
+					}
+					require.Equal(t, wantCheck, cfg.getTNServiceConfig().Ckp.EarlyTableFlushCheck)
 					svc.Adjust(func(cfg *ServiceConfig) {
 						tn := cfg.TN_please_use_getTNServiceConfig
 						if tn == nil {
 							tn = cfg.TNCompatible
 						}
 						tn.LockService.KeepBindTimeout.Duration = 7 * time.Second
+						tn.Ckp.EarlyTableFlushCheck = 123 * time.Millisecond
 					})
 				}
 				if svc.ServiceType() == metadata.ServiceType_CN {
@@ -1125,6 +1131,7 @@ func TestTestingServiceDefaultsPreserveOverrides(t *testing.T) {
 				if svc.ServiceType() == metadata.ServiceType_TN {
 					cfg := svc.GetServiceConfig()
 					require.Equal(t, 7*time.Second, cfg.getTNServiceConfig().LockService.KeepBindTimeout.Duration)
+					require.Equal(t, 123*time.Millisecond, cfg.getTNServiceConfig().Ckp.EarlyTableFlushCheck)
 				}
 				if svc.ServiceType() == metadata.ServiceType_LOG {
 					require.Equal(t, uint64(75), svc.GetServiceConfig().LogService.RTTMillisecond)
