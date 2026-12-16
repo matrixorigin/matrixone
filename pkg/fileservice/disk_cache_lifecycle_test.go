@@ -1852,9 +1852,15 @@ func TestCanceledDeletesBehindWaitingDeletesShareTheSweep(t *testing.T) {
 
 func newWriteCacheFS(t *testing.T, capacity int64) *S3FS {
 	t.Helper()
+	return newWriteCacheFSWithConfig(t, CacheConfig{DiskCapacity: ptrTo(toml.ByteSize(capacity))})
+}
+
+func newWriteCacheFSWithConfig(t *testing.T, config CacheConfig) *S3FS {
+	t.Helper()
 	ctx := context.Background()
+	config.DiskPath = ptrTo(t.TempDir())
 	fs, err := NewS3FS(ctx, ObjectStorageArguments{Name: "write-cache", Endpoint: "disk", Bucket: t.TempDir()},
-		CacheConfig{DiskPath: ptrTo(t.TempDir()), DiskCapacity: ptrTo(toml.ByteSize(capacity))}, nil, false, false)
+		config, nil, false, false)
 	require.NoError(t, err)
 	require.NotNil(t, fs.diskCache)
 	<-fs.diskCache.load.done
@@ -2114,7 +2120,11 @@ func TestRemovalsPastTheBoundCountOnlyTakenPublications(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			const extra = 64
 			ctx := context.Background()
-			fs := newWriteCacheFS(t, 64<<20)
+			// No retirement retry: its removal would take a slot of the fill below.
+			fs := newWriteCacheFSWithConfig(t, CacheConfig{
+				DiskCapacity:            ptrTo(toml.ByteSize(64 << 20)),
+				retirementRetryInterval: time.Hour,
+			})
 			d := fs.diskCache
 			release := make(chan struct{})
 			var once sync.Once
