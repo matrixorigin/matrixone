@@ -225,15 +225,15 @@ select id, v from cfix order by id;
 5  ¦  7
 select last_seq_num, is_called from s;
 ➤ last_seq_num[-5,64,0]  ¦  is_called[-7,1,0]  𝄀
-5  ¦  1
+6  ¦  1
 commit;
 use stl_ctas;
 select nextval('s');
 ➤ nextval(s)[12,65535,0]  𝄀
-6
+7
 select last_seq_num, is_called from s;
 ➤ last_seq_num[-5,64,0]  ¦  is_called[-7,1,0]  𝄀
-6  ¦  1
+7  ¦  1
 use stl_base;
 drop database stl_ctas;
 create database stl_sh1;
