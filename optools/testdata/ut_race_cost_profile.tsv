@@ -7,132 +7,136 @@
 # Engine weights use local -race -short root times >=2s rounded to 100ms.
 # Extract observed roots >=1s from successful ut-summary artifacts with:
 # sed -n 's/^event=root-cost[[:blank:]]//p' ut-checkpoint.log
-github.com/matrixorigin/matrixone/pkg/embed	TestAlterPreservesTableOwner	15000
-github.com/matrixorigin/matrixone/pkg/embed	TestAlterPreservesTableOwnerPrivileges	19000
-github.com/matrixorigin/matrixone/pkg/embed	TestAnalyzeParallelVisibilityAndFailure	13000
-github.com/matrixorigin/matrixone/pkg/embed	TestAutoIncrementAfterHistoryGC	16000
-github.com/matrixorigin/matrixone/pkg/embed	TestBaseClusterOnlyStartOnce	9000
-github.com/matrixorigin/matrixone/pkg/embed	TestBoundedPickAfterPITR	13000
-github.com/matrixorigin/matrixone/pkg/embed	TestBoundedPickBranchCreatedAfterRestore	16000
-github.com/matrixorigin/matrixone/pkg/embed	TestBoundedPickRestoreDeepLineage	26000
-github.com/matrixorigin/matrixone/pkg/embed	TestBoundedPickRestoreOriginBatchGap	14000
-github.com/matrixorigin/matrixone/pkg/embed	TestBoundedPickRestoreParentBatchGap	20000
-github.com/matrixorigin/matrixone/pkg/embed	TestBoundedPickRestoreProtection	22000
-github.com/matrixorigin/matrixone/pkg/embed	TestBoundedPickRestoreWithMixedCatalogHistory	74000
-github.com/matrixorigin/matrixone/pkg/embed	TestBoundedPickSingleCreationHistoryGap	4900
-github.com/matrixorigin/matrixone/pkg/embed	TestBoundedPickTenantSnapshotAfterGC	31000
+# pkg/embed medians from main race runs 49520863199, 49521287932, 49640997220,
+# 49647048614 and 49653170705. Optional fourth field identifies the shared
+# fixture. Leave private clusters and tests that retire a fixture untagged.
+github.com/matrixorigin/matrixone/pkg/embed	TestAlterPreservesTableOwner	19020	dual-cn
+github.com/matrixorigin/matrixone/pkg/embed	TestAlterPreservesTableOwnerPrivileges	24470	dual-cn
+github.com/matrixorigin/matrixone/pkg/embed	TestAnalyzeParallelVisibilityAndFailure	18020	single-cn
+github.com/matrixorigin/matrixone/pkg/embed	TestAutoIncrementAfterHistoryGC	16160
+github.com/matrixorigin/matrixone/pkg/embed	TestBaseClusterOnlyStartOnce	11440	single-cn
+github.com/matrixorigin/matrixone/pkg/embed	TestBoundedPickAfterPITR	18500	dual-cn
+github.com/matrixorigin/matrixone/pkg/embed	TestBoundedPickBranchCreatedAfterRestore	20540	single-cn
+github.com/matrixorigin/matrixone/pkg/embed	TestBoundedPickRestoreDeepLineage	32060	single-cn
+github.com/matrixorigin/matrixone/pkg/embed	TestBoundedPickRestoreOriginBatchGap	17780	single-cn
+github.com/matrixorigin/matrixone/pkg/embed	TestBoundedPickRestoreParentBatchGap	24740	single-cn
+github.com/matrixorigin/matrixone/pkg/embed	TestBoundedPickRestoreProtection	26520	single-cn
+github.com/matrixorigin/matrixone/pkg/embed	TestBoundedPickRestoreWithMixedCatalogHistory	98090	single-cn
+github.com/matrixorigin/matrixone/pkg/embed	TestBoundedPickSingleCreationHistoryGap	7090	single-cn
+github.com/matrixorigin/matrixone/pkg/embed	TestBoundedPickTenantSnapshotAfterGC	36720
 github.com/matrixorigin/matrixone/pkg/embed	TestCDCEndTsWildcardLateTableOnMO	31000
-github.com/matrixorigin/matrixone/pkg/embed	TestCDCGeneratedColumnMiddleSinkSnapshotAndIncremental	8600
-github.com/matrixorigin/matrixone/pkg/embed	TestCDCGeneratedColumnSameIDRenameFence	29000
-github.com/matrixorigin/matrixone/pkg/embed	TestCDCGeneratedCopyRepairWitnesses	50000
-github.com/matrixorigin/matrixone/pkg/embed	TestCDCGeneratedValueDomainReview	59000
-github.com/matrixorigin/matrixone/pkg/embed	TestCDCGenerationSignatureCallAuthority	10000
-github.com/matrixorigin/matrixone/pkg/embed	TestCDCLegacyWireSignalAndRoleEvidence	9000
-github.com/matrixorigin/matrixone/pkg/embed	TestCDCLowPrecisionGeneratedCopyAdmission	5500
-github.com/matrixorigin/matrixone/pkg/embed	TestCDCMixedCaseOrdinaryNoFullAttachment	8800
-github.com/matrixorigin/matrixone/pkg/embed	TestCDCSessionValueCopyAndNoFullSeedOracles	22000
-github.com/matrixorigin/matrixone/pkg/embed	TestCDCSinkSessionStripsNBEAndPreservesTextJSONBit	1800
+github.com/matrixorigin/matrixone/pkg/embed	TestCDCGeneratedColumnMiddleSinkSnapshotAndIncremental	8600	single-cn
+github.com/matrixorigin/matrixone/pkg/embed	TestCDCGeneratedColumnSameIDRenameFence	29000	single-cn
+github.com/matrixorigin/matrixone/pkg/embed	TestCDCGeneratedCopyRepairWitnesses	50000	single-cn
+github.com/matrixorigin/matrixone/pkg/embed	TestCDCGeneratedValueDomainReview	59000	single-cn
+github.com/matrixorigin/matrixone/pkg/embed	TestCDCGenerationSignatureCallAuthority	10000	single-cn
+github.com/matrixorigin/matrixone/pkg/embed	TestCDCLegacyWireSignalAndRoleEvidence	9000	single-cn
+github.com/matrixorigin/matrixone/pkg/embed	TestCDCLowPrecisionGeneratedCopyAdmission	5500	single-cn
+github.com/matrixorigin/matrixone/pkg/embed	TestCDCMixedCaseOrdinaryNoFullAttachment	8800	single-cn
+github.com/matrixorigin/matrixone/pkg/embed	TestCDCSessionValueCopyAndNoFullSeedOracles	22000	single-cn
+github.com/matrixorigin/matrixone/pkg/embed	TestCDCSinkSessionStripsNBEAndPreservesTextJSONBit	2620	single-cn
 github.com/matrixorigin/matrixone/pkg/embed	TestCDCSourceGenerationGuardAcrossCN	50000
 github.com/matrixorigin/matrixone/pkg/embed	TestCDCTargetGenerationContractsOnMO	55000
 github.com/matrixorigin/matrixone/pkg/embed	TestCDCTargetGuardRejectsOptimisticModeBeforeTargetCreate	9600
 github.com/matrixorigin/matrixone/pkg/embed	TestCDCTargetSetupTransientDiagnosticOnMO	30000
-github.com/matrixorigin/matrixone/pkg/embed	TestCDCWatermarkUpdaterRuntimeRetirement	11000
-github.com/matrixorigin/matrixone/pkg/embed	TestCNFrontendConstructionFailureReleasesResources	2500
-github.com/matrixorigin/matrixone/pkg/embed	TestCRC32JSONBinaryPrepared	11000
-github.com/matrixorigin/matrixone/pkg/embed	TestCallerOwnedTenantUpgradeRollsBackAndRetries	24000
-github.com/matrixorigin/matrixone/pkg/embed	TestCatalogDecimalMigrationUsesCurrentStatementContext	1200
-github.com/matrixorigin/matrixone/pkg/embed	TestCatalogIdentifierEncoding	1400
-github.com/matrixorigin/matrixone/pkg/embed	TestCatalogIndexMetadataUpgradeUsesTargetAccount	8300
-github.com/matrixorigin/matrixone/pkg/embed	TestCatalogUpgradeOrphanTaskPagesOnRealEngine	9100
-github.com/matrixorigin/matrixone/pkg/embed	TestCatalogVersionOrderingUsesSemanticVersionAndOffset	8000
-github.com/matrixorigin/matrixone/pkg/embed	TestCatalogViewReplacementPreservesGrants	11000
-github.com/matrixorigin/matrixone/pkg/embed	TestCheckConstraintNamespace	36000
-github.com/matrixorigin/matrixone/pkg/embed	TestCloneCommitMutationDatabaseBranchAcrossCNs	78000
-github.com/matrixorigin/matrixone/pkg/embed	TestCloneCommitMutationDatabaseCloneAcrossCNs	69000
-github.com/matrixorigin/matrixone/pkg/embed	TestCloneCommitMutationTableBranchAcrossCNs	66000
-github.com/matrixorigin/matrixone/pkg/embed	TestCloneCommitMutationTableCloneAcrossCNs	60000
-github.com/matrixorigin/matrixone/pkg/embed	TestCloneDatabaseForeignKeySourceInventory	37000
-github.com/matrixorigin/matrixone/pkg/embed	TestCloneKeepsCallerSISnapshotAcrossCNs	20000
-github.com/matrixorigin/matrixone/pkg/embed	TestCloneRewriteKeepsPersistedDeletesAcrossCNs	2000
-github.com/matrixorigin/matrixone/pkg/embed	TestCloneRewriteKeepsUnflushedDeletesAcrossCNs	1500
-github.com/matrixorigin/matrixone/pkg/embed	TestCloneRewriteKeepsUnflushedDeletesInUnchangedObjects	2000
-github.com/matrixorigin/matrixone/pkg/embed	TestCloneRewriteKeepsUnflushedIndexedDeletesAcrossCNs	13000
-github.com/matrixorigin/matrixone/pkg/embed	TestCloneRewriteRollsBackUnflushedIndexedDeletesAcrossCNs	11000
-github.com/matrixorigin/matrixone/pkg/embed	TestClusterAdmissionAtStart	1500
-github.com/matrixorigin/matrixone/pkg/embed	TestClusterAdmissionCoversFullLifecycle	1500
-github.com/matrixorigin/matrixone/pkg/embed	TestClusterLifecycleAndCNExpansion	11000
+github.com/matrixorigin/matrixone/pkg/embed	TestCDCWatermarkUpdaterRuntimeRetirement	13420
+github.com/matrixorigin/matrixone/pkg/embed	TestCNFrontendConstructionFailureReleasesResources	2640
+github.com/matrixorigin/matrixone/pkg/embed	TestCRC32JSONBinaryPrepared	14520	single-cn
+github.com/matrixorigin/matrixone/pkg/embed	TestCallerOwnedTenantUpgradeRollsBackAndRetries	32180	single-cn
+github.com/matrixorigin/matrixone/pkg/embed	TestCatalogDecimalMigrationUsesCurrentStatementContext	1130	single-cn
+github.com/matrixorigin/matrixone/pkg/embed	TestCatalogIdentifierEncoding	1840	single-cn
+github.com/matrixorigin/matrixone/pkg/embed	TestCatalogIndexMetadataUpgradeUsesTargetAccount	10970	single-cn
+github.com/matrixorigin/matrixone/pkg/embed	TestCatalogUpgradeOrphanTaskPagesOnRealEngine	11700	single-cn
+github.com/matrixorigin/matrixone/pkg/embed	TestCatalogVersionOrderingUsesSemanticVersionAndOffset	11260	single-cn
+github.com/matrixorigin/matrixone/pkg/embed	TestCatalogViewReplacementPreservesGrants	14480	single-cn
+github.com/matrixorigin/matrixone/pkg/embed	TestCheckConstraintNamespace	44150
+github.com/matrixorigin/matrixone/pkg/embed	TestCloneCommitMutationDatabaseBranchAcrossCNs	110540	dual-cn
+github.com/matrixorigin/matrixone/pkg/embed	TestCloneCommitMutationDatabaseCloneAcrossCNs	96210	dual-cn
+github.com/matrixorigin/matrixone/pkg/embed	TestCloneCommitMutationTableBranchAcrossCNs	81750	dual-cn
+github.com/matrixorigin/matrixone/pkg/embed	TestCloneCommitMutationTableCloneAcrossCNs	84900	dual-cn
+github.com/matrixorigin/matrixone/pkg/embed	TestCloneDatabaseForeignKeySourceInventory	52020	single-cn
+github.com/matrixorigin/matrixone/pkg/embed	TestCloneKeepsCallerSISnapshotAcrossCNs	28220
+github.com/matrixorigin/matrixone/pkg/embed	TestCloneRewriteKeepsPersistedDeletesAcrossCNs	2830	dual-cn
+github.com/matrixorigin/matrixone/pkg/embed	TestCloneRewriteKeepsUnflushedDeletesAcrossCNs	1810	dual-cn
+github.com/matrixorigin/matrixone/pkg/embed	TestCloneRewriteKeepsUnflushedDeletesInUnchangedObjects	2840	dual-cn
+github.com/matrixorigin/matrixone/pkg/embed	TestCloneRewriteKeepsUnflushedIndexedDeletesAcrossCNs	13760	dual-cn
+github.com/matrixorigin/matrixone/pkg/embed	TestCloneRewriteRollsBackUnflushedIndexedDeletesAcrossCNs	13650	dual-cn
+github.com/matrixorigin/matrixone/pkg/embed	TestClusterAdmissionAtStart	1580
+github.com/matrixorigin/matrixone/pkg/embed	TestClusterAdmissionCoversFullLifecycle	1530
+github.com/matrixorigin/matrixone/pkg/embed	TestClusterLifecycleAndCNExpansion	14210
 github.com/matrixorigin/matrixone/pkg/embed	TestColumnsUpgradeAutomaticScenarioCompletion	48000
 github.com/matrixorigin/matrixone/pkg/embed	TestColumnsUpgradeEmptyCDCControlCompletesCrossing	16000
 github.com/matrixorigin/matrixone/pkg/embed	TestColumnsUpgradeLegacyCDCAbortsBootBeforeCrossing	24000
 github.com/matrixorigin/matrixone/pkg/embed	TestColumnsUpgradeStagedPredecessorLegs	37000
-github.com/matrixorigin/matrixone/pkg/embed	TestCopyAlterCompactsBackfillInSameTransaction	1500
-github.com/matrixorigin/matrixone/pkg/embed	TestCorrelatedStageListAndJSONLNullSources	10000
-github.com/matrixorigin/matrixone/pkg/embed	TestCreateDB	12000
-github.com/matrixorigin/matrixone/pkg/embed	TestCrossTargetUpgradeRecovery	47000
-github.com/matrixorigin/matrixone/pkg/embed	TestDaemonClaimSQLRoundTrip	10000
-github.com/matrixorigin/matrixone/pkg/embed	TestDaemonTaskManagementPrivileges	10000
-github.com/matrixorigin/matrixone/pkg/embed	TestDataBranchAfterTableClear	97000
+github.com/matrixorigin/matrixone/pkg/embed	TestCopyAlterCompactsBackfillInSameTransaction	1900	single-cn
+github.com/matrixorigin/matrixone/pkg/embed	TestCorrelatedStageListAndJSONLNullSources	12090	single-cn
+github.com/matrixorigin/matrixone/pkg/embed	TestCreateDB	12000	single-cn
+github.com/matrixorigin/matrixone/pkg/embed	TestCrossTargetUpgradeRecovery	60520
+github.com/matrixorigin/matrixone/pkg/embed	TestDaemonClaimSQLRoundTrip	13790	single-cn
+github.com/matrixorigin/matrixone/pkg/embed	TestDaemonTaskManagementPrivileges	12990	single-cn
+github.com/matrixorigin/matrixone/pkg/embed	TestDataBranchAfterTableClear	97000	single-cn
 github.com/matrixorigin/matrixone/pkg/embed	TestDataBranchClearBoundaryAfterGC	22000
-github.com/matrixorigin/matrixone/pkg/embed	TestDataBranchDatabaseMutableTail	23000
-github.com/matrixorigin/matrixone/pkg/embed	TestDataBranchDiffAcrossCheckpointGCAndRestart	51000
-github.com/matrixorigin/matrixone/pkg/embed	TestDataBranchRewriteKeepsUnflushedDeletesAcrossCNs	11000
-github.com/matrixorigin/matrixone/pkg/embed	TestDatabaseRoutineSnapshotAcrossCatalogGC	35000
-github.com/matrixorigin/matrixone/pkg/embed	TestDropAccountConcurrentPublicationGrant	43000
-github.com/matrixorigin/matrixone/pkg/embed	TestEnumSetAssignmentCompatibilityOverMySQLProtocol	2300
-github.com/matrixorigin/matrixone/pkg/embed	TestFrontendExpressionContextAcrossRequests	14000
-github.com/matrixorigin/matrixone/pkg/embed	TestIcebergSQLEngineEmbeddedDDLAndRedaction	10000
-github.com/matrixorigin/matrixone/pkg/embed	TestIcebergSQLEngineEmbeddedDropCatalogPublishJobs	1200
-github.com/matrixorigin/matrixone/pkg/embed	TestIcebergSQLEngineEmbeddedHarness	17000
-github.com/matrixorigin/matrixone/pkg/embed	TestIcebergSQLEngineEmbeddedRejectsInlineCatalogSecret	9000
-github.com/matrixorigin/matrixone/pkg/embed	TestIcebergSQLEngineEmbeddedRestoresLegacyPublishJobs	19000
-github.com/matrixorigin/matrixone/pkg/embed	TestIcebergSQLEngineEmbeddedTypedRefsAndAppendDrop	2400
-github.com/matrixorigin/matrixone/pkg/embed	TestIcebergSQLEngineEmbeddedTypedRefsAndDeleteDrop	3200
-github.com/matrixorigin/matrixone/pkg/embed	TestIdxcronQuotedTableRename	9600
-github.com/matrixorigin/matrixone/pkg/embed	TestIndexUpdateIdentifierIsolation	6300
-github.com/matrixorigin/matrixone/pkg/embed	TestIndexedEqualityPrunesDeleteMaintenance	17000
-github.com/matrixorigin/matrixone/pkg/embed	TestInternalExecutorImplicitShowGrants	9200
-github.com/matrixorigin/matrixone/pkg/embed	TestIssue26465AlterCopyPreservesParentReference	1400
-github.com/matrixorigin/matrixone/pkg/embed	TestIssue33109ReplaceCascadeSetNullRuntime	14000
-github.com/matrixorigin/matrixone/pkg/embed	TestJSONLineOutfileLoadPreservesTextAndRejectsInvalidUTF8	1500
-github.com/matrixorigin/matrixone/pkg/embed	TestJSONLineOutfileRejectsTopLevelJSONNullRoundTrip	10000
-github.com/matrixorigin/matrixone/pkg/embed	TestLeastPrivilegeApplicationRole	21000
-github.com/matrixorigin/matrixone/pkg/embed	TestLoadInlineFormatOverMySQLProtocol	1400
-github.com/matrixorigin/matrixone/pkg/embed	TestMetricBatchReceiptSQL	6700
-github.com/matrixorigin/matrixone/pkg/embed	TestMetricReceiptRetirementAcrossCNs	9500
-github.com/matrixorigin/matrixone/pkg/embed	TestOutfileCSVRestoresStringAndBITValues	13000
-github.com/matrixorigin/matrixone/pkg/embed	TestPitrRecoveryWindowMatchesRestore	13000
-github.com/matrixorigin/matrixone/pkg/embed	TestPrefixInRowDependentScalarSQL	11000
-github.com/matrixorigin/matrixone/pkg/embed	TestPrefixInVarbinarySQL	10000
-github.com/matrixorigin/matrixone/pkg/embed	TestPreparedAnalyzeOverMySQLProtocol	13000
-github.com/matrixorigin/matrixone/pkg/embed	TestPreparedJsonDepthOverMySQLProtocol	9000
-github.com/matrixorigin/matrixone/pkg/embed	TestPreparedSpecializedDomains	10000
-github.com/matrixorigin/matrixone/pkg/embed	TestPreparedSyntaxErrorOverMySQLProtocol	9200
-github.com/matrixorigin/matrixone/pkg/embed	TestPreparedTimeArithmeticOverMySQLProtocol	1200
-github.com/matrixorigin/matrixone/pkg/embed	TestPublicationAccountLockScopes	72000
-github.com/matrixorigin/matrixone/pkg/embed	TestRedundantRelationalWorkSQL	1900
-github.com/matrixorigin/matrixone/pkg/embed	TestRenameUserIdentity	11000
-github.com/matrixorigin/matrixone/pkg/embed	TestRenameUserSerializesRoleNameClaim	8600
-github.com/matrixorigin/matrixone/pkg/embed	TestRenameUserShowGrants	3000
-github.com/matrixorigin/matrixone/pkg/embed	TestRestoreHistoricalIcebergCatalogPreservesAllocator	6900
-github.com/matrixorigin/matrixone/pkg/embed	TestRestoredPickSurvivesOrdinaryReplacement	17000
-github.com/matrixorigin/matrixone/pkg/embed	TestRetiredTransactionTracePreservesHistoricalArtifacts	11000
-github.com/matrixorigin/matrixone/pkg/embed	TestRewritePolicySavedResult	4200
-github.com/matrixorigin/matrixone/pkg/embed	TestRowCountOverMySQLProtocol	8800
-github.com/matrixorigin/matrixone/pkg/embed	TestRunSQLWithFrontend	9200
-github.com/matrixorigin/matrixone/pkg/embed	TestSQLBindingRegressions	1200
-github.com/matrixorigin/matrixone/pkg/embed	TestSQLFileAccessAuthorization	2500
-github.com/matrixorigin/matrixone/pkg/embed	TestSQLFileAccessPeerPersistence	20000
-github.com/matrixorigin/matrixone/pkg/embed	TestSQLFileAccessTenantStageCDC	27000
-github.com/matrixorigin/matrixone/pkg/embed	TestSQLTaskOwnershipUpgradeFromReleasedCatalog	21000
-github.com/matrixorigin/matrixone/pkg/embed	TestSharedBaseClusterCanWorkWithConcurrentCluster	19000
-github.com/matrixorigin/matrixone/pkg/embed	TestShowPitrPreservesTenantRouting	17000
-github.com/matrixorigin/matrixone/pkg/embed	TestShowPublicationsMissingAccountsSQL	18000
-github.com/matrixorigin/matrixone/pkg/embed	TestSnapshotPublicationRestore	101000
-github.com/matrixorigin/matrixone/pkg/embed	TestStartupQueryReadiness	12000
-github.com/matrixorigin/matrixone/pkg/embed	TestTablePitrRecoveryWindowRetainsBoundName	3400
-github.com/matrixorigin/matrixone/pkg/embed	TestTenantReadsLocalLogtailApplyWatermark	7400
-github.com/matrixorigin/matrixone/pkg/embed	TestTestingTCPOnlySnapshotAppliesToAdditionalCN	9700
-github.com/matrixorigin/matrixone/pkg/embed	TestUpdateIgnoreRepeatedAliasesAdvanceGreedily	11000
+github.com/matrixorigin/matrixone/pkg/embed	TestDataBranchDatabaseMutableTail	29760
+github.com/matrixorigin/matrixone/pkg/embed	TestDataBranchDiffAcrossCheckpointGCAndRestart	71000
+github.com/matrixorigin/matrixone/pkg/embed	TestDataBranchRewriteKeepsUnflushedDeletesAcrossCNs	13910	dual-cn
+github.com/matrixorigin/matrixone/pkg/embed	TestDatabaseRoutineSnapshotAcrossCatalogGC	40640
+github.com/matrixorigin/matrixone/pkg/embed	TestDropAccountConcurrentPublicationGrant	55050	dual-cn
+github.com/matrixorigin/matrixone/pkg/embed	TestEnumSetAssignmentCompatibilityOverMySQLProtocol	3410	single-cn
+github.com/matrixorigin/matrixone/pkg/embed	TestFrontendExpressionContextAcrossRequests	17330	single-cn
+github.com/matrixorigin/matrixone/pkg/embed	TestGetInitValue	2060
+github.com/matrixorigin/matrixone/pkg/embed	TestIcebergSQLEngineEmbeddedDDLAndRedaction	13160	single-cn
+github.com/matrixorigin/matrixone/pkg/embed	TestIcebergSQLEngineEmbeddedDropCatalogPublishJobs	11660	single-cn
+github.com/matrixorigin/matrixone/pkg/embed	TestIcebergSQLEngineEmbeddedHarness	22720	single-cn
+github.com/matrixorigin/matrixone/pkg/embed	TestIcebergSQLEngineEmbeddedRejectsInlineCatalogSecret	11370	single-cn
+github.com/matrixorigin/matrixone/pkg/embed	TestIcebergSQLEngineEmbeddedRestoresLegacyPublishJobs	26180
+github.com/matrixorigin/matrixone/pkg/embed	TestIcebergSQLEngineEmbeddedTypedRefsAndAppendDrop	3650	single-cn
+github.com/matrixorigin/matrixone/pkg/embed	TestIcebergSQLEngineEmbeddedTypedRefsAndDeleteDrop	4800	single-cn
+github.com/matrixorigin/matrixone/pkg/embed	TestIdxcronQuotedTableRename	15110	single-cn
+github.com/matrixorigin/matrixone/pkg/embed	TestIndexUpdateIdentifierIsolation	7840	single-cn
+github.com/matrixorigin/matrixone/pkg/embed	TestIndexedEqualityPrunesDeleteMaintenance	24020	dual-cn
+github.com/matrixorigin/matrixone/pkg/embed	TestInternalExecutorImplicitShowGrants	12030
+github.com/matrixorigin/matrixone/pkg/embed	TestIssue26465AlterCopyPreservesParentReference	1380	single-cn
+github.com/matrixorigin/matrixone/pkg/embed	TestIssue33109ReplaceCascadeSetNullRuntime	13420	single-cn
+github.com/matrixorigin/matrixone/pkg/embed	TestJSONLineOutfileLoadPreservesTextAndRejectsInvalidUTF8	1630	single-cn
+github.com/matrixorigin/matrixone/pkg/embed	TestJSONLineOutfileRejectsTopLevelJSONNullRoundTrip	11850	single-cn
+github.com/matrixorigin/matrixone/pkg/embed	TestLeastPrivilegeApplicationRole	24900	single-cn
+github.com/matrixorigin/matrixone/pkg/embed	TestLoadInlineFormatOverMySQLProtocol	1980	single-cn
+github.com/matrixorigin/matrixone/pkg/embed	TestMetricBatchReceiptSQL	9950	single-cn
+github.com/matrixorigin/matrixone/pkg/embed	TestMetricReceiptRetirementAcrossCNs	11970
+github.com/matrixorigin/matrixone/pkg/embed	TestOutfileCSVRestoresStringAndBITValues	18940	single-cn
+github.com/matrixorigin/matrixone/pkg/embed	TestPitrRecoveryWindowMatchesRestore	18570	single-cn
+github.com/matrixorigin/matrixone/pkg/embed	TestPrefixInRowDependentScalarSQL	13700	dual-cn
+github.com/matrixorigin/matrixone/pkg/embed	TestPrefixInVarbinarySQL	12550	dual-cn
+github.com/matrixorigin/matrixone/pkg/embed	TestPreparedAnalyzeOverMySQLProtocol	16240	single-cn
+github.com/matrixorigin/matrixone/pkg/embed	TestPreparedJsonDepthOverMySQLProtocol	11550	single-cn
+github.com/matrixorigin/matrixone/pkg/embed	TestPreparedSpecializedDomains	15180	single-cn
+github.com/matrixorigin/matrixone/pkg/embed	TestPreparedSyntaxErrorOverMySQLProtocol	10930	single-cn
+github.com/matrixorigin/matrixone/pkg/embed	TestPreparedTimeArithmeticOverMySQLProtocol	1890	single-cn
+github.com/matrixorigin/matrixone/pkg/embed	TestPublicationAccountLockScopes	92300
+github.com/matrixorigin/matrixone/pkg/embed	TestRedundantRelationalWorkSQL	2730	single-cn
+github.com/matrixorigin/matrixone/pkg/embed	TestRenameUserIdentity	14550	single-cn
+github.com/matrixorigin/matrixone/pkg/embed	TestRenameUserSerializesRoleNameClaim	12330	single-cn
+github.com/matrixorigin/matrixone/pkg/embed	TestRenameUserShowGrants	4210
+github.com/matrixorigin/matrixone/pkg/embed	TestRestoreHistoricalIcebergCatalogPreservesAllocator	10140	single-cn
+github.com/matrixorigin/matrixone/pkg/embed	TestRestoredPickSurvivesOrdinaryReplacement	24610	single-cn
+github.com/matrixorigin/matrixone/pkg/embed	TestRetiredTransactionTracePreservesHistoricalArtifacts	14780
+github.com/matrixorigin/matrixone/pkg/embed	TestRewritePolicySavedResult	5940	single-cn
+github.com/matrixorigin/matrixone/pkg/embed	TestRowCountOverMySQLProtocol	12750	single-cn
+github.com/matrixorigin/matrixone/pkg/embed	TestRunSQLWithFrontend	11900	single-cn
+github.com/matrixorigin/matrixone/pkg/embed	TestSQLBindingRegressions	1920	single-cn
+github.com/matrixorigin/matrixone/pkg/embed	TestSQLFileAccessAuthorization	3160	single-cn
+github.com/matrixorigin/matrixone/pkg/embed	TestSQLFileAccessPeerPersistence	24710
+github.com/matrixorigin/matrixone/pkg/embed	TestSQLFileAccessTenantStageCDC	35850	single-cn
+github.com/matrixorigin/matrixone/pkg/embed	TestSQLTaskOwnershipUpgradeFromReleasedCatalog	27990
+github.com/matrixorigin/matrixone/pkg/embed	TestSharedBaseClusterCanWorkWithConcurrentCluster	21450
+github.com/matrixorigin/matrixone/pkg/embed	TestShowPitrPreservesTenantRouting	22740	dual-cn
+github.com/matrixorigin/matrixone/pkg/embed	TestShowPublicationsMissingAccountsSQL	24000	single-cn
+github.com/matrixorigin/matrixone/pkg/embed	TestSnapshotPublicationRestore	101000	single-cn
+github.com/matrixorigin/matrixone/pkg/embed	TestStartupQueryReadiness	15540
+github.com/matrixorigin/matrixone/pkg/embed	TestTablePitrRecoveryWindowRetainsBoundName	4800	single-cn
+github.com/matrixorigin/matrixone/pkg/embed	TestTenantReadsLocalLogtailApplyWatermark	10190	single-cn
+github.com/matrixorigin/matrixone/pkg/embed	TestTestingTCPOnlySnapshotAppliesToAdditionalCN	12420
+github.com/matrixorigin/matrixone/pkg/embed	TestUpdateIgnoreRepeatedAliasesAdvanceGreedily	21520	single-cn
 github.com/matrixorigin/matrixone/pkg/tests/arrowload	TestArrowLoadBVT	20000
 github.com/matrixorigin/matrixone/pkg/tests/arrowload	TestArrowLoadRolloutRollbackDrain	14000
 github.com/matrixorigin/matrixone/pkg/tests/arrowload	TestArrowLoadStaticPolicyModes	9800

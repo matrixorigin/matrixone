@@ -14,7 +14,11 @@
 
 package tree
 
-import "github.com/matrixorigin/matrixone/pkg/common/reuse"
+import (
+	"strings"
+
+	"github.com/matrixorigin/matrixone/pkg/common/reuse"
+)
 
 func init() {
 	reuse.CreatePool[DropSnapShot](
@@ -56,10 +60,21 @@ func (node *SnapshotLevelType) Format(ctx *FmtCtx) {
 }
 
 type ObjectInfo struct {
-	SLevel      SnapshotLevelType // snapshot level
-	ObjName     Identifier        // object name
-	AccountName Identifier        // account name for publication-based snapshots
-	PubName     Identifier        // publication name for publication-based snapshots
+	SLevel       SnapshotLevelType // snapshot level
+	ObjName      Identifier        // object name
+	DatabaseName Identifier        // database component of a table object
+	TableName    Identifier        // table component of a table object
+	AccountName  Identifier        // account name for publication-based snapshots
+	PubName      Identifier        // publication name for publication-based snapshots
+}
+
+func formatSnapshotTableIdentifier(ctx *FmtCtx, identifier Identifier) {
+	quoteIdentifier := ctx.quoteIdentifier
+	if strings.ContainsAny(string(identifier), ".`") {
+		ctx.quoteIdentifier = true
+	}
+	ctx.WriteIdentifier(identifier)
+	ctx.quoteIdentifier = quoteIdentifier
 }
 
 func (node *ObjectInfo) Format(ctx *FmtCtx) {
@@ -68,7 +83,13 @@ func (node *ObjectInfo) Format(ctx *FmtCtx) {
 	if node.SLevel.Level != SNAPSHOTLEVELCLUSTER {
 		ctx.WriteString(" ")
 	}
-	node.ObjName.Format(ctx)
+	if node.SLevel.Level == SNAPSHOTLEVELTABLE && node.DatabaseName != "" && node.TableName != "" {
+		formatSnapshotTableIdentifier(ctx, node.DatabaseName)
+		ctx.WriteString(" ")
+		formatSnapshotTableIdentifier(ctx, node.TableName)
+	} else {
+		node.ObjName.Format(ctx)
+	}
 
 	// Handle publication info for table/database/account level snapshots
 	if node.AccountName != "" && node.PubName != "" {

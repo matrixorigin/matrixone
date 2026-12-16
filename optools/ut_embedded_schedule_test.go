@@ -135,6 +135,29 @@ printf 'authoritative\n'
 [[ "$MODE" != test-failure ]] || exit 7
 `
 
+// A whole-package job is ordered by the sum of its profiled roots, so a root
+// with a fixture hint (fourth field) must count like one without.
+func TestPooledPackageProfileCost(t *testing.T) {
+	t.Parallel()
+	script := `source ./run_ut.sh UT
+UT_RACE_COST_PROFILE="$CASE_DIR/profile.tsv"
+printf '%s\n' '# comment' \
+ $'example/a\tTestPlain\t100' \
+ $'example/a\tTestSingle\t20\tsingle-cn' \
+ $'example/a\tTestDual\t3\tdual-cn' \
+ $'example/a\tTestUnknownHint\t4000\tthree-cn' \
+ $'example/a\tTestZero\t0' \
+ $'example/b\tTestOther\t50000\tsingle-cn' > "$UT_RACE_COST_PROFILE"
+[[ "$(pooled_package_profile_cost example/a)" == $'123\t3' ]] || exit 90
+[[ "$(pooled_package_profile_cost example/missing)" == $'0\t0' ]] || exit 91
+UT_RACE_COST_PROFILE="$CASE_DIR/absent.tsv"
+[[ "$(pooled_package_profile_cost example/a)" == $'0\t0' ]] || exit 92
+`
+	if out, err := scheduleHarness(t, script); err != nil {
+		t.Fatalf("pooled package profile cost: %v\n%s", err, out)
+	}
+}
+
 func TestEmbeddedOrdinaryPoolKeepsEveryPackage(t *testing.T) {
 	t.Parallel()
 	mock := `#!/bin/bash
@@ -208,7 +231,7 @@ case "$1" in
 esac
 exit 93
 `
-	for _, mode := range []string{"success", "with-batches", "batch-testmain", "pooled-testmain", "pooled-inventory-timeout", "testmain", "missing-source", "bad-inventory", "inventory-timeout", "low-disk", "goflags", "env-failure", "metadata-failure", "build-failure", "unknown-package", "unknown-failure", "unknown-pool-failure", "failure"} {
+	for _, mode := range []string{"success", "with-batches", "batch-testmain", "pooled-testmain", "pooled-inventory-timeout", "pooled-late-deadline", "testmain", "missing-source", "bad-inventory", "inventory-timeout", "low-disk", "goflags", "env-failure", "metadata-failure", "build-failure", "unknown-package", "unknown-failure", "unknown-pool-failure", "failure"} {
 		t.Run(mode, func(t *testing.T) {
 			t.Parallel()
 			script := `source ./run_ut.sh UT
@@ -217,11 +240,17 @@ trap handle_ut_termination TERM
 UT_PARALLEL=8 OSTYPE_PREFIX=linux UT_EMBEDDED_BATCHES=4 UT_EMBEDDED_PACKAGE_PARALLEL=4
 UT_PREBUILD_MIN_FREE_KB=1 UT_TIMEOUT=17 TAGS=matrixone_test
 scope=$'github.com/matrixorigin/matrixone/pkg/tests/upgrade\ngithub.com/matrixorigin/matrixone/pkg/tests/arrowload\ngithub.com/matrixorigin/matrixone/pkg/tests/sqlintegration/multicn'
-if [[ "$MODE" == batch-testmain || "$MODE" == pooled-testmain || "$MODE" == pooled-inventory-timeout ]]; then
+if [[ "$MODE" == batch-testmain || "$MODE" == pooled-testmain || "$MODE" == pooled-inventory-timeout || "$MODE" == pooled-late-deadline ]]; then
  scope+=$'\ngithub.com/matrixorigin/matrixone/pkg/tests/dml\ngithub.com/matrixorigin/matrixone/pkg/tests/sqlintegration'
 fi
 if [[ "$MODE" == pooled-inventory-timeout ]]; then
  function run_race_inventory_with_deadline() { deadline=1; return 124; }
+fi
+if [[ "$MODE" == pooled-late-deadline ]]; then
+ # Discovery succeeds, but the pool reaches the upgrade batches only after
+ # the time a discovery-based deadline would allow. They must still run.
+ eval "$(declare -f run_race_inventory_with_deadline | sed '1s/^run_race_inventory_with_deadline/discover_race_inventory/')"
+ function run_race_inventory_with_deadline() { discover_race_inventory "$@" || return; deadline=1; }
 fi
 if [[ "$MODE" == with-batches ]]; then
  scope+=$'\ngithub.com/matrixorigin/matrixone/pkg/tests/dml\ngithub.com/matrixorigin/matrixone/pkg/tests/sqlintegration\ngithub.com/matrixorigin/matrixone/pkg/tests/issues'

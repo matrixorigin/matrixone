@@ -3087,7 +3087,8 @@ function pooled_package_profile_cost(){
         return 0
     fi
     LC_ALL=C awk -F '\t' -v package="${package}" '
-        $1 == package && NF == 3 && $3 ~ /^[1-9][0-9]*$/ { total += $3; count++ }
+        $1 == package && (NF == 3 || (NF == 4 && $4 ~ /^(single-cn|dual-cn)$/)) &&
+            $3 ~ /^[1-9][0-9]*$/ { total += $3; count++ }
         END { printf "%d\t%d\n", total, count }
     ' "${profile}"
 }
@@ -3375,7 +3376,11 @@ function run_race_test_batches_impl(){
                     race_dirs+=("${directory}")
                     race_binaries+=("${binary}")
                     race_patterns+=("${shard_patterns[index]}")
-                    race_deadlines+=("${deadline}")
+                    # The cost order can queue these batches behind most of
+                    # the pool. Like every other pooled job, each batch gets
+                    # the full timeout from its own start; a deadline taken at
+                    # discovery expired them unstarted (run 49747562893).
+                    race_deadlines+=(0)
                     pooled_unknown=${shard_unknown[index]:-0}
                     if [[ "${partition_layout}" != cost-lpt ]]; then pooled_unknown=${shard_counts[index]}; fi
                     race_costs+=($(( ${shard_costs[index]:-0} + pooled_unknown * UT_POOL_UNKNOWN_ROOT_MS + UT_POOL_JOB_OVERHEAD_MS )))

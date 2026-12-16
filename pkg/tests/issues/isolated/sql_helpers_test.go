@@ -19,6 +19,9 @@ import (
 	"database/sql"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/cnservice"
+	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/stretchr/testify/require"
 )
 
@@ -26,4 +29,14 @@ func execSQLRequire(t *testing.T, ctx context.Context, db *sql.DB, statement str
 	t.Helper()
 	_, err := db.ExecContext(ctx, statement)
 	require.NoErrorf(t, err, "exec failed: %s", statement)
+}
+
+// waitCrossCN orders the next statement on the reader after the writer's latest commit.
+// Wait for logtail application so the SQL result can be checked once, without
+// retrying a mutation or masking an incorrect result.
+func waitCrossCN(t *testing.T, writer, reader embed.ServiceOperator) {
+	t.Helper()
+	commitTS := writer.RawService().(cnservice.Service).GetTxnClient().GetLatestCommitTS()
+	require.False(t, commitTS.IsEmpty())
+	testutils.WaitLogtailApplied(t, commitTS, reader)
 }
