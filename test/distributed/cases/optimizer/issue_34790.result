@@ -1,0 +1,22 @@
+drop database if exists issue34790;
+create database issue34790;
+use issue34790;
+create table l_abs(k int, minv bigint);
+create table r(k int);
+insert into l_abs values (1,0),(2,-9223372036854775808);
+insert into r values (1),(2),(3);
+select l.k from l_abs l left join r on l.k=r.k and abs(l.minv)>0 order by l.k limit 1;
+Data truncation: data out of range: data type int, '-9223372036854775808'
+create table l_seq(k int);
+insert into l_seq values (1),(2),(3);
+create sequence s as bigint start with 1;
+select l.k from l_seq l left join r on l.k=r.k and nextval('s')>0 order by l.k limit 1 offset 1;
+➤ k[4,32,0]  𝄀
+2
+select last_seq_num, is_called from s;
+➤ last_seq_num[-5,64,0]  ¦  is_called[-7,1,0]  𝄀
+3  ¦  1
+drop database issue34790;
+select count(*) as residue from mo_catalog.mo_database where datname = 'issue34790';
+➤ residue[-5,64,0]  𝄀
+0
