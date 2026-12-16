@@ -22,6 +22,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/perfcounter"
 	metric "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
 )
 
@@ -208,10 +209,25 @@ func (d *DiskCache) finishDownload(diskPath string, o *objectDownload) {
 	o.retire()
 }
 
+// A shared decoder rechecks the full file after the disk path wait.
+func (d *DiskCache) hasFullFileOrDownload(ctx context.Context, diskPath string) bool {
+	return d.cache.Contains(diskPath) || d.lookupDownload(diskPath, perfcounter.ScanReads(ctx)) != nil
+}
+
 func (d *DiskCache) download(diskPath string) *objectDownload {
+	return d.lookupDownload(diskPath, nil)
+}
+
+func (d *DiskCache) lookupDownload(diskPath string, reads *perfcounter.ScanReadStats) *objectDownload {
+	start := reads.Start()
 	d.downloads.mu.Lock()
-	defer d.downloads.mu.Unlock()
-	return d.downloads.m[diskPath]
+	acquired := reads.Start()
+	o := d.downloads.m[diskPath]
+	d.downloads.mu.Unlock()
+	if reads != nil {
+		reads.Add(perfcounter.DownloadRegistryWaitNS, acquired.Sub(start).Nanoseconds())
+	}
+	return o
 }
 
 // readFromDownload fills entry from the download of the object at diskPath when its bytes
@@ -219,7 +235,7 @@ func (d *DiskCache) download(diskPath string) *objectDownload {
 // fetch them, or are more than an eighth of what the download writes before them. It reports whether
 // a download covers the object, and whether it filled entry.
 func (d *DiskCache) readFromDownload(ctx context.Context, diskPath string, entry *IOEntry, beforeRead func(context.Context, *IOEntry, string) error) (downloading, filled bool, diskErr, prepareErr error) {
-	o := d.download(diskPath)
+	o := d.lookupDownload(diskPath, perfcounter.ScanReads(ctx))
 	if o == nil {
 		return false, false, nil, nil
 	}
