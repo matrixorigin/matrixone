@@ -25,10 +25,10 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// A DICT vector expanded by an accessor without an error result panics when
-// the allocation account rejects the expansion. The recovered pipeline error
-// must still be a retryable capacity rejection, not an unclassified internal
-// panic (#34851).
+// A DICT vector expanded for a SQL column panics when the allocation account
+// rejects the expansion. The recovered pipeline error must still be a
+// retryable capacity rejection, not an unclassified internal panic (#34851).
+// FLAT and DICT columns, each with too little and enough budget.
 func TestRecoveredFlattenKeepsCapacityError(t *testing.T) {
 	const rows = 8192
 	cache := mpool.MustNewZero()
@@ -50,6 +50,7 @@ func TestRecoveredFlattenKeepsCapacityError(t *testing.T) {
 		reject bool
 	}{
 		{"flat small budget", src, 16 << 10, false},
+		{"flat enough budget", src, 64 << 10, false},
 		{"dict small budget", dict, 16 << 10, true},
 		{"dict enough budget", dict, 64 << 10, false},
 	} {
@@ -67,13 +68,16 @@ func TestRecoveredFlattenKeepsCapacityError(t *testing.T) {
 			require.NoError(t, v.UnmarshalBinary(bs))
 			v.ChargeFlattenTo(q)
 			err = RunWithPanicRecovery(context.Background(), func() error {
-				vector.MustFixedColNoTypeCheck[int32](&v)
+				vector.NewSQLColumn(&v)
 				return nil
 			})
 			if tc.reject {
 				require.True(t, moerr.IsMoErrCode(err, moerr.ErrMPoolCapacity))
 				require.True(t, mpool.IsRetryableAllocationCapacity(err))
 				require.ErrorContains(t, err, mpool.ErrAllocationAccountCapacity.Error())
+				// Flatten, which has an error result, returns the rejection.
+				require.ErrorIs(t, v.Flatten(), mpool.ErrAllocationAccountCapacity)
+				require.True(t, v.IsDict())
 			} else {
 				require.NoError(t, err)
 				col := vector.MustFixedColNoTypeCheck[int32](&v)
