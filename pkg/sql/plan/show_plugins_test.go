@@ -77,8 +77,8 @@ func TestShowPluginsFilterKeepsPrepareMode(t *testing.T) {
 
 // The owner decided that SHOW PLUGINS reports the engine MatrixOne actually
 // runs (Tae, the name SHOW TABLE STATUS reports) instead of advertising
-// InnoDB. The row keeps MySQL's five columns and the GPL license of the
-// other row.
+// InnoDB. The Tae row reports its Apache 2.0 license; the compatibility
+// authentication row keeps its existing GPL label.
 func TestShowPluginsReportsTaeStorageEngine(t *testing.T) {
 	for _, sql := range []string{
 		"show plugins",
@@ -93,4 +93,6 @@ func TestShowPluginsReportsTaeStorageEngine(t *testing.T) {
 		require.False(t, bytes.Contains(wire, []byte("InnoDB")), "%s: plan still advertises InnoDB", sql)
 	}
 	require.Contains(t, showPluginsSQL, "SELECT 'Tae' AS `Name`, 'ACTIVE' AS `Status`, 'STORAGE ENGINE' AS `Type`")
+	require.Contains(t, showPluginsSQL, "CAST(NULL AS VARCHAR(64)) AS `Library`, 'Apache 2.0' AS `License`")
+	require.Contains(t, showPluginsSQL, "CAST(NULL AS VARCHAR(64)), 'GPL')")
 }
