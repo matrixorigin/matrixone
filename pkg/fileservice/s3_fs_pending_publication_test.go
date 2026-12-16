@@ -36,7 +36,7 @@ type publicationReadStorage struct {
 	bytes      atomic.Int64
 	opens      atomic.Int64
 	closes     atomic.Int64
-	beforeRead func(context.Context) error
+	beforeRead func(context.Context, *int64) error
 }
 
 type publicationVectorCache struct {
@@ -72,7 +72,7 @@ func (c *publicationVectorCache) Close(context.Context) {}
 
 func (s *publicationReadStorage) Read(ctx context.Context, key string, min, max *int64) (io.ReadCloser, error) {
 	if s.beforeRead != nil {
-		if err := s.beforeRead(ctx); err != nil {
+		if err := s.beforeRead(ctx, min); err != nil {
 			return nil, err
 		}
 	}
@@ -240,18 +240,16 @@ func TestS3FSDefaultPolicyReadWhileFullObjectPublicationPending(t *testing.T) {
 				defer stop()
 				secondRead := make(chan struct{})
 				injected := errors.New("injected range failure")
-				var calls int
-				storage.beforeRead = func(ctx context.Context) error {
-					calls++
-					if calls == 2 {
-						close(secondRead)
-						if mode == "error-between-entries" {
-							return injected
-						}
-						<-ctx.Done()
-						return ctx.Err()
+				storage.beforeRead = func(ctx context.Context, min *int64) error {
+					if min == nil || *min != secondOffset {
+						return nil
 					}
-					return nil
+					close(secondRead)
+					if mode == "error-between-entries" {
+						return injected
+					}
+					<-ctx.Done()
+					return ctx.Err()
 				}
 				done := make(chan error, 1)
 				go func() { done <- fs.Read(readCtx, follower) }()
@@ -268,10 +266,12 @@ func TestS3FSDefaultPolicyReadWhileFullObjectPublicationPending(t *testing.T) {
 					require.ErrorIs(t, err, context.Canceled)
 				}
 				storage.beforeRead = nil
-				require.Equal(t, int64(13), storage.bytes.Load()-before)
-				require.Equal(t, data[4096:4109], follower.Entries[0].Data)
+				// Both sparse windows start together. Cancellation can arrive
+				// before the first window has delivered any bytes.
+				require.LessOrEqual(t, storage.bytes.Load()-before, int64(30))
+				require.Empty(t, follower.Entries[0].Data)
 				require.Empty(t, follower.Entries[1].Data)
-				require.Equal(t, int64(1), storage.opens.Load()-opensBefore)
+				require.LessOrEqual(t, storage.opens.Load()-opensBefore, int64(2))
 			} else {
 				require.NoError(t, runPendingPublicationPhase(t, "follower read", unblock, func(ctx context.Context) error {
 					return fs.Read(ctx, follower)
