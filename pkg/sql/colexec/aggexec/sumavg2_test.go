@@ -110,10 +110,7 @@ func TestSumAvgScalarFill(t *testing.T) {
 				} {
 					require.NoError(t, scalar.Fill(step.group, step.row, []*vector.Vector{step.vec}))
 					require.NoError(t, batch.BatchFill(step.row, []uint64{uint64(step.group + 1)}, []*vector.Vector{step.vec}))
-					var left, right bytes.Buffer
-					require.NoError(t, scalar.SaveIntermediateResultOfChunk(0, &left))
-					require.NoError(t, batch.SaveIntermediateResultOfChunk(0, &right))
-					require.Equal(t, right.Bytes(), left.Bytes())
+					require.Equal(t, partialBytes(t, batch, 0, mp), partialBytes(t, scalar, 0, mp))
 				}
 				results, err := scalar.Flush()
 				defer func() {
@@ -224,10 +221,7 @@ func TestSumAvgScalarFillBoundaries(t *testing.T) {
 						require.NoError(t, leftErr)
 						require.NoError(t, rightErr)
 					}
-					var left, right bytes.Buffer
-					require.NoError(t, scalar.SaveIntermediateResultOfChunk(1, &left))
-					require.NoError(t, batch.SaveIntermediateResultOfChunk(1, &right))
-					require.Equal(t, right.Bytes(), left.Bytes())
+					require.Equal(t, partialBytes(t, batch, 1, mp), partialBytes(t, scalar, 1, mp))
 				}
 			})
 		}
@@ -1448,14 +1442,10 @@ func TestSumDistinctScaledFloat32PreservesRepresentativeAcrossIntermediateRoundT
 	source := makeSumDistinctExec(t, mp, typ)
 	require.NoError(t, source.GroupGrow(1))
 	require.NoError(t, source.BatchFill(0, []uint64{1, 1}, []*vector.Vector{input}))
-	var encoded bytes.Buffer
-	require.NoError(t, source.SaveIntermediateResultOfChunk(0, &encoded))
-	source.Free()
-
 	restored := makeSumDistinctExec(t, mp, typ)
 	defer restored.Free()
-	require.NoError(t, restored.UnmarshalFromReader(
-		bytes.NewReader(encoded.Bytes()), mp))
+	transferPartial(t, source, 0, restored, mp)
+	source.Free()
 	result, err := restored.Flush()
 	require.NoError(t, err)
 	require.Equal(t, float64(values[0]),

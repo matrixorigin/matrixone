@@ -75,11 +75,8 @@ func (filter *Filter) Prepare(proc *process.Process) (err error) {
 	}
 
 	if len(filter.ctr.executors) == 0 && filter.FilterExprs != nil {
-		if filter.OwnsConstantCastWarnings {
-			filter.ctr.executors, err = colexec.NewOwnedConstantFilterExecutors(proc, filter.FilterExprs)
-		} else {
-			filter.ctr.executors, err = colexec.NewExpressionExecutorsFromPlanExpressionsWithAllocation(proc, filter.FilterExprs, filter.ctr.outputAllocation)
-		}
+		filter.ctr.executors, filter.ctr.picks, err = colexec.NewFilterExecutors(
+			proc, filter.FilterExprs, filter.ctr.outputAllocation, filter.OwnsConstantCastWarnings)
 		if err != nil {
 			return
 		}
@@ -141,6 +138,7 @@ func (filter *Filter) Call(proc *process.Process) (vm.CallResult, error) {
 	}
 
 	filterBat := inputResult.Batch
+	filter.ctr.picks.NewBatch()
 	rows := filter.ctr.predBitmap(proc)
 	firstInvocation := !filter.ctr.subjectReuseAdmissionDone
 	filter.ctr.subjectReuseAdmissionDone = true
@@ -195,6 +193,10 @@ func (filter *Filter) Call(proc *process.Process) (vm.CallResult, error) {
 		if rows.Count() != filterBat.RowCount() {
 			filterBat, err = filter.ctr.compactByMask(proc, filterBat, rows)
 			if err != nil {
+				return vm.CancelResult, err
+			}
+			// The rows moved: the picks' results move with them.
+			if err = filter.ctr.picks.Compact(rows); err != nil {
 				return vm.CancelResult, err
 			}
 		}

@@ -449,12 +449,28 @@ func (c *viewSchemaCompilerContext) GetDatabaseId(name string, snapshot *plan.Sn
 }
 
 func (c *viewSchemaCompilerContext) ResolveViewUdf(name string, args []*pb.Expr, database string) (*function.Udf, error) {
+	defer c.asPublisher()()
+	return c.TxnCompilerContext.ResolveViewUdf(name, args, database)
+}
+
+func (c *viewSchemaCompilerContext) IsUda(name, database string) (bool, error) {
+	defer c.asPublisher()()
+	return c.TxnCompilerContext.IsUda(name, database)
+}
+
+func (c *viewSchemaCompilerContext) ResolveUda(name string, args []*pb.Expr, database string) (*function.Udf, error) {
+	defer c.asPublisher()()
+	return c.TxnCompilerContext.ResolveUda(name, args, database)
+}
+
+// asPublisher reads routines as the publisher of a subscribed view, until
+// the function it returns restores the context.
+func (c *viewSchemaCompilerContext) asPublisher() func() {
 	sub := c.GetQueryingSubscription()
 	if sub == nil {
-		return c.TxnCompilerContext.ResolveViewUdf(name, args, database)
+		return func() {}
 	}
 	previous := c.GetContext()
 	c.SetContext(defines.AttachAccountId(previous, uint32(sub.AccountId)))
-	defer c.SetContext(previous)
-	return c.TxnCompilerContext.ResolveViewUdf(name, args, database)
+	return func() { c.SetContext(previous) }
 }

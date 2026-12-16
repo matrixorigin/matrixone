@@ -883,7 +883,7 @@ func (bc *BindContext) qualifyColumnNames(astExpr tree.Expr, expandAlias ExpandA
 		if having, ok := bc.binder.(*HavingBinder); ok &&
 			expandAlias == AliasAfterColumn && having.resolvesAggregateAliases() {
 			name, _ := exprImpl.Func.FunctionReference.(*tree.UnresolvedName)
-			if exprImpl.WindowSpec != nil || name != nil && function.GetFunctionIsAggregateByName(strings.ToLower(name.ColName())) {
+			if exprImpl.WindowSpec != nil || name != nil && having.builder.isAggregateName(name.ColName()) {
 				// Aggregate/window inputs use source names, including when a
 				// projected alias collides. Qualify before aggregate AST reuse.
 				expandAlias = NoAlias

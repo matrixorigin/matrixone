@@ -208,4 +208,27 @@ select c from replay_eq where id = 2 order by c;
 ➤ c[4,32,0]  𝄀
 20  𝄀
 21
+create table replay_chunks(id int not null auto_increment, k int, c int, key xid(id));
+insert into replay_chunks select result, result % 3, result from generate_series(1,1024) g;
+insert into replay_chunks values (257,1,2000),(1,0,2001);
+select c from replay_chunks where id = 257 order by c;
+➤ c[4,32,0]  𝄀
+257  𝄀
+2000
+select c from replay_chunks where id = 1024;
+➤ c[4,32,0]  𝄀
+1024
+select c from replay_chunks where id = 1025;
+➤ c[4,32,0]  𝄀
+delete from replay_chunks where c = 257;
+select c from replay_chunks where id = 257;
+➤ c[4,32,0]  𝄀
+2000
+set @flushed = (select mo_ctl('dn','flush','early_filter_fallbacks.replay_chunks'));
+insert into replay_chunks values (1,2,2002);
+select c from replay_chunks where id = 1 order by c;
+➤ c[4,32,0]  𝄀
+1  𝄀
+2001  𝄀
+2002
 drop database early_filter_fallbacks;

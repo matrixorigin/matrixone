@@ -49,6 +49,9 @@ type sortRollupState struct {
 	levelAggs        [][]aggexec.GroupAggFuncExec
 	groupIDs         []uint64
 	reuseSingleGroup bool
+	// reservesFromState: an aggregate reserves its growth from its current
+	// state, so the levels fill one unit at a time.
+	reservesFromState bool
 
 	// Input batches are retained only while an output batch became full in the
 	// middle of processing them. The child owns the batch; the state only holds
@@ -169,6 +172,12 @@ func (s *sortRollupState) init(group *Group) error {
 	s.reuseSingleGroup = len(group.Aggs) > 0
 	for _, list := range s.levelAggs {
 		s.reuseSingleGroup = s.reuseSingleGroup && aggexec.SupportsSingleGroupReuse(list)
+	}
+	s.reservesFromState = false
+	for _, list := range s.levelAggs {
+		for _, agg := range list {
+			s.reservesFromState = s.reservesFromState || aggexec.ReservesFromState(agg)
+		}
 	}
 	return nil
 }
@@ -579,6 +588,9 @@ func (group *Group) fillSortRollupLevels(
 		}
 	}
 	end := offset + rows
+	if s.reservesFromState {
+		return group.fillSortRollupLevelsByUnit(proc, offset, end)
+	}
 	// Every live streaming prefix owns exactly one aggregate group. The
 	// general BatchFill path still has to dispatch every row through its group
 	// id hash table, even though all ids are 1. Preflight the same chunks for
@@ -650,6 +662,35 @@ func (group *Group) fillSortRollupLevels(
 		}
 	}
 	freeSortRollupArgWindows(argWindows, argWindowOwned, argSources)
+	return nil
+}
+
+// fillSortRollupLevelsByUnit fills the levels one unit at a time, each
+// aggregate's preflight followed by its fill: an aggregate that reserves its
+// growth from its current state (a user-defined aggregate with a varlena
+// state, whose executors of all levels share one program) cannot reserve
+// ahead.
+func (group *Group) fillSortRollupLevelsByUnit(proc *process.Process, start, end int) error {
+	s := group.ctr.sortRollup
+	for start < end {
+		if err, canceled := vm.CancelCheck(proc); canceled {
+			return err
+		}
+		n := min(hashmap.UnitLimit, end-start)
+		groups := s.groupIDs[:n]
+		for prefix := range s.levelAggs {
+			for i, agg := range s.levelAggs[prefix] {
+				vecs := group.ctr.aggArgEvaluate[i].Vec
+				if err := agg.PreflightBatchFill(start, groups, vecs); err != nil {
+					return err
+				}
+				if err := agg.BatchFill(start, groups, vecs); err != nil {
+					return err
+				}
+			}
+		}
+		start += n
+	}
 	return nil
 }
 
