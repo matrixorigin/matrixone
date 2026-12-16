@@ -22,10 +22,8 @@ import (
 	"time"
 
 	_ "github.com/go-sql-driver/mysql"
-	"github.com/matrixorigin/matrixone/pkg/cnservice"
 	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
 	"github.com/matrixorigin/matrixone/pkg/embed"
-	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/stretchr/testify/require"
 )
 
@@ -53,16 +51,6 @@ func TestIssue34670QuotedTableRestore(t *testing.T) {
 	}
 	writer, writerCN := openCN(0)
 	restorer, restorerCN := openCN(1)
-
-	// The next statement on another CN can take a snapshot older than the
-	// preceding commit. Wait for logtail application before that statement,
-	// then check its result once so a wrong restore cannot pass on retry.
-	waitCrossCN := func(t *testing.T, from, to embed.ServiceOperator) {
-		t.Helper()
-		commitTS := from.RawService().(cnservice.Service).GetTxnClient().GetLatestCommitTS()
-		require.False(t, commitTS.IsEmpty())
-		testutils.WaitLogtailApplied(t, commitTS, to)
-	}
 
 	exec := func(t *testing.T, db *sql.DB, statement string) {
 		t.Helper()
