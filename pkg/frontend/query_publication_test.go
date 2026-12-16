@@ -729,7 +729,7 @@ func TestQueryPublicationCreateLockOrderAndTenantGroup(t *testing.T) {
 			defer admitStub.Reset()
 
 			stmts, err := mysql.Parse(ctx,
-				"create publication qp_order database sales query (select z.id, a.score from z_orders z join a_customers a on z.id = a.id) account reader_a", 1)
+				"create publication qp_order database sales query (select amount + 1, a.*, z.id as exported_id from z_orders z join a_customers a on z.id = a.id) account reader_a", 1)
 			require.NoError(t, err)
 			defer freeStatements(stmts)
 
@@ -1130,7 +1130,7 @@ func TestQueryPublicationReplayLockOrderAndPostBarrierVerification(t *testing.T)
 		restoredDBID = uint64(84)
 		snapshotTS   = int64(500)
 	)
-	runReplay := func(t *testing.T, unavailable bool, mutateOnAdmission func(map[string]*plan.TableDef)) (error, []string, []string) {
+	runReplay := func(t *testing.T, unavailable, mixedBatch bool, mutateOnAdmission func(map[string]*plan.TableDef)) (error, []string, []string) {
 		t.Helper()
 		ctrl := gomock.NewController(t)
 		historicalTables := map[string]*plan.TableDef{
@@ -1246,8 +1246,10 @@ func TestQueryPublicationReplayLockOrderAndPostBarrierVerification(t *testing.T)
 		baseBH.sql2result[dbSQL] = newMrsForRestoreStringRows([]string{"dat_id", "dat_type"}, [][]interface{}{{restoredDBID, ""}})
 		baseBH.sql2result["select 1 from mo_catalog.mo_columns where account_id = 0 and att_database = 'mo_catalog' and att_relname = 'mo_pubs' and attname = 'account_name'"] =
 			newMrsForRestoreStringRows([]string{"exists"}, [][]interface{}{{1}})
-		baseBH.sql2result[getSubsSql+fmt.Sprintf(" and pub_account_name = '%s' and pub_name = 'qp_replay'", accountName)] =
-			newMrsForPublicationColumns(nil, nil)
+		for _, name := range []string{"qp_replay", "qp_replay_table", "qp_replay_first"} {
+			baseBH.sql2result[getSubsSql+fmt.Sprintf(" and pub_account_name = '%s' and pub_name = '%s'", accountName, name)] =
+				newMrsForPublicationColumns(nil, nil)
+		}
 		bh := &queryPubTestBackExec{backgroundExecTest: baseBH, ses: ses}
 
 		dbLockStub := gostub.Stub(&lockPublicationDatabase, func(lockCtx context.Context, _ BackgroundExec, gotDB string, gotID uint64) (string, error) {
@@ -1293,12 +1295,29 @@ func TestQueryPublicationReplayLockOrderAndPostBarrierVerification(t *testing.T)
 			ScopePersisted:  true,
 			QueryDefinition: string(rawDef),
 		}
-		err = replayQueryPublication(ctx, bh, pub, snapshotTS)
+		var batch publicationReplayBatch
+		if mixedBatch {
+			tablePub := *pub
+			tablePub.PubName, tablePub.TablesStr = "qp_replay_table", pubsub.TableAll
+			tablePub.ScopeKind, tablePub.QueryDefinition = pubsub.PublicationScopeTables, ""
+			require.NoError(t, createPublicationFromRestoreInfo(ctx, bh, &tablePub, snapshotTS, nil, &batch))
+
+			firstQuery := *def
+			firstQuery.SQL = "select id from z_orders"
+			firstQuery.Sources, firstQuery.Columns = def.Sources[1:], def.Columns[:1]
+			firstRaw, err := pubsub.MarshalQueryPublication(&firstQuery)
+			require.NoError(t, err)
+			firstPub := *pub
+			firstPub.PubName, firstPub.QueryDefinition = "qp_replay_first", string(firstRaw)
+			require.NoError(t, createPublicationFromRestoreInfo(ctx, bh, &firstPub, snapshotTS, nil, &batch))
+		}
+		require.NoError(t, createPublicationFromRestoreInfo(ctx, bh, pub, snapshotTS, nil, &batch))
+		err = batch.write(ctx, bh)
 		return err, events, baseBH.executedSQLs
 	}
 
 	t.Run("active replay obeys strict sorted lock order", func(t *testing.T) {
-		err, events, _ := runReplay(t, false, nil)
+		err, events, _ := runReplay(t, false, false, nil)
 		require.NoError(t, err)
 		wantPrefix := []string{
 			"R:mo_account",
@@ -1314,8 +1333,23 @@ func TestQueryPublicationReplayLockOrderAndPostBarrierVerification(t *testing.T)
 		require.Contains(t, events[len(wantPrefix):len(events)-1], "rebind:z_orders")
 	})
 
+	t.Run("mixed publications lock all distinct sources before first admission", func(t *testing.T) {
+		err, events, _ := runReplay(t, false, true, nil)
+		require.NoError(t, err)
+		wantPrefix := []string{
+			"R:mo_account", "D-S:7:sales", // TABLE replay prepares before the queries.
+			"R:mo_account", "D-S:7:sales",
+			"R:mo_account", "D-S:7:sales",
+			"T-S:7:sales.a_customers", "T-S:7:sales.z_orders",
+			"A-S:0:mo_pubs", "write:mo_pubs",
+		}
+		require.Greater(t, len(events), len(wantPrefix))
+		require.Equal(t, wantPrefix, events[:len(wantPrefix)])
+		require.Equal(t, 3, strings.Count(strings.Join(events, ","), "write:mo_pubs"))
+	})
+
 	t.Run("post-barrier replaced source aborts without backward lock", func(t *testing.T) {
-		err, events, sqls := runReplay(t, false, func(tables map[string]*plan.TableDef) {
+		err, events, sqls := runReplay(t, false, false, func(tables map[string]*plan.TableDef) {
 			tables["z_orders"] = makeQueryPubOrdinaryTableDef(restoredDBID, 201, 999, "z_orders", makeQueryPubIntCol("id", 0))
 		})
 		require.ErrorContains(t, err, "restored query publication table was replaced")
@@ -1332,7 +1366,7 @@ func TestQueryPublicationReplayLockOrderAndPostBarrierVerification(t *testing.T)
 	})
 
 	t.Run("unavailable replay skips T-S and preserves R -> D-S -> A-S", func(t *testing.T) {
-		err, events, _ := runReplay(t, true, nil)
+		err, events, _ := runReplay(t, true, false, nil)
 		require.NoError(t, err)
 		require.Equal(t, []string{
 			"R:mo_account",

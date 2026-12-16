@@ -67,7 +67,7 @@ func TestCreatePublicationFromRestoreInfoPropagatesError(t *testing.T) {
 			bh.sql2err[getAccountIdNamesSql] = failure
 			pub := &pubsub.PubInfo{PubName: "p", DbName: "db", TablesStr: pubsub.TableAll, SubAccountsStr: accounts}
 			ctx := defines.AttachAccountId(t.Context(), sysAccountID)
-			require.ErrorIs(t, createPublicationFromRestoreInfo(ctx, bh, pub, 42, nil), failure)
+			require.ErrorIs(t, createPublicationFromRestoreInfo(ctx, bh, pub, 42, nil, nil), failure)
 			require.Equal(t, []string{getAccountIdNamesSql}, bh.executedSQLs, "replay must abort before any catalog write")
 		})
 	}
@@ -159,7 +159,7 @@ func TestPublicationReplayOmitsOnlyBulkSkippedTables(t *testing.T) {
 				insertion := errors.New("publication insertion reached")
 				bh.sql2err[want] = insertion
 				if tc.want == "" || tc.want == pubsub.TableAll {
-					require.ErrorIs(t, createPublicationFromRestoreInfo(ctx, bh, pub, 42, nil), insertion)
+					require.ErrorIs(t, createPublicationFromRestoreInfo(ctx, bh, pub, 42, nil, nil), insertion)
 				} else {
 					require.ErrorIs(t, createPublicationWithTableSelection(ctx, bh, statement, false, 1), insertion)
 				}
@@ -182,7 +182,7 @@ func TestPublicationReplayRequiresCaseModeForRetainedSelection(t *testing.T) {
 				{"ext-t", "BASE TABLE", catalog.SystemExternalRel, ""},
 			})
 			ctx := defines.AttachAccountId(t.Context(), sysAccountID)
-			require.ErrorContains(t, createPublicationFromRestoreInfo(ctx, bh, pub, 42, nil),
+			require.ErrorContains(t, createPublicationFromRestoreInfo(ctx, bh, pub, 42, nil, nil),
 				"session variable lower_case_table_names is unavailable")
 			require.Equal(t, []string{query}, bh.executedSQLs, "missing mode must fail before catalog writes")
 		})
@@ -234,6 +234,6 @@ func TestPublicationReplayPropagatesHistoricalTableError(t *testing.T) {
 	failure := errors.New("historical table metadata unavailable")
 	bh.sql2err[query] = failure
 	ctx := defines.AttachAccountId(t.Context(), sysAccountID)
-	require.ErrorIs(t, createPublicationFromRestoreInfo(ctx, bh, pub, 42, nil), failure)
+	require.ErrorIs(t, createPublicationFromRestoreInfo(ctx, bh, pub, 42, nil, nil), failure)
 	require.Equal(t, []string{query}, bh.executedSQLs, "failed historical lookup must abort before catalog writes")
 }

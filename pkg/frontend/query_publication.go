@@ -204,7 +204,7 @@ func verifyQueryPublicationForCreate(
 ) error {
 	rebindCtx := InitTxnCompilerContext(meta.DbName)
 	rebindCtx.SetExecCtx(&ExecCtx{reqCtx: ctx, ses: ses})
-	rebound, err := plan2.RebindQueryPublicationDefinition(rebindCtx, stmt, meta, nil, definition)
+	rebound, err := plan2.RebindQueryPublicationDefinition(rebindCtx, plan2.DeepCopySelect(stmt), meta, nil, definition)
 	if err != nil {
 		if isQueryPublicationSourceDriftError(ctx, err) {
 			return moerr.NewTxnNeedRetryWithDefChanged(ctx)
@@ -238,13 +238,17 @@ func verifyQueryPublicationForCreate(
 func verifyQueryPublicationForReplay(
 	ctx context.Context,
 	ses FeSession,
-	stmt *tree.Select,
 	meta *plan2.SubscriptionMeta,
 	expected *pubsub.QueryPublicationDefinition,
 ) error {
 	if expected == nil || expected.Unavailable {
 		return nil
 	}
+	stmt, err := plan2.ParseQueryPublicationSelect(ctx, expected)
+	if err != nil {
+		return err
+	}
+	defer stmt.Free()
 	rebindCtx := InitTxnCompilerContext(meta.DbName)
 	rebindCtx.SetExecCtx(&ExecCtx{reqCtx: ctx, ses: ses})
 	current, err := plan2.RebindQueryPublicationDefinition(rebindCtx, stmt, meta, nil, expected)

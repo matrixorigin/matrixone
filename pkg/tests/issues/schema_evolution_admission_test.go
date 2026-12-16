@@ -1220,6 +1220,8 @@ func TestQueryPublicationLockGroupAndOrder(t *testing.T) {
 			clean, stop := context.WithTimeout(context.Background(), 20*time.Second)
 			defer stop()
 			execSQLMaybe(t, clean, sysCN0, "drop publication if exists qp_sys_pub")
+			execSQLMaybe(t, clean, sysCN0, "drop publication if exists qp_sys_a_table")
+			execSQLMaybe(t, clean, sysCN0, "drop publication if exists qp_sys_z_peer")
 			execSQLMaybe(t, clean, sysCN0, "drop publication if exists qp_drop_race")
 			execSQLMaybe(t, clean, sysCN0, "drop snapshot if exists qp_sys_snap")
 			execSQLMaybe(t, clean, sysCN0, "drop database if exists qp_sys_db")
@@ -1398,30 +1400,78 @@ func TestQueryPublicationLockGroupAndOrder(t *testing.T) {
 			require.NoError(t, <-dropDone)
 			execSQLRequire(t, ctx, sysCN0, "drop publication qp_drop_race")
 
-			// Snapshot restore replay of QUERY PUBLICATION obeys R -> D-S -> T-S -> A-S.
+			// A TABLE publication and two QUERY publications over distinct sources
+			// share one snapshot restore transaction and one admission boundary.
+			execSQLRequire(t, ctx, sysCN0, "create table qp_sys_db.peer (id int primary key)")
+			execSQLRequire(t, ctx, sysCN0, "insert into qp_sys_db.peer values (11)")
+			execSQLRequire(t, ctx, sysCN0, "create publication qp_sys_a_table database qp_sys_db table src account qp_lock_sub1")
+			execSQLRequire(t, ctx, sysCN0, "create publication qp_sys_z_peer database qp_sys_db query (select id + 1 from peer) account qp_lock_sub1")
 			execSQLRequire(t, ctx, sysCN0, "create snapshot qp_sys_snap for database qp_sys_db")
 			execSQLRequire(t, ctx, sysCN0, "drop publication qp_sys_pub")
+			execSQLRequire(t, ctx, sysCN0, "drop publication qp_sys_a_table")
+			execSQLRequire(t, ctx, sysCN0, "drop publication qp_sys_z_peer")
+			execSQLRequire(t, ctx, sysCN0, "update qp_sys_db.peer set id = 99")
 
 			restoreAdmitTx, err := sysCN0.BeginTx(ctx, nil)
 			require.NoError(t, err)
 			defer restoreAdmitTx.Rollback()
 			require.NoError(t, restoreAdmitTx.QueryRowContext(ctx, catalog.SchemaEvolutionAdmissionSQL+" for update").Scan(&relID))
 
+			const restoreSQL = "restore database qp_sys_db {snapshot='qp_sys_snap'}"
+			restoreConn, err := sysCN1.Conn(ctx)
+			require.NoError(t, err)
+			defer restoreConn.Close()
+			var restoreID uint32
+			require.NoError(t, restoreConn.QueryRowContext(ctx, "select connection_id()").Scan(&restoreID))
+			restoreCtx, stopRestore := context.WithCancel(ctx)
+			defer stopRestore()
 			restoreDone := make(chan error, 1)
 			go func() {
-				_, restoreErr := sysCN1.ExecContext(ctx, "restore database qp_sys_db {snapshot='qp_sys_snap'}")
+				_, restoreErr := restoreConn.ExecContext(restoreCtx, restoreSQL)
 				restoreDone <- restoreErr
 			}()
 			require.Eventually(t, func() bool {
 				return lockKeyHasWaiterInGroup(cluster, catalog.System_Account, catalog.MO_TABLES_ID, admissionKey)
 			}, 15*time.Second, 10*time.Millisecond, "restore replay must wait on A-S")
+			execSQLRequire(t, ctx, sysCN1, fmt.Sprintf("kill query %d", restoreID))
+			select {
+			case restoreErr := <-restoreDone:
+				require.Error(t, restoreErr)
+			case <-time.After(15 * time.Second):
+				t.Fatal("KILL QUERY did not cancel the restore's admission wait")
+			}
 			require.NoError(t, restoreAdmitTx.Commit())
-			require.NoError(t, <-restoreDone)
 
-			var restoredCount int
+			var currentID, publicationCount int
+			require.NoError(t, sysCN0.QueryRowContext(ctx, "select id from qp_sys_db.peer").Scan(&currentID))
+			require.Equal(t, 99, currentID)
 			require.NoError(t, sysCN0.QueryRowContext(ctx,
-				"select count(*) from mo_catalog.mo_pubs where account_id = 0 and pub_name = 'qp_sys_pub'").Scan(&restoredCount))
-			require.Equal(t, 1, restoredCount)
+				"select count(*) from mo_catalog.mo_pubs where account_id = 0 and database_name = 'qp_sys_db'").Scan(&publicationCount))
+			require.Zero(t, publicationCount)
+
+			_, err = restoreConn.ExecContext(ctx, restoreSQL)
+			require.NoError(t, err)
+
+			rows, err := sysCN0.QueryContext(ctx,
+				"select pub_name, scope_kind from mo_catalog.mo_pubs where account_id = 0 and database_name = 'qp_sys_db' order by pub_name")
+			require.NoError(t, err)
+			defer rows.Close()
+			var publications []string
+			for rows.Next() {
+				var name string
+				var kind int
+				require.NoError(t, rows.Scan(&name, &kind))
+				publications = append(publications, fmt.Sprintf("%s:%d", name, kind))
+			}
+			require.NoError(t, rows.Err())
+			require.Equal(t, []string{"qp_sys_a_table:0", "qp_sys_pub:1", "qp_sys_z_peer:1"}, publications)
+
+			reader := connectAs(cn1, "qp_lock_sub1#admin")
+			execSQLRequire(t, ctx, reader, "create database qp_peer_sub from sys publication qp_sys_z_peer")
+			var got int
+			require.NoError(t, reader.QueryRowContext(ctx, "select * from qp_peer_sub.qp_sys_z_peer").Scan(&got))
+			require.Equal(t, 12, got)
+			execSQLRequire(t, ctx, reader, "drop database qp_peer_sub")
 		})
 	})
 }

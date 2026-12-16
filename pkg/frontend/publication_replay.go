@@ -12,8 +12,10 @@
 package frontend
 
 import (
+	"cmp"
 	"context"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -174,14 +176,56 @@ func publicationStatementForReplay(pub *pubsub.PubInfo) *tree.CreatePublication 
 		tree.NewAccountsSetOption(allAccounts, accounts, nil, nil), pub.Comment)
 }
 
+// A restore transaction prepares every publication's recipient and database
+// locks, then locks the union of QUERY sources before the first admission lock.
+type publicationReplayBatch struct {
+	sources []queryPublicationRestoreSource
+	writes  []func() error
+}
+
+func (batch *publicationReplayBatch) add(meta *plan2.SubscriptionMeta, def *pubsub.QueryPublicationDefinition, write func() error) {
+	if def != nil && !def.Unavailable {
+		for _, source := range def.Sources {
+			batch.sources = append(batch.sources, queryPublicationRestoreSource{
+				account: uint32(meta.AccountId), db: meta.DbName, table: source.Name,
+			})
+		}
+	}
+	batch.writes = append(batch.writes, write)
+}
+
+func (batch *publicationReplayBatch) write(ctx context.Context, bh BackgroundExec) error {
+	slices.SortFunc(batch.sources, func(a, b queryPublicationRestoreSource) int {
+		if a.account != b.account {
+			return cmp.Compare(a.account, b.account)
+		}
+		if a.db != b.db {
+			return strings.Compare(a.db, b.db)
+		}
+		return strings.Compare(a.table, b.table)
+	})
+	for _, source := range slices.Compact(batch.sources) {
+		sourceCtx := defines.AttachAccountId(ctx, source.account)
+		if err := lockQueryPublicationSourceRow(sourceCtx, bh, source.account, source.db, source.table); err != nil {
+			return err
+		}
+	}
+	for _, write := range batch.writes {
+		if err := write(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // createPublicationFromRestoreInfo keeps replay on the ordinary creation path,
 // including current database identity, historical principals and subscriber state.
-func createPublicationFromRestoreInfo(ctx context.Context, bh BackgroundExec, pub *pubsub.PubInfo, ts int64, omittedViews map[restoreObjectName]struct{}) error {
+func createPublicationFromRestoreInfo(ctx context.Context, bh BackgroundExec, pub *pubsub.PubInfo, ts int64, omittedViews map[restoreObjectName]struct{}, batch *publicationReplayBatch) error {
 	if pub.InvalidScope {
 		return moerr.NewInvalidInputf(ctx, "cannot restore publication %s with invalid scope", pub.PubName)
 	}
 	if pub.IsQuery() {
-		return replayQueryPublication(ctx, bh, pub, ts)
+		return replayQueryPublication(ctx, bh, pub, ts, batch)
 	}
 	replay, err := publicationInfoForBulkRestore(ctx, bh, pub, ts, omittedViews)
 	if err != nil {
@@ -196,7 +240,7 @@ func createPublicationFromRestoreInfo(ctx context.Context, bh BackgroundExec, pu
 			return err
 		}
 	}
-	return createPublicationWithTableSelection(ctx, bh, statement, replay.TablesStr == pubsub.TableAll, lowerCaseTableNames)
+	return preparePublicationCreate(ctx, bh, statement, replay.TablesStr == pubsub.TableAll, lowerCaseTableNames, batch, nil)
 }
 
 // publicationOmittedViews records only omissions confirmed by this restore's
@@ -262,10 +306,9 @@ type queryPublicationRestoreTarget struct {
 }
 
 type queryPublicationRestore struct {
-	needed           map[queryPublicationRestoreSource]struct{}
-	recreated        map[queryPublicationRestoreTarget]uint64
-	pitrPublications []*pubsub.PubInfo
-	deferPitr        bool
+	needed       map[queryPublicationRestoreSource]struct{}
+	recreated    map[queryPublicationRestoreTarget]uint64
+	pitrReplayDB bool
 }
 
 func trackQueryPublicationRestore(ctx context.Context) context.Context {
@@ -364,7 +407,7 @@ func recordQueryPublicationRestoreTable(ctx context.Context, bh BackgroundExec, 
 	state.recreated[queryPublicationRestoreTarget{source: source, target: target, db: tbl.dbName, table: tbl.tblName}] = relation.GetTableID(targetCtx)
 }
 
-func replayQueryPublication(ctx context.Context, bh BackgroundExec, pub *pubsub.PubInfo, ts int64) error {
+func replayQueryPublication(ctx context.Context, bh BackgroundExec, pub *pubsub.PubInfo, ts int64, batch *publicationReplayBatch) error {
 	fail := func() error {
 		return moerr.NewInvalidInputf(ctx, "cannot restore query publication %s: source identity or schema changed", pub.PubName)
 	}
@@ -399,7 +442,7 @@ func replayQueryPublication(ctx context.Context, bh BackgroundExec, pub *pubsub.
 			return checkErr
 		}
 		if available {
-			historical, bindErr := plan2.RebindQueryPublicationDefinition(tcc, selectStmt, historicalMeta, snapshot, definition)
+			historical, bindErr := plan2.RebindQueryPublicationDefinition(tcc, plan2.DeepCopySelect(selectStmt), historicalMeta, snapshot, definition)
 			if bindErr != nil {
 				return bindErr
 			}
@@ -444,7 +487,7 @@ func replayQueryPublication(ctx context.Context, bh BackgroundExec, pub *pubsub.
 	statement := publicationStatementForReplay(pub)
 	defer statement.Free()
 	statement.Query = selectStmt
-	return createPublicationWithTableSelection(ctx, bh, statement, false, restored.LowerCaseTableNames, restored)
+	return preparePublicationCreate(ctx, bh, statement, false, restored.LowerCaseTableNames, batch, restored)
 }
 
 // Missing historical objects and changed signatures are stale catalog state.

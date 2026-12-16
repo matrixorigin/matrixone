@@ -274,7 +274,14 @@ func createPublication(ctx context.Context, bh BackgroundExec, cp *tree.CreatePu
 // Public CREATE retains the omitted-TABLE-means-ALL contract. Restore also
 // admits an explicit empty selection left by DROP TABLE, without widening it
 // to ALL or bypassing the usual database/account checks and subscriber updates.
-func createPublicationWithTableSelection(ctx context.Context, bh BackgroundExec, cp *tree.CreatePublication, allTables bool, sessionLowerCaseTableNames int64, queryReplay ...*pubsub.QueryPublicationDefinition) (err error) {
+func createPublicationWithTableSelection(ctx context.Context, bh BackgroundExec, cp *tree.CreatePublication, allTables bool, sessionLowerCaseTableNames int64) error {
+	return preparePublicationCreate(ctx, bh, cp, allTables, sessionLowerCaseTableNames, nil, nil)
+}
+
+func preparePublicationCreate(
+	ctx context.Context, bh BackgroundExec, cp *tree.CreatePublication, allTables bool, sessionLowerCaseTableNames int64,
+	batch *publicationReplayBatch, queryReplay *pubsub.QueryPublicationDefinition,
+) (err error) {
 	var (
 		sql             string
 		dbId            uint64
@@ -453,11 +460,8 @@ func createPublicationWithTableSelection(ctx context.Context, bh BackgroundExec,
 			return moerr.NewInternalError(ctx, "query publication binding requires a SQL transaction")
 		}
 		queryMeta = &plan.SubscriptionMeta{Name: pubName, DbName: dbName, AccountId: int32(accountId), QueryDatabaseId: dbId}
-		if len(queryReplay) != 0 {
-			queryDef = queryReplay[0]
-			if queryDef == nil {
-				return moerr.NewInternalError(ctx, "query publication definition is missing")
-			}
+		if queryReplay != nil {
+			queryDef = queryReplay
 		} else {
 			binding := InitTxnCompilerContext(dbName)
 			binding.SetExecCtx(&ExecCtx{reqCtx: ctx, ses: querySes})
@@ -472,24 +476,46 @@ func createPublicationWithTableSelection(ctx context.Context, bh BackgroundExec,
 				}
 			}
 			var bindErr error
-			queryDef, bindErr = plan2.BuildQueryPublicationDefinition(binding, cp.Query, queryMeta, sessionLowerCaseTableNames, mode, divPrecision)
+			queryDef, bindErr = plan2.BuildQueryPublicationDefinition(binding, plan2.DeepCopySelect(cp.Query), queryMeta, sessionLowerCaseTableNames, mode, divPrecision)
 			if bindErr != nil {
 				return bindErr
 			}
 		}
-		if err = lockQueryPublicationSources(ctx, bh, queryMeta, queryDef); err != nil {
-			return err
-		}
 	}
 
+	ifNotExists := cp.IfNotExists
+	query := cp.Query
+	if queryReplay != nil {
+		// The replay verifier parses the frozen definition independently.
+		query = nil
+	}
+	finish := func() error {
+		return finishPublicationCreate(ctx, bh, ifNotExists, sql, accountId, accountName, pubName,
+			dbName, tablesStr, comment, subAccounts, accIdInfoMap, querySes, query, queryMeta, queryDef, queryReplay != nil)
+	}
+	if batch != nil {
+		batch.add(queryMeta, queryDef, finish)
+		return nil
+	}
+	if err = lockQueryPublicationSources(ctx, bh, queryMeta, queryDef); err != nil {
+		return err
+	}
+	return finish()
+}
+
+func finishPublicationCreate(
+	ctx context.Context, bh BackgroundExec, ifNotExists bool, sql string, accountId uint32,
+	accountName, pubName, dbName, tablesStr, comment string, subAccounts, accIdInfoMap map[int32]*pubsub.AccountInfo,
+	querySes FeSession, query *tree.Select, queryMeta *plan.SubscriptionMeta, queryDef *pubsub.QueryPublicationDefinition, replay bool,
+) (err error) {
 	if err = lockPublicationSchemaEvolution(ctx, bh); err != nil {
 		return err
 	}
 
-	if cp.Query != nil {
+	if queryDef != nil {
 		var encoded []byte
-		if len(queryReplay) != 0 {
-			if err = verifyQueryPublicationForReplay(ctx, querySes, cp.Query, queryMeta, queryDef); err != nil {
+		if replay {
+			if err = verifyQueryPublicationForReplay(ctx, querySes, queryMeta, queryDef); err != nil {
 				return err
 			}
 			encoded, err = pubsub.MarshalQueryPublication(queryDef)
@@ -500,7 +526,7 @@ func createPublicationWithTableSelection(ctx context.Context, bh BackgroundExec,
 				return moerr.NewInvalidInput(ctx, "query publication definition is too large")
 			}
 		} else {
-			if err = verifyQueryPublicationForCreate(ctx, querySes, cp.Query, queryMeta, queryDef); err != nil {
+			if err = verifyQueryPublicationForCreate(ctx, querySes, query, queryMeta, queryDef); err != nil {
 				return err
 			}
 			encoded, err = pubsub.MarshalNewQueryPublication(queryDef)
@@ -514,7 +540,7 @@ func createPublicationWithTableSelection(ctx context.Context, bh BackgroundExec,
 	}
 
 	if err = bh.Exec(defines.AttachAccountId(ctx, catalog.System_Account), sql); err != nil {
-		if cp.IfNotExists && moerr.IsMoErrCode(err, moerr.ErrDuplicateEntry) {
+		if ifNotExists && moerr.IsMoErrCode(err, moerr.ErrDuplicateEntry) {
 			return nil
 		}
 		return
