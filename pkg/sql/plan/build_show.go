@@ -1084,7 +1084,7 @@ func buildShowPlugins(stmt *tree.ShowTarget, ctx CompilerContext, isPrepareStmt 
 
 const showPluginsSQL = "SELECT `Name`, `Status`, `Type`, `Library`, `License` FROM (" +
 	"SELECT 'Tae' AS `Name`, 'ACTIVE' AS `Status`, 'STORAGE ENGINE' AS `Type`, " +
-	"CAST(NULL AS VARCHAR(64)) AS `Library`, 'GPL' AS `License` " +
+	"CAST(NULL AS VARCHAR(64)) AS `Library`, 'Apache 2.0' AS `License` " +
 	"UNION ALL SELECT 'mysql_native_password', 'ACTIVE', 'AUTHENTICATION', " +
 	"CAST(NULL AS VARCHAR(64)), 'GPL') AS `plugins`"
 
