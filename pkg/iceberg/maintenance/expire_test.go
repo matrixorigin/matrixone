@@ -147,49 +147,78 @@ func TestExpireSnapshotsPlannerAgeArithmeticDoesNotOverflow(t *testing.T) {
 }
 
 func TestExpireSnapshotsPlannerEnumeratesExpiredSnapshotFiles(t *testing.T) {
-	current := int64(4)
-	meta := expireMetadata(current)
-	manifestPath := "s3://warehouse/orders/metadata/manifest-1.avro"
-	dataPath := "s3://warehouse/orders/data/part-1.parquet"
-	manifestBytes, err := icebergmetadata.EncodeManifest([]api.ManifestEntry{{
-		Status:         api.ManifestEntryAdded,
-		SnapshotID:     1,
-		SequenceNumber: 0,
-		DataFile: api.DataFile{
-			Content:         api.DataFileContentData,
-			FilePath:        dataPath,
-			FileFormat:      "parquet",
-			RecordCount:     1,
-			FileSizeInBytes: 10,
-			SpecID:          0,
-			Partition:       map[string]any{"region": "ksa"},
-		},
-	}}, icebergmetadata.ManifestWriteOptions{
+	const (
+		expiredManifest = "s3://warehouse/orders/metadata/manifest-1.avro"
+		currentManifest = "s3://warehouse/orders/metadata/manifest-4.avro"
+		expiredData     = "s3://warehouse/orders/data/part-1.parquet"
+		sharedData      = "s3://warehouse/orders/data/shared-part.parquet"
+	)
+	for _, tc := range []struct {
+		name        string
+		currentData string
+		orphanData  []string
+	}{
+		{"expired_only", "s3://warehouse/orders/data/part-4.parquet", []string{expiredData, sharedData}},
+		{"shared_with_current", sharedData, []string{expiredData}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			meta := expireMetadata(4)
+			reader := expireObjectReader{objects: make(map[string][]byte)}
+			for i, snapshot := range meta.Snapshots {
+				var manifests []api.ManifestFile
+				switch i {
+				case 0:
+					manifests = []api.ManifestFile{writeExpireTestManifest(t, reader, meta, snapshot, expiredManifest, expiredData, sharedData)}
+				case 3:
+					manifests = []api.ManifestFile{writeExpireTestManifest(t, reader, meta, snapshot, currentManifest, tc.currentData)}
+				}
+				manifestList, err := icebergmetadata.EncodeManifestList(manifests, icebergmetadata.ManifestListWriteOptions{FormatVersion: 2, SnapshotID: snapshot.SnapshotID})
+				require.NoError(t, err)
+				reader.objects[snapshot.ManifestList] = manifestList
+			}
+
+			plan, err := (ExpireSnapshotsPlanner{
+				Loader: MaintenanceTableMetadataLoaderFunc(func(context.Context, Request) (*api.TableMetadata, error) {
+					return meta, nil
+				}),
+				ObjectReader: reader,
+				Now:          func() time.Time { return time.Date(2026, 1, 5, 0, 0, 0, 0, time.UTC) },
+			}).BuildMaintenanceCommit(t.Context(), expireRequest("older_than=2026-01-04 00:00:00,retain_last=3"))
+			require.NoError(t, err)
+			require.Equal(t, []api.CommitUpdate{{Type: "remove-snapshots", SnapshotIDs: []int64{1}}}, plan.Attempt.Updates)
+			wantOrphans := append([]string{meta.Snapshots[0].ManifestList, expiredManifest}, tc.orphanData...)
+			require.ElementsMatch(t, wantOrphans, plan.PostCommitOrphans)
+			require.Equal(t, uint64(len(wantOrphans)), plan.RemovedFileCount)
+		})
+	}
+}
+
+func writeExpireTestManifest(t *testing.T, reader expireObjectReader, meta *api.TableMetadata, snapshot api.Snapshot, manifestPath string, dataPaths ...string) api.ManifestFile {
+	t.Helper()
+	entries := make([]api.ManifestEntry, 0, len(dataPaths))
+	for _, dataPath := range dataPaths {
+		entries = append(entries, api.ManifestEntry{
+			Status:     api.ManifestEntryAdded,
+			SnapshotID: snapshot.SnapshotID,
+			DataFile: api.DataFile{
+				Content:         api.DataFileContentData,
+				FilePath:        dataPath,
+				FileFormat:      "parquet",
+				RecordCount:     1,
+				FileSizeInBytes: 10,
+				Partition:       map[string]any{"region": "ksa"},
+			},
+		})
+	}
+	manifestBytes, err := icebergmetadata.EncodeManifest(entries, icebergmetadata.ManifestWriteOptions{
 		FormatVersion: 2,
 		Schema:        meta.Schemas[0],
 		PartitionSpec: meta.PartitionSpecs[0],
 		Content:       api.ManifestContentData,
 	})
 	require.NoError(t, err)
-	manifestListBytes, err := icebergmetadata.EncodeManifestList([]api.ManifestFile{{
-		Path:            manifestPath,
-		Length:          int64(len(manifestBytes)),
-		PartitionSpecID: 0,
-		Content:         api.ManifestContentData,
-	}}, icebergmetadata.ManifestListWriteOptions{FormatVersion: 2, SnapshotID: 1})
-	require.NoError(t, err)
-	reader := expireObjectReader{objects: map[string][]byte{
-		meta.Snapshots[0].ManifestList: manifestListBytes,
-		manifestPath:                   manifestBytes,
-	}}
-
-	plan, err := (ExpireSnapshotsPlanner{
-		Loader:       MaintenanceTableMetadataLoaderFunc(func(ctx context.Context, req Request) (*api.TableMetadata, error) { return meta, nil }),
-		ObjectReader: reader,
-	}).BuildMaintenanceCommit(context.Background(), expireRequest("older_than=2026-01-04 00:00:00,retain_last=3"))
-	require.NoError(t, err)
-	require.Equal(t, uint64(3), plan.RemovedFileCount)
-	require.ElementsMatch(t, []string{meta.Snapshots[0].ManifestList, manifestPath, dataPath}, plan.PostCommitOrphans)
+	reader.objects[manifestPath] = manifestBytes
+	return api.ManifestFile{Path: manifestPath, Length: int64(len(manifestBytes)), Content: api.ManifestContentData}
 }
 
 func TestExpireSnapshotsPlannerHonorsTableRetentionProperties(t *testing.T) {
