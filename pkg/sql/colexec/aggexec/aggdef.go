@@ -15,8 +15,12 @@
 package aggexec
 
 import (
+	"bytes"
+	"context"
+	"encoding/binary"
 	"io"
 
+	"github.com/matrixorigin/matrixone/pkg/common/arenaskl"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -42,7 +46,9 @@ type AggregateDef struct {
 	Step StepFunc
 	// Combine folds src group srcOffset+i into dst group groups[i]-1
 	// (GroupNotMatched skips). It must leave src unchanged; dst and src may
-	// be the same States.
+	// be the same States. Nil, for a definition whose state is not SavedArgs:
+	// its states do not merge, so it runs in one stage and its executor does
+	// not spill (CanMerge).
 	Combine CombineFunc
 	// Final appends the result of each group of one state chunk to out, in
 	// group order, growing out through out.MPool(). A nil Final means state
@@ -55,6 +61,14 @@ type AggregateDef struct {
 	// Runtime is what the executor holds for the aggregate outside its
 	// groups. Nil: nothing.
 	Runtime AggRuntime
+
+	// ReserveFill and ReserveMerge, with VarlenaGrowth GrowthReserved,
+	// reserve through States.ReserveArea the bytes Step and Combine will
+	// add to the varlena state columns for the same call. The executor calls
+	// them under an allocation account, before Step and Combine, which must
+	// then not fail for want of memory.
+	ReserveFill  func(s *States, offset int, groups []uint64, args []*vector.Vector) error
+	ReserveMerge func(dst *States, groups []uint64, src *States, srcOffset int) error
 
 	// Kernels are faster forms of Step for particular calls.
 	Kernels AggregateKernels
@@ -106,6 +120,13 @@ const (
 	// time a row or a partial state reaches the group. Before that the
 	// group has none, which is its empty state.
 	StateObject
+	// StateSavedArgs: each group's argument rows, kept by the executor and
+	// read by Final (States.SavedRows, States.EachSaved). Rows with a NULL
+	// argument are not kept; under DISTINCT a group keeps each distinct
+	// argument once. It is the definition's only state column, and its
+	// Combine is the executor's: a group takes the rows of the groups merged
+	// into it. Step, when given, checks the rows and calls States.Save.
+	StateSavedArgs
 )
 
 // StateColumn is one column of an aggregate's per-group state.
@@ -116,6 +137,16 @@ type StateColumn struct {
 	Kind StateKind
 	// Object describes an Object column.
 	Object *ObjectSpec
+	// Encode, on a SavedArgs column, makes the entry each row saves in place
+	// of its arguments; the Step is SaveEncoded. The column then keeps every
+	// row, NULLs included, in input order, and leaves DISTINCT to Final
+	// (States.Distinct). Nil: the column saves the arguments.
+	Encode SavedEncoder
+	// EncodeDistinct, with Encode, says whether under DISTINCT the executor
+	// keeps each distinct entry once instead, in the order of their first
+	// rows and with those rows' tags (RowEncoder.Tag, EachSavedTagged). The
+	// executor asks when it is built and again after Configure.
+	EncodeDistinct func() bool
 }
 
 // AggObject is the state of one group in an Object column: a sketch, a
@@ -148,6 +179,17 @@ type AggRuntime interface {
 	// Size is the number of bytes the runtime retains.
 	Size() int64
 	Free()
+}
+
+// AggSpiller is an AggRuntime that may move its executor's saved arguments
+// to disk, for an executor whose result no partial state carries on (the
+// group operator's last stage, a window). The executor calls Grown after
+// each batch it takes, and refuses to save a state, or merge from one, that
+// Spilled; its Sync, before Flush, may move the rest to disk too.
+type AggSpiller interface {
+	AggRuntime
+	Grown(s *States) error
+	Spilled() bool
 }
 
 // batchGroups numbers the groups of a preflight's batch in the order they
@@ -208,6 +250,10 @@ const (
 	// the column by at most the bytes of those values. Replaced values stay
 	// in the area until the executor compacts it.
 	GrowthArgBytes
+	// GrowthReserved: the definition's ReserveFill and ReserveMerge reserve
+	// what Step and Combine add to its varlena state columns, which are
+	// among its first three.
+	GrowthReserved
 )
 
 // AggregateProps are the properties of an aggregate the executor needs.
@@ -246,6 +292,23 @@ type FinalFunc func(s *States, chunk int, out *vector.Vector) error
 // per row.
 type States struct {
 	ae *aggExec
+	// ctx is the context of the Flush running, for a Final to stop on.
+	ctx context.Context
+	// encode is the SavedArgs column's Encode, and distinct the query's
+	// DISTINCT, which such a column leaves to Final.
+	encode   SavedEncoder
+	distinct bool
+	// varlena lists the varlena state columns.
+	varlena []int
+}
+
+// Context is, during Final, the context of the Flush: a long Final checks
+// it now and then.
+func (s *States) Context() context.Context {
+	if s.ctx == nil {
+		return context.Background()
+	}
+	return s.ctx
 }
 
 // Pos returns the chunk and the row in that chunk of a zero-based group.
@@ -302,6 +365,92 @@ func (s *States) PeekObject(chunk, row int) AggObject {
 		return obj
 	}
 	return nil
+}
+
+// Save keeps the argument rows of Step's call in their groups, for a
+// SavedArgs column.
+func (s *States) Save(offset int, groups []uint64, args []*vector.Vector) error {
+	return s.ae.batchFillArgs(offset, groups, args, s.ae.isDistinct)
+}
+
+// SavedRows returns the number of argument rows row of chunk keeps.
+func (s *States) SavedRows(chunk, row int) int {
+	return int(s.ae.state[chunk].argCnt[row])
+}
+
+// EachSaved calls fn with each argument row row of chunk keeps: in the order
+// they arrived, or under DISTINCT in no particular order. One argument is its
+// raw bytes (vector.GetRawBytesAt); several are each a 4-byte big-endian
+// length and the bytes (SplitSaved). The bytes are valid only during the
+// call.
+func (s *States) EachSaved(chunk, row int, fn func(arg []byte) error) error {
+	info := &s.ae.aggInfo
+	if info.preserveDistinctInputOrder {
+		return s.EachSavedTagged(chunk, row, func(entry []byte, _ uint64) error {
+			return fn(entry)
+		})
+	}
+	return s.ae.state[chunk].iterWithValue(uint16(row), func(k, value []byte) error {
+		return fn(aggPayloadFromKeyValue(info, k, value))
+	})
+}
+
+// SaveArgs is the Step of a SavedArgs definition that checks nothing.
+func SaveArgs(s *States, offset int, groups []uint64, args []*vector.Vector) error {
+	return s.Save(offset, groups, args)
+}
+
+// SplitSaved returns the arguments of a saved row of several arguments, in
+// args; it fails when row does not hold len(args) of them.
+func SplitSaved(row []byte, args [][]byte) error {
+	for i := range args {
+		if len(row) < 4 {
+			return moerr.NewInternalErrorNoCtx("aggregate has an invalid saved row")
+		}
+		n := binary.BigEndian.Uint32(row)
+		if uint64(n) > uint64(len(row)-4) {
+			return moerr.NewInternalErrorNoCtx("aggregate has an invalid saved row")
+		}
+		args[i], row = row[4:4+n], row[4+n:]
+	}
+	if len(row) != 0 {
+		return moerr.NewInternalErrorNoCtx("aggregate has an invalid saved row")
+	}
+	return nil
+}
+
+// emptyArgArenaSize is the arena size of an empty skiplist: its head and
+// tail nodes.
+var emptyArgArenaSize = int64(arenaskl.NewSkiplist(
+	arenaskl.NewArena(make([]byte, 4096)), bytes.Compare).Size())
+
+// savedBytes is the memory the saved arguments take. An empty chunk counts
+// nothing, so many empty chunks do not look like saved arguments.
+func (s *States) savedBytes() int64 {
+	var n int64
+	for i := range s.ae.state {
+		st := &s.ae.state[i]
+		n += st.denseVals.size()
+		if st.argSkl != nil {
+			n += max(int64(st.argSkl.Arena().Size())-emptyArgArenaSize, 0)
+		}
+	}
+	return n
+}
+
+// clearSaved drops every group's saved arguments, keeping the groups.
+func (s *States) clearSaved() error {
+	n := s.ae.GetNumGroups()
+	s.ae.Free()
+	return s.ae.GroupGrow(n)
+}
+
+// ReserveArea reserves, in a ReserveFill or ReserveMerge, room in the
+// varlena state columns for the values a call will store: value(col, i) is
+// the value it stores in column col of group groups[i] (a group number as in
+// Step's groups), or nil.
+func (s *States) ReserveArea(groups []uint64, value func(col, i int) ([]byte, error)) error {
+	return s.ae.reserveVarlena(s.varlena, groups, value)
 }
 
 // Scratch returns n bytes of the executor's scratch buffer, growing it when

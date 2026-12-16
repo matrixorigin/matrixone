@@ -522,6 +522,11 @@ func handleShowTableStatus(ses *Session, execCtx *ExecCtx, stmt *tree.ShowTableS
 
 	dbName := stmt.DbName
 	if subMeta != nil {
+		if subMeta.QueryDefinition != "" {
+			// There are no source statistics or physical relations in this
+			// namespace. The planner's physical table-status query is empty.
+			return nil
+		}
 		dbName = subMeta.DbName
 		ctx = context.WithValue(ctx, defines.TenantIDKey{}, uint32(subMeta.AccountId))
 	}
@@ -2729,6 +2734,9 @@ func writeExplainResult(
 	query := exPlan.GetQuery()
 	if query == nil {
 		return moerr.NewNotSupported(reqCtx, "the sql query plan does not support explain.")
+	}
+	if len(query.GetQueryPublicationReferences()) != 0 {
+		return moerr.NewNotSupported(reqCtx, "EXPLAIN for a query publication")
 	}
 	if err := plan2.CheckDMLRewriteExplain(reqCtx, query); err != nil {
 		return err
@@ -6404,13 +6412,14 @@ func executeStmtWithIncrStmt(ses FeSession,
 }
 
 func rebuildStaleCachedStatements(ses FeSession, execCtx *ExecCtx) (err error) {
-	// Evict this stale entry before rebuilding so a successful replan replaces
-	// it instead of paying the validation/rebuild cost forever.
+	// Retire the generation without freeing ASTs borrowed by the active
+	// request. A successful replan replaces it; the next lookup removes it
+	// after an aborted reparse.
 	if cause := context.Cause(execCtx.reqCtx); cause != nil {
 		return cause
 	}
 	if session, ok := ses.(*Session); ok {
-		session.removeCachedPlan(execCtx.input.getHash())
+		session.retireCachedPlan(execCtx.input.getHash())
 	}
 
 	stmts, err := parseSql(execCtx, ses.GetMySQLParser())
@@ -7613,6 +7622,13 @@ func checkNodeCanCache(p *plan2.Plan) bool {
 	if q, ok := p.Plan.(*plan2.Plan_Query); ok {
 		if q.Query.GetHasForeignKeyAction() || !planReuse(false, p, ordinaryPlanGeneration).reusable {
 			return false
+		}
+		for _, dep := range q.Query.GetCatalogDependencies() {
+			// These bind-time mappings may change independently of the
+			// table version, including when view expansion removes the scan.
+			if dep.GetSubscriptionName() != "" || dep.GetSnapshot().GetExtraInfo().GetName() != "" {
+				return false
+			}
 		}
 		for _, node := range q.Query.Nodes {
 			if node.NotCacheable {

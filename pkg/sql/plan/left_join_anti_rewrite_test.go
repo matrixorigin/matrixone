@@ -51,6 +51,31 @@ func TestLeftJoinNullFilterRollbackHintKeepsLeftJoin(t *testing.T) {
 	require.False(t, reachableLeftAntiPlanHasJoinType(query, planpb.Node_ANTI), query.String())
 }
 
+func TestLeftJoinNullFilterRetainedPredicateVolatility(t *testing.T) {
+	for _, test := range []struct {
+		name      string
+		predicate string
+		wantAnti  bool
+	}{
+		{name: "nonvolatile control", predicate: "n.n_nationkey > 0", wantAnti: true},
+		{name: "volatile predicate", predicate: "rand() < 0.5"},
+		{name: "nested volatile predicate", predicate: "rand() + 1 < 1.5"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			logicalPlan, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, `
+				select n.n_nationkey
+				from nation n
+				left join region r on n.n_regionkey = r.r_regionkey
+				where `+test.predicate+` and r.r_regionkey is null`)
+			require.NoError(t, err)
+
+			query := logicalPlan.GetQuery()
+			require.Equal(t, test.wantAnti, reachableLeftAntiPlanHasJoinType(query, planpb.Node_ANTI), query.String())
+			require.Equal(t, !test.wantAnti, reachableLeftAntiPlanHasJoinType(query, planpb.Node_LEFT), query.String())
+		})
+	}
+}
+
 func TestLeftJoinNullFilterAntiRewriteFailsClosed(t *testing.T) {
 	tests := []struct {
 		name string

@@ -32,7 +32,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/perfcounter"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
-	"github.com/matrixorigin/matrixone/pkg/sql/colexec/group"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/productl2"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/runtimefilter"
 	"github.com/matrixorigin/matrixone/pkg/sql/internal/materialized"
@@ -150,6 +149,7 @@ type Source struct {
 	BlockFilterList []*plan.Expr //from node.BlockFilterList, use for range
 	// nil means not initialized; non-nil empty means this execution admitted no block filters.
 	remoteBlockFilters []*plan.Expr
+	allowReplayFilter  bool
 	node               *plan.Node
 	// indexSearchScanTemplate retains the immutable prepared-plan expressions.
 	// Each execution folds a fresh copy into node.IndexSearchScan.
@@ -208,8 +208,6 @@ type Scope struct {
 	// StarCountOnly: when true, aggOptimize took the single-starcount fast path.
 	// buildReaders should return EmptyReaders and no data should flow.
 	StarCountOnly bool
-	// StarCountMergeGroup: set when StarCountOnly is true; resetForReuse clears its PartialResults.
-	StarCountMergeGroup *group.MergeGroup
 
 	Plan *plan.Plan
 	// DataSource stores information about data source.
@@ -443,6 +441,7 @@ type Compile struct {
 	// written back into the canonical logical plan.
 	loadUniqueIndexPromotion      *loadUniqueIndexPromotionState
 	loadUniqueIndexPromotionOwner bool
+	loadPromotionRangeRetry       *loadPromotionCSVRange
 
 	// Lazy scopes may register folds while another scope evaluates block filters.
 	// Protect both the registry and its mutable executors for the whole operation.

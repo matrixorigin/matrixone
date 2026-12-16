@@ -786,6 +786,8 @@ func remapDbInTableExpr(te tree.TableExpr, remap remapDbContext) {
 		remapDbInTableExpr(t.Right, remap)
 	case *tree.ParenTableExpr:
 		remapDbInTableExpr(t.Expr, remap)
+	case *tree.UnpivotTableExpr:
+		remapDbInTableExpr(t.Source, remap)
 	case *tree.Select:
 		remapDbInSelect(t, remap)
 	case *tree.ParenSelect:
@@ -1054,6 +1056,8 @@ func remapDbInExpr(expr tree.Expr, remap remapDbContext) {
 		remapDbInExpr(e.Expr, remap)
 	case *tree.VarExpr:
 		remapDbInExpr(e.Expr, remap)
+	case *tree.ValueOf:
+		remapDbInExpr(e.Call, remap)
 	case *tree.FuncExpr:
 		if name, ok := e.Func.FunctionReference.(*tree.UnresolvedName); ok {
 			if remap.collectFunctionName != nil {

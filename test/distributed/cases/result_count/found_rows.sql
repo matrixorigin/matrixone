@@ -147,4 +147,41 @@ select id from t order by id limit 2;
 select * from missing_found_rows_table;
 select found_rows() as after_error;
 
+-- SHOW WARNINGS and SHOW ERRORS inspect diagnostics; they do not replace the
+-- preceding SELECT's FOUND_ROWS value in either the session or the request proc.
+create table diagnostic_found_rows(id int primary key);
+insert into diagnostic_found_rows values (1), (2), (3), (4);
+
+select sql_calc_found_rows id from diagnostic_found_rows order by id limit 2;
+show warnings;
+select found_rows() as after_show_warnings;
+
+select sql_calc_found_rows id from diagnostic_found_rows order by id limit 2;
+show errors;
+select found_rows() as after_show_errors;
+
+select sql_calc_found_rows id from diagnostic_found_rows order by id limit 2;
+select 1 as normal_intermediate;
+select found_rows() as after_normal_intermediate;
+
+select sql_calc_found_rows id from diagnostic_found_rows order by id limit 2;
+select found_rows() as without_diagnostics;
+
+prepare ps_diagnostic_found_rows from 'select sql_calc_found_rows id from diagnostic_found_rows order by id limit 2';
+execute ps_diagnostic_found_rows;
+show warnings;
+select found_rows() as after_prepared_show_warnings;
+deallocate prepare ps_diagnostic_found_rows;
+
+-- Non-empty diagnostics retain their contents and leave FOUND_ROWS unchanged.
+select sql_calc_found_rows id from diagnostic_found_rows order by id limit 2;
+insert ignore into diagnostic_found_rows values (1);
+show warnings;
+select found_rows() as after_warning_content;
+
+select sql_calc_found_rows id from diagnostic_found_rows order by id limit 2;
+insert into diagnostic_found_rows values (1);
+show errors;
+select found_rows() as after_error_content;
+
 drop database found_rows_regression;

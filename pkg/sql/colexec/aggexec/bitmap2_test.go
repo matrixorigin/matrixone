@@ -566,19 +566,21 @@ func TestBitmapConstructExec(t *testing.T) {
 
 	t.Run("MarshalNilState", func(t *testing.T) {
 		for _, tc := range []struct {
-			name string
-			save func(*groupAggExec, *bytes.Buffer) error
+			name     string
+			transfer func(exec, restored *groupAggExec)
 		}{
 			{
-				name: "chunk",
-				save: func(exec *groupAggExec, buf *bytes.Buffer) error {
-					return exec.SaveIntermediateResultOfChunk(0, buf)
+				name: "partial",
+				transfer: func(exec, restored *groupAggExec) {
+					transferPartial(t, exec, 0, restored, mp)
 				},
 			},
 			{
 				name: "flags",
-				save: func(exec *groupAggExec, buf *bytes.Buffer) error {
-					return exec.SaveIntermediateResult(2, [][]uint8{{1, 1}}, buf)
+				transfer: func(exec, restored *groupAggExec) {
+					buf := bytes.NewBuffer(make([]byte, 0, common.MiB))
+					require.NoError(t, exec.SaveIntermediateResult(2, [][]uint8{{1, 1}}, buf))
+					require.NoError(t, restored.UnmarshalFromReader(bytes.NewReader(buf.Bytes()), mp))
 				},
 			},
 		} {
@@ -591,9 +593,7 @@ func TestBitmapConstructExec(t *testing.T) {
 				require.NoError(t, exec.GroupGrow(2))
 				require.NoError(t, exec.BatchFill(0, []uint64{1, 2}, []*vector.Vector{vec}))
 
-				buf := bytes.NewBuffer(make([]byte, 0, common.MiB))
-				require.NoError(t, tc.save(exec, buf))
-				require.NoError(t, restored.UnmarshalFromReader(bytes.NewReader(buf.Bytes()), mp))
+				tc.transfer(exec, restored)
 
 				results, err := restored.Flush()
 				require.NoError(t, err)
@@ -631,23 +631,10 @@ func TestBitmapConstructExec(t *testing.T) {
 		require.NoError(t, execa1.BulkFill(0, []*vector.Vector{vec1}))
 		require.NoError(t, execa2.BulkFill(0, []*vector.Vector{vec2}))
 
-		buf1 := bytes.NewBuffer(make([]byte, 0, common.MiB))
-		buf2 := bytes.NewBuffer(make([]byte, 0, common.MiB))
+		transferPartial(t, execa1, 0, execb1, mp)
+		transferPartial(t, execa2, 0, execb2, mp)
 
-		err := execa1.SaveIntermediateResultOfChunk(0, buf1)
-		require.NoError(t, err)
-		err = execa2.SaveIntermediateResultOfChunk(0, buf2)
-		require.NoError(t, err)
-
-		r1 := bytes.NewReader(buf1.Bytes())
-		r2 := bytes.NewReader(buf2.Bytes())
-
-		err = execb1.UnmarshalFromReader(r1, mp)
-		require.NoError(t, err)
-		err = execb2.UnmarshalFromReader(r2, mp)
-		require.NoError(t, err)
-
-		execb1.BatchMerge(execb2, 0, []uint64{1})
+		require.NoError(t, execb1.BatchMerge(execb2, 0, []uint64{1}))
 		results, err := execb1.Flush()
 		require.NoError(t, err)
 		require.Len(t, results, 1)
@@ -671,12 +658,8 @@ func TestBitmapConstructExec(t *testing.T) {
 		require.NoError(t, exec.BatchFill(0, []uint64{1, 1, 1, 1, 1, 1, 1, 1, 1, 1}, []*vector.Vector{vec1}))
 		require.NoError(t, exec.BatchFill(0, []uint64{3, 3, 3, 3, 3, 3, 3, 3, 3, 3}, []*vector.Vector{vec2}))
 
-		buf := bytes.NewBuffer(make([]byte, 0, common.MiB))
-		require.NoError(t, exec.SaveIntermediateResultOfChunk(0, buf))
-
 		execb := testBitmapExec(t, mp, AggIdOfBitmapConstruct, types.T_uint64.ToType())
-		r := bytes.NewReader(buf.Bytes())
-		require.NoError(t, execb.UnmarshalFromReader(r, mp))
+		transferPartial(t, exec, 0, execb, mp)
 
 		results, err := execb.Flush()
 		require.NoError(t, err)
@@ -780,7 +763,7 @@ func TestBitmapConstructPropagatesMpoolFailure(t *testing.T) {
 	require.Zero(t, mp.CurrNB())
 }
 
-func TestBitmapConstructSaveIntermediateResultOfChunkMinimal(t *testing.T) {
+func TestBitmapConstructPartialColumnsMinimal(t *testing.T) {
 	mp := mpool.MustNewZero()
 	vec := testutil.NewUInt64Vector(
 		1,
@@ -795,11 +778,15 @@ func TestBitmapConstructSaveIntermediateResultOfChunkMinimal(t *testing.T) {
 	require.NoError(t, exec.GroupGrow(1))
 	require.NoError(t, exec.BatchFill(0, []uint64{1}, []*vector.Vector{vec}))
 
-	var buf bytes.Buffer
-	require.NoError(t, exec.SaveIntermediateResultOfChunk(0, &buf))
+	cols := partialColumns(t, exec, 0, mp)
+	object := cols[len(cols)-1]
+	require.Equal(t, 1, object.Length())
+	require.False(t, object.IsNull(0))
+	freeVecs(cols, mp)
 
 	vec.Free(mp)
 	exec.Free()
+	require.Zero(t, mp.CurrNB())
 }
 
 func TestAggStateObjectErrorPaths(t *testing.T) {

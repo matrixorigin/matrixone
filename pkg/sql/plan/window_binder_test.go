@@ -79,6 +79,12 @@ func (b *stubWindowBinder) mysqlSpecialOrderKey(expr *planpb.Expr, typ *planpb.T
 	return makeMySQLSpecialOrderKey(b.GetContext(), expr, typ)
 }
 
+func (b *stubWindowBinder) isUdaCall(string) (bool, error) { return false, nil }
+
+func (b *stubWindowBinder) bindUdaCall(name string, _ *tree.FuncExpr, _ int32) (*planpb.Expr, error) {
+	return nil, moerr.NewInternalErrorNoCtxf("%s is not an aggregate", name)
+}
+
 func (b *stubWindowBinder) GetContext() context.Context {
 	return context.Background()
 }
@@ -697,6 +703,10 @@ func TestHasWindowFrameParamTraversesExpressionForms(t *testing.T) {
 		{
 			name: "case",
 			expr: tree.NewCaseExpr(nil, []*tree.When{tree.NewWhen(literal(), param())}, literal()),
+		},
+		{
+			name: "value of a call",
+			expr: tree.NewValueOfIndex(&tree.FuncExpr{Func: tree.FuncName2ResolvableFunctionReference(tree.NewUnresolvedColName("f")), Exprs: tree.Exprs{param()}}, 1),
 		},
 	}
 

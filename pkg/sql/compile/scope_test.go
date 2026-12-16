@@ -45,6 +45,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/pb/pipeline"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/pb/txn"
 	"github.com/matrixorigin/matrixone/pkg/perfcounter"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/aggexec"
@@ -1505,10 +1506,10 @@ func TestCompileExternScanParallelReadWrite(t *testing.T) {
 	filePath := fmt.Sprintf("%s/../../../test/distributed/resources/load_data/parallel_1.txt", GetFilePath())
 	filePath = path.Clean("/" + filePath)
 	fileSize := []int64{int64(colexec.WriteS3Threshold) * 2}
-	_, err := testCompile.compileExternScanParallelReadWrite(n, param, []string{filePath}, fileSize, true)
+	_, err := testCompile.compileExternScanParallelReadWrite(n, param, []string{filePath}, fileSize, true, -1)
 	require.NoError(t, err)
 	param.Strict = false
-	ss, err := testCompile.compileExternScanParallelReadWrite(n, param, []string{filePath}, fileSize, false)
+	ss, err := testCompile.compileExternScanParallelReadWrite(n, param, []string{filePath}, fileSize, false, -1)
 	require.NoError(t, err)
 	// This fixture is shorter than the nominal split, so the fast probe
 	// reaches EOF. The compiler must pass on only the remaining whole range.
@@ -1516,10 +1517,10 @@ func TestCompileExternScanParallelReadWrite(t *testing.T) {
 	ext := ss[0].RootOp.(*external.External)
 	require.Equal(t, []int64{0, -1}, ext.Es.FileOffsetTotal[0].Offset)
 	fileSize = []int64{int64(colexec.WriteS3Threshold) * 3}
-	_, err = testCompile.compileExternScanParallelReadWrite(n, param, []string{filePath}, fileSize, false)
+	_, err = testCompile.compileExternScanParallelReadWrite(n, param, []string{filePath}, fileSize, false, -1)
 	require.NoError(t, err)
 	fileSize = []int64{int64(colexec.WriteS3Threshold) * 8}
-	ss, err = testCompile.compileExternScanParallelReadWrite(n, param, []string{filePath}, fileSize, false)
+	ss, err = testCompile.compileExternScanParallelReadWrite(n, param, []string{filePath}, fileSize, false, -1)
 	require.NoError(t, err)
 	require.Len(t, ss, 2)
 	require.Equal(t, []int64{0, -1}, ss[0].RootOp.(*external.External).Es.FileOffsetTotal[0].Offset)
@@ -1528,7 +1529,7 @@ func TestCompileExternScanParallelReadWrite(t *testing.T) {
 	// Compressed files should not be split for parallel read.
 	gzPath := fmt.Sprintf("%s/../../../test/distributed/resources/load_data/parallel_1.txt.gz", GetFilePath())
 	gzPath = path.Clean("/" + gzPath)
-	_, err = testCompile.compileExternScanParallelReadWrite(n, param, []string{gzPath}, fileSize, false)
+	_, err = testCompile.compileExternScanParallelReadWrite(n, param, []string{gzPath}, fileSize, false, -1)
 	require.Error(t, err)
 }
 
@@ -1553,7 +1554,7 @@ func TestCompileExternScanParallelReadWriteRejectsParquet(t *testing.T) {
 		ExternScan: &plan.ExternScan{},
 	}
 
-	_, err := testCompile.compileExternScanParallelReadWrite(n, param, []string{"test.parq"}, []int64{int64(colexec.WriteS3Threshold) * 2}, true)
+	_, err := testCompile.compileExternScanParallelReadWrite(n, param, []string{"test.parq"}, []int64{int64(colexec.WriteS3Threshold) * 2}, true, -1)
 	require.Error(t, err)
 	require.True(t, moerr.IsMoErrCode(err, moerr.ErrInternal))
 	require.Contains(t, err.Error(), "parquet load cannot use byte-offset parallel read")
@@ -3525,6 +3526,45 @@ func TestWaitForRuntimeFiltersPreservesUniqueJoinKeyPayloadForVectorScan(t *test
 	require.Nil(t, filters[0].expr)
 	require.Equal(t, filter, filters[0].filter)
 	require.Equal(t, uint64(1), filters[0].card)
+}
+
+func TestIVFFlatPreservesMembershipBuildFailure(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	board := message.NewMessageBoard()
+	defer board.Reset()
+	proc.SetMessageBoard(board)
+	ctrl := gomock.NewController(t)
+	op := mock_frontend.NewMockTxnOperator(ctrl)
+	op.EXPECT().Txn().Return(txn.TxnMeta{}).AnyTimes()
+	proc.Base.TxnOperator = op
+	proc.Base.SessionInfo.StorageEngine = mock_frontend.NewMockEngine(ctrl)
+	spec := &plan.RuntimeFilterSpec{Tag: 110, UseMembershipFilter: true}
+	build := hashbuild.NewArgument()
+	defer build.Release()
+	build.JoinMapTag = 111
+	build.RuntimeFilterSpec = spec
+	cause := moerr.NewResourceExhaustedf(proc.Ctx, "hash build memory budget exceeded")
+	build.Reset(proc, true, cause)
+	defer build.Free(proc, true, cause)
+	scan := &plan.IndexSearchScan{
+		Index:       &plan.IndexDef{IndexAlgo: "ivfflat"},
+		SourceTable: &plan.ObjectRef{},
+		QueryPayload: &plan.Expr{
+			Typ: plan.Type{Id: int32(types.T_array_float32), Width: 2},
+			Expr: &plan.Expr_Lit{Lit: &plan.Literal{
+				Value: &plan.Literal_VecVal{VecVal: string(types.ArrayToBytes([]float32{1, 2}))},
+			}},
+		},
+		CandidateLimit: plan2.MakePlan2Uint64ConstExprWithType(1),
+	}
+	scope := &Scope{Proc: proc, DataSource: &Source{
+		RuntimeFilterSpecs: []*plan.RuntimeFilterSpec{spec},
+		node:               &plan.Node{NodeType: plan.Node_INDEX_SEARCH_SCAN, IndexSearchScan: scan},
+	}}
+	readers, _, err := scope.buildReaders(&Compile{proc: proc})
+	require.Empty(t, readers)
+	require.EqualError(t, err, cause.Error())
+	require.True(t, moerr.IsMoErrCode(err, cause.ErrorCode()))
 }
 
 func TestWaitForRuntimeFiltersRejectsPassForRequiredFilter(t *testing.T) {

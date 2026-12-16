@@ -115,6 +115,10 @@ type TableChangeStream struct {
 	originalError   error         // Original error that triggered retry (preserved during retries)
 	originalErrType string        // Type of original error (for error type consistency check)
 
+	// BEGIN retry budget for the current source checkpoint, owned by Run.
+	beginBusyFrom  types.TS
+	beginBusyCount int
+
 	// Observability
 	progressTracker *ProgressTracker
 
@@ -606,6 +610,20 @@ func (s *TableChangeStream) Run(ctx context.Context, ar *ActiveRoutine) {
 					s.retryable = false
 				}
 			}
+			var beginBusy *targetBeginBusyError
+			beginBusyExhausted := false
+			if s.retryable && errors.As(err, &beginBusy) {
+				// Consecutive-error counters control backoff. A different
+				// transient error cannot replenish the BEGIN retry budget.
+				s.beginBusyCount++
+				beginBusyExhausted = s.beginBusyCount > s.maxRetryCount
+				if beginBusyExhausted {
+					// A replacement reader must not restart the exhausted budget.
+					s.retryable = false
+					s.originalError = err
+					s.originalErrType = targetBeginBusyErrorType
+				}
+			}
 			retryable := s.retryable
 			retryCount := s.retryCount
 			nextRetryDelay := s.nextRetryDelay
@@ -661,12 +679,19 @@ func (s *TableChangeStream) Run(ctx context.Context, ar *ActiveRoutine) {
 
 				// Record retry exhaustion
 				tableLabel := s.tableInfo.String()
-				if retryCount > s.maxRetryCount {
+				if beginBusyExhausted || retryCount > s.maxRetryCount {
 					v2.CdcTableStreamRetryCounter.WithLabelValues(tableLabel, errType, "exhausted").Inc()
 				} else {
 					v2.CdcTableStreamRetryCounter.WithLabelValues(tableLabel, errType, "failed").Inc()
 				}
 				return
+			}
+
+			if tracker := s.txnManager.GetTracker(); tracker != nil && !tracker.hasBegin &&
+				errors.Is(err, s.sinker.Error()) {
+				// A failed BEGIN never marked the tracker active, so cleanup had
+				// no rollback to clear the sink's error before the next attempt.
+				s.sinker.ClearError()
 			}
 
 			// Apply exponential backoff: wait before next retry
@@ -1118,6 +1143,16 @@ func (s *TableChangeStream) isAuxiliaryError(err error, errType string) bool {
 
 // determineRetryable determines if an error is retryable based on error type and context
 func (s *TableChangeStream) determineRetryable(err error) bool {
+	if cdcBackendErrorCode(err) == moerr.ErrAllCNServersBusy &&
+		!IsRetryableOwnerFenceError(err) && !IsRetryableTargetLockError(err) &&
+		!IsRetryableConnectionError(err) {
+		// The existing durable snapshot epoch makes replay safe even after
+		// earlier split groups have committed. Busy errors from DML, guards
+		// or COMMIT have no BEGIN marker and remain terminal.
+		var beginBusy *targetBeginBusyError
+		return !errors.Is(err, context.Canceled) && !IsOwnerFenceLostError(err) &&
+			errors.As(err, &beginBusy)
+	}
 	if retryable, classified := ClassifyRetryableError(err); classified {
 		return retryable
 	}
@@ -1193,6 +1228,8 @@ func (s *TableChangeStream) determineRetryable(err error) bool {
 	return false
 }
 
+const targetBeginBusyErrorType = "target_begin_busy"
+
 // classifyErrorType classifies error into categories for different retry strategies
 func (s *TableChangeStream) classifyErrorType(err error) string {
 	if err == nil {
@@ -1203,6 +1240,11 @@ func (s *TableChangeStream) classifyErrorType(err error) string {
 	}
 	if IsRetryableOwnerFenceError(err) {
 		return "owner_check"
+	}
+
+	var beginBusy *targetBeginBusyError
+	if errors.As(err, &beginBusy) {
+		return targetBeginBusyErrorType
 	}
 
 	errMsg := err.Error()
@@ -1360,6 +1402,11 @@ func (s *TableChangeStream) processWithTxn(
 		}
 	}
 
+	if !fromTs.Equal(&s.beginBusyFrom) {
+		s.beginBusyFrom = fromTs
+		s.beginBusyCount = 0
+	}
+
 	// Check if reached end time
 	if !s.endTs.IsEmpty() && fromTs.GE(&s.endTs) {
 		logutil.Info(
@@ -1448,7 +1495,12 @@ func (s *TableChangeStream) processWithTxn(
 
 	// Collect changes
 	start := time.Now()
-	changesHandle, err := CollectChanges(ctx, rel, fromTs, toTs, s.mp)
+	// The sink may have committed this range before its durable watermark update
+	// was published. On a replay, the sink can already hold an INSERT that is
+	// followed by a DELETE in this range, so keep the trailing tombstone instead
+	// of coalescing both changes away.
+	changesCtx := engine.WithCollectChangesKeepTrailingDeletes(ctx)
+	changesHandle, err := CollectChanges(changesCtx, rel, fromTs, toTs, s.mp)
 	v2.CdcReadDurationHistogram.Observe(time.Since(start).Seconds())
 	if err != nil {
 		s.progressTracker.EndRound(false, err)

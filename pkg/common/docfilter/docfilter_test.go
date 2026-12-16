@@ -40,9 +40,14 @@ func buildIntVec[T int8 | int16 | int32 | int64 | uint8 | uint16 | uint32 | uint
 	t *testing.T, mp *mpool.MPool, typ types.Type, vals []T, nullRows map[int]bool,
 ) *vector.Vector {
 	v := vector.NewVec(typ, mp)
-	for i, val := range vals {
-		require.NoError(t, vector.AppendFixed(v, val, nullRows[i], mp))
+	var nulls []bool
+	if len(nullRows) > 0 {
+		nulls = make([]bool, len(vals))
+		for i := range vals {
+			nulls[i] = nullRows[i]
+		}
 	}
+	require.NoError(t, vector.AppendFixedList(v, vals, nulls, mp))
 	return v
 }
 

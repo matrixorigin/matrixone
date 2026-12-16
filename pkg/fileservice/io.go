@@ -96,6 +96,40 @@ func (r *exactSizeReader) Read(data []byte) (int, error) {
 	return n, err
 }
 
+// Consumers such as io.ReadFull may discard an error accompanying the last byte.
+type errorRecordingReader struct {
+	io.Reader
+	err error
+}
+
+func (r *errorRecordingReader) Read(p []byte) (int, error) {
+	if r.err != nil {
+		return 0, r.err
+	}
+	n, err := r.Reader.Read(p)
+	if err != nil && err != io.EOF {
+		r.err = err
+	}
+	return n, err
+}
+
+type errorRecordingWriter struct {
+	io.Writer
+	err error
+}
+
+func (w *errorRecordingWriter) Write(p []byte) (int, error) {
+	if w.err != nil {
+		return 0, w.err
+	}
+	n, err := w.Writer.Write(p)
+	if n != len(p) && err == nil {
+		err = io.ErrShortWrite
+	}
+	w.err = err
+	return n, err
+}
+
 type writeCloser struct {
 	w         io.Writer
 	closeFunc func() error

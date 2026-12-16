@@ -19,6 +19,7 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
@@ -224,4 +225,28 @@ func TestTxnTableDelegateSourceCommitTS(t *testing.T) {
 	combined.combined.tbl = &combinedTxnTable{}
 	_, err = combined.SourceCommitTS(context.Background(), types.TS{})
 	require.Error(t, err)
+}
+
+// Views and property graphs have no logtail, so no read path may subscribe to
+// them. The engine here has no push client: a subscription would panic.
+func TestCatalogOnlyRelationsDoNotSubscribe(t *testing.T) {
+	for _, kind := range []string{"v", "V", catalog.SystemGraphRel} {
+		t.Run(kind, func(t *testing.T) {
+			tbl, proc := newViewPathTxnTable(t)
+			tbl.proc.Store(proc)
+			tbl.getTxn().tableOps = newTableOps()
+			tbl.relKind = kind
+
+			state, err := tbl.getPartitionState(t.Context())
+			require.NoError(t, err)
+			require.Zero(t, state.ApproxDataObjectsNum())
+
+			stats, err := tbl.Stats(t.Context(), true)
+			require.NoError(t, err)
+			require.Nil(t, stats)
+		})
+	}
+	for _, kind := range []string{"", catalog.SystemOrdinaryRel, catalog.SystemIndexRel, catalog.SystemSequenceRel, catalog.SystemExternalRel} {
+		require.False(t, catalog.IsCatalogOnlyRelation(kind), kind)
+	}
 }

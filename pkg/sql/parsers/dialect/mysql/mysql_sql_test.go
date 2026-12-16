@@ -189,6 +189,45 @@ func TestPythonFunctionOptions(t *testing.T) {
 	require.ErrorContains(t, sqlOptions.(*tree.CreateFunction).Valid(), "require LANGUAGE PYTHON")
 }
 
+func TestCreateFunctionReturnsTable(t *testing.T) {
+	sql := "create function db1.f (n int) returns table(a int, b varchar(10), c decimal(12,2)) language sql as 'select 1, 2, 3'"
+	stmt, err := ParseOne(context.Background(), sql, 1)
+	require.NoError(t, err)
+	defer stmt.Free()
+	create := stmt.(*tree.CreateFunction)
+	require.True(t, create.ReturnType.IsTable())
+	require.Len(t, create.ReturnType.Columns, 3)
+	require.Equal(t, tree.Identifier("b"), create.ReturnType.Columns[1].Name)
+	require.NoError(t, create.Valid())
+	formatted := tree.String(stmt, dialect.MYSQL)
+	require.Equal(t, "create function db1.f (n int) returns table (a int, b varchar(10), c decimal(12, 2)) language sql as 'select 1, 2, 3'", formatted)
+	reparsed, err := ParseOne(context.Background(), formatted, 1)
+	require.NoError(t, err)
+	defer reparsed.Free()
+	require.Equal(t, formatted, tree.String(reparsed, dialect.MYSQL))
+
+	for _, tc := range []struct{ sql, err string }{
+		{"create function f () returns table(a int, A int) language sql as 'select 1, 2'", "duplicate column name"},
+		{"create function f () returns table(a int) language starlark as 'def main(): return 1'", "RETURNS TABLE with LANGUAGE starlark"},
+	} {
+		stmt, err := ParseOne(context.Background(), tc.sql, 1)
+		require.NoError(t, err, tc.sql)
+		require.ErrorContains(t, stmt.(*tree.CreateFunction).Valid(), tc.err, tc.sql)
+		stmt.Free()
+	}
+	_, err = ParseOne(context.Background(), "create function f () returns table() language sql as 'select 1'", 1)
+	require.Error(t, err)
+
+	// A table function call may name its database.
+	call, err := ParseOne(context.Background(), "select * from db1.f(1, 2) t", 1)
+	require.NoError(t, err)
+	defer call.Free()
+	tf := call.(*tree.Select).Select.(*tree.SelectClause).From.Tables[0].(*tree.JoinTableExpr).Left.(*tree.AliasedTableExpr).Expr.(*tree.TableFunction)
+	require.Equal(t, "db1", tf.Database())
+	require.Equal(t, "f", tf.Id())
+	require.Equal(t, "select * from db1.f(1, 2) as t", tree.String(call, dialect.MYSQL))
+}
+
 func TestStarlarkFunctionLanguage(t *testing.T) {
 	// LANGUAGE takes an identifier or a string, in any case.
 	for _, lang := range []string{"starlark", "'starlark'", "'StarLark'", "STARLARK"} {
@@ -5394,8 +5433,7 @@ var (
 			input: "create snapshot snapshot_01 for database db1",
 		},
 		{
-			input:  "create snapshot snapshot_01 for table db1 t1",
-			output: "create snapshot snapshot_01 for table db1.t1",
+			input: "create snapshot snapshot_01 for table db1 t1",
 		},
 		{
 			input:  "select * from t1 {as of timestamp '2019-01-01 00:00:00'}",
@@ -7943,6 +7981,21 @@ func TestEmptyRadixLiteralDeparseRoundTrip(t *testing.T) {
 			num := cast.Expr.(*tree.NumVal)
 			require.Equal(t, tc.valType, num.ValType)
 			require.Equal(t, text, tree.StringWithOpts(reparsed, dialect.MYSQL, tree.WithSingleQuoteString()))
+		})
+	}
+}
+
+func TestUnpivotKeywordPreservesIdentifierUses(t *testing.T) {
+	for _, sql := range []string{
+		"select unpivot from unpivot",
+		"select unpivot.c from t unpivot",
+		"select unpivot(1)",
+	} {
+		t.Run(sql, func(t *testing.T) {
+			stmt, err := ParseOne(t.Context(), sql, 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+			require.IsType(t, &tree.Select{}, stmt)
 		})
 	}
 }

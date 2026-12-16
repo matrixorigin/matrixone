@@ -469,6 +469,20 @@ func collectCloneRoutineReferences(
 	isFunction bool,
 ) (cloneRoutineReferences, cloneRoutineDependencyStatus, error) {
 	references := newCloneRoutineReferences()
+	if strings.EqualFold(lang, plan2.UdaLanguage) {
+		// An aggregate names each UDF it calls by database and name.
+		body, err := plan2.DecodeUdaBody(body)
+		if err != nil {
+			return references, cloneRoutineDependenciesUninspectable, err
+		}
+		body.References(func(_ string, ref *plan2.UdaFuncRef) bool {
+			references.functions[cloneRoutineFamilyKey(
+				cloneRoutineFunctionKind, ref.Db, ref.Name, lowerCaseTableNames,
+			)] = struct{}{}
+			return true
+		})
+		return references, cloneRoutineDependenciesInspected, nil
+	}
 	if !strings.EqualFold(lang, string(tree.SQL)) {
 		if isFunction {
 			// Non-SQL UDFs are persisted as opaque bodies. Imported packages are
@@ -593,6 +607,9 @@ func collectCloneDatabaseSource(
 		return source, err
 	}
 	if subMeta != nil {
+		if subMeta.QueryDefinition != "" {
+			return source, moerr.NewNotSupported(ctx, "cloning a query publication database")
+		}
 		srcDBName = subMeta.DbName
 		if snapshot != nil {
 			copy := *snapshot
@@ -800,7 +817,54 @@ func getUserDefinedFunctionInfos(
 			dbName:   dbName,
 		}
 	}
+	if err = fillTableUdfReturnDescriptors(ctx, bh, snapshot, dbName, functions); err != nil {
+		return nil, err
+	}
 	return functions, nil
+}
+
+// fillTableUdfReturnDescriptors copies the columns of table functions, which
+// only their return_descriptor holds. It reads that column only when the
+// database has a table function: tenants that predate the revision catalog
+// lack it.
+func fillTableUdfReturnDescriptors(
+	ctx context.Context,
+	bh BackgroundExec,
+	snapshot *plan.Snapshot,
+	dbName string,
+	functions []userDefinedFunctionDefinition,
+) error {
+	if !slices.ContainsFunc(functions, func(f userDefinedFunctionDefinition) bool {
+		return plan2.IsTableUdfRetType(f.retType)
+	}) {
+		return nil
+	}
+	queryCtx := ctx
+	sourceSnapshot := ""
+	if snapshot != nil {
+		if snapshot.TS != nil {
+			sourceSnapshot = moTimestampSQL(*snapshot.TS)
+		}
+		if snapshot.Tenant != nil {
+			queryCtx = defines.AttachAccountId(queryCtx, snapshot.Tenant.TenantID)
+		}
+	}
+	rows, err := getStringColsList(queryCtx, bh, fmt.Sprintf(
+		"select name, args, return_descriptor from mo_catalog.mo_user_defined_function%s where db = %s and retType like 'TABLE(%%'",
+		sourceSnapshot, quoteSQLStringLiteral(dbName)), 0, 1, 2)
+	if err != nil {
+		return err
+	}
+	descriptors := make(map[[2]string]string, len(rows))
+	for _, row := range rows {
+		descriptors[[2]string{row[0], row[1]}] = row[2]
+	}
+	for i := range functions {
+		if plan2.IsTableUdfRetType(functions[i].retType) {
+			functions[i].returnDescriptor = descriptors[[2]string{functions[i].name, functions[i].args}]
+		}
+	}
+	return nil
 }
 
 func getStoredProcedureInfos(
@@ -1022,6 +1086,14 @@ func rewriteCloneUserDefinedFunctionBodies(
 ) ([]userDefinedFunctionDefinition, error) {
 	rewritten := slices.Clone(functions)
 	for i := range rewritten {
+		if strings.EqualFold(rewritten[i].lang, plan2.UdaLanguage) {
+			body, err := rewriteCloneUdaBody(rewritten[i].body, srcDBName, dstDBName, lowerCaseTableNames)
+			if err != nil {
+				return nil, err
+			}
+			rewritten[i].body = body
+			continue
+		}
 		if !strings.EqualFold(rewritten[i].lang, string(tree.SQL)) {
 			continue
 		}
@@ -1039,6 +1111,27 @@ func rewriteCloneUserDefinedFunctionBodies(
 		rewritten[i].body = body
 	}
 	return rewritten, nil
+}
+
+// rewriteCloneUdaBody points an aggregate's calls of the source database's
+// UDFs at the target database's copies.
+func rewriteCloneUdaBody(raw, srcDBName, dstDBName string, lowerCaseTableNames int64) (string, error) {
+	body, err := plan2.DecodeUdaBody(raw)
+	if err != nil {
+		return "", err
+	}
+	src := tree.NewCStr(srcDBName, lowerCaseTableNames).Compare()
+	changed := false
+	body.References(func(_ string, ref *plan2.UdaFuncRef) bool {
+		if tree.NewCStr(ref.Db, lowerCaseTableNames).Compare() == src {
+			ref.Db, changed = dstDBName, true
+		}
+		return true
+	})
+	if !changed {
+		return raw, nil
+	}
+	return plan2.EncodeUdaBody(body)
 }
 
 func rewriteCloneSQLFunctionBody(
@@ -1059,7 +1152,7 @@ func rewriteCloneSQLFunctionBody(
 	if nullOnNonFinite {
 		rewritten = function.EncodeSQLUdfBody(rewritten)
 	}
-	return function.EncodeSQLRadixBody(rewritten, magnitude), nil
+	return function.WithSQLReturnsOf(body, function.EncodeSQLRadixBody(rewritten, magnitude)), nil
 }
 
 func rewriteCloneSQLRoutineBody(

@@ -172,8 +172,13 @@ func TestStrictParallelProofRanges(t *testing.T) {
 			ctx, cancel := context.WithTimeout(p.Ctx, 10*time.Second)
 			defer cancel()
 			p.Ctx = ctx
-			got, err := ReadFileOffset(p, 3, size, cols)
+			got, proof, err := ReadFileOffsetWithProof(p, 3, size, cols, nil)
 			require.NoError(t, err)
+			if tc.fallback {
+				require.Nil(t, proof, "sequential replay produces the same number of ranges")
+			} else {
+				require.NotNil(t, proof)
+			}
 			require.Equal(t, want, got)
 			requireStrictRangesEqual(t, p, tc.data, got)
 			require.Empty(t, ordinary.stages)
@@ -198,6 +203,230 @@ func TestStrictParallelProofRanges(t *testing.T) {
 				require.Equal(t, []int64{baselineStarts[0], baselineStarts[2]}, unbounded)
 				require.Equal(t, 2, windows)
 			}
+		})
+	}
+}
+
+func TestStrictParallelProofReuse(t *testing.T) {
+	allowStrictProofTestWorkers(t)
+	data := strictProofTestCSV()
+	cols := strictTextCols(2)
+	const header = int64(len(strictProofTestHeader))
+	for _, start := range []int64{0, header} {
+		name := "without IGNORE"
+		if start != 0 {
+			name = "with IGNORE"
+		}
+		t.Run(name, func(t *testing.T) {
+			p, _, first := strictProofTestParam(t, data, start)
+			ranges, proof, err := ReadFileOffsetWithProof(p, 3, int64(len(data)), cols, nil)
+			require.NoError(t, err)
+			require.NotNil(t, proof)
+			require.Len(t, ranges, 6)
+			first.requireClosed(t)
+			want := append([]int64(nil), ranges...)
+			ranges[1]++
+
+			p, ordinary, retry := strictProofTestParam(t, data, start)
+			got, replacement, err := ReadFileOffsetWithProof(p, 3, int64(len(data)), cols, proof)
+			require.NoError(t, err)
+			require.Nil(t, replacement)
+			require.Equal(t, want, got)
+			require.Empty(t, ordinary.stages)
+			require.Equal(t, 2, retry.heads)
+			require.Len(t, retry.reads, 1)
+			require.Zero(t, retry.reads[0].start)
+			wantSize := int64(1)
+			if start != 0 {
+				wantSize = strictProofStartLimit
+			}
+			require.Equal(t, wantSize, retry.reads[0].size)
+			retry.requireClosed(t)
+		})
+	}
+}
+
+func TestStrictParallelProofReuseRevalidatesInputs(t *testing.T) {
+	allowStrictProofTestWorkers(t)
+	data := strictProofTestCSV()
+	size := int64(len(data))
+	p, _, _ := strictProofTestParam(t, data, 0)
+	cols := strictTextCols(2)
+	_, proof, err := ReadFileOffsetWithProof(p, 3, size, cols, nil)
+	require.NoError(t, err)
+	require.NotNil(t, proof)
+
+	t.Run("reader count", func(t *testing.T) {
+		p, _, retry := strictProofTestParam(t, data, 0)
+		got, _, err := ReadFileOffsetWithProof(p, 2, size, cols, proof)
+		require.NoError(t, err)
+		require.Len(t, got, 4)
+		require.Greater(t, len(retry.reads), 1)
+		retry.requireClosed(t)
+	})
+
+	t.Run("column metadata is captured by value", func(t *testing.T) {
+		p, _, retry := strictProofTestParam(t, data, 0)
+		cols[0].Typ.Width++
+		got, _, err := ReadFileOffsetWithProof(p, 3, size, cols, proof)
+		require.NoError(t, err)
+		require.Len(t, got, 6)
+		require.Greater(t, len(retry.reads), 1)
+		retry.requireClosed(t)
+	})
+}
+
+func TestStrictParallelProofReuseRevalidatesObject(t *testing.T) {
+	allowStrictProofTestWorkers(t)
+	data := strictProofTestCSV()
+	size, cols := int64(len(data)), strictTextCols(2)
+	p, _, first := strictProofTestParam(t, data, 0)
+	first.identity.VersionID = ""
+	want, proof, err := ReadFileOffsetWithProof(p, 3, size, cols, nil)
+	require.NoError(t, err)
+	require.NotNil(t, proof)
+
+	t.Run("same-size current object between generations", func(t *testing.T) {
+		row := strings.Repeat("y", 255) + "|42\n"
+		body := strings.Repeat(row, (len(data)-len(strictProofTestHeader)-4)/len(row))
+		replacement := strictProofTestHeader + body + strings.Repeat("z", len(data)-len(strictProofTestHeader)-len(body)-3) + "|42"
+		p, ordinary, retry := strictProofTestParam(t, replacement, 0)
+		retry.identity.ETag = `"etag-2"`
+		got, nextProof, err := ReadFileOffsetWithProof(p, 3, size, cols, proof)
+		require.NoError(t, err)
+		require.Nil(t, nextProof)
+		require.NotEqual(t, want, got)
+		requireStrictRangesEqual(t, p, replacement, got)
+		require.Empty(t, ordinary.stages)
+		require.Equal(t, 2, retry.heads)
+		require.Greater(t, len(retry.reads), 1)
+		retry.requireClosed(t)
+	})
+
+	t.Run("same ETag with a new version in initial HEAD", func(t *testing.T) {
+		p, ordinary, retry := strictProofTestParam(t, data, 0)
+		got, _, err := ReadFileOffsetWithProof(p, 3, size, cols, proof)
+		require.NoError(t, err)
+		require.Equal(t, want, got)
+		require.Empty(t, ordinary.stages)
+		require.Equal(t, 2, retry.heads)
+		require.Greater(t, len(retry.reads), 1)
+		retry.requireClosed(t)
+	})
+
+	t.Run("same ETag gains a version in final HEAD", func(t *testing.T) {
+		p, ordinary, retry := strictProofTestParam(t, data, 0)
+		retry.identity.VersionID = ""
+		retry.head = func(n int) (fileservice.ObjectIdentity, error) {
+			i := retry.identity
+			if n == 2 {
+				i.VersionID = "appeared"
+			}
+			return i, nil
+		}
+		got, _, err := ReadFileOffsetWithProof(p, 3, size, cols, proof)
+		require.ErrorIs(t, err, fileservice.ErrObjectChanged)
+		require.Nil(t, got)
+		require.Empty(t, ordinary.stages)
+		require.Equal(t, 2, retry.heads)
+		require.Len(t, retry.reads, 1)
+		retry.requireClosed(t)
+	})
+
+	t.Run("capture declines a version appearing in final HEAD", func(t *testing.T) {
+		p, ordinary, fs := strictProofTestParam(t, data, 0)
+		fs.identity.VersionID = ""
+		fs.head = func(n int) (fileservice.ObjectIdentity, error) {
+			i := fs.identity
+			if n == 2 {
+				i.VersionID = "appeared"
+			}
+			return i, nil
+		}
+		got, newProof, err := ReadFileOffsetWithProof(p, 3, size, cols, nil)
+		require.NoError(t, err)
+		require.Nil(t, newProof)
+		require.Equal(t, want, got)
+		require.Empty(t, ordinary.stages)
+		require.Equal(t, 2, fs.heads)
+		fs.requireClosed(t)
+	})
+}
+
+func TestStrictParallelProofReuseConditionalProbe(t *testing.T) {
+	allowStrictProofTestWorkers(t)
+	data := strictProofTestCSV()
+	size, cols := int64(len(data)), strictTextCols(2)
+	p, _, _ := strictProofTestParam(t, data, 0)
+	want, proof, err := ReadFileOffsetWithProof(p, 3, size, cols, nil)
+	require.NoError(t, err)
+	require.NotNil(t, proof)
+	fault := errors.New("transient read error")
+	for _, tc := range []struct {
+		name         string
+		openErr      error
+		readErr      error
+		finalHeadErr error
+		wantErr      error
+		wantOrdinary bool
+		wantHeads    int
+		wantReplay   bool
+		cancel       bool
+	}{
+		{name: "body with unsupported open", openErr: moerr.NewNotSupportedNoCtx("If-Match"), wantOrdinary: true, wantHeads: 1},
+		{name: "body with object change", openErr: fileservice.ErrObjectChanged, wantErr: fileservice.ErrObjectChanged, wantHeads: 1},
+		{name: "generation error with last byte", readErr: fileservice.ErrObjectChanged, wantErr: fileservice.ErrObjectChanged, wantHeads: 1},
+		{name: "transient error with last byte", readErr: fault, wantReplay: true, wantHeads: 2},
+		{name: "inconclusive final HEAD", finalHeadErr: fault, wantOrdinary: true, wantHeads: 2},
+		{name: "cancellation precedes observed change", openErr: fileservice.ErrObjectChanged, cancel: true, wantErr: context.Canceled, wantHeads: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, ordinary, retry := strictProofTestParam(t, data, 0)
+			ctx, cancel := context.WithCancel(p.Ctx)
+			defer cancel()
+			p.Ctx = ctx
+			retry.configure = func(_ context.Context, call strictProofTestRead) error {
+				if call.size != 1 {
+					return nil
+				}
+				if tc.cancel {
+					cancel()
+				}
+				if tc.readErr != nil {
+					call.reader.Reader = boundaryReadFunc(func(p []byte) (int, error) {
+						p[0] = 'x'
+						return 1, tc.readErr
+					})
+				}
+				return tc.openErr
+			}
+			retry.head = func(n int) (fileservice.ObjectIdentity, error) {
+				if n == 2 && tc.finalHeadErr != nil {
+					return fileservice.ObjectIdentity{}, tc.finalHeadErr
+				}
+				return retry.identity, nil
+			}
+			got, nextProof, err := ReadFileOffsetWithProof(p, 3, size, cols, proof)
+			require.Nil(t, nextProof)
+			if tc.wantErr != nil {
+				require.ErrorIs(t, err, tc.wantErr)
+				require.Nil(t, got)
+			} else {
+				require.NoError(t, err)
+				require.Equal(t, want, got)
+			}
+			if tc.wantOrdinary {
+				require.NotEmpty(t, ordinary.stages)
+			} else {
+				require.Empty(t, ordinary.stages)
+			}
+			if tc.wantReplay {
+				require.Greater(t, len(retry.reads), 1)
+			} else {
+				require.Len(t, retry.reads, 1)
+			}
+			require.Equal(t, tc.wantHeads, retry.heads)
+			retry.requireClosed(t)
 		})
 	}
 }

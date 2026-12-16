@@ -1,3 +1,4 @@
+drop snapshot if exists dist_iceberg_jobs_snapshot;
 drop account if exists dist_iceberg_access;
 create account dist_iceberg_access admin_name 'admin' identified by '111';
 select account_id from mo_catalog.mo_account where account_name = 'dist_iceberg_access';
@@ -54,6 +55,8 @@ tenant-admin  ¦  1  ¦  1  ¦  1  ¦  1  ¦  {}  ¦  1
 call iceberg_unregister_access('dist_iceberg_access_cat', 'scope=cluster,account_id={{access_account_id}}');
 ➤ operation[12,0,0]  ¦  status[12,0,0]  ¦  account_id[4,0,0]  ¦  catalog_id[-5,0,0]  ¦  scope_type[12,0,0]  𝄀
 unregister_access  ¦  committed  ¦  1  ¦  1  ¦  cluster
+drop iceberg catalog dist_iceberg_access_cat;
+invalid input: iceberg catalog dist_iceberg_access_cat still has dependent metadata: principal mappings, residency policies
 select scope_type, account_id = {{access_account_id}} as correct_account, policy_state
 from mo_catalog.mo_iceberg_residency_policy where catalog_id = {{access_catalog_id}};
 ➤ scope_type[12,16,0]  ¦  correct_account[-6,8,0]  ¦  policy_state[12,16,0]  𝄀
@@ -77,6 +80,15 @@ drop iceberg catalog dist_iceberg_access_cat;
 select count(*) as remaining_catalogs from mo_catalog.mo_iceberg_catalogs where name = 'dist_iceberg_access_cat';
 ➤ remaining_catalogs[-5,64,0]  𝄀
 0
+create snapshot dist_iceberg_jobs_snapshot for account dist_iceberg_access;
+restore account dist_iceberg_access{snapshot="dist_iceberg_jobs_snapshot"};
+restore account dist_iceberg_access{snapshot="dist_iceberg_jobs_snapshot"};
+select count(admission_token) as empty_admissions from mo_catalog.mo_iceberg_publish_jobs;
+➤ empty_admissions[-5,64,0]  𝄀
+0
+create iceberg catalog dist_iceberg_access_cat with ('uri' = 'https://catalog.example.com/rest');
+drop iceberg catalog dist_iceberg_access_cat;
+drop snapshot dist_iceberg_jobs_snapshot;
 drop account dist_iceberg_access;
 select count(*) as remaining_accounts from mo_catalog.mo_account where account_name = 'dist_iceberg_access';
 ➤ remaining_accounts[-5,64,0]  𝄀

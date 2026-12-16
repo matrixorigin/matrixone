@@ -83,7 +83,7 @@ func TestGroupedGroupConcatWarningRowsUseInputOrdinalAcrossPartialMerge(t *testi
 	child.Free(proc, false, nil)
 
 	mergeChild := colexec.NewMockOperator().WithBatchs([]*batch.Batch{partialBatch})
-	merge := newMergeGroupOp([]aggexec.AggFuncExecExpression{makeAgg()})
+	merge := newMergeGroupOf(partial, []aggexec.AggFuncExecExpression{makeAgg()})
 	merge.AppendChild(mergeChild)
 	require.NoError(t, merge.Prepare(proc))
 	outputs := collectBatches(t, merge, proc)
@@ -113,6 +113,7 @@ func TestGroupedGroupConcatPartialProducersShareInputOrdinal(t *testing.T) {
 		agg.SetExtraConfig(aggexec.RefreshGroupConcatConfigMaxLen(agg.GetExtraConfig(), 4))
 		return agg
 	}
+	var producer *Group
 	makePartial := func(value string, orderKey int64) *batch.Batch {
 		input := batch.NewWithSize(3)
 		input.Vecs[0] = testutil.MakeInt32Vector([]int32{1}, nil, proc.Mp())
@@ -130,6 +131,7 @@ func TestGroupedGroupConcatPartialProducersShareInputOrdinal(t *testing.T) {
 		result := cloneBatch(t, proc, outputs[0])
 		partial.Free(proc, false, nil)
 		child.Free(proc, false, nil)
+		producer = partial
 		return result
 	}
 	partials := []*batch.Batch{
@@ -137,7 +139,7 @@ func TestGroupedGroupConcatPartialProducersShareInputOrdinal(t *testing.T) {
 		makePartial("bbb", 2),
 	}
 	mergeChild := colexec.NewMockOperator().WithBatchs(partials)
-	merge := newMergeGroupOp([]aggexec.AggFuncExecExpression{makeAgg()})
+	merge := newMergeGroupOf(producer, []aggexec.AggFuncExecExpression{makeAgg()})
 	merge.AppendChild(mergeChild)
 	t.Cleanup(func() {
 		merge.Free(proc, false, nil)

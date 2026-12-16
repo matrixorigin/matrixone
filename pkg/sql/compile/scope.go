@@ -297,8 +297,13 @@ func (s *Scope) resetForReuse(c *Compile) (err error) {
 	s.resourceExecutedLocally = false
 
 	if err = vm.HandleAllOp(s.RootOp, func(parentOp vm.Operator, op vm.Operator) error {
-		if op.OpType() == vm.Output {
-			op.(*output.Output).Func = c.resultWriter()
+		switch op := op.(type) {
+		case *output.Output:
+			op.Func = c.resultWriter()
+		case *group.MergeGroup:
+			// A scan fallback on the next snapshot may not install new partials.
+			op.PartialResults = nil
+			op.PartialResultTypes = nil
 		}
 		return nil
 	}); err != nil {
@@ -330,9 +335,6 @@ func (s *Scope) resetForReuse(c *Compile) (err error) {
 
 	// Reset StarCount cache so next run re-executes StarCount with new snapshot.
 	s.StarCountOnly = false
-	if s.StarCountMergeGroup != nil {
-		s.StarCountMergeGroup.PartialResults = nil
-	}
 
 	return nil
 }
@@ -1389,6 +1391,9 @@ func (s *Scope) waitForRuntimeFilters(c *Compile) (out []receivedRuntimeFilter, 
 				if !ok {
 					panic("expect runtime filter message, receive unknown message!")
 				}
+				if msg.BuildError != nil {
+					return nil, false, msg.BuildError.AsError()
+				}
 				if spec.MustApply && spec.UseMembershipFilter {
 					if err := validateRequiredVectorMembership(spec, msg); err != nil {
 						return nil, false, err
@@ -1883,7 +1888,6 @@ func (s *Scope) aggOptimize(c *Compile, rel engine.Relation, ctx context.Context
 						s.NodeInfo.Data = remaining
 						mergeGroup.PartialResults = []any{rows}
 						mergeGroup.PartialResultTypes = []types.T{types.T_int64}
-						s.StarCountMergeGroup = mergeGroup
 						if onSealedRows != nil {
 							onSealedRows(rows)
 						}
@@ -1907,7 +1911,6 @@ func (s *Scope) aggOptimize(c *Compile, rel engine.Relation, ctx context.Context
 				partialResultTypes := []types.T{types.T_int64}
 				mergeGroup.PartialResults = partialResults
 				mergeGroup.PartialResultTypes = partialResultTypes
-				s.StarCountMergeGroup = mergeGroup
 				s.StarCountOnly = true
 				return nil
 			}
@@ -2132,7 +2135,7 @@ func (s *Scope) buildReaders(c *Compile) (readers []engine.Reader, cutoffDataSup
 		crs := new(perfcounter.CounterSet)
 		newCtx := perfcounter.AttachS3RequestKey(ctx, crs)
 
-		hint := engine.FilterHint{}
+		hint := engine.FilterHint{AllowReplayFilter: s.DataSource.allowReplayFilter}
 		// Pass runtime membership filter bytes to reader via FilterHint (for fulltext index table).
 		if n := s.DataSource.node; n != nil && n.TableDef != nil &&
 			catalog.IsFullTextIndexTableType(n.TableDef.TableType, n.TableDef.Name) {
@@ -2191,7 +2194,7 @@ func (s *Scope) buildReaders(c *Compile) (readers []engine.Reader, cutoffDataSup
 		crs := new(perfcounter.CounterSet)
 		newCtx := perfcounter.AttachS3RequestKey(ctx, crs)
 
-		hint := engine.FilterHint{}
+		hint := engine.FilterHint{AllowReplayFilter: s.DataSource.allowReplayFilter}
 		// Pass runtime membership filter bytes to reader via FilterHint (for fulltext index table).
 		if n := s.DataSource.node; n != nil && n.TableDef != nil &&
 			catalog.IsFullTextIndexTableType(n.TableDef.TableType, n.TableDef.Name) {

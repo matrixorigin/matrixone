@@ -48,6 +48,8 @@ type ExternalRoutineEval struct {
 	mp         *mpool.MPool
 	call       *planpb.RoutineCall
 	resultType types.Type
+	// values is the call's value of a routine that returns several.
+	values routineValues
 
 	parameterExecutor []ExpressionExecutor
 	parameterResults  []*vector.Vector
@@ -67,16 +69,47 @@ type ExternalRoutineEval struct {
 	groupEpoch         uint64
 }
 
+// routineValues is the value a call of a routine that returns several values
+// yields: value index (1-based) of types. It is zero for a single-value
+// routine.
+type routineValues struct {
+	types []types.Type
+	index int
+}
+
+// routineValuesOf is the value a bound call f(...).k yields: its returned
+// types and k are those of the plan function.
+func routineValuesOf(f *planpb.Function) routineValues {
+	if f.ValueIndex == 0 {
+		return routineValues{}
+	}
+	values := routineValues{types: make([]types.Type, len(f.ReturnTypes)), index: int(f.ValueIndex)}
+	for i, typ := range f.ReturnTypes {
+		values.types[i] = planTypeToSQL(*typ)
+	}
+	return values
+}
+
 func newExternalRoutineEval(
 	proc *process.Process,
 	call *planpb.RoutineCall,
 	parameters []ExpressionExecutor,
 	allocation *mpool.MPool,
 ) (*ExternalRoutineEval, error) {
+	return newExternalRoutineValueEval(proc, call, routineValues{}, parameters, allocation)
+}
+
+func newExternalRoutineValueEval(
+	proc *process.Process,
+	call *planpb.RoutineCall,
+	values routineValues,
+	parameters []ExpressionExecutor,
+	allocation *mpool.MPool,
+) (*ExternalRoutineEval, error) {
 	if proc == nil || proc.Base == nil {
 		return nil, udferr.Newf("python udf: evaluator has no process")
 	}
-	if err := validateRoutineCall(call); err != nil {
+	if err := validateRoutineValueCall(call, values); err != nil {
 		return nil, err
 	}
 
@@ -89,6 +122,7 @@ func newExternalRoutineEval(
 		mp:                mp,
 		call:              call,
 		resultType:        resultType,
+		values:            values,
 		parameterExecutor: parameters,
 		parameterResults:  make([]*vector.Vector, len(parameters)),
 		result:            vector.NewFunctionResultWrapper(resultType, mp),
@@ -96,6 +130,12 @@ func newExternalRoutineEval(
 }
 
 func validateRoutineCall(call *planpb.RoutineCall) error {
+	return validateRoutineValueCall(call, routineValues{})
+}
+
+// validateRoutineValueCall validates call, which yields value values.index of
+// a routine that returns several values, or its only value.
+func validateRoutineValueCall(call *planpb.RoutineCall, values routineValues) error {
 	if call == nil || call.FunctionRef == nil || call.FunctionRef.FunctionId == 0 ||
 		call.FunctionRef.DatabaseId == 0 || call.FunctionRef.Revision == 0 || call.FunctionRef.NamespaceVersion == 0 {
 		return udferr.Newf("UNSUPPORTED_ROUTINE_VERSION: typed routine call has no exact FunctionRef")
@@ -158,9 +198,20 @@ func validateRoutineCall(call *planpb.RoutineCall) error {
 		}
 		arguments[i] = descriptor
 	}
-	result, err := function.NewPythonTypeDescriptor(planTypeToSQL(call.ReturnType))
-	if err != nil {
-		return errutil.Wrapf(err, "UNSUPPORTED_ROUTINE_VERSION: typed Python return descriptor is unsupported")
+	returnTypes := values.types
+	if values.index == 0 {
+		returnTypes = []types.Type{planTypeToSQL(call.ReturnType)}
+	} else if len(returnTypes) < 2 || values.index > len(returnTypes) ||
+		!returnTypes[values.index-1].Eq(planTypeToSQL(call.ReturnType)) {
+		return udferr.Newf("UNSUPPORTED_ROUTINE_VERSION: typed Python call selects no value of its routine")
+	}
+	result := make([]pythonudf.TypeDescriptor, len(returnTypes))
+	for i, typ := range returnTypes {
+		descriptor, err := function.NewPythonTypeDescriptor(typ)
+		if err != nil {
+			return errutil.Wrapf(err, "UNSUPPORTED_ROUTINE_VERSION: typed Python return descriptor is unsupported")
+		}
+		result[i] = descriptor
 	}
 	fingerprint, err := pythonudf.DefinitionFingerprint(
 		int(python.DefinitionSchemaVersion), python.Handler, python.Mode, python.NullPolicy,
@@ -198,7 +249,7 @@ func (e *ExternalRoutineEval) eval(proc *process.Process, batches []*batch.Batch
 		}
 	}()
 
-	if err := validateRoutineCall(e.call); err != nil {
+	if err := validateRoutineValueCall(e.call, e.values); err != nil {
 		return nil, err
 	}
 
@@ -306,6 +357,8 @@ func (e *ExternalRoutineEval) eval(proc *process.Process, batches []*batch.Batch
 		Handler:                 python.Handler,
 		Args:                    args,
 		ReturnType:              e.resultType,
+		ReturnTypes:             e.values.types,
+		ValueIndex:              e.values.index,
 		Inputs:                  inputs,
 		Length:                  len(e.selectedRows),
 		Mode:                    python.Mode,
