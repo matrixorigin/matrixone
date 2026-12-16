@@ -57,11 +57,45 @@ func TestFulltext2BuildRecordsIgnoredRows(t *testing.T) {
 	require.Error(t, err)
 }
 
-func TestCountTextRows(t *testing.T) {
-	ctx := newStubCtx()
-	n, err := countTextRows(ctx, &plan.IndexDef{Parts: []string{"a", "b"}}, srcTableDef(), "db")
-	require.NoError(t, err)
-	require.Equal(t, int64(0), n)
+type noRescanCtx struct {
+	*stubCtx
+	t *testing.T
+}
+
+func (ctx *noRescanCtx) RunSqlWithResult(sql string) (executor.Result, error) {
+	ctx.t.Fatalf("unexpected RunSqlWithResult during fulltext2 build: %s", sql)
+	return executor.Result{}, nil
+}
+
+// CREATE and REBUILD validate ignored-row bounds inside the single-instance fulltext2_create
+// TVF and must never rescan the source table with COUNT(*) WHERE ... IS NOT NULL.
+func TestFulltext2CreateAndRebuildDoNotRescanSource(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		limit   string
+		rebuild bool
+	}{
+		{"create default limit 0", "0", false},
+		{"create positive limit", "5", false},
+		{"rebuild default limit 0", "0", true},
+		{"rebuild positive limit", "5", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := &noRescanCtx{stubCtx: newStubCtx(), t: t}
+			defs := indexDefs(`{"parser":"ngram"}`)
+			defs[catalog.IndexIgnored_TblType] = ignoredDef(tc.limit)
+			var err error
+			if tc.rebuild {
+				err = Hooks{}.HandleReindex(ctx, defs, false, false)
+			} else {
+				err = Hooks{}.HandleCreateIndex(ctx, defs)
+			}
+			require.NoError(t, err)
+			for _, sql := range ctx.sqls {
+				require.NotContains(t, strings.ToUpper(sql), "SELECT COUNT(*)", "unexpected rescan SQL: %s", sql)
+			}
+		})
+	}
 }
 
 const countIgnoredSQL = "SELECT COUNT(*) FROM `db`.`__mo_ign`"
