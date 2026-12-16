@@ -338,11 +338,22 @@ func (hashBuild *HashBuild) finalizeBuildFailure(proc *process.Process, err erro
 		hashBuild.publishBuildError(proc, normalized)
 		err = normalized
 	}
-	if !hashBuild.ctr.runtimeFilterDone {
-		message.FinalizeRuntimeFilterOnBuildError(hashBuild.RuntimeFilterSpec, proc.GetMessageBoard())
-		hashBuild.ctr.runtimeFilterDone = hashBuild.RuntimeFilterSpec != nil
-	}
+	hashBuild.finalizeFailedRuntimeFilter(proc, err)
 	return err
+}
+
+func (hashBuild *HashBuild) finalizeFailedRuntimeFilter(proc *process.Process, err error) {
+	spec := hashBuild.RuntimeFilterSpec
+	if spec == nil || hashBuild.ctr.runtimeFilterDone {
+		return
+	}
+	// A membership scan can open its reader before the join sees the
+	// JoinMap error. Wake it with the same cause, not an ordinary PASS.
+	rt := message.RuntimeFilterMessage{Tag: spec.Tag, Typ: message.RuntimeFilter_PASS}
+	if spec.UseMembershipFilter && err != nil {
+		rt.BuildError = message.NewJoinMapBuildError(err)
+	}
+	hashBuild.sendRuntimeFilter(rt, spec, proc)
 }
 
 func (hashBuild *HashBuild) build(
