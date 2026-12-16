@@ -1102,7 +1102,11 @@ func TestTestingServiceDefaultsPreserveOverrides(t *testing.T) {
 					require.Equal(t, wantRetry, cfg.LogService.HAKeeperBootstrapRetryInterval.Duration)
 					// This interval also defines the bootstrap failure budget.
 					require.Equal(t, 3*time.Second, cfg.LogService.HAKeeperCheckInterval.Duration)
-					svc.Adjust(func(cfg *ServiceConfig) { cfg.LogService.RTTMillisecond = 75 })
+					require.Equal(t, testingMode, cfg.LogService.LogDBDisablePrealloc)
+					svc.Adjust(func(cfg *ServiceConfig) {
+						cfg.LogService.RTTMillisecond = 75
+						cfg.LogService.LogDBDisablePrealloc = !testingMode
+					})
 				}
 
 				if svc.ServiceType() != metadata.ServiceType_CN {
@@ -1124,6 +1128,7 @@ func TestTestingServiceDefaultsPreserveOverrides(t *testing.T) {
 				}
 				if svc.ServiceType() == metadata.ServiceType_LOG {
 					require.Equal(t, uint64(75), svc.GetServiceConfig().LogService.RTTMillisecond)
+					require.Equal(t, !testingMode, svc.GetServiceConfig().LogService.LogDBDisablePrealloc)
 				}
 			}
 

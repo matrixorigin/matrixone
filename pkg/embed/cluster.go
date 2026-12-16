@@ -544,6 +544,11 @@ func (c *cluster) createServiceOperators(from int) error {
 						c.ports.raftPort,
 						c.ports.gossipPort,
 					)
+					// Short-lived test clusters only need space for actual Raft
+					// writes. Keep log rotation and restart/replay semantics intact.
+					if c.options.testing {
+						o.cfg.LogService.LogDBDisablePrealloc = true
+					}
 					o.cfg.LogService.UUID = uuid.NewString()
 					o.cfg.LogService.BootstrapConfig.InitHAKeeperMembers = []string{"131072:" + o.cfg.LogService.UUID}
 				}
