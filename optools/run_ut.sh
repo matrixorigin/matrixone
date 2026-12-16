@@ -2197,6 +2197,34 @@ function run_plan_race_shards(){
     return "${shard_status}"
 }
 
+# go test -json starts test binaries in argument order, so a long package late
+# in the alphabet runs alone at the end of the light wave. Start profiled
+# packages longest first; unprofiled ones keep their order after them. The
+# result is the same package set, or the input unchanged.
+function order_scope_by_cost(){
+    local scope=$1 profile=$2 ordered
+    if [[ -z "${profile}" || ! -f "${profile}" || ! -r "${profile}" ]]; then
+        printf '%s\n' "${scope}"
+        return 0
+    fi
+    ordered=$(printf '%s\n' "${scope}" | LC_ALL=C awk -F '\t' '
+        FNR == NR {
+            if ($0 !~ /^#/ && NF == 2 && $2 ~ /^[1-9][0-9]*$/) cost[$1] = $2
+            next
+        }
+        $0 == "" { next }
+        ($0 in cost) { print cost[$0] "\t" FNR "\t" $0; next }
+        { print "0\t" FNR "\t" $0 }
+    ' "${profile}" - | LC_ALL=C sort -t "$(printf '\t')" -k1,1nr -k2,2n | cut -f3-)
+    if [[ "$(printf '%s\n' "${ordered}" | LC_ALL=C sort)" != \
+        "$(printf '%s\n' "${scope}" | sed '/^$/d' | LC_ALL=C sort)" ]]; then
+        logger "WRN" "light cost order changed the package set; keep the original order" >&2
+        printf '%s\n' "${scope}"
+        return 0
+    fi
+    printf '%s\n' "${ordered}"
+}
+
 function remove_packages_from_scope(){
     local scope=$1
     shift
@@ -4016,6 +4044,7 @@ function run_tests(){
             UT_TEST_STATUS=1
             return 0
         fi
+        light_test_scope=$(order_scope_by_cost "${light_test_scope}" "${UT_LIGHT_COST_PROFILE:-}")
 
         if should_run_ut_stage light && [[ -n "${light_test_scope}" ]]; then
             if ! prepare_light_link_gate; then

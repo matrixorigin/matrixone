@@ -2325,3 +2325,37 @@ fi
 		})
 	}
 }
+
+func TestLightScopeStartsLongestProfiledPackagesFirst(t *testing.T) {
+	t.Parallel()
+	profile := filepath.Join(t.TempDir(), "light.tsv")
+	body := "# comment\nslow\t90000\nmid\t30000\nbad\t0\nabsent\t50000\nalso-bad\tx\n"
+	if err := os.WriteFile(profile, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, profile, want string
+	}{
+		// Profiled packages lead by cost; the rest keep their input order.
+		{"profiled", profile, "a,mid,b,slow,bad,c|slow,mid,a,b,bad,c"},
+		{"missing-profile", profile + ".none", "a,mid,b,slow|a,mid,b,slow"},
+		{"no-profile", "", "b,a|b,a"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			in, want, _ := strings.Cut(tc.want, "|")
+			script := `source ./run_ut.sh UT
+function logger() { echo "logger $*" >&2; }
+scope=$(printf '%s\n' ${INPUT//,/ })
+order_scope_by_cost "$scope" "$PROFILE" | paste -sd, - | sed 's/^/order=/'
+`
+			out, err := scheduleHarness(t, script, "INPUT="+in, "PROFILE="+tc.profile)
+			if err != nil {
+				t.Fatalf("%v\n%s", err, out)
+			}
+			if !strings.Contains(string(out), "order="+want+"\n") {
+				t.Fatalf("got %s, want order=%s", out, want)
+			}
+		})
+	}
+}
