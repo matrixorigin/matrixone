@@ -833,6 +833,11 @@ const (
 
 	IVF_EXACT_PK_IN = 638
 
+	// Retained index prefix length of one index part, read from
+	// mo_catalog.mo_indexes.algo_params and reported by information_schema
+	// STATISTICS SUB_PART and SHOW INDEX Sub_part (#31489; matches main's 623).
+	MO_INDEX_SUB_PART = 623
+
 	// Persisted SQL identities shared by 4.2-dev and main (#33558).
 	COMPRESS_V2   = 639
 	UNCOMPRESS_V2 = 640
@@ -1284,6 +1289,7 @@ var functionIdRegister = map[string]int32{
 	"internal_char_size":             INTERNAL_CHAR_SIZE,
 	"internal_numeric_precision":     INTERNAL_NUMERIC_PRECISION,
 	"internal_numeric_scale":         INTERNAL_NUMERIC_SCALE,
+	"mo_index_sub_part":              MO_INDEX_SUB_PART,
 	"internal_datetime_scale":        INTERNAL_DATETIME_SCALE,
 	"internal_column_character_set":  INTERNAL_COLUMN_CHARACTER_SET,
 	"internal_auto_increment":        INTERNAL_AUTO_INCREMENT,

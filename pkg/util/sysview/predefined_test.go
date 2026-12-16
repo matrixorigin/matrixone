@@ -85,3 +85,26 @@ func TestSysViewProcesslistConnectionID(t *testing.T) {
 	assert.NotContains(t, InformationSchemaProcesslistDDL, "conn_id AS ID")
 	assert.Equal(t, strings.Replace(InformationSchemaProcesslistDDL, "proxy_host from", "proxy_host, conn_id AS ID from", 1), InformationSchemaProcesslistWithIDDDL)
 }
+
+func TestInformationSchemaDeclaredMetadataAndSubPartDDLs(t *testing.T) {
+	// Historical definitions remain frozen.
+	assert.Contains(t, InformationSchemaColumnsUTF8MB4DDL(), "internal_char_length(mc.atttyp) AS CHARACTER_MAXIMUM_LENGTH,")
+	assert.Contains(t, InformationSchemaColumnsUTF8MB4DDL(), "as varchar(500)) as GENERATION_EXPRESSION,")
+	assert.Contains(t, InformationSchemaStatisticsDDL, "NULL AS `SUB_PART`,")
+
+	// New definitions publish label-aware metadata, unbounded generated expressions, and numeric SUB_PART.
+	colsDDL := InformationSchemaColumnsDeclaredMetadataDDL()
+	assert.Contains(t, colsDDL, "internal_char_length(mc.atttyp, mc.attr_enum) AS CHARACTER_MAXIMUM_LENGTH,")
+	assert.Contains(t, colsDDL, "internal_char_size(mc.atttyp, mc.attr_enum) AS CHARACTER_OCTET_LENGTH,")
+	assert.Contains(t, colsDDL, "internal_numeric_precision(mc.atttyp, mc.attr_enum) AS NUMERIC_PRECISION,")
+	assert.Contains(t, colsDDL, "internal_numeric_scale(mc.atttyp, mc.attr_enum) AS NUMERIC_SCALE,")
+	assert.Contains(t, colsDDL, "case when mc.attr_has_generated = 1 then ifnull(mo_show_visible_bin(mc.attr_generated, 5), '') else '' end as GENERATION_EXPRESSION,")
+	assert.NotContains(t, colsDDL, "varchar(500)")
+
+	assert.Contains(t, InformationSchemaStatisticsPrefixSubPartDDL, IndexCollationExpr+" AS `COLLATION`,")
+	assert.Contains(t, InformationSchemaStatisticsPrefixSubPartDDL, "mo_index_sub_part(`idx`.`algo_params`, `idx`.`column_name`) AS `SUB_PART`,")
+	assert.NotContains(t, InformationSchemaStatisticsPrefixSubPartDDL, "NULL AS `SUB_PART`,")
+
+	assert.Contains(t, InitInformationSchemaSysTables, colsDDL)
+	assert.Contains(t, InitInformationSchemaSysTables, InformationSchemaStatisticsPrefixSubPartDDL)
+}

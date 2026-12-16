@@ -410,6 +410,13 @@ func Test_GetFunctionByName(t *testing.T) {
 
 		{
 			name: "internal_numeric_scale", args: []types.Type{types.T_char.ToType(), types.T_int64.ToType()},
+			shouldErr:  false,
+			requireFid: INTERNAL_NUMERIC_SCALE, requireOid: 1,
+			shouldCast: true, requireTyp: []types.Type{types.T_varchar.ToType(), types.T_varchar.ToType()},
+			requireRet: types.T_int64.ToType(),
+		},
+		{
+			name: "internal_numeric_scale", args: []types.Type{types.T_char.ToType(), types.T_int64.ToType(), types.T_int64.ToType()},
 			shouldErr: true,
 		},
 		{

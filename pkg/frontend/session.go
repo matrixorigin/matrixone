@@ -766,13 +766,29 @@ func (ses *Session) sqlModeHasMatrixOneNative() bool {
 	return ok && has
 }
 
-func (ses *Session) updateSqlModeCaches(oldNative bool, val interface{}) {
+func (ses *Session) sqlModeHasNoUnsignedSubtraction() bool {
+	if ses == nil {
+		return false
+	}
+	value, err := ses.GetSessionSysVar("sql_mode")
+	if err != nil {
+		return false
+	}
+	mode, ok := value.(string)
+	return ok && mysql.HasSQLMode(mode, mysql.SQLModeNoUnsignedSubtraction)
+}
+
+func (ses *Session) updateSqlModeCaches(oldNative, oldNoUnsignedSubtraction bool, val interface{}) {
 	ses.updateSqlModeNoAutoValueOnZero(val)
 	newNative, ok := sqlModeHasMatrixOneNativeValue(val)
 	if !ok {
 		return
 	}
-	if oldNative != newNative {
+	newNoUnsignedSubtraction, ok := val.(string)
+	if !ok {
+		return
+	}
+	if oldNative != newNative || oldNoUnsignedSubtraction != mysql.HasSQLMode(newNoUnsignedSubtraction, mysql.SQLModeNoUnsignedSubtraction) {
 		ses.cleanCache()
 	}
 }

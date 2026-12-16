@@ -13235,6 +13235,31 @@ var supportedOthersBuiltIns = []FuncNew{
 		}},
 	},
 
+	// function `mo_index_sub_part`
+	{
+		functionId: MO_INDEX_SUB_PART,
+		class:      plan.Function_STRICT,
+		layout:     STANDARD_FUNCTION,
+		checkFn:    fixedTypeMatch,
+
+		Overloads: []overload{
+			// Retained prefix length of one index part from
+			// mo_catalog.mo_indexes.algo_params; SQL NULL without a
+			// retained prefix.
+			{
+				overloadId: 0,
+				volatile:   true,
+				args:       []types.T{types.T_varchar, types.T_varchar},
+				retType: func(parameters []types.Type) types.Type {
+					return types.T_int64.ToType()
+				},
+				newOp: func() executeLogicOfOverload {
+					return builtInInternalIndexSubPart
+				},
+			},
+		},
+	},
+
 	// function `internal_char_length`
 	{
 		functionId: INTERNAL_CHAR_LENGTH,
@@ -13247,6 +13272,17 @@ var supportedOthersBuiltIns = []FuncNew{
 				overloadId: 0,
 				volatile:   true,
 				args:       []types.T{types.T_varchar},
+				retType: func(parameters []types.Type) types.Type {
+					return types.T_int64.ToType()
+				},
+				newOp: func() executeLogicOfOverload {
+					return builtInInternalCharLength
+				},
+			},
+			{
+				overloadId: 1,
+				volatile:   true,
+				args:       []types.T{types.T_varchar, types.T_varchar},
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
@@ -13269,6 +13305,17 @@ var supportedOthersBuiltIns = []FuncNew{
 				overloadId: 0,
 				volatile:   true,
 				args:       []types.T{types.T_varchar},
+				retType: func(parameters []types.Type) types.Type {
+					return types.T_int64.ToType()
+				},
+				newOp: func() executeLogicOfOverload {
+					return builtInInternalCharSize
+				},
+			},
+			{
+				overloadId: 1,
+				volatile:   true,
+				args:       []types.T{types.T_varchar, types.T_varchar},
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
@@ -13342,6 +13389,17 @@ var supportedOthersBuiltIns = []FuncNew{
 					return builtInInternalNumericPrecision
 				},
 			},
+			{
+				overloadId: 1,
+				volatile:   true,
+				args:       []types.T{types.T_varchar, types.T_varchar},
+				retType: func(parameters []types.Type) types.Type {
+					return types.T_int64.ToType()
+				},
+				newOp: func() executeLogicOfOverload {
+					return builtInInternalNumericPrecision
+				},
+			},
 		},
 	},
 
@@ -13357,6 +13415,17 @@ var supportedOthersBuiltIns = []FuncNew{
 				overloadId: 0,
 				volatile:   true,
 				args:       []types.T{types.T_varchar},
+				retType: func(parameters []types.Type) types.Type {
+					return types.T_int64.ToType()
+				},
+				newOp: func() executeLogicOfOverload {
+					return builtInInternalNumericScale
+				},
+			},
+			{
+				overloadId: 1,
+				volatile:   true,
+				args:       []types.T{types.T_varchar, types.T_varchar},
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},

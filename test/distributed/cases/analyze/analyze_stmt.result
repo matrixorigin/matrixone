@@ -28,8 +28,8 @@ analyze table t_analyze_01(a, b);
 approx_count_distinct(a)	approx_count_distinct(b)
 2	3
 analyze table t_analyze_01;
-approx_count_distinct(a)	approx_count_distinct(b)
-2	3
+Table	Op	Msg_type	Msg_text
+db_analyze_stmt.t_analyze_01	analyze	status	OK
 analyze table quoted_cols(`select`, `a-b`, `tick``name`);
 approx_count_distinct(select)	approx_count_distinct(a-b)	approx_count_distinct(tick`name)
 2	2	2
@@ -37,8 +37,8 @@ select 'AFTER_EXPLICIT_QUOTED';
 AFTER_EXPLICIT_QUOTED
 AFTER_EXPLICIT_QUOTED
 analyze table quoted_cols;
-approx_count_distinct(select)	approx_count_distinct(a-b)	approx_count_distinct(tick`name)
-2	2	2
+Table	Op	Msg_type	Msg_text
+db_analyze_stmt.quoted_cols	analyze	status	OK
 select 'AFTER_EXPANDED_QUOTED';
 AFTER_EXPANDED_QUOTED
 AFTER_EXPANDED_QUOTED
@@ -49,22 +49,23 @@ analyze table `select-db`.`tick``table`(`a-b`);
 approx_count_distinct(a-b)
 2
 analyze table `select-db`.`tick``table`;
-approx_count_distinct(a-b)
-2
+Table	Op	Msg_type	Msg_text
+select-db.tick`table	analyze	status	OK
 select 'AFTER_QUOTED_TABLE';
 AFTER_QUOTED_TABLE
 AFTER_QUOTED_TABLE
 drop table `select-db`.`tick``table`;
 drop database `select-db`;
 analyze table t_analyze_01;
-approx_count_distinct(a)	approx_count_distinct(b)
-2	3
+Table	Op	Msg_type	Msg_text
+db_analyze_stmt.t_analyze_01	analyze	status	OK
 select 'AFTER_SINGLE';
 AFTER_SINGLE
 AFTER_SINGLE
 analyze table t_analyze_01, t_analyze_02;
-approx_count_distinct(a)	approx_count_distinct(b)
-2	3
+Table	Op	Msg_type	Msg_text
+db_analyze_stmt.t_analyze_01	analyze	status	OK
+db_analyze_stmt.t_analyze_02	analyze	status	OK
 select 'AFTER_MULTI';
 AFTER_MULTI
 AFTER_MULTI
@@ -82,8 +83,8 @@ insert into snapshot_cols values (1), (2);
 create snapshot analyze_schema_snapshot for account;
 alter table snapshot_cols add column current_only int;
 analyze table snapshot_cols {snapshot = 'analyze_schema_snapshot'};
-approx_count_distinct(old_col)
-2
+Table	Op	Msg_type	Msg_text
+db_analyze_stmt.snapshot_cols	analyze	status	OK
 select 'AFTER_SNAPSHOT_ANALYZE';
 AFTER_SNAPSHOT_ANALYZE
 AFTER_SNAPSHOT_ANALYZE
@@ -116,13 +117,14 @@ approx_count_distinct(a)	approx_count_distinct(b)
 commit;
 begin;
 analyze table t_analyze_01;
-approx_count_distinct(a)	approx_count_distinct(b)
-2	3
+Table	Op	Msg_type	Msg_text
+db_analyze_stmt.t_analyze_01	analyze	status	OK
 commit;
 begin;
 analyze table t_analyze_01, t_analyze_02;
-approx_count_distinct(a)	approx_count_distinct(b)
-2	3
+Table	Op	Msg_type	Msg_text
+db_analyze_stmt.t_analyze_01	analyze	status	OK
+db_analyze_stmt.t_analyze_02	analyze	status	OK
 select 'AFTER_TXN_MULTI';
 AFTER_TXN_MULTI
 AFTER_TXN_MULTI
