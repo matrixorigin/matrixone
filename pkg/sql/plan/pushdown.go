@@ -319,11 +319,7 @@ func (builder *QueryBuilder) canPushTablesDatabaseFilter(node *plan.Node, filter
 		}
 	}
 	if node.NodeType != plan.Node_UNION_ALL || len(node.BindingTags) != 1 || col.RelPos != node.BindingTags[0] ||
-		len(node.ViewPath) == 0 || len(node.Children) != 2 {
-		return false
-	}
-	owner := node.ViewPath[len(node.ViewPath)-1]
-	if !strings.EqualFold(owner.GetDatabaseName(), INFORMATION_SCHEMA) || !strings.EqualFold(owner.GetViewName(), "tables") {
+		len(node.Children) != 2 || !inInformationSchemaTables(node) {
 		return false
 	}
 	for _, child := range node.Children {
@@ -332,6 +328,14 @@ func (builder *QueryBuilder) canPushTablesDatabaseFilter(node *plan.Node, filter
 		}
 	}
 	return true
+}
+
+func inInformationSchemaTables(node *plan.Node) bool {
+	if len(node.ViewPath) == 0 {
+		return false
+	}
+	owner := node.ViewPath[len(node.ViewPath)-1]
+	return strings.EqualFold(owner.GetDatabaseName(), INFORMATION_SCHEMA) && strings.EqualFold(owner.GetViewName(), "tables")
 }
 
 func passesTablesColumn(node *plan.Node, column *plan.Expr) bool {
