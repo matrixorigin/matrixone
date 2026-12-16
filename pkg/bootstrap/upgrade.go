@@ -28,6 +28,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/bootstrap/versions/v3_0_0"
 	"github.com/matrixorigin/matrixone/pkg/bootstrap/versions/v4_0_0"
 	"github.com/matrixorigin/matrixone/pkg/bootstrap/versions/v4_0_1"
+	"github.com/matrixorigin/matrixone/pkg/bootstrap/versions/v4_0_10"
 	"github.com/matrixorigin/matrixone/pkg/bootstrap/versions/v4_0_2"
 	"github.com/matrixorigin/matrixone/pkg/bootstrap/versions/v4_0_3"
 	"github.com/matrixorigin/matrixone/pkg/bootstrap/versions/v4_0_4"
@@ -36,7 +37,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/bootstrap/versions/v4_0_7"
 	"github.com/matrixorigin/matrixone/pkg/bootstrap/versions/v4_0_8"
 	"github.com/matrixorigin/matrixone/pkg/bootstrap/versions/v4_0_9"
-	"github.com/matrixorigin/matrixone/pkg/bootstrap/versions/v4_0_10"
 )
 
 // initUpgrade all versions need create a upgrade handle in pkg/bootstrap/versions
