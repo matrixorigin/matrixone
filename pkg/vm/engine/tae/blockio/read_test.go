@@ -30,6 +30,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
+	"github.com/matrixorigin/matrixone/pkg/perfcounter"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/util/toml"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/metric"
@@ -569,9 +570,11 @@ func TestBlockDataReadRankedVectorTopNAcrossBlocks(t *testing.T) {
 				for i, typ := range typs {
 					out.Vecs[i] = vector.NewVec(typ)
 				}
-				require.NoError(t, BlockDataReadInner(ctx, info, &blockReadTestDataSource{deleted: deleted},
+				readCtx, reads := perfcounter.WithScanReadStats(ctx)
+				require.NoError(t, BlockDataReadInner(readCtx, info, &blockReadTestDataSource{deleted: deleted},
 					columns, typs, 0, types.BuildTS(10, 0), nil, op, 0, out, containers.NewVectors(len(columns)+1), mp, fs))
 				require.Equal(t, want, vector.MustFixedColWithTypeCheck[int32](out.Vecs[1]))
+				require.Positive(t, reads.Load(perfcounter.MaterializeNS), "the key is the only stored column copied to output")
 				rowids := vector.MustFixedColWithTypeCheck[types.Rowid](out.Vecs[0])
 				require.Len(t, rowids, len(offsets))
 				for i, offset := range offsets {
@@ -985,6 +988,7 @@ func TestFillOutputBatchBySelectedRows(t *testing.T) {
 		info := &objectio.BlockInfo{}
 
 		err := fillOutputBatchBySelectedRows(
+			t.Context(),
 			info, columns, -1, outputBat, cacheVectors, selectRows, nil, nil, mp,
 		)
 
@@ -1019,6 +1023,7 @@ func TestFillOutputBatchBySelectedRows(t *testing.T) {
 		info := &objectio.BlockInfo{}
 
 		err := fillOutputBatchBySelectedRows(
+			t.Context(),
 			info, columns, -1, outputBat, cacheVectors, selectRows, orderByLimit, dists, mp,
 		)
 
@@ -1047,6 +1052,7 @@ func TestFillOutputBatchBySelectedRows(t *testing.T) {
 		info := &objectio.BlockInfo{}
 
 		err := fillOutputBatchBySelectedRows(
+			t.Context(),
 			info, columns, 0, outputBat, cacheVectors, selectRows, nil, nil, mp,
 		)
 
@@ -1081,6 +1087,7 @@ func TestFillOutputBatchBySelectedRows(t *testing.T) {
 		info := &objectio.BlockInfo{}
 
 		err := fillOutputBatchBySelectedRows(
+			t.Context(),
 			info, columns, -1, outputBat, cacheVectors, selectRows, orderByLimit, dists, mp,
 		)
 
@@ -1110,6 +1117,7 @@ func TestFillOutputBatchBySelectedRows(t *testing.T) {
 		info := &objectio.BlockInfo{}
 
 		err := fillOutputBatchBySelectedRows(
+			t.Context(),
 			info, columns, 0, outputBat, cacheVectors, selectRows, nil, nil, mp,
 		)
 

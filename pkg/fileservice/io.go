@@ -40,14 +40,17 @@ func (r *readCloser) Close() error {
 }
 
 type countingReader struct {
-	R io.Reader
-	C *atomic.Int64
+	R     io.Reader
+	C     *atomic.Int64
+	reads *perfcounter.ScanReadStats
 }
 
 var _ io.Reader = new(countingReader)
 
 func (c *countingReader) Read(data []byte) (int, error) {
+	start := c.reads.Start()
 	n, err := c.R.Read(data)
+	c.reads.End(perfcounter.S3ReadNS, start)
 	c.C.Add(int64(n))
 	return n, err
 }
