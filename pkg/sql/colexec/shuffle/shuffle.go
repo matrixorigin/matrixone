@@ -395,7 +395,7 @@ func (shuffle *Shuffle) startLocalProducer(proc *process.Process) {
 func (shuffle *Shuffle) runLocalProducer(proc *process.Process) {
 	defer func() {
 		if recovered := recover(); recovered != nil {
-			err := moerr.ConvertPanicError(proc.Ctx, recovered)
+			err := moerr.ConvertPanic(proc.Ctx, recovered)
 			shuffle.ctr.shufflePool.abortWithError(proc.Mp(), err)
 		}
 		shuffle.stopWritingOnce()
