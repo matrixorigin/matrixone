@@ -206,8 +206,8 @@ where a=1 and b='abcdef' and c in (3,4) order by payload;
 ➤ payload[4,32,0]  𝄀
 7
 analyze table competing_prefix_first;
-➤ approx_count_distinct(tenant_id)[-5,64,0]  ¦  approx_count_distinct(id)[-5,64,0]  ¦  approx_count_distinct(a)[-5,64,0]  ¦  approx_count_distinct(b)[-5,64,0]  ¦  approx_count_distinct(c)[-5,64,0]  ¦  approx_count_distinct(payload)[-5,64,0]  𝄀
-1  ¦  2  ¦  2  ¦  1  ¦  2  ¦  2
+➤ Table[12,0,0]  ¦  Op[12,0,0]  ¦  Msg_type[12,0,0]  ¦  Msg_text[12,0,0]  𝄀
+composite_unique_in_index.competing_prefix_first  ¦  analyze  ¦  status  ¦  OK
 select payload from competing_prefix_first force index(uk_prefix,uk_full)
 where a=1 and b='abcdef' and c in (3,4) order by payload;
 ➤ payload[4,32,0]  𝄀
@@ -227,8 +227,8 @@ where a=1 and b='abcdef' and c in (3,4) order by payload;
 ➤ payload[4,32,0]  𝄀
 7
 analyze table competing_full_first;
-➤ approx_count_distinct(tenant_id)[-5,64,0]  ¦  approx_count_distinct(id)[-5,64,0]  ¦  approx_count_distinct(a)[-5,64,0]  ¦  approx_count_distinct(b)[-5,64,0]  ¦  approx_count_distinct(c)[-5,64,0]  ¦  approx_count_distinct(payload)[-5,64,0]  𝄀
-1  ¦  2  ¦  2  ¦  1  ¦  2  ¦  2
+➤ Table[12,0,0]  ¦  Op[12,0,0]  ¦  Msg_type[12,0,0]  ¦  Msg_text[12,0,0]  𝄀
+composite_unique_in_index.competing_full_first  ¦  analyze  ¦  status  ¦  OK
 select payload from competing_full_first force index(uk_prefix,uk_full)
 where a=1 and b='abcdef' and c in (3,4) order by payload;
 ➤ payload[4,32,0]  𝄀

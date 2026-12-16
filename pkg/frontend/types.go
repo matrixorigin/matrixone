@@ -293,19 +293,20 @@ func (ec *engineColumnInfo) GetType() types.T {
 }
 
 type PrepareStmt struct {
-	authorization     *preparedAuthorization
-	Name              string
-	Sql               string
-	PreparePlan       *plan.Plan
-	PrepareStmt       tree.Statement
-	NativeMode        bool
-	ParamTypes        []byte
-	ColDefData        [][]byte
-	IsCloudNonuser    bool
-	proc              *process.Process
-	remapDb           map[string]string
-	defaultDatabase   string
-	userVariableTypes []userVariableTypeDependency
+	authorization         *preparedAuthorization
+	Name                  string
+	Sql                   string
+	PreparePlan           *plan.Plan
+	PrepareStmt           tree.Statement
+	NativeMode            bool
+	NoUnsignedSubtraction bool
+	ParamTypes            []byte
+	ColDefData            [][]byte
+	IsCloudNonuser        bool
+	proc                  *process.Process
+	remapDb               map[string]string
+	defaultDatabase       string
+	userVariableTypes     []userVariableTypeDependency
 
 	params              *vector.Vector
 	getFromSendLongData map[int]struct{}
@@ -1627,10 +1628,12 @@ func (ses *Session) prepareSessionSysVar(ctx context.Context, name string, val a
 func (ses *Session) applySessionSysVar(name string, prepared sessionSysVarValue) {
 	val := prepared.value
 	oldMatrixOneNative := false
+	oldNoUnsignedSubtraction := false
 	oldOptimizerHints := ""
 	var oldForeignKeyChecks any
 	if name == "sql_mode" {
 		oldMatrixOneNative = ses.sqlModeHasMatrixOneNative()
+		oldNoUnsignedSubtraction = ses.sqlModeHasNoUnsignedSubtraction()
 	} else if name == "optimizer_hints" {
 		old, _ := ses.GetSessionSysVar(name)
 		oldOptimizerHints, _ = old.(string)
@@ -1644,7 +1647,7 @@ func (ses *Session) applySessionSysVar(name string, prepared sessionSysVarValue)
 		ses.SetTimeZone(prepared.timeZone)
 	}
 	if name == "sql_mode" {
-		ses.updateSqlModeCaches(oldMatrixOneNative, val)
+		ses.updateSqlModeCaches(oldMatrixOneNative, oldNoUnsignedSubtraction, val)
 	}
 	if name == "optimizer_hints" && oldOptimizerHints != val.(string) {
 		ses.cleanCache()

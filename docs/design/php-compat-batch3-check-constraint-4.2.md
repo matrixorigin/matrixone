@@ -91,12 +91,14 @@ inherit the replacement table's already-bound expressions.
 ### Refresh every tenant's stored view
 
 The release tag v4.2.9 (`0b4ae73bd9`, commit `6c05e42f9f`) computes
-4.0.6 offset 5 from four tenant entries and one cluster entry. Development
-offset 7 already has PROCESSLIST. Both can still have the index-only view.
-In `pkg/bootstrap/versions/v4_0_6`, `upgrade.go` sets VersionOffset to 8
-and `tenant_upgrade_list.go` puts `upgradeCheckConstraintsView` at
-`tenantUpgEntries[7]`. The offset triggers a version check. Execution starts at the
-first entry. The handler checks the list for each account, including sys.
+4.0.6 offset 5 from four tenant entries and one cluster entry. PR #34764
+installs the declared COLUMNS and prefix-aware STATISTICS views at
+4.0.6/8. Both starting versions can still have the index-only
+TABLE_CONSTRAINTS view. In `pkg/bootstrap/versions/v4_0_6`, `upgrade.go`
+sets VersionOffset to 9 and `tenant_upgrade_list.go` appends
+`upgradeCheckConstraintsView` at `tenantUpgEntries[9]` after the two /8
+entries. The handler checks the full list for every account, including sys.
+The view checks keep the /8 definitions in place when they are already current.
 
 CheckFunc reads lowercase `table_constraints` with the account ID and
 compares the stored definition with the exact fresh-install DDL from
@@ -158,20 +160,21 @@ The stopped upgrade used the official v4.2.9 tag and one data directory
 through three clean starts. Both sys and tenant_u34450 used the same
 database, table and constraint names. The initial run on `f8639cfae1`
 returned duplicate CHECK rows in sys. The account filter above resolved
-that failure. The following initial results are from `304c717d45`. The Round 3
-receipt records the separate stopped-upgrade rerun with compression COPY and
-partition-growth checks.
+that failure. The original stopped upgrade ran on `304c717d45` at the
+pre-merge candidate offset. The table records that behavior and identifies
+the current target. The stopped upgrade, COPY, TRUNCATE and restart results
+for /9 are recorded in the Round 6 receipt.
 
 | Boundary | Observed result |
 | --- | --- |
 | Release 4.0.6/5 | READY. Four AUTO_INCREMENT tables accepted 10, rejected 0 with 3819 and reported only PRIMARY. |
-| Stopped upgrade to 4.0.6/8 | READY, 2 of 2 accounts complete. All four retained (1, 10), reported exactly one CHECK with YES and rejected 0. |
+| Stopped upgrade to the CHECK offset (now 4.0.6/9) | READY, 2 of 2 accounts complete. All four retained (1, 10), reported exactly one CHECK with YES and rejected 0. |
 | INPLACE disable | Both tenants saw NO and NOT ENFORCED in SHOW CREATE and inserted −5. Separate same-boot probes generated IDs 1 then 2 across ALTER. The old tables allocated 20001 after restart. |
 | Failed and successful enable | Both failed with 3819 and retained (1, 10), (20001, −5) and NO. Deleting −5 allowed explicit COPY. Both returned YES and rejected −9. |
-| Restart at /8 | Still READY with 2 of 2 accounts complete. Both enabled tables rejected −9. Both disabled tables kept −5, reported NO and NOT ENFORCED and accepted −9. All three servers exited 0. |
+| Restart at the CHECK offset (now /9) | Still READY with 2 of 2 accounts complete. Both enabled tables rejected −9. Both disabled tables kept −5, reported NO and NOT ENFORCED and accepted −9. All three servers exited 0. |
 | Persisted COMPRESS | In both tenants the original VARCHAR CHECK on prefix 2800000072 accepted forty A bytes before upgrade, after upgrade and after restart. Fresh SQL produced 2800000078 on the candidate. UNCOMPRESS read both frames. |
 | Other writes and partition growth | With CHECK disabled, INSERT IGNORE, UPDATE, duplicate-key UPDATE and REPLACE accepted negative values. Two HASH tables grew from two to four partitions in sys, one with a negative row and one with only valid data. Both kept NO and accepted another negative row. |
-| Development offset and retries | TestUpgradeCheckConstraintsViewFromOffset7 replaced the old view once and skipped it on retry in five race-enabled runs. This is a unit test of the development path. |
+| Development offset and retries | TestUpgradeCheckConstraintsViewFromOffset8 checks that /9 replaces the index-only view once and keeps the current definition on retry. |
 
 TestAlterCheckEnforcement covers forced INPLACE rejection on enable and
 source preservation. TestCheckEnforcementJSON checks empty and malformed

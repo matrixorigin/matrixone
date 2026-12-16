@@ -40,9 +40,9 @@ var (
 		MysqlTablesPrivDDL,
 		MysqlRoleEdgesDDL,
 	}
-	InitInformationSchemaSysTables = currentInformationSchemaViews([]string{
+	InitInformationSchemaSysTables = []string{
 		InformationSchemaKeyColumnUsageDDL,
-		InformationSchemaColumnsDDL,
+		InformationSchemaColumnsDeclaredMetadataDDL(),
 		InformationSchemaProfilingDDL,
 		InformationSchemaProcesslistWithIDDDL,
 		InformationSchemaUserPrivilegesDDL,
@@ -53,7 +53,7 @@ var (
 		InformationSchemaTablesDDL,
 		InformationSchemaPartitionsDDL,
 		InformationSchemaViewsDDL,
-		InformationSchemaStatisticsDDL,
+		InformationSchemaStatisticsPrefixSubPartDDL,
 		InformationSchemaReferentialConstraintsDDL,
 		InformationSchemaEnginesDDL,
 		InformationSchemaRoutinesDDL,
@@ -63,26 +63,12 @@ var (
 		InformationSchemaTablePrivilegesDDL,
 		InformationSchemaColumnPrivilegesDDL,
 		InformationSchemaCollationsDDL,
-		InformationSchemaTableConstraintsDDL,
+		InformationSchemaTableConstraintsWithChecksDDL(),
 		InformationSchemaEventsDDL,
 		InformationSchemaFilesDDL,
 		informationSchemaKeywordsData,
-	})
-)
-
-// New tenants start with the latest metadata views. Keep the original SQL
-// unchanged for upgrades that must reproduce a previously released schema.
-func currentInformationSchemaViews(ddls []string) []string {
-	for i, ddl := range ddls {
-		switch ddl {
-		case InformationSchemaColumnsDDL:
-			ddls[i] = InformationSchemaColumnsUTF8MB4DDL()
-		case InformationSchemaTableConstraintsDDL:
-			ddls[i] = InformationSchemaTableConstraintsWithChecksDDL()
-		}
 	}
-	return ddls
-}
+)
 
 func InitSchema(ctx context.Context, txn executor.TxnExecutor) error {
 	if err := initMysqlTables(ctx, txn); err != nil {
