@@ -16,8 +16,8 @@ select mo_ctl('dn','flush','keyset_cost_gate.gate');
 
 analyze table gate;
 -- @regex(".*", true)
-➤ approx_count_distinct(id)[-5,64,0]  ¦  approx_count_distinct(a)[-5,64,0]  ¦  approx_count_distinct(b)[-5,64,0]  ¦  approx_count_distinct(payload)[-5,64,0]  𝄀
-1000  ¦  1  ¦  1000  ¦  1000
+➤ Table[12,0,0]  ¦  Op[12,0,0]  ¦  Msg_type[12,0,0]  ¦  Msg_text[12,0,0]  𝄀
+keyset_cost_gate.gate  ¦  analyze  ¦  status  ¦  OK
 explain verbose select payload from gate;
 -- @regex("Table Scan.*cost=1000[.]00", true)
 ➤ TP QUERY PLAN[12,0,0]  𝄀

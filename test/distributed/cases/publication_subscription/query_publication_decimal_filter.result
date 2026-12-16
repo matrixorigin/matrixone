@@ -107,16 +107,14 @@ insert into unsigned_subtraction values (1,1,2,0), (2,2,1,0);
 set @saved_sql_mode = @@sql_mode;
 set sql_mode = 'NO_UNSIGNED_SUBTRACTION';
 select a-b as delta from unsigned_subtraction where id = 1;
-Data truncation: data out of range: data type uint32, (1 - 2)
-create publication bad_unsigned_subtraction database src query
-(select a-b as delta from unsigned_subtraction) account decimal_reader;
-not supported: integer subtraction with incompatible result type under NO_UNSIGNED_SUBTRACTION in a query publication
-select s-a as signed_left, a-s as signed_right, (a+1)-4 as nested_delta from unsigned_subtraction order by id;
-➤ signed_left[-5,64,0]  ¦  signed_right[-5,64,0]  ¦  nested_delta[-5,64,0]  𝄀
--1  ¦  1  ¦  -2  𝄀
--2  ¦  2  ¦  -1
+➤ delta[-5,64,0]  𝄀
+-1
+select a-b as delta, s-a as signed_left, a-s as signed_right, (a+1)-4 as nested_delta from unsigned_subtraction order by id;
+➤ delta[-5,64,0]  ¦  signed_left[-5,64,0]  ¦  signed_right[-5,64,0]  ¦  nested_delta[-5,64,0]  𝄀
+-1  ¦  -1  ¦  1  ¦  -2  𝄀
+1  ¦  -2  ¦  2  ¦  -1
 create publication signed_subtraction_controls database src query
-(select id, s-a as signed_left, a-s as signed_right, (a+1)-4 as nested_delta from unsigned_subtraction) account decimal_reader;
+(select id, a-b as delta, s-a as signed_left, a-s as signed_right, (a+1)-4 as nested_delta from unsigned_subtraction) account decimal_reader;
 set sql_mode = @saved_sql_mode;
 select a-b as delta from unsigned_subtraction where id = 2;
 ➤ delta[4,32,0]  𝄀
@@ -169,7 +167,7 @@ create publication bad_negative_product database src query
 not supported: integer-derived decimal * in a query publication
 select id, w+0 as unchanged, n+n as doubled, n*s1 as product, u2-u1 as delta, u1%u2 as remainder,
 -w as negated, (-w)*1 as negative_product from narrow_arithmetic order by id;
-➤ id[4,32,0]  ¦  unchanged[3,38,0]  ¦  doubled[-5,64,0]  ¦  product[-5,64,0]  ¦  delta[-6,8,0]  ¦  remainder[-6,8,0]  ¦  negated[3,0,0]  ¦  negative_product[3,38,0]  𝄀
+➤ id[4,32,0]  ¦  unchanged[-5,64,0]  ¦  doubled[-5,64,0]  ¦  product[-5,64,0]  ¦  delta[-6,8,0]  ¦  remainder[-6,8,0]  ¦  negated[3,0,0]  ¦  negative_product[3,38,0]  𝄀
 1  ¦  18446744073709551615  ¦  14  ¦  441  ¦  1  ¦  127  ¦  -18446744073709551615  ¦  -18446744073709551615  𝄀
 2  ¦  18446744073709551615  ¦  16  ¦  512  ¦  0  ¦  0  ¦  -18446744073709551615  ¦  -18446744073709551615  𝄀
 3  ¦  9223372036854775808  ¦  18  ¦  99  ¦  2  ¦  15  ¦  -9223372036854775808  ¦  -9223372036854775808  𝄀
@@ -308,10 +306,10 @@ select q, delta, incremented, doubled, remainder from sub_mixed.mixed_ok;
 ➤ q[-5,64,0]  ¦  delta[5,16,0]  ¦  incremented[-5,64,0]  ¦  doubled[-5,64,0]  ¦  remainder[3,38,0]  𝄀
 1  ¦  -9  ¦  5  ¦  6  ¦  1
 create database sub_signed_subtraction from decimal_author publication signed_subtraction_controls;
-select signed_left, signed_right, nested_delta from sub_signed_subtraction.signed_subtraction_controls order by id;
-➤ signed_left[-5,64,0]  ¦  signed_right[-5,64,0]  ¦  nested_delta[-5,64,0]  𝄀
--1  ¦  1  ¦  -2  𝄀
--2  ¦  2  ¦  -1
+select delta, signed_left, signed_right, nested_delta from sub_signed_subtraction.signed_subtraction_controls order by id;
+➤ delta[-5,64,0]  ¦  signed_left[-5,64,0]  ¦  signed_right[-5,64,0]  ¦  nested_delta[-5,64,0]  𝄀
+-1  ¦  -1  ¦  1  ¦  -2  𝄀
+1  ¦  -2  ¦  2  ¦  -1
 create database sub_default_subtraction from decimal_author publication default_subtraction;
 select delta from sub_default_subtraction.default_subtraction;
 ➤ delta[4,32,0]  𝄀

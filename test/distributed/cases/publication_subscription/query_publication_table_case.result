@@ -30,7 +30,7 @@ select @@lower_case_table_names;
 1
 create database case_sub from query_case_author publication exact_case;
 select order_id, rate, ratio from case_sub.exact_case order by order_id;
-➤ order_id[4,32,0]  ¦  rate[8,54,0]  ¦  ratio[8,54,0]  𝄀
+➤ order_id[4,32,0]  ¦  rate[8,53,31]  ¦  ratio[8,53,31]  𝄀
 1  ¦  10.0  ¦  3.3333333333333335
 show column_number from case_sub.EXACT_CASE;
 ➤ Number of columns in exact_case[-5,64,0]  𝄀

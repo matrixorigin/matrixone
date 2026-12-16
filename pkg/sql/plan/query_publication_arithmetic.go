@@ -28,10 +28,11 @@ import (
 
 func (b *baseBinder) bindQueryPublicationArithmetic(name string, args []*Expr) (*Expr, queryPublicationIntegerDomain, error) {
 	binding := b.builder.queryPublication
+	ctx := function.WithNoUnsignedSubtraction(b.GetContext(), mysql.HasSQLMode(binding.sqlMode, mysql.SQLModeNoUnsignedSubtraction))
 	var domain queryPublicationIntegerDomain
 	if binding.newDefinition {
 		var err error
-		domain, err = binding.checkIntegerArithmetic(b.GetContext(), name, args)
+		domain, err = binding.checkIntegerArithmetic(ctx, name, args)
 		if err != nil {
 			return nil, domain, err
 		}
@@ -54,7 +55,7 @@ func (b *baseBinder) bindQueryPublicationArithmetic(name string, args []*Expr) (
 	// keep their frozen types. Use their ordinary types when resolving a
 	// parent with a DECIMAL operand outside that proven integer domain.
 	operands := []types.Type{binding.integerDomain(originalArgs[0]).ordinary, binding.integerDomain(originalArgs[1]).ordinary}
-	ordinary, err := function.GetFunctionByName(b.GetContext(), name, operands)
+	ordinary, err := function.GetFunctionByName(ctx, name, operands)
 	if err != nil {
 		return nil, domain, err
 	}
@@ -148,7 +149,7 @@ func (b *baseBinder) bindFrozenQueryPublicationArithmetic(name string, args []*E
 			return nil, nil
 		}
 		unsigned := left.IsUnsignedInt() || right.IsUnsignedInt()
-		signedSubtraction := name == "-" && unsigned && mysql.HasSQLMode(binding.sqlMode, "NO_UNSIGNED_SUBTRACTION")
+		signedSubtraction := name == "-" && unsigned && mysql.HasSQLMode(binding.sqlMode, mysql.SQLModeNoUnsignedSubtraction)
 		if name == "-" {
 			if !signedSubtraction && (left == right || left != types.T_uint64 && right != types.T_uint64) {
 				return nil, nil
@@ -224,7 +225,7 @@ func (b *queryPublicationBinding) checkIntegerArithmetic(ctx context.Context, na
 	}
 	left, right := types.T(args[0].Typ.Id), types.T(args[1].Typ.Id)
 	signedSubtraction := name == "-" && left.IsInteger() && right.IsInteger() &&
-		(left.IsUnsignedInt() || right.IsUnsignedInt()) && mysql.HasSQLMode(b.sqlMode, "NO_UNSIGNED_SUBTRACTION")
+		(left.IsUnsignedInt() || right.IsUnsignedInt()) && mysql.HasSQLMode(b.sqlMode, mysql.SQLModeNoUnsignedSubtraction)
 
 	leftDomain, rightDomain := b.integerDomain(args[0]), b.integerDomain(args[1])
 	if !(left.IsInteger() || left.IsDecimal() && leftDomain.bounds.min != nil) ||
@@ -275,8 +276,8 @@ func (b *queryPublicationBinding) checkIntegerArithmetic(ctx context.Context, na
 		bounds = integerExpressionRange{}
 	}
 	if signedSubtraction {
-		// The frozen subtraction uses signed BIGINT. The ordinary overload
-		// ignores this SQL mode and may still use unsigned or narrower arithmetic.
+		// The frozen subtraction uses signed BIGINT. Registration must compare it
+		// to the ordinary overload selected under the same SQL mode.
 		if out.Oid != types.T_int64 {
 			return queryPublicationIntegerDomain{}, moerr.NewNotSupported(ctx, "integer subtraction with incompatible result type under NO_UNSIGNED_SUBTRACTION in a query publication")
 		}

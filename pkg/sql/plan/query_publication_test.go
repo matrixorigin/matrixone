@@ -22,11 +22,13 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/pubsub"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/statsinfo"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
@@ -519,6 +521,79 @@ func TestQueryPublicationOutputProtectsMetadataAndLocks(t *testing.T) {
 	}
 }
 
+func TestQueryPublicationResultMetadataWithLocalSource(t *testing.T) {
+	ctx := newQueryPublicationOptimizerContext(t, "select id from terms")
+	table := ctx.tables["terms"]
+	table.Cols[0].Typ.AutoIncr = true
+	table.Cols[1].Unique = true
+	table.Cols[1].NotNull = true
+	freezeQueryPublicationForTest(t, ctx, "select id as public_id, amount as public_amount from terms")
+
+	for _, tc := range []struct {
+		name, sql                     string
+		publicNullable, localNullable bool
+	}{
+		{"direct", "select l.id, l.amount, p.public_id, p.public_amount from sales.terms l join sub.export p on l.id=p.public_id", false, false},
+		{"published nullable side", "select l.id, l.amount, p.public_id, p.public_amount from sales.terms l left join (select public_id, public_amount from sub.export) p on l.id=p.public_id", true, false},
+		{"local nullable side", "select l.id, l.amount, p.public_id, p.public_amount from sub.export p left join sales.terms l on p.public_id=l.id", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := planQueryPublicationForTest(t, ctx, tc.sql)
+			cols := GetResultColumnsFromPlan(p)
+			require.Len(t, cols, 4)
+			require.True(t, cols[0].Primary)
+			require.True(t, cols[0].Typ.AutoIncr)
+			require.Equal(t, !tc.localNullable, cols[0].Typ.NotNullable)
+			require.True(t, cols[1].Unique)
+			require.Equal(t, !tc.localNullable, cols[1].Typ.NotNullable)
+			for _, col := range cols[2:] {
+				require.NotNil(t, col.QueryPublicationMetadata)
+				require.Equal(t, "sub", col.DbName)
+				require.Equal(t, "export", col.TblName)
+				require.Equal(t, col.Name, col.OriginName)
+				require.False(t, col.Primary)
+				require.False(t, col.Unique)
+				require.False(t, col.Typ.AutoIncr)
+				require.Equal(t, !tc.publicNullable, col.Typ.NotNullable)
+			}
+		})
+	}
+}
+
+func TestQueryPublicationUnsignedSubtractionModeIsolation(t *testing.T) {
+	for _, tc := range []struct {
+		name, storedMode, subscriberMode string
+		publicType, localType            types.T
+	}{
+		{"signed publication", mysql.SQLModeNoUnsignedSubtraction, "", types.T_int64, types.T_uint32},
+		{"signed subscriber", "", mysql.SQLModeNoUnsignedSubtraction, types.T_uint32, types.T_int64},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := newQueryPublicationOptimizerContext(t, "select id from terms")
+			for _, col := range ctx.tables["terms"].Cols {
+				col.Typ.Id = int32(types.T_uint32)
+			}
+			ctx.sqlModeOverride = &tc.subscriberMode
+			stmt, err := mysql.ParseOne(t.Context(), "select amount-id as delta from terms", 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+			definition, err := BuildQueryPublicationDefinition(ctx, stmt.(*tree.Select), ctx.meta, 1, tc.storedMode, 4)
+			require.NoError(t, err)
+			require.Equal(t, int32(tc.publicType), definition.Columns[0].Type.Id)
+			encoded, err := json.Marshal(definition)
+			require.NoError(t, err)
+			ctx.meta.QueryDefinition = string(encoded)
+
+			p := planQueryPublicationForTest(t, ctx,
+				"select p.delta, l.amount-l.id as local_delta from sub.export p cross join sales.terms l")
+			cols := GetResultColumnsFromPlan(p)
+			require.Len(t, cols, 2)
+			require.Equal(t, int32(tc.publicType), cols[0].Typ.Id)
+			require.Equal(t, int32(tc.localType), cols[1].Typ.Id)
+		})
+	}
+}
+
 func TestQueryPublicationAuthorArithmeticSignature(t *testing.T) {
 	ctx := newQueryPublicationOptimizerContext(t, "select id from terms")
 	terms := &TableDef{
@@ -725,6 +800,17 @@ func TestQueryPublicationArithmeticCatalogSignatures(t *testing.T) {
 		{"u/v", types.T_float64, 0, 0}, {"u DIV v", types.T_int64, 0, 0}, {"u%v", types.T_uint32, 32, -1},
 		{"i-u", types.T_int64, 64, -1}, {"u-i", types.T_int64, 64, -1},
 		{"tinys-u", types.T_int64, 64, -1},
+		{"tinyu-tinyu2", types.T_int64, 64, -1},
+		{"smallu-smallu2", types.T_int64, 64, -1},
+		{"u-v", types.T_int64, 64, -1},
+		{"wideu-wideu2", types.T_int64, 64, -1},
+		{"wideu-wides", types.T_int64, 64, -1},
+		{"wides-wideu", types.T_int64, 64, -1},
+		{"tinys-tinyu", types.T_int64, 64, -1},
+		{"tinyu-tinys", types.T_int64, 64, -1},
+		{"u-tinys", types.T_int64, 64, -1},
+		{"(u-v)+1", types.T_int64, 64, -1},
+		{"(u+1)-wideu", types.T_int64, 64, -1},
 		{"(u+1)-4", types.T_int64, 64, -1}, {"(u+1)-v", types.T_int64, 64, -1},
 		{"((u+1)-4)+1", types.T_int64, 64, -1},
 		{"(((wides-u)%4)+4)+u", types.T_uint64, 64, -1},
@@ -767,7 +853,7 @@ func TestQueryPublicationArithmeticCatalogSignatures(t *testing.T) {
 	const mixedAdd = "mixed signed and unsigned integer + in a query publication"
 	const mixedMultiply = "mixed signed and unsigned integer * in a query publication"
 	const mixedSubtract = "mixed signed and unsigned integer - in a query publication"
-	const modeSubtract = "integer subtraction with incompatible result type under NO_UNSIGNED_SUBTRACTION in a query publication"
+
 	const narrowAdd = "narrow integer + in a query publication"
 	const narrowMultiply = "narrow integer * in a query publication"
 	const integerDerivedDecimalAdd = "integer-derived decimal + in a query publication"
@@ -819,17 +905,6 @@ func TestQueryPublicationArithmeticCatalogSignatures(t *testing.T) {
 		{"u+i", mixedAdd, types.T_uint64, 64, -1},
 		{"i*u", mixedMultiply, types.T_uint64, 64, -1},
 		{"u*i", mixedMultiply, types.T_uint64, 64, -1},
-		{"tinyu-tinyu2", modeSubtract, types.T_int64, 64, -1},
-		{"smallu-smallu2", modeSubtract, types.T_int64, 64, -1},
-		{"u-v", modeSubtract, types.T_int64, 64, -1},
-		{"wideu-wideu2", modeSubtract, types.T_int64, 64, -1},
-		{"wideu-wides", modeSubtract, types.T_int64, 64, -1},
-		{"wides-wideu", modeSubtract, types.T_int64, 64, -1},
-		{"tinys-tinyu", modeSubtract, types.T_int64, 64, -1},
-		{"tinyu-tinys", modeSubtract, types.T_int64, 64, -1},
-		{"u-tinys", modeSubtract, types.T_int64, 64, -1},
-		{"(u-v)+1", modeSubtract, types.T_int64, 64, -1},
-		{"(u+1)-wideu", modeSubtract, types.T_int64, 64, -1},
 	} {
 		t.Run(c.expr, func(t *testing.T) {
 			definition := &pubsub.QueryPublicationDefinition{
@@ -896,7 +971,7 @@ func TestQueryPublicationArithmeticCatalogSignatures(t *testing.T) {
 		{"select (-wideu*wides)+(-wideu*wides) as result from terms", integerDerivedDecimalAdd},
 		{"select (-wideu*wides)-(-(-wideu*wides)) as result from terms", integerDerivedDecimalSubtract},
 		{"select (tinyu+1)+9223372036854775552 as result from terms", mixedAdd},
-		{"select 9223372036854775808+i as result from terms", mixedAdd},
+		{"select 18446744073709551615+i as result from terms", mixedAdd},
 		{"select ((u+1)%2)+9223372036854775807 as result from terms", mixedAdd},
 		{"select -(u+1)*9223372036854775807 as result from terms", mixedMultiply},
 		{"select -(u+1)*i as result from terms", mixedMultiply},
@@ -958,6 +1033,57 @@ func TestQueryPublicationArithmeticCatalogSignatures(t *testing.T) {
 			require.ErrorContains(t, err, c.rejection)
 		})
 	}
+
+	t.Run("mixed unsigned addition across signed BIGINT boundary", func(t *testing.T) {
+		const sql = "select 9223372036854775808+i as result from terms"
+		ctx.dbs[meta.DbName] = true
+		proc := ctx.GetProcess()
+		input := batch.NewWithSize(1)
+		defer input.Clean(proc.Mp())
+		input.Vecs[0] = vector.NewVec(types.T_int32.ToType())
+		for _, value := range []int32{math.MinInt32, -1, 0, math.MaxInt32} {
+			require.NoError(t, vector.AppendFixed(input.Vecs[0], value, false, proc.Mp()))
+		}
+		input.SetRowCount(4)
+		const base = uint64(1) << 63
+		want := []uint64{base - (1 << 31), base - 1, base, base + math.MaxInt32}
+		for _, mode := range []string{"ordinary", "publication"} {
+			t.Run(mode, func(t *testing.T) {
+				stmt, err := mysql.ParseOne(t.Context(), sql, 1)
+				require.NoError(t, err)
+				defer stmt.Free()
+				builder := NewQueryBuilder(planpb.Query_SELECT, ctx, false, true)
+				var expr *Expr
+				if mode == "ordinary" {
+					bindCtx := NewBindContext(builder, nil)
+					bindCtx.defaultDatabase = meta.DbName
+					_, err := builder.bindSelect(stmt.(*tree.Select), bindCtx, false)
+					require.NoError(t, err)
+					expr = bindCtx.projects[0]
+				} else {
+					id, definition, err := builder.bindQueryPublicationSelect(stmt.(*tree.Select), meta, nil, 1, "", 4, 0, true)
+					require.NoError(t, err)
+					require.Equal(t, int32(types.T_uint64), definition.Columns[0].Type.Id)
+					expr = builder.ctxByNode[id].projects[0]
+				}
+				require.Equal(t, int32(types.T_uint64), expr.Typ.Id)
+				// Map the sole bound column to the one-column input batch.
+				expr = DeepCopyExpr(expr)
+				walkQueryPublicationExpr(expr, func(e *Expr) {
+					if col := e.GetCol(); col != nil {
+						col.RelPos, col.ColPos = 0, 0
+					}
+				})
+				exec, err := colexec.NewExpressionExecutor(proc, expr)
+				require.NoError(t, err)
+				defer exec.Free()
+				result, err := exec.Eval(proc, []*batch.Batch{input}, nil)
+				require.NoError(t, err)
+				require.False(t, result.HasNull())
+				require.Equal(t, want, vector.MustFixedColWithTypeCheck[uint64](result))
+			})
+		}
+	})
 }
 
 func TestQueryPublicationIntegerDivTypePairs(t *testing.T) {

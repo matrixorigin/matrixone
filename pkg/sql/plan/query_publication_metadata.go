@@ -88,10 +88,10 @@ func queryPublicationMetadataSQL(view string, def *TableDef) string {
 		fields["COLUMN_TYPE"] = columnType
 		fields["SRS_ID"] = "(case when upper(mo_show_visible_bin(type_bin,3)) like '% SRID %' " +
 			"then cast(split_part(upper(mo_show_visible_bin(type_bin,3)), ' SRID ', 2) as bigint) else NULL end)"
-		fields["CHARACTER_MAXIMUM_LENGTH"] = "internal_char_length(type_bin)"
-		fields["CHARACTER_OCTET_LENGTH"] = "internal_char_size(type_bin)"
-		fields["NUMERIC_PRECISION"] = "internal_numeric_precision(type_bin)"
-		fields["NUMERIC_SCALE"] = "internal_numeric_scale(type_bin)"
+		fields["CHARACTER_MAXIMUM_LENGTH"] = "internal_char_length(type_bin, members)"
+		fields["CHARACTER_OCTET_LENGTH"] = "internal_char_size(type_bin, members)"
+		fields["NUMERIC_PRECISION"] = "internal_numeric_precision(type_bin, members)"
+		fields["NUMERIC_SCALE"] = "internal_numeric_scale(type_bin, members)"
 		fields["DATETIME_PRECISION"] = "internal_datetime_scale(type_bin)"
 		fields["CHARACTER_SET_NAME"] = sysview.InformationSchemaColumnCharacterSetSQL("type_bin")
 		fields["COLLATION_NAME"] = sysview.ColumnCollationSQL("type_bin", true)

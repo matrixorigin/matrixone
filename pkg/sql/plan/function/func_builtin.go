@@ -26,6 +26,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/hashmap"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/runtime"
@@ -668,8 +669,123 @@ func moShowColUnique(constraintStr string, colName string) bool {
 	return containsCol
 }
 
+func decodeSetValues(value string) []string {
+	switch value {
+	case "":
+		return nil
+	case ",":
+		return []string{""}
+	default:
+		return strings.Split(value, ",")
+	}
+}
+
+// internalDeclaredLabelCharLength derives the information_schema character
+// metadata of a declared ENUM or SET column from the catalog label list:
+// ENUM reports its longest member (decoding framed or legacy encodings via
+// types.DecodeEnumMembers), SET reports every member joined by the separating
+// commas.
+func internalDeclaredLabelCharLength(typ types.Type, declaredLabels string) (int64, bool, error) {
+	switch typ.Oid {
+	case types.T_enum:
+		members, err := types.DecodeEnumMembers(declaredLabels, typ.GetEnumEncoding())
+		if err != nil {
+			return 0, false, err
+		}
+		longest := 0
+		for _, member := range members {
+			if width := utf8.RuneCountInString(member); width > longest {
+				longest = width
+			}
+		}
+		return int64(longest), true, nil
+	case types.T_uint64:
+		members := decodeSetValues(declaredLabels)
+		if len(members) == 0 {
+			return 0, false, nil
+		}
+		length := int64(len(members) - 1)
+		for _, member := range members {
+			length += int64(utf8.RuneCountInString(member))
+		}
+		return length, true, nil
+	}
+	return 0, false, nil
+}
+
+// builtInInternalIndexSubPart reports the retained prefix length of one
+// index part from mo_catalog.mo_indexes.algo_params. MySQL reports
+// information_schema.STATISTICS.SUB_PART and SHOW INDEX Sub_part as the
+// number of indexed characters and SQL NULL when the whole column is indexed.
+func builtInInternalIndexSubPart(parameters []*vector.Vector,
+	result vector.FunctionResultWrapper,
+	_ *process.Process,
+	length int,
+	selectList *FunctionSelectList,
+) error {
+	indexParameters := vector.GenerateFunctionStrParameter(parameters[0])
+	columnNames := vector.GenerateFunctionStrParameter(parameters[1])
+	rs := vector.MustFunctionResult[int64](result)
+	for i := uint64(0); i < uint64(length); i++ {
+		params, paramsNull := indexParameters.GetStrValue(i)
+		columnName, columnNull := columnNames.GetStrValue(i)
+		if paramsNull || columnNull {
+			if err := rs.Append(0, true); err != nil {
+				return err
+			}
+			continue
+		}
+		prefixLength := int64(0)
+		valid := false
+		lengths, err := catalog.IndexPrefixLengthsFromParamsWithError(
+			functionUtil.QuickBytesToStr(params))
+		if err == nil {
+			column := functionUtil.QuickBytesToStr(columnName)
+			if value, ok := lengths[column]; ok {
+				prefixLength, valid = int64(value), true
+			} else {
+				// Older catalog rows can retain the declared spelling's
+				// case; rename reconciliation matches case-insensitively.
+				for part, value := range lengths {
+					if strings.EqualFold(part, column) {
+						prefixLength, valid = int64(value), true
+						break
+					}
+				}
+			}
+		}
+		if err := rs.Append(prefixLength, !valid); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func internalDeclaredLabelOctetLength(characterLength int64) int64 {
+	return characterLength * int64(utf8.UTFMax)
+}
+
+func declaredLabelColumn(declaredLabels vector.FunctionParameterWrapper[types.Varlena], hasDeclaredLabels bool, oid types.T, i uint64) bool {
+	if !hasDeclaredLabels {
+		return false
+	}
+	labels, labelNull := declaredLabels.GetStrValue(i)
+	if labelNull {
+		return false
+	}
+	if oid == types.T_enum {
+		return true
+	}
+	return oid == types.T_uint64 && len(decodeSetValues(functionUtil.QuickBytesToStr(labels))) > 0
+}
+
 func builtInInternalCharLength(parameters []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int, selectList *FunctionSelectList) error {
 	p1 := vector.GenerateFunctionStrParameter(parameters[0])
+	var declaredLabels vector.FunctionParameterWrapper[types.Varlena]
+	hasDeclaredLabels := len(parameters) > 1
+	if hasDeclaredLabels {
+		declaredLabels = vector.GenerateFunctionStrParameter(parameters[1])
+	}
 	rs := vector.MustFunctionResult[int64](result)
 	for i := uint64(0); i < uint64(length); i++ {
 		v, null := p1.GetStrValue(i)
@@ -681,6 +797,22 @@ func builtInInternalCharLength(parameters []*vector.Vector, result vector.Functi
 			// row. The direct method call keeps typ on the stack.
 			if err := typ.Unmarshal(v); err != nil {
 				return err
+			}
+			if hasDeclaredLabels {
+				labels, labelNull := declaredLabels.GetStrValue(i)
+				if !labelNull {
+					charLength, ok, err := internalDeclaredLabelCharLength(
+						typ, functionUtil.QuickBytesToStr(labels))
+					if err != nil {
+						return err
+					}
+					if ok {
+						if err := rs.Append(charLength, false); err != nil {
+							return err
+						}
+						continue
+					}
+				}
 			}
 			if typ.Oid.IsMySQLString() {
 				if err := rs.Append(int64(typ.Width), false); err != nil {
@@ -698,6 +830,11 @@ func builtInInternalCharLength(parameters []*vector.Vector, result vector.Functi
 
 func builtInInternalCharSize(parameters []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int, selectList *FunctionSelectList) error {
 	p1 := vector.GenerateFunctionStrParameter(parameters[0])
+	var declaredLabels vector.FunctionParameterWrapper[types.Varlena]
+	hasDeclaredLabels := len(parameters) > 1
+	if hasDeclaredLabels {
+		declaredLabels = vector.GenerateFunctionStrParameter(parameters[1])
+	}
 	rs := vector.MustFunctionResult[int64](result)
 	for i := uint64(0); i < uint64(length); i++ {
 		v, null := p1.GetStrValue(i)
@@ -709,6 +846,22 @@ func builtInInternalCharSize(parameters []*vector.Vector, result vector.Function
 			// row. The direct method call keeps typ on the stack.
 			if err := typ.Unmarshal(v); err != nil {
 				return err
+			}
+			if hasDeclaredLabels {
+				labels, labelNull := declaredLabels.GetStrValue(i)
+				if !labelNull {
+					charLength, ok, err := internalDeclaredLabelCharLength(
+						typ, functionUtil.QuickBytesToStr(labels))
+					if err != nil {
+						return err
+					}
+					if ok {
+						if err := rs.Append(internalDeclaredLabelOctetLength(charLength), false); err != nil {
+							return err
+						}
+						continue
+					}
+				}
 			}
 			switch typ.Oid {
 			case types.T_char, types.T_varchar, types.T_text:
@@ -736,6 +889,11 @@ func builtInInternalCharSize(parameters []*vector.Vector, result vector.Function
 
 func builtInInternalNumericPrecision(parameters []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int, selectList *FunctionSelectList) error {
 	p1 := vector.GenerateFunctionStrParameter(parameters[0])
+	var declaredLabels vector.FunctionParameterWrapper[types.Varlena]
+	hasDeclaredLabels := len(parameters) > 1
+	if hasDeclaredLabels {
+		declaredLabels = vector.GenerateFunctionStrParameter(parameters[1])
+	}
 	rs := vector.MustFunctionResult[int64](result)
 	for i := uint64(0); i < uint64(length); i++ {
 		v, null := p1.GetStrValue(i)
@@ -747,6 +905,12 @@ func builtInInternalNumericPrecision(parameters []*vector.Vector, result vector.
 			// row. The direct method call keeps typ on the stack.
 			if err := typ.Unmarshal(v); err != nil {
 				return err
+			}
+			if declaredLabelColumn(declaredLabels, hasDeclaredLabels, typ.Oid, i) {
+				if err := rs.Append(0, true); err != nil {
+					return err
+				}
+				continue
 			}
 			if typ.Oid.IsDecimal() {
 				if err := rs.Append(int64(typ.Width), false); err != nil {
@@ -764,6 +928,11 @@ func builtInInternalNumericPrecision(parameters []*vector.Vector, result vector.
 
 func builtInInternalNumericScale(parameters []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int, selectList *FunctionSelectList) error {
 	p1 := vector.GenerateFunctionStrParameter(parameters[0])
+	var declaredLabels vector.FunctionParameterWrapper[types.Varlena]
+	hasDeclaredLabels := len(parameters) > 1
+	if hasDeclaredLabels {
+		declaredLabels = vector.GenerateFunctionStrParameter(parameters[1])
+	}
 	rs := vector.MustFunctionResult[int64](result)
 	for i := uint64(0); i < uint64(length); i++ {
 		v, null := p1.GetStrValue(i)
@@ -775,6 +944,12 @@ func builtInInternalNumericScale(parameters []*vector.Vector, result vector.Func
 			// row. The direct method call keeps typ on the stack.
 			if err := typ.Unmarshal(v); err != nil {
 				return err
+			}
+			if declaredLabelColumn(declaredLabels, hasDeclaredLabels, typ.Oid, i) {
+				if err := rs.Append(0, true); err != nil {
+					return err
+				}
+				continue
 			}
 			if typ.Oid.IsDecimal() {
 				if err := rs.Append(int64(typ.Scale), false); err != nil {

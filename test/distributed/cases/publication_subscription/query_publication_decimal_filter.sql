@@ -72,17 +72,15 @@ select n div s as q, s-u as delta, u+(2+1) as incremented, (u+1)*2 as doubled, (
 create publication mixed_ok database src query
     (select n div s as q, s-u as delta, u+(2+1) as incremented, (u+1)*2 as doubled, (u+1)%2 as remainder from mixed_arithmetic) account decimal_reader;
 
--- 普通查询在该模式下仍使用无符号减法，查询发布不能把下溢改为负数。
+-- 普通查询和查询发布均按 NO_UNSIGNED_SUBTRACTION 计算有符号差值。
 create table unsigned_subtraction(id int primary key, a int unsigned, b int unsigned, s int);
 insert into unsigned_subtraction values (1,1,2,0), (2,2,1,0);
 set @saved_sql_mode = @@sql_mode;
 set sql_mode = 'NO_UNSIGNED_SUBTRACTION';
 select a-b as delta from unsigned_subtraction where id = 1;
-create publication bad_unsigned_subtraction database src query
-    (select a-b as delta from unsigned_subtraction) account decimal_reader;
-select s-a as signed_left, a-s as signed_right, (a+1)-4 as nested_delta from unsigned_subtraction order by id;
+select a-b as delta, s-a as signed_left, a-s as signed_right, (a+1)-4 as nested_delta from unsigned_subtraction order by id;
 create publication signed_subtraction_controls database src query
-    (select id, s-a as signed_left, a-s as signed_right, (a+1)-4 as nested_delta from unsigned_subtraction) account decimal_reader;
+    (select id, a-b as delta, s-a as signed_left, a-s as signed_right, (a+1)-4 as nested_delta from unsigned_subtraction) account decimal_reader;
 set sql_mode = @saved_sql_mode;
 select a-b as delta from unsigned_subtraction where id = 2;
 create publication default_subtraction database src query
@@ -218,7 +216,7 @@ select wide_q from sub_exact_div.exact_div;
 create database sub_mixed from decimal_author publication mixed_ok;
 select q, delta, incremented, doubled, remainder from sub_mixed.mixed_ok;
 create database sub_signed_subtraction from decimal_author publication signed_subtraction_controls;
-select signed_left, signed_right, nested_delta from sub_signed_subtraction.signed_subtraction_controls order by id;
+select delta, signed_left, signed_right, nested_delta from sub_signed_subtraction.signed_subtraction_controls order by id;
 create database sub_default_subtraction from decimal_author publication default_subtraction;
 select delta from sub_default_subtraction.default_subtraction;
 create database sub_narrow_controls from decimal_author publication narrow_controls;

@@ -501,20 +501,35 @@ func TestQueryPublicationResultWireMetadata(t *testing.T) {
 		{"empty set member", plan.Type{Id: int32(types.T_varchar)}, &plan.QueryPublicationColumnMetadata{DeclaredType: emptySet, Charset: 2}, defines.MYSQL_TYPE_STRING, defines.SET_FLAG, 0},
 		{"varchar", plan.Type{Id: int32(types.T_varchar), Width: 12}, &plan.QueryPublicationColumnMetadata{Width: 12}, defines.MYSQL_TYPE_VAR_STRING, 0, 36},
 		{"year", plan.Type{Id: int32(types.T_year), NotNullable: true}, &plan.QueryPublicationColumnMetadata{}, defines.MYSQL_TYPE_YEAR, defines.NOT_NULL_FLAG, uint32(types.MaxVarcharLen)},
-		{"ordinary", plan.Type{Id: int32(types.T_varchar), Width: 12, NotNullable: true}, nil, defines.MYSQL_TYPE_VAR_STRING, 0, ^uint32(0)},
+		{"ordinary", plan.Type{Id: int32(types.T_varchar), Width: 12, NotNullable: true}, nil, defines.MYSQL_TYPE_VAR_STRING, defines.NOT_NULL_FLAG | defines.MULTIPLE_KEY_FLAG, ^uint32(0)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			c, err := colDef2MysqlColumn(t.Context(), &plan.ColDef{
+			originType := tc.typ.Id
+			if tc.meta != nil {
+				originType = int32(types.T_enum)
+			}
+			c, err := resultMysqlColumn(t.Context(), &plan.ColDef{
 				Name: "alias", OriginName: "exported", DbName: "subscription", TblName: "publication",
 				Typ: tc.typ, QueryPublicationMetadata: tc.meta,
-			})
+			}, &plan.Query{ResultOrigins: []plan.ResultColumnOrigin{{
+				Schema: "physical_db", Table: "physical_table", Alias: "local_alias", Column: "physical_column",
+				TypeId: originType, MultipleKey: true,
+			}}}, 0)
 			require.NoError(t, err)
 			require.Equal(t, tc.wireType, c.ColumnType())
 			require.Equal(t, tc.size, c.Length())
 			require.Equal(t, uint16(tc.flags), c.Flag())
-			require.Equal(t, "exported", c.OrgName())
-			require.Equal(t, "publication", c.OrgTable())
-			require.Equal(t, "subscription", c.Schema())
+			if tc.meta == nil {
+				require.Equal(t, "physical_column", c.OrgName())
+				require.Equal(t, "physical_table", c.OrgTable())
+				require.Equal(t, "physical_db", c.Schema())
+				require.Equal(t, "local_alias", c.Table())
+			} else {
+				require.Equal(t, "exported", c.OrgName())
+				require.Equal(t, "publication", c.OrgTable())
+				require.Equal(t, "subscription", c.Schema())
+				require.Equal(t, "publication", c.Table())
+			}
 		})
 	}
 }

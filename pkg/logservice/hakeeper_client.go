@@ -25,6 +25,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/lni/dragonboat/v4"
 	"go.uber.org/zap"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -1076,12 +1077,12 @@ func isLegacyHAKeeperRetryableError(err error) bool {
 }
 
 func shouldResetHAKeeperClient(err error) bool {
-	// A caller-scoped cancellation does not mean the shared transport is broken.
-	// MORPC discards the timed-out future, while its read loop independently
-	// detects and reconnects a failed transport.
+	// Caller cancellation and a Raft timeout concern one request. Neither
+	// indicates a broken transport, and a timed-out proposal may have committed.
 	return err != nil &&
 		!errors.Is(err, context.Canceled) &&
-		!errors.Is(err, context.DeadlineExceeded)
+		!errors.Is(err, context.DeadlineExceeded) &&
+		!errors.Is(err, dragonboat.ErrTimeout)
 }
 
 func (c *managedHAKeeperClient) getPreparedClient(ctx context.Context) (*hakeeperClient, error) {
@@ -1184,6 +1185,14 @@ func (c *managedHAKeeperClient) waitRetry(ctx context.Context, cause error) erro
 		// this deadline. Do not add a new retry for these errors when the caller
 		// supplied a backend-wait budget; retain the prior EOF retry policy.
 		return cause
+	}
+	// A failed transport has already been detached. If another caller
+	// published a replacement, there is no reconnect to back off.
+	c.mu.Lock()
+	ready := c.mu.client != nil
+	c.mu.Unlock()
+	if ready {
+		return nil
 	}
 	timer := time.NewTimer(hakeeperClientRetryInterval)
 	defer timer.Stop()
@@ -1594,6 +1603,12 @@ func (c *hakeeperClient) request(ctx context.Context, req pb.Request) (pb.Respon
 	future, err := c.client.Send(ctx, c.addr, r)
 	if err != nil {
 		r.Release()
+		// Send rejected the request before enqueue. This MORPC client is a
+		// replaceable transport. Managed Close is enforced by retry admission.
+		// Never reinterpret an error from a response as a failed send.
+		if moerr.IsMoErrCode(err, moerr.ErrClientClosed) {
+			return pb.Response{}, moerr.NewBackendClosedNoCtx()
+		}
 		return pb.Response{}, normalizeHAKeeperClientError(ctx, err)
 	}
 	defer future.Close()

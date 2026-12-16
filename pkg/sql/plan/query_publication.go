@@ -408,11 +408,13 @@ func (builder *QueryBuilder) bindQueryPublicationSelect(stmt *tree.Select, meta 
 	}
 	previousBinding, previousForUpdate := builder.queryPublication, builder.isForUpdate
 	builder.queryPublication, builder.isForUpdate = binding, false
-	previousCompatibility := builder.mysqlCompatible
+	previousCompatibility, previousUnsignedSubtraction := builder.mysqlCompatible, builder.noUnsignedSubtraction
 	builder.mysqlCompatible = !mysql.HasSQLMode(mode, "ONLY_FULL_GROUP_BY")
+	builder.noUnsignedSubtraction = mysql.HasSQLMode(mode, mysql.SQLModeNoUnsignedSubtraction)
 	defer func() {
 		builder.queryPublication, builder.isForUpdate = previousBinding, previousForUpdate
 		builder.mysqlCompatible = previousCompatibility
+		builder.noUnsignedSubtraction = previousUnsignedSubtraction
 	}()
 	ctx := NewBindContext(builder, nil)
 	ctx.defaultDatabase = meta.DbName

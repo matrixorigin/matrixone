@@ -20,6 +20,10 @@ type SQLModeFlag uint8
 
 const SQLModeMatrixOneNative = "MATRIXONE_NATIVE"
 
+// SQLModeNoUnsignedSubtraction selects signed result-domain binding for
+// subtraction when either operand is unsigned.
+const SQLModeNoUnsignedSubtraction = "NO_UNSIGNED_SUBTRACTION"
+
 const (
 	sqlModeANSIQuotes         = "ANSI_QUOTES"
 	sqlModePipesAsConcat      = "PIPES_AS_CONCAT"

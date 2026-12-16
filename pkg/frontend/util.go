@@ -2327,7 +2327,7 @@ func resultMysqlColumn(ctx context.Context, col *plan.ColDef, query *plan.Query,
 		return nil, err
 	}
 	origins := query.GetResultOrigins()
-	if pos < 0 || pos >= len(origins) || origins[pos].Column == "" {
+	if col.QueryPublicationMetadata != nil || pos < 0 || pos >= len(origins) || origins[pos].Column == "" {
 		return c, nil
 	}
 	origin := &origins[pos]
@@ -2376,7 +2376,7 @@ func colDef2MysqlColumn(ctx context.Context, col *plan.ColDef) (*MysqlColumn, er
 			return nil, err
 		}
 	}
-	setColFlag(c)
+	setColFlag(c, col)
 
 	// For TIMESTAMPADD function compatibility with MySQL:
 	// GetResultColumnsFromPlan sets the return type based on input type and unit:
