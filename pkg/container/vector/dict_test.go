@@ -23,6 +23,7 @@ import (
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/stretchr/testify/require"
@@ -379,6 +380,53 @@ func TestDictBorrowedFlattenIsChargedAndOwned(t *testing.T) {
 			require.Zero(t, query.CurrNB())
 		})
 	}
+}
+
+func TestDictSQLColumnAccountCapacity(t *testing.T) {
+	cache := mpool.MustNewZero()
+	query := mpool.MustNewZero()
+	c := dictCase{typ: types.T_int32.ToType(), rows: 8192, ndv: 7}
+	src := buildDictSource(t, c, cache, rand.New(rand.NewSource(4)))
+	defer src.Free(cache)
+	dict := NewVec(c.typ, cache)
+	defer dict.Free(cache)
+	ok, err := EncodeDict(dict, src, cache)
+	require.NoError(t, err)
+	require.True(t, ok)
+	bs, err := dict.MarshalBinary()
+	require.NoError(t, err)
+
+	reg, err := mpool.NewAllocationAccountRegistry(1, 64)
+	require.NoError(t, err)
+	account, err := reg.Open(16 << 10) // Flattening 8192 int32 values needs 32 KiB.
+	require.NoError(t, err)
+	q, err := query.WithAccount(account, mpool.AllocationOwnerSelection, 1, mpool.AllocationCapacityClassDefault)
+	require.NoError(t, err)
+	var v Vector
+	require.NoError(t, v.UnmarshalBinary(bs))
+	v.ChargeFlattenTo(q)
+	require.ErrorIs(t, v.Flatten(), mpool.ErrAllocationAccountCapacity)
+
+	// Like pipeline recovery, turn the accessor panic into the client-facing error.
+	var recovered *moerr.Error
+	func() {
+		defer func() {
+			if p := recover(); p != nil {
+				recovered = moerr.ConvertPanicError(t.Context(), p)
+			}
+		}()
+		NewSQLColumn(&v)
+	}()
+	require.NotNil(t, recovered)
+	require.Equal(t, moerr.ErrOOM, recovered.ErrorCode())
+	require.Equal(t, moerr.ER_ENGINE_OUT_OF_MEMORY, recovered.MySQLCode())
+	require.ErrorContains(t, recovered, mpool.ErrAllocationAccountCapacity.Error())
+	require.True(t, v.IsDict())
+	requireSameDictRows(t, src, &v)
+	require.Zero(t, query.CurrNB())
+	account.Seal()
+	_, err = reg.Finalize(account)
+	require.NoError(t, err)
 }
 
 func TestDictWithoutPoolDoesNotFlatten(t *testing.T) {
