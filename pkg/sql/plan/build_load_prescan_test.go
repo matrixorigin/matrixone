@@ -24,6 +24,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/config"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
@@ -435,4 +436,35 @@ func TestPrepareLoadScanDefaultSmallFileFallback(t *testing.T) {
 	require.Zero(t, param.Tail.IgnoredLines)
 	require.Len(t, fs.readers, 1)
 	require.Equal(t, 1, fs.readers[0].closes)
+}
+
+func TestStrictCSVRecordLimitTransport(t *testing.T) {
+	p := &tree.ExternParam{}
+	p.ScanType, p.Format, p.Filepath = tree.S3, tree.CSV, "data.csv"
+	p.Strict, p.Parallel = true, true
+	p.Tail = &tree.TailParameter{}
+	decode := func() *tree.ExternParam {
+		s, err := marshalLoadSourceParam(p)
+		require.NoError(t, err)
+		var worker tree.ExternParam
+		require.NoError(t, json.Unmarshal([]byte(s), &worker))
+		require.Zero(t, p.CSVRecordLimit, "the prepared AST must not retain a bound")
+		return &worker
+	}
+	worker := decode()
+	local := int64(config.LargestEntryLimit)
+	require.Equal(t, local, worker.CSVRecordLimit)
+	for _, limit := range []int64{local / 2, local, local + 1} {
+		worker.CSVRecordLimit = limit
+		require.Equal(t, min(local, limit), CSVConfigForLoad(worker).MaxRecordSize)
+	}
+	for _, file := range []string{"data.csv.gz", "*.csv"} {
+		p.Filepath = file
+		require.Zero(t, decode().CSVRecordLimit)
+	}
+	p.Filepath = "data.csv"
+	p.Strict = false
+	require.Zero(t, decode().CSVRecordLimit)
+	p.Strict, p.Parallel = true, false
+	require.Zero(t, decode().CSVRecordLimit)
 }
