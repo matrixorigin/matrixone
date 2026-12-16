@@ -945,13 +945,30 @@ func TestPrepareZoneMapAreaHighMetaColumnCountNoOverflow(t *testing.T) {
 					require.Equal(t, 57+100*int64(i), types.DecodeInt64(last.GetMaxBuf()))
 				}
 
-				if count == 1025 && blockCount == 1 {
-					// An old writer stored 64 in the index but still wrote all 1025 slots.
-					offset, _ := BlockIndex(area).BlockMetaPos(0)
+				if count >= 1024 {
+					// Reproduce the old writer: both each length and every subsequent
+					// offset were computed from the wrapped uint16 length.
 					legacy := ZoneMapArea(bytes.Clone(area))
-					BlockIndex(legacy).SetBlockMetaPos(0, offset, ZoneMapSize)
-					require.Equal(t, area.GetZoneMap(lastSeqnum, 0), legacy.GetZoneMap(lastSeqnum, 0))
+					index := BlockIndex(legacy)
+					legacyLength := uint32(uint16(blockLength))
+					for i := range blockCount {
+						index.SetBlockMetaPos(i, index.Length()+i*legacyLength, legacyLength)
+					}
+					for i := range blockCount {
+						for _, seqnum := range []uint16{0, lastSeqnum} {
+							if blockCount == 1 {
+								want := area.GetZoneMap(seqnum, i)
+								got := legacy.GetZoneMap(seqnum, i)
+								require.Len(t, got, len(want))
+								require.Equal(t, want[:ZoneMapSize], got[:ZoneMapSize])
+							} else {
+								require.Nil(t, legacy.GetZoneMap(seqnum, i))
+							}
+						}
+					}
 				}
+				require.Nil(t, area.GetZoneMap(count, 0))
+				require.Nil(t, area.GetZoneMap(0, blockCount))
 			})
 		}
 	}

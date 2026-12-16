@@ -780,7 +780,8 @@ func TestRewriteCheckpointPreservesSparseAndNonMonotonicDataObjects(t *testing.T
 
 			objectID := objectio.NewObjectid()
 			sourceName := objectio.BuildObjectNameWithObjectID(&objectID)
-			sourceWriter, err := ioutil.NewBlockWriterNew(srcFS, sourceName, 0, tc.sourceSeqnums, false)
+			const sourceSchemaVersion = 17
+			sourceWriter, err := ioutil.NewBlockWriterNew(srcFS, sourceName, sourceSchemaVersion, tc.sourceSeqnums, false)
 			require.NoError(t, err)
 			sourceWriter.SetAppendable()
 			sourceWriter.SetPrimaryKey(uint16(tc.sortKeyPos))
@@ -864,6 +865,11 @@ func TestRewriteCheckpointPreservesSparseAndNonMonotonicDataObjects(t *testing.T
 			require.Equal(t, tc.wantPKMax, types.DecodeInt64(zm.GetMaxBuf()))
 
 			rewrittenObjLoc := rewrittenStats.ObjectLocation()
+			var objectReader objectio.ObjectReader
+			objectReader.Init(rewrittenObjLoc, dstFS)
+			header, err := objectReader.ReadHeader(ctx, engine.DebugAllocator)
+			require.NoError(t, err)
+			require.Equal(t, uint32(sourceSchemaVersion), header.SchemaVersion())
 			rewrittenMeta, err := objectio.FastLoadObjectMeta(ctx, &rewrittenObjLoc, false, dstFS)
 			require.NoError(t, err)
 			dataMeta := rewrittenMeta.MustDataMeta()

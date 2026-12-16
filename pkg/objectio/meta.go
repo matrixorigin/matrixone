@@ -321,21 +321,39 @@ func (zma ZoneMapArea) BlockCount() uint32 {
 	return types.DecodeUint32(zma[:blockCountLen])
 }
 
-func (zma ZoneMapArea) GetZoneMap(idx uint16, BlockID uint32) ZoneMap {
-	blockIndex := BlockIndex(zma)
-	blockOff, blockLength := blockIndex.BlockMetaPos(BlockID)
-	offset := blockOff + uint32(idx)*ZoneMapSize
-	end := blockOff + blockLength
-	if offset >= end {
-		// Old writers truncated each block length to uint16 but wrote all slots.
-		// A whole number of missing 64 KiB spans at the end identifies that layout.
-		lastOff, lastLength := blockIndex.BlockMetaPos(blockIndex.BlockCount() - 1)
-		unindexed := int64(len(zma)) - int64(lastOff) - int64(lastLength)
-		if unindexed > 0 && unindexed%(1<<16) == 0 {
-			end = offset + blockLength
-		}
+// GetZoneMap returns a view bounded by the owning block, or nil when the
+// slot is missing or the persisted index cannot identify the block safely.
+func (zma ZoneMapArea) GetZoneMap(idx uint16, blockID uint32) ZoneMap {
+	areaLength := uint64(len(zma))
+	if areaLength < blockCountLen {
+		return nil
 	}
-	return persistedZoneMapView(ZoneMap(zma[offset:end:end]))
+	blockIndex := BlockIndex(zma)
+	blockCount := blockIndex.BlockCount()
+	indexLength := blockCountLen + uint64(blockCount)*posLen
+	if blockID >= blockCount || indexLength > areaLength {
+		return nil
+	}
+
+	blockOff, blockLength := blockIndex.BlockMetaPos(blockID)
+	blockEnd := uint64(blockOff) + uint64(blockLength)
+	lastOff, lastLength := blockIndex.BlockMetaPos(blockCount - 1)
+	if uint64(lastOff)+uint64(lastLength) != areaLength {
+		// Old writers used uint16 arithmetic for indexed lengths and offsets,
+		// but emitted every slot. Only a single-block area identifies the full
+		// block unambiguously without separate per-block metadata.
+		if blockCount != 1 || uint64(blockOff) != indexLength ||
+			blockEnd >= areaLength || (areaLength-blockEnd)%(1<<16) != 0 {
+			return nil
+		}
+		blockEnd = areaLength
+	}
+
+	offset := uint64(blockOff) + uint64(idx)*ZoneMapSize
+	if uint64(blockOff) < indexLength || blockEnd > areaLength || offset+ZoneMapSize > blockEnd {
+		return nil
+	}
+	return persistedZoneMapView(ZoneMap(zma[offset:blockEnd:blockEnd]))
 }
 
 type Header []byte
@@ -361,8 +379,8 @@ func (h Header) SetSchemaVersion(ver uint32) {
 	copy(h[8+2+ExtentSize:8+2+ExtentSize+4], types.EncodeUint32(&ver))
 }
 
-func (h Header) SchemaVersion(ver uint32) {
-	types.DecodeUint32(h[8+2+ExtentSize : 8+2+ExtentSize+4])
+func (h Header) SchemaVersion() uint32 {
+	return types.DecodeUint32(h[8+2+ExtentSize : 8+2+ExtentSize+4])
 }
 
 // Magic returns the object magic stored in the first 8 bytes of the header

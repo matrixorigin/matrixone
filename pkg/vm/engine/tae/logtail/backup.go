@@ -966,7 +966,8 @@ func ReWriteCheckpointAndBlockFromKey(
 				bat.Clean(engine.DebugAllocator)
 				return nil, true, nil
 			}
-			persistedSeqnums, rawLayout, err := loadBlockColumnLayout(ctx, fs, oData.stats.ObjectLocation())
+			sourceLocation := oData.stats.ObjectLocation()
+			persistedSeqnums, rawLayout, err := loadBlockColumnLayout(ctx, fs, sourceLocation)
 			if err != nil {
 				bat.Clean(engine.DebugAllocator)
 				return nil, true, err
@@ -980,6 +981,19 @@ func ReWriteCheckpointAndBlockFromKey(
 					len(persistedSeqnums),
 					len(bat.Vecs),
 				)
+			}
+			sourceReader, err := objectio.NewObjectReaderWithStr(
+				sourceLocation.Name().String(), fs,
+				objectio.WithMetaCachePolicyOption(fileservice.SkipFullFilePreloads|fileservice.ExactRead),
+			)
+			if err != nil {
+				bat.Clean(engine.DebugAllocator)
+				return nil, true, err
+			}
+			sourceHeader, err := sourceReader.ReadHeader(ctx, engine.DebugAllocator)
+			if err != nil {
+				bat.Clean(engine.DebugAllocator)
+				return nil, true, err
 			}
 			userVecs := make([]*vector.Vector, 0, len(bat.Vecs))
 			userSeqnums := make([]uint16, 0, len(bat.Vecs))
@@ -1021,7 +1035,7 @@ func ReWriteCheckpointAndBlockFromKey(
 				sortKeyIdx = uint16(idx)
 			}
 
-			writer, err := ioutil.NewBlockWriterNew(dstFs, name, 0, userSeqnums, false)
+			writer, err := ioutil.NewBlockWriterNew(dstFs, name, sourceHeader.SchemaVersion(), userSeqnums, false)
 			if err != nil {
 				result.Clean(engine.DebugAllocator)
 				return nil, true, err
