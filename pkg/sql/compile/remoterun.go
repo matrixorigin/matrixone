@@ -936,6 +936,8 @@ func convertToPipelineInstruction(op vm.Operator, proc *process.Process, ctx *sc
 			Types:               convertToPlanTypes(t.GroupByTypes),
 			EmptyGroupingSetIds: t.EmptyGroupingSetIDs,
 			EmptyGroupingSet:    t.EmptyGroupingSet,
+			PartialHashMode:     t.PartialHashMode,
+			PartialKeyNullable:  t.PartialKeyNullable,
 		}
 		in.ProjectList = t.ProjectList
 		EncodeMergeGroup(t, in.Agg)
@@ -1605,6 +1607,8 @@ func convertToVmOperator(opr *pipeline.Instruction, ctx *scopeContext, eng engin
 		arg.GroupByTypes = convertToTypes(t.Types)
 		arg.EmptyGroupingSetIDs = t.EmptyGroupingSetIds
 		arg.EmptyGroupingSet = t.EmptyGroupingSet
+		arg.PartialHashMode = t.PartialHashMode
+		arg.PartialKeyNullable = t.PartialKeyNullable
 		arg.ProjectList = opr.ProjectList
 		op = arg
 		DecodeMergeGroup(op.(*group.MergeGroup), opr.Agg)

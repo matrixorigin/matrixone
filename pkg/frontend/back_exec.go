@@ -1202,6 +1202,7 @@ type backSession struct {
 	effectiveMatrixOneNativeMode      bool
 	hasEffectiveMatrixOneNativeMode   bool
 	forcePessimisticRC                bool
+	txnUnlockWait                     time.Duration
 	cloneSnapshotUsesBackgroundTxn    bool
 	cancelTxnCreateWithRequest        bool
 	authorizationSnapshot             *txnclient.SnapshotAdmission

@@ -250,6 +250,215 @@ type CreateFunction struct {
 	// in the routine body so execution never has to infer them later.
 	Mode       string
 	NullPolicy string
+	// Aggregate makes the statement CREATE AGGREGATE: Args are its inputs
+	// and the options name its functions. ReturnType, Language and Body are
+	// unset.
+	Aggregate *AggregateOptions
+}
+
+// AggregateFuncRef names a function a user-defined aggregate calls: a name,
+// bare or qualified (db.name, always a UDF), or a string literal ('+',
+// 'greatest'), matched case-insensitively.
+type AggregateFuncRef struct {
+	// Name is the name, when it was not a string.
+	Name *FunctionName
+	// Quoted is the string, when Name is nil.
+	Quoted string
+}
+
+func (node *AggregateFuncRef) Format(ctx *FmtCtx) {
+	if node.Name != nil {
+		node.Name.Format(ctx)
+		return
+	}
+	ctx.WriteByte('\'')
+	ctx.WriteString(strings.ReplaceAll(node.Quoted, "'", "''"))
+	ctx.WriteByte('\'')
+}
+
+// AggregateOptions are the options of CREATE AGGREGATE.
+type AggregateOptions struct {
+	SFunc       *AggregateFuncRef
+	CombineFunc *AggregateFuncRef
+	FinalFunc   *AggregateFuncRef
+	// SType is the state's types; Multi says it was a parenthesized list.
+	SType []ResolvableTypeReference
+	Multi bool
+	// InitCond is the initial state, literals; nil when absent.
+	InitCond []Expr
+	// Moving holds the moving-aggregate options (MSFUNC, MINVFUNC, MSTYPE,
+	// MFINALFUNC, MINITCOND) as SFunc, InvFunc, SType, FinalFunc and
+	// InitCond; nil when none is given.
+	Moving *AggregateOptions
+	// InvFunc is MINVFUNC, of Moving.
+	InvFunc *AggregateFuncRef
+}
+
+// Merge adds the options of o, failing when one is given twice.
+func (node *AggregateOptions) Merge(o *AggregateOptions) error {
+	return node.merge(o, "")
+}
+
+// merge is Merge of options whose names take prefix ("M" for Moving's).
+func (node *AggregateOptions) merge(o *AggregateOptions, prefix string) error {
+	dup := func(name string) error {
+		return moerr.NewInvalidInputNoCtxf("aggregate option %s%s given twice", prefix, name)
+	}
+	for _, r := range []struct {
+		name string
+		dst  **AggregateFuncRef
+		src  *AggregateFuncRef
+	}{
+		{"SFUNC", &node.SFunc, o.SFunc},
+		{"COMBINEFUNC", &node.CombineFunc, o.CombineFunc},
+		{"FINALFUNC", &node.FinalFunc, o.FinalFunc},
+		{"INVFUNC", &node.InvFunc, o.InvFunc},
+	} {
+		if r.src == nil {
+			continue
+		}
+		if *r.dst != nil {
+			return dup(r.name)
+		}
+		*r.dst = r.src
+	}
+	if o.SType != nil {
+		if node.SType != nil {
+			return dup("STYPE")
+		}
+		node.SType, node.Multi = o.SType, o.Multi
+	}
+	if o.InitCond != nil {
+		if node.InitCond != nil {
+			return dup("INITCOND")
+		}
+		node.InitCond = o.InitCond
+	}
+	if o.Moving != nil {
+		if node.Moving == nil {
+			node.Moving = &AggregateOptions{}
+		}
+		return node.Moving.merge(o.Moving, "M")
+	}
+	return nil
+}
+
+func (node *AggregateOptions) Format(ctx *FmtCtx) {
+	ctx.WriteString("(sfunc = ")
+	node.SFunc.Format(ctx)
+	ctx.WriteString(", stype = ")
+	formatAggregateList(ctx, node.Multi, len(node.SType), func(i int) {
+		node.SType[i].(*T).InternalType.Format(ctx)
+	})
+	if node.CombineFunc != nil {
+		ctx.WriteString(", combinefunc = ")
+		node.CombineFunc.Format(ctx)
+	}
+	if node.FinalFunc != nil {
+		ctx.WriteString(", finalfunc = ")
+		node.FinalFunc.Format(ctx)
+	}
+	if node.InitCond != nil {
+		ctx.WriteString(", initcond = ")
+		node.formatInitCond(ctx)
+	}
+	if m := node.Moving; m != nil {
+		ctx.WriteString(", msfunc = ")
+		m.SFunc.Format(ctx)
+		ctx.WriteString(", minvfunc = ")
+		m.InvFunc.Format(ctx)
+		ctx.WriteString(", mstype = ")
+		formatAggregateList(ctx, m.Multi, len(m.SType), func(i int) {
+			m.SType[i].(*T).InternalType.Format(ctx)
+		})
+		if m.FinalFunc != nil {
+			ctx.WriteString(", mfinalfunc = ")
+			m.FinalFunc.Format(ctx)
+		}
+		if m.InitCond != nil {
+			ctx.WriteString(", minitcond = ")
+			m.formatInitCond(ctx)
+		}
+	}
+	ctx.WriteByte(')')
+}
+
+func (node *AggregateOptions) formatInitCond(ctx *FmtCtx) {
+	formatAggregateList(ctx, len(node.InitCond) != 1 || node.Multi, len(node.InitCond), func(i int) {
+		text, _ := node.InitCondText(i)
+		ctx.WriteString(text)
+	})
+}
+
+// valid checks the options whose names take prefix ("M" for Moving's).
+func (node *AggregateOptions) valid(prefix string) error {
+	if node.SFunc == nil {
+		return moerr.NewInvalidInputNoCtxf("CREATE AGGREGATE needs %sSFUNC", prefix)
+	}
+	if len(node.SType) == 0 {
+		return moerr.NewInvalidInputNoCtxf("CREATE AGGREGATE needs %sSTYPE", prefix)
+	}
+	if node.InitCond != nil && len(node.InitCond) != len(node.SType) {
+		return moerr.NewInvalidInputNoCtxf("%sINITCOND has %d values, %sSTYPE has %d",
+			prefix, len(node.InitCond), prefix, len(node.SType))
+	}
+	for _, e := range node.InitCond {
+		if u, ok := e.(*UnaryExpr); ok && u.Op == UNARY_MINUS {
+			e = u.Expr
+		}
+		if _, ok := e.(*NumVal); !ok {
+			return moerr.NewInvalidInputNoCtxf("%sINITCOND takes literals", prefix)
+		}
+	}
+	return nil
+}
+
+// InitCondText is the SQL text of INITCOND value i; null is true when it is
+// NULL.
+func (node *AggregateOptions) InitCondText(i int) (text string, null bool) {
+	e := node.InitCond[i]
+	minus := ""
+	if u, ok := e.(*UnaryExpr); ok && u.Op == UNARY_MINUS {
+		minus, e = "-", u.Expr
+	}
+	num, ok := e.(*NumVal)
+	if !ok {
+		// Valid refuses anything but a literal.
+		return "null", true
+	}
+	switch num.ValType {
+	case P_null:
+		return "null", true
+	case P_char:
+		quoted := strings.NewReplacer(`\`, `\\`, "'", "''").Replace(num.String())
+		return minus + "'" + quoted + "'", false
+	}
+	return minus + num.String(), false
+}
+
+func formatAggregateList(ctx *FmtCtx, paren bool, n int, item func(int)) {
+	if paren {
+		ctx.WriteByte('(')
+	}
+	for i := 0; i < n; i++ {
+		if i != 0 {
+			ctx.WriteString(", ")
+		}
+		item(i)
+	}
+	if paren {
+		ctx.WriteByte(')')
+	}
+}
+
+// NewCreateAggregate makes CREATE [OR REPLACE] AGGREGATE name (args) (opts).
+func NewCreateAggregate(replace bool, name *FunctionName, args FunctionArgs, opts *AggregateOptions) *CreateFunction {
+	node := reuse.Alloc[CreateFunction](nil)
+	node.Replace = replace
+	node.Name = name
+	node.Args = args
+	node.Aggregate = opts
+	return node
 }
 
 type PythonFunctionOptions struct {
@@ -271,6 +480,18 @@ func NewCreateFunction(replace bool, name *FunctionName, args FunctionArgs, retu
 }
 
 func (node *CreateFunction) Valid() error {
+	if node.Aggregate != nil {
+		if err := node.Aggregate.valid(""); err != nil {
+			return err
+		}
+		if m := node.Aggregate.Moving; m != nil {
+			if m.InvFunc == nil {
+				return moerr.NewInvalidInputNoCtx("CREATE AGGREGATE needs MINVFUNC with MSFUNC")
+			}
+			return m.valid("M")
+		}
+		return nil
+	}
 	node.Language = strings.ToLower(node.Language)
 	if node.ReturnType.IsTable() {
 		if node.Language != string(SQL) {
@@ -340,7 +561,11 @@ func (node *CreateFunction) Format(ctx *FmtCtx) {
 	if node.Replace {
 		ctx.WriteString("or replace ")
 	}
-	ctx.WriteString("function ")
+	if node.Aggregate != nil {
+		ctx.WriteString("aggregate ")
+	} else {
+		ctx.WriteString("function ")
+	}
 
 	// func_name (args)
 	node.Name.Format(ctx)
@@ -353,6 +578,11 @@ func (node *CreateFunction) Format(ctx *FmtCtx) {
 		def.Format(ctx)
 	}
 	ctx.WriteString(")")
+	if node.Aggregate != nil {
+		ctx.WriteByte(' ')
+		node.Aggregate.Format(ctx)
+		return
+	}
 
 	// returns type
 	ctx.WriteString(" returns ")
@@ -411,6 +641,8 @@ type DropFunction struct {
 	Name     *FunctionName
 	Args     FunctionArgs
 	IfExists bool
+	// Aggregate makes the statement DROP AGGREGATE.
+	Aggregate bool
 }
 
 func (node DropFunction) TypeName() string { return "tree.DropFunction" }
@@ -427,7 +659,11 @@ func (node *DropFunction) reset() {
 }
 
 func (node *DropFunction) Format(ctx *FmtCtx) {
-	ctx.WriteString("drop function ")
+	if node.Aggregate {
+		ctx.WriteString("drop aggregate ")
+	} else {
+		ctx.WriteString("drop function ")
+	}
 	if node.IfExists {
 		ctx.WriteString("if exists ")
 	}

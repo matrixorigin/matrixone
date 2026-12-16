@@ -148,16 +148,17 @@ func TestOrderedPercentileAccountedPartialMergeAndGuards(t *testing.T) {
 	vec := buildFixedVec(t, mp, dst.exec.argTypes[0], values)
 	defer vec.Free(mp)
 	require.NoError(t, src.exec.BulkFill(0, []*vector.Vector{vec}))
-	var encoded bytes.Buffer
-	require.NoError(t, src.exec.SaveIntermediateResultOfChunk(0, &encoded))
-	require.NoError(t, src.exec.UnmarshalFromReader(bytes.NewReader(encoded.Bytes()), mp))
+	transferPartial(t, src.exec, 0, src.exec, mp)
 	for i := 0; i < 2; i++ {
 		require.NoError(t, dst.exec.PreflightBatchMerge(src.exec, 0, []uint64{1}))
 		require.NoError(t, dst.exec.BatchMerge(src.exec, 0, []uint64{1}))
 	}
 	require.True(t, dst.runs.Spilled())
+	cols := newPartialVecs(dst.exec, mp)
+	require.Error(t, dst.exec.PartialColumns(0, cols, mp))
+	require.Zero(t, cols[0].Length())
+	freeVecs(cols, mp)
 	var out bytes.Buffer
-	require.Error(t, dst.exec.SaveIntermediateResultOfChunk(0, &out))
 	require.Error(t, dst.exec.SaveIntermediateResult(1, [][]uint8{{1}}, &out))
 	require.Error(t, dst.exec.SaveSpillIntermediateRows(0, []int64{0}, &out))
 	require.Zero(t, out.Len())
