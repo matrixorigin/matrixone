@@ -173,8 +173,8 @@ analyze table t(id);
 ➤ approx_count_distinct(id)[-5,64,0]  𝄀
 3
 analyze table t;
-➤ approx_count_distinct(id)[-5,64,0]  ¦  approx_count_distinct(keep)[-5,64,0]  𝄀
-3  ¦  2
+➤ Table[12,0,0]  ¦  Op[12,0,0]  ¦  Msg_type[12,0,0]  ¦  Msg_text[12,0,0]  𝄀
+rdb_dst.t  ¦  analyze  ¦  status  ¦  OK
 /*+ {"rewrites": {"rdb_dst.t": "select * from rdb_dst.t where keep = 1"}} */ analyze table t(id);
 ➤ approx_count_distinct(id)[-5,64,0]  𝄀
 2
