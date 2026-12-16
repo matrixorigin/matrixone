@@ -752,3 +752,241 @@ func TestObjectWriterRejectsUnresolvedTypeBeforeMutation(t *testing.T) {
 	}
 	require.Zero(t, mp.CurrNB())
 }
+
+func TestObjectWriterSortKeyZoneMapSparseAndNonMonotonic(t *testing.T) {
+	ctx := context.Background()
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+
+	tests := []struct {
+		name          string
+		seqnums       []uint16
+		colVals       [][]int64
+		sortKeySeqnum uint16
+		wantInited    bool
+		wantMin       int64
+		wantMax       int64
+	}{
+		{
+			name:    "non-monotonic composite pk evolved layout",
+			seqnums: []uint16{0, 1, 3, 2},
+			colVals: [][]int64{
+				{1, 2},
+				{10, 20},
+				{1000, 2000}, // added user column at positional idx 2, seqnum 3
+				{50, 60},     // composite PK at positional idx 3, seqnum 2
+			},
+			sortKeySeqnum: 2,
+			wantInited:    true,
+			wantMin:       50,
+			wantMax:       60,
+		},
+		{
+			name:    "sparse dropped column layout with sortKey >= len(colmeta)",
+			seqnums: []uint16{0, 5},
+			colVals: [][]int64{
+				{1, 2},
+				{700, 800},
+			},
+			sortKeySeqnum: 5,
+			wantInited:    true,
+			wantMin:       700,
+			wantMax:       800,
+		},
+		{
+			name:    "absent sortKey seqnum leaves sortKey zonemap uninitialized",
+			seqnums: []uint16{0, 5},
+			colVals: [][]int64{
+				{1, 2},
+				{700, 800},
+			},
+			sortKeySeqnum: 99,
+			wantInited:    false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			fs, err := fileservice.NewMemoryFS(defines.SharedFileServiceName, fileservice.DisabledCacheConfig, nil)
+			require.NoError(t, err)
+			defer fs.Close(ctx)
+
+			bat := batch.NewWithSize(len(tc.colVals))
+			defer bat.Clean(mp)
+			metas := make([]ColumnMeta, len(tc.colVals))
+			for i, vals := range tc.colVals {
+				vec := vector.NewVec(types.T_int64.ToType(), mp)
+				require.NoError(t, vector.AppendFixedList(vec, vals, nil, mp))
+				bat.Vecs[i] = vec
+				zm := index.NewZM(types.T_int64, 0)
+				require.NoError(t, index.BatchUpdateZM(zm, vec))
+				meta := BuildObjectColumnMeta()
+				meta.SetZoneMap(zm)
+				metas[i] = meta
+			}
+			bat.SetRowCount(len(tc.colVals[0]))
+
+			id := NewObjectid()
+			objName := BuildObjectNameWithObjectID(&id)
+			writer, err := NewObjectWriter(objName, fs, 0, tc.seqnums, nil)
+			require.NoError(t, err)
+			writer.SetSortKeySeqnum(tc.sortKeySeqnum)
+			_, err = writer.Write(bat)
+			require.NoError(t, err)
+			writer.WriteObjectMeta(ctx, uint32(bat.RowCount()), metas)
+			blocks, err := writer.WriteEnd(ctx)
+			require.NoError(t, err)
+			require.Len(t, blocks, 1)
+
+			stats := writer.GetObjectStats()
+			zm := stats.SortKeyZoneMap()
+			require.Equal(t, tc.wantInited, zm.IsInited())
+			if tc.wantInited {
+				require.Equal(t, tc.wantMin, types.DecodeInt64(zm.GetMinBuf()))
+				require.Equal(t, tc.wantMax, types.DecodeInt64(zm.GetMaxBuf()))
+			}
+
+			loc := BuildLocation(objName, blocks[0].BlockHeader().MetaLocation(), blocks[0].GetRows(), blocks[0].GetID())
+			loaded, err := FastLoadObjectMeta(ctx, &loc, false, fs)
+			require.NoError(t, err)
+			dataMeta := loaded.MustDataMeta()
+			require.Equal(t, tc.sortKeySeqnum, dataMeta.BlockHeader().SortKey())
+			for i, seq := range tc.seqnums {
+				colZM := dataMeta.MustGetColumn(seq).ZoneMap()
+				require.True(t, colZM.IsInited())
+				require.Equal(t, tc.colVals[i][0], types.DecodeInt64(colZM.GetMinBuf()))
+				require.Equal(t, tc.colVals[i][len(tc.colVals[i])-1], types.DecodeInt64(colZM.GetMaxBuf()))
+			}
+		})
+	}
+	require.Zero(t, mp.CurrNB())
+}
+
+func TestPrepareZoneMapAreaHighMetaColumnCountNoOverflow(t *testing.T) {
+	ctx := context.Background()
+	mp := mpool.MustNewZero()
+	defer func() {
+		require.Zero(t, mp.CurrNB())
+		mpool.DeleteMPool(mp)
+	}()
+
+	fs, err := fileservice.NewMemoryFS(defines.SharedFileServiceName, fileservice.DisabledCacheConfig, nil)
+	require.NoError(t, err)
+	defer fs.Close(ctx)
+
+	// MetaColumnCount = 1025 so 1025 * ZoneMapSize (64) = 65600, which overflows uint16.
+	const highSeqnum = uint16(1024)
+	bat := batch.NewWithSize(1)
+	defer bat.Clean(mp)
+	bat.Vecs[0] = vector.NewVec(types.T_int64.ToType(), mp)
+	require.NoError(t, vector.AppendFixedList(bat.Vecs[0], []int64{42, 99}, nil, mp))
+	bat.SetRowCount(2)
+
+	id := NewObjectid()
+	objName := BuildObjectNameWithObjectID(&id)
+	writer, err := NewObjectWriter(objName, fs, 0, []uint16{highSeqnum}, nil)
+	require.NoError(t, err)
+	writer.SetSortKeySeqnum(highSeqnum)
+	block, err := writer.Write(bat)
+	require.NoError(t, err)
+
+	zm := index.NewZM(types.T_int64, 0)
+	require.NoError(t, index.BatchUpdateZM(zm, bat.Vecs[0]))
+	block.ColumnMeta(highSeqnum).SetZoneMap(zm)
+	objColMeta := BuildObjectColumnMeta()
+	objColMeta.SetZoneMap(zm)
+	writer.WriteObjectMeta(ctx, 2, []ColumnMeta{objColMeta})
+
+	blocks, err := writer.WriteEnd(ctx)
+	require.NoError(t, err)
+	require.Len(t, blocks, 1)
+
+	stats := writer.GetObjectStats()
+	require.True(t, stats.SortKeyZoneMap().IsInited())
+	require.Equal(t, int64(42), types.DecodeInt64(stats.SortKeyZoneMap().GetMinBuf()))
+	require.Equal(t, int64(99), types.DecodeInt64(stats.SortKeyZoneMap().GetMaxBuf()))
+
+	ext := blocks[0].BlockHeader().MetaLocation()
+	reader, err := NewObjectReader(&objName, &ext, fs)
+	require.NoError(t, err)
+	meta, err := reader.ReadAllMeta(ctx, mp)
+	require.NoError(t, err)
+	dataMeta := meta.MustDataMeta()
+	require.Equal(t, highSeqnum+1, dataMeta.BlockHeader().MetaColumnCount())
+
+	raw, err := reader.ReadExtent(ctx, dataMeta.BlockHeader().ZoneMapArea())
+	require.NoError(t, err)
+	offset, length := BlockIndex(raw).BlockMetaPos(0)
+	require.Equal(t, uint32(highSeqnum+1)*ZoneMapSize, length)
+	slotStart := offset + uint32(highSeqnum)*ZoneMapSize
+	slotZM := ZoneMap(raw[slotStart : slotStart+ZoneMapSize])
+	require.True(t, slotZM.IsInited())
+	require.Equal(t, int64(42), types.DecodeInt64(slotZM.GetMinBuf()))
+	require.Equal(t, int64(99), types.DecodeInt64(slotZM.GetMaxBuf()))
+}
+
+func TestPersistedColumnSeqnumsAndRemapSpecialColumnLayout(t *testing.T) {
+	ctx := context.Background()
+	mp := mpool.MustNewZero()
+	defer func() {
+		require.Zero(t, mp.CurrNB())
+		mpool.DeleteMPool(mp)
+	}()
+
+	fs, err := fileservice.NewMemoryFS(defines.SharedFileServiceName, fileservice.DisabledCacheConfig, nil)
+	require.NoError(t, err)
+	defer fs.Close(ctx)
+
+	// Non-monotonic sparse layout: seqs [0, 3, 2, ROWID(4), COMMITTS(5), ABORT(6)].
+	bat := batch.NewWithSize(6)
+	defer bat.Clean(mp)
+	bat.Vecs[0] = vector.NewVec(types.T_int64.ToType(), mp)
+	bat.Vecs[1] = vector.NewVec(types.T_int64.ToType(), mp)
+	bat.Vecs[2] = vector.NewVec(types.T_int64.ToType(), mp)
+	bat.Vecs[3] = vector.NewVec(types.T_Rowid.ToType(), mp)
+	bat.Vecs[4] = vector.NewVec(types.T_TS.ToType(), mp)
+	bat.Vecs[5] = vector.NewVec(types.T_bool.ToType(), mp)
+	require.NoError(t, vector.AppendFixed(bat.Vecs[0], int64(1), false, mp))
+	require.NoError(t, vector.AppendFixed(bat.Vecs[1], int64(30), false, mp))
+	require.NoError(t, vector.AppendFixed(bat.Vecs[2], int64(20), false, mp))
+	require.NoError(t, vector.AppendFixed(bat.Vecs[3], types.Rowid{}, false, mp))
+	require.NoError(t, vector.AppendFixed(bat.Vecs[4], types.BuildTS(10, 0), false, mp))
+	require.NoError(t, vector.AppendFixed(bat.Vecs[5], false, false, mp))
+	bat.SetRowCount(1)
+
+	id := NewObjectid()
+	objName := BuildObjectNameWithObjectID(&id)
+	writer, err := NewObjectWriter(
+		objName,
+		fs,
+		0,
+		[]uint16{0, 3, 2, SEQNUM_ROWID, SEQNUM_COMMITTS, SEQNUM_ABORT},
+		nil,
+	)
+	require.NoError(t, err)
+	writer.SetAppendable()
+	_, err = writer.Write(bat)
+	require.NoError(t, err)
+	blocks, err := writer.WriteEnd(ctx)
+	require.NoError(t, err)
+	require.Len(t, blocks, 1)
+
+	gotSeqnums := PersistedColumnSeqnums(blocks[0])
+	require.Equal(t, []uint16{0, 3, 2, 4, 5, 6}, gotSeqnums)
+
+	rawLayout := ResolveSpecialColumnLayout(blocks[0])
+	require.Equal(t, SpecialColumnLayout{PhysicalAddr: 4, CommitTS: 5, Abort: 6}, rawLayout)
+	require.True(t, rawLayout.IsSpecial(4))
+	require.True(t, rawLayout.IsSpecial(5))
+	require.True(t, rawLayout.IsSpecial(6))
+	require.False(t, rawLayout.IsSpecial(2))
+	require.False(t, rawLayout.IsSpecial(InvalidSpecialColumnPosition))
+
+	remapped := RemapSpecialColumnLayout(rawLayout, gotSeqnums)
+	require.Equal(t, SpecialColumnLayout{PhysicalAddr: 3, CommitTS: 4, Abort: 5}, remapped)
+	require.Equal(t, SpecialColumnLayout{
+		PhysicalAddr: InvalidSpecialColumnPosition,
+		CommitTS:     InvalidSpecialColumnPosition,
+		Abort:        InvalidSpecialColumnPosition,
+	}, RemapSpecialColumnLayout(rawLayout, []uint16{0, 3, 2}))
+}
