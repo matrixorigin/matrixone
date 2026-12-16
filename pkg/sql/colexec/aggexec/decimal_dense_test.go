@@ -15,7 +15,6 @@
 package aggexec
 
 import (
-	"bytes"
 	"fmt"
 	"strings"
 	"testing"
@@ -72,10 +71,7 @@ func TestDecimalDenseGroupBoundary(t *testing.T) {
 							require.NoError(t, scalar.Fill(int(group-1), row+1, []*vector.Vector{vec}))
 						}
 					}
-					var want, got bytes.Buffer
-					require.NoError(t, scalar.SaveIntermediateResultOfChunk(0, &want))
-					require.NoError(t, batch.SaveIntermediateResultOfChunk(0, &got))
-					require.Equal(t, want.Bytes(), got.Bytes())
+					require.Equal(t, partialBytes(t, scalar, 0, mp), partialBytes(t, batch, 0, mp))
 				})
 			}
 		}
@@ -154,10 +150,8 @@ func TestDecimalDenseCheckedOverflow(t *testing.T) {
 					}
 					require.NoError(t, scalarErr)
 					require.NoError(t, batchErr)
-					var want, got bytes.Buffer
-					require.NoError(t, scalar.SaveIntermediateResultOfChunk(0, &want))
-					require.NoError(t, batch.SaveIntermediateResultOfChunk(0, &got))
-					require.Equal(t, want.Bytes(), got.Bytes(), "SUM state and AVG count must match scalar Fill")
+					require.Equal(t, partialBytes(t, scalar, 0, mp), partialBytes(t, batch, 0, mp),
+						"SUM state and AVG count must match scalar Fill")
 				})
 			}
 		}

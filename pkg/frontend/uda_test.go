@@ -50,10 +50,16 @@ func TestUdaDependents(t *testing.T) {
 		`"result":{"oid":31}}`
 	noResult := `{"definition_schema_version":1,"stype":[{"oid":23}],` +
 		`"sfunc":{"builtin":"+"},"finalfunc":{"db":"e","name":"fin","arg_types":["double","bigint"]}}`
+	moving := `{"definition_schema_version":1,"stype":[{"oid":31}],"sfunc":{"builtin":"+"},"result":{"oid":31},` +
+		`"moving":{"stype":[{"oid":31},{"oid":23}],` +
+		`"sfunc":{"db":"d","name":"mstep","arg_types":["double","bigint","double"]},` +
+		`"invfunc":{"db":"d","name":"unstep","arg_types":["double","bigint","double"]},` +
+		`"finalfunc":{"db":"e","name":"mfin","arg_types":["double","bigint"]}}}`
 	bh := &backgroundExecTest{}
 	bh.init()
 	bh.sql2result[udaDependentsSQL] = udaDependentsResult([][]interface{}{
 		{"d", "agg", step},
+		{"d", "mov", moving},
 		{"d", "old", noResult},
 		{"d", "broken", "{not json"},
 	})
@@ -85,6 +91,22 @@ func TestUdaDependents(t *testing.T) {
 	require.NoError(t, checkUdaDependentsOnReplace(ctx, bh, "e", "fin", fin, []types.Type{types.T_float64.ToType()}))
 	err = checkUdaDependentsOnReplace(ctx, bh, "e", "fin", fin, []types.Type{types.T_int64.ToType()})
 	require.ErrorContains(t, err, "is the FINALFUNC of aggregate d.agg")
+
+	// A moving definition's functions: MSFUNC and MINVFUNC return its
+	// state, MFINALFUNC the aggregate's result.
+	sig := []string{"double", "bigint", "double"}
+	deps, err = udaDependents(ctx, bh, "d", "unstep", sig)
+	require.NoError(t, err)
+	require.Len(t, deps, 1)
+	require.Equal(t, "MINVFUNC", deps[0].role)
+	err = checkUdaDependentsOnDrop(ctx, bh, "d", "mstep", sig)
+	require.ErrorContains(t, err, "is the MSFUNC of aggregate d.mov")
+	require.NoError(t, checkUdaDependentsOnReplace(ctx, bh, "d", "unstep", sig, state))
+	err = checkUdaDependentsOnReplace(ctx, bh, "d", "unstep", sig, state[:1])
+	require.ErrorContains(t, err, "is the MINVFUNC of aggregate d.mov")
+	require.NoError(t, checkUdaDependentsOnReplace(ctx, bh, "e", "mfin", fin, state[:1]))
+	err = checkUdaDependentsOnReplace(ctx, bh, "e", "mfin", fin, state[1:])
+	require.ErrorContains(t, err, "is the MFINALFUNC of aggregate d.mov")
 }
 
 func TestUdaCatalogHelpers(t *testing.T) {

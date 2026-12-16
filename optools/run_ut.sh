@@ -3654,8 +3654,9 @@ function run_embedded_tests(){
             env ${ordinary_env[@]+"${ordinary_env[@]}"} LD_LIBRARY_PATH="${LD_LIBRARY_PATH}" CGO_CFLAGS="${CGO_CFLAGS}" CGO_LDFLAGS="${CGO_LDFLAGS}" \
             go test ${GO_MODULE_MODE} "${GO_RACE_TEST_FLAGS[@]}" -short -v -json -tags "${TAGS}" \
             -p "${ordinary_parallel}" -timeout "${UT_TIMEOUT}m" ${ordinary_scope}
-        test_status=$?
-        if (( test_status == 125 )); then return 125; fi
+        package_status=$?
+        if (( package_status == 125 )); then return 125; fi
+        if (( package_status != 0 )); then test_status=${package_status}; fi
     fi
     for package in ${batched_packages[@]+"${batched_packages[@]}"}; do
         # Publish ownership only after the preceding command has joined. Its

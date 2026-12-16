@@ -173,7 +173,16 @@ case "$1" in
    chmod +x "$2"
    exit 0
   fi
-  touch "$CASE_DIR/fallback"
+  if [[ "$MODE" == unknown-* ]]; then
+   [[ " $* " == *' -p 1 '* && -z "${MO_TEST_CLUSTER_ADMISSION_POOL_SIZE:-}" ]] || exit 110
+   root=github.com/matrixorigin/matrixone/pkg/tests
+   [[ "$*" == *" -timeout 17m $root/unknown $root/other" ]] || exit 111
+   [[ $(wc -l < "$CASE_DIR/events") == 6 ]] || exit 112
+   mkdir "$CASE_DIR/exclusive" || exit 113
+   [[ "$MODE" != unknown-failure ]] || exit 7
+  else
+   touch "$CASE_DIR/fallback"
+  fi
   printf '{"Action":"pass","Package":"fallback"}\n'
   exit 0 ;;
  tool)
@@ -190,7 +199,7 @@ case "$1" in
   done
   [[ -n "$package" && -n "$selector" ]] || exit 92
   printf '%s %s\n' "$package" "$selector" >> "$CASE_DIR/events"
-  if [[ "$MODE" == failure && "$package" == */upgrade && "$selector" == *TestA* ]]; then
+  if [[ ( "$MODE" == failure || "$MODE" == unknown-pool-failure ) && "$package" == */upgrade && "$selector" == *TestA* ]]; then
    printf '{"Action":"fail","Package":"%s"}\n' "$package"
    exit 7
   fi
@@ -199,7 +208,7 @@ case "$1" in
 esac
 exit 93
 `
-	for _, mode := range []string{"success", "with-batches", "batch-testmain", "pooled-testmain", "pooled-inventory-timeout", "testmain", "missing-source", "bad-inventory", "inventory-timeout", "low-disk", "goflags", "env-failure", "metadata-failure", "build-failure", "unknown-package", "failure"} {
+	for _, mode := range []string{"success", "with-batches", "batch-testmain", "pooled-testmain", "pooled-inventory-timeout", "testmain", "missing-source", "bad-inventory", "inventory-timeout", "low-disk", "goflags", "env-failure", "metadata-failure", "build-failure", "unknown-package", "unknown-failure", "unknown-pool-failure", "failure"} {
 		t.Run(mode, func(t *testing.T) {
 			t.Parallel()
 			script := `source ./run_ut.sh UT
@@ -223,8 +232,8 @@ elif [[ "$MODE" == low-disk ]]; then
  function df() { printf 'Filesystem 1024-blocks Used Available Capacity Mounted\nmock 1 1 0 100%% /\n'; }
 elif [[ "$MODE" == goflags ]]; then
  export GOFLAGS='-run=TestA'
-elif [[ "$MODE" == unknown-package ]]; then
- scope+=$'\ngithub.com/matrixorigin/matrixone/pkg/tests/unknown'
+elif [[ "$MODE" == unknown-* ]]; then
+ scope+=$'\ngithub.com/matrixorigin/matrixone/pkg/tests/unknown\ngithub.com/matrixorigin/matrixone/pkg/tests/other'
 elif [[ "$MODE" == inventory-timeout ]]; then
  function run_race_inventory_with_deadline() { deadline=1; return 124; }
 fi
@@ -246,18 +255,18 @@ if [[ "$MODE" == with-batches || "$MODE" == pooled-testmain ]]; then
 elif [[ "$MODE" == success ]]; then
  [[ ! -e "$CASE_DIR/engine" ]] || exit 122
 fi
-if [[ "$MODE" == failure ]]; then [[ "$status" == 1 ]] || exit 94
+if [[ "$MODE" == unknown-* ]]; then [[ -d "$CASE_DIR/exclusive" ]] || exit 114; fi
+if [[ "$MODE" == failure || "$MODE" == unknown-pool-failure ]]; then [[ "$status" == 1 ]] || exit 94
+elif [[ "$MODE" == unknown-failure ]]; then [[ "$status" != 0 ]] || exit 115
 elif [[ "$MODE" == inventory-timeout || "$MODE" == pooled-inventory-timeout ]]; then [[ "$status" == 124 ]] || exit 104
 else [[ "$status" == 0 ]] || exit 95; fi
 if [[ "$MODE" == low-disk || "$MODE" == goflags || "$MODE" == env-failure || "$MODE" == metadata-failure || "$MODE" == build-failure ]]; then
  [[ -f "$CASE_DIR/fallback" && ! -s "$CASE_DIR/events" ]] || exit 96
 else
+ [[ ! -e "$CASE_DIR/fallback" ]] || exit 97
  # An unclassified owner runs alone through go test after the measured pool.
- if [[ "$MODE" == unknown-package ]]; then
-  [[ -f "$CASE_DIR/fallback" ]] || exit 110
+ if [[ "$MODE" == unknown-* ]]; then
   [[ $(grep -c '/unknown ' "$CASE_DIR/events") == 0 ]] || exit 111
- else
-  [[ ! -e "$CASE_DIR/fallback" ]] || exit 97
  fi
  [[ $(grep -c '/multicn ' "$CASE_DIR/events") == 1 && $(grep -c '/arrowload ' "$CASE_DIR/events") == 1 ]] || exit 98
  if [[ "$MODE" == inventory-timeout || "$MODE" == pooled-inventory-timeout ]]; then

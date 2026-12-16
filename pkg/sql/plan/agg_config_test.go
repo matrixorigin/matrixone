@@ -30,7 +30,7 @@ func testOrderedGroupConcatConfig() *planpb.AggregateConfig {
 		GroupConcat: &planpb.GroupConcatConfig{
 			Separator:      ",",
 			ConcatArgCount: 1,
-			Order:          []*planpb.GroupConcatOrderKey{{ArgIndex: 1, Flag: uint32(planpb.OrderBySpec_ASC)}},
+			Order:          []*planpb.AggregateOrderKey{{ArgIndex: 1, Flag: uint32(planpb.OrderBySpec_ASC)}},
 		},
 	}}
 }
