@@ -21,6 +21,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -80,7 +81,43 @@ func encodeCSVStream(t *testing.T, codec, input string) []byte {
 	return b.Bytes()
 }
 
+func TestCompressedCSVSingleCore(t *testing.T) {
+	previous := runtime.GOMAXPROCS(1)
+	defer runtime.GOMAXPROCS(previous)
+	proc := localCSVTestProcess(t)
+	defer proc.Free()
+	p := localCSVTestParam()
+	p.Extern.CompressType = tree.GZIP
+	pr, pw := io.Pipe()
+	defer pr.Close()
+	defer pw.Close()
+	proc.Base.LoadLocalReader = pr
+	data := encodeCSVStream(t, tree.GZIP, "serial\n")
+	written := make(chan error, 1)
+	go func() {
+		_, err := pw.Write(data)
+		_ = pw.CloseWithError(err)
+		written <- err
+	}()
+	r, err := NewCsvReader(p, proc)
+	require.NoError(t, err)
+	defer r.Close()
+	empty, err := r.Open(p, proc)
+	require.NoError(t, err)
+	require.False(t, empty)
+	require.Nil(t, r.parallel)
+	b := localCSVTestBatch(proc)
+	defer b.Clean(proc.Mp())
+	eof, err := r.ReadBatch(t.Context(), b, proc, nil)
+	require.NoError(t, err)
+	require.True(t, eof)
+	require.NoError(t, <-written)
+	require.Equal(t, 1, b.RowCount())
+	require.Equal(t, "serial", b.Vecs[0].GetStringAt(0))
+}
+
 func TestCompressedCSVReplayAndErrors(t *testing.T) {
+	enableCSVTestWorkers(t)
 	for _, codec := range []string{tree.GZIP, tree.ZSTD} {
 		t.Run(codec, func(t *testing.T) {
 			proc := localCSVTestProcess(t)
@@ -157,6 +194,7 @@ func TestCompressedCSVReplayAndErrors(t *testing.T) {
 }
 
 func TestCompressedCSVCancel(t *testing.T) {
+	enableCSVTestWorkers(t)
 	for _, phase := range []string{"gzip-header", tree.GZIP, tree.ZSTD} {
 		t.Run(phase, func(t *testing.T) {
 			proc := localCSVTestProcess(t)

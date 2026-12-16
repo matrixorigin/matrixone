@@ -296,8 +296,7 @@ func (p *localCSVParallel) start(ctx context.Context, buf *batch.Batch, proc *pr
 		parsers[i].SetWorkerFastPath(true)
 	}
 	for _, parser := range parsers {
-		p.wg.Add(1)
-		go p.worker(parser)
+		p.startWorker(parser)
 	}
 	p.wg.Add(1)
 	go p.frame(framer)
@@ -342,8 +341,11 @@ func (p *localCSVParallel) frame(f *localCSVFramer) {
 		}
 	}
 }
-func (p *localCSVParallel) worker(parser *csvparser.CSVParser) {
-	defer p.wg.Done()
+
+// Snapshot operator state on the caller goroutine. External.Call can flush
+// profile counters as soon as the first batch is ready, before a later
+// worker has even started. Only the immutable configuration is shared.
+func (p *localCSVParallel) startWorker(parser *csvparser.CSVParser) {
 	param := *p.param
 	param.ErrorMode = ExternalErrorMode{}
 	fp := *param.Fileparam
@@ -351,6 +353,12 @@ func (p *localCSVParallel) worker(parser *csvparser.CSVParser) {
 	param.colLoaders = nil
 	param.colLoadersBat = nil
 	param.colLoadersAttrs = nil
+	p.wg.Add(1)
+	go p.worker(parser, &param)
+}
+
+func (p *localCSVParallel) worker(parser *csvparser.CSVParser, param *ExternalParam) {
+	defer p.wg.Done()
 	for {
 		select {
 		case <-p.ctx.Done():
@@ -359,7 +367,7 @@ func (p *localCSVParallel) worker(parser *csvparser.CSVParser) {
 			if !ok {
 				return
 			}
-			s.err = p.parseChunk(parser, s, &param)
+			s.err = p.parseChunk(parser, s, param)
 			s.done <- struct{}{}
 		}
 	}
