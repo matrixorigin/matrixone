@@ -75,6 +75,7 @@ func (filter *Filter) selectionCall(proc *process.Process, input *batch.Batch) (
 		}
 	}
 
+	filter.ctr.picks.NewBatch()
 	firstInvocation := !filter.ctr.subjectReuseAdmissionDone
 	filter.ctr.subjectReuseAdmissionDone = true
 	for i := range filter.ctr.allExecutors {

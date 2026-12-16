@@ -8474,6 +8474,7 @@ func (c *Compile) compileTPGroup(node *plan.Node, ss []*Scope, ns []*plan.Node) 
 		op.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 		ss[0].setRootOperator(op)
 		arg := constructMergeGroup(node, ns[node.Children[0]], op.Aggs, op.ProducesGroupingSets())
+		arg.PartialHashMode, arg.PartialKeyNullable = op.PartialHashMode()
 		arg.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 		ss[0].setRootOperator(arg)
 	} else {
@@ -8696,6 +8697,7 @@ func (c *Compile) compileMergeGroup(
 
 		currentFirstFlag = c.anal.isFirst
 		arg := constructMergeGroup(node, ns[node.Children[0]], op.Aggs, op.ProducesGroupingSets())
+		arg.PartialHashMode, arg.PartialKeyNullable = op.PartialHashMode()
 		arg.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 		rs.setRootOperator(arg)
 		c.anal.isFirst = false
@@ -8704,6 +8706,8 @@ func (c *Compile) compileMergeGroup(
 	} else {
 		var aggs []aggexec.AggFuncExecExpression
 		groupingAware := false
+		var hashMode int32
+		keyNullable := false
 
 		currentFirstFlag := c.anal.isFirst
 		for i := range ss {
@@ -8714,6 +8718,7 @@ func (c *Compile) compileMergeGroup(
 			if i == 0 {
 				aggs = op.Aggs
 				groupingAware = op.ProducesGroupingSets()
+				hashMode, keyNullable = op.PartialHashMode()
 			}
 		}
 		c.anal.isFirst = false
@@ -8726,6 +8731,7 @@ func (c *Compile) compileMergeGroup(
 
 		currentFirstFlag = c.anal.isFirst
 		arg := constructMergeGroup(node, ns[node.Children[0]], aggs, groupingAware)
+		arg.PartialHashMode, arg.PartialKeyNullable = hashMode, keyNullable
 		arg.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 		rs.setRootOperator(arg)
 		c.anal.isFirst = false

@@ -1078,16 +1078,15 @@ func (ag *aggState) readState(
 	return ag.readStateWithAllocation(mp, reader, info, nil)
 }
 
-func (ag *aggState) readStateWithAllocation(
+// prepareLoad readies the chunk to take cnt groups of a partial result or a
+// spill record: it keeps fixed-state vectors that fit, and otherwise starts
+// the chunk over.
+func (ag *aggState) prepareLoad(
 	mp *mpool.MPool,
-	reader io.Reader,
+	cnt int32,
 	info *aggInfo,
 	allocation *AllocationAccount,
-) (int32, error) {
-	cnt, err := types.ReadInt32(reader)
-	if err != nil {
-		return 0, err
-	}
+) error {
 	if cnt == 0 {
 		if !info.saveArg && info.makeObject == nil {
 			ag.length = 0
@@ -1101,11 +1100,10 @@ func (ag *aggState) readStateWithAllocation(
 			ag.length = 0
 			ag.capacity = 0
 		}
-		return 0, nil
+		return nil
 	}
-
 	if cnt < 0 || cnt > AggBatchSize {
-		return 0, moerr.NewInternalErrorNoCtxf("invalid count: %d", cnt)
+		return moerr.NewInternalErrorNoCtxf("invalid count: %d", cnt)
 	}
 	reuseVectors := !info.saveArg && info.makeObject == nil &&
 		len(ag.vecs) == len(info.stateTypes) && ag.capacity >= cnt &&
@@ -1117,11 +1115,24 @@ func (ag *aggState) readStateWithAllocation(
 				vec.CleanOnlyData()
 			}
 		}
-	} else {
-		ag.free(mp)
-		if err := ag.initWithAllocation(mp, cnt, cnt, info, false, allocation); err != nil {
-			return 0, err
-		}
+		return nil
+	}
+	ag.free(mp)
+	return ag.initWithAllocation(mp, cnt, cnt, info, false, allocation)
+}
+
+func (ag *aggState) readStateWithAllocation(
+	mp *mpool.MPool,
+	reader io.Reader,
+	info *aggInfo,
+	allocation *AllocationAccount,
+) (int32, error) {
+	cnt, err := types.ReadInt32(reader)
+	if err != nil {
+		return 0, err
+	}
+	if err := ag.prepareLoad(mp, cnt, info, allocation); err != nil || cnt == 0 {
+		return 0, err
 	}
 
 	if !info.saveArg {
@@ -2366,34 +2377,6 @@ func (ae *aggExec) UnmarshalSpillFromReader(
 	if magic != spillMagicNumber {
 		return moerr.NewInvalidInputNoCtx("invalid aggregate spill trailer")
 	}
-	return nil
-}
-
-func (ae *aggExec) SaveIntermediateResultOfChunk(chunk int, writer io.Writer) error {
-	if chunk < 0 || chunk >= len(ae.state) {
-		return moerr.NewInternalErrorNoCtx("chunk index out of range")
-	}
-
-	magic := magicNumber
-	if err := types.WriteUint64(writer, magic); err != nil {
-		return err
-	}
-
-	if err := types.WriteInt32(writer, int32(1)); err != nil {
-		return err
-	}
-	state, err := ae.wireChunk(chunk)
-	if err != nil {
-		return err
-	}
-	if err := state.writeAllStatesToBuf(
-		ae.mp, writer, &ae.aggInfo); err != nil {
-		return err
-	}
-	if err := types.WriteUint64(writer, magic); err != nil {
-		return err
-	}
-
 	return nil
 }
 

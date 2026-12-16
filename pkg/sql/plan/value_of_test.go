@@ -36,9 +36,12 @@ type multiValueMockCompilerContext struct {
 	*MockCompilerContext
 	t       *testing.T
 	sqlBody string
+	// resolved counts the resolutions of each name
+	resolved map[string]int
 }
 
 func (c *multiValueMockCompilerContext) ResolveUdf(name string, _ []*plan.Expr) (*function.Udf, error) {
+	c.resolved[name]++
 	i64, vc := types.T_int64.ToType(), types.T_varchar.ToType()
 	identity := func(u *function.Udf, language string) *function.Udf {
 		version, _ := udf.InProcessDefinitionSchemaVersion(language)
@@ -104,6 +107,15 @@ func (c *multiValueMockCompilerContext) ResolveUdf(name string, _ []*plan.Expr) 
 		u.FunctionID, u.DatabaseID, u.Revision, u.NamespaceVersion = 1, 1, 1, 1
 		require.NoError(c.t, u.LoadPythonTypeContract())
 		return u, nil
+	case "cv":
+		// takes and returns two values, as a COMBINEFUNC does a state
+		body := function.NewStarlarkRoutineBody("", "def main(a, b): return (a, b)")
+		body.Returns = []function.ReturnValue{function.NewReturnValue("", i64), function.NewReturnValue("", i64)}
+		raw, err := function.EncodeStarlarkRoutineBody(body)
+		require.NoError(c.t, err)
+		u := identity(&function.Udf{Body: raw, RetType: function.MultiReturnTypeName(2)}, udf.LanguageStarlark)
+		u.ArgsType = []types.Type{i64, i64}
+		return u, nil
 	case "sv":
 		raw, err := function.EncodeStarlarkRoutineBody(function.NewStarlarkRoutineBody("", "def main(a): return a"))
 		require.NoError(c.t, err)
@@ -117,11 +129,20 @@ func buildMultiValuePlan(t *testing.T, sql string) (*Plan, error) {
 }
 
 func buildMultiValuePlanWithSQLBody(t *testing.T, sql, sqlBody string) (*Plan, error) {
-	ctx := &multiValueMockCompilerContext{MockCompilerContext: NewMockCompilerContext(true, newPlanTestProcess(t)), t: t, sqlBody: sqlBody}
+	built, _, err := buildMultiValuePlanCounted(t, sql, sqlBody)
+	return built, err
+}
+
+// buildMultiValuePlanCounted also returns how many times each function name
+// resolved.
+func buildMultiValuePlanCounted(t *testing.T, sql, sqlBody string) (*Plan, map[string]int, error) {
+	ctx := &multiValueMockCompilerContext{MockCompilerContext: NewMockCompilerContext(true, newPlanTestProcess(t)), t: t, sqlBody: sqlBody,
+		resolved: make(map[string]int)}
 	stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, sql, 1)
 	require.NoError(t, err)
 	defer stmt.Free()
-	return BuildPlan(ctx, stmt, false, nil)
+	built, err := BuildPlan(ctx, stmt, false, nil)
+	return built, ctx.resolved, err
 }
 
 // valueCalls collects the f(x).k calls of every projection of built.
@@ -164,7 +185,7 @@ func TestBindValueOf(t *testing.T) {
 	require.Positive(t, indexes[2])
 
 	for sql, msg := range map[string]string{
-		"select mv(n_nationkey) from nation":             "mv returns 2 values; use mv(...).k to pick one",
+		"select mv(n_nationkey) from nation":             "mv returns 2 values; use mv(...).k to pick one or mv(...).* to spread them",
 		"select 1 + mv(n_nationkey) from nation":         "mv returns 2 values",
 		"select mv(n_nationkey).3 from nation":           "mv returns 2 values; value 3 does not exist",
 		"select mv(n_nationkey).0 from nation":           "value 0 does not exist",
@@ -284,4 +305,144 @@ func TestBindPythonValueOf(t *testing.T) {
 	require.ErrorContains(t, err, "use pv(...).k to pick one")
 	_, err = buildMultiValuePlan(t, "select pv(n_nationkey).sum from nation")
 	require.ErrorContains(t, err, "its values are total, label")
+}
+
+// projections is the project list of the last projection of built.
+func projections(t *testing.T, sql, sqlBody string) []*plan.Expr {
+	built, err := buildMultiValuePlanWithSQLBody(t, sql, sqlBody)
+	require.NoError(t, err, sql)
+	query := built.GetQuery()
+	return query.Nodes[query.Steps[0]].ProjectList
+}
+
+// A whole call is the row of its values, and f(x).* spreads them: each binds
+// to the same expressions as the values written by hand.
+func TestBindWholeValues(t *testing.T) {
+	for whole, byHand := range map[string]string{
+		"mv(n_nationkey) = (1, 'a')":  "mv(n_nationkey).1 = 1 and mv(n_nationkey).2 = 'a'",
+		"(1, 'a') <> mv(n_nationkey)": "1 <> mv(n_nationkey).1 or 'a' <> mv(n_nationkey).2",
+		"jv(n_nationkey) < jv(n_regionkey)": "jv(n_nationkey).2 < jv(n_regionkey).2 and jv(n_nationkey).1 = jv(n_regionkey).1 " +
+			"or jv(n_nationkey).1 < jv(n_regionkey).1",
+		"(jv(n_nationkey).*, 3) <=> (1, 2, 3)": "jv(n_nationkey).1 <=> 1 and jv(n_nationkey).2 <=> 2 and 3 <=> 3",
+		"cv(jv(n_nationkey).*).2":              "cv(jv(n_nationkey).1, jv(n_nationkey).2).2",
+		"cv(jv(n_nationkey).*) > (1, 2)": "cv(jv(n_nationkey).1, jv(n_nationkey).2).2 > 2 and cv(jv(n_nationkey).1, jv(n_nationkey).2).1 = 1 " +
+			"or cv(jv(n_nationkey).1, jv(n_nationkey).2).1 > 1",
+		// the argument of the whole call is bound once per value, as by hand
+		"mv((select max(r_regionkey) from region)) = (1, 'a')": "mv((select max(r_regionkey) from region)).1 = 1 " +
+			"and mv((select max(r_regionkey) from region)).2 = 'a'",
+	} {
+		got, want := projections(t, "select "+whole+" from nation", ""), projections(t, "select "+byHand+" from nation", "")
+		require.Len(t, got, 1, whole)
+		require.True(t, exprStructuralEqual(want[0], got[0]), whole)
+	}
+
+	// the arguments of an aggregate spread too
+	aggregate := func(sql string) *plan.Expr {
+		built, err := buildMultiValuePlan(t, sql)
+		require.NoError(t, err, sql)
+		for _, node := range built.GetQuery().Nodes {
+			if node.NodeType == plan.Node_AGG {
+				return node.AggList[0]
+			}
+		}
+		require.Fail(t, "no aggregate", sql)
+		return nil
+	}
+	require.True(t, exprStructuralEqual(aggregate("select group_concat(jv(n_nationkey).1, jv(n_nationkey).2) from nation"),
+		aggregate("select group_concat(jv(n_nationkey).*) from nation")))
+
+	// in a grouped query the values meet their group keys, as by hand, and
+	// every call binds (resolves) as often as by hand: a single-value call
+	// once, through the same path as before whole calls existed
+	for whole, byHand := range map[string]string{
+		"select sv(n_nationkey) = sv(n_regionkey) from nation group by n_nationkey, n_regionkey having sv(n_nationkey) <> sv(1)": "select " +
+			"0 + sv(n_nationkey) = sv(n_regionkey) from nation group by n_nationkey, n_regionkey having 0 + sv(n_nationkey) <> sv(1)",
+		"select mv(n_nationkey) = (1, 'a') from nation group by mv(n_nationkey).1, mv(n_nationkey).2 " +
+			"having mv(n_nationkey) <> (2, 'b')": "select mv(n_nationkey).1 = 1 and mv(n_nationkey).2 = 'a' from nation " +
+			"group by mv(n_nationkey).1, mv(n_nationkey).2 having mv(n_nationkey).1 <> 2 or mv(n_nationkey).2 <> 'b'",
+		"select cv(jv(n_nationkey).*).1 from nation group by jv(n_nationkey).1, jv(n_nationkey).2": "select " +
+			"cv(jv(n_nationkey).1, jv(n_nationkey).2).1 from nation group by jv(n_nationkey).1, jv(n_nationkey).2",
+	} {
+		got, gotResolved, err := buildMultiValuePlanCounted(t, whole, "")
+		require.NoError(t, err, whole)
+		want, wantResolved, err := buildMultiValuePlanCounted(t, byHand, "")
+		require.NoError(t, err, byHand)
+		require.Equal(t, wantResolved, gotResolved, whole)
+		if strings.HasPrefix(byHand, "select 0 + ") {
+			continue // the shapes differ by the + 0
+		}
+		for i, node := range want.GetQuery().Nodes {
+			for j, e := range node.ProjectList {
+				require.True(t, exprStructuralEqual(e, got.GetQuery().Nodes[i].ProjectList[j]), whole)
+			}
+			for j, e := range node.FilterList {
+				require.True(t, exprStructuralEqual(e, got.GetQuery().Nodes[i].FilterList[j]), whole)
+			}
+		}
+	}
+
+	// a SQL function binds to its body expressions
+	for _, body := range []string{"select $1 + 1, $1 * 2", "select $1, count(*) from region where r_regionkey < $1"} {
+		got := projections(t, "select qv(n_nationkey) = (1, 'a') from nation", body)
+		want := projections(t, "select qv(n_nationkey).1 = 1 and qv(n_nationkey).2 = 'a' from nation", body)
+		require.True(t, exprStructuralEqual(want[0], got[0]), body)
+	}
+
+	// f(x).* in a select list is one column per value, named by the value
+	built, err := buildMultiValuePlan(t, "select jv(n_nationkey).*, mv(n_nationkey).* from nation")
+	require.NoError(t, err)
+	query := built.GetQuery()
+	require.Equal(t, []string{"jv.1", "jv.2", "total", "label"}, query.Headings)
+	got := query.Nodes[query.Steps[0]].ProjectList
+	want := projections(t, "select jv(n_nationkey).1, jv(n_nationkey).2, mv(n_nationkey).1, mv(n_nationkey).2 from nation", "")
+	require.Len(t, got, 4)
+	for i := range want {
+		require.True(t, exprStructuralEqual(want[i], got[i]), i)
+	}
+	_, err = buildMultiValuePlanWithSQLBody(t, "select k.lo from (select qv(n_nationkey).* from nation) k order by k.hi",
+		"select $1 + 1, $1 * 2")
+	require.NoError(t, err)
+	// value names are headings, not aliases: ORDER BY total is the column
+	// of nation, as with mv(n_nationkey).1 written by hand
+	_, err = buildMultiValuePlan(t, "select mv(n_nationkey).* from nation order by total")
+	require.ErrorContains(t, err, "total")
+	got = projections(t, "select mv(n_nationkey).* from nation order by n_regionkey", "")
+	want = projections(t, "select mv(n_nationkey).1, mv(n_nationkey).2 from nation order by n_regionkey", "")
+	require.Len(t, got, 2)
+	for i := range want {
+		require.True(t, exprStructuralEqual(want[i], got[i]), i)
+	}
+
+	for _, sql := range []string{
+		"select n_name from nation where mv(n_nationkey) >= (1, 'a') and (2, 'b') > mv(n_regionkey)",
+		"select n_name from nation where mv(n_nationkey) <= mv(n_regionkey)",
+		"select n_name from nation where mv(n_nationkey) in ((1, 'a'), (2, 'b'))",
+		"select n_name from nation where mv(n_nationkey) not in (mv(1), (2, 'b'))",
+		"select n_name from nation where (1, 'a', 2) in ((mv(n_nationkey).*, 2), (mv(n_regionkey).*, 3))",
+		"select n_name from nation where (1, 'a') in (mv(n_nationkey), mv(n_regionkey))",
+		"select n_name from nation where jv(n_nationkey) in (select n_nationkey, n_regionkey from nation)",
+		"select n_name from nation where sv(n_nationkey) in (1, 2) and sv(n_nationkey) = sv(n_regionkey)",
+	} {
+		_, err := buildMultiValuePlan(t, sql)
+		require.NoError(t, err, sql)
+	}
+
+	for sql, msg := range map[string]string{
+		"select 1 + mv(n_nationkey) from nation":               "mv returns 2 values; use mv(...).k to pick one or mv(...).* to spread them",
+		"select mv(n_nationkey) = (1, 'a', 3) from nation":     "two tuples have different length",
+		"select (1, 2, 3) < jv(n_nationkey) from nation":       "two tuples have different length",
+		"select mv(n_nationkey).* + 1 from nation":             ".* spreads 2 values; it can only appear in a select list, an argument list or a row",
+		"select cast(jv(n_nationkey).* as int) from nation":    ".* spreads 2 values",
+		"select n_name from nation where jv(n_nationkey).*":    ".* spreads 2 values",
+		"select n_name from nation order by jv(n_nationkey).*": ".* spreads 2 values",
+		"select 1 from nation group by jv(n_nationkey).*":      ".* spreads 2 values",
+		"select sv(n_nationkey).* from nation":                 "sv(nation.n_nationkey) returns one value; sv(nation.n_nationkey).* spreads several",
+		"select (abs(n_nationkey).*, 1) = (1, 2) from nation":  "abs(nation.n_nationkey) returns one value",
+		"select mv(n_nationkey).* as m from nation":            "takes no alias",
+		"select mv(max(n_nationkey)).* from nation":            "spreads its values here only when its arguments hold no aggregate",
+		"select mv(sv(n_nationkey)).* from nation":             "subquery or user-defined function",
+	} {
+		_, err := buildMultiValuePlan(t, sql)
+		require.ErrorContains(t, err, msg, sql)
+	}
 }
