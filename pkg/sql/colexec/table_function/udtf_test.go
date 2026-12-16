@@ -16,6 +16,7 @@ package table_function
 
 import (
 	"context"
+	"math"
 	"sort"
 	"testing"
 
@@ -346,4 +347,74 @@ func TestUdtfBatchStrict(t *testing.T) {
 			require.Equal(t, before, proc.Mp().CurrNB())
 		})
 	}
+}
+
+// runUdtfBatch starts series(lo, hi) for the rows of los and his in one
+// batch and runs it to its end. It returns the (input row, n) rows, and
+// checks that nothing leaks.
+func runUdtfBatch(t *testing.T, los, his []int64) ([][2]int64, error) {
+	proc := testutil.NewProc(t)
+	before := proc.Mp().CurrNB()
+	rows := len(los)
+	left := batch.NewWithSize(2)
+	left.Vecs[0] = testutil.NewInt64Vector(rows, udtfInt, proc.Mp(), false, nil, los)
+	left.Vecs[1] = testutil.NewInt64Vector(rows, udtfInt, proc.Mp(), false, nil, his)
+	left.SetRowCount(rows)
+	tf := newUdtf(t, seriesDef(t, false), []string{"n"}, udtfCol(0), udtfCol(1))
+	defer func() {
+		left.Clean(proc.Mp())
+		tf.Free(proc, false, nil)
+		require.Equal(t, before, proc.Mp().CurrNB())
+	}()
+	require.NoError(t, tf.ApplyPrepare(proc))
+	require.True(t, tf.ApplyBatch())
+	require.NoError(t, tf.ApplyArgsEval(left, proc))
+	require.NoError(t, tf.ApplyBatchStart(left, proc))
+	var got [][2]int64
+	for {
+		b, src, err := tf.ApplyBatchCall(proc)
+		if err != nil {
+			return nil, err
+		}
+		if b == nil {
+			break
+		}
+		for i, n := range vector.MustFixedColWithTypeCheck[int64](b.Vecs[0]) {
+			got = append(got, [2]int64{src[i], n})
+		}
+	}
+	sort.Slice(got, func(i, j int) bool {
+		return got[i][0] < got[j][0] || got[i][0] == got[j][0] && got[i][1] < got[j][1]
+	})
+	return got, nil
+}
+
+// An invocation that ends evaluates neither its row nor its next state, so
+// it cannot fail because another invocation of the batch goes on: the
+// result of a batch is the results of its rows run alone.
+func TestUdtfBatchEndedNotEvaluated(t *testing.T) {
+	const top = math.MaxInt64
+	// series(top-1, top-1) yields top-1; its next round ends it at cur =
+	// top, where cur + 1 would overflow. series(1, 5) still goes on then.
+	alone, err := runUdtfBatch(t, []int64{top - 1}, []int64{top - 1})
+	require.NoError(t, err)
+	require.Equal(t, [][2]int64{{0, top - 1}}, alone)
+	other, err := runUdtfBatch(t, []int64{1}, []int64{5})
+	require.NoError(t, err)
+	require.Len(t, other, 5)
+
+	mixed, err := runUdtfBatch(t, []int64{top - 1, 1}, []int64{top - 1, 5})
+	require.NoError(t, err)
+	want := [][2]int64{{0, top - 1}}
+	for n := int64(1); n <= 5; n++ {
+		want = append(want, [2]int64{1, n})
+	}
+	require.Equal(t, want, mixed)
+
+	// Control: an invocation that goes on at cur = top still evaluates its
+	// next state and fails, mixed or alone.
+	_, err = runUdtfBatch(t, []int64{top}, []int64{top})
+	require.Error(t, err)
+	_, err = runUdtfBatch(t, []int64{top, 1}, []int64{top, 5})
+	require.Error(t, err)
 }

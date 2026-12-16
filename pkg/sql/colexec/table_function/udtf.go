@@ -17,6 +17,7 @@ package table_function
 import (
 	"strings"
 
+	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
@@ -59,6 +60,8 @@ type udtfState struct {
 	src, nextSrc           []int64
 	// rows, sels and iota are scratch row lists; iota[i] = i.
 	rows, sels, iota []int64
+	// live is the scratch mask of the invocations that go on in a round.
+	live bitmap.Bitmap
 	// outSrc[i] is the input row of output row i.
 	outSrc []int64
 	// limited: a LIMIT pushed down to this source caps the rows; remaining
@@ -344,6 +347,24 @@ func (s *udtfState) round(proc *process.Process) (int, error) {
 		s.src = s.src[:0]
 		return 0, nil
 	}
+	if len(kept) < len(s.src) {
+		// An invocation whose `more` is not TRUE ends: its row and next
+		// state are not evaluated, so neither can fail. Compact the state to
+		// the invocations that go on; the values of a multi-value NEXTFUNC
+		// they share are kept, not evaluated again.
+		if err = s.live.InitWithRows(int64(len(s.src)), kept, mp); err != nil {
+			return 0, err
+		}
+		if err = s.nextShared.Compact(&s.live); err != nil {
+			return 0, err
+		}
+		if err = s.keep(proc, s.state, kept); err != nil {
+			return 0, err
+		}
+		kept = s.identity(len(s.src))
+		s.in.Vecs = append(s.in.Vecs[:0], s.state...)
+		s.in.SetRowCount(len(s.src))
+	}
 	for i, col := range s.out {
 		v, err := s.next[1+col].Eval(proc, inputs, nil)
 		if err != nil {
@@ -419,6 +440,7 @@ func (s *udtfState) reset(tf *TableFunction, proc *process.Process) {
 	}
 	s.initShared.ResetForNextQuery()
 	s.nextShared.ResetForNextQuery()
+	s.live.Free()
 	for _, vecs := range [][]*vector.Vector{s.args, s.state, s.nextState} {
 		for _, v := range vecs {
 			v.CleanOnlyData()
@@ -447,6 +469,7 @@ func (s *udtfState) free(tf *TableFunction, proc *process.Process, pipelineFaile
 		}
 	}
 	s.args, s.state, s.nextState = nil, nil, nil
+	s.live.Free()
 	s.in.Vecs = nil
 	if s.batch != nil {
 		s.batch.Clean(mp)
