@@ -39,8 +39,9 @@ func TestDatabaseRoutineRestore(t *testing.T) {
 		t.Cleanup(func() { require.NoError(t, cluster.Close()) })
 	}
 	require.NoError(t, err)
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Minute)
-	defer cancel()
+	// Share the cluster and tenants, but never a SQL deadline across cases.
+	// A slow snapshot must not leave later PITR checks with an expired context.
+	const sqlTimeout = 5 * time.Minute
 
 	writerCN, err := cluster.GetCNService(0)
 	require.NoError(t, err)
@@ -54,8 +55,12 @@ func TestDatabaseRoutineRestore(t *testing.T) {
 		return db
 	}
 	sys := open(t, "dump", writerCN, "")
-	require.NoError(t, waitSystemBootstrap(ctx, sys))
-	require.NoError(t, waitSystemBootstrap(ctx, open(t, "dump", readerCN, "")))
+	func() {
+		ctx, cancel := context.WithTimeout(t.Context(), sqlTimeout)
+		defer cancel()
+		require.NoError(t, waitSystemBootstrap(ctx, sys))
+		require.NoError(t, waitSystemBootstrap(ctx, open(t, "dump", readerCN, "")))
+	}()
 
 	for _, tc := range []struct {
 		name      string
@@ -71,6 +76,8 @@ func TestDatabaseRoutineRestore(t *testing.T) {
 		{name: "account_pitr", pitr: true, account: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), sqlTimeout)
+			defer cancel()
 			account := "rr_" + tc.name
 			execSQLRequire(t, ctx, sys, "create account "+account+" admin_name 'root' identified by '111'")
 			writer := open(t, account+"#root#accountadmin", writerCN, "")
@@ -178,7 +185,11 @@ func TestDatabaseRoutineRestore(t *testing.T) {
 			// Each database restore gets its own principals and restore point.
 			// Only catalog_rebuilt rewrites the whole account, so isolate it.
 			shared := "rp_" + mode
-			execSQLRequire(t, ctx, sys, "create account "+shared+" admin_name 'root' identified by '111'")
+			func() {
+				ctx, cancel := context.WithTimeout(t.Context(), sqlTimeout)
+				defer cancel()
+				execSQLRequire(t, ctx, sys, "create account "+shared+" admin_name 'root' identified by '111'")
+			}()
 			const changed = "a routine definer or creator changed or no longer exists"
 			for _, test := range []struct {
 				name      string
@@ -193,6 +204,8 @@ func TestDatabaseRoutineRestore(t *testing.T) {
 				{"catalog_rebuilt", true, "identity continuity cannot be established"},
 			} {
 				t.Run(test.name, func(t *testing.T) {
+					ctx, cancel := context.WithTimeout(t.Context(), sqlTimeout)
+					defer cancel()
 					account := shared
 					if test.name == "catalog_rebuilt" {
 						account += "_rebuild"
