@@ -233,6 +233,10 @@ func execInFrontend(ses *Session, execCtx *ExecCtx) (stats statistic.StatsArray,
 		if err = handleShowMongoDBConnections(execCtx.reqCtx, ses, st); err != nil {
 			return
 		}
+	case *tree.ShowCreateRoutine:
+		if err = handleShowCreateRoutine(execCtx.reqCtx, ses, st); err != nil {
+			return
+		}
 	case *tree.Deallocate:
 		ses.EnterFPrint(FPDeallocate)
 		defer ses.ExitFPrint(FPDeallocate)
