@@ -1459,3 +1459,25 @@ func TestGetTaskTableUserFromEnv(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, pb.TaskTableUser{Username: "root", Password: "root"}, user)
 }
+
+func TestTNStartWakeup(t *testing.T) {
+	wakeup := make(chan struct{}, 1)
+	s := &store{tnWakeup: wakeup}
+	cmds := []pb.ScheduleCommand{
+		{ServiceType: pb.TNService},
+		{ServiceType: pb.LogService, ConfigChange: &pb.ConfigChange{ChangeType: pb.StartReplica}},
+		{ServiceType: pb.TNService, ConfigChange: &pb.ConfigChange{ChangeType: pb.RemoveReplica}},
+	}
+	s.notifyTNStart(cmds)
+	require.Empty(t, wakeup)
+
+	cmds = append(cmds, pb.ScheduleCommand{
+		ServiceType: pb.TNService, ConfigChange: &pb.ConfigChange{ChangeType: pb.StartReplica},
+	})
+	s.notifyTNStart(cmds)
+	s.notifyTNStart(cmds)
+	require.Len(t, wakeup, 1)
+	<-wakeup
+	s.notifyTNStart(cmds)
+	require.Len(t, wakeup, 1)
+}

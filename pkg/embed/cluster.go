@@ -532,6 +532,12 @@ func (c *cluster) adjust() error {
 }
 
 func (c *cluster) createServiceOperators(from int) error {
+	// The initial topology has one LOG and one TN. Share only a coalesced
+	// heartbeat hint, never a command or a reference to a service generation.
+	var tnWakeup chan struct{}
+	if c.options.testing && from == 0 {
+		tnWakeup = make(chan struct{}, 1)
+	}
 	for i, f := range c.files[from:] {
 		s, err := newService(
 			f,
@@ -557,6 +563,9 @@ func (c *cluster) createServiceOperators(from int) error {
 		)
 		if err != nil {
 			return err
+		}
+		if s.serviceType == metadata.ServiceType_LOG || s.serviceType == metadata.ServiceType_TN {
+			s.testingTNWakeup = tnWakeup
 		}
 		if c.options.heartbeatTimeout > 0 {
 			s.Adjust(func(cfg *ServiceConfig) {

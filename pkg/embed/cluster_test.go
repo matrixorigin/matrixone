@@ -1872,3 +1872,29 @@ func TestCNFrontendConstructionFailureReleasesResources(t *testing.T) {
 	require.NoError(t, err, "failed frontend handoff must release its TCP listener")
 	require.NoError(t, rebound.Close())
 }
+
+func TestTestingTNWakeupIsClusterLocal(t *testing.T) {
+	wakeup := func(opts ...Option) chan struct{} {
+		c, err := NewCluster(opts...)
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, c.Close()) })
+		var logCh, tnCh chan struct{}
+		for _, svc := range c.(*cluster).services {
+			switch svc.ServiceType() {
+			case metadata.ServiceType_LOG:
+				logCh = svc.testingTNWakeup
+			case metadata.ServiceType_TN:
+				tnCh = svc.testingTNWakeup
+			default:
+				require.Nil(t, svc.testingTNWakeup)
+			}
+		}
+		require.True(t, logCh == tnCh)
+		return tnCh
+	}
+	require.Nil(t, wakeup())
+	first, second := wakeup(WithTesting()), wakeup(WithTesting())
+	require.Equal(t, 1, cap(first))
+	require.Equal(t, 1, cap(second))
+	require.True(t, first != second)
+}
