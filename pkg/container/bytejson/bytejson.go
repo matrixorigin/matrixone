@@ -1668,7 +1668,7 @@ func (bj ByteJson) queryWithSubPath(keys []string, vals []ByteJson, path *Path, 
 		if bj.Type == TpCodeObject {
 			cnt := bj.GetElemCnt()
 			for i := 0; i < cnt; i++ {
-				newPathStr := fmt.Sprintf("%s.%s", pathStr, bj.getObjectKey(i))
+				newPathStr := pathWithObjectKey(pathStr, util.UnsafeBytesToString(bj.getObjectKey(i)))
 				keys, vals = bj.getObjectVal(i).queryWithSubPath(keys, vals, path, newPathStr) // take care here, the argument is path,not nPath
 			}
 		} else if bj.Type == TpCodeArray {
@@ -1697,11 +1697,11 @@ func (bj ByteJson) queryWithSubPath(keys []string, vals []ByteJson, path *Path, 
 			}
 		case subPathKey:
 			tmp := bj.queryValByKey(util.UnsafeStringToBytes(sub.key))
-			newPathStr := fmt.Sprintf("%s.%s", pathStr, sub.key)
+			newPathStr := pathWithObjectKey(pathStr, sub.key)
 			keys, vals = tmp.queryWithSubPath(keys, vals, &nPath, newPathStr)
 		case subPathKeyWildcard:
 			for i := 0; i < cnt; i++ {
-				newPathStr := fmt.Sprintf("%s.%s", pathStr, bj.getObjectKey(i))
+				newPathStr := pathWithObjectKey(pathStr, util.UnsafeBytesToString(bj.getObjectKey(i)))
 				keys, vals = bj.getObjectVal(i).queryWithSubPath(keys, vals, &nPath, newPathStr)
 			}
 		}
@@ -1716,6 +1716,9 @@ func (bj ByteJson) queryWithSubPath(keys []string, vals []ByteJson, path *Path, 
 				newPathStr := fmt.Sprintf("%s[%d]", pathStr, sub.idx.num)
 				keys = append(keys, newPathStr)
 				vals = append(vals, tmp)
+				return keys, vals
+			}
+			if idx >= cnt {
 				return keys, vals
 			}
 			if idx == subPathIdxALL {
@@ -1758,7 +1761,7 @@ func (bj ByteJson) unnestWithParams(out []UnnestResult, outer, recursive bool, m
 		for i := 0; i < cnt; i++ {
 			key := bj.getObjectKey(i)
 			val := bj.getObjectVal(i)
-			newPathStr := fmt.Sprintf("%s.%s", pathStr, key)
+			newPathStr := pathWithObjectKey(pathStr, util.UnsafeBytesToString(key))
 			tmp := UnnestResult{}
 			genUnnestResult(tmp, nil, key, util.UnsafeStringToBytes(newPathStr), &val, this, filterMap)
 			out = append(out, tmp)

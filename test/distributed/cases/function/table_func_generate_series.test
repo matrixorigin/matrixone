@@ -58,6 +58,7 @@ select * from generate_series('2021-01-01 00:00:00', '2020-01-01 00:00:00', '-28
 select * from generate_series(5) g;
 
 # Test split
+drop table if exists t;
 create table t(a int, b text);
 insert into t select result, repeat('foobarzoo', 500) t from generate_series(1, 200000) t;
 select count(*) as ttl, min(a) as min_value, max(a) as max_value, count(distinct a) as unique_values from t;
@@ -75,6 +76,7 @@ create table t (id int);
 insert into t select result from generate_series(1,100.0) g; 
 insert into t select result from generate_series(1,1e2) g; 
 insert into t select result from generate_series(1,100, "step") g; 
+drop table t;
 
 -- Test generate randoms
 -- fail:
@@ -135,3 +137,42 @@ select count(*) as apply_count
 from issue_26431 d
 cross apply generate_series(1, 5) g;
 drop table issue_26431;
+
+-- #34735: generate_series accepts one to three arguments only.
+select * from generate_series() g;
+select * from generate_series(1, 3, 1, 999) g;
+select * from generate_series(1, 3, 1, 999, 1000) g;
+
+-- #34729: standalone seeded controls retain their established sequences.
+select nth, i64 from generate_random_int64(2, 42) g order by nth;
+select nth, f64 from generate_random_float64(2, 42) g order by nth;
+
+-- #34729: growing correlated totals restart both ordinal and random sequence.
+select n.result as outer_n, g.nth, g.i64
+from generate_series(1, 3) n
+cross apply generate_random_int64(n.result, 42) g
+order by n.result, g.nth;
+select n.result as outer_n, g.nth, g.f64
+from generate_series(1, 3) n
+cross apply generate_random_float64(n.result, 42) g
+order by n.result, g.nth;
+
+-- #34729: shrinking correlated totals also restart both sequences.
+select n.result as outer_n, g.nth, g.i64
+from generate_series(3, 1, -1) n
+cross apply generate_random_int64(n.result, 42) g
+order by n.result, g.nth;
+select n.result as outer_n, g.nth, g.f64
+from generate_series(3, 1, -1) n
+cross apply generate_random_float64(n.result, 42) g
+order by n.result, g.nth;
+
+-- #34729: an empty invocation cannot consume the following nonempty invocation.
+select n.result as outer_n, g.nth, g.i64
+from (select 2 as result union all select 0 union all select 1) n
+cross apply generate_random_int64(n.result, 42) g
+order by n.result, g.nth;
+select n.result as outer_n, g.nth, g.f64
+from (select 2 as result union all select 0 union all select 1) n
+cross apply generate_random_float64(n.result, 42) g
+order by n.result, g.nth;

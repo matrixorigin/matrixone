@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
@@ -53,6 +54,12 @@ func doShowRecoveryWindow(
 	bh := ses.GetBackgroundExec(ctx)
 	defer bh.Close()
 
+	// A session can sample NOW() after its last write. Start the independent
+	// catalog read at least as fresh as this SHOW request, even on a CN that
+	// normally admits reads at an older applied timestamp.
+	if back, ok := bh.(*backExec); ok {
+		back.backSes.updateLastCommitTS(timestamp.Timestamp{PhysicalTime: time.Now().UnixNano()})
+	}
 	err = bh.Exec(ctx, "begin;")
 	defer func() {
 		err = finishTxn(ctx, bh, err)
@@ -198,10 +205,10 @@ func constructRecoveryWindow(
 	pitrSearchSQL = fmt.Sprintf(
 		"select "+
 			"	pitr_name, level, account_name, database_name, table_name, "+
-			"	modified_time, pitr_length, pitr_unit, pitr_status, pitr_status_changed_time "+
+			"	create_time, pitr_length, pitr_unit, pitr_status, pitr_status_changed_time, account_id, obj_id "+
 			"from "+
 			"`%s`.`%s` "+
-			"	where %s AND pitr_name != '%s'",
+			"	where (%s) AND pitr_name != '%s'",
 		catalog.MO_CATALOG, catalog.MO_PITR, snapPitrSearchCond, SYSMOCATALOGPITR,
 	)
 
@@ -218,7 +225,7 @@ func constructRecoveryWindow(
 	}
 
 	newCtx := defines.AttachAccountId(ctx, sysAccountID)
-	if pitrRecords, err = execPitrSearchSQL(newCtx, ses, bh, pitrSearchSQL); err != nil {
+	if pitrRecords, err = execPitrSearchSQL(newCtx, bh, pitrSearchSQL); err != nil {
 		return nil, err
 	}
 
@@ -246,7 +253,14 @@ func constructRecoveryWindow(
 		keys[key] = struct{}{}
 	}
 
-	for val := range keys {
+	orderedKeys := make([][3]string, 0, len(keys))
+	for key := range keys {
+		orderedKeys = append(orderedKeys, key)
+	}
+	slices.SortFunc(orderedKeys, func(a, b [3]string) int {
+		return slices.Compare(a[:], b[:])
+	})
+	for _, val := range orderedKeys {
 		row = make([]interface{}, 5)
 
 		row[0] = levelStr
@@ -287,7 +301,7 @@ func constructRecoveryWindow(
 
 		jsonBuf.WriteString("]")
 
-		row[4] = jsonBuf.Bytes()
+		row[4] = bytes.Clone(jsonBuf.Bytes())
 
 		rows = append(rows, row)
 	}
@@ -362,12 +376,12 @@ func searchTables(
 		case tree.RECOVERYWINDOWLEVELDATABASE:
 			searchCondB = fmt.Sprintf(
 				" AND account_id = %d AND reldatabase = '%s'",
-				fromAccount, databaseName,
+				fromAccount, sqlquote.EscapeString(databaseName),
 			)
 		case tree.RECOVERYWINDOWLEVELTABLE:
 			searchCondB = fmt.Sprintf(
 				" AND account_id = %d AND reldatabase = '%s' AND relname = '%s'",
-				fromAccount, databaseName, tableName,
+				fromAccount, sqlquote.EscapeString(databaseName), sqlquote.EscapeString(tableName),
 			)
 		default:
 			return moerr.NewInternalErrorNoCtxf("show recovery window level does not exist")
@@ -375,12 +389,6 @@ func searchTables(
 
 		return nil
 	}
-
-	var (
-		endStr   string
-		startStr string
-		startTS  int64
-	)
 
 	tableToSnaps = make(map[[3]string][]snapItem)
 	tableToPitrs = make(map[[3]string][]pitrItem)
@@ -405,7 +413,7 @@ func searchTables(
 		} else if snap.level == "database" {
 			searchCondC = fmt.Sprintf(
 				" AND reldatabase = '%s'",
-				snap.databaseName,
+				sqlquote.EscapeString(snap.databaseName),
 			)
 
 		} else if snap.level == "account" {
@@ -435,15 +443,17 @@ func searchTables(
 
 		if execResultArrayHasData(sqlRet) {
 			for i := uint64(0); i < sqlRet[0].GetRowCount(); i++ {
-				if databaseName, err = sqlRet[0].GetString(newCtx, i, 0); err != nil {
+				db, readErr := sqlRet[0].GetString(newCtx, i, 0)
+				if err = readErr; err != nil {
 					return
 				}
 
-				if tableName, err = sqlRet[0].GetString(newCtx, i, 1); err != nil {
+				table, readErr := sqlRet[0].GetString(newCtx, i, 1)
+				if err = readErr; err != nil {
 					return
 				}
 
-				key := [3]string{accountName, databaseName, tableName}
+				key := [3]string{accountName, db, table}
 				tableToSnaps[key] = append(tableToSnaps[key], snapItem{
 					name: snap.snapshotName,
 					ts:   ts.ToStdTime().String(),
@@ -452,80 +462,8 @@ func searchTables(
 		}
 	}
 
-	for _, pitr := range pitrsRecords {
-		if startStr, err = getStartTimeOfRecoveryWindowInLoc(pitr); err != nil {
-			return
-		}
-
-		endStr = getEndTimeOfRecoveryWindowInLoc(pitr)
-
-		if startTS, err = doResolveTimeStamp(startStr); err != nil {
-			return
-		}
-
-		if err = makeCondB(startTS); err != nil {
-			return
-		}
-
-		if pitr.level == "table" {
-			key := [3]string{accountName, pitr.databaseName, pitr.tableName}
-			tableToPitrs[key] = append(tableToPitrs[key], pitrItem{
-				name:  pitr.pitrName,
-				end:   endStr,
-				start: startStr,
-			})
-
-			continue
-
-		} else if pitr.level == "database" {
-			searchCondC = fmt.Sprintf(
-				" AND reldatabase = '%s'",
-				pitr.databaseName,
-			)
-
-		} else if pitr.level == "account" {
-			searchCondC = fmt.Sprintf(
-				" AND account_id = %d",
-				fromAccount,
-			)
-
-		} else {
-			return nil, nil, moerr.NewInternalErrorNoCtxf("unknow snapshot level")
-		}
-
-		searchSQL = fmt.Sprintf(
-			"select reldatabase, relname from `%s`.`%s` {MO_TS = %d} where %s",
-			catalog.MO_CATALOG, catalog.MO_TABLES, startTS,
-			searchCondA+searchCondB+searchCondC,
-		)
-
-		bh.ClearExecResultSet()
-		if err = bh.Exec(newCtx, searchSQL); err != nil {
-			return
-		}
-
-		if sqlRet, err = getResultSet(newCtx, bh); err != nil {
-			return
-		}
-
-		if execResultArrayHasData(sqlRet) {
-			for i := uint64(0); i < sqlRet[0].GetRowCount(); i++ {
-				if databaseName, err = sqlRet[0].GetString(newCtx, i, 0); err != nil {
-					return
-				}
-
-				if tableName, err = sqlRet[0].GetString(newCtx, i, 1); err != nil {
-					return
-				}
-
-				key := [3]string{accountName, databaseName, tableName}
-				tableToPitrs[key] = append(tableToPitrs[key], pitrItem{
-					name:  pitr.pitrName,
-					end:   endStr,
-					start: startStr,
-				})
-			}
-		}
+	if len(pitrsRecords) > 0 {
+		tableToPitrs, err = searchPitrTableWindows(ctx, ses, bh, accountName, databaseName, tableName, opAccount, pitrsRecords)
 	}
 
 	return
@@ -533,7 +471,6 @@ func searchTables(
 
 func execPitrSearchSQL(
 	ctx context.Context,
-	ses *Session,
 	bh BackgroundExec,
 	searchSQL string,
 ) (records []tableRecoveryWindow, err error) {
@@ -575,7 +512,7 @@ func execPitrSearchSQL(
 				return nil, err
 			}
 
-			if record.modifiedTime, err = sqlRet[0].GetInt64(ctx, i, 5); err != nil {
+			if record.createTime, err = sqlRet[0].GetInt64(ctx, i, 5); err != nil {
 				return nil, err
 			}
 
@@ -595,6 +532,14 @@ func execPitrSearchSQL(
 				return nil, err
 			}
 
+			accountID, readErr := sqlRet[0].GetUint64(ctx, i, 10)
+			if readErr != nil {
+				return nil, readErr
+			}
+			record.accountID = uint32(accountID)
+			if record.objectID, err = sqlRet[0].GetUint64(ctx, i, 11); err != nil {
+				return nil, err
+			}
 			records = append(records, record)
 		}
 	}
@@ -692,7 +637,9 @@ func checkShowRecoveryWindowPrivilege(
 type tableRecoveryWindow struct {
 	pitrName              string
 	level                 string
-	modifiedTime          int64
+	createTime            int64
+	accountID             uint32
+	objectID              uint64
 	pitrValue             uint64
 	pitrUnit              string
 	pitrStatus            uint64 // 1:active 0:inactive
@@ -709,71 +656,4 @@ type tableRecoveryWindowForSnapshot struct {
 	accountName  string
 	databaseName string
 	tableName    string
-}
-
-func getStartTimeOfRecoveryWindowInLoc(record tableRecoveryWindow) (string, error) {
-	var (
-		err error
-
-		objChangeInUTC time.Time
-
-		validMinTS int64
-		validMaxTS int64
-
-		rangeStartFromNow    time.Time
-		rangeStartFromChange time.Time
-	)
-
-	//      valid minTS				 valid maxTS
-	//           |--------valid---------|
-	// |---------|----------------------|------------------------|---
-	//      pitr create/modify 		drop db/table (obj change)
-	//															now
-	//	                                          <---------------
-	//											     pitr range
-
-	validMinTS = record.modifiedTime
-	validMaxTS = record.pitrStatusChangedTime
-
-	objChangeInUTC = time.Unix(0, record.pitrStatusChangedTime).UTC()
-
-	if rangeStartFromNow, err = addTimeSpan(
-		time.Time{}, int(record.pitrValue), record.pitrUnit,
-	); err != nil {
-		return "", err
-	}
-
-	startTS := rangeStartFromNow
-
-	// the account/database/table may be dropped
-	if record.pitrStatus == 0 {
-		if rangeStartFromNow.UnixNano() > validMaxTS {
-			// exceeds the recovery range
-			return "", nil
-		}
-
-		// the range start from the changed TS is valid only when the status has changed
-		if rangeStartFromChange, err = addTimeSpan(
-			objChangeInUTC, int(record.pitrValue), record.pitrUnit,
-		); err != nil {
-			return "", err
-		}
-
-		startTS = rangeStartFromChange
-	}
-
-	if startTS.UnixNano() < validMinTS {
-		return time.Unix(0, validMinTS).Local().Format(nsTimeFormat), nil
-	}
-
-	return startTS.Local().Format(nsTimeFormat), nil
-}
-
-func getEndTimeOfRecoveryWindowInLoc(record tableRecoveryWindow) string {
-	if record.pitrStatus == 0 {
-		return time.Unix(0, record.pitrStatusChangedTime).Local().Format(nsTimeFormat)
-	} else {
-		// return local time now
-		return time.Now().Local().Format(nsTimeFormat)
-	}
 }

@@ -211,6 +211,10 @@ _OPEN_PAYLOAD_KEYS = frozenset(
         "security_frame",
         "args",
         "return",
+        # A routine that returns several values lists them, and the call
+        # selects one (1-based), which "return" describes.
+        "returns",
+        "value_index",
         "max_batch_bytes",
         "max_batch_rows",
         "max_invocation_rows",
@@ -220,6 +224,8 @@ _OPEN_PAYLOAD_KEYS = frozenset(
 )
 _OPEN_PAYLOAD_REQUIRED_KEYS = _OPEN_PAYLOAD_KEYS - {
     "context",
+    "returns",
+    "value_index",
 }
 _DESCRIPTOR_KEYS = frozenset(
     {
@@ -364,12 +370,20 @@ def _definition_fingerprint(payload: Dict[str, Any]) -> str:
             json.loads(_canonical_descriptor(descriptor).decode("utf-8"))
             for descriptor in payload["args"]
         ],
-        "return_type": json.loads(
-            _canonical_descriptor(payload["return"]).decode("utf-8")
-        ),
     }
     if not body["arg_types"]:
         del body["arg_types"]
+    # Go's body has ReturnType, or ReturnTypes for a routine that returns
+    # several values, in that order after ArgTypes.
+    if payload.get("returns") is not None:
+        body["return_types"] = [
+            json.loads(_canonical_descriptor(descriptor).decode("utf-8"))
+            for descriptor in payload["returns"]
+        ]
+    else:
+        body["return_type"] = json.loads(
+            _canonical_descriptor(payload["return"]).decode("utf-8")
+        )
     return hashlib.sha256(_canonical_definition_json(body)).hexdigest()
 
 _CAPABILITY_REQUEST_KEYS = frozenset({"protocol_version"})
@@ -391,6 +405,10 @@ _DEFINITION_VALIDATION_KEYS = frozenset(
         "return",
     }
 )
+# A routine that returns several values has "returns" in place of "return".
+_DEFINITION_VALIDATION_MULTI_KEYS = (
+    _DEFINITION_VALIDATION_KEYS - {"return"}
+) | {"returns"}
 _CAPABILITY_RESPONSE_KEYS = frozenset(
     {
         "protocol_version",
@@ -907,7 +925,9 @@ def _decode_definition_validation(data: bytes) -> Dict[str, Any]:
         )
     except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
         raise ValueError("PROTOCOL: invalid definition validation JSON") from exc
-    if not isinstance(value, dict) or set(value) != _DEFINITION_VALIDATION_KEYS:
+    if not isinstance(value, dict) or set(value) not in (
+        _DEFINITION_VALIDATION_KEYS, _DEFINITION_VALIDATION_MULTI_KEYS
+    ):
         raise ValueError("PROTOCOL: invalid definition validation fields")
 
     account_id = value.get("account_id")
@@ -961,20 +981,87 @@ def _decode_definition_validation(data: bytes) -> Dict[str, Any]:
         )
 
     args = value.get("args")
-    result_descriptor = value.get("return")
     if not isinstance(args, list) or any(not isinstance(item, dict) for item in args):
         raise ValueError("TYPE_CONTRACT: definition validation args must be an array of descriptors")
-    if not isinstance(result_descriptor, dict):
+    if "returns" in value:
+        _return_descriptors(value["returns"])
+    elif not isinstance(value.get("return"), dict):
         raise ValueError("TYPE_CONTRACT: definition validation return must be a descriptor")
+    else:
+        _field("return", value["return"])
     for index, descriptor in enumerate(args):
         _field(f"arg_{index}", descriptor)
-    _field("return", result_descriptor)
     expected_fingerprint = _definition_fingerprint(value)
     if definition_fingerprint != expected_fingerprint:
         raise ValueError(
             "UNSUPPORTED_ROUTINE_VERSION: Python definition fingerprint does not match the typed definition"
         )
     return value
+
+
+def _return_descriptors(returns: Any) -> list:
+    """Check the descriptors of the values a routine returns: at least two."""
+    if (
+        not isinstance(returns, list)
+        or len(returns) < 2
+        or any(not isinstance(item, dict) for item in returns)
+    ):
+        raise ValueError("TYPE_CONTRACT: returns must be an array of at least two descriptors")
+    for index, descriptor in enumerate(returns):
+        _field(f"return_{index}", descriptor)
+    return returns
+
+
+def _value_selection(payload: Dict[str, Any]):
+    """The values of a routine that returns several, and the value (1-based)
+    a call yields, which "return" describes: (None, 0) for a single value."""
+    returns = payload.get("returns")
+    value_index = payload.get("value_index")
+    if returns is None:
+        if value_index is not None:
+            raise ValueError("PROTOCOL: value_index selects a value of a single-value routine")
+        return None, 0
+    _return_descriptors(returns)
+    if type(value_index) is not int or not 1 <= value_index <= len(returns):
+        raise ValueError("PROTOCOL: value_index does not select a returned value")
+    if _canonical_descriptor(returns[value_index - 1]) != _canonical_descriptor(payload["return"]):
+        raise ValueError("TYPE_CONTRACT: return does not describe the selected value")
+    return returns, value_index
+
+
+def _value_output(output: Any, returns: list, value_index: int, rows: int, vector: bool) -> pa.Array:
+    """Value value_index (1-based) of the result of a routine that returns
+    several values, after every value is checked against its descriptor.
+
+    A SCALAR handler returns a tuple (or list) of the values per row, or None
+    for a row whose values are all NULL; a VECTOR handler returns a tuple (or
+    list) of one Arrow array per value.
+    """
+    count = len(returns)
+    if vector:
+        if not isinstance(output, (tuple, list)) or len(output) != count or any(
+            not isinstance(item, (pa.Array, pa.ChunkedArray)) for item in output
+        ):
+            raise ValueError(
+                f"TYPE_CONTRACT: VECTOR handler must return {count} Arrow arrays, one per value"
+            )
+        columns = list(output)
+    else:
+        columns = [[] for _ in range(count)]
+        for value in output:
+            if value is None:
+                for column in columns:
+                    column.append(None)
+                continue
+            if not isinstance(value, (tuple, list)) or len(value) != count:
+                raise ValueError(f"TYPE_CONTRACT: handler must return a tuple of {count} values")
+            for column, item in zip(columns, value):
+                column.append(item)
+    arrays = [
+        _output_array(column, descriptor, rows)
+        for column, descriptor in zip(columns, returns)
+    ]
+    return arrays[value_index - 1]
 
 
 def _validate_definition_syntax(value: Dict[str, Any]) -> None:
@@ -1937,6 +2024,7 @@ def _execute_handler_batch(
 ) -> bytes:
     args = request["args"]
     result_descriptor = request["return"]
+    returns, value_index = _value_selection(request)
     arrow_encoding = request.get("arrow_encoding", HANDLER_ARROW_STREAM)
     if arrow_encoding == HANDLER_ARROW_RECORD_BATCH:
         if input_schema is None:
@@ -1962,7 +2050,7 @@ def _execute_handler_batch(
         if mode == MODE_VECTOR:
             call_context = VectorContext(sdk_version, _CallLogger(), statement_context, batch.num_rows)
             output = handler(call_context, *[batch.column(index) for index in range(batch.num_columns)])
-            if not isinstance(output, (pa.Array, pa.ChunkedArray)):
+            if returns is None and not isinstance(output, (pa.Array, pa.ChunkedArray)):
                 raise ValueError("TYPE_CONTRACT: VECTOR handler must return an Arrow Array or ChunkedArray")
         else:
             call_context = ScalarContext(sdk_version, _CallLogger(), statement_context)
@@ -2008,7 +2096,12 @@ def _execute_handler_batch(
                         else:
                             values.append(handler(call_context, *params))
             output = values
-        output_array = _output_array(output, result_descriptor, batch.num_rows)
+        if returns is None:
+            output_array = _output_array(output, result_descriptor, batch.num_rows)
+        else:
+            output_array = _value_output(
+                output, returns, value_index, batch.num_rows, mode == MODE_VECTOR
+            )
         if result_schema is None:
             result_schema = pa.schema([_field("result", result_descriptor)])
         result_batch = pa.RecordBatch.from_arrays(
@@ -2262,7 +2355,8 @@ def _execute_handler_subprocess() -> None:
                         "source", "handler", "mode", "null_policy", "abi_contract",
                         "adapter_version", "sdk_version", "definition_schema_version",
                         "artifact_digest", "environment_digest", "definition_fingerprint",
-                        "context", "args", "return", "max_batch_bytes", "max_batch_rows",
+                        "context", "args", "return", "returns", "value_index",
+                        "max_batch_bytes", "max_batch_rows",
                         "max_invocation_rows", "max_invocation_result_bytes", "arrow_encoding",
                     )
                 }
@@ -3851,6 +3945,7 @@ class RoutineFlightServer(_FlightServerBase):
             for index, descriptor in enumerate(args):
                 _field(f"arg_{index}", descriptor)
             result_field = _field("result", result_descriptor)
+            returns, value_index = _value_selection(payload)
             expected_fingerprint = _definition_fingerprint(payload)
             if definition_fingerprint != expected_fingerprint:
                 raise ValueError(
@@ -3933,6 +4028,8 @@ class RoutineFlightServer(_FlightServerBase):
                         "context": effective_context,
                         "args": args,
                         "return": result_descriptor,
+                        "returns": returns,
+                        "value_index": value_index if returns is not None else None,
                         "max_batch_bytes": max_batch_bytes,
                         "max_batch_rows": max_batch_rows,
                         "max_invocation_rows": max_invocation_rows,

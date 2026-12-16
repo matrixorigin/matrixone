@@ -239,6 +239,22 @@ func (c *compilerContext) ResolveUdf(name string, args []*plan.Expr) (*function.
 
 func (c *compilerContext) IndexMaintenanceRestricted() bool { return c.indexRelationPolicy != nil }
 
+// IsUda and ResolveUda forward the aggregates of a view's delegate. The
+// internal executor resolves no other routine by name.
+func (c *compilerContext) IsUda(name, database string) (bool, error) {
+	if r, ok := c.viewDelegate.(plan.UdaResolver); ok {
+		return r.IsUda(name, database)
+	}
+	return false, nil
+}
+
+func (c *compilerContext) ResolveUda(name string, args []*plan.Expr, database string) (*function.Udf, error) {
+	if r, ok := c.viewDelegate.(plan.UdaResolver); ok {
+		return r.ResolveUda(name, args, database)
+	}
+	return nil, moerr.NewNotSupportedf(c.GetContext(), "function or operator '%s'", name)
+}
+
 func (c *compilerContext) ResolveViewUdf(name string, args []*plan.Expr, database string) (*function.Udf, error) {
 	if c.viewDelegate != nil {
 		if resolver, ok := c.viewDelegate.(plan.ViewUdfResolver); ok {
@@ -282,7 +298,9 @@ func (c *compilerContext) ResolveViewUdf(name string, args []*plan.Expr, databas
 				RetType:  cols[3].GetStringAt(i), Db: cols[4].GetStringAt(i),
 				ModifiedTime: strings.NewReplacer(" ", "_", ":", "-").Replace(cols[5].GetStringAt(i)),
 			}
-			udf.Body, udf.LegacyPower, udf.RadixMagnitude = function.DecodeUdfCatalogBodyWithRadix(udf.Language, cols[1].GetStringAt(i))
+			if decodeErr = udf.SetCatalogBody(cols[1].GetStringAt(i)); decodeErr != nil {
+				return false
+			}
 			mode := cols[6].GetStringAt(i)
 			udf.SQLMode = &mode
 			if decodeErr = json.Unmarshal([]byte(types.DecodeJson(cols[0].GetBytesAt(i)).String()), &udf.Args); decodeErr != nil {
@@ -464,6 +482,20 @@ func (c *compilerContext) GetSubscriptionMeta(dbName string, snapshot *plan.Snap
 		return nil, nil
 	}
 	return delegate.GetSubscriptionMeta(dbName, snapshot)
+}
+
+// Internal CTAS population has the original statement's compiler delegate and
+// rebinds the source in that same data transaction and authorization epoch.
+func (c *compilerContext) ResolveQueryPublicationSource(
+	meta *plan.SubscriptionMeta, name string, snapshot *plan.Snapshot,
+) (*plan.ObjectRef, *plan.TableDef, error) {
+	resolver, ok := c.sessionCompilerContextValue().(interface {
+		ResolveQueryPublicationSource(*plan.SubscriptionMeta, string, *plan.Snapshot) (*plan.ObjectRef, *plan.TableDef, error)
+	})
+	if !ok {
+		return nil, nil, moerr.NewNotSupported(c.GetContext(), "query publication source resolution without a frontend statement")
+	}
+	return resolver.ResolveQueryPublicationSource(meta, name, snapshot)
 }
 
 func (c *compilerContext) sessionCompilerContext() (plan.CompilerContext, error) {

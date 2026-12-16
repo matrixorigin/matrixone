@@ -2169,6 +2169,9 @@ func normalizeMysqlSinkerError(err error) error {
 		return err
 	}
 	// Stream recovery and control handling depend on the original typed cause.
+	if cdcBackendErrorCode(err) == moerr.ErrAllCNServersBusy {
+		return err
+	}
 	if _, classified := ClassifyRetryableError(err); classified {
 		return err
 	}

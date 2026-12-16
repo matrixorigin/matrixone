@@ -83,6 +83,7 @@ create database sub02 from acc01 publication pub01;
 
 -- @sortkey:1,6
 -- @ignore:0,3,4,9
+-- @sortkey:1,6
 select * from mo_catalog.mo_subs
 order by sub_account_name, pub_name;
 

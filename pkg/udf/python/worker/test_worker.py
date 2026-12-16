@@ -4590,5 +4590,64 @@ except Exception:
             serve_thread.join(5)
 
 
+
+class MultiValueContractTest(unittest.TestCase):
+    INT64 = {"type_id": worker.INT64, "offset_width": 32}
+    TEXT = {"type_id": worker.VARCHAR, "width": 20, "offset_width": 32}
+
+    def test_definition_validation_takes_returns_in_place_of_return(self):
+        payload = complete_definition_validation_payload()
+        del payload["return"]
+        payload["returns"] = [self.INT64, self.TEXT]
+        payload["definition_fingerprint"] = worker._definition_fingerprint(payload)
+        worker._decode_definition_validation(json.dumps(payload).encode())
+        # the fingerprint of a multi-value routine differs from value 1's
+        single = dict(payload, **{"return": self.INT64})
+        del single["returns"]
+        self.assertNotEqual(
+            worker._definition_fingerprint(single), payload["definition_fingerprint"]
+        )
+        for broken in (
+            dict(payload, returns=[self.INT64]),
+            dict(payload, **{"return": self.INT64}),
+        ):
+            with self.assertRaises(ValueError):
+                worker._decode_definition_validation(json.dumps(broken).encode())
+
+    def test_value_selection(self):
+        returns = [self.INT64, self.TEXT]
+        self.assertEqual(worker._value_selection({"return": self.INT64}), (None, 0))
+        self.assertEqual(
+            worker._value_selection({"return": self.TEXT, "returns": returns, "value_index": 2}),
+            (returns, 2),
+        )
+        for broken in (
+            {"return": self.INT64, "value_index": 1},
+            {"return": self.INT64, "returns": returns, "value_index": 2},
+            {"return": self.INT64, "returns": returns, "value_index": 0},
+            {"return": self.INT64, "returns": returns, "value_index": True},
+            {"return": self.INT64, "returns": returns},
+            {"return": self.INT64, "returns": [self.INT64], "value_index": 1},
+        ):
+            with self.assertRaises(ValueError, msg=broken):
+                worker._value_selection(broken)
+
+    def test_value_output(self):
+        returns = [self.INT64, self.TEXT]
+        rows = [(1, "a"), None, [3, "c"]]
+        self.assertEqual(worker._value_output(rows, returns, 1, 3, False).to_pylist(), [1, None, 3])
+        self.assertEqual(worker._value_output(rows, returns, 2, 3, False).to_pylist(), ["a", None, "c"])
+        arrays = (pa.array([1, 2], pa.int64()), pa.array(["x", None], pa.string()))
+        self.assertEqual(worker._value_output(arrays, returns, 2, 2, True).to_pylist(), ["x", None])
+        for output, vector in (
+            ([(1,)], False),
+            (["ab"], False),
+            ([(1, 2)], False),
+            (pa.array([1], pa.int64()), True),
+            ((pa.array([1], pa.int64()), [1]), True),
+        ):
+            with self.assertRaises(ValueError, msg=output):
+                worker._value_output(output, returns, 1, 1, vector)
+
 if __name__ == "__main__":
     unittest.main()
