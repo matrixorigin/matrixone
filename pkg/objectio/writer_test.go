@@ -863,66 +863,98 @@ func TestObjectWriterSortKeyZoneMapSparseAndNonMonotonic(t *testing.T) {
 }
 
 func TestPrepareZoneMapAreaHighMetaColumnCountNoOverflow(t *testing.T) {
-	ctx := context.Background()
-	mp := mpool.MustNewZero()
-	defer func() {
-		require.Zero(t, mp.CurrNB())
-		mpool.DeleteMPool(mp)
-	}()
+	for _, count := range []uint16{1023, 1024, 1025} {
+		for _, blockCount := range []uint32{1, 2} {
+			t.Run(fmt.Sprintf("%d-slots-%d-blocks", count, blockCount), func(t *testing.T) {
+				ctx := t.Context()
+				mp := mpool.MustNewZero()
+				defer func() {
+					require.Zero(t, mp.CurrNB())
+					mpool.DeleteMPool(mp)
+				}()
+				fs, err := fileservice.NewMemoryFS(defines.SharedFileServiceName, fileservice.DisabledCacheConfig, nil)
+				require.NoError(t, err)
+				defer fs.Close(ctx)
 
-	fs, err := fileservice.NewMemoryFS(defines.SharedFileServiceName, fileservice.DisabledCacheConfig, nil)
-	require.NoError(t, err)
-	defer fs.Close(ctx)
+				lastSeqnum := count - 1
+				id := NewObjectid()
+				objName := BuildObjectNameWithObjectID(&id)
+				writer, err := NewObjectWriter(objName, fs, 0, []uint16{0, lastSeqnum}, nil)
+				require.NoError(t, err)
+				writer.SetSortKeySeqnum(lastSeqnum)
 
-	// MetaColumnCount = 1025 so 1025 * ZoneMapSize (64) = 65600, which overflows uint16.
-	const highSeqnum = uint16(1024)
-	bat := batch.NewWithSize(1)
-	defer bat.Clean(mp)
-	bat.Vecs[0] = vector.NewVec(types.T_int64.ToType(), mp)
-	require.NoError(t, vector.AppendFixedList(bat.Vecs[0], []int64{42, 99}, nil, mp))
-	bat.SetRowCount(2)
+				objectZMs := []ZoneMap{index.NewZM(types.T_int64, 0), index.NewZM(types.T_int64, 0)}
+				for i := range blockCount {
+					bat := batch.NewWithSize(2)
+					defer bat.Clean(mp)
+					for col := range bat.Vecs {
+						min := int64(100*i) + int64(10*col) + 42
+						bat.Vecs[col] = vector.NewVec(types.T_int64.ToType(), mp)
+						require.NoError(t, vector.AppendFixedList(bat.Vecs[col], []int64{min, min + 5}, nil, mp))
+						require.NoError(t, index.BatchUpdateZM(objectZMs[col], bat.Vecs[col]))
+					}
+					bat.SetRowCount(2)
+					block, err := writer.Write(bat)
+					require.NoError(t, err)
+					for col, seqnum := range []uint16{0, lastSeqnum} {
+						zm := index.NewZM(types.T_int64, 0)
+						require.NoError(t, index.BatchUpdateZM(zm, bat.Vecs[col]))
+						block.ColumnMeta(seqnum).SetZoneMap(zm)
+					}
+				}
+				objectCols := []ColumnMeta{BuildObjectColumnMeta(), BuildObjectColumnMeta()}
+				for i, col := range objectCols {
+					col.SetZoneMap(objectZMs[i])
+				}
+				writer.WriteObjectMeta(ctx, 2*blockCount, objectCols)
+				blocks, err := writer.WriteEnd(ctx)
+				require.NoError(t, err)
+				require.Len(t, blocks, int(blockCount))
 
-	id := NewObjectid()
-	objName := BuildObjectNameWithObjectID(&id)
-	writer, err := NewObjectWriter(objName, fs, 0, []uint16{highSeqnum}, nil)
-	require.NoError(t, err)
-	writer.SetSortKeySeqnum(highSeqnum)
-	block, err := writer.Write(bat)
-	require.NoError(t, err)
+				stats := writer.GetObjectStats()
+				statsZM := stats.SortKeyZoneMap()
+				require.True(t, statsZM.IsInited())
+				require.Equal(t, int64(52), types.DecodeInt64(statsZM.GetMinBuf()))
+				require.Equal(t, 57+100*int64(blockCount-1), types.DecodeInt64(statsZM.GetMaxBuf()))
 
-	zm := index.NewZM(types.T_int64, 0)
-	require.NoError(t, index.BatchUpdateZM(zm, bat.Vecs[0]))
-	block.ColumnMeta(highSeqnum).SetZoneMap(zm)
-	objColMeta := BuildObjectColumnMeta()
-	objColMeta.SetZoneMap(zm)
-	writer.WriteObjectMeta(ctx, 2, []ColumnMeta{objColMeta})
+				ext := blocks[0].BlockHeader().MetaLocation()
+				reader, err := NewObjectReader(&objName, &ext, fs)
+				require.NoError(t, err)
+				meta, err := reader.ReadAllMeta(ctx, mp)
+				require.NoError(t, err)
+				dataMeta := meta.MustDataMeta()
+				require.Equal(t, count, dataMeta.BlockHeader().MetaColumnCount())
+				raw, err := reader.ReadExtent(ctx, dataMeta.BlockHeader().ZoneMapArea())
+				require.NoError(t, err)
+				area := ZoneMapArea(raw)
+				require.Equal(t, blockCount, area.BlockCount())
+				blockLength := uint32(count) * ZoneMapSize
+				for i := range blockCount {
+					offset, length := BlockIndex(area).BlockMetaPos(i)
+					require.Equal(t, BlockIndex(area).Length()+i*blockLength, offset)
+					require.Equal(t, blockLength, length)
+					first := area.GetZoneMap(0, i)
+					require.Len(t, first, int(blockLength))
+					require.True(t, first[:ZoneMapSize].IsInited())
+					require.Equal(t, 42+100*int64(i), types.DecodeInt64(first.GetMinBuf()))
+					require.Equal(t, 47+100*int64(i), types.DecodeInt64(first.GetMaxBuf()))
+					last := area.GetZoneMap(lastSeqnum, i)
+					require.Len(t, last, ZoneMapSize)
+					require.True(t, last.IsInited())
+					require.Equal(t, 52+100*int64(i), types.DecodeInt64(last.GetMinBuf()))
+					require.Equal(t, 57+100*int64(i), types.DecodeInt64(last.GetMaxBuf()))
+				}
 
-	blocks, err := writer.WriteEnd(ctx)
-	require.NoError(t, err)
-	require.Len(t, blocks, 1)
-
-	stats := writer.GetObjectStats()
-	require.True(t, stats.SortKeyZoneMap().IsInited())
-	require.Equal(t, int64(42), types.DecodeInt64(stats.SortKeyZoneMap().GetMinBuf()))
-	require.Equal(t, int64(99), types.DecodeInt64(stats.SortKeyZoneMap().GetMaxBuf()))
-
-	ext := blocks[0].BlockHeader().MetaLocation()
-	reader, err := NewObjectReader(&objName, &ext, fs)
-	require.NoError(t, err)
-	meta, err := reader.ReadAllMeta(ctx, mp)
-	require.NoError(t, err)
-	dataMeta := meta.MustDataMeta()
-	require.Equal(t, highSeqnum+1, dataMeta.BlockHeader().MetaColumnCount())
-
-	raw, err := reader.ReadExtent(ctx, dataMeta.BlockHeader().ZoneMapArea())
-	require.NoError(t, err)
-	offset, length := BlockIndex(raw).BlockMetaPos(0)
-	require.Equal(t, uint32(highSeqnum+1)*ZoneMapSize, length)
-	slotStart := offset + uint32(highSeqnum)*ZoneMapSize
-	slotZM := ZoneMap(raw[slotStart : slotStart+ZoneMapSize])
-	require.True(t, slotZM.IsInited())
-	require.Equal(t, int64(42), types.DecodeInt64(slotZM.GetMinBuf()))
-	require.Equal(t, int64(99), types.DecodeInt64(slotZM.GetMaxBuf()))
+				if count == 1025 && blockCount == 1 {
+					// An old writer stored 64 in the index but still wrote all 1025 slots.
+					offset, _ := BlockIndex(area).BlockMetaPos(0)
+					legacy := ZoneMapArea(bytes.Clone(area))
+					BlockIndex(legacy).SetBlockMetaPos(0, offset, ZoneMapSize)
+					require.Equal(t, area.GetZoneMap(lastSeqnum, 0), legacy.GetZoneMap(lastSeqnum, 0))
+				}
+			})
+		}
+	}
 }
 
 func TestPersistedColumnSeqnumsAndRemapSpecialColumnLayout(t *testing.T) {

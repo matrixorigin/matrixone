@@ -322,13 +322,20 @@ func (zma ZoneMapArea) BlockCount() uint32 {
 }
 
 func (zma ZoneMapArea) GetZoneMap(idx uint16, BlockID uint32) ZoneMap {
-	offStart := blockCountLen + BlockID*posLen
-	offEnd := blockCountLen + BlockID*posLen + blockOffset
-	blockOff := types.DecodeUint32(zma[offStart:offEnd])
-	blockLength := types.DecodeUint32(zma[offStart+blockLen : offEnd+blockLen])
+	blockIndex := BlockIndex(zma)
+	blockOff, blockLength := blockIndex.BlockMetaPos(BlockID)
 	offset := blockOff + uint32(idx)*ZoneMapSize
-	return persistedZoneMapView(ZoneMap(zma[offset : offset+blockLength]))
-
+	end := blockOff + blockLength
+	if offset >= end {
+		// Old writers truncated each block length to uint16 but wrote all slots.
+		// A whole number of missing 64 KiB spans at the end identifies that layout.
+		lastOff, lastLength := blockIndex.BlockMetaPos(blockIndex.BlockCount() - 1)
+		unindexed := int64(len(zma)) - int64(lastOff) - int64(lastLength)
+		if unindexed > 0 && unindexed%(1<<16) == 0 {
+			end = offset + blockLength
+		}
+	}
+	return persistedZoneMapView(ZoneMap(zma[offset:end:end]))
 }
 
 type Header []byte
