@@ -84,11 +84,12 @@ func TestIgnoredBuild(t *testing.T) {
 	require.Zero(t, g.left)
 	require.Zero(t, g.kept)
 	require.Empty(t, g.firstPk)
-	require.Nil(t, g.firstErr)
+	require.Empty(t, g.firstDetail)
 	require.Zero(t, g.spill.Len())
 
 	longJSONErr := moerr.NewIndexInvalidJSONNoCtx("{" + strings.Repeat("中", 600))
-	require.NoError(t, g.leaveOutWithDisplay("'o\\'reilly\\\\中文'", `o'reilly\中文`, longJSONErr))
+	detail := vectorindex.IgnoredReason(longJSONErr)
+	require.NoError(t, g.leaveOutWithDisplay("'o\\'reilly\\\\中文'", `o'reilly\中文`, detail, longJSONErr))
 	allBadErr := g.allBad()
 	require.True(t, moerr.IsMoErrCode(allBadErr, moerr.ErrIndexAllRowsBad), "%v", allBadErr)
 	require.Contains(t, allBadErr.Error(), `row o'reilly\中文: `)
@@ -102,7 +103,7 @@ func TestIgnoredBuild(t *testing.T) {
 	require.Len(t, sqls, 1)
 	require.Contains(t, sqls[0], "('o\\'reilly\\\\中文',")
 
-	overErr := g.leaveOutWithDisplay("'k2'", "k2", longJSONErr)
+	overErr := g.leaveOutWithDisplay("'k2'", "k2", detail, longJSONErr)
 	require.True(t, moerr.IsMoErrCode(overErr, moerr.ErrIndexTooManyBadRecords), "%v", overErr)
 	require.Contains(t, overErr.Error(), "row k2: ")
 	require.True(t, strings.HasSuffix(overErr.Error(), "..."))

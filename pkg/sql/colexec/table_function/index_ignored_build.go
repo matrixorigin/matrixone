@@ -30,9 +30,8 @@ type ignoredBuild struct {
 	spill    *vectorindex.IgnoredSpill
 	// left counts the rows the index cannot store, and kept the rows it stores.
 	left, kept int64
-	// firstPk and firstErr are the key and the error of the first row the index cannot store.
-	firstPk  string
-	firstErr error
+	// firstPk and firstDetail describe the first row the index cannot store.
+	firstPk, firstDetail string
 }
 
 // newIgnoredBuild returns the tracker of a build whose index has an ignored table, or nil.
@@ -52,38 +51,30 @@ func (g *ignoredBuild) stored() {
 // leaveOut records that the index cannot store the row with key pk, a SQL literal, because of
 // err. An err with no unstorable code, or one row more than the limit, is returned.
 func (g *ignoredBuild) leaveOut(pk string, err error) error {
-	return g.leaveOutWithDisplay(pk, pk, err)
+	return g.leaveOutWithDisplay(pk, pk, err.Error(), err)
 }
 
 // leaveOutWithDisplay records a row whose SQL literal key is sqlPk and whose user-facing key in
-// error messages and logs is displayPk.
-func (g *ignoredBuild) leaveOutWithDisplay(sqlPk, displayPk string, err error) error {
+// error messages and logs is displayPk. detail is the caller's diagnostic text.
+func (g *ignoredBuild) leaveOutWithDisplay(sqlPk, displayPk, detail string, err error) error {
 	code, ok := vectorindex.UnstorableCode(err)
 	if !ok {
 		return err
 	}
 	g.left++
-	if g.firstErr == nil {
-		g.firstPk, g.firstErr = displayPk, err
-	}
-	reason := vectorindex.IgnoredReason(err)
 	if g.spill.Len() >= g.limit {
-		return moerr.NewIndexTooManyBadRecordsNoCtx(g.limit, displayPk, ignoredErrorDetail(err, reason))
+		return moerr.NewIndexTooManyBadRecordsNoCtx(g.limit, displayPk, detail)
 	}
-	return g.spill.Add(sqlPk, code, reason)
-}
-
-func ignoredErrorDetail(err error, reason string) string {
-	if reason != "" {
-		return reason
+	if g.left == 1 {
+		g.firstPk, g.firstDetail = displayPk, detail
 	}
-	return err.Error()
+	return g.spill.Add(sqlPk, code, vectorindex.IgnoredReason(err))
 }
 
 // allBad fails a build that can store none of the rows it reads.
 func (g *ignoredBuild) allBad() error {
 	if g.left > 0 && g.kept == 0 {
-		return moerr.NewIndexAllRowsBadNoCtx(g.left, g.firstPk, ignoredErrorDetail(g.firstErr, vectorindex.IgnoredReason(g.firstErr)))
+		return moerr.NewIndexAllRowsBadNoCtx(g.left, g.firstPk, g.firstDetail)
 	}
 	return nil
 }
@@ -95,7 +86,7 @@ func (g *ignoredBuild) sqls(tblcfg vectorindex.IndexTableConfig, ts int64, exec 
 			zap.String("db", tblcfg.DbName),
 			zap.String("table", tblcfg.SrcTable),
 			zap.Int64("ignored", g.left),
-			zap.String("first", g.firstPk+": "+ignoredErrorDetail(g.firstErr, vectorindex.IgnoredReason(g.firstErr))))
+			zap.String("first", g.firstPk+": "+g.firstDetail))
 	}
 	cols := vectorindex.IgnoredColumns{Pk: catalog.IndexIgnored_TblCol_Pk, Code: catalog.IndexIgnored_TblCol_Code, Reason: catalog.IndexIgnored_TblCol_Reason, Ts: catalog.IndexIgnored_TblCol_Ts}
 	return g.spill.Sqls(tblcfg.DbName, tblcfg.IgnoredTable, cols, ts, exec)
@@ -109,7 +100,7 @@ func (g *ignoredBuild) reset() {
 	g.spill.Close()
 	g.spill = vectorindex.NewIgnoredSpill(g.spillDir)
 	g.left, g.kept = 0, 0
-	g.firstPk, g.firstErr = "", nil
+	g.firstPk, g.firstDetail = "", ""
 }
 
 // close removes the spill file; g may be nil.

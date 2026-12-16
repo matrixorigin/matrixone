@@ -38,6 +38,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/iscp"
 	"github.com/matrixorigin/matrixone/pkg/monlp/tokenizer"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex"
@@ -534,7 +535,8 @@ func (u *fulltext2CreateState) leaveOut(tf *TableFunction, proc *process.Process
 	if u.ignored == nil {
 		return err
 	}
-	if _, ok := vectorindex.UnstorableCode(err); !ok {
+	code, ok := vectorindex.UnstorableCode(err)
+	if !ok {
 		return err
 	}
 	pkVec := tf.ctr.argVecs[1]
@@ -547,17 +549,33 @@ func (u *fulltext2CreateState) leaveOut(tf *TableFunction, proc *process.Process
 		if sqlPk, lerr = iscp.SqlLiteral(proc.Ctx, pkVec, nthRow); lerr != nil {
 			return lerr
 		}
-		displayPk = fulltext2DisplayPk(proc, pkVec, nthRow)
+		if displayPk, lerr = fulltext2DisplayPk(proc, pkVec, nthRow); lerr != nil {
+			return lerr
+		}
 	}
-	return u.ignored.leaveOutWithDisplay(sqlPk, displayPk, err)
+	detail := vectorindex.IgnoredReason(err)
+	if detail == "" {
+		detail = moerr.MessageOf(code)
+	}
+	return u.ignored.leaveOutWithDisplay(sqlPk, displayPk, detail, err)
 }
 
-func fulltext2DisplayPk(proc *process.Process, pkVec *vector.Vector, nthRow int) string {
-	var loc *time.Location
-	if proc != nil && proc.Base != nil {
-		loc = proc.GetSessionInfo().TimeZone
+// Use the same cast as SHOW INDEX IGNORED (for example, BIT keys cast to bytes).
+func fulltext2DisplayPk(proc *process.Process, pkVec *vector.Vector, nthRow int) (string, error) {
+	key, err := pkVec.WindowByLogicalRows(nthRow, nthRow+1)
+	if err != nil {
+		return "", err
 	}
-	return string(types.AppendValueText(nil, *pkVec.GetType(), vector.ExportValue(pkVec, nthRow), loc))
+	target := types.T_varchar.ToType()
+	result := vector.NewFunctionResultWrapper(target, proc.Mp())
+	defer result.Free()
+	if err := result.PreExtendAndReset(1); err != nil {
+		return "", err
+	}
+	if err := function.NewExplicitCast([]*vector.Vector{key, vector.NewVec(target, nil)}, result, proc, 1); err != nil {
+		return "", err
+	}
+	return result.GetResultVector().GetStringAt(0), nil
 }
 
 // tokenizeContent tokenizes a row's text with the index parser and token_filter chain. It
