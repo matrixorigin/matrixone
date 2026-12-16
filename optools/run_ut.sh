@@ -103,6 +103,15 @@ UT_OVERLAP_PLAN=${UT_OVERLAP_PLAN:-"1"}
 # A caller-supplied GOGC is kept.
 UT_EMBEDDED_POOL_PARALLEL=${UT_EMBEDDED_POOL_PARALLEL:-"5"}
 UT_EMBEDDED_POOL_GOGC=${UT_EMBEDDED_POOL_GOGC:-"50"}
+# Which roots of the embedded-cluster packages run under -race. With "racy",
+# only roots whose own test code runs work concurrently (optools/racyroots)
+# use the race binary; every other root drives a cluster through SQL one
+# statement at a time and runs from a binary built without -race, at about a
+# seventh of the CPU. "all" runs every root under -race.
+UT_EMBEDDED_RACE_SCOPE=${UT_EMBEDDED_RACE_SCOPE:-"racy"}
+# The cost profile is measured under -race. Divide a job that runs without
+# -race by this factor when ordering the pool (pkg/tests/dml: 3.3x wall time).
+UT_NORACE_COST_DIVISOR=${UT_NORACE_COST_DIVISOR:-"3"}
 # Light/issues overlap is opt-in: the measured treatment regressed wall time
 # and did not meet the runner's memory-headroom gate.
 UT_OVERLAP_LIGHT=${UT_OVERLAP_LIGHT:-"0"}
@@ -184,6 +193,8 @@ GO_MODULE_MODE="-mod=readonly"
 # UT package duplicates work and increases race-test compile CPU/memory.
 GO_TEST_VET_FLAGS="-vet=off"
 GO_RACE_TEST_FLAGS=("${GO_TEST_VET_FLAGS}" -race)
+# The same flags without -race, for embedded roots that need no race detector.
+GO_NORACE_TEST_FLAGS=("${GO_TEST_VET_FLAGS}")
 # Ordinary `go test` omits DWARF, but `go test -c` retains it by default.
 # Our temporary race binaries are executed, not debugged: give the compile-only
 # paths the same policy without stripping the Go symbol table or race support.
@@ -572,12 +583,14 @@ function goflags_has_gcflags(){
 function configure_race_test_flags(){
     local go_flags
     GO_RACE_TEST_FLAGS=("${GO_TEST_VET_FLAGS}" -race)
+    GO_NORACE_TEST_FLAGS=("${GO_TEST_VET_FLAGS}")
     case "${UT_RACE_COMPILE_DWARF}" in
         0)
             go_flags=$(go env GOFLAGS) || return 1
             # An explicit compiler option also preserves per-package overrides.
             if ! goflags_has_gcflags "${go_flags}"; then
                 GO_RACE_TEST_FLAGS+=(-gcflags=all=-dwarf=false)
+                GO_NORACE_TEST_FLAGS+=(-gcflags=all=-dwarf=false)
             fi
             ;;
         1) ;;
@@ -2309,12 +2322,18 @@ function remove_packages_from_scope(){
 # Build the exact binaries that the embedded stage can execute after the
 # exclusive issues fixture exits. Every artifact is indexed by the immutable
 # package order so package names containing path separators never become paths.
+# With UT_EMBEDDED_RACE_SCOPE=racy each package also gets a binary built
+# without -race (.package.N.norace.test) for its sequential roots. That build
+# is optional: on failure its jobs keep the race binary.
 function run_embedded_prebuild(){
     local package_scope=$1
     local package_parallel=$2
     local report_base=$3
     local package_index=0
-    local next_package=0
+    local entry_index=0
+    local next_entry=0
+    local norace=0
+    local -a entry_packages=() entry_norace=()
     local package=""
     local output_path=""
     local package_report=""
@@ -2337,6 +2356,14 @@ function run_embedded_prebuild(){
     if (( ${#packages[@]} == 0 )); then
         return 0
     fi
+    for (( package_index=0; package_index<${#packages[@]}; package_index++ )); do
+        entry_packages+=("${package_index}")
+        entry_norace+=(0)
+        if [[ "${UT_EMBEDDED_RACE_SCOPE}" == racy ]]; then
+            entry_packages+=("${package_index}")
+            entry_norace+=(1)
+        fi
+    done
 
     previous_term_trap=$(trap -p TERM)
     function cancel_embedded_wave(){
@@ -2348,12 +2375,18 @@ function run_embedded_prebuild(){
     }
     trap cancel_embedded_wave TERM
     wave_term_trap=$(trap -p TERM)
-    while (( next_package < ${#packages[@]} || active_count > 0 )); do
-        while (( next_package < ${#packages[@]} && active_count < package_parallel )); do
-            package_index=${next_package}
+    while (( next_entry < ${#entry_packages[@]} || active_count > 0 )); do
+        while (( next_entry < ${#entry_packages[@]} && active_count < package_parallel )); do
+            entry_index=${next_entry}
+            package_index=${entry_packages[entry_index]}
+            norace=${entry_norace[entry_index]}
             package=${packages[package_index]}
             output_path="${report_base}.package.${package_index}.test"
             package_report="${report_base}.build.${package_index}"
+            if (( norace )); then
+                output_path="${report_base}.package.${package_index}.norace.test"
+                package_report="${report_base}.build.${package_index}.norace"
+            fi
             if ! : > "${package_report}"; then
                 trap '' TERM
                 if ! terminate_ut_process_groups 20 "${child_pids[@]}"; then
@@ -2364,41 +2397,62 @@ function run_embedded_prebuild(){
                 return 1
             fi
             checkpoint_ut_event "start" "embedded-prebuild" "${package}" "" \
-                "package_index=${package_index} parallel=${package_parallel} compile_only=true"
+                "package_index=${package_index} parallel=${package_parallel} compile_only=true race=$(( ! norace ))"
             # TERM must not observe a spawned but unregistered process group.
             term_pending=0
             trap 'term_pending=1' TERM
             set -m
-            env LD_LIBRARY_PATH="${LD_LIBRARY_PATH}" \
-                CGO_CFLAGS="${CGO_CFLAGS}" CGO_LDFLAGS="${CGO_LDFLAGS}" \
-                go test ${GO_MODULE_MODE} "${GO_RACE_TEST_FLAGS[@]}" ${GO_TEST_BINARY_FLAGS} -short \
-                -tags "${TAGS}" -p 1 -timeout "${UT_TIMEOUT}m" \
-                -c -o "${output_path}" "${package}" > "${package_report}" 2>&1 &
-            child_pids[package_index]=$!
+            if (( norace )); then
+                # The first build without -race compiles most of the module
+                # from a cold cache; let it use several compiler processes.
+                env LD_LIBRARY_PATH="${LD_LIBRARY_PATH}" \
+                    CGO_CFLAGS="${CGO_CFLAGS}" CGO_LDFLAGS="${CGO_LDFLAGS}" \
+                    go test ${GO_MODULE_MODE} "${GO_NORACE_TEST_FLAGS[@]}" ${GO_TEST_BINARY_FLAGS} -short \
+                    -tags "${TAGS}" -p 4 -timeout "${UT_TIMEOUT}m" \
+                    -c -o "${output_path}" "${package}" > "${package_report}" 2>&1 &
+            else
+                env LD_LIBRARY_PATH="${LD_LIBRARY_PATH}" \
+                    CGO_CFLAGS="${CGO_CFLAGS}" CGO_LDFLAGS="${CGO_LDFLAGS}" \
+                    go test ${GO_MODULE_MODE} "${GO_RACE_TEST_FLAGS[@]}" ${GO_TEST_BINARY_FLAGS} -short \
+                    -tags "${TAGS}" -p 1 -timeout "${UT_TIMEOUT}m" \
+                    -c -o "${output_path}" "${package}" > "${package_report}" 2>&1 &
+            fi
+            child_pids[entry_index]=$!
             set +m
             restore_ut_term_trap "${wave_term_trap}"
             checkpoint_ut_event "pid-start" "embedded-prebuild" "${package}" "" \
-                "package_index=${package_index} child_pid=${child_pids[package_index]} parallel=${package_parallel} compile_only=true"
+                "package_index=${package_index} child_pid=${child_pids[entry_index]} parallel=${package_parallel} compile_only=true race=$(( ! norace ))"
             if (( term_pending != 0 )); then
                 cancel_embedded_wave
             fi
             active_count=$((active_count + 1))
-            next_package=$((next_package + 1))
+            next_entry=$((next_entry + 1))
         done
         # Match the plan scheduler's Bash-3.2-compatible completion mechanism:
         # a later completed package releases its slot even if the first stalls.
         progress=0
-        for (( package_index=0; package_index<next_package; package_index++ )); do
-            [[ "${child_pids[package_index]:-0}" != 0 ]] || continue
-            if kill -0 "${child_pids[package_index]}" 2>/dev/null; then continue; fi
+        for (( entry_index=0; entry_index<next_entry; entry_index++ )); do
+            [[ "${child_pids[entry_index]:-0}" != 0 ]] || continue
+            if kill -0 "${child_pids[entry_index]}" 2>/dev/null; then continue; fi
             child_status=0
-            wait "${child_pids[package_index]}" || child_status=$?
-            wait_for_ut_process_group "${child_pids[package_index]}" 20 || { trap '' TERM; exit 125; }
-            child_pids[package_index]=0
-            (( child_status == 0 )) || wave_status=1
+            wait "${child_pids[entry_index]}" || child_status=$?
+            wait_for_ut_process_group "${child_pids[entry_index]}" 20 || { trap '' TERM; exit 125; }
+            child_pids[entry_index]=0
+            package_index=${entry_packages[entry_index]}
+            norace=${entry_norace[entry_index]}
+            if (( child_status != 0 )); then
+                if (( norace )); then
+                    # Optional: the package's jobs keep the race binary, and
+                    # split_pooled_jobs_by_race_need reports the fallback.
+                    # The build report reaches UT_STDERR at cleanup.
+                    rm -f "${report_base}.package.${package_index}.norace.test"
+                else
+                    wave_status=1
+                fi
+            fi
             active_count=$((active_count - 1))
             checkpoint_ut_event "finish" "embedded-prebuild" "${packages[package_index]}" "${child_status}" \
-                "package_index=${package_index} parallel=${package_parallel} compile_only=true"
+                "package_index=${package_index} parallel=${package_parallel} compile_only=true race=$(( ! norace ))"
             progress=1
         done
         if (( active_count > 0 && progress == 0 )); then sleep 0.05; fi
@@ -2509,7 +2563,8 @@ function cleanup_embedded_prebuild(){
 # reaped; otherwise a compiler or light test can outlive the runner and keep a
 # cluster port, report, or link lease alive.
 # Callers prepare race_packages, race_dirs, race_binaries, race_patterns and
-# race_deadlines in their local scope. A nonzero deadline is shared by all
+# race_deadlines in their local scope, and optionally race_skips (a
+# -test.skip pattern per job). A nonzero deadline is shared by all
 # batches of that package; zero retains the ordinary per-package timeout.
 function prebuilt_race_package_is_high_footprint(){
     # Synthetic package names are used by the shell scheduler harnesses; they
@@ -2545,6 +2600,7 @@ function run_prebuilt_race_commands(){
     local stage=$1 report=$2 parallel=$3 hard_timeout_seconds=$4
     local exclusive_high_footprint=${5:-0}
     local index candidate scheduled=0 active=0 high_footprint_active=0 progress status=0 child_status now remaining deadline watchdog_delay
+    local -a skip_args=()
     local previous_term_trap term_pending=0
     local -a child_pids=() test_pids=() watchdog_pids=() started=()
     local -a reports=() expired=()
@@ -2702,6 +2758,10 @@ function run_prebuilt_race_commands(){
             fi
             checkpoint_ut_event start "${stage}" "${race_packages[index]}" "" \
                 "package_index=${index} prebuilt=true parallel=${parallel} timeout_seconds=${remaining}"
+            # A job may exclude roots another job of its package runs
+            # (split_pooled_jobs_by_race_need).
+            skip_args=()
+            if [[ -n "${race_skips[index]:-}" ]]; then skip_args=(-test.skip="${race_skips[index]}"); fi
             set -m
             (
                 cd "${race_dirs[index]}" || exit 2
@@ -2709,7 +2769,7 @@ function run_prebuilt_race_commands(){
                     go tool test2json -t -p "${race_packages[index]}" \
                     "${race_binaries[index]}" -test.short=true -test.v=test2json \
                     -test.paniconexit0=true -test.count=1 -test.timeout="${remaining}s" \
-                    -test.run="${race_patterns[index]}"
+                    -test.run="${race_patterns[index]}" ${skip_args[@]+"${skip_args[@]}"}
             ) >&7 &
             test_pids[index]=$!
             child_pids[index*2]=${test_pids[index]}
@@ -3173,7 +3233,7 @@ function append_pooled_package_jobs(){
 # their discovery order.
 function order_pooled_jobs_by_cost(){
     local index order
-    local -a packages=() dirs=() binaries=() patterns=() deadlines=() costs=()
+    local -a packages=() dirs=() binaries=() patterns=() deadlines=() costs=() skips=()
     order=$(for index in ${!race_packages[@]}; do
         printf '%s\t%s\n' "${race_costs[index]:-0}" "${index}"
     done | LC_ALL=C sort -t $'\t' -k1,1nr -k2,2n | cut -f2) || return 1
@@ -3184,6 +3244,7 @@ function order_pooled_jobs_by_cost(){
         patterns+=("${race_patterns[index]}")
         deadlines+=("${race_deadlines[index]}")
         costs+=("${race_costs[index]:-0}")
+        skips+=("${race_skips[index]:-}")
     done
     (( ${#packages[@]} == ${#race_packages[@]} )) || return 1
     race_packages=(${packages[@]+"${packages[@]}"})
@@ -3192,6 +3253,110 @@ function order_pooled_jobs_by_cost(){
     race_patterns=(${patterns[@]+"${patterns[@]}"})
     race_deadlines=(${deadlines[@]+"${deadlines[@]}"})
     race_costs=(${costs[@]+"${costs[@]}"})
+    race_skips=(${skips[@]+"${skips[@]}"})
+}
+
+# Print DIR<TAB>ROOT for every root in the given package directories that
+# needs the race detector. Tests replace this function.
+function list_racy_test_roots(){
+    (cd "${BUILD_WKSP}" && go run ${GO_MODULE_MODE} ./optools/racyroots "$@")
+}
+
+# Run the sequential roots of the pooled embedded jobs without -race. The
+# caller's job arrays are rewritten in place: every job whose package has a
+# binary built without -race (.norace.test beside its race binary) switches to
+# it and skips the package's racy roots, and each package with racy roots gets
+# one more job that runs exactly those roots from the race binary, with the
+# deadline of the package's first job. A job without that binary, a classifier
+# failure or UT_EMBEDDED_RACE_SCOPE=all leaves everything under -race. The
+# caller orders the jobs afterwards.
+function split_pooled_jobs_by_race_need(){
+    local index position dir root norace divisor=${UT_NORACE_COST_DIVISOR} roots="" racy_count=0 norace_jobs=0
+    local count=${#race_packages[@]}
+    # Parallel arrays keyed by position in dirs (Bash 3.2 has no maps).
+    local -a dirs=() dir_roots=() dir_split=()
+    case "${UT_EMBEDDED_RACE_SCOPE}" in
+        racy) ;;
+        all) return 0 ;;
+        *)
+            logger "WRN" "UT_EMBEDDED_RACE_SCOPE must be racy or all, got '${UT_EMBEDDED_RACE_SCOPE}'; run every embedded root under -race" >&2
+            return 0
+            ;;
+    esac
+    if ! [[ "${divisor}" =~ ^[1-9][0-9]*$ ]]; then
+        logger "WRN" "UT_NORACE_COST_DIVISOR must be a positive integer, got '${divisor}'; use 1" >&2
+        divisor=1
+    fi
+    for (( index=0; index<count; index++ )); do
+        if [[ ! -x "${race_binaries[index]%.test}.norace.test" ]]; then
+            logger "WRN" "no binary without -race for ${race_packages[index]}; its job runs under -race" >&2
+            continue
+        fi
+        race_dir_position "${race_dirs[index]}" || { dirs+=("${race_dirs[index]}"); dir_roots+=(""); dir_split+=(""); }
+    done
+    (( ${#dirs[@]} > 0 )) || return 0
+    if ! roots=$(list_racy_test_roots "${dirs[@]}"); then
+        logger "WRN" "cannot classify embedded roots; run every embedded root under -race" >&2
+        return 0
+    fi
+    while IFS=$'\t' read -r dir root; do
+        [[ -n "${dir}${root}" ]] || continue
+        if ! race_dir_position "${dir}" || ! [[ "${root}" =~ ^Test[[:alnum:]_]*$ ]]; then
+            logger "WRN" "unexpected classifier output '${dir} ${root}'; run every embedded root under -race" >&2
+            return 0
+        fi
+        dir_roots[position]+="${dir_roots[position]:+|}${root}"
+        racy_count=$((racy_count + 1))
+    done <<< "${roots}"
+    for (( index=0; index<count; index++ )); do
+        norace="${race_binaries[index]%.test}.norace.test"
+        [[ -x "${norace}" ]] || continue
+        race_dir_position "${race_dirs[index]}" || return 1
+        if [[ -n "${dir_roots[position]}" ]]; then
+            if [[ -z "${dir_split[position]}" ]]; then
+                dir_split[position]=1
+                # The package's racy roots, from its race binary.
+                race_packages+=("${race_packages[index]}")
+                race_dirs+=("${race_dirs[index]}")
+                race_binaries+=("${race_binaries[index]}")
+                race_patterns+=("^(${dir_roots[position]})\$")
+                race_deadlines+=("${race_deadlines[index]}")
+                race_skips[${#race_packages[@]}-1]=""
+                race_costs+=($(( $(racy_roots_profile_cost "${race_packages[index]}" "${dir_roots[position]}") + UT_POOL_JOB_OVERHEAD_MS )))
+            fi
+            race_skips[index]="^(${dir_roots[position]})\$"
+        else
+            race_skips[index]=""
+        fi
+        race_binaries[index]=${norace}
+        race_costs[index]=$(( ${race_costs[index]:-0} / divisor ))
+        norace_jobs=$((norace_jobs + 1))
+    done
+    logger "INF" "Run ${racy_count} racy embedded roots in $(( ${#race_packages[@]} - count )) race jobs; ${norace_jobs} jobs run the other roots without -race" >&2
+}
+
+# Set position to the index of $1 in the caller's dirs array.
+function race_dir_position(){
+    for (( position=0; position<${#dirs[@]}; position++ )); do
+        [[ "${dirs[position]}" == "$1" ]] && return 0
+    done
+    return 1
+}
+
+# Print the profiled milliseconds of the named roots (ROOT|ROOT...) of one
+# package.
+function racy_roots_profile_cost(){
+    local package=$1 roots=$2 profile=${UT_RACE_COST_PROFILE:-}
+    if [[ ! -f "${profile}" || ! -r "${profile}" ]]; then
+        printf '0\n'
+        return 0
+    fi
+    LC_ALL=C awk -F '\t' -v package="${package}" -v roots="${roots}" '
+        BEGIN { n = split(roots, list, "|"); for (i = 1; i <= n; i++) wanted[list[i]] = 1 }
+        $1 == package && ($2 in wanted) && (NF == 3 || (NF == 4 && $4 ~ /^(single-cn|dual-cn)$/)) &&
+            $3 ~ /^[1-9][0-9]*$/ { total += $3 }
+        END { printf "%d\n", total }
+    ' "${profile}"
 }
 
 function run_race_test_batches_impl(){
@@ -3204,7 +3369,7 @@ function run_race_test_batches_impl(){
     local remaining fallback_timeout primary_job=batches
     local -a shard_patterns=() shard_counts=()
     local test_count=0 profiled_count=0
-    local -a race_packages=() race_dirs=() race_binaries=() race_patterns=() race_deadlines=() race_costs=()
+    local -a race_packages=() race_dirs=() race_binaries=() race_patterns=() race_deadlines=() race_costs=() race_skips=()
     local -a shard_costs=() shard_unknown=()
     # Preparation may finish without batch JSON (ordinary fallback or timeout).
     # Establish report ownership now; the dispatcher replaces it with partials
@@ -3399,6 +3564,7 @@ function run_race_test_batches_impl(){
             fi
             selected_index=$((selected_index + 1))
         done <<< "${prebuilt_scope}"
+        split_pooled_jobs_by_race_need || return 1
         if [[ -n "${UT_POOLED_BATCHED_PACKAGES}" ]]; then
             # Batched packages share this pool: start the longest jobs first.
             order_pooled_jobs_by_cost || return 1
@@ -3415,7 +3581,9 @@ function run_race_test_batches_impl(){
     fi
     # LPT seeds batches with the most expensive roots first. Applying the
     # round-robin hints again can push a newly measured long test to the tail.
+    # It reorders patterns only, so every job must share one command.
     if [[ "${package}" == github.com/matrixorigin/matrixone/pkg/embed &&
+          ${#race_skips[@]} == 0 &&
           "${batches}" == 8 && "${parallel}" == 4 &&
           ( "${partition_layout}" != cost-lpt || "${profiled_count}" == 0 ) ]]; then
         # All command fields except the root filter are identical in this pool.
@@ -3771,6 +3939,7 @@ function run_tests(){
     echo "#  EMBEDDED PREBUILD: $UT_PREBUILD_EMBEDDED"
     echo "#  EMBEDDED BATCHES: $UT_EMBEDDED_BATCHES"
     echo "#  EMBEDDED PACKAGE PARALLEL: $UT_EMBEDDED_PACKAGE_PARALLEL"
+    echo "#  EMBEDDED RACE SCOPE: $UT_EMBEDDED_RACE_SCOPE (no-race cost divisor $UT_NORACE_COST_DIVISOR)"
     echo "#  PLAN OVERLAP:    $UT_OVERLAP_PLAN"
     echo "#  LIGHT OVERLAP:   $UT_OVERLAP_LIGHT (parallel $UT_OVERLAP_LIGHT_PARALLEL)"
     echo "#  HELPER TERM GRACE: $UT_HELPER_TERM_GRACE_TICKS ticks"
