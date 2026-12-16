@@ -160,7 +160,7 @@ func TestLocalCSVParallelCancelBlockedRead(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	source := &localCSVBlockingSource{entered: make(chan struct{}), closed: make(chan struct{})}
-	p := &localCSVParallel{workers: 2, param: localCSVTestParam(), source: source}
+	p := &localCSVParallel{workers: 2, param: localCSVTestParam(), source: source, interrupt: func() { _ = source.Close() }}
 	b := localCSVTestBatch(proc)
 	defer b.Clean(proc.Mp())
 	defer p.close()
