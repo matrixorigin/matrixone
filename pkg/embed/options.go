@@ -110,3 +110,11 @@ func WithHAKeeperHeartbeatTimeout(timeout time.Duration) Option {
 		c.options.heartbeatTimeout = timeout
 	}
 }
+
+// withBootstrapTemplate lets a shared test fixture start from a bootstrapped
+// template when ClusterTemplateDirEnv names a template directory.
+func withBootstrapTemplate() Option {
+	return func(c *cluster) {
+		c.options.bootstrapTemplate = true
+	}
+}
