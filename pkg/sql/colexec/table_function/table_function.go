@@ -226,6 +226,8 @@ func (tableFunction *TableFunction) Prepare(proc *process.Process) error {
 		tblArg.ctr.state, err = cagraCreatePrepare(proc, tblArg)
 	case "ivfpq_create":
 		tblArg.ctr.state, err = ivfpqCreatePrepare(proc, tblArg)
+	case udtfFunctionName:
+		tblArg.ctr.state, err = udtfPrepare(proc, tblArg)
 	default:
 		tblArg.ctr.state = nil
 		err = moerr.NewNotSupported(proc.Ctx, fmt.Sprintf("table function %s is not supported", tblArg.FuncName))
