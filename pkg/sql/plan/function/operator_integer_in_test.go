@@ -227,7 +227,6 @@ func TestIntegerMembershipRepresentation(t *testing.T) {
 			case op.set != nil:
 				got = "set"
 			}
-			require.Nil(t, op.mp, "the integer operator never builds the map")
 			require.Equal(t, tc.want, got)
 			require.Equal(t, tc.count > 0, vector.GetFixedAtWithTypeCheck[bool](out.GetResultVector(), 0))
 			if got == "linear" && tc.count > 0 && !tc.constant {

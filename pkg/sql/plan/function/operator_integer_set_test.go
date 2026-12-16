@@ -17,6 +17,7 @@ package function
 import (
 	"math"
 	"math/rand/v2"
+	"reflect"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -91,4 +92,11 @@ func TestIntegerSetMatchesMap(t *testing.T) {
 		}
 		checkIntegerSet(t, members, probes)
 	})
+}
+
+// Every IN expression allocates one operator. Keep it within the 64-byte
+// size class main used, so short lists do not pay for the set's pointer.
+func TestIntegerInOperatorSize(t *testing.T) {
+	require.LessOrEqual(t, reflect.TypeOf(opOperatorIntegerIn[int64]{}).Size(), uintptr(64))
+	require.LessOrEqual(t, reflect.TypeOf(opOperatorIntegerIn[int8]{}).Size(), uintptr(64))
 }

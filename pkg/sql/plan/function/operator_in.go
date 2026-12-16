@@ -276,15 +276,17 @@ func (op *opOperatorStrIn) operatorNotIn(parameters []*vector.Vector, result vec
 }
 
 // An integer list is a bounded exact bitmap when it is sorted and dense, a
-// short slice compared in turn, or otherwise an integerSet. The embedded
-// operator holds readiness and the list's NULL flag; its map stays unused.
+// short slice compared in turn, or otherwise an integerSet. hasNull records a
+// NULL in the list. Each IN expression allocates one operator; keep its fields
+// within the 64-byte size class so short lists do not pay for the set.
 type opOperatorIntegerIn[T constraints.Integer] struct {
-	opOperatorFixedIn[T]
-	lower uint64
-	bits  *bitmap.Bitmap
+	ready   bool
+	hasNull bool
 	// linear marks a short list kept in small; a few comparisons per row cost
 	// less than a hash lookup. small may be empty (an empty or all-NULL list).
 	linear bool
+	lower  uint64
+	bits   *bitmap.Bitmap
 	small  []T
 	set    *integerSet[T]
 }
