@@ -829,6 +829,7 @@ func newStatsTestBuilderWithNDV(colName string, ndv float64) *QueryBuilder {
 func TestEstimateAndSelectivityNormalizesSameColumnRanges(t *testing.T) {
 	statsCache := NewStatsCache()
 	stats := NewStatsInfo()
+	stats.TableName = "lineitem" // published statistics: bounds may prove a range keeps every row
 	stats.TableCnt = 300_000
 	stats.DataTypeMap["price"] = uint64(types.T_decimal64)
 	stats.MinValMap["price"] = 0.09
@@ -884,11 +885,13 @@ func TestEstimateAndSelectivityNormalizesSameColumnRanges(t *testing.T) {
 		and(decimalRange(0, ">=", 3500), and(
 			decimalRange(0, "<=", 4500), decimalRange(0, "<=", 5000))),
 	)
-	wantInterval := (45.0 - 36.0 + 1) / (99.99 - 0.09)
+	// A decimal(_, 2) range counts steps of 0.01.
+	wantInterval := (45.0 - 36.0 + 0.01) / (99.99 - 0.09 + 0.01)
 	require.InDelta(t, wantInterval, estimateExprSelectivity(overlapping, builder, stats), 1e-12)
 
 	strongerLowerBound := and(decimalRange(0, ">=", 3500), decimalRange(0, ">=", 3600))
-	wantLowerBound := (99.99 - 36.0 + 1) / (99.99 - 0.09)
+	// A one-sided decimal(_, 2) range counts the 0.01 steps past its bound (#34577).
+	wantLowerBound := (99.99 - 36.0 + 0.01) / (99.99 - 0.09 + 0.01)
 	require.InDelta(t, wantLowerBound, estimateExprSelectivity(strongerLowerBound, builder, stats), 1e-12)
 
 	contradictory := and(decimalRange(0, ">=", 5000), decimalRange(0, "<=", 4500))
@@ -901,8 +904,8 @@ func TestEstimateAndSelectivityNormalizesSameColumnRanges(t *testing.T) {
 	// Predicates on different columns remain independent.
 	independent := and(decimalRange(0, ">=", 3600), decimalRange(1, "<=", 4500))
 	wantIndependent := andSelectivity(
-		(99.99-36.0+1)/(99.99-0.09),
-		(45.0-0.09+1)/(99.99-0.09),
+		(99.99-36.0+0.01)/(99.99-0.09+0.01),
+		(45.0-0.09+0.01)/(99.99-0.09+0.01),
 	)
 	require.InDelta(t, wantIndependent, estimateExprSelectivity(independent, builder, stats), 1e-12)
 
@@ -934,7 +937,7 @@ func TestEstimateConjunctiveYearRange(t *testing.T) {
 	between := &planpb.Expr{Expr: &planpb.Expr_F{F: &planpb.Function{Func: &planpb.ObjectRef{ObjName: "between"}, Args: []*planpb.Expr{year, lit(2022), lit(2025)}}}}
 	got, ok := estimateConjunctiveRangeSelectivity([]*planpb.Expr{between}, builder)
 	require.True(t, ok)
-	require.InDelta(t, 0.4, got, 1e-12)
+	require.InDelta(t, 4.0/11, got, 1e-12) // 2022..2025 of the years 2020..2030
 	between.GetF().Args[2] = &planpb.Expr{}
 	_, ok = estimateConjunctiveRangeSelectivity([]*planpb.Expr{between}, builder)
 	require.False(t, ok)
@@ -945,19 +948,20 @@ func TestRangeSelectivityClipsToDomain(t *testing.T) {
 	for _, tc := range []struct {
 		name                   string
 		min, max, lower, upper float64
-		want                   float64
+		want                   float64 // an integer column counts values; [0, 100] holds 101
+		dec                    float64 // a decimal(_, 2) column counts 0.01 steps; 0 means want
 	}{
 		{name: "below domain", min: 0, max: 999, lower: -500, upper: -100, want: empty},
 		{name: "above domain", min: 0, max: 999, lower: 1100, upper: 1200, want: empty},
 		{name: "wide disjoint range", min: 0, max: 999, lower: 1000, upper: 3000, want: empty},
-		{name: "left overlap", min: 0, max: 100, lower: -20, upper: 19, want: 0.2},
-		{name: "right overlap", min: 0, max: 100, lower: 81, upper: 120, want: 0.2},
-		{name: "inside domain", min: 0, max: 100, lower: 20, upper: 39, want: 0.2},
+		{name: "left overlap", min: 0, max: 100, lower: -20, upper: 19, want: 20.0 / 101, dec: 1901.0 / 10001},
+		{name: "right overlap", min: 0, max: 100, lower: 81, upper: 120, want: 20.0 / 101, dec: 1901.0 / 10001},
+		{name: "inside domain", min: 0, max: 100, lower: 20, upper: 39, want: 20.0 / 101, dec: 1901.0 / 10001},
 		{name: "exact domain", min: 0, max: 100, lower: 0, upper: 100, want: 1},
 		{name: "covers domain", min: 0, max: 100, lower: -20, upper: 120, want: 1},
-		{name: "touches minimum", min: 0, max: 100, lower: -20, upper: 0, want: 0.01},
-		{name: "touches maximum", min: 0, max: 100, lower: 100, upper: 120, want: 0.01},
-		{name: "interior point", min: 0, max: 100, lower: 20, upper: 20, want: 0.01},
+		{name: "touches minimum", min: 0, max: 100, lower: -20, upper: 0, want: 1.0 / 101, dec: 1.0 / 10001},
+		{name: "touches maximum", min: 0, max: 100, lower: 100, upper: 120, want: 1.0 / 101, dec: 1.0 / 10001},
+		{name: "interior point", min: 0, max: 100, lower: 20, upper: 20, want: 1.0 / 101, dec: 1.0 / 10001},
 		{name: "reversed adjacent bounds", min: 0, max: 100, lower: 21, upper: 20, want: empty},
 		{name: "singleton exact match", min: 10, max: 10, lower: 10, upper: 10, want: 1},
 		{name: "singleton covered", min: 10, max: 10, lower: 9, upper: 11, want: 1},
@@ -978,7 +982,11 @@ func TestRangeSelectivityClipsToDomain(t *testing.T) {
 					// Decimal conversion and its separate estimator must obey the same interval contract.
 					expr := makeDecimalBetweenExpr(tc.lower, tc.upper, 2)
 					expr.GetF().Func.ObjName = op
-					require.InDelta(t, tc.want,
+					want := tc.want
+					if tc.dec != 0 {
+						want = tc.dec
+					}
+					require.InDelta(t, want,
 						calcSelectivityByMinMaxForDecimal(op, tc.min, tc.max, expr), 1e-12)
 				})
 			}
@@ -992,6 +1000,48 @@ func TestRangeSelectivityClipsToDomain(t *testing.T) {
 			require.Equal(t, 0.1, calcSelectivityByMinMax("between", 0, 100, types.T_int64, literals))
 		}
 	})
+}
+
+// A one-sided range is the interval it bounds, clipped to [min, max] like BETWEEN: a range
+// that reaches past the minimum or maximum covers every value (#34577).
+func TestOneSidedRangeSelectivityClipsToDomain(t *testing.T) {
+	const empty = 1e-8
+	// [0, 100]: an integer column counts the kept values out of 101; a decimal(_, 2) column
+	// counts its 0.01 steps out of 10001.
+	for _, tc := range []struct {
+		op           string
+		val          float64
+		integer, dec float64
+	}{
+		{"<", 50, 50.0 / 101, 5000.0 / 10001},
+		{"<", 100, 100.0 / 101, 10000.0 / 10001},
+		{"<", 150, 1, 1},
+		{"<=", 100, 1, 1},
+		{"<=", 0, 1.0 / 101, 1.0 / 10001},
+		{"<", 0, empty, empty},
+		{"<", -10, empty, empty},
+		{">", 50, 50.0 / 101, 5000.0 / 10001},
+		{">", 0, 100.0 / 101, 10000.0 / 10001},
+		{">", -10, 1, 1},
+		{">=", 0, 1, 1},
+		{">=", 100, 1.0 / 101, 1.0 / 10001},
+		{">", 100, empty, empty},
+		{">", 150, empty, empty},
+	} {
+		t.Run(fmt.Sprintf("%s %v", tc.op, tc.val), func(t *testing.T) {
+			literals := []*planpb.Literal{{Value: &planpb.Literal_I64Val{I64Val: int64(tc.val)}}}
+			require.InDelta(t, tc.integer, calcSelectivityByMinMax(tc.op, 0, 100, types.T_int64, literals), 1e-12)
+			require.InDelta(t, tc.dec,
+				calcSelectivityByMinMaxForDecimal(tc.op, 0, 100, makeDecimalComparisonExpr(tc.op, tc.val, 2)), 1e-12)
+		})
+	}
+	// A float column has no integer count: the proportion of the domain.
+	fl := func(op string, v float64) float64 {
+		return calcSelectivityByMinMax(op, 0, 100, types.T_float64, []*planpb.Literal{{Value: &planpb.Literal_Dval{Dval: v}}})
+	}
+	require.InDelta(t, 1, fl("<", 150), 1e-12)
+	require.InDelta(t, 1, fl(">", -10), 1e-12)
+	require.InDelta(t, empty, fl(">", 150), 1e-12)
 }
 
 func TestBoundBetweenSelectivityClipsToDomain(t *testing.T) {
@@ -1012,7 +1062,7 @@ func TestBoundBetweenSelectivityClipsToDomain(t *testing.T) {
 		want         float64
 	}{
 		{name: "disjoint", bounds: "-50.00 and -10.00", want: 1e-8},
-		{name: "overlap", bounds: "-20.00 and 19.00", want: 0.2},
+		{name: "overlap", bounds: "-20.00 and 19.00", want: (19 + 0.01) / (100 + 0.01)},
 		{name: "cover", bounds: "-20.00 and 120.00", want: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1036,7 +1086,7 @@ func TestBoundBetweenSelectivityClipsToDomain(t *testing.T) {
 	}
 }
 
-func TestEstimateIntervalSelectivityPreservesClippedBoundaryMembership(t *testing.T) {
+func TestEstimateRangeSelectivityPreservesClippedBoundaryMembership(t *testing.T) {
 	const emptySelectivity = 0.00000001
 	tests := []struct {
 		name                     string
@@ -1081,11 +1131,13 @@ func TestEstimateIntervalSelectivityPreservesClippedBoundaryMembership(t *testin
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			got := estimateIntervalSelectivity(
-				10, 10,
-				test.lower, test.hasLower, test.lowerInclusive,
-				test.upper, test.hasUpper, test.upperInclusive,
-			)
+			bound := func(set, inclusive bool, val float64) rangeEndpoint {
+				return rangeEndpoint{set: set, inclusive: inclusive, val: val,
+					lit: &planpb.Literal{Value: &planpb.Literal_Dval{Dval: val}}}
+			}
+			got := estimateRangeSelectivity(types.T_float64, 10, 10,
+				bound(test.hasLower, test.lowerInclusive, test.lower),
+				bound(test.hasUpper, test.upperInclusive, test.upper))
 			require.Equal(t, test.want, got)
 		})
 	}
@@ -1125,7 +1177,7 @@ func TestBoundFilterListNormalizesSameColumnRanges(t *testing.T) {
 		}
 	}
 	require.NotNil(t, scan)
-	require.InDelta(t, (45.0-36.0+1)/(99.99-0.09), scan.Stats.Selectivity, 1e-12)
+	require.InDelta(t, (45.0-36.0+0.01)/(99.99-0.09+0.01), scan.Stats.Selectivity, 1e-12)
 }
 
 // TestContradictoryPredicateScanEstimate reproduces #32068 end to end with the
@@ -4709,4 +4761,79 @@ func TestGetExecType_UnpartitionedIndexSearchScanPlansLikeATableFunction(t *test
 	require.Equal(t, ExecTypeAP_MULTICN, GetExecType(query(&planpb.Stats{
 		BlockNum: int32(BlockThresholdForOneCN) + 1, Cost: float64(costThresholdForOneCN) + 1,
 	}), false, false), "a large query can still use every CN")
+}
+
+// A DECIMAL(18,2) statistic past 2^53 steps is rounded: 1000000000000000.01 and .02 both
+// record 1000000000000000, so a bound at .00 cannot be proven to keep none or all of them.
+func TestEstimateRangeSelectivityRoundedDecimalStats(t *testing.T) {
+	stat := func(coeff int64) float64 { return types.Decimal64ToFloat64(types.Decimal64(coeff), 2) }
+	bound := func(inclusive bool, coeff int64) rangeEndpoint {
+		return rangeEndpoint{set: true, inclusive: inclusive, val: stat(coeff), scale: 2,
+			lit: &planpb.Literal{Value: &planpb.Literal_Decimal64Val{Decimal64Val: &planpb.Decimal64{A: coeff}}}}
+	}
+	const base = 100000000000000000 // 1000000000000000.00
+	// rows .01 and .02: d > .00 keeps both.
+	require.Equal(t, 0.1, estimateRangeSelectivity(types.T_decimal64, stat(base+1), stat(base+2), bound(false, base), rangeEndpoint{}))
+	// rows .00 and .01 record the same bounds: d > .00 keeps one of them.
+	require.Equal(t, 0.1, estimateRangeSelectivity(types.T_decimal64, stat(base), stat(base+1), bound(false, base), rangeEndpoint{}))
+	// rows 999999999999999.99 and .01: d >= .00 keeps one of them.
+	require.Equal(t, 0.1, estimateRangeSelectivity(types.T_decimal64, stat(base-1), stat(base+1), bound(true, base), rangeEndpoint{}))
+	// d < .00 on rows .01 and .02 keeps none, but the bounds cannot prove it.
+	require.Equal(t, 0.1, estimateRangeSelectivity(types.T_decimal64, stat(base+1), stat(base+2), rangeEndpoint{}, bound(false, base)))
+
+	// Statistics of small decimals are exact enough to decide.
+	require.Equal(t, 0.00000001, estimateRangeSelectivity(types.T_decimal64, 1.5, 9, bound(false, 900), rangeEndpoint{}))
+	require.Equal(t, 1.0, estimateRangeSelectivity(types.T_decimal64, 1.5, 9, bound(true, 150), rangeEndpoint{}))
+	// rows .00 up to 1000000000000000.00: the float64 of d < 1000000000000000.10 is the next
+	// float64 above the maximum, so every decimal recorded as that maximum is below it.
+	require.Equal(t, 1.0, estimateRangeSelectivity(types.T_decimal64, 0, stat(base), rangeEndpoint{}, bound(false, base+10)))
+	// ... while .08 still shares the maximum's float64.
+	require.Equal(t, 0.1, estimateRangeSelectivity(types.T_decimal64, 0, stat(base), rangeEndpoint{}, bound(false, base+8)))
+	// A bound far from the rounded statistics still decides.
+	require.Equal(t, 0.00000001, estimateRangeSelectivity(types.T_decimal64, stat(base+1), stat(base+2), bound(false, 2*base), rangeEndpoint{}))
+}
+
+// DECIMAL(38,0) past 2^117, where the float64 of a coefficient rounds its high word: d < V
+// over a maximum recorded as M = 2^120 is full when V = M + 2^68, the next float64, since
+// every coefficient at least V converts to at least V; a literal with M's own float64 stays
+// undecided.
+func TestEstimateRangeSelectivityDecimal128HighWord(t *testing.T) {
+	dec := func(hi, lo uint64) (rangeEndpoint, float64) {
+		v := types.Decimal128ToFloat64(types.Decimal128{B0_63: lo, B64_127: hi}, 0)
+		return rangeEndpoint{set: true, val: v, scale: 0,
+			lit: &planpb.Literal{Value: &planpb.Literal_Decimal128Val{Decimal128Val: &planpb.Decimal128{A: int64(lo), B: int64(hi)}}}}, v
+	}
+	_, maxStat := dec(1<<56, 0) // 2^120
+	full, fullVal := dec(1<<56+16, 0)
+	require.Equal(t, math.Nextafter(maxStat, math.Inf(1)), fullVal)
+	require.Equal(t, 1.0, estimateRangeSelectivity(types.T_decimal128, 0, maxStat, rangeEndpoint{}, full))
+	same, sameVal := dec(1<<56, 1<<63)
+	require.Equal(t, maxStat, sameVal)
+	require.Equal(t, 0.1, estimateRangeSelectivity(types.T_decimal128, 0, maxStat, rangeEndpoint{}, same))
+	// a lower bound below every value that converts to the minimum
+	below, _ := dec(1<<56-16, 0)
+	require.Equal(t, 1.0, estimateRangeSelectivity(types.T_decimal128, maxStat, math.Ldexp(1, 121), rangeEndpointInclusive(below), rangeEndpoint{}))
+}
+
+func rangeEndpointInclusive(e rangeEndpoint) rangeEndpoint {
+	e.inclusive = true
+	return e
+}
+
+// The bound past the literal's own high word decides: d > L = H*2^64 (H = 2^53 + 2) over a
+// minimum recorded as (H+2)*2^64 is full, since every lower high word converts below the
+// minimum; its negative mirror, d < -L over a maximum recorded as -(H+2)*2^64, too.
+func TestEstimateRangeSelectivityDecimal128AdjacentHighWord(t *testing.T) {
+	const h = 1<<53 + 2
+	lit := func(x types.Decimal128, inclusive bool) rangeEndpoint {
+		return rangeEndpoint{set: true, inclusive: inclusive, val: types.Decimal128ToFloat64(x, 0), scale: 0,
+			lit: &planpb.Literal{Value: &planpb.Literal_Decimal128Val{Decimal128Val: &planpb.Decimal128{A: int64(x.B0_63), B: int64(x.B64_127)}}}}
+	}
+	l := types.Decimal128{B64_127: h}
+	minStat := types.Decimal128ToFloat64(types.Decimal128{B64_127: h + 2}, 0)
+	maxStat := math.Ldexp(1, 120)
+	require.Equal(t, 1.0, estimateRangeSelectivity(types.T_decimal128, minStat, maxStat, lit(l, false), rangeEndpoint{}))
+	require.Equal(t, 1.0, estimateRangeSelectivity(types.T_decimal128, -maxStat, -minStat, rangeEndpoint{}, lit(l.Minus(), false)))
+	// control: a minimum recorded with the literal's own float64 stays undecided
+	require.Equal(t, 0.1, estimateRangeSelectivity(types.T_decimal128, types.Decimal128ToFloat64(l, 0), maxStat, lit(l, false), rangeEndpoint{}))
 }
