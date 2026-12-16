@@ -174,6 +174,20 @@ func Test_buildTestShowCreateTable(t *testing.T) {
 	}
 }
 
+func TestShowCreateCanonicalUTF8TableDefault(t *testing.T) {
+	mock := NewMockOptimizer(false)
+	const ddl = "CREATE TABLE utf8_default (name VARCHAR(255)) DEFAULT CHARSET=utf8 COLLATE=utf8mb4_general_ci"
+	built, err := runOneStmt(mock, t, ddl)
+	require.NoError(t, err)
+	table := built.GetDdl().GetCreateTable().GetTableDef()
+	table.Createsql = ddl
+
+	rendered, parsed, err := constructShowCreateTableSQL(&mock.ctxt, table, nil)
+	require.NoError(t, err)
+	defer parsed.Free()
+	require.Equal(t, "CREATE TABLE `utf8_default` (\n  `name` varchar(255) DEFAULT NULL\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci", rendered)
+}
+
 func Test_buildShowCreateTableSpatialIndex(t *testing.T) {
 	mock := NewMockOptimizer(false)
 	tableDef, err := buildTestCreateTableStmt(mock, `CREATE TABLE spatial_src (

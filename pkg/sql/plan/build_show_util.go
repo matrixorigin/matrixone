@@ -964,7 +964,7 @@ func formatDeclaredTableDefault(d enumDDLDefault) string {
 	// Keep the canonical spelling for the built-in ENUM/SET defaults.
 	for _, id := range [...]uint32{types.EnumCollationUTF8Bin, types.EnumCollationGeneralCI} {
 		name := types.EnumCollationName(id)
-		if strings.EqualFold(d.collation, name) && (d.charset == "" || strings.EqualFold(d.charset, "utf8mb4")) {
+		if strings.EqualFold(d.collation, name) && (d.charset == "" || enumUTF8Charset(d.charset)) {
 			return " DEFAULT CHARACTER SET utf8mb4 COLLATE " + name
 		}
 	}
