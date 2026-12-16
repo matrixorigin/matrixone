@@ -2897,6 +2897,32 @@ func TestMaterializedViewRefreshRejectsUnsignedSubtractionModeMismatch(t *testin
 	mock.ctxt.SetSqlModeOverride("")
 	_, err = runOneStmt(mock, t, "create materialized view mv_default refresh complete on change as select n_nationkey - n_regionkey delta from nation")
 	require.NoError(t, err)
+
+	// Background binding can retain narrower unsigned subtraction results.
+	for _, tc := range []struct {
+		name        string
+		left, right types.T
+	}{
+		{"tiny", types.T_uint8, types.T_uint8},
+		{"small", types.T_uint16, types.T_uint16},
+		{"mixed width", types.T_uint32, types.T_uint16},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, column := range nation.Cols {
+				switch column.Name {
+				case "n_nationkey":
+					column.Typ.Id = int32(tc.left)
+					column.Typ.Width = int32(tc.left.TypeLen() * 8)
+				case "n_regionkey":
+					column.Typ.Id = int32(tc.right)
+					column.Typ.Width = int32(tc.right.TypeLen() * 8)
+				}
+			}
+			mock.ctxt.SetSqlModeOverride("NO_UNSIGNED_SUBTRACTION")
+			_, err := runOneStmt(mock, t, "create materialized view mv_narrow refresh complete on change as select n_nationkey - n_regionkey delta from nation")
+			require.ErrorContains(t, err, "materialized view refresh cannot preserve NO_UNSIGNED_SUBTRACTION for unsigned subtraction")
+		})
+	}
 }
 
 func TestMaterializedViewUnionAllIncrementalPlan(t *testing.T) {

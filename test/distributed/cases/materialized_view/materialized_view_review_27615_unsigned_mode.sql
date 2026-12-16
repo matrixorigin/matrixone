@@ -9,6 +9,10 @@ set session sql_mode = 'NO_UNSIGNED_SUBTRACTION';
 -- A refresh worker cannot preserve the defining session's signed result for u - s.
 create materialized view mv_unsigned refresh complete on change as select id, u - s as delta from src;
 
+create table src_narrow(id int primary key, u int unsigned, s smallint unsigned);
+insert into src_narrow values (1, 3, 1);
+create materialized view mv_narrow refresh complete on change as select id, u - s as delta from src_narrow;
+
 -- Signed-only subtraction has the same domain in both sessions and remains supported.
 create materialized view mv_signed refresh complete on change as select id, s - 2 as delta from src;
 -- @wait_expect(2, 60)

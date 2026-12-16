@@ -124,7 +124,7 @@ func (materializedViewExpressionRule) IsApplyExpr() bool     { return true }
 func (materializedViewExpressionRule) ApplyNode(*Node) error { return nil }
 func (r *materializedViewExpressionRule) ApplyExpr(root *Expr) (*Expr, error) {
 	return root, visitExecutablePlanExprTree(root, func(expr *Expr) error {
-		if r.rejectUnsignedSubtraction && types.T(expr.Typ.Id) == types.T_uint64 {
+		if r.rejectUnsignedSubtraction && types.T(expr.Typ.Id).IsUnsignedInt() {
 			if f := expr.GetF(); f != nil {
 				id, _ := function.DecodeOverloadID(f.Func.Obj)
 				if id == function.MINUS {
