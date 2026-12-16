@@ -1,0 +1,419 @@
+drop database if exists vector_gpu_rowfetch_secondary_index;
+create database vector_gpu_rowfetch_secondary_index;
+use vector_gpu_rowfetch_secondary_index;
+set experimental_cagra_index = 1;
+set experimental_ivfpq_index = 1;
+create table t_cagra(id bigint primary key, file_id bigint, v vecf32(8), key idx_file(file_id));
+create table t_ivfpq(id bigint primary key, file_id bigint, v vecf32(8), key idx_file(file_id));
+insert into t_cagra select result, result % 10, cast(concat('[', result / 1000, ',', (result % 97) / 10, ',0,0,0,0,0,0]') as vecf32(8)) from generate_series(1, 20000, 1) g;
+insert into t_ivfpq select * from t_cagra;
+create index i_cagra using cagra on t_cagra(v) op_type 'vector_l2_ops' intermediate_graph_degree=16 graph_degree=8;
+create index i_ivfpq using ivfpq on t_ivfpq(v) op_type 'vector_l2_ops' lists=16 m=8 bits_per_code=8;
+select count(*) from t_cagra where file_id = 3;
+➤ count(*)[-5,64,0]  𝄀
+2000
+explain analyze select file_id, id, l2_distance(v, '[3,0,0,0,0,0,0,0]') as dist from t_cagra where file_id = 3 order by dist limit 10 by rank with option 'mode=post';
+-- @regex("Join Type: INDEX", false)
+-- @regex("Runtime Filter Probe: t_cagra\.id", true)
+-- @regex("Table Scan on vector_gpu_rowfetch_secondary_index\.t_cagra[^\n]*\n\s*Analyze: [^\n]*inputRows=(?:[0-9]|10) ", true)
+➤ tp query plan[12,-1,0]  𝄀
+Project  𝄀
+  Analyze: timeConsumed=0ms waitTime=0ms inputRows=1 outputRows=1 (min=1, max=1) InputSize=24 bytes OutputSize=24 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=24 bytes (min=24 bytes, max=24 bytes)  𝄀
+  ->  Sort  𝄀
+        Analyze: timeConsumed=0ms waitTime=0ms inputRows=1 outputRows=1 (min=1, max=1) InputSize=24 bytes OutputSize=24 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=24 bytes (min=24 bytes, max=24 bytes)  𝄀
+        Sort Key: #[0,2] INTERNAL  𝄀
+        Limit: 10  𝄀
+        ->  Join  𝄀
+              Analyze: timeConsumed=0ms waitTime=0ms inputRows=11 outputRows=1 (min=1, max=1) InputSize=176 bytes OutputSize=24 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=32.39 KiB (min=16.06 KiB, max=16.33 KiB)  𝄀
+              Join Type: INNER  𝄀
+              Join Cond: (t_cagra.id = #[1,0])  𝄀
+              Runtime Filter Build: #[-1,0]  𝄀
+              ->  Table Scan on vector_gpu_rowfetch_secondary_index.t_cagra  𝄀
+                    Analyze: timeConsumed=0ms waitTime=0ms inputBlocks=1 inputRows=10 outputRows=1 (min=1, max=1) InputSize=720 bytes OutputSize=16 bytes ReadSize=162.17 KiB|0 bytes|0 bytes MemorySize=747 bytes (min=747 bytes, max=747 bytes)  𝄀
+                    Filter Cond: (t_cagra.file_id = 3), (t_cagra.v IS NOT NULL)  𝄀
+                    Block Filter Cond: (t_cagra.file_id = 3)  𝄀
+                    Runtime Filter Probe: t_cagra.id  𝄀
+              ->  Vector Index Scan on i_cagra [l2_distance]  𝄀
+                    Analyze: timeConsumed=21ms waitTime=0ms inputRows=10 outputRows=10 (min=10, max=10) InputSize=160 bytes OutputSize=160 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=320 bytes (min=320 bytes, max=320 bytes)  𝄀
+                    Vector Index: i_cagra, Metric: l2_distance, Candidate Limit: 10
+select count(*) from (select file_id, id, l2_distance(v, '[3,0,0,0,0,0,0,0]') as dist from t_cagra where file_id = 3 order by dist limit 10 by rank with option 'mode=post') x where file_id <> 3;
+➤ count(*)[-5,64,0]  𝄀
+0
+explain analyze select file_id, id, l2_distance(v, '[3,0,0,0,0,0,0,0]') as dist from t_cagra force index (idx_file) where file_id = 3 order by dist limit 10 by rank with option 'mode=post';
+-- @regex("Join Type: INDEX", false)
+-- @regex("Runtime Filter Probe: t_cagra\.id", true)
+-- @regex("Table Scan on vector_gpu_rowfetch_secondary_index\.t_cagra[^\n]*\n\s*Analyze: [^\n]*inputRows=(?:[0-9]|10) ", true)
+➤ tp query plan[12,-1,0]  𝄀
+Project  𝄀
+  Analyze: timeConsumed=0ms waitTime=0ms inputRows=1 outputRows=1 (min=1, max=1) InputSize=24 bytes OutputSize=24 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=24 bytes (min=24 bytes, max=24 bytes)  𝄀
+  ->  Sort  𝄀
+        Analyze: timeConsumed=0ms waitTime=0ms inputRows=1 outputRows=1 (min=1, max=1) InputSize=24 bytes OutputSize=24 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=24 bytes (min=24 bytes, max=24 bytes)  𝄀
+        Sort Key: #[0,2] INTERNAL  𝄀
+        Limit: 10  𝄀
+        ->  Join  𝄀
+              Analyze: timeConsumed=0ms waitTime=0ms inputRows=11 outputRows=1 (min=1, max=1) InputSize=176 bytes OutputSize=24 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=32.39 KiB (min=16.06 KiB, max=16.33 KiB)  𝄀
+              Join Type: INNER  𝄀
+              Join Cond: (t_cagra.id = #[1,0])  𝄀
+              Runtime Filter Build: #[-1,0]  𝄀
+              ->  Table Scan on vector_gpu_rowfetch_secondary_index.t_cagra  𝄀
+                    Analyze: timeConsumed=0ms waitTime=0ms inputBlocks=1 inputRows=10 outputRows=1 (min=1, max=1) InputSize=720 bytes OutputSize=16 bytes ReadSize=162.17 KiB|0 bytes|0 bytes MemorySize=747 bytes (min=747 bytes, max=747 bytes)  𝄀
+                    Filter Cond: (t_cagra.file_id = 3), (t_cagra.v IS NOT NULL)  𝄀
+                    Block Filter Cond: (t_cagra.file_id = 3)  𝄀
+                    Runtime Filter Probe: t_cagra.id  𝄀
+              ->  Vector Index Scan on i_cagra [l2_distance]  𝄀
+                    Analyze: timeConsumed=1ms waitTime=0ms inputRows=10 outputRows=10 (min=10, max=10) InputSize=160 bytes OutputSize=160 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=320 bytes (min=320 bytes, max=320 bytes)  𝄀
+                    Vector Index: i_cagra, Metric: l2_distance, Candidate Limit: 10
+select count(*) from (select file_id, id, l2_distance(v, '[3,0,0,0,0,0,0,0]') as dist from t_cagra force index (idx_file) where file_id = 3 order by dist limit 10 by rank with option 'mode=post') x where file_id <> 3;
+➤ count(*)[-5,64,0]  𝄀
+0
+explain analyze select file_id, id, l2_distance(v, '[3,0,0,0,0,0,0,0]') as dist from t_cagra where file_id = 3 order by dist limit 10 by rank with option 'mode=pre';
+-- @regex("Join Type: INDEX", false)
+-- @regex("Runtime Filter Probe: t_cagra\.id", true)
+-- @regex("Table Scan on vector_gpu_rowfetch_secondary_index\.t_cagra[^\n]*\n\s*Analyze: [^\n]*inputRows=(?:[0-9]|10) ", true)
+➤ tp query plan[12,-1,0]  𝄀
+Project  𝄀
+  Analyze: timeConsumed=0ms waitTime=0ms inputRows=10 outputRows=10 (min=10, max=10) InputSize=240 bytes OutputSize=240 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=240 bytes (min=240 bytes, max=240 bytes)  𝄀
+  ->  Sort  𝄀
+        Analyze: timeConsumed=0ms waitTime=0ms inputRows=10 outputRows=10 (min=10, max=10) InputSize=240 bytes OutputSize=240 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=240 bytes (min=240 bytes, max=240 bytes)  𝄀
+        Sort Key: #[0,2] INTERNAL  𝄀
+        Limit: 10  𝄀
+        ->  Join  𝄀
+              Analyze: timeConsumed=0ms waitTime=0ms inputRows=20 outputRows=10 (min=10, max=10) InputSize=320 bytes OutputSize=240 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=32.39 KiB (min=16.06 KiB, max=16.33 KiB)  𝄀
+              Join Type: INNER  𝄀
+              Join Cond: (t_cagra.id = #[1,0])  𝄀
+              Runtime Filter Build: #[-1,0]  𝄀
+              ->  Table Scan on vector_gpu_rowfetch_secondary_index.t_cagra  𝄀
+                    Analyze: timeConsumed=0ms waitTime=0ms inputBlocks=1 inputRows=10 outputRows=10 (min=10, max=10) InputSize=720 bytes OutputSize=160 bytes ReadSize=162.17 KiB|0 bytes|0 bytes MemorySize=900 bytes (min=900 bytes, max=900 bytes)  𝄀
+                    Filter Cond: (t_cagra.file_id = 3), (t_cagra.v IS NOT NULL)  𝄀
+                    Block Filter Cond: (t_cagra.file_id = 3)  𝄀
+                    Runtime Filter Probe: t_cagra.id  𝄀
+              ->  Join  𝄀
+                    Analyze: timeConsumed=3ms waitTime=0ms inputRows=2010 outputRows=10 (min=10, max=10) InputSize=15.78 KiB OutputSize=160 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=15.62 KiB (min=0 bytes, max=15.62 KiB)  𝄀
+                    Join Type: SEMI  𝄀
+                    Join Cond: (#[0,0] = __mo_index_pri_col)  𝄀
+                    Runtime Filter Build: #[11,0]  𝄀
+                    ->  Vector Index Scan on i_cagra [l2_distance]  𝄀
+                          Analyze: timeConsumed=1ms waitTime=0ms inputRows=10 outputRows=10 (min=10, max=10) InputSize=160 bytes OutputSize=160 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=320 bytes (min=320 bytes, max=320 bytes)  𝄀
+                          Runtime Filter Probe: #[8,0]  𝄀
+                          Vector Index: i_cagra, Metric: l2_distance, Candidate Limit: 10  𝄀
+                    ->  Index Table Scan on t_cagra.idx_file  𝄀
+                          Analyze: timeConsumed=0ms waitTime=0ms inputBlocks=1 inputRows=2000 outputRows=2000 (min=2000, max=2000) InputSize=62.50 KiB OutputSize=15.62 KiB ReadSize=116.42 KiB|0 bytes|32.11 KiB MemorySize=80.08 KiB (min=80.08 KiB, max=80.08 KiB)  𝄀
+                          Filter Cond: prefix_eq(__mo_index_idx_col)  𝄀
+                          Block Filter Cond: prefix_eq(__mo_index_idx_col)
+select count(*), min(file_id), max(file_id) from (select file_id, id, l2_distance(v, '[3,0,0,0,0,0,0,0]') as dist from t_cagra where file_id = 3 order by dist limit 10 by rank with option 'mode=pre') x;
+➤ count(*)[-5,64,0]  ¦  min(file_id)[-5,64,0]  ¦  max(file_id)[-5,64,0]  𝄀
+10  ¦  3  ¦  3
+explain analyze select file_id, id, l2_distance(v, '[3,0,0,0,0,0,0,0]') as dist from t_cagra force index (idx_file) where file_id = 3 order by dist limit 10 by rank with option 'mode=pre';
+-- @regex("Join Type: INDEX", false)
+-- @regex("Runtime Filter Probe: t_cagra\.id", true)
+-- @regex("Table Scan on vector_gpu_rowfetch_secondary_index\.t_cagra[^\n]*\n\s*Analyze: [^\n]*inputRows=(?:[0-9]|10) ", true)
+➤ tp query plan[12,-1,0]  𝄀
+Project  𝄀
+  Analyze: timeConsumed=0ms waitTime=0ms inputRows=10 outputRows=10 (min=10, max=10) InputSize=240 bytes OutputSize=240 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=240 bytes (min=240 bytes, max=240 bytes)  𝄀
+  ->  Sort  𝄀
+        Analyze: timeConsumed=0ms waitTime=0ms inputRows=10 outputRows=10 (min=10, max=10) InputSize=240 bytes OutputSize=240 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=240 bytes (min=240 bytes, max=240 bytes)  𝄀
+        Sort Key: #[0,2] INTERNAL  𝄀
+        Limit: 10  𝄀
+        ->  Join  𝄀
+              Analyze: timeConsumed=0ms waitTime=0ms inputRows=20 outputRows=10 (min=10, max=10) InputSize=320 bytes OutputSize=240 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=32.39 KiB (min=16.06 KiB, max=16.33 KiB)  𝄀
+              Join Type: INNER  𝄀
+              Join Cond: (t_cagra.id = #[1,0])  𝄀
+              Runtime Filter Build: #[-1,0]  𝄀
+              ->  Table Scan on vector_gpu_rowfetch_secondary_index.t_cagra  𝄀
+                    Analyze: timeConsumed=0ms waitTime=0ms inputBlocks=1 inputRows=10 outputRows=10 (min=10, max=10) InputSize=720 bytes OutputSize=160 bytes ReadSize=162.17 KiB|0 bytes|0 bytes MemorySize=900 bytes (min=900 bytes, max=900 bytes)  𝄀
+                    Filter Cond: (t_cagra.file_id = 3), (t_cagra.v IS NOT NULL)  𝄀
+                    Block Filter Cond: (t_cagra.file_id = 3)  𝄀
+                    Runtime Filter Probe: t_cagra.id  𝄀
+              ->  Join  𝄀
+                    Analyze: timeConsumed=0ms waitTime=0ms inputRows=2010 outputRows=10 (min=10, max=10) InputSize=15.78 KiB OutputSize=160 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=15.62 KiB (min=0 bytes, max=15.62 KiB)  𝄀
+                    Join Type: SEMI  𝄀
+                    Join Cond: (#[0,0] = __mo_index_pri_col)  𝄀
+                    Runtime Filter Build: #[11,0]  𝄀
+                    ->  Vector Index Scan on i_cagra [l2_distance]  𝄀
+                          Analyze: timeConsumed=1ms waitTime=0ms inputRows=10 outputRows=10 (min=10, max=10) InputSize=160 bytes OutputSize=160 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=320 bytes (min=320 bytes, max=320 bytes)  𝄀
+                          Runtime Filter Probe: #[8,0]  𝄀
+                          Vector Index: i_cagra, Metric: l2_distance, Candidate Limit: 10  𝄀
+                    ->  Index Table Scan on t_cagra.idx_file  𝄀
+                          Analyze: timeConsumed=0ms waitTime=0ms inputBlocks=1 inputRows=2000 outputRows=2000 (min=2000, max=2000) InputSize=62.50 KiB OutputSize=15.62 KiB ReadSize=116.42 KiB|0 bytes|0 bytes MemorySize=80.08 KiB (min=80.08 KiB, max=80.08 KiB)  𝄀
+                          Filter Cond: prefix_eq(__mo_index_idx_col)  𝄀
+                          Block Filter Cond: prefix_eq(__mo_index_idx_col)
+select count(*), min(file_id), max(file_id) from (select file_id, id, l2_distance(v, '[3,0,0,0,0,0,0,0]') as dist from t_cagra force index (idx_file) where file_id = 3 order by dist limit 10 by rank with option 'mode=pre') x;
+➤ count(*)[-5,64,0]  ¦  min(file_id)[-5,64,0]  ¦  max(file_id)[-5,64,0]  𝄀
+10  ¦  3  ¦  3
+explain analyze select file_id, id, l2_distance(v, '[3,0,0,0,0,0,0,0]') as dist from t_cagra where file_id = 3 order by dist limit 10 by rank with option 'mode=iterative';
+-- @regex("Join Type: INDEX", false)
+-- @regex("Runtime Filter Probe: t_cagra\.id", true)
+-- @regex("Table Scan on vector_gpu_rowfetch_secondary_index\.t_cagra[^\n]*\n\s*Analyze: [^\n]*inputRows=(?:[0-9]|10) ", true)
+➤ tp query plan[12,-1,0]  𝄀
+Project  𝄀
+  Analyze: timeConsumed=0ms waitTime=0ms inputRows=10 outputRows=10 (min=10, max=10) InputSize=240 bytes OutputSize=240 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=240 bytes (min=240 bytes, max=240 bytes)  𝄀
+  ->  Sort  𝄀
+        Analyze: timeConsumed=0ms waitTime=0ms inputRows=10 outputRows=10 (min=10, max=10) InputSize=240 bytes OutputSize=240 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=240 bytes (min=240 bytes, max=240 bytes)  𝄀
+        Sort Key: #[0,2] INTERNAL  𝄀
+        Limit: 10  𝄀
+        ->  Join  𝄀
+              Analyze: timeConsumed=0ms waitTime=0ms inputRows=20 outputRows=10 (min=10, max=10) InputSize=320 bytes OutputSize=240 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=32.39 KiB (min=16.06 KiB, max=16.33 KiB)  𝄀
+              Join Type: INNER  𝄀
+              Join Cond: (t_cagra.id = #[1,0])  𝄀
+              Runtime Filter Build: #[-1,0]  𝄀
+              ->  Table Scan on vector_gpu_rowfetch_secondary_index.t_cagra  𝄀
+                    Analyze: timeConsumed=0ms waitTime=0ms inputBlocks=1 inputRows=10 outputRows=10 (min=10, max=10) InputSize=720 bytes OutputSize=160 bytes ReadSize=162.17 KiB|0 bytes|0 bytes MemorySize=900 bytes (min=900 bytes, max=900 bytes)  𝄀
+                    Filter Cond: (t_cagra.file_id = 3), (t_cagra.v IS NOT NULL)  𝄀
+                    Block Filter Cond: (t_cagra.file_id = 3)  𝄀
+                    Runtime Filter Probe: t_cagra.id  𝄀
+              ->  Join  𝄀
+                    Analyze: timeConsumed=0ms waitTime=0ms inputRows=2010 outputRows=10 (min=10, max=10) InputSize=15.78 KiB OutputSize=160 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=15.62 KiB (min=0 bytes, max=15.62 KiB)  𝄀
+                    Join Type: SEMI  𝄀
+                    Join Cond: (#[0,0] = __mo_index_pri_col)  𝄀
+                    Runtime Filter Build: #[11,0]  𝄀
+                    ->  Vector Index Scan on i_cagra [l2_distance]  𝄀
+                          Analyze: timeConsumed=0ms waitTime=0ms inputRows=10 outputRows=10 (min=10, max=10) InputSize=160 bytes OutputSize=160 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=320 bytes (min=320 bytes, max=320 bytes)  𝄀
+                          Runtime Filter Probe: #[8,0]  𝄀
+                          Vector Index: i_cagra, Metric: l2_distance, Candidate Limit: 10  𝄀
+                    ->  Index Table Scan on t_cagra.idx_file  𝄀
+                          Analyze: timeConsumed=0ms waitTime=0ms inputBlocks=1 inputRows=2000 outputRows=2000 (min=2000, max=2000) InputSize=62.50 KiB OutputSize=15.62 KiB ReadSize=116.42 KiB|0 bytes|0 bytes MemorySize=80.08 KiB (min=80.08 KiB, max=80.08 KiB)  𝄀
+                          Filter Cond: prefix_eq(__mo_index_idx_col)  𝄀
+                          Block Filter Cond: prefix_eq(__mo_index_idx_col)
+select count(*), min(file_id), max(file_id) from (select file_id, id, l2_distance(v, '[3,0,0,0,0,0,0,0]') as dist from t_cagra where file_id = 3 order by dist limit 10 by rank with option 'mode=iterative') x;
+➤ count(*)[-5,64,0]  ¦  min(file_id)[-5,64,0]  ¦  max(file_id)[-5,64,0]  𝄀
+10  ¦  3  ¦  3
+explain analyze select file_id, id, l2_distance(v, '[3,0,0,0,0,0,0,0]') as dist from t_cagra where file_id = 3 order by dist limit 10 by rank with option 'mode=auto';
+-- @regex("Join Type: INDEX", false)
+-- @regex("Runtime Filter Probe: t_cagra\.id", true)
+-- @regex("Table Scan on vector_gpu_rowfetch_secondary_index\.t_cagra[^\n]*\n\s*Analyze: [^\n]*inputRows=(?:[0-9]|10) ", true)
+➤ tp query plan[12,-1,0]  𝄀
+Project  𝄀
+  Analyze: timeConsumed=0ms waitTime=0ms inputRows=10 outputRows=10 (min=10, max=10) InputSize=240 bytes OutputSize=240 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=240 bytes (min=240 bytes, max=240 bytes)  𝄀
+  ->  Sort  𝄀
+        Analyze: timeConsumed=0ms waitTime=0ms inputRows=10 outputRows=10 (min=10, max=10) InputSize=240 bytes OutputSize=240 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=240 bytes (min=240 bytes, max=240 bytes)  𝄀
+        Sort Key: #[0,2] INTERNAL  𝄀
+        Limit: 10  𝄀
+        ->  Join  𝄀
+              Analyze: timeConsumed=0ms waitTime=0ms inputRows=20 outputRows=10 (min=10, max=10) InputSize=320 bytes OutputSize=240 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=32.39 KiB (min=16.06 KiB, max=16.33 KiB)  𝄀
+              Join Type: INNER  𝄀
+              Join Cond: (t_cagra.id = #[1,0])  𝄀
+              Runtime Filter Build: #[-1,0]  𝄀
+              ->  Table Scan on vector_gpu_rowfetch_secondary_index.t_cagra  𝄀
+                    Analyze: timeConsumed=0ms waitTime=0ms inputBlocks=1 inputRows=10 outputRows=10 (min=10, max=10) InputSize=720 bytes OutputSize=160 bytes ReadSize=162.17 KiB|0 bytes|0 bytes MemorySize=900 bytes (min=900 bytes, max=900 bytes)  𝄀
+                    Filter Cond: (t_cagra.file_id = 3), (t_cagra.v IS NOT NULL)  𝄀
+                    Block Filter Cond: (t_cagra.file_id = 3)  𝄀
+                    Runtime Filter Probe: t_cagra.id  𝄀
+              ->  Join  𝄀
+                    Analyze: timeConsumed=0ms waitTime=0ms inputRows=2010 outputRows=10 (min=10, max=10) InputSize=15.78 KiB OutputSize=160 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=15.62 KiB (min=0 bytes, max=15.62 KiB)  𝄀
+                    Join Type: SEMI  𝄀
+                    Join Cond: (#[0,0] = __mo_index_pri_col)  𝄀
+                    Runtime Filter Build: #[11,0]  𝄀
+                    ->  Vector Index Scan on i_cagra [l2_distance]  𝄀
+                          Analyze: timeConsumed=0ms waitTime=0ms inputRows=10 outputRows=10 (min=10, max=10) InputSize=160 bytes OutputSize=160 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=320 bytes (min=320 bytes, max=320 bytes)  𝄀
+                          Runtime Filter Probe: #[8,0]  𝄀
+                          Vector Index: i_cagra, Metric: l2_distance, Candidate Limit: 10  𝄀
+                    ->  Index Table Scan on t_cagra.idx_file  𝄀
+                          Analyze: timeConsumed=0ms waitTime=0ms inputBlocks=1 inputRows=2000 outputRows=2000 (min=2000, max=2000) InputSize=62.50 KiB OutputSize=15.62 KiB ReadSize=116.42 KiB|0 bytes|0 bytes MemorySize=80.08 KiB (min=80.08 KiB, max=80.08 KiB)  𝄀
+                          Filter Cond: prefix_eq(__mo_index_idx_col)  𝄀
+                          Block Filter Cond: prefix_eq(__mo_index_idx_col)
+select count(*), min(file_id), max(file_id) from (select file_id, id, l2_distance(v, '[3,0,0,0,0,0,0,0]') as dist from t_cagra where file_id = 3 order by dist limit 10 by rank with option 'mode=auto') x;
+➤ count(*)[-5,64,0]  ¦  min(file_id)[-5,64,0]  ¦  max(file_id)[-5,64,0]  𝄀
+10  ¦  3  ¦  3
+explain analyze select file_id, id, l2_distance(v, '[3,0,0,0,0,0,0,0]') as dist from t_ivfpq where file_id = 3 order by dist limit 10 by rank with option 'mode=post';
+-- @regex("Join Type: INDEX", false)
+-- @regex("Runtime Filter Probe: t_ivfpq\.id", true)
+-- @regex("Table Scan on vector_gpu_rowfetch_secondary_index\.t_ivfpq[^\n]*\n\s*Analyze: [^\n]*inputRows=(?:[0-9]|10) ", true)
+➤ tp query plan[12,-1,0]  𝄀
+Project  𝄀
+  Analyze: timeConsumed=0ms waitTime=0ms inputRows=1 outputRows=1 (min=1, max=1) InputSize=24 bytes OutputSize=24 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=24 bytes (min=24 bytes, max=24 bytes)  𝄀
+  ->  Sort  𝄀
+        Analyze: timeConsumed=0ms waitTime=0ms inputRows=1 outputRows=1 (min=1, max=1) InputSize=24 bytes OutputSize=24 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=24 bytes (min=24 bytes, max=24 bytes)  𝄀
+        Sort Key: #[0,2] INTERNAL  𝄀
+        Limit: 10  𝄀
+        ->  Join  𝄀
+              Analyze: timeConsumed=0ms waitTime=0ms inputRows=11 outputRows=1 (min=1, max=1) InputSize=176 bytes OutputSize=24 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=32.39 KiB (min=16.06 KiB, max=16.33 KiB)  𝄀
+              Join Type: INNER  𝄀
+              Join Cond: (t_ivfpq.id = #[1,0])  𝄀
+              Runtime Filter Build: #[-1,0]  𝄀
+              ->  Table Scan on vector_gpu_rowfetch_secondary_index.t_ivfpq  𝄀
+                    Analyze: timeConsumed=0ms waitTime=0ms inputBlocks=1 inputRows=10 outputRows=1 (min=1, max=1) InputSize=720 bytes OutputSize=16 bytes ReadSize=162.17 KiB|0 bytes|137 bytes MemorySize=747 bytes (min=747 bytes, max=747 bytes)  𝄀
+                    Filter Cond: (t_ivfpq.file_id = 3), (t_ivfpq.v IS NOT NULL)  𝄀
+                    Block Filter Cond: (t_ivfpq.file_id = 3)  𝄀
+                    Runtime Filter Probe: t_ivfpq.id  𝄀
+              ->  Vector Index Scan on i_ivfpq [l2_distance]  𝄀
+                    Analyze: timeConsumed=28ms waitTime=0ms inputRows=10 outputRows=10 (min=10, max=10) InputSize=160 bytes OutputSize=160 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=320 bytes (min=320 bytes, max=320 bytes)  𝄀
+                    Vector Index: i_ivfpq, Metric: l2_distance, Candidate Limit: 10
+select count(*) from (select file_id, id, l2_distance(v, '[3,0,0,0,0,0,0,0]') as dist from t_ivfpq where file_id = 3 order by dist limit 10 by rank with option 'mode=post') x where file_id <> 3;
+➤ count(*)[-5,64,0]  𝄀
+0
+explain analyze select file_id, id, l2_distance(v, '[3,0,0,0,0,0,0,0]') as dist from t_ivfpq force index (idx_file) where file_id = 3 order by dist limit 10 by rank with option 'mode=post';
+-- @regex("Join Type: INDEX", false)
+-- @regex("Runtime Filter Probe: t_ivfpq\.id", true)
+-- @regex("Table Scan on vector_gpu_rowfetch_secondary_index\.t_ivfpq[^\n]*\n\s*Analyze: [^\n]*inputRows=(?:[0-9]|10) ", true)
+➤ tp query plan[12,-1,0]  𝄀
+Project  𝄀
+  Analyze: timeConsumed=0ms waitTime=0ms inputRows=1 outputRows=1 (min=1, max=1) InputSize=24 bytes OutputSize=24 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=24 bytes (min=24 bytes, max=24 bytes)  𝄀
+  ->  Sort  𝄀
+        Analyze: timeConsumed=0ms waitTime=0ms inputRows=1 outputRows=1 (min=1, max=1) InputSize=24 bytes OutputSize=24 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=24 bytes (min=24 bytes, max=24 bytes)  𝄀
+        Sort Key: #[0,2] INTERNAL  𝄀
+        Limit: 10  𝄀
+        ->  Join  𝄀
+              Analyze: timeConsumed=0ms waitTime=0ms inputRows=11 outputRows=1 (min=1, max=1) InputSize=176 bytes OutputSize=24 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=32.39 KiB (min=16.06 KiB, max=16.33 KiB)  𝄀
+              Join Type: INNER  𝄀
+              Join Cond: (t_ivfpq.id = #[1,0])  𝄀
+              Runtime Filter Build: #[-1,0]  𝄀
+              ->  Table Scan on vector_gpu_rowfetch_secondary_index.t_ivfpq  𝄀
+                    Analyze: timeConsumed=0ms waitTime=0ms inputBlocks=1 inputRows=10 outputRows=1 (min=1, max=1) InputSize=720 bytes OutputSize=16 bytes ReadSize=162.17 KiB|0 bytes|0 bytes MemorySize=747 bytes (min=747 bytes, max=747 bytes)  𝄀
+                    Filter Cond: (t_ivfpq.file_id = 3), (t_ivfpq.v IS NOT NULL)  𝄀
+                    Block Filter Cond: (t_ivfpq.file_id = 3)  𝄀
+                    Runtime Filter Probe: t_ivfpq.id  𝄀
+              ->  Vector Index Scan on i_ivfpq [l2_distance]  𝄀
+                    Analyze: timeConsumed=1ms waitTime=0ms inputRows=10 outputRows=10 (min=10, max=10) InputSize=160 bytes OutputSize=160 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=320 bytes (min=320 bytes, max=320 bytes)  𝄀
+                    Vector Index: i_ivfpq, Metric: l2_distance, Candidate Limit: 10
+select count(*) from (select file_id, id, l2_distance(v, '[3,0,0,0,0,0,0,0]') as dist from t_ivfpq force index (idx_file) where file_id = 3 order by dist limit 10 by rank with option 'mode=post') x where file_id <> 3;
+➤ count(*)[-5,64,0]  𝄀
+0
+explain analyze select file_id, id, l2_distance(v, '[3,0,0,0,0,0,0,0]') as dist from t_ivfpq where file_id = 3 order by dist limit 10 by rank with option 'mode=pre';
+-- @regex("Join Type: INDEX", false)
+-- @regex("Runtime Filter Probe: t_ivfpq\.id", true)
+-- @regex("Table Scan on vector_gpu_rowfetch_secondary_index\.t_ivfpq[^\n]*\n\s*Analyze: [^\n]*inputRows=(?:[0-9]|10) ", true)
+➤ tp query plan[12,-1,0]  𝄀
+Project  𝄀
+  Analyze: timeConsumed=0ms waitTime=0ms inputRows=10 outputRows=10 (min=10, max=10) InputSize=240 bytes OutputSize=240 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=240 bytes (min=240 bytes, max=240 bytes)  𝄀
+  ->  Sort  𝄀
+        Analyze: timeConsumed=0ms waitTime=0ms inputRows=10 outputRows=10 (min=10, max=10) InputSize=240 bytes OutputSize=240 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=240 bytes (min=240 bytes, max=240 bytes)  𝄀
+        Sort Key: #[0,2] INTERNAL  𝄀
+        Limit: 10  𝄀
+        ->  Join  𝄀
+              Analyze: timeConsumed=0ms waitTime=0ms inputRows=20 outputRows=10 (min=10, max=10) InputSize=320 bytes OutputSize=240 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=32.39 KiB (min=16.06 KiB, max=16.33 KiB)  𝄀
+              Join Type: INNER  𝄀
+              Join Cond: (t_ivfpq.id = #[1,0])  𝄀
+              Runtime Filter Build: #[-1,0]  𝄀
+              ->  Table Scan on vector_gpu_rowfetch_secondary_index.t_ivfpq  𝄀
+                    Analyze: timeConsumed=0ms waitTime=0ms inputBlocks=1 inputRows=10 outputRows=10 (min=10, max=10) InputSize=720 bytes OutputSize=160 bytes ReadSize=162.17 KiB|0 bytes|0 bytes MemorySize=900 bytes (min=900 bytes, max=900 bytes)  𝄀
+                    Filter Cond: (t_ivfpq.file_id = 3), (t_ivfpq.v IS NOT NULL)  𝄀
+                    Block Filter Cond: (t_ivfpq.file_id = 3)  𝄀
+                    Runtime Filter Probe: t_ivfpq.id  𝄀
+              ->  Join  𝄀
+                    Analyze: timeConsumed=0ms waitTime=0ms inputRows=2010 outputRows=10 (min=10, max=10) InputSize=15.78 KiB OutputSize=160 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=15.62 KiB (min=0 bytes, max=15.62 KiB)  𝄀
+                    Join Type: SEMI  𝄀
+                    Join Cond: (#[0,0] = __mo_index_pri_col)  𝄀
+                    Runtime Filter Build: #[11,0]  𝄀
+                    ->  Vector Index Scan on i_ivfpq [l2_distance]  𝄀
+                          Analyze: timeConsumed=1ms waitTime=0ms inputRows=10 outputRows=10 (min=10, max=10) InputSize=160 bytes OutputSize=160 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=320 bytes (min=320 bytes, max=320 bytes)  𝄀
+                          Runtime Filter Probe: #[8,0]  𝄀
+                          Vector Index: i_ivfpq, Metric: l2_distance, Candidate Limit: 10  𝄀
+                    ->  Index Table Scan on t_ivfpq.idx_file  𝄀
+                          Analyze: timeConsumed=0ms waitTime=0ms inputBlocks=1 inputRows=2000 outputRows=2000 (min=2000, max=2000) InputSize=62.50 KiB OutputSize=15.62 KiB ReadSize=116.42 KiB|0 bytes|74.26 KiB MemorySize=80.08 KiB (min=80.08 KiB, max=80.08 KiB)  𝄀
+                          Filter Cond: prefix_eq(__mo_index_idx_col)  𝄀
+                          Block Filter Cond: prefix_eq(__mo_index_idx_col)
+select count(*), min(file_id), max(file_id) from (select file_id, id, l2_distance(v, '[3,0,0,0,0,0,0,0]') as dist from t_ivfpq where file_id = 3 order by dist limit 10 by rank with option 'mode=pre') x;
+➤ count(*)[-5,64,0]  ¦  min(file_id)[-5,64,0]  ¦  max(file_id)[-5,64,0]  𝄀
+10  ¦  3  ¦  3
+explain analyze select file_id, id, l2_distance(v, '[3,0,0,0,0,0,0,0]') as dist from t_ivfpq force index (idx_file) where file_id = 3 order by dist limit 10 by rank with option 'mode=pre';
+-- @regex("Join Type: INDEX", false)
+-- @regex("Runtime Filter Probe: t_ivfpq\.id", true)
+-- @regex("Table Scan on vector_gpu_rowfetch_secondary_index\.t_ivfpq[^\n]*\n\s*Analyze: [^\n]*inputRows=(?:[0-9]|10) ", true)
+➤ tp query plan[12,-1,0]  𝄀
+Project  𝄀
+  Analyze: timeConsumed=0ms waitTime=0ms inputRows=10 outputRows=10 (min=10, max=10) InputSize=240 bytes OutputSize=240 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=240 bytes (min=240 bytes, max=240 bytes)  𝄀
+  ->  Sort  𝄀
+        Analyze: timeConsumed=0ms waitTime=0ms inputRows=10 outputRows=10 (min=10, max=10) InputSize=240 bytes OutputSize=240 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=240 bytes (min=240 bytes, max=240 bytes)  𝄀
+        Sort Key: #[0,2] INTERNAL  𝄀
+        Limit: 10  𝄀
+        ->  Join  𝄀
+              Analyze: timeConsumed=0ms waitTime=0ms inputRows=20 outputRows=10 (min=10, max=10) InputSize=320 bytes OutputSize=240 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=32.39 KiB (min=16.06 KiB, max=16.33 KiB)  𝄀
+              Join Type: INNER  𝄀
+              Join Cond: (t_ivfpq.id = #[1,0])  𝄀
+              Runtime Filter Build: #[-1,0]  𝄀
+              ->  Table Scan on vector_gpu_rowfetch_secondary_index.t_ivfpq  𝄀
+                    Analyze: timeConsumed=0ms waitTime=0ms inputBlocks=1 inputRows=10 outputRows=10 (min=10, max=10) InputSize=720 bytes OutputSize=160 bytes ReadSize=162.17 KiB|0 bytes|0 bytes MemorySize=900 bytes (min=900 bytes, max=900 bytes)  𝄀
+                    Filter Cond: (t_ivfpq.file_id = 3), (t_ivfpq.v IS NOT NULL)  𝄀
+                    Block Filter Cond: (t_ivfpq.file_id = 3)  𝄀
+                    Runtime Filter Probe: t_ivfpq.id  𝄀
+              ->  Join  𝄀
+                    Analyze: timeConsumed=0ms waitTime=0ms inputRows=2010 outputRows=10 (min=10, max=10) InputSize=15.78 KiB OutputSize=160 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=15.62 KiB (min=0 bytes, max=15.62 KiB)  𝄀
+                    Join Type: SEMI  𝄀
+                    Join Cond: (#[0,0] = __mo_index_pri_col)  𝄀
+                    Runtime Filter Build: #[11,0]  𝄀
+                    ->  Vector Index Scan on i_ivfpq [l2_distance]  𝄀
+                          Analyze: timeConsumed=1ms waitTime=0ms inputRows=10 outputRows=10 (min=10, max=10) InputSize=160 bytes OutputSize=160 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=320 bytes (min=320 bytes, max=320 bytes)  𝄀
+                          Runtime Filter Probe: #[8,0]  𝄀
+                          Vector Index: i_ivfpq, Metric: l2_distance, Candidate Limit: 10  𝄀
+                    ->  Index Table Scan on t_ivfpq.idx_file  𝄀
+                          Analyze: timeConsumed=0ms waitTime=0ms inputBlocks=1 inputRows=2000 outputRows=2000 (min=2000, max=2000) InputSize=62.50 KiB OutputSize=15.62 KiB ReadSize=116.42 KiB|0 bytes|0 bytes MemorySize=80.08 KiB (min=80.08 KiB, max=80.08 KiB)  𝄀
+                          Filter Cond: prefix_eq(__mo_index_idx_col)  𝄀
+                          Block Filter Cond: prefix_eq(__mo_index_idx_col)
+select count(*), min(file_id), max(file_id) from (select file_id, id, l2_distance(v, '[3,0,0,0,0,0,0,0]') as dist from t_ivfpq force index (idx_file) where file_id = 3 order by dist limit 10 by rank with option 'mode=pre') x;
+➤ count(*)[-5,64,0]  ¦  min(file_id)[-5,64,0]  ¦  max(file_id)[-5,64,0]  𝄀
+10  ¦  3  ¦  3
+explain analyze select file_id, id, l2_distance(v, '[3,0,0,0,0,0,0,0]') as dist from t_ivfpq where file_id = 3 order by dist limit 10 by rank with option 'mode=iterative';
+-- @regex("Join Type: INDEX", false)
+-- @regex("Runtime Filter Probe: t_ivfpq\.id", true)
+-- @regex("Table Scan on vector_gpu_rowfetch_secondary_index\.t_ivfpq[^\n]*\n\s*Analyze: [^\n]*inputRows=(?:[0-9]|10) ", true)
+➤ tp query plan[12,-1,0]  𝄀
+Project  𝄀
+  Analyze: timeConsumed=0ms waitTime=0ms inputRows=10 outputRows=10 (min=10, max=10) InputSize=240 bytes OutputSize=240 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=240 bytes (min=240 bytes, max=240 bytes)  𝄀
+  ->  Sort  𝄀
+        Analyze: timeConsumed=0ms waitTime=0ms inputRows=10 outputRows=10 (min=10, max=10) InputSize=240 bytes OutputSize=240 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=240 bytes (min=240 bytes, max=240 bytes)  𝄀
+        Sort Key: #[0,2] INTERNAL  𝄀
+        Limit: 10  𝄀
+        ->  Join  𝄀
+              Analyze: timeConsumed=0ms waitTime=0ms inputRows=20 outputRows=10 (min=10, max=10) InputSize=320 bytes OutputSize=240 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=32.39 KiB (min=16.06 KiB, max=16.33 KiB)  𝄀
+              Join Type: INNER  𝄀
+              Join Cond: (t_ivfpq.id = #[1,0])  𝄀
+              Runtime Filter Build: #[-1,0]  𝄀
+              ->  Table Scan on vector_gpu_rowfetch_secondary_index.t_ivfpq  𝄀
+                    Analyze: timeConsumed=0ms waitTime=0ms inputBlocks=1 inputRows=10 outputRows=10 (min=10, max=10) InputSize=720 bytes OutputSize=160 bytes ReadSize=162.17 KiB|0 bytes|0 bytes MemorySize=900 bytes (min=900 bytes, max=900 bytes)  𝄀
+                    Filter Cond: (t_ivfpq.file_id = 3), (t_ivfpq.v IS NOT NULL)  𝄀
+                    Block Filter Cond: (t_ivfpq.file_id = 3)  𝄀
+                    Runtime Filter Probe: t_ivfpq.id  𝄀
+              ->  Join  𝄀
+                    Analyze: timeConsumed=1ms waitTime=0ms inputRows=2010 outputRows=10 (min=10, max=10) InputSize=15.78 KiB OutputSize=160 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=15.62 KiB (min=0 bytes, max=15.62 KiB)  𝄀
+                    Join Type: SEMI  𝄀
+                    Join Cond: (#[0,0] = __mo_index_pri_col)  𝄀
+                    Runtime Filter Build: #[11,0]  𝄀
+                    ->  Vector Index Scan on i_ivfpq [l2_distance]  𝄀
+                          Analyze: timeConsumed=0ms waitTime=0ms inputRows=10 outputRows=10 (min=10, max=10) InputSize=160 bytes OutputSize=160 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=320 bytes (min=320 bytes, max=320 bytes)  𝄀
+                          Runtime Filter Probe: #[8,0]  𝄀
+                          Vector Index: i_ivfpq, Metric: l2_distance, Candidate Limit: 10  𝄀
+                    ->  Index Table Scan on t_ivfpq.idx_file  𝄀
+                          Analyze: timeConsumed=0ms waitTime=0ms inputBlocks=1 inputRows=2000 outputRows=2000 (min=2000, max=2000) InputSize=62.50 KiB OutputSize=15.62 KiB ReadSize=116.42 KiB|0 bytes|0 bytes MemorySize=80.08 KiB (min=80.08 KiB, max=80.08 KiB)  𝄀
+                          Filter Cond: prefix_eq(__mo_index_idx_col)  𝄀
+                          Block Filter Cond: prefix_eq(__mo_index_idx_col)
+select count(*), min(file_id), max(file_id) from (select file_id, id, l2_distance(v, '[3,0,0,0,0,0,0,0]') as dist from t_ivfpq where file_id = 3 order by dist limit 10 by rank with option 'mode=iterative') x;
+➤ count(*)[-5,64,0]  ¦  min(file_id)[-5,64,0]  ¦  max(file_id)[-5,64,0]  𝄀
+10  ¦  3  ¦  3
+explain analyze select file_id, id, l2_distance(v, '[3,0,0,0,0,0,0,0]') as dist from t_ivfpq where file_id = 3 order by dist limit 10 by rank with option 'mode=auto';
+-- @regex("Join Type: INDEX", false)
+-- @regex("Runtime Filter Probe: t_ivfpq\.id", true)
+-- @regex("Table Scan on vector_gpu_rowfetch_secondary_index\.t_ivfpq[^\n]*\n\s*Analyze: [^\n]*inputRows=(?:[0-9]|10) ", true)
+➤ tp query plan[12,-1,0]  𝄀
+Project  𝄀
+  Analyze: timeConsumed=0ms waitTime=0ms inputRows=10 outputRows=10 (min=10, max=10) InputSize=240 bytes OutputSize=240 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=240 bytes (min=240 bytes, max=240 bytes)  𝄀
+  ->  Sort  𝄀
+        Analyze: timeConsumed=0ms waitTime=0ms inputRows=10 outputRows=10 (min=10, max=10) InputSize=240 bytes OutputSize=240 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=240 bytes (min=240 bytes, max=240 bytes)  𝄀
+        Sort Key: #[0,2] INTERNAL  𝄀
+        Limit: 10  𝄀
+        ->  Join  𝄀
+              Analyze: timeConsumed=0ms waitTime=0ms inputRows=20 outputRows=10 (min=10, max=10) InputSize=320 bytes OutputSize=240 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=32.39 KiB (min=16.06 KiB, max=16.33 KiB)  𝄀
+              Join Type: INNER  𝄀
+              Join Cond: (t_ivfpq.id = #[1,0])  𝄀
+              Runtime Filter Build: #[-1,0]  𝄀
+              ->  Table Scan on vector_gpu_rowfetch_secondary_index.t_ivfpq  𝄀
+                    Analyze: timeConsumed=0ms waitTime=0ms inputBlocks=1 inputRows=10 outputRows=10 (min=10, max=10) InputSize=720 bytes OutputSize=160 bytes ReadSize=162.17 KiB|0 bytes|0 bytes MemorySize=900 bytes (min=900 bytes, max=900 bytes)  𝄀
+                    Filter Cond: (t_ivfpq.file_id = 3), (t_ivfpq.v IS NOT NULL)  𝄀
+                    Block Filter Cond: (t_ivfpq.file_id = 3)  𝄀
+                    Runtime Filter Probe: t_ivfpq.id  𝄀
+              ->  Join  𝄀
+                    Analyze: timeConsumed=0ms waitTime=0ms inputRows=2010 outputRows=10 (min=10, max=10) InputSize=15.78 KiB OutputSize=160 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=15.62 KiB (min=0 bytes, max=15.62 KiB)  𝄀
+                    Join Type: SEMI  𝄀
+                    Join Cond: (#[0,0] = __mo_index_pri_col)  𝄀
+                    Runtime Filter Build: #[11,0]  𝄀
+                    ->  Vector Index Scan on i_ivfpq [l2_distance]  𝄀
+                          Analyze: timeConsumed=0ms waitTime=0ms inputRows=10 outputRows=10 (min=10, max=10) InputSize=160 bytes OutputSize=160 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=320 bytes (min=320 bytes, max=320 bytes)  𝄀
+                          Runtime Filter Probe: #[8,0]  𝄀
+                          Vector Index: i_ivfpq, Metric: l2_distance, Candidate Limit: 10  𝄀
+                    ->  Index Table Scan on t_ivfpq.idx_file  𝄀
+                          Analyze: timeConsumed=0ms waitTime=0ms inputBlocks=1 inputRows=2000 outputRows=2000 (min=2000, max=2000) InputSize=62.50 KiB OutputSize=15.62 KiB ReadSize=116.42 KiB|0 bytes|0 bytes MemorySize=80.08 KiB (min=80.08 KiB, max=80.08 KiB)  𝄀
+                          Filter Cond: prefix_eq(__mo_index_idx_col)  𝄀
+                          Block Filter Cond: prefix_eq(__mo_index_idx_col)
+select count(*), min(file_id), max(file_id) from (select file_id, id, l2_distance(v, '[3,0,0,0,0,0,0,0]') as dist from t_ivfpq where file_id = 3 order by dist limit 10 by rank with option 'mode=auto') x;
+➤ count(*)[-5,64,0]  ¦  min(file_id)[-5,64,0]  ¦  max(file_id)[-5,64,0]  𝄀
+10  ¦  3  ¦  3
+drop database vector_gpu_rowfetch_secondary_index;

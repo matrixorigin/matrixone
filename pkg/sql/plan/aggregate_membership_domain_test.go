@@ -153,8 +153,8 @@ func TestOrdinaryScanPreservesIntegerRangeFilterOrder(t *testing.T) {
 		DataTypeMap: map[string]uint64{"p_partkey": uint64(types.T_int32)},
 	})
 	for _, tc := range []struct{ name, filter string }{
-		{"range-first", "p_partkey > 1 and regexp_like('a', p_name)"},
-		{"regexp-first", "regexp_like('a', p_name) and p_partkey > 1"},
+		{"range-first", "p_partkey > 18 and regexp_like('a', p_name)"},
+		{"regexp-first", "regexp_like('a', p_name) and p_partkey > 18"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			stmt, err := mysql.ParseOne(ctx.GetContext(), "select p_partkey from part where "+tc.filter, 1)
@@ -702,7 +702,17 @@ func TestAggregateMembershipCostsOnlyPublishedIntegerBounds(t *testing.T) {
 				NullCntMap:  tc.nullCounts,
 				DataTypeMap: map[string]uint64{"part": uint64(types.T_int32)},
 			})
-			require.Equal(t, 0.1, estimateNonEqualitySelectivity(DeepCopyExpr(expr), ">=", b), "ordinary scan costing")
+			// Ordinary scan costing counts the integer values the bound keeps over the
+			// non-NULL rows (#34577). Without an upper bound, or with transient statistics
+			// whose bounds may not cover the counted rows, it keeps the default.
+			ordinary := 0.1
+			if tc.upperBounds != nil && tc.tableName != "" {
+				ordinary = 1
+				if nulls, ok := tc.nullCounts["part"]; ok && float64(nulls) <= 100000 {
+					ordinary = 1 - float64(nulls)/100000
+				}
+			}
+			require.Equal(t, ordinary, estimateNonEqualitySelectivity(DeepCopyExpr(expr), ">=", b), "ordinary scan costing")
 			expr.Selectivity = 0.1 // The ordinary scan has already priced this predicate.
 			domain.FilterList[0].GetF().Args[1] = makePlan2StringConstExprWithType("%")
 			domain.FilterList = append(domain.FilterList, expr)
