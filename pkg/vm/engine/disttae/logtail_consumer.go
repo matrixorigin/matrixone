@@ -737,15 +737,6 @@ func (c *PushClient) toSubscribeTable(
 		}
 		return ps, nil
 	}
-	// A failed attempt cannot leave a checkpoint received from the old TN
-	// subscription available for replay by a later query. The next query will
-	// retire that subscription before asking TN for a fresh checkpoint.
-	defer func() {
-		if err != nil {
-			c.subscribed.markRetrySubscribe(dbID, tableID)
-		}
-	}()
-
 	state, err = c.toSubIfUnsubscribed(ctx, dbID, tableID)
 	if err != nil {
 		return nil, err
@@ -1580,6 +1571,15 @@ func (s *subscribedTable) markRetrySubscribe(dbID, tableID uint64) {
 	}
 }
 
+func (s *subscribedTable) markRetrySubscribeEntry(dbID, tableID uint64, expected *subEntry) {
+	s.rw.Lock()
+	defer s.rw.Unlock()
+	if expected != nil && s.m[tableID] == expected && expected.dbID == dbID &&
+		(expected.state == Subscribing || expected.state == SubRspReceived) {
+		expected.retrySubscribe = true
+	}
+}
+
 // newEntry requires the subscription write lock. Each replacement gets a
 // fresh incarnation even when storage reuses the same physical table IDs.
 func (s *subscribedTable) newEntry(dbID, tableID uint64, state SubscribeState) *subEntry {
@@ -1845,18 +1845,19 @@ func (c *PushClient) loadAndConsumeLatestCkp(
 		c.checkpointReplay = make(chan struct{}, 1)
 	}
 	gate := c.checkpointReplay
+	expected := c.subscribed.m[tableID]
 	c.subscribed.rw.Unlock()
 	select {
 	case gate <- struct{}{}:
 		defer func() {
 			// Publish the failed replay before another query enters the gate.
 			if retErr != nil {
-				c.subscribed.markRetrySubscribe(dbID, tableID)
+				c.subscribed.markRetrySubscribeEntry(dbID, tableID, expected)
 			}
 			<-gate
 		}()
 	case <-ctx.Done():
-		c.subscribed.markRetrySubscribe(dbID, tableID)
+		c.subscribed.markRetrySubscribeEntry(dbID, tableID, expected)
 		return InvalidSubState, ctx.Err()
 	}
 
@@ -1871,6 +1872,7 @@ func (c *PushClient) loadAndConsumeLatestCkp(
 			return InvalidSubState, moerr.NewInternalErrorf(ctx, "subscription database mismatch for table %d", tableID)
 		}
 		if exist && (ent.state == SubRspReceived || ent.state == Subscribed) {
+			expected = ent
 			if ent.state == SubRspReceived && ent.retrySubscribe {
 				ent.state = Unsubscribing
 				c.subscribed.rw.Unlock()

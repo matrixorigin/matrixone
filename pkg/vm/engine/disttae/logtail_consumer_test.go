@@ -3804,11 +3804,50 @@ func TestFailedCheckpointReplayConcurrentRetrySendsOneUnsubscribe(t *testing.T) 
 
 func TestCanceledSubscribeResponsePreservesRetryMarker(t *testing.T) {
 	const dbID, tableID = uint64(1000), uint64(100)
-	s := &subscribedTable{m: map[uint64]*subEntry{tableID: {dbID: dbID, state: Subscribing}}, eng: &Engine{}}
-	s.markRetrySubscribe(dbID, tableID)
-	s.setTableSubRspReceived(dbID, tableID)
-	require.Equal(t, SubRspReceived, s.m[tableID].state)
-	require.True(t, s.m[tableID].retrySubscribe)
+	var c PushClient
+	c.eng = &Engine{partitions: make(map[[2]uint64]*logtailreplay.Partition), globalStats: &GlobalStats{}}
+	c.subscribed.eng = c.eng
+	c.subscribed.m = make(map[uint64]*subEntry)
+	c.subscriber = newLogTailSubscriber()
+	c.subscriber.setReady()
+	sent := make(chan struct{})
+	c.subscriber.sendSubscribe = func(_ context.Context, id api.TableID) error {
+		require.Equal(t, api.TableID{DbId: dbID, TbId: tableID}, id)
+		close(sent)
+		return nil
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	result := make(chan error, 1)
+	go func() {
+		_, err := c.toSubscribeTable(ctx, 0, tableID, "t", dbID, "db")
+		result <- err
+	}()
+	<-sent
+	cancel()
+	require.ErrorIs(t, <-result, context.Canceled)
+	require.Equal(t, Subscribing, c.subscribed.m[tableID].state)
+	require.True(t, c.subscribed.m[tableID].retrySubscribe)
+
+	// The TN response arrives with a checkpoint after the query has given up.
+	part := logtailreplay.NewPartition("", nil, 0, dbID, tableID, nil)
+	require.NoError(t, part.Lock(context.Background()))
+	checkpointState, publish := part.MutateState()
+	checkpointState.AppendCheckpoint("invalid;invalid", part)
+	publish()
+	part.Unlock()
+	c.eng.partitions[[2]uint64{dbID, tableID}] = part
+	c.subscribed.setTableSubRspReceived(dbID, tableID)
+	require.Equal(t, SubRspReceived, c.subscribed.m[tableID].state)
+	require.True(t, c.subscribed.m[tableID].retrySubscribe)
+	var unsubs int
+	c.subscriber.sendUnSubscribe = func(context.Context, api.TableID) error {
+		unsubs++
+		return nil
+	}
+	state, err := c.loadAndConsumeLatestCkp(context.Background(), 0, tableID, "t", dbID, "db")
+	require.NoError(t, err)
+	require.Equal(t, Unsubscribing, state)
+	require.Equal(t, 1, unsubs)
 }
 
 func TestGCUnusedFailedCheckpointSubscription(t *testing.T) {
