@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package isolated
+package issues
 
 import (
 	"context"
@@ -22,20 +22,22 @@ import (
 	"time"
 
 	_ "github.com/go-sql-driver/mysql"
+	"github.com/matrixorigin/matrixone/pkg/cnservice"
 	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/stretchr/testify/require"
 )
 
 // RESTORE FROM PITR takes a timestamp literal and cannot be prepared. Supply a
 // fresh timestamp from the test client and verify the restored row on both CNs.
 func TestIssue34670QuotedTableRestore(t *testing.T) {
-	cluster, err := embed.StartTestCluster(embed.WithCNCount(2))
-	if cluster != nil {
-		t.Cleanup(func() { require.NoError(t, cluster.Close()) })
-	}
-	require.NoError(t, err)
+	embed.RunBaseClusterTests(t, func(cluster embed.Cluster) {
+		testIssue34670QuotedTableRestore(t, cluster)
+	})
+}
 
+func testIssue34670QuotedTableRestore(t *testing.T, cluster embed.Cluster) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 	openCN := func(index int) (*sql.DB, embed.ServiceOperator) {
@@ -46,11 +48,21 @@ func TestIssue34670QuotedTableRestore(t *testing.T) {
 		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", port))
 		require.NoError(t, err)
 		t.Cleanup(func() { require.NoError(t, db.Close()) })
-		require.NoError(t, waitSystemBootstrap(ctx, db))
+		require.NoError(t, testutils.WaitSystemBootstrap(ctx, db))
 		return db, cn
 	}
 	writer, writerCN := openCN(0)
 	restorer, restorerCN := openCN(1)
+
+	// The next statement on another CN can take a snapshot older than the
+	// preceding commit. Wait for logtail application before that statement,
+	// then check its result once so a wrong restore cannot pass on retry.
+	waitCrossCN := func(t *testing.T, from, to embed.ServiceOperator) {
+		t.Helper()
+		commitTS := from.RawService().(cnservice.Service).GetTxnClient().GetLatestCommitTS()
+		require.False(t, commitTS.IsEmpty())
+		testutils.WaitLogtailApplied(t, commitTS, to)
+	}
 
 	exec := func(t *testing.T, db *sql.DB, statement string) {
 		t.Helper()
