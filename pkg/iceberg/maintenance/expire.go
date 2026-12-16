@@ -16,6 +16,7 @@ package maintenance
 
 import (
 	"context"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -23,6 +24,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/iceberg/api"
 	"github.com/matrixorigin/matrixone/pkg/iceberg/metadata"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 )
 
 const (
@@ -106,15 +108,25 @@ func (p ExpireSnapshotsPlanner) BuildMaintenanceCommit(ctx context.Context, req 
 	for _, refName := range expiredRefs {
 		updates = append(updates, api.CommitUpdate{Type: "remove-snapshot-ref", Ref: refName})
 	}
-	orphanPaths, err := p.expiredSnapshotFiles(ctx, expired)
-	if err != nil {
-		return nil, err
-	}
-	snapshotIDs := make([]int64, 0, len(expired))
-	for _, snapshot := range expired {
-		snapshotIDs = append(snapshotIDs, snapshot.SnapshotID)
-	}
-	if len(snapshotIDs) > 0 {
+	var orphanPaths []string
+	if len(expired) > 0 {
+		snapshotIDs := make([]int64, 0, len(expired))
+		expiredIDs := make(map[int64]struct{}, len(expired))
+		for _, snapshot := range expired {
+			snapshotIDs = append(snapshotIDs, snapshot.SnapshotID)
+			expiredIDs[snapshot.SnapshotID] = struct{}{}
+		}
+		// Snapshots at or after older_than can survive without being protected by a ref.
+		retained := make([]api.Snapshot, 0, len(meta.Snapshots)-len(expired))
+		for _, snapshot := range meta.Snapshots {
+			if _, removing := expiredIDs[snapshot.SnapshotID]; !removing {
+				retained = append(retained, snapshot)
+			}
+		}
+		orphanPaths, err = p.expiredSnapshotFiles(ctx, expired, retained)
+		if err != nil {
+			return nil, err
+		}
 		updates = append(updates, api.CommitUpdate{Type: "remove-snapshots", SnapshotIDs: snapshotIDs})
 	}
 	summary := map[string]string{
@@ -141,102 +153,182 @@ func (p ExpireSnapshotsPlanner) BuildMaintenanceCommit(ctx context.Context, req 
 			BaseSnapshotID: baseSnapshotID,
 			TargetRef:      targetRef,
 		},
-		PostCommitOrphans: dedupeNonEmptyStrings(orphanPaths),
+		PostCommitOrphans: orphanPaths,
 		RemovedFileCount:  uint64(len(orphanPaths)),
 	}, nil
 }
 
-func (p ExpireSnapshotsPlanner) expiredSnapshotFiles(ctx context.Context, snapshots []api.Snapshot) ([]string, error) {
-	paths := make([]string, 0, len(snapshots))
-	for _, snapshot := range snapshots {
-		if path := strings.TrimSpace(snapshot.ManifestList); path != "" {
+func (p ExpireSnapshotsPlanner) expiredSnapshotFiles(ctx context.Context, expired, retained []api.Snapshot) ([]string, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	var paths []string
+	seenPaths := make(map[string]struct{})
+	recordPath := func(path string, keep bool) {
+		path = strings.TrimSpace(path)
+		if _, seen := seenPaths[path]; path == "" || seen {
+			return
+		}
+		seenPaths[path] = struct{}{}
+		if !keep {
 			paths = append(paths, path)
 		}
 	}
-	if p.ObjectReader == nil {
-		return dedupeNonEmptyStrings(paths), nil
+	for _, snapshot := range retained {
+		recordPath(snapshot.ManifestList, true)
 	}
+	// Shared lists already protect their entire subtree. Only lists unique to
+	// expired snapshots can contribute candidates that require reading metadata.
+	hasExpiredList := slices.ContainsFunc(expired, func(snapshot api.Snapshot) bool {
+		path := strings.TrimSpace(snapshot.ManifestList)
+		_, shared := seenPaths[path]
+		return path != "" && !shared
+	})
+	if !hasExpiredList {
+		return nil, ctx.Err()
+	}
+
 	facade := p.Metadata
 	if facade == nil {
 		facade = metadata.NativeFacade{}
 	}
-	seenManifestLists := make(map[string]struct{}, len(snapshots))
+	seenManifestLists := make(map[string]struct{})
 	seenManifests := make(map[string]struct{})
 	memoryLimit := maintenanceMemoryLimit(p.PlanningMaxMemory)
 	var memoryUsed int64
-	for _, snapshot := range snapshots {
-		manifestListPath := strings.TrimSpace(snapshot.ManifestList)
-		if manifestListPath == "" {
-			continue
+	readObject := func(path, kind, field string) ([]byte, error) {
+		data, err := readMaintenanceMetadataObject(ctx, p.ObjectReader, path, memoryLimit-memoryUsed)
+		if contextErr := ctx.Err(); contextErr != nil {
+			return nil, contextErr
 		}
-		if _, seen := seenManifestLists[manifestListPath]; seen {
-			continue
+		if err != nil && !isMaintenancePlanningLimit(err) {
+			return nil, api.WrapError(api.ErrMetadataIOTimeout, "Iceberg expire-snapshots failed to read "+kind, map[string]string{field: api.RedactPath(path)}, err)
 		}
-		seenManifestLists[manifestListPath] = struct{}{}
-		manifestListData, err := readMaintenanceMetadataObject(ctx, p.ObjectReader, manifestListPath, memoryLimit-memoryUsed)
+		return data, err
+	}
+	scanManifest := func(manifestPath string, keep bool) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if manifestPath == "" {
+			return nil
+		}
+		recordPath(manifestPath, keep)
+		if _, seen := seenManifests[manifestPath]; seen {
+			return nil
+		}
+		seenManifests[manifestPath] = struct{}{}
+		manifestData, err := readObject(manifestPath, "manifest", "manifest")
 		if err != nil {
-			if isMaintenancePlanningLimit(err) {
-				return nil, err
-			}
-			return nil, api.WrapError(api.ErrMetadataIOTimeout, "Iceberg expire-snapshots failed to read manifest list", map[string]string{"manifest_list": api.RedactPath(manifestListPath)}, err)
+			return err
 		}
-		manifests, err := readMaintenanceManifestList(
-			ctx, facade, manifestListData,
-			maintenanceRecordLimit(memoryLimit-memoryUsed, 512),
+		entries, err := readMaintenanceManifest(
+			ctx, facade, manifestData,
+			maintenanceRecordLimit(memoryLimit-memoryUsed, 1024),
 			memoryLimit-memoryUsed,
 		)
 		if err != nil {
-			return nil, err
+			return err
 		}
-		memoryBytes := metadata.ManifestListMemoryWeight(cap(manifestListData), manifests)
-		if err := checkMaintenanceMemory(memoryUsed, memoryBytes, memoryLimit); err != nil {
-			return nil, err
+		// Keep the cumulative charge for both sides because the path sets
+		// retain strings from the decoded metadata.
+		if err := reserveMaintenanceMemory(&memoryUsed, metadata.ManifestEntriesMemoryWeight(cap(manifestData), entries), memoryLimit); err != nil {
+			return err
 		}
-		memoryUsed += memoryBytes
-		for _, manifest := range manifests {
-			manifestPath := strings.TrimSpace(manifest.Path)
-			if manifestPath == "" {
-				continue
+		for _, entry := range entries {
+			recordPath(entry.DataFile.FilePath, keep)
+			recordPath(entry.DataFile.DeletionVectorPath, keep)
+			if keep {
+				recordPath(entry.DataFile.ReferencedDataFile, true)
 			}
-			paths = append(paths, manifestPath)
-			if _, seen := seenManifests[manifestPath]; seen {
-				continue
+		}
+		return nil
+	}
+	scan := func(snapshots []api.Snapshot, keep bool) error {
+		for _, snapshot := range snapshots {
+			if err := ctx.Err(); err != nil {
+				return err
 			}
-			seenManifests[manifestPath] = struct{}{}
-			manifestData, err := readMaintenanceMetadataObject(ctx, p.ObjectReader, manifestPath, memoryLimit-memoryUsed)
-			if err != nil {
-				if isMaintenancePlanningLimit(err) {
-					return nil, err
+			manifestListPath := strings.TrimSpace(snapshot.ManifestList)
+			if manifestListPath == "" {
+				// Only retained snapshots need the v1 fallback to establish reachability.
+				if !keep {
+					continue
 				}
-				return nil, api.WrapError(api.ErrMetadataIOTimeout, "Iceberg expire-snapshots failed to read manifest", map[string]string{"manifest": api.RedactPath(manifestPath)}, err)
+				fields := map[string]string{"snapshot_id": strconv.FormatInt(snapshot.SnapshotID, 10)}
+				if len(snapshot.InlineManifests) == 0 {
+					return api.NewError(api.ErrMetadataInvalid, "Iceberg retained snapshot is missing manifest-list", fields)
+				}
+				if err := checkMaintenanceMemory(memoryUsed, int64(len(snapshot.InlineManifests)), memoryLimit); err != nil {
+					return err
+				}
+				var inlinePaths []string
+				if err := json.Unmarshal(snapshot.InlineManifests, &inlinePaths); err != nil || inlinePaths == nil {
+					return api.NewError(api.ErrMetadataInvalid, "Iceberg retained snapshot has invalid inline manifests", fields)
+				}
+				for _, path := range inlinePaths {
+					manifestPath := strings.TrimSpace(path)
+					if manifestPath == "" {
+						return api.NewError(api.ErrMetadataInvalid, "Iceberg retained snapshot has an empty inline manifest path", fields)
+					}
+					// Account for the decoded string and its path index entries.
+					if err := reserveMaintenanceMemory(&memoryUsed, int64(len(path))+64, memoryLimit); err != nil {
+						return err
+					}
+					if err := scanManifest(manifestPath, true); err != nil {
+						return err
+					}
+				}
+				continue
 			}
-			entries, err := readMaintenanceManifest(
-				ctx, facade, manifestData,
-				maintenanceRecordLimit(memoryLimit-memoryUsed, 1024),
+			if _, seen := seenManifestLists[manifestListPath]; seen {
+				continue
+			}
+			seenManifestLists[manifestListPath] = struct{}{}
+			manifestListData, err := readObject(manifestListPath, "manifest list", "manifest_list")
+			if err != nil {
+				return err
+			}
+			manifests, err := readMaintenanceManifestList(
+				ctx, facade, manifestListData,
+				maintenanceRecordLimit(memoryLimit-memoryUsed, 512),
 				memoryLimit-memoryUsed,
 			)
 			if err != nil {
-				return nil, err
+				return err
 			}
-			entryBytes := metadata.ManifestEntriesMemoryWeight(cap(manifestData), entries)
-			if err := checkMaintenanceMemory(memoryUsed, entryBytes, memoryLimit); err != nil {
-				return nil, err
+			if err := reserveMaintenanceMemory(&memoryUsed, metadata.ManifestListMemoryWeight(cap(manifestListData), manifests), memoryLimit); err != nil {
+				return err
 			}
-			// Keep a conservative cumulative charge. The output path slice retains
-			// strings from decoded entries, so treating the decoded manifest as live
-			// avoids a second, fragile per-field accounting scheme.
-			memoryUsed += entryBytes
-			for _, entry := range entries {
-				if filePath := strings.TrimSpace(entry.DataFile.FilePath); filePath != "" {
-					paths = append(paths, filePath)
-				}
-				if dvPath := strings.TrimSpace(entry.DataFile.DeletionVectorPath); dvPath != "" {
-					paths = append(paths, dvPath)
+			for _, manifest := range manifests {
+				if err := scanManifest(strings.TrimSpace(manifest.Path), keep); err != nil {
+					return err
 				}
 			}
 		}
+		return ctx.Err()
 	}
-	return dedupeNonEmptyStrings(paths), nil
+
+	if p.ObjectReader != nil {
+		// Scan retained metadata first so a shared object is visited in the
+		// context that protects all of its paths.
+		if err := scan(retained, true); err != nil {
+			return nil, err
+		}
+	}
+	// Preserve candidate order by recording expired lists before their children.
+	for _, snapshot := range expired {
+		recordPath(snapshot.ManifestList, false)
+	}
+	if p.ObjectReader != nil {
+		if err := scan(expired, false); err != nil {
+			return nil, err
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return paths, nil
 }
 
 func expireOptions(options, properties map[string]string, now time.Time, defaultRetainLast int) (int64, int, error) {

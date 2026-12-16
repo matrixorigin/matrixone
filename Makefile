@@ -570,10 +570,17 @@ UT_PARALLEL ?= 1
 # back to three tasks if kernel link admission is unavailable.
 UT_LIGHT_PARALLEL ?= 8
 UT_LINK_PARALLEL ?= 3
+# 0 keeps the toolchain default linker instead of gold.
+UT_GOLD_LINKER ?= 1
+# 1 runs pkg/vectorindex/hnsw inside the light race wave.
+UT_HNSW_IN_LIGHT ?= 1
 UT_SHARD ?= all
 # Optional root-cost profile for deterministic batching. Missing files keep
 # the existing round-robin layouts; unprofiled roots are distributed evenly.
 UT_RACE_COST_PROFILE ?= $(ROOT_DIR)/optools/testdata/ut_race_cost_profile.tsv
+# Light-wave start order: package<TAB>milliseconds, longest first. Unlisted
+# packages keep their order after the listed ones.
+UT_LIGHT_COST_PROFILE ?= $(ROOT_DIR)/optools/testdata/ut_light_cost_profile.tsv
 # The outer lifecycle budget covers every sequential UT stage, not one package.
 # A cold race run can spend over an hour in light/issues/embedded before the
 # heavy/engine/plan stages start. Keep per-package UT_TIMEOUT unchanged and
@@ -608,11 +615,11 @@ UT_PREBUILD_EMBEDDED ?= $(if $(filter 8:2 8:3 8:4,$(UT_ISSUES_BATCHES):$(UT_ISSU
 # Reuse released engine slots for plan while resource-heavy work finishes.
 # The heavy process budget is unchanged; set 0 for a sequential A/B baseline.
 UT_OVERLAP_PLAN ?= 1
-# Two independent plan processes shorten the long planner tail within the
+# Four independent plan processes shorten the long planner tail within the
 # existing heavy-wave budget. Limit the default to the measured Linux 8-task
 # runner; other budgets, a one-slot heavy cap, and a single requested shard
 # stay serial. An explicit PLAN_RACE_PARALLEL remains an override.
-PLAN_RACE_PARALLEL ?= $(if $(filter 1,$(HEAVY_RACE_PARALLEL) $(PLAN_RACE_SHARDS)),1,$(if $(and $(filter linux,$(UNAME_S)),$(filter 8,$(UT_PARALLEL))),2,1))
+PLAN_RACE_PARALLEL ?= $(if $(filter 1,$(HEAVY_RACE_PARALLEL) $(PLAN_RACE_SHARDS)),1,$(if $(and $(filter linux,$(UNAME_S)),$(filter 8,$(UT_PARALLEL))),4,1))
 # The table-dump plan cases marked independent may run three at a time inside
 # each fresh plan race process. Keep 1 or 2 as explicit rollbacks for
 # constrained or diagnostic runs.
@@ -626,7 +633,7 @@ UT_OVERLAP_LIGHT_PARALLEL ?= 2
 # to receive TERM and bounded KILL cleanup in sequence.
 UT_HELPER_TERM_GRACE_TICKS ?= 60
 export UT_EMBEDDED_BATCHES
-export UT_SHARD UT_HARD_TIMEOUT UT_HEARTBEAT_INTERVAL UT_PREBUILD_EMBEDDED UT_PREBUILD_MIN_FREE_KB UT_EMBEDDED_HARD_TIMEOUT_SECONDS UT_ISSUES_BATCHES UT_ISSUES_BATCH_PARALLEL UT_EMBEDDED_PACKAGE_PARALLEL UT_OVERLAP_PLAN PLAN_RACE_PARALLEL PLAN_TEST_PARALLEL UT_OVERLAP_LIGHT UT_OVERLAP_LIGHT_PARALLEL UT_LIGHT_PARALLEL UT_LINK_PARALLEL UT_HELPER_TERM_GRACE_TICKS UT_RACE_COST_PROFILE
+export UT_SHARD UT_HARD_TIMEOUT UT_HEARTBEAT_INTERVAL UT_PREBUILD_EMBEDDED UT_PREBUILD_MIN_FREE_KB UT_EMBEDDED_HARD_TIMEOUT_SECONDS UT_ISSUES_BATCHES UT_ISSUES_BATCH_PARALLEL UT_EMBEDDED_PACKAGE_PARALLEL UT_OVERLAP_PLAN PLAN_RACE_PARALLEL PLAN_TEST_PARALLEL UT_OVERLAP_LIGHT UT_OVERLAP_LIGHT_PARALLEL UT_LIGHT_PARALLEL UT_LINK_PARALLEL UT_GOLD_LINKER UT_HNSW_IN_LIGHT UT_HELPER_TERM_GRACE_TICKS UT_RACE_COST_PROFILE UT_LIGHT_COST_PROFILE
 # Native compilation runs before Go tests, so it can use an explicit UT CPU
 # budget without increasing peak race-test memory. With the default UT value,
 # omit -j and preserve recursive make's jobserver contract: a plain make stays

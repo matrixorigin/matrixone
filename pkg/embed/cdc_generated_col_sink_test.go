@@ -71,6 +71,18 @@ func discoverGeneratedCDCTask(t *testing.T, ctx context.Context, db *sql.DB, cnI
 	return id
 }
 
+// flushGeneratedWatermarks drains the real watermark updater once, so a
+// persisted-watermark poll does not wait for the next periodic flush. The
+// poll that follows still reads only the committed catalog row and keeps its
+// own predicate; a write enqueued after this flush still lands on the
+// periodic cadence.
+func flushGeneratedWatermarks(t *testing.T, ctx context.Context, cn ServiceOperator) {
+	t.Helper()
+	updater := cdc.CDCWatermarkUpdaterFromRuntime(runtime.ServiceRuntime(cn.ServiceID()))
+	require.NotNil(t, updater)
+	require.NoError(t, updater.ForceFlush(ctx))
+}
+
 // These value checks need durable progress, not a particular cron interval.
 // Drain the real updater once and only accept a committed catalog watermark.
 // A reader that has not enqueued the write yet still has to catch up normally.
@@ -268,6 +280,7 @@ func TestCDCGeneratedColumnMiddleSinkSnapshotAndIncremental(t *testing.T) {
 		// The persisted snapshot checkpoint must be a real timestamp, not the
 		// initial 0-0 from before any sink transaction committed.
 		var snapshotCheckpoint string
+		flushGeneratedWatermarks(t, ctx, cn)
 		require.Eventually(t, func() bool {
 			wm, ok := watermarkFor("t")
 			if !ok {
@@ -306,6 +319,7 @@ func TestCDCGeneratedColumnMiddleSinkSnapshotAndIncremental(t *testing.T) {
 		// The persisted checkpoint must strictly advance past the snapshot
 		// checkpoint once the incremental changes have been sunk.
 		var tailCheckpoint string
+		flushGeneratedWatermarks(t, ctx, cn)
 		require.Eventually(t, func() bool {
 			wm, ok := watermarkFor("t")
 			if !ok {
@@ -869,6 +883,7 @@ func TestCDCLowPrecisionGeneratedCopyAdmission(t *testing.T) {
 			return wm
 		}
 		var observed string
+		flushGeneratedWatermarks(t, ctx, cn)
 		require.Eventually(t, func() bool {
 			observed = lpWatermark()
 			if observed == "" {
@@ -973,6 +988,7 @@ func TestCDCMixedCaseOrdinaryNoFullAttachment(t *testing.T) {
 		}
 		mxPersistedPast := func(stage string, fence types.TS, fenceText string) {
 			var observed string
+			flushGeneratedWatermarks(t, ctx, cn)
 			require.Eventually(t, func() bool {
 				observed = mxWatermark()
 				if observed == "" {
@@ -1164,6 +1180,7 @@ func TestCDCSessionValueCopyAndNoFullSeedOracles(t *testing.T) {
 		}
 		nfPersistedPast := func(stage string, fence types.TS, fenceText string) {
 			var observed string
+			flushGeneratedWatermarks(t, ctx, cn)
 			require.Eventually(t, func() bool {
 				observed = nfWatermark()
 				if observed == "" {
