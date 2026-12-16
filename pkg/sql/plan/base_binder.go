@@ -4478,7 +4478,7 @@ func bindFuncExprImplByPlanExpr(ctx context.Context, name string, args []*Expr, 
 	for idx, expr := range args {
 		argsType[idx] = makeTypeByPlan2Expr(expr)
 	}
-	if err := normalizeNonConstantTemporalComparisonArgs(ctx, name, args, argsType); err != nil {
+	if err := normalizeTemporalComparisonArgs(ctx, name, args, argsType); err != nil {
 		return nil, err
 	}
 
@@ -4511,16 +4511,17 @@ func bindFuncExprImplByPlanExpr(ctx context.Context, name string, args []*Expr, 
 	argsCastType, _ = fGet.ShouldDoImplicitTypeCast()
 	if name == "convert_tz" {
 		scale := argsType[0].Scale
-		if argsType[0].Oid.IsMySQLString() {
-			scale = 0
-			if literal := args[0].GetLit(); literal != nil && !literal.Isnull {
-				if value, ok := literal.Value.(*plan.Literal_Sval); ok {
+		if argsType[0].Oid.IsMySQLString() || argsType[0].Oid == types.T_any {
+			scale = MaxFsp
+			if literal := args[0].GetLit(); literal != nil {
+				scale = 0
+				if value, ok := literal.Value.(*plan.Literal_Sval); ok && !literal.Isnull {
 					if _, err := types.ParseDatetime(value.Sval, MaxFsp); err == nil {
 						scale = datetimeLiteralScale(value.Sval)
-						argsCastType[0].Scale = scale
 					}
 				}
 			}
+			argsCastType[0].Scale = scale
 		}
 		returnType.Scale = scale
 		returnType.Width = scale
@@ -4875,27 +4876,21 @@ func bindFuncExprImplByPlanExpr(ctx context.Context, name string, args []*Expr, 
 	}, nil
 }
 
-// normalizeNonConstantTemporalComparisonArgs keeps both sides of equality and
-// ordering keys in one physical domain when neither side is a runtime
-// constant. Hash joins, shuffle keys, and runtime filters consume comparison
-// operands as keys instead of invoking the scalar comparison function, so raw
-// DATETIME and TIMESTAMP encodings cannot safely remain cross-typed there.
-// Column-versus-runtime-constant predicates stay cross-typed so storage can
-// see the raw column and apply the timezone-aware pruning path. With two
-// runtime constants, widen the conversion when the DATETIME has more precision
-// than the TIMESTAMP so scalar comparison retains the fractional seconds.
-func normalizeNonConstantTemporalComparisonArgs(
+// normalizeTemporalComparisonArgs converts DATETIME to the physical TIMESTAMP
+// domain shared by scalar comparisons and join keys. TIMESTAMP values compare
+// as raw microseconds regardless of their declared scales.
+func normalizeTemporalComparisonArgs(
 	ctx context.Context,
 	name string,
 	args []*Expr,
 	argsType []types.Type,
 ) error {
 	switch name {
-	case "=", "<", "<=", ">", ">=", "<>":
+	case "=", "<", "<=", ">", ">=", "<>", "!=", "<=>":
 	default:
 		return nil
 	}
-	if len(args) != 2 || len(argsType) != 2 ||
+	if len(argsType) != 2 ||
 		!((argsType[0].Oid == types.T_datetime && argsType[1].Oid == types.T_timestamp) ||
 			(argsType[0].Oid == types.T_timestamp && argsType[1].Oid == types.T_datetime)) {
 		return nil
@@ -4905,18 +4900,24 @@ func normalizeNonConstantTemporalComparisonArgs(
 	if argsType[0].Oid == types.T_timestamp {
 		datetimeIndex, timestampIndex = 1, 0
 	}
-	datetimeConst, timestampConst := isRuntimeConstExpr(args[datetimeIndex]), isRuntimeConstExpr(args[timestampIndex])
 	targetType := argsType[timestampIndex]
-	if datetimeConst != timestampConst || (datetimeConst && argsType[datetimeIndex].Scale <= targetType.Scale) {
-		return nil
-	}
 	targetType.Scale = max(targetType.Scale, argsType[datetimeIndex].Scale)
-	casted, err := appendCastBeforeExpr(ctx, args[datetimeIndex], makePlan2Type(&targetType))
+	castIndex := datetimeIndex
+	if args[datetimeIndex].GetCol() != nil && isRuntimeConstExpr(args[timestampIndex]) {
+		// Keep a DATETIME column visible to timezone-aware zonemap pruning.
+		// The mixed comparison converts DATETIME at the scale of the
+		// TIMESTAMP bound, so widen the bound without changing its value.
+		castIndex = timestampIndex
+		if argsType[castIndex].Scale == targetType.Scale {
+			return nil
+		}
+	}
+	casted, err := appendCastBeforeExpr(ctx, args[castIndex], makePlan2Type(&targetType))
 	if err != nil {
 		return err
 	}
-	args[datetimeIndex] = casted
-	argsType[datetimeIndex] = targetType
+	args[castIndex] = casted
+	argsType[castIndex] = targetType
 	return nil
 }
 

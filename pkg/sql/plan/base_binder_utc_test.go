@@ -27,6 +27,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
 )
@@ -202,6 +203,184 @@ func TestConvertTzBindAndEvalPrecision(t *testing.T) {
 				require.Equal(t, fsp, out.GetType().Scale)
 				require.Equal(t, outputBase+suffix, vector.GetFixedAtWithTypeCheck[types.Datetime](out, 0).String2(fsp))
 			})
+		}
+	}
+}
+
+func TestConvertTzNonLiteralStringPrecision(t *testing.T) {
+	const input = "2024-01-02 03:04:05.123456"
+	for _, oid := range []types.T{types.T_varchar, types.T_char, types.T_text, types.T_any} {
+		t.Run(oid.String(), func(t *testing.T) {
+			proc := testutil.NewProcess(t)
+			defer proc.Free()
+			typ := oid.ToType()
+			bat := batch.NewWithSize(1)
+			defer bat.Clean(proc.Mp())
+			bat.SetRowCount(1)
+			expr := GetColExpr(makePlan2Type(&typ), 0, 0)
+			if oid == types.T_any {
+				expr.Expr = &planpb.Expr_P{P: &planpb.ParamRef{}}
+			} else {
+				var err error
+				bat.Vecs[0], err = vector.NewConstBytes(typ, []byte(input), 1, proc.Mp())
+				require.NoError(t, err)
+			}
+			converted, err := BindFuncExprImplByPlanExpr(t.Context(), "convert_tz", []*Expr{
+				expr, makePlan2StringConstExprWithType("+00:00"), makePlan2StringConstExprWithType("+08:00"),
+			})
+			require.NoError(t, err)
+			require.Equal(t, int32(MaxFsp), converted.Typ.Scale)
+			require.Equal(t, int32(MaxFsp), converted.GetF().Args[0].Typ.Scale)
+			if oid == types.T_any {
+				require.NotNil(t, converted.GetF().Args[0].GetF().Args[0].GetP())
+				return
+			}
+			executor, err := colexec.NewExpressionExecutor(proc, converted)
+			require.NoError(t, err)
+			defer executor.Free()
+			out, err := executor.Eval(proc, []*batch.Batch{bat}, nil)
+			require.NoError(t, err)
+			require.False(t, out.IsNull(0))
+			require.Equal(t, "2024-01-02 11:04:05.123456", vector.GetFixedAtWithTypeCheck[types.Datetime](out, 0).String2(MaxFsp))
+		})
+	}
+
+	for _, literal := range []*Expr{makePlan2NullConstExprWithType(), makePlan2StringConstExprWithType("not a datetime.12")} {
+		converted, err := BindFuncExprImplByPlanExpr(t.Context(), "convert_tz", []*Expr{
+			literal, makePlan2StringConstExprWithType("+00:00"), makePlan2StringConstExprWithType("+08:00"),
+		})
+		require.NoError(t, err)
+		require.Zero(t, converted.Typ.Scale)
+		require.Zero(t, converted.GetF().Args[0].Typ.Scale)
+	}
+}
+
+func TestConvertTzPreparedStringPrecision(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	param, err := (&baseBinder{}).baseBindParam(&tree.ParamExpr{}, 0, false)
+	require.NoError(t, err)
+	params := vector.NewVec(types.T_text.ToType())
+	defer params.Free(proc.Mp())
+	require.NoError(t, vector.AppendBytes(params, []byte("2024-01-02 03:04:05.123456"), false, proc.Mp()))
+	proc.SetPrepareParams(params)
+	defer proc.SetPrepareParams(nil)
+
+	converted, err := BindFuncExprImplByPlanExpr(t.Context(), "convert_tz", []*Expr{
+		param, makePlan2StringConstExprWithType("+00:00"), makePlan2StringConstExprWithType("+08:00"),
+	})
+	require.NoError(t, err)
+	require.Equal(t, int32(MaxFsp), converted.Typ.Scale)
+	require.Equal(t, int32(MaxFsp), converted.GetF().Args[0].Typ.Scale)
+	charType := types.T_varchar.ToType()
+	result, err := appendExplicitCastBeforeExpr(t.Context(), converted, makePlan2Type(&charType))
+	require.NoError(t, err)
+	executor, err := colexec.NewExpressionExecutor(proc, result)
+	require.NoError(t, err)
+	defer executor.Free()
+	out, err := executor.Eval(proc, []*batch.Batch{batch.EmptyForConstFoldBatch}, nil)
+	require.NoError(t, err)
+	require.False(t, out.IsNull(0))
+	require.Equal(t, "2024-01-02 11:04:05.123456", out.GetStringAt(0))
+}
+
+func TestConvertTzMixedTemporalComparisons(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	proc.GetSessionInfo().TimeZone = time.UTC
+	const whole = "2024-01-02 03:04:05"
+	const fractional = whole + ".123456"
+	datetime, err := types.ParseDatetime(fractional, 6)
+	require.NoError(t, err)
+	timestamp, err := types.ParseTimestamp(time.UTC, whole, 0)
+	require.NoError(t, err)
+
+	tsType := types.T_timestamp.ToTypeWithScale(0)
+	dtType := types.T_datetime.ToTypeWithScale(6)
+	input := batch.NewWithSize(2)
+	defer input.Clean(proc.Mp())
+	input.SetRowCount(3)
+	input.Vecs[0] = vector.NewVec(tsType)
+	input.Vecs[1] = vector.NewVec(dtType)
+	for row, value := range []types.Datetime{datetime, timestamp.ToDatetime(time.UTC), 0} {
+		require.NoError(t, vector.AppendFixed(input.Vecs[0], timestamp, row == 2, proc.Mp()))
+		require.NoError(t, vector.AppendFixed(input.Vecs[1], value, row == 2, proc.Mp()))
+	}
+
+	tsColumn := GetColExpr(makePlan2Type(&tsType), 0, 0)
+	dtColumn := GetColExpr(makePlan2Type(&dtType), 0, 1)
+	tsConstant := MakePlan2TimestampConstExprWithType(int64(timestamp))
+	tsConstant.Typ.Scale = 0
+	dtConstant, err := BindFuncExprImplByPlanExpr(t.Context(), "convert_tz", []*Expr{
+		makePlan2StringConstExprWithType(fractional),
+		makePlan2StringConstExprWithType("+00:00"), makePlan2StringConstExprWithType("+00:00"),
+	})
+	require.NoError(t, err)
+
+	for _, operands := range []struct {
+		name string
+		ts   *Expr
+		dt   *Expr
+	}{
+		{"timestamp column", tsColumn, dtConstant},
+		{"datetime column", tsConstant, dtColumn},
+		{"two columns", tsColumn, dtColumn},
+		{"two constants", tsConstant, dtConstant},
+	} {
+		for _, op := range []struct {
+			name    string
+			tsFirst bool
+			dtFirst bool
+		}{
+			{"=", false, false}, {"<>", true, true}, {"!=", true, true},
+			{"<", true, false}, {"<=", true, false}, {">", false, true}, {">=", false, true},
+			{"<=>", false, false},
+		} {
+			for _, order := range []struct {
+				left, right *Expr
+				want        bool
+			}{
+				{operands.ts, operands.dt, op.tsFirst},
+				{operands.dt, operands.ts, op.dtFirst},
+			} {
+				t.Run(fmt.Sprintf("%s/%s/%s first", operands.name, op.name, types.T(order.left.Typ.Id)), func(t *testing.T) {
+					predicate, err := BindFuncExprImplByPlanExpr(t.Context(), op.name, []*Expr{order.left, order.right})
+					require.NoError(t, err)
+					args := predicate.GetF().Args
+					tsArg, dtArg := args[0], args[1]
+					if order.left == operands.dt {
+						tsArg, dtArg = dtArg, tsArg
+					}
+					if operands.name == "datetime column" {
+						require.Same(t, dtColumn, dtArg)
+						require.Equal(t, int32(6), tsArg.Typ.Scale)
+					} else {
+						require.Same(t, operands.ts, tsArg)
+						require.Equal(t, int32(types.T_timestamp), dtArg.Typ.Id)
+						require.Equal(t, int32(6), dtArg.Typ.Scale)
+					}
+					if operands.name == "timestamp column" && op.name == "=" {
+						require.True(t, serializedIndexComparisonUsable(predicate.GetF(), tsColumn.Typ))
+					}
+					executor, err := colexec.NewExpressionExecutor(proc, predicate)
+					require.NoError(t, err)
+					defer executor.Free()
+					out, err := executor.Eval(proc, []*batch.Batch{input}, nil)
+					require.NoError(t, err)
+					require.False(t, out.IsNull(0))
+					require.Equal(t, order.want, vector.GetFixedAtWithTypeCheck[bool](out, 0))
+					if op.name == "<=>" && operands.name == "two columns" {
+						require.False(t, out.IsNull(1))
+						require.True(t, vector.GetFixedAtWithTypeCheck[bool](out, 1))
+						require.False(t, out.IsNull(2))
+						require.True(t, vector.GetFixedAtWithTypeCheck[bool](out, 2))
+					}
+					if op.name == "<=>" && operands.name == "datetime column" {
+						require.False(t, out.IsNull(2))
+						require.False(t, vector.GetFixedAtWithTypeCheck[bool](out, 2))
+					}
+				})
+			}
 		}
 	}
 }

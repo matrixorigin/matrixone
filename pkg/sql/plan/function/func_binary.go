@@ -1279,13 +1279,17 @@ func ConvertTz(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc
 		toLoc = convertTimezone(string(toTz), resultIsDatetime)
 	}
 
+	maxNanos := 0
+	if resultIsDatetime {
+		maxNanos = 999999000
+	}
 	var maxStartTime, maxEndTime, minStartTime, minEndTime time.Time
 	if ivecs[1].IsConst() && fromLoc != nil {
-		maxStartTime = time.Date(9999, 12, 31, 23, 59, 59, 0, fromLoc)
+		maxStartTime = time.Date(9999, 12, 31, 23, 59, 59, maxNanos, fromLoc)
 		minStartTime = time.Date(1, 1, 1, 0, 0, 0, 0, fromLoc)
 	}
 	if ivecs[2].IsConst() && toLoc != nil {
-		maxEndTime = time.Date(9999, 12, 31, 23, 59, 59, 0, toLoc)
+		maxEndTime = time.Date(9999, 12, 31, 23, 59, 59, maxNanos, toLoc)
 		minEndTime = time.Date(1, 1, 1, 0, 0, 0, 0, toLoc)
 	}
 
@@ -1313,11 +1317,11 @@ func ConvertTz(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc
 			continue
 		}
 		if !ivecs[1].IsConst() {
-			maxStartTime = time.Date(9999, 12, 31, 23, 59, 59, 0, fromLoc)
+			maxStartTime = time.Date(9999, 12, 31, 23, 59, 59, maxNanos, fromLoc)
 			minStartTime = time.Date(1, 1, 1, 0, 0, 0, 0, fromLoc)
 		}
 		if !ivecs[2].IsConst() {
-			maxEndTime = time.Date(9999, 12, 31, 23, 59, 59, 0, toLoc)
+			maxEndTime = time.Date(9999, 12, 31, 23, 59, 59, maxNanos, toLoc)
 			minEndTime = time.Date(1, 1, 1, 0, 0, 0, 0, toLoc)
 		}
 
@@ -1354,13 +1358,16 @@ func convertTimezone(tz string, strictOffset bool) *time.Location {
 	if !found || strings.Contains(minutePart, ":") {
 		return nil
 	}
+	if strictOffset && (!isAllDigits(hourPart[1:]) || !isAllDigits(minutePart)) {
+		return nil
+	}
 	hours, err := strconv.Atoi(hourPart)
 	if err != nil || hours < -13 || hours > 14 {
 		return nil
 	}
 	minutes, err := strconv.Atoi(minutePart)
 	// VARCHAR result plans retain the offset parsing used when they were stored.
-	if err != nil || (strictOffset && (minutes < 0 || minutes > 59 || (hours == 14 && minutes != 0))) {
+	if err != nil || (strictOffset && (minutes > 59 || (hours == 14 && minutes != 0))) {
 		return nil
 	}
 	if tz[0] == '-' {

@@ -2781,19 +2781,64 @@ func TestConvertTzLegacyVarcharResult(t *testing.T) {
 	defer proc.Free()
 	dt, err := types.ParseDatetime("2024-01-02 03:04:05.987654", 6)
 	require.NoError(t, err)
+	lastSecond, err := types.ParseDatetime("9999-12-31 23:59:59.500000", 6)
+	require.NoError(t, err)
 	inputs := []FunctionTestInput{
-		NewFunctionTestInput(types.T_datetime.ToTypeWithScale(6), []types.Datetime{dt, dt, types.ZeroDatetime}, nil),
+		NewFunctionTestInput(types.T_datetime.ToTypeWithScale(6), []types.Datetime{dt, dt, types.ZeroDatetime, lastSecond}, nil),
 		NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"+00:00"}, nil),
-		NewFunctionTestInput(types.T_varchar.ToType(), []string{"+08:00", "+14:01", "+08:00"}, nil),
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{"+08:00", "+14:01", "+08:00", "-01:00"}, nil),
 	}
 	expect := NewFunctionTestResult(types.T_varchar.ToType(), false,
-		[]string{"2024-01-02 11:04:05", "2024-01-02 17:05:05", ""}, []bool{false, false, true})
+		[]string{"2024-01-02 11:04:05", "2024-01-02 17:05:05", "", "9999-12-31 23:59:59"}, []bool{false, false, true, false})
 	testCase := NewFunctionTestCase(proc, inputs, expect, ConvertTz)
-	succeed, info := testCase.Run()
+	succeed, info := testCase.RunAndFree()
 	require.True(t, succeed, info)
 }
 
+func TestConvertTzLastSecondAndSignedMinutes(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	const input = "9999-12-31 23:59:59.500000"
+	dt, err := types.ParseDatetime(input, 6)
+	require.NoError(t, err)
+	shifted, err := types.ParseDatetime("9999-12-31 22:59:59.500000", 6)
+	require.NoError(t, err)
+
+	datetimeType := types.T_datetime.ToTypeWithScale(6)
+	zoneType := types.T_varchar.ToType()
+	for _, tc := range []struct {
+		offset string
+		value  types.Datetime
+		isNull bool
+	}{
+		{"-01:00", shifted, false},
+		{"+01:00", dt, false},
+		{"+05:+30", 0, true},
+		{"-05:+30", 0, true},
+		{"+05:-00", 0, true},
+	} {
+		t.Run(tc.offset, func(t *testing.T) {
+			for _, constant := range []bool{true, false} {
+				zoneInput := NewFunctionTestInput
+				if constant {
+					zoneInput = NewFunctionTestConstInput
+				}
+				inputs := []FunctionTestInput{
+					NewFunctionTestInput(datetimeType, []types.Datetime{dt}, nil),
+					zoneInput(zoneType, []string{"+00:00"}, nil),
+					zoneInput(zoneType, []string{tc.offset}, nil),
+				}
+				expected := NewFunctionTestResult(datetimeType, false, []types.Datetime{tc.value}, []bool{tc.isNull})
+				testCase := NewFunctionTestCase(proc, inputs, expected, ConvertTz)
+				ok, info := testCase.RunAndFree()
+				require.True(t, ok, "constant zones = %t: %s", constant, info)
+			}
+		})
+	}
+}
+
 func TestConvertTzOffsetBounds(t *testing.T) {
+	require.NotNil(t, convertTimezone("+05:+30", false), "legacy plans accept signed minutes")
 	for _, tc := range []struct {
 		offset  string
 		minutes int

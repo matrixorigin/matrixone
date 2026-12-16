@@ -23,10 +23,6 @@ func comparisonTypeCastRule(left, right types.Type) (bool, types.Type, types.Typ
 	if isDatetimeTimestampComparison(left, right) {
 		return false, left, right
 	}
-	return enumNumericComparisonCastRule(left, right)
-}
-
-func enumNumericComparisonCastRule(left, right types.Type) (bool, types.Type, types.Type) {
 	// MySQL compares an ENUM ordinal with DECIMAL through DOUBLE. This is
 	// separate from explicit integer casts and from arithmetic result typing.
 	if (left.Oid == types.T_enum && right.Oid.IsDecimal()) ||
@@ -66,18 +62,10 @@ func decimalComparisonTarget(targets, inputs []types.Type) (types.Type, bool) {
 // equalityTypeCheck keeps equality and null-safe equality in a common physical
 // domain. Raising only scale can overflow the old coefficient representation.
 func equalityTypeCheck(_ []overload, inputs []types.Type) checkResult {
-	return comparisonEqualityTypeCheck(inputs, comparisonTypeCastRule)
-}
-
-func nullSafeEqualityTypeCheck(_ []overload, inputs []types.Type) checkResult {
-	return comparisonEqualityTypeCheck(inputs, enumNumericComparisonCastRule)
-}
-
-func comparisonEqualityTypeCheck(inputs []types.Type, castRule func(types.Type, types.Type) (bool, types.Type, types.Type)) checkResult {
 	if len(inputs) != 2 {
 		return newCheckResultWithFailure(failedFunctionParametersWrong)
 	}
-	hasCast, left, right := castRule(inputs[0], inputs[1])
+	hasCast, left, right := comparisonTypeCastRule(inputs[0], inputs[1])
 	if !equalAndNotEqualOperatorSupports(left, right) {
 		return newCheckResultWithFailure(failedFunctionParametersWrong)
 	}
@@ -126,7 +114,7 @@ var supportedOperators = []FuncNew{
 		functionId: NULL_SAFE_EQUAL,
 		class:      plan.Function_PRODUCE_NO_NULL,
 		layout:     COMPARISON_OPERATOR,
-		checkFn:    nullSafeEqualityTypeCheck,
+		checkFn:    equalityTypeCheck,
 
 		Overloads: []overload{
 			{
