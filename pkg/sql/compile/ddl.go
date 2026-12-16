@@ -4378,7 +4378,11 @@ func sequenceBatch[T constraints.Integer](proc *process.Process, typ types.Type,
 		if opts.start == nil {
 			start = last
 		} else {
-			// ALTER START may move forward only in the direction of the new step.
+			// Validate the requested position before the direction rule can
+			// hide an out-of-bounds START. The effective position must fit too.
+			if err := validateSequenceBounds(ctx, minv, maxv, start); err != nil {
+				return nil, err
+			}
 			if incr > 0 {
 				start = max(last, start)
 			} else {

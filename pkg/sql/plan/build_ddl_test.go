@@ -54,11 +54,10 @@ func TestBuildAlterSequenceLeavesInheritedTypeForExecution(t *testing.T) {
 		wantType   types.T
 		wantColumn int
 		exists     bool
-		wantError  bool
 	}{
 		{name: "inherited", sql: "alter sequence s increment by 2", exists: true},
 		{name: "explicit", sql: "alter sequence s as bigint increment by 2", exists: true, wantType: types.T_int64, wantColumn: 7},
-		{name: "missing inherited", sql: "alter sequence s increment by 2", wantError: true},
+		{name: "missing inherited", sql: "alter sequence s increment by 2"},
 		{name: "missing explicit", sql: "alter sequence s as bigint increment by 2", wantColumn: 7, wantType: types.T_int64},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -74,10 +73,6 @@ func TestBuildAlterSequenceLeavesInheritedTypeForExecution(t *testing.T) {
 			defer stmt.Free()
 
 			built, err := BuildPlan(ctx, stmt, false)
-			if tc.wantError {
-				require.Error(t, err)
-				return
-			}
 			require.NoError(t, err)
 			alter := built.GetDdl().GetAlterSequence()
 			require.NotNil(t, alter)

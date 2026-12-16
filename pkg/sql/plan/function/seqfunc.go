@@ -446,18 +446,12 @@ func setval(tblname, setnum string, iscalled bool, proc *process.Process, txn cl
 func checkedSequenceValue[T constraints.Integer](ctx context.Context, input string, minv, maxv T) (string, error) {
 	if ^T(0) < 0 { // signed sequence, even if both bounds are positive
 		v, err := strconv.ParseInt(input, 10, 64)
-		if err != nil {
-			return "", err
-		}
-		if v >= int64(minv) && v <= int64(maxv) {
+		if err == nil && v >= int64(minv) && v <= int64(maxv) {
 			return strconv.FormatInt(v, 10), nil
 		}
 	} else {
 		v, err := strconv.ParseUint(input, 10, 64)
-		if err != nil {
-			return "", err
-		}
-		if v >= uint64(minv) && v <= uint64(maxv) {
+		if err == nil && v >= uint64(minv) && v <= uint64(maxv) {
 			return strconv.FormatUint(v, 10), nil
 		}
 	}

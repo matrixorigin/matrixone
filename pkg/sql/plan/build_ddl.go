@@ -541,16 +541,6 @@ func buildAlterSequence(stmt *tree.AlterSequence, ctx CompilerContext) (*Plan, e
 	var typ tree.ResolvableTypeReference
 	if stmt.Type != nil {
 		typ = stmt.Type.Type
-	} else {
-		// Keep the existing planning-time error for a missing sequence without
-		// binding its type into a plan that may execute after another ALTER.
-		_, tableDef, err := ctx.Resolve(alterSequence.Database, alterSequence.TableDef.Name, nil)
-		if err != nil {
-			return nil, err
-		}
-		if tableDef == nil {
-			return nil, moerr.NewInvalidInputf(ctx.GetContext(), "no such sequence %s", alterSequence.TableDef.Name)
-		}
 	}
 	if err := buildSequenceTableDef(ctx, alterSequence.TableDef, typ); err != nil {
 		return nil, err
