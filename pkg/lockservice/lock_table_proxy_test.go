@@ -127,10 +127,14 @@ func TestProxySharedLockFollowers(t *testing.T) {
 		for _, tc := range []struct {
 			name                   string
 			leaderErr, followerErr error
+			rejected               bool
 		}{
-			{"grant", nil, nil},
-			{"remote error", remoteErr, remoteErr},
-			{"leader fenced", fence, ErrLockTableBindChanged},
+			{"grant", nil, nil, false},
+			{"remote error", remoteErr, remoteErr, false},
+			{"leader fenced", fence, ErrLockTableBindChanged, true},
+			{"leader canceled before enqueue", context.Canceled, errSharedLockRetry, true},
+			{"leader deadline before enqueue", context.DeadlineExceeded, errSharedLockRetry, true},
+			{"delivery unknown", context.Canceled, context.Canceled, false},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				bind := pb.LockTable{Table: 1, ServiceID: "remote", Valid: true, Version: 1}
@@ -216,6 +220,7 @@ func TestProxySharedLockFollowers(t *testing.T) {
 				intact := ops != nil && len(ops.txns) == 2 && ops.txns[0] == first && ops.txns[1] == live
 				proxy.mu.Unlock()
 				require.True(t, intact, "only the leader and surviving follower may receive the grant")
+				ops.rejected.Store(tc.rejected)
 				close(remote.release)
 				require.ErrorIs(t, <-leader, tc.leaderErr)
 				followerErr := <-survivor

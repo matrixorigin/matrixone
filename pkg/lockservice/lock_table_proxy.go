@@ -434,6 +434,8 @@ func (lp *localLockTableProxy) close(reason closeReason) {
 	lp.remote.close(reason)
 }
 
+var errSharedLockRetry = moerr.NewTxnNeedRetryNoCtx()
+
 type sharedOps struct {
 	// Published before the leader refreshes the binding. Followers can check
 	// admission without taking the leader's transaction mutex.
@@ -449,16 +451,22 @@ func (s *sharedOps) done(
 	err error,
 	logger *log.MOLogger,
 ) {
+	// A confirmed rejection lets other transactions retry independently.
+	// An uncertain send must never be converted into a retry.
+	followerErr := err
+	switch {
+	case moerr.IsLockTableBindChangedForFencedTxn(err):
+		followerErr = ErrLockTableBindChanged
+	case (err == context.Canceled || err == context.DeadlineExceeded) && s.rejected.Load():
+		followerErr = errSharedLockRetry
+	}
 	kept := 0
 	for idx, w := range s.waiters {
 		retain := err == nil
 		if w != nil {
 			waiterErr := err
-			// A shared operation's leader may be fenced while other transactions
-			// remain valid. The fence applies to every call by the leader's transaction.
-			if moerr.IsLockTableBindChangedForFencedTxn(waiterErr) &&
-				s.txns[idx] != s.txns[0] {
-				waiterErr = ErrLockTableBindChanged
+			if s.txns[idx] != s.txns[0] {
+				waiterErr = followerErr
 			}
 			// Cancellation may win before the waiting goroutine can
 			// reacquire its transaction mutex to unlink itself.
