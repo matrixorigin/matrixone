@@ -153,7 +153,7 @@ func (c *cluster) prepareTemplateLocked() *clusterTemplate {
 		}
 		if err != nil {
 			t.release()
-			c.logTemplate("template-apply", err)
+			c.logTestSetup("template-apply", 0, err)
 			return nil
 		}
 		c.applyTemplateIdentityLocked(meta)
@@ -271,7 +271,7 @@ func (c *cluster) snapshotTemplateLocked(t *clusterTemplate) error {
 		_ = os.RemoveAll(staging)
 	}
 	// The template is optional; the stopped cluster itself is intact.
-	c.logTemplate("template-publish", err)
+	c.logTestSetup("template-publish", 0, err)
 	return nil
 }
 
@@ -372,16 +372,6 @@ func onlyGeneratedConfigs(dir string) bool {
 		}
 	}
 	return true
-}
-
-// logTemplate reports a template event through the setup log and, on error,
-// the reason on its own line: the setup summary keeps only the status.
-func (c *cluster) logTemplate(phase string, err error) {
-	c.logTestSetup(phase, 0, err)
-	if err != nil && c.options.testing {
-		fmt.Fprintf(os.Stderr, "MO_UT_TEMPLATE cluster_id=%d pid=%d phase=%s error=%q\n",
-			c.id, os.Getpid(), phase, err.Error())
-	}
 }
 
 // removeCopiedData removes everything but the generated top-level configs.

@@ -2463,8 +2463,6 @@ func TestClusterTemplateDirIsPerRunAndRemovedOnExit(t *testing.T) {
 			t.Parallel()
 			script := `source ./run_ut.sh UT
 function logger() { echo "logger $*"; }
-# The run_ut.sh that runs this test exports its own template directory.
-unset MO_EMBED_CLUSTER_TEMPLATE_DIR
 TMPDIR=$CASE_DIR prepare_cluster_templates
 echo "dir=${MO_EMBED_CLUSTER_TEMPLATE_DIR:-}"
 if [[ -n "${MO_EMBED_CLUSTER_TEMPLATE_DIR:-}" ]]; then

@@ -29,10 +29,6 @@ import (
 )
 
 func TestBasicClusterTemplate(t *testing.T) {
-	// Tests in this process may leave a shared fixture idle; this test needs
-	// the only complete cluster in the process.
-	require.NoError(t, CloseBaseClusterTests())
-	require.NoError(t, CloseSingleCNBaseClusterTests())
 	t.Setenv(ClusterTemplateDirEnv, t.TempDir())
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
