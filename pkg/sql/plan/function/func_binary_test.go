@@ -622,6 +622,40 @@ func TestCeil(t *testing.T) {
 	}
 }
 
+func TestCeilDecimal128RequestedScale(t *testing.T) {
+	decimalType := types.New(types.T_decimal128, 38, 20)
+	for _, tc := range []struct {
+		name   string
+		input  string
+		digits int64
+		floor  bool
+		want   string
+	}{
+		{name: "ceil positive above decimal128 digits", input: "1.00000000000000000001", digits: 40, want: "1.00000000000000000001"},
+		{name: "ceil negative above decimal128 digits", input: "-1.00000000000000000001", digits: 40, want: "-1.00000000000000000001"},
+		{name: "ceil positive at decimal128 digits", input: "1.00000000000000000001", digits: 39, want: "1.00000000000000000001"},
+		{name: "ceil negative at decimal128 digits", input: "-1.00000000000000000001", digits: 39, want: "-1.00000000000000000001"},
+		{name: "floor positive above decimal128 digits", input: "1.00000000000000000001", digits: 40, floor: true, want: "1.00000000000000000001"},
+		{name: "floor negative above decimal128 digits", input: "-1.00000000000000000001", digits: 40, floor: true, want: "-1.00000000000000000001"},
+		{name: "ceil positive lower scale", input: "1.00000000000000000001", digits: 19, want: "1.00000000000000000010"},
+		{name: "ceil negative lower scale", input: "-1.00000000000000000001", digits: 19, want: "-1.00000000000000000000"},
+		{name: "floor positive lower scale", input: "1.00000000000000000001", digits: 19, floor: true, want: "1.00000000000000000000"},
+		{name: "floor negative lower scale", input: "-1.00000000000000000001", digits: 19, floor: true, want: "-1.00000000000000000010"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			input, err := types.ParseDecimal128(tc.input, decimalType.Width, decimalType.Scale)
+			require.NoError(t, err)
+			want, err := types.ParseDecimal128(tc.want, decimalType.Width, decimalType.Scale)
+			require.NoError(t, err)
+			got := ceilDecimal128(input, tc.digits, decimalType.Scale, false)
+			if tc.floor {
+				got = floorDecimal128(input, tc.digits, decimalType.Scale, false)
+			}
+			require.Equal(t, want, got)
+		})
+	}
+}
+
 func TestCeilFloorDecimal128Int64Boundaries(t *testing.T) {
 	proc := newMemoryFunctionTestProcess(t)
 	t.Cleanup(func() { proc.Free(); require.Zero(t, proc.Mp().CurrNB()) })

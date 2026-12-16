@@ -279,7 +279,7 @@ func ceilDecimal64(x types.Decimal64, digits int64, scale int32, isConst bool) t
 
 func ceilDecimal128(x types.Decimal128, digits int64, scale int32, isConst bool) types.Decimal128 {
 	if digits > 39 {
-		digits = 19
+		digits = 39
 	}
 	if digits < -38 {
 		digits = -38
