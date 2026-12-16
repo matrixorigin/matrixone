@@ -30,6 +30,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/fileservice/fscache"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
+	"github.com/matrixorigin/matrixone/pkg/perfcounter"
 	"go.uber.org/zap"
 )
 
@@ -97,20 +98,18 @@ func (d *validatedVectorCacheData) Release() {
 	d.data.Release()
 }
 
-func (d *validatedVectorCacheData) CommitCacheReservation() {
+func (d *validatedVectorCacheData) CacheReservationBytes() int64 {
 	if reserved, ok := d.data.(fscache.DataCacheReservation); ok {
-		reserved.CommitCacheReservation()
+		return reserved.CacheReservationBytes()
 	}
+	return 0
 }
 
-func (d *validatedVectorCacheData) CacheReservationPending() bool {
-	switch reserved := d.data.(type) {
-	case fscache.DataCachePendingReservation:
-		return reserved.CacheReservationPending()
-	case fscache.DataCacheReservation:
-		return true
+func (d *validatedVectorCacheData) ClaimCacheReservation() int64 {
+	if reserved, ok := d.data.(fscache.DataCacheReservation); ok {
+		return reserved.ClaimCacheReservation()
 	}
-	return false
+	return 0
 }
 
 func (d *validatedVectorCacheData) CacheAdmissionAllowed(owner *fscache.DataOwner) bool {
@@ -173,7 +172,13 @@ func constructorFactory(size int64, algo uint8) CacheConstructor {
 		}
 
 		decompressedData := allocator.AllocateCacheDataWithHint(ctx, int(size), malloc.NoClear)
+		reads := perfcounter.ScanReads(ctx)
+		started := reads.Start()
 		bs, err := compress.Decompress(data, decompressedData.Bytes(), compress.Lz4)
+		reads.End(perfcounter.DecompressNS, started)
+		if err == nil {
+			reads.Add(perfcounter.DecompressedBytes, int64(len(bs)))
+		}
 		if err != nil {
 			decompressedData.Release()
 			return

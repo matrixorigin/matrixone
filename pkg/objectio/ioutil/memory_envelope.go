@@ -265,3 +265,130 @@ func (sinker *Sinker) stagedMaterializedBytes() int64 {
 	}
 	return total
 }
+
+func maxSingleRowMaterializedBytes(data *batch.Batch) int64 {
+	if data == nil || data.RowCount() == 0 {
+		return 0
+	}
+	if data.RowCount() == 1 {
+		size := materializedBatchSize(data)
+		if size == math.MaxInt {
+			return math.MaxInt64
+		}
+		return int64(size)
+	}
+	var maxRow int64
+	for row := 0; row < data.RowCount(); row++ {
+		var rowBytes int64
+		for _, v := range data.Vecs {
+			w := v.WindowSize(row, row+1)
+			if w > math.MaxInt64-rowBytes {
+				return math.MaxInt64
+			}
+			rowBytes += w
+		}
+		maxRow = max(maxRow, rowBytes)
+	}
+	return maxRow
+}
+
+// LegacySpillMemoryPeakForSchema bounds the temporary sort/merge buffer and
+// encode/upload scratch needed to spill a synchronous (non-pipeline,
+// non-workspace) run when WithFullMemoryThresholdRuns allows a run to grow
+// beyond bufferBytes. It works both for existing sinkers and for a not-yet-created
+// sinker (stagedBytes == 0), and accounts for an indivisible single row larger
+// than runLimit.
+func LegacySpillMemoryPeakForSchema(
+	attrTypes []types.Type,
+	sortKeyIdx int,
+	stagedBytes int64,
+	bufferBytes int64,
+	runLimit int64,
+	data *batch.Batch,
+) int64 {
+	if runLimit <= 0 || runLimit <= bufferBytes {
+		return 0
+	}
+	payload := stagedBytes
+	if data != nil && data.RowCount() > 0 {
+		added := materializedBatchSize(data)
+		if added == math.MaxInt {
+			return math.MaxInt64
+		}
+		if int64(added) > runLimit-payload {
+			// A run exceeding runLimit spills at runLimit, except an indivisible
+			// single row exceeding runLimit is admitted once and spilled whole.
+			payload = max(runLimit, maxSingleRowMaterializedBytes(data))
+		} else {
+			payload += int64(added)
+		}
+	}
+	if payload <= bufferBytes {
+		return 0
+	}
+	columns := int64(len(attrTypes))
+	if payload > int64(math.MaxInt)/4 || columns > math.MaxInt64/(objectio.BlockMaxRows*128) {
+		return math.MaxInt64
+	}
+	maxBlockBytes := payload
+	allFixed := true
+	var fixedRow int64
+	for _, typ := range attrTypes {
+		if typ.IsVarlen() {
+			allFixed = false
+			break
+		}
+		fixedRow += int64(typ.TypeSize())
+	}
+	if allFixed && fixedRow > 0 {
+		maxBlockBytes = min(payload, int64(objectio.BlockMaxRows)*fixedRow)
+	}
+	var sortMergePeak int64
+	if sortKeyIdx >= 0 {
+		// trySortInMemoryStaged shuffles one staged batch (<= bufferBytes) at a time;
+		// trySpillMergeSortStreaming fills one reusable BlockMaxRows output buffer (<= maxBlockBytes).
+		// 2x GrowthAllocation covers old+new backing during power-of-two vector growth.
+		bufPayload := max(maxBlockBytes, min(payload, bufferBytes))
+		growth := mpool.GrowthAllocation(0, min(bufPayload, int64(mpool.CapLimit)))
+		if growth > math.MaxInt64/2 {
+			return math.MaxInt64
+		}
+		sortMergePeak = 2 * growth
+	}
+	encodedBlock, compressedBlock, _ := ioEncodingBound(maxBlockBytes, columns)
+	_, compressedRun, metadataRun := ioEncodingBound(payload, columns)
+	parts := []int64{
+		sortMergePeak,
+		roundedPowerOfTwo(compressedRun),
+		encodedBlock,
+		roundedPowerOfTwo(compressedBlock),
+		metadataRun,
+	}
+	var total int64
+	for _, part := range parts {
+		if part < 0 || total > math.MaxInt64-part {
+			return math.MaxInt64
+		}
+		total += part
+	}
+	return total
+}
+
+// LegacySpillMemoryPeak bounds the temporary sort/merge buffer and encode/upload
+// scratch needed to spill a synchronous (non-pipeline, non-workspace) run when
+// WithFullMemoryThresholdRuns allows a run to grow beyond bufferBytes.
+// Passing data != nil predicts the peak if data is appended to this sinker;
+// passing nil reports the peak for currently staged data.
+func (sinker *Sinker) LegacySpillMemoryPeak(data *batch.Batch) int64 {
+	if sinker.workspace != nil || sinker.pipe.enabled || !sinker.config.fullMemoryThresholdRuns {
+		return 0
+	}
+	return LegacySpillMemoryPeakForSchema(
+		sinker.schema.attrTypes,
+		sinker.schema.sortKeyIdx,
+		int64(sinker.staged.inMemorySize),
+		sinker.config.bufferBytes,
+		int64(sinker.runSizeLimit()),
+		data,
+	)
+}

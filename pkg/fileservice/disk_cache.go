@@ -20,6 +20,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"hash/maphash"
 	"io"
 	"io/fs"
 	"os"
@@ -39,6 +40,17 @@ import (
 	metric "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
 )
 
+const diskCachePathShards = 256
+
+type diskCachePathShard struct {
+	mu                 sync.Mutex
+	cond               sync.Cond
+	m                  map[string]*diskCachePathUpdate
+	readGenerations    map[string]diskCachePathReadGeneration
+	nextReadGeneration uint64
+	_                  [56]byte // pad to 128B to avoid false sharing across adjacent shards
+}
+
 type DiskCache struct {
 	reads                *cacheReads
 	downloads            diskCacheDownloads
@@ -50,12 +62,8 @@ type DiskCache struct {
 	cacheDataAllocator CacheDataAllocator
 	perfCounterSets    []*perfcounter.CounterSet
 
-	updatingPaths struct {
-		*sync.Cond
-		m                  map[string]*diskCachePathUpdate
-		readGenerations    map[string]diskCachePathReadGeneration
-		nextReadGeneration uint64
-	}
+	updatingPathSeed maphash.Seed
+	updatingPaths    [diskCachePathShards]diskCachePathShard
 
 	cache        *lrucache.Cache[string, struct{}]
 	capacityFunc fscache.CapacityFunc
@@ -205,9 +213,10 @@ func newDiskCacheWithDownloadWait(
 	)
 	ret.cache = cache
 	ret.downloadContext, ret.cancelDownloads = context.WithCancel(context.Background())
-	ret.updatingPaths.Cond = sync.NewCond(new(sync.Mutex))
-	ret.updatingPaths.m = make(map[string]*diskCachePathUpdate)
-	ret.updatingPaths.readGenerations = make(map[string]diskCachePathReadGeneration)
+	ret.updatingPathSeed = maphash.MakeSeed()
+	for i := range ret.updatingPaths {
+		ret.updatingPaths[i].cond.L = &ret.updatingPaths[i].mu
+	}
 	ret.initAsyncUpdates()
 	ret.initWriteFailureState()
 	loadCtx, loadCancel := context.WithCancel(ctx)
@@ -434,6 +443,11 @@ func (d *DiskCache) read(
 		if err != nil {
 			return openedDiskCacheFile{}, false, nil
 		}
+		// A path wait or an open can span Close and directory reuse.
+		if d.async.ctx.Err() != nil {
+			_ = diskFile.Close()
+			return openedDiskCacheFile{}, false, nil
+		}
 		opened = openedDiskCacheFile{
 			file:       diskFile,
 			generation: generation,
@@ -567,15 +581,8 @@ func (d *DiskCache) read(
 			if err != nil {
 				return err, nil
 			}
-			if doneReindex, ok := d.tryStartReadReindex(diskPath, opened.generation); ok {
-				var reindexErr error
-				func() {
-					defer func() { reindexErr = doneReindex() }()
-					d.cache.Set(ctx, diskPath, struct{}{}, fileSize(stat))
-				}()
-				if reindexErr != nil {
-					return reindexErr, nil
-				}
+			if err := d.reindexRead(ctx, diskPath, opened.generation, fileSize(stat)); err != nil {
+				return err, nil
 			}
 		}
 		LogEvent(ctx, str_disk_cache_update_states_end)
@@ -785,6 +792,13 @@ func (d *DiskCache) writeFileWithFinalizeMode(
 				d.releaseAsyncFileFinalizeReservation(diskPath)
 			}
 		}()
+	} else if claimPublication == nil {
+		// The async worker already holds an admission. Synchronous range
+		// and whole-file fills must also finish cleanup before directory reuse.
+		if !d.async.beginForeground() {
+			return false, nil
+		}
+		defer d.async.endForeground()
 	}
 
 	// Register after the admission release so quota recovery and its unlink
@@ -1055,6 +1069,36 @@ func (d *DiskCache) decodeFilePath(diskPath string) (string, error) {
 	return fromOSPath(path), nil
 }
 
+func (d *DiskCache) pathShard(path string) *diskCachePathShard {
+	h := maphash.String(d.updatingPathSeed, path)
+	return &d.updatingPaths[h&(diskCachePathShards-1)]
+}
+
+func (s *diskCachePathShard) setUpdateLocked(path string, update *diskCachePathUpdate) {
+	if s.m == nil {
+		s.m = make(map[string]*diskCachePathUpdate)
+	}
+	s.m[path] = update
+}
+
+func (s *diskCachePathShard) addPathReaderLocked(path string) uint64 {
+	generation, ok := s.readGenerations[path]
+	if !ok {
+		s.nextReadGeneration++
+		generation.id = s.nextReadGeneration
+	}
+	generation.readers++
+	if s.readGenerations == nil {
+		s.readGenerations = make(map[string]diskCachePathReadGeneration)
+	}
+	s.readGenerations[path] = generation
+	return generation.id
+}
+
+func (s *diskCachePathShard) invalidatePathReadsLocked(path string) {
+	delete(s.readGenerations, path)
+}
+
 func (d *DiskCache) startPathReadWithin(
 	ctx context.Context,
 	path string,
@@ -1066,45 +1110,46 @@ func (d *DiskCache) startPathReadWithin(
 ) {
 	LogEvent(ctx, str_disk_cache_wait_update_complete_begin)
 	defer LogEvent(ctx, str_disk_cache_wait_update_complete_end)
-	d.updatingPaths.L.Lock()
-	if d.updatingPaths.m[path] == nil {
+	shard := d.pathShard(path)
+	shard.cond.L.Lock()
+	if shard.m[path] == nil {
 		completed := ctx.Err() == nil
 		if completed {
-			generation = d.addPathReaderLocked(path)
+			generation = shard.addPathReaderLocked(path)
 		}
-		d.updatingPaths.L.Unlock()
+		shard.cond.L.Unlock()
 		if !completed {
 			return 0, false
 		}
 		return generation, true
 	}
 	if timeout <= 0 {
-		d.updatingPaths.L.Unlock()
+		shard.cond.L.Unlock()
 		return 0, false
 	}
 	if deadline.IsZero() {
 		*deadline = time.Now().Add(timeout)
 	}
 	if !time.Now().Before(*deadline) {
-		d.updatingPaths.L.Unlock()
+		shard.cond.L.Unlock()
 		return 0, false
 	}
 	var cancel context.CancelFunc
 	ctx, cancel = context.WithDeadline(ctx, *deadline)
 	defer cancel()
 	stopWakeup := context.AfterFunc(ctx, func() {
-		d.updatingPaths.L.Lock()
-		d.updatingPaths.Broadcast()
-		d.updatingPaths.L.Unlock()
+		shard.cond.L.Lock()
+		shard.cond.Broadcast()
+		shard.cond.L.Unlock()
 	})
-	for d.updatingPaths.m[path] != nil && ctx.Err() == nil {
-		d.updatingPaths.Wait()
+	for shard.m[path] != nil && ctx.Err() == nil {
+		shard.cond.Wait()
 	}
-	completed := d.updatingPaths.m[path] == nil && ctx.Err() == nil
+	completed := shard.m[path] == nil && ctx.Err() == nil
 	if completed {
-		generation = d.addPathReaderLocked(path)
+		generation = shard.addPathReaderLocked(path)
 	}
-	d.updatingPaths.L.Unlock()
+	shard.cond.L.Unlock()
 	stopWakeup()
 	if !completed {
 		return 0, false
@@ -1112,57 +1157,59 @@ func (d *DiskCache) startPathReadWithin(
 	return generation, true
 }
 
-func (d *DiskCache) addPathReaderLocked(path string) uint64 {
-	generation, ok := d.updatingPaths.readGenerations[path]
-	if !ok {
-		d.updatingPaths.nextReadGeneration++
-		generation.id = d.updatingPaths.nextReadGeneration
-	}
-	generation.readers++
-	d.updatingPaths.readGenerations[path] = generation
-	return generation.id
-}
-
 func (d *DiskCache) finishPathRead(
 	path string,
 	generationID uint64,
 ) {
-	d.updatingPaths.L.Lock()
-	if generation, ok := d.updatingPaths.readGenerations[path]; ok && generation.id == generationID {
+	shard := d.pathShard(path)
+	shard.cond.L.Lock()
+	if generation, ok := shard.readGenerations[path]; ok && generation.id == generationID {
 		generation.readers--
 		if generation.readers == 0 {
-			delete(d.updatingPaths.readGenerations, path)
+			delete(shard.readGenerations, path)
 		} else {
-			d.updatingPaths.readGenerations[path] = generation
+			shard.readGenerations[path] = generation
 		}
 	}
-	d.updatingPaths.L.Unlock()
+	shard.cond.L.Unlock()
 }
 
-func (d *DiskCache) invalidatePathReadsLocked(path string) {
-	delete(d.updatingPaths.readGenerations, path)
+// Reindexing can inherit an eviction or deletion. Release ownership
+// before calling the reader's decoder or stream destination.
+func (d *DiskCache) reindexRead(ctx context.Context, path string, generation uint64, size int64) (err error) {
+	if !d.async.beginForeground() {
+		return nil
+	}
+	defer d.async.endForeground()
+	if done, ok := d.tryStartReadReindex(path, generation); ok {
+		defer func() { err = done() }()
+		d.cache.Set(ctx, path, struct{}{}, size)
+	}
+	return nil
 }
 
 func (d *DiskCache) tryStartReadReindex(
 	path string,
 	generationID uint64,
 ) (done func() error, ok bool) {
-	d.updatingPaths.L.Lock()
-	generation, generationOK := d.updatingPaths.readGenerations[path]
-	if !generationOK || generation.id != generationID || d.updatingPaths.m[path] != nil {
-		d.updatingPaths.L.Unlock()
+	shard := d.pathShard(path)
+	shard.cond.L.Lock()
+	generation, generationOK := shard.readGenerations[path]
+	if !generationOK || generation.id != generationID || shard.m[path] != nil {
+		shard.cond.L.Unlock()
 		return nil, false
 	}
 	update := new(diskCachePathUpdate)
-	d.updatingPaths.m[path] = update
-	d.updatingPaths.L.Unlock()
+	shard.setUpdateLocked(path, update)
+	shard.cond.L.Unlock()
 	return d.newPathUpdateDone(path, update, nil), true
 }
 
 func (d *DiskCache) isUpdating(path string) bool {
-	d.updatingPaths.L.Lock()
-	defer d.updatingPaths.L.Unlock()
-	return d.updatingPaths.m[path] != nil
+	shard := d.pathShard(path)
+	shard.cond.L.Lock()
+	defer shard.cond.L.Unlock()
+	return shard.m[path] != nil
 }
 
 func (d *DiskCache) startUpdate(path string) (done func()) {
@@ -1185,29 +1232,30 @@ func (d *DiskCache) startUpdateWithCleanupContext(
 	path string,
 	cleanup func() error,
 ) (done func() error, err error) {
-	d.updatingPaths.L.Lock()
+	shard := d.pathShard(path)
+	shard.cond.L.Lock()
 	var stopWakeup func() bool
-	if d.updatingPaths.m[path] != nil {
+	if shard.m[path] != nil {
 		stopWakeup = context.AfterFunc(ctx, func() {
-			d.updatingPaths.L.Lock()
-			d.updatingPaths.Broadcast()
-			d.updatingPaths.L.Unlock()
+			shard.cond.L.Lock()
+			shard.cond.Broadcast()
+			shard.cond.L.Unlock()
 		})
 	}
-	for d.updatingPaths.m[path] != nil && ctx.Err() == nil {
-		d.updatingPaths.Wait()
+	for shard.m[path] != nil && ctx.Err() == nil {
+		shard.cond.Wait()
 	}
 	if err := ctx.Err(); err != nil {
-		d.updatingPaths.L.Unlock()
+		shard.cond.L.Unlock()
 		if stopWakeup != nil {
 			stopWakeup()
 		}
 		return nil, err
 	}
-	d.invalidatePathReadsLocked(path)
+	shard.invalidatePathReadsLocked(path)
 	update := new(diskCachePathUpdate)
-	d.updatingPaths.m[path] = update
-	d.updatingPaths.L.Unlock()
+	shard.setUpdateLocked(path, update)
+	shard.cond.L.Unlock()
 	if stopWakeup != nil {
 		stopWakeup()
 	}
@@ -1218,15 +1266,16 @@ func (d *DiskCache) tryStartUpdateWithCleanup(
 	path string,
 	cleanup func() error,
 ) (done func() error, ok bool) {
-	d.updatingPaths.L.Lock()
-	if d.updatingPaths.m[path] != nil {
-		d.updatingPaths.L.Unlock()
+	shard := d.pathShard(path)
+	shard.cond.L.Lock()
+	if shard.m[path] != nil {
+		shard.cond.L.Unlock()
 		return nil, false
 	}
-	d.invalidatePathReadsLocked(path)
+	shard.invalidatePathReadsLocked(path)
 	update := new(diskCachePathUpdate)
-	d.updatingPaths.m[path] = update
-	d.updatingPaths.L.Unlock()
+	shard.setUpdateLocked(path, update)
+	shard.cond.L.Unlock()
 	return d.newPathUpdateDone(path, update, cleanup), true
 }
 
@@ -1234,16 +1283,17 @@ func (d *DiskCache) tryStartUpdateWithCleanup(
 // to the current path owner. Both decisions happen while holding the same lock,
 // so eviction cannot be lost between observing and releasing a generation.
 func (d *DiskCache) startEviction(path string) (done func() error, ok bool) {
-	d.updatingPaths.L.Lock()
-	d.invalidatePathReadsLocked(path)
-	if update := d.updatingPaths.m[path]; update != nil {
+	shard := d.pathShard(path)
+	shard.cond.L.Lock()
+	shard.invalidatePathReadsLocked(path)
+	if update := shard.m[path]; update != nil {
 		update.evictionPending = true
-		d.updatingPaths.L.Unlock()
+		shard.cond.L.Unlock()
 		return nil, false
 	}
 	update := new(diskCachePathUpdate)
-	d.updatingPaths.m[path] = update
-	d.updatingPaths.L.Unlock()
+	shard.setUpdateLocked(path, update)
+	shard.cond.L.Unlock()
 	return d.newPathUpdateDone(path, update, nil), true
 }
 
@@ -1268,28 +1318,29 @@ func (d *DiskCache) newPathUpdateDone(
 }
 
 func (d *DiskCache) finishPathUpdate(path string, update *diskCachePathUpdate) (err error) {
+	shard := d.pathShard(path)
 	for {
-		d.updatingPaths.L.Lock()
-		if d.updatingPaths.m[path] != update {
-			d.updatingPaths.L.Unlock()
+		shard.cond.L.Lock()
+		if shard.m[path] != update {
+			shard.cond.L.Unlock()
 			return err
 		}
 		if deletion := update.deletion; deletion != nil {
 			update.deletion = nil
-			d.updatingPaths.L.Unlock()
+			shard.cond.L.Unlock()
 			deletion.err = d.unlinkDiskPath(path)
 			close(deletion.done)
 			err = errors.Join(err, deletion.err)
 			continue
 		}
 		if !update.evictionPending {
-			delete(d.updatingPaths.m, path)
-			d.updatingPaths.Broadcast()
-			d.updatingPaths.L.Unlock()
+			delete(shard.m, path)
+			shard.cond.Broadcast()
+			shard.cond.L.Unlock()
 			return err
 		}
 		update.evictionPending = false
-		d.updatingPaths.L.Unlock()
+		shard.cond.L.Unlock()
 
 		err = errors.Join(err, d.removeEvictedFile(path))
 	}
@@ -1376,6 +1427,10 @@ func (d *DiskCache) DeletePaths(
 // First revoke publication for queued fills and transfer physical removal to
 // the current path owner. Readers cannot open that path until removal finishes.
 func (d *DiskCache) deletePathsAfterStorage(ctx context.Context, canonical []string) error {
+	if !d.async.beginForeground() {
+		return os.ErrClosed
+	}
+	defer d.async.endForeground()
 	d.reads.invalidate(canonical)
 	targets, err := d.diskPathsForDelete(canonical)
 	deletions := make([]*diskCachePathDeletion, 0, len(targets))
@@ -1403,13 +1458,14 @@ func (d *DiskCache) deletePathsAfterStorage(ctx context.Context, canonical []str
 }
 
 func (d *DiskCache) beginPathDeletion(path string) *diskCachePathDeletion {
-	d.updatingPaths.L.Lock()
-	d.invalidatePathReadsLocked(path)
-	update := d.updatingPaths.m[path]
+	shard := d.pathShard(path)
+	shard.cond.L.Lock()
+	shard.invalidatePathReadsLocked(path)
+	update := shard.m[path]
 	ownPath := update == nil
 	if ownPath {
 		update = new(diskCachePathUpdate)
-		d.updatingPaths.m[path] = update
+		shard.setUpdateLocked(path, update)
 	}
 	update.deleting = true
 	download := d.download(path)
@@ -1417,7 +1473,7 @@ func (d *DiskCache) beginPathDeletion(path string) *diskCachePathDeletion {
 		update.deletion = &diskCachePathDeletion{done: make(chan struct{})}
 	}
 	deletion := update.deletion
-	d.updatingPaths.L.Unlock()
+	shard.cond.L.Unlock()
 	if download != nil {
 		d.finishDownload(path, download)
 	}
@@ -1437,7 +1493,26 @@ func (d *DiskCache) unlinkDiskPath(path string) error {
 }
 
 func (d *DiskCache) Evict(ctx context.Context, done chan int64) {
-	d.cache.Evict(ctx, done, 0)
+	if !d.async.beginForeground() {
+		if done != nil {
+			done <- max(d.cache.Capacity(), 0)
+		}
+		return
+	}
+
+	// Capacity can change during eviction. Forward the LRU's actual target
+	// after releasing the directory, even if the caller is not receiving yet.
+	var result chan int64
+	if done != nil {
+		result = make(chan int64, 1)
+	}
+	func() {
+		defer d.async.endForeground()
+		d.cache.Evict(ctx, result, 0)
+	}()
+	if done != nil {
+		done <- <-result
+	}
 }
 
 func fileSize(info fs.FileInfo) int64 {

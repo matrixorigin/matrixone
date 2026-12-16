@@ -18,27 +18,34 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/gob"
 	"encoding/json"
+	"maps"
 	"slices"
 	"sync"
+	"sync/atomic"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/query"
+	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 )
 
 // migrateController is created in Routine and used to serialize lifecycle
 // operations with routine cleanup.
 type migrateController struct {
 	sync.Mutex
-	migrateOnce sync.Once
-	// migrateErr is the stable result returned to duplicate migration calls.
-	migrateErr error
+	// Lifecycle operations are serialized. Only completed replay is cached,
+	// so a busy destination can refuse admission without consuming a retry.
+	migrateDone bool
+	migrateErr  error
 	// closed indicates if the session has been closed.
 	closed bool
 	// inProgress indicates if a lifecycle operation is in progress.
-	inProgress bool
+	inProgress atomic.Bool
 	// operationCancel cancels the active lifecycle operation. It is published
 	// together with inProgress while holding the controller lock.
 	operationCancel context.CancelFunc
@@ -59,9 +66,13 @@ func newMigrateController() *migrateController {
 // the routine closed.
 func (mc *migrateController) waitAndClose() {
 	mc.startClose()
+	mc.waitUntilIdle()
+}
+
+func (mc *migrateController) waitUntilIdle() {
 	mc.Lock()
 	defer mc.Unlock()
-	for mc.inProgress {
+	for mc.inProgress.Load() {
 		mc.cond.Wait()
 	}
 }
@@ -99,7 +110,7 @@ func (mc *migrateController) tryStartCloseWhenIdle() bool {
 		return false
 	}
 	defer mc.Unlock()
-	if mc.inProgress {
+	if mc.inProgress.Load() {
 		return false
 	}
 	mc.closed = true
@@ -130,7 +141,7 @@ func (mc *migrateController) beginOperationWithContext(ctx context.Context) (con
 
 	mc.Lock()
 	defer mc.Unlock()
-	for mc.inProgress && !mc.closed && ctx.Err() == nil {
+	for mc.inProgress.Load() && !mc.closed && ctx.Err() == nil {
 		mc.cond.Wait()
 	}
 	return mc.startOperationLocked(ctx)
@@ -156,12 +167,12 @@ func (mc *migrateController) startOperationLocked(ctx context.Context) (context.
 	if mc.closed || ctx.Err() != nil {
 		return nil, false
 	}
-	if mc.inProgress {
+	if mc.inProgress.Load() {
 		return nil, false
 	}
 	operationCtx, cancel := context.WithCancel(ctx)
 	mc.goroutineID = GetRoutineId()
-	mc.inProgress = true
+	mc.inProgress.Store(true)
 	mc.operationCancel = cancel
 	return operationCtx, true
 }
@@ -175,7 +186,7 @@ func (mc *migrateController) endOperation() {
 		mc.operationCancel()
 		mc.operationCancel = nil
 	}
-	mc.inProgress = false
+	mc.inProgress.Store(false)
 	mc.goroutineID = 0
 	mc.cond.Broadcast()
 }
@@ -198,30 +209,131 @@ func migrationRoleState(ses *Session) *query.MigrateConnRoleState {
 	}
 }
 
+func init() {
+	// Gob already handles the scalar and array values with built-in Go types.
+	gob.Register(types.Enum(0))
+	gob.Register([]types.BF16{})
+	gob.Register([]types.Float16{})
+}
+
+// The proxy forwards UserDefinedVars as opaque bytes. Keep the read
+// minimum and evaluated values in one snapshot so a map-only decoder
+// rejects the transfer instead of silently dropping the read minimum.
+type migrationSnapshot struct {
+	LastCommitTS timestamp.Timestamp
+	UserVars     map[string]*UserDefinedVar
+}
+
+func exportMigrationSnapshot(ses *Session, supported bool) ([]byte, error) {
+	// Check after the routine's in-flight gate, including multi-statement SET.
+	if ses.hasSessionDefault.Load() {
+		return nil, moerr.GetOkExpectedNotSafeToStartTransfer()
+	}
+	snapshot := migrationSnapshot{LastCommitTS: ses.getLastCommitTS()}
+	ses.mu.Lock()
+	if !supported {
+		hasUserVars := len(ses.userDefinedVars) != 0
+		ses.mu.Unlock()
+		if hasUserVars || !snapshot.LastCommitTS.IsEmpty() {
+			return nil, moerr.GetOkExpectedNotSafeToStartTransfer()
+		}
+		return nil, nil
+	}
+	snapshot.UserVars = maps.Clone(ses.userDefinedVars)
+	ses.mu.Unlock()
+	var data bytes.Buffer
+	if err := gob.NewEncoder(&data).Encode(snapshot); err != nil {
+		return nil, err
+	}
+	return data.Bytes(), nil
+}
+
+// Validate the whole SET before applying any assignments. In particular,
+// DEFAULT late in a list must not leave earlier session or CN changes behind.
+func migrationSetAssignments(sv *tree.SetVar) ([]*tree.VarAssignmentExpr, error) {
+	assignments := make([]*tree.VarAssignmentExpr, 0, len(sv.Assignments))
+	for _, assign := range sv.Assignments {
+		if !assign.SetNames && (!assign.System || assign.Global) {
+			continue
+		}
+		if !migrationReplayableSetValue(assign.Value) ||
+			(assign.Reserved != nil && !migrationReplayableSetValue(assign.Reserved)) {
+			return nil, moerr.GetOkExpectedNotSafeToStartTransfer()
+		}
+		assignments = append(assignments, assign)
+	}
+	return assignments, nil
+}
+
+// Replay expressions computed from literals and session system variables.
+// Builtins must be known to compute their results from their arguments.
+func migrationReplayableSetValue(expr tree.Expr) bool {
+	switch e := expr.(type) {
+	case *tree.DefaultVal:
+		// The SET journal retains only the keyword. The global value may
+		// have changed since the source session resolved DEFAULT.
+		return false
+	case *tree.NumVal, *tree.StrVal, *tree.UnresolvedName:
+		return true
+	case *tree.VarExpr:
+		return e.System && !e.Global
+	case *tree.ParenExpr:
+		return migrationReplayableSetValue(e.Expr)
+	case *tree.UnaryExpr:
+		return migrationReplayableSetValue(e.Expr)
+	case *tree.BinaryExpr:
+		return migrationReplayableSetValue(e.Left) && migrationReplayableSetValue(e.Right)
+	case *tree.CastExpr:
+		return migrationReplayableSetValue(e.Expr)
+	case *tree.FuncExpr:
+		ref, ok := e.Func.FunctionReference.(*tree.UnresolvedName)
+		if !ok || ref.NumParts != 1 || ref.Star || e.Type != tree.FUNC_TYPE_DEFAULT ||
+			e.AggType != 0 || e.WindowSpec != nil || len(e.OrderBy) != 0 {
+			return false
+		}
+		name := ref.ColName()
+		if !function.IsRowLocalDataBuiltin(name) && !slices.Contains([]string{
+			"concat", "concat_ws", "coalesce", "if", "ifnull", "replace",
+			"substr", "substring", "trim", "ltrim", "rtrim",
+		}, name) {
+			return false
+		}
+		for _, arg := range e.Exprs {
+			if !migrationReplayableSetValue(arg) {
+				return false
+			}
+		}
+		return true
+	default:
+		return false
+	}
+}
+
 // Replay client SQL after role equivalence is established on the destination.
-func replayMigrationVariables(ctx context.Context, ses *Session, statements []string) error {
+func replayMigrationVariables(ctx context.Context, ses *Session, statements []string) (map[string]any, error) {
+	pending := make(map[string]any)
 	for _, sql := range statements {
 		stmt, err := mysql.ParseOneWithSQLMode(ctx, sql, parserLowerCaseTableNames(ses), sessionSQLModeForParser(ses))
 		if err != nil {
-			return err
+			return nil, err
 		}
 		_, isSet := stmt.(*tree.SetVar)
 		stmt.Free()
 		if !isSet {
-			return moerr.GetOkExpectedNotSafeToStartTransfer()
+			return nil, moerr.GetOkExpectedNotSafeToStartTransfer()
 		}
 
-		ec := &ExecCtx{reqCtx: ctx, ses: ses, inMigration: true}
+		ec := &ExecCtx{reqCtx: ctx, ses: ses, inMigration: true, migrationRuntimeVars: pending}
 		resp, err := ExecRequest(ses, ec, &Request{cmd: COM_QUERY, data: []byte(sql)})
 		ec.Close()
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if resp != nil && resp.category == ErrorResponse {
-			return resp.GetData().(error)
+			return nil, resp.GetData().(error)
 		}
 	}
-	return nil
+	return pending, nil
 }
 
 // Only verified, unrewritten SQL can currently be replayed without moving
@@ -283,14 +395,7 @@ func canReplayMigrationStatement(stmt tree.Statement) bool {
 	}
 }
 
-func (rt *Routine) exportMigrationPrepares(ses *Session) ([]*query.PrepareStmt, error) {
-	// A no-response command can still be running after the proxy has sent
-	// it. Keep the prepared metadata stable until its wire copy is complete.
-	rt.mu.Lock()
-	defer rt.mu.Unlock()
-	if rt.inProcessRequest {
-		return nil, moerr.GetOkExpectedMigrationPreparedState()
-	}
+func exportMigrationPrepares(ses *Session) ([]*query.PrepareStmt, error) {
 	statements := ses.GetPrepareStmts()
 	if len(statements) == 0 {
 		return nil, nil

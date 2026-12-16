@@ -116,6 +116,18 @@ select '' in (select distinct e from t where id in (3,5)), '' not in (select dis
 select binary 'Green' in (select distinct e from t where id=2);
 ➤ binary(Green) in (select distinct e from t where id = 2)[-7,1,0]  𝄀
 1
+create table unicode_t(id int primary key,e enum('雪,か','東京','') collate utf8mb4_general_ci);
+insert into unicode_t values (1,'雪,か'),(2,'東京'),(3,''),(4,null);
+select '雪,か' in (select e from unicode_t where id=1), '雷' not in (select e from unicode_t where id=1);
+➤ 雪,か in (select e from unicode_t where id = 1)[-7,1,0]  ¦  雷 not in (select e from unicode_t where id = 1)[-7,1,0]  𝄀
+1  ¦  1
+select '雷' in (select e from unicode_t), '雷' not in (select e from unicode_t);
+➤ 雷 in (select e from unicode_t)[-7,1,0]  ¦  雷 not in (select e from unicode_t)[-7,1,0]  𝄀
+null  ¦  null
+select binary '東京' in (select distinct e from unicode_t where id=2), '' in (select e from unicode_t where id=3);
+➤ binary(東京) in (select distinct e from unicode_t where id = 2)[-7,1,0]  ¦   in (select e from unicode_t where id = 3)[-7,1,0]  𝄀
+1  ¦  1
+drop table unicode_t;
 prepare s from 'select ? in (select distinct e from t where id=?)';
 set @p=1;
 set @id=1;

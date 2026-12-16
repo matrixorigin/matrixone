@@ -183,7 +183,8 @@ func (update *MultiUpdate) Free(proc *process.Process, pipelineFailed bool, err 
 	update.ctr.deleteBuf = nil
 
 	if update.ctr.s3Writer != nil {
-		update.ctr.s3Writer.free(proc)
+		writer := update.ctr.s3Writer
+		writer.handoffPendingCleanup(writer.free(proc))
 		update.ctr.s3Writer = nil
 	}
 

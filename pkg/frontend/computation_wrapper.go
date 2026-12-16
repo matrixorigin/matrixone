@@ -221,10 +221,10 @@ func (cwft *TxnComputationWrapper) GetProcess() *process.Process {
 	return cwft.proc
 }
 
-func columnsToMysqlColumns(ctx context.Context, cols []*plan2.ColDef) ([]interface{}, error) {
+func columnsToMysqlColumns(ctx context.Context, cols []*plan2.ColDef, query *plan.Query) ([]interface{}, error) {
 	columns := make([]interface{}, len(cols))
 	for i, col := range cols {
-		c, err := colDef2MysqlColumn(ctx, col)
+		c, err := resultMysqlColumn(ctx, col, query, i)
 		if err != nil {
 			return nil, err
 		}
@@ -235,7 +235,7 @@ func columnsToMysqlColumns(ctx context.Context, cols []*plan2.ColDef) ([]interfa
 
 func (cwft *TxnComputationWrapper) getColumnsWithResultColumns(ctx context.Context) ([]interface{}, []*plan2.ColDef, error) {
 	cols := plan2.GetResultColumnsFromPlan(cwft.plan)
-	columns, err := columnsToMysqlColumns(ctx, cols)
+	columns, err := columnsToMysqlColumns(ctx, cols, cwft.plan.GetQuery())
 	return columns, cols, err
 }
 
@@ -267,7 +267,7 @@ func (cwft *TxnComputationWrapper) GetColumns(ctx context.Context) ([]interface{
 			}
 		}
 	}
-	return columnsToMysqlColumns(ctx, cols)
+	return columnsToMysqlColumns(ctx, cols, cwft.plan.GetQuery())
 }
 
 func (cwft *TxnComputationWrapper) GetServerStatus() uint16 {
@@ -463,7 +463,7 @@ func (cwft *TxnComputationWrapper) Compile(any any, fill func(*batch.Batch, *per
 		case *tree.ShowTableStatus:
 			cwft.ses.SetShowStmtType(ShowTableStatus)
 			cwft.ses.SetData(nil)
-		case *tree.SetVar, *tree.ShowVariables, *tree.ShowErrors, *tree.ShowWarnings,
+		case *tree.SetVar, *tree.Do, *tree.ShowVariables, *tree.ShowErrors, *tree.ShowWarnings,
 			*tree.CreateAccount, *tree.AlterAccount, *tree.DropAccount:
 			return nil, nil
 		}
@@ -792,10 +792,13 @@ func initExecuteStmtParamWithResolverInSession(
 		}
 	}()
 	reqCtx := execCtx.reqCtx
-	if execPlan != nil { // binary protocol, don't have to buildplan, execPlan is nil
+	var prepareStmt *PrepareStmt
+	if execPlan != nil {
 		stmtName = execPlan.GetName()
+		prepareStmt, err = getSQLExecutePreparedStmt(reqCtx, owner, stmtName)
+	} else {
+		prepareStmt, err = owner.GetPrepareStmt(reqCtx, stmtName)
 	}
-	prepareStmt, err := owner.GetPrepareStmt(reqCtx, stmtName)
 	if err != nil {
 		return nil, nil, nil, "", false, err
 	}
@@ -811,6 +814,8 @@ func initExecuteStmtParamWithResolverInSession(
 		mode = sqlModeValue(owner.GetSessionSysVar("sql_mode"))
 	}
 	sqlMode := mysql.SessionSQLModeForParser(mode)
+	currentNoUnsignedSubtraction := mysql.HasSQLMode(sqlMode, mysql.SQLModeNoUnsignedSubtraction)
+	reqCtx = function.WithNoUnsignedSubtraction(reqCtx, currentNoUnsignedSubtraction)
 	if err := prepareStmt.checkRoleRulePolicy(reqCtx, owner, sqlMode); err != nil {
 		return nil, nil, nil, "", false, err
 	}
@@ -903,7 +908,8 @@ func initExecuteStmtParamWithResolverInSession(
 	// every EXECUTE so both enabled->disabled and disabled->enabled transitions
 	// observe the current setting.
 	fkSensitive := shouldRebuildPreparePlan(false, preparePlan.Plan)
-	modeMismatch := prepareStmt.NativeMode != currentNativeMode
+	modeMismatch := prepareStmt.NativeMode != currentNativeMode ||
+		prepareStmt.NoUnsignedSubtraction != currentNoUnsignedSubtraction
 	protocolVersion := currentProtocolVersion(cwft.proc)
 	protocolMismatch := prepareStmt.protocolVersion != 0 &&
 		prepareStmt.protocolVersion != protocolVersion
@@ -950,7 +956,7 @@ func initExecuteStmtParamWithResolverInSession(
 		if executionSes.IsBackgroundSession() {
 			resper = owner.GetResponser()
 		}
-		newColDefData, err := resper.MysqlRrWr().MakeColumnDefData(reqCtx, columns)
+		newColDefData, err := resper.MysqlRrWr().MakeColumnDefData(reqCtx, columns, newPreparePlan.GetPlan().GetQuery())
 		if err != nil {
 			return nil, nil, nil, "", false, err
 		}
@@ -968,6 +974,7 @@ func initExecuteStmtParamWithResolverInSession(
 			execCtx.prepareColDef = newColDefData
 		}
 		prepareStmt.NativeMode = currentNativeMode
+		prepareStmt.NoUnsignedSubtraction = currentNoUnsignedSubtraction
 		prepareStmt.Ts = prepareTs
 		prepareStmt.tempTableVersion = currentTempTableVersion
 		prepareStmt.ddlVersion = currentDDLVersion
@@ -997,6 +1004,11 @@ func initExecuteStmtParamWithResolverInSession(
 		return nil, nil, nil, "", false, err
 	}
 	reqCtx = execCtx.reqCtx
+	// A cached legacy result scan has no data file to reopen. Check the
+	// metadata again so a previous bind cannot outlive its TTL.
+	if err := revalidatePreparedLegacyResults(reqCtx, cwft.proc.Base.FileService, owner.GetTenantInfo(), preparePlan.Plan); err != nil {
+		return nil, nil, nil, "", false, err
+	}
 
 	// Recreate the cached compile only when a plan dependency changed.
 	// Otherwise the cached compile is reused as-is: Compile.Reset clears
@@ -1467,6 +1479,19 @@ func buildCurrentPlanForCompileRetry(ctx context.Context, ses FeSession, stmt tr
 	return buildPlanForCompileRetry(ctx, ses, compilerCtx, stmt, forcePrepare, prepared)
 }
 
+func withSessionNoUnsignedSubtraction(ctx context.Context, ses FeSession) context.Context {
+	if ses == nil {
+		return ctx
+	}
+	var mode string
+	if scope := activeProcedureScope(ses); scope != nil {
+		mode = scope.sqlMode
+	} else {
+		mode = sqlModeValue(ses.GetSessionSysVar("sql_mode"))
+	}
+	return function.WithNoUnsignedSubtraction(ctx, mysql.HasSQLMode(mode, mysql.SQLModeNoUnsignedSubtraction))
+}
+
 func buildPlanForCompileRetry(
 	ctx context.Context,
 	ses FeSession,
@@ -1475,6 +1500,7 @@ func buildPlanForCompileRetry(
 	forcePrepare bool,
 	prepared *PrepareStmt,
 ) (*plan2.Plan, error) {
+	ctx = withSessionNoUnsignedSubtraction(ctx, ses)
 	// No permission verification is required when retry execute buildPlan.
 	retryPlan, err := buildPlanWithPrepareOptions(
 		ctx, ses, compilerContext, stmt, forcePrepare || prepared != nil, forcePrepare)

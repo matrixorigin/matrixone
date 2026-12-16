@@ -480,7 +480,12 @@ func (s *S3FS) PrefetchFile(ctx context.Context, filePath string) error {
 		return nil
 	}
 
-	// load to disk cache
+	// Close waits for this fill. Cancel its storage request (including a
+	// wait for a read permit) when the cache stops accepting downloads.
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stop := context.AfterFunc(s.diskCache.downloadContext, cancel)
+	defer stop()
 	if err := s.diskCache.setFile(
 		ctx, path.File,
 		func(ctx context.Context) (io.ReadCloser, error) {
@@ -713,6 +718,20 @@ func (s *S3FS) write(ctx context.Context, vector IOVector, freshAliyunPut bool) 
 	return bytesWritten, nil
 }
 
+func (s *S3FS) preferMinimalReadOnMiss(ctx context.Context, v *IOVector) bool {
+	if s.memCache == nil || s.diskCache == nil || len(v.Entries) != 1 || v.Policy != 0 {
+		return false
+	}
+	// HDFS rejects a seek past EOF before the full-file path can classify the short read.
+	if _, isHDFS := s.rawStorage.(*HDFS); isHDFS {
+		return false
+	}
+	e := &v.Entries[0]
+	return e.ToCacheData.Decode != nil && !e.hasStreamDestination() &&
+		e.Size > 0 && e.Size <= rangeReadSmall && e.Offset >= minExpensiveRangeReadSpan &&
+		e.Offset <= math.MaxInt64-e.Size && ctx.Value(smallExtentReadsKey{}) != nil
+}
+
 func (s *S3FS) Read(ctx context.Context, vector *IOVector) (err error) {
 	var decodeScope *decodedReadScope
 	var missPrepared bool
@@ -852,7 +871,7 @@ read_disk_cache:
 			// Give the selected range one chance to join before opening the
 			// file. Later disk passes keep their existing fallback behavior.
 			beforeFullFileRead = func(ctx context.Context, entry *IOEntry, diskPath string) error {
-				if entry != &vector.Entries[scope.index] || !s.diskCache.cache.Contains(diskPath) && s.diskCache.download(diskPath) == nil {
+				if entry != &vector.Entries[scope.index] || !s.diskCache.hasFullFileOrDownload(ctx, diskPath) {
 					return nil
 				}
 				attempted, err := scope.acquireDiskFill(s.memCache)
@@ -928,7 +947,9 @@ read_disk_cache:
 		}
 	}
 
-	if vector.downloadDeclined && readMode == s3ReadDefault {
+	// Keep cache hits and decoded memory admission, but don't start or join
+	// a whole-file fill for a small cold extent on a locking read.
+	if readMode == s3ReadDefault && (vector.downloadDeclined || s.preferMinimalReadOnMiss(ctx, vector)) {
 		readMode = s3ReadMinimal
 	}
 	if readMode == s3ReadMinimal {
@@ -1157,14 +1178,18 @@ func (s *S3FS) read(ctx context.Context, vector *IOVector, allowFullFile bool, s
 			return nil, err
 		}
 		key := s.pathToKey(path.File)
+		reads := perfcounter.ScanReads(ctx)
+		started := reads.Start()
 		r, err := s.storage.Read(ctx, key, min, max)
+		reads.End(perfcounter.S3ReadNS, started)
 		if err != nil {
 			return nil, err
 		}
 		return &readCloser{
 			r: &countingReader{
-				R: r,
-				C: bytesCounter,
+				R:     r,
+				C:     bytesCounter,
+				reads: reads,
 			},
 			closeFunc: func() error {
 				LogEvent(ctx, str_reader_close)
@@ -1438,6 +1463,18 @@ func (s *S3FS) readFullObjectToDiskCacheStreaming(
 	// when the staging budget refuses a cache fill. Other reads can join the
 	// bytes already staged in the disk cache.
 	fillCtx, cancelFill := context.WithCancel(context.WithoutCancel(ctx))
+	// The fill may outlive this read. Only charge transport completed before
+	// handoff, never the background tail or concurrent foreground decode.
+	parent := perfcounter.ScanReads(ctx)
+	var transport *perfcounter.ScanReadStats
+	if parent != nil && asyncUpdate {
+		fillCtx, transport = perfcounter.WithScanReadStats(fillCtx)
+	}
+	accountFill := func() {
+		if transport != nil {
+			parent.Add(perfcounter.S3ReadNS, transport.Load(perfcounter.S3ReadNS))
+		}
+	}
 	stopRequest := context.AfterFunc(ctx, cancelFill)
 	defer stopRequest()
 	stopClose := context.AfterFunc(s.diskCache.downloadContext, cancelFill)
@@ -1465,6 +1502,7 @@ func (s *S3FS) readFullObjectToDiskCacheStreaming(
 					<-setDone
 					<-backgroundFills
 				}()
+				accountFill()
 				return true, stream.fillVector(ctx, s, file)
 			default:
 			}
@@ -1473,9 +1511,11 @@ func (s *S3FS) readFullObjectToDiskCacheStreaming(
 	case <-ctx.Done():
 		cancelFill()
 		<-setDone
+		accountFill()
 		return true, ctx.Err()
 	case err = <-setDone:
 	}
+	accountFill()
 	if err := ctx.Err(); err != nil {
 		return true, err
 	}
@@ -1649,13 +1689,15 @@ func (s *S3FS) Close(ctx context.Context) {
 	} else {
 		closeMemory()
 	}
+	// HDFS Open cannot observe the request context. Interrupt the backend
+	// before waiting for cache fills that may be blocked in it.
+	if closer, ok := s.rawStorage.(interface{ Close(context.Context) error }); ok {
+		_ = closer.Close(ctx)
+	}
 	// Only the memory cache is leased by shared decoders. Join the disk
 	// generation on every Close so a caller can retry with a live context.
 	if s.diskCache != nil {
 		s.diskCache.Close(ctx)
-	}
-	if closer, ok := s.rawStorage.(interface{ Close(context.Context) error }); ok {
-		_ = closer.Close(ctx)
 	}
 }
 

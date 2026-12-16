@@ -475,12 +475,47 @@ func (b *baseBinder) connectionStringCollation() uint8 {
 	return b.builder.connectionCollation
 }
 
+func (b *baseBinder) bindSelectAlias(name string, idx, depth int32) (*plan.Expr, error) {
+	project := b.ctx.projects[idx]
+	if depth == 0 {
+		// A UNION alias already names a column of the set operation.
+		tag, pos := b.ctx.projectTag, idx
+		if col := project.GetCol(); col != nil {
+			tag, pos = col.RelPos, col.ColPos
+		}
+		ref := GetColExpr(project.Typ, tag, pos)
+		ref.GetCol().Name = name
+		return ref, nil
+	}
+
+	// Subqueries are flattened before the outer PROJECT exists. Correlate
+	// the bound inputs, without resolving their names in the inner scope.
+	if b.ctx.aliasFrequency[name] > 1 {
+		return nil, moerr.NewInvalidInputf(b.GetContext(), "ambiguous column reference '%v'", name)
+	}
+	if pb, ok := b.impl.(*ProjectionBinder); ok && pb.havingBinder != nil && pb.havingBinder.insideAgg {
+		return nil, moerr.NewNYI(b.GetContext(), "outer select alias in aggregate argument")
+	}
+	if containsTag(project, b.ctx.projectTag) || scalarResultMayChangeWhenRepeated(project) {
+		return nil, moerr.NewNYI(b.GetContext(), "outer select alias that cannot be evaluated independently")
+	}
+	b.ctx.outerAliasRefs++
+	expr, _ := correlateBoundExpr(project, depth)
+	return expr, nil
+}
+
 const (
 	TimeWindowStart = "_wstart"
 	TimeWindowEnd   = "_wend"
 )
 
-func (b *baseBinder) baseBindColRef(astExpr *tree.UnresolvedName, depth int32, isRoot bool) (expr *plan.Expr, err error) {
+func (b *baseBinder) baseBindColRef(astExpr *tree.UnresolvedName, depth int32, isRoot bool) (*plan.Expr, error) {
+	return b.resolveColRef(astExpr, depth, isRoot, nil)
+}
+
+// A subquery in an aggregate argument runs before grouping. Its outer
+// columns belong to the input, even when they are also GROUP BY keys.
+func (b *baseBinder) resolveColRef(astExpr *tree.UnresolvedName, depth int32, isRoot bool, aggregateInput *BindContext) (expr *plan.Expr, err error) {
 	if b.ctx == nil {
 		return nil, moerr.NewInvalidInputf(b.GetContext(), "ambiguous column reference '%v'", astExpr.ColNameOrigin())
 	}
@@ -522,56 +557,14 @@ func (b *baseBinder) baseBindColRef(astExpr *tree.UnresolvedName, depth int32, i
 			} else {
 				return nil, moerr.NewInvalidInputf(b.GetContext(), "ambiguous column reference '%v'", name)
 			}
-		} else if selectItem, ok := b.ctx.aliasMap[col]; ok {
-			// Handle UNION aliases: aliasMap entry exists but column is not in bindingByCol
-			// This happens when ORDER BY references a UNION result column inside a function
-			if int(selectItem.idx) < len(b.ctx.projects) {
-				// Get the tag from the existing project expression
-				// In UNION context, ctx.projects[i] references the UNION node's output (lastTag)
-				// We need to use the same tag, not ctx.projectTag
-				projExpr := b.ctx.projects[selectItem.idx]
-				if colExpr, ok := projExpr.Expr.(*plan.Expr_Col); ok {
-					return &plan.Expr{
-						Typ: projExpr.Typ,
-						Expr: &plan.Expr_Col{
-							Col: &plan.ColRef{
-								RelPos: colExpr.Col.RelPos,
-								ColPos: colExpr.Col.ColPos,
-								Name:   col,
-							},
-						},
-					}, nil
-				}
-				// Fallback to projectTag if the project expression is not a column reference
-				return &plan.Expr{
-					Typ: projExpr.Typ,
-					Expr: &plan.Expr_Col{
-						Col: &plan.ColRef{
-							RelPos: b.ctx.projectTag,
-							ColPos: selectItem.idx,
-							Name:   col,
-						},
-					},
-				}, nil
-			}
-			err = moerr.NewInvalidInputf(localErrCtx, "column %s does not exist", name)
+		} else if item := b.ctx.aliasMap[col]; item != nil && int(item.idx) < len(b.ctx.projects) {
+			return b.bindSelectAlias(col, item.idx, depth)
 		} else {
 			err = moerr.NewInvalidInputf(localErrCtx, "column %s does not exist", name)
 		}
 	} else {
-		var binding *Binding
-		var ok bool
-		// try resolve table in current context
-		if binding, ok = b.ctx.bindingByTable[table]; !ok {
-			// if remap option exists, try with db-qualified name
-			if b.ctx.remapOption != nil {
-				if len(db) == 0 {
-					db = b.builder.compCtx.DefaultDatabase()
-				}
-				binding, ok = b.ctx.bindingByTable[db+"."+table]
-			}
-		}
-		if ok {
+		binding := b.resolveTableBinding(b.ctx, db, table)
+		if binding != nil {
 			colPos = binding.FindColumn(col)
 			if colPos == AmbiguousName {
 				return nil, moerr.NewInvalidInputf(b.GetContext(), "ambiguous column reference '%v'", name)
@@ -587,12 +580,17 @@ func (b *baseBinder) baseBindColRef(astExpr *tree.UnresolvedName, depth int32, i
 		}
 	}
 
-	if groupPos, ok := b.correlatedGroupByColPos(depth, name, table, col); ok {
-		if err != nil {
-			errutil.ReportError(b.GetContext(), err)
-			return nil, err
+	if depth > 0 {
+		if groupPos, ok := b.correlatedGroupByColPos(name, table, col); ok && (db == "" || colPos != NotFound) {
+			if err != nil {
+				errutil.ReportError(b.GetContext(), err)
+				return nil, err
+			}
+			if aggregateInput == nil {
+				return b.groupedColumnRef(groupPos, depth)
+			}
+			aggregateInput.aggregateInputRebound = true
 		}
-		return b.groupedColumnRef(groupPos, depth)
 	}
 
 	if colPos != NotFound {
@@ -603,7 +601,7 @@ func (b *baseBinder) baseBindColRef(astExpr *tree.UnresolvedName, depth int32, i
 		}
 		// Display-wrapped special columns historically do not participate in
 		// this binder's bare-column accounting.
-		if rawSpecial || !isEnumOrSetPlanType(typ) {
+		if aggregateInput == nil && (rawSpecial || !isEnumOrSetPlanType(typ)) {
 			b.boundCols = append(b.boundCols, table+"."+col)
 		}
 		if !rawSpecial {
@@ -646,6 +644,9 @@ func (b *baseBinder) baseBindColRef(astExpr *tree.UnresolvedName, depth int32, i
 		// Numeric contexts use the raw storage value instead.
 		if !rawSpecial && isEnumOrSetPlanType(typ) {
 			expr, err = makeEnumOrSetDisplayValue(b.GetContext(), expr)
+			if err == nil {
+				b.builder.rememberEnumDomainWidth(typ, expr)
+			}
 		}
 		if err != nil {
 			errutil.ReportError(b.GetContext(), err)
@@ -674,8 +675,8 @@ func (b *baseBinder) baseBindColRef(astExpr *tree.UnresolvedName, depth int32, i
 	return
 }
 
-func (b *baseBinder) correlatedGroupByColPos(depth int32, astName, table, col string) (int32, bool) {
-	if depth == 0 || b.ctx == nil || len(b.ctx.groupByAst) == 0 {
+func (b *baseBinder) correlatedGroupByColPos(astName, table, col string) (int32, bool) {
+	if len(b.ctx.groupByAst) == 0 {
 		return 0, false
 	}
 	if pos, ok := b.ctx.groupByAst[astName]; ok && int(pos) < len(b.ctx.groups) {
@@ -709,6 +710,7 @@ func (b *baseBinder) baseBindSubquery(astExpr *tree.Subquery, isRoot bool) (*Exp
 		return nil, moerr.NewInvalidInput(b.GetContext(), "field reference doesn't support SUBQUERY")
 	}
 	subCtx := NewBindContext(b.builder, b.ctx)
+	subCtx.existenceOnly = astExpr.Exists
 	zeroScalarSourceSafe := !astExpr.Exists && zeroLimitScalarSourceSafe(astExpr.Select, subCtx)
 	udfResolutionCount := uint64(0)
 	udfExpansionDepth := uint32(0)
@@ -726,7 +728,10 @@ func (b *baseBinder) baseBindSubquery(astExpr *tree.Subquery, isRoot bool) (*Exp
 	// also specifies FOR UPDATE.
 	savedIsForUpdate := b.builder.isForUpdate
 	b.builder.isForUpdate = false
+	previous := b.ctx.bindingSubquery
+	b.ctx.bindingSubquery = subCtx
 	defer func() {
+		b.ctx.bindingSubquery = previous
 		b.builder.isForUpdate = savedIsForUpdate
 	}()
 
@@ -734,6 +739,7 @@ func (b *baseBinder) baseBindSubquery(astExpr *tree.Subquery, isRoot bool) (*Exp
 	var err error
 	zeroScalarGeneration := b.builder.zeroScalarRewriteGeneration
 	zeroScalarRetention := b.builder.zeroScalarRetentionGeneration
+	aliasRefs := b.ctx.outerAliasRefs
 	switch subquery := astExpr.Select.(type) {
 	case *tree.ParenSelect:
 		nodeID, err = b.builder.bindSelect(subquery.Select, subCtx, false)
@@ -748,6 +754,11 @@ func (b *baseBinder) baseBindSubquery(astExpr *tree.Subquery, isRoot bool) (*Exp
 
 	default:
 		return nil, moerr.NewNYIf(b.GetContext(), "unsupported select statement: %s", tree.String(astExpr, dialect.MYSQL))
+	}
+	// Even a constant alias can be the only reference to the outer query.
+	// Check its input before decorrelation loses that dependency.
+	if aliasRefs != b.ctx.outerAliasRefs && !b.builder.scalarProjectionInputSafe(nodeID, subCtx.projectTag, false) {
+		return nil, moerr.NewNYI(b.GetContext(), "unsafe subquery input for outer select alias")
 	}
 	if b.builder.zeroScalarRewriteGeneration != zeroScalarGeneration ||
 		b.builder.zeroScalarRetentionGeneration != zeroScalarRetention {
@@ -1961,19 +1972,25 @@ func (b *baseBinder) numericColumnTypeInContext(
 		return Type{}, false, false
 	}
 
-	binding, ok := ctx.bindingByTable[table]
-	if !ok && ctx.remapOption != nil {
-		db := astExpr.DbName()
-		if db == "" && b.builder != nil {
-			db = b.builder.compCtx.DefaultDatabase()
-		}
-		binding, ok = ctx.bindingByTable[db+"."+table]
-	}
-	if !ok {
+	binding := b.resolveTableBinding(ctx, astExpr.DbName(), table)
+	if binding == nil {
 		return Type{}, false, false
 	}
 	typ, found = bindingColumnType(binding, col)
 	return typ, found, false
+}
+
+func (b *baseBinder) resolveTableBinding(ctx *BindContext, db, table string) *Binding {
+	// A derived alias shadows outer named columns even when qualified.
+	// Keep database matching strict for physical tables and star expansion.
+	if local := ctx.bindingByTable[table]; local != nil && local.db == "" {
+		return local
+	}
+	binding := ctx.resolveTableBinding(db, table)
+	if binding == nil && db == "" && ctx.remapOption != nil && b.builder != nil {
+		return ctx.resolveTableBinding(b.builder.compCtx.DefaultDatabase(), table)
+	}
+	return binding
 }
 
 func bindingColumnType(binding *Binding, col string) (Type, bool) {
@@ -2038,7 +2055,7 @@ func (b *baseBinder) bindComparisonExprWithRepeatedOperands(
 					}
 					return expr1, nil
 				} else {
-					return nil, moerr.NewInvalidInputf(b.GetContext(), "two tuples have different length(%v,%v)", len(leftexpr.Exprs), len(rightexpr.Exprs))
+					return nil, moerr.NewOperandColumns(b.GetContext(), len(leftexpr.Exprs))
 				}
 			}
 		}
@@ -2070,7 +2087,7 @@ func (b *baseBinder) bindComparisonExprWithRepeatedOperands(
 					}
 					return expr1, nil
 				} else {
-					return nil, moerr.NewInvalidInputf(b.GetContext(), "two tuples have different length(%v,%v)", len(leftexpr.Exprs), len(rightexpr.Exprs))
+					return nil, moerr.NewOperandColumns(b.GetContext(), len(leftexpr.Exprs))
 				}
 			}
 		}
@@ -2109,7 +2126,7 @@ func (b *baseBinder) bindComparisonExprWithRepeatedOperands(
 					}
 					return expr1, nil
 				} else {
-					return nil, moerr.NewInvalidInputf(b.GetContext(), "two tuples have different length(%v,%v)", len(leftexpr.Exprs), len(rightexpr.Exprs))
+					return nil, moerr.NewOperandColumns(b.GetContext(), len(leftexpr.Exprs))
 				}
 			}
 		}
@@ -2149,7 +2166,7 @@ func (b *baseBinder) bindComparisonExprWithRepeatedOperands(
 					}
 					return expr1, nil
 				} else {
-					return nil, moerr.NewInvalidInputf(b.GetContext(), "two tuples have different length(%v,%v)", len(leftexpr.Exprs), len(rightexpr.Exprs))
+					return nil, moerr.NewOperandColumns(b.GetContext(), len(leftexpr.Exprs))
 				}
 			}
 		}
@@ -2189,7 +2206,7 @@ func (b *baseBinder) bindComparisonExprWithRepeatedOperands(
 					}
 					return expr1, nil
 				} else {
-					return nil, moerr.NewInvalidInputf(b.GetContext(), "two tuples have different length(%v,%v)", len(leftexpr.Exprs), len(rightexpr.Exprs))
+					return nil, moerr.NewOperandColumns(b.GetContext(), len(leftexpr.Exprs))
 				}
 			}
 		}
@@ -2229,7 +2246,7 @@ func (b *baseBinder) bindComparisonExprWithRepeatedOperands(
 					}
 					return expr1, nil
 				} else {
-					return nil, moerr.NewInvalidInputf(b.GetContext(), "two tuples have different length(%v,%v)", len(leftexpr.Exprs), len(rightexpr.Exprs))
+					return nil, moerr.NewOperandColumns(b.GetContext(), len(leftexpr.Exprs))
 				}
 			}
 		}
@@ -2261,7 +2278,7 @@ func (b *baseBinder) bindComparisonExprWithRepeatedOperands(
 					}
 					return expr1, nil
 				} else {
-					return nil, moerr.NewInvalidInputf(b.GetContext(), "two tuples have different length(%v,%v)", len(leftexpr.Exprs), len(rightexpr.Exprs))
+					return nil, moerr.NewOperandColumns(b.GetContext(), len(leftexpr.Exprs))
 				}
 			}
 		}
@@ -2317,20 +2334,7 @@ func (b *baseBinder) bindComparisonExprWithRepeatedOperands(
 					}
 				}
 
-				leftArg, err = b.useStoredMySQLSpecialTypesForSubqueryComparison(leftArg, rightArg, "=")
-				if err != nil {
-					return nil, err
-				}
-
-				subquery.Typ = plan.SubqueryRef_IN
-				subquery.Child = leftArg
-
-				rightArg.Typ = plan.Type{
-					Id:          int32(types.T_bool),
-					NotNullable: leftArg.Typ.NotNullable && rightArg.Typ.NotNullable,
-				}
-
-				return rightArg, nil
+				return b.bindQuantifiedComparison(leftArg, rightArg, plan.SubqueryRef_IN, "=")
 			} else {
 				return BindFuncExprImplByPlanExpr(b.GetContext(), "in", []*plan.Expr{leftArg, rightArg})
 			}
@@ -2368,20 +2372,7 @@ func (b *baseBinder) bindComparisonExprWithRepeatedOperands(
 					}
 				}
 
-				leftArg, err = b.useStoredMySQLSpecialTypesForSubqueryComparison(leftArg, rightArg, "=")
-				if err != nil {
-					return nil, err
-				}
-
-				subquery.Typ = plan.SubqueryRef_NOT_IN
-				subquery.Child = leftArg
-
-				rightArg.Typ = plan.Type{
-					Id:          int32(types.T_bool),
-					NotNullable: leftArg.Typ.NotNullable && rightArg.Typ.NotNullable,
-				}
-
-				return rightArg, nil
+				return b.bindQuantifiedComparison(leftArg, rightArg, plan.SubqueryRef_NOT_IN, "=")
 			} else {
 				expr, err := BindFuncExprImplByPlanExpr(b.GetContext(), "in", []*plan.Expr{leftArg, rightArg})
 				if err != nil {
@@ -2424,27 +2415,11 @@ func (b *baseBinder) bindComparisonExprWithRepeatedOperands(
 				}
 			}
 
-			child, err = b.useStoredMySQLSpecialTypesForSubqueryComparison(child, expr, op)
-			if err != nil {
-				return nil, err
+			kind := plan.SubqueryRef_ANY
+			if astExpr.SubOp == tree.ALL {
+				kind = plan.SubqueryRef_ALL
 			}
-
-			subquery.Op = op
-			subquery.Child = child
-
-			switch astExpr.SubOp {
-			case tree.ANY, tree.SOME:
-				subquery.Typ = plan.SubqueryRef_ANY
-			case tree.ALL:
-				subquery.Typ = plan.SubqueryRef_ALL
-			}
-
-			expr.Typ = plan.Type{
-				Id:          int32(types.T_bool),
-				NotNullable: expr.Typ.NotNullable && child.Typ.NotNullable,
-			}
-
-			return expr, nil
+			return b.bindQuantifiedComparison(child, expr, kind, op)
 		} else {
 			return nil, moerr.NewInvalidInputf(b.GetContext(), "subquery '%s' is not a quantifying subquery", astExpr.SubOp.ToString())
 		}
@@ -2460,6 +2435,86 @@ func (b *baseBinder) bindComparisonExprWithRepeatedOperands(
 		})
 	}
 	return b.bindFuncExprImplByAstExprWithRepeatedOperands(op, args, depth, repeatedLeft, repeatedRight)
+}
+
+func (b *baseBinder) bindQuantifiedComparison(left, right *Expr, kind plan.SubqueryRef_Type, op string) (*Expr, error) {
+	left, err := b.useStoredMySQLSpecialTypesForSubqueryComparison(left, right, op)
+	if err != nil {
+		return nil, err
+	}
+
+	// A singleton comparison must use scalar decorrelation. Pulling inner
+	// keys into GROUP BY for a MARK join loses the empty group and can
+	// split a range of matching rows into multiple aggregate results.
+	sub := right.GetSub()
+	node, ctx := b.subqueryNodeAndContext(right)
+	// An ORDER BY with hidden keys has a result projection above
+	// the sort. Pagination belongs to the sort in that case.
+	if node != nil && node.NodeType == plan.Node_PROJECT && len(node.Children) == 1 &&
+		node.Limit == nil && node.Offset == nil && len(node.FilterList) == 0 && node.RankOption == nil {
+		if sort := b.builder.qry.Nodes[node.Children[0]]; sort.NodeType == plan.Node_SORT {
+			node = sort
+		}
+	}
+	if sub.Typ == plan.SubqueryRef_SCALAR && sub.RowSize == 1 && ctx != nil && ctx.isCorrelated && len(ctx.aggregates) > 0 &&
+		left.GetList() == nil && !hasSubquery(left) && b.builder.isSingletonAggregate(node, ctx) {
+		// A positive literal LIMIT with zero offset cannot affect this row.
+		// Remove it before scalar pagination tries to partition the input.
+		ctx.unpagedQuantifiedSingleton = node.Limit == nil && node.Offset == nil
+		node.Limit, node.Offset = nil, nil
+		if kind == plan.SubqueryRef_NOT_IN {
+			op = "<>"
+		}
+		// Bind against the result column first, just as a MARK join would.
+		// Treating a scalar subquery as a constant can narrow a wide SUM
+		// to the type of an indexed outer column before comparison.
+		comparison, err := b.builder.generateRowComparison(op, left, ctx, false)
+		if err != nil {
+			return nil, err
+		}
+		right.Typ = ctx.results[0].Typ
+		return replaceColRefs(comparison, ctx.rootTag(), []*Expr{right}), nil
+	}
+
+	sub.Typ = kind
+	sub.Child = left
+	if kind == plan.SubqueryRef_ANY || kind == plan.SubqueryRef_ALL {
+		sub.Op = op
+	}
+	right.Typ = plan.Type{
+		Id:          int32(types.T_bool),
+		NotNullable: left.Typ.NotNullable && right.Typ.NotNullable,
+	}
+	return right, nil
+}
+
+// hasSingleRow alone only proves at most one row. HAVING, pagination
+// and explicit grouping can leave an empty set, even for COUNT(*).
+func (builder *QueryBuilder) isSingletonAggregate(root *plan.Node, ctx *BindContext) bool {
+	if root.Limit != nil {
+		if limit, ok := getLiteralUint64(root.Limit); !ok || limit == 0 {
+			return false
+		}
+	}
+	if root.Offset != nil {
+		if offset, ok := getLiteralUint64(root.Offset); !ok || offset != 0 {
+			return false
+		}
+	}
+	for node := root; len(node.Children) == 1 && len(node.FilterList) == 0 && node.RankOption == nil; {
+		if node != root && (node.Limit != nil || node.Offset != nil) {
+			return false
+		}
+		switch node.NodeType {
+		case plan.Node_PROJECT, plan.Node_SORT, plan.Node_DISTINCT:
+			node = builder.qry.Nodes[node.Children[0]]
+		case plan.Node_AGG:
+			return len(node.GroupBy) == 0 && len(node.BindingTags) == 2 && node.BindingTags[1] == ctx.aggregateTag
+		default:
+			return false
+		}
+	}
+	return false
 }
 
 func (b *baseBinder) bindWithRawMySQLSpecialTypes(bind func() (*Expr, error)) (*Expr, error) {
@@ -2570,12 +2625,16 @@ func (b *baseBinder) bindTupleInByAst(leftTuple *tree.Tuple, rightTuple *tree.Tu
 	candidates := make([]*plan.Expr, 0, len(rightTuple.Exprs))
 
 	for _, rightVal := range rightTuple.Exprs {
-		rightTupleVal, ok := unwrapParenExpr(rightVal).(*tree.Tuple)
+		member := unwrapParenExpr(rightVal)
+		if _, ok := member.(*tree.Subquery); ok {
+			return nil, moerr.NewNYI(b.GetContext(), "subquery member in tuple IN list")
+		}
+		rightTupleVal, ok := member.(*tree.Tuple)
 		if !ok {
-			return nil, moerr.NewInternalError(b.GetContext(), "IN list must contain tuples")
+			return nil, moerr.NewOperandColumns(b.GetContext(), len(leftTuple.Exprs))
 		}
 		if len(leftTuple.Exprs) != len(rightTupleVal.Exprs) {
-			return nil, moerr.NewInternalError(b.GetContext(), "tuple length mismatch")
+			return nil, moerr.NewOperandColumns(b.GetContext(), len(leftTuple.Exprs))
 		}
 
 		equalities := make([]*plan.Expr, 0, len(leftTuple.Exprs))
@@ -3495,7 +3554,7 @@ func (b *baseBinder) bindSQLUdfArgument(name *tree.UnresolvedName) (*plan.Expr, 
 	depth := int32(0)
 	for ctx := b.ctx; ctx != nil; ctx = ctx.parent {
 		if arg, ok := ctx.sqlUdfArgs[argName]; ok {
-			expr, correlated := correlateSQLUdfArgument(arg, depth)
+			expr, correlated := correlateBoundExpr(arg, depth)
 			if correlated {
 				for inner := b.ctx; inner != nil && inner != ctx; inner = inner.parent {
 					inner.isCorrelated = true
@@ -3508,16 +3567,11 @@ func (b *baseBinder) bindSQLUdfArgument(name *tree.UnresolvedName) (*plan.Expr, 
 	return nil, false
 }
 
-func correlateSQLUdfArgument(arg *plan.Expr, depth int32) (*plan.Expr, bool) {
+func correlateBoundExpr(arg *plan.Expr, depth int32) (*plan.Expr, bool) {
 	expr := DeepCopyExpr(arg)
 	correlated := false
 
-	var rewrite func(*plan.Expr)
-	rewrite = func(current *plan.Expr) {
-		if current == nil {
-			return
-		}
-
+	_ = visitPlanExprTree(expr, func(current *plan.Expr) error {
 		switch item := current.Expr.(type) {
 		case *plan.Expr_Col:
 			if depth > 0 {
@@ -3531,40 +3585,9 @@ func correlateSQLUdfArgument(arg *plan.Expr, depth int32) (*plan.Expr, bool) {
 		case *plan.Expr_Corr:
 			item.Corr.Depth += depth
 			correlated = true
-		case *plan.Expr_Lit:
-			rewrite(item.Lit.Src)
-		case *plan.Expr_F:
-			for _, child := range item.F.Args {
-				rewrite(child)
-			}
-		case *plan.Expr_W:
-			rewrite(item.W.WindowFunc)
-			for _, child := range item.W.PartitionBy {
-				rewrite(child)
-			}
-			for _, orderBy := range item.W.OrderBy {
-				if orderBy != nil {
-					rewrite(orderBy.Expr)
-				}
-			}
-			if item.W.Frame != nil {
-				if item.W.Frame.Start != nil {
-					rewrite(item.W.Frame.Start.Val)
-				}
-				if item.W.Frame.End != nil {
-					rewrite(item.W.Frame.End.Val)
-				}
-			}
-		case *plan.Expr_Sub:
-			rewrite(item.Sub.Child)
-		case *plan.Expr_List:
-			for _, child := range item.List.List {
-				rewrite(child)
-			}
 		}
-	}
-
-	rewrite(expr)
+		return nil
+	})
 	return expr, correlated
 }
 
@@ -4511,12 +4534,10 @@ func bindFuncExprImplByPlanExpr(ctx context.Context, name string, args []*Expr, 
 						if otherExpr != nil && otherExpr.GetLit() != nil {
 							return checkNoNeedCast(otherType, colType, otherExpr)
 						}
-						if otherExpr != nil && hasCorrCol(otherExpr) {
-							otherWidth, otherSigned, otherOK := integerTypeWidth(otherOid)
-							colWidth, colSigned, colOK := integerTypeWidth(colOid)
-							return otherOK && colOK &&
-								(otherSigned == colSigned && otherWidth <= colWidth ||
-									!otherSigned && colSigned && otherWidth < colWidth)
+						// Correlated and evaluation-sensitive operands vary at runtime.
+						// Avoiding a column cast must not narrow their comparison domain.
+						if otherExpr != nil && (hasCorrCol(otherExpr) || evaluationCountMatters(otherExpr)) {
+							return integerDomainContains(colOid, otherOid)
 						}
 						// If not a literal, conservatively allow (e.g., column vs column)
 						return true
@@ -5452,6 +5473,10 @@ func storedSetBitmapExpr(expr *Expr) (*Expr, bool) {
 // or SET bitmap.  Keep this narrowly structural: only the wrappers made by
 // makeEnumOrSetDisplayValue are unwrapped.
 func storedMySQLSpecialTypeExpr(expr *Expr) (*Expr, bool) {
+	return storedMySQLSpecialTypeExprForBuilder(expr, nil)
+}
+
+func storedMySQLSpecialTypeExprForBuilder(expr *Expr, builder *QueryBuilder) (*Expr, bool) {
 	if isSetDisplayValueExpr(expr) {
 		return storedSetBitmapExpr(expr)
 	}
@@ -5459,7 +5484,7 @@ func storedMySQLSpecialTypeExpr(expr *Expr) (*Expr, bool) {
 		return expr, false
 	}
 	fn := expr.GetF()
-	if fn == nil || fn.Func == nil || fn.Func.ObjName != moEnumCastIndexToValueFun || !validMySQLSpecialDisplayCall(fn) {
+	if fn == nil || fn.Func == nil || fn.Func.ObjName != moEnumCastIndexToValueFun || !validMySQLSpecialDisplayCallForBuilder(fn, builder) {
 		return expr, false
 	}
 	return DeepCopyExpr(fn.Args[1]), true
@@ -5668,11 +5693,17 @@ func (b *baseBinder) useStoredMySQLSpecialTypesForSubqueryComparison(
 			// Keep the ordinal available until the comparison is bound.
 			recovered, changed, err = enumComparisonOrdinal(project, subCtx, b.builder)
 		case (op == "=" || op == "<>" || op == "!=") && enumPlainTextLiteral(leftItems[i]):
-			selected, found := enumComparisonCollation([]*Expr{leftItems[i], project}, subCtx)
+			// Resolve a direct display wrapper once. Both collation selection and
+			// ordinal recovery otherwise validate the same member domain.
+			comparisonProject := project
+			if raw, ok := storedMySQLSpecialTypeExprForBuilder(project, b.builder); ok && isEnumPlanType(&raw.Typ) {
+				comparisonProject = raw
+			}
+			selected, found := enumComparisonCollation([]*Expr{leftItems[i], comparisonProject}, subCtx)
 			if !found || selected.identity != types.EnumCollationGeneralCI {
 				continue
 			}
-			recovered, changed, err = enumComparisonOrdinal(project, subCtx, b.builder)
+			recovered, changed, err = enumComparisonOrdinal(comparisonProject, subCtx, b.builder)
 		default:
 			continue
 		}
@@ -6165,7 +6196,7 @@ func handleTupleIn(ctx context.Context, name string, leftList *plan.Expr_List, r
 	for _, rightVal := range rightList.List {
 		if rightTuple, ok := rightVal.Expr.(*plan.Expr_List); ok {
 			if len(leftList.List.List) != len(rightTuple.List.List) {
-				return nil, moerr.NewInternalError(ctx, "tuple length mismatch")
+				return nil, moerr.NewOperandColumns(ctx, len(leftList.List.List))
 			}
 
 			equalities := make([]*plan.Expr, 0, len(leftList.List.List))
@@ -6187,7 +6218,7 @@ func handleTupleIn(ctx context.Context, name string, leftList *plan.Expr_List, r
 			candidates = append(candidates, candidate)
 
 		} else {
-			return nil, moerr.NewInternalError(ctx, "IN list must contain tuples")
+			return nil, moerr.NewOperandColumns(ctx, len(leftList.List.List))
 		}
 	}
 

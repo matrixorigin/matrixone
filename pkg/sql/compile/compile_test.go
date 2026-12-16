@@ -901,7 +901,7 @@ func TestJoinMapCancellationScopeCause(t *testing.T) {
 	require.True(t, ok)
 	independentPipeline, stopPipeline := context.WithCancel(query)
 	stopPipeline()
-	gotErr, _ := normalizeScopeRunError(deadlineErr, independentPipeline, query)
+	gotErr, _ := process.ResolvePipelineError(deadlineErr, independentPipeline, query)
 	require.True(t, moerr.IsMoErrCode(gotErr, moerr.ErrRPCTimeout), gotErr)
 }
 
@@ -1684,16 +1684,20 @@ func newShuffleJoinTestNode(dop int32) *plan.Node {
 	leftCol := &plan.Expr{
 		Typ: plan.Type{Id: int32(types.T_int64)},
 		Expr: &plan.Expr_Col{Col: &plan.ColRef{
-			RelPos: 1,
+			RelPos: 0,
 			ColPos: 0,
 		}},
 	}
 	rightCol := &plan.Expr{
 		Typ: plan.Type{Id: int32(types.T_int64)},
 		Expr: &plan.Expr_Col{Col: &plan.ColRef{
-			RelPos: 2,
+			RelPos: 1,
 			ColPos: 0,
 		}},
+	}
+	eq, err := plan2.BindFuncExprImplByPlanExpr(context.Background(), "=", []*plan.Expr{leftCol, rightCol})
+	if err != nil {
+		panic(err)
 	}
 	return &plan.Node{
 		NodeType: plan.Node_JOIN,
@@ -1708,12 +1712,7 @@ func newShuffleJoinTestNode(dop int32) *plan.Node {
 				ShuffleMethod: plan.ShuffleMethod_Reuse,
 			},
 		},
-		OnList: []*plan.Expr{{
-			Typ: plan.Type{Id: int32(types.T_bool)},
-			Expr: &plan.Expr_F{F: &plan.Function{
-				Args: []*plan.Expr{leftCol, rightCol},
-			}},
-		}},
+		OnList: []*plan.Expr{eq},
 		SendMsgList: []plan.MsgHeader{{
 			MsgType: int32(message.MsgJoinMap),
 			MsgTag:  1,

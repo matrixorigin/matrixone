@@ -51,6 +51,64 @@ type mockCompile struct {
 	releaseFunc func()
 }
 
+func TestShowResultMetadata(t *testing.T) {
+	compiler := plan2.NewMockOptimizer(false).CurrentContext()
+	ctx := compiler.GetContext()
+	build := func(sql string) *TxnComputationWrapper {
+		t.Helper()
+		stmt, err := mysql.ParseOne(ctx, sql, 1)
+		require.NoError(t, err)
+		t.Cleanup(stmt.Free)
+		p, err := plan2.BuildPlan(compiler, stmt, false)
+		require.NoError(t, err)
+		return &TxnComputationWrapper{stmt: stmt, plan: p}
+	}
+
+	for _, tc := range []struct {
+		sql   string
+		names []string
+	}{
+		{"show columns from nation", []string{"Field", "Type", "Null", "Key", "Default", "Extra", "Comment"}},
+		{"show full columns from nation", []string{"Field", "Type", "Collation", "Null", "Key", "Default", "Extra", "Privileges", "Comment"}},
+	} {
+		cw := build(tc.sql)
+		cols, err := cw.GetColumns(ctx)
+		require.NoError(t, err)
+		defs := getPreparedResultColumnsFor(cw.stmt, cw.plan, false)
+		prepared, err := columnsToMysqlColumns(ctx, defs, cw.plan.GetQuery())
+		require.NoError(t, err)
+		for _, result := range [][]any{cols, prepared} {
+			require.Len(t, result, len(tc.names))
+			for i, name := range tc.names {
+				col := result[i].(*MysqlColumn)
+				require.Equal(t, name, col.Name())
+				require.Equal(t, name, col.OrgName())
+				require.Empty(t, col.Schema())
+				require.Empty(t, col.Table())
+				require.Empty(t, col.OrgTable())
+			}
+		}
+	}
+
+	// SHOW TABLES uses a separate rewrite for catalog visibility.
+	cw := build("show tables from tpch")
+	cols, err := cw.GetColumns(ctx)
+	require.NoError(t, err)
+	col := cols[0].(*MysqlColumn)
+	require.Equal(t, "Tables_in_tpch", col.OrgName())
+	require.Equal(t, "tbl", col.OrgTable())
+
+	// A client selecting the same catalog column still gets its origin.
+	cw = build("select col.attname as `Field` from mo_catalog.mo_columns col")
+	cols, err = cw.GetColumns(ctx)
+	require.NoError(t, err)
+	col = cols[0].(*MysqlColumn)
+	require.Equal(t, "mo_catalog", col.Schema())
+	require.Equal(t, "col", col.Table())
+	require.Equal(t, "mo_columns", col.OrgTable())
+	require.Equal(t, "attname", col.OrgName())
+}
+
 func TestResourceAttemptOwnerEligible(t *testing.T) {
 	require.True(t, resourceAttemptOwnerEligible(&Session{}))
 	require.False(t, resourceAttemptOwnerEligible(&backSession{}))
@@ -188,8 +246,9 @@ func TestInitExecuteStmtParamPreservesBinaryFlagPerUserVariable(t *testing.T) {
 	isBin, err = ses.txnCompileCtx.ResolveVariableIsBin("system_var", true, false)
 	require.NoError(t, err)
 	require.False(t, isBin)
-	_, err = ses.txnCompileCtx.ResolveVariableIsBin("missing", false, false)
-	require.Error(t, err)
+	isBin, err = ses.txnCompileCtx.ResolveVariableIsBin("missing", false, false)
+	require.NoError(t, err)
+	require.False(t, isBin)
 	cw.proc.SetResolveVariableFunc(func(name string, _, _ bool) (interface{}, error) {
 		variable, err := ses.GetUserDefinedVar(name)
 		if err != nil {
@@ -362,6 +421,49 @@ func TestPreparedSetExpressionParamsAfterInit(t *testing.T) {
 	first.Free(cw.proc.Mp())
 	require.Equal(t, "9", cw.proc.GetPrepareParams().GetStringAt(0))
 	require.Same(t, second, prepareStmt.params)
+}
+
+func TestExecuteWithUndefinedUserVariable(t *testing.T) {
+	ses, prepareStmt, cw, _ := newPreparedExecuteEnvForSQL(t, 103, "select ?")
+	defer prepareStmt.Close()
+
+	arg := &plan.Expr{Expr: &plan.Expr_V{V: &plan.VarRef{Name: "unassigned"}}}
+	params, values, binary, kinds, err := buildExecuteUserParams(cw.proc, []*plan.Expr{arg})
+	require.NoError(t, err)
+	defer params.Free(cw.proc.Mp())
+	require.True(t, params.IsNull(0))
+	require.Equal(t, []any{plan2.ParamValue{Value: nil}}, values)
+	require.Equal(t, []bool{false}, binary)
+	require.Equal(t, []vector.PrepareParamKind{vector.PrepareParamNone}, kinds)
+
+	// SQL reads must not create a variable or change strict internal lookups.
+	_, err = ses.GetUserDefinedVar("unassigned")
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrInternal))
+}
+
+func TestSQLExecuteUnknownStatement(t *testing.T) {
+	ses, prepared, cw, execCtx := newPreparedExecuteEnvForSQL(t, 104, "select 1")
+	defer prepared.Close()
+	name := "missing_stmt"
+	_, err := ses.GetPrepareStmt(execCtx.reqCtx, name)
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidState))
+
+	check := func(err error) {
+		t.Helper()
+		var sqlErr *moerr.Error
+		require.ErrorAs(t, err, &sqlErr)
+		require.Equal(t, moerr.ErrUnknownStmtHandler, sqlErr.ErrorCode())
+		require.Equal(t, moerr.ER_UNKNOWN_STMT_HANDLER, sqlErr.MySQLCode())
+		require.Equal(t, "HY000", sqlErr.SqlState())
+	}
+	_, _, _, _, _, err = initExecuteStmtParam(execCtx, ses, cw, &plan.Execute{Name: name}, "")
+	check(err)
+	can, err := statementCanBeExecutedInUncommittedTransaction(execCtx.reqCtx, ses, tree.NewExecute(tree.Identifier(name)))
+	require.False(t, can)
+	check(err)
+
+	_, _, _, _, _, err = initExecuteStmtParam(execCtx, ses, cw, nil, name)
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidState))
 }
 
 func TestInitExecuteStmtParamFreesParamsOnResolveError(t *testing.T) {
@@ -1068,6 +1170,32 @@ func TestInitExecuteStmtParamRebuildsPreparedPlanWhenSQLModePresenceChanges(t *t
 	require.NotNil(t, retStmt)
 	require.True(t, prepareStmt.NativeMode)
 	require.NotSame(t, originalPlan, prepareStmt.PreparePlan)
+}
+
+func TestInitExecuteStmtParamRebuildsPreparedPlanWhenNoUnsignedSubtractionChanges(t *testing.T) {
+	ses, prepareStmt, cw, execCtx := newPreparedExecuteEnv(t, 112)
+	defer prepareStmt.Close()
+
+	execCtx.reqCtx = defines.AttachAccountId(execCtx.reqCtx, catalog.System_Account)
+	require.NoError(t, ses.SetSessionSysVar(execCtx.reqCtx, "sql_mode", "ONLY_FULL_GROUP_BY"))
+	prepareStmt.NoUnsignedSubtraction = false
+	originalPlan := prepareStmt.PreparePlan
+	require.NoError(t, ses.SetSessionSysVar(execCtx.reqCtx, "sql_mode", "ONLY_FULL_GROUP_BY,NO_UNSIGNED_SUBTRACTION"))
+
+	retComp, retPlan, retStmt, _, _, err := initExecuteStmtParam(execCtx, ses, cw, nil, prepareStmt.Name)
+	require.NoError(t, err)
+	require.Nil(t, retComp)
+	require.NotNil(t, retPlan)
+	require.NotNil(t, retStmt)
+	require.True(t, prepareStmt.NoUnsignedSubtraction)
+	require.NotSame(t, originalPlan, prepareStmt.PreparePlan)
+
+	rebuiltPlan := prepareStmt.PreparePlan
+	require.NoError(t, ses.SetSessionSysVar(execCtx.reqCtx, "sql_mode", "ONLY_FULL_GROUP_BY"))
+	_, _, _, _, _, err = initExecuteStmtParam(execCtx, ses, cw, nil, prepareStmt.Name)
+	require.NoError(t, err)
+	require.False(t, prepareStmt.NoUnsignedSubtraction)
+	require.NotSame(t, rebuiltPlan, prepareStmt.PreparePlan)
 }
 
 func TestInitExecuteStmtParamBypassesButRetainsCachedTopologyForExplicitSchedulingIntent(t *testing.T) {

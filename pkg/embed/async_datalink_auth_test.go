@@ -34,15 +34,16 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// waitFulltext2CDC waits for the index job to process the preceding write on
-// writer's CN. A tail chunk may belong to an earlier write or an empty snapshot.
-func waitFulltext2CDC(t *testing.T, cluster Cluster, writer cnservice.Service, conn interface {
+// Capture the writer CN's upper bound immediately after the write. Waiting
+// for another index first can otherwise move the target to an unrelated commit.
+func fulltext2CDCTarget(writer cnservice.Service) types.TS {
+	return types.TimestampToTS(writer.GetTxnClient().GetLatestCommitTS())
+}
+
+func waitFulltext2CDC(t *testing.T, cluster Cluster, target types.TS, conn interface {
 	QueryRowContext(context.Context, string, ...any) *sql.Row
 }, table, index string) {
 	t.Helper()
-	// The CN-wide value is an upper bound: concurrent commits may advance it
-	// beyond this write. Call immediately after a write on this same CN.
-	target := types.TimestampToTS(writer.GetTxnClient().GetLatestCommitTS())
 	require.False(t, target.IsEmpty(), "missing commit timestamp for %s", table)
 
 	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
@@ -213,7 +214,17 @@ func testAsyncDatalinkSourceAdmission(t *testing.T, c Cluster, admin *sql.DB, en
 	stable := "stage://async_source_stable/content.txt"
 	exec("create table changed_sources(id bigint primary key,p1 datalink,p2 datalink,status int,fulltext2 changed_ft(p1,p2))")
 	exec("insert into changed_sources values(1," + sqlquote.String(stable) + "," + sqlquote.String(remote) + ",0),(2," + sqlquote.String(stable) + "," + sqlquote.String(remote) + ",0)")
-	waitFulltext2CDC(t, c, service, conn, "changed_sources", "changed_ft")
+	// Let both independent jobs process their initial writes in the same
+	// scheduling interval. Each index must still reach its own watermark.
+	changedTarget := fulltext2CDCTarget(service)
+	// Actual supported local lifecycle: acquire text with the foreground authority,
+	// then maintain committed TEXT through CDC, without synchronous rebuilding.
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "async-initial.txt"), []byte("initiallocaltoken document"), 0600))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "async-update.txt"), []byte("updatedlocaltoken document"), 0600))
+	exec("create table local_text(id bigint primary key,body text,fulltext2 text_ft(body))")
+	exec("insert into local_text values(1,load_text('stage://async_source_local/async-initial.txt'))")
+	waitFulltext2CDC(t, c, fulltext2CDCTarget(service), conn, "local_text", "text_ft")
+	waitFulltext2CDC(t, c, changedTarget, conn, "changed_sources", "changed_ft")
 	exec("create table unchanged_peer(id bigint primary key,status int)")
 	exec("insert into unchanged_peer values(1,0)")
 	// The admission checks deliberately make the source unreadable. Hold this
@@ -310,11 +321,14 @@ func testAsyncDatalinkSourceAdmission(t *testing.T, c Cluster, admin *sql.DB, en
 	// empty document. Keep both repaired sources non-NULL for the CDC oracle;
 	// NULL admission is covered by docs and the scalar eligibility tests.
 	exec("update changed_sources set p1='stage://async_source_stable/file-sample_100kB.docx',p2='stage://async_source_remote/file-sample_100kB.docx',status=3 where id=1")
+	changedTarget = fulltext2CDCTarget(service)
 	removed, err := removeFault()
 	require.NoError(t, err)
 	require.True(t, removed, "changed_sources CDC fault must remain installed")
 	removeFault = nil
-	waitFulltext2CDC(t, c, service, conn, "changed_sources", "changed_ft")
+	exec("update local_text set body=load_text('stage://async_source_local/async-update.txt') where id=1")
+	waitFulltext2CDC(t, c, fulltext2CDCTarget(service), conn, "local_text", "text_ft")
+	waitFulltext2CDC(t, c, changedTarget, conn, "changed_sources", "changed_ft")
 	var finalPath string
 	var finalPeer sql.NullString
 	require.NoError(t, conn.QueryRowContext(t.Context(), "select p1,p2,status from changed_sources where id=1").Scan(&finalPath, &finalPeer, &status))
@@ -328,15 +342,6 @@ func testAsyncDatalinkSourceAdmission(t *testing.T, c Cluster, admin *sql.DB, en
 	require.NoError(t, conn.QueryRowContext(t.Context(), "select count(*) from changed_sources where id=1 and match(p1,p2) against('matrixone')").Scan(&count))
 	require.Zero(t, count)
 
-	// Actual supported local lifecycle: acquire text with the foreground authority,
-	// then maintain committed TEXT through CDC, without synchronous rebuilding.
-	require.NoError(t, os.WriteFile(filepath.Join(dir, "async-initial.txt"), []byte("initiallocaltoken document"), 0600))
-	require.NoError(t, os.WriteFile(filepath.Join(dir, "async-update.txt"), []byte("updatedlocaltoken document"), 0600))
-	exec("create table local_text(id bigint primary key,body text,fulltext2 text_ft(body))")
-	exec("insert into local_text values(1,load_text('stage://async_source_local/async-initial.txt'))")
-	waitFulltext2CDC(t, c, service, conn, "local_text", "text_ft")
-	exec("update local_text set body=load_text('stage://async_source_local/async-update.txt') where id=1")
-	waitFulltext2CDC(t, c, service, conn, "local_text", "text_ft")
 	require.NoError(t, conn.QueryRowContext(t.Context(), "select count(*) from local_text where match(body) against('updatedlocaltoken')").Scan(&count))
 	require.Equal(t, 1, count)
 	require.NoError(t, conn.QueryRowContext(t.Context(), "select count(*) from local_text where match(body) against('initiallocaltoken')").Scan(&count))

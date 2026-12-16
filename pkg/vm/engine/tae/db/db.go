@@ -393,20 +393,21 @@ func (db *DB) ReplayWal(
 	ctx context.Context,
 	maxTs types.TS,
 	lsn uint64,
-	onDone func(), // onDone must be called after replay is done or failed
+	releaseCheckpointReplay func(), // Release the checkpoint pins after WAL replay finishes.
 ) (ctl *replayCtl, err error) {
 	db.LogtailMgr.UpdateMaxCommittedLSN(lsn)
 
 	replayer := newWalReplayer(db, maxTs, lsn)
+	replayer.releaseCheckpointReplay = releaseCheckpointReplay
 	var mode driver.ReplayMode
 	if db.GetTxnMode() == DBTxnMode_Replay {
 		mode = driver.ReplayMode_ReplayForever
 	} else {
 		mode = driver.ReplayMode_ReplayForWrite
 	}
-	if ctl, err = replayer.Schedule(ctx, mode, onDone); err != nil {
-		if onDone != nil {
-			onDone()
+	if ctl, err = replayer.Schedule(ctx, mode, nil); err != nil {
+		if releaseCheckpointReplay != nil {
+			releaseCheckpointReplay()
 		}
 	}
 	return

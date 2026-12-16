@@ -345,6 +345,15 @@ func (idx *IvfflatSearchIndex[T]) entryQueryExpression(
 		"ivfflat: cannot encode %T query for entries vector type %s", query, vectorType.String()))
 }
 
+func centroidPredicate(ids []int64) string {
+	inValues := make([]string, 0, len(ids))
+	for _, c := range ids {
+		inValues = append(inValues, strconv.FormatInt(c, 10))
+	}
+	return fmt.Sprintf("%s IN (%s)",
+		sqlquote.Ident(catalog.SystemSI_IVFFLAT_TblCol_Entries_id), strings.Join(inValues, ","))
+}
+
 func (idx *IvfflatSearchIndex[T]) buildSearchRoundSQL(
 	idxcfg vectorindex.IndexConfig,
 	tblcfg vectorindex.IndexTableConfig,
@@ -356,13 +365,7 @@ func (idx *IvfflatSearchIndex[T]) buildSearchRoundSQL(
 	readerParam *plan.IndexReaderParam,
 	roundLimit uint,
 ) (string, error) {
-	inValues := make([]string, 0, len(activeCentroidIDs))
-	for _, c := range activeCentroidIDs {
-		inValues = append(inValues, strconv.FormatInt(c, 10))
-	}
-
-	predicate := fmt.Sprintf("%s IN (%s)",
-		sqlquote.Ident(catalog.SystemSI_IVFFLAT_TblCol_Entries_id), strings.Join(inValues, ","))
+	predicate := centroidPredicate(activeCentroidIDs)
 	sql, err := idx.buildEntriesSearchSQL(idxcfg, tblcfg, query, version, includeCols, predicate, pushdownFilterSQL, readerParam, false)
 	if err != nil {
 		return "", err
@@ -654,6 +657,25 @@ func (idx *IvfflatSearchIndex[T]) searchExact(
 	}
 	predicate := fmt.Sprintf("%s(%s, ?)", defines.IvfExactPkInName,
 		sqlquote.Ident(catalog.SystemSI_IVFFLAT_TblCol_Entries_pk))
+	// For large non-bitset domains exact refers to PK qualification, not
+	// exhaustive vector search. Apply the same probe set to every chunk
+	// before ordering and limiting. Keep the small-domain fast path exact.
+	if rt.FixedPreProbe && rt.RuntimeFilterData.Rows() > keycodec.SmallMembershipKeyRows && rt.Probe < idxcfg.Ivfflat.Lists {
+		ids, err := idx.findCentroids(sqlproc, query, idxcfg, rt.Probe, 0)
+		if err != nil {
+			return nil, nil, err
+		}
+		if len(ids) == 0 {
+			if rt.SearchCursor != nil {
+				rt.SearchCursor.Exhausted = true
+			}
+			if rt.IncludeResult != nil {
+				*rt.IncludeResult = newIncludeResult(includeCols)
+			}
+			return []any{}, nil, nil
+		}
+		predicate += " AND " + centroidPredicate(ids)
+	}
 	// A NULL can switch scoring kernels. Only CPU float32 L2 has the same
 	// precision on both paths; in particular, preserve the VECF64 kernel.
 	_, float32Query := any(query).([]float32)

@@ -429,8 +429,11 @@ func (l *Lexer) setCTEEffects(name string, effects selectEffects) {
 }
 
 func (l *Lexer) AppendStmt(stmt tree.Statement) {
-	if prepared, ok := stmt.(*tree.PrepareStmt); ok {
-		prepared.Parameters = &tree.ParameterRange{
+	switch s := stmt.(type) {
+	case *tree.Do:
+		s.HasParameterMarkers = l.paramIndex > l.statementParamStart
+	case *tree.PrepareStmt:
+		s.Parameters = &tree.ParameterRange{
 			First: l.statementParamStart + 1,
 			Count: l.paramIndex - l.statementParamStart,
 		}

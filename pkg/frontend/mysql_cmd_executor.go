@@ -695,6 +695,11 @@ func handleShowTableStatus(ses *Session, execCtx *ExecCtx, stmt *tree.ShowTableS
 			mrs.AddRow(row)
 			continue
 		}
+		if !isView && len(row) > showTableStatusCollationIdx {
+			if col := showTableStatusCollation(ctx, tableDef); col != "" {
+				row[showTableStatusCollationIdx] = col
+			}
+		}
 		if slices.Contains(needRowsAndSizeTableTypes, tableDef.TableType) {
 			tblNames = append(tblNames, tableName)
 			tblIdxes = append(tblIdxes, i)
@@ -769,6 +774,91 @@ func handleShowTableStatus(ses *Session, execCtx *ExecCtx, stmt *tree.ShowTableS
 		ses.data[idx][7] = indexLengths[tblName]
 	}
 	return nil
+}
+
+const showTableStatusCollationIdx = 13
+
+func showTableStatusCollation(ctx context.Context, tableDef *plan.TableDef) string {
+	if tableDef == nil {
+		return ""
+	}
+	if unsupported := tableDef.GetEnumUnsupportedDefault(); unsupported != nil {
+		if col := strings.TrimSpace(unsupported.GetCollation()); col != "" {
+			return strings.ToLower(col)
+		}
+		if cs := strings.TrimSpace(unsupported.GetCharset()); cs != "" {
+			return defaultCollationForCharset(cs)
+		}
+	}
+	if name := types.EnumCollationName(tableDef.GetDefaultCharset()); name != "" {
+		return name
+	}
+	if createSQL := tableDef.GetCreatesql(); createSQL != "" {
+		if col := collationFromCreateTableSQL(ctx, createSQL); col != "" {
+			return col
+		}
+	}
+	return ""
+}
+
+func defaultCollationForCharset(charset string) string {
+	cs := strings.ToLower(strings.TrimSpace(charset))
+	switch cs {
+	case "utf8mb4", "utf8":
+		return "utf8mb4_bin"
+	case "utf8mb3":
+		return "utf8mb3_general_ci"
+	case "binary":
+		return "binary"
+	case "latin1":
+		return "latin1_swedish_ci"
+	case "ascii":
+		return "ascii_general_ci"
+	case "ucs2":
+		return "ucs2_general_ci"
+	case "utf16":
+		return "utf16_general_ci"
+	case "utf32":
+		return "utf32_general_ci"
+	}
+	for _, c := range Collations {
+		if strings.EqualFold(c.charset, cs) && strings.EqualFold(c.isDefault, "YES") {
+			return c.collationName
+		}
+	}
+	return ""
+}
+
+func collationFromCreateTableSQL(ctx context.Context, createSQL string) string {
+	upper := strings.ToUpper(createSQL)
+	if !strings.Contains(upper, "COLLATE") && !strings.Contains(upper, "CHARSET") && !strings.Contains(upper, "CHARACTER") {
+		return ""
+	}
+	stmt, err := parsers.ParseOne(ctx, dialect.MYSQL, createSQL, 1)
+	if err != nil {
+		return ""
+	}
+	defer stmt.Free()
+	ct, ok := stmt.(*tree.CreateTable)
+	if !ok {
+		return ""
+	}
+	var charset, collate string
+	for _, option := range ct.Options {
+		switch opt := option.(type) {
+		case *tree.TableOptionCharset:
+			charset = strings.TrimSpace(opt.Charset)
+		case *tree.TableOptionCollate:
+			collate = strings.TrimSpace(opt.Collate)
+		}
+	}
+	if collate != "" {
+		return strings.ToLower(collate)
+	}
+	if charset != "" {
+		return defaultCollationForCharset(charset)
+	}
+	return ""
 }
 
 // getDataFromPipeline: extract the data from the pipeline.
@@ -939,154 +1029,153 @@ func doSetVar(
 	sql string,
 	preparedExpression bool,
 ) error {
-	var err error = nil
-	var ok bool
-	var userVarValueType types.Type
-	setVarFunc := func(system, global bool, name string, value interface{}, sql string) error {
-		var oldValueRaw interface{}
-		if system {
-			if global {
-				if err = doCheckRole(execCtx.reqCtx, ses); err != nil {
-					return err
-				}
-				if err = ses.SetGlobalSysVar(execCtx.reqCtx, name, value); err != nil {
-					return err
-				}
-			} else {
-				if strings.ToLower(name) == "autocommit" {
-					if oldValueRaw, err = ses.GetSessionSysVar("autocommit"); err != nil {
-						return err
-					}
-				}
-				if err = ses.SetSessionSysVar(execCtx.reqCtx, name, value); err != nil {
-					return err
-				}
-				if strings.ToLower(name) == "autocommit" {
-					var oldValue, newValue bool
-
-					if oldValue, err = valueIsBoolTrue(oldValueRaw); err != nil {
-						return err
-					}
-
-					if newValue, err = valueIsBoolTrue(value); err != nil {
-						return err
-					}
-
-					if err = ses.GetTxnHandler().SetAutocommit(execCtx, oldValue, newValue); err != nil {
-						return err
-					}
-				}
-			}
-		} else {
-			err = ses.setUserDefinedVarWithType(
-				name, value, sql, userVarValueType)
-			if err != nil {
-				return err
-			}
-		}
-		return nil
-	}
-
-	for _, assign := range sv.Assignments {
-		name := assign.Name
-		var value interface{}
-		userVarValueType = types.Type{}
-
-		value, err = getExprValueWithPrepareMeta(
-			assign.Value, ses, execCtx, preparedExpression,
-			&userVarValueType)
+	assignments := sv.Assignments
+	if execCtx.migrationRuntimeVars != nil {
+		var err error
+		assignments, err = migrationSetAssignments(sv)
 		if err != nil {
 			return err
 		}
+	}
+	for _, assign := range assignments {
+		_, useDefault := assign.Value.(*tree.DefaultVal)
+		if assign.SetNames {
+			var charset string
+			if useDefault {
+				value, err := ses.sessionSysVarDefault(execCtx.reqCtx, "character_set_client")
+				if err != nil {
+					return err
+				}
+				charset, _ = value.(string)
+			} else {
+				charset = assign.Value.String()
+			}
+			var collation string
+			_, defaultCollation := assign.Reserved.(*tree.DefaultVal)
+			explicitCollation := assign.Reserved != nil && !defaultCollation
+			if explicitCollation {
+				collation = assign.Reserved.String()
+			}
+			if err := ses.setNames(execCtx.reqCtx, charset, collation, explicitCollation); err != nil {
+				return err
+			}
+			if useDefault || defaultCollation {
+				ses.hasSessionDefault.Store(true)
+			}
+			continue
+		}
+		name := assign.Name
+		var value interface{}
+		var userVarValueType types.Type
+		var err error
 
-		if systemVar, ok := gSysVarsDefs[name]; ok {
-			if isDefault, ok := value.(bool); ok && isDefault {
-				value = systemVar.Default
+		if assign.System && useDefault {
+			def, exists := gSysVarsDefs[canonicalSystemVariableName(name)]
+			if !exists {
+				return moerr.NewInternalErrorNoCtx(errorSystemVariableDoesNotExist())
+			}
+			value = def.Default
+			if !assign.Global && def.Scope == ScopeBoth {
+				value, err = ses.sessionSysVarDefault(execCtx.reqCtx, name)
+				if err != nil {
+					return err
+				}
+			}
+		} else {
+			value, err = getExprValueWithPrepareMeta(
+				assign.Value, ses, execCtx, preparedExpression,
+				&userVarValueType)
+			if err != nil {
+				return err
 			}
 		}
 
-		//TODO : fix SET NAMES after parser is ready
-		if name == "names" {
-			//replaced into three system variable:
-			//character_set_client, character_set_connection, and character_set_results
-			replacedBy := []string{
-				"character_set_client", "character_set_connection", "character_set_results",
-			}
-			for _, rb := range replacedBy {
-				err = setVarFunc(assign.System, assign.Global, rb, value, sql)
-				if err != nil {
-					return err
-				}
-			}
-		} else if name == "clear_privilege_cache" {
-			//if it is global variable, it does nothing.
-			if !assign.Global {
-				//if the value is 'on or off', just invalidate the privilege cache
-				ok, err = valueIsBoolTrue(value)
-				if err != nil {
-					return err
-				}
-
-				if ok {
-					cache := ses.GetPrivilegeCache()
-					if cache != nil {
-						cache.invalidate()
-					}
-				}
-				err = setVarFunc(assign.System, assign.Global, name, value, sql)
-				if err != nil {
-					return err
-				}
-			}
-		} else if name == "enable_privilege_cache" {
-			ok, err = valueIsBoolTrue(value)
-			if err != nil {
+		if !assign.System {
+			if err := ses.setUserDefinedVarWithType(name, value, sql, userVarValueType); err != nil {
 				return err
 			}
-
-			//disable privilege cache. clean the cache.
-			if !ok {
-				cache := ses.GetPrivilegeCache()
-				if cache != nil {
-					cache.invalidate()
-				}
-			}
-			err = setVarFunc(assign.System, assign.Global, name, value, sql)
-			if err != nil {
-				return err
-			}
-		} else if name == "runtime_filter_limit_in" {
-			err = setVarFunc(assign.System, assign.Global, name, value, sql)
-			if err != nil {
-				return err
-			}
-			runtime.ServiceRuntime(ses.service).SetGlobalVariables("runtime_filter_limit_in", value)
-		} else if name == "runtime_filter_limit_bloom_filter" {
-			err = setVarFunc(assign.System, assign.Global, name, value, sql)
-			if err != nil {
-				return err
-			}
-			runtime.ServiceRuntime(ses.service).SetGlobalVariables("runtime_filter_limit_bloom_filter", value)
-		} else if name == "disable_agg_statement" {
-			err = setVarFunc(assign.System, assign.Global, name, value, sql)
-			if err != nil {
-				return err
-			}
-			boolVal := InitSystemVariableBoolType("_")
-			ses.disableAgg = boolVal.IsTrue(value)
-		} else {
-			err = setVarFunc(assign.System, assign.Global, name, value, sql)
-			if err != nil {
-				return err
-			}
+			continue
+		}
+		if err := setSystemVariable(ses, execCtx, name, value, assign.Global); err != nil {
+			return err
+		}
+		if useDefault && !assign.Global {
+			ses.hasSessionDefault.Store(true)
 		}
 	}
-	return err
+	return nil
+}
+
+func setSystemVariable(ses *Session, execCtx *ExecCtx, name string, value any, global bool) error {
+	name = canonicalSystemVariableName(name)
+	var vars *SystemVariables
+	if global {
+		if name == "clear_privilege_cache" {
+			return nil
+		}
+		if err := doCheckRole(execCtx.reqCtx, ses); err != nil {
+			return err
+		}
+		if err := ses.SetGlobalSysVar(execCtx.reqCtx, name, value); err != nil {
+			return err
+		}
+		vars = ses.GetGlobalSysVars()
+	} else {
+		if err := ses.setSessionSysVar(execCtx.reqCtx, name, value, execCtx); err != nil {
+			return err
+		}
+		vars = ses.GetSessionSysVars()
+	}
+
+	// Side effects must observe the value accepted by the variable's setter.
+	// A scalar expression (e.g. TRUE) can have a different Go type.
+	switch name {
+	case "runtime_filter_limit_in", "runtime_filter_limit_bloom_filter":
+		if execCtx.migrationRuntimeVars != nil {
+			execCtx.migrationRuntimeVars[name] = vars.Get(name)
+		} else {
+			runtime.ServiceRuntime(ses.service).SetGlobalVariables(name, vars.Get(name))
+		}
+	case "clear_privilege_cache", "enable_privilege_cache":
+		on := SystemVariableBoolType{}.IsTrue(vars.Get(name))
+		if (name == "clear_privilege_cache" && on) || (name == "enable_privilege_cache" && !on) {
+			if cache := ses.GetPrivilegeCache(); cache != nil {
+				cache.invalidate()
+			}
+		}
+	case "disable_agg_statement":
+		ses.disableAgg = SystemVariableBoolType{}.IsTrue(vars.Get(name))
+	}
+	return nil
 }
 
 /*
 handle setvar
 */
+func executeDo(ses *Session, execCtx *ExecCtx, stmt *tree.Do) error {
+	prepared := preparedSetExpression(execCtx)
+	if !prepared && stmt.HasParameterMarkers {
+		return moerr.NewParseError(execCtx.reqCtx, "parameter markers are only allowed in prepared statements")
+	}
+	for _, item := range stmt.Exprs {
+		var valueType types.Type
+		var resultType *types.Type
+		if item.Target != nil {
+			resultType = &valueType
+		}
+		value, err := evalScalarExpression(item.Expr, ses, execCtx, prepared, item.Target == nil, resultType)
+		if err != nil {
+			return err
+		}
+		if item.Target != nil {
+			if err := ses.setUserDefinedVarWithType(item.Target.Name, value, execCtx.sqlOfStmt, valueType); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 func handleSetVar(ses FeSession, execCtx *ExecCtx, sv *tree.SetVar, sql string) error {
 	err := doSetVar(
 		ses.(*Session), execCtx, sv, sql, preparedSetExpression(execCtx))
@@ -1330,9 +1419,25 @@ func handleAnalyzeStmt(ses *Session, execCtx *ExecCtx, stmt *tree.AnalyzeStmt) e
 		return moerr.NewInternalError(execCtx.reqCtx, "ANALYZE TABLE requires at least one table")
 	}
 
-	results := make([]ExecResult, 0, len(stmt.Entries))
+	useMySQLStatus := true
+	for _, entry := range stmt.Entries {
+		if len(entry.Cols) > 0 {
+			useMySQLStatus = false
+			break
+		}
+	}
+
+	var results []ExecResult
+	var statusRows [][4]string
+	if useMySQLStatus {
+		statusRows = make([][4]string, 0, len(stmt.Entries))
+	} else {
+		results = make([]ExecResult, 0, len(stmt.Entries))
+	}
 	for _, entry := range stmt.Entries {
 		cols := entry.Cols
+		var obj *plan.ObjectRef
+		var def *plan.TableDef
 		var measurement analyzeIndexMeasurement
 		if len(cols) == 0 {
 			// Restore tcc.execCtx to the outer execCtx; the inner doComQuery
@@ -1341,7 +1446,8 @@ func handleAnalyzeStmt(ses *Session, execCtx *ExecCtx, stmt *tree.AnalyzeStmt) e
 			if tcc := ses.GetTxnCompileCtx(); tcc != nil {
 				tcc.SetExecCtx(execCtx)
 			}
-			obj, def, err := resolveAnalyzeTable(ses, execCtx.reqCtx, entry.Table)
+			var err error
+			obj, def, err = resolveAnalyzeTableFunc(ses, execCtx.reqCtx, entry.Table)
 			if err != nil {
 				return err
 			}
@@ -1367,10 +1473,56 @@ func handleAnalyzeStmt(ses *Session, execCtx *ExecCtx, stmt *tree.AnalyzeStmt) e
 		if err != nil {
 			return err
 		}
-		results = append(results, result)
+		if useMySQLStatus {
+			statusRows = append(statusRows, [4]string{
+				formatAnalyzeStatusTableName(ses, entry.Table, obj, def),
+				"analyze",
+				"status",
+				"OK",
+			})
+		} else {
+			results = append(results, result)
+		}
 	}
-	execCtx.results = results
+	if useMySQLStatus {
+		execCtx.results = []ExecResult{buildAnalyzeStatusResultSet(statusRows)}
+	} else {
+		execCtx.results = results
+	}
 	return nil
+}
+
+func formatAnalyzeStatusTableName(ses *Session, tbl *tree.TableName, obj *plan.ObjectRef, def *plan.TableDef) string {
+	dbName := ""
+	if obj != nil && obj.SchemaName != "" {
+		dbName = obj.SchemaName
+	} else if tcc := ses.GetTxnCompileCtx(); tcc != nil && tbl != nil {
+		dbName = resolveAnalyzeDatabase(tcc, tbl)
+	}
+	tblName := ""
+	if def != nil && def.Name != "" {
+		tblName = def.Name
+	} else if tbl != nil {
+		tblName = string(tbl.Name())
+	}
+	if dbName != "" {
+		return dbName + "." + tblName
+	}
+	return tblName
+}
+
+func buildAnalyzeStatusResultSet(rows [][4]string) *MysqlResultSet {
+	mrs := &MysqlResultSet{}
+	for _, colName := range []string{"Table", "Op", "Msg_type", "Msg_text"} {
+		col := new(MysqlColumn)
+		col.SetColumnType(defines.MYSQL_TYPE_VARCHAR)
+		col.SetName(colName)
+		mrs.AddColumn(col)
+	}
+	for _, r := range rows {
+		mrs.AddRow([]any{r[0], r[1], r[2], r[3]})
+	}
+	return mrs
 }
 
 func inheritAnalyzeRewriteHint(outerSQL, derivedSQL string) string {
@@ -1533,6 +1685,8 @@ func resolveAnalyzeDatabase(tcc *TxnCompilerContext, tbl *tree.TableName) string
 	return tcc.DefaultDatabase()
 }
 
+var resolveAnalyzeTableFunc = resolveAnalyzeTable
+
 func resolveAnalyzeTable(ses *Session, ctx context.Context, tbl *tree.TableName) (*plan.ObjectRef, *plan.TableDef, error) {
 	tcc := ses.GetTxnCompileCtx()
 	dbName := resolveAnalyzeDatabase(tcc, tbl)
@@ -1600,7 +1754,7 @@ func doExplainStmt(reqCtx context.Context, ses *Session, stmt *tree.ExplainStmt,
 		paramVals := ses.GetTxnCompileCtx().tcw.ParamVals()
 		if len(paramVals) > 0 {
 			//replace the param var in the plan by the param value
-			exPlan, err = plan2.FillValuesOfParamsInPlan(reqCtx, exPlan, paramVals)
+			exPlan, err = plan2.FillValuesOfParamsInPlan(withSessionNoUnsignedSubtraction(reqCtx, ses), exPlan, paramVals)
 			if err != nil {
 				return err
 			}
@@ -1638,7 +1792,7 @@ func writeExplainResult(
 	if err != nil {
 		return err
 	}
-	if explainSchedulingEnabled(ses) {
+	if es.Format != explain.EXPLAIN_FORMAT_JSON && explainSchedulingEnabled(ses) {
 		if rawSQL == "" {
 			rawSQL = ses.GetSql()
 		}
@@ -1661,9 +1815,16 @@ func writeExplainResult(
 
 	//2. fill the result set
 	//column
+	explainColName := plan2.GetPlanTitle(explainQuery.QueryPlan, txnHaveDDL)
+	if es.Format == explain.EXPLAIN_FORMAT_JSON {
+		explainColName = "EXPLAIN"
+	}
 	col1 := new(MysqlColumn)
 	col1.SetColumnType(defines.MYSQL_TYPE_VAR_STRING)
-	col1.SetName(plan2.GetPlanTitle(explainQuery.QueryPlan, txnHaveDDL))
+	col1.SetName(explainColName)
+	if es.Format == explain.EXPLAIN_FORMAT_JSON {
+		col1.SetLength(math.MaxUint32)
+	}
 
 	mrs := ses.GetMysqlResultSet()
 	mrs.AddColumn(col1)
@@ -1766,7 +1927,7 @@ func handleExplainStmt(ses FeSession, execCtx *ExecCtx, stmt *tree.ExplainStmt) 
 		if err != nil {
 			return err
 		}
-		exPlan, err := preparedExplainPlan(execCtx.reqCtx, txnCW)
+		exPlan, err := preparedExplainPlan(withSessionNoUnsignedSubtraction(execCtx.reqCtx, ses), txnCW)
 		if err != nil {
 			return err
 		}
@@ -2088,6 +2249,19 @@ func createPrepareStmtInSession(
 		owner, originSQL, sqlMode)
 	var comp *compile.Compile
 	prepareControl := preparePlan.GetDcl().GetPrepare()
+	legacyIDs, err := legacyEmptyResultScanIDs(prepareControl.GetPlan())
+	if err != nil {
+		return nil, err
+	}
+	if len(legacyIDs) != 0 {
+		// PREPARE exposes the saved column definitions before EXECUTE runs the
+		// ordinary result-scan privilege check.
+		authStats, err := checkPrivilege(owner.GetService(), legacyIDs, execCtx.reqCtx, owner)
+		if err != nil {
+			return nil, err
+		}
+		statistic.StatsInfoFromContext(execCtx.reqCtx).PermissionAuth.Add(&authStats)
+	}
 	_, isQueryPlan := prepareControl.Plan.Plan.(*plan.Plan_Query)
 	var roleRules *roleRuleCache
 	var optionalRewrites bool
@@ -2116,24 +2290,25 @@ func createPrepareStmtInSession(
 	}
 
 	prepareStmt := &PrepareStmt{
-		Name:                 preparePlan.GetDcl().GetPrepare().GetName(),
-		Sql:                  originSQL,
-		compile:              comp,
-		PreparePlan:          preparePlan,
-		PrepareStmt:          saveStmt,
-		rebindPublishedView:  protected != nil,
-		recheckPublishedView: manifestChanged,
-		NativeMode:           mysql.HasMatrixOneNativeSQLMode(sqlMode),
-		remapDb:              maps.Clone(execCtx.remapDb),
-		defaultDatabase:      executionSes.GetTxnCompileCtx().GetDatabase(),
-		tempTableVersion:     owner.GetTempTableVersion(),
-		ddlVersion:           owner.getDDLVersion(),
-		cloneSQL:             cloneSQL,
-		protocolVersion:      protocolVersion,
-		getFromSendLongData:  make(map[int]struct{}),
-		schedulingSQLMode:    sqlMode,
-		roleRules:            roleRules,
-		optionalRewrites:     optionalRewrites,
+		Name:                  preparePlan.GetDcl().GetPrepare().GetName(),
+		Sql:                   originSQL,
+		compile:               comp,
+		PreparePlan:           preparePlan,
+		PrepareStmt:           saveStmt,
+		rebindPublishedView:   protected != nil,
+		recheckPublishedView:  manifestChanged,
+		NativeMode:            mysql.HasMatrixOneNativeSQLMode(sqlMode),
+		NoUnsignedSubtraction: mysql.HasSQLMode(sqlMode, mysql.SQLModeNoUnsignedSubtraction),
+		remapDb:               maps.Clone(execCtx.remapDb),
+		defaultDatabase:       executionSes.GetTxnCompileCtx().GetDatabase(),
+		tempTableVersion:      owner.GetTempTableVersion(),
+		ddlVersion:            owner.getDDLVersion(),
+		cloneSQL:              cloneSQL,
+		protocolVersion:       protocolVersion,
+		getFromSendLongData:   make(map[int]struct{}),
+		schedulingSQLMode:     sqlMode,
+		roleRules:             roleRules,
+		optionalRewrites:      optionalRewrites,
 	}
 	if parsed, ok := stmt.(*tree.PrepareStmt); ok {
 		prepareStmt.parameters = parsed.Parameters
@@ -2149,7 +2324,7 @@ func createPrepareStmtInSession(
 		if executionSes.IsBackgroundSession() {
 			resper = owner.GetResponser()
 		}
-		if prepareStmt.ColDefData, err = resper.MysqlRrWr().MakeColumnDefData(execCtx.reqCtx, columns); err != nil {
+		if prepareStmt.ColDefData, err = resper.MysqlRrWr().MakeColumnDefData(execCtx.reqCtx, columns, preparePlan.GetDcl().GetPrepare().GetPlan().GetQuery()); err != nil {
 			logutil.Errorf("Error make column def data for prepare statement: %v", err)
 		}
 	}
@@ -2965,44 +3140,83 @@ func getExplainOption(reqCtx context.Context, options []tree.OptionElem) (*expla
 	es := explain.NewExplainDefaultOptions()
 	if options == nil {
 		return es, nil
-	} else {
-		for _, v := range options {
-			if strings.EqualFold(v.Name, tree.VerboseOption) {
-				if strings.EqualFold(v.Value, "TRUE") || v.Value == "NULL" {
-					es.Verbose = true
-				} else if strings.EqualFold(v.Value, "FALSE") {
-					es.Verbose = false
-				} else {
-					return nil, moerr.NewInvalidInputf(reqCtx, "invalid explain option '%s', valud '%s'", v.Name, v.Value)
-				}
-			} else if strings.EqualFold(v.Name, tree.AnalyzeOption) {
-				if strings.EqualFold(v.Value, "TRUE") || v.Value == "NULL" {
-					es.Analyze = true
-				} else if strings.EqualFold(v.Value, "FALSE") {
-					es.Analyze = false
-				} else {
-					return nil, moerr.NewInvalidInputf(reqCtx, "invalid explain option '%s', valud '%s'", v.Name, v.Value)
-				}
-			} else if strings.EqualFold(v.Name, tree.FormatOption) {
-				if strings.EqualFold(v.Value, "TEXT") {
-					es.Format = explain.EXPLAIN_FORMAT_TEXT
-				} else if strings.EqualFold(v.Value, "JSON") {
-					return nil, moerr.NewNotSupportedf(reqCtx, "Unsupport explain format '%s'", v.Value)
-				} else if strings.EqualFold(v.Value, "DOT") {
-					return nil, moerr.NewNotSupportedf(reqCtx, "Unsupport explain format '%s'", v.Value)
-				} else {
-					return nil, moerr.NewInvalidInputf(reqCtx, "invalid explain option '%s', valud '%s'", v.Name, v.Value)
-				}
-			} else if strings.EqualFold(v.Name, tree.CheckOption) {
-				if err := json.Unmarshal([]byte(v.Value), &es.CheckExpr); err != nil {
-					return nil, moerr.NewInvalidInputf(reqCtx, "invalid explain option '%s', valud '%s': %s", v.Name, v.Value, err.Error())
-				}
-			} else {
+	}
+
+	seen := make(map[string]struct{}, len(options))
+	phyplan := false
+	check := false
+	for _, v := range options {
+		name := strings.ToLower(strings.TrimSpace(v.Name))
+		if _, ok := seen[name]; ok {
+			return nil, moerr.NewInvalidInputf(reqCtx, "duplicate explain option '%s'", v.Name)
+		}
+		seen[name] = struct{}{}
+
+		switch name {
+		case tree.VerboseOption:
+			value, ok := parseExplainBool(v.Value)
+			if !ok {
 				return nil, moerr.NewInvalidInputf(reqCtx, "invalid explain option '%s', valud '%s'", v.Name, v.Value)
 			}
+			es.Verbose = value
+		case tree.AnalyzeOption:
+			value, ok := parseExplainBool(v.Value)
+			if !ok {
+				return nil, moerr.NewInvalidInputf(reqCtx, "invalid explain option '%s', valud '%s'", v.Name, v.Value)
+			}
+			es.Analyze = value
+		case tree.PhyPlanOption:
+			value, ok := parseExplainBool(v.Value)
+			if !ok {
+				return nil, moerr.NewInvalidInputf(reqCtx, "invalid explain option '%s', valud '%s'", v.Name, v.Value)
+			}
+			phyplan = value
+		case tree.FormatOption:
+			value := strings.Trim(strings.TrimSpace(v.Value), "'")
+			value = strings.Trim(value, string('"'))
+			value = strings.ToUpper(value)
+			switch value {
+			case "TEXT":
+				es.Format = explain.EXPLAIN_FORMAT_TEXT
+			case "JSON":
+				es.Format = explain.EXPLAIN_FORMAT_JSON
+			case "DOT":
+				return nil, moerr.NewNotSupportedf(reqCtx, "Unsupport explain format '%s'", v.Value)
+			default:
+				return nil, moerr.NewInvalidInputf(reqCtx, "invalid explain option '%s', valud '%s'", v.Name, v.Value)
+			}
+		case tree.CheckOption:
+			check = true
+			if err := json.Unmarshal([]byte(v.Value), &es.CheckExpr); err != nil {
+				return nil, moerr.NewInvalidInputf(reqCtx, "invalid explain option '%s', valud '%s': %s", v.Name, v.Value, err.Error())
+			}
+		default:
+			return nil, moerr.NewInvalidInputf(reqCtx, "invalid explain option '%s', valud '%s'", v.Name, v.Value)
 		}
-		return es, nil
 	}
+	if es.Format == explain.EXPLAIN_FORMAT_JSON {
+		if es.Analyze {
+			return nil, moerr.NewNotSupported(reqCtx, "EXPLAIN ANALYZE FORMAT=JSON is not supported")
+		}
+		if phyplan {
+			return nil, moerr.NewNotSupported(reqCtx, "EXPLAIN PHYPLAN FORMAT=JSON is not supported")
+		}
+		if check {
+			return nil, moerr.NewNotSupported(reqCtx, "EXPLAIN FORMAT=JSON does not support CHECK")
+		}
+	}
+	return es, nil
+}
+
+func parseExplainBool(raw string) (bool, bool) {
+	value := strings.Trim(strings.TrimSpace(raw), "'\"")
+	if strings.EqualFold(value, "TRUE") || strings.EqualFold(value, "NULL") {
+		return true, true
+	}
+	if strings.EqualFold(value, "FALSE") {
+		return false, true
+	}
+	return false, false
 }
 
 func buildMoExplainQuery(execCtx *ExecCtx, explainColName string, buffer *explain.ExplainDataBuffer, session *Session, fill outputCallBackFunc) error {
@@ -3432,6 +3646,9 @@ var GetComputationWrapper = func(execCtx *ExecCtx, db string, user string, eng e
 	// if the input is an option ast, we should use it directly
 	if execCtx.input.getStmt() != nil {
 		stmts = append(stmts, execCtx.input.getStmt())
+		// A derived SELECT arrives as an AST, without a SQL hint to parse.
+		// Carry its parent's policy through installStatementRemap as well.
+		statementRemaps = []map[string]string{execCtx.input.remapDb}
 	} else if isCmdFieldListSql(execCtx.input.getSql()) {
 		cmdFieldStmt, err = parseCmdFieldList(execCtx.reqCtx, execCtx.input.getSql())
 		if err != nil {
@@ -4371,6 +4588,7 @@ func executeStmtWithWorkspace(ses FeSession,
 	}
 	var autocommit bool
 	var finishMaxExecutionTimer func(error) error
+	finishTxn := true
 	//derived stmt shares the same txn with ancestor.
 	//it only executes select statements.
 
@@ -4390,7 +4608,9 @@ func executeStmtWithWorkspace(ses FeSession,
 		if finishMaxExecutionTimer != nil {
 			err = finishMaxExecutionTimer(err)
 		}
-		err = finishTxnFunc(ses, err, execCtx)
+		if finishTxn {
+			err = finishTxnFunc(ses, err, execCtx)
+		}
 	}()
 
 	if session, ok := ses.(*Session); ok {
@@ -4407,6 +4627,11 @@ func executeStmtWithWorkspace(ses FeSession,
 	beginStmt := false
 	execCtx.txnOpt.Close()
 	switch execCtx.stmt.(type) {
+	case *tree.SetConnectionID:
+		// This session control statement has no workspace to start or finish.
+		// doComQuery has already enforced the active-transaction policy.
+		finishTxn = false
+		return dispatchStmt(ses, statsArr, execCtx)
 	case *tree.BeginTransaction:
 		execCtx.txnOpt.byBegin = true
 		beginStmt = true
@@ -4647,6 +4872,90 @@ func dispatchStmt(ses FeSession,
 	}
 }
 
+// Binary FLOAT/DOUBLE and PDO text parameters share the string vector.
+// Only direct VALUES assignments to float columns reject these spellings.
+func validateNonFiniteBinaryValuesParams(ctx context.Context, stmt tree.Statement, query *plan.Query, params *vector.Vector) error {
+	if params == nil {
+		return nil
+	}
+	var rows *tree.Select
+	switch stmt := stmt.(type) {
+	case *tree.Insert:
+		rows = stmt.Rows
+	case *tree.Replace:
+		rows = stmt.Rows
+	}
+	if rows == nil {
+		return nil
+	}
+	values, ok := rows.Select.(*tree.ValuesClause)
+	if !ok {
+		return nil
+	}
+	floatParam := binaryValuesFloatParams(query, params.Length())
+	if floatParam == nil {
+		return nil
+	}
+	for _, row := range values.Rows {
+		for _, value := range row {
+			for {
+				paren, ok := value.(*tree.ParenExpr)
+				if !ok {
+					break
+				}
+				value = paren.Expr
+			}
+			param, ok := value.(*tree.ParamExpr)
+			if !ok {
+				continue
+			}
+			pos := param.Offset - 1
+			if pos < 0 || pos >= len(floatParam) || !floatParam[pos] || params.IsNull(uint64(pos)) {
+				continue
+			}
+			text := params.GetBytesAt(pos)
+			if bytes.EqualFold(text, []byte("INF")) || bytes.EqualFold(text, []byte("+INF")) ||
+				bytes.EqualFold(text, []byte("-INF")) || bytes.EqualFold(text, []byte("NAN")) {
+				return moerr.NewAssignmentValueTruncated(ctx, "non-finite floating-point prepared parameter")
+			}
+		}
+	}
+	return nil
+}
+
+// Allocate only when a direct float assignment needs validation.
+func binaryValuesFloatParams(query *plan.Query, count int) []bool {
+	var positions []bool
+	for _, node := range query.GetNodes() {
+		cols := node.GetTableDef().GetCols()
+		for i, col := range node.GetRowsetData().GetCols() {
+			if i < len(cols) && !types.T(cols[i].GetTyp().Id).IsFloat() {
+				continue
+			}
+			for _, row := range col.GetData() {
+				expr := row.GetExpr()
+				if !types.T(expr.GetTyp().Id).IsFloat() {
+					continue
+				}
+				for fn := expr.GetF(); fn != nil; fn = expr.GetF() {
+					if fn.GetFunc().GetObjName() != "cast" || len(fn.GetArgs()) != 2 ||
+						!types.T(expr.GetTyp().Id).IsFloat() {
+						break
+					}
+					expr = fn.GetArgs()[0]
+				}
+				if param := expr.GetP(); param != nil && param.Pos >= 0 && int(param.Pos) < count {
+					if positions == nil {
+						positions = make([]bool, count)
+					}
+					positions[param.Pos] = true
+				}
+			}
+		}
+	}
+	return positions
+}
+
 func executeStmt(ses *Session,
 	execCtx *ExecCtx,
 ) (err error) {
@@ -4654,6 +4963,9 @@ func executeStmt(ses *Session,
 	defer ses.ExitFPrint(FPExecStmt)
 	defer execCtx.closeShowMetadataAuthorizationView(ses)
 	ses.GetTxnCompileCtx().tcw = execCtx.cw
+	if _, textExecute := execCtx.stmt.(*tree.Execute); textExecute || execCtx.input.isBinaryProtExecute {
+		defer execCtx.proc.SetPrepareParams(nil)
+	}
 
 	var cmpBegin time.Time
 	var ret interface{}
@@ -4761,6 +5073,11 @@ func executeStmt(ses *Session,
 	// cw.Compile may rewrite the stmt in the EXECUTE statement, we fetch the latest version
 	//need to check again.
 	execCtx.stmt = execCtx.cw.GetAst()
+	if execCtx.input.isBinaryProtExecute {
+		if err = validateNonFiniteBinaryValuesParams(execCtx.reqCtx, execCtx.stmt, execCtx.cw.Plan().GetQuery(), execCtx.proc.GetPrepareParams()); err != nil {
+			return err
+		}
+	}
 	switch execCtx.stmt.StmtKind().ExecLocation() {
 	case tree.EXEC_IN_FRONTEND:
 		_, err = execInFrontend(ses, execCtx)
@@ -5214,7 +5531,17 @@ func doComQuery(ses *Session, execCtx *ExecCtx, input *UserInput) (retErr error)
 		proc.Base.SessionInfo.QuerySchedulingIntent = querySchedulingIntentForStatement(ses, schedulingSQL)
 
 		refreshStatementScopedSessionInfo(ses, proc)
-		err = executeStmtWithResponse(ses, execCtx)
+		_, createView := stmt.(*tree.CreateView)
+		_, alterView := stmt.(*tree.AlterView)
+		if !singleStatement && (createView || alterView) {
+			// View definitions are parsed again on read. Persist the raw
+			// statement fragment, without preceding or following statements.
+			err = execCtx.withRootSQL(schedulingSQL, sessionSQLModeForParser(ses), func() error {
+				return executeStmtWithResponse(ses, execCtx)
+			})
+		} else {
+			err = executeStmtWithResponse(ses, execCtx)
+		}
 		ses.ClearDDLOwnerRoleID()
 		if err != nil {
 			return err
@@ -5491,6 +5818,10 @@ func ExecRequest(ses *Session, execCtx *ExecCtx, req *Request) (resp *Response, 
 		}
 
 		return resp, nil
+	case COM_STATISTICS:
+		stats := ses.getRoutineManager().statisticsText(time.Now())
+		return NewResponse(StatisticsResponse, 0, 0, 0, 0, int(COM_STATISTICS), stats), nil
+
 	case COM_PING:
 		setRowCount(ses, ses.GetProc(), 0)
 		resp = NewGeneralOkResponse(COM_PING, ses.GetTxnHandler().GetServerStatus())

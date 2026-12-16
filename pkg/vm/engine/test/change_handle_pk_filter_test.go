@@ -45,7 +45,7 @@ type catalogRecoveryResources struct {
 
 func (*catalogRecoveryResources) NewVisibleStateStore() (engine.VisibleStateStore, error) {
 	allocator := malloc.NewSizeBoundedAllocator(malloc.GetDefault(nil), catalogRecoveryMemoryBudget, nil)
-	return databranchutils.NewVisibleStateStore(allocator)
+	return databranchutils.NewVisibleStateStore(allocator, nil)
 }
 
 func (r *catalogRecoveryResources) ReserveBuffer(bytes int64) error {

@@ -14027,3 +14027,17 @@ func TestTimeDiffZeroDatetimeReturnsNull(t *testing.T) {
 		})
 	}
 }
+
+func TestDatetimeIntervalArithmeticPreservesInputScale(t *testing.T) {
+	for _, name := range []string{"date_add", "date_sub"} {
+		t.Run(name, func(t *testing.T) {
+			for _, scale := range []int32{0, 3, 6} {
+				datetime := types.T_datetime.ToTypeWithScale(scale)
+				integer := types.T_int64.ToType()
+				fn, err := GetFunctionByName(context.Background(), name, []types.Type{datetime, integer, integer})
+				require.NoError(t, err)
+				require.Equal(t, datetime, fn.GetReturnType())
+			}
+		})
+	}
+}

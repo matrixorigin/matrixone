@@ -1735,7 +1735,27 @@ select id, ifnull(cast(k as char), 'NULL') as k_label, v,
        count(*) over (order by k desc range between unbounded preceding and current row) as cnt_rng
 from t_desc order by k desc, id;
 
+-- A finite following interval can end immediately before the trailing NULL peers.
+select id, count(*) over (order by k desc range between 1 following and 2 following) as n
+from t_desc order by id;
+
 drop table t_desc;
+
+-- Only 255 has a singleton frame. A wrapped upper bound would also select it for both writes.
+create table t_edge (id int primary key, k tinyint unsigned, flag int);
+insert into t_edge values (1,253,0),(2,254,0),(3,255,0);
+select id, count(*) over (order by k range between current row and 1 following) as n
+from t_edge order by id;
+begin;
+update t_edge set flag = 1 where id in
+(select id from (select id, count(*) over (order by k range between current row and 1 following) as n from t_edge) w where n <> 1);
+select id from t_edge where flag = 1 order by id;
+delete from t_edge where id in
+(select id from (select id, count(*) over (order by k range between current row and 1 following) as n from t_edge) w where n <> 1);
+select id from t_edge order by id;
+rollback;
+select id, k, flag from t_edge order by id;
+drop table t_edge;
 drop database test_range_desc;
 
 drop database test;

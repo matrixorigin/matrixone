@@ -27,6 +27,7 @@ var (
 	ProxyConnectAcceptedCounter   = proxyConnectCounter.WithLabelValues("accepted")
 	ProxyConnectClosedCounter     = proxyConnectCounter.WithLabelValues("closed")
 	ProxyConnectSuccessCounter    = proxyConnectCounter.WithLabelValues("success")
+	ProxyConnectCacheHitCounter   = proxyConnectCounter.WithLabelValues("cache-hit")
 	ProxyConnectRouteFailCounter  = proxyConnectCounter.WithLabelValues("route-fail")
 	ProxyConnectCommonFailCounter = proxyConnectCounter.WithLabelValues("common-fail")
 	ProxyConnectRetryCounter      = proxyConnectCounter.WithLabelValues("retry")

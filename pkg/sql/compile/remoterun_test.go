@@ -90,6 +90,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/readutil"
+	"github.com/matrixorigin/matrixone/pkg/vm/message"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/require"
 )
@@ -2199,7 +2200,7 @@ func TestRemoteNotifyRetryAttachesToEmptyDispatchBeforeCompletion(t *testing.T) 
 	allowFirstResponse := make(chan struct{})
 	var attempts atomic.Int32
 	factory := func(
-		ctx context.Context,
+		admissionCtx context.Context,
 		sid string,
 		toAddr string,
 		mp *mpool.MPool,
@@ -2207,6 +2208,8 @@ func TestRemoteNotifyRetryAttachesToEmptyDispatchBeforeCompletion(t *testing.T) 
 	) (*messageSenderOnClient, error) {
 		receiveCh := make(chan morpc.Message, 1)
 		receiver := &messageReceiverOnServer{
+			// Once opened, a morpc stream has its own connection lifetime;
+			// canceling the client admission context does not close it.
 			connectionCtx: ctx,
 			messageCtx:    ctx,
 			colexecServer: colexecServer,
@@ -2221,8 +2224,8 @@ func TestRemoteNotifyRetryAttachesToEmptyDispatchBeforeCompletion(t *testing.T) 
 			}
 			select {
 			case <-allowFirstResponse:
-			case <-ctx.Done():
-				return nil, ctx.Err()
+			case <-admissionCtx.Done():
+				return nil, admissionCtx.Err()
 			}
 			msg := &pipeline.Message{Sid: pipeline.Status_MessageEnd}
 			msg.SetMoError(ctx, lookupErr)
@@ -2257,7 +2260,7 @@ func TestRemoteNotifyRetryAttachesToEmptyDispatchBeforeCompletion(t *testing.T) 
 			}()
 		}
 		return &messageSenderOnClient{
-			ctx:          ctx,
+			ctx:          admissionCtx,
 			mp:           mp,
 			streamSender: &fakeStreamSender{},
 			receiveCh:    receiveCh,
@@ -2382,6 +2385,125 @@ func TestSendNotifyMessageReportsSenderFactoryError(t *testing.T) {
 	wg.Wait()
 }
 
+// Stop the query after HashBuild has published its terminal message, but
+// before the enclosing scope has classified the pipeline error.
+type stopQueryAfterBuild struct {
+	*colexec.MockOperator
+	stop func()
+}
+
+func (op *stopQueryAfterBuild) Call(proc *process.Process) (vm.CallResult, error) {
+	result, err := vm.ChildrenCall(op.GetChildren(0), proc, op.OpAnalyzer)
+	op.stop()
+	return result, err
+}
+
+func TestHashBuildCancellationCause(t *testing.T) {
+	backend := moerr.NewBackendClosedNoCtx()
+	for _, tc := range []struct {
+		name       string
+		afterBuild bool
+		wantScope  error
+		wantMap    error
+		wireCode   uint16
+	}{
+		{"active query", false, backend, backend, moerr.ErrBackendClosed},
+		{"caller cancels before publication", false, context.Canceled, context.Canceled, moerr.ErrQueryInterrupted},
+		{"deadline before publication", false, context.DeadlineExceeded, context.DeadlineExceeded, moerr.ErrRPCTimeout},
+		{"caller cancels after publication", true, context.Canceled, backend, moerr.ErrBackendClosed},
+		{"deadline after publication", true, context.DeadlineExceeded, backend, moerr.ErrBackendClosed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			proc := testutil.NewProcess(nil)
+			defer proc.Free()
+			board := message.NewMessageBoard()
+			proc.SetMessageBoard(board)
+			query, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			proc.Base.GetContextBase().BuildQueryCtx(query)
+			defer proc.ResetQueryContext()
+			proc.BuildPipelineContext(query)
+			stopQuery := func() {
+				switch tc.wantScope {
+				case context.Canceled:
+					cancel()
+				case context.DeadlineExceeded:
+					// Install an expired query at this exact boundary without
+					// racing a timer. The pipeline already has its own cause.
+					expired, stop := context.WithTimeoutCause(query, 0, moerr.CauseInternalExecutorExec)
+					defer stop()
+					proc.Base.GetContextBase().BuildQueryCtx(expired)
+				}
+			}
+			defer proc.Cancel(nil)
+			parent := &Scope{
+				Proc:                 proc.NewContextChildProc(1),
+				RemoteReceivRegInfos: []RemoteReceivRegInfo{{Idx: 0, Uuid: uuid.UUID{1}, FromAddr: "remote-cn"}},
+			}
+			child := parent.Proc.NewContextChildProc(0)
+			results := make(chan notifyMessageResult, 1)
+			build := hashbuild.NewArgument()
+			defer build.Release()
+			build.JoinMapTag, build.JoinMapRefCnt = 1001, 1
+			build.AppendChild(colexec.NewMockOperator().WithEndOfDataCallback(func() {
+				// Run the notifier while HashBuild is inside its child. Its result
+				// is buffered, so the worker can finish before the child returns.
+				var wg sync.WaitGroup
+				parent.sendNotifyMessageWithFactory(&wg, results, func(
+					context.Context, string, string, *mpool.MPool, *AnalyzeModule,
+				) (*messageSenderOnClient, error) {
+					return nil, backend
+				})
+				wg.Wait()
+				if !tc.afterBuild {
+					stopQuery()
+				}
+			}))
+			scope := &Scope{Proc: child, RootOp: build}
+			if tc.afterBuild {
+				root := &stopQueryAfterBuild{MockOperator: colexec.NewMockOperator(), stop: stopQuery}
+				root.AppendChild(build)
+				scope.RootOp = root
+			}
+			c := &Compile{proc: proc, scopes: []*Scope{scope}, MessageBoard: board}
+			require.NoError(t, c.ensureAllocationAccountLifecycle(func(snapshot mpool.AllocationAccountTerminalSnapshot) {
+				require.Zero(t, snapshot.Used)
+			}))
+			_, err := c.beginAllocationAccountAttempt()
+			require.NoError(t, err)
+			defer func() {
+				require.NoError(t, c.finishAllocationAccountAttempt())
+				require.Zero(t, proc.Mp().CurrNB())
+			}()
+
+			runErr := scope.Run(c)
+			require.ErrorIs(t, context.Cause(child.Ctx), backend)
+			require.ErrorIs(t, runErr, tc.wantScope)
+			require.Len(t, results, 1)
+			require.Len(t, parent.Proc.Reg.MergeReceivers[0].Ch2, 1)
+			_, terminal := (<-parent.Proc.Reg.MergeReceivers[0].Ch2).Action()
+			require.ErrorIs(t, terminal, backend)
+
+			ctx, stop := context.WithTimeout(t.Context(), 5*time.Second)
+			defer stop()
+			_, dependency := message.ReceiveJoinMap(build.JoinMapTag, false, 0, board, ctx)
+			if tc.wantMap == backend {
+				require.True(t, moerr.IsMoErrCode(dependency, moerr.ErrBackendClosed), dependency)
+			} else {
+				require.ErrorIs(t, dependency, tc.wantMap)
+			}
+			var wire pipeline.Message
+			wire.SetMoError(ctx, dependency)
+			decoded, ok := wire.TryToGetMoErr()
+			require.True(t, ok)
+			require.True(t, moerr.IsMoErrCode(decoded, tc.wireCode), decoded)
+			got := collectMergeRunResults(proc, newScopeRunResult(runErr, scope), nil, results)
+			require.ErrorIs(t, got, tc.wantScope)
+			require.Empty(t, results)
+		})
+	}
+}
+
 func TestSendNotifyMessageNormalizesPipelineCancellationCause(t *testing.T) {
 	duplicateErr := moerr.NewDuplicateEntryNoCtx("1", "primary")
 	tests := []struct {
@@ -2389,6 +2511,7 @@ func TestSendNotifyMessageNormalizesPipelineCancellationCause(t *testing.T) {
 		cancelCause        error
 		cancelQuery        bool
 		keepPipelineActive bool
+		registrationError  bool
 		factoryErr         func(context.Context) error
 		wantErr            error
 	}{
@@ -2401,10 +2524,11 @@ func TestSendNotifyMessageNormalizesPipelineCancellationCause(t *testing.T) {
 			wantErr: duplicateErr,
 		},
 		{
-			name: "normal query interruption remains secondary",
+			name: "independent interruption cannot hide failed registration",
 			factoryErr: func(ctx context.Context) error {
 				return moerr.NewQueryInterrupted(ctx)
 			},
+			registrationError: true,
 		},
 		{
 			name:        "raw cancellation recovers substantive cancellation cause",
@@ -2415,10 +2539,11 @@ func TestSendNotifyMessageNormalizesPipelineCancellationCause(t *testing.T) {
 			wantErr: duplicateErr,
 		},
 		{
-			name: "raw pipeline cancellation without substantive cause is secondary",
+			name: "independent cancellation cannot hide failed registration",
 			factoryErr: func(context.Context) error {
 				return context.Canceled
 			},
+			registrationError: true,
 		},
 		{
 			name:        "raw query cancellation remains visible",
@@ -2475,7 +2600,9 @@ func TestSendNotifyMessageNormalizesPipelineCancellationCause(t *testing.T) {
 
 			select {
 			case result := <-resultCh:
-				if tt.wantErr == nil {
+				if tt.registrationError {
+					require.ErrorContains(t, result.err, "remote receiver registration failed")
+				} else if tt.wantErr == nil {
 					require.NoError(t, result.err)
 				} else {
 					require.ErrorIs(t, result.err, tt.wantErr)
@@ -2487,7 +2614,9 @@ func TestSendNotifyMessageNormalizesPipelineCancellationCause(t *testing.T) {
 			select {
 			case signal := <-scopeProc.Reg.MergeReceivers[0].Ch2:
 				_, terminalErr := signal.Action()
-				if tt.wantErr == nil {
+				if tt.registrationError {
+					require.ErrorContains(t, terminalErr, "remote receiver registration failed")
+				} else if tt.wantErr == nil {
 					require.NoError(t, terminalErr)
 				} else {
 					require.ErrorIs(t, terminalErr, tt.wantErr)
@@ -2498,6 +2627,24 @@ func TestSendNotifyMessageNormalizesPipelineCancellationCause(t *testing.T) {
 			wg.Wait()
 		})
 	}
+}
+
+func TestRemoteNotifyRegistrationBoundedAfterLocalStop(t *testing.T) {
+	queryCtx, cancelQuery := context.WithCancel(context.Background())
+	defer cancelQuery()
+	scopeCtx, stopScope := context.WithCancel(queryCtx)
+	ctx, finish := remoteNotifyRegistrationContext(queryCtx, scopeCtx, 0)
+	defer finish()
+	require.NoError(t, ctx.Err())
+	stopScope()
+	select {
+	case <-ctx.Done():
+		require.ErrorIs(t, context.Cause(ctx), errRemoteNotifyRegistrationTimeout)
+		require.ErrorIs(t, remoteNotifyRegistrationError(ctx, scopeCtx, ctx.Err()), errRemoteNotifyRegistrationTimeout)
+	case <-time.After(time.Second):
+		t.Fatal("registration was not bounded after its local scope stopped")
+	}
+	require.NoError(t, queryCtx.Err())
 }
 
 func TestSendNotifyMessageReportsStreamSendError(t *testing.T) {
@@ -2771,6 +2918,52 @@ func TestSendNotifyMessageSuccessfulAttachUsesQueryContext(t *testing.T) {
 	}
 	wg.Wait()
 	require.Zero(t, waitCalls.Load())
+}
+
+func TestSendNotifyMessageRegistersAfterLocalScopeStops(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	queryCtx := proc.Base.GetContextBase().BuildQueryCtx(proc.GetTopContext())
+	proc.BuildPipelineContext(queryCtx)
+	scopeProc := proc.NewContextChildProc(1)
+	uid := uuid.Must(uuid.NewV7())
+	s := &Scope{Proc: scopeProc, RemoteReceivRegInfos: []RemoteReceivRegInfo{
+		{Idx: 0, Uuid: uid, FromAddr: "remote-cn"},
+	}}
+	entered := make(chan struct{})
+	resume := make(chan struct{})
+	receiveCh := make(chan morpc.Message, 1)
+	stream := &fakeStreamSender{}
+	factory := func(ctx context.Context, _ string, _ string, mp *mpool.MPool, _ *AnalyzeModule) (*messageSenderOnClient, error) {
+		close(entered)
+		<-resume
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		return &messageSenderOnClient{ctx: ctx, mp: mp, streamSender: stream, receiveCh: receiveCh}, nil
+	}
+	var wg sync.WaitGroup
+	resultCh := make(chan notifyMessageResult, 1)
+	s.sendNotifyMessageWithFactory(&wg, resultCh, factory)
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		t.Fatal("receiver registration did not start")
+	}
+	scopeProc.Cancel(nil)
+	require.NoError(t, queryCtx.Err())
+	close(resume)
+	select {
+	case result := <-resultCh:
+		require.NoError(t, result.err)
+		receiveCh <- &pipeline.Message{Sid: pipeline.Status_MessageEnd}
+		result.clean(scopeProc)
+	case <-time.After(5 * time.Second):
+		t.Fatal("stopped scope did not finish receiver registration")
+	}
+	wg.Wait()
+	require.Len(t, stream.sent, 2)
+	require.Equal(t, pipeline.Method_PrepareDoneNotifyMessage, stream.sent[0].(*pipeline.Message).GetCmd())
+	require.Equal(t, pipeline.Method_StopSending, stream.sent[1].(*pipeline.Message).GetCmd())
 }
 
 func TestSendNotifyMessageStopsRetryWhenQueryContextCanceled(t *testing.T) {

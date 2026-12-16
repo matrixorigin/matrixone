@@ -555,7 +555,7 @@ func newScopeRunResultForProcess(err error, proc *process.Process) scopeRunResul
 		return result
 	}
 	result.ctx = proc.Ctx
-	result.queryCtx = scopeRunQueryContext(proc)
+	result.queryCtx = proc.QueryContext()
 	return result
 }
 
@@ -564,7 +564,7 @@ func (r scopeRunResult) resolveCancelCause() (scopeRunResult, bool) {
 		return r, r.err != nil
 	}
 	var normalized bool
-	r.err, normalized = normalizeScopeRunError(r.err, r.ctx, r.queryCtx)
+	r.err, normalized = process.ResolvePipelineError(r.err, r.ctx, r.queryCtx)
 	return r, normalized
 }
 
@@ -589,7 +589,7 @@ func preferPrimaryScopeResult(current, candidate scopeRunResult) scopeRunResult 
 	// was secondary. A mixed error tree is substantive, however, and must not be
 	// rejected merely because one leaf is context.Canceled.
 	if !candidateNormalized &&
-		isScopeCancellationFrom(candidate.err, context.Canceled) {
+		process.IsCancellationFrom(candidate.err, context.Canceled) {
 		return current
 	}
 	return candidate
@@ -1874,6 +1874,10 @@ func (c *Compile) getExternParam(proc *process.Process, externScan *plan.ExternS
 	param.ExternType = externScan.Type
 	param.FileService = c.proc.Base.FileService
 	param.Ctx = process.SQLFileAccessContext(c.proc.Ctx, c.proc)
+	if param.ExternType == int32(plan.ExternType_RESULT_SCAN) && param.Filepath == "" {
+		// A verified legacy result has no external file to initialize.
+		return param, nil
+	}
 
 	if externScan.Type == int32(plan.ExternType_EXTERNAL_TB) || externScan.Type == int32(plan.ExternType_RESULT_SCAN) {
 		switch param.ScanType {
@@ -1930,6 +1934,11 @@ func (c *Compile) getExternalFileListAndSize(node *plan.Node, param *tree.Extern
 			c.proc.Infof(c.proc.Ctx, "read dir cost %v", time.Since(t))
 		}
 	case int32(plan.ExternType_RESULT_SCAN):
+		// The frontend verified that an empty path is a legacy zero-row result.
+		// Leave the file list empty so the usual no-input scan returns zero rows.
+		if param.Filepath == "" {
+			return nil, nil, nil
+		}
 		fileList = strings.Split(param.Filepath, ",")
 		for i := range fileList {
 			fileList[i] = strings.TrimSpace(fileList[i])
@@ -3622,11 +3631,11 @@ func (c *Compile) compileExternScanParallelReadWrite(node *plan.Node, param *tre
 	}
 	// Splitting a file by byte offset is reserved for the single-file case;
 	// multiple files are distributed whole by multiFileFanoutEligible above.
-	if len(fileList) > 1 {
+	if len(fileList) != 1 || len(fileSize) != 1 {
 		return nil, moerr.NewInternalError(c.proc.Ctx, "byte-offset parallel read is reserved for a single file")
 	}
 	visibleCols := make([]*plan.ColDef, 0)
-	if param.Strict {
+	if param.Strict && param.Format != tree.JSONLINE {
 		for _, col := range node.TableDef.Cols {
 			if !col.Hidden {
 				visibleCols = append(visibleCols, col)
@@ -3661,16 +3670,14 @@ func (c *Compile) compileExternScanParallelReadWrite(node *plan.Node, param *tre
 
 	parallelSize := GetExternParallelSize(fileSize[0], mcpu)
 
-	var fileOffset [][]int64
-	for i := 0; i < len(fileList); i++ {
-		param.Filepath = fileList[i]
-		adjustEnum := param.ExternType == int32(plan.ExternType_LOAD) && !param.EnumAsOrdinal && (param.Local || !strictSqlMode)
-		arr, err := external.ReadFileOffset(param, parallelSize, fileSize[i], visibleCols, adjustEnum)
-		fileOffset = append(fileOffset, arr)
-		if err != nil {
-			return nil, err
-		}
+	param.Filepath = fileList[0]
+	adjustEnum := param.ExternType == int32(plan.ExternType_LOAD) && !param.EnumAsOrdinal && (param.Local || !strictSqlMode)
+	offsets, err := external.ReadFileOffset(param, parallelSize, fileSize[0], visibleCols, adjustEnum)
+	if err != nil {
+		return nil, err
 	}
+	// A probe may decline any cut. Schedule only the ranges actually found.
+	parallelSize = len(offsets) / 2
 
 	var ss []*Scope
 	pre := 0
@@ -3681,23 +3688,7 @@ func (c *Compile) compileExternScanParallelReadWrite(node *plan.Node, param *tre
 		scope.IsLoad = true
 		count := min(parallelSize, ID2Addr[i])
 		scope.NodeInfo.Mcpu = count
-		fileOffsetTmp := make([]*pipeline.FileOffset, len(fileList))
-		for j := range fileOffsetTmp {
-			preIndex := pre
-			fileOffsetTmp[j] = &pipeline.FileOffset{}
-			fileOffsetTmp[j].Offset = make([]int64, 0)
-			if param.Strict {
-				if 2*preIndex+2*count < len(fileOffset[j]) {
-					fileOffsetTmp[j].Offset = append(fileOffsetTmp[j].Offset, fileOffset[j][2*preIndex:2*preIndex+2*count]...)
-				} else if 2*preIndex < len(fileOffset[j]) {
-					fileOffsetTmp[j].Offset = append(fileOffsetTmp[j].Offset, fileOffset[j][2*preIndex:]...)
-				} else {
-					continue
-				}
-			} else {
-				fileOffsetTmp[j].Offset = append(fileOffsetTmp[j].Offset, fileOffset[j][2*preIndex:2*preIndex+2*count]...)
-			}
-		}
+		fileOffsetTmp := []*pipeline.FileOffset{{Offset: offsets[2*pre : 2*(pre+count)]}}
 		logutil.Infof("compileExternScanParallelReadWrite, len of cnList is %d, cn addr is %s, mcpu is %d, filepath is %s, file size is %d", len(stageNodes), stageNodes[i].Addr, scope.NodeInfo.Mcpu, param.ExParamConst.Filepath, param.ExParamConst.FileSize)
 		logutil.Infof("compileExternScanParallelReadWrite, %v\n", fileOffsetTmp)
 		op := constructExternal(node, param, c.proc.Ctx, fileList, fileSize, fileOffsetTmp, strictSqlMode)
@@ -4326,7 +4317,13 @@ func (c *Compile) scopesRunOnCoordinator(ss []*Scope) bool {
 
 func nodeHasCoordinatorOnlyFunction(node *plan.Node) bool {
 	return nodeHasFunction(node, func(id int32) bool {
-		return id == function.MO_LOGTAIL_APPLIED_TIME || function.IsUserLevelLockFunctionID(id)
+		// Sequence writes need the frontend SQL helper for privilege checks.
+		// Readers must observe the same session's allocations.
+		switch id {
+		case function.NEXTVAL, function.SETVAL, function.CURRVAL, function.LASTVAL, function.MO_LOGTAIL_APPLIED_TIME:
+			return true
+		}
+		return function.IsUserLevelLockFunctionID(id)
 	})
 }
 
@@ -4386,23 +4383,7 @@ func isReadOnlySelectNode(query *plan.Query, nodeID int32, seen []bool) bool {
 
 func selectNodeHasEffects(node *plan.Node) bool {
 	matches := function.HasExecutionSideEffects
-	if nodeHasFunction(node, matches) || exprsHaveFunction(node.TimeWindowPartitionBy, matches) {
-		return true
-	}
-	if param := node.IndexReaderParam; param != nil {
-		if distance := param.DistRange; distance != nil &&
-			(exprHasFunction(distance.LowerBound, matches) || exprHasFunction(distance.UpperBound, matches)) {
-			return true
-		}
-	}
-	for _, col := range node.GetRowsetData().GetCols() {
-		for _, row := range col.GetData() {
-			if exprHasFunction(row.GetExpr(), matches) {
-				return true
-			}
-		}
-	}
-	return false
+	return nodeHasFunction(node, matches)
 }
 
 func nodeHasFunction(node *plan.Node, matches func(int32) bool) bool {
@@ -4426,11 +4407,24 @@ func nodeHasFunction(node *plan.Node, matches func(int32) bool) bool {
 		exprHasFunction(node.Sliding, matches) ||
 		exprHasFunction(node.Timestamp, matches) ||
 		exprHasFunction(node.WEnd, matches) ||
-		exprsHaveFunction(node.FillVal, matches) {
+		exprsHaveFunction(node.TimeWindowPartitionBy, matches) ||
+		exprsHaveFunction(node.FillVal, matches) ||
+		exprHasFunction(node.SingleJoinDistinctKey, matches) {
 		return true
 	}
 	if param := node.IndexReaderParam; param != nil {
-		return orderBySpecsHaveFunction(param.OrderBy, matches) || exprHasFunction(param.Limit, matches)
+		if orderBySpecsHaveFunction(param.OrderBy, matches) || exprHasFunction(param.Limit, matches) ||
+			exprHasFunction(param.GetDistRange().GetLowerBound(), matches) ||
+			exprHasFunction(param.GetDistRange().GetUpperBound(), matches) {
+			return true
+		}
+	}
+	for _, col := range node.GetRowsetData().GetCols() {
+		for _, row := range col.GetData() {
+			if exprHasFunction(row.GetExpr(), matches) {
+				return true
+			}
+		}
 	}
 	return false
 }
@@ -4701,9 +4695,9 @@ func (c *Compile) compileUnionAll(node *plan.Node, ss []*Scope, children []*Scop
 }
 
 func (c *Compile) compileJoin(node, left, right *plan.Node, probeScopes, buildScopes []*Scope) []*Scope {
-	if node.Stats.HashmapStats.Shuffle && scopesContainWindow(probeScopes, buildScopes) {
-		probeScopes = c.singleCoordinatorJoinInput(probeScopes)
-		buildScopes = c.singleCoordinatorJoinInput(buildScopes)
+	if node.Stats.HashmapStats.Shuffle && (nodeHasCoordinatorOnlyFunction(node) || scopesContainWindow(probeScopes, buildScopes)) {
+		probeScopes = c.singleCoordinatorInput(probeScopes)
+		buildScopes = c.singleCoordinatorInput(buildScopes)
 		node.Stats.HashmapStats.Shuffle = false
 		node.Stats.HashmapStats.ShuffleColIdx = -1
 	}
@@ -5417,15 +5411,14 @@ func (c *Compile) compileOrder(node *plan.Node, ss []*Scope) []*Scope {
 }
 
 func (c *Compile) compileWin(node *plan.Node, ss []*Scope) []*Scope {
-	rs := c.newMergeScope(ss)
-
-	currentFirstFlag := c.anal.isFirst
+	// Keep the window on one coordinator pipeline. An already serial local
+	// input needs neither a connector nor another merge receiver.
+	ss = c.singleCoordinatorInput(ss)
 	arg := constructWindow(c.proc.Ctx, node, c.proc)
-	arg.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
-	rs.setRootOperator(arg)
+	arg.SetAnalyzeControl(c.anal.curNodeIdx, c.anal.isFirst)
+	ss[0].setRootOperator(arg)
 	c.anal.isFirst = false
-
-	return []*Scope{rs}
+	return ss
 }
 
 func (c *Compile) compileTimeWin(node *plan.Node, ss []*Scope) []*Scope {
@@ -5709,6 +5702,7 @@ func (c *Compile) canCompileShuffleGroup(node *plan.Node) bool {
 	return node.Stats.HashmapStats != nil &&
 		!plan2.RequiresSingleStageDistinctAgg(node) &&
 		node.Stats.HashmapStats.Shuffle &&
+		!nodeHasCoordinatorOnlyFunction(node) &&
 		(!hasOrderedGroupConcat(node) || c.supportsRemoteOrderedAggregates())
 }
 
@@ -7317,11 +7311,11 @@ func checkAggOptimize(node *plan.Node) ([]any, []types.T, map[int]int) {
 			}
 			col, ok := args.Expr.(*plan.Expr_Col)
 			if !ok {
-				if _, ok := args.Expr.(*plan.Expr_Lit); ok {
-					// COUNT(lit) e.g. count(1) from count(*): set ObjName+Obj so runtime uses countStarExec
+				if lit := args.GetLit(); lit != nil && !lit.Isnull {
+					// Only non-NULL constants contribute once per row.
 					agg.F.Func.ObjName = "starcount"
 					agg.F.Func.Obj = function.EncodeOverloadID(int32(function.STARCOUNT), 0)
-					return partialResults, partialResultTypes, columnMap
+					continue
 				}
 				return nil, nil, nil
 			} else {
@@ -7376,17 +7370,31 @@ func (c *Compile) evalAggOptimize(node *plan.Node, blk *objectio.BlockInfo, part
 	for i := range node.AggList {
 		agg := node.AggList[i].Expr.(*plan.Expr_F)
 		name := agg.F.Func.ObjName
+		if name == "starcount" {
+			partialResults[i] = partialResults[i].(int64) + int64(blkMeta.GetRows())
+			continue
+		}
+		col := agg.F.Args[0].Expr.(*plan.Expr_Col)
+		seq, ok := columnMap[int(col.Col.ColPos)]
+		if !ok || seq >= int(blkMeta.BlockHeader().MetaColumnCount()) {
+			return &moerr.Error{}
+		}
+		meta := blkMeta.ColumnMeta(uint16(seq))
+		if name == "count" {
+			partialResults[i] = partialResults[i].(int64) + int64(blkMeta.GetRows()) - int64(meta.NullCnt())
+			continue
+		}
+		// An all-NULL block contributes no extremum. An absent zone map
+		// alone cannot prove that, so fall back to scanning in that case.
+		if meta.NullCnt() == blkMeta.GetRows() {
+			continue
+		}
+		zm := meta.ZoneMap()
+		if !zm.IsInited() {
+			return &moerr.Error{}
+		}
 		switch name {
-		case "starcount":
-			partialResults[i] = partialResults[i].(int64) + int64(blkMeta.GetRows())
-		case "count":
-			partialResults[i] = partialResults[i].(int64) + int64(blkMeta.GetRows())
-			col := agg.F.Args[0].Expr.(*plan.Expr_Col)
-			nullCnt := blkMeta.ColumnMeta(uint16(columnMap[int(col.Col.ColPos)])).NullCnt()
-			partialResults[i] = partialResults[i].(int64) - int64(nullCnt)
 		case "min":
-			col := agg.F.Args[0].Expr.(*plan.Expr_Col)
-			zm := blkMeta.ColumnMeta(uint16(columnMap[int(col.Col.ColPos)])).ZoneMap()
 			if zm.GetType().FixedLength() < 0 {
 				return &moerr.Error{}
 			} else {
@@ -7479,7 +7487,7 @@ func (c *Compile) evalAggOptimize(node *plan.Node, blk *objectio.BlockInfo, part
 						}
 					case types.T_decimal64:
 						min := types.DecodeFixed[types.Decimal64](zm.GetMinBuf())
-						if min < partialResults[i].(types.Decimal64) {
+						if min.Compare(partialResults[i].(types.Decimal64)) < 0 {
 							partialResults[i] = min
 						}
 					case types.T_decimal128:
@@ -7514,8 +7522,6 @@ func (c *Compile) evalAggOptimize(node *plan.Node, blk *objectio.BlockInfo, part
 				}
 			}
 		case "max":
-			col := agg.F.Args[0].Expr.(*plan.Expr_Col)
-			zm := blkMeta.ColumnMeta(uint16(columnMap[int(col.Col.ColPos)])).ZoneMap()
 			if zm.GetType().FixedLength() < 0 {
 				return &moerr.Error{}
 			} else {
@@ -7608,7 +7614,7 @@ func (c *Compile) evalAggOptimize(node *plan.Node, blk *objectio.BlockInfo, part
 						}
 					case types.T_decimal64:
 						max := types.DecodeFixed[types.Decimal64](zm.GetMaxBuf())
-						if max > partialResults[i].(types.Decimal64) {
+						if max.Compare(partialResults[i].(types.Decimal64)) > 0 {
 							partialResults[i] = max
 						}
 					case types.T_decimal128:

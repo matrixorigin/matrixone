@@ -97,13 +97,20 @@ func GetFunctionIsWinValueFunByName(name string) bool {
 	return f.isWindowValue()
 }
 
+// GetFunctionIgnoresWindowFrameByName reports whether a window function
+// operates on partition-relative row positions instead of the current frame.
+func GetFunctionIgnoresWindowFrameByName(name string) bool {
+	fid, exists := getFunctionIdByNameWithoutErr(name)
+	return exists && (fid == LAG || fid == LEAD)
+}
+
 func GetFunctionIsVolatileOrRealTimeRelatedByName(name string) bool {
 	fid, exists := getFunctionIdByNameWithoutErr(name)
 	if !exists {
 		return false
 	}
 	for _, ov := range allSupportedFunctions[fid].Overloads {
-		if ov.CannotFold() || ov.IsRealTimeRelated() {
+		if ov.volatile || ov.IsRealTimeRelated() {
 			return true
 		}
 	}
@@ -133,7 +140,7 @@ func GetFunctionIsWinOrderFunById(overloadID int64) bool {
 
 func GetFunctionIsZonemappableById(ctx context.Context, overloadID int64) (bool, error) {
 	overload, err := GetFunctionById(ctx, overloadID)
-	if err != nil || overload.volatile {
+	if err != nil || overload.CannotFold() {
 		return false, err
 	}
 	fid, _ := DecodeOverloadID(overloadID)
@@ -177,6 +184,9 @@ func GetFunctionByName(ctx context.Context, name string, args []types.Type) (r F
 	}
 
 	check := f.checkFn(f.Overloads, args)
+	if r.fid == MINUS && signedUnsignedSubtraction(ctx, args) {
+		check = newCheckResultWithCast(3, integerDomainOperands(args))
+	}
 	switch check.status {
 	case succeedMatched:
 		r.overloadId = int32(check.idx)
@@ -453,6 +463,32 @@ func HasExecutionSideEffects(fid int32) bool {
 	return fid >= 0 && fid < int32(len(executionEffectIDs)) && executionEffectIDs[fid]
 }
 
+// EvaluationCountMatters reports calls for which evaluating once per input
+// row instead of once per matching pair can change observable behavior.
+// CannotFold also covers stable conversions and session inputs, so it
+// cannot answer this question.
+func EvaluationCountMatters(overloadID int64) bool {
+	if _, ok := GetFunctionByIdWithoutError(overloadID); !ok {
+		return true
+	}
+	fid, index := DecodeOverloadID(overloadID)
+	if HasExecutionSideEffects(fid) || IsUserLevelLockFunctionID(fid) {
+		return true
+	}
+	switch fid {
+	case RANDOM, RANDOM_BYTES, UUID, SYSDATE, SLEEP, CURRVAL, LASTVAL:
+		return true
+	case UNIX_TIMESTAMP:
+		return index == 0 // only the no-argument overload reads the clock
+	case LOAD_FILE, LOAD_TEXT, ONNX_RUN, CHECK_ASYNC_DATALINK_SOURCE,
+		MO_CPU, MO_CPU_DUMP, MO_MEMORY, MO_MEMORY_USAGE, MO_LOGTAIL_APPLIED_TIME,
+		MO_TABLE_ROWS, MO_TABLE_SIZE, MO_TABLE_COL_MIN, MO_TABLE_COL_MAX, INTERNAL_AUTO_INCREMENT:
+		// These calls observe external state.
+		return true
+	}
+	return false
+}
+
 func getFunctionIdByName(ctx context.Context, name string) (int32, error) {
 	if fid, ok := functionIdRegister[name]; ok {
 		return fid, nil
@@ -556,6 +592,9 @@ type overload struct {
 
 	// if true, overload cannot be folded
 	volatile bool
+	// Depends on execution-session settings while remaining deterministic
+	// within a statement. Schema admission is independent of this flag.
+	sessionDependent bool
 	// if realTimeRelated, overload cannot be folded when `Prepare`.
 	realTimeRelated bool
 	// Some released schemas accepted a volatile builtin before its execution
@@ -564,7 +603,7 @@ type overload struct {
 }
 
 func (ov *overload) CannotFold() bool {
-	return ov.volatile
+	return ov.volatile || ov.sessionDependent
 }
 
 func (ov *overload) IsRealTimeRelated() bool {

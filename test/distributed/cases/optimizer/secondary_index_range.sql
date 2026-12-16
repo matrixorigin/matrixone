@@ -353,5 +353,38 @@ select id, prefix_in(k, (char(0), 'zz')) as scalar_match from t10 order by id;
 select id from t10 where prefix_in(k, (char(0), 'zz')) order by id;
 select id from t10 where prefix_in(k, ('ab', 'missing')) order by id;
 
+-- A union of two open intervals on a unique BIGINT key keeps the exact SQL
+-- result, including excluded endpoints and NULL, with and without index access.
+drop table if exists t12;
+create table t12 (id int primary key, k bigint, unique key uk_k(k));
+insert into t12 values (1,9),(2,10),(3,11),(4,19),(5,20),(6,21),(7,29),(8,30),(9,null);
+select id from t12 force index(uk_k) where (k > 9 and k < 20) or (k > 20 and k < 30) order by id;
+select id from t12 ignore index(uk_k) where (k > 9 and k < 20) or (k > 20 and k < 30) order by id;
+
+-- Narrow open ranges on a wide BIGINT domain ([-9e18, +9e18]) must not suffer
+-- float64 cancellation in conjunctive range selectivity and must select uk_k.
+drop table if exists t13;
+create table t13 (id int primary key, k bigint, payload varchar(16), unique key uk_k(k));
+insert into t13 select result, case when result = 1 then -9000000000000000000 when result = 60000 then 9000000000000000000 else result end, concat('p', result) from generate_series(1, 60000) g;
+select mo_ctl('dn', 'flush', 'd1.t13');
+select Sleep(1);
+-- @regex("Index Table Scan on t13[.]uk_k",true)
+-- @regex("TP QUERY PLAN",true)
+explain select id, k, payload from t13 where k > 34995 and k < 34999;
+select id, k, payload from t13 where k > 34995 and k < 34999 order by id;
+-- @regex("Index Table Scan on t13[.]uk_k",true)
+-- @regex("TP QUERY PLAN",true)
+explain select id, k, payload from t13 where (k > 10 and k < 14) or (k > 20 and k < 24);
+select id, k, payload from t13 where (k > 10 and k < 14) or (k > 20 and k < 24) order by id;
+
+
+-- Distinct DECIMAL endpoints can share one float64 statistics value. Open
+-- bounds still use exact decimal comparisons, including contradictory bounds.
+drop table if exists t14;
+create table t14 (id int primary key, k decimal(18,2), unique key uk_k(k));
+insert into t14 values (1,9000000000000000.01),(2,9000000000000000.50),(3,null);
+select id from t14 where k > 9000000000000000.00 and k < 9000000000000000.51 order by id;
+select id from t14 where k > 9000000000000000.50 and k < 9000000000000000.01 order by id;
+
 -- Cleanup
 drop database d1;

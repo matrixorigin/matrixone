@@ -26,6 +26,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
+	"github.com/matrixorigin/matrixone/pkg/perfcounter"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 )
 
@@ -46,6 +47,7 @@ func LoadColumnsData(
 	}
 	name := location.Name().UnsafeString()
 	dataMeta = meta.MustGetMeta(objectio.SchemaData)
+	policy = sparseBlockReadPolicy(ctx, location, columns, meta, policy)
 	if vectors, err = objectio.ReadOneBlock(
 		ctx,
 		&dataMeta,
@@ -120,6 +122,7 @@ func readColumnsData(
 	}
 	name := location.Name().UnsafeString()
 	dataMeta := meta.MustGetMeta(objectio.SchemaData)
+	policy = sparseBlockReadPolicy(ctx, location, readColumns, meta, policy)
 	ioVectors, err = objectio.ReadOneBlock(
 		ctx,
 		&dataMeta,
@@ -247,6 +250,8 @@ func LoadColumnsDataInto(
 		}
 	}
 
+	reads := perfcounter.ScanReads(ctx)
+	defer reads.End(perfcounter.MaterializeNS, reads.Start())
 	for i := range columns {
 		if sels == nil {
 			err = objectio.CopyCachedVectorAll(
@@ -331,6 +336,8 @@ func LoadColumnsDataByUint64Key(
 	for i := range sels {
 		sels[i] = int64(start + i)
 	}
+	reads := perfcounter.ScanReads(ctx)
+	defer reads.End(perfcounter.MaterializeNS, reads.Start())
 	for i, dst := range destinations {
 		if err := ctx.Err(); err != nil {
 			return 0, err

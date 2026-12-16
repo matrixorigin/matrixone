@@ -30,20 +30,29 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/testutil/clusteradmission"
 )
 
-func TestClusterAdmissionCoversServiceClusterLifecycle(t *testing.T) {
+// runInPrivateAdmissionProcess runs a top-level test in a child and reports
+// whether the caller should return. These tests start no services. The admission
+// manager reads TMPDIR at process startup, so a private child can exercise real
+// leases without queuing an exclusive request behind other packages' clusters.
+func runInPrivateAdmissionProcess(t *testing.T) bool {
+	t.Helper()
 	const childEnv = "MO_TEST_SERVICE_ADMISSION_CHILD"
-	if os.Getenv(childEnv) != "1" {
-		// This test starts no services. The manager is initialized at process
-		// startup, so use a private directory in a child process to avoid
-		// blocking real clusters while testing its in-process lifecycle.
-		args := []string{"-test.run=^TestClusterAdmissionCoversServiceClusterLifecycle$", "-test.timeout=45s"}
-		if coverDir := flag.Lookup("test.gocoverdir"); coverDir != nil && coverDir.Value.String() != "" {
-			args = append(args, "-test.gocoverdir="+coverDir.Value.String())
-		}
-		cmd := exec.CommandContext(t.Context(), os.Args[0], args...)
-		cmd.Env = append(os.Environ(), childEnv+"=1", "TMPDIR="+t.TempDir())
-		output, err := cmd.CombinedOutput()
-		require.NoError(t, err, "%s", output)
+	if os.Getenv(childEnv) == t.Name() {
+		return false
+	}
+	args := []string{"-test.run=^" + t.Name() + "$", "-test.timeout=45s"}
+	if coverDir := flag.Lookup("test.gocoverdir"); coverDir != nil && coverDir.Value.String() != "" {
+		args = append(args, "-test.gocoverdir="+coverDir.Value.String())
+	}
+	cmd := exec.CommandContext(t.Context(), os.Args[0], args...)
+	cmd.Env = append(os.Environ(), childEnv+"="+t.Name(), "TMPDIR="+t.TempDir())
+	output, err := cmd.CombinedOutput()
+	require.NoError(t, err, "%s", output)
+	return true
+}
+
+func TestClusterAdmissionCoversServiceClusterLifecycle(t *testing.T) {
+	if runInPrivateAdmissionProcess(t) {
 		return
 	}
 
@@ -59,7 +68,7 @@ func TestClusterAdmissionCoversServiceClusterLifecycle(t *testing.T) {
 	defer cancel()
 	_, err := clusteradmission.Acquire(ctx)
 	require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidState), "unexpected admission error: %v", err)
-	c.mu.running = true
+	c.mu.status = ServiceStarted
 	require.NoError(t, c.Close())
 	require.Nil(t, c.mu.admission)
 }

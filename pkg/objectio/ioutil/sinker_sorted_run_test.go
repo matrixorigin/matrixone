@@ -1321,3 +1321,60 @@ func TestCloseAndResetCancelActivePipelineBeforeCleanup(t *testing.T) {
 		})
 	}
 }
+
+func TestSinkerRunSizeLimitWithoutWorkspaceHonorsMemoryThreshold(t *testing.T) {
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+
+	attrs := []string{"id", "payload"}
+	typs := []types.Type{types.T_int32.ToType(), types.T_text.ToType()}
+
+	defaultBounded := NewSinker(
+		0, attrs, typs, nil, mp, nil,
+		WithMemorySizeThreshold(128<<20),
+		WithBufferBytes(64<<20),
+		WithByteBoundedRuns(),
+		WithTailSizeCap(0),
+	)
+	defer defaultBounded.Close()
+	require.Equal(t, 64<<20, defaultBounded.runSizeLimit(), "default byte-bounded sinker without opt-in must remain capped by bufferBytes")
+	require.Zero(t, defaultBounded.LegacySpillMemoryPeak(nil))
+
+	optIn := NewSinker(
+		0, attrs, typs, nil, mp, nil,
+		WithMemorySizeThreshold(128<<20),
+		WithBufferBytes(64<<20),
+		WithByteBoundedRuns(),
+		WithFullMemoryThresholdRuns(),
+		WithTailSizeCap(0),
+	)
+	defer optIn.Close()
+	require.Equal(t, 128<<20, optIn.runSizeLimit(), "opt-in non-workspace sync sinker must honor memorySizeThreshold")
+
+	pipelineBounded := NewSinker(
+		0, attrs, typs, nil, mp, nil,
+		WithMemorySizeThreshold(128<<20),
+		WithBufferBytes(64<<20),
+		WithByteBoundedRuns(),
+		WithFullMemoryThresholdRuns(),
+		WithPipelineFlush(),
+		WithTailSizeCap(0),
+	)
+	defer pipelineBounded.Close()
+	require.Equal(t, 64<<20, pipelineBounded.runSizeLimit(), "pipeline sinker must remain bounded by bufferBytes")
+	require.Zero(t, pipelineBounded.LegacySpillMemoryPeak(nil))
+
+	ws := &rscthrottler.WorkingSet{}
+	workspaceBounded := NewSinker(
+		0, attrs, typs, nil, mp, nil,
+		WithMemorySizeThreshold(128<<20),
+		WithBufferBytes(64<<20),
+		WithMemoryWorkspace(ws),
+		WithByteBoundedRuns(),
+		WithFullMemoryThresholdRuns(),
+		WithTailSizeCap(0),
+	)
+	defer workspaceBounded.Close()
+	require.Equal(t, 64<<20, workspaceBounded.runSizeLimit(), "workspace-admitted sinker must remain bounded by bufferBytes")
+	require.Zero(t, workspaceBounded.LegacySpillMemoryPeak(nil))
+}

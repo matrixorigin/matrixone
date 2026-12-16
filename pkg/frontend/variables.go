@@ -362,6 +362,11 @@ func (svit SystemVariableIntType) Convert(value interface{}) (interface{}, error
 	}
 
 	switch v := value.(type) {
+	case bool:
+		if v {
+			return cv1(1)
+		}
+		return cv1(0)
 	case int:
 		return cv1(int64(v))
 	case uint:
@@ -447,6 +452,11 @@ func (svut SystemVariableUintType) Convert(value interface{}) (interface{}, erro
 	}
 
 	switch v := value.(type) {
+	case bool:
+		if v {
+			return cv1(1)
+		}
+		return cv1(0)
 	case int:
 		return cv1(uint64(v))
 	case uint:
@@ -518,10 +528,15 @@ func (svdt SystemVariableDoubleType) Convert(value interface{}) (interface{}, er
 		if x >= svdt.minimum && x <= svdt.maximum {
 			return x, nil
 		}
-		return nil, errorConvertToUintFailed
+		return nil, errorConvertToDoubleFailed
 	}
 
 	switch v := value.(type) {
+	case bool:
+		if v {
+			return cv1(1)
+		}
+		return cv1(0)
 	case int:
 		return cv1(float64(v))
 	case uint:
@@ -1088,6 +1103,86 @@ func (sv *SystemVariables) Set(name string, value interface{}) {
 	name = strings.ToLower(name)
 	sv.mp[name] = value
 	sv.mutationGeneration++
+}
+
+// MySQL default collation IDs for the charsets in the protocol catalog.
+var charsetDefaultCollationIDs = []int{
+	1, 3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 16, 18, 19, 22, 24, 25, 26, 28, 30, 32,
+	33, 35, 36, 37, 38, 39, 40, 41, 51, 54, 56, 57, 59, 60, 63, 92, 95, 97, 248, 255,
+}
+
+func (ses *Session) setNames(ctx context.Context, charset, collation string, explicitCollation bool) error {
+	charset = strings.ToLower(charset)
+	if charset == "utf8mb3" {
+		charset = "utf8"
+	}
+	switch charset {
+	case "ucs2", "utf16", "utf16le", "utf32":
+		return moerr.NewWrongValueForVar(ctx, "character_set_client", charset)
+	}
+	defaultCollation := ""
+	for _, id := range charsetDefaultCollationIDs {
+		entry := collationID2CharsetAndName[id]
+		if entry.charset == charset {
+			defaultCollation = entry.collationName
+			break
+		}
+	}
+	if defaultCollation == "" {
+		return moerr.NewUnknownCharacterSet(ctx, charset)
+	}
+	if !explicitCollation {
+		collation = defaultCollation
+		if charset == "utf8mb4" {
+			value, err := ses.GetSessionSysVar("default_collation_for_utf8mb4")
+			if err != nil {
+				return err
+			}
+			collation = value.(string)
+		}
+	} else {
+		collation = strings.ToLower(collation)
+		if suffix, ok := strings.CutPrefix(collation, "utf8mb3_"); ok {
+			collation = "utf8_" + suffix
+		}
+		var owner string
+		for _, entry := range collationID2CharsetAndName {
+			if entry.collationName == collation {
+				owner = entry.charset
+				break
+			}
+		}
+		if owner == "" {
+			return moerr.NewUnknownCollation(ctx, collation)
+		}
+		if owner != charset {
+			return moerr.NewCollationCharsetMismatch(ctx, collation, charset)
+		}
+	}
+
+	vars := ses.sessionVariablesForWrite()
+	vars.mu.Lock()
+	defer vars.mu.Unlock()
+	vars.mp["character_set_client"] = charset
+	vars.mp["character_set_connection"] = charset
+	vars.mp["character_set_results"] = charset
+	vars.mp["collation_connection"] = collation
+	vars.mutationGeneration++
+	return nil
+}
+
+func canonicalSystemVariableName(name string) string {
+	name = strings.ToLower(name)
+	if name == "innodb_lock_wait_timeout" {
+		return "lock_wait_timeout"
+	}
+	return name
+}
+
+func init() {
+	alias := gSysVarsDefs["lock_wait_timeout"]
+	alias.Name = "innodb_lock_wait_timeout"
+	gSysVarsDefs[alias.Name] = alias
 }
 
 // definitions of system variables

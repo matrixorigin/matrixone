@@ -37,8 +37,7 @@ const (
 
 type container struct {
 	status        int
-	ordinal       *vector.Vector
-	ordinalExtras []*vector.Vector
+	ordinalStart  int // Only the suffix of ordinalOutput belongs to the window.
 	ordinalOutput *batch.Batch
 	ordinalCount  int64
 

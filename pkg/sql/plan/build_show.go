@@ -78,11 +78,99 @@ func buildShowCreateDatabase(stmt *tree.ShowCreateDatabase,
 		return returnByRewriteSQL(ctx, sql, plan.DataDefinition_SHOW_CREATEDATABASE)
 	}
 
-	sqlStr := "SELECT \"%s\" AS `Database`, \"%s\" AS `Create Database`"
-	createSql := fmt.Sprintf("CREATE DATABASE `%s`", name)
-	sqlStr = fmt.Sprintf(sqlStr, name, createSql)
+	createSql := "CREATE DATABASE " + sqlquote.Ident(name)
+	if getter, ok := ctx.(databaseCreateSQLGetter); ok {
+		if rawCreateSQL, err := getter.GetDatabaseCreateSql(name, snapshot); err == nil && rawCreateSQL != "" {
+			if charset, collation, ok := extractDeclaredDatabaseCharsetCollation(ctx.GetContext(), rawCreateSQL); ok {
+				createSql = fmt.Sprintf("%s /*!40100 DEFAULT CHARACTER SET %s COLLATE %s */", createSql, charset, collation)
+			}
+		}
+	}
+	sqlStr := fmt.Sprintf("SELECT %s AS `Database`, %s AS `Create Database`",
+		sqlquote.String(name), sqlquote.String(createSql))
 
 	return returnByRewriteSQL(ctx, sqlStr, plan.DataDefinition_SHOW_CREATEDATABASE)
+}
+
+type databaseCreateSQLGetter interface {
+	GetDatabaseCreateSql(dbName string, snapshot *Snapshot) (string, error)
+}
+
+var supportedDatabaseCollationCharsets = map[string]string{
+	"utf8mb4_0900_ai_ci":       "utf8mb4",
+	"utf8mb4_general_ci":       "utf8mb4",
+	"utf8mb4_unicode_ci":       "utf8mb4",
+	"utf8mb4_bin":              "utf8mb4",
+	"utf8mb4_0900_bin":         "utf8mb4",
+	"utf8mb4_de_pb_0900_ai_ci": "utf8mb4",
+	"utf8mb4_is_0900_ai_ci":    "utf8mb4",
+	"utf8mb4_lv_0900_ai_ci":    "utf8mb4",
+	"utf8_general_ci":          "utf8",
+	"utf8_unicode_ci":          "utf8",
+	"utf8_bin":                 "utf8",
+	"binary":                   "binary",
+}
+
+var supportedDatabaseCharsetDefaultCollation = map[string]string{
+	"utf8mb4": "utf8mb4_0900_ai_ci",
+	"utf8":    "utf8_general_ci",
+	"binary":  "binary",
+}
+
+func extractDeclaredDatabaseCharsetCollation(ctx context.Context, createSQL string) (string, string, bool) {
+	if strings.TrimSpace(createSQL) == "" {
+		return "", "", false
+	}
+	stmt, err := parsers.ParseOne(ctx, dialect.MYSQL, createSQL, 1)
+	if err != nil {
+		return "", "", false
+	}
+	defer stmt.Free()
+	cd, ok := stmt.(*tree.CreateDatabase)
+	if !ok || len(cd.CreateOptions) == 0 {
+		return "", "", false
+	}
+
+	var rawCharset, rawCollation string
+	for _, opt := range cd.CreateOptions {
+		switch o := opt.(type) {
+		case *tree.CreateOptionCharset:
+			if v := strings.ToLower(strings.TrimSpace(o.Charset)); v != "" {
+				rawCharset = v
+			}
+		case *tree.CreateOptionCollate:
+			if v := strings.ToLower(strings.TrimSpace(o.Collate)); v != "" {
+				rawCollation = v
+			}
+		}
+	}
+	if rawCharset == "" && rawCollation == "" {
+		return "", "", false
+	}
+
+	if rawCharset == "utf8mb3" {
+		rawCharset = "utf8"
+	}
+	if strings.HasPrefix(rawCollation, "utf8mb3_") {
+		rawCollation = "utf8_" + strings.TrimPrefix(rawCollation, "utf8mb3_")
+	}
+
+	if rawCollation != "" {
+		collCharset, valid := supportedDatabaseCollationCharsets[rawCollation]
+		if !valid {
+			return "", "", false
+		}
+		if rawCharset != "" && rawCharset != collCharset {
+			return "", "", false
+		}
+		return collCharset, rawCollation, true
+	}
+
+	defaultCollation, valid := supportedDatabaseCharsetDefaultCollation[rawCharset]
+	if !valid {
+		return "", "", false
+	}
+	return rawCharset, defaultCollation, true
 }
 
 func buildShowCreateTable(stmt *tree.ShowCreateTable, ctx CompilerContext) (*Plan, error) {
@@ -740,8 +828,9 @@ func buildShowTableStatus(stmt *tree.ShowTableStatus, ctx CompilerContext) (*Pla
 	return buildShowMetadataQuery(ctx, sql, sub, stmt.Where, stmt.Like, "Name", false)
 }
 
-// showMetadataRewrite identifies the generated base by AST identity. User
-// expressions are attached only to the outer SELECT, never to this base.
+// showMetadataRewrite marks a SELECT generated for SHOW. Only SHOW TABLES
+// and SHOW TABLE STATUS identify a base whose scans need special visibility.
+// User predicates belong to the outer SELECT, never to that base.
 type showMetadataRewrite struct {
 	base   *tree.Select
 	source *tree.AliasedTableExpr
@@ -795,6 +884,10 @@ func buildShowMetadataQuery(ctx CompilerContext, sql string, sub *SubscriptionMe
 			return nil, moerr.NewInternalError(ctx.GetContext(), "SHOW metadata rewrite missing source scan")
 		}
 	}
+	return scope.build(ctx, stmt)
+}
+
+func (scope *showMetadataRewrite) build(ctx CompilerContext, stmt *tree.Select) (*Plan, error) {
 	return buildSelectWithMetadata(plan.Query_SELECT, ctx, stmt, false, false, true, nil, nil, scope)
 }
 
@@ -864,6 +957,14 @@ func buildShowTarget(stmt *tree.ShowTarget, ctx CompilerContext) (*Plan, error) 
 		sql = "select '' as `Charset`, '' as `Description`, '' as `Default collation`, '' as `Maxlen` where 0"
 	case tree.ShowTriggers:
 		return buildShowTriggers(stmt, ctx)
+	case tree.ShowEvents:
+		// The event scheduler is unsupported, but clients still expect the result schema.
+		sql = "select " +
+			"'' as `Db`, '' as `Name`, '' as `Definer`, '' as `Time zone`, '' as `Type`, " +
+			"cast(null as datetime) as `Execute at`, '' as `Interval value`, '' as `Interval field`, " +
+			"cast(null as datetime) as `Starts`, cast(null as datetime) as `Ends`, " +
+			"'' as `Status`, cast(0 as unsigned) as `Originator`, " +
+			"'' as `character_set_client`, '' as `collation_connection`, '' as `Database Collation` where 0"
 	default:
 		sql = "select 1 where 0"
 	}
@@ -974,8 +1075,11 @@ func buildShowIndex(stmt *tree.ShowIndex, ctx CompilerContext) (*Plan, error) {
 		"`idx`.`name` as `Key_name`, " +
 		"`idx`.`ordinal_position` as `Seq_in_index`, " +
 		"`idx`.`column_name` as `Column_name`, " +
-		"'A' as `Collation`, 0 as `Cardinality`, " +
-		"'NULL' as `Sub_part`, " +
+		sysview.IndexCollationExpr + " as `Collation`, 0 as `Cardinality`, " +
+		// Retained prefix lengths come from the canonical index metadata:
+		// the number of indexed characters when the part carries a prefix,
+		// actual SQL NULL for whole-column index parts (#30935).
+		"mo_index_sub_part(`idx`.`algo_params`, `idx`.`column_name`) as `Sub_part`, " +
 		"'NULL' as `Packed`, " +
 		"if(`tcl`.`attnotnull` = 0, 'YES', '') as `Null`, " +
 		"`idx`.`algo` as 'Index_type', " +
@@ -1284,18 +1388,10 @@ func getRewriteSQLStmt(ctx CompilerContext, sql string) (tree.Statement, error) 
 }
 
 func getReturnDdlBySelectStmt(ctx CompilerContext, stmt tree.Statement,
-	ddlType plan.DataDefinition_DdlType) (*Plan, error) {
-	queryPlan, err := BuildPlan(ctx, stmt, false)
-	if err != nil {
-		return nil, err
+	_ plan.DataDefinition_DdlType) (*Plan, error) {
+	sel, ok := stmt.(*tree.Select)
+	if !ok {
+		return nil, moerr.NewInternalError(ctx.GetContext(), "SHOW rewrite requires a SELECT")
 	}
-	return queryPlan, nil
-	// return &Plan{
-	// 	Plan: &plan.Plan_Ddl{
-	// 		Ddl: &plan.DataDefinition{
-	// 			DdlType: ddlType,
-	// 			Query:   queryPlan.GetQuery(),
-	// 		},
-	// 	},
-	// }, nil
+	return (&showMetadataRewrite{}).build(ctx, sel)
 }

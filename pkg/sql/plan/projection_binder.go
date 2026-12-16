@@ -132,15 +132,10 @@ func (b *ProjectionBinder) BindExpr(astExpr tree.Expr, depth int32, isRoot bool)
 }
 
 func (b *ProjectionBinder) BindColRef(astExpr *tree.UnresolvedName, depth int32, isRoot bool) (*plan.Expr, error) {
-	boundColCount := len(b.boundCols)
-	expr, err := b.baseBindColRef(astExpr, depth, isRoot)
 	if depth > 0 && b.havingBinder != nil && b.havingBinder.insideAgg {
-		// A correlated reference from a scalar subquery used as an aggregate
-		// argument belongs to that aggregate input. Do not classify it as a
-		// bare projection column for ONLY_FULL_GROUP_BY validation.
-		b.boundCols = b.boundCols[:boundColCount]
+		return b.resolveColRef(astExpr, depth, isRoot, b.ctx.bindingSubquery)
 	}
-	return expr, err
+	return b.baseBindColRef(astExpr, depth, isRoot)
 }
 
 func (b *ProjectionBinder) BindAggFunc(funcName string, astExpr *tree.FuncExpr, depth int32, isRoot bool) (*plan.Expr, error) {

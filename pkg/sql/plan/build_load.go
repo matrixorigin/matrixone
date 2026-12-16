@@ -148,8 +148,8 @@ func newReaderWithParam(param *tree.ExternParam, reader io.ReadCloser) (*csvpars
 	}
 
 	if param.Format == tree.JSONLINE {
-		fieldsTerminatedBy = "\t"
-		fieldsEscapedBy = ""
+		// JSON owns whitespace, quotes and escapes. Read each line intact.
+		fieldsTerminatedBy, fieldsEnclosedBy, fieldsEscapedBy = "", "", ""
 	}
 
 	config := csvparser.CSVConfig{

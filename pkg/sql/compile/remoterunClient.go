@@ -543,6 +543,33 @@ func newMessageSenderOnClient(
 	return sender, nil
 }
 
+// useScopeContext transfers data consumption to the receiver's pipeline after
+// its registration has been sent using the query lifetime.
+func (sender *messageSenderOnClient) useScopeContext(scopeCtx context.Context) {
+	deadline, hasDeadline := sender.ctx.Deadline()
+	scopeDeadline, scopeHasDeadline := scopeCtx.Deadline()
+	if !hasDeadline || (scopeHasDeadline && !deadline.Before(scopeDeadline)) {
+		sender.ctx = scopeCtx
+		if scopeHasDeadline {
+			sender.useInternalTimeout = false
+		}
+		return
+	}
+	var cancel context.CancelFunc
+	if sender.useInternalTimeout {
+		sender.ctx, cancel = context.WithDeadlineCause(scopeCtx, deadline, moerr.CauseNewMessageSenderOnClient)
+	} else {
+		sender.ctx, cancel = context.WithDeadlineCause(scopeCtx, deadline, context.DeadlineExceeded)
+	}
+	previousCancel := sender.ctxCancel
+	sender.ctxCancel = func() {
+		cancel()
+		if previousCancel != nil {
+			previousCancel()
+		}
+	}
+}
+
 func pipelineStreamReuseEnabled(serviceID string) bool {
 	runtime := moruntime.ServiceRuntime(serviceID)
 	if runtime == nil {

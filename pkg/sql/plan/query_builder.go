@@ -93,6 +93,7 @@ func NewQueryBuilder(queryType plan.Query_StatementType, ctx CompilerContext, is
 	// FUBAR.
 
 	var mysqlCompatible bool
+	var noUnsignedSubtraction bool
 
 	mode, err := ctx.ResolveVariable("sql_mode", true, false)
 	if err == nil {
@@ -100,6 +101,7 @@ func NewQueryBuilder(queryType plan.Query_StatementType, ctx CompilerContext, is
 			if !strings.Contains(modeStr, "ONLY_FULL_GROUP_BY") {
 				mysqlCompatible = true
 			}
+			noUnsignedSubtraction = mysql.HasSQLMode(modeStr, mysql.SQLModeNoUnsignedSubtraction)
 		}
 	}
 
@@ -153,6 +155,7 @@ func NewQueryBuilder(queryType plan.Query_StatementType, ctx CompilerContext, is
 		indexHintOwnerByNode:             make(map[int32]int32),
 		nextBindTag:                      0,
 		mysqlCompatible:                  mysqlCompatible,
+		noUnsignedSubtraction:            noUnsignedSubtraction,
 		aggSpillMem:                      aggSpillMem,
 		joinSpillMem:                     joinSpillMem,
 		sortSpillMem:                     sortSpillMem,
@@ -2565,7 +2568,7 @@ func (builder *QueryBuilder) remapAllColRefs(nodeID int32, step int32, colRefCnt
 			}
 		}
 
-		if _, boundToRowImage := builder.dmlRowFilters[nodeID]; boundToRowImage {
+		if _, boundToInput := builder.rowBoundFilters[nodeID]; boundToInput {
 			// Discard the binding-time projection before adding the remapped columns.
 			node.ProjectList = node.ProjectList[:0]
 		}
@@ -2730,11 +2733,12 @@ func (builder *QueryBuilder) remapAllColRefs(nodeID int32, step int32, colRefCnt
 	case plan.Node_PROJECT, plan.Node_MATERIAL:
 		projectTag := node.BindingTags[0]
 
+		keepKeys := builder.groupingProjections[node]
 		var neededProj []int32
 
 		for i, expr := range node.ProjectList {
 			globalRef := [2]int32{projectTag, int32(i)}
-			if colRefCnt[globalRef] == 0 {
+			if !keepKeys && colRefCnt[globalRef] == 0 {
 				continue
 			}
 
@@ -3387,7 +3391,7 @@ func (builder *QueryBuilder) createQuery() (*Query, error) {
 		rootID = builder.aggPullup(rootID, rootID)
 		ReCalcNodeStats(rootID, builder, true, false, true)
 		rootID = builder.pushdownSemiAntiJoins(rootID)
-		builder.optimizeDistinctAgg(rootID)
+		builder.optimizeDistinctAgg(rootID, builder.singleConsumerCheck(rootID))
 		ReCalcNodeStats(rootID, builder, true, false, true)
 		builder.determineBuildAndProbeSide(rootID, true)
 		builder.disableMemoryUnsafeRightDedup(rootID)
@@ -3581,6 +3585,12 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 	identicalUnion := len(selectStmts) == 2 && len(unionTypes) == 1 && unionTypes[0] == plan.Node_UNION &&
 		tree.String(selectStmts[0], dialect.MYSQL) == tree.String(selectStmts[1], dialect.MYSQL)
 
+	// UNION preserves non-emptiness regardless of duplicate elimination.
+	// OFFSET, ranking and other set operators can observe branch values.
+	existenceOnly := ctx.existenceOnly && astLimit == nil && astRankOption == nil &&
+		groupingOrderResolve == nil && !slices.ContainsFunc(unionTypes, func(t plan.Node_NodeType) bool {
+		return t != plan.Node_UNION && t != plan.Node_UNION_ALL
+	})
 	// build selects
 	var projectTypList [][]types.Type
 	selectStmtLength := len(selectStmts)
@@ -3591,6 +3601,7 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 	var nodeID int32
 	for idx, sltStmt := range selectStmts {
 		subCtx := NewBindContext(builder, ctx)
+		subCtx.existenceOnly = existenceOnly
 		subCtx.numericProjectionTypes = setProjectionTypes
 		subCtx.normalizeGroupingSetDistinct = distinct && groupingOrderResolve != nil
 		savedIsForUpdate := builder.isForUpdate
@@ -4825,6 +4836,16 @@ func (builder *QueryBuilder) bindSelect(stmt *tree.Select, ctx *BindContext, isR
 
 	switch selectClause := stmt.Select.(type) {
 	case *tree.SelectClause:
+		if ctx.existenceOnly && selectClause.Where != nil && astLimit == nil && astTimeWindow == nil && astRankOption == nil &&
+			len(astOrderBy) == 0 && selectClause.GroupBy == nil && selectClause.Having == nil && effectiveSelectLockInfo == nil {
+			ctx.witnessJoin = true
+			for _, item := range selectClause.Exprs {
+				if !zeroLimitSourceExprSafe(item.Expr, false, 0) {
+					ctx.witnessJoin = false
+					break
+				}
+			}
+		}
 		if selectClause.GroupBy != nil && (selectClause.GroupBy.Rollup || selectClause.GroupBy.Cube) {
 			// ROLLUP/CUBE expansion rewrites the clause below. CTE bodies may bind
 			// the same parsed SELECT once per reference, so keep the declaration
@@ -4977,6 +4998,10 @@ func (builder *QueryBuilder) bindSelect(stmt *tree.Select, ctx *BindContext, isR
 	if resultLen, notCacheable, err = builder.bindProjection(ctx, projectionBinder, selectList, notCacheable); err != nil {
 		return
 	}
+	// SHOW defines its own columns. Its internal SELECT must not expose catalog origins.
+	if isRoot && ctx.parent == nil && builder.qry.StmtType == plan.Query_SELECT && builder.showMetadata == nil {
+		builder.qry.ResultOrigins = builder.bindResultOrigins(ctx)
+	}
 	if builder.bindingSetExpression {
 		for _, expr := range ctx.projects {
 			if domain, ok := expressionStringCollation(expr); ok && needsConnectionCollation(expr, domain.rank) {
@@ -5047,9 +5072,8 @@ func (builder *QueryBuilder) bindSelect(stmt *tree.Select, ctx *BindContext, isR
 				return 0, moerr.NewSyntaxErrorf(builder.GetContext(), "column %q must appear in the GROUP BY clause or be used in an aggregate function", projectionBinder.boundCols[0])
 			}
 
-			// For MySQL compatibility, wrap bare ColRefs in any_value()
-			for i, proj := range ctx.projects {
-				ctx.projects[i] = builder.wrapBareColRefsInAnyValue(proj, ctx)
+			if err = builder.wrapBareColRefsInAnyValue(ctx); err != nil {
+				return
 			}
 		}
 	}
@@ -5062,8 +5086,12 @@ func (builder *QueryBuilder) bindSelect(stmt *tree.Select, ctx *BindContext, isR
 	// Flatten aggregate argument subqueries before building the AGG node.
 	allowDemand := boundCountExpr == nil && boundOffsetExpr == nil && rankOption == nil
 	if !ctx.sampleFunc.hasSampleFunc && !ctx.bindingRecurStmt() {
+		// A positive LIMIT applies to completed groups. Aggregate arguments
+		// still consume the filtered input, subject to their CASE guards.
+		limit, literal := getLiteralUint64(boundCountExpr)
+		aggregateDemand := allowDemand || rankOption == nil && literal && limit > 0
 		for i, agg := range ctx.aggregates {
-			if nodeID, ctx.aggregates[i], err = builder.flattenSubqueriesWithDemand(nodeID, agg, ctx, allowDemand); err != nil {
+			if nodeID, ctx.aggregates[i], err = builder.flattenSubqueriesWithDemand(nodeID, agg, ctx, aggregateDemand); err != nil {
 				return
 			}
 		}
@@ -5100,6 +5128,28 @@ func (builder *QueryBuilder) bindSelect(stmt *tree.Select, ctx *BindContext, isR
 	if len(ctx.windows) > 0 {
 		if nodeID, err = builder.appendWindowNode(ctx, nodeID, boundHavingList); err != nil {
 			return
+		}
+	}
+
+	// EXISTS consumes rows, not their projected values. Bind first so name,
+	// type and access checks still apply. DISTINCT with OFFSET observes values.
+	if ctx.existenceOnly && (!ctx.isDistinct || boundOffsetExpr == nil) && rankOption == nil {
+		for i, project := range ctx.projects {
+			if !hasSubquery(project) && !(ctx.witnessJoin && exprHasColRef(project)) {
+				continue
+			}
+			if err = visitPlanExprTree(project, func(e *Expr) error {
+				if sub := e.GetSub(); sub != nil {
+					return builder.retainZeroScalarAuthorizationSources(sub.NodeId, false)
+				}
+				return nil
+			}); err != nil {
+				return
+			}
+			// Keep the original type for set-operation binding.
+			ctx.projects[i] = makePlan2NullConstExprWithType()
+			ctx.projects[i].Typ = project.Typ
+			ctx.projects[i].Typ.NotNullable = false
 		}
 	}
 
@@ -5145,8 +5195,24 @@ func (builder *QueryBuilder) bindSelect(stmt *tree.Select, ctx *BindContext, isR
 			return
 		}
 
+		// Sorting and DISTINCT cannot change the single implicit group.
+		// Leave its result directly above the aggregate so scalar pull-up
+		// can evaluate it after null extension. Preserve any hidden key
+		// that may fail, has a side effect, or carries a parameter.
+		project := builder.qry.Nodes[nodeID]
+		singleton := !isRoot && ctx.isCorrelated && resultLen == 1 && len(ctx.aggregates) > 0 &&
+			(ctx.isDistinct || len(boundOrderBys) > 0) && rankOption == nil &&
+			len(ctx.mysqlSpecialRawProjectPositions) == 0 && builder.isSingletonAggregate(project, ctx) &&
+			!slices.ContainsFunc(project.ProjectList[resultLen:], func(key *plan.Expr) bool {
+				return containsDynamicParam(key) || !existsAggregateExprErrorFree(key)
+			})
+		if singleton {
+			project.ProjectList = project.ProjectList[:resultLen]
+			ctx.projects = project.ProjectList
+		}
+
 		// append DISTINCT node
-		if ctx.isDistinct {
+		if ctx.isDistinct && !singleton {
 			nodeID = builder.appendDistinctNode(ctx, nodeID)
 			if len(boundOrderBys) > 0 {
 				if nodeID, resultSourceTag, err = builder.appendDistinctOrderProjectionNode(ctx, nodeID, boundOrderBys); err != nil {
@@ -5156,7 +5222,7 @@ func (builder *QueryBuilder) bindSelect(stmt *tree.Select, ctx *BindContext, isR
 		}
 
 		// append SORT node (include limit, offset)
-		if len(boundOrderBys) > 0 {
+		if len(boundOrderBys) > 0 && !singleton {
 			nodeID = builder.appendSortNode(ctx, nodeID, boundOrderBys)
 		}
 
@@ -7037,6 +7103,14 @@ func (builder *QueryBuilder) bindWhere(
 	if err != nil {
 		return
 	}
+	if ctx.witnessJoin {
+		exists, local := splitExistenceConjunct(whereList)
+		ctx.witnessJoin = exists != nil
+		if ctx.witnessJoin && len(local) > 0 {
+			nodeID = builder.appendWhereNode(ctx, nodeID, local, false)
+			whereList = []*Expr{exists}
+		}
+	}
 	// Scalar-subquery decorrelation may need a safe outer-key domain while it
 	// is flattening one conjunct. Publish the complete bound WHERE list before
 	// walking it so the optimization is independent of SQL predicate order.
@@ -7051,7 +7125,7 @@ func (builder *QueryBuilder) bindWhere(
 	}
 
 	for _, filter := range boundFilterList {
-		if detectedExprWhetherTimeRelated(filter) {
+		if detectedExprWhetherTimeRelated(filter, builder) {
 			notCacheable = true
 		}
 		if err = checkGrouping(ctx.binder.GetContext(), filter); err != nil {
@@ -7248,6 +7322,48 @@ func (builder *QueryBuilder) bindHaving(
 	return splitAndBindCondition(builder, clause.Expr, AliasAfterColumn, ctx)
 }
 
+// Capture direct column reads before decorrelation, index selection or
+// projection folding can substitute a different physical expression.
+func (builder *QueryBuilder) bindResultOrigins(ctx *BindContext) []plan.ResultColumnOrigin {
+	var origins []plan.ResultColumnOrigin
+	for i, expr := range ctx.projects {
+		if raw := mysqlSpecialDisplayColumn(expr); raw != nil {
+			expr = raw
+		}
+		col := expr.GetCol()
+		if col == nil {
+			continue
+		}
+		binding := ctx.bindingByTag[col.RelPos]
+		if binding == nil || binding.nodeId < 0 || int(binding.nodeId) >= len(builder.qry.Nodes) {
+			continue
+		}
+		scan := builder.qry.Nodes[binding.nodeId]
+		if scan.NodeType != plan.Node_TABLE_SCAN || scan.DirectView != "" || len(scan.OriginViews) != 0 ||
+			col.ColPos < 0 || int(col.ColPos) >= len(scan.TableDef.GetCols()) {
+			continue
+		}
+		table := scan.TableDef
+		source := table.Cols[col.ColPos]
+		if source.Hidden {
+			continue
+		}
+		if origins == nil {
+			origins = make([]plan.ResultColumnOrigin, len(ctx.projects))
+		}
+		origin := &origins[i]
+		*origin = plan.ResultColumnOrigin{Schema: binding.db, Table: table.Name, Alias: binding.table,
+			Column: source.GetOriginCaseName(), TypeId: source.Typ.Id, EnumCollation: source.Typ.EnumCollation}
+		for _, index := range table.Indexes {
+			if len(index.Parts) > 0 && strings.EqualFold(index.Parts[0], source.Name) && (!index.Unique || len(index.Parts) > 1) {
+				origin.MultipleKey = true
+				break
+			}
+		}
+	}
+	return origins
+}
+
 func (builder *QueryBuilder) bindProjection(
 	ctx *BindContext,
 	projectionBinder *ProjectionBinder,
@@ -7269,17 +7385,15 @@ func (builder *QueryBuilder) bindProjection(
 			ctx.projectByExpr[exprKey] = int32(i)
 		}
 
-		if exprCol, ok := proj.Expr.(*plan.Expr_Col); ok {
-			if col := exprCol.Col; col != nil {
-				if binding, ok := ctx.bindingByTag[col.RelPos]; ok {
-					col.DbName = binding.db
-					col.TblName = binding.table
-				}
+		if col := proj.GetCol(); col != nil {
+			if binding, ok := ctx.bindingByTag[col.RelPos]; ok {
+				col.DbName = binding.db
+				col.TblName = binding.table
 			}
 		}
 
 		if !notCacheable {
-			if detectedExprWhetherTimeRelated(proj) {
+			if detectedExprWhetherTimeRelated(proj, builder) {
 				notCacheable = true
 			}
 		}
@@ -8466,6 +8580,26 @@ func (builder *QueryBuilder) appendWindowNode(
 		return
 	}
 
+	// All windows consume the same post-aggregation input. Materialize their
+	// scalar producers before the first partition or window changes its layout.
+	for _, w := range ctx.windows {
+		var scope *subqueryFlattenScope
+		err = applyWindowInputs(w.GetW(), func(input *Expr) (*Expr, error) {
+			if !hasSubquery(input) {
+				return input, nil
+			}
+			if scope == nil {
+				scope = &subqueryFlattenScope{windowInput: true}
+			}
+			var err error
+			nodeID, input, err = builder.flattenSubqueriesWithContext(nodeID, input, ctx, false, false, false, nil, scope)
+			return input, err
+		})
+		if err != nil {
+			return 0, err
+		}
+	}
+
 	for i, w := range ctx.windows {
 		e := w.GetW()
 		if len(e.PartitionBy) > 0 {
@@ -8680,7 +8814,7 @@ func (builder *QueryBuilder) appendDistinctOrderProjectionNode(
 			pos = int32(len(projects))
 			derivedByExpr[key] = pos
 			projects = append(projects, orderExpr)
-			if detectedExprWhetherTimeRelated(orderExpr) {
+			if detectedExprWhetherTimeRelated(orderExpr, builder) {
 				notCacheable = true
 			}
 		}
@@ -8783,7 +8917,7 @@ func appendSelectList(
 	for _, selectExpr := range exprs {
 		switch expr := selectExpr.Expr.(type) {
 		case tree.UnqualifiedStar:
-			cols, names, err := ctx.unfoldStar(builder.GetContext(), "", accountId == catalog.System_Account)
+			cols, names, err := ctx.unfoldStar(builder.GetContext(), "", "", accountId == catalog.System_Account)
 			if err != nil {
 				return nil, err
 			}
@@ -8826,7 +8960,7 @@ func appendSelectList(
 
 		case *tree.UnresolvedName:
 			if expr.Star {
-				cols, names, err := ctx.unfoldStar(builder.GetContext(), expr.ColName(), accountId == catalog.System_Account)
+				cols, names, err := ctx.unfoldStar(builder.GetContext(), expr.TblName(), expr.ColName(), accountId == catalog.System_Account)
 				if err != nil {
 					return nil, err
 				}
@@ -9001,13 +9135,13 @@ func (builder *QueryBuilder) appendStep(nodeID int32) int32 {
 	return int32(stepPos)
 }
 
-// appendDMLRowFilter keeps validation on the row image that the write consumes.
-func (builder *QueryBuilder) appendDMLRowFilter(bindCtx *BindContext, input int32, filters, projection []*plan.Expr) int32 {
-	if builder.dmlRowFilters == nil {
-		builder.dmlRowFilters = make(map[int32]struct{})
+// Keep the predicate on the exact input rows that require evaluation.
+func (builder *QueryBuilder) appendRowBoundFilter(bindCtx *BindContext, input int32, filters, projection []*plan.Expr) int32 {
+	if builder.rowBoundFilters == nil {
+		builder.rowBoundFilters = make(map[int32]struct{})
 	}
 	// Register the next node before appendNode calculates its statistics.
-	builder.dmlRowFilters[int32(len(builder.qry.Nodes))] = struct{}{}
+	builder.rowBoundFilters[int32(len(builder.qry.Nodes))] = struct{}{}
 	return builder.appendNode(&plan.Node{
 		NodeType:    plan.Node_FILTER,
 		Children:    []int32{input},
@@ -9235,6 +9369,9 @@ func (builder *QueryBuilder) bindViewDefinition(ctx *BindContext, tableDef *Tabl
 	viewCtx.snapshot = snapshot
 	viewCtx.lower = ctx.lower
 	viewCtx.publishedView = scope
+	if obj.PubInfo != nil {
+		viewCtx.viewSubscription = obj
+	}
 	if scope != nil {
 		// ViewData has no creation-time table-name mode. Parse exactly and
 		// admit only names with the same binding under the supported modes.
@@ -9342,6 +9479,7 @@ func (builder *QueryBuilder) bindViewDefinition(ctx *BindContext, tableDef *Tabl
 		return 0, moerr.NewParseErrorf(builder.GetContext(), "view %s reference itself", table)
 	}
 	viewCtx.cteName = table
+	viewCtx.cteDatabase = schema
 
 	// A view body is a nested SELECT and must not inherit the outer FOR UPDATE
 	// state. Otherwise the view body could emit its own LOCK_OP (e.g. above an
@@ -9784,6 +9922,7 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 						bindingName = tree.NewCStr(table, option.RoleRuleLowerCaseTableNames).Compare()
 					}
 					builder.ctxByNode[nodeID].cteName = bindingName
+					builder.ctxByNode[nodeID].cteDatabase = schema
 				}
 				return
 			}
@@ -9852,7 +9991,7 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 			return 0, err
 		}
 		if tableDef == nil {
-			return 0, moerr.NewParseErrorf(builder.GetContext(), "table %q does not exist", table)
+			return 0, moerr.NewNoSuchTablef(builder.GetContext(), "SQL parser error: table %q does not exist", table)
 		}
 		relation := PublishedViewBoundRelation{Schema: schema, Name: table, Meta: subMeta, Snapshot: snapshot, Ref: obj, Def: tableDef, Local: local}
 		if checkPublicDependency {
@@ -10432,7 +10571,15 @@ func (builder *QueryBuilder) addBinding(nodeID int32, alias tree.AliasClause, ct
 			builder.nameByColRef[[2]int32{tag, int32(i)}] = name
 		}
 
-		binding = NewBinding(tag, nodeID, node.TableDef.DbName, table, node.TableDef.TblId, cols, colIsHidden, types,
+		db := node.TableDef.DbName
+		if node.ObjRef != nil {
+			if node.ObjRef.SubscriptionName != "" {
+				db = node.ObjRef.SubscriptionName
+			} else if db == "" {
+				db = node.ObjRef.SchemaName
+			}
+		}
+		binding = NewBinding(tag, nodeID, db, table, node.TableDef.TblId, cols, colIsHidden, types,
 			util.TableIsClusterTable(node.TableDef.TableType), defaultVals)
 		binding.originCols = originCols
 	} else {
@@ -10489,11 +10636,16 @@ func (builder *QueryBuilder) addBinding(nodeID int32, alias tree.AliasClause, ct
 			builder.nameByColRef[[2]int32{tag, int32(i)}] = name
 		}
 
-		binding = NewBinding(tag, nodeID, "", table, 0, cols, colIsHidden, types, false, defaultVals)
+		binding = NewBinding(tag, nodeID, subCtx.cteDatabase, table, 0, cols, colIsHidden, types, false, defaultVals)
 		binding.originCols = originCols
 		binding.mysqlSpecialOrderTypes = mysqlSpecialOrderTypes
 	}
 
+	// resolve() routes through the subscriber alias. Names inside a stored
+	// view refer to the publisher database in which that view was defined.
+	if view := ctx.viewSubscription; view != nil && binding.db != "" && binding.db == view.SubscriptionName {
+		binding.db = view.SchemaName
+	}
 	if bindingToReplace != nil {
 		ctx.replaceBinding(bindingToReplace, binding)
 	} else {
@@ -10855,7 +11007,7 @@ func (builder *QueryBuilder) GetContext() context.Context {
 	if builder == nil {
 		return context.TODO()
 	}
-	return builder.compCtx.GetContext()
+	return function.WithNoUnsignedSubtraction(builder.compCtx.GetContext(), builder.noUnsignedSubtraction)
 }
 
 // parseRankOption parses rank options from a map of option key-value pairs.

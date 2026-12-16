@@ -47,6 +47,7 @@ type strCompare struct {
 }
 
 type arrayCompare struct {
+	sqlOrder    bool
 	desc        bool
 	nullsLast   bool
 	vs          []*vector.Vector

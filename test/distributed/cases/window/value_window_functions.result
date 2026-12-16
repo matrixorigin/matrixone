@@ -37,6 +37,38 @@ select id, year_col, revenue, NTH_VALUE(revenue, 1) over (order by year_col) as 
 2  ¦  2021  ¦  1500.00  ¦  1000.00  𝄀
 3  ¦  2022  ¦  1800.00  ¦  1000.00  𝄀
 4  ¦  2023  ¦  2000.00  ¦  1000.00
+select id, last_value(id) over (order by id) as last_id,
+nth_value(id, 2) over (order by id) as second_id,
+bit_xor(id) over (order by id) as running_xor
+from test_value_window where category = 'A' order by id;
+➤ id[4,32,0]  ¦  last_id[4,32,0]  ¦  second_id[4,32,0]  ¦  running_xor[-5,64,0]  𝄀
+1  ¦  1  ¦  null  ¦  1  𝄀
+2  ¦  2  ¦  2  ¦  3  𝄀
+3  ¦  3  ¦  2  ¦  0  𝄀
+4  ¦  4  ¦  2  ¦  4
+create table signed_zero_peers (k vecf32(1), v int);
+insert into signed_zero_peers values ('[0]', 10), ('[-0]', 20);
+select count(distinct last_v) as last_values, count(second_v) as second_rows
+from (select last_value(v) over (order by k) as last_v,
+nth_value(v, 2) over (order by k) as second_v from signed_zero_peers) w;
+➤ last_values[-5,64,0]  ¦  second_rows[-5,64,0]  𝄀
+1  ¦  2
+insert into signed_zero_peers values ('[1]', 30), ('[NaN]', 40), ('[2]', 50), ('[NaN]', 60);
+select v, rank() over (order by k) as asc_rank, rank() over (order by k desc) as desc_rank
+from signed_zero_peers order by v;
+➤ v[4,32,0]  ¦  asc_rank[-5,64,0]  ¦  desc_rank[-5,64,0]  𝄀
+10  ¦  1  ¦  3  𝄀
+20  ¦  1  ¦  3  𝄀
+30  ¦  3  ¦  2  𝄀
+40  ¦  5  ¦  5  𝄀
+50  ¦  4  ¦  1  𝄀
+60  ¦  5  ¦  5
+select v from signed_zero_peers order by k desc, v limit 3;
+➤ v[4,32,0]  𝄀
+50  𝄀
+30  𝄀
+10
+drop table signed_zero_peers;
 select id, year_col, revenue, category, LAG(revenue) over (partition by category order by year_col) as prev_revenue from test_value_window order by category, year_col;
 ➤ id[4,32,0]  ¦  year_col[4,32,0]  ¦  revenue[3,10,2]  ¦  category[12,-1,0]  ¦  prev_revenue[3,10,2]  𝄀
 1  ¦  2020  ¦  1000.00  ¦  A  ¦  null  𝄀

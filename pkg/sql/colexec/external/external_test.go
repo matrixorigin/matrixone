@@ -399,7 +399,10 @@ func TestPrepareSetsLoadEmptyNumericAsZeroForParallelRequestedLoad(t *testing.T)
 	}
 	arg := &External{Es: param}
 
+	shared := param.Extern
 	require.NoError(t, arg.Prepare(proc))
+	require.Nil(t, shared.Ctx, "preparing one reader must not change the shared options")
+	require.NotNil(t, param.Extern.Ctx)
 	require.True(t, param.LoadEmptyNumericAsZero)
 	if arg.ctr.buf != nil {
 		arg.ctr.buf.Clean(proc.Mp())
@@ -1292,6 +1295,63 @@ func TestIcebergParquetProfileStats(t *testing.T) {
 	require.Equal(t, int64(400), stats.IcebergDataFileBytesPruned)
 	require.Equal(t, int64(4), stats.IcebergPlanningCacheHits)
 	require.Equal(t, int64(5), stats.IcebergPlanningCacheMiss)
+}
+
+func TestJSONLineFileOffsets(t *testing.T) {
+	// The middle record contains a complete nested object on its own line.
+	// A cut at its closing brace would split the outer record.
+	for _, record := range []string{
+		"{\"a\":[\n{\"v\":1}\n],\"b\":2}\r\n",
+		"[\n[1],\n[2]\n]\n",
+	} {
+		data := []byte("header\n" + record + record + record)
+		fs := &fakeFS{b: data}
+		p := &tree.ExternParam{
+			ExParamConst: tree.ExParamConst{Format: tree.JSONLINE, Filepath: "fake:input.jl", ScanType: tree.INFILE, FileStartOff: 7},
+			ExParam:      tree.ExParam{Ctx: fileservice.WithSQLFileAccess(t.Context(), "sys", "moadmin"), FileService: fs},
+		}
+		for _, strict := range []bool{false, true} {
+			p.Strict = strict
+			got, err := ReadFileOffset(p, 2, int64(len(data)), []*plan.ColDef{{}, {}}, false)
+			require.NoError(t, err)
+			cut := int64(7 + 2*len(record))
+			require.Equal(t, []int64{7, cut, cut, -1}, got)
+		}
+		p.Tail = &tree.TailParameter{Lines: &tree.Lines{StartingBy: "row:"}}
+		got, err := ReadFileOffset(p, 2, int64(len(data)), nil, false)
+		require.NoError(t, err)
+		require.Equal(t, []int64{7, -1}, got)
+		require.Equal(t, int64(2), fs.readCount)
+	}
+}
+
+func TestJSONLineSkipsOnlyUnprovenCut(t *testing.T) {
+	// The first window is inside a long string. The next window ends
+	// that object and includes the beginning of the next record.
+	data := []byte("{\"v\":\"" + string(bytes.Repeat([]byte("x"), 42)) + "\"}\n{\"v\":\"last\"}\n")
+	p := &tree.ExternParam{
+		ExParamConst: tree.ExParamConst{Format: tree.JSONLINE, Filepath: "fake:input.jl", ScanType: tree.INFILE},
+		ExParam:      tree.ExParam{Ctx: fileservice.WithSQLFileAccess(t.Context(), "sys", "moadmin"), FileService: &fakeFS{b: data}},
+	}
+	got, err := ReadFileOffset(p, 3, int64(len(data)), nil, false)
+	require.NoError(t, err)
+	cut := int64(bytes.IndexByte(data, '\n') + 1)
+	require.Equal(t, []int64{0, cut, cut, -1}, got)
+}
+
+func TestJSONLineProbeBudget(t *testing.T) {
+	fs := &fakeFS{b: bytes.Repeat([]byte(" "), 2<<20)}
+	n, err := probeJSONLine(t.Context(), fs, "input", 0, int64(len(fs.b)))
+	require.NoError(t, err)
+	require.Zero(t, n)
+	require.Equal(t, int64(1<<20), fs.simulatedRemoteRead)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, err = probeJSONLine(ctx, fs, "input", 0, 10)
+	require.ErrorIs(t, err, context.Canceled)
+	require.Equal(t, int64(1), fs.readCount)
+	_, err = probeJSONLine(t.Context(), fs, "input", int64(len(fs.b)-1), 10)
+	require.ErrorIs(t, err, io.EOF)
 }
 
 func TestReadFileOffsetCompressedUnsafe(t *testing.T) {

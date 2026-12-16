@@ -164,6 +164,24 @@ func InformationSchemaColumnsUTF8MB4DDL() string {
 	).Replace(InformationSchemaColumnsDDL)
 }
 
+// InformationSchemaColumnsDeclaredMetadataDDL publishes label-aware ENUM/SET
+// metadata and unbounded generated expressions while keeping historical
+// InformationSchemaColumnsDDL and InformationSchemaColumnsUTF8MB4DDL frozen (#31489).
+func InformationSchemaColumnsDeclaredMetadataDDL() string {
+	return strings.NewReplacer(
+		"internal_char_length(mc.atttyp) AS CHARACTER_MAXIMUM_LENGTH,",
+		"internal_char_length(mc.atttyp, mc.attr_enum) AS CHARACTER_MAXIMUM_LENGTH,",
+		"internal_char_size(mc.atttyp) AS CHARACTER_OCTET_LENGTH,",
+		"internal_char_size(mc.atttyp, mc.attr_enum) AS CHARACTER_OCTET_LENGTH,",
+		"internal_numeric_precision(mc.atttyp) AS NUMERIC_PRECISION,",
+		"internal_numeric_precision(mc.atttyp, mc.attr_enum) AS NUMERIC_PRECISION,",
+		"internal_numeric_scale(mc.atttyp) AS NUMERIC_SCALE,",
+		"internal_numeric_scale(mc.atttyp, mc.attr_enum) AS NUMERIC_SCALE,",
+		"cast(case when mc.attr_has_generated = 1 then ifnull(cast(mo_show_visible_bin(mc.attr_generated, 5) as varchar(500)), '') else '' end as varchar(500)) as GENERATION_EXPRESSION,",
+		"case when mc.attr_has_generated = 1 then ifnull(mo_show_visible_bin(mc.attr_generated, 5), '') else '' end as GENERATION_EXPRESSION,",
+	).Replace(InformationSchemaColumnsUTF8MB4DDL())
+}
+
 var (
 	InformationSchemaKeyColumnUsageDDL = "CREATE TABLE information_schema.KEY_COLUMN_USAGE (" +
 		"CONSTRAINT_CATALOG varchar(64)," +
@@ -234,10 +252,17 @@ var (
 		"SOURCE_LINE int DEFAULT NULL" +
 		")"
 
+	// InformationSchemaProcesslistDDL is the historical v1.2.0 definition.
 	InformationSchemaProcesslistDDL = fmt.Sprintf("CREATE VIEW %s.PROCESSLIST AS "+
 		"select node_id, conn_id, session_id, account, user, host, db, "+
 		"session_start, command, info, txn_id, statement_id, statement_type, "+
 		"query_type, sql_source_type, query_start, client_host, role, proxy_host "+
+		"from PROCESSLIST() A", InformationDBConst)
+
+	InformationSchemaProcesslistWithIDDDL = fmt.Sprintf("CREATE VIEW %s.PROCESSLIST AS "+
+		"select node_id, conn_id, session_id, account, user, host, db, "+
+		"session_start, command, info, txn_id, statement_id, statement_type, "+
+		"query_type, sql_source_type, query_start, client_host, role, proxy_host, conn_id AS ID "+
 		"from PROCESSLIST() A", InformationDBConst)
 
 	InformationSchemaUserPrivilegesDDL = "CREATE TABLE information_schema.USER_PRIVILEGES (" +
@@ -392,6 +417,11 @@ var (
 		"FROM mo_catalog.mo_tables tbl LEFT JOIN mo_catalog.mo_user usr ON tbl.creator = usr.user_id " +
 		"WHERE tbl.account_id = current_account_id() and tbl.relkind = 'v' and tbl.reldatabase != 'information_schema'"
 
+	// IndexCollationExpr is shared with SHOW INDEX. Old index definitions
+	// have no key_part_order and retain the default ascending report.
+	IndexCollationExpr = "case when substring(json_unquote(json_extract(nullif(`idx`.`algo_params`, ''), '$." + catalog.IndexAlgoParamKeyPartOrder +
+		"')), `idx`.`ordinal_position`, 1) = 'D' then 'D' else 'A' end"
+
 	InformationSchemaStatisticsDDL = fmt.Sprintf("CREATE VIEW information_schema.`STATISTICS` AS "+
 		"select 'def' AS `TABLE_CATALOG`,"+
 		"`tbl`.`reldatabase` AS `TABLE_SCHEMA`,"+
@@ -401,7 +431,7 @@ var (
 		"`idx`.`name` AS `INDEX_NAME`,"+
 		"`idx`.`ordinal_position` AS `SEQ_IN_INDEX`,"+
 		"`idx`.`column_name` AS `COLUMN_NAME`,"+
-		"'A' AS `COLLATION`,"+
+		IndexCollationExpr+" AS `COLLATION`,"+
 		"0 AS `CARDINALITY`,"+
 		"NULL AS `SUB_PART`,"+
 		"NULL AS `PACKED`,"+
@@ -416,6 +446,13 @@ var (
 		"join `mo_catalog`.`mo_columns` `tcl` on (`idx`.`table_id` = `tcl`.`att_relname_id` and `idx`.`column_name` = `tcl`.`attname` "+
 		"and `tcl`.`account_id` = `tbl`.`account_id` and `tcl`.`att_database` = `tbl`.`reldatabase` and `tcl`.`att_relname` = `tbl`.`relname`) "+
 		"where `tbl`.`account_id` = current_account_id() and %s", catalog.NonTemporaryTableSQLPredicate("tbl"))
+
+	// InformationSchemaStatisticsPrefixSubPartDDL reports retained prefix lengths
+	// from mo_indexes.algo_params while keeping InformationSchemaStatisticsDDL frozen (#31489).
+	InformationSchemaStatisticsPrefixSubPartDDL = strings.NewReplacer(
+		"NULL AS `SUB_PART`,",
+		"mo_index_sub_part(`idx`.`algo_params`, `idx`.`column_name`) AS `SUB_PART`,",
+	).Replace(InformationSchemaStatisticsDDL)
 
 	InformationSchemaReferentialConstraintsDDL = "CREATE VIEW information_schema.REFERENTIAL_CONSTRAINTS AS " +
 		"SELECT DISTINCT " +

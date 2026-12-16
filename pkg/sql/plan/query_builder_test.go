@@ -387,6 +387,40 @@ func TestRemoveSimpleProjectionsPreservesNullExtendedLiterals(t *testing.T) {
 	}
 }
 
+func TestWindowPreservesNullExtensionDuringProjectionRemoval(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		join       plan.Node_JoinType
+		columnOnly bool
+		keep       bool
+	}{
+		{"single", plan.Node_SINGLE, false, true},
+		{"left", plan.Node_LEFT, false, true},
+		{"inner", plan.Node_INNER, false, false},
+		{"forwarded column", plan.Node_SINGLE, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			builder, _ := genBuilderAndCtx()
+			const scan, project, window, join int32 = 1, 2, 3, 4
+			value := GetColExpr(plan.Type{Id: int32(types.T_int64)}, 10, 0)
+			if !tc.columnOnly {
+				var err error
+				value, err = BindFuncExprImplByPlanExpr(context.Background(), "isnull", []*plan.Expr{value})
+				require.NoError(t, err)
+			}
+			builder.qry.Nodes = []*plan.Node{
+				{NodeType: plan.Node_TABLE_SCAN},
+				{NodeType: plan.Node_TABLE_SCAN, BindingTags: []int32{10}},
+				{NodeType: plan.Node_PROJECT, Children: []int32{scan}, BindingTags: []int32{20}, ProjectList: []*plan.Expr{value}},
+				{NodeType: plan.Node_WINDOW, Children: []int32{project}},
+				{NodeType: plan.Node_JOIN, JoinType: tc.join, Children: []int32{0, window}},
+			}
+			builder.removeSimpleProjections(join, plan.Node_PROJECT, false, map[[2]int32]int{{20, 0}: 1})
+			require.Equal(t, tc.keep, builder.qry.Nodes[window].Children[0] == project)
+		})
+	}
+}
+
 func TestBuildTable_AlterView(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
@@ -743,6 +777,17 @@ func TestWrongCases(t *testing.T) {
 		_, err := runOneStmt(mock, t, kase.sql)
 		require.Error(t, err, kase.comment, kase.sql)
 	}
+}
+
+func TestMissingBaseTableUsesNoSuchTableError(t *testing.T) {
+	testutil.NewProc(t)
+	_, err := runOneStmt(NewMockOptimizer(false), t, "select * from mo_odbc_missing_state")
+	var detail *moerr.Error
+	require.ErrorAs(t, err, &detail)
+	require.Equal(t, moerr.ErrNoSuchTable, detail.ErrorCode())
+	require.Equal(t, moerr.ER_NO_SUCH_TABLE, detail.MySQLCode())
+	require.Equal(t, "42S02", detail.SqlState())
+	require.EqualError(t, detail, `SQL parser error: table "mo_odbc_missing_state" does not exist`)
 }
 
 func TestDefaultBigStats(t *testing.T) {
@@ -3930,6 +3975,15 @@ func TestParseRankOption(t *testing.T) {
 
 // TestBaseBinder_bindComparisonExpr tests bindComparisonExpr with various comparison operators
 func TestBaseBinder_bindComparisonExpr(t *testing.T) {
+	checkOperandColumns := func(t *testing.T, err error) {
+		t.Helper()
+		var operandErr *moerr.Error
+		require.ErrorAs(t, err, &operandErr)
+		require.Equal(t, moerr.ER_OPERAND_COLUMNS, operandErr.MySQLCode())
+		require.Equal(t, "21000", operandErr.SqlState())
+		require.Equal(t, "Operand should contain 2 column(s)", operandErr.Error())
+	}
+
 	testCases := []struct {
 		name      string
 		sql       string
@@ -4249,7 +4303,34 @@ func TestBaseBinder_bindComparisonExpr(t *testing.T) {
 			expectErr: true,
 			checkFunc: func(t *testing.T, expr *plan.Expr, err error) {
 				require.Error(t, err)
-				require.Contains(t, err.Error(), "tuple length mismatch")
+				checkOperandColumns(t, err)
+			},
+		},
+		{
+			name:      "Tuple IN with a scalar member",
+			sql:       "(a, b) IN ((1, 2), 3)",
+			expectErr: true,
+			checkFunc: func(t *testing.T, expr *plan.Expr, err error) {
+				checkOperandColumns(t, err)
+			},
+		},
+		{
+			name:      "Tuple IN with a subquery member",
+			sql:       "(a, b) IN ((1, 2), (SELECT 1, 2))",
+			expectErr: true,
+			checkFunc: func(t *testing.T, expr *plan.Expr, err error) {
+				var subqueryErr *moerr.Error
+				require.ErrorAs(t, err, &subqueryErr)
+				require.Equal(t, moerr.ErrNYI, subqueryErr.ErrorCode())
+				require.NotEqual(t, moerr.ER_OPERAND_COLUMNS, subqueryErr.MySQLCode())
+			},
+		},
+		{
+			name:      "Tuple NOT IN with a wider member",
+			sql:       "(a, b) NOT IN ((1, 2), (3, 4, 5))",
+			expectErr: true,
+			checkFunc: func(t *testing.T, expr *plan.Expr, err error) {
+				checkOperandColumns(t, err)
 			},
 		},
 		// Tuple comparisons
@@ -4272,7 +4353,7 @@ func TestBaseBinder_bindComparisonExpr(t *testing.T) {
 			expectErr: true,
 			checkFunc: func(t *testing.T, expr *plan.Expr, err error) {
 				require.Error(t, err)
-				require.Contains(t, err.Error(), "different length")
+				checkOperandColumns(t, err)
 			},
 		},
 		{
@@ -4347,7 +4428,7 @@ func TestBaseBinder_bindComparisonExpr(t *testing.T) {
 			expectErr: true,
 			checkFunc: func(t *testing.T, expr *plan.Expr, err error) {
 				require.Error(t, err)
-				require.Contains(t, err.Error(), "different length")
+				checkOperandColumns(t, err)
 			},
 		},
 		// REG_MATCH and NOT_REG_MATCH

@@ -128,8 +128,9 @@ func TestPlanCacheUserVariableTypeDependencies(t *testing.T) {
 
 	missingCW := &TxnComputationWrapper{stmt: &trackedStatement{}, plan: &plan.Plan{}, protocolVersion: currentProtocolVersion(nil)}
 	tcc.execCtx.cw = missingCW
-	_, _, tracked, err = tcc.ResolveUserVariableType("later")
-	require.Error(t, err)
+	kind, _, tracked, err = tcc.ResolveUserVariableType("later")
+	require.NoError(t, err)
+	require.Equal(t, vector.PrepareParamNone, kind)
 	require.True(t, tracked)
 	ses.cacheExecutedPlans("missing", []ComputationWrapper{missingCW}, missingCW.protocolVersion)
 	missingCW.Free()
@@ -561,6 +562,27 @@ func TestSessionSQLModePresenceChangeClearsPlanCache(t *testing.T) {
 	require.Zero(t, stmt.freed)
 
 	require.NoError(t, ses.SetSessionSysVar(ctx, "SQL_MODE", "STRICT_TRANS_TABLES,MATRIXONE_NATIVE"))
+	require.False(t, ses.planCache.isCached("cached-sql"))
+	require.Equal(t, 1, stmt.freed)
+}
+
+func TestSessionNoUnsignedSubtractionChangeClearsPlanCache(t *testing.T) {
+	ctx := defines.AttachAccountId(context.Background(), catalog.System_Account)
+	setPu("", config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil))
+
+	ses := NewSession(ctx, "", &testMysqlWriter{}, nil)
+	require.NoError(t, ses.SetSessionSysVar(ctx, "sql_mode", "STRICT_TRANS_TABLES"))
+	stmt := &trackedStatement{}
+	ses.cacheTestPlan("cached-sql", []tree.Statement{stmt}, []*plan.Plan{{}})
+	require.True(t, ses.planCache.isCached("cached-sql"))
+
+	require.NoError(t, ses.SetSessionSysVar(ctx, "sql_mode", "STRICT_TRANS_TABLES,NO_UNSIGNED_SUBTRACTION"))
+	require.False(t, ses.planCache.isCached("cached-sql"))
+	require.Equal(t, 1, stmt.freed)
+
+	stmt = &trackedStatement{}
+	ses.cacheTestPlan("cached-sql", []tree.Statement{stmt}, []*plan.Plan{{}})
+	require.NoError(t, ses.SetSessionSysVar(ctx, "sql_mode", "STRICT_TRANS_TABLES"))
 	require.False(t, ses.planCache.isCached("cached-sql"))
 	require.Equal(t, 1, stmt.freed)
 }

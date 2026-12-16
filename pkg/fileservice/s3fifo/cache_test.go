@@ -17,11 +17,13 @@ package s3fifo
 import (
 	"context"
 	"fmt"
+	"math"
 	"math/rand"
 	"sync"
 	"sync/atomic"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/fileservice/fscache"
 	"github.com/stretchr/testify/require"
 )
 
@@ -248,22 +250,142 @@ func TestAdmission(t *testing.T) {
 	require.Zero(t, misuse.Load())
 }
 
-// ChargeGuard is held while OnCharge runs, once per value admitted.
-func TestChargeGuard(t *testing.T) {
+// Reserve charges bytes into Used ahead of Set; Set claims the reservation without
+// double-counting, and Unreserve returns unclaimed bytes.
+func TestReserveAndClaim(t *testing.T) {
 	var misuse atomic.Int32
-	var mu sync.Mutex
-	charged := 0
-	c := newCache(1000, func(o *Options[int, *value]) {
-		o.ChargeGuard = &mu
-		o.OnCharge = func(*value) {
-			require.False(t, mu.TryLock(), "the guard is held")
-			charged++
+	claimed := 0
+	var c *Cache[int, *value]
+	c = newCache(100, func(o *Options[int, *value]) {
+		o.Reserved = func(v *value) int64 {
+			if v.id > 0 {
+				return 30
+			}
+			return 0
+		}
+		o.Claim = func(v *value) int64 {
+			claimed++
+			if v.id > 0 {
+				v.id = -v.id
+				return 30
+			}
+			return 0
 		}
 	})
-	c.Set(1, newValue(1, &misuse), 10)
-	c.Set(1, newValue(1, &misuse), 10)
-	c.Set(2, newValue(2, &misuse), 10)
-	require.Equal(t, 2, charged)
+	require.True(t, c.Reserve(30, 100))
+	require.Equal(t, int64(30), c.Used())
+	require.False(t, c.Reserve(80, 100), "cannot reserve over limit")
+	require.Equal(t, int64(30), c.Used())
+
+	v1 := newValue(1, &misuse)
+	inserted, rejected := c.Set(1, v1, 30)
+	require.True(t, inserted)
+	require.False(t, rejected)
+	require.Equal(t, 1, claimed)
+	require.Equal(t, int64(30), c.Used(), "claimed reservation is not double-counted")
+
+	// Unclaimed reservation is given back via Unreserve.
+	require.True(t, c.Reserve(40, 100))
+	require.Equal(t, int64(70), c.Used())
+	c.Unreserve(40)
+	require.Equal(t, int64(30), c.Used())
+
+	// Setting an already-cached key does not claim the new value's reservation.
+	require.True(t, c.Reserve(30, 100))
+	vDup := newValue(2, &misuse)
+	inserted, rejected = c.Set(1, vDup, 30)
+	require.False(t, inserted)
+	require.False(t, rejected)
+	require.Equal(t, 1, claimed)
+	c.Unreserve(30)
+	require.Equal(t, int64(30), c.Used())
+
+	c.EvictTo(context.Background(), 0)
+	require.Zero(t, c.Used())
+	require.Zero(t, misuse.Load())
+}
+
+func TestReplaceAccountingAtInt64Limit(t *testing.T) {
+	const large = int64(1 << 62)
+	for _, tc := range []struct {
+		name     string
+		capacity int64
+		size     int64
+		reserved int64
+		other    int64
+		wantOK   bool
+	}{
+		{name: "equal", capacity: large, size: large, wantOK: true},
+		{name: "grow", capacity: math.MaxInt64, size: large + 1, wantOK: true},
+		{name: "shrink", capacity: math.MaxInt64, size: large - 1, other: 1, wantOK: true},
+		{name: "equal with reservation", capacity: math.MaxInt64, size: large, reserved: large - 1, wantOK: true},
+		{name: "grow with reservation", capacity: math.MaxInt64, size: large + 1, reserved: 1, other: large - 2, wantOK: true},
+		{name: "shrink with reservation", capacity: math.MaxInt64, size: large - 1, reserved: large - 1, wantOK: true},
+		{name: "unrepresentable growth", capacity: math.MaxInt64, size: large + 1, other: large - 1},
+		{name: "unrepresentable growth with reservation", capacity: math.MaxInt64, size: large + 2, reserved: 1, other: large - 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var misuse atomic.Int32
+			old, next := newValue(1, &misuse), newValue(2, &misuse)
+			pending := tc.reserved
+			c := newCache(tc.capacity, func(o *Options[int, *value]) {
+				o.Reserved = func(v *value) int64 {
+					if v == next {
+						return pending
+					}
+					return 0
+				}
+				o.Claim = func(v *value) int64 {
+					bytes := pending
+					pending = 0
+					return bytes
+				}
+			})
+			inserted, rejected := c.Set(1, old, large)
+			require.True(t, inserted)
+			require.False(t, rejected)
+			require.True(t, c.Reserve(tc.reserved+tc.other, tc.capacity))
+			seq, ok := c.CurrentSeq(1)
+			require.True(t, ok)
+			ps := c.policyOf(hashInt(1))
+			queueHead := ps.small.head.Load()
+
+			require.Equal(t, tc.wantOK, c.Replace(1, next, tc.size))
+			resident, size := old, large
+			if tc.wantOK {
+				resident, size = next, tc.size
+				require.Zero(t, pending)
+				require.Equal(t, int32(1), old.refs.Load())
+				require.Equal(t, int32(2), next.refs.Load())
+			} else {
+				current, ok := c.CurrentSeq(1)
+				require.True(t, ok)
+				require.Equal(t, seq, current)
+				require.Equal(t, queueHead, ps.small.head.Load())
+				require.Equal(t, tc.reserved, pending)
+				require.Equal(t, int32(2), old.refs.Load())
+				require.Equal(t, int32(1), next.refs.Load())
+			}
+			got, _, ok, err := c.Get(1, nil)
+			require.NoError(t, err)
+			require.True(t, ok)
+			require.Same(t, resident, got)
+			got.Release()
+			require.Equal(t, size, liveBytes(c))
+			require.Equal(t, size+tc.other+pending, c.Used())
+			c.Delete(1)
+			require.False(t, c.Contains(1))
+			require.Equal(t, tc.other+pending, c.Used())
+			c.Unreserve(tc.other + pending)
+			require.Zero(t, c.Used())
+			require.Zero(t, liveBytes(c))
+			require.Equal(t, int32(1), old.refs.Load())
+			require.Equal(t, int32(1), next.refs.Load())
+			old.Release()
+			next.Release()
+			require.Zero(t, misuse.Load())
+		})
+	}
 }
 
 // DeleteGroup removes exactly the keys of a group.
@@ -385,4 +507,321 @@ func TestConcurrentLifetime(t *testing.T) {
 		return true
 	})
 	require.Zero(t, misuse.Load())
+}
+
+func TestEvictionReachabilityConcurrentFill(t *testing.T) {
+	var misuse atomic.Int32
+	c := newCache(4)
+	insert := func(key int) {
+		v := newValue(key, &misuse)
+		inserted, rejected := c.Set(key, v, 1)
+		v.Release()
+		require.True(t, inserted)
+		require.False(t, rejected)
+	}
+
+	insert(1)
+	require.True(t, c.Reserve(1, 4))
+
+	// Queue another fill after the guard reads Used. The two residents
+	// cannot offset the reservation at that earlier Used sample.
+	c.evictor.Lock()
+	used, reachable := c.evictionReachable(0, func() int64 {
+		used := c.Used()
+		insert(2)
+		return used
+	})
+	c.evictor.Unlock()
+	require.Equal(t, int64(2), used)
+	require.False(t, reachable)
+	require.Equal(t, int64(3), c.EvictToIfReachable(context.Background(), 0))
+	require.True(t, c.Contains(1))
+	require.True(t, c.Contains(2))
+
+	c.Unreserve(1)
+	require.Zero(t, c.EvictToIfReachable(context.Background(), 0))
+	require.False(t, c.Contains(1))
+	require.False(t, c.Contains(2))
+	require.Zero(t, misuse.Load())
+}
+
+func TestEvictionReachabilityAfterReplacementCounterWrap(t *testing.T) {
+	const residentSize = int64(1<<62 - 1)
+	for _, tc := range []struct {
+		name         string
+		main         bool
+		replacements int
+	}{
+		{"small", false, 4},
+		{"main", true, 4},
+		{"main after epoch rollover", true, 5},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var misuse atomic.Int32
+			c := newCache(math.MaxInt64, func(o *Options[int, *value]) {
+				o.Admission = func(int64) (int64, bool) { return residentSize, true }
+			})
+			old, next, ghost := newValue(1, &misuse), newValue(2, &misuse), newValue(3, &misuse)
+			defer old.Release()
+			defer next.Release()
+			defer ghost.Release()
+
+			inserted, _ := c.Set(3, ghost, 1)
+			require.True(t, inserted)
+			require.Zero(t, c.EvictTo(context.Background(), 0))
+			if tc.main {
+				inserted, _ = c.Set(1, old, 1)
+				require.True(t, inserted)
+				require.Zero(t, c.EvictTo(context.Background(), 0))
+			}
+			inserted, rejected := c.Set(1, old, residentSize)
+			require.True(t, inserted)
+			require.False(t, rejected)
+			if tc.main {
+				require.Equal(t, residentSize, c.mainBytes.Load())
+			}
+			require.True(t, c.Reserve(1, math.MaxInt64))
+
+			// Complete the replacements between the guard's queue observations.
+			c.evictor.Lock()
+			used, reachable := c.evictionReachable(0, func() int64 {
+				for range tc.replacements {
+					require.False(t, c.Replace(1, next, math.MaxInt64))
+				}
+				return c.Used()
+			})
+			c.evictor.Unlock()
+			require.Equal(t, residentSize+1, used)
+			require.False(t, reachable)
+
+			require.Equal(t, residentSize+1, c.EvictToIfReachable(context.Background(), 0))
+			inserted, rejected = c.Set(3, ghost, residentSize)
+			require.False(t, inserted)
+			require.True(t, rejected)
+			got, _, ok, err := c.Get(1, nil)
+			require.NoError(t, err)
+			require.True(t, ok)
+			require.Same(t, old, got)
+			got.Release()
+			require.False(t, c.Contains(3))
+			require.Equal(t, residentSize, liveBytes(c))
+			require.Equal(t, residentSize+1, c.Used())
+
+			c.Unreserve(1)
+			require.Zero(t, c.EvictToIfReachable(context.Background(), 0))
+			require.False(t, c.Contains(1))
+			require.Zero(t, misuse.Load())
+		})
+	}
+}
+
+// Under Admission pressure, a ghost hit whose size cannot fit even after evicting
+// all queued entries (because non-evictable reservations occupy Used) must reject
+// immediately without draining live resident entries.
+func TestEvictAndPublishUnsatisfiableUnderPressurePreservesResidents(t *testing.T) {
+	var misuse atomic.Int32
+	var pressureTarget atomic.Int64
+	c := newCache(200, func(o *Options[int, *value]) {
+		o.Admission = func(int64) (int64, bool) {
+			if target := pressureTarget.Load(); target > 0 {
+				return target, true
+			}
+			return 0, false
+		}
+	})
+
+	for i := 0; i < 4; i++ {
+		inserted, rejected := c.Set(i, newValue(i, &misuse), 50)
+		require.True(t, inserted)
+		require.False(t, rejected)
+	}
+	c.EvictTo(context.Background(), 50)
+	resident, ghostKey := -1, -1
+	for i := 0; i < 4; i++ {
+		if c.Contains(i) {
+			resident = i
+		} else if ghostKey < 0 {
+			ghostKey = i
+		}
+	}
+	require.GreaterOrEqual(t, resident, 0)
+	require.GreaterOrEqual(t, ghostKey, 0)
+	require.Equal(t, int64(50), c.Used())
+
+	require.True(t, c.Reserve(50, 200))
+	pressureTarget.Store(100)
+
+	ghostVal := newValue(ghostKey, &misuse)
+	inserted, rejected := c.Set(ghostKey, ghostVal, 100)
+	require.False(t, inserted)
+	require.True(t, rejected)
+	require.True(t, c.Contains(resident), "resident entry must survive unsatisfiable ghost admission")
+	got, _, ok, err := c.Get(resident, nil)
+	require.NoError(t, err)
+	require.True(t, ok)
+	got.Release()
+	require.Equal(t, int64(100), c.Used())
+
+	c.Unreserve(50)
+	c.EvictTo(context.Background(), 0)
+	require.Zero(t, c.Used())
+	require.Zero(t, misuse.Load())
+}
+
+// Two concurrent publishes on different shards sharing one pending reservation must
+// still honor admission limits once the losing shard discovers its claim returned 0.
+func TestConcurrentSharedReservationRespectsLimit(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		limit        int64
+		wantInserted int
+		wantUsed     int64
+	}{
+		{name: "bounded_rejects_loser", limit: 64, wantInserted: 1, wantUsed: 64},
+		{name: "room_admits_both", limit: 128, wantInserted: 2, wantUsed: 128},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var misuse atomic.Int32
+			var pending atomic.Int64
+			pending.Store(64)
+			var entered atomic.Int32
+			bothInClaim := make(chan struct{})
+
+			c := newCache(tc.limit, func(o *Options[int, *value]) {
+				o.Admission = func(int64) (int64, bool) { return tc.limit, true }
+				o.Reserved = func(*value) int64 { return pending.Load() }
+				o.Claim = func(*value) int64 {
+					if entered.Add(1) == 2 {
+						close(bothInClaim)
+					}
+					<-bothInClaim
+					return pending.Swap(0)
+				}
+			})
+			require.True(t, c.Reserve(64, tc.limit))
+
+			k1 := 1
+			k2 := 2
+			for c.indexOf(c.opts.Hash(k1)) == c.indexOf(c.opts.Hash(k2)) {
+				k2++
+			}
+
+			shared := newValue(99, &misuse)
+			type res struct {
+				inserted bool
+				rejected bool
+			}
+			out := make(chan res, 2)
+			for _, k := range []int{k1, k2} {
+				go func(key int) {
+					ins, rej := c.Set(key, shared, 64)
+					out <- res{ins, rej}
+				}(k)
+			}
+			r1, r2 := <-out, <-out
+			insertedCount := 0
+			rejectedCount := 0
+			for _, r := range []res{r1, r2} {
+				if r.inserted {
+					insertedCount++
+				}
+				if r.rejected {
+					rejectedCount++
+				}
+			}
+			require.Equal(t, tc.wantInserted, insertedCount)
+			require.Equal(t, 2-tc.wantInserted, rejectedCount)
+			require.Equal(t, tc.wantUsed, c.Used())
+
+			present := 0
+			for _, k := range []int{k1, k2} {
+				if c.Contains(k) {
+					present++
+				}
+			}
+			require.Equal(t, tc.wantInserted, present)
+			c.EvictTo(context.Background(), 0)
+			require.Zero(t, c.Used())
+			require.Zero(t, misuse.Load())
+		})
+	}
+}
+
+type barrierReservedData struct {
+	buf         []byte
+	refs        atomic.Int32
+	pending     *atomic.Int64
+	entered     *atomic.Int32
+	bothInClaim chan struct{}
+}
+
+func (d *barrierReservedData) Bytes() []byte            { return d.buf }
+func (d *barrierReservedData) Slice(n int) fscache.Data { return d }
+func (d *barrierReservedData) Retain()                  { d.refs.Add(1) }
+func (d *barrierReservedData) Release()                 { d.refs.Add(-1) }
+func (d *barrierReservedData) Size() int64              { return int64(len(d.buf)) }
+func (d *barrierReservedData) BackingSize() int64       { return int64(len(d.buf)) }
+func (d *barrierReservedData) CacheReservationBytes() int64 {
+	return d.pending.Load()
+}
+func (d *barrierReservedData) ClaimCacheReservation() int64 {
+	if d.entered.Add(1) == 2 {
+		close(d.bothInClaim)
+	}
+	<-d.bothInClaim
+	return d.pending.Swap(0)
+}
+
+// SetWithoutEviction must never exceed capacity when two distinct shards race to
+// publish the same reserved Data concurrently.
+func TestSetWithoutEvictionConcurrentSharedReservationRespectsCapacity(t *testing.T) {
+	dc := NewDataCache(DataOptions{Capacity: fscache.ConstCapacity(64)})
+	require.True(t, dc.Reserve(64, 64))
+
+	var pending atomic.Int64
+	pending.Store(64)
+	var entered atomic.Int32
+	shared := &barrierReservedData{
+		buf:         make([]byte, 64),
+		pending:     &pending,
+		entered:     &entered,
+		bothInClaim: make(chan struct{}),
+	}
+	shared.refs.Store(1)
+
+	k1 := fscache.CacheKey{Path: "k1", Sz: 64}
+	k2 := fscache.CacheKey{Path: "k2", Sz: 64}
+	for i := 2; dc.c.indexOf(hashKey(k1)) == dc.c.indexOf(hashKey(k2)); i++ {
+		k2.Path = fmt.Sprintf("k%d", i)
+	}
+
+	type res struct {
+		inserted bool
+		err      error
+	}
+	out := make(chan res, 2)
+	for _, k := range []fscache.CacheKey{k1, k2} {
+		go func(key fscache.CacheKey) {
+			ins, err := dc.SetWithoutEviction(context.Background(), key, shared, fscache.ReadVersion{}, nil)
+			out <- res{ins, err}
+		}(k)
+	}
+	r1, r2 := <-out, <-out
+	insertedCount := 0
+	rejectedCount := 0
+	for _, r := range []res{r1, r2} {
+		if r.inserted {
+			require.NoError(t, r.err)
+			insertedCount++
+		} else {
+			require.ErrorIs(t, r.err, fscache.ErrCacheAdmissionRejected)
+			rejectedCount++
+		}
+	}
+	require.Equal(t, 1, insertedCount)
+	require.Equal(t, 1, rejectedCount)
+	require.Equal(t, int64(64), dc.Used())
+	dc.Flush(context.Background())
+	require.Zero(t, dc.Used())
+	require.Equal(t, int32(1), shared.refs.Load())
 }

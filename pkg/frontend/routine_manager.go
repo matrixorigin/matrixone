@@ -24,6 +24,7 @@ import (
 	"net"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"go.uber.org/zap"
@@ -34,7 +35,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/pb/query"
 	"github.com/matrixorigin/matrixone/pkg/queryservice"
-	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/util/metric"
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
 	"github.com/matrixorigin/matrixone/pkg/util/trace"
@@ -42,6 +42,8 @@ import (
 )
 
 type RoutineManager struct {
+	startedAt              time.Time
+	questions              atomic.Uint64
 	lockReadLimiter        *motrace.LockReadLimiter
 	mu                     sync.RWMutex
 	ctx                    context.Context
@@ -469,6 +471,10 @@ func (rm *RoutineManager) Handler(rs *Conn, msg []byte) error {
 	ses := routine.getSession()
 
 	req := ToRequest(payload)
+	switch req.cmd {
+	case COM_QUERY, COM_STMT_EXECUTE, COM_INIT_DB:
+		rm.questions.Add(1)
+	}
 	//handle request
 	err = routine.handleRequest(req)
 	if routine.isTerminalRetired() && (err == nil || skipClientQuit(err.Error())) {
@@ -553,18 +559,7 @@ func (rm *RoutineManager) MigrateConnectionFromWithContext(
 	if routine == nil {
 		return moerr.NewInternalErrorf(rm.ctx, "cannot get routine to migrate connection %d", req.ConnID)
 	}
-	switch req.Action {
-	case query.MigrateConnFromAction_MigrateConnFromSkipUserLevelLockRelease:
-		if states := function.UserLevelLocksForMigration(routine.getSession().proc); len(states) > 0 {
-			return moerr.NewInternalErrorNoCtx("cannot migrate connection while user-level locks are held")
-		}
-		return routine.migrateConnectionFromWithContext(ctx, nil)
-	case query.MigrateConnFromAction_MigrateConnFromEnableUserLevelLockRelease:
-		routine.getSession().userLevelLocksMigrated = false
-		return nil
-	default:
-		return routine.migrateConnectionFromWithContext(ctx, resp)
-	}
+	return routine.migrateConnectionFromWithContext(ctx, req, resp)
 }
 
 func (rm *RoutineManager) ResetSession(req *query.ResetSessionRequest, resp *query.ResetSessionResponse) error {
@@ -666,6 +661,7 @@ func NewRoutineManager(ctx context.Context, service string) (*RoutineManager, er
 	}
 	sqlTaskCtx, cancelSQLTasks := context.WithCancel(ctx)
 	rm := &RoutineManager{
+		startedAt:        time.Now(),
 		lockReadLimiter:  motrace.NewLockReadLimiter(),
 		ctx:              ctx,
 		sqlTaskCtx:       sqlTaskCtx,

@@ -53,6 +53,30 @@ func (builder *QueryBuilder) pushdownSemiAntiJoins(nodeID int32) int32 {
 		return nodeID
 	}
 
+	// Only TRUE matches in a SEMI join. Expose exact nullable keys for
+	// hashing after join simplification: an outer join's equality does
+	// not hold for its null-extended rows and cannot imply these keys.
+	if node.JoinType == plan.Node_SEMI {
+		var left, right map[int32]bool
+		for i, pred := range node.OnList {
+			fn := pred.GetF()
+			if fn.GetFunc().GetObjName() != "istrue" || len(fn.Args) != 1 {
+				continue
+			}
+			eq := fn.Args[0]
+			if ok, _, _ := checkStrictJoinPred(eq); !ok {
+				continue
+			}
+			if left == nil {
+				left = builder.collectBindingTags(builder.qry.Nodes[node.Children[0]])
+				right = builder.collectBindingTags(builder.qry.Nodes[node.Children[1]])
+			}
+			if safeCorrelatedIntegerHashEquality(eq, left, right) {
+				node.OnList[i] = eq
+			}
+		}
+	}
+
 	var targetNode *plan.Node
 	var targetSide int32
 
@@ -137,23 +161,25 @@ func (builder *QueryBuilder) IsEquiJoin(node *plan.Node) bool {
 	return false
 }
 
+// A hash key runs once per input row. A sensitive comparison must remain
+// a residual on candidate pairs, even when another equality supplies a key.
+func repeatableEquality(expr *plan.Expr) bool {
+	f := expr.GetF()
+	return len(f.GetArgs()) == 2 && IsEqualFunc(f.Func.GetObj()) && !evaluationCountMatters(expr)
+}
+
 func isEquiCond(expr *plan.Expr, leftTags, rightTags map[int32]bool) bool {
-	if e, ok := expr.Expr.(*plan.Expr_F); ok {
-		if !IsEqualFunc(e.F.Func.GetObj()) {
-			return false
-		}
-
-		lside, rside := getJoinSide(e.F.Args[0], leftTags, rightTags, 0), getJoinSide(e.F.Args[1], leftTags, rightTags, 0)
-		if lside == JoinSideLeft && rside == JoinSideRight {
-			return true
-		} else if lside == JoinSideRight && rside == JoinSideLeft {
-			// swap to make sure left and right is in order
-			e.F.Args[0], e.F.Args[1] = e.F.Args[1], e.F.Args[0]
-			return true
-		}
+	if !repeatableEquality(expr) {
+		return false
 	}
-
-	return false
+	args := expr.GetF().Args
+	left := getJoinSide(args[0], leftTags, rightTags, 0)
+	right := getJoinSide(args[1], leftTags, rightTags, 0)
+	if left == JoinSideRight && right == JoinSideLeft {
+		args[0], args[1] = args[1], args[0]
+		return true
+	}
+	return left == JoinSideLeft && right == JoinSideRight
 }
 
 // IsEquiJoin2 Judge whether a join node is equi-join (after column remapping)
@@ -167,22 +193,27 @@ func IsEquiJoin2(exprs []*plan.Expr) bool {
 	return false
 }
 
+// HashJoinKeySide returns the input of the first operand after remapping,
+// or -1 if the predicate cannot be evaluated as two independent hash keys.
+func HashJoinKeySide(expr *plan.Expr) int32 {
+	if !repeatableEquality(expr) {
+		return -1
+	}
+	args := expr.GetF().Args
+	left, right := HasColExpr(args[0], -1), HasColExpr(args[1], -1)
+	if (left == 0 && right == 1) || (left == 1 && right == 0) {
+		return left
+	}
+	return -1
+}
+
 func isEquiCond2(expr *plan.Expr) bool {
-	e, ok := expr.Expr.(*plan.Expr_F)
-	if !ok || !IsEqualFunc(e.F.Func.GetObj()) {
-		return false
+	side := HashJoinKeySide(expr)
+	if side == 1 {
+		args := expr.GetF().Args
+		args[0], args[1] = args[1], args[0]
 	}
-	lpos, rpos := HasColExpr(e.F.Args[0], -1), HasColExpr(e.F.Args[1], -1)
-	if lpos == 0 && rpos == 1 {
-		return true
-	}
-	if lpos == 1 && rpos == 0 {
-		// Keep the executor contract identical before and after remapping: the
-		// probe/left expression is always argument 0.
-		e.F.Args[0], e.F.Args[1] = e.F.Args[1], e.F.Args[0]
-		return true
-	}
-	return false
+	return side >= 0
 }
 
 func IsEqualFunc(id int64) bool {
@@ -267,6 +298,111 @@ func (builder *QueryBuilder) markPredicatesNeverUnknown(left, right int32, predi
 		if !IsEqualFunc(fn.Func.Obj) || len(fn.Args) != 2 ||
 			!exactHashJoinEquality(fn.Args[0], fn.Args[1]) ||
 			!valueNotNull(fn.Args[0]) || !valueNotNull(fn.Args[1]) {
+			return false
+		}
+	}
+	return true
+}
+
+// BatchPairFilterColumns returns the inputs needed for a single generator.
+// NEXTVAL handles consecutive runs of identical names in input order.
+// Multiple calls would change evaluation order. A fallible wrapper could
+// also hide the first pair's error behind a later sequence exhaustion.
+func BatchPairFilterColumns(expr *plan.Expr) ([2][]int32, bool) {
+	var cols [2][]int32
+	generator := false
+	var visit func(*plan.Expr) bool
+	visit = func(e *plan.Expr) bool {
+		if col := e.GetCol(); col != nil {
+			typ := types.T(e.Typ.Id)
+			if col.RelPos < 0 || col.RelPos > 1 || col.ColPos < 0 || !(typ.IsFixedLen() || typ.IsMySQLString()) {
+				return false
+			}
+			if !slices.Contains(cols[col.RelPos], col.ColPos) {
+				cols[col.RelPos] = append(cols[col.RelPos], col.ColPos)
+			}
+			return true
+		}
+		if lit := e.GetLit(); lit != nil {
+			return lit.Src == nil
+		}
+		f := e.GetF()
+		if f == nil || f.Func == nil {
+			return false
+		}
+		id, overload := function.DecodeOverloadID(f.Func.Obj)
+		switch id {
+		case function.NEXTVAL, function.RANDOM, function.UUID:
+			if generator {
+				return false
+			}
+			generator = true
+		case function.CAST:
+			if len(f.Args) != 2 || f.Args[1].GetT() == nil {
+				return false
+			}
+			// NEXTVAL returns the decimal text of a signed or unsigned integer.
+			// Explicit 64-bit casts accept both domains, including signed wrap.
+			src, _ := function.DecodeOverloadID(f.Args[0].GetF().GetFunc().GetObj())
+			target := types.T(e.Typ.Id)
+			sequenceCast := src == function.NEXTVAL && overload == 1 &&
+				(target == types.T_int64 || target == types.T_uint64)
+			source := types.T(f.Args[0].Typ.Id)
+			// Normal and explicit string-to-VARCHAR casts copy or truncate.
+			// Assignment conversions may reject truncation.
+			stringCast := (overload == 0 || overload == 1) && source.IsMySQLString() &&
+				target == types.T_varchar && f.Args[0].GetCol() != nil
+			safe := sequenceCast || stringCast || integerDomainContains(target, source) || paginationIntegerLiteralCastSafe(e)
+			return safe && visit(f.Args[0])
+		case function.MOD:
+			if len(f.Args) != 2 || !types.T(e.Typ.Id).IsInteger() ||
+				f.Args[1].GetLit() == nil || !isPositiveIntegerLiteral(f.Args[1].GetLit()) {
+				return false
+			}
+		case function.IFF, function.CASE, function.COALESCE, function.AND, function.OR:
+			return false
+		default:
+			if !paginationBooleanOperator(f.Func.ObjName) || function.EvaluationCountMatters(f.Func.Obj) {
+				return false
+			}
+		}
+		for _, arg := range f.Args {
+			if !visit(arg) {
+				return false
+			}
+		}
+		return true
+	}
+	if !visit(expr) || !generator {
+		return [2][]int32{}, false
+	}
+	return cols, true
+}
+
+// CanBatchProbeFilter accepts only probe-local, repeatable predicates.
+// A parameter conversion may fail, so evaluate only after the first hit.
+func CanBatchProbeFilter(expr *plan.Expr) bool {
+	if HasColExpr(expr, -1) != 0 {
+		return false
+	}
+	if correlatedSetExpressionSafe(expr) {
+		return true
+	}
+	f := expr.GetF()
+	if f == nil || f.Func == nil || len(f.Args) != 2 {
+		return false
+	}
+	if op := f.Func.ObjName; op != "=" && op != "<=>" && !isNonEqComparison(op) {
+		return false
+	}
+	for _, arg := range f.Args {
+		if paginationExpressionSafeWithLiteralCasts(arg, true) {
+			continue
+		}
+		for arg.GetF().GetFunc().GetObjName() == "cast" && len(arg.GetF().Args) == 2 {
+			arg = arg.GetF().Args[0]
+		}
+		if arg.GetP() == nil {
 			return false
 		}
 	}
@@ -707,6 +843,35 @@ func (builder *QueryBuilder) buildSubJoinTree(vertices []*joinVertex, vid int32)
 
 		vertex.node = builder.qry.Nodes[nodeID]
 	}
+}
+
+// coversUniqueKey requires every part of a declared key to be fixed by
+// ordinary equality. NULL-safe comparisons do not prove nullable uniqueness.
+func coversUniqueKey(table *plan.TableDef, fixed func(int32) bool) bool {
+	covered := func(names []string) bool {
+		for _, name := range names {
+			pos, ok := table.Name2ColIndex[catalog.ResolveAlias(name)]
+			if !ok || !fixed(pos) {
+				return false
+			}
+		}
+		return len(names) > 0
+	}
+	if pk := table.Pkey; pk != nil {
+		names := pk.Names
+		if len(names) == 0 && pk.PkeyColName != "" {
+			names = []string{pk.PkeyColName}
+		}
+		if covered(names) {
+			return true
+		}
+	}
+	for _, idx := range table.Indexes {
+		if idx.Unique && covered(idx.Parts) {
+			return true
+		}
+	}
+	return false
 }
 
 func containsAllPKs(cols []int32, tableDef *plan.TableDef) bool {

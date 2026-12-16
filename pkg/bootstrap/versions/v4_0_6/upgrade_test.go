@@ -31,7 +31,7 @@ import (
 )
 
 func TestUpgradeEntries(t *testing.T) {
-	require.Len(t, tenantUpgEntries, 5)
+	require.Len(t, tenantUpgEntries, 9)
 	require.Len(t, clusterUpgEntries, 1)
 	require.Equal(t, retireKafkaSinkDaemonTasks.UpgSql, clusterUpgEntries[0].UpgSql)
 	require.Equal(t, mongodb.TableConnections, tenantUpgEntries[0].TableName)
@@ -58,11 +58,36 @@ func TestUpgradeEntries(t *testing.T) {
 	require.Equal(t, versions.MODIFY_VIEW, columnCharset.UpgType)
 	require.Equal(t, sysview.InformationSchemaColumnsUTF8MB4DDL(), columnCharset.UpgSql)
 
+	statistics := tenantUpgEntries[5]
+	require.Equal(t, sysview.InformationDBConst, statistics.Schema)
+	require.Equal(t, "STATISTICS", statistics.TableName)
+	require.Equal(t, versions.MODIFY_VIEW, statistics.UpgType)
+	require.Equal(t, sysview.InformationSchemaStatisticsDDL, statistics.UpgSql)
+
+	processlist := tenantUpgEntries[6]
+	require.Equal(t, sysview.InformationDBConst, processlist.Schema)
+	require.Equal(t, "PROCESSLIST", processlist.TableName)
+	require.Equal(t, versions.MODIFY_VIEW, processlist.UpgType)
+	require.Equal(t, sysview.InformationSchemaProcesslistWithIDDDL, processlist.UpgSql)
+	require.NotContains(t, sysview.InformationSchemaProcesslistDDL, "conn_id AS ID")
+
+	declaredCols := tenantUpgEntries[7]
+	require.Equal(t, sysview.InformationDBConst, declaredCols.Schema)
+	require.Equal(t, "COLUMNS", declaredCols.TableName)
+	require.Equal(t, versions.MODIFY_VIEW, declaredCols.UpgType)
+	require.Equal(t, sysview.InformationSchemaColumnsDeclaredMetadataDDL(), declaredCols.UpgSql)
+
+	subPartStats := tenantUpgEntries[8]
+	require.Equal(t, sysview.InformationDBConst, subPartStats.Schema)
+	require.Equal(t, "STATISTICS", subPartStats.TableName)
+	require.Equal(t, versions.MODIFY_VIEW, subPartStats.UpgType)
+	require.Equal(t, sysview.InformationSchemaStatisticsPrefixSubPartDDL, subPartStats.UpgSql)
+
 	meta := Handler.Metadata()
 	require.Equal(t, "4.0.6", meta.Version)
 	require.Equal(t, "4.0.5", meta.MinUpgradeVersion)
 	require.Equal(t, versions.Yes, meta.UpgradeTenant)
-	require.Equal(t, uint32(6), meta.VersionOffset)
+	require.Equal(t, uint32(8), meta.VersionOffset)
 }
 
 func TestUpgradeColumnCharsetViewIsIdempotent(t *testing.T) {
@@ -89,6 +114,36 @@ func TestUpgradeColumnCharsetViewIsIdempotent(t *testing.T) {
 
 	require.NoError(t, entry.Upgrade(txn, 42))
 	require.Equal(t, []string{entry.PreSql, entry.UpgSql}, ddl)
+
+	require.NoError(t, entry.Upgrade(txn, 42))
+	require.Len(t, ddl, 2, "the current definition must survive a retry without being recreated")
+}
+
+func TestUpgradeStatisticsViewReplacesFrozenDefinitionOnce(t *testing.T) {
+	entry := upgradeStatisticsCollationView()
+	definition := versions.HistoricalStatisticsDDL
+	var ddl []string
+	txn := executor.NewMemTxnExecutor(func(sql string) (executor.Result, error) {
+		switch {
+		case strings.Contains(sql, "tbl.relname = 'statistics'"):
+			res := executor.NewMemResult([]types.Type{types.T_varchar.ToType()}, mpool.MustNewZero())
+			res.NewBatch()
+			executor.AppendStringRows(res, 0, []string{definition})
+			return res.GetResult(), nil
+		case sql == entry.PreSql:
+			ddl = append(ddl, sql)
+		case sql == entry.UpgSql:
+			ddl = append(ddl, sql)
+			definition = sql
+		default:
+			t.Fatalf("unexpected upgrade SQL %s", sql)
+		}
+		return executor.Result{}, nil
+	}, nil)
+
+	require.NoError(t, entry.Upgrade(txn, 42))
+	require.Equal(t, []string{entry.PreSql, sysview.InformationSchemaStatisticsDDL}, ddl)
+	require.Contains(t, definition, sysview.IndexCollationExpr+" AS `COLLATION`")
 
 	require.NoError(t, entry.Upgrade(txn, 42))
 	require.Len(t, ddl, 2, "the current definition must survive a retry without being recreated")
@@ -189,4 +244,64 @@ func TestRetireKafkaSinkDaemonTasks(t *testing.T) {
 	require.NoError(t, retireKafkaSinkDaemonTasks.Upgrade(txn, catalog.System_Account))
 	require.Equal(t, []string{checkSQL}, executed,
 		"an already-retired cluster must not execute the update again")
+}
+
+func TestUpgradeV406ViewEntriesReplayIdempotently(t *testing.T) {
+	views := map[string]string{
+		"columns":     sysview.InformationSchemaColumnsUTF8MB4DDL(),
+		"statistics":  sysview.InformationSchemaStatisticsDDL,
+		"processlist": sysview.InformationSchemaProcesslistWithIDDDL,
+	}
+	var executedDDL []string
+	txn := executor.NewMemTxnExecutor(func(sql string) (executor.Result, error) {
+		switch {
+		case strings.Contains(sql, "tbl.relname = 'columns'"):
+			res := executor.NewMemResult([]types.Type{types.T_varchar.ToType()}, mpool.MustNewZero())
+			res.NewBatch()
+			executor.AppendStringRows(res, 0, []string{views["columns"]})
+			return res.GetResult(), nil
+		case strings.Contains(sql, "tbl.relname = 'statistics'"):
+			res := executor.NewMemResult([]types.Type{types.T_varchar.ToType()}, mpool.MustNewZero())
+			res.NewBatch()
+			executor.AppendStringRows(res, 0, []string{views["statistics"]})
+			return res.GetResult(), nil
+		case strings.Contains(sql, "tbl.relname = 'processlist'"):
+			res := executor.NewMemResult([]types.Type{types.T_varchar.ToType()}, mpool.MustNewZero())
+			res.NewBatch()
+			executor.AppendStringRows(res, 0, []string{views["processlist"]})
+			return res.GetResult(), nil
+		case strings.HasPrefix(sql, "DROP VIEW IF EXISTS"):
+			executedDDL = append(executedDDL, sql)
+		case sql == sysview.InformationSchemaColumnsDeclaredMetadataDDL():
+			executedDDL = append(executedDDL, sql)
+			views["columns"] = sql
+		case sql == sysview.InformationSchemaStatisticsPrefixSubPartDDL:
+			executedDDL = append(executedDDL, sql)
+			views["statistics"] = sql
+		default:
+			t.Fatalf("unexpected upgrade SQL %s", sql)
+		}
+		return executor.Result{}, nil
+	}, nil)
+
+	viewEntries := tenantUpgEntries[4:]
+	// First run upgrades from offset 7 -> offset 8 (only COLUMNS and STATISTICS mutate).
+	for _, entry := range viewEntries {
+		require.NoError(t, entry.Upgrade(txn, 42))
+	}
+	require.Equal(t, sysview.InformationSchemaColumnsDeclaredMetadataDDL(), views["columns"])
+	require.Equal(t, sysview.InformationSchemaStatisticsPrefixSubPartDDL, views["statistics"])
+	require.Equal(t, []string{
+		"DROP VIEW IF EXISTS information_schema.COLUMNS;",
+		sysview.InformationSchemaColumnsDeclaredMetadataDDL(),
+		"DROP VIEW IF EXISTS information_schema.STATISTICS;",
+		sysview.InformationSchemaStatisticsPrefixSubPartDDL,
+	}, executedDDL)
+
+	// Second full replay is a complete no-op (no historical downgrade or re-creation).
+	executedDDL = nil
+	for _, entry := range viewEntries {
+		require.NoError(t, entry.Upgrade(txn, 42))
+	}
+	require.Empty(t, executedDDL)
 }

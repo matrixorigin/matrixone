@@ -1710,8 +1710,7 @@ func makeFixedVec[T types.OrderedT](t *testing.T, mp *mpool.MPool, oid types.T, 
 	return vec
 }
 
-// Type-specific literal helpers — each searchLeft/searchRight type case casts to
-// a distinct proto literal type, so a generic I64Val would panic on e.g. int8.
+// Type-specific literal helpers mirror the bound ORDER BY type.
 func i8Lit() *plan.Expr {
 	return &plan.Expr{Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_I8Val{I8Val: 1}}}}
 }
@@ -2110,4 +2109,53 @@ func TestSearchLeftRightDateTimeIntervals(t *testing.T) {
 		defer vec.Free(mp)
 		assertIntervalSearches(t, vec, intervalExpr(1, types.Day), 0, 3, 1, 3)
 	})
+}
+
+func TestIntegerRangeInsertionPoints(t *testing.T) {
+	checkRangeEdges(t, types.T_int8, int8(math.MinInt8), int8(math.MaxInt8), i8Lit())
+	checkRangeEdges(t, types.T_int64, int64(math.MinInt64), int64(math.MaxInt64), i64Lit())
+	checkRangeEdges(t, types.T_uint8, uint8(0), uint8(math.MaxUint8), u8Lit())
+	checkRangeEdges(t, types.T_uint64, uint64(0), uint64(math.MaxUint64), u64Lit())
+}
+
+func checkRangeEdges[T types.Ints | types.UInts](t *testing.T, oid types.T, lo, hi T, one *plan.Expr) {
+	t.Helper()
+	mp := mpool.MustNewZero()
+	for _, desc := range []bool{false, true} {
+		first, last := lo, hi
+		if desc {
+			first, last = hi, lo
+		}
+		vec := makeFixedVec(t, mp, oid, []T{first, first, first, last, last, last})
+		defer vec.Free(mp)
+		// Search only the middle partition. Out-of-domain targets must
+		// exclude even the duplicate keys exactly at the type limits.
+		for _, tc := range []struct {
+			row       int
+			following bool
+			want      int
+		}{
+			{1, false, 1}, {4, true, 5}, {1, true, 3}, {4, false, 3},
+		} {
+			left, err := searchLeft(1, 5, tc.row, vec, one, tc.following, desc)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, left)
+			right, err := searchRight(1, 5, tc.row, vec, one, !tc.following, desc)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, right)
+		}
+	}
+}
+
+func TestRangeEndsBeforeTrailingNullPeers(t *testing.T) {
+	mp := mpool.MustNewZero()
+	vec := makeFixedVec(t, mp, types.T_int32, []int32{9, 1, 0, 0})
+	defer vec.Free(mp)
+	vec.GetNulls().Add(2, 3)
+	left, err := searchLeft(0, 4, 1, vec, i32Lit(), true, true)
+	require.NoError(t, err)
+	require.Equal(t, 2, left)
+	right, err := searchRight(left, 4, 1, vec, i32Lit(), false, true)
+	require.NoError(t, err)
+	require.Equal(t, left, right)
 }

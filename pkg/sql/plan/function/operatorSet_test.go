@@ -1546,3 +1546,40 @@ func Test_CaseWhen_WithNullAndStringComparison(t *testing.T) {
 	succeed, info := tcc.Run()
 	require.True(t, succeed, tc.info, info)
 }
+
+func TestCoalesceMixedBigintDomains(t *testing.T) {
+	overloads := []overload{
+		{args: []types.T{types.T_int64}},
+		{args: []types.T{types.T_decimal128}},
+	}
+	big := types.T_int64.ToType()
+	ubig := types.T_uint64.ToType()
+	exact := types.New(types.T_decimal128, 20, 0)
+	column := types.New(types.T_int64, 64, 0)
+	for _, tc := range []struct {
+		inputs []types.Type
+		want   types.Type
+		index  int
+	}{
+		{[]types.Type{big, ubig}, exact, 1},
+		{[]types.Type{ubig, types.T_any.ToType(), big}, exact, 1},
+		{[]types.Type{types.T_int8.ToType(), ubig}, exact, 1},
+		{[]types.Type{types.T_uint32.ToType(), big}, big, 0},
+		{[]types.Type{types.T_uint32.ToType(), column}, column, 0},
+		{[]types.Type{column, types.T_uint32.ToType()}, column, 0},
+		{[]types.Type{big, types.T_uint8.ToType(), ubig}, exact, 1},
+	} {
+		result := coalesceCheck(overloads, tc.inputs)
+		require.Equal(t, succeedWithCast, result.status)
+		require.Equal(t, tc.index, result.idx)
+		require.Len(t, result.finalType, len(tc.inputs))
+		for _, typ := range result.finalType {
+			require.Equal(t, tc.want, typ)
+		}
+	}
+	require.Equal(t, failedFunctionParametersWrong, coalesceCheck(overloads[:1], []types.Type{big, ubig}).status)
+	for _, oid := range []types.T{types.T_any, types.T_int32, types.T_float64, types.T_decimal64, types.T_varchar} {
+		_, ok := coalesceMixedIntegerType([]types.Type{big, oid.ToType()})
+		require.False(t, ok)
+	}
+}

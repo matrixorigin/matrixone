@@ -221,21 +221,46 @@ func (c *wrappedClient) Append(
 	}()
 
 	for {
-		ctx, cancel := context.WithTimeoutCause(
-			ctx, DefaultOneTryTimeout, timeoutCause,
-		)
-		psn, err = c.wrapped.Append(ctx, c.buf)
+		if ctx.Err() != nil {
+			return 0, context.Cause(ctx)
+		}
+		marker := &replayAttemptTimeoutCause{cause: timeoutCause}
+		attemptCtx, cancel := context.WithTimeoutCause(ctx, DefaultOneTryTimeout, marker)
+		psn, err = c.wrapped.Append(attemptCtx, c.buf)
+		err = normalizeReplayAttemptError(ctx, attemptCtx, marker, err)
 		cancel()
-		if err == nil || moerr.IsMoErrCode(err, moerr.ErrNotLeaseHolder) {
+		if err == nil || ctx.Err() != nil || moerr.IsMoErrCode(err, moerr.ErrNotLeaseHolder) {
 			break
 		}
 		retryTimes++
 		if time.Since(now) > c.pool.cfg.MaxTimeout {
 			break
 		}
-		time.Sleep(c.pool.cfg.RetryInterval(retryTimes))
+		select {
+		case <-ctx.Done():
+			return 0, context.Cause(ctx)
+		case <-time.After(c.pool.cfg.RetryInterval(retryTimes)):
+		}
 	}
 	return
+}
+
+type replayAttemptTimeoutCause struct {
+	cause error
+}
+
+func (e *replayAttemptTimeoutCause) Error() string { return e.cause.Error() }
+func (e *replayAttemptTimeoutCause) Unwrap() error { return e.cause }
+
+func normalizeReplayAttemptError(parentCtx, attemptCtx context.Context, marker *replayAttemptTimeoutCause, err error) error {
+	// Only this attempt's timer can install its marker, even when the parent
+	// uses the same operation cause. Check the cause before canceling the attempt.
+	if parentErr := parentCtx.Err(); parentErr != nil &&
+		errors.Is(err, parentErr) && attemptCtx.Err() != nil &&
+		context.Cause(attemptCtx) != marker {
+		return context.Cause(parentCtx)
+	}
+	return err
 }
 
 func (c *wrappedClient) Putback() {

@@ -39,6 +39,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/config"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/bytejson"
@@ -16104,6 +16105,11 @@ func TestDoDropSnapshot(t *testing.T) {
 }
 
 func TestDoCreateSnapshot(t *testing.T) {
+	// Quota queries must use the background executor supplied by this fixture.
+	previous := moruntime.ServiceRuntime("")
+	moruntime.SetupServiceBasedRuntime("", moruntime.DefaultRuntime())
+	t.Cleanup(func() { moruntime.SetupServiceBasedRuntime("", previous) })
+
 	convey.Convey("doCreateSnapshot success", t, func() {
 		ctrl := gomock.NewController(t)
 		defer ctrl.Finish()

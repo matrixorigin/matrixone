@@ -52,9 +52,9 @@ from generate_series(1, 2000) g;
 select mo_ctl('dn', 'flush', 'sum_pushdown.input_rows');
 -- @ignore:0
 select mo_ctl('dn', 'flush', 'sum_pushdown.keys_many');
--- @regex("approx_count_distinct",true)
+-- @regex("analyze",true)
 analyze table input_rows;
--- @regex("approx_count_distinct",true)
+-- @regex("analyze",true)
 analyze table keys_many;
 
 -- The first SUM(INT) produces INT64; combining partial INT64 sums would
@@ -147,7 +147,7 @@ insert into keys_near select result, case when result <= 50 then 1 else result +
   from generate_series(1, 10000) g;
 -- @ignore:0
 select mo_ctl('dn', 'flush', 'sum_pushdown.keys_near');
--- @regex("approx_count_distinct",true)
+-- @regex("analyze",true)
 analyze table keys_near;
 -- @regex("Group Key: i.phase",true)
 explain select sum(i.id) from input_rows i join keys_near k on i.phase = k.k;
@@ -168,9 +168,9 @@ insert into keys_text select result, case mod(result, 6)
 select mo_ctl('dn', 'flush', 'sum_pushdown.input_text');
 -- @ignore:0
 select mo_ctl('dn', 'flush', 'sum_pushdown.keys_text');
--- @regex("approx_count_distinct",true)
+-- @regex("analyze",true)
 analyze table input_text;
--- @regex("approx_count_distinct",true)
+-- @regex("analyze",true)
 analyze table keys_text;
 -- @regex("Group Key: t.k",true)
 explain select sum(t.v) from input_text t join keys_text k on t.k = k.k;

@@ -29,6 +29,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/hashbuild"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/spillutil"
+	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/util/resource"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/message"
@@ -115,6 +116,10 @@ func (hashJoin *HashJoin) Prepare(proc *process.Process) (err error) {
 
 	if hashJoin.NonEqCond != nil && len(ctr.joinBats) == 0 {
 		ctr.joinBats = make([]*batch.Batch, 2)
+		// Only regular outer joins visit every candidate pair.
+		if hashJoin.IsLeftOuter() || hashJoin.IsRightOuter() {
+			ctr.pairCols, ctr.batchPairs = plan2.BatchPairFilterColumns(hashJoin.NonEqCond)
+		}
 	}
 
 	if len(ctr.eqCondVecs) == 0 {
@@ -547,7 +552,11 @@ func (ctr *container) probe(hashJoin *HashJoin, proc *process.Process, result *v
 		return err
 	}
 
-	if hashJoin.NonEqCond != nil {
+	batchFilter := hashJoin.NonEqCond != nil && ctr.probeLeftSingle && hashJoin.SingleDistinctKey == 0 &&
+		ctr.outputTarget == 0 && plan2.CanBatchProbeFilter(hashJoin.NonEqCond)
+	residual := hashJoin.NonEqCond != nil && !batchFilter
+	var probeFilter vector.FunctionParameterWrapper[bool]
+	if residual {
 		if ctr.joinBats[0] == nil {
 			ctr.joinBats[0], ctr.cfs1 = colexec.NewJoinBatch(ctr.leftBat, proc.Mp())
 		}
@@ -569,6 +578,30 @@ func (ctr *container) probe(hashJoin *HashJoin, proc *process.Process, result *v
 	}
 	var localAreas [8]outputArea
 	areas := ctr.outputAreas(localAreas[:0], ctr.checkBuildArea || ctr.checkProbeArea)
+	// Byte-limited output may suspend before consuming all generated values.
+	batchPairs := ctr.batchPairs && ctr.outputTarget == 0 && len(areas) == 0
+	var pairFilter vector.FunctionParameterWrapper[bool]
+	var next, count int
+	matches := func(row, idx1, idx2 int64) (bool, error) {
+		if !batchPairs {
+			return ctr.evalNonEqCondition(ctr.leftBat, row, proc, idx1, idx2)
+		}
+		if next == count {
+			if err := ctr.gatherPairs(row, idx1, idx2, outputLimit-resRowCnt, proc.Mp()); err != nil {
+				return false, err
+			}
+			count = ctr.joinBats[0].RowCount()
+			vec, err := ctr.nonEqCondExec.Eval(proc, ctr.joinBats, nil)
+			if err != nil {
+				return false, err
+			}
+			pairFilter = vector.GenerateFunctionFixedTypeParameter[bool](vec)
+			next = 0
+		}
+		keep, null := pairFilter.GetValue(uint64(next))
+		next++
+		return keep && !null, nil
+	}
 	full := false
 	emit := func(row outputRow) error {
 		if len(areas) > 0 && !areas.reserve(hashJoin.ResultCols, row, outputRow{}, resRowCnt > 0) {
@@ -592,13 +625,12 @@ func (ctr *container) probe(hashJoin *HashJoin, proc *process.Process, result *v
 		switch ctr.probeState {
 		case psNextBatch:
 			if ctr.lastIdx < leftRowCnt {
-				hashBatch := min(leftRowCnt-ctr.lastIdx, hashmap.UnitLimit)
-				var err error
-				ctr.vs, ctr.zvs, err = ctr.itr.Find(
-					ctr.lastIdx,
-					hashBatch,
-					ctr.eqCondVecs,
-				)
+				remaining := leftRowCnt - ctr.lastIdx
+				if batchPairs && remaining > hashmap.UnitLimit {
+					err = ctr.findPairLookups(min(remaining, colexec.DefaultBatchSize))
+				} else {
+					ctr.vs, ctr.zvs, err = ctr.itr.Find(ctr.lastIdx, min(remaining, hashmap.UnitLimit), ctr.eqCondVecs)
+				}
 				if err != nil {
 					return err
 				}
@@ -606,8 +638,8 @@ func (ctr *container) probe(hashJoin *HashJoin, proc *process.Process, result *v
 					if err := ctr.copyUniqueLeftBuildColumns(hashJoin, proc); err != nil {
 						return err
 					}
-					ctr.lastIdx += hashBatch
-					resRowCnt += hashBatch
+					ctr.lastIdx += len(ctr.vs)
+					resRowCnt += len(ctr.vs)
 					continue
 				}
 				ctr.vsIdx = 0
@@ -644,6 +676,20 @@ func (ctr *container) probe(hashJoin *HashJoin, proc *process.Process, result *v
 				continue
 			}
 
+			// A probe-only condition is identical for every match. Wait for
+			// a real hit before evaluating any statement-wide parameter casts.
+			if batchFilter && z != 0 && v != 0 {
+				if probeFilter == nil {
+					vec, err := ctr.nonEqCondExec.Eval(proc, []*batch.Batch{ctr.leftBat}, nil)
+					if err != nil {
+						return err
+					}
+					probeFilter = vector.GenerateFunctionFixedTypeParameter[bool](vec)
+				}
+				if keep, null := probeFilter.GetValue(uint64(row)); null || !keep {
+					v = 0
+				}
+			}
 			if z == 0 || v == 0 {
 				if ctr.probeEmitUnmatched {
 					if err = emit(outputRow{left: ctr.leftBat, leftRow: row}); err != nil {
@@ -660,7 +706,7 @@ func (ctr *container) probe(hashJoin *HashJoin, proc *process.Process, result *v
 
 			if ctr.probeHashOnPK {
 				idx1, idx2 := ctr.locateBuildRow(idx)
-				if hashJoin.NonEqCond == nil {
+				if !residual {
 					if ctr.probeRightSemiAnti {
 						err = emit(outputRow{left: ctr.leftBat, leftRow: row, right: ctr.retainedOutputBatch(idx1), rightRow: idx2})
 						if err != nil {
@@ -676,7 +722,7 @@ func (ctr *container) probe(hashJoin *HashJoin, proc *process.Process, result *v
 						ctr.rightRowsMatched.Add(uint64(idx))
 					}
 				} else {
-					ok, err := ctr.evalNonEqCondition(ctr.leftBat, row, proc, idx1, idx2)
+					ok, err := matches(row, idx1, idx2)
 					if err != nil {
 						return err
 					}
@@ -716,7 +762,7 @@ func (ctr *container) probe(hashJoin *HashJoin, proc *process.Process, result *v
 					if err = emit(match); err != nil {
 						return err
 					}
-				} else if hashJoin.NonEqCond == nil {
+				} else if !residual {
 					if ctr.probeLeftSingle {
 						if len(ctr.sels) > 1 {
 							return moerr.NewErrSubqueryNo1Row(proc.Ctx)
@@ -744,7 +790,7 @@ func (ctr *container) probe(hashJoin *HashJoin, proc *process.Process, result *v
 		case psSelsForOneRow:
 			row := int64(ctr.lastIdx - 1)
 			processCount := min(len(ctr.sels), outputLimit-resRowCnt)
-			if hashJoin.NonEqCond == nil && ctr.probeRightSemiAnti {
+			if !residual && ctr.probeRightSemiAnti {
 				var bytes int64
 				if ctr.outputTarget > 0 {
 					processCount, bytes = ctr.boundedMatchCount(hashJoin, row, processCount)
@@ -758,7 +804,7 @@ func (ctr *container) probe(hashJoin *HashJoin, proc *process.Process, result *v
 				ctr.outputBytes += bytes
 			}
 			sels := ctr.sels[:processCount]
-			if hashJoin.NonEqCond == nil {
+			if !residual {
 				ctr.sels = ctr.sels[processCount:]
 				if ctr.probeRightJoin {
 					for _, sel := range sels {
@@ -797,7 +843,7 @@ func (ctr *container) probe(hashJoin *HashJoin, proc *process.Process, result *v
 				for _, sel := range sels {
 					ctr.sels = ctr.sels[1:]
 					idx1, idx2 := ctr.locateBuildRow(int64(sel))
-					ok, err := ctr.evalNonEqCondition(ctr.leftBat, row, proc, idx1, idx2)
+					ok, err := matches(row, idx1, idx2)
 					if err != nil {
 						return err
 					}
@@ -1107,6 +1153,98 @@ func (ctr *container) locateBuildRow(ordinal int64) (int64, int64) {
 		return ctr.mp.LocateBatchRow(ordinal)
 	}
 	return ordinal / colexec.DefaultBatchSize, ordinal % colexec.DefaultBatchSize
+}
+
+// Find reuses its result slices and is limited to hashmap.UnitLimit rows.
+// Collect a vector of lookups so that limit does not become the SQL function
+// batch size. Only the lookup results are copied, never the input columns.
+func (ctr *container) findPairLookups(n int) error {
+	if ctr.lookups == nil {
+		ctr.lookups = new(pairLookups)
+	}
+	ctr.vs, ctr.zvs = ctr.lookups.values[:n], ctr.lookups.valid[:n]
+	for start := 0; start < n; start += hashmap.UnitLimit {
+		v, z, err := ctr.itr.Find(ctr.lastIdx+start, min(n-start, hashmap.UnitLimit), ctr.eqCondVecs)
+		if err != nil {
+			return err
+		}
+		copy(ctr.vs[start:], v)
+		copy(ctr.zvs[start:], z)
+	}
+	return nil
+}
+
+// Gather only referenced columns in the same order as probe. The current
+// match has already been popped from sels. Misses reserve output capacity
+// for NULL extension without consuming a generator value.
+func (ctr *container) gatherPairs(row, block, offset int64, capacity int, mp *mpool.MPool) error {
+	for side, cols := range ctr.pairCols {
+		for _, col := range cols {
+			ctr.joinBats[side].Vecs[col].ResetWithSameType()
+		}
+	}
+	// Limit copied string payload across both sides. Always admit the first
+	// pair so a single large value makes progress. A rejected pair has not
+	// advanced the probe cursor and will start the next batch.
+	remaining := min(int64(8*mpool.MB), mpool.MaxAllocationSize())
+	n := 0
+	add := func(block, offset int64) error {
+		pair := outputRow{left: ctr.leftBat, leftRow: row, right: ctr.retainedOutputBatch(block), rightRow: offset}
+		for side, cols := range ctr.pairCols {
+			src, pos := pair.source(int32(side))
+			for _, col := range cols {
+				v := src.Vecs[col]
+				if v.GetType().IsVarlen() {
+					remaining -= vector.VarlenaPayloadSize(v, int(pos))
+				}
+			}
+		}
+		if remaining < 0 && n > 0 {
+			capacity = n
+			return nil
+		}
+		for side, cols := range ctr.pairCols {
+			src, pos := pair.source(int32(side))
+			for _, col := range cols {
+				if err := ctr.joinBats[side].Vecs[col].UnionOne(src.Vecs[col], pos, mp); err != nil {
+					return err
+				}
+			}
+		}
+		n++
+		return nil
+	}
+	if err := add(block, offset); err != nil {
+		return err
+	}
+	sels := ctr.sels
+	for i := ctr.vsIdx; n < capacity; i++ {
+		for _, sel := range sels {
+			if n == capacity {
+				break
+			}
+			if err := add(ctr.locateBuildRow(int64(sel))); err != nil {
+				return err
+			}
+		}
+		if n == capacity || i == len(ctr.vs) {
+			break
+		}
+		row++
+		if ctr.zvs[i] == 0 || ctr.vs[i] == 0 {
+			capacity--
+			sels = nil
+		} else if ctr.probeHashOnPK {
+			if err := add(ctr.locateBuildRow(int64(ctr.vs[i] - 1))); err != nil {
+				return err
+			}
+		} else {
+			sels = ctr.mp.GetSels(ctr.vs[i] - 1)
+		}
+	}
+	ctr.joinBats[0].SetRowCount(n)
+	ctr.joinBats[1].SetRowCount(n)
+	return nil
 }
 
 func (ctr *container) evalNonEqCondition(bat *batch.Batch, row int64, proc *process.Process, idx1, idx2 int64) (bool, error) {

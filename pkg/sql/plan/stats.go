@@ -700,6 +700,9 @@ func calcSelectivityByMinMaxForDecimal(funcName string, min, max float64, expr *
 		}
 
 	case "between", "in_range":
+		if len(fn.Args) < 3 {
+			return 0.1
+		}
 		lit1 := fn.Args[1].GetLit()
 		lit2 := fn.Args[2].GetLit()
 		if lit1 == nil || lit2 == nil {
@@ -715,7 +718,13 @@ func calcSelectivityByMinMaxForDecimal(funcName string, min, max float64, expr *
 		if !ok {
 			return 0.1
 		}
-		ret = (val2 - val1 + 1) / (max - min)
+		var open uint32
+		if funcName == "in_range" && len(fn.Args) == 4 {
+			open = fn.Args[3].GetLit().GetU8Val()
+		}
+		return estimateLiteralRangeSelectivity(min, max, types.T(fn.Args[0].Typ.Id), fn.Args[0].Typ.Scale,
+			selectivityRangeBound{expr: fn.Args[1], value: val1, inclusive: open&1 == 0},
+			selectivityRangeBound{expr: fn.Args[2], value: val2, inclusive: open&2 == 0})
 
 	default:
 		return 0.1
@@ -733,11 +742,20 @@ func calcSelectivityByMinMaxForDecimal(funcName string, min, max float64, expr *
 
 // getDecimalLiteralValue extracts the actual float64 value from a decimal literal using its scale
 func getDecimalLiteralValue(lit *plan.Literal, scale int32) (float64, bool) {
+	if lit == nil {
+		return 0, false
+	}
 	if val64, ok := lit.Value.(*plan.Literal_Decimal64Val); ok {
+		if val64.Decimal64Val == nil {
+			return 0, false
+		}
 		dec64 := types.Decimal64(val64.Decimal64Val.A)
 		return types.Decimal64ToFloat64(dec64, scale), true
 	}
 	if val128, ok := lit.Value.(*plan.Literal_Decimal128Val); ok {
+		if val128.Decimal128Val == nil {
+			return 0, false
+		}
 		dec128 := types.Decimal128{
 			B0_63:   uint64(val128.Decimal128Val.A),
 			B64_127: uint64(val128.Decimal128Val.B),
@@ -766,7 +784,7 @@ func calcSelectivityByMinMax(funcName string, min, max float64, typ types.T, val
 	case "between", "in_range":
 		if val1, ok = getFloat64Value(typ, vals[0]); ok {
 			if val2, ok = getFloat64Value(typ, vals[1]); ok {
-				ret = (val2 - val1 + 1) / (max - min)
+				return estimateIntervalSelectivity(min, max, val1, true, true, val2, true, true)
 			}
 		}
 	default:
@@ -882,7 +900,13 @@ func estimateNonEqualitySelectivity(expr *plan.Expr, funcName string, builder *Q
 	}
 	s := w.GetStats()
 	if colRef != nil && len(literals) > 0 {
-		typ := types.T(s.DataTypeMap[colRef.Name])
+		typeID, hasType := s.DataTypeMap[colRef.Name]
+		minVal, hasMin := s.MinValMap[colRef.Name]
+		maxVal, hasMax := s.MaxValMap[colRef.Name]
+		if !hasType || !hasMin || !hasMax {
+			return 0.1
+		}
+		typ := types.T(typeID)
 
 		switch colFnName {
 		case "":
@@ -890,16 +914,16 @@ func estimateNonEqualitySelectivity(expr *plan.Expr, funcName string, builder *Q
 			// Decimal literals store internal scaled values, need proper conversion
 			if typ == types.T_decimal64 || typ == types.T_decimal128 {
 				return calcSelectivityByMinMaxForDecimal(
-					funcName, s.MinValMap[colRef.Name], s.MaxValMap[colRef.Name], expr)
+					funcName, minVal, maxVal, expr)
 			}
 			return calcSelectivityByMinMax(
-				funcName, s.MinValMap[colRef.Name], s.MaxValMap[colRef.Name], typ, literals)
+				funcName, minVal, maxVal, typ, literals)
 		case "year":
 			switch typ {
 			case types.T_date:
-				minVal := types.Date(s.MinValMap[colRef.Name])
-				maxVal := types.Date(s.MaxValMap[colRef.Name])
-				return calcSelectivityByMinMax(funcName, float64(minVal.Year()), float64(maxVal.Year()), litType, literals)
+				minDate := types.Date(minVal)
+				maxDate := types.Date(maxVal)
+				return calcSelectivityByMinMax(funcName, float64(minDate.Year()), float64(maxDate.Year()), litType, literals)
 			case types.T_datetime:
 				// TODO
 			}
@@ -929,20 +953,7 @@ func estimateExprSelectivity(expr *plan.Expr, builder *QueryBuilder, s *pb.Stats
 		case ">", "<", ">=", "<=", "between", "in_range":
 			ret = estimateNonEqualitySelectivity(expr, funcName, builder)
 		case "and":
-			ret = estimateExprSelectivity(exprImpl.F.Args[0], builder, s)
-			if len(exprImpl.F.Args) == 2 {
-				sel2 := estimateExprSelectivity(exprImpl.F.Args[1], builder, s)
-				if canMergeToBetweenAnd(exprImpl.F.Args[0], exprImpl.F.Args[1]) && (ret+sel2) > 1 {
-					ret = ret + sel2 - 1
-				} else {
-					ret = andSelectivity(ret, sel2)
-				}
-			} else {
-				for i := 1; i < len(exprImpl.F.Args); i++ {
-					sel2 := estimateExprSelectivity(exprImpl.F.Args[i], builder, s)
-					ret = andSelectivity(ret, sel2)
-				}
-			}
+			ret = estimateAndSelectivity(exprImpl.F.Args, builder, s)
 		case "or":
 			ret = estimateExprSelectivity(exprImpl.F.Args[0], builder, s)
 			for i := 1; i < len(exprImpl.F.Args); i++ {
@@ -995,6 +1006,163 @@ func estimateExprSelectivity(expr *plan.Expr, builder *QueryBuilder, s *pb.Stats
 	ret = clampSelectivity(ret, 1)
 	expr.Selectivity = ret
 	return ret
+}
+
+type rangeSelectivityKey struct {
+	relPos    int32
+	colPos    int32
+	colFnName string
+}
+
+// estimateAndSelectivity treats constant ranges on the same column as one
+// interval. Multiplying nested predicates such as x >= 35, x >= 36, x <= 45,
+// x <= 50 counts the same restriction four times and makes estimates depend on
+// the binder's AND-tree shape rather than on the represented interval.
+func estimateAndSelectivity(args []*plan.Expr, builder *QueryBuilder, s *pb.StatsInfo) float64 {
+	conjuncts := make([]*plan.Expr, 0, len(args))
+	for _, arg := range args {
+		flattenAndConjuncts(arg, &conjuncts)
+	}
+	groups := make([][]*plan.Expr, 0)
+	groupByKey := make(map[rangeSelectivityKey]int)
+	groupForConjunct := make([]int, len(conjuncts))
+	for i := range groupForConjunct {
+		groupForConjunct[i] = -1
+	}
+	for i, conjunct := range conjuncts {
+		key, ok := rangeSelectivityGroupKey(conjunct)
+		if !ok {
+			continue
+		}
+		groupIndex, exists := groupByKey[key]
+		if !exists {
+			groupIndex = len(groups)
+			groupByKey[key] = groupIndex
+			groups = append(groups, nil)
+		}
+		groups[groupIndex] = append(groups[groupIndex], conjunct)
+		groupForConjunct[i] = groupIndex
+	}
+
+	ret := 1.0
+	emitted := make([]bool, len(groups))
+	for i, conjunct := range conjuncts {
+		groupIndex := groupForConjunct[i]
+		if groupIndex < 0 || len(groups[groupIndex]) == 1 {
+			ret = andSelectivity(ret, estimateExprSelectivity(conjunct, builder, s))
+			continue
+		}
+		if emitted[groupIndex] {
+			continue
+		}
+		emitted[groupIndex] = true
+		groupSelectivity, ok := estimateConjunctiveRangeSelectivity(
+			groups[groupIndex], builder)
+		if !ok {
+			for _, grouped := range groups[groupIndex] {
+				ret = andSelectivity(ret, estimateExprSelectivity(grouped, builder, s))
+			}
+			continue
+		}
+		ret = andSelectivity(ret, groupSelectivity)
+	}
+	return ret
+}
+
+func flattenAndConjuncts(expr *plan.Expr, result *[]*plan.Expr) {
+	if fn := expr.GetF(); fn != nil && fn.Func.ObjName == "and" {
+		for _, arg := range fn.Args {
+			flattenAndConjuncts(arg, result)
+		}
+		return
+	}
+	*result = append(*result, expr)
+}
+
+func rangeSelectivityGroupKey(expr *plan.Expr) (rangeSelectivityKey, bool) {
+	fn := expr.GetF()
+	if fn == nil {
+		return rangeSelectivityKey{}, false
+	}
+	switch fn.Func.ObjName {
+	case ">", ">=", "<", "<=", "between":
+	default:
+		return rangeSelectivityKey{}, false
+	}
+	col, _, literals, colFnName, hasDynamicParam := extractColRefAndLiteralsInFilter(expr)
+	if col == nil || hasDynamicParam || len(literals) == 0 {
+		return rangeSelectivityKey{}, false
+	}
+	for _, literal := range literals {
+		if literal == nil {
+			return rangeSelectivityKey{}, false
+		}
+	}
+	return rangeSelectivityKey{
+		relPos: col.RelPos, colPos: col.ColPos, colFnName: colFnName,
+	}, true
+}
+
+func estimateConjunctiveRangeSelectivity(
+	exprs []*plan.Expr,
+	builder *QueryBuilder,
+) (float64, bool) {
+	if len(exprs) == 0 {
+		return 0, false
+	}
+	col, litType, _, colFnName, _ := extractColRefAndLiteralsInFilter(exprs[0])
+	if col == nil {
+		return 0, false
+	}
+	w := builder.getStatsInfoByCol(col)
+	if w == nil || w.GetStats() == nil {
+		return 0, false
+	}
+	stats := w.GetStats()
+	typeID, hasType := stats.DataTypeMap[col.Name]
+	minValue, hasMin := stats.MinValMap[col.Name]
+	maxValue, hasMax := stats.MaxValMap[col.Name]
+	if !hasType || !hasMin || !hasMax || maxValue < minValue {
+		return 0, false
+	}
+	typ := types.T(typeID)
+	if colFnName == "year" {
+		if typ != types.T_date {
+			return 0, false
+		}
+		minValue = float64(types.Date(minValue).Year())
+		maxValue = float64(types.Date(maxValue).Year())
+		typ = litType
+	}
+
+	var lower, upper selectivityRangeBound
+	for _, expr := range exprs {
+		fn := expr.GetF()
+		if fn == nil {
+			return 0, false
+		}
+		value, ok := rangeLiteralAsFloat64(fn.Args[1], typ)
+		if !ok {
+			return 0, false
+		}
+		first := selectivityRangeBound{expr: fn.Args[1], value: value, inclusive: true}
+		switch fn.Func.ObjName {
+		case ">", ">=":
+			first.inclusive = fn.Func.ObjName == ">="
+			lower = tighterSelectivityBound(lower, first, 1)
+		case "<", "<=":
+			first.inclusive = fn.Func.ObjName == "<="
+			upper = tighterSelectivityBound(upper, first, -1)
+		case "between":
+			value, ok := rangeLiteralAsFloat64(fn.Args[2], typ)
+			if !ok {
+				return 0, false
+			}
+			lower = tighterSelectivityBound(lower, first, 1)
+			upper = tighterSelectivityBound(upper, selectivityRangeBound{expr: fn.Args[2], value: value, inclusive: true}, -1)
+		}
+	}
+	return estimateLiteralRangeSelectivity(minValue, maxValue, typ, exprs[0].GetF().Args[0].Typ.Scale, lower, upper), true
 }
 
 func estimateFilterWeight(expr *plan.Expr, w float64) float64 {
@@ -1050,15 +1218,258 @@ func estimateFilterWeight(expr *plan.Expr, w float64) float64 {
 	return w
 }
 
+func rangeLiteralAsFloat64(expr *plan.Expr, typ types.T) (float64, bool) {
+	literal := expr.GetLit()
+	if literal == nil {
+		return 0, false
+	}
+	if typ == types.T_decimal64 || typ == types.T_decimal128 {
+		return getDecimalLiteralValue(literal, expr.Typ.Scale)
+	}
+	return getFloat64Value(typ, literal)
+}
+
+type selectivityRangeBound struct {
+	expr      *plan.Expr
+	value     float64
+	inclusive bool
+}
+
+func tighterSelectivityBound(current, candidate selectivityRangeBound, direction int) selectivityRangeBound {
+	if current.expr == nil {
+		return candidate
+	}
+	order := compareSelectivityBounds(candidate, current)
+	if order == direction || order == 0 && !candidate.inclusive {
+		return candidate
+	}
+	return current
+}
+
+func estimateLiteralRangeSelectivity(minValue, maxValue float64, typ types.T, scale int32, lower, upper selectivityRangeBound) float64 {
+	if lower.expr != nil && upper.expr != nil {
+		order := compareSelectivityBounds(lower, upper)
+		if order > 0 || order == 0 && (!lower.inclusive || !upper.inclusive) {
+			return 1e-8
+		}
+		// An ordered interval can project to one point or round across itself
+		// when the decimal literals have different scales.
+		if lower.value >= upper.value {
+			lower.value, upper.value = upper.value, lower.value
+			lower.inclusive, upper.inclusive = true, true
+		}
+	}
+	return estimateIntervalSelectivity(minValue, maxValue,
+		lower.value, lower.expr != nil, inclusiveAtStatsBoundary(typ, scale, lower, maxValue),
+		upper.value, upper.expr != nil, inclusiveAtStatsBoundary(typ, scale, upper, minValue))
+}
+
+func inclusiveAtStatsBoundary(typ types.T, scale int32, bound selectivityRangeBound, edge float64) bool {
+	if bound.expr == nil || bound.inclusive || bound.value != edge {
+		return bound.inclusive
+	}
+	// Statistics retain only the projected value. A tie at an open bound
+	// can still contain qualifying values when the projection can round.
+	switch typ {
+	case types.T_decimal64, types.T_decimal128:
+		// Below this magnitude at the finer of the two decimal scales,
+		// one decimal step exceeds the rounding error from conversion
+		// and scaling on both sides of the comparison.
+		return math.Abs(edge)*math.Pow10(int(max(scale, bound.expr.Typ.Scale))) >= 1<<50
+	case types.T_int64, types.T_uint64, types.T_time, types.T_datetime, types.T_timestamp:
+		return math.Abs(edge) >= 1<<53
+	default:
+		return false
+	}
+}
+
+func estimateIntervalSelectivity(
+	minValue, maxValue float64,
+	lower float64, hasLower, lowerInclusive bool,
+	upper float64, hasUpper, upperInclusive bool,
+) float64 {
+	if maxValue < minValue {
+		return 0.1
+	}
+	if hasLower && lower < minValue {
+		lower = minValue
+		lowerInclusive = true
+	}
+	if hasUpper && upper > maxValue {
+		upper = maxValue
+		upperInclusive = true
+	}
+	if (hasLower && (lower > maxValue || lower == maxValue && !lowerInclusive)) ||
+		(hasUpper && (upper < minValue || upper == minValue && !upperInclusive)) ||
+		(hasLower && hasUpper &&
+			(lower > upper || lower == upper && (!lowerInclusive || !upperInclusive))) {
+		return 0.00000001
+	}
+	if maxValue == minValue {
+		return 1
+	}
+	span := maxValue - minValue
+	selectivity := 1.0
+	switch {
+	case hasLower && hasUpper:
+		selectivity = (upper - lower + 1) / span
+	case hasLower:
+		selectivity = (maxValue - lower + 1) / span
+	case hasUpper:
+		selectivity = (upper - minValue + 1) / span
+	}
+	return clampSelectivity(selectivity, 0.1)
+}
+
+func exactDecimal128Literal(expr *plan.Expr) (types.Decimal128, int32, bool) {
+	lit := expr.GetLit()
+	if lit == nil {
+		return types.Decimal128{}, 0, false
+	}
+	switch v := lit.Value.(type) {
+	case *plan.Literal_Decimal64Val:
+		if v.Decimal64Val == nil {
+			return types.Decimal128{}, 0, false
+		}
+		return types.Decimal128FromDecimal64(types.Decimal64(v.Decimal64Val.A), expr.Typ.Scale), expr.Typ.Scale, true
+	case *plan.Literal_Decimal128Val:
+		if v.Decimal128Val == nil {
+			return types.Decimal128{}, 0, false
+		}
+		return types.Decimal128{
+			B0_63:   uint64(v.Decimal128Val.A),
+			B64_127: uint64(v.Decimal128Val.B),
+		}, expr.Typ.Scale, true
+	}
+	return types.Decimal128{}, 0, false
+}
+
+// estimateScanFilterBlockSelectivity returns the scan estimate and the
+// original estimate used to decide whether to retain the pruning predicate.
+// The caller has checked zonemap support for the entire tree.
+func estimateScanFilterBlockSelectivity(expr *plan.Expr, tableDef *plan.TableDef, s *pb.StatsInfo, builder *QueryBuilder) (scan, pruning float64) {
+	col := extractColRefInFilter(expr)
+	pruning = estimateColumnBlockSelectivity(expr, tableDef, s, col)
+	fn := expr.GetF().GetFunc().GetObjName()
+	if pruning >= 1 || fn != "and" && fn != "or" {
+		return pruning, pruning
+	}
+	if col == nil || tableDef == nil || col.ColPos < 0 || int(col.ColPos) >= len(tableDef.Cols) {
+		return pruning, pruning
+	}
+	colName := tableDef.Cols[col.ColPos].Name
+	// Row selectivity is already a useful proxy for blocks on ordered data.
+	if GetSortOrder(tableDef, col.ColPos) >= 0 || getOverlap(s, colName) < overlapThreshold/3 ||
+		!exprOnlyReferencesColumns(expr, col.RelPos, map[int32]struct{}{col.ColPos: {}}) {
+		return pruning, pruning
+	}
+	return max(pruning, estimateScanBranchBlockSelectivity(expr, colName, s, builder)), pruning
+}
+
+// Branches share one column and one zonemap capability check. Compose their
+// estimates without reclassifying the subtrees or recomputing Boolean row estimates.
+func estimateScanBranchBlockSelectivity(expr *plan.Expr, colName string, s *pb.StatsInfo, builder *QueryBuilder) float64 {
+	fn := expr.GetF()
+	op := fn.GetFunc().GetObjName()
+	switch op {
+	case "and":
+		selectivity := 1.0
+		for _, arg := range fn.Args {
+			selectivity = min(selectivity, estimateScanBranchBlockSelectivity(arg, colName, s, builder))
+		}
+		return selectivity
+	case "or":
+		selectivity := 0.0
+		for _, arg := range fn.Args {
+			selectivity += estimateScanBranchBlockSelectivity(arg, colName, s, builder)
+			if selectivity >= 1 {
+				return 1
+			}
+		}
+		return selectivity
+	}
+	if extractColRefInFilter(expr) == nil {
+		return 1
+	}
+	sel := estimateExprSelectivity(expr, builder, s)
+	if op == "between" || op == "in_range" {
+		sel = rangeScanBoundSelectivity(fn, s, colName, sel)
+	}
+	return calcBlockSelectivityUsingShuffleRangeWithSel(s, colName, expr, sel)
+}
+
+// A block intersects [lo, hi] if blockMax >= lo and blockMin <= hi.
+// Use the more selective bound, just as for the explicit conjunction.
+func rangeScanBoundSelectivity(fn *plan.Function, s *pb.StatsInfo, colName string, fallback float64) float64 {
+	if s == nil || len(fn.Args) < 3 || fn.Args[0].GetCol() == nil {
+		return fallback
+	}
+	minValue, hasMin := s.MinValMap[colName]
+	maxValue, hasMax := s.MaxValMap[colName]
+	typ := types.T(fn.Args[0].Typ.Id)
+	lo, hasLo := rangeLiteralAsFloat64(fn.Args[1], typ)
+	hi, hasHi := rangeLiteralAsFloat64(fn.Args[2], typ)
+	if !hasMin || !hasMax || maxValue < minValue || !hasLo || !hasHi || lo > hi {
+		return fallback
+	}
+	var open uint32
+	if len(fn.Args) == 4 {
+		open = fn.Args[3].GetLit().GetU8Val()
+	}
+	lower := selectivityRangeBound{expr: fn.Args[1], value: lo, inclusive: open&1 == 0}
+	upper := selectivityRangeBound{expr: fn.Args[2], value: hi, inclusive: open&2 == 0}
+	if lo == hi && compareSelectivityBounds(lower, upper) >= 0 {
+		return fallback
+	}
+	lowerSel := estimateLiteralRangeSelectivity(minValue, maxValue, typ, fn.Args[0].Typ.Scale, lower, selectivityRangeBound{})
+	upperSel := estimateLiteralRangeSelectivity(minValue, maxValue, typ, fn.Args[0].Typ.Scale, selectivityRangeBound{}, upper)
+	return min(lowerSel, upperSel)
+}
+
+func compareSelectivityBounds(lo, hi selectivityRangeBound) int {
+	if l, ls, ok := exactDecimal128Literal(lo.expr); ok {
+		if r, rs, ok := exactDecimal128Literal(hi.expr); ok {
+			return types.CompareDecimal128WithScale(l, r, ls, rs)
+		}
+	}
+	order := cmp.Compare(lo.value, hi.value)
+	if order != 0 {
+		return order
+	}
+	// These literal types can have distinct values with the same float64
+	// representation. The callers decode both in the same column domain.
+	rhs := hi.expr.GetLit()
+	switch lhs := lo.expr.GetLit().Value.(type) {
+	case *plan.Literal_I64Val:
+		return cmp.Compare(lhs.I64Val, rhs.GetI64Val())
+	case *plan.Literal_U64Val:
+		return cmp.Compare(lhs.U64Val, rhs.GetU64Val())
+	case *plan.Literal_Timeval:
+		return cmp.Compare(lhs.Timeval, rhs.GetTimeval())
+	case *plan.Literal_Datetimeval:
+		return cmp.Compare(lhs.Datetimeval, rhs.GetDatetimeval())
+	case *plan.Literal_Timestampval:
+		return cmp.Compare(lhs.Timestampval, rhs.GetTimestampval())
+	}
+	return order
+}
+
 // harsh estimate of block selectivity, will improve it in the future
 func estimateFilterBlockSelectivity(ctx context.Context, expr *plan.Expr, tableDef *plan.TableDef, s *pb.StatsInfo) float64 {
 	if !ExprIsZonemappable(ctx, expr) {
 		return 1
 	}
-	col := extractColRefInFilter(expr)
+	return estimateColumnBlockSelectivity(expr, tableDef, s, extractColRefInFilter(expr))
+}
+
+func estimateColumnBlockSelectivity(expr *plan.Expr, tableDef *plan.TableDef, s *pb.StatsInfo, col *plan.ColRef) float64 {
 	if col != nil {
+		colName := col.Name
+		if tableDef != nil && col.ColPos >= 0 && int(col.ColPos) < len(tableDef.Cols) {
+			colName = tableDef.Cols[col.ColPos].Name
+		}
 		sortOrder := GetSortOrder(tableDef, col.ColPos)
-		blocksel := calcBlockSelectivityUsingShuffleRange(s, col.Name, expr)
+		blocksel := calcBlockSelectivityUsingShuffleRangeWithSel(s, colName, expr, expr.Selectivity)
 		switch sortOrder {
 		case 0:
 			blocksel = math.Min(blocksel, 0.2)
@@ -1377,9 +1788,8 @@ func ReCalcNodeStats(nodeID int32, builder *QueryBuilder, recursive bool, leafNo
 	case plan.Node_FILTER:
 		node.Stats.Cost = childStats.Cost
 		node.Stats.BlockNum = childStats.BlockNum
-		if _, boundToRowImage := builder.dmlRowFilters[nodeID]; boundToRowImage {
-			// Every input row can pass write validation. Size the downstream
-			// operators for that case, including when IGNORE can skip a row.
+		if _, boundToInput := builder.rowBoundFilters[nodeID]; boundToInput {
+			// Any input row can pass. Size downstream operators for that case.
 			node.Stats.Outcnt = childStats.Outcnt
 			node.Stats.Selectivity = 1
 			break
@@ -1727,6 +2137,21 @@ func isSimpleZoneMapFilter(expr *plan.Expr) bool {
 	return true
 }
 
+func isCoveredUniqueOrRangeResidual(builder *QueryBuilder, node *plan.Node, filterIdx int) bool {
+	if builder == nil || node == nil || filterIdx <= 0 || filterIdx >= len(node.FilterList) ||
+		!node.IndexScanInfo.IsIndexScan || !node.IndexScanInfo.IsUnique || len(node.IndexScanInfo.Parts) != 1 {
+		return false
+	}
+	lead := node.FilterList[0]
+	filter := node.FilterList[filterIdx]
+	if lead == nil || lead.GetF() == nil || lead.GetF().Func == nil || lead.GetF().Func.ObjName != "or" ||
+		filter == nil || filter.GetF() == nil || filter.GetF().Func == nil || filter.GetF().Func.ObjName != "or" {
+		return false
+	}
+	candidate, _, ok := builder.indexOrRangeCandidate(filter)
+	return ok && exprStructuralEqual(lead, candidate)
+}
+
 func calcScanStats(node *plan.Node, builder *QueryBuilder) *plan.Stats {
 	if int(node.NodeId) < len(builder.ctxByNode) {
 		if ctx := builder.ctxByNode[node.NodeId]; ctx != nil && ctx.publishedView != nil {
@@ -1773,25 +2198,40 @@ func calcScanStats(node *plan.Node, builder *QueryBuilder) *plan.Stats {
 	}
 
 	var blockExprList []*plan.Expr
+	var coveredResiduals map[int]struct{}
+	ctx := builder.GetContext()
 	for i := range node.FilterList {
 		filter := node.FilterList[i]
-		currentBlockSel := 1.0
-		if s != nil {
-			filter.Selectivity = estimateExprSelectivity(filter, builder, s)
-			filter.Selectivity = builder.tightenIndexedEquality(node, filter, s.TableCnt)
-			currentBlockSel = estimateFilterBlockSelectivity(builder.GetContext(), filter, node.TableDef, s)
+		if isCoveredUniqueOrRangeResidual(builder, node, i) {
+			// Keep the exact SQL OR residual for execution on the covering scan,
+			// but do not double-count it in block selectivity, cost, or row stats
+			// because FilterList[0] already accounts for the same range union.
+			filter.Selectivity = 1
+			if coveredResiduals == nil {
+				coveredResiduals = make(map[int]struct{})
+			}
+			coveredResiduals[i] = struct{}{}
+			continue
 		}
 		// overlap/选择率是成本估算，不是普通列缺少可用块统计的证明。
 		// 简单比较和索引表过滤仍下推；其余表达式保留既有成本策略。
 		// 所有过滤仍须通过 ZoneMap 语义安全检查。
 		admit := isSimpleZoneMapFilter(filter) || strings.HasPrefix(node.TableDef.Name, catalog.IndexTableNamePrefix)
+		zonemappable := (s != nil || (hint != 2 && admit)) && ExprIsZonemappable(ctx, filter)
+		currentBlockSel, pruningSel := 1.0, 1.0
 		if s != nil {
-			admit = admit || hint == 1 || currentBlockSel < 1
+			filter.Selectivity = estimateExprSelectivity(filter, builder, s)
+			filter.Selectivity = builder.tightenIndexedEquality(node, filter, s.TableCnt)
+			if zonemappable {
+				currentBlockSel, pruningSel = estimateScanFilterBlockSelectivity(filter, node.TableDef, s, builder)
+			}
 		}
-		if hint != 2 && admit &&
-			ExprIsZonemappable(builder.GetContext(), filter) {
+		if s != nil {
+			admit = admit || hint == 1 || pruningSel < 1
+		}
+		if hint != 2 && admit && zonemappable {
 			copyOfExpr := DeepCopyExpr(filter)
-			copyOfExpr.Selectivity = currentBlockSel
+			copyOfExpr.Selectivity = pruningSel
 			blockExprList = append(blockExprList, copyOfExpr)
 		}
 		blockSel = andSelectivity(blockSel, currentBlockSel)
@@ -1803,7 +2243,17 @@ func calcScanStats(node *plan.Node, builder *QueryBuilder) *plan.Stats {
 	}
 	stats := new(plan.Stats)
 	stats.TableCnt = s.TableCnt
-	stats.Selectivity = estimateExprSelectivity(colexec.RewriteFilterExprList(indexScanSelectivityFilters(node)), builder, s)
+	selFilters := indexScanSelectivityFilters(node)
+	if len(coveredResiduals) > 0 {
+		filtered := make([]*plan.Expr, 0, len(node.FilterList)-len(coveredResiduals))
+		for i, filter := range node.FilterList {
+			if _, skip := coveredResiduals[i]; !skip {
+				filtered = append(filtered, filter)
+			}
+		}
+		selFilters = filtered
+	}
+	stats.Selectivity = estimateExprSelectivity(colexec.RewriteFilterExprList(selFilters), builder, s)
 	stats.Outcnt = stats.Selectivity * stats.TableCnt
 	stats.Cost = stats.TableCnt * blockSel
 	stats.BlockNum = int32(float64(s.BlockNumber)*blockSel) + 1
@@ -2552,7 +3002,10 @@ func getOverlap(s *pb.StatsInfo, colname string) float64 {
 }
 
 func calcBlockSelectivityUsingShuffleRange(s *pb.StatsInfo, colname string, expr *plan.Expr) float64 {
-	sel := expr.Selectivity
+	return calcBlockSelectivityUsingShuffleRangeWithSel(s, colname, expr, expr.Selectivity)
+}
+
+func calcBlockSelectivityUsingShuffleRangeWithSel(s *pb.StatsInfo, colname string, expr *plan.Expr, sel float64) float64 {
 	if fn := expr.GetF(); fn != nil {
 		switch fn.Func.ObjName {
 		case "isnull", "is_null", "prefix_eq", "prefix_in", "prefix_between", "prefix_in_range": //special handle

@@ -57,10 +57,10 @@ func (f *failOnceObjectDelete) Delete(ctx context.Context, paths ...string) erro
 
 func TestLocalInsertObjectsHandoffAndRetry(t *testing.T) {
 	ctx := t.Context()
-	disk, err := fileservice.NewLocalFS(ctx, "shared", t.TempDir(), fileservice.DisabledCacheConfig, nil)
+	mem, err := fileservice.NewMemoryFS("shared", fileservice.DisabledCacheConfig, nil)
 	require.NoError(t, err)
-	defer disk.Close(context.Background())
-	fs := &failOnceObjectDelete{FileService: disk, fail: true}
+	defer mem.Close(context.Background())
+	fs := &failOnceObjectDelete{FileService: mem, fail: true}
 	workerCtx, stopWorker := context.WithCancel(ctx)
 	stopWorker()
 	registry := NewLocalInsertObjectRegistry(workerCtx, fs, 2)
@@ -105,13 +105,14 @@ func TestLocalInsertObjectsHandoffAndRetry(t *testing.T) {
 
 func TestLocalInsertObjectsTimeoutDoesNotStarveOtherDeletes(t *testing.T) {
 	ctx := t.Context()
-	blocked, healthy := objectio.MockObjectName(), objectio.MockObjectName()
+	const blocked = "retained/object-name"
+	healthy := objectio.MockObjectName()
 	attempt, cancel := context.WithCancel(ctx)
 	defer cancel()
-	fs := &blockedObjectDelete{blocked: blocked.String(), cancel: cancel}
+	fs := &blockedObjectDelete{blocked: blocked, cancel: cancel}
 	registry := NewLocalInsertObjectRegistry(ctx, fs, 2)
 	// Start with the timed-out delete first and exercise the collector directly.
-	registry.garbage.PushBack(*blocked.ObjectId())
+	registry.garbage.PushBack(blocked)
 	registry.garbage.PushBack(*healthy.ObjectId())
 	registry.used = registry.garbage.Len()
 	require.Equal(t, 2, registry.collect(attempt))
@@ -120,12 +121,14 @@ func TestLocalInsertObjectsTimeoutDoesNotStarveOtherDeletes(t *testing.T) {
 	fs.cancel = nextCancel
 	require.Equal(t, 1, registry.collect(nextAttempt))
 	require.Equal(t, []string{healthy.String()}, fs.deleted)
+	require.Equal(t, 1, registry.used)
+	require.Equal(t, blocked, registry.garbage.Front().Value)
 }
 
 func TestLocalInsertObjectsCloseDrainsFinishedWriters(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	fs, err := fileservice.NewLocalFS(ctx, "shared", t.TempDir(), fileservice.DisabledCacheConfig, nil)
+	fs, err := fileservice.NewMemoryFS("shared", fileservice.DisabledCacheConfig, nil)
 	require.NoError(t, err)
 	defer fs.Close(context.Background())
 	registry := NewLocalInsertObjectRegistry(ctx, fs, 1)

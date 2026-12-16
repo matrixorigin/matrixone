@@ -16,6 +16,8 @@ package readutil
 
 import (
 	"context"
+	"reflect"
+	"sync"
 	"time"
 
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
@@ -138,48 +140,26 @@ func FilterObjects(
 			threshold = time.Second * 10
 		}
 	}
-	onObject := func(objStats *objectio.ObjectStats, isCommitted bool) (err error) {
-		if err = context.Cause(ctx); err != nil {
-			return
-		}
-		// Only the local workspace enumerates uncommitted objects; remote CNs cannot take ownership.
-		if isCommitted && plan2.ShouldSkipObjByShuffle(rangesParam.Rsp, objStats) {
-			return
+	// Loading each candidate object's metadata before moving to the next one
+	// serializes cache misses. Keep the I/O batch small, then apply the shared
+	// zonemap evaluators and append blocks in object order.
+	const metadataBatchSize = 16
+	type pendingObject struct {
+		stats objectio.ObjectStats
+		meta  objectio.ObjectMeta
+		bf    objectio.BloomFilter
+		miss  bool
+	}
+	var pending []pendingObject
+	canCancel := ctx.Done() != nil
+	consume := func(objStats *objectio.ObjectStats, meta objectio.ObjectMeta, bf objectio.BloomFilter) (err error) {
+		if canCancel && ctx.Err() != nil {
+			return context.Cause(ctx)
 		}
 		var ok bool
-		totalBlocks += int(objStats.BlkCnt())
-		if fastFilterOp != nil {
-			fastFilterTotal++
-			if ok, err = fastFilterOp(objStats); err != nil || !ok {
-				fastFilterHit++
-				return
-			}
-		}
-
-		if metaPrefetcher != nil && time.Since(start) > threshold {
-			// stop sending new request to prefetch if it was received
-			if received := metaPrefetcher(ctx); received {
-				metaPrefetcher = nil
-			}
-		}
-
-		var (
-			meta objectio.ObjectMeta
-			bf   objectio.BloomFilter
-		)
-		if loadOp != nil {
-			loadHit++
-			if meta, bf, err = loadOp(
-				ctx, objStats, meta, bf,
-			); err != nil {
-				return
-			}
-		}
 		if objectFilterOp != nil {
 			objectFilterTotal++
-			if ok, err = objectFilterOp(
-				meta, bf,
-			); err != nil || !ok {
+			if ok, err = objectFilterOp(meta, bf); err != nil || !ok {
 				objectFilterHit++
 				return
 			}
@@ -211,19 +191,15 @@ func FilterObjects(
 			var blkMeta objectio.BlockObject
 			if dataMeta != nil && blockFilterOp != nil {
 				blockFilterTotal++
-				var (
-					quickBreak, ok2 bool
-				)
+				var quickBreak, ok2 bool
 				blkMeta = dataMeta.GetBlockMeta(uint32(pos))
 				if quickBreak, ok2, err = blockFilterOp(pos, blkMeta, bf); err != nil {
 					return
 				}
-				// skip the following block checks
 				if quickBreak {
 					blockFilterHit++
 					break
 				}
-				// skip this block
 				if !ok2 {
 					blockFilterHit++
 					continue
@@ -235,8 +211,175 @@ func FilterObjects(
 				return
 			}
 		}
+		return nil
+	}
+	isContextOnlyErr := func(err error, causes ...error) bool {
+		matchesCauseDirectly := func(e error) bool {
+			if e == context.Canceled || e == context.DeadlineExceeded {
+				return true
+			}
+			ev := reflect.ValueOf(e)
+			for _, c := range causes {
+				if c == nil {
+					continue
+				}
+				cv := reflect.ValueOf(c)
+				if ev.Type() != cv.Type() {
+					continue
+				}
+				if ev.Comparable() && cv.Comparable() {
+					if e == c {
+						return true
+					}
+				} else if reflect.DeepEqual(ev.Interface(), cv.Interface()) {
+					return true
+				}
+			}
+			return false
+		}
+		var check func(error) bool
+		check = func(e error) bool {
+			if e == nil {
+				return false
+			}
+			if matchesCauseDirectly(e) {
+				return true
+			}
+			if multi, ok := e.(interface{ Unwrap() []error }); ok {
+				errs := multi.Unwrap()
+				if len(errs) == 0 {
+					return false
+				}
+				for _, sub := range errs {
+					if !check(sub) {
+						return false
+					}
+				}
+				return true
+			}
+			if single, ok := e.(interface{ Unwrap() error }); ok {
+				if inner := single.Unwrap(); inner != nil {
+					return check(inner)
+				}
+			}
+			return false
+		}
+		return check(err)
+	}
+	flush := func() error {
+		if len(pending) == 0 {
+			return nil
+		}
+		if err := context.Cause(ctx); err != nil {
+			return err
+		}
+		if loadOp != nil {
+			loadHit += len(pending)
+			batchCtx, cancel := context.WithCancel(ctx)
+			var wg sync.WaitGroup
+			var errMu sync.Mutex
+			var firstStorageErr error
+			var firstCancelErr error
+			loadMiss := func(item *pendingObject) (err error) {
+				// Query recovery cannot catch a panic in a metadata worker.
+				defer func() {
+					if failure := recover(); failure != nil {
+						err = moerr.ConvertPanicError(batchCtx, failure)
+					}
+				}()
+				item.meta, item.bf, err = loadOp(batchCtx, &item.stats, item.meta, item.bf, false)
+				return err
+			}
+			for i := range pending {
+				item := &pending[i]
+				if !item.miss {
+					continue
+				}
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					if loadErr := loadMiss(item); loadErr != nil {
+						errMu.Lock()
+						if isContextOnlyErr(loadErr, context.Cause(ctx), context.Cause(batchCtx)) {
+							if firstCancelErr == nil {
+								firstCancelErr = loadErr
+							}
+						} else if firstStorageErr == nil {
+							firstStorageErr = loadErr
+						}
+						errMu.Unlock()
+						cancel()
+					}
+				}()
+			}
+			wg.Wait()
+			cancel()
+			if firstStorageErr != nil {
+				return firstStorageErr
+			}
+			if cause := context.Cause(ctx); cause != nil {
+				return cause
+			}
+			if firstCancelErr != nil {
+				return firstCancelErr
+			}
+		}
+		for i := range pending {
+			item := &pending[i]
+			if err := consume(&item.stats, item.meta, item.bf); err != nil {
+				return err
+			}
+			pending[i] = pendingObject{}
+		}
+		pending = pending[:0]
+		return nil
+	}
+	onObject := func(objStats *objectio.ObjectStats, isCommitted bool) (err error) {
+		if canCancel && ctx.Err() != nil {
+			return context.Cause(ctx)
+		}
+		// Only the local workspace enumerates uncommitted objects; remote CNs cannot take ownership.
+		if isCommitted && plan2.ShouldSkipObjByShuffle(rangesParam.Rsp, objStats) {
+			return
+		}
+		var ok bool
+		totalBlocks += int(objStats.BlkCnt())
+		if fastFilterOp != nil {
+			fastFilterTotal++
+			if ok, err = fastFilterOp(objStats); err != nil || !ok {
+				fastFilterHit++
+				return
+			}
+		}
 
-		return
+		if metaPrefetcher != nil && time.Since(start) > threshold {
+			// stop sending new request to prefetch if it was received
+			if received := metaPrefetcher(ctx); received {
+				metaPrefetcher = nil
+			}
+		}
+
+		if loadOp == nil {
+			return consume(objStats, nil, nil)
+		}
+		meta, bf, err := loadOp(ctx, objStats, nil, nil, true)
+		if err == nil && len(pending) == 0 {
+			loadHit++
+			return consume(objStats, meta, bf)
+		}
+		if err != nil && err != errMetadataCacheMiss {
+			return err
+		}
+		// A completed hit behind a miss must wait for that miss to preserve
+		// iterator order. Only misses start workers when the batch flushes.
+		if pending == nil {
+			pending = make([]pendingObject, 0, metadataBatchSize)
+		}
+		pending = append(pending, pendingObject{stats: *objStats, meta: meta, bf: bf, miss: err != nil})
+		if len(pending) == metadataBatchSize {
+			return flush()
+		}
+		return nil
 	}
 	err = ForeachObjectsExecute(
 		onObject,
@@ -244,6 +387,12 @@ func FilterObjects(
 		uncommittedObjects,
 		extraCommittedObjects,
 	)
+	if err == nil {
+		err = flush()
+	}
+	if err == nil && canCancel && ctx.Err() != nil {
+		err = context.Cause(ctx)
+	}
 	return
 }
 

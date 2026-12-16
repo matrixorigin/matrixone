@@ -160,22 +160,37 @@ func checkSrcOpsWithDst(srcRoot vm.Operator, dstRoot vm.Operator) bool {
 	return true
 }
 
-func TestLogtailWatermarkProjectionStaysOnCoordinator(t *testing.T) {
+func TestSessionProjectionStaysOnCoordinator(t *testing.T) {
 	c := NewMockCompile(t)
 	c.addr = "coordinator:6001"
 	c.anal = &AnalyzeModule{curNodeIdx: 1, isFirst: true}
-	expr := &plan.Expr{Expr: &plan.Expr_F{F: &plan.Function{
-		Func: &plan.ObjectRef{Obj: function.EncodeOverloadID(function.MO_LOGTAIL_APPLIED_TIME, 0)},
-	}}}
-	node := &plan.Node{ProjectList: []*plan.Expr{expr}}
-	scan := table_scan.NewArgument()
-	worker := &Scope{Magic: Remote, Proc: c.proc, NodeInfo: engine.Node{Addr: "worker:6001", Mcpu: 1}, RootOp: scan}
+	for _, id := range []int32{function.MO_LOGTAIL_APPLIED_TIME, function.NEXTVAL, function.SETVAL, function.CURRVAL, function.LASTVAL} {
+		expr := &plan.Expr{Expr: &plan.Expr_F{F: &plan.Function{
+			Func: &plan.ObjectRef{Obj: function.EncodeOverloadID(id, 0)},
+		}}}
+		node := &plan.Node{ProjectList: []*plan.Expr{expr}}
+		scan := table_scan.NewArgument()
+		worker := &Scope{Magic: Remote, Proc: c.proc, NodeInfo: engine.Node{Addr: "worker:6001", Mcpu: 1}, RootOp: scan}
 
-	out := c.compileProjection(node, []*Scope{worker})
-	require.Len(t, out, 1)
-	require.True(t, c.scopesRunOnCoordinator(out))
-	require.IsType(t, &projection.Projection{}, out[0].RootOp)
-	require.Nil(t, scan.ProjectList, "the remote scan must not evaluate the watermark")
+		out := c.compileProjection(node, []*Scope{worker})
+		require.Len(t, out, 1)
+		require.True(t, c.scopesRunOnCoordinator(out), "function %d", id)
+		require.IsType(t, &projection.Projection{}, out[0].RootOp)
+		require.Nil(t, scan.ProjectList, "the remote scan must not evaluate function %d", id)
+	}
+}
+
+func TestShuffleCannotRedistributeSequenceEvaluation(t *testing.T) {
+	c := newCompileForShuffleGroupTest(t)
+	node, _ := newShuffleGroupTestNodes(4)
+	require.True(t, c.canCompileShuffleGroup(node))
+
+	// The group still has a valid shuffle key, but a second key requires
+	// the coordinator even when the sequence call is nested.
+	key := makeBuiltinExpr(function.ISNULL)
+	key.GetF().Args = []*plan.Expr{makeBuiltinExpr(function.NEXTVAL)}
+	node.GroupBy = append(node.GroupBy, key)
+	require.False(t, c.canCompileShuffleGroup(node))
 }
 
 func TestCompileProjectionUserLevelLockRunsOnCoordinator(t *testing.T) {
@@ -524,6 +539,37 @@ func TestScopeResetKeepsReusableRelationHandle(t *testing.T) {
 	require.NoError(t, s.Reset(NewMockCompile(t)))
 	require.Nil(t, s.DataSource.R)
 	require.Same(t, rel, s.DataSource.Rel)
+}
+
+func TestScopeSmallExtentReadsOnlyForTPLockingSelect(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		execType   plan2.ExecType
+		stmt       plan.Query_StatementType
+		lock, want bool
+	}{
+		{"TP locking select", plan2.ExecTypeTP, plan.Query_SELECT, true, true},
+		{"TP plain select", plan2.ExecTypeTP, plan.Query_SELECT, false, false},
+		{"AP locking select", plan2.ExecTypeAP_ONECN, plan.Query_SELECT, true, false},
+		{"TP DML", plan2.ExecTypeTP, plan.Query_UPDATE, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			proc := testutil.NewProcess(t)
+			proc.BuildPipelineContext(t.Context())
+			c := &Compile{proc: proc, execType: tc.execType, needLockMeta: tc.lock,
+				pn: &plan.Plan{Plan: &plan.Plan_Query{Query: &plan.Query{StmtType: tc.stmt}}}}
+			scan := table_scan.NewArgument()
+			scan.PreferSmallExtentReads = !tc.want
+			called := false
+			reader := &mockReaderForParallelOrderBy{onRead: func() {
+				called = true
+				require.Equal(t, tc.want, scan.PreferSmallExtentReads)
+			}}
+			scope := &Scope{Proc: proc, RootOp: scan, DataSource: &Source{R: reader}}
+			require.NoError(t, scope.Run(c))
+			require.True(t, called)
+		})
+	}
 }
 
 func TestPreparedScopeRunReleasesCompletedReader(t *testing.T) {
@@ -1000,6 +1046,35 @@ func TestCompileExternValueScan(t *testing.T) {
 	require.NoError(t, checkScopeWithExpectedList(rs[0], []vm.OpType{vm.External}))
 }
 
+func TestCompileLegacyEmptyResultScan(t *testing.T) {
+	c := NewMockCompile(t)
+	c.anal = &AnalyzeModule{qry: &plan.Query{}}
+	c.proc.SetResolveVariableFunc(func(name string, _, _ bool) (any, error) {
+		if name == "sql_mode" {
+			return "", nil
+		}
+		return nil, nil
+	})
+	node := &plan.Node{
+		NodeType:   plan.Node_EXTERNAL_SCAN,
+		ExternScan: &plan.ExternScan{Type: int32(plan.ExternType_RESULT_SCAN)},
+		TableDef:   &plan.TableDef{TableType: "query_result", Createsql: `{"Filepath":""}`},
+	}
+	scopes, err := c.compileExternScan(node)
+	require.NoError(t, err)
+	require.Len(t, scopes, 1)
+	scope := scopes[0]
+	t.Cleanup(func() {
+		scope.RootOp.Free(scope.Proc, false, nil)
+		scope.release()
+	})
+	require.NoError(t, checkScopeWithExpectedList(scope, []vm.OpType{vm.ValueScan}))
+	require.NoError(t, scope.RootOp.Prepare(scope.Proc))
+	result, err := scope.RootOp.Call(scope.Proc)
+	require.NoError(t, err)
+	require.Nil(t, result.Batch, "an empty saved result has no input file or rows")
+}
+
 func TestCompileExternScanParallelWrite(t *testing.T) {
 	testCompile := NewMockCompile(t)
 	testCompile.cnList = engine.Nodes{engine.Node{Addr: "cn1:6001", Mcpu: 4}, engine.Node{Addr: "cn2:6001", Mcpu: 4}}
@@ -1343,6 +1418,17 @@ func TestCompileExternScanParallelReadWrite(t *testing.T) {
 	fileSize = []int64{int64(colexec.WriteS3Threshold) * 3}
 	_, err = testCompile.compileExternScanParallelReadWrite(n, param, []string{filePath}, fileSize, false)
 	require.NoError(t, err)
+
+	// A custom line prefix prevents a safe byte split. Non-strict mode
+	// must schedule the one surviving range even when three were requested.
+	jsonParam := *param
+	jsonParam.Format = tree.JSONLINE
+	jsonParam.Tail = &tree.TailParameter{Lines: &tree.Lines{StartingBy: "record:"}}
+	jsonParam.Parallel = true
+	scopes, err := testCompile.compileExternScanParallelReadWrite(n, &jsonParam, []string{filePath}, fileSize, true)
+	require.NoError(t, err)
+	require.Len(t, scopes, 1)
+	require.Equal(t, 1, scopes[0].NodeInfo.Mcpu)
 
 	// Compressed files should not be split for parallel read.
 	gzPath := fmt.Sprintf("%s/../../../test/distributed/resources/load_data/parallel_1.txt.gz", GetFilePath())

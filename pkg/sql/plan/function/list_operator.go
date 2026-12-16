@@ -1722,6 +1722,9 @@ var supportedOperators = []FuncNew{
 		layout:     BINARY_ARITHMETIC_OPERATOR,
 		checkFn: func(overloads []overload, inputs []types.Type) checkResult {
 			if len(inputs) == 2 {
+				if isMixedUnsignedInteger(inputs[0], inputs[1]) {
+					return newCheckResultWithCast(2, integerDomainOperands(inputs))
+				}
 				has, t1, t2 := fixedTypeCastRule1(inputs[0], inputs[1])
 				if has {
 					if plusOperatorSupportsVectorScalar(t1, t2) {
@@ -1788,6 +1791,15 @@ var supportedOperators = []FuncNew{
 					return plusFnVectorScalar
 				},
 			},
+			{
+				overloadId: 2,
+				retType: func(parameters []types.Type) types.Type {
+					return types.New(types.T_uint64, 64, -1)
+				},
+				newOp: func() executeLogicOfOverload {
+					return mixedUnsignedPlusFn
+				},
+			},
 		},
 	},
 
@@ -1799,6 +1811,9 @@ var supportedOperators = []FuncNew{
 		layout:     BINARY_ARITHMETIC_OPERATOR,
 		checkFn: func(overloads []overload, inputs []types.Type) checkResult {
 			if len(inputs) == 2 {
+				if isMixedUnsignedInteger(inputs[0], inputs[1]) {
+					return newCheckResultWithCast(2, integerDomainOperands(inputs))
+				}
 				has, t1, t2 := fixedTypeCastRule1(inputs[0], inputs[1])
 				if has {
 					if minusOperatorSupportsVectorScalar(t1, t2) {
@@ -1863,6 +1878,24 @@ var supportedOperators = []FuncNew{
 					return minusFnVectorScalar
 				},
 			},
+			{
+				overloadId: 2,
+				retType: func(parameters []types.Type) types.Type {
+					return types.New(types.T_uint64, 64, -1)
+				},
+				newOp: func() executeLogicOfOverload {
+					return mixedUnsignedMinusFn
+				},
+			},
+			{
+				overloadId: 3,
+				retType: func(parameters []types.Type) types.Type {
+					return types.New(types.T_int64, 64, -1)
+				},
+				newOp: func() executeLogicOfOverload {
+					return signedUnsignedMinusFn
+				},
+			},
 		},
 	},
 
@@ -1874,6 +1907,9 @@ var supportedOperators = []FuncNew{
 		layout:     BINARY_ARITHMETIC_OPERATOR,
 		checkFn: func(overloads []overload, inputs []types.Type) checkResult {
 			if len(inputs) == 2 {
+				if isMixedUnsignedInteger(inputs[0], inputs[1]) {
+					return newCheckResultWithCast(2, integerDomainOperands(inputs))
+				}
 				has, t1, t2 := fixedTypeCastRule1(inputs[0], inputs[1])
 				if has {
 					// Multiply-specific: when coercion promotes intN×D64 to
@@ -1962,6 +1998,15 @@ var supportedOperators = []FuncNew{
 				},
 				newOp: func() executeLogicOfOverload {
 					return multiFnVectorScalar
+				},
+			},
+			{
+				overloadId: 2,
+				retType: func(parameters []types.Type) types.Type {
+					return types.New(types.T_uint64, 64, -1)
+				},
+				newOp: func() executeLogicOfOverload {
+					return mixedUnsignedMultiFn
 				},
 			},
 		},
@@ -2445,6 +2490,36 @@ var supportedOperators = []FuncNew{
 				},
 				newOp: func() executeLogicOfOverload {
 					return operatorUnaryTilde[uint64]
+				},
+			},
+			{
+				overloadId: 8,
+				args:       []types.T{types.T_binary},
+				retType: func(parameters []types.Type) types.Type {
+					return bitwiseBinaryScalarResultType(parameters[0])
+				},
+				newOp: func() executeLogicOfOverload {
+					return operatorOpBitwiseBinaryNotFn
+				},
+			},
+			{
+				overloadId: 9,
+				args:       []types.T{types.T_varbinary},
+				retType: func(parameters []types.Type) types.Type {
+					return bitwiseBinaryScalarResultType(parameters[0])
+				},
+				newOp: func() executeLogicOfOverload {
+					return operatorOpBitwiseBinaryNotFn
+				},
+			},
+			{
+				overloadId: 10,
+				args:       []types.T{types.T_blob},
+				retType: func(parameters []types.Type) types.Type {
+					return bitwiseBinaryScalarResultType(parameters[0])
+				},
+				newOp: func() executeLogicOfOverload {
+					return operatorOpBitwiseBinaryNotFn
 				},
 			},
 		},
@@ -3309,7 +3384,7 @@ var supportedOperators = []FuncNew{
 		functionId: OP_BIT_SHIFT_LEFT,
 		class:      plan.Function_STRICT,
 		layout:     COMPARISON_OPERATOR,
-		checkFn:    fixedTypeMatch,
+		checkFn:    bitShiftTypeMatch,
 
 		Overloads: []overload{
 			{
@@ -3340,6 +3415,66 @@ var supportedOperators = []FuncNew{
 				retType:    func(parameters []types.Type) types.Type { return types.T_uint64.ToType() },
 				newOp:      func() executeLogicOfOverload { return operatorOpBitShiftLeftInt64Uint64Fn },
 			},
+			{
+				overloadId: 4,
+				args:       []types.T{types.T_binary, types.T_int64},
+				retType: func(parameters []types.Type) types.Type {
+					return bitwiseBinaryScalarResultType(parameters[0])
+				},
+				newOp: func() executeLogicOfOverload {
+					return operatorOpBitShiftLeftBinaryInt64Fn
+				},
+			},
+			{
+				overloadId: 5,
+				args:       []types.T{types.T_binary, types.T_uint64},
+				retType: func(parameters []types.Type) types.Type {
+					return bitwiseBinaryScalarResultType(parameters[0])
+				},
+				newOp: func() executeLogicOfOverload {
+					return operatorOpBitShiftLeftBinaryUint64Fn
+				},
+			},
+			{
+				overloadId: 6,
+				args:       []types.T{types.T_varbinary, types.T_int64},
+				retType: func(parameters []types.Type) types.Type {
+					return bitwiseBinaryScalarResultType(parameters[0])
+				},
+				newOp: func() executeLogicOfOverload {
+					return operatorOpBitShiftLeftBinaryInt64Fn
+				},
+			},
+			{
+				overloadId: 7,
+				args:       []types.T{types.T_varbinary, types.T_uint64},
+				retType: func(parameters []types.Type) types.Type {
+					return bitwiseBinaryScalarResultType(parameters[0])
+				},
+				newOp: func() executeLogicOfOverload {
+					return operatorOpBitShiftLeftBinaryUint64Fn
+				},
+			},
+			{
+				overloadId: 8,
+				args:       []types.T{types.T_blob, types.T_int64},
+				retType: func(parameters []types.Type) types.Type {
+					return bitwiseBinaryScalarResultType(parameters[0])
+				},
+				newOp: func() executeLogicOfOverload {
+					return operatorOpBitShiftLeftBinaryInt64Fn
+				},
+			},
+			{
+				overloadId: 9,
+				args:       []types.T{types.T_blob, types.T_uint64},
+				retType: func(parameters []types.Type) types.Type {
+					return bitwiseBinaryScalarResultType(parameters[0])
+				},
+				newOp: func() executeLogicOfOverload {
+					return operatorOpBitShiftLeftBinaryUint64Fn
+				},
+			},
 		},
 	},
 
@@ -3348,7 +3483,7 @@ var supportedOperators = []FuncNew{
 		functionId: OP_BIT_SHIFT_RIGHT,
 		class:      plan.Function_STRICT,
 		layout:     COMPARISON_OPERATOR,
-		checkFn:    fixedTypeMatch,
+		checkFn:    bitShiftTypeMatch,
 
 		Overloads: []overload{
 			{
@@ -3378,6 +3513,66 @@ var supportedOperators = []FuncNew{
 				args:       []types.T{types.T_int64, types.T_uint64},
 				retType:    func(parameters []types.Type) types.Type { return types.T_uint64.ToType() },
 				newOp:      func() executeLogicOfOverload { return operatorOpBitShiftRightInt64Uint64Fn },
+			},
+			{
+				overloadId: 4,
+				args:       []types.T{types.T_binary, types.T_int64},
+				retType: func(parameters []types.Type) types.Type {
+					return bitwiseBinaryScalarResultType(parameters[0])
+				},
+				newOp: func() executeLogicOfOverload {
+					return operatorOpBitShiftRightBinaryInt64Fn
+				},
+			},
+			{
+				overloadId: 5,
+				args:       []types.T{types.T_binary, types.T_uint64},
+				retType: func(parameters []types.Type) types.Type {
+					return bitwiseBinaryScalarResultType(parameters[0])
+				},
+				newOp: func() executeLogicOfOverload {
+					return operatorOpBitShiftRightBinaryUint64Fn
+				},
+			},
+			{
+				overloadId: 6,
+				args:       []types.T{types.T_varbinary, types.T_int64},
+				retType: func(parameters []types.Type) types.Type {
+					return bitwiseBinaryScalarResultType(parameters[0])
+				},
+				newOp: func() executeLogicOfOverload {
+					return operatorOpBitShiftRightBinaryInt64Fn
+				},
+			},
+			{
+				overloadId: 7,
+				args:       []types.T{types.T_varbinary, types.T_uint64},
+				retType: func(parameters []types.Type) types.Type {
+					return bitwiseBinaryScalarResultType(parameters[0])
+				},
+				newOp: func() executeLogicOfOverload {
+					return operatorOpBitShiftRightBinaryUint64Fn
+				},
+			},
+			{
+				overloadId: 8,
+				args:       []types.T{types.T_blob, types.T_int64},
+				retType: func(parameters []types.Type) types.Type {
+					return bitwiseBinaryScalarResultType(parameters[0])
+				},
+				newOp: func() executeLogicOfOverload {
+					return operatorOpBitShiftRightBinaryInt64Fn
+				},
+			},
+			{
+				overloadId: 9,
+				args:       []types.T{types.T_blob, types.T_uint64},
+				retType: func(parameters []types.Type) types.Type {
+					return bitwiseBinaryScalarResultType(parameters[0])
+				},
+				newOp: func() executeLogicOfOverload {
+					return operatorOpBitShiftRightBinaryUint64Fn
+				},
 			},
 		},
 	},

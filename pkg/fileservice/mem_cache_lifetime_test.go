@@ -21,8 +21,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
-	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/common/malloc"
 	"github.com/matrixorigin/matrixone/pkg/fileservice/fscache"
 	"github.com/stretchr/testify/require"
 )
@@ -120,30 +120,30 @@ func TestMemCacheConcurrentBufferLifetime(t *testing.T) {
 	}
 }
 
-// Only data that still holds a reservation is charged under the reservation lock: a Set of
-// other data does not wait for it.
-func TestMemCacheSetTakesReservationLockOnlyForReservedData(t *testing.T) {
+// Reserved data is charged in Used ahead of Set, claimed without double-counting when
+// cached, and returned to Used if released without being cached.
+func TestMemCacheReservationAccountsInUsedAndClaimsOnSet(t *testing.T) {
 	ctx := context.Background()
 	cache := NewMemCache(fscache.ConstCapacity(1<<20), nil, nil, "")
 	defer cache.Close(ctx)
-	cache.capacityMu.Lock()
-	done := make(chan error, 1)
-	go func() {
-		_, err := cache.cache.Set(ctx, fscache.CacheKey{Path: "plain", Sz: 3}, NewBytes([]byte("abc")), fscache.ReadVersion{})
-		done <- err
-	}()
-	select {
-	case err := <-done:
-		require.NoError(t, err)
-	case <-time.After(5 * time.Second):
-		t.Fatal("a Set of data without a reservation waited for the reservation lock")
-	}
-	cache.capacityMu.Unlock()
 
 	reserved := cache.AllocateCacheData(ctx, 3)
-	require.True(t, reserved.(*Bytes).CacheReservationPending())
+	backing := reserved.(*Bytes).BackingSize()
+	require.Equal(t, backing, reserved.(*Bytes).CacheReservationBytes())
+	require.Equal(t, backing, cache.cache.Used())
+	require.Equal(t, backing, cache.reservedBytes.Load())
+
 	_, err := cache.cache.Set(ctx, fscache.CacheKey{Path: "reserved", Sz: 3}, reserved, fscache.ReadVersion{})
 	require.NoError(t, err)
-	require.False(t, reserved.(*Bytes).CacheReservationPending(), "caching commits the reservation")
+	require.Zero(t, reserved.(*Bytes).CacheReservationBytes(), "caching claims the reservation")
+	require.Equal(t, backing, cache.cache.Used(), "claiming does not double-count Used")
+	require.Zero(t, cache.reservedBytes.Load())
 	reserved.Release()
+
+	// Uninserted reserved data returns its bytes to Used once released (with DoNotReuse).
+	uninserted := cache.AllocateCacheDataWithHint(ctx, 3, malloc.DoNotReuse)
+	require.Equal(t, 2*backing, cache.cache.Used())
+	uninserted.Release()
+	require.Equal(t, backing, cache.cache.Used())
+	require.Zero(t, cache.reservedBytes.Load())
 }
