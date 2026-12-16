@@ -118,7 +118,6 @@ func (lp *localLockTableProxy) lock(
 	w := v.add(
 		lp.serviceID,
 		txn,
-		cb,
 		lp.hasRemoteHolderLocked(key),
 		lp.logger)
 	if w != nil {
@@ -135,7 +134,6 @@ func (lp *localLockTableProxy) lock(
 			options,
 			func(r pb.Result, e error) {
 				lp.mu.Lock()
-				defer lp.mu.Unlock()
 				if e == nil {
 					lp.mu.currentHolder[key] = v.txns[0].txnID
 				} else {
@@ -143,6 +141,11 @@ func (lp *localLockTableProxy) lock(
 					delete(lp.mu.holders, key)
 				}
 				v.done(r, e, lp.logger)
+				lp.mu.Unlock()
+
+				// A forwarded callback can release and reacquire txn.Lock.
+				// Complete the batch first, outside callers' lock ordering.
+				cb(r, e)
 			})
 		return
 	}
@@ -439,7 +442,6 @@ type sharedOps struct {
 	result   pb.Result
 	txns     []*activeTxn
 	waiters  []*waiter
-	cbs      []func(pb.Result, error)
 }
 
 func (s *sharedOps) done(
@@ -448,11 +450,9 @@ func (s *sharedOps) done(
 	logger *log.MOLogger,
 ) {
 	kept := 0
-	for idx, cb := range s.cbs {
+	for idx, w := range s.waiters {
 		retain := err == nil
-		if idx == 0 && cb != nil {
-			cb(r, err)
-		} else if s.waiters[idx] != nil {
+		if w != nil {
 			waiterErr := err
 			// A shared operation's leader may be fenced while other transactions
 			// remain valid. The fence applies to every call by the leader's transaction.
@@ -462,7 +462,7 @@ func (s *sharedOps) done(
 			}
 			// Cancellation may win before the waiting goroutine can
 			// reacquire its transaction mutex to unlink itself.
-			if !s.waiters[idx].notify(notifyValue{err: waiterErr}, logger) {
+			if !w.notify(notifyValue{err: waiterErr}, logger) {
 				retain = false
 			}
 		}
@@ -470,12 +470,10 @@ func (s *sharedOps) done(
 			s.txns[kept] = s.txns[idx]
 			kept++
 		}
-		s.cbs[idx] = nil
 		s.waiters[idx] = nil
 	}
 	clear(s.txns[kept:])
 	s.txns = s.txns[:kept]
-	s.cbs = s.cbs[:kept]
 	s.waiters = s.waiters[:kept]
 	if err == nil {
 		s.result = r
@@ -504,7 +502,6 @@ func (s *sharedOps) lastExcept(txn *activeTxn) ([]byte, bool) {
 func (s *sharedOps) add(
 	serviceID string,
 	txn *activeTxn,
-	cb func(pb.Result, error),
 	hasHolder bool,
 	logger *log.MOLogger,
 ) *waiter {
@@ -513,17 +510,9 @@ func (s *sharedOps) add(
 		v := txn.toWaitTxn(serviceID, true)
 		w = acquireWaiter(v, "share ops add", logger)
 		w.setStatus(blocking)
-		// The waiting goroutine owns its callback. sharedOps.done only publishes
-		// the first remote result through the waiter, so completion and caller
-		// cancellation have one waiter-status linearization point.
-		cb = nil
-	}
-	if hasHolder {
-		cb = nil
 	}
 
 	s.txns = append(s.txns, txn)
-	s.cbs = append(s.cbs, cb)
 	s.waiters = append(s.waiters, w)
 	return w
 }
@@ -531,7 +520,6 @@ func (s *sharedOps) add(
 func (s *sharedOps) remove(txn *activeTxn) bool {
 	found := false
 	newTxns := s.txns[:0]
-	newCbs := s.cbs[:0]
 	newWaiters := s.waiters[:0]
 	for idx, v := range s.txns {
 		if v != txn {
@@ -540,14 +528,12 @@ func (s *sharedOps) remove(txn *activeTxn) bool {
 			}
 			newTxns = append(newTxns, v)
 			newWaiters = append(newWaiters, s.waiters[idx])
-			newCbs = append(newCbs, s.cbs[idx])
 		} else {
 			found = true
 		}
 	}
 	s.txns = newTxns
 	s.waiters = newWaiters
-	s.cbs = newCbs
 	return found
 }
 
@@ -570,5 +556,4 @@ func (s *sharedOps) rollbackRegistration(txn *activeTxn, representative bool) bo
 func (s *sharedOps) removeAt(i int) {
 	s.txns = slices.Delete(s.txns, i, i+1)
 	s.waiters = slices.Delete(s.waiters, i, i+1)
-	s.cbs = slices.Delete(s.cbs, i, i+1)
 }

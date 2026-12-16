@@ -141,6 +141,7 @@ func TestProxySharedLockFollowers(t *testing.T) {
 				rows := [][]byte{[]byte("row")}
 				ctx, stop := context.WithTimeout(t.Context(), 5*time.Second)
 				var wg sync.WaitGroup
+				followerDone := make(chan struct{})
 				start := func(ctx context.Context, id string, budget time.Duration) (*activeTxn, <-chan error) {
 					txn := newActiveTxn([]byte(id), id, newFixedSlicePool(4), "")
 					t.Cleanup(func() { reuse.Free(txn, nil) })
@@ -155,6 +156,18 @@ func TestProxySharedLockFollowers(t *testing.T) {
 						var result error
 						calls := 0
 						proxy.lock(ctx, txn, rows, opts, func(_ pb.Result, err error) {
+							// A forwarded leader can block during its success recheck.
+							// Followers must be able to finish while it is blocked.
+							if id == "survivor" {
+								close(followerDone)
+							}
+							if id == "leader" && err == nil {
+								select {
+								case <-followerDone:
+								case <-ctx.Done():
+									t.Error("leader callback blocked the follower")
+								}
+							}
 							calls++
 							result = err
 						})
@@ -256,7 +269,6 @@ func TestProxySharedLock(t *testing.T) {
 			require.Equal(t, ltp.mu.currentHolder[string(rows[0])], txn2)
 			require.Equal(t, 1, len(ltp.mu.holders[string(rows[0])].txns))
 			require.Equal(t, ltp.mu.holders[string(rows[0])].txns[0].txnID, txn2)
-			require.True(t, ltp.mu.holders[string(rows[0])].cbs[0] == nil)
 			require.True(t, ltp.mu.holders[string(rows[0])].waiters[0] == nil)
 
 			_, err = s2.Lock(ctx, tableID, rows, txn3, option)
@@ -265,7 +277,6 @@ func TestProxySharedLock(t *testing.T) {
 			require.Equal(t, ltp.mu.currentHolder[string(rows[0])], txn2)
 			require.Equal(t, 2, len(ltp.mu.holders[string(rows[0])].txns))
 			require.Equal(t, ltp.mu.holders[string(rows[0])].txns[1].txnID, txn3)
-			require.True(t, ltp.mu.holders[string(rows[0])].cbs[1] == nil)
 			require.True(t, ltp.mu.holders[string(rows[0])].waiters[1] == nil)
 
 			_, err = s2.Lock(ctx, tableID, rows, txn4, option)
@@ -274,7 +285,6 @@ func TestProxySharedLock(t *testing.T) {
 			require.Equal(t, ltp.mu.currentHolder[string(rows[0])], txn2)
 			require.Equal(t, 3, len(ltp.mu.holders[string(rows[0])].txns))
 			require.Equal(t, ltp.mu.holders[string(rows[0])].txns[2].txnID, txn4)
-			require.True(t, ltp.mu.holders[string(rows[0])].cbs[2] == nil)
 			require.True(t, ltp.mu.holders[string(rows[0])].waiters[2] == nil)
 
 			// require.NoError(t, s2.Unlock(ctx, txn2, timestamp.Timestamp{}))
@@ -1150,8 +1160,8 @@ func TestProxySharedCompletionSkipsCanceledDuplicate(t *testing.T) {
 		logger := getLogger("")
 		txn := &activeTxn{txnID: []byte("same")}
 		ops := &sharedOps{}
-		ops.add("local", txn, nil, false, logger)
-		w := ops.add("local", txn, nil, false, logger)
+		ops.add("local", txn, false, logger)
+		w := ops.add("local", txn, false, logger)
 		defer w.close("test", logger)
 		ctx, cancel := context.WithCancel(t.Context())
 		cancel()
@@ -1160,6 +1170,5 @@ func TestProxySharedCompletionSkipsCanceledDuplicate(t *testing.T) {
 		require.Len(t, ops.txns, 1)
 		require.Same(t, txn, ops.txns[0])
 		require.Len(t, ops.waiters, 1)
-		require.Len(t, ops.cbs, 1)
 	})
 }

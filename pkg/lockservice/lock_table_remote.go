@@ -279,8 +279,14 @@ func (l *remoteLockTable) lock(
 	// Preserve the leader's intent on a terminal fence. Its own transaction
 	// must still be fenced when the new binding is published.
 	if rejected && !moerr.IsFencedTxnLockRejected(err) {
-		if txn.rejectRemoteAttempt(l) || ownerChanged {
-			// A concurrent publisher already refreshed the route.
+		pending := txn.rejectRemoteAttempt(l)
+		// Retire the attempt even when the caller canceled during backend
+		// selection. A route change must not replace the caller's error.
+		if !enqueued && ctx.Err() != nil {
+			cb(pb.Result{}, ctx.Err())
+			return
+		}
+		if pending || ownerChanged {
 			if err == nil {
 				releaseResponse(resp)
 			}
