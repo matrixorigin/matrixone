@@ -1,0 +1,19 @@
+drop database if exists issue34755;
+create database issue34755;
+use issue34755;
+create table l (id int);
+create table r (id int primary key);
+insert into l values (1);
+insert into r values (1);
+create sequence s as bigint start with 1;
+select cast(nextval('s') as signed) as n
+from l left join (select id from r where nextval('s') = '1') rr on l.id = rr.id;
+➤ n[-5,64,0]  𝄀
+2
+select last_seq_num, is_called from s;
+➤ last_seq_num[-5,64,0]  ¦  is_called[-7,1,0]  𝄀
+2  ¦  1
+select l.id
+from l left join (select id from r where nextval('missing_s') = '1') rr on l.id = rr.id;
+no such table issue34755.missing_s
+drop database issue34755;

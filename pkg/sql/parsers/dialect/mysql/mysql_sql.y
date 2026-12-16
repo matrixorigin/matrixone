@@ -1036,7 +1036,7 @@ func makeWindowSpec(refName *tree.CStr, partitionBy tree.Exprs, orderBy tree.Ord
 %type <str> equal_opt column_keyword_opt
 %type <str> as_opt_id name_string
 %type <cstr> ident as_name_opt db_name_ident ident_or_end
-%type <str> table_alias explain_sym prepare_sym deallocate_sym stmt_name reset_sym
+%type <str> table_alias unpivot_alias explain_sym prepare_sym deallocate_sym stmt_name reset_sym
 %type <unresolvedObjectName> unresolved_object_name table_column_name
 %type <unresolvedObjectName> table_name_unresolved
 %type <comparisionExpr> like_opt
@@ -1244,6 +1244,7 @@ func makeWindowSpec(refName *tree.CStr, partitionBy tree.Exprs, orderBy tree.Ord
 // boundary so existing generated lexer constants remain stable.
 %token <str> SERIAL
 %token <str> FLUSH
+%token UNPIVOT
 %type<tableLock> table_lock_elem
 %type<tableLocks> table_lock_list
 %type<tableLockType> table_lock_type
@@ -1621,6 +1622,8 @@ snapshot_object_opt:
         $$ = tree.ObjectInfo{
             SLevel: spLevel,
             ObjName: tree.Identifier($2.Compare() + "." + $3.Compare()),
+            DatabaseName: tree.Identifier($2.Compare()),
+            TableName: tree.Identifier($3.Compare()),
         }
     }
 |   TABLE ident ident FROM ident PUBLICATION ident
@@ -1631,6 +1634,8 @@ snapshot_object_opt:
         $$ = tree.ObjectInfo{
             SLevel: spLevel,
             ObjName: tree.Identifier($2.Compare() + "." + $3.Compare()),
+            DatabaseName: tree.Identifier($2.Compare()),
+            TableName: tree.Identifier($3.Compare()),
             AccountName: tree.Identifier($5.Compare()),
             PubName: tree.Identifier($7.Compare()),
         }
@@ -8990,6 +8995,26 @@ table_factor:
 	{
 		$$ = $2
 	}
+|   table_factor UNPIVOT '(' ident FOR ident IN '(' column_list ')' ')' unpivot_alias
+    {
+        $$ = &tree.UnpivotTableExpr{
+            Source: $1,
+            Value: tree.Identifier($4.Origin()),
+            Name: tree.Identifier($6.Origin()),
+            Columns: $9,
+            Alias: tree.Identifier($12),
+        }
+    }
+
+unpivot_alias:
+    ident
+    {
+        $$ = yylex.(*Lexer).GetDbOrTblName($1.Origin())
+    }
+|   AS ident
+    {
+        $$ = yylex.(*Lexer).GetDbOrTblName($2.Origin())
+    }
 
 table_subquery:
     // The scanner returns ID when OFFSET is an implicit alias. A real OFFSET

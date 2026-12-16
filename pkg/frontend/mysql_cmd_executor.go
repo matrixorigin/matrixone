@@ -6173,8 +6173,10 @@ func executeStmtWithWorkspace(ses FeSession,
 	//special BEGIN,COMMIT,ROLLBACK
 	beginStmt := false
 	implicitCommitBefore := execCtx.implicitCommitBefore
+	txnUnlockWait := execCtx.txnUnlockWait
 	execCtx.txnOpt.Close()
 	execCtx.txnOpt.implicitCommitBefore = implicitCommitBefore
+	execCtx.txnOpt.txnUnlockWait = txnUnlockWait
 	effectiveStmt := execCtx.effectiveTxnStatement
 	effectiveDefaultDatabase := execCtx.effectiveTxnDefaultDatabase
 	if effectiveStmt == nil {
