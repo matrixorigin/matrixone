@@ -5820,30 +5820,11 @@ func (builder *QueryBuilder) initInsertReplaceStmt(bindCtx *BindContext, astRows
 		//ifInsertFromUniqueColMap = make(map[string]bool)
 
 	case *tree.ParenSelect:
-		// A parenthesized source that owns no WITH keeps the historical
-		// behavior of binding only the paren body: the base never passed
-		// the enclosing node's own clause set through this call, so the
-		// outer wrapper's LIMIT/ORDER BY stay as unapplied as they always
-		// were (the upstream separators insert every inner row for both
-		// outer LIMIT 0 and LIMIT 1). A source whose paren body actually
-		// carries WITH keeps the completed-source binding: its enclosing
-		// node holds the lexical scope and any wrapper clauses that the
-		// newly accepted parenthesized WITH body owns.
-		// The enclosing source node is the statement-level owner the grammar
-		// attaches WITH to; a root WITH preceding the parenthesized body
-		// must keep the complete statement. When no level owns WITH, the
-		// historical nested binding remains: exactly the paren body, with
-		// its own lexical owners intact and the bare enclosing wrapper -
-		// whose clause set the old call never applied - discarded.
-		if rowsForInsert.With != nil {
-			astSelect = rowsForInsert
-		} else if body := selectImpl.Select; body != nil {
-			// The immediate parenthesized child owns the WITH here or owns no
-			// WITH at all: either way the child is the whole DML source, and the
-			// bare enclosing wrapper's trailing pagination - the limit the old
-			// call never applied - is historically ignored, never a second page.
-			astSelect = body
-		} else {
+		// Keep the node that owns the source's WITH or INSERT pagination.
+		// REPLACE retains its existing choice of source scope.
+		astSelect = selectImpl.Select
+		insertPagination := !isReplace && (len(rowsForInsert.OrderBy) > 0 || rowsForInsert.Limit != nil)
+		if rowsForInsert.With != nil || insertPagination || astSelect == nil {
 			astSelect = rowsForInsert
 		}
 

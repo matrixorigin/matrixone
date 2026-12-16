@@ -28,6 +28,61 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestInsertParenthesizedSourcePagination(t *testing.T) {
+	runSQLIntegration(t, func(c embed.Cluster) {
+		ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
+		defer cancel()
+		cn, err := c.GetCNService(0)
+		require.NoError(t, err)
+		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
+		require.NoError(t, err)
+		defer db.Close()
+		const target = "insert_source_pagination.dst"
+		execSQLRequire(t, ctx, db, "create database insert_source_pagination")
+		defer cleanupSQLIntegration(t, cn, "drop database insert_source_pagination")
+		execSQLRequire(t, ctx, db, "create table "+target+"(i int)")
+		const source = "(select 2 as i union all select 1 union all select 3)"
+		for _, tc := range []struct {
+			query string
+			want  []string
+		}{
+			{source + " limit 0", nil},
+			{source + " order by i limit 1", []string{"1"}},
+			{source + " order by i desc limit 1", []string{"3"}},
+			{source + " order by i limit 1 offset 1", []string{"2"}},
+			{"(select 2 as i union all select 1 order by i) limit 1", []string{"1"}},
+			{"(with s as (select 2 as i union all select 1) select i from s) order by i limit 1", []string{"1"}},
+			// A keyless ON DUPLICATE KEY UPDATE routes through the legacy INSERT planner.
+			{source + " order by i limit 1 offset 1 on duplicate key update i = 0", []string{"2"}},
+			{"with s as (select 1 as i) (select i from s) on duplicate key update i = 0", []string{"1"}},
+			{"with s as (select 2 as i union all select 1) (select i from s) order by i limit 1 on duplicate key update i = 0", []string{"1"}},
+		} {
+			t.Run(tc.query, func(t *testing.T) {
+				execSQLRequire(t, ctx, db, "truncate table "+target)
+				result, err := db.ExecContext(ctx, "insert into "+target+" "+tc.query)
+				require.NoError(t, err)
+				affected, err := result.RowsAffected()
+				require.NoError(t, err)
+				require.EqualValues(t, len(tc.want), affected)
+				rows, err := db.QueryContext(ctx, "select i from "+target+" order by i")
+				require.NoError(t, err)
+				require.Equal(t, tc.want, readWindowNullRows(t, rows))
+			})
+		}
+		// An ORDER BY without LIMIT still has to resolve its column, and
+		// duplicate bounds are rejected just as in an ordinary SELECT.
+		execSQLRequire(t, ctx, db, "truncate table "+target)
+		_, err = db.ExecContext(ctx, "insert into "+target+" "+source+" order by missing_sort_column")
+		require.ErrorContains(t, err, "missing_sort_column")
+		const duplicate = "(select 1 union all select 2 limit 2) limit 0"
+		_, err = db.ExecContext(ctx, "insert into "+target+" "+duplicate)
+		require.ErrorContains(t, err, "multiple LIMIT clauses")
+		var count int
+		require.NoError(t, db.QueryRowContext(ctx, "select count(*) from "+target).Scan(&count))
+		require.Zero(t, count)
+	})
+}
+
 func TestSetOperationExternalColumnPruning(t *testing.T) {
 	runSQLIntegration(t, func(c embed.Cluster) {
 		ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)

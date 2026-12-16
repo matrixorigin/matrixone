@@ -560,6 +560,9 @@ func initInsertStmt(builder *QueryBuilder, bindCtx *BindContext, stmt *tree.Inse
 
 	case *tree.ParenSelect:
 		astSlt = slt.Select
+		if stmt.Rows.With != nil || len(stmt.Rows.OrderBy) > 0 || stmt.Rows.Limit != nil {
+			astSlt = stmt.Rows
+		}
 
 		subCtx := NewBindContext(builder, bindCtx)
 		subCtx.numericProjectionTypes = insertProjectionTypes(insertColumns, tableDef, builder.isInsertIgnore)
