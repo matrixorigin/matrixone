@@ -1150,6 +1150,7 @@ func TestMarkedAccountRestorePreflightsBeforeDestructiveWorkBelowCapability(t *t
 			bh.init()
 			cdcSQL := fmt.Sprintf("select attname from mo_catalog.mo_columns {MO_TS = %d} where account_id = 0 and att_database = 'mo_catalog' and att_relname = 'mo_cdc_watermark' and attname in ('source_table_id','owner_generation','pending_source_table_id','target_identity')", ts)
 			bh.sql2result[cdcSQL] = newMrsForRestoreStringRows([]string{"attname"}, [][]interface{}{{"source_table_id"}, {"owner_generation"}, {"pending_source_table_id"}, {"target_identity"}})
+			cdcTaskSQL := registerEmptyHistoricalCDCTasks(bh, ts, sysAccountID)
 			bh.sql2result[test.showSQL] = newMrsForSqlForShowDatabases([][]interface{}{{dbName}})
 			bh.sql2result[test.createSQL] = newMrsForRestoreStringRows(
 				[]string{"datname", "dat_createsql", "dat_type"},
@@ -1160,7 +1161,7 @@ func TestMarkedAccountRestorePreflightsBeforeDestructiveWorkBelowCapability(t *t
 			require.ErrorContains(t, err, "requires MORPC protocol version 75")
 			expected := []string{test.showSQL, test.createSQL}
 			if test.name == "pitr account" {
-				expected = append([]string{cdcSQL}, expected...)
+				expected = append([]string{cdcSQL, cdcTaskSQL}, expected...)
 			}
 			require.Equal(t, expected, bh.executedSQLs)
 		})
@@ -1199,6 +1200,7 @@ func TestClusterRestorePreflightsBeforeAccountSideEffects(t *testing.T) {
 		[]string{"account_id", "account_name", "admin_name", "comments"},
 		[][]interface{}{{"1", "source", "admin", ""}},
 	)
+	cdcTaskSQL := registerEmptyHistoricalCDCTasks(bh, snapshotTS, sourceID)
 	icebergTablesSQL := "select relname from mo_catalog.mo_tables {MO_TS = 100} where account_id = 1 and reldatabase = 'mo_catalog' and relname in ('mo_iceberg_catalogs','mo_iceberg_principal_map','mo_iceberg_residency_policy','mo_iceberg_tables','mo_iceberg_refs','mo_iceberg_publish_jobs','mo_iceberg_orphan_files','mo_iceberg_maintenance_jobs')"
 	bh.sql2result[icebergTablesSQL] = newMrsForRestoreStringRows([]string{"relname"}, nil)
 	targetIcebergQueries := make([]string, 0, 8)
@@ -1221,8 +1223,8 @@ func TestClusterRestorePreflightsBeforeAccountSideEffects(t *testing.T) {
 	)
 	require.ErrorContains(t, err, "requires MORPC protocol version 75")
 	require.Empty(t, retiredAccountIDs)
-	expected := make([]string, 0, 5+len(targetIcebergQueries))
-	expected = append(expected, currentAccountsSQL, pastAccountsSQL, icebergTablesSQL)
+	expected := make([]string, 0, 6+len(targetIcebergQueries))
+	expected = append(expected, currentAccountsSQL, pastAccountsSQL, cdcTaskSQL, icebergTablesSQL)
 	expected = append(expected, targetIcebergQueries...)
 	expected = append(expected, showDatabasesSQL, createDatabaseSQL)
 	require.Equal(t, expected, bh.executedSQLs)

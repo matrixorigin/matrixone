@@ -382,6 +382,10 @@ func isColumnPassThroughProject(node *plan.Node) bool {
 }
 
 func exprCanRemoveProject(expr *Expr) bool {
+	return canDiscardProjection(expr, false)
+}
+
+func canDiscardProjection(expr *Expr, allowAutoIncrement bool) bool {
 	switch ne := expr.Expr.(type) {
 	case *plan.Expr_F:
 		// fulltext_match is a planner placeholder: applyIndices replaces it
@@ -395,18 +399,22 @@ func exprCanRemoveProject(expr *Expr) bool {
 			return false
 		}
 		overload, exists := function.GetFunctionByIdWithoutError(ne.F.Func.Obj)
-		if !exists || overload.CannotFold() || overload.IsRealTimeRelated() {
+		if !exists || overload.IsRealTimeRelated() {
+			return false
+		}
+		// The TABLES view observes live allocator state. An unused UNION ALL
+		// output can skip that lookup, but it must never be folded or moved.
+		if overload.CannotFold() && !(allowAutoIncrement && ne.F.Func.Obj == function.EncodeOverloadID(function.INTERNAL_AUTO_INCREMENT, 0)) {
 			return false
 		}
 		for _, arg := range ne.F.GetArgs() {
-			canRemove := exprCanRemoveProject(arg)
-			if !canRemove {
-				return canRemove
+			if !canDiscardProjection(arg, allowAutoIncrement) {
+				return false
 			}
 		}
 	case *plan.Expr_List:
 		for _, item := range ne.List.List {
-			if !exprCanRemoveProject(item) {
+			if !canDiscardProjection(item, allowAutoIncrement) {
 				return false
 			}
 		}
@@ -908,6 +916,11 @@ func (builder *QueryBuilder) removeEffectlessLeftJoins(nodeID int32, tagCnt map[
 		if ContainsVolatileFunction(expr) {
 			goto END
 		}
+	}
+	// HashOnPK proves cardinality only. Dropping the right input also
+	// discards evaluations such as NEXTVAL in a pushed-down scan filter.
+	if builder.planSubtreeContainsVolatile(node.Children[1], nil) {
+		goto END
 	}
 	if builder.joinOwnsConstantDiagnostic(node) || builder.subtreeOwnsConstantDiagnostic(node.Children[1]) {
 		goto END

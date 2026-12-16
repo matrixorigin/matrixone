@@ -27,6 +27,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	pbplan "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/crt"
@@ -54,12 +55,12 @@ func localCSVWorkers(p *ExternalParam, proc *process.Process) int {
 	if !ok || configured < 2 || configured > 16 {
 		return 0
 	}
-	if p.Extern == nil || !p.Extern.Local || p.Extern.Format != tree.CSV ||
+	if p.Extern == nil || p.Extern.Format != tree.CSV ||
 		p.Extern.ExternType != int32(pbplan.ExternType_LOAD) || p.Extern.Tail == nil ||
 		p.Extern.Tail.IgnoredLines != 0 || p.ErrorMode.Tolerate || p.ErrorMode.WantLine ||
 		p.ParallelLoad || p.ClusterTable != nil || p.ForeignScan != nil || p.KafkaScan != nil ||
 		p.Extern.ScanType == tree.INLINE || len(p.Attrs) == 0 || len(p.Attrs) > 64 || p.maxBatchSize < localCSVChunkLimit ||
-		crt.GetCompressType(p.Extern.CompressType, p.Fileparam.Filepath) != tree.NOCOMPRESS ||
+		!singleCSVStream(p) ||
 		plan.GetCSVComment(p.Extern) != "" {
 		return 0
 	}
@@ -81,7 +82,7 @@ func localCSVWorkers(p *ExternalParam, proc *process.Process) int {
 		}
 	}
 	workers := min(int(configured), runtime.GOMAXPROCS(0))
-	// LOCAL has a single source owner; respect the same session max_dop used
+	// A single stream has one source owner; respect the same session max_dop used
 	// by the compiler for other execution fanouts.
 	if value, err := resolve("max_dop", true, false); err == nil {
 		if maxDop, ok := value.(int64); ok && maxDop > 0 && maxDop < int64(workers) {
@@ -89,6 +90,30 @@ func localCSVWorkers(p *ExternalParam, proc *process.Process) int {
 		}
 	}
 	return workers
+}
+
+func singleCSVStream(p *ExternalParam) bool {
+	switch crt.GetCompressType(p.Extern.CompressType, p.Fileparam.Filepath) {
+	case tree.NOCOMPRESS:
+		return p.Extern.Local
+	case tree.GZIP, tree.GZ, tree.ZSTD:
+		if p.Extern.Local {
+			return true
+		}
+		// A fanout shard can itself contain exactly one whole file. Check
+		// the original pattern as well as the selected file and range.
+		if p.Extern.ScanType != tree.INFILE || plan.LoadMayListFiles(p.Extern) ||
+			len(p.FileList) != 1 || p.Idx != 0 || p.Extern.FileStartOff != 0 ||
+			len(p.FileOffset) != 2 || p.FileOffset[0] != 0 || p.FileOffset[1] != -1 {
+			return false
+		}
+		// Unqualified disk paths use LocalETLFS and an owned, once-closed
+		// file. Other services need their own read interruption contract.
+		path, err := fileservice.ParsePath(p.Fileparam.Filepath)
+		return err == nil && path.Service == ""
+	default:
+		return false
+	}
 }
 
 // Captures ALL read-ahead since the last published chunk, including a partial
@@ -182,12 +207,12 @@ type localCSVSlot struct {
 type localCSVParallel struct {
 	workers           int
 	source            io.ReadCloser
-	ingress           *io.PipeReader // immutable accepted statement generation
+	interrupt         func() // only the raw input, never the decoder
 	param             *ExternalParam
 	proc              *process.Process
 	ctx               context.Context
 	cancel            context.CancelFunc
-	stopClose         func() bool
+	stopClose         func()
 	normalEOF         atomic.Bool
 	abortOnce         sync.Once
 	slots             []*localCSVSlot
@@ -199,17 +224,26 @@ type localCSVParallel struct {
 	serial            *CsvReader
 }
 
+// Capture the input for this Open. Closing a decoder while its Read is
+// blocked races with codec state. Only the raw input may be interrupted;
+// the decoder owns final Close after the producer and workers join.
 func (p *localCSVParallel) abort() {
-	if p.normalEOF.Load() {
-		return
+	if !p.normalEOF.Load() && p.interrupt != nil {
+		p.abortOnce.Do(p.interrupt)
 	}
-	p.abortOnce.Do(func() {
-		if p.ingress != nil {
-			_ = p.ingress.CloseWithError(context.Canceled)
-		} else {
-			_ = p.source.Close()
-		}
+}
+
+func (p *localCSVParallel) watchAbort(ctx context.Context) func() {
+	done := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		defer close(done)
+		p.abort()
 	})
+	return func() {
+		if !stop() {
+			<-done
+		}
+	}
 }
 
 // Non-MPool scratch is reserved before consuming any input. Vectors remain
@@ -238,7 +272,7 @@ func (p *localCSVParallel) start(ctx context.Context, buf *batch.Batch, proc *pr
 		return false, nil
 	}
 	p.ctx, p.cancel = context.WithCancel(ctx)
-	p.stopClose = context.AfterFunc(p.ctx, p.abort)
+	p.stopClose = p.watchAbort(p.ctx)
 	p.jobs = make(chan *localCSVSlot, p.workers)
 	mp := p.param.outputPool(proc)
 	for i := 0; i < 2*p.workers; i++ {
@@ -262,12 +296,12 @@ func (p *localCSVParallel) start(ctx context.Context, buf *batch.Batch, proc *pr
 		parsers[i].SetWorkerFastPath(true)
 	}
 	for _, parser := range parsers {
-		p.wg.Add(1)
-		go p.worker(parser)
+		p.startWorker(parser)
 	}
 	p.wg.Add(1)
 	go p.frame(framer)
-	logutil.Infof("LOCAL CSV parallel reader enabled workers=%d chunk_limit=%d", p.workers, localCSVChunkLimit)
+	logutil.Infof("CSV parallel reader enabled workers=%d chunk_limit=%d local=%t codec=%s", p.workers, localCSVChunkLimit,
+		p.param.Extern.Local, crt.GetCompressType(p.param.Extern.CompressType, p.param.Fileparam.Filepath))
 	return true, nil
 }
 func (p *localCSVParallel) frame(f *localCSVFramer) {
@@ -307,8 +341,11 @@ func (p *localCSVParallel) frame(f *localCSVFramer) {
 		}
 	}
 }
-func (p *localCSVParallel) worker(parser *csvparser.CSVParser) {
-	defer p.wg.Done()
+
+// Snapshot operator state on the caller goroutine. External.Call can flush
+// profile counters as soon as the first batch is ready, before a later
+// worker has even started. Only the immutable configuration is shared.
+func (p *localCSVParallel) startWorker(parser *csvparser.CSVParser) {
 	param := *p.param
 	param.ErrorMode = ExternalErrorMode{}
 	fp := *param.Fileparam
@@ -316,6 +353,12 @@ func (p *localCSVParallel) worker(parser *csvparser.CSVParser) {
 	param.colLoaders = nil
 	param.colLoadersBat = nil
 	param.colLoadersAttrs = nil
+	p.wg.Add(1)
+	go p.worker(parser, &param)
+}
+
+func (p *localCSVParallel) worker(parser *csvparser.CSVParser, param *ExternalParam) {
+	defer p.wg.Done()
 	for {
 		select {
 		case <-p.ctx.Done():
@@ -324,7 +367,7 @@ func (p *localCSVParallel) worker(parser *csvparser.CSVParser) {
 			if !ok {
 				return
 			}
-			s.err = p.parseChunk(parser, s, &param)
+			s.err = p.parseChunk(parser, s, param)
 			s.done <- struct{}{}
 		}
 	}
@@ -432,6 +475,7 @@ func (p *localCSVParallel) close() error {
 	p.wg.Wait()
 	if p.stopClose != nil {
 		p.stopClose()
+		p.stopClose = nil
 	}
 	if p.serial != nil {
 		_ = p.serial.Close()

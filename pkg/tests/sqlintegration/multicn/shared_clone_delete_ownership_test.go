@@ -28,7 +28,6 @@ import (
 )
 
 func TestCloneDeleteOwnershipAfterCommitTwoCN(t *testing.T) {
-	t.Cleanup(func() { require.NoError(t, embed.CloseBaseClusterTests()) })
 	embed.RunBaseClusterTests(t, func(cluster embed.Cluster) {
 		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 		defer cancel()

@@ -303,7 +303,10 @@ type ExParam struct {
 	ParallelSpecified     bool
 	ParallelLoadRequested bool
 	ParallelLoadMinSize   int64
-	Strict                bool
+	// CSVRecordLimit carries the coordinator's upper bound for strict
+	// parallel LOAD splits. A worker may enforce a smaller local limit.
+	CSVRecordLimit int64 `json:",omitempty"`
+	Strict         bool
 }
 
 type S3Parameter struct {

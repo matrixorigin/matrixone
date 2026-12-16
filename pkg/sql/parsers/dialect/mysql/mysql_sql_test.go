@@ -5433,8 +5433,7 @@ var (
 			input: "create snapshot snapshot_01 for database db1",
 		},
 		{
-			input:  "create snapshot snapshot_01 for table db1 t1",
-			output: "create snapshot snapshot_01 for table db1.t1",
+			input: "create snapshot snapshot_01 for table db1 t1",
 		},
 		{
 			input:  "select * from t1 {as of timestamp '2019-01-01 00:00:00'}",
@@ -7992,6 +7991,21 @@ func TestEmptyRadixLiteralDeparseRoundTrip(t *testing.T) {
 			num := cast.Expr.(*tree.NumVal)
 			require.Equal(t, tc.valType, num.ValType)
 			require.Equal(t, text, tree.StringWithOpts(reparsed, dialect.MYSQL, tree.WithSingleQuoteString()))
+		})
+	}
+}
+
+func TestUnpivotKeywordPreservesIdentifierUses(t *testing.T) {
+	for _, sql := range []string{
+		"select unpivot from unpivot",
+		"select unpivot.c from t unpivot",
+		"select unpivot(1)",
+	} {
+		t.Run(sql, func(t *testing.T) {
+			stmt, err := ParseOne(t.Context(), sql, 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+			require.IsType(t, &tree.Select{}, stmt)
 		})
 	}
 }
