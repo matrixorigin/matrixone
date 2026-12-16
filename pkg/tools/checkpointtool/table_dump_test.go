@@ -100,6 +100,38 @@ func TestCheckpointIndexDirectionRoundTrip(t *testing.T) {
 	}
 }
 
+func TestCheckpointDescendingIndexPrefixRoundTrip(t *testing.T) {
+	stmt, err := mysql.ParseOne(t.Context(), "create table t(s varchar(20), key k(s(3) desc))", 1)
+	require.NoError(t, err)
+	defer stmt.Free()
+	parts := stmt.(*tree.CreateTable).Defs[1].(*tree.Index).KeyParts
+	params, err := catalog.AddIndexPrefixLengthsToParams("", parts)
+	require.NoError(t, err)
+	params, err = catalog.AddIndexKeyPartOrderToParams(params, parts)
+	require.NoError(t, err)
+
+	constraint := &engine.ConstraintDef{Cts: []engine.Constraint{&engine.IndexDef{Indexes: []*plan.IndexDef{
+		{IndexName: "k", Parts: []string{"s"}, IndexAlgoParams: params},
+	}}}}
+	raw, err := constraint.MarshalBinary()
+	require.NoError(t, err)
+	schema := &TableSchema{
+		TableName:  "t",
+		Columns:    []TableColumn{{Name: "s", SQLType: "VARCHAR(20)", Position: 1}},
+		UniqueKeys: decodeUniqueKeysFromMoTablesConstraint(string(raw)),
+	}
+	const want = "KEY `k`(`s`(3) DESC)"
+	require.Contains(t, RenderCreateTableDDLFromSchema(schema), want)
+
+	indexes := &LogicalTableView{
+		Headers: []string{"object", "block", "row", "table_id", "name", "column_name", "ordinal_position", catalog.IndexAlgoParams},
+		Rows:    [][]string{{"o", "0", "0", "42", "k", "s", "1", params}},
+	}
+	alters, err := buildCreateIndexStatementsFromMoIndexes(indexes, 42, "t")
+	require.NoError(t, err)
+	require.Equal(t, []string{"ALTER TABLE `t` ADD " + want + ";"}, alters)
+}
+
 func TestFunctionalIndexCheckpointDDL(t *testing.T) {
 	const backing = "__mo_fi_123"
 	schema := &TableSchema{TableName: "fi", Columns: []TableColumn{{Name: "name", SQLType: "VARCHAR(40)", Position: 1}},

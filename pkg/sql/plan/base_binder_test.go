@@ -119,6 +119,38 @@ func TestStoredProcedureVariablesUseDeclaredDecimalType(t *testing.T) {
 	}
 }
 
+func TestStoredProcedureVariableQualification(t *testing.T) {
+	scopes := []map[string]any{{"x": int64(2)}}
+	ctx := context.WithValue(t.Context(), defines.VarScopeKey{}, &scopes)
+	ctx = context.WithValue(ctx, defines.InSp{}, true)
+	bindCtx := NewBindContext(nil, nil)
+	binder := NewDefaultBinder(ctx, nil, bindCtx, plan.Type{}, nil)
+	bindCtx.binder = binder
+	table := &Binding{
+		tag: 1, db: "db", table: "t", cols: []string{"x"},
+		colIdByName: map[string]int32{"x": 0}, types: []*plan.Type{{Id: int32(types.T_int32)}},
+	}
+	bindCtx.bindingByCol["x"] = table
+	bindCtx.bindingByTable["t"] = table
+
+	stmt, err := parsers.ParseOne(ctx, dialect.MYSQL, "select x, t.x, db.t.x from t", 1)
+	require.NoError(t, err)
+	defer stmt.Free()
+	for i, item := range stmt.(*tree.Select).Select.(*tree.SelectClause).Exprs {
+		qualified, err := bindCtx.qualifyColumnNames(item.Expr, NoAlias)
+		require.NoError(t, err)
+		bound, err := binder.BindExpr(qualified, 0, true)
+		require.NoError(t, err)
+		if i == 0 {
+			require.Equal(t, StoredProcedureVariablePrefix+"x", bound.GetV().GetName())
+		} else {
+			require.NotNil(t, bound.GetCol())
+			require.Equal(t, table.tag, bound.GetCol().RelPos)
+			require.Zero(t, bound.GetCol().ColPos)
+		}
+	}
+}
+
 func TestFullTextPatternRequiresStoredProcedureVariable(t *testing.T) {
 	scopes := []map[string]interface{}{{"q": "outer"}, {"q": "engine"}}
 	typeScopes := []map[string]plan.Type{{"q": {Id: int32(types.T_varchar)}}, {"q": {Id: int32(types.T_varchar)}}}

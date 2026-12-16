@@ -687,6 +687,26 @@ func TestLegacySetMigrationPreservesDependencies(t *testing.T) {
 	})
 }
 
+func TestTransactionReadOnlyLegacySetJournal(t *testing.T) {
+	for _, tc := range []struct {
+		sql           string
+		needsSnapshot bool
+	}{
+		{"SET SESSION transaction_read_only = DEFAULT", true},
+		{"SET @@local.tx_read_only = 1 + 0", true},
+		{"SET SESSION transaction_read_only = 1", false},
+		{"SET SESSION tx_read_only = OFF", false},
+	} {
+		t.Run(tc.sql, func(t *testing.T) {
+			cc := &clientConn{tun: &tunnel{}}
+			trackSetForTest(t, cc, tc.sql)
+			require.False(t, cc.tun.journalIncomplete.Load())
+			cc.tun.trackServerResponse(makeOKPacket(8))
+			require.Equal(t, tc.needsSnapshot, cc.tun.journalIncomplete.Load())
+		})
+	}
+}
+
 func TestSetJournalSQLModeEquivalentPoolInit(t *testing.T) {
 	const first = "SET SESSION sql_mode='ANSI_QUOTES,NO_BACKSLASH_ESCAPES'"
 	const reordered = "SET SESSION sql_mode='NO_BACKSLASH_ESCAPES ,ansi_quotes '"

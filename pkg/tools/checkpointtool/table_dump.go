@@ -576,6 +576,7 @@ func renderCreateTableDDLFullWithForeignKeysAndClusterBy(tableName string, cols 
 		}
 		sb.WriteString("(")
 		order := indexKeyPartOrder(key.AlgoParams)
+		prefixLengths := catalog.IndexPrefixLengthsFromParams(key.AlgoParams)
 		for i, col := range key.Columns {
 			if i > 0 {
 				sb.WriteString(", ")
@@ -583,7 +584,7 @@ func renderCreateTableDDLFullWithForeignKeysAndClusterBy(tableName string, cols 
 			if expression := key.Expressions[col]; expression != "" && !hasVisibleColumn(cols, col) {
 				sb.WriteString("(" + expression + ")")
 			} else {
-				sb.WriteString(quoteDDLIdent(col))
+				appendIndexColumnDDL(&sb, col, prefixLengths[col])
 			}
 			if i < len(order) && order[i] == 'D' {
 				sb.WriteString(" DESC")
@@ -4909,6 +4910,15 @@ func indexKeyPartOrder(params string) string {
 	return values[catalog.IndexAlgoParamKeyPartOrder]
 }
 
+func appendIndexColumnDDL(sb *strings.Builder, column string, prefixLength int) {
+	sb.WriteString(quoteDDLIdent(column))
+	if prefixLength > 0 {
+		sb.WriteByte('(')
+		sb.WriteString(strconv.Itoa(prefixLength))
+		sb.WriteByte(')')
+	}
+}
+
 func renderCreateIndexStatement(tableName string, info *indexDDLInfo) (string, error) {
 	if info == nil || tableName == "" || len(info.columns) == 0 {
 		return "", nil
@@ -4953,6 +4963,7 @@ func renderCreateIndexStatement(tableName string, info *indexDDLInfo) (string, e
 	}
 	sb.WriteString("(")
 	order := indexKeyPartOrder(info.algoParams)
+	prefixLengths := catalog.IndexPrefixLengthsFromParams(info.algoParams)
 	for i, col := range cols {
 		if i > 0 {
 			sb.WriteString(", ")
@@ -4960,7 +4971,7 @@ func renderCreateIndexStatement(tableName string, info *indexDDLInfo) (string, e
 		if expression := info.expressions[col.name]; expression != "" {
 			sb.WriteString("(" + expression + ")")
 		} else {
-			sb.WriteString(quoteDDLIdent(col.name))
+			appendIndexColumnDDL(&sb, col.name, prefixLengths[col.name])
 		}
 		if i < len(order) && order[i] == 'D' {
 			sb.WriteString(" DESC")

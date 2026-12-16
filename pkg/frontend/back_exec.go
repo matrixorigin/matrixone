@@ -1561,15 +1561,24 @@ func (backSes *backSession) SetUserDefinedVar(name string, value interface{}, sq
 	return backSes.upstream.SetUserDefinedVar(name, value, sql)
 }
 
-// SQL expressions in CALL read the owning connection's session settings.
-func (backSes *backSession) resolveSessionSystemVariable(ctx context.Context, name string) (interface{}, error) {
+// SQL expressions in CALL read system variables through the owning connection.
+func (backSes *backSession) resolveSystemVariable(ctx context.Context, name string, global bool) (interface{}, error) {
 	if ctx.Value(defines.InSp{}) == true {
-		if value, handled, err := databaseDefaultSystemVariable(backSes, strings.ToLower(name)); handled {
-			return value, err
+		if !global {
+			// The procedure can be executing in a different database from the caller.
+			if value, handled, err := databaseDefaultSystemVariable(backSes, strings.ToLower(name)); handled {
+				return value, err
+			}
 		}
 		if owner := upstreamUserSession(backSes); owner != nil {
+			if global {
+				return owner.GetGlobalSysVar(name)
+			}
 			return owner.GetSessionSysVar(name)
 		}
+	}
+	if global {
+		return backSes.GetGlobalSysVar(name)
 	}
 	return backSes.GetSessionSysVar(name)
 }

@@ -298,6 +298,7 @@ func TestDoProcedureUserVariableScope(t *testing.T) {
 func TestDoProcedureSessionVariables(t *testing.T) {
 	ses, wire := newScalarSQLTestSession(t, 51)
 	ctx := defines.AttachAccountId(t.Context(), sysAccountID)
+	ses.gSysVars.Set("time_zone", "+03:00")
 	scopes := []map[string]any{{"time_zone": int64(2)}}
 	ctx = context.WithValue(ctx, defines.VarScopeKey{}, &scopes)
 	ctx = context.WithValue(ctx, defines.InSp{}, true)
@@ -305,9 +306,66 @@ func TestDoProcedureSessionVariables(t *testing.T) {
 
 	for _, zone := range []string{"+02:00", "-03:00"} {
 		scalarSQL(t, ses, wire, "set session time_zone = '"+zone+"', sql_mode = 'NO_ENGINE_SUBSTITUTION'")
-		require.NoError(t, back.Exec(ctx, "do @tz := coalesce(@@session.time_zone, 'missing'), @mode := @@sql_mode, @local_tz := time_zone"))
-		requireScalarText(t, scalarSQL(t, ses, wire, "select concat(@tz, '/', @mode, '/', @local_tz)"), zone+"/NO_ENGINE_SUBSTITUTION/2")
+		require.NoError(t, back.Exec(ctx, "do @g := @@global.time_zone, @s := @@session.time_zone, @mode := @@sql_mode, @local_tz := time_zone"))
+		requireScalarText(t, scalarSQL(t, ses, wire, "select concat(@g, '/', @s, '/', @mode, '/', @local_tz)"), "+03:00/"+zone+"/NO_ENGINE_SUBSTITUTION/2")
 	}
+}
+
+func TestTransactionReadOnlyMigrationRequiresSnapshot(t *testing.T) {
+	const defaultSQL = "set session transaction_read_only = default"
+	ctx := defines.AttachAccountId(t.Context(), sysAccountID)
+	tenant := &TenantInfo{Tenant: GetDefaultTenant(), DefaultRole: moAdminRoleName}
+
+	source, sourceWire := newScalarSQLTestSession(t, 52)
+	source.SetTenantInfo(tenant)
+	setProtocolVersionForTest(t, source.GetService(), defines.MORPCLatestVersion)
+	source.gSysVars.Set(transactionReadOnlySystemVariable, int64(1))
+	scalarSQL(t, source, sourceWire, defaultSQL)
+	scalarSQL(t, source, sourceWire, "set @migration_marker = 7")
+	requireScalarText(t, scalarSQL(t, source, sourceWire, "select @@session.transaction_read_only"), "1")
+	source.GetTxnCompileCtx().SetExecCtx(nil)
+
+	// The target inherits the intervening global write.
+	source.gSysVars.Set(transactionReadOnlySystemVariable, int64(0))
+	rt := &Routine{mc: newMigrateController()}
+	rt.setSession(source)
+	var out query.MigrateConnFromResponse
+	require.NoError(t, rt.migrateConnectionFromWithContext(ctx, &out))
+	require.True(t, out.SystemVariablesExported)
+	require.False(t, out.SystemVariablesReplayable)
+	require.Len(t, out.UserDefinedVars, 1)
+
+	target, _ := newScalarSQLTestSession(t, 53)
+	target.SetTenantInfo(tenant)
+	target.gSysVars = source.gSysVars
+	target.sesSysVars = target.gSysVars.Clone()
+	req := &query.MigrateConnToRequest{Principal: out.Principal, LastInsertIDExported: true}
+	for _, exported := range []bool{false, true} {
+		req.UserDefinedVarsExported = exported
+		if exported {
+			req.UserDefinedVars = out.UserDefinedVars
+		}
+		for _, stmt := range []string{defaultSQL, "set local tx_read_only = 0 + 1"} {
+			req.SetVarStmts = []string{stmt}
+			require.ErrorIs(t, Migrate(ctx, target, req), moerr.GetOkExpectedNotSafeToStartTransfer(), stmt)
+			value, err := target.GetSessionSysVar(transactionReadOnlySystemVariable)
+			require.NoError(t, err)
+			require.Equal(t, int64(0), value)
+		}
+	}
+	req.SetVarStmts = []string{"set session transaction_read_only = 0"}
+	require.NoError(t, Migrate(ctx, target, req))
+
+	req.SetVarStmts = []string{defaultSQL}
+	req.SystemVariablesExported = true
+	req.SystemVariables = out.SystemVariables
+	require.NoError(t, Migrate(ctx, target, req))
+	global, err := target.GetGlobalSysVar(transactionReadOnlySystemVariable)
+	require.NoError(t, err)
+	require.Equal(t, int64(0), global)
+	session, err := target.GetSessionSysVar(transactionReadOnlySystemVariable)
+	require.NoError(t, err)
+	require.Equal(t, int64(1), session)
 }
 
 func TestDoUsesLiveConnectionID(t *testing.T) {

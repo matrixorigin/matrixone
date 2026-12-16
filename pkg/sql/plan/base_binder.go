@@ -182,20 +182,23 @@ func (b *baseBinder) baseBindExpr(astExpr tree.Expr, depth int32, isRoot bool) (
 			expr = udfArg
 			break
 		}
-		name := strings.ToLower(exprImpl.ColName())
-		if scope := storedProcedureVariableScope(b.GetContext(), name); scope >= 0 {
-			typ := types.T_text.ToType()
-			expr = &Expr{
-				Typ:  makePlan2Type(&typ),
-				Expr: &plan.Expr_V{V: &plan.VarRef{Name: StoredProcedureVariablePrefix + name}},
-			}
-			typeScopes, ok := b.GetContext().Value(defines.VarScopeTypeKey{}).(*[]map[string]plan.Type)
-			if ok && typeScopes != nil && scope < len(*typeScopes) {
-				if targetType, ok := (*typeScopes)[scope][name]; ok {
-					return appendCastBeforeExpr(b.GetContext(), expr, targetType)
+		if exprImpl.NumParts == 1 && !exprImpl.Star {
+			ctx := b.GetContext()
+			name := strings.ToLower(exprImpl.ColName())
+			if scope := storedProcedureVariableScope(ctx, name); scope >= 0 {
+				typ := types.T_text.ToType()
+				expr = &Expr{
+					Typ:  makePlan2Type(&typ),
+					Expr: &plan.Expr_V{V: &plan.VarRef{Name: StoredProcedureVariablePrefix + name}},
 				}
+				typeScopes, ok := ctx.Value(defines.VarScopeTypeKey{}).(*[]map[string]plan.Type)
+				if ok && typeScopes != nil && scope < len(*typeScopes) {
+					if targetType, ok := (*typeScopes)[scope][name]; ok {
+						return appendCastBeforeExpr(ctx, expr, targetType)
+					}
+				}
+				return expr, nil
 			}
-			return expr, nil
 		}
 		expr, err = b.impl.BindColRef(exprImpl, depth, isRoot)
 

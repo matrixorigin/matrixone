@@ -17,6 +17,7 @@ package tree
 import (
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/stretchr/testify/require"
 )
 
@@ -217,4 +218,12 @@ func TestDoStmtKind(t *testing.T) {
 	kind := (&Do{}).StmtKind()
 	require.Equal(t, EXEC_IN_FRONTEND, kind.ExecLocation())
 	require.Equal(t, RESP_STATUS, kind.RespType())
+}
+
+func TestDoFormatsQuotedUserVariables(t *testing.T) {
+	stmt := &Do{Exprs: []DoExpr{
+		{Target: &VarExpr{Name: "v"}, Expr: &VarExpr{Name: "a-1"}},
+		{Target: &VarExpr{Name: "a`b"}, Expr: &VarExpr{Name: "v"}},
+	}}
+	require.Equal(t, "do @v := @`a-1`, @`a``b` := @v", String(stmt, dialect.MYSQL))
 }

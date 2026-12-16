@@ -359,7 +359,8 @@ func migrationSystemSet(ctx context.Context, ses *Session, sql string) (*tree.Se
 		}
 		// The user snapshot only records final values. Even a bare @var
 		// may have changed since this system assignment was evaluated.
-		if assignment.Global || (!assignment.SetNames && !migrationReplayableSetValue(assignment.Value)) {
+		if assignment.Global || RequiresTransactionReadOnlySnapshot(assignment) ||
+			(!assignment.SetNames && !migrationReplayableSetValue(assignment.Value)) {
 			stmt.Free()
 			return nil, moerr.GetOkExpectedNotSafeToStartTransfer()
 		}
@@ -367,6 +368,25 @@ func migrationSystemSet(ctx context.Context, ses *Session, sql string) (*tree.Se
 	}
 	set.Assignments = filtered
 	return set, nil
+}
+
+// RequiresTransactionReadOnlySnapshot reports whether replaying an access mode
+// assignment could change the source session's value. In particular, SESSION
+// DEFAULT inherits the account-global value at the time of assignment.
+func RequiresTransactionReadOnlySnapshot(assignment *tree.VarAssignmentExpr) bool {
+	scope, ok := transactionReadOnlyAssignmentScope(assignment)
+	if !ok || scope != tree.TransactionScopeSession {
+		return false
+	}
+	switch value := assignment.Value.(type) {
+	case *tree.NumVal, *tree.StrVal:
+		return false
+	case *tree.UnresolvedName:
+		// The parser represents the literal OFF as an unqualified name.
+		return value.Star || value.NumParts != 1 || !strings.EqualFold(value.ColName(), "off")
+	default:
+		return true
+	}
 }
 
 func migrationReplayableSetValue(expr tree.Expr) bool {

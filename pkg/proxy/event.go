@@ -17,6 +17,7 @@ package proxy
 import (
 	"bytes"
 	"context"
+	"slices"
 	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/frontend"
@@ -262,6 +263,8 @@ type setVarEvent struct {
 	systemStmt string
 	// An ordering barrier ends the current statement deduplication interval.
 	orderingBarrier bool
+	// A transaction access mode evaluated on the source needs a typed snapshot.
+	requiresSystemSnapshot bool
 	// A standalone charset SET can repeat without adding a journal entry.
 	coalesceConsecutive bool
 	// A change of SQL mode controls how subsequent journal entries parse.
@@ -274,10 +277,11 @@ type setVarEvent struct {
 func makeSetVarEvent(stmt string, parsed *tree.SetVar, mode string) IEvent {
 	alternateTokens := strings.ContainsAny(stmt, "\\\"") && setHasAlternateTokens(stmt, mode)
 	e := &setVarEvent{
-		baseEvent:       baseEvent{typ: TypeSetVar, waitC: make(chan struct{})},
-		stmt:            stmt,
-		systemStmt:      systemSetSQL(stmt, parsed.Assignments, mode),
-		orderingBarrier: alternateTokens || !isLiteralSystemSet(parsed),
+		baseEvent:              baseEvent{typ: TypeSetVar, waitC: make(chan struct{})},
+		stmt:                   stmt,
+		systemStmt:             systemSetSQL(stmt, parsed.Assignments, mode),
+		orderingBarrier:        alternateTokens || !isLiteralSystemSet(parsed),
+		requiresSystemSnapshot: slices.ContainsFunc(parsed.Assignments, frontend.RequiresTransactionReadOnlySnapshot),
 		// A different token layout can also hide a sql_mode assignment.
 		changesSQLMode: alternateTokens || setsSQLMode(parsed),
 	}
@@ -310,6 +314,8 @@ func makeSetVarEvent(stmt string, parsed *tree.SetVar, mode string) IEvent {
 	defer other.Free()
 	if set, ok := other.(*tree.SetVar); ok {
 		e.changesSQLMode = e.changesSQLMode || setsSQLMode(set)
+		e.requiresSystemSnapshot = e.requiresSystemSnapshot ||
+			slices.ContainsFunc(set.Assignments, frontend.RequiresTransactionReadOnlySnapshot)
 		if systemSetSQL(stmt, set.Assignments, noBackslashEscapes) != e.systemStmt {
 			e.systemStmt = stmt
 		}

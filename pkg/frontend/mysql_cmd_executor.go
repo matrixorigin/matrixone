@@ -1464,6 +1464,9 @@ func doSetVar(
 	sql string,
 	preparedExpression bool,
 ) error {
+	if execCtx.inMigration && slices.ContainsFunc(sv.Assignments, RequiresTransactionReadOnlySnapshot) {
+		return moerr.GetOkExpectedNotSafeToStartTransfer()
+	}
 	if preparedExpression && len(sv.Assignments) > 1 {
 		for _, assign := range sv.Assignments {
 			if assign.System || assign.SetNames {
@@ -1756,7 +1759,7 @@ func doSetVar(
 			}
 			return
 		}
-		mark(assign.Name, replayable)
+		mark(assign.Name, replayable && !RequiresTransactionReadOnlySnapshot(assign))
 	}
 
 	applyAssignment := func(item evaluatedAssignment) error {

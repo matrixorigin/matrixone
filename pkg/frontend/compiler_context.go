@@ -1936,7 +1936,7 @@ func pythonRevisionCatalogSQL(snapshot *plan2.Snapshot, functionID int64) string
 		where f.function_id = %d;`, userFunctionTable, revisionTable, functionID)
 }
 
-func (tcc *TxnCompilerContext) ResolveVariable(varName string, isSystemVar, isGlobalVar bool) (varValue interface{}, err error) {
+func (tcc *TxnCompilerContext) ResolveVariable(varName string, isSystemVar, isGlobalVar bool) (interface{}, error) {
 	stats := statistic.StatsInfoFromContext(tcc.execCtx.reqCtx)
 	start := time.Now()
 	defer func() {
@@ -1952,34 +1952,29 @@ func (tcc *TxnCompilerContext) ResolveVariable(varName string, isSystemVar, isGl
 		}
 	}
 
+	session := tcc.GetSession()
 	if isSystemVar {
-		if isGlobalVar {
-			if varValue, err = tcc.GetSession().GetGlobalSysVar(varName); err != nil {
-				return
-			}
-		} else {
+		if !isGlobalVar {
 			if value, ok := tcc.execCtx.diagnosticCountSnapshot(varName); ok {
 				return value, nil
 			}
-			session := tcc.GetSession()
-			if back, ok := session.(*backSession); ok {
-				return back.resolveSessionSystemVariable(ctx, varName)
-			}
-			return session.GetSessionSysVar(varName)
 		}
-	} else {
-		var udVar *UserDefinedVar
-		if udVar, err = tcc.GetSession().GetUserDefinedVar(varName); err != nil {
-			// MySQL creates user variables lazily.  Reading a variable that has
-			// not been assigned yet therefore evaluates to NULL rather than
-			// producing an unknown-variable error.
-			return nil, nil
+		if back, ok := session.(*backSession); ok {
+			return back.resolveSystemVariable(ctx, varName, isGlobalVar)
 		}
-
-		varValue = udVar.Value
+		if isGlobalVar {
+			return session.GetGlobalSysVar(varName)
+		}
+		return session.GetSessionSysVar(varName)
 	}
 
-	return
+	udVar, err := session.GetUserDefinedVar(varName)
+	if err != nil {
+		// MySQL creates user variables lazily. Reading an unassigned variable
+		// evaluates to NULL.
+		return nil, nil
+	}
+	return udVar.Value, nil
 }
 
 // ResolveVariableType returns the type fixed when a user variable was
