@@ -32,9 +32,41 @@ var tenantUpgEntries = []versions.UpgradeEntry{
 	upgradeColumnCharsetView(),
 	upgradeStatisticsCollationView(),
 	upgradeProcesslistView(),
+	upgradeColumnsDeclaredMetadataView(),
+	upgradeStatisticsPrefixSubPartView(),
 	populateInformationSchemaCollations(),
 	informationSchemaView("COLLATION_CHARACTER_SET_APPLICABILITY", sysview.InformationSchemaCollationCharacterSetApplicabilityDDL),
 	informationSchemaView("COLUMN_STATISTICS", sysview.InformationSchemaColumnStatisticsDDL),
+}
+
+func upgradeStatisticsPrefixSubPartView() versions.UpgradeEntry {
+	ddl := sysview.InformationSchemaStatisticsPrefixSubPartDDL
+	return versions.UpgradeEntry{
+		Schema:    sysview.InformationDBConst,
+		TableName: "STATISTICS",
+		UpgType:   versions.MODIFY_VIEW,
+		PreSql:    "DROP VIEW IF EXISTS information_schema.STATISTICS;",
+		UpgSql:    ddl,
+		CheckFunc: func(txn executor.TxnExecutor, accountID uint32) (bool, error) {
+			exists, definition, err := versions.CheckViewDefinition(txn, accountID, sysview.InformationDBConst, "statistics")
+			return exists && definition == ddl, err
+		},
+	}
+}
+
+func upgradeColumnsDeclaredMetadataView() versions.UpgradeEntry {
+	ddl := sysview.InformationSchemaColumnsDeclaredMetadataDDL()
+	return versions.UpgradeEntry{
+		Schema:    sysview.InformationDBConst,
+		TableName: "COLUMNS",
+		UpgType:   versions.MODIFY_VIEW,
+		PreSql:    "DROP VIEW IF EXISTS information_schema.COLUMNS;",
+		UpgSql:    ddl,
+		CheckFunc: func(txn executor.TxnExecutor, accountID uint32) (bool, error) {
+			exists, definition, err := versions.CheckViewDefinition(txn, accountID, sysview.InformationDBConst, "columns")
+			return exists && definition == ddl, err
+		},
+	}
 }
 
 func upgradeProcesslistView() versions.UpgradeEntry {
@@ -62,7 +94,7 @@ func upgradeStatisticsCollationView() versions.UpgradeEntry {
 		UpgSql:    ddl,
 		CheckFunc: func(txn executor.TxnExecutor, accountID uint32) (bool, error) {
 			exists, definition, err := versions.CheckViewDefinition(txn, accountID, sysview.InformationDBConst, "statistics")
-			return exists && definition == ddl, err
+			return exists && (definition == ddl || definition == sysview.InformationSchemaStatisticsPrefixSubPartDDL), err
 		},
 	}
 }
@@ -78,7 +110,7 @@ func upgradeColumnCharsetView() versions.UpgradeEntry {
 		CheckFunc: func(txn executor.TxnExecutor, accountID uint32) (bool, error) {
 			// The catalog stores the lowercase name of the system view.
 			exists, definition, err := versions.CheckViewDefinition(txn, accountID, sysview.InformationDBConst, "columns")
-			return exists && definition == ddl, err
+			return exists && (definition == ddl || definition == sysview.InformationSchemaColumnsDeclaredMetadataDDL()), err
 		},
 	}
 }

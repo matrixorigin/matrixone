@@ -161,7 +161,7 @@ column_key    VARCHAR(3)    YES        null
 extra    VARCHAR(24)    YES        null        
 privileges    VARCHAR(31)    NO        null        
 column_comment    VARCHAR(2048)    YES        null        
-generation_expression    VARCHAR(500)    YES        null        
+generation_expression    VARCHAR(65535)    YES        null        
 srs_id    BIGINT(0)    YES        null        
 show columns from `PROFILING`;
 Field    Type    Null    Key    Default    Extra    Comment

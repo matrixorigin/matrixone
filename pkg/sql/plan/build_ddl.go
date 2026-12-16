@@ -3726,6 +3726,9 @@ func buildCreateDatabase(stmt *tree.CreateDatabase, ctx CompilerContext) (*Plan,
 		}
 	}
 	createDB.Sql = stmt.Sql
+	if createDB.Sql == "" {
+		createDB.Sql = tree.String(stmt, dialect.MYSQL)
+	}
 
 	return &Plan{
 		Plan: &plan.Plan_Ddl{

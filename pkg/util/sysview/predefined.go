@@ -161,8 +161,26 @@ func InformationSchemaColumnsUTF8MB4DDL() string {
 	return strings.NewReplacer(
 		"WHEN 1 then 'utf8' else NULL", "WHEN 1 then 'utf8mb4' WHEN 2 then 'utf8mb4' WHEN 3 then 'utf8mb4' else NULL",
 		"WHEN 1 then 'utf8_bin' else NULL", "WHEN 1 then 'utf8mb4_bin' WHEN 2 then 'utf8mb4_bin' WHEN 3 then 'utf8mb4_general_ci' else NULL",
-		"and mc.att_relname!=", "and mc.att_is_hidden = 0 and mc.att_relname!=",
 	).Replace(InformationSchemaColumnsDDL)
+}
+
+// InformationSchemaColumnsDeclaredMetadataDDL publishes label-aware ENUM/SET
+// metadata and unbounded generated expressions while keeping historical
+// InformationSchemaColumnsDDL and InformationSchemaColumnsUTF8MB4DDL frozen (#31489).
+func InformationSchemaColumnsDeclaredMetadataDDL() string {
+	return strings.NewReplacer(
+		"and mc.att_relname!=", "and mc.att_is_hidden = 0 and mc.att_relname!=",
+		"internal_char_length(mc.atttyp) AS CHARACTER_MAXIMUM_LENGTH,",
+		"internal_char_length(mc.atttyp, mc.attr_enum) AS CHARACTER_MAXIMUM_LENGTH,",
+		"internal_char_size(mc.atttyp) AS CHARACTER_OCTET_LENGTH,",
+		"internal_char_size(mc.atttyp, mc.attr_enum) AS CHARACTER_OCTET_LENGTH,",
+		"internal_numeric_precision(mc.atttyp) AS NUMERIC_PRECISION,",
+		"internal_numeric_precision(mc.atttyp, mc.attr_enum) AS NUMERIC_PRECISION,",
+		"internal_numeric_scale(mc.atttyp) AS NUMERIC_SCALE,",
+		"internal_numeric_scale(mc.atttyp, mc.attr_enum) AS NUMERIC_SCALE,",
+		"cast(case when mc.attr_has_generated = 1 then ifnull(cast(mo_show_visible_bin(mc.attr_generated, 5) as varchar(500)), '') else '' end as varchar(500)) as GENERATION_EXPRESSION,",
+		"case when mc.attr_has_generated = 1 then ifnull(mo_show_visible_bin(mc.attr_generated, 5), '') else '' end as GENERATION_EXPRESSION,",
+	).Replace(InformationSchemaColumnsUTF8MB4DDL())
 }
 
 var (
@@ -429,6 +447,13 @@ var (
 		"join `mo_catalog`.`mo_columns` `tcl` on (`idx`.`table_id` = `tcl`.`att_relname_id` and `idx`.`column_name` = `tcl`.`attname` "+
 		"and `tcl`.`account_id` = `tbl`.`account_id` and `tcl`.`att_database` = `tbl`.`reldatabase` and `tcl`.`att_relname` = `tbl`.`relname`) "+
 		"where `tbl`.`account_id` = current_account_id() and %s", catalog.NonTemporaryTableSQLPredicate("tbl"))
+
+	// InformationSchemaStatisticsPrefixSubPartDDL reports retained prefix lengths
+	// from mo_indexes.algo_params while keeping InformationSchemaStatisticsDDL frozen (#31489).
+	InformationSchemaStatisticsPrefixSubPartDDL = strings.NewReplacer(
+		"NULL AS `SUB_PART`,",
+		"mo_index_sub_part(`idx`.`algo_params`, `idx`.`column_name`) AS `SUB_PART`,",
+	).Replace(InformationSchemaStatisticsDDL)
 
 	InformationSchemaReferentialConstraintsDDL = "CREATE VIEW information_schema.REFERENTIAL_CONSTRAINTS AS " +
 		"SELECT DISTINCT " +

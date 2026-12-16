@@ -316,7 +316,7 @@ select mo_ctl('dn','flush','force_index_order.bounded_top');
 select mo_ctl('dn','flush',cast(rel_id as varchar(32))) from mo_catalog.mo_tables
 where relname in (select index_table_name from mo_catalog.mo_indexes where name='ix_bounded');
 -- @separator:table
--- @regex("approx_count_distinct",true)
+-- @regex("analyze",true)
 analyze table bounded_top;
 
 -- One page spans both flushed index objects. The join can discard earlier keys.
@@ -407,7 +407,7 @@ insert into decimal_top select result+100,1.25,cast(mod(result,400)/100 as decim
 select mo_ctl('dn','flush','force_index_order.decimal_top');
 select mo_ctl('dn','flush',cast(rel_id as varchar(32))) from mo_catalog.mo_tables where relname in (select index_table_name from mo_catalog.mo_indexes where name='ix_decimal_top');
 -- @separator:table
--- @regex("approx_count_distinct",true)
+-- @regex("analyze",true)
 analyze table decimal_top;
 -- @separator:table
 -- @regex("Index Table Scan.*ix_decimal_top",true)

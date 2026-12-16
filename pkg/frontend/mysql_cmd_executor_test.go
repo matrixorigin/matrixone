@@ -3915,6 +3915,81 @@ func TestHandleAnalyzeStmtDoesNotPublishPartialResultsOnDerivedError(t *testing.
 	require.Nil(t, execCtx.results)
 }
 
+func TestHandleAnalyzeStmtReturnsMySQLStatusResultSet(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+	ses, execCtx := newAnalyzeHandlerTestSession(t, ctrl)
+
+	firstSQL := "select approx_count_distinct(`id`) from `p4_i`"
+	secondSQL := "select approx_count_distinct(`k`) from `other_db`.`p4_j`"
+	results := map[string]*result{
+		firstSQL:  {gen: func(*Session) *MysqlResultSet { return makeAnalyzeCountResult("approx_count_distinct(id)", 1) }},
+		secondSQL: {gen: func(*Session) *MysqlResultSet { return makeAnalyzeCountResult("approx_count_distinct(k)", 2) }},
+	}
+
+	var derivedSQL []string
+	stubWrap := gostub.Stub(&GetComputationWrapper, func(innerExecCtx *ExecCtx, _ string, _ string, _ engine.Engine, proc *process.Process, innerSes *Session) ([]ComputationWrapper, error) {
+		sql := innerExecCtx.input.getSql()
+		derivedSQL = append(derivedSQL, sql)
+		stmts, err := parsers.Parse(innerExecCtx.reqCtx, dialect.MYSQL, sql, 1)
+		require.NoError(t, err)
+		return []ComputationWrapper{newMockWrapper(ctrl, innerSes, results, nil, sql, stmts[0], proc)}, nil
+	})
+	defer stubWrap.Reset()
+
+	stubResolve := gostub.Stub(&resolveAnalyzeTableFunc, func(_ *Session, ctx context.Context, tbl *tree.TableName) (*plan.ObjectRef, *plan.TableDef, error) {
+		switch string(tbl.Name()) {
+		case "p4_i":
+			return &plan.ObjectRef{SchemaName: "test_db", ObjName: "p4_i"}, &plan.TableDef{
+				Name: "p4_i",
+				Cols: []*plan.ColDef{{Name: "id", OriginName: "id", Typ: plan.Type{Id: int32(types.T_int32)}}},
+			}, nil
+		case "p4_j":
+			return &plan.ObjectRef{SchemaName: "other_db", ObjName: "p4_j"}, &plan.TableDef{
+				Name: "p4_j",
+				Cols: []*plan.ColDef{{Name: "k", OriginName: "k", Typ: plan.Type{Id: int32(types.T_int32)}}},
+			}, nil
+		default:
+			return nil, nil, moerr.NewNoSuchTable(ctx, "test_db", string(tbl.Name()))
+		}
+	})
+	defer stubResolve.Reset()
+
+	stmt := &tree.AnalyzeStmt{Entries: []*tree.AnalyzeTableEntry{
+		{Table: tree.NewTableName("p4_i", tree.ObjectNamePrefix{}, nil)},
+		{Table: tree.NewTableName("p4_j", tree.ObjectNamePrefix{SchemaName: "other_db", ExplicitSchema: true}, nil)},
+	}}
+	require.NoError(t, handleAnalyzeStmt(ses, execCtx, stmt))
+	require.Equal(t, []string{firstSQL, secondSQL}, derivedSQL)
+	require.Len(t, execCtx.results, 1)
+
+	mrs, ok := execCtx.results[0].(*MysqlResultSet)
+	require.True(t, ok)
+	require.Equal(t, uint64(4), mrs.GetColumnCount())
+	for i, wantCol := range []string{"Table", "Op", "Msg_type", "Msg_text"} {
+		col, err := mrs.GetColumn(execCtx.reqCtx, uint64(i))
+		require.NoError(t, err)
+		require.Equal(t, wantCol, col.Name())
+	}
+	require.Equal(t, uint64(2), mrs.GetRowCount())
+	row0, err := mrs.GetRow(execCtx.reqCtx, 0)
+	require.NoError(t, err)
+	require.Equal(t, []any{"test_db.p4_i", "analyze", "status", "OK"}, row0)
+	row1, err := mrs.GetRow(execCtx.reqCtx, 1)
+	require.NoError(t, err)
+	require.Equal(t, []any{"other_db.p4_j", "analyze", "status", "OK"}, row1)
+
+	// Missing second table must return an error without publishing partial results.
+	execCtx.results = nil
+	missingStmt := &tree.AnalyzeStmt{Entries: []*tree.AnalyzeTableEntry{
+		{Table: tree.NewTableName("p4_i", tree.ObjectNamePrefix{}, nil)},
+		{Table: tree.NewTableName("missing_tbl", tree.ObjectNamePrefix{}, nil)},
+	}}
+	err = handleAnalyzeStmt(ses, execCtx, missingStmt)
+	require.Error(t, err)
+	require.Nil(t, execCtx.results)
+}
+
 func newAnalyzeHandlerTestSession(t *testing.T, ctrl *gomock.Controller) (*Session, *ExecCtx) {
 	t.Helper()
 	ses := newTestSession(t, ctrl)
@@ -5877,13 +5952,42 @@ func Test_getExplainOption(t *testing.T) {
 	require.Nil(t, err)
 	require.Equal(t, option.Format, explain.EXPLAIN_FORMAT_TEXT)
 
-	_, err = getExplainOption(ctx, []tree.OptionElem{{Name: "format", Value: "json"}})
+	option, err = getExplainOption(ctx, []tree.OptionElem{{Name: "format", Value: "json"}})
+	require.Nil(t, err)
+	require.Equal(t, option.Format, explain.EXPLAIN_FORMAT_JSON)
+
+	_, err = getExplainOption(ctx, []tree.OptionElem{
+		{Name: "format", Value: "json"},
+		{Name: "analyze", Value: "true"},
+	})
+	require.NotNil(t, err)
+	_, err = getExplainOption(ctx, []tree.OptionElem{
+		{Name: "format", Value: "json"},
+		{Name: "phyplan", Value: "true"},
+	})
+	require.NotNil(t, err)
+	_, err = getExplainOption(ctx, []tree.OptionElem{
+		{Name: "format", Value: "json"},
+		{Name: "check", Value: `["Table Scan"]`},
+	})
+	require.NotNil(t, err)
+	_, err = getExplainOption(ctx, []tree.OptionElem{
+		{Name: "format", Value: "json"},
+		{Name: "check", Value: `[]`},
+	})
+	require.NotNil(t, err)
+	_, err = getExplainOption(ctx, []tree.OptionElem{
+		{Name: "format", Value: "json"},
+		{Name: "format", Value: "text"},
+	})
 	require.NotNil(t, err)
 
 	_, err = getExplainOption(ctx, []tree.OptionElem{{Name: "format", Value: "dot"}})
 	require.NotNil(t, err)
 
 	_, err = getExplainOption(ctx, []tree.OptionElem{{Name: "format", Value: "???"}})
+	require.NotNil(t, err)
+	_, err = getExplainOption(ctx, []tree.OptionElem{{Name: "format", Value: "traditional"}})
 	require.NotNil(t, err)
 
 	// other
