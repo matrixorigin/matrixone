@@ -15,14 +15,17 @@
 package maintenance
 
 import (
+	"bytes"
 	"context"
 	"math"
 	"testing"
 	"time"
 
+	"github.com/hamba/avro/v2/ocf"
 	"github.com/stretchr/testify/require"
 
 	"github.com/matrixorigin/matrixone/pkg/iceberg/api"
+	icebergcatalog "github.com/matrixorigin/matrixone/pkg/iceberg/catalog"
 	icebergmetadata "github.com/matrixorigin/matrixone/pkg/iceberg/metadata"
 	"github.com/matrixorigin/matrixone/pkg/iceberg/model"
 )
@@ -284,6 +287,83 @@ func TestExpireSnapshotsPlannerSkipsUnneededMetadataReads(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestExpireSnapshotsRunnerRetainsInlineManifestAfterTableUpgrade(t *testing.T) {
+	const tableJSON = `{
+		"format-version":2,"table-uuid":"22dd1325-3f3e-4441-8969-2aff5f3e2bc2",
+		"location":"s3://warehouse/orders","last-sequence-number":2,
+		"last-updated-ms":1767484800000,"last-column-id":1,"current-schema-id":0,
+		"schemas":[{"type":"struct","schema-id":0,"fields":[{"id":1,"name":"region","type":"string","required":false}]}],
+		"default-spec-id":0,"last-partition-id":1000,
+		"partition-specs":[{"spec-id":0,"fields":[{"source-id":1,"field-id":1000,"name":"region","transform":"identity"}]}],
+		"sort-orders":[{"order-id":0,"fields":[]}],"default-sort-order-id":0,
+		"current-snapshot-id":3,"refs":{"main":{"snapshot-id":3,"type":"branch"},"legacy":{"snapshot-id":1,"type":"tag"}},
+		"snapshots":[
+			{"snapshot-id":1,"timestamp-ms":1767225600000,"manifests":["s3://warehouse/orders/metadata/legacy.avro"]},
+			{"snapshot-id":2,"parent-snapshot-id":1,"timestamp-ms":1767312000000,"sequence-number":1,"manifest-list":"s3://warehouse/orders/metadata/snap-2.avro"},
+			{"snapshot-id":3,"parent-snapshot-id":2,"timestamp-ms":1767398400000,"sequence-number":2,"manifest-list":"s3://warehouse/orders/metadata/snap-3.avro"}
+		]
+	}`
+	const legacyManifestSchema = `{"type":"record","name":"manifest_entry","fields":[
+		{"name":"status","type":"int","field-id":0},
+		{"name":"snapshot_id","type":"long","field-id":1},
+		{"name":"data_file","field-id":2,"type":{"type":"record","name":"r2","fields":[
+			{"name":"file_path","type":"string","field-id":100},
+			{"name":"file_format","type":"string","field-id":101},
+			{"name":"partition","field-id":102,"type":{"type":"record","name":"r102","fields":[{"name":"region","type":["null","string"],"field-id":1000}]}},
+			{"name":"record_count","type":"long","field-id":103},
+			{"name":"file_size_in_bytes","type":"long","field-id":104},
+			{"name":"block_size_in_bytes","type":"long","field-id":105}
+		]}}
+	]}`
+	var legacyManifest bytes.Buffer
+	encoder, err := ocf.NewEncoder(legacyManifestSchema, &legacyManifest, ocf.WithMetadata(map[string][]byte{
+		"format-version": []byte("1"),
+		"schema":         []byte(`{"type":"struct","schema-id":0,"fields":[{"id":1,"name":"region","type":"string","required":false}]}`),
+		"partition-spec": []byte(`[{"source-id":1,"field-id":1000,"name":"region","transform":"identity"}]`),
+	}))
+	require.NoError(t, err)
+	require.NoError(t, encoder.Encode(map[string]any{
+		"status": int32(api.ManifestEntryAdded), "snapshot_id": int64(1),
+		"data_file": map[string]any{
+			"file_path": "s3://warehouse/orders/data/legacy.parquet", "file_format": "PARQUET",
+			"partition": map[string]any{"region": nil}, "record_count": int64(1),
+			"file_size_in_bytes": int64(10), "block_size_in_bytes": int64(64 << 20),
+		},
+	}))
+	require.NoError(t, encoder.Close())
+	legacyEntries, err := icebergmetadata.ReadManifest(legacyManifest.Bytes())
+	require.NoError(t, err)
+	require.Len(t, legacyEntries, 1)
+	reader := expireObjectReader{objects: map[string][]byte{"s3://warehouse/orders/metadata/legacy.avro": legacyManifest.Bytes()}}
+	catalog := &icebergcatalog.MockClient{LoadTableFunc: func(_ context.Context, req api.LoadTableRequest) (*api.LoadTableResponse, error) {
+		require.Equal(t, "all", req.Snapshots)
+		return &api.LoadTableResponse{MetadataJSON: []byte(tableJSON), MetadataLocation: "s3://warehouse/orders/metadata/v3.json"}, nil
+	}}
+	loader := CatalogMetadataLoader{Client: catalog}
+	req := expireRequest("older_than=2026-01-03,retain_last=1")
+	meta, err := loader.LoadMaintenanceTableMetadata(t.Context(), req)
+	require.NoError(t, err)
+	const expiredManifest = "s3://warehouse/orders/metadata/expired.avro"
+	const expiredData = "s3://warehouse/orders/data/expired.parquet"
+	expired, current := meta.Snapshots[1], meta.Snapshots[2]
+	writeExpireTestManifestList(t, reader, expired, writeExpireTestManifest(t, reader, meta, expired, expiredManifest, expiredData))
+	writeExpireTestManifestList(t, reader, current, writeExpireTestManifest(t, reader, meta, current,
+		"s3://warehouse/orders/metadata/current.avro", "s3://warehouse/orders/data/current.parquet"))
+	planner := expireTestPlanner(meta, reader)
+	planner.Loader = loader
+	committer := &fakeMaintenanceCommitter{result: &api.CommitResult{SnapshotID: 3}}
+	recorder := &fakeMaintenanceOrphanRecorder{}
+	result, err := (CommitRunner{Planner: planner, Committer: committer, OrphanRecorder: recorder}).RunMaintenance(t.Context(), req)
+	require.NoError(t, err, "upgraded table expiration: result=%+v commits=%d candidates=%d", result, len(committer.requests), len(recorder.candidates))
+	require.Equal(t, uint64(3), result.RemovedFileCount)
+	require.Len(t, committer.requests, 1)
+	require.Equal(t, []api.CommitUpdate{{Type: "remove-snapshots", SnapshotIDs: []int64{2}}}, committer.requests[0].Updates)
+	require.Len(t, recorder.candidates, 3)
+	require.Equal(t, expired.ManifestList, recorder.candidates[0].FilePath)
+	require.Equal(t, expiredManifest, recorder.candidates[1].FilePath)
+	require.Equal(t, expiredData, recorder.candidates[2].FilePath)
 }
 
 func TestExpireSnapshotsPlannerRequiresRetainedMetadata(t *testing.T) {
