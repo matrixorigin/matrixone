@@ -133,24 +133,6 @@ func waitPendingPublicationSignal(t *testing.T, phase string, signal <-chan stru
 	}
 }
 
-func waitPendingPublicationResult(t *testing.T, phase string, done <-chan error, cancel, release func()) error {
-	t.Helper()
-	timer := time.NewTimer(pendingPublicationTestWatchdog)
-	defer timer.Stop()
-	select {
-	case err := <-done:
-		return err
-	case <-timer.C:
-		cancel()
-		if release != nil {
-			release()
-		}
-		err := <-done
-		t.Fatalf("%s did not complete within %s; returned %v after cancellation", phase, pendingPublicationTestWatchdog, err)
-		return err
-	}
-}
-
 func TestS3FSDefaultPolicyReadWhileFullObjectPublicationPending(t *testing.T) {
 	for _, mode := range []string{"sparse", "dense", "partial-hit", "read-to-end", "cancel-between-entries", "error-between-entries", "publication-failure", "custom-cache"} {
 		t.Run(mode, func(t *testing.T) {
@@ -236,30 +218,23 @@ func TestS3FSDefaultPolicyReadWhileFullObjectPublicationPending(t *testing.T) {
 			if mode == "cancel-between-entries" || mode == "error-between-entries" {
 				// A follower whose bytes no download covers reads them as bounded ranges.
 				fs.diskCache.finishDownload(diskPath, fs.diskCache.download(diskPath))
-				readCtx, stop := context.WithCancel(context.Background())
-				defer stop()
-				secondRead := make(chan struct{})
 				injected := errors.New("injected range failure")
-				storage.beforeRead = func(ctx context.Context, min *int64) error {
-					if min == nil || *min != secondOffset {
-						return nil
+				err := runPendingPublicationPhase(t, "bounded follower read", unblock, func(parent context.Context) error {
+					readCtx, stop := context.WithCancel(parent)
+					defer stop()
+					storage.beforeRead = func(ctx context.Context, min *int64) error {
+						if min == nil || *min != secondOffset {
+							return nil
+						}
+						// Let the range error reach the group before any caller cancellation.
+						if mode == "error-between-entries" {
+							return injected
+						}
+						stop()
+						return ctx.Err()
 					}
-					close(secondRead)
-					if mode == "error-between-entries" {
-						return injected
-					}
-					<-ctx.Done()
-					return ctx.Err()
-				}
-				done := make(chan error, 1)
-				go func() { done <- fs.Read(readCtx, follower) }()
-				waitPendingPublicationSignal(t, "second bounded read start", secondRead, func() {
-					stop()
-					unblock()
-					<-done
+					return fs.Read(readCtx, follower)
 				})
-				stop()
-				err := waitPendingPublicationResult(t, "cancelled follower read", done, stop, unblock)
 				if mode == "error-between-entries" {
 					require.ErrorIs(t, err, injected)
 				} else {

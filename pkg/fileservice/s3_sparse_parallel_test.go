@@ -18,7 +18,6 @@ import (
 	"context"
 	"errors"
 	"io"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -31,8 +30,8 @@ type blockingSparseStorage struct {
 	ObjectStorage
 	firstStarted  chan struct{}
 	secondStarted chan struct{}
-	releaseFirst  <-chan struct{}
-	far           int64
+
+	far int64
 }
 
 type countingSparseStorage struct {
@@ -56,8 +55,12 @@ func (s *failingSparseStorage) Read(ctx context.Context, key string, min, max *i
 		return nil, ctx.Err()
 	}
 	if min != nil && *min == s.far {
-		<-s.firstStarted
-		return nil, s.err
+		select {
+		case <-s.firstStarted:
+			return nil, s.err
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
 	}
 	return s.ObjectStorage.Read(ctx, key, min, max)
 }
@@ -80,12 +83,17 @@ func (s *blockingSparseStorage) Read(ctx context.Context, key string, min, max *
 		case 0:
 			close(s.firstStarted)
 			select {
-			case <-s.releaseFirst:
+			case <-s.secondStarted:
 			case <-ctx.Done():
 				return nil, ctx.Err()
 			}
 		case s.far:
 			close(s.secondStarted)
+			select {
+			case <-s.firstStarted:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
 		}
 	}
 	return s.ObjectStorage.Read(ctx, key, min, max)
@@ -93,8 +101,7 @@ func (s *blockingSparseStorage) Read(ctx context.Context, key string, min, max *
 
 func TestS3FSSparseRangesStartTogether(t *testing.T) {
 	const far = 9 << 20
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
+	ctx := t.Context()
 	fs, err := NewS3FS(ctx, ObjectStorageArguments{
 		Name: "s3", Endpoint: "disk", Bucket: t.TempDir(),
 	}, CacheConfig{
@@ -109,35 +116,24 @@ func TestS3FSSparseRangesStartTogether(t *testing.T) {
 		FilePath: "object", Entries: []IOEntry{{Size: int64(len(data)), Data: data}},
 		Policy: SkipDiskCache | SkipMemoryCache,
 	}))
-	release := make(chan struct{})
-	unblock := sync.OnceFunc(func() { close(release) })
-	t.Cleanup(unblock)
 	storage := &blockingSparseStorage{
 		ObjectStorage: fs.storage, firstStarted: make(chan struct{}),
-		secondStarted: make(chan struct{}), releaseFirst: release, far: far,
+		secondStarted: make(chan struct{}), far: far,
 	}
 	fs.storage = storage
 	vector := &IOVector{FilePath: "object", Policy: SkipAllCache,
 		Entries: []IOEntry{{Offset: 0, Size: 1}, {Offset: far, Size: 1}}}
 	defer vector.Release()
-	done := make(chan error, 1)
-	go func() { done <- fs.Read(ctx, vector) }()
-	select {
-	case <-storage.firstStarted:
-	case <-time.After(3 * time.Second):
-		cancel()
-		t.Fatal("first sparse range did not start")
+	readCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	require.NoError(t, fs.Read(readCtx, vector))
+	for _, started := range []chan struct{}{storage.firstStarted, storage.secondStarted} {
+		select {
+		case <-started:
+		default:
+			t.Fatal("expected two separate sparse reads")
+		}
 	}
-	select {
-	case <-storage.secondStarted:
-	case <-time.After(3 * time.Second):
-		cancel()
-		unblock()
-		<-done
-		t.Fatal("second sparse range waited for the first")
-	}
-	unblock()
-	require.NoError(t, <-done)
 	require.Equal(t, []byte{'a'}, vector.Entries[0].Data)
 	require.Equal(t, []byte{'b'}, vector.Entries[1].Data)
 }
@@ -178,8 +174,7 @@ func TestS3FSSparsePrefetchDoesNotPrecedeDirectWriter(t *testing.T) {
 
 func TestS3FSSparsePrefetchCancelsSiblingOnError(t *testing.T) {
 	const far = 9 << 20
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
+	ctx := t.Context()
 	fs, err := NewS3FS(ctx, ObjectStorageArguments{
 		Name: "s3", Endpoint: "disk", Bucket: t.TempDir(),
 	}, CacheConfig{
@@ -202,16 +197,11 @@ func TestS3FSSparsePrefetchCancelsSiblingOnError(t *testing.T) {
 	vector := &IOVector{FilePath: "object", Policy: SkipAllCache,
 		Entries: []IOEntry{{Offset: 0, Size: 1}, {Offset: far, Size: 1}}}
 	defer vector.Release()
-	done := make(chan error, 1)
-	go func() { done <- fs.Read(ctx, vector) }()
-	select {
-	case err := <-done:
-		require.ErrorIs(t, err, injected)
-	case <-time.After(3 * time.Second):
-		cancel()
-		<-done
-		t.Fatal("sparse read did not cancel and join its blocked sibling")
-	}
+	readCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	err = fs.Read(readCtx, vector)
+	require.NoError(t, readCtx.Err(), "sibling must be cancelled by the range failure")
+	require.ErrorIs(t, err, injected)
 	select {
 	case <-storage.firstDone:
 	default:
