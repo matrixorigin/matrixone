@@ -773,7 +773,7 @@ func (ctr *container) processAggregateFuncRange(
 	// RANGE frames that can select disjoint civil-time spans continue below.
 	ag := ap.Aggs[idx]
 	prefixRows := cumulativeRowsFrame(frame, ctr.ps, ctr.bat.RowCount())
-	if ag.IsDistinct() && len(ag.GetArgExpressions()) == 1 && ag.GetExtraInformation() == nil &&
+	if ag.IsDistinct() && len(ag.GetArgExpressions()) == 1 && ag.GetExtraConfig() == nil &&
 		(frame.Type == plan.FrameClause_ROWS && frame.Start != nil && !frame.Start.UnBounded && !prefixRows ||
 			boundedSlidingRangeFrame(frame, ctr.orderVecs)) {
 		switch ag.GetAggID() {
