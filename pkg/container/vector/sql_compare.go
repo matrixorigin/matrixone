@@ -54,6 +54,10 @@ func NewSQLColumn(v *Vector) SQLColumn {
 	case v.IsConst():
 		return SQLColumn{vec: v}
 	default:
+		// Comparators read data directly.
+		if v.class >= DICT {
+			v.mustFlatten()
+		}
 		return SQLColumn{vec: v, nulls: &v.nsp, mask: -1}
 	}
 }
@@ -73,7 +77,7 @@ func AppendSQLColumns(dst []SQLColumn, vecs ...*Vector) []SQLColumn {
 
 // SQLCompare orders row i of a against row j of b: negative, zero or positive.
 // Two NULLs are equal. It has no state, so one SQLCompare serves any columns
-// of its type, flat, dictionary or constant, and any number of goroutines. Type, direction,
+// of its type, flat or constant, and any number of goroutines. Type, direction,
 // NULL placement and collation are resolved when it is made.
 type SQLCompare func(a SQLColumn, i int64, b SQLColumn, j int64) int
 
@@ -149,19 +153,8 @@ func compareAnyRows(a SQLColumn, i int64, b SQLColumn, j int64) int {
 	return 0
 }
 
-// Compare values, not dictionary codes: two columns can use different dictionaries.
-func sqlFixedAt[T any](v *Vector, i int64) T {
-	if v.IsDict() {
-		return dictFixedAt[T](v, int(i))
-	}
-	return fixedElem[T](v.data, i)
-}
-
 // bytesAt returns the bytes of row i, already masked, of a varlena column.
 func (c SQLColumn) bytesAt(i int64) []byte {
-	if c.vec.IsDict() {
-		return c.vec.dictVarlenaAt(int(i)).GetByteSlice(c.vec.area)
-	}
 	return varlenaElem(c.vec.data, i).GetByteSlice(c.vec.area)
 }
 
@@ -186,7 +179,7 @@ func orderedSQLCompare[T types.OrderedT](o sqlOrder) SQLCompare {
 		if aNull || bNull {
 			return compareNulls(aNull, bNull, nullsLast)
 		}
-		x, y := sqlFixedAt[T](a.vec, i), sqlFixedAt[T](b.vec, j)
+		x, y := fixedElem[T](a.vec.data, i), fixedElem[T](b.vec.data, j)
 		if x < y {
 			return less
 		}
@@ -212,7 +205,7 @@ func fixedSQLCompare[T types.FixedSizeT](o sqlOrder, asc, desc func(x, y T) int)
 		if aNull || bNull {
 			return compareNulls(aNull, bNull, nullsLast)
 		}
-		return compare(sqlFixedAt[T](a.vec, i), sqlFixedAt[T](b.vec, j))
+		return compare(fixedElem[T](a.vec.data, i), fixedElem[T](b.vec.data, j))
 	}
 }
 

@@ -412,7 +412,6 @@ func TestDictSQLCompareReadsValues(t *testing.T) {
 					require.Equal(t, want, cmp(da, i, b, j))
 				}
 			}
-			require.True(t, dx.IsDict() && dy.IsDict())
 		})
 	}
 }
@@ -442,28 +441,29 @@ func TestDictSQLColumnAccountCapacity(t *testing.T) {
 	v.ChargeFlattenTo(q)
 	require.ErrorIs(t, v.Flatten(), mpool.ErrAllocationAccountCapacity)
 
-	cmp, err := NewSQLCompare(c.typ, false, false)
-	require.NoError(t, err)
-	col := NewSQLColumn(&v)
-	require.Zero(t, cmp(col, 0, NewSQLColumn(src), 0))
-	require.True(t, v.IsDict())
-
-	// A whole-slice accessor still has to materialize the column.
-	var recovered *moerr.Error
-	func() {
-		defer func() {
-			if p := recover(); p != nil {
-				recovered = moerr.ConvertPanicError(t.Context(), p)
-			}
+	// A SQL column and a whole-slice accessor both materialize the column;
+	// the rejection panics as a retryable capacity error and leaves the
+	// vector a readable DICT.
+	for _, read := range []func(){
+		func() { NewSQLColumn(&v) },
+		func() { MustFixedColNoTypeCheck[int32](&v) },
+	} {
+		var recovered *moerr.Error
+		func() {
+			defer func() {
+				if p := recover(); p != nil {
+					recovered = moerr.ConvertPanicError(t.Context(), p)
+				}
+			}()
+			read()
 		}()
-		MustFixedColNoTypeCheck[int32](&v)
-	}()
-	require.NotNil(t, recovered)
-	require.Equal(t, moerr.ErrMPoolCapacity, recovered.ErrorCode())
-	require.Equal(t, moerr.ER_ENGINE_OUT_OF_MEMORY, recovered.MySQLCode())
-	require.True(t, mpool.IsRetryableAllocationCapacity(recovered))
-	require.ErrorContains(t, recovered, mpool.ErrAllocationAccountCapacity.Error())
-	require.True(t, v.IsDict())
+		require.NotNil(t, recovered)
+		require.Equal(t, moerr.ErrMPoolCapacity, recovered.ErrorCode())
+		require.Equal(t, moerr.ER_ENGINE_OUT_OF_MEMORY, recovered.MySQLCode())
+		require.True(t, mpool.IsRetryableAllocationCapacity(recovered))
+		require.ErrorContains(t, recovered, mpool.ErrAllocationAccountCapacity.Error())
+		require.True(t, v.IsDict())
+	}
 	requireSameDictRows(t, src, &v)
 	require.Zero(t, query.CurrNB())
 	account.Seal()
