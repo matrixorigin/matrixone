@@ -387,6 +387,9 @@ func temporaryBindings(ses FeSession, tables tree.TableExprs, db string) map[str
 }
 
 func statementRequiresPersistentWriteAccess(ses FeSession, stmt tree.Statement, db string, ec *ExecCtx) bool {
+	if statementMutatesSequence(stmt) {
+		return true
+	}
 	allTemporary := func(tables tree.TableExprs) bool {
 		for _, target := range tables {
 			if !temporaryWriteTarget(ses, target, db) {
@@ -459,6 +462,314 @@ func statementRequiresPersistentWriteAccess(ses FeSession, stmt tree.Statement, 
 		return statementRequiresPersistentWriteAccess(ses, st.Statement, db, ec)
 	}
 	return stmt.GetQueryType() == tree.QueryTypeDDL || changesSessionCatalog(stmt, nil)
+}
+
+// statementMutatesSequence checks expressions before a statement can evaluate
+// a sequence mutation or open a transaction workspace.
+func statementMutatesSequence(stmt tree.Statement) bool {
+	switch st := stmt.(type) {
+	case *tree.Select:
+		return selectMentionsSequenceMutation(st)
+	case *tree.ParenSelect:
+		return selectMentionsSequenceMutation(st.Select)
+	case *tree.Do:
+		for _, item := range st.Exprs {
+			if exprMentionsSequenceMutation(item.Expr) {
+				return true
+			}
+		}
+	case *tree.ValuesStatement:
+		return rowsMentionSequenceMutation(st.Rows) || orderByMentionsSequenceMutation(st.OrderBy) ||
+			limitMentionsSequenceMutation(st.Limit)
+	case *tree.SetVar:
+		for _, assignment := range st.Assignments {
+			if assignment == nil {
+				continue
+			}
+			if exprMentionsSequenceMutation(assignment.Value) ||
+				exprMentionsSequenceMutation(assignment.Reserved) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func selectMentionsSequenceMutation(sel *tree.Select) bool {
+	if sel == nil {
+		return false
+	}
+	if sel.With != nil {
+		for _, cte := range sel.With.CTEs {
+			if cte == nil {
+				continue
+			}
+			if body, ok := cte.Stmt.(tree.SelectStatement); ok {
+				if selectStatementMentionsSequenceMutation(body) {
+					return true
+				}
+			} else if statementMutatesSequence(cte.Stmt) {
+				return true
+			}
+		}
+	}
+	if selectStatementMentionsSequenceMutation(sel.Select) {
+		return true
+	}
+	if orderByMentionsSequenceMutation(sel.OrderBy) {
+		return true
+	}
+	if limitMentionsSequenceMutation(sel.Limit) {
+		return true
+	}
+	if sel.TimeWindow != nil {
+		tw := sel.TimeWindow
+		if tw.Interval != nil && exprMentionsSequenceMutation(tw.Interval.Val) {
+			return true
+		}
+		if tw.Sliding != nil && exprMentionsSequenceMutation(tw.Sliding.Val) {
+			return true
+		}
+		if tw.Fill != nil && exprMentionsSequenceMutation(tw.Fill.Val) {
+			return true
+		}
+	}
+	return false
+}
+
+func selectStatementMentionsSequenceMutation(s tree.SelectStatement) bool {
+	switch c := s.(type) {
+	case nil:
+		return false
+	case *tree.SelectClause:
+		if c.From != nil {
+			for _, te := range c.From.Tables {
+				if tableExprMentionsSequenceMutation(te) {
+					return true
+				}
+			}
+		}
+		for _, se := range c.Exprs {
+			if exprMentionsSequenceMutation(se.Expr) {
+				return true
+			}
+		}
+		if c.Where != nil && exprMentionsSequenceMutation(c.Where.Expr) {
+			return true
+		}
+		if c.Having != nil && exprMentionsSequenceMutation(c.Having.Expr) {
+			return true
+		}
+		if c.GroupBy != nil {
+			for _, exprs := range c.GroupBy.GroupByExprsList {
+				if exprsMentionSequenceMutation(exprs) {
+					return true
+				}
+			}
+			return exprsMentionSequenceMutation(c.GroupBy.GroupingSet)
+		}
+		return false
+	case *tree.UnionClause:
+		return selectStatementMentionsSequenceMutation(c.Left) ||
+			selectStatementMentionsSequenceMutation(c.Right)
+	case *tree.ParenSelect:
+		return selectMentionsSequenceMutation(c.Select)
+	case *tree.Select:
+		return selectMentionsSequenceMutation(c)
+	case *tree.ValuesClause:
+		return rowsMentionSequenceMutation(c.Rows)
+	}
+	return false
+}
+
+func tableExprMentionsSequenceMutation(te tree.TableExpr) bool {
+	switch t := te.(type) {
+	case nil:
+		return false
+	case *tree.AliasedTableExpr:
+		return tableExprMentionsSequenceMutation(t.Expr)
+	case *tree.JoinTableExpr:
+		if tableExprMentionsSequenceMutation(t.Left) || tableExprMentionsSequenceMutation(t.Right) {
+			return true
+		}
+		if on, ok := t.Cond.(*tree.OnJoinCond); ok && exprMentionsSequenceMutation(on.Expr) {
+			return true
+		}
+		return false
+	case *tree.TableFunction:
+		return (t.Func != nil && exprMentionsSequenceMutation(t.Func)) || selectMentionsSequenceMutation(t.SelectStmt)
+	case *tree.StatementSource:
+		return statementMutatesSequence(t.Statement)
+	case *tree.ApplyTableExpr:
+		return tableExprMentionsSequenceMutation(t.Left) || tableExprMentionsSequenceMutation(t.Right)
+	case *tree.ParenTableExpr:
+		return tableExprMentionsSequenceMutation(t.Expr)
+	case *tree.Select:
+		return selectMentionsSequenceMutation(t)
+	case *tree.ParenSelect:
+		return selectMentionsSequenceMutation(t.Select)
+	case *tree.Subquery:
+		return selectStatementMentionsSequenceMutation(t.Select)
+	}
+	return false
+}
+
+func rowsMentionSequenceMutation(rows []tree.Exprs) bool {
+	for _, row := range rows {
+		if exprsMentionSequenceMutation(row) {
+			return true
+		}
+	}
+	return false
+}
+
+func limitMentionsSequenceMutation(limit *tree.Limit) bool {
+	return limit != nil && (exprMentionsSequenceMutation(limit.Offset) || exprMentionsSequenceMutation(limit.Count))
+}
+
+func orderByMentionsSequenceMutation(orderBy tree.OrderBy) bool {
+	for _, order := range orderBy {
+		if order != nil && exprMentionsSequenceMutation(order.Expr) {
+			return true
+		}
+	}
+	return false
+}
+
+func windowSpecMentionsSequenceMutation(spec *tree.WindowSpec) bool {
+	if spec == nil {
+		return false
+	}
+	for _, e := range spec.PartitionBy {
+		if exprMentionsSequenceMutation(e) {
+			return true
+		}
+	}
+	if orderByMentionsSequenceMutation(spec.OrderBy) {
+		return true
+	}
+	if spec.Frame != nil {
+		frame := spec.Frame
+		for _, bound := range []*tree.FrameBound{frame.Start, frame.End} {
+			if bound != nil && exprMentionsSequenceMutation(bound.Expr) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// Follow expression children without rewriting the AST, which may be shared
+// by later executions of a prepared statement.
+func exprMentionsSequenceMutation(expr tree.Expr) bool {
+	switch e := expr.(type) {
+	case nil:
+		return false
+	case *tree.Subquery:
+		return selectStatementMentionsSequenceMutation(e.Select)
+	case *tree.ExprList:
+		return exprsMentionSequenceMutation(e.Exprs)
+	case *tree.ParenExpr:
+		return exprMentionsSequenceMutation(e.Expr)
+	case *tree.NotExpr:
+		return exprMentionsSequenceMutation(e.Expr)
+	case *tree.IsNullExpr:
+		return exprMentionsSequenceMutation(e.Expr)
+	case *tree.IsNotNullExpr:
+		return exprMentionsSequenceMutation(e.Expr)
+	case *tree.IsUnknownExpr:
+		return exprMentionsSequenceMutation(e.Expr)
+	case *tree.IsNotUnknownExpr:
+		return exprMentionsSequenceMutation(e.Expr)
+	case *tree.IsTrueExpr:
+		return exprMentionsSequenceMutation(e.Expr)
+	case *tree.IsNotTrueExpr:
+		return exprMentionsSequenceMutation(e.Expr)
+	case *tree.IsFalseExpr:
+		return exprMentionsSequenceMutation(e.Expr)
+	case *tree.IsNotFalseExpr:
+		return exprMentionsSequenceMutation(e.Expr)
+	case *tree.AndExpr:
+		return exprMentionsSequenceMutation(e.Left) || exprMentionsSequenceMutation(e.Right)
+	case *tree.OrExpr:
+		return exprMentionsSequenceMutation(e.Left) || exprMentionsSequenceMutation(e.Right)
+	case *tree.XorExpr:
+		return exprMentionsSequenceMutation(e.Left) || exprMentionsSequenceMutation(e.Right)
+	case *tree.ComparisonExpr:
+		return exprMentionsSequenceMutation(e.Left) || exprMentionsSequenceMutation(e.Right) ||
+			exprMentionsSequenceMutation(e.Escape)
+	case *tree.RangeCond:
+		return exprMentionsSequenceMutation(e.Left) || exprMentionsSequenceMutation(e.From) ||
+			exprMentionsSequenceMutation(e.To)
+	case *tree.UnaryExpr:
+		return exprMentionsSequenceMutation(e.Expr)
+	case *tree.BinaryExpr:
+		return exprMentionsSequenceMutation(e.Left) || exprMentionsSequenceMutation(e.Right)
+	case *tree.CastExpr:
+		return exprMentionsSequenceMutation(e.Expr)
+	case *tree.BitCastExpr:
+		return exprMentionsSequenceMutation(e.Expr)
+	case *tree.SerialExtractExpr:
+		return exprMentionsSequenceMutation(e.SerialExpr) || exprMentionsSequenceMutation(e.IndexExpr)
+	case *tree.IntervalExpr:
+		return exprMentionsSequenceMutation(e.Expr)
+	case *tree.DefaultVal:
+		return exprMentionsSequenceMutation(e.Expr)
+	case *tree.VarExpr:
+		return exprMentionsSequenceMutation(e.Expr)
+	case *tree.FuncExpr:
+		return sequenceFuncExprMutates(e) || exprsMentionSequenceMutation(e.Exprs) ||
+			orderByMentionsSequenceMutation(e.OrderBy) || windowSpecMentionsSequenceMutation(e.WindowSpec)
+	case *tree.Tuple:
+		return exprsMentionSequenceMutation(e.Exprs)
+	case *tree.CaseExpr:
+		if exprMentionsSequenceMutation(e.Expr) {
+			return true
+		}
+		for _, when := range e.Whens {
+			if when == nil {
+				continue
+			}
+			if exprMentionsSequenceMutation(when.Cond) || exprMentionsSequenceMutation(when.Val) {
+				return true
+			}
+		}
+		return exprMentionsSequenceMutation(e.Else)
+	case tree.SampleExpr:
+		columns, _ := e.GetColumns()
+		return exprsMentionSequenceMutation(columns)
+	case *tree.SampleExpr:
+		return exprMentionsSequenceMutation(*e)
+	case *tree.FullTextMatchExpr:
+		for _, keyPart := range e.KeyParts {
+			if keyPart != nil && exprMentionsSequenceMutation(keyPart.Expr) {
+				return true
+			}
+		}
+		return exprMentionsSequenceMutation(e.Pattern)
+	}
+	return false
+}
+
+func exprsMentionSequenceMutation(exprs tree.Exprs) bool {
+	for _, expr := range exprs {
+		if exprMentionsSequenceMutation(expr) {
+			return true
+		}
+	}
+	return false
+}
+
+func sequenceFuncExprMutates(fn *tree.FuncExpr) bool {
+	if fn.FuncName != nil && isSequenceMutator(fn.FuncName.Origin()) {
+		return true
+	}
+	name, ok := fn.Func.FunctionReference.(*tree.UnresolvedName)
+	return ok && isSequenceMutator(name.ColName())
+}
+
+func isSequenceMutator(name string) bool {
+	return strings.EqualFold(name, "nextval") || strings.EqualFold(name, "setval")
 }
 
 // Leave derived tables and CTE references to the binder. A qualified

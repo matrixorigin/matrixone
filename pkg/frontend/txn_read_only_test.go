@@ -60,6 +60,18 @@ func TestReadOnlyTransactionAdmission(t *testing.T) {
 		"select id from t where id=1 for update", "select * from tt join t on tt.id=t.id for update",
 		"create temporary table tt2(a int)", "drop temporary table tt", "drop table tt", "truncate table tt", "alter table tt add v int",
 		"drop table tt, t", "insert into otherdb.tt values (1)", "explain analyze delete from t",
+		"select NEXTVAL('s')", "select setval('s', 10, false)", "(select nextval('s'))",
+		"set @v = nextval('s')", "do 1, @v := setval('s', 10)",
+		"select 1 + coalesce(nextval('s'), 0)", "select case when nextval('s') > 1 then 1 else 0 end",
+		"select a from t where a in (select nextval('s'))",
+		"select x.n from (select setval('s', 10) as n) x",
+		"with c as (select nextval('s') as n) select n from c",
+		"select 1 union all select nextval('s')", "values row(nextval('s'))",
+		"select * from generate_series(1, nextval('s')) g",
+		"select a from t join u on a = nextval('s')",
+		"select sum(a) over (order by nextval('s')) from t",
+		"select a from t order by nextval('s')", "select a from t limit nextval('s')",
+		"explain analyze select nextval('s')", "explain phyplan select setval('s', 10)",
 	} {
 		err := enforceReadOnlyTxnAccessMode(ses, ec, input, parse(sql))
 		require.True(t, moerr.IsMoErrCode(err, moerr.ErrCantExecuteInReadOnlyTransaction), sql)
@@ -71,6 +83,8 @@ func TestReadOnlyTransactionAdmission(t *testing.T) {
 		"select 1", "commit", "rollback", "explain delete from t", "prepare p from 'insert into t values(1)'",
 		"replace into tt values (1)", "select * from tt for update", "select * from t for share", "select * from t lock in share mode",
 		"insert into tt values (1)", "update tt set a=1", "delete from tt",
+		"select currval('s'), lastval()", "set @v = currval('s')", "do lastval()",
+		"select 'nextval', 'setval'", "explain select nextval('s')", "prepare p from 'select nextval(''s'')'",
 	} {
 		require.NoError(t, enforceReadOnlyTxnAccessMode(ses, ec, input, parse(sql)), sql)
 	}

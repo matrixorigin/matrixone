@@ -80,6 +80,54 @@ func TestTxnReadOnlyAssignmentSQL(t *testing.T) {
 			require.Equal(t, want, unqualified)
 			require.Equal(t, want, session)
 		}
+		run("read-only transaction blocks sequence mutations", func(t *testing.T, exec func(string) error, conn *sql.Conn) {
+			require.NoError(t, exec("create sequence s start with 1"))
+			assertNextValue := func(want int) {
+				t.Helper()
+				var value int
+				require.NoError(t, conn.QueryRowContext(ctx, "select nextval('s')").Scan(&value))
+				require.Equal(t, want, value)
+			}
+			assertNextValue(1)
+			require.NoError(t, exec("prepare p from 'select nextval(''s'')'"))
+			require.NoError(t, exec("set @x = 7"))
+			require.NoError(t, exec("start transaction read only"))
+			for _, probe := range []string{
+				"select nextval('s')",
+				"select setval('s', '10')",
+				"set @x = nextval('s')",
+				"do nextval('s')",
+				"with c as (select nextval('s') as n) select n from c",
+				"select (select setval('s', '10'))",
+				"execute p",
+			} {
+				t.Run(probe, func(t *testing.T) {
+					mysqlError(t, exec(probe), 1792, "25006")
+					var one, current, last int
+					require.NoError(t, conn.QueryRowContext(ctx, "select 1, currval('s'), lastval()").Scan(&one, &current, &last))
+					require.Equal(t, 1, one)
+					require.Equal(t, 1, current)
+					require.Equal(t, 1, last)
+				})
+			}
+			t.Run("rejects before evaluating earlier assignments", func(t *testing.T) {
+				for _, probe := range []string{
+					"set @x = 42, @y = nextval('s')",
+					"do @x := 42, setval('s', '10')",
+				} {
+					mysqlError(t, exec(probe), 1792, "25006")
+					var value int
+					require.NoError(t, conn.QueryRowContext(ctx, "select @x").Scan(&value))
+					require.Equal(t, 7, value, probe)
+				}
+			})
+			// Unrelated writes still fail after the read probes, so the
+			// sequence error did not end the original read-only transaction.
+			mysqlError(t, exec("insert into t values (30)"), 1792, "25006")
+			require.NoError(t, exec("commit"))
+			require.NoError(t, exec("deallocate prepare p"))
+			assertNextValue(2)
+		})
 		run("session mode preserves the active transaction", func(t *testing.T, exec func(string) error, conn *sql.Conn) {
 			require.NoError(t, exec("begin"))
 			require.NoError(t, exec("insert into t values (20)"))
