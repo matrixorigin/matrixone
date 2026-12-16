@@ -1749,6 +1749,69 @@ func (builder *QueryBuilder) normalizeColumnDomain(filters []*plan.Expr) []*plan
 	return newFilters
 }
 
+// foldContradictedScanFilters replaces the filters of a scan that keep no row
+// by FALSE, so that it reads nothing (see columnEqualityContradicted). It runs
+// after join ordering, which pushes deduced column equalities onto scans.
+func (builder *QueryBuilder) foldContradictedScanFilters(nodeID int32) {
+	node := builder.qry.Nodes[nodeID]
+	for _, child := range node.Children {
+		builder.foldContradictedScanFilters(child)
+	}
+	if node.NodeType != plan.Node_TABLE_SCAN || len(node.FilterList) < 2 {
+		return
+	}
+	var conjuncts []*plan.Expr
+	for _, filter := range node.FilterList {
+		flattenLogicalExpressions(filter, "and", &conjuncts)
+	}
+	if columnEqualityContradicted(conjuncts) {
+		node.FilterList = []*plan.Expr{MakeFalseExpr()}
+	}
+}
+
+// columnEqualityContradicted reports conjuncts x = y and x <> y on the same two
+// columns of one type: no row satisfies both, and a NULL fails x = y. A join
+// that equates two columns of one table with a third, such as v.id = e.src
+// and v.id = e.dst, gives that table's scan e.src = e.dst; a predicate
+// e.src <> e.dst beside it then keeps no row, and the scan reads nothing.
+func columnEqualityContradicted(conjuncts []*plan.Expr) bool {
+	type columnPair [4]int32
+	var equal, unequal map[columnPair]bool
+	for _, conjunct := range conjuncts {
+		fn := conjunct.GetF()
+		if fn == nil || fn.Func == nil || len(fn.Args) != 2 {
+			continue
+		}
+		left, right := fn.Args[0].GetCol(), fn.Args[1].GetCol()
+		if left == nil || right == nil || fn.Args[0].Typ.Id != fn.Args[1].Typ.Id || fn.Args[0].Typ.Scale != fn.Args[1].Typ.Scale {
+			continue
+		}
+		pair := columnPair{left.RelPos, left.ColPos, right.RelPos, right.ColPos}
+		if pair[0] > pair[2] || pair[0] == pair[2] && pair[1] > pair[3] {
+			pair = columnPair{right.RelPos, right.ColPos, left.RelPos, left.ColPos}
+		}
+		switch fn.Func.ObjName {
+		case "=":
+			if unequal[pair] {
+				return true
+			}
+			if equal == nil {
+				equal = make(map[columnPair]bool)
+			}
+			equal[pair] = true
+		case "<>", "!=":
+			if equal[pair] {
+				return true
+			}
+			if unequal == nil {
+				unequal = make(map[columnPair]bool)
+			}
+			unequal[pair] = true
+		}
+	}
+	return false
+}
+
 // inFilterDomain carries a column's constant IN set for propagation into
 // OR branches or nested NOT expressions.
 type inFilterDomain struct {
