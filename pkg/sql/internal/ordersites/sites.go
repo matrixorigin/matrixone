@@ -48,4 +48,6 @@ const (
 	OrderSortPartitions
 	OrderSortDiffs
 	OrderAppendCheckpoints
+	OrderSortRadixKeys
+	OrderSortRadixRows
 )
