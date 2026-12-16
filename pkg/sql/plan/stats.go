@@ -371,6 +371,10 @@ func AdjustNDV(info *TableStatsInfo, tableDef *TableDef, s *pb.StatsInfo) {
 		if s.NdvMap[colName] > s.TableCnt {
 			s.NdvMap[colName] = s.TableCnt * 0.99
 		}
+		// The guesses above extrapolate per-object NDVs; an integer column
+		// cannot hold more values than its zone-map span (l_suppkey: 1..N).
+		s.NdvMap[colName] = boundNDVByExactIntegerSpan(s.NdvMap[colName], info.DataTypes[i].Oid,
+			s.MinValMap[colName], s.MaxValMap[colName], s.NullCntMap[colName] > 0)
 	}
 }
 
@@ -1658,6 +1662,9 @@ func ReCalcNodeStats(nodeID int32, builder *QueryBuilder, recursive bool, leafNo
 				if outcnt < rightStats.Outcnt && leftStats.Selectivity > 0.95 {
 					outcnt = rightStats.Outcnt
 				}
+				if rows, ok := singleRowEquiJoinRows(node, builder, leftStats, rightStats); ok {
+					outcnt = math.Min(outcnt, rows)
+				}
 			}
 			if exact, ok := estimateExactJoinRows(node, builder); ok {
 				outcnt = exact
@@ -2009,6 +2016,59 @@ func reCalcNodeStatsAfterSwap(nodeID int32, builder *QueryBuilder, recursive boo
 	if node.Limit != nil {
 		applyLimitToStats(node.Stats, node.Limit, builder)
 	}
+}
+
+// singleRowEquiJoinRows estimates an inner equi-join whose one input is an
+// aggregate without GROUP BY, such as `x = (select max(...))`. The general
+// estimate divides by the smaller input and so assumes every row of the other
+// input matches; against at most one row the join is a filter `key = value`
+// on the other input, estimated as such filters are: 1/NDV of the key, else
+// 1%. An input merely estimated at one row (a tiny table) is not enough.
+func singleRowEquiJoinRows(node *plan.Node, builder *QueryBuilder, leftStats, rightStats *plan.Stats) (float64, bool) {
+	if len(node.Children) != 2 {
+		return 0, false
+	}
+	many, one := leftStats.Outcnt, rightStats.Outcnt
+	if !builder.yieldsAtMostOneRow(node.Children[1]) {
+		if !builder.yieldsAtMostOneRow(node.Children[0]) {
+			return 0, false
+		}
+		many, one = one, many
+	}
+	selectivity := 1.0
+	for _, pred := range node.OnList {
+		f := pred.GetF()
+		if f == nil || len(f.Args) != 2 || !IsEqualFunc(f.Func.GetObj()) {
+			return 0, false
+		}
+		if ndv := math.Max(getExprNdv(f.Args[0], builder), getExprNdv(f.Args[1], builder)); ndv >= 1 {
+			selectivity *= 1 / ndv
+		} else {
+			selectivity *= 0.01
+		}
+	}
+	return many * math.Min(one, 1) * selectivity, true
+}
+
+// yieldsAtMostOneRow reports whether a node returns at most one row by
+// construction: an aggregate without GROUP BY, possibly under projections or
+// filters.
+func (builder *QueryBuilder) yieldsAtMostOneRow(nodeID int32) bool {
+	for nodeID >= 0 && int(nodeID) < len(builder.qry.Nodes) {
+		node := builder.qry.Nodes[nodeID]
+		switch node.NodeType {
+		case plan.Node_AGG:
+			return len(node.GroupBy) == 0
+		case plan.Node_PROJECT, plan.Node_FILTER:
+			if len(node.Children) != 1 {
+				return false
+			}
+			nodeID = node.Children[0]
+		default:
+			return false
+		}
+	}
+	return false
 }
 
 // estimateJoinSelectivity retains the directional filtering heuristic for
