@@ -60,6 +60,17 @@ func ConstructCreateTableSQL(
 	return constructCreateTableSQLWithFormat(ctx, tableDef, snapshot, useDbName, cloneStmt, true, false, sqlMode, columnCollations, nil, false)
 }
 
+// ConstructCreateTableSQLForTruncate preserves the catalog's declarations
+// when rebuilding a table with the ordinary-mode internal executor.
+func ConstructCreateTableSQLForTruncate(ctx CompilerContext, tableDef *plan.TableDef) (string, error) {
+	columnCollations, tableDefault := declaredColumnCollations(ctx.GetContext(), tableDef)
+	sql, stmt, err := constructCreateTableSQLWithFormat(ctx, tableDef, nil, false, nil, true, false, "", columnCollations, &tableDefault, false)
+	if stmt != nil {
+		stmt.Free()
+	}
+	return sql, err
+}
+
 func constructShowCreateTableSQL(ctx CompilerContext, tableDef *plan.TableDef, snapshot *Snapshot) (string, tree.Statement, error) {
 	columnCollations, tableDefault := declaredColumnCollations(ctx.GetContext(), tableDef)
 	return constructCreateTableSQLWithFormat(ctx, tableDef, snapshot, false, nil, true, false, *parserSQLModeFromContext(ctx), columnCollations, &tableDefault, true)
@@ -111,8 +122,8 @@ func constructCreateTableSQLWithFormat(
 		catalogCollation := types.EnumCollationName(tableDef.DefaultCharset)
 		switch {
 		case savedTableDefault != nil && !showCreate:
-			// INPLACE ALTER persists the original declaration, including an
-			// absent default. The catalog fallback is for display and replay.
+			// Preserve an absent declaration when the caller reconstructs a
+			// table using its original table options.
 			tableDefaultClause = formatDeclaredTableDefault(*savedTableDefault)
 		case savedTableDefault != nil && (savedTableDefault.charset != "" || savedTableDefault.collation != ""):
 			declared := *savedTableDefault

@@ -2336,9 +2336,78 @@ func TestReconstructedSchemaPreservesLegacyStrToDate(t *testing.T) {
 		require.NoError(t, err)
 		alter := p.GetDdl().GetAlterTable()
 		stmt := parse(t, alter.CreateTmpTableSql)
-		stmt.InheritedChecks = tree.InheritedChecks(alter.TableDef)
-		stmt.InheritedGenerated = AlterCopyInheritedGenerated(alter)
+		stmt.InheritedChecks = tree.InheritedChecks(alter.CopyTableDef)
+		stmt.InheritedGenerated = tree.InheritedGenerated(alter.CopyTableDef)
 		checkMarkers(t, build(t, stmt), "renamed", 2, true)
 		checkMarkers(t, source, "g", 1, true)
 	})
+}
+
+func TestAlterCopyGeneratedIdentifierAndLiteral(t *testing.T) {
+	for _, tc := range []struct {
+		name, clause, target    string
+		legacyOrigin, columnRef bool
+	}{
+		{"modify", "MODIFY COLUMN g INT AS (1) STORED", "g", false, false},
+		{"modify legacy", "MODIFY COLUMN g INT AS (1) STORED", "g", true, false},
+		{"change legacy", "CHANGE COLUMN g h INT AS (1) STORED", "h", true, false},
+		{"rename legacy", "RENAME COLUMN g TO h", "h", true, true},
+		{"move redefined", "CHANGE COLUMN g h INT AS (`1`) STORED FIRST", "h", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mock := NewMockOptimizer(false)
+			source, err := buildTestCreateTableStmt(mock, "CREATE TABLE numeric_ref (g0 INT, g INT AS (`1`) STORED, `1` INT)")
+			require.NoError(t, err)
+			gen := FindColumn(source.Cols, "g").GeneratedCol
+			require.Equal(t, "`1`", gen.OriginString)
+			require.Equal(t, []int32{2}, collectRefColPos(gen.Expr))
+			if tc.legacyOrigin {
+				gen.OriginString = "1"
+			}
+			source.TblId = 817
+			mock.ctxt.objects[source.Name] = &plan.ObjectRef{SchemaName: "tpch", ObjName: source.Name, Obj: int64(source.TblId)}
+			mock.ctxt.tables[source.Name] = source
+
+			p, err := runOneStmt(mock, t, "ALTER TABLE numeric_ref "+tc.clause+", ALGORITHM=COPY")
+			require.NoError(t, err)
+			alter := p.GetDdl().GetAlterTable()
+			parsed, err := mysql.ParseOne(t.Context(), alter.CreateTmpTableSql, 1)
+			require.NoError(t, err)
+			defer parsed.Free()
+			stmt := parsed.(*tree.CreateTable)
+			stmt.InheritedGenerated = tree.InheritedGenerated(alter.CopyTableDef)
+			replayed, err := BuildPlan(&mock.ctxt, stmt, false)
+			require.NoError(t, err)
+			dst := replayed.GetDdl().GetCreateTable().TableDef
+			bound := FindColumn(dst.Cols, tc.target).GeneratedCol.Expr
+			if tc.columnRef {
+				require.Equal(t, []int32{2}, collectRefColPos(bound))
+				require.Equal(t, "1", dst.Cols[2].Name)
+			} else {
+				require.Empty(t, collectRefColPos(bound))
+				require.Contains(t, alter.CreateTmpTableSql, "GENERATED ALWAYS AS (1)")
+				require.NotContains(t, strings.Split(alter.InsertTmpDataSql, " SELECT ")[0], "`"+tc.target+"`")
+			}
+		})
+	}
+}
+
+func TestAlterCopyCheckRejectsReplacedColumnIdentity(t *testing.T) {
+	for _, ddl := range []string{
+		"RENAME COLUMN x TO y, ADD COLUMN x INT",
+		"CHANGE COLUMN x y INT, ADD COLUMN x INT",
+		"DROP COLUMN x, ADD COLUMN x INT",
+	} {
+		t.Run(ddl, func(t *testing.T) {
+			mock := NewMockOptimizer(false)
+			source, err := buildTestCreateTableStmt(mock, "CREATE TABLE checked_identity (x INT CHECK(x > 0), padding INT)")
+			require.NoError(t, err)
+			source.TblId = 818
+			mock.ctxt.objects[source.Name] = &plan.ObjectRef{SchemaName: "tpch", ObjName: source.Name, Obj: int64(source.TblId)}
+			mock.ctxt.tables[source.Name] = source
+			_, err = runOneStmt(mock, t, "ALTER TABLE checked_identity "+ddl+", ALGORITHM=COPY")
+			require.ErrorContains(t, err, "CHECK constraint '__mo_chk_1' depends on it")
+			require.Equal(t, []int32{0}, collectRefColPos(source.Checks[0].Check))
+		})
+	}
 }

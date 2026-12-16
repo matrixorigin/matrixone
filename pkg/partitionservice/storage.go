@@ -17,6 +17,7 @@ package partitionservice
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/google/uuid"
@@ -365,20 +366,9 @@ func (s *storage) Redefine(
 			}
 			rs.Close()
 
-			// 2. Copy writable columns. The target computes its generated columns.
-			columns := make([]string, 0, len(def.Cols))
-			for _, col := range def.Cols {
-				if !col.Hidden && col.GeneratedCol == nil {
-					columns = append(columns, sqlquote.Ident(col.GetOriginCaseName()))
-				}
-			}
-			columnList := strings.Join(columns, ", ")
-			sql = fmt.Sprintf("insert into %s (%s) select %s from %s",
-				sqlquote.Ident(tmp), columnList, columnList, sqlquote.Ident(def.Name))
-			rs, err = txn.Exec(
-				sql,
-				executor.StatementOption{},
-			)
+			// 2. Copy the source rows into the new partition layout.
+			copySQL, copyOpts := repartitionCopyStatement(def, tmp)
+			rs, err = txn.Exec(copySQL, copyOpts)
 			if err != nil {
 				return err
 			}
@@ -1000,8 +990,33 @@ func (s *storage) updatePartitionCount(
 	return nil
 }
 
-// Rebuilds start from the catalog SQL for constraints and partition options.
-// The typed catalog owns the member boundaries for existing ENUM/SET columns.
+func repartitionCopyStatement(def *plan.TableDef, target string) (string, executor.StatementOption) {
+	var writable, generated []string
+	for _, col := range def.Cols {
+		if col.Hidden {
+			continue
+		}
+		name := sqlquote.Ident(col.GetOriginCaseName())
+		if col.GeneratedCol == nil {
+			writable = append(writable, name)
+		} else {
+			generated = append(generated, name)
+		}
+	}
+	var opts executor.StatementOption
+	if len(writable) == 0 {
+		// The internal COPY path can stream materialized generated values,
+		// including zero source rows, without fabricating a writable column.
+		writable = generated
+		opts = opts.WithAlterTableCopy(def.DbName, &plan.AlterCopyOpt{TargetTableName: target}, nil)
+	}
+	columns := strings.Join(writable, ", ")
+	return fmt.Sprintf("insert into %s (%s) select %s from %s",
+		sqlquote.Ident(target), columns, columns, sqlquote.Ident(def.Name)), opts
+}
+
+// Rebuilds start from the catalog SQL for partition options. Structured
+// metadata owns CHECK expressions and the member boundaries of ENUM/SET.
 func parsePartitionCreate(ctx context.Context, def *plan.TableDef) (*tree.CreateTable, error) {
 	parsed, err := parsers.ParseOne(ctx, dialect.MYSQL, def.Createsql, 1)
 	if err != nil {
@@ -1012,11 +1027,59 @@ func parsePartitionCreate(ctx context.Context, def *plan.TableDef) (*tree.Create
 		parsed.Free()
 		return nil, moerr.NewInternalError(ctx, "invalid partition table CREATE metadata")
 	}
+	if err := restorePartitionChecks(ctx, stmt, def.Checks); err != nil {
+		stmt.Free()
+		return nil, err
+	}
 	if err := inheritPartitionColumns(ctx, stmt, def); err != nil {
 		stmt.Free()
 		return nil, err
 	}
 	return stmt, nil
+}
+
+// CREATE LIKE in older builds persisted a partition skeleton without the
+// checks it had already installed in the catalog. Render from the complete
+// structured list when present. SQL-only legacy tables keep their parsed CHECKs.
+func restorePartitionChecks(ctx context.Context, stmt *tree.CreateTable, checks []*plan.CheckDef) error {
+	if len(checks) == 0 {
+		return nil
+	}
+	var ddl strings.Builder
+	ddl.WriteString("create table t (id int")
+	for _, check := range checks {
+		if check == nil || check.OriginSql == "" {
+			return moerr.NewInternalError(ctx, "invalid partition table CHECK metadata")
+		}
+		fmt.Fprintf(&ddl, ", constraint %s check (%s)", sqlquote.Ident(check.Name), check.OriginSql)
+	}
+	ddl.WriteByte(')')
+	parsed, err := parsers.ParseOne(ctx, dialect.MYSQL, ddl.String(), 1)
+	if err != nil {
+		return err
+	}
+	replay := parsed.(*tree.CreateTable)
+	defer replay.Free()
+
+	stmt.Defs = slices.DeleteFunc(stmt.Defs, func(def tree.TableDef) bool {
+		switch d := def.(type) {
+		case *tree.CheckIndex:
+			d.Free()
+			return true
+		case *tree.ColumnTableDef:
+			d.Attributes = slices.DeleteFunc(d.Attributes, func(attr tree.ColumnAttribute) bool {
+				if check, ok := attr.(*tree.AttributeCheckConstraint); ok {
+					check.Free()
+					return true
+				}
+				return false
+			})
+		}
+		return false
+	})
+	stmt.Defs = append(stmt.Defs, replay.Defs[1:]...)
+	replay.Defs = replay.Defs[:1]
+	return nil
 }
 
 func inheritPartitionColumns(ctx context.Context, stmt *tree.CreateTable, def *plan.TableDef) error {

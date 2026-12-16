@@ -3498,23 +3498,11 @@ func (s *Scope) TruncateTable(c *Compile) error {
 		createOpts = createOpts.WithKeepAutoIncrement(oldID)
 	}
 
-	r, err := c.runSqlWithResultAndOptions(
-		fmt.Sprintf("SHOW CREATE TABLE `%s`.`%s`", db, table),
-		int32(accountID),
-		executor.StatementOption{}.WithDisableLog(),
-	)
+	ddlCtx := &compilerContext{ctx: c.proc.Ctx, defaultDB: db, engine: c.e, proc: c.proc, lower: c.getLower()}
+	createSQL, err := plan2.ConstructCreateTableSQLForTruncate(ddlCtx, tableDef)
 	if err != nil {
 		return err
 	}
-	defer r.Close()
-
-	createSQL := ""
-	r.ReadRows(
-		func(rows int, cols []*vector.Vector) bool {
-			createSQL = executor.GetStringRows(cols[1])[0]
-			return true
-		},
-	)
 
 	// drop table
 	if err = c.runSqlWithAccountIdAndOptions(

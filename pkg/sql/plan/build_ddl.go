@@ -802,7 +802,7 @@ func preserveChecksForCreateLike(p *Plan, src *plan.TableDef) {
 	ct.GetTableDef().Checks = dstChecks
 }
 
-func bindLegacyChecksForCreateLike(
+func bindLegacyChecks(
 	ctx CompilerContext,
 	tableDef *plan.TableDef,
 	sqlMode string,
@@ -892,11 +892,11 @@ func equalCheckDefs(left, right []*plan.CheckDef) bool {
 	return true
 }
 
-// recoverLegacyChecksForCreateLike rebuilds structured CHECK metadata for
+// recoverLegacyChecks rebuilds structured CHECK metadata for
 // pre-upgrade tables, whose catalog rows contain only the original CREATE SQL.
 // The old catalog did not record the creating SQL mode, so recovery must not
 // silently choose between two valid but semantically different parses.
-func recoverLegacyChecksForCreateLike(ctx CompilerContext, tableDef *plan.TableDef) error {
+func recoverLegacyChecks(ctx CompilerContext, tableDef *plan.TableDef) error {
 	if tableDef == nil || len(tableDef.Checks) > 0 || tableDef.Createsql == "" ||
 		(tableDef.TableType == catalog.SystemExternalRel || tableDef.TableType == catalog.SystemViewRel) ||
 		!strings.Contains(strings.ToUpper(tableDef.Createsql), "CHECK") {
@@ -909,7 +909,7 @@ func recoverLegacyChecksForCreateLike(ctx CompilerContext, tableDef *plan.TableD
 	parsedModes := 0
 	successfulModes := 0
 	for _, sqlMode := range mysql.ParserSQLModeCombinations() {
-		checks, parsed, err := bindLegacyChecksForCreateLike(ctx, tableDef, sqlMode)
+		checks, parsed, err := bindLegacyChecks(ctx, tableDef, sqlMode)
 		if !parsed {
 			if firstParseErr == nil {
 				firstParseErr = err
@@ -990,7 +990,7 @@ func buildCreateTable(
 			return nil, moerr.NewNoSuchTable(ctx.GetContext(), dbName, tblName)
 		}
 		hadStructuredChecks := len(tableDef.Checks) > 0
-		if err := recoverLegacyChecksForCreateLike(ctx, tableDef); err != nil {
+		if err := recoverLegacyChecks(ctx, tableDef); err != nil {
 			return nil, err
 		}
 		recoveredLegacyChecks := !hadStructuredChecks && len(tableDef.Checks) > 0
@@ -1018,16 +1018,16 @@ func buildCreateTable(
 		}
 		tableDef.IsTemporary = stmt.Temporary
 
-		// CHECK expressions are stored in source-session SQL syntax. Exclude them
-		// from the temporary SQL skeleton because the rewrite parser uses the
-		// ordinary SQL mode, then restore the structured metadata below.
+		// Partition rebuilds replay the canonical SQL, including its CHECKs.
+		// For ordinary LIKE, keep the catalog SQL and structured-copy behavior.
+		includeChecks := recoveredLegacyChecks || tableDef.Partition != nil
 		_, newStmt, err := constructCreateTableSQL(
 			ctx,
 			tableDef,
 			snapshot,
 			true,
 			cloneStmt,
-			recoveredLegacyChecks,
+			includeChecks,
 			nil,
 		)
 		if err != nil {
@@ -1042,6 +1042,9 @@ func buildCreateTable(
 			stmtLike.InheritedEnumSetTypes = tree.InheritedEnumSetTypes(tableDef)
 			stmtLike.InheritedDefaults = tree.InheritedDefaults(tableDef)
 			stmtLike.InheritedGenerated = tree.InheritedGenerated(tableDef)
+			if includeChecks {
+				stmtLike.InheritedChecks = tree.InheritedChecks(tableDef)
+			}
 			p, err := buildCreateTable(ctx, stmtLike, nil, isPrepareStmt)
 			if err != nil {
 				return nil, err
@@ -1056,7 +1059,9 @@ func buildCreateTable(
 			if err := preserveIndexSessionVars(p, tableDef); err != nil {
 				return nil, err
 			}
-			preserveChecksForCreateLike(p, tableDef)
+			if !includeChecks {
+				preserveChecksForCreateLike(p, tableDef)
+			}
 			return p, nil
 		}
 
@@ -2337,18 +2342,8 @@ func inheritBoundSchemaExpr(
 	if source.Expr == nil || source.SQL == "" {
 		return nil
 	}
-	if source.SQL != targetSQL {
-		stmt, err := parsers.ParseOne(ctx, dialect.MYSQL, "select "+source.SQL, 1)
-		if err != nil {
-			return nil
-		}
-		defer stmt.Free()
-		expr := schemaSelectExpr(stmt)
-		if expr == nil ||
-			formatCheckConstraintExpr(expr, tree.WithNormalizedExprNames()) !=
-				formatCheckConstraintExpr(targetAST, tree.WithNormalizedExprNames()) {
-			return nil
-		}
+	if source.SQL != targetSQL && !schemaExprMatchesSQL(ctx, targetAST, source.SQL) {
+		return nil
 	}
 
 	// ALTER can change ordinals while keeping the original SQL. Copy the
@@ -2373,6 +2368,19 @@ func inheritBoundSchemaExpr(
 		return nil
 	}
 	return expr
+}
+
+// Compare parsed expressions with quoted identifiers so an identifier such as
+// `1` remains distinct from the numeric literal 1.
+func schemaExprMatchesSQL(ctx context.Context, target tree.Expr, sql string) bool {
+	stmt, err := parsers.ParseOne(ctx, dialect.MYSQL, "select "+sql, 1)
+	if err != nil {
+		return false
+	}
+	defer stmt.Free()
+	expr := unwrapParenExpr(schemaSelectExpr(stmt))
+	return expr != nil && formatCheckConstraintExpr(expr, tree.WithNormalizedExprNames()) ==
+		formatCheckConstraintExpr(unwrapParenExpr(target), tree.WithNormalizedExprNames())
 }
 
 func sameInheritedColumnType(source, target plan.Type) bool {

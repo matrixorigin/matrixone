@@ -17,29 +17,7 @@ package plan
 import (
 	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 )
-
-// AlterCopyInheritedGenerated keys source expressions by the surviving
-// column's target name and retains the source ordinals for CREATE to remap.
-func AlterCopyInheritedGenerated(alter *plan.AlterTable) map[string]tree.InheritedSchemaExpr {
-	source := alter.GetTableDef()
-	var inherited map[string]tree.InheritedSchemaExpr
-	for _, col := range source.GetCols() {
-		gen := col.GetGeneratedCol()
-		target := alter.GetChangeTblColIdMap()[col.GetColId()]
-		if gen.GetExpr() == nil || target == nil || col.ColId == UnKnownColId {
-			continue
-		}
-		if inherited == nil {
-			inherited = make(map[string]tree.InheritedSchemaExpr)
-		}
-		inherited[sqlcompat.ToLower(target.Name)] = tree.InheritedSchemaExpr{
-			Expr: gen.Expr, SQL: gen.OriginString, Columns: source.Cols, ResultColumn: col,
-		}
-	}
-	return inherited
-}
 
 // alterCopyPreservedGeneratedColumns identifies materialized values that can be
 // copied without recomputing their expression. Both STORED and VIRTUAL columns
@@ -119,7 +97,8 @@ func alterCopyPreservedGeneratedColumns(old, target *TableDef, alterCtx *AlterTa
 		// An ordinary destination reads the materialized source value. Only a
 		// generated destination depends on the expression and its inputs.
 		if gen := dst.GeneratedCol; gen != nil && (src.GeneratedCol == nil ||
-			src.GeneratedCol.IsStored != gen.IsStored || src.GeneratedCol.OriginString != gen.OriginString ||
+			alterCtx.redefinedGenerated[src.ColId] || src.GeneratedCol.IsStored != gen.IsStored ||
+			src.GeneratedCol.OriginString != gen.OriginString ||
 			!expressionUnchanged(src.GeneratedCol.Expr)) {
 			return false
 		}

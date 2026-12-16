@@ -909,6 +909,13 @@ func buildGeneratedExpr(
 	fmtCtx := tree.NewFmtCtx(dialect.MYSQL, tree.WithSingleQuoteString())
 	fmtCtx.PrintExpr(genAttr.Expr, genAttr.Expr, false)
 	originString := fmtCtx.String()
+	// Keep the usual spelling when it round-trips. Quote identifiers when
+	// dropping their quotes would change the expression, as with a column `1`.
+	if !schemaExprMatchesSQL(proc.Ctx, genAttr.Expr, originString) {
+		fmtCtx = tree.NewFmtCtx(dialect.MYSQL, tree.WithSingleQuoteString(), tree.WithQuoteIdentifier())
+		fmtCtx.PrintExpr(genAttr.Expr, genAttr.Expr, false)
+		originString = fmtCtx.String()
+	}
 
 	columnName := col.Name.ColName()
 	source := inherited[sqlcompat.ToLower(columnName)]

@@ -857,6 +857,14 @@ func TestShowCreateImplicitTableCollationReplay(t *testing.T) {
 		showColumnCollationSQL(t.Context(), table))
 	require.Equal(t, "case col.attname when 'a' then 'utf8mb4_general_ci' when 'pct%s' then 'utf8mb4_unicode_ci' when 'plain' then 'utf8mb4_bin' else null end",
 		showColumnCollationSQL(t.Context(), replayedTable))
+
+	truncateDDL, err := ConstructCreateTableSQLForTruncate(&mock.ctxt, table)
+	require.NoError(t, err)
+	require.NotContains(t, truncateDDL, "DEFAULT CHARACTER SET")
+	replacement, err := buildTestCreateTableStmt(mock, truncateDDL)
+	require.NoError(t, err)
+	replacement.Createsql = truncateDDL
+	require.Equal(t, showColumnCollationSQL(t.Context(), table), showColumnCollationSQL(t.Context(), replacement))
 }
 
 func TestShowCreateDeclaredTableCollationReplay(t *testing.T) {

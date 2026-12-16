@@ -1829,11 +1829,12 @@ func (s *Scope) AlterTableCopy(c *Compile) (err error) {
 	}
 
 	// 3. Create the temporary replica; child references are transferred later.
+	// The final COPY schema has the remapped CHECKs and any newly bound generated expressions.
 	createTmpOpts := executor.StatementOption{}.
 		WithInheritedEnumSetTypes(tree.InheritedEnumSetTypes(qry.GetCopyTableDef())).
 		WithInheritedDefaults(tree.InheritedDefaults(qry.GetCopyTableDef())).
-		WithInheritedChecks(tree.InheritedChecks(qry.GetTableDef())).
-		WithInheritedGenerated(plan2.AlterCopyInheritedGenerated(qry)).
+		WithInheritedChecks(tree.InheritedChecks(qry.GetCopyTableDef())).
+		WithInheritedGenerated(tree.InheritedGenerated(qry.GetCopyTableDef())).
 		WithReplacementTable(originRel.GetTableIdentity()).
 		WithSkipIndexTaskRegistration()
 	err = c.runSqlWithOptions(qry.CreateTmpTableSql, createTmpOpts)

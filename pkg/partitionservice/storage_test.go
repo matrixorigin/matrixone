@@ -278,9 +278,8 @@ func TestPartitionCreatePreservesInheritedSchemaExpressions(t *testing.T) {
 	const expr = "str_to_date(raw, '%Y-%m-%d %j')"
 	bound := &plan.Expr{Typ: plan.Type{Id: int32(types.T_date)}}
 	def := &plan.TableDef{
-		Createsql: "create table t (raw varchar(64), g date as (" + expr + ") stored, " +
-			"constraint `A``B` check (" + expr + " is not null), check (" + expr + " is not null)) partition by hash(raw) partitions 2",
-		Cols: []*plan.ColDef{{Name: "raw"}, {Name: "g", GeneratedCol: &plan.GeneratedCol{Expr: bound, OriginString: expr}}},
+		Createsql: "create table t (raw varchar(64), g date as (" + expr + ") stored) partition by hash(raw) partitions 2",
+		Cols:      []*plan.ColDef{{Name: "raw"}, {Name: "g", GeneratedCol: &plan.GeneratedCol{Expr: bound, OriginString: expr}}},
 		Checks: []*plan.CheckDef{
 			{Name: "a`b", Check: bound, OriginSql: expr + " is not null"},
 			{Name: "__mo_chk_2", Check: bound, OriginSql: expr + " is not null"},
@@ -296,5 +295,26 @@ func TestPartitionCreatePreservesInheritedSchemaExpressions(t *testing.T) {
 	child := getCreateTableStatement(t, getPartitionTableCreateSQL(stmt, partition.Partition{PartitionTableName: "child"}))
 	defer child.Free()
 	require.Equal(t, "a`b", child.Defs[2].(*tree.CheckIndex).ConstraintSymbol)
-	require.Empty(t, child.Defs[3].(*tree.CheckIndex).ConstraintSymbol)
+	require.Equal(t, "__mo_chk_2", child.Defs[3].(*tree.CheckIndex).ConstraintSymbol)
+}
+
+func TestRepartitionCopyAllGeneratedColumns(t *testing.T) {
+	const ddl = "create table t (g int as (1) stored) partition by hash(g) partitions 2"
+	def := &plan.TableDef{
+		Createsql: ddl,
+		DbName:    "db", Name: "t",
+		Cols: []*plan.ColDef{
+			{Name: "g", GeneratedCol: &plan.GeneratedCol{OriginString: "1", IsStored: true}},
+			{Name: "__mo_fake_pk_col", Hidden: true},
+		},
+	}
+	stmt, err := parsePartitionCreate(t.Context(), def)
+	require.NoError(t, err)
+	defer stmt.Free()
+	require.NotNil(t, stmt.PartitionOption)
+
+	sql, opts := repartitionCopyStatement(def, "tmp")
+	require.Equal(t, "insert into `tmp` (`g`) select `g` from `t`", sql)
+	require.True(t, opts.InternalInsertOptions().IsCopyTarget("db", "tmp"))
+	require.False(t, opts.InternalInsertOptions().IsCopyTarget("db", "t"))
 }

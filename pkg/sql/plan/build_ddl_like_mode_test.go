@@ -87,7 +87,7 @@ func TestRecoverLegacyChecksSkipsViewDefinitions(t *testing.T) {
 		Name: "checkpoint", TableType: catalog.SystemViewRel,
 		Createsql: "create view checkpoint as select 1",
 	}
-	require.NoError(t, recoverLegacyChecksForCreateLike(mock.CurrentContext(), view))
+	require.NoError(t, recoverLegacyChecks(mock.CurrentContext(), view))
 	require.Empty(t, view.Checks)
 }
 
@@ -196,12 +196,12 @@ func TestRecoverLegacyChecksFailureDoesNotPublishPartialConstraints(t *testing.T
 			source := built.GetDdl().GetCreateTable().GetTableDef()
 			source.Createsql = legacySQL
 			before := proto.Clone(source)
-			require.Error(t, recoverLegacyChecksForCreateLike(mock.CurrentContext(), source))
+			require.Error(t, recoverLegacyChecks(mock.CurrentContext(), source))
 			require.True(t, proto.Equal(before, source), "failed recovery mutated source metadata")
 
 			// A rejected attempt must not poison the next valid bind.
 			source.Createsql = "create table source_t(a int, constraint positive check (a > 0))"
-			require.NoError(t, recoverLegacyChecksForCreateLike(mock.CurrentContext(), source))
+			require.NoError(t, recoverLegacyChecks(mock.CurrentContext(), source))
 			require.Len(t, source.Checks, 1)
 			require.Equal(t, "positive", source.Checks[0].Name)
 		})
