@@ -195,6 +195,13 @@ func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext) (*Plan, er
 		return nil, moerr.NewInternalError(ctx, "only the sys account can alter the cluster table")
 	}
 
+	// Recover SQL-only CHECKs before mapping references to the replacement.
+	source := *tableDef
+	if err := recoverLegacyChecks(cctx, &source); err != nil {
+		return nil, err
+	}
+	tableDef = &source
+
 	// 2. split alter_option list
 	copyTableDef, err := buildCopyTableDef(ctx, tableDef)
 	if err != nil {
@@ -256,8 +263,14 @@ func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext) (*Plan, er
 			err = AddColumn(cctx, alterTablePlan, option, alterTableCtx)
 		case *tree.AlterTableModifyColumnClause:
 			err = ModifyColumn(cctx, alterTablePlan, option)
+			if err == nil {
+				alterTableCtx.recordGeneratedRedefinition(FindColumn(copyTableDef.Cols, option.NewColumn.Name.ColName()))
+			}
 		case *tree.AlterTableChangeColumnClause:
 			err = ChangeColumn(cctx, alterTablePlan, option, alterTableCtx)
+			if err == nil {
+				alterTableCtx.recordGeneratedRedefinition(FindColumn(copyTableDef.Cols, option.NewColumn.Name.ColName()))
+			}
 		case *tree.AlterTableRenameColumnClause:
 			err = RenameColumn(cctx, alterTablePlan, option, alterTableCtx)
 		case *tree.AlterTableAlterColumnClause:
@@ -279,6 +292,13 @@ func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext) (*Plan, er
 		}
 	}
 
+	// Newly added inline CHECKs bind again against the final CREATE column order.
+	for _, check := range copyTableDef.Checks[len(tableDef.Checks):] {
+		check.Check = nil
+	}
+	if err := remapAlterCopyChecks(ctx, tableDef, copyTableDef, alterTableCtx.changColDefMap); err != nil {
+		return nil, err
+	}
 	preservedGenerated := alterCopyPreservedGeneratedColumns(tableDef, copyTableDef, alterTableCtx)
 	if err = checkAlterCopyReferencedColumns(cctx, tableDef, copyTableDef, alterTableCtx, preservedGenerated); err != nil {
 		return nil, err
@@ -333,6 +353,56 @@ func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext) (*Plan, er
 }
 
 var ID atomic.Int64
+
+// remapAlterCopyChecks follows the original column IDs through COPY. The
+// stored SQL must still name the same columns when the replacement is built.
+func remapAlterCopyChecks(ctx context.Context, source, target *TableDef, columns map[uint64]*ColDef) error {
+	if len(source.Checks) == 0 {
+		return nil
+	}
+	targetPositions := make(map[uint64]int32, len(columns))
+	for pos, col := range target.Cols {
+		if !col.Hidden && col.ColId != UnKnownColId {
+			targetPositions[col.ColId] = int32(pos)
+		}
+	}
+	for _, check := range target.Checks[:len(source.Checks)] {
+		if check.GetCheck() == nil {
+			continue
+		}
+		rebind := false
+		err := visitPlanExprTree(check.Check, func(expr *plan.Expr) error {
+			ref := expr.GetCol()
+			if ref == nil {
+				return nil
+			}
+			if ref.RelPos != 0 || ref.ColPos < 0 || int(ref.ColPos) >= len(source.Cols) {
+				return moerr.NewInvalidInputf(ctx, "CHECK constraint '%s' references an invalid column", check.Name)
+			}
+			original := source.Cols[ref.ColPos]
+			pos, exists := targetPositions[original.ColId]
+			mapped := columns[original.ColId]
+			if !exists || mapped == nil || mapped.Name != original.Name || target.Cols[pos].Name != original.Name {
+				return checkColumnDependencyError(ctx, original, check)
+			}
+			ref.ColPos = pos
+			rebind = rebind || !sameInheritedColumnType(original.Typ, target.Cols[pos].Typ)
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+		if rebind {
+			check.Check = nil
+		}
+	}
+	return nil
+}
+
+func checkColumnDependencyError(ctx context.Context, column *ColDef, check *plan.CheckDef) error {
+	return moerr.NewInvalidInputf(ctx, "Cannot rename or drop column '%s': CHECK constraint '%s' depends on it",
+		column.GetOriginCaseName(), check.Name)
+}
 
 func buildAlterInsertDataSQL(
 	alterCtx *AlterTableContext,
@@ -404,8 +474,19 @@ type AlterTableContext struct {
 	originTableName string
 	copyTableName   string
 	// key oldColId -> new ColDef
-	changColDefMap map[uint64]*ColDef
-	UpdateSqls     []string
+	changColDefMap     map[uint64]*ColDef
+	redefinedGenerated map[uint64]bool
+	UpdateSqls         []string
+}
+
+func (ctx *AlterTableContext) recordGeneratedRedefinition(col *ColDef) {
+	if col.GetGeneratedCol() == nil {
+		return
+	}
+	if ctx.redefinedGenerated == nil {
+		ctx.redefinedGenerated = make(map[uint64]bool)
+	}
+	ctx.redefinedGenerated[col.ColId] = true
 }
 
 func (ctx *AlterTableContext) renameColumnSource(oldName, newName string) {

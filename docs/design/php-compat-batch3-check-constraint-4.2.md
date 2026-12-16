@@ -78,15 +78,21 @@ Reserve 387/4–7, 388/4–7 and 389/4–7 on main with identical semantics befo
 supporting an upgrade there. Keep those reservations separate from the view
 decoder's mode number.
 
-COPY and HASH or KEY partition growth pass the original bound CHECK and
-generated expressions through the internal CREATE options. Match CHECKs by
-constraint name and normalized predicate SQL. Match generated expressions by
-column name and normalized SQL. Copy the bound expression and translate each
-column reference from its original position through the column's name to the
-target position. A missing or changed referenced column type triggers a fresh
-bind, as do added expressions and changes to the expression SQL. The textual
-CREATE supplies enforcement and generated storage mode. Child partitions
-inherit the replacement table's already-bound expressions.
+TRUNCATE and HASH or KEY partition growth pass the catalog's bound CHECK
+and generated expressions to the internal CREATE. COPY carries inherited
+CHECK inputs by column ID as it builds the replacement. It rejects a rename
+or removal of a referenced column even if another clause adds a column with
+the old name. INPLACE RENAME also checks dependencies. CHANGE and DROP
+COLUMN require COPY.
+
+The replacement CREATE inherits the final COPY bindings. It matches CHECKs
+by constraint name and normalized predicate SQL, and generated expressions
+by column name and normalized SQL. New predicates and changes to a referenced
+column's type bind against the replacement schema. Explicit generated
+redefinitions bind again and recompute stored values during COPY, including
+when the expression text is unchanged. The textual CREATE supplies
+enforcement and generated storage mode. Child partitions inherit the
+replacement table's bindings.
 
 ### Refresh every tenant's stored view
 

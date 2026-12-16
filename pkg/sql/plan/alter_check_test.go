@@ -111,7 +111,7 @@ func TestRecoverLegacyDisabledChecks(t *testing.T) {
 		require.NoError(t, err)
 		source := built.GetDdl().GetCreateTable().GetTableDef()
 		source.Createsql = ddl
-		require.NoError(t, recoverLegacyChecksForCreateLike(mock.CurrentContext(), source))
+		require.NoError(t, recoverLegacyChecks(mock.CurrentContext(), source))
 		require.Len(t, source.Checks, 1)
 		require.Empty(t, source.EnforcedChecks())
 		require.Len(t, source.NotEnforcedChecks(), 1)
@@ -174,8 +174,8 @@ func TestAlterCopyPreservesBoundCheckAndGenerated(t *testing.T) {
 	} {
 		alter := build(t, parse(t, "alter table source_t "+tc.alter+", algorithm=copy")).GetDdl().GetAlterTable()
 		stmt := parse(t, alter.CreateTmpTableSql).(*tree.CreateTable)
-		stmt.InheritedChecks = tree.InheritedChecks(alter.TableDef)
-		stmt.InheritedGenerated = AlterCopyInheritedGenerated(alter)
+		stmt.InheritedChecks = tree.InheritedChecks(alter.CopyTableDef)
+		stmt.InheritedGenerated = tree.InheritedGenerated(alter.CopyTableDef)
 		target := build(t, stmt).GetDdl().GetCreateTable().GetTableDef()
 		require.Len(t, target.EnforcedChecks(), 1)
 		check := target.Checks[0].Check
@@ -268,7 +268,7 @@ func TestAlterCopyRenamePreservesLegacyGenerated(t *testing.T) {
 	alter := build(parse("alter table source_t rename column g to h, algorithm=copy")).GetDdl().GetAlterTable()
 	require.Contains(t, alter.InsertTmpDataSql, "SELECT `id`, `s`, `g`")
 	stmt := parse(alter.CreateTmpTableSql).(*tree.CreateTable)
-	stmt.InheritedGenerated = AlterCopyInheritedGenerated(alter)
+	stmt.InheritedGenerated = tree.InheritedGenerated(alter.CopyTableDef)
 	target := build(stmt).GetDdl().GetCreateTable().GetTableDef()
 	expr := FindColumn(target.Cols, "h").GeneratedCol.Expr
 	compression(expr, 0)
@@ -291,6 +291,88 @@ func TestAlterCopyRenamePreservesLegacyGenerated(t *testing.T) {
 	_, err = BuildPlan(mock.CurrentContext(), parse("alter table source_t rename column s to payload, algorithm=copy"), false)
 	require.ErrorContains(t, err, "generated column 'g' depends on it")
 	compression(source.Cols[2].GeneratedCol.Expr, 0)
+}
+
+func TestAlterCheckColumnIdentity(t *testing.T) {
+	const ddl = "CREATE TABLE checked_identity (id INT PRIMARY KEY, x INT, spare INT, CONSTRAINT ck_x CHECK (x > 0))"
+	for _, sqlOnly := range []bool{false, true} {
+		name := "bound"
+		if sqlOnly {
+			name = "SQL only"
+		}
+		t.Run(name, func(t *testing.T) {
+			mock := NewMockOptimizer(false)
+			source, err := buildTestCreateTableStmt(mock, ddl)
+			require.NoError(t, err)
+			source.TblId = 819
+			if sqlOnly {
+				source.Createsql = ddl
+				source.Checks = nil
+			}
+			mock.ctxt.objects[source.Name] = &plan.ObjectRef{SchemaName: "tpch", ObjName: source.Name, Obj: int64(source.TblId)}
+			mock.ctxt.tables[source.Name] = source
+			for _, clause := range []string{
+				"RENAME COLUMN x TO renamed, ALGORITHM=INPLACE",
+				"RENAME COLUMN x TO renamed, ADD COLUMN x INT, ALGORITHM=COPY",
+				"CHANGE COLUMN x renamed INT, ADD COLUMN x INT, ALGORITHM=COPY",
+				"DROP COLUMN x, ADD COLUMN x INT, ALGORITHM=COPY",
+			} {
+				_, err := buildSingleStmt(mock, t, "ALTER TABLE checked_identity "+clause)
+				require.ErrorContains(t, err, "CHECK constraint 'ck_x' depends on it")
+			}
+			_, err = buildSingleStmt(mock, t, "ALTER TABLE checked_identity RENAME COLUMN spare TO kept, ALGORITHM=INPLACE")
+			require.NoError(t, err)
+			require.Equal(t, sqlOnly, len(source.Checks) == 0)
+		})
+	}
+}
+
+func TestAlterCopyRedefinesBoundGenerated(t *testing.T) {
+	const generation = "LEFT(HEX(COMPRESS(s)), 10)"
+	mock := NewMockOptimizer(false)
+	source, err := buildTestCreateTableStmt(mock,
+		"CREATE TABLE redefine_generated (id INT PRIMARY KEY, g VARCHAR(10) AS ("+generation+") STORED, s VARCHAR(64))")
+	require.NoError(t, err)
+	source.TblId = 820
+	mock.ctxt.objects[source.Name] = &plan.ObjectRef{SchemaName: "tpch", ObjName: source.Name, Obj: int64(source.TblId)}
+	mock.ctxt.tables[source.Name] = source
+
+	compress := func(expr *plan.Expr) *plan.ObjectRef {
+		t.Helper()
+		var found *plan.ObjectRef
+		require.NoError(t, visitPlanExprTree(expr, func(node *plan.Expr) error {
+			if f := node.GetF().GetFunc(); f.GetObjName() == "compress" {
+				found = f
+			}
+			return nil
+		}))
+		require.NotNil(t, found)
+		return found
+	}
+	store := FindColumn(source.Cols, "g").GeneratedCol.Expr
+	legacy := function.EncodeOverloadID(387, 0)
+	fresh := function.EncodeOverloadID(387, 4)
+	require.Equal(t, fresh, compress(store).Obj)
+	compress(store).Obj = legacy
+
+	p, err := buildSingleStmt(mock, t, "ALTER TABLE redefine_generated MODIFY COLUMN g VARCHAR(10) AS ("+
+		generation+") STORED AFTER s, ALGORITHM=COPY")
+	require.NoError(t, err)
+	alter := p.GetDdl().GetAlterTable()
+	require.Contains(t, alter.InsertTmpDataSql, "SELECT `id`, `s`")
+	require.NotContains(t, alter.InsertTmpDataSql, "`g`")
+	stmt, err := mysql.ParseOne(t.Context(), alter.CreateTmpTableSql, 1)
+	require.NoError(t, err)
+	defer stmt.Free()
+	create := stmt.(*tree.CreateTable)
+	create.InheritedGenerated = tree.InheritedGenerated(alter.CopyTableDef)
+	replay, err := BuildPlan(mock.CurrentContext(), create, false)
+	require.NoError(t, err)
+	target := replay.GetDdl().GetCreateTable().GetTableDef()
+	expr := FindColumn(target.Cols, "g").GeneratedCol.Expr
+	require.Equal(t, []int32{1}, collectRefColPos(expr))
+	require.Equal(t, fresh, compress(expr).Obj)
+	require.Equal(t, legacy, compress(store).Obj)
 }
 
 func TestAlterCopyAddColumnInlineCheck(t *testing.T) {
