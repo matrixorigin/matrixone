@@ -664,3 +664,21 @@ func TestJSONSerializedScalarAndHiddenArguments(t *testing.T) {
 		require.NotContains(t, buf.String(), "00FF")
 	}
 }
+
+// f(x).k explains as the call and the value it picks.
+func TestValueOfExplain(t *testing.T) {
+	registered, err := function.GetFunctionByName(context.Background(), "abs", []types.Type{types.T_int64.ToType()})
+	require.NoError(t, err)
+	call := &planpb.Function{
+		Func: &planpb.ObjectRef{Obj: registered.GetEncodedOverloadID(), ObjName: "abs"},
+		Args: []*planpb.Expr{{Typ: planpb.Type{Id: int32(types.T_int64)}, Expr: &planpb.Expr_Col{Col: &planpb.ColRef{Name: "a"}}}},
+	}
+	expr := &planpb.Expr{Expr: &planpb.Expr_F{F: call}}
+	var text bytes.Buffer
+	require.NoError(t, describeExpr(context.Background(), expr, NewExplainDefaultOptions(), &text))
+	require.Equal(t, "abs(a)", text.String())
+	call.ValueIndex = 2
+	text.Reset()
+	require.NoError(t, describeExpr(context.Background(), expr, NewExplainDefaultOptions(), &text))
+	require.Equal(t, "abs(a).2", text.String())
+}

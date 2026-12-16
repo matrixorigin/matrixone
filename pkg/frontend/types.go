@@ -795,6 +795,7 @@ func execResultArrayHasData(arr []ExecResult) bool {
 type BackgroundExecOption struct {
 	fromRealUser                   bool
 	forcePessimisticRC             bool
+	txnUnlockWait                  time.Duration
 	cloneSnapshotUsesBackgroundTxn bool
 	// cancelTxnCreateWithRequest is reserved for short-lived background
 	// transactions whose request context owns a blocked TxnClient.New call.

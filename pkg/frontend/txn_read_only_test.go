@@ -791,6 +791,7 @@ func TestSequenceMutationClassification(t *testing.T) {
 		"set @v = nextval('s')",
 		`(select nextval('s'))`,
 		"select setval('s', nextval('s'))",
+		"select f(nextval('s')).1",
 	} {
 		stmt := parseSingleStatement(t, sql)
 		require.Equal(t, writePersistent, classifyStatementWrite(ses, stmt, "testdb"), sql)

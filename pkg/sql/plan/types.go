@@ -606,8 +606,10 @@ type QueryBuilder struct {
 	// to refuse a function that reaches itself.
 	tableUdfPath []string
 	// tableUdfNodes are the output nodes of inlined SQL table functions.
-	tableUdfNodes               map[int32]struct{}
-	udfResolutionCount          uint64
+	tableUdfNodes      map[int32]struct{}
+	udfResolutionCount uint64
+	// udaNames: whether a "db.name" is a user-defined aggregate.
+	udaNames                    map[string]bool
 	udfExpansionDepth           uint32
 	zeroScalarRewriteGeneration uint64
 	zeroScalarArgumentWrappers  []int32
@@ -1456,6 +1458,9 @@ type baseBinder struct {
 	ctx       *BindContext
 	impl      Binder
 	boundCols []boundColumn
+	// valueOf is the f(x).k being bound while its call f(x) binds; nil
+	// otherwise. Only that call's UDF binding takes it.
+	valueOf *valueSelection
 	// Catalog FORMAT must choose its legacy string contract before binding
 	// precision: some historical source types (e.g. DATE) cannot cast to INT64.
 	persistedFormatCompatibility bool

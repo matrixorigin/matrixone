@@ -110,6 +110,28 @@ func (p *Path) String() string {
 	return s.String()
 }
 
+func canUseUnquotedPathKey(key string) bool {
+	if !isIdentifier(key) {
+		return false
+	}
+	// generateKey applies unicode.IsSpace to each byte, not each rune.
+	// Mirror that grammar so every emitted unquoted key is consumed whole.
+	for i := 0; i < len(key); i++ {
+		if unicode.IsSpace(rune(key[i])) {
+			return false
+		}
+	}
+	return true
+}
+
+func pathWithObjectKey(path, key string) string {
+	if canUseUnquotedPathKey(key) {
+		return path + "." + key
+	}
+	quoted, _ := json.Marshal(key)
+	return path + "." + string(quoted)
+}
+
 func (pi subPathIndices) toString(s *strings.Builder) {
 	switch pi.tp {
 	case numberIndices:

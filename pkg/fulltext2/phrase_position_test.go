@@ -207,7 +207,7 @@ func TestPhrasePositionLazyRarestFirst(t *testing.T) {
 				}
 				defer releasePhraseCursors(cursors)
 				var hits []docTf
-				seg.visitPhraseCursors(visitors, false, func(ord int64, tf int) { hits = append(hits, docTf{ord, tf}) })
+				seg.visitPhraseCursors(visitors, false, nil, func(ord int64, tf int) { hits = append(hits, docTf{ord, tf}) })
 				for i, visitor := range visitors {
 					c := visitor.phraseDocCursor.(*phraseCursor)
 					require.Equal(t, i+1, c.df, "document and position probe order")
