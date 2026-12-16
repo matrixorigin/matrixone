@@ -17,6 +17,7 @@ package plan
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 
@@ -38,6 +39,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 )
 
@@ -2246,4 +2248,97 @@ func TestReconstructionKeepsBoundColumnDefault(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestReconstructedSchemaPreservesLegacyStrToDate(t *testing.T) {
+	mock := NewMockOptimizer(false)
+	parse := func(t *testing.T, sql string) *tree.CreateTable {
+		t.Helper()
+		stmt, err := mysql.ParseOne(t.Context(), sql, 1)
+		require.NoError(t, err)
+		t.Cleanup(stmt.Free)
+		return stmt.(*tree.CreateTable)
+	}
+	build := func(t *testing.T, stmt *tree.CreateTable) *plan.TableDef {
+		t.Helper()
+		p, err := BuildPlan(&mock.ctxt, stmt, false)
+		require.NoError(t, err)
+		return p.GetDdl().GetCreateTable().GetTableDef()
+	}
+	const expr = "STR_TO_DATE(Raw, '%Y-%m-%d %j')"
+	const ddl = "CREATE TABLE date_fixture (id INT PRIMARY KEY, Raw VARCHAR(64) COLLATE utf8mb4_bin, " +
+		"g DATE AS (" + expr + ") STORED, " +
+		"CONSTRAINT `Named's ``check` CHECK (" + expr + " = '2024-02-20'), CHECK (" + expr + " IS NOT NULL))"
+	source := build(t, parse(t, ddl))
+	dateCall := func(t *testing.T, expr *plan.Expr, ordinal int32) *plan.Function {
+		t.Helper()
+		var result *plan.Function
+		require.NoError(t, visitPlanExprTree(expr, func(node *plan.Expr) error {
+			f := node.GetF()
+			if f.GetFunc().GetObj() == function.EncodeOverloadID(function.STR_TO_DATE, 1) {
+				require.Nil(t, result)
+				require.Len(t, f.Args, 3)
+				require.Equal(t, []int32{ordinal}, collectRefColPos(node))
+				result = f
+			}
+			return nil
+		}))
+		require.NotNil(t, result)
+		return result
+	}
+	checkMarkers := func(t *testing.T, def *plan.TableDef, generated string, ordinal int32, legacy bool) {
+		t.Helper()
+		require.Len(t, def.Checks, 2)
+		require.Equal(t, "named's `check", def.Checks[0].Name)
+		require.Equal(t, "__mo_chk_2", def.Checks[1].Name)
+		for _, expr := range []*plan.Expr{def.Checks[0].Check, def.Checks[1].Check, FindColumn(def.Cols, generated).GetGeneratedCol().GetExpr()} {
+			call := dateCall(t, expr, ordinal)
+			require.NotNil(t, call.Args[2].GetLit())
+			require.Equal(t, legacy, call.Args[2].GetLit().GetIsnull())
+		}
+	}
+
+	checkMarkers(t, source, "g", 1, false)
+	for _, expr := range []*plan.Expr{source.Checks[0].Check, source.Checks[1].Check, source.Cols[2].GeneratedCol.Expr} {
+		// Released DATE overloads used a typed NULL result marker.
+		dateCall(t, expr, 1).Args[2] = makePlan2DateConstNullExpr(types.T_date)
+	}
+	rendered, stmt, err := constructShowCreateTableSQL(&mock.ctxt, source, nil)
+	require.NoError(t, err)
+	stmt.Free()
+	require.Contains(t, rendered, "CONSTRAINT `named's ``check`")
+	for _, tc := range []struct {
+		name, sql string
+		inherit   bool
+	}{
+		{"fresh SQL", rendered, false},
+		{"truncate reconstruction", rendered, true},
+		{"case and quoting", strings.ReplaceAll(ddl, expr, "str_to_date(`raw`, '%Y-%m-%d %j')"), true},
+		{"changed expression", strings.ReplaceAll(rendered, "'%Y-%m-%d %j'", "'%Y-%m-%d %j %W'"), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stmt := parse(t, tc.sql)
+			if tc.name != "fresh SQL" {
+				stmt.InheritedChecks = tree.InheritedChecks(source)
+				stmt.InheritedGenerated = tree.InheritedGenerated(source)
+			}
+			checkMarkers(t, build(t, stmt), "g", 1, tc.inherit)
+		})
+	}
+	t.Run("alter copy remaps source and renamed generated column", func(t *testing.T) {
+		source.TblId = 817
+		for i, col := range source.Cols {
+			col.ColId = uint64(i + 1)
+		}
+		mock.ctxt.objects["date_fixture"] = &plan.ObjectRef{SchemaName: "tpch", ObjName: source.Name, Obj: int64(source.TblId)}
+		mock.ctxt.tables["date_fixture"] = source
+		p, err := runOneStmt(mock, t, "ALTER TABLE date_fixture ADD COLUMN padding INT FIRST, RENAME COLUMN g TO renamed, ALGORITHM=COPY")
+		require.NoError(t, err)
+		alter := p.GetDdl().GetAlterTable()
+		stmt := parse(t, alter.CreateTmpTableSql)
+		stmt.InheritedChecks = tree.InheritedChecks(alter.TableDef)
+		stmt.InheritedGenerated = AlterCopyInheritedGenerated(alter)
+		checkMarkers(t, build(t, stmt), "renamed", 2, true)
+		checkMarkers(t, source, "g", 1, true)
+	})
 }

@@ -316,6 +316,24 @@ func (l *Lexer) Lex(lval *yySymType) int {
 	return typ
 }
 
+func newAttributeCheckConstraint(expr tree.Expr, enforced bool, name string) *tree.AttributeCheckConstraint {
+	check := tree.NewAttributeCheckConstraint(expr, enforced, name)
+	check.BareName = bareCheckName(name)
+	return check
+}
+
+func bareCheckName(name string) string {
+	if name == "" || (!isLetter(uint16(name[0])) && !isDigit(uint16(name[0]))) {
+		return ""
+	}
+	scanner := Scanner{buf: name}
+	token, spelling := scanner.Scan()
+	if token == ID && spelling == name && scanner.Pos == len(name) {
+		return name
+	}
+	return ""
+}
+
 func (l *Lexer) alterAccountConfigPhraseAhead() bool {
 	lookahead := *l.scanner
 

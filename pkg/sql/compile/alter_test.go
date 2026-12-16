@@ -47,6 +47,7 @@ import (
 	plan2 "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/pb/txn"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
@@ -2520,4 +2521,23 @@ func TestPluginCdcCopyReplacementScope(t *testing.T) {
 	require.False(t, ctx.isCopyReplacement("db", "t", 20), "nested REINDEX has its own scope")
 	ctx.scope = nil
 	require.False(t, ctx.isCopyReplacement("db", "t", 20))
+}
+
+func TestAttachInheritedCopyExpressions(t *testing.T) {
+	source := &plan2.TableDef{
+		Cols: []*plan2.ColDef{
+			{Name: "s"},
+			{Name: "g", GeneratedCol: &plan2.GeneratedCol{Expr: &plan2.Expr{}, OriginString: "compress(s)"}},
+		},
+		Checks: []*plan2.CheckDef{{Name: "legacy_ck", Check: &plan2.Expr{}, OriginSql: "compress(s) is not null"}},
+	}
+	opts := executor.StatementOption{}.
+		WithInheritedChecks(tree.InheritedChecks(source)).
+		WithInheritedGenerated(tree.InheritedGenerated(source))
+	stmt := &tree.CreateTable{}
+	require.NoError(t, attachInheritedSchema(t.Context(), []tree.Statement{stmt}, opts))
+	require.Same(t, source.Checks[0].Check, stmt.InheritedChecks["legacy_ck"].Expr)
+	require.Same(t, source.Cols[1].GeneratedCol.Expr, stmt.InheritedGenerated["g"].Expr)
+	require.Error(t, attachInheritedSchema(t.Context(), []tree.Statement{&tree.Select{}}, opts))
+	require.Error(t, attachInheritedSchema(t.Context(), []tree.Statement{stmt, stmt}, opts))
 }

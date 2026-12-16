@@ -29,6 +29,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/lock"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/schedule"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
 )
@@ -605,4 +606,22 @@ func (opts StatementOption) WithSkipIndexTaskRegistration() StatementOption {
 
 func (opts StatementOption) SkipIndexTaskRegistration() bool {
 	return opts.skipIndexTaskRegistration
+}
+
+func (opts StatementOption) InheritedChecks() map[string]tree.InheritedSchemaExpr {
+	return opts.inheritedChecks
+}
+
+func (opts StatementOption) WithInheritedChecks(checks map[string]tree.InheritedSchemaExpr) StatementOption {
+	opts.inheritedChecks = checks
+	return opts
+}
+
+func (opts StatementOption) InheritedGenerated() map[string]tree.InheritedSchemaExpr {
+	return opts.inheritedGenerated
+}
+
+func (opts StatementOption) WithInheritedGenerated(generated map[string]tree.InheritedSchemaExpr) StatementOption {
+	opts.inheritedGenerated = generated
+	return opts
 }

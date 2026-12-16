@@ -107,7 +107,6 @@ func constructCreateTableSQLWithFormat(
 	var err error
 	var createStr string
 	var tableDefaultClause, redundantCollation string
-	hasDeclaredCollation := savedTableDefault != nil && savedTableDefault.collation != ""
 	if !legacySchemaHash && tableDef.TableType != catalog.SystemExternalRel {
 		catalogCollation := types.EnumCollationName(tableDef.DefaultCharset)
 		switch {
@@ -243,12 +242,8 @@ func constructCreateTableSQLWithFormat(
 		fmt.Fprintf(buf, "  %s %s", sqlquote.Ident(colNameOrigin), typeStr)
 		if !legacySchemaHash {
 			name := columnCollations[col.Name]
-			// SHOW retains the legacy text rendering of general_ci on tables
-			// without a declared collation. The typed clause retains explicit
-			// binary text and ENUM/SET metadata even when the trailer matches.
-			legacyGeneralCI := showCreate && !hasDeclaredCollation && name == "utf8mb4_general_ci"
 			if _, supported := textColumnCollationScale(name); name != "" && supported &&
-				supportsColumnCharset(&col.Typ) && !legacyGeneralCI && !strings.EqualFold(name, redundantCollation) {
+				supportsColumnCharset(&col.Typ) && !strings.EqualFold(name, redundantCollation) {
 				buf.WriteString(" CHARACTER SET utf8mb4 COLLATE " + name)
 			} else {
 				buf.WriteString(ColumnCharsetClause(&col.Typ))
@@ -1037,8 +1032,8 @@ func constructCheckDefs(tableDef *plan.TableDef) []string {
 		checks = append(
 			checks,
 			fmt.Sprintf(
-				"CONSTRAINT `%s` CHECK (%s)",
-				formatStr(check.Name),
+				"CONSTRAINT %s CHECK (%s)",
+				sqlquote.Ident(check.Name),
 				check.OriginSql,
 			),
 		)

@@ -21,6 +21,7 @@ import (
 	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 )
 
 // AST for the expression
@@ -972,6 +973,9 @@ func (node *FuncExpr) Format(ctx *FmtCtx) {
 	funcName := ""
 	if node.FuncName != nil {
 		funcName = node.FuncName.Origin()
+		if ctx.normalizeExprNames {
+			funcName = sqlcompat.ToLower(funcName)
+		}
 	}
 
 	if strings.ToLower(funcName) == "interval" && len(node.Exprs) == 2 {

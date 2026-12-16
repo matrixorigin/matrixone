@@ -20,6 +20,7 @@ import (
 	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/common/reuse"
+	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
@@ -966,6 +967,49 @@ type CreateTable struct {
 	InheritedEnumSetTypes map[string]planpb.Type
 	// InheritedDefaults is populated only for internal schema reconstruction.
 	InheritedDefaults map[string]*planpb.Default
+	// Bound expressions for internal schema reconstruction.
+	InheritedChecks    map[string]InheritedSchemaExpr
+	InheritedGenerated map[string]InheritedSchemaExpr
+}
+
+// InheritedSchemaExpr retains the source order used by its bound column references.
+type InheritedSchemaExpr struct {
+	Expr    *planpb.Expr
+	SQL     string
+	Columns []*planpb.ColDef
+	// ResultColumn is the source generated column, if this is a generated expression.
+	ResultColumn *planpb.ColDef
+}
+
+func InheritedChecks(table *planpb.TableDef) map[string]InheritedSchemaExpr {
+	var inherited map[string]InheritedSchemaExpr
+	for _, check := range table.GetChecks() {
+		if check.GetCheck() == nil {
+			continue
+		}
+		if inherited == nil {
+			inherited = make(map[string]InheritedSchemaExpr)
+		}
+		inherited[sqlcompat.ToLower(check.Name)] = InheritedSchemaExpr{Expr: check.Check, SQL: check.OriginSql, Columns: table.Cols}
+	}
+	return inherited
+}
+
+func InheritedGenerated(table *planpb.TableDef) map[string]InheritedSchemaExpr {
+	var inherited map[string]InheritedSchemaExpr
+	for _, col := range table.GetCols() {
+		if col.GetGeneratedCol().GetExpr() == nil {
+			continue
+		}
+		if inherited == nil {
+			inherited = make(map[string]InheritedSchemaExpr)
+		}
+		gen := col.GeneratedCol
+		inherited[sqlcompat.ToLower(col.Name)] = InheritedSchemaExpr{
+			Expr: gen.Expr, SQL: gen.OriginString, Columns: table.Cols, ResultColumn: col,
+		}
+	}
+	return inherited
 }
 
 // InheritedDefaults takes the final schema, after ALTER has bound any new
@@ -1706,6 +1750,7 @@ func NewAttributeStorage(s string) *AttributeStorage {
 type AttributeCheckConstraint struct {
 	columnAttributeImpl
 	Name     string
+	BareName string // Name when the parser verified it can be written unquoted.
 	Expr     Expr
 	Enforced bool
 }
@@ -1714,7 +1759,7 @@ func (node *AttributeCheckConstraint) Format(ctx *FmtCtx) {
 	ctx.WriteString("constraint")
 	if node.Name != "" {
 		ctx.WriteByte(' ')
-		ctx.WriteString(node.Name)
+		ctx.writeCheckConstraintName(node.Name, node.BareName)
 	}
 	ctx.WriteString(" check")
 	ctx.WriteString(" (")
@@ -2664,14 +2709,17 @@ func NewFullTextIndex(k []*KeyPart, n string, e bool, io *IndexOption) *FullText
 
 type CheckIndex struct {
 	tableDefImpl
-	Expr             Expr
-	Enforced         bool
-	ConstraintSymbol string
+	Expr                 Expr
+	Enforced             bool
+	ConstraintSymbol     string
+	BareConstraintSymbol string // ConstraintSymbol when the parser verified it can be written unquoted.
 }
 
 func (node *CheckIndex) Format(ctx *FmtCtx) {
 	if node.ConstraintSymbol != "" {
-		ctx.WriteString("constraint " + node.ConstraintSymbol + " ")
+		ctx.WriteString("constraint ")
+		ctx.writeCheckConstraintName(node.ConstraintSymbol, node.BareConstraintSymbol)
+		ctx.WriteByte(' ')
 	}
 	ctx.WriteString("check (")
 	node.Expr.Format(ctx)
@@ -2679,6 +2727,15 @@ func (node *CheckIndex) Format(ctx *FmtCtx) {
 	if node.Enforced {
 		ctx.WriteString(" enforced")
 	}
+}
+
+// Use the parser's lexical decision only while it matches the current name.
+func (ctx *FmtCtx) writeCheckConstraintName(name, bareName string) {
+	if name == bareName {
+		ctx.WriteIdentifier(Identifier(name))
+		return
+	}
+	ctx.WriteString(sqlquote.Ident(name))
 }
 
 func (node CheckIndex) TypeName() string { return "tree.CheckIndex" }

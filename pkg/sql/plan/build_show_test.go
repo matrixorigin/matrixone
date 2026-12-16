@@ -831,7 +831,7 @@ func TestShowCreateDeclaredColumnCollation(t *testing.T) {
 
 func TestShowCreateImplicitTableCollationReplay(t *testing.T) {
 	mock := NewMockOptimizer(false)
-	const ddl = `CREATE TABLE ansi_collation ("pct%s" VARCHAR(10) COLLATE utf8mb4_unicode_ci, plain VARCHAR(10))`
+	const ddl = `CREATE TABLE ansi_collation (a VARCHAR(16) COLLATE utf8mb4_general_ci, "pct%s" VARCHAR(16) COLLATE utf8mb4_unicode_ci, plain VARCHAR(16))`
 	source, err := mysql.ParseOneWithSQLMode(t.Context(), ddl, 1, "ANSI_QUOTES")
 	require.NoError(t, err)
 	defer source.Free()
@@ -845,15 +845,17 @@ func TestShowCreateImplicitTableCollationReplay(t *testing.T) {
 	require.NoError(t, err)
 	defer parsed.Free()
 	require.True(t, strings.HasSuffix(rendered, ") DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin"), rendered)
-	require.Contains(t, rendered, "`pct%s` varchar(10) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci")
+	require.Contains(t, rendered, "`a` varchar(16) CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci")
+	require.Contains(t, rendered, "`plain` varchar(16) DEFAULT NULL")
+	require.Contains(t, rendered, "`pct%s` varchar(16) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci")
 
 	replayed, err := BuildPlan(&mock.ctxt, parsed, false)
 	require.NoError(t, err)
 	replayedTable := replayed.GetDdl().GetCreateTable().GetTableDef()
 	replayedTable.Createsql = rendered
-	require.Equal(t, "case col.attname when 'pct%s' then 'utf8mb4_unicode_ci' when 'plain' then 'utf8_bin' else null end",
+	require.Equal(t, "case col.attname when 'a' then 'utf8mb4_general_ci' when 'pct%s' then 'utf8mb4_unicode_ci' when 'plain' then 'utf8_bin' else null end",
 		showColumnCollationSQL(t.Context(), table))
-	require.Equal(t, "case col.attname when 'pct%s' then 'utf8mb4_unicode_ci' when 'plain' then 'utf8mb4_bin' else null end",
+	require.Equal(t, "case col.attname when 'a' then 'utf8mb4_general_ci' when 'pct%s' then 'utf8mb4_unicode_ci' when 'plain' then 'utf8mb4_bin' else null end",
 		showColumnCollationSQL(t.Context(), replayedTable))
 }
 

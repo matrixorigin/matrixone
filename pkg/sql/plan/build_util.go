@@ -867,7 +867,13 @@ func getColumnNullAbility(col *tree.ColumnTableDef) bool {
 	return true
 }
 
-func buildGeneratedExpr(col *tree.ColumnTableDef, typ plan.Type, existingCols []*ColDef, proc *process.Process) (*plan.GeneratedCol, error) {
+func buildGeneratedExpr(
+	col *tree.ColumnTableDef,
+	typ plan.Type,
+	existingCols []*ColDef,
+	proc *process.Process,
+	inherited map[string]tree.InheritedSchemaExpr,
+) (*plan.GeneratedCol, error) {
 	var genAttr *tree.AttributeGeneratedAlways
 	for _, attr := range col.Attributes {
 		if ga, ok := attr.(*tree.AttributeGeneratedAlways); ok {
@@ -897,6 +903,22 @@ func buildGeneratedExpr(col *tree.ColumnTableDef, typ plan.Type, existingCols []
 	for _, attr := range col.Attributes {
 		if _, ok := attr.(*tree.AttributeAutoIncrement); ok {
 			return nil, moerr.NewInvalidInputf(proc.Ctx, "generated column '%s' cannot have AUTO_INCREMENT", colNameOrigin)
+		}
+	}
+
+	fmtCtx := tree.NewFmtCtx(dialect.MYSQL, tree.WithSingleQuoteString())
+	fmtCtx.PrintExpr(genAttr.Expr, genAttr.Expr, false)
+	originString := fmtCtx.String()
+
+	columnName := col.Name.ColName()
+	source := inherited[sqlcompat.ToLower(columnName)]
+	if previous := source.ResultColumn; previous != nil && sameInheritedColumnType(previous.Typ, typ) {
+		expr := inheritBoundSchemaExpr(proc.Ctx, source, genAttr.Expr, originString, existingCols)
+		if expr != nil {
+			if err := checkGeneratedExprReferences(proc.Ctx, expr, colNameOrigin, existingCols, make(map[int32]bool)); err != nil {
+				return nil, err
+			}
+			return &plan.GeneratedCol{Expr: expr, OriginString: originString, IsStored: genAttr.Stored}, nil
 		}
 	}
 
@@ -942,11 +964,9 @@ func buildGeneratedExpr(col *tree.ColumnTableDef, typ plan.Type, existingCols []
 		return nil, err
 	}
 
-	fmtCtx := tree.NewFmtCtx(dialect.MYSQL, tree.WithSingleQuoteString())
-	fmtCtx.PrintExpr(genAttr.Expr, genAttr.Expr, false)
 	return &plan.GeneratedCol{
 		Expr:         genExpr,
-		OriginString: fmtCtx.String(),
+		OriginString: originString,
 		IsStored:     genAttr.Stored,
 	}, nil
 }

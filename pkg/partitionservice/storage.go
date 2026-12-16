@@ -22,6 +22,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
@@ -355,18 +356,25 @@ func (s *storage) Redefine(
 			rs, err := txn.Exec(
 				sql,
 				replacement.WithInheritedEnumSetTypes(stmt.InheritedEnumSetTypes).
-					WithInheritedDefaults(stmt.InheritedDefaults),
+					WithInheritedDefaults(stmt.InheritedDefaults).
+					WithInheritedChecks(stmt.InheritedChecks).
+					WithInheritedGenerated(stmt.InheritedGenerated),
 			)
 			if err != nil {
 				return err
 			}
 			rs.Close()
 
-			// 2. select data into new temporary table
-			sql = fmt.Sprintf("insert into `%s` select * from `%s`",
-				tmp,
-				def.Name,
-			)
+			// 2. Copy writable columns. The target computes its generated columns.
+			columns := make([]string, 0, len(def.Cols))
+			for _, col := range def.Cols {
+				if !col.Hidden && col.GeneratedCol == nil {
+					columns = append(columns, sqlquote.Ident(col.GetOriginCaseName()))
+				}
+			}
+			columnList := strings.Join(columns, ", ")
+			sql = fmt.Sprintf("insert into %s (%s) select %s from %s",
+				sqlquote.Ident(tmp), columnList, columnList, sqlquote.Ident(def.Name))
 			rs, err = txn.Exec(
 				sql,
 				executor.StatementOption{},
@@ -830,7 +838,9 @@ func (s *storage) createPartitionTable(
 				WithIgnoreForeignKey().
 				WithIgnorePublish().
 				WithInheritedEnumSetTypes(stmt.InheritedEnumSetTypes).
-				WithInheritedDefaults(stmt.InheritedDefaults),
+				WithInheritedDefaults(stmt.InheritedDefaults).
+				WithInheritedChecks(stmt.InheritedChecks).
+				WithInheritedGenerated(stmt.InheritedGenerated),
 		)
 		if err != nil {
 			return err
@@ -1011,6 +1021,8 @@ func parsePartitionCreate(ctx context.Context, def *plan.TableDef) (*tree.Create
 
 func inheritPartitionColumns(ctx context.Context, stmt *tree.CreateTable, def *plan.TableDef) error {
 	stmt.InheritedDefaults = tree.InheritedDefaults(def)
+	stmt.InheritedChecks = tree.InheritedChecks(def)
+	stmt.InheritedGenerated = tree.InheritedGenerated(def)
 	stmt.InheritedEnumSetTypes = tree.InheritedEnumSetTypes(def)
 	if len(stmt.InheritedEnumSetTypes) == 0 {
 		return nil

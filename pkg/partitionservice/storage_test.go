@@ -273,3 +273,28 @@ func TestPartitionCreatePreservesReleasedEnumMembers(t *testing.T) {
 	require.Equal(t, "create table `child` (`id` int, `e` enum('a','b','c'), `s` set('b','a') default 'missing')",
 		getPartitionTableCreateSQL(stmt, partition.Partition{PartitionTableName: "child"}))
 }
+
+func TestPartitionCreatePreservesInheritedSchemaExpressions(t *testing.T) {
+	const expr = "str_to_date(raw, '%Y-%m-%d %j')"
+	bound := &plan.Expr{Typ: plan.Type{Id: int32(types.T_date)}}
+	def := &plan.TableDef{
+		Createsql: "create table t (raw varchar(64), g date as (" + expr + ") stored, " +
+			"constraint `A``B` check (" + expr + " is not null), check (" + expr + " is not null)) partition by hash(raw) partitions 2",
+		Cols: []*plan.ColDef{{Name: "raw"}, {Name: "g", GeneratedCol: &plan.GeneratedCol{Expr: bound, OriginString: expr}}},
+		Checks: []*plan.CheckDef{
+			{Name: "a`b", Check: bound, OriginSql: expr + " is not null"},
+			{Name: "__mo_chk_2", Check: bound, OriginSql: expr + " is not null"},
+		},
+	}
+	stmt, err := parsePartitionCreate(t.Context(), def)
+	require.NoError(t, err)
+	defer stmt.Free()
+	require.Same(t, bound, stmt.InheritedChecks["a`b"].Expr)
+	require.Same(t, bound, stmt.InheritedChecks["__mo_chk_2"].Expr)
+	require.Same(t, bound, stmt.InheritedGenerated["g"].Expr)
+	require.Equal(t, def.Cols, stmt.InheritedGenerated["g"].Columns)
+	child := getCreateTableStatement(t, getPartitionTableCreateSQL(stmt, partition.Partition{PartitionTableName: "child"}))
+	defer child.Free()
+	require.Equal(t, "a`b", child.Defs[2].(*tree.CheckIndex).ConstraintSymbol)
+	require.Empty(t, child.Defs[3].(*tree.CheckIndex).ConstraintSymbol)
+}

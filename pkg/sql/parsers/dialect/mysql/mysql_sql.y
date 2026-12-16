@@ -11328,7 +11328,7 @@ constaint_def:
                 v.ConstraintSymbol = $1
             case *tree.UniqueIndex:
                 v.ConstraintSymbol = $1
-            case *tree.CheckIndex: v.ConstraintSymbol = $1
+            case *tree.CheckIndex: v.ConstraintSymbol, v.BareConstraintSymbol = $1, bareCheckName($1)
             }
         }
         $$ = $2
@@ -11629,11 +11629,11 @@ column_attribute_elem:
     }
 |   constraint_keyword_opt CHECK '(' expression ')'
     {
-        $$ = tree.NewAttributeCheckConstraint($4, true, $1)
+        $$ = newAttributeCheckConstraint($4, true, $1)
     }
 |   constraint_keyword_opt CHECK '(' expression ')' enforce
     {
-        $$ = tree.NewAttributeCheckConstraint($4, $6, $1)
+        $$ = newAttributeCheckConstraint($4, $6, $1)
     }
 |   ON UPDATE name_datetime_scale datetime_scale_opt
     {
