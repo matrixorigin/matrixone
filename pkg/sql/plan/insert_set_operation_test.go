@@ -121,6 +121,17 @@ func TestParenthesizedInsertSourcePreservesOuterLock(t *testing.T) {
 	}
 }
 
+func TestParenthesizedInsertCTEPaginationKeepsRewrite(t *testing.T) {
+	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	const query = `/*+ {"rewrites":{"tpch.dept":"select 7 as rewritten_value"}} */
+		insert into constraint_test.emp (sal)
+		(with w as (select rewritten_value from tpch.dept)
+		 (select rewritten_value from w limit 2) limit 1)`
+	p, err := runOneStmtWithRewriteHints(mock, t, query)
+	require.NoError(t, err)
+	require.True(t, p.GetQuery().GetHasTableRewrite())
+}
+
 func TestDirectInsertSetOperationReportsBranchWidthError(t *testing.T) {
 	mock := NewMockOptimizer(true, newPlanTestProcess(t))
 	stmt, err := parsers.ParseOne(

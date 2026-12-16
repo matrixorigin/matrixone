@@ -9633,6 +9633,12 @@ func (builder *QueryBuilder) preprocessCte(stmt *tree.Select, ctx *BindContext) 
 			}
 			ctx.cteByName = merged
 		}
+		// Numeric target inference uses these same declarations, including WITH
+		// clauses encountered while unwrapping a parenthesized source.
+		numericDefs := make(map[string]*CTERef, len(ctx.numericCteByName)+len(refs))
+		maps.Copy(numericDefs, ctx.numericCteByName)
+		maps.Copy(numericDefs, refs)
+		ctx.numericCteByName = numericDefs
 		// One declaration scope per WITH clause: every ref in the same WITH
 		// shares a single declaration context, which is also the identifier
 		// the masked-lookup walk uses to distinguish a pending same-WITH
@@ -9662,6 +9668,11 @@ func (builder *QueryBuilder) bindSelect(stmt *tree.Select, ctx *BindContext, isR
 		builder.routedRootSelect = stmt
 	}
 	rootSelect := builder.routedRootSelect
+	// Apply the policy before a pagination rewrite can re-enter bindSelect
+	// on a synthetic root. Its derived tables and CTEs inherit this context.
+	if stmt != nil && stmt.RewriteOption != nil {
+		ctx.remapOption = stmt.RewriteOption
+	}
 	withStmt := stmt
 	if stmt != nil && !ctx.legacyCTEScope {
 		// The consuming WITH-bearing query expression owns the composed
@@ -9701,7 +9712,13 @@ func (builder *QueryBuilder) bindSelect(stmt *tree.Select, ctx *BindContext, isR
 			}
 			if !ok || paren.Select == nil ||
 				epRejected || (!rootOwned && withStmt.IntoVars != nil) ||
-				withStmt.TimeWindow != nil || withStmt.RankOption != nil || withStmt.RewriteOption != nil || withStmt.SelectLockInfo != nil || withStmt.DeprecatedInto || withStmt.IsPerform {
+				withStmt.TimeWindow != nil || withStmt.RankOption != nil || withStmt.SelectLockInfo != nil || withStmt.DeprecatedInto || withStmt.IsPerform {
+				withStmt = nil
+				break
+			}
+			// INSERT hints are attached to both the wrapper and its child. Only
+			// peel a hinted wrapper when the policy stays the same across it.
+			if policy := withStmt.RewriteOption; policy != nil && (policy != ctx.remapOption || policy != paren.Select.RewriteOption) {
 				withStmt = nil
 				break
 			}
@@ -9799,16 +9816,6 @@ func (builder *QueryBuilder) bindSelect(stmt *tree.Select, ctx *BindContext, isR
 		ctx.cteState.recursiveRefQueryBlock = ctx
 	}
 
-	if stmt.RewriteOption != nil {
-		ctx.remapOption = stmt.RewriteOption
-	}
-	if !registerNumericCteDefinitions(stmt, ctx) {
-		return 0, builder.preprocessCte(stmt, ctx)
-	}
-	seedPreparedNumericAggregateTableProjectionTypes(builder, stmt, ctx)
-	seedNumericTableProjectionTypes(builder, stmt, ctx)
-	seedNumericCteProjectionTypes(builder, ctx)
-
 	// preprocess CTEs
 	if err = builder.preprocessCte(stmt, ctx); err != nil {
 		return
@@ -9897,6 +9904,12 @@ func (builder *QueryBuilder) bindSelect(stmt *tree.Select, ctx *BindContext, isR
 			break
 		}
 	}
+
+	// Resolve numeric assignment targets against the projection's lexical
+	// scope, after every enclosing WITH has been registered.
+	seedPreparedNumericAggregateTableProjectionTypes(builder, stmt, astOrderBy, ctx)
+	seedNumericTableProjectionTypes(builder, stmt, ctx)
+	seedNumericCteProjectionTypes(builder, ctx)
 
 	// The effective time window is only known after the parenthesized body is
 	// unwrapped: the clause can live on the inner select while bindSelect's
@@ -10771,6 +10784,7 @@ func storeNumericProjectionSourceTargets(
 func seedPreparedNumericAggregateTableProjectionTypes(
 	builder *QueryBuilder,
 	stmt *tree.Select,
+	orderBy tree.OrderBy,
 	ctx *BindContext,
 ) {
 	if builder == nil || !builder.isPrepareStatement {
@@ -10799,7 +10813,7 @@ func seedPreparedNumericAggregateTableProjectionTypes(
 	if clause.Having != nil {
 		seedPreparedNumericAggregateExprColumnTargets(binder, sources, clause.Having.Expr)
 	}
-	for _, order := range stmt.OrderBy {
+	for _, order := range orderBy {
 		if order != nil {
 			seedPreparedNumericAggregateExprColumnTargets(binder, sources, order.Expr)
 		}

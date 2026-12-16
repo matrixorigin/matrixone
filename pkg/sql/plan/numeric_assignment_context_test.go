@@ -662,6 +662,12 @@ func TestPreparedNumericContextUsesInsertSelectTarget(t *testing.T) {
 			paramCount: 2,
 		},
 		{
+			name:       "parenthesized cte passthrough",
+			sql:        "insert into constraint_test.emp (sal) (with c as (select ? + ? as x) select x from c)",
+			want:       types.T_decimal64,
+			paramCount: 2,
+		},
+		{
 			name:       "cte passthrough",
 			sql:        "insert into constraint_test.emp (sal) with c as (select ? + ? as x) select x from c",
 			want:       types.T_decimal64,
