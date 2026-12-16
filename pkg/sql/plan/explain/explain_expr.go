@@ -490,6 +490,13 @@ func funcExprExplain(ctx context.Context, funcExpr *plan.Function, Typ *plan.Typ
 		if funcExpr.GetAggConfig().GetPercentile().GetWithinGroup() {
 			return explainOrderedPercentile(ctx, funcExpr, options, buf)
 		}
+		if uda := funcExpr.GetAggConfig().GetUda(); len(uda.GetOrder()) != 0 {
+			if err := explainOrderedAggregate(ctx, funcExpr, int(uda.ArgCount), uda.Order, options, buf); err != nil {
+				return err
+			}
+			buf.WriteString(")")
+			return nil
+		}
 		buf.WriteString(explainFunctionName(funcExpr) + "(")
 		if uint64(funcExpr.Func.Obj)&function.Distinct != 0 {
 			buf.WriteString("DISTINCT ")
@@ -764,22 +771,42 @@ func explainOrderedGroupConcat(
 	buf *bytes.Buffer,
 ) error {
 	cfg := funcExpr.GetAggConfig().GetGroupConcat()
-	concatArgCount := int(cfg.GetConcatArgCount())
-	if concatArgCount < 1 || concatArgCount > len(funcExpr.Args) || len(cfg.Order) == 0 {
-		return moerr.NewInvalidInput(ctx, "invalid group_concat order config")
+	if err := explainOrderedAggregate(ctx, funcExpr, int(cfg.GetConcatArgCount()), cfg.Order, options, buf); err != nil {
+		return err
 	}
-	for _, key := range cfg.Order {
+	buf.WriteString(" SEPARATOR '")
+	buf.WriteString(strings.ReplaceAll(cfg.Separator, "'", "''"))
+	buf.WriteString("')")
+	return nil
+}
+
+// explainOrderedAggregate writes, of an aggregate call whose first argCount
+// arguments are the aggregate's, its name, those arguments and its ORDER BY,
+// leaving the parenthesis open.
+func explainOrderedAggregate(
+	ctx context.Context,
+	funcExpr *plan.Function,
+	argCount int,
+	order []*plan.AggregateOrderKey,
+	options *ExplainOptions,
+	buf *bytes.Buffer,
+) error {
+	name := explainFunctionName(funcExpr)
+	if argCount < 1 || argCount > len(funcExpr.Args) || len(order) == 0 {
+		return moerr.NewInvalidInputf(ctx, "invalid %s order config", name)
+	}
+	for _, key := range order {
 		if int(key.ArgIndex) >= len(funcExpr.Args) {
-			return moerr.NewInvalidInput(ctx, "invalid group_concat order argument index")
+			return moerr.NewInvalidInputf(ctx, "invalid %s order argument index", name)
 		}
 	}
 
-	buf.WriteString(funcExpr.Func.GetObjName())
+	buf.WriteString(name)
 	buf.WriteString("(")
 	if uint64(funcExpr.Func.Obj)&function.Distinct != 0 {
 		buf.WriteString("DISTINCT ")
 	}
-	for i := 0; i < concatArgCount; i++ {
+	for i := 0; i < argCount; i++ {
 		if i > 0 {
 			buf.WriteString(", ")
 		}
@@ -788,7 +815,7 @@ func explainOrderedGroupConcat(
 		}
 	}
 	buf.WriteString(" ORDER BY ")
-	for i, key := range cfg.Order {
+	for i, key := range order {
 		if i > 0 {
 			buf.WriteString(", ")
 		}
@@ -807,8 +834,5 @@ func explainOrderedGroupConcat(
 			buf.WriteString(" NULLS LAST")
 		}
 	}
-	buf.WriteString(" SEPARATOR '")
-	buf.WriteString(strings.ReplaceAll(cfg.Separator, "'", "''"))
-	buf.WriteString("')")
 	return nil
 }

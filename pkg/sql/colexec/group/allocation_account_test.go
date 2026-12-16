@@ -15,7 +15,6 @@
 package group
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -1229,7 +1228,7 @@ func TestAccountedMergeGroupVectorDistinctSpillConsumer(t *testing.T) {
 			partial := newGroupOp(proc, []*plan.Expr{colExpr(0, keyType)}, nil)
 			partial.NeedEval = false
 			partial.AppendChild(child)
-			merge := newMergeGroupOp(nil)
+			merge := newMergeGroupOf(partial, nil)
 			merge.SpillMem = 8 // Existing deterministic group-count spill mode.
 			merge.AppendChild(partial)
 			var partialAllocation, mergeAllocation groupTestAllocation
@@ -3019,11 +3018,11 @@ func runAccountedMergeGroupSpill(
 		return source
 	}
 	first, second := makeSource(), makeSource()
-	partials := buildPartialGroupBatches(t, proc, []*batch.Batch{first, second}, false)
+	partials, producer := buildPartialGroupBatches(t, proc, []*batch.Batch{first, second}, false)
 	first.Clean(proc.Mp())
 	second.Clean(proc.Mp())
 
-	merge := newMergeGroupOp([]aggexec.AggFuncExecExpression{countStarAgg()})
+	merge := newMergeGroupOf(producer, []aggexec.AggFuncExecExpression{countStarAgg()})
 	merge.SpillMem = spillMem
 	merge.AppendChild(colexec.NewMockOperator().WithBatchs(partials))
 	allocation := installGroupTestAllocation(t, merge, proc, 128<<20)
@@ -3068,6 +3067,7 @@ func TestAccountedMergeGroupRetriesMinPreflight(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	defer proc.Free()
 	generation := installGroupTestResourceBudget(t, proc)
+	var producer *Group
 	makePartial := func(keys, values []string) *batch.Batch {
 		input := batch.NewWithSize(2)
 		input.Vecs[0] = testutil.MakeVarcharVector(keys, nil, proc.Mp())
@@ -3085,13 +3085,14 @@ func TestAccountedMergeGroupRetriesMinPreflight(t *testing.T) {
 		result := cloneBatch(t, proc, raw[0])
 		partial.Free(proc, false, nil)
 		input.Clean(proc.Mp())
+		producer = partial
 		return result
 	}
 	first := makePartial([]string{"a"}, []string{"5"})
 	second := makePartial([]string{"a", "b"}, []string{"4", "6"})
 	minValue := aggexec.MakeAggFunctionExpression(
 		aggexec.AggIdOfMin, false, []*plan.Expr{colExpr(1, types.T_varchar)}, nil)
-	merge := newMergeGroupOp([]aggexec.AggFuncExecExpression{minValue})
+	merge := newMergeGroupOf(producer, []aggexec.AggFuncExecExpression{minValue})
 	merge.SpillMem = 1 << 30
 	registry, err := mpool.NewAllocationAccountRegistry(1, 1<<12)
 	require.NoError(t, err)
@@ -3150,12 +3151,12 @@ func TestAccountedMergeGroupCapacityPressureSpillsAndRetriesPartial(t *testing.T
 		return source
 	}
 	first, second := makeSource(0), makeSource(groupsPerWave)
-	partials := buildPartialGroupBatches(t, proc, []*batch.Batch{first, second}, false)
+	partials, producer := buildPartialGroupBatches(t, proc, []*batch.Batch{first, second}, false)
 	first.Clean(proc.Mp())
 	second.Clean(proc.Mp())
 	require.Len(t, partials, 2)
 
-	merge := newMergeGroupOp([]aggexec.AggFuncExecExpression{countStarAgg()})
+	merge := newMergeGroupOf(producer, []aggexec.AggFuncExecExpression{countStarAgg()})
 	merge.SpillMem = 1 << 30
 	allocation := installGroupTestAllocation(t, merge, proc, 32<<20)
 	var external uint64
@@ -3205,79 +3206,54 @@ func TestAccountedMergeGroupCapacityPressureSpillsAndRetriesPartial(t *testing.T
 	}
 }
 
-// Without an allocation account the partial output is still written into
-// memory from the process pool, and it follows the batch: moving it keeps it
-// alive past the Group, and cleaning the receiving batch frees it.
-func TestUnaccountedStreamingGroupWritesPartialOutputFromPool(t *testing.T) {
-	proc := testutil.NewProcess(t)
-	input := batch.NewWithSize(1)
-	input.Vecs[0] = testutil.MakeInt32Vector([]int32{1, 2, 1, 3}, nil, proc.Mp())
-	input.SetRowCount(4)
+// A partial Group emits its aggregates' states as columns after the group
+// keys, one row per group. The Group's group-by pool allocates them, so an
+// allocation account bound to the Group counts them, and the Group frees them.
+func TestStreamingGroupPartialOutputStateColumns(t *testing.T) {
+	for _, accounted := range []bool{false, true} {
+		t.Run(fmt.Sprintf("accounted=%t", accounted), func(t *testing.T) {
+			proc := testutil.NewProcess(t)
+			input := batch.NewWithSize(1)
+			input.Vecs[0] = testutil.MakeInt32Vector([]int32{1, 2, 1, 3}, nil, proc.Mp())
+			input.SetRowCount(4)
 
-	g := newGroupOp(
-		proc,
-		[]*plan.Expr{colExpr(0, types.T_int32)},
-		[]aggexec.AggFuncExecExpression{countStarAgg()},
-	)
-	g.NeedEval = false
-	g.AppendChild(colexec.NewMockOperator().WithBatchs([]*batch.Batch{input}))
-	require.NoError(t, g.Prepare(proc))
-	require.Nil(t, g.ctr.allocationAccount)
+			g := newGroupOp(
+				proc,
+				[]*plan.Expr{colExpr(0, types.T_int32)},
+				[]aggexec.AggFuncExecExpression{countStarAgg()},
+			)
+			g.NeedEval = false
+			g.AppendChild(colexec.NewMockOperator().WithBatchs([]*batch.Batch{input}))
+			var allocation groupTestAllocation
+			if accounted {
+				allocation = installGroupTestAllocation(t, g, proc, 64<<20)
+			}
+			require.NoError(t, g.Prepare(proc))
 
-	result, err := vm.Exec(g, proc)
-	require.NoError(t, err)
-	require.NotNil(t, result.Batch)
-	require.NotEmpty(t, result.Batch.ExtraBuf())
-	payload := append([]byte(nil), result.Batch.ExtraBuf()...)
-	destination := batch.NewWithSize(0)
-	require.NoError(t, destination.MoveExtraBufferFrom(result.Batch, proc.Mp()))
-	require.Empty(t, result.Batch.ExtraBuf())
+			result, err := vm.Exec(g, proc)
+			require.NoError(t, err)
+			require.NotNil(t, result.Batch)
+			require.Equal(t, 3, result.Batch.RowCount())
+			require.Len(t, result.Batch.Vecs, 2)
+			state := result.Batch.Vecs[1]
+			require.Equal(t, g.ctr.aggList[0].PartialTypes(), []types.Type{*state.GetType()})
+			require.Equal(t, 3, state.Length())
+			require.Same(t, g.ctr.groupByMP(), state.MPool())
+			if accounted {
+				require.NotSame(t, g.ctr.mp, state.MPool())
+				require.Positive(t, allocation.account.Snapshot().Used)
+			}
 
-	g.Free(proc, false, nil)
-	input.Clean(proc.Mp())
-	require.True(t, bytes.Equal(payload, destination.ExtraBuf()))
-	require.Positive(t, proc.Mp().CurrNB(), "the moved payload is pool memory")
-	destination.Clean(proc.Mp())
-	proc.Free()
-	require.Zero(t, proc.Mp().CurrNB())
-}
-
-func TestAccountedStreamingGroupOwnsPartialOutputBuffer(t *testing.T) {
-	proc := testutil.NewProcess(t)
-	defer proc.Free()
-	input := batch.NewWithSize(1)
-	input.Vecs[0] = testutil.MakeInt32Vector([]int32{1, 2, 1, 3}, nil, proc.Mp())
-	input.SetRowCount(4)
-
-	g := newGroupOp(
-		proc,
-		[]*plan.Expr{colExpr(0, types.T_int32)},
-		[]aggexec.AggFuncExecExpression{countStarAgg()},
-	)
-	g.NeedEval = false
-	g.AppendChild(colexec.NewMockOperator().WithBatchs([]*batch.Batch{input}))
-	allocation := installGroupTestAllocation(t, g, proc, 64<<20)
-	require.NoError(t, g.Prepare(proc))
-
-	result, err := vm.Exec(g, proc)
-	require.NoError(t, err)
-	require.NotNil(t, result.Batch)
-	require.NotEmpty(t, result.Batch.ExtraBuf())
-	require.Positive(t, allocation.account.Snapshot().Used)
-	payload := append([]byte(nil), result.Batch.ExtraBuf()...)
-	destination := batch.NewWithSize(0)
-	require.NoError(t, destination.MoveExtraBufferFrom(result.Batch, proc.Mp()))
-	require.Empty(t, result.Batch.ExtraBuf())
-
-	g.Free(proc, false, nil)
-	// A pipeline spool may outlive the Group's no-lock MPool. The moved
-	// partial remains owned by the statement MPool until the consumer drops it.
-	require.True(t, bytes.Equal(payload, destination.ExtraBuf()))
-	require.Positive(t, allocation.account.Snapshot().Used)
-	destination.Clean(proc.Mp())
-	require.Zero(t, allocation.account.Snapshot().Used)
-	finalizeGroupTestAllocation(t, g, allocation)
-	input.Clean(proc.Mp())
+			g.Free(proc, false, nil)
+			if accounted {
+				require.Zero(t, allocation.account.Snapshot().Used)
+				finalizeGroupTestAllocation(t, g, allocation)
+			}
+			input.Clean(proc.Mp())
+			proc.Free()
+			require.Zero(t, proc.Mp().CurrNB())
+		})
+	}
 }
 
 func TestAccountedGroupAndMergeGroupAcceptOrderedGroupConcat(t *testing.T) {
@@ -3337,7 +3313,7 @@ func TestStreamingGroupDrainsCapacitySpill(t *testing.T) {
 					controller.arm()
 				}
 			}))
-			merge := newMergeGroupOp(aggs)
+			merge := newMergeGroupOf(partial, aggs)
 			merge.AppendChild(partial)
 			defer func() {
 				merge.Free(proc, false, nil)
@@ -3436,9 +3412,11 @@ func TestStreamingGroupMixedDistinctSpill(t *testing.T) {
 					b.Clean(proc.Mp())
 				}
 			}()
+			var producer *Group
 			for range workers {
 				func() {
 					partial := newGroupOp(proc, []*plan.Expr{colExpr(0, types.T_varchar)}, aggs)
+					producer = partial
 					partial.NeedEval, partial.SpillMem = false, 64<<20
 					registry, err := mpool.NewAllocationAccountRegistry(1, 1<<12)
 					require.NoError(t, err)
@@ -3503,7 +3481,6 @@ func TestStreamingGroupMixedDistinctSpill(t *testing.T) {
 						// The transport copy outlives this producer's allocation account.
 						cloned, err := result.Batch.Dup(proc.Mp())
 						require.NoError(t, err)
-						require.NoError(t, cloned.SetExtraBuf(proc.Mp(), result.Batch.ExtraBuf()))
 						partials = append(partials, cloned)
 					}
 					require.Positive(t, partial.OpAnalyzer.GetOpStats().ExtraStats["GroupSpillReloadBuckets"])
@@ -3512,7 +3489,7 @@ func TestStreamingGroupMixedDistinctSpill(t *testing.T) {
 					require.Nil(t, partial.ctr.distinctSpill)
 				}()
 			}
-			merge := newMergeGroupOp(aggs)
+			merge := newMergeGroupOf(producer, aggs)
 			merge.AppendChild(colexec.NewMockOperator().WithBatchs(partials))
 			defer merge.Free(proc, false, nil)
 			require.NoError(t, merge.Prepare(proc))

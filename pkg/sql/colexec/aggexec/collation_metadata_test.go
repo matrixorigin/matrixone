@@ -55,7 +55,7 @@ func TestAggregateCollationAdmission(t *testing.T) {
 					if spill {
 						require.NoError(t, source.(SpillStateCodec).SaveSpillIntermediateRows(0, []int64{0}, &wire))
 					} else {
-						require.NoError(t, source.SaveIntermediateResultOfChunk(0, &wire))
+						require.NoError(t, source.SaveIntermediateResult(1, [][]uint8{{1}}, &wire))
 					}
 					target, err := MakeAgg(mp, id, false, typ)
 					require.NoError(t, err)

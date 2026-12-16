@@ -239,7 +239,7 @@ func TestGroupCapacityRecoveryRetainsEvaluatedInput(t *testing.T) {
 			require.NoError(t, g.Prepare(proc))
 			var root vm.Operator = g
 			if tc.partial {
-				merge := newMergeGroupOp(aggs)
+				merge := newMergeGroupOf(g, aggs)
 				merge.AppendChild(g)
 				t.Cleanup(func() { merge.Free(proc, false, nil) })
 				require.NoError(t, merge.Prepare(proc))

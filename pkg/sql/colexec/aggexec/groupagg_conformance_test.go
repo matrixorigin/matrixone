@@ -747,18 +747,16 @@ func runConformance(t *testing.T, tc conformanceCase) {
 		finishTestAggregateAllocation(t, registry, account)
 	}
 
-	// Intermediate codec, one chunk at a time, as Group sends partials.
+	// Partial columns, one chunk at a time, as Group sends partials.
 	source := grown()
 	batchFill(source, func(int) bool { return true })
 
 	for start := 0; start < len(want); start += AggBatchSize {
 		chunk := start / AggBatchSize
 		expected := want[start:min(start+AggBatchSize, len(want))]
-		var wire bytes.Buffer
-		require.NoError(t, source.SaveIntermediateResultOfChunk(chunk, &wire))
 		restored := newExec()
-		require.NoError(t, restored.UnmarshalFromReader(bytes.NewReader(wire.Bytes()), mp))
-		tc.requireRows(t, expected, restored, "intermediate codec")
+		transferPartial(t, source, chunk, restored, mp)
+		tc.requireRows(t, expected, restored, "partial columns")
 	}
 
 	// Spill codec, selected rows of each chunk.
