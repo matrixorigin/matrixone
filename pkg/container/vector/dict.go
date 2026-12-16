@@ -17,7 +17,6 @@ package vector
 import (
 	"bytes"
 	"encoding/binary"
-	"errors"
 	"hash/maphash"
 	"math/bits"
 	"slices"
@@ -491,10 +490,11 @@ func (v *Vector) Flatten() error {
 // panics, like any other pool exhaustion there.
 func (v *Vector) mustFlatten() {
 	if err := v.flatten(); err != nil {
-		// Panic recovery preserves MO errors but maps a raw account rejection
-		// to an internal error. Keep the resource classification at this boundary.
-		if errors.Is(err, mpool.ErrAllocationAccountCapacity) && mpool.IsRetryableAllocationCapacity(err) {
-			panic(moerr.NewResourceExhaustedf(moerr.Context(), "dictionary flatten: %v", err))
+		// A capacity rejection panics as a direct MPool capacity error, as
+		// mpool reports one at an operator boundary: it survives remote
+		// pipeline encoding and stays retryable for spilling operators.
+		if mpool.IsRetryableAllocationCapacity(err) {
+			panic(moerr.NewMPoolCapacityNoCtxf("dictionary flatten: %v", err))
 		}
 		panic(err)
 	}

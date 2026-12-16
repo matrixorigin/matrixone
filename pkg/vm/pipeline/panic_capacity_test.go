@@ -18,6 +18,7 @@ import (
 	"context"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -26,8 +27,8 @@ import (
 
 // A DICT vector expanded by an accessor without an error result panics when
 // the allocation account rejects the expansion. The recovered pipeline error
-// must still be the capacity rejection, not an unclassified internal panic
-// (#34851).
+// must still be a retryable capacity rejection, not an unclassified internal
+// panic (#34851).
 func TestRecoveredFlattenKeepsCapacityError(t *testing.T) {
 	const rows = 8192
 	cache := mpool.MustNewZero()
@@ -66,12 +67,13 @@ func TestRecoveredFlattenKeepsCapacityError(t *testing.T) {
 			require.NoError(t, v.UnmarshalBinary(bs))
 			v.ChargeFlattenTo(q)
 			err = RunWithPanicRecovery(context.Background(), func() error {
-				vector.NewSQLColumn(&v)
+				vector.MustFixedColNoTypeCheck[int32](&v)
 				return nil
 			})
 			if tc.reject {
-				require.ErrorIs(t, err, mpool.ErrAllocationAccountCapacity)
+				require.True(t, moerr.IsMoErrCode(err, moerr.ErrMPoolCapacity))
 				require.True(t, mpool.IsRetryableAllocationCapacity(err))
+				require.ErrorContains(t, err, mpool.ErrAllocationAccountCapacity.Error())
 			} else {
 				require.NoError(t, err)
 				col := vector.MustFixedColNoTypeCheck[int32](&v)
