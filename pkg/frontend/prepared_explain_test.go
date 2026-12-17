@@ -104,7 +104,7 @@ func TestSendPrepareResponseForExplainUsesExplainColumn(t *testing.T) {
 			name: "explain analyze",
 			sql:  "explain analyze select ?",
 			expectedTitle: func(query *planPb.Query) string {
-				return plan2.GetPlanTitle(query, false)
+				return "EXPLAIN"
 			},
 		},
 		{
@@ -170,11 +170,11 @@ func TestRebuildPreparedExplainAnalyzeKeepsExplainColumn(t *testing.T) {
 	}
 
 	ses.AddTempTable("db1", "unrelated", "temp-unrelated")
-	_, rebuiltPlan, _, _, _, err := initExecuteStmtParam(execCtx, ses, cw, nil, prepareStmt.Name)
+	_, _, _, _, _, err := initExecuteStmtParam(execCtx, ses, cw, nil, prepareStmt.Name)
 	require.NoError(t, err)
 	require.Len(t, rebuiltColumns, 1)
 	require.Equal(t, int32(types.T_varchar), rebuiltColumns[0].Typ.Id)
-	require.Equal(t, plan2.GetPlanTitle(rebuiltPlan.GetQuery(), false), rebuiltColumns[0].Name)
+	require.Equal(t, "EXPLAIN", rebuiltColumns[0].Name)
 	require.Equal(t, rebuiltColumns[0].Name, rebuiltColumns[0].OriginName)
 }
 

@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
@@ -2245,6 +2246,101 @@ func (builder *QueryBuilder) indexOrRangeCandidate(expr *plan.Expr) (*plan.Expr,
 	return candidate, column, err == nil
 }
 
+// boundedUniqueOrRange counts the largest possible number of keys represented
+// by a synthesized union of integer ranges. It deliberately rejects dynamic
+// bounds and ranges wider than the index lookup budget.
+func boundedUniqueOrRange(expr *plan.Expr, maxKeys int) (int, bool) {
+	remaining := uint64(maxKeys)
+	var visit func(*plan.Expr) bool
+	visit = func(e *plan.Expr) bool {
+		if e == nil {
+			return false
+		}
+		fn := e.GetF()
+		if fn == nil || fn.Func == nil {
+			return false
+		}
+		if fn.Func.ObjName == "or" {
+			if len(fn.Args) < 2 {
+				return false
+			}
+			for _, arg := range fn.Args {
+				if !visit(arg) {
+					return false
+				}
+			}
+			return true
+		}
+		if fn.Func.ObjName != "in_range" || len(fn.Args) != 4 || fn.Args[0] == nil || fn.Args[0].GetCol() == nil ||
+			fn.Args[1] == nil || fn.Args[2] == nil || fn.Args[3] == nil {
+			return false
+		}
+		colType := types.T(fn.Args[0].Typ.Id)
+		if !colType.IsInteger() {
+			return false
+		}
+		bound := func(e *plan.Expr) (string, bool) {
+			lit, typ, ok := unwrapConstLiteral(e)
+			if !ok {
+				return "", false
+			}
+			return normalizedIntegralLiteral(lit, typ, colType)
+		}
+		lower, ok := bound(fn.Args[1])
+		if !ok {
+			return false
+		}
+		upper, ok := bound(fn.Args[2])
+		if !ok {
+			return false
+		}
+		flag := fn.Args[3].GetLit()
+		if flag == nil || flag.Isnull {
+			return false
+		}
+		if _, ok := flag.Value.(*plan.Literal_U8Val); !ok || flag.GetU8Val() > 3 {
+			return false
+		}
+		var width uint64
+		if isUnsignedIntegralType(colType) {
+			lo, err1 := strconv.ParseUint(lower, 10, 64)
+			hi, err2 := strconv.ParseUint(upper, 10, 64)
+			if err1 != nil || err2 != nil || hi < lo {
+				return false
+			}
+			width = hi - lo
+		} else {
+			lo, err1 := strconv.ParseInt(lower, 10, 64)
+			hi, err2 := strconv.ParseInt(upper, 10, 64)
+			if err1 != nil || err2 != nil || hi < lo {
+				return false
+			}
+			width = uint64(hi) - uint64(lo)
+		}
+		// The inclusive count can overflow only for the full int64/uint64
+		// domain. Apply exclusive endpoints before comparing with the budget.
+		if width == ^uint64(0) {
+			return false
+		}
+		keys := width + 1
+		if flag.GetU8Val()&1 != 0 {
+			keys--
+		}
+		if flag.GetU8Val()&2 != 0 && keys > 0 {
+			keys--
+		}
+		if keys > remaining {
+			return false
+		}
+		remaining -= keys
+		return true
+	}
+	if maxKeys <= 0 || expr == nil || !visit(expr) {
+		return 0, false
+	}
+	return maxKeys - int(remaining), true
+}
+
 func hasOrderedPrimaryKey(table *plan.TableDef) bool {
 	return table.ClusterBy == nil && table.Pkey != nil && !catalog.IsFakePkName(table.Pkey.PkeyColName)
 }
@@ -2413,6 +2509,49 @@ func (builder *QueryBuilder) applyIndicesForFiltersRegularIndexCandidates(nodeID
 		return !(node.Stats.Selectivity >= InFilterSelectivityLimit ||
 			node.Stats.Outcnt >= float64(GetInFilterCardLimitOnPK(builder.compCtx.GetProcess().GetService(), node.Stats.TableCnt)))
 	}
+	// The OR estimate can be much broader than the actual number of keys in
+	// bounded integer ranges. Reconsider a unique-index lookup using the
+	// proven key count under the usual cost and sorted-scan guards.
+	applyBoundedOrRange := func() (int32, bool) {
+		for synthIdx := origFilterLen; synthIdx < len(expandedFilters); synthIdx++ {
+			binding, ok := synthBindings[synthIdx]
+			if !ok {
+				continue
+			}
+			keyCount, ok := boundedUniqueOrRange(expandedFilters[synthIdx], InFilterCardLimitNonPK)
+			if !ok || !hasKnownScanCardinality(node.Stats) ||
+				!indexKeySetWorthwhile(builder.indexKeySetCostStats(node.Stats), keyCount, forceIndex) {
+				continue
+			}
+			rows := float64(keyCount)
+			selectivity := rows / node.Stats.TableCnt
+			if catalog.IsFakePkName(node.TableDef.Pkey.PkeyColName) &&
+				(selectivity >= InFilterSelectivityLimit/2 || rows >= InFilterCardLimitNonPK) {
+				continue
+			}
+			if selectivity >= InFilterSelectivityLimit ||
+				rows >= float64(GetInFilterCardLimitOnPK(builder.compCtx.GetProcess().GetService(), node.Stats.TableCnt)) ||
+				selectivity >= sortedSelectivity {
+				continue
+			}
+			for _, idxDef := range indexes {
+				if idxDef == nil {
+					continue
+				}
+				if _, ok := binding.allowedIndexes[idxDef.IndexName]; !ok {
+					continue
+				}
+				node.FilterList = expandedFilters
+				retID, scanID := builder.applyIndexJoinWithOrigFilters(idxDef, node, NonEqualIndexCondition,
+					[]int32{int32(synthIdx)}, scanSnapshot, origFilterLen, synthOrigins)
+				if scanID >= 0 {
+					return retID, true
+				}
+			}
+		}
+		node.FilterList = originalFilters
+		return 0, false
+	}
 	if !allowedByScanStats() {
 		// A rejected broad scan estimate can hide a complete unique key set,
 		// including when a nonunique candidate was ranked first. Only admit
@@ -2421,6 +2560,9 @@ func (builder *QueryBuilder) applyIndicesForFiltersRegularIndexCandidates(nodeID
 			if retID, idxTableNodeID := builder.applyBoundedUniqueKeySet(indexes, node, scanSnapshot, sortedSelectivity, keySetBudget, declinedKeySets); idxTableNodeID >= 0 {
 				return retID
 			}
+		}
+		if retID, ok := applyBoundedOrRange(); ok {
+			return retID
 		}
 		if keySetSize == 0 {
 			return nodeID
