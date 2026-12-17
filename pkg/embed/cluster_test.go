@@ -1062,12 +1062,18 @@ func TestTestingServiceDefaultsPreserveOverrides(t *testing.T) {
 						want = 5 * time.Second
 					}
 					require.Equal(t, want, cfg.getTNServiceConfig().LockService.KeepBindTimeout.Duration)
+					wantCheck := time.Duration(0)
+					if testingMode {
+						wantCheck = 50 * time.Millisecond
+					}
+					require.Equal(t, wantCheck, cfg.getTNServiceConfig().Ckp.EarlyTableFlushCheck)
 					svc.Adjust(func(cfg *ServiceConfig) {
 						tn := cfg.TN_please_use_getTNServiceConfig
 						if tn == nil {
 							tn = cfg.TNCompatible
 						}
 						tn.LockService.KeepBindTimeout.Duration = 7 * time.Second
+						tn.Ckp.EarlyTableFlushCheck = 123 * time.Millisecond
 					})
 				}
 				if svc.ServiceType() == metadata.ServiceType_CN {
@@ -1095,14 +1101,18 @@ func TestTestingServiceDefaultsPreserveOverrides(t *testing.T) {
 					wantRTT := uint64(200)
 					wantRetry := time.Second
 					if testingMode {
-						wantRTT = 50
+						wantRTT = 20
 						wantRetry = basicClusterHAKeeperBootstrapRetryInterval
 					}
 					require.Equal(t, wantRTT, cfg.LogService.RTTMillisecond)
 					require.Equal(t, wantRetry, cfg.LogService.HAKeeperBootstrapRetryInterval.Duration)
 					// This interval also defines the bootstrap failure budget.
 					require.Equal(t, 3*time.Second, cfg.LogService.HAKeeperCheckInterval.Duration)
-					svc.Adjust(func(cfg *ServiceConfig) { cfg.LogService.RTTMillisecond = 75 })
+					require.Equal(t, testingMode, cfg.LogService.LogDBDisablePrealloc)
+					svc.Adjust(func(cfg *ServiceConfig) {
+						cfg.LogService.RTTMillisecond = 75
+						cfg.LogService.LogDBDisablePrealloc = !testingMode
+					})
 				}
 
 				if svc.ServiceType() != metadata.ServiceType_CN {
@@ -1121,9 +1131,11 @@ func TestTestingServiceDefaultsPreserveOverrides(t *testing.T) {
 				if svc.ServiceType() == metadata.ServiceType_TN {
 					cfg := svc.GetServiceConfig()
 					require.Equal(t, 7*time.Second, cfg.getTNServiceConfig().LockService.KeepBindTimeout.Duration)
+					require.Equal(t, 123*time.Millisecond, cfg.getTNServiceConfig().Ckp.EarlyTableFlushCheck)
 				}
 				if svc.ServiceType() == metadata.ServiceType_LOG {
 					require.Equal(t, uint64(75), svc.GetServiceConfig().LogService.RTTMillisecond)
+					require.Equal(t, !testingMode, svc.GetServiceConfig().LogService.LogDBDisablePrealloc)
 				}
 			}
 
@@ -1859,4 +1871,30 @@ func TestCNFrontendConstructionFailureReleasesResources(t *testing.T) {
 	rebound, err := net.Listen("tcp", frontendAddress)
 	require.NoError(t, err, "failed frontend handoff must release its TCP listener")
 	require.NoError(t, rebound.Close())
+}
+
+func TestTestingTNWakeupIsClusterLocal(t *testing.T) {
+	wakeup := func(opts ...Option) chan struct{} {
+		c, err := NewCluster(opts...)
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, c.Close()) })
+		var logCh, tnCh chan struct{}
+		for _, svc := range c.(*cluster).services {
+			switch svc.ServiceType() {
+			case metadata.ServiceType_LOG:
+				logCh = svc.testingTNWakeup
+			case metadata.ServiceType_TN:
+				tnCh = svc.testingTNWakeup
+			default:
+				require.Nil(t, svc.testingTNWakeup)
+			}
+		}
+		require.True(t, logCh == tnCh)
+		return tnCh
+	}
+	require.Nil(t, wakeup())
+	first, second := wakeup(WithTesting()), wakeup(WithTesting())
+	require.Equal(t, 1, cap(first))
+	require.Equal(t, 1, cap(second))
+	require.True(t, first != second)
 }

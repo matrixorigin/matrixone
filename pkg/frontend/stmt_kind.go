@@ -65,7 +65,7 @@ func IsDDL(stmt tree.Statement) bool {
 		*tree.CreatePropertyGraph, *tree.DropPropertyGraph,
 		*tree.CreateDatabase, *tree.AlterDatabase, *tree.DropDatabase, *tree.CreateSequence, *tree.AlterSequence, *tree.DropSequence,
 		*tree.CreateIndex, *tree.DropIndex, *tree.TruncateTable,
-		*tree.CreateIcebergCatalog, *tree.AlterIcebergCatalog, *tree.DropIcebergCatalog:
+		*tree.CreateHiveCatalog, *tree.DropHiveCatalog, *tree.CreateIcebergCatalog, *tree.AlterIcebergCatalog, *tree.DropIcebergCatalog:
 		return true
 	}
 	return false
@@ -137,7 +137,7 @@ func planChangesCatalog(queryPlan *plan.Plan) bool {
 // IsDropStatement checks the statement is the drop statement.
 func IsDropStatement(stmt tree.Statement) bool {
 	switch stmt.(type) {
-	case *tree.DropDatabase, *tree.DropTable, *tree.DropView, *tree.DropPropertyGraph, *tree.DropIndex, *tree.DropSequence, *tree.DropIcebergCatalog:
+	case *tree.DropDatabase, *tree.DropTable, *tree.DropView, *tree.DropPropertyGraph, *tree.DropIndex, *tree.DropSequence, *tree.DropHiveCatalog, *tree.DropIcebergCatalog:
 		return true
 	}
 	return false
@@ -227,7 +227,7 @@ func statementCanBeExecutedInUncommittedTransaction(
 	switch st := stmt.(type) {
 	//ddl statement
 	case *tree.CreateTable, *tree.CreateIndex, *tree.CreateView, *tree.CreatePropertyGraph, *tree.AlterView, *tree.AlterTable,
-		*tree.CreateIcebergCatalog, *tree.AlterIcebergCatalog, *tree.DropIcebergCatalog:
+		*tree.CreateHiveCatalog, *tree.DropHiveCatalog, *tree.CreateIcebergCatalog, *tree.AlterIcebergCatalog, *tree.DropIcebergCatalog:
 		// CTAS is allowed in explicit transactions now because its internal
 		// INSERT ... SELECT is executed in the same txn as CREATE TABLE.
 		//if createTblStmt, ok := stmt.(*tree.CreateTable); ok && createTblStmt.IsAsSelect {
@@ -283,7 +283,7 @@ func statementCanBeExecutedInUncommittedTransaction(
 		*tree.ShowPublicationCoverage,
 		*tree.ShowBackendServers,
 		*tree.ShowAccountUpgrade,
-		*tree.ShowIcebergCatalogs,
+		*tree.ShowHiveMetadata, *tree.ShowIcebergCatalogs,
 		*tree.ShowIcebergNamespaces,
 		*tree.ShowIcebergTables,
 		*tree.ShowLogserviceReplicas,
