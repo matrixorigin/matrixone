@@ -164,6 +164,16 @@ func (c *callable) callVector(ctx context.Context, in []*vector.Vector, rows int
 	if len(c.columns) != len(in) {
 		c.columns = make([][]any, len(in))
 	}
+	// The results are written by the time it returns: drop this batch's
+	// values, so that the reused arrays keep none of them alive.
+	defer func() {
+		for _, column := range c.columns {
+			clear(column)
+		}
+		for _, row := range c.rows {
+			clear(row)
+		}
+	}()
 	for i, arg := range in {
 		column, err := udf.ScriptColumn(arg, rows, nil, func(v *vector.Vector) (func(uint64) (any, error), error) {
 			read, err := newArgReader(ctx, v)

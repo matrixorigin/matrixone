@@ -179,6 +179,13 @@ func (c *callable) callVector(ctx context.Context, in []*vector.Vector, rows int
 	if len(c.columns) != len(in) {
 		c.columns = make([][]sl.Value, len(in))
 	}
+	// The results are written by the time it returns: drop this batch's
+	// values, so that the reused lists keep none of them alive.
+	defer func() {
+		for _, column := range c.columns {
+			clear(column)
+		}
+	}()
 	args := make(sl.Tuple, len(in)+1)
 	args[0] = sl.MakeInt(rows)
 	for i, arg := range in {

@@ -5688,9 +5688,9 @@ func (builder *QueryBuilder) validateZeroScalarSpecialSources(sources map[int32]
 }
 
 func (b *baseBinder) resolveIndexViewUdf(name string, args []*Expr) (*function.Udf, error) {
-	// As in MySQL, a partition expression calls built-in functions only: a
-	// user-defined function's body can change after the table is created.
-	if _, ok := b.impl.(*PartitionBinder); ok {
+	// As in MySQL, a new partition expression calls built-in functions only:
+	// a user-defined function's body can change after the table is created.
+	if p, ok := b.impl.(*PartitionBinder); ok && !p.stored {
 		return nil, moerr.NewPartitionFunctionIsNotAllowed(b.GetContext())
 	}
 	compiler := b.builder.compCtx

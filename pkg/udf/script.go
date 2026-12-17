@@ -164,7 +164,8 @@ func CheckScriptTypes(label string, supported func(types.T) bool, args, returns 
 // ScriptColumn is the column a MODE VECTOR script function receives for
 // argument v: rows values in dst's backing array (grown when short), null
 // for a NULL row. newReader converts row i of a vector of v's type. A CONST
-// argument is converted once, and a DICT one once per dictionary entry.
+// argument is converted once, and a DICT one once per dictionary entry, into
+// the tail of the same backing array, cleared after use.
 func ScriptColumn[T any](v *vector.Vector, rows int, null T, newReader func(*vector.Vector) (func(uint64) (T, error), error), dst []T) ([]T, error) {
 	dst = slices.Grow(dst[:0], rows)[:rows]
 	fill := func(x T) []T {
@@ -183,7 +184,9 @@ func ScriptColumn[T any](v *vector.Vector, rows int, null T, newReader func(*vec
 		if err != nil {
 			return nil, err
 		}
-		entries := make([]T, view.Length())
+		buf := slices.Grow(dst, view.Length())[:rows+view.Length()]
+		dst, entries := buf[:rows], buf[rows:]
+		defer clear(entries)
 		for i := range entries {
 			if entries[i], err = read(uint64(i)); err != nil {
 				return nil, err

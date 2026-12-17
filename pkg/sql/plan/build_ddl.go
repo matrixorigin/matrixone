@@ -9660,6 +9660,7 @@ func constructAddedPartitionDefs(
 			return nil, err
 		}
 		partitionBinder := NewPartitionBinder(partBuilder, partBindCtx)
+		partitionBinder.stored = true
 		allDefs, err := partitionBinder.buildPartitionDefs(ctx.GetContext(), combined)
 		if err != nil {
 			return nil, err

@@ -686,16 +686,16 @@ and indexing it per row, or returning a column it can build without a
 Starlark loop. The documentation says so. `SCALAR` stays the default for
 both languages.
 
-**As measured (phase 4).** Through the whole evaluator (`BenchmarkScriptVector`
-in `pkg/sql/plan`: 1M rows, 8192-row batches, one slow core of the build
-host, median of 3), nanoseconds per row:
+**As measured (phase 4).** Through the whole evaluator (the phase-4 PR's
+benchmark, kept out of the tree: 1M rows from SQL in 8192-row batches, one
+slow core of the build host, median of 3), nanoseconds per row:
 
 | Function | `SCALAR` | `VECTOR` | Gain |
 |---|---:|---:|---:|
 | Starlark, returns its first argument | 96 | 19 | 5.1x |
 | Starlark, `a + b` | 284 | 320 (`range` loop), 407 (`zip`) | none |
 | Starlark, a 32-entry table built from a CONST argument, indexed per row | 3871 | 149 | 26x |
-| Starlark, a 32-step loop per value of a 16-value DICT column | 3585 | 223 | 16x |
+| Starlark, a 32-step loop per value of a 16-value DICT column | 3585 | 245 | 15x |
 | jq, `$a + $b` / `map(.[0] + .[1])` | 2029 | 797 | 2.5x |
 | jq, a table built from a CONST argument, indexed per row | 20000 | 1080 | 19x |
 | jq, a 32-step reduction per value of a 16-value DICT column | 19651 | 1229 | 16x |

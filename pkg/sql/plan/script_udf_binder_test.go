@@ -18,6 +18,8 @@ import (
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/udf"
 	"github.com/stretchr/testify/require"
@@ -77,4 +79,20 @@ func TestPartitionExpressionRejectsUdf(t *testing.T) {
 	}
 	_, err := buildMultiValuePlan(t, "create table pt (a bigint) partition by hash(abs(a)) partitions 2")
 	require.NoError(t, err)
+
+	// A table created with one before keeps working: ADD PARTITION re-binds
+	// its stored definition.
+	ctx := &multiValueMockCompilerContext{MockCompilerContext: NewMockCompilerContext(true, newPlanTestProcess(t)), t: t,
+		resolved: make(map[string]int)}
+	tableDef := &plan.TableDef{
+		Name:      "pt",
+		DbName:    "tpch",
+		Cols:      []*plan.ColDef{{Name: "a", Typ: plan.Type{Id: int32(types.T_int64)}, Default: &plan.Default{NullAbility: true}}},
+		Createsql: "create table pt (a bigint) partition by range(sv(a)) (partition p0 values less than (10))",
+	}
+	added, err := constructAddedPartitionDefs(ctx, tableDef, tree.NewAlterPartitionAddPartitionClause(tree.AlterPartitionAddPartition,
+		[]*tree.Partition{tree.NewPartition(tree.Identifier("p1"), tree.NewValuesLessThan(tree.Exprs{tree.NewMaxValue()}), nil, nil)}))
+	require.NoError(t, err)
+	require.Len(t, added, 1)
+	require.Positive(t, ctx.resolved["sv"])
 }
