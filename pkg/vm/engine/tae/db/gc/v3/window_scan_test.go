@@ -21,6 +21,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -28,6 +29,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
+	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/perfcounter"
 	"github.com/matrixorigin/matrixone/pkg/util/toml"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
@@ -330,6 +332,18 @@ func TestGCWindowScanProofMergeAndEncoding(t *testing.T) {
 	}
 }
 
+func fillWindowRow(t *testing.T, bat *batch.Batch, mp *mpool.MPool, table uint64) {
+	t.Helper()
+	id := types.NewObjectid()
+	stats := objectio.NewObjectStatsWithObjectID(&id, false, true, true)
+	require.NoError(t, vector.AppendBytes(bat.Vecs[0], stats[:], false, mp))
+	require.NoError(t, vector.AppendFixed(bat.Vecs[1], types.BuildTS(1, 0), false, mp))
+	require.NoError(t, vector.AppendFixed(bat.Vecs[2], types.BuildTS(2, 0), false, mp))
+	require.NoError(t, vector.AppendFixed(bat.Vecs[3], uint64(1), false, mp))
+	require.NoError(t, vector.AppendFixed(bat.Vecs[4], table, false, mp))
+	bat.SetRowCount(1)
+}
+
 func TestGCWindowLockedScanReusesDiskCache(t *testing.T) {
 	ctx := t.Context()
 	mp := mpool.MustNewZero()
@@ -350,14 +364,7 @@ func TestGCWindowLockedScanReusesDiskCache(t *testing.T) {
 	// The first block uses the default policy. Only the second is a late read.
 	for table := uint64(1); table <= 2; table++ {
 		bat.CleanOnlyData()
-		id := types.NewObjectid()
-		stats := objectio.NewObjectStatsWithObjectID(&id, false, true, true)
-		require.NoError(t, vector.AppendBytes(bat.Vecs[0], stats[:], false, mp))
-		require.NoError(t, vector.AppendFixed(bat.Vecs[1], types.BuildTS(1, 0), false, mp))
-		require.NoError(t, vector.AppendFixed(bat.Vecs[2], types.BuildTS(2, 0), false, mp))
-		require.NoError(t, vector.AppendFixed(bat.Vecs[3], uint64(1), false, mp))
-		require.NoError(t, vector.AppendFixed(bat.Vecs[4], table, false, mp))
-		bat.SetRowCount(1)
+		fillWindowRow(t, bat, mp, table)
 		writer := ioutil.ConstructWriter(ObjectTableVersion, ObjectTableSeqnums, ObjectTablePrimaryKeyIdx, true, false, fs)
 		_, err = writer.WriteBatch(bat)
 		require.NoError(t, err)
@@ -402,4 +409,40 @@ func TestGCWindowLockedScanReusesDiskCache(t *testing.T) {
 	defer buffer.Close(mp)
 	_, err = BuildBloomfilter(ctx, 100, Default_Coarse_Probility, 0, reader.Read, buffer, mp)
 	require.ErrorIs(t, err, failure)
+}
+
+func TestGCSpillCleanupPreservesFilterError(t *testing.T) {
+	ctx := t.Context()
+	fs, err := fileservice.NewMemoryFS("gc-spill", fileservice.DisabledCacheConfig, nil)
+	require.NoError(t, err)
+	defer fs.Close(ctx)
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	// A zero tail cap forces the coarse candidate into a temporary object.
+	exec := NewGCExecutor(MakeGCWindowBuffer(mpool.MB), true, 0, mp, fs)
+	defer exec.Close()
+	sent := false
+	source := func(_ context.Context, _ []string, _ *plan.Expr, mp *mpool.MPool, bat *batch.Batch) (bool, error) {
+		if sent {
+			return true, nil
+		}
+		fillWindowRow(t, bat, mp, 1)
+		sent = true
+		return false, nil
+	}
+	coarse := func(_ context.Context, bm *bitmap.Bitmap, _ *batch.Batch, _ *mpool.MPool) error {
+		bm.Add(0)
+		return nil
+	}
+	failure := errors.New("fine filter failed")
+	fine := func(_ context.Context, _ *bitmap.Bitmap, bat *batch.Batch, _ *mpool.MPool) error {
+		require.Equal(t, 1, bat.RowCount())
+		return failure
+	}
+	files, err := exec.Run(ctx, source, coarse, fine, func(context.Context, *batch.Batch) error {
+		t.Fatal("unexpected publication after failed filter")
+		return nil
+	})
+	require.ErrorIs(t, err, failure)
+	require.Empty(t, files)
 }
