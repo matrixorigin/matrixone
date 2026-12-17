@@ -1404,6 +1404,15 @@ func (ses *Session) getQueryId(internalSql bool) []string {
 }
 
 func (ses *Session) GetSqlModeNoAutoValueOnZero() (bool, bool) {
+	if ses.proc != nil && ses.proc.Base != nil {
+		if mode, ok := preparedSQLMode(ses.proc.GetTopContext()); ok {
+			return parseNoAutoValueOnZero(mode)
+		}
+	}
+	return ses.sessionSQLModeNoAutoValueOnZero()
+}
+
+func (ses *Session) sessionSQLModeNoAutoValueOnZero() (bool, bool) {
 	v := atomic.LoadInt32(&ses.sqlModeNoAutoValueOnZero)
 	if v == 1 {
 		return true, true

@@ -2077,12 +2077,6 @@ func handleSetTransaction(ses *Session, execCtx *ExecCtx, stmt *tree.SetTransact
 
 func executeDo(ses *Session, execCtx *ExecCtx, stmt *tree.Do) error {
 	prepared := preparedSetExpression(execCtx)
-	if prepared {
-		handle := execCtx.cw.(*TxnComputationWrapper).preparedStmt
-		if handle != nil && handle.storedSQLMode {
-			defer execCtx.bindPreparedSQLMode(handle.schedulingSQLMode)()
-		}
-	}
 	if !prepared && doHasParameterMarkers(stmt) {
 		return moerr.NewParseError(execCtx.reqCtx, "parameter markers are only allowed in prepared statements")
 	}
@@ -5132,10 +5126,12 @@ func sessionSQLModeForParser(ses FeSession) string {
 }
 
 func refreshStatementScopedSessionInfo(ses FeSession, proc *process.Process) {
-	refreshStatementScopedSessionInfoWithSQLMode(sessionSQLMode(ses), proc)
 	if proc == nil || proc.Base == nil {
 		return
 	}
+	// Derived client statements replace SessionInfo even though they run
+	// within the prepared statement's request.
+	refreshStatementScopedSessionInfoWithSQLMode(preparedBindingSQLMode(proc.GetTopContext(), ses), proc)
 	// Refresh the authenticated snapshot at every statement boundary, including
 	// later statements within a COM_QUERY and prepared EXECUTE.
 	proc.Base.SessionInfo.Account, proc.Base.SessionInfo.User, proc.Base.SessionInfo.Role = "", "", ""
@@ -5208,6 +5204,7 @@ func resolvePositiveSessionUint64(ses FeSession, name string, previous uint64) u
 }
 
 func refreshStatementScopedSessionInfoWithSQLMode(sqlMode string, proc *process.Process) {
+	proc.GetSessionInfo().SqlMode = sqlMode
 	refreshStatementScopedSessionInfoWithNativeMode(mysql.HasMatrixOneNativeSQLMode(sqlMode), proc)
 }
 
@@ -6611,7 +6608,29 @@ func dispatchStmt(ses FeSession,
 		return err
 	}
 
-	//6. execute stmt within txn
+	// The client and background paths both resolve and compile EXECUTE before
+	// dispatching its body. Keep the mode bound until the body and any retries
+	// return, including frontend statements that issue a derived query.
+	stmt := execCtx.stmt
+	switch explain := stmt.(type) {
+	case *tree.ExplainAnalyze:
+		stmt = explain.Statement
+	case *tree.ExplainPhyPlan:
+		stmt = explain.Statement
+	}
+	var prepared *PrepareStmt
+	if execute, ok := stmt.(*tree.Execute); ok {
+		prepared, err = getSQLExecutePreparedStmt(execCtx.reqCtx, ses, string(execute.Name))
+		if err != nil {
+			return err
+		}
+	} else if execCtx.input != nil && execCtx.input.isBinaryProtExecute {
+		prepared = execCtx.prepareStmt
+	}
+	if prepared != nil && prepared.storedSQLMode {
+		defer execCtx.bindPreparedSQLMode(prepared.schedulingSQLMode)()
+	}
+
 	switch sesImpl := ses.(type) {
 	case *Session:
 		return executeStmt(sesImpl, execCtx)

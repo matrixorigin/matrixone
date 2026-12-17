@@ -1339,20 +1339,26 @@ func (execCtx *ExecCtx) diagnosticCountSnapshot(name string) (uint64, bool) {
 	}
 }
 
-type preparedSQLModeKey struct{}
-
 func (execCtx *ExecCtx) bindPreparedSQLMode(mode string) func() {
 	previous := execCtx.reqCtx
 	execCtx.reqCtx = context.WithValue(previous, preparedSQLModeKey{}, mode)
-	if execCtx.proc == nil || execCtx.proc.Base == nil {
+	proc := execCtx.proc
+	if proc == nil || proc.Base == nil {
 		return func() { execCtx.reqCtx = previous }
 	}
-	info := &execCtx.proc.Base.SessionInfo
-	nativeMode := info.MatrixOneNativeMode
-	refreshStatementScopedSessionInfoWithSQLMode(mode, execCtx.proc)
+	previousTop := proc.GetTopContext()
+	info := proc.GetSessionInfo()
+	sqlMode, nativeMode := info.SqlMode, info.MatrixOneNativeMode
+	top := previousTop
+	if top == nil {
+		top = previous
+	}
+	proc.ReplaceTopCtx(context.WithValue(top, preparedSQLModeKey{}, mode))
+	refreshStatementScopedSessionInfoWithSQLMode(mode, proc)
 	return func() {
 		execCtx.reqCtx = previous
-		info.MatrixOneNativeMode = nativeMode
+		proc.ReplaceTopCtx(previousTop)
+		info.SqlMode, info.MatrixOneNativeMode = sqlMode, nativeMode
 	}
 }
 

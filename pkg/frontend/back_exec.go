@@ -642,6 +642,14 @@ func refreshBackgroundStatementScopedSessionInfo(backSes *backSession, input *Us
 	if input != nil && input.useParserSQLMode {
 		nativeMode = mysql.HasMatrixOneNativeSQLMode(input.parserSQLMode)
 	}
+	if proc != nil && proc.Base != nil {
+		if mode, ok := preparedSQLMode(proc.GetTopContext()); ok {
+			// Background work started by a prepared statement inherits its
+			// request mode, including an explicitly empty mode.
+			proc.GetSessionInfo().SqlMode = mode
+			nativeMode = mysql.HasMatrixOneNativeSQLMode(mode)
+		}
+	}
 	backSes.effectiveMatrixOneNativeMode = nativeMode
 	backSes.hasEffectiveMatrixOneNativeMode = true
 	refreshStatementScopedSessionInfoWithNativeMode(nativeMode, proc)
@@ -1917,7 +1925,12 @@ func (backSes *backSession) GetSqlModeNoAutoValueOnZero() (bool, bool) {
 	if backSes == nil || backSes.upstream == nil {
 		return false, false
 	}
-	return backSes.upstream.GetSqlModeNoAutoValueOnZero()
+	if tcc := backSes.txnCompileCtx; tcc != nil && tcc.execCtx != nil {
+		if mode, ok := preparedSQLMode(tcc.execCtx.reqCtx); ok {
+			return parseNoAutoValueOnZero(mode)
+		}
+	}
+	return backSes.upstream.sessionSQLModeNoAutoValueOnZero()
 }
 
 // AppendWarningDiagnostic forwards expression warnings produced by a

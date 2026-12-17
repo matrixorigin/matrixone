@@ -1484,11 +1484,16 @@ func initExecuteStmtParamWithResolverInSession(
 		}
 	}
 	previousGroupConcatMaxLenFloor := prepareStmt.groupConcatMaxLenFloor
-	currentSQLMode := sessionSQLMode(owner)
+	currentSQLMode := prepareStmt.schedulingSQLMode
 	if prepareStmt.storedSQLMode {
-		currentSQLMode = prepareStmt.schedulingSQLMode
-		defer execCtx.bindPreparedSQLMode(currentSQLMode)()
-		reqCtx = execCtx.reqCtx
+		// Executing callers already own the scope. Plan-only callers such
+		// as EXPLAIN still need it while binding the saved statement.
+		if mode, bound := preparedSQLMode(reqCtx); !bound || mode != currentSQLMode {
+			defer execCtx.bindPreparedSQLMode(currentSQLMode)()
+			reqCtx = execCtx.reqCtx
+		}
+	} else {
+		currentSQLMode = sessionSQLMode(owner)
 	}
 	currentNativeMode := mysql.HasMatrixOneNativeSQLMode(currentSQLMode)
 	currentOnlyFullGroupBy := mysql.HasSQLMode(currentSQLMode, "ONLY_FULL_GROUP_BY")
@@ -3267,7 +3272,7 @@ func createCompile(
 		return
 	}
 	forcePrepare := execCtx.input.isPreparedExpr()
-	mode, hasMode := execCtx.reqCtx.Value(preparedSQLModeKey{}).(string)
+	mode, hasMode := preparedSQLMode(execCtx.reqCtx)
 	if cw, ok := execCtx.cw.(*TxnComputationWrapper); ok && cw.preparedStmt != nil && cw.preparedStmt.storedSQLMode {
 		mode, hasMode = cw.preparedStmt.schedulingSQLMode, true
 	}
@@ -3474,8 +3479,14 @@ func withPreparedRetrySQLMode(
 	build func(context.Context) (*plan2.Plan, error),
 ) func(context.Context) (*plan2.Plan, error) {
 	return func(ctx context.Context) (*plan2.Plan, error) {
-		defer ses.GetTxnCompileCtx().execCtx.bindPreparedSQLMode(mode)()
-		return build(context.WithValue(ctx, preparedSQLModeKey{}, mode))
+		execCtx := ses.GetTxnCompileCtx().execCtx
+		if current, bound := preparedSQLMode(execCtx.reqCtx); !bound || current != mode {
+			defer execCtx.bindPreparedSQLMode(mode)()
+		}
+		if current, bound := preparedSQLMode(ctx); !bound || current != mode {
+			ctx = context.WithValue(ctx, preparedSQLModeKey{}, mode)
+		}
+		return build(ctx)
 	}
 }
 

@@ -296,6 +296,108 @@ func TestDoExecutionScope(t *testing.T) {
 		require.NoError(t, conn.QueryRowContext(ctx, "SELECT @v").Scan(&value))
 		require.Equal(t, 43, value)
 	})
+	t.Run("procedure prepared DO retains runtime numeric mode", func(t *testing.T) {
+		exec(t, "use do_b")
+		var mode string
+		require.NoError(t, conn.QueryRowContext(ctx, "SELECT @@session.sql_mode").Scan(&mode))
+		t.Cleanup(func() {
+			_, err := conn.ExecContext(ctx, "SET SESSION sql_mode = ?", mode)
+			require.NoError(t, err)
+		})
+		exec(t, "CREATE TABLE mode_data (`s-1` VARCHAR(24))")
+		exec(t, "INSERT INTO mode_data VALUES ('1abc')")
+		exec(t, "SET SESSION sql_mode='ANSI_QUOTES'")
+		exec(t, `CREATE PROCEDURE p_cast() 'begin prepare pc from ''do @v := (select cast("s-1" as double) from mode_data)''; execute pc; end'`)
+		assertValue := func(want float64) {
+			t.Helper()
+			var value float64
+			require.NoError(t, conn.QueryRowContext(ctx, "SELECT @v").Scan(&value))
+			require.Equal(t, want, value)
+		}
+		assertNativeCaller := func() {
+			t.Helper()
+			var callerMode string
+			require.NoError(t, conn.QueryRowContext(ctx, "SELECT @@session.sql_mode").Scan(&callerMode))
+			require.Equal(t, "MATRIXONE_NATIVE", callerMode)
+			var value float64
+			err := conn.QueryRowContext(ctx, "SELECT CAST(`s-1` AS DOUBLE) FROM mode_data").Scan(&value)
+			var sqlErr *mysql.MySQLError
+			require.ErrorAs(t, err, &sqlErr)
+			require.Contains(t, sqlErr.Message, "1abc")
+		}
+
+		exec(t, "SET SESSION sql_mode='MATRIXONE_NATIVE'")
+		exec(t, "CALL p_cast()")
+		assertValue(1)
+		assertNativeCaller()
+		exec(t, "SET @v=0")
+		exec(t, "EXECUTE pc")
+		assertValue(1)
+		assertNativeCaller()
+
+		exec(t, "SET SESSION sql_mode=''")
+		exec(t, "SET @v=0")
+		exec(t, "EXECUTE pc")
+		assertValue(1)
+		var value float64
+		require.NoError(t, conn.QueryRowContext(ctx, "SELECT CAST(`s-1` AS DOUBLE) FROM mode_data").Scan(&value))
+		require.Equal(t, float64(1), value)
+
+		exec(t, "SET SESSION sql_mode='MATRIXONE_NATIVE'")
+		exec(t, "ALTER TABLE mode_data ADD COLUMN extra INT")
+		exec(t, "SET @v=0")
+		exec(t, "EXECUTE pc")
+		assertValue(1)
+		assertNativeCaller()
+
+		exec(t, "INSERT INTO mode_data VALUES ('2abc', 2)")
+		exec(t, "SET @v=0")
+		_, err := conn.ExecContext(ctx, "EXECUTE pc")
+		var sqlErr *mysql.MySQLError
+		require.ErrorAs(t, err, &sqlErr)
+		require.Equal(t, moerr.ER_SUBQUERY_NO_1_ROW, sqlErr.Number)
+		assertValue(0)
+		exec(t, "DELETE FROM mode_data WHERE extra=2")
+		assertNativeCaller()
+		exec(t, "DEALLOCATE PREPARE pc")
+	})
+	t.Run("procedure prepared SELECT retains runtime temporal mode", func(t *testing.T) {
+		exec(t, "use do_b")
+		var mode string
+		require.NoError(t, conn.QueryRowContext(ctx, "SELECT @@session.sql_mode").Scan(&mode))
+		t.Cleanup(func() {
+			_, err := conn.ExecContext(ctx, "SET SESSION sql_mode = ?", mode)
+			require.NoError(t, err)
+		})
+		exec(t, "CREATE TABLE times_src (v VARCHAR(32))")
+		exec(t, "INSERT INTO times_src VALUES ('2024-01-02 03:04:05.987654')")
+		exec(t, "SET SESSION sql_mode='TIME_TRUNCATE_FRACTIONAL'")
+		exec(t, `CREATE PROCEDURE p_time() 'begin prepare pt from ''select cast(v as datetime(3)) from times_src''; execute pt; end'`)
+		exec(t, "SET SESSION sql_mode=''")
+		exec(t, `CREATE PROCEDURE p_time_empty() 'begin prepare pt_empty from ''select cast(v as datetime(3)) from times_src''; execute pt_empty; end'`)
+		const callerQuery = "SELECT CAST(v AS DATETIME(3)) FROM times_src"
+		assertTime := func(statement, fraction string) {
+			t.Helper()
+			var value string
+			require.NoError(t, conn.QueryRowContext(ctx, statement).Scan(&value), statement)
+			require.Equal(t, "2024-01-02 03:04:05."+fraction, value, statement)
+		}
+
+		assertTime("CALL p_time()", "987")
+		assertTime(callerQuery, "988")
+		assertTime("EXECUTE pt", "987")
+		assertTime(callerQuery, "988")
+		exec(t, "ALTER TABLE times_src ADD COLUMN extra INT")
+		assertTime("EXECUTE pt", "987")
+		assertTime(callerQuery, "988")
+		exec(t, "DEALLOCATE PREPARE pt")
+
+		exec(t, "SET SESSION sql_mode='TIME_TRUNCATE_FRACTIONAL'")
+		assertTime("CALL p_time_empty()", "988")
+		assertTime("EXECUTE pt_empty", "988")
+		assertTime(callerQuery, "987")
+		exec(t, "DEALLOCATE PREPARE pt_empty")
+	})
 	t.Run("procedure last insert ID", func(t *testing.T) {
 		exec(t, "use do_b")
 		exec(t, "create table last_id(id int auto_increment primary key) auto_increment=47")

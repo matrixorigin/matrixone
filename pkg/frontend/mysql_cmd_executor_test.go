@@ -5938,6 +5938,59 @@ func TestRefreshStatementScopedSessionInfo(t *testing.T) {
 	require.True(t, proc.Base.SessionInfo.MatrixOneNativeMode)
 }
 
+func TestPreparedSQLModeScope(t *testing.T) {
+	ctx := defines.AttachAccountId(context.Background(), catalog.System_Account)
+	setPu("", config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil))
+	ses := NewSession(ctx, "", &testMysqlWriter{}, nil)
+	const callerMode = "MATRIXONE_NATIVE,NO_AUTO_VALUE_ON_ZERO"
+	require.NoError(t, ses.SetSessionSysVar(ctx, "sql_mode", callerMode))
+	proc := ses.GetProc()
+	top := context.WithValue(ctx, defines.InSp{}, false)
+	proc.ReplaceTopCtx(top)
+	refreshStatementScopedSessionInfo(ses, proc)
+	execCtx := &ExecCtx{reqCtx: ctx, ses: ses, proc: proc}
+	compiler := ses.GetTxnCompileCtx()
+	compiler.SetExecCtx(execCtx)
+
+	for _, mode := range []string{"", "TIME_TRUNCATE_FRACTIONAL"} {
+		func() {
+			defer execCtx.bindPreparedSQLMode(mode)()
+			// Nested client SQL rebuilds the entire SessionInfo.
+			proc.Base.SessionInfo = process.SessionInfo{}
+			refreshStatementScopedSessionInfo(ses, proc)
+			require.Equal(t, mode, proc.GetSessionInfo().SqlMode)
+			require.False(t, proc.GetSessionInfo().MatrixOneNativeMode)
+			resolved, err := compiler.ResolveVariable("sql_mode", true, false)
+			require.NoError(t, err)
+			require.Equal(t, mode, resolved)
+			noAuto, ok := ses.GetSqlModeNoAutoValueOnZero()
+			require.True(t, ok)
+			require.False(t, noAuto)
+
+			// The retry builder also sees the same binding when its input
+			// context predates the scoped request.
+			wantErr := moerr.NewInternalErrorNoCtx("retry plan error")
+			rebuild := withPreparedRetrySQLMode(ses, mode, func(retryCtx context.Context) (*plan0.Plan, error) {
+				require.Equal(t, mode, preparedBindingSQLMode(retryCtx, ses))
+				require.Equal(t, mode, proc.GetSessionInfo().SqlMode)
+				return nil, wantErr
+			})
+			_, err = rebuild(ctx)
+			require.ErrorIs(t, err, wantErr)
+		}()
+		require.Same(t, ctx, execCtx.reqCtx)
+		require.Same(t, top, proc.GetTopContext())
+		require.Equal(t, callerMode, proc.GetSessionInfo().SqlMode)
+		require.True(t, proc.GetSessionInfo().MatrixOneNativeMode)
+		mode, err := compiler.ResolveVariable("sql_mode", true, false)
+		require.NoError(t, err)
+		require.Equal(t, callerMode, mode)
+		noAuto, ok := ses.GetSqlModeNoAutoValueOnZero()
+		require.True(t, ok)
+		require.True(t, noAuto)
+	}
+}
+
 func TestBackgroundSessionInheritsUpstreamSQLMode(t *testing.T) {
 	ctx := defines.AttachAccountId(context.TODO(), catalog.System_Account)
 	setPu("", config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil))

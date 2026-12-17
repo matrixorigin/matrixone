@@ -60,9 +60,19 @@ func sqlModeParserFlagsValue(value interface{}) (mysql.SQLModeFlags, bool) {
 	return mysql.ParseSQLModeFlags(mode), true
 }
 
-// preparedBindingSQLMode lets a stored PREPARE keep its mode on rebind.
+type preparedSQLModeKey struct{}
+
+// The presence of the override matters even when the stored mode is empty.
+func preparedSQLMode(ctx context.Context) (string, bool) {
+	if ctx == nil {
+		return "", false
+	}
+	mode, ok := ctx.Value(preparedSQLModeKey{}).(string)
+	return mode, ok
+}
+
 func preparedBindingSQLMode(ctx context.Context, ses FeSession) string {
-	if mode, ok := ctx.Value(preparedSQLModeKey{}).(string); ok {
+	if mode, ok := preparedSQLMode(ctx); ok {
 		return mode
 	}
 	return sessionSQLMode(ses)

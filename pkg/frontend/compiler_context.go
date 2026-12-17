@@ -1962,7 +1962,7 @@ func (tcc *TxnCompilerContext) ResolveVariable(varName string, isSystemVar, isGl
 	session := tcc.GetSession()
 	if isSystemVar {
 		if !isGlobalVar {
-			if mode, ok := ctx.Value(preparedSQLModeKey{}).(string); ok && strings.EqualFold(varName, "sql_mode") {
+			if mode, ok := preparedSQLMode(ctx); ok && strings.EqualFold(varName, "sql_mode") {
 				return mode, nil
 			}
 			if value, ok := tcc.execCtx.diagnosticCountSnapshot(varName); ok {
