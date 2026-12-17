@@ -1120,3 +1120,35 @@ func TestPipelineTreeDisplayModes(t *testing.T) {
 	explainPipeline(nil, "", true, true, nil, &ExplainOption{}, &empty)
 	require.Empty(t, empty.String())
 }
+
+func TestExplainParquetGroupsAcrossCNs(t *testing.T) {
+	scope := func(read, skipped int64) models.PhyScope {
+		return models.PhyScope{RootOperator: &models.PhyOperator{OpName: "external", NodeIdx: 1, OpStats: &process.OperatorStats{ParquetRowGroups: read, ParquetRowGroupsPruned: skipped}}}
+	}
+	local := scope(3, 5)
+	local.PreScopes = []models.PhyScope{{RootOperator: &models.PhyOperator{OpName: "external", NodeIdx: 1}}}
+	// The local remote placeholder has no execution counters. The remote
+	// terminal supplies the corresponding real reader.
+	physical := &models.PhyPlan{LocalScope: []models.PhyScope{local}, RemoteScope: []models.PhyScope{scope(2, 7)}}
+	readPlan := makeExplainPhyPlanBuffer(nil, &util.RunResult{}, nil, &AnalyzeModule{phyPlan: physical}, &ExplainOption{Analyze: true})
+	require.Contains(t, readPlan.String(), "ParquetRowGroupsSelectedTotal:5, ParquetRowGroupsPrunedTotal:12")
+	require.Contains(t, models.ExplainPhyPlan(physical, nil, models.AnalyzeOption), "ParquetRowGroupsSelectedTotal:5, ParquetRowGroupsPrunedTotal:12")
+
+	// Reusing the coordinator topology must replace remote reports on every
+	// execution, including the case where this execution has no remote side.
+	coordinator := &Compile{anal: &AnalyzeModule{phyPlan: models.NewPhyPlan()}}
+	execution := &Compile{anal: &AnalyzeModule{}}
+	for _, skipped := range []int64{9, 2, 0} {
+		execution.anal.remotePhyPlans = nil
+		if skipped > 0 {
+			execution.anal.remotePhyPlans = []models.PhyPlan{{LocalScope: []models.PhyScope{scope(1, skipped)}}}
+		}
+		require.True(t, coordinator.UpdatePreparePhyPlan(execution))
+		stats := models.ExtractPhyPlanGlbStats(coordinator.anal.phyPlan)
+		require.Equal(t, skipped, stats.ParquetRowGroupsPruned)
+		if skipped == 0 {
+			require.Empty(t, coordinator.anal.phyPlan.RemoteScope)
+			require.NotContains(t, models.ExplainPhyPlan(coordinator.anal.phyPlan, nil, models.AnalyzeOption), "ParquetRowGroupsPrunedTotal")
+		}
+	}
+}
