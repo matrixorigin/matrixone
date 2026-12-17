@@ -183,4 +183,4 @@ nextval(alter_seq_06)    currval(alter_seq_06)
 select nextval('alter_seq_06'),currval('alter_seq_06');
 internal error: Reached maximum value of sequence alter_seq_06
 alter sequence alter_seq_02 increment by -10;
-invalid input: no such sequence alter_seq_02
+no such sequence alter_sequence_1.alter_seq_02
