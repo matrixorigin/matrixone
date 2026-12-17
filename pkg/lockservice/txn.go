@@ -240,7 +240,7 @@ func (txn *activeTxn) terminalLockErrorLocked(txnID []byte) error {
 		return ErrDeadLockDetected
 	}
 	if txn.bindChanged {
-		return ErrLockTableBindChanged
+		return moerr.NewLockTableBindChangedForFencedTxnNoCtx()
 	}
 	if txn.closing.Load() {
 		return ErrTxnNotFound
@@ -1542,8 +1542,11 @@ func (txn *activeTxn) markBindChangedLocked(logger *log.MOLogger) {
 	if txn.cancelLockOps != nil {
 		txn.cancelLockOps()
 	}
-	for _, w := range txn.blockedWaiters {
-		w.notify(notifyValue{err: ErrLockTableBindChanged}, logger)
+	if len(txn.blockedWaiters) > 0 {
+		err := moerr.NewLockTableBindChangedForFencedTxnNoCtx()
+		for _, w := range txn.blockedWaiters {
+			w.notify(notifyValue{err: err}, logger)
+		}
 	}
 }
 

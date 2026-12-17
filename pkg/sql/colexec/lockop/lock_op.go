@@ -1498,7 +1498,9 @@ func canRetryLock(
 	err error,
 	retryState *lockRetryState,
 ) bool {
-	if ctx.Err() != nil || !isRetryLockError(err) {
+	// A fence is terminal even when the first lock never reached the
+	// transaction client's confirmed lock table list.
+	if ctx.Err() != nil || !isRetryLockError(err) || moerr.IsLockTableBindChangedForFencedTxn(err) {
 		return false
 	}
 	if !shouldBypassHeldLockTableCheck(err) &&
