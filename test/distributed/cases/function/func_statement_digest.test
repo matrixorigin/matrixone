@@ -183,3 +183,14 @@ SELECT STATEMENT_DIGEST_TEXT('SELECT @@validate_password.policy'), STATEMENT_DIG
 SET sql_mode = 'ANSI_QUOTES';
 SELECT STATEMENT_DIGEST_TEXT('SELECT @@GLOBAL."validate_password.policy"'), STATEMENT_DIGEST('SELECT @@GLOBAL."validate_password.policy"') = STATEMENT_DIGEST('SELECT @@GLOBAL.`validate_password.policy`'), STATEMENT_DIGEST('SELECT @@GLOBAL."validate_password.policy"') != STATEMENT_DIGEST('SELECT @@GLOBAL.validate_password.policy');
 SET sql_mode = @saved_sql_mode;
+
+# Individually quoted components in dotted system variables match unquoted forms while preserving embedded dots
+SELECT STATEMENT_DIGEST_TEXT('SELECT @@GLOBAL.`validate_password`.policy'), STATEMENT_DIGEST_TEXT('SELECT @@GLOBAL.validate_password.`policy`'), STATEMENT_DIGEST_TEXT('SELECT @@GLOBAL.`validate_password`.`policy`');
+SELECT STATEMENT_DIGEST('SELECT @@GLOBAL.`validate_password`.policy') = STATEMENT_DIGEST('SELECT @@GLOBAL.validate_password.policy'), STATEMENT_DIGEST('SELECT @@GLOBAL.validate_password.`policy`') = STATEMENT_DIGEST('SELECT @@GLOBAL.validate_password.policy'), STATEMENT_DIGEST('SELECT @@GLOBAL.`validate_password`.`policy`') = STATEMENT_DIGEST('SELECT @@GLOBAL.validate_password.policy');
+SELECT STATEMENT_DIGEST_TEXT('SELECT @@`validate_password`.policy'), STATEMENT_DIGEST_TEXT('SELECT @@validate_password.`policy`'), STATEMENT_DIGEST_TEXT('SELECT @@`validate_password`.`policy`');
+SELECT STATEMENT_DIGEST('SELECT @@`validate_password`.policy') = STATEMENT_DIGEST('SELECT @@validate_password.policy'), STATEMENT_DIGEST('SELECT @@validate_password.`policy`') = STATEMENT_DIGEST('SELECT @@validate_password.policy'), STATEMENT_DIGEST('SELECT @@`validate_password`.`policy`') = STATEMENT_DIGEST('SELECT @@validate_password.policy');
+SELECT STATEMENT_DIGEST_TEXT('SELECT @@GLOBAL.`a.b`.policy'), STATEMENT_DIGEST_TEXT('SELECT @@GLOBAL.`a``b`.policy');
+SET sql_mode = 'ANSI_QUOTES';
+SELECT STATEMENT_DIGEST_TEXT('SELECT @@GLOBAL."validate_password".policy'), STATEMENT_DIGEST_TEXT('SELECT @@GLOBAL.validate_password."policy"'), STATEMENT_DIGEST('SELECT @@GLOBAL."validate_password".policy') = STATEMENT_DIGEST('SELECT @@GLOBAL.validate_password.policy'), STATEMENT_DIGEST('SELECT @@GLOBAL.validate_password."policy"') = STATEMENT_DIGEST('SELECT @@GLOBAL.validate_password.policy');
+SELECT STATEMENT_DIGEST_TEXT('SELECT @@validate_password."policy"'), STATEMENT_DIGEST('SELECT @@validate_password."policy"') = STATEMENT_DIGEST('SELECT @@validate_password.policy');
+SET sql_mode = @saved_sql_mode;

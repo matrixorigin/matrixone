@@ -755,7 +755,10 @@ func TestComputeStatementDigestMySQLCompatibility(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, hSysUpper, hSysDotSpace1)
 	require.Equal(t, hSysUpper, hSysDotSpace2)
-	_, _, err = ComputeStatementDigestText(ctx, "SELECT @@foo . bar", "", 1024)
+	dottedBareText, _, err := ComputeStatementDigestText(ctx, "SELECT @@foo . bar", "", 1024)
+	require.NoError(t, err)
+	require.Equal(t, "SELECT @@`foo` . `bar`", dottedBareText)
+	_, _, err = ComputeStatementDigestText(ctx, "SELECT @@foo .", "", 1024)
 	require.Error(t, err)
 	_, _, err = ComputeStatementDigestText(ctx, "SELECT @@GLOBAL .", "", 1024)
 	require.Error(t, err)
@@ -895,6 +898,184 @@ func TestComputeStatementDigestMySQLCompatibility(t *testing.T) {
 	hDistinctPos, _, err := ComputeStatementDigest(ctx, "SELECT DISTINCT 1", "", 1024)
 	require.NoError(t, err)
 	require.NotEqual(t, hDistinctPos, hDistinctNeg)
+}
+
+func TestComputeStatementDigestDottedSystemVariables(t *testing.T) {
+	ctx := context.Background()
+
+	// Scoped dotted system variables: all 4 quoting combinations (and whitespace/comments around dots)
+	// must produce identical digest text and SHA-256 hash.
+	for _, scope := range []string{"GLOBAL", "SESSION", "LOCAL", "PERSIST", "PERSIST_ONLY"} {
+		wantText := "SELECT @@" + scope + " . `validate_password` . `policy`"
+		forms := []string{
+			"SELECT @@" + scope + ".validate_password.policy",
+			"SELECT @@" + strings.ToLower(scope) + ".`validate_password`.policy",
+			"SELECT @@" + scope + ".validate_password.`policy`",
+			"SELECT @@" + scope + ".`validate_password`.`policy`",
+			"SELECT @@" + scope + " . `validate_password` /* c */ . /* c */ `policy`",
+		}
+		var baseHash string
+		for i, sql := range forms {
+			gotText, _, err := ComputeStatementDigestText(ctx, sql, "", 1024)
+			require.NoError(t, err, sql)
+			require.Equal(t, wantText, gotText, sql)
+			gotHash, _, err := ComputeStatementDigest(ctx, sql, "", 1024)
+			require.NoError(t, err, sql)
+			if i == 0 {
+				baseHash = gotHash
+			} else {
+				require.Equal(t, baseHash, gotHash, sql)
+			}
+		}
+
+		// Single quoted identifier containing a literal dot must remain one ID token and differ in text & hash.
+		singleQuotedSQL := "SELECT @@" + scope + ".`validate_password.policy`"
+		singleText, _, err := ComputeStatementDigestText(ctx, singleQuotedSQL, "", 1024)
+		require.NoError(t, err, singleQuotedSQL)
+		require.Equal(t, "SELECT @@"+scope+" . `validate_password.policy`", singleText)
+		singleHash, _, err := ComputeStatementDigest(ctx, singleQuotedSQL, "", 1024)
+		require.NoError(t, err, singleQuotedSQL)
+		require.NotEqual(t, baseHash, singleHash, singleQuotedSQL)
+	}
+
+	// Unscoped dotted system variables: all 4 quoting combinations must produce identical text & hash.
+	unscopedWantText := "SELECT @@`validate_password` . `policy`"
+	unscopedForms := []string{
+		"SELECT @@validate_password.policy",
+		"SELECT @@`validate_password`.policy",
+		"SELECT @@validate_password.`policy`",
+		"SELECT @@`validate_password`.`policy`",
+		"SELECT @@`validate_password` /* c */ . /* c */ `policy`",
+	}
+	var unscopedBaseHash string
+	for i, sql := range unscopedForms {
+		gotText, _, err := ComputeStatementDigestText(ctx, sql, "", 1024)
+		require.NoError(t, err, sql)
+		require.Equal(t, unscopedWantText, gotText, sql)
+		gotHash, _, err := ComputeStatementDigest(ctx, sql, "", 1024)
+		require.NoError(t, err, sql)
+		if i == 0 {
+			unscopedBaseHash = gotHash
+		} else {
+			require.Equal(t, unscopedBaseHash, gotHash, sql)
+		}
+	}
+	singleUnscopedText, _, err := ComputeStatementDigestText(ctx, "SELECT @@`validate_password.policy`", "", 1024)
+	require.NoError(t, err)
+	require.Equal(t, "SELECT @@`validate_password.policy`", singleUnscopedText)
+	singleUnscopedHash, _, err := ComputeStatementDigest(ctx, "SELECT @@`validate_password.policy`", "", 1024)
+	require.NoError(t, err)
+	require.NotEqual(t, unscopedBaseHash, singleUnscopedHash)
+
+	// Components containing literal dots or escaped backticks must preserve component boundaries.
+	for _, tc := range []struct {
+		sql      string
+		wantText string
+	}{
+		{
+			sql:      "SELECT @@GLOBAL.`a.b`.policy",
+			wantText: "SELECT @@GLOBAL . `a.b` . `policy`",
+		},
+		{
+			sql:      "SELECT @@GLOBAL.validate_password.`a.b`",
+			wantText: "SELECT @@GLOBAL . `validate_password` . `a.b`",
+		},
+		{
+			sql:      "SELECT @@GLOBAL.`a``b`.policy",
+			wantText: "SELECT @@GLOBAL . `a``b` . `policy`",
+		},
+		{
+			sql:      "SELECT @@`a.b`.policy",
+			wantText: "SELECT @@`a.b` . `policy`",
+		},
+		{
+			sql:      "SELECT @@`a``b`.policy",
+			wantText: "SELECT @@`a``b` . `policy`",
+		},
+		{
+			sql:      "SET @@GLOBAL.`validate_password`.policy = 1",
+			wantText: "SET @@GLOBAL . `validate_password` . `policy` = ?",
+		},
+		{
+			sql:      "SET @@GLOBAL.validate_password.`policy` = 1",
+			wantText: "SET @@GLOBAL . `validate_password` . `policy` = ?",
+		},
+		{
+			sql:      "SET @@`validate_password`.`policy` = 1",
+			wantText: "SET @@`validate_password` . `policy` = ?",
+		},
+	} {
+		gotText, _, err := ComputeStatementDigestText(ctx, tc.sql, "", 1024)
+		require.NoError(t, err, tc.sql)
+		require.Equal(t, tc.wantText, gotText, tc.sql)
+	}
+
+	// Quoted scope-like identifier without a dot (e.g., @@`GLOBAL`) is valid as a single unscoped ID,
+	// whereas @@`GLOBAL`.max_digest_length is rejected by MySQL 8.4 syntax.
+	quotedScopeOnlyText, _, err := ComputeStatementDigestText(ctx, "SELECT @@`GLOBAL`", "", 1024)
+	require.NoError(t, err)
+	require.Equal(t, "SELECT @@`GLOBAL`", quotedScopeOnlyText)
+	for _, sql := range []string{
+		"SELECT @@`GLOBAL`.max_digest_length",
+		"SELECT @@`SESSION`.max_digest_length",
+		"SET @@`GLOBAL`.max_digest_length = 1",
+	} {
+		_, _, err := ComputeStatementDigestText(ctx, sql, "", 1024)
+		require.Error(t, err, sql)
+	}
+
+	// ANSI_QUOTES allows double-quoted components after a dot (e.g., @@GLOBAL."a".b, @@a."b")
+	// and matches backtick/unquoted equivalents, while @@"..." directly after @@ is rejected by MySQL 8.4.
+	ansiScopedBaseHash, _, err := ComputeStatementDigest(ctx, "SELECT @@GLOBAL.validate_password.policy", "", 1024)
+	require.NoError(t, err)
+	for _, sql := range []string{
+		`SELECT @@GLOBAL."validate_password".policy`,
+		`SELECT @@GLOBAL.validate_password."policy"`,
+		`SELECT @@GLOBAL."validate_password"."policy"`,
+	} {
+		gotText, _, err := ComputeStatementDigestText(ctx, sql, "ANSI_QUOTES", 1024)
+		require.NoError(t, err, sql)
+		require.Equal(t, "SELECT @@GLOBAL . `validate_password` . `policy`", gotText, sql)
+		gotHash, _, err := ComputeStatementDigest(ctx, sql, "ANSI_QUOTES", 1024)
+		require.NoError(t, err, sql)
+		require.Equal(t, ansiScopedBaseHash, gotHash, sql)
+	}
+	gotUnscopedSecondANSI, _, err := ComputeStatementDigestText(ctx, `SELECT @@validate_password."policy"`, "ANSI_QUOTES", 1024)
+	require.NoError(t, err)
+	require.Equal(t, unscopedWantText, gotUnscopedSecondANSI)
+	gotUnscopedSecondANSIHash, _, err := ComputeStatementDigest(ctx, `SELECT @@validate_password."policy"`, "ANSI_QUOTES", 1024)
+	require.NoError(t, err)
+	require.Equal(t, unscopedBaseHash, gotUnscopedSecondANSIHash)
+
+	ansiDotInsideText, _, err := ComputeStatementDigestText(ctx, `SELECT @@GLOBAL."a.b".policy`, "ANSI_QUOTES", 1024)
+	require.NoError(t, err)
+	require.Equal(t, "SELECT @@GLOBAL . `a.b` . `policy`", ansiDotInsideText)
+	ansiEscapedQuoteText, _, err := ComputeStatementDigestText(ctx, `SELECT @@GLOBAL."a""b".policy`, "ANSI_QUOTES", 1024)
+	require.NoError(t, err)
+	require.Equal(t, "SELECT @@GLOBAL . `a\"b` . `policy`", ansiEscapedQuoteText)
+
+	// Invalid dotted system-variable spellings must still fail parsing.
+	for _, tc := range []struct {
+		sql     string
+		sqlMode string
+	}{
+		{sql: "SELECT @@GLOBAL.`validate_password`."},
+		{sql: "SELECT @@GLOBAL.`validate_password`.``"},
+		{sql: "SELECT @@GLOBAL.validate_password.`unterminated"},
+		{sql: "SELECT @@GLOBAL.a.b.c"},
+		{sql: "SELECT @@a.b.c"},
+		{sql: "SELECT @@GLOBAL.a . /*!80000 b */"},
+		{sql: `SELECT @@"validate_password".policy`},
+		{sql: `SELECT @@GLOBAL."validate_password".policy`},
+		{sql: `SELECT @@"validate_password".policy`, sqlMode: "ANSI_QUOTES"},
+		{sql: `SELECT @@"validate_password"."policy"`, sqlMode: "ANSI_QUOTES"},
+		{sql: `SELECT @@"validate_password.policy"`, sqlMode: "ANSI_QUOTES"},
+		{sql: `SELECT @@"version"`, sqlMode: "ANSI_QUOTES"},
+		{sql: `SET @@"validate_password".policy = 1`, sqlMode: "ANSI_QUOTES"},
+	} {
+		_, _, err := ComputeStatementDigestText(ctx, tc.sql, tc.sqlMode, 1024)
+		require.Error(t, err, tc.sql)
+	}
 }
 
 func TestDefaultValFormatWithMySQLDialect(t *testing.T) {

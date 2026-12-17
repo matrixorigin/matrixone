@@ -74,12 +74,14 @@ func init() {
 }
 
 type digestToken struct {
-	id        int
-	text      string
-	rawText   string
-	hintTokID uint16
-	quoted    bool
-	isIdentAt bool
+	id               int
+	text             string
+	rawText          string
+	hintTokID        uint16
+	quoted           bool
+	isIdentAt        bool
+	sysVarScope      string
+	sysVarComponents []string
 }
 
 type digestStorage struct {
@@ -365,7 +367,7 @@ func prepareDigestStorage(ctx context.Context, sql string, sqlMode string, maxDi
 			tok = HIGH_NOT
 			val = "!"
 		}
-		rawTokens = append(rawTokens, digestToken{id: tok, text: val, quoted: (tok == AT_ID || tok == AT_AT_ID) && scanner.lastAtQuoted})
+		rawTokens = append(rawTokens, newDigestToken(tok, val, scanner))
 		prevNonCommentTok = tok
 		hintSlotOpen = isOptimizerHintPrefixToken(tok)
 	}
@@ -504,7 +506,7 @@ func scanAndAppendHintTokens(s *digestStorage, inner string, flags SQLModeFlags)
 				tok = ID
 			}
 		}
-		raw = append(raw, digestToken{id: tok, text: val, quoted: tok == AT_ID && scanner.lastAtQuoted})
+		raw = append(raw, newDigestToken(tok, val, scanner))
 		followedByAt = append(followedByAt, nextIsAt)
 		prevTok = tok
 	}
@@ -606,36 +608,23 @@ func systemVarScopeKeyword(scope string) (int, string, bool) {
 	}
 }
 
+func newDigestToken(tok int, val string, scanner *Scanner) digestToken {
+	dt := digestToken{
+		id:     tok,
+		text:   val,
+		quoted: (tok == AT_ID || tok == AT_AT_ID) && scanner.lastAtQuoted,
+	}
+	if tok == AT_AT_ID {
+		dt.sysVarScope = scanner.lastSysVarScope
+		if len(scanner.lastSysVarComponents) > 0 {
+			dt.sysVarComponents = append([]string(nil), scanner.lastSysVarComponents...)
+		}
+	}
+	return dt
+}
+
 func quoteDigestIdent(ident string) string {
 	return "`" + strings.ReplaceAll(ident, "`", "``") + "`"
-}
-
-func appendSystemVarDigestName(s *digestStorage, varName string) {
-	if len(varName) >= 2 && varName[0] == '`' && varName[len(varName)-1] == '`' {
-		unquotedVar := unquoteBacktickIdent(varName)
-		appendNormalizedDigestToken(s, digestToken{id: ID, text: quoteDigestIdent(unquotedVar), rawText: unquotedVar})
-		return
-	}
-	parts := strings.Split(varName, ".")
-	for i, part := range parts {
-		if s.full {
-			return
-		}
-		if i > 0 {
-			appendNormalizedDigestToken(s, digestToken{id: '.', text: "."})
-			if s.full {
-				return
-			}
-		}
-		appendNormalizedDigestToken(s, digestToken{id: ID, text: quoteDigestIdent(part), rawText: part})
-	}
-}
-
-func unquoteBacktickIdent(ident string) string {
-	if len(ident) >= 2 && ident[0] == '`' && ident[len(ident)-1] == '`' {
-		return strings.ReplaceAll(ident[1:len(ident)-1], "``", "`")
-	}
-	return ident
 }
 
 func isUnarySignPrefixToken(tok int) bool {
@@ -792,23 +781,30 @@ func appendRawDigestTokens(s *digestStorage, raw []digestToken, flags SQLModeFla
 			unaryRun = 0
 			appendNormalizedDigestToken(s, digestToken{id: AT_AT_ID, text: "@@"})
 			if tok.text != "" && !s.full {
-				if !tok.quoted {
-					if scope, varName, hasDot := strings.Cut(tok.text, "."); hasDot && varName != "" {
-						if scopeTokID, upperScope, ok := systemVarScopeKeyword(scope); ok {
-							appendNormalizedDigestToken(s, digestToken{id: scopeTokID, text: upperScope})
-							if !s.full {
-								appendNormalizedDigestToken(s, digestToken{id: '.', text: "."})
-							}
-							if !s.full {
-								appendSystemVarDigestName(s, varName)
-							}
-							break
+				if tok.sysVarScope != "" {
+					if scopeTokID, upperScope, ok := systemVarScopeKeyword(tok.sysVarScope); ok {
+						appendNormalizedDigestToken(s, digestToken{id: scopeTokID, text: upperScope})
+						if !s.full {
+							appendNormalizedDigestToken(s, digestToken{id: '.', text: "."})
 						}
 					}
-					appendSystemVarDigestName(s, tok.text)
-					break
 				}
-				appendNormalizedDigestToken(s, digestToken{id: ID, text: quoteDigestIdent(tok.text), rawText: tok.text})
+				if len(tok.sysVarComponents) > 0 {
+					for i, comp := range tok.sysVarComponents {
+						if s.full {
+							break
+						}
+						if i > 0 {
+							appendNormalizedDigestToken(s, digestToken{id: '.', text: "."})
+							if s.full {
+								break
+							}
+						}
+						appendNormalizedDigestToken(s, digestToken{id: ID, text: quoteDigestIdent(comp), rawText: comp})
+					}
+				} else {
+					appendNormalizedDigestToken(s, digestToken{id: ID, text: quoteDigestIdent(tok.text), rawText: tok.text})
+				}
 			}
 
 		case AND:

@@ -64,6 +64,8 @@ type Scanner struct {
 	preserveCharsetIntroducer       bool
 	digestSQLModeSensitiveFunctions bool
 	lastAtQuoted                    bool
+	lastSysVarScope                 string
+	lastSysVarComponents            []string
 }
 
 func (s *Scanner) reset(clearLargeOnly bool, oversized bool) {
@@ -86,6 +88,9 @@ func (s *Scanner) reset(clearLargeOnly bool, oversized bool) {
 	s.preserveCharsetIntroducer = false
 	s.digestSQLModeSensitiveFunctions = false
 	s.lastAtQuoted = false
+	s.lastSysVarScope = ""
+	clear(s.lastSysVarComponents)
+	s.lastSysVarComponents = s.lastSysVarComponents[:0]
 
 	if clearLargeOnly {
 		if oversized {
@@ -173,6 +178,8 @@ func (s *Scanner) scanToken(comments bool) (int, string) {
 		tok, val := msc.scan(comments)
 		if tok != 0 {
 			s.lastAtQuoted = msc.lastAtQuoted
+			s.lastSysVarScope = msc.lastSysVarScope
+			s.lastSysVarComponents = append(s.lastSysVarComponents[:0], msc.lastSysVarComponents...)
 			return tok, val
 		}
 		s.MysqlSpecialComment = nil
@@ -187,6 +194,8 @@ func (s *Scanner) scanToken(comments bool) (int, string) {
 	switch ch := s.cur(); {
 	case ch == '@':
 		s.lastAtQuoted = false
+		s.lastSysVarScope = ""
+		s.lastSysVarComponents = s.lastSysVarComponents[:0]
 		tokenID := AT_ID
 		s.inc()
 		s.skipBlank()
@@ -212,8 +221,8 @@ func (s *Scanner) scanToken(comments bool) (int, string) {
 		if tID == LEX_ERROR {
 			return tID, ""
 		}
-		if tokenID == AT_AT_ID && !s.lastAtQuoted {
-			tBytes = s.scanScopedSystemVarTail(tBytes)
+		if tokenID == AT_AT_ID {
+			tBytes = s.scanSystemVarTail(tBytes, s.lastAtQuoted)
 		}
 		return tokenID, tBytes
 	case isUnquotedIdentifierLetterAt(s.buf, s.Pos):
@@ -1226,18 +1235,17 @@ func isSystemVarScopeName(name string) bool {
 	}
 }
 
-func (s *Scanner) scanScopedSystemVarIdent() (string, bool) {
+func (s *Scanner) scanSystemVarIdent() (string, bool) {
 	if s.Pos >= len(s.buf) {
 		return "", false
 	}
 	if s.cur() == '`' {
-		quoteStart := s.Pos
 		s.inc()
 		varID, varName := s.scanLiteralIdentifier()
 		if varID == LEX_ERROR || varName == "" {
 			return "", false
 		}
-		return s.buf[quoteStart:s.Pos], true
+		return varName, true
 	}
 	if s.cur() == '"' && s.sqlMode.Has(SQLModeANSIQuotes) {
 		s.inc()
@@ -1245,7 +1253,7 @@ func (s *Scanner) scanScopedSystemVarIdent() (string, bool) {
 		if varID == LEX_ERROR || varName == "" {
 			return "", false
 		}
-		return quoteDigestIdent(varName), true
+		return varName, true
 	}
 	if isUnquotedIdentifierLetterAt(s.buf, s.Pos) {
 		varID, varName := s.scanIdentifierToken(false)
@@ -1257,44 +1265,47 @@ func (s *Scanner) scanScopedSystemVarIdent() (string, bool) {
 	return "", false
 }
 
-func (s *Scanner) scanDottedSystemVarSuffix() string {
-	var sb strings.Builder
-	for s.cur() == '.' && isUnquotedIdentifierLetterAt(s.buf, s.Pos+1) {
-		savedPos, savedLine, savedCol := s.Pos, s.Line, s.Col
-		s.inc()
-		segID, segName := s.scanIdentifierToken(false)
-		if segID == LEX_ERROR || segName == "" {
-			s.Pos, s.Line, s.Col = savedPos, savedLine, savedCol
-			break
-		}
-		sb.WriteByte('.')
-		sb.WriteString(segName)
-	}
-	return sb.String()
-}
-
-func (s *Scanner) scanScopedSystemVarTail(prefix string) string {
-	if !isSystemVarScopeName(prefix) {
-		return prefix + s.scanDottedSystemVarSuffix()
-	}
+func (s *Scanner) scanDottedSystemVarComponent() (string, bool) {
 	savedPos, savedLine, savedCol := s.Pos, s.Line, s.Col
 	pos := s.skipBlankAndComments(s.Pos, true)
 	if pos >= len(s.buf) || s.buf[pos] != '.' {
-		return prefix
+		return "", false
 	}
 	pos = s.skipBlankAndComments(pos+1, true)
 	if pos >= len(s.buf) {
-		return prefix
+		return "", false
 	}
 	s.incN(pos - s.Pos)
-	isQuoted := s.cur() == '`' || (s.cur() == '"' && s.sqlMode.Has(SQLModeANSIQuotes))
-	if varName, ok := s.scanScopedSystemVarIdent(); ok {
-		if !isQuoted {
-			varName += s.scanDottedSystemVarSuffix()
-		}
-		return prefix + "." + varName
+	if comp, ok := s.scanSystemVarIdent(); ok {
+		return comp, true
 	}
 	s.Pos, s.Line, s.Col = savedPos, savedLine, savedCol
+	return "", false
+}
+
+func (s *Scanner) scanSystemVarTail(prefix string, firstQuoted bool) string {
+	s.lastSysVarScope = ""
+	s.lastSysVarComponents = s.lastSysVarComponents[:0]
+	if firstQuoted && isSystemVarScopeName(prefix) {
+		s.lastSysVarComponents = append(s.lastSysVarComponents, prefix)
+		return prefix
+	}
+	if !firstQuoted && isSystemVarScopeName(prefix) {
+		if comp1, ok := s.scanDottedSystemVarComponent(); ok {
+			s.lastSysVarScope = prefix
+			s.lastSysVarComponents = append(s.lastSysVarComponents, comp1)
+			if comp2, ok2 := s.scanDottedSystemVarComponent(); ok2 {
+				s.lastSysVarComponents = append(s.lastSysVarComponents, comp2)
+				return prefix + "." + comp1 + "." + comp2
+			}
+			return prefix + "." + comp1
+		}
+	}
+	s.lastSysVarComponents = append(s.lastSysVarComponents, prefix)
+	if comp2, ok2 := s.scanDottedSystemVarComponent(); ok2 {
+		s.lastSysVarComponents = append(s.lastSysVarComponents, comp2)
+		return prefix + "." + comp2
+	}
 	return prefix
 }
 
