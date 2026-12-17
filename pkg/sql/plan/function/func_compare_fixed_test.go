@@ -19,6 +19,7 @@ import (
 	"math"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
@@ -46,8 +47,8 @@ var fixedComparisonOps = []struct {
 // TestFixedComparisonsMatchTheirOrder compares every pair of boundary values
 // of each fixed type with the six operators, in every argument shape: two
 // columns (the typed loop), with NULLs on either side, a constant on either
-// side or both (the generic path), a NULL constant, no rows, and a prefix of
-// the columns. The oracle is cmp.Compare plus NaN's IEEE rule.
+// side (the column-against-constant loop), both constant and a NULL constant
+// (the generic path), no rows, and a prefix of the columns. The oracle is cmp.Compare plus NaN's IEEE rule.
 func TestFixedComparisonsMatchTheirOrder(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	defer proc.Free()
@@ -105,6 +106,7 @@ func checkFixedComparisons[T fixedCompareT](t *testing.T, proc *process.Process,
 		{name: "both constant", leftConst: true, rightConst: true, length: rows},
 		{name: "NULL constant", leftConst: true, leftNulls: every(func(int) bool { return true }), length: rows},
 		{name: "prefix", leftNulls: every(func(i int) bool { return i%3 == 0 }), length: rows - 1},
+		{name: "left constant prefix", leftConst: true, rightNulls: every(func(i int) bool { return i%3 == 1 }), length: rows - 1},
 		{name: "empty", leftValues: []T{}, rightValues: []T{}},
 	}
 	for _, op := range fixedComparisonOps {
@@ -182,5 +184,113 @@ func TestCompareFixedColumnsLeavesConstantsToTheGenericPath(t *testing.T) {
 		before := append([]bool(nil), vector.MustFixedColNoTypeCheck[bool](result.GetResultVector())...)
 		require.False(t, compareFixedColumns(parameters, rs, 3, lessThanRows[int32]))
 		require.Equal(t, before, vector.MustFixedColNoTypeCheck[bool](result.GetResultVector()))
+	}
+}
+
+// TestCompareFixedColumnConstShapes: the column-against-constant loop takes
+// exactly one constant that is not NULL, on either side, mirroring the
+// operator for a constant on the left, and leaves the result untouched
+// otherwise.
+func TestCompareFixedColumnConstShapes(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	mp := proc.Mp()
+	column := vector.NewVec(types.T_int32.ToType(), mp)
+	defer column.Free(mp)
+	for _, v := range []int32{1, 2, 3} {
+		require.NoError(t, vector.AppendFixed(column, v, false, mp))
+	}
+	constant, err := vector.NewConstFixed(types.T_int32.ToType(), int32(2), 3, mp)
+	require.NoError(t, err)
+	defer constant.Free(mp)
+	null := vector.NewConstNull(types.T_int32.ToType(), 3, mp)
+	defer null.Free(mp)
+
+	result := vector.NewFunctionResultWrapper(types.T_bool.ToType(), mp)
+	defer result.Free()
+	rs := vector.MustFunctionResult[bool](result)
+	got := func() []bool { return vector.MustFixedColNoTypeCheck[bool](result.GetResultVector()) }
+	require.NoError(t, result.PreExtendAndReset(3))
+	require.True(t, compareFixedColumnConst([]*vector.Vector{column, constant}, rs, 3, lessThanConstRows[int32], greatThanConstRows[int32]))
+	require.Equal(t, []bool{true, false, false}, got(), "x < 2")
+	require.NoError(t, result.PreExtendAndReset(3))
+	require.True(t, compareFixedColumnConst([]*vector.Vector{constant, column}, rs, 3, lessThanConstRows[int32], greatThanConstRows[int32]))
+	require.Equal(t, []bool{false, false, true}, got(), "2 < x")
+
+	for _, parameters := range [][]*vector.Vector{{column, column}, {constant, constant}, {null, column}, {column, null}} {
+		require.NoError(t, result.PreExtendAndReset(3))
+		before := append([]bool(nil), got()...)
+		require.False(t, compareFixedColumnConst(parameters, rs, 3, lessThanConstRows[int32], greatThanConstRows[int32]))
+		require.Equal(t, before, got())
+	}
+}
+
+// TestFixedComparisonsKeepDict: a borrowed DICT column, charged to an
+// account too small to flatten it, compares through its codes in every
+// shape the typed loops take (a constant on either side, a flat or DICT
+// column on either side), gives what the flat column gives, and stays
+// DICT.
+func TestFixedComparisonsKeepDict(t *testing.T) {
+	const n = 8192
+	for _, tc := range []struct {
+		name  string
+		typ   types.Type
+		value func(i int) any
+	}{
+		{"int64", types.T_int64.ToType(), func(i int) any { return int64(i%7) - 3 }},
+		{"int32", types.T_int32.ToType(), func(i int) any { return int32(i%7) * 1000 }},
+		{"float64", types.T_float64.ToType(), func(i int) any { return float64(i%7) / 2 }},
+		{"date", types.T_date.ToType(), func(i int) any { return types.Date(730000 + i%7) }},
+	} {
+		for _, nullable := range []bool{false, true} {
+			t.Run(tc.name, func(t *testing.T) {
+				proc := testutil.NewProcess(t)
+				defer proc.Free()
+				mp := proc.Mp()
+				src := vector.NewVec(tc.typ, mp)
+				defer src.Free(mp)
+				other := vector.NewVec(tc.typ, mp)
+				defer other.Free(mp)
+				for i := 0; i < n; i++ {
+					null := nullable && i%11 == 3
+					require.NoError(t, vector.AppendAny(src, tc.value(i), null, mp))
+					require.NoError(t, vector.AppendAny(other, tc.value(i/3), nullable && i%13 == 5, mp))
+				}
+				encoded := vector.NewVec(tc.typ, mp)
+				defer encoded.Free(mp)
+				ok, err := vector.EncodeDict(encoded, src, mp)
+				require.NoError(t, err)
+				require.True(t, ok)
+				bs, err := encoded.MarshalBinary()
+				require.NoError(t, err)
+				var borrowed vector.Vector
+				require.NoError(t, borrowed.UnmarshalBinary(bs))
+				reg, err := mpool.NewAllocationAccountRegistry(1, 64)
+				require.NoError(t, err)
+				acct, err := reg.Open(16 << 10)
+				require.NoError(t, err)
+				q, err := mp.WithAccount(acct, mpool.AllocationOwnerSelection, 1, mpool.AllocationCapacityClassDefault)
+				require.NoError(t, err)
+				borrowed.ChargeFlattenTo(q)
+				constant := constOf(t, proc, src, n)
+				defer constant.Free(mp)
+				for _, op := range fixedComparisonOps {
+					for _, pair := range [][4]*vector.Vector{
+						{src, constant, &borrowed, constant},
+						{constant, src, constant, &borrowed},
+						{src, other, &borrowed, other},
+						{other, src, other, &borrowed},
+						{src, src, &borrowed, encoded},
+					} {
+						want := evalBool(t, proc, op.fn, pair[:2], n)
+						require.Equal(t, want, evalBool(t, proc, op.fn, pair[2:], n), op.name)
+						require.True(t, borrowed.IsDict(), op.name)
+					}
+				}
+				acct.Seal()
+				_, err = reg.Finalize(acct)
+				require.NoError(t, err)
+			})
+		}
 	}
 }
