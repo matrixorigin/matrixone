@@ -358,6 +358,10 @@ func execSeqAutonomous(proc *process.Process, env *seqExecEnv, db, tblname strin
 		callerWait = true
 	}
 	opts := env.opts.WithLockWaitTimeout(lockWait)
+	attemptParent := env.ctx
+	if callerWait {
+		attemptParent = process.WithSequenceLockBudget(attemptParent)
+	}
 	var lastErr error
 	// Each iteration binds its own attempt context and cancels exactly that
 	// binding on every path out of the iteration: the tier-2 renewal cannot
@@ -365,7 +369,7 @@ func execSeqAutonomous(proc *process.Process, env *seqExecEnv, db, tblname strin
 	// first binding and leak the renewed context's timer).
 	backoffFired := false
 	for attempt := 0; attempt < seqAutonomousMaxAttempts && !backoffFired; {
-		boundedCtx, cancel := context.WithDeadline(env.ctx, deadline)
+		boundedCtx, cancel := context.WithDeadline(attemptParent, deadline)
 		if err := boundedCtx.Err(); err != nil {
 			cancel()
 			// Caller cancellation propagates unchanged.

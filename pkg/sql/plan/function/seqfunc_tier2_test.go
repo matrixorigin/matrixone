@@ -738,3 +738,27 @@ func TestNextvalAutonomousStampedTerminalSurfacesStampedIdentity(t *testing.T) {
 	require.False(t, decided)
 	require.NoError(t, err)
 }
+
+func TestSequenceCallerLockBudgetSurvivesRCRefresh(t *testing.T) {
+	f := newSeqRouteFixture(t, 7, newSeqMetadataState(1, 1, 100, 1, 1, false, false))
+	f.expectCommittedRoute()
+	expectTier2Envelope(f, true, false, txn.TxnIsolation_RC)
+	f.proc.GetSessionInfo().SeqRetry = process.NewSequenceRetryState()
+	f.proc.Base.IsFrontend = true
+	start := time.Now()
+	f.exec.inspectTxnCtx = func(ctx context.Context) {
+		now := start.Add(time.Duration(f.exec.attempts-1) * 750 * time.Millisecond)
+		require.Equal(t, start.Add(time.Second).UnixNano(), process.SequenceLockDeadline(ctx, now, time.Second))
+	}
+	f.exec.attemptOutcome = func(attempt int) error {
+		if attempt == 1 {
+			return moerr.NewTxnNeedRetryNoCtx()
+		}
+		return moerr.NewLockWaitTimeoutNoCtx()
+	}
+	_, err := nextvalRow(f.proc)
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrLockWaitTimeout), "%v", err)
+	require.Equal(t, 2, f.exec.attempts)
+	require.Empty(t, f.proc.GetSessionInfo().SeqAddValues)
+	require.Empty(t, f.proc.GetSessionInfo().SeqRetry.ConsumePendings())
+}

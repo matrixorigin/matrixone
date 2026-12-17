@@ -25,6 +25,28 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 )
 
+type sequenceLockBudgetKey struct{}
+
+// WithSequenceLockBudget scopes one caller-owned wait to an autonomous
+// allocation. Start the clock at the first lock, not during catalog lookup.
+// A context deadline here would also cancel commit and rollback.
+func WithSequenceLockBudget(ctx context.Context) context.Context {
+	return context.WithValue(ctx, sequenceLockBudgetKey{}, new(atomic.Int64))
+}
+
+// SequenceLockDeadline returns the first lock's absolute deadline across RC
+// refreshes, including retries inside the internal SQL executor.
+func SequenceLockDeadline(ctx context.Context, now time.Time, timeout time.Duration) int64 {
+	d, _ := ctx.Value(sequenceLockBudgetKey{}).(*atomic.Int64)
+	if d == nil {
+		return 0
+	}
+	if timeout > 0 {
+		d.CompareAndSwap(0, now.Add(timeout).UnixNano())
+	}
+	return d.Load()
+}
+
 // ErrSeqProbeIdentityGone marks the tuple-probe failure whose root is the
 // identity no longer resolving in committed catalog state (a committed drop
 // without a committed recreation). The shared expiry decision retires such
