@@ -19,6 +19,7 @@ import (
 	"runtime"
 	"runtime/debug"
 	"sync"
+	"sync/atomic"
 	"unsafe"
 )
 
@@ -30,8 +31,9 @@ var (
 type step int
 
 type checker[T any, P ReusableObject[T]] struct {
-	enable bool
-	mu     struct {
+	enable  bool
+	tracked atomic.Bool
+	mu      struct {
 		sync.RWMutex
 		// we use uintptr as key, to check leak free in gc triggered.
 		// We cannot hold the *T in checker.
@@ -51,20 +53,12 @@ func newChecker[T any, P ReusableObject[T]](enable bool) *checker[T, P] {
 	return c
 }
 
-func (c *checker[T, P]) created(v P) {
-	if !enableChecker.Load() || !c.enable {
-		return
-	}
-
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	k := uintptr(unsafe.Pointer(v))
-	c.mu.m[k] = idle
-}
-
-func (c *checker[T, P]) got(v P) {
-	if !enableChecker.Load() || !c.enable {
-		return
+// got reports whether this is the first checked checkout of v. A sync.Pool
+// entry may have been created before checking was enabled.
+func (c *checker[T, P]) got(v P, fresh bool) bool {
+	enabled := checkerScopes.Load() > 0
+	if !c.enable || (!enabled && !c.tracked.Load()) {
+		return false
 	}
 
 	c.mu.Lock()
@@ -72,12 +66,14 @@ func (c *checker[T, P]) got(v P) {
 
 	k := uintptr(unsafe.Pointer(v))
 	s, ok := c.mu.m[k]
-	if !ok {
-		panic("missing status")
+	// Track every transition of a registered object, even between scopes.
+	if !ok && !enabled {
+		return false
 	}
-
-	switch s {
-	case inUse:
+	if !c.tracked.Load() {
+		c.tracked.Store(true)
+	}
+	if !fresh && ok && s == inUse {
 		panic(fmt.Sprintf("double got from pool for type: %T, %+v \n create by: <<<%s>>>\n",
 			v, v, c.mu.createStack[k]))
 	}
@@ -85,10 +81,12 @@ func (c *checker[T, P]) got(v P) {
 	if enableVerbose.Load() {
 		c.mu.createStack[k] = string(debug.Stack())
 	}
+	return !ok
 }
 
 func (c *checker[T, P]) free(v P) {
-	if !enableChecker.Load() || !c.enable {
+	// A checked checkout can outlive the scope that enabled checking.
+	if !c.tracked.Load() {
 		return
 	}
 
@@ -114,10 +112,6 @@ func (c *checker[T, P]) free(v P) {
 }
 
 func (c *checker[T, P]) gc(v P) {
-	if !enableChecker.Load() || !c.enable {
-		return
-	}
-
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
@@ -127,21 +121,19 @@ func (c *checker[T, P]) gc(v P) {
 		return
 	}
 
-	switch s {
-	// the v is marked in use, but v is release by gc
-	case inUse:
-		panic(fmt.Sprintf("missing free for type: %T, %+v \n create by: <<<%s>>>\n",
-			v, v, c.mu.createStack[k]))
-	}
-
+	createStack := c.mu.createStack[k]
 	delete(c.mu.m, k)
+	delete(c.mu.createStack, k)
+	delete(c.mu.lastFreeStack, k)
+	if s == inUse && checkerScopes.Load() > 0 {
+		panic(fmt.Sprintf("missing free for type: %T, %+v \n create by: <<<%s>>>\n",
+			v, v, createStack))
+	}
 }
 
 func RunReuseTests(fn func()) {
-	enableChecker.Store(true)
-	defer func() {
-		enableChecker.Store(false)
-	}()
+	checkerScopes.Add(1)
+	defer checkerScopes.Add(-1)
 	fn()
 	c := make(chan struct{})
 	func() {

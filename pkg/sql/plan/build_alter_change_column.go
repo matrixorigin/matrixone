@@ -65,12 +65,10 @@ func ChangeColumn(
 		return moerr.NewErrDupFieldName(ctx, newColName)
 	}
 
-	// CHANGE can move a referenced column or change its type even when
-	// it keeps the same name. Apply the same rule as MODIFY.
-	if err := checkColumnWithGeneratedDependency(ctx, tableDef, oldColName); err != nil {
-		return err
-	}
 	if newColName != oldColName {
+		if err := checkColumnWithGeneratedDependency(ctx, tableDef, oldColName); err != nil {
+			return err
+		}
 		if err := alterCtx.checkInlineCheckDependency(ctx, oCol); err != nil {
 			return err
 		}
@@ -92,7 +90,9 @@ func ChangeColumn(
 		return err
 	}
 
-	if oldColName != newColName {
+	if oldColName == newColName {
+		alterCtx.recordGeneratedInputChange(tableDef, oCol)
+	} else {
 		sqls, err := handleAlterRenameColumnWithPluginHooks(tableDef, oldColName, newColName)
 		if err != nil {
 			return err

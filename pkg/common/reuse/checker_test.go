@@ -24,9 +24,7 @@ func TestDoubleFree(t *testing.T) {
 	RunReuseTests(func() {
 		c := newChecker[person](true)
 		p := &person{}
-		c.created(p)
-
-		c.got(p)
+		assert.True(t, c.got(p, false))
 		c.free(p)
 
 		defer func() {
@@ -40,8 +38,7 @@ func TestLeakFree(t *testing.T) {
 	RunReuseTests(func() {
 		c := newChecker[person](true)
 		p := &person{}
-		c.created(p)
-		c.got(p)
+		assert.True(t, c.got(p, false))
 
 		defer func() {
 			assert.NotNil(t, recover())

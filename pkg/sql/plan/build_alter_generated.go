@@ -17,6 +17,7 @@ package plan
 import (
 	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 )
 
 // alterCopyPreservedGeneratedColumns identifies materialized values that can be
@@ -111,4 +112,55 @@ func alterCopyPreservedGeneratedColumns(old, target *TableDef, alterCtx *AlterTa
 		}
 	}
 	return result
+}
+
+// Track the input type used by the existing expression across all CHANGE
+// clauses. Later clauses can still inspect its dependencies via remapped ordinals.
+func (alterCtx *AlterTableContext) recordGeneratedInputChange(table *TableDef, previous *ColDef) {
+	current := FindColumn(table.Cols, previous.Name)
+	if sameInheritedColumnType(previous.Typ, current.Typ) {
+		return
+	}
+	for _, col := range table.Cols {
+		gen := col.GeneratedCol
+		if gen == nil || !exprReferencesColumn(gen.Expr, current.Name, table.Cols) {
+			continue
+		}
+		if alterCtx.generatedInputTypes == nil {
+			alterCtx.generatedInputTypes = make(map[*plan.GeneratedCol]map[string]plan.Type)
+		}
+		inputs := alterCtx.generatedInputTypes[gen]
+		if inputs == nil {
+			inputs = make(map[string]plan.Type)
+			alterCtx.generatedInputTypes[gen] = inputs
+		}
+		if _, ok := inputs[current.Name]; !ok {
+			inputs[current.Name] = previous.Typ
+		}
+	}
+}
+
+// Bind affected expressions from the same SQL and final schema that COPY
+// will use. Unchanged inputs retain their bound overloads.
+func (alterCtx *AlterTableContext) rebindGeneratedInputs(ctx CompilerContext, table *TableDef, create *tree.CreateTable) error {
+	for _, def := range create.Defs {
+		column, ok := def.(*tree.ColumnTableDef)
+		if !ok {
+			continue
+		}
+		col := FindColumn(table.Cols, column.Name.ColName())
+		for name, boundType := range alterCtx.generatedInputTypes[col.GeneratedCol] {
+			input := FindColumn(table.Cols, name)
+			if sameInheritedColumnType(boundType, input.Typ) {
+				continue
+			}
+			gen, err := buildGeneratedExpr(column, col.Typ, table.Cols, ctx.GetProcess(), nil)
+			if err != nil {
+				return err
+			}
+			col.GeneratedCol.Expr = gen.Expr
+			break
+		}
+	}
+	return nil
 }

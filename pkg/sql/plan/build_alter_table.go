@@ -299,6 +299,22 @@ func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext) (*Plan, er
 	if err := remapAlterCopyChecks(ctx, tableDef, copyTableDef, alterTableCtx.changColDefMap); err != nil {
 		return nil, err
 	}
+	// COPY executes this SQL with the ordinary-mode internal parser, regardless
+	// of the initiating session's SQL mode.
+	createTmpDdl, createStmt, err := constructCreateTableSQL(cctx, copyTableDef, snapshot, true, nil, true)
+	if err != nil {
+		return nil, err
+	}
+
+	defer createStmt.Free()
+	if len(alterTableCtx.generatedInputTypes) != 0 {
+		if err := alterTableCtx.rebindGeneratedInputs(cctx, copyTableDef, createStmt.(*tree.CreateTable)); err != nil {
+			return nil, err
+		}
+	}
+
+	alterTablePlan.CreateTmpTableSql = createTmpDdl
+
 	preservedGenerated := alterCopyPreservedGeneratedColumns(tableDef, copyTableDef, alterTableCtx)
 	if err = checkAlterCopyReferencedColumns(cctx, tableDef, copyTableDef, alterTableCtx, preservedGenerated); err != nil {
 		return nil, err
@@ -311,15 +327,6 @@ func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext) (*Plan, er
 	if err != nil {
 		return nil, err
 	}
-
-	// COPY executes this SQL with the ordinary-mode internal parser, regardless
-	// of the initiating session's SQL mode.
-	createTmpDdl, _, err := constructCreateTableSQL(cctx, copyTableDef, snapshot, true, nil, true)
-	if err != nil {
-		return nil, err
-	}
-
-	alterTablePlan.CreateTmpTableSql = createTmpDdl
 
 	opt := &plan.AlterCopyOpt{
 		SkipPkDedup:        skipPkDedup(tableDef, copyTableDef, alterTableCtx.alterColMap, preservedGenerated),
@@ -474,8 +481,9 @@ type AlterTableContext struct {
 	originTableName string
 	copyTableName   string
 	// key oldColId -> new ColDef
-	changColDefMap     map[uint64]*ColDef
-	redefinedGenerated map[uint64]bool
+	changColDefMap      map[uint64]*ColDef
+	redefinedGenerated  map[uint64]bool
+	generatedInputTypes map[*plan.GeneratedCol]map[string]plan.Type
 	// An inline CHECK can reference only its own column. Guard removal or
 	// rename before a later ADD can reuse that name.
 	inlineChecks map[string]*plan.CheckDef

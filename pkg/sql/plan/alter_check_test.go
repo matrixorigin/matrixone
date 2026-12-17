@@ -118,6 +118,31 @@ func TestRecoverLegacyDisabledChecks(t *testing.T) {
 	}
 }
 
+func TestRecoverLegacyChecksIgnoresForeignKeysAndUnrelatedColumns(t *testing.T) {
+	mock := NewMockOptimizer(false)
+	const ddl = "create table fk_foreign_key_checks4.child (b int, other int, " +
+		"constraint fk_check foreign key (b) references fk_foreign_key_checks4.parent (a))"
+	source := &plan.TableDef{
+		Name:      "child",
+		Createsql: ddl,
+		Cols:      []*plan.ColDef{{Name: "bcopy"}, {Name: "other", Typ: plan.Type{Id: int32(types.T_int32)}}},
+	}
+	for _, sql := range []string{ddl, "create table child clone /* CHECK (b > 0) */"} {
+		source.Createsql = sql
+		require.NoError(t, RecoverLegacyChecks(mock.CurrentContext(), source))
+		require.Empty(t, source.Checks)
+	}
+
+	// Recovery still binds a real inline CHECK with an unrelated historical
+	// column name. A missing column bearing the CHECK remains an error.
+	source.Createsql = "create table child (b int, other int check (other > 0))"
+	require.NoError(t, RecoverLegacyChecks(mock.CurrentContext(), source))
+	require.Len(t, source.Checks, 1)
+	source.Checks = nil
+	source.Createsql = "create table child (b int check (b > 0), other int)"
+	require.ErrorContains(t, RecoverLegacyChecks(mock.CurrentContext(), source), "legacy CHECK column 'b' does not exist")
+}
+
 func TestAlterCopyPreservesBoundCheckAndGenerated(t *testing.T) {
 	mock := NewMockOptimizer(false)
 	parse := func(t *testing.T, sql string) tree.Statement {
@@ -457,9 +482,10 @@ func TestAlterCopyAddColumnInlineCheck(t *testing.T) {
 func TestAlterCopyChangeDependencies(t *testing.T) {
 	for _, tc := range []struct {
 		source, alter string
+		refPos        int32
 	}{
-		{"x int, y int, g int as (x+1) stored", "change column x x int after y"},
-		{"e enum('a','b'), g varchar(8) as (e) stored", "change column e e enum('b','a')"},
+		{"x int, y int, g int as (x+1) stored", "change column x x int after y", 1},
+		{"e enum('a','b'), g varchar(8) as (e) stored", "change column e e enum('b','a')", 0},
 	} {
 		t.Run(tc.alter, func(t *testing.T) {
 			mock := NewMockOptimizer(false)
@@ -467,8 +493,17 @@ func TestAlterCopyChangeDependencies(t *testing.T) {
 			require.NoError(t, err)
 			mock.ctxt.tables[source.Name] = source
 			mock.ctxt.objects[source.Name] = &plan.ObjectRef{SchemaName: "tpch", ObjName: source.Name}
-			_, err = buildSingleStmt(mock, t, "alter table dependency_t "+tc.alter+", algorithm=copy")
-			require.ErrorContains(t, err, "generated column")
+			built, err := buildSingleStmt(mock, t, "alter table dependency_t "+tc.alter+", algorithm=copy")
+			require.NoError(t, err)
+			target := built.GetDdl().GetAlterTable().CopyTableDef
+			expr := FindColumn(target.Cols, "g").GeneratedCol.Expr
+			require.Equal(t, []int32{tc.refPos}, collectRefColPos(expr))
+			require.NoError(t, visitPlanExprTree(expr, func(node *plan.Expr) error {
+				if node.GetCol() != nil {
+					require.Equal(t, target.Cols[tc.refPos].Typ.Enumvalues, node.Typ.Enumvalues)
+				}
+				return nil
+			}))
 		})
 	}
 }

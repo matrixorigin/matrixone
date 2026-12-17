@@ -33,26 +33,7 @@ func newSyncPoolBased[T any, P ReusableObject[T]](
 	opts.adjust()
 	c := newChecker[T, P](opts.enableChecker)
 	return &syncPoolBased[T, P]{
-		pool: sync.Pool{
-			New: func() any {
-				v := new()
-
-				if enableChecker.Load() && c.enable {
-					c.created(v)
-					runtime.SetFinalizer(
-						v,
-						func(v P) {
-							if opts.gcRecover != nil {
-								defer opts.gcRecover()
-							}
-							c.gc(v)
-							opts.release(v)
-						})
-				}
-
-				return v
-			},
-		},
+		pool:  sync.Pool{New: func() any { return new() }},
 		reset: reset,
 		opts:  opts,
 		c:     c,
@@ -61,7 +42,16 @@ func newSyncPoolBased[T any, P ReusableObject[T]](
 
 func (p *syncPoolBased[T, P]) Alloc() P {
 	v := p.pool.Get().(P)
-	p.c.got(v)
+	if p.c.got(v, false) {
+		c, opts := p.c, p.opts
+		runtime.SetFinalizer(v, func(v P) {
+			if opts.gcRecover != nil {
+				defer opts.gcRecover()
+			}
+			c.gc(v)
+			opts.release(v)
+		})
+	}
 	return v
 }
 

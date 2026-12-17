@@ -119,36 +119,14 @@ func modifyColPosition(
 	pos *tree.ColumnPosition,
 ) error {
 	if pos != nil && pos.Typ != tree.ColumnPositionNone {
-		// Find old column position before removing
-		oldPos := int32(-1)
-		for i, col := range tableDef.Cols {
-			if sqlcompat.EqualFold(col.Name, oCol.Name) {
-				oldPos = int32(i)
-				break
-			}
-		}
-
-		// delete old column
-		tableDef.Cols = RemoveIf[*ColDef](tableDef.Cols, func(col *ColDef) bool {
-			return sqlcompat.EqualFold(col.Name, oCol.Name)
-		})
-		if oldPos >= 0 {
-			remapGeneratedColExprsAfterDrop(tableDef, oldPos)
-			// The replacement expression was also bound against the original order.
-			if gen := nCol.GeneratedCol; gen != nil {
-				shiftColPosInExpr(gen.Expr, oldPos+1, -1)
-			}
-		}
-
+		oldPos := slices.Index(tableDef.Cols, oCol)
+		tableDef.Cols = slices.Delete(tableDef.Cols, oldPos, oldPos+1)
 		targetPos, err := findPositionRelativeColumn(ctx, tableDef.Cols, pos)
 		if err != nil {
 			return err
 		}
-		tableDef.Cols = append(
-			tableDef.Cols[:targetPos],
-			append([]*ColDef{nCol}, tableDef.Cols[targetPos:]...)...,
-		)
-		remapGeneratedColExprsAfterInsert(tableDef, int32(targetPos))
+		tableDef.Cols = slices.Insert(tableDef.Cols, targetPos, nCol)
+		remapGeneratedColExprsAfterMove(tableDef, int32(oldPos), int32(targetPos))
 	} else {
 		for i, col := range tableDef.Cols {
 			if sqlcompat.EqualFold(col.Name, oCol.Name) {
