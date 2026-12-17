@@ -277,6 +277,20 @@ func TestLockserviceRemoteRPCErrorType(t *testing.T) {
 	}
 }
 
+func TestLockserviceInitialDialIsolation(t *testing.T) {
+	// Spare capacity catches accidental in-place appends to the shared config.
+	base := morpc.Config{BackendOptions: make([]morpc.BackendOption, 1, 4)}
+	base.BackendOptions[0] = morpc.WithBackendReadTimeout(time.Second)
+	c := &client{cfg: &base}
+	require.Len(t, c.normalClientConfig().BackendOptions, 1, "allocator default")
+	withInitialDialRetry(c)
+	normal := c.normalClientConfig()
+	require.Len(t, normal.BackendOptions, 2)
+	require.NotNil(t, normal.BackendOptions[1])
+	require.Nil(t, base.BackendOptions[:2][1])
+	require.Len(t, withBackendCreateWaitTimeout(base).BackendOptions, 1)
+}
+
 func TestLockserviceBackendCreateTimeoutPolicy(t *testing.T) {
 	normal := withBackendCreateQueueWaitTimeout(morpc.Config{
 		ClientOptions: []morpc.ClientOption{
