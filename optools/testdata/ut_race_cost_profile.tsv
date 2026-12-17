@@ -10,8 +10,8 @@
 # pkg/embed medians from main race runs 49520863199, 49521287932, 49640997220,
 # 49647048614 and 49653170705. Optional fourth field identifies the shared
 # fixture. Leave private clusters and tests that retire a fixture untagged.
-github.com/matrixorigin/matrixone/pkg/embed	TestAlterPreservesTableOwner	19020	dual-cn
-github.com/matrixorigin/matrixone/pkg/embed	TestAlterPreservesTableOwnerPrivileges	24470	dual-cn
+github.com/matrixorigin/matrixone/pkg/embed	TestAlterPreservesTableOwner	19020	single-cn
+github.com/matrixorigin/matrixone/pkg/embed	TestAlterPreservesTableOwnerPrivileges	24470	single-cn
 github.com/matrixorigin/matrixone/pkg/embed	TestAnalyzeParallelVisibilityAndFailure	18020	single-cn
 github.com/matrixorigin/matrixone/pkg/embed	TestAutoIncrementAfterHistoryGC	16160
 github.com/matrixorigin/matrixone/pkg/embed	TestBaseClusterOnlyStartOnce	11440	single-cn
@@ -94,7 +94,7 @@ github.com/matrixorigin/matrixone/pkg/embed	TestIcebergSQLEngineEmbeddedTypedRef
 github.com/matrixorigin/matrixone/pkg/embed	TestIdxcronQuotedTableRename	15110	single-cn
 github.com/matrixorigin/matrixone/pkg/embed	TestIndexUpdateIdentifierIsolation	7840	single-cn
 github.com/matrixorigin/matrixone/pkg/embed	TestIndexedEqualityPrunesDeleteMaintenance	24020	dual-cn
-github.com/matrixorigin/matrixone/pkg/embed	TestInternalExecutorImplicitShowGrants	12030
+github.com/matrixorigin/matrixone/pkg/embed	TestInternalExecutorImplicitShowGrants	12030	single-cn
 github.com/matrixorigin/matrixone/pkg/embed	TestIssue26465AlterCopyPreservesParentReference	1380	single-cn
 github.com/matrixorigin/matrixone/pkg/embed	TestIssue33109ReplaceCascadeSetNullRuntime	13420	single-cn
 github.com/matrixorigin/matrixone/pkg/embed	TestJSONLineOutfileLoadPreservesTextAndRejectsInvalidUTF8	1630	single-cn
@@ -105,8 +105,8 @@ github.com/matrixorigin/matrixone/pkg/embed	TestMetricBatchReceiptSQL	9950	singl
 github.com/matrixorigin/matrixone/pkg/embed	TestMetricReceiptRetirementAcrossCNs	11970
 github.com/matrixorigin/matrixone/pkg/embed	TestOutfileCSVRestoresStringAndBITValues	18940	single-cn
 github.com/matrixorigin/matrixone/pkg/embed	TestPitrRecoveryWindowMatchesRestore	18570	single-cn
-github.com/matrixorigin/matrixone/pkg/embed	TestPrefixInRowDependentScalarSQL	13700	dual-cn
-github.com/matrixorigin/matrixone/pkg/embed	TestPrefixInVarbinarySQL	12550	dual-cn
+github.com/matrixorigin/matrixone/pkg/embed	TestPrefixInRowDependentScalarSQL	13700	single-cn
+github.com/matrixorigin/matrixone/pkg/embed	TestPrefixInVarbinarySQL	12550	single-cn
 github.com/matrixorigin/matrixone/pkg/embed	TestPreparedAnalyzeOverMySQLProtocol	16240	single-cn
 github.com/matrixorigin/matrixone/pkg/embed	TestPreparedJsonDepthOverMySQLProtocol	11550	single-cn
 github.com/matrixorigin/matrixone/pkg/embed	TestPreparedSpecializedDomains	15180	single-cn
@@ -116,7 +116,7 @@ github.com/matrixorigin/matrixone/pkg/embed	TestPublicationAccountLockScopes	923
 github.com/matrixorigin/matrixone/pkg/embed	TestRedundantRelationalWorkSQL	2730	single-cn
 github.com/matrixorigin/matrixone/pkg/embed	TestRenameUserIdentity	14550	single-cn
 github.com/matrixorigin/matrixone/pkg/embed	TestRenameUserSerializesRoleNameClaim	12330	single-cn
-github.com/matrixorigin/matrixone/pkg/embed	TestRenameUserShowGrants	4210
+github.com/matrixorigin/matrixone/pkg/embed	TestRenameUserShowGrants	4210	single-cn
 github.com/matrixorigin/matrixone/pkg/embed	TestRestoreHistoricalIcebergCatalogPreservesAllocator	10140	single-cn
 github.com/matrixorigin/matrixone/pkg/embed	TestRestoredPickSurvivesOrdinaryReplacement	24610	single-cn
 github.com/matrixorigin/matrixone/pkg/embed	TestRetiredTransactionTracePreservesHistoricalArtifacts	14780
@@ -129,7 +129,7 @@ github.com/matrixorigin/matrixone/pkg/embed	TestSQLFileAccessPeerPersistence	247
 github.com/matrixorigin/matrixone/pkg/embed	TestSQLFileAccessTenantStageCDC	35850	single-cn
 github.com/matrixorigin/matrixone/pkg/embed	TestSQLTaskOwnershipUpgradeFromReleasedCatalog	27990
 github.com/matrixorigin/matrixone/pkg/embed	TestSharedBaseClusterCanWorkWithConcurrentCluster	21450
-github.com/matrixorigin/matrixone/pkg/embed	TestShowPitrPreservesTenantRouting	22740	dual-cn
+github.com/matrixorigin/matrixone/pkg/embed	TestShowPitrPreservesTenantRouting	22740	single-cn
 github.com/matrixorigin/matrixone/pkg/embed	TestShowPublicationsMissingAccountsSQL	24000	single-cn
 github.com/matrixorigin/matrixone/pkg/embed	TestSnapshotPublicationRestore	101000	single-cn
 github.com/matrixorigin/matrixone/pkg/embed	TestStartupQueryReadiness	15540
