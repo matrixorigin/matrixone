@@ -47,6 +47,7 @@ var ErrFlusherStopped = moerr.NewInternalErrorNoCtx("flusher stopped")
 const maxStalledCheckpointFlushAge = checkpointIntentOldAge
 
 type FlushCfg struct {
+	EarlyTableFlushCheck    time.Duration
 	ForceFlushTimeout       time.Duration
 	ForceFlushCheckInterval time.Duration
 	FlushInterval           time.Duration
@@ -134,8 +135,17 @@ func WithFlusherInterval(interval time.Duration) FlusherOption {
 	}
 }
 
+// WithEarlyTableFlushCheck enables one read-only completion check after the
+// first table flush request. Zero leaves the ordinary retry cadence unchanged.
+func WithEarlyTableFlushCheck(delay time.Duration) FlusherOption {
+	return func(flusher *flushImpl) {
+		flusher.earlyTableFlushCheck = delay
+	}
+}
+
 func WithFlusherCfg(cfg FlushCfg) FlusherOption {
 	return func(flusher *flushImpl) {
+		WithEarlyTableFlushCheck(cfg.EarlyTableFlushCheck)(flusher)
 		WithFlusherInterval(cfg.FlushInterval)(flusher)
 		WithFlusherCronPeriod(cfg.CronPeriod)(flusher)
 		WithFlusherForceTimeout(cfg.ForceFlushTimeout)(flusher)
@@ -320,11 +330,12 @@ func (f *flusher) Stop() {
 }
 
 type flushImpl struct {
-	mutableCfg     atomic.Pointer[FlushMutableCfg]
-	flushInterval  time.Duration
-	cronPeriod     time.Duration
-	flushLag       time.Duration
-	flushQueueSize int
+	earlyTableFlushCheck time.Duration
+	mutableCfg           atomic.Pointer[FlushMutableCfg]
+	flushInterval        time.Duration
+	cronPeriod           time.Duration
+	flushLag             time.Duration
+	flushQueueSize       int
 
 	sourcer            logtail.Collector
 	catalogCache       *catalog.Catalog
@@ -1009,6 +1020,7 @@ func (flusher *flushImpl) GetCfg() FlushCfg {
 	mCfg := flusher.mutableCfg.Load()
 	cfg.ForceFlushTimeout = mCfg.ForceFlushTimeout
 	cfg.ForceFlushCheckInterval = mCfg.ForceFlushCheckInterval
+	cfg.EarlyTableFlushCheck = flusher.earlyTableFlushCheck
 	cfg.FlushInterval = flusher.flushInterval
 	cfg.CronPeriod = flusher.cronPeriod
 	return cfg
@@ -1024,42 +1036,38 @@ func (flusher *flushImpl) FlushTable(
 		return moerr.NewInternalError(ctx, sarg)
 	}
 
-	makeRequest := func() *FlushRequest {
+	interval := flusher.mutableCfg.Load().ForceFlushCheckInterval
+	early := flusher.earlyTableFlushCheck
+	return util.RetryWithInterval(ctx, func() (bool, error) {
 		tree := flusher.sourcer.ScanInRangePruned(types.TS{}, ts)
 		tableTree := tree.GetTree().GetTable(tableID)
 		if tableTree == nil {
-			return nil
+			return true, nil
 		}
 
 		nTree := model.NewTree()
 		nTree.Tables[tableID] = tableTree
-		entry := logtail.NewDirtyTreeEntry(types.TS{}, ts, nTree)
 		request := &FlushRequest{
 			mode: flushRequestForce,
-			tree: entry,
+			tree: logtail.NewDirtyTreeEntry(types.TS{}, ts, nTree),
 		}
-		return request
-	}
-
-	op := func() (ok bool, err error) {
-		request := makeRequest()
-		if request == nil {
-			return true, nil
-		}
-		if _, err = flusher.flushRequestQ.Enqueue(request); err != nil {
+		if _, err := flusher.flushRequestQ.Enqueue(request); err != nil {
 			return true, err
 		}
-		return false, nil
-	}
-
-	cfg := flusher.mutableCfg.Load()
-
-	err = util.RetryWithInterval(
-		ctx,
-		op,
-		cfg.ForceFlushCheckInterval,
-	)
-	return
+		// RetryWithInterval starts its ticker before the first call. A slow
+		// flush still retries on the original ticks, never on this early check.
+		if early <= 0 || early >= interval {
+			return false, nil
+		}
+		select {
+		case <-ctx.Done():
+			return true, context.Cause(ctx)
+		case <-time.After(early):
+			early = 0
+			remaining := flusher.sourcer.ScanInRangePruned(types.TS{}, ts)
+			return remaining.GetTree().GetTable(tableID) == nil, nil
+		}
+	}, interval)
 }
 
 func (flusher *flushImpl) IsAllChangesFlushed(

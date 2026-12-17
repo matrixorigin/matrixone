@@ -4,7 +4,7 @@
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
 //
-//      http://www.apache.org/licenses/LICENSE-2.0
+//	http://www.apache.org/licenses/LICENSE-2.0
 //
 // Unless required by applicable law or agreed to in writing, software
 // distributed under the License is distributed on an "AS IS" BASIS,
@@ -18,15 +18,16 @@ import (
 	"context"
 
 	"github.com/matrixorigin/matrixone/pkg/bootstrap/versions"
-	"github.com/matrixorigin/matrixone/pkg/bootstrap/versions/v4_0_9"
+	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/matrixorigin/matrixone/pkg/util/sysview"
 )
 
-var Handler = &versionHandle{}
-
 type versionHandle struct{}
+
+var Handler = &versionHandle{}
 
 func (*versionHandle) Metadata() versions.Version {
 	return versions.Version{
@@ -34,21 +35,30 @@ func (*versionHandle) Metadata() versions.Version {
 		MinUpgradeVersion:       "4.0.9",
 		UpgradeCluster:          versions.No,
 		UpgradeTenant:           versions.Yes,
-		VersionOffset:           1,
+		VersionOffset:           2,
 		RequiredProtocolVersion: defines.MORPCVersion126,
 	}
 }
 
-func (*versionHandle) Prepare(ctx context.Context, txn executor.TxnExecutor, final bool) error {
-	return v4_0_9.Handler.Prepare(ctx, txn, final)
-}
-
-func (*versionHandle) HandleClusterUpgrade(context.Context, executor.TxnExecutor) error {
+func (*versionHandle) Prepare(_ context.Context, txn executor.TxnExecutor, _ bool) error {
+	txn.Use(catalog.MO_CATALOG)
 	return nil
 }
 
+func (*versionHandle) HandleClusterUpgrade(context.Context, executor.TxnExecutor) error { return nil }
+
 func (*versionHandle) HandleTenantUpgrade(_ context.Context, tenantID int32, txn executor.TxnExecutor) error {
+	hiveCatalogs := versions.UpgradeEntry{
+		Schema:    catalog.MO_CATALOG,
+		TableName: catalog.HiveCatalogs,
+		UpgType:   versions.CREATE_NEW_TABLE,
+		UpgSql:    catalog.HiveCatalogsDDL,
+		CheckFunc: func(txn executor.TxnExecutor, accountID uint32) (bool, error) {
+			return versions.CheckTableDefinition(txn, accountID, catalog.MO_CATALOG, catalog.HiveCatalogs)
+		},
+	}
 	for _, entry := range [...]versions.UpgradeEntry{
+		hiveCatalogs,
 		versions.InformationSchemaViewUpgradeEntry("STATISTICS", sysview.InformationSchemaStatisticsIndexOrderDDL, defines.MORPCVersion126),
 		versions.InformationSchemaViewUpgradeEntry("PROCESSLIST", sysview.InformationSchemaProcesslistWithIDDDL, defines.MORPCVersion126),
 	} {
@@ -59,6 +69,6 @@ func (*versionHandle) HandleTenantUpgrade(_ context.Context, tenantID int32, txn
 	return nil
 }
 
-func (*versionHandle) HandleCreateFrameworkDeps(txn executor.TxnExecutor) error {
-	return v4_0_9.Handler.HandleCreateFrameworkDeps(txn)
+func (*versionHandle) HandleCreateFrameworkDeps(executor.TxnExecutor) error {
+	return moerr.NewInternalErrorNoCtx("only v1.2.0 can initialize the upgrade framework")
 }

@@ -102,6 +102,33 @@ func (layout SpecialColumnLayout) Resolve(seqnum uint16) (uint16, bool) {
 	}
 }
 
+func (layout SpecialColumnLayout) IsSpecial(pos uint16) bool {
+	if pos == InvalidSpecialColumnPosition {
+		return false
+	}
+	return pos == layout.PhysicalAddr || pos == layout.CommitTS || pos == layout.Abort
+}
+
+// RemapSpecialColumnLayout translates metadata-slot positions in layout into
+// positional batch indices matching seqnums. Absent positions remain
+// InvalidSpecialColumnPosition.
+func RemapSpecialColumnLayout(layout SpecialColumnLayout, seqnums []uint16) SpecialColumnLayout {
+	remap := func(pos uint16) uint16 {
+		if pos == InvalidSpecialColumnPosition {
+			return InvalidSpecialColumnPosition
+		}
+		if idx := slices.Index(seqnums, pos); idx >= 0 {
+			return uint16(idx)
+		}
+		return InvalidSpecialColumnPosition
+	}
+	return SpecialColumnLayout{
+		PhysicalAddr: remap(layout.PhysicalAddr),
+		CommitTS:     remap(layout.CommitTS),
+		Abort:        remap(layout.Abort),
+	}
+}
+
 // ResolveSpecialColumnLayout resolves appendable special columns by their
 // format-defined positions and validates their types. This keeps old
 // commitTS-only objects readable while preventing a user TS/bool column from

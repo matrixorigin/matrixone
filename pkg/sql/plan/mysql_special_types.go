@@ -914,6 +914,19 @@ func (bc *BindContext) mysqlSpecialOrderTypeForExpr(expr *plan.Expr) *plan.Type 
 	return DeepCopyType(binding.mysqlSpecialOrderTypes[col.ColPos])
 }
 
+// A compound ORDER BY can decode a scalar key from the set output's display
+// value. Keep this lookup separate from consumers of retained storage identity:
+// materializing an extra column inside the set would change its equality tuple.
+func (bc *BindContext) compoundNumericOrderTypeForExpr(expr *plan.Expr) *plan.Type {
+	if bc.compoundOrderInputTag == 0 || expr == nil || !types.T(expr.Typ.Id).IsMySQLString() {
+		return nil
+	}
+	if col := expr.GetCol(); col != nil && col.RelPos == bc.compoundOrderInputTag {
+		return bc.mysqlSpecialOrderTypes[col.ColPos]
+	}
+	return nil
+}
+
 // mysqlSpecialGroupStorageSlotFor recovers the hidden storage-identity slot a
 // GroupBinder registered beside a visible ENUM/SET display group key. The
 // sibling is itself a group key of the same GROUP BY, so referencing it above
@@ -1248,7 +1261,7 @@ func (b *baseBinder) useStoredMySQLSpecialTypesForNumericContractWithProvenance(
 		if _, direct := storedMySQLSpecialTypeExpr(arg); direct {
 			continue
 		}
-		if b.ctx.mysqlSpecialOrderTypeForExpr(arg) != nil {
+		if b.ctx.mysqlSpecialOrderTypeForExpr(arg) != nil || b.ctx.compoundNumericOrderTypeForExpr(arg) != nil {
 			hasProvenanceCandidate = true
 			break
 		}
@@ -1312,12 +1325,18 @@ func (b *baseBinder) useStoredMySQLSpecialTypesForNumericContractWithProvenance(
 		if _, direct := storedMySQLSpecialTypeExpr(arg); direct {
 			continue
 		}
-		storageType := b.ctx.mysqlSpecialOrderTypeForExpr(arg)
-		if storageType == nil {
+		var recovered *plan.Expr
+		var err error
+		if storageType := b.ctx.compoundNumericOrderTypeForExpr(arg); storageType != nil {
+			if !mysqlSpecialNumericTypeReversible(storageType) {
+				continue
+			}
+			recovered, err = makeMySQLSpecialNumericValue(ctx, arg, storageType)
+		} else if b.ctx.mysqlSpecialOrderTypeForExpr(arg) != nil {
+			recovered, err = b.mysqlSpecialNumericOperand(ctx, arg)
+		} else {
 			continue
 		}
-
-		recovered, err := b.mysqlSpecialNumericOperand(ctx, arg)
 		if err != nil {
 			return nil, err
 		}
