@@ -13,9 +13,12 @@ for parameter markers before evaluation, including when a procedure borrows
 a DO from its parsed body.
 
 The catalog write preserves the definition bytes through its internal SQL literal.
-The SQL procedure interpreter borrows each parsed `DO` from the body parsed
-under its stored creation mode. The computation wrapper releases its own
-resources and the interpreter owns the body tree through the entire call.
+The SQL procedure interpreter borrows each parsed `DO` and quoted `PREPARE`
+from the body parsed under its stored creation mode. The interpreter owns
+the body tree throughout the call. A quoted `PREPARE` captures the owning
+connection's rewrite policy and binds its decoded SQL under the creation
+mode, which also applies when the handle is rebound. An open handle bound
+to a procedure's mode keeps the connection on the source CN until deallocation.
 The procedure statement follows the background executor's ordinary
 authorization and transaction path. Bare names can bind to procedure locals.
 User and system variable references use the owning connection. The next
@@ -49,8 +52,10 @@ no key preserve the existing session ID.
    migration even after consumption because raw history still contains its SET.
 4. The proxy verifies the target's principal and capabilities before replay
    and import. The CN restores typed values, an optional pending isolation
-   override, and the supported connection state. Initialization and each
-   replayed SET require a MySQL OK response before the final import. The
+   override, and the supported connection state. The destination CN keeps
+   ownership of its runtime filter limits. Internal preparation commits
+   before import restores the idle client's autocommit status. Initialization
+   and each replayed SET require a MySQL OK response before the final import. The
    proxy switches the tunnel only after a successful import. On failure it
    discards that target and keeps the source connection.
 

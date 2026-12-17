@@ -921,6 +921,11 @@ func (rt *Routine) migrateConnectionFromActionWithCapabilities(
 		if st.defaultDatabase != resp.DB || len(st.remapDb) != 0 {
 			return moerr.GetOkExpectedNotSafeToStartTransfer()
 		}
+		// A procedure's PREPARE owns its stored mode through reprepare.
+		// The replay contract carries SQL but cannot preserve that binding.
+		if st.storedSQLMode {
+			return moerr.GetOkExpectedNotSafeToStartTransfer()
+		}
 		// DO is reparsed on import. Even an unchanged inherited mode may
 		// differ on a fresh target, so raw SET replay is insufficient.
 		if _, ok := st.PrepareStmt.(*tree.Do); ok {

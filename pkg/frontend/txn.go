@@ -1632,6 +1632,20 @@ func (th *TxnHandler) initAutocommit(on bool) {
 	th.setAutocommitOffUnsafe()
 }
 
+// restoreIdleAutocommit publishes the session setting after internal migration
+// transactions finish. Create installs the transaction options for the next
+// client statement from that same setting.
+func (th *TxnHandler) restoreIdleAutocommit(on bool) {
+	th.mu.Lock()
+	defer th.mu.Unlock()
+	if on {
+		th.setAutocommitOnLocked()
+		return
+	}
+	clearBits(&th.optionBits, OPTION_BEGIN|OPTION_AUTOCOMMIT|OPTION_NOT_AUTOCOMMIT)
+	clearBits(&th.serverStatus, uint32(SERVER_STATUS_AUTOCOMMIT))
+}
+
 func (th *TxnHandler) setAutocommitOffUnsafe() {
 	clearBits(&th.optionBits, OPTION_AUTOCOMMIT)
 	clearBits(&th.serverStatus, uint32(SERVER_STATUS_AUTOCOMMIT))

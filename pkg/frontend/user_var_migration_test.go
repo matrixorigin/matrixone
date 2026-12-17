@@ -456,8 +456,8 @@ func TestSessionSystemVariableMigrationValidation(t *testing.T) {
 		RuntimeValue: plan2.MakePlan2StringConstExprWithType("forceOneCN=1"),
 	}})
 	require.NoError(t, err)
-	require.True(t, vars[0].runtimeValuePresent)
-	require.Equal(t, "forceOneCN=1", vars[0].runtimeValue)
+	require.Len(t, vars, 1)
+	require.Equal(t, "optimizer_hints", vars[0].name)
 	nextValue := plan2.MakePlan2StringConstExprWithType("READ-COMMITTED")
 	vars, err = decodeSessionSystemVars(context.Background(), []*query.MigrateSystemVariable{
 		{Name: "transaction_isolation", Value: value},

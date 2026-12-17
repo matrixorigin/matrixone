@@ -166,9 +166,10 @@ func (interpreter *Interpreter) executeSQL(stmt tree.Statement) (spResult, error
 	// executeSQL compiles persisted procedure body text, not CALL-site arguments.
 	savedBodyCtx := function.WithPersistedRadixBinding(interpreter.ctx, !interpreter.radixMagnitude)
 	var input = UserInput{sql: interpreter.GetStatementString(stmt), procedureStatement: true}
-	if _, ok := stmt.(*tree.Do); ok {
-		// Borrow the parsed expression, including quoted names and literal
-		// bytes from the stored creation mode. SQL text is for recording.
+	switch stmt.(type) {
+	case *tree.Do, *tree.PrepareString:
+		// Borrow the stored-mode AST. The formatted PREPARE is for
+		// recording only: its decoded payload has no outer quotes.
 		input.stmt = stmt
 		input.parserSQLMode = interpreter.bodySQLMode
 		input.useParserSQLMode = true

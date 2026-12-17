@@ -429,7 +429,7 @@ func (cwft *TxnComputationWrapper) Compile(any any, fill func(*batch.Batch, *per
 		}
 		if preparedExprRetry != nil {
 			bindingCtx := function.WithNoUnsignedSubtraction(
-				execCtx.reqCtx, mysql.HasSQLMode(sessionSQLMode(cwft.ses), "NO_UNSIGNED_SUBTRACTION"))
+				execCtx.reqCtx, mysql.HasSQLMode(preparedBindingSQLMode(execCtx.reqCtx, cwft.ses), "NO_UNSIGNED_SUBTRACTION"))
 			bindingCtx = function.WithDivPrecisionIncrement(
 				bindingCtx, sessionDivPrecisionIncrement(cwft.ses))
 			runtimePlan, _, specializationErr := plan2.FillValuesOfParamsInPlanWithSpecialization(
@@ -632,7 +632,7 @@ func (cwft *TxnComputationWrapper) Compile(any any, fill func(*batch.Batch, *per
 			// retComp
 			cwft.proc.ReplaceTopCtx(execCtx.reqCtx)
 			retComp.SetGroupConcatMaxLenFloor(cwft.preparedStmt.groupConcatMaxLenFloor)
-			retComp.SetBuildPlanFunc(preparedExecutionBuildPlanFunc(
+			build := preparedExecutionBuildPlanFunc(
 				cwft.ses,
 				cwft.stmt,
 				execCtx.input.isPreparedExpr(),
@@ -641,7 +641,11 @@ func (cwft *TxnComputationWrapper) Compile(any any, fill func(*batch.Batch, *per
 				true,
 				nil,
 				&cwft.preparedStmt.legacyRadixBinding,
-			))
+			)
+			if cwft.preparedStmt.storedSQLMode {
+				build = withPreparedRetrySQLMode(cwft.ses, cwft.preparedStmt.schedulingSQLMode, build)
+			}
+			retComp.SetBuildPlanFunc(build)
 			retComp.SetPlanGenerationReused(cwft.planGenerationReused)
 			// originSQL is the prepared statement text here; the wrapper carries
 			// the outer EXECUTE fragment, which cannot contain the inner hint.
@@ -1481,6 +1485,11 @@ func initExecuteStmtParamWithResolverInSession(
 	}
 	previousGroupConcatMaxLenFloor := prepareStmt.groupConcatMaxLenFloor
 	currentSQLMode := sessionSQLMode(owner)
+	if prepareStmt.storedSQLMode {
+		currentSQLMode = prepareStmt.schedulingSQLMode
+		defer execCtx.bindPreparedSQLMode(currentSQLMode)()
+		reqCtx = execCtx.reqCtx
+	}
 	currentNativeMode := mysql.HasMatrixOneNativeSQLMode(currentSQLMode)
 	currentOnlyFullGroupBy := mysql.HasSQLMode(currentSQLMode, "ONLY_FULL_GROUP_BY")
 	currentBoolSumAvg := mysql.HasEnableBoolSumAvgSQLMode(currentSQLMode)
@@ -3258,10 +3267,21 @@ func createCompile(
 		return
 	}
 	forcePrepare := execCtx.input.isPreparedExpr()
-	retCompile.SetBuildPlanFunc(preparedExecutionBuildPlanFunc(
-		ses, stmt, forcePrepare, preparedRetry, databaseName, usePreparedDatabase, executionIntent, preparedRadixBinding))
+	mode, hasMode := execCtx.reqCtx.Value(preparedSQLModeKey{}).(string)
+	if cw, ok := execCtx.cw.(*TxnComputationWrapper); ok && cw.preparedStmt != nil && cw.preparedStmt.storedSQLMode {
+		mode, hasMode = cw.preparedStmt.schedulingSQLMode, true
+	}
+	planBuilder := func(intent *plan2.ExecutionIntent) func(context.Context) (*plan2.Plan, error) {
+		build := preparedExecutionBuildPlanFunc(
+			ses, stmt, forcePrepare, preparedRetry, databaseName, usePreparedDatabase, intent, preparedRadixBinding)
+		if hasMode {
+			build = withPreparedRetrySQLMode(ses, mode, build)
+		}
+		return build
+	}
+	retCompile.SetBuildPlanFunc(planBuilder(executionIntent))
 	if executionIntent != nil {
-		buildSafe := preparedExecutionBuildPlanFunc(ses, stmt, forcePrepare, preparedRetry, databaseName, usePreparedDatabase, nil, preparedRadixBinding)
+		buildSafe := planBuilder(nil)
 		retCompile.SetBuildFallbackPlanFunc(func(ctx context.Context) (*plan2.Plan, error) {
 			var safe *plan2.Plan
 			if err := execCtx.withRootSQL(schedulingSQL, func() (err error) {
@@ -3358,7 +3378,7 @@ func buildPlanForCompileRetry(
 	compilerContext.SetContext(plan2.WithJSONMergeWarningOrigin(planningContext, plan2.JSONMergeWarningInternalReprepare))
 	defer compilerContext.SetContext(originalContext)
 	if ses != nil {
-		ctx = function.WithNoUnsignedSubtraction(ctx, mysql.HasSQLMode(sessionSQLMode(ses), "NO_UNSIGNED_SUBTRACTION"))
+		ctx = function.WithNoUnsignedSubtraction(ctx, mysql.HasSQLMode(preparedBindingSQLMode(ctx, ses), "NO_UNSIGNED_SUBTRACTION"))
 		ctx = function.WithDivPrecisionIncrement(ctx, sessionDivPrecisionIncrement(ses))
 	}
 	if preparedRetry != nil && preparedRetry.bindings != nil && !forcePrepare {
@@ -3446,6 +3466,17 @@ func buildPlanForCompileRetry(
 		return nil, moerr.NewInternalError(ctx, "prepared query retry has no source bindings")
 	}
 	return retryPlan, nil
+}
+
+func withPreparedRetrySQLMode(
+	ses FeSession,
+	mode string,
+	build func(context.Context) (*plan2.Plan, error),
+) func(context.Context) (*plan2.Plan, error) {
+	return func(ctx context.Context) (*plan2.Plan, error) {
+		defer ses.GetTxnCompileCtx().execCtx.bindPreparedSQLMode(mode)()
+		return build(context.WithValue(ctx, preparedSQLModeKey{}, mode))
+	}
 }
 
 func preparedExecutionBuildPlanFunc(

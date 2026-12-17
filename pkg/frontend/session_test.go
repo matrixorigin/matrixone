@@ -1175,13 +1175,16 @@ func TestSession_Migrate(t *testing.T) {
 		require.NoError(t, err)
 		require.False(t, target.hasUnreplayableMigrationSystemVars())
 
-		for name, expected := range map[string]interface{}{
-			"runtime_filter_limit_in":           int64(77),
-			"runtime_filter_limit_bloom_filter": int64(88),
+		for name, expected := range map[string]int64{
+			"runtime_filter_limit_in":           77,
+			"runtime_filter_limit_bloom_filter": 88,
 		} {
-			value, ok := targetRuntime.GetGlobalVariables(name)
-			require.True(t, ok, name)
+			value, err := target.GetSessionSysVar(name)
+			require.NoError(t, err)
 			require.Equal(t, expected, value, name)
+			shared, ok := targetRuntime.GetGlobalVariables(name)
+			require.True(t, ok, name)
+			require.Equal(t, "migration-side-effect-sentinel", shared, name)
 		}
 		optimizerHint, err := target.GetSessionSysVar("optimizer_hints")
 		require.NoError(t, err)
@@ -1198,6 +1201,65 @@ func TestSession_Migrate(t *testing.T) {
 		require.Equal(t, int8(0), enablePrivilegeCache)
 		require.False(t, target.GetPrivilegeCache().has(objectTypeTable, privilegeLevelStar, "d1", "t1", PrivilegeTypeSelect))
 		require.False(t, target.GetPrivilegeCache().has(objectTypeTable, privilegeLevelDatabaseStar, "d1", "", PrivilegeTypeSelect))
+	})
+
+	t.Run("runtime filter limits stay local to migration", func(t *testing.T) {
+		for _, test := range []struct {
+			name       string
+			legacySET  bool
+			badPrepare bool
+		}{
+			{name: "typed import"},
+			{name: "typed import with failed PREPARE", badPrepare: true},
+			{name: "legacy SET replay", legacySET: true},
+		} {
+			t.Run(test.name, func(t *testing.T) {
+				bh := &backgroundExecTest{}
+				bh.init()
+				stub := gostub.StubFunc(&NewBackgroundExec, bh)
+				t.Cleanup(stub.Reset)
+
+				runtime.SetupServiceBasedRuntime(sid, runtime.DefaultRuntime())
+				targetRuntime := runtime.ServiceRuntime(sid)
+				targetRuntime.SetGlobalVariables(runtime.MOProtocolVersion, defines.MORPCLatestVersion)
+				InitServerLevelVars(sid)
+				SetSessionAlloc(sid, NewSessionAllocator(&config.ParameterUnit{SV: sv}))
+				target := genSession(gomock.NewController(t), "d1", nil)
+				t.Cleanup(target.Close)
+				targetRuntime.SetGlobalVariables("runtime_filter_limit_in", int64(60))
+				targetRuntime.SetGlobalVariables("runtime_filter_limit_bloom_filter", int64(6000))
+				req := &query.MigrateConnToRequest{Principal: principal, DB: "d1", LastInsertIDExported: true}
+				if test.legacySET {
+					req.SetVarStmts = []string{"SET SESSION runtime_filter_limit_in=77, SESSION runtime_filter_limit_bloom_filter=88"}
+				} else {
+					req.SystemVariablesExported = true
+					req.SystemVariables = []*query.MigrateSystemVariable{
+						{Name: "runtime_filter_limit_in", Value: plan2.MakePlan2Int64ConstExprWithType(77), RuntimeValue: plan2.MakePlan2Int64ConstExprWithType(30)},
+						{Name: "runtime_filter_limit_bloom_filter", Value: plan2.MakePlan2Int64ConstExprWithType(88), RuntimeValue: plan2.MakePlan2Int64ConstExprWithType(3000)},
+					}
+				}
+				if test.badPrepare {
+					req.PrepareStmts = []*query.PrepareStmt{{Name: "bad", SQL: "do ("}}
+				}
+				err := Migrate(t.Context(), target, req)
+				if test.badPrepare {
+					require.Error(t, err)
+				} else {
+					require.NoError(t, err)
+				}
+				// Both values have been restored even when the subsequent PREPARE fails.
+				in, err := target.GetSessionSysVar("runtime_filter_limit_in")
+				require.NoError(t, err)
+				require.Equal(t, int64(77), in)
+				bloom, err := target.GetSessionSysVar("runtime_filter_limit_bloom_filter")
+				require.NoError(t, err)
+				require.Equal(t, int64(88), bloom)
+				require.Equal(t, int32(60), plan2.GetInFilterCardLimit(sid))
+				sharedBloom, ok := targetRuntime.GetGlobalVariables("runtime_filter_limit_bloom_filter")
+				require.True(t, ok)
+				require.Equal(t, int64(6000), sharedBloom)
+			})
+		}
 	})
 
 	t.Run("typed system variables invalidate privilege cache after toggle-back", func(t *testing.T) {
@@ -1298,7 +1360,7 @@ func TestSession_Migrate(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, int8(0), autocommit)
 		require.False(t, target.GetTxnHandler().OptionBitsIsSet(OPTION_AUTOCOMMIT))
-		require.True(t, target.GetTxnHandler().OptionBitsIsSet(OPTION_NOT_AUTOCOMMIT))
+		require.False(t, target.GetTxnHandler().InMultiStmtTransactionMode())
 		require.Equal(t, uint16(0), target.GetTxnHandler().GetServerStatus()&SERVER_STATUS_AUTOCOMMIT)
 	})
 

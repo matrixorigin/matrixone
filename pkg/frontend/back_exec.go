@@ -591,7 +591,11 @@ func doComQueryInBack(
 			                     <- has active transaction
 		*/
 		if backSes.GetTxnHandler().InActiveTxn() {
-			err = canExecuteStatementInUncommittedTransaction(execCtx.reqCtx, backSes, stmt)
+			admissionCtx := execCtx.reqCtx
+			if input.procedureStatement && input.useParserSQLMode && IsPrepareStatement(stmt) {
+				admissionCtx = context.WithValue(admissionCtx, preparedSQLModeKey{}, input.parserSQLMode)
+			}
+			err = canExecuteStatementInUncommittedTransaction(admissionCtx, backSes, stmt)
 			if err != nil {
 				return err
 			}

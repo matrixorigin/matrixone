@@ -939,4 +939,83 @@ func TestPreparedDoMigrationInheritedMode(t *testing.T) {
 	_, err = scalarSQLRequest(t, target, targetWire, COM_STMT_EXECUTE, payload)
 	require.NoError(t, err)
 	requireScalarText(t, scalarSQL(t, target, targetWire, "select hex(@x)"), "610A62")
+
+	for _, test := range []struct {
+		name       string
+		autocommit bool
+		withHandle bool
+	}{
+		{name: "autocommit off with handle", withHandle: true},
+		{name: "autocommit off without handle"},
+		{name: "autocommit on with handle", autocommit: true, withHandle: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			source, wire := newScalarSQLTestSession(t, 51)
+			initSession(source, "")
+			if test.withHandle {
+				_, err := scalarSQLRequest(t, source, wire, COM_STMT_PREPARE, []byte("DO 1"))
+				require.NoError(t, err)
+			}
+			wantValue, wantStatus := int8(1), uint16(SERVER_STATUS_AUTOCOMMIT)
+			if !test.autocommit {
+				scalarSQL(t, source, wire, "SET SESSION autocommit=0")
+				wantValue, wantStatus = 0, 0
+			}
+			source.GetTxnCompileCtx().SetExecCtx(nil)
+			sourceHandler := source.GetTxnHandler()
+			require.False(t, sourceHandler.InActiveTxn())
+			require.Equal(t, wantStatus, sourceHandler.GetServerStatus()&SERVER_STATUS_AUTOCOMMIT)
+			require.NoError(t, sourceHandler.setNextTxnIsolation(ctx, txn.TxnIsolation_RC, false))
+			source.markMigrationSystemVarReplayable(migrationNextTxnIsolationKey, false)
+			routine := &Routine{mc: newMigrateController()}
+			routine.setSession(source)
+			var snapshot query.MigrateConnFromResponse
+			require.NoError(t, routine.migrateConnectionFrom(&snapshot))
+			require.True(t, snapshot.SystemVariablesExported)
+			require.True(t, snapshot.UserDefinedVarsExported)
+			if test.withHandle {
+				require.Len(t, snapshot.PrepareStmts, 1)
+			} else {
+				require.Empty(t, snapshot.PrepareStmts)
+			}
+
+			target, targetWire := newScalarSQLTestSession(t, 52)
+			initSession(target, "")
+			require.NoError(t, Migrate(ctx, target, &query.MigrateConnToRequest{
+				DB: snapshot.DB, Principal: snapshot.Principal, LastInsertIDExported: true,
+				SystemVariablesExported: true, SystemVariables: snapshot.SystemVariables,
+				SystemVariablesReplayable: snapshot.SystemVariablesReplayable,
+				UserDefinedVarsExported:   true, UserDefinedVars: snapshot.UserDefinedVars,
+				UserDefinedVarsReplayable: snapshot.UserDefinedVarsReplayable,
+				PrepareStmts:              snapshot.PrepareStmts,
+			}))
+			value, err := target.GetSessionSysVar("autocommit")
+			require.NoError(t, err)
+			require.Equal(t, wantValue, value)
+			handler := target.GetTxnHandler()
+			require.False(t, handler.InActiveTxn())
+			require.False(t, handler.InMultiStmtTransactionMode())
+			require.Equal(t, wantStatus, handler.GetServerStatus()&SERVER_STATUS_AUTOCOMMIT)
+			isolation, pending := handler.nextTxnIsolationSnapshot()
+			require.True(t, pending)
+			require.Equal(t, txn.TxnIsolation_RC, isolation)
+
+			ec := &ExecCtx{reqCtx: ctx, ses: target}
+			defer ec.Close()
+			resp, err := ExecRequest(target, ec, &Request{cmd: COM_PING, data: []byte{}})
+			require.NoError(t, err)
+			require.NotNil(t, resp)
+			require.Equal(t, OkResponse, resp.category)
+			require.Equal(t, wantStatus, resp.GetStatus()&SERVER_STATUS_AUTOCOMMIT)
+
+			if !test.autocommit {
+				requireScalarText(t, scalarSQL(t, target, targetWire, "SELECT 1"), "1")
+				require.True(t, handler.InActiveTxn())
+				require.True(t, handler.InMultiStmtTransactionMode())
+				_, pending := handler.nextTxnIsolationSnapshot()
+				require.False(t, pending)
+				scalarSQL(t, target, targetWire, "ROLLBACK")
+			}
+		})
+	}
 }

@@ -253,6 +253,49 @@ func TestDoExecutionScope(t *testing.T) {
 		require.NoError(t, conn.QueryRowContext(ctx, "select hex(@v)").Scan(&hex))
 		require.Equal(t, "615C62", hex)
 	})
+	t.Run("procedure string PREPARE uses the stored SQL mode", func(t *testing.T) {
+		exec(t, "use do_b")
+		var mode string
+		require.NoError(t, conn.QueryRowContext(ctx, "select @@session.sql_mode").Scan(&mode))
+		defer func() {
+			_, err := conn.ExecContext(ctx, "set session sql_mode = ?", mode)
+			require.NoError(t, err)
+		}()
+		exec(t, "SET SESSION sql_mode='NO_BACKSLASH_ESCAPES'")
+		exec(t, "SET @v = 'before'")
+		exec(t, `CREATE PROCEDURE p_mode() 'begin prepare pd from ''do @v := ''''x\''''''; execute pd; deallocate prepare pd; end'`)
+		exec(t, "CALL p_mode()")
+		var hex string
+		require.NoError(t, conn.QueryRowContext(ctx, "SELECT HEX(@v)").Scan(&hex))
+		require.Equal(t, "785C", hex)
+
+		exec(t, "SET SESSION sql_mode=''")
+		exec(t, "SET @v = 'before'")
+		exec(t, "CALL p_mode()")
+		require.NoError(t, conn.QueryRowContext(ctx, "SELECT HEX(@v)").Scan(&hex))
+		require.Equal(t, "785C", hex)
+
+		exec(t, "CREATE TABLE mode_columns(`a-1` INT)")
+		exec(t, "INSERT INTO mode_columns VALUES (42)")
+		exec(t, "SET SESSION sql_mode='ANSI_QUOTES'")
+		exec(t, `CREATE PROCEDURE p_ansi() 'begin prepare pd_ansi from ''do @v := (select "a-1" from mode_columns)''; execute pd_ansi; end'`)
+		exec(t, "SET SESSION sql_mode=''")
+		exec(t, "CALL p_ansi()")
+		var value int
+		require.NoError(t, conn.QueryRowContext(ctx, "SELECT @v").Scan(&value))
+		require.Equal(t, 42, value)
+		exec(t, "SET SESSION sql_mode='ANSI_QUOTES'")
+		export(t, connID, false) // The wire snapshot cannot transfer the stored mode binding.
+		exec(t, "SET SESSION sql_mode=''")
+
+		// Force the retained handle to rebind after its procedure has returned.
+		exec(t, "ALTER TABLE mode_columns ADD COLUMN extra INT")
+		exec(t, "UPDATE mode_columns SET `a-1`=43")
+		exec(t, "EXECUTE pd_ansi")
+		exec(t, "DEALLOCATE PREPARE pd_ansi")
+		require.NoError(t, conn.QueryRowContext(ctx, "SELECT @v").Scan(&value))
+		require.Equal(t, 43, value)
+	})
 	t.Run("procedure last insert ID", func(t *testing.T) {
 		exec(t, "use do_b")
 		exec(t, "create table last_id(id int auto_increment primary key) auto_increment=47")

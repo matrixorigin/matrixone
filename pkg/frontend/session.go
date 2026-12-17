@@ -1491,18 +1491,6 @@ func (ses *Session) sqlModeHasHighNotPrecedence() bool {
 	return ok && has
 }
 
-func (ses *Session) sqlModeHasNoUnsignedSubtraction() bool {
-	if ses == nil {
-		return false
-	}
-	value, err := ses.GetSessionSysVar("sql_mode")
-	if err != nil {
-		return false
-	}
-	mode, ok := value.(string)
-	return ok && mysql.HasSQLMode(mode, "NO_UNSIGNED_SUBTRACTION")
-}
-
 func (ses *Session) currentDivPrecisionIncrement() int64 {
 	return int64(sessionDivPrecisionIncrement(ses))
 }
@@ -4860,12 +4848,6 @@ func Migrate(ctx context.Context, ses *Session, req *query.MigrateConnToRequest)
 		ses.installUserDefinedVars(userVars)
 	}
 	if req.SystemVariablesExported {
-		migrationExecCtx := &ExecCtx{
-			reqCtx:      migrationCtx,
-			inMigration: true,
-			ses:         ses,
-		}
-		defer migrationExecCtx.Close()
 		for _, variable := range systemVars {
 			if variable.nextTransaction {
 				isolation, err := txnIsolationFromSystemValue(migrationCtx, variable.value)
@@ -4883,39 +4865,11 @@ func Migrate(ctx context.Context, ses *Session, req *query.MigrateConnToRequest)
 					migrationNextTxnIsolationKey, false)
 				continue
 			}
-			var oldAutocommit interface{}
-			if variable.name == "autocommit" {
-				oldAutocommit, err = ses.GetSessionSysVar(variable.name)
-				if err != nil {
-					return moerr.AttachCause(migrationCtx, err)
-				}
-			}
 			if err := ses.restoreSessionSysVar(migrationCtx, variable.name, variable.value); err != nil {
 				return moerr.AttachCause(migrationCtx, err)
 			}
 			ses.markMigrationSystemVarReplayable(variable.name, req.SystemVariablesReplayable)
-			if variable.name == "autocommit" {
-				oldValue, err := valueIsBoolTrue(oldAutocommit)
-				if err != nil {
-					return moerr.AttachCause(migrationCtx, err)
-				}
-				newValue, err := valueIsBoolTrue(variable.value)
-				if err != nil {
-					return moerr.AttachCause(migrationCtx, err)
-				}
-				txnHandler := ses.GetTxnHandler()
-				if txnHandler == nil {
-					return moerr.NewInternalError(migrationCtx, "transaction handler is not initialized")
-				}
-				if err := txnHandler.SetAutocommit(migrationExecCtx, oldValue, newValue); err != nil {
-					return moerr.AttachCause(migrationCtx, err)
-				}
-			}
-			if variable.runtimeValuePresent {
-				ses.applySessionSysVarSideEffects(variable.name, variable.runtimeValue)
-			} else {
-				ses.applySessionSysVarSideEffects(variable.name, variable.value)
-			}
+			ses.applySessionSysVarSideEffects(variable.name, variable.value)
 			// The typed snapshot carries only the final value. Invalidate for
 			// both cache-control variables so a source toggle (0->1 or 1->0)
 			// cannot leave stale target entries after migration.
@@ -4971,13 +4925,18 @@ func Migrate(ctx context.Context, ses *Session, req *query.MigrateConnToRequest)
 	if cause := context.Cause(migrationCtx); cause != nil {
 		return cause
 	}
+	// Internal statements commit their work under forced autocommit. Restore
+	// the idle client's masks before a command such as PING reads them.
+	autocommit, err := autocommitValue(ses)
+	if err != nil {
+		return moerr.AttachCause(migrationCtx, err)
+	}
+	ses.GetTxnHandler().restoreIdleAutocommit(autocommit)
 	return nil
 }
 
 func (ses *Session) applySessionSysVarSideEffects(name string, value interface{}) {
 	switch strings.ToLower(name) {
-	case "runtime_filter_limit_in", "runtime_filter_limit_bloom_filter":
-		moruntime.ServiceRuntime(ses.service).SetGlobalVariables(strings.ToLower(name), value)
 	case "disable_agg_statement":
 		boolVal := InitSystemVariableBoolType("_")
 		ses.disableAgg = boolVal.IsTrue(value)

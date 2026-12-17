@@ -385,7 +385,7 @@ func preparedSQLCanBeExecutedInUncommittedTransaction(
 	if err != nil {
 		v = int64(1)
 	}
-	preStmt, err := mysql.ParseOneWithSQLMode(ctx, sql, v.(int64), sessionSQLModeForParser(parserSes))
+	preStmt, err := mysql.ParseOneWithSQLMode(ctx, sql, v.(int64), preparedBindingSQLMode(ctx, parserSes))
 	if err != nil {
 		// Transaction admission parses PREPARE text before the normal prepare
 		// path. Preserve its ER_PARSE_ERROR contract at this earlier boundary.

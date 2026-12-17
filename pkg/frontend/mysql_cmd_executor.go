@@ -46,6 +46,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/common/pubsub"
+	"github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
 	commonutil "github.com/matrixorigin/matrixone/pkg/common/util"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
@@ -1736,7 +1737,9 @@ func doSetVar(
 			}
 			return
 		}
-		mark(assign.Name, replayable)
+		// Proxy raw replay runs SET as SQL on the destination. A setting
+		// with a CN-wide side effect must travel as typed session state.
+		mark(assign.Name, replayable && !hasMigrationRuntimeSideEffect(assign.Name))
 	}
 
 	applyAssignment := func(item evaluatedAssignment) error {
@@ -1854,18 +1857,15 @@ func doSetVar(
 			if err != nil {
 				return err
 			}
-		} else if assign.System && name == "runtime_filter_limit_in" {
+		} else if assign.System && (name == "runtime_filter_limit_in" || name == "runtime_filter_limit_bloom_filter") {
 			err = setVarFunc(assign.Global, name, value)
 			if err != nil {
 				return err
 			}
-			ses.applySessionSysVarSideEffects(name, value)
-		} else if assign.System && name == "runtime_filter_limit_bloom_filter" {
-			err = setVarFunc(assign.Global, name, value)
-			if err != nil {
-				return err
+			// Legacy migration replay restores only the connection's value.
+			if !execCtx.inMigration {
+				runtime.ServiceRuntime(ses.service).SetGlobalVariables(name, value)
 			}
-			ses.applySessionSysVarSideEffects(name, value)
 		} else if assign.System && name == "disable_agg_statement" {
 			err = setVarFunc(assign.Global, name, value)
 			if err != nil {
@@ -2077,6 +2077,12 @@ func handleSetTransaction(ses *Session, execCtx *ExecCtx, stmt *tree.SetTransact
 
 func executeDo(ses *Session, execCtx *ExecCtx, stmt *tree.Do) error {
 	prepared := preparedSetExpression(execCtx)
+	if prepared {
+		handle := execCtx.cw.(*TxnComputationWrapper).preparedStmt
+		if handle != nil && handle.storedSQLMode {
+			defer execCtx.bindPreparedSQLMode(handle.schedulingSQLMode)()
+		}
+	}
 	if !prepared && doHasParameterMarkers(stmt) {
 		return moerr.NewParseError(execCtx.reqCtx, "parameter markers are only allowed in prepared statements")
 	}
@@ -3156,14 +3162,22 @@ func capturePreparedOwnerPolicy(execCtx *ExecCtx, owner *Session) (bool, func(),
 	}, nil
 }
 
+func prepareSQLMode(execCtx *ExecCtx, owner *Session) string {
+	if execCtx.input != nil && execCtx.input.useParserSQLMode {
+		return execCtx.input.parserSQLMode
+	}
+	return sessionSQLModeForParser(owner)
+}
+
 func doPrepareStringWithParamTypes(owner *Session, executionSes FeSession, execCtx *ExecCtx, st *tree.PrepareString, paramTypes []byte) (*PrepareStmt, error) {
 	capturedNow, restore, err := capturePreparedOwnerPolicy(execCtx, owner)
 	if err != nil {
 		return nil, err
 	}
 	defer restore()
+	sqlMode := prepareSQLMode(execCtx, owner)
 	nonuser := executionSes.GetStmtProfile().GetSqlSourceType() == constant.CloudNoUserSql ||
-		statementSQLSource(st.Sql, sessionSQLModeForParser(owner)) == constant.CloudNoUserSql
+		statementSQLSource(st.Sql, sqlMode) == constant.CloudNoUserSql
 	var rewritten string
 	var innerStmt tree.Statement
 	var remapDb map[string]string
@@ -3171,7 +3185,7 @@ func doPrepareStringWithParamTypes(owner *Session, executionSes FeSession, execC
 		// A materialized outer hint does not exist on this producer. Apply the
 		// actual owner snapshot to the raw inner SQL, including mandatory rules
 		// when the optional enable_remap_hint switch is disabled.
-		rewritten, err = execCtx.input.rewritePolicy.rewrite(execCtx.reqCtx, st.Sql, sessionSQLModeForParser(owner))
+		rewritten, err = execCtx.input.rewritePolicy.rewrite(execCtx.reqCtx, st.Sql, sqlMode)
 		if err == nil {
 			rewritten, innerStmt, remapDb, err = parsePreparedStatement(execCtx, owner, rewritten)
 		}
@@ -3217,7 +3231,7 @@ func prepareStringStatement(execCtx *ExecCtx, ses *Session, sql string) (string,
 			sessionEnabled = execCtx.input.rewritePolicy.sessionEnabled
 		}
 		rewritten, err = rewriteSQLFromMaterializedPolicyWithSQLModeAndSessionEnabled(
-			execCtx.reqCtx, execCtx.sqlOfStmt, sql, sessionSQLModeForParser(ses),
+			execCtx.reqCtx, execCtx.sqlOfStmt, sql, prepareSQLMode(execCtx, ses),
 			sessionEnabled, parserLowerCaseTableNames(ses))
 		if err != nil {
 			return sql, nil, nil, err
@@ -3232,11 +3246,12 @@ func parsePreparedStatement(execCtx *ExecCtx, ses *Session, rewritten string) (s
 		return rewritten, nil, nil, err
 	}
 
+	sqlMode := prepareSQLMode(execCtx, ses)
 	stmts, jsonTablePolicyWarnings, err := mysql.ParseWithSQLModeAndJSONTablePolicyWarnings(
 		execCtx.reqCtx,
 		rewritten,
 		v.(int64),
-		sessionSQLModeForParser(ses),
+		sqlMode,
 	)
 	if err != nil {
 		// The inner statement's syntax failures arrive as plain parser
@@ -3260,13 +3275,12 @@ func parsePreparedStatement(execCtx *ExecCtx, ses *Session, rewritten string) (s
 
 	var remapDb map[string]string
 	if execCtx.rewriteEnabled {
-		parserSQLMode := sessionSQLModeForParser(ses)
 		if err = parsers.AddRewriteHintsWithSQLModeAndLowerCaseTableNames(
-			execCtx.reqCtx, stmts, rewritten, parserSQLMode, v.(int64)); err != nil {
+			execCtx.reqCtx, stmts, rewritten, sqlMode, v.(int64)); err != nil {
 			stmts[0].Free()
 			return rewritten, nil, nil, err
 		}
-		remaps, err := extractRemapDbByStatementWithSQLMode(execCtx.reqCtx, rewritten, parserSQLMode)
+		remaps, err := extractRemapDbByStatementWithSQLMode(execCtx.reqCtx, rewritten, sqlMode)
 		if err != nil {
 			stmts[0].Free()
 			return rewritten, nil, nil, err
@@ -3327,6 +3341,11 @@ func createPrepareStmtInSession(
 	if executionSes.IsBackgroundSession() {
 		executionProc = execCtx.proc
 	}
+	sqlMode := prepareSQLMode(execCtx, owner)
+	storedSQLMode := execCtx.input.procedureStatement && execCtx.input.useParserSQLMode
+	if storedSQLMode {
+		defer execCtx.bindPreparedSQLMode(sqlMode)()
+	}
 	var preparePlan *plan.Plan
 	protocolVersion := currentProtocolVersion(executionProc)
 	execCtx.directIndexReadAdmitted = false
@@ -3353,9 +3372,7 @@ func createPrepareStmtInSession(
 	}
 	groupConcatFloor := groupConcatLimit
 
-	schedulingSQLMode := sessionSQLModeForParser(owner)
-	prepareSchedulingIntent := querySchedulingIntentForStatementWithSQLMode(
-		owner, originSQL, schedulingSQLMode)
+	prepareSchedulingIntent := querySchedulingIntentForStatementWithSQLMode(owner, originSQL, sqlMode)
 	var comp *compile.Compile
 	prepareControl := preparePlan.GetDcl().GetPrepare()
 	_, isQueryPlan := prepareControl.Plan.Plan.(*plan.Plan_Query)
@@ -3373,7 +3390,7 @@ func createPrepareStmtInSession(
 			false,
 			originSQL,
 			originSQL,
-			&schedulingSQLMode,
+			&sqlMode,
 			saveStmt,
 			prepareControl.Plan,
 			&prepareTs,
@@ -3408,10 +3425,10 @@ func createPrepareStmtInSession(
 		compile:                  comp,
 		PreparePlan:              preparePlan,
 		PrepareStmt:              saveStmt,
-		NativeMode:               owner.sqlModeHasMatrixOneNative(),
-		OnlyFullGroupBy:          owner.sqlModeHasOnlyFullGroupBy(),
-		BoolSumAvg:               owner.sqlModeHasEnableBoolSumAvg(),
-		NoUnsignedSubtraction:    owner.sqlModeHasNoUnsignedSubtraction(),
+		NativeMode:               mysql.HasMatrixOneNativeSQLMode(sqlMode),
+		OnlyFullGroupBy:          mysql.HasSQLMode(sqlMode, "ONLY_FULL_GROUP_BY"),
+		BoolSumAvg:               mysql.HasEnableBoolSumAvgSQLMode(sqlMode),
+		NoUnsignedSubtraction:    mysql.HasSQLMode(sqlMode, "NO_UNSIGNED_SUBTRACTION"),
 		divPrecisionIncrement:    owner.currentDivPrecisionIncrement(),
 		sqlModeFlagsSet:          true,
 		divPrecisionIncrementSet: true,
@@ -3441,7 +3458,8 @@ func createPrepareStmtInSession(
 		hasPaginationParams:        hasPaginationParams,
 		hasLagLeadParams:           hasLagLeadParams,
 		getFromSendLongData:        make(map[int]struct{}),
-		schedulingSQLMode:          schedulingSQLMode,
+		schedulingSQLMode:          sqlMode,
+		storedSQLMode:              storedSQLMode,
 	}
 	prepareStmt.refreshGenerateSeriesParamMetadata(prepareControl.Plan)
 	if execCtx.input != nil && execCtx.input.rewritePolicy != nil &&
