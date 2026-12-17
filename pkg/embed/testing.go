@@ -619,7 +619,7 @@ func adjustTestingClusterTiming(svc ServiceOperator) {
 	case metadata.ServiceType_LOG:
 		svc.Adjust(func(config *ServiceConfig) {
 			// A single local LOG needs no production network RTT allowance.
-			config.LogService.RTTMillisecond = 50
+			config.LogService.RTTMillisecond = 20
 			config.LogService.HAKeeperBootstrapRetryInterval.Duration =
 				basicClusterHAKeeperBootstrapRetryInterval
 		})

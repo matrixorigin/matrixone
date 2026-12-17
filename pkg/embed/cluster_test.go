@@ -1101,7 +1101,7 @@ func TestTestingServiceDefaultsPreserveOverrides(t *testing.T) {
 					wantRTT := uint64(200)
 					wantRetry := time.Second
 					if testingMode {
-						wantRTT = 50
+						wantRTT = 20
 						wantRetry = basicClusterHAKeeperBootstrapRetryInterval
 					}
 					require.Equal(t, wantRTT, cfg.LogService.RTTMillisecond)
