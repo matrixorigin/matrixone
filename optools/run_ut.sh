@@ -3500,7 +3500,7 @@ function list_racy_test_roots(){
 # change under test touches (see UT_RACE_TOUCHED), or leave it empty: then
 # only the rotation bucket runs under -race. Never fails the run.
 function prepare_race_touched_diff(){
-    local base="" url="" merge_base="" out depth
+    local base="" url="" merge_base="" head="" out depth
     RACE_TOUCHED_DIFF_FILE=""
     [[ "${UT_RACE_SCOPE}" == rotate && "${UT_RACE_TOUCHED}" == 1 ]] || return 0
     if [[ -n "${UT_RACE_TOUCHED_DIFF}" ]]; then
@@ -3521,10 +3521,17 @@ function prepare_race_touched_diff(){
         timeout 300 git -C "${BUILD_WKSP}" fetch -q --no-tags --depth=50 "${url}" "${base}" >&2 || true
     fi
     # A shallow checkout may not reach the merge base yet: deepen both sides.
+    # Git 2.56 deepens only the history of the commits a fetch asks for, so
+    # ask for HEAD too, from the checkout's remote (the PR's head repository,
+    # which has it) or else from the base repository.
+    head=$(git -C "${BUILD_WKSP}" rev-parse HEAD 2>/dev/null) || head=""
     for depth in 0 200 1000 5000; do
         if (( depth > 0 )); then
-            [[ -n "${url}" && "$(git -C "${BUILD_WKSP}" rev-parse --is-shallow-repository 2>/dev/null)" == true ]] || break
+            [[ -n "${url}" && -n "${head}" && "$(git -C "${BUILD_WKSP}" rev-parse --is-shallow-repository 2>/dev/null)" == true ]] || break
             timeout 300 git -C "${BUILD_WKSP}" fetch -q --no-tags --deepen="${depth}" "${url}" "${base}" >&2 || break
+            timeout 300 git -C "${BUILD_WKSP}" fetch -q --no-tags --deepen="${depth}" origin "${head}" >&2 ||
+                timeout 300 git -C "${BUILD_WKSP}" fetch -q --no-tags --deepen="${depth}" "${url}" "${head}" >&2 ||
+                break
         fi
         merge_base=$(git -C "${BUILD_WKSP}" merge-base "${base}" HEAD 2>/dev/null) && break
         merge_base=""
