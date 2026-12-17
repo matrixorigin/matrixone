@@ -22,6 +22,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	hnswplan "github.com/matrixorigin/matrixone/pkg/vectorindex/hnsw/plugin/plan"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/metric"
 )
 
@@ -177,4 +178,72 @@ func TestProviderChildShapeUnsupportedByIvfpqAndCagra(t *testing.T) {
 				"%s does not consume vecArgExpr, so it cannot serve a provider-child search", algo.name)
 		})
 	}
+}
+
+// TestProviderChildPreFilterBuildsMembership pins the filtered provider-child shape of an
+// hnsw search in pre, iterative and auto: the APPLY of the provider and the per-row
+// search is the left side of the membership SEMI join, and the search, not the APPLY,
+// probes the membership of the filtered rows' primary keys, required for an integer key
+// as for a literal query vector (#34376).
+func TestProviderChildPreFilterBuildsMembership(t *testing.T) {
+	for _, mode := range []struct {
+		name      string
+		iterative bool
+	}{
+		{name: "pre"}, {name: "iterative", iterative: true}, {name: "auto", iterative: true},
+	} {
+		for _, pk := range []types.T{types.T_varchar, types.T_int64} {
+			t.Run(mode.name+"/"+pk.String(), func(t *testing.T) {
+				providerChildPreFilter(t, mode.name, mode.iterative, pk)
+			})
+		}
+	}
+}
+
+func providerChildPreFilter(t *testing.T, mode string, iterative bool, pk types.T) {
+	tc := newVectorJoinPlanCase(t, vectorJoinPlanOptions{
+		joinType:              plan.Node_INNER,
+		providerSingle:        true,
+		providerVectorNotNull: true,
+	})
+	mainScan := tc.builder.qry.Nodes[tc.mainScanNodeID]
+	mainScan.TableDef.Cols[0].Typ = plan.Type{Id: int32(pk)}
+	mainScan.FilterList = append(mainScan.FilterList,
+		newVectorJoinEqFilter(mainScan.BindingTags[0], 0))
+	tc.builder.compCtx = newGpuAlgoVectorJoinCtx(t)
+
+	vecCtx := tc.builder.buildVectorSortContextThroughJoin(tc.projNode)
+	require.NotNil(t, vecCtx, "test setup: the provider-child context must build")
+	vecCtx.rankOption = &plan.RankOption{Mode: mode}
+
+	_, err := tc.builder.applyIndicesForSortUsingHnsw(tc.projNodeID, vecCtx, newVectorJoinHnswIndex(), nil)
+	require.NoError(t, err)
+
+	apply := findFirstNodeByType(tc.builder, plan.Node_APPLY)
+	require.NotNil(t, apply, "a provider row drives the search through CROSS APPLY")
+	search := tc.builder.qry.Nodes[apply.Children[1]]
+	require.Equal(t, plan.Node_INDEX_SEARCH_SCAN, search.NodeType)
+	require.Len(t, search.RuntimeFilterProbeList, 1)
+	probe := search.RuntimeFilterProbeList[0]
+	require.True(t, probe.UseMembershipFilter)
+	require.Equal(t, pk.IsInteger(), probe.MustApply, "an integer key set is required; a bloom is not")
+	require.True(t, search.Stats.ForceOneCN, "the membership is delivered on the CN that builds it")
+
+	var semi *plan.Node
+	for _, n := range tc.builder.qry.Nodes {
+		if n.NodeType == plan.Node_JOIN && n.JoinType == plan.Node_SEMI {
+			semi = n
+		}
+	}
+	require.NotNil(t, semi, "the filtered rows build the membership through a SEMI join")
+	require.Equal(t, apply.NodeId, semi.Children[0], "the APPLY is the SEMI join's probe side")
+	require.Len(t, semi.RuntimeFilterBuildList, 1)
+	build := semi.RuntimeFilterBuildList[0]
+	require.Equal(t, probe.Tag, build.Tag)
+	require.Equal(t, probe.MustApply, build.MustApply)
+	require.True(t, build.UseMembershipFilter)
+
+	opts, err := hnswplan.DecodeScanOptions(search.IndexSearchScan.AlgoOptions)
+	require.NoError(t, err)
+	require.Equal(t, iterative, opts.Iterative)
 }
