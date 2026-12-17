@@ -505,6 +505,13 @@ func (l *remoteLockTable) lock(
 		return
 	}
 	logRemoteLockFailed(l.logger, txn, rows, opts, l.bind, err)
+	// The owner fenced this transaction. Keep the cleanup witness above,
+	// but do not let an allocator refresh overwrite the terminal reply.
+	if moerr.IsLockTableBindChangedForFencedTxn(err) {
+		txn.markBindChangedLocked(l.logger)
+		cb(pb.Result{}, err)
+		return
+	}
 	if moerr.IsMoErrCode(err, moerr.ErrRemoteLockWaitTimeout) {
 		cb(pb.Result{}, err)
 		return
