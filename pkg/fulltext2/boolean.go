@@ -17,6 +17,8 @@ package fulltext2
 import (
 	"math"
 	"math/bits"
+	"slices"
+	"sync"
 
 	"github.com/matrixorigin/matrixone/pkg/monlp/tokenizer"
 )
@@ -27,6 +29,15 @@ import (
 type docBitset []uint64
 
 func newDocBitset(n int) docBitset { return make(docBitset, (n+63)/64) }
+
+// live reports whether ord is set in a liveness bitmap; a nil bitmap is a fully live
+// segment, and an ord outside the bitmap is not live.
+func (b docBitset) live(ord int64) bool {
+	if b == nil {
+		return true
+	}
+	return ord >= 0 && int(ord>>6) < len(b) && b[ord>>6]&(uint64(1)<<(uint(ord)&63)) != 0
+}
 func (b docBitset) set(i int)      { b[i>>6] |= uint64(1) << (uint(i) & 63) }
 func (b docBitset) get(i int) bool { return b[i>>6]&(uint64(1)<<(uint(i)&63)) != 0 }
 
@@ -120,21 +131,51 @@ func (s *Segment) SearchBoolean(q BoolQuery, algo ScoreAlgo, k int, allow Member
 	if k <= 0 || s.N == 0 || (len(q.must) == 0 && len(q.should) == 0 && len(q.adjust) == 0) {
 		return nil, nil
 	}
+	if c, ok := singleExactPhrase(q); ok && gs == nil && c.canDeferPhraseIDF() {
+		top := s.collectPhraseTopK(c.phrase, algo, k, allow)
+		return top.booleanResults([]*Segment{s}, s.N, c.weight), nil
+	}
+	if _, ok := singleExactPhrase(q); !ok && isDAATBoolean(q) {
+		if _, conj := conjunctiveTerms(q); !conj {
+			if _, disj := disjunctiveTerms(q); !disj {
+				return s.searchBooleanDAAT(q, algo, k, allow, gs), nil
+			}
+		}
+	}
+	h := newTopKHeap(k, s.N)
+	if err := s.searchBooleanInto(q, algo, k, allow, gs, h, 0, nil); err != nil {
+		return nil, err
+	}
+	return heapToResults(s, h), nil
+}
+
+// searchBooleanInto adds the segment's top-k candidates for q to h under keys
+// segKey(si, ord). h may already hold other segments' candidates.
+func (s *Segment) searchBooleanInto(q BoolQuery, algo ScoreAlgo, k int, allow Membership, gs *globalStats, h *topKHeap, si int, w *segScratch) error {
+	if k <= 0 || s.N == 0 || (len(q.must) == 0 && len(q.should) == 0 && len(q.adjust) == 0) {
+		return nil
+	}
 	// A single MUST or SHOULD phrase emits each matching ordinal once. With no other
 	// clauses to combine, feed those scores directly into the filtered top-k.
 	if c, ok := singleExactPhrase(q); ok {
-		return s.searchExactPhrase(c, algo, k, allow, gs), nil
+		s.searchExactPhraseInto(c, algo, allow, gs, h, si)
+		return nil
 	}
 	if terms, ok := conjunctiveTerms(q); ok {
-		return s.searchConjunctiveTerms(terms, algo, k, allow, gs), nil
+		s.searchConjunctiveTermsInto(terms, algo, k, allow, gs, h, si, w)
+		return nil
 	}
 	if terms, ok := disjunctiveTerms(q); ok {
-		return s.searchWAND(terms, algo, k, allow, gs), nil
+		s.searchWANDInto(terms, algo, k, allow, gs, h, si, w)
+		return nil
 	}
 	if isDAATBoolean(q) {
-		return s.searchBooleanDAAT(q, algo, k, allow, gs), nil
+		s.scanBooleanDAAT(q, algo, allow, gs, func(ord int64, score float32) {
+			h.Push(segKey(si, ord), -score)
+		})
+		return nil
 	}
-	return s.searchBooleanFull(q, algo, k, allow, gs)
+	return s.searchBooleanFullInto(q, algo, allow, gs, h, si)
 }
 
 func singleExactPhrase(q BoolQuery) (clause, bool) {
@@ -154,27 +195,20 @@ func (c clause) canDeferPhraseIDF() bool {
 	return c.weight > 0 && c.weight <= math.MaxFloat32
 }
 
-func (s *Segment) searchExactPhrase(c clause, algo ScoreAlgo, k int, allow Membership, gs *globalStats) []Result {
-	if gs == nil && c.canDeferPhraseIDF() {
-		top := s.collectPhraseTopK(c.phrase, algo, k, allow)
-		return top.booleanResults([]*Segment{s}, s.N, c.weight)
-	}
-
+func (s *Segment) searchExactPhraseInto(c clause, algo ScoreAlgo, allow Membership, gs *globalStats, h *topKHeap, si int) {
 	var localDF int
 	if gs == nil {
 		s.visitPhrase(c.phrase, func(int64, int) { localDF++ })
 	}
 	idf := gs.phraseIdfFor(s, c.phrase, localDF)
 	avg := gs.avgdl(s)
-	h := newTopKHeap(k, s.N)
 	s.visitPhrase(c.phrase, func(ord int64, tf int) {
 		if allowed(allow, ord) {
 			// Match evalBoolean's addition to an initially positive-zero score.
 			score := 0 + c.weight*s.scoreTerm(algo, float64(tf), idf, ord, avg)
-			h.Push(ord, -score)
+			h.Push(segKey(si, ord), -score)
 		}
 	})
-	return heapToResults(s, h)
 }
 
 // conjunctiveTerms reports whether q is a pure conjunction of single-term MUST
@@ -201,17 +235,27 @@ type conjunctiveTermState struct {
 // retain their original score contributions through clauseTermState. The rarest term
 // drives the walk and every other cursor skipTo-probes its candidates, so memory is
 // O(unique terms * BlockSize + k), independent of the segment's document count.
-func (s *Segment) searchConjunctiveTerms(clauses []clause, algo ScoreAlgo, k int, allow Membership, gs *globalStats) []Result {
+func (s *Segment) searchConjunctiveTermsInto(clauses []clause, algo ScoreAlgo, k int, allow Membership, gs *globalStats, h *topKHeap, si int, w *segScratch) {
 	if k <= 0 || s.N == 0 || len(clauses) == 0 {
-		return nil
+		return
+	}
+	if w == nil {
+		w = &segScratch{}
 	}
 
 	avgDocLen := gs.avgdl(s)
-	states := make([]conjunctiveTermState, 0, len(clauses))
-	stateByTerm := make(map[string]int, len(clauses))
-	clauseTermState := make([]int, len(clauses))
-	iters := make([]*wandIter, 0, len(clauses))
-	defer func() { releaseWandIters(iters) }()
+	if w.stateByTerm == nil {
+		w.stateByTerm = make(map[string]int, len(clauses))
+	}
+	clear(w.stateByTerm)
+	states := w.states[:0]
+	stateByTerm := w.stateByTerm
+	clauseTermState := slices.Grow(w.clauseTermState[:0], len(clauses))[:len(clauses)]
+	iters := w.ptrs[:0]
+	defer func() {
+		releaseWandIters(iters)
+		w.states, w.clauseTermState, w.ptrs = states[:0], clauseTermState, iters[:0]
+	}()
 
 	driver := -1
 	for i, c := range clauses {
@@ -220,24 +264,26 @@ func (s *Segment) searchConjunctiveTerms(clauses []clause, algo ScoreAlgo, k int
 			clauseTermState[i] = si
 			continue
 		}
-		pl, ok := s.lookup(term)
-		if !ok || pl.df() == 0 {
-			return nil
+		src, buf, ok := s.lookupRanking(term)
+		if !ok {
+			return
 		}
-		it := newWandIter(pl)
-		it.idf2 = gs.idfFor(s, term, pl)
+		it := w.cursor(len(iters), len(clauses))
+		initWandIter(it, src, buf)
+		it.idf2 = gs.idfForDF(s, term, src.df)
 		si := len(states)
 		states = append(states, conjunctiveTermState{it: it})
 		stateByTerm[term] = si
 		clauseTermState[i] = si
 		iters = append(iters, it)
-		if driver < 0 || pl.df() < states[driver].it.tp.df() {
+		if driver < 0 || src.df < states[driver].it.df {
 			driver = si
 		}
 	}
 
 	driverIter := states[driver].it
-	probeOrder := make([]int, 0, len(states)-1)
+	probeOrder := w.probeOrder[:0]
+	defer func() { w.probeOrder = probeOrder[:0] }()
 	for si := range states {
 		if si != driver {
 			probeOrder = append(probeOrder, si)
@@ -247,14 +293,13 @@ func (s *Segment) searchConjunctiveTerms(clauses []clause, algo ScoreAlgo, k int
 	for i := 1; i < len(probeOrder); i++ {
 		v := probeOrder[i]
 		j := i - 1
-		for j >= 0 && states[probeOrder[j]].it.tp.df() > states[v].it.tp.df() {
+		for j >= 0 && states[probeOrder[j]].it.df > states[v].it.df {
 			probeOrder[j+1] = probeOrder[j]
 			j--
 		}
 		probeOrder[j+1] = v
 	}
 
-	h := newTopKHeap(k, s.N)
 	for !driverIter.atEnd() {
 		doc := driverIter.doc()
 		if !allowed(allow, doc) {
@@ -268,7 +313,7 @@ func (s *Segment) searchConjunctiveTerms(clauses []clause, algo ScoreAlgo, k int
 			probe := states[si].it
 			probe.skipTo(doc)
 			if probe.atEnd() {
-				return heapToResults(s, h)
+				return
 			}
 			if probe.doc() != doc {
 				driverIter.skipTo(probe.doc())
@@ -285,11 +330,10 @@ func (s *Segment) searchConjunctiveTerms(clauses []clause, algo ScoreAlgo, k int
 			it := states[clauseTermState[i]].it
 			score += c.weight * s.scoreTerm(algo, float64(it.tf()), it.idf2, doc, avgDocLen)
 		}
-		h.Push(doc, -score)
+		h.Push(segKey(si, doc), -score)
 		driverIter.idx++
 		driverIter.refresh()
 	}
-	return heapToResults(s, h)
 }
 
 // disjunctiveTerms reports whether q is a pure OR of single-term SHOULD clauses
@@ -323,10 +367,12 @@ func (s *Segment) evalBoolean(q BoolQuery, algo ScoreAlgo, allow Membership, gs 
 		return nil
 	}
 	avgDocLen := gs.avgdl(s)
-	score := make([]float32, n)
+	ds := getDenseScratch(n)
+	defer putDenseScratch(ds)
+	score := ds.score
 
 	// MUST-NOT: presence only, into an exclusion bitset.
-	mustNot := newDocBitset(n)
+	mustNot := ds.bits(0)
 	for _, c := range q.mustNot {
 		if err := s.evalClauseInto(c, algo, avgDocLen, gs, false, func(ord int64, _ float32) {
 			mustNot.set(int(ord))
@@ -344,8 +390,8 @@ func (s *Segment) evalBoolean(q BoolQuery, algo ScoreAlgo, allow Membership, gs 
 
 	if len(q.must) > 0 {
 		// A candidate must satisfy EVERY MUST clause: count hits per doc (intersection).
-		mustHit := make([]int32, n)
-		touched := newDocBitset(n)
+		mustHit := ds.counts()
+		touched := ds.bits(1)
 		for _, c := range q.must {
 			if err := s.evalClauseInto(c, algo, avgDocLen, gs, true, func(ord int64, sc float32) {
 				score[ord] += sc
@@ -379,7 +425,7 @@ func (s *Segment) evalBoolean(q BoolQuery, algo ScoreAlgo, allow Membership, gs 
 	// lowers a row's score but does NOT exclude it (MySQL: "rated lower ... but not
 	// excluded, as with -"), so a row matching only a ~term is still a candidate, ranked
 	// low by its negative contribution — matching classic fulltext.
-	cand := newDocBitset(n)
+	cand := ds.bits(1)
 	for _, cs := range [][]clause{q.should, q.adjust} {
 		for _, c := range cs {
 			if err := s.evalClauseInto(c, algo, avgDocLen, gs, true, func(ord int64, sc float32) {
@@ -396,44 +442,43 @@ func (s *Segment) evalBoolean(q BoolQuery, algo ScoreAlgo, allow Membership, gs 
 
 // searchBooleanFull returns the segment's top-k boolean hits by feeding evalBoolean's
 // admitted candidates into a bounded top-K heap (score desc; equal scores by ascending ord).
-func (s *Segment) searchBooleanFull(q BoolQuery, algo ScoreAlgo, k int, allow Membership, gs *globalStats) ([]Result, error) {
-	if s.N == 0 || k <= 0 {
-		return nil, nil
+func (s *Segment) searchBooleanFullInto(q BoolQuery, algo ScoreAlgo, allow Membership, gs *globalStats, h *topKHeap, si int) error {
+	if s.N == 0 {
+		return nil
 	}
-	h := newTopKHeap(k, s.N)
-	if err := s.evalBoolean(q, algo, allow, gs, func(ord int, score float32) {
-		h.Push(int64(ord), -score)
-	}); err != nil {
-		return nil, err
-	}
-	return heapToResults(s, h), nil
+	return s.evalBoolean(q, algo, allow, gs, func(ord int, score float32) {
+		h.Push(segKey(si, int64(ord)), -score)
+	})
 }
 
 // evalClauseInto streams one clause's weighted (doc, score) contributions to emit, WITHOUT
 // building a per-clause map. Term and phrase clauses touch each doc once, so they emit
-// directly (weight folded in); prefix and group clauses need a per-doc MAX over their
-// expansion/children, so they fall back to evalClause's map (rare, and bounded by the
-// prefix's terms). scored=false emits presence only (score 0), for MUST-NOT.
+// directly (weight folded in); prefix and group clauses take a per-doc MAX over their
+// expansion/children in a pooled per-document array. scored=false emits presence only (score 0), for MUST-NOT.
 func (s *Segment) evalClauseInto(c clause, algo ScoreAlgo, avgDocLen float64, gs *globalStats, scored bool, emit func(int64, float32)) error {
 	w := c.weight
 	switch c.kind {
 	case clauseTerm:
-		pl, ok := s.lookup(c.terms[0])
+		src, ok := s.lookupSource(c.terms[0])
 		if !ok {
 			return nil
 		}
-		docs := pl.materializeDocIDs()
-		if !scored {
-			for _, ord := range docs {
-				emit(ord, 0)
+		var idf2 float64
+		if scored {
+			idf2 = gs.idfForDF(s, c.terms[0], src.df)
+		}
+		var docs [BlockSize]int64
+		var tfs [BlockSize]uint8
+		src.eachBlock(docs[:], tfs[:], func(d []int64, f []uint8) bool {
+			for i, ord := range d {
+				if !scored {
+					emit(ord, 0)
+					continue
+				}
+				emit(ord, w*s.scoreTerm(algo, float64(f[i]), idf2, ord, avgDocLen))
 			}
-			return nil
-		}
-		idf2 := gs.idfFor(s, c.terms[0], pl)
-		tfs := pl.materializeTfs()
-		for i, ord := range docs {
-			emit(ord, w*s.scoreTerm(algo, float64(tfs[i]), idf2, ord, avgDocLen))
-		}
+			return true
+		})
 	case clausePhrase:
 		var hits []docTf
 		if gs != nil {
@@ -451,112 +496,164 @@ func (s *Segment) evalClauseInto(c clause, algo ScoreAlgo, avgDocLen float64, gs
 		for _, hh := range hits {
 			emit(hh.ord, w*s.scoreTerm(algo, float64(hh.tf), idf2, hh.ord, avgDocLen))
 		}
-	default: // clausePrefix, clauseGroup: per-doc MAX needs a temp (evalClause applies weight)
-		m, err := s.evalClause(c, algo, avgDocLen, gs, scored)
-		if err != nil {
-			return err
-		}
-		for ord, sc := range m {
-			emit(ord, sc)
-		}
+	case clausePrefix:
+		return s.evalPrefixInto(c, algo, avgDocLen, gs, scored, emit)
+	default: // clauseGroup
+		return s.evalGroupInto(c, algo, avgDocLen, gs, scored, emit)
 	}
 	return nil
 }
 
-// evalClause returns the weighted (doc ord → score) contribution of one clause.
-// A present doc is always a key (even at score 0, so MUST/presence is exact); an
-// absent term yields an empty map. The clause weight (> < ~) scales the result.
-// Term / prefix / phrase clauses all score with the global corpus idf (gs) — a phrase
-// clause via the cross-segment phrase df (gs.phraseDf), so ranking is consistent
-// across a base + CDC tail.
-//
-// scored=false skips the per-doc score computation (idf + scoreTerm) and returns a
-// presence-only map (all 0 values). MUST-NOT clauses use this: only the ord set is read
-// there, so scoring every doc of a common negated term (e.g. `-the`) was wasted work.
-func (s *Segment) evalClause(c clause, algo ScoreAlgo, avgDocLen float64, gs *globalStats, scored bool) (map[int64]float32, error) {
-	raw := make(map[int64]float32)
-	switch c.kind {
-	case clauseTerm:
-		if pl, ok := s.lookup(c.terms[0]); ok {
-			docs := pl.materializeDocIDs()
-			if !scored {
-				for _, ord := range docs {
-					raw[ord] = 0
-				}
-				break
-			}
-			idf2 := gs.idfFor(s, c.terms[0], pl)
-			tfs := pl.materializeTfs()
-			for i, ord := range docs {
-				// tf-aware BM25 (real within-doc occurrence count). Classic fulltext scores
-				// boolean matches with tf≡1, but ONLY because its SQL retrieval collapses
-				// GROUP BY doc_id to avoid a JOIN row blow-up (sql.go:493-496) — a
-				// restriction fulltext2's in-memory scorer does not have. Keeping tf gives
-				// better ranking among matched docs (BM25 saturation, k1, tames repetition)
-				// and tighter WAND max-impact bounds. This is an intentional divergence.
-				raw[ord] = s.scoreTerm(algo, float64(tfs[i]), idf2, ord, avgDocLen)
-			}
-		}
-	case clausePhrase:
-		var hits []docTf
-		if gs != nil {
-			hits = gs.phraseHits(s, c.phrase) // memoized; shared with gs.phraseDf
-		} else {
-			hits = s.matchPhrase(c.phrase)
-		}
-		if !scored {
-			for _, h := range hits {
-				raw[h.ord] = 0
-			}
-			break
-		}
-		idf2 := gs.phraseIdfFor(s, c.phrase, len(hits))
-		for _, h := range hits {
-			// tf-aware: real phrase-occurrence count (see clauseTerm for why fulltext2 keeps
-			// tf where classic's SQL forced tf≡1).
-			raw[h.ord] = s.scoreTerm(algo, float64(h.tf), idf2, h.ord, avgDocLen)
-		}
-	case clausePrefix:
-		err := s.forEachPrefixPosting(c.terms[0], func(t string, pl *termPostings) {
-			// Combined impact = MAX over expanded terms (§6).
-			docs := pl.materializeDocIDs()
-			if !scored {
-				for _, ord := range docs {
-					raw[ord] = 0
-				}
-				return
-			}
-			idf2 := gs.idfFor(s, t, pl)
-			tfs := pl.materializeTfs()
-			for i, ord := range docs {
-				sc := s.scoreTerm(algo, float64(tfs[i]), idf2, ord, avgDocLen)
-				if cur, seen := raw[ord]; !seen || sc > cur {
-					raw[ord] = sc
-				}
+// evalGroupInto emits a group clause's contribution, as evalClause computes it: per
+// document the MAX over its children's weighted contributions (the first of equal
+// scores kept), then the group weight.
+func (s *Segment) evalGroupInto(c clause, algo ScoreAlgo, avgDocLen float64, gs *globalStats, scored bool, emit func(int64, float32)) error {
+	m, seen := getMaxScratch(s.numDocs())
+	defer putMaxScratch(m, seen)
+	for _, ch := range c.children {
+		err := s.evalClauseInto(ch, algo, avgDocLen, gs, scored, func(ord int64, sc float32) {
+			if !seen.get(int(ord)) || sc > m.max[ord] {
+				m.max[ord] = sc
+				seen.set(int(ord))
 			}
 		})
 		if err != nil {
-			return nil, err
+			return err
 		}
-	case clauseGroup:
-		for _, ch := range c.children { // OR of children, score = MAX (§6)
-			m, err := s.evalClause(ch, algo, avgDocLen, gs, scored)
-			if err != nil {
-				return nil, err
-			}
-			for ord, sc := range m {
-				if cur, seen := raw[ord]; !seen || sc > cur {
-					raw[ord] = sc
+	}
+	emitMax(m, seen, scored, c.weight, emit)
+	return nil
+}
+
+// denseScratch holds evalBoolean's per-document arrays for one segment, reused
+// across the segments of a query through a pool.
+type denseScratch struct {
+	n       int
+	score   []float32
+	mustHit []int32
+	bitsets [2]docBitset
+}
+
+var denseScratchPool = sync.Pool{New: func() any { return new(denseScratch) }}
+
+// getDenseScratch returns a scratch whose score array is n zeros.
+func getDenseScratch(n int) *denseScratch {
+	ds := denseScratchPool.Get().(*denseScratch)
+	ds.n = n
+	if cap(ds.score) < n {
+		ds.score = make([]float32, n)
+	} else {
+		ds.score = ds.score[:n]
+		clear(ds.score)
+	}
+	return ds
+}
+
+// bits returns the i-th bitset (0 or 1), all clear, covering n documents.
+func (ds *denseScratch) bits(i int) docBitset {
+	w := (ds.n + 63) / 64
+	if cap(ds.bitsets[i]) < w {
+		ds.bitsets[i] = make(docBitset, w)
+	} else {
+		ds.bitsets[i] = ds.bitsets[i][:w]
+		clear(ds.bitsets[i])
+	}
+	return ds.bitsets[i]
+}
+
+// counts returns n zero counters.
+func (ds *denseScratch) counts() []int32 {
+	if cap(ds.mustHit) < ds.n {
+		ds.mustHit = make([]int32, ds.n)
+	} else {
+		ds.mustHit = ds.mustHit[:ds.n]
+		clear(ds.mustHit)
+	}
+	return ds.mustHit
+}
+
+func putDenseScratch(ds *denseScratch) {
+	if cap(ds.score) <= maxScratchPoolDocs {
+		denseScratchPool.Put(ds)
+	}
+}
+
+// maxScratch is a per-document MAX over a clause's expansion in one segment.
+type maxScratch struct {
+	max  []float32
+	seen docBitset
+}
+
+var maxScratchPool = sync.Pool{New: func() any { return new(maxScratch) }}
+
+// maxScratchPoolDocs bounds the scratch kept in the pool, so one very large segment
+// does not leave a large buffer behind.
+const maxScratchPoolDocs = 1 << 20
+
+// evalPrefixInto emits a prefix clause's contribution, as evalClause computes it: per
+// document the MAX over expanded terms (the first of equal scores kept), then the
+// clause weight. Postings are read block by block into a per-document array.
+func (s *Segment) evalPrefixInto(c clause, algo ScoreAlgo, avgDocLen float64, gs *globalStats, scored bool, emit func(int64, float32)) error {
+	m, seen := getMaxScratch(s.numDocs())
+	defer putMaxScratch(m, seen)
+	var docs [BlockSize]int64
+	var tfs [BlockSize]uint8
+	err := s.forEachPrefixSource(c.terms[0], func(t []byte, src termSource) {
+		var idf2 float64
+		if scored {
+			idf2 = gs.idfForDFBytes(s, t, src.df)
+		}
+		src.eachBlock(docs[:], tfs[:], func(d []int64, f []uint8) bool {
+			for i, ord := range d {
+				if !scored {
+					seen.set(int(ord))
+					continue
+				}
+				sc := s.scoreTerm(algo, float64(f[i]), idf2, ord, avgDocLen)
+				if !seen.get(int(ord)) || sc > m.max[ord] {
+					m.max[ord] = sc
+					seen.set(int(ord))
 				}
 			}
-		}
+			return true
+		})
+	})
+	if err != nil {
+		return err
 	}
-	if c.weight != 1.0 {
-		for ord := range raw {
-			raw[ord] *= c.weight
-		}
+	emitMax(m, seen, scored, c.weight, emit)
+	return nil
+}
+
+// getMaxScratch returns pooled per-document MAX storage for n documents, with seen
+// clear.
+func getMaxScratch(n int) (*maxScratch, docBitset) {
+	m := maxScratchPool.Get().(*maxScratch)
+	if len(m.max) < n {
+		m.max, m.seen = make([]float32, n), newDocBitset(n)
 	}
-	return raw, nil
+	return m, m.seen[:(n+63)/64]
+}
+
+func putMaxScratch(m *maxScratch, seen docBitset) {
+	clear(seen)
+	if len(m.max) <= maxScratchPoolDocs {
+		maxScratchPool.Put(m)
+	}
+}
+
+// emitMax emits each seen document's MAX (0 when not scored) times the clause weight.
+func emitMax(m *maxScratch, seen docBitset, scored bool, w float32, emit func(int64, float32)) {
+	seen.forEach(func(ord int) {
+		var sc float32
+		if scored {
+			sc = m.max[ord]
+		}
+		if w != 1.0 {
+			sc *= w
+		}
+		emit(int64(ord), sc)
+	})
 }
 
 // forEachTermInRange visits the terms of an inclusive [lo,hi] range one at a

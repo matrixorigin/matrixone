@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/runtime"
+	"github.com/matrixorigin/matrixone/pkg/lockservice"
 	"github.com/matrixorigin/matrixone/pkg/pb/lock"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/pb/txn"
@@ -241,6 +242,22 @@ type AbortedTxnCleanupObserver interface {
 // epoch-aware workspaces to require the V7-only terminal commit method.
 type AutoIncrEpochFenceCommitter interface {
 	RequireAutoIncrEpochFenceCommit()
+}
+
+// BoundedUnlockStatusProvider is an additive transaction capability implemented
+// by operators that record the terminal outcome of bounded transaction unlock.
+type BoundedUnlockStatusProvider interface {
+	LastBoundedUnlockStatus() lockservice.BoundedUnlockStatus
+}
+
+// LastBoundedUnlockStatus returns the terminal bounded-unlock outcome recorded
+// by op, or lockservice.BoundedUnlockNone if op does not expose one or did not
+// execute a bounded unlock.
+func LastBoundedUnlockStatus(op TxnOperator) lockservice.BoundedUnlockStatus {
+	if provider, ok := op.(BoundedUnlockStatusProvider); ok {
+		return provider.LastBoundedUnlockStatus()
+	}
+	return lockservice.BoundedUnlockNone
 }
 
 // RequireAutoIncrEpochFenceCommit marks the transaction and reports whether

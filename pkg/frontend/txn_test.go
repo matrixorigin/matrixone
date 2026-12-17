@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"io"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -27,12 +28,14 @@ import (
 	"github.com/golang/mock/gomock"
 	"github.com/smartystreets/goconvey/convey"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/frontend/databranchutils"
 	mock_frontend "github.com/matrixorigin/matrixone/pkg/frontend/test"
+	"github.com/matrixorigin/matrixone/pkg/lockservice"
 	"github.com/matrixorigin/matrixone/pkg/pb/lock"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/pb/txn"
@@ -2743,4 +2746,412 @@ func TestFixedSnapshotLifecycleRequiresPessimisticModeAndPreservesSI(t *testing.
 	}))
 	require.Same(t, op, handler.GetTxn())
 	require.Equal(t, txn.TxnIsolation_SI, op.Txn().Isolation)
+}
+
+type boundedUnlockNoopSender struct{}
+
+func (boundedUnlockNoopSender) Send(context.Context, []txn.TxnRequest) (*rpc.SendResult, error) {
+	return &rpc.SendResult{}, nil
+}
+
+func (boundedUnlockNoopSender) Close() error { return nil }
+
+type boundedUnlockImmediateWaiter struct{}
+
+func (boundedUnlockImmediateWaiter) GetTimestamp(_ context.Context, ts timestamp.Timestamp) (timestamp.Timestamp, error) {
+	return ts, nil
+}
+func (boundedUnlockImmediateWaiter) NotifyLatestCommitTS(timestamp.Timestamp) {}
+func (boundedUnlockImmediateWaiter) Close()                                   {}
+func (boundedUnlockImmediateWaiter) LatestTS() timestamp.Timestamp            { return timestamp.Timestamp{} }
+
+type boundedUnlockTestWorkspace struct {
+	*testWorkspace
+}
+
+func newBoundedUnlockTestWorkspace() *boundedUnlockTestWorkspace {
+	return &boundedUnlockTestWorkspace{testWorkspace: newTestWorkspace()}
+}
+
+func (w *boundedUnlockTestWorkspace) Commit(context.Context) ([]txn.TxnRequest, error) {
+	return nil, nil
+}
+
+func (w *boundedUnlockTestWorkspace) Rollback(context.Context) error {
+	return nil
+}
+
+func TestBoundedUnlockUserSessionTxnCreation(t *testing.T) {
+	t.Run("missing reqCtx fails closed", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		ses := newTestSession(t, ctrl)
+		defer ses.Close()
+
+		pu := getPu(ses.GetService())
+		previousClient := pu.TxnClient
+		t.Cleanup(func() { pu.TxnClient = previousClient })
+		pu.TxnClient = mock_frontend.NewMockTxnClient(ctrl)
+
+		var opt FeTxnOption
+		opt.withTxnUnlockWait(time.Second)
+		err := ses.GetTxnHandler().createTxnOpUnsafe(&ExecCtx{
+			ses:    ses,
+			txnOpt: opt,
+		})
+		require.ErrorContains(t, err, "request context is required for cancellable transaction creation")
+		require.Nil(t, ses.GetTxnHandler().GetTxn())
+		require.Equal(t, lockservice.BoundedUnlockNone, ses.GetTxnHandler().LastBoundedUnlockStatus())
+	})
+
+	for _, tc := range []struct {
+		name          string
+		createTimeout time.Duration
+		cancelRequest bool
+		wantErr       error
+	}{
+		{"request cancellation", 5 * time.Second, true, context.Canceled},
+		{"creation timeout", 100 * time.Millisecond, false, context.DeadlineExceeded},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			ses := newTestSession(t, ctrl)
+			defer ses.Close()
+
+			pu := getPu(ses.GetService())
+			previousClient, previousTimeout := pu.TxnClient, pu.SV.CreateTxnOpTimeout.Duration
+			t.Cleanup(func() {
+				pu.TxnClient, pu.SV.CreateTxnOpTimeout.Duration = previousClient, previousTimeout
+			})
+			pu.SV.CreateTxnOpTimeout.Duration = tc.createTimeout
+
+			reqCtx, cancel := context.WithCancel(defines.AttachAccountId(context.Background(), sysAccountID))
+			defer cancel()
+			entered := make(chan time.Time, 1)
+			txnClient := mock_frontend.NewMockTxnClient(ctrl)
+			txnClient.EXPECT().New(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
+				func(ctx context.Context, _ timestamp.Timestamp, _ ...client.TxnOption) (client.TxnOperator, error) {
+					deadline, _ := ctx.Deadline()
+					entered <- deadline
+					<-ctx.Done()
+					return nil, ctx.Err()
+				},
+			)
+			pu.TxnClient = txnClient
+
+			handler := ses.GetTxnHandler()
+			var opt FeTxnOption
+			opt.withTxnUnlockWait(time.Second)
+			started := time.Now()
+			errC := make(chan error, 1)
+			go func() {
+				errC <- handler.createTxnOpUnsafe(&ExecCtx{
+					reqCtx: reqCtx,
+					ses:    ses,
+					txnOpt: opt,
+				})
+			}()
+
+			select {
+			case deadline := <-entered:
+				require.False(t, deadline.Before(started.Add(tc.createTimeout)))
+				require.False(t, deadline.After(time.Now().Add(tc.createTimeout)))
+			case <-time.After(2 * time.Second):
+				t.Fatal("transaction creation did not enter txn client")
+			}
+			if tc.cancelRequest {
+				cancel()
+			}
+
+			select {
+			case err := <-errC:
+				require.ErrorIs(t, err, tc.wantErr)
+				if !tc.cancelRequest {
+					require.ErrorIs(t, err, moerr.CauseCreateTxnOpUnsafe)
+					require.NoError(t, reqCtx.Err())
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("transaction creation did not stop")
+			}
+			require.NoError(t, handler.GetTxnCtx().Err())
+			require.Nil(t, handler.GetTxn())
+		})
+	}
+
+	t.Run("ordinary user session stays unaffected by request cancel", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		ses := newTestSession(t, ctrl)
+		defer ses.Close()
+
+		pu := getPu(ses.GetService())
+		previousClient, previousTimeout := pu.TxnClient, pu.SV.CreateTxnOpTimeout.Duration
+		t.Cleanup(func() {
+			pu.TxnClient, pu.SV.CreateTxnOpTimeout.Duration = previousClient, previousTimeout
+		})
+		pu.SV.CreateTxnOpTimeout.Duration = 5 * time.Second
+
+		reqCtx, cancelReq := context.WithCancel(defines.AttachAccountId(context.Background(), sysAccountID))
+		cancelReq()
+		op := newTestTxnOp()
+		var gotCtxErr error
+		txnClient := mock_frontend.NewMockTxnClient(ctrl)
+		txnClient.EXPECT().New(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
+			func(ctx context.Context, _ timestamp.Timestamp, _ ...client.TxnOption) (client.TxnOperator, error) {
+				gotCtxErr = ctx.Err()
+				return op, nil
+			},
+		)
+		pu.TxnClient = txnClient
+
+		handler := ses.GetTxnHandler()
+		require.NoError(t, handler.createTxnOpUnsafe(&ExecCtx{
+			reqCtx: reqCtx,
+			ses:    ses,
+			txnOpt: FeTxnOption{autoCommit: true},
+		}))
+		require.NoError(t, gotCtxErr, "ordinary user session creation must continue using txnCtx, not reqCtx")
+		require.Same(t, op, handler.GetTxn())
+	})
+
+	t.Run("executeStmtWithWorkspace preserves ExecCtx.txnUnlockWait across txnOpt.Close", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		ses := newTestSession(t, ctrl)
+		defer ses.Close()
+
+		pu := getPu(ses.GetService())
+		previousClient := pu.TxnClient
+		t.Cleanup(func() { pu.TxnClient = previousClient })
+		pu.TxnClient = mock_frontend.NewMockTxnClient(ctrl)
+
+		execCtx := &ExecCtx{
+			ses:           ses,
+			stmt:          &tree.BeginTransaction{},
+			txnUnlockWait: time.Second,
+		}
+		err := executeStmtWithWorkspace(ses, nil, execCtx)
+		require.ErrorContains(t, err, "request context is required for cancellable transaction creation")
+		require.Equal(t, time.Second, execCtx.txnOpt.txnUnlockWait)
+	})
+}
+
+func TestBoundedUnlockUserSessionEndToEndAndHandlerStatus(t *testing.T) {
+	var blocked atomic.Bool
+	lockservice.RunLockServicesForTest(
+		zap.ErrorLevel,
+		[]string{"fe-bounded-origin", "fe-bounded-owner"},
+		time.Hour,
+		func(allocator lockservice.LockTableAllocator, services []lockservice.LockService) {
+			origin, owner := services[0], services[1]
+			ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+			defer cancel()
+
+			const tableID = uint64(2510901)
+			bind := allocator.Get(owner.GetServiceID(), 0, tableID, tableID, lock.Sharding_None)
+			require.True(t, bind.Valid)
+
+			ctrl := gomock.NewController(t)
+			ses := newTestSession(t, ctrl)
+			defer ses.Close()
+
+			pu := getPu(ses.GetService())
+			previousClient, previousTimeout := pu.TxnClient, pu.SV.CreateTxnOpTimeout.Duration
+			t.Cleanup(func() {
+				pu.TxnClient, pu.SV.CreateTxnOpTimeout.Duration = previousClient, previousTimeout
+			})
+			pu.SV.CreateTxnOpTimeout.Duration = 5 * time.Second
+
+			realTxnClient := client.NewTxnClient(
+				ses.GetService(),
+				boundedUnlockNoopSender{},
+				client.WithTimestampWaiter(boundedUnlockImmediateWaiter{}),
+				client.WithLockService(origin),
+				client.WithMaxActiveTxn(256),
+			)
+			realTxnClient.Resume()
+			defer func() { require.NoError(t, realTxnClient.Close()) }()
+			pu.TxnClient = realTxnClient
+
+			eng := mock_frontend.NewMockEngine(ctrl)
+			eng.EXPECT().New(gomock.Any(), gomock.Any()).DoAndReturn(
+				func(_ context.Context, op client.TxnOperator) error {
+					op.AddWorkspace(newBoundedUnlockTestWorkspace())
+					return nil
+				},
+			).AnyTimes()
+			eng.EXPECT().Hints().Return(engine.Hints{
+				CommitOrRollbackTimeout: 5 * time.Second,
+			}).AnyTimes()
+			ses.txnHandler.storage = eng
+
+			reqCtx := defines.AttachAccountId(ctx, sysAccountID)
+			handler := ses.GetTxnHandler()
+			lockRemote := func(op TxnOperator) {
+				res, err := origin.Lock(ctx, tableID, [][]byte{{1}}, op.Txn().ID, lock.LockOptions{
+					Granularity: lock.Granularity_Row,
+					Mode:        lock.LockMode_Shared,
+					Policy:      lock.WaitPolicy_Wait,
+				})
+				require.NoError(t, err)
+				require.NoError(t, op.AddLockTable(res.LockedOn))
+			}
+
+			// 1. Ordinary user session does not use bounded unlock.
+			plainExec := newTestExecCtx(reqCtx, ctrl)
+			plainExec.ses = ses
+			plainExec.stmt = &tree.Insert{}
+			plainExec.txnOpt = FeTxnOption{
+				autoCommit:                    true,
+				forcePessimisticLifecycleMode: true,
+			}
+			require.NoError(t, handler.Create(plainExec))
+			lockRemote(handler.GetTxn())
+			require.NoError(t, handler.Rollback(plainExec))
+			require.Nil(t, handler.GetTxn())
+			require.Equal(t, lockservice.BoundedUnlockNone, handler.LastBoundedUnlockStatus())
+
+			// 2. Bounded-unlock user session Rollback records InlineReleased, and
+			// the next Create resets LastBoundedUnlockStatus back to None.
+			boundedExec := newTestExecCtx(reqCtx, ctrl)
+			boundedExec.ses = ses
+			boundedExec.stmt = &tree.AlterTable{}
+			boundedExec.txnOpt = FeTxnOption{
+				autoCommit:                    true,
+				forcePessimisticLifecycleMode: true,
+				implicitCommitBefore:          true,
+			}
+			boundedExec.txnOpt.withTxnUnlockWait(time.Second)
+			require.NoError(t, handler.Create(boundedExec))
+			require.Equal(t, lockservice.BoundedUnlockNone, handler.LastBoundedUnlockStatus())
+			lockRemote(handler.GetTxn())
+			require.NoError(t, handler.Rollback(boundedExec))
+			require.Nil(t, handler.GetTxn())
+			require.Equal(t, lockservice.BoundedUnlockInlineReleased, handler.LastBoundedUnlockStatus())
+
+			// Next Create resets the status before the new txn finishes; Commit records InlineReleased.
+			require.NoError(t, handler.Create(boundedExec))
+			require.Equal(t, lockservice.BoundedUnlockNone, handler.LastBoundedUnlockStatus())
+			lockRemote(handler.GetTxn())
+			require.NoError(t, handler.Commit(boundedExec))
+			require.Nil(t, handler.GetTxn())
+			require.Equal(t, lockservice.BoundedUnlockInlineReleased, handler.LastBoundedUnlockStatus())
+
+			// 3. Blocked remote unlock records DeferredQueued across both Rollback and Commit.
+			blocked.Store(true)
+			defer blocked.Store(false)
+
+			degradedExec := newTestExecCtx(reqCtx, ctrl)
+			degradedExec.ses = ses
+			degradedExec.stmt = &tree.AlterTable{}
+			degradedExec.txnOpt = FeTxnOption{
+				autoCommit:                    true,
+				forcePessimisticLifecycleMode: true,
+				implicitCommitBefore:          true,
+			}
+			degradedExec.txnOpt.withTxnUnlockWait(40 * time.Millisecond)
+
+			require.NoError(t, handler.Create(degradedExec))
+			lockRemote(handler.GetTxn())
+			require.NoError(t, handler.Rollback(degradedExec))
+			require.Nil(t, handler.GetTxn())
+			require.Equal(t, lockservice.BoundedUnlockDeferredQueued, handler.LastBoundedUnlockStatus())
+
+			require.NoError(t, handler.Create(degradedExec))
+			lockRemote(handler.GetTxn())
+			require.NoError(t, handler.Commit(degradedExec))
+			require.Nil(t, handler.GetTxn())
+			require.Equal(t, lockservice.BoundedUnlockDeferredQueued, handler.LastBoundedUnlockStatus())
+
+			// 4. Fill deferred backlog (64 entries) and verify KILL QUERY (reqCtx cancel)
+			// aborts user session Create while waiting for AcquireBoundedUnlock capacity,
+			// whereas an ordinary user session (txnUnlockWait == 0) is NOT blocked.
+			const backlogTarget = 64
+			for range backlogTarget - 2 {
+				op, err := realTxnClient.New(
+					ctx,
+					timestamp.Timestamp{},
+					client.WithTxnMode(txn.TxnMode_Pessimistic),
+					client.WithTxnIsolation(txn.TxnIsolation_RC),
+					client.WithBoundedTxnUnlock(20*time.Millisecond),
+				)
+				require.NoError(t, err)
+				op.AddWorkspace(newBoundedUnlockTestWorkspace())
+				lockRemote(op)
+				require.NoError(t, op.Rollback(ctx))
+				require.Equal(t, lockservice.BoundedUnlockDeferredQueued, client.LastBoundedUnlockStatus(op))
+			}
+
+			// Ordinary user session still creates without blocking on deferred backlog.
+			require.NoError(t, handler.Create(plainExec))
+			require.Equal(t, lockservice.BoundedUnlockNone, handler.LastBoundedUnlockStatus())
+			require.NoError(t, handler.Rollback(plainExec))
+
+			// Bounded user session blocks in AcquireBoundedUnlock until reqCtx is canceled.
+			killCtx, killQuery := context.WithCancel(reqCtx)
+			defer killQuery()
+			killExec := newTestExecCtx(killCtx, ctrl)
+			killExec.ses = ses
+			killExec.stmt = &tree.AlterTable{}
+			killExec.txnOpt = FeTxnOption{
+				autoCommit:                    true,
+				forcePessimisticLifecycleMode: true,
+				implicitCommitBefore:          true,
+			}
+			killExec.txnOpt.withTxnUnlockWait(time.Second)
+
+			createErrC := make(chan error, 1)
+			go func() {
+				createErrC <- handler.Create(killExec)
+			}()
+			select {
+			case err := <-createErrC:
+				t.Fatalf("bounded user session Create should block while deferred backlog is full, got: %v", err)
+			case <-time.After(100 * time.Millisecond):
+			}
+			killQuery()
+			select {
+			case err := <-createErrC:
+				require.ErrorIs(t, err, context.Canceled)
+			case <-time.After(3 * time.Second):
+				t.Fatal("KILL QUERY did not abort user session bounded-unlock admission wait")
+			}
+			require.Nil(t, handler.GetTxn())
+			require.Equal(t, lockservice.BoundedUnlockNone, handler.LastBoundedUnlockStatus())
+
+			// 5. Verify FeTxnOption.Close and ExecCtx lifecycle resets do not leak txnUnlockWait.
+			var opt FeTxnOption
+			opt.withTxnUnlockWait(500 * time.Millisecond)
+			require.Equal(t, 500*time.Millisecond, opt.txnUnlockWait)
+			opt.Close()
+			require.Zero(t, opt.txnUnlockWait)
+
+			genExec := &ExecCtx{txnUnlockWait: 500 * time.Millisecond}
+			genExec.beginStatementGeneration(nil)
+			require.Zero(t, genExec.txnUnlockWait)
+			genExec.txnUnlockWait = 500 * time.Millisecond
+			genExec.Close()
+			require.Zero(t, genExec.txnUnlockWait)
+
+			// Unblock remote unlock and let deferred entries drain cleanly before teardown.
+			blocked.Store(false)
+			require.Eventually(t, func() bool {
+				probeCtx, probeStop := context.WithTimeout(ctx, 100*time.Millisecond)
+				defer probeStop()
+				tok, err := lockservice.AcquireBoundedUnlock(probeCtx, origin)
+				if err != nil {
+					return false
+				}
+				tok.Release()
+				return true
+			}, 10*time.Second, 50*time.Millisecond)
+		},
+		func(cfg *lockservice.Config) {
+			if cfg.ServiceID == "fe-bounded-owner" {
+				cfg.ServerOptions = append(cfg.ServerOptions, lockservice.WithServerMessageFilter(func(req *lock.Request) bool {
+					if blocked.Load() && (req.Method == lock.Method_Unlock || req.Method == lock.Method_BatchUnlock) {
+						return false
+					}
+					return true
+				}))
+			}
+		},
+	)
 }

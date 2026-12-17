@@ -508,6 +508,62 @@ func TestValueCallFilterCompaction(t *testing.T) {
 	require.Equal(t, before, proc.Mp().CurrNB())
 }
 
+// An owner that compacts its batch between roots, as a callback table
+// function does when some invocations end, keeps one evaluation of f per
+// batch with SharedSubexpressions.Compact, and the shared subexpression
+// x + 1 is evaluated again on the compacted rows.
+func TestSharedSubexpressionsCompact(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	before := proc.Mp().CurrNB()
+	exprs := []*plan.Expr{
+		dependentFunction(t, proc, "and",
+			dependentFunction(t, proc, ">", valueCallTestPick(t, 1), dependentInt(10)),
+			dependentFunction(t, proc, ">", dependentFunction(t, proc, "+", valueCallTestColumn(), dependentInt(1)), dependentInt(0))),
+		valueCallTestPick(t, 2),
+		dependentFunction(t, proc, "+", valueCallTestColumn(), dependentInt(1)),
+	}
+	picks := BindValuePicks(exprs...)
+	executors, err := NewExpressionExecutorsSharingValues(proc, exprs, nil, picks)
+	require.NoError(t, err)
+	slots := make([]*ExpressionExecutor, len(executors))
+	for i := range executors {
+		slots[i] = &executors[i]
+	}
+	shared := ShareCommonSubexpressions(exprs, slots).WithValuePicks(picks)
+	require.NotNil(t, shared)
+	require.NotEmpty(t, shared.states)
+	counter := countValueCalls(t, false, executors...)
+	bat := valueCallTestBatch(t, proc, []int64{1, 2, 3, 4}, nil)
+	for round := 1; round <= 2; round++ {
+		shared.NewBatch()
+		v, err := executors[0].Eval(proc, []*batch.Batch{bat}, nil)
+		require.NoError(t, err)
+		var rows bitmap.Bitmap
+		require.NoError(t, rows.InitWithBools(vector.MustFixedColNoTypeCheck[bool](v)[:4], nil, proc.Mp()))
+		compacted := batch.NewWithSize(1)
+		compacted.Vecs[0] = vector.NewVec(types.T_int64.ToType(), proc.Mp())
+		require.NoError(t, compacted.Vecs[0].UnionByMask(bat.Vecs[0], &rows, proc.Mp()))
+		compacted.SetRowCount(rows.Count())
+		require.NoError(t, shared.Compact(&rows))
+		rows.Free()
+		v, err = executors[1].Eval(proc, []*batch.Batch{compacted}, nil)
+		require.NoError(t, err)
+		require.Equal(t, []any{int64(3), int64(4), int64(5)}, int64sOf(t, v))
+		v, err = executors[2].Eval(proc, []*batch.Batch{compacted}, nil)
+		require.NoError(t, err)
+		require.Equal(t, []any{int64(3), int64(4), int64(5)}, int64sOf(t, v))
+		require.Equal(t, round, counter.evals)
+		compacted.Clean(proc.Mp())
+	}
+	require.Equal(t, []int64{1, 2, 3, 4, 1, 2, 3, 4}, counter.inputs)
+	shared.ResetForNextQuery()
+	for _, e := range executors {
+		e.Free()
+	}
+	bat.Clean(proc.Mp())
+	require.Equal(t, before, proc.Mp().CurrNB())
+}
+
 // A group's keys and aggregate arguments, lists built with one ValuePicks,
 // evaluate f once per batch: group by f(x).1, f(x).2 with count(distinct
 // f(x).*).

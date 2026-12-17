@@ -4620,6 +4620,7 @@ func createPubs(
 		return err
 	}
 	principalMaps := make(map[catalogRestoreAccountPair]*catalogRestorePrincipalIdentityMap)
+	var batch publicationReplayBatch
 
 	for _, pubInfo := range pubInfos {
 		targetAccount, ok := targetAccounts[pubInfo.PubAccountName]
@@ -4661,12 +4662,12 @@ func createPubs(
 		// The CREATE statement carries the stable database name. createPublication
 		// resolves it inside the target tenant and persists the current database
 		// ID, so the historical PubInfo.DbId must not be replayed.
-		err = createPublicationFromRestoreInfo(toCtx, bh, pubInfo, snapshotTs, omittedViews)
+		err = createPublicationFromRestoreInfo(toCtx, bh, pubInfo, snapshotTs, omittedViews, &batch)
 		if err != nil {
 			return
 		}
 	}
-	return
+	return batch.write(ctx, bh)
 }
 
 func findSnapshotSubscriptionToRestore(

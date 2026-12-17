@@ -525,6 +525,25 @@ func fullTextMatchReferencesTag(expr *plan.Expr, tag int32) bool {
 	return false
 }
 
+// Aggregate pullup can remove every input row of a group before the aggregate
+// evaluates. Admit only inputs whose evaluation is total across that boundary.
+// Function metadata does not cover every execution-time error, so do not try to
+// whitelist individual scalar functions here.
+func aggPullupHasOnlyTotalInputs(agg *plan.Node) bool {
+	for _, aggregate := range agg.AggList {
+		fn := aggregate.GetF()
+		if fn == nil {
+			return false
+		}
+		for _, input := range fn.Args {
+			if input.GetCol() == nil && input.GetLit() == nil {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 func applyAggPullup(rootID int32, join, agg, leftScan, rightScan *plan.Node, builder *QueryBuilder) bool {
 	//rightcol must be primary key of right table
 	// or we  add rowid in group by, implement this in the future
@@ -590,6 +609,10 @@ func applyAggPullup(rootID int32, join, agg, leftScan, rightScan *plan.Node, bui
 	}
 
 	if agg.Stats.Outcnt/leftScan.Stats.Outcnt < join.Stats.Outcnt/agg.Stats.Outcnt || join.Stats.Selectivity > 0.95 {
+		return false
+	}
+
+	if !aggPullupHasOnlyTotalInputs(agg) {
 		return false
 	}
 

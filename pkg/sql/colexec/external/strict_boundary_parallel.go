@@ -26,6 +26,7 @@ import (
 	"sync"
 
 	"github.com/gogo/protobuf/proto"
+	"github.com/spkg/bom"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
@@ -63,27 +64,28 @@ type strictOffsetSource struct {
 // object. It holds no readers or file service. The caller binds it to the
 // original source options (including NULLIF) and the same statement.
 type StrictCSVRangeProof struct {
-	path     string
-	identity fileservice.ObjectIdentity
-	start    int64
-	readers  int
-	workers  int
-	config   csvparser.CSVConfig
-	cols     []*plan.ColDef
-	offsets  []int64
+	path        string
+	identity    fileservice.ObjectIdentity
+	start       int64
+	readers     int
+	workers     int
+	config      csvparser.CSVConfig
+	recordLimit int64
+	cols        []*plan.ColDef
+	offsets     []int64
 }
 
 func newStrictCSVRangeProof(s strictOffsetSource, param *tree.ExternParam, readers int, cols []*plan.ColDef, offsets []int64) *StrictCSVRangeProof {
 	return &StrictCSVRangeProof{
 		path: s.path, identity: s.identity, start: param.FileStartOff,
-		readers: readers, workers: s.workers, config: s.config,
+		readers: readers, workers: s.workers, config: s.config, recordLimit: param.CSVRecordLimit,
 		cols: plan2.DeepCopyColDefList(cols), offsets: slices.Clone(offsets),
 	}
 }
 
 func (p *StrictCSVRangeProof) matches(s strictOffsetSource, param *tree.ExternParam, readers int, cols []*plan.ColDef) bool {
 	return p != nil && p.path == s.path && p.start == param.FileStartOff &&
-		p.readers == readers && p.workers == s.workers &&
+		p.readers == readers && p.workers == s.workers && p.recordLimit == param.CSVRecordLimit &&
 		p.identity.Size == s.identity.Size && p.identity.ETag == s.identity.ETag &&
 		p.identity.VersionID == s.identity.VersionID && reflect.DeepEqual(p.config, s.config) &&
 		slices.EqualFunc(p.cols, cols, func(a, b *plan.ColDef) bool { return proto.Equal(a, b) })
@@ -426,4 +428,74 @@ func runStrictProofStage(ctx context.Context, workers int, run func(context.Cont
 		ok = ok && !result.failed()
 	}
 	return ok, nil
+}
+
+// proveWindow is only used for the dialect admitted by bind, with the record
+// limit carried to every LOAD reader. An unescaped LF can be data only in a
+// quoted field. If no quote could open in the preceding limit+1 bytes, such
+// a field would already exceed the raw record limit in the LEFT range. Its
+// reader must fail before reaching the cut, even for malformed input. Doubled
+// quotes and escapes are charged at their raw size by the execution parser.
+//
+// Each worker reads one extra byte on the left to recognize openers across
+// seams. The caller leaves at least two record limits before the cut and
+// strictProofFits reserves the restart prefix after it.
+func (s strictOffsetSource) proveWindow(ctx context.Context, target int64) (bool, error) {
+	width := s.config.MaxRecordSize + 1
+	start := target - 1 - width
+	stride := width / int64(s.workers)
+	return runStrictProofStage(ctx, s.workers, func(ctx context.Context, i int) strictPlanningReadResult {
+		left := start + int64(i)*stride
+		right := left + stride
+		last := i == s.workers-1
+		if last {
+			right = target + 3
+		}
+		return s.scan(ctx, left-1, right, func(r io.Reader) error {
+			return checkStrictWindow(ctx, r, s.config.FieldsTerminatedBy[0], right-left, last)
+		})
+	})
+}
+
+func checkStrictWindow(ctx context.Context, r io.Reader, sep byte, size int64, last bool) error {
+	var buf [64*1024 + 1]byte
+	if _, err := io.ReadFull(r, buf[:1]); err != nil {
+		return err
+	}
+	if last {
+		size -= 4 // LF and the three bytes checked by bom.Clean
+	}
+	for size > 0 {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		n := min(size, int64(len(buf)-1))
+		if _, err := io.ReadFull(r, buf[1:n+1]); err != nil {
+			return err
+		}
+		// With UnescapedQuote, mid-field quotes (e.g. JSON) are literal.
+		// Only field/record starts can open a quoted field. Counting even
+		// escaped separators as possible starts is conservative.
+		for part := buf[:n+1]; len(part) > 1; {
+			at := bytes.IndexByte(part[1:], '"')
+			if at < 0 {
+				break
+			}
+			if part[at] == sep || part[at] == '\n' || part[at] == '\r' {
+				return errStrictBoundaryUnverified
+			}
+			part = part[at+1:]
+		}
+		buf[0] = buf[n]
+		size -= n
+	}
+	if last {
+		if _, err := io.ReadFull(r, buf[1:5]); err != nil {
+			return err
+		}
+		if buf[0] == '\\' || buf[0] == '\r' || buf[0] == '\n' || buf[1] != '\n' || len(bom.Clean(buf[2:5])) != 3 {
+			return errStrictBoundaryUnverified
+		}
+	}
+	return nil
 }
