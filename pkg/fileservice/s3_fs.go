@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"encoding/binary"
 	"errors"
 	"io"
 	"iter"
@@ -834,6 +835,13 @@ read_memory_cache:
 		}
 	}
 
+	// Range leaders recheck memory after acquiring the merge. Followers
+	// that already declined a download must not enter its disk wait again.
+	// In both cases, fetch any remaining misses directly.
+	if readMode == s3ReadMinimal && (finishMerge != nil || vector.downloadDeclined) {
+		goto read_s3
+	}
+
 read_disk_cache:
 	if source == nil {
 		source = beginCacheRead(vector, s.memCache, s.diskCache)
@@ -950,15 +958,28 @@ read_disk_cache:
 
 	// Keep cache hits and decoded memory admission, but don't start or join
 	// a whole-file fill for a small cold extent on a locking read.
-	if readMode == s3ReadDefault && (vector.downloadDeclined || s.preferMinimalReadOnMiss(ctx, vector)) {
+	if readMode == s3ReadDefault && s.preferMinimalReadOnMiss(ctx, vector) {
 		readMode = s3ReadMinimal
 	}
 	if readMode == s3ReadMinimal {
 		goto read_s3
 	}
+	if vector.downloadDeclined {
+		readMode = s3ReadMinimal
+	}
+
+merge_read:
 	if mayReadMemoryCache || mayReadDiskCache {
-		// may read caches, merge
-		mergeKey := s.readMergeKey(vector)
+		var mergeKey IOMergeKey
+		if readMode == s3ReadMinimal {
+			var ok bool
+			mergeKey, ok = s.fallbackRangeMergeKey(vector)
+			if !ok {
+				goto read_s3
+			}
+		} else {
+			mergeKey = s.readMergeKey(vector)
+		}
 		if mergeKey.FullObject && !mergeKey.CacheFill {
 			// No full-object fill was scheduled. Let stream destinations progress
 			// without waiting for an unrelated reader.
@@ -977,6 +998,11 @@ read_disk_cache:
 			metric.FSReadDurationIOMerger.Observe(time.Since(startLock).Seconds())
 			LogEvent(ctx, str_ioMerger_Merge_initiate)
 			LogEvent(ctx, str_ioMerger_Merge_end)
+			if readMode == s3ReadMinimal {
+				// A previous range leader may have published between our
+				// initial memory miss and acquiring this generation.
+				goto read_memory_cache
+			}
 		} else {
 			LogEvent(ctx, str_ioMerger_Merge_wait)
 			completed, waitErr := waitForIOGeneration(ctx, mergeKey, generation, waitDuration)
@@ -1016,38 +1042,10 @@ read_disk_cache:
 					}
 					goto read_disk_cache
 				}
+				// The full-object generation is still busy. Join at most one
+				// exact range generation, as for a declined download.
 				readMode = s3ReadMinimal
-				if rangeKey, ok := s.singleEntryRangeMergeKey(vector); ok {
-					LogEvent(ctx, str_ioMerger_Merge_begin)
-					rangeMergeStart := time.Now()
-					rangeDone, rangeGeneration := s.ioMerger.merge(rangeKey)
-					if rangeDone != nil {
-						finishMerge = rangeDone
-						stats.AddS3FSReadIOMergerTimeConsumption(time.Since(rangeMergeStart))
-						metric.FSReadDurationIOMerger.Observe(time.Since(rangeMergeStart).Seconds())
-						LogEvent(ctx, str_ioMerger_Merge_initiate)
-						LogEvent(ctx, str_ioMerger_Merge_end)
-					} else {
-						LogEvent(ctx, str_ioMerger_Merge_wait)
-						completed, waitErr = waitForIOGeneration(
-							ctx, rangeKey, rangeGeneration, maxIOWaitDuration,
-						)
-						rangeMergeTime := time.Since(rangeMergeStart)
-						stats.AddS3FSReadIOMergerTimeConsumption(rangeMergeTime)
-						metric.FSReadDurationIOMerger.Observe(rangeMergeTime.Seconds())
-						LogEvent(ctx, str_ioMerger_Merge_end)
-						if waitErr != nil {
-							return waitErr
-						}
-						if completed {
-							if mayReadMemoryCache {
-								goto read_memory_cache
-							}
-							goto read_disk_cache
-						}
-					}
-				}
-				goto read_s3
+				goto merge_read
 			}
 			if completed {
 				if mayReadMemoryCache {
@@ -1420,44 +1418,47 @@ func (s *S3FS) readMergeKey(vector *IOVector) IOMergeKey {
 	return key
 }
 
-func (s *S3FS) singleEntryRangeMergeKey(vector *IOVector) (IOMergeKey, bool) {
-	var target *IOEntry
+// A range fallback cannot promise a separate disk file while the whole
+// object is being filled. Merge only if a memory hit can deliver every
+// missing output to a follower.
+func (s *S3FS) fallbackRangeMergeKey(vector *IOVector) (IOMergeKey, bool) {
+	if s.memCache == nil || s.memCache.closed.Load() || vector.Policy.Any(SkipMemoryCache) {
+		return IOMergeKey{}, false
+	}
+	key := IOMergeKey{Path: vector.FilePath, Policy: vector.Policy, CacheFill: true, Offset: math.MaxInt64}
+	capacity := s.memCache.cache.Capacity()
+	var total int64
+	layout := make([]byte, 0, 64)
 	for i := range vector.Entries {
-		entry := &vector.Entries[i]
-		if entry.done {
+		e := &vector.Entries[i]
+		if e.done {
 			continue
 		}
-		if target != nil || entry.Offset < 0 || entry.Size <= 0 ||
-			entry.Offset > math.MaxInt64-entry.Size ||
-			entry.WriterForRead != nil || entry.ReadCloserForRead != nil {
+		k, ok := vector.cacheKey("", i, false)
+		if !ok || e.readAtMost || e.Offset < 0 || e.Size <= 0 || e.Offset > math.MaxInt64-e.Size {
 			return IOMergeKey{}, false
 		}
-		target = entry
+		size := e.CachedDataSize
+		if size == 0 {
+			size = e.Size
+		}
+		if size < 0 || size > capacity-total {
+			return IOMergeKey{}, false
+		}
+		total += size
+		key.Offset = min(key.Offset, e.Offset)
+		key.End = max(key.End, e.Offset+e.Size)
+		// Length-prefix the bounded format so even binary names are unambiguous.
+		layout = binary.AppendUvarint(layout, uint64(e.Offset))
+		layout = binary.AppendUvarint(layout, uint64(e.Size))
+		layout = binary.AppendUvarint(layout, uint64(len(k.Representation)))
+		layout = append(layout, k.Representation...)
 	}
-	if target == nil {
+	if total == 0 || vector.Policy.Any(MemoryCacheNoEvict) && s.memCache.cannotReserveWithoutEviction(total) {
 		return IOMergeKey{}, false
 	}
-
-	canPublish := target.ToCacheData.Decode != nil && cacheableFormat(target.ToCacheData.Format) && s.memCache != nil &&
-		!vector.Policy.Any(SkipMemoryCacheReads, SkipMemoryCacheWrites)
-	if canPublish && vector.Policy.Any(MemoryCacheNoEvict) && s.memCache.cannotReserveWithoutEviction(target.CachedDataSize) {
-		canPublish = false
-	}
-	if !canPublish {
-		canPublish = s.diskCache != nil && vector.Policy.CacheIOEntry() &&
-			!vector.Policy.Any(SkipDiskCacheReads, SkipDiskCacheWrites)
-	}
-	if !canPublish {
-		return IOMergeKey{}, false
-	}
-
-	return IOMergeKey{
-		Path:      vector.FilePath,
-		Offset:    target.Offset,
-		End:       target.Offset + target.Size,
-		Policy:    vector.Policy,
-		CacheFill: true,
-	}, true
+	key.rangeLayout = string(layout)
+	return key, true
 }
 
 func (s *S3FS) willCacheFullObject(vector *IOVector) bool {
