@@ -1019,3 +1019,62 @@ func TestPreparedDoMigrationInheritedMode(t *testing.T) {
 		})
 	}
 }
+
+func TestProcedureStoredSQLModeMigrationGate(t *testing.T) {
+	ctx := context.Background()
+	initSession := func(s *Session, mode string) {
+		s.gSysVars.mp["sql_mode"] = mode
+		s.sesSysVars = s.gSysVars.Clone()
+		s.SetTenantInfo(&TenantInfo{Tenant: GetDefaultTenant(), DefaultRole: moAdminRoleName})
+	}
+	t.Run("non-DO with matching session mode exports", func(t *testing.T) {
+		source, wire := newScalarSQLTestSession(t, 53)
+		initSession(source, "ANSI_QUOTES")
+		_, err := scalarSQLRequest(t, source, wire, COM_STMT_PREPARE, []byte("SELECT 1"))
+		require.NoError(t, err)
+		source.GetTxnCompileCtx().SetExecCtx(nil)
+		stmts, notReplayable := source.getPrepareStmtsForMigration()
+		require.False(t, notReplayable)
+		require.Len(t, stmts, 1)
+		stmts[0].storedSQLMode = true
+		stmts[0].schedulingSQLMode = sessionSQLModeForParser(source)
+		rt := &Routine{mc: newMigrateController()}
+		rt.setSession(source)
+		out := &query.MigrateConnFromResponse{}
+		require.NoError(t, rt.migrateConnectionFromWithContext(ctx, out))
+		require.Len(t, out.PrepareStmts, 1)
+		require.Zero(t, out.PrepareStmts[0].RequiredProtocolVersion)
+	})
+	t.Run("non-DO with differing stored mode stays on source", func(t *testing.T) {
+		source, wire := newScalarSQLTestSession(t, 54)
+		initSession(source, "")
+		_, err := scalarSQLRequest(t, source, wire, COM_STMT_PREPARE, []byte("SELECT 1"))
+		require.NoError(t, err)
+		source.GetTxnCompileCtx().SetExecCtx(nil)
+		stmts, notReplayable := source.getPrepareStmtsForMigration()
+		require.False(t, notReplayable)
+		require.Len(t, stmts, 1)
+		stmts[0].storedSQLMode = true
+		stmts[0].schedulingSQLMode = "ANSI_QUOTES"
+		rt := &Routine{mc: newMigrateController()}
+		rt.setSession(source)
+		require.ErrorIs(t, rt.migrateConnectionFromWithContext(ctx, &query.MigrateConnFromResponse{}),
+			moerr.GetOkExpectedNotSafeToStartTransfer())
+	})
+	t.Run("DO with stored mode stays on source even when mode matches", func(t *testing.T) {
+		source, wire := newScalarSQLTestSession(t, 55)
+		initSession(source, "ANSI_QUOTES")
+		_, err := scalarSQLRequest(t, source, wire, COM_STMT_PREPARE, []byte("DO 1"))
+		require.NoError(t, err)
+		source.GetTxnCompileCtx().SetExecCtx(nil)
+		stmts, notReplayable := source.getPrepareStmtsForMigration()
+		require.False(t, notReplayable)
+		require.Len(t, stmts, 1)
+		stmts[0].storedSQLMode = true
+		stmts[0].schedulingSQLMode = sessionSQLModeForParser(source)
+		rt := &Routine{mc: newMigrateController()}
+		rt.setSession(source)
+		require.ErrorIs(t, rt.migrateConnectionFromWithContext(ctx, &query.MigrateConnFromResponse{}),
+			moerr.GetOkExpectedNotSafeToStartTransfer())
+	})
+}
