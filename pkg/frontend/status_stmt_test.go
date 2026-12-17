@@ -64,3 +64,16 @@ func TestExecCtxCloseClearsPersistentDropTableTargets(t *testing.T) {
 	execCtx.Close()
 	require.Nil(t, execCtx.persistentDropTableTargets)
 }
+
+func TestLoadDataInfo(t *testing.T) {
+	stmt := &tree.Load{DuplicateHandling: &tree.DuplicateKeyError{}}
+	require.Equal(t, "Records: 0  Deleted: 0  Skipped: 0  Warnings: 0", loadDataInfo(stmt, 0, 0))
+	require.Equal(t, "Records: 4294967296  Deleted: 0  Skipped: 0  Warnings: 3", loadDataInfo(stmt, 1<<32, 3))
+	stmt.Local = true
+	require.Empty(t, loadDataInfo(stmt, 2, 0))
+	stmt.Local = false
+	for _, mode := range []tree.DuplicateKey{&tree.DuplicateKeyIgnore{}, &tree.DuplicateKeyReplace{}} {
+		stmt.DuplicateHandling = mode
+		require.Empty(t, loadDataInfo(stmt, 2, 0))
+	}
+}

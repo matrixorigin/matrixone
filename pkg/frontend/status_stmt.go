@@ -16,6 +16,7 @@ package frontend
 
 import (
 	"context"
+	"fmt"
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -345,6 +346,7 @@ func (resper *MysqlResp) respStatus(ses *Session,
 			err = doDropProcedureWithDB(execCtx.reqCtx, ses, execCtx.stmt)
 
 		case *tree.Load:
+			res.data = loadDataInfo(st, res.affectedRows, res.warnings)
 			if st.Local && execCtx.isIssue3482 {
 				isIssue3482 = true
 				localFileName = st.Param.Filepath
@@ -367,4 +369,13 @@ func (resper *MysqlResp) respStatus(ses *Session,
 		}
 	}
 	return
+}
+
+// Only ordinary server-side LOAD has one affected row per input record.
+// IGNORE and REPLACE need separate skipped and deleted counts.
+func loadDataInfo(stmt *tree.Load, records uint64, warnings uint16) string {
+	if _, plain := stmt.DuplicateHandling.(*tree.DuplicateKeyError); stmt.Local || !plain {
+		return ""
+	}
+	return fmt.Sprintf("Records: %d  Deleted: 0  Skipped: 0  Warnings: %d", records, warnings)
 }
