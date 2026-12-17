@@ -98,4 +98,32 @@ null  𝄀
 2  𝄀
 3  𝄀
 10
+create table empty_set_values (id int primary key, s set('', 'a'), c char(2));
+insert into empty_set_values values (1,0,'k'),(2,1,'k'),(3,0,'k'),(4,2,'m');
+select s from empty_set_values where id in (1,4) union distinct select s from empty_set_values where id = 2 order by length(s), find_in_set('',s);
+➤ s[12,65535,0]  𝄀
+  𝄀
+a
+select s,c from empty_set_values where id in (1,4) union distinct select s,c from empty_set_values where id = 2 order by c, find_in_set('',s);
+➤ s[12,65535,0]  ¦  c[1,2,0]  𝄀
+  ¦  k  𝄀
+a  ¦  m
+select s,c from empty_set_values where id in (1,4) union all select s,c from empty_set_values where id = 2 order by c, find_in_set('',s);
+➤ s[12,65535,0]  ¦  c[1,2,0]  𝄀
+  ¦  k  𝄀
+  ¦  k  𝄀
+a  ¦  m
+select s,c from empty_set_values where id in (1,4) except select s,c from empty_set_values where id = 2 order by c, find_in_set('',s);
+➤ s[12,65535,0]  ¦  c[1,2,0]  𝄀
+a  ¦  m
+select s,c from empty_set_values where id in (1,3,4) except all select s,c from empty_set_values where id = 2 order by c, find_in_set('',s);
+➤ s[12,65535,0]  ¦  c[1,2,0]  𝄀
+  ¦  k  𝄀
+a  ¦  m
+select s,c from empty_set_values where id in (1,4) intersect select s,c from empty_set_values where id = 2 order by c, find_in_set('',s);
+➤ s[12,65535,0]  ¦  c[1,2,0]  𝄀
+  ¦  k
+select s,c from empty_set_values where id in (1,3,4) intersect all select s,c from empty_set_values where id = 2 order by c, find_in_set('',s);
+➤ s[12,65535,0]  ¦  c[1,2,0]  𝄀
+  ¦  k
 drop database compound_enum_set_order;

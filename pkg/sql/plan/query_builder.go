@@ -5683,7 +5683,6 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 	// added to ctx.projects by ORDER BY are included in the PROJECT node
 	var orderBys []*plan.OrderBySpec
 	if astOrderBy != nil {
-		ctx.setOperationInputTag = lastTag
 		// The grouping-set rewrite builds a UNION context whose DISTINCT flag is
 		// otherwise lost with the generated branches. Restore it while binding
 		// ORDER BY so ordinary expressions use the same projected-column-only
@@ -5801,7 +5800,9 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 					}
 				}
 				var err error
+				ctx.compoundOrderInputTag = lastTag
 				expr, err = orderBinder.BindExpr(order.Expr)
+				ctx.compoundOrderInputTag = 0
 				if err != nil {
 					return 0, err
 				}
