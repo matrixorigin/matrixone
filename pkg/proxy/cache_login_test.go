@@ -29,7 +29,7 @@ type loginTestBackend struct {
 }
 
 func (backend *loginTestBackend) cacheProfile() cacheProfile {
-	return cacheProfile{login: backend.GetCNServer().login, negotiated: true}
+	return cacheProfile{shape: frontend.CLIENT_PROTOCOL_41, negotiated: true}
 }
 
 func (backend *loginTestBackend) cacheClosed() bool { return false }
@@ -44,62 +44,59 @@ func TestConnCacheMatchesLoginWithinTenantLimit(t *testing.T) {
 	runtime.SetupServiceBasedRuntime("", rt)
 	resetCalls := 0
 	cache := newConnCache(t.Context(), "", rt.Logger(),
-		withMaxNumTotal(10), withMaxNumPerTenant(4), withAuthConstructor(nil),
-		withResetSessionFunc(func(context.Context, ServerConn) ([]byte, error) {
+		withMaxNumTotal(10), withMaxNumPerTenant(4), withRefreshSessionAuthFunc(allowCacheAuth),
+		withResetSessionFunc(func(context.Context, ServerConn) error {
 			resetCalls++
-			return nil, nil
+			return nil
 		}),
 	)
 	t.Cleanup(func() { require.NoError(t, cache.Close()) })
 
 	const tenantBucket = "shared-tenant-label"
-	base := cacheLoginIdentity{
-		principal:   "tenant:workflow:role_one",
-		originIP:    "127.0.0.1",
-		capability:  frontend.CLIENT_PROTOCOL_41,
-		collationID: 45,
-	}
+	base := cacheTestClient()
+	base.username = "workflow"
+	base.Tenant = "tenant"
+	base.role = "role_one"
+	base.collationID = 45
+	base.capability = frontend.CLIENT_PROTOCOL_41
 	enabled := base
 	enabled.capability |= frontend.CLIENT_MULTI_STATEMENTS
 	otherCollation := base
 	otherCollation.collationID = 46
 	otherRole := base
-	otherRole.principal = "tenant:workflow:role_two"
+	otherRole.role = "role_two"
 	otherOrigin := base
-	otherOrigin.originIP = "127.0.0.2"
+	otherOrigin.originAddr = "127.0.0.2"
 	modernEOF := base
 	modernEOF.capability |= frontend.CLIENT_DEPRECATE_EOF
 
-	newBackend := func(login cacheLoginIdentity) *loginTestBackend {
-		backend := &loginTestBackend{mockServerConn: newMockServerConn(nil)}
-		backend.setCN(&CNServer{login: login})
-		return backend
+	newBackend := func() *loginTestBackend {
+		return &loginTestBackend{mockServerConn: newMockServerConn(nil)}
 	}
-	firstEnabled := newBackend(enabled)
-	firstBase := newBackend(base)
-	secondEnabled := newBackend(enabled)
-	collationBackend := newBackend(otherCollation)
-	for _, backend := range []*loginTestBackend{firstEnabled, firstBase, secondEnabled, collationBackend} {
-		require.True(t, cache.Push(t.Context(), tenantBucket, backend, false))
-	}
+	firstEnabled, firstBase := newBackend(), newBackend()
+	secondEnabled, collationBackend := newBackend(), newBackend()
+	require.True(t, cache.Push(t.Context(), tenantBucket, firstEnabled, false, enabled))
+	require.True(t, cache.Push(t.Context(), tenantBucket, firstBase, false, base))
+	require.True(t, cache.Push(t.Context(), tenantBucket, secondEnabled, false, enabled))
+	require.True(t, cache.Push(t.Context(), tenantBucket, collationBackend, false, otherCollation))
 	// A return to a full profile cannot displace the other profiles.
-	require.False(t, cache.Push(t.Context(), tenantBucket, newBackend(enabled), false))
+	require.False(t, cache.Push(t.Context(), tenantBucket, newBackend(), false, enabled))
 	require.Equal(t, 4, cache.Count())
 	require.Equal(t, 4, resetCalls)
 
-	// Snapshot the handshake at publication, so later changes to source state
-	// cannot alter what checkout considers compatible.
-	firstEnabled.GetCNServer().login = base
-	for _, login := range []cacheLoginIdentity{otherRole, otherOrigin, modernEOF} {
-		require.Nil(t, cache.Pop(tenantBucket, 1, nil, nil, clientInfo{login: login}))
+	for _, login := range []clientInfo{otherRole, otherOrigin, modernEOF} {
+		require.Nil(t, cache.Pop(t.Context(), tenantBucket, 1, nil, nil, login))
 		require.Equal(t, 4, cache.Count())
 	}
 	for _, backend := range []*loginTestBackend{firstEnabled, firstBase, secondEnabled, collationBackend} {
 		require.Zero(t, backend.checkoutCalls)
 	}
 
+	// A database is selected during reauthentication and can change on reuse.
+	base.database = "another_db"
+	base.capability |= frontend.CLIENT_CONNECT_WITH_DB
 	for _, test := range []struct {
-		login cacheLoginIdentity
+		login clientInfo
 		want  *loginTestBackend
 	}{
 		{base, firstBase},
@@ -107,7 +104,7 @@ func TestConnCacheMatchesLoginWithinTenantLimit(t *testing.T) {
 		{enabled, secondEnabled},
 		{otherCollation, collationBackend},
 	} {
-		got := cache.Pop(tenantBucket, 1, nil, nil, clientInfo{login: test.login})
+		got := cache.Pop(t.Context(), tenantBucket, 1, nil, nil, test.login)
 		require.Same(t, test.want, got)
 		require.Equal(t, 1, test.want.checkoutCalls)
 		require.NoError(t, got.Close())

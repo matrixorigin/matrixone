@@ -4605,24 +4605,6 @@ func executeStmtWithWorkspace(ses FeSession,
 	if ses.IsDerivedStmt() {
 		return
 	}
-	if _, assigningID := execCtx.stmt.(*tree.SetConnectionID); assigningID {
-		if session, ok := ses.(*Session); ok && session.awaitingProxyCheckout {
-			if err := session.refreshProxyLogin(execCtx.reqCtx); err != nil {
-				return err
-			}
-			session.awaitingProxyCheckout = false
-			if protocol, ok := session.GetResponser().(*MysqlResp); ok {
-				if wire, ok := protocol.mysqlRrWr.(*MysqlProtocolImpl); ok && wire.tcpConn != nil {
-					limit, err := session.GetSessionSysVar("max_allowed_packet")
-					if err != nil {
-						return err
-					}
-					wire.tcpConn.allowedPacketSize.Store(limit.(int64))
-				}
-			}
-			return dispatchStmt(ses, statsArr, execCtx)
-		}
-	}
 	execCtx.txnOpt.Close()
 	var autocommit bool
 	var finishMaxExecutionTimer func(error) error

@@ -40,7 +40,7 @@ func (i *IOEntry) within(start int64, end *int64) bool {
 	return i.Offset >= start && (end == nil || i.Size >= 0 && i.Offset <= *end && i.Size <= *end-i.Offset)
 }
 
-const maxSerialRangeReads = 8
+const maxSparseRangeReads = 8
 
 // cuts holds the first span of each additional GET in file order.
 type sparseReadPlan struct {
@@ -94,17 +94,17 @@ func (b readBatch) sparsePlan() sparseReadPlan {
 	// Allocate at most seven extra GETs. Each must save at least one GET's
 	// share of the large-range threshold. Tiny holes stay in the same request.
 	gap := func(i int) int64 { return merged[i].start - merged[i-1].end }
-	var top [maxSerialRangeReads]int
+	var top [maxSparseRangeReads]int
 	cuts := top[:0]
 	for i := 1; i < len(merged); i++ {
 		size := gap(i)
-		if size < minExpensiveRangeReadSpan/maxSerialRangeReads {
+		if size < minExpensiveRangeReadSpan/maxSparseRangeReads {
 			continue
 		}
 		j := sort.Search(len(cuts), func(j int) bool { return gap(cuts[j]) < size })
-		if j < maxSerialRangeReads-1 {
+		if j < maxSparseRangeReads-1 {
 			cuts = slices.Insert(cuts, j, i)
-			cuts = cuts[:min(len(cuts), maxSerialRangeReads-1)]
+			cuts = cuts[:min(len(cuts), maxSparseRangeReads-1)]
 		}
 	}
 	slices.Sort(cuts)

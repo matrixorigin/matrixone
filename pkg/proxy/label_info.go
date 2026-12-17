@@ -17,6 +17,7 @@ package proxy
 import (
 	"encoding/json"
 	"net"
+	"strconv"
 	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/clusterservice"
@@ -36,29 +37,79 @@ type labelInfo struct {
 	Labels map[string]string
 }
 
-// The physical CN connection retains these login settings across cache reuse.
-type cacheLoginIdentity struct {
-	principal   string // full tenant, username and requested role, without routing labels
-	originIP    string
-	capability  uint32
-	collationID int
-}
-
 // clientInfo contains the information of client, e.g. Tenant of the client
 type clientInfo struct {
-	login cacheLoginIdentity
 	// labelInfo contains tenant and labels of the client
 	labelInfo
 	// username of the client, unique under each tenant
 	username string
+	// role is the role explicitly requested during login, if any.
+	role string
+	// userInput is the complete login principal passed to CN authentication.
+	// It is kept separate from the cache identity because catalog resolution may
+	// change the effective role between cache generations.
+	userInput string
+	// database is the database requested by the current login. It is not part of
+	// cache identity because ResetSession clears it before reuse.
+	database string
 	// capability is the negotiated MySQL capability mask for this login.
 	capability uint32
+	// Collation negotiated during the physical MySQL handshake.
+	collationID int
 	// originIP that client used to communicate with server
 	originIP net.IP
+	// originAddr is the canonical source address, including any IPv6 zone.
+	originAddr string
+	// originScopeless is set when a link-local IPv6 source has no scope zone,
+	// so it cannot safely identify a cache entry.
+	originScopeless bool
 	// originPort is the origin port of client.
 	originPort uint16
 	// hash is the hash value of this client information.
 	hash LabelHash
+}
+
+// authUserInput returns the login principal expected by CN authentication.
+func (c clientInfo) authUserInput() string {
+	if c.userInput != "" {
+		return c.userInput
+	}
+	user := c.username
+	if c.Tenant != "" {
+		user = string(c.Tenant) + ":" + user
+	}
+	if c.role != "" {
+		user += ":" + c.role
+	}
+	return user
+}
+
+// originKey returns the canonical source identity, or empty when the source
+// address could not be determined and the connection must not be cached.
+func (c clientInfo) originKey() string {
+	if c.originScopeless {
+		return ""
+	}
+	if c.originAddr != "" {
+		return c.originAddr
+	}
+	if c.originIP != nil {
+		return c.originIP.String()
+	}
+	return ""
+}
+
+// clientAddress returns the address format expected by CN host admission.
+// IPv6 zones identify a local interface and are not part of CN's host check.
+func (c clientInfo) clientAddress() string {
+	host := c.originKey()
+	if c.originIP != nil {
+		host = c.originIP.String()
+	}
+	if host == "" {
+		return ""
+	}
+	return net.JoinHostPort(host, strconv.Itoa(int(c.originPort)))
 }
 
 // reservedLabels are the labels not allowed in user labels.

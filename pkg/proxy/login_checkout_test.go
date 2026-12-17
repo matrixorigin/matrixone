@@ -16,6 +16,7 @@ package proxy
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"net"
 	"testing"
@@ -24,33 +25,15 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-type checkoutReply struct {
-	command MySQLCmd
-	sql     string
-	status  uint16
-	fails   bool
+type databaseCheckoutCache struct {
+	mockConnCache
+	backend  ServerConn
+	database string
 }
 
-type checkoutBackend struct {
-	*shortHandshakeServerConn
-	t       *testing.T
-	replies []checkoutReply
-}
-
-func (backend *checkoutBackend) ExecStmt(stmt internalStmt, _ chan<- []byte) (bool, error) {
-	backend.t.Helper()
-	require.NotEmpty(backend.t, backend.replies, "unexpected checkout command")
-	reply := backend.replies[0]
-	backend.replies = backend.replies[1:]
-	require.Equal(backend.t, reply.command, stmt.cmdType)
-	require.Equal(backend.t, reply.sql, stmt.s)
-	require.True(backend.t, stmt.captureLoginOK)
-	if reply.fails {
-		return false, nil
-	}
-
-	backend.connResponse = checkoutOK(reply.status)[4:]
-	return true, nil
+func (c *databaseCheckoutCache) Pop(_ context.Context, _ cacheKey, _ uint32, _, _ []byte, client clientInfo) ServerConn {
+	c.database = client.database
+	return c.backend
 }
 
 func checkoutOK(status uint16) []byte {
@@ -68,39 +51,20 @@ func (writer *checkoutClientWriter) Write(data []byte) (int, error) {
 	return writer.data.Write(data)
 }
 
-func TestCachedLoginFinishesOnlyItsOwnDatabaseSelection(t *testing.T) {
+func TestCachedLoginUsesDatabaseAndStatusFromReauthentication(t *testing.T) {
 	const database = "selected_db"
 	const on = frontend.SERVER_STATUS_AUTOCOMMIT
 	const off = frontend.SERVER_STATUS_NO_BACKSLASH_ESCAPES
-	const active = frontend.SERVER_STATUS_IN_TRANS
-
 	for _, test := range []struct {
 		name     string
 		database string
-		initial  uint16
-		replies  []checkoutReply
 		final    uint16
 		fallback bool
 	}{
-		{name: "no_database", initial: off, final: off},
-		{
-			name: "selected_on", database: database, initial: on, final: on,
-			replies: []checkoutReply{{command: cmdInitDB, sql: database, status: on}},
-		},
-		{
-			name: "selected_off_finishes_catalog_read", database: database, initial: off, final: off,
-			replies: []checkoutReply{
-				{command: cmdInitDB, sql: database, status: off | active},
-				{command: cmdQuery, sql: "rollback", status: off},
-			},
-		},
-		{
-			name: "failed_catalog_cleanup_uses_fresh_login", database: database, initial: off, final: off, fallback: true,
-			replies: []checkoutReply{
-				{command: cmdInitDB, sql: database, status: off | active},
-				{command: cmdQuery, sql: "rollback", fails: true},
-			},
-		},
+		{name: "no_database", final: off},
+		{name: "selected_on", database: database, final: on},
+		{name: "selected_off", database: database, final: off},
+		{name: "reauth_failed_uses_fresh_login", database: database, final: on, fallback: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			connectionFixture, cleanup := createNewClientConn(t)
@@ -116,26 +80,23 @@ func TestCachedLoginFinishesOnlyItsOwnDatabaseSelection(t *testing.T) {
 			writer := &checkoutClientWriter{Conn: local}
 			client.mysqlProto.UseConn(writer)
 
-			cached := &checkoutBackend{
-				shortHandshakeServerConn: &shortHandshakeServerConn{
-					mockServerConn: newMockServerConn(nil),
-					connResponse:   checkoutOK(test.initial)[4:],
-				},
-				t:       t,
-				replies: test.replies,
+			cached := &shortHandshakeServerConn{
+				mockServerConn: newMockServerConn(nil),
+				connResponse:   checkoutOK(test.final)[4:],
 			}
 			fresh := &shortHandshakeServerConn{mockServerConn: newMockServerConn(nil)}
-			client.connCache = &mockConnCache{popFn: func(cacheKey, uint32, []byte, []byte) ServerConn {
-				return cached
-			}}
+			cache := &databaseCheckoutCache{}
+			if !test.fallback {
+				cache.backend = cached
+			}
+			client.connCache = cache
 			client.router = &shortHandshakeRouter{response: checkoutOK(test.final), sc: fresh}
 
 			connection, err := client.connectToBackend("")
 			require.NoError(t, err)
-			require.Empty(t, cached.replies)
+			require.Equal(t, test.database, cache.database)
 			if test.fallback {
 				require.Same(t, fresh, connection)
-				require.Equal(t, 1, cached.closeCount)
 			} else {
 				require.Same(t, cached, connection)
 				require.Same(t, client.tun, cached.rebound)
