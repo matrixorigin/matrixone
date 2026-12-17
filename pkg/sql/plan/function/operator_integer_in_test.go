@@ -253,3 +253,42 @@ func TestIntegerMembershipRepresentation(t *testing.T) {
 		})
 	}
 }
+
+// TestIntegerMembershipShortenedProbeNulls: a fresh result over a probe
+// shortened to two rows, whose NULL bits span 128 words, gets the NULLs of
+// its two rows and a one-word bitmap, not the probe's full bitmap.
+func TestIntegerMembershipShortenedProbeNulls(t *testing.T) {
+	const n, rows = 8192, 2
+	proc := testutil.NewProcess(t)
+	mp := proc.Mp()
+	list := vector.NewVec(types.T_int64.ToType(), mp)
+	defer list.Free(mp)
+	for _, v := range []int64{0, 3, 70000} {
+		require.NoError(t, vector.AppendFixed(list, v, false, mp))
+	}
+	probe := vector.NewVec(types.T_int64.ToType(), mp)
+	defer probe.Free(mp)
+	for i := 0; i < n; i++ {
+		require.NoError(t, vector.AppendFixed(probe, int64(i%5), i == 1 || i%64 == 63, mp))
+	}
+	probe.SetLength(rows)
+	for _, name := range []string{"in", "not_in"} {
+		t.Run(name, func(t *testing.T) {
+			resolved, err := GetFunctionByName(proc.Ctx, name, []types.Type{types.T_int64.ToType(), types.T_int64.ToType()})
+			require.NoError(t, err)
+			ov, err := GetFunctionById(proc.Ctx, resolved.GetEncodedOverloadID())
+			require.NoError(t, err)
+			fn, _, _, _ := ov.GetExecuteMethod()
+			out := vector.NewFunctionResultWrapper(types.T_bool.ToType(), mp)
+			defer out.Free()
+			require.NoError(t, out.PreExtendAndReset(rows))
+			require.NoError(t, fn([]*vector.Vector{probe, list}, out, proc, rows))
+			result := out.GetResultVector()
+			require.False(t, result.IsNull(0))
+			require.Equal(t, name == "in", vector.GetFixedAtWithTypeCheck[bool](result, 0))
+			require.True(t, result.IsNull(1))
+			require.Equal(t, 1, result.GetNulls().Count())
+			require.LessOrEqual(t, result.GetNulls().GetBitmap().CapWords(), 1)
+		})
+	}
+}

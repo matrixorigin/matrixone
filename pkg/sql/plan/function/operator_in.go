@@ -451,13 +451,15 @@ func (op *opOperatorIntegerIn[T]) eval(parameters []*vector.Vector, result vecto
 	probeNulls := probe.GetNulls()
 	if probeNulls.Any() {
 		// A NULL probe row is a NULL result. Set them all at once: a call per
-		// row to add each one cost more than the rest of the loop.
-		resultNulls.Or(probeNulls)
-		if probeNulls.Len() > int64(length) {
-			// A LIMIT shortens a vector without clearing its NULL bits past
-			// the new length; keep them out of the result's NULL count.
-			nulls.RemoveRange(resultNulls, uint64(length), uint64(resultNulls.Len()))
+		// row to add each one cost more than the rest of the loop. Copy only
+		// the rows of this batch: a LIMIT shortens a vector without clearing
+		// its NULL bits past the new length, and copying those would grow
+		// the result's bitmap to the probe's full size and count NULLs past
+		// its rows.
+		if err := nulls.TryExpand(resultNulls, length); err != nil {
+			return err
 		}
+		resultNulls.GetBitmap().OrBounded(probeNulls.GetBitmap(), int64(length))
 		for i, v := range values[:length] {
 			if probeNulls.Contains(uint64(i)) {
 				continue
