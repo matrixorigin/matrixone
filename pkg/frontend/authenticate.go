@@ -7250,7 +7250,7 @@ func determinePrivilegeSetOfStatement(stmt tree.Statement) *privilege {
 		*tree.ShowGrants, *tree.ShowCollation, *tree.ShowIndex,
 		*tree.ShowTableNumber, *tree.ShowColumnNumber,
 		*tree.ShowTableValues, *tree.ShowNodeList, *tree.ShowRolesStmt,
-		*tree.ShowLocks, *tree.ShowFunctionOrProcedureStatus, *tree.ShowPublications, *tree.ShowSubscriptions, *tree.ShowCcprSubscriptions, *tree.ShowPublicationCoverage,
+		*tree.ShowLocks, *tree.ShowFunctionOrProcedureStatus, *tree.ShowCreateRoutine, *tree.ShowPublications, *tree.ShowSubscriptions, *tree.ShowCcprSubscriptions, *tree.ShowPublicationCoverage,
 		*tree.ShowBackendServers, *tree.ShowStages,
 		*tree.ShowRecoveryWindow,
 		*tree.ShowSQLTasks, *tree.ShowSQLTaskRuns,
@@ -12837,6 +12837,10 @@ func InitFunction(ses *Session, execCtx *ExecCtx, tenant *TenantInfo, cf *tree.C
 	if cf.Aggregate != nil {
 		return initAggregate(ses, execCtx, tenant, cf)
 	}
+	if cf.Callbacks != nil {
+		// RETURNS TABLE (...) (NEXTFUNC = ...): a callback table function.
+		cf.Language = udf.LanguageCallback
+	}
 	isPython := strings.EqualFold(cf.Language, string(tree.PYTHON))
 	scriptLanguage := strings.ToLower(cf.Language)
 	isScript := function.IsScriptLanguage(scriptLanguage)
@@ -12888,8 +12892,10 @@ func InitFunction(ses *Session, execCtx *ExecCtx, tenant *TenantInfo, cf *tree.C
 		if returnDescriptor, err = plan2.EncodeTableUdfReturnDescriptor(execCtx.reqCtx, cf.Args, cf.ReturnType.Columns); err != nil {
 			return err
 		}
-		if err = plan2.ValidateSQLTableUdfBody(execCtx.reqCtx, cf.Body, sessionSQLModeForParser(ses)); err != nil {
-			return err
+		if cf.Callbacks == nil {
+			if err = plan2.ValidateSQLTableUdfBody(execCtx.reqCtx, cf.Body, sessionSQLModeForParser(ses)); err != nil {
+				return err
+			}
 		}
 	} else if cf.ReturnType.Multi() {
 		retTypeStr = function.MultiReturnTypeName(len(cf.ReturnType.Values))
@@ -12958,7 +12964,11 @@ func InitFunction(ses *Session, execCtx *ExecCtx, tenant *TenantInfo, cf *tree.C
 
 	sqlMode := sessionSQLModeForParser(ses)
 	var body string
-	if isScript {
+	if cf.Callbacks != nil {
+		if body, err = newUdtfCatalogBody(execCtx.reqCtx, ses, dbName, cf.Callbacks, returnDescriptor); err != nil {
+			return err
+		}
+	} else if isScript {
 		// Check the whole definition before the catalog transaction: the
 		// types must map to the language, and the body must compile (a
 		// Starlark body must also run and define a handler that takes every

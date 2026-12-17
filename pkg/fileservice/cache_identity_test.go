@@ -46,7 +46,7 @@ func TestFileServiceCacheRepresentation(t *testing.T) {
 				read := func(c CacheDataConstructor, want string, hit bool) {
 					t.Helper()
 					v := &IOVector{FilePath: path, Entries: []IOEntry{{Size: 3, ToCacheData: c}}}
-					defer v.ReleaseReadResultOnError()
+					defer v.Release()
 					require.NoError(t, fs.Read(ctx, v))
 					require.Equal(t, want, string(v.Entries[0].CachedData.Bytes()))
 					require.Equal(t, hit, v.Entries[0].WasFromCache())

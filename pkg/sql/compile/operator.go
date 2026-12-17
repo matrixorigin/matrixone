@@ -695,6 +695,7 @@ func dupOperatorWithContext(sourceOp vm.Operator, index int, maxParallel int, du
 		op.Typs = t.Typs
 		op.IndexSearchScan = plan2.DeepCopyIndexSearchScan(t.IndexSearchScan)
 		op.VectorAttrs = slices.Clone(t.VectorAttrs)
+		op.MembershipSpec = t.MembershipSpec
 		op.TxnOffset = t.TxnOffset
 		if t.TableFunction != nil {
 			op.TableFunction = table_function.NewArgument()
@@ -2166,8 +2167,9 @@ func constructAggregateConfigWithError(
 		return constructEwmConfig(f, cfg.Ewm.Args, proc)
 
 	case *plan.AggregateConfig_Uda:
-		// The definition: the operator's udaexec.Program runs it.
-		return args, cfg.Uda.Definition, nil
+		// The call: the operator's udaexec.Program runs it.
+		config, err := cfg.Uda.Marshal()
+		return args, config, err
 	}
 	return nil, nil, moerr.NewInternalErrorNoCtxf(
 		"unknown configuration of aggregate %s", f.Func.ObjName)
@@ -3488,6 +3490,12 @@ func constructApply(n, right *plan.Node, applyType int, proc *process.Process) *
 		arg.VectorAttrs = make([]string, len(right.TableDef.Cols))
 		for i, col := range right.TableDef.Cols {
 			arg.VectorAttrs[i] = col.GetOriginCaseName()
+		}
+		for _, spec := range right.RuntimeFilterProbeList {
+			if spec != nil && spec.UseMembershipFilter {
+				arg.MembershipSpec = spec
+				break
+			}
 		}
 	} else {
 		arg.TableFunction = constructTableFunction(right, nil)

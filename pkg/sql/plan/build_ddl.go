@@ -711,6 +711,8 @@ func tableExprHasStar(table tree.TableExpr) bool {
 		return tableExprHasStar(tableExpr.Expr)
 	case *tree.ParenTableExpr:
 		return tableExprHasStar(tableExpr.Expr)
+	case *tree.UnpivotTableExpr:
+		return tableExprHasStar(tableExpr.Source)
 	case *tree.JoinTableExpr:
 		return tableExprHasStar(tableExpr.Left) || tableExprHasStar(tableExpr.Right) || joinCondHasStar(tableExpr.Cond)
 	case *tree.ApplyTableExpr:
@@ -1549,6 +1551,11 @@ func viewTableExprWithExpandedStars(
 		stableExpr, rewritten := viewTableExprWithExpandedStars(tableExpr.Expr, expandedSelectLists)
 		stableParen.Expr = stableExpr
 		return &stableParen, rewritten
+	case *tree.UnpivotTableExpr:
+		stableUnpivot := *tableExpr
+		stableExpr, rewritten := viewTableExprWithExpandedStars(tableExpr.Source, expandedSelectLists)
+		stableUnpivot.Source = stableExpr
+		return &stableUnpivot, rewritten
 	case *tree.JoinTableExpr:
 		stableJoin := *tableExpr
 		left, leftRewritten := viewTableExprWithExpandedStars(tableExpr.Left, expandedSelectLists)
@@ -2697,66 +2704,12 @@ func materializedViewDefinitionSourceReferences(stmt *tree.Select) ([]*tree.Tabl
 }
 
 func buildSequenceTableDef(stmt *tree.CreateSequence, ctx CompilerContext, cs *plan.CreateSequence) error {
-	// Sequence table got 1 row and 7 col
-	// sequence_value, maxvalue,minvalue,startvalue,increment,cycleornot,iscalled.
-	cols := make([]*plan.ColDef, len(Sequence_cols_name))
-
 	typ, err := getTypeFromAst(ctx.GetContext(), stmt.Type)
 	if err != nil {
 		return err
 	}
-	for i := range cols {
-		if i == 4 {
-			break
-		}
-		cols[i] = &plan.ColDef{
-			Name: Sequence_cols_name[i],
-			Alg:  plan.CompressType_Lz4,
-			Typ:  typ,
-			Default: &plan.Default{
-				NullAbility:  true,
-				Expr:         nil,
-				OriginString: "",
-			},
-		}
-	}
-	cols[4] = &plan.ColDef{
-		Name: Sequence_cols_name[4],
-		Alg:  plan.CompressType_Lz4,
-		Typ: plan.Type{
-			Id:    int32(types.T_int64),
-			Width: 0,
-			Scale: 0,
-		},
-		Primary: true,
-		Default: &plan.Default{
-			NullAbility:  true,
-			Expr:         nil,
-			OriginString: "",
-		},
-	}
-	cs.TableDef.Pkey = &PrimaryKeyDef{
-		Names:       []string{Sequence_cols_name[4]},
-		PkeyColName: Sequence_cols_name[4],
-	}
-	for i := 5; i <= 6; i++ {
-		cols[i] = &plan.ColDef{
-			Name: Sequence_cols_name[i],
-			Alg:  plan.CompressType_Lz4,
-			Typ: plan.Type{
-				Id:    int32(types.T_bool),
-				Width: 0,
-				Scale: 0,
-			},
-			Default: &plan.Default{
-				NullAbility:  true,
-				Expr:         nil,
-				OriginString: "",
-			},
-		}
-	}
-
-	cs.TableDef.Cols = cols
+	cs.TableDef.Cols = SequenceColumns(typ)
+	cs.TableDef.Pkey = sequencePrimaryKey()
 
 	properties := []*plan.Property{
 		{
@@ -2862,82 +2815,39 @@ func AlterSequenceEffectiveCreateSQL(database, tableName string, def AlterSequen
 	return sb.String()
 }
 
-func buildAlterSequenceTableDef(stmt *tree.AlterSequence, ctx CompilerContext, as *plan.AlterSequence) error {
-	// Sequence table got 1 row and 7 col
-	// sequence_value, maxvalue,minvalue,startvalue,increment,cycleornot,iscalled.
+// SequenceColumns describes the single metadata row shared by CREATE and ALTER.
+func SequenceColumns(typ plan.Type) []*plan.ColDef {
 	cols := make([]*plan.ColDef, len(Sequence_cols_name))
+	for i, name := range Sequence_cols_name {
+		columnType := typ
+		switch i {
+		case 4:
+			columnType = plan.Type{Id: int32(types.T_int64)}
+		case 5, 6:
+			columnType = plan.Type{Id: int32(types.T_bool)}
+		}
+		cols[i] = &plan.ColDef{
+			Name: name, Alg: plan.CompressType_Lz4, Typ: columnType,
+			Primary: i == 4, Default: &plan.Default{NullAbility: true},
+		}
+	}
+	return cols
+}
 
-	var typ plan.Type
-	var err error
-	if stmt.Type == nil {
-		_, tableDef, err := ctx.Resolve(as.GetDatabase(), as.TableDef.Name, nil, nil)
+func sequencePrimaryKey() *PrimaryKeyDef {
+	return &PrimaryKeyDef{Names: []string{Sequence_cols_name[4]}, PkeyColName: Sequence_cols_name[4]}
+}
+
+func buildAlterSequenceTableDef(stmt *tree.AlterSequence, ctx CompilerContext, as *plan.AlterSequence) error {
+	// Existence and the inherited type depend on the generation at execution.
+	if stmt.Type != nil {
+		typ, err := getTypeFromAst(ctx.GetContext(), stmt.Type.Type)
 		if err != nil {
 			return err
 		}
-		if tableDef == nil {
-			return moerr.NewInvalidInputf(ctx.GetContext(), "no such sequence %s", as.TableDef.Name)
-		} else {
-			typ = tableDef.Cols[0].Typ
-		}
-	} else {
-		typ, err = getTypeFromAst(ctx.GetContext(), stmt.Type.Type)
-		if err != nil {
-			return err
-		}
+		as.TableDef.Cols = SequenceColumns(typ)
 	}
-
-	for i := range cols {
-		if i == 4 {
-			break
-		}
-		cols[i] = &plan.ColDef{
-			Name: Sequence_cols_name[i],
-			Alg:  plan.CompressType_Lz4,
-			Typ:  typ,
-			Default: &plan.Default{
-				NullAbility:  true,
-				Expr:         nil,
-				OriginString: "",
-			},
-		}
-	}
-	cols[4] = &plan.ColDef{
-		Name: Sequence_cols_name[4],
-		Alg:  plan.CompressType_Lz4,
-		Typ: plan.Type{
-			Id:    int32(types.T_int64),
-			Width: 0,
-			Scale: 0,
-		},
-		Primary: true,
-		Default: &plan.Default{
-			NullAbility:  true,
-			Expr:         nil,
-			OriginString: "",
-		},
-	}
-	as.TableDef.Pkey = &PrimaryKeyDef{
-		Names:       []string{Sequence_cols_name[4]},
-		PkeyColName: Sequence_cols_name[4],
-	}
-	for i := 5; i <= 6; i++ {
-		cols[i] = &plan.ColDef{
-			Name: Sequence_cols_name[i],
-			Alg:  plan.CompressType_Lz4,
-			Typ: plan.Type{
-				Id:    int32(types.T_bool),
-				Width: 0,
-				Scale: 0,
-			},
-			Default: &plan.Default{
-				NullAbility:  true,
-				Expr:         nil,
-				OriginString: "",
-			},
-		}
-	}
-
-	as.TableDef.Cols = cols
+	as.TableDef.Pkey = sequencePrimaryKey()
 
 	properties := []*plan.Property{
 		{

@@ -149,6 +149,19 @@ func (node *ReturnType) Multi() bool {
 	return len(node.Values) > 1
 }
 
+// validColumns checks that the columns of RETURNS TABLE have distinct names.
+func (node *ReturnType) validColumns() error {
+	seen := make(map[string]struct{}, len(node.Columns))
+	for _, col := range node.Columns {
+		name := strings.ToLower(string(col.Name))
+		if _, dup := seen[name]; dup {
+			return moerr.NewInvalidInputNoCtxf("duplicate column name '%s' in RETURNS TABLE", col.Name)
+		}
+		seen[name] = struct{}{}
+	}
+	return nil
+}
+
 // IsTable reports whether the function is declared RETURNS TABLE.
 func (node *ReturnType) IsTable() bool {
 	return node != nil && len(node.Columns) != 0
@@ -254,6 +267,71 @@ type CreateFunction struct {
 	// and the options name its functions. ReturnType, Language and Body are
 	// unset.
 	Aggregate *AggregateOptions
+	// Callbacks makes the statement a callback table function: RETURNS
+	// TABLE followed by the functions the engine drives. Language, Body and
+	// Handler are unset.
+	Callbacks *TableCallbacks
+}
+
+// TableCallbacks are the options of a callback table function,
+// CREATE FUNCTION f(...) RETURNS TABLE (...) (STYPE = ..., INITFUNC = ...,
+// NEXTFUNC = ...).
+type TableCallbacks struct {
+	// SType is the state's types, nil for the argument types; Multi says it
+	// was a parenthesized list.
+	SType    []ResolvableTypeReference
+	Multi    bool
+	InitFunc *AggregateFuncRef
+	NextFunc *AggregateFuncRef
+}
+
+// Merge adds the options of o, failing when one is given twice.
+func (node *TableCallbacks) Merge(o *TableCallbacks) error {
+	dup := func(name string) error {
+		return moerr.NewInvalidInputNoCtxf("table function option %s given twice", name)
+	}
+	for _, r := range []struct {
+		name string
+		dst  **AggregateFuncRef
+		src  *AggregateFuncRef
+	}{
+		{"INITFUNC", &node.InitFunc, o.InitFunc},
+		{"NEXTFUNC", &node.NextFunc, o.NextFunc},
+	} {
+		if r.src == nil {
+			continue
+		}
+		if *r.dst != nil {
+			return dup(r.name)
+		}
+		*r.dst = r.src
+	}
+	if o.SType != nil {
+		if node.SType != nil {
+			return dup("STYPE")
+		}
+		node.SType, node.Multi = o.SType, o.Multi
+	}
+	return nil
+}
+
+func (node *TableCallbacks) Format(ctx *FmtCtx) {
+	ctx.WriteByte('(')
+	if node.SType != nil {
+		ctx.WriteString("stype = ")
+		formatAggregateList(ctx, node.Multi, len(node.SType), func(i int) {
+			node.SType[i].(*T).InternalType.Format(ctx)
+		})
+		ctx.WriteString(", ")
+	}
+	if node.InitFunc != nil {
+		ctx.WriteString("initfunc = ")
+		node.InitFunc.Format(ctx)
+		ctx.WriteString(", ")
+	}
+	ctx.WriteString("nextfunc = ")
+	node.NextFunc.Format(ctx)
+	ctx.WriteByte(')')
 }
 
 // AggregateFuncRef names a function a user-defined aggregate calls: a name,
@@ -286,30 +364,41 @@ type AggregateOptions struct {
 	Multi bool
 	// InitCond is the initial state, literals; nil when absent.
 	InitCond []Expr
+	// Moving holds the moving-aggregate options (MSFUNC, MINVFUNC, MSTYPE,
+	// MFINALFUNC, MINITCOND) as SFunc, InvFunc, SType, FinalFunc and
+	// InitCond; nil when none is given.
+	Moving *AggregateOptions
+	// InvFunc is MINVFUNC, of Moving.
+	InvFunc *AggregateFuncRef
 }
 
 // Merge adds the options of o, failing when one is given twice.
 func (node *AggregateOptions) Merge(o *AggregateOptions) error {
+	return node.merge(o, "")
+}
+
+// merge is Merge of options whose names take prefix ("M" for Moving's).
+func (node *AggregateOptions) merge(o *AggregateOptions, prefix string) error {
 	dup := func(name string) error {
-		return moerr.NewInvalidInputNoCtxf("aggregate option %s given twice", name)
+		return moerr.NewInvalidInputNoCtxf("aggregate option %s%s given twice", prefix, name)
 	}
-	if o.SFunc != nil {
-		if node.SFunc != nil {
-			return dup("SFUNC")
+	for _, r := range []struct {
+		name string
+		dst  **AggregateFuncRef
+		src  *AggregateFuncRef
+	}{
+		{"SFUNC", &node.SFunc, o.SFunc},
+		{"COMBINEFUNC", &node.CombineFunc, o.CombineFunc},
+		{"FINALFUNC", &node.FinalFunc, o.FinalFunc},
+		{"INVFUNC", &node.InvFunc, o.InvFunc},
+	} {
+		if r.src == nil {
+			continue
 		}
-		node.SFunc = o.SFunc
-	}
-	if o.CombineFunc != nil {
-		if node.CombineFunc != nil {
-			return dup("COMBINEFUNC")
+		if *r.dst != nil {
+			return dup(r.name)
 		}
-		node.CombineFunc = o.CombineFunc
-	}
-	if o.FinalFunc != nil {
-		if node.FinalFunc != nil {
-			return dup("FINALFUNC")
-		}
-		node.FinalFunc = o.FinalFunc
+		*r.dst = r.src
 	}
 	if o.SType != nil {
 		if node.SType != nil {
@@ -322,6 +411,12 @@ func (node *AggregateOptions) Merge(o *AggregateOptions) error {
 			return dup("INITCOND")
 		}
 		node.InitCond = o.InitCond
+	}
+	if o.Moving != nil {
+		if node.Moving == nil {
+			node.Moving = &AggregateOptions{}
+		}
+		return node.Moving.merge(o.Moving, "M")
 	}
 	return nil
 }
@@ -343,12 +438,57 @@ func (node *AggregateOptions) Format(ctx *FmtCtx) {
 	}
 	if node.InitCond != nil {
 		ctx.WriteString(", initcond = ")
-		formatAggregateList(ctx, len(node.InitCond) != 1 || node.Multi, len(node.InitCond), func(i int) {
-			text, _ := node.InitCondText(i)
-			ctx.WriteString(text)
+		node.formatInitCond(ctx)
+	}
+	if m := node.Moving; m != nil {
+		ctx.WriteString(", msfunc = ")
+		m.SFunc.Format(ctx)
+		ctx.WriteString(", minvfunc = ")
+		m.InvFunc.Format(ctx)
+		ctx.WriteString(", mstype = ")
+		formatAggregateList(ctx, m.Multi, len(m.SType), func(i int) {
+			m.SType[i].(*T).InternalType.Format(ctx)
 		})
+		if m.FinalFunc != nil {
+			ctx.WriteString(", mfinalfunc = ")
+			m.FinalFunc.Format(ctx)
+		}
+		if m.InitCond != nil {
+			ctx.WriteString(", minitcond = ")
+			m.formatInitCond(ctx)
+		}
 	}
 	ctx.WriteByte(')')
+}
+
+func (node *AggregateOptions) formatInitCond(ctx *FmtCtx) {
+	formatAggregateList(ctx, len(node.InitCond) != 1 || node.Multi, len(node.InitCond), func(i int) {
+		text, _ := node.InitCondText(i)
+		ctx.WriteString(text)
+	})
+}
+
+// valid checks the options whose names take prefix ("M" for Moving's).
+func (node *AggregateOptions) valid(prefix string) error {
+	if node.SFunc == nil {
+		return moerr.NewInvalidInputNoCtxf("CREATE AGGREGATE needs %sSFUNC", prefix)
+	}
+	if len(node.SType) == 0 {
+		return moerr.NewInvalidInputNoCtxf("CREATE AGGREGATE needs %sSTYPE", prefix)
+	}
+	if node.InitCond != nil && len(node.InitCond) != len(node.SType) {
+		return moerr.NewInvalidInputNoCtxf("%sINITCOND has %d values, %sSTYPE has %d",
+			prefix, len(node.InitCond), prefix, len(node.SType))
+	}
+	for _, e := range node.InitCond {
+		if u, ok := e.(*UnaryExpr); ok && u.Op == UNARY_MINUS {
+			e = u.Expr
+		}
+		if _, ok := e.(*NumVal); !ok {
+			return moerr.NewInvalidInputNoCtxf("%sINITCOND takes literals", prefix)
+		}
+	}
+	return nil
 }
 
 // InitCondText is the SQL text of INITCOND value i; null is true when it is
@@ -419,38 +559,33 @@ func NewCreateFunction(replace bool, name *FunctionName, args FunctionArgs, retu
 
 func (node *CreateFunction) Valid() error {
 	if node.Aggregate != nil {
-		if node.Aggregate.SFunc == nil {
-			return moerr.NewInvalidInputNoCtx("CREATE AGGREGATE needs SFUNC")
+		if err := node.Aggregate.valid(""); err != nil {
+			return err
 		}
-		if len(node.Aggregate.SType) == 0 {
-			return moerr.NewInvalidInputNoCtx("CREATE AGGREGATE needs STYPE")
-		}
-		if node.Aggregate.InitCond != nil && len(node.Aggregate.InitCond) != len(node.Aggregate.SType) {
-			return moerr.NewInvalidInputNoCtxf("INITCOND has %d values, STYPE has %d",
-				len(node.Aggregate.InitCond), len(node.Aggregate.SType))
-		}
-		for _, e := range node.Aggregate.InitCond {
-			if u, ok := e.(*UnaryExpr); ok && u.Op == UNARY_MINUS {
-				e = u.Expr
+		if m := node.Aggregate.Moving; m != nil {
+			if m.InvFunc == nil {
+				return moerr.NewInvalidInputNoCtx("CREATE AGGREGATE needs MINVFUNC with MSFUNC")
 			}
-			if _, ok := e.(*NumVal); !ok {
-				return moerr.NewInvalidInputNoCtx("INITCOND takes literals")
-			}
+			return m.valid("M")
 		}
 		return nil
+	}
+	if node.Callbacks != nil {
+		if !node.ReturnType.IsTable() {
+			return moerr.NewInvalidInputNoCtx("table function options need RETURNS TABLE")
+		}
+		if node.Callbacks.NextFunc == nil {
+			return moerr.NewInvalidInputNoCtx("a callback table function needs NEXTFUNC")
+		}
+		return node.ReturnType.validColumns()
 	}
 	node.Language = strings.ToLower(node.Language)
 	if node.ReturnType.IsTable() {
 		if node.Language != string(SQL) {
 			return moerr.NewNotSupportedNoCtxf("RETURNS TABLE with LANGUAGE %s", node.Language)
 		}
-		seen := make(map[string]struct{}, len(node.ReturnType.Columns))
-		for _, col := range node.ReturnType.Columns {
-			name := strings.ToLower(string(col.Name))
-			if _, dup := seen[name]; dup {
-				return moerr.NewInvalidInputNoCtxf("duplicate column name '%s' in RETURNS TABLE", col.Name)
-			}
-			seen[name] = struct{}{}
+		if err := node.ReturnType.validColumns(); err != nil {
+			return err
 		}
 	}
 	switch node.Language {
@@ -534,6 +669,11 @@ func (node *CreateFunction) Format(ctx *FmtCtx) {
 	// returns type
 	ctx.WriteString(" returns ")
 	node.ReturnType.Format(ctx)
+	if node.Callbacks != nil {
+		ctx.WriteByte(' ')
+		node.Callbacks.Format(ctx)
+		return
+	}
 
 	// language lang
 	ctx.WriteString(" language ")

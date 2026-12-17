@@ -76,17 +76,21 @@ func newSpillTestHarness(t *testing.T, limit uint64) *spillTestHarness {
 
 func TestSpillWriterAccountedCacheHandoff(t *testing.T) {
 	for _, tc := range []struct {
-		name     string
-		limit    uint64
-		pressure bool
+		name      string
+		limit     uint64
+		pressure  bool
+		autoSpill bool
+		wantGrant uint64
 	}{
-		{"admitted", 1 << 30, false},
-		{"tiny-envelope", 8 << 20, false},
-		{"memory-pressure", 1 << 30, true},
+		{name: "admitted", limit: 1 << 30, wantGrant: 4 << 20},
+		{name: "tiny-envelope", limit: 8 << 20},
+		{name: "memory-pressure", limit: 1 << 30, pressure: true},
+		{name: "auto-no-share", limit: 1 << 30, autoSpill: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newSpillTestHarness(t, tc.limit)
 			t.Cleanup(func() { h.close(t) })
+			h.op.ctr.autoSpill = tc.autoSpill
 			if tc.pressure {
 				require.NoError(t, h.budget.UpdateAggregateCap(1))
 			}
@@ -105,12 +109,11 @@ func TestSpillWriterAccountedCacheHandoff(t *testing.T) {
 			require.NoError(t, h.op.ctr.writeSpillPayload(h.proc, h.files, 0, payload, 1, nil))
 			require.Nil(t, entry.file)
 			require.Zero(t, h.generation.SpillFDUsed())
-			if tc.limit >= 1<<30 && !tc.pressure {
+			require.Equal(t, tc.wantGrant, h.generation.Used())
+			if tc.wantGrant != 0 {
 				require.NotNil(t, entry.cacheToken)
-				require.Equal(t, uint64(4<<20), h.generation.Used())
 			} else {
 				require.Nil(t, entry.cacheToken)
-				require.Zero(t, h.generation.Used())
 			}
 			files, err := h.op.ctr.spillBundle.accountedFiles(h.proc.Ctx, h.generation)
 			require.NoError(t, err)
@@ -139,6 +142,24 @@ func TestSpillWriterAccountedCacheHandoff(t *testing.T) {
 			require.Zero(t, h.generation.SpillDiskUsed())
 		})
 	}
+}
+
+func TestSpillWriterSharesBuildAllowanceAcrossBuckets(t *testing.T) {
+	h := newSpillTestHarness(t, 1<<30)
+	t.Cleanup(func() { h.close(t) })
+	ctr := &h.op.ctr
+	ctr.autoSpill = true
+	ctr.autoSpillTriggered = true
+	ctr.autoSpillLimitAtTrigger = 64 << 20
+	payload := make([]byte, 256<<10+1)
+	for bucket := range spillNumBuckets {
+		require.NoError(t, ctr.writeSpillPayload(h.proc, h.files, bucket, payload, 1, nil))
+	}
+	// The query could admit 128 MiB, twice the share that forced this
+	// worker to spill in the first place.
+	require.Equal(t, ctr.autoSpillLimitAtTrigger/4, h.generation.Used())
+	ctr.spillBundle.release()
+	require.Zero(t, h.generation.Used())
 }
 
 func TestSpillWriterPressureFallbackAndCleanup(t *testing.T) {

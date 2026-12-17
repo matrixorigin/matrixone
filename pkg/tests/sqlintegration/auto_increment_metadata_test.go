@@ -18,10 +18,12 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/stretchr/testify/require"
 )
 
@@ -57,6 +59,20 @@ func TestCurrentDatabaseAutoIncrementIgnoresUnrelatedDrop(t *testing.T) {
 		exec("use ai_meta_a")
 		exec("create table manifest (name varchar(64))")
 		exec("insert into manifest values ('t'), ('not_present')")
+		t.Run("only evaluate requested metadata", func(t *testing.T) {
+			const listing = "select table_name from information_schema.tables where table_schema=database()"
+			explain := func(q string) string {
+				t.Helper()
+				text, err := testutils.QueryText(ctx, a, "explain verbose "+q)
+				require.NoError(t, err)
+				return strings.ToLower(text)
+			}
+			require.Contains(t, explain(metadata), "internal_auto_increment(")
+			require.NotContains(t, explain(listing), "internal_auto_increment(")
+			names, err := testutils.QueryText(ctx, a, listing+" and auto_increment=10")
+			require.NoError(t, err)
+			require.Equal(t, "t", names)
+		})
 		value("select count(*) from manifest x left join information_schema.tables m "+
 			"on m.table_name=x.name and m.table_schema=database() where m.table_name is null", 1)
 		exec("prepare p from \"" + metadata + "\"")

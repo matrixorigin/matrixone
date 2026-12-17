@@ -41,6 +41,9 @@ func TestMultiValueReturnParse(t *testing.T) {
 		// a name that is not a plain identifier stays quoted, so `1` is not position 1
 		{"select f(x).1, f(x).`1`, f(x).`a b`, f(x).`a``b`, f(x).`Select` from t",
 			"select f(x).1, f(x).`1`, f(x).`a b`, f(x).`a``b`, f(x).select from t"},
+		// f(x).* spreads all values; t.* keeps its meaning
+		{"select f(x).*, t.*, g(f(x).*, 1) from t where (f(x).*, 2) = f(y)", "select f(x).*, t.*, g(f(x).*, 1) from t where (f(x).*, 2) = f(y)"},
+		{"select f(x). * from t", "select f(x).* from t"},
 		// unchanged meanings
 		{"select t.a, 1.5, .5 from t", "select t.a, 1.5, .5 from t"},
 	}
@@ -53,6 +56,8 @@ func TestMultiValueReturnParse(t *testing.T) {
 		"select f(x).1e3 from t",
 		"select f(x).5.2 from t",
 		"select f(x) .5 from t",
+		"select f(x).*.1 from t",
+		"select f(x).** from t",
 		"create function f(a int) returns (int) language starlark as 'x' handler 'f'",
 		"create function f(a int) returns (s int, bigint) language starlark as 'x' handler 'f'",
 		"create function f(a int) returns (s int, S bigint) language starlark as 'x' handler 'f'",

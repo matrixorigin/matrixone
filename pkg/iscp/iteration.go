@@ -559,6 +559,12 @@ func ExecuteIterationWithRuntime(
 
 	retainRowID := engine.RetainRowIDFromContext(collectCtx)
 	insTSColIdx, insCompositedPkColIdx := resolveSingleSourceInsertIndexes(tableDef, retainRowID)
+	if !retainRowID {
+		insTSColIdx, insCompositedPkColIdx, err = resolveInsertBatchColIndices(tableDef)
+		if err != nil {
+			return
+		}
+	}
 	delTSColIdx := 1
 	delCompositedPkColIdx := 0
 	if retainRowID {
@@ -927,6 +933,13 @@ func runISCPTaskIterationConsumers(
 					if stream.def.Pkey != nil && len(stream.def.Pkey.Names) == 1 {
 						streamInsPKColIdx = int(stream.def.Name2ColIndex[stream.def.Pkey.Names[0]])
 					}
+					if !retainRowID {
+						streamInsTSColIdx, streamInsPKColIdx, readErr = resolveInsertBatchColIndices(stream.def)
+						if readErr != nil {
+							data = NewISCPData(true, nil, nil, readErr)
+							return
+						}
+					}
 				}
 				streamDef := stream.def
 				if streamDef == nil {
@@ -954,6 +967,9 @@ func runISCPTaskIterationConsumers(
 						readErr = moerr.NewInternalErrorNoCtx("invalid ISCP snapshot change group")
 						break
 					}
+					if readErr = validateAtomicBatchColIndices(insertData, streamInsTSColIdx, streamInsPKColIdx); readErr != nil {
+						break
+					}
 					insertBatch := NewAtomicBatch(mp)
 					insertBatch.Attrs = insertAttrs
 					insertBatch.Append(packer, insertData, streamInsTSColIdx, streamInsPKColIdx)
@@ -963,6 +979,12 @@ func runISCPTaskIterationConsumers(
 				case engine.ChangesHandle_Tail_wip, engine.ChangesHandle_Tail_done:
 					if typ != ISCPDataType_Tail {
 						readErr = moerr.NewInternalErrorNoCtx("invalid ISCP tail change group")
+						break
+					}
+					if readErr = validateAtomicBatchColIndices(insertData, streamInsTSColIdx, streamInsPKColIdx); readErr != nil {
+						break
+					}
+					if readErr = validateAtomicBatchColIndices(deleteData, streamDelTSColIdx, streamDelPKColIdx); readErr != nil {
 						break
 					}
 					pendingInsert = allocateAtomicBatchIfNeed(pendingInsert)
