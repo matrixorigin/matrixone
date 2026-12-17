@@ -1431,3 +1431,139 @@ func TestTableDumpLegacyReferencedIdentifiers(t *testing.T) {
 		})
 	}
 }
+
+func TestTableDumpLegacyTemporalComparisonCompatibility(t *testing.T) {
+	mock := sqlplan.NewMockOptimizer(false)
+	build := func(ddl string) *plan.TableDef {
+		t.Helper()
+		stmt, err := mysql.ParseOne(t.Context(), ddl, 1)
+		require.NoError(t, err)
+		defer stmt.Free()
+		p, err := sqlplan.BuildPlan(mock.CurrentContext(), stmt, false)
+		require.NoError(t, err)
+		return p.GetDdl().GetCreateTable().TableDef
+	}
+	hasSlot2 := func(expr *plan.Expr) bool {
+		found := false
+		var walk func(*plan.Expr)
+		walk = func(e *plan.Expr) {
+			if e == nil || found {
+				return
+			}
+			if fn := e.GetF(); fn != nil {
+				if fn.GetFunc() != nil && function.IsFullPrecisionTemporalComparison(fn.Func.Obj) {
+					found = true
+					return
+				}
+				for _, arg := range fn.Args {
+					walk(arg)
+				}
+			}
+		}
+		walk(expr)
+		return found
+	}
+
+	// Model a v4.2.9 unprofiled v1 manifest loaded into an independently
+	// recreated candidate table whose CHECK binds slot 2.
+	v429Manifest, err := decodeTableDumpManifest([]byte(`{"version":1,"schema_hash":"placeholder"}`))
+	require.NoError(t, err)
+	require.Empty(t, v429Manifest.ExpressionSemantics)
+
+	for _, tc := range []struct {
+		name           string
+		ddl            string
+		wantCompatible bool
+	}{
+		{
+			name:           "datetime6 exact whole-second literal",
+			ddl:            "create table dst(id int primary key, d datetime(6), check (d >= '2024-01-01 00:00:00'))",
+			wantCompatible: true,
+		},
+		{
+			name:           "datetime6 fractional literal",
+			ddl:            "create table dst(id int primary key, d datetime(6), check (d >= '2024-01-01 00:00:00.123456'))",
+			wantCompatible: true,
+		},
+		{
+			name:           "datetime6 reversed operand order and null-safe equal",
+			ddl:            "create table dst(id int primary key, d datetime(6), check ('2024-01-01 00:00:00' <=> d))",
+			wantCompatible: true,
+		},
+		{
+			name:           "datetime0 lossless whole-second literal",
+			ddl:            "create table dst(id int primary key, d datetime(0), check (d >= '2024-01-01 00:00:00'))",
+			wantCompatible: true,
+		},
+		{
+			name:           "datetime3 lossless millisecond literal",
+			ddl:            "create table dst(id int primary key, d datetime(3), check (d >= '2024-01-01 00:00:00.123000'))",
+			wantCompatible: true,
+		},
+		{
+			name:           "datetime6 between non-null literals",
+			ddl:            "create table dst(id int primary key, d datetime(6), check (d between '2024-01-01 00:00:00' and '2024-12-31 23:59:59'))",
+			wantCompatible: true,
+		},
+		{
+			name:           "negative control: datetime0 precision-changing literal",
+			ddl:            "create table dst(id int primary key, d datetime(0), check (d = '2024-01-01 00:00:00.123456'))",
+			wantCompatible: false,
+		},
+		{
+			name:           "negative control: datetime3 precision-changing literal",
+			ddl:            "create table dst(id int primary key, d datetime(3), check (d = '2024-01-01 00:00:00.123456'))",
+			wantCompatible: false,
+		},
+		{
+			name:           "negative control: datetime0 dynamic varchar column",
+			ddl:            "create table dst(id int primary key, d datetime(0), s varchar(32), check (d = s))",
+			wantCompatible: false,
+		},
+		{
+			name:           "negative control: mixed datetime6 vs timestamp0",
+			ddl:            "create table dst(id int primary key, d datetime(6), check (d = cast('2024-01-01 00:00:00' as timestamp(0))))",
+			wantCompatible: false,
+		},
+		{
+			name:           "negative control: nullable between bounds",
+			ddl:            "create table dst(id int primary key, d datetime(6), lo varchar(32), hi varchar(32), check (d between lo and hi))",
+			wantCompatible: false,
+		},
+		{
+			name:           "negative control: convert_tz inside temporal comparison",
+			ddl:            "create table dst(id int primary key, d datetime(6), check (convert_tz(d, '+00:00', '+08:00') < '2025-01-01 00:00:00'))",
+			wantCompatible: false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			candidate := build(tc.ddl)
+			require.Len(t, candidate.Checks, 1)
+			require.True(t, hasSlot2(candidate.Checks[0].Check), "expected slot-2 temporal comparison binding")
+
+			// Verify schema hash is identical between a released slot-0 definition
+			// and the freshly bound slot-2 candidate definition.
+			released := sqlplan.DeepCopyTableDef(candidate, true)
+			released.Name = "src"
+			releasedHash, err := tableSchemaHashForVersion(released, 1)
+			require.NoError(t, err)
+			candidateHash, err := tableSchemaHashForVersion(candidate, 1)
+			require.NoError(t, err)
+			require.Equal(t, releasedHash, candidateHash)
+
+			profile, legacyCompatible, err := tableDumpExpressionSemantics(candidate)
+			require.NoError(t, err)
+			require.True(t, strings.HasPrefix(profile, "v2:"))
+			require.Equal(t, tc.wantCompatible, legacyCompatible)
+
+			err = validateTableDumpExpressionBindings(candidate, v429Manifest.ExpressionSemantics)
+			if tc.wantCompatible {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, "expression bindings")
+			}
+			// A v2 profiled manifest with matching bindings always loads cleanly.
+			require.NoError(t, validateTableDumpExpressionBindings(candidate, profile))
+		})
+	}
+}
