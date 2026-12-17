@@ -60,6 +60,26 @@ func TestSelectIntoUserVariablesExecution(t *testing.T) {
 			checkVariables(t)
 		})
 
+		t.Run("expression result types", func(t *testing.T) {
+			execSQLDB(t, ctx, db, "set @ci_char_set = char(65)")
+			execSQLDB(t, ctx, db, "select char(65) into @ci_char_into")
+			var directCharset, setCharset, intoCharset, setHex, intoHex string
+			require.NoError(t, db.QueryRowContext(ctx, "select charset(char(65)), charset(@ci_char_set), charset(@ci_char_into), hex(@ci_char_set), hex(@ci_char_into)").
+				Scan(&directCharset, &setCharset, &intoCharset, &setHex, &intoHex))
+			require.Equal(t, "binary", directCharset)
+			require.Equal(t, directCharset, setCharset)
+			require.Equal(t, setCharset, intoCharset)
+			require.Equal(t, "41", setHex)
+			require.Equal(t, setHex, intoHex)
+
+			execSQLDB(t, ctx, db, "set @ci_decimal_set = cast('9007199254740993.01' as decimal(20,2))")
+			execSQLDB(t, ctx, db, "select cast('9007199254740993.01' as decimal(20,2)) into @ci_decimal_into")
+			var setSum, intoSum string
+			require.NoError(t, db.QueryRowContext(ctx, "select @ci_decimal_set + 0.01, @ci_decimal_into + 0.01").Scan(&setSum, &intoSum))
+			require.Equal(t, "9007199254740993.02", setSum)
+			require.Equal(t, setSum, intoSum)
+		})
+
 		for _, tc := range []struct {
 			name, query, state string
 			code               uint16

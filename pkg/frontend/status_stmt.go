@@ -83,7 +83,7 @@ func executeStatusStmt(ses *Session, execCtx *ExecCtx) (err error) {
 				return nil
 			}
 			for i, v := range vars {
-				if err = ses.setUserDefinedVar(v.Name, result.row[i], execCtx.sqlOfStmt, result.binary[i]); err != nil {
+				if err = ses.setUserDefinedVarWithType(v.Name, result.row[i], execCtx.sqlOfStmt, result.types[i]); err != nil {
 					return err
 				}
 			}

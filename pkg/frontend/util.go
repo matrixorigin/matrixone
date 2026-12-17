@@ -358,25 +358,41 @@ func evalScalarExpression(
 	value, err := getValueFromVector(execCtx.reqCtx, resultVec, ses)
 
 	if err == nil && valueType != nil {
-		kind := resultVec.GetPrepareParamKind()
-		if kind == vector.PrepareParamNone {
-			kind = prepareParamKindFromType(resultVec.GetType().Oid)
-		}
-		*valueType = userVariableValueType(value, kind, resultVec.GetIsBin(), *resultVec.GetType())
+		var logicalType *types.Type
 		if value == nil && planExpr != nil {
-			logicalType := vector.ProtoTypeToType(planExpr.Typ)
-			if !preparedExpression || oid == types.T_any || (oid == types.T_text && logicalType.Oid != types.T_text) {
-				*valueType = logicalType
+			typ := vector.ProtoTypeToType(planExpr.Typ)
+			if !preparedExpression || oid == types.T_any || (oid == types.T_text && typ.Oid != types.T_text) {
+				logicalType = &typ
 			}
 		}
-		if kind.IsString() && valueType.Oid != types.T_any {
-			valueType.Charset = resultVec.GetType().Charset
-			if resultVec.GetIsBin() || kind == vector.PrepareParamBinaryString {
-				valueType.Charset = types.CharsetBinary
-			}
-		}
+		*valueType = userVariableResultType(value, resultVec, logicalType)
 	}
 	return value, err
+}
+
+// Use the result vector's SQL metadata, not the display value's Go type.
+func userVariableResultType(value any, vec *vector.Vector, logicalNullType *types.Type) types.Type {
+	kind := vec.GetPrepareParamKind()
+	if kind == vector.PrepareParamNone {
+		kind = prepareParamKindFromType(vec.GetType().Oid)
+	}
+	resultType := *vec.GetType()
+	typ := userVariableValueType(value, kind, vec.GetIsBin(), resultType)
+	if typ.Oid.IsMySQLString() && resultType.Oid == types.T_varchar && resultType.Charset == types.CharsetBinary {
+		// CHAR is VARCHAR with a binary charset. Rebinding it as TEXT would
+		// insert an implicit VARCHAR cast that can lose the charset.
+		typ = resultType
+	}
+	if logicalNullType != nil {
+		typ = *logicalNullType
+	}
+	if kind.IsString() && typ.Oid != types.T_any {
+		typ.Charset = vec.GetType().Charset
+		if vec.GetIsBin() || kind == vector.PrepareParamBinaryString {
+			typ.Charset = types.CharsetBinary
+		}
+	}
+	return typ
 }
 
 // only support single value and unary minus

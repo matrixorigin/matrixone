@@ -1330,9 +1330,9 @@ func (ses *Session) GetShowStmtType() ShowStatementType {
 // Defer assignment until the entire result has been checked. A second
 // row, even from another batch, must leave the original variables intact.
 type selectIntoResult struct {
-	mu     sync.Mutex
-	row    []any
-	binary []bool
+	mu    sync.Mutex
+	row   []any
+	types []types.Type
 }
 
 func (ses *Session) GetOutputCallback(execCtx *ExecCtx) func(*batch.Batch, *perfcounter.CounterSet) error {
@@ -1354,12 +1354,14 @@ func (ses *Session) GetOutputCallback(execCtx *ExecCtx) func(*batch.Batch, *perf
 					return moerr.NewSelectIntoRows(execCtx.reqCtx)
 				}
 				result.row = make([]any, len(vars))
-				result.binary = make([]bool, len(vars))
-				for i, v := range bat.Vecs {
-					typ := v.GetType()
-					result.binary[i] = typ.Oid == types.T_binary || typ.Oid == types.T_varbinary || typ.Oid == types.T_blob
+				if err := extractRowFromEveryVector(execCtx.reqCtx, ses, bat, 0, result.row, false); err != nil {
+					return err
 				}
-				return extractRowFromEveryVector(execCtx.reqCtx, ses, bat, 0, result.row, false)
+				result.types = make([]types.Type, len(vars))
+				for i, vec := range bat.Vecs {
+					result.types[i] = userVariableResultType(result.row[i], vec, nil)
+				}
+				return nil
 			}
 		}
 	}

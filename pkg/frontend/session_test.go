@@ -1513,3 +1513,28 @@ func TestSelectIntoCaptureAcrossBatches(t *testing.T) {
 	require.Nil(t, exec.intoResult.row)
 	require.NoError(t, next(b, nil))
 }
+
+func TestSelectIntoCaptureRetainsExpressionTypes(t *testing.T) {
+	ses := &Session{}
+	exec := &ExecCtx{reqCtx: t.Context(), stmt: &tree.Select{Select: &tree.SelectClause{
+		IntoVars: []*tree.VarExpr{{Name: "str"}, {Name: "dec"}},
+	}}}
+	capture := ses.GetOutputCallback(exec)
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	b := batch.NewWithSize(2)
+	defer b.Clean(mp)
+	textType := types.T_varchar.ToType()
+	textType.Charset = types.CharsetBinary
+	decType := types.New(types.T_decimal64, 8, 2)
+	var err error
+	b.Vecs[0], err = vector.NewConstBytes(textType, []byte("A"), 1, mp)
+	require.NoError(t, err)
+	b.Vecs[1], err = vector.NewConstFixed(decType, types.Decimal64(125), 1, mp)
+	require.NoError(t, err)
+	b.SetRowCount(1)
+	require.NoError(t, capture(b, nil))
+	require.Equal(t, []any{[]byte("A"), "1.25"}, exec.intoResult.row)
+	require.Equal(t, textType, exec.intoResult.types[0])
+	require.Equal(t, decType, exec.intoResult.types[1])
+}
