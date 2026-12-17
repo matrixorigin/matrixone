@@ -91,7 +91,7 @@ func TestIssue29133RoleRulesTrackRemoteChanges(t *testing.T) {
 			} {
 				mustExec(t, ctx, owner, statement)
 			}
-			mustExec(t, ctx, admin, "select mo_ctl('cn','synccommit','')")
+			waitForAuthCatalogReplay(t, ctx, c)
 			_, reader := open(1, "rule_refresh#learner#reader")
 			_, binaryReader := open(1, "rule_refresh#learner#reader")
 			_, sqlReader := open(1, "rule_refresh#learner#reader")
@@ -140,7 +140,6 @@ func TestIssue29133RoleRulesTrackRemoteChanges(t *testing.T) {
 				require.ErrorAs(t, err, &mysqlErr)
 				require.EqualValues(t, 1615, mysqlErr.Number)
 			}
-			syncCatalog := func() { mustExec(t, ctx, admin, "select mo_ctl('cn','synccommit','')") }
 			// Authorization reads must remain fresh even while user data reads retain
 			// an older repeatable-read transaction snapshot.
 			mustExec(t, ctx, reader, "set session transaction isolation level repeatable read")
@@ -162,7 +161,7 @@ func TestIssue29133RoleRulesTrackRemoteChanges(t *testing.T) {
 			checkSQL([]int{1, 2})
 			// Unrelated DDL changes the broad catalog proof without changing policy.
 			mustExec(t, ctx, owner, "create table app.unrelated(id int)")
-			syncCatalog()
+			waitForAuthCatalogReplay(t, ctx, c)
 			checkStmt(binary, []int{1, 2})
 			checkSQL([]int{1, 2})
 
@@ -176,7 +175,7 @@ func TestIssue29133RoleRulesTrackRemoteChanges(t *testing.T) {
 			} {
 				t.Logf("remote policy transition: %s", transition.name)
 				mustExec(t, ctx, owner, transition.ddl)
-				syncCatalog()
+				waitForAuthCatalogReplay(t, ctx, c)
 				// The first binary request after remote commit must refresh too, without
 				// relying on a preceding text command on that connection.
 				needReprepare(func() (*sql.Rows, error) { return binary.QueryContext(ctx) })
