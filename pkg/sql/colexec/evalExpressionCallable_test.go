@@ -187,6 +187,30 @@ func TestCallableBuiltinInExecutor(t *testing.T) {
 	folded.Free()
 	parent.Free()
 
+	// A constant NULL argument folds to NULL without the call, as in Eval:
+	// the kernel is not bound, so a runtime the session cannot bind is no
+	// error.
+	asked := false
+	proc.SetResolveVariableFunc(func(string, bool, bool) (interface{}, error) {
+		asked = true
+		return "no-such-runtime", nil
+	})
+	nullLit := &plan.Expr{
+		Typ:  plan.Type{Id: int32(types.T_array_float32), Width: callableTestDim},
+		Expr: &plan.Expr_Lit{Lit: &plan.Literal{Isnull: true}},
+	}
+	nullFold, err := NewExpressionExecutor(proc, dependentFunction(t, proc, "l2_distance_xc", nullLit, lit("[1,2,3,0]")))
+	require.NoError(t, err)
+	for stmt := 0; stmt < 2; stmt++ {
+		got, err = nullFold.Eval(proc, batches, nil)
+		require.NoError(t, err)
+		require.True(t, got.IsConstNull())
+		require.Equal(t, n, got.Length())
+		nullFold.ResetForNextQuery()
+	}
+	require.False(t, asked, "the kernel is not bound")
+	nullFold.Free()
+
 	bat.Clean(proc.Mp())
 	require.Equal(t, before, proc.Mp().CurrNB())
 }

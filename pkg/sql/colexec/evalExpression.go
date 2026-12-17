@@ -1819,6 +1819,17 @@ func noRowsSelected(sel *bitmap.Bitmap, rowCount int) bool {
 	return sel != nil && selectedRowCount(sel, rowCount) == 0
 }
 
+// hasConstNull reports whether a strict call's arguments make every row
+// NULL.
+func hasConstNull(parameters []*vector.Vector) bool {
+	for _, p := range parameters {
+		if p.IsConstNull() {
+			return true
+		}
+	}
+	return false
+}
+
 func (expr *FunctionExpressionExecutor) makeNullResult(rowCount int) (*vector.Vector, error) {
 	expr.resetResultType(expr.resultVector)
 	if err := expr.resultVector.PreExtendAndReset(rowCount); err != nil {
@@ -2065,12 +2076,8 @@ func (expr *FunctionExpressionExecutor) Eval(proc *process.Process, batches []*b
 		}
 	}
 
-	if expr.strict && rowCount > 0 {
-		for _, p := range expr.parameterResults {
-			if p.IsConstNull() {
-				return expr.makeNullResult(rowCount)
-			}
-		}
+	if expr.strict && rowCount > 0 && hasConstNull(expr.parameterResults) {
+		return expr.makeNullResult(rowCount)
 	}
 
 	// Bound consumers share the same row demand and use physical row indexes.
