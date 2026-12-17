@@ -417,7 +417,10 @@ func execBackup(
 	if err != nil {
 		return err
 	}
-	if len(dstObj) != 0 && dstObj[0].Name == fileList {
+	for _, entry := range dstObj {
+		if entry.Name != fileList {
+			continue
+		}
 		data, err := readFile(ctx, dstFs, fileList)
 		if err != nil {
 			return err
@@ -426,6 +429,7 @@ func execBackup(
 		for _, object := range objects {
 			dstHave[object] = true
 		}
+		break
 	}
 	startTime = time.Now()
 	files = selectBackupObjects(oNames, start, dstHave, globalIndex)
@@ -851,6 +855,9 @@ func (c backupFileCopier) copyGCDir(
 			objectName := object.ObjectName().String()
 			checksum, err = c.copyFileWithRetry(ctx, srcFs, dstFs, objectName, "")
 			if err != nil {
+				if !moerr.IsMoErrCode(err, moerr.ErrFileNotFound) {
+					return nil, err
+				}
 				logutil.Warnf("[Backup] copy file %v failed", objectName)
 				needCopy = false
 				break
