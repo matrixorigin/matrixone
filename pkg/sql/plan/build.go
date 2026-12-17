@@ -31,7 +31,7 @@ import (
 )
 
 func bindAndOptimizeSelectQuery(stmtType plan.Query_StatementType, ctx CompilerContext, stmt *tree.Select, isPrepareStmt bool, skipStats bool) (*Plan, error) {
-	return bindAndOptimizeSelectQueryWithValidator(stmtType, ctx, stmt, isPrepareStmt, skipStats, true, nil)
+	return buildSelectWithMetadata(stmtType, ctx, stmt, isPrepareStmt, skipStats, true, true, nil, nil, nil)
 }
 
 func bindAndOptimizeSelectQueryWithValidator(
@@ -43,14 +43,14 @@ func bindAndOptimizeSelectQueryWithValidator(
 	allowZeroScalarRewrite bool,
 	validate func(*Query, *BindContext) error,
 ) (*Plan, error) {
-	return buildSelectWithMetadata(stmtType, ctx, stmt, isPrepareStmt, skipStats, allowZeroScalarRewrite, validate, nil, nil)
+	return buildSelectWithMetadata(stmtType, ctx, stmt, isPrepareStmt, skipStats, allowZeroScalarRewrite, false, validate, nil, nil)
 }
 
 func buildSelectWithMetadata(
 	stmtType plan.Query_StatementType,
 	ctx CompilerContext,
 	stmt *tree.Select,
-	isPrepareStmt, skipStats, allowZeroScalarRewrite bool,
+	isPrepareStmt, skipStats, allowZeroScalarRewrite, allowDeepNotExists bool,
 	validate func(*Query, *BindContext) error,
 	published *publishedViewBuild,
 	show *showMetadataRewrite,
@@ -64,6 +64,7 @@ func buildSelectWithMetadata(
 	builder.publishedViews = published
 	builder.showMetadata = show
 	bindCtx := NewBindContext(builder, nil)
+	bindCtx.allowDeepNotExists = allowDeepNotExists
 	if allowZeroScalarRewrite {
 		builder.zeroScalarRootCtx = bindCtx
 	}
