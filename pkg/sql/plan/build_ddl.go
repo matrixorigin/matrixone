@@ -820,7 +820,9 @@ func tableDefForSchemaReplay(ctx CompilerContext, tableDef *plan.TableDef) (*pla
 	if err := recoverLegacyChecks(ctx, &source); err != nil {
 		return nil, err
 	}
-	recoverLegacyGeneratedOrigins(ctx.GetContext(), &source)
+	if err := recoverLegacyGeneratedOrigins(ctx.GetContext(), &source); err != nil {
+		return nil, err
+	}
 	return &source, nil
 }
 
@@ -2550,6 +2552,9 @@ func buildFullTextIndexTable(createTable *plan.CreateTable, indexInfos []*tree.F
 				}
 			}
 		}
+		for _, def := range idxDefs {
+			def.Visible = indexInfo.IndexOption == nil || indexInfo.IndexOption.Visible != tree.VISIBLE_TYPE_INVISIBLE
+		}
 		createTable.IndexTables = append(createTable.IndexTables, tblDefs...)
 		createTable.TableDef.Indexes = append(createTable.TableDef.Indexes, idxDefs...)
 	}
@@ -2593,6 +2598,7 @@ func buildUniqueIndexTable(createTable *plan.CreateTable, indexInfos []*tree.Uni
 	for _, indexInfo := range indexInfos {
 		indexDef := &plan.IndexDef{}
 		indexDef.Unique = true
+		indexDef.Visible = indexInfo.IndexOption == nil || indexInfo.IndexOption.Visible != tree.VISIBLE_TYPE_INVISIBLE
 
 		indexTableName, err := util.BuildIndexTableName(ctx.GetContext(), true)
 
@@ -2766,6 +2772,9 @@ func buildSecondaryIndexDef(createTable *plan.CreateTable, indexInfos []*tree.In
 
 		if err != nil {
 			return err
+		}
+		for _, def := range indexDef {
+			def.Visible = indexInfo.IndexOption == nil || indexInfo.IndexOption.Visible != tree.VISIBLE_TYPE_INVISIBLE
 		}
 		createTable.IndexTables = append(createTable.IndexTables, tableDef...)
 		createTable.TableDef.Indexes = append(createTable.TableDef.Indexes, indexDef...)
@@ -3242,7 +3251,7 @@ func CreateIndexDef(ctx planplugin.CompilerContext, indexInfo *tree.Index,
 
 	// TODO: later use this function for RegularSecondaryIndex and UniqueIndex.
 
-	indexDef := &plan.IndexDef{}
+	indexDef := &plan.IndexDef{Visible: indexInfo.IndexOption == nil || indexInfo.IndexOption.Visible != tree.VISIBLE_TYPE_INVISIBLE}
 
 	indexDef.IndexTableName = indexTableName
 	indexDef.Parts = indexParts
@@ -4204,7 +4213,7 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext) (*Plan, 
 	unsupportedErrFmt := "unsupported alter option in inplace mode: %s"
 
 	columnCollations, tableDefault := declaredColumnCollations(ctx.GetContext(), tableDef)
-	var refreshCreateSQL bool
+	var refreshCreateSQL, recoveredForRename bool
 	var detectSqls []string
 	var updateSqls []string
 	uniqueIndexInfos := make([]*tree.UniqueIndex, 0)
@@ -4748,6 +4757,15 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext) (*Plan, 
 			if alterTable.CopyTableDef == nil {
 				alterTable.CopyTableDef = DeepCopyTableDef(tableDef, true)
 			}
+			if !recoveredForRename {
+				if err := recoverLegacyChecks(ctx, alterTable.CopyTableDef); err != nil {
+					return nil, err
+				}
+				if err := recoverLegacyGeneratedOrigins(ctx.GetContext(), alterTable.CopyTableDef); err != nil {
+					return nil, err
+				}
+				recoveredForRename = true
+			}
 
 			col := FindColumn(
 				alterTable.CopyTableDef.Cols,
@@ -4777,9 +4795,9 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext) (*Plan, 
 				return nil, err
 			}
 
+			refreshCreateSQL = true
 			oldName, newName := opt.OldColumnName.ColName(), opt.NewColumnName.ColName()
 			if name := columnCollations[oldName]; name != "" {
-				refreshCreateSQL = true
 				delete(columnCollations, oldName)
 				columnCollations[newName] = name
 			}

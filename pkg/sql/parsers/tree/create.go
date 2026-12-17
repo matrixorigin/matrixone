@@ -993,6 +993,8 @@ type InheritedSchemaExpr struct {
 	Columns []*planpb.ColDef
 	// ResultColumn is the source generated column, if this is a generated expression.
 	ResultColumn *planpb.ColDef
+	// RequireSameBinding protects materialized generated values during repartition.
+	RequireSameBinding bool
 }
 
 func InheritedChecks(table *planpb.TableDef) map[string]InheritedSchemaExpr {

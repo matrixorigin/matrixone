@@ -3480,7 +3480,15 @@ func (s *Scope) TruncateTable(c *Compile) error {
 
 	// delete from tables => truncate, need keep increment value
 	ddlCtx := &compilerContext{ctx: c.proc.Ctx, defaultDB: db, engine: c.e, proc: c.proc, lower: c.getLower()}
-	createSQL, tableDef, err := plan2.ConstructCreateTableSQLForTruncate(ddlCtx, rel.GetTableDef(c.proc.Ctx))
+	source := rel.GetTableDef(c.proc.Ctx)
+	var invisibleIndexes []string
+	if len(source.Indexes) != 0 {
+		invisibleIndexes, err = c.invisibleIndexNames(oldID)
+		if err != nil {
+			return err
+		}
+	}
+	createSQL, tableDef, err := plan2.ConstructCreateTableSQLForTruncate(ddlCtx, source, invisibleIndexes...)
 	if err != nil {
 		return err
 	}

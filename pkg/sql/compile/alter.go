@@ -1610,31 +1610,37 @@ func (c *Compile) preserveAlterCopyIndexMetadata(src, copyDef *plan.TableDef, so
 			return err
 		}
 	}
-	// Visibility is stored in mo_indexes; IndexDef.Visible alone is not the
-	// authoritative value for indexes created before the current planner.
-	sql := fmt.Sprintf("select distinct name from mo_catalog.mo_indexes where table_id = %d and is_visible = 0", sourceID)
-	result, err := c.runSqlWithResultAndOptions(sql, NoAccountId, executor.StatementOption{}.WithDisableLog())
+	invisible, err := c.invisibleIndexNames(sourceID)
 	if err != nil {
 		return err
 	}
-	var invisible []string
-	result.ReadRows(func(rows int, cols []*vector.Vector) bool {
-		for i := 0; i < rows; i++ {
-			name := cols[0].GetStringAt(i)
-			if survivingNames[sqlcompat.ToLower(name)] {
-				invisible = append(invisible, name)
-			}
-		}
-		return true
-	})
-	result.Close()
 	for _, name := range invisible {
-		sql = fmt.Sprintf("update mo_catalog.mo_indexes set is_visible = 0 where table_id = %d and name = %s", targetID, sqlquote.String(name))
-		if err = c.runSqlWithOptions(sql, executor.StatementOption{}.WithDisableLog()); err != nil {
-			return err
+		if survivingNames[sqlcompat.ToLower(name)] {
+			sql := fmt.Sprintf("update mo_catalog.mo_indexes set is_visible = 0 where table_id = %d and name = %s", targetID, sqlquote.String(name))
+			if err = c.runSqlWithOptions(sql, executor.StatementOption{}.WithDisableLog()); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
+}
+
+// The catalog is authoritative because released CREATE did not populate IndexDef.Visible.
+func (c *Compile) invisibleIndexNames(tableID uint64) ([]string, error) {
+	sql := fmt.Sprintf("select distinct name from mo_catalog.mo_indexes where table_id = %d and is_visible = 0", tableID)
+	result, err := c.runSqlWithResultAndOptions(sql, NoAccountId, executor.StatementOption{}.WithDisableLog())
+	if err != nil {
+		return nil, err
+	}
+	defer result.Close()
+	var names []string
+	result.ReadRows(func(rows int, cols []*vector.Vector) bool {
+		for i := 0; i < rows; i++ {
+			names = append(names, strings.Clone(cols[0].GetStringAt(i)))
+		}
+		return true
+	})
+	return names, nil
 }
 
 func (s *Scope) AlterTableCopy(c *Compile) (err error) {
@@ -1831,6 +1837,7 @@ func (s *Scope) AlterTableCopy(c *Compile) (err error) {
 	// 3. Create the temporary replica; child references are transferred later.
 	// The final COPY schema has the remapped CHECKs and any newly bound generated expressions.
 	createTmpOpts := executor.StatementOption{}.
+		WithInheritedTableDefault(tree.NewInheritedTableDefault(qry.GetCopyTableDef())).
 		WithInheritedEnumSetTypes(tree.InheritedEnumSetTypes(qry.GetCopyTableDef())).
 		WithInheritedDefaults(tree.InheritedDefaults(qry.GetCopyTableDef())).
 		WithInheritedChecks(tree.InheritedChecks(qry.GetCopyTableDef())).

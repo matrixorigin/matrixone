@@ -19,6 +19,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -62,13 +63,13 @@ func ConstructCreateTableSQL(
 
 // ConstructCreateTableSQLForTruncate preserves the catalog's declarations
 // when rebuilding a table with the ordinary-mode internal executor.
-func ConstructCreateTableSQLForTruncate(ctx CompilerContext, tableDef *plan.TableDef) (string, *plan.TableDef, error) {
+func ConstructCreateTableSQLForTruncate(ctx CompilerContext, tableDef *plan.TableDef, invisibleIndexes ...string) (string, *plan.TableDef, error) {
 	source, err := tableDefForSchemaReplay(ctx, tableDef)
 	if err != nil {
 		return "", nil, err
 	}
 	columnCollations, tableDefault := declaredColumnCollations(ctx.GetContext(), source)
-	sql, stmt, err := constructCreateTableSQLWithFormat(ctx, source, nil, false, nil, true, false, "", columnCollations, &tableDefault, false)
+	sql, stmt, err := constructCreateTableSQLWithFormat(ctx, source, nil, false, nil, true, false, "", columnCollations, &tableDefault, false, invisibleIndexes...)
 	if stmt != nil {
 		stmt.Free()
 	}
@@ -77,7 +78,9 @@ func ConstructCreateTableSQLForTruncate(ctx CompilerContext, tableDef *plan.Tabl
 
 func constructShowCreateTableSQL(ctx CompilerContext, tableDef *plan.TableDef, snapshot *Snapshot) (string, tree.Statement, error) {
 	source := *tableDef
-	recoverLegacyGeneratedOrigins(ctx.GetContext(), &source)
+	if err := recoverLegacyGeneratedOrigins(ctx.GetContext(), &source); err != nil {
+		return "", nil, err
+	}
 	tableDef = &source
 	columnCollations, tableDefault := declaredColumnCollations(ctx.GetContext(), tableDef)
 	return constructCreateTableSQLWithFormat(ctx, tableDef, snapshot, false, nil, true, false, *parserSQLModeFromContext(ctx), columnCollations, &tableDefault, true)
@@ -89,6 +92,45 @@ func constructShowCreateTableSQL(ctx CompilerContext, tableDef *plan.TableDef, s
 func ConstructCreateTableSQLForSchemaHash(tableDef *plan.TableDef) (string, error) {
 	sql, _, err := constructCreateTableSQLWithFormat(nil, tableDef, nil, false, nil, true, true, "", nil, nil, false)
 	return sql, err
+}
+
+// GeneratedOriginsForSchemaHash maps the executable generated declaration to
+// either spelling accepted by LOAD. The legacy spelling is hash input only.
+func GeneratedOriginsForSchemaHash(ctx context.Context, table *plan.TableDef, legacy bool) (*plan.TableDef, error) {
+	source := *table
+	if err := recoverLegacyGeneratedOrigins(ctx, &source); err != nil {
+		return nil, err
+	}
+	if !legacy {
+		return &source, nil
+	}
+	source.Cols = slices.Clone(source.Cols)
+	for pos, col := range source.Cols {
+		gen := col.GetGeneratedCol()
+		if gen == nil || !strings.Contains(gen.OriginString, "`") {
+			continue
+		}
+		stmt, err := mysql.ParseOne(ctx, "select "+gen.OriginString, 1)
+		if err != nil {
+			return nil, err
+		}
+		ast := schemaSelectExpr(stmt)
+		if ast == nil {
+			stmt.Free()
+			return nil, moerr.NewInvalidInput(ctx, "invalid generated column origin in table dump")
+		}
+		released := generatedExprSQL(ast)
+		proven := released == gen.OriginString || generatedDeclarationMatchesBinding(ctx, ast, col, source.Cols[:pos])
+		stmt.Free()
+		if !proven {
+			return nil, moerr.NewInvalidInputf(ctx, "cannot prove the released origin for generated column '%s'", col.GetOriginCaseName())
+		}
+		updatedGen, updatedCol := *gen, *col
+		updatedGen.OriginString = released
+		updatedCol.GeneratedCol = &updatedGen
+		source.Cols[pos] = &updatedCol
+	}
+	return &source, nil
 }
 
 func constructCreateTableSQLWithFormat(
@@ -103,6 +145,7 @@ func constructCreateTableSQLWithFormat(
 	columnCollations map[string]string,
 	savedTableDefault *enumDDLDefault,
 	showCreate bool,
+	invisibleIndexes ...string,
 ) (string, tree.Statement, error) {
 	var err error
 	var createStr string
@@ -556,6 +599,9 @@ func constructCreateTableSQLWithFormat(
 						rewrite: rewritePairs[len(rewritePairs)-1].rewrite + fmt.Sprintf(" COMMENT '%s'", formattedComment),
 					}
 				}
+			}
+			if slices.Contains(invisibleIndexes, indexdef.IndexName) {
+				indexStr += " INVISIBLE"
 			}
 			if rowCount != 0 {
 				createStr += ",\n"

@@ -1,0 +1,171 @@
+// Copyright 2021-2024 Matrix Origin
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package partitionservice_test
+
+import (
+	"context"
+	"strings"
+	"testing"
+
+	"github.com/gogo/protobuf/proto"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/defines"
+	"github.com/matrixorigin/matrixone/pkg/partitionservice"
+	"github.com/matrixorigin/matrixone/pkg/pb/partition"
+	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	sqlplan "github.com/matrixorigin/matrixone/pkg/sql/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
+	"github.com/matrixorigin/matrixone/pkg/util/executor"
+	"github.com/stretchr/testify/require"
+)
+
+type repartitionPlanner struct {
+	sqlplan.CompilerContext
+	ctx    context.Context
+	tables map[string]*plan.TableDef
+}
+
+func (p repartitionPlanner) GetContext() context.Context { return p.ctx }
+
+func (p repartitionPlanner) Resolve(db, name string, snapshot *plan.Snapshot) (*plan.ObjectRef, *plan.TableDef, error) {
+	if table := p.tables[name]; table != nil {
+		return &plan.ObjectRef{SchemaName: db, ObjName: name, Obj: int64(table.TblId)}, sqlplan.DeepCopyTableDef(table, true), nil
+	}
+	return p.CompilerContext.Resolve(db, name, snapshot)
+}
+
+func TestRepartitionReleasedGeneratedRows(t *testing.T) {
+	for _, partitionBy := range []string{"hash", "key"} {
+		t.Run(partitionBy, func(t *testing.T) {
+			ctx := repartitionPlanner{
+				CompilerContext: sqlplan.NewMockOptimizer(false).CurrentContext(),
+				ctx:             t.Context(), tables: make(map[string]*plan.TableDef),
+			}
+			build := func(text string, opts executor.StatementOption) *plan.TableDef {
+				t.Helper()
+				stmt, err := mysql.ParseOne(t.Context(), text, 1)
+				require.NoError(t, err)
+				defer stmt.Free()
+				create := stmt.(*tree.CreateTable)
+				create.InheritedTableDefault = opts.InheritedTableDefault()
+				create.InheritedGenerated = opts.InheritedGenerated()
+				create.InheritedDefaults = opts.InheritedDefaults()
+				create.InheritedChecks = opts.InheritedChecks()
+				built, err := sqlplan.BuildPlan(ctx, create, false)
+				require.NoError(t, err)
+				def := built.GetDdl().GetCreateTable().GetTableDef()
+				def.Createsql = text
+				return def
+			}
+			const columns = " (id int primary key, `raw value` varchar(64), g date as (str_to_date(`raw value`, '%Y-%m-%d %j')) stored)"
+			suffix := " partition by " + partitionBy + "(id) partitions "
+			source := build("create table src"+columns+suffix+"2", executor.StatementOption{})
+			source.DbName, source.TblId = "tpch", 41
+			source.DefaultCharset = types.EnumCollationGeneralCI
+			generated := source.Cols[2].GeneratedCol
+			generated.OriginString = "str_to_date(raw value, '%Y-%m-%d %j')"
+			call := generated.Expr.GetF()
+			for fid, _ := function.DecodeOverloadID(call.GetFunc().GetObj()); fid != function.STR_TO_DATE; fid, _ = function.DecodeOverloadID(call.GetFunc().GetObj()) {
+				require.NotNil(t, call)
+				call = call.Args[0].GetF()
+			}
+			call.Args[2].Expr = &plan.Expr_Lit{Lit: &plan.Literal{Isnull: true}}
+			sourcePlan := source.Cols[2].GeneratedCol.Expr
+
+			// Plan the replacement and child using the same statement options as storage.
+			replay, err := partitionservice.ParsePartitionCreateForTest(t.Context(), source, sqlplan.ValidatePartitionGeneratedDeclarations)
+			require.NoError(t, err)
+			defer replay.Free()
+			require.Contains(t, replay.InheritedGenerated["g"].SQL, "`raw value`")
+			opts := partitionservice.PartitionCreateOptionsForTest(replay, executor.StatementOption{})
+			replacementSQL := tree.StringWithOpts(replay, dialect.MYSQL, tree.WithQuoteIdentifier(), tree.WithSingleQuoteString())
+			replacementSQL = strings.Replace(replacementSQL, "`src`", "`dst`", 1)
+			replacementSQL = strings.Replace(replacementSQL, "partitions 2", "partitions 4", 1)
+			childSQL := partitionservice.PartitionTableCreateSQLForTest(replay, partition.Partition{PartitionTableName: "child"})
+			replacement := build(replacementSQL, opts)
+			child := build(childSQL, opts)
+			replacement.DbName, replacement.TblId = "tpch", 42
+			for _, target := range []*plan.TableDef{replacement, child} {
+				require.Equal(t, source.DefaultCharset, target.DefaultCharset)
+				require.True(t, proto.Equal(sourcePlan, target.Cols[2].GeneratedCol.Expr))
+			}
+			fresh := build("create table fresh"+columns, executor.StatementOption{})
+
+			proc := testutil.NewProcess(t)
+			defer proc.Free()
+			row := batch.NewWithSize(3)
+			defer row.Clean(proc.Mp())
+			row.SetRowCount(1)
+			row.Vecs[0], err = vector.NewConstFixed(types.T_int32.ToType(), int32(1), 1, proc.Mp())
+			require.NoError(t, err)
+			row.Vecs[1], err = vector.NewConstBytes(types.T_varchar.ToType(), []byte("2024-02-20 060"), 1, proc.Mp())
+			require.NoError(t, err)
+			stored := types.DateFromCalendar(2024, 2, 20)
+			row.Vecs[2], err = vector.NewConstFixed(types.T_date.ToType(), stored, 1, proc.Mp())
+			require.NoError(t, err)
+			for _, tc := range []struct {
+				expr *plan.Expr
+				want string
+			}{
+				{sourcePlan, "2024-02-20"},
+				{replacement.Cols[2].GeneratedCol.Expr, "2024-02-20"},
+				{fresh.Cols[2].GeneratedCol.Expr, "2024-02-29"},
+			} {
+				eval, err := colexec.NewExpressionExecutor(proc, tc.expr)
+				require.NoError(t, err)
+				defer eval.Free()
+				out, err := eval.Eval(proc, []*batch.Batch{row}, nil)
+				require.NoError(t, err)
+				require.Equal(t, tc.want, vector.GetFixedAtWithTypeCheck[types.Date](out, 0).String())
+			}
+
+			ctx.tables["src"], ctx.tables["dst"] = source, replacement
+			sql, copyOpts := partitionservice.RepartitionCopyStatementForTest(source, "dst")
+			require.Equal(t, "insert into `dst` (`id`, `raw value`, `g`) select `id`, `raw value`, `g` from `src`", sql)
+			ctx.ctx = context.WithValue(t.Context(), defines.InternalInsertOptionsKey{}, copyOpts.InternalInsertOptions())
+			stmt, err := mysql.ParseOne(t.Context(), sql, 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+			copyPlan, err := sqlplan.BuildPlan(ctx, stmt, false)
+			require.NoError(t, err)
+			// The optimized copy reads the generated image from the source scan.
+			found := false
+			for _, node := range copyPlan.GetQuery().Nodes {
+				for _, expr := range node.ProjectList {
+					require.NotContains(t, expr.String(), "str_to_date")
+				}
+				if node.NodeType != plan.Node_TABLE_SCAN || node.ObjRef.GetObjName() != "src" {
+					continue
+				}
+				for _, col := range node.TableDef.Cols {
+					found = found || col.Name == "g"
+				}
+			}
+			require.True(t, found)
+
+			bad := sqlplan.DeepCopyTableDef(source, true)
+			bad.Cols[2].GeneratedCol.Expr = &plan.Expr{Typ: plan.Type{Id: int32(types.T_date)}, Expr: &plan.Expr_Lit{Lit: &plan.Literal{Isnull: true}}}
+			_, err = partitionservice.ParsePartitionCreateForTest(t.Context(), bad, sqlplan.ValidatePartitionGeneratedDeclarations)
+			require.ErrorContains(t, err, "cannot prove the saved declaration")
+		})
+	}
+}

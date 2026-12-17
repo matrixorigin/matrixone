@@ -176,17 +176,9 @@ func TestCompileTemporalFilterExprUsesSessionTimezone(t *testing.T) {
 		meta.MustGetColumn(0).SetZoneMap(zm)
 		return meta
 	}
-	compile := func(t *testing.T, name string, args []*plan.Expr) BlockFilterOp {
+	compileMixed := func(t *testing.T, expr *plan.Expr) BlockFilterOp {
 		t.Helper()
-		expr, err := plan2.BindFuncExprImplByPlanExpr(proc.Ctx, name, args)
-		require.NoError(t, err)
-		var executors []colexec.ExpressionExecutor
-		_, err = plan2.ReplaceFoldExpr(proc, expr, &executors)
-		require.NoError(t, err)
-		require.NoError(t, plan2.EvalFoldExpr(proc, expr, &executors))
-		for _, executor := range executors {
-			t.Cleanup(executor.Free)
-		}
+		foldExpressionForTest(t, proc, expr)
 
 		_, _, _, _, _, canCompileWithoutZone, _ := CompileFilterExpr(expr, tableDef, nil)
 		require.False(t, canCompileWithoutZone, "mixed temporal filters must fail open without a session timezone")
@@ -194,6 +186,12 @@ func TestCompileTemporalFilterExprUsesSessionTimezone(t *testing.T) {
 		require.True(t, canCompile)
 		require.NotNil(t, blockFilter)
 		return blockFilter
+	}
+	compile := func(t *testing.T, name string, args []*plan.Expr) BlockFilterOp {
+		t.Helper()
+		expr, err := plan2.BindFuncExprImplByPlanExpr(proc.Ctx, name, args)
+		require.NoError(t, err)
+		return compileMixed(t, expr)
 	}
 	column := func() *plan.Expr {
 		expr := MakeColExprForTest(0, types.T_datetime, "v")
@@ -230,6 +228,23 @@ func TestCompileTemporalFilterExprUsesSessionTimezone(t *testing.T) {
 		})
 	}
 
+	t.Run("fractional datetime and whole second timestamp", func(t *testing.T) {
+		value := parseDatetime("2026-08-10 12:00:00.123456")
+		for _, tc := range []struct {
+			op   string
+			keep bool
+		}{{">", true}, {">=", true}, {"=", false}, {"<", false}, {"<=", false}} {
+			t.Run(tc.op, func(t *testing.T) {
+				bound := makeTimestampExpr("2026-08-10 12:00:00")
+				bound.Typ.Scale = 0
+				blockFilter := compile(t, tc.op, []*plan.Expr{column(), bound})
+				_, selected, err := blockFilter(0, makeDatetimeMeta(value), nil)
+				require.NoError(t, err)
+				require.Equal(t, tc.keep, selected)
+			})
+		}
+	})
+
 	t.Run("between", func(t *testing.T) {
 		blockFilter := compile(t, "between", []*plan.Expr{
 			column(),
@@ -241,7 +256,7 @@ func TestCompileTemporalFilterExprUsesSessionTimezone(t *testing.T) {
 		require.True(t, selected)
 	})
 
-	t.Run("between preserves common value scale", func(t *testing.T) {
+	t.Run("between follows bound precision", func(t *testing.T) {
 		value := parseDatetime("2026-08-10 12:00:00.123456")
 		lower := makeTimestampExpr("2026-08-10 12:00:00.123456")
 		lower.Typ.Scale = 3
@@ -249,11 +264,22 @@ func TestCompileTemporalFilterExprUsesSessionTimezone(t *testing.T) {
 			Timestampval: int64(value.ToTimestamp(zone).TruncateToScale(3)),
 		}
 		upper := makeTimestampExpr("2026-08-10 12:00:00.123100")
-		blockFilter := compile(t, "between", []*plan.Expr{column(), lower, upper})
-
-		_, selected, err := blockFilter(0, makeDatetimeMeta(value), nil)
-		require.NoError(t, err)
-		require.True(t, selected)
+		for _, tc := range []struct {
+			name string
+			slot int32
+			keep bool
+		}{{"fresh", function.TemporalComparisonOverload, false}, {"released", 0, true}} {
+			t.Run(tc.name, func(t *testing.T) {
+				expr, err := plan2.BindFuncExprImplByPlanExpr(proc.Ctx, "between",
+					[]*plan.Expr{column(), plan2.DeepCopyExpr(lower), plan2.DeepCopyExpr(upper)})
+				require.NoError(t, err)
+				expr.GetF().Func.Obj = function.EncodeOverloadID(function.BETWEEN, tc.slot)
+				blockFilter := compileMixed(t, expr)
+				_, selected, err := blockFilter(0, makeDatetimeMeta(value), nil)
+				require.NoError(t, err)
+				require.Equal(t, tc.keep, selected)
+			})
+		}
 	})
 
 	t.Run("timestamp column with datetime bound", func(t *testing.T) {
@@ -270,7 +296,9 @@ func TestCompileTemporalFilterExprUsesSessionTimezone(t *testing.T) {
 				Value: &plan.Literal_Datetimeval{Datetimeval: int64(datetime)},
 			}},
 		}
-		blockFilter := compile(t, "<", []*plan.Expr{column, bound})
+		// Supply mixed operands directly to exercise storage's timezone conversion.
+		expr := MakeFunctionExprForTest("<", []*plan.Expr{column, bound})
+		blockFilter := compileMixed(t, expr)
 
 		dataMeta := objectio.BuildMetaData(1, 1)
 		meta := dataMeta.GetBlockMeta(0)
@@ -362,7 +390,8 @@ func TestCompileTemporalFilterExprUsesCompositeClusterZoneMap(t *testing.T) {
 		keep bool
 	}{
 		{"below cutoff", []string{"2026-08-10 11:00:00", "2026-08-10 12:00:00.499999"}, false},
-		{"rounds to cutoff", []string{"2026-08-10 11:00:00", "2026-08-10 12:00:00.500000"}, true},
+		{"half a second below cutoff", []string{"2026-08-10 11:00:00", "2026-08-10 12:00:00.500000"}, false},
+		{"at cutoff", []string{"2026-08-10 11:00:00", "2026-08-10 12:00:01"}, true},
 		{"missing zone map", nil, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

@@ -23,10 +23,6 @@ func comparisonTypeCastRule(left, right types.Type) (bool, types.Type, types.Typ
 	if isDatetimeTimestampComparison(left, right) {
 		return false, left, right
 	}
-	return enumNumericComparisonCastRule(left, right)
-}
-
-func enumNumericComparisonCastRule(left, right types.Type) (bool, types.Type, types.Type) {
 	// MySQL compares an ENUM ordinal with DECIMAL through DOUBLE. This is
 	// separate from explicit integer casts and from arithmetic result typing.
 	if (left.Oid == types.T_enum && right.Oid.IsDecimal()) ||
@@ -39,6 +35,47 @@ func enumNumericComparisonCastRule(left, right types.Type) (bool, types.Type, ty
 func isDatetimeTimestampComparison(left, right types.Type) bool {
 	return left.Oid == types.T_datetime && right.Oid == types.T_timestamp ||
 		left.Oid == types.T_timestamp && right.Oid == types.T_datetime
+}
+
+// TemporalComparisonOverload is used for freshly bound mixed DATETIME/TIMESTAMP
+// and DATETIME/text comparisons. Released plans use slot 0. Main uses slot 1
+// for collation.
+const TemporalComparisonOverload = 2
+
+func temporalComparisonOverload(run executeLogicOfOverload) overload {
+	return overload{
+		overloadId: TemporalComparisonOverload,
+		retType:    func([]types.Type) types.Type { return types.T_bool.ToType() },
+		newOp:      func() executeLogicOfOverload { return run },
+	}
+}
+
+func isTemporalComparisonFunction(id int32) bool {
+	switch id {
+	case EQUAL, NULL_SAFE_EQUAL, NOT_EQUAL, GREAT_THAN, GREAT_EQUAL, LESS_THAN, LESS_EQUAL, BETWEEN:
+		return true
+	}
+	return false
+}
+
+func IsFullPrecisionTemporalComparison(id int64) bool {
+	fid, slot := DecodeOverloadID(id)
+	return slot == TemporalComparisonOverload && isTemporalComparisonFunction(fid)
+}
+
+func temporalComparisonTypes(inputs []types.Type) bool {
+	hasDatetime, hasTimestamp := false, false
+	for _, typ := range inputs {
+		switch typ.Oid {
+		case types.T_datetime:
+			hasDatetime = true
+		case types.T_timestamp:
+			hasTimestamp = true
+		default:
+			return false
+		}
+	}
+	return hasDatetime && hasTimestamp
 }
 
 // decimalComparisonTarget derives a physical domain that can hold every
@@ -66,18 +103,10 @@ func decimalComparisonTarget(targets, inputs []types.Type) (types.Type, bool) {
 // equalityTypeCheck keeps equality and null-safe equality in a common physical
 // domain. Raising only scale can overflow the old coefficient representation.
 func equalityTypeCheck(_ []overload, inputs []types.Type) checkResult {
-	return comparisonEqualityTypeCheck(inputs, comparisonTypeCastRule)
-}
-
-func nullSafeEqualityTypeCheck(_ []overload, inputs []types.Type) checkResult {
-	return comparisonEqualityTypeCheck(inputs, enumNumericComparisonCastRule)
-}
-
-func comparisonEqualityTypeCheck(inputs []types.Type, castRule func(types.Type, types.Type) (bool, types.Type, types.Type)) checkResult {
 	if len(inputs) != 2 {
 		return newCheckResultWithFailure(failedFunctionParametersWrong)
 	}
-	hasCast, left, right := castRule(inputs[0], inputs[1])
+	hasCast, left, right := comparisonTypeCastRule(inputs[0], inputs[1])
 	if !equalAndNotEqualOperatorSupports(left, right) {
 		return newCheckResultWithFailure(failedFunctionParametersWrong)
 	}
@@ -117,6 +146,8 @@ var supportedOperators = []FuncNew{
 					return equalFn
 				},
 			},
+			{}, // Slot 1 is reserved on main.
+			temporalComparisonOverload(fullPrecisionTemporalComparison(equalFn, func(a, b types.Timestamp) bool { return a == b })),
 		},
 	},
 
@@ -126,7 +157,7 @@ var supportedOperators = []FuncNew{
 		functionId: NULL_SAFE_EQUAL,
 		class:      plan.Function_PRODUCE_NO_NULL,
 		layout:     COMPARISON_OPERATOR,
-		checkFn:    nullSafeEqualityTypeCheck,
+		checkFn:    equalityTypeCheck,
 
 		Overloads: []overload{
 			{
@@ -138,6 +169,8 @@ var supportedOperators = []FuncNew{
 					return nullSafeEqualFn
 				},
 			},
+			{}, // Slot 1 is reserved on main.
+			temporalComparisonOverload(fullPrecisionTemporalNullSafeEqual),
 		},
 	},
 
@@ -176,6 +209,8 @@ var supportedOperators = []FuncNew{
 					return greatThanFn
 				},
 			},
+			{}, // Slot 1 is reserved on main.
+			temporalComparisonOverload(fullPrecisionTemporalComparison(greatThanFn, func(a, b types.Timestamp) bool { return a > b })),
 		},
 	},
 
@@ -214,6 +249,8 @@ var supportedOperators = []FuncNew{
 					return greatEqualFn
 				},
 			},
+			{}, // Slot 1 is reserved on main.
+			temporalComparisonOverload(fullPrecisionTemporalComparison(greatEqualFn, func(a, b types.Timestamp) bool { return a >= b })),
 		},
 	},
 
@@ -252,6 +289,8 @@ var supportedOperators = []FuncNew{
 					return lessThanFn
 				},
 			},
+			{}, // Slot 1 is reserved on main.
+			temporalComparisonOverload(fullPrecisionTemporalComparison(lessThanFn, func(a, b types.Timestamp) bool { return a < b })),
 		},
 	},
 
@@ -290,6 +329,8 @@ var supportedOperators = []FuncNew{
 					return lessEqualFn
 				},
 			},
+			{}, // Slot 1 is reserved on main.
+			temporalComparisonOverload(fullPrecisionTemporalComparison(lessEqualFn, func(a, b types.Timestamp) bool { return a <= b })),
 		},
 	},
 
@@ -342,6 +383,8 @@ var supportedOperators = []FuncNew{
 					return betweenImpl
 				},
 			},
+			{}, // Slot 1 is reserved on main.
+			temporalComparisonOverload(fullPrecisionTemporalBetween),
 		},
 	},
 
@@ -377,6 +420,8 @@ var supportedOperators = []FuncNew{
 					return notEqualFn
 				},
 			},
+			{}, // Slot 1 is reserved on main.
+			temporalComparisonOverload(fullPrecisionTemporalComparison(notEqualFn, func(a, b types.Timestamp) bool { return a != b })),
 		},
 	},
 

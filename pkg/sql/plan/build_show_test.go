@@ -17,6 +17,7 @@ package plan
 import (
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
@@ -29,7 +30,9 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/sql/util"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -1010,4 +1013,117 @@ func TestShowCreateGeneratedIdentifiersWithoutBackslashEscapes(t *testing.T) {
 	require.NoError(t, err)
 	got := FindColumn(built.GetDdl().GetCreateTable().GetTableDef().Cols, "g")
 	require.Equal(t, FindColumn(source.Cols, "g").GeneratedCol.Expr, got.GeneratedCol.Expr)
+}
+
+func TestStrToDateMixedTimestampPrecision(t *testing.T) {
+	const format = "%Y-%m-%d %H:%i:%s.%f"
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	proc.GetSessionInfo().TimeZone = time.UTC
+
+	tsType := types.T_timestamp.ToTypeWithScale(0)
+	textType := types.T_varchar.ToType()
+	input := batch.NewWithSize(3)
+	defer input.Clean(proc.Mp())
+	input.SetRowCount(2)
+	input.Vecs[0], input.Vecs[1], input.Vecs[2] = vector.NewVec(tsType), vector.NewVec(textType), vector.NewVec(textType)
+	for i, text := range []string{"2024-02-29 13:14:15.123456", "2024-02-29 13:14:15.900001"} {
+		stamp, err := types.ParseTimestamp(time.UTC, []string{"2024-02-29 13:14:15", "2024-02-29 13:14:16"}[i], 0)
+		require.NoError(t, err)
+		require.NoError(t, vector.AppendFixed(input.Vecs[0], stamp, false, proc.Mp()))
+		require.NoError(t, vector.AppendBytes(input.Vecs[1], []byte(text), false, proc.Mp()))
+		require.NoError(t, vector.AppendBytes(input.Vecs[2], []byte(format), false, proc.Mp()))
+	}
+	params, err := vector.NewConstBytes(textType, []byte(format), 1, proc.Mp())
+	require.NoError(t, err)
+	defer params.Free(proc.Mp())
+	proc.SetPrepareParams(params)
+
+	ts := GetColExpr(makePlan2Type(&tsType), 0, 0)
+	parsed := func(value, pattern *Expr) *Expr {
+		t.Helper()
+		result, err := BindFuncExprImplByPlanExpr(t.Context(), "str_to_date", []*Expr{value, pattern})
+		require.NoError(t, err)
+		require.Equal(t, int32(6), result.Typ.Scale)
+		return result
+	}
+	columnFormat := parsed(GetColExpr(makePlan2Type(&textType), 0, 1), GetColExpr(makePlan2Type(&textType), 0, 2))
+	parameterFormat := parsed(makePlan2StringConstExprWithType("2024-02-29 13:14:15.900001"),
+		&Expr{Typ: makeSimplePlan2Type(types.T_any), Expr: &plan.Expr_P{P: &plan.ParamRef{Pos: 0}}})
+	for _, operand := range []struct {
+		name  string
+		value *Expr
+	}{
+		{"column format", columnFormat},
+		{"format parameter", parameterFormat},
+	} {
+		for _, tc := range []struct {
+			name, op string
+			args     []*Expr
+			rawPos   int
+			want     []bool
+		}{
+			{"equality", "=", []*Expr{ts, operand.value}, 0, []bool{false, false}},
+			{"reversed equality", "=", []*Expr{operand.value, ts}, 1, []bool{false, false}},
+			{"null-safe equality", "<=>", []*Expr{ts, operand.value}, 0, []bool{false, false}},
+			{"reversed null-safe equality", "<=>", []*Expr{operand.value, ts}, 1, []bool{false, false}},
+			{"ordering", "<", []*Expr{ts, operand.value}, 0, []bool{true, false}},
+			{"reversed ordering", "<", []*Expr{operand.value, ts}, 1, []bool{false, true}},
+			{"between", "between", []*Expr{ts, operand.value, DeepCopyExpr(operand.value)}, 0, []bool{false, false}},
+			{"reversed between", "between", []*Expr{operand.value, ts, DeepCopyExpr(ts)}, 1, []bool{false, false}},
+		} {
+			t.Run(operand.name+"/"+tc.name, func(t *testing.T) {
+				predicate, err := BindFuncExprImplByPlanExpr(t.Context(), tc.op, tc.args)
+				require.NoError(t, err)
+				require.True(t, function.IsFullPrecisionTemporalComparison(predicate.GetF().Func.Obj), predicate)
+				require.Same(t, ts, predicate.GetF().Args[tc.rawPos])
+				if operand.name == "format parameter" && tc.name == "equality" {
+					require.True(t, serializedIndexComparisonUsable(predicate.GetF(), ts.Typ))
+				}
+				eval, err := colexec.NewExpressionExecutor(proc, predicate)
+				require.NoError(t, err)
+				defer eval.Free()
+				out, err := eval.Eval(proc, []*batch.Batch{input}, nil)
+				require.NoError(t, err)
+				for i, want := range tc.want {
+					require.False(t, out.IsNull(uint64(i)))
+					require.Equal(t, want, vector.GetFixedAtWithTypeCheck[bool](out, i))
+				}
+			})
+		}
+	}
+
+	// A persisted cross-type equality in released slot 0 still rounds to
+	// TIMESTAMP(0). Its executable meaning is part of the catalog contract.
+	fresh, err := BindFuncExprImplByPlanExpr(t.Context(), "=", []*Expr{ts, columnFormat})
+	require.NoError(t, err)
+	legacy := DeepCopyExpr(fresh)
+	slotZero, err := function.GetFunctionByNameWithOverload(t.Context(), "=", []types.Type{tsType, tsType}, 0)
+	require.NoError(t, err)
+	legacy.GetF().Func.Obj = slotZero.GetEncodedOverloadID()
+	legacy.GetF().Args[1] = columnFormat
+	eval, err := colexec.NewExpressionExecutor(proc, legacy)
+	require.NoError(t, err)
+	defer eval.Free()
+	out, err := eval.Eval(proc, []*batch.Batch{input}, nil)
+	require.NoError(t, err)
+	require.True(t, vector.GetFixedAtWithTypeCheck[bool](out, 0))
+	require.True(t, vector.GetFixedAtWithTypeCheck[bool](out, 1))
+}
+
+func TestTruncateReplaysCatalogIndexVisibility(t *testing.T) {
+	mock := NewMockOptimizer(false)
+	source, err := buildTestCreateTableStmt(mock, "create table t (id int primary key, v int, index ix(v) invisible, index iy(v))")
+	require.NoError(t, err)
+	require.Len(t, source.Indexes, 2)
+	require.False(t, source.Indexes[0].Visible)
+	require.True(t, source.Indexes[1].Visible)
+
+	// Emulate ALTER INDEX changing the catalog visibility of a legacy index.
+	ddl, _, err := ConstructCreateTableSQLForTruncate(mock.CurrentContext(), source, "iy")
+	require.NoError(t, err)
+	replacement, err := buildTestCreateTableStmt(mock, ddl)
+	require.NoError(t, err)
+	require.True(t, replacement.Indexes[0].Visible)
+	require.False(t, replacement.Indexes[1].Visible)
 }

@@ -41,7 +41,10 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/txn"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	sqlplan "github.com/matrixorigin/matrixone/pkg/sql/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/stage"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
@@ -509,6 +512,95 @@ func TestSubmitTableDumpObjectsRejectsInvalidMetadata(t *testing.T) {
 }
 
 func TestHandleLoadTable(t *testing.T) {
+	def := &plan.TableDef{
+		Name: "orders",
+		Cols: []*plan.ColDef{{
+			Name: "o_orderkey", Typ: plan.Type{Id: int32(types.T_int64)},
+			Default: &plan.Default{},
+		}},
+	}
+	testHandleLoadTable(t, def, def, false, "")
+}
+
+func TestHandleLoadTableExpressionSemantics(t *testing.T) {
+	build := func(t *testing.T, sql string) *plan.TableDef {
+		t.Helper()
+		stmt, err := mysql.ParseOne(t.Context(), sql, 1)
+		require.NoError(t, err)
+		defer stmt.Free()
+		built, err := sqlplan.BuildPlan(sqlplan.NewMockOptimizer(false).CurrentContext(), stmt, false)
+		require.NoError(t, err)
+		def := built.GetDdl().GetCreateTable().GetTableDef()
+		def.Createsql = sql
+		return def
+	}
+	findDate := func(t *testing.T, expr *plan.Expr) *plan.Expr {
+		t.Helper()
+		for fn := expr.GetF(); fn != nil; fn = expr.GetF() {
+			fid, _ := function.DecodeOverloadID(fn.Func.Obj)
+			if fid == function.STR_TO_DATE {
+				return fn.Args[2]
+			}
+			expr = fn.Args[0]
+		}
+		t.Fatal("missing STR_TO_DATE binding")
+		return nil
+	}
+	const ddl = "create table orders (id int primary key, raw varchar(64), " +
+		"g date as (str_to_date(raw, '%Y-%m-%d %j')) stored, " +
+		"constraint `a'b` check (str_to_date(raw, '%Y-%m-%d %j') = '2024-02-20'))"
+	fresh := build(t, ddl)
+	legacyGenerated := sqlplan.DeepCopyTableDef(fresh, true)
+	legacyCheck := sqlplan.DeepCopyTableDef(fresh, true)
+	for _, marker := range []*plan.Expr{
+		findDate(t, legacyGenerated.Cols[2].GeneratedCol.Expr),
+		findDate(t, legacyCheck.Checks[0].Check),
+	} {
+		marker.Expr = &plan.Expr_Lit{Lit: &plan.Literal{Isnull: true}}
+	}
+	legacy := sqlplan.DeepCopyTableDef(legacyGenerated, true)
+	legacy.Checks = legacyCheck.Checks
+	oldHash, err := tableSchemaHash(legacy)
+	require.NoError(t, err)
+	legacyHash, err := tableSchemaHashForVersion(legacy, tableDumpFormatVersion)
+	require.NoError(t, err)
+	require.Equal(t, oldHash, legacyHash)
+	newHash, err := tableSchemaHashForVersion(fresh, tableDumpFormatVersion)
+	require.NoError(t, err)
+	require.NotEqual(t, legacyHash, newHash)
+
+	repaired := build(t, "create table orders(id int primary key, `a b` int, g int as (`a b` + 1) stored)")
+	released := sqlplan.DeepCopyTableDef(repaired, true)
+	released.Cols[2].GeneratedCol.OriginString = "(a b + 1)"
+	identifier := build(t, "create table orders(id int primary key, `1` int, g int as (`1` + 1) stored)")
+	releasedIdentifier := sqlplan.DeepCopyTableDef(identifier, true)
+	releasedIdentifier.Cols[2].GeneratedCol.OriginString = "(1 + 1)"
+	literal := build(t, "create table orders(id int primary key, `1` int, g int as (1 + 1) stored)")
+	for _, tc := range []struct {
+		name           string
+		source, target *plan.TableDef
+		released       bool
+		wantError      string
+	}{
+		{"released same mode", legacy, legacy, true, ""},
+		{"new same mode", fresh, fresh, false, ""},
+		{"released to fresh", legacy, fresh, true, "expression bindings do not match"},
+		{"new to legacy generated", fresh, legacyGenerated, false, "expression bindings do not match"},
+		{"new to legacy check", fresh, legacyCheck, false, "expression bindings do not match"},
+		{"released origin to repaired", released, repaired, true, ""},
+		{"repaired origin to released", repaired, released, false, ""},
+		{"unprofiled numeric identifier rejected", releasedIdentifier, identifier, true, "expression bindings do not match"},
+		{"profiled numeric identifier preserved", releasedIdentifier, identifier, false, ""},
+		{"numeric identifier differs from literal", releasedIdentifier, literal, false, "expression bindings do not match"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testHandleLoadTable(t, tc.source, tc.target, tc.released, tc.wantError)
+		})
+	}
+}
+
+func testHandleLoadTable(t *testing.T, source, target *plan.TableDef, released bool, wantError string) {
+	t.Helper()
 	ctrl := gomock.NewController(t)
 	ses := newTestSession(t, ctrl)
 	ses.proc.Base.SessionInfo.Account = sysAccountName
@@ -524,23 +616,19 @@ func TestHandleLoadTable(t *testing.T) {
 	var targetsLocked atomic.Bool
 	ses.txnHandler.storage = eng
 	ses.txnHandler.txnOp = txnOp
-	eng.EXPECT().Database(gomock.Any(), "tpch", txnOp).Return(db, nil).Times(2)
-	db.EXPECT().Relation(gomock.Any(), "orders", nil).Return(rel, nil)
-
-	def := &plan.TableDef{
-		Name: "orders",
-		Cols: []*plan.ColDef{{
-			Name: "o_orderkey", Typ: plan.Type{Id: int32(types.T_int64)},
-			Default: &plan.Default{},
-		}},
+	dbCalls := 1
+	if wantError == "" {
+		dbCalls++
+		rel.EXPECT().GetTableName().Return("orders")
+		rel.EXPECT().Rows(gomock.Any()).DoAndReturn(func(context.Context) (uint64, error) {
+			require.True(t, targetsLocked.Load())
+			return 0, nil
+		})
+		rel.EXPECT().Write(gomock.Any(), gomock.Any()).Return(nil)
 	}
-	rel.EXPECT().GetTableDef(gomock.Any()).Return(def).AnyTimes()
-	rel.EXPECT().GetTableName().Return("orders")
-	rel.EXPECT().Rows(gomock.Any()).DoAndReturn(func(context.Context) (uint64, error) {
-		require.True(t, targetsLocked.Load())
-		return 0, nil
-	})
-	rel.EXPECT().Write(gomock.Any(), gomock.Any()).Return(nil)
+	eng.EXPECT().Database(gomock.Any(), "tpch", txnOp).Return(db, nil).Times(dbCalls)
+	db.EXPECT().Relation(gomock.Any(), "orders", nil).Return(rel, nil)
+	rel.EXPECT().GetTableDef(gomock.Any()).Return(target).AnyTimes()
 	txnOp.EXPECT().Txn().Return(txn.TxnMeta{}).AnyTimes()
 	txnOp.EXPECT().GetWorkspace().Return(workspace).AnyTimes()
 
@@ -560,12 +648,17 @@ func TestHandleLoadTable(t *testing.T) {
 		FilePath: tableDumpReadyName,
 		Entries:  []fileservice.IOEntry{{Offset: 0, Size: 1, Data: []byte("1")}},
 	}))
-	schemaHash, err := tableSchemaHash(def)
+	schemaHash, err := tableSchemaHashForVersion(source, tableDumpFormatVersion)
 	require.NoError(t, err)
+	var profile string
+	if !released {
+		profile, _, err = tableDumpExpressionSemantics(source)
+		require.NoError(t, err)
+	}
 	require.NoError(t, writeTableDumpJSON(context.Background(), dumpFS, tableDumpManifestName, &tableDumpManifest{
 		Version: tableDumpFormatVersion, SourceDatabase: "tpch", SourceTable: "orders",
-		SchemaHash: schemaHash,
-		Relations:  []tableDumpRelation{{Role: "main", SourceTable: "orders", SchemaHash: schemaHash, Objects: []tableDumpObject{object}}},
+		SchemaHash: schemaHash, ExpressionSemantics: profile,
+		Relations: []tableDumpRelation{{Role: "main", SourceTable: "orders", SchemaHash: schemaHash, Objects: []tableDumpObject{object}}},
 	}))
 
 	targetFS, err := fileservice.NewLocalETLFS("target", t.TempDir())
@@ -582,7 +675,17 @@ func TestHandleLoadTable(t *testing.T) {
 	})
 	defer lockStub.Reset()
 	stmt := &tree.LoadTable{Table: tree.NewTableName("orders", tree.ObjectNamePrefix{}, nil), Path: dumpRoot}
-	require.NoError(t, handleLoadTable(context.Background(), ses, stmt))
+	err = handleLoadTable(context.Background(), ses, stmt)
+	if wantError != "" {
+		require.ErrorContains(t, err, wantError)
+		require.False(t, targetsLocked.Load())
+		require.Empty(t, workspace.trackedLoadFiles)
+		require.Empty(t, workspace.protectedCloneFiles)
+		_, err = targetFS.StatFile(t.Context(), object.Name)
+		require.Error(t, err)
+		return
+	}
+	require.NoError(t, err)
 	require.Equal(t, []string{object.Name}, workspace.protectedCloneFiles)
 	require.Equal(t, []string{object.Name}, workspace.trackedLoadFiles)
 	require.NoError(t, verifyTableDumpObject(context.Background(), targetFS, object.Name, object.Size, object.SHA256))

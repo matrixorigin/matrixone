@@ -318,12 +318,8 @@ func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext) (*Plan, er
 
 	// COPY executes this SQL with the ordinary-mode internal parser, regardless
 	// of the initiating session's SQL mode.
-	var savedTableDefault *enumDDLDefault
-	if tableDefault != (enumDDLDefault{}) {
-		savedTableDefault = &tableDefault
-	}
 	createTmpDdl, createTmpStmt, err := constructCreateTableSQLWithFormat(
-		cctx, copyTableDef, snapshot, true, nil, true, false, "", columnCollations, savedTableDefault, false,
+		cctx, copyTableDef, snapshot, true, nil, true, false, "", columnCollations, &tableDefault, false,
 	)
 	if createTmpStmt != nil {
 		createTmpStmt.Free()

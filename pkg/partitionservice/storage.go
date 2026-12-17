@@ -45,20 +45,23 @@ const (
 )
 
 type storage struct {
-	sid  string
-	exec executor.SQLExecutor
-	eng  engine.Engine
+	sid               string
+	exec              executor.SQLExecutor
+	eng               engine.Engine
+	validateGenerated func(context.Context, *plan.TableDef, *tree.CreateTable) error
 }
 
 func NewStorage(
 	sid string,
 	exec executor.SQLExecutor,
 	eng engine.Engine,
+	validateGenerated func(context.Context, *plan.TableDef, *tree.CreateTable) error,
 ) PartitionStorage {
 	s := &storage{
-		sid:  sid,
-		exec: exec,
-		eng:  eng,
+		sid:               sid,
+		exec:              exec,
+		eng:               eng,
+		validateGenerated: validateGenerated,
 	}
 	return s
 }
@@ -253,7 +256,7 @@ func (s *storage) Create(
 		return err
 	}
 
-	if err := inheritPartitionColumns(ctx, stmt, def); err != nil {
+	if err := s.inheritPartitionColumns(ctx, stmt, def); err != nil {
 		return err
 	}
 
@@ -329,7 +332,7 @@ func (s *storage) Redefine(
 			}
 			def := source.GetTableDef(ctx)
 			replacement := executor.StatementOption{}.WithReplacementTable(source.GetTableIdentity())
-			stmt, err := parsePartitionCreate(ctx, def)
+			stmt, err := s.parsePartitionCreate(ctx, def)
 			if err != nil {
 				return err
 			}
@@ -356,10 +359,7 @@ func (s *storage) Redefine(
 			txn.Use(def.DbName)
 			rs, err := txn.Exec(
 				sql,
-				replacement.WithInheritedEnumSetTypes(stmt.InheritedEnumSetTypes).
-					WithInheritedDefaults(stmt.InheritedDefaults).
-					WithInheritedChecks(stmt.InheritedChecks).
-					WithInheritedGenerated(stmt.InheritedGenerated),
+				partitionCreateOptions(stmt, replacement),
 			)
 			if err != nil {
 				return err
@@ -508,7 +508,7 @@ func (s *storage) AddPartitions(
 	return s.exec.ExecTxn(
 		ctx,
 		func(txn executor.TxnExecutor) error {
-			stmt, err := parsePartitionCreate(ctx, def)
+			stmt, err := s.parsePartitionCreate(ctx, def)
 			if err != nil {
 				return err
 			}
@@ -823,14 +823,10 @@ func (s *storage) createPartitionTable(
 		)
 		res, err := txn.Exec(
 			sql,
-			executor.StatementOption{}.
+			partitionCreateOptions(stmt, executor.StatementOption{}.
 				WithDisableLock().
 				WithIgnoreForeignKey().
-				WithIgnorePublish().
-				WithInheritedEnumSetTypes(stmt.InheritedEnumSetTypes).
-				WithInheritedDefaults(stmt.InheritedDefaults).
-				WithInheritedChecks(stmt.InheritedChecks).
-				WithInheritedGenerated(stmt.InheritedGenerated),
+				WithIgnorePublish()),
 		)
 		if err != nil {
 			return err
@@ -991,33 +987,36 @@ func (s *storage) updatePartitionCount(
 }
 
 func repartitionCopyStatement(def *plan.TableDef, target string) (string, executor.StatementOption) {
-	var writable, generated []string
+	var columns []string
+	var copyGenerated bool
 	for _, col := range def.Cols {
 		if col.Hidden {
 			continue
 		}
-		name := sqlquote.Ident(col.GetOriginCaseName())
-		if col.GeneratedCol == nil {
-			writable = append(writable, name)
-		} else {
-			generated = append(generated, name)
-		}
+		columns = append(columns, sqlquote.Ident(col.GetOriginCaseName()))
+		// MatrixOne materializes both STORED and VIRTUAL generated columns.
+		copyGenerated = copyGenerated || col.GeneratedCol != nil
 	}
 	var opts executor.StatementOption
-	if len(writable) == 0 {
-		// The internal COPY path can stream materialized generated values,
-		// including zero source rows, without fabricating a writable column.
-		writable = generated
+	if copyGenerated {
 		opts = opts.WithAlterTableCopy(def.DbName, &plan.AlterCopyOpt{TargetTableName: target}, nil)
 	}
-	columns := strings.Join(writable, ", ")
+	projection := strings.Join(columns, ", ")
 	return fmt.Sprintf("insert into %s (%s) select %s from %s",
-		sqlquote.Ident(target), columns, columns, sqlquote.Ident(def.Name)), opts
+		sqlquote.Ident(target), projection, projection, sqlquote.Ident(def.Name)), opts
+}
+
+func partitionCreateOptions(stmt *tree.CreateTable, opts executor.StatementOption) executor.StatementOption {
+	return opts.WithInheritedTableDefault(stmt.InheritedTableDefault).
+		WithInheritedEnumSetTypes(stmt.InheritedEnumSetTypes).
+		WithInheritedDefaults(stmt.InheritedDefaults).
+		WithInheritedChecks(stmt.InheritedChecks).
+		WithInheritedGenerated(stmt.InheritedGenerated)
 }
 
 // Rebuilds start from the catalog SQL for partition options. Structured
 // metadata owns CHECK expressions and the member boundaries of ENUM/SET.
-func parsePartitionCreate(ctx context.Context, def *plan.TableDef) (*tree.CreateTable, error) {
+func (s *storage) parsePartitionCreate(ctx context.Context, def *plan.TableDef) (*tree.CreateTable, error) {
 	parsed, err := parsers.ParseOne(ctx, dialect.MYSQL, def.Createsql, 1)
 	if err != nil {
 		return nil, err
@@ -1031,7 +1030,7 @@ func parsePartitionCreate(ctx context.Context, def *plan.TableDef) (*tree.Create
 		stmt.Free()
 		return nil, err
 	}
-	if err := inheritPartitionColumns(ctx, stmt, def); err != nil {
+	if err := s.inheritPartitionColumns(ctx, stmt, def); err != nil {
 		stmt.Free()
 		return nil, err
 	}
@@ -1082,11 +1081,22 @@ func restorePartitionChecks(ctx context.Context, stmt *tree.CreateTable, checks 
 	return nil
 }
 
-func inheritPartitionColumns(ctx context.Context, stmt *tree.CreateTable, def *plan.TableDef) error {
-	stmt.InheritedDefaults = tree.InheritedDefaults(def)
-	stmt.InheritedChecks = tree.InheritedChecks(def)
-	stmt.InheritedGenerated = tree.InheritedGenerated(def)
-	stmt.InheritedEnumSetTypes = tree.InheritedEnumSetTypes(def)
+func (s *storage) inheritPartitionColumns(ctx context.Context, stmt *tree.CreateTable, def *plan.TableDef) error {
+	source := *def
+	if s.validateGenerated != nil {
+		if err := s.validateGenerated(ctx, &source, stmt); err != nil {
+			return err
+		}
+	}
+	stmt.InheritedTableDefault = tree.NewInheritedTableDefault(&source)
+	stmt.InheritedDefaults = tree.InheritedDefaults(&source)
+	stmt.InheritedChecks = tree.InheritedChecks(&source)
+	stmt.InheritedGenerated = tree.InheritedGenerated(&source)
+	for name, generated := range stmt.InheritedGenerated {
+		generated.RequireSameBinding = true
+		stmt.InheritedGenerated[name] = generated
+	}
+	stmt.InheritedEnumSetTypes = tree.InheritedEnumSetTypes(&source)
 	if len(stmt.InheritedEnumSetTypes) == 0 {
 		return nil
 	}

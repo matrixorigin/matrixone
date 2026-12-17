@@ -20,6 +20,7 @@ import (
 	"github.com/gogo/protobuf/proto"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
@@ -373,4 +374,89 @@ func TestTruncateAndLikeRecoverReleasedGeneratedOrigin(t *testing.T) {
 		require.True(t, proto.Equal(gen.Expr, generated.Expr))
 	}
 	require.Equal(t, "(a b + 1)", gen.OriginString)
+}
+
+func TestAlterRenamePreservesReleasedDeclarations(t *testing.T) {
+	for _, algorithm := range []string{"INPLACE", "COPY"} {
+		for _, tc := range []struct {
+			name, declaration, rename, output, origin string
+		}{
+			{"implicit sibling", "a int check (a > 0), c varchar(8)", "c to d", "", ""},
+			{"collated sibling", "a int check (a > 0), c varchar(8) collate utf8mb4_general_ci", "c to d", "", ""},
+			{"generated output with spaces", "`a b` int, g int as (`a b` + 1) stored", "g to h", "h", "(a b + 1)"},
+			{"generated output with numeric identifier", "`1` int, g int as (`1` + 1) stored", "g to h", "h", "(1 + 1)"},
+		} {
+			t.Run(algorithm+"/"+tc.name, func(t *testing.T) {
+				mock := NewMockOptimizer(false)
+				sql := "create table source_t (" + tc.declaration + ")"
+				source, err := buildTestCreateTableStmt(mock, sql)
+				require.NoError(t, err)
+				source.Createsql = sql
+				source.Checks = nil
+				if tc.output != "" {
+					FindColumn(source.Cols, "g").GeneratedCol.OriginString = tc.origin
+				}
+				mock.ctxt.tables["source_t"] = source
+				mock.ctxt.objects["source_t"] = &plan.ObjectRef{SchemaName: "tpch", ObjName: "source_t"}
+				built, err := runOneStmt(mock, t, "alter table source_t rename column "+tc.rename+", algorithm="+algorithm)
+				require.NoError(t, err)
+				alter := built.GetDdl().GetAlterTable()
+				target := alter.CopyTableDef
+				saved := target.Createsql
+				if algorithm == "COPY" {
+					saved = alter.CreateTmpTableSql
+				}
+				require.NotEmpty(t, saved)
+				if tc.output == "" {
+					require.Len(t, target.Checks, 1)
+					require.Contains(t, saved, "CHECK (`a` > 0)")
+					require.Contains(t, saved, "`d`")
+				} else {
+					output := FindColumn(target.Cols, tc.output).GeneratedCol
+					require.Contains(t, saved, "`h`")
+					require.Contains(t, output.OriginString, "`")
+					require.Equal(t, []int32{0}, collectRefColPos(output.Expr))
+					require.True(t, proto.Equal(FindColumn(source.Cols, "g").GeneratedCol.Expr, output.Expr))
+				}
+
+				// Reopen the replacement catalog definition for LIKE and TRUNCATE.
+				target.Createsql = saved
+				mock.ctxt.tables["source_t"] = target
+				_, err = runOneStmt(mock, t, "create table clone_t like source_t")
+				require.NoError(t, err)
+				_, replay, err := ConstructCreateTableSQLForTruncate(mock.CurrentContext(), target)
+				require.NoError(t, err)
+				require.Len(t, replay.Checks, len(target.Checks))
+			})
+		}
+	}
+}
+
+func TestAlterCopyPreservesImplicitSiblingCollation(t *testing.T) {
+	mock := NewMockOptimizer(false)
+	const sql = "create table source_t (c varchar(8), e varchar(8) collate utf8_bin)"
+	source, err := buildTestCreateTableStmt(mock, sql)
+	require.NoError(t, err)
+	source.Createsql = sql
+	source.DefaultCharset = types.EnumCollationGeneralCI
+	mock.ctxt.tables["source_t"] = source
+	mock.ctxt.objects["source_t"] = &plan.ObjectRef{SchemaName: "tpch", ObjName: "source_t"}
+	built, err := runOneStmt(mock, t, "alter table source_t add column n int, algorithm=copy")
+	require.NoError(t, err)
+	alter := built.GetDdl().GetAlterTable()
+	require.NotContains(t, alter.CreateTmpTableSql, "DEFAULT CHARACTER SET")
+	stmt, err := mysql.ParseOne(t.Context(), alter.CreateTmpTableSql, 1)
+	require.NoError(t, err)
+	defer stmt.Free()
+	create := stmt.(*tree.CreateTable)
+	create.InheritedTableDefault = tree.NewInheritedTableDefault(alter.CopyTableDef)
+	targetPlan, err := BuildPlan(mock.CurrentContext(), create, false)
+	require.NoError(t, err)
+	target := targetPlan.GetDdl().GetCreateTable().GetTableDef()
+	target.Createsql = alter.CreateTmpTableSql
+	before, beforeDefault := declaredColumnCollations(t.Context(), source)
+	after, afterDefault := declaredColumnCollations(t.Context(), target)
+	require.Equal(t, before, after)
+	require.Equal(t, beforeDefault, afterDefault)
+	require.Equal(t, source.DefaultCharset, target.DefaultCharset)
 }

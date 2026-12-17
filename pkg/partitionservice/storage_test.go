@@ -264,7 +264,7 @@ func TestPartitionCreatePreservesReleasedEnumMembers(t *testing.T) {
 		Createsql: "create table t (id int, e enum('a,b','c'), s set('b','a') default 'missing') partition by hash(id) partitions 2",
 		Cols:      []*plan.ColDef{{Name: "e", Typ: legacy}, {Name: "s", Typ: setType, Default: bound}},
 	}
-	stmt, err := parsePartitionCreate(t.Context(), def)
+	stmt, err := (&storage{}).parsePartitionCreate(t.Context(), def)
 	require.NoError(t, err)
 	defer stmt.Free()
 	require.Equal(t, legacy, stmt.InheritedEnumSetTypes["e"])
@@ -285,7 +285,7 @@ func TestPartitionCreatePreservesInheritedSchemaExpressions(t *testing.T) {
 			{Name: "__mo_chk_2", Check: bound, OriginSql: expr + " is not null"},
 		},
 	}
-	stmt, err := parsePartitionCreate(t.Context(), def)
+	stmt, err := (&storage{}).parsePartitionCreate(t.Context(), def)
 	require.NoError(t, err)
 	defer stmt.Free()
 	require.Same(t, bound, stmt.InheritedChecks["a`b"].Expr)
@@ -308,7 +308,7 @@ func TestRepartitionCopyAllGeneratedColumns(t *testing.T) {
 			{Name: "__mo_fake_pk_col", Hidden: true},
 		},
 	}
-	stmt, err := parsePartitionCreate(t.Context(), def)
+	stmt, err := (&storage{}).parsePartitionCreate(t.Context(), def)
 	require.NoError(t, err)
 	defer stmt.Free()
 	require.NotNil(t, stmt.PartitionOption)
@@ -318,3 +318,16 @@ func TestRepartitionCopyAllGeneratedColumns(t *testing.T) {
 	require.True(t, opts.InternalInsertOptions().IsCopyTarget("db", "tmp"))
 	require.False(t, opts.InternalInsertOptions().IsCopyTarget("db", "t"))
 }
+
+// These test entry points let an external test exercise the storage path with
+// the production planner without an import cycle through process.
+func ParsePartitionCreateForTest(
+	ctx context.Context, def *plan.TableDef,
+	validate func(context.Context, *plan.TableDef, *tree.CreateTable) error,
+) (*tree.CreateTable, error) {
+	return (&storage{validateGenerated: validate}).parsePartitionCreate(ctx, def)
+}
+
+var RepartitionCopyStatementForTest = repartitionCopyStatement
+var PartitionTableCreateSQLForTest = getPartitionTableCreateSQL
+var PartitionCreateOptionsForTest = partitionCreateOptions
