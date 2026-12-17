@@ -155,6 +155,11 @@ func InProcessRoutineFingerprint(language, body, argTypes, returnType string) (s
 			return "", udferr.Newf("aggregate definition is not valid JSON")
 		}
 		return scriptRoutineFingerprint("matrixone-aggregate-definition", udf.AggregateDefinitionSchemaVersion, body, argTypes, returnType)
+	case udf.LanguageCallback:
+		if !json.Valid([]byte(body)) {
+			return "", udferr.Newf("table function definition is not valid JSON")
+		}
+		return scriptRoutineFingerprint("matrixone-table-callback-definition", udf.CallbackDefinitionSchemaVersion, body, argTypes, returnType)
 	}
 	return "", udferr.Newf("UNSUPPORTED_ROUTINE_VERSION: language %q has no in-process revision contract", language)
 }

@@ -278,7 +278,7 @@ func (b *baseBinder) bindUdaDefinition(name string, res *UdaResolved, depth int3
 		exprs = append(exprs, def.Finalfunc)
 	}
 	for _, e := range exprs {
-		if err := checkUdaExpr(ctx, name, e); err != nil {
+		if err := checkUdaExpr(ctx, "aggregate "+name, e); err != nil {
 			return nil, err
 		}
 	}
@@ -389,25 +389,26 @@ func (b *baseBinder) bindUdaUdfValue(f *UdaFunc, args []*plan.Expr, k int, depth
 
 // checkUdaExpr checks that a definition's expression reads only the columns
 // of its function: no column of the query, no query, parameter or variable.
-func checkUdaExpr(ctx context.Context, name string, e *plan.Expr) error {
+// owner names the routine the definition belongs to ("aggregate d.f").
+func checkUdaExpr(ctx context.Context, owner string, e *plan.Expr) error {
 	switch x := e.Expr.(type) {
 	case *plan.Expr_Col:
 		if x.Col.RelPos != udaColumnRelPos {
-			return moerr.NewInvalidInputf(ctx, "a function of aggregate %s reads column %s", name, x.Col.Name)
+			return moerr.NewInvalidInputf(ctx, "a function of %s reads column %s", owner, x.Col.Name)
 		}
 	case *plan.Expr_Sub, *plan.Expr_Corr:
-		return moerr.NewInvalidInputf(ctx, "a function of aggregate %s runs a query", name)
+		return moerr.NewInvalidInputf(ctx, "a function of %s runs a query", owner)
 	case *plan.Expr_P, *plan.Expr_V:
-		return moerr.NewInvalidInputf(ctx, "a function of aggregate %s reads a parameter or variable", name)
+		return moerr.NewInvalidInputf(ctx, "a function of %s reads a parameter or variable", owner)
 	case *plan.Expr_F:
 		for _, arg := range x.F.Args {
-			if err := checkUdaExpr(ctx, name, arg); err != nil {
+			if err := checkUdaExpr(ctx, owner, arg); err != nil {
 				return err
 			}
 		}
 	case *plan.Expr_List:
 		for _, item := range x.List.List {
-			if err := checkUdaExpr(ctx, name, item); err != nil {
+			if err := checkUdaExpr(ctx, owner, item); err != nil {
 				return err
 			}
 		}
