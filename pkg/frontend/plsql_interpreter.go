@@ -61,6 +61,7 @@ type Interpreter struct {
 	outParamMap  map[string]interface{}       // used for storing and updating OUT type arg
 
 	radixMagnitude      bool
+	bodySQLMode         string
 	lastAffectedRows    int64
 	initialAffectedRows int64
 }
@@ -159,12 +160,28 @@ func (interpreter *Interpreter) GetStatementString(input tree.Statement) string 
 	return interpreter.fmtctx.String()
 }
 
-func (interpreter *Interpreter) executeSQL(sql string) (spResult, error) {
+func (interpreter *Interpreter) executeSQL(stmt tree.Statement) (spResult, error) {
 	interpreter.bh.ClearExecResultSet()
 	interpreter.ctx = interpreter.storedProcedureContext()
 	// executeSQL compiles persisted procedure body text, not CALL-site arguments.
 	savedBodyCtx := function.WithPersistedRadixBinding(interpreter.ctx, !interpreter.radixMagnitude)
-	if err := interpreter.bh.Exec(savedBodyCtx, sql); err != nil {
+	var input = UserInput{sql: interpreter.GetStatementString(stmt), procedureStatement: true}
+	if _, ok := stmt.(*tree.Do); ok {
+		// Borrow the parsed expression, including quoted names and literal
+		// bytes from the stored creation mode. SQL text is for recording.
+		input.stmt = stmt
+		input.parserSQLMode = interpreter.bodySQLMode
+		input.useParserSQLMode = true
+	}
+	var err error
+	if back, ok := interpreter.bh.(*backExec); ok {
+		err = back.exec(savedBodyCtx, &input)
+	} else if input.stmt != nil {
+		err = interpreter.bh.ExecStmt(savedBodyCtx, input.stmt)
+	} else {
+		err = interpreter.bh.Exec(savedBodyCtx, input.sql)
+	}
+	if err != nil {
 		return spResult{status: SpNotOk}, err
 	}
 	interpreter.recordAffectedRows()
@@ -761,7 +778,7 @@ func (interpreter *Interpreter) interpret(stmt tree.Statement) (spResult, error)
 			}
 		}
 	default: // normal sql. Since we don't support SELECT INTO for now, we don't have to worry about updating variables
-		return interpreter.executeSQL(interpreter.GetStatementString(st))
+		return interpreter.executeSQL(st)
 	}
 	return spResult{}, nil
 }

@@ -22,6 +22,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/common/collation"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
@@ -359,8 +360,7 @@ func migrationSystemSet(ctx context.Context, ses *Session, sql string) (*tree.Se
 		}
 		// The user snapshot only records final values. Even a bare @var
 		// may have changed since this system assignment was evaluated.
-		if assignment.Global || RequiresTransactionReadOnlySnapshot(assignment) ||
-			(!assignment.SetNames && !migrationReplayableSetValue(assignment.Value)) {
+		if assignment.Global || RequiresSetMigrationSnapshot(assignment) {
 			stmt.Free()
 			return nil, moerr.GetOkExpectedNotSafeToStartTransfer()
 		}
@@ -370,39 +370,58 @@ func migrationSystemSet(ctx context.Context, ses *Session, sql string) (*tree.Se
 	return set, nil
 }
 
-// RequiresTransactionReadOnlySnapshot reports whether replaying an access mode
-// assignment could change the source session's value. In particular, SESSION
-// DEFAULT inherits the account-global value at the time of assignment.
-func RequiresTransactionReadOnlySnapshot(assignment *tree.VarAssignmentExpr) bool {
-	scope, ok := transactionReadOnlyAssignmentScope(assignment)
-	if !ok || scope != tree.TransactionScopeSession {
-		return false
-	}
-	switch value := assignment.Value.(type) {
-	case *tree.NumVal, *tree.StrVal:
-		return false
-	case *tree.UnresolvedName:
-		// The parser represents the literal OFF as an unqualified name.
-		return value.Star || value.NumParts != 1 || !strings.EqualFold(value.ColName(), "off")
-	default:
+// RequiresSetMigrationSnapshot reports whether raw SET replay can evaluate
+// an assignment differently or reinstall a consumed transaction override.
+func RequiresSetMigrationSnapshot(assignment *tree.VarAssignmentExpr) bool {
+	if scope, ok := transactionIsolationAssignmentScope(assignment); ok && scope == tree.TransactionScopeNext {
 		return true
 	}
+	if assignment.SetNames {
+		charset, literal := assignment.Value.(*tree.NumVal)
+		if !literal {
+			return true
+		}
+		// Only utf8mb4 reads a configurable session default without COLLATE.
+		return assignment.Reserved == nil &&
+			collation.CanonicalCharsetName(strings.TrimSpace(charset.String())) == "utf8mb4"
+	}
+	if _, isDefault := assignment.Value.(*tree.DefaultVal); isDefault {
+		// Other system variables with a definition use its constant default.
+		name := canonicalSystemVariableName(assignment.Name)
+		_, defined := gSysVarsDefs[name]
+		return !assignment.System || !defined ||
+			isTransactionReadOnlySystemVariable(name) || isTransactionIsolationSystemVariable(name)
+	}
+	if scope, ok := transactionReadOnlyAssignmentScope(assignment); ok && scope == tree.TransactionScopeSession {
+		switch value := assignment.Value.(type) {
+		case *tree.NumVal, *tree.StrVal:
+			return false
+		case *tree.UnresolvedName:
+			// The parser represents the literal OFF as an unqualified name.
+			return value.Star || value.NumParts != 1 || !strings.EqualFold(value.ColName(), "off")
+		default:
+			return true
+		}
+	}
+	return !migrationReplayableSetValue(assignment.Value, !assignment.System)
 }
 
-func migrationReplayableSetValue(expr tree.Expr) bool {
+func migrationReplayableSetValue(expr tree.Expr, allowUserReads bool) bool {
 	switch e := expr.(type) {
-	case *tree.NumVal, *tree.StrVal, *tree.DefaultVal, *tree.UnresolvedName:
+	case *tree.NumVal, *tree.StrVal, *tree.UnresolvedName:
 		return true
 	case *tree.VarExpr:
-		return e.System && !e.Global
+		// Fresh login can change inherited system variables. User reads in
+		// user assignments are replayable in the full, ordered raw journal.
+		return allowUserReads && !e.System
 	case *tree.ParenExpr:
-		return migrationReplayableSetValue(e.Expr)
+		return migrationReplayableSetValue(e.Expr, allowUserReads)
 	case *tree.UnaryExpr:
-		return migrationReplayableSetValue(e.Expr)
+		return migrationReplayableSetValue(e.Expr, allowUserReads)
 	case *tree.BinaryExpr:
-		return migrationReplayableSetValue(e.Left) && migrationReplayableSetValue(e.Right)
+		return migrationReplayableSetValue(e.Left, allowUserReads) && migrationReplayableSetValue(e.Right, allowUserReads)
 	case *tree.CastExpr:
-		return migrationReplayableSetValue(e.Expr)
+		return migrationReplayableSetValue(e.Expr, allowUserReads)
 	case *tree.FuncExpr:
 		ref, ok := e.Func.FunctionReference.(*tree.UnresolvedName)
 		if !ok || ref.NumParts != 1 || ref.Star || e.Type != tree.FUNC_TYPE_DEFAULT ||
@@ -413,12 +432,12 @@ func migrationReplayableSetValue(expr tree.Expr) bool {
 		if !slices.Contains([]string{
 			"abs", "ceil", "floor", "round", "length", "lower", "upper",
 			"concat", "concat_ws", "coalesce", "if", "ifnull", "replace",
-			"substr", "substring", "trim", "ltrim", "rtrim",
+			"substr", "substring", "trim", "ltrim", "rtrim", "repeat",
 		}, name) {
 			return false
 		}
 		for _, arg := range e.Exprs {
-			if !migrationReplayableSetValue(arg) {
+			if !migrationReplayableSetValue(arg, allowUserReads) {
 				return false
 			}
 		}

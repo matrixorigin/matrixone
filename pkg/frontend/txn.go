@@ -1038,9 +1038,8 @@ func (th *TxnHandler) createTxnOpUnsafe(execCtx *ExecCtx) error {
 	}
 	if consumeNextTxnIsolation {
 		th.hasNextTxnIsolation = false
-		if ses, ok := execCtx.ses.(*Session); ok {
-			ses.markMigrationSystemVarReplayable(migrationNextTxnIsolationKey, true)
-		}
+		// The session still requires a typed snapshot: the proxy may retain
+		// the original SET after the override has been consumed.
 	}
 	return err
 }

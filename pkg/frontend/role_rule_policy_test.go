@@ -41,7 +41,6 @@ func TestDoUserVariablesSurviveConnectionMigration(t *testing.T) {
 		}
 	})
 	require.NoError(t, source.setUserDefinedVar("id", uint32(47), "do @id := connection_id()", false))
-	source.hasDoAssignments.Store(true)
 	runtime.SetGlobalVariables(moruntime.MOProtocolVersion, defines.MORPCVersion21)
 	require.ErrorIs(t, rt.migrateConnectionFrom(&query.MigrateConnFromResponse{}), moerr.GetOkExpectedNotSafeToStartTransfer())
 	runtime.SetGlobalVariables(moruntime.MOProtocolVersion, defines.MORPCLatestVersion)

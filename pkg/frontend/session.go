@@ -207,13 +207,13 @@ type Session struct {
 	ep              *ExportConfig
 	showStmtType    ShowStatementType
 	userDefinedVars map[string]*UserDefinedVar
-	// DO assignments cannot be reconstructed from legacy SET replay, even
-	// when a later SET reads and replaces the same variable.
-	hasDoAssignments atomic.Bool
 	// migrationSystemVarReplayable records whether the latest assignment for a
 	// session system variable is known to be captured by the proxy's raw SET
 	// replay stream. A prepared assignment is not visible to that stream.
 	migrationSystemVarReplayable map[string]bool
+	// A login clones the account default. Raw replay needs an explicit SET
+	// to establish the same access mode on a target with a new login snapshot.
+	migrationInheritedTxnReadOnly bool
 	// tempTables records the relationship between the temporary table created by the session and the actual table.
 	// Key: dbName.alias, Value: realName
 	tempTables map[string]string
@@ -554,6 +554,7 @@ func (ses *Session) initSystemVariablesFromGlobal(ctx context.Context, sv *Syste
 	ses.mu.Lock()
 	ses.gSysVars = sv
 	ses.sesSysVars = sessionVars
+	ses.migrationInheritedTxnReadOnly = true
 	if ses.errInfo != nil {
 		ses.errInfo.setMaxCnt(maxErrorCount)
 	}
@@ -730,6 +731,9 @@ func (ses *Session) restoreMigrationSystemVarReplayability(
 func (ses *Session) hasUnreplayableMigrationSystemVars() bool {
 	ses.mu.Lock()
 	defer ses.mu.Unlock()
+	if ses.migrationInheritedTxnReadOnly && !ses.migrationSystemVarReplayable[transactionReadOnlySystemVariable] {
+		return true
+	}
 	for _, replayable := range ses.migrationSystemVarReplayable {
 		if !replayable {
 			return true
@@ -4874,7 +4878,7 @@ func Migrate(ctx context.Context, ses *Session, req *query.MigrateConnToRequest)
 					return moerr.AttachCause(migrationCtx, err)
 				}
 				ses.markMigrationSystemVarReplayable(
-					migrationNextTxnIsolationKey, req.SystemVariablesReplayable)
+					migrationNextTxnIsolationKey, false)
 				continue
 			}
 			var oldAutocommit interface{}

@@ -209,7 +209,7 @@ func makeEvent(msg []byte, b *msgBuf) (IEvent, bool) {
 				if ok {
 					event := makeSetVarEvent(sql, set, mode)
 					stmt.Free()
-					event.requiresSystemSnapshot = true
+					event.requiresSnapshot = true
 					return event, false
 				}
 				stmt.Free()
@@ -286,7 +286,7 @@ type setVarEvent struct {
 	// An ordering barrier ends the current statement deduplication interval.
 	orderingBarrier bool
 	// The statement cannot be replayed safely without typed session state.
-	requiresSystemSnapshot bool
+	requiresSnapshot bool
 	// A standalone charset SET can repeat without adding a journal entry.
 	coalesceConsecutive bool
 	// A change of SQL mode controls how subsequent journal entries parse.
@@ -328,11 +328,11 @@ func makeSetVarEvent(stmt string, parsed *tree.SetVar, mode mysql.SQLModeFlags) 
 		alternateMeaning = setHasModeSensitiveExpression(stmt, mode)
 	}
 	e := &setVarEvent{
-		baseEvent:              baseEvent{typ: TypeSetVar, waitC: make(chan struct{})},
-		stmt:                   stmt,
-		systemStmt:             systemSetSQL(stmt, parsed.Assignments, mode),
-		orderingBarrier:        alternateLayout || !literalSystemSet,
-		requiresSystemSnapshot: alternateMeaning || slices.ContainsFunc(parsed.Assignments, frontend.RequiresTransactionReadOnlySnapshot),
+		baseEvent:        baseEvent{typ: TypeSetVar, waitC: make(chan struct{})},
+		stmt:             stmt,
+		systemStmt:       systemSetSQL(stmt, parsed.Assignments, mode),
+		orderingBarrier:  alternateLayout || !literalSystemSet,
+		requiresSnapshot: alternateMeaning || slices.ContainsFunc(parsed.Assignments, frontend.RequiresSetMigrationSnapshot),
 		// A different token layout can also hide a sql_mode assignment.
 		changesSQLMode: alternateLayout || setsSQLMode(parsed),
 	}

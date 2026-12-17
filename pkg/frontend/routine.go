@@ -967,13 +967,11 @@ func (rt *Routine) migrateConnectionFromActionWithCapabilities(
 	resp.PreparedStmtCursorsChecked = true
 	resp.PreparedStmtLongDataChecked = true
 	resp.FoundRows = ses.GetLastFoundRows()
-	hasUnreplayableSystemVars := ses.hasUnreplayableMigrationSystemVars()
+	// Even a legacy export must attest that its values can be reconstructed
+	// by the proxy journal. An inherited read-only mode has no SET to replay.
+	resp.UserDefinedVarsReplayable = !ses.hasUnreplayableMigrationUserVars()
+	resp.SystemVariablesReplayable = !needsSystemSnapshot && !ses.hasUnreplayableMigrationSystemVars()
 	if currentProtocolVersion(ses.proc) >= defines.MORPCVersion22 {
-		// Typed snapshots can only be replayed by a v22 target when the proxy's
-		// raw COM_QUERY history did not observe every assignment (for example,
-		// prepared SET values). Keep that fact explicit for target negotiation.
-		resp.UserDefinedVarsReplayable = !ses.hasUnreplayableMigrationUserVars()
-		resp.SystemVariablesReplayable = !hasUnreplayableSystemVars
 		var userVars []*query.MigrateUserDefinedVar
 		var userVarsExported bool
 		vars, err := ses.snapshotUserDefinedVars(operationCtx)
@@ -997,8 +995,7 @@ func (rt *Routine) migrateConnectionFromActionWithCapabilities(
 			// A complete raw replay remains valid for a pre-v22 target, but a
 			// v22 target cannot safely consume the system-only projection. Keep
 			// the reason explicit so the proxy can negotiate that distinction.
-			if needsSystemSnapshot || !isMigrationSnapshotSizeLimitError(err) ||
-				hasUnreplayableSystemVars {
+			if !resp.SystemVariablesReplayable || !isMigrationSnapshotSizeLimitError(err) {
 				return err
 			}
 			resp.SystemVariablesSnapshotTooLarge = true
@@ -1009,7 +1006,7 @@ func (rt *Routine) migrateConnectionFromActionWithCapabilities(
 		resp.UserDefinedVarsExported = userVarsExported
 		resp.SystemVariables = systemVars
 		resp.SystemVariablesExported = systemVarsExported
-	} else if ses.hasDoAssignments.Load() || needsSystemSnapshot || hasUnreplayableSystemVars {
+	} else if !resp.UserDefinedVarsReplayable || !resp.SystemVariablesReplayable {
 		// Pre-v22 source exports rely on the proxy journal for session
 		// assignments. Reject state that journal cannot reconstruct.
 		return moerr.GetOkExpectedNotSafeToStartTransfer()

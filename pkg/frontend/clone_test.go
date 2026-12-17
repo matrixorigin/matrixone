@@ -225,6 +225,8 @@ func TestCloneForeignKeyChecksRestoresMigrationReplayability(t *testing.T) {
 			ses := newTestSession(t, ctrl)
 			t.Cleanup(ses.Close)
 			ses.migrationSystemVarReplayable = make(map[string]bool)
+			// Isolate foreign_key_checks from the inherited access-mode fence.
+			ses.markMigrationSystemVarReplayable(transactionReadOnlySystemVariable, true)
 			if test.tracked {
 				ses.markMigrationSystemVarReplayable(
 					"foreign_key_checks", test.replayable)

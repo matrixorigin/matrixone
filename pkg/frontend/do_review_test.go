@@ -467,11 +467,185 @@ func TestTransactionReadOnlyMigrationRequiresSnapshot(t *testing.T) {
 	require.Equal(t, int64(1), session)
 }
 
+func TestMigrationPreservesInheritedTransactionReadOnly(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		from, to int64
+	}{
+		{"read_only_to_writable", 1, 0},
+		{"writable_to_read_only", 0, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := defines.AttachAccountId(t.Context(), sysAccountID)
+			tenant := &TenantInfo{Tenant: GetDefaultTenant(), DefaultRole: moAdminRoleName}
+			source, _ := newScalarSQLTestSession(t, 57)
+			source.SetTenantInfo(tenant)
+			seedRewriteRuleCacheProofForTest(source)
+			source.gSysVars.Set(transactionReadOnlySystemVariable, tc.from)
+			require.NoError(t, source.initSystemVariablesFromGlobal(ctx, source.gSysVars))
+			source.gSysVars.Set(transactionReadOnlySystemVariable, tc.to)
+
+			rt := &Routine{mc: newMigrateController()}
+			rt.setSession(source)
+			setProtocolVersionForTest(t, source.GetService(), defines.MORPCVersion21)
+			require.ErrorIs(t, rt.migrateConnectionFromWithContext(ctx, &query.MigrateConnFromResponse{}),
+				moerr.GetOkExpectedNotSafeToStartTransfer())
+
+			setProtocolVersionForTest(t, source.GetService(), defines.MORPCVersion22)
+			var out query.MigrateConnFromResponse
+			require.NoError(t, rt.migrateConnectionFromWithContext(ctx, &out))
+			require.False(t, out.SystemVariablesReplayable)
+			target, _ := newScalarSQLTestSession(t, 58)
+			target.SetTenantInfo(tenant)
+			require.NoError(t, target.initSystemVariablesFromGlobal(ctx, source.gSysVars))
+			value, err := target.GetSessionSysVar(transactionReadOnlySystemVariable)
+			require.NoError(t, err)
+			require.Equal(t, tc.to, value)
+			restoreMigrationTestSnapshot(t, ctx, target, &out)
+			value, err = target.GetSessionSysVar(transactionReadOnlySystemVariable)
+			require.NoError(t, err)
+			require.Equal(t, tc.from, value)
+			readOnly, err := sessionTransactionReadOnly(&ExecCtx{ses: target})
+			require.NoError(t, err)
+			require.Equal(t, tc.from == 1, readOnly)
+		})
+	}
+}
+
+func restoreMigrationTestSnapshot(t *testing.T, ctx context.Context, target *Session, snapshot *query.MigrateConnFromResponse) {
+	t.Helper()
+	require.True(t, snapshot.UserDefinedVarsExported)
+	require.True(t, snapshot.SystemVariablesExported)
+	require.NoError(t, Migrate(ctx, target, &query.MigrateConnToRequest{
+		Principal: snapshot.Principal, LastInsertIDExported: true,
+		UserDefinedVarsExported: true, UserDefinedVars: snapshot.UserDefinedVars,
+		SystemVariablesExported: true, SystemVariables: snapshot.SystemVariables,
+		UserDefinedVarsReplayable: snapshot.UserDefinedVarsReplayable,
+		SystemVariablesReplayable: snapshot.SystemVariablesReplayable,
+	}))
+}
+
+func TestMigrationSetRequiresEvaluatedState(t *testing.T) {
+	for _, tc := range []struct {
+		name, statement, observable, want string
+		globalsBefore, globalsAfter       map[string]any
+	}{
+		{
+			name:       "global_read_in_mixed_assignment",
+			statement:  "SET @saved=@@global.transaction_read_only, SESSION transaction_read_only=0",
+			observable: "SELECT CONCAT(@saved, ',', @@session.transaction_read_only)", want: "1,0",
+			globalsBefore: map[string]any{transactionReadOnlySystemVariable: int64(1)},
+			globalsAfter:  map[string]any{transactionReadOnlySystemVariable: int64(0)},
+		},
+		{
+			name:       "isolation_default",
+			statement:  "SET SESSION transaction_isolation=DEFAULT",
+			observable: "SELECT @@session.transaction_isolation", want: "READ-COMMITTED",
+			globalsBefore: map[string]any{transactionIsolationSystemVariable: "READ-COMMITTED"},
+			globalsAfter:  map[string]any{transactionIsolationSystemVariable: "REPEATABLE-READ"},
+		},
+		{
+			name:          "names_default_in_mixed_assignment",
+			statement:     "SET @marker=17, NAMES DEFAULT",
+			observable:    "SELECT CONCAT(@marker, ',', @@session.character_set_client, ',', @@session.collation_connection)",
+			want:          "17,utf8mb4,utf8mb4_general_ci",
+			globalsBefore: map[string]any{"character_set_server": "utf8mb4", "collation_server": "utf8mb4_general_ci"},
+			globalsAfter:  map[string]any{"character_set_server": "utf8mb4", "collation_server": "utf8mb4_0900_ai_ci"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := defines.AttachAccountId(t.Context(), sysAccountID)
+			tenant := &TenantInfo{Tenant: GetDefaultTenant(), DefaultRole: moAdminRoleName}
+			source, sourceWire := newScalarSQLTestSession(t, 59)
+			source.SetTenantInfo(tenant)
+			seedRewriteRuleCacheProofForTest(source)
+			scalarSQL(t, source, sourceWire, "SET SESSION transaction_read_only=0")
+			for name, value := range tc.globalsBefore {
+				source.gSysVars.Set(name, value)
+			}
+			scalarSQL(t, source, sourceWire, tc.statement)
+			requireScalarText(t, scalarSQL(t, source, sourceWire, tc.observable), tc.want)
+			for name, value := range tc.globalsAfter {
+				source.gSysVars.Set(name, value)
+			}
+			rt := &Routine{mc: newMigrateController()}
+			rt.setSession(source)
+			setProtocolVersionForTest(t, source.GetService(), defines.MORPCVersion21)
+			require.ErrorIs(t, rt.migrateConnectionFromWithContext(ctx, &query.MigrateConnFromResponse{}),
+				moerr.GetOkExpectedNotSafeToStartTransfer())
+			setProtocolVersionForTest(t, source.GetService(), defines.MORPCVersion22)
+			var out query.MigrateConnFromResponse
+			require.NoError(t, rt.migrateConnectionFromWithContext(ctx, &out))
+
+			target, targetWire := newScalarSQLTestSession(t, 60)
+			target.SetTenantInfo(tenant)
+			require.NoError(t, target.initSystemVariablesFromGlobal(ctx, source.gSysVars))
+			require.ErrorIs(t, Migrate(ctx, target, &query.MigrateConnToRequest{
+				Principal: out.Principal, LastInsertIDExported: true,
+				SetVarStmts: []string{tc.statement},
+			}), moerr.GetOkExpectedNotSafeToStartTransfer())
+			restoreMigrationTestSnapshot(t, ctx, target, &out)
+			target.ruleCache = map[string]string{}
+			seedRewriteRuleCacheProofForTest(target)
+			requireScalarText(t, scalarSQL(t, target, targetWire, tc.observable), tc.want)
+		})
+	}
+}
+
+func TestMigrationPreservesNextTransactionIsolationLifetime(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		pending bool
+	}{{"pending", true}, {"consumed", false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := defines.AttachAccountId(t.Context(), sysAccountID)
+			tenant := &TenantInfo{Tenant: GetDefaultTenant(), DefaultRole: moAdminRoleName}
+			source, wire := newScalarSQLTestSession(t, 61)
+			source.SetTenantInfo(tenant)
+			seedRewriteRuleCacheProofForTest(source)
+			scalarSQL(t, source, wire, "SET SESSION transaction_read_only=0")
+			scalarSQL(t, source, wire, "SET SESSION transaction_isolation='REPEATABLE-READ'")
+			scalarSQL(t, source, wire, "SET @@transaction_isolation='READ-COMMITTED'")
+			if !tc.pending {
+				scalarSQL(t, source, wire, "START TRANSACTION")
+				scalarSQL(t, source, wire, "COMMIT")
+			}
+			isolation, pending := source.GetTxnHandler().nextTxnIsolationSnapshot()
+			require.Equal(t, tc.pending, pending)
+
+			rt := &Routine{mc: newMigrateController()}
+			rt.setSession(source)
+			setProtocolVersionForTest(t, source.GetService(), defines.MORPCVersion21)
+			require.ErrorIs(t, rt.migrateConnectionFromWithContext(ctx, &query.MigrateConnFromResponse{}),
+				moerr.GetOkExpectedNotSafeToStartTransfer())
+			setProtocolVersionForTest(t, source.GetService(), defines.MORPCVersion22)
+			var out query.MigrateConnFromResponse
+			require.NoError(t, rt.migrateConnectionFromWithContext(ctx, &out))
+			require.False(t, out.SystemVariablesReplayable)
+			target, targetWire := newScalarSQLTestSession(t, 62)
+			target.SetTenantInfo(tenant)
+			restoreMigrationTestSnapshot(t, ctx, target, &out)
+			restored, pending := target.GetTxnHandler().nextTxnIsolationSnapshot()
+			require.Equal(t, tc.pending, pending)
+			if pending {
+				require.Equal(t, txn.TxnIsolation_RC, isolation)
+				require.Equal(t, isolation, restored)
+			}
+			target.ruleCache = map[string]string{}
+			seedRewriteRuleCacheProofForTest(target)
+			scalarSQL(t, target, targetWire, "START TRANSACTION")
+			scalarSQL(t, target, targetWire, "COMMIT")
+			_, pending = target.GetTxnHandler().nextTxnIsolationSnapshot()
+			require.False(t, pending)
+		})
+	}
+}
+
 func TestDoUsesLiveConnectionID(t *testing.T) {
 	ses, wire := newScalarSQLTestSession(t, 44)
-	require.False(t, ses.hasDoAssignments.Load())
+	require.False(t, ses.hasUnreplayableMigrationUserVars())
 	require.Len(t, scalarSQL(t, ses, wire, "do @id := connection_id()"), 1)
-	require.True(t, ses.hasDoAssignments.Load())
+	require.True(t, ses.hasUnreplayableMigrationUserVars())
 	requireScalarText(t, scalarSQL(t, ses, wire, "select @id"), "44")
 	requireScalarText(t, scalarSQL(t, ses, wire, "select @id = connection_id()"), "1")
 }

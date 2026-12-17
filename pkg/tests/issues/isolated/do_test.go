@@ -201,16 +201,54 @@ func TestDoExecutionScope(t *testing.T) {
 		require.Equal(t, "99.00", sessionValue)
 		require.Equal(t, "5", bound)
 	})
+	t.Run("procedure DO preserves parsed expressions", func(t *testing.T) {
+		exec(t, "use do_b")
+		exec(t, "create table quoted_do(a int, `a-1` int)")
+		exec(t, "insert into quoted_do values (10,42)")
+		exec(t, "create procedure p_quoted() 'begin do @v := (select `a-1` from quoted_do); end'")
+		exec(t, "call p_quoted()")
+		var value int
+		require.NoError(t, conn.QueryRowContext(ctx, "select @v").Scan(&value))
+		require.Equal(t, 42, value)
+
+		var mode string
+		require.NoError(t, conn.QueryRowContext(ctx, "select @@session.sql_mode").Scan(&mode))
+		exec(t, "set session sql_mode='NO_BACKSLASH_ESCAPES'")
+		exec(t, `create procedure p_backslash() 'begin do @v := ''a\b''; end'`)
+		_, err := conn.ExecContext(ctx, "set session sql_mode = ?", mode)
+		require.NoError(t, err)
+		exec(t, "call p_backslash()")
+		var hex string
+		require.NoError(t, conn.QueryRowContext(ctx, "select hex(@v)").Scan(&hex))
+		require.Equal(t, "615C62", hex)
+	})
 	t.Run("procedure last insert ID", func(t *testing.T) {
 		exec(t, "use do_b")
 		exec(t, "create table last_id(id int auto_increment primary key) auto_increment=47")
-		exec(t, "create procedure p_last_id() 'begin do @id := last_insert_id(); end'")
 		exec(t, "insert into last_id values (default)")
+		exec(t, `create procedure p_last_id() 'begin
+ insert into last_id values (default);
+ do @id := last_insert_id();
+ insert into last_id values (1) on duplicate key update id=1;
+ insert into last_id values (1) on duplicate key update id=1;
+ do @after_duplicate := last_insert_id();
+ end'`)
 		exec(t, "call p_last_id()")
-		var assigned, session uint64
-		require.NoError(t, conn.QueryRowContext(ctx, "select @id, last_insert_id()").Scan(&assigned, &session))
-		require.Equal(t, uint64(47), assigned)
-		require.Equal(t, uint64(47), session)
+		var assigned, afterDuplicate, session, inserted uint64
+		require.NoError(t, conn.QueryRowContext(ctx, "select @id, @after_duplicate, last_insert_id(), (select max(id) from last_id)").
+			Scan(&assigned, &afterDuplicate, &session, &inserted))
+		require.Greater(t, inserted, uint64(47))
+		require.Equal(t, inserted, assigned)
+		require.Equal(t, inserted, afterDuplicate)
+		require.Equal(t, inserted, session)
+
+		exec(t, "create table failed_ids(id int auto_increment primary key, marker int unique) auto_increment=200")
+		exec(t, "insert into failed_ids values (1,1)")
+		exec(t, "create procedure p_failed_insert() 'begin insert into failed_ids values (default,1); end'")
+		_, err := conn.ExecContext(ctx, "call p_failed_insert()")
+		require.Error(t, err)
+		require.NoError(t, conn.QueryRowContext(ctx, "select last_insert_id()").Scan(&session))
+		require.Equal(t, inserted, session)
 	})
 	t.Run("procedure", func(t *testing.T) {
 		exec(t, "use do_b")

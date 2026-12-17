@@ -1176,6 +1176,7 @@ func TestMigrateConnectionFromMarksTypedSystemSnapshotTooLargeForLegacyReplay(t 
 	// A raw-replayable assignment can be handed to a pre-v22 target, but a v22
 	// target must still fail closed because the typed system snapshot is absent.
 	ses.markMigrationSystemVarReplayable("optimizer_hints", true)
+	ses.markMigrationSystemVarReplayable(transactionReadOnlySystemVariable, true)
 
 	rt := &Routine{mc: newMigrateController()}
 	rt.setSession(ses)
@@ -1291,15 +1292,19 @@ func TestEnablePrivilegeCacheInvalidatesDisabledModeRoleGrant(t *testing.T) {
 	require.Contains(t, bh.executedSQLs, roleGrantSQL)
 }
 
-func TestCancelledNextTransactionIsolationRemainsReplayable(t *testing.T) {
+func TestClearedNextTransactionIsolationRequiresSnapshot(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
 	ses := newTestSession(t, ctrl)
+	defer ses.Close()
+	setProtocolVersionForTest(t, ses.GetService(), defines.MORPCLatestVersion)
+	ses.markMigrationSystemVarReplayable(transactionReadOnlySystemVariable, true)
 	ctx := defines.AttachAccountId(context.Background(), sysAccountID)
 
 	nextSQL := "set transaction isolation level read committed"
 	nextStmt, err := parsers.ParseOne(ctx, dialect.MYSQL, nextSQL, 1)
 	require.NoError(t, err)
+	defer nextStmt.Free()
 	nextExecCtx := newTestExecCtx(ctx, ctrl)
 	nextExecCtx.ses = ses
 	nextExecCtx.singleStatementQuery = true
@@ -1310,17 +1315,21 @@ func TestCancelledNextTransactionIsolationRemainsReplayable(t *testing.T) {
 	cancelSQL := "set @@session.transaction_isolation = 'REPEATABLE-READ'"
 	cancelStmt, err := parsers.ParseOne(ctx, dialect.MYSQL, cancelSQL, 1)
 	require.NoError(t, err)
+	defer cancelStmt.Free()
 	cancelExecCtx := newTestExecCtx(ctx, ctrl)
 	cancelExecCtx.singleStatementQuery = true
 	require.NoError(t, doSetVar(
 		ses, cancelExecCtx, cancelStmt.(*tree.SetVar), cancelSQL, false))
-	require.False(t, ses.hasUnreplayableMigrationSystemVars())
+	_, pending := ses.GetTxnHandler().nextTxnIsolationSnapshot()
+	require.False(t, pending)
+	require.True(t, ses.hasUnreplayableMigrationSystemVars())
 
 	rt := &Routine{mc: newMigrateController()}
 	rt.setSession(ses)
 	resp := &query.MigrateConnFromResponse{}
 	require.NoError(t, rt.migrateConnectionFrom(resp))
-	require.True(t, resp.SystemVariablesReplayable)
+	require.True(t, resp.SystemVariablesExported)
+	require.False(t, resp.SystemVariablesReplayable)
 }
 
 func TestPreparedSystemAssignmentIsMarkedUnreplayable(t *testing.T) {
@@ -1468,21 +1477,6 @@ func TestRawGlobalScopeBothAssignmentIsMarkedUnreplayable(t *testing.T) {
 	require.True(t, ses.hasUnreplayableMigrationSystemVars())
 }
 
-func TestRawNextTransactionAssignmentIsReplayable(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
-	ses := newTestSession(t, ctrl)
-	ctx := defines.AttachAccountId(context.Background(), sysAccountID)
-	sql := "set @@transaction_isolation = 'READ-COMMITTED'"
-	stmt, err := parsers.ParseOne(ctx, dialect.MYSQL, sql, 1)
-	require.NoError(t, err)
-	execCtx := newTestExecCtx(ctx, ctrl)
-	execCtx.singleStatementQuery = true
-	require.NoError(t, doSetVar(
-		ses, execCtx, stmt.(*tree.SetVar), sql, false))
-	require.False(t, ses.hasUnreplayableMigrationSystemVars())
-}
-
 func TestMultiStatementSetAssignmentIsUnreplayable(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
@@ -1500,27 +1494,38 @@ func TestMultiStatementSetAssignmentIsUnreplayable(t *testing.T) {
 }
 
 func TestMigrateConnectionFromV20KeepsLegacyUserVariableReplay(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
-	ses := newTestSession(t, ctrl)
-	serviceRuntime := moruntime.ServiceRuntime(ses.proc.GetService())
-	oldVersion, hadVersion := serviceRuntime.GetGlobalVariables(moruntime.MOProtocolVersion)
-	serviceRuntime.SetGlobalVariables(moruntime.MOProtocolVersion, defines.MORPCVersion20)
-	t.Cleanup(func() {
-		if hadVersion {
-			serviceRuntime.SetGlobalVariables(moruntime.MOProtocolVersion, oldVersion)
-		} else {
-			serviceRuntime.SetGlobalVariables(moruntime.MOProtocolVersion, defines.MORPCLatestVersion)
-		}
-	})
-	require.NoError(t, ses.SetUserDefinedVar("ts0", "stable-value", "set @ts0 = now()"))
+	ses, wire := newScalarSQLTestSession(t, 57)
+	ses.SetTenantInfo(&TenantInfo{Tenant: GetDefaultTenant(), DefaultRole: moAdminRoleName})
+	setProtocolVersionForTest(t, ses.GetService(), defines.MORPCVersion20)
+	scalarSQL(t, ses, wire, "SET SESSION transaction_read_only=0")
+	scalarSQL(t, ses, wire, "SET @ts0='stable-value'")
 	rt := &Routine{mc: newMigrateController()}
 	rt.setSession(ses)
 
 	resp := &query.MigrateConnFromResponse{}
 	require.NoError(t, rt.migrateConnectionFrom(resp))
+	require.True(t, resp.UserDefinedVarsReplayable)
+	require.True(t, resp.SystemVariablesReplayable)
 	require.False(t, resp.UserDefinedVarsExported)
 	require.Empty(t, resp.UserDefinedVars)
+}
+
+func TestLegacyMigrationRejectsTextPreparedSet(t *testing.T) {
+	ses, wire := newScalarSQLTestSession(t, 58)
+	ses.SetTenantInfo(&TenantInfo{Tenant: GetDefaultTenant(), DefaultRole: moAdminRoleName})
+	setProtocolVersionForTest(t, ses.GetService(), defines.MORPCVersion21)
+	scalarSQL(t, ses, wire, "SET SESSION transaction_read_only=0")
+	scalarSQL(t, ses, wire, "SET @x=1")
+	rt := &Routine{mc: newMigrateController()}
+	rt.setSession(ses)
+	require.NoError(t, rt.migrateConnectionFrom(&query.MigrateConnFromResponse{}))
+
+	scalarSQL(t, ses, wire, "PREPARE p FROM 'SET @x=42'")
+	scalarSQL(t, ses, wire, "EXECUTE p")
+	scalarSQL(t, ses, wire, "DEALLOCATE PREPARE p")
+	requireScalarText(t, scalarSQL(t, ses, wire, "SELECT @x"), "42")
+	require.ErrorIs(t, rt.migrateConnectionFrom(&query.MigrateConnFromResponse{}),
+		moerr.GetOkExpectedNotSafeToStartTransfer())
 }
 
 func TestRoutineResetSessionKeepsReplacementRegistered(t *testing.T) {

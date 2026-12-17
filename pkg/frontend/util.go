@@ -2514,6 +2514,8 @@ type UserInput struct {
 	// replace old logic: (stmt != nil)
 	// cc isInternal()
 	isInternalInput bool
+	// A user-authored procedure statement publishes generated IDs to its caller.
+	procedureStatement bool
 	// operator account, the account executes restoration
 	// e.g. sys takes a snapshot sn1 for acc1, then restores acc1 from snapshot sn1. In this scenario, sys is the operator account
 	isRestoreByTs bool

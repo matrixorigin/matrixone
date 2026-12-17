@@ -781,7 +781,7 @@ func (c *clientConn) handleSetVar(e *setVarEvent) error {
 }
 
 func (c *clientConn) recordSuccessfulSet(e *setVarEvent) {
-	if e.requiresSystemSnapshot && c.tun != nil {
+	if e.requiresSnapshot && c.tun != nil {
 		c.tun.journalIncomplete.Store(true)
 	}
 	m := &c.migration

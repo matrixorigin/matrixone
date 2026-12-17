@@ -164,7 +164,7 @@ func installBackExecStatsInfo(
 }
 
 func (back *backExec) Exec(ctx context.Context, sql string) (retErr error) {
-	return back.exec(ctx, sql, "", false)
+	return back.exec(ctx, &UserInput{sql: sql})
 }
 
 func (back *backExec) execWithProcessHook(
@@ -180,17 +180,17 @@ func (back *backExec) execWithProcessHook(
 	defer func() {
 		back.backSes.processHook = previous
 	}()
-	return back.exec(ctx, sql, "", false)
+	return back.exec(ctx, &UserInput{sql: sql})
 }
 
 // ExecWithSQLMode executes sql using sqlMode to parse it. The original SQL text
 // is retained so DDL which persists its source text, such as CREATE VIEW, is
 // not rewritten during execution.
 func (back *backExec) ExecWithSQLMode(ctx context.Context, sql string, sqlMode string) (retErr error) {
-	return back.exec(ctx, sql, sqlMode, true)
+	return back.exec(ctx, &UserInput{sql: sql, parserSQLMode: sqlMode, useParserSQLMode: true})
 }
 
-func (back *backExec) exec(ctx context.Context, sql string, sqlMode string, useSQLMode bool) (retErr error) {
+func (back *backExec) exec(ctx context.Context, input *UserInput) (retErr error) {
 	back.backSes.EnterFPrint(FPBackExecExec)
 	defer back.backSes.ExitFPrint(FPBackExecExec)
 	defer func() {
@@ -217,13 +217,17 @@ func (back *backExec) exec(ctx context.Context, sql string, sqlMode string, useS
 		v = int64(1)
 	}
 
+	sql := input.getSql()
 	var statements []tree.Statement
-	if useSQLMode {
+	if input.stmt != nil {
+		// The caller owns the parsed AST for the duration of execution.
+		statements = []tree.Statement{input.stmt}
+	} else if input.useParserSQLMode {
 		lowerCase, modeErr := plan2.RestoredViewLowerCaseTableNames(ctx, sql, v.(int64))
 		if modeErr != nil {
 			return modeErr
 		}
-		statements, err = parsers.ParseWithSQLMode(ctx, dialect.MYSQL, sql, lowerCase, sqlMode)
+		statements, err = parsers.ParseWithSQLMode(ctx, dialect.MYSQL, sql, lowerCase, input.parserSQLMode)
 	} else {
 		statements, err = mysql.Parse(ctx, sql, v.(int64))
 	}
@@ -231,8 +235,8 @@ func (back *backExec) exec(ctx context.Context, sql string, sqlMode string, useS
 		return err
 	}
 	defer func() {
-		for _, stmt := range statements {
-			stmt.Free()
+		if input.stmt == nil {
+			freeStatements(statements)
 		}
 	}()
 
@@ -250,18 +254,8 @@ func (back *backExec) exec(ctx context.Context, sql string, sqlMode string, useS
 		}
 	}
 
-	var isRestore bool
-	if len(statements) == 1 {
-		isRestore = isBackgroundRestoreSQL(statements[0], sql)
-	}
-
-	userInput := &UserInput{
-		sql:              sql,
-		parserSQLMode:    sqlMode,
-		useParserSQLMode: useSQLMode,
-		isRestore:        isRestore,
-		isInternalInput:  back.internalExecution,
-	}
+	input.isRestore = len(statements) == 1 && isBackgroundRestoreSQL(statements[0], sql)
+	input.isInternalInput = back.internalExecution
 	execCtx := ExecCtx{
 		reqCtx: ctx,
 		ses:    back.backSes,
@@ -273,7 +267,7 @@ func (back *backExec) exec(ctx context.Context, sql string, sqlMode string, useS
 		back.statsArray.Add(tmpStatsArray)
 	}()
 
-	err = doComQueryInBack(back.backSes, tmpStatsArray, &execCtx, userInput) // statsInfo ,
+	err = doComQueryInBack(back.backSes, tmpStatsArray, &execCtx, input) // statsInfo ,
 	if err != nil {
 		// if is restore and stmt is create view
 		if back.backSes.GetRestore() {
@@ -284,7 +278,7 @@ func (back *backExec) exec(ctx context.Context, sql string, sqlMode string, useS
 				defer func() {
 					back.backSes.SetRestoreFail(false)
 				}()
-				err = doComQueryInBack(back.backSes, tmpStatsArray, &execCtx, userInput)
+				err = doComQueryInBack(back.backSes, tmpStatsArray, &execCtx, input)
 				if err != nil {
 					return err
 				}
@@ -359,10 +353,7 @@ func (back *backExec) ExecRestore(ctx context.Context, sql string, opAccount uin
 }
 
 func (back *backExec) ExecStmt(ctx context.Context, statement tree.Statement) error {
-	if ctx == nil {
-		return moerr.NewInternalError(context.Background(), "context is nil")
-	}
-	return nil
+	return back.exec(ctx, &UserInput{stmt: statement, sql: tree.String(statement, dialect.MYSQL)})
 }
 
 func (back *backExec) GetExecResultSet() []interface{} {
@@ -544,7 +535,10 @@ func doComQueryInBack(
 		}
 	}()
 
-	sqlRecord := parsers.HandleSqlForRecord(input.getSql())
+	sqlRecord := []string{input.getSql()}
+	if input.stmt == nil {
+		sqlRecord = parsers.HandleSqlForRecord(input.getSql())
+	}
 
 	for i, cw := range cws {
 		backSes.mrs = &MysqlResultSet{}
@@ -624,6 +618,9 @@ func doComQueryInBack(
 		err = executeStmtWithTxn(backSes, statsArr, execCtx)
 		if err != nil {
 			return err
+		}
+		if input.procedureStatement {
+			publishProcedureInsertID(backSes, execCtx)
 		}
 		if _, ok := stmt.(*tree.CallStmt); ok {
 			if err = appendNestedCallResults(execCtx.reqCtx, backSes, execCtx.results); err != nil {
@@ -999,7 +996,9 @@ var GetComputationWrapperInBack = func(execCtx *ExecCtx, db string, input *UserI
 	}
 
 	for _, stmt := range stmts {
-		cw = append(cw, InitTxnComputationWrapper(ses, stmt, proc))
+		wrapper := InitTxnComputationWrapper(ses, stmt, proc)
+		wrapper.stmtBorrowed = input.getStmt() != nil
+		cw = append(cw, wrapper)
 	}
 	return cw, nil
 }

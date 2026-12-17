@@ -2273,7 +2273,7 @@ func TestSetTransactionIsolationAppliedToTxnMeta(t *testing.T) {
 	})
 }
 
-func TestConsumedNextTransactionAssignmentBecomesReplayable(t *testing.T) {
+func TestConsumedNextTransactionAssignmentRequiresSnapshot(t *testing.T) {
 	txnclient.RunTxnTests(func(realTxnClient txnclient.TxnClient, _ rpc.TxnSender) {
 		ctrl := gomock.NewController(t)
 		ses := newTestSession(t, ctrl)
@@ -2286,14 +2286,15 @@ func TestConsumedNextTransactionAssignmentBecomesReplayable(t *testing.T) {
 		sql := "set transaction isolation level read committed"
 		stmt, err := mysql.ParseOne(ctx, sql, 1)
 		require.NoError(t, err)
+		defer stmt.Free()
 		execCtx := newTestExecCtx(ctx, ctrl)
 		execCtx.ses = ses
 		execCtx.singleStatementQuery = true
 		execCtx.sqlOfStmt = sql
 		require.NoError(t, handleSetTransaction(ses, execCtx, stmt.(*tree.SetTransaction)))
-		require.True(t, ses.hasUnreplayableMigrationSystemVars())
-
 		handler := ses.GetTxnHandler()
+		_, pending := handler.nextTxnIsolationSnapshot()
+		require.True(t, pending)
 		handler.mu.Lock()
 		err = handler.createTxnOpUnsafe(&ExecCtx{reqCtx: ctx, ses: ses, stmt: &tree.Select{}})
 		op := handler.txnOp
@@ -2302,7 +2303,11 @@ func TestConsumedNextTransactionAssignmentBecomesReplayable(t *testing.T) {
 		require.NoError(t, err)
 		require.NotNil(t, op)
 		require.NoError(t, op.Rollback(ctx))
-		require.False(t, ses.hasUnreplayableMigrationSystemVars())
+		_, pending = handler.nextTxnIsolationSnapshot()
+		require.False(t, pending)
+		replayable, tracked := ses.getMigrationSystemVarReplayability(migrationNextTxnIsolationKey)
+		require.True(t, tracked)
+		require.False(t, replayable)
 	})
 }
 

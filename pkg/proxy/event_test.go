@@ -219,18 +219,18 @@ func TestSetJournalCombinedQuoteModes(t *testing.T) {
 	assignments := combined.(*tree.SetVar).Assignments
 	require.Len(t, assignments, 3)
 	require.Equal(t, "transaction_read_only", assignments[1].Name)
-	require.True(t, frontend.RequiresTransactionReadOnlySnapshot(assignments[1]))
+	require.True(t, frontend.RequiresSetMigrationSnapshot(assignments[1]))
 
 	event, consumed := makeEvent(makeSimplePacket(sql), nil)
 	require.False(t, consumed)
 	require.IsType(t, &setVarEvent{}, event)
-	require.True(t, event.(*setVarEvent).requiresSystemSnapshot)
+	require.True(t, event.(*setVarEvent).requiresSnapshot)
 
 	// Equal token boundaries can still carry different decoded values.
 	event, consumed = makeEvent(makeSimplePacket(`SET optimizer_hints='a\qb'`), nil)
 	require.False(t, consumed)
 	require.IsType(t, &setVarEvent{}, event)
-	require.True(t, event.(*setVarEvent).requiresSystemSnapshot)
+	require.True(t, event.(*setVarEvent).requiresSnapshot)
 }
 
 func TestSetJournalModeSensitiveValues(t *testing.T) {
@@ -244,7 +244,7 @@ func TestSetJournalModeSensitiveValues(t *testing.T) {
 			event, consumed := makeEvent(makeSimplePacket(sql), nil)
 			require.False(t, consumed)
 			require.IsType(t, &setVarEvent{}, event)
-			require.True(t, event.(*setVarEvent).requiresSystemSnapshot)
+			require.True(t, event.(*setVarEvent).requiresSnapshot)
 		})
 	}
 }
@@ -380,7 +380,7 @@ func TestSetJournalAlternateDoubleQuoteTokens(t *testing.T) {
 			barrier := !tc.ansiMatches || !tc.noEscapesMatches
 			require.Equal(t, barrier, set.orderingBarrier)
 			require.Equal(t, barrier, set.changesSQLMode)
-			require.Equal(t, barrier, set.requiresSystemSnapshot)
+			require.Equal(t, barrier, set.requiresSnapshot)
 		})
 	}
 }

@@ -184,19 +184,14 @@ func (c *clientConn) migrateConnToContext(
 		(!typedMigrationSupported || !info.UserDefinedVarsExported || !info.SystemVariablesExported) {
 		return moerr.GetOkExpectedNotSafeToStartTransfer()
 	}
-	if !typedMigrationSupported {
-		if info.UserDefinedVarsSnapshotTooLarge && !info.UserDefinedVarsReplayable {
-			return moerr.NewInternalError(ctx,
-				"cannot migrate oversized user variables to a pre-v22 target without complete raw replay")
-		}
-		if info.UserDefinedVarsExported && !info.UserDefinedVarsReplayable {
-			return moerr.NewInternalError(ctx,
-				"cannot migrate typed user variables to a pre-v22 target without complete raw replay")
-		}
-		if info.SystemVariablesExported && !info.SystemVariablesReplayable {
-			return moerr.NewInternalError(ctx,
-				"cannot migrate typed system variables to a pre-v22 target without complete raw replay")
-		}
+	// A missing replayability attestation is unsafe too, including legacy
+	// exports that cannot prove the effective inherited access mode.
+	useRawReplay := !typedMigrationSupported || !info.UserDefinedVarsExported
+	if useRawReplay && !info.UserDefinedVarsReplayable {
+		return moerr.NewInternalError(ctx, "cannot migrate user variables without a typed snapshot or complete raw replay")
+	}
+	if (useRawReplay || !info.SystemVariablesExported) && !info.SystemVariablesReplayable {
+		return moerr.NewInternalError(ctx, "cannot migrate system variables without a typed snapshot or complete raw replay")
 	}
 
 	// Authenticate identity before any initialization or raw SET replay. The
@@ -229,7 +224,7 @@ func (c *clientConn) migrateConnToContext(
 	// Preserve raw replay whenever the target cannot consume typed state or the
 	// source did not export evaluated user variables. Typed system variables can
 	// still be applied by the target after that replay.
-	if !typedMigrationSupported || !info.UserDefinedVarsExported {
+	if useRawReplay {
 		for _, stmt := range c.migration.setVarStmts {
 			if _, err := execStmtWithContext(ctx, sc, internalStmt{
 				cmdType: cmdQuery,
