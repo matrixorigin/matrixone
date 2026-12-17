@@ -3422,7 +3422,7 @@ func TestToSubIfUnsubscribedPreservesStateInstalledWhileWaitingReady(t *testing.
 			require.Same(t, pending, got.pendingTo.Load())
 
 			if tc.state == SubRspReceived {
-				state, err := c.waitUntilSubscribingChanged(baseCtx, dbID, tableID)
+				state, _, err := c.waitUntilSubscribingChanged(baseCtx, dbID, tableID, entry)
 				require.NoError(t, err)
 				require.Equal(t, SubRspReceived, state)
 				state, err = c.toSubIfUnsubscribed(baseCtx, dbID, tableID)
