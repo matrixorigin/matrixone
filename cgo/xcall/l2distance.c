@@ -89,18 +89,22 @@ static int32_t l2_f64(XCVector *in, int32_t nIn, XCVector *out, int32_t nOut, bo
     return rc != XC_OK ? rc : xc_l2_f64_loop(in, out, sq);
 }
 
-XC_EXPORT int32_t XCall_l2distance_f32(XCVector *in, int32_t nIn, XCVector *out, int32_t nOut) {
+XC_EXPORT int32_t XCall_l2distance_f32(XCContext *ctx, XCVector *in, int32_t nIn, XCVector *out, int32_t nOut) {
+    (void)ctx;
     return l2_f32(in, nIn, out, nOut, false);
 }
 
-XC_EXPORT int32_t XCall_l2distance_f64(XCVector *in, int32_t nIn, XCVector *out, int32_t nOut) {
+XC_EXPORT int32_t XCall_l2distance_f64(XCContext *ctx, XCVector *in, int32_t nIn, XCVector *out, int32_t nOut) {
+    (void)ctx;
     return l2_f64(in, nIn, out, nOut, false);
 }
 
-XC_EXPORT int32_t XCall_l2distance_sq_f32(XCVector *in, int32_t nIn, XCVector *out, int32_t nOut) {
+XC_EXPORT int32_t XCall_l2distance_sq_f32(XCContext *ctx, XCVector *in, int32_t nIn, XCVector *out, int32_t nOut) {
+    (void)ctx;
     return l2_f32(in, nIn, out, nOut, true);
 }
 
-XC_EXPORT int32_t XCall_l2distance_sq_f64(XCVector *in, int32_t nIn, XCVector *out, int32_t nOut) {
+XC_EXPORT int32_t XCall_l2distance_sq_f64(XCContext *ctx, XCVector *in, int32_t nIn, XCVector *out, int32_t nOut) {
+    (void)ctx;
     return l2_f64(in, nIn, out, nOut, true);
 }

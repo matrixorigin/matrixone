@@ -19,10 +19,20 @@
  *
  * Every XCall function has the signature
  *
- *     int32_t XCall_<name>(XCVector *inArgs, int32_t nInArgs,
+ *     int32_t XCall_<name>(XCContext *ctx, XCVector *inArgs, int32_t nInArgs,
  *                          XCVector *outArgs, int32_t nOutArgs);
  *
  * and processes one batch: every input and output has the same row count.
+ * ctx belongs to one function instance (one call site in one pipeline of one
+ * statement), so the function never sees it from two threads at once. Two
+ * optional hooks bracket the instance:
+ *
+ *     int32_t XCall_<name>_init(XCContext *ctx);  before its first call
+ *     void    XCall_<name>_free(XCContext *ctx);  when it ends
+ *
+ * _free runs exactly once after a successful _init (at statement end, reset,
+ * an error or a cancel), never during a call, and not at all after a failed
+ * _init. A failing call or _init reports its message with xc_ctx_error.
  * Inputs are read-only and owned by MatrixOne. Output buffers (data, area,
  * nulls) are owned by this library; MatrixOne releases them with
  * XCall_FreeVec. An output may also appear as an input (*x = *x + 1); a
@@ -47,7 +57,7 @@ extern "C" {
 
 #define XC_EXPORT __attribute__((visibility("default")))
 
-#define XC_ABI_VERSION 1
+#define XC_ABI_VERSION 2
 
 /* Vector classes; the values are pkg/container/vector's FLAT, CONSTANT, DICT. */
 #define XC_FLAT  0
@@ -109,6 +119,30 @@ _Static_assert(offsetof(XCVector, data_cap) == 88, "XCVector.data_cap");
 _Static_assert(offsetof(XCVector, reserved) == 112, "XCVector.reserved");
 #endif
 
+/* The per-instance context, allocated by XCall_CtxNew. MatrixOne never reads
+ * user; cancelled turns non-zero once the statement is cancelled, and a long
+ * call may poll it (xc_ctx_cancelled) and return XC_ERR_CANCELLED. The
+ * context is C memory, so a function may keep pointers into it between
+ * calls. */
+typedef struct XCContext {
+    uint64_t struct_size;              /* sizeof(XCContext)                       */
+    uint32_t abi_version;              /* XC_ABI_VERSION                          */
+    uint32_t reserved0;
+    void    *user;                     /* the function's own state, set by _init  */
+    const volatile int32_t *cancelled; /* non-zero once the statement is cancelled */
+    char    *err;                      /* message for a failed call               */
+    uint64_t err_cap;                  /* bytes in err, its NUL included          */
+    uint64_t reserved[4];              /* zero                                    */
+} XCContext;
+
+#ifndef __cplusplus
+_Static_assert(sizeof(XCContext) == 80, "XCContext layout");
+_Static_assert(offsetof(XCContext, user) == 16, "XCContext.user");
+_Static_assert(offsetof(XCContext, cancelled) == 24, "XCContext.cancelled");
+_Static_assert(offsetof(XCContext, err) == 32, "XCContext.err");
+_Static_assert(offsetof(XCContext, err_cap) == 40, "XCContext.err_cap");
+#endif
+
 /* Runtimes a build supports, reported in XCAbiInfo.runtimes. */
 #define XC_RUNTIME_C    ((uint64_t)1 << 0)
 #define XC_RUNTIME_CUDA ((uint64_t)1 << 1)
@@ -124,6 +158,12 @@ typedef struct XCAbiInfo {
     int32_t  off_nulls;
     int32_t  off_flags;
     int32_t  off_data_cap;
+    int32_t  sizeof_context;
+    int32_t  off_ctx_user;
+    int32_t  off_ctx_cancelled;
+    int32_t  off_ctx_err;
+    int32_t  off_ctx_err_cap;
+    int32_t  reserved0;
     uint64_t runtimes;
 } XCAbiInfo;
 
@@ -135,17 +175,28 @@ typedef struct XCAbiInfo {
 #define XC_ERR_BAD_VEC   4  /* malformed vector                         */
 #define XC_ERR_DIM       5  /* vector arguments of different dimensions */
 #define XC_ERR_RUNTIME   6  /* the accelerator runtime failed           */
+#define XC_ERR_CANCELLED 7  /* the statement was cancelled             */
 #define XC_ERR_TEST      99 /* returned on purpose by XCall_test_fail   */
 
 /* The library's own entry points. */
 XC_EXPORT int32_t     XCall_AbiInfo(XCAbiInfo *info);
 XC_EXPORT void        XCall_FreeVec(XCVector *vecs, int32_t nVecs);
 XC_EXPORT const char *XCall_StrError(int32_t rc);
-/* XCall_ErrDetail returns and clears the detail the calling thread's last
- * failed call recorded, such as the accelerator runtime's own message, or ""
- * when it recorded none. The string is valid until the thread's next call
- * into the SDK. */
-XC_EXPORT const char *XCall_ErrDetail(void);
+/* XCall_CtxNew allocates a context whose message buffer holds err_cap bytes
+ * (at least 64), all fields zero but the buffer and the cancel flag; NULL
+ * when out of memory. XCall_CtxFree releases it; NULL is ignored. */
+XC_EXPORT XCContext  *XCall_CtxNew(uint64_t err_cap);
+XC_EXPORT void        XCall_CtxFree(XCContext *ctx);
+
+/* xc_ctx_error records a failed call's message, printf-style, truncated to
+ * ctx->err_cap. A function calls it before returning an error code. */
+XC_EXPORT void xc_ctx_error(XCContext *ctx, const char *fmt, ...)
+    __attribute__((format(printf, 2, 3)));
+
+/* xc_ctx_cancelled reports whether the statement has been cancelled. */
+static inline bool xc_ctx_cancelled(const XCContext *ctx) {
+    return ctx != NULL && ctx->cancelled != NULL && *ctx->cancelled != 0;
+}
 
 /* ---------------------------------------------------------------------------
  * Reading inputs. Row i is in [0, length).
@@ -224,10 +275,6 @@ static inline int64_t xc_bytes(const XCVector *v, int64_t i, const uint8_t **ptr
     const uint8_t *hdr = xc_values(v) + xc_entry(v, i) * XC_VARLENA_SIZE;
     return xc_decode_varlena(hdr, v->area, v->area_len, ptr);
 }
-
-/* xc_set_err_detail records msg as the calling thread's error detail, for
- * XCall_ErrDetail. A kernel calls it just before returning an error code. */
-void xc_set_err_detail(const char *msg);
 
 /* xc_check_input validates the shape of an input against length rows. */
 int32_t xc_check_input(const XCVector *v, int64_t length);

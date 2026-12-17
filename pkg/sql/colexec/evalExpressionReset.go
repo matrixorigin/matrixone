@@ -51,9 +51,19 @@ type functionInformationForEval struct {
 		result vector.FunctionResultWrapper,
 		proc *process.Process,
 		rowCount int) error
-	resetFn                 func() error
-	freeFn                  func() error
-	fid                     int32
+	resetFn func() error
+	freeFn  func() error
+	// outputFn is set for a builtin that calls an xcall.Callable: it
+	// evaluates every row and returns the callable's own output, which the
+	// executor returns without copying (function.CallableOp.Output).
+	outputFn func(
+		parameters []*vector.Vector,
+		proc *process.Process,
+		rowCount int) (*vector.Vector, error)
+	fid int32
+	// strict: a constant NULL argument makes the result NULL without the
+	// call (function.Execution.Strict).
+	strict                  bool
 	volatile, timeDependent bool
 	stringToNumericCast     bool
 	rowScopedDiagnostics    bool

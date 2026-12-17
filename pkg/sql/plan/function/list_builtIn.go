@@ -7970,7 +7970,7 @@ var supportedArrayOperations = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_float64.ToType()
 				},
-				newOpWithFree: newXCallOp(XCALL_L2DISTANCE_F32),
+				newCallableOp: newXCallOp(XCALL_L2DISTANCE_F32),
 			},
 			{
 				overloadId: 1,
@@ -7978,7 +7978,7 @@ var supportedArrayOperations = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_float64.ToType()
 				},
-				newOpWithFree: newXCallOp(XCALL_L2DISTANCE_F64),
+				newCallableOp: newXCallOp(XCALL_L2DISTANCE_F64),
 			},
 		},
 	},
@@ -8052,7 +8052,7 @@ var supportedArrayOperations = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_float64.ToType()
 				},
-				newOpWithFree: newXCallOp(XCALL_L2DISTANCE_SQ_F32),
+				newCallableOp: newXCallOp(XCALL_L2DISTANCE_SQ_F32),
 			},
 			{
 				overloadId: 1,
@@ -8060,7 +8060,7 @@ var supportedArrayOperations = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_float64.ToType()
 				},
-				newOpWithFree: newXCallOp(XCALL_L2DISTANCE_SQ_F64),
+				newCallableOp: newXCallOp(XCALL_L2DISTANCE_SQ_F64),
 			},
 		},
 	},

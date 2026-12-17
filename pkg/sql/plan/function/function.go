@@ -1460,6 +1460,24 @@ type executeResetOfOverload func() error
 // whose complete retained state is represented by executor vectors omit it.
 type executeRetainedBytesOfOverload func() uint64
 
+// CallableOp is the execution of a builtin that calls an xcall.Callable: the
+// XCall SDK's kernels (the _xc functions). Eval writes the result into the
+// executor's result wrapper, as any builtin's logic does; the executor uses
+// it to fold constants and for partial selection. Output evaluates every row
+// and returns the vector the callable owns, which the executor returns as its
+// result without a copy: it is read-only and valid until the next call,
+// Reset or Free.
+type CallableOp interface {
+	Eval(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error
+	Output(parameters []*vector.Vector, proc *process.Process, length int) (*vector.Vector, error)
+	Reset() error
+	Free() error
+	RetainedBytes() uint64
+	// Strict reports that a NULL argument makes the row's result NULL, so a
+	// batch with a constant NULL argument is NULL without a call.
+	Strict() bool
+}
+
 // an overload of a function.
 // stores all information about execution logic.
 type overload struct {
@@ -1489,6 +1507,10 @@ type overload struct {
 		executeFreeOfOverload,
 		executeRetainedBytesOfOverload,
 	)
+
+	// newCallableOp is the execution logic of a function that calls an
+	// xcall.Callable. NOTE: use one of newOp, newOpWithFree and newCallableOp.
+	newCallableOp func() CallableOp
 
 	// newMultiOp is the execution logic of a function that returns several
 	// values per row (RETURNS (t1, ..., tN)): it fills one result per value.
@@ -1560,9 +1582,40 @@ func (ov *overload) GetExecuteMethod() (
 	if ov.newOpWithFree != nil {
 		return ov.newOpWithFree()
 	}
+	if ov.newCallableOp != nil {
+		op := ov.newCallableOp()
+		return op.Eval, op.Reset, op.Free, op.RetainedBytes
+	}
 
 	fn := ov.newOp()
 	return fn, nil, nil, nil
+}
+
+// Execution is how an executor runs one bound call. Output is set only for
+// an overload that calls an xcall.Callable (see CallableOp.Output).
+type Execution struct {
+	Eval     executeLogicOfOverload
+	Reset    executeResetOfOverload
+	Free     executeFreeOfOverload
+	Retained executeRetainedBytesOfOverload
+	Output   func(parameters []*vector.Vector, proc *process.Process, length int) (*vector.Vector, error)
+	// Strict: a NULL argument makes the row's result NULL. The executor
+	// answers a batch with a constant NULL argument without the call; the
+	// call handles the NULL rows of its other arguments.
+	Strict bool
+}
+
+// GetPlanExecution is GetPlanExecuteMethod, with the callable output of an
+// overload that has one.
+func (ov *overload) GetPlanExecution(f *plan.Function) (Execution, error) {
+	if f.GetValueIndex() == 0 && ov.newCallableOp != nil {
+		op := ov.newCallableOp()
+		return Execution{Eval: op.Eval, Reset: op.Reset, Free: op.Free, Retained: op.RetainedBytes, Output: op.Output, Strict: op.Strict()}, nil
+	}
+	var e Execution
+	var err error
+	e.Eval, e.Reset, e.Free, e.Retained, err = ov.GetPlanExecuteMethod(f)
+	return e, err
 }
 
 // GetArgumentType returns one element of the registered signature, whose meaning
