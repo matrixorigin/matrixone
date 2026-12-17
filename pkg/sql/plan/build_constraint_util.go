@@ -1766,9 +1766,12 @@ func MakeInsertValueConstExpr(proc *process.Process, numVal *tree.NumVal, colTyp
 		planType := MakePlan2TypeValue(colType)
 		return MakePlan2Decimal128ExprWithType(num, &planType), err
 	case types.T_char, types.T_varchar, types.T_binary, types.T_varbinary:
-		// Defer binary padding and byte-width checks to the assignment cast.
+		// Hex literals are decoded, byte-checked and padded during planning.
+		// Defer ordinary string width checks to the SQL-mode-aware assignment cast.
 		literalType := *colType
-		if literalType.Oid == types.T_binary || literalType.Oid == types.T_varbinary {
+		binaryTarget := literalType.Oid == types.T_binary || literalType.Oid == types.T_varbinary
+		decodedHex := binaryTarget && numVal.ValType == tree.P_hexnum
+		if binaryTarget && !decodedHex {
 			literalType.Width = 0
 		}
 		canInsert, num, err := util.SetInsertValueString(proc, numVal, &literalType)
@@ -1776,9 +1779,9 @@ func MakeInsertValueConstExpr(proc *process.Process, numVal *tree.NumVal, colTyp
 			return nil, err
 		}
 		expr := MakePlan2StringConstExprWithType(string(num))
-		// The plan-time width check in SetInsertValueString no longer rejects
-		// over-length CHAR/VARCHAR (relaxed to defer to sql_mode). Enforce width
-		// at runtime via the assignment cast (cast_assign / lenient for IGNORE).
+		if decodedHex {
+			return expr, nil
+		}
 		return forceAssignmentCastExprWithProcess(proc.Ctx, expr, makePlan2Type(colType), isIgnore, proc)
 	case types.T_blob, types.T_text, types.T_datalink, types.T_geometry,
 		types.T_array_float32, types.T_array_float64:
