@@ -962,7 +962,7 @@ func buildShowMetadataQuery(ctx CompilerContext, sql string, sub *SubscriptionMe
 }
 
 func (scope *showMetadataRewrite) build(ctx CompilerContext, stmt *tree.Select) (*Plan, error) {
-	return buildSelectWithMetadata(plan.Query_SELECT, ctx, stmt, false, false, true, nil, nil, scope)
+	return buildSelectWithMetadata(plan.Query_SELECT, ctx, stmt, false, false, true, false, nil, nil, scope)
 }
 
 // The parser wraps a sole FROM relation in a join with no right child.

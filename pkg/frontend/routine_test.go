@@ -136,6 +136,26 @@ func newUnitTestRoutine(t *testing.T, connID uint32) (*Routine, *MysqlProtocolIm
 	return rt, proto
 }
 
+func TestRoutineRestrictedEpochPreservesNewerAccountStatus(t *testing.T) {
+	rt, _ := newUnitTestRoutine(t, 1004)
+	epoch := rt.restrictedEpoch()
+	rt.applyRestricted(true, epoch)
+	require.True(t, rt.isRestricted())
+	require.Equal(t, epoch, rt.restrictedEpoch())
+
+	rt.setResricted(false)
+	newEpoch := rt.restrictedEpoch()
+	require.False(t, rt.isRestricted())
+	require.Greater(t, newEpoch, epoch)
+
+	rt.applyRestricted(true, epoch)
+	require.False(t, rt.isRestricted(), "stale authentication snapshot must not override newer status")
+	require.Equal(t, newEpoch, rt.restrictedEpoch())
+
+	rt.applyRestricted(true, newEpoch)
+	require.True(t, rt.isRestricted())
+}
+
 func TestRoutineStateHelpers(t *testing.T) {
 	rt, proto := newUnitTestRoutine(t, 42)
 
@@ -1265,6 +1285,7 @@ func TestMySQLWireSessionInitializationStatus(t *testing.T) {
 				// The Proxy's checkout statement must stay outside a transaction
 				// even when this session inherited autocommit=0.
 				newID := connID + 10000
+				routine.allowProxyCheckout()
 				sql := fmt.Sprintf("/* cloud_nonuser */ SET CONNECTION ID TO %d", newID)
 				writeWirePacket(t, clientConn, 0, append([]byte{byte(COM_QUERY)}, sql...))
 				seq, response = readWirePacket(t, clientConn)

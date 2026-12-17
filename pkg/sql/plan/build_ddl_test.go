@@ -49,6 +49,52 @@ type rootSQLCompilerContext struct {
 	calls   int
 }
 
+func TestBuildAlterSequenceLeavesInheritedTypeForExecution(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		sql        string
+		wantType   types.T
+		wantColumn int
+		exists     bool
+	}{
+		{name: "inherited", sql: "alter sequence s increment by 2", exists: true},
+		{name: "explicit", sql: "alter sequence s as bigint increment by 2", exists: true, wantType: types.T_int64, wantColumn: 7},
+		{name: "missing inherited", sql: "alter sequence s increment by 2"},
+		{name: "missing explicit", sql: "alter sequence s as bigint increment by 2", wantColumn: 7, wantType: types.T_int64},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := NewMockCompilerContext(false)
+			if tc.exists {
+				ctx.tables["s"] = &TableDef{
+					Name: "s",
+					Cols: []*ColDef{{Typ: Type{Id: int32(types.T_int16)}}},
+				}
+			}
+			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, tc.sql, 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+
+			built, err := BuildPlan(ctx, stmt, false)
+			require.NoError(t, err)
+			alter := built.GetDdl().GetAlterSequence()
+			require.NotNil(t, alter)
+			cols := alter.GetTableDef().GetCols()
+			require.Len(t, cols, tc.wantColumn)
+			require.Equal(t, []string{Sequence_cols_name[4]}, alter.GetTableDef().GetPkey().GetNames())
+			if tc.wantColumn > 0 {
+				for i := 0; i < 4; i++ {
+					require.Equal(t, int32(tc.wantType), cols[i].Typ.Id)
+				}
+				require.Equal(t, int32(types.T_int64), cols[4].Typ.Id)
+				require.Equal(t, int32(types.T_bool), cols[5].Typ.Id)
+				require.Equal(t, int32(types.T_bool), cols[6].Typ.Id)
+				require.True(t, cols[4].Primary)
+				require.False(t, cols[0].Primary)
+			}
+		})
+	}
+}
+
 func TestDeferredEnumDefaultSurvivesPlanCopyAndSerialization(t *testing.T) {
 	original := &plan.Plan{Plan: &plan.Plan_Ddl{Ddl: &plan.DataDefinition{
 		Definition: &plan.DataDefinition_CreateTable{CreateTable: &plan.CreateTable{
