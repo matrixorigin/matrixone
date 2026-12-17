@@ -17,6 +17,7 @@ package frontend
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -25,8 +26,10 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/pubsub"
 	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
 	"github.com/matrixorigin/matrixone/pkg/defines"
+	"github.com/matrixorigin/matrixone/pkg/pb/lock"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 )
@@ -99,31 +102,275 @@ func publicationCatalogColumns(ctx context.Context, bh BackgroundExec, restoreTS
 	return "scope_kind", "query_definition"
 }
 
-// The database lock is already held. Lock source catalog keys in the
-// definition's sorted order and verify the exact generation after each lock.
-// COPY ALTER locks these same keys exclusively before changing the source.
-func lockQueryPublicationSources(ctx context.Context, bh BackgroundExec, binding *TxnCompilerContext,
-	meta *plan2.SubscriptionMeta, definition *pubsub.QueryPublicationDefinition,
+type queryPublicationSessionProvider interface {
+	queryPublicationSession() FeSession
+}
+
+func (back *backExec) queryPublicationSession() FeSession {
+	if back == nil || back.backSes == nil {
+		return nil
+	}
+	return back.backSes
+}
+
+func queryPublicationSessionFromExec(bh BackgroundExec) FeSession {
+	provider, ok := bh.(queryPublicationSessionProvider)
+	if !ok {
+		return nil
+	}
+	return provider.queryPublicationSession()
+}
+
+var lockQueryPublicationSourceRow = func(
+	ctx context.Context,
+	bh BackgroundExec,
+	accountID uint32,
+	dbName, tableName string,
 ) error {
+	return lockTableCatalogRow(ctx, nil, bh, accountID, dbName, tableName, lock.LockMode_Shared)
+}
+
+func sortedQueryPublicationSourceNames(definition *pubsub.QueryPublicationDefinition) []string {
+	if definition == nil || len(definition.Sources) == 0 {
+		return nil
+	}
+	names := make([]string, 0, len(definition.Sources))
 	for _, source := range definition.Sources {
-		sql := fmt.Sprintf("select rel_id from mo_catalog.mo_tables where account_id = %d and reldatabase = %s and relname = %s and rel_id = %d for share",
-			uint32(meta.AccountId), sqlquote.String(meta.DbName), sqlquote.String(source.Name), source.PhysicalID)
-		bh.ClearExecResultSet()
-		if err := bh.Exec(ctx, sql); err != nil {
+		if source.Name != "" {
+			names = append(names, source.Name)
+		}
+	}
+	slices.Sort(names)
+	return slices.Compact(names)
+}
+
+// The database lock is already held and the global schema-evolution admission
+// lock has not been acquired yet. Lock every referenced source table catalog
+// row in sorted order in the source account's lock group so concurrent DDL
+// (lockMoTable in group = sourceAccountID) serializes cleanly without A <-> T
+// lock-order inversion.
+func lockQueryPublicationSources(
+	ctx context.Context,
+	bh BackgroundExec,
+	meta *plan2.SubscriptionMeta,
+	definition *pubsub.QueryPublicationDefinition,
+) error {
+	if meta == nil || definition == nil || definition.Unavailable {
+		return nil
+	}
+	sourceAccountID := uint32(meta.AccountId)
+	sourceCtx := defines.AttachAccountId(ctx, sourceAccountID)
+	for _, name := range sortedQueryPublicationSourceNames(definition) {
+		if err := lockQueryPublicationSourceRow(sourceCtx, bh, sourceAccountID, meta.DbName, name); err != nil {
 			return err
 		}
-		rows, err := getResultSet(ctx, bh)
-		if err != nil {
-			return err
+	}
+	return nil
+}
+
+func isQueryPublicationSourceDriftError(ctx context.Context, err error) bool {
+	if err == nil || CancelCheck(ctx) != nil || isPublicationProbeInfrastructureError(err) {
+		return false
+	}
+	return moerr.IsMoErrCode(err, moerr.OkExpectedEOB) ||
+		moerr.IsMoErrCode(err, moerr.ErrBadDB) ||
+		moerr.IsMoErrCode(err, moerr.ErrNoSuchTable) ||
+		moerr.IsMoErrCode(err, moerr.ErrBadFieldError) ||
+		moerr.IsMoErrCode(err, moerr.ErrInvalidInput) ||
+		moerr.IsMoErrCode(err, moerr.ErrNotSupported)
+}
+
+func queryPublicationSourcesCoveredBy(locked, actual []pubsub.QueryPublicationSource) bool {
+	for _, source := range actual {
+		if !slices.ContainsFunc(locked, func(candidate pubsub.QueryPublicationSource) bool {
+			return candidate.Name == source.Name
+		}) {
+			return false
 		}
-		if !execResultArrayHasData(rows) {
+	}
+	return true
+}
+
+// verifyQueryPublicationForCreate runs strictly after acquiring A-S and
+// advancing the snapshot to the TN logtail read barrier. It performs an
+// authoritative rebind and verifies physical rel_id and source contracts
+// without acquiring any earlier-order D or T lock.
+func verifyQueryPublicationForCreate(
+	ctx context.Context,
+	ses FeSession,
+	stmt *tree.Select,
+	meta *plan2.SubscriptionMeta,
+	definition *pubsub.QueryPublicationDefinition,
+) error {
+	rebindCtx := InitTxnCompilerContext(meta.DbName)
+	rebindCtx.SetExecCtx(&ExecCtx{reqCtx: ctx, ses: ses})
+	rebound, err := plan2.RebindQueryPublicationDefinition(rebindCtx, plan2.DeepCopySelect(stmt), meta, nil, definition)
+	if err != nil {
+		if isQueryPublicationSourceDriftError(ctx, err) {
 			return moerr.NewTxnNeedRetryWithDefChanged(ctx)
 		}
-		obj, table, err := binding.ResolveQueryPublicationSource(meta, source.Name, nil)
-		if err != nil {
-			return err
+		return err
+	}
+	if rebound.SQL != definition.SQL || !plan2.QueryPublicationContractMatches(definition, rebound, true) {
+		return moerr.NewTxnNeedRetryWithDefChanged(ctx)
+	}
+	for i, source := range definition.Sources {
+		if rebound.Sources[i].PhysicalID != source.PhysicalID {
+			return moerr.NewTxnNeedRetryWithDefChanged(ctx)
+		}
+		obj, table, resolveErr := rebindCtx.ResolveQueryPublicationSource(meta, source.Name, nil)
+		if resolveErr != nil {
+			if isQueryPublicationSourceDriftError(ctx, resolveErr) {
+				return moerr.NewTxnNeedRetryWithDefChanged(ctx)
+			}
+			return resolveErr
 		}
 		if uint64(obj.Obj) != source.PhysicalID || !plan2.QueryPublicationSourceMatches(source, table) {
+			return moerr.NewTxnNeedRetryWithDefChanged(ctx)
+		}
+	}
+	return nil
+}
+
+// verifyQueryPublicationForReplay runs strictly after T-S, A-S, and the TN
+// logtail read barrier to confirm restored sources still match the proved
+// physical bindings without acquiring any earlier-order D or T lock.
+func verifyQueryPublicationForReplay(
+	ctx context.Context,
+	ses FeSession,
+	meta *plan2.SubscriptionMeta,
+	expected *pubsub.QueryPublicationDefinition,
+) error {
+	if expected == nil || expected.Unavailable {
+		return nil
+	}
+	stmt, err := plan2.ParseQueryPublicationSelect(ctx, expected)
+	if err != nil {
+		return err
+	}
+	defer stmt.Free()
+	rebindCtx := InitTxnCompilerContext(meta.DbName)
+	rebindCtx.SetExecCtx(&ExecCtx{reqCtx: ctx, ses: ses})
+	current, err := plan2.RebindQueryPublicationDefinition(rebindCtx, stmt, meta, nil, expected)
+	if err != nil {
+		return err
+	}
+	if !plan2.QueryPublicationContractMatches(expected, current, true) {
+		return moerr.NewInvalidInput(ctx, "restored query publication source changed")
+	}
+	for i, source := range expected.Sources {
+		if current.Sources[i].PhysicalID != source.PhysicalID {
+			return moerr.NewInvalidInput(ctx, "restored query publication table was replaced")
+		}
+		obj, table, resolveErr := rebindCtx.ResolveQueryPublicationSource(meta, source.Name, nil)
+		if resolveErr != nil {
+			return resolveErr
+		}
+		if uint64(obj.Obj) != source.PhysicalID || !plan2.QueryPublicationSourceMatches(source, table) {
+			return moerr.NewInvalidInput(ctx, "restored query publication table was replaced")
+		}
+	}
+	return nil
+}
+
+func alterQueryPublicationNeedsSourceValidation(
+	pub *pubsub.PubInfo,
+	ap *tree.AlterPublication,
+	accountNamesStr string,
+	newSubAccounts, oldSubAccounts map[int32]*pubsub.AccountInfo,
+) bool {
+	if pub == nil || !pub.IsQuery() || ap == nil || ap.AccountsSet == nil {
+		return false
+	}
+	return !publicationAccountsReduceOnly(accountNamesStr, newSubAccounts, oldSubAccounts)
+}
+
+func observeQueryPublicationSourcePhysicalIDs(
+	ctx context.Context,
+	ses FeSession,
+	meta *plan2.SubscriptionMeta,
+	definition *pubsub.QueryPublicationDefinition,
+) (map[string]uint64, bool, error) {
+	if definition == nil || len(definition.Sources) == 0 {
+		return nil, true, nil
+	}
+	tcc := InitTxnCompilerContext(meta.DbName)
+	tcc.SetExecCtx(&ExecCtx{reqCtx: ctx, ses: ses})
+	physicalIDs := make(map[string]uint64, len(definition.Sources))
+	for _, source := range definition.Sources {
+		obj, table, err := tcc.ResolveQueryPublicationSource(meta, source.Name, nil)
+		if err != nil {
+			if isQueryPublicationSourceDriftError(ctx, err) {
+				return nil, false, nil
+			}
+			return nil, false, err
+		}
+		if !plan2.QueryPublicationSourceMatches(source, table) {
+			return nil, false, nil
+		}
+		physicalIDs[source.Name] = uint64(obj.Obj)
+	}
+	return physicalIDs, true, nil
+}
+
+// verifyQueryPublicationForAlter runs strictly after acquiring D-S, sorted
+// T-S, A-S, the TN logtail read barrier, and the target mo_pubs row lock. It
+// rebinds the frozen SELECT against the refreshed snapshot without acquiring
+// any earlier-order D or T lock.
+func verifyQueryPublicationForAlter(
+	ctx context.Context,
+	ses FeSession,
+	pub *pubsub.PubInfo,
+	meta *plan2.SubscriptionMeta,
+	definition *pubsub.QueryPublicationDefinition,
+	prePhysicalIDs map[string]uint64,
+	preHealthy bool,
+) error {
+	unavailable := func() error {
+		return moerr.NewInvalidInputf(ctx, "query publication result %s is unavailable", pub.PubName)
+	}
+	selectStmt, err := plan2.ParseQueryPublicationSelect(ctx, definition)
+	if err != nil {
+		return unavailable()
+	}
+	defer selectStmt.Free()
+
+	rebindCtx := InitTxnCompilerContext(meta.DbName)
+	rebindCtx.SetExecCtx(&ExecCtx{reqCtx: ctx, ses: ses})
+	rebound, bindErr := plan2.RebindQueryPublicationDefinition(rebindCtx, selectStmt, meta, nil, definition)
+	if bindErr != nil {
+		if CancelCheck(ctx) != nil || isPublicationProbeInfrastructureError(bindErr) {
+			return bindErr
+		}
+		if preHealthy {
+			return moerr.NewTxnNeedRetryWithDefChanged(ctx)
+		}
+		return unavailable()
+	}
+	if !plan2.QueryPublicationContractMatches(definition, rebound, true) {
+		if preHealthy || !queryPublicationSourcesCoveredBy(definition.Sources, rebound.Sources) {
+			return moerr.NewTxnNeedRetryWithDefChanged(ctx)
+		}
+		return unavailable()
+	}
+	for i, source := range definition.Sources {
+		obj, table, resolveErr := rebindCtx.ResolveQueryPublicationSource(meta, source.Name, nil)
+		if resolveErr != nil {
+			if CancelCheck(ctx) != nil || isPublicationProbeInfrastructureError(resolveErr) {
+				return resolveErr
+			}
+			if preHealthy {
+				return moerr.NewTxnNeedRetryWithDefChanged(ctx)
+			}
+			return unavailable()
+		}
+		if uint64(obj.Obj) != rebound.Sources[i].PhysicalID || !plan2.QueryPublicationSourceMatches(source, table) {
+			if preHealthy {
+				return moerr.NewTxnNeedRetryWithDefChanged(ctx)
+			}
+			return unavailable()
+		}
+		if preHealthy && prePhysicalIDs[source.Name] != uint64(obj.Obj) {
 			return moerr.NewTxnNeedRetryWithDefChanged(ctx)
 		}
 	}

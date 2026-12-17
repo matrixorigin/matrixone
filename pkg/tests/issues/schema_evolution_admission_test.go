@@ -30,11 +30,13 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/cnservice"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/embed"
 	"github.com/matrixorigin/matrixone/pkg/lockservice"
 	lockpb "github.com/matrixorigin/matrixone/pkg/pb/lock"
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
 	"github.com/matrixorigin/matrixone/pkg/pb/task"
+	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/pb/txn"
 	"github.com/matrixorigin/matrixone/pkg/taskservice"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
@@ -1085,5 +1087,391 @@ func TestCDCCrossCNAdmissionObservesRemotePITRReduction(t *testing.T) {
 		covered, registered := readTasks(t)
 		require.Zero(t, covered)
 		require.Zero(t, registered)
+	})
+}
+
+func encodeMoTablesLockKey(accountID uint32, dbName, tableName string) []byte {
+	inner := types.NewPacker()
+	defer inner.Close()
+	inner.EncodeUint32(accountID)
+	inner.EncodeStringType([]byte(dbName))
+	inner.EncodeStringType([]byte(tableName))
+	outer := types.NewPacker()
+	defer outer.Close()
+	outer.EncodeStringType(inner.Bytes())
+	return append([]byte(nil), outer.Bytes()...)
+}
+
+func lockKeyHasWaiterInGroup(cluster embed.Cluster, group uint32, tableID uint64, targetKey []byte) bool {
+	cn0, err := cluster.GetCNService(0)
+	if err != nil {
+		return false
+	}
+	ls0 := lockservice.GetLockServiceByServiceID(cn0.ServiceID())
+	bind, err := ls0.GetLockTableBind(group, tableID)
+	if err != nil || !bind.Valid || bind.Group != group {
+		return false
+	}
+	var owner lockservice.LockService
+	cluster.ForeachServices(func(svc embed.ServiceOperator) bool {
+		if svc.ServiceType() != metadata.ServiceType_CN {
+			return true
+		}
+		ls := lockservice.GetLockServiceByServiceID(svc.ServiceID())
+		if ls != nil && ls.GetServiceID() == bind.ServiceID {
+			owner = ls
+			return false
+		}
+		return true
+	})
+	if owner == nil {
+		return false
+	}
+	found := false
+	owner.IterLocks(func(id uint64, keys [][]byte, l lockservice.Lock) bool {
+		if id != tableID {
+			return true
+		}
+		matched := false
+		for _, k := range keys {
+			if bytes.Equal(k, targetKey) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return true
+		}
+		l.IterWaiters(func(lockpb.WaitTxn) bool {
+			found = true
+			return false
+		})
+		return !found
+	})
+	return found
+}
+
+func acquireExternalTableCatalogExclusiveLock(
+	t *testing.T,
+	ctx context.Context,
+	ls lockservice.LockService,
+	group uint32,
+	key []byte,
+) ([]byte, func()) {
+	t.Helper()
+	txnID := []byte("qp-lock-holder-" + uuid.NewString())
+	var registry lockservice.ExternalTxnLivenessRegistry
+	if r, ok := ls.(lockservice.ExternalTxnLivenessRegistry); ok {
+		require.NoError(t, r.RegisterExternalTxn(txnID))
+		registry = r
+	}
+	_, err := ls.Lock(ctx, catalog.MO_TABLES_ID, [][]byte{key}, txnID, lockpb.LockOptions{
+		Granularity: lockpb.Granularity_Row,
+		Mode:        lockpb.LockMode_Exclusive,
+		Policy:      lockpb.WaitPolicy_Wait,
+		Group:       group,
+		Sharding:    lockpb.Sharding_None,
+	})
+	require.NoError(t, err)
+
+	var released atomic.Bool
+	release := func() {
+		if !released.CompareAndSwap(false, true) {
+			return
+		}
+		cleanCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		_ = ls.Unlock(cleanCtx, txnID, timestamp.Timestamp{})
+		if registry != nil {
+			registry.UnregisterExternalTxn(txnID)
+		}
+	}
+	t.Cleanup(release)
+	return txnID, release
+}
+
+func TestQueryPublicationLockGroupAndOrder(t *testing.T) {
+	runAuthenticatedClusterTest(t, func(cluster embed.Cluster) {
+		ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+		defer cancel()
+
+		cn0, err := cluster.GetCNService(0)
+		require.NoError(t, err)
+		cn1, err := cluster.GetCNService(1)
+		require.NoError(t, err)
+
+		connectAs := func(cn embed.ServiceOperator, dsnUser string) *sql.DB {
+			db, err := sql.Open("mysql", fmt.Sprintf("%s:111@tcp(127.0.0.1:%d)/",
+				dsnUser, cn.GetServiceConfig().CN.Frontend.Port))
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, db.Close()) })
+			return db
+		}
+
+		sysCN0 := connectAs(cn0, "sys#root#moadmin")
+		sysCN1 := connectAs(cn1, "sys#root#moadmin")
+		ls0 := lockservice.GetLockServiceByServiceID(cn0.ServiceID())
+
+		execSQLRequire(t, ctx, sysCN0, "create account qp_lock_pub admin_name 'admin' identified by '111'")
+		execSQLRequire(t, ctx, sysCN0, "create account qp_lock_sub1 admin_name 'admin' identified by '111'")
+		execSQLRequire(t, ctx, sysCN0, "create account qp_lock_sub2 admin_name 'admin' identified by '111'")
+		execSQLRequire(t, ctx, sysCN0, "create account qp_lock_sub3 admin_name 'admin' identified by '111'")
+		t.Cleanup(func() {
+			clean, stop := context.WithTimeout(context.Background(), 20*time.Second)
+			defer stop()
+			execSQLMaybe(t, clean, sysCN0, "drop publication if exists qp_sys_pub")
+			execSQLMaybe(t, clean, sysCN0, "drop publication if exists qp_sys_a_table")
+			execSQLMaybe(t, clean, sysCN0, "drop publication if exists qp_sys_z_peer")
+			execSQLMaybe(t, clean, sysCN0, "drop publication if exists qp_drop_race")
+			execSQLMaybe(t, clean, sysCN0, "drop snapshot if exists qp_sys_snap")
+			execSQLMaybe(t, clean, sysCN0, "drop database if exists qp_sys_db")
+			execSQLMaybe(t, clean, sysCN0, "drop account if exists qp_lock_pub")
+			execSQLMaybe(t, clean, sysCN0, "drop account if exists qp_lock_sub1")
+			execSQLMaybe(t, clean, sysCN0, "drop account if exists qp_lock_sub2")
+			execSQLMaybe(t, clean, sysCN0, "drop account if exists qp_lock_sub3")
+		})
+
+		var tenantID uint32
+		require.NoError(t, sysCN0.QueryRowContext(ctx,
+			"select account_id from mo_catalog.mo_account where account_name = 'qp_lock_pub'").Scan(&tenantID))
+		require.Greater(t, tenantID, uint32(0))
+
+		tenantCN0 := connectAs(cn0, "qp_lock_pub#admin")
+		tenantCN1 := connectAs(cn1, "qp_lock_pub#admin")
+		execSQLRequire(t, ctx, tenantCN0, "create database qp_db")
+		execSQLRequire(t, ctx, tenantCN0, "create table qp_db.z_src (id int primary key, v int)")
+		execSQLRequire(t, ctx, tenantCN0, "create table qp_db.a_src (id int primary key, v int)")
+
+		tenantASrcKey := encodeMoTablesLockKey(tenantID, "qp_db", "a_src")
+		admissionKey := encodeMoTablesLockKey(catalog.System_Account, catalog.MO_CATALOG, catalog.MO_PUBS)
+
+		t.Run("ordinary tenant DDL and QUERY PUBLICATION share group = sourceAccountID", func(t *testing.T) {
+			// First prove real DDL (ALTER TABLE) contends on this exact (group = tenantID, key).
+			_, releaseDDL := acquireExternalTableCatalogExclusiveLock(t, ctx, ls0, tenantID, tenantASrcKey)
+			alterDone := make(chan error, 1)
+			go func() {
+				_, alterErr := tenantCN1.ExecContext(ctx, "alter table qp_db.a_src add column pad int")
+				alterDone <- alterErr
+			}()
+			require.Eventually(t, func() bool {
+				return lockKeyHasWaiterInGroup(cluster, tenantID, catalog.MO_TABLES_ID, tenantASrcKey)
+			}, 15*time.Second, 10*time.Millisecond, "ALTER TABLE must wait on (group=tenantID, mo_tables, a_src)")
+			releaseDDL()
+			require.NoError(t, <-alterDone)
+
+			// CREATE QUERY PUBLICATION must block on the exact same (group = tenantID, key)
+			// BEFORE taking A-S in group = 0.
+			_, releaseCreate := acquireExternalTableCatalogExclusiveLock(t, ctx, ls0, tenantID, tenantASrcKey)
+			createDone := make(chan error, 1)
+			go func() {
+				_, createErr := tenantCN1.ExecContext(ctx,
+					"create publication qp_pub database qp_db query (select z.id, a.v from z_src z join a_src a on z.id = a.id) account qp_lock_sub1")
+				createDone <- createErr
+			}()
+			require.Eventually(t, func() bool {
+				return lockKeyHasWaiterInGroup(cluster, tenantID, catalog.MO_TABLES_ID, tenantASrcKey)
+			}, 15*time.Second, 10*time.Millisecond, "CREATE QUERY PUBLICATION must wait on (group=tenantID, mo_tables, a_src)")
+
+			// While CREATE waits on T-S, A-X in group = 0 must succeed immediately without blocking.
+			admitTx, err := sysCN0.BeginTx(ctx, nil)
+			require.NoError(t, err)
+			var relID uint64
+			require.NoError(t, admitTx.QueryRowContext(ctx, catalog.SchemaEvolutionAdmissionSQL+" for update").Scan(&relID))
+			require.NoError(t, admitTx.Rollback())
+
+			releaseCreate()
+			require.NoError(t, <-createDone)
+
+			// ALTER QUERY PUBLICATION ACCOUNT ADD must also lock T-S in group = tenantID before A-S.
+			_, releaseAlter := acquireExternalTableCatalogExclusiveLock(t, ctx, ls0, tenantID, tenantASrcKey)
+			alterPubDone := make(chan error, 1)
+			go func() {
+				_, alterErr := tenantCN1.ExecContext(ctx, "alter publication qp_pub account add qp_lock_sub2")
+				alterPubDone <- alterErr
+			}()
+			require.Eventually(t, func() bool {
+				return lockKeyHasWaiterInGroup(cluster, tenantID, catalog.MO_TABLES_ID, tenantASrcKey)
+			}, 15*time.Second, 10*time.Millisecond, "ALTER QUERY PUBLICATION ACCOUNT ADD must wait on (group=tenantID, mo_tables, a_src)")
+
+			admitTx2, err := sysCN0.BeginTx(ctx, nil)
+			require.NoError(t, err)
+			require.NoError(t, admitTx2.QueryRowContext(ctx, catalog.SchemaEvolutionAdmissionSQL+" for update").Scan(&relID))
+			require.NoError(t, admitTx2.Rollback())
+
+			releaseAlter()
+			require.NoError(t, <-alterPubDone)
+
+			// After DROP TABLE, ACCOUNT ADD is rejected while pure revocation (ACCOUNT DROP) still succeeds.
+			execSQLRequire(t, ctx, tenantCN0, "drop table qp_db.a_src")
+			_, err = tenantCN1.ExecContext(ctx, "alter publication qp_pub account add qp_lock_sub3")
+			require.ErrorContains(t, err, "query publication result qp_pub is unavailable")
+			execSQLRequire(t, ctx, tenantCN1, "alter publication qp_pub account drop qp_lock_sub2")
+
+			var accountList string
+			require.NoError(t, sysCN0.QueryRowContext(ctx,
+				"select account_list from mo_catalog.mo_pubs where account_id = ? and pub_name = 'qp_pub'",
+				tenantID).Scan(&accountList))
+			require.Equal(t, "qp_lock_sub1", accountList)
+		})
+
+		t.Run("sys zero AB-BA deadlock on CREATE, ALTER ACCOUNT ALL, concurrent DROP, and restore replay", func(t *testing.T) {
+			execSQLRequire(t, ctx, sysCN0, "create database qp_sys_db")
+			execSQLRequire(t, ctx, sysCN0, "create table qp_sys_db.src (id int primary key, label varchar(16))")
+			execSQLRequire(t, ctx, sysCN0, "create table qp_sys_db.drop_race (id int primary key, v int)")
+
+			sysSrcKey := encodeMoTablesLockKey(catalog.System_Account, "qp_sys_db", "src")
+
+			// Writer holds T-X in group = 0, CREATE QUERY PUBLICATION waits on T-S,
+			// then the SAME writer acquires A-X in group = 0. With T-S -> A-S order,
+			// there is zero AB-BA deadlock.
+			holderTxn, releaseHolder := acquireExternalTableCatalogExclusiveLock(t, ctx, ls0, catalog.System_Account, sysSrcKey)
+			createDone := make(chan error, 1)
+			go func() {
+				_, createErr := sysCN1.ExecContext(ctx,
+					"create publication qp_sys_pub database qp_sys_db query (select label from src) account qp_lock_sub1")
+				createDone <- createErr
+			}()
+			require.Eventually(t, func() bool {
+				return lockKeyHasWaiterInGroup(cluster, catalog.System_Account, catalog.MO_TABLES_ID, sysSrcKey)
+			}, 15*time.Second, 10*time.Millisecond, "sys CREATE QUERY PUBLICATION must wait on T-S before A-S")
+
+			_, err = ls0.Lock(ctx, catalog.MO_TABLES_ID, [][]byte{admissionKey}, holderTxn, lockpb.LockOptions{
+				Granularity: lockpb.Granularity_Row,
+				Mode:        lockpb.LockMode_Exclusive,
+				Policy:      lockpb.WaitPolicy_Wait,
+				Group:       catalog.System_Account,
+				Sharding:    lockpb.Sharding_None,
+			})
+			require.NoError(t, err, "writer holding T-X must acquire A-X without AB-BA deadlock")
+			releaseHolder()
+			require.NoError(t, <-createDone)
+
+			// Same zero-deadlock check for ALTER QUERY PUBLICATION ACCOUNT ALL.
+			alterHolderTxn, releaseAlterHolder := acquireExternalTableCatalogExclusiveLock(t, ctx, ls0, catalog.System_Account, sysSrcKey)
+			alterAllDone := make(chan error, 1)
+			go func() {
+				_, alterErr := sysCN1.ExecContext(ctx, "alter publication qp_sys_pub account all")
+				alterAllDone <- alterErr
+			}()
+			require.Eventually(t, func() bool {
+				return lockKeyHasWaiterInGroup(cluster, catalog.System_Account, catalog.MO_TABLES_ID, sysSrcKey)
+			}, 15*time.Second, 10*time.Millisecond, "ALTER QUERY PUBLICATION ACCOUNT ALL must wait on T-S before A-S")
+
+			_, err = ls0.Lock(ctx, catalog.MO_TABLES_ID, [][]byte{admissionKey}, alterHolderTxn, lockpb.LockOptions{
+				Granularity: lockpb.Granularity_Row,
+				Mode:        lockpb.LockMode_Exclusive,
+				Policy:      lockpb.WaitPolicy_Wait,
+				Group:       catalog.System_Account,
+				Sharding:    lockpb.Sharding_None,
+			})
+			require.NoError(t, err, "writer holding T-X must acquire A-X while ALTER ACCOUNT ALL waits on T-S")
+			releaseAlterHolder()
+			require.NoError(t, <-alterAllDone)
+
+			// While CREATE holds T-S and waits on A-S, concurrent DROP TABLE must serialize on T-X cleanly.
+			dropRaceKey := encodeMoTablesLockKey(catalog.System_Account, "qp_sys_db", "drop_race")
+			admitTx, err := sysCN0.BeginTx(ctx, nil)
+			require.NoError(t, err)
+			defer admitTx.Rollback()
+			var relID uint64
+			require.NoError(t, admitTx.QueryRowContext(ctx, catalog.SchemaEvolutionAdmissionSQL+" for update").Scan(&relID))
+
+			raceCreateDone := make(chan error, 1)
+			go func() {
+				_, createErr := sysCN1.ExecContext(ctx,
+					"create publication qp_drop_race database qp_sys_db query (select v from drop_race) account qp_lock_sub1")
+				raceCreateDone <- createErr
+			}()
+			require.Eventually(t, func() bool {
+				return lockKeyHasWaiterInGroup(cluster, catalog.System_Account, catalog.MO_TABLES_ID, admissionKey)
+			}, 15*time.Second, 10*time.Millisecond, "CREATE must wait on A-S after acquiring T-S")
+
+			dropDone := make(chan error, 1)
+			go func() {
+				_, dropErr := sysCN0.ExecContext(ctx, "drop table qp_sys_db.drop_race")
+				dropDone <- dropErr
+			}()
+			require.Eventually(t, func() bool {
+				return lockKeyHasWaiterInGroup(cluster, catalog.System_Account, catalog.MO_TABLES_ID, dropRaceKey)
+			}, 15*time.Second, 10*time.Millisecond, "DROP TABLE must wait on CREATE's T-S lock")
+
+			require.NoError(t, admitTx.Commit())
+			require.NoError(t, <-raceCreateDone)
+			require.NoError(t, <-dropDone)
+			execSQLRequire(t, ctx, sysCN0, "drop publication qp_drop_race")
+
+			// A TABLE publication and two QUERY publications over distinct sources
+			// share one snapshot restore transaction and one admission boundary.
+			execSQLRequire(t, ctx, sysCN0, "create table qp_sys_db.peer (id int primary key)")
+			execSQLRequire(t, ctx, sysCN0, "insert into qp_sys_db.peer values (11)")
+			execSQLRequire(t, ctx, sysCN0, "create publication qp_sys_a_table database qp_sys_db table src account qp_lock_sub1")
+			execSQLRequire(t, ctx, sysCN0, "create publication qp_sys_z_peer database qp_sys_db query (select id + 1 from peer) account qp_lock_sub1")
+			execSQLRequire(t, ctx, sysCN0, "create snapshot qp_sys_snap for database qp_sys_db")
+			execSQLRequire(t, ctx, sysCN0, "drop publication qp_sys_pub")
+			execSQLRequire(t, ctx, sysCN0, "drop publication qp_sys_a_table")
+			execSQLRequire(t, ctx, sysCN0, "drop publication qp_sys_z_peer")
+			execSQLRequire(t, ctx, sysCN0, "update qp_sys_db.peer set id = 99")
+
+			restoreAdmitTx, err := sysCN0.BeginTx(ctx, nil)
+			require.NoError(t, err)
+			defer restoreAdmitTx.Rollback()
+			require.NoError(t, restoreAdmitTx.QueryRowContext(ctx, catalog.SchemaEvolutionAdmissionSQL+" for update").Scan(&relID))
+
+			const restoreSQL = "restore database qp_sys_db {snapshot='qp_sys_snap'}"
+			restoreConn, err := sysCN1.Conn(ctx)
+			require.NoError(t, err)
+			defer restoreConn.Close()
+			var restoreID uint32
+			require.NoError(t, restoreConn.QueryRowContext(ctx, "select connection_id()").Scan(&restoreID))
+			restoreCtx, stopRestore := context.WithCancel(ctx)
+			defer stopRestore()
+			restoreDone := make(chan error, 1)
+			go func() {
+				_, restoreErr := restoreConn.ExecContext(restoreCtx, restoreSQL)
+				restoreDone <- restoreErr
+			}()
+			require.Eventually(t, func() bool {
+				return lockKeyHasWaiterInGroup(cluster, catalog.System_Account, catalog.MO_TABLES_ID, admissionKey)
+			}, 15*time.Second, 10*time.Millisecond, "restore replay must wait on A-S")
+			execSQLRequire(t, ctx, sysCN1, fmt.Sprintf("kill query %d", restoreID))
+			select {
+			case restoreErr := <-restoreDone:
+				require.Error(t, restoreErr)
+			case <-time.After(15 * time.Second):
+				t.Fatal("KILL QUERY did not cancel the restore's admission wait")
+			}
+			require.NoError(t, restoreAdmitTx.Commit())
+
+			var currentID, publicationCount int
+			require.NoError(t, sysCN0.QueryRowContext(ctx, "select id from qp_sys_db.peer").Scan(&currentID))
+			require.Equal(t, 99, currentID)
+			require.NoError(t, sysCN0.QueryRowContext(ctx,
+				"select count(*) from mo_catalog.mo_pubs where account_id = 0 and database_name = 'qp_sys_db'").Scan(&publicationCount))
+			require.Zero(t, publicationCount)
+
+			_, err = restoreConn.ExecContext(ctx, restoreSQL)
+			require.NoError(t, err)
+
+			rows, err := sysCN0.QueryContext(ctx,
+				"select pub_name, scope_kind from mo_catalog.mo_pubs where account_id = 0 and database_name = 'qp_sys_db' order by pub_name")
+			require.NoError(t, err)
+			defer rows.Close()
+			var publications []string
+			for rows.Next() {
+				var name string
+				var kind int
+				require.NoError(t, rows.Scan(&name, &kind))
+				publications = append(publications, fmt.Sprintf("%s:%d", name, kind))
+			}
+			require.NoError(t, rows.Err())
+			require.Equal(t, []string{"qp_sys_a_table:0", "qp_sys_pub:1", "qp_sys_z_peer:1"}, publications)
+
+			reader := connectAs(cn1, "qp_lock_sub1#admin")
+			execSQLRequire(t, ctx, reader, "create database qp_peer_sub from sys publication qp_sys_z_peer")
+			var got int
+			require.NoError(t, reader.QueryRowContext(ctx, "select * from qp_peer_sub.qp_sys_z_peer").Scan(&got))
+			require.Equal(t, 12, got)
+			execSQLRequire(t, ctx, reader, "drop database qp_peer_sub")
+		})
 	})
 }

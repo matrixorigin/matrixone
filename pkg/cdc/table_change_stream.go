@@ -98,6 +98,7 @@ type TableChangeStream struct {
 	insCompositedPkColIdx int
 	delTsColIdx           int
 	delCompositedPkColIdx int
+	colIdxErr             error
 
 	// State
 	stateMu            sync.Mutex // Protects lastError, retryable, and cleanupRollbackErr for consistency
@@ -373,18 +374,17 @@ var NewTableChangeStream = func(
 	}
 
 	// Calculate column indices
-	// batch columns layout:
-	// 1. data: user defined cols | cpk (if needed) | commit-ts
+	// batch columns layout (with __mo_rowid stripped by ChangesHandle):
+	// 1. data: non-rowid tableDef.Cols in schema order (including hidden cols
+	//    such as __mo_cpkey_col / __mo_fake_pk_col wherever they sit) | commit-ts
 	// 2. tombstone: pk/cpk | commit-ts
-	insTsColIdx := len(tableDef.Cols) - 1
-	insCompositedPkColIdx := len(tableDef.Cols) - 2
+	insTsColIdx, insCompositedPkColIdx, colIdxErr := resolveInsertBatchColIndices(tableDef)
+	if colIdxErr != nil {
+		insTsColIdx = -1
+		insCompositedPkColIdx = -1
+	}
 	delTsColIdx := 1
 	delCompositedPkColIdx := 0
-
-	// if single col pk, there's no additional cpk col
-	if len(tableDef.Pkey.Names) == 1 {
-		insCompositedPkColIdx = int(tableDef.Name2ColIndex[tableDef.Pkey.Names[0]])
-	}
 
 	// Splitting is safe only when all retries have a durable, stable source
 	// epoch. Legacy tasks lack the protocol marker and stay atomic.
@@ -454,6 +454,7 @@ var NewTableChangeStream = func(
 		insCompositedPkColIdx:     insCompositedPkColIdx,
 		delTsColIdx:               delTsColIdx,
 		delCompositedPkColIdx:     delCompositedPkColIdx,
+		colIdxErr:                 colIdxErr,
 		progressTracker:           progressTracker,
 		watermarkStallThreshold:   opts.watermarkStallThreshold,
 		noProgressWarningInterval: opts.noProgressWarningInterval,
@@ -928,6 +929,10 @@ func (s *TableChangeStream) processOneRound(ctx context.Context, ar *ActiveRouti
 	s.cleanupRollbackErr = nil
 	s.stateMu.Unlock()
 
+	if s.colIdxErr != nil {
+		return s.colIdxErr
+	}
+
 	// Create transaction operator
 	txnOp, err := GetTxnOp(ctx, s.cnEngine, s.cnTxnClient, "tableChangeStream")
 	if err != nil {
@@ -1379,6 +1384,9 @@ func (s *TableChangeStream) processWithTxn(
 	packer *types.Packer,
 	ar *ActiveRoutine,
 ) (err error) {
+	if s.colIdxErr != nil {
+		return s.colIdxErr
+	}
 	// Get relation
 	s.progressTracker.SetState("reading")
 	_, _, rel, err := GetRelationById(ctx, s.cnEngine, txnOp, s.tableInfo.SourceTblId)
