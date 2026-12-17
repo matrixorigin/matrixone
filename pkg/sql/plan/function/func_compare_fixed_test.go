@@ -19,6 +19,7 @@ import (
 	"math"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
@@ -221,5 +222,75 @@ func TestCompareFixedColumnConstShapes(t *testing.T) {
 		before := append([]bool(nil), got()...)
 		require.False(t, compareFixedColumnConst(parameters, rs, 3, lessThanConstRows[int32], greatThanConstRows[int32]))
 		require.Equal(t, before, got())
+	}
+}
+
+// TestFixedComparisonsKeepDict: a borrowed DICT column, charged to an
+// account too small to flatten it, compares through its codes in every
+// shape the typed loops take (a constant on either side, a flat or DICT
+// column on either side), gives what the flat column gives, and stays
+// DICT.
+func TestFixedComparisonsKeepDict(t *testing.T) {
+	const n = 8192
+	for _, tc := range []struct {
+		name  string
+		typ   types.Type
+		value func(i int) any
+	}{
+		{"int64", types.T_int64.ToType(), func(i int) any { return int64(i%7) - 3 }},
+		{"int32", types.T_int32.ToType(), func(i int) any { return int32(i%7) * 1000 }},
+		{"float64", types.T_float64.ToType(), func(i int) any { return float64(i%7) / 2 }},
+		{"date", types.T_date.ToType(), func(i int) any { return types.Date(730000 + i%7) }},
+	} {
+		for _, nullable := range []bool{false, true} {
+			t.Run(tc.name, func(t *testing.T) {
+				proc := testutil.NewProcess(t)
+				defer proc.Free()
+				mp := proc.Mp()
+				src := vector.NewVec(tc.typ, mp)
+				defer src.Free(mp)
+				other := vector.NewVec(tc.typ, mp)
+				defer other.Free(mp)
+				for i := 0; i < n; i++ {
+					null := nullable && i%11 == 3
+					require.NoError(t, vector.AppendAny(src, tc.value(i), null, mp))
+					require.NoError(t, vector.AppendAny(other, tc.value(i/3), nullable && i%13 == 5, mp))
+				}
+				encoded := vector.NewVec(tc.typ, mp)
+				defer encoded.Free(mp)
+				ok, err := vector.EncodeDict(encoded, src, mp)
+				require.NoError(t, err)
+				require.True(t, ok)
+				bs, err := encoded.MarshalBinary()
+				require.NoError(t, err)
+				var borrowed vector.Vector
+				require.NoError(t, borrowed.UnmarshalBinary(bs))
+				reg, err := mpool.NewAllocationAccountRegistry(1, 64)
+				require.NoError(t, err)
+				acct, err := reg.Open(16 << 10)
+				require.NoError(t, err)
+				q, err := mp.WithAccount(acct, mpool.AllocationOwnerSelection, 1, mpool.AllocationCapacityClassDefault)
+				require.NoError(t, err)
+				borrowed.ChargeFlattenTo(q)
+				constant := constOf(t, proc, src, n)
+				defer constant.Free(mp)
+				for _, op := range fixedComparisonOps {
+					for _, pair := range [][4]*vector.Vector{
+						{src, constant, &borrowed, constant},
+						{constant, src, constant, &borrowed},
+						{src, other, &borrowed, other},
+						{other, src, other, &borrowed},
+						{src, src, &borrowed, encoded},
+					} {
+						want := evalBool(t, proc, op.fn, pair[:2], n)
+						require.Equal(t, want, evalBool(t, proc, op.fn, pair[2:], n), op.name)
+						require.True(t, borrowed.IsDict(), op.name)
+					}
+				}
+				acct.Seal()
+				_, err = reg.Finalize(acct)
+				require.NoError(t, err)
+			})
+		}
 	}
 }

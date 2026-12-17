@@ -33,7 +33,9 @@ type fixedCompareT interface {
 // rows, a plain loop over all of them, and reports whether it did. A row
 // where either argument is NULL is NULL, as in opBinaryFixedFixedToFixed.
 // rows also compares the values under NULLs, which are defined memory; the
-// NULLs mask what it writes there. Constant arguments take the generic path.
+// NULLs mask what it writes there. Constant arguments take the generic path,
+// and so do DICT columns: a slice of one would flatten it against the query
+// budget, where the generic path reads it through its codes.
 //
 // The comparison operator lives in rows, so the loop compiles to a direct
 // compare: only the call to rows, once per batch, is indirect.
@@ -42,7 +44,7 @@ func compareFixedColumns[T fixedCompareT](
 	rows func(a, b []T, r []bool),
 ) bool {
 	left, right := parameters[0], parameters[1]
-	if left.IsConst() || right.IsConst() {
+	if left.IsConst() || right.IsConst() || left.IsDict() || right.IsDict() {
 		return false
 	}
 	if length == 0 {
@@ -112,8 +114,9 @@ func greatEqualRows[T fixedCompareT](a, b []T, r []bool) {
 // NULL, in either order, with rows, a plain loop over the column against
 // the constant, and reports whether it did. With the constant on the left,
 // rows is the mirrored operator (c < x is x > c). A row where the column is
-// NULL is NULL. Two columns, two constants or a NULL constant take the other
-// paths.
+// NULL is NULL. Two columns, two constants, a NULL constant or a DICT
+// column take the other paths: a slice of a DICT column would flatten it
+// against the query budget.
 //
 // Without it, a filter such as l_shipdate <= DATE '1998-09-02' ran the
 // generic loop, an indirect call per row: about 1.7 ns a row against 0.3 ns
@@ -127,7 +130,7 @@ func compareFixedColumnConst[T fixedCompareT](
 		column, constant = constant, column
 		rows = mirrored
 	}
-	if column.IsConst() || !constant.IsConst() || constant.IsConstNull() {
+	if column.IsConst() || column.IsDict() || !constant.IsConst() || constant.IsConstNull() {
 		return false
 	}
 	if length == 0 {
