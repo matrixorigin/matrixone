@@ -620,27 +620,19 @@ func newExpressionExecutorWithAllocation(
 
 	case *plan.Expr_F:
 		if routineCall := t.F.GetRoutineCall(); routineCall != nil {
-			parameters := make([]ExpressionExecutor, len(t.F.Args))
-			for i := range parameters {
+			executor, err := newRoutineCallExecutor(proc, t.F, routineCall, typ, selection)
+			if err != nil {
+				return nil, err
+			}
+			for i := range executor.parameterExecutor {
 				child, childErr := newExpressionExecutorWithAllocation(proc, t.F.Args[i], selection, buildCtx, scope)
 				if childErr != nil {
-					for j := 0; j < i; j++ {
-						parameters[j].Free()
-					}
+					executor.Free()
 					return nil, childErr
 				}
-				parameters[i] = child
+				executor.SetParameter(i, child)
 			}
-			external, externalErr := newExternalRoutineValueEval(proc, routineCall, routineValuesOf(t.F), parameters, selection)
-			if externalErr != nil {
-				for _, parameter := range parameters {
-					if parameter != nil {
-						parameter.Free()
-					}
-				}
-				return nil, externalErr
-			}
-			return external, nil
+			return executor, nil
 		}
 		overloadID := t.F.GetFunc().GetObj()
 		// Validate before allocating the result wrapper, including plans retained
@@ -877,6 +869,10 @@ type FunctionExpressionExecutor struct {
 	// first use, re-initialized per batch, and freed in Free.
 	branchRows    bitmap.Bitmap
 	branchScratch bitmap.Bitmap
+	// nonNullRows holds the selected rows without a NULL argument, for a call
+	// that skips NULL rows (skipNullRows). Allocated from m on first use,
+	// reused across batches, freed in Free.
+	nonNullRows bitmap.Bitmap
 	// Function implementations evaluate every row they are given: evaluating
 	// an unselected row could raise an error or perform a side effect. For a
 	// partial selection we therefore compact row-aligned parameters, evaluate
@@ -1841,7 +1837,7 @@ func isRowAlignedExpressionExecutor(executor ExpressionExecutor) bool {
 			executor = source.executor
 		case fusedExpressionExecutor:
 			executor = source.genericRoot()
-		case *ColumnExpressionExecutor, *ExternalRoutineEval, *valuePickExecutor:
+		case *ColumnExpressionExecutor, *valuePickExecutor:
 			return true
 		case *FunctionExpressionExecutor:
 			return !source.folded.canFold
@@ -1879,9 +1875,7 @@ func (expr *FunctionExpressionExecutor) evalSelectedRows(
 	}
 	for i, parameter := range expr.parameterResults {
 		// Constants, folded vectors, and list/vector literals are not row-aligned.
-		// They must be passed through unchanged. ExternalRoutineEval is included
-		// in the row-aligned set because it owns selection compaction and scatters
-		// its result back to the caller's row domain before returning.
+		// They must be passed through unchanged.
 		rowAligned := isRowAlignedExpressionExecutor(expr.parameterExecutor[i])
 		if rowAligned && !parameter.IsConst() {
 			if parameter.GetType().IsVarlen() {
@@ -1990,6 +1984,51 @@ func (expr *FunctionExpressionExecutor) evalSelectedRows(
 	return result, nil
 }
 
+// removeNullRows returns the rows of selectList (every row when nil) whose
+// arguments are all non-NULL, a word at a time; none is true when no row is
+// left. It returns selectList itself when no argument has a NULL. A constant
+// NULL argument is answered before it is called.
+func (expr *FunctionExpressionExecutor) removeNullRows(selectList *bitmap.Bitmap, rowCount int) (rows *bitmap.Bitmap, none bool, err error) {
+	anyNull := false
+	for _, p := range expr.parameterResults {
+		if !p.IsConst() && p.GetNulls().Any() {
+			anyNull = true
+		}
+	}
+	if !anyNull {
+		return selectList, false, nil
+	}
+	rows = &expr.nonNullRows
+	if err = rows.InitWithSize(int64(rowCount), expr.m); err != nil {
+		return nil, false, err
+	}
+	words := (rowCount + 63) / 64
+	for i := 0; i < words; i++ {
+		w := ^uint64(0)
+		if selectList != nil {
+			w = selectList.Word(i)
+		}
+		if tail := rowCount - 64*i; tail < 64 {
+			w &= 1<<uint(tail) - 1
+		}
+		for _, p := range expr.parameterResults {
+			if !p.IsConst() {
+				w &^= p.GetNulls().GetBitmap().Word(i)
+			}
+		}
+		if w != 0 {
+			rows.OrWord(i, w)
+		}
+	}
+	if rows.IsEmpty() {
+		return nil, true, nil
+	}
+	if selectList == nil && rows.Count() == rowCount {
+		return nil, false, nil
+	}
+	return rows, false, nil
+}
+
 // evaluatesArgumentsOnSubsets reports whether Eval may evaluate an argument
 // on fewer rows than it was given: the branches of IFF, CASE, COALESCE and
 // JSON ELT. Every other function evaluates each argument on its own rows and
@@ -2069,6 +2108,18 @@ func (expr *FunctionExpressionExecutor) Eval(proc *process.Process, batches []*b
 		for _, p := range expr.parameterResults {
 			if p.IsConstNull() {
 				return expr.makeNullResult(rowCount)
+			}
+		}
+		if expr.skipNullRows {
+			rows, none, err := expr.removeNullRows(selectList, rowCount)
+			if err != nil {
+				return nil, err
+			}
+			if none {
+				return expr.makeNullResult(rowCount)
+			}
+			if rows != selectList {
+				selectList, selectedCount = rows, -1
 			}
 		}
 	}
@@ -2177,6 +2228,13 @@ func (expr *FunctionExpressionExecutor) EvalWithoutResultReusing(proc *process.P
 	if err != nil {
 		return nil, err
 	}
+	if !expr.folded.canFold && expr.detachFn != nil && vec != expr.resultVector.GetResultVector() {
+		// the callable's own output, which it hands over.
+		if out := expr.detachFn(); out == vec {
+			return vec, nil
+		}
+		return nil, moerr.NewInternalErrorNoCtx("callable detached a vector it did not return")
+	}
 	if expr.folded.canFold || vec != expr.resultVector.GetResultVector() {
 		// a folded constant, or a callable's own output: neither is the
 		// wrapper's to hand over.
@@ -2192,7 +2250,9 @@ func (expr *FunctionExpressionExecutor) bindExecution(e function.Execution, err 
 		return err
 	}
 	expr.evalFn, expr.resetFn, expr.freeFn, expr.outputFn = e.Eval, e.Reset, e.Free, e.Output
-	expr.strict = e.Strict
+	expr.detachFn = e.Detach
+	// SkipNullRows implies Strict.
+	expr.strict, expr.skipNullRows = e.Strict || e.SkipNullRows, e.SkipNullRows
 	return nil
 }
 
@@ -2207,6 +2267,7 @@ func (expr *FunctionExpressionExecutor) Free() {
 	expr.freeIffNullResults()
 	expr.branchRows.Free()
 	expr.branchScratch.Free()
+	expr.nonNullRows.Free()
 	if expr.selectedResult != nil {
 		expr.selectedResult.Free()
 		expr.selectedResult = nil
@@ -2233,7 +2294,7 @@ func (expr *FunctionExpressionExecutor) Free() {
 		_ = expr.freeFn()
 		expr.freeFn = nil
 	}
-	expr.outputFn = nil
+	expr.outputFn, expr.detachFn = nil, nil
 	reuse.Free[FunctionExpressionExecutor](expr, nil)
 }
 

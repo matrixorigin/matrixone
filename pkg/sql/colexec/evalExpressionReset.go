@@ -60,10 +60,15 @@ type functionInformationForEval struct {
 		parameters []*vector.Vector,
 		proc *process.Process,
 		rowCount int) (*vector.Vector, error)
-	fid int32
+	// detachFn hands outputFn's last vector to the caller (Execution.Detach).
+	detachFn func() *vector.Vector
+	fid      int32
 	// strict: a constant NULL argument makes the result NULL without the
 	// call (function.Execution.Strict).
-	strict                  bool
+	strict bool
+	// skipNullRows: rows with a NULL argument are not evaluated and their
+	// result is NULL (Execution.SkipNullRows).
+	skipNullRows            bool
 	volatile, timeDependent bool
 	stringToNumericCast     bool
 	rowScopedDiagnostics    bool

@@ -38,52 +38,54 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-type externalRoutineTestExecutor struct {
+type routineCallTestExecutor struct {
 	vector   *vector.Vector
 	evalSeen *int
 	err      error
 }
 
-func (e *externalRoutineTestExecutor) Eval(_ *process.Process, _ []*batch.Batch, _ *bitmap.Bitmap) (*vector.Vector, error) {
+func (e *routineCallTestExecutor) Eval(_ *process.Process, _ []*batch.Batch, _ *bitmap.Bitmap) (*vector.Vector, error) {
 	if e.evalSeen != nil {
 		*e.evalSeen++
 	}
 	return e.vector, e.err
 }
 
-func (e *externalRoutineTestExecutor) EvalWithoutResultReusing(proc *process.Process, batches []*batch.Batch, selectList *bitmap.Bitmap) (*vector.Vector, error) {
+func (e *routineCallTestExecutor) EvalWithoutResultReusing(proc *process.Process, batches []*batch.Batch, selectList *bitmap.Bitmap) (*vector.Vector, error) {
 	return e.Eval(proc, batches, selectList)
 }
 
-func (e *externalRoutineTestExecutor) ResetForNextQuery() {}
-func (e *externalRoutineTestExecutor) Free()              {}
-func (e *externalRoutineTestExecutor) IsColumnExpr() bool { return true }
-func (e *externalRoutineTestExecutor) TypeName() string   { return "test input" }
+func (e *routineCallTestExecutor) ResetForNextQuery() {}
+func (e *routineCallTestExecutor) Free()              {}
+func (e *routineCallTestExecutor) IsColumnExpr() bool { return true }
+func (e *routineCallTestExecutor) TypeName() string   { return "test input" }
 
-type externalRoutineCaptureRuntime struct {
+type routineCallCaptureRuntime struct {
 	invocation  *udf.Invocation
 	invocations []udf.Invocation
+	// outputs are the vectors the runtime wrote, one per call.
+	outputs []*vector.Vector
 }
 
-type externalRoutineEmptySuccessRuntime struct{}
+type routineCallEmptySuccessRuntime struct{}
 
-type externalRoutineErrorRuntime struct{ err error }
+type routineCallErrorRuntime struct{ err error }
 
-func (r *externalRoutineEmptySuccessRuntime) Language() string { return udf.LanguagePython }
+func (r *routineCallEmptySuccessRuntime) Language() string { return udf.LanguagePython }
 
-func (r *externalRoutineEmptySuccessRuntime) Execute(_ context.Context, _ *udf.Invocation, _ vector.FunctionResultWrapper, _ *mpool.MPool) error {
+func (r *routineCallEmptySuccessRuntime) Execute(_ context.Context, _ *udf.Invocation, _ vector.FunctionResultWrapper, _ *mpool.MPool) error {
 	return nil
 }
 
-func (r *externalRoutineErrorRuntime) Language() string { return udf.LanguagePython }
+func (r *routineCallErrorRuntime) Language() string { return udf.LanguagePython }
 
-func (r *externalRoutineErrorRuntime) Execute(_ context.Context, _ *udf.Invocation, _ vector.FunctionResultWrapper, _ *mpool.MPool) error {
+func (r *routineCallErrorRuntime) Execute(_ context.Context, _ *udf.Invocation, _ vector.FunctionResultWrapper, _ *mpool.MPool) error {
 	return r.err
 }
 
-func (r *externalRoutineCaptureRuntime) Language() string { return udf.LanguagePython }
+func (r *routineCallCaptureRuntime) Language() string { return udf.LanguagePython }
 
-func (r *externalRoutineCaptureRuntime) Execute(_ context.Context, invocation *udf.Invocation, result vector.FunctionResultWrapper, mp *mpool.MPool) error {
+func (r *routineCallCaptureRuntime) Execute(_ context.Context, invocation *udf.Invocation, result vector.FunctionResultWrapper, mp *mpool.MPool) error {
 	r.invocation = invocation
 	r.invocations = append(r.invocations, *invocation)
 	output := result.(*vector.FunctionResult[int64])
@@ -94,10 +96,37 @@ func (r *externalRoutineCaptureRuntime) Execute(_ context.Context, invocation *u
 			return err
 		}
 	}
+	r.outputs = append(r.outputs, result.GetResultVector())
 	return nil
 }
 
-func TestExternalRoutineEvalReusesGroupWithNewEpoch(t *testing.T) {
+// newTestRoutineEval binds call, yielding values, to a builtin executor over
+// the given argument executors.
+func newTestRoutineEval(
+	proc *process.Process,
+	values routineValues,
+	call *planpb.RoutineCall,
+	parameters []ExpressionExecutor,
+	allocation *mpool.MPool,
+) (*FunctionExpressionExecutor, error) {
+	f := &planpb.Function{RoutineCall: call, ValueIndex: int32(values.index)}
+	for _, typ := range values.types {
+		f.ReturnTypes = append(f.ReturnTypes, &planpb.Type{Id: int32(typ.Oid), Width: typ.Width, Scale: typ.Scale, Charset: uint32(typ.Charset)})
+	}
+	for _, typ := range call.ArgumentTypes {
+		f.Args = append(f.Args, &planpb.Expr{Typ: *typ})
+	}
+	executor, err := newRoutineCallExecutor(proc, f, call, planTypeToSQL(call.ReturnType), allocation)
+	if err != nil {
+		return nil, err
+	}
+	for i, parameter := range parameters {
+		executor.SetParameter(i, parameter)
+	}
+	return executor, nil
+}
+
+func TestRoutineCallEvalReusesGroupWithNewEpoch(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	defer proc.Free()
 	rt := moruntime.ServiceRuntime(proc.GetService())
@@ -121,10 +150,10 @@ func TestExternalRoutineEvalReusesGroupWithNewEpoch(t *testing.T) {
 	inputBatch := batch.NewWithSize(0)
 	inputBatch.SetRowCount(1)
 
-	runtime := &externalRoutineCaptureRuntime{}
+	runtime := &routineCallCaptureRuntime{}
 	proc.Base.UdfService = runtime
-	evaluator, err := newExternalRoutineEval(proc, testExternalRoutineCall(t, "SCALAR", udf.NullCallHandler), []ExpressionExecutor{
-		&externalRoutineTestExecutor{vector: input},
+	evaluator, err := newTestRoutineEval(proc, routineValues{}, testExternalRoutineCall(t, "SCALAR", udf.NullCallHandler), []ExpressionExecutor{
+		&routineCallTestExecutor{vector: input},
 	}, nil)
 	require.NoError(t, err)
 	defer evaluator.Free()
@@ -147,7 +176,7 @@ func TestExternalRoutineEvalReusesGroupWithNewEpoch(t *testing.T) {
 	require.Equal(t, uint64(1), runtime.invocations[2].Tuple.GroupEpoch)
 }
 
-func TestExternalRoutineEvalOwnsSelectionAndStrictNullGuard(t *testing.T) {
+func TestRoutineCallEvalOwnsSelectionAndStrictNullGuard(t *testing.T) {
 	proc, allocation, account := dependentTestAllocation(t)
 	proc.SetQueryId("runtime-query")
 	proc.GetSessionInfo().TimeZone = time.FixedZone("FixedZone", 8*60*60)
@@ -166,16 +195,17 @@ func TestExternalRoutineEvalOwnsSelectionAndStrictNullGuard(t *testing.T) {
 	require.NoError(t, vector.AppendFixed(input, int64(3), false, mp))
 	require.NoError(t, vector.AppendFixed(input, int64(99), false, mp))
 
-	runtime := &externalRoutineCaptureRuntime{}
+	runtime := &routineCallCaptureRuntime{}
 	proc.Base.UdfService = runtime
 	call := testExternalRoutineCall(t, "SCALAR", udf.NullReturnNull)
-	evaluator, err := newExternalRoutineEval(proc, call, []ExpressionExecutor{
-		&externalRoutineTestExecutor{vector: input},
+	evaluator, err := newTestRoutineEval(proc, routineValues{}, call, []ExpressionExecutor{
+		&ColumnExpressionExecutor{typ: types.T_int64.ToType()},
 	}, allocation)
 	require.NoError(t, err)
 	defer evaluator.Free()
 
-	inputBatch := batch.NewWithSize(0)
+	inputBatch := batch.NewWithSize(1)
+	inputBatch.Vecs[0] = input
 	inputBatch.SetRowCount(4)
 	// Selection-aware operators supply a physical batch and the survivor mask.
 	result, err := evaluator.Eval(proc, []*batch.Batch{inputBatch}, boolSelection([]bool{true, true, true, false}))
@@ -191,43 +221,6 @@ func TestExternalRoutineEvalOwnsSelectionAndStrictNullGuard(t *testing.T) {
 	require.Equal(t, "alice", runtime.invocation.Context["current_user"])
 }
 
-func TestExternalRoutineEvalRejectsSelectionWithWrongRowDomain(t *testing.T) {
-	proc := testutil.NewProcess(t)
-	defer proc.Free()
-
-	input := vector.NewVec(types.T_int64.ToType(), proc.Mp())
-	defer input.Free(proc.Mp())
-	require.NoError(t, vector.AppendFixed(input, int64(1), false, proc.Mp()))
-	inputBatch := batch.NewWithSize(0)
-	inputBatch.SetRowCount(1)
-	evaluator, err := newExternalRoutineEval(proc, testExternalRoutineCall(t, "SCALAR", udf.NullCallHandler), []ExpressionExecutor{
-		&externalRoutineTestExecutor{vector: input},
-	}, nil)
-	require.NoError(t, err)
-	defer evaluator.Free()
-
-	_, err = evaluator.Eval(proc, []*batch.Batch{inputBatch}, boolSelection([]bool{true, false}))
-	require.ErrorContains(t, err, "selection has 2 rows, expected 1")
-}
-
-func TestExternalRoutineEvalRejectsSelectionForEmptyRowDomain(t *testing.T) {
-	proc := testutil.NewProcess(t)
-	defer proc.Free()
-
-	input := vector.NewVec(types.T_int64.ToType(), proc.Mp())
-	defer input.Free(proc.Mp())
-	evaluator, err := newExternalRoutineEval(proc, testExternalRoutineCall(t, "SCALAR", udf.NullCallHandler), []ExpressionExecutor{
-		&externalRoutineTestExecutor{vector: input},
-	}, nil)
-	require.NoError(t, err)
-	defer evaluator.Free()
-
-	emptyBatch := batch.NewWithSize(0)
-	emptyBatch.SetRowCount(0)
-	_, err = evaluator.Eval(proc, []*batch.Batch{emptyBatch}, boolSelection([]bool{true}))
-	require.ErrorContains(t, err, "selection has 1 rows, expected 0")
-}
-
 func TestCoalesceKeepsSelectionInBatchRowDomain(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	defer proc.Free()
@@ -237,7 +230,7 @@ func TestCoalesceKeepsSelectionInBatchRowDomain(t *testing.T) {
 	proc.Base.StmtProfile = &process.StmtProfile{}
 	proc.GetStmtProfile().SetQueryStart(time.Date(2026, 9, 10, 1, 2, 3, 4000, time.UTC))
 
-	runtime := &externalRoutineCaptureRuntime{}
+	runtime := &routineCallCaptureRuntime{}
 	proc.Base.UdfService = runtime
 	column := func(pos int32) *planpb.Expr {
 		return &planpb.Expr{
@@ -310,7 +303,7 @@ func TestNewExpressionExecutorDispatchesTypedRoutineCall(t *testing.T) {
 	inputBatch.SetRowCount(3)
 	defer inputBatch.Clean(proc.Mp())
 
-	runtime := &externalRoutineCaptureRuntime{}
+	runtime := &routineCallCaptureRuntime{}
 	proc.Base.UdfService = runtime
 	call := testExternalRoutineCall(t, "SCALAR", udf.NullCallHandler)
 	expression := &planpb.Expr{
@@ -335,66 +328,7 @@ func TestNewExpressionExecutorDispatchesTypedRoutineCall(t *testing.T) {
 	require.True(t, result.IsNull(1))
 }
 
-func TestExternalRoutineEvalRequiresRowDomainForZeroArgumentVector(t *testing.T) {
-	rows, err := externalRoutineRowCount("VECTOR", nil)
-	require.Zero(t, rows)
-	require.ErrorContains(t, err, "requires an input batch with num_rows")
-
-	rows, err = externalRoutineRowCount("VECTOR", []*batch.Batch{nil})
-	require.Zero(t, rows)
-	require.ErrorContains(t, err, "input batch 0 is nil")
-}
-
-func TestExternalRoutineRowCountValidatesAllJoinDomains(t *testing.T) {
-	first := batch.NewWithSize(0)
-	first.SetRowCount(3)
-	second := batch.NewWithSize(0)
-	second.SetRowCount(3)
-	short := batch.NewWithSize(0)
-	short.SetRowCount(2)
-	for _, tc := range []struct {
-		name    string
-		mode    string
-		batches []*batch.Batch
-		want    int
-		err     string
-	}{
-		{name: "aligned join row domains", mode: "SCALAR", batches: []*batch.Batch{first, second}, want: 3},
-		{name: "scalar without explicit batch has one row", mode: "SCALAR", want: 1},
-		{name: "empty vector batch carries zero rows", mode: "VECTOR", batches: []*batch.Batch{{}}, err: ""},
-		{name: "nil later relation", mode: "SCALAR", batches: []*batch.Batch{first, nil}, err: "input batch 1 is nil"},
-		{name: "unequal join cardinality", mode: "SCALAR", batches: []*batch.Batch{first, short}, err: "has 2 rows, expected 3"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			rows, err := externalRoutineRowCount(tc.mode, tc.batches)
-			if tc.err != "" {
-				require.Zero(t, rows)
-				require.ErrorContains(t, err, tc.err)
-				return
-			}
-			require.NoError(t, err)
-			require.Equal(t, tc.want, rows)
-		})
-	}
-}
-
-func TestExternalRoutineEvalAcceptsAlignedJoinBatches(t *testing.T) {
-	first := batch.NewWithSize(0)
-	first.SetRowCount(1)
-	second := batch.NewWithSize(0)
-	second.SetRowCount(1)
-
-	rows, err := externalRoutineRowCount("SCALAR", []*batch.Batch{first, second})
-	require.NoError(t, err)
-	require.Equal(t, 1, rows)
-
-	second.SetRowCount(2)
-	rows, err = externalRoutineRowCount("SCALAR", []*batch.Batch{first, second})
-	require.Zero(t, rows)
-	require.ErrorContains(t, err, "expected 1 for the logical row domain")
-}
-
-func TestExternalRoutineEvalRejectsMissingReturnDescriptor(t *testing.T) {
+func TestRoutineCallEvalRejectsMissingReturnDescriptor(t *testing.T) {
 	call := testExternalRoutineCall(t, "SCALAR", udf.NullCallHandler)
 	call.ReturnType = planpb.Type{}
 
@@ -404,7 +338,7 @@ func TestExternalRoutineEvalRejectsMissingReturnDescriptor(t *testing.T) {
 	})
 }
 
-func TestExternalRoutineEvalRejectsUnsupportedTypeBeforeResultAllocation(t *testing.T) {
+func TestRoutineCallEvalRejectsUnsupportedTypeBeforeResultAllocation(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	defer proc.Free()
 
@@ -414,14 +348,14 @@ func TestExternalRoutineEvalRejectsUnsupportedTypeBeforeResultAllocation(t *test
 	defer input.Free(proc.Mp())
 
 	require.NotPanics(t, func() {
-		_, err := newExternalRoutineEval(proc, call, []ExpressionExecutor{
-			&externalRoutineTestExecutor{vector: input},
+		_, err := newTestRoutineEval(proc, routineValues{}, call, []ExpressionExecutor{
+			&routineCallTestExecutor{vector: input},
 		}, nil)
 		require.ErrorContains(t, err, "typed Python return descriptor is unsupported")
 	})
 }
 
-func TestExternalRoutineEvalRejectsExecutionContextInPlan(t *testing.T) {
+func TestRoutineCallEvalRejectsExecutionContextInPlan(t *testing.T) {
 	call := testExternalRoutineCall(t, "SCALAR", udf.NullCallHandler)
 	call.Context = map[string]string{"current_user": "attacker"}
 
@@ -429,34 +363,16 @@ func TestExternalRoutineEvalRejectsExecutionContextInPlan(t *testing.T) {
 	require.ErrorContains(t, err, "contains execution context")
 }
 
-func TestExternalRoutineEvalRejectsAccountBeforeEvaluatingParameters(t *testing.T) {
+func TestRoutineCallEvalRejectsAccountBeforeEvaluatingParameters(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	defer proc.Free()
-	proc.SetQueryId("account-boundary-query")
-	proc.GetSessionInfo().TimeZone = time.FixedZone("FixedZone", 8*60*60)
-	proc.Base.StmtProfile = &process.StmtProfile{}
-	proc.GetStmtProfile().SetQueryStart(time.Date(2026, 9, 10, 1, 2, 3, 4000, time.UTC))
-
-	input := vector.NewVec(types.T_int64.ToType(), proc.Mp())
-	defer input.Free(proc.Mp())
-	require.NoError(t, vector.AppendFixed(input, int64(1), false, proc.Mp()))
-	seen := 0
 	call := testExternalRoutineCall(t, "SCALAR", udf.NullCallHandler)
 	call.FunctionRef.AccountId = 99
-	evaluator, err := newExternalRoutineEval(proc, call, []ExpressionExecutor{
-		&externalRoutineTestExecutor{vector: input, evalSeen: &seen},
-	}, nil)
-	require.NoError(t, err)
-	defer evaluator.Free()
-
-	inputBatch := batch.NewWithSize(0)
-	inputBatch.SetRowCount(1)
-	_, err = evaluator.Eval(proc, []*batch.Batch{inputBatch}, boolSelection([]bool{true}))
+	_, err := newTestRoutineEval(proc, routineValues{}, call, nil, nil)
 	require.ErrorContains(t, err, "FunctionRef account does not match")
-	require.Zero(t, seen)
 }
 
-func TestMaskedNestedExternalRoutineIsCompactedBeforeOuterEval(t *testing.T) {
+func TestMaskedNestedRoutineCallIsCompactedBeforeOuterEval(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	defer proc.Free()
 	proc.SetQueryId("nested-runtime-query")
@@ -476,10 +392,10 @@ func TestMaskedNestedExternalRoutineIsCompactedBeforeOuterEval(t *testing.T) {
 	inputBatch.SetRowCount(3)
 	defer inputBatch.Clean(proc.Mp())
 
-	runtime := &externalRoutineCaptureRuntime{}
+	runtime := &routineCallCaptureRuntime{}
 	proc.Base.UdfService = runtime
-	external, err := newExternalRoutineEval(proc, testExternalRoutineCall(t, "SCALAR", udf.NullCallHandler), []ExpressionExecutor{
-		&externalRoutineTestExecutor{vector: input},
+	external, err := newTestRoutineEval(proc, routineValues{}, testExternalRoutineCall(t, "SCALAR", udf.NullCallHandler), []ExpressionExecutor{
+		&ColumnExpressionExecutor{typ: types.T_int64.ToType()},
 	}, nil)
 	require.NoError(t, err)
 
@@ -659,19 +575,19 @@ func testExternalRoutineCall(t *testing.T, mode, nullPolicy string) *planpb.Rout
 	return call
 }
 
-func TestExternalRoutineEvalRejectsSourceInExecutablePlan(t *testing.T) {
+func TestRoutineCallEvalRejectsSourceInExecutablePlan(t *testing.T) {
 	call := testExternalRoutineCall(t, python.ModeScalar, udf.NullCallHandler)
 	call.GetPython().Source = "def add(ctx, value): return value + 1"
 	require.ErrorContains(t, validateRoutineCall(call), "plan contains source")
 }
 
-func TestExternalRoutineEvalRequiresCanonicalLanguage(t *testing.T) {
+func TestRoutineCallEvalRequiresCanonicalLanguage(t *testing.T) {
 	call := testExternalRoutineCall(t, python.ModeScalar, udf.NullCallHandler)
 	call.Language = "PYTHON"
 	require.ErrorContains(t, validateRoutineCall(call), "unsupported typed routine call contract")
 }
 
-func TestExternalRoutineEvalRejectsSuccessfulRuntimeWithoutResultRows(t *testing.T) {
+func TestRoutineCallEvalRejectsSuccessfulRuntimeWithoutResultRows(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	defer proc.Free()
 	proc.SetQueryId("missing-result-query")
@@ -685,11 +601,9 @@ func TestExternalRoutineEvalRejectsSuccessfulRuntimeWithoutResultRows(t *testing
 	require.NoError(t, vector.AppendFixed(input, int64(10), false, proc.Mp()))
 	bat := batch.NewWithSize(0)
 	bat.SetRowCount(1)
-	proc.Base.UdfService = &externalRoutineEmptySuccessRuntime{}
-	evaluator, err := newExternalRoutineEval(
-		proc,
-		testExternalRoutineCall(t, python.ModeScalar, udf.NullCallHandler),
-		[]ExpressionExecutor{&externalRoutineTestExecutor{vector: input}},
+	proc.Base.UdfService = &routineCallEmptySuccessRuntime{}
+	evaluator, err := newTestRoutineEval(proc, routineValues{}, testExternalRoutineCall(t, python.ModeScalar, udf.NullCallHandler),
+		[]ExpressionExecutor{&routineCallTestExecutor{vector: input}},
 		nil,
 	)
 	require.NoError(t, err)
@@ -699,7 +613,7 @@ func TestExternalRoutineEvalRejectsSuccessfulRuntimeWithoutResultRows(t *testing
 	require.ErrorContains(t, err, "runtime produced 0 result rows, expected 1")
 }
 
-func TestExternalRoutineEvalPropagatesParameterAndRuntimeFailures(t *testing.T) {
+func TestRoutineCallEvalPropagatesParameterAndRuntimeFailures(t *testing.T) {
 	for _, tc := range []struct {
 		name             string
 		parameterFailure bool
@@ -721,14 +635,13 @@ func TestExternalRoutineEvalPropagatesParameterAndRuntimeFailures(t *testing.T) 
 			input := vector.NewVec(types.T_int64.ToType(), proc.Mp())
 			defer input.Free(proc.Mp())
 			require.NoError(t, vector.AppendFixed(input, int64(10), false, proc.Mp()))
-			parameter := &externalRoutineTestExecutor{vector: input}
+			parameter := &routineCallTestExecutor{vector: input}
 			if tc.parameterFailure {
 				parameter.err = errors.New(tc.want)
 			} else if tc.runtimeFailure {
-				proc.Base.UdfService = &externalRoutineErrorRuntime{err: errors.New(tc.want)}
+				proc.Base.UdfService = &routineCallErrorRuntime{err: errors.New(tc.want)}
 			}
-			evaluator, err := newExternalRoutineEval(
-				proc, testExternalRoutineCall(t, python.ModeScalar, udf.NullCallHandler),
+			evaluator, err := newTestRoutineEval(proc, routineValues{}, testExternalRoutineCall(t, python.ModeScalar, udf.NullCallHandler),
 				[]ExpressionExecutor{parameter}, nil,
 			)
 			require.NoError(t, err)
@@ -741,7 +654,10 @@ func TestExternalRoutineEvalPropagatesParameterAndRuntimeFailures(t *testing.T) 
 	}
 }
 
-func TestExternalRoutineTransfersResultOwnership(t *testing.T) {
+// A call over every row returns the vector the runtime wrote, without a
+// copy, and EvalWithoutResultReusing hands that vector over: the next call
+// writes a new one.
+func TestRoutineCallResultIsTheRuntimeOutput(t *testing.T) {
 	for _, mode := range []string{"SCALAR", "VECTOR"} {
 		t.Run(mode, func(t *testing.T) {
 			proc := testutil.NewProcess(t)
@@ -757,29 +673,38 @@ func TestExternalRoutineTransfersResultOwnership(t *testing.T) {
 			require.NoError(t, vector.AppendFixed(input, int64(20), false, proc.Mp()))
 			bat := batch.NewWithSize(0)
 			bat.SetRowCount(2)
-			proc.Base.UdfService = &externalRoutineCaptureRuntime{}
-			evaluator, err := newExternalRoutineEval(proc, testExternalRoutineCall(t, mode, udf.NullCallHandler), []ExpressionExecutor{&externalRoutineTestExecutor{vector: input}}, nil)
+			runtime := &routineCallCaptureRuntime{}
+			proc.Base.UdfService = runtime
+			evaluator, err := newTestRoutineEval(proc, routineValues{}, testExternalRoutineCall(t, mode, udf.NullCallHandler), []ExpressionExecutor{&routineCallTestExecutor{vector: input}}, nil)
 			require.NoError(t, err)
-			defer evaluator.Free()
-			owned, err := evaluator.EvalWithoutResultReusing(proc, []*batch.Batch{bat}, boolSelection([]bool{true, false}))
+			// The executor is pooled: Free it exactly once, here or below.
+			freed := false
+			defer func() {
+				if !freed {
+					evaluator.Free()
+				}
+			}()
+
+			vec, err := evaluator.Eval(proc, []*batch.Batch{bat}, nil)
 			require.NoError(t, err)
-			// Only free when ownership actually moved, so the pre-fix counterexample
-			// reports the alias without double freeing the evaluator's vector.
-			if owned != evaluator.result.GetResultVector() {
-				defer owned.Free(proc.Mp())
-			}
-			require.NotSame(t, owned, evaluator.result.GetResultVector())
-			_, err = evaluator.Eval(proc, []*batch.Batch{bat}, nil)
+			require.Same(t, runtime.outputs[0], vec, "the result is the runtime's output")
+
+			owned, err := evaluator.EvalWithoutResultReusing(proc, []*batch.Batch{bat}, nil)
 			require.NoError(t, err)
+			defer owned.Free(proc.Mp())
+			require.Same(t, runtime.outputs[1], owned, "the runtime's output is handed over")
+
+			next, err := evaluator.Eval(proc, []*batch.Batch{bat}, nil)
+			require.NoError(t, err)
+			require.NotSame(t, owned, next)
 			evaluator.Free()
-			require.Equal(t, 2, owned.Length())
-			require.Equal(t, int64(11), vector.GetFixedAtNoTypeCheck[int64](owned, 0))
-			require.True(t, owned.IsNull(1))
+			freed = true
+			require.Equal(t, []int64{11, 21}, vector.MustFixedColNoTypeCheck[int64](owned))
 		})
 	}
 }
 
-func TestExternalRoutineRejectsDamagedDefinitionBeforeArguments(t *testing.T) {
+func TestRoutineCallRejectsDamagedDefinitionBeforeArguments(t *testing.T) {
 	for _, damage := range []string{"precision", "fingerprint", "argument-type"} {
 		t.Run(damage, func(t *testing.T) {
 			call := testExternalRoutineCall(t, "SCALAR", udf.NullCallHandler)
@@ -831,44 +756,36 @@ func TestValidateRoutineCallRejectsIncompleteTypedContracts(t *testing.T) {
 	}
 }
 
-func TestValidateExternalRoutineInputsChecksRowAndTypeContracts(t *testing.T) {
+func TestValidateRoutineInputsChecksTypeContracts(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	defer proc.Free()
 	int64Rows := vector.NewVec(types.T_int64.ToType(), proc.Mp())
 	defer int64Rows.Free(proc.Mp())
 	require.NoError(t, vector.AppendFixed(int64Rows, int64(1), false, proc.Mp()))
 	require.NoError(t, vector.AppendFixed(int64Rows, int64(2), false, proc.Mp()))
-	shortRows := vector.NewVec(types.T_int64.ToType(), proc.Mp())
-	defer shortRows.Free(proc.Mp())
-	require.NoError(t, vector.AppendFixed(shortRows, int64(1), false, proc.Mp()))
 	int32Rows := vector.NewVec(types.T_int32.ToType(), proc.Mp())
 	defer int32Rows.Free(proc.Mp())
 	require.NoError(t, vector.AppendFixed(int32Rows, int32(1), false, proc.Mp()))
 	require.NoError(t, vector.AppendFixed(int32Rows, int32(2), false, proc.Mp()))
-	emptyRows := vector.NewVec(types.T_int64.ToType(), proc.Mp())
-	defer emptyRows.Free(proc.Mp())
 
 	for _, tc := range []struct {
 		name    string
 		inputs  []*vector.Vector
-		rows    int
 		mutate  func(*planpb.RoutineCall)
 		wantErr string
 	}{
-		{name: "valid aligned input", inputs: []*vector.Vector{int64Rows}, rows: 2},
-		{name: "argument count mismatch", inputs: nil, rows: 2, wantErr: "evaluated input count 0"},
-		{name: "missing input vector", inputs: []*vector.Vector{nil}, rows: 1, wantErr: "has no type"},
-		{name: "empty input vector", inputs: []*vector.Vector{emptyRows}, rows: 1, wantErr: "has 0 rows"},
-		{name: "short non-constant input", inputs: []*vector.Vector{shortRows}, rows: 2, wantErr: "expected at least 2"},
-		{name: "physical SQL type mismatch", inputs: []*vector.Vector{int32Rows}, rows: 2, wantErr: "does not match the frozen descriptor"},
-		{name: "unsupported frozen descriptor", inputs: []*vector.Vector{int64Rows}, rows: 2, mutate: func(call *planpb.RoutineCall) { call.ArgumentTypes[0].Id = int32(types.T_enum) }, wantErr: "invalid argument descriptor 0"},
+		{name: "valid aligned input", inputs: []*vector.Vector{int64Rows}},
+		{name: "argument count mismatch", inputs: nil, wantErr: "evaluated input count 0"},
+		{name: "missing input vector", inputs: []*vector.Vector{nil}, wantErr: "has no type"},
+		{name: "physical SQL type mismatch", inputs: []*vector.Vector{int32Rows}, wantErr: "does not match the frozen descriptor"},
+		{name: "unsupported frozen descriptor", inputs: []*vector.Vector{int64Rows}, mutate: func(call *planpb.RoutineCall) { call.ArgumentTypes[0].Id = int32(types.T_enum) }, wantErr: "invalid argument descriptor 0"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			call := testExternalRoutineCall(t, python.ModeScalar, udf.NullCallHandler)
 			if tc.mutate != nil {
 				tc.mutate(call)
 			}
-			err := validateExternalRoutineInputs(tc.inputs, call, tc.rows)
+			err := validateRoutineInputs(tc.inputs, call)
 			if tc.wantErr == "" {
 				require.NoError(t, err)
 				return
@@ -878,7 +795,7 @@ func TestValidateExternalRoutineInputsChecksRowAndTypeContracts(t *testing.T) {
 	}
 }
 
-func TestExternalRoutineSkipsArgumentsForEmptySelection(t *testing.T) {
+func TestRoutineCallSkipsArgumentsForEmptySelection(t *testing.T) {
 	for _, mode := range []string{"SCALAR", "VECTOR"} {
 		t.Run(mode, func(t *testing.T) {
 			proc := testutil.NewProcess(t)
@@ -887,7 +804,7 @@ func TestExternalRoutineSkipsArgumentsForEmptySelection(t *testing.T) {
 			defer input.Free(proc.Mp())
 			require.NoError(t, vector.AppendFixed(input, int64(1), false, proc.Mp()))
 			seen := 0
-			evaluator, err := newExternalRoutineEval(proc, testExternalRoutineCall(t, mode, udf.NullCallHandler), []ExpressionExecutor{&externalRoutineTestExecutor{vector: input, evalSeen: &seen}}, nil)
+			evaluator, err := newTestRoutineEval(proc, routineValues{}, testExternalRoutineCall(t, mode, udf.NullCallHandler), []ExpressionExecutor{&routineCallTestExecutor{vector: input, evalSeen: &seen}}, nil)
 			require.NoError(t, err)
 			defer evaluator.Free()
 			bat := batch.NewWithSize(0)
@@ -900,28 +817,26 @@ func TestExternalRoutineSkipsArgumentsForEmptySelection(t *testing.T) {
 	}
 }
 
-func TestExternalRoutineEvalRenewsExpiringGroup(t *testing.T) {
-	e := &ExternalRoutineEval{}
+func TestRoutineCallEvalRenewsExpiringGroup(t *testing.T) {
+	r := &routineCall{statementID: "statement", context: make(map[string]string)}
 	now := protocol.GroupNow()
-	first := make(map[string]string)
-	require.NoError(t, e.attachInvocationGroupAt(first, "statement", now))
-	second := make(map[string]string)
-	require.NoError(t, e.attachInvocationGroupAt(second, "statement", now.Add(time.Minute)))
-	require.Equal(t, first["group_id"], second["group_id"])
-	require.Equal(t, "2", second["group_epoch"])
-	renewed := make(map[string]string)
-	require.NoError(t, e.attachInvocationGroupAt(renewed, "statement", now.Add(6*time.Minute)))
-	require.NotEqual(t, first["group_id"], renewed["group_id"])
-	require.Equal(t, "1", renewed["group_epoch"])
-	missing := make(map[string]string)
-	require.NoError(t, e.attachInvocationGroupAt(missing, "", now))
-	require.NotEqual(t, renewed["group_id"], missing["group_id"])
-	require.Equal(t, "1", missing["group_epoch"])
-	_, err := protocol.GroupIdentityDeadline(missing["group_id"])
+	require.NoError(t, r.nextEpoch(now))
+	first := r.context["group_id"]
+	require.Equal(t, "1", r.context["group_epoch"])
+	require.NoError(t, r.nextEpoch(now.Add(time.Minute)))
+	require.Equal(t, first, r.context["group_id"])
+	require.Equal(t, "2", r.context["group_epoch"])
+	require.NoError(t, r.nextEpoch(now.Add(6*time.Minute)))
+	renewed := r.context["group_id"]
+	require.NotEqual(t, first, renewed)
+	require.Equal(t, "1", r.context["group_epoch"])
+	// a call without a statement id gets a group of its own
+	r.statementID = ""
+	require.NoError(t, r.nextEpoch(now))
+	require.NotEqual(t, renewed, r.context["group_id"])
+	require.Equal(t, "1", r.context["group_epoch"])
+	_, err := protocol.GroupIdentityDeadline(r.context["group_id"])
 	require.NoError(t, err)
-	different := make(map[string]string)
-	require.NoError(t, e.attachInvocationGroupAt(different, "different", now))
-	require.NotEqual(t, renewed["group_id"], different["group_id"])
 }
 
 // testMultiValueRoutineCall is a call of value k (1-based) of a Python routine
@@ -968,7 +883,7 @@ func testMultiValueRoutineCall(t *testing.T, k int) (*planpb.RoutineCall, *planp
 	return call, f
 }
 
-func TestExternalRoutineValueCall(t *testing.T) {
+func TestRoutineCallValueCall(t *testing.T) {
 	for _, k := range []int{1, 2} {
 		call, f := testMultiValueRoutineCall(t, k)
 		values := routineValuesOf(f)
@@ -989,10 +904,116 @@ func TestExternalRoutineValueCall(t *testing.T) {
 
 	proc := testutil.NewProcess(t)
 	call, f = testMultiValueRoutineCall(t, 2)
-	evaluator, err := newExternalRoutineValueEval(proc, call, routineValuesOf(f), []ExpressionExecutor{
-		&externalRoutineTestExecutor{vector: vector.NewVec(types.T_int64.ToType(), proc.Mp())},
+	evaluator, err := newTestRoutineEval(proc, routineValuesOf(f), call, []ExpressionExecutor{
+		&routineCallTestExecutor{vector: vector.NewVec(types.T_int64.ToType(), proc.Mp())},
 	}, nil)
 	require.NoError(t, err)
 	require.Equal(t, types.T_varchar, evaluator.resultType.Oid)
 	evaluator.Free()
+}
+
+// A STRICT routine sees only the selected rows whose arguments are all
+// non-NULL, in order, across word boundaries; the other rows are NULL.
+func TestRoutineCallSkipsNullRows(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	proc.SetQueryId("strict-rows")
+	proc.GetSessionInfo().TimeZone = time.UTC
+	proc.GetSessionInfo().User = "root"
+	proc.Base.StmtProfile = &process.StmtProfile{}
+	proc.GetStmtProfile().SetQueryStart(time.Date(2026, 9, 14, 0, 0, 0, 0, time.UTC))
+	runtime := &routineCallCaptureRuntime{}
+	proc.Base.UdfService = runtime
+
+	const rows = 130
+	values := make([]int64, rows)
+	for i := range values {
+		values[i] = int64(i)
+	}
+	nullRows := []uint64{0, 63, 64, 129}
+	input := batch.NewWithSize(1)
+	input.Vecs[0] = testutil.MakeInt64Vector(values, nullRows, proc.Mp())
+	input.SetRowCount(rows)
+	defer input.Clean(proc.Mp())
+
+	evaluator, err := newTestRoutineEval(proc, routineValues{}, testExternalRoutineCall(t, "VECTOR", udf.NullReturnNull),
+		[]ExpressionExecutor{&ColumnExpressionExecutor{typ: types.T_int64.ToType()}}, nil)
+	require.NoError(t, err)
+	defer evaluator.Free()
+
+	unselected := map[int]bool{5: true, 70: true, 128: true}
+	selection := make([]bool, rows)
+	for i := range selection {
+		selection[i] = !unselected[i]
+	}
+	isNullRow := func(i int) bool {
+		for _, n := range nullRows {
+			if int(n) == i {
+				return true
+			}
+		}
+		return false
+	}
+	for _, tc := range []struct {
+		name string
+		sel  *bitmap.Bitmap
+	}{{"every row", nil}, {"a selection", boolSelection(selection)}} {
+		t.Run(tc.name, func(t *testing.T) {
+			runtime.invocations = runtime.invocations[:0]
+			result, err := evaluator.Eval(proc, []*batch.Batch{input}, tc.sel)
+			require.NoError(t, err)
+			require.Len(t, runtime.invocations, 1)
+			var want []int64
+			for i := 0; i < rows; i++ {
+				called := !isNullRow(i) && (tc.sel == nil || selection[i])
+				if called {
+					want = append(want, int64(i))
+					require.False(t, result.IsNull(uint64(i)), "row %d", i)
+					require.Equal(t, int64(i+1), vector.GetFixedAtNoTypeCheck[int64](result, i))
+				} else {
+					require.True(t, result.IsNull(uint64(i)), "row %d", i)
+				}
+			}
+			seen := runtime.invocations[0].Inputs[0]
+			require.Equal(t, len(want), runtime.invocations[0].Length)
+			require.Equal(t, want, vector.MustFixedColNoTypeCheck[int64](seen)[:len(want)])
+			require.False(t, seen.GetNulls().Any(), "no NULL reaches the runtime")
+		})
+	}
+
+	// No NULL argument: every row reaches the runtime and the result is its
+	// output, without a copy.
+	full := batch.NewWithSize(1)
+	full.Vecs[0] = testutil.MakeInt64Vector(values, nil, proc.Mp())
+	full.SetRowCount(rows)
+	defer full.Clean(proc.Mp())
+	runtime.invocations, runtime.outputs = runtime.invocations[:0], runtime.outputs[:0]
+	result, err := evaluator.Eval(proc, []*batch.Batch{full}, nil)
+	require.NoError(t, err)
+	require.Equal(t, rows, runtime.invocations[0].Length)
+	require.Same(t, runtime.outputs[0], result)
+
+	// A constant NULL argument: no call, every row NULL.
+	constNull := batch.NewWithSize(1)
+	constNull.Vecs[0] = vector.NewConstNull(types.T_int64.ToType(), rows, proc.Mp())
+	constNull.SetRowCount(rows)
+	defer constNull.Clean(proc.Mp())
+	runtime.invocations = runtime.invocations[:0]
+	result, err = evaluator.Eval(proc, []*batch.Batch{constNull}, nil)
+	require.NoError(t, err)
+	require.Empty(t, runtime.invocations)
+	require.Equal(t, rows, result.Length())
+	for i := 0; i < rows; i++ {
+		require.True(t, result.IsNull(uint64(i)))
+	}
+
+	// A routine called on NULL input sees them.
+	callsNull, err := newTestRoutineEval(proc, routineValues{}, testExternalRoutineCall(t, "VECTOR", udf.NullCallHandler),
+		[]ExpressionExecutor{&ColumnExpressionExecutor{typ: types.T_int64.ToType()}}, nil)
+	require.NoError(t, err)
+	defer callsNull.Free()
+	runtime.invocations = runtime.invocations[:0]
+	_, err = callsNull.Eval(proc, []*batch.Batch{input}, nil)
+	require.NoError(t, err)
+	require.Equal(t, rows, runtime.invocations[0].Length)
 }

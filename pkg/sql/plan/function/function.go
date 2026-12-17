@@ -1592,7 +1592,7 @@ func (ov *overload) GetExecuteMethod() (
 }
 
 // Execution is how an executor runs one bound call. Output is set only for
-// an overload that calls an xcall.Callable (see CallableOp.Output).
+// a call that runs an xcall.Callable (see CallableOp.Output).
 type Execution struct {
 	Eval     executeLogicOfOverload
 	Reset    executeResetOfOverload
@@ -1601,8 +1601,16 @@ type Execution struct {
 	Output   func(parameters []*vector.Vector, proc *process.Process, length int) (*vector.Vector, error)
 	// Strict: a NULL argument makes the row's result NULL. The executor
 	// answers a batch with a constant NULL argument without the call; the
-	// call handles the NULL rows of its other arguments.
+	// call handles the NULL rows of its other arguments, unless SkipNullRows.
 	Strict bool
+	// SkipNullRows: a row with a NULL argument is not passed to the call and
+	// its result is NULL (a STRICT routine whose runtime does not see NULLs).
+	// It implies Strict.
+	SkipNullRows bool
+	// Detach, when set, hands the vector Output last returned to the caller,
+	// which then owns it; the callable makes a new one for its next call. It
+	// lets the executor give the output away without a copy.
+	Detach func() *vector.Vector
 }
 
 // GetPlanExecution is GetPlanExecuteMethod, with the callable output of an
