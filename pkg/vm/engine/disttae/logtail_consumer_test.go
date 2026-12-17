@@ -950,9 +950,10 @@ func TestRoutineControllerSendMethods(t *testing.T) {
 			}
 		}()
 
+		peer := &service.LogtailClient{}
 		// Call sendUnSubscribeResponse multiple times
 		for i := 0; i < 3; i++ {
-			rc.sendUnSubscribeResponse(&logtail.UnSubscribeResponse{}, time.Now())
+			rc.sendUnSubscribeResponse(&logtail.UnSubscribeResponse{}, time.Now(), peer)
 		}
 
 		// Verify that commands were added to the channel
@@ -962,6 +963,7 @@ func TestRoutineControllerSendMethods(t *testing.T) {
 		for i := 0; i < 3; i++ {
 			cmd := <-rc.signalChan
 			assert.IsType(t, &cmdToConsumeUnSub{}, cmd)
+			assert.Same(t, peer, cmd.(*cmdToConsumeUnSub).client)
 		}
 	})
 
@@ -3391,8 +3393,9 @@ func TestCanceledSubscribeWaitAfterResponseMarksOriginalAttempt(t *testing.T) {
 
 func TestDeferredUnsubscribeStaysOnOriginalClient(t *testing.T) {
 	const dbID, tableID = uint64(1000), uint64(100)
-	var c PushClient
-	c.eng = &Engine{partitions: make(map[[2]uint64]*logtailreplay.Partition), globalStats: &GlobalStats{}}
+	e := &Engine{partitions: make(map[[2]uint64]*logtailreplay.Partition), globalStats: &GlobalStats{}}
+	c := &e.pClient
+	c.eng = e
 	c.subscribed.eng = c.eng
 	c.subscribed.m = map[uint64]*subEntry{tableID: {dbID: dbID, state: SubRspReceived, retrySubscribe: true}}
 	c.subscriber = newLogTailSubscriber()
@@ -3424,9 +3427,11 @@ func TestDeferredUnsubscribeStaysOnOriginalClient(t *testing.T) {
 	r := <-done
 	require.NoError(t, r.err)
 	require.Equal(t, Unsubscribing, r.state)
-	c.subscribed.setTableUnsubscribeFromClient(dbID, tableID, oldClient)
+	oldAck := &cmdToConsumeUnSub{log: &logtail.UnSubscribeResponse{Table: &api.TableID{DbId: dbID, TbId: tableID}}, client: oldClient}
+	require.NoError(t, oldAck.action(context.Background(), e, nil))
 	require.Same(t, replacement, c.subscribed.m[tableID])
-	c.subscribed.setTableUnsubscribeFromClient(dbID, tableID, newClient)
+	newAck := &cmdToConsumeUnSub{log: &logtail.UnSubscribeResponse{Table: &api.TableID{DbId: dbID, TbId: tableID}}, client: newClient}
+	require.NoError(t, newAck.action(context.Background(), e, nil))
 	require.NotContains(t, c.subscribed.m, tableID)
 }
 
