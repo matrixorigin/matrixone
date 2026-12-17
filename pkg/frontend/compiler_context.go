@@ -58,6 +58,7 @@ type TxnCompilerContext struct {
 	dbOfView, nameOfView string
 	sub                  *plan.SubscriptionMeta
 	snapshot             *plan2.Snapshot
+	restoreRoutineLookup bool
 	views                []string
 	//for support explain analyze
 	tcw     ComputationWrapper
@@ -737,12 +738,38 @@ func (tcc *TxnCompilerContext) ResolveUdf(name string, args []*plan.Expr) (udf *
 		return nil, err
 	}
 
-	bh := ses.GetBackgroundExec(ctx)
+	// Restore discovers view dependencies at the historical point and then
+	// binds the recreated view against the uncommitted routine catalog.
+	readTable := "mo_catalog.mo_user_defined_function"
+	historicalAt := ""
+	mode := "sql_mode"
+	level, _ := ctx.Value(tree.CloneLevelCtxKey{}).(tree.CloneLevelType)
+	var bh BackgroundExec
+	shared := level == tree.RestoreCloneLevelDatabase
+	if tcc.restoreRoutineLookup {
+		if snapshot := tcc.GetSnapshot(); snapshot != nil && snapshot.TS != nil {
+			historicalAt = moTimestampSQL(*snapshot.TS)
+			readTable += historicalAt
+			if snapshot.Tenant != nil {
+				ctx = defines.AttachAccountId(ctx, snapshot.Tenant.TenantID)
+			}
+		}
+	} else if shared {
+		bh = ses.GetShareTxnBackgroundExec(ctx, false)
+	}
+	if bh == nil {
+		shared = false
+		bh = ses.GetBackgroundExec(ctx)
+	}
 	defer bh.Close()
 
-	err = bh.Exec(ctx, "begin;")
+	if !shared {
+		err = bh.Exec(ctx, "begin;")
+	}
 	defer func() {
-		err = finishTxn(ctx, bh, err)
+		if !shared {
+			err = finishTxn(ctx, bh, err)
+		}
 		if execResultArrayHasData(erArray) {
 			if matchNum < 1 {
 				err = errors.Join(err, moerr.NewInvalidInput(ctx, fmt.Sprintf("No matching function for call to %s(%s)", name, argTypeStr)))
@@ -755,7 +782,20 @@ func (tcc *TxnCompilerContext) ResolveUdf(name string, args []*plan.Expr) (udf *
 		return nil, err
 	}
 
-	sql = fmt.Sprintf(`select args, body, language, rettype, db, modified_time, sql_mode from mo_catalog.mo_user_defined_function where name = "%s" and db = "%s";`, name, tcc.DefaultDatabase())
+	if historicalAt != "" {
+		account, accountErr := defines.GetAccountId(ctx)
+		if accountErr != nil {
+			return nil, accountErr
+		}
+		mode, err = databaseRoutineHistoricalSQLMode(ctx, bh, historicalAt, "mo_user_defined_function", account)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	sql = fmt.Sprintf("select args, body, language, rettype, db, modified_time, %s from %s where name = %s and db = %s;",
+		mode, readTable, quoteSQLStringLiteral(name), quoteSQLStringLiteral(tcc.DefaultDatabase()))
+
 	bh.ClearExecResultSet()
 	err = bh.Exec(ctx, sql)
 	if err != nil {

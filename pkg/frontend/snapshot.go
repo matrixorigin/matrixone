@@ -1296,6 +1296,13 @@ func restoreToDatabaseOrTable(
 		}
 	}
 
+	level, _ := ctx.Value(tree.CloneLevelCtxKey{}).(tree.CloneLevelType)
+	if !restoreToTbl && level == tree.RestoreCloneLevelDatabase && restoreAccount == toAccountId {
+		if err = restoreDatabaseRoutineCatalogs(toCtx, bh, dbName, snapshotTs, toAccountId); err != nil {
+			return err
+		}
+	}
+
 	tempSnap := &plan.Snapshot{
 		TS:     &timestamp.Timestamp{PhysicalTime: snapshotTs},
 		Tenant: &plan.SnapshotTenant{TenantID: restoreAccount},
@@ -1591,6 +1598,13 @@ func sortedViewInfos(
 		return nil, nil
 	}
 	compCtx := ses.GetTxnCompileCtx()
+	level, _ := ctx.Value(tree.CloneLevelCtxKey{}).(tree.CloneLevelType)
+	if level == tree.RestoreCloneLevelDatabase {
+		oldLookup := compCtx.restoreRoutineLookup
+		compCtx.restoreRoutineLookup = true
+		defer func() { compCtx.restoreRoutineLookup = oldLookup }()
+	}
+
 	if snapshot != nil {
 		oldSnapshot = compCtx.GetSnapshot()
 		compCtx.SetSnapshot(snapshot)
