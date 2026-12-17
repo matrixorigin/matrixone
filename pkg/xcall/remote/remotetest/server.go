@@ -260,7 +260,7 @@ func (s *Server) validateDefinition(raw []byte) ([]byte, error) {
 		return nil, err
 	}
 	if request.ProtocolVersion != protocol.Version || request.Language != LanguageName || request.Artifact == "" {
-		return nil, fmt.Errorf("invalid definition validation request")
+		return nil, udferr.Newf("invalid definition validation request")
 	}
 	response := map[string]string{"status": "OK", "definition_fingerprint": request.DefinitionFingerprint}
 	if _, err := parseRoutine(request.Definition, len(request.Args), len(request.Returns)); err != nil {
@@ -275,13 +275,13 @@ func (s *Server) acknowledge(kind string, raw []byte) ([]byte, error) {
 		return nil, err
 	}
 	if control.Kind != kind {
-		return nil, fmt.Errorf("action %s carries a %s control", kind, control.Kind)
+		return nil, udferr.Newf("action %s carries a %s control", kind, control.Kind)
 	}
 	s.mu.Lock()
 	inv := s.invocations[control.Tuple]
 	s.mu.Unlock()
 	if inv == nil {
-		return nil, fmt.Errorf("unknown invocation")
+		return nil, udferr.Newf("unknown invocation")
 	}
 	ack := protocol.Control{Kind: "Ack", Tuple: control.Tuple, Status: "OK"}
 	if kind == "AcknowledgeResults" {
@@ -289,7 +289,7 @@ func (s *Server) acknowledge(kind string, raw []byte) ([]byte, error) {
 		select {
 		case inv.results <- control.AckSequence:
 		default:
-			return nil, fmt.Errorf("unexpected result acknowledgement %d", control.AckSequence)
+			return nil, udferr.Newf("unexpected result acknowledgement %d", control.AckSequence)
 		}
 	} else {
 		ack.FinishID = control.FinishID
@@ -338,19 +338,19 @@ func parseRoutine(raw json.RawMessage, args, returns int) (routine, error) {
 		Op string `json:"op"`
 	}
 	if err := json.UnmarshalStrict(raw, &definition); err != nil {
-		return routine{}, fmt.Errorf("invalid definition: %v", err)
+		return routine{}, udferr.Newf("invalid definition: %v", err)
 	}
 	if args != 1 {
-		return routine{}, fmt.Errorf("a test routine takes one argument, not %d", args)
+		return routine{}, udferr.Newf("a test routine takes one argument, not %d", args)
 	}
 	switch definition.Op {
 	case "echo", "fail":
 	case "pair":
 		if returns != 2 {
-			return routine{}, fmt.Errorf("pair returns 2 values, not %d", returns)
+			return routine{}, udferr.Newf("pair returns 2 values, not %d", returns)
 		}
 	default:
-		return routine{}, fmt.Errorf("unknown op %q", definition.Op)
+		return routine{}, udferr.Newf("unknown op %q", definition.Op)
 	}
 	return routine{op: definition.Op}, nil
 }
@@ -358,7 +358,7 @@ func parseRoutine(raw json.RawMessage, args, returns int) (routine, error) {
 // values are the values of the routine for one argument column.
 func (r routine) values(x *array.Int64) ([]arrow.Array, error) {
 	if r.op == "fail" {
-		return nil, fmt.Errorf("USER_CODE: the routine failed")
+		return nil, udferr.Newf("USER_CODE: the routine failed")
 	}
 	build := func(f func(int64) int64) arrow.Array {
 		builder := array.NewInt64Builder(memory.NewGoAllocator())
