@@ -25,8 +25,42 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// pageCacheAdvise advises the kernel to drop the page cache of [offset, offset+length) of
-// fd, or from offset to the end when length is 0. Tests replace it.
+// Page-cache advice (FADV_DONTNEED) drops the cached pages of a file a read or a write is
+// done with. The call can block in the kernel (lru_add_drain_all drains the per-CPU LRU
+// caches of every CPU under a global mutex), so the advice is queued for one background
+// goroutine and the caller returns at once. Queued advice holds no descriptor: it names
+// the file by path, device, inode, size and modification time, and the goroutine gives it
+// only if the path still names that file. Advice that finds the queue full is dropped.
+
+// pageCacheAdviceMax is the most advice queued.
+const pageCacheAdviceMax = 64
+
+// pageCacheAdvice is queued advice for the bytes [offset, offset+length) of the file at
+// path that id identifies, or from offset to its end when length is 0.
+type pageCacheAdvice struct {
+	path           string
+	id             pageCacheFileID
+	offset, length int64
+}
+
+// pageCacheFileID identifies a file: a file that reuses the inode of a removed one differs
+// in size or modification time.
+type pageCacheFileID struct {
+	dev, ino                  uint64
+	size, mtimeSec, mtimeNsec int64
+}
+
+func pageCacheFileIDOf(st *syscall.Stat_t) pageCacheFileID {
+	return pageCacheFileID{dev: uint64(st.Dev), ino: st.Ino, size: st.Size,
+		mtimeSec: int64(st.Mtim.Sec), mtimeNsec: int64(st.Mtim.Nsec)}
+}
+
+var pageCacheAdviceQueue struct {
+	once sync.Once
+	ch   chan pageCacheAdvice
+}
+
+// pageCacheAdvise gives the advice for fd. Tests replace it.
 var pageCacheAdvise atomic.Pointer[func(fd int, offset, length int64)]
 
 func init() {
@@ -36,75 +70,70 @@ func init() {
 	pageCacheAdvise.Store(&advise)
 }
 
-// pageCacheDropsMax is the most page-cache advice queued for the background goroutine;
-// advice that finds the queue full is dropped.
-const pageCacheDropsMax = 64
-
-// pageCacheDrop is a page-cache advice for the file at path whose device and inode are
-// dev and ino.
-type pageCacheDrop struct {
-	path           string
-	dev, ino       uint64
-	offset, length int64
-}
-
-var pageCacheDrops struct {
-	once sync.Once
-	ch   chan pageCacheDrop
-}
-
-// fadviseDontNeed is fadviseDontNeedPath for the path file was opened at.
+// fadviseDontNeed queues the advice for the bytes of file, open at the path it was
+// opened at.
 func fadviseDontNeed(file *os.File, offset int64, length int64) {
-	if file == nil {
+	if file == nil || pageCacheAdviceFull() {
 		return
 	}
-	info, err := file.Stat()
-	if err != nil {
-		return
+	if info, err := file.Stat(); err == nil {
+		queuePageCacheAdvice(file.Name(), info, offset, length)
 	}
-	queuePageCacheDrop(file.Name(), info, offset, length)
 }
 
-// fadviseDontNeedPath queues the advice to drop the page cache of [offset,
-// offset+length) of the file at path, or from offset to the end when length is 0, for a
-// background goroutine, and returns: FADV_DONTNEED may block in the kernel
-// (lru_add_drain_all drains the per-CPU LRU caches of every CPU under a global mutex).
-// Queued advice holds no descriptor: the goroutine opens the file when it gives it, and
-// gives none when path no longer names the file it named when the advice was queued.
-func fadviseDontNeedPath(path string, offset int64, length int64) {
+// stagedFile returns the identity of the file a write staged at path, read before the
+// write publishes it, or nil when no advice can be queued.
+func stagedFile(path string) os.FileInfo {
+	if pageCacheAdviceFull() {
+		return nil
+	}
 	info, err := os.Stat(path)
 	if err != nil {
-		return
+		return nil
 	}
-	queuePageCacheDrop(path, info, offset, length)
+	return info
 }
 
-// queuePageCacheDrop queues the advice for the file at path that info describes.
-func queuePageCacheDrop(path string, info os.FileInfo, offset, length int64) {
+// fadviseDontNeedPublished queues the advice for the bytes of staged, the file stagedFile
+// returned, once the write has published it at path.
+func fadviseDontNeedPublished(path string, staged os.FileInfo, offset int64, length int64) {
+	if staged != nil {
+		queuePageCacheAdvice(path, staged, offset, length)
+	}
+}
+
+func pageCacheAdviceFull() bool {
+	q := &pageCacheAdviceQueue
+	q.once.Do(func() {
+		q.ch = make(chan pageCacheAdvice, pageCacheAdviceMax)
+		go givePageCacheAdvice(q.ch)
+	})
+	return len(q.ch) == cap(q.ch)
+}
+
+func queuePageCacheAdvice(path string, info os.FileInfo, offset, length int64) {
 	st, ok := info.Sys().(*syscall.Stat_t)
 	if !ok {
 		return
 	}
-	pageCacheDrops.once.Do(func() {
-		pageCacheDrops.ch = make(chan pageCacheDrop, pageCacheDropsMax)
-		go dropPageCaches(pageCacheDrops.ch)
-	})
 	select {
-	case pageCacheDrops.ch <- pageCacheDrop{path: path, dev: uint64(st.Dev), ino: st.Ino, offset: offset, length: length}:
+	case pageCacheAdviceQueue.ch <- pageCacheAdvice{path: path, id: pageCacheFileIDOf(st), offset: offset, length: length}:
 	default:
 	}
 }
 
-// dropPageCaches gives the advice queued on ch.
-func dropPageCaches(ch <-chan pageCacheDrop) {
-	for d := range ch {
-		fd, err := unix.Open(d.path, unix.O_RDONLY|unix.O_CLOEXEC, 0)
+// givePageCacheAdvice gives the advice queued on ch, each for the file its path names
+// when it is given, if that is the regular file it was queued for. The open does not block
+// on a FIFO at the path.
+func givePageCacheAdvice(ch <-chan pageCacheAdvice) {
+	for a := range ch {
+		fd, err := unix.Open(a.path, unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NONBLOCK, 0)
 		if err != nil {
 			continue
 		}
-		var st unix.Stat_t
-		if unix.Fstat(fd, &st) == nil && uint64(st.Dev) == d.dev && st.Ino == d.ino {
-			(*pageCacheAdvise.Load())(fd, d.offset, d.length)
+		var st syscall.Stat_t
+		if syscall.Fstat(fd, &st) == nil && st.Mode&syscall.S_IFMT == syscall.S_IFREG && pageCacheFileIDOf(&st) == a.id {
+			(*pageCacheAdvise.Load())(fd, a.offset, a.length)
 		}
 		_ = unix.Close(fd)
 	}

@@ -1076,12 +1076,13 @@ func (t diskFillTarget) createTemp() (*os.File, error) {
 }
 
 func (t diskFillTarget) publish(ctx context.Context, tempPath string, size int64, fc *fence) error {
+	staged := stagedFile(tempPath)
 	err := t.rename(tempPath)
 	t.d.files.changed(t.diskPath)
 	if err != nil {
 		return err
 	}
-	fadviseDontNeedPath(t.diskPath, 0, 0)
+	fadviseDontNeedPublished(t.diskPath, staged, 0, 0)
 	t.index(ctx, size, fc)
 	return nil
 }

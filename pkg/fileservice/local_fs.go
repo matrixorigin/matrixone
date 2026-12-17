@@ -1113,10 +1113,11 @@ func (l *LocalFS) NewWriter(ctx context.Context, filePath string) (io.WriteClose
 				return err
 			}
 			owned = false
+			staged := stagedFile(f.Name())
 			if _, err = publishLocalFile(f.Name(), nativePath, path.File, false); err != nil {
 				return err
 			}
-			fadviseDontNeedPath(nativePath, 0, 0)
+			fadviseDontNeedPublished(nativePath, staged, 0, 0)
 			return nil
 		}),
 	}, nil

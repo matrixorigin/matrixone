@@ -1165,10 +1165,12 @@ func (d *DiskCache) publishDir(ctx context.Context, diskPath, tmp string, files 
 		return false, err
 	}
 
-	for _, f := range files {
+	staged := make([]os.FileInfo, len(files))
+	for i, f := range files {
 		if err := d.syncPath(filepath.Join(tmp, f.Name)); err != nil {
 			return false, err
 		}
+		staged[i] = stagedFile(filepath.Join(tmp, f.Name))
 	}
 	if err := syncDir(tmp); err != nil {
 		return false, err
@@ -1217,8 +1219,8 @@ func (d *DiskCache) publishDir(ctx context.Context, diskPath, tmp string, files 
 		}
 		return false, err
 	}
-	for _, f := range files {
-		fadviseDontNeedPath(filepath.Join(diskPath, f.Name), 0, 0)
+	for i, f := range files {
+		fadviseDontNeedPublished(filepath.Join(diskPath, f.Name), staged[i], 0, 0)
 	}
 
 	// An entry whose fence a delete tripped is removed, not indexed.
