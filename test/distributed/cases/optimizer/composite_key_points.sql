@@ -56,6 +56,18 @@ execute update_points using @s1,@r1,@s2,@r2,@tenant,@s1,@r1,@s2,@r2;
 deallocate prepare update_points;
 select session_id,request_id,payload from t force index(idx_payload) where payload in (11,22) order by payload;
 
+-- A wider cast has the same text encoding as the explicitly declared key.
+create table explicit_keys (
+  tenant varchar(16) character set utf8mb4 collate utf8mb4_bin,
+  b int, c int, primary key(tenant,b,c)
+);
+insert into explicit_keys values ('u',2,3),('u',4,5),('u',2,5),('u',4,3),('v',2,3);
+-- @regex("Block Filter Cond: .*__mo_cpkey_col in",true)
+explain select b,c from explicit_keys
+where tenant=cast('u' as varchar(32)) and ((b=2 and c=3) or (b=4 and c=5));
+select b,c from explicit_keys
+where tenant=cast('u' as varchar(32)) and ((b=2 and c=3) or (b=4 and c=5)) order by b,c;
+
 -- Signed zeroes have distinct physical encodings but compare equal in SQL.
 create table float_keys (x double not null, g int not null, id int not null, primary key(x,g,id));
 insert into float_keys values (cast('-0' as double),1,1), (cast('0' as double),2,2);
