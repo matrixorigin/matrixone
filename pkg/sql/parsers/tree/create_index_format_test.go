@@ -31,3 +31,9 @@ func TestIndexOptionReplayFormatting(t *testing.T) {
 	require.Equal(t, "index `ix space`  comment 'it''s two words C:\\new\\' ",
 		StringWithOpts(index, dialect.MYSQL, WithQuoteIdentifier(), WithSingleQuoteString(), WithNoBackslashEscape()))
 }
+
+func TestForeignKeyReplayFormatting(t *testing.T) {
+	fk := &ForeignKey{ConstraintSymbol: "fk two words", Name: "ix `quoted`", Empty: true}
+	require.Equal(t, "constraint `fk two words` foreign key `ix ``quoted```",
+		StringWithOpts(fk, dialect.MYSQL, WithQuoteIdentifier()))
+}

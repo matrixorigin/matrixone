@@ -32,6 +32,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -433,8 +434,9 @@ func tableDumpExpressionSemantics(def *plan.TableDef) (signature string, legacyC
 }
 
 type tableDumpSQLToken struct {
-	kind int
-	text string
+	kind       int
+	text       string
+	start, end int
 }
 
 func tableDumpSQLTokens(sql string) (tokens []tableDumpSQLToken, complete bool) {
@@ -445,7 +447,7 @@ func tableDumpSQLTokens(sql string) (tokens []tableDumpSQLToken, complete bool) 
 		if kind == 0 || kind == mysql.LEX_ERROR {
 			return tokens, kind == 0
 		}
-		tokens = append(tokens, tableDumpSQLToken{kind, text})
+		tokens = append(tokens, tableDumpSQLToken{kind, text, scanner.PrePos, scanner.Pos})
 	}
 }
 
@@ -471,17 +473,41 @@ func tableDumpAmbiguousGeneratedOrigins(def *plan.TableDef, ordinals []int32, re
 				expressions[j], _ = tableDumpSQLTokens(origin)
 			}
 		}
-		for _, expr := range expressions {
+		for i, expr := range expressions {
 			for j := 0; j+len(name) <= len(expr); j++ {
-				if slices.EqualFunc(name, expr[j:j+len(name)], func(a, b tableDumpSQLToken) bool {
+				span := expr[j : j+len(name)]
+				if slices.EqualFunc(name, span, func(a, b tableDumpSQLToken) bool {
 					return a.kind == b.kind && strings.EqualFold(a.text, b.text)
-				}) {
+				}) && tableDumpCanReferenceColumn(origins[i], span, col.GetOriginCaseName()) {
 					return true
 				}
 			}
 		}
 	}
 	return false
+}
+
+// The historical formatter could leave a column name bare in an operand
+// position. Let the parser distinguish those positions from type parameters
+// such as the width in CAST(id AS CHAR(1)).
+func tableDumpCanReferenceColumn(origin string, span []tableDumpSQLToken, name string) bool {
+	start, end := span[0].start, span[len(span)-1].end
+	if start < 0 || end > len(origin) || start >= end {
+		return true
+	}
+	parse := func(expr string) bool {
+		stmt, err := mysql.ParseOne(context.Background(), "select ("+expr+")", 1)
+		if err != nil {
+			return false
+		}
+		stmt.Free()
+		return true
+	}
+	if parse(origin[:start] + " " + sqlquote.Ident(name) + " " + origin[end:]) {
+		return true
+	}
+	// An unparseable released origin cannot disprove an ambiguity.
+	return !parse(origin)
 }
 
 // A blank between two ordinary identifier tokens cannot belong to a SQL

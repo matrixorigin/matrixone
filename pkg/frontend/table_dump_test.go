@@ -580,6 +580,11 @@ func TestHandleLoadTableExpressionSemantics(t *testing.T) {
 	unrelated := build(t, "create table orders(id int primary key, `1` int, g int as (id) stored)")
 	longerNumber := build(t, "create table orders(id int primary key, `1` int, g int as (id + 11) stored)")
 	stringLiteral := build(t, "create table orders(id int primary key, `1` int, g varchar(8) as (concat('1', id)) stored)")
+	castWidth := build(t, "create table orders(id int primary key, `1` int, g char(1) as (cast(id as char(1))) stored)")
+	varcharWidth := build(t, "create table orders(id int primary key, `1` int, g varchar(1) as (cast(id as varchar(1))) stored)")
+	decimalScale := build(t, "create table orders(id int primary key, `1` int, `2` int, g decimal(10, 2) as (cast(id as decimal(10, 2))) stored)")
+	decimalPrecision := build(t, "create table orders(id int primary key, `10` int, g decimal(10, 2) as (cast(id as decimal(10, 2))) stored)")
+	castOperand := build(t, "create table orders(id int primary key, `1` int, g char(1) as (cast(1 + 1 as char(1))) stored)")
 	for _, tc := range []struct {
 		name           string
 		source, target *plan.TableDef
@@ -593,6 +598,12 @@ func TestHandleLoadTableExpressionSemantics(t *testing.T) {
 		{"new to legacy check", fresh, legacyCheck, false, "expression bindings do not match"},
 		{"released origin to repaired", released, repaired, true, ""},
 		{"repaired origin to released", repaired, released, false, ""},
+		{"released cast char width", castWidth, castWidth, true, ""},
+		{"released cast varchar width", varcharWidth, varcharWidth, true, ""},
+		{"released cast decimal scale", decimalScale, decimalScale, true, ""},
+		{"released cast decimal precision", decimalPrecision, decimalPrecision, true, ""},
+		{"released cast ambiguous operand", castOperand, castOperand, true, "expression bindings do not match"},
+		{"unprofiled ambiguous literal", literal, literal, true, "expression bindings do not match"},
 		{"unprofiled numeric identifier rejected", releasedIdentifier, identifier, true, "expression bindings do not match"},
 		{"unprofiled numeric literal rejected", releasedIdentifier, literal, true, "expression bindings do not match"},
 		{"released generated expression with unrelated numeric identifier", unrelated, unrelated, true, ""},

@@ -899,19 +899,39 @@ func refreshInplaceCreateSQL(ctx CompilerContext, ref *ObjectRef, alter *plan.Al
 		return err
 	}
 	invisible = slices.Clone(invisible)
-	for _, action := range alter.Actions {
-		if index := action.GetAlterIndex(); index != nil {
-			invisible = slices.DeleteFunc(invisible, func(name string) bool { return name == index.IndexName })
-			if !index.Visible {
-				invisible = append(invisible, index.IndexName)
-			}
+	table := alter.CopyTableDef
+	// Constraint actions are executed separately from the column replacement.
+	// Apply them only to the definition handed to the SQL renderer.
+	render := *table
+	render.Indexes = slices.Clone(table.Indexes)
+	setVisibility := func(name string, visible bool) {
+		invisible = slices.DeleteFunc(invisible, func(old string) bool { return sqlcompat.EqualFold(old, name) })
+		if !visible {
+			invisible = append(invisible, name)
 		}
 	}
-	table := alter.CopyTableDef
+	for _, action := range alter.Actions {
+		switch {
+		case action.GetAddIndex() != nil:
+			for _, index := range action.GetAddIndex().GetIndexInfo().GetTableDef().GetIndexes() {
+				render.Indexes = append(render.Indexes, index)
+				setVisibility(index.IndexName, index.Visible)
+			}
+		case action.GetDrop() != nil && action.GetDrop().Typ == plan.AlterTableDrop_INDEX:
+			name := action.GetDrop().Name
+			render.Indexes = slices.DeleteFunc(render.Indexes, func(index *plan.IndexDef) bool {
+				return index.IndexName == name
+			})
+			setVisibility(name, true)
+		case action.GetAlterIndex() != nil:
+			index := action.GetAlterIndex()
+			setVisibility(index.IndexName, index.Visible)
+		}
+	}
 	// The replay renderer normally includes the typed ENUM/SET default. Keep
 	// the original table declaration so implicit text columns keep their
 	// SHOW FULL COLUMNS collation when this metadata is read back.
-	sql, stmt, err := constructCreateTableSQLWithFormat(ctx, table, nil, false, nil, true, false, "", collations, &tableDefault, false, invisible...)
+	sql, stmt, err := constructCreateTableSQLWithFormat(ctx, &render, nil, false, nil, true, false, "", collations, &tableDefault, false, invisible...)
 	if err != nil {
 		return err
 	}

@@ -234,10 +234,11 @@ func (e *visibilityReplayTxnExecutor) Use(string)              {}
 
 func (e *visibilityReplayTxnExecutor) Exec(sql string, _ executor.StatementOption) (executor.Result, error) {
 	e.statements = append(e.statements, sql)
-	if len(e.statements) != 1 {
+	query := fmt.Sprintf("select distinct name from mo_catalog.mo_indexes where table_id = %d and is_visible = 0", e.tableID)
+	if sql != query {
 		return executor.Result{}, nil
 	}
-	require.Equal(e.t, fmt.Sprintf("select distinct name from mo_catalog.mo_indexes where table_id = %d and is_visible = 0", e.tableID), sql)
+	require.Len(e.t, e.statements, 1)
 	mp := mpool.MustNewZero()
 	rows := batch.NewWithSize(1)
 	rows.Vecs[0] = vector.NewVec(types.T_varchar.ToType())
@@ -251,53 +252,99 @@ func (e *visibilityReplayTxnExecutor) Exec(sql string, _ executor.StatementOptio
 	return executor.Result{Batches: []*batch.Batch{rows}, Mp: mp}, nil
 }
 
-func TestRepartitionPreservesCatalogIndexVisibility(t *testing.T) {
+func TestRepartitionReconcilesCatalogIndexes(t *testing.T) {
 	for _, method := range []string{"hash", "key"} {
 		t.Run(method, func(t *testing.T) {
-			ctx := defines.AttachAccountId(t.Context(), 7)
-			planner := sqlplan.NewMockOptimizer(false).CurrentContext()
-			parse := func(ddl string) *tree.CreateTable {
-				t.Helper()
-				stmt, err := mysql.ParseOne(ctx, ddl, 1)
-				require.NoError(t, err)
-				parsed := stmt.(*tree.CreateTable)
-				t.Cleanup(parsed.Free)
-				return parsed
-			}
-			build := func(stmt *tree.CreateTable) *plan.TableDef {
-				t.Helper()
-				built, err := sqlplan.BuildPlan(planner, stmt, false)
-				require.NoError(t, err)
-				return built.GetDdl().GetCreateTable().GetTableDef()
-			}
-			const base = "create table src (id int primary key unique, n int, index ix(n) invisible, index iy(n, id)) "
-			suffix := "partition by " + method + "(id) partitions "
-			source := build(parse(base + suffix + "2"))
-			source.Createsql, source.DbName, source.TblId = base+suffix+"2", "tpch", 41
-			// Both released protobuf fields may be unset. The catalog currently
-			// has ix visible and iy invisible, opposite to the saved SQL.
-			for _, index := range source.Indexes {
-				index.Visible = false
-			}
-			txn := &visibilityReplayTxn{}
-			txExec := &visibilityReplayTxnExecutor{t: t, txn: txn, tableID: source.TblId, invisible: []string{"iy", "id"}}
-			storage := partitionservice.NewStorage("test", visibilityReplayExecutor{t: t, txn: txExec},
-				visibilityReplayEngine{t: t, txn: txn, def: source}, nil)
-			options := parse(base + suffix + "4").PartitionOption
-			require.NoError(t, storage.Redefine(ctx, source.TblId, options, txn))
-			require.Len(t, txExec.statements, 5)
-			parent := parse(txExec.statements[1])
-			require.EqualValues(t, 4, parent.PartitionOption.PartBy.Num)
-			// Children are created from the rewritten parent's CREATE AST.
-			child := partitionservice.PartitionTableCreateSQLForTest(parent, partition.Partition{PartitionTableName: "child"})
-			for _, stmt := range []*tree.CreateTable{parent, parse(child)} {
-				require.Equal(t, tree.VISIBLE_TYPE_VISIBLE, stmt.Defs[2].(*tree.Index).IndexOption.Visible)
-				require.Equal(t, tree.VISIBLE_TYPE_INVISIBLE, stmt.Defs[3].(*tree.Index).IndexOption.Visible)
-				def := build(stmt)
-				require.Len(t, def.Indexes, 3)
-				for _, index := range def.Indexes {
-					require.Equal(t, index.IndexName == "ix", index.Visible, index.IndexName)
-				}
+			for _, tc := range []struct {
+				name, saved, live string
+				invisible         []string
+				corrupt           bool
+			}{
+				{"post-create unique", "", ", unique key ux(id,v)", []string{"ux"}, false},
+				{"post-create secondary", "", ", index ix(v)", nil, false},
+				{"drop one", ", index ix(v), index iy(n)", ", index iy(n)", nil, false},
+				{"drop sole", ", index ix(v)", "", nil, false},
+				{"drop inline unique", " unique", "", nil, false},
+				{"reused name", ", index ix(n, id)", ", unique key ix(id,v)", nil, false},
+				{"reused secondary name", ", index ix(n, id)", ", index ix(v, n)", nil, false},
+				{"visibility both ways", ", unique key ux(id,v) invisible, index ix(v)", ", unique key ux(id,v), index ix(v)", []string{"IX"}, false},
+				{"prefix and order", "", ", index `ix name`(s(3) desc, v) comment 'it''s an index'", nil, false},
+				{"master index", ", index ix using master(s)", ", index ix using master(s)", nil, false},
+				{"fulltext index", "", ", fulltext ix(s) with parser ngram", []string{"ix"}, false},
+				{"invalid parts fail closed", "", ", unique key ux(id,v)", nil, true},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					ctx := defines.AttachAccountId(t.Context(), 7)
+					planner := sqlplan.NewMockOptimizer(false).CurrentContext()
+					parse := func(ddl string) *tree.CreateTable {
+						t.Helper()
+						stmt, err := mysql.ParseOne(ctx, ddl, 1)
+						require.NoError(t, err)
+						t.Cleanup(stmt.Free)
+						return stmt.(*tree.CreateTable)
+					}
+					build := func(stmt *tree.CreateTable) *plan.TableDef {
+						t.Helper()
+						built, err := sqlplan.BuildPlan(planner, stmt, false)
+						require.NoError(t, err)
+						return built.GetDdl().GetCreateTable().GetTableDef()
+					}
+					const base = "create table src (id int primary key, v int, s varchar(8), n int"
+					suffix := ") partition by " + method + "(id) partitions "
+					source := build(parse(base + tc.live + suffix + "2"))
+					source.Createsql, source.DbName, source.TblId = base+tc.saved+suffix+"2", "tpch", 41
+					for _, index := range source.Indexes {
+						index.Visible = false // Released protobuf fields can be unset.
+					}
+					if tc.corrupt {
+						source.Indexes[0].Parts[1] = "missing"
+					}
+					txn := &visibilityReplayTxn{}
+					txExec := &visibilityReplayTxnExecutor{t: t, txn: txn, tableID: source.TblId, invisible: tc.invisible}
+					storage := partitionservice.NewStorage("test", visibilityReplayExecutor{t: t, txn: txExec},
+						visibilityReplayEngine{t: t, txn: txn, def: source}, nil)
+					options := parse(base + tc.live + suffix + "4").PartitionOption
+					err := storage.Redefine(ctx, source.TblId, options, txn)
+					if tc.corrupt {
+						require.ErrorContains(t, err, "cannot reconstruct partition index 'ux'")
+						require.Len(t, txExec.statements, 1) // No CREATE, data copy or replacement.
+						return
+					}
+					require.NoError(t, err)
+					createPos := 0
+					if len(source.Indexes) > 0 {
+						createPos = 1
+						require.Contains(t, txExec.statements[0], "mo_catalog.mo_indexes")
+					}
+					require.Len(t, txExec.statements, createPos+4)
+					parent := parse(txExec.statements[createPos])
+					require.EqualValues(t, 4, parent.PartitionOption.PartBy.Num)
+					child := partitionservice.PartitionTableCreateSQLForTest(parent, partition.Partition{PartitionTableName: "child"})
+					for _, stmt := range []*tree.CreateTable{parent, parse(child)} {
+						def := build(stmt)
+						require.Len(t, def.Indexes, len(source.Indexes))
+						for _, index := range def.Indexes {
+							var original *plan.IndexDef
+							for _, current := range source.Indexes {
+								if current.IndexName == index.IndexName {
+									original = current
+									break
+								}
+							}
+							require.NotNil(t, original, index.IndexName)
+							require.Equal(t, original.Unique, index.Unique)
+							require.Equal(t, original.IndexAlgo, index.IndexAlgo)
+							require.Equal(t, original.Parts, index.Parts)
+							require.Equal(t, original.Comment, index.Comment)
+							require.Equal(t, original.IndexAlgoParams, index.IndexAlgoParams)
+							visible := true
+							for _, name := range tc.invisible {
+								visible = visible && !strings.EqualFold(name, index.IndexName)
+							}
+							require.Equal(t, visible, index.Visible, index.IndexName)
+						}
+					}
+				})
 			}
 		})
 	}

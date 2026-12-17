@@ -28,12 +28,15 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
+	"github.com/matrixorigin/matrixone/pkg/partitionservice"
+	"github.com/matrixorigin/matrixone/pkg/pb/partition"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
+	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/stretchr/testify/require"
 )
 
@@ -771,6 +774,61 @@ func TestReplayKeepsReleasedTemporalBindingsWithTextCollation(t *testing.T) {
 	}
 }
 
+func TestPartitionProvesReleasedDirectTextGeneratedDeclaration(t *testing.T) {
+	for _, method := range []string{"hash", "key"} {
+		t.Run(method, func(t *testing.T) {
+			ctx := t.Context()
+			mock := NewMockOptimizer(false)
+			ddl := "create table p_text (id int primary key, s varchar(8) collate utf8mb4_bin, " +
+				"g varchar(8) as (s) stored) partition by " + method + "(id) partitions "
+			parse := func(sql string) *tree.CreateTable {
+				t.Helper()
+				stmt, err := mysql.ParseOne(ctx, sql, 1)
+				require.NoError(t, err)
+				t.Cleanup(stmt.Free)
+				return stmt.(*tree.CreateTable)
+			}
+
+			source, err := buildTestCreateTableStmt(mock, ddl+"2")
+			require.NoError(t, err)
+			source.Cols[1].Typ.Scale = 0 // 4.2.9 saved the collation only in CREATE SQL.
+			original := parse(ddl + "2")
+			gen := source.Cols[2].GeneratedCol
+			gen.Expr, err = bindGeneratedColumnExpression(ctx, tree.NewUnresolvedColName("s"), source.Cols[2].Typ, "g", source.Cols)
+			require.NoError(t, err)
+			require.NotNil(t, gen.Expr.GetCol())
+			require.Zero(t, gen.Expr.Typ.Scale)
+			require.NoError(t, ValidatePartitionGeneratedDeclarations(ctx, source, original))
+
+			replacement := parse(ddl + "4")
+			replacement.InheritedGenerated = tree.InheritedGenerated(source)
+			built, err := BuildPlan(mock.CurrentContext(), replacement, false)
+			require.NoError(t, err)
+			parent := built.GetDdl().GetCreateTable().GetTableDef()
+			require.EqualValues(t, types.UTF8MB4BinColumnScale, parent.Cols[1].Typ.Scale)
+			require.True(t, proto.Equal(gen.Expr, parent.Cols[2].GeneratedCol.Expr))
+
+			saved := persistedReplayCreateSQL(t, parent)
+			require.NoError(t, ValidatePartitionGeneratedDeclarations(ctx, parent, parse(saved)))
+			data, err := parent.Marshal()
+			require.NoError(t, err)
+			var reopened TableDef
+			require.NoError(t, reopened.Unmarshal(data))
+			reopened.Createsql = saved
+			require.NoError(t, ValidatePartitionGeneratedDeclarations(ctx, &reopened, parse(reopened.Createsql)))
+
+			wider := DeepCopyTableDef(&reopened, true)
+			wider.Cols[1].Typ.Width = 12
+			require.ErrorContains(t, ValidatePartitionGeneratedDeclarations(ctx, wider, parse(saved)), "cannot prove the saved declaration")
+
+			cast := DeepCopyTableDef(&reopened, true)
+			castDecl := parse(strings.Replace(ddl+"4", "as (s)", "as (cast(s as char(8)))", 1))
+			cast.Cols[2].GeneratedCol.OriginString = "cast(s as char(8))"
+			require.ErrorContains(t, ValidatePartitionGeneratedDeclarations(ctx, cast, castDecl), "cannot prove the saved declaration")
+		})
+	}
+}
+
 func TestPartitionProvesReleasedNullSafeTemporalGeneratedDeclaration(t *testing.T) {
 	for _, method := range []string{"hash", "key"} {
 		for _, tc := range []struct {
@@ -902,5 +960,74 @@ func TestAlterInplaceRefreshUsesCatalogIndexVisibility(t *testing.T) {
 				require.Equal(t, wantVisible, reopened.Indexes[0].Visible)
 			})
 		}
+	}
+}
+
+type partitionMetadataTestService struct {
+	partitionservice.PartitionService
+	meta partition.PartitionMetadata
+}
+
+func (s *partitionMetadataTestService) Enabled() bool { return true }
+
+func (s *partitionMetadataTestService) GetPartitionMetadata(
+	context.Context, uint64, client.TxnOperator,
+) (partition.PartitionMetadata, error) {
+	return s.meta, nil
+}
+
+func TestAlterInplaceRefreshUsesFinalIndexDefinitions(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		method partition.PartitionMethod
+	}{
+		{name: "hash", method: partition.PartitionMethod_Hash},
+		{name: "key", method: partition.PartitionMethod_Key},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mock := NewMockOptimizer(false)
+			mock.CurrentContext().GetProcess().Base.PartitionService = &partitionMetadataTestService{
+				meta: partition.PartitionMetadata{
+					Method:      tc.method,
+					Description: tc.name + "(k)",
+					Partitions:  make([]partition.Partition, 2),
+				},
+			}
+			ddl := "create table source_t (k int, id int, v int, s varchar(8) collate utf8mb4_general_ci, " +
+				"primary key (k, id), index obsolete(v)) partition by " + tc.name + "(k) partitions 2"
+			source, err := buildTestCreateTableStmt(mock, ddl)
+			require.NoError(t, err)
+			source.Createsql = ddl
+			mock.ctxt.tables["source_t"] = source
+			mock.ctxt.objects["source_t"] = &ObjectRef{Obj: 52, ObjName: "source_t", SchemaName: "tpch"}
+
+			alter, err := runOneStmt(mock, t, "alter table source_t modify s varchar(12) collate utf8mb4_general_ci, "+
+				"add unique index ux(k,v) invisible, add index ix(v), drop index obsolete, algorithm=inplace")
+			require.NoError(t, err)
+			target := alter.GetDdl().GetAlterTable().CopyTableDef
+			saved := persistedReplayCreateSQL(t, target)
+			require.Equal(t, saved, target.Createsql)
+			require.Len(t, target.Indexes, 1) // The executor applies the constraint actions separately.
+			require.Equal(t, "obsolete", target.Indexes[0].IndexName)
+
+			reopened, err := buildTestCreateTableStmt(mock, saved)
+			require.NoError(t, err)
+			require.EqualValues(t, 12, FindColumn(reopened.Cols, "s").Typ.Width)
+			require.Len(t, reopened.Indexes, 2)
+			for _, index := range reopened.Indexes {
+				switch index.IndexName {
+				case "ux":
+					require.True(t, index.Unique)
+					require.False(t, index.Visible)
+					require.Equal(t, []string{"k", "v"}, index.Parts)
+				case "ix":
+					require.False(t, index.Unique)
+					require.True(t, index.Visible)
+					require.Equal(t, "v", index.Parts[0])
+				default:
+					t.Fatalf("unexpected index %s", index.IndexName)
+				}
+			}
+		})
 	}
 }

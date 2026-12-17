@@ -988,15 +988,35 @@ func generatedDeclarationMatchesBinding(ctx context.Context, ast tree.Expr, cols
 	for i, input := range cols {
 		generated[i] = input.GetGeneratedCol() != nil
 	}
-	matches := func(bindCtx context.Context) bool {
-		bound, err := bindGeneratedColumnExpression(bindCtx, ast, col.Typ, col.GetOriginCaseName(), cols)
+	matches := func(bindCtx context.Context, inputs []*ColDef) bool {
+		bound, err := bindGeneratedColumnExpression(bindCtx, ast, col.Typ, col.GetOriginCaseName(), inputs)
 		return err == nil && !exprReferencesColumn(bound, col.Name, cols) &&
 			validateNoForwardGenRef(ctx, bound, pos, cols, generated) == nil &&
 			proto.Equal(saved, normalize(bound))
 	}
 	// A declaration can have been bound before or after the precision fix.
 	// Prove an exact binding in either mode, including the overload and casts.
-	return matches(ctx) || matches(context.WithValue(ctx, legacyTemporalComparisonBindingKey{}, true))
+	if matches(ctx, cols) || matches(context.WithValue(ctx, legacyTemporalComparisonBindingKey{}, true), cols) {
+		return true
+	}
+
+	// Released direct text references can survive replay with scale zero while
+	// the input column gains the utf8mb4_bin selector. Restore the released
+	// input type before assignment so the binder can reproduce the bare column.
+	ref := gen.Expr.GetCol()
+	if _, direct := unwrapParenExpr(ast).(*tree.UnresolvedName); !direct ||
+		ref == nil || ref.ColPos < 0 || int(ref.ColPos) >= pos {
+		return false
+	}
+	input := *cols[ref.ColPos]
+	if gen.Expr.Typ.Scale != 0 || !hasExplicitUTF8MB4Bin(&input.Typ) ||
+		!sameReplayColumnType(gen.Expr.Typ, input.Typ) {
+		return false
+	}
+	input.Typ.Scale = gen.Expr.Typ.Scale
+	inputs := slices.Clone(cols)
+	inputs[ref.ColPos] = &input
+	return matches(ctx, inputs)
 }
 
 func generatedExprSQL(expr tree.Expr, opts ...tree.FmtCtxOption) string {

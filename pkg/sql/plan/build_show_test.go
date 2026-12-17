@@ -1355,3 +1355,75 @@ func TestCreateLikePersistsReplayableIndexDeclarations(t *testing.T) {
 		})
 	}
 }
+
+func TestCreateLikeAndTruncatePreserveForeignKeyDeclarations(t *testing.T) {
+	for _, tc := range []struct {
+		name, constraint string
+	}{
+		{"spaced symbol", "constraint `fk two words` "},
+		{"generated symbol", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mock := NewMockOptimizer(false)
+			ctx := &rootSQLCompilerContext{MockCompilerContext: &mock.ctxt}
+			build := func(sql string) *TableDef {
+				t.Helper()
+				stmt, err := mysql.ParseOne(t.Context(), sql, 1)
+				require.NoError(t, err)
+				defer stmt.Free()
+				ctx.rootSQL = sql
+				built, err := BuildPlan(ctx, stmt, false)
+				require.NoError(t, err)
+				return built.GetDdl().GetCreateTable().GetTableDef()
+			}
+			parent := build("create table parent_t (id int primary key)")
+			parent.TblId, parent.DbName = 100, "tpch"
+			mock.ctxt.tables["parent_t"] = parent
+			mock.ctxt.objects["parent_t"] = &ObjectRef{Obj: 100, ObjName: "parent_t", SchemaName: "tpch"}
+			mock.ctxt.id2name[100] = "parent_t"
+
+			source := build("create table source_t (id int primary key, pid int, v varchar(10) collate utf8mb4_spanish_ci, " +
+				"index `ix space`(pid) comment 'two words', " + tc.constraint + "foreign key (pid) references parent_t(id))")
+			source.Createsql = persistedReplayCreateSQL(t, source)
+			mock.ctxt.tables["source_t"] = source
+			mock.ctxt.objects["source_t"] = &ObjectRef{ObjName: "source_t", SchemaName: "tpch"}
+			require.Len(t, source.Fkeys, 1)
+			symbol := source.Fkeys[0].Name
+			if tc.constraint == "" {
+				require.Regexp(t, "^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$", symbol)
+			} else {
+				require.Equal(t, "fk two words", symbol)
+			}
+
+			reopen := func(def *TableDef) *TableDef {
+				t.Helper()
+				saved := persistedReplayCreateSQL(t, def)
+				require.Contains(t, saved, "`"+symbol+"`")
+				resolved := build(saved)
+				resolved.Createsql, resolved.DbName = saved, "tpch"
+				require.Len(t, resolved.Fkeys, 1)
+				require.Equal(t, symbol, resolved.Fkeys[0].Name)
+				require.Equal(t, parent.TblId, resolved.Fkeys[0].ForeignTbl)
+				mock.ctxt.tables["clone_t"] = resolved
+				mock.ctxt.objects["clone_t"] = &ObjectRef{ObjName: "clone_t", SchemaName: "tpch"}
+
+				full, err := runOneStmt(mock, t, "show full columns from clone_t like 'v'")
+				require.NoError(t, err)
+				require.True(t, queryContainsStringLiteral(full.GetQuery(), "utf8mb4_spanish_ci"))
+				ddl, stmt, err := constructShowCreateTableSQL(ctx, resolved, nil)
+				require.NoError(t, err)
+				defer stmt.Free()
+				require.Contains(t, ddl, "CONSTRAINT `"+symbol+"`")
+				require.Contains(t, ddl, "COLLATE `utf8mb4_spanish_ci`")
+				show, err := runOneStmt(mock, t, "show create table clone_t")
+				require.NoError(t, err)
+				require.True(t, queryContainsStringLiteral(show.GetQuery(), ddl))
+				return resolved
+			}
+			clone := reopen(build("create table clone_t like source_t"))
+			ddl, _, err := ConstructCreateTableSQLForTruncate(ctx, clone)
+			require.NoError(t, err)
+			reopen(build(ddl))
+		})
+	}
+}

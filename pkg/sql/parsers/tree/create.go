@@ -2610,7 +2610,9 @@ type ForeignKey struct {
 
 func (node *ForeignKey) Format(ctx *FmtCtx) {
 	if node.ConstraintSymbol != "" {
-		ctx.WriteString("constraint " + node.ConstraintSymbol + " ")
+		ctx.WriteString("constraint ")
+		ctx.WriteIdentifier(Identifier(node.ConstraintSymbol))
+		ctx.WriteByte(' ')
 	}
 	ctx.WriteString("foreign key")
 	if node.IfNotExists {
@@ -2618,7 +2620,7 @@ func (node *ForeignKey) Format(ctx *FmtCtx) {
 	}
 	if node.Name != "" {
 		ctx.WriteByte(' ')
-		ctx.WriteString(node.Name)
+		ctx.WriteIdentifier(Identifier(node.Name))
 	}
 	if !node.Empty {
 		ctx.WriteString(" using none")

@@ -1016,63 +1016,237 @@ func partitionCreateOptions(stmt *tree.CreateTable, opts executor.StatementOptio
 
 func (s *storage) replayPartitionCreate(ctx context.Context, def *plan.TableDef, txn executor.TxnExecutor) (*tree.CreateTable, error) {
 	stmt, err := s.parsePartitionCreate(ctx, def)
-	if err != nil || len(def.Indexes) == 0 {
-		return stmt, err
+	if err != nil {
+		return nil, err
 	}
-	invisible, err := executor.ReadInvisibleIndexNames(def.TblId, func(sql string) (executor.Result, error) {
-		return txn.Exec(sql, executor.StatementOption{}.WithDisableLog())
-	})
+	var invisible []string
+	if len(def.Indexes) > 0 {
+		invisible, err = executor.ReadInvisibleIndexNames(def.TblId, func(sql string) (executor.Result, error) {
+			return txn.Exec(sql, executor.StatementOption{}.WithDisableLog())
+		})
+		if err != nil {
+			stmt.Free()
+			return nil, err
+		}
+	}
+
+	indexes, err := reconstructPartitionIndexes(ctx, def, invisible)
 	if err != nil {
 		stmt.Free()
 		return nil, err
 	}
-	isInvisible := func(name string) bool {
-		return slices.ContainsFunc(invisible, func(n string) bool { return sqlcompat.EqualFold(n, name) })
-	}
-	for _, def := range stmt.Defs {
-		var name string
-		var option **tree.IndexOption
-		switch index := def.(type) {
-		case *tree.Index:
-			name, option = index.Name, &index.IndexOption
-		case *tree.UniqueIndex:
-			name, option = index.GetIndexName(), &index.IndexOption
+	// The parsed SQL owns column declarations and partition options. Indexes
+	// can be stale even when the live table has no indexes left.
+	stmt.Defs = slices.DeleteFunc(stmt.Defs, func(def tree.TableDef) bool {
+		switch node := def.(type) {
+		case *tree.Index, *tree.UniqueIndex, *tree.FullTextIndex:
+			node.(interface{ Free() }).Free()
+			return true
 		case *tree.ColumnTableDef:
-			// An inline UNIQUE has the column's name and no visibility
-			// clause. Render it as a table index when the catalog hides it.
-			name = index.Name.ColName()
-			if isInvisible(name) {
-				index.Attributes = slices.DeleteFunc(index.Attributes, func(attr tree.ColumnAttribute) bool {
-					switch unique := attr.(type) {
-					case *tree.AttributeUnique:
-						unique.Free()
-					case *tree.AttributeUniqueKey:
-						unique.Free()
-					default:
-						return false
-					}
-					option := tree.NewIndexOption()
-					option.Visible = tree.VISIBLE_TYPE_INVISIBLE
-					key := tree.NewKeyPart(tree.NewUnresolvedColName(index.Name.ColNameOrigin()), 0, tree.DefaultDirection, nil)
-					stmt.Defs = append(stmt.Defs, tree.NewUniqueIndex([]*tree.KeyPart{key}, name, true, option))
+			node.Attributes = slices.DeleteFunc(node.Attributes, func(attr tree.ColumnAttribute) bool {
+				switch unique := attr.(type) {
+				case *tree.AttributeUnique, *tree.AttributeUniqueKey:
+					unique.(interface{ Free() }).Free()
 					return true
-				})
-			}
-			continue
-		case *tree.FullTextIndex:
-			name, option = index.Name, &index.IndexOption
-		default:
-			continue
+				default:
+					return false
+				}
+			})
 		}
-		if *option == nil {
-			*option = tree.NewIndexOption()
-		}
-		(*option).Visible = tree.VISIBLE_TYPE_VISIBLE
-		if isInvisible(name) {
-			(*option).Visible = tree.VISIBLE_TYPE_INVISIBLE
+		return false
+	})
+	stmt.Defs = append(stmt.Defs, indexes...)
+	return stmt, nil
+}
+
+// reconstructPartitionIndexes renders logical index declarations from the live
+// catalog. The saved CREATE can predate ALTER or CREATE/DROP INDEX.
+func reconstructPartitionIndexes(ctx context.Context, table *plan.TableDef, invisible []string) ([]tree.TableDef, error) {
+	if len(table.Indexes) == 0 {
+		return nil, nil
+	}
+	columns := make(map[string]string, len(table.Cols))
+	for _, col := range table.Cols {
+		if !col.Hidden && col.Name != catalog.Row_ID {
+			columns[col.Name] = col.GetOriginCaseName()
 		}
 	}
-	return stmt, nil
+	logical := make(map[string]*plan.IndexDef)
+	roles := make(map[string]map[string]bool)
+	var ddl strings.Builder
+	for _, index := range table.Indexes {
+		name := index.GetIndexName()
+		fail := func() error {
+			return moerr.NewInvalidInputf(ctx, "cannot reconstruct partition index '%s' from catalog metadata", name)
+		}
+		algo := catalog.ToLower(index.GetIndexAlgo())
+		fullText := catalog.IsFullTextIndexAlgo(algo) || catalog.IsFullText2IndexAlgo(algo)
+		regular := catalog.IsRegularIndexAlgo(algo)
+		multiTable := index.GetIndexAlgoTableType() != ""
+		if name == "" || (index.Unique && algo != "") || (regular && multiTable) {
+			return nil, fail()
+		}
+		key := sqlcompat.ToLower(name)
+		if prior := logical[key]; prior != nil {
+			if !multiTable || roles[key] == nil || roles[key][index.IndexAlgoTableType] ||
+				name != prior.IndexName || index.IndexAlgo != prior.IndexAlgo ||
+				index.IndexAlgoParams != prior.IndexAlgoParams || index.Comment != prior.Comment ||
+				!slices.Equal(index.Parts, prior.Parts) || !slices.Equal(index.IncludedColumns, prior.IncludedColumns) {
+				return nil, fail()
+			}
+			roles[key][index.IndexAlgoTableType] = true
+			continue
+		}
+
+		parts := index.Parts
+		if n := len(parts); n > 0 && catalog.IsAlias(parts[n-1]) &&
+			!index.Unique && regular && table.Pkey.GetPkeyColName() != "" &&
+			parts[n-1] == catalog.CreateAlias(table.Pkey.GetPkeyColName()) {
+			parts = parts[:n-1]
+		}
+		if len(parts) == 0 {
+			return nil, fail()
+		}
+		for _, part := range parts {
+			if catalog.IsAlias(part) || columns[part] == "" {
+				return nil, fail()
+			}
+		}
+		lengths, err := catalog.IndexPrefixLengthsFromParamsWithError(index.IndexAlgoParams)
+		if err != nil {
+			return nil, err
+		}
+		for part := range lengths {
+			if !slices.Contains(parts, part) || (!regular && !catalog.IsMasterIndexAlgo(algo)) {
+				return nil, fail()
+			}
+		}
+		var params map[string]string
+		var options string
+		if index.IndexAlgoParams != "" {
+			params, err = catalog.IndexParamsStringToMap(index.IndexAlgoParams)
+			if err != nil {
+				return nil, err
+			}
+			options, err = catalog.IndexParamsToStringList(index.IndexAlgoParams)
+			if err != nil {
+				return nil, err
+			}
+		}
+		order := params[catalog.IndexAlgoParamKeyPartOrder]
+		if order != "" && (len(order) != len(parts) || strings.Trim(order, "AD") != "" ||
+			!regular || catalog.IsRTreeIndexAlgo(algo)) {
+			return nil, fail()
+		}
+		parser := params["parser"]
+		if parser != "" && !fullText {
+			return nil, fail()
+		}
+		included := index.IncludedColumns
+		if len(included) == 0 {
+			included, err = catalog.ParseIncludeColumnsValue(params[catalog.IncludedColumns])
+			if err != nil {
+				return nil, err
+			}
+		}
+		for _, part := range included {
+			if columns[part] == "" {
+				return nil, fail()
+			}
+		}
+		for param, value := range params {
+			switch param {
+			case catalog.IndexAlgoParamPrefixLengths, catalog.IndexAlgoParamPrefixLengthsV2, catalog.IndexAlgoParamKeyPartOrder,
+				"parser", catalog.IncludedColumns:
+				continue
+			case catalog.Async, catalog.AutoUpdate, catalog.IndexAlgoParamPositionFree:
+				if value == "false" {
+					continue
+				}
+			}
+			// Reject options the catalog formatter would silently omit.
+			single, err := catalog.IndexParamsMapToJsonString(map[string]string{param: value})
+			if err != nil {
+				return nil, err
+			}
+			sql, err := catalog.IndexParamsToStringList(single)
+			if err != nil {
+				return nil, err
+			}
+			if sql == "" || regular {
+				return nil, fail()
+			}
+		}
+
+		logical[key] = index
+		if multiTable {
+			roles[key] = map[string]bool{index.IndexAlgoTableType: true}
+		}
+		if ddl.Len() != 0 {
+			ddl.WriteString(", ")
+		}
+		switch {
+		case index.Unique:
+			ddl.WriteString("unique key ")
+		case fullText:
+			ddl.WriteString(algo + " ")
+		default:
+			ddl.WriteString("index ")
+		}
+		ddl.WriteString(sqlquote.Ident(name))
+		if !fullText && algo != "" {
+			ddl.WriteString(" using " + algo)
+		}
+		ddl.WriteString(" (")
+		for i, part := range parts {
+			if i != 0 {
+				ddl.WriteString(", ")
+			}
+			ddl.WriteString(sqlquote.Ident(columns[part]))
+			if length := lengths[part]; length > 0 {
+				fmt.Fprintf(&ddl, "(%d)", length)
+			}
+			if i < len(order) && order[i] == 'D' {
+				ddl.WriteString(" desc")
+			}
+		}
+		ddl.WriteByte(')')
+		if len(included) > 0 {
+			ddl.WriteString(" include (")
+			for i, part := range included {
+				if i != 0 {
+					ddl.WriteString(", ")
+				}
+				ddl.WriteString(sqlquote.Ident(columns[part]))
+			}
+			ddl.WriteByte(')')
+		}
+		if parser != "" {
+			ddl.WriteString(" with parser " + sqlquote.Ident(parser))
+		}
+		ddl.WriteString(options)
+		if index.Comment != "" {
+			ddl.WriteString(" comment " + sqlquote.String(index.Comment))
+		}
+		if slices.ContainsFunc(invisible, func(other string) bool { return sqlcompat.EqualFold(name, other) }) {
+			ddl.WriteString(" invisible")
+		} else {
+			ddl.WriteString(" visible")
+		}
+	}
+	parsed, err := parsers.ParseOne(ctx, dialect.MYSQL, "create table replay_indexes ("+ddl.String()+")", 1)
+	if err != nil {
+		return nil, err
+	}
+	stmt := parsed.(*tree.CreateTable)
+	if len(stmt.Defs) != len(logical) {
+		stmt.Free()
+		return nil, moerr.NewInvalidInput(ctx, "cannot reconstruct partition index declarations from catalog metadata")
+	}
+	defs := stmt.Defs
+	stmt.Defs = nil
+	stmt.Free()
+	return defs, nil
 }
 
 // Rebuilds start from the catalog SQL for partition options. Structured
