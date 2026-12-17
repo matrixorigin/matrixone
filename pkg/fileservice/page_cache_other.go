@@ -20,3 +20,6 @@ import "os"
 
 func fadviseDontNeed(_ *os.File, _ int64, _ int64) {
 }
+
+func fadviseDontNeedPath(_ string, _ int64, _ int64) {
+}

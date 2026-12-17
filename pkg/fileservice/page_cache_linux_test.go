@@ -18,6 +18,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -83,4 +84,43 @@ func TestDiskCacheHitDoesNotWaitForPageCacheAdvice(t *testing.T) {
 	case <-time.After(diskCacheLifecycleTestTimeout):
 		t.Fatal("the disk cache hit gives no page-cache advice for its cache file")
 	}
+}
+
+// openFileTargets returns the targets of the descriptors the process holds.
+func openFileTargets(t *testing.T) []string {
+	entries, err := os.ReadDir("/proc/self/fd")
+	require.NoError(t, err)
+	var targets []string
+	for _, e := range entries {
+		if target, err := os.Readlink("/proc/self/fd/" + e.Name()); err == nil {
+			targets = append(targets, target)
+		}
+	}
+	return targets
+}
+
+// Advice queued behind a blocked advice holds no descriptor of its file, so a file removed
+// while its advice waits frees its blocks.
+func TestQueuedPageCacheAdviceHoldsNoFile(t *testing.T) {
+	dir := t.TempDir()
+	blocking, queued := filepath.Join(dir, "blocking"), filepath.Join(dir, "queued")
+	for _, path := range []string{blocking, queued} {
+		require.NoError(t, os.WriteFile(path, make([]byte, 4096), 0644))
+	}
+	entered, release := stallPageCacheAdvice(t, dir, 0, 0)
+	fadviseDontNeedPath(blocking, 0, 0)
+	select {
+	case <-entered:
+	case <-time.After(diskCacheLifecycleTestTimeout):
+		t.Fatal("the advice was not given")
+	}
+	f, err := os.Open(queued)
+	require.NoError(t, err)
+	fadviseDontNeed(f, 0, 0)
+	require.NoError(t, f.Close())
+	require.NoError(t, os.Remove(queued))
+	for _, target := range openFileTargets(t) {
+		require.False(t, strings.HasPrefix(target, queued), "queued advice holds %s", target)
+	}
+	release()
 }

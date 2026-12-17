@@ -1081,6 +1081,7 @@ func (t diskFillTarget) publish(ctx context.Context, tempPath string, size int64
 	if err != nil {
 		return err
 	}
+	fadviseDontNeedPath(t.diskPath, 0, 0)
 	t.index(ctx, size, fc)
 	return nil
 }

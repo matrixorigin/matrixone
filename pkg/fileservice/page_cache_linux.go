@@ -39,10 +39,9 @@ func init() {
 // advice that finds the queue full is dropped.
 const pageCacheDropsMax = 64
 
-// pageCacheDrop is a page-cache advice for a duplicate of a file's descriptor, which the
-// background goroutine closes.
+// pageCacheDrop is a page-cache advice for the file at path.
 type pageCacheDrop struct {
-	fd             int
+	path           string
 	offset, length int64
 }
 
@@ -51,36 +50,39 @@ var pageCacheDrops struct {
 	ch   chan pageCacheDrop
 }
 
-// fadviseDontNeed queues the advice to drop the page cache of [offset, offset+length) of
-// file, or from offset to the end when length is 0, for a background goroutine, and
-// returns: FADV_DONTNEED may block in the kernel (lru_add_drain_all drains the per-CPU
-// LRU caches of every CPU under a global mutex).
+// fadviseDontNeed is fadviseDontNeedPath for the path file was opened at.
 func fadviseDontNeed(file *os.File, offset int64, length int64) {
 	if file == nil {
 		return
 	}
+	fadviseDontNeedPath(file.Name(), offset, length)
+}
+
+// fadviseDontNeedPath queues the advice to drop the page cache of [offset,
+// offset+length) of the file at path, or from offset to the end when length is 0, for a
+// background goroutine, and returns: FADV_DONTNEED may block in the kernel
+// (lru_add_drain_all drains the per-CPU LRU caches of every CPU under a global mutex).
+// Queued advice holds no descriptor: the goroutine opens the file when it gives it, and
+// gives none for a file no longer at path.
+func fadviseDontNeedPath(path string, offset int64, length int64) {
 	pageCacheDrops.once.Do(func() {
 		pageCacheDrops.ch = make(chan pageCacheDrop, pageCacheDropsMax)
 		go dropPageCaches(pageCacheDrops.ch)
 	})
-	if len(pageCacheDrops.ch) == cap(pageCacheDrops.ch) {
-		return
-	}
-	fd, err := unix.FcntlInt(file.Fd(), unix.F_DUPFD_CLOEXEC, 0)
-	if err != nil {
-		return
-	}
 	select {
-	case pageCacheDrops.ch <- pageCacheDrop{fd: fd, offset: offset, length: length}:
+	case pageCacheDrops.ch <- pageCacheDrop{path: path, offset: offset, length: length}:
 	default:
-		_ = unix.Close(fd)
 	}
 }
 
 // dropPageCaches gives the advice queued on ch.
 func dropPageCaches(ch <-chan pageCacheDrop) {
 	for d := range ch {
-		(*pageCacheAdvise.Load())(d.fd, d.offset, d.length)
-		_ = unix.Close(d.fd)
+		fd, err := unix.Open(d.path, unix.O_RDONLY|unix.O_CLOEXEC, 0)
+		if err != nil {
+			continue
+		}
+		(*pageCacheAdvise.Load())(fd, d.offset, d.length)
+		_ = unix.Close(fd)
 	}
 }

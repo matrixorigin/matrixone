@@ -249,7 +249,11 @@ func (d *diskObjectStorage) Write(ctx context.Context, key string, r io.Reader, 
 	if err != nil {
 		return err
 	}
-	return d.publish(ctx, key, tempPath)
+	if err := d.publish(ctx, key, tempPath); err != nil {
+		return err
+	}
+	fadviseDontNeedPath(filepath.Join(d.path, key), 0, 0)
+	return nil
 }
 
 // stage writes the bytes of r, sizeHint when set, into a durable temporary file of d and
@@ -299,7 +303,6 @@ func (d *diskObjectStorage) stage(ctx context.Context, key string, r io.Reader, 
 	if err := tempFile.Sync(); err != nil {
 		return "", err
 	}
-	fadviseDontNeed(tempFile, 0, 0)
 	if err := tempFile.Close(); err != nil {
 		return "", err
 	}

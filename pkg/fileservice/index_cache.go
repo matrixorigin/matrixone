@@ -1217,6 +1217,9 @@ func (d *DiskCache) publishDir(ctx context.Context, diskPath, tmp string, files 
 		}
 		return false, err
 	}
+	for _, f := range files {
+		fadviseDontNeedPath(filepath.Join(diskPath, f.Name), 0, 0)
+	}
 
 	// An entry whose fence a delete tripped is removed, not indexed.
 	if !d.ranges.unstale(diskPath, fc) {
@@ -1244,11 +1247,7 @@ func (d *DiskCache) syncPath(path string) error {
 		return err
 	}
 	defer f.Close()
-	if err := d.fileSync(f); err != nil {
-		return err
-	}
-	fadviseDontNeed(f, 0, 0)
-	return nil
+	return d.fileSync(f)
 }
 
 func (d *DiskCache) createCacheTempDir(dir string) (string, error) {
