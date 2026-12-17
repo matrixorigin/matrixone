@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// Package correlatedexists holds the correlated grouped EXISTS scenario shared
+// by the one-CN SQL integration suite and the two-CN multicn suite, so each
+// topology runs it on that suite's shared base cluster.
 package correlatedexists
 
 import (
@@ -34,32 +37,25 @@ const groupedExists = `exists (
 	group by i.g having count(*) >= 2
 )`
 
-func TestCorrelatedGroupedExists(t *testing.T) {
-	for _, cnCount := range []int{1, 2} {
-		t.Run(fmt.Sprintf("%d-CN", cnCount), func(t *testing.T) {
-			cluster, err := embed.StartTestCluster(embed.WithCNCount(cnCount), embed.WithTestAdmissionContext(t.Context()))
-			if cluster != nil {
-				t.Cleanup(func() { require.NoError(t, cluster.Close()) })
-			}
+// Run checks the scenario with every CN of cluster as the coordinator, each in
+// its own schema.
+func Run(t *testing.T, cluster embed.Cluster, cnCount int) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+	defer cancel()
+	for cn := range cnCount {
+		t.Run(fmt.Sprintf("coordinator-%d", cn), func(t *testing.T) {
+			service, err := cluster.GetCNService(cn)
 			require.NoError(t, err)
+			db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", service.GetServiceConfig().CN.Frontend.Port))
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, db.Close()) })
+			require.NoError(t, testutils.WaitSystemBootstrap(ctx, db))
 
-			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
-			defer cancel()
-			for cn := range cnCount {
-				t.Run(fmt.Sprintf("coordinator-%d", cn), func(t *testing.T) {
-					service, err := cluster.GetCNService(cn)
-					require.NoError(t, err)
-					db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", service.GetServiceConfig().CN.Frontend.Port))
-					require.NoError(t, err)
-					t.Cleanup(func() { require.NoError(t, db.Close()) })
-					require.NoError(t, testutils.WaitSystemBootstrap(ctx, db))
-
-					conn, err := db.Conn(ctx)
-					require.NoError(t, err)
-					t.Cleanup(func() { require.NoError(t, conn.Close()) })
-					checkGroupedExists(t, ctx, conn, fmt.Sprintf("correlated_exists_%d", cn))
-				})
-			}
+			conn, err := db.Conn(ctx)
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, conn.Close()) })
+			checkGroupedExists(t, ctx, conn, fmt.Sprintf("correlated_exists_%d", cn))
 		})
 	}
 }

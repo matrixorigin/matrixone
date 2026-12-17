@@ -329,7 +329,7 @@ func (ndesc *NodeDescribeImpl) GetNodeBasicInfo(ctx context.Context, options *Ex
 		case plan.Node_FUNCTION_SCAN:
 			buf.WriteString(" on ")
 			if ndesc.Node.TableDef != nil && ndesc.Node.TableDef.TblFunc != nil {
-				buf.WriteString(ndesc.Node.TableDef.TblFunc.Name)
+				buf.WriteString(ndesc.Node.TableDef.TblFunc.DisplayName())
 			}
 		case plan.Node_INDEX_SEARCH_SCAN:
 			buf.WriteString(" on ")

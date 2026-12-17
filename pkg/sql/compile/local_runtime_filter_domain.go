@@ -351,7 +351,7 @@ func prepareLocalDomain(q *plan.Query, descriptor *plan.LocalRuntimeFilterDomain
 				bindLocalDomainProbes(descriptor, scans, domain)
 			}}
 		}
-		// A domain the estimate cannot size cannot be sized for more keys.
+		rows = joinBuildDomainFittingRows(types.T(descriptor.KeyType), rows, maxSources, probes, maxProbeNDV)
 		domain, peak := runtimefilter.NewLocalDomain(types.T(descriptor.KeyType), int64(math.Ceil(rows)), maxSources, probes, maxProbeNDV)
 		if domain == nil {
 			return localDomainAdmission{}
@@ -519,4 +519,24 @@ const joinBuildDomainHeadroomKeys = (4 << 20) * 8 / 10
 func joinBuildDomainKeys(estimate, maxProbeNDV float64) float64 {
 	return max(estimate, min(estimate*joinBuildDomainHeadroom,
 		plan2.JoinBuildDomainMaxPass*maxProbeNDV, joinBuildDomainHeadroomKeys))
+}
+
+// joinBuildDomainFittingRows caps the estimated build rows at the most keys a
+// domain can be sized for under its memory cap. An estimate above it may be
+// wrong: the domain runs with the largest filter it can have, and disables
+// itself if the build turns out to saturate it.
+func joinBuildDomainFittingRows(typ types.T, rows float64, sources, probes int, maxProbeNDV float64) float64 {
+	if d, _ := runtimefilter.NewLocalDomain(typ, int64(math.Ceil(rows)), sources, probes, maxProbeNDV); d != nil || rows < 2 {
+		return rows
+	}
+	lo, hi := int64(1), int64(math.Ceil(rows))
+	for lo < hi {
+		mid := lo + (hi-lo+1)/2
+		if d, _ := runtimefilter.NewLocalDomain(typ, mid, sources, probes, maxProbeNDV); d != nil {
+			lo = mid
+		} else {
+			hi = mid - 1
+		}
+	}
+	return float64(lo)
 }

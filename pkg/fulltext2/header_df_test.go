@@ -53,7 +53,7 @@ func TestLookupLoadedDFReadsOnlyHeader(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, 7, df)
 
-	idx := &Index{segments: []*Segment{seg}, liveOrd: [][]bool{nil}}
+	idx := &Index{segments: []*Segment{seg}, liveOrd: []docBitset{nil}}
 	gs := &globalStats{idx: idx, dfCache: make(map[string]int)}
 	require.Equal(t, 7, gs.df("term"))
 
@@ -230,7 +230,7 @@ func TestGlobalStatsDFLoadedDirtyStillUsesLivePostings(t *testing.T) {
 		"term": {docIDs: []int64{0, 1, 2}, tfs: []uint8{1, 1, 1}, positions: [][]int32{{0}, {0}, {0}}},
 	})
 	loaded := roundtrip(t, orig)
-	idx := &Index{segments: []*Segment{loaded}, liveOrd: [][]bool{{true, false, true}}}
+	idx := &Index{segments: []*Segment{loaded}, liveOrd: []docBitset{liveBits(true, false, true)}}
 	gs := &globalStats{idx: idx, dfCache: make(map[string]int)}
 	require.Equal(t, 2, gs.df("term"))
 }

@@ -217,9 +217,19 @@ func TestIssue32069SetMembershipOwners(t *testing.T) {
 				defer rows.Close()
 				require.True(t, rows.Next(), "the remote build and local result path must start")
 				stop()
+				read := 1
 				for rows.Next() {
+					read++
 				}
-				require.ErrorIs(t, rows.Err(), context.Canceled)
+				// database/sql closes the rows on cancellation asynchronously:
+				// a result already buffered on the client can be read to its
+				// end first. The receiver is then cancelled or has the whole
+				// result, never a silently truncated one.
+				if err := rows.Err(); err != nil {
+					require.ErrorIs(t, err, context.Canceled)
+				} else {
+					require.Equal(t, leftRows-rightRows, read, "a result that was not cancelled must be complete")
+				}
 				if closeErr := rows.Close(); closeErr != nil {
 					require.ErrorIs(t, closeErr, context.Canceled)
 				}

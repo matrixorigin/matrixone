@@ -276,6 +276,7 @@ func makeWindowSpec(refName *tree.CStr, partitionBy tree.Exprs, orderBy tree.Ord
     funcArgDecl *tree.FunctionArgDecl
     funcReturn *tree.ReturnType
     aggOptions *tree.AggregateOptions
+    tableCallbacks *tree.TableCallbacks
     aggFuncRef *tree.AggregateFuncRef
     typeRefs []tree.ResolvableTypeReference
     funcReturnColumn *tree.ReturnColumn
@@ -769,6 +770,7 @@ func makeWindowSpec(refName *tree.CStr, partitionBy tree.Exprs, orderBy tree.Ord
 // user-defined aggregates
 %token <str> AGGREGATE SFUNC STYPE COMBINEFUNC FINALFUNC INITCOND
 %token <str> MSFUNC MINVFUNC MSTYPE MFINALFUNC MINITCOND
+%token <str> INITFUNC NEXTFUNC
 
 // Sample Related.
 %token <str> PERCENT SAMPLE
@@ -936,6 +938,7 @@ func makeWindowSpec(refName *tree.CStr, partitionBy tree.Exprs, orderBy tree.Ord
 %type <funcArg> func_arg
 %type <funcArgDecl> func_arg_decl
 %type <aggOptions> aggregate_option_list aggregate_option
+%type <tableCallbacks> table_callback_option_list table_callback_option
 %type <aggFuncRef> aggregate_func_ref
 %type <typeRefs> aggregate_stype_list
 %type <exprs> aggregate_init_list
@@ -6135,6 +6138,14 @@ show_create_stmt:
     {
 	    $$ = &tree.ShowCreatePublications{Name: $4}
     }
+|   SHOW CREATE FUNCTION proc_name
+    {
+        $$ = &tree.ShowCreateRoutine{IsFunction: true, Name: $4}
+    }
+|   SHOW CREATE PROCEDURE proc_name
+    {
+        $$ = &tree.ShowCreateRoutine{Name: $4}
+    }
 
 show_servers_stmt:
     SHOW BACKEND SERVERS
@@ -9651,6 +9662,44 @@ create_function_stmt:
         node.Mode = Options.Mode
         node.NullPolicy = Options.NullPolicy
         $$ = node
+    }
+|   CREATE replace_opt FUNCTION func_name '(' func_args_list_opt ')' RETURNS TABLE '(' func_return_column_list ')' '(' table_callback_option_list ')'
+    {
+        node := tree.NewCreateFunction($2, $4, $6, tree.NewTableReturnType($11), "", false, "", "")
+        node.Callbacks = $14
+        $$ = node
+    }
+
+table_callback_option_list:
+    table_callback_option
+    {
+        $$ = $1
+    }
+|   table_callback_option_list ',' table_callback_option
+    {
+        if err := $1.Merge($3); err != nil {
+            yylex.Error(err.Error())
+            goto ret1
+        }
+        $$ = $1
+    }
+
+table_callback_option:
+    STYPE '=' column_type
+    {
+        $$ = &tree.TableCallbacks{SType: []tree.ResolvableTypeReference{$3}}
+    }
+|   STYPE '=' '(' aggregate_stype_list ')'
+    {
+        $$ = &tree.TableCallbacks{SType: $4, Multi: true}
+    }
+|   INITFUNC '=' aggregate_func_ref
+    {
+        $$ = &tree.TableCallbacks{InitFunc: $3}
+    }
+|   NEXTFUNC '=' aggregate_func_ref
+    {
+        $$ = &tree.TableCallbacks{NextFunc: $3}
     }
 
 create_aggregate_stmt:
@@ -18594,6 +18643,8 @@ non_reserved_keyword:
 |	MSTYPE
 |	MFINALFUNC
 |	MINITCOND
+|	INITFUNC
+|	NEXTFUNC
 |	SAMPLE
 |	PERCENT
 |	OWNERSHIP

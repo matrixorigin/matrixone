@@ -1275,7 +1275,6 @@ func doRestorePitr(ctx context.Context, ses *Session, stmt *tree.RestorePitr) (s
 	viewMap := make(map[string]*tableInfo)
 	databaseRecreated := false
 
-	queryPublicationRestoreState(ctx).deferPitr = true
 	// restore according the restore level
 	switch restoreLevel {
 	case tree.RESTORELEVELACCOUNT:
@@ -1334,9 +1333,8 @@ func doRestorePitr(ctx context.Context, ses *Session, stmt *tree.RestorePitr) (s
 		}
 	}
 
-	for _, pub := range queryPublicationRestoreState(ctx).pitrPublications {
-		toCtx := defines.AttachAccount(ctx, tenantInfo.TenantID, pub.Creator, pub.Owner)
-		if err = createPublicationFromRestoreInfo(toCtx, bh, pub, ts, publicationOmittedViews(viewMap)); err != nil {
+	if queryPublicationRestoreState(ctx).pitrReplayDB {
+		if err = createPubByPitr(ctx, ses.GetService(), bh, pitrName, dbName, tenantInfo.TenantID, ts, publicationOmittedViews(viewMap)); err != nil {
 			return stats, err
 		}
 	}
@@ -1705,14 +1703,12 @@ func restoreToDatabaseOrTableWithPitr(
 		}
 	}
 
-	// Only database-level PITR replays here. Account PITR waits for all
-	// restored databases, foreign keys, and views before replaying grants.
-	if !restoreToTbl && ctx.Value(tree.CloneLevelCtxKey{}) != tree.RestoreCloneLevelAccount {
-		getLogger(sid).Info(fmt.Sprintf("[%s] start to create pub: %v", pitrName, dbName))
-		if err = createPubByPitr(ctx, sid, bh, pitrName, dbName, curAccount, ts, nil); err != nil {
-			return
-		}
+	// A subscription restore returns from its own branch above. An account
+	// restore replays all of its publications together after restoring views.
+	if state := queryPublicationRestoreState(ctx); state != nil && ctx.Value(tree.CloneLevelCtxKey{}) == tree.RestoreCloneLevelDatabase {
+		state.pitrReplayDB = databaseRecreated
 	}
+
 	return
 }
 
@@ -2744,7 +2740,7 @@ func getCreateDatabaseSqlInPitr(ctx context.Context,
 	return definition, err
 }
 
-// createPubByPitr create pub after the database is created by pitr
+// createPubByPitr replays a restored database's publications after its tables and views exist.
 func createPubByPitr(
 	ctx context.Context,
 	sid string,
@@ -2772,22 +2768,18 @@ func createPubByPitr(
 		return err
 	}
 
-	// restore pub to toAccount
+	var batch publicationReplayBatch
 	for _, pubInfo := range pubInfos {
-		if state := queryPublicationRestoreState(ctx); pubInfo.IsQuery() && state != nil && state.deferPitr {
-			state.pitrPublications = append(state.pitrPublications, pubInfo)
-			continue
-		}
 		// mo_pubs stores the role in owner and the user in creator.  AttachAccount
 		// takes the user before the role, so keep the historical publication
 		// identities in their respective context slots while replaying the CREATE.
 		toCtx := defines.AttachAccount(ctx, toAccountId, pubInfo.Creator, pubInfo.Owner)
 		getLogger(sid).Info(fmt.Sprintf("[%s] recreate publication %s for database %s", pitrName, pubInfo.PubName, pubInfo.DbName))
-		if err = createPublicationFromRestoreInfo(toCtx, bh, pubInfo, ts, omittedViews); err != nil {
+		if err = createPublicationFromRestoreInfo(toCtx, bh, pubInfo, ts, omittedViews, &batch); err != nil {
 			return
 		}
 	}
-	return
+	return batch.write(ctx, bh)
 }
 
 // updatePitrObjectId

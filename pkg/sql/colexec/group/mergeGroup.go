@@ -346,7 +346,7 @@ func (mergeGroup *MergeGroup) buildOneBatch(proc *process.Process, bat *batch.Ba
 			for {
 				var err error
 				if mergeGroup.ctr.hr.IsEmpty() {
-					err = mergeGroup.ctr.buildHashTable(proc.Ctx, 0)
+					err = mergeGroup.ctr.buildInputHashTable(proc.Ctx, mergeGroup.OpAnalyzer)
 				}
 				if err == nil {
 					err = mergeGroup.ctr.hr.TxnItr.PreviewInsert(
@@ -555,7 +555,7 @@ func (mergeGroup *MergeGroup) prepareBuildBatch(
 	}
 	if ctr.hr.IsEmpty() {
 		ctr.initGroupKeyTypesFromBatch(keys)
-		if err := ctr.buildHashTable(proc.Ctx, 0); err != nil {
+		if err := ctr.buildInputHashTable(proc.Ctx, mergeGroup.OpAnalyzer); err != nil {
 			return err
 		}
 	}

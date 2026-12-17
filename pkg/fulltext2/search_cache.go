@@ -237,13 +237,14 @@ func (s *Fulltext2Search) EmptyGeneration() bool {
 	return s.loaded && s.baseSegs == 0 && s.tailSegs == 0
 }
 
-// GetIndexSize reports the Go-heap cost of the loaded index, charged with the SAME per-doc
-// model checkBaseLoadBudget uses to admit the load in the first place (estBytesPerDocHeap), so
-// the governor bounds exactly the quantity that gate measured. Base posting blocks are excluded
-// for the same reason they are excluded there: they are views into a shared read-only mmap --
-// reclaimable OS page cache, not heap, and they cannot OOM the CN. Nothing here is device
-// resident, so the device figure is 0.
-// GetIndexSize charges the doc heap PLUS the file this entry maps.
+// GetIndexSize reports the Go-heap cost of the index. Before Load it reports what the load is
+// about to cost, with the same per-doc peak checkBaseLoadBudget admits it by
+// (estBytesPerDocLoad). After Load it charges each segment's resident tables and any
+// in-memory archive it views (residentBytes), plus the liveness bitsets. Base posting blocks
+// are excluded from the heap figure for the same reason they are excluded from the gate: they
+// are views into a read-only mmap -- reclaimable OS page cache, not heap. Nothing here is
+// device resident, so the device figure is 0.
+// GetIndexSize charges the heap PLUS the file this entry maps.
 //
 // The mapping is not shared between cache entries: LoadFromStorage spills to a fresh LOCAL file
 // per load and mmaps it whole, so a second named-snapshot key of the same index maps its own
@@ -253,17 +254,19 @@ func (s *Fulltext2Search) EmptyGeneration() bool {
 func (s *Fulltext2Search) GetIndexSize() (hostBytes, deviceBytes int64) {
 	if !s.loaded || s.idx == nil {
 		// Between Preload and Load: report what Load is about to cost, mapping included.
-		return s.preloadNdoc*estBytesPerDocHeap + max(s.preloadBytes, 0) + max(s.preloadTailBytes, 0), 0
+		return s.preloadNdoc*estBytesPerDocLoad + max(s.preloadBytes, 0) + max(s.preloadTailBytes, 0), 0
 	}
-	var ndoc, mapped int64
+	var host int64
 	for _, seg := range s.idx.segments {
 		if seg == nil {
 			continue
 		}
-		ndoc += seg.N
-		mapped += int64(len(seg.mmapData))
+		host += seg.residentBytes() + int64(len(seg.mmapData))
 	}
-	return ndoc*estBytesPerDocHeap + mapped, 0
+	for _, live := range s.idx.liveOrd {
+		host += 8 * int64(len(live))
+	}
+	return host, 0
 }
 
 // BuildTS returns the greatest source-table commit this loaded generation reflects
