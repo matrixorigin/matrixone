@@ -1604,8 +1604,9 @@ type LimitBinder struct {
 type PartitionBinder struct {
 	baseBinder
 	// stored is set when the binder re-binds a table's stored partition
-	// definition (ADD PARTITION), which may call a user-defined function
-	// created before new definitions refused them.
+	// definition (ADD PARTITION, and a CREATE that replays a table: LIKE,
+	// CLONE, TRUNCATE, a copying ALTER), which may call a user-defined
+	// function created before new definitions refused them.
 	stored bool
 }
 
