@@ -377,7 +377,7 @@ func TestPrefixCursorPostingRepresentations(t *testing.T) {
 			require.Equal(t, 2, len(c.subs))
 			require.Equal(t, int(seg.N), c.df, "estimate saturates at N")
 			var n int
-			seg.visitPhraseCursors([]phraseCursorSlot{{c, single, c.df, 0}}, true, func(ord int64, tf int) {
+			seg.visitPhraseCursors([]phraseCursorSlot{{c, single, c.df, 0}}, true, nil, func(ord int64, tf int) {
 				require.Equal(t, int64(n), ord, "union emits each doc once")
 				require.Equal(t, 1, tf)
 				n++

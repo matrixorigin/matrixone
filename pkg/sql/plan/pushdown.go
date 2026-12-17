@@ -122,7 +122,7 @@ func (builder *QueryBuilder) tryRewriteLeftJoinNullFilter(
 			found = true
 			continue
 		}
-		if exprRefsAnyTag(filter, rightTags) {
+		if exprRefsAnyTag(filter, rightTags) || ContainsVolatileFunction(filter) {
 			return nodeID, false
 		}
 		kept = append(kept, filter)
@@ -319,11 +319,7 @@ func (builder *QueryBuilder) canPushTablesDatabaseFilter(node *plan.Node, filter
 		}
 	}
 	if node.NodeType != plan.Node_UNION_ALL || len(node.BindingTags) != 1 || col.RelPos != node.BindingTags[0] ||
-		len(node.ViewPath) == 0 || len(node.Children) != 2 {
-		return false
-	}
-	owner := node.ViewPath[len(node.ViewPath)-1]
-	if !strings.EqualFold(owner.GetDatabaseName(), INFORMATION_SCHEMA) || !strings.EqualFold(owner.GetViewName(), "tables") {
+		len(node.Children) != 2 || !inInformationSchemaTables(node) {
 		return false
 	}
 	for _, child := range node.Children {
@@ -332,6 +328,14 @@ func (builder *QueryBuilder) canPushTablesDatabaseFilter(node *plan.Node, filter
 		}
 	}
 	return true
+}
+
+func inInformationSchemaTables(node *plan.Node) bool {
+	if len(node.ViewPath) == 0 {
+		return false
+	}
+	owner := node.ViewPath[len(node.ViewPath)-1]
+	return strings.EqualFold(owner.GetDatabaseName(), INFORMATION_SCHEMA) && strings.EqualFold(owner.GetViewName(), "tables")
 }
 
 func passesTablesColumn(node *plan.Node, column *plan.Expr) bool {
@@ -1902,6 +1906,13 @@ func (builder *QueryBuilder) pushdownLimitToTableScan(nodeID int32) {
 	}
 	if node.NodeType == plan.Node_PROJECT && len(node.Children) > 0 &&
 		(node.Limit != nil || node.Offset != nil) {
+		for _, expr := range node.ProjectList {
+			if ContainsVolatileFunction(expr) {
+				// Moving pagination below the projection would skip volatile
+				// evaluations for rows beyond the requested window.
+				return
+			}
+		}
 		child := builder.qry.Nodes[node.Children[0]]
 		if (child.NodeType == plan.Node_TABLE_SCAN && !scanHasFullTextBooleanComposition(child)) ||
 			builder.canPushLimitToSort(node, child) {
@@ -1915,6 +1926,16 @@ func (builder *QueryBuilder) pushdownLimitToTableScan(nodeID int32) {
 			// Compilation retains the global LIMIT at the function scan.
 			// Only a serial numeric producer also uses it to cap generation.
 			child.Limit, node.Limit = node.Limit, nil
+		} else if canPushLimitToCallbackUdtf(node, child) {
+			// A callback table function stops calling NEXTFUNC once it
+			// has made the rows LIMIT and OFFSET read. The LIMIT stays
+			// above it as well: compilation keeps a pushed LIMIT at the
+			// function scan, and the project keeps an OFFSET.
+			if node.Offset == nil {
+				child.Limit, node.Limit = node.Limit, nil
+			} else if limit, ok := buildCandidateLimit(node.Limit, node.Offset); ok {
+				child.Limit = limit
+			}
 		} else if node.Offset == nil &&
 			child.NodeType == plan.Node_FUNCTION_SCAN &&
 			child.TableDef != nil && child.TableDef.TblFunc != nil &&
@@ -1931,6 +1952,30 @@ func (builder *QueryBuilder) pushdownLimitToTableScan(nodeID int32) {
 			}
 		}
 	}
+}
+
+// canPushLimitToCallbackUdtf says whether the LIMIT of project can cap a
+// callback table function's rows: the function is called once, from
+// constant arguments (not per row of another FROM item), and the project
+// passes its rows through in order.
+func canPushLimitToCallbackUdtf(project, scan *plan.Node) bool {
+	if scan.NodeType != plan.Node_FUNCTION_SCAN ||
+		scan.GetTableDef().GetTblFunc().GetName() != UdtfFunctionName ||
+		len(scan.Children) != 0 || !plainUnboundedInputNode(scan) ||
+		project.Limit == nil || len(project.Children) != 1 || project.RankOption != nil ||
+		len(project.OrderBy) != 0 || len(project.FilterList) != 0 || project.ExtraOptions != "" {
+		return false
+	}
+	// A literal LIMIT 0 on the project lets compilation skip the producer.
+	if limit, ok := getLiteralUint64(project.Limit); ok && limit == 0 {
+		return false
+	}
+	for _, arg := range scan.TblFuncExprList {
+		if exprHasColRef(arg) || hasCorrCol(arg) {
+			return false
+		}
+	}
+	return true
 }
 
 func canPushLimitToGenerateSeries(project, scan *plan.Node) bool {

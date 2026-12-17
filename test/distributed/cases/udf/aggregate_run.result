@@ -1,0 +1,109 @@
+drop database if exists uda_run;
+create database uda_run;
+use uda_run;
+create table t (g int, a bigint, d double, s varchar(10));
+insert into t values (1, 1, 1.5, 'x'), (1, 2, 2.5, 'y'), (2, 3, null, 'z'), (2, null, 4.0, null), (3, null, null, 'w');
+create function avg_step(s double, n bigint, x double) returns (s double, n bigint) language starlark as 'def main(s, n, x): return (s, n) if x == None else (s + x, n + 1)' handler 'main';
+create function lax_step(s double, n bigint, x double) returns (s double, n bigint) language starlark as 'def main(s, n, x): return (s + x, n + 1)' handler 'main';
+create function avg_combine(s double, n bigint, s2 double, n2 bigint) returns (s double, n bigint) language starlark as 'def main(s, n, s2, n2): return (s + s2, n + n2)' handler 'main';
+create function add_one(x bigint) returns bigint language sql as '$1 + 1';
+create aggregate my_sum (bigint) (sfunc = '+', stype = bigint, combinefunc = '+');
+create aggregate my_sum1 (bigint) (sfunc = '+', stype = bigint);
+create aggregate my_avg (double) (sfunc = avg_step, stype = (double, bigint), combinefunc = avg_combine, finalfunc = '/', initcond = (0, 0));
+create aggregate lax_avg (double) (sfunc = lax_step, stype = (double, bigint), finalfunc = '/', initcond = (0, 0));
+create aggregate plus_one (bigint) (sfunc = '+', stype = bigint, finalfunc = add_one);
+create aggregate from_minus (bigint) (sfunc = '+', stype = bigint, initcond = -5);
+create aggregate cat (varchar) (sfunc = concat, stype = text, initcond = '');
+create aggregate quoted (varchar) (sfunc = concat, stype = text, initcond = 'it''s:');
+select g, my_sum(a), my_sum1(a), sum(a), my_avg(d), avg(d), plus_one(a) from t group by g order by g;
+➤ g[4,32,0]  ¦  my_sum(a)[-5,64,0]  ¦  my_sum1(a)[-5,64,0]  ¦  sum(a)[3,38,0]  ¦  my_avg(d)[8,53,31]  ¦  avg(d)[8,53,31]  ¦  plus_one(a)[-5,64,0]  𝄀
+1  ¦  3  ¦  3  ¦  3  ¦  2.0  ¦  2.0  ¦  4  𝄀
+2  ¦  3  ¦  3  ¦  3  ¦  4.0  ¦  4.0  ¦  4  𝄀
+3  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null
+select my_sum(a), my_sum1(a), my_avg(d), plus_one(a), cat(s) from t;
+➤ my_sum(a)[-5,64,0]  ¦  my_sum1(a)[-5,64,0]  ¦  my_avg(d)[8,53,31]  ¦  plus_one(a)[-5,64,0]  ¦  cat(s)[-1,16383,0]  𝄀
+6  ¦  6  ¦  2.6666666666666665  ¦  7  ¦  xyzw
+select g, from_minus(a), quoted(s) from t group by g order by g;
+➤ g[4,32,0]  ¦  from_minus(a)[-5,64,0]  ¦  quoted(s)[-1,16383,0]  𝄀
+1  ¦  -2  ¦  it's:xy  𝄀
+2  ¦  -2  ¦  it's:z  𝄀
+3  ¦  -5  ¦  it's:w
+select g, cat(s), my_sum(a) from t where g >= 2 group by g order by g;
+➤ g[4,32,0]  ¦  cat(s)[-1,16383,0]  ¦  my_sum(a)[-5,64,0]  𝄀
+2  ¦  z  ¦  3  𝄀
+3  ¦  w  ¦  null
+select lax_avg(d) from t where g = 1;
+➤ lax_avg(d)[8,53,31]  𝄀
+2.0
+select lax_avg(d) from t;
+invalid input: Starlark function main: Traceback (most recent call last):
+  <starlark udf>:1:30: in main
+Error: unknown binary op: float + NoneType
+select g, my_sum(a) from t group by g having my_sum(a) > 2 order by my_sum(a);
+➤ g[4,32,0]  ¦  my_sum(a)[-5,64,0]  𝄀
+1  ¦  3  𝄀
+2  ¦  3
+create aggregate cat_in_order (varchar) (sfunc = concat, stype = text, initcond = '');
+select cat_in_order(s) from (select s from t order by s desc) x;
+➤ cat_in_order(s)[-1,16383,0]  𝄀
+zyxw
+select my_sum(a), my_avg(d), from_minus(a), quoted(s) from t where g > 3;
+➤ my_sum(a)[-5,64,0]  ¦  my_avg(d)[8,53,31]  ¦  from_minus(a)[-5,64,0]  ¦  quoted(s)[-1,16383,0]  𝄀
+null  ¦  null  ¦  -5  ¦  it's:
+select g, my_sum(a) from t where g > 3 group by g;
+➤ g[4,32,0]  ¦  my_sum(a)[-5,64,0]
+create view v as select g, my_avg(d) m from t group by g;
+select * from v order by g;
+➤ g[4,32,0]  ¦  m[8,53,31]  𝄀
+1  ¦  2.0  𝄀
+2  ¦  4.0  𝄀
+3  ¦  null
+prepare s1 from 'select my_sum(a) from t where g = ?';
+set @g = 1;
+execute s1 using @g;
+➤ my_sum(t.a)[-5,64,0]  𝄀
+3
+deallocate prepare s1;
+create table big (g int, v bigint);
+insert into big select result % 1000, result from generate_series(1, 200000) g;
+select count(*), sum(s1 = s), sum(s2 = s), sum(abs(m - a) < 1e-6), sum(l = n) from (select g, my_sum(v) s1, my_sum1(v) s2, sum(v) s, my_avg(v) m, avg(v) a, length(cat(cast(v % 10 as varchar))) l, count(v) n from big group by g) x;
+➤ count(*)[-5,64,0]  ¦  sum(s1 = s)[-5,64,0]  ¦  sum(s2 = s)[-5,64,0]  ¦  sum(abs(m - a) < 1e-6)[-5,64,0]  ¦  sum(l = n)[-5,64,0]  𝄀
+1000  ¦  1000  ¦  1000  ¦  1000  ¦  1000
+select my_sum(v), my_sum1(v), sum(v), my_avg(v) from big;
+➤ my_sum(v)[-5,64,0]  ¦  my_sum1(v)[-5,64,0]  ¦  sum(v)[3,38,0]  ¦  my_avg(v)[8,53,31]  𝄀
+20000100000  ¦  20000100000  ¦  20000100000  ¦  100000.5
+set @saved_dop = @@max_dop;
+set @saved_spill = @@agg_spill_mem;
+set @@max_dop = 1;
+set @@agg_spill_mem = 1000;
+select count(*), sum(s1 = s), sum(abs(m - a) < 1e-6) from (select v % 50000 g, my_sum(v) s1, sum(v) s, my_avg(v) m, avg(v) a from big group by v % 50000) x;
+➤ count(*)[-5,64,0]  ¦  sum(s1 = s)[-5,64,0]  ¦  sum(abs(m - a) < 1e-6)[-5,64,0]  𝄀
+50000  ¦  50000  ¦  50000
+explain (analyze true) select v % 50000 g, my_sum(v), my_avg(v) from big group by v % 50000;
+-- @regex("SpillRows=[1-9][0-9]*", true)
+➤ ap query plan on one cn(24 core)[12,-1,0]  𝄀
+Project  𝄀
+  Analyze: timeConsumed=0ms waitTime=0ms inputRows=50000 outputRows=50000 (min=50000, max=50000) InputSize=1.14 MiB OutputSize=1.14 MiB ReadSize=0 bytes|0 bytes|0 bytes MemorySize=1.64 KiB (min=1.64 KiB, max=1.64 KiB)  𝄀
+  ->  Aggregate  𝄀
+        Analyze: timeConsumed=549ms waitTime=0ms inputRows=200000 outputRows=50000 (min=50000, max=50000) InputSize=1.53 MiB OutputSize=1.14 MiB ReadSize=0 bytes|0 bytes|0 bytes MemorySize=3.79 MiB (min=3.79 MiB, max=3.79 MiB) SpillRows=400000 SpillSize=14.03 MiB (min=14.03 MiB, max=14.03 MiB)  𝄀
+        Group Key: (big.v % 50000)  𝄀
+        Aggregate Functions: uda_run.my_sum(big.v), uda_run.my_avg(cast(big.v AS DOUBLE))  𝄀
+        ->  Table Scan on uda_run.big  𝄀
+              Analyze: timeConsumed=0ms waitTime=0ms inputBlocks=25 inputRows=200000 outputRows=200000 (min=200000, max=200000) InputSize=1.53 MiB OutputSize=1.53 MiB ReadSize=782.88 KiB|0 bytes|0 bytes MemorySize=128.00 KiB (min=128.00 KiB, max=128.00 KiB)
+select count(*), sum(s1 = s) from (select v % 50000 g, my_sum1(v) s1, sum(v) s from big group by v % 50000) x;
+➤ count(*)[-5,64,0]  ¦  sum(s1 = s)[-5,64,0]  𝄀
+50000  ¦  50000
+explain (analyze true) select v % 50000 g, my_sum1(v) from big group by v % 50000;
+-- @regex("SpillRows=[1-9]", false)
+➤ ap query plan on one cn(24 core)[12,-1,0]  𝄀
+Project  𝄀
+  Analyze: timeConsumed=0ms waitTime=0ms inputRows=50000 outputRows=50000 (min=50000, max=50000) InputSize=781.25 KiB OutputSize=781.25 KiB ReadSize=0 bytes|0 bytes|0 bytes MemorySize=128.00 KiB (min=128.00 KiB, max=128.00 KiB)  𝄀
+  ->  Aggregate  𝄀
+        Analyze: timeConsumed=48ms waitTime=0ms inputRows=200000 outputRows=50000 (min=50000, max=50000) InputSize=1.53 MiB OutputSize=781.25 KiB ReadSize=0 bytes|0 bytes|0 bytes MemorySize=0 bytes (min=0 bytes, max=0 bytes)  𝄀
+        Group Key: (big.v % 50000)  𝄀
+        Aggregate Functions: uda_run.my_sum1(big.v)  𝄀
+        ->  Table Scan on uda_run.big  𝄀
+              Analyze: timeConsumed=0ms waitTime=0ms inputBlocks=25 inputRows=200000 outputRows=200000 (min=200000, max=200000) InputSize=1.53 MiB OutputSize=1.53 MiB ReadSize=782.88 KiB|0 bytes|0 bytes MemorySize=128.00 KiB (min=128.00 KiB, max=128.00 KiB)
+set @@max_dop = @saved_dop;
+set @@agg_spill_mem = @saved_spill;
+drop database uda_run;

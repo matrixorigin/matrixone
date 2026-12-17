@@ -2153,16 +2153,31 @@ func TestRemovalsPastTheBoundCountOnlyTakenPublications(t *testing.T) {
 					return n == extra
 				}, 10*time.Second, time.Millisecond)
 			}
-			// Fill the removal queue.
+			// Fill the removal queue. A retirement retry queued meanwhile takes a slot; the
+			// delete that then finds the queue full queues the sweep once its context ends.
 			for i := 0; i < publisherQueueSize; i++ {
-				require.NoError(t, fs.Delete(ctx, fmt.Sprintf("r%d", i)))
+				fctx, cancel := context.WithTimeout(ctx, diskCacheLifecycleTestTimeout)
+				require.NoError(t, fs.Delete(fctx, fmt.Sprintf("r%d", i)))
+				cancel()
 			}
-			queued := func() int {
+			queuedLen := func() int {
 				d.pub.mu.Lock()
 				defer d.pub.mu.Unlock()
 				return d.pub.mu.queued.Len()
 			}
-			require.Equal(t, publisherQueueSize, queued())
+			// queued counts the queued removals of deletes and the sweep.
+			queued := func() int {
+				d.pub.mu.Lock()
+				defer d.pub.mu.Unlock()
+				n := 0
+				for e := d.pub.mu.queued.Front(); e != nil; e = e.Next() {
+					if q := e.Value.(*publication); q.sweep || q.job.kind == rangeDeleteJobKind {
+						n++
+					}
+				}
+				return n
+			}
+			require.GreaterOrEqual(t, queuedLen(), publisherQueueSize)
 			// Deletes whose context ends while the queue is full.
 			for i := 0; i < extra; i++ {
 				name := fmt.Sprintf("p%d", i)

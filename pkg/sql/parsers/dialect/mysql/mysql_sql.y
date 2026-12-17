@@ -275,6 +275,10 @@ func makeWindowSpec(refName *tree.CStr, partitionBy tree.Exprs, orderBy tree.Ord
     funcArgs tree.FunctionArgs
     funcArgDecl *tree.FunctionArgDecl
     funcReturn *tree.ReturnType
+    aggOptions *tree.AggregateOptions
+    tableCallbacks *tree.TableCallbacks
+    aggFuncRef *tree.AggregateFuncRef
+    typeRefs []tree.ResolvableTypeReference
     funcReturnColumn *tree.ReturnColumn
     funcReturnColumns []*tree.ReturnColumn
     pythonFunctionOptions tree.PythonFunctionOptions
@@ -763,6 +767,11 @@ func makeWindowSpec(refName *tree.CStr, partitionBy tree.Exprs, orderBy tree.Ord
 // python udf
 %token <str> HANDLER
 
+// user-defined aggregates
+%token <str> AGGREGATE SFUNC STYPE COMBINEFUNC FINALFUNC INITCOND
+%token <str> MSFUNC MINVFUNC MSTYPE MFINALFUNC MINITCOND
+%token <str> INITFUNC NEXTFUNC
+
 // Sample Related.
 %token <str> PERCENT SAMPLE
 
@@ -928,6 +937,13 @@ func makeWindowSpec(refName *tree.CStr, partitionBy tree.Exprs, orderBy tree.Ord
 %type <funcArgs> func_args_list_opt func_args_list
 %type <funcArg> func_arg
 %type <funcArgDecl> func_arg_decl
+%type <aggOptions> aggregate_option_list aggregate_option
+%type <tableCallbacks> table_callback_option_list table_callback_option
+%type <aggFuncRef> aggregate_func_ref
+%type <typeRefs> aggregate_stype_list
+%type <exprs> aggregate_init_list
+%type <expr> aggregate_init_value
+%type <statement> create_aggregate_stmt drop_aggregate_stmt
 %type <funcReturn> func_return func_return_list func_return_value
 %type <funcReturnColumn> func_return_column
 %type <funcReturnColumns> func_return_column_list
@@ -1020,7 +1036,7 @@ func makeWindowSpec(refName *tree.CStr, partitionBy tree.Exprs, orderBy tree.Ord
 %type <str> equal_opt column_keyword_opt
 %type <str> as_opt_id name_string
 %type <cstr> ident as_name_opt db_name_ident ident_or_end
-%type <str> table_alias explain_sym prepare_sym deallocate_sym stmt_name reset_sym
+%type <str> table_alias unpivot_alias explain_sym prepare_sym deallocate_sym stmt_name reset_sym
 %type <unresolvedObjectName> unresolved_object_name table_column_name
 %type <unresolvedObjectName> table_name_unresolved
 %type <comparisionExpr> like_opt
@@ -1228,6 +1244,7 @@ func makeWindowSpec(refName *tree.CStr, partitionBy tree.Exprs, orderBy tree.Ord
 // boundary so existing generated lexer constants remain stable.
 %token <str> SERIAL
 %token <str> FLUSH
+%token UNPIVOT
 %type<tableLock> table_lock_elem
 %type<tableLocks> table_lock_list
 %type<tableLockType> table_lock_type
@@ -1605,6 +1622,8 @@ snapshot_object_opt:
         $$ = tree.ObjectInfo{
             SLevel: spLevel,
             ObjName: tree.Identifier($2.Compare() + "." + $3.Compare()),
+            DatabaseName: tree.Identifier($2.Compare()),
+            TableName: tree.Identifier($3.Compare()),
         }
     }
 |   TABLE ident ident FROM ident PUBLICATION ident
@@ -1615,6 +1634,8 @@ snapshot_object_opt:
         $$ = tree.ObjectInfo{
             SLevel: spLevel,
             ObjName: tree.Identifier($2.Compare() + "." + $3.Compare()),
+            DatabaseName: tree.Identifier($2.Compare()),
+            TableName: tree.Identifier($3.Compare()),
             AccountName: tree.Identifier($5.Compare()),
             PubName: tree.Identifier($7.Compare()),
         }
@@ -6117,6 +6138,14 @@ show_create_stmt:
     {
 	    $$ = &tree.ShowCreatePublications{Name: $4}
     }
+|   SHOW CREATE FUNCTION proc_name
+    {
+        $$ = &tree.ShowCreateRoutine{IsFunction: true, Name: $4}
+    }
+|   SHOW CREATE PROCEDURE proc_name
+    {
+        $$ = &tree.ShowCreateRoutine{Name: $4}
+    }
 
 show_servers_stmt:
     SHOW BACKEND SERVERS
@@ -6187,6 +6216,7 @@ drop_ddl_stmt:
 |   drop_user_stmt
 |   drop_account_stmt
 |   drop_function_stmt
+|   drop_aggregate_stmt
 |   drop_sequence_stmt
 |   drop_publication_stmt
 |   drop_ccpr_subscription_stmt
@@ -6336,6 +6366,15 @@ drop_function_stmt:
         var args = $6
         var dropFunction = tree.NewDropFunction(name, args)
         dropFunction.IfExists = ifExists
+        $$ = dropFunction
+    }
+
+drop_aggregate_stmt:
+    DROP AGGREGATE exists_opt func_name '(' func_args_list_opt ')'
+    {
+        var dropFunction = tree.NewDropFunction($4, $6)
+        dropFunction.IfExists = $3
+        dropFunction.Aggregate = true
         $$ = dropFunction
     }
 
@@ -8964,6 +9003,26 @@ table_factor:
 	{
 		$$ = $2
 	}
+|   table_factor UNPIVOT '(' ident FOR ident IN '(' column_list ')' ')' unpivot_alias
+    {
+        $$ = &tree.UnpivotTableExpr{
+            Source: $1,
+            Value: tree.Identifier($4.Origin()),
+            Name: tree.Identifier($6.Origin()),
+            Columns: $9,
+            Alias: tree.Identifier($12),
+        }
+    }
+
+unpivot_alias:
+    ident
+    {
+        $$ = yylex.(*Lexer).GetDbOrTblName($1.Origin())
+    }
+|   AS ident
+    {
+        $$ = yylex.(*Lexer).GetDbOrTblName($2.Origin())
+    }
 
 table_subquery:
     // The scanner returns ID when OFFSET is an implicit alias. A real OFFSET
@@ -9231,6 +9290,7 @@ create_ddl_stmt:
 |   create_index_stmt
 |   create_view_stmt
 |   create_function_stmt
+|   create_aggregate_stmt
 |   create_extension_stmt
 |   create_sequence_stmt
 |   create_procedure_stmt
@@ -9602,6 +9662,162 @@ create_function_stmt:
         node.Mode = Options.Mode
         node.NullPolicy = Options.NullPolicy
         $$ = node
+    }
+|   CREATE replace_opt FUNCTION func_name '(' func_args_list_opt ')' RETURNS TABLE '(' func_return_column_list ')' '(' table_callback_option_list ')'
+    {
+        node := tree.NewCreateFunction($2, $4, $6, tree.NewTableReturnType($11), "", false, "", "")
+        node.Callbacks = $14
+        $$ = node
+    }
+
+table_callback_option_list:
+    table_callback_option
+    {
+        $$ = $1
+    }
+|   table_callback_option_list ',' table_callback_option
+    {
+        if err := $1.Merge($3); err != nil {
+            yylex.Error(err.Error())
+            goto ret1
+        }
+        $$ = $1
+    }
+
+table_callback_option:
+    STYPE '=' column_type
+    {
+        $$ = &tree.TableCallbacks{SType: []tree.ResolvableTypeReference{$3}}
+    }
+|   STYPE '=' '(' aggregate_stype_list ')'
+    {
+        $$ = &tree.TableCallbacks{SType: $4, Multi: true}
+    }
+|   INITFUNC '=' aggregate_func_ref
+    {
+        $$ = &tree.TableCallbacks{InitFunc: $3}
+    }
+|   NEXTFUNC '=' aggregate_func_ref
+    {
+        $$ = &tree.TableCallbacks{NextFunc: $3}
+    }
+
+create_aggregate_stmt:
+    CREATE replace_opt AGGREGATE func_name '(' func_args_list_opt ')' '(' aggregate_option_list ')'
+    {
+        $$ = tree.NewCreateAggregate($2, $4, $6, $9)
+    }
+
+aggregate_option_list:
+    aggregate_option
+    {
+        $$ = $1
+    }
+|   aggregate_option_list ',' aggregate_option
+    {
+        if err := $1.Merge($3); err != nil {
+            yylex.Error(err.Error())
+            goto ret1
+        }
+        $$ = $1
+    }
+
+aggregate_option:
+    SFUNC '=' aggregate_func_ref
+    {
+        $$ = &tree.AggregateOptions{SFunc: $3}
+    }
+|   COMBINEFUNC '=' aggregate_func_ref
+    {
+        $$ = &tree.AggregateOptions{CombineFunc: $3}
+    }
+|   FINALFUNC '=' aggregate_func_ref
+    {
+        $$ = &tree.AggregateOptions{FinalFunc: $3}
+    }
+|   STYPE '=' column_type
+    {
+        $$ = &tree.AggregateOptions{SType: []tree.ResolvableTypeReference{$3}}
+    }
+|   STYPE '=' '(' aggregate_stype_list ')'
+    {
+        $$ = &tree.AggregateOptions{SType: $4, Multi: true}
+    }
+|   INITCOND '=' aggregate_init_value
+    {
+        $$ = &tree.AggregateOptions{InitCond: tree.Exprs{$3}}
+    }
+|   INITCOND '=' '(' aggregate_init_list ')'
+    {
+        $$ = &tree.AggregateOptions{InitCond: $4}
+    }
+|   MSFUNC '=' aggregate_func_ref
+    {
+        $$ = &tree.AggregateOptions{Moving: &tree.AggregateOptions{SFunc: $3}}
+    }
+|   MINVFUNC '=' aggregate_func_ref
+    {
+        $$ = &tree.AggregateOptions{Moving: &tree.AggregateOptions{InvFunc: $3}}
+    }
+|   MFINALFUNC '=' aggregate_func_ref
+    {
+        $$ = &tree.AggregateOptions{Moving: &tree.AggregateOptions{FinalFunc: $3}}
+    }
+|   MSTYPE '=' column_type
+    {
+        $$ = &tree.AggregateOptions{Moving: &tree.AggregateOptions{SType: []tree.ResolvableTypeReference{$3}}}
+    }
+|   MSTYPE '=' '(' aggregate_stype_list ')'
+    {
+        $$ = &tree.AggregateOptions{Moving: &tree.AggregateOptions{SType: $4, Multi: true}}
+    }
+|   MINITCOND '=' aggregate_init_value
+    {
+        $$ = &tree.AggregateOptions{Moving: &tree.AggregateOptions{InitCond: tree.Exprs{$3}}}
+    }
+|   MINITCOND '=' '(' aggregate_init_list ')'
+    {
+        $$ = &tree.AggregateOptions{Moving: &tree.AggregateOptions{InitCond: $4}}
+    }
+
+aggregate_func_ref:
+    func_name
+    {
+        $$ = &tree.AggregateFuncRef{Name: $1}
+    }
+|   STRING
+    {
+        $$ = &tree.AggregateFuncRef{Quoted: $1}
+    }
+
+aggregate_stype_list:
+    column_type
+    {
+        $$ = []tree.ResolvableTypeReference{$1}
+    }
+|   aggregate_stype_list ',' column_type
+    {
+        $$ = append($1, $3)
+    }
+
+aggregate_init_list:
+    aggregate_init_value
+    {
+        $$ = tree.Exprs{$1}
+    }
+|   aggregate_init_list ',' aggregate_init_value
+    {
+        $$ = append($1, $3)
+    }
+
+aggregate_init_value:
+    literal
+    {
+        $$ = $1
+    }
+|   '-' literal
+    {
+        $$ = tree.NewUnaryExpr(tree.UNARY_MINUS, $2)
     }
 
 func_name:
@@ -14338,6 +14554,10 @@ simple_expr:
     {
         $$ = tree.NewValueOfName($1, tree.Identifier($3.Compare()))
     }
+|   function_call_generic '.' '*'
+    {
+        $$ = tree.NewValueOfAll($1)
+    }
 |   function_call_keyword
     {
         $$ = $1
@@ -15596,6 +15816,30 @@ function_call_generic:
             FuncName: tree.NewCStr($1, 1),
             IsGeneric: isSQLModeSensitiveFunctionName($1),
             Exprs: $3,
+        }
+    }
+|   generic_function_name '(' expression_list_opt ')' window_spec
+    {
+        // A user-defined aggregate over a window: the binder refuses OVER on
+        // any other function that is not a window function.
+        name := tree.NewUnresolvedColName($1)
+        $$ = &tree.FuncExpr{
+            Func: tree.FuncName2ResolvableFunctionReference(name),
+            FuncName: tree.NewCStr($1, 1),
+            Exprs: $3,
+            WindowSpec: $5,
+        }
+    }
+|   generic_function_name '(' expression_list order_by_clause ')'
+    {
+        // An aggregate's ORDER BY: the binder takes it for a user-defined
+        // aggregate and refuses it elsewhere.
+        name := tree.NewUnresolvedColName($1)
+        $$ = &tree.FuncExpr{
+            Func: tree.FuncName2ResolvableFunctionReference(name),
+            FuncName: tree.NewCStr($1, 1),
+            Exprs: $3,
+            OrderBy: $4,
         }
     }
 |   FLUSH '(' expression_list_opt ')'
@@ -18370,6 +18614,19 @@ non_reserved_keyword:
 |	SERVERS
 |	CREDENTIALS
 |	HANDLER
+|	AGGREGATE
+|	SFUNC
+|	STYPE
+|	COMBINEFUNC
+|	FINALFUNC
+|	INITCOND
+|	MSFUNC
+|	MINVFUNC
+|	MSTYPE
+|	MFINALFUNC
+|	MINITCOND
+|	INITFUNC
+|	NEXTFUNC
 |	SAMPLE
 |	PERCENT
 |	OWNERSHIP

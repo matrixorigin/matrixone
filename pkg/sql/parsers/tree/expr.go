@@ -1078,6 +1078,7 @@ func (node *FuncExpr) Format(ctx *FmtCtx) {
 		formatFuncExprs(ctx, node)
 
 		if node.OrderBy != nil && !node.WithinGroup {
+			ctx.WriteByte(' ')
 			node.OrderBy.Format(ctx)
 		}
 	}
@@ -2501,12 +2502,14 @@ func CollectOuterSubqueries(expr Expr, subqueries *[]*Subquery) {
 }
 
 // ValueOf is f(x).k or f(x).name: one value of a function that returns
-// several. Exactly one of Index (1-based) and Name is set.
+// several; or f(x).*, all of them. Exactly one of Index (1-based), Name and
+// All is set.
 type ValueOf struct {
 	exprImpl
 	Call  *FuncExpr
 	Index int64
 	Name  Identifier
+	All   bool
 }
 
 func NewValueOfIndex(call *FuncExpr, index int64) *ValueOf {
@@ -2517,9 +2520,17 @@ func NewValueOfName(call *FuncExpr, name Identifier) *ValueOf {
 	return &ValueOf{Call: call, Name: name}
 }
 
+func NewValueOfAll(call *FuncExpr) *ValueOf {
+	return &ValueOf{Call: call, All: true}
+}
+
 func (node *ValueOf) Format(ctx *FmtCtx) {
 	node.Call.Format(ctx)
 	ctx.WriteByte('.')
+	if node.All {
+		ctx.WriteByte('*')
+		return
+	}
 	if node.Name != "" {
 		// A name that is not a plain identifier is quoted, so that `1`
 		// stays a name and never reads as position 1: in the text a view

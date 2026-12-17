@@ -373,6 +373,30 @@ func (exec *txnExecutor) Use(db string) {
 	exec.database = db
 }
 
+// AdvanceSnapshotToLogtailBarrier obtains a TN-ordered logtail frontier and
+// advances this transaction's snapshot so post-wait RC reads observe commits
+// published on remote CNs before the barrier even when the lock holder did not
+// publish a newer commit timestamp.
+func (exec *txnExecutor) AdvanceSnapshotToLogtailBarrier(ctx context.Context) error {
+	barrier, ok := getLogtailReadBarrier(exec.s.eng)
+	if !ok {
+		return moerr.NewInternalError(ctx, "logtail read barrier is unavailable")
+	}
+	frontier, err := barrier.AcquireLogtailReadBarrier(ctx)
+	if err != nil {
+		return err
+	}
+	txnOp := exec.Txn()
+	if txnOp == nil {
+		return moerr.NewInternalError(ctx, "missing transaction operator for logtail read barrier")
+	}
+	workspace := txnOp.GetWorkspace()
+	if workspace == nil {
+		return moerr.NewInternalError(ctx, "missing transaction workspace for logtail read barrier")
+	}
+	return workspace.AdvanceSnapshot(ctx, frontier)
+}
+
 func normalizeInternalPreparePlan(ctx plan.CompilerContext, pn *plan.Plan) error {
 	query := pn.GetQuery()
 	if query == nil && pn.GetDdl() != nil {
