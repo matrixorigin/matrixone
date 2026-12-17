@@ -53,20 +53,23 @@ var methodVersions = map[pb.CmdMethod]int64{
 	pb.CmdMethod_ReloadAutoIncrementCache: defines.MORPCVersion1,
 	pb.CmdMethod_CtlReader:                defines.MORPCVersion1,
 	pb.CmdMethod_ResetSession:             defines.MORPCVersion1,
-	pb.CmdMethod_GOMAXPROCS:               defines.MORPCVersion3,
-	pb.CmdMethod_GOMEMLIMIT:               defines.MORPCVersion3,
-	pb.CmdMethod_FileServiceCache:         defines.MORPCVersion3,
-	pb.CmdMethod_FileServiceCacheEvict:    defines.MORPCVersion3,
-	pb.CmdMethod_MetadataCache:            defines.MORPCVersion4,
-	pb.CmdMethod_GOGCPercent:              defines.MORPCVersion4,
-	pb.CmdMethod_FaultInject:              defines.MORPCVersion4,
-	pb.CmdMethod_CtlMoTableStats:          defines.MORPCVersion4,
-	pb.CmdMethod_WorkspaceThreshold:       defines.MORPCVersion4,
-	pb.CmdMethod_MinTimestamp:             defines.MORPCVersion4,
-	pb.CmdMethod_CtlPrefetchOnSubscribed:  defines.MORPCVersion4,
-	pb.CmdMethod_ISCPDrainConsumer:        defines.MORPCVersion4,
-	pb.CmdMethod_IcebergCacheInvalidate:   defines.MORPCVersion4,
-	pb.CmdMethod_MongoDBClientRetire:      defines.MORPCVersion5,
+	// Cache reuse must revalidate against a CN that understands the refresh
+	// request; older protocol versions fail closed and route a fresh backend.
+	pb.CmdMethod_RefreshSessionAuth:      defines.MORPCVersion14,
+	pb.CmdMethod_GOMAXPROCS:              defines.MORPCVersion3,
+	pb.CmdMethod_GOMEMLIMIT:              defines.MORPCVersion3,
+	pb.CmdMethod_FileServiceCache:        defines.MORPCVersion3,
+	pb.CmdMethod_FileServiceCacheEvict:   defines.MORPCVersion3,
+	pb.CmdMethod_MetadataCache:           defines.MORPCVersion4,
+	pb.CmdMethod_GOGCPercent:             defines.MORPCVersion4,
+	pb.CmdMethod_FaultInject:             defines.MORPCVersion4,
+	pb.CmdMethod_CtlMoTableStats:         defines.MORPCVersion4,
+	pb.CmdMethod_WorkspaceThreshold:      defines.MORPCVersion4,
+	pb.CmdMethod_MinTimestamp:            defines.MORPCVersion4,
+	pb.CmdMethod_CtlPrefetchOnSubscribed: defines.MORPCVersion4,
+	pb.CmdMethod_ISCPDrainConsumer:       defines.MORPCVersion4,
+	pb.CmdMethod_IcebergCacheInvalidate:  defines.MORPCVersion4,
+	pb.CmdMethod_MongoDBClientRetire:     defines.MORPCVersion5,
 }
 
 type queryClient struct {
@@ -82,6 +85,8 @@ type QueryClient interface {
 	ServiceID() string
 	// SendMessage send message to a cache server.
 	// For CountCachedObjectFiles, SendMessage consumes req even on error.
+	// For RefreshSessionAuth, the response is returned with any error when it
+	// carries a response body; the caller must Release it.
 	SendMessage(ctx context.Context, address string, req *pb.Request) (*pb.Response, error)
 	// NewRequest creates a new request by cmd method.
 	NewRequest(pb.CmdMethod) *pb.Request
@@ -152,6 +157,12 @@ func (c *queryClient) SendMessage(ctx context.Context, address string, req *pb.R
 		return nil, err
 	}
 	resp := v.(*pb.Response)
+	if req.CmdMethod == pb.CmdMethod_RefreshSessionAuth && resp.RefreshSessionAuthResponse != nil {
+		// A mixed-version CN may attach rejection flags to a response that also
+		// carries an RPC error. Keep the response so callers can distinguish a
+		// deterministic rejection from a transient backend failure.
+		return resp, resp.UnwrapError()
+	}
 	return c.unwrapResponseError(resp)
 }
 

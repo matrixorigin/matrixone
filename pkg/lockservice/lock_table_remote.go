@@ -17,7 +17,6 @@ package lockservice
 import (
 	"bytes"
 	"context"
-	"encoding/hex"
 	"errors"
 	"io"
 	"net"
@@ -108,6 +107,7 @@ func (l *remoteLockTable) lock(
 	opts LockOptions,
 	cb func(pb.Result, error),
 ) {
+	txn.beginRemoteAttempt(l)
 	v2.TxnRemoteLockTotalCounter.Inc()
 
 	// FIXME(fagongzi): too many mem alloc in trace
@@ -126,18 +126,25 @@ func (l *remoteLockTable) lock(
 	req.Lock.ServiceID = l.serviceID
 	req.Lock.Rows = rows
 
+	// Before the first send and between expired admissions no row can
+	// have been granted to this batch. A published remote holder still
+	// belongs to the leader and is protected by its cleanup record.
+	reject := func(err error) {
+		opts.shared.reject()
+		txn.rejectRemoteAttempt(l)
+		cb(pb.Result{}, err)
+	}
 	if err := ctx.Err(); err != nil {
 		logRemoteLockFailed(l.logger, txn, rows, opts, l.bind, err)
-		cb(pb.Result{}, err)
+		reject(err)
 		return
 	}
 	if lockWaitDeadlineExpired(opts.LockOptions, time.Now()) {
-		cb(pb.Result{}, ErrLockTimeout)
+		reject(ErrLockTimeout)
 		return
 	}
-
 	if txn.closing.Load() {
-		cb(pb.Result{}, ErrTxnNotFound)
+		reject(ErrTxnNotFound)
 		return
 	}
 	start := time.Now()
@@ -167,10 +174,24 @@ func (l *remoteLockTable) lock(
 	}()
 	var resp *pb.Response
 	var err error
+	var enqueued, rejected, ownerChanged bool
 	retryDelay := 10 * time.Millisecond
 	for {
-		resp, err = l.client.Send(rpcCtx, req)
+		enqueued = true
+		if c, ok := l.client.(*client); ok {
+			resp, enqueued, err = c.send(rpcCtx, req)
+		} else {
+			resp, err = l.client.Send(rpcCtx, req)
+		}
 		txn.Lock()
+		rejected = !enqueued || remoteLockRejectedBeforeAdmission(err) || (err == nil && resp.NewBind != nil)
+		h := txn.lockHolders[l.bind.Group]
+		ownerChanged = h != nil && h.tableBindIntents[l.bind.Table].ownerChanged
+		if ownerChanged && (!rejected || moerr.IsFencedTxnLockRejected(err)) {
+			// A grant or uncertain delivery on the old route still needs
+			// the original rollback path. Never clear an owner fence.
+			txn.markBindChangedLocked(l.logger)
+		}
 		if !moerr.IsMoErrCode(err, moerr.ErrRemoteLockAdmissionExpired) {
 			break
 		}
@@ -180,11 +201,11 @@ func (l *remoteLockTable) lock(
 		// its original positive cutoff.
 		txn.retainRemoteCleanup(l, 0)
 		if txn.isFenced() {
-			cb(pb.Result{}, moerr.NewLockTableBindChangedForFencedTxnNoCtx())
+			reject(moerr.NewLockTableBindChangedForFencedTxnNoCtx())
 			return
 		}
 		if txn.closing.Load() {
-			cb(pb.Result{}, ErrTxnNotFound)
+			reject(ErrTxnNotFound)
 			return
 		}
 		waitDeadline := time.Unix(0, opts.LockWaitDeadline)
@@ -205,20 +226,20 @@ func (l *remoteLockTable) lock(
 		cancel()
 		txn.Lock()
 		if txn.isFenced() {
-			cb(pb.Result{}, moerr.NewLockTableBindChangedForFencedTxnNoCtx())
+			reject(moerr.NewLockTableBindChangedForFencedTxnNoCtx())
 			return
 		}
 		if txn.closing.Load() {
-			cb(pb.Result{}, ErrTxnNotFound)
+			reject(ErrTxnNotFound)
 			return
 		}
 		if err != nil {
-			cb(pb.Result{}, err)
+			reject(err)
 			return
 		}
 		now := time.Now()
 		if !now.Before(waitDeadline) {
-			cb(pb.Result{}, ErrLockTimeout)
+			reject(ErrLockTimeout)
 			return
 		}
 		cutoff = min(now.Add(remoteLockAdmissionWindow).UnixNano(), waitDeadline.UnixNano())
@@ -230,7 +251,12 @@ func (l *remoteLockTable) lock(
 	// A response from the owner completes this request even when earlier
 	// rows in a multi-row Lock still need release. A transport error leaves
 	// both delivery and completion uncertain.
-	if err != nil && !remoteLockRejectedBeforeAdmission(err) {
+	if rejected {
+		// A pre-admission fence is terminal for the leader alone. Publish
+		// the no-grant result to distinct followers before any bind refresh.
+		opts.shared.reject()
+	}
+	if err != nil && !rejected {
 		if remoteLockResponseCompleted(err) {
 			cutoff = 0
 		}
@@ -253,6 +279,28 @@ func (l *remoteLockTable) lock(
 			cb(pb.Result{}, ErrTxnNotFound)
 		}
 		return
+	}
+
+	// Preserve the leader's intent on a terminal fence. Its own transaction
+	// must still be fenced when the new binding is published.
+	if rejected && !moerr.IsFencedTxnLockRejected(err) {
+		pending := txn.rejectRemoteAttempt(l)
+		// Retire the attempt even when the caller canceled during backend
+		// selection. A route change must not replace the caller's error.
+		if !enqueued && ctx.Err() != nil {
+			cb(pb.Result{}, ctx.Err())
+			return
+		}
+		if pending || ownerChanged {
+			if err == nil {
+				releaseResponse(resp)
+			}
+			if err == nil || ownerChanged {
+				err = ErrLockTableBindChanged
+			}
+			cb(pb.Result{}, err)
+			return
+		}
 	}
 
 	if err == nil {
@@ -313,16 +361,8 @@ func (l *remoteLockTable) lock(
 	if e != nil {
 		err = e
 	} else {
-		// handleError returned nil, meaning bind changed and error was swallowed
-		// This is a critical issue: lock failed but error was swallowed, transaction may continue incorrectly
-		// Return ErrLockTableBindChanged to trigger retry in lockWithRetry
-		l.logger.Error("CRITICAL: lock failed but error swallowed due to bind change",
-			zap.String("txn-id", hex.EncodeToString(txn.txnID)),
-			zap.Uint64("table-id", l.bind.Table),
-			zap.String("original-error", originalErr.Error()),
-			zap.String("bind", l.bind.DebugString()),
-		)
-		// Return ErrLockTableBindChanged to trigger retry, preventing transaction from continuing without lock
+		// The allocator supplied a different binding. The request did not
+		// acquire the lock, so the caller must retry on the new route.
 		err = ErrLockTableBindChanged
 	}
 	cb(pb.Result{}, err)

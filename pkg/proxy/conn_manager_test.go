@@ -254,6 +254,29 @@ func TestConnManagerTemporaryConnectionDoesNotTrackNilTunnel(t *testing.T) {
 	require.Same(t, activeCN, selected)
 }
 
+func TestConnManagerUpdateConnID(t *testing.T) {
+	cm := newConnManager()
+	cn := &CNServer{uuid: "cn1", connID: 10}
+	cm.connect(cn, nil)
+	selected, err := cm.GetCNServerByConnID(10)
+	require.NoError(t, err)
+	require.Same(t, cn, selected)
+
+	cm.updateConnID(cn, 20)
+	selected, err = cm.GetCNServerByConnID(10)
+	require.NoError(t, err)
+	require.Nil(t, selected)
+	selected, err = cm.GetCNServerByConnID(20)
+	require.NoError(t, err)
+	require.Same(t, cn, selected)
+	require.Equal(t, uint32(20), cn.connID)
+
+	cm.disconnect(cn, nil)
+	selected, err = cm.GetCNServerByConnID(20)
+	require.NoError(t, err)
+	require.Nil(t, selected)
+}
+
 func TestConnManagerConnectionConcurrency(t *testing.T) {
 	defer leaktest.AfterTest(t)()
 

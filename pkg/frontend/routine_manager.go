@@ -65,11 +65,16 @@ type RoutineManager struct {
 }
 
 type AccountRoutineManager struct {
-	ctx               context.Context
-	killQueueMu       sync.RWMutex
-	killIdQueue       map[int64]KillRecord
-	accountRoutineMu  sync.RWMutex
-	accountId2Routine map[int64]map[*Routine]uint64
+	ctx                   context.Context
+	killQueueMu           sync.RWMutex
+	killIdQueue           map[int64]KillRecord
+	accountRoutineMu      sync.RWMutex
+	accountId2Routine     map[int64]map[*Routine]uint64
+	routineAccount        map[*Routine]int64
+	statusEventSeq        uint64
+	accountStatusSeq      map[int64]uint64
+	activeAuthentications int
+	activeAuthSeqs        map[uint64]int
 }
 
 type KillRecord struct {
@@ -90,17 +95,198 @@ func NewKillRecord(killtime time.Time, version uint64) KillRecord {
 }
 
 func (ar *AccountRoutineManager) recordRoutine(tenantID int64, rt *Routine, version uint64) {
-	if tenantID == sysAccountID || rt == nil {
+	if rt == nil || rt.isCancelled() {
 		return
 	}
 
 	ar.accountRoutineMu.Lock()
 	defer ar.accountRoutineMu.Unlock()
+	if rt.isCancelled() {
+		return
+	}
+	ar.recordRoutineLocked(tenantID, rt, version)
+}
+
+func (ar *AccountRoutineManager) recordRoutineLocked(tenantID int64, rt *Routine, version uint64) {
+	if ar.routineAccount == nil {
+		ar.routineAccount = make(map[*Routine]int64)
+	}
+	if oldTenant, ok := ar.routineAccount[rt]; ok && oldTenant != tenantID {
+		if routines := ar.accountId2Routine[oldTenant]; routines != nil {
+			delete(routines, rt)
+			if len(routines) == 0 {
+				delete(ar.accountId2Routine, oldTenant)
+			}
+		}
+	}
+	if tenantID == sysAccountID {
+		delete(ar.routineAccount, rt)
+		return
+	}
 	logutil.Infof("[init account] set account id %d, connection id %d to account routine map", tenantID, rt.getConnectionID())
+	if ar.accountId2Routine == nil {
+		ar.accountId2Routine = make(map[int64]map[*Routine]uint64)
+	}
 	if _, ok := ar.accountId2Routine[tenantID]; !ok {
 		ar.accountId2Routine[tenantID] = make(map[*Routine]uint64)
 	}
 	ar.accountId2Routine[tenantID][rt] = version
+	ar.routineAccount[rt] = tenantID
+}
+
+func (ar *AccountRoutineManager) beginAuthentication() uint64 {
+	ar.accountRoutineMu.Lock()
+	defer ar.accountRoutineMu.Unlock()
+	ar.activeAuthentications++
+	if ar.activeAuthSeqs == nil {
+		ar.activeAuthSeqs = make(map[uint64]int)
+	}
+	ar.activeAuthSeqs[ar.statusEventSeq]++
+	return ar.statusEventSeq
+}
+
+func (ar *AccountRoutineManager) endAuthentication(observedSeq uint64) {
+	ar.accountRoutineMu.Lock()
+	defer ar.accountRoutineMu.Unlock()
+	ar.activeAuthentications--
+	if ar.activeAuthSeqs != nil {
+		if count := ar.activeAuthSeqs[observedSeq]; count <= 1 {
+			delete(ar.activeAuthSeqs, observedSeq)
+		} else {
+			ar.activeAuthSeqs[observedSeq] = count - 1
+		}
+	}
+	if ar.activeAuthentications == 0 {
+		ar.accountStatusSeq = nil
+		ar.activeAuthSeqs = nil
+		return
+	}
+	if len(ar.activeAuthSeqs) == 0 {
+		return
+	}
+	var minObserved uint64
+	first := true
+	for seq := range ar.activeAuthSeqs {
+		if first || seq < minObserved {
+			minObserved = seq
+			first = false
+		}
+	}
+	for tenantID, seq := range ar.accountStatusSeq {
+		if seq <= minObserved {
+			delete(ar.accountStatusSeq, tenantID)
+		}
+	}
+}
+
+func (ar *AccountRoutineManager) noteAccountStatusEventLocked(tenantID int64) {
+	ar.statusEventSeq++
+	if ar.activeAuthentications == 0 {
+		return
+	}
+	if ar.accountStatusSeq == nil {
+		ar.accountStatusSeq = make(map[int64]uint64)
+	}
+	ar.accountStatusSeq[tenantID] = ar.statusEventSeq
+}
+
+func (ar *AccountRoutineManager) recordRoutineForAuthentication(
+	tenantID int64,
+	rt *Routine,
+	version uint64,
+	observedSeq uint64,
+) (uint64, bool) {
+	if rt == nil || rt.isCancelled() {
+		return 0, false
+	}
+	ar.accountRoutineMu.Lock()
+	defer ar.accountRoutineMu.Unlock()
+	if rt.isCancelled() || ar.accountStatusSeq[tenantID] > observedSeq {
+		return 0, false
+	}
+	ar.recordRoutineLocked(tenantID, rt, version)
+	return rt.restrictedEpoch(), true
+}
+
+func (ar *AccountRoutineManager) routineVersion(tenantID int64, rt *Routine) (uint64, bool) {
+	ar.accountRoutineMu.RLock()
+	defer ar.accountRoutineMu.RUnlock()
+	routines := ar.accountId2Routine[tenantID]
+	if routines == nil {
+		return 0, false
+	}
+	version, ok := routines[rt]
+	return version, ok
+}
+
+func (ar *AccountRoutineManager) deleteRoutineIfVersion(
+	tenantID int64,
+	rt *Routine,
+	killVersion uint64,
+) (bool, bool) {
+	if tenantID == sysAccountID || rt == nil {
+		return false, false
+	}
+
+	ar.accountRoutineMu.Lock()
+	defer ar.accountRoutineMu.Unlock()
+	routines := ar.accountId2Routine[tenantID]
+	if routines == nil {
+		return false, false
+	}
+	version, ok := routines[rt]
+	if !ok || ((version+1)%math.MaxUint64)-1 > killVersion {
+		return false, false
+	}
+	delete(routines, rt)
+	if len(routines) == 0 {
+		delete(ar.accountId2Routine, tenantID)
+	}
+	if ar.routineAccount[rt] == tenantID {
+		delete(ar.routineAccount, rt)
+	}
+	shouldClose := !rt.setCancelled(true)
+	return true, shouldClose
+}
+
+func (ar *AccountRoutineManager) rollbackRoutineRegistration(
+	rt *Routine,
+	newTenantID int64,
+	oldTenantID int64,
+	oldVersion uint64,
+	oldRecorded bool,
+) {
+	if rt == nil {
+		return
+	}
+	ar.accountRoutineMu.Lock()
+	defer ar.accountRoutineMu.Unlock()
+	if rt.isCancelled() {
+		ar.deleteRoutineLocked(newTenantID, rt)
+		return
+	}
+	if oldRecorded {
+		ar.recordRoutineLocked(oldTenantID, rt, oldVersion)
+		return
+	}
+	if oldTenantID == 0 || oldTenantID != newTenantID {
+		ar.deleteRoutineLocked(newTenantID, rt)
+	}
+}
+
+func (ar *AccountRoutineManager) deleteRoutineLocked(tenantID int64, rt *Routine) {
+	if tenantID == sysAccountID || rt == nil {
+		return
+	}
+	if routines, ok := ar.accountId2Routine[tenantID]; ok {
+		delete(routines, rt)
+		if len(routines) == 0 {
+			delete(ar.accountId2Routine, tenantID)
+		}
+	}
+	if ar.routineAccount[rt] == tenantID {
+		delete(ar.routineAccount, rt)
+	}
 }
 
 func (ar *AccountRoutineManager) deleteRoutine(tenantID int64, rt *Routine) {
@@ -110,19 +296,17 @@ func (ar *AccountRoutineManager) deleteRoutine(tenantID int64, rt *Routine) {
 
 	ar.accountRoutineMu.Lock()
 	defer ar.accountRoutineMu.Unlock()
-	_, ok := ar.accountId2Routine[tenantID]
-	if ok {
-		delete(ar.accountId2Routine[tenantID], rt)
-	}
-	if len(ar.accountId2Routine[tenantID]) == 0 {
-		delete(ar.accountId2Routine, tenantID)
-	}
+	ar.deleteRoutineLocked(tenantID, rt)
 }
 
 func (ar *AccountRoutineManager) EnKillQueue(tenantID int64, version uint64) {
 	if tenantID == sysAccountID {
 		return
 	}
+
+	ar.accountRoutineMu.Lock()
+	ar.noteAccountStatusEventLocked(tenantID)
+	ar.accountRoutineMu.Unlock()
 
 	KillRecord := NewKillRecord(time.Now(), version)
 	ar.killQueueMu.Lock()
@@ -139,6 +323,7 @@ func (ar *AccountRoutineManager) AlterRoutineStatue(tenantID int64, status strin
 
 	ar.accountRoutineMu.Lock()
 	defer ar.accountRoutineMu.Unlock()
+	ar.noteAccountStatusEventLocked(tenantID)
 	if rts, ok := ar.accountId2Routine[tenantID]; ok {
 		for rt := range rts {
 			if status == "restricted" {
@@ -214,11 +399,19 @@ func (rm *RoutineManager) drainSQLTasks() {
 	rm.sqlTaskWG.Wait()
 }
 
-func (rm *RoutineManager) setRoutine(rs *Conn, id uint32, r *Routine) {
+func (rm *RoutineManager) setRoutine(rs *Conn, id uint32, r *Routine) error {
 	rm.mu.Lock()
 	defer rm.mu.Unlock()
+	if existing := rm.routinesByConnID[id]; existing != nil && existing != r {
+		ctx := rm.ctx
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		return moerr.NewInternalErrorf(ctx, "connection id %d already belongs to another routine", id)
+	}
 	rm.clients[rs] = r
 	rm.routinesByConnID[id] = r
+	return nil
 }
 
 func (rm *RoutineManager) getRoutine(rs *Conn) *Routine {
@@ -285,11 +478,43 @@ func (rm *RoutineManager) deleteRoutine(rs *Conn) *Routine {
 	}
 	if rt != nil {
 		connID := rt.getConnectionID()
-		if _, ok = rm.routinesByConnID[connID]; ok {
+		if rm.routinesByConnID[connID] == rt {
 			delete(rm.routinesByConnID, connID)
 		}
 	}
 	return rt
+}
+
+// updateRoutineConnID atomically rekeys a routine after SET CONNECTION ID.
+// A colliding ID is rejected so one connection can never remove another
+// connection's index entry.
+func (rm *RoutineManager) updateRoutineConnID(rt *Routine, newID uint32) error {
+	if rm == nil || rt == nil {
+		return nil
+	}
+	ctx := rm.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	rm.mu.Lock()
+	defer rm.mu.Unlock()
+	oldID := rt.getConnectionID()
+	if rm.routinesByConnID != nil {
+		if existing := rm.routinesByConnID[newID]; existing != nil && existing != rt {
+			return moerr.NewInternalErrorf(ctx, "connection id %d already belongs to another routine", newID)
+		}
+		if oldID != newID {
+			if existing := rm.routinesByConnID[oldID]; existing != nil && existing != rt {
+				return moerr.NewInternalErrorf(ctx, "connection id %d belongs to another routine", oldID)
+			}
+			delete(rm.routinesByConnID, oldID)
+		}
+		rm.routinesByConnID[newID] = rt
+	}
+	if protocol := rt.getProtocol(); protocol != nil {
+		protocol.SetU32(CONNID, newID)
+	}
+	return nil
 }
 
 func (rm *RoutineManager) getTlsConfig() *tls.Config {
@@ -356,6 +581,9 @@ func (rm *RoutineManager) Created(rs *Conn) error {
 
 	ses.timestampMap[TSCreatedStart] = createdStart
 	defer func() {
+		if ses.timestampMap == nil {
+			return
+		}
 		ses.timestampMap[TSCreatedEnd] = time.Now()
 		v2.CreatedDurationHistogram.Observe(ses.timestampMap[TSCreatedEnd].Sub(ses.timestampMap[TSCreatedStart]).Seconds())
 	}()
@@ -369,7 +597,12 @@ func (rm *RoutineManager) Created(rs *Conn) error {
 	if rm.pu.SV.ProxyEnabled {
 		pro.receiveExtraInfo(rs)
 	}
-	rm.setRoutine(rs, pro.connectionID, routine)
+	if err := rm.setRoutine(rs, pro.connectionID, routine); err != nil {
+		routine.cancelRoutineFunc()
+		ses.ReserveConn()
+		ses.Close()
+		return err
+	}
 	ses.UpdateDebugString()
 	return nil
 }
@@ -406,8 +639,10 @@ func (rm *RoutineManager) Closed(rs *Conn) {
 				accountId = account.GetTenantID()
 			}
 			metric.ConnectionCounter(accountName, accountId).Dec()
-			rm.accountRoutine.deleteRoutine(int64(account.GetTenantID()), rt)
 		})
+		if account := ses.GetTenantInfo(); account != nil {
+			rm.accountRoutine.deleteRoutine(int64(account.GetTenantID()), rt)
+		}
 		rm.sessionManager.RemoveSession(ses)
 		ses.Debugf(rm.getCtx(), "the io session was closed.")
 	}
@@ -522,15 +757,13 @@ func (rm *RoutineManager) KillRoutineConnections() {
 
 	for account, killRecord := range tempKillQueue {
 		if rtMap, ok := accountId2RoutineMap[account]; ok {
-			for rt, version := range rtMap {
-				if rt != nil && ((version+1)%math.MaxUint64)-1 <= killRecord.version {
-					//kill connect of this routine
-					if rt.getProtocol() != nil {
-						logutil.Infof("[kill connection] do kill connection account id %d, version %d, connection id %d, ", account, killRecord.version, rt.getConnectionID())
-						rt.killConnection(false)
-					}
-					ar.deleteRoutine(account, rt)
+			for rt := range rtMap {
+				deleted, shouldClose := ar.deleteRoutineIfVersion(account, rt, killRecord.version)
+				if !deleted || !shouldClose || rt.getProtocol() == nil {
+					continue
 				}
+				logutil.Infof("[kill connection] do kill connection account id %d, version %d, connection id %d, ", account, killRecord.version, rt.getConnectionID())
+				rt.closeConnection(false)
 			}
 		}
 	}
@@ -576,6 +809,22 @@ func (rm *RoutineManager) ResetSessionWithContext(
 		return moerr.NewInternalErrorf(rm.ctx, "cannot get routine to clear session %d", req.ConnID)
 	}
 	return routine.resetSessionWithContext(ctx, rm.baseService.ID(), resp)
+}
+
+func (rm *RoutineManager) RefreshSessionAuthWithContext(
+	ctx context.Context,
+	req *query.RefreshSessionAuthRequest,
+	resp *query.RefreshSessionAuthResponse,
+) error {
+	if req == nil || resp == nil {
+		return moerr.NewInvalidInput(rm.ctx, "invalid refresh session authentication request")
+	}
+	routine := rm.getRoutineByConnID(req.ConnID)
+	if routine == nil {
+		return moerr.NewInternalErrorf(rm.ctx,
+			"cannot get routine to refresh session authentication %d", req.ConnID)
+	}
+	return routine.refreshSessionAuthWithContext(ctx, req, resp)
 }
 
 func (rm *RoutineManager) cancelCtx() {

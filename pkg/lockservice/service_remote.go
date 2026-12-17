@@ -568,19 +568,12 @@ func (s *service) handleForwardLock(
 	s.bindChangeMu.RLock()
 	bind := l.getBind()
 	current := s.tableGroups.get(bind.Group, bind.Table)
-	if current == nil {
-		err := ErrLockTableNotFound
-		if s.activeTxnHolder.isTxnFenced(req.Lock.TxnID) {
-			err = moerr.NewFencedTxnLockRejectedNoCtx()
-		}
-		s.bindChangeMu.RUnlock()
-		_ = writeResponseWithDeadline(s.logger, cancel, resp, err, cs, logFields)
-		return
-	}
 	if !sameLockTableForTxn(current, l) {
-		err := ErrLockTableBindChanged
+		var err error = ErrLockTableNotFound
 		if s.activeTxnHolder.isTxnFenced(req.Lock.TxnID) {
 			err = moerr.NewFencedTxnLockRejectedNoCtx()
+		} else if current != nil {
+			err = s.forwardOwnerChange(resp, req.LockTable, current.getBind())
 		}
 		s.bindChangeMu.RUnlock()
 		_ = writeResponseWithDeadline(s.logger, cancel, resp, err, cs, logFields)
@@ -592,9 +585,7 @@ func (s *service) handleForwardLock(
 		refreshed, allocator, err := s.refreshForwardBinding(bindCtx, currentBind, originTable, req.Lock.TxnID)
 		if err == nil {
 			if refreshed.Changed(req.LockTable) {
-				resp.NewBind = &refreshed
-				resp.GetBind.AllocatorID = allocator.id
-				resp.GetBind.AllocatorVersion = allocator.version
+				setForwardBinding(resp, refreshed, allocator)
 			} else {
 				err = ErrLockTableBindChanged
 			}
@@ -666,11 +657,34 @@ func (s *service) handleForwardLock(
 					result = pb.Result{}
 					err = e
 				}
+			} else if err == ErrLockTableBindChanged {
+				current := s.tableGroups.get(bind.Group, bind.Table)
+				err = s.bindChangeError(txn, bind, current)
+				if err == ErrLockTableOwnerChanged {
+					err = s.forwardOwnerChange(resp, bind, current.getBind())
+				}
 			}
 			resp.Lock.Result = result
 			_ = writeResponseWithDeadline(s.logger, cancel, resp, err, cs, logFields)
 		})
 	handlerOwnsAdmission = !completion.transferToCallbackIfPending()
+}
+
+// A replacement published before admission or during a rejected RPC
+// already carries the allocator's decision. Return it without a new lookup.
+func (s *service) forwardOwnerChange(resp *pb.Response, old, next pb.LockTable) error {
+	allocator := s.allocatorStateSnapshot()
+	if !hasNewLockOwner(old, next) || next.AllocatorID != allocator.id || next.Version < allocator.version {
+		return ErrLockTableBindChanged
+	}
+	setForwardBinding(resp, next, allocator)
+	return nil
+}
+
+func setForwardBinding(resp *pb.Response, bind pb.LockTable, allocator allocatorState) {
+	resp.NewBind = &bind
+	resp.GetBind.AllocatorID = allocator.id
+	resp.GetBind.AllocatorVersion = allocator.version
 }
 
 func remoteLockResponseLogFields(req *pb.Request) func() []zap.Field {
