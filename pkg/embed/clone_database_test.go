@@ -527,7 +527,20 @@ func TestCloneDatabaseForeignKeySourceInventory(t *testing.T) {
 			exec(ctx, t, "create view v as select id from t")
 			exec(ctx, t, "create snapshot "+snapshot+" for database "+database)
 			exec(ctx, t, "drop database "+database)
-			exec(ctx, t, "restore database "+database+"{snapshot='"+snapshot+"'}")
+			restoreSQL := "restore database " + database + "{snapshot='" + snapshot + "'}"
+			exec(ctx, t, restoreSQL)
+			count(ctx, t, "select count(*) from "+database+".v where id=7", 1)
+
+			var noDB *mysql.MySQLError
+			err := conn.QueryRowContext(ctx, "select count(*) from v where id=7").Scan(new(int))
+			require.ErrorAs(t, err, &noDB)
+			require.Equal(t, moerr.ER_NO_DB_ERROR, noDB.Number)
+
+			exec(ctx, t, "use mo_catalog")
+			exec(ctx, t, restoreSQL)
+			count(ctx, t, "select count(*) from mo_database where datname='"+database+"'", 1)
+
+			exec(ctx, t, "use "+database)
 			count(ctx, t, "select count(*) from v where id=7", 1)
 			exec(ctx, t, "drop view v")
 			exec(ctx, t, "drop table t")

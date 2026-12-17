@@ -454,6 +454,27 @@ func TestPublishedViewBindingAuthorizationAdapter(t *testing.T) {
 	}
 }
 
+func TestPublishedViewPublicDependencyRequiresIndependentQueryAlias(t *testing.T) {
+	auth := &publishedViewAuth{
+		bh:     &backgroundExecTest{},
+		source: &publishedViewSource{mapping: publishedViewMapping{alias: "sub"}},
+	}
+	relation := plan2.PublishedViewBoundRelation{
+		Schema: "other", Name: "export",
+		Meta: &plan.SubscriptionMeta{SubName: "other", Name: "export", QueryDefinition: "validated query"},
+	}
+	require.NoError(t, auth.checkPublicDependency(t.Context(), relation))
+
+	aliased := relation
+	aliased.Schema = "sub"
+	require.ErrorContains(t, auth.checkPublicDependency(t.Context(), aliased), "authorization failed")
+	aliased.Meta = &plan.SubscriptionMeta{SubName: "sub", Name: "export", QueryDefinition: "validated query"}
+	require.ErrorContains(t, auth.checkPublicDependency(t.Context(), aliased), "authorization failed")
+
+	relation.Ref = &plan.ObjectRef{SchemaName: "source", ObjName: "hidden"}
+	require.ErrorContains(t, auth.checkPublicDependency(t.Context(), relation), "authorization failed")
+}
+
 func TestPublishedViewBindingAuthorizationPublicListChange(t *testing.T) {
 	const foreignWith = "with q as (select k from other.u), z as (select 1 as k) "
 	const nestedWith = "with q as (with u as (select 1 as k) select k from (with p as (select k from u) select k from p) d), u as (select 2 as k) "
