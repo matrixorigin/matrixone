@@ -907,3 +907,17 @@ func TestFloatPrecisionCheck(t *testing.T) {
 		})
 	}
 }
+
+func TestFloatColumnComparedWithDecimalExpression(t *testing.T) {
+	ctx := context.Background()
+	col := &plan.Expr{Typ: plan.Type{Id: int32(types.T_float32)}, Expr: &plan.Expr_Col{Col: &plan.ColRef{}}}
+	decimal, err := makePlan2DecimalExprWithType(ctx, "0.1")
+	require.NoError(t, err)
+	for _, args := range [][]*plan.Expr{{col, decimal}, {decimal, col}} {
+		expr, err := BindFuncExprImplByPlanExpr(ctx, "=", args)
+		require.NoError(t, err)
+		for _, arg := range expr.GetF().Args {
+			require.Equal(t, int32(types.T_float64), arg.Typ.Id)
+		}
+	}
+}

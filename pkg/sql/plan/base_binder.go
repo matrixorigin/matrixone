@@ -4548,6 +4548,11 @@ func bindFuncExprImplByPlanExpr(ctx context.Context, name string, args []*Expr, 
 						return true
 					}
 
+					// A decimal peer such as 0.1 may round to the FLOAT column's
+					// stored value. Preserve the comparison's DOUBLE domain.
+					if colOid == types.T_float32 && otherOid.IsDecimal() {
+						return false
+					}
 					// For float types, check if conversion is safe
 					if (colOid == types.T_float32 || colOid == types.T_float64) &&
 						(otherOid == types.T_float32 || otherOid == types.T_float64 || otherOid.IsDecimal() || otherOid.IsInteger()) {
