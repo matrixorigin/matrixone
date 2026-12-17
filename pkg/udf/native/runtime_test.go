@@ -171,10 +171,30 @@ func TestScalarClasses(t *testing.T) {
 	require.NoError(t, err)
 	null := vector.NewConstNull(i64, n, mp)
 
-	for _, strict := range []bool{true, false} {
-		body := NewBody(udf.LanguageC, "add", addNulls)
+	// Handlers r and c0 and macros named like the wrapper's own names, had
+	// they no xc__ prefix: no pattern may break them.
+	var macros strings.Builder
+	for _, m := range []string{"n", "e", "o", "m", "i", "rc", "rn", "in", "out", "ctx", "nin", "nout", "v0", "w0", "k0", "e0", "m0", "n1", "a0", "c1", "cn1"} {
+		macros.WriteString("#define " + m + " !\n")
+	}
+	for _, c := range []struct {
+		handler string
+		strict  bool
+	}{{"add", true}, {"add", false}, {"r", false}, {"c0", true}} {
+		handler, strict := c.handler, c.strict
+		src := addNulls
 		if strict {
-			body = NewBody(udf.LanguageC, "add", addStrict)
+			src = addStrict
+		}
+		src = strings.Replace(src, "add(", handler+"(", 1)
+		if handler != "add" {
+			src = strings.ReplaceAll(src, "a_null", "an")
+			src = strings.ReplaceAll(src, "b_null", "bn")
+			src = strings.ReplaceAll(src, "r_null", "rnull")
+			src = macros.String() + src
+		}
+		body := NewBody(udf.LanguageC, handler, src)
+		if strict {
 			body.NullPolicy = udf.NullReturnNull
 		}
 		c := bind(t, definition(t, udf.LanguageC, body, []types.Type{i64, i64}, i64)).(*callable)
@@ -203,7 +223,7 @@ func TestScalarClasses(t *testing.T) {
 				case r < 0:
 					want = l
 				}
-				require.Equal(t, want, x, "row %d strict %v", i, strict)
+				require.Equal(t, want, x, "row %d handler %s strict %v", i, handler, strict)
 			}
 		}
 		require.Len(t, c.units, 4) // a CONST NULL is a CONST
@@ -351,8 +371,12 @@ func TestVectorLib(t *testing.T) {
 	body.Mode = udf.ModeVector
 	c := bind(t, definition(t, udf.LanguageLib, body, []types.Type{i64}, i64))
 	in := int64s(t, mp, []int64{0, 0})
+	// bind resolved the handler once, into the one unit the calls use
+	require.Len(t, c.(*callable).units, 1)
+	require.Equal(t, vectorPattern, c.(*callable).p)
 	require.Equal(t, []int64{1, 1}, values(call(t, mp, c, i64, 2, in)))
 	require.Equal(t, []int64{2, 2}, values(call(t, mp, c, i64, 2, in)))
+	require.Len(t, c.(*callable).units, 1)
 	c.Reset() // a new instance counts from 1 again: its _init ran
 	require.Equal(t, []int64{1, 1}, values(call(t, mp, c, i64, 2, in)))
 
@@ -540,6 +564,19 @@ int64_t f(int64_t a) { return a < INT_MAX ? a + (int64_t)strlen("ab") : INT64_MA
 
 	_, err = xcall.Compile("#include <stdio.h>\nint f(void) { return 0; }", nil)
 	require.ErrorContains(t, err, "stdio.h")
+	// no file outside the include paths, no library or option from the source
+	valid := filepath.Join(t.TempDir(), "valid.h")
+	require.NoError(t, os.WriteFile(valid, []byte("int g;\n"), 0o644))
+	for src, want := range map[string]string{
+		`#include "` + valid + `"`:                "not found",
+		`#include <../xcall_include/xcall_sdk.h>`: "not found",
+		`#include "runtime_test.go"`:              "not found",
+		`#pragma comment(lib, "m")`:               "#pragma comment is not supported",
+		`#pragma comment(option, "-I/")`:          "#pragma comment is not supported",
+	} {
+		_, err = xcall.Compile(src+"\nint f(void) { return 0; }", nil)
+		require.ErrorContains(t, err, want, src)
+	}
 
 	jit := filepath.Join(filepath.Dir(xcall.SourceTreeSDKPath()), "xcall_include", "jit")
 	decl := regexp.MustCompile(`(?m)^[a-z ]+[ *]([a-z0-9_]+)\(`)

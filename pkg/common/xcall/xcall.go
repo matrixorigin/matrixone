@@ -377,8 +377,6 @@ type sdkFuncs struct {
 // last.
 func LoadAtStartup(cfg Config) {
 	startupOnce.Do(func() {
-		settings := cfg.udfSettings()
-		udfSettings.CompareAndSwap(nil, &settings)
 		loadAtStartup(cfg)
 	})
 }

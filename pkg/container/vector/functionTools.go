@@ -777,8 +777,15 @@ func (fr *FunctionResult[T]) AppendVector(src *Vector, n int) error {
 			n, src.typ.String(), fr.vec.typ.String())
 	}
 	if fr.isVarlena {
+		// a NULL row's header is not read: a producer may leave it unset
 		for i := 0; i < n; i++ {
-			if err := fr.AppendBytes(src.GetBytesAt(i), src.nsp.Contains(uint64(i))); err != nil {
+			var err error
+			if src.nsp.Contains(uint64(i)) {
+				err = fr.AppendBytes(nil, true)
+			} else {
+				err = fr.AppendBytes(src.GetBytesAt(i), false)
+			}
+			if err != nil {
 				return err
 			}
 		}

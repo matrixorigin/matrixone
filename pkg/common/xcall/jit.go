@@ -21,8 +21,10 @@ import (
 	"time"
 
 	"github.com/ebitengine/purego"
+	"go.uber.org/zap"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/logutil"
 )
 
 // The native UDF languages (LANGUAGE C and LANGUAGE LIB) run on what this
@@ -51,8 +53,8 @@ type UDFSettings struct {
 
 var udfSettings atomic.Pointer[UDFSettings]
 
-// Settings returns the settings of C UDFs: those of the config given to
-// LoadAtStartup, or the defaults.
+// Settings returns the settings of C UDFs: those of the CN's [xcall]
+// (ConfigureUDFs), or the defaults.
 func Settings() UDFSettings {
 	if s := udfSettings.Load(); s != nil {
 		return *s
@@ -63,6 +65,18 @@ func Settings() UDFSettings {
 // SetSettings replaces the settings of C UDFs, for tests.
 func SetSettings(s UDFSettings) {
 	udfSettings.Store(&s)
+}
+
+// ConfigureUDFs sets the settings of C UDFs from a CN service's [xcall]: C
+// UDFs run in CNs, so the other services of a launch config, which share
+// the process, do not set them. CNs of one process share them; the last one
+// started wins, with a warning when they differ.
+func ConfigureUDFs(cfg Config) {
+	s := cfg.udfSettings()
+	if old := udfSettings.Swap(&s); old != nil && *old != s {
+		logutil.Warn("xcall: CNs of one process have different C UDF settings; the last one applies",
+			zap.Bool("c-udf", s.Enabled), zap.String("c-lib-dir", s.LibDir))
+	}
 }
 
 func (c Config) udfSettings() UDFSettings {

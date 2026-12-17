@@ -278,6 +278,9 @@ func startService(
 
 	malloc.SetDefaultConfig(cfg.Malloc)
 	xcall.LoadAtStartup(cfg.XCall)
+	if st == metadata.ServiceType_CN {
+		xcall.ConfigureUDFs(cfg.XCall)
+	}
 	// Filtered HNSW search runs in the SDK, so an install without it (or with
 	// one that lacks the search) is broken: fail here rather than per query.
 	if err := xcall.Ready(); err != nil {

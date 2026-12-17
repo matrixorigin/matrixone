@@ -66,7 +66,8 @@ func patternOf(in []xcall.Vector) pattern {
 	return p
 }
 
-// prototype is the C declaration of a SCALAR handler named name.
+// prototype is the C declaration of a SCALAR handler named name. Its
+// parameters have no names, so no macro of the source can change it.
 func prototype(name string, strict bool, args []types.Type, ret types.Type) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "%s %s(", scalarCTypes[ret.Oid], name)
@@ -74,16 +75,16 @@ func prototype(name string, strict bool, args []types.Type, ret types.Type) stri
 		if i > 0 {
 			b.WriteString(", ")
 		}
-		fmt.Fprintf(&b, "%s a%d", scalarCTypes[t.Oid], i)
+		b.WriteString(scalarCTypes[t.Oid])
 		if !strict {
-			fmt.Fprintf(&b, ", bool a%d_null", i)
+			b.WriteString(", bool")
 		}
 	}
 	if !strict {
 		if len(args) > 0 {
 			b.WriteString(", ")
 		}
-		b.WriteString("bool *r_null")
+		b.WriteString("bool *")
 	} else if len(args) == 0 {
 		b.WriteString("void")
 	}
@@ -94,7 +95,10 @@ func prototype(name string, strict bool, args []types.Type, ret types.Type) stri
 // scalarWrapper is the source of the wrapper of a SCALAR handler, callee,
 // for the argument classes of p. The handler is declared first: for a C
 // function, after its source, so a definition that does not match the
-// declared signature fails to compile.
+// declared signature fails to compile. Every name the wrapper declares has
+// the reserved prefix xc__, which no handler and no name of the source may
+// use, so none hides the handler or is changed by a macro, whatever the
+// pattern.
 func scalarWrapper(callee string, strict bool, args []types.Type, ret types.Type, p pattern) string {
 	var b strings.Builder
 	w := func(format string, a ...any) { fmt.Fprintf(&b, format, a...) }
@@ -102,67 +106,67 @@ func scalarWrapper(callee string, strict bool, args []types.Type, ret types.Type
 
 	w("\n#line 1 \"<wrapper>\"\n")
 	w("%s;\n", prototype(callee, strict, args, ret))
-	w(`static inline uint64_t xc__nulls(const uint64_t *w, uint64_t nbits, int64_t b) {
-    if (w == NULL || (uint64_t)b >= nbits) return 0;
-    uint64_t left = nbits - (uint64_t)b;
-    return left >= 64 ? w[b >> 6] : w[b >> 6] & (((uint64_t)1 << left) - 1);
+	w(`static inline uint64_t xc__nulls(const uint64_t *xc__w, uint64_t xc__nbits, int64_t xc__b) {
+    if (xc__w == NULL || (uint64_t)xc__b >= xc__nbits) return 0;
+    uint64_t xc__left = xc__nbits - (uint64_t)xc__b;
+    return xc__left >= 64 ? xc__w[xc__b >> 6] : xc__w[xc__b >> 6] & (((uint64_t)1 << xc__left) - 1);
 }
 `)
-	w("int32_t %s(XCContext *ctx, XCVector *in, int32_t nin, XCVector *out, int32_t nout) {\n", wrapperName)
-	w("    if (nin != %d || nout != 1) return XC_ERR_NARGS;\n", len(args))
-	w("    int32_t rc = xc_out_begin(&out[0]);\n    if (rc != XC_OK) return rc;\n")
-	w("    int64_t n = out[0].length;\n    %s *o = (%s *)out[0].data;\n", rt, rt)
+	w("int32_t %s(XCContext *xc__ctx, XCVector *xc__in, int32_t xc__nin, XCVector *xc__out, int32_t xc__nout) {\n", wrapperName)
+	w("    if (xc__nin != %d || xc__nout != 1) return XC_ERR_NARGS;\n", len(args))
+	w("    int32_t xc__rc = xc_out_begin(&xc__out[0]);\n    if (xc__rc != XC_OK) return xc__rc;\n")
+	w("    int64_t xc__n = xc__out[0].length;\n    %s *xc__o = (%s *)xc__out[0].data;\n", rt, rt)
 	constNulls := []string{}
 	for i, t := range args {
 		ct := scalarCTypes[t.Oid]
-		w("    rc = xc_check_input(&in[%d], n);\n    if (rc != XC_OK) return rc;\n", i)
+		w("    xc__rc = xc_check_input(&xc__in[%d], xc__n);\n    if (xc__rc != XC_OK) return xc__rc;\n", i)
 		switch p.class(i) {
 		case xcall.ClassConst:
-			w("    bool cn%d = xc_is_null(&in[%d], 0);\n", i, i)
-			w("    %s c%d = cn%d ? 0 : *(const %s *)in[%d].data;\n", ct, i, i, ct, i)
-			constNulls = append(constNulls, fmt.Sprintf("cn%d", i))
+			w("    bool xc__cn%d = xc_is_null(&xc__in[%d], 0);\n", i, i)
+			w("    %s xc__c%d = xc__cn%d ? 0 : *(const %s *)xc__in[%d].data;\n", ct, i, i, ct, i)
+			constNulls = append(constNulls, fmt.Sprintf("xc__cn%d", i))
 		case xcall.ClassDict:
-			w("    const uint8_t *k%d = in[%d].data;\n", i, i)
-			w("    const %s *e%d = (const %s *)(in[%d].area + XC_DICT_HDR_SIZE);\n", ct, i, ct, i)
-			w("    const uint64_t *w%d = in[%d].nulls;\n    uint64_t nb%d = in[%d].nulls_len;\n", i, i, i, i)
+			w("    const uint8_t *xc__k%d = xc__in[%d].data;\n", i, i)
+			w("    const %s *xc__e%d = (const %s *)(xc__in[%d].area + XC_DICT_HDR_SIZE);\n", ct, i, ct, i)
+			w("    const uint64_t *xc__w%d = xc__in[%d].nulls;\n    uint64_t xc__nb%d = xc__in[%d].nulls_len;\n", i, i, i, i)
 		default:
-			w("    const %s *v%d = (const %s *)in[%d].data;\n", ct, i, ct, i)
-			w("    const uint64_t *w%d = in[%d].nulls;\n    uint64_t nb%d = in[%d].nulls_len;\n", i, i, i, i)
+			w("    const %s *xc__v%d = (const %s *)xc__in[%d].data;\n", ct, i, ct, i)
+			w("    const uint64_t *xc__w%d = xc__in[%d].nulls;\n    uint64_t xc__nb%d = xc__in[%d].nulls_len;\n", i, i, i, i)
 		}
 	}
 	if strict && len(constNulls) > 0 {
 		w("    if (%s) {\n", strings.Join(constNulls, " || "))
-		w("        for (int64_t i = 0; i < n; i++) {\n            o[i] = 0;\n")
-		w("            if ((rc = xc_out_set_null(&out[0], i)) != XC_OK) return rc;\n        }\n        return XC_OK;\n    }\n")
+		w("        for (int64_t xc__i = 0; xc__i < xc__n; xc__i++) {\n            xc__o[xc__i] = 0;\n")
+		w("            if ((xc__rc = xc_out_set_null(&xc__out[0], xc__i)) != XC_OK) return xc__rc;\n        }\n        return XC_OK;\n    }\n")
 	}
-	w("    for (int64_t b = 0; b < n; b += 64) {\n")
-	w("        if ((b & 4095) == 0 && xc_ctx_cancelled(ctx)) return XC_ERR_CANCELLED;\n")
-	w("        int64_t e = n - b < 64 ? n : b + 64;\n")
-	// m<i> holds the NULL rows of the block for argument i
+	w("    for (int64_t xc__b = 0; xc__b < xc__n; xc__b += 64) {\n")
+	w("        if ((xc__b & 4095) == 0 && xc_ctx_cancelled(xc__ctx)) return XC_ERR_CANCELLED;\n")
+	w("        int64_t xc__e = xc__n - xc__b < 64 ? xc__n : xc__b + 64;\n")
+	// xc__m<i> holds the NULL rows of the block for argument i
 	for i := range args {
 		switch p.class(i) {
 		case xcall.ClassConst:
 		case xcall.ClassDict:
-			w("        uint64_t m%d = xc__nulls(w%d, nb%d, b);\n", i, i, i)
-			w("        for (int64_t i = b; i < e; i++) m%d |= (uint64_t)(k%d[i] == XC_DICT_NULL_CODE) << (i - b);\n", i, i)
+			w("        uint64_t xc__m%d = xc__nulls(xc__w%d, xc__nb%d, xc__b);\n", i, i, i)
+			w("        for (int64_t xc__i = xc__b; xc__i < xc__e; xc__i++) xc__m%d |= (uint64_t)(xc__k%d[xc__i] == XC_DICT_NULL_CODE) << (xc__i - xc__b);\n", i, i)
 		default:
-			w("        uint64_t m%d = xc__nulls(w%d, nb%d, b);\n", i, i, i)
+			w("        uint64_t xc__m%d = xc__nulls(xc__w%d, xc__nb%d, xc__b);\n", i, i, i)
 		}
 	}
 	value := func(i int) string {
 		switch p.class(i) {
 		case xcall.ClassConst:
-			return fmt.Sprintf("c%d", i)
+			return fmt.Sprintf("xc__c%d", i)
 		case xcall.ClassDict:
-			return fmt.Sprintf("e%d[k%d[i]]", i, i)
+			return fmt.Sprintf("xc__e%d[xc__k%d[xc__i]]", i, i)
 		}
-		return fmt.Sprintf("v%d[i]", i)
+		return fmt.Sprintf("xc__v%d[xc__i]", i)
 	}
 	if strict {
 		var masks []string
 		for i := range args {
 			if p.class(i) != xcall.ClassConst {
-				masks = append(masks, fmt.Sprintf("m%d", i))
+				masks = append(masks, fmt.Sprintf("xc__m%d", i))
 			}
 		}
 		vals := make([]string, len(args))
@@ -171,32 +175,32 @@ func scalarWrapper(callee string, strict bool, args []types.Type, ret types.Type
 		}
 		call := fmt.Sprintf("%s(%s)", callee, strings.Join(vals, ", "))
 		if len(masks) == 0 {
-			w("        for (int64_t i = b; i < e; i++) o[i] = %s;\n", call)
+			w("        for (int64_t xc__i = xc__b; xc__i < xc__e; xc__i++) xc__o[xc__i] = %s;\n", call)
 		} else {
-			w("        uint64_t m = %s;\n", strings.Join(masks, " | "))
-			w("        if (m == 0) {\n            for (int64_t i = b; i < e; i++) o[i] = %s;\n            continue;\n        }\n", call)
-			w("        for (int64_t i = b; i < e; i++) {\n")
-			w("            if ((m >> (i - b)) & 1) {\n                o[i] = 0;\n")
-			w("                if ((rc = xc_out_set_null(&out[0], i)) != XC_OK) return rc;\n                continue;\n            }\n")
-			w("            o[i] = %s;\n        }\n", call)
+			w("        uint64_t xc__m = %s;\n", strings.Join(masks, " | "))
+			w("        if (xc__m == 0) {\n            for (int64_t xc__i = xc__b; xc__i < xc__e; xc__i++) xc__o[xc__i] = %s;\n            continue;\n        }\n", call)
+			w("        for (int64_t xc__i = xc__b; xc__i < xc__e; xc__i++) {\n")
+			w("            if ((xc__m >> (xc__i - xc__b)) & 1) {\n                xc__o[xc__i] = 0;\n")
+			w("                if ((xc__rc = xc_out_set_null(&xc__out[0], xc__i)) != XC_OK) return xc__rc;\n                continue;\n            }\n")
+			w("            xc__o[xc__i] = %s;\n        }\n", call)
 		}
 	} else {
-		w("        for (int64_t i = b; i < e; i++) {\n")
+		w("        for (int64_t xc__i = xc__b; xc__i < xc__e; xc__i++) {\n")
 		vals := make([]string, 0, 2*len(args)+1)
 		for i, t := range args {
 			if p.class(i) == xcall.ClassConst {
-				vals = append(vals, fmt.Sprintf("c%d", i), fmt.Sprintf("cn%d", i))
+				vals = append(vals, fmt.Sprintf("xc__c%d", i), fmt.Sprintf("xc__cn%d", i))
 				continue
 			}
-			w("            bool n%d = (m%d >> (i - b)) & 1;\n", i, i)
-			w("            %s a%d = n%d ? 0 : %s;\n", scalarCTypes[t.Oid], i, i, value(i))
-			vals = append(vals, fmt.Sprintf("a%d", i), fmt.Sprintf("n%d", i))
+			w("            bool xc__n%d = (xc__m%d >> (xc__i - xc__b)) & 1;\n", i, i)
+			w("            %s xc__a%d = xc__n%d ? 0 : %s;\n", scalarCTypes[t.Oid], i, i, value(i))
+			vals = append(vals, fmt.Sprintf("xc__a%d", i), fmt.Sprintf("xc__n%d", i))
 		}
-		vals = append(vals, "&rn")
-		w("            bool rn = false;\n            %s r = %s(%s);\n", rt, callee, strings.Join(vals, ", "))
-		w("            if (rn) {\n                o[i] = 0;\n")
-		w("                if ((rc = xc_out_set_null(&out[0], i)) != XC_OK) return rc;\n")
-		w("            } else {\n                o[i] = r;\n            }\n        }\n")
+		vals = append(vals, "&xc__rn")
+		w("            bool xc__rn = false;\n            %s xc__r = %s(%s);\n", rt, callee, strings.Join(vals, ", "))
+		w("            if (xc__rn) {\n                xc__o[xc__i] = 0;\n")
+		w("                if ((xc__rc = xc_out_set_null(&xc__out[0], xc__i)) != XC_OK) return xc__rc;\n")
+		w("            } else {\n                xc__o[xc__i] = xc__r;\n            }\n        }\n")
 	}
 	w("    }\n    return XC_OK;\n}\n")
 	return b.String()
@@ -204,6 +208,6 @@ func scalarWrapper(callee string, strict bool, args []types.Type, ret types.Type
 
 // vectorPrototype is the declaration a VECTOR C handler must match.
 func vectorPrototype(name string) string {
-	return fmt.Sprintf("\n#line 1 \"<wrapper>\"\nint32_t %s(XCContext *ctx, XCVector *in, int32_t nin, XCVector *out, int32_t nout);\n"+
-		"int32_t %s_init(XCContext *ctx);\nvoid %s_free(XCContext *ctx);\n", name, name, name)
+	return fmt.Sprintf("\n#line 1 \"<wrapper>\"\nint32_t %s(XCContext *, XCVector *, int32_t, XCVector *, int32_t);\n"+
+		"int32_t %s_init(XCContext *);\nvoid %s_free(XCContext *);\n", name, name, name)
 }

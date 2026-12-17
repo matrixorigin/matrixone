@@ -568,6 +568,8 @@ LANGUAGE LIB AS 'labels.so' HANDLER 'label' MODE VECTOR;
 - `LANGUAGE LIB` paths are relative to `[xcall] c-lib-dir` and must resolve inside it. A
   library stays loaded until the CN restarts. A `VECTOR` library that calls `xc_out_*`
   links `xcall_sdk.so`.
+- These `[xcall]` settings are read from the CN's configuration (`cn.toml` of a launch
+  configuration).
 - `[xcall] jit-cache-idle` (10 minutes) and `jit-cache-max-units` (1024) bound the compiled
   code a CN keeps unused.
 

@@ -217,7 +217,7 @@ TINYCC_LIB=libtcc.so
 endif
 tinycc: install/lib/$(TINYCC_LIB)
 
-install/lib/$(TINYCC_LIB): $(TINYCC_TAR) | init
+install/lib/$(TINYCC_LIB): $(TINYCC_TAR) tinycc-xcall.patch | init
 	@actual="$$(shasum -a 256 $(TINYCC_TAR) | awk '{print $$1}')"; \
 	if [ "$$actual" != "$(TINYCC_SHA256)" ]; then \
 		echo "tinycc tarball checksum mismatch: $$actual" >&2; \
@@ -226,6 +226,8 @@ install/lib/$(TINYCC_LIB): $(TINYCC_TAR) | init
 	rm -rf $(TINYCC_DIR)
 	mkdir -p $(TINYCC_DIR)
 	tar xzf $(TINYCC_TAR) -C $(TINYCC_DIR) --strip-components=1
+	# a C function sees only its include paths and adds no library
+	patch -d $(TINYCC_DIR) -p1 < tinycc-xcall.patch
 	(cd $(TINYCC_DIR) && ./configure --cc="$(CC)" --disable-static --config-bcheck=no --config-backtrace=no)
 	$(MAKE) -C $(TINYCC_DIR) $(TINYCC_LIB)
 	cp $(TINYCC_DIR)/$(TINYCC_LIB) install/lib/$(TINYCC_LIB)

@@ -24,7 +24,9 @@
  * library (the SDK's headers, and in jit/ the standard headers, which
  * declare the libc and libm functions of xc_jit_symbols). Every function it
  * may call is added by address, so nothing is resolved by name from the
- * process.
+ * process. libtcc is patched (thirdparties/tinycc-xcall.patch) so that the
+ * source cannot include a file by absolute or relative path, nor add a
+ * library or an option with #pragma comment.
  */
 
 #define _GNU_SOURCE /* dladdr */
@@ -299,6 +301,8 @@ XC_EXPORT int32_t XCJit_Compile(const char *src, const char *names, const uint64
     if (rc == XC_OK && tcc.relocate(s) < 0) {
         rc = XC_ERR_RUNTIME;
     }
+    /* e and the caller's err live only for this call */
+    tcc.set_error_func(s, NULL, NULL);
     pthread_mutex_unlock(&tcc_lock);
     free(text);
     if (rc != XC_OK) {

@@ -901,7 +901,13 @@ passes names and addresses, never Go pointers inside C memory.
   JIT code may call (`memcpy`, `memset`, `strlen`, `malloc`/`free`, the math
   functions); `xcall_c.h` includes them all and is included implicitly, so a
   source needs no `#include` and may still write one. Without the directory
-  the JIT reports itself unavailable. JIT code sees no file of the host:
+  the JIT reports itself unavailable. libtcc is built with a small patch
+  (`thirdparties/tinycc-xcall.patch`) so that a source cannot widen this:
+  an `#include` by absolute path, through `..` or relative to the source is
+  not found, and `#pragma comment` (which would load a library or set a
+  compiler option) is refused. Every name of the generated wrapper starts
+  with the reserved `xc__`, so no handler name or macro of the source
+  changes it. JIT code sees no file of the host:
   every function it calls is
   added by address, including the four unsigned 64-bit conversion helpers
   tcc's x86_64 code generator calls, which the shim defines, so no
@@ -1011,7 +1017,10 @@ body stores the handler, the source or library path, and `mode` and
 A `VECTOR` function takes and returns the `SCALAR` types, character and byte
 strings, and `vecf32`/`vecf64`.
 `[xcall]` gains `c-udf` (default `true`), `c-lib-dir` (default empty: no
-library can be loaded), `jit-cache-idle` and `jit-cache-max-units`.
+library can be loaded), `jit-cache-idle` and `jit-cache-max-units`. They
+are read from a CN's configuration: in a launch configuration, whose
+services share one process, the CN's `[xcall]` applies, not the log or TN
+service's.
 
 **`RETURNS NULL ON NULL INPUT` for every in-process language.** Starlark and
 jq accept it too: their body stores it only when given, so earlier bodies and
@@ -1022,6 +1031,29 @@ answers them itself (a `SCALAR` C or LIB wrapper). The values of a STRICT
 multi-value function are not shared between `f(x).a` and `f(x).b`: each is
 its own call, as a Python function's values are, since a shared call would
 give the other values compacted rows.
+
+**Measured (phase 5).** One CN on 10 cores (aarch64), 1M rows, the median of
+9 runs, `sum()` over the call:
+
+| Query | ms |
+|---|---|
+| scan only | 16 |
+| built-in `a + b` | 17 |
+| `SCALAR` `LIB` `a + b`, STRICT / NULL flags | 24 / 24 |
+| `SCALAR` C `a + b`, STRICT | 24 |
+| `VECTOR` C `a + b` | 27 |
+| `SCALAR` `LIB` STRICT, 10% NULL / one CONST argument | 24 / 23 |
+| `l2_distance_xc` (`vecf32(8)`) | 19 |
+| `VECTOR` `LIB` of the same kernel, `XCall_l2distance_f32` | 25 |
+| Go `l2_distance` | 22 |
+
+About 6 ms of each UDF row is fixed per call site and per statement: a
+one-row `select f(1)` costs the same 6 ms more than a built-in for C,
+Starlark and SQL functions alike (resolving the function in the catalog), so
+the `VECTOR` `LIB` kernel runs at the `_xc` kernel's speed. Per row, without
+the SQL around it (`BenchmarkScalar`, 8192-row batches): `LIB` STRICT
+3.6 ns, with 10% NULL 4.6 ns, with NULL flags 7.5 ns; C (tcc) STRICT 5.1 ns,
+flags 9.1 ns; the same loop in Go 0.36 ns.
 
 # Testing
 

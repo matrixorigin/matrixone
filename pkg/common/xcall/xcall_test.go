@@ -355,3 +355,18 @@ func TestBadInput(t *testing.T) {
 	require.ErrorContains(t, callOnce(f, in, nil), "wrong number of arguments")
 	runtime.KeepAlive(keep)
 }
+
+// TestConfigureUDFs: a CN's [xcall] sets the C UDF settings; LoadAtStartup,
+// which every service of a process calls, does not.
+func TestConfigureUDFs(t *testing.T) {
+	old := Settings()
+	defer SetSettings(old)
+	off := false
+	ConfigureUDFs(Config{CUDF: &off, CLibDir: "/udf"})
+	require.Equal(t, UDFSettings{LibDir: "/udf", JitCacheIdle: DefaultJitCacheIdle, JitCacheMaxUnits: DefaultJitCacheMaxUnits}, Settings())
+	LoadAtStartup(Config{})
+	require.False(t, Settings().Enabled)
+	ConfigureUDFs(Config{})
+	require.True(t, Settings().Enabled)
+	require.Empty(t, Settings().LibDir)
+}

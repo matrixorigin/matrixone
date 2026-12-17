@@ -112,11 +112,11 @@ func (r Runtime) Bind(ctx context.Context, def registry.Definition) (registry.Ca
 	}
 	c := &callable{language: r.language, body: body, def: def, key: definitionKey(def)}
 	if body.Vector() && r.language == udf.LanguageLib {
-		// a VECTOR LIB handler is the library's own XCall function
-		if _, c.fn, err = build(r.language, body, def, vectorPattern); err != nil {
+		// a VECTOR LIB handler is the library's own XCall function: resolve
+		// it now, through the cache, so a missing one fails the bind
+		if err := c.function(); err != nil {
 			return nil, err
 		}
-		c.bound = true
 	}
 	return c, nil
 }
