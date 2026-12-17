@@ -629,8 +629,12 @@ func preserveRetypedSchemaArgs(old, rebound []*Expr, changed []bool) bool {
 func schemaExprAfterImplicitCasts(expr **Expr) **Expr {
 	for {
 		fn := (*expr).GetF()
-		if fn == nil || len(fn.Args) != 2 || fn.Args[1].GetT() == nil ||
-			fn.GetFunc().GetObj() != function.EncodeOverloadID(function.CAST, 0) {
+		if fn == nil || len(fn.Args) != 2 || fn.Args[1].GetT() == nil {
+			return expr
+		}
+		obj := fn.GetFunc().GetObj()
+		if obj != function.EncodeOverloadID(function.CAST, 0) &&
+			obj != function.EncodeOverloadID(function.CAST_STRICT, 0) {
 			return expr
 		}
 		expr = &fn.Args[0]
