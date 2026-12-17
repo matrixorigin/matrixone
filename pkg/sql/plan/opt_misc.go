@@ -202,6 +202,9 @@ func (builder *QueryBuilder) removeSimpleProjections(nodeID int32, parentType pl
 
 	default:
 		childParentType := node.NodeType
+		if node.QueryPublicationBarrier {
+			childParentType = plan.Node_UNKNOWN
+		}
 		if parentType == plan.Node_UNKNOWN {
 			if _, boundToInput := builder.rowBoundFilters[nodeID]; boundToInput {
 				// Carry the caller's projection boundary through the filter.
@@ -269,6 +272,10 @@ func increaseRefCntForColRefList(cols []plan.ColRef, inc int, colRefCnt map[[2]i
 
 // FIXME: We should remove PROJECT node for more cases, but keep them now to avoid intricate issues.
 func (builder *QueryBuilder) canRemoveProject(parentType plan.Node_NodeType, node *plan.Node) bool {
+	if boundary, publicationOutput := builder.queryPublicationBoundary(node); publicationOutput &&
+		(!boundary.total || boundary.keepForJoinRewrite && !builder.queryPublicationJoinRewritesDone) {
+		return false
+	}
 	if node.NodeType != plan.Node_PROJECT || node.Limit != nil || node.Offset != nil || builder.groupingProjections[node] {
 		return false
 	}
@@ -604,6 +611,9 @@ func (builder *QueryBuilder) remapWindowClause(
 
 // if join cond is a=b and a=c, we can remove a=c to improve join performance
 func (builder *QueryBuilder) removeRedundantJoinCond(nodeID int32, colMap map[[2]int32]int, colGroup []int) []int {
+	if builder.hasPartialQueryPublication(nodeID) {
+		return colGroup
+	}
 	if builder.optimizerHints != nil && builder.optimizerHints.removeRedundantJoinCond != 0 {
 		return colGroup
 	}
@@ -686,7 +696,7 @@ func (builder *QueryBuilder) removeEffectlessLeftJoins(nodeID int32, tagCnt map[
 		return nodeID
 	}
 	node := builder.qry.Nodes[nodeID]
-	if len(node.Children) == 0 {
+	if len(node.Children) == 0 || builder.hasPartialQueryPublication(nodeID) {
 		return nodeID
 	}
 

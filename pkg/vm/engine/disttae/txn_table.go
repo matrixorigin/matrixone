@@ -1733,6 +1733,7 @@ func (tbl *txnTable) alterTable(ctx context.Context, c *engine.ConstraintDef, re
 	oldConstraint := tbl.constraint
 	oldAutoIncrOffset := tbl.extraInfo.AutoIncrOffset
 	oldAutoIncrEpoch := tbl.extraInfo.AutoIncrEpoch
+	oldTruncateOriginTableID := tbl.extraInfo.TruncateOriginTableId
 	// The fact that the tableDef brought by alter requests can appended to the tail of original defs presupposes:
 	// 1. late arriving tableDef will overwrite the existing tableDef
 	// 2. any TableDef about columns, like AttritebuteDef, PrimaryKeyDef, or CluterbyDef do not change, ensuring genColumnsFromDefs works well
@@ -1761,6 +1762,7 @@ func (tbl *txnTable) alterTable(ctx context.Context, c *engine.ConstraintDef, re
 				tbl.extraInfo.AutoIncrEpoch = oldAutoIncrEpoch
 			}
 		}
+		tbl.extraInfo.TruncateOriginTableId = oldTruncateOriginTableID
 		tbl.defs = olddefs
 		tbl.tableDef = nil
 		tbl.GetTableDef(ctx)
@@ -1770,7 +1772,7 @@ func (tbl *txnTable) alterTable(ctx context.Context, c *engine.ConstraintDef, re
 	txn.Unlock()
 
 	// update tbl properties and reconstruct supplement TableDef
-	var hasReplaceDef bool
+	var hasReplaceDef, hasRenameTable bool
 	var replaceDefReq *api.AlterTableReq
 	renameColMap := make(map[string]string)
 	for _, req := range reqs {
@@ -1788,6 +1790,7 @@ func (tbl *txnTable) alterTable(ctx context.Context, c *engine.ConstraintDef, re
 			}
 			appendDef = append(appendDef, c)
 		case api.AlterKind_RenameTable:
+			hasRenameTable = true
 			tbl.tableName = req.GetRenameTable().NewName
 		case api.AlterKind_ReplaceDef:
 			hasReplaceDef = true
@@ -1866,6 +1869,12 @@ func (tbl *txnTable) alterTable(ctx context.Context, c *engine.ConstraintDef, re
 		return err
 	}
 
+	// An ALTER of a table created in this transaction may leave its schema
+	// version unchanged. End its truncate chain on column changes or a rename.
+	// Internal constraint updates during CREATE do preserve column identities.
+	if hasReplaceDef || hasRenameTable {
+		tbl.extraInfo.TruncateOriginTableId = 0
+	}
 	// update table defs after deleting old table metadata
 	tbl.defs = append(baseDefs, appendDef...)
 	tbl.RefeshTableDef(ctx)
@@ -2343,7 +2352,10 @@ func (tbl *txnTable) GetTableIdentity() defines.TableIdentity {
 	if logicalID == 0 {
 		logicalID = tbl.tableId
 	}
-	return defines.TableIdentity{LogicalID: logicalID, OwnerRoleID: tbl.owner}
+	return defines.TableIdentity{
+		LogicalID: logicalID, OwnerRoleID: tbl.owner,
+		RestoreSourceLogicalID: tbl.extraInfo.GetRestoreSourceLogicalId(),
+	}
 }
 
 // GetTableName implements the engine.Relation interface.

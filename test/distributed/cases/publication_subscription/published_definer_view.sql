@@ -295,6 +295,69 @@ show tables from pv_alias;
 select k from pv_alias.`spaced view`;
 -- @session
 
+-- A QUERY subscription and a protected VIEW can share a statement and a
+-- prepared parameter while retaining separate grants and data bindings.
+create database pv_query_source;
+create table pv_query_source.mixed_rows(id int primary key);
+insert into pv_query_source.mixed_rows values (1),(2);
+create publication pv_export database pv_query_source query (select id from mixed_rows) account pv_publisher,pv_subscriber;
+-- @session:id=1&user=pv_publisher:root&password=111
+create database pv_query_alias from sys publication pv_export;
+use pv_source;
+set view_security_type = 'INVOKER';
+create view inner_public_v as select id from pv_query_alias.pv_export;
+create view outer_public_v as select id from inner_public_v;
+create table unrelated_rows(id int);
+alter publication pv_pub database pv_source table `spaced view`,inner_public_v,outer_public_v,unrelated_rows;
+-- @session
+-- @session:id=3&user=pv_subscriber:root&password=111
+create database pv_query_alias from sys publication pv_export;
+grant select on table pv_query_alias.* to pv_reader;
+-- @session
+-- @session:id=4&user=pv_subscriber:pv_client:pv_reader&password=111
+select q.id, d.k from pv_query_alias.pv_export q join pv_alias.`spaced view` d on q.id = d.k;
+prepare pv_mixed from 'select q.id, d.k from pv_query_alias.pv_export q join pv_alias.`spaced view` d on q.id = d.k where q.id = ?';
+set @pv_key = '1';
+execute pv_mixed using @pv_key;
+set @pv_key = '2';
+execute pv_mixed using @pv_key;
+set @pv_key = '1';
+show full tables from pv_alias where exists (select 1 from pv_query_alias.pv_export);
+-- @session
+-- @session:id=3&user=pv_subscriber:root&password=111
+show table status from pv_query_alias where exists (select 1 from pv_local.outer_rows);
+-- @session
+-- @session:id=4&user=pv_subscriber:pv_client:pv_reader&password=111
+begin;
+execute pv_mixed using @pv_key;
+select id from pv_alias.outer_public_v order by id;
+-- @session
+-- @session:id=1&user=pv_publisher:root&password=111
+alter publication pv_pub database pv_source table `spaced view`,inner_public_v,outer_public_v;
+-- @session
+-- @session:id=4&user=pv_subscriber:pv_client:pv_reader&password=111
+execute pv_mixed using @pv_key;
+select id from pv_alias.outer_public_v order by id;
+rollback;
+-- @session
+-- @session:id=3&user=pv_subscriber:root&password=111
+revoke select on table pv_query_alias.* from pv_reader;
+-- @session
+-- @session:id=4&user=pv_subscriber:pv_client:pv_reader&password=111
+execute pv_mixed using @pv_key;
+select id from pv_alias.outer_public_v order by id;
+show full tables from pv_alias where exists (select 1 from pv_query_alias.pv_export);
+deallocate prepare pv_mixed;
+-- @session
+-- @session:id=3&user=pv_subscriber:root&password=111
+drop database pv_query_alias;
+-- @session
+-- @session:id=1&user=pv_publisher:root&password=111
+drop database pv_query_alias;
+-- @session
+drop publication pv_export;
+drop database pv_query_source;
+
 -- Branch databases keep the existing explicit-dependency path.
 -- @session:id=1&user=pv_publisher:root&password=111
 create database pv_branch_origin;

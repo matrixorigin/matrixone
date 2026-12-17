@@ -21,6 +21,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/common/pubsub"
 	"github.com/matrixorigin/matrixone/pkg/lockservice"
 	"github.com/stretchr/testify/require"
 )
@@ -115,8 +116,11 @@ func TestIssue34636AccountRestorePublications(t *testing.T) {
 			exec(t, pub, "create table d.t(id int primary key)")
 			exec(t, pub, "insert into d.t values (1)")
 			exec(t, pub, "create publication p database d account "+subName)
+			exec(t, pub, "create publication q database d query (select id from t where id < 5) account "+subName)
 			exec(t, sub, "create database sd from "+pubName+" publication p")
+			exec(t, sub, "create database sq from "+pubName+" publication q")
 			value(t, sub, "sd.t", 1)
+			value(t, sub, "sq.q", 1)
 
 			restore, restorer := "", sys
 			switch variant {
@@ -144,11 +148,21 @@ func TestIssue34636AccountRestorePublications(t *testing.T) {
 			}
 			exec(t, pub, "update d.t set id = 9")
 			exec(t, pub, "drop publication p")
+			exec(t, pub, "drop publication q")
 			exec(t, restorer, restore)
 			value(t, pub, "d.t", 1)
-			publication(t, pub, pubName, "*", subName)
+			dbID := publication(t, pub, pubName, "*", subName)
+			var queryDBID uint64
+			var scope int
+			require.NoError(t, sys.QueryRowContext(ctx,
+				"select database_id, scope_kind from mo_catalog.mo_pubs where account_name = ? and pub_name = 'q'",
+				pubName).Scan(&queryDBID, &scope))
+			require.Equal(t, dbID, queryDBID)
+			require.Equal(t, int(pubsub.PublicationScopeQuery), scope)
 			status(t, sub, "sd", 0)
+			status(t, sub, "sq", 0)
 			value(t, sub, "sd.t", 1)
+			value(t, sub, "sq.q", 1)
 		})
 	}
 

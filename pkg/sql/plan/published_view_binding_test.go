@@ -165,6 +165,135 @@ func (f *publishedViewBindingFixture) buildWithPrepareMode(sql string, paired, p
 	})
 }
 
+type mixedPublicationBindingFixture struct {
+	*publishedViewBindingFixture
+	query       queryPublicationOptimizerContext
+	queryProbes int
+}
+
+func (f *mixedPublicationBindingFixture) GetSubscriptionMeta(db string, snapshot *Snapshot) (*SubscriptionMeta, error) {
+	if db == f.query.meta.SubName {
+		f.queryProbes++
+		return f.query.GetSubscriptionMeta(db, snapshot)
+	}
+	return f.publishedViewBindingFixture.GetSubscriptionMeta(db, snapshot)
+}
+
+func (f *mixedPublicationBindingFixture) ResolveQueryPublicationSource(meta *SubscriptionMeta, name string, snapshot *Snapshot) (*ObjectRef, *TableDef, error) {
+	return f.query.ResolveQueryPublicationSource(meta, name, snapshot)
+}
+
+func TestPublishedViewAndQueryPublicationPreparedBinding(t *testing.T) {
+	for _, tc := range []struct {
+		name, sql         string
+		query, view, push bool
+		arguments         [][]byte
+	}{
+		{"QUERY only", "select id from src.export where id = ?", true, false, true, [][]byte{[]byte("7")}},
+		{"VIEW only", "select n from sub.v where n = ?", false, true, false, [][]byte{[]byte("7")}},
+		{"mixed with valid key", "select q.id, v.n from src.export q cross join sub.v v where q.id = ?", true, true, true, [][]byte{[]byte("7")}},
+		{"mixed with invalid key", "select q.id, v.n from sub.v v cross join src.export q where q.id = ?", true, true, false, [][]byte{[]byte("2147483648")}},
+		{"mixed with a pruned marker", "select q.id, v.n from (select id, ? as unused from src.export where id = ?) q cross join sub.v v", true, true, true, [][]byte{[]byte("2147483648"), []byte("7")}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			query := newQueryPublicationOptimizerContext(t, "select id from sales.terms where amount > 2")
+			// The subscriber's QUERY alias shadows the private view's source
+			// database. Only the outer reference may probe that subscription.
+			query.meta.SubName = "src"
+			query.dbs["src"] = true
+			f := &mixedPublicationBindingFixture{publishedViewBindingFixture: newPublishedViewBindingFixture(t), query: query}
+			f.CompilerContext = query
+			stmt := newQueryPublicationPrepareForTest(t, tc.sql)
+			bindQueryPublicationPrepareArgsForTest(t, f, nil, tc.arguments...)
+			var last *PublishedViewBindingPlan
+			attempts := 0
+			prepared, err := BuildPublishedViewPrepare(f, "q", stmt.Stmt.(*tree.Select), stmt.Parameters, func(candidate *tree.Select) (*PublishedViewBindingPlan, error) {
+				attempts++
+				f.queryProbes, f.private = 0, nil
+				var bindErr error
+				last, bindErr = BuildPublishedViewSelect(f, candidate, true, func(alias, name string, _ *SubscriptionMeta, _ *ObjectRef, _ *TableDef, bind func(PublishedViewBindingMapping, PublishedViewBindingAccess) error) error {
+					require.Equal(t, "sub", alias)
+					return bind(PublishedViewBindingMapping{Subscriber: 5, AliasID: 71, Publication: "pub"}, f.access(name))
+				})
+				return last, bindErr
+			})
+			require.NoError(t, err)
+			control := prepared.GetDcl().GetPrepare()
+			require.Len(t, control.GetParamTypes(), len(tc.arguments))
+			require.Same(t, last.Plan, control.GetPlan())
+			filters, scanFilters := queryPublicationFilterParamSlots(last.Plan)
+			keySlot := int32(len(tc.arguments) - 1)
+			require.Equal(t, tc.push, scanFilters[keySlot])
+			refs := last.Plan.GetQuery().GetQueryPublicationReferences()
+			if tc.query {
+				require.Equal(t, map[int32]bool{keySlot: true}, filters)
+				require.Len(t, refs, 1)
+				require.Equal(t, "src", refs[0].GetSubscriptionName())
+				require.Equal(t, "export", refs[0].GetPublicationName())
+				require.Equal(t, 1, f.queryProbes)
+			} else {
+				require.Empty(t, refs)
+				require.Zero(t, f.queryProbes)
+			}
+			if tc.view {
+				require.Len(t, last.Requirements, 3)
+				require.Equal(t, []string{"v->inner_v", "inner_v->base"}, f.private)
+				_, err := ValidatePublishedViewStreams(f.GetContext(), last.Plan.GetQuery(), last.Requirements)
+				require.NoError(t, err)
+			} else {
+				require.Empty(t, last.Requirements)
+				require.Empty(t, f.private)
+			}
+			if tc.query && !tc.push {
+				require.Greater(t, attempts, 1)
+			}
+		})
+	}
+}
+
+func TestPublishedViewPublicFallbackRetainsIndependentQueryPublication(t *testing.T) {
+	query := newQueryPublicationOptimizerContext(t, "select id from sales.terms")
+	query.meta.SubName = "qsub"
+	query.dbs["qsub"] = true
+	f := &mixedPublicationBindingFixture{publishedViewBindingFixture: newPublishedViewBindingFixture(t), query: query}
+	f.CompilerContext = query
+	f.named["inner_v"] = true
+	f.view("inner_v", 42, "src", "create view src.inner_v as select id as k from qsub.export", "k")
+	stmt, err := mysql.ParseOne(t.Context(), "select n from sub.v", 1)
+	require.NoError(t, err)
+	defer stmt.Free()
+
+	var checked []string
+	bound, err := BuildPublishedViewSelect(f, stmt.(*tree.Select), false, func(alias, name string, _ *SubscriptionMeta, _ *ObjectRef, _ *TableDef, bind func(PublishedViewBindingMapping, PublishedViewBindingAccess) error) error {
+		require.Equal(t, "sub", alias)
+		require.Equal(t, "v", name)
+		return bind(PublishedViewBindingMapping{Subscriber: 5, AliasID: 71, Publication: "pub"}, PublishedViewBindingAccess{
+			CheckPublicDependency: func(_ context.Context, dep PublishedViewBoundRelation) error {
+				checked = append(checked, dep.Schema+"."+dep.Name)
+				if dep.Schema == "qsub" {
+					require.Same(t, query.meta, dep.Meta)
+					require.Nil(t, dep.Ref)
+					require.Nil(t, dep.Def)
+				}
+				return nil
+			},
+			CheckPublicSiblings: func([]PublishedViewBoundRelation) error {
+				t.Fatal("the QUERY dependency must not enter the ordinary sibling list")
+				return nil
+			},
+		})
+	})
+	require.NoError(t, err)
+	require.Equal(t, []string{"sub.inner_v", "qsub.export"}, checked)
+	require.Empty(t, bound.Requirements)
+	require.Empty(t, f.private)
+	refs := bound.Plan.GetQuery().GetQueryPublicationReferences()
+	require.Len(t, refs, 1)
+	require.Equal(t, "qsub", refs[0].GetSubscriptionName())
+	require.Equal(t, "export", refs[0].GetPublicationName())
+	require.Len(t, refs[0].GetOriginViews(), 2)
+}
+
 func TestPublishedViewBindingPreparedNumericScalar(t *testing.T) {
 	f := newPublishedViewBindingFixture(t)
 	f.view("v", 41, "src", "create view src.v as select 1 + (select k from base) as n", "n")
