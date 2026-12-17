@@ -653,14 +653,16 @@ Loop:
 		case *tree.AlterTableChangeColumnClause:
 			algorithm = plan.AlterTable_COPY
 		case *tree.AlterTableRenameColumnClause:
+			algorithm = plan.AlterTable_INPLACE
+			if option.OldColumnName.ColName() == option.NewColumnName.ColName() {
+				break
+			}
 			requiresRebuild, err := renameColumnRequiresPluginIndexRebuild(tableDef, option.OldColumnName.ColName())
 			if err != nil {
 				return plan.AlterTable_DEFAULT, err
 			}
 			if requiresRebuild {
 				algorithm = plan.AlterTable_COPY
-			} else {
-				algorithm = plan.AlterTable_INPLACE
 			}
 		case *tree.AlterTableAlterColumnClause:
 			algorithm = plan.AlterTable_COPY
