@@ -157,6 +157,10 @@ func (b *baseBinder) baseBindExpr(astExpr tree.Expr, depth int32, isRoot bool) (
 		expr, err = b.bindFuncExprImplByAstExpr("serial_extract", []tree.Expr{astExpr}, depth)
 
 	case *tree.CastExpr:
+		// Explicit and binder-inserted parameter casts can share an overload.
+		if b.ctx != nil {
+			b.ctx.deepExistenceInput = false
+		}
 		var typ Type
 		typ, err = getTypeFromAst(b.GetContext(), exprImpl.Type)
 		if err != nil {
@@ -622,6 +626,8 @@ func (b *baseBinder) baseBindSubquery(astExpr *tree.Subquery, isRoot bool) (*Exp
 		return nil, moerr.NewInvalidInput(b.GetContext(), "field reference doesn't support SUBQUERY")
 	}
 	subCtx := NewBindContext(b.builder, b.ctx)
+	subCtx.deepExistenceInput = astExpr.Exists && (b.ctx.deepNotExistsCandidates != nil ||
+		b.ctx.deepExistenceInput && b.ctx.parent != nil && b.ctx.parent.deepNotExistsCandidates != nil)
 	if b.numericSubqueryTarget != nil && !astExpr.Exists {
 		subCtx.numericProjectionTypes = []Type{*b.numericSubqueryTarget}
 	}
