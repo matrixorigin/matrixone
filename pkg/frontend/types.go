@@ -1470,6 +1470,7 @@ func (ses *feSessionImpl) GetGlobalSysVar(name string) (interface{}, error) {
 }
 
 func (ses *Session) SetGlobalSysVar(ctx context.Context, name string, val interface{}) (err error) {
+	originalName := name
 	name = canonicalSystemVariableName(name)
 
 	def, ok := gSysVarsDefs[name]
@@ -1504,7 +1505,12 @@ func (ses *Session) SetGlobalSysVar(ctx context.Context, name string, val interf
 		}
 	}
 
-	if val, err = def.GetType().Convert(val); err != nil {
+	if name == "transaction_read_only" {
+		val, err = normalizeTransactionReadOnly(ctx, originalName, val)
+	} else {
+		val, err = def.GetType().Convert(val)
+	}
+	if err != nil {
 		return err
 	}
 
@@ -1568,6 +1574,7 @@ func (ses *Session) SetSessionSysVar(ctx context.Context, name string, val inter
 }
 
 func (ses *Session) setSessionSysVar(ctx context.Context, name string, val any, execCtx *ExecCtx) (err error) {
+	originalName := name
 	name = canonicalSystemVariableName(name)
 	oldMatrixOneNative := false
 	oldNoUnsignedSubtraction := false
@@ -1596,8 +1603,13 @@ func (ses *Session) setSessionSysVar(ctx context.Context, name string, val any, 
 		return moerr.NewInternalErrorNoCtx(errorSystemVariableIsReadOnly())
 	}
 
-	if val, err = def.GetType().Convert(val); err != nil {
-		return
+	if name == "transaction_read_only" {
+		val, err = normalizeTransactionReadOnly(ctx, originalName, val)
+	} else {
+		val, err = def.GetType().Convert(val)
+	}
+	if err != nil {
+		return err
 	}
 
 	if name == "wait_timeout" || name == "interactive_timeout" {
@@ -1646,6 +1658,11 @@ func (ses *Session) setSessionSysVar(ctx context.Context, name string, val any, 
 		err = def.UpdateSessVar(ctx, ses, vars, name, val)
 	} else {
 		vars.Set(name, val)
+	}
+	if err == nil && name == "transaction_read_only" {
+		if th := ses.GetTxnHandler(); th != nil {
+			th.clearNextAccessModeForSessionSet(execCtx != nil && execCtx.txnOpt.sessionWorkspace)
+		}
 	}
 	if err == nil && name == "sql_mode" {
 		ses.updateSqlModeCaches(oldMatrixOneNative, oldNoUnsignedSubtraction, val)

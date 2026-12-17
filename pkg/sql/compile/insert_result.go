@@ -77,26 +77,29 @@ func (g *ordinalGaps) observeOne(n int64, limit int) error {
 	return nil
 }
 
-// Uniqueness and any self parents share one ordered admission stage.
+// Uniqueness and foreign-key checks share one ordered admission stage.
 func (c *Compile) compileOrderedIgnore(ss []*Scope, node *plan.Node) ([]*Scope, error) {
 	s := &updateunique.IgnoreSelfReferences{}
 	for _, fk := range node.GetTableDef().GetFkeys() {
 		if fk.ForeignTbl == 0 {
 			s.ForeignKeys++
+		} else if len(fk.Cols) == 0 && len(fk.ForeignCols) == 0 {
+			s.ExternalForeignKeys++
 		}
 	}
 	keys := node.UpdateCountCtx.GetIgnoreUniqueKeys()
-	if s.ForeignKeys == 0 && len(keys) < 2 {
+	hasFK := s.ForeignKeys > 0 || s.ExternalForeignKeys > 0
+	if !hasFK && len(keys) < 2 {
 		return nil, moerr.NewInternalErrorNoCtx("missing INSERT IGNORE admission constraints")
 	}
 	r := &c.insertCounts
 	r.afterUnique, r.allGaps = &atomic.Uint64{}, &ordinalGaps{}
-	if s.ForeignKeys > 0 {
+	if hasFK {
 		r.afterFK, r.fkGaps = &atomic.Uint64{}, &ordinalGaps{}
 	}
 	s.Observe = func(n int64, duplicate bool) error {
 		limit := ignoreRetentionLimit(c.ensureWarningBatch())
-		if s.ForeignKeys > 0 && len(r.fkGaps.missing) < limit {
+		if hasFK && len(r.fkGaps.missing) < limit {
 			if err := r.fkGaps.observeOne(n, limit); err != nil {
 				return err
 			}
@@ -129,7 +132,7 @@ func (c *Compile) compileOrderedIgnore(ss []*Scope, node *plan.Node) ([]*Scope, 
 		}
 	}
 	op := &updateunique.Count{Mode: updateunique.CountRows, Column: int(node.UpdateCountCtx.Column), Self: s, Publish: func(n uint64) {
-		if s.ForeignKeys > 0 {
+		if hasFK {
 			r.afterFK.Store(n + s.Duplicates)
 		}
 		r.afterUnique.Store(n)

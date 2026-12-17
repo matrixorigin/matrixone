@@ -157,6 +157,7 @@ type StatementOption struct {
 	replacementTable          defines.TableIdentity
 	inheritedEnumSetTypes     map[string]plan.Type
 	inheritedDefaults         map[string]*plan.Default
+	inheritedExpressions      *plan.TableDef
 	indexBackfillSourceID     uint64
 	disableLock               bool
 	skipIndexTaskRegistration bool

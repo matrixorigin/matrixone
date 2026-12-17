@@ -610,10 +610,10 @@ func TestReviewReadOnlyMigration(t *testing.T) {
 	})
 }
 
-func TestMigrationReplaysDependentSetsInOrder(t *testing.T) {
+func TestMigrationReplaysComputedSetsInOrder(t *testing.T) {
 	const literal = "set session transaction_read_only=1"
-	const toggle = "SET SESSION transaction_read_only = 1 - @@session.transaction_read_only"
-	want := []string{literal, toggle, toggle}
+	const computed = "SET SESSION transaction_read_only = 1 - 0"
+	want := []string{literal, computed, computed}
 	handler := func(_ context.Context, req *pb.Request, resp *pb.Response, _ *morpc.Buffer) error {
 		assert.Equal(t, want, req.MigrateConnToRequest.SetVarStmts)
 		resp.MigrateConnToResponse = &pb.MigrateConnToResponse{Success: true}
@@ -621,7 +621,7 @@ func TestMigrationReplaysDependentSetsInOrder(t *testing.T) {
 	}
 	runTestWithQueryServiceHandler(t, metadata.CNService{ServiceID: "s1", SQLAddress: "pipe"}, handler, func(cc *clientConn, addr string) {
 		cc.tun = &tunnel{}
-		for _, stmt := range []string{literal, literal, toggle, toggle} {
+		for _, stmt := range []string{literal, literal, computed, computed} {
 			stageSetPacket(t, cc, stmt)
 			cc.tun.trackServerResponse(makeOKPacket(7))
 		}
@@ -635,7 +635,7 @@ func TestMigrationReplaysDependentSetsInOrder(t *testing.T) {
 
 		stageSetPacket(t, cc, literal)
 		cc.tun.trackServerResponse(makeOKPacket(7))
-		require.Equal(t, []string{literal, toggle, toggle, literal}, cc.migration.setVarStmts)
+		require.Equal(t, []string{literal, computed, computed, literal}, cc.migration.setVarStmts)
 
 		// A journal that cannot retain the whole dependency chain pins the
 		// connection and releases the buffered SQL.
@@ -645,6 +645,22 @@ func TestMigrationReplaysDependentSetsInOrder(t *testing.T) {
 		_, err = cc.migrationSourceContext(t.Context(), addr)
 		require.ErrorIs(t, err, moerr.GetOkExpectedNotSafeToStartTransfer())
 	})
+}
+
+func TestMigrationPinsSetWithUnprovenInput(t *testing.T) {
+	for _, value := range []string{"@@warning_count", "@@error_count", "1 - @@session.transaction_read_only", "@@global.transaction_read_only"} {
+		t.Run(value, func(t *testing.T) {
+			cc := &clientConn{tun: &tunnel{}}
+			cc.migration.setVarStmtMap = make(map[string]struct{})
+			stageSetPacket(t, cc, "SET SESSION transaction_read_only=0")
+			cc.tun.trackServerResponse(makeOKPacket(7))
+			stageSetPacket(t, cc, "SET SESSION transaction_read_only="+value)
+			cc.tun.trackServerResponse(makeOKPacket(7))
+			require.False(t, cc.tun.hasInFlightClientRequest())
+			_, err := cc.migrationSourceContext(t.Context(), "pipe")
+			require.ErrorIs(t, err, moerr.GetOkExpectedNotSafeToStartTransfer())
+		})
+	}
 }
 
 func TestUnconfirmedSetRefusesMigration(t *testing.T) {

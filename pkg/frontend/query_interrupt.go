@@ -81,6 +81,8 @@ func isStandaloneSleepDuration(expr tree.Expr) bool {
 	switch e := expr.(type) {
 	case *tree.NumVal, *tree.ParamExpr:
 		return true
+	case *tree.VarExpr:
+		return e.Expr == nil
 	case *tree.ParenExpr:
 		return isStandaloneSleepDuration(e.Expr)
 	case *tree.UnaryExpr:

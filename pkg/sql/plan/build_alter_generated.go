@@ -15,9 +15,59 @@
 package plan
 
 import (
+	"context"
+	"reflect"
+
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 )
+
+// ALTER's original catalog IDs survive renames and reordering. A dropped
+// column and a new column with the same name have different identities.
+func alterCopyColumnPositions(old, target *TableDef) func(int32) (int32, bool) {
+	byID := make(map[uint64]int32, len(target.Cols))
+	for i, col := range target.Cols {
+		if !col.Hidden && col.ColId != UnKnownColId {
+			byID[col.ColId] = int32(i)
+		}
+	}
+	return func(pos int32) (int32, bool) {
+		if pos < 0 || int(pos) >= len(old.Cols) {
+			return 0, false
+		}
+		src := old.Cols[pos]
+		p, ok := byID[src.ColId]
+		return p, ok && !src.Hidden && target.Cols[p].Seqnum == src.Seqnum
+	}
+}
+
+func remapAlterCopyExpressions(ctx context.Context, old, target *TableDef, retained map[*plan.GeneratedCol]*plan.GeneratedCol) error {
+	position := alterCopyColumnPositions(old, target)
+	for _, col := range target.Cols {
+		if gen, ok := retained[col.GeneratedCol]; ok {
+			col.GeneratedCol = DeepCopyGeneratedCol(gen)
+			if !remapSchemaExprColumns(col.GeneratedCol.Expr, position) {
+				return moerr.NewInvalidInputf(ctx, "generated column %q references a dropped column", col.Name)
+			}
+		}
+	}
+	for _, check := range target.Checks {
+		if check == nil || check.Check == nil {
+			continue
+		}
+		// Rebind a CHECK if an ALTER replaced a referenced column or changed
+		// its name or type. Its origin SQL remains authoritative in that case.
+		if !remapSchemaExprColumns(check.Check, func(pos int32) (int32, bool) {
+			p, ok := position(pos)
+			return p, ok && old.Cols[pos].Name == target.Cols[p].Name &&
+				alterCopyTypeValueUnchanged(old.Cols[pos], target.Cols[p], false)
+		}) {
+			check.Check = nil
+		}
+	}
+	return nil
+}
 
 // alterCopyPreservedGeneratedColumns identifies materialized values that can be
 // copied without recomputing their expression. Both STORED and VIRTUAL columns
@@ -25,6 +75,7 @@ import (
 // may have reordered columns in the intermediate copy definition.
 func alterCopyPreservedGeneratedColumns(old, target *TableDef, alterCtx *AlterTableContext) map[string]bool {
 	result := make(map[string]bool)
+	position := alterCopyColumnPositions(old, target)
 	// 0 unknown, 1 visiting, 2 unchanged, 3 changed or unprovable.
 	state := make([]uint8, len(old.Cols))
 	var unchanged func(int32) bool
@@ -96,11 +147,17 @@ func alterCopyPreservedGeneratedColumns(old, target *TableDef, alterCtx *AlterTa
 		}
 		// An ordinary destination reads the materialized source value. Only a
 		// generated destination depends on the expression and its inputs.
-		if gen := dst.GeneratedCol; gen != nil && (src.GeneratedCol == nil ||
-			src.GeneratedCol.IsStored != gen.IsStored || src.GeneratedCol.OriginString != gen.OriginString ||
-			!expressionUnchanged(src.GeneratedCol.Expr)) {
-			return false
+		if gen := dst.GeneratedCol; gen != nil {
+			if src.GeneratedCol == nil || src.GeneratedCol.IsStored != gen.IsStored ||
+				src.GeneratedCol.OriginString != gen.OriginString || !expressionUnchanged(src.GeneratedCol.Expr) {
+				return false
+			}
+			oldExpr := DeepCopyExpr(src.GeneratedCol.Expr)
+			if !remapSchemaExprColumns(oldExpr, position) || !reflect.DeepEqual(oldExpr, gen.Expr) {
+				return false
+			}
 		}
+
 		state[pos] = 2
 		return true
 	}

@@ -157,9 +157,9 @@ type Session struct {
 	ep              *ExportConfig
 	showStmtType    ShowStatementType
 	userDefinedVars map[string]*UserDefinedVar
-	// The proxy journals only standalone SETs and cannot reproduce a
-	// DEFAULT resolved on this session. A session reset clears the pin.
-	hasSessionDefault atomic.Bool
+	// Pin migration after a session SET that depends on unproven inputs.
+	// A session reset clears the pin.
+	hasUnreplayableSessionSet atomic.Bool
 	// tempTables records the relationship between the temporary table created by the session and the actual table.
 	// Key: database and alias, Value: realName
 	tempTables map[tempTableEntry]string

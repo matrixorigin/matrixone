@@ -23,6 +23,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/lock"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 )
 
 func setTransactionAccessMode(ses *Session, ec *ExecCtx, st *tree.SetTransaction) error {
@@ -38,14 +39,6 @@ func setTransactionAccessMode(ses *Session, ec *ExecCtx, st *tree.SetTransaction
 			if err := setSystemVariable(ses, ec, "transaction_read_only", value, st.Global); err != nil {
 				return err
 			}
-			if st.Session {
-				th := ses.GetTxnHandler()
-				th.mu.Lock()
-				if !th.inActiveTxnUnsafe() {
-					th.nextAccessMode = tree.ACCESS_MODE_NONE
-				}
-				th.mu.Unlock()
-			}
 			return nil
 		}
 		th := ses.GetTxnHandler()
@@ -56,6 +49,14 @@ func setTransactionAccessMode(ses *Session, ec *ExecCtx, st *tree.SetTransaction
 		return nil
 	}
 	return nil
+}
+
+func (th *TxnHandler) clearNextAccessModeForSessionSet(sessionWorkspace bool) {
+	th.mu.Lock()
+	defer th.mu.Unlock()
+	if sessionWorkspace || !th.inActiveTxnUnsafe() {
+		th.nextAccessMode = tree.ACCESS_MODE_NONE
+	}
 }
 
 func (th *TxnHandler) checkNextTransactionAccessMode(ctx context.Context) error {
@@ -115,6 +116,13 @@ func usesSessionWorkspace(stmt tree.Statement) bool {
 	case *tree.SetVar, *tree.SetTransaction, *tree.PrepareStmt, *tree.PrepareString,
 		*tree.PrepareVar, *tree.Deallocate, *tree.Reset, *tree.Use,
 		*tree.ShowVariables, *tree.ShowWarnings, *tree.ShowErrors, *tree.ShowStatus:
+		return true
+	case *tree.Do:
+		for _, item := range st.Exprs {
+			if item.Target != nil || !sessionScalarExpr(item.Expr) {
+				return false
+			}
+		}
 		return true
 	case *tree.Select:
 		return sessionOnlySelect(st)
@@ -184,8 +192,12 @@ func sessionOnlySelectClause(clause *tree.SelectClause) bool {
 
 func sessionScalarExpr(expr tree.Expr) bool {
 	switch e := expr.(type) {
-	case nil, *tree.VarExpr, *tree.NumVal, *tree.StrVal, *tree.ParamExpr:
+	case nil, *tree.NumVal, *tree.StrVal, *tree.ParamExpr, *tree.UnresolvedName:
 		return true
+	case *tree.VarExpr:
+		return e.Expr == nil
+	case *tree.DefaultVal:
+		return sessionScalarExpr(e.Expr)
 	case *tree.ParenExpr:
 		return sessionScalarExpr(e.Expr)
 	case *tree.UnaryExpr:
@@ -194,18 +206,76 @@ func sessionScalarExpr(expr tree.Expr) bool {
 		return sessionScalarExpr(e.Left) && sessionScalarExpr(e.Right)
 	case *tree.ComparisonExpr:
 		return sessionScalarExpr(e.Left) && sessionScalarExpr(e.Right) && sessionScalarExpr(e.Escape)
+	case *tree.RangeCond:
+		return sessionScalarExpr(e.Left) && sessionScalarExpr(e.From) && sessionScalarExpr(e.To)
+	case *tree.AndExpr:
+		return sessionScalarExpr(e.Left) && sessionScalarExpr(e.Right)
+	case *tree.OrExpr:
+		return sessionScalarExpr(e.Left) && sessionScalarExpr(e.Right)
+	case *tree.XorExpr:
+		return sessionScalarExpr(e.Left) && sessionScalarExpr(e.Right)
+	case *tree.NotExpr:
+		return sessionScalarExpr(e.Expr)
+	case *tree.IsNullExpr:
+		return sessionScalarExpr(e.Expr)
+	case *tree.IsNotNullExpr:
+		return sessionScalarExpr(e.Expr)
+	case *tree.IsTrueExpr:
+		return sessionScalarExpr(e.Expr)
+	case *tree.IsNotTrueExpr:
+		return sessionScalarExpr(e.Expr)
+	case *tree.IsFalseExpr:
+		return sessionScalarExpr(e.Expr)
+	case *tree.IsNotFalseExpr:
+		return sessionScalarExpr(e.Expr)
+	case *tree.IsUnknownExpr:
+		return sessionScalarExpr(e.Expr)
+	case *tree.IsNotUnknownExpr:
+		return sessionScalarExpr(e.Expr)
 	case *tree.CastExpr:
 		return sessionScalarExpr(e.Expr)
+	case *tree.BitCastExpr:
+		return sessionScalarExpr(e.Expr)
+	case *tree.IntervalExpr:
+		return sessionScalarExpr(e.Expr)
+	case *tree.SerialExtractExpr:
+		return sessionScalarExpr(e.SerialExpr) && sessionScalarExpr(e.IndexExpr)
 	case *tree.Subquery:
 		return sessionOnlySelectBody(e.Select)
-	default:
-		return rowLocalExpr(expr, true)
+	case *tree.CaseExpr:
+		for _, when := range e.Whens {
+			if !sessionScalarExpr(when.Cond) || !sessionScalarExpr(when.Val) {
+				return false
+			}
+		}
+		return sessionScalarExpr(e.Expr) && sessionScalarExpr(e.Else)
+	case *tree.FuncExpr:
+		ref, ok := e.Func.FunctionReference.(*tree.UnresolvedName)
+		if !ok || ref.NumParts != 1 || ref.Star || e.Type != tree.FUNC_TYPE_DEFAULT ||
+			e.AggType != 0 || e.WindowSpec != nil || len(e.OrderBy) != 0 ||
+			!function.IsRowLocalDataBuiltin(ref.ColName()) {
+			return false
+		}
+		return sessionScalarExprs(e.Exprs)
+	case *tree.Tuple:
+		return sessionScalarExprs(e.Exprs)
 	}
+	return false
 }
 
-func nextTransactionReadOnlyMode(ctx context.Context, name string, value any) (tree.AccessModeType, error) {
-	if s, ok := value.(string); ok {
-		switch strings.ToLower(s) {
+func sessionScalarExprs(exprs tree.Exprs) bool {
+	for _, expr := range exprs {
+		if !sessionScalarExpr(expr) {
+			return false
+		}
+	}
+	return true
+}
+
+func normalizeTransactionReadOnly(ctx context.Context, name string, value any) (int64, error) {
+	original := value
+	if val, ok := value.(string); ok {
+		switch strings.ToLower(val) {
 		case "on", "true":
 			value = int64(1)
 		case "off", "false":
@@ -214,9 +284,17 @@ func nextTransactionReadOnlyMode(ctx context.Context, name string, value any) (t
 	}
 	converted, err := gSysVarsDefs["transaction_read_only"].Type.Convert(value)
 	if err != nil {
-		return tree.ACCESS_MODE_NONE, moerr.NewWrongValueForVar(ctx, name, fmt.Sprint(value))
+		return 0, moerr.NewWrongValueForVar(ctx, name, fmt.Sprint(original))
 	}
-	if converted == int64(1) {
+	return converted.(int64), nil
+}
+
+func nextTransactionReadOnlyMode(ctx context.Context, name string, value any) (tree.AccessModeType, error) {
+	converted, err := normalizeTransactionReadOnly(ctx, name, value)
+	if err != nil {
+		return tree.ACCESS_MODE_NONE, err
+	}
+	if converted == 1 {
 		return tree.ACCESS_MODE_READ_ONLY, nil
 	}
 	return tree.ACCESS_MODE_READ_WRITE, nil
@@ -478,6 +556,24 @@ func statementMutatesSequence(stmt tree.Statement) bool {
 				return true
 			}
 		}
+	case *tree.Insert:
+		for _, value := range st.PartitionValues {
+			if exprMentionsSequenceMutation(value.Expr) {
+				return true
+			}
+		}
+		return selectMentionsSequenceMutation(st.Rows) || withMentionsSequenceMutation(st.With) ||
+			tableExprMentionsSequenceMutation(st.Table) || assignmentsMentionSequenceMutation(st.OnDuplicateUpdate) ||
+			selectExprsMentionSequenceMutation(st.Returning)
+	case *tree.Replace:
+		return selectMentionsSequenceMutation(st.Rows) || tableExprMentionsSequenceMutation(st.Table) ||
+			selectExprsMentionSequenceMutation(st.Returning)
+	case *tree.Update:
+		return assignmentsMentionSequenceMutation(st.Exprs) || withMentionsSequenceMutation(st.With) ||
+			dmlMentionsSequenceMutation(st.Tables, st.From, st.Where, st.OrderBy, st.Limit, st.Returning)
+	case *tree.Delete:
+		return withMentionsSequenceMutation(st.With) ||
+			dmlMentionsSequenceMutation(st.Tables, &tree.From{Tables: st.TableRefs}, st.Where, st.OrderBy, st.Limit, st.Returning)
 	case *tree.ValuesStatement:
 		return rowsMentionSequenceMutation(st.Rows) || orderByMentionsSequenceMutation(st.OrderBy) ||
 			limitMentionsSequenceMutation(st.Limit)
@@ -495,23 +591,67 @@ func statementMutatesSequence(stmt tree.Statement) bool {
 	return false
 }
 
+func assignmentsMentionSequenceMutation(assignments tree.UpdateExprs) bool {
+	for _, assignment := range assignments {
+		if assignment != nil && exprMentionsSequenceMutation(assignment.Expr) {
+			return true
+		}
+	}
+	return false
+}
+
+func selectExprsMentionSequenceMutation(exprs tree.SelectExprs) bool {
+	for _, expr := range exprs {
+		if exprMentionsSequenceMutation(expr.Expr) {
+			return true
+		}
+	}
+	return false
+}
+
+func dmlMentionsSequenceMutation(tables tree.TableExprs, from *tree.From, where *tree.Where, order tree.OrderBy, limit *tree.Limit, returning tree.SelectExprs) bool {
+	for _, table := range tables {
+		if tableExprMentionsSequenceMutation(table) {
+			return true
+		}
+	}
+	if from != nil {
+		for _, table := range from.Tables {
+			if tableExprMentionsSequenceMutation(table) {
+				return true
+			}
+		}
+	}
+	return (where != nil && exprMentionsSequenceMutation(where.Expr)) ||
+		orderByMentionsSequenceMutation(order) || limitMentionsSequenceMutation(limit) ||
+		selectExprsMentionSequenceMutation(returning)
+}
+
+func withMentionsSequenceMutation(with *tree.With) bool {
+	if with == nil {
+		return false
+	}
+	for _, cte := range with.CTEs {
+		if cte == nil {
+			continue
+		}
+		if body, ok := cte.Stmt.(tree.SelectStatement); ok {
+			if selectStatementMentionsSequenceMutation(body) {
+				return true
+			}
+		} else if statementMutatesSequence(cte.Stmt) {
+			return true
+		}
+	}
+	return false
+}
+
 func selectMentionsSequenceMutation(sel *tree.Select) bool {
 	if sel == nil {
 		return false
 	}
-	if sel.With != nil {
-		for _, cte := range sel.With.CTEs {
-			if cte == nil {
-				continue
-			}
-			if body, ok := cte.Stmt.(tree.SelectStatement); ok {
-				if selectStatementMentionsSequenceMutation(body) {
-					return true
-				}
-			} else if statementMutatesSequence(cte.Stmt) {
-				return true
-			}
-		}
+	if withMentionsSequenceMutation(sel.With) {
+		return true
 	}
 	if selectStatementMentionsSequenceMutation(sel.Select) {
 		return true

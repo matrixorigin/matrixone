@@ -521,6 +521,15 @@ func (opts StatementOption) WithKeepAutoIncrement(tableID uint64, epoch uint32) 
 	return opts
 }
 
+func (opts StatementOption) InheritedExpressions() *plan.TableDef {
+	return opts.inheritedExpressions
+}
+
+func (opts StatementOption) WithInheritedExpressions(table *plan.TableDef) StatementOption {
+	opts.inheritedExpressions = table
+	return opts
+}
+
 func (opts StatementOption) InheritedDefaults() map[string]*plan.Default {
 	return opts.inheritedDefaults
 }

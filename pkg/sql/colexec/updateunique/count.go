@@ -102,7 +102,7 @@ func (op *Count) Prepare(_ *process.Process) error {
 	if op.Publish == nil || op.Column < 0 || op.Mode > CountDistinctRowIDs {
 		return moerr.NewInternalErrorNoCtx("invalid DML count owner")
 	}
-	if op.Self != nil && (op.Mode != CountRows || op.Observe != nil || op.Self.ForeignKeys < 0 || op.Self.Observe == nil) {
+	if op.Self != nil && (op.Mode != CountRows || op.Observe != nil || op.Self.ForeignKeys < 0 || op.Self.ExternalForeignKeys < 0 || op.Self.Observe == nil) {
 		return moerr.NewInternalErrorNoCtx("invalid INSERT IGNORE self reference owner")
 	}
 	if op.ActivatesAllocationAccountLifecycle() && op.account == nil {

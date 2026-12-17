@@ -18,6 +18,7 @@ import (
 	"context"
 	"strings"
 
+	"github.com/matrixorigin/matrixone/pkg/frontend"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
@@ -167,6 +168,9 @@ func makeEvent(msg []byte, b *msgBuf) (IEvent, bool) {
 					}
 					return unsupportedSetEvent(), false
 				}
+			}
+			if !frontend.CanReplayMigrationSet(s) {
+				return unsupportedSetEvent(), false
 			}
 			e := makeSetVarEvent(sql)
 			e.orderingBarrier = !isLiteralSet(s) ||

@@ -33,10 +33,11 @@ func TestAlterCopyPreservedGeneratedSourceProof(t *testing.T) {
 		want   map[string]bool
 	}{
 		{"unchanged chain", nil, map[string]bool{"g": true, "h": true}},
-		{"assignment cast", func(old, _ *TableDef, _ *AlterTableContext) {
+		{"assignment cast", func(old, target *TableDef, _ *AlterTableContext) {
 			old.Cols[1].GeneratedCol.Expr = &pb.Expr{Expr: &pb.Expr_F{F: &pb.Function{Args: []*pb.Expr{
 				old.Cols[1].GeneratedCol.Expr, {Expr: &pb.Expr_T{T: &pb.TargetType{}}},
 			}}}}
+			target.Cols[1].GeneratedCol = DeepCopyGeneratedCol(old.Cols[1].GeneratedCol)
 		}, map[string]bool{"g": true, "h": true}},
 		{"materialized g becomes ordinary while its old input changes", func(_, target *TableDef, _ *AlterTableContext) {
 			target.Cols[0].Typ.Scale++
@@ -49,12 +50,18 @@ func TestAlterCopyPreservedGeneratedSourceProof(t *testing.T) {
 		{"source type changed", func(_, target *TableDef, _ *AlterTableContext) { target.Cols[0].Typ.Scale++ }, map[string]bool{}},
 		{"column reorder", func(_, target *TableDef, _ *AlterTableContext) {
 			target.Cols[0], target.Cols[2] = target.Cols[2], target.Cols[0]
+			target.Cols[1].GeneratedCol.Expr.GetCol().ColPos = 2
 		}, map[string]bool{"g": true, "h": true}},
 		{"source replaced", func(_, target *TableDef, ctx *AlterTableContext) {
 			target.Cols[0].ColId = 99
 			delete(ctx.changColDefMap, 1)
 		}, map[string]bool{}},
 		{"expression changed", func(_, target *TableDef, _ *AlterTableContext) { target.Cols[1].GeneratedCol.OriginString = "a+1" }, map[string]bool{}},
+		{"bound expression changed under the same origin SQL", func(_, target *TableDef, _ *AlterTableContext) {
+			target.Cols[1].GeneratedCol.Expr = &pb.Expr{Expr: &pb.Expr_F{F: &pb.Function{Args: []*pb.Expr{
+				target.Cols[1].GeneratedCol.Expr, {Expr: &pb.Expr_T{T: &pb.TargetType{}}},
+			}}}}
+		}, map[string]bool{}},
 		{"unchanged virtual dependency", func(old, target *TableDef, _ *AlterTableContext) {
 			old.Cols[1].GeneratedCol.IsStored = false
 			target.Cols[1].GeneratedCol.IsStored = false

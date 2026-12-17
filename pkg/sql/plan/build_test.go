@@ -4010,10 +4010,8 @@ func TestInsertIgnoreChildParentFKDropsRows(t *testing.T) {
 	mock := NewMockOptimizer(true)
 
 	// INSERT IGNORE on emp (deptno references dept) must drop the rows whose parent
-	// does not exist (MySQL row-skip), not assert. On the modern path that is a MARK
-	// join against the parent (the existence check) plus a FILTER that keeps only the
-	// matching rows, feeding the MULTI_UPDATE. emp has no self-referencing FK, so
-	// DetectSqls must be empty.
+	// does not exist. The parent probe carries a mark to ordered row admission,
+	// where the primary key takes precedence over the FK result.
 	logicPlan, err := runOneStmt(mock, t, "INSERT IGNORE INTO emp (empno, deptno) VALUES (1, 10)")
 	if err != nil {
 		t.Fatalf("%+v", err)
@@ -4024,7 +4022,7 @@ func TestInsertIgnoreChildParentFKDropsRows(t *testing.T) {
 	assert.Empty(t, query.DetectSqls,
 		"INSERT IGNORE with only a child→parent FK should enforce it in-plan, not via DetectSqls")
 
-	hasParentJoin, hasFilter, hasMultiUpdate := false, false, false
+	hasParentJoin, hasAdmission, hasMultiUpdate := false, false, false
 	for _, node := range query.Nodes {
 		// The parent-existence check is a MARK join (the optimizer may also rewrite
 		// the underlying join shape), so accept MARK / SEMI / LEFT / RIGHT.
@@ -4033,15 +4031,18 @@ func TestInsertIgnoreChildParentFKDropsRows(t *testing.T) {
 				node.JoinType == plan.Node_LEFT || node.JoinType == plan.Node_RIGHT) {
 			hasParentJoin = true
 		}
-		if node.NodeType == plan.Node_FILTER && len(node.FilterList) > 0 {
-			hasFilter = true
+		if node.NodeType == plan.Node_PROJECT && node.UpdateCountCtx != nil && node.UpdateCountCtx.Column >= 0 {
+			hasAdmission = true
+			require.Len(t, node.GetTableDef().GetFkeys(), 1)
+			require.NotZero(t, node.GetTableDef().GetFkeys()[0].ForeignTbl)
+			require.Len(t, node.ProjectList, int(node.UpdateCountCtx.Column)+4, "ordinal, external parent mark, and primary key evidence")
 		}
 		if node.NodeType == plan.Node_MULTI_UPDATE {
 			hasMultiUpdate = true
 		}
 	}
 	assert.True(t, hasParentJoin, "INSERT IGNORE FK row-skip should outer-join the parent table")
-	assert.True(t, hasFilter, "INSERT IGNORE FK row-skip should contain the parent-existence FILTER node")
+	assert.True(t, hasAdmission, "INSERT IGNORE should check duplicate keys before the parent mark")
 	assert.True(t, hasMultiUpdate, "INSERT IGNORE FK should stay on the modern MULTI_UPDATE path")
 }
 

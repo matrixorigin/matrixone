@@ -1085,8 +1085,8 @@ func doSetVar(
 			if err := ses.setNames(execCtx.reqCtx, charset, collation, explicitCollation); err != nil {
 				return err
 			}
-			if useDefault || defaultCollation {
-				ses.hasSessionDefault.Store(true)
+			if !canReplayMigrationAssignment(assign) {
+				ses.hasUnreplayableSessionSet.Store(true)
 			}
 			continue
 		}
@@ -1125,8 +1125,8 @@ func doSetVar(
 		if err := setSystemVariable(ses, execCtx, name, value, assign.Global); err != nil {
 			return err
 		}
-		if useDefault && !assign.Global {
-			ses.hasSessionDefault.Store(true)
+		if !assign.Global && !canReplayMigrationAssignment(assign) {
+			ses.hasUnreplayableSessionSet.Store(true)
 		}
 	}
 	execCtx.txnOpt.nextAccessMode = nextMode
@@ -1134,6 +1134,7 @@ func doSetVar(
 }
 
 func setSystemVariable(ses *Session, execCtx *ExecCtx, name string, value any, global bool) error {
+	originalName := name
 	name = canonicalSystemVariableName(name)
 	var vars *SystemVariables
 	if global {
@@ -1143,12 +1144,12 @@ func setSystemVariable(ses *Session, execCtx *ExecCtx, name string, value any, g
 		if err := doCheckRole(execCtx.reqCtx, ses); err != nil {
 			return err
 		}
-		if err := ses.SetGlobalSysVar(execCtx.reqCtx, name, value); err != nil {
+		if err := ses.SetGlobalSysVar(execCtx.reqCtx, originalName, value); err != nil {
 			return err
 		}
 		vars = ses.GetGlobalSysVars()
 	} else {
-		if err := ses.setSessionSysVar(execCtx.reqCtx, name, value, execCtx); err != nil {
+		if err := ses.setSessionSysVar(execCtx.reqCtx, originalName, value, execCtx); err != nil {
 			return err
 		}
 		vars = ses.GetSessionSysVars()

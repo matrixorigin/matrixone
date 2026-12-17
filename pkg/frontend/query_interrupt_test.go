@@ -24,6 +24,7 @@ import (
 	"github.com/golang/mock/gomock"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/require"
 )
@@ -62,32 +63,37 @@ func TestQueryInterruptionPacket(t *testing.T) {
 }
 
 func TestStandaloneSleep(t *testing.T) {
+	require.False(t, isStandaloneSleepDuration(&tree.VarExpr{Name: "d", Expr: &tree.NumVal{}}))
+
 	for sql, want := range map[string]bool{
-		"select (sleep(5))":          true,
-		"select ((sleep((?))))":      true,
-		"select (sleep(5)+1)":        false,
-		"SELECT SLEEP(5)":            true,
-		"select SlEeP(0.1) as pause": true,
-		"select sleep(?)":            true,
-		"select sleep(2 + 3)":        true,
-		"select sleep((1 + 2) * 3)":  true,
-		"select sleep(? + 1)":        true,
+		"select (sleep(5))":                                    true,
+		"select ((sleep((?))))":                                true,
+		"select (sleep(5)+1)":                                  false,
+		"select sleep(@d)":                                     true,
+		"select sleep(@@session.wait_timeout)":                 true,
+		"select sleep(@d), 1":                                  false,
+		"SELECT SLEEP(5)":                                      true,
+		"select SlEeP(0.1) as pause":                           true,
+		"select sleep(?)":                                      true,
+		"select sleep(2 + 3)":                                  true,
+		"select sleep((1 + 2) * 3)":                            true,
+		"select sleep(? + 1)":                                  true,
 		"select sleep(cast(+(6 div 2) as signed) / -(-2) % 2)": true,
-		"select sleep(2 | 3)":                false,
-		"select sleep(id) from t":            false,
-		"select sleep((select 1))":           false,
-		"select 1, sleep(2 + 3)":             false,
-		"select sleep(2 + sleep(1))":         false,
-		"select sleep(2 + 3) group by 1":     false,
-		"select sleep(2 + 3) having true":    false,
-		"select sleep(5),1":                  false,
-		"select sleep(5) from t":             false,
-		"select 1 from t where sleep(5)=0":   false,
-		"select sleep(5) where false":        false,
-		"select sleep(5)+1":                  false,
-		"select sleep(sleep(5))":             false,
-		"select sleep(5) union all select 1": false,
-		"select sleep(5) limit 1":            false,
+		"select sleep(2 | 3)":                                  false,
+		"select sleep(id) from t":                              false,
+		"select sleep((select 1))":                             false,
+		"select 1, sleep(2 + 3)":                               false,
+		"select sleep(2 + sleep(1))":                           false,
+		"select sleep(2 + 3) group by 1":                       false,
+		"select sleep(2 + 3) having true":                      false,
+		"select sleep(5),1":                                    false,
+		"select sleep(5) from t":                               false,
+		"select 1 from t where sleep(5)=0":                     false,
+		"select sleep(5) where false":                          false,
+		"select sleep(5)+1":                                    false,
+		"select sleep(sleep(5))":                               false,
+		"select sleep(5) union all select 1":                   false,
+		"select sleep(5) limit 1":                              false,
 	} {
 		t.Run(sql, func(t *testing.T) {
 			stmt, err := mysql.ParseOne(context.Background(), sql, 1)

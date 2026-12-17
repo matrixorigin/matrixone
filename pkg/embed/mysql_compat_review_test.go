@@ -24,6 +24,13 @@ import (
 	"github.com/go-sql-driver/mysql"
 	"github.com/stretchr/testify/require"
 
+	"github.com/matrixorigin/matrixone/pkg/cnservice"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/defines"
+	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	sqlplan "github.com/matrixorigin/matrixone/pkg/sql/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
+	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/matrixorigin/matrixone/pkg/util/fault"
 )
 
@@ -91,6 +98,9 @@ func TestTxnReadOnlyAssignmentSQL(t *testing.T) {
 			assertNextValue(1)
 			require.NoError(t, exec("prepare p from 'select nextval(''s'')'"))
 			require.NoError(t, exec("set @x = 7"))
+			require.NoError(t, exec("create procedure ps() 'begin set @x=42, @y=nextval(''s''); end'"))
+			require.NoError(t, exec("create temporary table tt (a int)"))
+			require.NoError(t, exec("insert into tt values(1)"))
 			require.NoError(t, exec("start transaction read only"))
 			for _, probe := range []string{
 				"select nextval('s')",
@@ -114,6 +124,7 @@ func TestTxnReadOnlyAssignmentSQL(t *testing.T) {
 				for _, probe := range []string{
 					"set @x = 42, @y = nextval('s')",
 					"do @x := 42, setval('s', '10')",
+					"call ps()",
 				} {
 					mysqlError(t, exec(probe), 1792, "25006")
 					var value int
@@ -121,6 +132,16 @@ func TestTxnReadOnlyAssignmentSQL(t *testing.T) {
 					require.Equal(t, 7, value, probe)
 				}
 			})
+			for _, probe := range []string{
+				"insert into tt select nextval('s') where false",
+				"update tt set a=nextval('s')",
+				"replace into tt values(setval('s','10'))",
+			} {
+				mysqlError(t, exec(probe), 1792, "25006")
+			}
+			var temporaryValue int
+			require.NoError(t, conn.QueryRowContext(ctx, "select a from tt").Scan(&temporaryValue))
+			require.Equal(t, 1, temporaryValue)
 			// Unrelated writes still fail after the read probes, so the
 			// sequence error did not end the original read-only transaction.
 			mysqlError(t, exec("insert into t values (30)"), 1792, "25006")
@@ -149,6 +170,33 @@ func TestTxnReadOnlyAssignmentSQL(t *testing.T) {
 			require.NoError(t, exec("rollback"))
 			require.NoError(t, exec("insert into t values (21)"))
 		})
+		for _, scalar := range []string{"select case when 1=1 then 7 else 8 end", "do 1"} {
+			run(scalar+" preserves the next transaction", func(t *testing.T, exec func(string) error, conn *sql.Conn) {
+				require.NoError(t, exec("set transaction read only"))
+				if scalar == "do 1" {
+					require.NoError(t, exec(scalar))
+				} else {
+					var value int
+					require.NoError(t, conn.QueryRowContext(ctx, scalar).Scan(&value))
+					require.Equal(t, 7, value)
+				}
+				require.NoError(t, exec("begin"))
+				mysqlError(t, exec("insert into t values (26)"), 1792, "25006")
+				require.NoError(t, exec("rollback"))
+			})
+		}
+		for _, name := range []string{"transaction_read_only", "tx_read_only"} {
+			run("session "+name+" replaces the pending mode", func(t *testing.T, exec func(string) error, conn *sql.Conn) {
+				require.NoError(t, exec("set transaction read write"))
+				require.NoError(t, exec("set session "+name+"=1"))
+				checkDefaults(t, conn, 1)
+				require.NoError(t, exec("begin"))
+				mysqlError(t, exec("insert into t values (27)"), 1792, "25006")
+				require.NoError(t, exec("set session "+name+"='OFF'"))
+				mysqlError(t, exec("insert into t values (27)"), 1792, "25006")
+				require.NoError(t, exec("rollback"))
+			})
+		}
 		run("table read consumes next mode", func(t *testing.T, exec func(string) error, conn *sql.Conn) {
 			require.NoError(t, exec("set @@transaction_read_only = 1"))
 			var rows int
@@ -302,13 +350,183 @@ func TestTxnReadOnlyAssignmentSQL(t *testing.T) {
 			checkGlobal(0)
 			require.NoError(t, exec("set global tx_read_only = 1"))
 			checkGlobal(1)
+			for _, name := range []string{"transaction_read_only", "tx_read_only"} {
+				for _, access := range []struct {
+					sql   string
+					value int
+				}{{"ON", 1}, {"'OFF'", 0}, {"TRUE", 1}, {"FALSE", 0}, {"1", 1}, {"0", 0}} {
+					require.NoError(t, exec("set global "+name+"="+access.sql))
+					checkGlobal(access.value)
+					require.NoError(t, exec("set session "+name+"="+access.sql))
+					checkDefaults(t, conn, access.value)
+					require.NoError(t, exec("set @@"+name+"="+access.sql))
+					require.NoError(t, exec("begin"))
+					err := exec("insert into t values (28)")
+					if access.value == 1 {
+						mysqlError(t, err, 1792, "25006")
+					} else {
+						require.NoError(t, err)
+					}
+					require.NoError(t, exec("rollback"))
+				}
+				for _, target := range []string{"global " + name, "session " + name, "@@" + name} {
+					mysqlError(t, exec("set "+target+"='bad'"), 1231, "42000")
+				}
+			}
 			require.NoError(t, exec("set global transaction read write"))
 			checkGlobal(0)
 		})
 	})
 }
 
+func TestReconstructionPreservesLegacyExpressionsSQL(t *testing.T) {
+	RunBaseClusterTests(t, func(cluster Cluster) {
+		db := reviewSQLDB(t, cluster)
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		conn, err := db.Conn(ctx)
+		require.NoError(t, err)
+		defer conn.Close()
+		exec := func(stmt string) {
+			t.Helper()
+			_, err := conn.ExecContext(ctx, stmt)
+			require.NoError(t, err, stmt)
+		}
+		const database = "legacy_schema_expr"
+		exec("create database " + database)
+		defer func() {
+			cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+			defer cancel()
+			_, err := conn.ExecContext(cleanup, "drop database "+database)
+			require.NoError(t, err)
+		}()
+		exec("use " + database)
+		exec("set time_zone='+00:00'")
+		exec("set sql_mode='STRICT_TRANS_TABLES'")
+
+		// Seed catalog trees using the v4.2.9 function IDs while retaining the
+		// original CREATE text. All subsequent rebuilds use the regular SQL paths.
+		double := plan.Type{Id: int32(types.T_float64)}
+		text := plan.Type{Id: int32(types.T_varchar), Width: 10}
+		date := plan.Type{Id: int32(types.T_datetime), Scale: 6}
+		signed := plan.Type{Id: int32(types.T_int64)}
+		ref := func(pos int32, typ plan.Type) *plan.Expr {
+			return &plan.Expr{Typ: typ, Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: pos}}}
+		}
+		call := func(name string, id, overload int32, typ plan.Type, args ...*plan.Expr) *plan.Expr {
+			return &plan.Expr{Typ: typ, Expr: &plan.Expr_F{F: &plan.Function{
+				Func: &plan.ObjectRef{ObjName: name, Obj: function.EncodeOverloadID(id, overload)}, Args: args,
+			}}}
+		}
+		dt := call("from_unixtime", function.FROM_UNIXTIME, 2, date, ref(1, double))
+		n := call("cast", function.CAST, 1, signed, ref(2, text), &plan.Expr{Typ: signed, Expr: &plan.Expr_T{T: &plan.TargetType{}}})
+		dateCheck, err := sqlplan.BindFuncExprImplByPlanExpr(ctx, "isnull", []*plan.Expr{dt})
+		require.NoError(t, err)
+		numberCheck, err := sqlplan.BindFuncExprImplByPlanExpr(ctx, "=", []*plan.Expr{n, {
+			Typ: signed, Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_I64Val{I64Val: 5}}},
+		}})
+		require.NoError(t, err)
+		legacy := &plan.TableDef{
+			Cols: []*plan.ColDef{
+				{Name: "pad"}, {Name: "d"}, {Name: "v"},
+				{Name: "dt", GeneratedCol: &plan.GeneratedCol{Expr: dt, IsStored: true, OriginString: "from_unixtime(d)"}},
+				{Name: "n", GeneratedCol: &plan.GeneratedCol{Expr: n, IsStored: true, OriginString: "cast(v as signed)"}},
+			},
+			Checks: []*plan.CheckDef{
+				{Name: "date_check", OriginSql: "from_unixtime(d) is null", Check: dateCheck},
+				{Name: "number_check", OriginSql: "cast(v as signed) = 5", Check: numberCheck},
+			},
+		}
+		cn, err := cluster.GetCNService(0)
+		require.NoError(t, err)
+		internal := cn.RawService().(cnservice.Service).GetSQLExecutor()
+		createBoundTable := func(name, partition string) {
+			t.Helper()
+			res, err := internal.Exec(defines.AttachAccountId(ctx, 0), "create table "+name+"(pad int, d double, v varchar(10), "+
+				"dt datetime(6) generated always as (from_unixtime(d)) stored, "+
+				"n bigint generated always as (cast(v as signed)) stored, "+
+				"constraint date_check check (from_unixtime(d) is null), constraint number_check check (cast(v as signed)=5))"+partition,
+				executor.Options{}.WithDatabase(database).WithWaitCommittedLogApplied().
+					WithStatementOption(executor.StatementOption{}.WithInheritedExpressions(legacy)))
+			require.NoError(t, err)
+			res.Close()
+		}
+		createBoundTable("g", "")
+
+		check := func(table, dateColumn string) {
+			t.Helper()
+			exec("insert into " + table + "(d,v) values(32536771199.5,'5x')")
+			var dt sql.NullString
+			var value int64
+			require.NoError(t, conn.QueryRowContext(ctx, "select "+dateColumn+", n from "+table).Scan(&dt, &value))
+			require.False(t, dt.Valid)
+			require.EqualValues(t, 5, value)
+			_, err := conn.ExecContext(ctx, "insert into "+table+"(d,v) values(32536771199.5,'4x')")
+			var mysqlErr *mysql.MySQLError
+			require.ErrorAs(t, err, &mysqlErr)
+			require.EqualValues(t, 3819, mysqlErr.Number)
+		}
+		check("g", "dt")
+		exec("create table copied like g")
+		check("copied", "dt")
+		exec("truncate table g")
+		check("g", "dt")
+		for _, alter := range []string{
+			"add column extra int", "rename column dt to renamed",
+			"modify column pad int after n", "drop column pad, add column pad int first",
+		} {
+			exec("delete from g")
+			exec("alter table g algorithm=copy, " + alter)
+			column := "dt"
+			if alter != "add column extra int" {
+				column = "renamed"
+			}
+			check("g", column)
+		}
+		t.Run("HASH and KEY repartitioning", func(t *testing.T) {
+			createBoundTable("partitioned_g", " partition by hash(pad) partitions 2")
+			check("partitioned_g", "dt")
+			for _, partition := range []string{"key(pad) partitions 3", "hash(pad) partitions 4"} {
+				exec("alter table partitioned_g partition by " + partition)
+				var value int64
+				require.NoError(t, conn.QueryRowContext(ctx, "select n from partitioned_g").Scan(&value))
+				require.EqualValues(t, 5, value)
+				exec("delete from partitioned_g")
+				check("partitioned_g", "dt")
+			}
+		})
+
+		exec("truncate table g")
+		exec("alter table g algorithm=copy, modify column n bigint generated always as (cast(concat(v,'') as signed)) stored first")
+		_, err = conn.ExecContext(ctx, "insert into g(d,v) values(32536771199.5,'5x')")
+		var mysqlErr *mysql.MySQLError
+		require.ErrorAs(t, err, &mysqlErr)
+		require.EqualValues(t, 1292, mysqlErr.Number)
+	})
+}
+
+type sleepKillCase struct {
+	name, query, setup string
+	binary             bool
+	args               []any
+}
+
 func TestSleepArithmeticKilledSQL(t *testing.T) {
+	testStandaloneSleepKill(t, []sleepKillCase{
+		{name: "text", query: "select sleep(2 + 3)"},
+		{name: "prepared constant", query: "select sleep(2 + 3)", binary: true},
+		{name: "prepared parameters", query: "select sleep(? + ?)", binary: true, args: []any{2, 3}},
+	})
+}
+
+func TestSleepVariableKilledSQL(t *testing.T) {
+	testStandaloneSleepKill(t, []sleepKillCase{
+		{name: "user variable", setup: "set @d=60", query: "select sleep(@d)"},
+	})
+}
+
+func testStandaloneSleepKill(t *testing.T, cases []sleepKillCase) {
+	t.Helper()
 	RunBaseClusterTests(t, func(cluster Cluster) {
 		db := reviewSQLDB(t, cluster)
 		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
@@ -324,20 +542,22 @@ func TestSleepArithmeticKilledSQL(t *testing.T) {
 		require.NoError(t, conn.QueryRowContext(ctx, "select connection_id()").Scan(&id))
 		const sleepPoint = "sleepSeconds_wait"
 		const waiters = "sleepSeconds_waiters"
-		require.True(t, fault.Enable())
-		defer fault.Disable()
+		if fault.Enable() {
+			defer fault.Disable()
+		}
 		require.NoError(t, fault.AddFaultPoint(ctx, waiters, ":::", "getwaiters", 0, sleepPoint, false))
+		defer func() {
+			removed, err := fault.RemoveFaultPoint(context.WithoutCancel(ctx), waiters)
+			require.NoError(t, err)
+			require.True(t, removed)
+		}()
 
-		for _, tt := range []struct {
-			name, query string
-			binary      bool
-			args        []any
-		}{
-			{name: "text", query: "select sleep(2 + 3)"},
-			{name: "prepared constant", query: "select sleep(2 + 3)", binary: true},
-			{name: "prepared parameters", query: "select sleep(? + ?)", binary: true, args: []any{2, 3}},
-		} {
+		for _, tt := range cases {
 			t.Run(tt.name, func(t *testing.T) {
+				if tt.setup != "" {
+					_, err := conn.ExecContext(ctx, tt.setup)
+					require.NoError(t, err)
+				}
 				query := func(ctx context.Context) (*sql.Rows, error) {
 					return conn.QueryContext(ctx, tt.query)
 				}
@@ -354,7 +574,7 @@ func TestSleepArithmeticKilledSQL(t *testing.T) {
 				removed := false
 				defer func() {
 					if !removed {
-						_, _ = fault.RemoveFaultPoint(ctx, sleepPoint)
+						_, _ = fault.RemoveFaultPoint(context.WithoutCancel(ctx), sleepPoint)
 					}
 				}()
 				queryCtx, cancelQuery := context.WithCancel(ctx)

@@ -684,6 +684,9 @@ func (interpreter *Interpreter) interpret(stmt tree.Statement) (SpStatus, error)
 		return SpOk, nil
 	case *tree.SetVar:
 		interpreter.resetProcedureDiagnostics()
+		if back, ok := interpreter.bh.(*backExec); ok && back.backSes != nil && back.backSes.procedureReadOnly && statementMutatesSequence(st) {
+			return SpNotOk, moerr.NewCantExecuteInReadOnlyTransaction(interpreter.ctx)
+		}
 		for _, assign := range st.Assignments {
 			name := assign.Name
 

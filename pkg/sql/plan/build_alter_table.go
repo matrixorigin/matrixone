@@ -225,6 +225,12 @@ func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext) (*Plan, er
 		return nil, err
 	}
 	alterTableCtx := initAlterTableContext(tableDef, copyTableDef, schemaName)
+	retainedGenerated := make(map[*plan.GeneratedCol]*plan.GeneratedCol)
+	for i, col := range copyTableDef.Cols {
+		if col.GeneratedCol.GetExpr() != nil {
+			retainedGenerated[col.GeneratedCol] = tableDef.Cols[i].GeneratedCol
+		}
+	}
 
 	// 3. check alter_option list
 	// set name for anonymous foreign key.
@@ -305,6 +311,9 @@ func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext) (*Plan, er
 	if autoIncrement != nil && tableHasAutoIncrementColumn(copyTableDef) {
 		copyTableDef.AutoIncrOffset = autoIncrement.GetAlterAutoIncrement().NewOffset
 		alterTablePlan.Actions = append(alterTablePlan.Actions, autoIncrement)
+	}
+	if err := remapAlterCopyExpressions(ctx, tableDef, copyTableDef, retainedGenerated); err != nil {
+		return nil, err
 	}
 	preservedGenerated := alterCopyPreservedGeneratedColumns(tableDef, copyTableDef, alterTableCtx)
 	if err = checkAlterCopyReferencedColumns(cctx, tableDef, copyTableDef, alterTableCtx, preservedGenerated); err != nil {

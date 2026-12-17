@@ -1832,6 +1832,7 @@ func (s *Scope) AlterTableCopy(c *Compile) (err error) {
 	createTmpOpts := executor.StatementOption{}.
 		WithInheritedEnumSetTypes(tree.InheritedEnumSetTypes(qry.GetCopyTableDef())).
 		WithInheritedDefaults(tree.InheritedDefaults(qry.GetCopyTableDef())).
+		WithInheritedExpressions(qry.GetCopyTableDef()).
 		WithReplacementTable(originRel.GetTableIdentity()).
 		WithSkipIndexTaskRegistration()
 	err = c.runSqlWithOptions(qry.CreateTmpTableSql, createTmpOpts)

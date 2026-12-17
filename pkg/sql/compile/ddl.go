@@ -3510,7 +3510,8 @@ func (s *Scope) TruncateTable(c *Compile) error {
 	dropOpts := executor.StatementOption{}.WithIgnoreForeignKey().WithIgnorePublish().WithIgnoreCheckExperimental()
 	createOpts := executor.StatementOption{}.WithIgnoreForeignKey().WithIgnorePublish().WithIgnoreCheckExperimental().
 		WithInheritedEnumSetTypes(tree.InheritedEnumSetTypes(tableDef)).
-		WithInheritedDefaults(tree.InheritedDefaults(tableDef))
+		WithInheritedDefaults(tree.InheritedDefaults(tableDef)).
+		WithInheritedExpressions(tableDef)
 	createOpts = createOpts.WithReplacementTable(rel.GetTableIdentity())
 	if truncate.IsDelete {
 		rows, err := rel.Rows(c.proc.Ctx)

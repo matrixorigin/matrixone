@@ -226,7 +226,7 @@ type migrationSnapshot struct {
 
 func exportMigrationSnapshot(ses *Session, supported bool) ([]byte, error) {
 	// Check after the routine's in-flight gate, including multi-statement SET.
-	if ses.hasSessionDefault.Load() {
+	if ses.hasUnreplayableSessionSet.Load() {
 		return nil, moerr.GetOkExpectedNotSafeToStartTransfer()
 	}
 	snapshot := migrationSnapshot{LastCommitTS: ses.getLastCommitTS()}
@@ -253,11 +253,10 @@ func exportMigrationSnapshot(ses *Session, supported bool) ([]byte, error) {
 func migrationSetAssignments(sv *tree.SetVar) ([]*tree.VarAssignmentExpr, error) {
 	assignments := make([]*tree.VarAssignmentExpr, 0, len(sv.Assignments))
 	for _, assign := range sv.Assignments {
-		if !assign.SetNames && (!assign.System || assign.Global) {
+		if !isMigrationSessionAssignment(assign) {
 			continue
 		}
-		if assign.SetsNextTransactionReadOnly() || !migrationReplayableSetValue(assign.Value) ||
-			(assign.Reserved != nil && !migrationReplayableSetValue(assign.Reserved)) {
+		if !canReplayMigrationAssignment(assign) {
 			return nil, moerr.GetOkExpectedNotSafeToStartTransfer()
 		}
 		assignments = append(assignments, assign)
@@ -265,8 +264,26 @@ func migrationSetAssignments(sv *tree.SetVar) ([]*tree.VarAssignmentExpr, error)
 	return assignments, nil
 }
 
-// Replay expressions computed from literals and session system variables.
-// Builtins must be known to compute their results from their arguments.
+func isMigrationSessionAssignment(assign *tree.VarAssignmentExpr) bool {
+	return assign.SetNames || assign.System && !assign.Global
+}
+
+func canReplayMigrationAssignment(assign *tree.VarAssignmentExpr) bool {
+	return !assign.SetsNextTransactionReadOnly() && migrationReplayableSetValue(assign.Value) &&
+		(assign.Reserved == nil || migrationReplayableSetValue(assign.Reserved))
+}
+
+// CanReplayMigrationSet is the proxy's fail-closed check for a raw SET journal.
+func CanReplayMigrationSet(stmt *tree.SetVar) bool {
+	for _, assign := range stmt.Assignments {
+		if isMigrationSessionAssignment(assign) && !canReplayMigrationAssignment(assign) {
+			return false
+		}
+	}
+	return true
+}
+
+// Replay uses literal inputs and builtins that compute from their arguments.
 func migrationReplayableSetValue(expr tree.Expr) bool {
 	switch e := expr.(type) {
 	case *tree.DefaultVal:
@@ -276,7 +293,10 @@ func migrationReplayableSetValue(expr tree.Expr) bool {
 	case *tree.NumVal, *tree.StrVal, *tree.UnresolvedName:
 		return true
 	case *tree.VarExpr:
-		return e.System && !e.Global
+		// V21 proves neither the initial system-variable values nor the
+		// previous statement's diagnostics. The user-variable snapshot is
+		// the final state, so it cannot prove an earlier read either.
+		return false
 	case *tree.ParenExpr:
 		return migrationReplayableSetValue(e.Expr)
 	case *tree.UnaryExpr:

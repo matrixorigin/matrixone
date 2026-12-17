@@ -1735,8 +1735,8 @@ func (builder *QueryBuilder) buildModernChildFkAssert(
 // the binding-tagged MARK-join existence check with buildModernChildFkAssert (so a FK
 // to a non-unique parent column never multiplies the surviving rows), then keeps a row
 // only when every FK is satisfied. A NULL foreign-key value satisfies the constraint
-// (MATCH SIMPLE). Carry self marks past the key probes since a preceding
-// accepted source row can also provide the parent.
+// (MATCH SIMPLE). When keys share the ordered admission stage, carry the
+// parent results past the unique probes so each row is classified once.
 func (builder *QueryBuilder) buildInsertIgnoreFkFilter(
 	bindCtx *BindContext,
 	tableDef *plan.TableDef,
@@ -1754,7 +1754,7 @@ func (builder *QueryBuilder) buildInsertIgnoreFkFilter(
 	// Resolve self parents against the same snapshot and use the normal
 	// referenced-key locks. Keep the original catalog definition untouched.
 	parents := tableDef
-	if self != nil {
+	if self != nil && self.hasSelfFK {
 		parents = DeepCopyTableDef(tableDef, true)
 		for _, fk := range parents.Fkeys {
 			if fk.ForeignTbl == 0 {
@@ -1775,8 +1775,8 @@ func (builder *QueryBuilder) buildInsertIgnoreFkFilter(
 		newProjList[i] = GetColExpr(typ, selectTag, int32(i))
 	}
 	var filters []*plan.Expr
-	for i, ok := range oks {
-		if tableDef.Fkeys[i].ForeignTbl == 0 {
+	for _, ok := range oks {
+		if self != nil {
 			self.marks = append(self.marks, int32(len(newProjList)))
 			newProjList = append(newProjList, ok)
 		} else {
@@ -2169,8 +2169,9 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 			}
 		}
 		mixed := hasChecks && fkEnabled || (hasChecks || fkEnabled) && uniqueKeys != 0
-		if fkEnabled && slices.ContainsFunc(tableDef.Fkeys, func(fk *plan.ForeignKeyDef) bool { return fk.ForeignTbl == 0 }) {
-			self = &ignoreSelfPlan{table: tableDef}
+		hasSelfFK := fkEnabled && slices.ContainsFunc(tableDef.Fkeys, func(fk *plan.ForeignKeyDef) bool { return fk.ForeignTbl == 0 })
+		if hasSelfFK || fkEnabled && uniqueKeys > 0 && !builder.canSkipDedup(tableDef) {
+			self = &ignoreSelfPlan{table: tableDef, hasSelfFK: hasSelfFK}
 			admission = self
 		} else if uniqueKeys > 1 && !builder.canSkipDedup(tableDef) && !builder.odkuSourceAtMostOne(lastNodeID) {
 			admission = &ignoreSelfPlan{}
@@ -2830,7 +2831,7 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 				DedupColTypes:     dedupColTypes,
 			}
 			if admission != nil {
-				if admission.table == nil {
+				if !admission.hasSelfFK {
 					join.OnList[0], err = bindStoredKeyEquality(builder, leftExpr, rightExpr, pkTyp)
 					if err != nil {
 						return 0, err

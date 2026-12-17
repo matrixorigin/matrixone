@@ -60,6 +60,9 @@ func TestReadOnlyTransactionAdmission(t *testing.T) {
 		"select id from t where id=1 for update", "select * from tt join t on tt.id=t.id for update",
 		"create temporary table tt2(a int)", "drop temporary table tt", "drop table tt", "truncate table tt", "alter table tt add v int",
 		"drop table tt, t", "insert into otherdb.tt values (1)", "explain analyze delete from t",
+		"insert into tt select nextval('s') where false",
+		"update tt set a=nextval('s')", "replace into tt values(setval('s','10'))",
+		"delete from tt where a=nextval('s')",
 		"select NEXTVAL('s')", "select setval('s', 10, false)", "(select nextval('s'))",
 		"set @v = nextval('s')", "do 1, @v := setval('s', 10)",
 		"select 1 + coalesce(nextval('s'), 0)", "select case when nextval('s') > 1 then 1 else 0 end",
@@ -158,13 +161,14 @@ func TestReviewTransactionScope(t *testing.T) {
 	require.Error(t, enforceReadOnlyTxnAccessMode(ses, ec, &UserInput{}, insert))
 	require.NoError(t, enforceReadOnlyTxnAccessMode(ses, ec, &UserInput{}, insert))
 	for _, tc := range []struct {
-		next, session string
-		denied        bool
+		next, sessionSQL string
+		denied           bool
 	}{
-		{"write", "only", true}, {"only", "write", false},
+		{"write", "set session transaction read only", true},
+		{"only", "set session transaction read write", false},
 	} {
 		set("set transaction read " + tc.next)
-		set("set session transaction read " + tc.session)
+		set(tc.sessionSQL)
 		require.False(t, ses.hasPendingTxnAccessMode())
 		ec.stmt = parseReadOnlyStatement(t, "begin")
 		ec.txnOpt = FeTxnOption{byBegin: true, autoCommit: true}
@@ -181,7 +185,8 @@ func TestReviewTransactionScope(t *testing.T) {
 		require.NoError(t, th.Rollback(ec))
 	}
 	set("set transaction read only")
-	for _, sql := range []string{"select 1", "select @@transaction_read_only, @@session.tx_read_only"} {
+	for _, sql := range []string{"select 1", "select @@transaction_read_only, @@session.tx_read_only",
+		"select case when 1=1 then 7 else 8 end", "select 1 as a order by a", "do 1", "do case when true then (select 7) else 8 end"} {
 		ec.stmt = parseReadOnlyStatement(t, sql)
 		ec.txnOpt = FeTxnOption{autoCommit: false}
 		require.NoError(t, th.Create(ec))
@@ -189,7 +194,8 @@ func TestReviewTransactionScope(t *testing.T) {
 		require.NoError(t, th.Commit(ec))
 		require.False(t, th.InActiveTxn())
 	}
-	for _, sql := range []string{"begin", "start transaction", "select * from t"} {
+	for _, sql := range []string{"begin", "start transaction", "select * from t",
+		"select case when true then (select a from t) else 0 end", "do (select a from t)"} {
 		set("set transaction read only")
 		ec.stmt = parseReadOnlyStatement(t, sql)
 		_, begin := ec.stmt.(*tree.BeginTransaction)
@@ -211,6 +217,27 @@ func TestReviewTransactionScope(t *testing.T) {
 	require.NoError(t, th.Commit(ec))
 	require.True(t, resolveTxnReadOnlyAccessMode(ses, insert))
 	require.False(t, resolveTxnReadOnlyAccessMode(ses, parseReadOnlyStatement(t, "start transaction read write")))
+}
+
+func TestTxnReadOnlySessionAssignmentClearsPendingMode(t *testing.T) {
+	for _, name := range []string{"transaction_read_only", "tx_read_only"} {
+		t.Run(name, func(t *testing.T) {
+			ses, wire := newScalarSQLTestSession(t, 48)
+			scalarSQL(t, ses, wire, "set transaction read write")
+			require.True(t, ses.hasPendingTxnAccessMode())
+			scalarSQL(t, ses, wire, "set session "+name+"='ON'")
+			require.False(t, ses.hasPendingTxnAccessMode())
+			scalarSQL(t, ses, wire, "begin")
+			active, readOnly := ses.GetTxnHandler().readOnlyMode()
+			require.True(t, active)
+			require.True(t, readOnly)
+			scalarSQL(t, ses, wire, "set session "+name+"='OFF'")
+			active, readOnly = ses.GetTxnHandler().readOnlyMode()
+			require.True(t, active)
+			require.True(t, readOnly)
+			scalarSQL(t, ses, wire, "rollback")
+		})
+	}
 }
 
 func TestReviewUserVariablePreservesTxn(t *testing.T) {

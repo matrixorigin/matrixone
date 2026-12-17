@@ -111,6 +111,8 @@ func TestInsertIgnoreWireDiagnostics(t *testing.T) {
 			"create table parent (id int primary key)",
 			"insert into parent values (1)",
 			"create table child (id int primary key, pid int, foreign key(pid) references parent(id))",
+			"create table ordered_child (id int primary key, pid int, v int unique, key idx_pid(pid), foreign key(pid) references parent(id))",
+			"insert into ordered_child values (1,1,10)",
 			"create table target (id int primary key, v bigint)",
 			"insert into target values (1,0)",
 			"create table source (id int primary key, v varchar(10))",
@@ -140,6 +142,10 @@ func TestInsertIgnoreWireDiagnostics(t *testing.T) {
 		}{
 			{"FK", "insert ignore into child values (15,1),(11,2)", "Records: 2  Duplicates: 1  Warnings: 1", 64, 1, 1, []int{1452}},
 			{"PK and FK", "insert ignore into child values (12,1),(10,1),(11,2)", "Records: 3  Duplicates: 2  Warnings: 2", 64, 1, 2, []int{1062, 1452}},
+			{"same row PK and FK", "insert ignore into ordered_child values (1,999,20)", "", 64, 0, 1, []int{1062}},
+			{"same row unique and FK", "insert ignore into ordered_child values (2,999,10)", "", 64, 0, 1, []int{1062}},
+			{"FK rejection leaves its keys available", "insert ignore into ordered_child values (2,999,20),(2,1,20),(2,999,30)", "Records: 3  Duplicates: 2  Warnings: 2", 64, 1, 2, []int{1452, 1062}},
+
 			{"single FK", "insert ignore into child values (11,2)", "", 64, 0, 1, []int{1452}},
 			{"CHECK before write", "insert ignore into checked values (1,-1),(2,1)", "Records: 1  Duplicates: 0  Warnings: 1", 64, 1, 1, []int{3819}},
 			{"earlier duplicate", "insert ignore into target values (1,0),(2,cast('5x' as signed))", "Records: 2  Duplicates: 1  Warnings: 2", 1, 1, 2, []int{1062}},

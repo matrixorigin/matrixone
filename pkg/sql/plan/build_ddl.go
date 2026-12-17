@@ -768,32 +768,6 @@ func preserveIndexSessionVars(p *Plan, src *plan.TableDef) error {
 	return nil
 }
 
-// preserveChecksForCreateLike installs deep copies of the source table's
-// structured CHECK metadata after the LIKE table skeleton has been rebuilt.
-// OriginSql is formatted for the source table's creation SQL mode, so it must
-// not be reparsed in the LIKE session's mode.
-func preserveChecksForCreateLike(p *Plan, src *plan.TableDef) {
-	if p == nil || src == nil || len(src.Checks) == 0 {
-		return
-	}
-	ct := p.GetDdl().GetCreateTable()
-	if ct == nil || ct.GetTableDef() == nil {
-		return
-	}
-	dstChecks := make([]*plan.CheckDef, len(src.Checks))
-	for i, srcCheck := range src.Checks {
-		if srcCheck == nil {
-			continue
-		}
-		dstChecks[i] = &plan.CheckDef{
-			Name:      srcCheck.Name,
-			Check:     DeepCopyExpr(srcCheck.Check),
-			OriginSql: srcCheck.OriginSql,
-		}
-	}
-	ct.GetTableDef().Checks = dstChecks
-}
-
 func bindLegacyChecksForCreateLike(
 	ctx CompilerContext,
 	tableDef *plan.TableDef,
@@ -981,11 +955,9 @@ func buildCreateTable(
 		if tableDef == nil {
 			return nil, moerr.NewNoSuchTable(ctx.GetContext(), dbName, tblName)
 		}
-		hadStructuredChecks := len(tableDef.Checks) > 0
 		if err := recoverLegacyChecksForCreateLike(ctx, tableDef); err != nil {
 			return nil, err
 		}
-		recoveredLegacyChecks := !hadStructuredChecks && len(tableDef.Checks) > 0
 		if len(tableDef.Checks) > 0 {
 			if err := requireCheckConstraintProtocol(ctx.GetContext(), ctx.GetProcess()); err != nil {
 				return nil, err
@@ -1019,7 +991,7 @@ func buildCreateTable(
 			snapshot,
 			true,
 			cloneStmt,
-			recoveredLegacyChecks,
+			false,
 		)
 		if err != nil {
 			return nil, err
@@ -1032,6 +1004,7 @@ func buildCreateTable(
 			stmtLike.IfNotExists = stmt.IfNotExists
 			stmtLike.InheritedEnumSetTypes = tree.InheritedEnumSetTypes(tableDef)
 			stmtLike.InheritedDefaults = tree.InheritedDefaults(tableDef)
+			stmtLike.InheritedExpressions = tableDef
 			p, err := buildCreateTable(ctx, stmtLike, nil, isPrepareStmt)
 			if err != nil {
 				return nil, err
@@ -1046,7 +1019,6 @@ func buildCreateTable(
 			if err := preserveIndexSessionVars(p, tableDef); err != nil {
 				return nil, err
 			}
-			preserveChecksForCreateLike(p, tableDef)
 			return p, nil
 		}
 
@@ -1501,6 +1473,7 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 		}
 	}
 
+	inherited := newRebuiltSchemaExpressions(stmt.InheritedExpressions, allColDefs)
 	genColIdx := 0 // tracks the current column's position in allColDefs
 	for _, item := range stmt.Defs {
 		switch def := item.(type) {
@@ -1620,7 +1593,10 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 			if isGenerated {
 				// Build generated column expression using the full column list
 				// so that base columns defined later can be referenced (forward reference).
-				generatedCol, err = buildGeneratedExpr(def, colType, allColDefs, ctx.GetProcess())
+				generatedCol, err = inherited.generated(ctx.GetContext(), colName)
+				if err == nil && generatedCol == nil {
+					generatedCol, err = buildGeneratedExpr(def, colType, allColDefs, ctx.GetProcess())
+				}
 				if err != nil {
 					return err
 				}
@@ -1954,6 +1930,11 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 		createTable.CreateAsSelectSql = insertSqlBuilder.String()
 	}
 
+	if len(inherited.checksByName) != 0 {
+		if err := requireCheckConstraintProtocol(ctx.GetContext(), ctx.GetProcess()); err != nil {
+			return err
+		}
+	}
 	for _, check := range pendingChecks {
 		if !check.enforced {
 			return moerr.NewNotSupported(
@@ -1975,8 +1956,23 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 				)
 			}
 		}
+		if bound := inherited.checksByName[check.name]; bound.GetCheck() != nil {
+			if err := inherited.appendCheck(ctx.GetContext(), createTable.TableDef, bound, columnPos); err != nil {
+				return err
+			}
+			continue
+		}
 		if err := appendCheckDef(ctx, createTable.TableDef, check.name, check.expr, columnPos); err != nil {
 			return err
+		}
+	}
+
+	for _, check := range inherited.source.GetChecks() {
+		// LIKE omits CHECK syntax from the temporary SQL skeleton.
+		if inherited.checksByName[check.GetName()].GetCheck() != nil {
+			if err := inherited.appendCheck(ctx.GetContext(), createTable.TableDef, check, -1); err != nil {
+				return err
+			}
 		}
 	}
 

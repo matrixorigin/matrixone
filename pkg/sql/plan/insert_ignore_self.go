@@ -23,6 +23,7 @@ import (
 // Only accepted rows provide self-referencing parents and reserve unique keys.
 type ignoreSelfPlan struct {
 	table       *plan.TableDef
+	hasSelfFK   bool
 	marks       []int32
 	keys        []*plan.Expr
 	diagnostics []*plan.IgnoreUniqueKey
@@ -32,7 +33,7 @@ func (s *ignoreSelfPlan) probe(b *QueryBuilder, ctx *BindContext, join *plan.Nod
 	var id int32
 	var hit *plan.Expr
 	var err error
-	if s.table != nil {
+	if s.hasSelfFK {
 		id, hit, err = b.insertMarkJoinWithNullablePredicates(join.Children[1], join.Children[0], join.OnList, nil, false, true, ctx)
 	} else {
 		// The stored key is the physical PK of its table, so this join
@@ -57,8 +58,8 @@ func (s *ignoreSelfPlan) probe(b *QueryBuilder, ctx *BindContext, join *plan.Nod
 }
 
 // The admission projector preserves the normal row positions. Its private
-// suffix is ordinal, (stored parent or NULL, child, parent) per self FK,
-// then (stored conflict, candidate) per active unique key.
+// suffix is ordinal, external FK marks, (satisfied, child, parent) per
+// self FK, then (stored conflict, candidate) per active unique key.
 func (s *ignoreSelfPlan) admit(b *QueryBuilder, ctx *BindContext, id, tag, ordinal int32, input []*plan.Expr, positions map[string]int32) (int32, int32, error) {
 	project := make([]*plan.Expr, len(input))
 	for i, e := range input {
@@ -88,26 +89,38 @@ func (s *ignoreSelfPlan) admit(b *QueryBuilder, ctx *BindContext, id, tag, ordin
 		}
 		return BindFuncExprImplByPlanExpr(b.GetContext(), "serial", parts)
 	}
-	index := 0
-	for _, fk := range s.table.GetFkeys() {
-		if fk.ForeignTbl != 0 {
-			continue
+	var admissionTable *plan.TableDef
+	if s.table != nil {
+		// Each metadata entry describes a lookup in the private projection.
+		// An external mark needs only a table ID. Older plans carried complete
+		// FK definitions, with external parent failures already filtered out.
+		admissionTable = &plan.TableDef{Fkeys: make([]*plan.ForeignKeyDef, 0, len(s.table.Fkeys))}
+		for i, fk := range s.table.Fkeys {
+			if fk.ForeignTbl != 0 {
+				admissionTable.Fkeys = append(admissionTable.Fkeys, &plan.ForeignKeyDef{ForeignTbl: fk.ForeignTbl})
+				project = append(project, DeepCopyExpr(project[s.marks[i]]))
+			}
 		}
-		child, err := serial(fk.Cols)
-		if err != nil {
-			return 0, 0, err
+		for i, fk := range s.table.Fkeys {
+			if fk.ForeignTbl != 0 {
+				continue
+			}
+			child, err := serial(fk.Cols)
+			if err != nil {
+				return 0, 0, err
+			}
+			parent, err := serial(fk.ForeignCols)
+			if err != nil {
+				return 0, 0, err
+			}
+			admissionTable.Fkeys = append(admissionTable.Fkeys, &plan.ForeignKeyDef{})
+			project = append(project, DeepCopyExpr(project[s.marks[i]]), child, parent)
 		}
-		parent, err := serial(fk.ForeignCols)
-		if err != nil {
-			return 0, 0, err
-		}
-		project = append(project, DeepCopyExpr(project[s.marks[index]]), child, parent)
-		index++
 	}
 	newTag := b.genNewBindTag()
 	id = b.appendNode(&plan.Node{
 		NodeType: plan.Node_PROJECT, Children: []int32{id}, BindingTags: []int32{newTag},
-		ProjectList: append(project, s.keys...), TableDef: s.table,
+		ProjectList: append(project, s.keys...), TableDef: admissionTable,
 		UpdateCountCtx: &plan.UpdateCountCtx{Column: pos, IgnoreUniqueKeys: s.diagnostics},
 	}, ctx)
 	return id, newTag, nil
