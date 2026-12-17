@@ -16,7 +16,6 @@ package vector
 
 import (
 	"testing"
-	"unsafe"
 
 	"github.com/stretchr/testify/require"
 
@@ -28,7 +27,7 @@ import (
 // included, without allocating, and the vector stays read-only.
 func TestReferenceInto(t *testing.T) {
 	vals := []float64{1.5, 2.5, 3.5, 4.5, 5.5}
-	data := unsafe.Slice((*byte)(unsafe.Pointer(&vals[0])), len(vals)*8)
+	data := types.EncodeSlice(vals)
 	nullWords := []uint64{1<<1 | 1<<3 | 1<<20} // bit 20 is past the rows
 
 	var w Vector
@@ -41,7 +40,7 @@ func TestReferenceInto(t *testing.T) {
 	require.False(t, w.IsNull(0))
 	got := MustFixedColNoTypeCheck[float64](&w)
 	require.Equal(t, vals, got)
-	require.Equal(t, unsafe.SliceData(vals), unsafe.SliceData(got), "no copy")
+	require.Same(t, &vals[0], &got[0], "no copy")
 	mp := mpool.MustNewZero()
 	require.Error(t, AppendFixed(&w, 6.5, false, mp), "the reference is read-only")
 

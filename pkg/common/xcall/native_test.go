@@ -21,7 +21,6 @@ import (
 	"strings"
 	"testing"
 	"time"
-	"unsafe"
 
 	"github.com/ebitengine/purego"
 	"github.com/stretchr/testify/require"
@@ -192,20 +191,10 @@ func TestNativeOutputsReplaced(t *testing.T) {
 	second := make([]Vector, 1)
 	callsOf(t, nat, second, 100)
 	require.Equal(t, Vector{}, first[0], "the first outputs were released")
-	require.Equal(t, RetainedBytes(second)+uint64(unsafe.Sizeof(cContext{}))+contextErrCap, nat.RetainedBytes())
+	require.Equal(t, RetainedBytes(second)+80+contextErrCap /* sizeof(XCContext) */, nat.RetainedBytes())
 
 	// a call with no outputs releases them too
 	in := []Vector{}
 	_ = nat.Call(context.Background(), in, nil)
 	require.Equal(t, Vector{}, second[0])
-}
-
-// The Go mirror of XCContext matches the SDK's (also checked at Load).
-func TestContextLayout(t *testing.T) {
-	var c cContext
-	require.Equal(t, uintptr(80), unsafe.Sizeof(c))
-	require.Equal(t, uintptr(16), unsafe.Offsetof(c.user))
-	require.Equal(t, uintptr(24), unsafe.Offsetof(c.cancelled))
-	require.Equal(t, uintptr(32), unsafe.Offsetof(c.err))
-	require.Equal(t, uintptr(40), unsafe.Offsetof(c.errCap))
 }
