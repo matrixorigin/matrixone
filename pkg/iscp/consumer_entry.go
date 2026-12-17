@@ -46,7 +46,7 @@ func NewJobEntry(
 }
 
 // NewJobEntryWithStatus restores an entry from both catalog state and its
-// durable progress. NewJobEntry remains as the source-compatible constructor
+// durable progress and initialization stage. NewJobEntry remains the constructor
 // for callers that do not have persisted status.
 func NewJobEntryWithStatus(
 	tableInfo *TableEntry,
@@ -59,8 +59,10 @@ func NewJobEntryWithStatus(
 	dropAt types.Timestamp,
 ) *JobEntry {
 	var currentLSN uint64
+	stage := JobStage_Running
 	if jobStatus != nil {
 		currentLSN = jobStatus.LSN
+		stage = jobStatus.Stage
 	}
 	jobEntry := &JobEntry{
 		tableInfo:          tableInfo,
@@ -70,6 +72,7 @@ func NewJobEntryWithStatus(
 		watermark:          watermark,
 		persistedWatermark: watermark,
 		state:              state,
+		stage:              stage,
 		dropAt:             dropAt,
 		currentLSN:         currentLSN,
 	}
@@ -88,6 +91,11 @@ func (jobEntry *JobEntry) update(
 	jobEntry.dropAt = dropAt
 	if jobEntry.state == ISCPJobState_Error {
 		return
+	}
+	// A job generation's stage only advances. Initialization can complete
+	// without changing the LSN or iteration state.
+	if jobEntry.stage < jobStatus.Stage {
+		jobEntry.stage = jobStatus.Stage
 	}
 	needApply := false
 	if jobEntry.currentLSN < jobStatus.LSN {
