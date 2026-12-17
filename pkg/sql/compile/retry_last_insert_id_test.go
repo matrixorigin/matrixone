@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/golang/mock/gomock"
+	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/require"
 )
 
@@ -57,7 +58,7 @@ func TestSequenceResetForRetry(t *testing.T) {
 	start := state.Checkpoint()
 	state.RecordValue(1, "99")
 	state.SetLastValue("99")
-	state.MarkDeleted(1)
+	state.RecordDDL(1, 99)
 	var wait time.Duration
 	require.NoError(t, c.prepareRetryTransition(&wait, start))
 	value, ok := state.Value(1)
@@ -65,23 +66,23 @@ func TestSequenceResetForRetry(t *testing.T) {
 	require.Equal(t, "10", value)
 	require.Equal(t, "10", state.LastValue())
 	require.Empty(t, state.AddedValues())
-	require.Empty(t, state.DeletedKeys())
+	require.Empty(t, state.TakeDDL())
 
 	// A successful earlier statement in the same COM_QUERY advanced
 	// sequence 1, initialized sequence 2 and dropped sequence 3.
 	state.RecordValue(1, "11")
 	state.RecordValue(2, "20")
-	state.MarkDeleted(3)
+	state.RecordDDL(3, 0)
 	state.SetLastValue("20")
 	checkpoint := state.Checkpoint()
 	for range 2 {
 		state.RecordValue(1, "12")
 		state.RecordValue(4, "40")
 		state.SetLastValue("40")
-		state.MarkDeleted(2)
+		state.RecordDDL(2, 4)
 		require.NoError(t, c.prepareRetryTransition(&wait, checkpoint))
 		require.Equal(t, map[uint64]string{1: "11", 2: "20"}, state.AddedValues())
-		require.Equal(t, []uint64{3}, state.DeletedKeys())
+		require.Equal(t, []process.SequenceDDL{{OldID: 3}}, state.TakeDDL())
 		require.Equal(t, "20", state.LastValue())
 	}
 }

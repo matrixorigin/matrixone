@@ -3614,10 +3614,12 @@ func (s *Scope) DropSequence(c *Compile) error {
 		return err
 	}
 
-	// Delete the stored session value.
-	c.proc.Sequence().MarkDeleted(rel.GetTableID(c.proc.Ctx))
-
-	return dbSource.Delete(c.proc.Ctx, tblName)
+	id := rel.GetTableID(c.proc.Ctx)
+	if err := dbSource.Delete(c.proc.Ctx, tblName); err != nil {
+		return err
+	}
+	c.proc.Sequence().RecordDDL(id, 0)
+	return nil
 }
 
 func (s *Scope) DropTable(c *Compile) error {
@@ -4016,65 +4018,7 @@ func (s *Scope) CreateSequence(c *Compile) error {
 	defer s.ScopeAnalyzer.Stop()
 
 	qry := s.Plan.GetDdl().GetCreateSequence()
-	// convert the plan's cols to the execution's cols
-	planCols := qry.GetTableDef().GetCols()
-	exeCols := engine.PlanColsToExeCols(planCols)
-
-	// convert the plan's defs to the execution's defs
-	exeDefs, _, err := engine.PlanDefsToExeDefs(qry.GetTableDef())
-	if err != nil {
-		return err
-	}
-
-	dbName := c.db
-	if qry.GetDatabase() != "" {
-		dbName = qry.GetDatabase()
-	}
-	tblName := qry.GetTableDef().GetName()
-	dbSource, err := c.e.Database(c.proc.Ctx, dbName, c.proc.GetTxnOperator())
-	if err != nil {
-		if dbName == "" {
-			return moerr.NewNoDB(c.proc.Ctx)
-		}
-		return err
-	}
-
-	if _, err := dbSource.Relation(c.proc.Ctx, tblName, nil); err == nil {
-		if qry.GetIfNotExists() {
-			return nil
-		}
-		// Just report table exists error.
-		return moerr.NewTableAlreadyExists(c.proc.Ctx, tblName)
-	}
-
-	if err := lockMoTable(c, dbName, tblName, lock.LockMode_Exclusive); err != nil {
-		return err
-	}
-
-	if err := dbSource.Create(context.WithValue(c.proc.Ctx, defines.SqlKey{}, c.sql), tblName, append(exeCols, exeDefs...)); err != nil {
-		return err
-	}
-
-	// Init the only row of sequence.
-	if rel, err := dbSource.Relation(c.proc.Ctx, tblName, nil); err == nil {
-		if rel == nil {
-			return moerr.NewTableAlreadyExists(c.proc.Ctx, tblName)
-		}
-		bat, err := makeSequenceInitBatch(c.proc.Ctx, c.stmt.(*tree.CreateSequence), qry.GetTableDef(), c.proc)
-		defer func() {
-			if bat != nil {
-				bat.Clean(c.proc.Mp())
-			}
-		}()
-		if err != nil {
-			return err
-		}
-		err = rel.Write(c.proc.Ctx, bat)
-		if err != nil {
-			return err
-		}
-	}
-	return nil
+	return c.createSequence(qry.GetDatabase(), qry.GetTableDef())
 }
 
 func (s *Scope) AlterSequence(c *Compile) error {
@@ -4084,87 +4028,101 @@ func (s *Scope) AlterSequence(c *Compile) error {
 	s.ScopeAnalyzer.Start()
 	defer s.ScopeAnalyzer.Stop()
 
-	var values []interface{}
-	var curval string
 	qry := s.Plan.GetDdl().GetAlterSequence()
-	// convert the plan's cols to the execution's cols
-	planCols := qry.GetTableDef().GetCols()
-	exeCols := engine.PlanColsToExeCols(planCols)
+	return c.createSequence(qry.GetDatabase(), qry.GetTableDef())
+}
 
-	// convert the plan's defs to the execution's defs
-	exeDefs, _, err := engine.PlanDefsToExeDefs(qry.GetTableDef())
+// ALTER replaces the relation. Lock and validate the old position before
+// deleting anything, then write the same one-row representation as CREATE.
+func (c *Compile) createSequence(dbName string, def *plan.TableDef) error {
+	ctx := c.proc.Ctx
+	if dbName == "" {
+		dbName = c.db
+	}
+	if dbName == "" {
+		return moerr.NewNoDB(ctx)
+	}
+	db, err := c.e.Database(ctx, dbName, c.proc.GetTxnOperator())
 	if err != nil {
 		return err
 	}
-
-	dbName := c.db
-	if qry.GetDatabase() != "" {
-		dbName = qry.GetDatabase()
-	}
-	tblName := qry.GetTableDef().GetName()
-	dbSource, err := c.e.Database(c.proc.Ctx, dbName, c.proc.GetTxnOperator())
-	if err != nil {
-		if dbName == "" {
-			return moerr.NewNoDB(c.proc.Ctx)
-		}
+	name := def.GetName()
+	rel, err := db.Relation(ctx, name, nil)
+	if err != nil && !moerr.IsMoErrCode(err, moerr.ErrNoSuchTable) {
 		return err
 	}
-
-	if rel, err := dbSource.Relation(c.proc.Ctx, tblName, nil); err == nil {
-		// sequence table exists
-		// get pre sequence table row values
-		_values, err := c.proc.GetSessionInfo().SqlHelper.ExecSql(fmt.Sprintf("select * from `%s`.`%s`", dbName, tblName))
-		if err != nil {
-			return err
-		}
-		if _values == nil {
-			return moerr.NewInternalError(c.proc.Ctx, "Failed to get sequence meta data.")
-		}
-		values = _values[0]
-
-		// get pre curval
-
-		curval, _ = c.proc.Sequence().CurrentValue(rel.GetTableID(c.proc.Ctx))
-		// dorp the pre sequence
-		if err = c.runSqlWithOptions(
-			fmt.Sprintf("DROP SEQUENCE %s", tblName), executor.StatementOption{}.WithDisableLog(),
-		); err != nil {
-			return err
-		}
-	} else {
-		// sequence table not exists
-		if qry.GetIfExists() {
-			return nil
-		}
-		return moerr.NewInternalErrorf(c.proc.Ctx, "sequence %s not exists", tblName)
-	}
-
-	if err := lockMoTable(c, dbName, tblName, lock.LockMode_Exclusive); err != nil {
-		return err
-	}
-
-	if err := dbSource.Create(context.WithValue(c.proc.Ctx, defines.SqlKey{}, c.sql), tblName, append(exeCols, exeDefs...)); err != nil {
-		return err
-	}
-
-	//Init the only row of sequence.
-	if rel, err := dbSource.Relation(c.proc.Ctx, tblName, nil); err == nil {
-		if rel == nil {
-			return moerr.NewLockTableNotFound(c.proc.Ctx)
-		}
-		bat, err := makeSequenceAlterBatch(c.proc.Ctx, c.stmt.(*tree.AlterSequence), qry.GetTableDef(), c.proc, values, curval)
-		defer func() {
-			if bat != nil {
-				bat.Clean(c.proc.Mp())
+	columns := def.Cols
+	var prev *function.SequenceMetadata
+	var opts sequenceOptions
+	switch stmt := c.stmt.(type) {
+	case *tree.CreateSequence:
+		if err == nil {
+			if stmt.IfNotExists {
+				return nil
 			}
-		}()
+			return moerr.NewTableAlreadyExists(ctx, name)
+		}
+		opts = sequenceOptions{stmt.IncrementBy, stmt.MinValue, stmt.MaxValue, stmt.StartWith, stmt.Cycle}
+	case *tree.AlterSequence:
+		if err != nil {
+			if stmt.IfExists {
+				return nil
+			}
+			return moerr.NewNoSuchSequence(ctx, dbName, name)
+		}
+		prev, err = function.ReadSequenceMetadata(c.proc, rel, dbName, name)
 		if err != nil {
 			return err
 		}
-		err = rel.Write(c.proc.Ctx, bat)
-		if err != nil {
+		// An ordinary RC retry can reuse the plan after a concurrent ALTER
+		// replaced the sequence. Keep inherited columns local to this attempt.
+		if stmt.Type == nil {
+			columns = plan2.SequenceColumns(vector.TypeToProtoType(prev.ValueType))
+		}
+		opts = sequenceOptions{stmt.IncrementBy, stmt.MinValue, stmt.MaxValue, stmt.StartWith, prev.Cycle}
+		if stmt.Cycle != nil {
+			opts.cycle = stmt.Cycle.Cycle
+		}
+	default:
+		return moerr.NewInternalError(ctx, "invalid sequence statement")
+	}
+
+	defs, _, err := engine.PlanDefsToExeDefs(def)
+	if err != nil {
+		return err
+	}
+	bat, err := makeSequenceBatch(c.proc, plan2.MakeTypeByPlan2Type(columns[0].Typ), opts, prev)
+	if err != nil {
+		return err
+	}
+	defer bat.Clean(c.proc.Mp())
+
+	if err := lockMoTable(c, dbName, name, lock.LockMode_Exclusive); err != nil {
+		return err
+	}
+	var oldID uint64
+	if prev != nil {
+		oldID = rel.GetTableID(ctx)
+		if err := db.Delete(ctx, name); err != nil {
 			return err
 		}
+	}
+	cols := engine.PlanColsToExeCols(columns)
+	if err := db.Create(context.WithValue(ctx, defines.SqlKey{}, c.sql), name, append(cols, defs...)); err != nil {
+		return err
+	}
+	rel, err = db.Relation(ctx, name, nil)
+	if err != nil {
+		return err
+	}
+	if rel == nil {
+		return moerr.NewLockTableNotFound(ctx)
+	}
+	if err := rel.Write(ctx, bat); err != nil {
+		return err
+	}
+	if prev != nil {
+		c.proc.Sequence().RecordDDL(oldID, rel.GetTableID(ctx))
 	}
 	return nil
 }
@@ -4319,506 +4277,183 @@ func (s *Scope) RestoreTable(c *Compile, clonePlan *plan.CloneTable) error {
 	return nil
 }
 
-/*
-Sequence table got 1 row and 7 columns(besides row_id).
------------------------------------------------------------------------------------
-last_seq_num | min_value| max_value| start_value| increment_value| cycle| is_called |
------------------------------------------------------------------------------------
-
-------------------------------------------------------------------------------------
-*/
-
-func makeSequenceAlterBatch(ctx context.Context, stmt *tree.AlterSequence, tableDef *plan.TableDef, proc *process.Process, result []interface{}, curval string) (*batch.Batch, error) {
-	var bat batch.Batch
-	bat.SetRowCount(1)
-	attrs := make([]string, len(plan2.Sequence_cols_name))
-	for i := range attrs {
-		attrs[i] = plan2.Sequence_cols_name[i]
-	}
-	bat.Attrs = attrs
-
-	// typ is sequenece's type now
-	typ := plan2.MakeTypeByPlan2Type(tableDef.Cols[0].Typ)
-	vecs := make([]*vector.Vector, len(plan2.Sequence_cols_name))
-
-	switch typ.Oid {
-	case types.T_int16:
-		lastV, incr, minV, maxV, startN, cycle, err := makeAlterSequenceParam[int16](ctx, stmt, result, curval)
-		if err != nil {
-			return nil, err
-		}
-		if maxV < 0 {
-			maxV = math.MaxInt16
-		}
-		err = valueCheckOut(maxV, minV, startN, ctx)
-		if err != nil {
-			return nil, err
-		}
-		err = makeAlterSequenceVecs(vecs, typ, proc, incr, lastV, minV, maxV, startN, cycle)
-		if err != nil {
-			return nil, err
-		}
-	case types.T_int32:
-		lastV, incr, minV, maxV, startN, cycle, err := makeAlterSequenceParam[int32](ctx, stmt, result, curval)
-		if err != nil {
-			return nil, err
-		}
-		if maxV < 0 {
-			maxV = math.MaxInt32
-		}
-		err = valueCheckOut(maxV, minV, startN, ctx)
-		if err != nil {
-			return nil, err
-		}
-		err = makeAlterSequenceVecs(vecs, typ, proc, incr, lastV, minV, maxV, startN, cycle)
-		if err != nil {
-			return nil, err
-		}
-	case types.T_int64:
-		lastV, incr, minV, maxV, startN, cycle, err := makeAlterSequenceParam[int64](ctx, stmt, result, curval)
-		if err != nil {
-			return nil, err
-		}
-		if maxV < 0 {
-			maxV = math.MaxInt64
-		}
-		err = valueCheckOut(maxV, minV, startN, ctx)
-		if err != nil {
-			return nil, err
-		}
-		err = makeAlterSequenceVecs(vecs, typ, proc, incr, lastV, minV, maxV, startN, cycle)
-		if err != nil {
-			return nil, err
-		}
-	case types.T_uint16:
-		lastV, incr, minV, maxV, startN, cycle, err := makeAlterSequenceParam[uint16](ctx, stmt, result, curval)
-		if err != nil {
-			return nil, err
-		}
-		err = valueCheckOut(maxV, minV, startN, ctx)
-		if err != nil {
-			return nil, err
-		}
-		err = makeAlterSequenceVecs(vecs, typ, proc, incr, lastV, minV, maxV, startN, cycle)
-		if err != nil {
-			return nil, err
-		}
-	case types.T_uint32:
-		lastV, incr, minV, maxV, startN, cycle, err := makeAlterSequenceParam[uint32](ctx, stmt, result, curval)
-		if err != nil {
-			return nil, err
-		}
-		err = valueCheckOut(maxV, minV, startN, ctx)
-		if err != nil {
-			return nil, err
-		}
-		err = makeAlterSequenceVecs(vecs, typ, proc, incr, lastV, minV, maxV, startN, cycle)
-		if err != nil {
-			return nil, err
-		}
-	case types.T_uint64:
-		lastV, incr, minV, maxV, startN, cycle, err := makeAlterSequenceParam[uint64](ctx, stmt, result, curval)
-		if err != nil {
-			return nil, err
-		}
-		err = valueCheckOut(maxV, minV, startN, ctx)
-		if err != nil {
-			return nil, err
-		}
-		err = makeAlterSequenceVecs(vecs, typ, proc, incr, lastV, minV, maxV, startN, cycle)
-		if err != nil {
-			return nil, err
-		}
-	default:
-		return nil, moerr.NewNotSupported(ctx, "Unsupported type for sequence")
-	}
-	bat.Vecs = vecs
-	return &bat, nil
+type sequenceOptions struct {
+	increment *tree.IncrementByOption
+	minimum   *tree.MinValueOption
+	maximum   *tree.MaxValueOption
+	start     *tree.StartWithOption
+	cycle     bool
 }
 
-func makeSequenceInitBatch(ctx context.Context, stmt *tree.CreateSequence, tableDef *plan.TableDef, proc *process.Process) (*batch.Batch, error) {
-	var bat batch.Batch
-	bat.SetRowCount(1)
-	attrs := make([]string, len(plan2.Sequence_cols_name))
-	for i := range attrs {
-		attrs[i] = plan2.Sequence_cols_name[i]
-	}
-	bat.Attrs = attrs
-
-	typ := plan2.MakeTypeByPlan2Type(tableDef.Cols[0].Typ)
-	sequence_cols_num := 7
-	vecs := make([]*vector.Vector, sequence_cols_num)
-
-	// Make sequence vecs.
+func makeSequenceBatch(proc *process.Process, typ types.Type, opts sequenceOptions, prev *function.SequenceMetadata) (*batch.Batch, error) {
 	switch typ.Oid {
 	case types.T_int16:
-		incr, minV, maxV, startN, err := makeSequenceParam[int16](ctx, stmt)
-		if err != nil {
-			return nil, err
-		}
-		if stmt.MaxValue == nil {
-			if incr > 0 {
-				maxV = math.MaxInt16
-			} else {
-				maxV = -1
-			}
-		}
-		if stmt.MinValue == nil && incr < 0 {
-			minV = math.MinInt16
-		}
-		if stmt.StartWith == nil {
-			if incr > 0 {
-				startN = minV
-			} else {
-				startN = maxV
-			}
-		}
-		err = valueCheckOut(maxV, minV, startN, ctx)
-		if err != nil {
-			return nil, err
-		}
-		err = makeSequenceVecs(vecs, stmt, typ, proc, incr, minV, maxV, startN)
-		if err != nil {
-			return nil, err
-		}
+		return sequenceBatch[int16](proc, typ, opts, prev, math.MinInt16, math.MaxInt16)
 	case types.T_int32:
-		incr, minV, maxV, startN, err := makeSequenceParam[int32](ctx, stmt)
-		if err != nil {
-			return nil, err
-		}
-		if stmt.MaxValue == nil {
-			if incr > 0 {
-				maxV = math.MaxInt32
-			} else {
-				maxV = -1
-			}
-		}
-		if stmt.MinValue == nil && incr < 0 {
-			minV = math.MinInt32
-		}
-		if stmt.StartWith == nil {
-			if incr > 0 {
-				startN = minV
-			} else {
-				startN = maxV
-			}
-		}
-		err = valueCheckOut(maxV, minV, startN, ctx)
-		if err != nil {
-			return nil, err
-		}
-		err = makeSequenceVecs(vecs, stmt, typ, proc, incr, minV, maxV, startN)
-		if err != nil {
-			return nil, err
-		}
+		return sequenceBatch[int32](proc, typ, opts, prev, math.MinInt32, math.MaxInt32)
 	case types.T_int64:
-		incr, minV, maxV, startN, err := makeSequenceParam[int64](ctx, stmt)
-		if err != nil {
-			return nil, err
-		}
-		if stmt.MaxValue == nil {
-			if incr > 0 {
-				maxV = math.MaxInt64
-			} else {
-				maxV = -1
-			}
-		}
-		if stmt.MinValue == nil && incr < 0 {
-			minV = math.MinInt64
-		}
-		if stmt.StartWith == nil {
-			if incr > 0 {
-				startN = minV
-			} else {
-				startN = maxV
-			}
-		}
-		err = valueCheckOut(maxV, minV, startN, ctx)
-		if err != nil {
-			return nil, err
-		}
-		err = makeSequenceVecs(vecs, stmt, typ, proc, incr, minV, maxV, startN)
-		if err != nil {
-			return nil, err
-		}
+		return sequenceBatch[int64](proc, typ, opts, prev, math.MinInt64, math.MaxInt64)
 	case types.T_uint16:
-		incr, minV, maxV, startN, err := makeSequenceParam[uint16](ctx, stmt)
-		if err != nil {
-			return nil, err
-		}
-		if stmt.MaxValue == nil {
-			maxV = math.MaxUint16
-		}
-		if stmt.MinValue == nil && incr < 0 {
-			minV = 0
-		}
-		if stmt.StartWith == nil {
-			if incr > 0 {
-				startN = minV
-			} else {
-				startN = maxV
-			}
-		}
-		err = valueCheckOut(maxV, minV, startN, ctx)
-		if err != nil {
-			return nil, err
-		}
-		err = makeSequenceVecs(vecs, stmt, typ, proc, incr, minV, maxV, startN)
-		if err != nil {
-			return nil, err
-		}
+		return sequenceBatch[uint16](proc, typ, opts, prev, 0, math.MaxUint16)
 	case types.T_uint32:
-		incr, minV, maxV, startN, err := makeSequenceParam[uint32](ctx, stmt)
-		if err != nil {
-			return nil, err
-		}
-		if stmt.MaxValue == nil {
-			maxV = math.MaxUint32
-		}
-		if stmt.MinValue == nil && incr < 0 {
-			minV = 0
-		}
-		if stmt.StartWith == nil {
-			if incr > 0 {
-				startN = minV
-			} else {
-				startN = maxV
-			}
-		}
-		err = valueCheckOut(maxV, minV, startN, ctx)
-		if err != nil {
-			return nil, err
-		}
-		err = makeSequenceVecs(vecs, stmt, typ, proc, incr, minV, maxV, startN)
-		if err != nil {
-			return nil, err
-		}
+		return sequenceBatch[uint32](proc, typ, opts, prev, 0, math.MaxUint32)
 	case types.T_uint64:
-		incr, minV, maxV, startN, err := makeSequenceParam[uint64](ctx, stmt)
-		if err != nil {
-			return nil, err
-		}
-		if stmt.MaxValue == nil {
-			maxV = math.MaxUint64
-		}
-		if stmt.MinValue == nil && incr < 0 {
-			minV = 0
-		}
-		if stmt.StartWith == nil {
-			if incr > 0 {
-				startN = minV
-			} else {
-				startN = maxV
-			}
-		}
-		err = valueCheckOut(maxV, minV, startN, ctx)
-		if err != nil {
-			return nil, err
-		}
-		err = makeSequenceVecs(vecs, stmt, typ, proc, incr, minV, maxV, startN)
-		if err != nil {
-			return nil, err
-		}
+		return sequenceBatch[uint64](proc, typ, opts, prev, 0, math.MaxUint64)
 	default:
-		return nil, moerr.NewNotSupported(ctx, "Unsupported type for sequence")
+		return nil, moerr.NewNotSupported(proc.Ctx, "Unsupported type for sequence")
 	}
-
-	bat.Vecs = vecs
-	return &bat, nil
 }
 
-func makeSequenceVecs[T constraints.Integer](vecs []*vector.Vector, stmt *tree.CreateSequence, typ types.Type, proc *process.Process, incr int64, minV, maxV, startN T) (err error) {
-	defer func() {
-		if err != nil {
-			for _, v := range vecs {
-				if v != nil {
-					v.Free(proc.Mp())
-				}
+// An inherited bound can be clipped to the new type's domain. An explicit
+// literal or the stored position must fit exactly. Compare magnitudes before
+// conversion, including the absolute value of MinInt64.
+func sequenceInteger[T constraints.Integer](value any, minus bool, low, high T) (T, bool) {
+	var signed int64
+	var magnitude uint64
+	switch v := value.(type) {
+	case int16:
+		signed = int64(v)
+	case int32:
+		signed = int64(v)
+	case int64:
+		signed = v
+	case uint16:
+		magnitude = uint64(v)
+	case uint32:
+		magnitude = uint64(v)
+	case uint64:
+		magnitude = v
+	default:
+		return 0, false
+	}
+	if signed < 0 {
+		minus, magnitude = true, -uint64(signed)
+	} else if signed > 0 {
+		magnitude = uint64(signed)
+	}
+	if minus {
+		if magnitude > -uint64(low) {
+			return low, false
+		}
+		return -T(magnitude), true
+	}
+	if magnitude > uint64(high) {
+		return high, false
+	}
+	return T(magnitude), true
+}
+
+func sequenceBatch[T constraints.Integer](proc *process.Process, typ types.Type, opts sequenceOptions, prev *function.SequenceMetadata, low, high T) (*batch.Batch, error) {
+	ctx := proc.Ctx
+	incr := int64(1)
+	if prev != nil {
+		incr = prev.Increment
+	}
+	var ok bool
+	if opt := opts.increment; opt != nil {
+		incr, ok = sequenceInteger[int64](opt.Num, opt.Minus, math.MinInt64, math.MaxInt64)
+		if !ok {
+			return nil, moerr.NewInvalidInput(ctx, "incr value's data type is int64")
+		}
+	}
+	if incr == 0 {
+		return nil, moerr.NewInvalidInput(ctx, "Incr value for sequence must not be 0")
+	}
+
+	minv, maxv := low, high
+	if prev != nil {
+		minv, _ = sequenceInteger(prev.Min, false, low, high)
+		maxv, _ = sequenceInteger(prev.Max, false, low, high)
+	} else if incr > 0 {
+		minv = 1
+	} else if low < 0 {
+		maxv = -T(1)
+	}
+	if opt := opts.minimum; opt != nil {
+		minv, ok = sequenceInteger(opt.Num, opt.Minus, low, high)
+		if !ok {
+			return nil, moerr.NewInvalidInput(ctx, "MINVALUE is out of range for sequence type")
+		}
+	}
+	if opt := opts.maximum; opt != nil {
+		maxv, ok = sequenceInteger(opt.Num, opt.Minus, low, high)
+		if !ok {
+			return nil, moerr.NewInvalidInput(ctx, "MAXVALUE is out of range for sequence type")
+		}
+	}
+
+	start := minv
+	if incr < 0 {
+		start = maxv
+	}
+	if opt := opts.start; opt != nil {
+		start, ok = sequenceInteger(opt.Num, opt.Minus, low, high)
+		if !ok {
+			return nil, moerr.NewInvalidInput(ctx, "STARTVALUE is out of range for sequence type")
+		}
+	}
+	last, called := start, false
+	if prev != nil {
+		last, ok = sequenceInteger(prev.Last, false, low, high)
+		if !ok {
+			return nil, moerr.NewInvalidInput(ctx, "current sequence value is out of range for sequence type")
+		}
+		called = prev.Called
+		if opts.start == nil {
+			start = last
+		} else {
+			// Validate the requested position before the direction rule can
+			// hide an out-of-bounds START. The effective position must fit too.
+			if err := validateSequenceBounds(ctx, minv, maxv, start); err != nil {
+				return nil, err
+			}
+			if incr > 0 {
+				start = max(last, start)
+			} else {
+				start = min(last, start)
 			}
 		}
-	}()
+	}
+	if err := validateSequenceBounds(ctx, minv, maxv, start); err != nil {
+		return nil, err
+	}
 
-	if vecs[0], err = vector.NewConstFixed(typ, startN, 1, proc.Mp()); err != nil {
-		return err
+	// An uncalled value is already pending, including one staged by an
+	// earlier ALTER. Only an issued position needs a step. If it cannot
+	// fit, leave NEXTVAL responsible for exhaustion or cycling.
+	if called {
+		last, ok = function.AdvanceSequence(start, minv, maxv, incr)
+		called = !ok
+	} else if last < minv || last > maxv {
+		last = start
 	}
-	if vecs[1], err = vector.NewConstFixed(typ, minV, 1, proc.Mp()); err != nil {
-		return err
+
+	bat := batch.New(slices.Clone(plan2.Sequence_cols_name))
+	var err error
+	for i, value := range [...]T{last, minv, maxv, start} {
+		bat.Vecs[i], err = vector.NewConstFixed(typ, value, 1, proc.Mp())
+		if err != nil {
+			bat.Clean(proc.Mp())
+			return nil, err
+		}
 	}
-	if vecs[2], err = vector.NewConstFixed(typ, maxV, 1, proc.Mp()); err != nil {
-		return err
-	}
-	if vecs[3], err = vector.NewConstFixed(typ, startN, 1, proc.Mp()); err != nil {
-		return err
-	}
-	if vecs[4], err = vector.NewConstFixed(types.T_int64.ToType(), incr, 1, proc.Mp()); err != nil {
-		return err
-	}
-	if stmt.Cycle {
-		vecs[5], err = vector.NewConstFixed(types.T_bool.ToType(), true, 1, proc.Mp())
-	} else {
-		vecs[5], err = vector.NewConstFixed(types.T_bool.ToType(), false, 1, proc.Mp())
-	}
+	bat.Vecs[4], err = vector.NewConstFixed(types.T_int64.ToType(), incr, 1, proc.Mp())
 	if err != nil {
-		return err
+		bat.Clean(proc.Mp())
+		return nil, err
 	}
-	vecs[6], err = vector.NewConstFixed(types.T_bool.ToType(), false, 1, proc.Mp())
-	return err
-}
-
-func makeAlterSequenceVecs[T constraints.Integer](vecs []*vector.Vector, typ types.Type, proc *process.Process, incr int64, lastV, minV, maxV, startN T, cycle bool) (err error) {
-	defer func() {
+	for i, flag := range [...]bool{opts.cycle, called} {
+		bat.Vecs[5+i], err = vector.NewConstFixed(types.T_bool.ToType(), flag, 1, proc.Mp())
 		if err != nil {
-			for _, v := range vecs {
-				if v != nil {
-					v.Free(proc.Mp())
-				}
-			}
+			bat.Clean(proc.Mp())
+			return nil, err
 		}
-	}()
-
-	if vecs[0], err = vector.NewConstFixed(typ, lastV, 1, proc.Mp()); err != nil {
-		return err
 	}
-	if vecs[1], err = vector.NewConstFixed(typ, minV, 1, proc.Mp()); err != nil {
-		return err
-	}
-	if vecs[2], err = vector.NewConstFixed(typ, maxV, 1, proc.Mp()); err != nil {
-		return err
-	}
-	if vecs[3], err = vector.NewConstFixed(typ, startN, 1, proc.Mp()); err != nil {
-		return err
-	}
-	if vecs[4], err = vector.NewConstFixed(types.T_int64.ToType(), incr, 1, proc.Mp()); err != nil {
-		return err
-	}
-	if vecs[5], err = vector.NewConstFixed(types.T_bool.ToType(), cycle, 1, proc.Mp()); err != nil {
-		return err
-	}
-	vecs[6], err = vector.NewConstFixed(types.T_bool.ToType(), false, 1, proc.Mp())
-	return err
+	bat.SetRowCount(1)
+	return bat, nil
 }
 
-func makeSequenceParam[T constraints.Integer](ctx context.Context, stmt *tree.CreateSequence) (int64, T, T, T, error) {
-	var minValue, maxValue, startNum T
-	incrNum := int64(1)
-	if stmt.IncrementBy != nil {
-		switch stmt.IncrementBy.Num.(type) {
-		case uint64:
-			return 0, 0, 0, 0, moerr.NewInvalidInput(ctx, "incr value's data type is int64")
-		}
-		incrNum = getValue[int64](stmt.IncrementBy.Minus, stmt.IncrementBy.Num)
-	}
-	if incrNum == 0 {
-		return 0, 0, 0, 0, moerr.NewInvalidInput(ctx, "Incr value for sequence must not be 0")
-	}
-
-	if stmt.MinValue == nil {
-		if incrNum > 0 {
-			minValue = 1
-		} else {
-			// Value here is wrong.
-			// We will get real value later.
-			minValue = 0
-		}
-	} else {
-		minValue = getValue[T](stmt.MinValue.Minus, stmt.MinValue.Num)
-	}
-
-	if stmt.MaxValue == nil {
-		// Value here is wrong.
-		// We will get real value later.
-		maxValue = 0
-	} else {
-		maxValue = getValue[T](stmt.MaxValue.Minus, stmt.MaxValue.Num)
-	}
-
-	if stmt.StartWith == nil {
-		// The value may be wrong.
-		if incrNum > 0 {
-			startNum = minValue
-		} else {
-			startNum = maxValue
-		}
-	} else {
-		startNum = getValue[T](stmt.StartWith.Minus, stmt.StartWith.Num)
-	}
-
-	return incrNum, minValue, maxValue, startNum, nil
-}
-
-func makeAlterSequenceParam[T constraints.Integer](ctx context.Context, stmt *tree.AlterSequence, result []interface{}, curval string) (T, int64, T, T, T, bool, error) {
-	var minValue, maxValue, startNum, lastNum T
-	var incrNum int64
-	var cycle bool
-
-	if incr, ok := result[4].(int64); ok {
-		incrNum = incr
-	}
-
-	// if alter increment value
-	if stmt.IncrementBy != nil {
-		switch stmt.IncrementBy.Num.(type) {
-		case uint64:
-			return 0, 0, 0, 0, 0, false, moerr.NewInvalidInput(ctx, "incr value's data type is int64")
-		}
-		incrNum = getValue[int64](stmt.IncrementBy.Minus, stmt.IncrementBy.Num)
-	}
-	if incrNum == 0 {
-		return 0, 0, 0, 0, 0, false, moerr.NewInvalidInput(ctx, "Incr value for sequence must not be 0")
-	}
-
-	// if alter minValue of sequence
-	preMinValue := result[1]
-	if stmt.MinValue != nil {
-		minValue = getValue[T](stmt.MinValue.Minus, stmt.MinValue.Num)
-	} else {
-		minValue = getInterfaceValue[T](preMinValue)
-	}
-
-	// if alter maxValue of sequence
-	preMaxValue := result[2]
-	if stmt.MaxValue != nil {
-		maxValue = getValue[T](stmt.MaxValue.Minus, stmt.MaxValue.Num)
-	} else {
-		maxValue = getInterfaceValue[T](preMaxValue)
-	}
-
-	preLastSeq := result[0]
-	preLastSeqNum := getInterfaceValue[T](preLastSeq)
-	// if alter startWith value of sequence
-	preStartWith := preLastSeqNum
-	if stmt.StartWith != nil {
-		startNum = getValue[T](stmt.StartWith.Minus, stmt.StartWith.Num)
-		if startNum < preStartWith {
-			startNum = preStartWith
-		}
-	} else {
-		startNum = getInterfaceValue[T](preStartWith)
-	}
-	if len(curval) != 0 {
-		lastNum = preLastSeqNum + T(incrNum)
-		if lastNum < startNum+T(incrNum) {
-			lastNum = startNum + T(incrNum)
-		}
-	} else {
-		lastNum = preLastSeqNum
-	}
-
-	// if alter cycle state of sequence
-	preCycle := result[5]
-	if preCycleVal, ok := preCycle.(bool); ok {
-		if stmt.Cycle != nil {
-			cycle = stmt.Cycle.Cycle
-		} else {
-			cycle = preCycleVal
-		}
-	}
-
-	return lastNum, incrNum, minValue, maxValue, startNum, cycle, nil
-}
-
-// Checkout values.
-func valueCheckOut[T constraints.Integer](maxValue, minValue, startNum T, ctx context.Context) error {
+func validateSequenceBounds[T constraints.Integer](ctx context.Context, minValue, maxValue, startNum T) error {
 	if maxValue <= minValue {
 		return moerr.NewInvalidInputf(ctx, "MAXVALUE (%d) of sequence must be bigger than MINVALUE (%d) of it", maxValue, minValue)
 	}
@@ -4826,39 +4461,6 @@ func valueCheckOut[T constraints.Integer](maxValue, minValue, startNum T, ctx co
 		return moerr.NewInvalidInputf(ctx, "STARTVALUE (%d) for sequence must between MINVALUE (%d) and MAXVALUE (%d)", startNum, minValue, maxValue)
 	}
 	return nil
-}
-
-func getValue[T constraints.Integer](minus bool, num any) T {
-	var v T
-	switch num := num.(type) {
-	case uint64:
-		v = T(num)
-	case int64:
-		if minus {
-			v = -T(num)
-		} else {
-			v = T(num)
-		}
-	}
-	return v
-}
-
-func getInterfaceValue[T constraints.Integer](val interface{}) T {
-	switch val := val.(type) {
-	case int16:
-		return T(val)
-	case int32:
-		return T(val)
-	case int64:
-		return T(val)
-	case uint16:
-		return T(val)
-	case uint32:
-		return T(val)
-	case uint64:
-		return T(val)
-	}
-	return 0
 }
 
 func doLockTable(
