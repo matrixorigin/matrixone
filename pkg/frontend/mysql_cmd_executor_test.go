@@ -7290,6 +7290,9 @@ func Test_statement_type(t *testing.T) {
 		}
 
 		convey.So(IsDDL(&tree.CreateTable{}), convey.ShouldBeTrue)
+		convey.So(IsDDL(&tree.AlterSequence{}), convey.ShouldBeTrue)
+		err := canExecuteStatementInUncommittedTransaction(context.Background(), ses, &tree.AlterSequence{})
+		convey.So(moerr.IsMoErrCode(err, moerr.ErrNotSupported), convey.ShouldBeTrue)
 		convey.So(isImplicitCommitStatement(&tree.TruncateTable{}), convey.ShouldBeTrue)
 		convey.So(isImplicitCommitStatement(&tree.RenameTable{}), convey.ShouldBeTrue)
 		convey.So(isImplicitCommitStatement(&tree.PrepareStmt{Stmt: &tree.RenameTable{}}), convey.ShouldBeFalse)

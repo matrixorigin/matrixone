@@ -4,7 +4,7 @@
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
 //
-//      http://www.apache.org/licenses/LICENSE-2.0
+//	http://www.apache.org/licenses/LICENSE-2.0
 //
 // Unless required by applicable law or agreed to in writing, software
 // distributed under the License is distributed on an "AS IS" BASIS,
@@ -16,9 +16,6 @@ package v4_0_10
 
 import (
 	"context"
-	"time"
-
-	"go.uber.org/zap"
 
 	"github.com/matrixorigin/matrixone/pkg/bootstrap/versions"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
@@ -27,54 +24,41 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 )
 
-var Handler *versionHandle
+type versionHandle struct{}
 
-func init() {
-	Handler = &versionHandle{
-		metadata: versions.Version{
-			Version:                 "4.0.10",
-			MinUpgradeVersion:       "4.0.9",
-			UpgradeCluster:          versions.Yes,
-			UpgradeTenant:           versions.No,
-			VersionOffset:           uint32(len(clusterUpgEntries)),
-			RequiredProtocolVersion: defines.MORPCVersion126,
-		},
+var Handler = &versionHandle{}
+
+func (*versionHandle) Metadata() versions.Version {
+	return versions.Version{
+		Version:                 "4.0.10",
+		MinUpgradeVersion:       "4.0.9",
+		UpgradeCluster:          versions.No,
+		UpgradeTenant:           versions.Yes,
+		VersionOffset:           1,
+		RequiredProtocolVersion: defines.MORPCVersion126,
 	}
 }
 
-type versionHandle struct {
-	metadata versions.Version
-}
-
-func (v *versionHandle) Metadata() versions.Version {
-	return v.metadata
-}
-
-func (v *versionHandle) Prepare(_ context.Context, txn executor.TxnExecutor, _ bool) error {
+func (*versionHandle) Prepare(_ context.Context, txn executor.TxnExecutor, _ bool) error {
 	txn.Use(catalog.MO_CATALOG)
 	return nil
 }
 
-func (v *versionHandle) HandleTenantUpgrade(_ context.Context, _ int32, _ executor.TxnExecutor) error {
-	return nil
-}
+func (*versionHandle) HandleClusterUpgrade(context.Context, executor.TxnExecutor) error { return nil }
 
-func (v *versionHandle) HandleClusterUpgrade(_ context.Context, txn executor.TxnExecutor) error {
-	for _, entry := range clusterUpgEntries {
-		start := time.Now()
-		if err := entry.Upgrade(txn, uint32(txn.Txn().TxnOptions().AccountID)); err != nil {
-			versions.StrictServiceLogger(txn.Txn().TxnOptions().CN).Error("cluster upgrade entry execute error",
-				zap.Error(err), zap.String("version", v.Metadata().Version), zap.String("upgrade entry", entry.String()))
-			return err
-		}
-		versions.StrictServiceLogger(txn.Txn().TxnOptions().CN).Info("cluster upgrade entry complete",
-			zap.String("upgrade entry", entry.String()), zap.Int64("time cost(ms)", time.Since(start).Milliseconds()), zap.String("toVersion", v.Metadata().Version))
+func (*versionHandle) HandleTenantUpgrade(_ context.Context, tenantID int32, txn executor.TxnExecutor) error {
+	entry := versions.UpgradeEntry{
+		Schema:    catalog.MO_CATALOG,
+		TableName: catalog.HiveCatalogs,
+		UpgType:   versions.CREATE_NEW_TABLE,
+		UpgSql:    catalog.HiveCatalogsDDL,
+		CheckFunc: func(txn executor.TxnExecutor, accountID uint32) (bool, error) {
+			return versions.CheckTableDefinition(txn, accountID, catalog.MO_CATALOG, catalog.HiveCatalogs)
+		},
 	}
-	versions.StrictServiceLogger(txn.Txn().TxnOptions().CN).Info("cluster upgrade success",
-		zap.String("toVersion", v.Metadata().Version))
-	return nil
+	return entry.Upgrade(txn, uint32(tenantID))
 }
 
-func (v *versionHandle) HandleCreateFrameworkDeps(_ executor.TxnExecutor) error {
-	return moerr.NewInternalErrorNoCtxf("Only v1.2.0 can initialize upgrade framework, current version is:%s", v.metadata.Version)
+func (*versionHandle) HandleCreateFrameworkDeps(executor.TxnExecutor) error {
+	return moerr.NewInternalErrorNoCtx("only v1.2.0 can initialize the upgrade framework")
 }
