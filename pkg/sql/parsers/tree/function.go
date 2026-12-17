@@ -149,6 +149,19 @@ func (node *ReturnType) Multi() bool {
 	return len(node.Values) > 1
 }
 
+// validColumns checks that the columns of RETURNS TABLE have distinct names.
+func (node *ReturnType) validColumns() error {
+	seen := make(map[string]struct{}, len(node.Columns))
+	for _, col := range node.Columns {
+		name := strings.ToLower(string(col.Name))
+		if _, dup := seen[name]; dup {
+			return moerr.NewInvalidInputNoCtxf("duplicate column name '%s' in RETURNS TABLE", col.Name)
+		}
+		seen[name] = struct{}{}
+	}
+	return nil
+}
+
 // IsTable reports whether the function is declared RETURNS TABLE.
 func (node *ReturnType) IsTable() bool {
 	return node != nil && len(node.Columns) != 0
@@ -254,6 +267,71 @@ type CreateFunction struct {
 	// and the options name its functions. ReturnType, Language and Body are
 	// unset.
 	Aggregate *AggregateOptions
+	// Callbacks makes the statement a callback table function: RETURNS
+	// TABLE followed by the functions the engine drives. Language, Body and
+	// Handler are unset.
+	Callbacks *TableCallbacks
+}
+
+// TableCallbacks are the options of a callback table function,
+// CREATE FUNCTION f(...) RETURNS TABLE (...) (STYPE = ..., INITFUNC = ...,
+// NEXTFUNC = ...).
+type TableCallbacks struct {
+	// SType is the state's types, nil for the argument types; Multi says it
+	// was a parenthesized list.
+	SType    []ResolvableTypeReference
+	Multi    bool
+	InitFunc *AggregateFuncRef
+	NextFunc *AggregateFuncRef
+}
+
+// Merge adds the options of o, failing when one is given twice.
+func (node *TableCallbacks) Merge(o *TableCallbacks) error {
+	dup := func(name string) error {
+		return moerr.NewInvalidInputNoCtxf("table function option %s given twice", name)
+	}
+	for _, r := range []struct {
+		name string
+		dst  **AggregateFuncRef
+		src  *AggregateFuncRef
+	}{
+		{"INITFUNC", &node.InitFunc, o.InitFunc},
+		{"NEXTFUNC", &node.NextFunc, o.NextFunc},
+	} {
+		if r.src == nil {
+			continue
+		}
+		if *r.dst != nil {
+			return dup(r.name)
+		}
+		*r.dst = r.src
+	}
+	if o.SType != nil {
+		if node.SType != nil {
+			return dup("STYPE")
+		}
+		node.SType, node.Multi = o.SType, o.Multi
+	}
+	return nil
+}
+
+func (node *TableCallbacks) Format(ctx *FmtCtx) {
+	ctx.WriteByte('(')
+	if node.SType != nil {
+		ctx.WriteString("stype = ")
+		formatAggregateList(ctx, node.Multi, len(node.SType), func(i int) {
+			node.SType[i].(*T).InternalType.Format(ctx)
+		})
+		ctx.WriteString(", ")
+	}
+	if node.InitFunc != nil {
+		ctx.WriteString("initfunc = ")
+		node.InitFunc.Format(ctx)
+		ctx.WriteString(", ")
+	}
+	ctx.WriteString("nextfunc = ")
+	node.NextFunc.Format(ctx)
+	ctx.WriteByte(')')
 }
 
 // AggregateFuncRef names a function a user-defined aggregate calls: a name,
@@ -492,18 +570,22 @@ func (node *CreateFunction) Valid() error {
 		}
 		return nil
 	}
+	if node.Callbacks != nil {
+		if !node.ReturnType.IsTable() {
+			return moerr.NewInvalidInputNoCtx("table function options need RETURNS TABLE")
+		}
+		if node.Callbacks.NextFunc == nil {
+			return moerr.NewInvalidInputNoCtx("a callback table function needs NEXTFUNC")
+		}
+		return node.ReturnType.validColumns()
+	}
 	node.Language = strings.ToLower(node.Language)
 	if node.ReturnType.IsTable() {
 		if node.Language != string(SQL) {
 			return moerr.NewNotSupportedNoCtxf("RETURNS TABLE with LANGUAGE %s", node.Language)
 		}
-		seen := make(map[string]struct{}, len(node.ReturnType.Columns))
-		for _, col := range node.ReturnType.Columns {
-			name := strings.ToLower(string(col.Name))
-			if _, dup := seen[name]; dup {
-				return moerr.NewInvalidInputNoCtxf("duplicate column name '%s' in RETURNS TABLE", col.Name)
-			}
-			seen[name] = struct{}{}
+		if err := node.ReturnType.validColumns(); err != nil {
+			return err
 		}
 	}
 	switch node.Language {
@@ -587,6 +669,11 @@ func (node *CreateFunction) Format(ctx *FmtCtx) {
 	// returns type
 	ctx.WriteString(" returns ")
 	node.ReturnType.Format(ctx)
+	if node.Callbacks != nil {
+		ctx.WriteByte(' ')
+		node.Callbacks.Format(ctx)
+		return
+	}
 
 	// language lang
 	ctx.WriteString(" language ")

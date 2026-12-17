@@ -339,11 +339,15 @@ interface instead:
 ```go
 type BatchAppliedSource interface {
     AppliedSource
+    // ApplyBatch says whether the prepared source supports the batch calls;
+    // every TableFunction has the methods, only some states implement them.
+    ApplyBatch() bool
     // ApplyBatchStart starts an invocation for every row of inbat.
     ApplyBatchStart(inbat *batch.Batch, proc *process.Process) error
     // ApplyBatchCall returns the next output batch, with the left row that
-    // produced each output row. A nil batch means every invocation ended.
-    ApplyBatchCall(proc *process.Process) (out *batch.Batch, srcRows []int32, err error)
+    // produced each output row (a selection list for Union). A nil batch
+    // means every invocation ended.
+    ApplyBatchCall(proc *process.Process) (out *batch.Batch, srcRows []int64, err error)
 }
 ```
 
@@ -370,7 +374,7 @@ a SQL callback, one Starlark or jq loop, or one Python RPC. An invocation
 that yields R rows costs R + 1 rounds. That is fine when the input has many rows
 (the rounds are shared) or when the callback is SQL or Starlark. One standalone
 invocation of a Python callback that yields a million rows makes a million
-RPCs. Section 6 has the remedy.
+RPCs. Section 6 says what reduces that cost.
 
 ## 5. Shared work with the aggregate RFC
 
@@ -380,6 +384,33 @@ RPCs. Section 6 has the remedy.
 | Function references, strict rules, dependency checks, body JSON | phase 5 | INITFUNC, NEXTFUNC |
 | `RETURNS TABLE`, catalog marker, resolution by kind | — | phases A and B |
 | Batch APPLY contract | — | phase C |
+
+## 6. Future work
+
+None of this is part of this RFC; each item needs its own design.
+
+- **Lateral SQL table functions.** Two ways would let the arguments of a SQL
+  table function read other FROM items (section 2):
+  1. Bind the body as a LATERAL derived table, once MatrixOne binds LATERAL. The
+     body stays visible to the optimizer, as it is today.
+  2. Run the body once per call with internal SQL. That works today, but it
+     hides the body from the optimizer and needs a transaction and snapshot
+     hand-off per row (see Rationale / Alternatives).
+- **Cheaper Python callbacks.** A Python NEXTFUNC returns 1 + K + N values, and
+  each value is a separate worker call today, because the values of one
+  multi-value Python call are not yet evaluated together. Grouping them makes a
+  round one RPC. Under APPLY a round is shared by every invocation of a left
+  batch, so the cost per row falls with the batch size. A single standalone
+  invocation still costs one RPC per row; a SQL, Starlark or jq callback is the
+  fast path for long series.
+- **Table functions written in Python, Starlark or jq**, where the handler
+  yields the rows itself (`RETURNS TABLE ... LANGUAGE python`). Not planned; see
+  Decisions. The handler's state would live inside one runtime, so it could
+  not run on a remote CN or vectorize across invocations (see Rationale /
+  Alternatives). Until then, RETURNS TABLE with these languages is refused
+  (section 1).
+- **DEFINER security.** The body runs with the caller's privileges (section 2).
+  A DEFINER mode needs the view privilege machinery.
 
 # Implementation plan
 
