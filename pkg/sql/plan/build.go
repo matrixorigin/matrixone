@@ -952,7 +952,7 @@ func buildPlan(ctx CompilerContext, stmt tree.Statement, isPrepareStmt bool, pla
 	case *tree.ShowTableStatus:
 		return buildShowTableStatus(stmt, ctx)
 	case *tree.ShowTarget:
-		return buildShowTarget(stmt, ctx)
+		return buildShowTarget(stmt, ctx, isPrepareStmt)
 	case *tree.ShowIndex:
 		return buildShowIndex(stmt, ctx)
 	case *tree.ShowIndexIgnored:

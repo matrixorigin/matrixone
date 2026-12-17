@@ -136,14 +136,35 @@ func handleSQLForRecordFragment(sql string) string {
 	previousToken := 0
 	indexes := []int{-1}
 	eq := int('=')
+	// IDENTIFIED WITH <name> is either the legacy `WITH '<secret>'` form or
+	// the plugin form `WITH <plugin> BY '<secret>'`. The token after WITH is
+	// only known to be the secret once no BY follows it.
+	var withRange []int
 	for scanner.Pos < len(sql) {
 		typ, s := scanSQLToken(scanner, &previousToken)
-		if typ == mysql.IDENTIFIED {
-			typ, _ = scanSQLToken(scanner, &previousToken)
-			if typ == mysql.BY || typ == mysql.WITH {
+		if withRange != nil {
+			if typ == mysql.BY {
+				withRange = nil
 				typ, s = scanSQLToken(scanner, &previousToken)
 				if typ != mysql.RANDOM {
 					indexes = append(indexes, scanner.Pos-len(s)-1, scanner.Pos-2)
+				}
+				continue
+			}
+			indexes = append(indexes, withRange...)
+			withRange = nil
+		}
+		if typ == mysql.IDENTIFIED {
+			typ, _ = scanSQLToken(scanner, &previousToken)
+			if typ == mysql.BY {
+				typ, s = scanSQLToken(scanner, &previousToken)
+				if typ != mysql.RANDOM {
+					indexes = append(indexes, scanner.Pos-len(s)-1, scanner.Pos-2)
+				}
+			} else if typ == mysql.WITH {
+				typ, s = scanSQLToken(scanner, &previousToken)
+				if typ != mysql.RANDOM {
+					withRange = []int{scanner.Pos - len(s) - 1, scanner.Pos - 2}
 				}
 			}
 		} else if strings.ToLower(s) == "access_key_id" || strings.ToLower(s) == "secret_access_key" {
@@ -153,6 +174,9 @@ func handleSQLForRecordFragment(sql string) string {
 				indexes = append(indexes, scanner.Pos-len(s)-1, scanner.Pos-2)
 			}
 		}
+	}
+	if withRange != nil {
+		indexes = append(indexes, withRange...)
 	}
 	indexes = append(indexes, len(sql))
 
