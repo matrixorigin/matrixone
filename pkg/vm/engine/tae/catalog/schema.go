@@ -194,6 +194,10 @@ func (s *Schema) IsSecondaryIndexTable() bool {
 // recommended to close schema first and then apply alter table.
 func (s *Schema) ApplyAlterTable(req *apipb.AlterTableReq) error {
 	switch req.Kind {
+	case apipb.AlterKind_RenameTable, apipb.AlterKind_RenameColumn, apipb.AlterKind_AddColumn, apipb.AlterKind_DropColumn:
+		s.Extra.TruncateOriginTableId = 0
+	}
+	switch req.Kind {
 	case apipb.AlterKind_UpdatePolicy:
 		p := req.GetUpdatePolicy()
 		s.Extra.MaxOsizeMergedObj = p.GetMaxOsizeMergedObj()

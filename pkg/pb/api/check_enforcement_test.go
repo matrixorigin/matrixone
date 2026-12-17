@@ -58,7 +58,8 @@ func TestCheckEnforcementWireWithMainCopyColumnOrigins(t *testing.T) {
 	require.Equal(t, []string{"qty"}, extra.NotEnforcedChecks)
 	out, err := extra.Marshal()
 	require.NoError(t, err)
-	require.Equal(t, append(append([]byte(nil), disabled...), main...), out)
+	// Both fields are known to the merged schema and marshal in tag order.
+	require.Equal(t, both, out)
 
 	// Emulate main's dispatch independently of the 4.2 generated decoder.
 	// Only field 24 is offered to the nested message decoder.

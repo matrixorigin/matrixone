@@ -242,6 +242,97 @@ func TestCorrelatedSetDomainSemiJoinRequiresOneInput(t *testing.T) {
 	require.False(t, ok)
 }
 
+func TestCorrelatedSetDomainSemiJoinRespectsPublicationBoundary(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		publication bool
+		coalesce    bool
+		wantSemi    bool
+	}{
+		{name: "ordinary coalesce", coalesce: true, wantSemi: true},
+		{name: "publication coalesce", publication: true, coalesce: true},
+		{name: "publication total predicate", publication: true, wantSemi: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, builder, leftCol, rightCol, _ := setupLeftJoinBase(t)
+			joinID := int32(2)
+			join := builder.qry.Nodes[joinID]
+			join.ProjectList = nil
+			leftTag := leftCol.GetCol().RelPos
+			if tc.publication {
+				leftTag = builder.genNewBindTag()
+				left := &plan.Node{
+					NodeType: plan.Node_PROJECT, Children: []int32{join.Children[0]},
+					BindingTags: []int32{leftTag}, ProjectList: []*Expr{leftCol},
+				}
+				join.Children[0] = int32(len(builder.qry.Nodes))
+				builder.qry.Nodes = append(builder.qry.Nodes, left)
+				builder.queryPublicationBoundaries = map[int32]queryPublicationBoundary{leftTag: {total: true}}
+			}
+			operand := DeepCopyExpr(rightCol)
+			zero := makePlan2Int64ConstExprWithType(0)
+			if tc.coalesce {
+				var err error
+				operand, err = BindFuncExprImplByPlanExpr(ctx.GetContext(), "coalesce", []*Expr{operand, zero})
+				require.NoError(t, err)
+			}
+			filter, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), ">", []*Expr{operand, zero})
+			require.NoError(t, err)
+			require.Equal(t, !tc.coalesce, queryPublicationExprIsTotal(filter))
+			root := int32(len(builder.qry.Nodes))
+			builder.qry.Nodes = append(builder.qry.Nodes, &plan.Node{
+				NodeType: plan.Node_FILTER, Children: []int32{joinID}, FilterList: []*Expr{filter},
+			})
+			column := &Expr{Typ: leftCol.Typ,
+				Expr: &plan.Expr_Corr{Corr: &plan.CorrColRef{RelPos: leftTag, Depth: 1}}}
+
+			id, swap, filters, ok := builder.correlatedSetDomainSemiJoin(root, []*Expr{column}, nil)
+			require.Equal(t, tc.wantSemi, ok)
+			if ok {
+				require.Equal(t, joinID, id)
+				require.False(t, swap)
+				require.Equal(t, []*Expr{filter}, filters)
+			}
+		})
+	}
+}
+
+func TestCorrelatedSetInputCopyRetainsPublicationBoundary(t *testing.T) {
+	ctx := newQueryPublicationOptimizerContext(t, "select id, amount from terms where amount > 2")
+	builder := NewQueryBuilder(plan.Query_SELECT, ctx, false, false)
+	bindCtx := NewBindContext(builder, nil)
+	source, err := builder.bindQueryPublication(ctx.meta, bindCtx, nil, "export")
+	require.NoError(t, err)
+	project := builder.qry.Nodes[source]
+	require.Equal(t, plan.Node_PROJECT, project.NodeType)
+	oldTag := project.BindingTags[0]
+	boundary, found := builder.queryPublicationBoundary(project)
+	require.True(t, found)
+	require.True(t, boundary.total)
+	keys := []*Expr{{Typ: project.ProjectList[0].Typ,
+		Expr: &plan.Expr_Corr{Corr: &plan.CorrColRef{RelPos: oldTag, Depth: 1}}}}
+	require.True(t, builder.correlatedSetValueDomainSafe(source, keys))
+
+	tags := make(map[int32]int32)
+	copyID := builder.copyCorrelatedSetInput(source, bindCtx, tags)
+	copy := builder.qry.Nodes[copyID]
+	newTag := copy.BindingTags[0]
+	require.NotEqual(t, oldTag, newTag)
+	require.Equal(t, newTag, tags[oldTag])
+	require.True(t, builder.queryPublicationBoundaryBelow(copyID))
+	copiedBoundary, found := builder.queryPublicationBoundary(copy)
+	require.True(t, found)
+	require.Equal(t, boundary, copiedBoundary)
+	for id := copyID; ; id = builder.qry.Nodes[id].Children[0] {
+		node := builder.qry.Nodes[id]
+		if node.NodeType == plan.Node_TABLE_SCAN {
+			require.Equal(t, uint32(1), node.QueryPublicationRef)
+			break
+		}
+		require.Len(t, node.Children, 1)
+	}
+}
+
 func TestCorrelatedSetValueDomainRejectsSharedInputs(t *testing.T) {
 	builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true), false, false)
 	scan := func(tag int32) *plan.Node {

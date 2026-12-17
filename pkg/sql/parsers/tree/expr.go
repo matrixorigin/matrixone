@@ -1836,8 +1836,8 @@ type SampleExpr struct {
 
 	// sample by '*'
 	isStar bool
-	// sample by columns.
-	columns Exprs
+	// Columns is the list of expressions to sample.
+	Columns Exprs
 }
 
 func (s SampleExpr) String() string {
@@ -1875,7 +1875,7 @@ func (s SampleExpr) Valid() error {
 }
 
 func (s SampleExpr) GetColumns() (columns Exprs, isStar bool) {
-	return s.columns, s.isStar
+	return s.Columns, s.isStar
 }
 
 func (s SampleExpr) GetSampleDetail() (isSampleRows bool, usingRow bool, n int32, k float64) {
@@ -1899,7 +1899,7 @@ func NewSampleRowsFuncExpression(number int, isStar bool, columns Exprs, sampleU
 		n:       number,
 		k:       0,
 		isStar:  isStar,
-		columns: columns,
+		Columns: columns,
 	}
 	if len(sampleUnit) == 5 && strings.ToLower(sampleUnit) == "block" {
 		e.level = SampleUsingBlock
@@ -1918,7 +1918,7 @@ func NewSamplePercentFuncExpression1(percent int64, isStar bool, columns Exprs) 
 		n:       0,
 		k:       float64(percent),
 		isStar:  isStar,
-		columns: columns,
+		Columns: columns,
 	}, nil
 }
 
@@ -1933,7 +1933,7 @@ func NewSamplePercentFuncExpression2(percent float64, isStar bool, columns Exprs
 		n:       0,
 		k:       k,
 		isStar:  isStar,
-		columns: columns,
+		Columns: columns,
 	}, nil
 }
 
