@@ -1793,7 +1793,7 @@ var (
 			input: "show config where a > 1",
 		}, {
 			input:  "set @@a = b",
-			output: "set a = b",
+			output: "set session a = b",
 		}, {
 			input:  "set @a = b",
 			output: "set a = b",
@@ -2094,13 +2094,13 @@ var (
 			input: "create table t (a int, index idx1 using bsi (a))",
 		}, {
 			input:  "set @@sql_mode ='TRADITIONAL'",
-			output: "set sql_mode = TRADITIONAL",
+			output: "set session sql_mode = TRADITIONAL",
 		}, {
 			input:  "set @@session.sql_mode ='TRADITIONAL'",
-			output: "set sql_mode = TRADITIONAL",
+			output: "set session sql_mode = TRADITIONAL",
 		}, {
 			input:  "set session sql_mode ='TRADITIONAL'",
-			output: "set sql_mode = TRADITIONAL",
+			output: "set session sql_mode = TRADITIONAL",
 		}, {
 			input:  "select @session.tx_isolation",
 			output: "select @session.tx_isolation",
@@ -2706,13 +2706,13 @@ var (
 			output: "set a = 0, b = 1",
 		}, {
 			input:  "set a = 0, session b = 1, @@session.c = 1, global d = 1, @@global.e = 1",
-			output: "set a = 0, b = 1, c = 1, global d = 1, global e = 1",
+			output: "set a = 0, session b = 1, session c = 1, global d = 1, global e = 1",
 		}, {
 			input:  "set @@session.a = 1",
-			output: "set a = 1",
+			output: "set session a = 1",
 		}, {
 			input:  "set @@SESSION.a = 1",
-			output: "set a = 1",
+			output: "set session a = 1",
 		}, {
 			input:  "set @@global.a = 1",
 			output: "set global a = 1",

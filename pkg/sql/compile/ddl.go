@@ -3488,13 +3488,17 @@ func (s *Scope) TruncateTable(c *Compile) error {
 	}
 
 	// delete from tables => truncate, need keep increment value
-	tableDef := rel.GetTableDef(c.proc.Ctx)
+	tableDef := *rel.GetTableDef(c.proc.Ctx)
+	cctx := &compilerContext{ctx: c.proc.Ctx, defaultDB: db, engine: c.e, proc: c.proc, lower: c.getLower()}
+	if err := plan2.RecoverLegacyChecks(cctx, &tableDef); err != nil {
+		return err
+	}
 	dropOpts := executor.StatementOption{}.WithIgnoreForeignKey().WithIgnorePublish().WithIgnoreCheckExperimental()
 	createOpts := executor.StatementOption{}.WithIgnoreForeignKey().WithIgnorePublish().WithIgnoreCheckExperimental().
-		WithInheritedEnumSetTypes(tree.InheritedEnumSetTypes(tableDef)).
-		WithInheritedDefaults(tree.InheritedDefaults(tableDef)).
-		WithInheritedChecks(tree.InheritedChecks(tableDef)).
-		WithInheritedGenerated(tree.InheritedGenerated(tableDef))
+		WithInheritedEnumSetTypes(tree.InheritedEnumSetTypes(&tableDef)).
+		WithInheritedDefaults(tree.InheritedDefaults(&tableDef)).
+		WithInheritedChecks(tree.InheritedChecks(&tableDef)).
+		WithInheritedGenerated(tree.InheritedGenerated(&tableDef))
 	createOpts = createOpts.WithReplacementTable(rel.GetTableIdentity())
 	if truncate.IsDelete {
 		rows, err := rel.Rows(c.proc.Ctx)
@@ -3508,7 +3512,7 @@ func (s *Scope) TruncateTable(c *Compile) error {
 	}
 
 	r, err := c.runSqlWithResultAndOptions(
-		fmt.Sprintf("SHOW CREATE TABLE `%s`.`%s`", db, table),
+		fmt.Sprintf("SHOW CREATE TABLE %s.%s", sqlquote.Ident(db), sqlquote.Ident(table)),
 		int32(accountID),
 		executor.StatementOption{}.WithDisableLog(),
 	)
@@ -3527,7 +3531,7 @@ func (s *Scope) TruncateTable(c *Compile) error {
 
 	// drop table
 	if err = c.runSqlWithAccountIdAndOptions(
-		fmt.Sprintf("drop table `%s`.`%s`", db, table),
+		fmt.Sprintf("drop table %s.%s", sqlquote.Ident(db), sqlquote.Ident(table)),
 		int32(accountID),
 		dropOpts,
 	); err != nil {

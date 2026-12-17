@@ -903,13 +903,20 @@ func buildGeneratedExpr(
 		}
 	}
 
-	fmtCtx := tree.NewFmtCtx(dialect.MYSQL, tree.WithSingleQuoteString())
-	fmtCtx.PrintExpr(genAttr.Expr, genAttr.Expr, false)
-	originString := fmtCtx.String()
+	legacyOrigin := formatGeneratedColumnExpr(genAttr.Expr)
+	originString := legacyOrigin
+	if !generatedColumnOriginRoundTrips(proc.Ctx, legacyOrigin, genAttr.Expr) {
+		originString = formatGeneratedColumnExpr(genAttr.Expr, tree.WithQuoteIdentifier())
+	}
 
 	columnName := col.Name.ColName()
 	source := inherited[sqlcompat.ToLower(columnName)]
 	if previous := source.ResultColumn; previous != nil && sameInheritedColumnType(previous.Typ, typ) {
+		// A legacy origin may be missing quotes that the replacement SQL
+		// restores. Match that spelling before translating bound references.
+		if source.SQL == legacyOrigin {
+			source.SQL = originString
+		}
 		expr := inheritBoundSchemaExpr(proc.Ctx, source, genAttr.Expr, originString, existingCols)
 		if expr != nil {
 			if err := checkGeneratedExprReferences(proc.Ctx, expr, colNameOrigin, existingCols, make(map[int32]bool)); err != nil {

@@ -352,3 +352,35 @@ func TestProcedurePreparedTransactionAdmissionUsesSavedMode(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, allowed)
 }
+
+func TestProcedureExplicitSessionAndBackgroundDo(t *testing.T) {
+	owner, wire := newScalarSQLTestSession(t, 65)
+	ctx := defines.AttachAccountId(t.Context(), sysAccountID)
+	scalarSQL(t, owner, wire, "set session lock_wait_timeout=17")
+	scalarSQL(t, owner, wire, "set autocommit=0")
+	requireScalarText(t, scalarSQL(t, owner, wire, "select 1"), "1")
+	txn := owner.GetTxnHandler().GetTxn()
+	require.NotNil(t, txn)
+	back := owner.InitBackExec(txn, "", fakeDataSetFetcher2)
+	defer back.Close()
+	owner.GetTxnCompileCtx().SetExecCtx(&ExecCtx{reqCtx: ctx, ses: owner, proc: owner.GetProc()})
+	stmt, err := parsers.ParseOne(ctx, dialect.MYSQL,
+		"begin declare lock_wait_timeout int default 3; set session lock_wait_timeout=19; "+
+			"set @local_copy=lock_wait_timeout; do @effect:=7; end", 1)
+	require.NoError(t, err)
+	defer stmt.Free()
+	interpreter := &Interpreter{ctx: ctx, ses: owner, bh: back, fmtctx: tree.NewFmtCtx(dialect.MYSQL)}
+	status, err := interpreter.interpret(stmt)
+	require.NoError(t, err)
+	require.Equal(t, SpOk, status)
+	timeout, err := owner.GetSessionSysVar("lock_wait_timeout")
+	require.NoError(t, err)
+	require.Equal(t, int64(19), timeout)
+	local, err := owner.GetUserDefinedVar("local_copy")
+	require.NoError(t, err)
+	require.EqualValues(t, 3, local.Value)
+	effect, err := owner.GetUserDefinedVar("effect")
+	require.NoError(t, err)
+	require.EqualValues(t, 7, effect.Value)
+	require.Same(t, txn, owner.GetTxnHandler().GetTxn())
+}

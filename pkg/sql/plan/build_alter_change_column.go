@@ -65,9 +65,13 @@ func ChangeColumn(
 		return moerr.NewErrDupFieldName(ctx, newColName)
 	}
 
-	// If renaming the column, check if any generated column depends on it
+	// CHANGE can move a referenced column or change its type even when
+	// it keeps the same name. Apply the same rule as MODIFY.
+	if err := checkColumnWithGeneratedDependency(ctx, tableDef, oldColName); err != nil {
+		return err
+	}
 	if newColName != oldColName {
-		if err := checkColumnWithGeneratedDependency(ctx, tableDef, oldColName); err != nil {
+		if err := alterCtx.checkInlineCheckDependency(ctx, oCol); err != nil {
 			return err
 		}
 	}

@@ -385,3 +385,28 @@ func (r partitionRebuildRelation) GetTableDef(context.Context) *plan.TableDef { 
 func (r partitionRebuildRelation) GetTableIdentity() defines.TableIdentity {
 	return defines.TableIdentity{}
 }
+
+func TestRedefineGeneratedOnlyTable(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	sqlExec := mockexecutor.NewMockSQLExecutor(ctrl)
+	txn := mockexecutor.NewMockTxnExecutor(ctrl)
+	sqlExec.EXPECT().ExecTxn(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
+		func(_ context.Context, run func(executor.TxnExecutor) error, _ executor.Options) error {
+			return run(txn)
+		},
+	)
+	txn.EXPECT().Txn().Return(nil)
+	def := &plan.TableDef{
+		Name:      "g1",
+		Createsql: "create table g1(g int as (1) stored) partition by hash(g) partitions 2",
+		Cols: []*plan.ColDef{
+			{Name: "g", GeneratedCol: &plan.GeneratedCol{IsStored: true, OriginString: "1"}},
+			{Name: "__mo_rowid", Hidden: true},
+		},
+	}
+	grown := getCreateTableStatement(t, "create table g1(g int as (1) stored) partition by hash(g) partitions 3")
+	defer grown.Free()
+	store := NewStorage("", sqlExec, partitionRebuildEngine{rel: partitionRebuildRelation{def: def}})
+	err := store.Redefine(defines.AttachAccountId(t.Context(), 0), def.TblId, grown.PartitionOption, nil)
+	require.ErrorContains(t, err, "repartitioning a table without writable columns")
+}

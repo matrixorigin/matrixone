@@ -1009,15 +1009,15 @@ stmt_type:
 stmt_list:
     stmt
     {
-        if $1 != nil {
-            yylex.(*Lexer).AppendStmt($1)
+        if $1 != nil && !yylex.(*Lexer).AppendStmt($1) {
+            goto ret1
         }
     }
 |   stmt_list ';' stmt
     {
         yylex.(*Lexer).AppendTopLevelSemicolon($<pos>2)
-        if $3 != nil {
-            yylex.(*Lexer).AppendStmt($3)
+        if $3 != nil && !yylex.(*Lexer).AppendStmt($3) {
+            goto ret1
         }
     }
 
@@ -2958,6 +2958,7 @@ var_assignment:
     {
         $$ = &tree.VarAssignmentExpr{
             System: true,
+            ExplicitSystem: true,
             Name: $2,
             Value: $4,
         }
@@ -2966,6 +2967,7 @@ var_assignment:
     {
         $$ = &tree.VarAssignmentExpr{
             System: true,
+            ExplicitSystem: true,
             Name: $2,
             Value: $4,
         }
@@ -3008,6 +3010,7 @@ var_assignment:
         $$ = &tree.VarAssignmentExpr{
             System: true,
             Global: isGlobal,
+            ExplicitSystem: true,
             Name: v,
             Value: $3,
         }
@@ -7017,14 +7020,22 @@ union_op:
 simple_select_clause:
     SELECT select_options_opt select_expression_list from_opt where_expression_opt group_by_opt having_opt
     {
+        distinct := $2 & (tree.QuerySpecOptionDistinct | tree.QuerySpecOptionDistinctRow) != 0
+        if distinct && $2 & tree.QuerySpecOptionAll != 0 {
+            yylex.Error("ALL and DISTINCT cannot be combined")
+            goto ret1
+        }
         $$ = &tree.SelectClause{
-            Distinct: tree.QuerySpecOptionDistinct & $2 != 0,
+            Distinct: distinct,
             Exprs: $3,
             From: $4,
             Where: $5,
             GroupBy: $6,
             Having: $7,
             Option: $2,
+        }
+        if $2 & tree.QuerySpecOptionSqlCalcFoundRows != 0 {
+            yylex.(*Lexer).recordCalcFoundRows($$)
         }
     }
 

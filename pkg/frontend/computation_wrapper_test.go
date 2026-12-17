@@ -587,6 +587,20 @@ func TestBuildExecuteUserParamsHonorsStoredProcedureScope(t *testing.T) {
 	require.Equal(t, "10", params.GetStringAt(0))
 	require.Equal(t, "20", params.GetStringAt(1))
 	require.Equal(t, "session-binary", params.GetStringAt(2))
+
+	// SQL EXECUTE USING has an explicit @ namespace, even in a procedure.
+	explicitParams, values, binary, kinds, err := buildExecuteUserParams(cw.proc, args, ses.lookupUserDefinedVar)
+	require.NoError(t, err)
+	defer explicitParams.Free(cw.proc.Mp())
+	require.True(t, explicitParams.IsNull(0))
+	require.Equal(t, []bool{false, true, true}, binary)
+	require.Equal(t, []vector.PrepareParamKind{vector.PrepareParamNone, vector.PrepareParamNone, vector.PrepareParamNone}, kinds)
+	require.Equal(t, []any{
+		plan2.ParamValue{Value: nil},
+		plan2.ParamValue{Value: "session-binary", IsBin: true},
+		plan2.ParamValue{Value: "session-binary", IsBin: true},
+	}, values)
+
 }
 
 // A nil cached compile means the statement was rejected for prepare-time

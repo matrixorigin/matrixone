@@ -327,6 +327,16 @@ func (s *storage) Redefine(
 				return err
 			}
 			def := source.GetTableDef(ctx)
+			columns := make([]string, 0, len(def.Cols))
+			for _, col := range def.Cols {
+				if !col.Hidden && col.GeneratedCol == nil {
+					columns = append(columns, sqlquote.Ident(col.GetOriginCaseName()))
+				}
+			}
+			if len(columns) == 0 {
+				return moerr.NewNotSupported(ctx, "repartitioning a table without writable columns")
+			}
+			columnList := strings.Join(columns, ", ")
 			replacement := executor.StatementOption{}.WithReplacementTable(source.GetTableIdentity())
 			stmt, err := parsePartitionCreate(ctx, def)
 			if err != nil {
@@ -366,13 +376,6 @@ func (s *storage) Redefine(
 			rs.Close()
 
 			// 2. Copy writable columns. The target computes its generated columns.
-			columns := make([]string, 0, len(def.Cols))
-			for _, col := range def.Cols {
-				if !col.Hidden && col.GeneratedCol == nil {
-					columns = append(columns, sqlquote.Ident(col.GetOriginCaseName()))
-				}
-			}
-			columnList := strings.Join(columns, ", ")
 			sql = fmt.Sprintf("insert into %s (%s) select %s from %s",
 				sqlquote.Ident(tmp), columnList, columnList, sqlquote.Ident(def.Name))
 			rs, err = txn.Exec(

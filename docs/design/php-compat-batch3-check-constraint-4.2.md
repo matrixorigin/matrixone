@@ -16,7 +16,8 @@ design review. Unrelated PHP fixes are outside this record.
 
 ## 2. Review boundary and compatibility contract
 
-This maintenance record covers CHECK enforcement and the Round 3 upgrade fixes.
+This maintenance record covers CHECK enforcement, stopped upgrades and the
+Round 7 lock proxy corrections.
 Review this file at its immutable revision before approving #34675.
 The reference behavior is
 MySQL 8.0 named CHECK enforcement, including error 3819 for a false predicate.
@@ -26,9 +27,12 @@ names within the target table and read the catalog in the caller's tenant.
 ### Keep definitions and store exceptions
 
 `proto/api.proto` keeps bound predicates in `SchemaExtra.checks` (18) and adds
-`not_enforced_checks` (24), a repeated list of canonical names. The logical
+`not_enforced_checks` (25), a repeated list of canonical names. The logical
 zero value is `NotEnforced=false` for every name. An old record omits field
-24, so the empty list enforces every old CHECK without rewriting tables.
+25, so the empty list enforces every old CHECK without rewriting tables.
+Main uses field 24 for `copy_column_origins`, a length-delimited message.
+Both fields can be present in the same wire payload, with each branch
+skipping fields it does not read.
 A positive enforced flag defaulting to false would silently weaken old data.
 The update-constraint request carries the names in field 2. The plan uses
 internal `mo_check_not_enforced` properties (`pkg/pb/plan/checks.go`).
@@ -51,16 +55,18 @@ mixed-version interpretation conflict. Deployment requires full shutdown.
 
 ### Preserve the meaning of bound expressions
 
-A stored CHECK, DEFAULT or generated expression can depend on the encoded
-bytes, decoded bytes or length returned by the released function.
+A stored CHECK, DEFAULT or generated expression can depend on the released
+function result. Fresh SQL uses new overloads for changed results.
 
 | Function | Argument order | Persisted v4.2.9 overloads after upgrade | Fresh SQL overloads |
 | --- | --- | --- | --- |
 | COMPRESS | varchar, char, text, blob | 387/0–3, raw DEFLATE | 387/4–7, MySQL zlib |
 | UNCOMPRESS | blob, varchar, char, text | 388/0–3, MySQL zlib or raw DEFLATE, NULL on empty input | 388/4–7, MySQL zlib or raw DEFLATE, empty result on empty input |
 | UNCOMPRESSED_LENGTH | blob, varchar, char, text | 389/0–3, NULL below four bytes, full 32-bit header otherwise | 389/4–7, zero through four bytes, masked 30-bit header otherwise |
-| COMPRESS_V2 | varchar, char, text, blob | — | 639/0–3 |
+| COMPRESS_V2 | varchar, char, text, blob | — | 639/0–3, raw DEFLATE |
 | UNCOMPRESS_V2 | varchar, char, text, blob | — | 640/0–3, raw DEFLATE |
+| PERIOD_ADD | Seven released numeric signatures in catalog order | 375/0–6, released period parsing and DATETIME month addition | 375/7–13, numeric MySQL period arithmetic |
+| PERIOD_DIFF | Same order as PERIOD_ADD | 376/0–6, released period parsing | 376/7–13, numeric MySQL period arithmetic |
 
 Persisted UNCOMPRESS reads raw DEFLATE from released COMPRESS and MySQL zlib
 from fresh COMPRESS. Upgraded generated columns and their indexes can
@@ -74,16 +80,20 @@ The raw frame ends at DEFLATE EOF, and the MySQL zlib frame includes a
 checked Adler-32 trailer. Readers reject extra bytes after the frame.
 Follow the [UNCOMPRESS shutdown upgrade procedure](../cn/uncompress_upgrade_42.md)
 for persisted results affected by the former partial read.
-Reserve 387/4–7, 388/4–7 and 389/4–7 on main with identical semantics before
-supporting an upgrade there. Keep those reservations separate from the view
+Reserve 387/4–7, 388/4–7, 389/4–7, 375/7–13 and 376/7–13 on main with
+identical semantics before supporting an upgrade there. Keep those reservations separate from the view
 decoder's mode number.
 
-TRUNCATE and HASH or KEY partition growth pass the catalog's bound CHECK
+CREATE LIKE, TRUNCATE and HASH or KEY partition growth pass the catalog's bound CHECK
 and generated expressions to the internal CREATE. COPY carries inherited
 CHECK inputs by column ID as it builds the replacement. It rejects a rename
 or removal of a referenced column even if another clause adds a column with
 the old name. INPLACE RENAME also checks dependencies. CHANGE and DROP
-COLUMN require COPY.
+COLUMN require COPY. ALTER CHECK on SQL-only legacy metadata uses COPY to
+materialize the definitions and exceptions together. An explicit INPLACE
+request for that table requires COPY. A generated-only table rejects
+repartitioning before creating a replacement, since COPY needs a writable
+column projection.
 
 The replacement CREATE inherits the final COPY bindings. It matches CHECKs
 by constraint name and normalized predicate SQL, and generated expressions
@@ -93,6 +103,31 @@ redefinitions bind again and recompute stored values during COPY, including
 when the expression text is unchanged. The textual CREATE supplies
 enforcement and generated storage mode. Child partitions inherit the
 replacement table's bindings.
+
+### Share only owner-confirmed row grants
+
+The proxy uses the owner's lock result to admit a shared cache representative.
+The owner sets `Result.SharedRow` (field 12) for a successful single-row
+request whose resulting lock is shared and matches the exact key. Field 11
+is already used on main. A shared request that reenters an exclusive hold,
+or joins a covering range, stays in its transaction's owner ledger. Followers
+of an unshareable result acquire through the owner under their own contexts.
+
+Proxy handoff transfers the exact representative key before publishing the
+new representative. A failed RPC retains the existing handoff retry state.
+A cancelled or expired leader ends its pending generation and wakes followers.
+Live followers retry once via the owner with their own wait policies and
+deadlines. A cancelled follower exits through its own waiter. An unsuccessful
+generation is removed before another generation can be admitted. The owner
+remains responsible for existing and uncertain grants through normal unlock
+and remote cleanup.
+
+The proof adds a scalar to the successful result and uses the acquisition's
+existing key and lock mode under the owner mutex. There is no extra RPC on
+shareable acquisitions or cache hits. A follower of an unshareable or
+cancelled generation needs one ordinary owner acquisition. Two-service tests
+check X reentry and range release. A waiter-registration barrier exercises
+leader cancellation without relying on scheduler ordering.
 
 ### Refresh every tenant's stored view
 

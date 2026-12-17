@@ -51,17 +51,20 @@ func NewSetVar(a []*VarAssignmentExpr) *SetVar {
 // for variable = expr
 type VarAssignmentExpr struct {
 	NodeFormatter
-	System   bool
-	Global   bool
-	SetNames bool
-	Name     string
-	Value    Expr
-	Reserved Expr
+	System         bool
+	Global         bool
+	ExplicitSystem bool // SESSION, LOCAL or @@ syntax bypasses procedure locals.
+	SetNames       bool
+	Name           string
+	Value          Expr
+	Reserved       Expr
 }
 
 func (node *VarAssignmentExpr) Format(ctx *FmtCtx) {
 	if node.Global {
 		ctx.WriteString("global ")
+	} else if node.ExplicitSystem {
+		ctx.WriteString("session ")
 	}
 	ctx.WriteString(node.Name)
 	ctx.WriteString(" =")

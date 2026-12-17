@@ -17,6 +17,7 @@ package lockservice
 import (
 	"bytes"
 	"context"
+	"errors"
 	"sync"
 
 	"github.com/matrixorigin/matrixone/pkg/common/log"
@@ -38,6 +39,8 @@ type localLockTableProxy struct {
 		pendingRemoteHolders map[string][]byte // nil value means a pending last-holder unlock
 	}
 }
+
+var errProxyRetryAtOwner = moerr.NewInternalErrorNoCtx("retry shared lock at its owner")
 
 type proxyRoute uint8
 
@@ -89,8 +92,8 @@ func (lp *localLockTableProxy) lock(
 		keys := h.tableKeys[bind.Table]
 		switch {
 		case options.ExactRows:
-			// A cached row grant may cover a range at the owner. Restore must
-			// bypass the cache from its first request to guarantee exact rows.
+			// Restore must bypass the cache from its first request to
+			// obtain an individual grant and use the exact-row wait policy.
 			cb(pb.Result{}, moerr.NewNotSupported(ctx, "exact row locks after cached shared locks"))
 			return
 		case requiresOwner && options.Granularity == pb.Granularity_Range:
@@ -179,10 +182,16 @@ func (lp *localLockTableProxy) lock(
 			func(r pb.Result, e error) {
 				lp.mu.Lock()
 				defer lp.mu.Unlock()
-				if e == nil {
-					lp.mu.currentHolder[key] = v.txns[0].txnID
+				followerErr := e
+				if e == nil && r.SharedRow {
+					lp.mu.currentHolder[key] = txn.txnID
+				} else {
+					delete(lp.mu.holders, key)
+					if e == nil || ctx.Err() != nil || errors.Is(e, context.Canceled) || errors.Is(e, context.DeadlineExceeded) {
+						followerErr = errProxyRetryAtOwner
+					}
 				}
-				v.done(r, e, lp.logger)
+				v.done(r, e, followerErr, lp.logger)
 			})
 		return
 	}
@@ -194,6 +203,14 @@ func (lp *localLockTableProxy) lock(
 			lp.mu.Lock()
 			v.remove(txn)
 			lp.mu.Unlock()
+			if value.err == errProxyRetryAtOwner {
+				if err := ctx.Err(); err != nil {
+					cb(pb.Result{}, err)
+				} else {
+					lp.remote.lock(ctx, txn, rows, options, cb)
+				}
+				return
+			}
 			cb(pb.Result{}, value.err)
 			return
 		}
@@ -514,28 +531,26 @@ type sharedOps struct {
 
 func (s *sharedOps) done(
 	r pb.Result,
-	err error,
+	err, followerErr error,
 	logger *log.MOLogger,
 ) {
+	if moerr.IsLockTableBindChangedForFencedTxn(followerErr) {
+		// A fence applies to the leader's transaction.
+		followerErr = ErrLockTableBindChanged
+	}
 	for idx, cb := range s.cbs {
 		if idx == 0 && cb != nil {
 			cb(r, err)
 		} else if s.waiters[idx] != nil {
-			waiterErr := err
-			// A shared operation's leader may be fenced while other transactions
-			// remain valid. Only the leader can receive its terminal error.
-			if moerr.IsLockTableBindChangedForFencedTxn(waiterErr) {
-				waiterErr = ErrLockTableBindChanged
-			}
-			s.waiters[idx].notify(notifyValue{err: waiterErr}, logger)
+			s.waiters[idx].notify(notifyValue{err: followerErr}, logger)
 		}
 		s.cbs[idx] = nil
 		s.waiters[idx] = nil
 	}
-	if err != nil {
-		s.txns = s.txns[:0]
-		s.cbs = s.cbs[:0]
-		s.waiters = s.waiters[:0]
+	if followerErr != nil {
+		s.txns = nil
+		s.cbs = nil
+		s.waiters = nil
 	} else {
 		s.result = r
 	}

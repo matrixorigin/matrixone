@@ -19,7 +19,7 @@ SELECT UNCOMPRESS(COMPRESS('This is a very long string that should be compressed
 
 # Special characters
 SELECT UNCOMPRESS(COMPRESS('Hello@#$%^&*()')) AS special_chars;
-SELECT UNCOMPRESS(COMPRESS('MatrixOne数据库')) AS unicode_chars;
+SELECT HEX(UNCOMPRESS(COMPRESS('MatrixOne数据库'))) AS unicode_bytes;
 
 # NULL handling
 SELECT COMPRESS(NULL) AS null_input;

@@ -104,6 +104,13 @@ func constructCreateTableSQLWithFormat(
 	}, 0)
 	var checkDefs []string
 	if includeChecks {
+		if ctx != nil && len(tableDef.Checks) == 0 {
+			source := *tableDef
+			if err := RecoverLegacyChecks(ctx, &source); err != nil {
+				return "", nil, err
+			}
+			tableDef = &source
+		}
 		checkDefs = constructCheckDefs(tableDef)
 	}
 	var mongoEnvelope sqlmongodb.CreateSQLEnvelope
@@ -210,6 +217,9 @@ func constructCreateTableSQLWithFormat(
 				buf.WriteString(" NOT NULL")
 			}
 			generatedSQL := col.GeneratedCol.OriginString
+			if ctx != nil {
+				generatedSQL = recoverGeneratedColumnOrigin(ctx, tableDef, col)
+			}
 			if noBackslashEscapes && strings.Contains(generatedSQL, "\\") {
 				// Catalog origins use ordinary escaping; format the expression
 				// for the session parser without changing its stored AST.
@@ -923,6 +933,61 @@ func constructCreateTableSQLWithFormat(
 	return createStr, stmt, err
 }
 
+func formatGeneratedColumnExpr(expr tree.Expr, options ...tree.FmtCtxOption) string {
+	ctx := tree.NewFmtCtx(dialect.MYSQL, append([]tree.FmtCtxOption{tree.WithSingleQuoteString()}, options...)...)
+	ctx.PrintExpr(expr, expr, false)
+	return ctx.String()
+}
+
+func generatedColumnOriginRoundTrips(ctx context.Context, sql string, expected tree.Expr) bool {
+	// Parentheses prevent an unquoted name with spaces from being parsed
+	// as a shorter name followed by an implicit SELECT alias.
+	stmt, err := mysql.ParseOne(ctx, "select ("+sql+")", 1)
+	if err != nil {
+		return false
+	}
+	defer stmt.Free()
+	if expected == nil {
+		return true
+	}
+	reparsed := unwrapParenExpr(schemaSelectExpr(stmt))
+	return reparsed != nil && formatCheckConstraintExpr(reparsed, tree.WithNormalizedExprNames()) ==
+		formatCheckConstraintExpr(unwrapParenExpr(expected), tree.WithNormalizedExprNames())
+}
+
+// Recover quoting for released origins that cannot be parsed as expressions.
+// The bound expression is inherited independently.
+func recoverGeneratedColumnOrigin(ctx CompilerContext, tableDef *plan.TableDef, col *plan.ColDef) string {
+	origin := col.GeneratedCol.OriginString
+	if generatedColumnOriginRoundTrips(ctx.GetContext(), origin, nil) {
+		return origin
+	}
+	for _, mode := range mysql.ParserSQLModeCombinations() {
+		stmt, err := mysql.ParseOneWithSQLMode(ctx.GetContext(), tableDef.Createsql, ctx.GetLowerCaseTableNames(), mode)
+		if err != nil {
+			continue
+		}
+		create, ok := stmt.(*tree.CreateTable)
+		if ok {
+			for _, d := range create.Defs {
+				column, ok := d.(*tree.ColumnTableDef)
+				if !ok || column.Name.ColName() != col.Name {
+					continue
+				}
+				for _, attr := range column.Attributes {
+					if gen, ok := attr.(*tree.AttributeGeneratedAlways); ok && formatGeneratedColumnExpr(gen.Expr) == origin {
+						quoted := formatGeneratedColumnExpr(gen.Expr, tree.WithQuoteIdentifier())
+						stmt.Free()
+						return quoted
+					}
+				}
+			}
+		}
+		stmt.Free()
+	}
+	return origin
+}
+
 func indexIncludeColumnsToString(includedColumns []string, colNameToOriginName map[string]string) string {
 	if len(includedColumns) == 0 {
 		return ""
@@ -976,7 +1041,7 @@ func constructCheckDefs(tableDef *plan.TableDef) []string {
 		if check == nil || check.OriginSql == "" {
 			continue
 		}
-		clause := fmt.Sprintf("CONSTRAINT `%s` CHECK (%s)", formatStr(check.Name), check.OriginSql)
+		clause := fmt.Sprintf("CONSTRAINT %s CHECK (%s)", sqlquote.Ident(check.Name), check.OriginSql)
 		if !tableDef.CheckEnforced(check.Name) {
 			clause += " NOT ENFORCED"
 		}

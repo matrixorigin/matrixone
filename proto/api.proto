@@ -411,7 +411,8 @@ message SchemaExtra {
     // Fields 20-22 are already used on main.
     plan.EnumUnsupportedDefault enum_unsupported_default = 23;
     // Names of disabled CHECKs in checks. Old records enforce every CHECK.
-    repeated string not_enforced_checks = 24;
+    // Field 24 is used on main (copy_column_origins).
+    repeated string not_enforced_checks = 25;
 }
 
 // Int64Map mainly used in unit test

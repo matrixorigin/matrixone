@@ -19,6 +19,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/gob"
+	"fmt"
 	"testing"
 	"time"
 
@@ -695,5 +696,121 @@ func TestPreparedDoUsesPrepareDatabase(t *testing.T) {
 			require.Equal(t, "b", ses.GetDatabaseName())
 			require.Same(t, ec, ses.GetTxnCompileCtx().execCtx)
 		})
+	}
+}
+
+func TestMixedSetValidatesBeforeAutocommitOrGlobalPersistence(t *testing.T) {
+	for _, stmt := range []struct {
+		sql, failure string
+	}{
+		{"set session autocommit=1, global protected_databases=''", "active transaction"},
+		{"set global lock_wait_timeout=19, session autocommit=1", "active transaction"},
+		{"set session autocommit=1, global time_zone='+25:00'", "+25:00"},
+		{"set session autocommit=1, global clear_privilege_cache=1", errorSystemVariableIsSession()},
+	} {
+		for _, prep := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/prepared=%t", stmt.sql, prep), func(t *testing.T) {
+				attempts := 0
+				var commitFailure error
+				ses, wire := newScalarSQLTestSessionWithCommit(t, 61, func(context.Context) error {
+					if commitFailure != nil {
+						attempts++
+					}
+					return commitFailure
+				})
+				ses.SetTenantInfo(getDefaultAccount())
+				params := getPu(ses.GetService()).SV
+				params.SkipCheckPrivilege = true
+				bh := stubGlobalSysVarPersistence(t, sysVarSet{"lock_wait_timeout", int64(19)})
+				stubEmptyRoleRuleRows(bh, ses.GetTenantInfo())
+				ses.gSysVars.Set("lock_wait_timeout", int64(17))
+				ses.gSysVars.Set("protected_databases", "protected_example")
+				ses.gSysVars.Set("time_zone", "UTC")
+
+				sql := stmt.sql
+				if prep {
+					scalarSQL(t, ses, wire, "prepare mixed from "+quoteSQLStringLiteral(sql))
+					sql = "execute mixed"
+				}
+				scalarSQL(t, ses, wire, "set autocommit=0")
+				requireScalarText(t, scalarSQL(t, ses, wire, "select 1"), "1")
+				require.True(t, ses.GetTxnHandler().InActiveTxn())
+
+				commitFailure = moerr.NewTxnWriteConflict(t.Context(), "implicit commit")
+				_, err := scalarSQLRequest(t, ses, wire, COM_QUERY, []byte(sql))
+				commitFailure = nil
+				require.ErrorContains(t, err, stmt.failure)
+				require.Zero(t, attempts)
+				require.NotContains(t, bh.executedSQLs, getSqlForGetSysVarWithAccount(sysAccountID, "lock_wait_timeout"))
+				require.Equal(t, int64(17), ses.gSysVars.Get("lock_wait_timeout"))
+				require.Equal(t, "protected_example", ses.gSysVars.Get("protected_databases"))
+				require.Equal(t, "UTC", ses.gSysVars.Get("time_zone"))
+				requireScalarText(t, scalarSQL(t, ses, wire, "select @@autocommit"), "0")
+				scalarSQL(t, ses, wire, "rollback")
+			})
+		}
+	}
+}
+
+func TestSetGlobalDefaultsAndCanonicalTimeZone(t *testing.T) {
+	for _, prepared := range []bool{false, true} {
+		t.Run(fmt.Sprintf("prepared=%t", prepared), func(t *testing.T) {
+			ses, wire := newScalarSQLTestSession(t, 62)
+			ses.SetTenantInfo(getDefaultAccount())
+			getPu(ses.GetService()).SV.SkipCheckPrivilege = true
+			bh := stubGlobalSysVarPersistence(t,
+				sysVarSet{"time_zone", "UTC"}, sysVarSet{"lock_wait_timeout", int64(19)})
+			stubEmptyRoleRuleRows(bh, ses.GetTenantInfo())
+			ses.gSysVars.Set("time_zone", "+01:00")
+			ses.gSysVars.Set("lock_wait_timeout", int64(17))
+			run := func(sql string) {
+				t.Helper()
+				if prepared {
+					scalarSQL(t, ses, wire, "prepare staged from "+quoteSQLStringLiteral(sql))
+					sql = "execute staged"
+				}
+				scalarSQL(t, ses, wire, sql)
+			}
+			run("set global lock_wait_timeout=19, session lock_wait_timeout=default")
+			requireScalarText(t, scalarSQL(t, ses, wire, "select @@session.lock_wait_timeout"), "19")
+			run("set global time_zone='utc', session time_zone=default, @g=@@global.time_zone")
+			require.Same(t, time.UTC, ses.GetTimeZone())
+			want := "UTC/UTC/+01:00"
+			if prepared {
+				want = "UTC/UTC/UTC"
+			}
+			requireScalarText(t, scalarSQL(t, ses, wire, "select concat(@@global.time_zone,'/',@@session.time_zone,'/',@g)"), want)
+		})
+	}
+}
+
+func TestSetSQLModeANSIBitZeroRoundTrip(t *testing.T) {
+	ses, wire := newScalarSQLTestSession(t, 63)
+	scalarSQL(t, ses, wire, "set session sql_mode='ANSI'")
+	requireScalarText(t, scalarSQL(t, ses, wire, "select @@sql_mode"), "ANSI")
+	const modes = "ANSI,NO_UNSIGNED_SUBTRACTION"
+	scalarSQL(t, ses, wire, "prepare modes from "+quoteSQLStringLiteral("set session sql_mode='"+modes+"', @m=@@sql_mode"))
+	scalarSQL(t, ses, wire, "execute modes")
+	requireScalarText(t, scalarSQL(t, ses, wire, "select @m"), modes)
+	require.True(t, ses.sqlModeHasNoUnsignedSubtraction())
+	ses.gSysVars.Set("sql_mode", modes)
+	scalarSQL(t, ses, wire, "set session sql_mode=default")
+	requireScalarText(t, scalarSQL(t, ses, wire, "select @@sql_mode"), modes)
+}
+
+func TestSelectOptionsRejectedBeforeWritesOrPrepare(t *testing.T) {
+	ses, wire := newScalarSQLTestSession(t, 64)
+	for _, stmt := range []struct{ sql, failure string }{
+		{"insert into d select * from (select sql_calc_found_rows 1 as n) as subq", "SQL_CALC_FOUND_ROWS"},
+		{"insert into d select (select sql_calc_found_rows 1)", "SQL_CALC_FOUND_ROWS"},
+		{"insert into d select 1 union all select sql_calc_found_rows 2", "SQL_CALC_FOUND_ROWS"},
+		{"insert into d select all distinct 3", "ALL and DISTINCT"},
+		// DISTINCTROW is reserved but has no lexer token on this branch.
+		{"insert into d select all distinctrow 3", "syntax error at"},
+	} {
+		for _, sql := range []string{stmt.sql, "prepare bad from " + quoteSQLStringLiteral(stmt.sql)} {
+			_, err := scalarSQLRequest(t, ses, wire, COM_QUERY, []byte(sql))
+			require.ErrorContains(t, err, stmt.failure, sql)
+		}
 	}
 }

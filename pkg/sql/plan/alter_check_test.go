@@ -111,7 +111,7 @@ func TestRecoverLegacyDisabledChecks(t *testing.T) {
 		require.NoError(t, err)
 		source := built.GetDdl().GetCreateTable().GetTableDef()
 		source.Createsql = ddl
-		require.NoError(t, recoverLegacyChecks(mock.CurrentContext(), source))
+		require.NoError(t, RecoverLegacyChecks(mock.CurrentContext(), source))
 		require.Len(t, source.Checks, 1)
 		require.Empty(t, source.EnforcedChecks())
 		require.Len(t, source.NotEnforcedChecks(), 1)
@@ -450,6 +450,104 @@ func TestAlterCopyAddColumnInlineCheck(t *testing.T) {
 			row.Vecs[pos] = value
 			_, err = eval.Eval(proc, []*batch.Batch{row}, nil)
 			require.ErrorContains(t, err, "Check constraint '"+tc.checkName+"' is violated")
+		})
+	}
+}
+
+func TestAlterCopyChangeDependencies(t *testing.T) {
+	for _, tc := range []struct {
+		source, alter string
+	}{
+		{"x int, y int, g int as (x+1) stored", "change column x x int after y"},
+		{"e enum('a','b'), g varchar(8) as (e) stored", "change column e e enum('b','a')"},
+	} {
+		t.Run(tc.alter, func(t *testing.T) {
+			mock := NewMockOptimizer(false)
+			source, err := buildTestCreateTableStmt(mock, "create table dependency_t ("+tc.source+")")
+			require.NoError(t, err)
+			mock.ctxt.tables[source.Name] = source
+			mock.ctxt.objects[source.Name] = &plan.ObjectRef{SchemaName: "tpch", ObjName: source.Name}
+			_, err = buildSingleStmt(mock, t, "alter table dependency_t "+tc.alter+", algorithm=copy")
+			require.ErrorContains(t, err, "generated column")
+		})
+	}
+}
+
+func TestAlterCopyRejectsInlineCheckNameReuse(t *testing.T) {
+	for _, update := range []string{"rename column x to y", "change column x y int", "drop column x"} {
+		t.Run(update, func(t *testing.T) {
+			mock := NewMockOptimizer(false)
+			source, err := buildTestCreateTableStmt(mock, "create table identity_t (id int primary key)")
+			require.NoError(t, err)
+			mock.ctxt.tables[source.Name] = source
+			mock.ctxt.objects[source.Name] = &plan.ObjectRef{SchemaName: "tpch", ObjName: source.Name}
+
+			_, err = buildSingleStmt(mock, t, "alter table identity_t add column x int constraint pos check (x>0), "+
+				update+", add column x int, algorithm=copy")
+			require.ErrorContains(t, err, "CHECK constraint 'pos' depends on it")
+		})
+	}
+}
+
+func TestDDLReplayFindsLegacyInlineAndQuotedChecks(t *testing.T) {
+	for _, tc := range []struct {
+		ddl, name string
+		sqlOnly   bool
+	}{
+		{"create table replay_t (v int constraint positive check (v > 0))", "positive", true},
+		{"create table replay_t (v varchar(64), constraint `a'b` check (left(hex(compress(v)),10)='2800000072'))", "a'b", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mock := NewMockOptimizer(false)
+			source, err := buildTestCreateTableStmt(mock, tc.ddl)
+			require.NoError(t, err)
+			require.Len(t, source.Checks, 1)
+			source.Createsql = tc.ddl
+			mock.ctxt.tables[source.Name] = source
+			mock.ctxt.objects[source.Name] = &plan.ObjectRef{SchemaName: "tpch", ObjName: source.Name}
+			build := func(sql string) *plan.TableDef {
+				t.Helper()
+				stmt, err := mysql.ParseOne(t.Context(), sql, 1)
+				require.NoError(t, err)
+				defer stmt.Free()
+				create := stmt.(*tree.CreateTable)
+				create.InheritedChecks = tree.InheritedChecks(source)
+				p, err := BuildPlan(mock.CurrentContext(), create, false)
+				require.NoError(t, err)
+				return p.GetDdl().GetCreateTable().TableDef
+			}
+			want := source.Checks[0].Check
+			if tc.sqlOnly {
+				source.Checks = nil
+			} else {
+				require.NoError(t, visitPlanExprTree(want, func(node *plan.Expr) error {
+					if f := node.GetF().GetFunc(); f.GetObjName() == "compress" {
+						f.Obj = function.EncodeOverloadID(387, 0)
+					}
+					return nil
+				}))
+			}
+			// TRUNCATE renders SHOW CREATE before recreating the table.
+			ddl, stmt, err := ConstructCreateTableSQL(mock.CurrentContext(), source, nil, false, nil)
+			require.NoError(t, err)
+			defer stmt.Free()
+			alter, err := buildSingleStmt(mock, t, "alter table replay_t add column spare int, algorithm=copy")
+			require.NoError(t, err)
+			for _, replay := range []string{ddl, alter.GetDdl().GetAlterTable().CreateTmpTableSql} {
+				table := build(replay)
+				require.Len(t, table.Checks, 1)
+				require.Equal(t, tc.name, table.Checks[0].Name)
+				require.Equal(t, want, table.Checks[0].Check)
+			}
+			if tc.sqlOnly {
+				disabled, err := buildSingleStmt(mock, t, "alter table replay_t alter check positive not enforced")
+				require.NoError(t, err)
+				replacement := disabled.GetDdl().GetAlterTable().CopyTableDef
+				require.Len(t, replacement.Checks, 1)
+				require.False(t, replacement.CheckEnforced("positive"))
+				_, err = buildSingleStmt(mock, t, "alter table replay_t alter check positive not enforced, algorithm=inplace")
+				require.ErrorContains(t, err, "requires ALGORITHM=COPY")
+			}
 		})
 	}
 }

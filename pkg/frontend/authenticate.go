@@ -24,6 +24,7 @@ import (
 	"math"
 	"math/bits"
 	"path"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -12288,12 +12289,12 @@ func doRevokePrivilegeImplicitly(
 	return nil
 }
 
-func doSetGlobalSystemVariable(ctx context.Context, ses *Session, varName string, varValue interface{}) (err error) {
-	accountId := uint64(ses.GetTenantInfo().TenantID)
-	accountName := ses.GetTenantName()
-	varName = strings.ToLower(varName)
+func persistGlobalSysVars(ctx context.Context, ses *Session, assignments []globalSysVarAssignment) (err error) {
+	hasProtectedPolicy := slices.ContainsFunc(assignments, func(a globalSysVarAssignment) bool {
+		return a.name == ProtectedDatabases
+	})
 	var bh BackgroundExec
-	if varName == ProtectedDatabases {
+	if hasProtectedPolicy {
 		bh = ses.GetBackgroundExec(ctx, &BackgroundExecOption{forcePessimisticRC: true})
 	} else {
 		bh = ses.GetBackgroundExec(ctx)
@@ -12301,17 +12302,40 @@ func doSetGlobalSystemVariable(ctx context.Context, ses *Session, varName string
 	defer bh.Close()
 
 	if err = bh.Exec(ctx, "begin;"); err != nil {
-		return
+		return err
 	}
-	defer func() {
-		err = finishTxn(ctx, bh, err)
-	}()
-	if varName == ProtectedDatabases {
-		if err = lockAndValidateProtectedPolicy(ctx, ses, bh, varValue); err != nil {
+	defer func() { err = finishTxn(ctx, bh, err) }()
+
+	if hasProtectedPolicy {
+		previous, err := lockProtectedPolicyForUpdate(ctx, ses, bh)
+		if err != nil {
+			return err
+		}
+		for _, assignment := range assignments {
+			if assignment.name != ProtectedDatabases {
+				continue
+			}
+			raw, ok := assignment.value.(string)
+			if !ok {
+				return moerr.NewInternalError(ctx, "invalid protected database policy value")
+			}
+			if len(protectedDatabaseSetFromString(ses, raw)) == 0 && len(protectedDatabaseSetFromString(ses, previous)) != 0 {
+				return moerr.NewInternalError(ctx, "protected_databases cannot be cleared directly")
+			}
+			previous = raw
+		}
+	}
+	for _, assignment := range assignments {
+		if err := writeGlobalSysVar(ctx, ses, bh, assignment.name, assignment.value); err != nil {
 			return err
 		}
 	}
+	return nil
+}
 
+func writeGlobalSysVar(ctx context.Context, ses *Session, bh BackgroundExec, varName string, varValue any) (err error) {
+	accountId := uint64(ses.GetTenantInfo().TenantID)
+	accountName := ses.GetTenantName()
 	// check if var exists
 	sql := getSqlForGetSysVarWithAccount(accountId, varName)
 	bh.ClearExecResultSet()

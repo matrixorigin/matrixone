@@ -819,6 +819,8 @@ func (l *localLockTable) acquireRowLockLocked(c *lockContext) error {
 				if newHolder {
 					c.result.NewLockAdd = true
 				}
+				c.result.SharedRow = n == 1 && c.opts.Mode == pb.LockMode_Shared &&
+					lock.isShared() && lock.isLockRow() && bytes.Equal(key, row)
 				continue
 			}
 
@@ -835,6 +837,7 @@ func (l *localLockTable) acquireRowLockLocked(c *lockContext) error {
 			return err
 		}
 
+		c.result.SharedRow = n == 1 && c.opts.Mode == pb.LockMode_Shared
 		// lock added, need create new waiter next time
 		c.w = nil
 	}

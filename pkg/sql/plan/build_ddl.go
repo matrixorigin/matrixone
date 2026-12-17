@@ -768,37 +768,6 @@ func preserveIndexSessionVars(p *Plan, src *plan.TableDef) error {
 	return nil
 }
 
-// preserveChecksForCreateLike installs deep copies of the source table's
-// structured CHECK metadata after the LIKE table skeleton has been rebuilt.
-// OriginSql is formatted for the source table's creation SQL mode, so it must
-// not be reparsed in the LIKE session's mode.
-func preserveChecksForCreateLike(p *Plan, src *plan.TableDef) {
-	if p == nil || src == nil || len(src.Checks) == 0 {
-		return
-	}
-	ct := p.GetDdl().GetCreateTable()
-	if ct == nil || ct.GetTableDef() == nil {
-		return
-	}
-	dstChecks := make([]*plan.CheckDef, len(src.Checks))
-	for i, srcCheck := range src.Checks {
-		if srcCheck == nil {
-			continue
-		}
-		dstChecks[i] = &plan.CheckDef{
-			Name:      srcCheck.Name,
-			Check:     DeepCopyExpr(srcCheck.Check),
-			OriginSql: srcCheck.OriginSql,
-		}
-	}
-	ct.GetTableDef().Checks = dstChecks
-	for _, check := range dstChecks {
-		if check != nil {
-			ct.GetTableDef().SetCheckEnforced(check.Name, src.CheckEnforced(check.Name))
-		}
-	}
-}
-
 func bindLegacyChecks(
 	ctx CompilerContext,
 	tableDef *plan.TableDef,
@@ -877,11 +846,11 @@ func equalCheckDefs(left, right []*plan.CheckDef) bool {
 	return true
 }
 
-// recoverLegacyChecks rebuilds structured CHECK metadata for
+// RecoverLegacyChecks rebuilds structured CHECK metadata for
 // pre-upgrade tables, whose catalog rows contain only the original CREATE SQL.
 // The old catalog did not record the creating SQL mode, so recovery must not
 // silently choose between two valid but semantically different parses.
-func recoverLegacyChecks(ctx CompilerContext, tableDef *plan.TableDef) error {
+func RecoverLegacyChecks(ctx CompilerContext, tableDef *plan.TableDef) error {
 	if tableDef == nil || len(tableDef.Checks) > 0 || tableDef.Createsql == "" ||
 		(tableDef.TableType == catalog.SystemExternalRel || tableDef.TableType == catalog.SystemViewRel) ||
 		!strings.Contains(strings.ToUpper(tableDef.Createsql), "CHECK") {
@@ -932,6 +901,9 @@ func recoverLegacyChecks(ctx CompilerContext, tableDef *plan.TableDef) error {
 		)
 	case successfulModes > 0:
 		tableDef.Checks = canonicalChecks
+		if len(notEnforced) != 0 {
+			tableDef.Props = slices.Clone(tableDef.Props)
+		}
 		for _, name := range notEnforced {
 			tableDef.SetCheckEnforced(name, false)
 		}
@@ -982,11 +954,11 @@ func buildCreateTable(
 		if tableDef == nil {
 			return nil, moerr.NewNoSuchTable(ctx.GetContext(), dbName, tblName)
 		}
-		hadStructuredChecks := len(tableDef.Checks) > 0
-		if err := recoverLegacyChecks(ctx, tableDef); err != nil {
+		source := *tableDef
+		tableDef = &source
+		if err := RecoverLegacyChecks(ctx, tableDef); err != nil {
 			return nil, err
 		}
-		recoveredLegacyChecks := !hadStructuredChecks && len(tableDef.Checks) > 0
 		if len(tableDef.Checks) > 0 {
 			if err := requireCheckConstraintProtocol(ctx.GetContext(), ctx.GetProcess()); err != nil {
 				return nil, err
@@ -1011,16 +983,15 @@ func buildCreateTable(
 		}
 		tableDef.IsTemporary = stmt.Temporary
 
-		// CHECK expressions are stored in source-session SQL syntax. Exclude them
-		// from the temporary SQL skeleton because the rewrite parser uses the
-		// ordinary SQL mode, then restore the structured metadata below.
+		// Include canonical CHECK SQL in the replacement, including the replay
+		// SQL later used to build and grow child partitions.
 		_, newStmt, err := constructCreateTableSQL(
 			ctx,
 			tableDef,
 			snapshot,
 			true,
 			cloneStmt,
-			recoveredLegacyChecks,
+			true,
 		)
 		if err != nil {
 			return nil, err
@@ -1033,6 +1004,8 @@ func buildCreateTable(
 			stmtLike.IfNotExists = stmt.IfNotExists
 			stmtLike.InheritedEnumSetTypes = tree.InheritedEnumSetTypes(tableDef)
 			stmtLike.InheritedDefaults = tree.InheritedDefaults(tableDef)
+			stmtLike.InheritedChecks = tree.InheritedChecks(tableDef)
+			stmtLike.InheritedGenerated = tree.InheritedGenerated(tableDef)
 			p, err := buildCreateTable(ctx, stmtLike, nil, isPrepareStmt)
 			if err != nil {
 				return nil, err
@@ -1047,7 +1020,6 @@ func buildCreateTable(
 			if err := preserveIndexSessionVars(p, tableDef); err != nil {
 				return nil, err
 			}
-			preserveChecksForCreateLike(p, tableDef)
 			return p, nil
 		}
 
@@ -4876,7 +4848,7 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext) (*Plan, 
 			}
 
 			if col.Name != opt.NewColumnName.ColName() {
-				if err := recoverLegacyChecks(ctx, alterTable.CopyTableDef); err != nil {
+				if err := RecoverLegacyChecks(ctx, alterTable.CopyTableDef); err != nil {
 					return nil, err
 				}
 				for _, check := range alterTable.CopyTableDef.Checks {

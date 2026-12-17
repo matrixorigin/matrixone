@@ -197,7 +197,7 @@ func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext) (*Plan, er
 
 	// Recover SQL-only CHECKs before mapping references to the replacement.
 	source := *tableDef
-	if err := recoverLegacyChecks(cctx, &source); err != nil {
+	if err := RecoverLegacyChecks(cctx, &source); err != nil {
 		return nil, err
 	}
 	tableDef = &source
@@ -476,7 +476,17 @@ type AlterTableContext struct {
 	// key oldColId -> new ColDef
 	changColDefMap     map[uint64]*ColDef
 	redefinedGenerated map[uint64]bool
-	UpdateSqls         []string
+	// An inline CHECK can reference only its own column. Guard removal or
+	// rename before a later ADD can reuse that name.
+	inlineChecks map[string]*plan.CheckDef
+	UpdateSqls   []string
+}
+
+func (alter *AlterTableContext) checkInlineCheckDependency(ctx context.Context, col *ColDef) error {
+	if check := alter.inlineChecks[col.Name]; check != nil {
+		return checkColumnDependencyError(ctx, col, check)
+	}
+	return nil
 }
 
 func (ctx *AlterTableContext) recordGeneratedRedefinition(col *ColDef) {
@@ -733,7 +743,9 @@ Loop:
 			}
 		case *tree.AlterOptionAlterCheck:
 			algorithm = plan.AlterTable_INPLACE
-			if option.Enforce {
+			if option.Enforce || (len(tableDef.GetChecks()) == 0 && containsKeywordOutsideQuotes(tableDef.GetCreatesql(), "CHECK")) {
+				// Legacy SQL-only predicates must be materialized together
+				// with the enforcement exceptions.
 				algorithm = plan.AlterTable_COPY
 			}
 		case *tree.AlterOptionAlterIndex:

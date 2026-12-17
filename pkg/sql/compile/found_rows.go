@@ -21,23 +21,8 @@ import (
 )
 
 func statementHasSQLCalcFoundRows(stmt tree.Statement) bool {
-	selectStmt, ok := stmt.(*tree.Select)
-	if !ok || selectStmt == nil {
-		return false
-	}
-	for selectStmt != nil {
-		switch body := selectStmt.Select.(type) {
-		case *tree.SelectClause:
-			return body.Option&tree.QuerySpecOptionSqlCalcFoundRows != 0
-		case *tree.ParenSelect:
-			selectStmt = body.Select
-		case *tree.UnionClause:
-			return selectStatementHasSQLCalcFoundRows(body.Left)
-		default:
-			return false
-		}
-	}
-	return false
+	selectStmt, _ := stmt.(tree.SelectStatement)
+	return selectStatementHasSQLCalcFoundRows(selectStmt)
 }
 
 func statementHasSQLCalcFoundRowsPagination(stmt tree.Statement) bool {
@@ -63,19 +48,8 @@ func statementHasSQLCalcFoundRowsPagination(stmt tree.Statement) bool {
 }
 
 func selectStatementHasSQLCalcFoundRows(stmt tree.SelectStatement) bool {
-	switch stmt := stmt.(type) {
-	case *tree.SelectClause:
-		// The parser stores an unparenthesized UNION term as a bare clause.
-		return stmt != nil && stmt.Option&tree.QuerySpecOptionSqlCalcFoundRows != 0
-	case *tree.UnionClause:
-		return stmt != nil && selectStatementHasSQLCalcFoundRows(stmt.Left)
-	case *tree.Select:
-		return statementHasSQLCalcFoundRows(stmt)
-	case *tree.ParenSelect:
-		return statementHasSQLCalcFoundRows(stmt.Select)
-	default:
-		return false
-	}
+	clause := tree.LeftmostSelectClause(stmt)
+	return clause != nil && clause.Option&tree.QuerySpecOptionSqlCalcFoundRows != 0
 }
 
 func (c *Compile) canUseLiteralLimitZeroFastPath(node *plan.Node) bool {

@@ -177,11 +177,17 @@ func (interpreter *Interpreter) executeSQL(stmt tree.Statement) (SpStatus, error
 	interpreter.bh.ClearExecResultSet()
 	interpreter.ctx = interpreter.storedProcedureContext()
 	var err error
-	if _, ok := stmt.(*tree.PrepareString); ok && interpreter.procedure != nil {
-		// The embedded SQL is raw text, not a formatted procedure AST.
+	_, prepareString := stmt.(*tree.PrepareString)
+	switch stmt.(type) {
+	case *tree.SetVar, *tree.Do:
+		// Retain the namespaces of assignment targets.
 		err = interpreter.bh.ExecStmt(interpreter.ctx, stmt)
-	} else {
-		err = interpreter.execFormattedSQL(interpreter.GetStatementString(stmt))
+	default:
+		if prepareString && interpreter.procedure != nil {
+			err = interpreter.bh.ExecStmt(interpreter.ctx, stmt)
+		} else {
+			err = interpreter.execFormattedSQL(interpreter.GetStatementString(stmt))
+		}
 	}
 	if err != nil {
 		return SpNotOk, err
@@ -683,8 +689,13 @@ func (interpreter *Interpreter) interpret(stmt tree.Statement) (SpStatus, error)
 			value     any
 		}
 		var pending []userAssignment
+		var sysAssignments []*tree.VarAssignmentExpr
 		for _, assign := range st.Assignments {
 			name := assign.Name
+			if assign.ExplicitSystem || assign.Global || assign.SetNames {
+				sysAssignments = append(sysAssignments, assign)
+				continue
+			}
 
 			// Keep user variables at their pre-SET values until evaluation succeeds.
 			if !assign.System {
@@ -707,6 +718,11 @@ func (interpreter *Interpreter) interpret(stmt tree.Statement) (SpStatus, error)
 				return SpNotOk, err
 			}
 			if err := interpreter.SetSpVar(name, value); err != nil {
+				return SpNotOk, err
+			}
+		}
+		if len(sysAssignments) != 0 {
+			if _, err := interpreter.executeSQL(tree.NewSetVar(sysAssignments)); err != nil {
 				return SpNotOk, err
 			}
 		}

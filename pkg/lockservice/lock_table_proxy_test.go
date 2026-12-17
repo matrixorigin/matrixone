@@ -68,7 +68,7 @@ func (t *blockingProxyLockTable) lock(
 	}
 	select {
 	case <-t.release:
-		cb(pb.Result{}, t.err)
+		cb(pb.Result{SharedRow: t.err == nil}, t.err)
 	case <-ctx.Done():
 		cb(pb.Result{}, ctx.Err())
 	}
@@ -1712,4 +1712,147 @@ func TestHandoffRechecksRowsAfterDirectAcquire(t *testing.T) {
 			checkLock(t, local, row, [][]byte{target}, nil, nil)
 		}
 	})
+}
+
+func TestProxyExclusiveReentryDoesNotShare(t *testing.T) {
+	const table = uint64(25)
+	runLockServiceTests(t, []string{"owner", "client"}, func(_ *lockTableAllocator, ss []*service) {
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+		owner, client := ss[0], ss[1]
+		client.cfg.EnableRemoteLocalProxy = true
+		rows := [][]byte{{1}}
+		seed, leader, follower := newTestTxnID(1), newTestTxnID(2), newTestTxnID(3)
+		exclusive := newTestRowExclusiveOptions()
+		shared := newTestRowSharedOptions()
+		shared.Policy = pb.WaitPolicy_FastFail
+
+		_, err := owner.Lock(ctx, table, rows, seed, shared)
+		require.NoError(t, err)
+		defer func() { require.NoError(t, owner.Unlock(t.Context(), seed, timestamp.Timestamp{})) }()
+		require.NoError(t, owner.Unlock(ctx, seed, timestamp.Timestamp{}))
+
+		_, err = client.Lock(ctx, table, rows, leader, exclusive)
+		require.NoError(t, err)
+		defer func() { require.NoError(t, client.Unlock(t.Context(), leader, timestamp.Timestamp{})) }()
+		_, err = client.Lock(ctx, table, rows, leader, shared)
+		require.NoError(t, err)
+		defer func() { require.NoError(t, client.Unlock(t.Context(), follower, timestamp.Timestamp{})) }()
+		_, err = client.Lock(ctx, table, rows, follower, shared)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrLockConflict), "%v", err)
+
+		require.NoError(t, client.Unlock(ctx, leader, timestamp.Timestamp{}))
+		_, err = client.Lock(ctx, table, rows, follower, shared)
+		require.NoError(t, err)
+	})
+}
+
+func TestProxyCoveringRangeRetainsSecondReader(t *testing.T) {
+	const table = uint64(26)
+	runLockServiceTests(t, []string{"owner", "client"}, func(_ *lockTableAllocator, ss []*service) {
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+		owner, client := ss[0], ss[1]
+		client.cfg.EnableRemoteLocalProxy = true
+		rangeReader, first, second, writer := newTestTxnID(1), newTestTxnID(2), newTestTxnID(3), newTestTxnID(4)
+		point := [][]byte{{1}}
+		shared := newTestRowSharedOptions()
+		sharedRange := shared
+		sharedRange.Granularity = pb.Granularity_Range
+		exclusive := newTestRowExclusiveOptions()
+		exclusive.Policy = pb.WaitPolicy_FastFail
+
+		_, err := owner.Lock(ctx, table, [][]byte{{0}, {3}}, rangeReader, sharedRange)
+		require.NoError(t, err)
+		defer func() { require.NoError(t, owner.Unlock(t.Context(), rangeReader, timestamp.Timestamp{})) }()
+		_, err = client.Lock(ctx, table, point, first, shared)
+		require.NoError(t, err)
+		defer func() { require.NoError(t, client.Unlock(t.Context(), first, timestamp.Timestamp{})) }()
+		_, err = client.Lock(ctx, table, point, second, shared)
+		require.NoError(t, err)
+		defer func() { require.NoError(t, client.Unlock(t.Context(), second, timestamp.Timestamp{})) }()
+
+		require.NoError(t, client.Unlock(ctx, first, timestamp.Timestamp{}))
+		require.NoError(t, owner.Unlock(ctx, rangeReader, timestamp.Timestamp{}))
+		defer func() { require.NoError(t, owner.Unlock(t.Context(), writer, timestamp.Timestamp{})) }()
+		_, err = owner.Lock(ctx, table, point, writer, exclusive)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrLockConflict), "%v", err)
+		require.NoError(t, client.Unlock(ctx, second, timestamp.Timestamp{}))
+		_, err = owner.Lock(ctx, table, point, writer, exclusive)
+		require.NoError(t, err)
+	})
+}
+
+type retryProxyLockTable struct {
+	*blockingProxyLockTable
+	attempts  atomic.Int32
+	leaderErr error
+}
+
+func (r *retryProxyLockTable) lock(ctx context.Context, _ *activeTxn, _ [][]byte, _ LockOptions, cb func(pb.Result, error)) {
+	if r.attempts.Add(1) == 1 {
+		close(r.started)
+		<-ctx.Done()
+		cb(pb.Result{}, r.leaderErr)
+		return
+	}
+	cb(pb.Result{SharedRow: true}, ctx.Err())
+}
+
+func TestProxyCancelledLeaderRetriesLiveFollower(t *testing.T) {
+	for _, leaderErr := range []error{context.Canceled, context.DeadlineExceeded} {
+		t.Run(leaderErr.Error(), func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			leaderCtx, cancelLeader := context.WithCancel(ctx)
+			defer cancelLeader()
+			remote := &retryProxyLockTable{
+				blockingProxyLockTable: &blockingProxyLockTable{
+					bind:    pb.LockTable{ServiceID: "remote", Table: 1, Valid: true, Version: 1},
+					started: make(chan struct{}),
+				},
+				leaderErr: leaderErr,
+			}
+			proxy := newLockTableProxy("local", remote, getLogger("")).(*localLockTableProxy)
+			rows := [][]byte{[]byte("row")}
+			opts := LockOptions{LockOptions: newTestRowSharedOptions()}
+			first := newActiveTxn([]byte("first"), "first", newFixedSlicePool(4), "")
+			second := newActiveTxn([]byte("second"), "second", newFixedSlicePool(4), "")
+			firstDone := make(chan error, 1)
+			secondDone := make(chan error, 1)
+			lock := func(ctx context.Context, txn *activeTxn, done chan<- error) {
+				txn.Lock()
+				defer txn.Unlock()
+				proxy.lock(ctx, txn, rows, opts, func(_ pb.Result, err error) { done <- err })
+			}
+			go lock(leaderCtx, first, firstDone)
+			select {
+			case <-remote.started:
+			case <-ctx.Done():
+				t.Fatal("leader did not enter owner acquisition")
+			}
+			go lock(ctx, second, secondDone)
+			require.Eventually(t, func() bool {
+				proxy.mu.Lock()
+				defer proxy.mu.Unlock()
+				ops := proxy.mu.holders[string(rows[0])]
+				return ops != nil && len(ops.txns) == 2 && ops.waiters[1] != nil
+			}, time.Second, time.Millisecond)
+			cancelLeader()
+			select {
+			case err := <-firstDone:
+				require.ErrorIs(t, err, leaderErr)
+			case <-ctx.Done():
+				t.Fatal("leader did not finish")
+			}
+			select {
+			case err := <-secondDone:
+				require.NoError(t, err)
+			case <-ctx.Done():
+				t.Fatal("follower did not finish")
+			}
+			require.Equal(t, int32(2), remote.attempts.Load())
+			require.NoError(t, ctx.Err())
+		})
+	}
 }

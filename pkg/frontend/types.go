@@ -1469,7 +1469,7 @@ func (ses *Session) SetGlobalSysVar(ctx context.Context, name string, val interf
 	if err != nil {
 		return err
 	}
-	return ses.applyGlobalSysVar(ctx, name, value)
+	return ses.applyGlobalSysVars(ctx, []globalSysVarAssignment{{name: name, value: value}})
 }
 
 func (ses *Session) prepareGlobalSysVar(ctx context.Context, name string, val any) (any, error) {
@@ -1517,15 +1517,33 @@ func (ses *Session) prepareGlobalSysVar(ctx context.Context, name string, val an
 		}
 	}
 
+	if name == "time_zone" {
+		canonical, _, err := resolveTimeZone(ctx, val)
+		return canonical, err
+	}
+
 	return val, nil
 }
 
-func (ses *Session) applyGlobalSysVar(ctx context.Context, name string, val any) error {
-	// Save to the table before publishing the global value.
-	if err := doSetGlobalSystemVariable(ctx, ses, name, val); err != nil {
+type globalSysVarAssignment struct {
+	name  string
+	value any
+}
+
+func (ses *Session) applyGlobalSysVars(ctx context.Context, assignments []globalSysVarAssignment) error {
+	if len(assignments) == 0 {
+		return nil
+	}
+	if err := persistGlobalSysVars(ctx, ses, assignments); err != nil {
 		return err
 	}
-	ses.gSysVars.Set(name, val)
+	vars := ses.gSysVars
+	vars.mu.Lock()
+	defer vars.mu.Unlock()
+	for _, assignment := range assignments {
+		vars.mp[assignment.name] = assignment.value
+	}
+	vars.mutationGeneration++
 	return nil
 }
 

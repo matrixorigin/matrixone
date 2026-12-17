@@ -89,3 +89,38 @@ func TestPeriodInvalidAndMaskedRows(t *testing.T) {
 		})
 	}
 }
+
+func TestReleasedPeriodOverloads(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	i64 := types.T_int64.ToType()
+	for _, tc := range []struct {
+		name              string
+		id                int32
+		right, freshValue int64
+	}{
+		{"period_add", 375, 0, 200001},
+		{"period_diff", 376, 200001, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			left := testutil.MakeInt64Vector([]int64{1}, nil, proc.Mp())
+			defer left.Free(proc.Mp())
+			right := testutil.MakeInt64Vector([]int64{tc.right}, nil, proc.Mp())
+			defer right.Free(proc.Mp())
+			args := []*vector.Vector{left, right}
+			legacy, err := RunFunctionDirectly(proc, EncodeOverloadID(tc.id, 0), args, 1)
+			require.NoError(t, err)
+			defer legacy.Free(proc.Mp())
+			require.True(t, legacy.IsNull(0))
+
+			overload, err := GetFunctionByName(t.Context(), tc.name, []types.Type{i64, i64})
+			require.NoError(t, err)
+			require.Equal(t, EncodeOverloadID(tc.id, 7), overload.GetEncodedOverloadID())
+			fresh, err := RunFunctionDirectly(proc, overload.GetEncodedOverloadID(), args, 1)
+			require.NoError(t, err)
+			defer fresh.Free(proc.Mp())
+			require.False(t, fresh.IsNull(0))
+			require.Equal(t, tc.freshValue, vector.MustFixedColNoTypeCheck[int64](fresh)[0])
+		})
+	}
+}

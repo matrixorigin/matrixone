@@ -1023,7 +1023,7 @@ func handleCmdFieldList(ses FeSession, execCtx *ExecCtx, icfl *InternalCmdFieldL
 	return err
 }
 
-// Only the scalar SELECTs in one prepared SET can see these assignments.
+// Scalar SELECTs in prepared SET can read earlier staged assignments.
 type setVariableOverlay struct {
 	user    map[string]*UserDefinedVar
 	session map[string]any
@@ -1056,11 +1056,15 @@ func doSetVar(
 	// expressions read earlier assignments through a statement-local overlay.
 	values := make([]setValue, len(assignments))
 	var staged *setVariableOverlay
-	if preparedExpression && len(assignments) > 1 {
+	var stagedGlobals map[string]any
+	if len(assignments) > 1 {
+		stagedGlobals = make(map[string]any)
+	}
+	if preparedExpression && stagedGlobals != nil {
 		staged = &setVariableOverlay{
 			user:    make(map[string]*UserDefinedVar),
 			session: make(map[string]any),
-			global:  make(map[string]any),
+			global:  stagedGlobals,
 		}
 		previous := execCtx.setVariables
 		execCtx.setVariables = staged
@@ -1070,7 +1074,7 @@ func doSetVar(
 		_, useDefault := assign.Value.(*tree.DefaultVal)
 		pending.useDefault = useDefault
 		if assign.SetNames {
-			charset, collation, useDefault, err := resolveSetNamesAssignment(ses, execCtx.reqCtx, assign, useDefault)
+			charset, collation, useDefault, err := resolveSetNamesAssignment(ses, execCtx.reqCtx, assign, useDefault, stagedGlobals)
 			if err != nil {
 				return err
 			}
@@ -1088,9 +1092,7 @@ func doSetVar(
 			pending.value = def.Default
 			if !assign.Global && def.Scope == ScopeBoth {
 				var found bool
-				if staged != nil {
-					pending.value, found = staged.global[name]
-				}
+				pending.value, found = stagedGlobals[name]
 				if !found {
 					pending.value, err = ses.sessionSysVarDefault(execCtx.reqCtx, name)
 				}
@@ -1104,22 +1106,29 @@ func doSetVar(
 		if assign.System {
 			name := canonicalSystemVariableName(assign.Name)
 			if assign.Global {
-				if name != "clear_privilege_cache" {
-					if err := doCheckRole(execCtx.reqCtx, ses); err != nil {
-						return err
-					}
-					pending.value, err = ses.prepareGlobalSysVar(execCtx.reqCtx, name, pending.value)
+				if err := doCheckRole(execCtx.reqCtx, ses); err != nil {
+					return err
 				}
+				pending.value, err = ses.prepareGlobalSysVar(execCtx.reqCtx, name, pending.value)
 			} else {
 				pending.session, err = ses.prepareSessionSysVar(execCtx.reqCtx, name, pending.value)
 			}
 		}
 		return err
 	}
+	var globals []globalSysVarAssignment
 	for i, assign := range assignments {
 		pending := &values[i]
 		if err := evaluate(assign, pending); err != nil {
 			return err
+		}
+		if assign.System && assign.Global {
+			name := canonicalSystemVariableName(assign.Name)
+			globals = append(globals, globalSysVarAssignment{name: name, value: pending.value})
+			if stagedGlobals != nil {
+				stagedGlobals[name] = pending.value
+			}
+			continue
 		}
 		if staged == nil {
 			continue
@@ -1132,13 +1141,7 @@ func doSetVar(
 			staged.session["collation_connection"] = pending.collation
 		case assign.System:
 			name := canonicalSystemVariableName(assign.Name)
-			if assign.Global {
-				if name != "clear_privilege_cache" {
-					staged.global[name] = pending.value
-				}
-			} else {
-				staged.session[name] = pending.session.value
-			}
+			staged.session[name] = pending.session.value
 		default:
 			name := sqlcompat.ToLower(assign.Name)
 			previous := staged.user[name]
@@ -1152,24 +1155,15 @@ func doSetVar(
 			staged.user[name] = newUserDefinedVar(pending.value, sql, pending.userType, previous)
 		}
 	}
-	// Global persistence and the implicit commit can fail. Execute them
-	// in assignment order while all connection-local values are still staged.
-	var autocommit, autocommitSeen, autocommitChanged, committed bool
-	var pkCheckByDN *int8
+	// Plan the first autocommit transition before making either transaction
+	// durable. A catalog commit cannot be atomic with a separate active txn.
+	var autocommit, autocommitSeen, autocommitChanged, enableAutocommit, commit bool
+	var pkCheckByDN, commitPKCheck *int8
 	for i, assign := range assignments {
-		if !assign.System || assign.SetNames {
+		if !assign.System || assign.Global || assign.SetNames {
 			continue
 		}
 		name := canonicalSystemVariableName(assign.Name)
-		if assign.Global {
-			if name != "clear_privilege_cache" {
-				if err := ses.applyGlobalSysVar(execCtx.reqCtx, name, values[i].value); err != nil {
-					return err
-				}
-				applySetSystemVariableEffects(ses, execCtx, name, ses.GetGlobalSysVars())
-			}
-			continue
-		}
 		if name == "mo_pk_check_by_dn" {
 			value := values[i].session.value.(int8)
 			pkCheckByDN = &value
@@ -1187,14 +1181,34 @@ func doSetVar(
 			autocommitSeen = true
 		}
 		next := SystemVariableBoolType{}.IsTrue(values[i].session.value)
-		if !autocommit && next && !committed {
-			if err := ses.GetTxnHandler().commitForSetAutocommit(execCtx, pkCheckByDN); err != nil {
-				return err
-			}
-			committed = true
+		enableAutocommit = enableAutocommit || next
+		if !autocommit && next && !commit {
+			commit = true
+			commitPKCheck = pkCheckByDN
 		}
 		autocommitChanged = autocommitChanged || autocommit != next
 		autocommit = next
+	}
+
+	handler := ses.GetTxnHandler()
+	if len(globals) > 0 && enableAutocommit && handler.InActiveTxn() {
+		if handler.InMultiStmtTransactionMode() {
+			return moerr.NewInvalidInput(execCtx.reqCtx, "SET GLOBAL cannot be combined with enabling autocommit in an active transaction")
+		}
+		// Complete the statement's own transaction before publishing GLOBALs.
+		// Its commit can fail even when autocommit was already on.
+		commit = true
+	}
+	if commit {
+		if err := handler.commitForSetAutocommit(execCtx, commitPKCheck); err != nil {
+			return err
+		}
+	}
+	if err := ses.applyGlobalSysVars(execCtx.reqCtx, globals); err != nil {
+		return err
+	}
+	for _, assignment := range globals {
+		applySetSystemVariableEffects(ses, execCtx, assignment.name, ses.GetGlobalSysVars())
 	}
 	if autocommitChanged {
 		ses.GetTxnHandler().initAutocommit(autocommit)
@@ -1223,12 +1237,16 @@ func doSetVar(
 	return nil
 }
 
-func resolveSetNamesAssignment(ses *Session, ctx context.Context, assign *tree.VarAssignmentExpr, useDefault bool) (string, string, bool, error) {
+func resolveSetNamesAssignment(ses *Session, ctx context.Context, assign *tree.VarAssignmentExpr, useDefault bool, stagedGlobals map[string]any) (string, string, bool, error) {
 	var charset string
 	if useDefault {
-		value, err := ses.sessionSysVarDefault(ctx, "character_set_client")
-		if err != nil {
-			return "", "", false, err
+		value, staged := stagedGlobals["character_set_client"]
+		if !staged {
+			var err error
+			value, err = ses.sessionSysVarDefault(ctx, "character_set_client")
+			if err != nil {
+				return "", "", false, err
+			}
 		}
 		charset, _ = value.(string)
 	} else {

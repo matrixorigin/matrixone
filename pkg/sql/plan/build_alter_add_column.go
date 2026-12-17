@@ -94,6 +94,13 @@ func AddColumn(
 		if err := appendCheckDef(ctx, tableDef, check.Name, check.Expr, slices.Index(tableDef.Cols, newCol), check.Enforced, nil); err != nil {
 			return err
 		}
+		bound := tableDef.Checks[len(tableDef.Checks)-1]
+		if exprReferencesColumn(bound.Check, newCol.Name, tableDef.Cols) {
+			if alterCtx.inlineChecks == nil {
+				alterCtx.inlineChecks = make(map[string]*plan.CheckDef)
+			}
+			alterCtx.inlineChecks[newCol.Name] = bound
+		}
 	}
 
 	if !newCol.Default.NullAbility && len(newCol.Default.OriginString) == 0 {
@@ -406,6 +413,10 @@ func DropColumn(
 	column := FindColumn(tableDef.Cols, colName)
 	if column == nil || column.Hidden {
 		return moerr.NewErrCantDropFieldOrKey(ctx.GetContext(), colName)
+	}
+
+	if err := alterCtx.checkInlineCheckDependency(ctx.GetContext(), column); err != nil {
+		return err
 	}
 
 	// We only support dropping column with single-value none Primary Key index covered now.

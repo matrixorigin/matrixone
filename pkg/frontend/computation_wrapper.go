@@ -358,30 +358,37 @@ func (cwft *TxnComputationWrapper) Compile(any any, fill func(*batch.Batch, *per
 		}
 	}
 
+	var authSession *Session
 	if foregroundTenant {
-		// the content of prepare sql don't need to authenticate when execute stmt
-		if !execCtx.input.isBinaryProtExecute {
-			var authStats statistic.StatsArray
-			if cwft.publishedView != nil {
-				authStats, err = cwft.publishedView.authorize(execCtx.reqCtx, cwft.ses.(*Session), cwft.stmt, cwft.plan)
-			} else {
-				authStats, err = authenticateCanExecuteStatementAndPlan(execCtx.reqCtx, cwft.ses.(*Session), cwft.stmt, cwft.plan)
-			}
-			if err != nil {
-				return nil, err
-			}
-			// record permission statistics.
-			stats.PermissionAuth.Add(&authStats)
-		}
+		authSession = cwft.ses.(*Session)
+	} else if execCtx.input.isSetExpression {
+		authSession = upstreamUserSession(cwft.ses)
 	}
-
-	if !cwft.ses.IsBackgroundSession() && !isPreparedExecution {
-		cwft.ses.SetPlan(cwft.plan)
-		authStats, err := checkResultQueryPrivilege(cwft.proc, cwft.plan, execCtx.reqCtx, cwft.ses.GetService(), cwft.ses.(*Session))
+	if authSession != nil && authSession.GetTenantInfo() != nil && !execCtx.input.isBinaryProtExecute {
+		var authStats statistic.StatsArray
+		if cwft.publishedView != nil {
+			authStats, err = cwft.publishedView.authorize(execCtx.reqCtx, authSession, cwft.stmt, cwft.plan)
+		} else {
+			authStats, err = authenticateCanExecuteStatementAndPlan(execCtx.reqCtx, authSession, cwft.stmt, cwft.plan)
+		}
 		if err != nil {
 			return nil, err
 		}
 		stats.PermissionAuth.Add(&authStats)
+	}
+
+	if !isPreparedExecution {
+		if !cwft.ses.IsBackgroundSession() {
+			cwft.ses.SetPlan(cwft.plan)
+			authSession = cwft.ses.(*Session)
+		}
+		if authSession != nil {
+			authStats, err := checkResultQueryPrivilege(cwft.proc, cwft.plan, execCtx.reqCtx, cwft.ses.GetService(), authSession)
+			if err != nil {
+				return nil, err
+			}
+			stats.PermissionAuth.Add(&authStats)
+		}
 	}
 
 	if isPreparedExecution {
@@ -1074,7 +1081,7 @@ func initExecuteStmtParamWithResolverInSession(
 		if len(execPlan.Args) != numParams {
 			return nil, nil, nil, originSQL, false, moerr.NewInvalidInput(reqCtx, "Incorrect arguments to EXECUTE")
 		}
-		params, paramVals, paramIsBin, paramKinds, err := buildExecuteUserParams(cwft.proc, execPlan.Args)
+		params, paramVals, paramIsBin, paramKinds, err := buildExecuteUserParams(cwft.proc, execPlan.Args, cwft.ses.lookupUserDefinedVar)
 		if err != nil {
 			return nil, nil, nil, originSQL, false, err
 		}
@@ -1251,6 +1258,7 @@ func preparedParamValues(proc *process.Process) ([]any, error) {
 func buildExecuteUserParams(
 	proc *process.Process,
 	args []*plan.Expr,
+	explicitUserLookup ...func(string) (*UserDefinedVar, error),
 ) (
 	params *vector.Vector,
 	paramVals []any,
@@ -1270,30 +1278,43 @@ func buildExecuteUserParams(
 	for i, arg := range args {
 		exprImpl := arg.Expr.(*plan.Expr_V)
 		var param any
-		param, err = proc.GetResolveVariableFunc()(exprImpl.V.Name, exprImpl.V.System, exprImpl.V.Global)
-		if err != nil {
-			return
-		}
-		resolveIsBin := proc.GetResolveVariableIsBinFunc()
-		if resolveIsBin != nil {
-			paramIsBin[i], err = resolveIsBin(exprImpl.V.Name, exprImpl.V.System, exprImpl.V.Global)
+		if len(explicitUserLookup) != 0 && !exprImpl.V.System {
+			// SQL EXECUTE USING carries explicit @variables.
+			var stored *UserDefinedVar
+			stored, err = explicitUserLookup[0](exprImpl.V.Name)
 			if err != nil {
 				return
 			}
-		}
-		resolveKind := proc.GetResolveVariablePrepareParamKindFunc()
-		if resolveKind != nil {
-			paramKinds[i], err = resolveKind(exprImpl.V.Name, exprImpl.V.System, exprImpl.V.Global)
-			if err != nil {
-				return
-			}
-			// SQL EXECUTE markers use their resolved string type, even when
-			// the supplying user variable is a binary string.
-			if paramKinds[i] == vector.PrepareParamBinaryString {
-				paramKinds[i] = vector.PrepareParamNone
+			if stored != nil {
+				param = stored.Value
+				paramIsBin[i] = stored.Type.Oid == types.T_varbinary
+				paramKinds[i] = prepareParamKindFromType(stored.Type.Oid)
 			}
 		} else {
-			paramKinds[i] = prepareParamKindFromValue(param)
+			param, err = proc.GetResolveVariableFunc()(exprImpl.V.Name, exprImpl.V.System, exprImpl.V.Global)
+			if err != nil {
+				return
+			}
+			resolveIsBin := proc.GetResolveVariableIsBinFunc()
+			if resolveIsBin != nil {
+				paramIsBin[i], err = resolveIsBin(exprImpl.V.Name, exprImpl.V.System, exprImpl.V.Global)
+				if err != nil {
+					return
+				}
+			}
+			resolveKind := proc.GetResolveVariablePrepareParamKindFunc()
+			if resolveKind != nil {
+				paramKinds[i], err = resolveKind(exprImpl.V.Name, exprImpl.V.System, exprImpl.V.Global)
+				if err != nil {
+					return
+				}
+			} else {
+				paramKinds[i] = prepareParamKindFromValue(param)
+			}
+		}
+		// SQL EXECUTE markers use the resolved string type for binary values.
+		if paramKinds[i] == vector.PrepareParamBinaryString {
+			paramKinds[i] = vector.PrepareParamNone
 		}
 		err = util.AppendAnyToStringVector(proc, param, params)
 		if err != nil {

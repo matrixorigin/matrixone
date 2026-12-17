@@ -31,9 +31,9 @@ This is a very long string that should be compressed effectively
 SELECT UNCOMPRESS(COMPRESS('Hello@#$%^&*()')) AS special_chars;
 special_chars
 Hello@#$%^&*()
-SELECT UNCOMPRESS(COMPRESS('MatrixOne数据库')) AS unicode_chars;
-unicode_chars
-MatrixOneæ°æ®åº
+SELECT HEX(UNCOMPRESS(COMPRESS('MatrixOne数据库'))) AS unicode_bytes;
+unicode_bytes
+4D61747269784F6E65E695B0E68DAEE5BA93
 SELECT COMPRESS(NULL) AS null_input;
 null_input
 null

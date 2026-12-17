@@ -60,6 +60,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/util/debug/goroutine"
 	"github.com/matrixorigin/matrixone/pkg/util/resource"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
+	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
 
 type CloseFlag struct {
@@ -245,31 +246,7 @@ func evalScalarExpression(
 	valueType *types.Type,
 	isBin ...*bool,
 ) (interface{}, error) {
-	var err error
-
-	table := &tree.TableName{}
-	table.ObjectName = "dual"
-
-	//1.composite the 'select (expr) from dual'
-	compositedSelect := &tree.Select{
-		Select: &tree.SelectClause{
-			Exprs: tree.SelectExprs{
-				tree.SelectExpr{
-					Expr: e,
-				},
-			},
-			From: &tree.From{
-				Tables: tree.TableExprs{
-					&tree.JoinTableExpr{
-						JoinType: tree.JOIN_TYPE_CROSS,
-						Left: &tree.AliasedTableExpr{
-							Expr: table,
-						},
-					},
-				},
-			},
-		},
-	}
+	compositedSelect := scalarExpressionSelect(e)
 
 	// SET expressions can read tables through scalar subqueries. Apply the
 	// active role rules to the generated SELECT before executing it.
@@ -277,6 +254,9 @@ func evalScalarExpression(
 		return nil, err
 	}
 
+	if back, ok := execCtx.ses.(*backSession); ok {
+		return evalScalarExpressionInBack(back, execCtx, compositedSelect, e, preparedExpression, discard, valueType, isBin...)
+	}
 	output := discardExpressionResult
 	if !discard {
 		ses.ClearResultBatches()
@@ -307,19 +287,49 @@ func evalScalarExpression(
 		tempExecCtx.Close()
 		ses.GetTxnCompileCtx().SetExecCtx(execCtx)
 	}()
-	err = executeStmtInSameSession(
+	err := executeStmtInSameSession(
 		tempExecCtx.reqCtx, ses, &tempExecCtx, compositedSelect, preparedExpression, output)
 	if err != nil || discard {
 		return nil, err
 	}
 
-	batches := ses.GetResultBatches()
+	return scalarExpressionResult(ses, execCtx.reqCtx, ses.GetResultBatches(), e, preparedExpression, valueType, isBin...)
+}
+
+func scalarExpressionSelect(e tree.Expr) *tree.Select {
+	table := &tree.TableName{}
+	table.ObjectName = "dual"
+
+	//1.composite the 'select (expr) from dual'
+	return &tree.Select{
+		Select: &tree.SelectClause{
+			Exprs: tree.SelectExprs{
+				tree.SelectExpr{
+					Expr: e,
+				},
+			},
+			From: &tree.From{
+				Tables: tree.TableExprs{
+					&tree.JoinTableExpr{
+						JoinType: tree.JOIN_TYPE_CROSS,
+						Left: &tree.AliasedTableExpr{
+							Expr: table,
+						},
+					},
+				},
+			},
+		},
+	}
+}
+
+func scalarExpressionResult(ses FeSession, ctx context.Context, batches []*batch.Batch, e tree.Expr, preparedExpression bool, valueType *types.Type, isBin ...*bool) (any, error) {
+	var err error
 	if len(batches) == 0 {
-		return nil, moerr.NewInternalErrorf(execCtx.reqCtx, "the expr %s does not generate a value", e.String())
+		return nil, moerr.NewInternalErrorf(ctx, "the expr %s does not generate a value", e.String())
 	}
 
 	if batches[0].VectorCount() > 1 {
-		return nil, moerr.NewInternalErrorf(execCtx.reqCtx, "the expr %s generates multi columns value", e.String())
+		return nil, moerr.NewInternalErrorf(ctx, "the expr %s generates multi columns value", e.String())
 	}
 
 	//evaluate the count of rows, the count of columns
@@ -331,7 +341,7 @@ func evalScalarExpression(
 		}
 		count += b.RowCount()
 		if count > 1 {
-			return nil, moerr.NewInternalErrorf(execCtx.reqCtx, "the expr %s generates multi rows value", e.String())
+			return nil, moerr.NewInternalErrorf(ctx, "the expr %s generates multi rows value", e.String())
 		}
 		if resultVec == nil && b.GetVector(0).Length() != 0 {
 			resultVec = b.GetVector(0)
@@ -339,7 +349,7 @@ func evalScalarExpression(
 	}
 
 	if resultVec == nil {
-		return nil, moerr.NewInternalErrorf(execCtx.reqCtx, "the expr %s does not generate a value", e.String())
+		return nil, moerr.NewInternalErrorf(ctx, "the expr %s does not generate a value", e.String())
 	}
 
 	// Some NULL results can lose their logical type in the pipeline.
@@ -356,7 +366,7 @@ func evalScalarExpression(
 	if len(isBin) > 0 {
 		*isBin[0] = resultVec.GetIsBin()
 	}
-	value, err := getValueFromVector(execCtx.reqCtx, resultVec, ses)
+	value, err := getValueFromVector(ctx, resultVec, ses)
 
 	if err == nil && valueType != nil {
 		kind := resultVec.GetPrepareParamKind()
@@ -1881,6 +1891,7 @@ type UserInput struct {
 	// isPreparedExpression marks a nested SET-derived expression that is being
 	// evaluated as part of prepared-statement execution.
 	isPreparedExpression bool
+	scalarParamSource    *process.Process
 	// isInternalInput mark this UserInput is come from mo internal.
 	// replace old logic: (stmt != nil)
 	// cc isInternal()

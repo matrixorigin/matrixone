@@ -8009,6 +8009,46 @@ func diffPeriodMonths(a, b int64) (int64, bool) {
 	return first - second, ok1 && ok2
 }
 
+// Released bindings accepted exactly three, four or six decimal digits.
+func legacyPeriodParts(period int64) (int32, uint8, bool) {
+	month := period % 100
+	if month < 1 || month > 12 {
+		return 0, 0, false
+	}
+	switch {
+	case period >= 100 && period <= 9999:
+		return int32(periodYear(uint64(period / 100))), uint8(month), true
+	case period >= 100000 && period <= 999999:
+		return int32(period / 100), uint8(month), true
+	default:
+		return 0, 0, false
+	}
+}
+
+func legacyPeriodAdd(ivecs []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int, selectList *FunctionSelectList) error {
+	return evalPeriod(ivecs, result, length, selectList, func(period, months int64) (int64, bool) {
+		year, month, ok := legacyPeriodParts(period)
+		if !ok {
+			return 0, false
+		}
+		date := types.DateFromCalendar(year, month, 1).ToDatetime()
+		adjusted, ok := date.AddInterval(months, types.Month, types.DateTimeType)
+		if !ok {
+			return 0, false
+		}
+		d := adjusted.ToDate()
+		return int64(d.Year())*100 + int64(d.Month()), true
+	})
+}
+
+func legacyPeriodDiff(ivecs []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int, selectList *FunctionSelectList) error {
+	return evalPeriod(ivecs, result, length, selectList, func(a, b int64) (int64, bool) {
+		year1, month1, ok1 := legacyPeriodParts(a)
+		year2, month2, ok2 := legacyPeriodParts(b)
+		return int64(year1-year2)*12 + int64(month1) - int64(month2), ok1 && ok2
+	})
+}
+
 // The existing PERIOD overloads bind each operand to one of these three
 // physical types. Resolve the conversion once for the entire input vector.
 func periodOperand(v *vector.Vector) (func(uint64) (int64, bool), error) {
