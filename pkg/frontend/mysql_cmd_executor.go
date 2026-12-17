@@ -1052,8 +1052,10 @@ func doSetVar(
 		charset, collation string
 		useDefault         bool
 	}
-	// Validate every assignment before publishing values. Prepared
-	// expressions read earlier assignments through a statement-local overlay.
+	// Validate every assignment before publishing values. Direct text SET reads
+	// pre-statement values to match MySQL 8.0 (#34587), whereas prepared
+	// multi-assignment SET intentionally exposes earlier assignments through a
+	// statement-local overlay to preserve #26685 / PR #26705 compatibility.
 	values := make([]setValue, len(assignments))
 	var staged *setVariableOverlay
 	var stagedGlobals map[string]any

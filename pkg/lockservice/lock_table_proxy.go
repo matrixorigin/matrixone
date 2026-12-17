@@ -241,6 +241,14 @@ func (lp *localLockTableProxy) lock(
 				case txn.isFenced():
 					cb(pb.Result{}, moerr.NewLockTableBindChangedForFencedTxnNoCtx())
 				default:
+					if h := txn.getHoldLocksLocked(bind.Group); h != nil {
+						if h.proxyRoutes == nil {
+							h.proxyRoutes = make(map[uint64]proxyRoute)
+						}
+						if h.proxyRoutes[bind.Table] == proxyRouteCached {
+							h.proxyRoutes[bind.Table] = proxyRouteMixed
+						}
+					}
 					txn.lockTableBindTouched(bind, lp)
 					lp.remote.lock(ctx, txn, rows, options, cb)
 				}

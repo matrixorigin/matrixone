@@ -1923,3 +1923,120 @@ func TestProxySharedCompletionSkipsCanceledDuplicate(t *testing.T) {
 	require.Same(t, txn, ops.txns[0])
 	require.Len(t, ops.waiters, 1)
 }
+
+func TestProxyRetryAtOwnerMarksMixedAndReleasesOwnerGrant(t *testing.T) {
+	const table = uint64(25)
+	rows := [][]byte{[]byte("row")}
+	blocker, leader, follower, rep, writer :=
+		newTestTxnID(1), newTestTxnID(2), newTestTxnID(3), newTestTxnID(4), newTestTxnID(5)
+
+	enableProxy := func(s *service) {
+		if s.cfg.ServiceID == "client" {
+			s.cfg.EnableRemoteLocalProxy = true
+		}
+	}
+
+	runLockServiceTests(t, []string{"owner", "client"}, func(_ *lockTableAllocator, ss []*service) {
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+		owner, client := ss[0], ss[1]
+		shared := newTestRowSharedOptions()
+		exclusive := newTestRowExclusiveOptions()
+		unlock := func(s *service, id []byte) {
+			require.NoError(t, s.Unlock(context.Background(), id, timestamp.Timestamp{}))
+		}
+
+		// Prime table binding on owner and client, then hold X on owner to stall leader.
+		_, err := owner.Lock(ctx, table, rows, blocker, exclusive)
+		require.NoError(t, err)
+		blockerUnlocked := false
+		defer func() {
+			if !blockerUnlocked {
+				unlock(owner, blocker)
+			}
+		}()
+		local := owner.tableGroups.get(0, table).(*localLockTable)
+
+		// Establish client's proxy table entry on another key so proxy is live.
+		otherRows := [][]byte{[]byte("prime")}
+		primeTxn := newTestTxnID(6)
+		_, err = client.Lock(ctx, table, otherRows, primeTxn, shared)
+		require.NoError(t, err)
+		unlock(client, primeTxn)
+		proxy := client.tableGroups.get(0, table).(*localLockTableProxy)
+
+		leaderCtx, cancelLeader := context.WithCancel(ctx)
+		defer cancelLeader()
+		leaderDone := make(chan error, 1)
+		go func() {
+			_, lockErr := client.Lock(leaderCtx, table, rows, leader, shared)
+			leaderDone <- lockErr
+		}()
+		require.NoError(t, waitLocalWaiters(local, rows[0], 1))
+
+		followerDone := make(chan error, 1)
+		go func() {
+			_, lockErr := client.Lock(ctx, table, rows, follower, shared)
+			followerDone <- lockErr
+		}()
+		require.Eventually(t, func() bool {
+			proxy.mu.Lock()
+			defer proxy.mu.Unlock()
+			ops := proxy.mu.holders[string(rows[0])]
+			return ops != nil && len(ops.txns) == 2 && ops.waiters[1] != nil
+		}, 2*time.Second, time.Millisecond)
+
+		// Cancel leader so follower receives errProxyRetryAtOwner and retries directly at owner.
+		cancelLeader()
+		require.ErrorIs(t, <-leaderDone, context.Canceled)
+		unlock(client, leader)
+
+		unlock(owner, blocker)
+		blockerUnlocked = true
+		require.NoError(t, <-followerDone)
+		followerUnlocked := false
+		defer func() {
+			if !followerUnlocked {
+				unlock(client, follower)
+			}
+		}()
+
+		// Follower must hold direct S at owner and have upgraded route to proxyRouteMixed.
+		checkLock(t, local, rows[0], [][]byte{follower}, nil, nil)
+		ftxn := client.activeTxnHolder.getActiveTxn(follower, false, "")
+		require.NotNil(t, ftxn)
+		ftxn.Lock()
+		route := ftxn.getHoldLocksLocked(0).proxyRoutes[table]
+		ftxn.Unlock()
+		require.Equal(t, proxyRouteMixed, route)
+
+		// Third txn becomes the cached representative on the same row.
+		_, err = client.Lock(ctx, table, rows, rep, shared)
+		require.NoError(t, err)
+		repUnlocked := false
+		defer func() {
+			if !repUnlocked {
+				unlock(client, rep)
+			}
+		}()
+		checkLock(t, local, rows[0], [][]byte{follower, rep}, nil, nil)
+
+		// Follower re-requests S on the same row, then unlocks before representative.
+		_, err = client.Lock(ctx, table, rows, follower, shared)
+		require.NoError(t, err)
+		unlock(client, follower)
+		followerUnlocked = true
+
+		// Owner must have released follower's direct S grant immediately while rep holds S.
+		checkLock(t, local, rows[0], [][]byte{rep}, nil, nil)
+
+		// Once rep unlocks, an exclusive FastFail lock at owner must succeed immediately.
+		unlock(client, rep)
+		repUnlocked = true
+		fastX := newTestRowExclusiveOptions()
+		fastX.Policy = pb.WaitPolicy_FastFail
+		_, err = owner.Lock(ctx, table, rows, writer, fastX)
+		require.NoError(t, err)
+		unlock(owner, writer)
+	}, enableProxy)
+}
