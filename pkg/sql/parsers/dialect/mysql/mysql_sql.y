@@ -13470,14 +13470,14 @@ function_call_keyword:
     }
 |   CHAR '(' expression_list USING charset_name ')'
     {
-        cn := tree.NewNumVal($5, $5, false, tree.P_char)
-        es := $3
-        es = append(es, cn)
-        name := tree.NewUnresolvedColName($1)
-        $$ = &tree.FuncExpr{
-            Func: tree.FuncName2ResolvableFunctionReference(name),
+        charExpr := &tree.FuncExpr{Exprs: $3,
+            Func: tree.FuncName2ResolvableFunctionReference(tree.NewUnresolvedColName($1)),
             FuncName: tree.NewCStr($1, 1),
-            Exprs: es,
+        }
+        $$ = &tree.FuncExpr{
+            Func: tree.FuncName2ResolvableFunctionReference(tree.NewUnresolvedColName("convert")),
+            FuncName: tree.NewCStr("convert", 1),
+            Exprs: tree.Exprs{charExpr, tree.NewNumVal($5, $5, false, tree.P_char)},
         }
     }
 |   DATE STRING

@@ -31086,14 +31086,14 @@ yydefault:
 		var yyLOCAL *tree.FuncExpr
 //line mysql_sql.y:13471
 		{
-			cn := tree.NewNumVal(yyDollar[5].str, yyDollar[5].str, false, tree.P_char)
-			es := yyDollar[3].exprsUnion()
-			es = append(es, cn)
-			name := tree.NewUnresolvedColName(yyDollar[1].str)
-			yyLOCAL = &tree.FuncExpr{
-				Func:     tree.FuncName2ResolvableFunctionReference(name),
+			charExpr := &tree.FuncExpr{Exprs: yyDollar[3].exprsUnion(),
+				Func:     tree.FuncName2ResolvableFunctionReference(tree.NewUnresolvedColName(yyDollar[1].str)),
 				FuncName: tree.NewCStr(yyDollar[1].str, 1),
-				Exprs:    es,
+			}
+			yyLOCAL = &tree.FuncExpr{
+				Func:     tree.FuncName2ResolvableFunctionReference(tree.NewUnresolvedColName("convert")),
+				FuncName: tree.NewCStr("convert", 1),
+				Exprs:    tree.Exprs{charExpr, tree.NewNumVal(yyDollar[5].str, yyDollar[5].str, false, tree.P_char)},
 			}
 		}
 		yyVAL.union = yyLOCAL

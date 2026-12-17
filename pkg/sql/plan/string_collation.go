@@ -162,7 +162,7 @@ func stringResultCollation(name string, args []*Expr, typ *Type) {
 	if !types.T(typ.Id).IsMySQLString() {
 		return
 	}
-	if name == "binary" {
+	if name == "binary" || name == "char" {
 		(stringCollation{identity: uint32(types.CharsetBinary), rank: 2}).apply(typ)
 		return
 	}

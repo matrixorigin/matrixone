@@ -1037,22 +1037,24 @@ func formatFuncExprs(ctx *FmtCtx, node *FuncExpr) {
 		node.Exprs[1].Format(ctx)
 		return
 	}
+	// The parser stores the USING charset as the second argument, even
+	// when formatting for a context without string quoting.
+	if node.FuncName != nil && strings.EqualFold(node.FuncName.Origin(), "convert") && len(node.Exprs) == 2 {
+		node.Exprs[0].Format(ctx)
+		ctx.WriteString(" using ")
+		if charset, ok := node.Exprs[1].(*NumVal); ok {
+			ctx.WriteString(charset.String())
+		} else {
+			node.Exprs[1].Format(ctx)
+		}
+		return
+	}
 	if !ctx.singleQuoteString || len(node.Exprs) == 0 || node.FuncName == nil {
 		node.Exprs.Format(ctx)
 		return
 	}
 
 	switch strings.ToLower(node.FuncName.Origin()) {
-	case "convert":
-		if len(node.Exprs) == 2 {
-			// CONVERT's charset is stored as a function argument for the
-			// binder, but SQL accepts it after USING, not a comma.
-			node.Exprs[0].Format(ctx)
-			ctx.WriteString(" using ")
-			node.Exprs[1].Format(ctx)
-			return
-		}
-		node.Exprs.Format(ctx)
 	case "timestampdiff", "timestampadd", "extract", "get_format":
 		// This grammar slot is a keyword, even when represented as a NumVal.
 		formatExprWithSingleQuoteDisabled(ctx, node.Exprs[0])

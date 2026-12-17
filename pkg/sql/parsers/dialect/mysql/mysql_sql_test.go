@@ -5677,3 +5677,29 @@ func TestDoExpressions(t *testing.T) {
 		require.Error(t, err, invalid)
 	}
 }
+
+func TestCharUsingBuildsConvertExpr(t *testing.T) {
+	stmt, err := ParseOne(t.Context(), "select char(65, 66 using utf8mb4)", 1)
+	require.NoError(t, err)
+	defer stmt.Free()
+
+	convert, ok := firstSelectExpr(t, stmt).(*tree.FuncExpr)
+	require.True(t, ok)
+	require.Equal(t, "convert", convert.FuncName.Origin())
+	require.Len(t, convert.Exprs, 2)
+	char, ok := convert.Exprs[0].(*tree.FuncExpr)
+	require.True(t, ok)
+	require.Equal(t, "char", char.FuncName.Origin())
+	require.Len(t, char.Exprs, 2)
+	require.Equal(t, "utf8mb4", convert.Exprs[1].(*tree.NumVal).String())
+
+	for _, rendered := range []string{
+		tree.String(stmt, dialect.MYSQL),
+		tree.StringWithOpts(stmt, dialect.MYSQL, tree.WithSingleQuoteString()),
+		tree.StringWithOpts(stmt, dialect.MYSQL, tree.WithQuoteString(true)),
+	} {
+		reparsed, err := ParseOne(t.Context(), rendered, 1)
+		require.NoError(t, err, rendered)
+		reparsed.Free()
+	}
+}
