@@ -54,6 +54,8 @@ func evalLegacyRow(t *testing.T, def *pb.TableDef, expr *pb.Expr, row map[string
 		}
 		var err error
 		switch typ.Oid {
+		case types.T_varchar:
+			err = vector.AppendBytes(vec, []byte(text), false, proc.Mp())
 		case types.T_bool:
 			v, perr := strconv.ParseBool(text)
 			require.NoError(t, perr)
@@ -114,6 +116,9 @@ func evalLegacyRow(t *testing.T, def *pb.TableDef, expr *pb.Expr, row map[string
 	result, err := exec.Eval(proc, []*batch.Batch{input}, nil)
 	if err != nil {
 		return "", err
+	}
+	if result.GetType().Oid == types.T_varchar && !result.GetNulls().Contains(0) {
+		return result.GetStringAt(0), nil
 	}
 	return result.RowToString(0), nil
 }

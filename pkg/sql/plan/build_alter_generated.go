@@ -301,8 +301,8 @@ func quoteGeneratedIdentifier(name string) bool {
 func isPlainGeneratedIdentifier(name string) bool {
 	for i := 0; i < len(name); i++ {
 		c := name[i]
-		if c == '_' || c == '$' || 'A' <= c && c <= 'Z' || 'a' <= c && c <= 'z' ||
-			i > 0 && '0' <= c && c <= '9' {
+		if 'A' <= c && c <= 'Z' || 'a' <= c && c <= 'z' ||
+			i > 0 && (c == '_' || c == '$' || '0' <= c && c <= '9') {
 			continue
 		}
 		return false
@@ -332,10 +332,15 @@ func generatedIdentIsBareColumn(name string) bool {
 	return ok && ref.NumParts == 1 && ref.ColName() == sqlcompat.ToLower(name)
 }
 
-func formatGeneratedColumnExpr(expr tree.Expr) string {
-	fmtCtx := tree.NewFmtCtx(dialect.MYSQL, tree.WithSingleQuoteString(), tree.WithQuoteSpecialIdentifiers(quoteGeneratedIdentifier))
+func formatGeneratedColumnExpr(expr tree.Expr, options ...tree.FmtCtxOption) string {
+	options = append(options, tree.WithSingleQuoteString(), tree.WithQuoteSpecialIdentifiers(quoteGeneratedIdentifier))
+	fmtCtx := tree.NewFmtCtx(dialect.MYSQL, options...)
 	fmtCtx.PrintExpr(expr, expr, false)
 	return fmtCtx.String()
+}
+
+func formatReplayableGeneratedColumnExpr(expr tree.Expr, options ...tree.FmtCtxOption) string {
+	return formatGeneratedColumnExpr(expr, append(options, tree.WithReplayableComparisonOps())...)
 }
 
 func parseGeneratedColumnOrigin(ctx context.Context, origin string, stored bool) (*tree.CreateTable, *tree.ColumnTableDef, error) {
@@ -388,7 +393,8 @@ func resolveGeneratedColumnOrigin(ctx context.Context, col *ColDef, cols []*ColD
 	}); err != nil {
 		return origin, false
 	}
-	if len(names) == 0 && !verifySource {
+	hasLegacyRegMatch := strings.Contains(sqlcompat.ToLower(origin), "reg_match")
+	if len(names) == 0 && !verifySource && !hasLegacyRegMatch {
 		return origin, true
 	}
 	matches := func(sql string) bool {
@@ -410,7 +416,7 @@ func resolveGeneratedColumnOrigin(ctx context.Context, col *ColDef, cols []*ColD
 			defer stmt.Free()
 			attr := extractGeneratedAttr(spec)
 			attr.Expr = recoverGeneratedKeywordLiterals(attr.Expr, gen.Expr, cols)
-			if recovered := formatGeneratedColumnExpr(attr.Expr); matches(recovered) {
+			if recovered := formatReplayableGeneratedColumnExpr(attr.Expr); matches(recovered) {
 				return recovered, true
 			}
 		}
@@ -713,14 +719,16 @@ func generatedOriginExprEqual(ctx context.Context, stored, bound *Expr) bool {
 }
 
 // inheritGeneratedColumn remaps catalog positions to the CREATE skeleton's
-// column order. The display string stays available for SHOW CREATE.
+// column order and retains comparison spellings used by archive fingerprints.
 func inheritGeneratedColumn(ctx context.Context, source, target []*ColDef, name string) (*plan.GeneratedCol, error) {
 	col := FindColumn(source, name)
 	if col.GetGeneratedCol() == nil {
 		return nil, nil
 	}
 	gen := DeepCopyGeneratedCol(col.GeneratedCol)
-	gen.OriginString, _ = generatedColumnOrigin(ctx, col, source)
+	if !hasLegacyGeneratedComparison(gen.OriginString) {
+		gen.OriginString, _ = generatedColumnOrigin(ctx, col, source)
+	}
 	positions := make(map[string]int32, len(target))
 	for pos, col := range target {
 		positions[col.Name] = int32(pos)
@@ -739,6 +747,15 @@ func inheritGeneratedColumn(ctx context.Context, source, target []*ColDef, name 
 		return nil, err
 	}
 	return gen, nil
+}
+
+func hasLegacyGeneratedComparison(origin string) bool {
+	if !strings.Contains(sqlcompat.ToLower(origin), "reg_match") {
+		return false
+	}
+	// With no column names to quote, only legacy comparison tokens are replaced.
+	replayed, _ := quoteGeneratedKeywordTokens(origin, nil)
+	return replayed != origin
 }
 
 func visitGeneratedColumnRefs(expr *Expr, visit func(*plan.ColRef, *Expr) error) error {

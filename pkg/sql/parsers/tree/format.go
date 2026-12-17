@@ -42,6 +42,7 @@ type FmtCtx struct {
 	modeIndependentStringLiterals bool
 	quoteSpecialIdentifiers       bool
 	identifierNeedsQuotes         func(string) bool
+	replayableComparisonOps       bool
 	byteExactBinaryLiterals       bool
 	paramExprOffset               bool
 	stringLiteralPositions        *[]StringLiteralPosition
@@ -100,6 +101,12 @@ func WithQuoteSpecialIdentifiers(needsQuotes func(string) bool) FmtCtxOption {
 		ctx.quoteSpecialIdentifiers = true
 		ctx.identifierNeedsQuotes = needsQuotes
 	}
+}
+
+// WithReplayableComparisonOps emits SQL syntax for comparisons whose catalog
+// spelling is retained for compatibility.
+func WithReplayableComparisonOps() FmtCtxOption {
+	return func(ctx *FmtCtx) { ctx.replayableComparisonOps = true }
 }
 
 // WithNoBackslashEscape makes string-literal formatting match the

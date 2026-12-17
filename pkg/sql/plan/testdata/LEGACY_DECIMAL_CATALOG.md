@@ -107,6 +107,7 @@ clones use the same scope rules when the user requests a historical source.
 Live clones, including autocommit clones with an internal read timestamp,
 skip these checks. Historical database clones with internal FK cycles still
 check live external parents when the caller has `foreign_key_checks = 1`.
+A dropped external parent table also causes such a clone to fail and roll back.
 The restore or clone locks each checked parent table in its transaction
 before reading parent keys.
 A missing parent key fails the operation with 1452 and rolls it back when
@@ -121,6 +122,10 @@ CLONE has normalized the expression metadata. Widening or redefining the
 generated column recomputes its values under the new declaration. Plan for
 an additional source-table scan under the COPY locks when preserved
 generated DECIMAL columns need validation.
+If an earlier INPLACE change left a stored generated expression tree that
+differs from a fresh bind against current column types, a later COPY retype
+of a dependency fails and asks you to redefine the generated column with
+`MODIFY COLUMN`.
 
 To roll back, stop every upgraded service, restore the full stopped backup
 and start v4.2.9 on the restored directory. This discards all writes made

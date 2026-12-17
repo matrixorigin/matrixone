@@ -227,9 +227,10 @@ func constructCreateTableSQLWithFormat(
 			if !legacySchemaHash && noBackslashEscapes && strings.Contains(generatedSQL, "\\") {
 				// Catalog origins use ordinary escaping; format the expression
 				// for the session parser without changing its stored AST.
-				formatted, formatErr := formatDefaultWithoutBackslashEscapes(generatedSQL, tree.WithQuoteSpecialIdentifiers(quoteGeneratedIdentifier))
+				stmt, spec, formatErr := parseGeneratedColumnOrigin(catalogCtx, generatedSQL, col.GeneratedCol.IsStored)
 				if formatErr == nil {
-					generatedSQL = formatted
+					generatedSQL = formatReplayableGeneratedColumnExpr(extractGeneratedAttr(spec).Expr, tree.WithNoBackslashEscape())
+					stmt.Free()
 				} else if verified {
 					return "", nil, formatErr
 				}
@@ -1742,7 +1743,7 @@ func formatDefaultExpr(expr string) string {
 
 // Catalog origins use ordinary backslash escaping regardless of the reader's
 // mode. Reformat the scalar AST without evaluating or rebinding its default.
-func formatDefaultWithoutBackslashEscapes(origin string, options ...tree.FmtCtxOption) (string, error) {
+func formatDefaultWithoutBackslashEscapes(origin string) (string, error) {
 	stmt, err := mysql.ParseOne(context.Background(), "select "+origin, 1)
 	if err != nil {
 		return "", err
@@ -1770,8 +1771,7 @@ func formatDefaultWithoutBackslashEscapes(origin string, options ...tree.FmtCtxO
 	if !ok || name.ObjectName != "" {
 		return "", moerr.NewInternalErrorNoCtx("invalid stored default expression")
 	}
-	options = append(options, tree.WithSingleQuoteString(), tree.WithNoBackslashEscape())
-	return tree.StringWithOpts(clause.Exprs[0].Expr, dialect.MYSQL, options...), nil
+	return tree.StringWithOpts(clause.Exprs[0].Expr, dialect.MYSQL, tree.WithSingleQuoteString(), tree.WithNoBackslashEscape()), nil
 }
 
 func getTimeStampByTsHint(ctx CompilerContext, AtTsExpr *tree.AtTimeStamp) (snapshot *plan.Snapshot, err error) {

@@ -5020,6 +5020,16 @@ func getForeignKeyData(ctx CompilerContext, dbName string, tableDef *TableDef, d
 			return nil, err
 		}
 		if !enabled {
+			// A cyclic historical clone disables session checks to admit
+			// forward references within the destination database.
+			fkCtx := ctx.GetContext()
+			if parentDbName != dbName &&
+				fkCtx.Value(tree.CloneHistoricalCtxKey{}) == true &&
+				fkCtx.Value(tree.CloneOuterForeignKeyChecksCtxKey{}) == true &&
+				fkCtx.Value(defines.IgnoreForeignKey{}) != true &&
+				fkCtx.Value(defines.DisableFkCheck{}) != true {
+				return nil, moerr.NewNoSuchTable(fkCtx, parentDbName, parentTableName)
+			}
 			fkData.ForwardRefer = true
 			return &fkData, nil
 		}

@@ -558,6 +558,17 @@ select `1`,g,`a-b`,h from t_gen_ident;
 alter table t_gen_ident change `1` `1` int, change `a-b` `a-b` int, modify g int as (`1`) stored, modify h int as (`a-b`) stored, algorithm=copy;
 select `1`,g,`a-b`,h from t_gen_ident;
 
+-- Dollar tags and charset introducers must remain quoted in generated SQL.
+create table t_gen_lexer(id int primary key, `$x$` varchar(2), `$tag$x$tag$` varchar(2), `$name` int, `_utf8mb4` int, `_id` int, g varchar(4) as (concat(`$x$`,`$tag$x$tag$`)) stored, h varchar(4) as (concat(`$x$`,`$x$`)) stored, n bigint as (`$name`+`_utf8mb4`+`_id`) stored);
+insert into t_gen_lexer(id,`$x$`,`$tag$x$tag$`,`$name`,`_utf8mb4`,`_id`) values (1,'a','b',5,7,11);
+show create table t_gen_lexer;
+select id,g,h,n from t_gen_lexer;
+create table t_gen_lexer_like like t_gen_lexer;
+insert into t_gen_lexer_like(id,`$x$`,`$tag$x$tag$`,`$name`,`_utf8mb4`,`_id`) values (1,'a','b',5,7,11);
+select id,g,h,n from t_gen_lexer_like;
+alter table t_gen_lexer change `$name` `$name` bigint, change `_utf8mb4` `_utf8mb4` bigint, change `_id` `_id` bigint, algorithm=copy;
+select id,g,h,n from t_gen_lexer;
+
 create table t_gen_chain(id int primary key, a int, g int as (a+1) stored, h bigint as (g+1) stored);
 insert into t_gen_chain(id,a) values (1,7);
 alter table t_gen_chain modify g bigint as (a+1) stored, algorithm=copy;

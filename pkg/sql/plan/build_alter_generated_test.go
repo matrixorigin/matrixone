@@ -323,7 +323,11 @@ func TestGeneratedKeywordOriginRecovery(t *testing.T) {
 			}))
 			gen, err := inheritGeneratedColumn(t.Context(), def.Cols, def.Cols, "g")
 			require.NoError(t, err)
-			require.Equal(t, want, gen.OriginString)
+			inheritedOrigin := want
+			if tc.expression == "`TRUE` NOT REGEXP '^x'" {
+				inheritedOrigin = tc.legacy
+			}
+			require.Equal(t, inheritedOrigin, gen.OriginString)
 
 			cc := opt.CurrentContext().(*MockCompilerContext)
 			for i, col := range def.Cols {
@@ -460,6 +464,107 @@ func TestGeneratedIdentifierQuotesFollowMySQLParser(t *testing.T) {
 		_, err := mysql.ParseOne(t.Context(), "select "+name, 1)
 		require.Error(t, err)
 		require.Equal(t, "`"+name+"`", formatGeneratedColumnExpr(ref))
+	}
+	for _, tc := range []struct {
+		name, want string
+	}{
+		{"$x$", "`$x$`"},
+		{"$tag$x$tag$", "`$tag$x$tag$`"},
+		{"$a$b", "`$a$b`"},
+		{"_utf8mb4", "`_utf8mb4`"},
+		{"$name", "$name"},
+		{"_id", "_id"},
+	} {
+		require.False(t, isPlainGeneratedIdentifier(tc.name), tc.name)
+		require.Equal(t, tc.want, formatGeneratedColumnExpr(tree.NewUnresolvedColName(tc.name)))
+	}
+}
+
+func TestGeneratedColumnShowReplayAndCopy(t *testing.T) {
+	for _, tc := range []struct {
+		name, inputs, fields, retype, widened string
+		origins, replay, values               []string
+		row                                   map[string]string
+	}{
+		{
+			"leading dollar and underscore",
+			"`$x$` varchar(2), `$tag$x$tag$` varchar(2), `$name` int, `_utf8mb4` int, `_id` int",
+			"g varchar(4) as (concat(`$x$`, `$tag$x$tag$`)) stored, h bigint as (`$name` + `_utf8mb4` + `_id`) stored",
+			"change `$name` `$name` bigint, change `_utf8mb4` `_utf8mb4` bigint, change `_id` `_id` bigint",
+			"`$x$` varchar(2), `$tag$x$tag$` varchar(2), `$name` bigint, `_utf8mb4` bigint, `_id` bigint",
+			[]string{"concat(`$x$`, `$tag$x$tag$`)", "($name + `_utf8mb4` + _id)"},
+			[]string{"concat(`$x$`, `$tag$x$tag$`)", "($name + `_utf8mb4` + _id)"},
+			[]string{"ab", "23"},
+			map[string]string{"$x$": "a", "$tag$x$tag$": "b", "$name": "5", "_utf8mb4": "7", "_id": "11"},
+		},
+		{
+			"ordinary regexp",
+			"s varchar(20)", "g bool as (s regexp '^x') stored, h bool as (s not regexp '^x') stored",
+			"change s s varchar(40)", "s varchar(40)",
+			[]string{"(s reg_match '^x')", "s not reg_match '^x'"},
+			[]string{"(s regexp '^x')", "s not regexp '^x'"},
+			[]string{"true", "false"}, map[string]string{"s": "xyz"},
+		},
+		{
+			"column named reg_match",
+			"reg_match int", "g int as (reg_match + 1) stored",
+			"change reg_match reg_match bigint", "reg_match bigint",
+			[]string{"(reg_match + 1)"}, []string{"(reg_match + 1)"},
+			[]string{"8"}, map[string]string{"reg_match": "7"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			opt := NewMockOptimizer(true)
+			create := func(sql string) *TableDef {
+				t.Helper()
+				p, err := runOneStmt(opt, t, sql)
+				require.NoError(t, err)
+				return p.GetDdl().GetCreateTable().TableDef
+			}
+			src := create("create table t (id int primary key, " + tc.inputs + ", " + tc.fields + ")")
+			for i, col := range src.Cols {
+				col.ColId, col.Seqnum = uint64(i+1), uint32(i+1)
+			}
+			cc := opt.CurrentContext().(*MockCompilerContext)
+			cc.tables["t"], cc.objects["t"] = src, &ObjectRef{ObjName: "t"}
+			showSQL, showStmt, err := ConstructCreateTableSQL(cc, src, nil, false, nil)
+			require.NoError(t, err)
+			require.NotNil(t, showStmt)
+			showStmt.Free()
+			replayed := create(showSQL)
+			hashSQL, err := ConstructCreateTableSQLForSchemaHash(src)
+			require.NoError(t, err)
+			altered, err := runOneStmt(opt, t, "alter table t "+tc.retype+", algorithm=copy")
+			require.NoError(t, err)
+			copyPlan := altered.GetDdl().GetAlterTable()
+			copied := copyPlan.CopyTableDef
+			tmpStmt, err := mysql.ParseOne(t.Context(), copyPlan.CreateTmpTableSql, 1)
+			require.NoError(t, err)
+			defer tmpStmt.Free()
+			tmpCreate := tmpStmt.(*tree.CreateTable)
+			tmpCreate.InheritedGenerated = copied.Cols
+			createdCopy, err := BuildPlan(cc, tmpCreate, false)
+			require.NoError(t, err)
+			materialized := createdCopy.GetDdl().GetCreateTable().GetTableDef()
+			fresh := create("create table fresh (id int primary key, " + tc.widened + ", " + tc.fields + ")")
+
+			for i, origin := range tc.origins {
+				name := []string{"g", "h"}[i]
+				col := FindColumn(src.Cols, name)
+				require.Equal(t, origin, col.GeneratedCol.OriginString)
+				require.Contains(t, hashSQL, "AS ("+origin+") STORED")
+				require.Contains(t, showSQL, "AS ("+tc.replay[i]+") STORED")
+				require.Equal(t, col.GeneratedCol, FindColumn(replayed.Cols, name).GeneratedCol)
+				expected := FindColumn(fresh.Cols, name).GeneratedCol
+				require.Equal(t, expected, FindColumn(copied.Cols, name).GeneratedCol)
+				require.Equal(t, expected.OriginString, FindColumn(materialized.Cols, name).GeneratedCol.OriginString)
+				for _, def := range []*TableDef{src, replayed, materialized} {
+					value, err := evalLegacyRow(t, def, FindColumn(def.Cols, name).GeneratedCol.Expr, tc.row)
+					require.NoError(t, err)
+					require.Equal(t, tc.values[i], value)
+				}
+			}
+		})
 	}
 }
 

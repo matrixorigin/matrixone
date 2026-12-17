@@ -761,6 +761,34 @@ alter table t_gen_ident change `1` `1` int, change `a-b` `a-b` int, modify g int
 select `1`,g,`a-b`,h from t_gen_ident;
 ➤ 1[4,32,0]  ¦  g[4,32,0]  ¦  a-b[4,32,0]  ¦  h[4,32,0]  𝄀
 7  ¦  7  ¦  7  ¦  7
+create table t_gen_lexer(id int primary key, `$x$` varchar(2), `$tag$x$tag$` varchar(2), `$name` int, `_utf8mb4` int, `_id` int, g varchar(4) as (concat(`$x$`,`$tag$x$tag$`)) stored, h varchar(4) as (concat(`$x$`,`$x$`)) stored, n bigint as (`$name`+`_utf8mb4`+`_id`) stored);
+insert into t_gen_lexer(id,`$x$`,`$tag$x$tag$`,`$name`,`_utf8mb4`,`_id`) values (1,'a','b',5,7,11);
+show create table t_gen_lexer;
+➤ Table[12,-1,0]  ¦  Create Table[12,-1,0]  𝄀
+t_gen_lexer  ¦  CREATE TABLE `t_gen_lexer` (
+  `id` int NOT NULL,
+  `$x$` varchar(2) DEFAULT NULL,
+  `$tag$x$tag$` varchar(2) DEFAULT NULL,
+  `$name` int DEFAULT NULL,
+  `_utf8mb4` int DEFAULT NULL,
+  `_id` int DEFAULT NULL,
+  `g` varchar(4) GENERATED ALWAYS AS (concat(`$x$`, `$tag$x$tag$`)) STORED,
+  `h` varchar(4) GENERATED ALWAYS AS (concat(`$x$`, `$x$`)) STORED,
+  `n` bigint GENERATED ALWAYS AS (($name + `_utf8mb4` + _id)) STORED,
+  PRIMARY KEY (`id`)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+select id,g,h,n from t_gen_lexer;
+➤ id[4,32,0]  ¦  g[12,-1,0]  ¦  h[12,-1,0]  ¦  n[-5,64,0]  𝄀
+1  ¦  ab  ¦  aa  ¦  23
+create table t_gen_lexer_like like t_gen_lexer;
+insert into t_gen_lexer_like(id,`$x$`,`$tag$x$tag$`,`$name`,`_utf8mb4`,`_id`) values (1,'a','b',5,7,11);
+select id,g,h,n from t_gen_lexer_like;
+➤ id[4,32,0]  ¦  g[12,-1,0]  ¦  h[12,-1,0]  ¦  n[-5,64,0]  𝄀
+1  ¦  ab  ¦  aa  ¦  23
+alter table t_gen_lexer change `$name` `$name` bigint, change `_utf8mb4` `_utf8mb4` bigint, change `_id` `_id` bigint, algorithm=copy;
+select id,g,h,n from t_gen_lexer;
+➤ id[4,32,0]  ¦  g[12,-1,0]  ¦  h[12,-1,0]  ¦  n[-5,64,0]  𝄀
+1  ¦  ab  ¦  aa  ¦  23
 create table t_gen_chain(id int primary key, a int, g int as (a+1) stored, h bigint as (g+1) stored);
 insert into t_gen_chain(id,a) values (1,7);
 alter table t_gen_chain modify g bigint as (a+1) stored, algorithm=copy;

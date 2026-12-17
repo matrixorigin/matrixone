@@ -330,7 +330,7 @@ func (node *ComparisonExpr) Format(ctx *FmtCtx) {
 		ctx.WriteByte(' ')
 	}
 	op := node.Op.ToString()
-	if ctx.quoteSpecialIdentifiers {
+	if ctx.replayableComparisonOps {
 		switch node.Op {
 		case REG_MATCH:
 			op = "regexp"
