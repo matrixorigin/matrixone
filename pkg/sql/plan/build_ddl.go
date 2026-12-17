@@ -823,9 +823,11 @@ func buildCreateTable(
 		if tableDef == nil {
 			return nil, moerr.NewNoSuchTable(ctx.GetContext(), dbName, tblName)
 		}
+		hadStructuredChecks := len(tableDef.Checks) > 0
 		if err := recoverLegacyChecksForCreateLike(ctx, tableDef); err != nil {
 			return nil, err
 		}
+		recoveredLegacyChecks := !hadStructuredChecks && len(tableDef.Checks) > 0
 		if len(tableDef.Checks) > 0 {
 			if err := requireCheckConstraintProtocol(ctx.GetContext(), ctx.GetProcess()); err != nil {
 				return nil, err
@@ -850,16 +852,17 @@ func buildCreateTable(
 		}
 		tableDef.IsTemporary = stmt.Temporary
 
-		// CHECK expressions are stored in source-session SQL syntax. Exclude them
-		// from the temporary SQL skeleton because the rewrite parser uses the
-		// ordinary SQL mode, then restore the structured metadata below.
+		// Structured CHECK expressions are stored in source-session SQL syntax,
+		// so exclude them from the temporary ordinary-mode skeleton and restore
+		// them via InheritedExpressions. Keep recovered legacy checks in the
+		// rewritten CreateSQL so persisted DDL matches the recovered metadata.
 		_, newStmt, err := constructCreateTableSQL(
 			ctx,
 			tableDef,
 			snapshot,
 			true,
 			cloneStmt,
-			false,
+			recoveredLegacyChecks,
 		)
 		if err != nil {
 			return nil, err
