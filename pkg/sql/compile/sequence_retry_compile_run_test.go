@@ -670,12 +670,17 @@ func TestCompileRunSequenceRetryDerivedBudgetRenewalSucceeds(t *testing.T) {
 	}
 }
 
-// BeginAttempt runs after the admission sample has been recorded. Advance
-// only the decision clock by one renewal interval so a delayed sample cannot
-// take the young-baseline path. The real attempt deadline still drives expiry.
+// BeginAttempt runs after the admission sample has been recorded.
+// Give the decision clock a lower bound one interval past admission.
+// Later windows must still be able to expire on the real clock.
 func (f *crFixture) ageAdmissionBaseline() {
 	eligible := time.Now().Add(crWindow)
-	f.state.SetClockForTesting(func() time.Time { return eligible })
+	f.state.SetClockForTesting(func() time.Time {
+		if now := time.Now(); now.After(eligible) {
+			return now
+		}
+		return eligible
+	})
 }
 
 // T3 — static-and-held no-progress terminal: the committed tuple never
@@ -683,7 +688,10 @@ func (f *crFixture) ageAdmissionBaseline() {
 // first eligible expiry decision surfaces the named terminal exactly once.
 func TestCompileRunSequenceRetryStaticHeldTerminal(t *testing.T) {
 	f := newCrFixture(t, "select nextval('seqa')")
-	f.exec.failAlloc(crSeqA)
+	// Gen 1 must terminate before allocating. If the probe incorrectly
+	// reports success, let the allocation drain so the assertion fails
+	// instead of scripting an endless series of new conflicts.
+	f.exec.failAlloc(crSeqA, 0)
 	f.exec.probeHeld[crSeqA] = true
 	f.sink.beforeGen[1] = func() {
 		f.ageAdmissionBaseline()
@@ -765,13 +773,11 @@ func TestCompileRunSequenceRetryCallerCancelMidConversionDecision(t *testing.T) 
 // T6 + T8 — unchanged-but-acquirable resolution closes the episode (Z1)
 // and the conversion-facing seam re-admits it FRESH: the new window is
 // distinct from the retired one, the new watch entry carries a new
-// baseline sample, and the drained generation then succeeds. Choreography:
-// gen 0 fails and admits the episode; gen 1 (the first retry) spans the
-// window in a single allocation, so its in-flight decision finds the row
-// unchanged but acquirable — resolution closes the episode; the retry's
-// scripted failures re-conflict after closure, so the conversion-facing
-// seam admits a FRESH episode with a new baseline sample and a new
-// window; gen 2 is unscripted and drains from the recorded state.
+// baseline sample, and the drained generation then succeeds.
+// Gen 0 admits the episode. Gen 1 observes expiry either at entry after
+// slow admission or during allocation. The unchanged but acquirable row
+// closes the episode. Scripted conflicts then force fresh admission,
+// and gen 2 drains from the recorded state.
 func TestCompileRunSequenceRetryResolutionClosesAndReadmits(t *testing.T) {
 	f := newCrFixture(t, "select nextval('seqa')")
 	f.exec.failAlloc(crSeqA, 0, 1)
