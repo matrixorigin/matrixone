@@ -17,6 +17,7 @@ package optools
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -164,7 +165,10 @@ exit 127
 		}
 		cmd.Env = append(cmd.Env, value)
 	}
-	cmd.Env = append(cmd.Env, "PATH="+dir+string(os.PathListSeparator)+os.Getenv("PATH"), "UT_WORKDIR="+root, "CASE_DIR="+root, "UT_LINK_PARALLEL=0", "GOFLAGS=")
+	// Scheduling fixtures model one test binary per package. The race-scope
+	// split (a second binary built without -race) has its own fixtures, which
+	// set UT_EMBEDDED_RACE_SCOPE=racy.
+	cmd.Env = append(cmd.Env, "PATH="+dir+string(os.PathListSeparator)+os.Getenv("PATH"), "UT_WORKDIR="+root, "CASE_DIR="+root, "UT_LINK_PARALLEL=0", "GOFLAGS=", "UT_EMBEDDED_RACE_SCOPE=all")
 	if python3 != "" {
 		cmd.Env = append(cmd.Env, "MATRIXONE_TEST_REAL_PYTHON3="+python3)
 	}
@@ -256,7 +260,7 @@ func TestMakeUTProcessPoolConfiguration(t *testing.T) {
 	}
 	ciPlanParallel := "1"
 	if ciParallel == 8 {
-		ciPlanParallel = "2"
+		ciPlanParallel = "4"
 	}
 
 	// CI uses a detached, untagged shallow checkout. Reproduce its real Git
@@ -296,7 +300,7 @@ func TestMakeUTProcessPoolConfiguration(t *testing.T) {
 		{name: "embedded-batches-invalid", args: []string{"UT_EMBEDDED_BATCHES=8"}, want: "8 2 2 0", embeddedBatches: "8", validationError: "UT_EMBEDDED_BATCHES must be"},
 		{name: "bounded-issues-default", want: "8 2 2 0", accepted: true},
 		{name: "ci-issues-budget", args: []string{"UT_PARALLEL=" + strconv.Itoa(ciParallel)}, want: "8 4 4 0", planParallel: ciPlanParallel, accepted: true},
-		{name: "eight-core-linux-default", args: []string{"UT_PARALLEL=8"}, want: "8 4 4 0", planParallel: "2", accepted: true},
+		{name: "eight-core-linux-default", args: []string{"UT_PARALLEL=8"}, want: "8 4 4 0", planParallel: "4", accepted: true},
 		{name: "eight-core-one-heavy-slot", args: []string{"UT_PARALLEL=8", "HEAVY_RACE_PARALLEL=1"}, want: "8 4 4 0", planParallel: "1", accepted: true},
 		{name: "eight-core-explicit-plan-overrides-heavy-slot", args: []string{"UT_PARALLEL=8", "HEAVY_RACE_PARALLEL=1", "PLAN_RACE_PARALLEL=2"}, want: "8 4 4 0", planParallel: "2", accepted: true},
 		{name: "eight-core-one-plan-shard", args: []string{"UT_PARALLEL=8", "PLAN_RACE_SHARDS=1"}, want: "8 4 4 0", planParallel: "1", accepted: true},
@@ -545,6 +549,9 @@ func TestHeavyPlanSchedulesEngineBeforeResourceWave(t *testing.T) {
 		{"profile-plan-failure", "", "8", "1", "2", "0", "0", "9", "1", "6", "linux", "2", "4"},
 		{"profile-plan-undrained", "", "8", "1", "2", "0", "0", "125", "1", "6", "linux", "2", "4"},
 		{"profile-engine-undrained", "", "8", "1", "2", "125", "0", "0", "1", "6", "linux", "2", "4"},
+		{"default-linux-four-plan-slots", "", "8", "1", "4", "0", "0", "0", "0", "6", "linux", "4", "6"},
+		{"four-plan-profile-plan-failure", "", "8", "1", "4", "0", "0", "9", "1", "6", "linux", "4", "6"},
+		{"four-plan-profile-plan-undrained", "", "8", "1", "4", "0", "0", "125", "1", "6", "linux", "4", "6"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -634,11 +641,11 @@ printf '\nREPORT\n'
 	cat "$UT_REPORT"
 `
 			transform := func(text string) string {
-				const anchor = "            join_ut_owner ENGINE_RACE_JOB_PID ENGINE_RACE_DRAIN_FAILED\n            engine_status=$?\n"
+				const anchor = "    join_ut_owner ENGINE_RACE_JOB_PID ENGINE_RACE_DRAIN_FAILED\n    stage_status=$?\n"
 				if got := strings.Count(text, anchor); got != 1 {
 					t.Fatalf("engine join anchor count = %d, want 1", got)
 				}
-				return strings.Replace(text, anchor, anchor+"            ut_test_after_engine_wait\n", 1)
+				return strings.Replace(text, anchor, anchor+"    ut_test_after_engine_wait\n", 1)
 			}
 			script = "function ut_test_after_engine_wait() {\n touch \"$CASE_DIR/engine-joined\"\n [[ ! -e \"$CASE_DIR/heavy-started\" ]] || exit 97\n}\n" + script
 			expectedHeavyParallel := effectiveBudget
@@ -1983,6 +1990,11 @@ func TestRunTestsPlacesHNSWBeforeLightIssuesOverlap(t *testing.T) {
 	t.Parallel()
 	mock := `#!/bin/bash
 if [[ "$1" == version ]]; then exit 0; fi
+if [[ "$*" == *pkg/vectorindex/hnsw* && "$*" == *pkg/light-package* ]]; then
+ printf 'light-with-hnsw\n'
+ touch "$CASE_DIR/hnsw-done"
+ exit 0
+fi
 if [[ "$*" == *pkg/vectorindex/hnsw* ]]; then
  printf 'hnsw\n'
  touch "$CASE_DIR/hnsw-done"
@@ -2036,6 +2048,8 @@ exit 0
 `
 	type lightScheduleCase struct {
 		name, parallel, lightParallel, expectedLightParallel, overlap, overlapParallel, expectOverlap, expected, expectedStatus, forceLaunchFailure, prebuild, expectPrebuildActive, embeddedStatus string
+		// hnswInLight is UT_HNSW_IN_LIGHT; empty keeps the exclusive HNSW stage.
+		hnswInLight string
 	}
 	cases := []lightScheduleCase{
 		{name: "default-off", parallel: "6", lightParallel: "__default__", expectedLightParallel: "6", overlap: "__default__", overlapParallel: "2", expectOverlap: "0", expected: "light\nlight-end\nhnsw\nserial\nserial-end", expectedStatus: "0", forceLaunchFailure: "0"},
@@ -2099,7 +2113,12 @@ if [[ "$PREBUILD_VALUE" == 1 ]]; then
 fi
 `
 			runCase := func(caseData lightScheduleCase) ([]byte, error) {
+				hnswInLight := caseData.hnswInLight
+				if hnswInLight == "" {
+					hnswInLight = "0"
+				}
 				return scheduleHarnessWithMock(t, script, mock,
+					"UT_HNSW_IN_LIGHT="+hnswInLight,
 					"UT_PARALLEL_VALUE="+caseData.parallel,
 					"UT_LIGHT_PARALLEL_VALUE="+caseData.lightParallel,
 					"UT_OVERLAP_VALUE="+caseData.overlap,
@@ -2127,6 +2146,9 @@ fi
 			// Keep the existing subtest identity set stable while adding the
 			// new budget and fallback counterexamples as same-test harness runs.
 			for _, extra := range []lightScheduleCase{
+				// HNSW joins the light wave: one light command carries it and no
+				// exclusive HNSW command runs.
+				{name: "hnsw-in-light", parallel: "8", lightParallel: "__default__", expectedLightParallel: "8", overlap: "0", overlapParallel: "2", expectOverlap: "0", expected: "light-with-hnsw\nserial\nserial-end", expectedStatus: "0", forceLaunchFailure: "0", hnswInLight: "1"},
 				{name: "explicit-light-six", parallel: "6", lightParallel: "6", expectedLightParallel: "6", overlap: "0", overlapParallel: "2", expectOverlap: "0", expected: "light\nlight-end\nhnsw\nserial\nserial-end", expectedStatus: "0", forceLaunchFailure: "0"},
 				{name: "overlap-capped", parallel: "6", lightParallel: "1", expectedLightParallel: "1", overlap: "1", overlapParallel: "4", expectOverlap: "1", expected: "hnsw\nserial\nserial-end\nlight\nlight-end", expectedStatus: "0", forceLaunchFailure: "0"},
 				{name: "overlap-fallback-capped", parallel: "6", lightParallel: "1", expectedLightParallel: "1", overlap: "1", overlapParallel: "4", expectOverlap: "0", expected: "hnsw\nlight\nlight-end\nserial\nserial-end", expectedStatus: "0", forceLaunchFailure: "1"},
@@ -2221,5 +2243,212 @@ printf 'TERMS %s\n' "$handled"
 	child := strings.Fields(lines[1])
 	if len(child) != 3 || child[0] != "CHILD" || child[1] != child[2] || child[1] == mainPID {
 		t.Fatalf("subshell did not identify its actual process: %s", out)
+	}
+}
+
+func TestGoldLinkerFollowsTheToolchain(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	// A fake compiler accepts -fuse-ld=gold unless it is named "nogold".
+	compiler := func(name string) string {
+		path := filepath.Join(dir, name)
+		body := "#!/bin/bash\n[[ \"$(basename \"$0\")\" != nogold* ]] || exit 1\nfor a; do [[ \"$a\" != -o ]] || out=1; done\n[[ -n \"$out\" ]] && exit 0 || exit 2\n"
+		if err := os.WriteFile(path, []byte(body), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	gold, noGold := compiler("gold-cc"), compiler("nogold-cc")
+	for _, tc := range []struct {
+		name, cc, cxx, knob, initial, want string
+	}{
+		{"both-accept", gold, gold, "1", "-lm", "-lm -fuse-ld=gold"},
+		{"cxx-lacks-gold", gold, noGold, "1", "-lm", "-lm"},
+		{"cc-lacks-gold", noGold, gold, "1", "-lm", "-lm"},
+		{"disabled", gold, gold, "0", "-lm", "-lm"},
+		{"caller-linker-kept", gold, gold, "1", "-lm -fuse-ld=lld", "-lm -fuse-ld=lld"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			script := `source ./run_ut.sh UT
+function logger() { :; }
+CGO_LDFLAGS="$INITIAL"
+enable_gold_linker
+printf 'flags=%s\n' "$CGO_LDFLAGS"
+`
+			out, err := scheduleHarness(t, script, "CC="+tc.cc, "CXX="+tc.cxx, "UT_GOLD_LINKER="+tc.knob, "INITIAL="+tc.initial)
+			if err != nil {
+				t.Fatalf("%v\n%s", err, out)
+			}
+			if !strings.Contains(string(out), "flags="+tc.want+"\n") {
+				t.Fatalf("got %s, want flags=%s", out, tc.want)
+			}
+		})
+	}
+}
+
+func TestIssuesJoinEmbeddedPoolOnPooledProfile(t *testing.T) {
+	t.Parallel()
+	mock := "#!/bin/bash\nexit 0\n"
+	for _, tc := range []struct {
+		name, poolIssues, issuesBatches string
+		wantPooled                      bool
+	}{
+		{"pooled-profile", "1", "8", true},
+		{"opt-out", "0", "8", false},
+		{"four-issue-batches", "1", "4", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			script := `source ./run_ut.sh UT
+function logger() { :; }
+function make() { :; }
+function egrep() { echo fake.pb.go; }
+MO_CL_CUDA=1
+UT_SHARD=all
+UT_PARALLEL=8 OSTYPE_PREFIX=linux UT_EMBEDDED_BATCHES=4 UT_EMBEDDED_PACKAGE_PARALLEL=4
+UT_ISSUES_BATCH_PARALLEL=4 UT_OVERLAP_PLAN=0 UT_PREBUILD_EMBEDDED=0
+function go() {
+ if [[ "$1" != list ]]; then return 0; fi
+ if [[ "$*" == *"./pkg/sql/plan"* ]]; then echo github.com/matrixorigin/matrixone/pkg/sql/plan; return 0; fi
+ if [[ "$*" == *"./pkg/vm/engine/test"* ]]; then echo github.com/matrixorigin/matrixone/pkg/vm/engine/test; return 0; fi
+ if [[ "$*" == *"./pkg/vectorindex/hnsw"* ]]; then echo github.com/matrixorigin/matrixone/pkg/vectorindex/hnsw; return 0; fi
+ if [[ "$*" == *"./pkg/tests/issues"* ]]; then echo github.com/matrixorigin/matrixone/pkg/tests/issues; return 0; fi
+ if [[ "$*" == *"./pkg/backup"* ]]; then echo github.com/matrixorigin/matrixone/pkg/backup; return 0; fi
+ if [[ "$*" == *"./..."* ]]; then
+  printf '%s\n' github.com/matrixorigin/matrixone/pkg/{sql/plan,vm/engine/test,vectorindex/hnsw,tests/issues,tests/embedded,light-package,backup}
+ fi
+}
+function list_embedded_cluster_test_packages() { echo github.com/matrixorigin/matrixone/pkg/tests/embedded; }
+function run_engine_race_shards() { printf 'engine\n' > "$ENGINE_RACE_REPORT"; return 0; }
+function run_plan_race_shards() { return 0; }
+function run_race_test_batches() { printf '%s\n' "$1" >> "$CASE_DIR/serial"; : > "$PREBUILT_RACE_REPORT"; return 0; }
+function run_embedded_tests() { printf '%s\n' "$1" > "$CASE_DIR/embedded-scope"; return 0; }
+trap handle_ut_termination TERM
+run_tests
+[[ "$UT_TEST_STATUS" == 0 ]] || exit 90
+grep -Fxq github.com/matrixorigin/matrixone/pkg/tests/embedded "$CASE_DIR/embedded-scope" || exit 91
+if [[ "$WANT_POOLED" == true ]]; then
+ grep -Fxq github.com/matrixorigin/matrixone/pkg/tests/issues "$CASE_DIR/embedded-scope" || exit 92
+ [[ ! -e "$CASE_DIR/serial" ]] || exit 93
+else
+ ! grep -Fxq github.com/matrixorigin/matrixone/pkg/tests/issues "$CASE_DIR/embedded-scope" || exit 94
+ [[ "$(cat "$CASE_DIR/serial")" == github.com/matrixorigin/matrixone/pkg/tests/issues ]] || exit 95
+fi
+`
+			out, err := scheduleHarnessWithMock(t, script, mock, "UT_POOL_ISSUES="+tc.poolIssues,
+				"UT_ISSUES_BATCHES="+tc.issuesBatches, "WANT_POOLED="+strconv.FormatBool(tc.wantPooled))
+			if err != nil {
+				t.Fatalf("%v\n%s", err, out)
+			}
+		})
+	}
+}
+
+func TestLightScopeStartsLongestProfiledPackagesFirst(t *testing.T) {
+	t.Parallel()
+	profile := filepath.Join(t.TempDir(), "light.tsv")
+	body := "# comment\nslow\t90000\nmid\t30000\nbad\t0\nabsent\t50000\nalso-bad\tx\n"
+	if err := os.WriteFile(profile, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, profile, want string
+	}{
+		// Profiled packages lead by cost; the rest keep their input order.
+		{"profiled", profile, "a,mid,b,slow,bad,c|slow,mid,a,b,bad,c"},
+		{"missing-profile", profile + ".none", "a,mid,b,slow|a,mid,b,slow"},
+		{"no-profile", "", "b,a|b,a"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			in, want, _ := strings.Cut(tc.want, "|")
+			script := `source ./run_ut.sh UT
+function logger() { echo "logger $*" >&2; }
+scope=$(printf '%s\n' ${INPUT//,/ })
+order_scope_by_cost "$scope" "$PROFILE" | paste -sd, - | sed 's/^/order=/'
+`
+			out, err := scheduleHarness(t, script, "INPUT="+in, "PROFILE="+tc.profile)
+			if err != nil {
+				t.Fatalf("%v\n%s", err, out)
+			}
+			if !strings.Contains(string(out), "order="+want+"\n") {
+				t.Fatalf("got %s, want order=%s", out, want)
+			}
+		})
+	}
+}
+
+func TestPlanWarmBuildsThePlanWaveBinary(t *testing.T) {
+	t.Parallel()
+	// The mock go writes the -o file, records its arguments and niceness, and
+	// fails or blocks on request.
+	mock := `#!/bin/bash
+[[ "$1" == test && " $* " == *" -c "* ]] || exit 0
+out=""
+prev=""
+for a; do [[ "$prev" == -o ]] && out=$a; prev=$a; done
+printf '%s\n' "$*" > "$CASE_DIR/warm-args"
+printf '%s\n' "$(ps -o ni= -p $$ | tr -d ' ')" > "$CASE_DIR/warm-nice"
+case "$WARM_MODE" in
+ fail) printf partial > "$out"; exit 7 ;;
+ block) printf ready > "$CASE_DIR/warm-ready"; while :; do sleep 0.05; done ;;
+esac
+printf binary > "$out"
+`
+	for _, tc := range []struct {
+		name, knob, mode string
+		wantStarted      bool
+		wantBinary       bool
+	}{
+		{"built", "1", "ok", true, true},
+		{"failed-build-removed", "1", "fail", true, false},
+		{"disabled", "0", "ok", false, false},
+		{"stopped", "1", "block", true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			script := `source ./run_ut.sh UT
+function logger() { echo "logger $*"; }
+G_WKSP=$CASE_DIR G_TS=ts
+GO_RACE_TEST_FLAGS=(-race) TAGS=matrixone_test
+start_plan_warm github.com/matrixorigin/matrixone/pkg/sql/plan
+[[ -n "$PLAN_WARM_PID" ]] && echo started=1 || echo started=0
+if [[ "$WARM_MODE" == block ]]; then
+  until [[ -e "$CASE_DIR/warm-ready" ]]; do sleep 0.05; done
+  stop_plan_warm
+else
+  join_plan_warm
+fi
+echo "pid=$PLAN_WARM_PID"
+[[ -e "$(plan_race_test_binary_path)" ]] && echo binary=1 || echo binary=0
+[[ "$(plan_race_test_binary_path)" == "$CASE_DIR/ts-plan-race.test" ]] && echo path=ok
+[[ -e "$CASE_DIR/warm-nice" ]] && echo "nice=$(cat "$CASE_DIR/warm-nice")"
+[[ -e "$CASE_DIR/warm-args" ]] && echo "args=$(cat "$CASE_DIR/warm-args")"
+true
+`
+			out, err := scheduleHarnessWithMock(t, script, mock, "UT_PLAN_WARM="+tc.knob, "WARM_MODE="+tc.mode)
+			if err != nil {
+				t.Fatalf("%v\n%s", err, out)
+			}
+			text := string(out)
+			want := []string{"pid=\n", "path=ok\n",
+				fmt.Sprintf("started=%d\n", map[bool]int{false: 0, true: 1}[tc.wantStarted]),
+				fmt.Sprintf("binary=%d\n", map[bool]int{false: 0, true: 1}[tc.wantBinary])}
+			for _, w := range want {
+				if !strings.Contains(text, w) {
+					t.Fatalf("missing %q in\n%s", w, text)
+				}
+			}
+			if tc.wantStarted && (!strings.Contains(text, "nice=19\n") ||
+				!strings.Contains(text, " -race ") ||
+				!strings.Contains(text, " -c -o ") ||
+				!strings.Contains(text, "/ts-plan-race.test github.com/matrixorigin/matrixone/pkg/sql/plan\n")) {
+				t.Fatalf("warm build must run at nice 19 as the plan wave's go test -c:\n%s", text)
+			}
+			if tc.mode == "fail" && !strings.Contains(text, "plan race warm build exited 7") {
+				t.Fatalf("failed warm build not reported:\n%s", text)
+			}
+		})
 	}
 }

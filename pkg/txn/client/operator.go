@@ -317,6 +317,7 @@ type txnOperator struct {
 		tryAcquireUnknownCommit            func() bool
 		unknownCommitResolved              func()
 		boundedUnlock                      *lockservice.BoundedUnlockToken
+		lastBoundedUnlockStatus            atomic.Uint32
 		cache                              sync.Map
 	}
 
@@ -763,6 +764,7 @@ func (tc *txnOperator) initReset(sealRunSQL bool) {
 	tc.reset.tryAcquireUnknownCommit = nil
 	tc.reset.unknownCommitResolved = nil
 	tc.reset.boundedUnlock = nil
+	tc.reset.lastBoundedUnlockStatus.Store(uint32(lockservice.BoundedUnlockNone))
 	tc.reset.cache = sync.Map{}
 }
 
@@ -1210,7 +1212,7 @@ func (tc *txnOperator) rollback(ctx context.Context) (err error) {
 		return err
 	}
 	outcome := txnTerminalOutcomeFailed
-	if err == nil {
+	if err == nil && tc.LastBoundedUnlockStatus() != lockservice.BoundedUnlockFailed {
 		outcome = txnTerminalOutcomeSucceeded
 	}
 	tc.mu.Lock()
@@ -1536,7 +1538,7 @@ func (tc *txnOperator) doWrite(
 				// successful commit into an error and make workspace finalization
 				// roll back committed objects, but the unresolved locks still make
 				// this operator generation unsafe to reuse.
-				if tc.unlock(ctx) != nil {
+				if tc.unlock(ctx) != nil || tc.LastBoundedUnlockStatus() == lockservice.BoundedUnlockFailed {
 					tc.mu.terminalOutcome = txnTerminalOutcomeFailed
 				}
 			}()
@@ -2032,16 +2034,34 @@ func (tc *txnOperator) unlock(ctx context.Context) error {
 		tc.reset.boundedUnlock = nil
 		unlockCtx, cancel := context.WithTimeout(ctx, tc.opts.unlockWait)
 		defer cancel()
-		err = token.Unlock(unlockCtx, tc.mu.txn.ID, tc.mu.txn.CommitTS)
-	} else {
-		err = tc.lockService.Unlock(ctx, tc.mu.txn.ID, tc.mu.txn.CommitTS)
+		var status lockservice.BoundedUnlockStatus
+		status, err = token.UnlockWithStatus(unlockCtx, tc.mu.txn.ID, tc.mu.txn.CommitTS)
+		tc.reset.lastBoundedUnlockStatus.Store(uint32(status))
+		if err != nil {
+			tc.logger.Error("failed to unlock txn",
+				util.TxnField(tc.mu.txn),
+				zap.String("bounded-unlock-status", status.String()),
+				zap.Error(err))
+		} else if status != lockservice.BoundedUnlockInlineReleased {
+			tc.logger.Warn("bounded txn unlock did not release inline",
+				util.TxnField(tc.mu.txn),
+				zap.String("bounded-unlock-status", status.String()))
+		}
+		return err
 	}
+	err = tc.lockService.Unlock(ctx, tc.mu.txn.ID, tc.mu.txn.CommitTS)
 	if err != nil {
 		tc.logger.Error("failed to unlock txn",
 			util.TxnField(tc.mu.txn),
 			zap.Error(err))
 	}
 	return err
+}
+
+var _ BoundedUnlockStatusProvider = (*txnOperator)(nil)
+
+func (tc *txnOperator) LastBoundedUnlockStatus() lockservice.BoundedUnlockStatus {
+	return lockservice.BoundedUnlockStatus(tc.reset.lastBoundedUnlockStatus.Load())
 }
 
 func (tc *txnOperator) releaseInternalUnknownCommitAdmission() {

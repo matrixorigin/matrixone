@@ -111,11 +111,28 @@ func (r *CsvReader) Open(param *ExternalParam, proc *process.Process) (fileEmpty
 	}
 	// readFile selected this Open's absolute per-file range. Only offset zero
 	// is a stream BOM; IGNORE prescans and shard starts expose data at nonzero.
+	codec := crt.GetCompressType(param.Extern.CompressType, param.Fileparam.Filepath)
 	preserveBOM := param.Extern.ExternType == int32(pbplan.ExternType_LOAD) &&
 		param.Extern.Format == tree.CSV &&
 		!param.Extern.Local && param.Extern.ScanType != tree.INLINE &&
-		crt.GetCompressType(param.Extern.CompressType, param.Fileparam.Filepath) == tree.NOCOMPRESS &&
+		codec == tree.NOCOMPRESS &&
 		len(param.FileOffset) > 0 && param.FileOffset[0] != 0
+	var parallel *localCSVParallel
+	if workers := localCSVWorkers(param, proc); workers >= 2 {
+		parallel = &localCSVParallel{workers: workers, param: param}
+		if param.Extern.Local {
+			pipe := proc.GetLoadLocalReader()
+			parallel.interrupt = func() { _ = pipe.CloseWithError(context.Canceled) }
+		} else {
+			// The owned disk reader shares its sync.Once with decoder Close.
+			parallel.interrupt = func() { _ = baseReader.Close() }
+		}
+		if codec == tree.GZIP || codec == tree.GZ {
+			// gzip.NewReader synchronously reads the header before start.
+			stop := parallel.watchAbort(proc.Ctx)
+			defer stop()
+		}
+	}
 	r.reader, err = crt.GetUnCompressReader(proc, param.Extern.CompressType, param.Fileparam.Filepath, baseReader)
 	if err != nil {
 		baseReader.Close()
@@ -136,9 +153,9 @@ func (r *CsvReader) Open(param *ExternalParam, proc *process.Process) (fileEmpty
 	}
 	csvParser.SetPreserveBOM(preserveBOM)
 	r.plh = &ParseLineHandler{csvReader: csvParser}
-	if workers := localCSVWorkers(param, proc); workers >= 2 && csvParser.SupportsBoundaryScan() {
-		r.parallel = &localCSVParallel{workers: workers, param: param, source: r.reader,
-			ingress: proc.GetLoadLocalReader()}
+	if parallel != nil && csvParser.SupportsBoundaryScan() {
+		parallel.source = r.reader
+		r.parallel = parallel
 	}
 	return false, nil
 }
