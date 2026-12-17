@@ -1596,6 +1596,51 @@ func TestLockSuccWithKeepBindTimeout(t *testing.T) {
 
 }
 
+func TestRemoteDeadlockVictimLifetime(t *testing.T) {
+	runLockServiceTestsWithLevel(t, zapcore.InfoLevel, []string{"s1", "s2", "s3"}, 10*time.Second,
+		func(_ *lockTableAllocator, services []*service) {
+			first, sender, owner := services[0], services[1], services[2]
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			victim := []byte("t1")
+			_, err := owner.Lock(ctx, 0, [][]byte{{1}}, victim, pb.LockOptions{
+				Granularity: pb.Granularity_Row, Mode: pb.LockMode_Exclusive, Policy: pb.WaitPolicy_Wait,
+			})
+			require.NoError(t, err)
+			require.Nil(t, sender.activeTxnHolder.getActiveTxn(victim, false, ""))
+
+			// Model t2 -> t3 -> t1 -> t2. The highest-ranked txn, t1, waits
+			// on the third service and will never close on the second.
+			d := sender.deadlockDetector
+			d.waitTxnsFetchFunc = func(_ context.Context, txn pb.WaitTxn, w *waiters) (bool, error) {
+				switch string(txn.TxnID) {
+				case "t3":
+					return w.add(pb.WaitTxn{TxnID: victim}, owner.serviceID), nil
+				case "t1":
+					return w.add(pb.WaitTxn{TxnID: []byte("t2")}, first.serviceID), nil
+				}
+				return true, nil
+			}
+			require.NoError(t, d.check([]byte("t2"), pb.WaitTxn{TxnID: []byte("t3"), WaiterAddress: sender.serviceID}))
+			require.Eventually(t, func() bool {
+				d.mu.Lock()
+				defer d.mu.Unlock()
+				return len(d.mu.activeCheckTxn) == 0
+			}, 5*time.Second, time.Millisecond)
+
+			_, retained := d.ignoreTxns.Load(string(victim))
+			require.False(t, retained, "sender cannot clean up a remote-only victim")
+			_, retained = owner.deadlockDetector.ignoreTxns.Load(string(victim))
+			require.True(t, retained, "suppress the victim while its local txn is live")
+			require.NoError(t, owner.Unlock(ctx, victim, timestamp.Timestamp{}))
+			_, retained = owner.deadlockDetector.ignoreTxns.Load(string(victim))
+			require.False(t, retained)
+			sender.abortDeadlockTxn(pb.WaitTxn{TxnID: victim, WaiterAddress: owner.serviceID}, ErrDeadLockDetected)
+			_, retained = owner.deadlockDetector.ignoreTxns.Load(string(victim))
+			require.False(t, retained, "late abort must not recreate a closed entry")
+		}, nil)
+}
+
 func TestAbortRemoteDeadlockTxn(t *testing.T) {
 	runLockServiceTestsWithLevel(
 		t,

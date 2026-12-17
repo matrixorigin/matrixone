@@ -89,6 +89,12 @@ func (d *detector) close() {
 	close(d.c)
 }
 
+// Only the service applying the abort is guaranteed to see txnClosed.
+// Serialize both operations under the live transaction's lock.
+func (d *detector) txnAborted(txnID []byte) {
+	d.ignoreTxns.Store(string(txnID), struct{}{})
+}
+
 func (d *detector) txnClosed(txnID []byte) {
 	v := util.UnsafeBytesToString(txnID)
 	d.ignoreTxns.Delete(v)
@@ -159,7 +165,6 @@ func (d *detector) doCheck(ctx context.Context) {
 				if err == nil {
 					err = ErrDeadLockDetected
 				}
-				d.ignoreTxns.Store(string(deadlockTxn.TxnID), struct{}{})
 				d.waitTxnAbortFunc(deadlockTxn, err)
 			}
 			d.mu.Lock()
