@@ -612,6 +612,58 @@ func (mp *MysqlProtocolImpl) Reset(ses *Session) {
 	mp.SetSession(ses)
 }
 
+type mysqlProtocolSessionState struct {
+	session      *Session
+	username     string
+	database     string
+	authResponse []byte
+	authString   []byte
+	salt         []byte
+}
+
+func (mp *MysqlProtocolImpl) snapshotSessionState() mysqlProtocolSessionState {
+	mp.m.Lock()
+	defer mp.m.Unlock()
+	return mysqlProtocolSessionState{
+		session:      mp.ses,
+		username:     mp.GetUserName(),
+		database:     mp.GetDatabaseName(),
+		authResponse: append([]byte(nil), mp.authResponse...),
+		authString:   append([]byte(nil), mp.authString...),
+		salt:         append([]byte(nil), mp.salt...),
+	}
+}
+
+func (mp *MysqlProtocolImpl) restoreSessionState(state mysqlProtocolSessionState) {
+	mp.m.Lock()
+	defer mp.m.Unlock()
+	mp.ses = state.session
+	if mp.tcpConn != nil {
+		mp.tcpConn.SetSession(state.session)
+	}
+	mp.username.Store(state.username)
+	mp.database.Store(state.database)
+	mp.authResponse = append(mp.authResponse[:0], state.authResponse...)
+	mp.authString = append(mp.authString[:0], state.authString...)
+	mp.salt = append(mp.salt[:0], state.salt...)
+}
+
+func (mp *MysqlProtocolImpl) beginRefreshSessionAuth(
+	ses *Session, username, database string, authResponse, salt []byte,
+) {
+	mp.m.Lock()
+	defer mp.m.Unlock()
+	mp.ses = ses
+	if mp.tcpConn != nil {
+		mp.tcpConn.SetSession(ses)
+	}
+	mp.username.Store(username)
+	mp.database.Store(database)
+	mp.authResponse = append(mp.authResponse[:0], authResponse...)
+	mp.authString = nil
+	mp.salt = append(mp.salt[:0], salt...)
+}
+
 func (mp *MysqlProtocolImpl) GetConnectAttrs() map[string]string {
 	mp.m.Lock()
 	defer mp.m.Unlock()
@@ -639,7 +691,9 @@ func (mp *MysqlProtocolImpl) SetSession(ses *Session) {
 	mp.m.Lock()
 	defer mp.m.Unlock()
 	mp.ses = ses
-	mp.tcpConn.SetSession(ses)
+	if mp.tcpConn != nil {
+		mp.tcpConn.SetSession(ses)
+	}
 }
 
 // handshake response 41
@@ -1505,7 +1559,7 @@ func (mp *MysqlProtocolImpl) authenticateUser(ctx context.Context, ses *Session)
 				return err
 			}
 		} else {
-			return moerr.NewInternalError(ctx, "check password failed")
+			return markAuthenticationRejected(moerr.NewInternalError(ctx, "check password failed"))
 		}
 	} else {
 		ses.Debugf(ctx, "skip authenticate user")

@@ -1100,16 +1100,16 @@ func RewriteError(err error, username string) (uint16, string, string) {
 		sqlState = failed.SqlStates[0]
 	} else {
 		//Reference To : https://github.com/matrixorigin/matrixone/pull/12396/files#r1374443578
-		switch errImpl := err.(type) {
-		case *moerr.Error:
-			if errImpl.MySQLCode() != moerr.ER_UNKNOWN_ERROR {
-				errorCode = errImpl.MySQLCode()
+		var moErr *moerr.Error
+		if errors.As(err, &moErr) {
+			if moErr.MySQLCode() != moerr.ER_UNKNOWN_ERROR {
+				errorCode = moErr.MySQLCode()
 			} else {
-				errorCode = errImpl.ErrorCode()
+				errorCode = moErr.ErrorCode()
 			}
 			msg = err.Error()
-			sqlState = errImpl.SqlState()
-		default:
+			sqlState = moErr.SqlState()
+		} else {
 			failed := moerr.MysqlErrorMsgRefer[moerr.ER_INTERNAL_ERROR]
 			msg = err.Error()
 			errorCode = failed.ErrorCode

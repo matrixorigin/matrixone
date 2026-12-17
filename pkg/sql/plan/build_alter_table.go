@@ -482,9 +482,9 @@ type AlterTableContext struct {
 	UpdateSqls   []string
 }
 
-func (alter *AlterTableContext) checkInlineCheckDependency(ctx context.Context, col *ColDef) error {
-	if check := alter.inlineChecks[col.Name]; check != nil {
-		return checkColumnDependencyError(ctx, col, check)
+func (ctx *AlterTableContext) checkInlineCheckDependency(reqCtx context.Context, col *ColDef) error {
+	if check := ctx.inlineChecks[col.Name]; check != nil {
+		return checkColumnDependencyError(reqCtx, col, check)
 	}
 	return nil
 }

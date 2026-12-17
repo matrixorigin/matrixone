@@ -49,8 +49,19 @@ type tableLockHolder struct {
 }
 
 type lockTableIntent struct {
-	bind  pb.LockTable
-	table lockTable
+	attempts     uint32 // remote attempts not known to have been rejected
+	ownerChanged bool   // settle pending requests before deciding whether to fence
+	bind         pb.LockTable
+	table        lockTable
+}
+
+func (i lockTableIntent) remoteTable() *remoteLockTable {
+	table := i.table
+	if proxy, ok := table.(*localLockTableProxy); ok {
+		table = proxy.remote
+	}
+	remote, _ := table.(*remoteLockTable)
+	return remote
 }
 
 // activeTxn one goroutine write, multi goroutine read
@@ -67,6 +78,9 @@ type activeTxn struct {
 	closing        atomic.Bool
 	generation     uint64
 
+	// A follower sends no RPC, but a grant can make it the next remote
+	// holder. Pin the original proxy until lockAdded takes over under txn.Lock.
+	proxyWaits     []*sharedOps
 	remoteInFlight int
 	remoteIdle     chan struct{}
 	remoteCutoffs  map[*remoteLockTable]int64
@@ -382,6 +396,90 @@ func (txn *activeTxn) lockTableBindTouched(bind pb.LockTable, table lockTable) b
 	}
 	h.tableBindIntents[bind.Table] = lockTableIntent{bind: bind, table: table}
 	return true
+}
+
+// During refresh, ignore only followers whose own batch was explicitly
+// rejected. Cancellation can also drop the last wait without a refresh.
+func (txn *activeTxn) dropUnusedProxyIntent(lp *localLockTableProxy, refreshing bool) bool {
+	b := lp.getBind()
+	h := txn.lockHolders[b.Group]
+	intent := h.tableBindIntents[b.Table]
+	if intent.table != lp || intent.attempts != 0 {
+		return false
+	}
+	if _, held := h.tableBinds[b.Table]; held {
+		return false
+	}
+	if remote, ok := lp.remote.(*remoteLockTable); ok {
+		if _, uncertain := txn.remoteCutoffs[remote]; uncertain {
+			return false
+		}
+	}
+	found := false
+	for _, batch := range txn.proxyWaits {
+		if batch.proxy == lp {
+			found = true
+			if !batch.rejected.Load() {
+				return false
+			}
+		}
+	}
+	if refreshing && !found {
+		return false
+	}
+	delete(h.tableBindIntents, b.Table)
+	return true
+}
+
+// Count actual remote requests only. Several shared proxy callers can join
+// one RPC. The transaction mutex protects this count and the binding evidence.
+func (txn *activeTxn) beginRemoteAttempt(l *remoteLockTable) {
+	h := txn.lockHolders[l.bind.Group]
+	if h == nil {
+		return
+	}
+	intent, ok := h.tableBindIntents[l.bind.Table]
+	if !ok {
+		return
+	}
+	intent.attempts++
+	h.tableBindIntents[l.bind.Table] = intent
+}
+
+// rejectRemoteAttempt runs under txn.Lock. Let the last rejected attempt
+// refresh the route: an earlier refresh could fence a sibling that has not
+// reported whether its request was delivered. Held and uncertain locks must
+// always participate in fencing and rollback.
+func (txn *activeTxn) rejectRemoteAttempt(l *remoteLockTable) (deferRefresh bool) {
+	h := txn.lockHolders[l.bind.Group]
+	if h == nil {
+		return false
+	}
+	table := l.bind.Table
+	intent := h.tableBindIntents[table]
+	// The service records the proxy, while its RPC runs on the wrapped
+	// table. Keep the proxy itself for shared-holder accounting and unlock.
+	if intent.remoteTable() != l || intent.attempts == 0 {
+		return false
+	}
+	if _, ok := h.tableBinds[table]; ok {
+		return false
+	}
+	if _, ok := txn.remoteCutoffs[l]; ok {
+		return false
+	}
+	if proxy, ok := intent.table.(*localLockTableProxy); ok && len(txn.proxyWaits) > 0 {
+		intent.attempts--
+		h.tableBindIntents[table] = intent
+		return !txn.dropUnusedProxyIntent(proxy, false)
+	}
+	if intent.attempts > 1 {
+		intent.attempts--
+		h.tableBindIntents[table] = intent
+		return true
+	}
+	delete(h.tableBindIntents, table)
+	return false
 }
 
 // iterLockTableBindsLocked visits every table touched by the transaction once.
@@ -747,12 +845,39 @@ func (txn *activeTxn) fenceByBindChangedLocked(bind pb.LockTable, logger *log.MO
 	}
 	actual, actualOK := h.tableBinds[bind.Table]
 	intent, intentOK := h.tableBindIntents[bind.Table]
+	if proxy, ok := intent.table.(*localLockTableProxy); ok && len(txn.proxyWaits) > 0 && intent.bind.Changed(bind) && txn.dropUnusedProxyIntent(proxy, true) {
+		return false
+	}
 	if (!actualOK || !actual.Changed(bind)) &&
 		(!intentOK || !intent.bind.Changed(bind)) {
 		return false
 	}
 
+	// Only outstanding attempts can still prove that the old owner
+	// rejected the lock. Keep the original route until they settle.
+	if !actualOK && len(txn.remoteCutoffs) == 0 && hasNewLockOwner(intent.bind, bind) &&
+		txn.onlyPendingRemoteLocks(intent) {
+		intent.ownerChanged = true
+		h.tableBindIntents[bind.Table] = intent
+		return false
+	}
+
 	txn.markBindChangedLocked(logger)
+	return true
+}
+
+// remoteInFlight pins the transaction for both RPCs and proxy waiters.
+// Each RPC reports its own outcome, while all waiters on a shared request
+// observe the same rejection. No other table may account for a pending wait.
+func (txn *activeTxn) onlyPendingRemoteLocks(intent lockTableIntent) bool {
+	if txn.remoteInFlight == 0 || txn.remoteInFlight != int(intent.attempts)+len(txn.proxyWaits) || intent.remoteTable() == nil {
+		return false
+	}
+	for _, batch := range txn.proxyWaits {
+		if batch.proxy != intent.table {
+			return false
+		}
+	}
 	return true
 }
 

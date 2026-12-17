@@ -3357,7 +3357,7 @@ type alterAccount struct {
 func doAlterAccount(ctx context.Context, ses *Session, aa *alterAccount) (err error) {
 	var sql string
 	var erArray []ExecResult
-	var targetAccountId uint64
+	var targetAccountId uint32
 	var version uint64
 	var accountExist bool
 	var accountStatus string
@@ -3455,10 +3455,16 @@ func doAlterAccount(ctx context.Context, ses *Session, aa *alterAccount) (err er
 
 		if execResultArrayHasData(erArray) {
 			for i := uint64(0); i < erArray[0].GetRowCount(); i++ {
-				targetAccountId, rtnErr = erArray[0].GetUint64(ctx, i, 0)
-				if rtnErr != nil {
-					return rtnErr
+				accountID, readErr := erArray[0].GetUint64(ctx, i, 0)
+				if readErr != nil {
+					return readErr
 				}
+				// Account IDs are used as uint32 by the frontend. Reject an
+				// invalid catalog value before modifying the account or its sessions.
+				if accountID > math.MaxUint32 {
+					return moerr.NewInternalErrorf(ctx, "account ID %d exceeds supported uint32 range", accountID)
+				}
+				targetAccountId = uint32(accountID)
 
 				accountStatus, rtnErr = erArray[0].GetString(ctx, 0, 2)
 				if rtnErr != nil {
@@ -3484,7 +3490,7 @@ func doAlterAccount(ctx context.Context, ses *Session, aa *alterAccount) (err er
 			// Option 1: alter the password of admin for the account
 			if aa.AuthExist {
 				// !!!NOTE!!!:switch into the target account's context, then update the table mo_user.
-				accountCtx := defines.AttachAccountId(ctx, uint32(targetAccountId))
+				accountCtx := defines.AttachAccountId(ctx, targetAccountId)
 
 				// 1, check the admin exists or not
 				sql, rtnErr = getSqlForPasswordOfUser(ctx, aa.AdminName)
@@ -3586,36 +3592,27 @@ func doAlterAccount(ctx context.Context, ses *Session, aa *alterAccount) (err er
 				ses.Errorf(ctx, "post alter account suspend error: %s", err.Error())
 			}
 
-			if err = postProcessCdc(ctx, ses, targetAccountId, tree.AccountStatusSuspend.String()); err != nil {
+			if err = postProcessCdc(ctx, ses, uint64(targetAccountId), tree.AccountStatusSuspend.String()); err != nil {
 				ses.Errorf(ctx, "post pause cdc of alter accound suspend error: %s", err.Error())
 			}
 		}
 
 		if aa.StatusOption.Exist && aa.StatusOption.Option == tree.AccountStatusRestricted {
-			accountId2RoutineMap := ses.getRoutineManager().accountRoutine.deepCopyRoutineMap()
-			if rtMap, ok := accountId2RoutineMap[int64(targetAccountId)]; ok {
-				for rt := range rtMap {
-					logutil.Infof("[set restricted] set account id %d, connection id %d restricted", targetAccountId, rt.getConnectionID())
-					rt.setResricted(true)
-				}
-			}
+			ses.getRoutineManager().accountRoutine.AlterRoutineStatue(
+				int64(targetAccountId), tree.AccountStatusRestricted.String())
 			err = postAlterSessionStatus(ctx, ses, aa.Name, int64(targetAccountId), tree.AccountStatusRestricted.String())
 			if err != nil {
 				ses.Errorf(ctx, "post alter account restricted error: %s", err.Error())
 			}
 
-			if err = postProcessCdc(ctx, ses, targetAccountId, tree.AccountStatusRestricted.String()); err != nil {
+			if err = postProcessCdc(ctx, ses, uint64(targetAccountId), tree.AccountStatusRestricted.String()); err != nil {
 				ses.Errorf(ctx, "post pause cdc of alter accound restricted error: %s", err.Error())
 			}
 		}
 
 		if aa.StatusOption.Exist && aa.StatusOption.Option == tree.AccountStatusOpen && accountStatus == tree.AccountStatusRestricted.String() {
-			accountId2RoutineMap := ses.getRoutineManager().accountRoutine.deepCopyRoutineMap()
-			if rtMap, ok := accountId2RoutineMap[int64(targetAccountId)]; ok {
-				for rt := range rtMap {
-					rt.setResricted(false)
-				}
-			}
+			ses.getRoutineManager().accountRoutine.AlterRoutineStatue(
+				int64(targetAccountId), tree.AccountStatusOpen.String())
 			err = postAlterSessionStatus(ctx, ses, aa.Name, int64(targetAccountId), tree.AccountStatusOpen.String())
 			if err != nil {
 				ses.Errorf(ctx, "post alter account not restricted error: %s", err.Error())
@@ -3627,7 +3624,7 @@ func doAlterAccount(ctx context.Context, ses *Session, aa *alterAccount) (err er
 			aa.StatusOption.Option == tree.AccountStatusOpen &&
 			(accountStatus == tree.AccountStatusRestricted.String() ||
 				accountStatus == tree.AccountStatusSuspend.String()) {
-			if err = postProcessCdc(ctx, ses, targetAccountId, tree.AccountStatusOpen.String()); err != nil {
+			if err = postProcessCdc(ctx, ses, uint64(targetAccountId), tree.AccountStatusOpen.String()); err != nil {
 				ses.Errorf(ctx, "post resume cdc of alter accound not restricted or not suspend error: %s", err.Error())
 			}
 		}
@@ -6882,6 +6879,8 @@ func determinePrivilegeSetOfStatement(stmt tree.Statement) *privilege {
 	case *tree.SetConnectionID:
 		objType = objectTypeNone
 		kind = privilegeKindNone
+		canExecInRestricted = true
+		canExecInPasswordExpired = true
 	case *tree.CreateStage, *tree.AlterStage, *tree.DropStage, *tree.RemoveStageFiles:
 		objType = objectTypeNone
 		kind = privilegeKindNone

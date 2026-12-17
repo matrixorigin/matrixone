@@ -18,7 +18,9 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"slices"
 	"sync"
+	"sync/atomic"
 
 	"github.com/matrixorigin/matrixone/pkg/common/log"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -138,6 +140,7 @@ func (lp *localLockTableProxy) lock(
 	lp.mu.Lock()
 	if err := ctx.Err(); err != nil {
 		lp.mu.Unlock()
+		txn.dropUnusedProxyIntent(lp, false)
 		cb(pb.Result{}, err)
 		return
 	}
@@ -154,10 +157,7 @@ func (lp *localLockTableProxy) lock(
 	}
 	v, ok := lp.mu.holders[key]
 	if !ok {
-		v = &sharedOps{
-			rows: rows,
-			bind: lp.getBind(),
-		}
+		v = &sharedOps{proxy: lp}
 		lp.mu.holders[key] = v
 	}
 
@@ -165,7 +165,6 @@ func (lp *localLockTableProxy) lock(
 	w := v.add(
 		lp.serviceID,
 		txn,
-		cb,
 		lp.hasRemoteHolderLocked(key),
 		lp.logger)
 	if w != nil {
@@ -174,6 +173,7 @@ func (lp *localLockTableProxy) lock(
 	lp.mu.Unlock()
 
 	if first {
+		options.shared = v
 		lp.remote.lock(
 			ctx,
 			txn,
@@ -181,32 +181,67 @@ func (lp *localLockTableProxy) lock(
 			options,
 			func(r pb.Result, e error) {
 				lp.mu.Lock()
-				defer lp.mu.Unlock()
-				followerErr := e
 				if e == nil && r.SharedRow {
 					lp.mu.currentHolder[key] = txn.txnID
 				} else {
 					delete(lp.mu.holders, key)
-					if e == nil || ctx.Err() != nil || errors.Is(e, context.Canceled) || errors.Is(e, context.DeadlineExceeded) {
-						followerErr = errProxyRetryAtOwner
-					}
 				}
-				v.done(r, e, followerErr, lp.logger)
+				v.done(r, e, lp.logger)
+				lp.mu.Unlock()
+
+				// A forwarded callback can release and reacquire txn.Lock.
+				// Notify followers before invoking the leader's callback.
+				cb(r, e)
 			})
 		return
 	}
 
-	// wait first done
+	// The leader needs txn.Lock to publish its result, and a bind refresh
+	// may need every follower's mutex. Pin this generation while waiting.
 	if w != nil {
-		value := w.wait(ctx, lp.logger)
+		txn.proxyWaits = append(txn.proxyWaits, v)
+		txn.remoteInFlight++
+		txn.Unlock()
+		// The RPC uses the leader's budget. Only a blocked follower needs
+		// its own deadline. A notification that won the race still owns the result.
+		waitCtx, cancel := newLockWaitContext(ctx, options.LockOptions)
+		value := w.wait(waitCtx, lp.logger)
+		if value.err == context.DeadlineExceeded {
+			value.err = lockWaitContextError(waitCtx, value.err)
+		}
+		if cancel != nil {
+			cancel()
+		}
+		txn.Lock()
+		txn.finishRemoteLock()
+		idx := slices.Index(txn.proxyWaits, v)
+		txn.proxyWaits = slices.Delete(txn.proxyWaits, idx, idx+1)
+		// A canceled waiter learned nothing about the RPC. The leader and
+		// any remaining waiters still own its outcome and rollback.
+		intent := h.tableBindIntents[bind.Table]
+		if !value.waitCanceled && intent.table == lp && intent.ownerChanged && !v.rejected.Load() {
+			txn.markBindChangedLocked(lp.logger)
+			if value.err == ErrLockTableBindChanged {
+				value.err = moerr.NewLockTableBindChangedForFencedTxnNoCtx()
+			}
+		}
 		if value.err != nil {
+			txn.dropUnusedProxyIntent(lp, false)
+			// A duplicate request can share the leader's transaction. A
+			// canceled waiter must not remove that leader or a later attempt.
 			lp.mu.Lock()
-			v.remove(txn)
+			if i := slices.Index(v.waiters, w); i >= 0 {
+				v.removeAt(i)
+			}
 			lp.mu.Unlock()
 			if value.err == errProxyRetryAtOwner {
-				if err := ctx.Err(); err != nil {
-					cb(pb.Result{}, err)
-				} else {
+				switch {
+				case ctx.Err() != nil:
+					cb(pb.Result{}, ctx.Err())
+				case txn.isFenced():
+					cb(pb.Result{}, moerr.NewLockTableBindChangedForFencedTxnNoCtx())
+				default:
+					txn.lockTableBindTouched(bind, lp)
 					lp.remote.lock(ctx, txn, rows, options, cb)
 				}
 				return
@@ -221,9 +256,18 @@ func (lp *localLockTableProxy) lock(
 	lp.mu.Unlock()
 	err := txn.lockAdded(bind.Group, bind, rows, lp.logger)
 	if err != nil {
+		// A concurrent unlock may already have handed this row to the
+		// follower, even if the owner's reply was lost. A bare remote unlock
+		// would then release the lock underneath surviving local sharers.
 		lp.mu.Lock()
-		v.remove(txn)
+		representative := lp.isRemoteHolderLocked(key, txn.txnID) || lp.isPendingRemoteHolderLocked(key, txn.txnID)
+		keep := v.rollbackRegistration(txn, representative)
 		lp.mu.Unlock()
+		if keep {
+			// A single-row append can fail only on a full ledger. Preserve
+			// the row for proxy unlock without accepting the failed request.
+			h.tableKeys[bind.Table].appendSegments(rows)
+		}
 	}
 	cb(r, err)
 }
@@ -520,38 +564,68 @@ func (lp *localLockTableProxy) close(reason closeReason) {
 	lp.remote.close(reason)
 }
 
+var errSharedLockRetry = moerr.NewTxnNeedRetryNoCtx()
+
 type sharedOps struct {
-	bind    pb.LockTable
-	result  pb.Result
-	rows    [][]byte
-	txns    []*activeTxn
-	waiters []*waiter
-	cbs     []func(pb.Result, error)
+	// Published before the leader refreshes the binding. Followers can check
+	// admission without taking the leader's transaction mutex.
+	rejected atomic.Bool
+	proxy    *localLockTableProxy
+	result   pb.Result
+	txns     []*activeTxn
+	waiters  []*waiter
 }
 
-func (s *sharedOps) done(
-	r pb.Result,
-	err, followerErr error,
-	logger *log.MOLogger,
-) {
-	if moerr.IsLockTableBindChangedForFencedTxn(followerErr) {
-		// A fence applies to the leader's transaction.
+func (s *sharedOps) reject() {
+	if s != nil {
+		s.rejected.Store(true)
+	}
+}
+
+func (s *sharedOps) done(r pb.Result, err error, logger *log.MOLogger) {
+	cacheable := err == nil && r.SharedRow
+	followerErr := err
+	switch {
+	case err == nil && !r.SharedRow:
+		followerErr = errProxyRetryAtOwner
+	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+		if s.rejected.Load() {
+			followerErr = errSharedLockRetry
+		} else {
+			// Only the leader transaction may have a remote admission
+			// to clean up. Distinct followers can make their own attempt.
+			followerErr = errProxyRetryAtOwner
+		}
+	case (err == ErrLockTimeout || err == ErrTxnNotFound) && s.rejected.Load():
+		followerErr = errSharedLockRetry
+	case moerr.IsLockTableBindChangedForFencedTxn(err):
 		followerErr = ErrLockTableBindChanged
 	}
-	for idx, cb := range s.cbs {
-		if idx == 0 && cb != nil {
-			cb(r, err)
-		} else if s.waiters[idx] != nil {
-			s.waiters[idx].notify(notifyValue{err: followerErr}, logger)
+	leader := s.txns[0]
+	kept := 0
+	for idx, w := range s.waiters {
+		retain := cacheable
+		if w != nil {
+			waiterErr := err
+			if err == nil || s.txns[idx] != leader {
+				waiterErr = followerErr
+			}
+			// Cancellation may win before the waiting goroutine can
+			// reacquire its transaction mutex to unlink itself.
+			if !w.notify(notifyValue{err: waiterErr}, logger) {
+				retain = false
+			}
 		}
-		s.cbs[idx] = nil
+		if retain {
+			s.txns[kept] = s.txns[idx]
+			kept++
+		}
 		s.waiters[idx] = nil
 	}
-	if followerErr != nil {
-		s.txns = nil
-		s.cbs = nil
-		s.waiters = nil
-	} else {
+	clear(s.txns[kept:])
+	s.txns = s.txns[:kept]
+	s.waiters = s.waiters[:kept]
+	if cacheable {
 		s.result = r
 	}
 }
@@ -578,7 +652,6 @@ func (s *sharedOps) lastExcept(txn *activeTxn) ([]byte, bool) {
 func (s *sharedOps) add(
 	serviceID string,
 	txn *activeTxn,
-	cb func(pb.Result, error),
 	hasHolder bool,
 	logger *log.MOLogger,
 ) *waiter {
@@ -587,17 +660,9 @@ func (s *sharedOps) add(
 		v := txn.toWaitTxn(serviceID, true)
 		w = acquireWaiter(v, "share ops add", logger)
 		w.setStatus(blocking)
-		// The waiting goroutine owns its callback. sharedOps.done only publishes
-		// the first remote result through the waiter, so completion and caller
-		// cancellation have one waiter-status linearization point.
-		cb = nil
-	}
-	if hasHolder {
-		cb = nil
 	}
 
 	s.txns = append(s.txns, txn)
-	s.cbs = append(s.cbs, cb)
 	s.waiters = append(s.waiters, w)
 	return w
 }
@@ -605,7 +670,6 @@ func (s *sharedOps) add(
 func (s *sharedOps) remove(txn *activeTxn) bool {
 	found := false
 	newTxns := s.txns[:0]
-	newCbs := s.cbs[:0]
 	newWaiters := s.waiters[:0]
 	for idx, v := range s.txns {
 		if v != txn {
@@ -614,13 +678,32 @@ func (s *sharedOps) remove(txn *activeTxn) bool {
 			}
 			newTxns = append(newTxns, v)
 			newWaiters = append(newWaiters, s.waiters[idx])
-			newCbs = append(newCbs, s.cbs[idx])
 		} else {
 			found = true
 		}
 	}
 	s.txns = newTxns
 	s.waiters = newWaiters
-	s.cbs = newCbs
 	return found
+}
+
+// rollbackRegistration returns true if this is the representative's only
+// registration and the transaction must record the row for handoff.
+func (s *sharedOps) rollbackRegistration(txn *activeTxn, representative bool) bool {
+	for i := len(s.txns) - 1; i >= 0; i-- {
+		if s.txns[i] != txn {
+			continue
+		}
+		if representative && !slices.Contains(s.txns[:i], txn) {
+			return true
+		}
+		s.removeAt(i)
+		break
+	}
+	return false
+}
+
+func (s *sharedOps) removeAt(i int) {
+	s.txns = slices.Delete(s.txns, i, i+1)
+	s.waiters = slices.Delete(s.waiters, i, i+1)
 }

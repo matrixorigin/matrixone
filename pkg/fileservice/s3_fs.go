@@ -38,6 +38,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/util/trace"
 	"github.com/matrixorigin/matrixone/pkg/util/trace/impl/motrace/statistic"
 	"go.uber.org/zap"
+	"golang.org/x/sync/errgroup"
 )
 
 // S3FS is a FileService implementation backed by S3
@@ -871,7 +872,7 @@ read_disk_cache:
 			// Give the selected range one chance to join before opening the
 			// file. Later disk passes keep their existing fallback behavior.
 			beforeFullFileRead = func(ctx context.Context, entry *IOEntry, diskPath string) error {
-				if entry != &vector.Entries[scope.index] || !s.diskCache.cache.Contains(diskPath) && s.diskCache.download(diskPath) == nil {
+				if entry != &vector.Entries[scope.index] || !s.diskCache.hasFullFileOrDownload(ctx, diskPath) {
 					return nil
 				}
 				attempted, err := scope.acquireDiskFill(s.memCache)
@@ -1178,14 +1179,18 @@ func (s *S3FS) read(ctx context.Context, vector *IOVector, allowFullFile bool, s
 			return nil, err
 		}
 		key := s.pathToKey(path.File)
+		reads := perfcounter.ScanReads(ctx)
+		started := reads.Start()
 		r, err := s.storage.Read(ctx, key, min, max)
+		reads.End(perfcounter.S3ReadNS, started)
 		if err != nil {
 			return nil, err
 		}
 		return &readCloser{
 			r: &countingReader{
-				R: r,
-				C: bytesCounter,
+				R:     r,
+				C:     bytesCounter,
+				reads: reads,
 			},
 			closeFunc: func() error {
 				LogEvent(ctx, str_reader_close)
@@ -1236,22 +1241,22 @@ func (s *S3FS) readBatch(ctx context.Context, file string, batch readBatch,
 	plan := batch.sparsePlan()
 
 	var contentBytes []byte
-	load := func(start, end *int64, window []s3ReadSpan, content *[]byte) error {
+	load := func(readCtx context.Context, start, end *int64, window []s3ReadSpan, content *[]byte) error {
 		t0 := time.Now()
 		var bytesRead int64
-		LogEvent(ctx, str_get_content_begin)
+		LogEvent(readCtx, str_get_content_begin)
 		defer func() {
-			LogEvent(ctx, str_get_content_end, bytesRead)
+			LogEvent(readCtx, str_get_content_end, bytesRead)
 			metric.FSReadDurationGetContent.Observe(time.Since(t0).Seconds())
 		}()
-		ctx, spanC := trace.Start(ctx, "S3FS.read.getContent")
+		readCtx, spanC := trace.Start(readCtx, "S3FS.read.getContent")
 		defer spanC.End()
 		fetchEnd := end
 		if cachePrefix != nil {
 			// One lookahead byte distinguishes a complete small object from a prefix.
 			fetchEnd = ptrTo(*end + 1)
 		}
-		reader, err := getReader(ctx, start, fetchEnd, false)
+		reader, err := getReader(readCtx, start, fetchEnd, false)
 		if err != nil {
 			if *start >= 0 && (fetchEnd == nil || *start < *fetchEnd) && isHTTPRangeNotSatisfiable(err) {
 				return nil // sliceExtent classifies EOF for each logical entry.
@@ -1260,9 +1265,9 @@ func (s *S3FS) readBatch(ctx context.Context, file string, batch readBatch,
 		}
 		defer reader.Close()
 		tStart := time.Now()
-		LogEvent(ctx, str_io_readall_begin)
+		LogEvent(readCtx, str_io_readall_begin)
 		if len(window) > 1 {
-			err = readSparseWindow(ctx, reader, window, file)
+			err = readSparseWindow(readCtx, reader, window, file)
 			if err == nil {
 				bytesRead = *end - *start
 			}
@@ -1274,7 +1279,7 @@ func (s *S3FS) readBatch(ctx context.Context, file string, batch readBatch,
 			*content, err = io.ReadAll(src)
 			bytesRead = int64(len(*content))
 		}
-		LogEvent(ctx, str_io_readall_end, bytesRead)
+		LogEvent(readCtx, str_io_readall_end, bytesRead)
 		metric.FSReadDurationIOReadAll.Observe(time.Since(tStart).Seconds())
 		if err == nil && end != nil && s.diskCache != nil {
 			// Only completed buffered reads measure storage latency.
@@ -1282,13 +1287,14 @@ func (s *S3FS) readBatch(ctx context.Context, file string, batch readBatch,
 		}
 		if err == nil && cachePrefix != nil && int64(len(*content)) == *end {
 			// Publish the complete source before callbacks can modify its bytes.
-			return s.diskCache.setFile(ctx, file, func(context.Context) (io.ReadCloser, error) {
+			return s.diskCache.setFile(readCtx, file, func(context.Context) (io.ReadCloser, error) {
 				return io.NopCloser(bytes.NewReader(*content)), nil
 			}, s.asyncUpdate, cachePrefix.version())
 		}
 		return err
 	}
 
+	prefetchedSparseWindows := false
 	getData := func(entry *IOEntry, span *s3ReadSpan, window []s3ReadSpan) ([]byte, error) {
 		LogEvent(ctx, str_get_data_begin)
 		started := time.Now()
@@ -1301,12 +1307,43 @@ func (s *S3FS) readBatch(ctx context.Context, file string, batch readBatch,
 			start, end = &window[0].start, &window[len(window)-1].end
 			content, dataOffset = &span.data, span.start
 		}
-		if *content == nil {
-			if err := load(start, end, window, content); err != nil {
+		if *content == nil && !(prefetchedSparseWindows && span != nil) {
+			if err := load(ctx, start, end, window, content); err != nil {
 				return nil, err
 			}
 		}
 		return entry.sliceExtent(*content, dataOffset, file)
+	}
+	bufferedOnly := !batch.hasWriters
+	for i := range batch.entries {
+		entry := &batch.entries[i]
+		if !entry.done && (entry.WriterForRead != nil || entry.ReadCloserForRead != nil) {
+			bufferedOnly = false
+			break
+		}
+	}
+	if bufferedOnly && len(plan.cuts) > 0 {
+		// Sparse windows have disjoint spans. Fetch them together so object-store
+		// latency is paid once per batch instead of once per window. The planner
+		// caps each batch at eight windows, and entry callbacks remain serial.
+		group, groupCtx := errgroup.WithContext(ctx)
+		group.SetLimit(maxSparseRangeReads)
+		start := 0
+		for i := 0; i <= len(plan.cuts); i++ {
+			end := len(plan.spans)
+			if i < len(plan.cuts) {
+				end = plan.cuts[i]
+			}
+			window := plan.spans[start:end]
+			group.Go(func() error {
+				return load(groupCtx, &window[0].start, &window[len(window)-1].end, window, &window[0].data)
+			})
+			start = end
+		}
+		if err := group.Wait(); err != nil {
+			return err
+		}
+		prefetchedSparseWindows = true
 	}
 
 	numNotDoneEntries := 0
@@ -1459,6 +1496,18 @@ func (s *S3FS) readFullObjectToDiskCacheStreaming(
 	// when the staging budget refuses a cache fill. Other reads can join the
 	// bytes already staged in the disk cache.
 	fillCtx, cancelFill := context.WithCancel(context.WithoutCancel(ctx))
+	// The fill may outlive this read. Only charge transport completed before
+	// handoff, never the background tail or concurrent foreground decode.
+	parent := perfcounter.ScanReads(ctx)
+	var transport *perfcounter.ScanReadStats
+	if parent != nil && asyncUpdate {
+		fillCtx, transport = perfcounter.WithScanReadStats(fillCtx)
+	}
+	accountFill := func() {
+		if transport != nil {
+			parent.Add(perfcounter.S3ReadNS, transport.Load(perfcounter.S3ReadNS))
+		}
+	}
 	stopRequest := context.AfterFunc(ctx, cancelFill)
 	defer stopRequest()
 	stopClose := context.AfterFunc(s.diskCache.downloadContext, cancelFill)
@@ -1486,6 +1535,7 @@ func (s *S3FS) readFullObjectToDiskCacheStreaming(
 					<-setDone
 					<-backgroundFills
 				}()
+				accountFill()
 				return true, stream.fillVector(ctx, s, file)
 			default:
 			}
@@ -1494,9 +1544,11 @@ func (s *S3FS) readFullObjectToDiskCacheStreaming(
 	case <-ctx.Done():
 		cancelFill()
 		<-setDone
+		accountFill()
 		return true, ctx.Err()
 	case err = <-setDone:
 	}
+	accountFill()
 	if err := ctx.Err(); err != nil {
 		return true, err
 	}

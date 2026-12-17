@@ -23,6 +23,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/perfcounter"
 	"github.com/matrixorigin/matrixone/pkg/txn/trace"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
@@ -221,6 +222,8 @@ func (tableScan *TableScan) readBatch(
 	ctx context.Context,
 	proc *process.Process,
 ) (bool, error) {
+	ctx, reads := perfcounter.WithScanReadStats(ctx)
+	defer reads.Export(tableScan.OpAnalyzer.GetOpStats())
 	lateReader, ok := tableScan.Reader.(engine.LateMaterializationReader)
 	// Data tracing records complete pre-filter rows. Preserve that diagnostic
 	// contract by using the eager path while the feature is enabled. Reader

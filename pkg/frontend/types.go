@@ -1101,8 +1101,11 @@ type feSessionImpl struct {
 	upstream     *Session
 	sql          string
 	accountId    uint32
-	label        map[string]string
-	timeZone     *time.Location
+	// skipAuthFailureRecord is set when revalidating a cached backend; the
+	// fallback login records at most one failed attempt for the client.
+	skipAuthFailureRecord bool
+	label                 map[string]string
+	timeZone              *time.Location
 
 	sqlCount     uint64
 	uuid         uuid.UUID

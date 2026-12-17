@@ -1004,6 +1004,7 @@ func TestLockRemoteWithCanceledContextBeforeSendSkipsRemoteTracking(t *testing.T
 				}
 			}()
 
+			require.True(t, txn.lockTableBindTouched(l.bind, l))
 			l.lock(ctx, txn, [][]byte{{1}}, LockOptions{}, func(r pb.Result, err error) {
 				require.Error(t, err)
 			})
@@ -1011,6 +1012,7 @@ func TestLockRemoteWithCanceledContextBeforeSendSkipsRemoteTracking(t *testing.T
 			require.NotContains(t, holder.tableKeys, l.bind.Table)
 			require.NotContains(t, holder.tableBinds, l.bind.Table)
 
+			require.NotContains(t, holder.tableBindIntents, l.bind.Table)
 			require.NoError(t, txn.close(txnID, timestamp.Timestamp{}, func(uint32, uint64) (lockTable, error) {
 				return l, nil
 			}, l.logger))

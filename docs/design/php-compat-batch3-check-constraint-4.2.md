@@ -116,16 +116,18 @@ of an unshareable result acquire through the owner under their own contexts.
 Proxy handoff transfers the exact representative key before publishing the
 new representative. A failed RPC retains the existing handoff retry state.
 A cancelled or expired leader ends its pending generation and wakes followers.
-Live followers retry once via the owner with their own wait policies and
-deadlines. A cancelled follower exits through its own waiter. An unsuccessful
-generation is removed before another generation can be admitted. The owner
-remains responsible for existing and uncertain grants through normal unlock
-and remote cleanup.
+Repeated requests from the leader's transaction receive the leader's error.
+A distinct live follower retries with its own wait policy and deadline.
+A confirmed rejection before admission returns the existing transaction retry
+signal so the caller can resolve the current binding. Following an uncertain
+send, a distinct follower can acquire from the owner subject to the binding
+fence. The leader's transaction retains cleanup for its own uncertain grant.
+A cancelled follower exits through its waiter. Failed and unshareable batches
+are removed before the proxy admits another generation.
 
 The proof adds a scalar to the successful result and uses the acquisition's
-existing key and lock mode under the owner mutex. There is no extra RPC on
-shareable acquisitions or cache hits. A follower of an unshareable or
-cancelled generation needs one ordinary owner acquisition. Two-service tests
+existing key and lock mode under the owner mutex. An ordinary cache hit uses
+the existing owner grant. Two-service tests
 check X reentry and range release. A waiter-registration barrier exercises
 leader cancellation without relying on scheduler ordering.
 
