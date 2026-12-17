@@ -293,19 +293,20 @@ func (ec *engineColumnInfo) GetType() types.T {
 }
 
 type PrepareStmt struct {
-	authorization     *preparedAuthorization
-	Name              string
-	Sql               string
-	PreparePlan       *plan.Plan
-	PrepareStmt       tree.Statement
-	NativeMode        bool
-	ParamTypes        []byte
-	ColDefData        [][]byte
-	IsCloudNonuser    bool
-	proc              *process.Process
-	remapDb           map[string]string
-	defaultDatabase   string
-	userVariableTypes []userVariableTypeDependency
+	authorization         *preparedAuthorization
+	Name                  string
+	Sql                   string
+	PreparePlan           *plan.Plan
+	PrepareStmt           tree.Statement
+	NativeMode            bool
+	NoUnsignedSubtraction bool
+	ParamTypes            []byte
+	ColDefData            [][]byte
+	IsCloudNonuser        bool
+	proc                  *process.Process
+	remapDb               map[string]string
+	defaultDatabase       string
+	userVariableTypes     []userVariableTypeDependency
 
 	params              *vector.Vector
 	getFromSendLongData map[int]struct{}
@@ -1099,8 +1100,11 @@ type feSessionImpl struct {
 	upstream     *Session
 	sql          string
 	accountId    uint32
-	label        map[string]string
-	timeZone     *time.Location
+	// skipAuthFailureRecord is set when revalidating a cached backend; the
+	// fallback login records at most one failed attempt for the client.
+	skipAuthFailureRecord bool
+	label                 map[string]string
+	timeZone              *time.Location
 
 	sqlCount     uint64
 	uuid         uuid.UUID
@@ -1554,9 +1558,11 @@ func (ses *Session) SetSessionSysVar(ctx context.Context, name string, val inter
 func (ses *Session) setSessionSysVar(ctx context.Context, name string, val any, execCtx *ExecCtx) (err error) {
 	name = canonicalSystemVariableName(name)
 	oldMatrixOneNative := false
+	oldNoUnsignedSubtraction := false
 	oldOptimizerHints := ""
 	if name == "sql_mode" {
 		oldMatrixOneNative = ses.sqlModeHasMatrixOneNative()
+		oldNoUnsignedSubtraction = ses.sqlModeHasNoUnsignedSubtraction()
 	} else if name == "optimizer_hints" {
 		old, getErr := ses.GetSessionSysVar(name)
 		if getErr != nil {
@@ -1630,7 +1636,7 @@ func (ses *Session) setSessionSysVar(ctx context.Context, name string, val any, 
 		vars.Set(name, val)
 	}
 	if err == nil && name == "sql_mode" {
-		ses.updateSqlModeCaches(oldMatrixOneNative, val)
+		ses.updateSqlModeCaches(oldMatrixOneNative, oldNoUnsignedSubtraction, val)
 	}
 	if err == nil && name == "optimizer_hints" && oldOptimizerHints != val.(string) {
 		ses.cleanCache()

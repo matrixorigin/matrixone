@@ -754,6 +754,7 @@ var predefinedFunids = map[int]int{
 	COLLATION_UTF8_BIN_KEY:      657,
 	COLLATION_UTF8_BIN_COMPARE:  658,
 	MO_LOGTAIL_APPLIED_TIME:     659,
+	MO_INDEX_SUB_PART:           623,
 	FUNCTION_END_NUMBER:         660,
 }
 
