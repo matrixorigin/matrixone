@@ -68,7 +68,10 @@ type functionInformationForEval struct {
 	strict bool
 	// skipNullRows: rows with a NULL argument are not evaluated and their
 	// result is NULL (Execution.SkipNullRows).
-	skipNullRows            bool
+	skipNullRows bool
+	// allocatesResult: the call sizes its result itself
+	// (Execution.AllocatesResult).
+	allocatesResult         bool
 	volatile, timeDependent bool
 	stringToNumericCast     bool
 	rowScopedDiagnostics    bool
@@ -313,6 +316,19 @@ func (expr *FunctionExpressionExecutor) fillSkippedFlowControlParameters() func(
 }
 
 func (expr *FunctionExpressionExecutor) finishFolding(proc *process.Process, execLen int) error {
+	if expr.strict && hasConstNull(expr.parameterResults) {
+		// As in Eval: a strict call with a constant NULL argument is NULL
+		// without the call, which would bind the callable's runtime.
+		result, err := expr.makeNullResult(execLen)
+		if err != nil {
+			return err
+		}
+		if execLen == 1 {
+			result.ToConst()
+		}
+		expr.folded.canFold = true
+		return nil
+	}
 	expr.resetResultType(expr.resultVector)
 	if err := expr.resultVector.PreExtendAndReset(execLen); err != nil {
 		return err

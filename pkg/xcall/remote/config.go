@@ -61,7 +61,9 @@ type Config struct {
 	MaxActiveInvocations int
 	// MaxInflightResultBytes bounds the result bytes the client's running
 	// calls may hold together. A call that would exceed it waits, within its
-	// deadline, for running calls to finish.
+	// deadline, for running calls to finish. It also caps
+	// MaxInvocationResultBytes: one call never holds more than all of them
+	// may.
 	MaxInflightResultBytes int64
 	RequestTimeout         time.Duration
 	// The terminal limits cover active and retained completion tombstones.
@@ -131,6 +133,9 @@ func (c Config) withDefaults() Config {
 	if c.MaxInflightResultBytes == 0 {
 		c.MaxInflightResultBytes = DefaultMaxInflightResultBytes
 	}
+	// A call's result is checked against its own limit as it grows; that
+	// limit is the CN's ceiling when the ceiling is lower.
+	c.MaxInvocationResultBytes = min(c.MaxInvocationResultBytes, c.MaxInflightResultBytes)
 	if c.MaxTerminalEntries == 0 {
 		c.MaxTerminalEntries = DefaultMaxTerminalEntries
 	}

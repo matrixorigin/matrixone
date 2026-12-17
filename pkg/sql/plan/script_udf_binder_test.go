@@ -15,10 +15,13 @@
 package plan
 
 import (
+	"context"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/udf"
@@ -95,4 +98,25 @@ func TestPartitionExpressionRejectsUdf(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, added, 1)
 	require.Positive(t, ctx.resolved["sv"])
+
+	// The bound ADD PARTITION adds is a new definition: no UDF in it.
+	stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL,
+		"alter table pt add partition (partition p1 values less than (sv(20)))", 1)
+	require.NoError(t, err)
+	defer stmt.Free()
+	clause := stmt.(*tree.AlterTable).PartitionOption.(*tree.AlterPartitionAddPartitionClause)
+	_, err = constructAddedPartitionDefs(ctx, tableDef, clause)
+	require.ErrorContains(t, err, "This partition function is not allowed")
+
+	// LIKE, CLONE and TRUNCATE replay the stored definition: it binds.
+	hashed := "create table pt (a bigint) partition by hash(sv(a)) partitions 2"
+	replay := &multiValueMockCompilerContext{MockCompilerContext: NewMockCompilerContext(true, newPlanTestProcess(t)), t: t,
+		resolved: make(map[string]int)}
+	replay.SetContext(WithPersistedDDLReplay(replay.GetContext(), tableDef, tableDef))
+	create, err := parsers.ParseOne(context.Background(), dialect.MYSQL, hashed, 1)
+	require.NoError(t, err)
+	defer create.Free()
+	_, err = BuildPlan(replay, create, false, nil)
+	require.NoError(t, err)
+	require.Positive(t, replay.resolved["sv"])
 }

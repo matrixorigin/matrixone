@@ -3749,12 +3749,18 @@ class _HandlerPool:
         # Take the slot first: a full worker must not kill an idle child for
         # a call that cannot run.
         lease = _acquire_handler_slot(slots, quota, account_id, owner_id)
-        victims = []
+        close_failed = False
         try:
-            with self._lock:
-                while self._live >= self.limits.max_children or (
-                    self._account_live.get(account_id, 0) >= self.limits.max_account_children
-                ):
+            while True:
+                with self._lock:
+                    if self._live < self.limits.max_children and (
+                        self._account_live.get(account_id, 0) < self.limits.max_account_children
+                    ):
+                        self._live += 1
+                        self._account_live[account_id] = self._account_live.get(account_id, 0) + 1
+                        break
+                    if close_failed:
+                        raise ValueError("RESOURCE_EXHAUSTED: handler pool is full")
                     if self._live >= self.limits.max_children:
                         victim = next(iter(self._idle), None)
                     else:
@@ -3766,20 +3772,16 @@ class _HandlerPool:
                         raise ValueError("RESOURCE_EXHAUSTED: handler pool is full")
                     self._take_idle_locked(victim)
                     victim.retire_reason = "eviction"
-                    victims.append(victim)
-                    # The victim stays live until it is gone; count the new
-                    # child against the capacity the victim frees.
-                    self._live -= 1
-                    self._account_live[victim.pool_key[0]] -= 1
-                self._live += 1
-                self._account_live[account_id] = self._account_live.get(account_id, 0) + 1
+                # The victim counts until it is gone: its close returns its
+                # capacity (forget). One that fails to close stays live until
+                # the maintenance thread closes it; evict no other child for
+                # this call.
+                close_failed = not self._close_all([victim])
         except BaseException:
             slots.release()
             if lease is not None:
                 lease.release()
-            self._close_all(victims, reserved=True)
             raise
-        self._close_all(victims, reserved=True)
         # From here the session owns the slot and its place in the pool: a
         # failed start closes it, which releases both, or hands it to the
         # caller in _HandlerCleanupPending until it closes.
@@ -3868,8 +3870,7 @@ class _HandlerPool:
             self._last_used.pop(child, None)
             if child in self._closing:
                 self._closing.remove(child)
-            if not getattr(child, "_pool_unreserved", False):
-                self._unreserve_locked(child.pool_key[0])
+            self._unreserve_locked(child.pool_key[0])
             for group in self._groups.values():
                 if group.child is child:
                     group.child = None
@@ -3993,20 +3994,21 @@ class _HandlerPool:
             victims.append(child)
         return victims
 
-    def _close_all(self, victims, *, reserved: bool = False) -> None:
+    def _close_all(self, victims) -> bool:
         """Close children outside the lock; one that fails is retried by the
-        maintenance thread and stays live until then."""
+        maintenance thread and stays live until then. Returns whether every
+        child closed."""
+        closed = True
         for child in victims:
-            if reserved:
-                # Its capacity already went to a new child.
-                child._pool_unreserved = True
             try:
                 child.close()
             except Exception as exc:
                 logging.error("Python UDF handler child close failed: %s", exc)
+                closed = False
                 with self._lock:
                     self._closing.append(child)
                     self._ensure_thread_locked()
+        return closed
 
     def _ensure_thread_locked(self) -> None:
         if self._closed or (self._thread is not None and self._thread.is_alive()):
