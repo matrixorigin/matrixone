@@ -26,6 +26,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
+	"github.com/matrixorigin/matrixone/pkg/config"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
@@ -1140,6 +1141,12 @@ func (builder *QueryBuilder) appendLoadDefaultProjections(
 func marshalLoadSourceParam(param *tree.ExternParam) (string, error) {
 	copied := *param
 	copied.Data = ""
+	if copied.Strict && copied.Parallel && copied.Format == tree.CSV &&
+		copied.ScanType == tree.S3 && !copied.Local && !LoadFilepathHasGlob(&copied) &&
+		getCompressType(&copied, copied.Filepath) == tree.NOCOMPRESS {
+		// Remote readers reconstruct the source from this same payload.
+		copied.CSVRecordLimit = int64(config.LargestEntryLimit)
+	}
 	if param.Tail != nil {
 		copiedTail := *param.Tail
 		copiedTail.ColumnList = nil

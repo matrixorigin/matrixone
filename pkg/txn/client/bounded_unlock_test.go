@@ -300,3 +300,160 @@ func TestBoundedTxnUnlockDegradedWaitCancelAndRecover(t *testing.T) {
 		},
 	)
 }
+
+func TestBoundedTxnUnlockStatusCommitRollbackAndReset(t *testing.T) {
+	var blocked atomic.Bool
+	lockservice.RunLockServicesForTest(
+		zap.ErrorLevel,
+		[]string{"bounded-status-origin", "bounded-status-owner"},
+		time.Hour,
+		func(allocator lockservice.LockTableAllocator, services []lockservice.LockService) {
+			origin, owner := services[0], services[1]
+			ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+			defer cancel()
+
+			const tableID = uint64(2510803)
+			bind := allocator.Get(owner.GetServiceID(), 0, tableID, tableID, lock.Sharding_None)
+			require.True(t, bind.Valid)
+
+			sender := newTestTxnSender()
+			defer func() { require.NoError(t, sender.Close()) }()
+			c := NewTxnClient(
+				"",
+				sender,
+				WithTimestampWaiter(immediateTimestampWaiter{}),
+				WithLockService(origin),
+				WithMaxActiveTxn(64),
+			).(*txnClient)
+			c.Resume()
+			defer func() { require.NoError(t, c.Close()) }()
+
+			lockRemote := func(op TxnOperator) {
+				op.AddWorkspace(&trackingWorkspace{readonly: true})
+				res, err := origin.Lock(ctx, tableID, [][]byte{{1}}, op.Txn().ID, lock.LockOptions{
+					Granularity: lock.Granularity_Row,
+					Mode:        lock.LockMode_Shared,
+					Policy:      lock.WaitPolicy_Wait,
+				})
+				require.NoError(t, err)
+				require.NoError(t, op.AddLockTable(res.LockedOn))
+			}
+
+			// 1. Ordinary (non-bounded) transaction stays BoundedUnlockNone.
+			plainOp, err := c.New(
+				ctx,
+				timestamp.Timestamp{},
+				WithTxnMode(txn.TxnMode_Pessimistic),
+				WithTxnIsolation(txn.TxnIsolation_RC),
+			)
+			require.NoError(t, err)
+			lockRemote(plainOp)
+			require.Equal(t, lockservice.BoundedUnlockNone, LastBoundedUnlockStatus(plainOp))
+			require.NoError(t, plainOp.Rollback(ctx))
+			require.Equal(t, lockservice.BoundedUnlockNone, LastBoundedUnlockStatus(plainOp))
+
+			// 2. Healthy Commit records BoundedUnlockInlineReleased.
+			commitOp, err := c.New(
+				ctx,
+				timestamp.Timestamp{},
+				WithTxnMode(txn.TxnMode_Pessimistic),
+				WithTxnIsolation(txn.TxnIsolation_RC),
+				WithBoundedTxnUnlock(time.Second),
+			)
+			require.NoError(t, err)
+			lockRemote(commitOp)
+			require.Equal(t, lockservice.BoundedUnlockNone, LastBoundedUnlockStatus(commitOp))
+			require.NoError(t, commitOp.Commit(ctx))
+			require.Equal(t, lockservice.BoundedUnlockInlineReleased, LastBoundedUnlockStatus(commitOp))
+
+			// 3. Healthy Rollback records BoundedUnlockInlineReleased and RestartTxn
+			// resets status back to BoundedUnlockNone.
+			rbOp, err := c.New(
+				ctx,
+				timestamp.Timestamp{},
+				WithTxnMode(txn.TxnMode_Pessimistic),
+				WithTxnIsolation(txn.TxnIsolation_RC),
+				WithBoundedTxnUnlock(time.Second),
+			)
+			require.NoError(t, err)
+			lockRemote(rbOp)
+			require.NoError(t, rbOp.Rollback(ctx))
+			require.Equal(t, lockservice.BoundedUnlockInlineReleased, LastBoundedUnlockStatus(rbOp))
+
+			restartedOp, err := c.RestartTxn(
+				ctx,
+				rbOp,
+				timestamp.Timestamp{},
+				WithTxnMode(txn.TxnMode_Pessimistic),
+				WithTxnIsolation(txn.TxnIsolation_RC),
+			)
+			require.NoError(t, err)
+			require.Equal(t, lockservice.BoundedUnlockNone, LastBoundedUnlockStatus(restartedOp))
+			lockRemote(restartedOp)
+			require.NoError(t, restartedOp.Rollback(ctx))
+			require.Equal(t, lockservice.BoundedUnlockNone, LastBoundedUnlockStatus(restartedOp))
+
+			// 4. Unreachable remote unlock timeout records BoundedUnlockDeferredQueued
+			// on both Rollback and Commit.
+			blocked.Store(true)
+			defer blocked.Store(false)
+
+			degradedRbOp, err := c.New(
+				ctx,
+				timestamp.Timestamp{},
+				WithTxnMode(txn.TxnMode_Pessimistic),
+				WithTxnIsolation(txn.TxnIsolation_RC),
+				WithBoundedTxnUnlock(40*time.Millisecond),
+			)
+			require.NoError(t, err)
+			lockRemote(degradedRbOp)
+			require.NoError(t, degradedRbOp.Rollback(ctx))
+			require.Equal(t, lockservice.BoundedUnlockDeferredQueued, LastBoundedUnlockStatus(degradedRbOp))
+
+			degradedCommitOp, err := c.New(
+				ctx,
+				timestamp.Timestamp{},
+				WithTxnMode(txn.TxnMode_Pessimistic),
+				WithTxnIsolation(txn.TxnIsolation_RC),
+				WithBoundedTxnUnlock(40*time.Millisecond),
+			)
+			require.NoError(t, err)
+			lockRemote(degradedCommitOp)
+			require.NoError(t, degradedCommitOp.Commit(ctx))
+			require.Equal(t, lockservice.BoundedUnlockDeferredQueued, LastBoundedUnlockStatus(degradedCommitOp))
+
+			// 5. Closing lockservice before Rollback records BoundedUnlockFailed
+			// (never InlineReleased) and seals operator reuse.
+			closingOp, err := c.New(
+				ctx,
+				timestamp.Timestamp{},
+				WithTxnMode(txn.TxnMode_Pessimistic),
+				WithTxnIsolation(txn.TxnIsolation_RC),
+				WithBoundedTxnUnlock(time.Second),
+			)
+			require.NoError(t, err)
+			lockRemote(closingOp)
+			require.NoError(t, origin.Close())
+			require.NoError(t, closingOp.Rollback(ctx))
+			require.Equal(t, lockservice.BoundedUnlockFailed, LastBoundedUnlockStatus(closingOp))
+			_, restartErr := c.RestartTxn(
+				ctx,
+				closingOp,
+				timestamp.Timestamp{},
+				WithTxnMode(txn.TxnMode_Pessimistic),
+				WithTxnIsolation(txn.TxnIsolation_RC),
+			)
+			require.Error(t, restartErr)
+		},
+		func(cfg *lockservice.Config) {
+			if cfg.ServiceID == "bounded-status-owner" {
+				cfg.ServerOptions = append(cfg.ServerOptions, lockservice.WithServerMessageFilter(func(req *lock.Request) bool {
+					if blocked.Load() && (req.Method == lock.Method_Unlock || req.Method == lock.Method_BatchUnlock) {
+						return false
+					}
+					return true
+				}))
+			}
+		},
+	)
+}

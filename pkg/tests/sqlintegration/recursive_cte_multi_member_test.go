@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package isolated
+package sqlintegration
 
 import (
 	"context"
@@ -29,11 +29,12 @@ import (
 )
 
 func TestRecursiveCTEMultiMemberCancellationAndPreparedReuse(t *testing.T) {
-	cluster, err := embed.StartTestCluster(embed.WithCNCount(1))
-	if cluster != nil {
-		t.Cleanup(func() { require.NoError(t, cluster.Close()) })
-	}
-	require.NoError(t, err)
+	runSQLIntegration(t, func(cluster embed.Cluster) {
+		testRecursiveCTEMultiMemberCancellationAndPreparedReuse(t, cluster)
+	})
+}
+
+func testRecursiveCTEMultiMemberCancellationAndPreparedReuse(t *testing.T, cluster embed.Cluster) {
 	cn, err := cluster.GetCNService(0)
 	require.NoError(t, err)
 	port := cn.GetServiceConfig().CN.Frontend.Port

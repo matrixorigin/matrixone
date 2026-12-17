@@ -362,7 +362,7 @@ func (s *Scope) Run(c *Compile) (err error) {
 	var p *pipeline.Pipeline
 	defer func() {
 		if e := recover(); e != nil {
-			err = moerr.ConvertPanicError(s.Proc.Ctx, e)
+			err = moerr.ConvertPanic(s.Proc.Ctx, e)
 			c.proc.Error(c.proc.Ctx, "panic in scope run",
 				zap.String("sql", commonutil.Abbreviate(c.sql, 500)),
 				zap.String("error", err.Error()))
@@ -1093,7 +1093,7 @@ func (s *Scope) ParallelRun(c *Compile) (err error) {
 	// instantiated and there is a statistical operation in reset, a null pointer will occur
 	defer func() {
 		if e := recover(); e != nil {
-			err = moerr.ConvertPanicError(s.Proc.Ctx, e)
+			err = moerr.ConvertPanic(s.Proc.Ctx, e)
 			c.proc.Error(c.proc.Ctx, "panic in scope run",
 				zap.String("sql", commonutil.Abbreviate(c.sql, 500)),
 				zap.String("error", err.Error()))
@@ -1390,6 +1390,9 @@ func (s *Scope) waitForRuntimeFilters(c *Compile) (out []receivedRuntimeFilter, 
 				msg, ok := msgs[i].(message.RuntimeFilterMessage)
 				if !ok {
 					panic("expect runtime filter message, receive unknown message!")
+				}
+				if msg.BuildError != nil {
+					return nil, false, msg.BuildError.AsError()
 				}
 				if spec.MustApply && spec.UseMembershipFilter {
 					if err := validateRequiredVectorMembership(spec, msg); err != nil {

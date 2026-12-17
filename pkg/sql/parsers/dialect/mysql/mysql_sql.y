@@ -276,6 +276,7 @@ func makeWindowSpec(refName *tree.CStr, partitionBy tree.Exprs, orderBy tree.Ord
     funcArgDecl *tree.FunctionArgDecl
     funcReturn *tree.ReturnType
     aggOptions *tree.AggregateOptions
+    tableCallbacks *tree.TableCallbacks
     aggFuncRef *tree.AggregateFuncRef
     typeRefs []tree.ResolvableTypeReference
     funcReturnColumn *tree.ReturnColumn
@@ -769,6 +770,7 @@ func makeWindowSpec(refName *tree.CStr, partitionBy tree.Exprs, orderBy tree.Ord
 // user-defined aggregates
 %token <str> AGGREGATE SFUNC STYPE COMBINEFUNC FINALFUNC INITCOND
 %token <str> MSFUNC MINVFUNC MSTYPE MFINALFUNC MINITCOND
+%token <str> INITFUNC NEXTFUNC
 
 // Sample Related.
 %token <str> PERCENT SAMPLE
@@ -936,6 +938,7 @@ func makeWindowSpec(refName *tree.CStr, partitionBy tree.Exprs, orderBy tree.Ord
 %type <funcArg> func_arg
 %type <funcArgDecl> func_arg_decl
 %type <aggOptions> aggregate_option_list aggregate_option
+%type <tableCallbacks> table_callback_option_list table_callback_option
 %type <aggFuncRef> aggregate_func_ref
 %type <typeRefs> aggregate_stype_list
 %type <exprs> aggregate_init_list
@@ -1033,7 +1036,7 @@ func makeWindowSpec(refName *tree.CStr, partitionBy tree.Exprs, orderBy tree.Ord
 %type <str> equal_opt column_keyword_opt
 %type <str> as_opt_id name_string
 %type <cstr> ident as_name_opt db_name_ident ident_or_end
-%type <str> table_alias explain_sym prepare_sym deallocate_sym stmt_name reset_sym
+%type <str> table_alias unpivot_alias explain_sym prepare_sym deallocate_sym stmt_name reset_sym
 %type <unresolvedObjectName> unresolved_object_name table_column_name
 %type <unresolvedObjectName> table_name_unresolved
 %type <comparisionExpr> like_opt
@@ -1241,6 +1244,7 @@ func makeWindowSpec(refName *tree.CStr, partitionBy tree.Exprs, orderBy tree.Ord
 // boundary so existing generated lexer constants remain stable.
 %token <str> SERIAL
 %token <str> FLUSH
+%token UNPIVOT
 %type<tableLock> table_lock_elem
 %type<tableLocks> table_lock_list
 %type<tableLockType> table_lock_type
@@ -6134,6 +6138,14 @@ show_create_stmt:
     {
 	    $$ = &tree.ShowCreatePublications{Name: $4}
     }
+|   SHOW CREATE FUNCTION proc_name
+    {
+        $$ = &tree.ShowCreateRoutine{IsFunction: true, Name: $4}
+    }
+|   SHOW CREATE PROCEDURE proc_name
+    {
+        $$ = &tree.ShowCreateRoutine{Name: $4}
+    }
 
 show_servers_stmt:
     SHOW BACKEND SERVERS
@@ -8991,6 +9003,26 @@ table_factor:
 	{
 		$$ = $2
 	}
+|   table_factor UNPIVOT '(' ident FOR ident IN '(' column_list ')' ')' unpivot_alias
+    {
+        $$ = &tree.UnpivotTableExpr{
+            Source: $1,
+            Value: tree.Identifier($4.Origin()),
+            Name: tree.Identifier($6.Origin()),
+            Columns: $9,
+            Alias: tree.Identifier($12),
+        }
+    }
+
+unpivot_alias:
+    ident
+    {
+        $$ = yylex.(*Lexer).GetDbOrTblName($1.Origin())
+    }
+|   AS ident
+    {
+        $$ = yylex.(*Lexer).GetDbOrTblName($2.Origin())
+    }
 
 table_subquery:
     // The scanner returns ID when OFFSET is an implicit alias. A real OFFSET
@@ -9630,6 +9662,44 @@ create_function_stmt:
         node.Mode = Options.Mode
         node.NullPolicy = Options.NullPolicy
         $$ = node
+    }
+|   CREATE replace_opt FUNCTION func_name '(' func_args_list_opt ')' RETURNS TABLE '(' func_return_column_list ')' '(' table_callback_option_list ')'
+    {
+        node := tree.NewCreateFunction($2, $4, $6, tree.NewTableReturnType($11), "", false, "", "")
+        node.Callbacks = $14
+        $$ = node
+    }
+
+table_callback_option_list:
+    table_callback_option
+    {
+        $$ = $1
+    }
+|   table_callback_option_list ',' table_callback_option
+    {
+        if err := $1.Merge($3); err != nil {
+            yylex.Error(err.Error())
+            goto ret1
+        }
+        $$ = $1
+    }
+
+table_callback_option:
+    STYPE '=' column_type
+    {
+        $$ = &tree.TableCallbacks{SType: []tree.ResolvableTypeReference{$3}}
+    }
+|   STYPE '=' '(' aggregate_stype_list ')'
+    {
+        $$ = &tree.TableCallbacks{SType: $4, Multi: true}
+    }
+|   INITFUNC '=' aggregate_func_ref
+    {
+        $$ = &tree.TableCallbacks{InitFunc: $3}
+    }
+|   NEXTFUNC '=' aggregate_func_ref
+    {
+        $$ = &tree.TableCallbacks{NextFunc: $3}
     }
 
 create_aggregate_stmt:
@@ -18555,6 +18625,8 @@ non_reserved_keyword:
 |	MSTYPE
 |	MFINALFUNC
 |	MINITCOND
+|	INITFUNC
+|	NEXTFUNC
 |	SAMPLE
 |	PERCENT
 |	OWNERSHIP

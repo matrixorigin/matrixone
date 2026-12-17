@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"math/big"
 	"slices"
 	"strconv"
 	"strings"
@@ -371,6 +372,10 @@ func AdjustNDV(info *TableStatsInfo, tableDef *TableDef, s *pb.StatsInfo) {
 		if s.NdvMap[colName] > s.TableCnt {
 			s.NdvMap[colName] = s.TableCnt * 0.99
 		}
+		// The guesses above extrapolate per-object NDVs; an integer column
+		// cannot hold more values than its zone-map span (l_suppkey: 1..N).
+		s.NdvMap[colName] = boundNDVByExactIntegerSpan(s.NdvMap[colName], info.DataTypes[i].Oid,
+			s.MinValMap[colName], s.MaxValMap[colName], s.NullCntMap[colName] > 0)
 	}
 }
 
@@ -729,7 +734,7 @@ func estimateEqualitySelectivity(expr *plan.Expr, builder *QueryBuilder, s *pb.S
 }
 
 // calcSelectivityByMinMaxForDecimal handles decimal types with proper scale conversion
-func calcSelectivityByMinMaxForDecimal(funcName string, min, max float64, expr *plan.Expr) (ret float64) {
+func calcSelectivityByMinMaxForDecimal(funcName string, min, max float64, expr *plan.Expr) float64 {
 	if max < min {
 		return 0.1
 	}
@@ -757,20 +762,13 @@ func calcSelectivityByMinMaxForDecimal(funcName string, min, max float64, expr *
 			return 0.1
 		}
 
-		switch funcName {
-		case ">", ">=":
-			// If value is greater than max, almost no rows will match
-			if val1 > max {
-				return 0.00000001
-			}
-			ret = (max - val1 + 1) / (max - min)
-		case "<", "<=":
-			// If value is less than min, almost no rows will match
-			if val1 < min {
-				return 0.00000001
-			}
-			ret = (val1 - min + 1) / (max - min)
+		typ := types.T(fn.Args[0].Typ.Id)
+		e := rangeEndpoint{set: true, inclusive: funcName == ">=" || funcName == "<=", val: val1, lit: lit, scale: scale,
+			dataScale: fn.Args[0].Typ.Scale, hasDataScale: true}
+		if funcName == "<" || funcName == "<=" {
+			return estimateRangeSelectivity(typ, min, max, rangeEndpoint{}, e)
 		}
+		return estimateRangeSelectivity(typ, min, max, e, rangeEndpoint{})
 
 	case "between", "in_range":
 		lit1 := fn.Args[1].GetLit()
@@ -788,20 +786,13 @@ func calcSelectivityByMinMaxForDecimal(funcName string, min, max float64, expr *
 		if !ok {
 			return 0.1
 		}
-		return estimateIntervalSelectivity(min, max, val1, true, true, val2, true, true)
+		return estimateRangeSelectivity(types.T(fn.Args[0].Typ.Id), min, max,
+			rangeEndpoint{set: true, inclusive: true, val: val1, lit: lit1, scale: scale1, dataScale: fn.Args[0].Typ.Scale, hasDataScale: true},
+			rangeEndpoint{set: true, inclusive: true, val: val2, lit: lit2, scale: scale2, dataScale: fn.Args[0].Typ.Scale, hasDataScale: true})
 
 	default:
 		return 0.1
 	}
-
-	if ret < 0 {
-		// Value out of range, return low selectivity
-		return 0.00000001
-	}
-	if ret > 1 {
-		return 1.0
-	}
-	return ret
 }
 
 // getDecimalLiteralValue extracts the actual float64 value from a decimal literal using its scale
@@ -820,41 +811,31 @@ func getDecimalLiteralValue(lit *plan.Literal, scale int32) (float64, bool) {
 	return 0, false
 }
 
-func calcSelectivityByMinMax(funcName string, min, max float64, typ types.T, vals []*plan.Literal) (ret float64) {
-	var ok bool
-	var val1, val2 float64
+func calcSelectivityByMinMax(funcName string, min, max float64, typ types.T, vals []*plan.Literal) float64 {
 	if max < min {
 		//something error happend
 		return 0.1
 	}
 	switch funcName {
-	case ">", ">=":
-		if val1, ok = getFloat64Value(typ, vals[0]); ok {
-			ret = (max - val1 + 1) / (max - min)
-		}
-	case "<", "<=":
-		if val1, ok = getFloat64Value(typ, vals[0]); ok {
-			ret = (val1 - min + 1) / (max - min)
+	case ">", ">=", "<", "<=":
+		if val, ok := getFloat64Value(typ, vals[0]); ok {
+			e := rangeEndpoint{set: true, inclusive: funcName == ">=" || funcName == "<=", val: val, lit: vals[0]}
+			if funcName == "<" || funcName == "<=" {
+				return estimateRangeSelectivity(typ, min, max, rangeEndpoint{}, e)
+			}
+			return estimateRangeSelectivity(typ, min, max, e, rangeEndpoint{})
 		}
 	case "between", "in_range":
-		if val1, ok = getFloat64Value(typ, vals[0]); ok {
-			if val2, ok = getFloat64Value(typ, vals[1]); ok {
-				return estimateIntervalSelectivity(min, max, val1, true, true, val2, true, true)
+		if val1, ok := getFloat64Value(typ, vals[0]); ok {
+			if val2, ok := getFloat64Value(typ, vals[1]); ok {
+				return estimateRangeSelectivity(typ, min, max,
+					rangeEndpoint{set: true, inclusive: true, val: val1, lit: vals[0]},
+					rangeEndpoint{set: true, inclusive: true, val: val2, lit: vals[1]})
 			}
 		}
-	default:
-		ret = 0.1
 	}
-
-	if ret < 0 {
-		// val out of range, return low sel
-		return 0.00000001
-	}
-	if !ok || ret > 1 {
-		//somwthing error happened
-		return 0.1
-	}
-	return ret
+	// an unknown operator or a literal of another type
+	return 0.1
 }
 
 func getFloat64Value(typ types.T, lit *plan.Literal) (float64, bool) {
@@ -962,23 +943,24 @@ func estimateNonEqualitySelectivity(expr *plan.Expr, funcName string, builder *Q
 			return 0.1
 		}
 		typ := types.T(typeID)
+		finish := func(sel float64) float64 { return rangeSelectivityOfRows(sel, s, colRef.Name) }
 
 		switch colFnName {
 		case "":
 			// CRITICAL FIX: For decimal types, we need to pass the expr to get scale information
 			// Decimal literals store internal scaled values, need proper conversion
 			if typ == types.T_decimal64 || typ == types.T_decimal128 {
-				return calcSelectivityByMinMaxForDecimal(
-					funcName, minVal, maxVal, expr)
+				return finish(calcSelectivityByMinMaxForDecimal(
+					funcName, minVal, maxVal, expr))
 			}
-			return calcSelectivityByMinMax(
-				funcName, minVal, maxVal, typ, literals)
+			return finish(calcSelectivityByMinMax(
+				funcName, minVal, maxVal, typ, literals))
 		case "year":
 			switch typ {
 			case types.T_date:
 				minDate := types.Date(minVal)
 				maxDate := types.Date(maxVal)
-				return calcSelectivityByMinMax(funcName, float64(minDate.Year()), float64(maxDate.Year()), litType, literals)
+				return finish(calcSelectivityByMinMax(funcName, float64(minDate.Year()), float64(maxDate.Year()), litType, literals))
 			case types.T_datetime:
 				// TODO
 			}
@@ -1062,7 +1044,7 @@ func estimateExprSelectivity(expr *plan.Expr, builder *QueryBuilder, s *pb.Stats
 		// exact: TRUE keeps every row, while FALSE and NULL keep none. Estimating
 		// the always-empty case as 1.0 sized scans and the operators above them
 		// for the full table behind an always-empty filter (#32068). This floor
-		// matches the impossible-interval estimate in estimateIntervalSelectivity.
+		// matches the empty-range estimate of estimateRangeSelectivity.
 		if IsFalseExpr(expr) || exprImpl.Lit.GetIsnull() {
 			ret = 0.00000001
 		}
@@ -1202,6 +1184,53 @@ func estimateConjunctiveRangeSelectivity(
 	var lower, upper float64
 	var hasLower, hasUpper bool
 	var lowerInclusive, upperInclusive bool
+	var lowerExpr, upperExpr *plan.Expr
+	// An incomparable tie leaves the bound unknown among the tied literals until a strictly
+	// stronger float64 replaces it.
+	var lowerTieUnknown, upperTieUnknown bool
+	// stronger reports whether a bound of literal expr and float64 val replaces the bound of
+	// literal cur and float64 curVal, sign 1 for a lower bound and -1 for an upper, and
+	// whether the two literals are equal or unordered. Comparable literals are ordered as
+	// written, since their float64s may order the other way; others by their float64s.
+	stronger := func(sign int, val float64, expr *plan.Expr, curVal float64, cur *plan.Expr) (replace, tie, unknown bool) {
+		if c, ok := compareRangeLiterals(expr, cur); ok {
+			return sign*c > 0, c == 0, false
+		}
+		if val == curVal {
+			return false, true, true
+		}
+		return float64(sign)*(val-curVal) > 0, false, false
+	}
+	addLower := func(val float64, expr *plan.Expr, inclusive bool) {
+		if !hasLower {
+			lower, lowerExpr, lowerInclusive, hasLower = val, expr, inclusive, true
+			return
+		}
+		replace, tie, unknown := stronger(1, val, expr, lower, lowerExpr)
+		switch {
+		case replace:
+			lowerTieUnknown = lowerTieUnknown && !(val > lower)
+			lower, lowerExpr, lowerInclusive = val, expr, inclusive
+		case tie:
+			lowerInclusive = lowerInclusive && inclusive
+			lowerTieUnknown = lowerTieUnknown || unknown
+		}
+	}
+	addUpper := func(val float64, expr *plan.Expr, inclusive bool) {
+		if !hasUpper {
+			upper, upperExpr, upperInclusive, hasUpper = val, expr, inclusive, true
+			return
+		}
+		replace, tie, unknown := stronger(-1, val, expr, upper, upperExpr)
+		switch {
+		case replace:
+			upperTieUnknown = upperTieUnknown && !(val < upper)
+			upper, upperExpr, upperInclusive = val, expr, inclusive
+		case tie:
+			upperInclusive = upperInclusive && inclusive
+			upperTieUnknown = upperTieUnknown || unknown
+		}
+	}
 	for _, expr := range exprs {
 		fn := expr.GetF()
 		if fn == nil {
@@ -1213,42 +1242,29 @@ func estimateConjunctiveRangeSelectivity(
 		}
 		switch fn.Func.ObjName {
 		case ">", ">=":
-			if !hasLower || first > lower {
-				lower = first
-				hasLower = true
-				lowerInclusive = fn.Func.ObjName == ">="
-			} else if first == lower && fn.Func.ObjName == ">" {
-				lowerInclusive = false
-			}
+			addLower(first, fn.Args[1], fn.Func.ObjName == ">=")
 		case "<", "<=":
-			if !hasUpper || first < upper {
-				upper = first
-				hasUpper = true
-				upperInclusive = fn.Func.ObjName == "<="
-			} else if first == upper && fn.Func.ObjName == "<" {
-				upperInclusive = false
-			}
+			addUpper(first, fn.Args[1], fn.Func.ObjName == "<=")
 		case "between":
 			second, secondOK := rangeLiteralAsFloat64(fn.Args[2], typ)
 			if !secondOK {
 				return 0, false
 			}
-			if !hasLower || first > lower {
-				lower = first
-				hasLower = true
-				lowerInclusive = true
-			}
-			if !hasUpper || second < upper {
-				upper = second
-				hasUpper = true
-				upperInclusive = true
-			}
+			addLower(first, fn.Args[1], true)
+			addUpper(second, fn.Args[2], true)
 		}
 	}
-	return estimateIntervalSelectivity(
-		minValue, maxValue,
-		lower, hasLower, lowerInclusive,
-		upper, hasUpper, upperInclusive), true
+	endpoint := func(set, inclusive, tieUnknown bool, val float64, expr *plan.Expr) rangeEndpoint {
+		if !set {
+			return rangeEndpoint{}
+		}
+		e := rangeEndpoint{set: true, inclusive: inclusive, val: val, lit: expr.GetLit(), scale: expr.Typ.Scale, inexact: tieUnknown}
+		e.dataScale, e.hasDataScale = filterColumnScale(exprs[0])
+		return e
+	}
+	return rangeSelectivityOfRows(estimateRangeSelectivity(typ, minValue, maxValue,
+		endpoint(hasLower, lowerInclusive, lowerTieUnknown, lower, lowerExpr),
+		endpoint(hasUpper, upperInclusive, upperTieUnknown, upper, upperExpr)), stats, col.Name), true
 }
 
 func rangeLiteralAsFloat64(expr *plan.Expr, typ types.T) (float64, bool) {
@@ -1262,42 +1278,671 @@ func rangeLiteralAsFloat64(expr *plan.Expr, typ types.T) (float64, bool) {
 	return getFloat64Value(typ, literal)
 }
 
-func estimateIntervalSelectivity(
-	minValue, maxValue float64,
-	lower float64, hasLower, lowerInclusive bool,
-	upper float64, hasUpper, upperInclusive bool,
-) float64 {
-	if maxValue < minValue {
+// rangeSelectivityOfRows turns sel, a range's share of the non-NULL values between a
+// column's bounds, into its share of the table's rows. Bounds a transient estimate borrowed
+// may not cover the rows it counts, so they never prove a range keeps every row.
+func rangeSelectivityOfRows(sel float64, s *pb.StatsInfo, col string) float64 {
+	if sel >= 1 && !StatsInfoUsableForCache(s) {
+		sel = 0.1
+	}
+	if nulls, ok := s.NullCntMap[col]; ok && s.TableCnt > 0 && float64(nulls) <= s.TableCnt {
+		sel = math.Max(0.00000001, sel*(1-float64(nulls)/s.TableCnt))
+	}
+	return sel
+}
+
+// maxExactStatsValue is the largest magnitude every integer up to which a float64 holds exactly.
+const maxExactStatsValue = 1 << 53
+
+// discreteStatsType reports whether the min/max statistics of a column of type typ count
+// whole units (integers, days, microseconds, years), so a range keeps a countable number of values.
+func discreteStatsType(typ types.T) bool {
+	switch typ {
+	case types.T_int8, types.T_int16, types.T_int32, types.T_int64,
+		types.T_uint8, types.T_uint16, types.T_uint32, types.T_uint64,
+		types.T_date, types.T_time, types.T_datetime, types.T_timestamp, types.T_year:
+		return true
+	}
+	return false
+}
+
+// roundedStatsBoundIntegers returns the smallest and largest integers whose float64 is
+// bound: those within half a step of it, a midpoint included when bound's last mantissa
+// bit is even (round to nearest, ties to even).
+func roundedStatsBoundIntegers(bound float64) (lo, hi *big.Float) {
+	even := math.Float64bits(bound)&1 == 0
+	b := exactBigFloat(bound)
+	half := exactBigFloat(0.5)
+	midLo := exactBigFloat(math.Nextafter(bound, math.Inf(-1)))
+	midLo.Add(midLo, b).Mul(midLo, half)
+	midHi := exactBigFloat(math.Nextafter(bound, math.Inf(1)))
+	midHi.Add(midHi, b).Mul(midHi, half)
+	lo, hi = bigCeil(midLo), bigFloor(midHi)
+	if midLo.IsInt() && !even {
+		lo.Add(lo, exactBigFloat(1))
+	}
+	if midHi.IsInt() && !even {
+		hi.Sub(hi, exactBigFloat(1))
+	}
+	return lo, hi
+}
+
+func exactBigFloat(x float64) *big.Float {
+	return new(big.Float).SetPrec(256).SetFloat64(x)
+}
+
+func bigFloor(x *big.Float) *big.Float {
+	i, _ := x.Int(nil)
+	f := new(big.Float).SetPrec(256).SetInt(i)
+	if f.Cmp(x) > 0 {
+		f.Sub(f, exactBigFloat(1))
+	}
+	return f
+}
+
+func bigCeil(x *big.Float) *big.Float {
+	i, _ := x.Int(nil)
+	f := new(big.Float).SetPrec(256).SetInt(i)
+	if f.Cmp(x) < 0 {
+		f.Add(f, exactBigFloat(1))
+	}
+	return f
+}
+
+// compareRangeLiterals compares two range literals of one column exactly: integers,
+// temporal values and decimals of any scale. ok is false for any other pair.
+func compareRangeLiterals(x, y *plan.Expr) (int, bool) {
+	a, b := x.GetLit(), y.GetLit()
+	if a == nil || b == nil {
+		return 0, false
+	}
+	if p, ok := literalInt64(a); ok {
+		if q, ok := literalInt64(b); ok {
+			return cmp.Compare(p, q), true
+		}
+		return 0, false
+	}
+	if p, ok := a.Value.(*plan.Literal_U64Val); ok {
+		if q, ok := b.Value.(*plan.Literal_U64Val); ok {
+			return cmp.Compare(p.U64Val, q.U64Val), true
+		}
+		return 0, false
+	}
+	p, ok := literalDecimal128(a)
+	if !ok {
+		return 0, false
+	}
+	q, ok := literalDecimal128(b)
+	if !ok {
+		return 0, false
+	}
+	return types.CompareDecimal128WithScale(p, q, x.Typ.Scale, y.Typ.Scale), true
+}
+
+// literalDecimal128 widens a decimal64 or decimal128 literal to decimal128.
+func literalDecimal128(l *plan.Literal) (types.Decimal128, bool) {
+	switch v := l.Value.(type) {
+	case *plan.Literal_Decimal64Val:
+		hi := uint64(0)
+		if v.Decimal64Val.A < 0 {
+			hi = math.MaxUint64
+		}
+		return types.Decimal128{B0_63: uint64(v.Decimal64Val.A), B64_127: hi}, true
+	case *plan.Literal_Decimal128Val:
+		return types.Decimal128{B0_63: uint64(v.Decimal128Val.A), B64_127: uint64(v.Decimal128Val.B)}, true
+	}
+	return types.Decimal128{}, false
+}
+
+// literalFloatExact reports whether val, the float64 of lit, holds lit's value exactly.
+func literalFloatExact(lit *plan.Literal, val float64) bool {
+	signed := func(x int64) bool {
+		if math.Abs(val) < maxExactStatsValue {
+			return true
+		}
+		if val == math.MinInt64 { // -2^63 is a float64; int64(val) below would overflow past it
+			return x == math.MinInt64
+		}
+		return math.Abs(val) < math.MaxInt64 && int64(val) == x
+	}
+	switch v := lit.Value.(type) {
+	case *plan.Literal_I64Val:
+		return signed(v.I64Val)
+	case *plan.Literal_Datetimeval:
+		return signed(v.Datetimeval)
+	case *plan.Literal_Timestampval:
+		return signed(v.Timestampval)
+	case *plan.Literal_Timeval:
+		return signed(v.Timeval)
+	case *plan.Literal_U64Val:
+		return val < maxExactStatsValue || val < math.MaxUint64 && uint64(val) == v.U64Val
+	}
+	return true
+}
+
+// decimalLiteralExact reports whether val, the float64 of the decimal lit at scale, converts
+// back to lit's value.
+func decimalLiteralExact(lit *plan.Literal, scale int32, val float64) bool {
+	switch v := lit.Value.(type) {
+	case *plan.Literal_Decimal64Val:
+		back, err := types.Decimal64FromFloat64(val, 18, scale)
+		return err == nil && int64(back) == v.Decimal64Val.A
+	case *plan.Literal_Decimal128Val:
+		back, err := types.Decimal128FromFloat64(val, 38, scale)
+		return err == nil && int64(back.B0_63) == v.Decimal128Val.A && int64(back.B64_127) == v.Decimal128Val.B
+	}
+	return true
+}
+
+// rangeEndpoint is one bound of a range predicate on a column: its float64 in the unit of the
+// column's statistics and, when known, the literal it came from.
+type rangeEndpoint struct {
+	set, inclusive bool
+	val            float64
+	lit            *plan.Literal
+	scale          int32 // a decimal literal's scale
+	inexact        bool  // a merge could not tell which of tied literals this bound is
+	// dataScale is a decimal column's scale, the scale its values and statistics have;
+	// set by callers that know the column.
+	dataScale    int32
+	hasDataScale bool
+}
+
+// decimalValue is a decimal bound's literal, when the bound is known to be that literal.
+func (e rangeEndpoint) decimalValue() (types.Decimal128, bool) {
+	if e.inexact || e.lit == nil {
+		return types.Decimal128{}, false
+	}
+	return literalDecimal128(e.lit)
+}
+
+// exact reports whether val holds the literal's value exactly.
+func (e rangeEndpoint) exact(typ types.T) bool {
+	if e.inexact || e.lit == nil {
+		return false
+	}
+	// typeswitch:partial decimal256 range literals never reach here: getDecimalLiteralValue rejects them first
+	if typ == types.T_decimal64 || typ == types.T_decimal128 {
+		return decimalLiteralExact(e.lit, e.scale, e.val)
+	}
+	return literalFloatExact(e.lit, e.val)
+}
+
+// estimateRangeSelectivity estimates the share of a column's non-NULL values that a range
+// keeps, from the column's min and max statistics (#34577): lower and upper are the range's
+// bounds, either of which may be unset. A range the statistics prove empty is the low
+// estimate 1e-8 and one they prove full is 1. When they cannot decide, it is the default
+// 0.1: the statistics are the uninitialized [0, 0] or not numbers, a literal's float64
+// rounds onto a bound, or the real min or max that a rounded statistic stands for could
+// make the range empty or full. Otherwise it is the share of the values the range keeps:
+// counted for an integer-like column, a proportion of [min, max] for any other.
+func estimateRangeSelectivity(typ types.T, min, max float64, lower, upper rangeEndpoint) float64 {
+	return rangeSelectivity(typ, min, max, lower, upper, 0.1)
+}
+
+// rangeSelectivity is estimateRangeSelectivity returning undecided when the statistics
+// cannot decide whether the range is empty or full: 0.1 for a share of rows, 1 for whether
+// a block may hold a value of the range.
+func rangeSelectivity(typ types.T, min, max float64, lower, upper rangeEndpoint, undecided float64) float64 {
+	if math.IsNaN(min) || math.IsNaN(max) || max < min || min == 0 && max == 0 ||
+		lower.set && math.IsNaN(lower.val) || upper.set && math.IsNaN(upper.val) {
 		return 0.1
 	}
-	if hasLower && lower < minValue {
-		lower = minValue
-		lowerInclusive = true
+	if discreteStatsType(typ) {
+		return discreteRangeSelectivity(typ, min, max, lower, upper, undecided)
 	}
-	if hasUpper && upper > maxValue {
-		upper = maxValue
-		upperInclusive = true
+	return continuousRangeSelectivity(typ, min, max, lower, upper, undecided)
+}
+
+const emptyRangeSelectivity = 0.00000001
+
+// discreteRangeSelectivity estimates a range on an integer-like column with exact integer
+// arithmetic. Each statistic stands for the integers of the column's type that round to it;
+// the range is empty or full only when every possible min and max agree.
+func discreteRangeSelectivity(typ types.T, min, max float64, lower, upper rangeEndpoint, undecided float64) float64 {
+	domainLo, domainHi := integerStatsDomain(typ)
+	minLo, minHi, ok1 := statsBoundCandidates(min, domainLo, domainHi)
+	maxLo, maxHi, ok2 := statsBoundCandidates(max, domainLo, domainHi)
+	if !ok1 || !ok2 || minLo.Cmp(maxHi) > 0 {
+		return 0.1
 	}
-	if (hasLower && (lower > maxValue || lower == maxValue && !lowerInclusive)) ||
-		(hasUpper && (upper < minValue || upper == minValue && !upperInclusive)) ||
-		(hasLower && hasUpper &&
-			(lower > upper || lower == upper && (!lowerInclusive || !upperInclusive))) {
-		return 0.00000001
+	// a and b are the smallest and largest integers the range keeps; nil is unbounded.
+	var a, b *big.Int
+	if lower.set {
+		v, ok := endpointExactValue(typ, lower)
+		if !ok {
+			return undecided
+		}
+		a = bigCeilInt(v)
+		if !lower.inclusive && v.IsInt() {
+			a.Add(a, big.NewInt(1))
+		}
 	}
-	if maxValue == minValue {
+	if upper.set {
+		v, ok := endpointExactValue(typ, upper)
+		if !ok {
+			return undecided
+		}
+		b = bigFloorInt(v)
+		if !upper.inclusive && v.IsInt() {
+			b.Sub(b, big.NewInt(1))
+		}
+	}
+	kept := func(m, M *big.Int) *big.Int {
+		lo, hi := m, M
+		if a != nil && a.Cmp(lo) > 0 {
+			lo = a
+		}
+		if b != nil && b.Cmp(hi) < 0 {
+			hi = b
+		}
+		n := new(big.Int).Sub(hi, lo)
+		if n.Sign() < 0 {
+			return new(big.Int)
+		}
+		return n.Add(n, big.NewInt(1))
+	}
+	coversAll := func(m, M *big.Int) bool {
+		return (a == nil || a.Cmp(m) <= 0) && (b == nil || b.Cmp(M) >= 0)
+	}
+	// The most values the range can keep: the smallest min and largest max; the fewest: the
+	// largest min and the smallest max not below it.
+	if kept(minLo, maxHi).Sign() == 0 {
+		return emptyRangeSelectivity
+	}
+	if coversAll(minLo, maxHi) {
 		return 1
 	}
-	span := maxValue - minValue
-	selectivity := 1.0
-	switch {
-	case hasLower && hasUpper:
-		selectivity = (upper - lower + 1) / span
-	case hasLower:
-		selectivity = (maxValue - lower + 1) / span
-	case hasUpper:
-		selectivity = (upper - minValue + 1) / span
+	leastMax := maxLo
+	if minHi.Cmp(leastMax) > 0 {
+		leastMax = minHi
 	}
-	return clampSelectivity(selectivity, 0.1)
+	if kept(minHi, leastMax).Sign() == 0 || coversAll(minHi, leastMax) {
+		return undecided
+	}
+	storedMin, _ := exactBigFloat(min).Int(nil)
+	storedMax, _ := exactBigFloat(max).Int(nil)
+	keptN, _ := new(big.Float).SetInt(kept(storedMin, storedMax)).Float64()
+	span := new(big.Int).Sub(storedMax, storedMin)
+	spanN, _ := new(big.Float).SetInt(span.Add(span, big.NewInt(1))).Float64()
+	return math.Min(1-emptyRangeSelectivity, math.Max(emptyRangeSelectivity, clampSelectivity(keptN/spanN, 0.1)))
+}
+
+// continuousRangeSelectivity estimates a range on a float or decimal column as the share of
+// [min, max] it keeps: a proportion for a float, a count of scale steps for a decimal.
+func continuousRangeSelectivity(typ types.T, min, max float64, lower, upper rangeEndpoint, undecided float64) float64 {
+	// typeswitch:partial decimal256 range literals never reach here: getDecimalLiteralValue rejects them first
+	decimal := typ == types.T_decimal64 || typ == types.T_decimal128
+	if decimal {
+		lower = decimalEndpointAtDataScale(typ, lower, true)
+		upper = decimalEndpointAtDataScale(typ, upper, false)
+	}
+	// A bound whose value is not known exactly cannot be ordered against a statistic it
+	// rounds onto. A decimal bound with its literal is ordered exactly further down.
+	known := func(e rangeEndpoint) bool {
+		if decimal {
+			_, ok := e.decimalValue()
+			return ok
+		}
+		return e.exact(typ)
+	}
+	for _, e := range []rangeEndpoint{lower, upper} {
+		if e.set && !known(e) && (e.val == min || e.val == max) {
+			return undecided
+		}
+	}
+	// Bounds whose order is unknown (one float64, a value not known exactly) cannot show
+	// the range empty by themselves; the statistics may still.
+	if lower.set && upper.set {
+		c, ordered := cmp.Compare(lower.val, upper.val), true
+		if c == 0 {
+			ordered = known(lower) && known(upper)
+			if ordered && decimal {
+				p, _ := lower.decimalValue()
+				q, _ := upper.decimalValue()
+				c = types.CompareDecimal128WithScale(p, q, lower.scale, upper.scale)
+			}
+		}
+		if ordered && (c > 0 || c == 0 && (!lower.inclusive || !upper.inclusive)) {
+			return emptyRangeSelectivity
+		}
+	}
+	if decimalStatsHideSteps(typ, min, max, lower, upper) {
+		return undecided
+	}
+	if lower.set && (lower.val > max || lower.val == max && !lower.inclusive) ||
+		upper.set && (upper.val < min || upper.val == min && !upper.inclusive) {
+		return emptyRangeSelectivity
+	}
+	if (!lower.set || lower.val < min || lower.val == min && lower.inclusive) &&
+		(!upper.set || upper.val > max || upper.val == max && upper.inclusive) {
+		return 1
+	}
+	// A decimal column holds multiples of its scale's step, so a range of width w keeps
+	// w/step + 1 of the (max-min)/step + 1 values, and a strict bound inside [min, max]
+	// moves by one step; a float column is a plain proportion.
+	step := 0.0
+	// typeswitch:partial decimal256 range literals never reach here: getDecimalLiteralValue rejects them first
+	if typ == types.T_decimal64 || typ == types.T_decimal128 {
+		scale := lower.scale
+		if !lower.set || upper.set && upper.scale > scale {
+			scale = upper.scale
+		}
+		if lower.hasDataScale {
+			scale = lower.dataScale
+		} else if upper.hasDataScale {
+			scale = upper.dataScale
+		}
+		step = math.Pow10(-int(scale))
+	}
+	lo, hi := min, max
+	if lower.set && lower.val >= lo {
+		lo = lower.val
+		if !lower.inclusive {
+			lo += step
+		}
+	}
+	if upper.set && upper.val <= hi {
+		hi = upper.val
+		if !upper.inclusive {
+			hi -= step
+		}
+	}
+	// Halves keep a span across most of the float64 range finite.
+	sel := (hi/2 - lo/2 + step/2) / (max/2 - min/2 + step/2)
+	if math.IsNaN(sel) || math.IsInf(sel, 0) {
+		return 0.1
+	}
+	// Neither empty nor full was proven: keep the estimate strictly between the two.
+	return math.Min(1-emptyRangeSelectivity, math.Max(emptyRangeSelectivity, clampSelectivity(sel, 0.1)))
+}
+
+// decimalEndpointAtDataScale rewrites a decimal bound to the column's scale, so that it
+// and the statistics are the float64s of decimals of one scale: a coarser literal is scaled
+// up exactly; a finer one moves to the nearest column value on the range's side and becomes
+// inclusive (d > 0.105 on DECIMAL(_, 2) is d >= 0.11). A bound the column type cannot hold
+// keeps its literal and is no longer exact.
+func decimalEndpointAtDataScale(typ types.T, e rangeEndpoint, lower bool) rangeEndpoint {
+	if !e.set || !e.hasDataScale || e.inexact || e.scale == e.dataScale || e.lit == nil {
+		return e
+	}
+	d, ok := literalDecimal128(e.lit)
+	if !ok {
+		return e
+	}
+	c := decimal128BigInt(d)
+	diff := int64(e.dataScale) - int64(e.scale)
+	pow := new(big.Int).Exp(big.NewInt(10), big.NewInt(abs64(diff)), nil)
+	if diff > 0 {
+		c.Mul(c, pow)
+	} else {
+		q, r := new(big.Int).DivMod(c, pow, new(big.Int)) // q = floor(c / pow)
+		if r.Sign() != 0 {
+			if lower {
+				q.Add(q, big.NewInt(1))
+			}
+			e.inclusive = true
+		}
+		c = q
+	}
+	// typeswitch:partial only decimal64 and decimal128 columns reach here (continuousRangeSelectivity)
+	switch typ {
+	case types.T_decimal64:
+		if !c.IsInt64() {
+			e.inexact = true
+			return e
+		}
+		e.lit = &plan.Literal{Value: &plan.Literal_Decimal64Val{Decimal64Val: &plan.Decimal64{A: c.Int64()}}}
+		e.val = types.Decimal64ToFloat64(types.Decimal64(c.Int64()), e.dataScale)
+	default:
+		x, ok := bigIntDecimal128(c)
+		if !ok {
+			e.inexact = true
+			return e
+		}
+		e.lit = &plan.Literal{Value: &plan.Literal_Decimal128Val{Decimal128Val: &plan.Decimal128{A: int64(x.B0_63), B: int64(x.B64_127)}}}
+		e.val = types.Decimal128ToFloat64(x, e.dataScale)
+	}
+	e.scale = e.dataScale
+	return e
+}
+
+func abs64(x int64) int64 {
+	if x < 0 {
+		return -x
+	}
+	return x
+}
+
+// decimal128BigInt is the signed coefficient of a two's complement decimal128.
+func decimal128BigInt(x types.Decimal128) *big.Int {
+	c := new(big.Int).SetUint64(x.B64_127)
+	c.Lsh(c, 64).Or(c, new(big.Int).SetUint64(x.B0_63))
+	if x.Sign() {
+		c.Sub(c, new(big.Int).Lsh(big.NewInt(1), 128))
+	}
+	return c
+}
+
+// bigIntDecimal128 is the two's complement decimal128 of c, when it fits in 128 bits.
+func bigIntDecimal128(c *big.Int) (types.Decimal128, bool) {
+	if c.BitLen() > 127 {
+		return types.Decimal128{}, false
+	}
+	u := new(big.Int).Set(c)
+	if u.Sign() < 0 {
+		u.Add(u, new(big.Int).Lsh(big.NewInt(1), 128))
+	}
+	mask := new(big.Int).SetUint64(math.MaxUint64)
+	lo := new(big.Int).And(u, mask).Uint64()
+	hi := new(big.Int).Rsh(u, 64).Uint64()
+	return types.Decimal128{B0_63: lo, B64_127: hi}, true
+}
+
+// filterColumnScale is the scale of the column a range filter compares.
+func filterColumnScale(expr *plan.Expr) (int32, bool) {
+	for _, arg := range expr.GetF().GetArgs() {
+		if arg.GetCol() != nil {
+			return arg.Typ.Scale, true
+		}
+	}
+	return 0, false
+}
+
+// decimalStatsHideSteps reports whether a bound of a range on a decimal column can fall on
+// either side of the decimal that a min or max statistic was rounded from. The float64 of a
+// decimal does not decrease as the decimal grows, so a bound whose float64 differs from the
+// statistic is on one side of every decimal that rounds to it. A bound whose float64 equals
+// the statistic is itself such a decimal, and decides only when the next decimal on the
+// side its comparison excludes rounds elsewhere: d > L and d <= L look at L plus one step,
+// d >= L and d < L at L minus one step.
+func decimalStatsHideSteps(typ types.T, min, max float64, lower, upper rangeEndpoint) bool {
+	// typeswitch:partial decimal256 range literals never reach here: getDecimalLiteralValue rejects them first
+	if typ != types.T_decimal64 && typ != types.T_decimal128 {
+		return false
+	}
+	for i, e := range []rangeEndpoint{lower, upper} {
+		if !e.set {
+			continue
+		}
+		for _, stat := range []float64{min, max} {
+			if !decimalFloatMonotone(e) {
+				if e.val == stat || !decimal128SideProven(e, stat) {
+					return true
+				}
+				continue
+			}
+			if e.val == stat && decimalNeighbourShares(e, (i == 0) != e.inclusive) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// decimalFloatMonotone reports whether the float64 conversion is non-decreasing around the
+// endpoint's literal: always for decimal64; for decimal128 while the high word of the
+// coefficient's magnitude is below 2^53, so that it converts exactly.
+func decimalFloatMonotone(e rangeEndpoint) bool {
+	v, ok := e.lit.GetValue().(*plan.Literal_Decimal128Val)
+	if !ok {
+		return true
+	}
+	x := types.Decimal128{B0_63: uint64(v.Decimal128Val.A), B64_127: uint64(v.Decimal128Val.B)}
+	if x.Sign() {
+		x = x.Minus()
+	}
+	return x.B64_127 < 1<<53
+}
+
+// decimal128SideProven reports, for a decimal128 literal whose float64 differs from stat,
+// whether every decimal whose float64 is stat lies on the side of the literal that their
+// float64s show. Within one high word the float64 does not decrease as the low word grows,
+// so a coefficient with the literal's high word converts on the literal's side of the
+// literal's own float64. A coefficient with a higher high word converts to at least that
+// of the next high word with a zero low word, and one with a lower high word to at most
+// that of the previous high word with an all-ones low word.
+func decimal128SideProven(e rangeEndpoint, stat float64) bool {
+	v, ok := e.lit.GetValue().(*plan.Literal_Decimal128Val)
+	if !ok {
+		return false
+	}
+	x := types.Decimal128{B0_63: uint64(v.Decimal128Val.A), B64_127: uint64(v.Decimal128Val.B)}
+	neg := x.Sign()
+	val := e.val
+	if neg {
+		x = x.Minus()
+		val, stat = -val, -stat
+	}
+	if stat < 0 {
+		// stat and the literal have opposite signs
+		return true
+	}
+	if val > stat {
+		next := types.Decimal128ToFloat64(types.Decimal128{B64_127: x.B64_127 + 1}, e.scale)
+		return next > stat
+	}
+	if x.B64_127 == 0 {
+		return true
+	}
+	prev := types.Decimal128ToFloat64(types.Decimal128{B0_63: math.MaxUint64, B64_127: x.B64_127 - 1}, e.scale)
+	return prev < stat
+}
+
+// decimalNeighbourShares reports whether the decimal one step above (up) or below the
+// endpoint's literal, at the literal's scale, has the endpoint's float64.
+func decimalNeighbourShares(e rangeEndpoint, up bool) bool {
+	step := int64(-1)
+	if up {
+		step = 1
+	}
+	switch v := e.lit.GetValue().(type) {
+	case *plan.Literal_Decimal64Val:
+		c := v.Decimal64Val.A
+		if up && c == math.MaxInt64 || !up && c == math.MinInt64 {
+			return false
+		}
+		return types.Decimal64ToFloat64(types.Decimal64(c+step), e.scale) == e.val
+	case *plan.Literal_Decimal128Val:
+		c := decimal128BigInt(types.Decimal128{B0_63: uint64(v.Decimal128Val.A), B64_127: uint64(v.Decimal128Val.B)})
+		n, ok := bigIntDecimal128(c.Add(c, big.NewInt(step)))
+		return ok && types.Decimal128ToFloat64(n, e.scale) == e.val
+	}
+	return true
+}
+
+// integerStatsDomain is the range of values an integer-like column can hold.
+func integerStatsDomain(typ types.T) (*big.Int, *big.Int) {
+	// typeswitch:partial only the unsigned integers differ from the signed 64-bit domain
+	switch typ {
+	case types.T_uint8, types.T_uint16, types.T_uint32, types.T_uint64:
+		return new(big.Int), new(big.Int).SetUint64(math.MaxUint64)
+	}
+	return big.NewInt(math.MinInt64), big.NewInt(math.MaxInt64)
+}
+
+// statsBoundCandidates returns the smallest and largest integers of [domainLo, domainHi]
+// whose float64 is bound: bound itself below 2^53, and the integers that round to it past.
+func statsBoundCandidates(bound float64, domainLo, domainHi *big.Int) (*big.Int, *big.Int, bool) {
+	if math.IsInf(bound, 0) || math.Trunc(bound) != bound {
+		return nil, nil, false
+	}
+	var lo, hi *big.Int
+	if math.Abs(bound) < maxExactStatsValue {
+		lo, _ = exactBigFloat(bound).Int(nil)
+		hi = new(big.Int).Set(lo)
+	} else {
+		l, h := roundedStatsBoundIntegers(bound)
+		lo, _ = l.Int(nil)
+		hi, _ = h.Int(nil)
+	}
+	if lo.Cmp(domainLo) < 0 {
+		lo = new(big.Int).Set(domainLo)
+	}
+	if hi.Cmp(domainHi) > 0 {
+		hi = new(big.Int).Set(domainHi)
+	}
+	return lo, hi, lo.Cmp(hi) <= 0
+}
+
+// endpointExactValue is the exact value of an integer-like column's range literal: the
+// literal's integer, or its float64 when that holds the literal exactly.
+func endpointExactValue(typ types.T, e rangeEndpoint) (*big.Float, bool) {
+	if e.inexact {
+		return nil, false
+	}
+	if e.lit != nil {
+		switch v := e.lit.Value.(type) {
+		case *plan.Literal_U64Val:
+			return new(big.Float).SetPrec(256).SetUint64(v.U64Val), true
+		case *plan.Literal_U32Val:
+			return new(big.Float).SetPrec(256).SetUint64(uint64(v.U32Val)), true
+		case *plan.Literal_U16Val:
+			return new(big.Float).SetPrec(256).SetUint64(uint64(v.U16Val)), true
+		case *plan.Literal_U8Val:
+			return new(big.Float).SetPrec(256).SetUint64(uint64(v.U8Val)), true
+		}
+		if n, ok := literalInt64(e.lit); ok {
+			return new(big.Float).SetPrec(256).SetInt64(n), true
+		}
+	}
+	if !math.IsInf(e.val, 0) && (e.exact(typ) || math.Abs(e.val) < maxExactStatsValue) {
+		return exactBigFloat(e.val), true
+	}
+	return nil, false
+}
+
+// literalInt64 is a signed integer or temporal literal's value.
+func literalInt64(l *plan.Literal) (int64, bool) {
+	switch v := l.Value.(type) {
+	case *plan.Literal_I64Val:
+		return v.I64Val, true
+	case *plan.Literal_I32Val:
+		return int64(v.I32Val), true
+	case *plan.Literal_I16Val:
+		return int64(v.I16Val), true
+	case *plan.Literal_I8Val:
+		return int64(v.I8Val), true
+	case *plan.Literal_Dateval:
+		return int64(v.Dateval), true
+	case *plan.Literal_Timeval:
+		return v.Timeval, true
+	case *plan.Literal_Datetimeval:
+		return v.Datetimeval, true
+	case *plan.Literal_Timestampval:
+		return v.Timestampval, true
+	}
+	return 0, false
+}
+
+func bigFloorInt(x *big.Float) *big.Int {
+	i, _ := bigFloor(x).Int(nil)
+	return i
+}
+
+func bigCeilInt(x *big.Float) *big.Int {
+	i, _ := bigCeil(x).Int(nil)
+	return i
 }
 
 func estimateFilterWeight(expr *plan.Expr, w float64) float64 {
@@ -1461,8 +2106,12 @@ func rangeScanBoundSelectivity(fn *plan.Function, s *pb.StatsInfo, colName strin
 	} else if len(fn.Args) == 4 {
 		open = fn.Args[3].GetLit().GetU8Val()
 	}
-	lower := estimateIntervalSelectivity(minValue, maxValue, lo, true, open&1 == 0, 0, false, false)
-	upper := estimateIntervalSelectivity(minValue, maxValue, 0, false, false, hi, true, open&2 == 0)
+	// A block may hold a value of the range unless the statistics prove it cannot.
+	colScale := fn.Args[0].Typ.Scale
+	lower := rangeSelectivity(typ, minValue, maxValue, rangeEndpoint{set: true, inclusive: open&1 == 0,
+		val: lo, lit: fn.Args[1].GetLit(), scale: fn.Args[1].Typ.Scale, dataScale: colScale, hasDataScale: true}, rangeEndpoint{}, 1)
+	upper := rangeSelectivity(typ, minValue, maxValue, rangeEndpoint{}, rangeEndpoint{set: true,
+		inclusive: open&2 == 0, val: hi, lit: fn.Args[2].GetLit(), scale: fn.Args[2].Typ.Scale, dataScale: colScale, hasDataScale: true}, 1)
 	return min(lower, upper)
 }
 
@@ -1657,6 +2306,9 @@ func ReCalcNodeStats(nodeID int32, builder *QueryBuilder, recursive bool, leafNo
 				outcnt = outcnt / ndv * selectivity
 				if outcnt < rightStats.Outcnt && leftStats.Selectivity > 0.95 {
 					outcnt = rightStats.Outcnt
+				}
+				if rows, ok := singleRowEquiJoinRows(node, builder, leftStats, rightStats); ok {
+					outcnt = math.Min(outcnt, rows)
 				}
 			}
 			if exact, ok := estimateExactJoinRows(node, builder); ok {
@@ -2009,6 +2661,59 @@ func reCalcNodeStatsAfterSwap(nodeID int32, builder *QueryBuilder, recursive boo
 	if node.Limit != nil {
 		applyLimitToStats(node.Stats, node.Limit, builder)
 	}
+}
+
+// singleRowEquiJoinRows estimates an inner equi-join whose one input is an
+// aggregate without GROUP BY, such as `x = (select max(...))`. The general
+// estimate divides by the smaller input and so assumes every row of the other
+// input matches; against at most one row the join is a filter `key = value`
+// on the other input, estimated as such filters are: 1/NDV of the key, else
+// 1%. An input merely estimated at one row (a tiny table) is not enough.
+func singleRowEquiJoinRows(node *plan.Node, builder *QueryBuilder, leftStats, rightStats *plan.Stats) (float64, bool) {
+	if len(node.Children) != 2 {
+		return 0, false
+	}
+	many, one := leftStats.Outcnt, rightStats.Outcnt
+	if !builder.yieldsAtMostOneRow(node.Children[1]) {
+		if !builder.yieldsAtMostOneRow(node.Children[0]) {
+			return 0, false
+		}
+		many, one = one, many
+	}
+	selectivity := 1.0
+	for _, pred := range node.OnList {
+		f := pred.GetF()
+		if f == nil || len(f.Args) != 2 || !IsEqualFunc(f.Func.GetObj()) {
+			return 0, false
+		}
+		if ndv := math.Max(getExprNdv(f.Args[0], builder), getExprNdv(f.Args[1], builder)); ndv >= 1 {
+			selectivity *= 1 / ndv
+		} else {
+			selectivity *= 0.01
+		}
+	}
+	return many * math.Min(one, 1) * selectivity, true
+}
+
+// yieldsAtMostOneRow reports whether a node returns at most one row by
+// construction: an aggregate without GROUP BY, possibly under projections or
+// filters.
+func (builder *QueryBuilder) yieldsAtMostOneRow(nodeID int32) bool {
+	for nodeID >= 0 && int(nodeID) < len(builder.qry.Nodes) {
+		node := builder.qry.Nodes[nodeID]
+		switch node.NodeType {
+		case plan.Node_AGG:
+			return len(node.GroupBy) == 0
+		case plan.Node_PROJECT, plan.Node_FILTER:
+			if len(node.Children) != 1 {
+				return false
+			}
+			nodeID = node.Children[0]
+		default:
+			return false
+		}
+	}
+	return false
 }
 
 // estimateJoinSelectivity retains the directional filtering heuristic for

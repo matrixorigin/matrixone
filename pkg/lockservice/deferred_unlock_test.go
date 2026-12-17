@@ -16,6 +16,7 @@ package lockservice
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"sync/atomic"
@@ -25,6 +26,8 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	pb "github.com/matrixorigin/matrixone/pkg/pb/lock"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
+	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 )
 
@@ -562,6 +565,7 @@ func TestDeferredUnlockCloseWakesWaitersAndStopsCleanly(t *testing.T) {
 				tableID    = uint64(4203)
 				maxPending = 2
 			)
+			basePending := testutil.ToFloat64(v2.LockServiceDeferredUnlockPendingGauge)
 			origin.deferredUnlock.mu.Lock()
 			origin.deferredUnlock.maxPending = maxPending
 			origin.deferredUnlock.maxTotal = 8
@@ -600,15 +604,19 @@ func TestDeferredUnlockCloseWakesWaitersAndStopsCleanly(t *testing.T) {
 			case <-time.After(80 * time.Millisecond):
 			}
 
+			// Hold Close between sealing service admission and stopping the task
+			// runner, while the sweeper still has pending work.
+			require.True(t, origin.beginResolverAdmission())
+			releaseAdmission := sync.OnceFunc(origin.endResolverAdmission)
+			defer releaseAdmission()
 			closed := make(chan error, 1)
 			go func() {
 				closed <- origin.Close()
 			}()
 			select {
-			case err := <-closed:
-				require.NoError(t, err)
-			case <-time.After(5 * time.Second):
-				t.Fatal("lockservice Close stalled on pending deferred unlocks")
+			case <-origin.lifecycle.ctx.Done():
+			case <-ctx.Done():
+				t.Fatal("service admission was not sealed")
 			}
 			select {
 			case err := <-waiterDone:
@@ -616,6 +624,25 @@ func TestDeferredUnlockCloseWakesWaitersAndStopsCleanly(t *testing.T) {
 			case <-time.After(2 * time.Second):
 				t.Fatal("waiter did not wake on lockservice Close")
 			}
+			require.Eventually(t, func() bool {
+				origin.deferredUnlock.mu.Lock()
+				defer origin.deferredUnlock.mu.Unlock()
+				return !origin.deferredUnlock.workerRunning && origin.deferredUnlock.activeSweepers == 0
+			}, 3*time.Second, 10*time.Millisecond, "deferred unlock sweeper kept running after service admission closed")
+			require.Equal(t, maxPending, origin.deferredUnlock.pendingCount())
+			require.True(t, origin.externalTxns.contains([]byte("close-stuck-00")))
+			require.Equal(t, basePending+maxPending, testutil.ToFloat64(v2.LockServiceDeferredUnlockPendingGauge))
+
+			releaseAdmission()
+			select {
+			case err := <-closed:
+				require.NoError(t, err)
+			case <-time.After(5 * time.Second):
+				t.Fatal("lockservice Close stalled on pending deferred unlocks")
+			}
+			require.Zero(t, origin.deferredUnlock.pendingCount())
+			require.False(t, origin.externalTxns.contains([]byte("close-stuck-00")))
+			require.Equal(t, basePending, testutil.ToFloat64(v2.LockServiceDeferredUnlockPendingGauge))
 		}, func(cfg *Config) {
 			cfg.KeepBindDuration.Duration = time.Hour
 			if cfg.ServiceID == "close-owner" {
@@ -626,5 +653,212 @@ func TestDeferredUnlockCloseWakesWaitersAndStopsCleanly(t *testing.T) {
 					return true
 				}))
 			}
+		})
+}
+
+func TestBoundedUnlockStatusAndMetrics(t *testing.T) {
+	var blocked atomic.Bool
+	var failWaitOnce atomic.Bool
+	injectedWaitErr := errors.New("injected inline unlock wait failure")
+
+	runLockServiceTestsWithAdjustConfig(t, []string{"status-owner", "status-origin"}, time.Hour,
+		func(allocator *lockTableAllocator, services []*service) {
+			owner, origin := services[0], services[1]
+			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+			defer cancel()
+
+			const tableID = uint64(4206)
+			origin.deferredUnlock.mu.Lock()
+			origin.deferredUnlock.retryDelay = 30 * time.Millisecond
+			origin.deferredUnlock.attemptWait = 60 * time.Millisecond
+			origin.deferredUnlock.mu.Unlock()
+			origin.option.wait = func(context.Context) error {
+				if failWaitOnce.CompareAndSwap(true, false) {
+					return injectedWaitErr
+				}
+				return nil
+			}
+
+			bind := allocator.Get(owner.serviceID, 0, tableID, tableID, pb.Sharding_None)
+			require.True(t, bind.Valid)
+
+			baseEnqueued := testutil.ToFloat64(v2.LockServiceDeferredUnlockEnqueuedCounter)
+			baseRetryFail := testutil.ToFloat64(v2.LockServiceDeferredUnlockRetryFailureCounter)
+			basePending := testutil.ToFloat64(v2.LockServiceDeferredUnlockPendingGauge)
+
+			// 1. Healthy inline unlock reports BoundedUnlockInlineReleased and does
+			// not touch deferred unlock metrics.
+			inlineTok, err := AcquireBoundedUnlock(ctx, origin)
+			require.NoError(t, err)
+			inlineTxn := []byte("status-inline")
+			_, err = origin.Lock(ctx, tableID, [][]byte{{1}}, inlineTxn, newTestRowSharedOptions())
+			require.NoError(t, err)
+			uCtx, uCancel := context.WithTimeout(ctx, 2*time.Second)
+			st, err := inlineTok.UnlockWithStatus(uCtx, inlineTxn, timestamp.Timestamp{})
+			uCancel()
+			require.NoError(t, err)
+			require.Equal(t, BoundedUnlockInlineReleased, st)
+			require.Equal(t, "inline_released", st.String())
+			require.Zero(t, origin.deferredUnlock.inflightCount())
+			require.Zero(t, origin.deferredUnlock.pendingCount())
+			require.Equal(t, baseEnqueued, testutil.ToFloat64(v2.LockServiceDeferredUnlockEnqueuedCounter))
+			require.Equal(t, baseRetryFail, testutil.ToFloat64(v2.LockServiceDeferredUnlockRetryFailureCounter))
+			require.Equal(t, basePending, testutil.ToFloat64(v2.LockServiceDeferredUnlockPendingGauge))
+
+			// 2. Timed-out remote unlock reports BoundedUnlockDeferredQueued with nil
+			// error, updates metrics cleanly, avoids drift on duplicate enqueue, and
+			// returns pending gauge to baseline after sweeper drain.
+			blocked.Store(true)
+			timeoutTok, err := AcquireBoundedUnlock(ctx, origin)
+			require.NoError(t, err)
+			timeoutTxn := []byte("status-timeout")
+			_, err = origin.Lock(ctx, tableID, [][]byte{{1}}, timeoutTxn, newTestRowSharedOptions())
+			require.NoError(t, err)
+			tCtx, tCancel := context.WithTimeout(ctx, 50*time.Millisecond)
+			st, err = timeoutTok.UnlockWithStatus(tCtx, timeoutTxn, timestamp.Timestamp{})
+			tCancel()
+			require.NoError(t, err)
+			require.Equal(t, BoundedUnlockDeferredQueued, st)
+			require.Equal(t, "deferred_queued", st.String())
+			require.Equal(t, 1, origin.deferredUnlock.pendingCount())
+			require.Equal(t, baseEnqueued+1, testutil.ToFloat64(v2.LockServiceDeferredUnlockEnqueuedCounter))
+			require.Equal(t, basePending+1, testutil.ToFloat64(v2.LockServiceDeferredUnlockPendingGauge))
+
+			// Wait for at least one sweeper retry failure to be observed.
+			require.Eventually(t, func() bool {
+				return testutil.ToFloat64(v2.LockServiceDeferredUnlockRetryFailureCounter) > baseRetryFail
+			}, 3*time.Second, 20*time.Millisecond)
+
+			// Duplicate enqueue for the same txn must not drift pending gauge or
+			// double-count enqueued total.
+			queued, err := origin.enqueueDeferredUnlock(timeoutTxn, timestamp.Timestamp{}, nil)
+			require.NoError(t, err)
+			require.True(t, queued)
+			require.Equal(t, 1, origin.deferredUnlock.pendingCount())
+			require.Equal(t, baseEnqueued+1, testutil.ToFloat64(v2.LockServiceDeferredUnlockEnqueuedCounter))
+			require.Equal(t, basePending+1, testutil.ToFloat64(v2.LockServiceDeferredUnlockPendingGauge))
+
+			blocked.Store(false)
+			require.Eventually(t, func() bool {
+				return origin.deferredUnlock.pendingCount() == 0
+			}, 5*time.Second, 20*time.Millisecond)
+			require.Equal(t, basePending, testutil.ToFloat64(v2.LockServiceDeferredUnlockPendingGauge))
+
+			// 3. Non-timeout inline error (ctx.Err() == nil) still hands off to the
+			// deferred sweeper and reports BoundedUnlockDeferredQueued alongside the
+			// inline error.
+			errTok, err := AcquireBoundedUnlock(ctx, origin)
+			require.NoError(t, err)
+			errTxn := []byte("status-non-timeout-err")
+			_, err = origin.Lock(ctx, tableID, [][]byte{{1}}, errTxn, newTestRowSharedOptions())
+			require.NoError(t, err)
+			failWaitOnce.Store(true)
+			st, err = errTok.UnlockWithStatus(ctx, errTxn, timestamp.Timestamp{})
+			require.ErrorIs(t, err, injectedWaitErr)
+			require.Equal(t, BoundedUnlockDeferredQueued, st)
+			require.Equal(t, baseEnqueued+2, testutil.ToFloat64(v2.LockServiceDeferredUnlockEnqueuedCounter))
+			require.Eventually(t, func() bool {
+				return origin.deferredUnlock.pendingCount() == 0
+			}, 5*time.Second, 20*time.Millisecond)
+			require.Equal(t, basePending, testutil.ToFloat64(v2.LockServiceDeferredUnlockPendingGauge))
+
+			// 4. Nil token and empty txnID report BoundedUnlockFailed without leaking
+			// inflight tokens or drifting metrics.
+			var nilTok *BoundedUnlockToken
+			st, err = nilTok.UnlockWithStatus(ctx, []byte("x"), timestamp.Timestamp{})
+			require.Error(t, err)
+			require.Equal(t, BoundedUnlockFailed, st)
+			require.Equal(t, "failed", st.String())
+
+			emptyTok, err := AcquireBoundedUnlock(ctx, origin)
+			require.NoError(t, err)
+			st, err = emptyTok.UnlockWithStatus(ctx, nil, timestamp.Timestamp{})
+			require.Error(t, err)
+			require.Equal(t, BoundedUnlockFailed, st)
+			require.Zero(t, origin.deferredUnlock.inflightCount())
+			require.Equal(t, basePending, testutil.ToFloat64(v2.LockServiceDeferredUnlockPendingGauge))
+
+			// 5. Close clears pending deferred entries back to baseline gauge, and a
+			// token unlocked after Close NEVER reports BoundedUnlockInlineReleased.
+			closingTok, err := AcquireBoundedUnlock(ctx, origin)
+			require.NoError(t, err)
+			closingTxn := []byte("status-after-close")
+			_, err = origin.Lock(ctx, tableID, [][]byte{{1}}, closingTxn, newTestRowSharedOptions())
+			require.NoError(t, err)
+
+			blocked.Store(true)
+			for i := range 2 {
+				stuckTok, acquireErr := AcquireBoundedUnlock(ctx, origin)
+				require.NoError(t, acquireErr)
+				stuckTxn := []byte(fmt.Sprintf("status-close-stuck-%d", i))
+				_, lockErr := origin.Lock(ctx, tableID, [][]byte{{1}}, stuckTxn, newTestRowSharedOptions())
+				require.NoError(t, lockErr)
+				sCtx, sCancel := context.WithTimeout(ctx, 50*time.Millisecond)
+				stuckStatus, unlockErr := stuckTok.UnlockWithStatus(sCtx, stuckTxn, timestamp.Timestamp{})
+				sCancel()
+				require.NoError(t, unlockErr)
+				require.Equal(t, BoundedUnlockDeferredQueued, stuckStatus)
+			}
+			require.Equal(t, 2, origin.deferredUnlock.pendingCount())
+			require.Equal(t, basePending+2, testutil.ToFloat64(v2.LockServiceDeferredUnlockPendingGauge))
+
+			require.NoError(t, origin.Close())
+			require.Zero(t, origin.deferredUnlock.pendingCount())
+			require.Equal(t, basePending, testutil.ToFloat64(v2.LockServiceDeferredUnlockPendingGauge))
+
+			st, err = closingTok.UnlockWithStatus(ctx, closingTxn, timestamp.Timestamp{})
+			require.NoError(t, err)
+			require.Equal(t, BoundedUnlockFailed, st)
+			require.NotEqual(t, BoundedUnlockInlineReleased, st)
+			require.Equal(t, basePending, testutil.ToFloat64(v2.LockServiceDeferredUnlockPendingGauge))
+		}, func(cfg *Config) {
+			cfg.KeepBindDuration.Duration = time.Hour
+			if cfg.ServiceID == "status-owner" {
+				cfg.ServerOptions = append(cfg.ServerOptions, WithServerMessageFilter(func(req *pb.Request) bool {
+					if blocked.Load() && (req.Method == pb.Method_Unlock || req.Method == pb.Method_BatchUnlock) {
+						return false
+					}
+					return true
+				}))
+			}
+		})
+}
+
+func TestBoundedUnlockFailedOnStopperRejectionNoGaugeDrift(t *testing.T) {
+	runLockServiceTestsWithAdjustConfig(t, []string{"stopper-owner", "stopper-origin"}, time.Hour,
+		func(allocator *lockTableAllocator, services []*service) {
+			owner, origin := services[0], services[1]
+			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+			defer cancel()
+
+			const tableID = uint64(4207)
+			bind := allocator.Get(owner.serviceID, 0, tableID, tableID, pb.Sharding_None)
+			require.True(t, bind.Valid)
+
+			baseEnqueued := testutil.ToFloat64(v2.LockServiceDeferredUnlockEnqueuedCounter)
+			basePending := testutil.ToFloat64(v2.LockServiceDeferredUnlockPendingGauge)
+
+			tok, err := AcquireBoundedUnlock(ctx, origin)
+			require.NoError(t, err)
+			txnID := []byte("stopper-rejected-txn")
+			_, err = origin.Lock(ctx, tableID, [][]byte{{1}}, txnID, newTestRowSharedOptions())
+			require.NoError(t, err)
+
+			// Stop only the stopper while lifecycle.closing remains false to deterministically
+			// exercise the RunNamedTask failure rollback path.
+			origin.stopper.Stop()
+
+			canceledCtx, cancelNow := context.WithCancel(ctx)
+			cancelNow()
+			st, err := tok.UnlockWithStatus(canceledCtx, txnID, timestamp.Timestamp{})
+			require.Error(t, err)
+			require.Equal(t, BoundedUnlockFailed, st)
+			require.Zero(t, origin.deferredUnlock.pendingCount())
+			require.Zero(t, origin.deferredUnlock.inflightCount())
+			require.False(t, origin.externalTxns.contains(txnID))
+			require.Equal(t, baseEnqueued, testutil.ToFloat64(v2.LockServiceDeferredUnlockEnqueuedCounter))
+			require.Equal(t, basePending, testutil.ToFloat64(v2.LockServiceDeferredUnlockPendingGauge))
+		}, func(cfg *Config) {
+			cfg.KeepBindDuration.Duration = time.Hour
 		})
 }

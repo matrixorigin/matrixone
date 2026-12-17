@@ -271,6 +271,9 @@ func cloneTableMetadata(in *api.TableMetadata) *api.TableMetadata {
 	for i := range out.PartitionSpecs {
 		out.PartitionSpecs[i].Fields = append([]api.PartitionField(nil), in.PartitionSpecs[i].Fields...)
 	}
+	for i := range out.Snapshots {
+		out.Snapshots[i].InlineManifests = append([]byte(nil), in.Snapshots[i].InlineManifests...)
+	}
 	return &out
 }
 
