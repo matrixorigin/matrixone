@@ -95,6 +95,8 @@ type Options struct {
 	// Version1 makes the server answer like a server of protocol version 1:
 	// it does not know GetCapabilities.
 	Version1 bool
+	// Handlers is the H the server advertises; zero is the smallest H.
+	Handlers int
 }
 
 // Server is a test-language server of the remote UDF protocol.
@@ -103,9 +105,10 @@ type Server struct {
 	leaseEpoch uint64
 	server     flight.Server
 
-	mu          sync.Mutex
-	invocations map[protocol.FencingTuple]*invocation
-	calls       int
+	mu           sync.Mutex
+	invocations  map[protocol.FencingTuple]*invocation
+	calls        int
+	closedGroups []string
 }
 
 // invocation is the state an exchange shares with the actions that
@@ -146,9 +149,20 @@ func (s *Server) Calls() int {
 	return s.calls
 }
 
+// ClosedGroups is the groups CloseGroup has named, in order.
+func (s *Server) ClosedGroups() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.closedGroups)
+}
+
 // Capabilities is the server's GetCapabilities response.
 func (s *Server) Capabilities() remote.Capabilities {
 	timezone, _ := udf.TimezoneDatabaseVersion()
+	handlers, accounts, owners := remote.DefaultWorkerMaxHandlerProcesses, remote.DefaultWorkerMaxAccountHandlers, remote.DefaultWorkerMaxOwnerHandlers
+	if s.opts.Handlers > 0 {
+		handlers, accounts, owners = s.opts.Handlers, s.opts.Handlers, max(1, s.opts.Handlers/2)
+	}
 	return remote.Capabilities{
 		ProtocolVersions:           []int{protocol.Version},
 		GroupIdentityContract:      protocol.GroupIdentityContract,
@@ -157,9 +171,9 @@ func (s *Server) Capabilities() remote.Capabilities {
 		TimezoneDatabaseVersion:    timezone,
 		WindowBatches:              1,
 		MaxExecutionFrameBytes:     1 << 30,
-		MaxHandlerProcesses:        remote.DefaultWorkerMaxHandlerProcesses,
-		MaxAccountHandlerProcesses: remote.DefaultWorkerMaxAccountHandlers,
-		MaxOwnerHandlerProcesses:   remote.DefaultWorkerMaxOwnerHandlers,
+		MaxHandlerProcesses:        handlers,
+		MaxAccountHandlerProcesses: accounts,
+		MaxOwnerHandlerProcesses:   owners,
 		LeaseEpoch:                 s.leaseEpoch,
 		Languages:                  map[string]json.RawMessage{LanguageName: json.RawMessage(languageCapabilities)},
 	}
@@ -190,6 +204,11 @@ func (svc *service) DoAction(action *flight.Action, stream flight.FlightService_
 		body, err = s.validateDefinition(action.Body)
 	case "AcknowledgeResults", "AcknowledgeFinish":
 		body, err = s.acknowledge(action.Type, action.Body)
+	case "CloseGroup":
+		body, err = s.closeGroup(action.Body)
+	case "GetStatus":
+		// The test language runs calls in the server: it has no pool.
+		body, err = json.Marshal(map[string]any{"version": protocol.Version, "kind": "Status", "status": "OK", "pool": remote.PoolStatus{}})
 	default:
 		return status.Errorf(codes.InvalidArgument, "unknown action %q", action.Type)
 	}
@@ -197,6 +216,30 @@ func (svc *service) DoAction(action *flight.Action, stream flight.FlightService_
 		return status.Error(codes.InvalidArgument, err.Error())
 	}
 	return stream.Send(&flight.Result{Body: body})
+}
+
+// closeGroup answers CloseGroup: the group of a call of this server
+// instance has ended.
+func (s *Server) closeGroup(raw []byte) ([]byte, error) {
+	var request struct {
+		Version    int    `json:"version"`
+		AccountID  uint64 `json:"account_id"`
+		GroupID    string `json:"group_id"`
+		LeaseEpoch uint64 `json:"lease_epoch"`
+	}
+	if err := json.UnmarshalStrict(raw, &request); err != nil {
+		return nil, err
+	}
+	if request.Version != protocol.Version || request.GroupID == "" {
+		return nil, udferr.Newf("invalid CloseGroup")
+	}
+	if request.LeaseEpoch != s.leaseEpoch {
+		return nil, udferr.Newf("STALE_LEASE_EPOCH: CloseGroup belongs to a different server instance")
+	}
+	s.mu.Lock()
+	s.closedGroups = append(s.closedGroups, request.GroupID)
+	s.mu.Unlock()
+	return json.Marshal(map[string]any{"version": protocol.Version, "kind": "CloseGroup", "status": "OK"})
 }
 
 // validateDefinition answers ValidateDefinition: OK for a definition the

@@ -64,13 +64,13 @@ func TestClientAdmissionFencesDuplicateAndReleasesOnce(t *testing.T) {
 	require.ErrorIs(t, err, protocol.ErrDuplicate)
 	entries, _ := gateway.ledger.Counts()
 	require.Equal(t, 1, entries)
-	require.Len(t, gateway.active, 1)
+	require.Equal(t, 1, gateway.Stats().ActiveInvocations)
 
 	require.NoError(t, admission.finish(true, protocol.ReasonInputEOF))
 	require.NoError(t, admission.finish(true, protocol.ReasonInputEOF))
 	entries, _ = gateway.ledger.Counts()
 	require.Equal(t, 1, entries, "accepted execution keeps its tombstone")
-	require.Len(t, gateway.active, 0, "group owner releases K exactly once")
+	require.Equal(t, 0, gateway.Stats().ActiveInvocations, "group owner releases K exactly once")
 	require.Equal(t, protocol.GroupReleased, admission.group.State())
 	_, err = admitTestInvocation(gateway, in)
 	require.ErrorIs(t, err, protocol.ErrDuplicate)
@@ -86,7 +86,7 @@ func TestClientAdmissionRejectsAfterClose(t *testing.T) {
 		entries, _ := gateway.ledger.Counts()
 		require.Zero(t, entries)
 	}
-	require.Len(t, gateway.active, 0)
+	require.Equal(t, 0, gateway.Stats().ActiveInvocations)
 }
 
 func TestClientAdmissionRejectsAtKWithoutLeavingLedgerEntry(t *testing.T) {
@@ -102,7 +102,7 @@ func TestClientAdmissionRejectsAtKWithoutLeavingLedgerEntry(t *testing.T) {
 	require.ErrorContains(t, err, "active invocation slots are full")
 	entries, _ := gateway.ledger.Counts()
 	require.Equal(t, 1, entries, "K rejection never creates a ledger entry")
-	require.Len(t, gateway.active, 1)
+	require.Equal(t, 1, gateway.Stats().ActiveInvocations)
 
 	require.NoError(t, firstAdmission.finish(true, protocol.ReasonFailure))
 	secondAdmission, err := admitTestInvocation(gateway, second)
@@ -110,7 +110,7 @@ func TestClientAdmissionRejectsAtKWithoutLeavingLedgerEntry(t *testing.T) {
 	require.NoError(t, secondAdmission.finish(false, protocol.ReasonPartialOpenError))
 	entries, _ = gateway.ledger.Counts()
 	require.Equal(t, 1, entries, "a pre-send failure abandons instead of tombstoning")
-	require.Len(t, gateway.active, 0)
+	require.Equal(t, 0, gateway.Stats().ActiveInvocations)
 }
 
 func TestClientAdmissionReclaimsOnlyClosedEpochTombstones(t *testing.T) {
@@ -152,7 +152,7 @@ func TestClientAdmissionAcceptedSendIsTerminalOnTransportFailure(t *testing.T) {
 	_, err = admitTestInvocation(gateway, in)
 	require.Error(t, err)
 	require.True(t, errors.Is(err, protocol.ErrDuplicate))
-	require.Len(t, gateway.active, 0)
+	require.Equal(t, 0, gateway.Stats().ActiveInvocations)
 }
 
 func TestClientAdmissionRetriesOwnerCleanupAfterGroupReleaseFailure(t *testing.T) {
@@ -246,10 +246,10 @@ func TestClientAdmissionScopesGroupByAccount(t *testing.T) {
 	require.NoError(t, err)
 	secondAdmission, err := admitTestInvocation(gateway, second)
 	require.NoError(t, err)
-	require.Len(t, gateway.active, 2)
+	require.Equal(t, 2, gateway.Stats().ActiveInvocations)
 
 	require.NoError(t, firstAdmission.finish(true, protocol.ReasonInputEOF))
-	require.Len(t, gateway.active, 1)
+	require.Equal(t, 1, gateway.Stats().ActiveInvocations)
 	gateway.admissionMu.Lock()
 	require.Equal(t, uint64(1), gateway.closedGroups[scopedGroupKey(1, testGroupID("same-name"))])
 	require.NotContains(t, gateway.closedGroups, scopedGroupKey(2, testGroupID("same-name")))
@@ -305,7 +305,7 @@ func TestClientAdmissionRetiresExpiredGroups(t *testing.T) {
 	replay.Tuple.GroupID, replay.Tuple.GroupEpoch = oldestID, 2
 	_, err = admitTestInvocation(gateway, replay)
 	require.ErrorIs(t, err, protocol.ErrGroupClosed)
-	require.Empty(t, gateway.active)
+	require.Zero(t, gateway.Stats().ActiveInvocations)
 	require.Empty(t, gateway.admittedGroups)
 	require.Zero(t, gateway.reservedGroupBytes)
 	// Collection happened in later windows; the original IDs cannot reopen
@@ -336,12 +336,12 @@ func TestClientAdmissionKeepsActiveExpiredGroup(t *testing.T) {
 	require.NoError(t, err)
 	b, err := admitTestInvocation(gateway, second)
 	require.NoError(t, err)
-	require.Len(t, gateway.active, 2, "expiry must not release live K")
+	require.Equal(t, 2, gateway.Stats().ActiveInvocations, "expiry must not release live K")
 	require.Contains(t, gateway.closedGroups, scopedGroupKey(1, first.Tuple.GroupID))
 	require.NoError(t, a.finish(true, protocol.ReasonInputEOF))
 	require.NoError(t, a.finish(true, protocol.ReasonInputEOF))
 	require.NoError(t, b.finish(false, protocol.ReasonPartialOpenError))
-	require.Empty(t, gateway.active)
+	require.Zero(t, gateway.Stats().ActiveInvocations)
 	third := newTestCall()
 	third.Tuple.GroupID, err = protocol.NewGroupIdentity(now)
 	require.NoError(t, err)
@@ -366,7 +366,7 @@ func TestClientAdmissionRejectsInvalidGroupDeadline(t *testing.T) {
 		_, err := admitTestInvocation(gateway, in)
 		require.Error(t, err)
 		require.Empty(t, gateway.admittedGroups)
-		require.Empty(t, gateway.active)
+		require.Zero(t, gateway.Stats().ActiveInvocations)
 		require.Zero(t, gateway.reservedGroupBytes)
 	}
 	boundary, err := protocol.NewGroupIdentity(now.Add(protocol.GroupIdentityRenewalMargin))

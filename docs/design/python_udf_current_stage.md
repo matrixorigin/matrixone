@@ -332,19 +332,23 @@ The current defaults are:
 
 | Resource | Owner and default | Contract |
 | --- | --- | --- |
-| K, active invocations | CN Gateway: 8 per CN | Non-blocking admission for nonempty calls before artifact reads or capability negotiation. The slot is held through preparation and any exchange. |
+| K, active invocations | CN Gateway: the worker's advertised H; 8 until the CN has the worker's capabilities, and after a worker restart until it has them again | `max-active-invocations` overrides it. Non-blocking admission for nonempty calls before artifact reads. The slot is held through preparation and any exchange. |
+| In-flight result bytes | CN Gateway: 2 GiB per CN (`max-inflight-result-bytes`) | A call reserves its largest possible result (the per-invocation limit when a result has variable width) before it takes a K slot, and waits within its deadline when the budget is full. |
 | W, stream window | Gateway/worker: 1 batch | No multiple in-flight batches or cumulative ACK. |
-| H, handler subprocesses | Worker: 8 total, 8/account, 4/owner | Worker constants and capability contract; admission is all-or-nothing. |
+| H, running calls | Worker: one per CPU the worker may run on, at least 8; H per account, H/2 per owner (`handler-slots`) | Advertised in version 2 capabilities (version 1 still reports 8/8/4); admission is all-or-nothing. |
+| P, live handler children | Worker: 2H, half of them per account (`pool-children`) | At P, the least recently used idle child is killed first; when every child is active the call fails as when H is full. |
+| Child retirement | Worker: 60 s idle, 10 min age, 65,536 batches or 64 GiB of work (`pool-idle-time`, `pool-max-age`, `pool-work-batches`) | Checked when a call ends and by the pool's maintenance thread. |
+| Child memory | Worker: 2 GiB per child (`child-memory`); a quarter of the worker's memory limit for the pool (`pool-memory`) | Read from `/proc/<pid>/statm` after each call: a child over its limit retires; over the pool limit, idle children retire, least recently used first. |
+| Execution groups | Worker: lease of at least the request timeout and the idle time; H/2 pinned groups per account (`pool-pinned-per-account`) | Reset, Free and cancel send `CloseGroup` asynchronously; it never delays a statement, and the lease ends a group whose close is lost. |
 | Batch | CN/worker: 16 MiB and 65,536 rows | Each Arrow batch is bounded before transfer. |
-| Invocation | CN/worker: 1,048,576 rows; CN result: 256 MiB | Result bound is per invocation. At K=8, retained result vectors alone can reach 2 GiB per CN. |
+| Invocation | CN/worker: 1,048,576 rows; CN result: 256 MiB | Result bound is per invocation; the in-flight budget bounds their sum. |
 | Request | CN: 30 s default; worker ACK: 60 s | Configured handler timeout and protocol ACK timeout have distinct owners. |
 | CN terminal state | 8,192 entries, 8 MiB, 10 min | Active entries plus tombstones and separately reserved closed-group fences are bounded. |
 | Worker terminal state | 10,000 entries, 16 MiB, 5 min | Independent bound; worker values intentionally differ from CN values. |
 | Worker pending cleanup | 10,000 invocations | Derived from worker ledger capacity; cleanup failure retains ownership rather than releasing H. |
-| Same-invocation burst reuse | Worker: 64 batches, 64 MiB, or 30 s | The first reached limit ends reuse; statement deadline and started inputs do not reset. |
 
-The per-invocation result maximum multiplied by K is a deliberate worst-case
-capacity implication, not a process-wide RSS limit. Arrow/IPC, pickle/pipe,
+The in-flight result budget bounds the result vectors of running calls, whatever
+K is; it is not a process-wide RSS limit. Arrow/IPC, pickle/pipe,
 temporary snapshots, materialization, Python heap, queues, file descriptors,
 and child processes have different owners; wire-byte limits do not cap arbitrary
 Python heap growth. New artifact publication is capped at 1,024 immutable

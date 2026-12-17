@@ -65,6 +65,12 @@ type routineCallCaptureRuntime struct {
 	invocations []udf.Invocation
 	// outputs are the vectors the runtime wrote, one per call.
 	outputs []*vector.Vector
+	// closed is the groups CloseGroup named, in order.
+	closed []string
+}
+
+func (r *routineCallCaptureRuntime) CloseGroup(language string, _ uint64, groupID string) {
+	r.closed = append(r.closed, language+":"+groupID)
 }
 
 type routineCallEmptySuccessRuntime struct{}
@@ -156,7 +162,6 @@ func TestRoutineCallEvalReusesGroupWithNewEpoch(t *testing.T) {
 		&routineCallTestExecutor{vector: input},
 	}, nil)
 	require.NoError(t, err)
-	defer evaluator.Free()
 
 	_, err = evaluator.Eval(proc, []*batch.Batch{inputBatch}, boolSelection([]bool{true}))
 	require.NoError(t, err)
@@ -168,12 +173,27 @@ func TestRoutineCallEvalReusesGroupWithNewEpoch(t *testing.T) {
 	require.Equal(t, uint64(2), runtime.invocations[1].Tuple.GroupEpoch)
 	require.NotEqual(t, runtime.invocations[0].Tuple.InvocationID, runtime.invocations[1].Tuple.InvocationID)
 
+	require.Empty(t, runtime.closed)
+
+	// Reset ends the statement's group, and tells the runtime.
 	evaluator.ResetForNextQuery()
+	group := func(i int) string { return udf.LanguagePython + ":" + runtime.invocations[i].Tuple.GroupID }
+	require.Equal(t, []string{group(1)}, runtime.closed)
 	_, err = evaluator.Eval(proc, []*batch.Batch{inputBatch}, boolSelection([]bool{true}))
 	require.NoError(t, err)
 	require.Len(t, runtime.invocations, 3)
 	require.NotEqual(t, runtime.invocations[1].Tuple.GroupID, runtime.invocations[2].Tuple.GroupID)
 	require.Equal(t, uint64(1), runtime.invocations[2].Tuple.GroupEpoch)
+
+	// A new statement on the evaluator without a Reset ends the old group.
+	proc.SetQueryId("reentry-runtime-query-2")
+	_, err = evaluator.Eval(proc, []*batch.Batch{inputBatch}, boolSelection([]bool{true}))
+	require.NoError(t, err)
+	require.Equal(t, []string{group(1), group(2)}, runtime.closed)
+
+	// Free ends the last group.
+	evaluator.Free()
+	require.Equal(t, []string{group(1), group(2), group(3)}, runtime.closed)
 }
 
 func TestRoutineCallEvalOwnsSelectionAndStrictNullGuard(t *testing.T) {

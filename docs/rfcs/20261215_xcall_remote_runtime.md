@@ -495,9 +495,11 @@ it never learns that a group has ended.
 - **Group lease**: every call on a group renews its lease. The lease lasts at
   least the request timeout, not the pool's idle time, so a pipeline that
   waits on a slow upstream operator keeps its group. When a lease expires
-  (a lost `CloseGroup`, a CN that died), the server closes the group. A later
-  call on an expired group fails with a fencing error; the server never
-  recreates a group's state silently.
+  (a lost `CloseGroup`, a CN that died), the server ends the group's ties to
+  its child. A group that pinned state is closed: a later call on it fails
+  with a fencing error, and the server never recreates its state silently. A
+  group without pinned state has nothing to lose, so its next call runs on any
+  child of its key; failing it would fail a query whose client reads slowly.
 - **Pinning (for #34391)**: a group that holds runtime state (a UDA handle)
   pins its child: the child does not return to the shared pool, or retire,
   until the group closes. The slot is still released between calls. Pinned

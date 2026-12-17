@@ -332,6 +332,14 @@ type RuntimeCloser interface {
 	Close() error
 }
 
+// GroupCloser is an optional contract of a runtime whose server keeps state
+// per execution group (one evaluator in one statement). CloseGroup tells it
+// the group has ended; it never blocks and never fails, and the server's
+// group lease ends a group whose close is lost.
+type GroupCloser interface {
+	CloseGroup(language string, accountID uint64, groupID string)
+}
+
 // RuntimeReadiness is an optional feature-level gate. A caller uses it before
 // publishing a routine so a node never persists a new external definition
 // that its current runtime cannot execute. It does not affect ordinary SQL
@@ -370,6 +378,26 @@ type RuntimeStatusSnapshot struct {
 	LeaseEpoch                 uint64
 	Modes                      []string
 	NullPolicies               []string
+	// The CN's calls: those running, K, and those waiting for the CN's
+	// in-flight result byte budget.
+	ActiveInvocations     int32
+	MaxActiveInvocations  int32
+	WaitingForResultBytes int32
+	// Pool is the worker's handler pool, when the worker reported it.
+	Pool RuntimePoolStatus
+}
+
+// RuntimePoolStatus is a worker's pool of warm handlers.
+type RuntimePoolStatus struct {
+	ChildrenSpawned int64
+	ReusedCalls     int64
+	IdleChildren    int64
+	ActiveChildren  int64
+	PinnedChildren  int64
+	ResidentBytes   int64
+	// Retirements counts children retired by reason: idle, age, budget,
+	// memory, error, eviction.
+	Retirements map[string]int64
 }
 
 const (
@@ -480,6 +508,12 @@ func (r *runtimeRegistry) Execute(
 		return moerr.NewInternalError(ctx, "missing "+invocation.Language+" udf runtime")
 	}
 	return runtime.Execute(ctx, invocation, result, mp)
+}
+
+func (r *runtimeRegistry) CloseGroup(language string, accountID uint64, groupID string) {
+	if closer, ok := r.byLanguage[language].(GroupCloser); ok {
+		closer.CloseGroup(language, accountID, groupID)
+	}
 }
 
 func (r *runtimeRegistry) CheckLanguageReady(ctx context.Context, language string) error {

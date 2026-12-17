@@ -43,14 +43,16 @@ import (
 	"google.golang.org/grpc/status"
 )
 
-// These limits are part of the current server capability contract. H is the
-// server-wide handler budget; the account and owner limits are narrower
-// fairness fences the server enforces before it starts a handler.
+// A server advertises H, the calls it runs at once, and narrower account and
+// owner bounds it enforces before it starts a handler. These are the values
+// of a server with the smallest H.
 const (
 	DefaultWorkerMaxHandlerProcesses = 8
 	DefaultWorkerMaxAccountHandlers  = 8
 	DefaultWorkerMaxOwnerHandlers    = 4
 	statusOK                         = "OK"
+	// maxWorkerHandlers bounds the H a client accepts, and so its K.
+	maxWorkerHandlers = 1 << 16
 )
 
 var errClientClosed = udferr.New("remote udf client is closed")
@@ -92,9 +94,12 @@ type Client struct {
 	workerLeaseEpoch     uint64
 	capability           *Capabilities
 	closed               bool
-	active               chan struct{}
-	ledger               *protocol.TerminalLedger
-	ledgerTTL            time.Duration
+	// activeCount is the calls holding a K slot; see activeLimitLocked.
+	activeCount int
+	results     *resultBudget
+	closeGroups chan groupClose
+	ledger      *protocol.TerminalLedger
+	ledgerTTL   time.Duration
 	// admittedGroups and closedGroups are the client's ownership fence for
 	// the current one-member adapter. A group epoch may be admitted only once;
 	// a terminal tombstone is reclaimable after its exact epoch closes or its
@@ -141,7 +146,7 @@ func NewClient(cfg Config, resolver ArtifactResolver, languages ...Language) (*C
 		artifactResolver:     resolver,
 		lifecycleCtx:         lifecycleCtx,
 		lifecycleCancel:      lifecycleCancel,
-		active:               make(chan struct{}, cfg.MaxActiveInvocations),
+		results:              newResultBudget(cfg.MaxInflightResultBytes),
 		ledger:               ledger,
 		ledgerTTL:            cfg.TerminalRecordTTL,
 		admittedGroups:       make(map[string]uint64),
@@ -193,8 +198,12 @@ func (c *Client) Capabilities() (Capabilities, bool) {
 
 // Stats is a snapshot of a client's admission state.
 type Stats struct {
-	// ActiveInvocations is the number of K slots in use.
+	// ActiveInvocations is the number of K slots in use, of ActiveLimit.
 	ActiveInvocations int
+	ActiveLimit       int
+	// WaitingForResultBytes is the calls waiting for the CN's result-byte
+	// budget.
+	WaitingForResultBytes int
 	// AdmittedGroups and ClosedGroups are the execution groups with a call in
 	// flight, and those whose epoch is closed.
 	AdmittedGroups int
@@ -209,14 +218,18 @@ type Stats struct {
 // Stats returns a snapshot of c's admission state.
 func (c *Client) Stats() Stats {
 	c.mu.Lock()
-	stats := Stats{ActiveInvocations: len(c.active), LeaseEpoch: c.workerLeaseEpoch}
+	stats := Stats{ActiveInvocations: c.activeCount, ActiveLimit: c.activeLimitLocked(), LeaseEpoch: c.workerLeaseEpoch}
 	c.mu.Unlock()
 	c.admissionMu.Lock()
+	results := c.results
 	stats.AdmittedGroups, stats.ClosedGroups = len(c.admittedGroups), len(c.closedGroups)
 	ledger := c.ledger
 	c.admissionMu.Unlock()
 	if ledger != nil {
 		stats.LedgerEntries, _ = ledger.Counts()
+	}
+	if results != nil {
+		stats.WaitingForResultBytes = results.waitingCount()
 	}
 	return stats
 }
@@ -573,6 +586,16 @@ func (c *Client) Call(
 		}
 		return nil
 	}
+	if err := c.ensureAdmissionState(); err != nil {
+		return err
+	}
+	// Wait for the CN's result-byte budget before taking a K slot: a call
+	// that waits must not hold a slot another call could run on.
+	releaseResults, err := c.results.acquire(streamCtx, resultReservation(int64(length), resultTypes, c.cfg.MaxInvocationResultBytes))
+	if err != nil {
+		return err
+	}
+	defer releaseResults()
 	releaseSlot, err := c.reserveInvocationSlot()
 	if err != nil {
 		return err
@@ -798,8 +821,8 @@ type invocationAdmission struct {
 	memberOpen bool
 }
 
-// reserveInvocationSlot claims an existing K slot without creating protocol
-// state. The caller releases it on preparation failure or transfers it to the
+// reserveInvocationSlot claims a K slot without creating protocol state.
+// The caller releases it on preparation failure or transfers it to the
 // execution group after checking the negotiated worker lease.
 func (c *Client) reserveInvocationSlot() (func(), error) {
 	if err := c.ensureAdmissionState(); err != nil {
@@ -810,14 +833,31 @@ func (c *Client) reserveInvocationSlot() (func(), error) {
 	if c.closed {
 		return nil, errClientClosed
 	}
-	active := c.active
-	select {
-	case active <- struct{}{}:
-		var once sync.Once
-		return func() { once.Do(func() { <-active }) }, nil
-	default:
+	if c.activeCount >= c.activeLimitLocked() {
 		return nil, udferr.Newf("RESOURCE_EXHAUSTED: remote UDF active invocation slots are full")
 	}
+	c.activeCount++
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			c.mu.Lock()
+			c.activeCount--
+			c.mu.Unlock()
+		})
+	}, nil
+}
+
+// activeLimitLocked is K: the configured bound, else the server's H from
+// its capabilities, else DefaultMaxActiveInvocations until the client has
+// them (at start, and after the server restarts until the next handshake).
+func (c *Client) activeLimitLocked() int {
+	if c.cfg.MaxActiveInvocations > 0 {
+		return c.cfg.MaxActiveInvocations
+	}
+	if c.capabilityReady && c.capability != nil && c.capability.MaxHandlerProcesses > 0 {
+		return c.capability.MaxHandlerProcesses
+	}
+	return DefaultMaxActiveInvocations
 }
 
 func (c *Client) admitInvocation(tuple protocol.FencingTuple, releaseSlot func()) (*invocationAdmission, error) {
@@ -915,12 +955,8 @@ func (c *Client) admitInvocation(tuple protocol.FencingTuple, releaseSlot func()
 func (c *Client) ensureAdmissionState() error {
 	c.admissionMu.Lock()
 	defer c.admissionMu.Unlock()
-	if c.active == nil {
-		maxActive := c.cfg.MaxActiveInvocations
-		if maxActive <= 0 {
-			maxActive = DefaultMaxActiveInvocations
-		}
-		c.active = make(chan struct{}, maxActive)
+	if c.results == nil {
+		c.results = newResultBudget(c.cfg.MaxInflightResultBytes)
 	}
 	if c.ledger == nil {
 		maxEntries := c.cfg.MaxTerminalEntries
@@ -1377,9 +1413,9 @@ func (c *Client) validateCapabilities(response Capabilities) error {
 		response.TimezoneDatabaseVersion != currentTimezoneDatabaseVersion() ||
 		response.WindowBatches != 1 || response.CumulativeAck ||
 		response.MaxExecutionFrameBytes != 1<<30 ||
-		response.MaxHandlerProcesses != DefaultWorkerMaxHandlerProcesses ||
-		response.MaxAccountHandlerProcesses != DefaultWorkerMaxAccountHandlers ||
-		response.MaxOwnerHandlerProcesses != DefaultWorkerMaxOwnerHandlers ||
+		response.MaxHandlerProcesses <= 0 || response.MaxHandlerProcesses > maxWorkerHandlers ||
+		response.MaxAccountHandlerProcesses <= 0 || response.MaxAccountHandlerProcesses > response.MaxHandlerProcesses ||
+		response.MaxOwnerHandlerProcesses <= 0 || response.MaxOwnerHandlerProcesses > response.MaxAccountHandlerProcesses ||
 		response.LeaseEpoch == 0 {
 		return udferr.Newf("remote udf: server capability contract does not match the current contract")
 	}

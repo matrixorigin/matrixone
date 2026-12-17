@@ -155,6 +155,9 @@ func TestValidateCapabilities(t *testing.T) {
 	client := newTestClient(t, Config{}, nil)
 	defer client.Close()
 	require.NoError(t, client.validateCapabilities(currentTestCapabilities()))
+	larger := currentTestCapabilities()
+	larger.MaxHandlerProcesses, larger.MaxAccountHandlerProcesses, larger.MaxOwnerHandlerProcesses = 64, 64, 32
+	require.NoError(t, client.validateCapabilities(larger), "a server sized to its CPUs")
 	for _, tc := range []struct {
 		name   string
 		mutate func(*Capabilities)
@@ -163,7 +166,9 @@ func TestValidateCapabilities(t *testing.T) {
 		{"version 1 server", func(c *Capabilities) { c.ProtocolVersions = []int{1} }, "upgrade the UDF workers before the CNs"},
 		{"no server lease", func(c *Capabilities) { c.LeaseEpoch = 0 }, "contract does not match"},
 		{"group identity", func(c *Capabilities) { c.GroupIdentityContract = "" }, "contract does not match"},
-		{"handler budget", func(c *Capabilities) { c.MaxOwnerHandlerProcesses++ }, "contract does not match"},
+		{"no handlers", func(c *Capabilities) { c.MaxHandlerProcesses = 0 }, "contract does not match"},
+		{"account above H", func(c *Capabilities) { c.MaxAccountHandlerProcesses = c.MaxHandlerProcesses + 1 }, "contract does not match"},
+		{"owner above account", func(c *Capabilities) { c.MaxOwnerHandlerProcesses = c.MaxAccountHandlerProcesses + 1 }, "contract does not match"},
 		{"window", func(c *Capabilities) { c.WindowBatches = 2 }, "contract does not match"},
 		{"language not served", func(c *Capabilities) { c.Languages = map[string]json.RawMessage{"other": nil} }, `does not serve language "test"`},
 		{"language contract", func(c *Capabilities) {

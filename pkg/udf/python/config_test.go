@@ -108,3 +108,20 @@ func TestWorkerConfigRequiresAddressAndPath(t *testing.T) {
 	config.Path = "/opt/matrixone/pkg/udf/python/worker/worker.py"
 	require.NoError(t, config.Validate())
 }
+
+func TestWorkerPoolSettingsBecomeWorkerFlags(t *testing.T) {
+	config := &Config{Address: "127.0.0.1:50051", Path: "/opt/worker"}
+	require.Empty(t, config.workerArgs(), "unset settings take the worker's defaults")
+	config.HandlerSlots, config.PoolChildren = 12, 30
+	config.PoolIdleTime, config.PoolMaxAge = 1500*time.Millisecond, 10*time.Minute
+	config.PoolWorkBatches, config.PoolMemory, config.ChildMemory, config.PoolPinnedPerAccount = 99, 1<<30, 1<<29, 3
+	require.NoError(t, config.Validate())
+	require.Equal(t, []string{
+		"--handler-slots=12", "--pool-children=30", "--pool-idle-seconds=1.5", "--pool-max-age-seconds=600",
+		"--pool-work-batches=99", "--pool-memory=1073741824", "--child-memory=536870912", "--pool-pinned-per-account=3",
+	}, config.workerArgs())
+	config.PoolChildren = 11
+	require.ErrorContains(t, config.Validate(), "pool-children is below handler-slots")
+	config.PoolChildren, config.ChildMemory = 0, -1
+	require.ErrorContains(t, config.Validate(), "a value is negative")
+}

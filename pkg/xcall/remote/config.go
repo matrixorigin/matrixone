@@ -35,6 +35,9 @@ const (
 	DefaultMaxTerminalBytes         = 8 << 20
 	DefaultTerminalRecordTTL        = 10 * time.Minute
 	DefaultRequestTimeout           = 30 * time.Second
+	// DefaultMaxInflightResultBytes is K = 8 calls of the default per-call
+	// result limit.
+	DefaultMaxInflightResultBytes = 2 << 30
 )
 
 // Config is one remote endpoint and the client's limits for it. A zero
@@ -52,9 +55,15 @@ type Config struct {
 	MaxInvocationResultBytes int64
 	// MaxActiveInvocations is K: a new call is refused when every slot is
 	// in use. It does not queue, because a queued call would hold its input
-	// vectors and their allocation accounts while it waits.
+	// vectors and their allocation accounts while it waits. Zero follows the
+	// server's advertised H, and DefaultMaxActiveInvocations until the
+	// client has the server's capabilities.
 	MaxActiveInvocations int
-	RequestTimeout       time.Duration
+	// MaxInflightResultBytes bounds the result bytes the client's running
+	// calls may hold together. A call that would exceed it waits, within its
+	// deadline, for running calls to finish.
+	MaxInflightResultBytes int64
+	RequestTimeout         time.Duration
 	// The terminal limits cover active and retained completion tombstones.
 	// They are reserved before a call is sent, so a stream of short calls
 	// cannot grow the deduplication ledger without bound.
@@ -83,6 +92,9 @@ func (c *Config) Validate() error {
 	}
 	if c.MaxActiveInvocations < 0 || c.MaxActiveInvocations > 1<<20 {
 		return moerr.NewInternalError(ctx, "invalid remote udf max active invocations")
+	}
+	if c.MaxInflightResultBytes < 0 || c.MaxInflightResultBytes > 1<<50 {
+		return moerr.NewInternalError(ctx, "invalid remote udf max in-flight result bytes")
 	}
 	if c.RequestTimeout < 0 || c.RequestTimeout > maxHandlerTimeout {
 		return moerr.NewInternalError(ctx, "invalid remote udf request timeout")
@@ -116,8 +128,8 @@ func (c Config) withDefaults() Config {
 	if c.RequestTimeout == 0 {
 		c.RequestTimeout = DefaultRequestTimeout
 	}
-	if c.MaxActiveInvocations == 0 {
-		c.MaxActiveInvocations = DefaultMaxActiveInvocations
+	if c.MaxInflightResultBytes == 0 {
+		c.MaxInflightResultBytes = DefaultMaxInflightResultBytes
 	}
 	if c.MaxTerminalEntries == 0 {
 		c.MaxTerminalEntries = DefaultMaxTerminalEntries

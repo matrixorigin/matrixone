@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"maps"
 	"slices"
 	"strings"
 	"unicode/utf8"
@@ -133,6 +134,15 @@ func (r *Runtime) Execute(ctx context.Context, invocation *udf.Invocation, resul
 		[]vector.FunctionResultWrapper{result}, mp)
 }
 
+// CloseGroup tells the worker that an execution group has ended. It never
+// blocks; see remote.Client.CloseGroup.
+func (r *Runtime) CloseGroup(language string, accountID uint64, groupID string) {
+	if language != udf.LanguagePython || r.client == nil {
+		return
+	}
+	r.client.CloseGroup(accountID, groupID)
+}
+
 func (r *Runtime) CheckLanguageReady(ctx context.Context, language string) error {
 	if language != udf.LanguagePython {
 		return udferr.Newf("python udf: unsupported readiness language %q", language)
@@ -191,6 +201,23 @@ func (r *Runtime) StatusSnapshot(ctx context.Context, language string) udf.Runti
 			}
 			snapshot.Modes = append([]string(nil), python.Modes...)
 			snapshot.NullPolicies = append([]string(nil), python.NullPolicies...)
+		}
+	}
+	stats := r.client.Stats()
+	snapshot.ActiveInvocations = int32(stats.ActiveInvocations)
+	snapshot.MaxActiveInvocations = int32(stats.ActiveLimit)
+	snapshot.WaitingForResultBytes = int32(stats.WaitingForResultBytes)
+	if err == nil && ready {
+		if pool, poolErr := r.client.ServerStatus(ctx); poolErr == nil {
+			snapshot.Pool = udf.RuntimePoolStatus{
+				ChildrenSpawned: pool.ChildrenSpawned,
+				ReusedCalls:     pool.ReusedCalls,
+				IdleChildren:    pool.IdleChildren,
+				ActiveChildren:  pool.ActiveChildren,
+				PinnedChildren:  pool.PinnedChildren,
+				ResidentBytes:   pool.ResidentBytes,
+				Retirements:     maps.Clone(pool.Retirements),
+			}
 		}
 	}
 	switch {

@@ -258,6 +258,15 @@ func TestSupervisorExecutesAgainstRealPythonWorker(t *testing.T) {
 		Address: "127.0.0.1:" + strconv.Itoa(port),
 		Path:    filepath.Dir(workerPath),
 		Python:  python,
+		// Every pool setting reaches the worker as a flag it accepts.
+		HandlerSlots:         12,
+		PoolChildren:         30,
+		PoolIdleTime:         30 * time.Second,
+		PoolMaxAge:           5 * time.Minute,
+		PoolWorkBatches:      1000,
+		PoolMemory:           1 << 30,
+		ChildMemory:          1 << 29,
+		PoolPinnedPerAccount: 3,
 	})
 	require.NoError(t, err)
 	require.NoError(t, supervisor.Start())
@@ -280,7 +289,6 @@ func TestSupervisorExecutesAgainstRealPythonWorker(t *testing.T) {
 		MaxBatchRows:             2,
 		MaxInvocationRows:        32,
 		MaxInvocationResultBytes: 1 << 20,
-		MaxActiveInvocations:     1,
 		RequestTimeout:           5 * time.Second,
 		MaxTerminalEntries:       16,
 		MaxTerminalBytes:         1 << 20,
@@ -291,6 +299,8 @@ func TestSupervisorExecutesAgainstRealPythonWorker(t *testing.T) {
 	readyContext, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	require.NoError(t, gateway.CheckLanguageReady(readyContext, udf.LanguagePython))
 	cancel()
+	// K follows the worker's H.
+	require.Equal(t, 12, gateway.Client().Stats().ActiveLimit)
 
 	input, mp := integrationInput(t, []int64{5, 6, 7})
 	defer func() {
@@ -306,6 +316,34 @@ func TestSupervisorExecutesAgainstRealPythonWorker(t *testing.T) {
 	publishIntegrationArtifact(t, artifactStore, invocation)
 	require.NoError(t, gateway.Execute(context.Background(), invocation, result, mp))
 	require.Equal(t, []int64{35, 36, 37}, vector.MustFixedColNoTypeCheck[int64](result.GetResultVector()))
+	// The next call of the statement's group runs on the same child.
+	invocation.Tuple.GroupEpoch, invocation.Tuple.InvocationID = 2, "supervisor-flight-invocation-2"
+	require.NoError(t, gateway.Execute(context.Background(), invocation, result, mp))
+	require.Equal(t, []int64{35, 36, 37}, vector.MustFixedColNoTypeCheck[int64](result.GetResultVector()))
+	status := gateway.StatusSnapshot(context.Background(), udf.LanguagePython)
+	require.True(t, status.Ready, status.Reason)
+	require.Equal(t, int32(12), status.MaxHandlerProcesses)
+	require.Equal(t, int32(12), status.MaxActiveInvocations)
+	require.Equal(t, int64(1), status.Pool.ChildrenSpawned)
+	require.Equal(t, int64(1), status.Pool.ReusedCalls)
+	require.Equal(t, int64(1), status.Pool.IdleChildren)
+	require.Positive(t, status.Pool.ResidentBytes)
+	// CloseGroup reaches the worker: the group is fenced, so a later call of
+	// it fails. The close is asynchronous, and the worker never fences a group
+	// with a call in progress, so it is sent again between attempts, as the CN
+	// sends it after a group's last call; each attempt is a new epoch.
+	gateway.CloseGroup(udf.LanguagePython, 1, invocation.Tuple.GroupID)
+	require.Eventually(t, func() bool {
+		invocation.Tuple.GroupEpoch++
+		invocation.Tuple.InvocationID = fmt.Sprintf("supervisor-flight-invocation-%d", invocation.Tuple.GroupEpoch)
+		err := gateway.Execute(context.Background(), invocation, result, mp)
+		if err != nil && strings.Contains(err.Error(), "execution group epoch is already closed") {
+			return true
+		}
+		require.NoError(t, err)
+		gateway.CloseGroup(udf.LanguagePython, 1, invocation.Tuple.GroupID)
+		return false
+	}, 10*time.Second, 50*time.Millisecond)
 	select {
 	case <-workerDone:
 		t.Fatal("Python worker exited during a successful Supervisor integration")

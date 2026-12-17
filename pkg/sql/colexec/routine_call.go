@@ -65,6 +65,8 @@ type routineCall struct {
 	context     map[string]string
 	groupID     string
 	groupEpoch  uint64
+	// closer is the runtime of the bound statement, when it tracks groups.
+	closer udf.GroupCloser
 }
 
 // newRoutineCallExecutor binds a typed routine call to a builtin executor.
@@ -257,8 +259,12 @@ func (r *routineCall) bind(proc *process.Process, parameters []*vector.Vector) e
 			EffectiveRoleID: defines.GetRoleId(proc.Ctx),
 		},
 	}
+	// The previous statement's group, if the evaluator is reused without a
+	// Reset, has ended.
+	r.closeGroup()
 	r.context = context
 	r.accountID = accountID
+	r.closer, _ = proc.Base.UdfService.(udf.GroupCloser)
 	r.statementID = queryID
 	r.groupID, r.groupEpoch = "", 0
 	return nil
@@ -286,6 +292,7 @@ func (r *routineCall) nextEpoch(now time.Time) error {
 		if err != nil {
 			return errutil.Wrapf(err, "python udf: create execution group fence")
 		}
+		r.closeGroup()
 		r.groupID, r.groupEpoch = group, 0
 	}
 	if r.groupEpoch == ^uint64(0) {
@@ -297,11 +304,22 @@ func (r *routineCall) nextEpoch(now time.Time) error {
 	return nil
 }
 
-// reset drops the statement's state; the output buffers are kept.
+// reset drops the statement's state; the output buffers are kept. The
+// statement's execution group ends, and the server is told so it can drop
+// the group's ties to a handler.
 func (r *routineCall) reset() error {
+	r.closeGroup()
 	r.statementID, r.context = "", nil
 	r.groupID, r.groupEpoch = "", 0
 	return nil
+}
+
+// closeGroup tells the runtime, without waiting, that the group has ended.
+func (r *routineCall) closeGroup() {
+	if r.groupID == "" || r.groupEpoch == 0 || r.closer == nil {
+		return
+	}
+	r.closer.CloseGroup(udf.LanguagePython, uint64(r.accountID), r.groupID)
 }
 
 func (r *routineCall) free() error {

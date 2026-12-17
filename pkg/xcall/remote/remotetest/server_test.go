@@ -18,6 +18,8 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
+	"slices"
 	"testing"
 	"time"
 
@@ -110,3 +112,40 @@ func TestClientRefusesALanguageTheServerDoesNotServe(t *testing.T) {
 type otherLanguage struct{ Language }
 
 func (otherLanguage) Name() string { return "other" }
+
+func TestActiveCallsFollowTheServersHandlers(t *testing.T) {
+	server := NewServer(t, Options{Handlers: 12})
+	client := newClient(t, server)
+	require.Equal(t, remote.DefaultMaxActiveInvocations, client.Stats().ActiveLimit)
+	_, err := call(t, Target{Client: client, Language: LanguageName}, testRoutine(t, OpEcho), int64s(1))
+	require.NoError(t, err)
+	require.Equal(t, 12, client.Stats().ActiveLimit)
+}
+
+func TestCloseGroupReachesTheServer(t *testing.T) {
+	server := NewServer(t, Options{})
+	client := newClient(t, server)
+	_, err := call(t, Target{Client: client, Language: LanguageName}, testRoutine(t, OpEcho), int64s(1))
+	require.NoError(t, err)
+	client.CloseGroup(1, "py1/1/closed")
+	require.Eventually(t, func() bool {
+		return slices.Equal([]string{"py1/1/closed"}, server.ClosedGroups())
+	}, 10*time.Second, 5*time.Millisecond)
+	status, err := client.ServerStatus(t.Context())
+	require.NoError(t, err)
+	require.Zero(t, status.ChildrenSpawned)
+}
+
+func TestALostCloseGroupNeverDelaysTheCaller(t *testing.T) {
+	server := NewServer(t, Options{})
+	client := newClient(t, server)
+	_, err := call(t, Target{Client: client, Language: LanguageName}, testRoutine(t, OpEcho), int64s(1))
+	require.NoError(t, err)
+	// The server is gone: every RPC fails, and the queue fills.
+	server.server.Shutdown()
+	start := time.Now()
+	for i := range 5000 {
+		client.CloseGroup(1, fmt.Sprintf("py1/1/%d", i))
+	}
+	require.Less(t, time.Since(start), time.Second)
+}
