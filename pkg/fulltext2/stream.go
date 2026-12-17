@@ -60,6 +60,8 @@ type streamSink struct {
 	// halt is shared by the worker sinks of a parallel stream; set when any of them
 	// must stop. nil on a serial sink.
 	halt *atomic.Bool
+	// scratch is the walk's reusable per-segment state; each worker sink has its own.
+	scratch segScratch
 }
 
 // done reports whether the walk feeding this sink should stop.
@@ -189,7 +191,7 @@ func (s *Segment) appendPkTo(k *vectorindex.ColumnBuffer, fixedW int, ord int64)
 // upstream ORDER BY score node. Mirrors bm25's streamInto.
 func (s *Segment) streamWAND(clauses []clause, algo ScoreAlgo, gs *globalStats, allow Membership, sink *streamSink) {
 	avgDocLen := gs.avgdl(s)
-	iters := s.buildWandIters(clauses, algo, gs, avgDocLen)
+	iters := s.buildWandIters(clauses, algo, gs, avgDocLen, &sink.scratch)
 	defer releaseWandIters(iters) // recycle the per-cursor block buffers
 	if len(iters) == 0 {
 		return

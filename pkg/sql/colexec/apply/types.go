@@ -80,6 +80,9 @@ type Apply struct {
 	TableFunction   *table_function.TableFunction
 	IndexSearchScan *plan.IndexSearchScan
 	VectorAttrs     []string
+	// MembershipSpec is the membership runtime filter of IndexSearchScan, built on this
+	// CN; every provider row's search applies it.
+	MembershipSpec *plan.RuntimeFilterSpec
 	// TxnOffset is the statement boundary used by correlated vector scans.
 	// APPLY must preserve it across every provider row and remote generation.
 	TxnOffset int

@@ -15,7 +15,9 @@
 package objectio
 
 import (
+	"cmp"
 	"fmt"
+	"slices"
 
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/index"
@@ -171,4 +173,35 @@ func SumSizeOfBlocks(blocks []BlockObject) (size, osize uint32) {
 		}
 	}
 	return
+}
+
+type persistedColumnSeqnum struct {
+	seqnum uint16
+	idx    uint16
+}
+
+// PersistedColumnSeqnums returns the metadata-slot seqnums of every column
+// physically present in block (DataType != 0), stably ordered by each column's
+// recorded positional index.
+func PersistedColumnSeqnums(block BlockObject) []uint16 {
+	metaColCnt := block.GetMetaColumnCount()
+	columns := make([]persistedColumnSeqnum, 0, metaColCnt)
+	for i := uint32(0); i < uint32(metaColCnt); i++ {
+		seqnum := uint16(i)
+		col := block.ColumnMeta(seqnum)
+		if col.DataType() != 0 {
+			columns = append(columns, persistedColumnSeqnum{
+				seqnum: seqnum,
+				idx:    col.Idx(),
+			})
+		}
+	}
+	slices.SortStableFunc(columns, func(a, b persistedColumnSeqnum) int {
+		return cmp.Compare(a.idx, b.idx)
+	})
+	seqnums := make([]uint16, len(columns))
+	for i, col := range columns {
+		seqnums[i] = col.seqnum
+	}
+	return seqnums
 }

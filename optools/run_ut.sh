@@ -3266,7 +3266,7 @@ function list_racy_test_roots(){
 # caller's job arrays are rewritten in place: every job whose package has a
 # binary built without -race (.norace.test beside its race binary) switches to
 # it and skips the package's racy roots, and each package with racy roots gets
-# one more job that runs exactly those roots from the race binary, with the
+# additional jobs running exactly those roots from the race binary, with the
 # deadline of the package's first job. A job without that binary, a classifier
 # failure or UT_EMBEDDED_RACE_SCOPE=all leaves everything under -race. The
 # caller orders the jobs afterwards.
@@ -3315,14 +3315,7 @@ function split_pooled_jobs_by_race_need(){
         if [[ -n "${dir_roots[position]}" ]]; then
             if [[ -z "${dir_split[position]}" ]]; then
                 dir_split[position]=1
-                # The package's racy roots, from its race binary.
-                race_packages+=("${race_packages[index]}")
-                race_dirs+=("${race_dirs[index]}")
-                race_binaries+=("${race_binaries[index]}")
-                race_patterns+=("^(${dir_roots[position]})\$")
-                race_deadlines+=("${race_deadlines[index]}")
-                race_skips[${#race_packages[@]}-1]=""
-                race_costs+=($(( $(racy_roots_profile_cost "${race_packages[index]}" "${dir_roots[position]}") + UT_POOL_JOB_OVERHEAD_MS )))
+                append_racy_root_jobs "${index}" "${dir_roots[position]}" || return 1
             fi
             race_skips[index]="^(${dir_roots[position]})\$"
         else
@@ -3333,6 +3326,36 @@ function split_pooled_jobs_by_race_need(){
         norace_jobs=$((norace_jobs + 1))
     done
     logger "INF" "Run ${racy_count} racy embedded roots in $(( ${#race_packages[@]} - count )) race jobs; ${norace_jobs} jobs run the other roots without -race" >&2
+}
+
+# Keep the audited embed batches from collapsing into a single long race
+# process that repeatedly retires shared clusters. Reserve room for both
+# shared topologies and three private batches, using the same cost model
+# and worker pool as the original inventory. Never split a whole-package
+# fallback. The classifier remains the sole source of race membership.
+function append_racy_root_jobs(){
+    local index=$1 roots=$2 package=${race_packages[$1]} group cost
+    local batches=5 test_count=0 profiled_count=0
+    local -a shard_patterns=() shard_counts=() shard_costs=() shard_unknown=()
+    if [[ "${package}" != github.com/matrixorigin/matrixone/pkg/embed || "${race_patterns[index]}" == '.*' ]] ||
+        ! partition_race_test_inventory /dev/stdin "${batches}" cost-lpt "${package}" "${UT_RACE_COST_PROFILE:-}" <<< "${roots//|/$'\n'}" ||
+        (( profiled_count < batches )); then
+        cost=$(racy_roots_profile_cost "${package}" "${roots}") || cost=0
+        shard_patterns=("^(${roots})\$")
+        shard_counts=(1)
+        shard_costs=("${cost}")
+        shard_unknown=(0)
+    fi
+    for group in "${!shard_patterns[@]}"; do
+        (( shard_counts[group] > 0 )) || continue
+        race_packages+=("${package}")
+        race_dirs+=("${race_dirs[index]}")
+        race_binaries+=("${race_binaries[index]}")
+        race_patterns+=("${shard_patterns[group]}")
+        race_deadlines+=("${race_deadlines[index]}")
+        race_skips[${#race_packages[@]}-1]=""
+        race_costs+=($(( shard_costs[group] + shard_unknown[group] * UT_POOL_UNKNOWN_ROOT_MS + UT_POOL_JOB_OVERHEAD_MS )))
+    done
 }
 
 # Set position to the index of $1 in the caller's dirs array.

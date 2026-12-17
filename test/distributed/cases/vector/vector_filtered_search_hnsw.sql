@@ -123,4 +123,33 @@ explain select category, id, l2_distance(v, '[0,0]') as d from t_sec where categ
 select group_concat(id order by id) from (select id from t_sec where category = 3 order by l2_distance(v, '[0,0]') limit 5 by rank with option 'mode=pre') x;
 select group_concat(id order by id) from (select id from t_sec where category = 3 order by l2_distance(v, '[0,0]') limit 5 by rank with option 'mode=force') x;
 
+-- a query vector from a provider row: APPLY searches per row with the membership of the
+-- filtered rows (#34376), so every mode but post fills the page from qualifying rows
+create table t_prov(id bigint primary key, category int not null, v vecf32(2));
+insert into t_prov select result, result % 50, cast(concat('[', result, ',0]') as vecf32(2)) from generate_series(1, 5000, 1) g;
+create index i_prov using hnsw on t_prov(v) op_type 'vector_l2_ops';
+create table qv(name varchar(10) primary key, v vecf32(2) not null);
+insert into qv values ('lo', '[0,0]'), ('hi', '[4001,0]');
+-- @separator:table
+-- @regex("CROSS APPLY", true)
+-- @regex("Join Type: SEMI", true)
+-- @regex("Vector Index Scan on", true)
+explain select d.id from t_prov d join qv on qv.name = 'lo' where d.category = 49 order by l2_distance(d.v, qv.v) limit 5 by rank with option 'mode=pre';
+select d.id from t_prov d join qv on qv.name = 'lo' where d.category = 49 order by l2_distance(d.v, qv.v) limit 5 by rank with option 'mode=pre';
+select d.id from t_prov d join qv on qv.name = 'lo' where d.category = 49 order by l2_distance(d.v, qv.v) limit 5 by rank with option 'mode=iterative';
+select d.id from t_prov d join qv on qv.name = 'lo' where d.category = 49 order by l2_distance(d.v, qv.v) limit 5 by rank with option 'mode=auto';
+select d.id from t_prov d join qv on qv.name = 'lo' where d.category = 49 order by l2_distance(d.v, qv.v) limit 5;
+select d.id from t_prov d join qv on qv.name = 'lo' where d.category = 49 order by l2_distance(d.v, qv.v) limit 5 by rank with option 'mode=force';
+-- post filters the unfiltered candidates after the search: a short page
+select d.id from t_prov d join qv on qv.name = 'lo' where d.category = 49 order by l2_distance(d.v, qv.v) limit 5 by rank with option 'mode=post';
+-- a provider of several rows keeps the exact sort: only a provider of at most one row
+-- runs the search per row (#29702)
+-- @separator:table
+-- @regex("CROSS APPLY", false)
+explain select d.id from t_prov d join qv where d.category = 49 order by l2_distance(d.v, qv.v) limit 5 by rank with option 'mode=pre';
+select d.id from t_prov d join qv where d.category = 49 order by l2_distance(d.v, qv.v) limit 5 by rank with option 'mode=pre';
+select d.id from t_prov d join qv where d.category = 49 order by l2_distance(d.v, qv.v) limit 5 by rank with option 'mode=force';
+-- no qualifying row
+select d.id from t_prov d join qv on qv.name = 'lo' where d.category = 99 order by l2_distance(d.v, qv.v) limit 5 by rank with option 'mode=pre';
+
 drop database vector_filtered_search_hnsw;
