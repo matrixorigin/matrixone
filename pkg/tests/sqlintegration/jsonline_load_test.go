@@ -140,6 +140,8 @@ func TestLoadPreparedJSONLineAfterFileShrinks(t *testing.T) {
 	})
 }
 
+// The test code is sequential, but it loads with parallel workers in the server.
+// ut:race
 func TestLoadStrictJSONLineParallelWork(t *testing.T) {
 	runSQLIntegration(t, func(c embed.Cluster) {
 		cn, err := c.GetCNService(0)

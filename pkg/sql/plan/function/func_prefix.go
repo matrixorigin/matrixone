@@ -33,6 +33,20 @@ func PrefixEq(parameters []*vector.Vector, result vector.FunctionResultWrapper, 
 	rval := parameters[1].GetBytesAt(0)
 	res := vector.MustFixedColWithTypeCheck[bool](result.GetResultVector())
 
+	// Read dictionary entries in place instead of allocating a Varlena per row.
+	if lvec.IsDict() {
+		rNulls := result.GetResultVector().GetNulls()
+		for i := range length {
+			if lvec.IsNull(uint64(i)) {
+				res[i] = false
+				rNulls.Add(uint64(i))
+				continue
+			}
+			res[i] = bytes.HasPrefix(lvec.GetBytesAt(i), rval)
+		}
+		return nil
+	}
+
 	lcol, larea := vector.MustVarlenaRawData(lvec)
 
 	if lvec.HasNull() {

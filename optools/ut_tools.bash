@@ -116,7 +116,8 @@ function install_go_ut_analysis() {
 # Partition roots from the exact race binary. Keep each root indivisible so
 # subtests, fuzz seeds and internal stress loops retain their ordinary selection.
 # Callers own shard_patterns, shard_counts and test_count in their local scope;
-# cost-lpt also returns profiled_count.
+# cost-lpt also returns profiled_count, and shard_costs/shard_unknown (profiled
+# milliseconds and unprofiled roots per shard) for cross-package ordering.
 # Bash dynamic scoping keeps this compatible with Bash 3.2.
 function partition_race_test_inventory() {
     local inventory=$1 groups=$2 layout=$3 package=${4:-} profile=${5:-}
@@ -127,6 +128,8 @@ function partition_race_test_inventory() {
 
     shard_patterns=()
     shard_counts=()
+    shard_costs=()
+    shard_unknown=()
     test_count=0
     if ! [[ "${groups}" =~ ^[1-9][0-9]*$ ]] || (( groups > 64 )) ||
         [[ "${layout}" != roundrobin && "${layout}" != contiguous && "${layout}" != cost-roundrobin && "${layout}" != cost-lpt ]] ||
@@ -278,6 +281,10 @@ function partition_race_test_inventory() {
             fi
         fi
         index=$((index + 1))
+    done
+    for (( group=0; group<groups; group++ )); do
+        shard_costs[group]=${group_costs[group]}
+        shard_unknown[group]=${group_unknown[group]}
     done
     for (( group=0; group<groups; group++ )); do
         # Factor the leading word of sorted literal roots. Large packages

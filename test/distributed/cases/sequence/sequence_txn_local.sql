@@ -242,9 +242,8 @@ use stl_base;
 drop database stl_shd;
 drop database stl_sh1;
 
--- Supported-path controls: foreground sequence DDL is rejected inside an
--- explicit transaction (transaction-local generations come only from the
--- supported clone/restore routes).
+-- An explicit BEGIN rejects sequence DDL. With autocommit off, ALTER
+-- as the first statement is covered by alter_sequence_cross_session.sql.
 use stl_base;
 begin;
 -- @regex("Only CREATE of DDL is supported in transactions", true)

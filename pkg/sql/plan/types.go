@@ -811,6 +811,9 @@ type QueryBuilder struct {
 	// populated lazily so unused CTE bodies retain their existing lazy-binding
 	// semantics.
 	cteRefs []*CTERef
+	// viewRefs holds the CTERef recording each view's expansions, by
+	// viewReuseKey; each is also in cteRefs.
+	viewRefs map[string]*CTERef
 
 	// Required CTE identity belongs to this builder, including validation-only builders.
 	boundCTEs        map[*CTERef]map[*BindContext]*boundCTE
