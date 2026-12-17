@@ -698,7 +698,7 @@ func newExpressionExecutorWithAllocation(
 					executor.evalFn, executor.resetFn, executor.freeFn = call.Eval, call.Reset, call.Free
 				}
 			} else {
-				executor.evalFn, executor.resetFn, executor.freeFn, _, err = overload.GetPlanExecuteMethod(t.F)
+				err = executor.bindExecution(overload.GetPlanExecution(t.F))
 			}
 			if err != nil {
 				executor.Free()
@@ -2087,6 +2087,11 @@ func (expr *FunctionExpressionExecutor) Eval(proc *process.Process, batches []*b
 		}
 	}
 
+	if expr.outputFn != nil && !(rowCount > 0 && (expr.hasScalarIntegerArgumentSource() || expr.hasScalarDiagnosticValue())) {
+		// Every row is selected: the callable's output is the result.
+		return expr.outputFn(expr.semanticParameterVectors(expr.parameterResults), proc, rowCount)
+	}
+
 	expr.resetResultType(expr.resultVector)
 	if selectList == nil && expr.allocation != nil && expr.resultType.Oid == types.T_bool && expr.booleanProducesNoNulls() {
 		err = vector.MustFunctionResult[bool](expr.resultVector).PreExtendAndResetNonNull(rowCount)
@@ -2164,11 +2169,22 @@ func (expr *FunctionExpressionExecutor) EvalWithoutResultReusing(proc *process.P
 	if err != nil {
 		return nil, err
 	}
-	if expr.folded.canFold {
+	if expr.folded.canFold || vec != expr.resultVector.GetResultVector() {
+		// a folded constant, or a callable's own output: neither is the
+		// wrapper's to hand over.
 		return vec.Dup(expr.m)
 	}
 	expr.resultVector.SetResultVector(nil)
 	return vec, nil
+}
+
+// bindExecution sets the functions that run the executor's bound call.
+func (expr *FunctionExpressionExecutor) bindExecution(e function.Execution, err error) error {
+	if err != nil {
+		return err
+	}
+	expr.evalFn, expr.resetFn, expr.freeFn, expr.outputFn = e.Eval, e.Reset, e.Free, e.Output
+	return nil
 }
 
 func (expr *FunctionExpressionExecutor) Free() {
@@ -2208,6 +2224,7 @@ func (expr *FunctionExpressionExecutor) Free() {
 		_ = expr.freeFn()
 		expr.freeFn = nil
 	}
+	expr.outputFn = nil
 	reuse.Free[FunctionExpressionExecutor](expr, nil)
 }
 

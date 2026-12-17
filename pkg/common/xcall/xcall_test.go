@@ -15,6 +15,7 @@
 package xcall
 
 import (
+	"context"
 	"encoding/binary"
 	"fmt"
 	"runtime"
@@ -78,16 +79,22 @@ func TestLoad(t *testing.T) {
 	f, err := Lookup("test_fail", "")
 	require.NoError(t, err)
 	require.Equal(t, "XCall_test_fail", f.Name())
-	err = f.Call(nil, nil)
+	err = callOnce(f, nil, nil)
 	require.ErrorContains(t, err, "xcall XCall_test_fail failed (99): test failure: injected detail")
 
-	// Reading the detail clears it: a later failure that records none does
-	// not report the earlier one.
 	l2, err := Lookup("l2distance_f32", "")
 	require.NoError(t, err)
-	err = l2.Call(nil, nil)
+	err = callOnce(l2, nil, nil)
 	require.ErrorContains(t, err, "xcall XCall_l2distance_f32 failed (1): wrong number of arguments")
 	require.NotContains(t, err.Error(), "injected detail")
+}
+
+// callOnce calls f over in and out as a new instance, which it closes; out
+// stays the caller's to free.
+func callOnce(f Func, in, out []Vector) error {
+	n := NewNative(f)
+	defer n.Reset()
+	return n.Call(context.Background(), in, out)
 }
 
 func TestABIMismatch(t *testing.T) {
@@ -135,7 +142,7 @@ func copyThrough(t *testing.T, f Func, src *vector.Vector, out []Vector) {
 	in := make([]Vector, 1)
 	keep := in[0].SetInput(src)
 	out[0].SetOutput(*src.GetType(), src.Length())
-	require.NoError(t, f.Call(in, out))
+	require.NoError(t, callOnce(f, in, out))
 	runtime.KeepAlive(keep)
 }
 
@@ -311,13 +318,13 @@ func TestAliasing(t *testing.T) {
 	in := make([]Vector, 1)
 	keep := in[0].SetInput(src)
 	x[0].SetOutput(types.T_int64.ToType(), n)
-	require.NoError(t, f.Call(in, x))
+	require.NoError(t, callOnce(f, in, x))
 	runtime.KeepAlive(keep)
 
 	// Now x is both input and output, three more times.
 	for k := 0; k < 3; k++ {
 		x[0].SetOutput(types.T_int64.ToType(), n)
-		require.NoError(t, f.Call(x, x))
+		require.NoError(t, callOnce(f, x, x))
 	}
 	vals := x[0].Int64s(n)
 	require.NotNil(t, vals)
@@ -342,9 +349,9 @@ func TestBadInput(t *testing.T) {
 	defer FreeVecs(out)
 	keep := in[0].SetInput(src)
 	out[0].SetOutput(types.T_int64.ToType(), 6) // row count disagrees
-	require.ErrorContains(t, f.Call(in, out), "malformed vector")
+	require.ErrorContains(t, callOnce(f, in, out), "malformed vector")
 	out[0].SetOutput(types.T_int32.ToType(), 5)
-	require.ErrorContains(t, f.Call(in, out), "unsupported argument type")
-	require.ErrorContains(t, f.Call(in, nil), "wrong number of arguments")
+	require.ErrorContains(t, callOnce(f, in, out), "unsupported argument type")
+	require.ErrorContains(t, callOnce(f, in, nil), "wrong number of arguments")
 	runtime.KeepAlive(keep)
 }
