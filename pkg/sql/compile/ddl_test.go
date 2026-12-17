@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -57,6 +58,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	mock_executor "github.com/matrixorigin/matrixone/pkg/util/executor/test"
@@ -2748,4 +2750,50 @@ func TestDropIndexParentAdmission(t *testing.T) {
 			require.Equal(t, want, calls)
 		})
 	}
+}
+
+func TestSequenceTypeChange(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	// The full signed domain intersects SMALLINT UNSIGNED at [0, 65535].
+	// The stored value must fit exactly even when the bounds can be clipped.
+	prev := &function.SequenceMetadata{
+		ValueType: types.T_int64.ToType(),
+		Last:      int64(65534), Min: int64(math.MinInt64), Max: int64(math.MaxInt64),
+		Increment: 1, Called: true,
+	}
+	typ := types.T_uint16.ToType()
+	bat, err := makeSequenceBatch(proc, typ, sequenceOptions{}, prev)
+	require.NoError(t, err)
+	defer bat.Clean(proc.Mp())
+	for i, want := range []any{uint16(65535), uint16(0), uint16(65535), uint16(65534), int64(1), false, false} {
+		require.Equal(t, want, vector.GetAny(bat.Vecs[i], 0, false), "column %d", i)
+	}
+	for _, last := range []int64{-1, 65536} {
+		prev.Last = last
+		_, err := makeSequenceBatch(proc, typ, sequenceOptions{}, prev)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidInput))
+	}
+}
+
+func TestSequenceLiteralLimits(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	// The parser stores the sign separately. Both of these magnitudes exceed MaxInt64.
+	opts := sequenceOptions{
+		increment: &tree.IncrementByOption{Minus: true, Num: uint64(1) << 63},
+		start:     &tree.StartWithOption{Num: uint64(math.MaxUint64)},
+	}
+	typ := types.T_uint64.ToType()
+	bat, err := makeSequenceBatch(proc, typ, opts, nil)
+	require.NoError(t, err)
+	defer bat.Clean(proc.Mp())
+	require.Equal(t, uint64(math.MaxUint64), vector.GetAny(bat.Vecs[0], 0, false))
+	require.Equal(t, int64(math.MinInt64), vector.GetAny(bat.Vecs[4], 0, false))
+
+	opts.increment.Minus = false
+	_, err = makeSequenceBatch(proc, typ, opts, nil)
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidInput))
+	opts.increment = nil
+	opts.start.Minus = true
+	_, err = makeSequenceBatch(proc, typ, opts, nil)
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidInput))
 }

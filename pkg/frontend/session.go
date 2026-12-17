@@ -614,18 +614,6 @@ func (ses *Session) SetSeqLastValue(proc *process.Process) {
 	ses.seqLastValue = value
 }
 
-func (ses *Session) DeleteSeqValues(proc *process.Process) {
-	deleted := proc.Sequence().DeletedKeys()
-	if len(deleted) == 0 {
-		return
-	}
-	ses.mu.Lock()
-	defer ses.mu.Unlock()
-	for _, k := range deleted {
-		delete(ses.seqCurValues, k)
-	}
-}
-
 func (ses *Session) AddSeqValues(proc *process.Process) {
 	added := proc.Sequence().AddedValues()
 	if len(added) == 0 {

@@ -196,51 +196,6 @@ func TestCoverage_isLegal(t *testing.T) {
 	}
 }
 
-func TestCoverage_getValue(t *testing.T) {
-	t.Run("uint64 input", func(t *testing.T) {
-		result := getValue[int64](false, uint64(42))
-		assert.Equal(t, int64(42), result)
-	})
-
-	t.Run("int64 positive", func(t *testing.T) {
-		result := getValue[int64](false, int64(42))
-		assert.Equal(t, int64(42), result)
-	})
-
-	t.Run("int64 negative", func(t *testing.T) {
-		result := getValue[int64](true, int64(42))
-		assert.Equal(t, int64(-42), result)
-	})
-
-	t.Run("unsupported type returns zero", func(t *testing.T) {
-		result := getValue[int64](false, "string")
-		assert.Equal(t, int64(0), result)
-	})
-}
-
-func TestCoverage_getInterfaceValue(t *testing.T) {
-	tests := []struct {
-		name     string
-		input    interface{}
-		expected int64
-	}{
-		{"int16", int16(10), 10},
-		{"int32", int32(20), 20},
-		{"int64", int64(30), 30},
-		{"uint16", uint16(40), 40},
-		{"uint32", uint32(50), 50},
-		{"uint64", uint64(60), 60},
-		{"unsupported returns zero", "string", 0},
-		{"nil returns zero", nil, 0},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			result := getInterfaceValue[int64](tt.input)
-			assert.Equal(t, tt.expected, result)
-		})
-	}
-}
-
 func TestCoverage_isMissingTableByIdForFkCleanup(t *testing.T) {
 	t.Run("no such table error", func(t *testing.T) {
 		err := moerr.NewNoSuchTableNoCtx("db", "tbl")
@@ -404,22 +359,6 @@ func TestCoverage_isTableFromPublicationMultipleProperties(t *testing.T) {
 	}
 	result := isTableFromPublication(td)
 	assert.True(t, result)
-}
-
-func TestCoverage_getValueWithDifferentTypes(t *testing.T) {
-	// Test with int32 target type
-	result32 := getValue[int32](false, uint64(100))
-	assert.Equal(t, int32(100), result32)
-
-	// Test negative int32
-	resultNeg32 := getValue[int32](true, int64(100))
-	assert.Equal(t, int32(-100), resultNeg32)
-}
-
-func TestCoverage_getInterfaceValueUint(t *testing.T) {
-	// Test uint32 target type
-	result := getInterfaceValue[uint32](int64(42))
-	assert.Equal(t, uint32(42), result)
 }
 
 func TestCoverage_isMissingTableContainsSubstring(t *testing.T) {
