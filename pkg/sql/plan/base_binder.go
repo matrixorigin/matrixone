@@ -3035,6 +3035,10 @@ func (b *baseBinder) bindFuncExprImplByAstExprWithRepeatedOperands(
 	if err != nil {
 		return nil, err
 	}
+	if (name == "like" || name == "reg_match" || name == "not_reg_match") && len(args) >= 2 && args[0].GetLit() != nil && args[1].GetLit() != nil && enumPlainTextLiteral(args[0]) && enumPlainTextLiteral(args[1]) && b.connectionStringCollation() == types.CharsetUTF8 {
+		args[0] = DeepCopyExpr(args[0])
+		args[0].Typ.EnumEncoding = uint32(types.CharsetUTF8)
+	}
 	args, err = rewriteEnumTextComparison(b.GetContext(), name, args, b.ctx, b.builder)
 	if err != nil {
 		return nil, err

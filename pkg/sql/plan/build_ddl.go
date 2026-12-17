@@ -1513,6 +1513,19 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 			// Keep CREATE's historical acceptance of other charset declarations.
 			// Preserve the supported pair so SHOW CREATE and ALTER COPY round trip.
 			applyColumnCharset(&colType, def.Attributes)
+			if supportsColumnCharset(&colType) {
+				name := fallback.collation
+				for _, attr := range def.Attributes {
+					if c, ok := attr.(*tree.AttributeCollate); ok {
+						name = c.Collate
+					}
+				}
+				// 4.2 has one case-insensitive text matcher. Preserve its identity
+				// in the existing text collation field across storage and planning.
+				if strings.EqualFold(name, "utf8mb4_general_ci") || strings.EqualFold(name, "utf8mb4_unicode_ci") {
+					colType.EnumEncoding = uint32(types.CharsetUTF8)
+				}
+			}
 			if colType.Id == int32(types.T_char) || colType.Id == int32(types.T_varchar) ||
 				colType.Id == int32(types.T_binary) || colType.Id == int32(types.T_varbinary) {
 				if colType.GetWidth() > types.MaxStringSize {
