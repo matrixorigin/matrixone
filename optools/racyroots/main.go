@@ -12,20 +12,26 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// racyroots prints the root tests of the given package directories that run
-// under -race in this run. The UT runner runs every other root of an
-// embedded-cluster package from a binary built without -race.
+// racyroots prints the unit tests that run under -race in this UT run. The
+// UT runner runs every other test without -race.
 //
-// Every root is treated alike: each runs a multi-goroutine cluster, so the
-// test's own code says nothing about whether it needs the race detector. With
-// -rotate N the roots are split into N buckets of about equal race cost and
-// the bucket -seed hashes to is printed (see rotation.go). A seed per pull
-// request runs a fixed 1/N of the race cost under -race for that PR; the
-// nightly run (the UT runner's UT_EMBEDDED_RACE_SCOPE=all) runs them all.
+// Every test is treated alike: whether its own code starts goroutines says
+// nothing about whether the code it drives can race. With -rotate N the
+// units are split into N buckets of about equal race cost and the bucket
+// -seed hashes to is printed (see rotation.go). A seed per pull request runs a
+// fixed 1/N of the race cost under -race for that PR; the nightly run (the UT
+// runner's UT_RACE_SCOPE=all) runs everything under -race.
 //
-// Usage: racyroots [-module path] [-v] -rotate N -seed S [-profile TSV] DIR...
-// Output: DIR<TAB>ROOT for every selected root, sorted; with -v every root
-// with its bucket.
+// A unit is a root test of a package directory, for packages run from a
+// prebuilt test binary, or with -packages a whole package, for packages run by
+// go test.
+//
+// Usage: racyroots [-module path] [-v] -rotate N -seed S [-profile TSV]... DIR...
+//
+//	racyroots [-v] -packages -rotate N -seed S [-profile TSV]... IMPORTPATH...
+//
+// Output: DIR<TAB>ROOT for every selected root, or IMPORTPATH for every
+// selected package, sorted; with -v every unit with its bucket, or "-".
 package main
 
 import (
@@ -46,13 +52,22 @@ func main() {
 	verbose := flag.Bool("v", false, "print every root with its bucket, or \"-\"")
 	rotate := flag.Int("rotate", 0, "select one of N cost-balanced buckets of the roots, picked by -seed (0: none)")
 	seed := flag.String("seed", "", "rotation seed, such as the pull request")
-	profile := flag.String("profile", "", "race cost profile (PACKAGE<TAB>ROOT<TAB>MS) that balances the buckets")
+	packages := flag.Bool("packages", false, "the arguments are import paths and each whole package is one unit")
+	var profiles profileFlag
+	flag.Var(&profiles, "profile", "race cost profile that balances the buckets (repeatable)")
 	flag.Parse()
 	if flag.NArg() == 0 || *rotate < 0 {
-		fmt.Fprintln(os.Stderr, "usage: racyroots [-module path] [-v] -rotate N -seed S [-profile TSV] DIR...")
+		fmt.Fprintln(os.Stderr, "usage: racyroots [-module path] [-v] [-packages] -rotate N -seed S [-profile TSV]... DIR|IMPORTPATH...")
 		os.Exit(2)
 	}
-	lines, err := run(*module, *verbose, flag.Args(), rotation{*rotate, *seed, *profile})
+	rot := rotation{*rotate, *seed, profiles}
+	var lines []string
+	var err error
+	if *packages {
+		lines, err = runPackages(*verbose, flag.Args(), rot)
+	} else {
+		lines, err = run(*module, *verbose, flag.Args(), rot)
+	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "racyroots:", err)
 		os.Exit(1)
@@ -67,11 +82,46 @@ func main() {
 	}
 }
 
+type profileFlag []string
+
+func (p *profileFlag) String() string     { return strings.Join(*p, ",") }
+func (p *profileFlag) Set(v string) error { *p = append(*p, v); return nil }
+
+// rootClass is one unit: a root test, or a whole package.
 type rootClass struct {
 	dir    string // as given on the command line
-	rel    string // module-relative, forward slashes
-	name   string
-	reason string // "-" when the root runs without -race
+	name   string // the root; empty for a package
+	key    string // profile key: IMPORTPATH<TAB>ROOT, or IMPORTPATH
+	reason string // "-" when the unit runs without -race
+}
+
+// runPackages buckets whole packages given by import path.
+func runPackages(verbose bool, paths []string, rot rotation) ([]string, error) {
+	seen := map[string]bool{}
+	var all []rootClass
+	for _, path := range paths {
+		if path == "" || strings.ContainsAny(path, " \t") {
+			return nil, fmt.Errorf("bad import path %q", path)
+		}
+		if !seen[path] {
+			seen[path] = true
+			all = append(all, rootClass{dir: path, key: path, reason: "-"})
+		}
+	}
+	if err := rot.apply(all); err != nil {
+		return nil, err
+	}
+	var lines []string
+	for _, unit := range all {
+		switch {
+		case verbose:
+			lines = append(lines, unit.dir+"\t"+unit.reason)
+		case unit.reason != "-":
+			lines = append(lines, unit.dir)
+		}
+	}
+	sort.Strings(lines)
+	return lines, nil
 }
 
 func run(module string, verbose bool, dirs []string, rot rotation) ([]string, error) {
@@ -90,11 +140,15 @@ func run(module string, verbose bool, dirs []string, rot rotation) ([]string, er
 		if err != nil {
 			return nil, err
 		}
+		pkg := module
+		if rel != "." {
+			pkg += "/" + rel
+		}
 		for _, name := range names {
-			all = append(all, rootClass{dir, rel, name, "-"})
+			all = append(all, rootClass{dir, name, pkg + "\t" + name, "-"})
 		}
 	}
-	if err := rot.apply(module, all); err != nil {
+	if err := rot.apply(all); err != nil {
 		return nil, err
 	}
 	var lines []string

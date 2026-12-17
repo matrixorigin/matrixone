@@ -586,7 +586,7 @@ UT_LIGHT_COST_PROFILE ?= $(ROOT_DIR)/optools/testdata/ut_light_cost_profile.tsv
 # heavy/engine/plan stages start. Keep per-package UT_TIMEOUT unchanged and
 # leave enough time after TERM for checkpoint flushing and artifact upload.
 # The nightly full-race run (a scheduled or manually dispatched GitHub Actions
-# run, .github/workflows/ut-race-nightly.yaml) runs every embedded root under
+# run, .github/workflows/ut-race-nightly.yaml) runs every UT test under
 # -race, so it gets twice the budget; run_ut.sh also doubles its UT_TIMEOUT.
 UT_NIGHTLY ?= $(if $(filter schedule workflow_dispatch,$(GITHUB_EVENT_NAME)),1,0)
 UT_HARD_TIMEOUT ?= $(if $(filter 1,$(UT_NIGHTLY)),240m,120m)

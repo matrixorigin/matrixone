@@ -1,11 +1,10 @@
 name: UT nightly full race
 
-# Pull requests run a fixed, cost-balanced 1/16 of the embedded-cluster UT
-# roots under -race, picked by PR number (optools/run_ut.sh,
-# UT_RACE_ROTATION). This run puts every root of main under -race once a day:
-# for schedule and workflow_dispatch events the Makefile and run_ut.sh set
-# UT_NIGHTLY=1, which defaults UT_EMBEDDED_RACE_SCOPE to "all" and doubles
-# UT_TIMEOUT and UT_HARD_TIMEOUT.
+# Pull requests run a fixed, cost-balanced 1/16 of the UT race work under
+# -race, picked by PR number (optools/run_ut.sh, UT_RACE_ROTATION). This run
+# puts every test of main under -race once a day: for schedule and
+# workflow_dispatch events the Makefile and run_ut.sh set UT_NIGHTLY=1, which
+# defaults UT_RACE_SCOPE to "all" and doubles UT_TIMEOUT and UT_HARD_TIMEOUT.
 
 on:
   schedule:

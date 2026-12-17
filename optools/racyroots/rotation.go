@@ -24,50 +24,47 @@ import (
 	"strings"
 )
 
-// rotation puts one of mod buckets of the roots under -race.
+// rotation puts one of mod buckets of the units (roots, or whole packages)
+// under -race.
 //
 // The buckets are a fixed partition that depends only on the checked-in
-// sources and cost profile, never on the seed: profiled roots are spread by
-// longest-processing-time first (most expensive root into the lightest
+// sources and cost profiles, never on the seed: profiled units are spread by
+// longest-processing-time first (most expensive unit into the lightest
 // bucket), so every bucket carries about 1/mod of the profiled race cost and
-// no bucket collects the few very expensive roots. A root missing from the
-// profile has no cost to balance and goes to the bucket its name hashes to.
+// no bucket collects the few very expensive units. A unit missing from the
+// profiles has no cost to balance and goes to the bucket its key hashes to.
 // The seed only chooses the bucket, so one seed (a pull request) always gets
 // the same roots, whatever is rerun or pushed, and every seed pays about the
 // same race cost. mod 0 selects nothing; mod 1 selects every root.
 type rotation struct {
-	mod     int
-	seed    string
-	profile string // optional PACKAGE<TAB>ROOT<TAB>MS file
+	mod      int
+	seed     string
+	profiles []string // optional cost files, see readProfile
 }
 
-func (r rotation) apply(module string, roots []rootClass) error {
+// apply sets the reason of every unit in the selected bucket. A unit's key is
+// its profile key: IMPORTPATH<TAB>ROOT for a root, IMPORTPATH for a package.
+func (r rotation) apply(units []rootClass) error {
 	if r.mod <= 0 {
 		return nil
 	}
 	costs := map[string]int64{}
-	if r.profile != "" {
-		var err error
-		if costs, err = readProfile(r.profile); err != nil {
+	for _, path := range r.profiles {
+		if err := readProfile(path, costs); err != nil {
 			return err
 		}
 	}
-	type bucketRoot struct {
+	type bucketUnit struct {
 		index int
-		key   string // import path<TAB>root, the profile's key
+		key   string
 		cost  int64
 	}
-	var profiled, unprofiled []bucketRoot
-	for i, root := range roots {
-		pkg := module
-		if root.rel != "." {
-			pkg += "/" + root.rel
-		}
-		key := pkg + "\t" + root.name
-		if cost, ok := costs[key]; ok && cost > 0 {
-			profiled = append(profiled, bucketRoot{i, key, cost})
+	var profiled, unprofiled []bucketUnit
+	for i, unit := range units {
+		if cost, ok := costs[unit.key]; ok && cost > 0 {
+			profiled = append(profiled, bucketUnit{i, unit.key, cost})
 		} else {
-			unprofiled = append(unprofiled, bucketRoot{i, key, 0})
+			unprofiled = append(unprofiled, bucketUnit{i, unit.key, 0})
 		}
 	}
 	sort.Slice(profiled, func(a, b int) bool {
@@ -78,27 +75,27 @@ func (r rotation) apply(module string, roots []rootClass) error {
 	})
 	loads := make([]int64, r.mod)
 	counts := make([]int, r.mod)
-	bucket := make(map[int]int, len(profiled)+len(unprofiled))
-	for _, root := range profiled {
+	bucket := make(map[int]int, len(units))
+	for _, unit := range profiled {
 		lightest := 0
 		for b := 1; b < r.mod; b++ {
 			if loads[b] < loads[lightest] {
 				lightest = b
 			}
 		}
-		loads[lightest] += root.cost
-		bucket[root.index] = lightest
+		loads[lightest] += unit.cost
+		bucket[unit.index] = lightest
 	}
-	for _, root := range unprofiled {
-		b := int(hash(root.key) % uint64(r.mod))
+	for _, unit := range unprofiled {
+		b := int(hash(unit.key) % uint64(r.mod))
 		counts[b]++
-		bucket[root.index] = b
+		bucket[unit.index] = b
 	}
 	chosen := int(hash(r.seed) % uint64(r.mod))
 	selected := 0
 	for index, b := range bucket {
 		if b == chosen {
-			roots[index].reason = fmt.Sprintf("rotation bucket %d/%d", b, r.mod)
+			units[index].reason = fmt.Sprintf("rotation bucket %d/%d", b, r.mod)
 			selected++
 		}
 	}
@@ -106,8 +103,8 @@ func (r rotation) apply(module string, roots []rootClass) error {
 	for _, load := range loads {
 		total += load
 	}
-	fmt.Fprintf(os.Stderr, "racyroots: rotation seed %q selects bucket %d of %d: %d roots, profiled race cost %d s of %d s (%d unprofiled roots)\n",
-		r.seed, chosen, r.mod, selected, loads[chosen]/1000, total/1000, counts[chosen])
+	fmt.Fprintf(os.Stderr, "racyroots: rotation seed %q selects bucket %d of %d: %d of %d units, profiled race cost %d s of %d s (%d unprofiled)\n",
+		r.seed, chosen, r.mod, selected, len(units), loads[chosen]/1000, total/1000, counts[chosen])
 	return nil
 }
 
@@ -117,15 +114,16 @@ func hash(s string) uint64 {
 	return h.Sum64()
 }
 
-// readProfile reads PACKAGE<TAB>ROOT<TAB>MS[<TAB>...] lines; "#" starts a
-// comment line.
-func readProfile(path string) (map[string]int64, error) {
+// readProfile adds the costs of path to costs. A line is
+// IMPORTPATH<TAB>MS (a package, as in ut_light_cost_profile.tsv) or
+// IMPORTPATH<TAB>ROOT<TAB>MS[<TAB>...] (a root, as in
+// ut_race_cost_profile.tsv); "#" starts a comment line.
+func readProfile(path string, costs map[string]int64) error {
 	f, err := os.Open(path)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer f.Close()
-	costs := map[string]int64{}
 	sc := bufio.NewScanner(f)
 	for line := 1; sc.Scan(); line++ {
 		text := sc.Text()
@@ -133,14 +131,20 @@ func readProfile(path string) (map[string]int64, error) {
 			continue
 		}
 		fields := strings.Split(text, "\t")
-		if len(fields) < 3 {
-			return nil, fmt.Errorf("%s:%d: want PACKAGE<TAB>ROOT<TAB>MS", path, line)
+		key, cost := "", ""
+		switch {
+		case len(fields) == 2:
+			key, cost = fields[0], fields[1]
+		case len(fields) >= 3:
+			key, cost = fields[0]+"\t"+fields[1], fields[2]
+		default:
+			return fmt.Errorf("%s:%d: want PACKAGE<TAB>MS or PACKAGE<TAB>ROOT<TAB>MS", path, line)
 		}
-		ms, err := strconv.ParseInt(fields[2], 10, 64)
+		ms, err := strconv.ParseInt(cost, 10, 64)
 		if err != nil || ms < 0 {
-			return nil, fmt.Errorf("%s:%d: bad cost %q", path, line, fields[2])
+			return fmt.Errorf("%s:%d: bad cost %q", path, line, cost)
 		}
-		costs[fields[0]+"\t"+fields[1]] = ms
+		costs[key] = ms
 	}
-	return costs, sc.Err()
+	return sc.Err()
 }

@@ -92,14 +92,14 @@ func TestRotation(t *testing.T) {
 	profile := filepath.Join(t.TempDir(), "profile.tsv")
 	writeFile(t, profile, "# comment\nexample.com/m/pkg/tests/a\tTestOne\t5000\textra\nexample.com/m/pkg/tests/a\tTestTwo\t9000\n")
 	base := reasons(t, rotation{})
-	for name, reason := range reasons(t, rotation{mod: 1, seed: "x", profile: profile}) {
+	for name, reason := range reasons(t, rotation{mod: 1, seed: "x", profiles: []string{profile}}) {
 		if reason != "rotation bucket 0/1" {
 			t.Errorf("mod 1: %s: got %q", name, reason)
 		}
 	}
 	seen := map[string]bool{}
 	for i := 0; i < 64; i++ {
-		rot := rotation{mod: 2, seed: fmt.Sprint("pr-", i), profile: profile}
+		rot := rotation{mod: 2, seed: fmt.Sprint("pr-", i), profiles: []string{profile}}
 		got := reasons(t, rot)
 		if !reflect.DeepEqual(got, reasons(t, rot)) {
 			t.Fatalf("seed %s is not deterministic", rot.seed)
@@ -119,20 +119,20 @@ func TestRotation(t *testing.T) {
 		t.Fatal(err)
 	}
 	for i := 0; i < 16; i++ {
-		rot := rotation{mod: 4, seed: fmt.Sprint(i), profile: profile}
+		rot := rotation{mod: 4, seed: fmt.Sprint(i), profiles: []string{profile}}
 		if !reflect.DeepEqual(reasons(t, rot), reasons(t, rot, abs)) {
 			t.Fatalf("seed %d: bucket depends on the path spelling", i)
 		}
 	}
-	if _, err := run("", true, []string{testDir}, rotation{mod: 2, seed: "s", profile: filepath.Join(t.TempDir(), "missing")}); err == nil {
+	if _, err := run("", true, []string{testDir}, rotation{mod: 2, seed: "s", profiles: []string{filepath.Join(t.TempDir(), "missing")}}); err == nil {
 		t.Fatal("an unreadable profile must fail")
 	}
 	writeFile(t, profile, "example.com/m/pkg/tests/a\tTestOne\tlots\n")
-	if _, err := run("", true, []string{testDir}, rotation{mod: 2, seed: "s", profile: profile}); err == nil {
+	if _, err := run("", true, []string{testDir}, rotation{mod: 2, seed: "s", profiles: []string{profile}}); err == nil {
 		t.Fatal("a malformed cost must fail")
 	}
 	writeFile(t, profile, "example.com/m/pkg/tests/a\tTestOne\n")
-	if _, err := run("", true, []string{testDir}, rotation{mod: 2, seed: "s", profile: profile}); err == nil {
+	if _, err := run("", true, []string{testDir}, rotation{mod: 2, seed: "s", profiles: []string{profile}}); err == nil {
 		t.Fatal("a short profile line must fail")
 	}
 }
@@ -149,7 +149,7 @@ func TestRotationBalance(t *testing.T) {
 			cost = 100000 // a few very expensive roots
 		}
 		costs[name] = cost
-		roots = append(roots, rootClass{dir: "d", rel: "pkg/x", name: name, reason: "-"})
+		roots = append(roots, rootClass{dir: "d", name: name, key: "m/pkg/x\t" + name, reason: "-"})
 		fmt.Fprintf(&profile, "m/pkg/x\t%s\t%d\n", name, cost)
 	}
 	path := filepath.Join(t.TempDir(), "profile.tsv")
@@ -161,7 +161,7 @@ func TestRotationBalance(t *testing.T) {
 	}
 	for b := 0; b < 200; b++ {
 		trial := append([]rootClass(nil), roots...)
-		if err := (rotation{mod: mod, seed: fmt.Sprint(b), profile: path}).apply("m", trial); err != nil {
+		if err := (rotation{mod: mod, seed: fmt.Sprint(b), profiles: []string{path}}).apply(trial); err != nil {
 			t.Fatal(err)
 		}
 		var picked int64
@@ -173,6 +173,53 @@ func TestRotationBalance(t *testing.T) {
 		if ideal := total / mod; picked < ideal*9/10 || picked > ideal*11/10 {
 			t.Fatalf("seed %d picked %d ms, ideal %d ms", b, picked, ideal)
 		}
+	}
+}
+
+// Package mode buckets whole packages, balanced by a PACKAGE<TAB>MS profile;
+// a root profile and a package profile can be given together.
+func TestPackages(t *testing.T) {
+	dir := t.TempDir()
+	pkgProfile := filepath.Join(dir, "light.tsv")
+	rootProfile := filepath.Join(dir, "race.tsv")
+	var pkgs []string
+	var b strings.Builder
+	for i := 0; i < 64; i++ {
+		pkg := fmt.Sprintf("m/p%02d", i)
+		pkgs = append(pkgs, pkg)
+		if i%4 != 0 {
+			fmt.Fprintf(&b, "%s\t%d\n", pkg, 1000+i*100)
+		}
+	}
+	writeFile(t, pkgProfile, "# light\n"+b.String())
+	writeFile(t, rootProfile, "m/p01\tTestX\t5\n")
+	seen := map[string]int{}
+	for i := 0; i < 200; i++ {
+		rot := rotation{mod: 8, seed: fmt.Sprint("pr-", i), profiles: []string{pkgProfile, rootProfile}}
+		lines, err := runPackages(false, append(pkgs, pkgs[0]), rot)
+		if err != nil {
+			t.Fatal(err)
+		}
+		again, err := runPackages(false, pkgs, rot)
+		if err != nil || !reflect.DeepEqual(lines, again) {
+			t.Fatalf("seed %d: %v vs %v (%v)", i, lines, again, err)
+		}
+		if len(lines) == 0 || len(lines) > 16 {
+			t.Fatalf("seed %d selected %d of 64 packages", i, len(lines))
+		}
+		for _, line := range lines {
+			seen[line]++
+		}
+	}
+	if len(seen) != len(pkgs) {
+		t.Fatalf("rotation reached %d of %d packages", len(seen), len(pkgs))
+	}
+	verbose, err := runPackages(true, pkgs, rotation{})
+	if err != nil || len(verbose) != len(pkgs) || verbose[0] != "m/p00\t-" {
+		t.Fatalf("verbose: %v, %v", verbose, err)
+	}
+	if _, err := runPackages(false, []string{"a b"}, rotation{}); err == nil {
+		t.Fatal("an import path with a space must fail")
 	}
 }
 

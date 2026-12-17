@@ -168,8 +168,8 @@ exit 127
 	}
 	// Scheduling fixtures model one test binary per package. The race-scope
 	// split (a second binary built without -race) has its own fixtures, which
-	// set UT_EMBEDDED_RACE_SCOPE=rotate.
-	cmd.Env = append(cmd.Env, "PATH="+dir+string(os.PathListSeparator)+os.Getenv("PATH"), "UT_WORKDIR="+root, "CASE_DIR="+root, "UT_LINK_PARALLEL=0", "GOFLAGS=", "UT_EMBEDDED_RACE_SCOPE=all")
+	// set UT_RACE_SCOPE=rotate.
+	cmd.Env = append(cmd.Env, "PATH="+dir+string(os.PathListSeparator)+os.Getenv("PATH"), "UT_WORKDIR="+root, "CASE_DIR="+root, "UT_LINK_PARALLEL=0", "GOFLAGS=", "UT_RACE_SCOPE=all")
 	if python3 != "" {
 		cmd.Env = append(cmd.Env, "MATRIXONE_TEST_REAL_PYTHON3="+python3)
 	}

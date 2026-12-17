@@ -163,47 +163,48 @@ upgrade and multi-CN packages are selected and every package is classified as
 ordinary. Unsupported flags, unknown packages or preparation failures keep the
 complete ordinary execution path before tests start.
 
-### Race detector scope in the pooled wave
+### Race detector scope: rotation
 
-Every embedded-cluster root runs a multi-goroutine cluster: parallel
-operators, flush, merge, logtail, several CNs. Whether its own test code
-starts goroutines says nothing about whether it can hit a race, so all roots
-are treated alike. A PR runs a rotating, cost-balanced share of them under
-`-race`; the nightly run puts all of them under `-race`.
+Every test is treated alike. Whether a test's own code starts goroutines says
+nothing about whether the code it drives can race, so no test runs under
+`-race` on every PR. A PR runs a rotating, cost-balanced 1/16 of the race
+work; the nightly run puts everything under `-race`.
 
-**Rotation (PR runs, `UT_EMBEDDED_RACE_SCOPE=rotate`).** The prebuild also
-compiles each embedded package without `-race`.
-[racyroots](../../optools/racyroots/main.go) splits the roots into
-`UT_RACE_ROTATION` (default 16) fixed buckets. Roots listed in
-`UT_RACE_COST_PROFILE` are spread longest-first, each into the bucket with
-the least profiled cost so far, so every bucket carries about 1/16 of the
-profiled race cost and the few very expensive roots never pile up in one
-bucket. An unprofiled root goes to the bucket an FNV-1a hash of its package
-and name picks. The partition depends only on checked-in sources and the
-profile, never on the seed; `UT_RACE_ROTATION_SEED` only picks the bucket. The
-seed defaults to `pr-<number>` from the GitHub event that started the run,
-else the commit under test, else the UTC date. A PR keeps its bucket for its
-whole life: neither a rerun nor a new push (an empty commit, an amend, a
-rebase) changes which roots run under `-race`, so a race cannot be dodged by
-retrying. `0` runs no embedded root under `-race`; `1` runs all of them.
+**Buckets.** [racyroots](../../optools/racyroots/main.go) splits a stage's
+units into `UT_RACE_ROTATION` (default 16) fixed buckets. Profiled units
+(`UT_RACE_COST_PROFILE` per root, `UT_LIGHT_COST_PROFILE` per package) are
+spread longest-first, each into the bucket with the least cost so far, so
+every bucket carries about 1/16 of the stage's profiled race cost and no
+bucket collects the few very expensive units. An unprofiled unit goes to the
+bucket an FNV-1a hash of its key picks. The partition depends only on
+checked-in sources and profiles, never on the seed; `UT_RACE_ROTATION_SEED`
+only picks the bucket, the same bucket index in every stage. The seed
+defaults to `pr-<number>` from the GitHub event that started the run, else
+the commit under test, else the UTC date. A PR keeps its bucket for its whole
+life: neither a rerun nor a new push (an empty commit, an amend, a rebase)
+changes which tests run under `-race`, so a race cannot be dodged by
+retrying. `0` runs no rotated test under `-race`; `1` runs all of them.
 
-Every pooled job then runs its roots from the binary without `-race` and skips
-its package's selected roots; one extra job per package runs exactly those
-roots from the race binary. The cost profile stays measured under `-race`;
-jobs without it are ordered at `1/UT_NORACE_COST_DIVISOR` of their profiled
-cost. A failed build without `-race`, a racyroots failure or
-`UT_EMBEDDED_RACE_SCOPE=all` keeps every root under `-race`. Packages outside
-the embedded-cluster wave always run under `-race`.
+**Units per stage (`UT_RACE_SCOPE=rotate`).**
 
-Cost, from the profile on main (7325 s of profiled race cost for the
-embedded roots, a root without `-race` at about 1/7 of its race cost): a
-rotated PR run costs about 20% of a full race run. The earlier per-test
-classifier (#34923) cost about 37%, because the roots it kept under `-race`
-on every PR carried 1902 s.
+| Stage | Unit | Without `-race` |
+| --- | --- | --- |
+| light, HNSW, resource-heavy (`go test` over packages) | package | a second `go test` over the other packages (`go_test_race_rotated`) |
+| engine, plan (prebuilt binary, sharded) | root | shards run a binary built without `-race` and skip the bucket; one more job/shard runs the bucket from the race binary |
+| embedded-cluster pool, issues included | root | every pooled job runs the binary built without `-race` and skips the bucket; one more job per package runs it |
+
+Packages rotate whole where `go test` runs them, so each is still compiled
+once. Engine and plan rotate per root because each is too large to be one
+unit of a balanced bucket. A failed build without `-race`, a racyroots
+failure, unexpected racyroots output, `UT_RACE_SCOPE=all` and the unpooled
+fallback layouts (issues outside the pool, batched embedded fallback) keep
+everything under `-race`. The pool's cost profile stays measured under
+`-race`; its jobs without it are ordered at `1/UT_NORACE_COST_DIVISOR` of
+their profiled cost.
 
 **Nightly (`UT_NIGHTLY=1`).** [ut-race-nightly](../../.github/workflows/ut-race-nightly.yaml)
 runs the UT suite on main every day. A `schedule` or `workflow_dispatch`
-event sets `UT_NIGHTLY=1`: `UT_EMBEDDED_RACE_SCOPE` defaults to `all`,
+event sets `UT_NIGHTLY=1`: `UT_RACE_SCOPE` defaults to `all`,
 run_ut.sh doubles the per-package `UT_TIMEOUT` and Make doubles
 `UT_HARD_TIMEOUT` to 240 minutes.
 
