@@ -657,10 +657,12 @@ func TestReconstructionPreservesLegacyExpressionsSQL(t *testing.T) {
 		internal := cn.RawService().(cnservice.Service).GetSQLExecutor()
 		t.Run("released UNIX_TIMESTAMP DEFAULT overloads", func(t *testing.T) {
 			const preEpoch = "1969-12-31 23:59:59"
+			const preEpochFraction = "1969-12-31 23:59:59.500000"
 			const epoch = "1970-01-01 00:00:00.000000"
 			const stmt = "create table %s (id int primary key, " +
 				"ts bigint default (unix_timestamp(cast('" + preEpoch + "' as timestamp))), " +
 				"whole bigint default (unix_timestamp('" + preEpoch + "')), " +
+				"pre_fraction decimal(38,6) not null default (unix_timestamp('" + preEpochFraction + "')), " +
 				"fraction decimal(38,6) default (unix_timestamp('" + epoch + "')))"
 			tsType := plan.Type{Id: int32(types.T_timestamp)}
 			decimal := plan.Type{Id: int32(types.T_decimal128), Width: 38, Scale: 6}
@@ -668,6 +670,7 @@ func TestReconstructionPreservesLegacyExpressionsSQL(t *testing.T) {
 				Value: &plan.Literal_Timestampval{Timestampval: int64(types.UnixToTimestamp(-1))},
 			}}}
 			preEpochText := sqlplan.MakePlan2StringConstExprWithType(preEpoch)
+			preEpochFractionText := sqlplan.MakePlan2StringConstExprWithType(preEpochFraction)
 			epochText := sqlplan.MakePlan2StringConstExprWithType(epoch)
 			intSelector := &plan.Expr{Typ: signed, Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_I64Val{}}}}
 			decimalSelector := &plan.Expr{Typ: decimal, Expr: &plan.Expr_Lit{Lit: &plan.Literal{Isnull: true}}}
@@ -678,6 +681,8 @@ func TestReconstructionPreservesLegacyExpressionsSQL(t *testing.T) {
 					Expr: call("unix_timestamp", function.UNIX_TIMESTAMP, 1, signed, ts)},
 				"whole": {NullAbility: true, OriginString: "unix_timestamp('" + preEpoch + "')",
 					Expr: call("unix_timestamp", function.UNIX_TIMESTAMP, 2, signed, preEpochText, intSelector)},
+				"pre_fraction": {NullAbility: false, OriginString: "unix_timestamp('" + preEpochFraction + "')",
+					Expr: call("unix_timestamp", function.UNIX_TIMESTAMP, 3, decimal, preEpochFractionText, decimalSelector)},
 				"fraction": {NullAbility: true, OriginString: "unix_timestamp('" + epoch + "')",
 					Expr: call("unix_timestamp", function.UNIX_TIMESTAMP, 3, decimal, epochText, decimalSelector)},
 			}
@@ -690,13 +695,15 @@ func TestReconstructionPreservesLegacyExpressionsSQL(t *testing.T) {
 				t.Helper()
 				exec(fmt.Sprintf("insert into %s(id) values(%d)", table, id))
 				var ts, whole sql.NullInt64
-				var fraction sql.NullString
-				require.NoError(t, conn.QueryRowContext(ctx, "select ts,whole,fraction from "+table+" where id=?", id).Scan(&ts, &whole, &fraction))
+				var preFraction, fraction sql.NullString
+				require.NoError(t, conn.QueryRowContext(ctx, "select ts,whole,pre_fraction,fraction from "+table+" where id=?", id).Scan(&ts, &whole, &preFraction, &fraction))
 				require.Equal(t, sql.NullInt64{Valid: valid}, ts)
 				require.Equal(t, sql.NullInt64{Valid: valid}, whole)
 				if valid {
+					require.Equal(t, sql.NullString{Valid: true, String: "0.000000"}, preFraction)
 					require.Equal(t, sql.NullString{Valid: true, String: "0.000000"}, fraction)
 				} else {
+					require.Equal(t, sql.NullString{Valid: true, String: "18446744073709.051616"}, preFraction)
 					require.False(t, fraction.Valid)
 				}
 			}

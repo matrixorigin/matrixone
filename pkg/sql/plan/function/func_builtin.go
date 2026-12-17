@@ -2347,14 +2347,6 @@ func builtInUnixTimestampVarcharToFloat64(parameters []*vector.Vector, result ve
 }
 
 func builtInUnixTimestampVarcharToDecimal128(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
-	return executeUnixTimestampVarcharToDecimal128(parameters, result, proc, length, false)
-}
-
-func builtInUnixTimestampVarcharToDecimal128Legacy(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, _ *FunctionSelectList) error {
-	return executeUnixTimestampVarcharToDecimal128(parameters, result, proc, length, true)
-}
-
-func executeUnixTimestampVarcharToDecimal128(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, legacy bool) error {
 	p1 := vector.GenerateFunctionStrParameter(parameters[0])
 	rs := vector.MustFunctionResult[types.Decimal128](result)
 
@@ -2370,7 +2362,41 @@ func executeUnixTimestampVarcharToDecimal128(parameters []*vector.Vector, result
 		if err != nil {
 			return err
 		}
-		if err := rs.Append(val, ts == types.ZeroTimestamp || (legacy && val == (types.Decimal128{}))); err != nil {
+		if err := rs.Append(val, ts == types.ZeroTimestamp); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func builtInUnixTimestampVarcharToDecimal128Legacy(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, _ *FunctionSelectList) error {
+	p1 := vector.GenerateFunctionStrParameter(parameters[0])
+	rs := vector.MustFunctionResult[types.Decimal128](result)
+
+	epoch := types.UnixToTimestamp(0)
+	loc := proc.GetSessionInfo().TimeZone
+	var zero types.Decimal128
+	for i := uint64(0); i < uint64(length); i++ {
+		v, null := p1.GetStrValue(i)
+		if null {
+			if err := rs.Append(zero, true); err != nil {
+				return err
+			}
+			continue
+		}
+		ts := mustTimestamp(loc, string(v))
+		if ts == types.ZeroTimestamp || ts == epoch {
+			if err := rs.Append(zero, true); err != nil {
+				return err
+			}
+			continue
+		}
+		// Preserve v4.2.9's released slot-3 unsigned low-word conversion for
+		// already-persisted DEFAULT/CHECK/generated expressions so existing
+		// tables keep identical write and constraint behavior after upgrade.
+		// Fresh SQL binds overload slot 7 instead.
+		val := types.Decimal128{B0_63: uint64(int64(ts) - int64(epoch))}
+		if err := rs.Append(val, false); err != nil {
 			return err
 		}
 	}
