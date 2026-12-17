@@ -2323,7 +2323,12 @@ func doResolveTimeStamp(timeStamp string) (ts int64, err error) {
 	if err != nil {
 		return
 	}
-	ts = t.UTC().UnixNano()
+	utc := t.UTC()
+	if utc.Before(time.Unix(0, math.MinInt64)) || utc.After(time.Unix(0, math.MaxInt64)) {
+		err = moerr.NewInternalErrorNoCtxf("input timestamp %q is outside the range representable by UnixNano", timeStamp)
+		return
+	}
+	ts = utc.UnixNano()
 	return
 }
 
