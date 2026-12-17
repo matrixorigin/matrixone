@@ -67,6 +67,9 @@ type routineCallCaptureRuntime struct {
 	outputs []*vector.Vector
 	// closed is the groups CloseGroup named, in order.
 	closed []string
+	// sized is the result's allocated bytes when each call began: the
+	// runtime, not the executor, sizes it.
+	sized []int
 }
 
 func (r *routineCallCaptureRuntime) CloseGroup(language string, _ uint64, groupID string) {
@@ -79,8 +82,9 @@ type routineCallErrorRuntime struct{ err error }
 
 func (r *routineCallEmptySuccessRuntime) Language() string { return udf.LanguagePython }
 
-func (r *routineCallEmptySuccessRuntime) Execute(_ context.Context, _ *udf.Invocation, _ vector.FunctionResultWrapper, _ *mpool.MPool) error {
-	return nil
+// Execute sizes the result, as a runtime does, and writes no row.
+func (r *routineCallEmptySuccessRuntime) Execute(_ context.Context, invocation *udf.Invocation, result vector.FunctionResultWrapper, _ *mpool.MPool) error {
+	return result.PreExtendAndReset(invocation.Length)
 }
 
 func (r *routineCallErrorRuntime) Language() string { return udf.LanguagePython }
@@ -94,6 +98,15 @@ func (r *routineCallCaptureRuntime) Language() string { return udf.LanguagePytho
 func (r *routineCallCaptureRuntime) Execute(_ context.Context, invocation *udf.Invocation, result vector.FunctionResultWrapper, mp *mpool.MPool) error {
 	r.invocation = invocation
 	r.invocations = append(r.invocations, *invocation)
+	sized := 0
+	if v := result.GetResultVector(); v != nil {
+		sized = v.Allocated()
+	}
+	r.sized = append(r.sized, sized)
+	// As the remote runtime does once the call is admitted.
+	if err := result.PreExtendAndReset(invocation.Length); err != nil {
+		return err
+	}
 	output := result.(*vector.FunctionResult[int64])
 	input := invocation.Inputs[0]
 	values := vector.MustFixedColNoTypeCheck[int64](input)
@@ -231,6 +244,7 @@ func TestRoutineCallEvalOwnsSelectionAndStrictNullGuard(t *testing.T) {
 	result, err := evaluator.Eval(proc, []*batch.Batch{inputBatch}, boolSelection([]bool{true, true, true, false}))
 	require.NoError(t, err)
 	require.Equal(t, 2, runtime.invocation.Length, "only selected non-NULL rows reach the worker")
+	require.Equal(t, []int{0}, runtime.sized, "the call is not sized before the runtime admits it")
 	require.Equal(t, []int64{2, 0, 4, 0}, vector.MustFixedColNoTypeCheck[int64](result))
 	require.True(t, result.IsNull(1), "the skipped row is scattered back as NULL")
 	require.True(t, result.IsNull(3), "the masked row is scattered back as NULL")

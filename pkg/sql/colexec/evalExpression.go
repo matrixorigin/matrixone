@@ -1817,6 +1817,17 @@ func noRowsSelected(sel *bitmap.Bitmap, rowCount int) bool {
 	return sel != nil && selectedRowCount(sel, rowCount) == 0
 }
 
+// hasConstNull reports whether a strict call's arguments make every row
+// NULL.
+func hasConstNull(parameters []*vector.Vector) bool {
+	for _, p := range parameters {
+		if p.IsConstNull() {
+			return true
+		}
+	}
+	return false
+}
+
 func (expr *FunctionExpressionExecutor) makeNullResult(rowCount int) (*vector.Vector, error) {
 	expr.resetResultType(expr.resultVector)
 	if err := expr.resultVector.PreExtendAndReset(rowCount); err != nil {
@@ -1913,21 +1924,25 @@ func (expr *FunctionExpressionExecutor) evalSelectedRows(
 		expr.selectedParameterResults[i] = parameter
 	}
 
-	expr.resetResultType(expr.resultVector)
-	if err := expr.resultVector.PreExtendAndReset(rowCount); err != nil {
-		return nil, err
-	}
 	if expr.selectedResult == nil {
 		expr.selectedResult = vector.NewFunctionResultWrapper(expr.resultType, expr.m)
 	}
 	expr.resetResultType(expr.selectedResult)
-	if err := expr.selectedResult.PreExtendAndReset(selectedCount); err != nil {
-		return nil, err
+	if !expr.allocatesResult {
+		if err := expr.selectedResult.PreExtendAndReset(selectedCount); err != nil {
+			return nil, err
+		}
 	}
 	parameters := expr.selectedParameterResults
 	expr.publishArgumentIsBin(expr.selectedResult)
 	if err := expr.evalFn(
 		expr.semanticParameterVectors(parameters), expr.selectedResult, proc, selectedCount); err != nil {
+		return nil, err
+	}
+	// The full-length result is sized after the call: a call that waits
+	// for admission holds none of it.
+	expr.resetResultType(expr.resultVector)
+	if err := expr.resultVector.PreExtendAndReset(rowCount); err != nil {
 		return nil, err
 	}
 
@@ -2107,10 +2122,8 @@ func (expr *FunctionExpressionExecutor) Eval(proc *process.Process, batches []*b
 	}
 
 	if expr.strict && rowCount > 0 {
-		for _, p := range expr.parameterResults {
-			if p.IsConstNull() {
-				return expr.makeNullResult(rowCount)
-			}
+		if hasConstNull(expr.parameterResults) {
+			return expr.makeNullResult(rowCount)
 		}
 		if expr.skipNullRows {
 			rows, none, err := expr.removeNullRows(selectList, rowCount)
@@ -2255,6 +2268,7 @@ func (expr *FunctionExpressionExecutor) bindExecution(e function.Execution, err 
 	expr.detachFn = e.Detach
 	// SkipNullRows implies Strict.
 	expr.strict, expr.skipNullRows = e.Strict || e.SkipNullRows, e.SkipNullRows
+	expr.allocatesResult = e.AllocatesResult
 	return nil
 }
 

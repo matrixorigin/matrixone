@@ -123,7 +123,7 @@ type ClientConfig struct {
 	RequestTimeout       time.Duration `toml:"request-timeout"`
 	// MaxInflightResultBytes bounds the result bytes the CN's running remote
 	// calls hold together (default 2 GiB); a call that would exceed it waits
-	// within its deadline.
+	// within its deadline. It caps max-invocation-result-bytes.
 	MaxInflightResultBytes int64 `toml:"max-inflight-result-bytes"`
 	// Terminal limits cover both active and retained completion tombstones.
 	// They are reserved before an invocation is sent, so a long stream of

@@ -1607,6 +1607,10 @@ type Execution struct {
 	// its result is NULL (a STRICT routine whose runtime does not see NULLs).
 	// It implies Strict.
 	SkipNullRows bool
+	// AllocatesResult: Eval sizes its result itself, after any admission
+	// it waits for, so a waiting call holds no result memory. The executor
+	// does not size the result before the call.
+	AllocatesResult bool
 	// Detach, when set, hands the vector Output last returned to the caller,
 	// which then owns it; the callable makes a new one for its next call. It
 	// lets the executor give the output away without a copy.

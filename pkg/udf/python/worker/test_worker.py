@@ -5159,6 +5159,34 @@ class HandlerPoolTest(unittest.TestCase):
         for child in (d, e):
             child.close()
 
+    def test_an_evicted_child_counts_until_it_is_closed(self):
+        # P = 2, one account may hold 1.
+        pool, _, _ = self._pool(handler_slots=2, max_children=2)
+        a = self._take(pool, account=1, fingerprint="a")
+        self._give(pool, a)
+
+        def reap_timeout():
+            raise OSError("reap timed out")
+
+        a.close = reap_timeout
+        # a cannot be closed: it keeps its capacity, so b cannot start and
+        # gives its slot back.
+        with self.assertRaisesRegex(ValueError, "RESOURCE_EXHAUSTED: handler pool is full"):
+            self._take(pool, account=1, fingerprint="b")
+        self.assertIsNotNone(a.pid)
+        self.assertEqual(64, self._slots._value)
+        # Another account still has room: only the failed child's capacity is
+        # held.
+        c = self._take(pool, account=2, fingerprint="c")
+        self._give(pool, c, account=2)
+        # Once the maintenance thread closes a, its capacity is free.
+        del a.close
+        pool.maintain()
+        self.assertIsNone(a.pid)
+        b = self._take(pool, account=1, fingerprint="b")
+        self.assertEqual(1, pool.status()["retirements"]["eviction"])
+        b.close()
+
     def test_a_full_worker_does_not_evict(self):
         pool, _, _ = self._pool(handler_slots=1, max_children=2)
         self._slots = threading.BoundedSemaphore(1)
