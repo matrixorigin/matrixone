@@ -25,7 +25,9 @@ ordinary COPY checks the strictly assigned value under its source table
 locks. An equal value and unchanged inputs allow COPY to preserve the
 materialized value and its keys. A changed value requires recomputation
 of the affected column and its generated dependents. Invalid historical
-coefficients in affected columns still cause ordinary COPY to fail.
+coefficients in affected columns still cause ordinary COPY to fail. Converting
+a generated column to an ordinary column copies its stored values directly,
+including when the former expression would fail on reevaluation.
 
 ### Generated values and keys during shutdown upgrade
 
@@ -65,7 +67,9 @@ with a different offset for `4.0.6` exits fatally while 9 is incomplete.
 For a reported table, check the assignments and group the proposed values
 by affected primary and unique keys to identify collisions, accounting for
 nullable unique-key parts. An FK-referenced generated key that would change
-is rejected even when the child is empty. Rehearse on the stopped release
+is rejected even when the child is empty. This guard also rejects a
+referenced key that depends transitively on a generated column selected for
+recomputation when the planner cannot prove the key will stay unchanged. Rehearse on the stopped release
 backup, drop the dependent FK, correct the source data and child references,
 complete the upgrade, and re-add the FK against the repaired keys. A key that
 rounds to its existing value can retain its foreign key.
@@ -86,21 +90,28 @@ BIT input, or change the definition's required comparison scale on the
 source backup. Widening only the generated declaration cannot enlarge the
 intermediate. An unselected conditional arm retains lazy evaluation.
 
-Snapshot or PITR restore and CREATE TABLE CLONE check the raw source
-definition before publishing the cloned data. If its stored generated keys
+Snapshot and PITR restore, CREATE TABLE CLONE, CREATE DATABASE CLONE, and
+DATA BRANCH CREATE DATABASE check the raw source definition before publishing the cloned data. If its stored generated keys
 differ from their repaired assignment values, the destination is rebuilt
 inside the clone or restore transaction. A restored parent key that would
 change is rejected if it is referenced by an existing child or a child in
-the source restore scope, even if that child is empty. A key that rounds to
+the source clone or restore scope, even if that child is empty. A key that rounds to
 its already stored value can keep the reference. Cloning a parent into a
 standalone table creates no incoming FK reference to the new table and can
 repair the key. A range, duplicate-key or foreign-key error rolls back the
 whole operation, including tables already restored in the same transaction.
+A table-only snapshot or PITR restore also checks outgoing foreign keys
+against live parents before committing. A missing parent key fails the
+restore atomically when foreign key checks are enabled. A NULL in any
+component exempts the tuple under MATCH SIMPLE, and a parent can be in a
+different database.
 Verify new and former key lookups again after restarting the target.
 
 A manual ALTER COPY validates preserved generated DECIMAL values even when
 CLONE has normalized the expression metadata. Widening or redefining the
-generated column recomputes its values under the new declaration.
+generated column recomputes its values under the new declaration. Plan for
+an additional source-table scan under the COPY locks when preserved
+generated DECIMAL columns need validation.
 
 To roll back, stop every upgraded service, restore the full stopped backup
 and start v4.2.9 on the restored directory. This discards all writes made

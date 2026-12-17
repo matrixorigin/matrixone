@@ -948,7 +948,12 @@ type ResolvableFunctionReference struct {
 }
 
 func (node *ResolvableFunctionReference) Format(ctx *FmtCtx) {
+	// Special-identifier quoting is for column references. Built-in function
+	// names may need their bare keyword token to match the parser's grammar.
+	keyword := ctx.identifierIsKeyword
+	ctx.identifierIsKeyword = nil
 	node.FunctionReference.(*UnresolvedName).Format(ctx)
+	ctx.identifierIsKeyword = keyword
 }
 
 func FuncName2ResolvableFunctionReference(funcName *UnresolvedName) ResolvableFunctionReference {

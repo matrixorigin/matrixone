@@ -16,12 +16,16 @@ package plan
 
 import (
 	"context"
+	"strings"
 
 	"github.com/gogo/protobuf/proto"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 )
 
@@ -29,7 +33,7 @@ import (
 // schema. Untouched definitions use their original catalog coordinates.
 func finalizeAlterCopyGenerated(
 	cctx CompilerContext, old, target *TableDef, ids map[uint64]*ColDef,
-	fresh map[*plan.GeneratedCol]*tree.ColumnTableDef,
+	fresh map[string]*tree.ColumnTableDef,
 ) error {
 	ctx := cctx.GetContext()
 	positions := alterCopyGeneratedPositions(old, target, ids)
@@ -43,19 +47,27 @@ func finalizeAlterCopyGenerated(
 		if col.GeneratedCol == nil {
 			continue
 		}
-		if spec := fresh[col.GeneratedCol]; spec != nil {
-			bound, err := buildGeneratedExpr(spec, col.Typ, target.Cols, cctx.GetProcess())
+		if spec := fresh[col.Name]; spec != nil {
+			bound, err := buildGeneratedExpr(spec, col.Typ, target.Cols, ctx)
 			if err != nil {
 				return err
 			}
 			col.GeneratedCol = bound
 			continue
 		}
+		if col.GeneratedCol.Expr == nil {
+			return moerr.NewInternalErrorf(ctx, "missing fresh generated column specification for %s", col.Name)
+		}
 		src := sources[i]
 		if src.GetGeneratedCol().GetExpr() == nil {
 			return moerr.NewInternalErrorf(ctx, "missing original generated column %s", col.Name)
 		}
 		gen := DeepCopyGeneratedCol(src.GeneratedCol)
+		var err error
+		gen.OriginString, err = generatedColumnOrigin(ctx, src, old.Cols)
+		if err != nil {
+			return err
+		}
 		retyped := false
 		if err := visitGeneratedColumnRefs(gen.Expr, func(ref *plan.ColRef, _ *Expr) error {
 			pos := ref.ColPos
@@ -69,7 +81,6 @@ func finalizeAlterCopyGenerated(
 			return err
 		}
 		if retyped {
-			var err error
 			gen.Expr, _, err = rebindAlterCopyGeneratedExpr(ctx, gen.Expr, target.Cols)
 			if err != nil {
 				return err
@@ -122,9 +133,28 @@ func alterCopyGeneratedPositions(old, target *TableDef, ids map[uint64]*ColDef) 
 	return positions
 }
 
+// Rebind a changed tree using the original argument types to identify the
+// DECIMAL coercions. A widened operand can make its old exact cast lossy.
 func rebindAlterCopyGeneratedExpr(ctx context.Context, expr *Expr, cols []*ColDef) (*Expr, bool, error) {
+	return rebindAlterCopyGeneratedNode(ctx, expr, cols, false)
+}
+
+func rebindAlterCopyGeneratedNode(ctx context.Context, expr *Expr, cols []*ColDef, operand bool) (*Expr, bool, error) {
+	if operand {
+		if source := catalogExactCastSource(expr); source != nil {
+			rebound, changed, err := rebindAlterCopyGeneratedNode(ctx, source, cols, false)
+			if changed || err != nil {
+				return rebound, changed, err
+			}
+			return expr, false, nil
+		}
+	}
 	if ref := expr.GetCol(); ref != nil {
 		typ := cols[ref.ColPos].Typ
+		if isSetPlanType(&typ) && expr.Typ.Id == typ.Id && !isSetPlanType(&expr.Typ) {
+			// The numeric binder deliberately exposes SET as a raw bitmap.
+			typ.Enumvalues, typ.EnumEncoding, typ.EnumCollation = "", 0, 0
+		}
 		if proto.Equal(&expr.Typ, &typ) {
 			return expr, false, nil
 		}
@@ -132,14 +162,19 @@ func rebindAlterCopyGeneratedExpr(ctx context.Context, expr *Expr, cols []*ColDe
 		updated.Typ = typ
 		return &updated, true, nil
 	}
-	args := expr.GetF().GetArgs()
-	if list := expr.GetList(); list != nil {
+	list, fn := expr.GetList(), expr.GetF()
+	if list == nil && fn == nil {
+		return expr, false, nil
+	}
+	args := fn.GetArgs()
+	if list != nil {
 		args = list.List
 	}
+	cast := fn != nil && catalogCastFunction(fn.Func.ObjName)
 	rebound := make([]*Expr, len(args))
 	changed := false
 	for i, arg := range args {
-		item, updated, err := rebindAlterCopyGeneratedExpr(ctx, arg, cols)
+		item, updated, err := rebindAlterCopyGeneratedNode(ctx, arg, cols, !cast && (fn != nil || operand))
 		if err != nil {
 			return nil, false, err
 		}
@@ -148,19 +183,49 @@ func rebindAlterCopyGeneratedExpr(ctx context.Context, expr *Expr, cols []*ColDe
 	if !changed {
 		return expr, false, nil
 	}
-	if list := expr.GetList(); list != nil {
+	if list != nil {
+		if operand {
+			for i, arg := range rebound {
+				if arg == args[i] {
+					rebound[i] = catalogBinderOperand(DeepCopyExpr(arg))
+				}
+			}
+		}
 		updated, newList := *expr, *list
 		newList.List = rebound
 		updated.Expr = &plan.Expr_List{List: &newList}
 		return &updated, true, nil
 	}
-	fn := expr.GetF()
 	var updated *Expr
 	var err error
-	if fn.Func.ObjName == "cast" || fn.Func.ObjName == "cast_strict" {
-		updated, err = rebindCatalogCast(ctx, expr, fn, rebound)
-	} else {
-		updated, err = rebindCatalogFunction(ctx, expr, fn, rebound)
+	switch fn.Func.ObjName {
+	case moEnumCastIndexToValueFun, moSetCastIndexToValueFun:
+		if !validMySQLSpecialDisplayCall(fn) || !isEnumOrSetPlanType(&rebound[1].Typ) {
+			return nil, false, moerr.NewNotSupported(ctx, "changing a generated column's ENUM or SET display operand")
+		}
+		updated, err = makeEnumOrSetDisplayValue(ctx, rebound[1])
+	case moEnumCastValueToIndexFun, moEnumCastIndexValueToIndexFun,
+		moSetCastValueToIndexFun, moSetCastIndexValueToIndexFun:
+		// These wrappers encode an assignment domain. Rebuild any embedded
+		// source-domain arguments while keeping the assignment domain.
+		if !isEnumOrSetPlanType(&expr.Typ) || len(rebound) < 2 ||
+			fn.Args[0].GetLit().GetSval() != expr.Typ.Enumvalues {
+			return nil, false, moerr.NewNotSupported(ctx, "changing a generated column's ENUM or SET conversion operand")
+		}
+		updated, err = makePlan2AssignmentCastExpr(ctx, DeepCopyExpr(rebound[1]), expr.Typ)
+	default:
+		if cast {
+			updated, err = rebindCatalogCast(ctx, expr, fn, rebound)
+		} else {
+			for i, arg := range rebound {
+				if arg == args[i] {
+					rebound[i] = catalogBinderOperand(DeepCopyExpr(arg))
+				} else {
+					rebound[i] = DeepCopyExpr(arg)
+				}
+			}
+			updated, err = bindCatalogFunction(ctx, expr, fn, rebound)
+		}
 	}
 	return updated, true, err
 }
@@ -295,6 +360,148 @@ func alterCopyPreservedGeneratedColumns(old, target *TableDef, alterCtx *AlterTa
 	return result
 }
 
+// A contextual keyword that already parses as a column never needed
+// recovery. Checking this independently of the whole expression avoids
+// comparing released decimal coercions against today's binder.
+func generatedKeywordIsBareColumn(ctx context.Context, word string) bool {
+	stmt, err := mysql.ParseOne(ctx, "SELECT "+word, 1)
+	if err != nil {
+		return false
+	}
+	defer stmt.Free()
+	selectStmt, ok := stmt.(*tree.Select)
+	if !ok {
+		return false
+	}
+	clause, ok := selectStmt.Select.(*tree.SelectClause)
+	if !ok || len(clause.Exprs) != 1 {
+		return false
+	}
+	ref, ok := clause.Exprs[0].Expr.(*tree.UnresolvedName)
+	return ok && ref.NumParts == 1 && sqlcompat.EqualFold(ref.ColName(), word)
+}
+
+// generatedColumnOrigin repairs older formatter output only when the bound
+// tree references a keyword. Verify the recovered spelling against the bound
+// expression so a literal NULL (even next to a column named NULL) stays literal.
+func generatedColumnOrigin(ctx context.Context, col *ColDef, cols []*ColDef) (string, error) {
+	gen := col.GeneratedCol
+	origin := gen.OriginString
+	names := make(map[string]string)
+	if err := visitGeneratedColumnRefs(gen.Expr, func(ref *plan.ColRef, _ *Expr) error {
+		if ref.RelPos != 0 || ref.ColPos < 0 || int(ref.ColPos) >= len(cols) {
+			return moerr.NewInternalError(ctx, "invalid generated column reference")
+		}
+		name := cols[ref.ColPos].GetOriginCaseName()
+		if mysql.IsKeyword(name) {
+			names[sqlcompat.ToLower(name)] = name
+		}
+		return nil
+	}); err != nil {
+		return "", err
+	}
+	if len(names) == 0 {
+		return origin, nil
+	}
+	type keywordToken struct {
+		start, end int
+		quoted     string
+	}
+	var tokens []keywordToken
+	bareColumns := make(map[string]bool)
+	scanner := mysql.NewScanner(dialect.MYSQL, origin)
+	defer mysql.PutScanner(scanner)
+	for {
+		kind, word := scanner.ScanWithComments()
+		if kind <= 0 || kind == mysql.LEX_ERROR {
+			break
+		}
+		key := sqlcompat.ToLower(word)
+		if name, ok := names[key]; ok {
+			start := scanner.Pos - len(word)
+			if start < scanner.PrePos || origin[start:scanner.Pos] != word {
+				// Quoted identifiers and strings end at their closing delimiter.
+				continue
+			}
+			bare, known := bareColumns[key]
+			if !known {
+				bare = generatedKeywordIsBareColumn(ctx, word)
+				bareColumns[key] = bare
+			}
+			if !bare {
+				tokens = append(tokens, keywordToken{start, scanner.Pos, sqlquote.Ident(name)})
+			}
+		}
+	}
+	if len(tokens) == 0 {
+		return origin, nil
+	}
+	positions := make([]int32, len(cols))
+	for i := range positions {
+		positions[i] = int32(i)
+	}
+	expected, _, normalizeErr := normalizeCatalogColumnExpr(ctx, gen.Expr)
+	matches := func(candidate string) bool {
+		stmt, err := mysql.ParseOne(ctx, "CREATE TABLE g (g INT AS ("+candidate+"))", 1)
+		if err != nil {
+			return false
+		}
+		defer stmt.Free()
+		create, ok := stmt.(*tree.CreateTable)
+		if !ok || len(create.Defs) != 1 {
+			return false
+		}
+		spec, ok := create.Defs[0].(*tree.ColumnTableDef)
+		if !ok {
+			return false
+		}
+		spec.Name = tree.NewUnresolvedColName(col.Name)
+		bound, err := buildGeneratedExpr(spec, col.Typ, cols, ctx)
+		if err != nil || bound == nil {
+			return false
+		}
+		if alterCopyGeneratedExprEqual(gen.Expr, bound.Expr, positions) {
+			return true
+		}
+		if normalizeErr != nil {
+			return false
+		}
+		normalized, _, err := normalizeCatalogColumnExpr(ctx, bound.Expr)
+		return err == nil && alterCopyGeneratedExprEqual(expected, normalized, positions)
+	}
+	if matches(origin) {
+		return origin, nil
+	}
+	render := func(quoted func(int) bool) string {
+		var sql strings.Builder
+		start := 0
+		for i, tok := range tokens {
+			if quoted(i) {
+				sql.WriteString(origin[start:tok.start])
+				sql.WriteString(tok.quoted)
+				start = tok.end
+			}
+		}
+		sql.WriteString(origin[start:])
+		return sql.String()
+	}
+	candidate := render(func(int) bool { return true })
+	if matches(candidate) {
+		return candidate, nil
+	}
+	// Ambiguous keyword occurrences can include both syntax and identifiers.
+	// Bound recovery work for legacy text; fresh origins need no search.
+	if len(tokens) <= 8 {
+		for mask := 1; mask < (1<<len(tokens))-1; mask++ {
+			candidate := render(func(i int) bool { return mask&(1<<i) != 0 })
+			if matches(candidate) {
+				return candidate, nil
+			}
+		}
+	}
+	return "", moerr.NewNotSupportedf(ctx, "cannot reconstruct the generated expression for column %s", col.Name)
+}
+
 // inheritGeneratedColumn remaps catalog positions to the CREATE skeleton's
 // column order. The display string stays available for SHOW CREATE.
 func inheritGeneratedColumn(ctx context.Context, source, target []*ColDef, name string) (*plan.GeneratedCol, error) {
@@ -303,6 +510,11 @@ func inheritGeneratedColumn(ctx context.Context, source, target []*ColDef, name 
 		return nil, nil
 	}
 	gen := DeepCopyGeneratedCol(col.GeneratedCol)
+	var err error
+	gen.OriginString, err = generatedColumnOrigin(ctx, col, source)
+	if err != nil {
+		return nil, err
+	}
 	positions := make(map[string]int32, len(target))
 	for pos, col := range target {
 		positions[col.Name] = int32(pos)

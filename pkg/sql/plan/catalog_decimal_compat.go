@@ -570,7 +570,11 @@ func rebindCatalogFunction(ctx context.Context, expr *plan.Expr, fn *plan.Functi
 	for i, arg := range args {
 		rebindArgs[i] = catalogBinderOperand(DeepCopyExpr(arg))
 	}
-	rebound, err := BindFuncExprImplByPlanExpr(ctx, fn.Func.ObjName, rebindArgs)
+	return bindCatalogFunction(ctx, expr, fn, rebindArgs)
+}
+
+func bindCatalogFunction(ctx context.Context, expr *plan.Expr, fn *plan.Function, args []*plan.Expr) (*plan.Expr, error) {
+	rebound, err := BindFuncExprImplByPlanExpr(ctx, fn.Func.ObjName, args)
 	if err != nil {
 		return nil, err
 	}

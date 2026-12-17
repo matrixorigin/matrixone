@@ -117,6 +117,28 @@ func TestAlterCopyGeneratedFinalSchema(t *testing.T) {
 			"change d d decimal(12,4)", "g", "2.25", map[string]string{"d": "1.2500"}, false},
 		{"decimal carrier", "id int primary key, d decimal(10,2), g decimal(20,2) as (d+1) stored",
 			"change d d decimal(24,4)", "g", "2.25", map[string]string{"d": "1.2500"}, false},
+		{"decimal widened implicit sum", "id int primary key, d decimal(10,2), g decimal(20,4) as (d+1) stored, unique key uk(g)",
+			"change d d decimal(12,4)", "g", "2.2567", map[string]string{"d": "1.2567"}, false},
+		{"decimal widened greatest", "id int primary key, d decimal(4,1), e decimal(8,2), g decimal(12,4) as (greatest(d,e)) stored, unique key uk(g)",
+			"change d d decimal(10,4)", "g", "1.2341", map[string]string{"d": "1.2341", "e": "0"}, false},
+		{"decimal widened mixed carrier", "id int primary key, d decimal(4,1), e decimal(8,2), g decimal(24,4) as (d+e) stored",
+			"change d d decimal(20,4)", "g", "1.2342", map[string]string{"d": "1.2342", "e": "0"}, false},
+		{"decimal widened comparison", "id int primary key, d decimal(4,1), e decimal(8,2), g bool as (d>e) stored",
+			"change d d decimal(10,4)", "g", "true", map[string]string{"d": "1.2341", "e": "1.23"}, false},
+		{"time widened implicit sum", "id int primary key, tm time(1), g decimal(20,4) as (tm+1) stored",
+			"change tm tm time(4)", "g", "2.2341", map[string]string{"tm": "00:00:01.2341"}, false},
+		{"datetime widened implicit sum", "id int primary key, tm datetime(1), g decimal(24,4) as (tm+1) stored",
+			"change tm tm datetime(4)", "g", "20240101000002.2341", map[string]string{"tm": "2024-01-01 00:00:01.2341"}, false},
+		{"modify and rename", "id int primary key, a int, b int, g int as (a) stored",
+			"modify g int as (b) stored, rename column g to g2", "g2", "100", map[string]string{"a": "1", "b": "100"}, false},
+		{"change type and rename", "id int primary key, a int, b int, g int as (a) stored",
+			"modify g bigint as (b) stored, rename column g to g2", "g2", "100", map[string]string{"a": "1", "b": "100"}, false},
+		{"modify and drop default", "id int primary key, a int, b int, g int as (a) stored",
+			"modify g int as (b) stored, alter column g drop default", "g", "100", map[string]string{"a": "1", "b": "100"}, false},
+		{"modify and set visibility", "id int primary key, a int, b int, g int as (a) stored",
+			"modify g int as (b) stored, alter column g set invisible", "g", "100", map[string]string{"a": "1", "b": "100"}, false},
+		{"add and rename", "id int primary key, a int, b int",
+			"add g int as (b) stored, rename column g to g2", "g2", "100", map[string]string{"a": "1", "b": "100"}, false},
 		{"explicit cast", "id int primary key, d decimal(10,2), g decimal(20,4) as (cast(d as decimal(10,2))+1) stored",
 			"change d d decimal(24,4)", "g", "2.2500", map[string]string{"d": "1.2467"}, false},
 		{"forward ref after dropping composite PK", "a int, b int, primary key(a,b)",
@@ -169,6 +191,156 @@ func TestAlterCopyGeneratedFinalSchema(t *testing.T) {
 				}
 			}
 			t.Fatal("missing CREATE SQL catalog property")
+		})
+	}
+}
+
+func TestAlterCopyGeneratedExprEqualWithIdenticalOrigin(t *testing.T) {
+	src := &pb.GeneratedCol{OriginString: "a", Expr: MakePlan2Int64ConstExprWithType(1)}
+	dst := &pb.GeneratedCol{OriginString: "a", Expr: MakePlan2Int64ConstExprWithType(2)}
+	require.Equal(t, src.OriginString, dst.OriginString)
+	require.False(t, alterCopyGeneratedExprEqual(src.Expr, dst.Expr, nil))
+	require.True(t, alterCopyGeneratedExprEqual(src.Expr, DeepCopyExpr(src.Expr), nil))
+}
+
+func TestGeneratedKeywordOriginRecovery(t *testing.T) {
+	for _, tc := range []struct{ expression, legacy, want string }{
+		{"`NULL`", "NULL", "`NULL`"},
+		{"NULL", "null", "null"},
+		{"ifnull(`NULL`, NULL)", "ifnull(NULL, null)", "ifnull(`NULL`, null)"},
+		{"`SELECT`", "SELECT", "`SELECT`"},
+		{"`MiX``ed Name`+`ORDER`", "", "(`MiX``ed Name` + `ORDER`)"},
+	} {
+		t.Run(tc.expression, func(t *testing.T) {
+			opt := NewMockOptimizer(true)
+			p, err := runOneStmt(opt, t, "create table t (id int primary key, `NULL` int, `SELECT` int, `ORDER` int, `MiX``ed Name` int, g int as ("+tc.expression+") stored)")
+			require.NoError(t, err)
+			def := p.GetDdl().GetCreateTable().TableDef
+			col := FindColumn(def.Cols, "g")
+			require.Equal(t, tc.want, col.GeneratedCol.OriginString)
+			if tc.legacy != "" {
+				col.GeneratedCol.OriginString = tc.legacy
+			}
+			gen, err := inheritGeneratedColumn(t.Context(), def.Cols, def.Cols, "g")
+			require.NoError(t, err)
+			require.Equal(t, tc.want, gen.OriginString)
+		})
+	}
+}
+
+func TestGeneratedKeywordOriginKeepsContextualColumn(t *testing.T) {
+	// ID is emitted as an identifier token. KEY_BLOCK_SIZE is a contextual
+	// keyword that is also accepted as an unquoted column reference.
+	for _, name := range []string{"id", "key_block_size"} {
+		t.Run(name, func(t *testing.T) {
+			opt := NewMockOptimizer(true)
+			sql := "create table t (`" + name + "` int, g decimal(4,2) as (case when `" +
+				name + "`=1 then cast(0x01 as decimal(4,2)) else cast(1 as decimal(4,2)) end) stored)"
+			p, err := runOneStmt(opt, t, sql)
+			require.NoError(t, err)
+			def := p.GetDdl().GetCreateTable().TableDef
+			col := FindColumn(def.Cols, "g")
+			origin := "case when " + name + " = 1 then cast(0x01 as decimal(4,2)) else cast(1 as decimal(4,2)) end"
+			col.GeneratedCol.OriginString = origin
+			// The stored typing can differ from the current binding.
+			col.GeneratedCol.Expr.Typ.NotNullable = !col.GeneratedCol.Expr.Typ.NotNullable
+			gen, err := inheritGeneratedColumn(t.Context(), def.Cols, def.Cols, "g")
+			require.NoError(t, err)
+			require.Equal(t, origin, gen.OriginString)
+			require.Equal(t, col.GeneratedCol.Expr, gen.Expr)
+		})
+	}
+}
+
+func TestInplaceModifyColumnPositionKeepsUniqueSlots(t *testing.T) {
+	for _, tc := range []struct {
+		columns, position string
+		want              int
+	}{
+		{"v varchar(10), id int primary key", "first", 0},
+		{"id int primary key, v varchar(10)", "after id", 1},
+	} {
+		t.Run(tc.position, func(t *testing.T) {
+			opt := NewMockOptimizer(true)
+			p, err := runOneStmt(opt, t, "create table t ("+tc.columns+")")
+			require.NoError(t, err)
+			src := p.GetDdl().GetCreateTable().TableDef
+			for i, col := range src.Cols {
+				col.ColId, col.Seqnum = uint64(i+1), uint32(i+1)
+			}
+			cc := opt.CurrentContext().(*MockCompilerContext)
+			cc.tables["t"] = src
+			cc.objects["t"] = &ObjectRef{ObjName: "t"}
+			p, err = runOneStmt(opt, t, "alter table t modify column v varchar(20) "+tc.position+", algorithm=inplace")
+			require.NoError(t, err)
+			cols := p.GetDdl().GetAlterTable().CopyTableDef.Cols
+			require.Len(t, cols, len(src.Cols))
+			require.Equal(t, "v", cols[tc.want].Name)
+			require.EqualValues(t, 20, cols[tc.want].Typ.Width)
+			names, ids, seqnums := make(map[string]bool), make(map[uint64]bool), make(map[uint32]bool)
+			for _, col := range cols {
+				require.False(t, names[col.Name])
+				require.False(t, ids[col.ColId])
+				require.False(t, seqnums[col.Seqnum])
+				names[col.Name], ids[col.ColId], seqnums[col.Seqnum] = true, true, true
+				original := FindColumn(src.Cols, col.Name)
+				require.NotNil(t, original)
+				require.Equal(t, original.ColId, col.ColId)
+				require.Equal(t, original.Seqnum, col.Seqnum)
+			}
+		})
+	}
+}
+
+func TestCatalogCreateForeignKeyColumnsUsesDeclaredOrder(t *testing.T) {
+	def := &TableDef{
+		Cols: []*ColDef{{Name: "id"}, {Name: "pid1"}, {Name: "pid2"}},
+		Fkeys: []*pb.ForeignKeyDef{
+			{Name: "single", Cols: []uint64{0}},
+			{Name: "composite", Cols: []uint64{0, 0}, ForeignCols: []uint64{41, 42}},
+		},
+	}
+	render, err := catalogCreateForeignKeyColumns(t.Context(), def, []*pb.FkColName{
+		{Cols: []string{"pid1"}}, {Cols: []string{"pid2", "pid1"}},
+	})
+	require.NoError(t, err)
+	require.Equal(t, []uint64{1}, render.Fkeys[0].Cols)
+	require.Equal(t, []uint64{2, 1}, render.Fkeys[1].Cols)
+	require.Equal(t, []uint64{41, 42}, render.Fkeys[1].ForeignCols)
+	require.Equal(t, []uint64{0, 0}, def.Fkeys[1].Cols)
+	require.Zero(t, def.Cols[2].ColId)
+}
+
+func TestAlterCopyGeneratedSpecialDisplayDomain(t *testing.T) {
+	for _, kind := range []string{"enum", "set"} {
+		t.Run(kind, func(t *testing.T) {
+			opt := NewMockOptimizer(true)
+			p, err := runOneStmt(opt, t, "create table t (id int primary key, v "+kind+"('red','blue'), g varchar(12) as (v) stored, g2 varchar(13) as (concat(g,'!')) stored)")
+			require.NoError(t, err)
+			src := p.GetDdl().GetCreateTable().TableDef
+			for i, col := range src.Cols {
+				col.ColId, col.Seqnum = uint64(i+1), uint32(i+1)
+			}
+			cc := opt.CurrentContext().(*MockCompilerContext)
+			cc.tables["t"] = src
+			cc.objects["t"] = &ObjectRef{ObjName: "t"}
+			p, err = runOneStmt(opt, t, "alter table t change v v "+kind+"('blue','red'), algorithm=copy")
+			require.NoError(t, err)
+			alter := p.GetDdl().GetAlterTable()
+			target := alter.CopyTableDef
+			var got *Expr
+			require.NoError(t, visitPlanExprTree(FindColumn(target.Cols, "g").GeneratedCol.Expr, func(expr *Expr) error {
+				if validMySQLSpecialDisplayCall(expr.GetF()) {
+					got = expr
+				}
+				return nil
+			}))
+			require.NotNil(t, got)
+			require.Equal(t, FindColumn(target.Cols, "v").Typ.Enumvalues, got.GetF().Args[0].GetLit().GetSval())
+			require.NotEqual(t, FindColumn(src.Cols, "v").Typ.Enumvalues, got.GetF().Args[0].GetLit().GetSval())
+			preserved := AlterCopyPreservedGeneratedColumns(alter, nil)
+			require.False(t, preserved["g"])
+			require.False(t, preserved["g2"])
 		})
 	}
 }

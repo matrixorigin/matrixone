@@ -245,7 +245,7 @@ func BuildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, recompute 
 
 	const unsupportedErrorFmt = "unsupported alter option in copy mode: %s"
 
-	freshGenerated := make(map[*plan.GeneratedCol]*tree.ColumnTableDef)
+	freshGenerated := make(map[string]*tree.ColumnTableDef)
 	for _, spec := range validAlterSpecs {
 		var columnSpec *tree.ColumnTableDef
 		switch option := spec.(type) {
@@ -263,6 +263,7 @@ func BuildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, recompute 
 			switch option.Typ {
 			case tree.AlterTableDropColumn:
 				err = DropColumn(cctx, alterTablePlan, string(option.Name), alterTableCtx)
+				delete(freshGenerated, string(option.Name))
 			case tree.AlterTableDropPrimaryKey:
 				err = DropPrimaryKey(cctx, alterTablePlan, alterTableCtx)
 			default:
@@ -278,9 +279,15 @@ func BuildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, recompute 
 			columnSpec = option.NewColumn
 		case *tree.AlterTableChangeColumnClause:
 			err = ChangeColumn(cctx, alterTablePlan, option, alterTableCtx)
+			delete(freshGenerated, option.OldColumnName.ColName())
 			columnSpec = option.NewColumn
 		case *tree.AlterTableRenameColumnClause:
 			err = RenameColumn(cctx, alterTablePlan, option, alterTableCtx)
+			oldName := option.OldColumnName.ColName()
+			if fresh := freshGenerated[oldName]; fresh != nil {
+				delete(freshGenerated, oldName)
+				freshGenerated[option.NewColumnName.ColName()] = fresh
+			}
 		case *tree.AlterTableAlterColumnClause:
 			// Changing a default does not change values already stored in the table.
 			err = alterColumn(cctx, alterTablePlan, option)
@@ -300,8 +307,10 @@ func BuildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, recompute 
 		}
 		if columnSpec != nil {
 			col := FindColumn(copyTableDef.Cols, columnSpec.Name.ColName())
-			if gen := col.GetGeneratedCol(); gen != nil {
-				freshGenerated[gen] = columnSpec
+			if col.GetGeneratedCol() != nil {
+				freshGenerated[col.Name] = columnSpec
+			} else {
+				delete(freshGenerated, columnSpec.Name.ColName())
 			}
 		}
 	}

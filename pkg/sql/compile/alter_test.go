@@ -47,6 +47,7 @@ import (
 	plan2 "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/pb/txn"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
@@ -836,7 +837,7 @@ func TestCloneRepairUsesSnapshotIndexVisibility(t *testing.T) {
 	wantWrite := "update mo_catalog.mo_indexes set is_visible = 0 where table_id = 31 and name = 'hidden_key'"
 	spy := &alterCopyInsertSpyExecutor{results: map[string]executor.Result{wantRead: result.GetResult()}}
 	c := newAlterCopyPrecheckCompile(t, ctrl, spy)
-	names, err := c.invisibleIndexNames(17, snapshot)
+	names, err := c.invisibleIndexNames(17, snapshot, int32(snapshot.Tenant.TenantID))
 	require.NoError(t, err)
 	require.Equal(t, []string{"hidden_key"}, names)
 	require.NoError(t, c.setInvisibleIndexes(31, names))
@@ -2727,4 +2728,74 @@ func TestPluginCdcCopyReplacementScope(t *testing.T) {
 	require.False(t, ctx.isCopyReplacement("db", "t", 20), "nested REINDEX has its own scope")
 	ctx.scope = nil
 	require.False(t, ctx.isCopyReplacement("db", "t", 20))
+}
+
+func TestRestoredTableForeignKeyCheckSQL(t *testing.T) {
+	child := &plan2.TableDef{Cols: []*plan2.ColDef{{ColId: 3, OriginName: "Local B"}, {ColId: 4, OriginName: "a"}}}
+	parent := &plan2.TableDef{Cols: []*plan2.ColDef{{ColId: 10, OriginName: "remote_a"}, {ColId: 11, OriginName: "remote_b"}}}
+	fk := &plan2.ForeignKeyDef{Cols: []uint64{3, 4}, ForeignCols: []uint64{11, 10}}
+	sql, err := restoredTableForeignKeyCheckSQL(t.Context(), "child_db", "c", "parent_db", "p", child, parent, fk)
+	require.NoError(t, err)
+	require.Equal(t,
+		"SELECT 1 FROM `child_db`.`c` AS c WHERE c.`Local B` IS NOT NULL AND c.`a` IS NOT NULL"+
+			" AND NOT EXISTS (SELECT 1 FROM `parent_db`.`p` AS p WHERE p.`remote_b` = c.`Local B` AND p.`remote_a` = c.`a`) LIMIT 1", sql)
+	fk.ForeignCols[1] = 99
+	_, err = restoredTableForeignKeyCheckSQL(t.Context(), "child_db", "c", "parent_db", "p", child, parent, fk)
+	require.Error(t, err)
+}
+
+func TestCloneSourceCatalogAccount(t *testing.T) {
+	clone := &plan2.CloneTable{}
+	require.EqualValues(t, NoAccountId, cloneSourceCatalogAccount(clone))
+	clone.ScanSnapshot = &plan2.Snapshot{Tenant: &plan2.SnapshotTenant{TenantID: 23}}
+	require.EqualValues(t, 23, cloneSourceCatalogAccount(clone))
+	clone.SrcObjDef = &plan2.ObjectRef{PubInfo: &plan2.PubInfo{TenantId: 17}}
+	require.EqualValues(t, 17, cloneSourceCatalogAccount(clone))
+}
+
+func TestCloneIncomingGeneratedForeignKeysByScope(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		level   tree.CloneLevelType
+		childDB string
+		reject  bool
+	}{
+		{"standalone", tree.NormalCloneLevelTable, "src", false},
+		{"database live child", tree.NormalCloneLevelDatabase, "src", true},
+		{"database child outside scope", tree.NormalCloneLevelDatabase, "other_db", false},
+		{"account cross-database child", tree.NormalCloneLevelAccount, "other_db", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			c := newAlterCopyPrecheckCompile(t, ctrl, &alterCopyInsertSpyExecutor{})
+			c.proc.Ctx = context.WithValue(c.proc.Ctx, tree.CloneLevelCtxKey{}, tc.level)
+			source := &plan2.TableDef{TblId: 10, Name: "p", DbName: "src", RefChildTbls: []uint64{20}, Cols: []*plan2.ColDef{
+				{ColId: 7, Name: "g", GeneratedCol: &plan2.GeneratedCol{Expr: plan.MakePlan2Int64ConstExprWithType(1)}},
+			}}
+			clone := &plan2.CloneTable{SrcTableDef: source, ScanSnapshot: &plan2.Snapshot{Tenant: &plan2.SnapshotTenant{TenantID: 23}}}
+			alter := &plan2.AlterTable{TableDef: source, CopyTableDef: plan.DeepCopyTableDef(source, true),
+				ChangeTblColIdMap: map[uint64]*plan2.ColDef{7: {Name: "g"}}}
+			if tc.level != tree.NormalCloneLevelTable {
+				child := mock_frontend.NewMockRelation(ctrl)
+				c.e.(*mock_frontend.MockEngine).EXPECT().GetRelationById(gomock.Any(), c.proc.GetTxnOperator(), uint64(20)).
+					DoAndReturn(func(ctx context.Context, _ client.TxnOperator, _ uint64) (string, string, engine.Relation, error) {
+						account, err := defines.GetAccountId(ctx)
+						require.NoError(t, err)
+						require.EqualValues(t, 23, account)
+						return tc.childDB, "c", child, nil
+					})
+				if tc.reject {
+					child.EXPECT().GetTableDef(gomock.Any()).Return(&plan2.TableDef{
+						Fkeys: []*plan2.ForeignKeyDef{{Name: "fk", ForeignTbl: 10, ForeignCols: []uint64{7}}},
+					})
+				}
+			}
+			err := c.checkRestoreGeneratedForeignKeys(clone, alter, map[string]bool{"g": true})
+			if tc.reject {
+				require.True(t, moerr.IsMoErrCode(err, moerr.ErrForeignKeyColumnCannotChangeChild), "%v", err)
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
 }

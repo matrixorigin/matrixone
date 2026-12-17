@@ -393,4 +393,226 @@ select * from t42_churn where id between 1 and 5 order by id;
 3  ¦  3  ¦  6  ¦  9  𝄀
 4  ¦  7  ¦  8  ¦  15  𝄀
 5  ¦  5  ¦  15  ¦  20
+create table t_ip_first(v varchar(10), id int primary key);
+insert into t_ip_first values ('before', 1);
+alter table t_ip_first modify column v varchar(20) first, algorithm=inplace;
+insert into t_ip_first values ('after first width', 2);
+select v, id from t_ip_first order by id;
+➤ v[12,-1,0]  ¦  id[4,32,0]  𝄀
+before  ¦  1  𝄀
+after first width  ¦  2
+select column_name, column_type from information_schema.columns where table_schema=database() and table_name='t_ip_first' order by ordinal_position;
+➤ column_name[12,-1,0]  ¦  column_type[12,-1,0]  𝄀
+v  ¦  VARCHAR(20)  𝄀
+id  ¦  INT(32)
+create table t_ip_after(id int primary key, v varchar(10));
+insert into t_ip_after values (1, 'before');
+alter table t_ip_after modify column v varchar(20) after id, algorithm=inplace;
+update t_ip_after set v='after predecessor' where id=1;
+select id, v from t_ip_after;
+➤ id[4,32,0]  ¦  v[12,-1,0]  𝄀
+1  ¦  after predecessor
+select column_name, column_type from information_schema.columns where table_schema=database() and table_name='t_ip_after' order by ordinal_position;
+➤ column_name[12,-1,0]  ¦  column_type[12,-1,0]  𝄀
+id  ¦  INT(32)  𝄀
+v  ¦  VARCHAR(20)
+create table t_scale_sum(id int primary key, d decimal(10,2), g decimal(20,4) as (d+1) stored, h decimal(21,4) as (g+1) stored, unique key uk(g));
+alter table t_scale_sum change d d decimal(12,4), algorithm=copy;
+insert into t_scale_sum(id,d) values (1,1.2567), (2,1.2612);
+select id, g, h from t_scale_sum force index(uk) where g=2.2567;
+➤ id[4,32,0]  ¦  g[3,20,4]  ¦  h[3,21,4]  𝄀
+1  ¦  2.2567  ¦  3.2567
+select id, g, h from t_scale_sum ignore index(uk) where g=2.2567;
+➤ id[4,32,0]  ¦  g[3,20,4]  ¦  h[3,21,4]  𝄀
+1  ¦  2.2567  ¦  3.2567
+select id, d, g, h from t_scale_sum order by id;
+➤ id[4,32,0]  ¦  d[3,12,4]  ¦  g[3,20,4]  ¦  h[3,21,4]  𝄀
+1  ¦  1.2567  ¦  2.2567  ¦  3.2567  𝄀
+2  ¦  1.2612  ¦  2.2612  ¦  3.2612
+create table t_scale_greatest(id int primary key, d decimal(4,1), e decimal(8,2), g decimal(12,4) as (greatest(d,e)) stored, unique key uk(g));
+alter table t_scale_greatest change d d decimal(10,4), algorithm=copy;
+insert into t_scale_greatest(id,d,e) values (1,1.2341,0), (2,1.2342,0);
+select id, g from t_scale_greatest force index(uk) where g=1.2341;
+➤ id[4,32,0]  ¦  g[3,12,4]  𝄀
+1  ¦  1.2341
+select id, g from t_scale_greatest ignore index(uk) where g=1.2341;
+➤ id[4,32,0]  ¦  g[3,12,4]  𝄀
+1  ¦  1.2341
+select id, d, g from t_scale_greatest order by id;
+➤ id[4,32,0]  ¦  d[3,10,4]  ¦  g[3,12,4]  𝄀
+1  ¦  1.2341  ¦  1.2341  𝄀
+2  ¦  1.2342  ¦  1.2342
+create table t_scale_mixed(id int primary key, d decimal(4,1), e decimal(8,2), total decimal(24,4) as (d+e) stored, gt bool as (d>e) stored, r decimal(8,2) as (cast(d as decimal(8,2))) stored);
+alter table t_scale_mixed change d d decimal(20,4), algorithm=copy;
+insert into t_scale_mixed(id,d,e) values (1,1.2341,1.23), (2,1.2342,1.23);
+select id, total, gt, r from t_scale_mixed order by id;
+➤ id[4,32,0]  ¦  total[3,24,4]  ¦  gt[-7,1,0]  ¦  r[3,8,2]  𝄀
+1  ¦  2.4641  ¦  1  ¦  1.23  𝄀
+2  ¦  2.4642  ¦  1  ¦  1.23
+create table t_gen_enum(id int primary key, v enum('red','blue'), g varchar(12) as (v) stored, g2 varchar(13) as (concat(g,'!')) stored);
+insert into t_gen_enum(id,v) values (1,'red'), (2,'blue');
+alter table t_gen_enum change v v enum('blue','red'), algorithm=copy;
+select id,v,g,g2 from t_gen_enum order by id;
+➤ id[4,32,0]  ¦  v[1,536870911,0]  ¦  g[12,-1,0]  ¦  g2[12,-1,0]  𝄀
+1  ¦  red  ¦  red  ¦  red!  𝄀
+2  ¦  blue  ¦  blue  ¦  blue!
+insert into t_gen_enum(id,v) values (3,'blue');
+update t_gen_enum set v='red' where id=2;
+select id,v,g,g2 from t_gen_enum order by id;
+➤ id[4,32,0]  ¦  v[1,536870911,0]  ¦  g[12,-1,0]  ¦  g2[12,-1,0]  𝄀
+1  ¦  red  ¦  red  ¦  red!  𝄀
+2  ¦  red  ¦  red  ¦  red!  𝄀
+3  ¦  blue  ¦  blue  ¦  blue!
+create table t_gen_set(id int primary key, v set('red','blue','green'), g varchar(20) as (v) stored, g2 varchar(21) as (concat(g,'!')) stored);
+insert into t_gen_set(id,v) values (1,'red,green'), (2,'blue');
+alter table t_gen_set change v v set('green','blue','red'), algorithm=copy;
+select id,v,g,g2 from t_gen_set order by id;
+➤ id[4,32,0]  ¦  v[12,-1,0]  ¦  g[12,-1,0]  ¦  g2[12,-1,0]  𝄀
+1  ¦  green,red  ¦  green,red  ¦  green,red!  𝄀
+2  ¦  blue  ¦  blue  ¦  blue!
+insert into t_gen_set(id,v) values (3,'red');
+update t_gen_set set v='green,blue' where id=2;
+select id,v,g,g2 from t_gen_set order by id;
+➤ id[4,32,0]  ¦  v[12,-1,0]  ¦  g[12,-1,0]  ¦  g2[12,-1,0]  𝄀
+1  ¦  green,red  ¦  green,red  ¦  green,red!  𝄀
+2  ¦  green,blue  ¦  green,blue  ¦  green,blue!  𝄀
+3  ¦  red  ¦  red  ¦  red!
+create table t_clauses(id int primary key, a int, b int, g int as (a) stored);
+insert into t_clauses(id,a,b) values (1,1,100);
+alter table t_clauses modify g int as (b) stored, rename column g to g2, algorithm=copy;
+show create table t_clauses;
+➤ Table[12,-1,0]  ¦  Create Table[12,-1,0]  𝄀
+t_clauses  ¦  CREATE TABLE `t_clauses` (
+  `id` int NOT NULL,
+  `a` int DEFAULT NULL,
+  `b` int DEFAULT NULL,
+  `g2` int GENERATED ALWAYS AS (b) STORED,
+  PRIMARY KEY (`id`)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+select g2 from t_clauses;
+➤ g2[4,32,0]  𝄀
+100
+alter table t_clauses modify g2 bigint as (b+1) stored, rename column g2 to g3, algorithm=copy;
+show create table t_clauses;
+➤ Table[12,-1,0]  ¦  Create Table[12,-1,0]  𝄀
+t_clauses  ¦  CREATE TABLE `t_clauses` (
+  `id` int NOT NULL,
+  `a` int DEFAULT NULL,
+  `b` int DEFAULT NULL,
+  `g3` bigint GENERATED ALWAYS AS ((b + 1)) STORED,
+  PRIMARY KEY (`id`)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+select g3 from t_clauses;
+➤ g3[-5,64,0]  𝄀
+101
+alter table t_clauses modify g3 bigint as (b+2) stored, alter column g3 drop default, algorithm=copy;
+show create table t_clauses;
+➤ Table[12,-1,0]  ¦  Create Table[12,-1,0]  𝄀
+t_clauses  ¦  CREATE TABLE `t_clauses` (
+  `id` int NOT NULL,
+  `a` int DEFAULT NULL,
+  `b` int DEFAULT NULL,
+  `g3` bigint GENERATED ALWAYS AS ((b + 2)) STORED,
+  PRIMARY KEY (`id`)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+select g3 from t_clauses;
+➤ g3[-5,64,0]  𝄀
+102
+alter table t_clauses modify g3 bigint as (b+3) stored, alter column g3 set invisible, algorithm=copy;
+show create table t_clauses;
+➤ Table[12,-1,0]  ¦  Create Table[12,-1,0]  𝄀
+t_clauses  ¦  CREATE TABLE `t_clauses` (
+  `id` int NOT NULL,
+  `a` int DEFAULT NULL,
+  `b` int DEFAULT NULL,
+  `g3` bigint GENERATED ALWAYS AS ((b + 3)) STORED,
+  PRIMARY KEY (`id`)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+select g3 from t_clauses;
+➤ g3[-5,64,0]  𝄀
+103
+alter table t_clauses add g4 int as (b+4) stored, rename column g4 to g5, algorithm=copy;
+show create table t_clauses;
+➤ Table[12,-1,0]  ¦  Create Table[12,-1,0]  𝄀
+t_clauses  ¦  CREATE TABLE `t_clauses` (
+  `id` int NOT NULL,
+  `a` int DEFAULT NULL,
+  `b` int DEFAULT NULL,
+  `g3` bigint GENERATED ALWAYS AS ((b + 3)) STORED,
+  `g5` int GENERATED ALWAYS AS ((b + 4)) STORED,
+  PRIMARY KEY (`id`)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+select g5 from t_clauses;
+➤ g5[4,32,0]  𝄀
+104
+create table t_fk_par(id int primary key);
+create table t_fk_ch(id int primary key, pid int, g int as (pid+1) stored, constraint t_fk_one foreign key(pid) references t_fk_par(id));
+alter table t_fk_ch add column note int, algorithm=copy;
+show create table t_fk_ch;
+➤ Table[12,-1,0]  ¦  Create Table[12,-1,0]  𝄀
+t_fk_ch  ¦  CREATE TABLE `t_fk_ch` (
+  `id` int NOT NULL,
+  `pid` int DEFAULT NULL,
+  `g` int GENERATED ALWAYS AS ((pid + 1)) STORED,
+  `note` int DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  CONSTRAINT `t_fk_one` FOREIGN KEY (`pid`) REFERENCES `t_fk_par` (`id`) ON DELETE RESTRICT ON UPDATE RESTRICT
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+select instr(rel_createsql, 'FOREIGN KEY (`pid`)') > 0 as correct from mo_catalog.mo_tables where reldatabase=database() and relname='t_fk_ch';
+➤ correct[-7,1,0]  𝄀
+1
+create table t_fk_par2(p1 int, p2 int, primary key(p1,p2));
+create table t_fk_ch2(id int primary key, pid1 int, pid2 int, g int as (pid1+1) stored, constraint t_fk_two foreign key(pid2,pid1) references t_fk_par2(p1,p2));
+alter table t_fk_ch2 add column note int, algorithm=copy;
+show create table t_fk_ch2;
+➤ Table[12,-1,0]  ¦  Create Table[12,-1,0]  𝄀
+t_fk_ch2  ¦  CREATE TABLE `t_fk_ch2` (
+  `id` int NOT NULL,
+  `pid1` int DEFAULT NULL,
+  `pid2` int DEFAULT NULL,
+  `g` int GENERATED ALWAYS AS ((pid1 + 1)) STORED,
+  `note` int DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  CONSTRAINT `t_fk_two` FOREIGN KEY (`pid2`,`pid1`) REFERENCES `t_fk_par2` (`p1`,`p2`) ON DELETE RESTRICT ON UPDATE RESTRICT
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+select instr(replace(rel_createsql,' ',''), 'FOREIGNKEY(`pid2`,`pid1`)') > 0 as correct from mo_catalog.mo_tables where reldatabase=database() and relname='t_fk_ch2';
+➤ correct[-7,1,0]  𝄀
+1
+create table t_kw(id int primary key, `NULL` int, `MiX``ed Name` int, g int as (`NULL`) stored, h int as (NULL) stored, j int as (`MiX``ed Name`+1) stored);
+insert into t_kw(id,`NULL`,`MiX``ed Name`) values (1,7,8);
+alter table t_kw add column note int, algorithm=copy;
+show create table t_kw;
+➤ Table[12,-1,0]  ¦  Create Table[12,-1,0]  𝄀
+t_kw  ¦  CREATE TABLE `t_kw` (
+  `id` int NOT NULL,
+  `NULL` int DEFAULT NULL,
+  `MiX``ed Name` int DEFAULT NULL,
+  `g` int GENERATED ALWAYS AS (`NULL`) STORED,
+  `h` int GENERATED ALWAYS AS (null) STORED,
+  `j` int GENERATED ALWAYS AS ((`MiX``ed Name` + 1)) STORED,
+  `note` int DEFAULT NULL,
+  PRIMARY KEY (`id`)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+select g,h,j from t_kw;
+➤ g[4,32,0]  ¦  h[4,32,0]  ¦  j[4,32,0]  𝄀
+7  ¦  null  ¦  9
+select instr(rel_createsql, 'AS (`NULL`)') > 0 and instr(rel_createsql, 'AS (null)') > 0 as correct from mo_catalog.mo_tables where reldatabase=database() and relname='t_kw';
+➤ correct[-7,1,0]  𝄀
+1
+create table t_kw_part(id int primary key, `SELECT` int, g int as (`SELECT`) stored) partition by range(id) (partition p0 values less than (10));
+alter table t_kw_part add partition (partition p1 values less than (20));
+alter table t_kw_part add column note int, algorithm=copy;
+insert into t_kw_part(id,`SELECT`) values (11,9);
+select id,g from t_kw_part;
+➤ id[4,32,0]  ¦  g[4,32,0]  𝄀
+11  ¦  9
+show create table t_kw_part;
+➤ Table[12,-1,0]  ¦  Create Table[12,-1,0]  𝄀
+t_kw_part  ¦  CREATE TABLE `t_kw_part` (
+  `id` int NOT NULL,
+  `SELECT` int DEFAULT NULL,
+  `g` int GENERATED ALWAYS AS (`SELECT`) STORED,
+  `note` int DEFAULT NULL,
+  PRIMARY KEY (`id`)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin partition by range (`id`) (partition p0 values less than (10), partition p1 values less than (20))
 drop database test_generated_col;

@@ -386,6 +386,101 @@ replace into t42_churn (id, a, b) values (2, 9, 10);
 select count(*) as bad_rows from t42_churn where c != a + b;
 select * from t42_churn where id between 1 and 5 order by id;
 
+-- INPLACE width changes keep the original physical column identity.
+create table t_ip_first(v varchar(10), id int primary key);
+insert into t_ip_first values ('before', 1);
+alter table t_ip_first modify column v varchar(20) first, algorithm=inplace;
+insert into t_ip_first values ('after first width', 2);
+select v, id from t_ip_first order by id;
+select column_name, column_type from information_schema.columns where table_schema=database() and table_name='t_ip_first' order by ordinal_position;
+create table t_ip_after(id int primary key, v varchar(10));
+insert into t_ip_after values (1, 'before');
+alter table t_ip_after modify column v varchar(20) after id, algorithm=inplace;
+update t_ip_after set v='after predecessor' where id=1;
+select id, v from t_ip_after;
+select column_name, column_type from information_schema.columns where table_schema=database() and table_name='t_ip_after' order by ordinal_position;
+
+-- Widened inputs must rebind implicit coercions without rounding off new digits.
+create table t_scale_sum(id int primary key, d decimal(10,2), g decimal(20,4) as (d+1) stored, h decimal(21,4) as (g+1) stored, unique key uk(g));
+alter table t_scale_sum change d d decimal(12,4), algorithm=copy;
+insert into t_scale_sum(id,d) values (1,1.2567), (2,1.2612);
+select id, g, h from t_scale_sum force index(uk) where g=2.2567;
+select id, g, h from t_scale_sum ignore index(uk) where g=2.2567;
+select id, d, g, h from t_scale_sum order by id;
+
+create table t_scale_greatest(id int primary key, d decimal(4,1), e decimal(8,2), g decimal(12,4) as (greatest(d,e)) stored, unique key uk(g));
+alter table t_scale_greatest change d d decimal(10,4), algorithm=copy;
+insert into t_scale_greatest(id,d,e) values (1,1.2341,0), (2,1.2342,0);
+select id, g from t_scale_greatest force index(uk) where g=1.2341;
+select id, g from t_scale_greatest ignore index(uk) where g=1.2341;
+select id, d, g from t_scale_greatest order by id;
+
+create table t_scale_mixed(id int primary key, d decimal(4,1), e decimal(8,2), total decimal(24,4) as (d+e) stored, gt bool as (d>e) stored, r decimal(8,2) as (cast(d as decimal(8,2))) stored);
+alter table t_scale_mixed change d d decimal(20,4), algorithm=copy;
+insert into t_scale_mixed(id,d,e) values (1,1.2341,1.23), (2,1.2342,1.23);
+select id, total, gt, r from t_scale_mixed order by id;
+
+-- Generated display wrappers follow the changed member encoding.
+create table t_gen_enum(id int primary key, v enum('red','blue'), g varchar(12) as (v) stored, g2 varchar(13) as (concat(g,'!')) stored);
+insert into t_gen_enum(id,v) values (1,'red'), (2,'blue');
+alter table t_gen_enum change v v enum('blue','red'), algorithm=copy;
+select id,v,g,g2 from t_gen_enum order by id;
+insert into t_gen_enum(id,v) values (3,'blue');
+update t_gen_enum set v='red' where id=2;
+select id,v,g,g2 from t_gen_enum order by id;
+create table t_gen_set(id int primary key, v set('red','blue','green'), g varchar(20) as (v) stored, g2 varchar(21) as (concat(g,'!')) stored);
+insert into t_gen_set(id,v) values (1,'red,green'), (2,'blue');
+alter table t_gen_set change v v set('green','blue','red'), algorithm=copy;
+select id,v,g,g2 from t_gen_set order by id;
+insert into t_gen_set(id,v) values (3,'red');
+update t_gen_set set v='green,blue' where id=2;
+select id,v,g,g2 from t_gen_set order by id;
+
+-- Later clauses can copy a generated definition before its expression is bound.
+create table t_clauses(id int primary key, a int, b int, g int as (a) stored);
+insert into t_clauses(id,a,b) values (1,1,100);
+alter table t_clauses modify g int as (b) stored, rename column g to g2, algorithm=copy;
+show create table t_clauses;
+select g2 from t_clauses;
+alter table t_clauses modify g2 bigint as (b+1) stored, rename column g2 to g3, algorithm=copy;
+show create table t_clauses;
+select g3 from t_clauses;
+alter table t_clauses modify g3 bigint as (b+2) stored, alter column g3 drop default, algorithm=copy;
+show create table t_clauses;
+select g3 from t_clauses;
+alter table t_clauses modify g3 bigint as (b+3) stored, alter column g3 set invisible, algorithm=copy;
+show create table t_clauses;
+select g3 from t_clauses;
+alter table t_clauses add g4 int as (b+4) stored, rename column g4 to g5, algorithm=copy;
+show create table t_clauses;
+select g5 from t_clauses;
+
+-- Persisted foreign-key names follow the declared column order.
+create table t_fk_par(id int primary key);
+create table t_fk_ch(id int primary key, pid int, g int as (pid+1) stored, constraint t_fk_one foreign key(pid) references t_fk_par(id));
+alter table t_fk_ch add column note int, algorithm=copy;
+show create table t_fk_ch;
+select instr(rel_createsql, 'FOREIGN KEY (`pid`)') > 0 as correct from mo_catalog.mo_tables where reldatabase=database() and relname='t_fk_ch';
+create table t_fk_par2(p1 int, p2 int, primary key(p1,p2));
+create table t_fk_ch2(id int primary key, pid1 int, pid2 int, g int as (pid1+1) stored, constraint t_fk_two foreign key(pid2,pid1) references t_fk_par2(p1,p2));
+alter table t_fk_ch2 add column note int, algorithm=copy;
+show create table t_fk_ch2;
+select instr(replace(rel_createsql,' ',''), 'FOREIGNKEY(`pid2`,`pid1`)') > 0 as correct from mo_catalog.mo_tables where reldatabase=database() and relname='t_fk_ch2';
+
+-- Keyword identifiers and keyword literals remain distinct in catalog SQL.
+create table t_kw(id int primary key, `NULL` int, `MiX``ed Name` int, g int as (`NULL`) stored, h int as (NULL) stored, j int as (`MiX``ed Name`+1) stored);
+insert into t_kw(id,`NULL`,`MiX``ed Name`) values (1,7,8);
+alter table t_kw add column note int, algorithm=copy;
+show create table t_kw;
+select g,h,j from t_kw;
+select instr(rel_createsql, 'AS (`NULL`)') > 0 and instr(rel_createsql, 'AS (null)') > 0 as correct from mo_catalog.mo_tables where reldatabase=database() and relname='t_kw';
+create table t_kw_part(id int primary key, `SELECT` int, g int as (`SELECT`) stored) partition by range(id) (partition p0 values less than (10));
+alter table t_kw_part add partition (partition p1 values less than (20));
+alter table t_kw_part add column note int, algorithm=copy;
+insert into t_kw_part(id,`SELECT`) values (11,9);
+select id,g from t_kw_part;
+show create table t_kw_part;
+
 -- ============================================================
 -- 44. Cleanup
 -- ============================================================

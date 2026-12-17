@@ -1612,7 +1612,7 @@ func (c *Compile) preserveAlterCopyIndexMetadata(src, copyDef *plan.TableDef, so
 	}
 	// Visibility is stored in mo_indexes; IndexDef.Visible alone is not the
 	// authoritative value for indexes created before the current planner.
-	invisible, err := c.invisibleIndexNames(sourceID, nil)
+	invisible, err := c.invisibleIndexNames(sourceID, nil, NoAccountId)
 	if err != nil {
 		return err
 	}
@@ -1622,15 +1622,11 @@ func (c *Compile) preserveAlterCopyIndexMetadata(src, copyDef *plan.TableDef, so
 	return c.setInvisibleIndexes(targetID, invisible)
 }
 
-func (c *Compile) invisibleIndexNames(tableID uint64, snapshot *plan.Snapshot) ([]string, error) {
+func (c *Compile) invisibleIndexNames(tableID uint64, snapshot *plan.Snapshot, account int32) ([]string, error) {
 	const catalogTable = "mo_catalog.mo_indexes"
 	table := catalogTable
-	account := int32(NoAccountId)
 	if plan2.IsSnapshotValid(snapshot) {
 		table += " {MO_TS = " + sqlquote.String(snapshot.TS.DebugString()) + "}"
-		if snapshot.Tenant != nil {
-			account = int32(snapshot.Tenant.TenantID)
-		}
 	}
 	sql := fmt.Sprintf("select distinct name from %s where table_id = %d and is_visible = 0", table, tableID)
 	result, err := c.runSqlWithResultAndOptions(sql, account, executor.StatementOption{}.WithDisableLog())

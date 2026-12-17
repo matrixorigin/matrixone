@@ -123,14 +123,24 @@ func modifyColPosition(
 	oCol, nCol *ColDef,
 	pos *tree.ColumnPosition,
 ) error {
-	if pos != nil && pos.Typ != tree.ColumnPositionNone {
-		oldCols := tableDef.Cols
-		remaining := make([]*ColDef, 0, len(oldCols)-1)
-		for _, col := range oldCols {
-			if col != oCol {
-				remaining = append(remaining, col)
+	// Callers may supply the original column from outside this detached table.
+	oldCols := tableDef.Cols
+	oldPos := -1
+	for i, col := range oldCols {
+		if col == oCol || (col.ColId == oCol.ColId && sqlcompat.EqualFold(col.Name, oCol.Name)) {
+			if oldPos != -1 {
+				return moerr.NewInternalErrorf(ctx, "duplicate slot for column %s", oCol.Name)
 			}
+			oldPos = i
 		}
+	}
+	if oldPos == -1 {
+		return moerr.NewInternalErrorf(ctx, "missing slot for column %s", oCol.Name)
+	}
+	if pos != nil && pos.Typ != tree.ColumnPositionNone {
+		remaining := make([]*ColDef, 0, len(oldCols)-1)
+		remaining = append(remaining, oldCols[:oldPos]...)
+		remaining = append(remaining, oldCols[oldPos+1:]...)
 		targetPos, err := findPositionRelativeColumn(ctx, remaining, pos)
 		if err != nil {
 			return err
@@ -141,7 +151,7 @@ func modifyColPosition(
 		for i, col := range tableDef.Cols {
 			positions[col] = int32(i)
 		}
-		positions[oCol] = int32(targetPos)
+		positions[oldCols[oldPos]] = int32(targetPos)
 		for _, col := range tableDef.Cols {
 			if expr := col.GetGeneratedCol().GetExpr(); expr != nil {
 				if err := visitGeneratedColumnRefs(expr, func(ref *plan.ColRef, _ *Expr) error {
@@ -155,12 +165,7 @@ func modifyColPosition(
 			}
 		}
 	} else {
-		for i, col := range tableDef.Cols {
-			if sqlcompat.EqualFold(col.Name, oCol.Name) {
-				tableDef.Cols[i] = nCol
-				break
-			}
-		}
+		tableDef.Cols[oldPos] = nCol
 	}
 	return nil
 }

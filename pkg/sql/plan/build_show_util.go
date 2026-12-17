@@ -144,6 +144,10 @@ func constructCreateTableSQLWithFormat(
 		createStr = fmt.Sprintf("CREATE TABLE %s (", dbTblName)
 	}
 
+	catalogCtx := context.Background()
+	if ctx != nil {
+		catalogCtx = ctx.GetContext()
+	}
 	rowCount := 0
 	var pkDefs []string
 	isClusterTable := util.TableIsClusterTable(tableDef.TableType)
@@ -214,10 +218,16 @@ func constructCreateTableSQLWithFormat(
 			generatedSQL := col.GeneratedCol.OriginString
 			if inheritGenerated {
 				generatedSQL = "NULL"
-			} else if noBackslashEscapes && strings.Contains(generatedSQL, "\\") {
+			} else {
+				generatedSQL, err = generatedColumnOrigin(catalogCtx, col, tableDef.Cols)
+				if err != nil {
+					return "", nil, err
+				}
+			}
+			if noBackslashEscapes && strings.Contains(generatedSQL, "\\") {
 				// Catalog origins use ordinary escaping; format the expression
 				// for the session parser without changing its stored AST.
-				generatedSQL, err = formatDefaultWithoutBackslashEscapes(generatedSQL)
+				generatedSQL, err = formatDefaultWithoutBackslashEscapes(generatedSQL, tree.WithQuoteSpecialIdentifiers(mysql.IsKeyword))
 				if err != nil {
 					return "", nil, err
 				}
@@ -1725,7 +1735,7 @@ func formatDefaultExpr(expr string) string {
 
 // Catalog origins use ordinary backslash escaping regardless of the reader's
 // mode. Reformat the scalar AST without evaluating or rebinding its default.
-func formatDefaultWithoutBackslashEscapes(origin string) (string, error) {
+func formatDefaultWithoutBackslashEscapes(origin string, options ...tree.FmtCtxOption) (string, error) {
 	stmt, err := mysql.ParseOne(context.Background(), "select "+origin, 1)
 	if err != nil {
 		return "", err
@@ -1753,8 +1763,8 @@ func formatDefaultWithoutBackslashEscapes(origin string) (string, error) {
 	if !ok || name.ObjectName != "" {
 		return "", moerr.NewInternalErrorNoCtx("invalid stored default expression")
 	}
-	return tree.StringWithOpts(clause.Exprs[0].Expr, dialect.MYSQL,
-		tree.WithSingleQuoteString(), tree.WithNoBackslashEscape()), nil
+	options = append(options, tree.WithSingleQuoteString(), tree.WithNoBackslashEscape())
+	return tree.StringWithOpts(clause.Exprs[0].Expr, dialect.MYSQL, options...), nil
 }
 
 func getTimeStampByTsHint(ctx CompilerContext, AtTsExpr *tree.AtTimeStamp) (snapshot *plan.Snapshot, err error) {

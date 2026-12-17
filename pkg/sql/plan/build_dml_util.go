@@ -5058,17 +5058,26 @@ func IsFkBannedDatabase(db string) bool {
 
 // IsForeignKeyChecksEnabled returns the system variable foreign_key_checks is true or false
 func IsForeignKeyChecksEnabled(ctx CompilerContext) (bool, error) {
-	ignore := ctx.GetContext().Value(defines.IgnoreForeignKey{})
+	return ResolveForeignKeyChecks(ctx.GetContext(), ctx.ResolveVariable)
+}
+
+// ResolveForeignKeyChecks applies the same session policy to plans and direct
+// table restores that bypass the DML binder.
+func ResolveForeignKeyChecks(ctx context.Context, resolve func(string, bool, bool) (any, error)) (bool, error) {
+	ignore := ctx.Value(defines.IgnoreForeignKey{})
 	if ignore != nil {
 		return !ignore.(bool), nil
 	}
 
-	disable := ctx.GetContext().Value(defines.DisableFkCheck{})
+	disable := ctx.Value(defines.DisableFkCheck{})
 	if disable != nil {
 		return !disable.(bool), nil
 	}
 
-	value, err := ctx.ResolveVariable("foreign_key_checks", true, false)
+	if resolve == nil {
+		return true, nil
+	}
+	value, err := resolve("foreign_key_checks", true, false)
 	if err != nil {
 		return false, err
 	}
@@ -5080,7 +5089,7 @@ func IsForeignKeyChecksEnabled(ctx CompilerContext) (bool, error) {
 	} else if v1, ok := value.(int8); ok {
 		return v1 == 1, nil
 	} else {
-		return false, moerr.NewInternalErrorf(ctx.GetContext(), "invalid  %v ", value)
+		return false, moerr.NewInternalErrorf(ctx, "invalid  %v ", value)
 	}
 }
 
