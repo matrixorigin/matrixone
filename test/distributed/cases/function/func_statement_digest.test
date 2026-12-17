@@ -194,3 +194,39 @@ SET sql_mode = 'ANSI_QUOTES';
 SELECT STATEMENT_DIGEST_TEXT('SELECT @@GLOBAL."validate_password".policy'), STATEMENT_DIGEST_TEXT('SELECT @@GLOBAL.validate_password."policy"'), STATEMENT_DIGEST('SELECT @@GLOBAL."validate_password".policy') = STATEMENT_DIGEST('SELECT @@GLOBAL.validate_password.policy'), STATEMENT_DIGEST('SELECT @@GLOBAL.validate_password."policy"') = STATEMENT_DIGEST('SELECT @@GLOBAL.validate_password.policy');
 SELECT STATEMENT_DIGEST_TEXT('SELECT @@validate_password."policy"'), STATEMENT_DIGEST('SELECT @@validate_password."policy"') = STATEMENT_DIGEST('SELECT @@validate_password.policy');
 SET sql_mode = @saved_sql_mode;
+
+# Executable comments and inactive version guards inside scoped system variables
+SELECT STATEMENT_DIGEST_TEXT('SELECT @@GLOBAL./*!80000 sql_mode */'), STATEMENT_DIGEST('SELECT @@GLOBAL./*!80000 sql_mode */') = STATEMENT_DIGEST('SELECT @@GLOBAL.sql_mode');
+SELECT STATEMENT_DIGEST_TEXT('SELECT @@GLOBAL/*!99999 ignored */.sql_mode'), STATEMENT_DIGEST('SELECT @@GLOBAL/*!99999 ignored */.sql_mode') = STATEMENT_DIGEST('SELECT @@GLOBAL.sql_mode');
+SELECT STATEMENT_DIGEST_TEXT('SELECT @@GLOBAL./*!80000 validate_password */.policy'), STATEMENT_DIGEST('SELECT @@GLOBAL./*!80000 validate_password */.policy') = STATEMENT_DIGEST('SELECT @@GLOBAL.validate_password.policy');
+SELECT STATEMENT_DIGEST_TEXT('SELECT @@GLOBAL.validate_password./*!80000 policy */'), STATEMENT_DIGEST('SELECT @@GLOBAL.validate_password./*!80000 policy */') = STATEMENT_DIGEST('SELECT @@GLOBAL.validate_password.policy');
+SELECT STATEMENT_DIGEST_TEXT('SELECT @@GLOBAL./*! sql_mode */'), STATEMENT_DIGEST('SELECT @@GLOBAL./*! sql_mode */') = STATEMENT_DIGEST('SELECT @@GLOBAL.sql_mode');
+
+# Unquoted dotted identifier components beginning with a digit
+SELECT STATEMENT_DIGEST_TEXT('SELECT @@GLOBAL.validate_password.1policy'), STATEMENT_DIGEST('SELECT @@GLOBAL.validate_password.1policy') = STATEMENT_DIGEST('SELECT @@GLOBAL.validate_password.`1policy`');
+SELECT STATEMENT_DIGEST_TEXT('SELECT @@GLOBAL.validate_password. 1policy'), STATEMENT_DIGEST('SELECT @@GLOBAL.validate_password. 1policy') = STATEMENT_DIGEST('SELECT @@GLOBAL.validate_password.`1policy`');
+--error 3676
+SELECT STATEMENT_DIGEST_TEXT('SELECT @@GLOBAL.validate_password. 123');
+--error 3676
+SELECT STATEMENT_DIGEST_TEXT('SELECT @@GLOBAL.validate_password. 1e5');
+
+# PERSIST and PERSIST_ONLY scopes apply only in SET assignments
+--error 3676
+SELECT STATEMENT_DIGEST_TEXT('SELECT @@PERSIST.validate_password.policy');
+--error 3676
+SELECT STATEMENT_DIGEST_TEXT('SELECT @@PERSIST_ONLY.validate_password.policy');
+--error 3676
+SELECT STATEMENT_DIGEST_TEXT('SET @@GLOBAL.a = @@PERSIST.validate_password.policy');
+SELECT STATEMENT_DIGEST_TEXT('SELECT @@PERSIST.policy'), STATEMENT_DIGEST_TEXT('SET @@PERSIST.validate_password.policy = 1'), STATEMENT_DIGEST_TEXT('SET @@PERSIST_ONLY.validate_password.policy = 1');
+SELECT STATEMENT_DIGEST_TEXT('SET a = 1, @@PERSIST.validate_password.policy = 2'), STATEMENT_DIGEST_TEXT('SET @@PERSIST.a = @@PERSIST.b');
+SELECT STATEMENT_DIGEST_TEXT('SELECT @@`PERSIST`.policy'), STATEMENT_DIGEST_TEXT('SET @@`PERSIST_ONLY`.policy = 1');
+
+# Charset introducers emit (_charset) while preserving non-introducer identifiers
+SELECT STATEMENT_DIGEST_TEXT("SELECT _latin1 'x'"), STATEMENT_DIGEST_TEXT('SELECT _latin1 "x"'), STATEMENT_DIGEST_TEXT("SELECT _latin1 X'61'"), STATEMENT_DIGEST_TEXT('SELECT _latin1 0x61'), STATEMENT_DIGEST_TEXT("SELECT _latin1 b'1'");
+SELECT STATEMENT_DIGEST("SELECT _latin1 'x'") = STATEMENT_DIGEST("SELECT _utf8mb4 'x'"), STATEMENT_DIGEST('SELECT _latin1 "x"') = STATEMENT_DIGEST("SELECT _utf8mb4 'x'"), STATEMENT_DIGEST("SELECT _gbk 'x'") = STATEMENT_DIGEST("SELECT _utf8mb4 'x'");
+SELECT STATEMENT_DIGEST_TEXT('SELECT _latin1 FROM t'), STATEMENT_DIGEST_TEXT("SELECT t._latin1 'x' FROM t");
+--error 3676
+SELECT STATEMENT_DIGEST_TEXT('SELECT _latin1 0b2');
+SET sql_mode = 'ANSI_QUOTES';
+SELECT STATEMENT_DIGEST_TEXT('SELECT _latin1 "x"');
+SET sql_mode = @saved_sql_mode;

@@ -587,9 +587,10 @@ func TestComputeStatementDigestMySQLCompatibility(t *testing.T) {
 	require.Equal(t, "SELECT NOT ?", tDefaultNotUnary)
 
 	// Scoped system variables preserve scope keyword token and dot before backticked var ident.
+	// In SELECT expressions, PERSIST and PERSIST_ONLY are ordinary identifier components, not scope keywords.
 	tSysVar, _, err := ComputeStatementDigestText(ctx, "SELECT @@GLOBAL.max_digest_length, @@SESSION.autocommit, @@LOCAL.autocommit, @@PERSIST.max_connections, @@PERSIST_ONLY.max_connections, @@max_digest_length", "", 1024)
 	require.NoError(t, err)
-	require.Equal(t, "SELECT @@GLOBAL . `max_digest_length` , @@SESSION . `autocommit` , @@LOCAL . `autocommit` , @@PERSIST . `max_connections` , @@PERSIST_ONLY . `max_connections` , @@`max_digest_length`", tSysVar)
+	require.Equal(t, "SELECT @@GLOBAL . `max_digest_length` , @@SESSION . `autocommit` , @@LOCAL . `autocommit` , @@`PERSIST` . `max_connections` , @@`PERSIST_ONLY` . `max_connections` , @@`max_digest_length`", tSysVar)
 	hSysUpper, _, err := ComputeStatementDigest(ctx, "SELECT @@GLOBAL.max_digest_length", "", 1024)
 	require.NoError(t, err)
 	hSysLower, _, err := ComputeStatementDigest(ctx, "SELECT @@global.max_digest_length", "", 1024)
@@ -717,8 +718,10 @@ func TestComputeStatementDigestMySQLCompatibility(t *testing.T) {
 		{sql: "SELECT @@GLOBAL.```a```", want: "SELECT @@GLOBAL . ```a```"},
 		{sql: "SELECT @@SESSION . autocommit", want: "SELECT @@SESSION . `autocommit`"},
 		{sql: "SELECT @@LOCAL. autocommit", want: "SELECT @@LOCAL . `autocommit`"},
-		{sql: "SELECT @@PERSIST . max_connections", want: "SELECT @@PERSIST . `max_connections`"},
-		{sql: "SELECT @@PERSIST_ONLY . max_connections", want: "SELECT @@PERSIST_ONLY . `max_connections`"},
+		{sql: "SELECT @@PERSIST . max_connections", want: "SELECT @@`PERSIST` . `max_connections`"},
+		{sql: "SELECT @@PERSIST_ONLY . max_connections", want: "SELECT @@`PERSIST_ONLY` . `max_connections`"},
+		{sql: "SET @@PERSIST . max_connections = 1", want: "SET @@PERSIST . `max_connections` = ?"},
+		{sql: "SET @@PERSIST_ONLY . max_connections = 1", want: "SET @@PERSIST_ONLY . `max_connections` = ?"},
 		{sql: "SET @@GLOBAL. max_digest_length = 1024", want: "SET @@GLOBAL . `max_digest_length` = ?"},
 		{sql: "SET @@GLOBAL . max_digest_length = 1024", want: "SET @@GLOBAL . `max_digest_length` = ?"},
 		{sql: "SELECT @@global.validate_password.policy", want: "SELECT @@GLOBAL . `validate_password` . `policy`"},
@@ -774,11 +777,13 @@ func TestComputeStatementDigestMySQLCompatibility(t *testing.T) {
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "line 1")
 
-	// Executable comments must stop scoped-variable lookahead and fail parsing.
+	// Executable comments inside scoped-variable references honor version guards:
+	// non-dot expressions inside the guard still fail, while valid component names succeed.
 	_, _, err = ComputeStatementDigestText(ctx, "SELECT @@GLOBAL /*!80000 + 1 */ . max_digest_length", "", 1024)
 	require.Error(t, err)
-	_, _, err = ComputeStatementDigestText(ctx, "SELECT @@GLOBAL . /*!80000 max_digest_length */", "", 1024)
-	require.Error(t, err)
+	tExecSysVar, _, err := ComputeStatementDigestText(ctx, "SELECT @@GLOBAL . /*!80000 max_digest_length */", "", 1024)
+	require.NoError(t, err)
+	require.Equal(t, "SELECT @@GLOBAL . `max_digest_length`", tExecSysVar)
 
 	// ANSI_QUOTES allows double-quoted scoped system variable names.
 	for _, tc := range []struct {
@@ -905,7 +910,8 @@ func TestComputeStatementDigestDottedSystemVariables(t *testing.T) {
 
 	// Scoped dotted system variables: all 4 quoting combinations (and whitespace/comments around dots)
 	// must produce identical digest text and SHA-256 hash.
-	for _, scope := range []string{"GLOBAL", "SESSION", "LOCAL", "PERSIST", "PERSIST_ONLY"} {
+	// Expression contexts allow only GLOBAL, SESSION, LOCAL before two-component names.
+	for _, scope := range []string{"GLOBAL", "SESSION", "LOCAL"} {
 		wantText := "SELECT @@" + scope + " . `validate_password` . `policy`"
 		forms := []string{
 			"SELECT @@" + scope + ".validate_password.policy",
@@ -1064,7 +1070,6 @@ func TestComputeStatementDigestDottedSystemVariables(t *testing.T) {
 		{sql: "SELECT @@GLOBAL.validate_password.`unterminated"},
 		{sql: "SELECT @@GLOBAL.a.b.c"},
 		{sql: "SELECT @@a.b.c"},
-		{sql: "SELECT @@GLOBAL.a . /*!80000 b */"},
 		{sql: `SELECT @@"validate_password".policy`},
 		{sql: `SELECT @@GLOBAL."validate_password".policy`},
 		{sql: `SELECT @@"validate_password".policy`, sqlMode: "ANSI_QUOTES"},
@@ -1075,6 +1080,253 @@ func TestComputeStatementDigestDottedSystemVariables(t *testing.T) {
 	} {
 		_, _, err := ComputeStatementDigestText(ctx, tc.sql, tc.sqlMode, 1024)
 		require.Error(t, err, tc.sql)
+	}
+}
+
+func TestDigestRound13ReviewFixes(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Executable comments and inactive version guards inside scoped system-variable references.
+	baseTwoPartText, _, err := ComputeStatementDigestText(ctx, "SELECT @@GLOBAL.sql_mode", "", 1024)
+	require.NoError(t, err)
+	baseTwoPartHash, _, err := ComputeStatementDigest(ctx, "SELECT @@GLOBAL.sql_mode", "", 1024)
+	require.NoError(t, err)
+	for _, sql := range []string{
+		"SELECT @@GLOBAL./*!80000 sql_mode */",
+		"SELECT @@GLOBAL/*!99999 ignored */.sql_mode",
+		"SELECT @@GLOBAL./*! sql_mode */",
+		"SELECT @@GLOBAL/*!80000 .sql_mode */",
+		"SELECT @@GLOBAL/*!80000*/.sql_mode",
+		"SELECT @@GLOBAL./*!99999 ignored */ sql_mode",
+		"SELECT /*!80000 @@GLOBAL.sql_mode */",
+		"SELECT /*!80000 @@GLOBAL */.sql_mode",
+	} {
+		gotText, _, err := ComputeStatementDigestText(ctx, sql, "", 1024)
+		require.NoError(t, err, sql)
+		require.Equal(t, baseTwoPartText, gotText, sql)
+		gotHash, _, err := ComputeStatementDigest(ctx, sql, "", 1024)
+		require.NoError(t, err, sql)
+		require.Equal(t, baseTwoPartHash, gotHash, sql)
+	}
+
+	baseThreePartText, _, err := ComputeStatementDigestText(ctx, "SELECT @@GLOBAL.validate_password.policy", "", 1024)
+	require.NoError(t, err)
+	baseThreePartHash, _, err := ComputeStatementDigest(ctx, "SELECT @@GLOBAL.validate_password.policy", "", 1024)
+	require.NoError(t, err)
+	for _, sql := range []string{
+		"SELECT @@GLOBAL./*!80000 validate_password */.policy",
+		"SELECT @@GLOBAL.validate_password./*!80000 policy */",
+		"SELECT @@GLOBAL./*!80000 validate_password.policy */",
+		"SELECT @@GLOBAL.validate_password/*!99999 ignored */.policy",
+		"SELECT @@GLOBAL.validate_password./*!99999 ignored */policy",
+	} {
+		gotText, _, err := ComputeStatementDigestText(ctx, sql, "", 1024)
+		require.NoError(t, err, sql)
+		require.Equal(t, baseThreePartText, gotText, sql)
+		gotHash, _, err := ComputeStatementDigest(ctx, sql, "", 1024)
+		require.NoError(t, err, sql)
+		require.Equal(t, baseThreePartHash, gotHash, sql)
+	}
+
+	for _, badSQL := range []string{
+		"SELECT @@GLOBAL./*!99999 sql_mode */",
+		"SELECT @@GLOBAL./*!80000 */",
+		"SELECT @@GLOBAL./*!1234 sql_mode */",
+	} {
+		_, _, err := ComputeStatementDigestText(ctx, badSQL, "", 1024)
+		require.Error(t, err, badSQL)
+	}
+
+	// 2. Digit-leading unquoted dotted identifier components.
+	for _, pair := range []struct {
+		unquoted string
+		quoted   string
+		wantText string
+	}{
+		{
+			unquoted: "SELECT @@GLOBAL.validate_password.1policy",
+			quoted:   "SELECT @@GLOBAL.validate_password.`1policy`",
+			wantText: "SELECT @@GLOBAL . `validate_password` . `1policy`",
+		},
+		{
+			unquoted: "SELECT @@GLOBAL.validate_password. 1policy",
+			quoted:   "SELECT @@GLOBAL.validate_password.`1policy`",
+			wantText: "SELECT @@GLOBAL . `validate_password` . `1policy`",
+		},
+		{
+			unquoted: "SELECT @@GLOBAL.validate_password.123",
+			quoted:   "SELECT @@GLOBAL.validate_password.`123`",
+			wantText: "SELECT @@GLOBAL . `validate_password` . `123`",
+		},
+		{
+			unquoted: "SELECT @@GLOBAL.validate_password.1e5",
+			quoted:   "SELECT @@GLOBAL.validate_password.`1e5`",
+			wantText: "SELECT @@GLOBAL . `validate_password` . `1e5`",
+		},
+		{
+			unquoted: "SELECT @@GLOBAL.1policy",
+			quoted:   "SELECT @@GLOBAL.`1policy`",
+			wantText: "SELECT @@GLOBAL . `1policy`",
+		},
+		{
+			unquoted: "SELECT @@1policy",
+			quoted:   "SELECT @@`1policy`",
+			wantText: "SELECT @@`1policy`",
+		},
+		{
+			unquoted: "SET @@PERSIST.validate_password.1policy = 1",
+			quoted:   "SET @@PERSIST.validate_password.`1policy` = 1",
+			wantText: "SET @@PERSIST . `validate_password` . `1policy` = ?",
+		},
+	} {
+		gotUnquotedText, _, err := ComputeStatementDigestText(ctx, pair.unquoted, "", 1024)
+		require.NoError(t, err, pair.unquoted)
+		require.Equal(t, pair.wantText, gotUnquotedText, pair.unquoted)
+		gotQuotedText, _, err := ComputeStatementDigestText(ctx, pair.quoted, "", 1024)
+		require.NoError(t, err, pair.quoted)
+		require.Equal(t, pair.wantText, gotQuotedText, pair.quoted)
+
+		hUnquoted, _, err := ComputeStatementDigest(ctx, pair.unquoted, "", 1024)
+		require.NoError(t, err, pair.unquoted)
+		hQuoted, _, err := ComputeStatementDigest(ctx, pair.quoted, "", 1024)
+		require.NoError(t, err, pair.quoted)
+		require.Equal(t, hQuoted, hUnquoted, pair.unquoted)
+	}
+
+	// 3. PERSIST / PERSIST_ONLY scopes allowed only in SET assignment targets.
+	for _, badSQL := range []string{
+		"SELECT @@PERSIST.validate_password.policy",
+		"SELECT @@PERSIST_ONLY.validate_password.policy",
+		"SELECT (@@PERSIST.validate_password.policy)",
+		"SELECT 1 FROM t WHERE @@PERSIST.validate_password.policy = 1",
+		"SET @x = @@PERSIST.validate_password.policy",
+		"SET @@GLOBAL.a = @@PERSIST.validate_password.policy",
+		"SET @@PERSIST.a = @@PERSIST_ONLY.b.c",
+		"UPDATE t SET a = @@PERSIST.b.c",
+	} {
+		_, _, err := ComputeStatementDigestText(ctx, badSQL, "", 1024)
+		require.Error(t, err, badSQL)
+	}
+
+	for _, tc := range []struct {
+		sql      string
+		wantText string
+	}{
+		{
+			sql:      "SELECT @@PERSIST.policy",
+			wantText: "SELECT @@`PERSIST` . `policy`",
+		},
+		{
+			sql:      "SELECT @@PERSIST_ONLY.policy",
+			wantText: "SELECT @@`PERSIST_ONLY` . `policy`",
+		},
+		{
+			sql:      "SET @@PERSIST.validate_password.policy = 1",
+			wantText: "SET @@PERSIST . `validate_password` . `policy` = ?",
+		},
+		{
+			sql:      "SET @@PERSIST_ONLY.validate_password.policy = 1",
+			wantText: "SET @@PERSIST_ONLY . `validate_password` . `policy` = ?",
+		},
+		{
+			sql:      "SET @@PERSIST.max_digest_length = 1",
+			wantText: "SET @@PERSIST . `max_digest_length` = ?",
+		},
+		{
+			sql:      "SET @@PERSIST_ONLY.max_digest_length := 1",
+			wantText: "SET @@PERSIST_ONLY . `max_digest_length` := ?",
+		},
+		{
+			sql:      "SET a = 1, @@PERSIST.validate_password.policy = 2",
+			wantText: "SET `a` = ? , @@PERSIST . `validate_password` . `policy` = ?",
+		},
+		{
+			sql:      "SET @@PERSIST.a = @@PERSIST.b",
+			wantText: "SET @@PERSIST . `a` = @@`PERSIST` . `b`",
+		},
+	} {
+		gotText, _, err := ComputeStatementDigestText(ctx, tc.sql, "", 1024)
+		require.NoError(t, err, tc.sql)
+		require.Equal(t, tc.wantText, gotText, tc.sql)
+	}
+
+	// 4. All MySQL 8.4 charset introducers emit (_charset) ? before literals while staying identifiers elsewhere.
+	baseCharsetHash, _, err := ComputeStatementDigest(ctx, "SELECT _utf8mb4 'x'", "", 1024)
+	require.NoError(t, err)
+	allCharsets := []string{
+		"_armscii8", "_ascii", "_big5", "_binary", "_cp1250", "_cp1251", "_cp1256", "_cp1257",
+		"_cp850", "_cp852", "_cp866", "_cp932", "_dec8", "_eucjpms", "_euckr", "_gb18030",
+		"_gb2312", "_gbk", "_geostd8", "_greek", "_hebrew", "_hp8", "_keybcs2", "_koi8r",
+		"_koi8u", "_latin1", "_latin2", "_latin5", "_latin7", "_macce", "_macroman", "_sjis",
+		"_swe7", "_tis620", "_ucs2", "_ujis", "_utf16", "_utf16le", "_utf32", "_utf8",
+		"_utf8mb3", "_utf8mb4",
+	}
+	for _, cs := range allCharsets {
+		for _, lit := range []string{" 'x'", "'x'", " \"x\"", "\"x\"", " /* c */ 'x'", " X'61'", " 0x61", " b'1'", " 0b1"} {
+			sql := "SELECT " + cs + lit
+			gotText, _, err := ComputeStatementDigestText(ctx, sql, "", 1024)
+			require.NoError(t, err, sql)
+			require.Equal(t, "SELECT (_charset) ?", gotText, sql)
+			gotHash, _, err := ComputeStatementDigest(ctx, sql, "", 1024)
+			require.NoError(t, err, sql)
+			require.Equal(t, baseCharsetHash, gotHash, sql)
+		}
+	}
+	for _, tc := range []struct {
+		sql      string
+		sqlMode  string
+		wantText string
+	}{
+		{sql: "SELECT _latin1 FROM t", wantText: "SELECT `_latin1` FROM `t`"},
+		{sql: "SELECT t._latin1 'x' FROM t", wantText: "SELECT `t` . `_latin1` ? FROM `t`"},
+		{sql: "SELECT _latin1_extra 'x'", wantText: "SELECT `_latin1_extra` ?"},
+		{sql: "SELECT _latin1table 'x'", wantText: "SELECT `_latin1table` ?"},
+		{sql: "SELECT _unknown_cs 'x'", wantText: "SELECT `_unknown_cs` ?"},
+		{sql: `SELECT _latin1 "a" "b"`, wantText: "SELECT (_charset) ? ?"},
+		{sql: `SELECT _latin1 "x"`, sqlMode: "ANSI_QUOTES", wantText: "SELECT `_latin1` `x`"},
+	} {
+		gotText, _, err := ComputeStatementDigestText(ctx, tc.sql, tc.sqlMode, 1024)
+		require.NoError(t, err, tc.sql)
+		require.Equal(t, tc.wantText, gotText, tc.sql)
+	}
+
+	// Non-adjacent numeric literals after dot and invalid 0b literals after introducers must fail,
+	// while backtick-quoted two-part PERSIST/PERSIST_ONLY system variables must succeed.
+	for _, badSQL := range []string{
+		"SELECT @@GLOBAL.validate_password. 123",
+		"SELECT @@GLOBAL.validate_password. 1e5",
+		"SELECT @@GLOBAL.validate_password. 0x1",
+		"SELECT @@GLOBAL.validate_password. 0b1",
+		"SELECT @@GLOBAL. 123",
+		"SELECT @@GLOBAL. 1e2",
+		"SELECT @@validate_password. 123",
+		"SELECT @@GLOBAL.123. 456",
+		"SELECT @@GLOBAL.validate_password./* c */123",
+		"SELECT @@GLOBAL.validate_password./*!80000 123 */",
+		"SELECT @@GLOBAL./*!80000 123 */",
+		"SELECT _latin1 0b2",
+		"SELECT _latin1 0b1a",
+		"SELECT _latin1 0b",
+		"SELECT _utf8mb4 0b2",
+		"SELECT @@`PERSIST`.a.b",
+		"SELECT @@`GLOBAL`.policy",
+	} {
+		_, _, err := ComputeStatementDigestText(ctx, badSQL, "", 1024)
+		require.Error(t, err, badSQL)
+	}
+	for _, tc := range []struct {
+		sql      string
+		wantText string
+	}{
+		{sql: "SELECT @@GLOBAL.validate_password. 1Policy", wantText: "SELECT @@GLOBAL . `validate_password` . `1Policy`"},
+		{sql: "SELECT @@`PERSIST`.policy", wantText: "SELECT @@`PERSIST` . `policy`"},
+		{sql: "SELECT @@`PERSIST_ONLY`.policy", wantText: "SELECT @@`PERSIST_ONLY` . `policy`"},
+		{sql: "SET @@`PERSIST`.policy = 1", wantText: "SET @@`PERSIST` . `policy` = ?"},
+		{sql: "SET @@`PERSIST_ONLY`.policy = 1", wantText: "SET @@`PERSIST_ONLY` . `policy` = ?"},
+	} {
+		gotText, _, err := ComputeStatementDigestText(ctx, tc.sql, "", 1024)
+		require.NoError(t, err, tc.sql)
+		require.Equal(t, tc.wantText, gotText, tc.sql)
 	}
 }
 

@@ -174,7 +174,7 @@ SELECT `a` IS ! NULL , `t` . `not` FROM `t`
 SET sql_mode = @saved_sql_mode;
 SELECT STATEMENT_DIGEST_TEXT('SELECT @@GLOBAL.max_digest_length, @@SESSION.autocommit, @@LOCAL.autocommit, @@PERSIST.max_connections, @@PERSIST_ONLY.max_connections');
 ➤ STATEMENT_DIGEST_TEXT(SELECT @@GLOBAL.max_digest_length, @@SESSION.autocommit, @@LOCAL.autocommit, @@PERSIST.max_connections, @@PERSIST_ONLY.max_connections)[-1,16383,0]  𝄀
-SELECT @@GLOBAL . `max_digest_length` , @@SESSION . `autocommit` , @@LOCAL . `autocommit` , @@PERSIST . `max_connections` , @@PERSIST_ONLY . `max_connections`
+SELECT @@GLOBAL . `max_digest_length` , @@SESSION . `autocommit` , @@LOCAL . `autocommit` , @@`PERSIST` . `max_connections` , @@`PERSIST_ONLY` . `max_connections`
 SELECT STATEMENT_DIGEST('SELECT @@GLOBAL.max_digest_length') = STATEMENT_DIGEST('SELECT @@global.max_digest_length');
 ➤ STATEMENT_DIGEST(SELECT @@GLOBAL.max_digest_length) = STATEMENT_DIGEST(SELECT @@global.max_digest_length)[-6,8,0]  𝄀
 1
@@ -311,4 +311,60 @@ SELECT @@GLOBAL . `validate_password` . `policy`  ¦  SELECT @@GLOBAL . `validat
 SELECT STATEMENT_DIGEST_TEXT('SELECT @@validate_password."policy"'), STATEMENT_DIGEST('SELECT @@validate_password."policy"') = STATEMENT_DIGEST('SELECT @@validate_password.policy');
 ➤ STATEMENT_DIGEST_TEXT(SELECT @@validate_password."policy")[-1,16383,0]  ¦  STATEMENT_DIGEST(SELECT @@validate_password."policy") = STATEMENT_DIGEST(SELECT @@validate_password.policy)[-6,8,0]  𝄀
 SELECT @@`validate_password` . `policy`  ¦  1
+SET sql_mode = @saved_sql_mode;
+SELECT STATEMENT_DIGEST_TEXT('SELECT @@GLOBAL./*!80000 sql_mode */'), STATEMENT_DIGEST('SELECT @@GLOBAL./*!80000 sql_mode */') = STATEMENT_DIGEST('SELECT @@GLOBAL.sql_mode');
+➤ STATEMENT_DIGEST_TEXT(SELECT @@GLOBAL./*!80000 sql_mode */)[-1,16383,0]  ¦  STATEMENT_DIGEST(SELECT @@GLOBAL./*!80000 sql_mode */) = STATEMENT_DIGEST(SELECT @@GLOBAL.sql_mode)[-6,8,0]  𝄀
+SELECT @@GLOBAL . `sql_mode`  ¦  1
+SELECT STATEMENT_DIGEST_TEXT('SELECT @@GLOBAL/*!99999 ignored */.sql_mode'), STATEMENT_DIGEST('SELECT @@GLOBAL/*!99999 ignored */.sql_mode') = STATEMENT_DIGEST('SELECT @@GLOBAL.sql_mode');
+➤ STATEMENT_DIGEST_TEXT(SELECT @@GLOBAL/*!99999 ignored */.sql_mode)[-1,16383,0]  ¦  STATEMENT_DIGEST(SELECT @@GLOBAL/*!99999 ignored */.sql_mode) = STATEMENT_DIGEST(SELECT @@GLOBAL.sql_mode)[-6,8,0]  𝄀
+SELECT @@GLOBAL . `sql_mode`  ¦  1
+SELECT STATEMENT_DIGEST_TEXT('SELECT @@GLOBAL./*!80000 validate_password */.policy'), STATEMENT_DIGEST('SELECT @@GLOBAL./*!80000 validate_password */.policy') = STATEMENT_DIGEST('SELECT @@GLOBAL.validate_password.policy');
+➤ STATEMENT_DIGEST_TEXT(SELECT @@GLOBAL./*!80000 validate_password */.policy)[-1,16383,0]  ¦  STATEMENT_DIGEST(SELECT @@GLOBAL./*!80000 validate_password */.policy) = STATEMENT_DIGEST(SELECT @@GLOBAL.validate_password.policy)[-6,8,0]  𝄀
+SELECT @@GLOBAL . `validate_password` . `policy`  ¦  1
+SELECT STATEMENT_DIGEST_TEXT('SELECT @@GLOBAL.validate_password./*!80000 policy */'), STATEMENT_DIGEST('SELECT @@GLOBAL.validate_password./*!80000 policy */') = STATEMENT_DIGEST('SELECT @@GLOBAL.validate_password.policy');
+➤ STATEMENT_DIGEST_TEXT(SELECT @@GLOBAL.validate_password./*!80000 policy */)[-1,16383,0]  ¦  STATEMENT_DIGEST(SELECT @@GLOBAL.validate_password./*!80000 policy */) = STATEMENT_DIGEST(SELECT @@GLOBAL.validate_password.policy)[-6,8,0]  𝄀
+SELECT @@GLOBAL . `validate_password` . `policy`  ¦  1
+SELECT STATEMENT_DIGEST_TEXT('SELECT @@GLOBAL./*! sql_mode */'), STATEMENT_DIGEST('SELECT @@GLOBAL./*! sql_mode */') = STATEMENT_DIGEST('SELECT @@GLOBAL.sql_mode');
+➤ STATEMENT_DIGEST_TEXT(SELECT @@GLOBAL./*! sql_mode */)[-1,16383,0]  ¦  STATEMENT_DIGEST(SELECT @@GLOBAL./*! sql_mode */) = STATEMENT_DIGEST(SELECT @@GLOBAL.sql_mode)[-6,8,0]  𝄀
+SELECT @@GLOBAL . `sql_mode`  ¦  1
+SELECT STATEMENT_DIGEST_TEXT('SELECT @@GLOBAL.validate_password.1policy'), STATEMENT_DIGEST('SELECT @@GLOBAL.validate_password.1policy') = STATEMENT_DIGEST('SELECT @@GLOBAL.validate_password.`1policy`');
+➤ STATEMENT_DIGEST_TEXT(SELECT @@GLOBAL.validate_password.1policy)[-1,16383,0]  ¦  STATEMENT_DIGEST(SELECT @@GLOBAL.validate_password.1policy) = STATEMENT_DIGEST(SELECT @@GLOBAL.validate_password.`1policy`)[-6,8,0]  𝄀
+SELECT @@GLOBAL . `validate_password` . `1policy`  ¦  1
+SELECT STATEMENT_DIGEST_TEXT('SELECT @@GLOBAL.validate_password. 1policy'), STATEMENT_DIGEST('SELECT @@GLOBAL.validate_password. 1policy') = STATEMENT_DIGEST('SELECT @@GLOBAL.validate_password.`1policy`');
+➤ STATEMENT_DIGEST_TEXT(SELECT @@GLOBAL.validate_password. 1policy)[-1,16383,0]  ¦  STATEMENT_DIGEST(SELECT @@GLOBAL.validate_password. 1policy) = STATEMENT_DIGEST(SELECT @@GLOBAL.validate_password.`1policy`)[-6,8,0]  𝄀
+SELECT @@GLOBAL . `validate_password` . `1policy`  ¦  1
+SELECT STATEMENT_DIGEST_TEXT('SELECT @@GLOBAL.validate_password. 123');
+Could not parse argument to digest function: "You have an error in your SQL syntax; check the manual that corresponds to your MatrixOne server version for the right syntax to use. syntax error at line 1 column 34 near ". 123";".
+SELECT STATEMENT_DIGEST_TEXT('SELECT @@GLOBAL.validate_password. 1e5');
+Could not parse argument to digest function: "You have an error in your SQL syntax; check the manual that corresponds to your MatrixOne server version for the right syntax to use. syntax error at line 1 column 34 near ". 1e5";".
+SELECT STATEMENT_DIGEST_TEXT('SELECT @@PERSIST.validate_password.policy');
+Could not parse argument to digest function: "You have an error in your SQL syntax; check the manual that corresponds to your MatrixOne server version for the right syntax to use. system variable syntax error at line 1 column 41 near " @@PERSIST.validate_password.policy";".
+SELECT STATEMENT_DIGEST_TEXT('SELECT @@PERSIST_ONLY.validate_password.policy');
+Could not parse argument to digest function: "You have an error in your SQL syntax; check the manual that corresponds to your MatrixOne server version for the right syntax to use. system variable syntax error at line 1 column 46 near " @@PERSIST_ONLY.validate_password.policy";".
+SELECT STATEMENT_DIGEST_TEXT('SET @@GLOBAL.a = @@PERSIST.validate_password.policy');
+Could not parse argument to digest function: "You have an error in your SQL syntax; check the manual that corresponds to your MatrixOne server version for the right syntax to use. system variable syntax error at line 1 column 51 near " @@PERSIST.validate_password.policy";".
+SELECT STATEMENT_DIGEST_TEXT('SELECT @@PERSIST.policy'), STATEMENT_DIGEST_TEXT('SET @@PERSIST.validate_password.policy = 1'), STATEMENT_DIGEST_TEXT('SET @@PERSIST_ONLY.validate_password.policy = 1');
+➤ STATEMENT_DIGEST_TEXT(SELECT @@PERSIST.policy)[-1,16383,0]  ¦  STATEMENT_DIGEST_TEXT(SET @@PERSIST.validate_password.policy = 1)[-1,16383,0]  ¦  STATEMENT_DIGEST_TEXT(SET @@PERSIST_ONLY.validate_password.policy = 1)[-1,16383,0]  𝄀
+SELECT @@`PERSIST` . `policy`  ¦  SET @@PERSIST . `validate_password` . `policy` = ?  ¦  SET @@PERSIST_ONLY . `validate_password` . `policy` = ?
+SELECT STATEMENT_DIGEST_TEXT('SET a = 1, @@PERSIST.validate_password.policy = 2'), STATEMENT_DIGEST_TEXT('SET @@PERSIST.a = @@PERSIST.b');
+➤ STATEMENT_DIGEST_TEXT(SET a = 1, @@PERSIST.validate_password.policy = 2)[-1,16383,0]  ¦  STATEMENT_DIGEST_TEXT(SET @@PERSIST.a = @@PERSIST.b)[-1,16383,0]  𝄀
+SET `a` = ? , @@PERSIST . `validate_password` . `policy` = ?  ¦  SET @@PERSIST . `a` = @@`PERSIST` . `b`
+SELECT STATEMENT_DIGEST_TEXT('SELECT @@`PERSIST`.policy'), STATEMENT_DIGEST_TEXT('SET @@`PERSIST_ONLY`.policy = 1');
+➤ STATEMENT_DIGEST_TEXT(SELECT @@`PERSIST`.policy)[-1,16383,0]  ¦  STATEMENT_DIGEST_TEXT(SET @@`PERSIST_ONLY`.policy = 1)[-1,16383,0]  𝄀
+SELECT @@`PERSIST` . `policy`  ¦  SET @@`PERSIST_ONLY` . `policy` = ?
+SELECT STATEMENT_DIGEST_TEXT("SELECT _latin1 'x'"), STATEMENT_DIGEST_TEXT('SELECT _latin1 "x"'), STATEMENT_DIGEST_TEXT("SELECT _latin1 X'61'"), STATEMENT_DIGEST_TEXT('SELECT _latin1 0x61'), STATEMENT_DIGEST_TEXT("SELECT _latin1 b'1'");
+➤ STATEMENT_DIGEST_TEXT(SELECT _latin1 'x')[-1,16383,0]  ¦  STATEMENT_DIGEST_TEXT(SELECT _latin1 "x")[-1,16383,0]  ¦  STATEMENT_DIGEST_TEXT(SELECT _latin1 X'61')[-1,16383,0]  ¦  STATEMENT_DIGEST_TEXT(SELECT _latin1 0x61)[-1,16383,0]  ¦  STATEMENT_DIGEST_TEXT(SELECT _latin1 b'1')[-1,16383,0]  𝄀
+SELECT (_charset) ?  ¦  SELECT (_charset) ?  ¦  SELECT (_charset) ?  ¦  SELECT (_charset) ?  ¦  SELECT (_charset) ?
+SELECT STATEMENT_DIGEST("SELECT _latin1 'x'") = STATEMENT_DIGEST("SELECT _utf8mb4 'x'"), STATEMENT_DIGEST('SELECT _latin1 "x"') = STATEMENT_DIGEST("SELECT _utf8mb4 'x'"), STATEMENT_DIGEST("SELECT _gbk 'x'") = STATEMENT_DIGEST("SELECT _utf8mb4 'x'");
+➤ STATEMENT_DIGEST(SELECT _latin1 'x') = STATEMENT_DIGEST(SELECT _utf8mb4 'x')[-6,8,0]  ¦  STATEMENT_DIGEST(SELECT _latin1 "x") = STATEMENT_DIGEST(SELECT _utf8mb4 'x')[-6,8,0]  ¦  STATEMENT_DIGEST(SELECT _gbk 'x') = STATEMENT_DIGEST(SELECT _utf8mb4 'x')[-6,8,0]  𝄀
+1  ¦  1  ¦  1
+SELECT STATEMENT_DIGEST_TEXT('SELECT _latin1 FROM t'), STATEMENT_DIGEST_TEXT("SELECT t._latin1 'x' FROM t");
+➤ STATEMENT_DIGEST_TEXT(SELECT _latin1 FROM t)[-1,16383,0]  ¦  STATEMENT_DIGEST_TEXT(SELECT t._latin1 'x' FROM t)[-1,16383,0]  𝄀
+SELECT `_latin1` FROM `t`  ¦  SELECT `t` . `_latin1` ? FROM `t`
+SELECT STATEMENT_DIGEST_TEXT('SELECT _latin1 0b2');
+Could not parse argument to digest function: "You have an error in your SQL syntax; check the manual that corresponds to your MatrixOne server version for the right syntax to use. syntax error at line 1 column 18 near " _latin1 0b2";".
+SET sql_mode = 'ANSI_QUOTES';
+SELECT STATEMENT_DIGEST_TEXT('SELECT _latin1 "x"');
+➤ STATEMENT_DIGEST_TEXT(SELECT _latin1 "x")[-1,16383,0]  𝄀
+SELECT `_latin1` `x`
 SET sql_mode = @saved_sql_mode;

@@ -591,6 +591,15 @@ func isOptimizerHintPrefixToken(tok int) bool {
 	}
 }
 
+func isExprAllowedSystemVarScope(scope string) bool {
+	switch strings.ToUpper(scope) {
+	case "GLOBAL", "SESSION", "LOCAL":
+		return true
+	default:
+		return false
+	}
+}
+
 func systemVarScopeKeyword(scope string) (int, string, bool) {
 	switch strings.ToUpper(scope) {
 	case "GLOBAL":
@@ -685,6 +694,8 @@ func appendRawDigestTokens(s *digestStorage, raw []digestToken, flags SQLModeFla
 	prevPrevLogicTok := 0
 	prevLogicTok := 0
 	inDDLClause := false
+	inSetStmt := false
+	expectSetLHS := false
 	parenDepth := 0
 	ddlExprStartDepth := 0
 	unaryRun := 0
@@ -696,6 +707,17 @@ func appendRawDigestTokens(s *digestStorage, raw []digestToken, flags SQLModeFla
 			inDDLClause = true
 		} else if tok.id == SELECT || tok.id == VALUES || tok.id == VALUE {
 			inDDLClause = false
+		}
+		if prevLogicTok == 0 && tok.id == SET {
+			inSetStmt = true
+			expectSetLHS = true
+		} else if inSetStmt && parenDepth == 0 {
+			switch tok.id {
+			case '=', ASSIGNMENT:
+				expectSetLHS = false
+			case ',':
+				expectSetLHS = true
+			}
 		}
 
 		if tok.hintTokID != 0 {
@@ -781,16 +803,25 @@ func appendRawDigestTokens(s *digestStorage, raw []digestToken, flags SQLModeFla
 			unaryRun = 0
 			appendNormalizedDigestToken(s, digestToken{id: AT_AT_ID, text: "@@"})
 			if tok.text != "" && !s.full {
-				if tok.sysVarScope != "" {
-					if scopeTokID, upperScope, ok := systemVarScopeKeyword(tok.sysVarScope); ok {
+				scope := tok.sysVarScope
+				components := tok.sysVarComponents
+				if scope != "" && !isExprAllowedSystemVarScope(scope) && !(inSetStmt && expectSetLHS) {
+					merged := make([]string, 0, 1+len(components))
+					merged = append(merged, scope)
+					merged = append(merged, components...)
+					components = merged
+					scope = ""
+				}
+				if scope != "" {
+					if scopeTokID, upperScope, ok := systemVarScopeKeyword(scope); ok {
 						appendNormalizedDigestToken(s, digestToken{id: scopeTokID, text: upperScope})
 						if !s.full {
 							appendNormalizedDigestToken(s, digestToken{id: '.', text: "."})
 						}
 					}
 				}
-				if len(tok.sysVarComponents) > 0 {
-					for i, comp := range tok.sysVarComponents {
+				if len(components) > 0 {
+					for i, comp := range components {
 						if s.full {
 							break
 						}
