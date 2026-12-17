@@ -110,6 +110,90 @@ func TestReadOnlyTransactionAdmission(t *testing.T) {
 	th.invalidateTxnUnsafe()
 }
 
+func TestReadOnlyNestedLockAdmission(t *testing.T) {
+	ses := newTestSession(t, gomock.NewController(t))
+	defer ses.Close()
+	ses.SetDatabaseName("db")
+	ses.AddTempTable("db", "tmp", "temp_1")
+	th := ses.GetTxnHandler()
+	th.txnOp, th.txnReadOnly = newTestTxnOp(), true
+	defer th.invalidateTxnUnsafe()
+	ec := &ExecCtx{reqCtx: t.Context(), ses: ses}
+	check := func(t *testing.T, st tree.Statement, input *UserInput, denied bool) {
+		t.Helper()
+		err := enforceReadOnlyTxnAccessMode(ses, ec, input, st)
+		if denied {
+			var sqlErr *moerr.Error
+			require.ErrorAs(t, err, &sqlErr)
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrCantExecuteInReadOnlyTransaction))
+			require.Equal(t, uint16(1792), sqlErr.MySQLCode())
+			require.Equal(t, "25006", sqlErr.SqlState())
+		} else {
+			require.NoError(t, err)
+		}
+		active, readOnly := th.readOnlyMode()
+		require.True(t, active && readOnly)
+	}
+	for _, tc := range []struct {
+		sql    string
+		denied bool
+	}{
+		{"set session group_concat_max_len = (select id from perm_t limit 1 for update)", true},
+		{"set @a = 1, @b = (select id from perm_t for update)", true},
+		{"do @a := 1, (select id from perm_t for update)", true},
+		{"select (select id from perm_t for update)", true},
+		{"with c as (select id from perm_t for update) select id from c", true},
+		{"select 0 union all (select id from perm_t for update)", true},
+		{"((select id from perm_t for update))", true},
+		{"values row((select id from perm_t for update))", true},
+		{"insert into tmp values ((select id from perm_t for update))", true},
+		{"update tmp set id = (select id from perm_t for update)", true},
+		{"replace into tmp select id from perm_t for update", true},
+		{"delete from tmp where id in (select id from perm_t for update)", true},
+		{"explain analyze select (select id from perm_t for update)", true},
+		{"set @a = (select id from (select id from perm_t) d for update)", true},
+		{"set @a = (select id from tmp for update)", false},
+		{"set @a = (select id from perm_t for share)", false},
+		{"set @a = (select id from perm_t)", false},
+		{"select (select id from perm_t) from tmp for update", false},
+		{"with c as (select id from tmp) select (select id from c for update)", false},
+		{"with c as (select id from tmp) select (select id from db.c for update)", true},
+		{"explain select (select id from perm_t for update)", false},
+	} {
+		t.Run(tc.sql, func(t *testing.T) {
+			check(t, parseReadOnlyStatement(t, tc.sql), &UserInput{}, tc.denied)
+		})
+	}
+
+	// PREPARE captures the database and remapping for both EXECUTE protocols.
+	for _, tc := range []struct {
+		db, sql string
+		denied  bool
+	}{
+		{"otherdb", "set @a = (select id from tmp for update)", true},
+		{"src", "set @a = (select id from tmp for update)", false},
+		{"otherdb", "set @a = (select id from src.tmp for update)", false},
+	} {
+		st, err := parsers.ParseOne(t.Context(), dialect.MYSQL, tc.sql, 1)
+		require.NoError(t, err)
+		require.NoError(t, ses.SetPrepareStmt(t.Context(), "lock_probe", &PrepareStmt{
+			Name: "lock_probe", PrepareStmt: st, defaultDatabase: tc.db, remapDb: map[string]string{"src": "db"},
+		}))
+		check(t, parseReadOnlyStatement(t, "execute lock_probe"), &UserInput{}, tc.denied)
+		check(t, st, &UserInput{isBinaryProtExecute: true, stmtName: "lock_probe"}, tc.denied)
+		require.True(t, ses.RemovePrepareStmt("lock_probe"))
+	}
+
+	st := parseReadOnlyStatement(t, "select id from perm_t for update").(*tree.Select)
+	do := &tree.Do{Exprs: []tree.DoExpr{{Expr: &tree.Subquery{Select: st}}}}
+	for _, mode := range []tree.SelectLockType{
+		tree.SelectLockForUpdate, tree.SelectLockForUpdateNoWait, tree.SelectLockForUpdateWaitN, tree.SelectLockForUpdateSkipLocked,
+	} {
+		st.SelectLockInfo.LockType = mode
+		check(t, do, &UserInput{}, true)
+	}
+}
+
 func parseReadOnlyStatement(t *testing.T, sql string) tree.Statement {
 	t.Helper()
 	st, err := parsers.ParseOne(context.Background(), dialect.MYSQL, sql, 1)
@@ -298,7 +382,7 @@ func TestReviewNestedReadOnlyWrites(t *testing.T) {
 		ec := &ExecCtx{reqCtx: t.Context(), ses: s, stmt: parseReadOnlyStatement(t, "insert into p values(1)")}
 		err := executeStmtInBack(s, nil, ec)
 		require.True(t, moerr.IsMoErrCode(err, moerr.ErrCantExecuteInReadOnlyTransaction))
-		require.False(t, statementRequiresPersistentWriteAccess(s, parseReadOnlyStatement(t, "select 1"), "db", ec))
+		require.False(t, statementRequiresPersistentWriteAccess(s, parseReadOnlyStatement(t, "select 1"), "db", nil, ec))
 	}
 	err := (&SqlHelper{ses: ses}).CheckDatabaseWrite(context.Background(), "db")
 	require.True(t, moerr.IsMoErrCode(err, moerr.ErrCantExecuteInReadOnlyTransaction))
@@ -318,7 +402,7 @@ func TestReviewTemporaryJoinTargets(t *testing.T) {
 		"update tmp a join p b on a.id=b.id set a.id=b.id": false,
 		"update tmp a join p b on a.id=b.id set b.id=a.id": true,
 	} {
-		require.Equal(t, write, statementRequiresPersistentWriteAccess(ses, parseReadOnlyStatement(t, sql), "db", &ExecCtx{}), sql)
+		require.Equal(t, write, statementRequiresPersistentWriteAccess(ses, parseReadOnlyStatement(t, sql), "db", nil, &ExecCtx{}), sql)
 	}
 }
 
@@ -569,7 +653,7 @@ func TestReadOnlyExecutionPlans(t *testing.T) {
 	}
 	for _, sql := range []string{"explain analyze " + nested, "insert into tmp select id from p for update"} {
 		ec.stmt = parseReadOnlyStatement(t, sql)
-		require.NoError(t, enforceReadOnlyTxnAccessMode(ses, ec, ec.input, ec.stmt), sql)
+		denied(enforceReadOnlyTxnAccessMode(ses, ec, ec.input, ec.stmt))
 		cw := InitTxnComputationWrapper(ses, ec.stmt, ec.proc)
 		ec.cw = cw
 		_, err := cw.Compile(ec, nil)
@@ -585,6 +669,7 @@ func TestReadOnlyExecutionPlans(t *testing.T) {
 	}
 	denied(enforceReadOnlyTxnAccessMode(ses, ec, ec.input, parseReadOnlyStatement(t, "delete p from tmp join p on tmp.id=p.id")))
 
+	// Exercise the prepared-plan guard independently of the earlier AST guard:
 	// PREPARE while p resolves to a temporary table, then remove the shadow.
 	ses.AddTempTable("mo_catalog", "p", "tmp")
 	prepared.Sql, prepared.defaultDatabase = nested, "mo_catalog"
@@ -599,7 +684,7 @@ func TestReadOnlyExecutionPlans(t *testing.T) {
 	prepared.tempTableVersion = ses.GetTempTableVersion()
 	ses.RemoveTempTable("mo_catalog", "p")
 	ec.cw, ec.input, ec.stmt = binary, binaryInput, st
-	require.NoError(t, enforceReadOnlyTxnAccessMode(ses, ec, ec.input, st))
+	denied(enforceReadOnlyTxnAccessMode(ses, ec, ec.input, st))
 	_, err = binary.Compile(ec, nil)
 	denied(err)
 	require.Equal(t, ses.GetTempTableVersion(), prepared.tempTableVersion)
@@ -613,7 +698,7 @@ func TestReadOnlyExecutionPlans(t *testing.T) {
 	defer textCW.Free()
 	ec.cw, ec.input, ec.stmt = textCW, &UserInput{}, execute
 	ec.prepareStmt = nil
-	require.NoError(t, enforceReadOnlyTxnAccessMode(ses, ec, ec.input, execute))
+	denied(enforceReadOnlyTxnAccessMode(ses, ec, ec.input, execute))
 	_, err = textCW.Compile(ec, nil)
 	denied(err)
 }

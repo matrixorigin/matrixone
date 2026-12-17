@@ -149,6 +149,37 @@ func TestTxnReadOnlyAssignmentSQL(t *testing.T) {
 			require.NoError(t, exec("deallocate prepare p"))
 			assertNextValue(2)
 		})
+		run("read-only SET rejects exclusive locks before assignments", func(t *testing.T, exec func(string) error, conn *sql.Conn) {
+			require.NoError(t, exec("create table perm_t (id int primary key, v int)"))
+			require.NoError(t, exec("insert into perm_t values (1, 4096)"))
+			require.NoError(t, exec("set session group_concat_max_len = 2048"))
+			require.NoError(t, exec("set @a = 7, @b = 8"))
+			require.NoError(t, exec("create procedure ps_lock() 'begin set @a = 1, @b = (select v from perm_t limit 1 for update); end'"))
+			require.NoError(t, exec("start transaction read only"))
+			for _, stmt := range []string{
+				"set session group_concat_max_len = (select v from perm_t limit 1 for update)",
+				"set @a = 1, @b = (select v from perm_t limit 1 for update)",
+				"call ps_lock()",
+			} {
+				mysqlError(t, exec(stmt), 1792, "25006")
+				var maxLen, a, b, value int
+				require.NoError(t, conn.QueryRowContext(ctx, "select @@session.group_concat_max_len, @a, @b, v from perm_t where id=1").
+					Scan(&maxLen, &a, &b, &value))
+				require.Equal(t, 2048, maxLen, stmt)
+				require.Equal(t, 7, a, stmt)
+				require.Equal(t, 8, b, stmt)
+				require.Equal(t, 4096, value, stmt)
+			}
+
+			// A writer on another connection must be able to update the row
+			// while this transaction is still open.
+			writeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			defer cancel()
+			_, err := db.ExecContext(writeCtx, "update read_only_assignment.perm_t set v=8192 where id=1")
+			require.NoError(t, err)
+			mysqlError(t, exec("insert into perm_t values (2, 4096)"), 1792, "25006")
+			require.NoError(t, exec("rollback"))
+		})
 		run("session mode preserves the active transaction", func(t *testing.T, exec func(string) error, conn *sql.Conn) {
 			require.NoError(t, exec("begin"))
 			require.NoError(t, exec("insert into t values (20)"))
