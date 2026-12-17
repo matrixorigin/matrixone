@@ -2268,6 +2268,16 @@ func TestUpdateAndDeleteSkipWriteTargetQueryRootAuthorization(t *testing.T) {
 			wantAuth: []string{"tpch.root_v"},
 		},
 		{
+			name:     "joined delete target skipped while joined view authorized",
+			sql:      "delete s from tpch.nation as s join tpch.root_v as v on s.n_name = v.n_name",
+			wantAuth: []string{"tpch.root_v"},
+		},
+		{
+			name:     "joined update target skipped while joined read table authorized",
+			sql:      "update tpch.nation as s join tpch.region as r on s.n_regionkey = r.r_regionkey set s.n_name = 'x'",
+			wantAuth: []string{"tpch.region", "tpch.region"},
+		},
+		{
 			name:     "subquery read table still authorized",
 			sql:      "update tpch.nation set n_name = 'x' where n_regionkey in (select r_regionkey from tpch.region) and exists (select 1 from tpch.root_v)",
 			wantAuth: []string{"tpch.region", "tpch.root_v"},

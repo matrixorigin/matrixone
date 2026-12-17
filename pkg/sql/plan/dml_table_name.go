@@ -40,6 +40,39 @@ func CollectDeleteSourceAliases(tableRefs tree.TableExprs) map[string]deleteSour
 	return aliases
 }
 
+func collectDeleteWriteTargetNodes(stmt *tree.Delete) []*tree.TableName {
+	if stmt == nil || len(stmt.Tables) == 0 {
+		return nil
+	}
+	if len(stmt.TableRefs) == 0 {
+		var nodes []*tree.TableName
+		for _, tbl := range stmt.Tables {
+			walkDMLSourceAliases(tbl, "", func(_ string, source *tree.TableName, _ bool) {
+				nodes = append(nodes, source)
+			})
+		}
+		return nodes
+	}
+	sourceNodes := make(map[string]*tree.TableName)
+	for _, ref := range stmt.TableRefs {
+		walkDMLSourceAliases(ref, "", func(alias string, source *tree.TableName, _ bool) {
+			sourceNodes[alias] = source
+		})
+	}
+	nodes := make([]*tree.TableName, 0, len(stmt.Tables))
+	for _, tbl := range stmt.Tables {
+		if aliasTbl, ok := tbl.(*tree.AliasedTableExpr); ok {
+			tbl = aliasTbl.Expr
+		}
+		if astTbl, ok := tbl.(*tree.TableName); ok {
+			if node := sourceNodes[string(astTbl.ObjectName)]; node != nil {
+				nodes = append(nodes, node)
+			}
+		}
+	}
+	return nodes
+}
+
 func walkDMLSourceAliases(expr tree.TableExpr, alias string, visit func(string, *tree.TableName, bool)) {
 	switch t := expr.(type) {
 	case *tree.TableName:

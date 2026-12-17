@@ -19590,36 +19590,19 @@ func (builder *QueryBuilder) isDMLWriteTarget(tbl *tree.TableName) bool {
 	return ok
 }
 
-func (builder *QueryBuilder) markDMLWriteTargets(tables tree.TableExprs) func() {
-	if builder == nil || len(tables) == 0 {
+func (builder *QueryBuilder) markDMLWriteTargetNodes(nodes []*tree.TableName) func() {
+	if builder == nil || len(nodes) == 0 {
 		return func() {}
 	}
 	prev := builder.dmlWriteTargets
-	next := make(map[*tree.TableName]struct{}, len(tables))
+	next := make(map[*tree.TableName]struct{}, len(prev)+len(nodes))
 	for k := range prev {
 		next[k] = struct{}{}
 	}
-	var collect func(tree.TableExpr)
-	collect = func(expr tree.TableExpr) {
-		for expr != nil {
-			switch node := expr.(type) {
-			case *tree.TableName:
-				next[node] = struct{}{}
-				return
-			case *tree.AliasedTableExpr:
-				expr = node.Expr
-			case *tree.ParenTableExpr:
-				expr = node.Expr
-			case *tree.JoinTableExpr:
-				collect(node.Left)
-				expr = node.Right
-			default:
-				return
-			}
+	for _, node := range nodes {
+		if node != nil {
+			next[node] = struct{}{}
 		}
-	}
-	for _, tbl := range tables {
-		collect(tbl)
 	}
 	builder.dmlWriteTargets = next
 	return func() {

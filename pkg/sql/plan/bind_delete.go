@@ -316,7 +316,7 @@ func (builder *QueryBuilder) bindDelete(ctx CompilerContext, stmt *tree.Delete, 
 	}
 
 	selectCtx.physicalGeneratedRefs = physicalGeneratedRefs
-	defer builder.markDMLWriteTargets(stmt.Tables)()
+	defer builder.markDMLWriteTargetNodes(collectDeleteWriteTargetNodes(stmt))()
 	lastNodeID, err := builder.bindSelect(astSelect, selectCtx, false)
 	if err != nil {
 		return 0, err

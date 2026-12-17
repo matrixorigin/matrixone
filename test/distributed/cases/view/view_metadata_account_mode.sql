@@ -89,6 +89,17 @@ UPDATE app.sink SET a = 2 WHERE EXISTS (SELECT 1 FROM app.v);
 -- @session:id=1&user=bvt_view_mode_acc:root&password=111
 SELECT a, b FROM app.sink ORDER BY a;
 
+CREATE ROLE r_view_del;
+CREATE USER u_view_del IDENTIFIED BY '111' DEFAULT ROLE r_view_del;
+GRANT DELETE ON TABLE app.sink TO r_view_del;
+GRANT SELECT ON VIEW app.v TO r_view_del;
+
+-- @session:id=4&user=bvt_view_mode_acc:u_view_del:r_view_del&password=111
+DELETE s FROM app.sink AS s JOIN app.v AS v ON s.b = v.b;
+
+-- @session:id=1&user=bvt_view_mode_acc:root&password=111
+SELECT a, b FROM app.sink ORDER BY a;
+
 -- @session
 DROP ACCOUNT bvt_view_mode_acc;
 DROP PUBLICATION bvt_view_mode_pub;
