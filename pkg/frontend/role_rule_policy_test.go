@@ -235,8 +235,9 @@ func TestRoleRuleMigrationRejectsPreparedStateAtSource(t *testing.T) {
 	rt.setSession(ses)
 	ses.SetTenantInfo(&TenantInfo{TenantID: 1, UserID: 2, DefaultRoleID: 3})
 	require.NoError(t, ses.SetPrepareStmt(t.Context(), "p", &PrepareStmt{Name: "p", Sql: "select 1"}))
+	req := &query.MigrateConnFromRequest{UserDefinedVarsSupported: true}
 	resp := &query.MigrateConnFromResponse{}
-	require.ErrorIs(t, rt.migrateConnectionFromWithContext(t.Context(), &query.MigrateConnFromRequest{}, resp), moerr.GetOkExpectedMigrationPreparedState())
+	require.ErrorIs(t, rt.migrateConnectionFromWithContext(t.Context(), req, resp), moerr.GetOkExpectedMigrationPreparedState())
 	require.Empty(t, resp.PrepareStmts)
 	_, err := ses.GetPrepareStmt(t.Context(), "p")
 	require.NoError(t, err)
@@ -245,9 +246,9 @@ func TestRoleRuleMigrationRejectsPreparedStateAtSource(t *testing.T) {
 	// still running must be retryable even after the handle was removed.
 	require.True(t, rt.setInProcessRequest(true))
 	require.True(t, ses.RemovePrepareStmt("p"))
-	require.ErrorIs(t, rt.migrateConnectionFromWithContext(t.Context(), &query.MigrateConnFromRequest{}, resp), moerr.GetOkExpectedMigrationPreparedState())
+	require.ErrorIs(t, rt.migrateConnectionFromWithContext(t.Context(), req, resp), moerr.GetOkExpectedMigrationPreparedState())
 	require.True(t, rt.setInProcessRequest(false))
-	require.NoError(t, rt.migrateConnectionFromWithContext(t.Context(), &query.MigrateConnFromRequest{}, resp))
+	require.NoError(t, rt.migrateConnectionFromWithContext(t.Context(), req, resp))
 	require.NotNil(t, resp.RoleState)
 	require.Empty(t, resp.PrepareStmts)
 }

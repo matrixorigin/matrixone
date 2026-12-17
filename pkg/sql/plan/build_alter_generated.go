@@ -54,11 +54,24 @@ func remapAlterCopyExpressions(cctx CompilerContext, old, target *TableDef, reta
 	for _, col := range target.Cols {
 		if gen, ok := retained[col.GeneratedCol]; ok {
 			col.GeneratedCol = DeepCopyGeneratedCol(gen)
+			rebind := false
 			if !remapSchemaExprColumns(col.GeneratedCol.Expr, func(pos int32) (int32, bool) {
 				p, ok := position(pos)
-				return p, ok && alterCopyTypeValueUnchanged(old.Cols[pos], target.Cols[p], false)
+				if !ok {
+					return 0, false
+				}
+				rebind = rebind || !alterCopyTypeValueUnchanged(old.Cols[pos], target.Cols[p], false)
+				return p, true
 			}) {
-				return moerr.NewInvalidInputf(ctx, "generated column %q references a dropped or retyped column", col.Name)
+				return moerr.NewInvalidInputf(ctx, "generated column %q references a dropped column", col.Name)
+			}
+			if rebind {
+				// Rebind against the changed input type instead of retaining a stale overload.
+				rebound, err := rebindAlterCopyGeneratedCol(cctx, col, target.Cols)
+				if err != nil {
+					return err
+				}
+				col.GeneratedCol = rebound
 			}
 		}
 	}
@@ -105,6 +118,42 @@ func remapAlterCopyExpressions(cctx CompilerContext, old, target *TableDef, reta
 		}
 	}
 	return nil
+}
+
+func rebindAlterCopyGeneratedCol(cctx CompilerContext, col *ColDef, cols []*ColDef) (*plan.GeneratedCol, error) {
+	ctx := cctx.GetContext()
+	stmt, err := parsers.ParseOne(ctx, dialect.MYSQL, "select "+col.GeneratedCol.OriginString, 1)
+	if err != nil {
+		return nil, err
+	}
+	defer stmt.Free()
+	selectStmt, ok := stmt.(*tree.Select)
+	if !ok {
+		return nil, moerr.NewInvalidInputf(ctx, "invalid SQL for generated column %q", col.Name)
+	}
+	clause, ok := selectStmt.Select.(*tree.SelectClause)
+	if !ok || len(clause.Exprs) != 1 {
+		return nil, moerr.NewInvalidInputf(ctx, "invalid expression for generated column %q", col.Name)
+	}
+	name := col.OriginName
+	if name == "" {
+		name = col.Name
+	}
+	def := &tree.ColumnTableDef{
+		Name: tree.NewUnresolvedColName(name),
+		Attributes: []tree.ColumnAttribute{
+			&tree.AttributeGeneratedAlways{
+				Expr:   clause.Exprs[0].Expr,
+				Stored: col.GeneratedCol.IsStored,
+			},
+		},
+	}
+	rebound, err := buildGeneratedExpr(def, col.Typ, cols, cctx.GetProcess())
+	if err != nil {
+		return nil, err
+	}
+	rebound.OriginString = col.GeneratedCol.OriginString
+	return rebound, nil
 }
 
 func renameCheckSQL(ctx context.Context, check *plan.CheckDef, renamed map[string]string) (string, error) {

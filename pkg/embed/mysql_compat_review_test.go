@@ -484,14 +484,22 @@ func TestReconstructionPreservesLegacyExpressionsSQL(t *testing.T) {
 			_, err = conn.ExecContext(ctx, "alter table rename_check algorithm=copy, drop column b, add column b int")
 			require.ErrorContains(t, err, "references a dropped column")
 		})
-		t.Run("CHANGE guards the generated overload", func(t *testing.T) {
+		t.Run("CHANGE rebinds the generated overload", func(t *testing.T) {
 			exec("create table retype_generated(d double, dt datetime(6) generated always as (from_unixtime(d)) stored)")
-			_, err := conn.ExecContext(ctx, "alter table retype_generated algorithm=copy, change column d d bigint")
-			require.ErrorContains(t, err, "references a dropped or retyped column")
-			exec("insert into retype_generated(d) values(1.5)")
-			var dt string
-			require.NoError(t, conn.QueryRowContext(ctx, "select dt from retype_generated").Scan(&dt))
-			require.Equal(t, "1970-01-01 00:00:01.500000", dt)
+			exec("insert into retype_generated(d) values(2)")
+			exec("alter table retype_generated algorithm=copy, change column d d bigint")
+			exec("insert into retype_generated(d) values(10)")
+			rows, err := conn.QueryContext(ctx, "select dt from retype_generated order by d")
+			require.NoError(t, err)
+			defer rows.Close()
+			var got []string
+			for rows.Next() {
+				var dt string
+				require.NoError(t, rows.Scan(&dt))
+				got = append(got, dt)
+			}
+			require.NoError(t, rows.Err())
+			require.Equal(t, []string{"1970-01-01 00:00:02.000000", "1970-01-01 00:00:10.000000"}, got)
 		})
 
 		t.Run("UNIX_TIMESTAMP agrees across SQL parameter paths", func(t *testing.T) {

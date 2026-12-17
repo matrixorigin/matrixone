@@ -705,7 +705,11 @@ func (rt *Routine) migrateConnectionTo(ctx context.Context, req *query.MigrateCo
 }
 
 func (rt *Routine) migrateConnectionFrom(resp *query.MigrateConnFromResponse) error {
-	return rt.migrateConnectionFromWithContext(rt.getCancelRoutineCtx(), &query.MigrateConnFromRequest{}, resp)
+	return rt.migrateConnectionFromWithContext(
+		rt.getCancelRoutineCtx(),
+		&query.MigrateConnFromRequest{UserDefinedVarsSupported: true},
+		resp,
+	)
 }
 
 func (rt *Routine) migrateConnectionFromWithContext(
