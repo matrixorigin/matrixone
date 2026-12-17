@@ -315,6 +315,11 @@ type Session struct {
 
 	// create version
 	createVersion string
+
+	deferAuthRestrictedApply bool
+	authStatusRecorded       bool
+	authRestricted           bool
+	authRestrictedEpoch      uint64
 }
 
 func (ses *Session) GetMySQLParser() *mysql.MySQLParser {
@@ -1681,6 +1686,14 @@ func (ses *Session) SetDatabaseName(db string) {
 	ses.GetTxnCompileCtx().SetDatabase(db)
 }
 
+func (ses *Session) applyInteractiveWaitTimeout(ctx context.Context) error {
+	val, err := ses.GetSessionSysVar("interactive_timeout")
+	if err != nil {
+		return err
+	}
+	return ses.SetSessionSysVar(ctx, "wait_timeout", val)
+}
+
 func (ses *Session) DatabaseNameIsEmpty() bool {
 	return len(ses.GetDatabaseName()) == 0
 }
@@ -1697,11 +1710,17 @@ func (ses *Session) GetConnectionID() uint32 {
 	return 0
 }
 
-func (ses *Session) SetConnectionID(v uint32) {
+func (ses *Session) SetConnectionID(v uint32) error {
+	if rt := ses.getRoutine(); rt != nil {
+		if rm := ses.getRoutineManager(); rm != nil {
+			return rm.updateRoutineConnID(rt, v)
+		}
+	}
 	protocol := ses.GetResponser()
 	if protocol != nil {
 		protocol.SetU32(CONNID, v)
 	}
+	return nil
 }
 
 func (ses *Session) skipAuthForSpecialUser() bool {
@@ -1715,6 +1734,71 @@ func (ses *Session) skipAuthForSpecialUser() bool {
 		return ok
 	}
 	return false
+}
+
+type authenticationRejectedError struct {
+	cause error
+}
+
+func (e *authenticationRejectedError) Error() string {
+	return e.cause.Error()
+}
+
+func (e *authenticationRejectedError) Unwrap() error {
+	return e.cause
+}
+
+func markAuthenticationRejected(err error) error {
+	if err == nil {
+		return nil
+	}
+	var rejected *authenticationRejectedError
+	if errors.As(err, &rejected) {
+		return err
+	}
+	return &authenticationRejectedError{cause: err}
+}
+
+func isAuthenticationRejected(err error) bool {
+	var rejected *authenticationRejectedError
+	return errors.As(err, &rejected)
+}
+
+type authenticationRequestRejectedError struct {
+	cause error
+}
+
+func (e *authenticationRequestRejectedError) Error() string {
+	return e.cause.Error()
+}
+
+func (e *authenticationRequestRejectedError) Unwrap() error {
+	return e.cause
+}
+
+// markAuthenticationRequestRejected marks failures that belong to the login
+// request or current catalog, rather than to the selected cached backend.
+func markAuthenticationRequestRejected(err error) error {
+	if err == nil {
+		return nil
+	}
+	var rejected *authenticationRequestRejectedError
+	if errors.As(err, &rejected) {
+		return err
+	}
+	return &authenticationRequestRejectedError{cause: err}
+}
+
+// isAuthenticationRequestRejected identifies a login-request validation
+// failure. Unlike credential rejection, retrying another cached backend cannot
+// make the same request succeed.
+func isAuthenticationRequestRejected(err error) bool {
+	var rejected *authenticationRequestRejectedError
+	if errors.As(err, &rejected) {
+		return true
+	}
+	var moErr *moerr.Error
+	return errors.As(err, &moErr) && moerr.IsMoErrCode(moErr, moerr.ErrBadDB)
 }
 
 // AuthenticateUser Verify the user's password, and if the login information contains the database name, verify if the database exists
@@ -1743,12 +1827,27 @@ func (ses *Session) AuthenticateUser(ctx context.Context, userInput string, dbNa
 		needCheckLock        bool
 		maxLoginAttempts     int64
 		needCheckHost        bool
+		restrictedEpoch      uint64
+		statusEventSeq       uint64
 	)
+
+	ses.authStatusRecorded = false
+	var accountRoutine *AccountRoutineManager
+	if routine := ses.getRoutine(); routine != nil {
+		restrictedEpoch = routine.restrictedEpoch()
+		if rm := ses.getRoutineManager(); rm != nil && rm.accountRoutine != nil {
+			accountRoutine = rm.accountRoutine
+			statusEventSeq = accountRoutine.beginAuthentication()
+		}
+	}
+	if accountRoutine != nil {
+		defer accountRoutine.endAuthentication(statusEventSeq)
+	}
 
 	//Get tenant info
 	tenant, err = GetTenantInfo(ctx, userInput)
 	if err != nil {
-		return nil, err
+		return nil, markAuthenticationRejected(err)
 	}
 
 	ses.SetTenantInfo(tenant)
@@ -1789,7 +1888,7 @@ func (ses *Session) AuthenticateUser(ctx context.Context, userInput string, dbNa
 		return nil, err
 	}
 	if !execResultArrayHasData(rsset) {
-		return nil, moerr.NewInternalErrorf(sysTenantCtx, "there is no tenant %s", tenant.GetTenant())
+		return nil, markAuthenticationRejected(moerr.NewInternalErrorf(sysTenantCtx, "there is no tenant %s", tenant.GetTenant()))
 	}
 
 	//account id
@@ -1817,14 +1916,27 @@ func (ses *Session) AuthenticateUser(ctx context.Context, userInput string, dbNa
 	}
 
 	if strings.ToLower(accountStatus) == tree.AccountStatusSuspend.String() {
-		return nil, moerr.NewInternalErrorf(sysTenantCtx, "Account %s is suspended", tenant.GetTenant())
+		return nil, markAuthenticationRejected(moerr.NewInternalErrorf(sysTenantCtx, "Account %s is suspended", tenant.GetTenant()))
 	}
 
-	if strings.ToLower(accountStatus) == tree.AccountStatusRestricted.String() {
+	restricted := strings.ToLower(accountStatus) == tree.AccountStatusRestricted.String()
+	if restricted {
 		logutil.Infof("[set restricted] init session, init account id %d, connection id %d restricted", tenantID, ses.GetConnectionID())
-		ses.getRoutine().setResricted(true)
-	} else {
-		ses.getRoutine().setResricted(false)
+	}
+	if routine := ses.getRoutine(); routine != nil {
+		registrationEpoch := restrictedEpoch
+		if accountRoutine != nil {
+			var ok bool
+			registrationEpoch, ok = accountRoutine.recordRoutineForAuthentication(
+				tenantID, routine, accountVersion, statusEventSeq)
+			if !ok {
+				return nil, moerr.NewInternalErrorf(
+					sysTenantCtx, "account status changed during authentication")
+			}
+		}
+		ses.authStatusRecorded = true
+		ses.authRestricted = restricted
+		ses.authRestrictedEpoch = registrationEpoch
 	}
 
 	tenant.SetTenantID(uint32(tenantID))
@@ -1848,7 +1960,7 @@ func (ses *Session) AuthenticateUser(ctx context.Context, userInput string, dbNa
 		return nil, err
 	}
 	if !execResultArrayHasData(userRsset) {
-		return nil, moerr.NewInternalErrorf(tenantCtx, "there is no user %s", tenant.GetUser())
+		return nil, markAuthenticationRejected(moerr.NewInternalErrorf(tenantCtx, "there is no user %s", tenant.GetUser()))
 	}
 
 	userID, err = userRsset[0].GetInt64(tenantCtx, 0, 0)
@@ -1898,7 +2010,7 @@ func (ses *Session) AuthenticateUser(ctx context.Context, userInput string, dbNa
 		}
 
 		if !execResultArrayHasData(rsset) {
-			return nil, moerr.NewInternalErrorf(tenantCtx, "there is no role %s", tenant.GetDefaultRole())
+			return nil, markAuthenticationRejected(moerr.NewInternalErrorf(tenantCtx, "there is no role %s", tenant.GetDefaultRole()))
 		}
 
 		ses.Debugf(tenantCtx, "check granted role of user %s.", tenant)
@@ -1912,8 +2024,8 @@ func (ses *Session) AuthenticateUser(ctx context.Context, userInput string, dbNa
 			return nil, err
 		}
 		if !execResultArrayHasData(rsset) {
-			return nil, moerr.NewInternalErrorf(tenantCtx, "the role %s has not been granted to the user %s",
-				tenant.GetDefaultRole(), tenant.GetUser())
+			return nil, markAuthenticationRejected(moerr.NewInternalErrorf(tenantCtx, "the role %s has not been granted to the user %s",
+				tenant.GetDefaultRole(), tenant.GetUser()))
 		}
 
 		defaultRoleID, err = rsset[0].GetInt64(tenantCtx, 0, 0)
@@ -1933,7 +2045,7 @@ func (ses *Session) AuthenticateUser(ctx context.Context, userInput string, dbNa
 			return nil, err
 		}
 		if !execResultArrayHasData(rsset) {
-			return nil, moerr.NewInternalErrorf(tenantCtx, "get the default role of the user %s failed", tenant.GetUser())
+			return nil, markAuthenticationRejected(moerr.NewInternalErrorf(tenantCtx, "get the default role of the user %s failed", tenant.GetUser()))
 		}
 
 		defaultRole, err = rsset[0].GetString(tenantCtx, 0, 0)
@@ -1965,7 +2077,7 @@ func (ses *Session) AuthenticateUser(ctx context.Context, userInput string, dbNa
 		ses.Debugf(tenantCtx, "check client address %s", ses.clientAddr)
 		err = whetherValidIpInInvitedNodes(tenantCtx, ses, ses.clientAddr)
 		if err != nil {
-			return nil, err
+			return nil, markAuthenticationRejected(err)
 		}
 	}
 
@@ -1998,7 +2110,7 @@ func (ses *Session) AuthenticateUser(ctx context.Context, userInput string, dbNa
 	}
 
 	if userStatus == userStatusLockForever {
-		return nil, moerr.NewInternalError(tenantCtx, "user is locked, please ask the administrator to unlock")
+		return nil, markAuthenticationRejected(moerr.NewInternalError(tenantCtx, "user is locked, please ask the administrator to unlock"))
 	} else if userStatus == userStatusLock {
 		/*
 			if user lock status is locked
@@ -2009,7 +2121,7 @@ func (ses *Session) AuthenticateUser(ctx context.Context, userInput string, dbNa
 		}
 
 		if !lockTimeExpired {
-			return nil, moerr.NewInternalError(tenantCtx, "user is locked, please try again later")
+			return nil, markAuthenticationRejected(moerr.NewInternalError(tenantCtx, "user is locked, please try again later"))
 		}
 	}
 
@@ -2054,7 +2166,7 @@ func (ses *Session) AuthenticateUser(ctx context.Context, userInput string, dbNa
 		}
 
 	} else {
-		if !isSuperUser(tenant.GetUser()) && needCheckLock {
+		if !ses.skipAuthFailureRecord && !isSuperUser(tenant.GetUser()) && needCheckLock {
 			if userStatus != userStatusLock {
 				loginAttempts++
 				if maxLoginAttempts, err = getLoginAttempts(tenantCtx, ses); err != nil {
@@ -2080,7 +2192,7 @@ func (ses *Session) AuthenticateUser(ctx context.Context, userInput string, dbNa
 			}
 		}
 
-		return nil, moerr.NewInternalError(tenantCtx, "check password failed")
+		return nil, markAuthenticationRejected(moerr.NewInternalError(tenantCtx, "check password failed"))
 	}
 
 	// If the login information contains the database name, verify if the database exists
@@ -2088,19 +2200,33 @@ func (ses *Session) AuthenticateUser(ctx context.Context, userInput string, dbNa
 		ses.timestampMap[TSCheckDbNameStart] = time.Now()
 		_, err = executeSQLInBackgroundSession(tenantCtx, bh, "use `"+dbName+"`")
 		if err != nil {
-			return nil, err
+			// Database validation belongs to the login request and current
+			// catalog, not to a particular cached backend. Mark every failure
+			// here so cache reuse falls back to a fresh login instead of draining
+			// sibling cached generations for the same identity.
+			return nil, markAuthenticationRequestRejected(err)
 		}
 		ses.Debug(tenantCtx, "check database name succeeded")
 		ses.timestampMap[TSCheckDbNameEnd] = time.Now()
 		v2.CheckDbNameDurationHistogram.Observe(ses.timestampMap[TSCheckDbNameEnd].Sub(ses.timestampMap[TSCheckDbNameStart]).Seconds())
 	}
-	//------------------------------------------------------------------------------------------------------------------
-	// record the id :routine pair in RoutineManager
-	ses.getRoutineManager().accountRoutine.recordRoutine(tenantID, ses.getRoutine(), accountVersion)
 	ses.Debug(ctx, tenant.String())
 	ses.SetCreateVersion(createVersion)
 
+	if !ses.deferAuthRestrictedApply {
+		ses.applyAuthenticatedRestrictedStatus()
+	}
 	return GetPassWord(pwd)
+}
+
+func (ses *Session) applyAuthenticatedRestrictedStatus() {
+	if !ses.authStatusRecorded {
+		return
+	}
+	if routine := ses.getRoutine(); routine != nil {
+		routine.applyRestricted(ses.authRestricted, ses.authRestrictedEpoch)
+	}
+	ses.authStatusRecorded = false
 }
 
 func (ses *Session) MaybeUpgradeTenant(ctx context.Context, curVersion string, tenantID int64) error {
@@ -2379,8 +2505,37 @@ func (ses *Session) reset(ctx context.Context, prev *Session) error {
 	ses.clientAddr = prev.clientAddr
 	ses.proxyAddr = prev.proxyAddr
 
-	// rollback the transactions in the old session.
-	rollbackCtx := prev.getCleanupContext()
+	return prev.closeForReset(ctx)
+}
+
+// inheritConnectionState copies physical connection metadata into a candidate
+// session without inheriting the previous client's authentication state.
+func (ses *Session) inheritConnectionState(prev *Session) {
+	ses.uuid = prev.uuid
+	ses.fromRealUser = prev.fromRealUser
+	ses.rm = prev.rm
+	ses.rt = prev.rt
+	ses.label = make(map[string]string, len(prev.label))
+	for k, v := range prev.label {
+		ses.label[k] = v
+	}
+	ses.requestLabel = make(map[string]string, len(prev.requestLabel))
+	for k, v := range prev.requestLabel {
+		ses.requestLabel[k] = v
+	}
+	ses.connType = prev.connType
+	ses.timestampMap = make(map[TS]time.Time, len(prev.timestampMap))
+	for k, v := range prev.timestampMap {
+		ses.timestampMap[k] = v
+	}
+	ses.fromProxy = prev.fromProxy
+	ses.proxyAddr = prev.proxyAddr
+}
+
+// closeForReset retires the session generation while preserving the physical
+// protocol connection.
+func (ses *Session) closeForReset(ctx context.Context) error {
+	rollbackCtx := ses.getCleanupContext()
 	if ctx != nil {
 		cancelCtx, cancel := context.WithCancelCause(rollbackCtx)
 		stopCancel := context.AfterFunc(ctx, func() {
@@ -2397,12 +2552,12 @@ func (ses *Session) reset(ctx context.Context, prev *Session) error {
 	}
 	tempExecCtx := ExecCtx{
 		reqCtx: rollbackCtx,
-		ses:    prev,
+		ses:    ses,
 		txnOpt: FeTxnOption{byRollback: true},
 	}
-	err := prev.GetTxnHandler().rollbackWithContext(rollbackCtx, &tempExecCtx)
+	err := ses.GetTxnHandler().rollbackWithContext(rollbackCtx, &tempExecCtx)
 	if err != nil {
-		prev.Error(tempExecCtx.reqCtx, "failed to rollback txn",
+		ses.Error(tempExecCtx.reqCtx, "failed to rollback txn",
 			zap.Error(err))
 		return err
 	}
@@ -2412,13 +2567,13 @@ func (ses *Session) reset(ctx context.Context, prev *Session) error {
 	}
 	// Keep the previous session registered and responsible for any unfinished
 	// drops until cleanup succeeds and the connection can be reused.
-	if err := prev.dropTemporaryTables(cleanupCtx); err != nil {
+	if err := ses.dropTemporaryTables(cleanupCtx); err != nil {
 		return err
 	}
 	if cause := context.Cause(cleanupCtx); cause != nil {
 		return cause
 	}
-	prev.ReserveConnAndClose()
+	ses.ReserveConnAndClose()
 	return nil
 }
 

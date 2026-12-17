@@ -806,11 +806,7 @@ func (mo *MOServer) applyInteractiveWaitTimeout(ctx context.Context, ses *Sessio
 	if protocol.GetU32(CAPABILITY)&CLIENT_INTERACTIVE == 0 {
 		return
 	}
-	val, err := ses.GetSessionSysVar("interactive_timeout")
-	if err != nil {
-		return
-	}
-	if err = ses.SetSessionSysVar(ctx, "wait_timeout", val); err != nil {
+	if err := ses.applyInteractiveWaitTimeout(ctx); err != nil {
 		ses.Errorf(ctx, "set wait_timeout from interactive_timeout failed: %v", err)
 	}
 }
