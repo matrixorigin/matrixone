@@ -490,28 +490,28 @@ type AlterTableContext struct {
 	UpdateSqls   []string
 }
 
-func (ctx *AlterTableContext) checkInlineCheckDependency(reqCtx context.Context, col *ColDef) error {
-	if check := ctx.inlineChecks[col.Name]; check != nil {
+func (alterCtx *AlterTableContext) checkInlineCheckDependency(reqCtx context.Context, col *ColDef) error {
+	if check := alterCtx.inlineChecks[col.Name]; check != nil {
 		return checkColumnDependencyError(reqCtx, col, check)
 	}
 	return nil
 }
 
-func (ctx *AlterTableContext) recordGeneratedRedefinition(col *ColDef) {
+func (alterCtx *AlterTableContext) recordGeneratedRedefinition(col *ColDef) {
 	if col.GetGeneratedCol() == nil {
 		return
 	}
-	if ctx.redefinedGenerated == nil {
-		ctx.redefinedGenerated = make(map[uint64]bool)
+	if alterCtx.redefinedGenerated == nil {
+		alterCtx.redefinedGenerated = make(map[uint64]bool)
 	}
-	ctx.redefinedGenerated[col.ColId] = true
+	alterCtx.redefinedGenerated[col.ColId] = true
 }
 
-func (ctx *AlterTableContext) renameColumnSource(oldName, newName string) {
-	source, hasSource := ctx.alterColMap[oldName]
-	delete(ctx.alterColMap, oldName)
+func (alterCtx *AlterTableContext) renameColumnSource(oldName, newName string) {
+	source, hasSource := alterCtx.alterColMap[oldName]
+	delete(alterCtx.alterColMap, oldName)
 	if hasSource {
-		ctx.alterColMap[newName] = source
+		alterCtx.alterColMap[newName] = source
 	}
 }
 
