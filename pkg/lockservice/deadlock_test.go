@@ -264,12 +264,6 @@ func TestConcurrentChecksSelectOneVictimPerCycle(t *testing.T) {
 
 		cycleFound := make(chan struct{}, 2)
 		release := make(chan struct{})
-		released := false
-		defer func() {
-			if !released {
-				close(release)
-			}
-		}()
 		abortC := make(chan pb.WaitTxn, 2)
 
 		d := newDeadlockDetector(
@@ -291,6 +285,13 @@ func TestConcurrentChecksSelectOneVictimPerCycle(t *testing.T) {
 			},
 		)
 		defer d.close()
+		// Unblock the workers before close waits for them on a failed assertion.
+		released := false
+		defer func() {
+			if !released {
+				close(release)
+			}
+		}()
 
 		require.NoError(t, d.check(txn2, pb.WaitTxn{TxnID: txn1}))
 		require.NoError(t, d.check(txn1, pb.WaitTxn{TxnID: txn2}))
