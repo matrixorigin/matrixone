@@ -120,7 +120,7 @@ SELECT COUNT(*) AS match_with_rounded
 FROM t_datetime_where
 WHERE dt3 = '2024-01-15 12:34:56.789';
 
--- Expected: 1 (will be converted to DATETIME(3) for comparison)
+-- Expected: 0 (full-precision comparison: stored .789000 != .789456)
 SELECT COUNT(*) AS match_with_original
 FROM t_datetime_where
 WHERE dt3 = '2024-01-15 12:34:56.789456';
