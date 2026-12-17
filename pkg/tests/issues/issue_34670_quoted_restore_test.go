@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package isolated
+package issues
 
 import (
 	"context"
@@ -32,12 +32,12 @@ import (
 // RESTORE FROM PITR takes a timestamp literal and cannot be prepared. Supply a
 // fresh timestamp from the test client and verify the restored row on both CNs.
 func TestIssue34670QuotedTableRestore(t *testing.T) {
-	cluster, err := embed.StartTestCluster(embed.WithCNCount(2))
-	if cluster != nil {
-		t.Cleanup(func() { require.NoError(t, cluster.Close()) })
-	}
-	require.NoError(t, err)
+	embed.RunBaseClusterTests(t, func(cluster embed.Cluster) {
+		testIssue34670QuotedTableRestore(t, cluster)
+	})
+}
 
+func testIssue34670QuotedTableRestore(t *testing.T, cluster embed.Cluster) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 	openCN := func(index int) (*sql.DB, embed.ServiceOperator) {
@@ -48,7 +48,7 @@ func TestIssue34670QuotedTableRestore(t *testing.T) {
 		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", port))
 		require.NoError(t, err)
 		t.Cleanup(func() { require.NoError(t, db.Close()) })
-		require.NoError(t, waitSystemBootstrap(ctx, db))
+		require.NoError(t, testutils.WaitSystemBootstrap(ctx, db))
 		return db, cn
 	}
 	writer, writerCN := openCN(0)

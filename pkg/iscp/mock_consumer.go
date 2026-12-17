@@ -82,6 +82,8 @@ type interalSqlConsumer struct {
 
 	// only contains user defined column types, no mo meta cols
 	insertTypes []*types.Type
+	// maps each visible insert column slot to its vector index in a ChangesHandle insert batch
+	insertColSrcIdx []int
 	// only contains pk columns
 	deleteTypes []*types.Type
 	// used for delete multi-col pk
@@ -151,9 +153,15 @@ func NewInteralSqlConsumer(
 	s.deleteRowSeparator = []byte(" or ")
 
 	// types
+	batchIdx := 0
 	for _, col := range tableDef.Cols {
-		// skip internal columns
-		if _, ok := catalog.InternalColumns[col.Name]; ok {
+		if isRowIDCol(col) {
+			continue
+		}
+		srcIdx := batchIdx
+		batchIdx++
+		// skip internal and hidden columns
+		if _, ok := catalog.InternalColumns[col.Name]; ok || col.Hidden {
 			continue
 		}
 
@@ -162,6 +170,7 @@ func NewInteralSqlConsumer(
 			Width: col.Typ.Width,
 			Scale: col.Typ.Scale,
 		})
+		s.insertColSrcIdx = append(s.insertColSrcIdx, srcIdx)
 	}
 	for _, name := range tableDef.Pkey.Names {
 		s.pkColNames = append(s.pkColNames, name)
@@ -353,7 +362,12 @@ func (s *interalSqlConsumer) sinkSnapshot(ctx context.Context, bat *AtomicBatch)
 				s.preRowType = UpsertRow
 			}
 			// step1: get row from the batch
-			if err = extractRowFromEveryVector(ctx, bat, i, s.insertRow); err != nil {
+			if s.insertColSrcIdx != nil {
+				err = extractProjectedRowFromEveryVector(ctx, bat, i, s.insertRow, s.insertColSrcIdx)
+			} else {
+				err = extractRowFromEveryVector(ctx, bat, i, s.insertRow)
+			}
+			if err != nil {
 				return err
 			}
 
@@ -380,7 +394,7 @@ func (s *interalSqlConsumer) sinkSnapshot(ctx context.Context, bat *AtomicBatch)
 func (s *interalSqlConsumer) sinkTail(ctx context.Context, insertBatch, deleteBatch *AtomicBatch, txn client.TxnOperator) error {
 	var err error
 
-	insertIter := insertBatch.GetRowIterator().(*atomicBatchRowIter)
+	insertIter := insertBatch.GetProjectedRowIterator(s.insertColSrcIdx).(*atomicBatchRowIter)
 	deleteIter := deleteBatch.GetRowIterator().(*atomicBatchRowIter)
 	defer func() {
 		insertIter.Close()
