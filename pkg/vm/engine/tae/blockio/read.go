@@ -30,6 +30,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
+	"github.com/matrixorigin/matrixone/pkg/perfcounter"
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
@@ -531,6 +532,7 @@ func HandleOrderByLimitOnIVFFlatIndex(
 }
 
 func fillOutputBatchBySelectedRows(
+	ctx context.Context,
 	info *objectio.BlockInfo,
 	columns []uint16,
 	phyAddrColumnPos int,
@@ -555,6 +557,8 @@ func fillOutputBatchBySelectedRows(
 
 	// cacheVectors contains all loaded columns from storage, and excludes the
 	// physical address column. Fill output columns by selected rows.
+	reads := perfcounter.ScanReads(ctx)
+	defer reads.End(perfcounter.MaterializeNS, reads.Start())
 	loadedColumnPos := 0
 	for outputColPos := range columns {
 		if outputColPos == phyAddrColumnPos {
@@ -1256,6 +1260,7 @@ func BlockDataReadInner(
 		}
 
 		return fillOutputBatchBySelectedRows(
+			ctx,
 			info,
 			columns,
 			phyAddrColumnPos,
@@ -1311,6 +1316,7 @@ func BlockDataReadInner(
 		}
 
 		return fillOutputBatchBySelectedRows(
+			ctx,
 			info,
 			columns,
 			phyAddrColumnPos,
@@ -1332,6 +1338,8 @@ func BlockDataReadInner(
 		}
 	}
 
+	reads := perfcounter.ScanReads(ctx)
+	defer reads.End(perfcounter.MaterializeNS, reads.Start())
 	loadedColumnPos := 0
 	for outputColPos := range columns {
 		if outputColPos != phyAddrColumnPos {

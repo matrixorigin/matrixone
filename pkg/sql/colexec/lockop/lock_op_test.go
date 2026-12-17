@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"math"
 	"testing"
 	"time"
@@ -28,6 +29,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/morpc"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/common/reuse"
 	"github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/common/stopper"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
@@ -1226,26 +1228,98 @@ func TestLockRetryHighMemoryQueueHonorsBackendRetryDeadline(t *testing.T) {
 }
 
 func TestLockRetryStopsUnderCriticalMemoryPressure(t *testing.T) {
-	oldPressure := getLockRetryMemoryPressureLevel
-	oldBudget := defaultMaxWaitTimeOnRetryBackendLock
-	defer func() {
-		getLockRetryMemoryPressureLevel = oldPressure
-		defaultMaxWaitTimeOnRetryBackendLock = oldBudget
-	}()
-
-	getLockRetryMemoryPressureLevel = func() lockRetryMemoryPressureLevel {
-		return lockRetryMemoryPressureCritical
-	}
-	defaultMaxWaitTimeOnRetryBackendLock = time.Second
-
+	forceLockRetryMemoryPressure(t, lockRetryMemoryPressureCritical)
 	state := lockRetryState{}
 	_, ok := getRetryWaitDuration(moerr.NewLockTableBindChangedNoCtx(), &state)
+	require.False(t, ok)
 	require.Equal(t, lockRetryMemoryPressureCritical, state.pressure)
-	require.False(t, ok)
 	state.backendRetryDeadline = time.Now().Add(-time.Second)
-	_, ok = getRetryWaitDuration(moerr.NewLockTableBindChangedNoCtx(), &state)
-	require.Equal(t, lockRetryMemoryPressureNormal, state.pressure)
+	_, ok = getRetryWaitDuration(lockservice.ErrLockTableOwnerChanged, &state)
 	require.False(t, ok)
+	require.Equal(t, lockRetryMemoryPressureNormal, state.pressure)
+}
+
+func TestForwardedOwnerChangeUnderCriticalPressure(t *testing.T) {
+	forceLockRetryMemoryPressure(t, lockRetryMemoryPressureCritical)
+	runtime.RunTest("", func(runtime.Runtime) {
+		lockservice.RunLockServicesForTest(zap.WarnLevel, []string{"owner", "peer", "mirror"}, 10*time.Second, func(_ lockservice.LockTableAllocator, services []lockservice.LockService) {
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			owner, peer, mirror := services[0], services[1], services[2]
+			const fresh, stale = uint64(43), uint64(44)
+			tables := []uint64{fresh, stale}
+			rows := [][]byte{{1}}
+			opts := lock.LockOptions{Mode: lock.LockMode_Exclusive, Granularity: lock.Granularity_Row}
+			for _, table := range tables {
+				for _, svc := range services {
+					id := []byte(svc.GetServiceID())
+					result, err := svc.Lock(ctx, table, rows, id, opts)
+					require.NoError(t, err)
+					require.Equal(t, owner.GetServiceID(), result.LockedOn.ServiceID)
+					require.NoError(t, svc.Unlock(ctx, id, timestamp.Timestamp{}))
+				}
+			}
+			control, err := lockservice.NewClient("", morpc.Config{})
+			require.NoError(t, err)
+			defer control.Close()
+			resp, err := control.Send(ctx, &lock.Request{Method: lock.Method_SetRestartService, SetRestartService: lock.SetRestartServiceRequest{ServiceID: "owner"}})
+			require.NoError(t, err)
+			reuse.Free(resp, nil)
+			require.Eventually(t, func() bool {
+				resp, err := control.Send(ctx, &lock.Request{Method: lock.Method_CanRestartService, CanRestartService: lock.CanRestartServiceRequest{ServiceID: "owner"}})
+				if err != nil {
+					return false
+				}
+				defer reuse.Free(resp, nil)
+				return resp.CanRestartService.OK
+			}, 5*time.Second, 20*time.Millisecond)
+			// Exercise both discovery orders through the SQL retry gate.
+			for _, table := range tables {
+				t.Run(fmt.Sprintf("coordinatorFresh=%t", table == fresh), func(t *testing.T) {
+					opts := opts
+					id := []byte(t.Name())
+					if table == fresh {
+						_, err := peer.Lock(ctx, table, rows, []byte("refresh"), opts)
+						require.ErrorIs(t, err, lockservice.ErrLockTableOwnerChanged)
+						require.NoError(t, peer.Unlock(ctx, []byte("refresh"), timestamp.Timestamp{}))
+					}
+					opts.ForwardTo = peer.GetServiceID()
+					txn := mock_frontend.NewMockTxnOperator(gomock.NewController(t))
+					txn.EXPECT().HasLockTable(table).Return(false)
+					txn.EXPECT().Txn().Return(txnpb.TxnMeta{ID: id}).AnyTimes()
+					result, err := lockWithRetry(ctx, mirror, table, rows, id, opts, txn, nil, nil, LockOptions{}, types.Type{})
+					require.NoError(t, err)
+					require.Equal(t, peer.GetServiceID(), result.LockedOn.ServiceID)
+					holder, held, err := peer.GetLockHolder(ctx, table, rows[0], opts)
+					require.NoError(t, err)
+					require.True(t, held)
+					require.Equal(t, id, holder.TxnID)
+					require.NoError(t, peer.Unlock(ctx, id, timestamp.Timestamp{}))
+					_, held, err = peer.GetLockHolder(ctx, table, rows[0], opts)
+					require.NoError(t, err)
+					require.False(t, held)
+				})
+			}
+		}, func(cfg *lockservice.Config) { cfg.KeepRemoteLockDuration.Duration = time.Minute })
+	})
+}
+
+func TestOwnerChangeRetriesOnlyOnceUnderCriticalPressure(t *testing.T) {
+	forceLockRetryMemoryPressure(t, lockRetryMemoryPressureCritical)
+	ctrl := gomock.NewController(t)
+	svc := mock_lock.NewMockLockService(ctrl)
+	txn := mock_frontend.NewMockTxnOperator(ctrl)
+	ctx, id := t.Context(), []byte("rebound")
+	rebound := lockservice.ErrLockTableOwnerChanged
+	gomock.InOrder(
+		svc.EXPECT().Lock(ctx, uint64(1), gomock.Nil(), id, lock.LockOptions{}).Return(lock.Result{}, rebound),
+		txn.EXPECT().HasLockTable(uint64(1)).Return(false),
+		svc.EXPECT().Lock(retryContextMatcher{ctx}, uint64(1), gomock.Nil(), id, lock.LockOptions{}).Return(lock.Result{}, rebound),
+		txn.EXPECT().HasLockTable(uint64(1)).Return(false),
+		txn.EXPECT().Txn().Return(txnpb.TxnMeta{ID: id}),
+	)
+	_, err := lockWithRetry(ctx, svc, 1, nil, id, lock.LockOptions{}, txn, nil, nil, LockOptions{}, types.Type{})
+	require.ErrorIs(t, err, rebound)
 }
 
 func TestLockWithRetryFailsFastWhenBackendRetryBudgetDisabled(t *testing.T) {

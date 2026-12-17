@@ -54,7 +54,8 @@ const (
 	MORPCVersion11     int64 = 11 // linearizable TN-ordered logtail read barrier
 	MORPCVersion12     int64 = 12 // current roles identity and closure
 	MORPCVersion13     int64 = 13 // VECF64 IVF result and internal ranking overloads
-	MORPCLatestVersion       = MORPCVersion13
+	MORPCVersion14     int64 = 14 // cached backend session reauthentication
+	MORPCLatestVersion       = MORPCVersion14
 )
 
 // DefaultLockWaitTimeoutSeconds is shared by the frontend default and by
