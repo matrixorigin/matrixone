@@ -759,6 +759,14 @@ func (c *PushClient) toSubscribeTable(
 			if err != nil {
 				return nil, err
 			}
+			if state == Subscribing {
+				// Checkpoint replay can start a fresh subscription. Follow its
+				// entry so cancellation does not keep marking the old attempt.
+				state, attempt, err = c.toSubIfUnsubscribedAttempt(ctx, dbID, tableID)
+				if err != nil {
+					return nil, err
+				}
+			}
 		case SubRspTableNotExist:
 			c.subscribed.clearTable(dbID, tableID)
 			return nil, moerr.NewNoSuchTable(ctx, fmt.Sprintf("%s(%d)", dbName, dbID), fmt.Sprintf("%s(%d)", tableName, tableID))
@@ -768,6 +776,14 @@ func (c *PushClient) toSubscribeTable(
 			state, err = c.waitUntilUnsubscribingChanged(ctx, dbID, tableID)
 			if err != nil {
 				return nil, err
+			}
+			if state == Subscribing {
+				// The acknowledgement retires the old entry. Bind the next wait
+				// to the entry created for the replacement subscription.
+				state, attempt, err = c.toSubIfUnsubscribedAttempt(ctx, dbID, tableID)
+				if err != nil {
+					return nil, err
+				}
 			}
 
 		case Subscribed:
@@ -1366,10 +1382,11 @@ func (c *PushClient) doGCUnusedTable(ctx context.Context) {
 
 	// Phase 1: read phase, collect candidates
 	type unsubJob struct {
-		dbID  uint64
-		tId   uint64
-		state SubscribeState
-		entry *subEntry
+		dbID   uint64
+		tId    uint64
+		state  SubscribeState
+		entry  *subEntry
+		client *service.LogtailClient
 	}
 	var toClean []unsubJob
 
@@ -1402,7 +1419,9 @@ func (c *PushClient) doGCUnusedTable(ctx context.Context) {
 		if ent.lastTs.Load() > cutoff {
 			continue // recently accessed, skip
 		}
+		job.client = c.subscriber.client()
 		ent.state = Unsubscribing
+		ent.unsubscribeClient = job.client
 		jobs = append(jobs, job)
 	}
 	c.subscribed.rw.Unlock()
@@ -1411,9 +1430,8 @@ func (c *PushClient) doGCUnusedTable(ctx context.Context) {
 	// On failure, restore the prior state so GC can retry next round.
 	var failedJobs []unsubJob
 	for _, job := range jobs {
-		if err := c.subscriber.sendUnSubscribe(
-			ctx,
-			api.TableID{DbId: job.dbID, TbId: job.tId}); err == nil {
+		if err := c.subscriber.sendUnSubscribeOnClient(
+			ctx, job.client, api.TableID{DbId: job.dbID, TbId: job.tId}); err == nil {
 			logutil.Infof("%s send unsubscribe tbl[db: %d, tbl: %d] request succeed",
 				logTag,
 				job.dbID,
@@ -1437,6 +1455,7 @@ func (c *PushClient) doGCUnusedTable(ctx context.Context) {
 		for _, job := range failedJobs {
 			if ent, ok := c.subscribed.m[job.tId]; ok && ent == job.entry && ent.state == Unsubscribing {
 				ent.state = job.state
+				ent.unsubscribeClient = nil
 				ent.lastTs.Store(backoffTs)
 				logutil.Infof("%s reverted tbl[db: %d, tbl: %d] to %d for retry (backoff ~20min)",
 					logTag,
