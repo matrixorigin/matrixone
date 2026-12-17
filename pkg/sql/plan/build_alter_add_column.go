@@ -731,6 +731,29 @@ func remapGeneratedColExprsAfterDrop(tableDef *TableDef, dropPos int32) {
 	}
 }
 
+// A move preserves the identity of the moved column and shifts only the
+// intervening ordinals. Treating it as DROP plus ADD loses that identity.
+func remapGeneratedColExprsAfterMove(tableDef *TableDef, from, to int32) {
+	if from == to {
+		return
+	}
+	for _, col := range tableDef.Cols {
+		_ = visitPlanExprTree(col.GetGeneratedCol().GetExpr(), func(expr *plan.Expr) error {
+			if ref := expr.GetCol(); ref != nil && ref.RelPos == 0 {
+				switch {
+				case ref.ColPos == from:
+					ref.ColPos = to
+				case from < ref.ColPos && ref.ColPos <= to:
+					ref.ColPos--
+				case to <= ref.ColPos && ref.ColPos < from:
+					ref.ColPos++
+				}
+			}
+			return nil
+		})
+	}
+}
+
 // checkColumnWithGeneratedDependency checks if the column is referenced
 // by any generated column expression. If so, the operation is rejected.
 func checkColumnWithGeneratedDependency(ctx context.Context, tableDef *TableDef, colName string) error {

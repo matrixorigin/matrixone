@@ -64,6 +64,11 @@ func ChangeColumn(
 		FindColumn(tableDef.Cols, newColName) != nil {
 		return moerr.NewErrDupFieldName(ctx, newColName)
 	}
+	if newColName != oldColName {
+		if err := checkColumnWithGeneratedDependency(ctx, tableDef, oldColName); err != nil {
+			return err
+		}
+	}
 
 	//change the name of the column in the foreign key constraint
 	if newColNameOrigin != oldColNameOrigin {
@@ -81,7 +86,9 @@ func ChangeColumn(
 		return err
 	}
 
-	if oldColName != newColName {
+	if oldColName == newColName {
+		alterCtx.recordGeneratedInputChange(tableDef, oCol)
+	} else {
 		sqls, err := handleAlterRenameColumnWithPluginHooks(tableDef, oldColName, newColName)
 		if err != nil {
 			return err

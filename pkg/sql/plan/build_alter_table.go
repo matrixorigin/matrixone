@@ -279,6 +279,24 @@ func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, tableDef *
 	if err := remapAlterCopyChecks(ctx, tableDef, copyTableDef, alterTableCtx.changColDefMap); err != nil {
 		return nil, err
 	}
+	// COPY executes this SQL with the ordinary-mode internal parser, regardless
+	// of the initiating session's SQL mode.
+	createTmpDdl, createTmpStmt, err := constructCreateTableSQLWithFormat(
+		cctx, copyTableDef, nil, true, nil, true, false, "", columnCollations, &tableDefault, false,
+	)
+	if createTmpStmt != nil {
+		defer createTmpStmt.Free()
+	}
+	if err != nil {
+		return nil, err
+	}
+	if len(alterTableCtx.generatedInputTypes) != 0 {
+		if err := alterTableCtx.rebindGeneratedInputs(cctx, copyTableDef, createTmpStmt.(*tree.CreateTable)); err != nil {
+			return nil, err
+		}
+	}
+	alterTablePlan.CreateTmpTableSql = createTmpDdl
+
 	preservedGenerated := alterCopyPreservedGeneratedColumns(tableDef, copyTableDef, alterTableCtx)
 	if err = checkAlterCopyReferencedColumns(cctx, tableDef, copyTableDef, alterTableCtx, preservedGenerated); err != nil {
 		return nil, err
@@ -291,20 +309,6 @@ func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, tableDef *
 	if err != nil {
 		return nil, err
 	}
-
-	// COPY executes this SQL with the ordinary-mode internal parser, regardless
-	// of the initiating session's SQL mode.
-	createTmpDdl, createTmpStmt, err := constructCreateTableSQLWithFormat(
-		cctx, copyTableDef, nil, true, nil, true, false, "", columnCollations, &tableDefault, false,
-	)
-	if createTmpStmt != nil {
-		createTmpStmt.Free()
-	}
-	if err != nil {
-		return nil, err
-	}
-
-	alterTablePlan.CreateTmpTableSql = createTmpDdl
 
 	opt := &plan.AlterCopyOpt{
 		SkipPkDedup:        skipPkDedup(tableDef, copyTableDef, alterTableCtx.alterColMap, preservedGenerated),
@@ -464,9 +468,10 @@ type AlterTableContext struct {
 	originTableName string
 	copyTableName   string
 	// key oldColId -> new ColDef
-	changColDefMap     map[uint64]*ColDef
-	redefinedGenerated map[uint64]bool
-	UpdateSqls         []string
+	changColDefMap      map[uint64]*ColDef
+	redefinedGenerated  map[uint64]bool
+	generatedInputTypes map[*plan.GeneratedCol]map[string]plan.Type
+	UpdateSqls          []string
 }
 
 func (ctx *AlterTableContext) recordGeneratedRedefinition(col *ColDef) {

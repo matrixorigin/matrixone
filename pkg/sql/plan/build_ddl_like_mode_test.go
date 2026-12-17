@@ -198,7 +198,7 @@ func TestRecoverLegacyChecksFailureDoesNotPublishPartialConstraints(t *testing.T
 		"create table source_t(a int, check (a > 0), check (a < 10) not enforced)",
 		"create table source_t(a int check (a > 0), b int check (b > 0))",
 		"create table source_t(a int check (a > 0) not enforced)",
-		"create table source_t clone /* CHECK */",
+		"create table source_t(a int, check (a > 0), check ())",
 	} {
 		t.Run(legacySQL, func(t *testing.T) {
 			mock := NewMockOptimizer(false)

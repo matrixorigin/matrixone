@@ -2536,11 +2536,26 @@ func TestAlterCopyChangeColumnGeneratedDependency(t *testing.T) {
 			require.NoError(t, err)
 			mock.ctxt.objects[source.Name] = &plan.ObjectRef{SchemaName: "tpch", ObjName: source.Name}
 			mock.ctxt.tables[source.Name] = source
-			for _, clause := range []string{"CHANGE COLUMN x x", "MODIFY COLUMN x"} {
+			for _, clause := range []string{"CHANGE COLUMN x x_renamed", "MODIFY COLUMN x"} {
 				_, err = runOneStmt(mock, t, "ALTER TABLE generated_domain "+clause+" "+domain+"('b','a'), ALGORITHM=COPY")
 				require.ErrorContains(t, err, "generated column 'g' depends on it")
 			}
 			require.Equal(t, []int32{0}, collectRefColPos(source.Cols[1].GeneratedCol.Expr))
+
+			rebound, err := runOneStmt(mock, t, "ALTER TABLE generated_domain CHANGE COLUMN x x "+domain+"('b','a'), ALGORITHM=COPY")
+			require.NoError(t, err)
+			reboundAlter := rebound.GetDdl().GetAlterTable()
+			require.Contains(t, reboundAlter.CreateTmpTableSql, "('b','a')")
+			var colRefs int
+			require.NoError(t, visitPlanExprTree(reboundAlter.CopyTableDef.Cols[1].GeneratedCol.Expr, func(expr *plan.Expr) error {
+				if expr.GetCol() != nil {
+					colRefs++
+					require.Equal(t, reboundAlter.CopyTableDef.Cols[0].Typ.Enumvalues, expr.Typ.Enumvalues)
+				}
+				return nil
+			}))
+			require.Equal(t, 1, colRefs)
+			require.NotContains(t, reboundAlter.InsertTmpDataSql, "`g`")
 
 			plain, err := buildTestCreateTableStmt(mock, "CREATE TABLE plain_domain (x "+domain+"('a','b'))")
 			require.NoError(t, err)
@@ -2562,4 +2577,51 @@ func TestAlterCopyChangeColumnGeneratedDependency(t *testing.T) {
 			require.Contains(t, alter.CreateTmpTableSql, "('b','a')")
 		})
 	}
+}
+
+func TestRecoverLegacyChecksIgnoresForeignKeysAndUnrelatedColumns(t *testing.T) {
+	mock := NewMockOptimizer(false)
+	const ddl = "create table fk_foreign_key_checks4.child (b int, other int, " +
+		"constraint fk_check foreign key (b) references fk_foreign_key_checks4.parent (a))"
+	source := &plan.TableDef{
+		Name:      "child",
+		Createsql: ddl,
+		Cols:      []*plan.ColDef{{Name: "bcopy"}, {Name: "other", Typ: plan.Type{Id: int32(types.T_int32)}}},
+	}
+	for _, sql := range []string{ddl, "create table child clone /* CHECK (b > 0) */"} {
+		source.Createsql = sql
+		require.NoError(t, recoverLegacyChecks(mock.CurrentContext(), source))
+		require.Empty(t, source.Checks)
+	}
+
+	source.Createsql = "create table child (b int, other int check (other > 0))"
+	require.NoError(t, recoverLegacyChecks(mock.CurrentContext(), source))
+	require.Len(t, source.Checks, 1)
+	source.Checks = nil
+	source.Createsql = "create table child (b int check (b > 0), other int)"
+	require.ErrorContains(t, recoverLegacyChecks(mock.CurrentContext(), source), "legacy CHECK column 'b' does not exist")
+}
+
+func TestCheckNoNeedCastTemporalScalePrecision(t *testing.T) {
+	tsExact, err := types.ParseTimestamp(time.UTC, "2024-01-02 03:04:05", 6)
+	require.NoError(t, err)
+	tsFrac, err := types.ParseTimestamp(time.UTC, "2024-01-02 03:04:05.123456", 6)
+	require.NoError(t, err)
+	ts6 := types.T_timestamp.ToTypeWithScale(6)
+	ts0 := types.T_timestamp.ToTypeWithScale(0)
+	ts3 := types.T_timestamp.ToTypeWithScale(3)
+	require.True(t, checkNoNeedCast(ts6, ts0, &plan.Expr{Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_Timestampval{Timestampval: int64(tsExact)}}}}))
+	require.False(t, checkNoNeedCast(ts6, ts0, &plan.Expr{Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_Timestampval{Timestampval: int64(tsFrac)}}}}))
+	require.True(t, checkNoNeedCast(ts0, ts3, &plan.Expr{Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_Timestampval{Timestampval: int64(tsExact)}}}}))
+
+	dtExact, err := types.ParseDatetime("2024-01-02 03:04:05", 6)
+	require.NoError(t, err)
+	dtFrac, err := types.ParseDatetime("2024-01-02 03:04:05.123456", 6)
+	require.NoError(t, err)
+	dt6 := types.T_datetime.ToTypeWithScale(6)
+	dt0 := types.T_datetime.ToTypeWithScale(0)
+	dt3 := types.T_datetime.ToTypeWithScale(3)
+	require.True(t, checkNoNeedCast(dt6, dt0, &plan.Expr{Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_Datetimeval{Datetimeval: int64(dtExact)}}}}))
+	require.False(t, checkNoNeedCast(dt6, dt0, &plan.Expr{Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_Datetimeval{Datetimeval: int64(dtFrac)}}}}))
+	require.True(t, checkNoNeedCast(dt0, dt3, &plan.Expr{Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_Datetimeval{Datetimeval: int64(dtExact)}}}}))
 }

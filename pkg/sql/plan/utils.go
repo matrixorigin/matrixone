@@ -1995,6 +1995,34 @@ func checkNoNeedCast(constT, columnT types.Type, constExpr *plan.Expr) bool {
 		}
 		return false
 
+	case types.T_timestamp:
+		if columnT.Oid != types.T_timestamp || lit.Isnull || columnT.Scale < 0 {
+			return false
+		}
+		if constT.Scale <= columnT.Scale {
+			return true
+		}
+		v, ok := lit.Value.(*plan.Literal_Timestampval)
+		if !ok {
+			return false
+		}
+		ts := types.Timestamp(v.Timestampval)
+		return ts >= 0 && ts.TruncateToScale(columnT.Scale) == ts && ts.TruncateToScaleWithoutRounding(columnT.Scale) == ts
+
+	case types.T_datetime:
+		if columnT.Oid != types.T_datetime || lit.Isnull || columnT.Scale < 0 {
+			return false
+		}
+		if constT.Scale <= columnT.Scale {
+			return true
+		}
+		v, ok := lit.Value.(*plan.Literal_Datetimeval)
+		if !ok {
+			return false
+		}
+		dt := types.Datetime(v.Datetimeval)
+		return dt >= 0 && dt.TruncateToScale(columnT.Scale) == dt && dt.TruncateToScaleWithoutRounding(columnT.Scale) == dt
+
 	default:
 		return false
 	}
