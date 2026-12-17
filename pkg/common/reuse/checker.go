@@ -24,8 +24,9 @@ import (
 )
 
 var (
-	idle  = step(0)
-	inUse = step(1)
+	idle           = step(0)
+	inUseUnchecked = step(1)
+	inUseChecked   = step(2)
 )
 
 type step int
@@ -73,11 +74,15 @@ func (c *checker[T, P]) got(v P, fresh bool) bool {
 	if !c.tracked.Load() {
 		c.tracked.Store(true)
 	}
-	if !fresh && ok && s == inUse {
+	if !fresh && ok && s != idle {
 		panic(fmt.Sprintf("double got from pool for type: %T, %+v \n create by: <<<%s>>>\n",
 			v, v, c.mu.createStack[k]))
 	}
-	c.mu.m[k] = inUse
+	if enabled {
+		c.mu.m[k] = inUseChecked
+	} else {
+		c.mu.m[k] = inUseUnchecked
+	}
 	if enableVerbose.Load() {
 		c.mu.createStack[k] = string(debug.Stack())
 	}
@@ -125,7 +130,7 @@ func (c *checker[T, P]) gc(v P) {
 	delete(c.mu.m, k)
 	delete(c.mu.createStack, k)
 	delete(c.mu.lastFreeStack, k)
-	if s == inUse && checkerScopes.Load() > 0 {
+	if s == inUseChecked && checkerScopes.Load() > 0 {
 		panic(fmt.Sprintf("missing free for type: %T, %+v \n create by: <<<%s>>>\n",
 			v, v, createStack))
 	}

@@ -1868,7 +1868,9 @@ func TestProxyCancelledLeaderRetriesLiveFollower(t *testing.T) {
 			rows := [][]byte{[]byte("row")}
 			opts := LockOptions{LockOptions: newTestRowSharedOptions()}
 			first := newActiveTxn([]byte("first"), "first", newFixedSlicePool(4), "")
+			t.Cleanup(func() { reuse.Free(first, nil) })
 			second := newActiveTxn([]byte("second"), "second", newFixedSlicePool(4), "")
+			t.Cleanup(func() { reuse.Free(second, nil) })
 			firstDone := make(chan error, 1)
 			secondDone := make(chan error, 1)
 			lock := func(ctx context.Context, txn *activeTxn, done chan<- error) {
