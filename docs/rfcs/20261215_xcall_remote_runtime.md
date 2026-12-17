@@ -191,20 +191,31 @@ vectors (section 4). `Free` goes to the owning runtime.
 
 ## 2. One evaluator
 
-`ExternalRoutineEval` becomes the generic routine evaluator over `Callable`,
-and the `_xc` builtins use it too. Phase 1 builds the evaluator and moves the
-`_xc` kernels onto it; Python moves onto it in phase 2, when the remote runtime
-implements `Callable`, and `ExternalRoutineEval`'s own path is deleted then.
-The `_xc` kernels stay builtins for binding (overload resolution, the STRICT
-class); only their execution moves. It owns, once: argument evaluation and
-casts (by the parent expression framework, as today), row selection, STRICT
+The builtin function executor (`FunctionExpressionExecutor`) is the one
+evaluator. A call backed by a `Callable` runs in it like any builtin: its
+evaluation function calls the `Callable`. A separate evaluator type would drop
+out of the places in `pkg/sql/colexec` that recognise the builtin executor:
+parent constant folding (`tryFoldParameter`), the constant and decimal-chain
+optimizations, and the row-alignment checks of partial selection. The
+evaluator owns, once: argument evaluation and casts, row selection, STRICT
 NULL handling, the execution group, result ownership under the
 `ExpressionExecutor` contract (section 4), `ResetForNextQuery`, `Free` and
 retained bytes.
 
+- Phase 1 puts the `_xc` kernels on a `Callable` (they were builtins and stay
+  so). Phase 2 binds a Python routine call to a builtin executor over the
+  remote runtime's `Callable` and deletes `ExternalRoutineEval`; phase 4 does
+  the same for Starlark and jq.
+- A `Callable` may return its own output vector: the executor returns it
+  instead of its result wrapper's, so a runtime's output is the result with no
+  copy (section 4).
+- Remote, Starlark and jq calls are volatile, as today, so they are never
+  folded.
+
 Today the builtin executor (Starlark, jq, `_xc`) and `ExternalRoutineEval`
 (Python) handle these differently, and the builtin executor is the faster one.
-The generic evaluator takes its machinery, so no runtime pays more than today:
+Every runtime gets the builtin executor's machinery, so none pays more than
+today:
 
 - **Partial selection** (a call under `CASE`, for example) uses the builtin
   executor's `evalSelectedRows`: per-instance buffers reused across batches,
@@ -222,10 +233,9 @@ The generic evaluator takes its machinery, so no runtime pays more than today:
   round trip; for a C function at about 1 ns per row it would double the cost.
   Per-statement state is built once, by the runtime's `Bind`; per-call
   identity (the group epoch) is a counter.
-- **Constant folding.** The builtin executor folds a call whose arguments are
-  all constant, once per statement; the evaluator does the same for a
-  deterministic runtime, so an `_xc` kernel over constants is not recomputed
-  per batch.
+- **Constant folding.** The builtin executor folds a deterministic call
+  whose arguments are all constant, once per statement, and lets its parent
+  fold too; an `_xc` kernel keeps both.
 - **STRICT NULL handling depends on the runtime**, declared at `Bind`:
   - native: NULL rows are not removed. The function handles them in its own
     loop (`MODE VECTOR`), or the generated wrapper skips rows with a NULL
@@ -964,13 +974,13 @@ rows:
 
 Each phase is one PR referencing #34808.
 
-1. `Callable` and the generic evaluator; the native runtime and the `_xc`
-   builtins on it; XCall ABI version 2 (the context, 9.1), which drops the
+1. `Callable` and its path through the builtin executor; the native runtime
+   and the `_xc` builtins on it; XCall ABI version 2 (the context, 9.1), which drops the
    thread-local error message. No other behaviour change.
 2. The remote runtime: the client moved out of `pkg/udf/python`, protocol
    version 2 with the generic payload and actions, the Go test server and the
-   conformance suite; Python UDFs on it and on the generic evaluator, and
-   `ExternalRoutineEval`'s own path deleted; the configuration mapping.
+   conformance suite; Python UDFs on it, called through the builtin executor,
+   and `ExternalRoutineEval` deleted; the configuration mapping.
 3. The warm pool in the Python worker, `CloseGroup`, affinity, the status
    counters.
 4. The `Runtime` interface and the runtime registry; Starlark and jq on it,
@@ -1023,11 +1033,14 @@ Each phase is one PR referencing #34808.
   administrator's job (9.2).
 - No performance regression for Python, Starlark, jq or the `_xc` kernels, in
   any phase; every phase PR passes the regression gates (Testing).
-- Phase 1 puts only the `_xc` kernels on the generic evaluator; Python moves
-  onto it in phase 2. The runtime registry and the `Runtime` interface land in
-  phase 4 with their first users.
-- The generic evaluator uses the builtin executor's selection machinery and
-  does constant work per batch when no row is removed (section 2).
+- The builtin function executor is the one evaluator: a `Callable`-backed call
+  runs in it, keeping constant folding, partial selection and the parent
+  optimizations that recognise it. Phase 1 puts the `_xc` kernels on a
+  `Callable`; Python moves in phase 2 (and `ExternalRoutineEval` is deleted),
+  Starlark and jq in phase 4. The runtime registry and the `Runtime` interface
+  land in phase 4 with their first users.
+- The evaluator does constant work per batch when no row is removed
+  (section 2).
 - In-process runtimes receive the evaluator's original argument vectors
   (`VectorCallable`); native and remote runtimes receive `[]xcall.Vector`
   (sections 1 and 8).
