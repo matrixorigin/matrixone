@@ -1177,7 +1177,8 @@ class MatrixOneCLI(cmd.Cmd):
 
         problematic = {task.task_name for task in failing_tasks}
         problematic.update(task.task_name for task in stuck_tasks)
-        healthy_count = max(0, total_tasks - len(problematic))
+        problematic.update(mark.task_name for mark in late_watermarks if mark.task_name)
+        healthy_count = sum(task.task_name not in problematic for task in all_tasks)
         print()
         print(info(f"Healthy tasks (no reported issues): {healthy_count}"))
 
@@ -1332,14 +1333,18 @@ class MatrixOneCLI(cmd.Cmd):
 
         threshold_seconds = threshold.total_seconds()
         late_count = 0
+        unknown_count = 0
+        watermarks = None
 
         if include_watermarks:
             try:
                 watermarks = self.client.cdc.list_watermarks(task_name)
             except Exception as exc:
                 print(error(f"Failed to load watermarks: {exc}"))
-                watermarks = []
+        else:
+            print(info("Watermark listing skipped (--no-watermarks)."))
 
+        if watermarks is not None:
             if table_filter:
                 pattern = table_filter.lower()
 
@@ -1366,41 +1371,28 @@ class MatrixOneCLI(cmd.Cmd):
                     location_parts = [part for part in (mark.database, mark.table) if part]
                     location = '.'.join(location_parts) if location_parts else '(unknown)'
                     watermark_value = mark.watermark or 'N/A'
-                    watermark_time = None
-                    if mark.watermark:
-                        ts = _parse_watermark_timestamp(mark.watermark)
-                        if ts is None:
-                            numeric = mark.watermark.split('-', 1)[0]
-                            if numeric.isdigit():
-                                try:
-                                    watermark_time = datetime.datetime.fromtimestamp(
-                                        int(numeric) / 1_000_000_000,
-                                        datetime.timezone.utc,
-                                    )
-                                except (ValueError, OverflowError):
-                                    watermark_time = None
-                        else:
-                            watermark_time = ts
-                    watermark_time_str = f" ({_format_timestamp(watermark_time)})" if watermark_time else ""
+                    watermark_time = _parse_watermark_timestamp(mark.watermark)
+                    watermark_time_str = ""
                     delay_str = ""
-                    if watermark_time:
+                    if watermark_time is None:
+                        unknown_count += 1
+                        status = warning('unknown lag')
+                    else:
+                        watermark_time_str = f" ({_format_timestamp(watermark_time)})"
                         delay_seconds = (now_utc - watermark_time).total_seconds()
                         delay_str = f" Δ={delay_seconds:.3f}s"
-                        is_late = delay_seconds >= threshold_seconds
-                    else:
-                        delay_seconds = None
-                        is_late = False
-                    if is_late:
-                        late_count += 1
-                    status = warning('⚠️  late') if is_late else success('✓ on schedule')
+                        if delay_seconds >= threshold_seconds:
+                            late_count += 1
+                            status = warning('⚠️  late')
+                        else:
+                            status = success('✓ on schedule')
                     err_msg = f" | error: {mark.err_msg}" if mark.err_msg else ''
                     print(f"  • {location} → {watermark_value}{watermark_time_str} ({status}){delay_str}{err_msg}")
-        else:
-            print(f"\n{info('Watermark listing skipped (--no-watermarks).')} Late tables detected: {late_count}")
-
-        print(info(f"Tables exceeding threshold: {late_count}"))
-        if table_filter:
-            print(info(f"Watermark filter: {table_filter}"))
+            print(info(f"Tables exceeding threshold: {late_count}"))
+            if unknown_count:
+                print(warning(f"Tables with unknown lag: {unknown_count}"))
+            if table_filter:
+                print(info(f"Watermark filter: {table_filter}"))
 
         if show_details:
             try:

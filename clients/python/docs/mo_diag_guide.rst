@@ -392,6 +392,8 @@ Run CDC task health diagnostics to spot errors, stuck tasks, and delayed waterma
 * Running tasks whose tables report per-table errors
 * Tables whose watermarks lag beyond the configured threshold (default 10 minutes)
 
+The healthy count excludes each task with errors or late tables once, even when multiple tables are late.
+
 **Sample output:**
 
 .. code-block:: text
@@ -433,6 +435,7 @@ cdc_task
 ~~~~~~~~
 
 Inspect or control an individual CDC task. Watermarks are displayed with human friendly timestamps (UTC) and delay calculations.
+Missing or unreadable timestamps are reported separately as unknown lag. A skipped or failed watermark read does not produce a zero count.
 
 .. code-block:: text
 
