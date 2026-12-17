@@ -811,6 +811,9 @@ type QueryBuilder struct {
 	// populated lazily so unused CTE bodies retain their existing lazy-binding
 	// semantics.
 	cteRefs []*CTERef
+	// viewRefs holds the CTERef recording each view's expansions, by
+	// viewReuseKey; each is also in cteRefs.
+	viewRefs map[string]*CTERef
 
 	// Required CTE identity belongs to this builder, including validation-only builders.
 	boundCTEs        map[*CTERef]map[*BindContext]*boundCTE
@@ -1115,6 +1118,9 @@ type BindContext struct {
 	// The generated plan consumes the provenance by materializing an ordinary
 	// numeric sort expression, so this metadata never crosses the plan wire.
 	mysqlSpecialOrderTypes map[int32]*plan.Type
+	// compoundOrderInputTag identifies the set output while binding its ORDER BY.
+	// Reversible display values from this input can supply scalar numeric keys.
+	compoundOrderInputTag int32
 	// mysqlSpecialCanonicalTypes records outputs whose SQL-visible value has
 	// already passed through GROUP BY or DISTINCT and must be canonically
 	// re-encoded when a persisted View exposes an ENUM/SET catalog type.

@@ -341,7 +341,7 @@ func TestCheckUdaExpr(t *testing.T) {
 		return &plan.Expr{Expr: &plan.Expr_List{List: &plan.ExprList{List: items}}}
 	}
 	own := call(col(udaColumnRelPos), list(col(udaColumnRelPos)))
-	require.NoError(t, checkUdaExpr(ctx, "d.a", own))
+	require.NoError(t, checkUdaExpr(ctx, "aggregate d.a", own))
 	releaseUdaColumns(own)
 	require.Equal(t, int32(0), own.GetF().Args[0].GetCol().RelPos)
 	require.Equal(t, int32(0), own.GetF().Args[1].GetList().List[0].GetCol().RelPos)
@@ -353,7 +353,7 @@ func TestCheckUdaExpr(t *testing.T) {
 		"runs a query ": {Expr: &plan.Expr_Corr{Corr: &plan.CorrColRef{}}},
 		"or variable":   {Expr: &plan.Expr_V{V: &plan.VarRef{}}},
 	} {
-		err := checkUdaExpr(ctx, "d.a", e)
+		err := checkUdaExpr(ctx, "aggregate d.a", e)
 		require.ErrorContains(t, err, strings.TrimSpace(want))
 		require.ErrorContains(t, err, "aggregate d.a")
 	}

@@ -112,6 +112,8 @@ func TestSQLTaskRunBarrierAcrossDropAndRecreate(t *testing.T) {
 	defer db.Close()
 	peerDB := openIssue27719DB(t, ctx, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/task_ownership", peer.GetServiceConfig().CN.Frontend.Port))
 	defer peerDB.Close()
+	// Task service readiness is local to each CN. Check both before holding the gate.
+	require.NoError(t, waitSQLTaskReady(ctx, peerDB))
 	db.SetMaxOpenConns(4)
 	execSQLRequire(t, ctx, db, "create table sink(v int)")
 	execSQLRequire(t, ctx, db, "create table rollback_ids(id bigint primary key auto_increment)")

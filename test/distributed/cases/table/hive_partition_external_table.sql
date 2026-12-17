@@ -525,11 +525,11 @@ create external table hive_negative_year (
 select year, count(*) as cnt from hive_negative_year where year > -2020 group by year order by year;
 select year, count(*) as cnt from hive_negative_year where year between -10 and 10 group by year order by year;
 
--- 10.3 Stage hive external table should be rejected at DDL
+-- 10.3 A missing Hive Stage is rejected at DDL.
 drop table if exists hive_stage_err;
 create external table hive_stage_err (
     id int, year int
-) infile{'filepath'='stage://mystage/data/', 'format'='parquet', 'hive_partitioning'='true', 'hive_partition_columns'='year'};
+) infile{'filepath'='stage://missing_hive_stage_34069/data/', 'format'='parquet', 'hive_partitioning'='true', 'hive_partition_columns'='year'};
 
 -- 10.4 __HIVE_DEFAULT_PARTITION__ with NOT NULL column
 -- Error contains col + "NOT NULL" + relative path (stable across machines).

@@ -353,12 +353,39 @@ func resolveUdaBody(ctx context.Context, r ViewUdfResolver, body *UdaBody, input
 // resolveUdaFunc resolves ref for args; want, when not nil, is what the
 // function must return, exactly.
 func resolveUdaFunc(ctx context.Context, r ViewUdfResolver, ref *UdaFuncRef, role string, args, want []types.Type) (*UdaFunc, error) {
+	if ref.Builtin != "" && len(want) > 1 {
+		return nil, moerr.NewInvalidInputf(ctx, "%s %s is a builtin, which returns one value; the state has %d",
+			role, ref.Builtin, len(want))
+	}
+	f, err := resolveCallback(ctx, r, ref, role, args)
+	if err != nil {
+		return nil, err
+	}
+	if want == nil {
+		return f, nil
+	}
+	if len(f.Returns) != len(want) {
+		return nil, moerr.NewInvalidInputf(ctx, "%s %s returns %d values; the state has %d",
+			role, ref.String(), len(f.Returns), len(want))
+	}
+	for i := range want {
+		if !UdaSameType(f.Returns[i], want[i]) {
+			stype := "STYPE"
+			if strings.HasPrefix(role, "M") {
+				stype = "MSTYPE"
+			}
+			return nil, moerr.NewInvalidInputf(ctx, "%s %s returns %s as value %d; %s must be that type",
+				role, ref.String(), f.Returns[i].DescString(), i+1, stype)
+		}
+	}
+	return f, nil
+}
+
+// resolveCallback resolves ref, a function a user-defined aggregate or table
+// function calls in role, for args, and pins a UDF's signature in ref.
+func resolveCallback(ctx context.Context, r ViewUdfResolver, ref *UdaFuncRef, role string, args []types.Type) (*UdaFunc, error) {
 	f := &UdaFunc{}
 	if ref.Builtin != "" {
-		if len(want) > 1 {
-			return nil, moerr.NewInvalidInputf(ctx, "%s %s is a builtin, which returns one value; the state has %d",
-				role, ref.Builtin, len(want))
-		}
 		res, strict, ok, err := function.ResolveScalarBuiltin(ctx, ref.Builtin, args)
 		if !ok {
 			return nil, moerr.NewInvalidInputf(ctx, "%s %s is not a function", role, ref.Builtin)
@@ -412,23 +439,6 @@ func resolveUdaFunc(ctx context.Context, r ViewUdfResolver, ref *UdaFuncRef, rol
 		f.Strict, f.Udf = strings.EqualFold(nullPolicy, udf.NullReturnNull), u
 	}
 	f.Ref = *ref
-	if want == nil {
-		return f, nil
-	}
-	if len(f.Returns) != len(want) {
-		return nil, moerr.NewInvalidInputf(ctx, "%s %s returns %d values; the state has %d",
-			role, ref.String(), len(f.Returns), len(want))
-	}
-	for i := range want {
-		if !UdaSameType(f.Returns[i], want[i]) {
-			stype := "STYPE"
-			if strings.HasPrefix(role, "M") {
-				stype = "MSTYPE"
-			}
-			return nil, moerr.NewInvalidInputf(ctx, "%s %s returns %s as value %d; %s must be that type",
-				role, ref.String(), f.Returns[i].DescString(), i+1, stype)
-		}
-	}
 	return f, nil
 }
 

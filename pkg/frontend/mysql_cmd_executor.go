@@ -5364,6 +5364,9 @@ func authenticateUserCanExecuteStatement(reqCtx context.Context, ses *Session, s
 			ses.InvalidatePrivilegeCache()
 		}
 		ses.SetPrivilege(determinePrivilegeSetOfStatement(stmt))
+		if s, ok := stmt.(*tree.CreateTable); ok && s.Param != nil && s.Param.HiveTable != nil && !ses.GetTenantInfo().IsAdminRole() {
+			return stats, moerr.NewInvalidInput(reqCtx, "creating Hive external table aliases requires the account admin role")
+		}
 		if !canCreateMongoDBTableMapping(stmt, ses.GetTenantInfo()) {
 			// The privilege model has no external-connection USAGE object yet.
 			// Fail closed instead of letting any ordinary CREATE TABLE holder use
@@ -6173,8 +6176,10 @@ func executeStmtWithWorkspace(ses FeSession,
 	//special BEGIN,COMMIT,ROLLBACK
 	beginStmt := false
 	implicitCommitBefore := execCtx.implicitCommitBefore
+	txnUnlockWait := execCtx.txnUnlockWait
 	execCtx.txnOpt.Close()
 	execCtx.txnOpt.implicitCommitBefore = implicitCommitBefore
+	execCtx.txnOpt.txnUnlockWait = txnUnlockWait
 	effectiveStmt := execCtx.effectiveTxnStatement
 	effectiveDefaultDatabase := execCtx.effectiveTxnDefaultDatabase
 	if effectiveStmt == nil {
