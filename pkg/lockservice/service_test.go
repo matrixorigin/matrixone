@@ -4417,7 +4417,7 @@ func TestAllocatorObserverCloseWaitersOnStaleLocalBind(t *testing.T) {
 
 			select {
 			case err := <-errC:
-				require.ErrorIs(t, err, ErrLockTableBindChanged)
+				require.True(t, moerr.IsLockTableBindChangedForFencedTxn(err), "%v", err)
 			case <-ctx.Done():
 				t.Fatal("waiter was not notified by stale bind purge")
 			}
@@ -5489,7 +5489,7 @@ func TestBindChangedFencesActiveTxnHoldingOldBind(t *testing.T) {
 			s.handleBindChanged(newBind)
 
 			_, err = s.Lock(ctx, 1, [][]byte{{2}}, txn1, option)
-			require.True(t, moerr.IsMoErrCode(err, moerr.ErrLockTableBindChanged))
+			require.True(t, moerr.IsFencedTxnLockRejected(err))
 
 			_, err = s.Lock(ctx, 1, [][]byte{{2}}, txn2, option)
 			require.NoError(t, err)
@@ -5524,7 +5524,7 @@ func TestBindChangedFencesActiveTxnAfterOldTableRemoved(t *testing.T) {
 			s.handleBindChanged(newBind)
 
 			_, err = s.Lock(ctx, 1, [][]byte{{1}}, txnID, newTestRowExclusiveOptions())
-			require.True(t, moerr.IsMoErrCode(err, moerr.ErrLockTableBindChanged))
+			require.True(t, moerr.IsFencedTxnLockRejected(err))
 			require.NoError(t, s.Unlock(ctx, txnID, timestamp.Timestamp{}))
 		},
 	)
@@ -5565,7 +5565,7 @@ func TestBindChangedBeforeLockSuccessReturnsBindChanged(t *testing.T) {
 			}
 
 			_, err := s.Lock(ctx, 0, [][]byte{{1}}, txnID, newTestRowExclusiveOptions())
-			require.True(t, moerr.IsMoErrCode(err, moerr.ErrLockTableBindChanged))
+			require.True(t, moerr.IsLockTableBindChangedForFencedTxn(err))
 			require.Eventually(t, func() bool {
 				select {
 				case <-fenceDone:
