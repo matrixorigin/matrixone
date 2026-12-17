@@ -47,6 +47,8 @@ func bindAndOptimizeSelectQueryWithValidator(
 
 	builder := NewQueryBuilder(stmtType, ctx, isPrepareStmt, true)
 	bindCtx := NewBindContext(builder, nil)
+	// View definitions are rebound as nested queries when read.
+	bindCtx.allowDeepNotExists = stmtType == plan.Query_SELECT && validate == nil
 	if IsSnapshotValid(ctx.GetSnapshot()) {
 		bindCtx.snapshot = ctx.GetSnapshot()
 	}

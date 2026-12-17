@@ -4641,6 +4641,14 @@ func (builder *QueryBuilder) bindSelect(stmt *tree.Select, ctx *BindContext, isR
 
 	switch selectClause := stmt.Select.(type) {
 	case *tree.SelectClause:
+		// Some clauses, notably a non-aggregate HAVING, need not survive as
+		// distinct plan nodes. Check them before considering the bound plan.
+		if ctx.deepExistenceInput {
+			ctx.deepExistenceInput = selectClause.Where != nil && !selectClause.Distinct &&
+				selectClause.GroupBy == nil && selectClause.Having == nil && astLimit == nil &&
+				astTimeWindow == nil && astRankOption == nil && len(astOrderBy) == 0 &&
+				effectiveSelectLockInfo == nil && stmt.With == nil
+		}
 		if selectClause.GroupBy != nil && (selectClause.GroupBy.Rollup || selectClause.GroupBy.Cube) {
 			// ROLLUP/CUBE expansion rewrites the clause below. CTE bodies may bind
 			// the same parsed SELECT once per reference, so keep the declaration
@@ -6704,6 +6712,9 @@ func (builder *QueryBuilder) bindSelectClause(
 	builder.rewriteRightJoinToLeftJoin(nodeID)
 	if clause.Where != nil {
 		var boundFilterList []*plan.Expr
+		if ctx.allowDeepNotExists && isRoot && ctx.parent == nil && !builder.isForUpdate {
+			ctx.deepNotExistsCandidates = []deepNotExistsCandidate{}
+		}
 		if nodeID, boundFilterList, notCacheable, err = builder.bindWhere(ctx, clause.Where, nodeID); err != nil {
 			return
 		}
@@ -6790,8 +6801,18 @@ func (builder *QueryBuilder) bindWhere(
 ) (newNodeID int32, boundFilterList []*plan.Expr, notCacheable bool, err error) {
 	convertedExpr := builder.convertAccountToAccountIdIfNeeded(ctx, clause.Expr)
 	whereList, err := splitAndBindCondition(convertedExpr, NoAlias, ctx)
+	candidates := ctx.deepNotExistsCandidates
+	ctx.deepNotExistsCandidates = nil
 	if err != nil {
 		return
+	}
+	if len(candidates) != 0 {
+		if err = builder.splitDeepNotExists(nodeID, whereList, candidates, ctx); err != nil {
+			return
+		}
+	}
+	if ctx.deepExistenceInput {
+		whereList = builder.stageDeepNotExists(nodeID, whereList, ctx)
 	}
 	// Scalar-subquery decorrelation may need a safe outer-key domain while it
 	// is flattening one conjunct. Publish the complete bound WHERE list before
