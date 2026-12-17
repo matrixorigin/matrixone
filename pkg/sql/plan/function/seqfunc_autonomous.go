@@ -348,6 +348,35 @@ func execSeqAutonomous(proc *process.Process, env *seqExecEnv, db, tblname strin
 			}
 		}
 	}
+	// Frontend lock waits use the session resolver. Remote execution carries
+	// the resolved value in SessionInfo instead. Only a wrapper-owned timeout
+	// may be retried without restarting the caller's lock wait budget.
+	lockWait := seqAutonomousLockWait
+	callerWait := env.tier2Eligible && proc.Base.IsFrontend
+	if seconds := proc.GetSessionInfo().LockWaitTimeout; env.tier2Eligible && seconds > 0 {
+		lockWait = time.Duration(seconds) * time.Second
+		callerWait = true
+	}
+	opts := env.opts.WithLockWaitTimeout(lockWait)
+	attemptParent := env.ctx
+	retryState := proc.GetSequenceRetryState()
+	var carried int64
+	if callerWait {
+		carried = retryState.LockDeadline(db, tblname)
+		attemptParent = process.WithSequenceLockBudget(attemptParent, carried)
+	}
+	// A generation change can spend the remainder in backoff without
+	// reaching another lock. Never turn that expiry into a statement retry.
+	lockDeadline := carried
+	checkLockWait := func() error {
+		if lockDeadline == 0 || time.Now().UnixNano() < lockDeadline {
+			return nil
+		}
+		if err := env.ctx.Err(); err != nil {
+			return err
+		}
+		return moerr.NewLockWaitTimeout(proc.Ctx)
+	}
 	var lastErr error
 	// Each iteration binds its own attempt context and cancels exactly that
 	// binding on every path out of the iteration: the tier-2 renewal cannot
@@ -355,7 +384,10 @@ func execSeqAutonomous(proc *process.Process, env *seqExecEnv, db, tblname strin
 	// first binding and leak the renewed context's timer).
 	backoffFired := false
 	for attempt := 0; attempt < seqAutonomousMaxAttempts && !backoffFired; {
-		boundedCtx, cancel := context.WithDeadline(env.ctx, deadline)
+		if err := checkLockWait(); err != nil {
+			return err
+		}
+		boundedCtx, cancel := context.WithDeadline(attemptParent, deadline)
 		if err := boundedCtx.Err(); err != nil {
 			cancel()
 			// Caller cancellation propagates unchanged.
@@ -387,15 +419,28 @@ func execSeqAutonomous(proc *process.Process, env *seqExecEnv, db, tblname strin
 			}
 			break
 		}
-		boundedEnv := &seqExecEnv{exec: env.exec, ctx: boundedCtx, opts: env.opts, stmt: env.stmt}
-		err := boundedEnv.exec.ExecTxn(boundedCtx, func(te executor.TxnExecutor) error {
+		err := env.exec.ExecTxn(boundedCtx, func(te executor.TxnExecutor) error {
 			return fn(boundedCtx, te)
-		}, boundedEnv.opts.WithLockWaitTimeout(seqAutonomousLockWait))
+		}, opts)
 		if err == nil || errors.Is(err, errSeqLocalGeneration) {
+			if carried > 0 {
+				retryState.FinishLockWait(db, tblname, carried)
+			}
 			cancel()
 			return err
 		}
-		if boundedCtx.Err() != nil && env.ctx.Err() == nil {
+		if ctxErr := env.ctx.Err(); ctxErr != nil {
+			cancel()
+			return ctxErr
+		}
+		if callerWait && lockDeadline == 0 {
+			lockDeadline = process.SequenceLockDeadline(attemptParent, time.Time{}, 0)
+		}
+		if callerWait && (seqHasMoErrCode(err, moerr.ErrLockWaitTimeout) || seqHasMoErrCode(err, moerr.ErrRemoteLockWaitTimeout)) {
+			cancel()
+			return moerr.NewLockWaitTimeout(proc.Ctx)
+		}
+		if boundedCtx.Err() != nil {
 			// The budget fired while this attempt was in flight: tag the
 			// attempt error with its D-derived cancellation provenance (A2).
 			// The plain context error would fail the transient classifier
@@ -414,6 +459,9 @@ func execSeqAutonomous(proc *process.Process, env *seqExecEnv, db, tblname strin
 		lastErr = err
 		attempt++
 		backoff := seqAutonomousBackoffStepDur(attempt) + time.Duration(rand.Int63n(int64(seqAutonomousBackoff)))
+		if lockDeadline > 0 {
+			backoff = min(backoff, time.Until(time.Unix(0, lockDeadline)))
+		}
 		timer := time.NewTimer(backoff)
 		select {
 		case <-boundedCtx.Done():
@@ -445,9 +493,12 @@ func execSeqAutonomous(proc *process.Process, env *seqExecEnv, db, tblname strin
 	// Per-attempt transient conflicts still retry inside the wrapper, so a
 	// contended allocation that can make progress within the reviewed budget
 	// does.
+	if err := checkLockWait(); err != nil {
+		return err
+	}
 	namedErr := seqAllocationExhaustedError(proc, db, tblname, seqUnwrapDerived(lastErr))
 	if env.tier2Eligible && (retryableSeqTxnErr(lastErr) || isSeqDerivedBudgetErr(lastErr)) {
-		if signal := seqConvertExhaustionToRetry(proc, env, db, tblname, wantRel, namedErr, lastErr); signal != nil {
+		if signal := seqConvertExhaustionToRetry(proc, env, db, tblname, wantRel, namedErr, lastErr, lockDeadline); signal != nil {
 			return signal
 		}
 	}
@@ -522,7 +573,7 @@ func seqAllocationExhaustedError(proc *process.Process, db, tblname string, caus
 // identities take their creation-time baseline through the conversion
 // path's own bounded committed-tuple sample BEFORE the watch entry is
 // recorded (Z2); a failed sample records the entry YOUNG.
-func seqConvertExhaustionToRetry(proc *process.Process, env *seqExecEnv, db, tblname string, wantRel uint64, namedErr, cause error) error {
+func seqConvertExhaustionToRetry(proc *process.Process, env *seqExecEnv, db, tblname string, wantRel uint64, namedErr, cause error, lockDeadline int64) error {
 	retryState := proc.GetSequenceRetryState()
 	if retryState == nil || retryState.Published() {
 		return nil
@@ -547,6 +598,7 @@ func seqConvertExhaustionToRetry(proc *process.Process, env *seqExecEnv, db, tbl
 	stmtDeadline, _ := env.ctx.Deadline()
 	recordAndConvert := func() error {
 		retryState.SetPending(id, &process.SequenceRetryPending{
+			LockDeadline: lockDeadline,
 			Original:     namedErr,
 			Cause:        residue,
 			StmtDeadline: stmtDeadline,
