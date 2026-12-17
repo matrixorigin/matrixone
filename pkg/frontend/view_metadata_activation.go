@@ -260,6 +260,16 @@ func validatePersistedViewRowForDerivedMode(ctx context.Context, dbName, relName
 			}
 			return nil
 		}
+	} else if isKnownSystemMetadataDatabase(dbName, 0) {
+		stmt := createSQL
+		var viewData plan2.ViewData
+		if err := json.Unmarshal([]byte(createSQL), &viewData); err == nil && viewData.Stmt != "" {
+			stmt = viewData.Stmt
+		}
+		if strings.TrimSpace(stmt) == "" {
+			return moerr.NewNotSupportedf(ctx, "system view %s.%s has empty definition", dbName, relName)
+		}
+		return nil
 	}
 	return plan2.ValidateViewDefinitionForDerivedMode(ctx, dbName, relName, createSQL)
 }

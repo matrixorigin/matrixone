@@ -406,6 +406,11 @@ func TestActivationAdminRoleAndSystemTemplateValidation(t *testing.T) {
 	require.NoError(t, validatePersistedViewRowForDerivedMode(t.Context(), "information_schema", "partitions", sysview.InformationSchemaPartitionsRelease428DDL))
 	require.ErrorContains(t, validatePersistedViewRowForDerivedMode(t.Context(), "information_schema", "views", "CREATE VIEW information_schema.VIEWS AS SELECT 1"), "unsupported system view information_schema.views template")
 	require.ErrorContains(t, validatePersistedViewRowForDerivedMode(t.Context(), "information_schema", "tables", "   "), "empty definition")
+	// Legacy bootstrap views in other protected system databases (e.g. mo_catalog, system_metrics)
+	// upgraded from predecessor releases omit creation-time lower_case_table_names.
+	require.NoError(t, validatePersistedViewRowForDerivedMode(t.Context(), "mo_catalog", "mo_sessions", mustEncodeViewDataJSON(t, "CREATE VIEW mo_catalog.mo_sessions AS SELECT 1", nil, nil)))
+	require.NoError(t, validatePersistedViewRowForDerivedMode(t.Context(), "system_metrics", "server_connections", mustEncodeViewDataJSON(t, "CREATE VIEW IF NOT EXISTS system_metrics.server_connections AS SELECT 1", nil, nil)))
+	require.ErrorContains(t, validatePersistedViewRowForDerivedMode(t.Context(), "mo_catalog", "mo_sessions", "   "), "empty definition")
 
 	// Same-name unknown template in activation leaves mode unchanged (never updates view_metadata_version = 1).
 	ses.SetTenantInfo(&TenantInfo{

@@ -229,7 +229,7 @@ func (c *viewSchemaCompiler) recordResolved(obj *ObjectRef, def *TableDef, snaps
 	if def.ViewSql != nil && len(def.ViewSql.View) > viewSchemaInputLimit {
 		return nil, nil, ErrViewSchemaLimit
 	}
-	if def.TableType == catalog.SystemViewRel {
+	if def.TableType == catalog.SystemViewRel && !isSystemViewMetadataDatabase(obj.GetSchemaName()) {
 		if err := requireViewSchemaCreationContext(c.ctx, def.ViewSql.View); err != nil {
 			return nil, nil, err
 		}

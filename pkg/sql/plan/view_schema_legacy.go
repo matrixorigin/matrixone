@@ -17,6 +17,7 @@ package plan
 import (
 	"context"
 	"reflect"
+	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
@@ -25,6 +26,15 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/util/json"
 )
+
+func isSystemViewMetadataDatabase(database string) bool {
+	switch strings.ToLower(database) {
+	case "information_schema", "mo_catalog", "mysql", "system", "system_metrics", "mo_task", "mo_debug":
+		return true
+	default:
+		return false
+	}
+}
 
 // requireViewSchemaCreationContext rejects unknown historical binding context before
 // any root or nested binding/memo lookup. Read only the required metadata, not
