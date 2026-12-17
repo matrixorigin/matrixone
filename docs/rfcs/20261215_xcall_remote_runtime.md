@@ -430,7 +430,9 @@ fingerprint; the old children age out.
   CN-wide budget on result bytes held by remote calls,
   `max-inflight-result-bytes` (default 2 GiB, today's worst case), bounds it
   whatever K is: a call that would exceed it waits for budget before it
-  starts, within its deadline, instead of failing.
+  starts, within its deadline, instead of failing. The per-call limit is
+  capped at the budget, so one call never holds more than all calls may,
+  and a call's result is sized only once it is admitted.
 
 To run a call, the worker takes a slot, then a child: the group's own child if
 it is idle (5.4), else the most recently used idle child with the same key,

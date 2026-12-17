@@ -93,10 +93,33 @@ func TestResultBudgetWaitsForRunningCalls(t *testing.T) {
 	require.NoError(t, <-acquired)
 	require.Zero(t, budget.waitingCount())
 
-	// A call larger than the whole budget runs alone.
-	whole, err := budget.acquire(t.Context(), 1000)
+	// The whole budget fits; more than it is refused, not clamped.
+	whole, err := budget.acquire(t.Context(), 100)
 	require.NoError(t, err)
 	whole()
+	_, err = budget.acquire(t.Context(), 101)
+	require.ErrorContains(t, err, "RESOURCE_EXHAUSTED")
+	require.Zero(t, budget.waitingCount())
+}
+
+// The CN's ceiling caps the per-call limit, so a call's result can never grow
+// past the ceiling while it runs.
+func TestInflightCeilingCapsTheCallLimit(t *testing.T) {
+	cfg := Config{ServerAddress: "x", MaxInflightResultBytes: 16384}.withDefaults()
+	require.Equal(t, int64(16384), cfg.MaxInvocationResultBytes)
+	cfg = Config{ServerAddress: "x", MaxInflightResultBytes: 16384, MaxInvocationResultBytes: 4096}.withDefaults()
+	require.Equal(t, int64(4096), cfg.MaxInvocationResultBytes, "a lower per-call limit stays")
+	require.Equal(t, int64(DefaultMaxInvocationResultBytes), Config{ServerAddress: "x"}.withDefaults().MaxInvocationResultBytes)
+
+	// 4096 BIGINT rows need 32,768 + 512 bytes: refused before the call.
+	resolver := &recordingArtifactResolver{}
+	client := newTestClient(t, Config{MaxInflightResultBytes: 16384}, resolver)
+	defer client.Close()
+	inputs, outputs, mp := callTestInput(t, 4096)
+	err := client.Call(t.Context(), validRoutineWithoutBlob(), validStatement(), validTuple(), inputs, 4096, outputs, mp)
+	require.ErrorContains(t, err, "RESOURCE_EXHAUSTED: remote UDF invocation result reservation exceeds 16384 bytes")
+	require.Zero(t, resolver.calls)
+	require.Zero(t, client.Stats().ActiveInvocations)
 }
 
 func TestResultBudgetFailsAtTheDeadline(t *testing.T) {

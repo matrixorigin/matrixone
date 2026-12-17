@@ -68,7 +68,10 @@ type functionInformationForEval struct {
 	strict bool
 	// skipNullRows: rows with a NULL argument are not evaluated and their
 	// result is NULL (Execution.SkipNullRows).
-	skipNullRows            bool
+	skipNullRows bool
+	// allocatesResult: the call sizes its result itself
+	// (Execution.AllocatesResult).
+	allocatesResult         bool
 	volatile, timeDependent bool
 	stringToNumericCast     bool
 	rowScopedDiagnostics    bool

@@ -136,6 +136,8 @@ func (r *routineCall) execution() function.Execution {
 		// The runtime is called only on rows without a NULL argument when
 		// the routine returns NULL on NULL input.
 		SkipNullRows: r.call.GetPython().GetNullPolicy() == udf.NullReturnNull,
+		// The runtime sizes the result once the CN has admitted the call.
+		AllocatesResult: true,
 	}
 }
 
@@ -154,9 +156,7 @@ func (r *routineCall) eval(parameters []*vector.Vector, result vector.FunctionRe
 	if err != nil {
 		return err
 	}
-	if err := result.PreExtendAndReset(length); err != nil {
-		return err
-	}
+	// The runtime sizes the result after admission (AllocatesResult).
 	invocation := r.invocation
 	invocation.Inputs = parameters
 	invocation.Length = length

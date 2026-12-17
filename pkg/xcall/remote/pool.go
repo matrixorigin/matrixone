@@ -52,9 +52,12 @@ func newResultBudget(limit int64) *resultBudget {
 }
 
 // acquire reserves n bytes, waiting until they fit or ctx ends. A call
-// larger than the whole budget runs alone.
+// needing more than the whole budget is refused: the per-call limit is never
+// above it (Config.withDefaults), so its reservation always fits.
 func (b *resultBudget) acquire(ctx context.Context, n int64) (func(), error) {
-	n = min(n, b.limit)
+	if n > b.limit {
+		return nil, udferr.Newf("RESOURCE_EXHAUSTED: remote UDF call needs %d result bytes, more than the CN's in-flight result byte budget of %d bytes", n, b.limit)
+	}
 	b.mu.Lock()
 	for b.used+n > b.limit {
 		freed := b.freed
