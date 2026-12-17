@@ -723,15 +723,23 @@ func bindLegacyChecks(
 
 // A CHECK clause starts with a keyword followed by a parenthesized
 // expression. Names, comments, and string literals can also contain "CHECK".
-// Leave malformed metadata for the parser to diagnose.
+// Leave non-CREATE and malformed metadata for the parser to diagnose.
 func mayHaveLegacyCheck(sql string, modes []string) bool {
 	for _, mode := range modes {
 		scanner := mysql.NewScannerWithSQLMode(dialect.MYSQL, sql, mysql.ParseSQLModeFlags(mode))
+		first := 0
 		previous := 0
 		for {
 			token, _ := scanner.Scan()
 			if token == 0 {
 				break
+			}
+			if first == 0 {
+				first = token
+				if first != mysql.CREATE {
+					mysql.PutScanner(scanner)
+					return true
+				}
 			}
 			if token == mysql.LEX_ERROR || previous == mysql.CHECK && token == '(' {
 				mysql.PutScanner(scanner)
