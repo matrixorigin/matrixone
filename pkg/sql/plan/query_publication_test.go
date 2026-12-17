@@ -754,6 +754,128 @@ func TestQueryPublicationComparisonTimestampDomain(t *testing.T) {
 	require.False(t, queryPublicationComparisonIsStable("not_in", []*Expr{ts, list}))
 }
 
+func TestQueryPublicationDecimalDivScaling(t *testing.T) {
+	mock := NewMockOptimizer(false)
+	ctx := queryPublicationTestContext{MockCompilerContext: &mock.ctxt}
+	mock.ctxt.objects["terms"] = &ObjectRef{Obj: 9030, ObjName: "terms"}
+	def := &TableDef{TblId: 9030, DbId: 70, Name: "terms", TableType: catalog.SystemOrdinaryRel}
+	for i, c := range []struct {
+		name         string
+		oid          types.T
+		width, scale int32
+	}{
+		{"a", types.T_decimal256, 65, 0},
+		{"b", types.T_decimal256, 65, 30},
+		{"wide_left", types.T_decimal128, 21, 0},
+		{"wide_right", types.T_decimal128, 21, 0},
+		{"narrow128", types.T_decimal128, 20, 0},
+		{"narrow64", types.T_decimal64, 16, 0},
+		{"money", types.T_decimal64, 10, 2},
+		{"wide_fraction", types.T_decimal128, 21, 1},
+		{"narrow_integer", types.T_int32, 32, -1},
+		{"wide_integer", types.T_int64, 64, -1},
+		{"frac39", types.T_decimal256, 65, 39},
+		{"frac58", types.T_decimal256, 65, 58},
+	} {
+		def.Cols = append(def.Cols, &ColDef{Name: c.name, Seqnum: uint32(i), Typ: Type{Id: int32(c.oid), Width: c.width, Scale: c.scale}})
+	}
+	mock.ctxt.tables["terms"] = def
+	meta := &SubscriptionMeta{DbName: "sales", Name: "export", QueryDatabaseId: 70}
+
+	for _, sql := range []string{
+		"select a div b as q from terms",
+		"select b div a as q from terms",
+		"select a from terms where a div b > 0",
+		"select l.a from terms l join terms r on l.b div r.a = 0",
+		"select (a%a) div b as q from terms",
+		"select wide_left div wide_right as q from terms",
+		"select (a*a) div (a*a) as q from terms",
+		"select narrow128 div frac39 as q from terms",
+		"select frac39 div narrow128 as q from terms",
+		"select narrow64 div frac58 as q from terms",
+		"select frac58 div narrow64 as q from terms",
+		"select frac58 div wide_integer as q from terms",
+		"select (wide_integer+wide_integer) div wide_fraction as q from terms",
+		"select wide_fraction div (wide_integer+wide_integer) as q from terms",
+		"select 4000000000000000000 div wide_fraction as q from terms",
+	} {
+		t.Run(sql, func(t *testing.T) {
+			definition := &pubsub.QueryPublicationDefinition{SQL: sql, LowerCaseTableNames: 1, DivPrecisionIncrement: 4}
+			stmt, err := ParseQueryPublicationSelect(t.Context(), definition)
+			require.NoError(t, err)
+			defer stmt.Free()
+			_, err = BuildQueryPublicationDefinition(ctx, stmt, meta, 1, "", definition.DivPrecisionIncrement)
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrNotSupported), "%v", err)
+			require.ErrorContains(t, err, "DECIMAL DIV with incompatible operand range")
+			rebound, err := RebindQueryPublicationDefinition(ctx, stmt, meta, nil, definition)
+			require.NoError(t, err)
+			require.Len(t, rebound.Columns, 1)
+			if rebound.Columns[0].Name == "q" {
+				require.Equal(t, int32(types.T_int64), rebound.Columns[0].Type.Id)
+			}
+		})
+	}
+	for _, sql := range []string{
+		"select narrow128 div narrow64 as q from terms",
+		"select narrow128 div money as q from terms",
+		"select money div narrow128 as q from terms",
+		"select money div wide_integer as q from terms",
+		"select narrow_integer div wide_fraction as q from terms",
+		"select wide_fraction div narrow_integer as q from terms",
+		"select (wide_integer+wide_integer) div narrow64 as q from terms",
+		"select narrow64 div (wide_integer+wide_integer) as q from terms",
+		"select 1 div wide_fraction as q from terms",
+		"select wide_fraction div 1 as q from terms",
+	} {
+		t.Run(sql, func(t *testing.T) {
+			parsed, err := mysql.ParseOne(t.Context(), sql, 1)
+			require.NoError(t, err)
+			defer parsed.Free()
+			definition, err := BuildQueryPublicationDefinition(ctx, parsed.(*tree.Select), meta, 1, "", 4)
+			require.NoError(t, err)
+			require.Len(t, definition.Columns, 1)
+			require.Equal(t, int32(types.T_int64), definition.Columns[0].Type.Id)
+		})
+	}
+}
+
+func TestQueryPublicationDecimalDivLiteralDivisor(t *testing.T) {
+	binder := baseBinder{
+		sysCtx:  t.Context(),
+		builder: &QueryBuilder{queryPublication: &queryPublicationBinding{newDefinition: true}},
+	}
+	typ := Type{Id: int32(types.T_decimal128), Width: 20}
+	dividend, err := types.ParseDecimal128("40000000000000000001", typ.Width, typ.Scale)
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		divisor string
+		allowed bool
+	}{
+		{"18446744073709551615", true}, // Largest one-word divisor.
+		{"18446744073709551616", true}, // First two-word divisor. Normalization discards a zero.
+		{"20000000000000000000", true},
+		{"20000000000000000001", false}, // Normalization discards a one and can round the quotient up.
+	} {
+		t.Run(tc.divisor, func(t *testing.T) {
+			divisor, err := types.ParseDecimal128(tc.divisor, typ.Width, typ.Scale)
+			require.NoError(t, err)
+			args := []*Expr{
+				MakePlan2Decimal128ExprWithType(dividend, &typ),
+				MakePlan2Decimal128ExprWithType(divisor, &typ),
+			}
+			expr, _, err := binder.bindQueryPublicationArithmetic("div", args)
+			if !tc.allowed {
+				require.True(t, moerr.IsMoErrCode(err, moerr.ErrNotSupported), "%v", err)
+				require.ErrorContains(t, err, "DECIMAL DIV with incompatible operand range")
+				require.Nil(t, expr)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, function.EncodeOverloadID(function.INTEGER_DIV, function.QueryPublicationIntegerDivideOverload), expr.GetF().GetFunc().GetObj())
+		})
+	}
+}
+
 func TestQueryPublicationArithmeticCatalogSignatures(t *testing.T) {
 	mock := NewMockOptimizer(false)
 	ctx := queryPublicationTestContext{MockCompilerContext: &mock.ctxt}
@@ -765,6 +887,7 @@ func TestQueryPublicationArithmeticCatalogSignatures(t *testing.T) {
 		width, scale int32
 	}{
 		{"a", types.T_decimal64, 8, 2}, {"b", types.T_decimal64, 12, 2}, {"w", types.T_decimal128, 34, 10},
+		{"scaled", types.T_decimal64, 12, 10},
 		{"m", types.T_decimal128, 20, 0}, {"n", types.T_decimal128, 19, 0}, {"p", types.T_decimal64, 18, 0},
 		{"d", types.T_decimal128, 38, 0}, {"s", types.T_decimal128, 20, 1}, {"z", types.T_decimal256, 40, 0},
 		{"q", types.T_decimal64, 8, 0}, {"bitv", types.T_bit, 64, 0}, {"bitn", types.T_bit, 63, 0},
@@ -828,7 +951,7 @@ func TestQueryPublicationArithmeticCatalogSignatures(t *testing.T) {
 		{"p*bitn", types.T_decimal128, 38, 0}, {"(q*q)*bitn", types.T_decimal128, 36, 0},
 		{"p*bitv", types.T_decimal128, 38, 0}, {"(q*q)*bitv", types.T_decimal128, 36, 0},
 		{"(q*q)*(bitn+bitn)", types.T_decimal128, 36, 0},
-		{"w DIV b", types.T_int64, 20, 0}, {"w%b", types.T_decimal128, 34, 10},
+		{"w DIV scaled", types.T_int64, 20, 0}, {"w%b", types.T_decimal128, 34, 10},
 		{"i-j", types.T_int32, 32, -1}, {"i/j", types.T_float64, 0, 0},
 		{"a+f", types.T_float64, 0, 2}, {"a/f", types.T_float64, 0, 2},
 		{"a DIV f", types.T_int64, 0, 0}, {"a%f", types.T_float64, 0, 2},
@@ -850,6 +973,7 @@ func TestQueryPublicationArithmeticCatalogSignatures(t *testing.T) {
 	const decimalBitMultiply = "DECIMAL * with incompatible BIT operand in a query publication"
 	const decimalSlash = "DECIMAL division (/) in a query publication"
 	const decimalUnsignedDiv = "DECIMAL DIV with an unsigned integer in a query publication"
+	const decimalDivRange = "DECIMAL DIV with incompatible operand range in a query publication"
 	const mixedAdd = "mixed signed and unsigned integer + in a query publication"
 	const mixedMultiply = "mixed signed and unsigned integer * in a query publication"
 	const mixedSubtract = "mixed signed and unsigned integer - in a query publication"
@@ -888,6 +1012,7 @@ func TestQueryPublicationArithmeticCatalogSignatures(t *testing.T) {
 		{"a/b", decimalSlash, types.T_decimal128, 18, 10},
 		{"w/b", decimalSlash, types.T_decimal256, 44, 18},
 		{"a DIV u", decimalUnsignedDiv, types.T_uint64, 6, 0},
+		{"w DIV b", decimalDivRange, types.T_int64, 20, 0},
 		{"u DIV a", decimalUnsignedDiv, types.T_uint64, 12, 0},
 		{"(a DIV u) + (b DIV u)", decimalUnsignedDiv, types.T_uint64, 6, 0},
 		{"(b DIV u) * (a DIV u)", decimalUnsignedDiv, types.T_uint64, 10, 0},

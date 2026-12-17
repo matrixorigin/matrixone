@@ -65,6 +65,37 @@ create publication bad_div_wide database src query
 not supported: integer DIV with incompatible operand types in a query publication
 show publications;
 ➤ publication[12,0,0]  ¦  database[12,0,0]  ¦  tables[1111,0,0]  ¦  sub_account[1111,0,0]  ¦  subscribed_accounts[1111,0,0]  ¦  create_time[93,0,0]  ¦  update_time[93,0,0]  ¦  comments[1111,0,0]
+create table decimal_div_scaling(id int primary key, a decimal(65,0), b decimal(65,30),
+same_scale decimal(16,0), narrow_value decimal(20,0), fraction_value decimal(10,2));
+insert into decimal_div_scaling values
+(1,100000000000000000000000000000000000000000000000000,10000000000000000000000000000000000,4,8,2);
+select a div b as q from decimal_div_scaling;
+Data truncation: data out of range: data type DECIMAL, invalid input: Decimal256 IntDiv overflow: 100000000000000000000000000000000000000000000000000 DIV 10000000000000000000000000000000000.000000000000000000000000000000
+select b div a as q from decimal_div_scaling;
+Data truncation: data out of range: data type DECIMAL, invalid input: Decimal256 IntDiv overflow: 10000000000000000000000000000000000.000000000000000000000000000000 DIV 100000000000000000000000000000000000000000000000000
+create publication bad_div_scaled_dividend database src query
+(select a div b as q from decimal_div_scaling) account decimal_reader;
+not supported: DECIMAL DIV with incompatible operand range in a query publication
+create publication bad_div_scaled_divisor database src query
+(select id from decimal_div_scaling where b div a = 0) account decimal_reader;
+not supported: DECIMAL DIV with incompatible operand range in a query publication
+create publication bad_div_scaled_join database src query
+(select t.id from decimal_div_scaling t join limits l on t.id = l.id and t.a div t.b > 0) account decimal_reader;
+not supported: DECIMAL DIV with incompatible operand range in a query publication
+select narrow_value div same_scale as same_scale_q, narrow_value div fraction_value as scaled_dividend_q,
+fraction_value div narrow_value as scaled_divisor_q from decimal_div_scaling;
+➤ same_scale_q[-5,64,0]  ¦  scaled_dividend_q[-5,64,0]  ¦  scaled_divisor_q[-5,64,0]  𝄀
+2  ¦  4  ¦  0
+create publication div_scaling_controls database src query
+(select narrow_value div same_scale as same_scale_q, narrow_value div fraction_value as scaled_dividend_q,
+fraction_value div narrow_value as scaled_divisor_q from decimal_div_scaling) account decimal_reader;
+create table decimal_div_coefficients(a decimal(21,0), b decimal(21,0), x decimal(65,0));
+create publication bad_div_normalized_divisor database src query
+(select a div b as q from decimal_div_coefficients) account decimal_reader;
+not supported: DECIMAL DIV with incompatible operand range in a query publication
+create publication bad_div_doubled_dividend database src query
+(select (x*x) div (x*x) as q from decimal_div_coefficients) account decimal_reader;
+not supported: DECIMAL DIV with incompatible operand range in a query publication
 create table mixed_arithmetic(id int primary key, n decimal(8,2), s tinyint, u tinyint unsigned);
 insert into mixed_arithmetic values (1,-7.50,-7,2);
 select n div u as q, s+u as total, u*s as product, (u+1)-4 as delta, (u+1)%s as remainder from mixed_arithmetic;
@@ -332,6 +363,11 @@ create database sub_decimal_bits from decimal_author publication decimal_bit_con
 select same_cast, wide_operand, wide_composed_bits from sub_decimal_bits.decimal_bit_controls;
 ➤ same_cast[3,38,0]  ¦  wide_operand[3,36,0]  ¦  wide_composed_bits[3,36,0]  𝄀
 92233720368547758075  ¦  461168601842738790375  ¦  461168601842738790350
+create database sub_div_scaling from decimal_author publication div_scaling_controls;
+select same_scale_q, scaled_dividend_q, scaled_divisor_q from sub_div_scaling.div_scaling_controls;
+➤ same_scale_q[-5,64,0]  ¦  scaled_dividend_q[-5,64,0]  ¦  scaled_divisor_q[-5,64,0]  𝄀
+2  ¦  4  ¦  0
+drop database sub_div_scaling;
 drop database sub_decimal_bits;
 drop database sub_decimal_controls;
 drop database sub_narrow_controls;

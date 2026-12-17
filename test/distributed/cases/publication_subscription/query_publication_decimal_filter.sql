@@ -45,6 +45,32 @@ create publication bad_div_wide database src query
     (select n div d as q from wide_div) account decimal_reader;
 show publications;
 
+-- 普通 DECIMAL DIV 可能在对齐小数位时溢出，即使最终商可由 BIGINT 表示。
+create table decimal_div_scaling(id int primary key, a decimal(65,0), b decimal(65,30),
+    same_scale decimal(16,0), narrow_value decimal(20,0), fraction_value decimal(10,2));
+insert into decimal_div_scaling values
+    (1,100000000000000000000000000000000000000000000000000,10000000000000000000000000000000000,4,8,2);
+select a div b as q from decimal_div_scaling;
+select b div a as q from decimal_div_scaling;
+create publication bad_div_scaled_dividend database src query
+    (select a div b as q from decimal_div_scaling) account decimal_reader;
+create publication bad_div_scaled_divisor database src query
+    (select id from decimal_div_scaling where b div a = 0) account decimal_reader;
+create publication bad_div_scaled_join database src query
+    (select t.id from decimal_div_scaling t join limits l on t.id = l.id and t.a div t.b > 0) account decimal_reader;
+select narrow_value div same_scale as same_scale_q, narrow_value div fraction_value as scaled_dividend_q,
+    fraction_value div narrow_value as scaled_divisor_q from decimal_div_scaling;
+create publication div_scaling_controls database src query
+    (select narrow_value div same_scale as same_scale_q, narrow_value div fraction_value as scaled_dividend_q,
+        fraction_value div narrow_value as scaled_divisor_q from decimal_div_scaling) account decimal_reader;
+
+-- 即使小数位相同，多字除数也可能改变普通 DECIMAL DIV 的商。
+create table decimal_div_coefficients(a decimal(21,0), b decimal(21,0), x decimal(65,0));
+create publication bad_div_normalized_divisor database src query
+    (select a div b as q from decimal_div_coefficients) account decimal_reader;
+create publication bad_div_doubled_dividend database src query
+    (select (x*x) div (x*x) as q from decimal_div_coefficients) account decimal_reader;
+
 -- 普通查询可以返回负商和负数结果。查询发布在注册时拒绝会改变这些结果的表达式。
 create table mixed_arithmetic(id int primary key, n decimal(8,2), s tinyint, u tinyint unsigned);
 insert into mixed_arithmetic values (1,-7.50,-7,2);
@@ -227,6 +253,9 @@ select id, small_sum, small_delta, total, product, wide_product, nested_wide_pro
     from sub_decimal_controls.decimal_controls order by id;
 create database sub_decimal_bits from decimal_author publication decimal_bit_controls;
 select same_cast, wide_operand, wide_composed_bits from sub_decimal_bits.decimal_bit_controls;
+create database sub_div_scaling from decimal_author publication div_scaling_controls;
+select same_scale_q, scaled_dividend_q, scaled_divisor_q from sub_div_scaling.div_scaling_controls;
+drop database sub_div_scaling;
 drop database sub_decimal_bits;
 drop database sub_decimal_controls;
 drop database sub_narrow_controls;

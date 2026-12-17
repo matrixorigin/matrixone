@@ -130,6 +130,9 @@ func (b *baseBinder) bindFrozenQueryPublicationArithmetic(name string, args []*E
 			if binding.newDefinition && !binding.decimalIntegerDivideIsCompatible(args) {
 				return nil, moerr.NewNotSupported(ctx, "integer DIV with incompatible operand types in a query publication")
 			}
+			if binding.newDefinition && !binding.decimalIntegerDivideDomainIsCompatible(ctx, args) {
+				return nil, moerr.NewNotSupported(ctx, "DECIMAL DIV with incompatible operand range in a query publication")
+			}
 			return bindQueryPublicationExactIntegerDivide(ctx, args)
 		}
 		if left == types.T_bit || right == types.T_bit {
@@ -349,6 +352,118 @@ func (b *queryPublicationBinding) decimalIntegerDivideIsCompatible(args []*Expr)
 	// divisor even when publication binding has a DECIMAL dividend.
 	return left.bounds.min != nil && left.bounds.min.IsInt64() && left.bounds.max.IsInt64() &&
 		left.bounds.min.Int64() >= math.MinInt32 && left.bounds.max.Int64() <= math.MaxInt32
+}
+
+func (b *queryPublicationBinding) decimalIntegerDivideDomainIsCompatible(ctx context.Context, args []*Expr) bool {
+	domains := [2]queryPublicationIntegerDomain{b.integerDomain(args[0]), b.integerDomain(args[1])}
+	sources := []types.Type{domains[0].ordinary, domains[1].ordinary}
+	if !sources[0].Oid.IsDecimal() && !sources[1].Oid.IsDecimal() {
+		// Integer-derived operands are checked by decimalIntegerDivideIsCompatible.
+		return true
+	}
+	ordinary, err := function.GetFunctionByName(ctx, "div", sources)
+	if err != nil {
+		return false
+	}
+	operands := sources
+	if targets, cast := ordinary.ShouldDoImplicitTypeCast(); cast {
+		operands = targets
+	}
+	for i, operand := range operands {
+		_, frozenScale := queryPublicationExactDigits(args[i].Typ)
+		if !operand.Oid.IsDecimal() || operand.Scale != frozenScale {
+			return false
+		}
+		if sources[i].Oid.IsDecimal() && sources[i].Oid != operand.Oid && sources[i].Width > operand.Width {
+			// The ordinary cast can enforce a narrower width than the frozen cast.
+			return false
+		}
+	}
+	scaleDifference := operands[1].Scale - operands[0].Scale
+	shifts := [2]int32{max(scaleDifference, 0), max(-scaleDifference, 0)}
+	var alignedBits [2]int
+	var trailingDivisorZeros uint
+	for i, arg := range args {
+		coefficient, exact := queryPublicationDivCoefficientBound(arg, domains[i])
+		if coefficient == nil {
+			return false
+		}
+		var power big.Int
+		power.Exp(big.NewInt(10), big.NewInt(int64(shifts[i])), nil)
+		coefficient.Mul(coefficient, &power)
+		alignedBits[i] = coefficient.BitLen()
+		if i == 1 {
+			trailingDivisorZeros = uint(shifts[i])
+			if exact {
+				trailingDivisorZeros = coefficient.TrailingZeroBits()
+			}
+		}
+	}
+	// Decimal256 aligns coefficients in signed arithmetic. Truncating
+	// division doubles the dividend, and its multiword path can double a
+	// trial divisor up to twice that value.
+	maxDividendBits := 254
+	if alignedBits[1] > 64 {
+		maxDividendBits = 253
+	}
+	if alignedBits[0] > maxDividendBits || alignedBits[1] > 255 {
+		return false
+	}
+	if alignedBits[0] <= 64 || alignedBits[1] <= 64 || max(shifts[0], shifts[1]) >= 39 {
+		// A one-word dividend cannot reach the approximate quotient for a
+		// multiword divisor. An alignment of 39 places always moves a
+		// nonzero coefficient beyond Decimal128.
+		return true
+	}
+	if shifts[1] > 0 && alignedBits[0] >= 128 {
+		// Scaling only the divisor can leave the minimum Decimal128
+		// dividend in the narrow kernel, where its magnitude is unrepresentable.
+		return false
+	}
+	// Decimal256 can also take the Decimal128 path for batches of small
+	// coefficients. Its quotient is exact if normalizing the multiword
+	// divisor discards only zero bits.
+	return uint(min(alignedBits[1], 127)-64) <= trailingDivisorZeros
+}
+
+// queryPublicationDivCoefficientBound returns an absolute upper bound and
+// whether that magnitude is exact. A nil bound means the type is unsupported.
+func queryPublicationDivCoefficientBound(arg *Expr, domain queryPublicationIntegerDomain) (*big.Int, bool) {
+	var magnitude big.Int
+	oid := domain.ordinary.Oid
+	if oid == types.T_bool {
+		return magnitude.SetInt64(1), false
+	}
+	if !oid.IsDecimal() && !oid.IsInteger() {
+		return nil, false
+	}
+	if coefficient, ok := decimalLiteralCoefficient(arg); ok {
+		magnitude.SetString(coefficient.Format(0), 10)
+		magnitude.Abs(&magnitude)
+		return &magnitude, true
+	}
+	bounds := domain.bounds
+	if bounds.min == nil && oid.IsInteger() {
+		// A child can lose a narrower range when its operands could
+		// overflow. Its successful results still fit the ordinary type.
+		bounds, _ = integerTypeRange(oid)
+	}
+	if domain.ordinary.Scale <= 0 && bounds.min != nil {
+		var other big.Int
+		magnitude.Abs(bounds.min)
+		other.Abs(bounds.max)
+		if other.Cmp(&magnitude) > 0 {
+			magnitude.Set(&other)
+		}
+		return &magnitude, bounds.min.Cmp(bounds.max) == 0
+	}
+	// A cast or arithmetic operator can carry a larger coefficient than
+	// its declared width. Use the physical type's range for dynamic values.
+	if oid.IsDecimal() {
+		magnitude.SetInt64(1)
+		return magnitude.Lsh(&magnitude, uint(oid.TypeLen()*8-1)), false
+	}
+	return nil, false
 }
 
 func queryPublicationFrozenIntegerArithmeticFits(ctx context.Context, name string, args []*Expr, result, left, right integerExpressionRange) bool {
