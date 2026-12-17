@@ -349,7 +349,7 @@ func TestCNHealthChecker_ProbeFailureBacksOff(t *testing.T) {
 func TestCNHealthChecker_ConcurrentFailuresDoNotExtendCooldown(t *testing.T) {
 	clock := newFakeClock()
 	h := newTestBreaker(clock)
-	var attempts []*CNServer
+	attempts := make([]*CNServer, 0, 6)
 	for range 6 {
 		got, allBusy := h.pick([]*CNServer{{uuid: "cn1"}})
 		require.False(t, allBusy)
