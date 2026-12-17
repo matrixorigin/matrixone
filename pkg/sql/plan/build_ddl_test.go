@@ -2426,3 +2426,26 @@ func TestReconstructionKeepsBoundSchemaExpressions(t *testing.T) {
 		})
 	}
 }
+
+func TestRecoverLegacyChecksIgnoresForeignKeysAndUnrelatedColumns(t *testing.T) {
+	mock := NewMockOptimizer(false)
+	const ddl = "create table fk_foreign_key_checks4.child (b int, other int, " +
+		"constraint fk_check foreign key (b) references fk_foreign_key_checks4.parent (a))"
+	source := &plan.TableDef{
+		Name:      "child",
+		Createsql: ddl,
+		Cols:      []*plan.ColDef{{Name: "bcopy"}, {Name: "other", Typ: plan.Type{Id: int32(types.T_int32)}}},
+	}
+	for _, sql := range []string{ddl, "create table child clone /* CHECK (b > 0) */"} {
+		source.Createsql = sql
+		require.NoError(t, recoverLegacyChecksForCreateLike(mock.CurrentContext(), source))
+		require.Empty(t, source.Checks)
+	}
+
+	source.Createsql = "create table child (b int, other int check (other > 0))"
+	require.NoError(t, recoverLegacyChecksForCreateLike(mock.CurrentContext(), source))
+	require.Len(t, source.Checks, 1)
+	source.Checks = nil
+	source.Createsql = "create table child (b int check (b > 0), other int)"
+	require.ErrorContains(t, recoverLegacyChecksForCreateLike(mock.CurrentContext(), source), "legacy CHECK column 'b' does not exist")
+}

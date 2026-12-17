@@ -39,6 +39,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/stage"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
@@ -1659,6 +1660,63 @@ func TestCheckSchemaCompatibility_GeneratedDefinitionsUseLogicalColumnIdentity(t
 		)
 		require.NoError(t, err)
 	})
+}
+
+type dataBranchGeneratedDDLContext struct {
+	plan2.CompilerContext
+	table *plan.TableDef
+}
+
+func (ctx *dataBranchGeneratedDDLContext) Resolve(db, name string, snapshot *plan.Snapshot) (*plan.ObjectRef, *plan.TableDef, error) {
+	if ctx.table == nil || ctx.table.Name != name {
+		return ctx.CompilerContext.Resolve(db, name, snapshot)
+	}
+	return &plan.ObjectRef{SchemaName: db, ObjName: name, Obj: int64(ctx.table.TblId)},
+		plan2.DeepCopyTableDef(ctx.table, true), nil
+}
+
+func TestCheckSchemaCompatibility_AlterAddedGeneratedCharset(t *testing.T) {
+	build := func(name, charset, copied string) *plan.TableDef {
+		t.Helper()
+		ctx := &dataBranchGeneratedDDLContext{CompilerContext: plan2.NewMockOptimizer(false).CurrentContext()}
+		planSQL := func(sql string, inherited *plan.TableDef) *plan.Plan {
+			t.Helper()
+			stmt, err := mysql.ParseOne(t.Context(), sql, 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+			if inherited != nil {
+				stmt.(*tree.CreateTable).InheritedExpressions = inherited
+			}
+			p, err := plan2.BuildPlan(ctx, stmt, false)
+			require.NoError(t, err)
+			return p
+		}
+		ctx.table = planSQL("create table "+name+"(id int primary key, payload varchar(20))", nil).
+			GetDdl().GetCreateTable().GetTableDef()
+		ctx.table.TblId = 812
+		for _, col := range ctx.table.Cols {
+			col.Typ.Table = name // catalog-resolved type provenance
+		}
+
+		alter := planSQL("alter table "+name+" algorithm=copy, add column copied varchar(20)"+charset+
+			" generated always as ("+copied+") stored, add column fixed varchar(20)"+charset+
+			" generated always as ('a') stored", nil).GetDdl().GetAlterTable()
+		return planSQL(alter.CreateTmpTableSql, alter.CopyTableDef).GetDdl().GetCreateTable().GetTableDef()
+	}
+	const explicit = " character set utf8mb4 collate utf8mb4_bin"
+	plain := build("charset_generated_plain", "", "payload")
+	declared := build("charset_generated_explicit", explicit, "payload")
+	plainExpr := plan2.FindColumn(plain.Cols, "copied").GeneratedCol.Expr
+	declaredExpr := generatedTextCastSource(plan2.FindColumn(declared.Cols, "copied").GeneratedCol.Expr)
+	require.NotNil(t, declaredExpr)
+	require.Equal(t, "charset_generated_plain", plainExpr.Typ.Table)
+	require.Equal(t, "charset_generated_explicit", declaredExpr.Typ.Table)
+	_, _, _, err := checkSchemaCompatibility(declared, plain)
+	require.NoError(t, err)
+
+	different := build("charset_generated_different", explicit, "upper(payload)")
+	_, _, _, err = checkSchemaCompatibility(different, plain)
+	require.ErrorContains(t, err, "column 'copied' has different generated definitions")
 }
 
 func TestCanonicalizeDataBranchGeneratedExpr(t *testing.T) {

@@ -702,21 +702,21 @@ func bindLegacyChecksForCreateLike(
 				return nil, true, err
 			}
 		case *tree.ColumnTableDef:
-			columnPos := slices.IndexFunc(
-				tableDef.Cols,
-				func(col *plan.ColDef) bool { return col.Name == typedDef.Name.ColName() },
-			)
-			if columnPos == -1 {
-				return nil, true, moerr.NewInvalidInputf(
-					ctx.GetContext(),
-					"legacy CHECK column '%s' does not exist",
-					typedDef.Name.ColNameOrigin(),
-				)
-			}
 			for _, attr := range typedDef.Attributes {
 				check, ok := attr.(*tree.AttributeCheckConstraint)
 				if !ok {
 					continue
+				}
+				columnPos := slices.IndexFunc(
+					tableDef.Cols,
+					func(col *plan.ColDef) bool { return col.Name == typedDef.Name.ColName() },
+				)
+				if columnPos == -1 {
+					return nil, true, moerr.NewInvalidInputf(
+						ctx.GetContext(),
+						"legacy CHECK column '%s' does not exist",
+						typedDef.Name.ColNameOrigin(),
+					)
 				}
 				if !check.Enforced {
 					return nil, true, moerr.NewNotSupported(
@@ -731,6 +731,37 @@ func bindLegacyChecksForCreateLike(
 		}
 	}
 	return scratch.Checks, true, nil
+}
+
+// A CHECK clause starts with a keyword followed by a parenthesized
+// expression. Names, comments, and string literals can also contain "CHECK".
+// Leave non-CREATE and malformed metadata for the parser to diagnose.
+func mayHaveLegacyCheck(sql string, modes []string) bool {
+	for _, mode := range modes {
+		scanner := mysql.NewScannerWithSQLMode(dialect.MYSQL, sql, mysql.ParseSQLModeFlags(mode))
+		first := 0
+		previous := 0
+		for {
+			token, _ := scanner.Scan()
+			if token == 0 {
+				break
+			}
+			if first == 0 {
+				first = token
+				if first != mysql.CREATE {
+					mysql.PutScanner(scanner)
+					return true
+				}
+			}
+			if token == mysql.LEX_ERROR || previous == mysql.CHECK && token == '(' {
+				mysql.PutScanner(scanner)
+				return true
+			}
+			previous = token
+		}
+		mysql.PutScanner(scanner)
+	}
+	return false
 }
 
 func equalCheckDefs(left, right []*plan.CheckDef) bool {
@@ -756,12 +787,17 @@ func recoverLegacyChecksForCreateLike(ctx CompilerContext, tableDef *plan.TableD
 		return nil
 	}
 
+	modes := mysql.ParserSQLModeCombinations()
+	if !mayHaveLegacyCheck(tableDef.Createsql, modes) {
+		return nil
+	}
+
 	var canonicalChecks []*plan.CheckDef
 	var firstParseErr error
 	var firstBindErr error
 	parsedModes := 0
 	successfulModes := 0
-	for _, sqlMode := range mysql.ParserSQLModeCombinations() {
+	for _, sqlMode := range modes {
 		checks, parsed, err := bindLegacyChecksForCreateLike(ctx, tableDef, sqlMode)
 		if !parsed {
 			if firstParseErr == nil {
