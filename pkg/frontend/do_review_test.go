@@ -26,13 +26,17 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/config"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	mock_frontend "github.com/matrixorigin/matrixone/pkg/frontend/test"
 	"github.com/matrixorigin/matrixone/pkg/pb/query"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/pb/txn"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
+	txnclient "github.com/matrixorigin/matrixone/pkg/txn/client"
+	"github.com/matrixorigin/matrixone/pkg/txn/rpc"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
@@ -512,6 +516,138 @@ func TestMigrationPreservesInheritedTransactionReadOnly(t *testing.T) {
 	}
 }
 
+func TestMigrationPreservesInheritedTransactionIsolation(t *testing.T) {
+	for _, tc := range []struct {
+		from, to   string
+		want, next txn.TxnIsolation
+	}{
+		{"REPEATABLE-READ", "READ-COMMITTED", txn.TxnIsolation_SI, txn.TxnIsolation_RC},
+		{"READ-COMMITTED", "REPEATABLE-READ", txn.TxnIsolation_RC, txn.TxnIsolation_SI},
+	} {
+		t.Run(tc.from+"_to_"+tc.to, func(t *testing.T) {
+			ctx := defines.AttachAccountId(t.Context(), sysAccountID)
+			tenant := &TenantInfo{Tenant: GetDefaultTenant(), DefaultRole: moAdminRoleName}
+			stubGlobalSysVarPersistence(t,
+				sysVarSet{transactionIsolationSystemVariable, tc.from},
+				sysVarSet{transactionIsolationSystemVariableAlias, tc.from},
+				sysVarSet{transactionIsolationSystemVariable, tc.to},
+				sysVarSet{transactionIsolationSystemVariableAlias, tc.to},
+			)
+			admin, adminWire := newScalarSQLTestSession(t, 57)
+			admin.SetTenantInfo(tenant)
+			scalarSQL(t, admin, adminWire, "SET GLOBAL transaction_isolation='"+tc.from+"'")
+			source, wire := newScalarSQLTestSession(t, 58)
+			source.SetTenantInfo(tenant)
+			require.NoError(t, source.initSystemVariablesFromGlobal(ctx, admin.gSysVars))
+			scalarSQL(t, source, wire, "SET SESSION transaction_read_only=0")
+			scalarSQL(t, admin, adminWire, "SET GLOBAL transaction_isolation='"+tc.to+"'")
+			requireScalarText(t, scalarSQL(t, source, wire, "SELECT @@session.transaction_isolation"), tc.from)
+
+			rt := &Routine{mc: newMigrateController()}
+			rt.setSession(source)
+			setProtocolVersionForTest(t, source.GetService(), defines.MORPCVersion21)
+			require.ErrorIs(t, rt.migrateConnectionFromWithContext(ctx, &query.MigrateConnFromResponse{}),
+				moerr.GetOkExpectedNotSafeToStartTransfer())
+
+			setProtocolVersionForTest(t, source.GetService(), defines.MORPCVersion22)
+			var out query.MigrateConnFromResponse
+			require.NoError(t, rt.migrateConnectionFromWithContext(ctx, &out))
+			require.False(t, out.SystemVariablesReplayable)
+			target, targetWire := newScalarSQLTestSession(t, 59)
+			target.SetTenantInfo(tenant)
+			require.NoError(t, target.initSystemVariablesFromGlobal(ctx, admin.gSysVars))
+			checkSQL := func(want string) {
+				target.ruleCache = map[string]string{}
+				seedRewriteRuleCacheProofForTest(target)
+				requireScalarText(t, scalarSQL(t, target, targetWire, "SELECT @@session.transaction_isolation"), want)
+			}
+			checkTxn := func(want txn.TxnIsolation) {
+				// Use the real transaction client so the assertion observes the
+				// isolation passed to New, rather than just the session setting.
+				service := target.GetService()
+				defer moruntime.SetupServiceBasedRuntime(service, moruntime.ServiceRuntime(service))
+				txnclient.RunTxnTests(func(client txnclient.TxnClient, _ rpc.TxnSender) {
+					pu := getPu(service)
+					old := pu.TxnClient
+					pu.TxnClient = client
+					defer func() { pu.TxnClient = old }()
+					handler := target.GetTxnHandler()
+					handler.mu.Lock()
+					err := handler.createTxnOpUnsafe(&ExecCtx{reqCtx: ctx, ses: target})
+					op := handler.txnOp
+					handler.txnOp = nil
+					handler.mu.Unlock()
+					require.NoError(t, err)
+					require.NotNil(t, op)
+					defer func() { require.NoError(t, op.Rollback(ctx)) }()
+					require.Equal(t, want, op.Txn().Isolation)
+				})
+			}
+			checkSQL(tc.to)
+			checkTxn(tc.next)
+			restoreMigrationTestSnapshot(t, ctx, target, &out)
+			checkSQL(tc.from)
+			checkTxn(tc.want)
+		})
+	}
+}
+
+func TestMigrationGlobalSetRequiresTypedState(t *testing.T) {
+	for _, tc := range []struct {
+		name, statement string
+		readOnly        string
+	}{
+		{"standalone", "SET GLOBAL connect_timeout=30", "1"},
+		{"mixed", "SET SESSION transaction_read_only=0, GLOBAL connect_timeout=30", "0"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := defines.AttachAccountId(t.Context(), sysAccountID)
+			tenant := &TenantInfo{Tenant: GetDefaultTenant(), DefaultRole: moAdminRoleName}
+			bh := stubGlobalSysVarPersistence(t, sysVarSet{"connect_timeout", int64(30)}, sysVarSet{"connect_timeout", int64(60)})
+			source, wire := newScalarSQLTestSession(t, 60)
+			source.SetTenantInfo(tenant)
+			scalarSQL(t, source, wire, "SET SESSION transaction_read_only=1")
+			scalarSQL(t, source, wire, tc.statement)
+			rt := &Routine{mc: newMigrateController()}
+			rt.setSession(source)
+			setProtocolVersionForTest(t, source.GetService(), defines.MORPCVersion21)
+			require.ErrorIs(t, rt.migrateConnectionFromWithContext(ctx, &query.MigrateConnFromResponse{}),
+				moerr.GetOkExpectedNotSafeToStartTransfer())
+
+			admin, adminWire := newScalarSQLTestSession(t, 61)
+			admin.SetTenantInfo(tenant)
+			admin.gSysVars = source.gSysVars
+			scalarSQL(t, admin, adminWire, "SET GLOBAL connect_timeout=60")
+			setProtocolVersionForTest(t, source.GetService(), defines.MORPCVersion22)
+			var out query.MigrateConnFromResponse
+			require.NoError(t, rt.migrateConnectionFromWithContext(ctx, &out))
+			require.False(t, out.SystemVariablesReplayable)
+			target, targetWire := newScalarSQLTestSession(t, 62)
+			target.SetTenantInfo(tenant)
+			target.gSysVars = admin.gSysVars
+			scalarSQL(t, target, targetWire, "SET SESSION transaction_read_only=1")
+			persisted := len(bh.executedSQLs)
+			checkTarget := func(readOnly string) {
+				target.ruleCache = map[string]string{}
+				seedRewriteRuleCacheProofForTest(target)
+				requireScalarText(t, scalarSQL(t, target, targetWire, "SELECT @@session.transaction_read_only"), readOnly)
+				requireScalarText(t, scalarSQL(t, target, targetWire, "SELECT @@global.connect_timeout"), "60")
+			}
+			for _, typedUserVars := range []bool{false, true} {
+				require.ErrorIs(t, Migrate(ctx, target, &query.MigrateConnToRequest{
+					Principal: out.Principal, LastInsertIDExported: true,
+					UserDefinedVarsExported: typedUserVars,
+					SetVarStmts:             []string{tc.statement},
+				}), moerr.GetOkExpectedNotSafeToStartTransfer())
+				checkTarget("1")
+			}
+			restoreMigrationTestSnapshot(t, ctx, target, &out)
+			checkTarget(tc.readOnly)
+			require.Len(t, bh.executedSQLs, persisted, "target must never execute catalog writes")
+		})
+	}
+}
+
 func restoreMigrationTestSnapshot(t *testing.T, ctx context.Context, target *Session, snapshot *query.MigrateConnFromResponse) {
 	t.Helper()
 	require.True(t, snapshot.UserDefinedVarsExported)
@@ -676,6 +812,26 @@ func TestTextDoRejectsUnboundParameters(t *testing.T) {
 	}
 	scalarSQL(t, ses, wire, "do '?'")
 	requireScalarText(t, scalarSQL(t, ses, wire, "select @x"), "7")
+}
+
+func TestBorrowedDoRejectsUnboundParametersBeforeAssignments(t *testing.T) {
+	ses, wire := newScalarSQLTestSession(t, 49)
+	scalarSQL(t, ses, wire, "SET @x=7")
+	ctx := &ExecCtx{reqCtx: t.Context(), ses: ses}
+	defer ctx.Close()
+	for _, expression := range []string{"coalesce(?, 1)", "(select coalesce(?, 1))"} {
+		stmts, err := parseStoredProcedureBody(t.Context(), ses,
+			"begin do @x := 8, "+expression+"; do @x := '?'; end", "")
+		require.NoError(t, err)
+		t.Cleanup(func() { freeStatements(stmts) })
+		body := stmts[0].(*tree.CompoundStmt)
+		stmt := body.Stmts[0].(*tree.Do)
+		var sqlErr *moerr.Error
+		require.ErrorAs(t, executeDo(ses, ctx, stmt), &sqlErr)
+		require.Equal(t, moerr.ER_PARSE_ERROR, sqlErr.MySQLCode())
+		requireScalarText(t, scalarSQL(t, ses, wire, "SELECT @x"), "7")
+		require.False(t, doHasParameterMarkers(body.Stmts[1].(*tree.Do)))
+	}
 }
 
 func TestDerivedAutocommitRestoresBothMasks(t *testing.T) {

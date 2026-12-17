@@ -967,8 +967,8 @@ func (rt *Routine) migrateConnectionFromActionWithCapabilities(
 	resp.PreparedStmtCursorsChecked = true
 	resp.PreparedStmtLongDataChecked = true
 	resp.FoundRows = ses.GetLastFoundRows()
-	// Even a legacy export must attest that its values can be reconstructed
-	// by the proxy journal. An inherited read-only mode has no SET to replay.
+	// Legacy export requires proof that the proxy journal reconstructs the
+	// session values, including defaults inherited from the account at login.
 	resp.UserDefinedVarsReplayable = !ses.hasUnreplayableMigrationUserVars()
 	resp.SystemVariablesReplayable = !needsSystemSnapshot && !ses.hasUnreplayableMigrationSystemVars()
 	if currentProtocolVersion(ses.proc) >= defines.MORPCVersion22 {

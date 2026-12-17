@@ -675,8 +675,6 @@ func TestLegacySetMigrationPreservesDependencies(t *testing.T) {
 				name:          "SET NAMES DEFAULT reads each intervening server collation",
 				needsSnapshot: true,
 				source:        []string{serverCollA, defaultNames, defaultNames, serverCollB, defaultNames, defaultNames},
-				raw:           []string{serverCollA, defaultNames, defaultNames, serverCollB, defaultNames, defaultNames},
-				systemOnly:    []string{serverCollA, defaultNames, defaultNames, serverCollB, defaultNames, defaultNames},
 			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
@@ -1034,6 +1032,233 @@ type recordingMigrationServerConn struct {
 func (s *recordingMigrationServerConn) ExecStmt(stmt internalStmt, resp chan<- []byte) (bool, error) {
 	s.statements = append(s.statements, stmt.s)
 	return s.mockServerConn.ExecStmt(stmt, resp)
+}
+
+func TestMigrationNeverReplaysGlobalSet(t *testing.T) {
+	for _, tc := range []struct {
+		name, sql string
+		readOnly  int64
+	}{
+		{"standalone", "SET GLOBAL connect_timeout=30", 1},
+		{"mixed", "SET SESSION transaction_read_only=0, GLOBAL connect_timeout=30", 0},
+		{"qualified", "SET @@GLOBAL.connect_timeout=30", 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cluster := clusterservice.NewMOCluster("", nil, 0, clusterservice.WithDisableRefresh(),
+				clusterservice.WithServices([]metadata.CNService{{ServiceID: "target", SQLAddress: "pipe", QueryAddress: "query"}}, nil))
+			t.Cleanup(cluster.Close)
+			var imports []*pb.MigrateConnToRequest
+			var targetProtocol int64 = defines.MORPCVersion21
+			var failImport bool
+			client := &disconnectQueryClient{send: func(ctx context.Context, addr string, req *pb.Request) (*pb.Response, error) {
+				require.Equal(t, "query", addr)
+				switch req.CmdMethod {
+				case pb.CmdMethod_GetProtocolVersion:
+					return &pb.Response{GetProtocolVersion: &pb.GetProtocolVersionResponse{Version: targetProtocol}}, nil
+				case pb.CmdMethod_MigrateConnTo:
+					if !req.MigrateConnToRequest.VerifyPrincipalOnly {
+						imports = append(imports, req.MigrateConnToRequest)
+						if failImport {
+							return nil, moerr.NewInternalError(ctx, "final import failed")
+						}
+					}
+					return &pb.Response{MigrateConnToResponse: &pb.MigrateConnToResponse{Success: true, PrincipalVerified: true}}, nil
+				default:
+					return nil, moerr.NewInternalError(ctx, "unexpected migration RPC")
+				}
+			}}
+			rawClient, closeClient := createNewClientConn(t)
+			t.Cleanup(closeClient)
+			cc := rawClient.(*clientConn)
+			cc.moCluster, cc.queryClient = cluster, client
+			cc.tun = &tunnel{}
+			for _, sql := range []string{"SET SESSION transaction_read_only=1", tc.sql} {
+				trackSetForTest(t, cc, sql)
+				cc.tun.trackServerResponse(makeOKPacket(8))
+			}
+			require.True(t, cc.tun.journalIncomplete.Load())
+			require.Empty(t, cc.migration.setVarStmts)
+			require.Empty(t, cc.migration.systemSetVarStmts)
+
+			local, remote := net.Pipe()
+			t.Cleanup(func() { _ = remote.Close() })
+			t.Cleanup(func() { _ = local.Close() })
+			// A newer admin write is already visible on the target.
+			connectTimeout, globalWrites := 60, 0
+			sc := &recordingShortHandshakeServerConn{
+				shortHandshakeServerConn: &shortHandshakeServerConn{mockServerConn: newMockServerConn(local)},
+				execFn: func(stmt internalStmt) (bool, error) {
+					require.Equal(t, cmdQuery, stmt.cmdType)
+					if stmt.s == tc.sql {
+						connectTimeout = 30
+						globalWrites++
+					}
+					return true, nil
+				},
+			}
+			info := &pb.MigrateConnFromResponse{
+				Principal: &pb.MigrateSessionPrincipal{}, LastInsertIDExported: true,
+				UserDefinedVarsReplayable: true, SystemVariablesReplayable: true,
+			}
+			require.ErrorIs(t, cc.migrateConnTo(sc, info), moerr.GetOkExpectedNotSafeToStartTransfer())
+			require.Empty(t, sc.statements)
+			info.UserDefinedVarsExported = true
+			info.SystemVariablesExported = true
+			info.SystemVariables = []*pb.MigrateSystemVariable{{
+				Name: "transaction_read_only",
+				Value: &plan.Expr{Expr: &plan.Expr_Lit{Lit: &plan.Literal{
+					Value: &plan.Literal_I64Val{I64Val: tc.readOnly},
+				}}},
+			}}
+			require.ErrorIs(t, cc.migrateConnTo(sc, info), moerr.GetOkExpectedNotSafeToStartTransfer())
+			require.Empty(t, sc.statements)
+			require.Empty(t, imports)
+
+			targetProtocol = defines.MORPCVersion22
+			require.NoError(t, cc.migrateConnTo(sc, info))
+			failImport = true
+			require.ErrorContains(t, cc.migrateConnTo(sc, info), "final import failed")
+			require.Len(t, imports, 2)
+			for _, req := range imports {
+				require.True(t, req.UserDefinedVarsExported)
+				require.True(t, req.SystemVariablesExported)
+				require.Equal(t, info.SystemVariables, req.SystemVariables)
+				require.Empty(t, req.SetVarStmts)
+			}
+			require.Equal(t, []internalStmt{
+				{cmdType: cmdQuery, s: "/* cloud_nonuser */ set transferred=1;"},
+				{cmdType: cmdQuery, s: "/* cloud_nonuser */ set transferred=1;"},
+			}, sc.statements)
+			require.Zero(t, globalWrites)
+			require.Equal(t, 60, connectTimeout)
+		})
+	}
+}
+
+type migrationCandidateRouter struct {
+	testRouter
+	candidate ServerConn
+}
+
+func (r *migrationCandidateRouter) Connect(*CNServer, *frontend.Packet, *tunnel) (ServerConn, []byte, error) {
+	return r.candidate, makeOKPacket(8), nil
+}
+
+func TestMigrationStopsAfterRejectedSQL(t *testing.T) {
+	const (
+		initSQL  = "/* cloud_nonuser */ set transferred=1;"
+		firstSet = "SET SESSION transaction_read_only=0"
+		lastSet  = "SET SESSION wait_timeout=200"
+	)
+	for _, tc := range []struct {
+		name, failAt, wantError string
+		transport               error
+		cancel                  bool
+		want                    []string
+	}{
+		{name: "initialization ERR", failAt: initSQL, wantError: "target rejected migration initialization", want: []string{initSQL}},
+		{name: "SET ERR", failAt: firstSet, wantError: "target rejected migration SET replay", want: []string{initSQL, firstSet}},
+		{name: "transport error", failAt: firstSet, transport: io.ErrUnexpectedEOF, want: []string{initSQL, firstSet}},
+		{name: "cancellation", failAt: firstSet, transport: context.Canceled, cancel: true, want: []string{initSQL, firstSet}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cluster := clusterservice.NewMOCluster("", nil, 0, clusterservice.WithDisableRefresh(),
+				clusterservice.WithServices([]metadata.CNService{{ServiceID: "target", SQLAddress: "pipe", QueryAddress: "query"}}, nil))
+			t.Cleanup(cluster.Close)
+			sourceState := &pb.MigrateConnFromResponse{
+				Principal: &pb.MigrateSessionPrincipal{}, LastInsertIDExported: true,
+				UserDefinedVarsReplayable: true, SystemVariablesReplayable: true,
+				UserLevelLockReleaseSupported: true, PreparedStmtCursorsChecked: true, TempTableStateExported: true,
+			}
+			var preflight, imports int
+			client := &disconnectQueryClient{send: func(ctx context.Context, _ string, req *pb.Request) (*pb.Response, error) {
+				switch req.CmdMethod {
+				case pb.CmdMethod_MigrateConnFrom:
+					return &pb.Response{MigrateConnFromResponse: sourceState}, nil
+				case pb.CmdMethod_MigrateConnTo:
+					if req.MigrateConnToRequest.VerifyPrincipalOnly {
+						preflight++
+					} else {
+						imports++
+					}
+					return &pb.Response{MigrateConnToResponse: &pb.MigrateConnToResponse{Success: true, PrincipalVerified: true}}, nil
+				default:
+					return nil, moerr.NewInternalError(ctx, "unexpected migration RPC")
+				}
+			}}
+			rawClient, closeClient := createNewClientConn(t)
+			t.Cleanup(closeClient)
+			cc := rawClient.(*clientConn)
+			cc.moCluster, cc.queryClient = cluster, client
+			cc.migration.setVarStmts = []string{firstSet, lastSet}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			local, remote := net.Pipe()
+			t.Cleanup(func() { _ = remote.Close() })
+			t.Cleanup(func() { _ = local.Close() })
+			candidate := &recordingShortHandshakeServerConn{
+				shortHandshakeServerConn: &shortHandshakeServerConn{mockServerConn: newMockServerConn(local)},
+				execFn: func(stmt internalStmt) (bool, error) {
+					if stmt.s != tc.failAt {
+						return true, nil
+					}
+					if tc.cancel {
+						cancel()
+					}
+					return false, tc.transport
+				},
+			}
+			checkStatements := func() {
+				var statements []string
+				for _, stmt := range candidate.statements {
+					require.Equal(t, cmdQuery, stmt.cmdType)
+					statements = append(statements, stmt.s)
+				}
+				require.Equal(t, tc.want, statements)
+				require.Zero(t, imports, "rejected SQL must stop before final import")
+			}
+			err := cc.migrateConnToContext(ctx, candidate, sourceState)
+			if tc.transport != nil {
+				require.ErrorIs(t, err, tc.transport)
+			} else {
+				require.ErrorContains(t, err, tc.wantError)
+			}
+			require.Equal(t, 1, preflight)
+			checkStatements()
+			if tc.cancel {
+				return
+			}
+
+			// Exercise the candidate owner too. A failed transfer closes the
+			// candidate and keeps the original tunnel endpoint usable.
+			candidate.statements = nil
+			cc.router = &migrationCandidateRouter{testRouter: testRouter{mod: routerReturnErrSecondTime}, candidate: candidate}
+			tun := newTunnel(ctx, cc.log, cc.counterSet)
+			t.Cleanup(func() { require.NoError(t, tun.Close()) })
+			cc.tun, tun.cc = tun, cc
+			source, peer := net.Pipe()
+			t.Cleanup(func() { _ = peer.Close() })
+			sourceConn := newMockServerConn(source)
+			tun.mu.sc = sourceConn
+			tun.mu.serverConn = newMySQLConn(connServerName, source, 0, tun.reqC, tun.respC, false, sourceConn.ConnID())
+			require.Error(t, tun.doReplaceConnection(ctx, false, transferByRebalance))
+			require.Equal(t, 2, preflight)
+			checkStatements()
+			require.Equal(t, 1, candidate.closeCount)
+			require.Same(t, sourceConn, tun.mu.sc)
+			require.NoError(t, source.SetReadDeadline(time.Now().Add(defaultTransferTimeout)))
+			writeResult := make(chan error, 1)
+			go func() {
+				_, err := peer.Write([]byte{0x42})
+				writeResult <- err
+			}()
+			var result [1]byte
+			_, err = io.ReadFull(tun.mu.sc.RawConn(), result[:])
+			require.NoError(t, err)
+			require.NoError(t, <-writeResult)
+			require.Equal(t, [1]byte{0x42}, result)
+		})
+	}
 }
 
 func TestQueryServiceMigrateToFallsBackForPreV22Target(t *testing.T) {

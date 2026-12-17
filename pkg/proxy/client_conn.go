@@ -785,6 +785,11 @@ func (c *clientConn) recordSuccessfulSet(e *setVarEvent) {
 		c.tun.journalIncomplete.Store(true)
 	}
 	m := &c.migration
+	if e.globalAssignment {
+		// The entire SET needs typed state, including any assignments in
+		// the list that changed session variables on the source.
+		*m = migration{journalDropped: true}
+	}
 	if m.journalDropped {
 		return
 	}

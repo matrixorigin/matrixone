@@ -180,12 +180,12 @@ func (c *clientConn) migrateConnToContext(
 		}
 	}
 	// Only two authoritative snapshots can bypass both SET journals.
-	if c.tun != nil && c.tun.journalIncomplete.Load() &&
+	if (c.migration.journalDropped || c.tun != nil && c.tun.journalIncomplete.Load()) &&
 		(!typedMigrationSupported || !info.UserDefinedVarsExported || !info.SystemVariablesExported) {
 		return moerr.GetOkExpectedNotSafeToStartTransfer()
 	}
 	// A missing replayability attestation is unsafe too, including legacy
-	// exports that cannot prove the effective inherited access mode.
+	// exports that cannot prove the effective login baseline.
 	useRawReplay := !typedMigrationSupported || !info.UserDefinedVarsExported
 	if useRawReplay && !info.UserDefinedVarsReplayable {
 		return moerr.NewInternalError(ctx, "cannot migrate user variables without a typed snapshot or complete raw replay")
@@ -214,11 +214,15 @@ func (c *clientConn) migrateConnToContext(
 	// SQLs to initialize the session and account in handler.
 	// Currently, the session variable transferred is not used anywhere else,
 	// and just used here.
-	if _, err := execStmtWithContext(ctx, sc, internalStmt{
+	ok, err := execStmtWithContext(ctx, sc, internalStmt{
 		cmdType: cmdQuery,
 		s:       "/* cloud_nonuser */ set transferred=1;",
-	}, nil); err != nil {
+	}, nil)
+	if err != nil {
 		return err
+	}
+	if !ok {
+		return moerr.NewInternalError(ctx, "target rejected migration initialization")
 	}
 
 	// Preserve raw replay whenever the target cannot consume typed state or the
@@ -226,12 +230,14 @@ func (c *clientConn) migrateConnToContext(
 	// still be applied by the target after that replay.
 	if useRawReplay {
 		for _, stmt := range c.migration.setVarStmts {
-			if _, err := execStmtWithContext(ctx, sc, internalStmt{
-				cmdType: cmdQuery,
-				s:       stmt,
-			}, nil); err != nil {
+			ok, err := execStmtWithContext(ctx, sc, internalStmt{cmdType: cmdQuery, s: stmt}, nil)
+			if err != nil {
 				v2.ProxyConnectCommonFailCounter.Inc()
 				return err
+			}
+			if !ok {
+				v2.ProxyConnectCommonFailCounter.Inc()
+				return moerr.NewInternalError(ctx, "target rejected migration SET replay")
 			}
 		}
 	}

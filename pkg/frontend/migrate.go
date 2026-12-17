@@ -355,12 +355,12 @@ func migrationSystemSet(ctx context.Context, ses *Session, sql string) (*tree.Se
 	}
 	filtered := set.Assignments[:0]
 	for _, assignment := range set.Assignments {
-		if !assignment.System && !assignment.SetNames {
+		if !assignment.System && !assignment.SetNames && !IsGlobalSetAssignment(assignment) {
 			continue
 		}
 		// The user snapshot only records final values. Even a bare @var
 		// may have changed since this system assignment was evaluated.
-		if assignment.Global || RequiresSetMigrationSnapshot(assignment) {
+		if RequiresSetMigrationSnapshot(assignment) {
 			stmt.Free()
 			return nil, moerr.GetOkExpectedNotSafeToStartTransfer()
 		}
@@ -370,9 +370,17 @@ func migrationSystemSet(ctx context.Context, ses *Session, sql string) (*tree.Se
 	return set, nil
 }
 
-// RequiresSetMigrationSnapshot reports whether raw SET replay can evaluate
-// an assignment differently or reinstall a consumed transaction override.
+// IsGlobalSetAssignment identifies the account-wide scope in a SET list.
+func IsGlobalSetAssignment(assignment *tree.VarAssignmentExpr) bool {
+	return assignment.Global || assignment.TxnScope == tree.TransactionScopeGlobal
+}
+
+// RequiresSetMigrationSnapshot reports whether an assignment would write
+// account state, evaluate differently on replay, or reinstall an override.
 func RequiresSetMigrationSnapshot(assignment *tree.VarAssignmentExpr) bool {
+	if IsGlobalSetAssignment(assignment) {
+		return true
+	}
 	if scope, ok := transactionIsolationAssignmentScope(assignment); ok && scope == tree.TransactionScopeNext {
 		return true
 	}

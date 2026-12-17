@@ -211,9 +211,9 @@ type Session struct {
 	// session system variable is known to be captured by the proxy's raw SET
 	// replay stream. A prepared assignment is not visible to that stream.
 	migrationSystemVarReplayable map[string]bool
-	// A login clones the account default. Raw replay needs an explicit SET
-	// to establish the same access mode on a target with a new login snapshot.
-	migrationInheritedTxnReadOnly bool
+	// Login clones mutable account defaults outside the proxy's SET journal.
+	// The target login may observe a different generation of those defaults.
+	migrationInheritedGlobalDefaults bool
 	// tempTables records the relationship between the temporary table created by the session and the actual table.
 	// Key: dbName.alias, Value: realName
 	tempTables map[string]string
@@ -554,7 +554,7 @@ func (ses *Session) initSystemVariablesFromGlobal(ctx context.Context, sv *Syste
 	ses.mu.Lock()
 	ses.gSysVars = sv
 	ses.sesSysVars = sessionVars
-	ses.migrationInheritedTxnReadOnly = true
+	ses.migrationInheritedGlobalDefaults = true
 	if ses.errInfo != nil {
 		ses.errInfo.setMaxCnt(maxErrorCount)
 	}
@@ -731,7 +731,9 @@ func (ses *Session) restoreMigrationSystemVarReplayability(
 func (ses *Session) hasUnreplayableMigrationSystemVars() bool {
 	ses.mu.Lock()
 	defer ses.mu.Unlock()
-	if ses.migrationInheritedTxnReadOnly && !ses.migrationSystemVarReplayable[transactionReadOnlySystemVariable] {
+	// A few captured SETs cannot establish the full login baseline. This
+	// includes the initial SQL mode used to interpret the journal itself.
+	if ses.migrationInheritedGlobalDefaults {
 		return true
 	}
 	for _, replayable := range ses.migrationSystemVarReplayable {

@@ -21,6 +21,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-sql-driver/mysql"
 	"github.com/matrixorigin/matrixone/pkg/clusterservice"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/morpc"
@@ -200,6 +201,36 @@ func TestDoExecutionScope(t *testing.T) {
 		require.Equal(t, "5.00", localValue)
 		require.Equal(t, "99.00", sessionValue)
 		require.Equal(t, "5", bound)
+	})
+	t.Run("procedure DO validates parameters before evaluating expressions", func(t *testing.T) {
+		exec(t, "use do_b")
+		exec(t, "set @x=7")
+		exec(t, "create procedure p_bad() 'begin do @x := 8, coalesce(?, 1); end'")
+		_, err := conn.ExecContext(ctx, "call p_bad()")
+		var sqlErr *mysql.MySQLError
+		require.ErrorAs(t, err, &sqlErr)
+		require.Equal(t, moerr.ER_PARSE_ERROR, sqlErr.Number)
+		require.Contains(t, sqlErr.Message, "parameter markers")
+		var x int
+		require.NoError(t, conn.QueryRowContext(ctx, "select @x").Scan(&x))
+		require.Equal(t, 7, x)
+
+		exec(t, "set @side=0")
+		exec(t, "create procedure p_marker_controls() 'begin do @side := 1; do @x := ''?''; do @side := @side + 1; end'")
+		exec(t, "call p_marker_controls()")
+		var quoted string
+		var sibling int
+		require.NoError(t, conn.QueryRowContext(ctx, "select @x, @side").Scan(&quoted, &sibling))
+		require.Equal(t, "?", quoted)
+		require.Equal(t, 2, sibling)
+
+		exec(t, "set @arg=9")
+		exec(t, "prepare pd_marker from 'do @x := ?, @side := @x'")
+		exec(t, "execute pd_marker using @arg")
+		exec(t, "deallocate prepare pd_marker")
+		require.NoError(t, conn.QueryRowContext(ctx, "select @x, @side").Scan(&x, &sibling))
+		require.Equal(t, 9, x)
+		require.Equal(t, 9, sibling)
 	})
 	t.Run("procedure DO preserves parsed expressions", func(t *testing.T) {
 		exec(t, "use do_b")

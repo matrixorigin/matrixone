@@ -287,6 +287,8 @@ type setVarEvent struct {
 	orderingBarrier bool
 	// The statement cannot be replayed safely without typed session state.
 	requiresSnapshot bool
+	// GLOBAL assignments are never retained in either replay journal.
+	globalAssignment bool
 	// A standalone charset SET can repeat without adding a journal entry.
 	coalesceConsecutive bool
 	// A change of SQL mode controls how subsequent journal entries parse.
@@ -297,6 +299,13 @@ type setVarEvent struct {
 
 // makeSetVarEvent creates an event with TypeSetVar type.
 func makeSetVarEvent(stmt string, parsed *tree.SetVar, mode mysql.SQLModeFlags) *setVarEvent {
+	if slices.ContainsFunc(parsed.Assignments, frontend.IsGlobalSetAssignment) {
+		return &setVarEvent{
+			baseEvent:        baseEvent{typ: TypeSetVar, waitC: make(chan struct{})},
+			requiresSnapshot: true,
+			globalAssignment: true,
+		}
+	}
 	literalSystemSet := isLiteralSystemSet(parsed)
 	alternateLayout, alternateMeaning := false, false
 	if strings.ContainsAny(stmt, "\\\"") {

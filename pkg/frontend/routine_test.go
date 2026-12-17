@@ -1129,9 +1129,10 @@ func TestMigrateConnectionFromMarksTypedUserSnapshotTooLargeForLegacyReplay(t *t
 }
 
 func TestMigrateConnectionFromFailsClosedWhenTypedSystemSnapshotTooLargeAndUnreplayable(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
-	ses := newTestSession(t, ctrl)
+	// Use a synthetic session without a login baseline so replayability
+	// depends on the journal evidence for the oversized assignment.
+	ses, _ := newScalarSQLTestSession(t, 63)
+	ses.SetTenantInfo(&TenantInfo{Tenant: GetDefaultTenant(), DefaultRole: moAdminRoleName})
 	serviceRuntime := moruntime.ServiceRuntime(ses.proc.GetService())
 	oldVersion, hadVersion := serviceRuntime.GetGlobalVariables(moruntime.MOProtocolVersion)
 	serviceRuntime.SetGlobalVariables(moruntime.MOProtocolVersion, defines.MORPCVersion22)
@@ -1158,9 +1159,10 @@ func TestMigrateConnectionFromFailsClosedWhenTypedSystemSnapshotTooLargeAndUnrep
 }
 
 func TestMigrateConnectionFromMarksTypedSystemSnapshotTooLargeForLegacyReplay(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
-	ses := newTestSession(t, ctrl)
+	// Use a synthetic session without a login baseline so replayability
+	// depends on the journal evidence for the oversized assignment.
+	ses, _ := newScalarSQLTestSession(t, 63)
+	ses.SetTenantInfo(&TenantInfo{Tenant: GetDefaultTenant(), DefaultRole: moAdminRoleName})
 	serviceRuntime := moruntime.ServiceRuntime(ses.proc.GetService())
 	oldVersion, hadVersion := serviceRuntime.GetGlobalVariables(moruntime.MOProtocolVersion)
 	serviceRuntime.SetGlobalVariables(moruntime.MOProtocolVersion, defines.MORPCVersion22)
@@ -1176,7 +1178,6 @@ func TestMigrateConnectionFromMarksTypedSystemSnapshotTooLargeForLegacyReplay(t 
 	// A raw-replayable assignment can be handed to a pre-v22 target, but a v22
 	// target must still fail closed because the typed system snapshot is absent.
 	ses.markMigrationSystemVarReplayable("optimizer_hints", true)
-	ses.markMigrationSystemVarReplayable(transactionReadOnlySystemVariable, true)
 
 	rt := &Routine{mc: newMigrateController()}
 	rt.setSession(ses)

@@ -1467,6 +1467,7 @@ func doSetVar(
 	if execCtx.inMigration && slices.ContainsFunc(sv.Assignments, RequiresSetMigrationSnapshot) {
 		return moerr.GetOkExpectedNotSafeToStartTransfer()
 	}
+	hasGlobal := slices.ContainsFunc(sv.Assignments, IsGlobalSetAssignment)
 	if preparedExpression && len(sv.Assignments) > 1 {
 		for _, assign := range sv.Assignments {
 			if assign.System || assign.SetNames {
@@ -1665,7 +1666,7 @@ func doSetVar(
 			valueType:            valueType,
 		}, nil
 	}
-	capturedSet := !preparedExpression && sql != "" && execCtx.singleStatementQuery
+	capturedSet := !hasGlobal && !preparedExpression && sql != "" && execCtx.singleStatementQuery
 	setVarFunc := func(global bool, name string, value interface{}) error {
 		var oldValueRaw interface{}
 		if global {
@@ -1714,6 +1715,12 @@ func doSetVar(
 			}
 			ses.markMigrationSystemVarReplayable(name, replayable)
 		}
+		if IsGlobalSetAssignment(assign) {
+			// The proxy cannot replay any part of this SET list. Keep that
+			// history separate from the session variable of the same name.
+			ses.markMigrationSystemVarReplayable(migrationGlobalSetKey, false)
+			return
+		}
 		if !assign.System && !assign.SetNames {
 			return
 		}
@@ -1726,24 +1733,6 @@ func doSetVar(
 			names = append(names, "collation_connection")
 			for _, name := range names {
 				mark(name, replayable)
-			}
-			return
-		}
-		if assign.Global {
-			if def, ok := gSysVarsDefs[canonicalSystemVariableName(assign.Name)]; ok && def.Scope == ScopeBoth {
-				// SET GLOBAL changes the value inherited by a future session but
-				// leaves this session's value unchanged. Replaying it on a legacy
-				// target after the handshake would therefore lose the source value.
-				ses.markMigrationSystemVarReplayable(assign.Name, false)
-				return
-			}
-			// Only global variables with a session-migration runtime side
-			// effect need replayability tracking. A prepared or multi-statement
-			// SET GLOBAL for these variables is not present in the proxy raw
-			// stream, so legacy targets must fail closed instead of silently
-			// losing the source runtime value.
-			if hasMigrationRuntimeSideEffect(assign.Name) {
-				mark(assign.Name, replayable)
 			}
 			return
 		}
@@ -1970,6 +1959,9 @@ func handleSetVar(ses FeSession, execCtx *ExecCtx, sv *tree.SetVar, sql string) 
 }
 
 func handleSetTransaction(ses *Session, execCtx *ExecCtx, stmt *tree.SetTransaction) error {
+	if stmt.Scope == tree.TransactionScopeGlobal && execCtx.inMigration {
+		return moerr.GetOkExpectedNotSafeToStartTransfer()
+	}
 	var isolationCharacteristic *tree.TransactionCharacteristic
 	var accessCharacteristic *tree.TransactionCharacteristic
 	for i, characteristic := range stmt.CharacterList {
@@ -2076,6 +2068,7 @@ func handleSetTransaction(ses *Session, execCtx *ExecCtx, stmt *tree.SetTransact
 		if err := ses.SetGlobalSysVar(execCtx.reqCtx, "transaction_isolation", value); err != nil {
 			return err
 		}
+		ses.markMigrationSystemVarReplayable(migrationGlobalSetKey, false)
 	default:
 		return moerr.NewInvalidInputf(execCtx.reqCtx, "unsupported transaction scope %d", stmt.Scope)
 	}
@@ -2084,7 +2077,7 @@ func handleSetTransaction(ses *Session, execCtx *ExecCtx, stmt *tree.SetTransact
 
 func executeDo(ses *Session, execCtx *ExecCtx, stmt *tree.Do) error {
 	prepared := preparedSetExpression(execCtx)
-	if !prepared && stmt.HasParameterMarkers {
+	if !prepared && doHasParameterMarkers(stmt) {
 		return moerr.NewParseError(execCtx.reqCtx, "parameter markers are only allowed in prepared statements")
 	}
 	for _, item := range stmt.Exprs {
@@ -2113,6 +2106,60 @@ func executeDo(ses *Session, execCtx *ExecCtx, stmt *tree.Do) error {
 		}
 	}
 	return nil
+}
+
+func doHasParameterMarkers(stmt *tree.Do) bool {
+	if stmt.HasParameterMarkers {
+		return true
+	}
+	// A DO borrowed from a compound body has no lexer marker flag. Inspect
+	// its original expressions, including subqueries that Accept does not walk.
+	visited := make(map[reflect.Value]struct{})
+	for _, item := range stmt.Exprs {
+		if containsASTParameter(reflect.ValueOf(item.Expr), visited) {
+			return true
+		}
+	}
+	return false
+}
+
+func containsASTParameter(node reflect.Value, visited map[reflect.Value]struct{}) bool {
+	switch node.Kind() {
+	case reflect.Interface:
+		return containsASTParameter(node.Elem(), visited)
+	case reflect.Pointer:
+		if node.IsNil() {
+			return false
+		}
+		if node.Type() == reflect.TypeFor[*tree.ParamExpr]() {
+			return true
+		}
+		if _, ok := visited[node]; ok {
+			return false
+		}
+		visited[node] = struct{}{}
+		return containsASTParameter(node.Elem(), visited)
+	case reflect.Struct:
+		for i := range node.NumField() {
+			if containsASTParameter(node.Field(i), visited) {
+				return true
+			}
+		}
+	case reflect.Slice, reflect.Array:
+		for i := range node.Len() {
+			if containsASTParameter(node.Index(i), visited) {
+				return true
+			}
+		}
+	case reflect.Map:
+		iter := node.MapRange()
+		for iter.Next() {
+			if containsASTParameter(iter.Value(), visited) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func preparedSetExpression(execCtx *ExecCtx) bool {

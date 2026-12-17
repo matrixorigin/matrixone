@@ -31,7 +31,10 @@ import (
 
 const maxMigrateUserDefinedVarsSize = 16 << 20
 
-const migrationNextTxnIsolationKey = transactionIsolationSystemVariable + ":next"
+const (
+	migrationNextTxnIsolationKey = transactionIsolationSystemVariable + ":next"
+	migrationGlobalSetKey        = ":global-set"
+)
 
 func isMigrationSnapshotSizeLimitError(err error) bool {
 	return err != nil &&

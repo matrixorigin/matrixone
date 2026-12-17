@@ -8,7 +8,9 @@ Design review status `PENDING_REVIEW`
 publishes explicit user-variable assignments as they complete. Scalar reads
 use the statement's transaction and authorization. An error stops evaluation.
 Completed session-variable writes stay visible, including when a later
-assignment produces an ERR packet.
+assignment produces an ERR packet. An unprepared DO checks every expression
+for parameter markers before evaluation, including when a procedure borrows
+a DO from its parsed body.
 
 The catalog write preserves the definition bytes through its internal SQL literal.
 The SQL procedure interpreter borrows each parsed `DO` from the body parsed
@@ -32,20 +34,25 @@ no key preserve the existing session ID.
    OK. ERR, packet ambiguity, untracked writes, and journal overflow can
    make raw history incomplete. A SET list may have applied earlier writes
    before ERR, so the proxy then requires both authoritative CN snapshots.
-   A successful connection reset starts a new generation.
+   A successful SET containing a GLOBAL assignment discards both journals
+   and requires both snapshots. Typed import restores the session-local
+   effects of mixed lists. A successful connection reset starts a new
+   generation.
 3. Raw replay preserves dependency ordering and is allowed when the source
    can attest to reconstructible state. Stable literals qualify. Mutable
-   system reads, inherited defaults, ambiguous parse modes, and prepared or
-   procedure assignments can require typed values. A login copies the
-   account's read-only default, so legacy replay requires proof of an
-   explicit captured assignment. A pending isolation override belongs to the
-   next owned transaction. Once assigned, migration needs typed state even
-   after consumption, since raw history can still contain its original SET.
+   system reads, ambiguous parse modes, and prepared or procedure assignments
+   can require typed values. Login copies mutable account defaults such as
+   isolation, access mode, SQL mode, time zone, and autocommit. That initial
+   state requires typed restoration because a fresh target login can observe
+   another generation of those defaults. A pending isolation override
+   belongs to the next owned transaction. Once assigned, it requires typed
+   migration even after consumption because raw history still contains its SET.
 4. The proxy verifies the target's principal and capabilities before replay
    and import. The CN restores typed values, an optional pending isolation
-   override, and the supported connection state. The proxy switches the
-   tunnel only after target success. On failure it discards that target and
-   keeps the source connection.
+   override, and the supported connection state. Initialization and each
+   replayed SET require a MySQL OK response before the final import. The
+   proxy switches the tunnel only after a successful import. On failure it
+   discards that target and keeps the source connection.
 
 ## Rollout
 
