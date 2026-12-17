@@ -232,6 +232,7 @@ func TestSubscriptionDiagnosticsReleaseStateLock(t *testing.T) {
 					message = "cannot unsubscribe table"
 					wantErr = transportErr
 				}
+				bindMockUnsubscribeToClient(c)
 				c.subscriber.sendUnSubscribe = func(_ context.Context, id api.TableID) error { sends.Add(1); sent = id; return wantErr }
 				action = func(ctx context.Context) error { return c.UnsubscribeTable(ctx, 0, 9999, diagnosticCold) }
 			case "GC rollback":
@@ -241,6 +242,7 @@ func TestSubscriptionDiagnosticsReleaseStateLock(t *testing.T) {
 					ent.lastTs.Store(time.Now().Add(-2 * time.Hour).UnixNano())
 					c.subscribed.m[id] = ent
 				}
+				bindMockUnsubscribeToClient(c)
 				c.subscriber.sendUnSubscribe = func(_ context.Context, id api.TableID) error {
 					sends.Add(1)
 					if id.TbId == diagnosticCold+1 {

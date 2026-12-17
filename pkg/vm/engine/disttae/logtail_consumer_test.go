@@ -64,6 +64,23 @@ type barrierTimestampWaiter struct {
 	get func(context.Context, timestamp.Timestamp) (timestamp.Timestamp, error)
 }
 
+func bindMockUnsubscribeToClient(c *PushClient) {
+	c.subscriber.sendUnSubscribeForClient = func(ctx context.Context, _ *service.LogtailClient, id api.TableID) error {
+		return c.subscriber.sendUnSubscribe(ctx, id)
+	}
+}
+
+type observedDoneContext struct {
+	context.Context
+	entered chan struct{}
+	once    sync.Once
+}
+
+func (c *observedDoneContext) Done() <-chan struct{} {
+	c.once.Do(func() { close(c.entered) })
+	return c.Context.Done()
+}
+
 func TestReconnectHandlerConcurrentUpdate(t *testing.T) {
 	var c PushClient
 	var calls atomic.Int64
@@ -598,6 +615,7 @@ func TestPushClient_DoGCUnusedTable(t *testing.T) {
 		ent.lastTs.Store(time.Now().Add(-time.Hour * 2).UnixNano())
 		c.subscribed.m[tid] = ent
 		ch := make(chan struct{})
+		bindMockUnsubscribeToClient(c)
 		c.subscriber.sendUnSubscribe = func(ctx context.Context, id api.TableID) error {
 			go func() {
 				c.subscribed.rw.Lock()
@@ -622,6 +640,7 @@ func TestPushClient_DoGCUnusedTable(t *testing.T) {
 		ent.lastTs.Store(time.Now().Add(-time.Hour * 2).UnixNano())
 		c.subscribed.m[tid] = ent
 		ch := make(chan struct{})
+		bindMockUnsubscribeToClient(c)
 		c.subscriber.sendUnSubscribe = func(ctx context.Context, id api.TableID) error {
 			go func() {
 				ch <- struct{}{}
@@ -1969,6 +1988,7 @@ func TestDoGCUnusedTable_ConcurrentAccess(t *testing.T) {
 
 	// Track unsubscribe calls
 	var unsubCalls sync.Map
+	bindMockUnsubscribeToClient(c)
 	c.subscriber.sendUnSubscribe = func(ctx context.Context, id api.TableID) error {
 		unsubCalls.Store(id.TbId, true)
 		return nil
@@ -2046,6 +2066,7 @@ func TestDoGCUnusedTable_RaceWithIsSubscribed(t *testing.T) {
 	c.subscriber.setReady()
 
 	var unsubCalled atomic.Int32
+	bindMockUnsubscribeToClient(c)
 	c.subscriber.sendUnSubscribe = func(ctx context.Context, id api.TableID) error {
 		unsubCalled.Add(1)
 		return nil
@@ -2313,6 +2334,7 @@ func TestDoGCUnusedTable_ProtectedTables(t *testing.T) {
 	c.subscriber.setReady()
 
 	var unsubCalled atomic.Bool
+	bindMockUnsubscribeToClient(c)
 	c.subscriber.sendUnSubscribe = func(ctx context.Context, id api.TableID) error {
 		unsubCalled.Store(true)
 		return nil
@@ -2342,6 +2364,7 @@ func TestDoGCUnusedTable_NonSubscribedState(t *testing.T) {
 	c.subscriber.setReady()
 
 	var unsubCalled atomic.Bool
+	bindMockUnsubscribeToClient(c)
 	c.subscriber.sendUnSubscribe = func(ctx context.Context, id api.TableID) error {
 		unsubCalled.Store(true)
 		return nil
@@ -2375,6 +2398,7 @@ func TestGC_ConcurrentWithSubscribe(t *testing.T) {
 	c.subscriber.setReady()
 
 	var gcCount atomic.Int32
+	bindMockUnsubscribeToClient(c)
 	c.subscriber.sendUnSubscribe = func(ctx context.Context, id api.TableID) error {
 		gcCount.Add(1)
 		return nil
@@ -2437,6 +2461,7 @@ func TestGC_ConcurrentWithUnsubscribe(t *testing.T) {
 	c.subscriber.mu.cond = sync.NewCond(&c.subscriber.mu)
 	c.subscriber.setReady()
 
+	bindMockUnsubscribeToClient(c)
 	c.subscriber.sendUnSubscribe = func(ctx context.Context, id api.TableID) error {
 		return nil
 	}
@@ -2563,6 +2588,7 @@ func TestGC_TimestampUpdateBetweenPhases(t *testing.T) {
 	c.subscriber.setReady()
 
 	var gcCalled atomic.Int32
+	bindMockUnsubscribeToClient(c)
 	c.subscriber.sendUnSubscribe = func(ctx context.Context, id api.TableID) error {
 		gcCalled.Add(1)
 		return nil
@@ -2601,6 +2627,7 @@ func TestEmptyMap_Operations(t *testing.T) {
 	c.subscriber = &logTailSubscriber{}
 	c.subscriber.mu.cond = sync.NewCond(&c.subscriber.mu)
 	c.subscriber.setReady()
+	bindMockUnsubscribeToClient(c)
 	c.subscriber.sendUnSubscribe = func(ctx context.Context, id api.TableID) error {
 		return nil
 	}
@@ -2634,6 +2661,7 @@ func TestHighConcurrency_StressTest(t *testing.T) {
 	c.subscriber = &logTailSubscriber{}
 	c.subscriber.mu.cond = sync.NewCond(&c.subscriber.mu)
 	c.subscriber.setReady()
+	bindMockUnsubscribeToClient(c)
 	c.subscriber.sendUnSubscribe = func(ctx context.Context, id api.TableID) error {
 		return nil
 	}
@@ -2683,6 +2711,7 @@ func TestGC_FailedUnsubscribe(t *testing.T) {
 	c.subscriber.setReady()
 
 	var failCount atomic.Int32
+	bindMockUnsubscribeToClient(c)
 	c.subscriber.sendUnSubscribe = func(ctx context.Context, id api.TableID) error {
 		failCount.Add(1)
 		return moerr.NewInternalErrorNoCtx("network error")
@@ -2746,6 +2775,7 @@ func TestConcurrent_GC_Subscribe_Unsubscribe_Read(t *testing.T) {
 	c.subscriber = &logTailSubscriber{}
 	c.subscriber.mu.cond = sync.NewCond(&c.subscriber.mu)
 	c.subscriber.setReady()
+	bindMockUnsubscribeToClient(c)
 	c.subscriber.sendUnSubscribe = func(ctx context.Context, id api.TableID) error {
 		return nil
 	}
@@ -3391,6 +3421,58 @@ func TestCanceledSubscribeWaitAfterResponseMarksOriginalAttempt(t *testing.T) {
 	require.True(t, attempt.retrySubscribe)
 }
 
+func TestCanceledSubscribeAfterUnsubscribeRetryMarksReplacement(t *testing.T) {
+	const dbID, tableID = uint64(1000), uint64(100)
+	e := &Engine{partitions: make(map[[2]uint64]*logtailreplay.Partition), globalStats: &GlobalStats{}}
+	c := &e.pClient
+	c.eng = e
+	c.subscribed.eng = e
+	old := &subEntry{dbID: dbID, state: Unsubscribing}
+	c.subscribed.m = map[uint64]*subEntry{tableID: old}
+	c.subscriber = newLogTailSubscriber()
+	c.subscriber.setReady()
+	sent := make(chan struct{})
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	defer unblock()
+	c.subscriber.sendSubscribe = func(context.Context, api.TableID) error {
+		close(sent)
+		<-release
+		return nil
+	}
+	base, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	ctx := &observedDoneContext{Context: base, entered: make(chan struct{})}
+	result := make(chan error, 1)
+	go func() {
+		_, err := c.toSubscribeTable(ctx, 0, tableID, "t", dbID, "db")
+		result <- err
+	}()
+	select {
+	case <-ctx.entered: // the caller reached the unsubscribe wait with the old entry
+	case <-base.Done():
+		t.Fatal("caller did not reach unsubscribe wait")
+	}
+	c.subscribed.setTableUnsubscribe(dbID, tableID)
+	select {
+	case <-sent: // the retry created and sent a replacement subscription
+	case <-base.Done():
+		t.Fatal("replacement subscription was not sent")
+	}
+	cancel()
+	unblock()
+	select {
+	case err := <-result:
+		require.ErrorIs(t, err, context.Canceled)
+	case <-time.After(5 * time.Second):
+		t.Fatal("canceled subscription did not return")
+	}
+	require.NotSame(t, old, c.subscribed.m[tableID])
+	require.Equal(t, Subscribing, c.subscribed.m[tableID].state)
+	require.True(t, c.subscribed.m[tableID].retrySubscribe)
+}
+
 func TestDeferredUnsubscribeStaysOnOriginalClient(t *testing.T) {
 	const dbID, tableID = uint64(1000), uint64(100)
 	e := &Engine{partitions: make(map[[2]uint64]*logtailreplay.Partition), globalStats: &GlobalStats{}}
@@ -3435,6 +3517,58 @@ func TestDeferredUnsubscribeStaysOnOriginalClient(t *testing.T) {
 	require.NotContains(t, c.subscribed.m, tableID)
 }
 
+func TestGCUnsubscribeStaysOnOriginalClient(t *testing.T) {
+	const dbID, tableID = uint64(1000), uint64(100)
+	e := &Engine{partitions: make(map[[2]uint64]*logtailreplay.Partition), globalStats: &GlobalStats{}}
+	c := &e.pClient
+	c.eng = e
+	c.subscribed.eng = e
+	old := &subEntry{dbID: dbID, state: Subscribed}
+	old.lastTs.Store(time.Now().Add(-2 * time.Hour).UnixNano())
+	c.subscribed.m = map[uint64]*subEntry{tableID: old}
+	c.subscriber = newLogTailSubscriber()
+	oldClient, newClient := &service.LogtailClient{}, &service.LogtailClient{}
+	c.subscriber.swapClient(oldClient)
+	entered := make(chan *service.LogtailClient, 1)
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	defer unblock()
+	c.subscriber.sendUnSubscribeForClient = func(_ context.Context, client *service.LogtailClient, _ api.TableID) error {
+		entered <- client
+		<-release
+		return nil
+	}
+	done := make(chan struct{})
+	go func() {
+		c.doGCUnusedTable(context.Background())
+		close(done)
+	}()
+	select {
+	case peer := <-entered:
+		require.Same(t, oldClient, peer)
+	case <-time.After(5 * time.Second):
+		t.Fatal("GC did not send unsubscribe")
+	}
+	c.subscriber.swapClient(newClient)
+	replacement := &subEntry{dbID: dbID, state: Unsubscribing, unsubscribeClient: newClient}
+	c.subscribed.rw.Lock()
+	c.subscribed.m[tableID] = replacement
+	c.subscribed.rw.Unlock()
+	unblock()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("GC did not finish sending unsubscribe")
+	}
+	oldAck := &cmdToConsumeUnSub{log: &logtail.UnSubscribeResponse{Table: &api.TableID{DbId: dbID, TbId: tableID}}, client: oldClient}
+	require.NoError(t, oldAck.action(context.Background(), e, nil))
+	require.Same(t, replacement, c.subscribed.m[tableID])
+	newAck := &cmdToConsumeUnSub{log: &logtail.UnSubscribeResponse{Table: &api.TableID{DbId: dbID, TbId: tableID}}, client: newClient}
+	require.NoError(t, newAck.action(context.Background(), e, nil))
+	require.NotContains(t, c.subscribed.m, tableID)
+}
+
 func TestGCUnusedFailedCheckpointSubscription(t *testing.T) {
 	const dbID, tableID = uint64(1000), uint64(100)
 	var c PushClient
@@ -3442,6 +3576,7 @@ func TestGCUnusedFailedCheckpointSubscription(t *testing.T) {
 	c.subscribed.m[tableID].lastTs.Store(time.Now().Add(-2 * time.Hour).UnixNano())
 	c.subscriber = newLogTailSubscriber()
 	var sends int
+	bindMockUnsubscribeToClient(c)
 	c.subscriber.sendUnSubscribe = func(context.Context, api.TableID) error {
 		sends++
 		return moerr.NewInternalErrorNoCtx("send failed")
@@ -3455,6 +3590,7 @@ func TestGCUnusedFailedCheckpointSubscription(t *testing.T) {
 	c.doGCUnusedTable(context.Background())
 	require.Equal(t, 1, sends)
 	c.subscribed.m[tableID].lastTs.Store(time.Now().Add(-2 * time.Hour).UnixNano())
+	bindMockUnsubscribeToClient(c)
 	c.subscriber.sendUnSubscribe = func(context.Context, api.TableID) error {
 		sends++
 		return nil
@@ -3478,6 +3614,7 @@ func TestConcurrent_ReadWrite_SameTable(t *testing.T) {
 	c.subscriber = &logTailSubscriber{}
 	c.subscriber.mu.cond = sync.NewCond(&c.subscriber.mu)
 	c.subscriber.setReady()
+	bindMockUnsubscribeToClient(c)
 	c.subscriber.sendUnSubscribe = func(ctx context.Context, id api.TableID) error {
 		return nil
 	}
@@ -3619,6 +3756,7 @@ func TestAllWriteOperations_Concurrent(t *testing.T) {
 	c.subscriber = &logTailSubscriber{}
 	c.subscriber.mu.cond = sync.NewCond(&c.subscriber.mu)
 	c.subscriber.setReady()
+	bindMockUnsubscribeToClient(c)
 	c.subscriber.sendUnSubscribe = func(ctx context.Context, id api.TableID) error {
 		return nil
 	}
@@ -3788,6 +3926,7 @@ func TestGC_FailureRetry(t *testing.T) {
 	c.subscriber.setReady()
 
 	var callCount atomic.Int32
+	bindMockUnsubscribeToClient(c)
 	c.subscriber.sendUnSubscribe = func(ctx context.Context, id api.TableID) error {
 		callCount.Add(1)
 		return moerr.NewInternalErrorNoCtx("network error")
@@ -3844,6 +3983,7 @@ func TestGC_PartialFailure(t *testing.T) {
 	c.subscriber.setReady()
 
 	// Fail for odd table IDs, succeed for even
+	bindMockUnsubscribeToClient(c)
 	c.subscriber.sendUnSubscribe = func(ctx context.Context, id api.TableID) error {
 		if id.TbId%2 == 1 {
 			return moerr.NewInternalErrorNoCtx("network error")
