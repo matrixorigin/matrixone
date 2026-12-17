@@ -139,21 +139,25 @@ func (w *GCWindow) MakeFilesReader(
 	ctx context.Context,
 	fs fileservice.FileService,
 ) engine.Reader {
-	return readutil.SimpleMultiObjectsReader(
-		ctx,
-		fs,
-		w.files,
-		timestamp.Timestamp{},
-		readutil.WithColumns(
-			ObjectTableSeqnums,
-			ObjectTableTypes,
-		),
-	)
+	return w.makeFilesReader(ctx, fs)
 }
 
-// ExecuteGlobalCheckpointBasedGC is to remove objectentry that can be deleted from GCWindow
-// it will refresh the files in GCWindow with the files that can not be GC'ed
-// it will return the files that could be GC'ed
+// The cleaner holds its mutation lock through the scan and retires stale
+// window files afterwards. The sinker assigns a fresh object ID per file.
+// Backup and inspection readers cannot assume this lifetime.
+func (w *GCWindow) makeFilesReaderLocked(ctx context.Context, fs fileservice.FileService) engine.Reader {
+	return w.makeFilesReader(ctx, fs, readutil.WithPinnedDiskCache())
+}
+
+func (w *GCWindow) makeFilesReader(
+	ctx context.Context, fs fileservice.FileService, opts ...readutil.ReaderOption,
+) engine.Reader {
+	opts = append(opts, readutil.WithColumns(ObjectTableSeqnums, ObjectTableTypes))
+	return readutil.SimpleMultiObjectsReader(ctx, fs, w.files, timestamp.Timestamp{}, opts...)
+}
+
+// ExecuteGlobalCheckpointBasedGC replaces the window with retained objects
+// and returns deletion candidates. The caller holds the cleaner mutation lock.
 func (w *GCWindow) ExecuteGlobalCheckpointBasedGC(
 	ctx context.Context,
 	gCkp *checkpoint.CheckpointEntry,
@@ -173,7 +177,7 @@ func (w *GCWindow) ExecuteGlobalCheckpointBasedGC(
 	// Record memory usage at start
 	v2.GCMemoryObjectsGauge.Set(float64(len(w.files)))
 
-	sourcer := w.MakeFilesReader(ctx, fs)
+	sourcer := w.makeFilesReaderLocked(ctx, fs)
 
 	gcTS := gCkp.GetEnd()
 	job := NewCheckpointBasedGCJob(
@@ -210,7 +214,8 @@ func (w *GCWindow) ExecuteGlobalCheckpointBasedGC(
 		return nil, "", err
 	}
 	w.files = filesNotGC
-	sourcer = w.MakeFilesReader(ctx, fs)
+	sourcer = w.makeFilesReaderLocked(ctx, fs)
+	defer sourcer.Close()
 	bf, err = BuildBloomfilter(
 		ctx,
 		Default_Coarse_EstimateRows,
