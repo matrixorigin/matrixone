@@ -1139,7 +1139,7 @@ func (c *Compile) runOnce() (quiesced bool, err error) {
 			errSubmit := ants.Submit(func() {
 				defer func() {
 					if e := recover(); e != nil {
-						err := moerr.ConvertPanicError(c.proc.Ctx, e)
+						err := moerr.ConvertPanic(c.proc.Ctx, e)
 						c.proc.Error(c.proc.Ctx, "panic in run",
 							zap.String("sql", commonutil.Abbreviate(c.sql, 500)),
 							zap.String("error", err.Error()))
@@ -5907,6 +5907,7 @@ func (c *Compile) compileTableScanDataSource(s *Scope) error {
 	storageFilters := filterScanStorageExprs(c.proc, node.FilterList, c.preparedJoinDiagnosticFree)
 	blockFilters := filterScanStorageExprs(c.proc, node.BlockFilterList, c.preparedJoinDiagnosticFree)
 	storageFilters = appendCandidateStorageHints(storageFilters, blockFilters)
+	s.DataSource.allowReplayFilter = allowReplayFilter(node, storageFilters)
 	filters, executors, rebuilt, err := prepareFoldedFilterExprs(
 		c.proc, storageFilters, s.DataSource.FilterList, c.filterExprExes, true)
 	if err != nil {
@@ -5949,6 +5950,25 @@ func (c *Compile) compileTableScanDataSource(s *Scope) error {
 	s.DataSource.RecvMsgList = node.RecvMsgList
 
 	return nil
+}
+
+// Check the original residual before folding. A storage-only subset can omit
+// volatile or diagnostic siblings. Never allow it to change their input rows.
+func allowReplayFilter(node *plan.Node, storage []*plan.Expr) bool {
+	if len(node.FilterList) != 1 || len(storage) != 1 || node.FilterList[0] != storage[0] ||
+		node.IndexReaderParam != nil || len(node.OrderBy) != 0 || len(node.RuntimeFilterProbeList) != 0 ||
+		len(node.RecvMsgList) != 0 || storage[0].GetCandidateFilter() {
+		return false
+	}
+	f := storage[0].GetF()
+	if f == nil || f.Func.GetObjName() != "=" || len(f.Args) != 2 {
+		return false
+	}
+	col, val := f.Args[0], f.Args[1]
+	if val.GetCol() != nil {
+		col, val = val, col
+	}
+	return col.GetCol() != nil && (val.GetP() != nil || val.GetLit() != nil)
 }
 
 // appendCandidateStorageHints gives memtable/PK readers the same proved hints
@@ -8454,6 +8474,7 @@ func (c *Compile) compileTPGroup(node *plan.Node, ss []*Scope, ns []*plan.Node) 
 		op.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 		ss[0].setRootOperator(op)
 		arg := constructMergeGroup(node, ns[node.Children[0]], op.Aggs, op.ProducesGroupingSets())
+		arg.PartialHashMode, arg.PartialKeyNullable = op.PartialHashMode()
 		arg.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 		ss[0].setRootOperator(arg)
 	} else {
@@ -8676,6 +8697,7 @@ func (c *Compile) compileMergeGroup(
 
 		currentFirstFlag = c.anal.isFirst
 		arg := constructMergeGroup(node, ns[node.Children[0]], op.Aggs, op.ProducesGroupingSets())
+		arg.PartialHashMode, arg.PartialKeyNullable = op.PartialHashMode()
 		arg.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 		rs.setRootOperator(arg)
 		c.anal.isFirst = false
@@ -8684,6 +8706,8 @@ func (c *Compile) compileMergeGroup(
 	} else {
 		var aggs []aggexec.AggFuncExecExpression
 		groupingAware := false
+		var hashMode int32
+		keyNullable := false
 
 		currentFirstFlag := c.anal.isFirst
 		for i := range ss {
@@ -8694,6 +8718,7 @@ func (c *Compile) compileMergeGroup(
 			if i == 0 {
 				aggs = op.Aggs
 				groupingAware = op.ProducesGroupingSets()
+				hashMode, keyNullable = op.PartialHashMode()
 			}
 		}
 		c.anal.isFirst = false
@@ -8706,6 +8731,7 @@ func (c *Compile) compileMergeGroup(
 
 		currentFirstFlag = c.anal.isFirst
 		arg := constructMergeGroup(node, ns[node.Children[0]], aggs, groupingAware)
+		arg.PartialHashMode, arg.PartialKeyNullable = hashMode, keyNullable
 		arg.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 		rs.setRootOperator(arg)
 		c.anal.isFirst = false
@@ -8742,7 +8768,7 @@ func hasSingleStageAggregate(node *plan.Node) bool {
 			continue
 		}
 		if fn.GetAggConfig().GetGroupConcat().GetConcatArgCount() > 0 ||
-			aggexec.TraitsOf(int64(uint64(fn.Func.Obj)&function.DistinctMask)).SingleStage {
+			aggexec.TraitsOfCall(int64(uint64(fn.Func.Obj)&function.DistinctMask), fn.AggConfig).SingleStage {
 			return true
 		}
 	}

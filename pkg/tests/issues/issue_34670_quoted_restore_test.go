@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package isolated
+package issues
 
 import (
 	"context"
@@ -22,23 +22,25 @@ import (
 	"time"
 
 	_ "github.com/go-sql-driver/mysql"
+	"github.com/matrixorigin/matrixone/pkg/cnservice"
 	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/stretchr/testify/require"
 )
 
 // RESTORE FROM PITR takes a timestamp literal and cannot be prepared. Supply a
 // fresh timestamp from the test client and verify the restored row on both CNs.
 func TestIssue34670QuotedTableRestore(t *testing.T) {
-	cluster, err := embed.StartTestCluster(embed.WithCNCount(2))
-	if cluster != nil {
-		t.Cleanup(func() { require.NoError(t, cluster.Close()) })
-	}
-	require.NoError(t, err)
+	embed.RunBaseClusterTests(t, func(cluster embed.Cluster) {
+		testIssue34670QuotedTableRestore(t, cluster)
+	})
+}
 
+func testIssue34670QuotedTableRestore(t *testing.T, cluster embed.Cluster) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
-	openCN := func(index int) *sql.DB {
+	openCN := func(index int) (*sql.DB, embed.ServiceOperator) {
 		t.Helper()
 		cn, err := cluster.GetCNService(index)
 		require.NoError(t, err)
@@ -46,10 +48,21 @@ func TestIssue34670QuotedTableRestore(t *testing.T) {
 		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", port))
 		require.NoError(t, err)
 		t.Cleanup(func() { require.NoError(t, db.Close()) })
-		require.NoError(t, waitSystemBootstrap(ctx, db))
-		return db
+		require.NoError(t, testutils.WaitSystemBootstrap(ctx, db))
+		return db, cn
 	}
-	writer, restorer := openCN(0), openCN(1)
+	writer, writerCN := openCN(0)
+	restorer, restorerCN := openCN(1)
+
+	// The next statement on another CN can take a snapshot older than the
+	// preceding commit. Wait for logtail application before that statement,
+	// then check its result once so a wrong restore cannot pass on retry.
+	waitCrossCN := func(t *testing.T, from, to embed.ServiceOperator) {
+		t.Helper()
+		commitTS := from.RawService().(cnservice.Service).GetTxnClient().GetLatestCommitTS()
+		require.False(t, commitTS.IsEmpty())
+		testutils.WaitLogtailApplied(t, commitTS, to)
+	}
 
 	exec := func(t *testing.T, db *sql.DB, statement string) {
 		t.Helper()
@@ -90,24 +103,30 @@ func TestIssue34670QuotedTableRestore(t *testing.T) {
 			exec(t, writer, "insert into "+qualified+" values (1, 'before')")
 			if tc.snapshot {
 				exec(t, writer, "create snapshot "+snapshot+" for table "+database+" "+table)
+				waitCrossCN(t, writerCN, restorerCN)
 				assertTarget(t, "select database_name, table_name from mo_catalog.mo_snapshots where sname = ?", snapshot, tc.database, tc.table)
 			}
 			exec(t, writer, "create pitr "+policy+" for table "+database+" "+table+" range 1 'h'")
+			waitCrossCN(t, writerCN, restorerCN)
 			assertTarget(t, "select database_name, table_name from mo_catalog.mo_pitr where pitr_name = ?", policy, tc.database, tc.table)
 
 			// The restore point must lie after PITR creation and before the update.
 			restorePoint := time.Now().Truncate(time.Second).Add(time.Second)
 			time.Sleep(time.Until(restorePoint.Add(time.Millisecond)))
 			exec(t, writer, "update "+qualified+" set v = 'after' where id = 1")
+			waitCrossCN(t, writerCN, restorerCN)
 			assertValue(t, restorer, qualified, "after")
 			exec(t, restorer, fmt.Sprintf("restore database %s table %s from pitr %s '%s'",
 				database, table, policy, restorePoint.Format(time.DateTime)))
+			waitCrossCN(t, restorerCN, writerCN)
 			assertValue(t, writer, qualified, "before")
 			assertValue(t, restorer, qualified, "before")
 
 			if tc.snapshot {
 				exec(t, writer, "update "+qualified+" set v = 'after' where id = 1")
+				waitCrossCN(t, writerCN, restorerCN)
 				exec(t, restorer, "restore table "+qualified+"{snapshot='"+snapshot+"'}")
+				waitCrossCN(t, restorerCN, writerCN)
 				assertValue(t, writer, qualified, "before")
 				assertValue(t, restorer, qualified, "before")
 				exec(t, writer, "drop snapshot "+snapshot)
@@ -130,11 +149,13 @@ func TestIssue34670QuotedTableRestore(t *testing.T) {
 		time.Sleep(time.Until(restorePoint.Add(time.Millisecond)))
 		point := restorePoint.Format(time.DateTime)
 		exec(t, writer, "update "+qualified+" set v = 'after' where id = 1")
+		waitCrossCN(t, writerCN, restorerCN)
 		_, err := restorer.ExecContext(ctx, "restore database "+database+" table `missing``table` from pitr "+policy+" '"+point+"'")
 		require.ErrorContains(t, err, "table 'missing`table' does not exists at timestamp")
 		assertValue(t, restorer, qualified, "after")
 
 		exec(t, restorer, "restore database "+database+" from pitr "+policy+" '"+point+"'")
+		waitCrossCN(t, restorerCN, writerCN)
 		assertValue(t, writer, qualified, "before")
 		assertValue(t, restorer, qualified, "before")
 		exec(t, writer, "drop pitr "+policy)

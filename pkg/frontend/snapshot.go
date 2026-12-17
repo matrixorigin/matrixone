@@ -295,6 +295,19 @@ var resolvePublicationSnapshotDatabaseID = func(ctx context.Context, ses *Sessio
 	return strconv.ParseUint(db.GetDatabaseId(ctx), 10, 64)
 }
 
+func snapshotTableIdentifiers(ctx context.Context, object tree.ObjectInfo) (string, string, error) {
+	if object.DatabaseName != "" && object.TableName != "" {
+		return string(object.DatabaseName), string(object.TableName), nil
+	}
+	// Keep compatibility with statements constructed before the parser retained
+	// the two components separately.
+	objects := strings.Split(string(object.ObjName), ".")
+	if len(objects) != 2 {
+		return "", "", moerr.NewInternalErrorf(ctx, "invalid table name %s", object.ObjName)
+	}
+	return objects[0], objects[1], nil
+}
+
 func doCreateSnapshot(ctx context.Context, ses *Session, stmt *tree.CreateSnapShot) (err error) {
 	var snapshotLevel tree.SnapshotLevel
 	var snapshotForAccount string
@@ -357,11 +370,10 @@ func doCreateSnapshot(ctx context.Context, ses *Session, stmt *tree.CreateSnapSh
 		if snapshotLevel == tree.SNAPSHOTLEVELDATABASE {
 			databaseName = string(stmt.Object.ObjName)
 		} else {
-			objects := strings.Split(string(stmt.Object.ObjName), ".")
-			if len(objects) != 2 {
-				return moerr.NewInternalErrorf(ctx, "invalid table name %s", stmt.Object.ObjName)
+			databaseName, tableName, err = snapshotTableIdentifiers(ctx, stmt.Object)
+			if err != nil {
+				return err
 			}
-			databaseName, tableName = objects[0], objects[1]
 		}
 		if !fromPublication && snapshotLevel == tree.SNAPSHOTLEVELTABLE {
 			// Subscription alias form (design §4.1/§4.4): classify N.t. A
@@ -920,7 +932,12 @@ func shouldInvalidateTimestampSnapshotBindings(
 
 func doRestoreSnapshot(ctx context.Context, ses *Session, stmt *tree.RestoreSnapShot) (stats statistic.StatsArray, err error) {
 	ctx = trackQueryPublicationRestore(ctx)
-	bh := ses.GetBackgroundExec(ctx, &BackgroundExecOption{forcePessimisticRC: true})
+	opts := &BackgroundExecOption{forcePessimisticRC: true}
+	if stmt.Level != tree.RESTORELEVELTABLE {
+		// Publication replay can acquire admission in this restore transaction.
+		opts.txnUnlockWait = publicationTxnUnlockWait
+	}
+	bh := ses.GetBackgroundExec(ctx, opts)
 	bh.SetRestore(true)
 	defer func() {
 		stats = bh.GetExecStatsArray()
@@ -2889,11 +2906,9 @@ func buildTableInfoListWhereClause(dbName string, tblName string, accountId uint
 	clusterTableClause := fmt.Sprintf(" or relkind = %s", quoteSQLStringLiteral(catalog.SystemClusterRel))
 	accountClause := fmt.Sprintf("account_id = %v or (account_id = 0 and (%s))", accountId, mustShowTable+clusterTableClause)
 	whereClause := fmt.Sprintf(
-		"reldatabase = %s and relkind not in (%s) and %s and relkind != %s and (%s)",
+		"reldatabase = %s and %s and (%s)",
 		quoteSQLStringLiteral(dbName),
-		hiddenIndexTableTypesSQL(),
-		catalog.NonTemporaryTableSQLPredicate(""),
-		quoteSQLStringLiteral(catalog.SystemPartitionRel),
+		restoreTableEligibilitySQL(),
 		accountClause,
 	)
 	if dbName == moCatalog {
@@ -2906,26 +2921,31 @@ func buildTableInfoListWhereClause(dbName string, tblName string, accountId uint
 			quoteSQLStringLiteral(`\`),
 		)
 	}
-	// A property graph has no data to clone; restorePropertyGraphs replays it.
-	whereClause += fmt.Sprintf(" and relkind != %s", quoteSQLStringLiteral(catalog.SystemGraphRel))
 	if len(tblName) > 0 {
 		whereClause += fmt.Sprintf(" and relname = %s", quoteSQLStringLiteral(tblName))
 	}
 	return whereClause
 }
 
-func hiddenIndexTableTypesSQL() string {
-	types := []string{catalog.SystemIndexRel}
+func hiddenIndexTableKinds() []string {
+	kinds := []string{catalog.SystemIndexRel}
 	for _, plugin := range indexplugin.All() {
-		types = append(types, plugin.Catalog().HiddenTableTypes()...)
+		kinds = append(kinds, plugin.Catalog().HiddenTableTypes()...)
 	}
-	slices.Sort(types)
-	types = slices.Compact(types)
-	quoted := make([]string, len(types))
-	for i, typ := range types {
-		quoted[i] = quoteSQLStringLiteral(typ)
+	slices.Sort(kinds)
+	return slices.Compact(kinds)
+}
+
+func restoreTableEligibilitySQL() string {
+	kinds := hiddenIndexTableKinds()
+	quoted := make([]string, len(kinds))
+	for i, kind := range kinds {
+		quoted[i] = quoteSQLStringLiteral(kind)
 	}
-	return strings.Join(quoted, ", ")
+	// Graphs are restored separately by restorePropertyGraphs.
+	return fmt.Sprintf("relkind not in (%s) and %s and relkind != %s and relkind != %s",
+		strings.Join(quoted, ", "), catalog.NonTemporaryTableSQLPredicate(""),
+		quoteSQLStringLiteral(catalog.SystemPartitionRel), quoteSQLStringLiteral(catalog.SystemGraphRel))
 }
 
 func quoteSQLLikePattern(literalPrefix string) string {
@@ -4555,6 +4575,7 @@ func createPubs(
 		return err
 	}
 	principalMaps := make(map[catalogRestoreAccountPair]*catalogRestorePrincipalIdentityMap)
+	var batch publicationReplayBatch
 
 	for _, pubInfo := range pubInfos {
 		targetAccount, ok := targetAccounts[pubInfo.PubAccountName]
@@ -4596,12 +4617,12 @@ func createPubs(
 		// The CREATE statement carries the stable database name. createPublication
 		// resolves it inside the target tenant and persists the current database
 		// ID, so the historical PubInfo.DbId must not be replayed.
-		err = createPublicationFromRestoreInfo(toCtx, bh, pubInfo, snapshotTs, omittedViews)
+		err = createPublicationFromRestoreInfo(toCtx, bh, pubInfo, snapshotTs, omittedViews, &batch)
 		if err != nil {
 			return
 		}
 	}
-	return
+	return batch.write(ctx, bh)
 }
 
 func findSnapshotSubscriptionToRestore(

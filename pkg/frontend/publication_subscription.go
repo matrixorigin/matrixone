@@ -36,12 +36,14 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/lock"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/publication"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/lockop"
 	"github.com/matrixorigin/matrixone/pkg/sql/compile"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/util/json"
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
 
@@ -210,13 +212,21 @@ var (
 	}
 )
 
+// Bound only the wait for remote lock cleanup. The lock service retains locks
+// until their owners acknowledge the already-decided transaction outcome.
+const publicationTxnUnlockWait = time.Second
+
 func doCreatePublication(ctx context.Context, ses *Session, cp *tree.CreatePublication) (err error) {
 	start := time.Now()
 	defer func() {
 		v2.CreatePubHistogram.Observe(time.Since(start).Seconds())
 	}()
 
-	bh := ses.GetBackgroundExec(ctx, &BackgroundExecOption{forcePessimisticRC: true, internalExecution: true})
+	bh := ses.GetBackgroundExec(ctx, &BackgroundExecOption{
+		forcePessimisticRC: true,
+		internalExecution:  true,
+		txnUnlockWait:      publicationTxnUnlockWait,
+	})
 	defer bh.Close()
 
 	tenantInfo := ses.GetTenantInfo()
@@ -264,7 +274,14 @@ func createPublication(ctx context.Context, bh BackgroundExec, cp *tree.CreatePu
 // Public CREATE retains the omitted-TABLE-means-ALL contract. Restore also
 // admits an explicit empty selection left by DROP TABLE, without widening it
 // to ALL or bypassing the usual database/account checks and subscriber updates.
-func createPublicationWithTableSelection(ctx context.Context, bh BackgroundExec, cp *tree.CreatePublication, allTables bool, sessionLowerCaseTableNames int64, queryReplay ...*pubsub.QueryPublicationDefinition) (err error) {
+func createPublicationWithTableSelection(ctx context.Context, bh BackgroundExec, cp *tree.CreatePublication, allTables bool, sessionLowerCaseTableNames int64) error {
+	return preparePublicationCreate(ctx, bh, cp, allTables, sessionLowerCaseTableNames, nil, nil)
+}
+
+func preparePublicationCreate(
+	ctx context.Context, bh BackgroundExec, cp *tree.CreatePublication, allTables bool, sessionLowerCaseTableNames int64,
+	batch *publicationReplayBatch, queryReplay *pubsub.QueryPublicationDefinition,
+) (err error) {
 	var (
 		sql             string
 		dbId            uint64
@@ -432,43 +449,25 @@ func createPublicationWithTableSelection(ctx context.Context, bh BackgroundExec,
 		}
 	}
 
+	var (
+		querySes  FeSession
+		queryMeta *plan.SubscriptionMeta
+		queryDef  *pubsub.QueryPublicationDefinition
+	)
 	if cp.Query != nil {
-		back, ok := bh.(*backExec)
-		if !ok {
+		querySes = queryPublicationSessionFromExec(bh)
+		if querySes == nil {
 			return moerr.NewInternalError(ctx, "query publication binding requires a SQL transaction")
 		}
-		binding := InitTxnCompilerContext(dbName)
-		binding.SetExecCtx(&ExecCtx{reqCtx: ctx, ses: back.backSes})
-		meta := &plan.SubscriptionMeta{Name: pubName, DbName: dbName, AccountId: int32(accountId), QueryDatabaseId: dbId}
-
-		var encoded []byte
-		if len(queryReplay) != 0 {
-			expected := queryReplay[0]
-			if !expected.Unavailable {
-				current, bindErr := plan2.RebindQueryPublicationDefinition(binding, cp.Query, meta, nil, expected)
-				if bindErr != nil {
-					return bindErr
-				}
-				if !plan2.QueryPublicationContractMatches(expected, current, true) {
-					return moerr.NewInvalidInput(ctx, "restored query publication source changed")
-				}
-				for i, source := range current.Sources {
-					if source.PhysicalID != expected.Sources[i].PhysicalID {
-						return moerr.NewInvalidInput(ctx, "restored query publication table was replaced")
-					}
-				}
-			}
-			encoded, err = pubsub.MarshalQueryPublication(expected)
-			if err != nil {
-				return err
-			}
-			if len(encoded) > pubsub.MaxStoredQueryPublicationDefinitionBytes {
-				return moerr.NewInvalidInput(ctx, "query publication definition is too large")
-			}
+		queryMeta = &plan.SubscriptionMeta{Name: pubName, DbName: dbName, AccountId: int32(accountId), QueryDatabaseId: dbId}
+		if queryReplay != nil {
+			queryDef = queryReplay
 		} else {
+			binding := InitTxnCompilerContext(dbName)
+			binding.SetExecCtx(&ExecCtx{reqCtx: ctx, ses: querySes})
 			var mode string
 			divPrecision := function.DefaultDivPrecisionIncrement
-			if owner := upstreamUserSession(back.backSes); owner != nil {
+			if owner := upstreamUserSession(querySes); owner != nil {
 				rawMode, _ := owner.GetSessionSysVar("sql_mode")
 				mode, _ = rawMode.(string)
 				rawPrecision, _ := owner.GetSessionSysVar("div_precision_increment")
@@ -476,14 +475,61 @@ func createPublicationWithTableSelection(ctx context.Context, bh BackgroundExec,
 					divPrecision = int32(value)
 				}
 			}
-			definition, bindErr := plan2.BuildQueryPublicationDefinition(binding, cp.Query, meta, sessionLowerCaseTableNames, mode, divPrecision)
+			var bindErr error
+			queryDef, bindErr = plan2.BuildQueryPublicationDefinition(binding, plan2.DeepCopySelect(cp.Query), queryMeta, sessionLowerCaseTableNames, mode, divPrecision)
 			if bindErr != nil {
 				return bindErr
 			}
-			if err = lockQueryPublicationSources(ctx, bh, binding, meta, definition); err != nil {
+		}
+	}
+
+	ifNotExists := cp.IfNotExists
+	query := cp.Query
+	if queryReplay != nil {
+		// The replay verifier parses the frozen definition independently.
+		query = nil
+	}
+	finish := func() error {
+		return finishPublicationCreate(ctx, bh, ifNotExists, sql, accountId, accountName, pubName,
+			dbName, tablesStr, comment, subAccounts, querySes, query, queryMeta, queryDef, queryReplay != nil)
+	}
+	if batch != nil {
+		batch.add(queryMeta, queryDef, finish)
+		return nil
+	}
+	if err = lockQueryPublicationSources(ctx, bh, queryMeta, queryDef); err != nil {
+		return err
+	}
+	return finish()
+}
+
+func finishPublicationCreate(
+	ctx context.Context, bh BackgroundExec, ifNotExists bool, sql string, accountId uint32,
+	accountName, pubName, dbName, tablesStr, comment string, subAccounts map[int32]*pubsub.AccountInfo,
+	querySes FeSession, query *tree.Select, queryMeta *plan.SubscriptionMeta, queryDef *pubsub.QueryPublicationDefinition, replay bool,
+) (err error) {
+	if err = lockPublicationSchemaEvolution(ctx, bh); err != nil {
+		return err
+	}
+
+	if queryDef != nil {
+		var encoded []byte
+		if replay {
+			if err = verifyQueryPublicationForReplay(ctx, querySes, queryMeta, queryDef); err != nil {
 				return err
 			}
-			encoded, err = pubsub.MarshalNewQueryPublication(definition)
+			encoded, err = pubsub.MarshalQueryPublication(queryDef)
+			if err != nil {
+				return err
+			}
+			if len(encoded) > pubsub.MaxStoredQueryPublicationDefinitionBytes {
+				return moerr.NewInvalidInput(ctx, "query publication definition is too large")
+			}
+		} else {
+			if err = verifyQueryPublicationForCreate(ctx, querySes, query, queryMeta, queryDef); err != nil {
+				return err
+			}
+			encoded, err = pubsub.MarshalNewQueryPublication(queryDef)
 			if err != nil {
 				return err
 			}
@@ -494,7 +540,7 @@ func createPublicationWithTableSelection(ctx context.Context, bh BackgroundExec,
 	}
 
 	if err = bh.Exec(defines.AttachAccountId(ctx, catalog.System_Account), sql); err != nil {
-		if cp.IfNotExists && moerr.IsMoErrCode(err, moerr.ErrDuplicateEntry) {
+		if ifNotExists && moerr.IsMoErrCode(err, moerr.ErrDuplicateEntry) {
 			return nil
 		}
 		return
@@ -561,6 +607,99 @@ func createPublicationWithTableSelection(ctx context.Context, bh BackgroundExec,
 	return
 }
 
+// Keep the recipient and physical source locks first. The shared admission
+// lock is held by the background transaction through the catalog write.
+var lockPublicationSchemaEvolution = func(ctx context.Context, bh BackgroundExec) error {
+	locker, ok := bh.(catalogLockBackgroundExec)
+	if !ok {
+		return moerr.NewInternalError(ctx, "publication admission requires a native background executor")
+	}
+	systemCtx := defines.AttachAccountId(ctx, catalog.System_Account)
+	bh.ClearExecResultSet()
+	defer bh.ClearExecResultSet()
+	err := locker.execWithProcessHook(systemCtx, catalog.SchemaEvolutionAdmissionSQL, func(ctx context.Context, proc *process.Process) error {
+		// Cluster restore can already hold a covering mo_tables lock. Reuse
+		// that protection without widening a normal publication's request.
+		eng := proc.GetSessionInfo().StorageEngine
+		db, err := eng.Database(ctx, catalog.MO_CATALOG, proc.GetTxnOperator())
+		if err != nil {
+			return err
+		}
+		rel, err := db.Relation(ctx, catalog.MO_TABLES, nil)
+		if err != nil {
+			return err
+		}
+		keys, err := cloneCatalogLockBatch(proc, catalog.System_Account, catalog.MO_CATALOG, catalog.MO_PUBS)
+		if err != nil {
+			return err
+		}
+		defer keys.Vecs[0].Free(proc.Mp())
+		if err := lockop.LockSharedRowsForSnapshotRefresh(eng, proc, rel, rel.GetTableID(ctx),
+			keys, 0, *keys.Vecs[0].GetType(), catalog.System_Account); err != nil {
+			return err
+		}
+		if barrier, ok := eng.(engine.LogtailReadBarrier); ok {
+			frontier, err := barrier.AcquireLogtailReadBarrier(ctx)
+			if err != nil {
+				return err
+			}
+			if ws := proc.GetTxnOperator().GetWorkspace(); ws != nil {
+				if err := ws.AdvanceSnapshot(ctx, frontier); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	results, err := getResultSet(ctx, bh)
+	if err != nil {
+		return err
+	}
+	if !execResultArrayHasData(results) {
+		return moerr.NewInternalError(ctx, "schema evolution admission row is missing")
+	}
+	return nil
+}
+
+// lockAndRevalidatePublicationForAlter locks the target mo_pubs row and
+// re-reads it after the schema-evolution admission wait (which can advance the
+// RC snapshot). A concurrent DROP or ALTER during the wait must not leave
+// orphaned mo_subs grants or overwrite newer publication fields.
+func lockAndRevalidatePublicationForAlter(ctx context.Context, bh BackgroundExec, expected *pubsub.PubInfo) error {
+	accountId, err := defines.GetAccountId(ctx)
+	if err != nil {
+		return err
+	}
+	lockSQL := fmt.Sprintf(
+		"select pub_name from mo_catalog.mo_pubs where account_id = %d and pub_name = '%s' for update",
+		accountId, sanitizeSQLInput(expected.PubName),
+	)
+	bh.ClearExecResultSet()
+	if err = bh.Exec(defines.AttachAccountId(ctx, catalog.System_Account), lockSQL); err != nil {
+		return err
+	}
+	bh.ClearExecResultSet()
+
+	current, err := getPubInfo(ctx, bh, expected.PubName)
+	if err != nil {
+		return err
+	}
+	if current == nil {
+		return moerr.NewInternalErrorf(ctx, "publication '%s' does not exist", expected.PubName)
+	}
+	if current.DbName != expected.DbName ||
+		current.DbId != expected.DbId ||
+		current.TablesStr != expected.TablesStr ||
+		current.SubAccountsStr != expected.SubAccountsStr ||
+		current.Comment != expected.Comment {
+		return moerr.NewTxnNeedRetry(ctx)
+	}
+	return nil
+}
+
 func doAlterPublication(ctx context.Context, ses *Session, ap *tree.AlterPublication) (err error) {
 	start := time.Now()
 	defer func() {
@@ -572,7 +711,11 @@ func doAlterPublication(ctx context.Context, ses *Session, ap *tree.AlterPublica
 		dbType          string
 		sql             string
 	)
-	bh := ses.GetBackgroundExec(ctx, &BackgroundExecOption{forcePessimisticRC: true, internalExecution: true})
+	bh := ses.GetBackgroundExec(ctx, &BackgroundExecOption{
+		forcePessimisticRC: true,
+		internalExecution:  true,
+		txnUnlockWait:      publicationTxnUnlockWait,
+	})
 	defer bh.Close()
 
 	tenantInfo := ses.GetTenantInfo()
@@ -691,9 +834,51 @@ func doAlterPublication(ctx context.Context, ses *Session, ap *tree.AlterPublica
 		dbName = ap.DbName
 	}
 	databaseCtx := ctx
-	var dbId uint64
+	var (
+		dbId                     uint64
+		queryAlterSes            FeSession
+		queryAlterMeta           *plan.SubscriptionMeta
+		queryAlterDef            *pubsub.QueryPublicationDefinition
+		queryAlterPrePhysicalIDs map[string]uint64
+		queryAlterPreHealthy     bool
+	)
 	if pub.IsQuery() || pub.InvalidScope {
 		dbId = pub.DbId
+		if alterQueryPublicationNeedsSourceValidation(pub, ap, accountNamesStr, newSubAccounts, oldSubAccounts) {
+			if pub.InvalidScope {
+				return moerr.NewInvalidInputf(ctx, "publication %s is unavailable", pub.PubName)
+			}
+			queryAlterDef, err = pubsub.DecodeQueryPublication(pub.QueryDefinition)
+			if err != nil || queryAlterDef.Unavailable {
+				return moerr.NewInvalidInputf(ctx, "query publication result %s is unavailable", pub.PubName)
+			}
+			queryAlterSes = queryPublicationSessionFromExec(bh)
+			if queryAlterSes == nil {
+				return moerr.NewInternalError(ctx, "query publication binding requires a SQL transaction")
+			}
+			databaseCtx = defines.AttachAccountId(ctx, pub.PubAccountId)
+			if dbType, err = lockPublicationDatabase(databaseCtx, bh, dbName, dbId); err != nil {
+				return err
+			}
+			if !isUserDatabaseType(dbType, currentProtocolVersionForService(bh.Service())) {
+				return moerr.NewInternalErrorf(ctx, "database '%s' is not a user database", dbName)
+			}
+			queryAlterMeta = &plan.SubscriptionMeta{
+				Name:            pubName,
+				DbName:          dbName,
+				AccountId:       int32(pub.PubAccountId),
+				QueryDatabaseId: dbId,
+			}
+			if err = lockQueryPublicationSources(databaseCtx, bh, queryAlterMeta, queryAlterDef); err != nil {
+				return err
+			}
+			queryAlterPrePhysicalIDs, queryAlterPreHealthy, err = observeQueryPublicationSourcePhysicalIDs(
+				databaseCtx, queryAlterSes, queryAlterMeta, queryAlterDef,
+			)
+			if err != nil {
+				return err
+			}
+		}
 	} else if dbName != pubsub.TableAll {
 		if _, ok := sysDatabases[dbName]; ok {
 			return moerr.NewInternalErrorf(ctx, "Unknown database name '%s', not support publishing system database", dbName)
@@ -795,8 +980,23 @@ func doAlterPublication(ctx context.Context, ses *Session, ap *tree.AlterPublica
 		}
 	}
 
+	// ALTER also writes the source fields when it inherits them from the
+	// previous publication, so it uses the same admission lock as CREATE.
+	if err = lockPublicationSchemaEvolution(databaseCtx, bh); err != nil {
+		return err
+	}
 	if pub.ScopePersisted {
 		if err = lockPublicationForAlter(ctx, bh, pub); err != nil {
+			return err
+		}
+	} else if err = lockAndRevalidatePublicationForAlter(ctx, bh, pub); err != nil {
+		return err
+	}
+	if queryAlterDef != nil {
+		if err = verifyQueryPublicationForAlter(
+			databaseCtx, queryAlterSes, pub, queryAlterMeta, queryAlterDef,
+			queryAlterPrePhysicalIDs, queryAlterPreHealthy,
+		); err != nil {
 			return err
 		}
 	}

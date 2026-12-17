@@ -100,13 +100,17 @@ func TestAggExecPreAllocateFirstChunkReusesStandbySlice(t *testing.T) {
 	require.Equal(t, 1, exec.GetNumGroups())
 }
 
-func TestAggExecSaveIntermediateRejectsInvalidChunkBeforeWriting(t *testing.T) {
+func TestAggExecPartialColumnsRejectsInvalidChunkBeforeWriting(t *testing.T) {
+	mp := mpool.MustNewZero()
 	exec := &aggExec{state: make([]aggState, 1)}
+	exec.stateTypes = []types.Type{types.T_int64.ToType()}
 	for _, chunk := range []int{-1, 1} {
-		var output bytes.Buffer
-		require.Error(t, exec.SaveIntermediateResultOfChunk(chunk, &output))
-		require.Zero(t, output.Len())
+		vecs := newPartialVecs(exec, mp)
+		require.Error(t, exec.PartialColumns(chunk, vecs, mp))
+		require.Zero(t, vecs[0].Length())
+		freeVecs(vecs, mp)
 	}
+	require.Zero(t, mp.CurrNB())
 }
 
 func TestAggArgumentArenaGrowthFailureIsTransactional(t *testing.T) {

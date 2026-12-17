@@ -449,6 +449,12 @@ func remapDbInStmt(stmt tree.Statement, remap remapDbContext) bool {
 	case *tree.ShowFunctionOrProcedureStatus:
 		remapDbInOptionalComparisonExpr(s.Like, remap)
 		remapDbInWhere(s.Where, remap)
+	case *tree.ShowCreateRoutine:
+		if s.Name.Name.ExplicitSchema {
+			if target, ok := remap.lookup(string(s.Name.Name.SchemaName)); ok {
+				s.Name.Name.SchemaName = tree.Identifier(target)
+			}
+		}
 	case *tree.ShowAccounts:
 		remapDbInOptionalComparisonExpr(s.Like, remap)
 	case *tree.ShowPublications:
@@ -786,6 +792,8 @@ func remapDbInTableExpr(te tree.TableExpr, remap remapDbContext) {
 		remapDbInTableExpr(t.Right, remap)
 	case *tree.ParenTableExpr:
 		remapDbInTableExpr(t.Expr, remap)
+	case *tree.UnpivotTableExpr:
+		remapDbInTableExpr(t.Source, remap)
 	case *tree.Select:
 		remapDbInSelect(t, remap)
 	case *tree.ParenSelect:
@@ -1054,6 +1062,8 @@ func remapDbInExpr(expr tree.Expr, remap remapDbContext) {
 		remapDbInExpr(e.Expr, remap)
 	case *tree.VarExpr:
 		remapDbInExpr(e.Expr, remap)
+	case *tree.ValueOf:
+		remapDbInExpr(e.Call, remap)
 	case *tree.FuncExpr:
 		if name, ok := e.Func.FunctionReference.(*tree.UnresolvedName); ok {
 			if remap.collectFunctionName != nil {

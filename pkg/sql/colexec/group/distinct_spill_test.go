@@ -1941,7 +1941,7 @@ func buildGroupedDistinctPartial(
 	start int,
 	groups int,
 	argument int32,
-) *batch.Batch {
+) (*batch.Batch, *Group) {
 	t.Helper()
 	input := groupedDistinctHardAccountInputRange(
 		proc, start, groups, argument)
@@ -1958,7 +1958,7 @@ func buildGroupedDistinctPartial(
 	require.NoError(t, partial.Prepare(proc))
 	outputs := collectBatches(t, partial, proc)
 	require.Len(t, outputs, 1)
-	return cloneBatch(t, proc, outputs[0])
+	return cloneBatch(t, proc, outputs[0]), partial
 }
 
 func assertGroupedDistinctHardAccountResult(
@@ -2036,13 +2036,16 @@ func TestMergeGroupedDistinctSpillFinalizationCompletesWithinHardAccount(t *test
 	const partialGroups = 512
 	partials := make([]*batch.Batch, 0,
 		2*aggexec.AggBatchSize/partialGroups)
+	var producer *Group
 	for _, argument := range []int32{1, 2} {
 		for start := 0; start < aggexec.AggBatchSize; start += partialGroups {
-			partials = append(partials, buildGroupedDistinctPartial(
-				t, proc, start, partialGroups, argument))
+			var partial *batch.Batch
+			partial, producer = buildGroupedDistinctPartial(
+				t, proc, start, partialGroups, argument)
+			partials = append(partials, partial)
 		}
 	}
-	merge := newMergeGroupOp(
+	merge := newMergeGroupOf(producer,
 		[]aggexec.AggFuncExecExpression{countDistinctAgg(1)})
 	merge.SpillMem = 64 << 20
 	merge.AppendChild(colexec.NewMockOperator().WithBatchs(partials))
@@ -2118,16 +2121,19 @@ func TestMergeGroupedDistinctSpillMultiChunkDrainCompletesWithinHardAccount(t *t
 	const chunks = 3
 	const groups = 2*aggexec.AggBatchSize + 1
 	partials := make([]*batch.Batch, 0, chunks)
+	var producer *Group
 	for chunk := range chunks {
-		partials = append(partials, buildGroupedDistinctPartial(
+		var partial *batch.Batch
+		partial, producer = buildGroupedDistinctPartial(
 			t,
 			proc,
 			chunk*aggexec.AggBatchSize,
 			min(aggexec.AggBatchSize, groups-chunk*aggexec.AggBatchSize),
 			1,
-		))
+		)
+		partials = append(partials, partial)
 	}
-	merge := newMergeGroupOp(
+	merge := newMergeGroupOf(producer,
 		[]aggexec.AggFuncExecExpression{countDistinctAgg(1)})
 	merge.SpillMem = 64 << 20
 	merge.AppendChild(colexec.NewMockOperator().WithBatchs(partials))

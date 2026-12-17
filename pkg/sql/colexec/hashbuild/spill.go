@@ -219,6 +219,29 @@ func (ctr *container) getSpillFS(proc *process.Process) (fileservice.MutableFile
 	return fs, nil
 }
 
+// spillWriteWindow sizes optional cache grants once per build. Across all
+// buckets keep the existing quarter-query ceiling and, in auto mode, use
+// at most a quarter of this worker's spill allowance. A hard refusal without
+// a share leaves only the default window.
+func (ctr *container) spillWriteWindow() uint64 {
+	const (
+		maxWindow = 4 << 20
+		divisor   = 4 * spillNumBuckets
+	)
+	if ctr.hashmapBuilder.budget.Cap()/divisor < maxWindow {
+		return 0
+	}
+	window := uint64(maxWindow)
+	if ctr.autoSpill {
+		limit := ctr.autoSpillLimitAtTrigger / divisor
+		// Halving keeps both writeback batches page aligned.
+		for window > limit && window > spillio.DefaultWriteCacheBytes {
+			window /= 2
+		}
+	}
+	return window
+}
+
 // ensureSpillFile opens one named bucket only for the current physical write.
 // closeSpillFile must follow before another bucket is opened.
 func (ctr *container) ensureSpillFile(proc *process.Process, files []*os.File, bucket int) (*os.File, error) {
@@ -240,7 +263,7 @@ func (ctr *container) ensureSpillFile(proc *process.Process, files []*os.File, b
 		return nil, process.ErrExecutionResourceInvalid
 	}
 	if ctr.spillBundle == nil {
-		ctr.spillBundle = &spillFileBundle{}
+		ctr.spillBundle = &spillFileBundle{writeWindow: ctr.spillWriteWindow()}
 	}
 	f, err := ctr.spillBundle.openFile(
 		proc.Ctx,

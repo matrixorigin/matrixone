@@ -17,4 +17,16 @@ select mo_table_col_min('decimal_extrema_33205', 'extrema', 'b'), mo_table_col_m
 create table decimal_extrema_33205.never_inserted(a int, d64 decimal(10,3), b int, d128 decimal(19,4), c int, dzero decimal(6,0));
 select mo_table_col_min('decimal_extrema_33205', 'never_inserted', 'd128'), mo_table_col_max('decimal_extrema_33205', 'never_inserted', 'd128');
 select mo_table_col_max('decimal_extrema_33205', 'extrema', 'absent');
+prepare decimal_extrema_reuse from 'select min(d64) as lo, max(d64) as hi, count(*) as n from decimal_extrema_33205.extrema';
+prepare decimal_extrema_count from 'select count(*) as n from decimal_extrema_33205.extrema';
+execute decimal_extrema_reuse;
+execute decimal_extrema_count;
+delete from decimal_extrema_33205.extrema where a in (1, 2, 3);
+execute decimal_extrema_reuse;
+execute decimal_extrema_count;
+insert into decimal_extrema_33205.extrema values(4, 8.875, 40, 8.8750, 400, 8);
+execute decimal_extrema_reuse;
+execute decimal_extrema_count;
+deallocate prepare decimal_extrema_reuse;
+deallocate prepare decimal_extrema_count;
 drop database decimal_extrema_33205;

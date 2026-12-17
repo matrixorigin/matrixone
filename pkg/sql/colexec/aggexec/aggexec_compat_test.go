@@ -98,14 +98,10 @@ func TestCanonicalDistinctSpillRestorePreservesMembershipKey(t *testing.T) {
 			require.NoError(t, source.GroupGrow(1))
 			require.NoError(t, source.BatchFill(
 				0, []uint64{1}, values))
-			var canonical bytes.Buffer
-			require.NoError(t, source.SaveIntermediateResultOfChunk(0, &canonical))
-
 			// Cross a canonical partial-result boundary before creating the
 			// private spill record. This is the sequence used by distributed
 			// aggregate recovery, not just an in-memory spill of the producer.
-			require.NoError(t, decoded.UnmarshalFromReader(
-				bytes.NewReader(canonical.Bytes()), mp))
+			transferPartial(t, source, 0, decoded, mp)
 			var spill bytes.Buffer
 			require.NoError(t, decoded.SaveSpillIntermediateRows(
 				0, []int64{0}, &spill))

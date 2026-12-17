@@ -432,6 +432,13 @@ func (opts Options) ExtraTxnOptions() []client.TxnOption {
 	return opts.txnOpts
 }
 
+// WithBoundedTxnUnlock bounds the wait for lock release after the owned
+// transaction has reached its outcome.
+func (opts Options) WithBoundedTxnUnlock(wait time.Duration) Options {
+	opts.txnOpts = append(opts.txnOpts, client.WithBoundedTxnUnlock(wait))
+	return opts
+}
+
 // WithAuthorizationSnapshot borrows a live statement admission for an
 // independent read-only SI transaction. ExecTxn retains transaction cleanup;
 // the statement owner, not the executor, ends the admission.

@@ -61,6 +61,9 @@ type StarlarkRoutineBody struct {
 	DefinitionSchemaVersion int    `json:"definition_schema_version"`
 	Handler                 string `json:"handler"`
 	Source                  string `json:"source"`
+	// Returns lists the values of a function declared RETURNS (t1, ..., tN),
+	// in order; it is empty for a function that returns one value.
+	Returns []ReturnValue `json:"returns,omitempty"`
 }
 
 func NewStarlarkRoutineBody(handler, source string) StarlarkRoutineBody {
@@ -87,7 +90,7 @@ func (body StarlarkRoutineBody) Validate() error {
 	if !utf8.ValidString(body.Source) {
 		return udferr.Newf("Starlark function body is not valid UTF-8")
 	}
-	return nil
+	return validateReturnValues(body.Returns, StarlarkTypeSupported, "Starlark")
 }
 
 func isStarlarkIdentifier(name string) bool {
@@ -557,21 +560,83 @@ func newOpStarlarkUdf() *opStarlarkUdf {
 
 func (op *opStarlarkUdf) eval(params []*vector.Vector, result vector.FunctionResultWrapper,
 	proc *process.Process, length int) error {
-	ctx := proc.Ctx
-	if len(params) < 2 || !params[0].IsConst() || params[0].IsConstNull() {
-		return moerr.NewInternalError(ctx, "Starlark function call has no constant body")
+	if err := op.prepare(proc.Ctx, params); err != nil {
+		return err
 	}
-	args := params[2:]
-	if op.routine == nil {
-		raw, _ := vector.GenerateFunctionStrParameter(params[0]).GetStrValue(0)
-		body, err := DecodeStarlarkRoutineBody(string(raw))
+	write, err := newStarlarkResultWriter(proc.Ctx, op.routine.handler, result)
+	if err != nil {
+		return err
+	}
+	return op.run(proc.Ctx, params[2:], length, write)
+}
+
+// evalMulti runs a function declared RETURNS (t1, ..., tN): each call returns
+// a tuple or list of N values, value i going to results[i].
+func (op *opStarlarkUdf) evalMulti(params []*vector.Vector, results []vector.FunctionResultWrapper,
+	proc *process.Process, length int) error {
+	ctx := proc.Ctx
+	if err := op.prepare(ctx, params); err != nil {
+		return err
+	}
+	handler := op.routine.handler
+	writes := make([]starlarkResultWriter, len(results))
+	for i, result := range results {
+		write, err := newStarlarkResultWriter(ctx, handler, result)
 		if err != nil {
 			return err
 		}
-		if op.routine, err = compileStarlarkRoutine(ctx, body, len(args)); err != nil {
-			return err
-		}
+		writes[i] = write
 	}
+	return op.run(ctx, params[2:], length, func(value starlark.Value) error {
+		if value == starlark.None {
+			// None is a row whose values are all NULL.
+			for _, write := range writes {
+				if err := write(starlark.None); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+		var values starlark.Indexable
+		switch v := value.(type) {
+		case starlark.Tuple:
+			values = v
+		case *starlark.List:
+			values = v
+		default:
+			return moerr.NewInvalidInputf(ctx, "Starlark function %s returned %s, expected a tuple of %d values", handler, value.Type(), len(writes))
+		}
+		if values.Len() != len(writes) {
+			return moerr.NewInvalidInputf(ctx, "Starlark function %s returned %d values, expected %d", handler, values.Len(), len(writes))
+		}
+		for i, write := range writes {
+			if err := write(values.Index(i)); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// prepare compiles the routine of the call's constant body, on the first batch.
+func (op *opStarlarkUdf) prepare(ctx context.Context, params []*vector.Vector) error {
+	if len(params) < 2 || !params[0].IsConst() || params[0].IsConstNull() {
+		return moerr.NewInternalError(ctx, "Starlark function call has no constant body")
+	}
+	if op.routine != nil {
+		return nil
+	}
+	raw, _ := vector.GenerateFunctionStrParameter(params[0]).GetStrValue(0)
+	body, err := DecodeStarlarkRoutineBody(string(raw))
+	if err != nil {
+		return err
+	}
+	op.routine, err = compileStarlarkRoutine(ctx, body, len(params)-2)
+	return err
+}
+
+// run calls the handler once per row of args and hands each result to emit.
+func (op *opStarlarkUdf) run(ctx context.Context, args []*vector.Vector, length int, emit starlarkResultWriter) error {
 	readers := make([]starlarkArgReader, len(args))
 	for i, arg := range args {
 		reader, err := newStarlarkArgReader(arg)
@@ -580,11 +645,7 @@ func (op *opStarlarkUdf) eval(params []*vector.Vector, result vector.FunctionRes
 		}
 		readers[i] = reader
 	}
-	write, err := newStarlarkResultWriter(ctx, op.routine.handler, result)
-	if err != nil {
-		return err
-	}
-	_, err = runStarlark(ctx, func(thread *starlark.Thread) (struct{}, error) {
+	_, err := runStarlark(ctx, func(thread *starlark.Thread) (struct{}, error) {
 		for row := uint64(0); row < uint64(length); row++ {
 			// A fresh tuple per row: a *args handler receives part of it.
 			tuple := make(starlark.Tuple, len(readers))
@@ -595,7 +656,7 @@ func (op *opStarlarkUdf) eval(params []*vector.Vector, result vector.FunctionRes
 			if err != nil {
 				return struct{}{}, starlarkError(ctx, op.routine.handler, err)
 			}
-			if err = write(value); err != nil {
+			if err = emit(value); err != nil {
 				return struct{}{}, err
 			}
 		}

@@ -1,0 +1,188 @@
+drop database if exists udf_multi_value;
+create database udf_multi_value;
+use udf_multi_value;
+create table t (a int, b varchar(10));
+insert into t values (1, 'x'), (2, 'yy'), (null, 'zzz'), (4, null);
+create function sl_pair(x int, s varchar(10)) returns (total bigint, label varchar(20)) language starlark as 'def sl_pair(x, s): return None if x == None else [x * 2, (s or "") + "!"]' handler 'sl_pair';
+select a, b, sl_pair(a, b).total, sl_pair(a, b).2, sl_pair(a, b).LABEL from t order by a;
+➤ a[4,32,0]  ¦  b[12,10,0]  ¦  sl_pair(a, b).total[-5,64,0]  ¦  sl_pair(a, b).2[12,20,0]  ¦  sl_pair(a, b).label[12,20,0]  𝄀
+null  ¦  zzz  ¦  null  ¦  null  ¦  null  𝄀
+1  ¦  x  ¦  2  ¦  x!  ¦  x!  𝄀
+2  ¦  yy  ¦  4  ¦  yy!  ¦  yy!  𝄀
+4  ¦  null  ¦  8  ¦  !  ¦  !
+select sl_pair(3, 'q'). 1 as spaced;
+➤ spaced[-5,64,0]  𝄀
+6
+select sl_pair(3, 'q') .2 as spaced_label;
+SQL parser error: You have an error in your SQL syntax; check the manual that corresponds to your MatrixOne server version for the right syntax to use. syntax error: a value index is a dot followed by digits at line 1 column 25 near " .2 as spaced_label;";
+select a from t where sl_pair(a, b).1 > 2 order by a;
+➤ a[4,32,0]  𝄀
+2  𝄀
+4
+select sl_pair(a, b).total % 4 as k, count(*) from t group by sl_pair(a, b).total % 4 order by k;
+➤ k[-5,64,0]  ¦  count(*)[-5,64,0]  𝄀
+null  ¦  1  𝄀
+0  ¦  2  𝄀
+2  ¦  1
+create function num_name(x int) returns (lo int, `1` int) language starlark as 'def main(x): return (x, None if x == None else x + 100)' handler 'main';
+select num_name(a).1 as pos, num_name(a).`1` as named from t group by num_name(a).1, num_name(a).`1` order by pos;
+➤ pos[4,32,0]  ¦  named[4,32,0]  𝄀
+null  ¦  null  𝄀
+1  ¦  101  𝄀
+2  ¦  102  𝄀
+4  ¦  104
+create function jq_pair(x int) returns (bigint, varchar(10)) language jq as '[$x + 1, ($x | tostring)]';
+select a, jq_pair(a).1, jq_pair(a).2 from t where a is not null order by a;
+➤ a[4,32,0]  ¦  jq_pair(a).1[-5,64,0]  ¦  jq_pair(a).2[12,10,0]  𝄀
+1  ¦  2  ¦  1  𝄀
+2  ¦  3  ¦  2  𝄀
+4  ¦  5  ¦  4
+create function sql_row(x int, s varchar(10)) returns (dbl bigint, msg varchar(20), half double) language sql as 'select $1 * 2, concat($2, "!"), $1 / 2';
+select a, sql_row(a, b).dbl, sql_row(a, b).msg, sql_row(a, b).3 from t order by a;
+➤ a[4,32,0]  ¦  sql_row(a, b).dbl[-5,12,0]  ¦  sql_row(a, b).msg[12,20,0]  ¦  sql_row(a, b).3[8,53,31]  𝄀
+null  ¦  null  ¦  zzz!  ¦  null  𝄀
+1  ¦  2  ¦  x!  ¦  0.5  𝄀
+2  ¦  4  ¦  yy!  ¦  1.0  𝄀
+4  ¦  8  ¦  null  ¦  2.0
+create function sql_query(x int) returns (n bigint, c bigint) language sql as 'select $1, count(*) from t where a <= $1';
+select a, sql_query(a).n, sql_query(a).c from t order by a;
+➤ a[4,32,0]  ¦  sql_query(a).n[-5,64,0]  ¦  sql_query(a).c[-5,64,0]  𝄀
+null  ¦  null  ¦  0  𝄀
+1  ¦  1  ¦  1  𝄀
+2  ¦  2  ¦  2  𝄀
+4  ¦  4  ¦  3
+select sl_pair(1, 'a');
+invalid input: sl_pair returns 2 values; use sl_pair(...).k to pick one or sl_pair(...).* to spread them
+select sl_pair(1, 'a').3;
+invalid input: sl_pair returns 2 values; value 3 does not exist
+select sl_pair(1, 'a').0;
+invalid input: sl_pair returns 2 values; value 0 does not exist
+select sl_pair(1, 'a').sum;
+invalid input: sl_pair has no value named sum; its values are total, label
+select jq_pair(1).total;
+invalid input: jq_pair does not name its values; use jq_pair(...).k with k from 1 to 2
+select abs(1).1;
+invalid input: abs(1) returns one value; abs(1).1 picks one of several
+create function single(x int) returns int language starlark as 'def single(x): return x' handler 'single';
+select single(1).1;
+invalid input: single returns one value; .1 picks one of several
+create function bad_len(x int) returns (bigint, bigint) language starlark as 'def bad_len(x): return (x,)' handler 'bad_len';
+select bad_len(1).1;
+invalid input: Starlark function bad_len returned 1 values, expected 2
+create function bad_type(x int) returns (bigint, bigint) language starlark as 'def bad_type(x): return (x, "no")' handler 'bad_type';
+select bad_type(1).1;
+invalid input: Starlark function bad_type returned string, expected BIGINT
+create function jq_bad(x int) returns (bigint, bigint) language jq as '$x';
+select jq_bad(1).1;
+invalid input: jq function returned number, expected an array of 2 values
+create function sql_bad(x int) returns (bigint, bigint) language sql as '$1 + 1';
+select sql_bad(1).1;
+invalid input: sql_bad returns 2 values; its body must be select e1, ..., e2
+create function sql_bad2(x int) returns (bigint, bigint) language sql as 'select * from t';
+select sql_bad2(1).1;
+invalid input: sql_bad2 returns 2 values; its body must be select e1, ..., e2
+create function dup(x int) returns (v int, V int) language sql as 'select $1, $1';
+SQL parser error: You have an error in your SQL syntax; check the manual that corresponds to your MatrixOne server version for the right syntax to use. SQL syntax error: RETURNS (...) names v twice at line 1 column 49 near ") language sql as 'select $1, $1';";
+create function mixed(x int) returns (v int, int) language sql as 'select $1, $1';
+SQL parser error: You have an error in your SQL syntax; check the manual that corresponds to your MatrixOne server version for the right syntax to use. SQL syntax error: RETURNS (...) must name every value or none at line 1 column 49 near ") language sql as 'select $1, $1';";
+create function one(x int) returns (int) language sql as 'select $1';
+SQL parser error: You have an error in your SQL syntax; check the manual that corresponds to your MatrixOne server version for the right syntax to use. SQL syntax error: RETURNS (...) needs at least two values at line 1 column 40 near ") language sql as 'select $1';";
+select f(1).1e3;
+SQL parser error: You have an error in your SQL syntax; check the manual that corresponds to your MatrixOne server version for the right syntax to use. syntax error: a value index is a dot followed by digits at line 1 column 15 near ".1e3;";
+select f(1).5.2;
+SQL parser error: You have an error in your SQL syntax; check the manual that corresponds to your MatrixOne server version for the right syntax to use. syntax error at line 1 column 15 near ".2;";
+create view v as select a, sl_pair(a, b).label as l, sql_row(a, b).2 as m from t;
+show create view v;
+➤ View[12,1,0]  ¦  Create View[12,81,0]  ¦  character_set_client[12,7,0]  ¦  collation_connection[12,18,0]  𝄀
+v  ¦  create view v as select a, sl_pair(a, b).label as l, sql_row(a, b).2 as m from t;  ¦  utf8mb4  ¦  utf8mb4_general_ci
+select * from v order by a;
+➤ a[4,32,0]  ¦  l[12,20,0]  ¦  m[12,20,0]  𝄀
+null  ¦  null  ¦  zzz!  𝄀
+1  ¦  x!  ¦  x!  𝄀
+2  ¦  yy!  ¦  yy!  𝄀
+4  ¦  !  ¦  null
+prepare s1 from 'select sl_pair(a, b).total from t order by a';
+execute s1;
+➤ sl_pair(a, b).total[-5,64,0]  𝄀
+null  𝄀
+2  𝄀
+4  𝄀
+8
+execute s1;
+➤ sl_pair(a, b).total[-5,64,0]  𝄀
+null  𝄀
+2  𝄀
+4  𝄀
+8
+prepare s2 from 'select jq_pair(a).2 from t where a is not null order by a';
+execute s2;
+➤ jq_pair(a).2[12,10,0]  𝄀
+1  𝄀
+2  𝄀
+4
+execute s2;
+➤ jq_pair(a).2[12,10,0]  𝄀
+1  𝄀
+2  𝄀
+4
+deallocate prepare s2;
+explain verbose select jq_pair(a).2 from t;
+-- @regex("Output: __mo_jq_udf[(].*[)][.]2 ", true)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project[1] (cost=4.00 outcnt=4.00 selectivity=1.0000 dop=0 blockNum=1 rowsize=100.00)  𝄀
+  Output: __mo_jq_udf('{"definition_schema_version":1,"source":"[$x + 1, ($x | tostring)]","arg_names":["x"],"returns":[{"oid":23,"width":64,"scale":-1},{"oid":61,"width":10,"charset":3}]}', cast((null) AS VARCHAR), t.a).2  𝄀
+  ->  Table Scan[0] on udf_multi_value.t (cost=4.00 outcnt=4.00 selectivity=1.0000 dop=0 blockNum=1 rowsize=33.60)  𝄀
+        Output: t.a  𝄀
+        Table: 't' (0:'a') shuffle: hash(__mo_fake_pk_col)
+create or replace function sl_pair(x int, s varchar(10)) returns (sum bigint, label varchar(20)) language starlark as 'def sl_pair(x, s): return (x, s)' handler 'sl_pair';
+execute s1;
+invalid input: sl_pair has no value named total; its values are sum, label
+select * from v order by a;
+➤ a[4,32,0]  ¦  l[12,20,0]  ¦  m[12,20,0]  𝄀
+null  ¦  zzz  ¦  zzz!  𝄀
+1  ¦  x  ¦  x!  𝄀
+2  ¦  yy  ¦  yy!  𝄀
+4  ¦  null  ¦  null
+deallocate prepare s1;
+select name, rettype from mo_catalog.mo_user_defined_function where db = 'udf_multi_value' and name in ('sl_pair', 'jq_pair', 'sql_row', 'sql_query') order by name;
+➤ name[12,100,0]  ¦  rettype[12,20,0]  𝄀
+jq_pair  ¦  TUPLE(2)  𝄀
+sl_pair  ¦  TUPLE(2)  𝄀
+sql_query  ¦  TUPLE(2)  𝄀
+sql_row  ¦  TUPLE(3)
+drop view v;
+drop database if exists udf_multi_value_clone;
+create database udf_multi_value_clone clone udf_multi_value;
+use udf_multi_value_clone;
+select sl_pair(3, 'z').sum, jq_pair(3).2, sql_row(3, 'z').msg, sql_query(2).c;
+➤ sl_pair(3, z).sum[-5,64,0]  ¦  jq_pair(3).2[12,10,0]  ¦  sql_row(3, z).msg[12,20,0]  ¦  sql_query(2).c[-5,64,0]  𝄀
+3  ¦  3  ¦  z!  ¦  2
+drop database udf_multi_value_clone;
+drop snapshot if exists udf_multi_value_snapshot;
+drop account if exists udf_multi_value_target;
+drop account if exists udf_multi_value_source;
+create account udf_multi_value_source admin_name = 'udf_admin' identified by '111';
+create account udf_multi_value_target admin_name = 'udf_admin' identified by '111';
+create database udf_restore;
+use udf_restore;
+create function r_pair(x int) returns (lo int, hi int) language starlark as 'def r_pair(x): return (x - 1, x + 1)' handler 'r_pair';
+create function r_sql(x int) returns (lo int, hi int) language sql as 'select $1 - 10, $1 + 10';
+create function r_jq(x int) returns (int, int) language jq as '[$x, $x]';
+select r_pair(5).hi, r_sql(5).lo, r_jq(5).2;
+➤ r_pair(5).hi[4,32,0]  ¦  r_sql(5).lo[4,32,0]  ¦  r_jq(5).2[4,32,0]  𝄀
+6  ¦  -5  ¦  5
+create snapshot udf_multi_value_snapshot for account udf_multi_value_source;
+use udf_restore;
+create or replace function r_pair(x int) returns (lo int, hi int) language starlark as 'def r_pair(x): return (x - 100, x + 100)' handler 'r_pair';
+select r_pair(5).hi as source_value;
+➤ source_value[4,32,0]  𝄀
+105
+restore account udf_multi_value_source{snapshot="udf_multi_value_snapshot"} to account udf_multi_value_target;
+use udf_restore;
+select r_pair(5).hi, r_pair(5).lo, r_sql(5).hi, r_jq(5).1;
+➤ r_pair(5).hi[4,32,0]  ¦  r_pair(5).lo[4,32,0]  ¦  r_sql(5).hi[4,32,0]  ¦  r_jq(5).1[4,32,0]  𝄀
+6  ¦  4  ¦  15  ¦  5
+drop snapshot udf_multi_value_snapshot;
+drop account udf_multi_value_target;
+drop account udf_multi_value_source;
+drop database udf_multi_value;

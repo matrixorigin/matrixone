@@ -40,6 +40,8 @@ func printExpressionExecutor(buffer *bytes.Buffer, executor ExpressionExecutor, 
 		return printExpressionExecutor(buffer, memo.executor, prefix, isTail, isRoot)
 	case *memoExpressionExecutor:
 		return printExpressionExecutor(buffer, memo.state.executor, prefix, isTail, isRoot)
+	case *valuePickExecutor:
+		return printExpressionExecutor(buffer, memo.state.leader, prefix, isTail, isRoot)
 	}
 	var newPrefix string
 	var err error
