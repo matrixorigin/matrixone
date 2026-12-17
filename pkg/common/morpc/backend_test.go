@@ -2803,6 +2803,63 @@ func TestBackendInitialDialBudget(t *testing.T) {
 	}
 }
 
+type slowDialFactory struct {
+	t        *testing.T
+	dialTime time.Duration
+	budgets  [][]time.Duration
+}
+
+func (f *slowDialFactory) Create(_ string, opts ...BackendOption) (Backend, error) {
+	opts = append([]BackendOption{WithBackendInitialDialTimeout(2 * time.Second)}, opts...)
+	rb, conn, _ := newConnectTimeoutTestBackend(f.t, 0, 0, opts...)
+	conn.dialTime = f.dialTime
+	err := rb.resetConn(initialConnect)
+	f.budgets = append(f.budgets, conn.connectTimeouts())
+	if err != nil {
+		return nil, err
+	}
+	return &testBackend{activeTime: time.Now()}, nil
+}
+
+func TestBackendInitialDialRecoveryAfterTimeout(t *testing.T) {
+	factory := &slowDialFactory{t: t, dialTime: 4 * time.Second}
+	rpc, err := NewClient(t.Name(), factory, WithClientDisableCircuitBreaker())
+	require.NoError(t, err)
+	defer func() { require.NoError(t, rpc.Close()) }()
+	c := rpc.(*client)
+	split := []time.Duration{2 * time.Second, 2800 * time.Millisecond}
+	full := []time.Duration{5 * time.Second}
+	create := func(remote string, want []time.Duration, timeout bool) Backend {
+		t.Helper()
+		before := len(factory.budgets)
+		b, err := c.createBackendWithBookkeeping(remote, false)
+		require.Len(t, factory.budgets, before+1)
+		require.Equal(t, want, factory.budgets[before])
+		if timeout {
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrRPCTimeout), err)
+			require.Nil(t, b)
+		} else {
+			require.NoError(t, err)
+			require.NotNil(t, b)
+		}
+		return b
+	}
+
+	// Each attempt needs 4s. Repeating the split on every replacement
+	// would prevent an unlock from ever reaching this owner.
+	create("owner", split, true)
+	create("other", split, true)
+	b := create("owner", full, false)
+	c.retireBackend("owner", b)
+	create("owner", split, true)
+	factory.dialTime = 6 * time.Second
+	create("owner", full, true)
+	factory.dialTime = 4 * time.Second
+	create("owner", full, false)
+	require.NoError(t, c.CloseBackendFor("other"))
+	create("other", split, true)
+}
+
 func TestBackendInitialDialFailureLogs(t *testing.T) {
 	core, logs := observer.New(zap.ErrorLevel)
 	rb, _, _ := newConnectTimeoutTestBackend(t, 0, 2,
