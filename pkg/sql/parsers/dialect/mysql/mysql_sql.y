@@ -1611,31 +1611,31 @@ snapshot_object_opt:
         }
         $$ = tree.ObjectInfo{
             SLevel: spLevel,
-            ObjName: tree.Identifier($2.Compare()),
+            ObjName: tree.Identifier(yylex.(*Lexer).GetDbOrTblNameCStr($2.Origin()).Compare()),
         }
     }
 |   TABLE ident ident
     {
-        spLevel := tree.SnapshotLevelType{
-            Level: tree.SNAPSHOTLEVELTABLE,
-        }
+        dbName := yylex.(*Lexer).GetDbOrTblNameCStr($2.Origin()).Compare()
+        tableName := yylex.(*Lexer).GetDbOrTblNameCStr($3.Origin()).Compare()
+        spLevel := tree.SnapshotLevelType{Level: tree.SNAPSHOTLEVELTABLE}
         $$ = tree.ObjectInfo{
             SLevel: spLevel,
-            ObjName: tree.Identifier($2.Compare() + "." + $3.Compare()),
-            DatabaseName: tree.Identifier($2.Compare()),
-            TableName: tree.Identifier($3.Compare()),
+            ObjName: tree.Identifier(dbName + "." + tableName),
+            DatabaseName: tree.Identifier(dbName),
+            TableName: tree.Identifier(tableName),
         }
     }
 |   TABLE ident ident FROM ident PUBLICATION ident
     {
-        spLevel := tree.SnapshotLevelType{
-            Level: tree.SNAPSHOTLEVELTABLE,
-        }
+        dbName := yylex.(*Lexer).GetDbOrTblNameCStr($2.Origin()).Compare()
+        tableName := yylex.(*Lexer).GetDbOrTblNameCStr($3.Origin()).Compare()
+        spLevel := tree.SnapshotLevelType{Level: tree.SNAPSHOTLEVELTABLE}
         $$ = tree.ObjectInfo{
             SLevel: spLevel,
-            ObjName: tree.Identifier($2.Compare() + "." + $3.Compare()),
-            DatabaseName: tree.Identifier($2.Compare()),
-            TableName: tree.Identifier($3.Compare()),
+            ObjName: tree.Identifier(dbName + "." + tableName),
+            DatabaseName: tree.Identifier(dbName),
+            TableName: tree.Identifier(tableName),
             AccountName: tree.Identifier($5.Compare()),
             PubName: tree.Identifier($7.Compare()),
         }
@@ -1647,7 +1647,7 @@ snapshot_object_opt:
         }
         $$ = tree.ObjectInfo{
             SLevel: spLevel,
-            ObjName: tree.Identifier($2.Compare()),
+            ObjName: tree.Identifier(yylex.(*Lexer).GetDbOrTblNameCStr($2.Origin()).Compare()),
             AccountName: tree.Identifier($4.Compare()),
             PubName: tree.Identifier($6.Compare()),
         }
@@ -1705,7 +1705,7 @@ create_pitr_stmt:
             IfNotExists: $3,
             Name: tree.Identifier($4.Compare()),
             Level: tree.PITRLEVELDATABASE,
-            DatabaseName: tree.Identifier($7.Compare()),
+            DatabaseName: tree.Identifier(yylex.(*Lexer).GetDbOrTblNameCStr($7.Origin()).Compare()),
             PitrValue: $9,
             PitrUnit: $10,
             Internal: $11,
@@ -1717,8 +1717,8 @@ create_pitr_stmt:
             IfNotExists: $3,
             Name: tree.Identifier($4.Compare()),
             Level: tree.PITRLEVELTABLE,
-            DatabaseName: tree.Identifier($7.Compare()),
-            TableName: tree.Identifier($8.Compare()),
+            DatabaseName: tree.Identifier(yylex.(*Lexer).GetDbOrTblNameCStr($7.Origin()).Compare()),
+            TableName: tree.Identifier(yylex.(*Lexer).GetDbOrTblNameCStr($8.Origin()).Compare()),
             PitrValue: $10,
             PitrUnit: $11,
             Internal: $12,
@@ -1741,8 +1741,8 @@ create_pitr_stmt:
             IfNotExists: $3,
             Name: tree.Identifier($4.Compare()),
             Level: tree.PITRLEVELTABLE,
-            DatabaseName: tree.Identifier($7.Compare()),
-            TableName: tree.Identifier($9.Compare()),
+            DatabaseName: tree.Identifier(yylex.(*Lexer).GetDbOrTblNameCStr($7.Origin()).Compare()),
+            TableName: tree.Identifier(yylex.(*Lexer).GetDbOrTblNameCStr($9.Origin()).Compare()),
             PitrValue: $11,
             PitrUnit: $12,
             Internal: $13,
@@ -1868,13 +1868,13 @@ snapshot_restore_stmt:
 restore_db_scope:
     ident
     {
-        $$ = tree.IdentifierList{tree.Identifier($1.Compare())}
+        $$ = tree.IdentifierList{tree.Identifier(yylex.(*Lexer).GetDbOrTblNameCStr($1.Origin()).Compare())}
     }
 |   ident '.' ident
     {
         $$ = tree.IdentifierList{
             tree.Identifier($1.Compare()),
-            tree.Identifier($3.Compare()),
+            tree.Identifier(yylex.(*Lexer).GetDbOrTblNameCStr($3.Origin()).Compare()),
         }
     }
 
@@ -1882,16 +1882,16 @@ restore_table_scope:
     ident '.' ident
     {
         $$ = tree.IdentifierList{
-            tree.Identifier($1.Compare()),
-            tree.Identifier($3.Compare()),
+            tree.Identifier(yylex.(*Lexer).GetDbOrTblNameCStr($1.Origin()).Compare()),
+            tree.Identifier(yylex.(*Lexer).GetDbOrTblNameCStr($3.Origin()).Compare()),
         }
     }
 |   ident '.' ident '.' ident
     {
         $$ = tree.IdentifierList{
             tree.Identifier($1.Compare()),
-            tree.Identifier($3.Compare()),
-            tree.Identifier($5.Compare()),
+            tree.Identifier(yylex.(*Lexer).GetDbOrTblNameCStr($3.Origin()).Compare()),
+            tree.Identifier(yylex.(*Lexer).GetDbOrTblNameCStr($5.Origin()).Compare()),
         }
     }
 
@@ -1937,7 +1937,7 @@ restore_pitr_stmt:
    {
        $$ = &tree.RestorePitr{
             Level: tree.RESTORELEVELDATABASE,
-            DatabaseName: tree.Identifier($3.Compare()),
+            DatabaseName: tree.Identifier(yylex.(*Lexer).GetDbOrTblNameCStr($3.Origin()).Compare()),
             Name: tree.Identifier($6.Compare()),
             TimeStamp: $7,
        }
@@ -1947,7 +1947,7 @@ restore_pitr_stmt:
        $$ = &tree.RestorePitr{
             Level: tree.RESTORELEVELDATABASE,
             AccountName: tree.Identifier($3.Compare()),
-            DatabaseName: tree.Identifier($5.Compare()),
+            DatabaseName: tree.Identifier(yylex.(*Lexer).GetDbOrTblNameCStr($5.Origin()).Compare()),
             Name: tree.Identifier($8.Compare()),
             TimeStamp: $9,
        }
@@ -1956,8 +1956,8 @@ restore_pitr_stmt:
    {
       $$ = &tree.RestorePitr{
             Level: tree.RESTORELEVELTABLE,
-            DatabaseName: tree.Identifier($3.Compare()),
-            TableName: tree.Identifier($5.Compare()),
+            DatabaseName: tree.Identifier(yylex.(*Lexer).GetDbOrTblNameCStr($3.Origin()).Compare()),
+            TableName: tree.Identifier(yylex.(*Lexer).GetDbOrTblNameCStr($5.Origin()).Compare()),
             Name: tree.Identifier($8.Compare()),
             TimeStamp: $9,
        }
@@ -1967,8 +1967,8 @@ restore_pitr_stmt:
       $$ = &tree.RestorePitr{
             Level: tree.RESTORELEVELTABLE,
             AccountName: tree.Identifier($3.Compare()),
-            DatabaseName: tree.Identifier($5.Compare()),
-            TableName: tree.Identifier($7.Compare()),
+            DatabaseName: tree.Identifier(yylex.(*Lexer).GetDbOrTblNameCStr($5.Origin()).Compare()),
+            TableName: tree.Identifier(yylex.(*Lexer).GetDbOrTblNameCStr($7.Origin()).Compare()),
             Name: tree.Identifier($10.Compare()),
             TimeStamp: $11,
        }
@@ -5670,15 +5670,15 @@ show_recovery_window_stmt:
     {
         $$ = &tree.ShowRecoveryWindow{
             Level: tree.RECOVERYWINDOWLEVELDATABASE,
-            DatabaseName: tree.Identifier($5.Compare()),
+            DatabaseName: tree.Identifier(yylex.(*Lexer).GetDbOrTblNameCStr($5.Origin()).Compare()),
         }
     }
 |   SHOW RECOVERY_WINDOW FOR TABLE ident ident
     {
         $$ = &tree.ShowRecoveryWindow{
             Level: tree.RECOVERYWINDOWLEVELTABLE,
-            DatabaseName: tree.Identifier($5.Compare()),
-            TableName:tree.Identifier($6.Compare()),
+            DatabaseName: tree.Identifier(yylex.(*Lexer).GetDbOrTblNameCStr($5.Origin()).Compare()),
+            TableName: tree.Identifier(yylex.(*Lexer).GetDbOrTblNameCStr($6.Origin()).Compare()),
         }
     }
 |   SHOW RECOVERY_WINDOW FOR ACCOUNT ident
