@@ -317,10 +317,13 @@ type Lock struct {
 	waiters waiterQueue
 }
 
+// Most locks have a single owner. Keep that case inline, including an
+// explicitly present empty txn ID. Once shared, keep using the map until
+// release so repeated reader arrivals/departures do not rebuild it.
 type holders struct {
-	// all active transactions which hold this lock. Every waiter has a reference to the lock
-	// waiters.
-	txns map[string]pb.WaitTxn
+	one    pb.WaitTxn
+	hasOne bool
+	many   map[string]pb.WaitTxn
 }
 
 // SetLockServiceByServiceID set lockservice instance into process level runtime.
