@@ -187,6 +187,16 @@ func (opts StatementOption) WithAlterTableCopy(database string, opt *plan.AlterC
 	return opts
 }
 
+// WithRepartitionCopy identifies the source of a copy into an unchanged
+// replacement table. The INSERT binder verifies the complete row projection.
+func (opts StatementOption) WithRepartitionCopy(database, source, target string, autoCols []string) StatementOption {
+	opts.internalInsertOptions = &InternalInsertOptions{
+		Purpose: InternalInsertRepartition, Database: database, RepartitionSource: source,
+		Dedup: &plan.AlterCopyOpt{TargetTableName: target}, PreservedAutoCols: autoCols,
+	}
+	return opts
+}
+
 func (opts StatementOption) WithIndexBackfillOpt(database string, opt *plan.AlterCopyOpt) StatementOption {
 	if opt == nil {
 		opts.internalInsertOptions = nil

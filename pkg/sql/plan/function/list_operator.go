@@ -37,10 +37,9 @@ func isDatetimeTimestampComparison(left, right types.Type) bool {
 		left.Oid == types.T_timestamp && right.Oid == types.T_datetime
 }
 
-// decimalComparisonTarget derives a physical domain that can hold every
-// integral digit and the greatest fractional scale of its operands.
 // TemporalComparisonOverload is used for freshly bound mixed DATETIME/TIMESTAMP
-// comparisons. Released plans use slot 0. Main uses slot 1 for collation.
+// and DATETIME/text comparisons. Released plans use slot 0. Main uses slot 1
+// for collation.
 const TemporalComparisonOverload = 2
 
 func temporalComparisonOverload(run executeLogicOfOverload) overload {
@@ -79,6 +78,8 @@ func temporalComparisonTypes(inputs []types.Type) bool {
 	return hasDatetime && hasTimestamp
 }
 
+// decimalComparisonTarget derives a physical domain that can hold every
+// integral digit and the greatest fractional scale of its operands.
 func decimalComparisonTarget(targets, inputs []types.Type) (types.Type, bool) {
 	target := targets[0]
 	sources := make([]types.Type, len(inputs))

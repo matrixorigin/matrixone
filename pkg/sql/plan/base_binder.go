@@ -4883,9 +4883,8 @@ func bindFuncExprImplByPlanExpr(ctx context.Context, name string, args []*Expr, 
 	}, nil
 }
 
-// normalizeTemporalComparisonArgs converts DATETIME to the physical TIMESTAMP
-// domain shared by scalar comparisons and join keys. TIMESTAMP values compare
-// as raw microseconds regardless of their declared scales.
+// normalizeTemporalComparisonArgs preserves fractional text bounds and selects
+// the physical TIMESTAMP domain for mixed scalar comparisons and join keys.
 func normalizeTemporalComparisonArgs(
 	ctx context.Context,
 	name string,
@@ -4894,8 +4893,48 @@ func normalizeTemporalComparisonArgs(
 ) (bool, error) {
 	switch name {
 	case "=", "<", "<=", ">", ">=", "<>", "!=", "<=>":
+		if len(argsType) != 2 {
+			return false, nil
+		}
+	case "between":
+		if len(argsType) != 3 {
+			return false, nil
+		}
 	default:
 		return false, nil
+	}
+	hasDatetime, hasText := false, false
+	for _, typ := range argsType {
+		switch {
+		case typ.Oid == types.T_datetime:
+			hasDatetime = true
+		case typ.Oid.IsMySQLString(), typ.Oid == types.T_any:
+			hasText = true
+		case typ.Oid != types.T_timestamp:
+			return false, nil
+		}
+	}
+	if hasDatetime && hasText {
+		// Cast only the textual operands. A DATETIME column must remain bare
+		// for index and zonemap predicates, and its scale cannot narrow a bound.
+		target := types.T_datetime.ToTypeWithScale(MaxFsp)
+		target.Width = MaxFsp
+		for i, typ := range argsType {
+			if typ.Oid.IsMySQLString() || typ.Oid == types.T_any {
+				input := args[i]
+				if typ.Oid == types.T_any && input.GetP() != nil {
+					param := *input
+					param.Typ = makeSimplePlan2Type(types.T_text)
+					input = &param
+				}
+				expr, err := appendCastBeforeExpr(ctx, input, makePlan2Type(&target))
+				if err != nil {
+					return false, err
+				}
+				args[i], argsType[i] = expr, target
+			}
+		}
+		return true, nil
 	}
 	if len(argsType) != 2 ||
 		!((argsType[0].Oid == types.T_datetime && argsType[1].Oid == types.T_timestamp) ||

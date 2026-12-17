@@ -18,12 +18,12 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-	"maps"
 	"math"
 	"slices"
 	"strings"
 	"sync/atomic"
 
+	"github.com/gogo/protobuf/proto"
 	"github.com/google/uuid"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -36,6 +36,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/sql/util"
 	"go.uber.org/zap"
 )
@@ -416,7 +417,11 @@ type AlterTableContext struct {
 	// key oldColId -> new ColDef
 	changColDefMap    map[uint64]*ColDef
 	modifiedGenerated map[uint64]bool
-	pendingGenerated  map[*plan.GeneratedCol]tree.Expr
+	// Statement-local identities distinguish pending definitions on columns that
+	// do not have a catalog ID yet. Only the name lookup moves during RENAME.
+	generatedIdentity map[string]int
+	nextGeneratedID   int
+	pendingGenerated  map[int]tree.Expr
 	UpdateSqls        []string
 }
 
@@ -430,8 +435,8 @@ func remapAlterCopySchemaExpressions(cctx CompilerContext, source, target *Table
 			positions[col.ColId] = int32(i)
 		}
 	}
-	remap := func(bound *Expr, kind, name string) (bool, error) {
-		typeChanged := false
+	remap := func(bound *Expr, kind, name string) ([]bool, error) {
+		changed := make([]bool, len(target.Cols))
 		err := visitPlanExprTree(bound, func(expr *Expr) error {
 			ref := expr.GetCol()
 			if ref == nil {
@@ -448,36 +453,27 @@ func remapAlterCopySchemaExpressions(cctx CompilerContext, source, target *Table
 			}
 			ref.ColPos = pos
 			typ := target.Cols[pos].Typ
-			typeChanged = typeChanged || old.Typ.AutoIncr != typ.AutoIncr || !isSameColumnType(old.Typ, typ)
+			changed[pos] = old.Typ.AutoIncr != typ.AutoIncr || !isSameColumnType(old.Typ, typ)
 			return nil
 		})
-		return typeChanged, err
+		return changed, err
 	}
 	for _, check := range target.Checks {
-		typeChanged, err := remap(check.Check, "CHECK constraint", check.Name)
+		changed, err := remap(check.Check, "CHECK constraint", check.Name)
 		if err != nil {
 			return err
 		}
-		if typeChanged {
+		if slices.Contains(changed, true) {
 			rebound, err := bindCheckExpr(ctx, target, check.OriginSql, -1)
 			if err != nil {
 				return err
 			}
-			oldDeps, err := schemaExprColumnIDs(ctx, check.Check, target.Cols)
+			check.Check, err = preserveRetypedSchemaExpr(ctx, check.Check, rebound, changed, "CHECK constraint", check.Name)
 			if err != nil {
 				return err
 			}
-			newDeps, err := schemaExprColumnIDs(ctx, rebound, target.Cols)
-			if err != nil {
-				return err
-			}
-			if !maps.Equal(oldDeps, newDeps) {
-				return moerr.NewInvalidInputf(ctx, "CHECK constraint '%s' changed column dependencies", check.Name)
-			}
-			check.Check = rebound
 		}
 	}
-	var rebound []*ColDef
 	for _, old := range source.Cols {
 		pos, ok := positions[old.ColId]
 		if !ok || old.GeneratedCol == nil || alterCtx.modifiedGenerated[old.ColId] {
@@ -488,23 +484,25 @@ func remapAlterCopySchemaExpressions(cctx CompilerContext, source, target *Table
 			continue
 		}
 		bound := DeepCopyExpr(old.GeneratedCol.Expr)
-		typeChanged, err := remap(bound, "generated column", col.GetOriginCaseName())
+		changed, err := remap(bound, "generated column", col.GetOriginCaseName())
 		if err != nil {
 			return err
 		}
+		if slices.Contains(changed, true) {
+			rebound, err := rebindAlterGeneratedColumn(cctx, col, target.Cols)
+			if err != nil {
+				return err
+			}
+			bound, err = preserveRetypedSchemaExpr(ctx, bound, rebound, changed, "generated column", col.GetOriginCaseName())
+			if err != nil {
+				return err
+			}
+		}
 		col.GeneratedCol.Expr = bound
-		if typeChanged {
-			rebound = append(rebound, col)
-		}
-	}
-	for _, col := range rebound {
-		if err := rebindAlterGeneratedColumn(cctx, col, target.Cols); err != nil {
-			return err
-		}
 	}
 	// Bind every explicit definition against the completed column layout.
 	for _, col := range target.Cols {
-		ast := alterCtx.pendingGenerated[col.GeneratedCol]
+		ast := alterCtx.pendingGenerated[alterCtx.generatedIdentity[col.Name]]
 		if ast != nil {
 			bound, err := bindGeneratedExpr(ast, col.Typ, target.Cols, cctx.GetProcess())
 			if err != nil {
@@ -516,6 +514,9 @@ func remapAlterCopySchemaExpressions(cctx CompilerContext, source, target *Table
 	// All generated dependencies are now bound, including forward references.
 	for _, col := range target.Cols {
 		if gen := col.GeneratedCol; gen != nil {
+			if gen.Expr == nil {
+				return moerr.NewInvalidInputf(ctx, "generated column '%s' lacks a bound expression", col.GetOriginCaseName())
+			}
 			if err := checkGeneratedColCycle(ctx, target, col.Name, gen.Expr); err != nil {
 				return err
 			}
@@ -527,46 +528,147 @@ func remapAlterCopySchemaExpressions(cctx CompilerContext, source, target *Table
 	return nil
 }
 
-func schemaExprColumnIDs(ctx context.Context, expr *Expr, cols []*ColDef) (map[uint64]struct{}, error) {
-	ids := make(map[uint64]struct{})
-	err := visitPlanExprTree(expr, func(node *Expr) error {
+type schemaColumnOccurrence struct {
+	relation int32
+	position int32
+}
+
+// Use the final positions, which remap proved correspond to source ColIds.
+// Casts do not add column occurrences. Keep duplicates and their order.
+func schemaExprColumnOccurrences(expr *Expr) []schemaColumnOccurrence {
+	var refs []schemaColumnOccurrence
+	_ = visitPlanExprTree(expr, func(node *Expr) error {
 		if ref := node.GetCol(); ref != nil {
-			if ref.RelPos != 0 || ref.ColPos < 0 || int(ref.ColPos) >= len(cols) {
-				return moerr.NewInternalError(ctx, "invalid bound column reference in ALTER COPY")
-			}
-			ids[cols[ref.ColPos].ColId] = struct{}{}
+			refs = append(refs, schemaColumnOccurrence{ref.RelPos, ref.ColPos})
 		}
 		return nil
 	})
-	return ids, err
+	return refs
 }
 
-func rebindAlterGeneratedColumn(cctx CompilerContext, col *ColDef, cols []*ColDef) error {
-	gen := col.GeneratedCol
-	stmt, err := parsers.ParseOne(cctx.GetContext(), dialect.MYSQL, "select "+gen.OriginString, 1)
+func preserveRetypedSchemaExpr(ctx context.Context, old, rebound *Expr, changed []bool, kind, name string) (*Expr, error) {
+	// A stale catalog origin can resolve to a permutation of the same IDs, or
+	// turn a quoted identifier into a literal. Reject both before reusing it.
+	if !slices.Equal(schemaExprColumnOccurrences(old), schemaExprColumnOccurrences(rebound)) {
+		return nil, moerr.NewInvalidInputf(ctx, "%s '%s' changed column dependencies", kind, name)
+	}
+	if expr, ok := preserveRetypedSchemaSubtree(old, rebound, changed); ok {
+		return expr, nil
+	}
+	return nil, moerr.NewInvalidInputf(ctx, "cannot preserve binding of %s '%s' after changing a column type", kind, name)
+}
+
+func preserveRetypedSchemaSubtree(old, rebound *Expr, changed []bool) (*Expr, bool) {
+	if old == nil || rebound == nil {
+		return nil, false
+	}
+	oldRefs := schemaExprColumnOccurrences(old)
+	if !slices.Equal(oldRefs, schemaExprColumnOccurrences(rebound)) {
+		return nil, false
+	}
+	unchanged := true
+	for _, ref := range oldRefs {
+		unchanged = unchanged && !changed[ref.position]
+	}
+	if unchanged && isSameColumnType(old.Typ, rebound.Typ) {
+		// Preserve the complete original expression, including implicit casts
+		// and overload semantics that its displayed SQL cannot reconstruct.
+		return old, true
+	}
+	// Retyping can insert or remove coercions. Compare the underlying nodes,
+	// then keep the casts from the rebind on this changed path.
+	oldCore := *schemaExprAfterImplicitCasts(&old)
+	newCore := schemaExprAfterImplicitCasts(&rebound)
+	if unchanged && isSameColumnType(oldCore.Typ, (*newCore).Typ) {
+		*newCore = oldCore
+		return rebound, true
+	}
+	oldFn, newFn := oldCore.GetF(), (*newCore).GetF()
+	switch {
+	case oldFn != nil && newFn != nil:
+		id := oldFn.GetFunc().GetObj()
+		fid, _ := function.DecodeOverloadID(id)
+		if unchanged || id != newFn.GetFunc().GetObj() || len(oldFn.Args) != len(newFn.Args) ||
+			(fid == function.CONVERT_TZ || fid == function.CAST) && oldCore.Typ.Id != (*newCore).Typ.Id {
+			return nil, false
+		}
+		if !preserveRetypedSchemaArgs(oldFn.Args, newFn.Args, changed) {
+			return nil, false
+		}
+	case oldCore.GetList() != nil && (*newCore).GetList() != nil:
+		if !preserveRetypedSchemaArgs(oldCore.GetList().List, (*newCore).GetList().List, changed) {
+			return nil, false
+		}
+	case oldCore.GetCol() != nil && (*newCore).GetCol() != nil:
+		// The ordered correspondence check has verified this reference.
+	default:
+		// Literal operands can acquire a new coercion, but the value under
+		// those casts must still be the value from the stored expression.
+		oldLit, newLit := oldCore.GetLit(), (*newCore).GetLit()
+		if oldLit == nil || newLit == nil || !proto.Equal(oldLit, newLit) {
+			return nil, false
+		}
+	}
+	return rebound, true
+}
+
+func preserveRetypedSchemaArgs(old, rebound []*Expr, changed []bool) bool {
+	if len(old) != len(rebound) {
+		return false
+	}
+	for i, arg := range old {
+		preserved, ok := preserveRetypedSchemaSubtree(arg, rebound[i], changed)
+		if !ok {
+			return false
+		}
+		rebound[i] = preserved
+	}
+	return true
+}
+
+func schemaExprAfterImplicitCasts(expr **Expr) **Expr {
+	for {
+		fn := (*expr).GetF()
+		if fn == nil || len(fn.Args) != 2 || fn.Args[1].GetT() == nil ||
+			fn.GetFunc().GetObj() != function.EncodeOverloadID(function.CAST, 0) {
+			return expr
+		}
+		expr = &fn.Args[0]
+	}
+}
+
+func rebindAlterGeneratedColumn(cctx CompilerContext, col *ColDef, cols []*ColDef) (*Expr, error) {
+	stmt, err := parsers.ParseOne(cctx.GetContext(), dialect.MYSQL, "select "+col.GeneratedCol.OriginString, 1)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer stmt.Free()
 	expr := schemaSelectExpr(stmt)
 	if expr == nil {
-		return moerr.NewInternalError(cctx.GetContext(), "invalid generated column metadata")
+		return nil, moerr.NewInternalError(cctx.GetContext(), "invalid generated column metadata")
 	}
-	gen.Expr, err = bindGeneratedExpr(expr, col.Typ, cols, cctx.GetProcess())
-	return err
+	return bindGeneratedExpr(expr, col.Typ, cols, cctx.GetProcess())
 }
 
 func (ctx *AlterTableContext) recordGeneratedRedefinition(table *TableDef, spec *tree.ColumnTableDef) {
 	col := FindColumn(table.Cols, spec.Name.ColName())
 	if col.GeneratedCol == nil {
+		ctx.forgetPendingGenerated(col.Name)
 		return
 	}
 	for _, attr := range spec.Attributes {
 		if gen, ok := attr.(*tree.AttributeGeneratedAlways); ok {
 			if ctx.pendingGenerated == nil {
-				ctx.pendingGenerated = make(map[*plan.GeneratedCol]tree.Expr)
+				ctx.generatedIdentity = make(map[string]int)
+				ctx.pendingGenerated = make(map[int]tree.Expr)
 			}
-			ctx.pendingGenerated[col.GeneratedCol] = gen.Expr
+			id := ctx.generatedIdentity[col.Name]
+			if id == 0 {
+				ctx.nextGeneratedID++
+				id = ctx.nextGeneratedID
+				ctx.generatedIdentity[col.Name] = id
+			}
+			ctx.pendingGenerated[id] = gen.Expr
 			break
 		}
 	}
@@ -578,11 +680,20 @@ func (ctx *AlterTableContext) recordGeneratedRedefinition(table *TableDef, spec 
 	}
 }
 
+func (ctx *AlterTableContext) forgetPendingGenerated(name string) {
+	delete(ctx.pendingGenerated, ctx.generatedIdentity[name])
+	delete(ctx.generatedIdentity, name)
+}
+
 func (ctx *AlterTableContext) renameColumnSource(oldName, newName string) {
 	source, hasSource := ctx.alterColMap[oldName]
 	delete(ctx.alterColMap, oldName)
 	if hasSource {
 		ctx.alterColMap[newName] = source
+	}
+	if id := ctx.generatedIdentity[oldName]; id != 0 {
+		delete(ctx.generatedIdentity, oldName)
+		ctx.generatedIdentity[newName] = id
 	}
 }
 

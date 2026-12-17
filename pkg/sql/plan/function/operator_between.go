@@ -107,7 +107,13 @@ func isMixedDatetimeTimestampTypes(parameters []*vector.Vector) bool {
 
 func fullPrecisionTemporalBetween(parameters []*vector.Vector, result vector.FunctionResultWrapper,
 	proc *process.Process, length int, _ *FunctionSelectList) error {
-	return opBetweenDatetimeTimestamp(parameters, vector.MustFunctionResult[bool](result), proc, length, false)
+	rs := vector.MustFunctionResult[bool](result)
+	if isMixedDatetimeTimestampTypes(parameters) {
+		return opBetweenDatetimeTimestamp(parameters, rs, proc, length, false)
+	}
+	return opBetweenTemporal[types.Datetime, types.Datetime, types.Datetime](parameters, rs, length, false,
+		func(value, lower types.Datetime) bool { return value >= lower },
+		func(value, upper types.Datetime) bool { return value <= upper })
 }
 
 func opBetweenDatetimeTimestamp(

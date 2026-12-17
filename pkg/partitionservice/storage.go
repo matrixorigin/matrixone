@@ -17,6 +17,7 @@ package partitionservice
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/google/uuid"
@@ -992,18 +993,18 @@ func (s *storage) updatePartitionCount(
 
 func repartitionCopyStatement(def *plan.TableDef, target string) (string, executor.StatementOption) {
 	names := make([]string, 0, len(def.Cols))
-	hasGenerated := false
+	var autoCols []string
 	for _, col := range def.Cols {
 		if col.Hidden {
 			continue
 		}
 		names = append(names, sqlquote.Ident(col.GetOriginCaseName()))
-		hasGenerated = hasGenerated || col.GeneratedCol != nil
+		if col.Typ.AutoIncr {
+			autoCols = append(autoCols, col.Name)
+		}
 	}
-	var opts executor.StatementOption
-	if hasGenerated {
-		opts = opts.WithAlterTableCopy(def.DbName, &plan.AlterCopyOpt{TargetTableName: target}, nil)
-	}
+	slices.Sort(autoCols)
+	opts := executor.StatementOption{}.WithRepartitionCopy(def.DbName, def.Name, target, autoCols)
 	columns := strings.Join(names, ", ")
 	return fmt.Sprintf("insert into %s (%s) select %s from %s",
 		sqlquote.Ident(target), columns, columns, sqlquote.Ident(def.Name)), opts

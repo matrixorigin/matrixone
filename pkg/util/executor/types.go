@@ -75,6 +75,7 @@ type InternalInsertPurpose uint8
 const (
 	InternalInsertCopy InternalInsertPurpose = iota + 1
 	InternalInsertIndexBackfill
+	InternalInsertRepartition
 )
 
 type InternalInsertOptions struct {
@@ -82,6 +83,7 @@ type InternalInsertOptions struct {
 	Database          string
 	Dedup             *plan.AlterCopyOpt
 	PreservedAutoCols []string // Sorted destination names of inherited auto-increment columns.
+	RepartitionSource string
 }
 
 func (o *InternalInsertOptions) DedupFor(database, tableName string) *plan.AlterCopyOpt {
@@ -92,7 +94,7 @@ func (o *InternalInsertOptions) DedupFor(database, tableName string) *plan.Alter
 }
 
 func (o *InternalInsertOptions) IsCopyTarget(database, tableName string) bool {
-	return o != nil && o.Purpose == InternalInsertCopy && tableName != "" && o.DedupFor(database, tableName) != nil
+	return o != nil && (o.Purpose == InternalInsertCopy || o.Purpose == InternalInsertRepartition) && tableName != "" && o.DedupFor(database, tableName) != nil
 }
 
 // Options execute options.

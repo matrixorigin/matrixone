@@ -58,7 +58,7 @@ func TestDatetimeTimestampComparisonPreservesInstantSemantics(t *testing.T) {
 			}
 			expect := NewFunctionTestResult(types.T_bool.ToType(), false, []bool{test.want, false}, []bool{false, true})
 			testCase := NewFunctionTestCase(proc, inputs, expect, test.fn)
-			ok, info := testCase.Run()
+			ok, info := testCase.RunAndFree()
 			require.True(t, ok, info)
 		})
 	}
@@ -71,7 +71,7 @@ func TestDatetimeTimestampComparisonPreservesInstantSemantics(t *testing.T) {
 		expect := NewFunctionTestResult(types.T_bool.ToType(), false,
 			[]bool{secondFoldTimestamp > datetimeAsTimestamp}, []bool{false})
 		testCase := NewFunctionTestCase(proc, inputs, expect, greatThanFn)
-		ok, info := testCase.Run()
+		ok, info := testCase.RunAndFree()
 		require.True(t, ok, info)
 	})
 

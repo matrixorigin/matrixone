@@ -42,7 +42,9 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/txn"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	sqlplan "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/stage"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
@@ -1283,17 +1285,22 @@ func TestTableDumpExpressionSemantics(t *testing.T) {
 
 	legacy, err := decodeTableDumpManifest([]byte(`{"version":1,"schema_hash":"released"}`))
 	require.NoError(t, err)
-	require.Equal(t, legacy.ExpressionSemantics, tableDumpExpressionSemantics(def))
+	require.NoError(t, validateTableDumpExpressionBindings(def, legacy.ExpressionSemantics))
 	textHash, err := tableSchemaHash(def)
 	require.NoError(t, err)
 
 	convert.Typ = plan.Type{Id: int32(types.T_datetime), Scale: 6}
-	freshGen := tableDumpExpressionSemantics(def)
-	require.True(t, strings.HasPrefix(freshGen, "v1:"))
+	freshGen, released, err := tableDumpExpressionSemantics(def)
+	require.NoError(t, err)
+	require.False(t, released)
+	require.True(t, strings.HasPrefix(freshGen, "v2:"))
+	require.ErrorContains(t, validateTableDumpExpressionBindings(def, legacy.ExpressionSemantics), "expression bindings")
 	convert.Typ.Id = int32(types.T_varchar)
 	cmp.GetF().Func.Obj = function.EncodeOverloadID(function.EQUAL, function.TemporalComparisonOverload)
-	freshCheck := tableDumpExpressionSemantics(def)
-	require.True(t, strings.HasPrefix(freshCheck, "v1:"))
+	freshCheck, released, err := tableDumpExpressionSemantics(def)
+	require.NoError(t, err)
+	require.False(t, released)
+	require.True(t, strings.HasPrefix(freshCheck, "v2:"))
 	require.NotEqual(t, freshGen, freshCheck)
 
 	data, err := json.Marshal(tableDumpManifest{Version: 1, SchemaHash: textHash, ExpressionSemantics: freshCheck})
@@ -1304,7 +1311,7 @@ func TestTableDumpExpressionSemantics(t *testing.T) {
 	newHash, err := tableSchemaHash(def)
 	require.NoError(t, err)
 	require.Equal(t, manifest.SchemaHash, newHash)
-	require.Equal(t, manifest.ExpressionSemantics, tableDumpExpressionSemantics(def))
+	require.NoError(t, validateTableDumpExpressionBindings(def, manifest.ExpressionSemantics))
 }
 
 func TestTableSchemaHashFallback(t *testing.T) {
@@ -1334,4 +1341,66 @@ func TestTableSchemaHashFallback(t *testing.T) {
 	require.Error(t, err)
 	_, err = tableSchemaHash(&plan.TableDef{Createsql: "not valid sql", Cols: []*plan.ColDef{{Name: "a"}}})
 	require.Error(t, err)
+}
+
+func TestTableDumpExpressionBindingStructure(t *testing.T) {
+	mock := sqlplan.NewMockOptimizer(false)
+	build := func(condition string) *plan.TableDef {
+		t.Helper()
+		stmt, err := mysql.ParseOne(t.Context(), "create table src(id int primary key, `1` int, d datetime(6), "+
+			"g datetime(6) generated always as (convert_tz(d,'+00:00',if("+condition+",'+01:00','+00:00'))) stored)", 1)
+		require.NoError(t, err)
+		defer stmt.Free()
+		p, err := sqlplan.BuildPlan(mock.CurrentContext(), stmt, false)
+		require.NoError(t, err)
+		return p.GetDdl().GetCreateTable().TableDef
+	}
+	source, literal := build("`1`"), build("1")
+	schemaHash, err := tableSchemaHashForVersion(source, 1)
+	require.NoError(t, err)
+	literalHash, err := tableSchemaHashForVersion(literal, 1)
+	require.NoError(t, err)
+	require.Equal(t, schemaHash, literalHash)
+	profile, _, err := tableDumpExpressionSemantics(source)
+	require.NoError(t, err)
+	require.ErrorContains(t, validateTableDumpExpressionBindings(literal, profile), "expression bindings")
+
+	for _, condition := range []string{"2", "cast(1 as decimal(8,2))", "cast(1 as char(8))"} {
+		t.Run(condition, func(t *testing.T) {
+			base, _, err := tableDumpExpressionSemantics(literal)
+			require.NoError(t, err)
+			require.ErrorContains(t, validateTableDumpExpressionBindings(build(condition), base), "expression bindings")
+		})
+	}
+
+	// Model a LIKE/recreated table with different physical IDs and an extra
+	// hidden column. The bound references still address the visible ordinals.
+	recreated := sqlplan.DeepCopyTableDef(source, true)
+	recreated.Name, recreated.TblId, recreated.DbId = "dst", 300, 100
+	for i, col := range recreated.Cols {
+		col.ColId = uint64(100 + i)
+	}
+	recreated.Cols = append([]*plan.ColDef{{Hidden: true}}, recreated.Cols...)
+	gen := sqlplan.FindColumn(recreated.Cols, "g").GeneratedCol
+	var moveReferences func(*plan.Expr)
+	moveReferences = func(expr *plan.Expr) {
+		if ref := expr.GetCol(); ref != nil {
+			ref.ColPos++
+			ref.Name, ref.TblName, ref.DbName = "dst.col", "dst", "other_db"
+		}
+		for _, arg := range expr.GetF().GetArgs() {
+			moveReferences(arg)
+		}
+	}
+	moveReferences(gen.Expr)
+	require.NoError(t, validateTableDumpExpressionBindings(recreated, profile))
+
+	// The historical manifest has no way to distinguish an identifier that
+	// the old formatter emitted as a literal, even with released overloads.
+	legacy := &plan.TableDef{Cols: []*plan.ColDef{{Name: "1"}, {
+		Name: "g", GeneratedCol: &plan.GeneratedCol{Expr: &plan.Expr{Expr: &plan.Expr_Lit{
+			Lit: &plan.Literal{Value: &plan.Literal_I64Val{I64Val: 1}},
+		}}},
+	}}}
+	require.ErrorContains(t, validateTableDumpExpressionBindings(legacy, ""), "expression bindings")
 }

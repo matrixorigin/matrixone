@@ -28,6 +28,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
 )
@@ -506,4 +507,116 @@ func TestNowDynamicPrecisionComparison(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestConvertTzFractionalTextComparisons(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	proc.GetSessionInfo().TimeZone = time.UTC
+
+	const whole = "2024-01-02 03:04:05"
+	const fraction = whole + ".123456"
+	typ := types.T_datetime.ToTypeWithScale(0)
+	input := batch.NewWithSize(1)
+	defer input.Clean(proc.Mp())
+	input.SetRowCount(1)
+	dt, err := types.ParseDatetime(whole, 0)
+	require.NoError(t, err)
+	input.Vecs[0], err = vector.NewConstFixed(typ, dt, 1, proc.Mp())
+	require.NoError(t, err)
+	params := vector.NewVec(types.T_text.ToType())
+	defer params.Free(proc.Mp())
+	require.NoError(t, vector.AppendBytes(params, []byte(fraction), false, proc.Mp()))
+	proc.SetPrepareParams(params)
+	defer proc.SetPrepareParams(nil)
+
+	col := GetColExpr(makePlan2Type(&typ), 0, 0)
+	convert, err := BindFuncExprImplByPlanExpr(t.Context(), "convert_tz", []*Expr{
+		col, makePlan2StringConstExprWithType("+00:00"), makePlan2StringConstExprWithType("+00:00"),
+	})
+	require.NoError(t, err)
+	require.Zero(t, convert.Typ.Scale)
+
+	assertValue := func(t *testing.T, predicate *Expr, want bool) {
+		t.Helper()
+		eval, err := colexec.NewExpressionExecutor(proc, predicate)
+		require.NoError(t, err)
+		defer eval.Free()
+		out, err := eval.Eval(proc, []*batch.Batch{input}, nil)
+		require.NoError(t, err)
+		require.False(t, out.IsNull(0))
+		require.Equal(t, want, vector.GetFixedAtWithTypeCheck[bool](out, 0))
+	}
+	param, err := (&baseBinder{}).baseBindParam(&tree.ParamExpr{}, 0, false)
+	require.NoError(t, err)
+	for _, text := range []struct {
+		name string
+		expr *Expr
+	}{
+		{"literal", makePlan2StringConstExprWithType(fraction)},
+		{"parameter", param},
+		{"unknown parameter type", &Expr{Typ: Type{Id: int32(types.T_any)}, Expr: param.Expr}},
+	} {
+		for _, operand := range []struct {
+			name string
+			expr *Expr
+		}{
+			{"convert_tz", convert},
+			{"bare column", col},
+		} {
+			for _, op := range []struct {
+				name        string
+				forwardWant bool
+				reverseWant bool
+			}{
+				{"=", false, false}, {"<=>", false, false},
+				{"<", true, false}, {"<=", true, false},
+				{">", false, true}, {">=", false, true},
+				{"<>", true, true},
+			} {
+				for _, reversed := range []bool{false, true} {
+					t.Run(fmt.Sprintf("%s/%s/%s/reversed=%t", text.name, operand.name, op.name, reversed), func(t *testing.T) {
+						args := []*Expr{operand.expr, text.expr}
+						temporal, bound, want := 0, 1, op.forwardWant
+						if reversed {
+							args[0], args[1] = args[1], args[0]
+							temporal, bound, want = 1, 0, op.reverseWant
+						}
+						predicate, err := BindFuncExprImplByPlanExpr(t.Context(), op.name, args)
+						require.NoError(t, err)
+						f := predicate.GetF()
+						require.True(t, function.IsFullPrecisionTemporalComparison(f.Func.Obj))
+						require.Same(t, operand.expr, f.Args[temporal])
+						require.Equal(t, int32(MaxFsp), f.Args[bound].Typ.Scale)
+						assertValue(t, predicate, want)
+					})
+				}
+			}
+			t.Run(text.name+"/"+operand.name+"/between", func(t *testing.T) {
+				predicate, err := BindFuncExprImplByPlanExpr(t.Context(), "between", []*Expr{
+					operand.expr, text.expr, makePlan2StringConstExprWithType("2024-01-02 03:04:06"),
+				})
+				require.NoError(t, err)
+				f := predicate.GetF()
+				require.Same(t, operand.expr, f.Args[0])
+				require.Equal(t, int32(MaxFsp), f.Args[1].Typ.Scale)
+				require.Equal(t, int32(MaxFsp), f.Args[2].Typ.Scale)
+				assertValue(t, predicate, false)
+
+				inRange, err := BindFuncExprImplByPlanExpr(t.Context(), "between", []*Expr{
+					operand.expr, makePlan2StringConstExprWithType(whole), text.expr,
+				})
+				require.NoError(t, err)
+				assertValue(t, inRange, true)
+			})
+		}
+	}
+
+	// Released plans already contain their scale-0 conversion and slot-0 ID.
+	legacyBound, err := appendCastBeforeExpr(t.Context(), makePlan2StringConstExprWithType(fraction), makePlan2Type(&typ))
+	require.NoError(t, err)
+	legacy, err := BindFuncExprImplByPlanExpr(t.Context(), "=", []*Expr{col, legacyBound})
+	require.NoError(t, err)
+	require.Equal(t, function.EncodeOverloadID(function.EQUAL, 0), legacy.GetF().Func.Obj)
+	assertValue(t, legacy, true)
 }

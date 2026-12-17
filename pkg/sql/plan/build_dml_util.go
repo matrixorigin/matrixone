@@ -155,6 +155,7 @@ func buildInsertPlans(
 	objRef *ObjectRef, tableDef *TableDef, lastNodeId int32, ifExistAutoPkCol bool,
 	insertWithoutUniqueKeyMap map[string]bool,
 	ifInsertFromUniqueColMap map[string]bool,
+	repartitionUnchanged bool,
 ) error {
 
 	var err error
@@ -196,21 +197,23 @@ func buildInsertPlans(
 		return err
 	}
 
-	checkColName2Idx := make(map[string]int32, len(tableDef.Cols))
-	for i, col := range tableDef.Cols {
-		checkColName2Idx[tableDef.Name+"."+col.Name] = int32(i)
-	}
-	lastNodeId, err = appendCheckConstraintPlan(
-		builder,
-		bindCtx,
-		tableDef,
-		lastNodeId,
-		0,
-		checkColName2Idx,
-		false,
-	)
-	if err != nil {
-		return err
+	if !repartitionUnchanged {
+		checkColName2Idx := make(map[string]int32, len(tableDef.Cols))
+		for i, col := range tableDef.Cols {
+			checkColName2Idx[tableDef.Name+"."+col.Name] = int32(i)
+		}
+		lastNodeId, err = appendCheckConstraintPlan(
+			builder,
+			bindCtx,
+			tableDef,
+			lastNodeId,
+			0,
+			checkColName2Idx,
+			false,
+		)
+		if err != nil {
+			return err
+		}
 	}
 
 	lastNodeId = appendSinkNode(builder, bindCtx, lastNodeId)

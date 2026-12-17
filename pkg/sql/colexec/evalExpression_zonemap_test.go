@@ -743,3 +743,41 @@ func freeZoneMapEvalVectors(proc *process.Process, vecs []*vector.Vector) {
 		}
 	}
 }
+
+func TestDatetimeFractionalTextZoneMap(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	const whole = "2024-01-02 03:04:05"
+	dt, err := types.ParseDatetime(whole, 0)
+	require.NoError(t, err)
+	meta := makeDatetimeBlockMeta(dt)
+	column := &plan.Expr{
+		Typ:  plan.Type{Id: int32(types.T_datetime)},
+		Expr: &plan.Expr_Col{Col: &plan.ColRef{Name: "d"}},
+	}
+	text := func(value string) *plan.Expr {
+		return &plan.Expr{
+			Typ:  plan.Type{Id: int32(types.T_varchar)},
+			Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_Sval{Sval: value}}},
+		}
+	}
+	for _, tc := range []struct {
+		name string
+		op   string
+		args []*plan.Expr
+		want bool
+	}{
+		{"equality", "=", []*plan.Expr{column, text(whole + ".123456")}, false},
+		{"strict upper bound", "<", []*plan.Expr{column, text(whole + ".123456")}, true},
+		{"reversed inclusive bound", "<=", []*plan.Expr{text(whole + ".123456"), column}, false},
+		{"range starts after stored value", "between", []*plan.Expr{column, text(whole + ".123456"), text("2024-01-02 03:04:06")}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			expr, err := plan2.BindFuncExprImplByPlanExpr(t.Context(), tc.op, tc.args)
+			require.NoError(t, err)
+			zms, vecs := makeZoneMapEvalScratch(expr)
+			defer freeZoneMapEvalVectors(proc, vecs)
+			require.Equal(t, tc.want, colexec.EvaluateFilterByZoneMap(t.Context(), proc, expr, meta, map[int]int{0: 0}, zms, vecs))
+		})
+	}
+}

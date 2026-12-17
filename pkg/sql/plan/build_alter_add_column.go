@@ -423,6 +423,7 @@ func DropColumn(
 	}
 
 	delete(alterCtx.alterColMap, colName)
+	alterCtx.forgetPendingGenerated(colName)
 	delete(alterCtx.changColDefMap, column.ColId)
 	return nil
 }

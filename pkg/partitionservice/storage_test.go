@@ -17,17 +17,21 @@ package partitionservice
 import (
 	"context"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/pb/partition"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/txn/storage/mem"
+	"github.com/matrixorigin/matrixone/pkg/util/executor"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/stretchr/testify/require"
 )
 
@@ -296,4 +300,108 @@ func TestPartitionCreatePreservesInheritedSchemaExpressions(t *testing.T) {
 	defer child.Free()
 	require.Equal(t, "a`b", child.Defs[2].(*tree.CheckIndex).ConstraintSymbol)
 	require.Equal(t, "__mo_chk_2", child.Defs[3].(*tree.CheckIndex).ConstraintSymbol)
+}
+
+type repartitionTestRelation struct {
+	engine.Relation
+	def *plan.TableDef
+}
+
+func (r repartitionTestRelation) GetTableDef(context.Context) *plan.TableDef { return r.def }
+
+func (r repartitionTestRelation) GetTableIdentity() defines.TableIdentity {
+	return defines.TableIdentity{LogicalID: r.def.TblId}
+}
+
+type repartitionTestEngine struct {
+	engine.Engine
+	def *plan.TableDef
+}
+
+func (e repartitionTestEngine) GetRelationById(context.Context, client.TxnOperator, uint64) (string, string, engine.Relation, error) {
+	return e.def.DbName, e.def.Name, repartitionTestRelation{def: e.def}, nil
+}
+
+type repartitionTestExecutor struct {
+	executor.SQLExecutor
+	run func(string, executor.StatementOption) (executor.Result, error)
+}
+
+func (e repartitionTestExecutor) ExecTxn(_ context.Context, run func(executor.TxnExecutor) error, _ executor.Options) error {
+	return run(repartitionTestTxn{run: e.run})
+}
+
+type repartitionTestTxn struct {
+	executor.TxnExecutor
+	run func(string, executor.StatementOption) (executor.Result, error)
+}
+
+func (repartitionTestTxn) Use(string)              {}
+func (repartitionTestTxn) Txn() client.TxnOperator { return nil }
+
+func (e repartitionTestTxn) Exec(sql string, opts executor.StatementOption) (executor.Result, error) {
+	return e.run(sql, opts)
+}
+
+func TestRepartitionCopiesValidatedImages(t *testing.T) {
+	for _, method := range []string{"hash", "key"} {
+		t.Run(method, func(t *testing.T) {
+			ctx := defines.AttachAccountId(t.Context(), 0)
+			bound := &plan.Expr{Typ: plan.Type{Id: int32(types.T_datetime), Scale: 6}}
+			const gen = "convert_tz(ts,'+00:00','+00:00')"
+			def := &plan.TableDef{
+				TblId: 7, DbName: "db", Name: "p",
+				Createsql: "create table p(id int primary key,ts timestamp(6),g datetime(6) as (" +
+					gen + ") stored, constraint ck check(g=" + gen + ")) partition by " + method + "(id) partitions 2",
+				Cols: []*plan.ColDef{{Name: "id"}, {Name: "ts"}, {
+					Name: "g", GeneratedCol: &plan.GeneratedCol{Expr: bound, OriginString: gen, IsStored: true},
+				}, {Name: "hidden", Hidden: true}},
+				Checks: []*plan.CheckDef{{Name: "ck", Check: bound, OriginSql: "g=" + gen}},
+			}
+			newStmt := getCreateTableStatement(t, strings.Replace(def.Createsql, "partitions 2", "partitions 4", 1))
+			defer newStmt.Free()
+			for _, fail := range []bool{true, false} {
+				t.Run(fmt.Sprintf("copy fails=%t", fail), func(t *testing.T) {
+					reject := moerr.NewInternalError(ctx, "copy failure")
+					var target string
+					var calls []string
+					s := &storage{eng: repartitionTestEngine{def: def}, exec: repartitionTestExecutor{run: func(sql string, opts executor.StatementOption) (executor.Result, error) {
+						calls = append(calls, sql)
+						switch len(calls) {
+						case 1:
+							stmt := getCreateTableStatement(t, sql)
+							defer stmt.Free()
+							target = string(stmt.Table.Name())
+							require.Equal(t, uint64(4), stmt.PartitionOption.PartBy.Num)
+							require.Same(t, bound, opts.InheritedGenerated()["g"].Expr)
+							require.Same(t, bound, opts.InheritedChecks()["ck"].Expr)
+						case 2:
+							copy := opts.InternalInsertOptions()
+							require.Equal(t, executor.InternalInsertRepartition, copy.Purpose)
+							require.True(t, copy.IsCopyTarget("db", target))
+							require.False(t, copy.IsCopyTarget("db", "p"))
+							require.Equal(t, "p", copy.RepartitionSource)
+							require.Equal(t, "insert into `"+target+"` (`id`, `ts`, `g`) select `id`, `ts`, `g` from `p`", sql)
+							if fail {
+								return executor.Result{}, reject
+							}
+						default:
+							require.Nil(t, opts.InternalInsertOptions())
+						}
+						return executor.Result{}, nil
+					}}}
+					err := s.Redefine(ctx, def.TblId, newStmt.PartitionOption, nil)
+					if fail {
+						require.ErrorIs(t, err, reject)
+						require.Len(t, calls, 2)
+						return
+					}
+					require.NoError(t, err)
+					require.Len(t, calls, 4)
+					require.Equal(t, "drop table `p`", calls[2])
+					require.Equal(t, "rename table `"+target+"` to `p`", calls[3])
+				})
+			}
+		})
+	}
 }

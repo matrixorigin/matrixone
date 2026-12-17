@@ -905,9 +905,16 @@ func prepareGeneratedColumn(ctx context.Context, col *tree.ColumnTableDef, genAt
 		}
 	}
 
+	return &plan.GeneratedCol{OriginString: formatGeneratedOrigin(genAttr.Expr, true), IsStored: genAttr.Stored}, nil
+}
+
+func formatGeneratedOrigin(expr tree.Expr, quoteIdentifiers bool) string {
 	fmtCtx := tree.NewFmtCtx(dialect.MYSQL, tree.WithSingleQuoteString())
-	fmtCtx.PrintExpr(genAttr.Expr, genAttr.Expr, false)
-	return &plan.GeneratedCol{OriginString: fmtCtx.String(), IsStored: genAttr.Stored}, nil
+	if quoteIdentifiers {
+		tree.WithQuoteIdentifier()(fmtCtx)
+	}
+	fmtCtx.PrintExpr(expr, expr, false)
+	return fmtCtx.String()
 }
 
 func bindGeneratedExpr(astExpr tree.Expr, typ plan.Type, existingCols []*ColDef, proc *process.Process) (*plan.Expr, error) {

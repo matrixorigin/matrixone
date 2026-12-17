@@ -293,50 +293,162 @@ func tableDumpVersion(def *plan.TableDef) int {
 	return tableDumpFormatVersion
 }
 
-// The original text hash covers the declared columns and expression SQL.
-// Record bindings that differ from v4.2.9 separately, so a manifest with no
-// signature still represents the released expression semantics.
-func tableDumpExpressionSemantics(def *plan.TableDef) string {
+// The historical text hash is independent of this profile. The profile records
+// executable bindings in argument order without catalog or query-local IDs.
+func tableDumpExpressionSemantics(def *plan.TableDef) (signature string, legacyCompatible bool, err error) {
+	ordinals := make([]int32, len(def.Cols))
+	var visible int32
+	for i, col := range def.Cols {
+		ordinals[i] = -1
+		if col != nil && !col.Hidden && col.Name != catalog.Row_ID {
+			ordinals[i] = visible
+			visible++
+		}
+	}
+	legacyCompatible = true
 	hash := sha256.New()
-	hasFreshBinding := false
-	var visit func(*plan.Expr)
-	visit = func(expr *plan.Expr) {
-		if fn := expr.GetF(); fn != nil {
-			id := fn.GetFunc().GetObj()
+	hasExpressions := false
+	var normalize func(*plan.Expr) (*plan.Expr, error)
+	normalize = func(expr *plan.Expr) (*plan.Expr, error) {
+		if expr == nil {
+			return nil, moerr.NewInvalidInputNoCtx("missing table dump expression binding")
+		}
+		typ := expr.Typ
+		out := &plan.Expr{Typ: plan.Type{
+			Id: typ.Id, Width: typ.Width, Scale: typ.Scale,
+			Enumvalues: typ.Enumvalues, EnumEncoding: typ.EnumEncoding, EnumCollation: typ.EnumCollation,
+			CollationCoercibility: typ.CollationCoercibility, CollationCoercibilitySet: typ.CollationCoercibilitySet,
+		}}
+		switch node := expr.Expr.(type) {
+		case *plan.Expr_Col:
+			pos := node.Col.GetColPos()
+			if node.Col == nil || node.Col.RelPos != 0 || pos < 0 || int(pos) >= len(ordinals) || ordinals[pos] < 0 {
+				return nil, moerr.NewInvalidInputNoCtx("invalid column in table dump expression binding")
+			}
+			out.Expr = &plan.Expr_Col{Col: &plan.ColRef{ColPos: ordinals[pos]}}
+		case *plan.Expr_Lit:
+			lit := node.Lit
+			if lit == nil {
+				return nil, moerr.NewInvalidInputNoCtx("missing literal in table dump expression binding")
+			}
+			out.Expr = &plan.Expr_Lit{Lit: &plan.Literal{
+				Isnull: lit.Isnull, Value: lit.Value, IsBin: lit.IsBin, RuntimeParameterKind: lit.RuntimeParameterKind,
+			}}
+		case *plan.Expr_F:
+			if node.F.GetFunc() == nil {
+				return nil, moerr.NewInvalidInputNoCtx("missing function in table dump expression binding")
+			}
+			id := node.F.Func.Obj
 			fid, _ := function.DecodeOverloadID(id)
-			freshConvertTZ := fid == function.CONVERT_TZ && expr.Typ.Id == int32(types.T_datetime)
-			if freshConvertTZ || function.IsFullPrecisionTemporalComparison(id) {
-				hasFreshBinding = true
-				var binding [13]byte
-				binding[0] = 1
-				binary.BigEndian.PutUint64(binding[1:9], uint64(id))
-				binary.BigEndian.PutUint32(binding[9:], uint32(expr.Typ.Scale))
-				_, _ = hash.Write(binding[:])
+			if fid == function.CONVERT_TZ && typ.Id == int32(types.T_datetime) || function.IsFullPrecisionTemporalComparison(id) {
+				legacyCompatible = false
 			}
-			for _, arg := range fn.Args {
-				visit(arg)
+			fn := &plan.Function{Func: &plan.ObjectRef{Obj: id}, Args: make([]*plan.Expr, len(node.F.Args))}
+			for i, arg := range node.F.Args {
+				bound, err := normalize(arg)
+				if err != nil {
+					return nil, err
+				}
+				fn.Args[i] = bound
+			}
+			out.Expr = &plan.Expr_F{F: fn}
+		case *plan.Expr_List:
+			items := make([]*plan.Expr, len(node.List.List))
+			for i, item := range node.List.List {
+				bound, err := normalize(item)
+				if err != nil {
+					return nil, err
+				}
+				items[i] = bound
+			}
+			out.Expr = &plan.Expr_List{List: &plan.ExprList{List: items}}
+		case *plan.Expr_T:
+			// CAST stores its semantic target in Expr.Typ.
+			out.Expr = &plan.Expr_T{T: &plan.TargetType{}}
+		case *plan.Expr_Vec, *plan.Expr_Max:
+			out.Expr = expr.Expr
+		default:
+			return nil, moerr.NewInvalidInputNoCtx("unsupported table dump expression binding")
+		}
+		return out, nil
+	}
+	writeExpr := func(kind byte, ordinal int32, expr *plan.Expr) error {
+		bound, err := normalize(expr)
+		if err != nil {
+			return err
+		}
+		data, err := bound.Marshal()
+		if err != nil {
+			return err
+		}
+		var frame [13]byte
+		frame[0] = kind
+		binary.BigEndian.PutUint32(frame[1:5], uint32(ordinal))
+		binary.BigEndian.PutUint64(frame[5:], uint64(len(data)))
+		_, _ = hash.Write(frame[:])
+		_, _ = hash.Write(data)
+		hasExpressions = true
+		return nil
+	}
+	for i, col := range def.Cols {
+		if gen := col.GetGeneratedCol(); gen != nil && ordinals[i] >= 0 {
+			if err := writeExpr('g', ordinals[i], gen.Expr); err != nil {
+				return "", false, err
 			}
 		}
-		for _, item := range expr.GetList().GetList() {
-			visit(item)
+	}
+	for i, check := range def.Checks {
+		if err := writeExpr('c', int32(i), check.GetCheck()); err != nil {
+			return "", false, err
 		}
 	}
-	// Include expression boundaries. The text hash already establishes the
-	// visible column order and expression text, independent of table identity.
-	for _, col := range def.Cols {
-		if gen := col.GetGeneratedCol(); gen != nil {
-			_, _ = hash.Write([]byte{0})
-			visit(gen.Expr)
+	if !hasExpressions {
+		return "", true, nil
+	}
+	if legacyCompatible {
+		for i, col := range def.Cols {
+			if ordinals[i] >= 0 && !tableDumpLegacyIdentifier(col.GetOriginCaseName()) {
+				// Both the column and literal interpretations can share the
+				// same released text hash. Require the bound profile here.
+				legacyCompatible = false
+				break
+			}
 		}
 	}
-	for _, check := range def.Checks {
-		_, _ = hash.Write([]byte{0})
-		visit(check.GetCheck())
+	return "v2:" + hex.EncodeToString(hash.Sum(nil)), legacyCompatible, nil
+}
+
+func tableDumpLegacyIdentifier(name string) bool {
+	stmt, err := mysql.ParseOne(context.Background(), "select ("+name+")", 1)
+	if err != nil {
+		return false
 	}
-	if !hasFreshBinding {
-		return ""
+	defer stmt.Free()
+	sel, ok := stmt.(*tree.Select)
+	if !ok {
+		return false
 	}
-	return "v1:" + hex.EncodeToString(hash.Sum(nil))
+	clause, ok := sel.Select.(*tree.SelectClause)
+	if !ok || len(clause.Exprs) != 1 {
+		return false
+	}
+	paren, ok := clause.Exprs[0].Expr.(*tree.ParenExpr)
+	if !ok {
+		return false
+	}
+	ref, ok := paren.Expr.(*tree.UnresolvedName)
+	return ok && ref.NumParts == 1 && !ref.Star && ref.ColNameOrigin() == name
+}
+
+func validateTableDumpExpressionBindings(def *plan.TableDef, manifestProfile string) error {
+	profile, legacyCompatible, err := tableDumpExpressionSemantics(def)
+	if err != nil {
+		return err
+	}
+	if manifestProfile == "" && legacyCompatible || manifestProfile != "" && manifestProfile == profile {
+		return nil
+	}
+	return moerr.NewInvalidInputNoCtx("target table expression bindings do not match table dump")
 }
 
 func tableSchemaHash(def *plan.TableDef) (string, error) {
@@ -974,10 +1086,14 @@ func handleDumpTable(ctx context.Context, ses *Session, stmt *tree.DumpTable) er
 		return err
 	}
 
+	profile, _, err := tableDumpExpressionSemantics(def)
+	if err != nil {
+		return err
+	}
 	manifest := &tableDumpManifest{
 		Version: version, SourceDatabase: dbName, SourceTable: tableName,
 		CreateSQL: def.Createsql, SchemaHash: refs[0].SchemaHash, MetadataOnly: stmt.MetadataOnly,
-		ExpressionSemantics: tableDumpExpressionSemantics(def),
+		ExpressionSemantics: profile,
 		Relations:           make([]tableDumpRelation, 0, len(refs)),
 	}
 	dumpFS, closeDumpFS, err := openTableDumpFS(ctx, ses, stmt.Path)
@@ -1277,8 +1393,8 @@ func handleLoadTable(ctx context.Context, ses *Session, stmt *tree.LoadTable) (e
 	if targetHash != manifest.SchemaHash {
 		return moerr.NewInvalidInputNoCtx("target table schema does not match table dump")
 	}
-	if tableDumpExpressionSemantics(targetDef) != manifest.ExpressionSemantics {
-		return moerr.NewInvalidInputNoCtx("target table expression bindings do not match table dump")
+	if err := validateTableDumpExpressionBindings(targetDef, manifest.ExpressionSemantics); err != nil {
+		return err
 	}
 	targetRefs, err := getTableDumpRelations(ctx, ses, dbName, rel, manifest.Version)
 	if err != nil {
