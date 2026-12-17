@@ -94,7 +94,7 @@ func TestMoIndexStatsFulltext2EmptyAndCancellation(t *testing.T) {
 
 func TestMoIndexStatsFulltext2DFUsesHeader(t *testing.T) {
 	seg := loadedHeaderOnlySegment(t, 7)
-	idx := &Index{segments: []*Segment{seg}, liveOrd: [][]bool{nil}, globalN: 7}
+	idx := &Index{segments: []*Segment{seg}, liveOrd: []docBitset{nil}, globalN: 7}
 	stats, err := idx.Stats(t.Context())
 	require.NoError(t, err)
 	require.Equal(t, int64(1), stats.Terms)

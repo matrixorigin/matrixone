@@ -15,9 +15,11 @@
 package fulltext2
 
 import (
+	"cmp"
 	"fmt"
 	"iter"
 	"math"
+	"slices"
 	"sort"
 	"strconv"
 	"sync"
@@ -41,7 +43,6 @@ import (
 //     results and never contribute to a phrase's document frequency.
 type Index struct {
 	segments []*Segment
-	deletes  map[any]int64 // normalizeKey(pk) -> recency at/after which older copies are dead
 
 	globalN         int64
 	globalAvgDocLen float64
@@ -53,7 +54,7 @@ type Index struct {
 	// the SOLE resident liveness structure: the pk->loc map that resolve() builds to
 	// derive it is local and discarded (it was O(live docs) of Go heap — the dominant
 	// load-time floor). Mirrors bm25's ComputeLiveness []Membership.
-	liveOrd [][]bool
+	liveOrd []docBitset
 
 	// threadsSearch is the degree of parallelism for multi-segment searches, from the
 	// query's fulltext2_threads_search. The cached index keeps 0; each query searches
@@ -78,70 +79,97 @@ type docLoc struct {
 
 // NewIndex builds an index over the given loaded segments (each carrying its
 // Recency) and delete set, computing global stats and the liveness map. deletes
-// may be nil.
+// maps normalizeKey(pk) to the recency at/after which older copies are dead; it may
+// be nil. The index does not keep it.
 func NewIndex(segments []*Segment, deletes map[any]int64) *Index {
-	idx := &Index{segments: segments, deletes: deletes}
-	idx.resolve()
+	idx := &Index{segments: segments}
+	idx.resolve(deletes)
 	return idx
 }
 
 // resolve computes the live copy of each pk (highest Recency, not delete-shadowed),
 // then the global doc count + average document length; each segment's AvgDocLen is
 // set to the global value (§4) so BM25 length-normalizes consistently.
-func (idx *Index) resolve() {
+func (idx *Index) resolve(deleteSet map[any]int64) {
 	type best struct {
 		rec int64
 		loc docLoc
 	}
-	top := make(map[any]best)
+	total := 0
+	for _, seg := range idx.segments {
+		total += seg.numDocs()
+	}
+	// Keys are the pk's canonical encoded bytes: a loaded segment's key is a view of
+	// its docmap (valid while the segment is), so no pk is boxed or copied. The map
+	// lives only for this call.
+	top := make(map[string]best, total)
+	// Every pk whose stored bytes cannot be read is one identity, as its nil boxed key
+	// was; no delete names it.
+	var unreadable best
+	hasUnreadable := false
 	for si, seg := range idx.segments {
 		nd := seg.numDocs()
 		for ord := 0; ord < nd; ord++ {
-			key := normalizeKey(seg.pk(int64(ord)))
 			cand := best{seg.Recency, docLoc{si, int64(ord)}}
+			key, ok := seg.pkKey(int64(ord))
+			if !ok {
+				if !hasUnreadable || cand.rec > unreadable.rec {
+					unreadable, hasUnreadable = cand, true
+				}
+				continue
+			}
 			if cur, ok := top[key]; !ok || cand.rec > cur.rec {
 				top[key] = cand
 			}
 		}
 	}
-
-	// liveLoc (pk key -> live loc) is LOCAL: it drives the liveOrd bitmap + global stats
-	// below and is then discarded, so it never becomes part of the resident cache
-	// footprint (it was O(live docs) of Go-heap map — the biggest load-time allocation).
-	liveLoc := make(map[any]docLoc, len(top))
-	var sumDocLen int64
-	for key, b := range top {
-		if d, ok := idx.deletes[key]; ok && b.rec < d {
-			continue // shadowed by a later delete
+	var deletes map[string]int64
+	if len(deleteSet) > 0 && len(idx.segments) > 0 {
+		pkType := idx.segments[0].PkType
+		want := pkGoType(pkType)
+		deletes = make(map[string]int64, len(deleteSet))
+		for k, rec := range deleteSet {
+			if !pkValueFits(pkType, want, k) {
+				continue // a key of another type names no pk of this index
+			}
+			if b, err := encodePk(pkType, canonicalPk(pkType, k)); err == nil {
+				deletes[string(b)] = rec
+			}
 		}
-		liveLoc[key] = b.loc
+	}
+
+	// Per-segment liveness bitmap (mirrors bm25's ComputeLiveness): set each live copy's
+	// bit, then keep the bitmap only for a segment with a dead ord. A fully-live segment
+	// keeps liveOrd[si]==nil (the common single-base / append-only case). Every query
+	// and compact liveness check then indexes this O(1) instead of a pk lookup.
+	idx.liveOrd = make([]docBitset, len(idx.segments))
+	for si, seg := range idx.segments {
+		idx.liveOrd[si] = newDocBitset(seg.numDocs())
+	}
+	liveCount := make([]int, len(idx.segments))
+	var sumDocLen int64
+	markLive := func(b best) {
+		idx.liveOrd[b.loc.si].set(int(b.loc.ord))
+		liveCount[b.loc.si]++
+		idx.globalN++
 		sumDocLen += int64(idx.segments[b.loc.si].docLen[b.loc.ord])
 	}
-	idx.globalN = int64(len(liveLoc))
+	for key, b := range top {
+		if d, ok := deletes[key]; ok && b.rec < d {
+			continue // shadowed by a later delete
+		}
+		markLive(b)
+	}
+	if hasUnreadable {
+		markLive(unreadable)
+	}
 	if idx.globalN > 0 {
 		idx.globalAvgDocLen = float64(sumDocLen) / float64(idx.globalN)
 	}
-	for _, seg := range idx.segments {
-		seg.AvgDocLen = idx.globalAvgDocLen
-	}
-
-	// Per-segment liveness bitmap (mirrors bm25's ComputeLiveness): a fully-live
-	// segment keeps liveOrd[si]==nil (the common single-base / append-only case) so it
-	// costs no O(doc-count) allocation; otherwise mark each live ord true. Every query
-	// and compact liveness check then indexes this O(1) instead of keyOf+map per candidate.
-	idx.liveOrd = make([][]bool, len(idx.segments))
-	liveCount := make([]int, len(idx.segments))
-	for _, loc := range liveLoc {
-		liveCount[loc.si]++
-	}
 	for si, seg := range idx.segments {
-		if liveCount[si] < seg.numDocs() { // some dead ord in this segment → need the bitmap
-			idx.liveOrd[si] = make([]bool, seg.numDocs())
-		}
-	}
-	for _, loc := range liveLoc {
-		if b := idx.liveOrd[loc.si]; b != nil {
-			b[loc.ord] = true
+		seg.AvgDocLen = idx.globalAvgDocLen
+		if liveCount[si] == seg.numDocs() {
+			idx.liveOrd[si] = nil
 		}
 	}
 }
@@ -171,8 +199,7 @@ func (idx *Index) pkType() int32 {
 // liveness bitmap (nil => the segment is fully live). Same semantics as
 // livenessMembership; no pk key or map lookup needed.
 func (idx *Index) isLive(si int, ord int64) bool {
-	b := idx.liveOrd[si]
-	return b == nil || b[ord]
+	return idx.liveOrd[si].live(ord)
 }
 
 // liveTermDF returns the number of live documents in segment si that contain p.
@@ -188,7 +215,7 @@ func (idx *Index) liveTermDF(si int, p *termPostings) int {
 	df := 0
 	if p.docIDs != nil {
 		for _, ord := range p.docIDs {
-			if ord >= 0 && ord < int64(len(live)) && live[ord] {
+			if live.live(ord) {
 				df++
 			}
 		}
@@ -199,7 +226,7 @@ func (idx *Index) liveTermDF(si int, p *termPostings) int {
 	for b := 0; b < p.nblk(); b++ {
 		n := p.fillBlockDocs(b, docs[:])
 		for _, ord := range docs[:n] {
-			if ord >= 0 && ord < int64(len(live)) && live[ord] {
+			if live.live(ord) {
 				df++
 			}
 		}
@@ -221,41 +248,6 @@ func (idx *Index) SearchPhrase(slots []phraseSlot, algo ScoreAlgo, k int, filter
 	return top.results(idx.segments, idx.globalN, func(idf2, factor float64) float32 {
 		return float32(factor) * float32(idf2)
 	})
-}
-
-// topKResults returns the top-k results ordered by score descending. Equal scores are
-// equally relevant, so their relative order is unspecified (SQL LIMIT over a tied ORDER
-// BY key is itself unspecified) — we do NOT impose an arbitrary pk tie-break, which would
-// force a sortKey string alloc for every matched doc (the alloc storm that dominated the
-// CPU/GC profile of a query matching far more than k docs, e.g. a common single-term NL
-// phrase or a boolean union).
-//
-// Selection is a bounded SoA FastMaxHeap keyed by result index with distance = -score:
-// keeping the k smallest distances yields the k highest scores in O(n) with ZERO
-// per-candidate allocation. Pop returns largest-distance (lowest-score) first, so
-// filling the output back-to-front lands it in score-descending order.
-func topKResults(results []Result, k int) []Result {
-	if k <= 0 || len(results) == 0 {
-		return nil
-	}
-	if k > len(results) {
-		k = len(results)
-	}
-	keysBuf := make([]int64, k)
-	distsBuf := make([]float32, k)
-	h := vectorindex.NewFastMaxHeap[float32, int64](k, keysBuf, distsBuf)
-	for i := range results {
-		h.Push(int64(i), -results[i].Score)
-	}
-	out := make([]Result, k)
-	for i := k - 1; i >= 0; i-- {
-		idx, _, ok := h.Pop()
-		if !ok { // fewer than k live entries (e.g. duplicate pushes were bounded out)
-			return out[i+1:]
-		}
-		out[i] = results[idx]
-	}
-	return out
 }
 
 // SearchText tokenizes query with tok and runs an NL exact-phrase search across
@@ -389,6 +381,33 @@ func (gs *globalStats) df(term string) int {
 func (gs *globalStats) idfFor(seg *Segment, term string, pl *termPostings) float64 {
 	if gs == nil {
 		return idfSquared(seg.N, pl.df())
+	}
+	return idfSquared(gs.n, gs.df(term))
+}
+
+// dfBytes is df for a term held as bytes; only a term not yet cached is copied.
+func (gs *globalStats) dfBytes(term []byte) int {
+	gs.mu.Lock()
+	d, ok := gs.dfCache[string(term)]
+	gs.mu.Unlock()
+	if ok {
+		return d
+	}
+	return gs.df(string(term))
+}
+
+// idfForDFBytes is idfForDF for a term held as bytes.
+func (gs *globalStats) idfForDFBytes(seg *Segment, term []byte, df int) float64 {
+	if gs == nil {
+		return idfSquared(seg.N, df)
+	}
+	return idfSquared(gs.n, gs.dfBytes(term))
+}
+
+// idfForDF is idfFor for a caller that holds only the term's segment df.
+func (gs *globalStats) idfForDF(seg *Segment, term string, df int) float64 {
+	if gs == nil {
+		return idfSquared(seg.N, df)
 	}
 	return idfSquared(gs.n, gs.df(term))
 }
@@ -658,71 +677,102 @@ func (idx *Index) SearchBoolean(q BoolQuery, algo ScoreAlgo, k int, filter *pref
 		return top.results(idx.segments), nil
 	}
 	nseg := len(idx.segments)
-	// Each segment is a fully independent top-k search (own dense ord space, own WAND
-	// threshold, own per-segment heap), so the segment loop fans out across
-	// threadsSearch workers. The shared state is gs: its df caches are mutex-guarded,
-	// and its minScore floor is an atomic results-neutral pruning hint (a segment's WAND
-	// skips docs that cannot beat the best segment's k-th score). Each worker writes ONLY
-	// its own perSeg[si] slot (no shared result map during the walk). The merge below runs
-	// serially in segment order, so the winning live copy per pk is chosen exactly as the
-	// serial walk did -- parallelism is a perf hint that yields an identical top-k.
-	perSeg := make([][]Result, nseg)
-	errs := make([]error, nseg)
+	// Segments are searched on threadsSearch workers. Each worker collects into its own
+	// heap of k candidates keyed by (segment, ordinal) across every segment it claims,
+	// so the heaps hold workers×k entries, not segments×k. The shared state is gs: its
+	// df caches are mutex-guarded, and its minScore floor is an atomic results-neutral
+	// pruning hint, raised only from a full heap. Liveness is applied inside each walk,
+	// so every candidate is the one live copy of its pk; PK and INCLUDE values are
+	// decoded only for the final k.
 	workers := int(vectorindex.GetConcurrency(int64(idx.threadsSearch)))
-	if workers < 1 {
-		workers = 1
-	}
-	if workers > nseg {
-		workers = nseg
-	}
+	workers = max(1, min(workers, nseg))
 	// Keep the dense evaluator and the non-deferred single-phrase path serial.
 	if !conjunctive && !disjunctive {
 		workers = 1
 	}
+	heaps := make([]*topKHeap, workers)
+	scratch := make([]segScratch, workers)
+	errs := make([]error, workers)
 	// order is the segment visit order; ceil[si] (when non-nil) is seg si's query-score
 	// ceiling. With the WAND pre-pass on a disjunctive (bag-of-words) query, segments are
 	// visited highest-ceiling first so the shared floor climbs fastest, and a segment
 	// whose ceiling is below the floor is skipped whole (its docs cannot enter the top-k).
 	order, ceil := idx.wandPrepass(q, algo, gs, workers)
-	searchSeg := func(si int) {
-		if ceil != nil && ceil[si] < gs.floor() {
+	searchSeg := func(w, si int) {
+		if errs[w] != nil || (ceil != nil && ceil[si] < gs.floor()) {
 			return // whole-segment skip: ceiling below the global floor → no top-k doc here
 		}
-		seg := idx.segments[si]
-		allow := andAllow(mkAllow(seg, filter), &livenessMembership{idx: idx, si: si})
-		res, err := seg.SearchBoolean(q, algo, k, allow, gs)
-		if err != nil {
-			errs[si] = err
-			return
+		if heaps[w] == nil {
+			heaps[w] = newTopKHeap(k, idx.globalN)
 		}
-		perSeg[si] = res
+		seg := idx.segments[si]
+		ws := &scratch[w]
+		ws.live = livenessMembership{idx: idx, si: si}
+		allow := andAllow(mkAllow(seg, filter), &ws.live)
+		errs[w] = seg.searchBooleanInto(q, algo, k, allow, gs, heaps[w], si, ws)
 	}
-	if workers <= 1 || nseg <= 1 {
+	if workers <= 1 {
 		for _, si := range order {
-			searchSeg(si)
+			searchSeg(0, si)
 		}
 	} else {
-		fanOut(order, workers, func(_, si int) { searchSeg(si) })
+		fanOut(order, workers, searchSeg)
 	}
 	for _, e := range errs {
 		if e != nil {
 			return nil, e
 		}
 	}
-	matched := make(map[any]Result)
-	for _, res := range perSeg {
-		for _, r := range res {
-			matched[normalizeKey(r.Pk)] = r // liveness inside the walk → one live copy per pk
+	return idx.mergeTopK(heaps, k), nil
+}
+
+// mergeTopK selects the k best candidates from the worker heaps and decodes only
+// those, in descending score order; equal scores are ordered by (segment, ordinal).
+func (idx *Index) mergeTopK(heaps []*topKHeap, k int) []Result {
+	n := 0
+	for _, h := range heaps {
+		if h != nil {
+			n += h.Len()
 		}
 	}
-	if len(matched) == 0 {
-		return nil, nil
+	if n == 0 {
+		return nil
 	}
-	results := make([]Result, 0, len(matched))
-	for _, r := range matched {
-		results = append(results, r)
+	final := heaps[0]
+	if len(heaps) > 1 {
+		final = newTopKHeap(k, int64(n))
+		for _, h := range heaps {
+			if h != nil {
+				for i, key := range h.keys {
+					final.Push(key, h.dists[i])
+				}
+			}
+		}
 	}
-	return topKResults(results, k), nil
+	if final == nil {
+		return nil
+	}
+	type hit struct {
+		key  int64
+		dist float32
+	}
+	hits := make([]hit, final.Len())
+	for i, key := range final.keys {
+		hits[i] = hit{key, final.dists[i]}
+	}
+	slices.SortFunc(hits, func(a, b hit) int {
+		if a.dist != b.dist {
+			return cmp.Compare(a.dist, b.dist)
+		}
+		return cmp.Compare(a.key, b.key)
+	})
+	out := make([]Result, len(hits))
+	for i, h := range hits {
+		si, ord := splitSegKey(h.key)
+		seg := idx.segments[si]
+		out[i] = Result{Pk: seg.pk(ord), Score: -h.dist, Include: seg.decodeInclude(ord)}
+	}
+	return out
 }
 
 func (idx *Index) phraseWorkers(slots []phraseSlot) int {
@@ -925,7 +975,7 @@ func (idx *Index) ReconstructLiveDocs(positionFree bool) iter.Seq2[TokenizedDoc,
 			// Bucket ONLY this segment's live ords (keyed by ord, unique within the segment).
 			buckets := make(map[int64][]posTerm)
 			for ord := 0; ord < nd; ord++ {
-				if live == nil || live[ord] {
+				if live.live(int64(ord)) {
 					buckets[int64(ord)] = nil
 				}
 			}
