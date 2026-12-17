@@ -41,7 +41,7 @@ type FmtCtx struct {
 	// NO_BACKSLASH_ESCAPES.
 	modeIndependentStringLiterals bool
 	quoteSpecialIdentifiers       bool
-	identifierIsKeyword           func(string) bool
+	identifierNeedsQuotes         func(string) bool
 	byteExactBinaryLiterals       bool
 	paramExprOffset               bool
 	stringLiteralPositions        *[]StringLiteralPosition
@@ -93,11 +93,12 @@ func WithQuoteIdentifier() FmtCtxOption {
 }
 
 // WithQuoteSpecialIdentifiers retains quotes around names that cannot be
-// represented as bare identifiers, while keeping ordinary names readable.
-func WithQuoteSpecialIdentifiers(isKeyword func(string) bool) FmtCtxOption {
+// represented as bare identifiers. A supplied classifier determines which
+// identifiers the SQL parser accepts bare.
+func WithQuoteSpecialIdentifiers(needsQuotes func(string) bool) FmtCtxOption {
 	return func(ctx *FmtCtx) {
 		ctx.quoteSpecialIdentifiers = true
-		ctx.identifierIsKeyword = isKeyword
+		ctx.identifierNeedsQuotes = needsQuotes
 	}
 }
 

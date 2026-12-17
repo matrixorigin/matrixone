@@ -4224,16 +4224,28 @@ func (c *Compile) checkRestoredTableForeignKeys(db, table string, id uint64, sna
 	switch level {
 	case tree.RestoreCloneLevelTable, tree.RestoreCloneLevelDatabase:
 	case tree.NormalCloneLevelTable, tree.NormalCloneLevelDatabase:
-		if !plan2.IsSnapshotValid(snapshot) {
+		historical, ok := ctx.Value(tree.CloneHistoricalCtxKey{}).(bool)
+		if !ok {
+			historical = plan2.IsSnapshotValid(snapshot)
+		}
+		if !historical {
 			return nil
 		}
 	default:
 		return nil
 	}
 	databaseOnly := level == tree.RestoreCloneLevelDatabase || level == tree.NormalCloneLevelDatabase
-	enabled, err := plan2.ResolveForeignKeyChecks(ctx, c.proc.GetResolveVariableFunc())
-	if err != nil || !enabled {
-		return err
+	// Explicit FK context flags still take precedence over the saved session value.
+	if outer, ok := ctx.Value(tree.CloneOuterForeignKeyChecksCtxKey{}).(bool); ok &&
+		ctx.Value(defines.IgnoreForeignKey{}) == nil && ctx.Value(defines.DisableFkCheck{}) == nil {
+		if !outer {
+			return nil
+		}
+	} else {
+		enabled, err := plan2.ResolveForeignKeyChecks(ctx, c.proc.GetResolveVariableFunc())
+		if err != nil || !enabled {
+			return err
+		}
 	}
 	txn := c.proc.GetTxnOperator()
 	_, _, child, err := c.e.GetRelationById(ctx, txn, id)

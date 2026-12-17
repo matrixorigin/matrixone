@@ -329,7 +329,16 @@ func (node *ComparisonExpr) Format(ctx *FmtCtx) {
 		ctx.PrintExpr(node, node.Left, true)
 		ctx.WriteByte(' ')
 	}
-	ctx.WriteString(node.Op.ToString())
+	op := node.Op.ToString()
+	if ctx.quoteSpecialIdentifiers {
+		switch node.Op {
+		case REG_MATCH:
+			op = "regexp"
+		case NOT_REG_MATCH:
+			op = "not regexp"
+		}
+	}
+	ctx.WriteString(op)
 	ctx.WriteByte(' ')
 
 	if node.SubOp != ComparisonOp(0) {
@@ -950,10 +959,10 @@ type ResolvableFunctionReference struct {
 func (node *ResolvableFunctionReference) Format(ctx *FmtCtx) {
 	// Special-identifier quoting is for column references. Built-in function
 	// names may need their bare keyword token to match the parser's grammar.
-	keyword := ctx.identifierIsKeyword
-	ctx.identifierIsKeyword = nil
+	needsQuotes := ctx.identifierNeedsQuotes
+	ctx.identifierNeedsQuotes = nil
 	node.FunctionReference.(*UnresolvedName).Format(ctx)
-	ctx.identifierIsKeyword = keyword
+	ctx.identifierNeedsQuotes = needsQuotes
 }
 
 func FuncName2ResolvableFunctionReference(funcName *UnresolvedName) ResolvableFunctionReference {

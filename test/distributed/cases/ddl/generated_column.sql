@@ -549,6 +549,32 @@ alter table t_kw_mixed add column note int, algorithm=copy;
 show create table t_kw_mixed;
 select id,g from t_kw_mixed order by id;
 
+-- COPY must preserve identifier spelling and use the source columns.
+create table t_gen_ident(id int primary key, `1` int, `a-b` int, g int as (`1`) stored, h int as (`a-b`) stored);
+insert into t_gen_ident(id,`1`,`a-b`) values (1,7,7);
+show create table t_gen_ident;
+alter table t_gen_ident change `1` `1` bigint, change `a-b` `a-b` bigint, algorithm=copy;
+select `1`,g,`a-b`,h from t_gen_ident;
+alter table t_gen_ident change `1` `1` int, change `a-b` `a-b` int, modify g int as (`1`) stored, modify h int as (`a-b`) stored, algorithm=copy;
+select `1`,g,`a-b`,h from t_gen_ident;
+
+create table t_gen_chain(id int primary key, a int, g int as (a+1) stored, h bigint as (g+1) stored);
+insert into t_gen_chain(id,a) values (1,7);
+alter table t_gen_chain modify g bigint as (a+1) stored, algorithm=copy;
+select g,h from t_gen_chain;
+create table t_gen_chain_fresh(id int primary key, a int, g bigint as (a+1) stored, h bigint as (g+1) stored);
+insert into t_gen_chain_fresh(id,a) values (1,7);
+select count(*) as mismatches from t_gen_chain c join t_gen_chain_fresh f using(id) where not (c.g <=> f.g and c.h <=> f.h);
+
+create table t_dt_sub(id int primary key, dt datetime(1), g datetime(4) as (date_sub(dt, interval 0.1001 second)) stored);
+insert into t_dt_sub(id,dt) values (1,'2024-01-01 00:00:01.2');
+alter table t_dt_sub change dt dt datetime(4), algorithm=copy;
+insert into t_dt_sub(id,dt) values (2,'2024-01-01 00:00:01.2341');
+select id,g from t_dt_sub order by id;
+create table t_dt_sub_fresh(id int primary key, dt datetime(4), g datetime(4) as (date_sub(dt, interval 0.1001 second)) stored);
+insert into t_dt_sub_fresh(id,dt) values (1,'2024-01-01 00:00:01.2'),(2,'2024-01-01 00:00:01.2341');
+select count(*) as mismatches from t_dt_sub c join t_dt_sub_fresh f using(id) where not (c.g <=> f.g);
+
 -- ============================================================
 -- 44. Cleanup
 -- ============================================================

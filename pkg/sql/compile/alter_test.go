@@ -2760,10 +2760,15 @@ func TestRestoredTableForeignKeyStoredValueSQL(t *testing.T) {
 }
 
 func TestRestoredTableForeignKeysByScope(t *testing.T) {
+	live, historical := false, true
 	for _, tc := range []struct {
 		name       string
 		level      tree.CloneLevelType
 		snapshot   bool
+		historical *bool
+		outer      *bool
+		ignore     *bool
+		disable    *bool
 		parentDB   string
 		disabled   bool
 		wantCheck  bool
@@ -2777,6 +2782,15 @@ func TestRestoredTableForeignKeysByScope(t *testing.T) {
 		{name: "clone snapshot database internal", level: tree.NormalCloneLevelDatabase, snapshot: true, parentDB: "target"},
 		{name: "live table clone", level: tree.NormalCloneLevelTable},
 		{name: "live database clone", level: tree.NormalCloneLevelDatabase},
+		{name: "live table with pinned read fence", level: tree.NormalCloneLevelTable, snapshot: true, historical: &live},
+		{name: "live database with pinned read fence", level: tree.NormalCloneLevelDatabase, snapshot: true, historical: &live},
+		{name: "historical table with pinned snapshot", level: tree.NormalCloneLevelTable, snapshot: true, historical: &historical, parentDB: "target", wantCheck: true, wantOrphan: true},
+		{name: "historical database with pinned snapshot", level: tree.NormalCloneLevelDatabase, snapshot: true, historical: &historical, parentDB: "outside", wantCheck: true},
+		{name: "cyclic clone checks enabled by caller", level: tree.NormalCloneLevelDatabase, snapshot: true, historical: &historical, parentDB: "outside", outer: &historical, disabled: true, wantCheck: true, wantOrphan: true},
+		{name: "cyclic clone checks disabled by caller", level: tree.NormalCloneLevelDatabase, snapshot: true, historical: &historical, outer: &live},
+		{name: "ignore overrides enabled caller", level: tree.NormalCloneLevelDatabase, snapshot: true, outer: &historical, ignore: &historical},
+		{name: "disable overrides enabled caller", level: tree.NormalCloneLevelDatabase, snapshot: true, outer: &historical, disable: &historical},
+		{name: "explicit enable overrides disabled caller", level: tree.NormalCloneLevelDatabase, snapshot: true, outer: &live, ignore: &live, parentDB: "outside", wantCheck: true},
 		{name: "account restore", level: tree.RestoreCloneLevelAccount, snapshot: true},
 		{name: "checks disabled", level: tree.RestoreCloneLevelDatabase, parentDB: "outside", disabled: true},
 	} {
@@ -2785,9 +2799,24 @@ func TestRestoredTableForeignKeysByScope(t *testing.T) {
 			spy := &alterCopyInsertSpyExecutor{}
 			c := newAlterCopyPrecheckCompile(t, ctrl, spy)
 			c.proc.Ctx = context.WithValue(c.proc.Ctx, tree.CloneLevelCtxKey{}, tc.level)
+			if tc.historical != nil {
+				c.proc.Ctx = context.WithValue(c.proc.Ctx, tree.CloneHistoricalCtxKey{}, *tc.historical)
+			}
+			if tc.outer != nil {
+				c.proc.Ctx = context.WithValue(c.proc.Ctx, tree.CloneOuterForeignKeyChecksCtxKey{}, *tc.outer)
+			}
+			if tc.ignore != nil {
+				c.proc.Ctx = context.WithValue(c.proc.Ctx, defines.IgnoreForeignKey{}, *tc.ignore)
+			}
+			if tc.disable != nil {
+				c.proc.Ctx = context.WithValue(c.proc.Ctx, defines.DisableFkCheck{}, *tc.disable)
+			}
 			if tc.disabled {
 				c.proc.SetResolveVariableFunc(func(name string, _, _ bool) (any, error) {
-					require.Equal(t, "foreign_key_checks", name)
+					if name != "foreign_key_checks" {
+						return int64(1), nil
+					}
+					require.Nil(t, tc.outer, "outer policy should avoid reading the session FK switch")
 					return int64(0), nil
 				})
 			}
@@ -2795,7 +2824,7 @@ func TestRestoredTableForeignKeysByScope(t *testing.T) {
 			if tc.snapshot {
 				snapshot = &plan2.Snapshot{TS: &timestamp.Timestamp{PhysicalTime: 1}}
 			}
-			if tc.parentDB != "" && !tc.disabled {
+			if tc.parentDB != "" && (!tc.disabled || tc.wantCheck) {
 				child := mock_frontend.NewMockRelation(ctrl)
 				parent := mock_frontend.NewMockRelation(ctrl)
 				eng := c.e.(*mock_frontend.MockEngine)

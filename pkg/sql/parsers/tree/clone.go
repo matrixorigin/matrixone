@@ -42,6 +42,14 @@ func init() {
 }
 
 type CloneLevelCtxKey struct{}
+
+// CloneHistoricalCtxKey records whether the caller specified a source time.
+type CloneHistoricalCtxKey struct{}
+
+// CloneOuterForeignKeyChecksCtxKey records the caller's FK policy while a
+// cyclic database clone temporarily disables checks for table creation.
+type CloneOuterForeignKeyChecksCtxKey struct{}
+
 type CloneLevelType uint64
 type CloneStmtType int
 

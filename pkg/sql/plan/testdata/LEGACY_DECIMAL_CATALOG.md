@@ -102,9 +102,13 @@ repair the key. A range, duplicate-key or foreign-key error rolls back the
 whole operation, including tables already restored in the same transaction.
 A table-level snapshot or PITR restore also checks outgoing foreign keys
 to live non-self parents. A database-level snapshot or PITR restore checks
-outgoing foreign keys to live parents in other databases. Historical table
-and database clones use the same scope rules. The restore or clone locks
-each checked parent table in its transaction before reading parent keys.
+outgoing foreign keys to live parents in other databases. Table and database
+clones use the same scope rules when the user requests a historical source.
+Live clones, including autocommit clones with an internal read timestamp,
+skip these checks. Historical database clones with internal FK cycles still
+check live external parents when the caller has `foreign_key_checks = 1`.
+The restore or clone locks each checked parent table in its transaction
+before reading parent keys.
 A missing parent key fails the operation with 1452 and rolls it back when
 foreign key checks are enabled. A NULL in any child component exempts the
 tuple under MATCH SIMPLE. As in INSERT, ENUM keys match by stored ordinal

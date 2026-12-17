@@ -129,12 +129,14 @@ func alterCopyGeneratedPositions(old, target *TableDef, ids map[uint64]*ColDef) 
 // Rebind from SQL because the stored plan already contains type-dependent
 // lowerings, including folded ENUM ordinals and implicit temporal casts.
 func rebindAlterCopyGeneratedColumn(ctx context.Context, src, dst *ColDef, old, target []*ColDef) (*plan.GeneratedCol, error) {
-	origin, verified := generatedColumnOrigin(ctx, src, old)
+	origin, verified := resolveGeneratedColumnOrigin(ctx, src, old, true)
 	if verified {
 		bound, err := bindGeneratedColumnOrigin(ctx, origin, dst, target, src.GeneratedCol.IsStored)
 		if err == nil {
 			return bound, nil
 		}
+		return nil, moerr.NewNotSupportedf(ctx,
+			"cannot rebind generated column '%s' after a dependency type change (%v); redefine it with MODIFY COLUMN", dst.Name, err)
 	}
 	return nil, moerr.NewNotSupportedf(ctx,
 		"cannot rebind generated column '%s' after a dependency type change; redefine it with MODIFY COLUMN", dst.Name)
@@ -270,25 +272,46 @@ func alterCopyPreservedGeneratedColumns(old, target *TableDef, alterCtx *AlterTa
 	return result
 }
 
-// The keyword table also contains contextual keywords such as STATUS and DATE.
-// Cache parser classifications over this finite vocabulary.
-var generatedKeywordQuotes sync.Map
+// Keep the uncommon parser classifications bounded across tables and tenants.
+var generatedIdentifierQuotes = struct {
+	sync.Mutex
+	quotes map[string]bool
+}{quotes: make(map[string]bool)}
 
 func quoteGeneratedIdentifier(name string) bool {
-	if !mysql.IsKeyword(name) {
+	if isPlainGeneratedIdentifier(name) && !mysql.IsKeyword(name) {
 		return false
 	}
-	name = sqlcompat.ToLower(name)
-	if quote, ok := generatedKeywordQuotes.Load(name); ok {
-		return quote.(bool)
+	generatedIdentifierQuotes.Lock()
+	quote, ok := generatedIdentifierQuotes.quotes[name]
+	generatedIdentifierQuotes.Unlock()
+	if ok {
+		return quote
 	}
-	quote := !generatedKeywordIsBareColumn(name)
-	generatedKeywordQuotes.Store(name, quote)
+	quote = !generatedIdentIsBareColumn(name)
+	generatedIdentifierQuotes.Lock()
+	if len(generatedIdentifierQuotes.quotes) >= 2048 {
+		clear(generatedIdentifierQuotes.quotes)
+	}
+	generatedIdentifierQuotes.quotes[name] = quote
+	generatedIdentifierQuotes.Unlock()
 	return quote
 }
 
-func generatedKeywordIsBareColumn(word string) bool {
-	stmt, err := mysql.ParseOne(context.Background(), "SELECT "+word, 1)
+func isPlainGeneratedIdentifier(name string) bool {
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if c == '_' || c == '$' || 'A' <= c && c <= 'Z' || 'a' <= c && c <= 'z' ||
+			i > 0 && '0' <= c && c <= '9' {
+			continue
+		}
+		return false
+	}
+	return name != ""
+}
+
+func generatedIdentIsBareColumn(name string) bool {
+	stmt, err := mysql.ParseOne(context.Background(), "SELECT "+name, 1)
 	if err != nil {
 		return false
 	}
@@ -301,8 +324,12 @@ func generatedKeywordIsBareColumn(word string) bool {
 	if !ok || len(clause.Exprs) != 1 {
 		return false
 	}
-	ref, ok := clause.Exprs[0].Expr.(*tree.UnresolvedName)
-	return ok && ref.NumParts == 1 && ref.ColName() == word
+	expr := clause.Exprs[0]
+	if expr.As != nil && !expr.As.Empty() {
+		return false
+	}
+	ref, ok := expr.Expr.(*tree.UnresolvedName)
+	return ok && ref.NumParts == 1 && ref.ColName() == sqlcompat.ToLower(name)
 }
 
 func formatGeneratedColumnExpr(expr tree.Expr) string {
@@ -339,9 +366,13 @@ func bindGeneratedColumnOrigin(ctx context.Context, origin string, col *ColDef, 
 	return buildGeneratedExpr(spec, col.Typ, cols, ctx)
 }
 
-// generatedColumnOrigin returns replayable SQL when the catalog expression
-// confirms a recovery. A display caller can still use the raw SQL on failure.
+// generatedColumnOrigin returns display SQL and verifies any spelling that
+// could be ambiguous. On recovery failure it returns the stored text.
 func generatedColumnOrigin(ctx context.Context, col *ColDef, cols []*ColDef) (string, bool) {
+	return resolveGeneratedColumnOrigin(ctx, col, cols, false)
+}
+
+func resolveGeneratedColumnOrigin(ctx context.Context, col *ColDef, cols []*ColDef, verifySource bool) (string, bool) {
 	gen := col.GeneratedCol
 	origin := gen.OriginString
 	names := make(map[string]string)
@@ -357,12 +388,7 @@ func generatedColumnOrigin(ctx context.Context, col *ColDef, cols []*ColDef) (st
 	}); err != nil {
 		return origin, false
 	}
-	if len(names) == 0 {
-		return origin, true
-	}
-
-	candidate, literals := quoteGeneratedKeywordTokens(origin, names)
-	if candidate == origin && !literals {
+	if len(names) == 0 && !verifySource {
 		return origin, true
 	}
 	matches := func(sql string) bool {
@@ -374,6 +400,7 @@ func generatedColumnOrigin(ctx context.Context, col *ColDef, cols []*ColDef) (st
 	if matches(origin) {
 		return origin, true
 	}
+	candidate, literals := quoteGeneratedKeywordTokens(origin, names)
 	if candidate != origin && matches(candidate) {
 		return candidate, true
 	}
@@ -414,20 +441,11 @@ func quoteGeneratedKeywordTokens(origin string, names map[string]string) (string
 	start := 0
 	literals := false
 	for i, tok := range tokens {
+		// Quoted identifiers and strings end at their closing delimiter.
+		if tok.start < start || origin[tok.start:tok.end] != tok.word {
+			continue
+		}
 		key := sqlcompat.ToLower(tok.word)
-		name, ok := names[key]
-		if !ok || tok.start < start || origin[tok.start:tok.end] != tok.word {
-			// Quoted identifiers and strings end at their closing delimiter.
-			continue
-		}
-		switch key {
-		case "null", "true", "false":
-			literals = true
-			continue
-		}
-		if i+1 < len(tokens) && tokens[i+1].kind == '(' {
-			continue
-		}
 		var prev, next int
 		if i > 0 {
 			prev = tokens[i-1].kind
@@ -435,7 +453,25 @@ func quoteGeneratedKeywordTokens(origin string, names map[string]string) (string
 		if i+1 < len(tokens) {
 			next = tokens[i+1].kind
 		}
-		if generatedKeywordSyntax(key, prev, next) {
+		// Older formatters emitted the internal operator name.
+		if key == "reg_match" && next != 0 && generatedKeywordSyntax("regexp", prev, next) {
+			sql.WriteString(origin[start:tok.start])
+			sql.WriteString("regexp")
+			start = tok.end
+			continue
+		}
+		name, ok := names[key]
+		if !ok || !mysql.IsKeyword(key) {
+			// A numeric token can be a literal even when a referenced
+			// column has the same spelling.
+			continue
+		}
+		switch key {
+		case "null", "true", "false":
+			literals = true
+			continue
+		}
+		if next == '(' || generatedKeywordSyntax(key, prev, next) {
 			continue
 		}
 		sql.WriteString(origin[start:tok.start])
@@ -563,9 +599,27 @@ func recoverGeneratedKeywordLiterals(ast tree.Expr, bound *Expr, cols []*ColDef)
 	case *tree.UnaryExpr:
 		unary(&node.Expr)
 	case *tree.ComparisonExpr:
-		pair(&node.Left, &node.Right)
-		if len(args) == 3 && node.Escape != nil {
-			node.Left, node.Right, node.Escape = walk(node.Left, args[0]), walk(node.Right, args[1]), walk(node.Escape, args[2])
+		cmp := bound.GetF()
+		if cmp.GetFunc().GetObjName() == "not" && len(args) == 1 {
+			cmp = args[0].GetF()
+		}
+		cmpArgs := cmp.GetArgs()
+		switch len(cmpArgs) {
+		case 2:
+			node.Left = walk(node.Left, cmpArgs[0])
+			op := cmp.GetFunc().GetObjName()
+			if tuple, ok := node.Right.(*tree.Tuple); ok && len(tuple.Exprs) == 1 &&
+				(node.Op == tree.IN || node.Op == tree.NOT_IN) && (op == "=" || op == "!=") {
+				tuple.Exprs[0] = walk(tuple.Exprs[0], cmpArgs[1])
+			} else {
+				node.Right = walk(node.Right, cmpArgs[1])
+			}
+		case 3:
+			if node.Escape != nil {
+				node.Left = walk(node.Left, cmpArgs[0])
+				node.Right = walk(node.Right, cmpArgs[1])
+				node.Escape = walk(node.Escape, cmpArgs[2])
+			}
 		}
 	case *tree.AndExpr:
 		pair(&node.Left, &node.Right)

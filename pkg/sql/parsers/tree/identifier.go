@@ -47,8 +47,15 @@ func (node *IdentifierList) Format(ctx *FmtCtx) {
 }
 
 func (ctx *FmtCtx) WriteIdentifier(identifier Identifier) {
-	if ctx.quoteIdentifier || ctx.quoteSpecialIdentifiers &&
-		(requiresIdentifierQuotes(identifier) || (ctx.identifierIsKeyword != nil && ctx.identifierIsKeyword(string(identifier)))) {
+	quote := ctx.quoteIdentifier
+	if !quote && ctx.quoteSpecialIdentifiers {
+		if ctx.identifierNeedsQuotes != nil {
+			quote = ctx.identifierNeedsQuotes(string(identifier))
+		} else {
+			quote = requiresIdentifierQuotes(identifier)
+		}
+	}
+	if quote {
 		ctx.WriteByte('`')
 		ctx.WriteString(strings.ReplaceAll(string(identifier), "`", "``"))
 		ctx.WriteByte('`')

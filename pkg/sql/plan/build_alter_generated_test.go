@@ -220,6 +220,11 @@ func TestAlterCopyGeneratedRebindMatchesCreate(t *testing.T) {
 		{"interval lowering", "dt datetime(1)", "dt datetime(4)",
 			"g datetime(4) as (date_add(dt, interval 1 second)) stored, h datetime(4) as (dt + interval 1 second) stored",
 			map[string]string{"dt": "2024-01-01 00:00:01.2341"}, []string{"2024-01-01 00:00:02.2341", "2024-01-01 00:00:02.2341"}},
+		{"fractional date_sub", "dt datetime(1)", "dt datetime(4)",
+			"g datetime(4) as (date_sub(dt, interval 0.1001 second)) stored",
+			map[string]string{"dt": "2024-01-01 00:00:01.2341"}, []string{"2024-01-01 00:00:01.1340"}},
+		{"generated dependency", "a int, g int as (a+1) stored", "a int, g bigint as (a+1) stored",
+			"h bigint as (g+1) stored", map[string]string{"a": "7"}, []string{"8", "9"}},
 		{"enum binary", "v enum('red','blue')", "v enum('blue','red')",
 			"g bool as (v = 'red') stored, h bool as (v != 'red') stored, j bool as (v <=> 'red') stored, k int as (g+1) stored",
 			map[string]string{"v": "2"}, []string{"true", "false", "true", "2"}},
@@ -243,7 +248,11 @@ func TestAlterCopyGeneratedRebindMatchesCreate(t *testing.T) {
 			cc := opt.CurrentContext().(*MockCompilerContext)
 			cc.tables["t"], cc.objects["t"] = src, &ObjectRef{ObjName: "t"}
 			column, _, _ := strings.Cut(tc.after, " ")
-			alter, err := runOneStmt(opt, t, "alter table t change "+column+" "+tc.after+", algorithm=copy")
+			action := "change " + column + " " + tc.after
+			if _, generated, ok := strings.Cut(tc.after, ", "); ok {
+				action = "modify " + generated
+			}
+			alter, err := runOneStmt(opt, t, "alter table t "+action+", algorithm=copy")
 			require.NoError(t, err)
 			dst := alter.GetDdl().GetAlterTable().CopyTableDef
 			spec := fresh.GetDdl().GetCreateTable().TableDef
@@ -267,20 +276,28 @@ func TestAlterCopyGeneratedRebindMatchesCreate(t *testing.T) {
 
 func TestGeneratedKeywordOriginRecovery(t *testing.T) {
 	mixed := strings.TrimSuffix(strings.Repeat("ifnull(`NULL`, NULL) + ", 5), " + ")
-	for _, tc := range []struct{ expression, legacy, want string }{
-		{"`NULL`", "NULL", "`NULL`"},
-		{"NULL", "null", "null"},
-		{"ifnull(`NULL`, NULL)", "ifnull(NULL, null)", "ifnull(`NULL`, null)"},
-		{"`SELECT`", "SELECT", "`select`"},
-		{"`order`+1", "(order + 1)", "(`order` + 1)"},
-		{"`MiX``ed Name`+`ORDER`", "", "(`MiX``ed Name` + `ORDER`)"},
-		{"`order`+`select`", "(order + select)", "(`order` + `select`)"},
-		{"if(`TRUE`, true, `FALSE`)", "if(TRUE, true, FALSE)", "if(`TRUE`, true, `FALSE`)"},
-		{mixed, strings.ReplaceAll(mixed, "`", ""), ""},
+	for _, tc := range []struct{ expression, legacy, want, retype string }{
+		{"`NULL`", "NULL", "`NULL`", ""},
+		{"NULL", "null", "null", ""},
+		{"ifnull(`NULL`, NULL)", "ifnull(NULL, null)", "ifnull(`NULL`, null)", ""},
+		{"`SELECT`", "SELECT", "`select`", ""},
+		{"`order`+1", "(order + 1)", "(`order` + 1)", ""},
+		{"`MiX``ed Name`+`ORDER`", "", "(`MiX``ed Name` + `ORDER`)", ""},
+		{"`order`+`select`", "(order + select)", "(`order` + `select`)", ""},
+		{"if(`TRUE`, true, `FALSE`)", "if(TRUE, true, FALSE)", "if(`TRUE`, true, `FALSE`)", ""},
+		{"`TRUE` NOT LIKE 'x%'", "TRUE not like 'x%'", "`TRUE` not like 'x%'", "`TRUE` `TRUE` varchar(16)"},
+		{"`TRUE` NOT REGEXP '^x'", "TRUE not reg_match '^x'", "`TRUE` not regexp '^x'", "`TRUE` `TRUE` varchar(16)"},
+		{"`TRUE` IN ('a')", "TRUE in ('a')", "(`TRUE` in ('a'))", "`TRUE` `TRUE` varchar(16)"},
+		{"`NULL` NOT IN (1)", "NULL not in (1)", "`NULL` not in (1)", "`NULL` `NULL` bigint"},
+		{mixed, strings.ReplaceAll(mixed, "`", ""), "", ""},
 	} {
 		t.Run(tc.expression, func(t *testing.T) {
 			opt := NewMockOptimizer(true)
-			p, err := runOneStmt(opt, t, "create table t (id int primary key, `NULL` int, `select` int, `order` int, `TRUE` int, `FALSE` int, `MiX``ed Name` int, g int as ("+tc.expression+") stored)")
+			create := "create table t (id int primary key, `NULL` int, `select` int, `order` int, `TRUE` int, `FALSE` int, `MiX``ed Name` int, g int as (" + tc.expression + ") stored)"
+			if strings.HasPrefix(tc.retype, "`TRUE`") {
+				create = strings.Replace(create, "`TRUE` int", "`TRUE` varchar(8)", 1)
+			}
+			p, err := runOneStmt(opt, t, create)
 			require.NoError(t, err)
 			def := p.GetDdl().GetCreateTable().TableDef
 			col := FindColumn(def.Cols, "g")
@@ -326,37 +343,97 @@ func TestGeneratedKeywordOriginRecovery(t *testing.T) {
 			require.NoError(t, err)
 			alter := copyPlan.GetDdl().GetAlterTable()
 			require.True(t, AlterCopyPreservedGeneratedColumns(alter, nil)["g"])
+
+			if tc.retype != "" {
+				retyped, err := runOneStmt(opt, t, "alter table t change "+tc.retype+", algorithm=copy")
+				require.NoError(t, err)
+				name, typ, _ := strings.Cut(tc.retype, " ")
+				before := name + " int"
+				if name == "`TRUE`" {
+					before = name + " varchar(8)"
+				}
+				freshSQL := strings.Replace(create, before, typ, 1)
+				fresh, err := runOneStmt(opt, t, freshSQL)
+				require.NoError(t, err)
+				target := retyped.GetDdl().GetAlterTable().CopyTableDef
+				expected := fresh.GetDdl().GetCreateTable().TableDef
+				require.True(t, generatedOriginExprEqual(t.Context(),
+					FindColumn(expected.Cols, "g").GeneratedCol.Expr, FindColumn(target.Cols, "g").GeneratedCol.Expr))
+			}
 		})
 	}
 }
 
-func TestGeneratedKeywordOriginFallback(t *testing.T) {
-	opt := NewMockOptimizer(true)
-	created, err := runOneStmt(opt, t, "create table t (id int primary key, `order` int, g int as (`order`) stored)")
-	require.NoError(t, err)
-	def := created.GetDdl().GetCreateTable().TableDef
-	for i, col := range def.Cols {
-		col.ColId, col.Seqnum = uint64(i+1), uint32(i+1)
+func TestGeneratedOriginFallbackAndCopy(t *testing.T) {
+	for _, tc := range []struct {
+		name, expression, legacy string
+		want                     string
+	}{
+		{"1", "`1`", "1", "7"},
+		{"a-b", "`a-b`", "a-b", "7"},
+		{"interval", "`interval` + 1", "interval + 1", "8"},
+		{"order", "`order`", "order +", "7"},
+		{"ordinary", "ordinary", "1", "7"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			opt := NewMockOptimizer(true)
+			ident := "`" + tc.name + "`"
+			created, err := runOneStmt(opt, t, "create table t (id int primary key, "+ident+" int, g int as ("+tc.expression+") stored)")
+			require.NoError(t, err)
+			def := created.GetDdl().GetCreateTable().TableDef
+			for i, col := range def.Cols {
+				col.ColId, col.Seqnum = uint64(i+1), uint32(i+1)
+			}
+			cc := opt.CurrentContext().(*MockCompilerContext)
+			cc.tables["t"], cc.objects["t"] = def, &ObjectRef{ObjName: "t"}
+			g := FindColumn(def.Cols, "g")
+			retype := "alter table t change " + ident + " " + ident + " bigint"
+			assertValue := func(p *pb.Plan) {
+				t.Helper()
+				dst := p.GetDdl().GetAlterTable().CopyTableDef
+				value, err := evalLegacyRow(t, dst, FindColumn(dst.Cols, "g").GeneratedCol.Expr, map[string]string{tc.name: "7"})
+				require.NoError(t, err)
+				require.Equal(t, tc.want, value)
+			}
+			if tc.name == "1" || tc.name == "a-b" {
+				require.Equal(t, ident, g.GeneratedCol.OriginString)
+				fresh, err := runOneStmt(opt, t, retype+", algorithm=copy")
+				require.NoError(t, err)
+				assertValue(fresh)
+			}
+
+			g.GeneratedCol.OriginString = tc.legacy
+			show, parsed, err := ConstructCreateTableSQL(cc, def, nil, false, nil)
+			require.NoError(t, err)
+			if parsed != nil {
+				parsed.Free()
+			}
+			if tc.name == "order" || tc.name == "interval" {
+				require.Nil(t, parsed)
+			}
+			require.Contains(t, show, "AS ("+tc.legacy+") STORED")
+			if tc.name != "ordinary" {
+				origin, verified := generatedColumnOrigin(t.Context(), g, def.Cols)
+				require.False(t, verified)
+				require.Equal(t, tc.legacy, origin)
+			}
+
+			copyPlan, err := runOneStmt(opt, t, "alter table t add v int first, algorithm=copy")
+			require.NoError(t, err)
+			require.True(t, AlterCopyPreservedGeneratedColumns(copyPlan.GetDdl().GetAlterTable(), nil)["g"])
+			_, err = runOneStmt(opt, t, retype+", algorithm=copy")
+			require.ErrorContains(t, err, "redefine it with MODIFY COLUMN")
+			explicit, err := runOneStmt(opt, t, retype+", modify g int as ("+tc.expression+") stored, algorithm=copy")
+			require.NoError(t, err)
+			assertValue(explicit)
+		})
 	}
-	FindColumn(def.Cols, "g").GeneratedCol.OriginString = "order +"
-	cc := opt.CurrentContext().(*MockCompilerContext)
-	cc.tables["t"], cc.objects["t"] = def, &ObjectRef{ObjName: "t"}
-	show, parsed, err := ConstructCreateTableSQL(cc, def, nil, false, nil)
-	require.NoError(t, err)
-	require.Nil(t, parsed)
-	require.Contains(t, show, "AS (order +) STORED")
-	_, err = runOneStmt(opt, t, "alter table t add v int, algorithm=copy")
-	require.NoError(t, err)
-	_, err = runOneStmt(opt, t, "alter table t change `order` `order` bigint, algorithm=copy")
-	require.ErrorContains(t, err, "redefine it with MODIFY COLUMN")
-	_, err = runOneStmt(opt, t, "alter table t change `order` `order` bigint, modify g int as (`order` + 1) stored, algorithm=copy")
-	require.NoError(t, err)
 }
 
 func TestGeneratedKeywordOriginKeepsContextualColumn(t *testing.T) {
 	// ID is emitted as an identifier token. KEY_BLOCK_SIZE is a contextual
 	// keyword that is also accepted as an unquoted column reference.
-	for _, name := range []string{"id", "key_block_size", "status", "type", "value", "date", "time", "count", "user", "level", "comment", "year", "data", "text", "position"} {
+	for _, name := range []string{"id", "key_block_size", "status", "type", "value", "date", "time", "count", "user", "level", "comment", "year", "data", "text", "position", "$name"} {
 		t.Run(name, func(t *testing.T) {
 			opt := NewMockOptimizer(true)
 			sql := "create table t (`" + name + "` int, g decimal(4,2) as (case when `" +
@@ -374,6 +451,15 @@ func TestGeneratedKeywordOriginKeepsContextualColumn(t *testing.T) {
 			require.Equal(t, origin, gen.OriginString)
 			require.Equal(t, col.GeneratedCol.Expr, gen.Expr)
 		})
+	}
+}
+
+func TestGeneratedIdentifierQuotesFollowMySQLParser(t *testing.T) {
+	for _, name := range []string{"café", "列"} {
+		ref := tree.NewUnresolvedColName(name)
+		_, err := mysql.ParseOne(t.Context(), "select "+name, 1)
+		require.Error(t, err)
+		require.Equal(t, "`"+name+"`", formatGeneratedColumnExpr(ref))
 	}
 }
 
