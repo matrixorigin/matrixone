@@ -70,6 +70,8 @@ type Routine struct {
 
 	cancelled atomic.Bool
 
+	proxyCheckoutAllowed atomic.Bool
+
 	connectionBeCounted atomic.Bool
 
 	mu sync.Mutex
@@ -77,7 +79,7 @@ type Routine struct {
 	// the id of goroutine that executes the request
 	goroutineID uint64
 
-	restricted atomic.Bool
+	restricted atomic.Uint64
 
 	expired atomic.Bool
 
@@ -94,12 +96,56 @@ func (rt *Routine) needPrintSessionInfo() bool {
 	return false
 }
 
+func restrictedBit(val bool) uint64 {
+	if val {
+		return 1
+	}
+	return 0
+}
+
 func (rt *Routine) setResricted(val bool) {
-	rt.restricted.Store(val)
+	for {
+		old := rt.restricted.Load()
+		next := ((old>>1)+1)<<1 | restrictedBit(val)
+		if rt.restricted.CompareAndSwap(old, next) {
+			return
+		}
+	}
 }
 
 func (rt *Routine) isRestricted() bool {
-	return rt.restricted.Load()
+	return rt.restricted.Load()&1 == 1
+}
+
+func (rt *Routine) restrictedEpoch() uint64 {
+	return rt.restricted.Load() >> 1
+}
+
+// applyRestricted updates the status observed by an authentication snapshot
+// only if no newer account status update happened in the meantime.
+func (rt *Routine) applyRestricted(val bool, epoch uint64) {
+	for {
+		old := rt.restricted.Load()
+		if old>>1 != epoch {
+			return
+		}
+		next := old&^1 | restrictedBit(val)
+		if rt.restricted.CompareAndSwap(old, next) {
+			return
+		}
+	}
+}
+
+// beginRestrictedRefresh atomically snapshots the current restriction state
+// and records a fresh epoch for the authentication attempt.
+func (rt *Routine) beginRestrictedRefresh() (bool, uint64) {
+	for {
+		old := rt.restricted.Load()
+		next := ((old >> 1) + 1) << 1
+		if rt.restricted.CompareAndSwap(old, next) {
+			return old&1 == 1, next >> 1
+		}
+	}
 }
 
 func (rt *Routine) setExpired(val bool) {
@@ -514,7 +560,19 @@ func (rt *Routine) killConnection(killMyself bool) {
 	if rt.setCancelled(true) {
 		return
 	}
+	rt.closeConnection(killMyself)
+}
 
+func (rt *Routine) consumeProxyCheckout() bool {
+	return rt.proxyCheckoutAllowed.Swap(false)
+}
+
+func (rt *Routine) allowProxyCheckout() {
+	rt.proxyCheckoutAllowed.Store(true)
+}
+
+// closeConnection closes a connection already claimed as cancelled.
+func (rt *Routine) closeConnection(killMyself bool) {
 	//Case 2: kill another connection. Close the network here.
 	//    if the connection is processing the request, the response may be dropped.
 	//    if the connection is not processing the request, it has no effect.
@@ -740,6 +798,7 @@ func (rt *Routine) resetSessionWithContext(
 	if cause := context.Cause(operationCtx); cause != nil {
 		return cause
 	}
+	rt.proxyCheckoutAllowed.Store(false)
 
 	// Reset rolls back and closes the old session. A silent command may
 	// still be using its transaction even after the proxy has seen QUIT.
@@ -787,6 +846,160 @@ func (rt *Routine) resetSessionWithContext(
 	// update the password filed in response.
 	resp.AuthString = []byte(protocol.GetStr(AuthString))
 
+	return nil
+}
+
+// refreshSessionAuthWithContext reauthenticates a cached backend against the
+// current catalog before proxy reuse. The candidate session is published only
+// after authentication, database validation and old-session cleanup succeed;
+// any failure leaves the old protocol/session state untouched.
+func (rt *Routine) refreshSessionAuthWithContext(
+	ctx context.Context,
+	req *query.RefreshSessionAuthRequest,
+	resp *query.RefreshSessionAuthResponse,
+) error {
+	if resp == nil {
+		return moerr.NewInvalidInputNoCtx("refresh session authentication response is nil")
+	}
+	resp.Success = false
+	resp.AuthenticationFailed = false
+	resp.RequestRejected = false
+	rt.proxyCheckoutAllowed.Store(false)
+
+	operationCtx, ok := rt.mc.tryBeginOperationWithContext(ctx)
+	if !ok {
+		if ctx != nil {
+			if cause := context.Cause(ctx); cause != nil {
+				return cause
+			}
+		}
+		return moerr.NewInternalErrorNoCtx("cannot refresh session authentication as routine is closed or busy")
+	}
+	defer rt.mc.endOperation()
+	if cause := context.Cause(operationCtx); cause != nil {
+		return cause
+	}
+
+	oldSession := rt.getSession()
+	if oldSession == nil {
+		return moerr.NewInternalError(operationCtx, "cannot refresh authentication for a missing session")
+	}
+	protocolValue := rt.getProtocol()
+	if protocolValue == nil {
+		return moerr.NewInternalError(operationCtx, "cannot refresh authentication without a protocol")
+	}
+	protocol, ok := protocolValue.(*MysqlProtocolImpl)
+	if !ok {
+		return moerr.NewInternalError(operationCtx, "refresh session authentication requires the MySQL wire protocol")
+	}
+	if req == nil || req.UserInput == "" {
+		return moerr.NewInvalidInput(operationCtx, "refresh session authentication requires a user")
+	}
+	if len(req.Salt) == 0 {
+		return moerr.NewInvalidInput(operationCtx, "refresh session authentication requires a salt")
+	}
+
+	oldTenant := oldSession.GetTenantInfo()
+	routineManager := oldSession.getRoutineManager()
+	var oldAccountVersion uint64
+	var oldAccountRecorded bool
+	if oldTenant != nil && routineManager != nil && routineManager.accountRoutine != nil {
+		oldAccountVersion, oldAccountRecorded = routineManager.accountRoutine.routineVersion(
+			int64(oldTenant.GetTenantID()), rt)
+	}
+	previousState := protocol.snapshotSessionState()
+	oldRestricted, restrictedEpoch := rt.beginRestrictedRefresh()
+	oldExpired := rt.expired.Swap(false)
+
+	candidate := NewSession(rt.getCancelRoutineCtx(), oldSession.GetService(), protocol, nil)
+	candidate.inheritConnectionState(oldSession)
+	candidate.clientAddr = req.ClientAddress
+	candidate.skipAuthFailureRecord = true
+	candidate.deferAuthRestrictedApply = true
+	committed := false
+	defer func() {
+		if committed {
+			return
+		}
+		// Remove the candidate's registration and restore the previous one under
+		// one lock so account status events cannot observe a missing routine.
+		if newTenant := candidate.GetTenantInfo(); newTenant != nil &&
+			routineManager != nil && routineManager.accountRoutine != nil {
+			var oldTenantID int64
+			if oldTenant != nil {
+				oldTenantID = int64(oldTenant.GetTenantID())
+			}
+			routineManager.accountRoutine.rollbackRoutineRegistration(
+				rt, int64(newTenant.GetTenantID()), oldTenantID, oldAccountVersion, oldAccountRecorded)
+		}
+		protocol.restoreSessionState(previousState)
+		rt.applyRestricted(oldRestricted, restrictedEpoch)
+		rt.setExpired(oldExpired)
+		candidate.ReserveConn()
+		candidate.Close()
+	}()
+
+	protocol.beginRefreshSessionAuth(
+		candidate,
+		req.UserInput,
+		req.Database,
+		append([]byte(nil), req.AuthResponse...),
+		append([]byte(nil), req.Salt...),
+	)
+
+	if err := protocol.authenticateUser(operationCtx, candidate); err != nil {
+		resp.AuthenticationFailed = isAuthenticationRejected(err)
+		resp.RequestRejected = isAuthenticationRequestRejected(err)
+		return err
+	}
+	// Session.AuthenticateUser validates the requested database but does not
+	// retain it on the session. Publish it only after authentication succeeds.
+	candidate.SetDatabaseName(req.Database)
+	if tenant := candidate.GetTenantInfo(); tenant != nil {
+		candidate.SetAccountId(tenant.GetTenantID())
+	} else {
+		return moerr.NewInternalError(operationCtx, "refresh session authentication did not resolve a tenant")
+	}
+	if req.Interactive {
+		if err := candidate.applyInteractiveWaitTimeout(operationCtx); err != nil {
+			return err
+		}
+	}
+	allowedPacketSize, err := candidate.GetSessionSysVar("max_allowed_packet")
+	if err != nil {
+		return err
+	}
+	maxPacketSize, ok := allowedPacketSize.(int64)
+	if !ok {
+		return moerr.NewInternalErrorf(operationCtx, "invalid max_allowed_packet value %T", allowedPacketSize)
+	}
+	if cause := context.Cause(operationCtx); cause != nil {
+		return cause
+	}
+	if err := oldSession.closeForReset(operationCtx); err != nil {
+		return err
+	}
+
+	if newTenant := candidate.GetTenantInfo(); oldTenant != nil && newTenant != nil &&
+		oldTenant.GetTenantID() != newTenant.GetTenantID() {
+		if routineManager != nil && routineManager.accountRoutine != nil {
+			routineManager.accountRoutine.deleteRoutine(int64(oldTenant.GetTenantID()), rt)
+		}
+		if rt.connectionBeCounted.Load() {
+			metric.ConnectionCounter(oldTenant.GetTenant(), oldTenant.GetTenantID()).Dec()
+			metric.ConnectionCounter(newTenant.GetTenant(), newTenant.GetTenantID()).Inc()
+		}
+	}
+	if protocol.tcpConn != nil {
+		protocol.tcpConn.allowedPacketSize = int(maxPacketSize)
+	}
+	candidate.applyAuthenticatedRestrictedStatus()
+	protocol.Reset(candidate)
+	rt.setSession(candidate)
+	candidate.getRoutineManager().sessionManager.AddSession(candidate)
+	rt.allowProxyCheckout()
+	resp.Success = true
+	committed = true
 	return nil
 }
 

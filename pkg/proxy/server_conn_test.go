@@ -1107,11 +1107,11 @@ func TestServerConn_HandleHandshakeTimeoutStopsWorker(t *testing.T) {
 	sc := &serverConn{
 		cnServer: &CNServer{addr: "pipe"},
 		conn:     local,
-		connID:   1,
 		mysqlProto: frontend.NewMysqlClientProtocol(
 			"test", 1, ios, 0, &fp,
 		),
 	}
+	sc.connID.Store(1)
 	defer func() {
 		require.NoError(t, sc.Close())
 		require.True(t, allocator.CheckBalance())
@@ -1143,9 +1143,9 @@ func TestServerConn_HandleHandshakeReadyResultAndCancelLogsTimeoutOnce(t *testin
 	sc := &serverConn{
 		cnServer:         &CNServer{addr: "cn-a:6001"},
 		conn:             local,
-		connID:           42,
 		diagnosticLogger: logutil.NewRateLimitedLogger(zap.New(core)),
 	}
+	sc.connID.Store(42)
 
 	before := testutil.ToFloat64(
 		v2.ProxyBackendHandshakeEventCounter.WithLabelValues(
@@ -1183,9 +1183,9 @@ func TestServerConn_BackendHandshakeDiagnosticsAreRateLimited(t *testing.T) {
 	tracker.enter(backendHandshakeStageReadInitial)
 	sc := &serverConn{
 		cnServer:         &CNServer{addr: "cn-b:6001"},
-		connID:           7,
 		diagnosticLogger: logger,
 	}
+	sc.connID.Store(7)
 	counter := v2.ProxyBackendHandshakeEventCounter.WithLabelValues(
 		backendDiagnosticHandshakeFailure,
 		backendHandshakeStageReadInitial.String(),
@@ -1376,8 +1376,8 @@ func TestCachedServerConnRebindsManagerAcrossReuseGenerations(t *testing.T) {
 		)
 		sc := &serverConn{
 			cnServer: cn,
-			connID:   id,
 		}
+		sc.connID.Store(id)
 		sc.register(manager, origin)
 		return sc, cn
 	}
