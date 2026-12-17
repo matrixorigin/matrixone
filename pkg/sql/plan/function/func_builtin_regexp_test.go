@@ -567,3 +567,37 @@ func TestRegexpReplaceStartsAtRequestedCharacter(t *testing.T) {
 	_, err := op.regMap.regularReplace(".", "猫", "X", 2, 0)
 	require.Error(t, err, "a character position cannot start inside a UTF-8 sequence")
 }
+
+func TestRegexpCharacterPositionsM4A(t *testing.T) {
+	rs := newOpBuiltInRegexp().regMap
+	const input = "猫😀a猫"
+	for _, tc := range []struct {
+		opt  int8
+		want int64
+	}{{0, 4}, {1, 5}} {
+		got, err := rs.regularInstr("猫", input, 2, 1, tc.opt)
+		if err != nil || got != tc.want {
+			t.Fatalf("instr %d: got %d, %v", tc.opt, got, err)
+		}
+	}
+	ok, got, err := rs.regularSubstr(".", input, 2, 1)
+	if err != nil || !ok || got != "😀" {
+		t.Fatalf("substr: got %q, %v", got, err)
+	}
+	if _, _, err := rs.regularSubstr(".", input, 5, 1); err == nil {
+		t.Fatal("accepted position beyond last character")
+	}
+}
+
+func TestMixedCaseMatchM4A(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	for _, charset := range []uint8{types.CharsetUTF8, types.CharsetUTF8MB4Bin} {
+		typ := types.T_varchar.ToType()
+		typ.Charset = charset
+		for _, fn := range []fEvalFn{newOpBuiltInRegexp().builtInRegMatch, newOpBuiltInRegexp().likeFn} {
+			tc := NewFunctionTestCase(proc, []FunctionTestInput{NewFunctionTestInput(typ, []string{"AbC"}, nil), NewFunctionTestInput(typ, []string{"abc"}, nil)}, NewFunctionTestResult(types.T_bool.ToType(), false, []bool{charset == types.CharsetUTF8}, nil), fn)
+			ok, info := tc.Run()
+			require.True(t, ok, info)
+		}
+	}
+}

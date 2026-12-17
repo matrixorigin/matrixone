@@ -990,7 +990,8 @@ func assignmentCastFunctionName(targetType Type, isIgnore bool, proc *process.Pr
 		}
 		return "cast_assign"
 	}
-	if targetType.Id != int32(types.T_char) && targetType.Id != int32(types.T_varchar) {
+	if targetType.Id != int32(types.T_char) && targetType.Id != int32(types.T_varchar) &&
+		targetType.Id != int32(types.T_binary) && targetType.Id != int32(types.T_varbinary) {
 		if useAssignmentStrictCast(targetType) {
 			return "cast_strict"
 		}
@@ -1764,8 +1765,13 @@ func MakeInsertValueConstExpr(proc *process.Process, numVal *tree.NumVal, colTyp
 		}
 		planType := MakePlan2TypeValue(colType)
 		return MakePlan2Decimal128ExprWithType(num, &planType), err
-	case types.T_char, types.T_varchar:
-		canInsert, num, err := util.SetInsertValueString(proc, numVal, colType)
+	case types.T_char, types.T_varchar, types.T_binary, types.T_varbinary:
+		// Defer binary padding and byte-width checks to the assignment cast.
+		literalType := *colType
+		if literalType.Oid == types.T_binary || literalType.Oid == types.T_varbinary {
+			literalType.Width = 0
+		}
+		canInsert, num, err := util.SetInsertValueString(proc, numVal, &literalType)
 		if err != nil || !canInsert {
 			return nil, err
 		}
@@ -1774,7 +1780,7 @@ func MakeInsertValueConstExpr(proc *process.Process, numVal *tree.NumVal, colTyp
 		// over-length CHAR/VARCHAR (relaxed to defer to sql_mode). Enforce width
 		// at runtime via the assignment cast (cast_assign / lenient for IGNORE).
 		return forceAssignmentCastExprWithProcess(proc.Ctx, expr, makePlan2Type(colType), isIgnore, proc)
-	case types.T_blob, types.T_binary, types.T_varbinary, types.T_text, types.T_datalink, types.T_geometry,
+	case types.T_blob, types.T_text, types.T_datalink, types.T_geometry,
 		types.T_array_float32, types.T_array_float64:
 		canInsert, num, err := util.SetInsertValueString(proc, numVal, colType)
 		if err != nil || !canInsert {

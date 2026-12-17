@@ -201,7 +201,7 @@ func refreshZeroTemporalWritePolicy(root vm.Operator, reject bool) error {
 	})
 }
 
-func refreshGroupConcatMaxLen(scopes []*Scope, proc *process.Process) error {
+func refreshGroupConcatMaxLen(scopes []*Scope, proc *process.Process, prepared bool) error {
 	var maxLen uint64
 	resolved := false
 	visited := make(map[*Scope]struct{})
@@ -244,8 +244,12 @@ func refreshGroupConcatMaxLen(scopes []*Scope, proc *process.Process) error {
 					maxLen = uint64(sessionMaxLen)
 					resolved = true
 				}
-				aggs[i].SetExtraConfig(aggexec.RefreshGroupConcatConfigMaxLen(
-					aggs[i].GetExtraConfig(), maxLen))
+				config := aggs[i].GetExtraConfig()
+				// A prepared statement may grow its buffer but never shrinks it on reuse.
+				if prepared && aggexec.PreparedGroupConcatLimit(config) >= maxLen {
+					continue
+				}
+				aggs[i].SetExtraConfig(aggexec.RefreshGroupConcatConfigMaxLen(config, maxLen))
 			}
 			return nil
 		}); err != nil {

@@ -224,3 +224,37 @@ func TestEnumWarningDoesNotFormatDiscardedDetails(t *testing.T) {
 	require.Empty(t, records)
 	require.Zero(t, calls)
 }
+
+func TestSetInvalidMemberM4A(t *testing.T) {
+	for _, permissive := range []bool{false, true} {
+		proc := testutil.NewProcess(t)
+		warnings := process.NewWarningDiagnosticBatch(10, true, process.NewWarningDiagnosticBudget(4096))
+		if permissive {
+			proc.SetWarningDiagnosticBatch(warnings)
+		}
+		tc := NewFunctionTestCase(proc, []FunctionTestInput{
+			NewFunctionTestInput(types.T_varchar.ToType(), []string{"a,b"}, nil),
+			NewFunctionTestInput(types.T_varchar.ToType(), []string{"a,bad,b"}, nil),
+			NewFunctionTestInput(types.T_int64.ToType(), []int64{int64(types.EnumCollationGeneralCI)}, nil),
+		}, NewFunctionTestResult(types.T_uint64.ToType(), false, []uint64{3}, nil), CastSetValueToIndex)
+		defer tc.result.Free()
+		for _, v := range tc.parameters {
+			defer v.Free(proc.Mp())
+		}
+		if permissive {
+			ok, info := tc.Run()
+			require.True(t, ok, info)
+			total, records, owner, charge, _ := warnings.Take()
+			defer owner.Release(charge)
+			require.EqualValues(t, 1, total)
+			require.Len(t, records, 1)
+			require.EqualValues(t, 1265, records[0].Code)
+		} else {
+			require.NoError(t, tc.result.PreExtendAndReset(1))
+			_, err := tc.DebugRun()
+			var diagnostic *moerr.Error
+			require.ErrorAs(t, err, &diagnostic)
+			require.EqualValues(t, 1265, diagnostic.MySQLCode())
+		}
+	}
+}
