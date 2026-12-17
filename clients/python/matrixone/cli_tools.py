@@ -2884,39 +2884,16 @@ class MatrixOneCLI(cmd.Cmd):
         # Determine how many commands to show
         try:
             count = int(arg) if arg else 20
+            if count < 0:
+                raise ValueError
         except ValueError:
             print(f"{error('❌ Error:')} Invalid number: {arg}")
             return
 
-        # Get history
         try:
-            history_file = Path.home() / '.mo_diag_history'
-            if not history_file.exists():
-                print(f"{info('ℹ️')} No history yet")
-                return
-
-            # Read history file
-            with open(history_file, 'r', encoding='utf-8') as f:
-                lines = f.readlines()
-
-            # Parse prompt_toolkit FileHistory format:
-            # Empty line
-            # # timestamp (comment)
-            # +command
-            # Empty line
-            commands = []
-            seen = set()
-            for line in lines:
-                line = line.strip()
-                # Skip empty lines and timestamp comments
-                if not line or line.startswith('#'):
-                    continue
-                # Commands start with '+'
-                if line.startswith('+'):
-                    cmd = line[1:]  # Remove the '+' prefix
-                    if cmd and cmd not in seen:
-                        commands.append(cmd)
-                        seen.add(cmd)
+            # FileHistory owns record boundaries and yields the newest command first.
+            commands = list(self.session.history.load_history_strings())
+            commands.reverse()
 
             # Show last N commands
             if commands:
