@@ -2304,6 +2304,7 @@ func TestReconstructionKeepsBoundSchemaExpressions(t *testing.T) {
 	for _, tc := range []struct {
 		clause, dateCol, intCol   string
 		newDate, newInt, newCheck bool
+		wantErr                   string
 	}{
 		{clause: "truncate", dateCol: "dt", intCol: "n"},
 		{clause: "like", dateCol: "dt", intCol: "n"},
@@ -2311,7 +2312,8 @@ func TestReconstructionKeepsBoundSchemaExpressions(t *testing.T) {
 		{clause: "rename column dt to renamed", dateCol: "renamed", intCol: "n"},
 		{clause: "modify column pad int after n", dateCol: "dt", intCol: "n"},
 		{clause: "drop column n, add column n bigint generated always as (cast(v as signed)) stored", dateCol: "dt", intCol: "n", newInt: true},
-		{clause: "drop column n, drop column v, add column v varchar(10), add column n bigint generated always as (cast(v as signed)) stored", dateCol: "dt", intCol: "n", newInt: true, newCheck: true},
+		{clause: "drop column n, drop column v, add column v varchar(10), add column n bigint generated always as (cast(v as signed)) stored", wantErr: `CHECK constraint "c_chk" references a dropped column`},
+		{clause: "drop column n, modify column v varchar(20), add column n bigint generated always as (cast(v as signed)) stored", dateCol: "dt", intCol: "n", newInt: true, newCheck: true},
 		{clause: "modify column n bigint generated always as (cast(concat(v, '') as signed)) stored first", dateCol: "dt", intCol: "n", newInt: true},
 		{clause: "change column dt renamed datetime(6) generated always as (from_unixtime(d+0e0)) stored first", dateCol: "renamed", intCol: "n", newDate: true},
 	} {
@@ -2363,6 +2365,10 @@ func TestReconstructionKeepsBoundSchemaExpressions(t *testing.T) {
 				sql := createSQL
 				if tc.clause != "truncate" {
 					alter, e := buildSingleStmt(mock, t, "alter table legacy algorithm=copy, "+tc.clause)
+					if tc.wantErr != "" {
+						require.ErrorContains(t, e, tc.wantErr)
+						return
+					}
 					require.NoError(t, e)
 					copy := alter.GetDdl().GetAlterTable()
 					template, sql = copy.CopyTableDef, copy.CreateTmpTableSql
