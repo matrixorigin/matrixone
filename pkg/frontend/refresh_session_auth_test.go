@@ -155,6 +155,13 @@ func TestRoutineRefreshSessionAuthRevalidatesCurrentCatalog(t *testing.T) {
 		}
 	})
 
+	eng := &protectedPolicyTargetEngine{}
+	eng.frontier.PhysicalTime = 120
+	pu := getPu(oldSession.GetService())
+	previousEngine := pu.StorageEngine
+	pu.StorageEngine = eng
+	t.Cleanup(func() { pu.StorageEngine = previousEngine })
+
 	bh := &backgroundExecTest{}
 	bh.init()
 	bgStub := gostub.StubFunc(&NewBackgroundExec, bh)
@@ -221,6 +228,7 @@ func TestRoutineRefreshSessionAuthRevalidatesCurrentCatalog(t *testing.T) {
 	resp, err := refresh(alice, oldPassword)
 	require.NoError(t, err)
 	require.True(t, resp.Success)
+	require.Equal(t, eng.frontier, eng.waited, "cached login must wait for committed defaults")
 	aliceSession := routine.getSession()
 	require.NotSame(t, oldSession, aliceSession)
 	assertSession(aliceSession, alice, "analyst")

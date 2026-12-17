@@ -67,11 +67,9 @@ func cacheIdentityFromClient(client clientInfo) (cacheIdentity, bool) {
 	if origin == "" {
 		return cacheIdentity{}, false
 	}
-	// CONNECT_WITH_DB only determines how the requested database is encoded.
-	capability := client.capability &^ frontend.CLIENT_CONNECT_WITH_DB
-	if capability&frontend.CLIENT_PROTOCOL_41 != 0 {
-		capability &^= frontend.CLIENT_TRANSACTIONS
-	}
+	// The physical connection supplies the OK-packet shape separately. CN
+	// reauthentication selects the borrower's database on every checkout.
+	capability := client.capability &^ (cacheProtocolMask | frontend.CLIENT_CONNECT_WITH_DB)
 	return cacheIdentity{
 		capability:  capability,
 		collationID: client.collationID,
