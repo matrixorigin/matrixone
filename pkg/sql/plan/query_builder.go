@@ -7014,7 +7014,10 @@ func (builder *QueryBuilder) bindSelectClause(
 	builder.rewriteRightJoinToLeftJoin(nodeID)
 	if clause.Where != nil {
 		var boundFilterList []*plan.Expr
-		if nodeID, boundFilterList, notCacheable, err = builder.bindWhere(ctx, clause.Where, nodeID); err != nil {
+		allowDeepNotExists := isRoot && ctx.parent == nil && builder.qry.StmtType == plan.Query_SELECT &&
+			!builder.isForUpdate && builder.showMetadata == nil && ctx.publishedView == nil &&
+			clause.InternalIndexBackfillSourceID == 0 && builder.udfExpansionDepth == 0
+		if nodeID, boundFilterList, notCacheable, err = builder.bindWhere(ctx, clause.Where, nodeID, allowDeepNotExists); err != nil {
 			return
 		}
 
@@ -7097,12 +7100,25 @@ func (builder *QueryBuilder) bindWhere(
 	ctx *BindContext,
 	clause *tree.Where,
 	nodeID int32,
+	allowDeepNotExists bool,
 ) (newNodeID int32, boundFilterList []*plan.Expr, notCacheable bool, err error) {
 	convertedExpr := builder.convertAccountToAccountIdIfNeeded(ctx, clause.Expr)
+	previous := ctx.deepNotExistsCandidates
+	if allowDeepNotExists {
+		ctx.deepNotExistsCandidates = []deepNotExistsCandidate{}
+	}
 	whereList, err := splitAndBindCondition(builder, convertedExpr, NoAlias, ctx)
+	candidates := ctx.deepNotExistsCandidates
+	ctx.deepNotExistsCandidates = previous
 	if err != nil {
 		return
 	}
+	if len(candidates) != 0 {
+		if err = builder.splitDeepNotExists(whereList, candidates, ctx); err != nil {
+			return
+		}
+	}
+	whereList = builder.stageDeepNotExists(nodeID, whereList, ctx)
 	if ctx.witnessJoin {
 		exists, local := splitExistenceConjunct(whereList)
 		ctx.witnessJoin = exists != nil

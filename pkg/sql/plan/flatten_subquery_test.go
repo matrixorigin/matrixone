@@ -17,6 +17,7 @@ package plan
 import (
 	"context"
 	"math"
+	"strings"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -2412,5 +2413,195 @@ func TestQuantifiedCorrelatedAggregateGuard(t *testing.T) {
 	} {
 		_, err := runOneStmt(NewMockOptimizer(true), t, prefix+comparison+suffix)
 		require.Error(t, err, comparison)
+	}
+}
+
+const independentDeepNotExistsBody = `select 1 from tpch.nation2 b
+where b.n_nationkey = a.n_nationkey and b.r_regionkey = 1
+and not exists (select 1 from tpch.nation c where c.n_name = a.n_name and c.n_regionkey = 1)`
+
+func TestIndependentDeepNotExists(t *testing.T) {
+	const exists = "exists (" + independentDeepNotExistsBody + ")"
+	const branch = "a.n_regionkey = 1 or (a.n_regionkey = 0 and " + exists + ")"
+	const prefix = "select count(*) from tpch.nation a where "
+	t.Run("foreground_select", func(t *testing.T) {
+		result, err := buildOrdinaryDeepExistsPublishedSelect(t, NewMockCompilerContext(false), prefix+branch, false)
+		require.NoError(t, err)
+		assertReachablePlanHasNoCorrelatedExpr(t, result.GetQuery())
+	})
+
+	for _, tc := range []struct {
+		name string
+		sql  string
+	}{
+		{"original", prefix + branch},
+		{"outer_join_reordered_and_commuted", `select a.n_nationkey
+			from tpch.nation a left join tpch.region r on r.r_regionkey = a.n_regionkey
+			where a.n_regionkey = 1 or (a.n_regionkey = 0 and exists (
+				select 1 from tpch.nation2 allocation where not exists (
+					select 1 from tpch.nation account
+					where account.n_regionkey = 1 and a.n_comment = account.n_comment
+				) and 1 = allocation.r_regionkey and a.n_nationkey = allocation.n_nationkey
+			)) order by a.n_nationkey limit 3 offset 1`},
+		{"two_candidates", prefix + branch + " or " + exists},
+		{"single_level_not_exists", prefix + "not exists (select 1 from tpch.nation2 b where b.n_nationkey = a.n_nationkey)"},
+		{"only_parent_reference", prefix + strings.Replace(exists, "c.n_name = a.n_name", "c.n_name = b.n_name", 1)},
+		{"ancestor_gate", prefix + strings.Replace(exists, "c.n_name = a.n_name", "a.n_regionkey = 1", 1)},
+		{"positive_witness", prefix + strings.Replace(
+			strings.Replace(exists, "not exists", "exists", 1), "b.n_nationkey = a.n_nationkey and ", "", 1)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			result, err := runOneStmt(NewMockOptimizer(false), t, tc.sql)
+			require.NoError(t, err)
+			assertReachablePlanHasNoCorrelatedExpr(t, result.GetQuery())
+		})
+	}
+
+	for _, tc := range []struct {
+		name string
+		sql  string
+	}{
+		{"direct_intermediate_dependency", prefix + strings.Replace(exists, "c.n_name = a.n_name", "c.n_name = a.n_name and c.n_nationkey = b.n_nationkey", 1)},
+		{"implicit_intermediate_dependency", prefix + strings.Replace(exists, "c.n_name = a.n_name", "c.n_name = a.n_name and c.n_regionkey = r_regionkey", 1)},
+		{"positive_inner_with_intermediate_key", prefix + strings.Replace(exists, "not exists", "exists", 1)},
+		{"intermediate_or", prefix + strings.Replace(exists, "and not exists", "or not exists", 1)},
+		{"outer_negation", prefix + "not " + exists},
+		{"outer_case", prefix + "case when " + exists + " then true else false end"},
+		{"outer_comparison", prefix + exists + " = true"},
+		{"intermediate_page", prefix + "exists (" + independentDeepNotExistsBody + " limit 1 offset 1)"},
+		{"inner_page", prefix + strings.Replace(exists, "c.n_regionkey = 1)", "c.n_regionkey = 1 limit 1 offset 1)", 1)},
+		{"intermediate_distinct", prefix + strings.Replace(exists, "select 1", "select distinct b.n_nationkey", 1)},
+		{"inner_aggregate", prefix + strings.Replace(exists, "select 1 from tpch.nation c", "select count(*) from tpch.nation c", 1)},
+		{"inner_volatile_filter", prefix + strings.Replace(exists, "c.n_regionkey = 1", "c.n_regionkey = 1 and rand() > 0.1", 1)},
+		{"inner_row_conversion", prefix + strings.Replace(exists, "c.n_regionkey = 1", "cast(c.n_comment as signed) = 1", 1)},
+		{"no_intermediate_key", prefix + strings.Replace(exists, "b.n_nationkey = a.n_nationkey and ", "", 1)},
+		{"two_inner_subqueries", prefix + "exists (" + independentDeepNotExistsBody + " and not exists (select 1 from tpch.nation d where d.n_name = a.n_name))"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := runOneStmt(NewMockOptimizer(false), t, tc.sql)
+			require.Error(t, err)
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrNYI), "%v", err)
+		})
+	}
+}
+
+func TestIndependentDeepNotExistsPrepare(t *testing.T) {
+	const sql = `select a.n_nationkey from tpch.nation a
+		where a.n_regionkey = ? or (a.n_regionkey = ? and exists (
+			select 1 from tpch.nation2 b where b.n_nationkey = a.n_nationkey and b.r_regionkey = ?
+			and not exists (select 1 from tpch.nation c where c.n_name = a.n_name and c.n_regionkey = ?)
+		))`
+	ctx := NewMockCompilerContext(false)
+	for table, column := range map[string]string{"nation": "n_regionkey", "nation2": "r_regionkey"} {
+		def := ctx.tables[table]
+		def.Cols[def.Name2ColIndex[column]].Typ.Id = int32(types.T_int64)
+	}
+	t.Run("explicit_parameter_cast", func(t *testing.T) {
+		_, err := buildOrdinaryDeepExistsPublishedSelect(t, ctx,
+			strings.Replace(sql, "c.n_regionkey = ?", "c.n_regionkey = cast(? as signed)", 1), true)
+		require.Error(t, err)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrNYI), "%v", err)
+	})
+
+	result, err := buildOrdinaryDeepExistsPublishedSelect(t, ctx, sql, true)
+	require.NoError(t, err)
+	query := result.GetQuery()
+	assertReachablePlanHasNoCorrelatedExpr(t, query)
+	deps, parameterTypes, err := ResetPreparePlanWithParameters(ctx, result, &tree.ParameterRange{First: 1, Count: 4})
+	require.NoError(t, err)
+	require.Len(t, parameterTypes, 4)
+	var tables []string
+	for _, dep := range deps {
+		tables = append(tables, dep.ObjName)
+	}
+	require.ElementsMatch(t, []string{"nation", "nation2", "nation"}, tables)
+
+	paramsByScan := make(map[string][]int32)
+	allPositions := make(map[int32]bool)
+	walker := &QueryBuilder{qry: query}
+	for _, root := range query.Steps {
+		require.False(t, walker.subtreeContains(root, func(node *plan.Node) bool {
+			for _, exprs := range [][]*Expr{node.FilterList, node.BlockFilterList, node.ProjectList, node.OnList} {
+				for _, expr := range exprs {
+					require.NoError(t, visitPlanExprTree(expr, func(expr *Expr) error {
+						require.Nil(t, expr.GetSub())
+						if param := expr.GetP(); param != nil {
+							allPositions[param.Pos] = true
+							if node.NodeType == plan.Node_TABLE_SCAN {
+								table := node.TableDef.Name
+								paramsByScan[table] = append(paramsByScan[table], param.Pos)
+							}
+						}
+						return nil
+					}))
+				}
+			}
+			return false
+		}))
+	}
+	require.Equal(t, map[int32]bool{0: true, 1: true, 2: true, 3: true}, allPositions)
+	require.Contains(t, paramsByScan["nation2"], int32(2))
+	require.NotContains(t, paramsByScan["nation2"], int32(3))
+	require.Contains(t, paramsByScan["nation"], int32(3))
+	require.NotContains(t, paramsByScan["nation"], int32(2))
+}
+
+func buildOrdinaryDeepExistsPublishedSelect(t *testing.T, ctx CompilerContext, sql string, prepare bool) (*Plan, error) {
+	t.Helper()
+	stmts, err := mysql.Parse(t.Context(), sql, 1)
+	require.NoError(t, err)
+	defer stmts[0].Free()
+	result, err := BuildPublishedViewSelect(ctx, stmts[0].(*tree.Select), prepare,
+		func(string, string, *SubscriptionMeta, *ObjectRef, *TableDef, func(PublishedViewBindingMapping, PublishedViewBindingAccess) error) error {
+			t.Fatal("local relation requested published-view access")
+			return nil
+		})
+	if err != nil {
+		return nil, err
+	}
+	require.Empty(t, result.Requirements)
+	return result.Plan, nil
+}
+
+func TestIndependentDeepNotExistsMarkScope(t *testing.T) {
+	builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(false), false, false)
+	ctx := NewBindContext(builder, nil)
+	stmts, err := mysql.Parse(t.Context(),
+		"select a.n_nationkey from tpch.nation a where a.n_regionkey = 1 or (a.n_regionkey = 0 and exists ("+
+			independentDeepNotExistsBody+"))", 1)
+	require.NoError(t, err)
+	defer stmts[0].Free()
+	root, err := builder.bindSelect(stmts[0].(*tree.Select), ctx, true)
+	require.NoError(t, err)
+	require.Nil(t, ctx.deepNotExistsCandidates)
+	require.Len(t, ctx.whereFilters, 1)
+	condition := ctx.whereFilters[0].GetF()
+	require.Equal(t, "or", condition.GetFunc().GetObjName())
+	require.Len(t, condition.Args, 2)
+
+	var marks []*plan.Node
+	require.False(t, builder.subtreeContains(root, func(node *plan.Node) bool {
+		if node.NodeType == plan.Node_JOIN && node.JoinType == plan.Node_MARK {
+			marks = append(marks, node)
+		}
+		for _, exprs := range [][]*Expr{node.OnList, node.FilterList, node.ProjectList, node.BlockFilterList} {
+			for _, expr := range exprs {
+				require.False(t, hasSubquery(expr))
+				require.False(t, paginationHasCorrCol(expr))
+			}
+		}
+		return false
+	}))
+	require.Len(t, marks, 2)
+	for _, mark := range marks {
+		require.Len(t, mark.BindingTags, 1)
+		hasMark := func(col *plan.ColRef) bool { return col.RelPos == mark.BindingTags[0] }
+		require.Nil(t, findFilterColRef(condition.Args[0], hasMark))
+		require.NotNil(t, findFilterColRef(condition.Args[1], hasMark))
+		outerTag := ctx.bindings[0].tag
+		require.Len(t, mark.OnList, 1)
+		require.NotNil(t, findFilterColRef(mark.OnList[0], func(col *plan.ColRef) bool {
+			return col.RelPos == outerTag
+		}))
 	}
 }

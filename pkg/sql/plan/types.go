@@ -547,8 +547,9 @@ type BindContext struct {
 
 	// Record a pre-group reference on the subquery that requested it.
 	// Sibling subqueries, even in the same argument, can use other inputs.
-	bindingSubquery       *BindContext
-	aggregateInputRebound bool
+	bindingSubquery         *BindContext
+	deepNotExistsCandidates []deepNotExistsCandidate
+	aggregateInputRebound   bool
 
 	//cteName denotes the alias of this BindContext.
 	//it may be from view name, cte name or subquery name
