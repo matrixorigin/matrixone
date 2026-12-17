@@ -19,6 +19,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"time"
 
@@ -725,17 +726,15 @@ func (ctr *container) isSpilling() bool {
 	return len(ctr.currentSpillBkt) > 0
 }
 
+func autoGroupSpillMem(capacity int64) int64 {
+	return max(common.MiB*128, capacity/int64(system.GoMaxProcs())/8)
+}
+
 func (ctr *container) setSpillMem(m int64) {
 	ctr.autoSpill = m == 0
 	if m == 0 {
-		// 0 means auto config.   Here the formula is made up on the fly.
 		fileCacheMem := fileservice.GlobalMemoryCacheSizeHint.Load()
-		mem := (int64(system.MemoryTotal()) - fileCacheMem) / int64(system.GoMaxProcs()) / 8
-		// min 128MB
-		if mem < common.MiB*128 {
-			mem = common.MiB * 128
-		}
-		ctr.spillMem = mem
+		ctr.spillMem = autoGroupSpillMem(int64(system.MemoryTotal()) - fileCacheMem)
 	} else {
 		ctr.spillMem = m
 	}
@@ -753,6 +752,12 @@ func (ctr *container) ensureMemoryGrowthParticipant() error {
 		return err
 	}
 	ctr.memoryGrowthParticipant = participant
+	// MemoryTotal can describe the host rather than the process cgroup.
+	// Size automatic hash groups from at most the execution allowance, which
+	// already excludes the CN reserve. The live share can still shrink it.
+	if capacity := ctr.budget.Cap(); capacity > 0 && capacity <= math.MaxInt64 {
+		ctr.spillMem = min(ctr.spillMem, autoGroupSpillMem(int64(capacity)))
+	}
 	ctr.adaptiveLimit = 0
 	return nil
 }
