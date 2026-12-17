@@ -27,12 +27,14 @@ import (
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	pbtxn "github.com/matrixorigin/matrixone/pkg/pb/txn"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	txnclient "github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/util/metric"
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
 	"github.com/matrixorigin/matrixone/pkg/util/trace"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae"
+	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
 
 var (
@@ -174,7 +176,8 @@ type TxnHandler struct {
 	service string
 	storage engine.Engine
 
-	txnOp TxnOperator
+	txnOp       TxnOperator
+	sequenceDDL []process.SequenceDDL
 
 	//connCtx is the ancestor of the txnCtx.
 	//it is initialized at the TxnHandler object created and
@@ -227,6 +230,7 @@ func (th *TxnHandler) Close() {
 	th.storage = nil
 
 	th.txnOp = nil
+	th.sequenceDDL = nil
 	th.connCtx = nil
 	if th.txnCtxCancel != nil {
 		th.txnCtxCancel()
@@ -254,6 +258,7 @@ func (th *TxnHandler) GetTxnCtx() context.Context {
 // since they are session-level settings that should persist across transactions.
 func (th *TxnHandler) invalidateTxnUnsafe() {
 	th.txnOp = nil
+	th.sequenceDDL = nil
 	// Preserve SERVER_STATUS_AUTOCOMMIT flag, only clear SERVER_STATUS_IN_TRANS
 	clearBits(&th.serverStatus, uint32(SERVER_STATUS_IN_TRANS))
 	// Preserve autocommit option bits (OPTION_AUTOCOMMIT or OPTION_NOT_AUTOCOMMIT), only clear OPTION_BEGIN
@@ -538,6 +543,19 @@ func (th *TxnHandler) Commit(execCtx *ExecCtx) error {
 	var err error
 	th.mu.Lock()
 	defer th.mu.Unlock()
+	// Only successful statements reach Commit. An ALTER may stay uncommitted
+	// across requests, while DROP can commit the transaction immediately.
+	switch execCtx.stmt.(type) {
+	case *tree.AlterSequence, *tree.DropSequence:
+		if !th.shareTxn && execCtx.proc != nil {
+			changes := execCtx.proc.Sequence().TakeDDL()
+			if len(th.sequenceDDL) == 0 {
+				th.sequenceDDL = changes
+			} else {
+				th.sequenceDDL = append(th.sequenceDDL, changes...)
+			}
+		}
+	}
 	/*
 		Commit Rules:
 		1, if it is in single-statement mode:
@@ -658,15 +676,19 @@ func (th *TxnHandler) commitUnsafe(execCtx *ExecCtx) error {
 			}
 			advanceDDLVersionAfterDiscardedTxnDDL(execCtx.ses, haveDDL)
 			if !commitResultUnknown {
+				th.finishSequenceDDL(execCtx, false)
 				th.invalidateTxnUnsafe()
 			}
 		} else {
 			// Commit chooses the final timestamp; capture it before the operator
 			// is invalidated so later statements retain read-your-writes.
 			commitTs = th.txnOp.Txn().CommitTS
+			th.finishSequenceDDL(execCtx, true)
 		}
 		execCtx.ses.updateLastCommitTS(commitTs)
 		if commitResultUnknown {
+			// Neither sequence ID is known to be retired. Preserve both
+			// observations and let catalog visibility select the live one.
 			// ErrTxnUnknown is terminal for this frontend handle. The operator
 			// has already finalized its workspace non-destructively; retaining it
 			// lets later rollback/connection cleanup reach destructive cleanup.
@@ -818,6 +840,7 @@ func (th *TxnHandler) rollbackUnsafe(
 		err, hasRecovered = ExecuteFuncWithRecover(func() error {
 			return th.txnOp.Rollback(ctx2)
 		})
+		th.finishSequenceDDL(execCtx, false)
 		advanceDDLVersionAfterDiscardedTxnDDL(execCtx.ses, haveDDL)
 		if err != nil || hasRecovered {
 			err = moerr.AttachCause(ctx2, err)
@@ -827,6 +850,32 @@ func (th *TxnHandler) rollbackUnsafe(
 	th.invalidateTxnUnsafe()
 	execCtx.ses.SetTxnId(dumpUUID[:])
 	return err
+}
+
+// Only a terminal transaction outcome determines which table IDs are gone.
+// NEXTVAL and LASTVAL observations themselves are session scoped.
+func (th *TxnHandler) finishSequenceDDL(execCtx *ExecCtx, committed bool) {
+	if len(th.sequenceDDL) == 0 {
+		return
+	}
+	ses := upstreamUserSession(execCtx.ses)
+	if ses == nil {
+		return
+	}
+	ses.mu.Lock()
+	defer ses.mu.Unlock()
+	for _, change := range th.sequenceDDL {
+		id := change.NewID
+		if committed {
+			id = change.OldID
+		}
+		if id != 0 {
+			delete(ses.seqCurValues, id)
+			if execCtx.proc != nil {
+				execCtx.proc.Sequence().Forget(id)
+			}
+		}
+	}
 }
 
 func advanceDDLVersionAfterDiscardedTxnDDL(ses FeSession, haveDDL bool) {
