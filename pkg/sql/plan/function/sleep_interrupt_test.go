@@ -50,18 +50,20 @@ func TestSleepInterrupt(t *testing.T) {
 }
 
 func TestSleepHugeDurationWaitsForCancellation(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	input, err := vector.NewConstFixed(types.T_uint64.ToType(), uint64(5000000000+5000000000), 1, proc.Mp())
+	require.NoError(t, err)
+	defer input.Free(proc.Mp())
+	result := vector.NewFunctionResultWrapper(types.T_uint8.ToType(), proc.Mp())
+	defer result.Free()
+	require.NoError(t, result.PreExtendAndReset(1))
+	baseCtx := proc.Ctx
+	defer func() { proc.Ctx = baseCtx }()
 	synctest.Test(t, func(t *testing.T) {
-		proc := testutil.NewProcess(t)
-		defer proc.Free()
-		ctx, cancel := context.WithCancel(proc.Ctx)
+		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
 		proc.Ctx = ctx
-		input, err := vector.NewConstFixed(types.T_uint64.ToType(), uint64(5000000000+5000000000), 1, proc.Mp())
-		require.NoError(t, err)
-		defer input.Free(proc.Mp())
-		result := vector.NewFunctionResultWrapper(types.T_uint8.ToType(), proc.Mp())
-		defer result.Free()
-		require.NoError(t, result.PreExtendAndReset(1))
 		done := make(chan error, 1)
 		go func() {
 			done <- Sleep[uint64]([]*vector.Vector{input}, result, proc, 1, nil)
