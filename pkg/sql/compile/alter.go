@@ -1629,7 +1629,7 @@ func (c *Compile) preserveAlterCopyIndexMetadata(src, copyDef *plan.TableDef, so
 
 // The catalog is authoritative because released CREATE did not populate IndexDef.Visible.
 func (c *Compile) invisibleIndexNames(tableID uint64) ([]string, error) {
-	return readInvisibleIndexNames(tableID, func(sql string) (executor.Result, error) {
+	return executor.ReadInvisibleIndexNames(tableID, func(sql string) (executor.Result, error) {
 		return c.runSqlWithResultAndOptions(sql, NoAccountId, executor.StatementOption{}.WithDisableLog())
 	})
 }
@@ -1658,28 +1658,11 @@ func ResolveInvisibleIndexNames(ctx context.Context, proc *process.Process, ref 
 	if !ok {
 		return nil, moerr.NewInternalError(ctx, "missing internal SQL executor for index visibility")
 	}
-	return readInvisibleIndexNames(uint64(ref.Obj), func(sql string) (executor.Result, error) {
+	return executor.ReadInvisibleIndexNames(uint64(ref.Obj), func(sql string) (executor.Result, error) {
 		return v.(executor.SQLExecutor).Exec(ctx, sql, executor.Options{}.
 			WithTxn(txn).WithDisableIncrStatement().
 			WithStatementOption(executor.StatementOption{}.WithDisableLog()))
 	})
-}
-
-func readInvisibleIndexNames(tableID uint64, run func(string) (executor.Result, error)) ([]string, error) {
-	sql := fmt.Sprintf("select distinct name from mo_catalog.mo_indexes where table_id = %d and is_visible = 0", tableID)
-	result, err := run(sql)
-	if err != nil {
-		return nil, err
-	}
-	defer result.Close()
-	var names []string
-	result.ReadRows(func(rows int, cols []*vector.Vector) bool {
-		for i := 0; i < rows; i++ {
-			names = append(names, strings.Clone(cols[0].GetStringAt(i)))
-		}
-		return true
-	})
-	return names, nil
 }
 
 func (s *Scope) AlterTableCopy(c *Compile) (err error) {

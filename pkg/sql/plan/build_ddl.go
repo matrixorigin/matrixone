@@ -2160,14 +2160,24 @@ func appendCheckDef(
 	}
 
 	originSQL := formatCheckConstraintExpr(astExpr)
-	checkExpr, bindCtx := inheritBoundSchemaExpr(ctx.GetContext(), inherited[sqlcompat.ToLower(name)], astExpr, originSQL, tableDef.Cols, true)
-	if checkExpr == nil {
-		var err error
-		checkExpr, err = bindCheckExpr(bindCtx, tableDef, originSQL, columnPos)
+	bindCtx := ctx.GetContext()
+	checkExpr, changed, err := inheritBoundSchemaExpr(bindCtx, inherited[sqlcompat.ToLower(name)], astExpr, originSQL, tableDef.Cols, true)
+	if err != nil {
+		return err
+	}
+	if checkExpr == nil || changed != nil {
+		rebound, err := bindCheckExpr(schemaExprRebindContext(bindCtx, checkExpr), tableDef, originSQL, columnPos)
 		if err != nil {
 			return err
 		}
-	} else if err := validateCheckExpr(ctx.GetContext(), tableDef, checkExpr, columnPos); err != nil {
+		if checkExpr != nil {
+			rebound, err = preserveRetypedCheck(bindCtx, checkExpr, rebound, changed, name)
+			if err != nil {
+				return err
+			}
+		}
+		checkExpr = rebound
+	} else if err := validateCheckExpr(bindCtx, tableDef, checkExpr, columnPos); err != nil {
 		return err
 	}
 
@@ -2346,8 +2356,6 @@ func schemaExprAfterImplicitCasts(expr **Expr) **Expr {
 	}
 }
 
-var errInheritedSchemaColumn = moerr.NewInternalErrorNoCtx("inherited schema expression references a changed column")
-
 func inheritBoundSchemaExpr(
 	ctx context.Context,
 	source tree.InheritedSchemaExpr,
@@ -2355,39 +2363,51 @@ func inheritBoundSchemaExpr(
 	targetSQL string,
 	target []*ColDef,
 	sameResultType bool,
-) (*plan.Expr, context.Context) {
-	if source.Expr == nil || source.SQL == "" {
-		return nil, ctx
-	}
-	if source.SQL != targetSQL && !schemaExprMatchesSQL(ctx, targetAST, source.SQL) {
-		return nil, ctx
-	}
-	if !sameResultType {
-		return nil, schemaExprRebindContext(ctx, source.Expr)
+) (*plan.Expr, []bool, error) {
+	if source.Expr == nil || source.SQL == "" ||
+		(source.SQL != targetSQL && !schemaExprMatchesSQL(ctx, targetAST, source.SQL)) {
+		if source.RequireSameBinding {
+			return nil, nil, moerr.NewInvalidInputf(ctx, "cannot reuse the binding for schema expression %q", targetSQL)
+		}
+		return nil, nil, nil
 	}
 
-	// ALTER can change ordinals while keeping the original SQL. Copy the
-	// bound tree before translating its references through the source names.
+	// ALTER can change ordinals while keeping the original SQL. Remap the
+	// saved references first so partial reconstruction can keep unchanged
+	// paths and verify that the rebound expression uses the same columns.
 	expr := DeepCopyExpr(source.Expr)
+	var changed []bool
+	if !sameResultType {
+		changed = make([]bool, len(target))
+	}
 	if err := visitPlanExprTree(expr, func(node *plan.Expr) error {
 		ref := node.GetCol()
 		if ref == nil {
 			return nil
 		}
 		if ref.RelPos != 0 || ref.ColPos < 0 || int(ref.ColPos) >= len(source.Columns) {
-			return errInheritedSchemaColumn
+			return moerr.NewInvalidInputf(ctx, "invalid inherited column reference in schema expression %q", targetSQL)
 		}
 		old := source.Columns[ref.ColPos]
 		pos := slices.IndexFunc(target, func(col *ColDef) bool { return col.Name == old.Name })
-		if pos < 0 || !sameInheritedColumnType(old.Typ, target[pos].Typ) {
-			return errInheritedSchemaColumn
+		if pos < 0 {
+			return moerr.NewInvalidInputf(ctx, "cannot reuse the binding for schema expression %q without column %q", targetSQL, old.Name)
 		}
 		ref.ColPos = int32(pos)
+		if !sameReplayColumnType(old.Typ, target[pos].Typ) {
+			if changed == nil {
+				changed = make([]bool, len(target))
+			}
+			changed[pos] = true
+		}
 		return nil
 	}); err != nil {
-		return nil, schemaExprRebindContext(ctx, source.Expr)
+		return nil, nil, err
 	}
-	return expr, ctx
+	if changed != nil && source.RequireSameBinding {
+		return nil, nil, moerr.NewInvalidInputf(ctx, "cannot reuse the binding for schema expression %q after changing its types", targetSQL)
+	}
+	return expr, changed, nil
 }
 
 // Compare parsed expressions with quoted identifiers so an identifier such as
@@ -2401,10 +2421,6 @@ func schemaExprMatchesSQL(ctx context.Context, target tree.Expr, sql string) boo
 	expr := unwrapParenExpr(schemaSelectExpr(stmt))
 	return expr != nil && formatCheckConstraintExpr(expr, tree.WithNormalizedExprNames()) ==
 		formatCheckConstraintExpr(unwrapParenExpr(target), tree.WithNormalizedExprNames())
-}
-
-func sameInheritedColumnType(source, target plan.Type) bool {
-	return source.AutoIncr == target.AutoIncr && isSameColumnType(source, target)
 }
 
 func formatCheckConstraintExpr(expr tree.Expr, extra ...tree.FmtCtxOption) string {
@@ -4300,7 +4316,7 @@ func formatTreeNode(opt tree.NodeFormatter) string {
 	return ft.String()
 }
 
-func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext, tableDef *TableDef, databaseName string) (*Plan, error) {
+func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext, ref *ObjectRef, tableDef *TableDef, databaseName string) (*Plan, error) {
 	tableName := string(stmt.Table.ObjectName)
 
 	alterTable := &plan.AlterTable{
@@ -4954,7 +4970,7 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext, tableDef
 
 	if alterTable.CopyTableDef != nil {
 		if refreshCreateSQL {
-			if err := refreshInplaceCreateSQL(ctx, alterTable.CopyTableDef, columnCollations, tableDefault); err != nil {
+			if err := refreshInplaceCreateSQL(ctx, ref, alterTable, columnCollations, tableDefault); err != nil {
 				return nil, err
 			}
 		}

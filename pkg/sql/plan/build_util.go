@@ -972,6 +972,9 @@ func generatedDeclarationMatchesBinding(ctx context.Context, ast tree.Expr, cols
 			node.AuxId, node.Ndv, node.Selectivity = 0, 0, 0
 			if ref := node.GetCol(); ref != nil {
 				ref.Name = ""
+				// A prior replay can record the collation selector on the
+				// column while retaining the released reference type.
+				node.Typ.Scale = types.TextStorageScale(types.T(node.Typ.Id), node.Typ.Scale)
 			}
 			if fn := node.GetF(); fn != nil && fn.Func != nil {
 				fn.Func = &plan.ObjectRef{Obj: fn.Func.Obj}
@@ -1051,23 +1054,28 @@ func buildGeneratedExpr(
 	columnName := col.Name.ColName()
 	source := inherited[sqlcompat.ToLower(columnName)]
 	previous := source.ResultColumn
-	expr, bindCtx := inheritBoundSchemaExpr(proc.Ctx, source, genAttr.Expr, originString, existingCols,
-		previous != nil && previous.GeneratedCol.GetIsStored() == genAttr.Stored && sameInheritedColumnType(previous.Typ, typ))
-	if expr != nil {
-		if err := checkGeneratedExprReferences(proc.Ctx, expr, colNameOrigin, existingCols, make(map[int32]bool)); err != nil {
-			return nil, err
-		}
-		return &plan.GeneratedCol{Expr: expr, OriginString: originString, IsStored: genAttr.Stored}, nil
-	}
-
-	if source.RequireSameBinding {
-		return nil, moerr.NewInvalidInputf(proc.Ctx, "cannot reuse the binding for generated column '%s'", colNameOrigin)
-	}
-	genExpr, err := bindGeneratedColumnExpression(bindCtx, genAttr.Expr, typ, colNameOrigin, existingCols)
+	expr, changed, err := inheritBoundSchemaExpr(proc.Ctx, source, genAttr.Expr, originString, existingCols,
+		previous != nil && previous.GeneratedCol.GetIsStored() == genAttr.Stored && sameReplayColumnType(previous.Typ, typ))
 	if err != nil {
 		return nil, err
 	}
-	return &plan.GeneratedCol{Expr: genExpr, OriginString: originString, IsStored: genAttr.Stored}, nil
+	if expr == nil || changed != nil {
+		rebound, err := bindGeneratedColumnExpression(schemaExprRebindContext(proc.Ctx, expr), genAttr.Expr, typ, colNameOrigin, existingCols)
+		if err != nil {
+			return nil, err
+		}
+		if expr != nil {
+			preserved, ok := preserveRetypedSchemaSubtree(expr, rebound, changed)
+			if !ok {
+				return nil, moerr.NewInvalidInputf(proc.Ctx, "cannot preserve binding of generated column '%s' after changing a column type", colNameOrigin)
+			}
+			rebound = preserved
+		}
+		expr = rebound
+	} else if err := checkGeneratedExprReferences(proc.Ctx, expr, colNameOrigin, existingCols, make(map[int32]bool)); err != nil {
+		return nil, err
+	}
+	return &plan.GeneratedCol{Expr: expr, OriginString: originString, IsStored: genAttr.Stored}, nil
 }
 
 func bindGeneratedColumnExpression(ctx context.Context, ast tree.Expr, typ plan.Type, colNameOrigin string, existingCols []*ColDef) (*Expr, error) {

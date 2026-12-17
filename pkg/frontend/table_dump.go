@@ -24,6 +24,7 @@ import (
 	"io"
 	"path"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync/atomic"
@@ -320,8 +321,9 @@ func tableDumpExpressionSemantics(def *plan.TableDef) (signature string, legacyC
 	legacyCompatible = true
 	hash := sha256.New()
 	hasExpressions := false
-	var normalize func(*plan.Expr) (*plan.Expr, error)
-	normalize = func(expr *plan.Expr) (*plan.Expr, error) {
+	generatedRefs := make([]bool, len(def.Cols))
+	var normalize func(*plan.Expr, byte) (*plan.Expr, error)
+	normalize = func(expr *plan.Expr, kind byte) (*plan.Expr, error) {
 		if expr == nil {
 			return nil, moerr.NewInvalidInputNoCtx("missing table dump expression binding")
 		}
@@ -336,6 +338,9 @@ func tableDumpExpressionSemantics(def *plan.TableDef) (signature string, legacyC
 			pos := node.Col.GetColPos()
 			if node.Col == nil || node.Col.RelPos != 0 || pos < 0 || int(pos) >= len(ordinals) || ordinals[pos] < 0 {
 				return nil, moerr.NewInvalidInputNoCtx("invalid column in table dump expression binding")
+			}
+			if kind == 'g' {
+				generatedRefs[pos] = true
 			}
 			out.Expr = &plan.Expr_Col{Col: &plan.ColRef{ColPos: ordinals[pos]}}
 		case *plan.Expr_Lit:
@@ -359,7 +364,7 @@ func tableDumpExpressionSemantics(def *plan.TableDef) (signature string, legacyC
 			}
 			fn := &plan.Function{Func: &plan.ObjectRef{Obj: id}, Args: make([]*plan.Expr, len(node.F.Args))}
 			for i, arg := range node.F.Args {
-				bound, err := normalize(arg)
+				bound, err := normalize(arg, kind)
 				if err != nil {
 					return nil, err
 				}
@@ -369,7 +374,7 @@ func tableDumpExpressionSemantics(def *plan.TableDef) (signature string, legacyC
 		case *plan.Expr_List:
 			items := make([]*plan.Expr, len(node.List.List))
 			for i, item := range node.List.List {
-				bound, err := normalize(item)
+				bound, err := normalize(item, kind)
 				if err != nil {
 					return nil, err
 				}
@@ -387,7 +392,7 @@ func tableDumpExpressionSemantics(def *plan.TableDef) (signature string, legacyC
 		return out, nil
 	}
 	writeExpr := func(kind byte, ordinal int32, expr *plan.Expr) error {
-		bound, err := normalize(expr)
+		bound, err := normalize(expr, kind)
 		if err != nil {
 			return err
 		}
@@ -404,10 +409,10 @@ func tableDumpExpressionSemantics(def *plan.TableDef) (signature string, legacyC
 		hasExpressions = true
 		return nil
 	}
-	hasGenerated := false
+	var generatedOrigins []string
 	for i, col := range def.Cols {
 		if gen := col.GetGeneratedCol(); gen != nil && ordinals[i] >= 0 {
-			hasGenerated = true
+			generatedOrigins = append(generatedOrigins, gen.OriginString)
 			if err := writeExpr('g', ordinals[i], gen.Expr); err != nil {
 				return "", false, err
 			}
@@ -421,17 +426,62 @@ func tableDumpExpressionSemantics(def *plan.TableDef) (signature string, legacyC
 	if !hasExpressions {
 		return "", true, nil
 	}
-	if hasGenerated && legacyCompatible {
-		for i, col := range def.Cols {
-			if ordinals[i] >= 0 && !tableDumpUnambiguousLegacyIdentifier(col.GetOriginCaseName()) {
-				// Both the column and literal interpretations can share the
-				// same released text hash. Require the bound profile here.
-				legacyCompatible = false
-				break
+	if legacyCompatible && len(generatedOrigins) > 0 {
+		legacyCompatible = !tableDumpAmbiguousGeneratedOrigins(def, ordinals, generatedRefs, generatedOrigins)
+	}
+	return "v2:" + hex.EncodeToString(hash.Sum(nil)), legacyCompatible, nil
+}
+
+type tableDumpSQLToken struct {
+	kind int
+	text string
+}
+
+func tableDumpSQLTokens(sql string) (tokens []tableDumpSQLToken, complete bool) {
+	scanner := mysql.NewScanner(dialect.MYSQL, sql)
+	defer mysql.PutScanner(scanner)
+	for {
+		kind, text := scanner.Scan()
+		if kind == 0 || kind == mysql.LEX_ERROR {
+			return tokens, kind == 0
+		}
+		tokens = append(tokens, tableDumpSQLToken{kind, text})
+	}
+}
+
+// A release hash could confuse a quoted column with a literal or operator
+// sequence. Check both bound references (including repaired, quoted origins)
+// and complete tokens in the saved expression (including literal targets).
+func tableDumpAmbiguousGeneratedOrigins(def *plan.TableDef, ordinals []int32, refs []bool, origins []string) bool {
+	var expressions [][]tableDumpSQLToken
+	for i, col := range def.Cols {
+		if ordinals[i] < 0 || tableDumpUnambiguousLegacyIdentifier(col.GetOriginCaseName()) {
+			continue
+		}
+		if refs[i] {
+			return true
+		}
+		name, complete := tableDumpSQLTokens(col.GetOriginCaseName())
+		if !complete || len(name) == 0 {
+			continue
+		}
+		if expressions == nil {
+			expressions = make([][]tableDumpSQLToken, len(origins))
+			for j, origin := range origins {
+				expressions[j], _ = tableDumpSQLTokens(origin)
+			}
+		}
+		for _, expr := range expressions {
+			for j := 0; j+len(name) <= len(expr); j++ {
+				if slices.EqualFunc(name, expr[j:j+len(name)], func(a, b tableDumpSQLToken) bool {
+					return a.kind == b.kind && strings.EqualFold(a.text, b.text)
+				}) {
+					return true
+				}
 			}
 		}
 	}
-	return "v2:" + hex.EncodeToString(hash.Sum(nil)), legacyCompatible, nil
+	return false
 }
 
 // A blank between two ordinary identifier tokens cannot belong to a SQL

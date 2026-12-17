@@ -2247,7 +2247,11 @@ func (node *IndexOption) Format(ctx *FmtCtx) {
 	}
 	if node.Comment != "" {
 		ctx.WriteString("comment ")
-		ctx.WriteString(node.Comment)
+		if ctx.singleQuoteString {
+			ctx.WriteString(sqlquote.StringWithMode(node.Comment, ctx.NoBackslashEscape()))
+		} else {
+			ctx.WriteString(node.Comment)
+		}
 		ctx.WriteByte(' ')
 	}
 	if node.AlgoParamList != 0 {
@@ -2277,6 +2281,9 @@ func (node *IndexOption) Format(ctx *FmtCtx) {
 	}
 	if node.Visible != VISIBLE_TYPE_INVALID {
 		ctx.WriteString(node.Visible.ToString())
+		if ctx.singleQuoteString {
+			ctx.WriteByte(' ')
+		}
 	}
 	if node.Async {
 		ctx.WriteString("ASYNC ")
@@ -2406,7 +2413,7 @@ func (node *PrimaryKeyIndex) Format(ctx *FmtCtx) {
 	ctx.WriteString("primary key")
 	if node.Name != "" {
 		ctx.WriteByte(' ')
-		ctx.WriteString(node.Name)
+		ctx.WriteIdentifier(Identifier(node.Name))
 	}
 	if !node.Empty {
 		ctx.WriteString(" using none")
@@ -2469,7 +2476,7 @@ func (node *Index) Format(ctx *FmtCtx) {
 	}
 	if node.Name != "" {
 		ctx.WriteByte(' ')
-		ctx.WriteString(node.Name)
+		ctx.WriteIdentifier(Identifier(node.Name))
 	}
 	if node.KeyType != INDEX_TYPE_INVALID {
 		ctx.WriteString(" using ")
@@ -2529,12 +2536,14 @@ type UniqueIndex struct {
 
 func (node *UniqueIndex) Format(ctx *FmtCtx) {
 	if node.ConstraintSymbol != "" {
-		ctx.WriteString("constraint " + node.ConstraintSymbol + " ")
+		ctx.WriteString("constraint ")
+		ctx.WriteIdentifier(Identifier(node.ConstraintSymbol))
+		ctx.WriteByte(' ')
 	}
 	ctx.WriteString("unique key")
 	if node.Name != "" {
 		ctx.WriteByte(' ')
-		ctx.WriteString(node.Name)
+		ctx.WriteIdentifier(Identifier(node.Name))
 	}
 	if !node.Empty {
 		ctx.WriteString(" using none")
@@ -2676,7 +2685,7 @@ func (node *FullTextIndex) Format(ctx *FmtCtx) {
 	}
 	if node.Name != "" {
 		ctx.WriteByte(' ')
-		ctx.WriteString(node.Name)
+		ctx.WriteIdentifier(Identifier(node.Name))
 	}
 	if !node.Empty {
 		ctx.WriteString(" using none")

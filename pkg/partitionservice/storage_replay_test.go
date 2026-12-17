@@ -16,10 +16,12 @@ package partitionservice_test
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 
 	"github.com/gogo/protobuf/proto"
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -34,7 +36,9 @@ import (
 	sqlplan "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
+	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/stretchr/testify/require"
 )
 
@@ -169,6 +173,132 @@ func TestRepartitionReleasedGeneratedRows(t *testing.T) {
 			bad.Cols[1].GeneratedCol.Expr = &plan.Expr{Typ: plan.Type{Id: int32(types.T_date)}, Expr: &plan.Expr_Lit{Lit: &plan.Literal{Isnull: true}}}
 			_, err = partitionservice.ParsePartitionCreateForTest(t.Context(), bad, sqlplan.ValidatePartitionGeneratedDeclarations)
 			require.ErrorContains(t, err, "cannot prove the saved declaration")
+		})
+	}
+}
+
+type visibilityReplayTxn struct{ client.TxnOperator }
+
+func (*visibilityReplayTxn) Delete(string) {}
+
+type visibilityReplayRelation struct {
+	engine.Relation
+	def *plan.TableDef
+}
+
+func (r visibilityReplayRelation) GetTableDef(context.Context) *plan.TableDef { return r.def }
+func (r visibilityReplayRelation) GetTableIdentity() defines.TableIdentity {
+	return defines.TableIdentity{}
+}
+
+type visibilityReplayEngine struct {
+	engine.Engine
+	t   *testing.T
+	txn client.TxnOperator
+	def *plan.TableDef
+}
+
+func (e visibilityReplayEngine) GetRelationById(ctx context.Context, txn client.TxnOperator, id uint64) (string, string, engine.Relation, error) {
+	require.Same(e.t, e.txn, txn)
+	require.Equal(e.t, e.def.TblId, id)
+	account, err := defines.GetAccountId(ctx)
+	require.NoError(e.t, err)
+	require.EqualValues(e.t, 7, account)
+	return e.def.DbName, e.def.Name, visibilityReplayRelation{def: e.def}, nil
+}
+
+type visibilityReplayExecutor struct {
+	executor.SQLExecutor
+	t   *testing.T
+	txn *visibilityReplayTxnExecutor
+}
+
+func (e visibilityReplayExecutor) ExecTxn(_ context.Context, fn func(executor.TxnExecutor) error, opts executor.Options) error {
+	require.True(e.t, opts.HasAccountID())
+	require.EqualValues(e.t, 7, opts.AccountID())
+	require.Same(e.t, e.txn.txn, opts.Txn())
+	return fn(e.txn)
+}
+
+type visibilityReplayTxnExecutor struct {
+	executor.TxnExecutor
+	t          *testing.T
+	txn        client.TxnOperator
+	tableID    uint64
+	invisible  []string
+	statements []string
+}
+
+func (e *visibilityReplayTxnExecutor) Txn() client.TxnOperator { return e.txn }
+func (e *visibilityReplayTxnExecutor) Use(string)              {}
+
+func (e *visibilityReplayTxnExecutor) Exec(sql string, _ executor.StatementOption) (executor.Result, error) {
+	e.statements = append(e.statements, sql)
+	if len(e.statements) != 1 {
+		return executor.Result{}, nil
+	}
+	require.Equal(e.t, fmt.Sprintf("select distinct name from mo_catalog.mo_indexes where table_id = %d and is_visible = 0", e.tableID), sql)
+	mp := mpool.MustNewZero()
+	rows := batch.NewWithSize(1)
+	rows.Vecs[0] = vector.NewVec(types.T_varchar.ToType())
+	for _, name := range e.invisible {
+		if err := vector.AppendBytes(rows.Vecs[0], []byte(name), false, mp); err != nil {
+			rows.Clean(mp)
+			return executor.Result{}, err
+		}
+	}
+	rows.SetRowCount(len(e.invisible))
+	return executor.Result{Batches: []*batch.Batch{rows}, Mp: mp}, nil
+}
+
+func TestRepartitionPreservesCatalogIndexVisibility(t *testing.T) {
+	for _, method := range []string{"hash", "key"} {
+		t.Run(method, func(t *testing.T) {
+			ctx := defines.AttachAccountId(t.Context(), 7)
+			planner := sqlplan.NewMockOptimizer(false).CurrentContext()
+			parse := func(ddl string) *tree.CreateTable {
+				t.Helper()
+				stmt, err := mysql.ParseOne(ctx, ddl, 1)
+				require.NoError(t, err)
+				parsed := stmt.(*tree.CreateTable)
+				t.Cleanup(parsed.Free)
+				return parsed
+			}
+			build := func(stmt *tree.CreateTable) *plan.TableDef {
+				t.Helper()
+				built, err := sqlplan.BuildPlan(planner, stmt, false)
+				require.NoError(t, err)
+				return built.GetDdl().GetCreateTable().GetTableDef()
+			}
+			const base = "create table src (id int primary key unique, n int, index ix(n) invisible, index iy(n, id)) "
+			suffix := "partition by " + method + "(id) partitions "
+			source := build(parse(base + suffix + "2"))
+			source.Createsql, source.DbName, source.TblId = base+suffix+"2", "tpch", 41
+			// Both released protobuf fields may be unset. The catalog currently
+			// has ix visible and iy invisible, opposite to the saved SQL.
+			for _, index := range source.Indexes {
+				index.Visible = false
+			}
+			txn := &visibilityReplayTxn{}
+			txExec := &visibilityReplayTxnExecutor{t: t, txn: txn, tableID: source.TblId, invisible: []string{"iy", "id"}}
+			storage := partitionservice.NewStorage("test", visibilityReplayExecutor{t: t, txn: txExec},
+				visibilityReplayEngine{t: t, txn: txn, def: source}, nil)
+			options := parse(base + suffix + "4").PartitionOption
+			require.NoError(t, storage.Redefine(ctx, source.TblId, options, txn))
+			require.Len(t, txExec.statements, 5)
+			parent := parse(txExec.statements[1])
+			require.EqualValues(t, 4, parent.PartitionOption.PartBy.Num)
+			// Children are created from the rewritten parent's CREATE AST.
+			child := partitionservice.PartitionTableCreateSQLForTest(parent, partition.Partition{PartitionTableName: "child"})
+			for _, stmt := range []*tree.CreateTable{parent, parse(child)} {
+				require.Equal(t, tree.VISIBLE_TYPE_VISIBLE, stmt.Defs[2].(*tree.Index).IndexOption.Visible)
+				require.Equal(t, tree.VISIBLE_TYPE_INVISIBLE, stmt.Defs[3].(*tree.Index).IndexOption.Visible)
+				def := build(stmt)
+				require.Len(t, def.Indexes, 3)
+				for _, index := range def.Indexes {
+					require.Equal(t, index.IndexName == "ix", index.Visible, index.IndexName)
+				}
+			}
 		})
 	}
 }

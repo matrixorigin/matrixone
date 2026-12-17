@@ -16,17 +16,24 @@ package plan
 
 import (
 	"context"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/gogo/protobuf/proto"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
 )
 
@@ -597,5 +604,303 @@ func TestPartitionProvesReleasedTemporalGeneratedDeclaration(t *testing.T) {
 			comparison.GetF().Func.Obj = function.EncodeOverloadID(function.NOT_EQUAL, 0)
 			require.ErrorContains(t, ValidatePartitionGeneratedDeclarations(t.Context(), fake, create), "cannot prove the saved declaration")
 		})
+	}
+}
+
+func TestReplayKeepsReleasedTemporalBindingsWithTextCollation(t *testing.T) {
+	for _, tc := range []struct {
+		checkOp, genOp string
+		check, gen     []bool
+	}{
+		{"<>", "=", []bool{false, true, false}, []bool{true, false, false}},
+		{"=", "<>", []bool{true, false, false}, []bool{false, true, false}},
+	} {
+		t.Run(tc.checkOp, func(t *testing.T) {
+			mock := NewMockOptimizer(false)
+			ddl := "create table source_t (id int primary key, ts timestamp(0), d datetime(6), " +
+				"s varchar(8) collate utf8mb4_bin, g bool as (ts " + tc.genOp + " d and s <> '') stored, " +
+				"constraint keep_rule check (ts " + tc.checkOp + " d and s <> ''))"
+			source, err := buildTestCreateTableStmt(mock, ddl)
+			require.NoError(t, err)
+			source.Createsql = ddl
+			// v4.2.9 stored the collation in CREATE SQL and the VARCHAR at scale 0.
+			source.Cols[3].Typ.Scale = 0
+			ctx := context.WithValue(t.Context(), legacyTemporalComparisonBindingKey{}, true)
+			check, generated := source.Checks[0], source.Cols[4].GeneratedCol
+			check.Check, err = bindCheckExpr(ctx, source, check.OriginSql, -1)
+			require.NoError(t, err)
+			genStmt, err := mysql.ParseOne(t.Context(), "select "+generated.OriginString, 1)
+			require.NoError(t, err)
+			defer genStmt.Free()
+			generated.Expr, err = bindGeneratedColumnExpression(ctx, schemaSelectExpr(genStmt), source.Cols[4].Typ, "g", source.Cols)
+			require.NoError(t, err)
+			for _, expr := range []*Expr{check.Check, generated.Expr} {
+				comparison := (*schemaExprAfterImplicitCasts(&expr)).GetF().Args[0].GetF()
+				_, slot := function.DecodeOverloadID(comparison.Func.Obj)
+				require.Zero(t, slot)
+				require.EqualValues(t, types.T_timestamp, comparison.Args[1].Typ.Id)
+				require.Zero(t, comparison.Args[1].GetF().Args[1].Typ.Scale)
+			}
+			mock.ctxt.tables["source_t"] = source
+			mock.ctxt.objects["source_t"] = &ObjectRef{SchemaName: "tpch", ObjName: "source_t"}
+
+			proc := testutil.NewProcess(t)
+			defer proc.Free()
+			proc.GetSessionInfo().TimeZone = time.UTC
+			rows := make([]*batch.Batch, 3)
+			for i, input := range []struct{ datetime, text string }{
+				{"2024-02-29 13:14:15.123456", "x"},
+				{"2024-02-29 13:14:16.123456", "x"},
+				{"2024-02-29 13:14:15.123456", ""},
+			} {
+				row := batch.NewWithSize(4)
+				defer row.Clean(proc.Mp())
+				row.SetRowCount(1)
+				ts, err := types.ParseTimestamp(time.UTC, "2024-02-29 13:14:15", 0)
+				require.NoError(t, err)
+				d, err := types.ParseDatetime(input.datetime, 6)
+				require.NoError(t, err)
+				row.Vecs[1], err = vector.NewConstFixed(types.T_timestamp.ToTypeWithScale(0), ts, 1, proc.Mp())
+				require.NoError(t, err)
+				row.Vecs[2], err = vector.NewConstFixed(types.T_datetime.ToTypeWithScale(6), d, 1, proc.Mp())
+				require.NoError(t, err)
+				row.Vecs[3], err = vector.NewConstBytes(types.New(types.T_varchar, 8, types.UTF8MB4BinColumnScale), []byte(input.text), 1, proc.Mp())
+				require.NoError(t, err)
+				rows[i] = row
+			}
+
+			verify := func(t *testing.T, table *TableDef) {
+				t.Helper()
+				require.EqualValues(t, types.UTF8MB4BinColumnScale, FindColumn(table.Cols, "s").Typ.Scale)
+				installed := FindColumn(table.Cols, "g").GeneratedCol.Expr
+				require.True(t, proto.Equal(generated.Expr, installed), "%s", installed)
+				require.True(t, proto.Equal(check.Check, table.Checks[0].Check), "%s", table.Checks[0].Check)
+				projections := make([]*Expr, len(table.Cols))
+				for i, col := range table.Cols {
+					projections[i] = GetColExpr(col.Typ, 0, int32(i))
+				}
+				checks, err := buildCheckConstraintExprs(NewQueryBuilder(plan.Query_INSERT, mock.CurrentContext(), false, false), table, projections, false)
+				require.NoError(t, err)
+				require.Len(t, checks, 1)
+				checkEval, err := colexec.NewExpressionExecutor(proc, checks[0])
+				require.NoError(t, err)
+				defer checkEval.Free()
+				genEval, err := colexec.NewExpressionExecutor(proc, installed)
+				require.NoError(t, err)
+				defer genEval.Free()
+				for i, row := range rows {
+					_, err = checkEval.Eval(proc, []*batch.Batch{row}, nil)
+					if tc.check[i] {
+						require.NoError(t, err)
+					} else {
+						var violation *moerr.Error
+						require.ErrorAs(t, err, &violation)
+						require.Equal(t, moerr.ER_CHECK_CONSTRAINT_VIOLATED, violation.MySQLCode())
+					}
+					value, err := genEval.Eval(proc, []*batch.Batch{row}, nil)
+					require.NoError(t, err)
+					require.False(t, value.IsNull(0))
+					require.Equal(t, tc.gen[i], vector.GetFixedAtWithTypeCheck[bool](value, 0))
+				}
+			}
+			rebuild := func(t *testing.T, ddl string, source *TableDef) *TableDef {
+				t.Helper()
+				parsed, err := mysql.ParseOne(t.Context(), ddl, 1)
+				require.NoError(t, err)
+				defer parsed.Free()
+				create := parsed.(*tree.CreateTable)
+				create.InheritedTableDefault = tree.NewInheritedTableDefault(source)
+				create.InheritedChecks = tree.InheritedChecks(source)
+				create.InheritedGenerated = tree.InheritedGenerated(source)
+				built, err := BuildPlan(mock.CurrentContext(), create, false)
+				require.NoError(t, err)
+				return built.GetDdl().GetCreateTable().GetTableDef()
+			}
+			t.Run("LIKE", func(t *testing.T) {
+				like, err := runOneStmt(mock, t, "create table clone_t like source_t")
+				require.NoError(t, err)
+				verify(t, like.GetDdl().GetCreateTable().GetTableDef())
+			})
+			t.Run("TRUNCATE", func(t *testing.T) {
+				ddl, inherited, err := ConstructCreateTableSQLForTruncate(mock.CurrentContext(), source)
+				require.NoError(t, err)
+				verify(t, rebuild(t, ddl, inherited))
+			})
+			t.Run("ALTER COPY", func(t *testing.T) {
+				built, err := runOneStmt(mock, t, "alter table source_t add column pad int, algorithm=copy")
+				require.NoError(t, err)
+				alter := built.GetDdl().GetAlterTable()
+				require.Contains(t, strings.SplitN(alter.InsertTmpDataSql, " SELECT ", 2)[0], "`g`")
+				verify(t, rebuild(t, alter.CreateTmpTableSql, alter.CopyTableDef))
+			})
+			t.Run("partial reconstruction", func(t *testing.T) {
+				ddl, inherited, err := ConstructCreateTableSQLForTruncate(mock.CurrentContext(), source)
+				require.NoError(t, err)
+				require.Contains(t, ddl, "varchar(8)")
+				table := rebuild(t, strings.Replace(ddl, "varchar(8)", "varchar(16)", 1), inherited)
+				checkBefore := check.Check.GetF().Args[0]
+				checkAfter := table.Checks[0].Check.GetF().Args
+				require.True(t, proto.Equal(checkBefore, checkAfter[0]))
+				require.EqualValues(t, 16, checkAfter[1].GetF().Args[0].Typ.Width)
+				genBefore := (*schemaExprAfterImplicitCasts(&generated.Expr)).GetF().Args[0]
+				gen := FindColumn(table.Cols, "g").GeneratedCol.Expr
+				genAfter := (*schemaExprAfterImplicitCasts(&gen)).GetF().Args
+				require.True(t, proto.Equal(genBefore, genAfter[0]))
+				require.EqualValues(t, 16, genAfter[1].GetF().Args[0].Typ.Width)
+			})
+			t.Run("unprovable comparison replacement", func(t *testing.T) {
+				changed := strings.Replace(ddl, "d datetime(6)", "d datetime(3)", 1)
+				parsed, err := mysql.ParseOne(t.Context(), changed, 1)
+				require.NoError(t, err)
+				defer parsed.Free()
+				create := parsed.(*tree.CreateTable)
+				create.InheritedGenerated = tree.InheritedGenerated(source)
+				_, err = BuildPlan(mock.CurrentContext(), create, false)
+				require.ErrorContains(t, err, "cannot preserve binding of generated column 'g'")
+			})
+			t.Run("explicit generated redefinition", func(t *testing.T) {
+				built, err := runOneStmt(mock, t, "alter table source_t modify g bool as (ts "+tc.genOp+" d and s <> '') stored, algorithm=copy")
+				require.NoError(t, err)
+				alter := built.GetDdl().GetAlterTable()
+				require.NotContains(t, strings.SplitN(alter.InsertTmpDataSql, " SELECT ", 2)[0], "`g`")
+				gen := FindColumn(rebuild(t, alter.CreateTmpTableSql, alter.CopyTableDef).Cols, "g").GeneratedCol.Expr
+				comparison := (*schemaExprAfterImplicitCasts(&gen)).GetF().Args[0].GetF()
+				require.True(t, function.IsFullPrecisionTemporalComparison(comparison.Func.Obj))
+			})
+		})
+	}
+}
+
+func TestPartitionProvesReleasedNullSafeTemporalGeneratedDeclaration(t *testing.T) {
+	for _, method := range []string{"hash", "key"} {
+		for _, tc := range []struct {
+			name, ts, dt string
+			reversed     bool
+		}{
+			{"columns", "ts", "d", false},
+			{"columns_reversed", "ts", "d", true},
+			{"constant_datetime", "ts", "cast('2024-02-29 13:14:15.123456' as datetime(6))", false},
+			{"constant_timestamp_reversed", "cast('2024-02-29 13:14:15' as timestamp(0))", "d", true},
+		} {
+			t.Run(method+"/"+tc.name, func(t *testing.T) {
+				mock := NewMockOptimizer(false)
+				left, right := tc.ts, tc.dt
+				if tc.reversed {
+					left, right = right, left
+				}
+				sql := "create table source_t (id int primary key, ts timestamp(0), d datetime(6), " +
+					"g bool as (" + left + " <=> " + right + ") stored) partition by " + method + "(id) partitions 2"
+				def, err := buildTestCreateTableStmt(mock, sql)
+				require.NoError(t, err)
+				stmt, err := mysql.ParseOne(t.Context(), sql, 1)
+				require.NoError(t, err)
+				defer stmt.Free()
+				create := stmt.(*tree.CreateTable)
+				generated := def.Cols[3].GeneratedCol
+				names := []string{"id", "ts", "d"}
+				typs := []Type{def.Cols[0].Typ, def.Cols[1].Typ, def.Cols[2].Typ}
+				bindOperand := func(sql string) *Expr {
+					t.Helper()
+					stmt, err := mysql.ParseOne(t.Context(), "select "+sql, 1)
+					require.NoError(t, err)
+					defer stmt.Free()
+					expr, err := NewGeneratedColBinder(t.Context(), names, typs).BindExpr(schemaSelectExpr(stmt), 0, false)
+					require.NoError(t, err)
+					return expr
+				}
+				stamp, date := bindOperand(tc.ts), bindOperand(tc.dt)
+				stampType := makeTypeByPlan2Expr(stamp)
+				target := makePlan2Type(&stampType)
+				target.NotNullable = date.Typ.NotNullable
+				require.EqualValues(t, types.T_timestamp, target.Id)
+				require.Zero(t, target.Scale)
+				cast := &Expr{Typ: target, Expr: &plan.Expr_F{F: &plan.Function{
+					Func: getFunctionObjRef(function.EncodeOverloadID(function.CAST, 0), "cast"),
+					Args: []*Expr{date, {Typ: target, Expr: &plan.Expr_T{T: &plan.TargetType{}}}},
+				}}}
+				args := []*Expr{stamp, cast}
+				if tc.reversed {
+					args[0], args[1] = args[1], args[0]
+				}
+				comparison := *schemaExprAfterImplicitCasts(&generated.Expr)
+				comparison.Expr = &plan.Expr_F{F: &plan.Function{
+					Func: getFunctionObjRef(function.EncodeOverloadID(function.NULL_SAFE_EQUAL, 0), "<=>"),
+					Args: args,
+				}}
+				require.NoError(t, ValidatePartitionGeneratedDeclarations(t.Context(), def, create))
+				create.InheritedGenerated = tree.InheritedGenerated(def)
+				create.PartitionOption.PartBy.Num = 4
+				built, err := BuildPlan(mock.CurrentContext(), create, false)
+				require.NoError(t, err)
+				replayed := FindColumn(built.GetDdl().GetCreateTable().GetTableDef().Cols, "g")
+				require.True(t, proto.Equal(generated.Expr, replayed.GeneratedCol.Expr))
+				cast.GetF().Args[1].Typ.Scale = 6
+				require.ErrorContains(t, ValidatePartitionGeneratedDeclarations(t.Context(), def, create), "cannot prove the saved declaration")
+				cast.GetF().Args[1].Typ.Scale = 0
+				comparison.GetF().Func.Obj = function.EncodeOverloadID(function.EQUAL, 0)
+				require.ErrorContains(t, ValidatePartitionGeneratedDeclarations(t.Context(), def, create), "cannot prove the saved declaration")
+			})
+		}
+	}
+}
+
+func persistedReplayCreateSQL(t *testing.T, def *TableDef) string {
+	t.Helper()
+	for _, entry := range def.Defs {
+		for _, prop := range entry.GetProperties().GetProperties() {
+			if prop.Key == catalog.SystemRelAttr_CreateSQL {
+				require.NotEmpty(t, prop.Value)
+				return prop.Value
+			}
+		}
+	}
+	t.Fatal("missing persisted CREATE property")
+	return ""
+}
+
+func TestAlterInplaceRefreshUsesCatalogIndexVisibility(t *testing.T) {
+	for _, combined := range []bool{false, true} {
+		for _, wantVisible := range []bool{true, false} {
+			name := "visible"
+			if !wantVisible {
+				name = "invisible"
+			}
+			if combined {
+				name += "_combined"
+			}
+			t.Run(name, func(t *testing.T) {
+				mock := NewMockOptimizer(false)
+				ddl := "create table source_t (id int primary key, v int, s varchar(8) collate utf8mb4_general_ci, index ix(v)"
+				if wantVisible {
+					ddl += " invisible"
+				}
+				ddl += ")"
+				source, err := buildTestCreateTableStmt(mock, ddl)
+				require.NoError(t, err)
+				source.Createsql = ddl
+				source.Indexes[0].Visible = false // Released index metadata may omit visibility.
+				mock.ctxt.tables["source_t"] = source
+				mock.ctxt.objects["source_t"] = &ObjectRef{Obj: 52, ObjName: "source_t", SchemaName: "tpch"}
+				ctx := &indexVisibilityTestContext{CompilerContext: mock.CurrentContext()}
+				if wantVisible == combined {
+					ctx.invisible = []string{"ix"}
+				}
+				sql := "alter table source_t modify s varchar(12) collate utf8mb4_general_ci, algorithm=inplace"
+				if combined {
+					sql += ", alter index ix " + strings.TrimSuffix(name, "_combined")
+				}
+				parsed, err := mysql.ParseOne(t.Context(), sql, 1)
+				require.NoError(t, err)
+				defer parsed.Free()
+				built, err := BuildPlan(ctx, parsed, false)
+				require.NoError(t, err)
+				target := built.GetDdl().GetAlterTable().CopyTableDef
+				saved := persistedReplayCreateSQL(t, target)
+				require.Equal(t, saved, target.Createsql)
+				reopened, err := buildTestCreateTableStmt(mock, saved)
+				require.NoError(t, err)
+				require.Equal(t, wantVisible, reopened.Indexes[0].Visible)
+			})
+		}
 	}
 }

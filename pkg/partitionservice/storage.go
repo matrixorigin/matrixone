@@ -332,7 +332,7 @@ func (s *storage) Redefine(
 			}
 			def := source.GetTableDef(ctx)
 			replacement := executor.StatementOption{}.WithReplacementTable(source.GetTableIdentity())
-			stmt, err := s.parsePartitionCreate(ctx, def)
+			stmt, err := s.replayPartitionCreate(ctx, def, txn)
 			if err != nil {
 				return err
 			}
@@ -508,7 +508,7 @@ func (s *storage) AddPartitions(
 	return s.exec.ExecTxn(
 		ctx,
 		func(txn executor.TxnExecutor) error {
-			stmt, err := s.parsePartitionCreate(ctx, def)
+			stmt, err := s.replayPartitionCreate(ctx, def, txn)
 			if err != nil {
 				return err
 			}
@@ -1012,6 +1012,67 @@ func partitionCreateOptions(stmt *tree.CreateTable, opts executor.StatementOptio
 		WithInheritedDefaults(stmt.InheritedDefaults).
 		WithInheritedChecks(stmt.InheritedChecks).
 		WithInheritedGenerated(stmt.InheritedGenerated)
+}
+
+func (s *storage) replayPartitionCreate(ctx context.Context, def *plan.TableDef, txn executor.TxnExecutor) (*tree.CreateTable, error) {
+	stmt, err := s.parsePartitionCreate(ctx, def)
+	if err != nil || len(def.Indexes) == 0 {
+		return stmt, err
+	}
+	invisible, err := executor.ReadInvisibleIndexNames(def.TblId, func(sql string) (executor.Result, error) {
+		return txn.Exec(sql, executor.StatementOption{}.WithDisableLog())
+	})
+	if err != nil {
+		stmt.Free()
+		return nil, err
+	}
+	isInvisible := func(name string) bool {
+		return slices.ContainsFunc(invisible, func(n string) bool { return sqlcompat.EqualFold(n, name) })
+	}
+	for _, def := range stmt.Defs {
+		var name string
+		var option **tree.IndexOption
+		switch index := def.(type) {
+		case *tree.Index:
+			name, option = index.Name, &index.IndexOption
+		case *tree.UniqueIndex:
+			name, option = index.GetIndexName(), &index.IndexOption
+		case *tree.ColumnTableDef:
+			// An inline UNIQUE has the column's name and no visibility
+			// clause. Render it as a table index when the catalog hides it.
+			name = index.Name.ColName()
+			if isInvisible(name) {
+				index.Attributes = slices.DeleteFunc(index.Attributes, func(attr tree.ColumnAttribute) bool {
+					switch unique := attr.(type) {
+					case *tree.AttributeUnique:
+						unique.Free()
+					case *tree.AttributeUniqueKey:
+						unique.Free()
+					default:
+						return false
+					}
+					option := tree.NewIndexOption()
+					option.Visible = tree.VISIBLE_TYPE_INVISIBLE
+					key := tree.NewKeyPart(tree.NewUnresolvedColName(index.Name.ColNameOrigin()), 0, tree.DefaultDirection, nil)
+					stmt.Defs = append(stmt.Defs, tree.NewUniqueIndex([]*tree.KeyPart{key}, name, true, option))
+					return true
+				})
+			}
+			continue
+		case *tree.FullTextIndex:
+			name, option = index.Name, &index.IndexOption
+		default:
+			continue
+		}
+		if *option == nil {
+			*option = tree.NewIndexOption()
+		}
+		(*option).Visible = tree.VISIBLE_TYPE_VISIBLE
+		if isInvisible(name) {
+			(*option).Visible = tree.VISIBLE_TYPE_INVISIBLE
+		}
+	}
+	return stmt, nil
 }
 
 // Rebuilds start from the catalog SQL for partition options. Structured

@@ -577,6 +577,9 @@ func TestHandleLoadTableExpressionSemantics(t *testing.T) {
 	releasedIdentifier.Cols[2].GeneratedCol.OriginString = "(1 + 1)"
 	literal := build(t, "create table orders(id int primary key, `1` int, g int as (1 + 1) stored)")
 	checkOnly := build(t, "create table orders(id int primary key, `1` int, constraint pos check (`1` > 0))")
+	unrelated := build(t, "create table orders(id int primary key, `1` int, g int as (id) stored)")
+	longerNumber := build(t, "create table orders(id int primary key, `1` int, g int as (id + 11) stored)")
+	stringLiteral := build(t, "create table orders(id int primary key, `1` int, g varchar(8) as (concat('1', id)) stored)")
 	for _, tc := range []struct {
 		name           string
 		source, target *plan.TableDef
@@ -592,6 +595,9 @@ func TestHandleLoadTableExpressionSemantics(t *testing.T) {
 		{"repaired origin to released", repaired, released, false, ""},
 		{"unprofiled numeric identifier rejected", releasedIdentifier, identifier, true, "expression bindings do not match"},
 		{"unprofiled numeric literal rejected", releasedIdentifier, literal, true, "expression bindings do not match"},
+		{"released generated expression with unrelated numeric identifier", unrelated, unrelated, true, ""},
+		{"released larger numeric token with unrelated numeric identifier", longerNumber, longerNumber, true, ""},
+		{"released string literal with unrelated numeric identifier", stringLiteral, stringLiteral, true, ""},
 		{"released check with quoted numeric identifier", checkOnly, checkOnly, true, ""},
 		{"profiled numeric identifier preserved", releasedIdentifier, identifier, false, ""},
 		{"numeric identifier differs from literal", releasedIdentifier, literal, false, "expression bindings do not match"},

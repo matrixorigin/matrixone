@@ -72,11 +72,14 @@ type legacyTemporalComparisonBindingKey struct{}
 
 func bindLegacyTemporalComparisonArgs(ctx context.Context, name string, args []*Expr, argTypes []types.Type) error {
 	switch name {
-	case "=", "<", "<=", ">", ">=", "<>":
+	case "=", "<", "<=", ">", ">=", "<>", "<=>":
 	default:
 		return nil
 	}
-	if len(args) != 2 || isRuntimeConstExpr(args[0]) || isRuntimeConstExpr(args[1]) {
+	// v4.2.9's null-safe equality picked timestamp via its fixed cast
+	// rule, even for constants. Other comparisons used a separate
+	// binder rule for nonconstant mixed temporal operands.
+	if len(args) != 2 || (name != "<=>" && (isRuntimeConstExpr(args[0]) || isRuntimeConstExpr(args[1]))) {
 		return nil
 	}
 	datetime, timestamp := 0, 1

@@ -597,8 +597,11 @@ func constructCreateTableSQLWithFormat(
 				}
 			}
 			if indexdef.Comment != "" {
-				formattedComment := formatStr(indexdef.Comment)
-				indexStr += fmt.Sprintf(" COMMENT '%s'", formattedComment)
+				comment := " COMMENT " + formatDDLString(indexdef.Comment, noBackslashEscapes)
+				if legacySchemaHash {
+					comment = " COMMENT '" + formatStr(indexdef.Comment) + "'"
+				}
+				indexStr += comment
 				if len(rewritePairs) > 0 && rewritePairs[len(rewritePairs)-1].display != rewritePairs[len(rewritePairs)-1].rewrite &&
 					strings.HasPrefix(indexStr, rewritePairs[len(rewritePairs)-1].display) {
 					rewritePairs[len(rewritePairs)-1] = struct {
@@ -606,7 +609,7 @@ func constructCreateTableSQLWithFormat(
 						rewrite string
 					}{
 						display: indexStr,
-						rewrite: rewritePairs[len(rewritePairs)-1].rewrite + fmt.Sprintf(" COMMENT '%s'", formattedComment),
+						rewrite: rewritePairs[len(rewritePairs)-1].rewrite + comment,
 					}
 				}
 			}

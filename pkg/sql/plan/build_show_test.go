@@ -1306,3 +1306,52 @@ func TestShowAndTruncatePreserveDeclaredTextCollations(t *testing.T) {
 		require.Equal(t, want, got)
 	}
 }
+
+func TestCreateLikePersistsReplayableIndexDeclarations(t *testing.T) {
+	for _, tc := range []struct {
+		name, indexSQL, indexName, comment string
+	}{
+		{"spaces", "index ix(n) comment 'two words'", "ix", "two words"},
+		{"apostrophe_and_backslashes", "index ix(n) comment 'it''s C:\\\\new\\\\'", "ix", "it's C:\\new\\"},
+		{"quoted_name", "index `ix space`(n)", "ix space", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mock := NewMockOptimizer(false)
+			ctx := &rootSQLCompilerContext{MockCompilerContext: &mock.ctxt}
+			build := func(sql string) *TableDef {
+				t.Helper()
+				stmt, err := mysql.ParseOne(t.Context(), sql, 1)
+				require.NoError(t, err)
+				defer stmt.Free()
+				ctx.rootSQL = sql
+				built, err := BuildPlan(ctx, stmt, false)
+				require.NoError(t, err)
+				return built.GetDdl().GetCreateTable().GetTableDef()
+			}
+			source := build("create table source_t (id int primary key, n int, v varchar(10) collate utf8mb4_spanish_ci, " + tc.indexSQL + ")")
+			source.Createsql = persistedReplayCreateSQL(t, source)
+			mock.ctxt.tables["source_t"] = source
+			mock.ctxt.objects["source_t"] = &ObjectRef{SchemaName: "tpch", ObjName: "source_t"}
+
+			reopen := func(def *TableDef) *TableDef {
+				t.Helper()
+				saved := persistedReplayCreateSQL(t, def)
+				reopened := build(saved) // Parse the actual catalog CREATE statement.
+				reopened.Createsql = saved
+				require.Len(t, reopened.Indexes, 1)
+				require.Equal(t, tc.indexName, reopened.Indexes[0].IndexName)
+				require.Equal(t, tc.comment, reopened.Indexes[0].Comment)
+				mock.ctxt.tables["clone_t"] = reopened
+				mock.ctxt.objects["clone_t"] = &ObjectRef{SchemaName: "tpch", ObjName: "clone_t"}
+				show, err := runOneStmt(mock, t, "show full columns from clone_t")
+				require.NoError(t, err)
+				require.True(t, queryContainsStringLiteral(show.GetQuery(), "utf8mb4_spanish_ci"))
+				return reopened
+			}
+			clone := reopen(build("create table clone_t like source_t"))
+			ddl, _, err := ConstructCreateTableSQLForTruncate(ctx, clone)
+			require.NoError(t, err)
+			reopen(build(ddl))
+		})
+	}
+}

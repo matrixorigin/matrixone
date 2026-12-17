@@ -610,7 +610,7 @@ func buildAlterTable(stmt *tree.AlterTable, ctx CompilerContext) (*Plan, error) 
 		if stmt.Options != nil {
 			return nil, moerr.NewParseError(ctx.GetContext(), "Unsupported multi schema change")
 		}
-		return buildAlterTableInplace(stmt, ctx, tableDef, schemaName)
+		return buildAlterTableInplace(stmt, ctx, objRef, tableDef, schemaName)
 	}
 
 	// Keep any recovered CHECKs on a private header shared by dependency
@@ -631,7 +631,7 @@ func buildAlterTable(stmt *tree.AlterTable, ctx CompilerContext) (*Plan, error) 
 	if algorithm == plan.AlterTable_COPY {
 		return buildAlterTableCopy(stmt, ctx, &source, schemaName)
 	} else {
-		return buildAlterTableInplace(stmt, ctx, &source, schemaName)
+		return buildAlterTableInplace(stmt, ctx, objRef, &source, schemaName)
 	}
 }
 
@@ -893,11 +893,25 @@ func isInplaceModifyColumn(
 
 // refreshInplaceCreateSQL publishes the declaration with the replacement column
 // definitions. The engine writes rel_createsql from the table properties.
-func refreshInplaceCreateSQL(ctx CompilerContext, table *TableDef, collations map[string]string, tableDefault enumDDLDefault) error {
+func refreshInplaceCreateSQL(ctx CompilerContext, ref *ObjectRef, alter *plan.AlterTable, collations map[string]string, tableDefault enumDDLDefault) error {
+	invisible, err := invisibleIndexesForReplay(ctx, ref, alter.TableDef, nil)
+	if err != nil {
+		return err
+	}
+	invisible = slices.Clone(invisible)
+	for _, action := range alter.Actions {
+		if index := action.GetAlterIndex(); index != nil {
+			invisible = slices.DeleteFunc(invisible, func(name string) bool { return name == index.IndexName })
+			if !index.Visible {
+				invisible = append(invisible, index.IndexName)
+			}
+		}
+	}
+	table := alter.CopyTableDef
 	// The replay renderer normally includes the typed ENUM/SET default. Keep
 	// the original table declaration so implicit text columns keep their
 	// SHOW FULL COLUMNS collation when this metadata is read back.
-	sql, stmt, err := constructCreateTableSQLWithFormat(ctx, table, nil, false, nil, true, false, "", collations, &tableDefault, false)
+	sql, stmt, err := constructCreateTableSQLWithFormat(ctx, table, nil, false, nil, true, false, "", collations, &tableDefault, false, invisible...)
 	if err != nil {
 		return err
 	}
