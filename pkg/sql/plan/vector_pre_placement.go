@@ -23,8 +23,9 @@ import (
 
 // RequiredIVFPlacement recognizes the generated scalar PRE access tree. The
 // returned scans retain ForceOneCN for scan scheduling; only its query-wide
-// aggregation may be omitted. No proof or placement state survives compilation.
-func RequiredIVFPlacement(q *plan.Query) (vectorID, membershipID int32, localScans map[int32]struct{}, eligible bool) {
+// aggregation may be omitted. coveredSourcePK identifies an optional filter on
+// a secondary index's stored source PK for the compiler's cache decision.
+func RequiredIVFPlacement(q *plan.Query) (vectorID int32, coveredSourcePK bool, localScans map[int32]struct{}, eligible bool) {
 	if q == nil || q.StmtType != plan.Query_SELECT || len(q.Steps) != 1 {
 		return
 	}
@@ -74,7 +75,7 @@ func RequiredIVFPlacement(q *plan.Query) (vectorID, membershipID int32, localSca
 	if root == nil || root.NodeType != plan.Node_JOIN || root.JoinType != plan.Node_INNER || root.IsRightJoin || len(root.Children) != 2 || vectorPREShuffled(root) {
 		return
 	}
-	membershipID = unwrap(root.Children[1], false)
+	membershipID := unwrap(root.Children[1], false)
 	member := nodes[membershipID]
 	if member == nil || member.NodeType != plan.Node_JOIN || member.JoinType != plan.Node_SEMI || member.IsRightJoin || len(member.Children) != 2 || vectorPREShuffled(member) {
 		return
@@ -264,20 +265,25 @@ func RequiredIVFPlacement(q *plan.Query) (vectorID, membershipID int32, localSca
 		}
 	}
 	if !access(root.Children[0], false) || !access(member.Children[1], false) {
-		return vectorID, membershipID, nil, false
+		return vectorID, false, nil, false
 	}
 	// A plain row fetch receives the outer INNER's optional PK filter. Prove
 	// its source and unique endpoints; encoding remains the existing RF owner's.
 	var outerProbe *plan.Node
 	var outerTag int32
 	if len(root.RuntimeFilterBuildList) > 1 {
-		return vectorID, membershipID, nil, false
+		return vectorID, false, nil, false
 	}
 	if len(root.RuntimeFilterBuildList) == 1 {
 		outerBuild := root.RuntimeFilterBuildList[0]
 		rowFetch := nodes[root.Children[0]]
+		// A covering secondary index stores the source PK in __mo_index_pri_col.
+		// It is not the physical PK of the index table, so the exact filter
+		// carries NotOnPk on both endpoints. access verified the index owner
+		// above; the probe column and type are checked below.
+		covered := rowFetch.IndexScanInfo.IsIndexScan && !sameVectorPREObject(rowFetch.ObjRef, spec.SourceTable)
 		optionalPK := func(rf *plan.RuntimeFilterSpec) bool {
-			return rf != nil && !rf.MustApply && !rf.UseMembershipFilter && !rf.ScalarPredicate && !rf.MatchPrefix && !rf.NotOnPk
+			return rf != nil && !rf.MustApply && !rf.UseMembershipFilter && !rf.ScalarPredicate && !rf.MatchPrefix && (!rf.NotOnPk || covered)
 		}
 		pkSlot := func(expr *plan.Expr) bool {
 			col := expr.GetCol()
@@ -285,7 +291,7 @@ func RequiredIVFPlacement(q *plan.Query) (vectorID, membershipID int32, localSca
 		}
 		if !optionalPK(outerBuild) || outerBuild.Tag <= 0 || outerBuild.Tag == build.Tag || indexTags[outerBuild.Tag] || rowFetch.NodeType != plan.Node_TABLE_SCAN ||
 			(outerBuild.BuildExpr == nil && outerBuild.Expr == nil) || (outerBuild.BuildExpr != nil && !pkSlot(outerBuild.BuildExpr)) || (outerBuild.Expr != nil && !pkSlot(outerBuild.Expr)) {
-			return vectorID, membershipID, nil, false
+			return vectorID, false, nil, false
 		}
 		outerTag = outerBuild.Tag
 		buildCount, probeCount := 0, 0
@@ -296,7 +302,7 @@ func RequiredIVFPlacement(q *plan.Query) (vectorID, membershipID int32, localSca
 			for _, rf := range n.RuntimeFilterBuildList {
 				if rf != nil && rf.Tag == outerTag {
 					if n != root {
-						return vectorID, membershipID, nil, false
+						return vectorID, false, nil, false
 					}
 					buildCount++
 				}
@@ -306,8 +312,8 @@ func RequiredIVFPlacement(q *plan.Query) (vectorID, membershipID int32, localSca
 					continue
 				}
 				col := rf.Expr.GetCol()
-				if n != rowFetch || !optionalPK(rf) || col == nil || col.RelPos != 0 || col.ColPos < 0 || int(col.ColPos) >= len(n.TableDef.Cols) || rf.Expr.Typ.Id != pkType {
-					return vectorID, membershipID, nil, false
+				if n != rowFetch || !optionalPK(rf) || rf.NotOnPk != outerBuild.NotOnPk || col == nil || col.RelPos != 0 || col.ColPos < 0 || int(col.ColPos) >= len(n.TableDef.Cols) || rf.Expr.Typ.Id != pkType {
+					return vectorID, false, nil, false
 				}
 				expected := pk.PkeyColName
 				if n.IndexScanInfo.IsIndexScan {
@@ -315,13 +321,13 @@ func RequiredIVFPlacement(q *plan.Query) (vectorID, membershipID int32, localSca
 				}
 				column := n.TableDef.Cols[col.ColPos]
 				if column == nil || column.Name != expected || column.Typ.Id != pkType {
-					return vectorID, membershipID, nil, false
+					return vectorID, false, nil, false
 				}
 				probeCount++
 			}
 		}
 		if buildCount != 1 || probeCount != 1 {
-			return vectorID, membershipID, nil, false
+			return vectorID, false, nil, false
 		}
 		outerProbe = rowFetch
 	}
@@ -331,7 +337,7 @@ func RequiredIVFPlacement(q *plan.Query) (vectorID, membershipID int32, localSca
 		}
 		for _, rf := range n.RuntimeFilterProbeList {
 			if rf == nil || (!indexTags[rf.Tag] && !(n == outerProbe && rf.Tag == outerTag)) {
-				return vectorID, membershipID, nil, false
+				return vectorID, false, nil, false
 			}
 		}
 	}
@@ -341,10 +347,10 @@ func RequiredIVFPlacement(q *plan.Query) (vectorID, membershipID int32, localSca
 			continue
 		}
 		if _, proved := localScans[int32(id)]; !proved {
-			return vectorID, membershipID, nil, false
+			return vectorID, false, nil, false
 		}
 	}
-	return vectorID, membershipID, localScans, true
+	return vectorID, outerProbe != nil && root.RuntimeFilterBuildList[0].NotOnPk, localScans, true
 }
 
 func vectorPREShuffled(n *plan.Node) bool {
