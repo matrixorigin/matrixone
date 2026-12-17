@@ -372,6 +372,9 @@ func (s *LogtailServer) onReadBarrier(
 func (s *LogtailServer) onSubscription(
 	sendCtx context.Context, stream morpcStream, req *logtail.SubscribeRequest,
 ) error {
+	if req.Table == nil {
+		return moerr.NewInvalidArg(sendCtx, "table", req)
+	}
 	logger := s.logger
 
 	tableID := MarshalTableID(req.Table)
@@ -450,6 +453,9 @@ func (s *LogtailServer) onSubscription(
 func (s *LogtailServer) onUnsubscription(
 	sendCtx context.Context, stream morpcStream, req *logtail.UnsubscribeRequest,
 ) error {
+	if req.Table == nil {
+		return moerr.NewInvalidArg(sendCtx, "table", req)
+	}
 	tableID := MarshalTableID(req.Table)
 	session, err := s.getSession(stream)
 	if err != nil {
