@@ -59,6 +59,37 @@ func fixtureBaseline(t *testing.T, f *seqRouteFixture, id process.WatchIdentity)
 	return tuple
 }
 
+func TestSequenceCallerLockTimeoutStopsAllocation(t *testing.T) {
+	for _, route := range []string{"frontend", "remote"} {
+		t.Run(route, func(t *testing.T) {
+			f := newSeqRouteFixture(t, 7, newSeqMetadataState(1, 1, 100, 1, 1, false, false))
+			f.expectCommittedRoute()
+			expectTier2Envelope(f, true, false, txn.TxnIsolation_RC)
+			retry := process.NewSequenceRetryState()
+			f.proc.GetSessionInfo().SeqRetry = retry
+			f.proc.Base.IsFrontend = route == "frontend"
+			if route == "remote" {
+				f.proc.GetSessionInfo().LockWaitTimeout = 1
+			}
+			f.exec.allocLockBlocked = true
+			_, err := nextvalRow(f.proc)
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrLockWaitTimeout), "%v", err)
+			_, err = setvalRow(f.proc, "60", true)
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrLockWaitTimeout), "%v", err)
+			require.Equal(t, 2, f.exec.attempts)
+			if route == "remote" {
+				require.Equal(t, time.Second, f.exec.lockWait)
+			}
+			require.Empty(t, retry.ConsumePendings())
+			require.Empty(t, f.proc.GetSessionInfo().SeqAddValues)
+			f.exec.allocLockBlocked = false
+			value, err := nextvalRow(f.proc)
+			require.NoError(t, err)
+			require.Equal(t, "1", value)
+		})
+	}
+}
+
 // Conversion under a full admission envelope: an exhausted transient-conflict
 // class becomes the compiler's RC retry signal; the pending payload carries
 // the named terminal error (for the decline path), the conflict residue and
@@ -706,4 +737,89 @@ func TestNextvalAutonomousStampedTerminalSurfacesStampedIdentity(t *testing.T) {
 		other.DBName, other.TblName, other.WantRel)
 	require.False(t, decided)
 	require.NoError(t, err)
+}
+
+func TestSequenceCallerLockBudgetSurvivesRCRefresh(t *testing.T) {
+	f := newSeqRouteFixture(t, 7, newSeqMetadataState(1, 1, 100, 1, 1, false, false))
+	f.expectCommittedRoute()
+	expectTier2Envelope(f, true, false, txn.TxnIsolation_RC)
+	f.proc.GetSessionInfo().SeqRetry = process.NewSequenceRetryState()
+	f.proc.Base.IsFrontend = true
+	start := time.Now()
+	f.exec.inspectTxnCtx = func(ctx context.Context) {
+		now := start.Add(time.Duration(f.exec.attempts-1) * 750 * time.Millisecond)
+		require.Equal(t, start.Add(time.Second).UnixNano(), process.SequenceLockDeadline(ctx, now, time.Second))
+	}
+	f.exec.attemptOutcome = func(attempt int) error {
+		if attempt == 1 {
+			return moerr.NewTxnNeedRetryNoCtx()
+		}
+		return moerr.NewLockWaitTimeoutNoCtx()
+	}
+	_, err := nextvalRow(f.proc)
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrLockWaitTimeout), "%v", err)
+	require.Equal(t, 2, f.exec.attempts)
+	require.Empty(t, f.proc.GetSessionInfo().SeqAddValues)
+	require.Empty(t, f.proc.GetSessionInfo().SeqRetry.ConsumePendings())
+}
+
+func TestSequenceCallerLockBudgetAcrossStatementRetry(t *testing.T) {
+	f := newSeqRouteFixture(t, 7, newSeqMetadataState(1, 1, 100, 1, 1, false, false))
+	f.expectCommittedRoute()
+	expectTier2Envelope(f, true, false, txn.TxnIsolation_RC)
+	state := process.NewSequenceRetryState()
+	f.proc.GetSessionInfo().SeqRetry = state
+	f.proc.Base.IsFrontend = true
+	start := time.Now()
+	deadline := start.Add(time.Minute).UnixNano()
+	f.exec.inspectTxnCtx = func(ctx context.Context) {
+		require.Equal(t, deadline, process.SequenceLockDeadline(ctx, start, time.Minute))
+	}
+	f.exec.attemptOutcome = func(n int) error {
+		if n == 1 {
+			return moerr.NewTxnNeedRetryWithDefChangedNoCtx()
+		}
+		return moerr.NewLockTableBindChanged(f.proc.Ctx)
+	}
+	_, err := nextvalRow(f.proc)
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetry), "%v", err)
+	items := state.ConsumePendings()
+	require.Len(t, items, 1)
+	require.Equal(t, deadline, items[0].Pending.LockDeadline)
+	// Replanning after ALTER binds a new relation ID under the same name.
+	state.CarryLockDeadline(items[0].Identity, items[0].Pending.LockDeadline)
+	next := newSeqRouteFixture(t, 8, newSeqMetadataState(1, 1, 100, 1, 1, false, false))
+	next.expectCommittedRoute()
+	expectTier2Envelope(next, true, false, txn.TxnIsolation_RC)
+	next.proc.GetSessionInfo().SeqRetry = state
+	next.proc.Base.IsFrontend = true
+	next.exec.inspectTxnCtx = func(ctx context.Context) {
+		require.Equal(t, deadline, process.SequenceLockDeadline(ctx, start.Add(30*time.Second), time.Minute))
+	}
+	_, err = nextvalRow(next.proc)
+	require.NoError(t, err)
+	require.Zero(t, state.LockDeadline("db", "seq"))
+	next.exec.inspectTxnCtx = func(ctx context.Context) {
+		require.Equal(t, start.Add(90*time.Second).UnixNano(), process.SequenceLockDeadline(ctx, start.Add(30*time.Second), time.Minute))
+	}
+	_, err = nextvalRow(next.proc)
+	require.NoError(t, err)
+}
+
+func TestSequenceExpiredLockBudgetStopsGenerationRetry(t *testing.T) {
+	f := newSeqRouteFixture(t, 7, newSeqMetadataState(1, 1, 100, 1, 1, false, false))
+	f.expectCommittedRoute()
+	expectTier2Envelope(f, true, false, txn.TxnIsolation_RC)
+	state := process.NewSequenceRetryState()
+	f.proc.GetSessionInfo().SeqRetry = state
+	f.proc.GetSessionInfo().LockWaitTimeout = 1
+	f.exec.inspectTxnCtx = func(ctx context.Context) {
+		process.SequenceLockDeadline(ctx, time.Now().Add(-2*time.Second), time.Second)
+	}
+	f.exec.attemptOutcome = func(int) error { return moerr.NewTxnNeedRetryWithDefChangedNoCtx() }
+	_, err := nextvalRow(f.proc)
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrLockWaitTimeout), "%v", err)
+	require.Equal(t, 1, f.exec.attempts)
+	require.Empty(t, state.ConsumePendings())
+	require.Empty(t, f.proc.GetSessionInfo().SeqAddValues)
 }

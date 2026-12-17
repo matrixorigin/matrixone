@@ -622,6 +622,90 @@ func TestCeil(t *testing.T) {
 	}
 }
 
+func TestCeilDecimal128RequestedScale(t *testing.T) {
+	decimalType := types.New(types.T_decimal128, 38, 20)
+	for _, tc := range []struct {
+		name   string
+		input  string
+		digits int64
+		floor  bool
+		want   string
+	}{
+		{name: "ceil positive above decimal128 digits", input: "1.00000000000000000001", digits: 40, want: "1.00000000000000000001"},
+		{name: "ceil negative above decimal128 digits", input: "-1.00000000000000000001", digits: 40, want: "-1.00000000000000000001"},
+		{name: "ceil positive at decimal128 digits", input: "1.00000000000000000001", digits: 39, want: "1.00000000000000000001"},
+		{name: "ceil negative at decimal128 digits", input: "-1.00000000000000000001", digits: 39, want: "-1.00000000000000000001"},
+		{name: "floor positive above decimal128 digits", input: "1.00000000000000000001", digits: 40, floor: true, want: "1.00000000000000000001"},
+		{name: "floor negative above decimal128 digits", input: "-1.00000000000000000001", digits: 40, floor: true, want: "-1.00000000000000000001"},
+		{name: "ceil positive lower scale", input: "1.00000000000000000001", digits: 19, want: "1.00000000000000000010"},
+		{name: "ceil negative lower scale", input: "-1.00000000000000000001", digits: 19, want: "-1.00000000000000000000"},
+		{name: "floor positive lower scale", input: "1.00000000000000000001", digits: 19, floor: true, want: "1.00000000000000000000"},
+		{name: "floor negative lower scale", input: "-1.00000000000000000001", digits: 19, floor: true, want: "-1.00000000000000000010"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			input, err := types.ParseDecimal128(tc.input, decimalType.Width, decimalType.Scale)
+			require.NoError(t, err)
+			want, err := types.ParseDecimal128(tc.want, decimalType.Width, decimalType.Scale)
+			require.NoError(t, err)
+			got := ceilDecimal128(input, tc.digits, decimalType.Scale, false)
+			if tc.floor {
+				got = floorDecimal128(input, tc.digits, decimalType.Scale, false)
+			}
+			require.Equal(t, want, got)
+		})
+	}
+}
+
+func TestCeilDecimal128Int64ScaleBoundary(t *testing.T) {
+	proc := newMemoryFunctionTestProcess(t)
+	t.Cleanup(func() { proc.Free(); require.Zero(t, proc.Mp().CurrNB()) })
+	decimalType := types.New(types.T_decimal128, 38, 20)
+	value, err := types.ParseDecimal128("1.00000000000000000001", decimalType.Width, decimalType.Scale)
+	require.NoError(t, err)
+
+	t.Run("positive scale above int32", func(t *testing.T) {
+		testCase := NewFunctionTestCase(proc,
+			[]FunctionTestInput{
+				NewFunctionTestInput(decimalType, []types.Decimal128{value}, []bool{false}),
+				NewFunctionTestConstInput(types.T_int64.ToType(), []int64{2147483648}, []bool{false}),
+			},
+			NewFunctionTestResult(decimalType, false, []types.Decimal128{value}, []bool{false}),
+			CeilDecimal128)
+		succeeded, info := testCase.RunAndFree()
+		require.True(t, succeeded, info)
+	})
+
+	for _, tc := range []struct {
+		name   string
+		digits int64
+	}{
+		{name: "negative scale", digits: -19},
+		{name: "negative scale wraps int32", digits: -2147483649},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testCase := NewFunctionTestCase(proc,
+				[]FunctionTestInput{
+					NewFunctionTestInput(decimalType, []types.Decimal128{value}, []bool{false}),
+					NewFunctionTestConstInput(types.T_int64.ToType(), []int64{tc.digits}, []bool{false}),
+				},
+				NewFunctionTestResult(decimalType, true, nil, nil),
+				CeilDecimal128)
+			defer testCase.Free()
+			require.NoError(t, testCase.result.PreExtendAndReset(testCase.fnLength))
+			var err error
+			var failure any
+			func() {
+				defer func() { failure = recover() }()
+				err = CeilDecimal128(testCase.parameters, testCase.result, proc, testCase.fnLength)
+			}()
+			require.Nil(t, failure)
+			require.Error(t, err)
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrOutOfRange), err)
+			require.Contains(t, err.Error(), fmt.Sprintf("ceil(decimal128(38,20),%d)", tc.digits), err)
+		})
+	}
+}
+
 func TestCeilFloorDecimal128Int64Boundaries(t *testing.T) {
 	proc := newMemoryFunctionTestProcess(t)
 	t.Cleanup(func() { proc.Free(); require.Zero(t, proc.Mp().CurrNB()) })

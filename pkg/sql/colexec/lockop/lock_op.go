@@ -1029,6 +1029,7 @@ func doLock(
 	lockTimeout := lockWaitTimeout(proc, txnOp)
 	if lockWaitDeadline > 0 || lockTimeout > 0 {
 		options, err = applyLockWaitDeadline(
+			ctx,
 			options,
 			lockWaitDeadline,
 			lockTimeout,
@@ -1442,11 +1443,15 @@ func refreshLockWaitOptions(options lock.LockOptions) (lock.LockOptions, error) 
 }
 
 func applyLockWaitDeadline(
+	ctx context.Context,
 	options lock.LockOptions,
 	absoluteDeadline int64,
 	lockWaitTimeout time.Duration,
 	now time.Time,
 ) (lock.LockOptions, error) {
+	if shared := process.SequenceLockDeadline(ctx, now, lockWaitTimeout); shared > 0 && (absoluteDeadline <= 0 || shared < absoluteDeadline) {
+		absoluteDeadline = shared
+	}
 	options.LockWaitDeadline = absoluteDeadline
 	if lockWaitTimeout > 0 {
 		sessionDeadline := now.Add(lockWaitTimeout).UnixNano()

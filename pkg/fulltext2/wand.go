@@ -16,8 +16,6 @@ package fulltext2
 
 import (
 	"math"
-
-	"github.com/matrixorigin/matrixone/pkg/vectorindex"
 )
 
 // WAND (Weak-AND, Broder et al. 2003) disjunctive top-k for a pure OR of single
@@ -42,52 +40,251 @@ import (
 // tie may include one arbitrary member over another. The top-k SET (above the
 // boundary) and the score multiset are identical either way.
 
-// wandIter is a term's posting cursor for WAND. It holds the termPostings for the
-// resident Block-Max bounds (blockLastDoc/blockMaxTf/blockMinDocLn), plus a small
-// PER-CURSOR decoded-block cache: docIDs/tfs are NOT resident on a loaded segment
-// (they live block-compressed in the shared, read-only mmap), so the cursor decodes
-// one block at a time into bDocs/bTfs. The cache is per-cursor, so concurrent queries
-// over the same shared segment never race. WAND's block-skip means most blocks are
-// never decoded.
+// termSource is one term's postings on one segment for the ranking cursors: a
+// posting list held in memory (build-side), or a loaded segment's validated encoded
+// directory, read in place without allocating per-block metadata.
+type termSource struct {
+	tp        *termPostings       // in-memory postings; nil when dir is used
+	dir       termDirectoryReader // loaded: positioned at block 0, every entry validated
+	df        int
+	maxTf     uint8
+	minDocLen int32
+}
+
+func sourceOf(tp *termPostings) termSource {
+	return termSource{tp: tp, df: tp.df(), maxTf: tp.maxTf, minDocLen: tp.minDocLen}
+}
+
+// lookupSource resolves a term with at least one posting. A loaded entry is used
+// only after its whole directory passes validation, as LookupLoaded requires.
+func (s *Segment) lookupSource(term string) (termSource, bool) {
+	if s.dict == nil {
+		tp, ok := s.terms[term]
+		if !ok || tp.df() == 0 {
+			return termSource{}, false
+		}
+		return sourceOf(tp), true
+	}
+	dir, ok := s.validatedPhraseDirectory(term)
+	if !ok || dir.df == 0 {
+		return termSource{}, false
+	}
+	return termSource{dir: dir, df: dir.df, maxTf: dir.maxTf, minDocLen: dir.minDocLen}, true
+}
+
+// lookupRanking resolves a term for a ranking cursor. A loaded term of at most
+// wandTableBlocks blocks is decoded, in the same pass that validates it, into the
+// table of the pooled buffer it returns, so its cursor reads block metadata from
+// arrays. Other terms return a nil buffer.
+func (s *Segment) lookupRanking(term string) (termSource, *wandBuf, bool) {
+	if s.dict == nil {
+		src, ok := s.lookupSource(term)
+		return src, nil, ok
+	}
+	off, found, err := s.dict.get(term)
+	if err != nil || !found || off >= uint64(len(s.ranking)) {
+		return termSource{}, nil, false
+	}
+	r, ok := s.readTermDirectory(int(off))
+	if !ok || r.df == 0 {
+		return termSource{}, nil, false
+	}
+	if r.blockCount <= wandTableBlocks {
+		buf := getWandBuf()
+		if !decodeTermEntryInto(r, &buf.table) {
+			putWandBuf(buf)
+			return termSource{}, nil, false
+		}
+		return sourceOf(&buf.table), buf, true
+	}
+	dir, ok := s.validatedPhraseDirectoryAt(off)
+	if !ok {
+		return termSource{}, nil, false
+	}
+	return termSource{dir: dir, df: dir.df, maxTf: dir.maxTf, minDocLen: dir.minDocLen}, nil, true
+}
+
+// eachBlock decodes the term's doc IDs and capped tfs one block at a time into
+// docs and tfs (cap BlockSize) until fn returns false.
+func (src termSource) eachBlock(docs []int64, tfs []uint8, fn func(docs []int64, tfs []uint8) bool) {
+	if src.tp != nil {
+		for b := range src.tp.nblk() {
+			n := src.tp.fillBlock(b, docs, tfs)
+			if !fn(docs[:n], tfs[:n]) {
+				return
+			}
+		}
+		return
+	}
+	r := src.dir
+	for b := range r.blockCount {
+		block, _ := r.next()
+		n := fillBlockData(block.docs, block.prevDoc, min(BlockSize, src.df-b*BlockSize), docs, tfs)
+		if !fn(docs[:n], tfs[:n]) {
+			return
+		}
+	}
+}
+
+// eachBlockDocs decodes the term's doc IDs one block at a time into buf (cap
+// BlockSize) until fn returns false.
+func (src termSource) eachBlockDocs(buf []int64, fn func(docs []int64) bool) {
+	if src.tp != nil {
+		for b := range src.tp.nblk() {
+			if !fn(buf[:src.tp.fillBlockDocs(b, buf)]) {
+				return
+			}
+		}
+		return
+	}
+	r := src.dir
+	for b := range r.blockCount {
+		block, _ := r.next()
+		n := decodeBlockDocs(block.docs, block.prevDoc, buf[:min(BlockSize, src.df-b*BlockSize)])
+		if !fn(buf[:n]) {
+			return
+		}
+	}
+}
+
+// wandIter is a term's posting cursor for WAND. It decodes one block at a time into
+// bDocs/bTfs (a pooled per-cursor buffer). The Block-Max bounds come from the
+// in-memory posting list, or, on a loaded segment, from the encoded directory: one
+// reader follows the decoded block and a second reads the metadata of the same or
+// later blocks, so a bound never moves the decoded block. The cursor state is per
+// query, so concurrent queries over the same shared segment never race.
 type wandIter struct {
-	tp        *termPostings
+	// hot fields first: the WAND loop reads these per document
+	tp        *termPostings // src.tp: in-memory or pooled-table postings; nil for a directory cursor
 	idx       int
-	curBlk    int      // block index currently decoded into bDocs/bTfs (-1 = none)
-	blen      int      // valid entries in bDocs/bTfs
-	cur       int64    // cached doc() for the current idx (math.MaxInt64 when exhausted)
-	bDocs     []int64  // decoded docIDs of curBlk (cap BlockSize); backed by buf
-	bTfs      []uint8  // decoded tfs of curBlk (cap BlockSize); backed by buf
-	buf       *wandBuf // pooled backing for bDocs/bTfs; returned by releaseWandIters
+	cur       int64   // cached doc() for the current idx (math.MaxInt64 when exhausted)
+	curBlk    int     // block index currently decoded into bDocs/bTfs (-1 = none)
+	blen      int     // valid entries in bDocs/bTfs
+	bDocs     []int64 // decoded docIDs of curBlk (cap BlockSize); backed by buf
+	bTfs      []uint8 // decoded tfs of curBlk (cap BlockSize); backed by buf
 	idf2      float64
 	weight    float32
 	maxImpact float32 // term-level upper bound of this term's weighted contribution
+	df        int
+	buf       *wandBuf // pooled backing for bDocs/bTfs; returned by releaseWandIters
+	// directory cursor state (tp == nil)
+	src       termSource
+	dec, meta termDirectoryReader // positioned after decBlk / metaBlk
+	decIdx    int                 // block index of decBlk (-1 = none)
+	metaIdx   int                 // block index of metaBlk (-1 = none)
+	decBlk    termDirectoryBlock
+	metaBlk   termDirectoryBlock
 }
 
-// newWandIter creates one block-decoding posting cursor. Scoring metadata is filled by
-// the owning search path: disjunctive WAND needs weight/maxImpact, while conjunctive
-// MUST intersection only needs idf2 and the ordered doc/tf cursor.
-func newWandIter(pl *termPostings) *wandIter {
-	b := getWandBuf()
-	it := &wandIter{
-		tp:     pl,
-		curBlk: -1,
-		bDocs:  b.docs,
-		bTfs:   b.tfs,
-		buf:    b,
-	}
-	it.refresh()
+// newWandIterBuf creates one block-decoding posting cursor over src with the buffer
+// src was resolved into, or a new one when b is nil. Scoring metadata is filled by
+// the owning search path.
+func newWandIterBuf(src termSource, b *wandBuf) *wandIter {
+	it := new(wandIter)
+	initWandIter(it, src, b)
 	return it
 }
 
-func (it *wandIter) atEnd() bool { return it.idx >= it.tp.df() }
+// initWandIter sets up it as a cursor over src, as newWandIterBuf does.
+func initWandIter(it *wandIter, src termSource, b *wandBuf) {
+	if b == nil {
+		b = getWandBuf()
+	}
+	*it = wandIter{
+		tp:      src.tp,
+		df:      src.df,
+		src:     src,
+		dec:     src.dir,
+		meta:    src.dir,
+		decIdx:  -1,
+		metaIdx: -1,
+		curBlk:  -1,
+		bDocs:   b.docs,
+		bTfs:    b.tfs,
+		buf:     b,
+	}
+	it.refresh()
+}
+
+// segScratch is one worker's reusable per-segment state. A worker rebuilds its
+// cursors and liveness filter for every segment it searches, and reuses this
+// storage to do so without allocating.
+type segScratch struct {
+	iters []wandIter
+	ptrs  []*wandIter
+	live  livenessMembership
+	// conjunctive intersection
+	states          []conjunctiveTermState
+	stateByTerm     map[string]int
+	clauseTermState []int
+	probeOrder      []int
+}
+
+// cursor returns the i-th reusable cursor of a segment needing n cursors. The
+// backing array is sized before the first cursor of a segment is handed out, so
+// earlier cursors never move.
+func (w *segScratch) cursor(i, n int) *wandIter {
+	if i == 0 && len(w.iters) < n {
+		w.iters = make([]wandIter, n)
+	}
+	return &w.iters[i]
+}
+
+func (it *wandIter) atEnd() bool { return it.idx >= it.df }
+
+func (it *wandIter) nblk() int {
+	if it.tp != nil {
+		return len(it.tp.blockLastDoc)
+	}
+	return it.src.dir.blockCount
+}
+
+// fill decodes block b into bDocs/bTfs. The cursor only moves forward, so the
+// directory reader of a loaded term only moves forward too.
+func (it *wandIter) fill(b int) {
+	if it.tp != nil {
+		it.blen = it.tp.fillBlock(b, it.bDocs, it.bTfs)
+		it.curBlk = b
+		return
+	}
+	it.fillDir(b)
+}
+
+// fillDir is fill for a directory cursor.
+func (it *wandIter) fillDir(b int) {
+	if b < it.decIdx {
+		it.dec, it.decIdx = it.src.dir, -1
+	}
+	for it.decIdx < b {
+		it.decBlk, _ = it.dec.next() // the whole directory was validated
+		it.decIdx++
+	}
+	blen := min(BlockSize, it.df-b*BlockSize)
+	it.blen = fillBlockData(it.decBlk.docs, it.decBlk.prevDoc, blen, it.bDocs, it.bTfs)
+	it.curBlk = b
+}
+
+// metaAt returns block b's directory entry without moving the decoded block.
+func (it *wandIter) metaAt(b int) *termDirectoryBlock {
+	if b < it.metaIdx {
+		if it.decIdx >= 0 && b >= it.decIdx {
+			it.meta, it.metaIdx, it.metaBlk = it.dec, it.decIdx, it.decBlk
+		} else {
+			it.meta, it.metaIdx = it.src.dir, -1
+		}
+	}
+	for it.metaIdx < b {
+		it.metaBlk, _ = it.meta.next()
+		it.metaIdx++
+	}
+	return &it.metaBlk
+}
 
 // ensure decodes the block containing the cursor's current idx into bDocs/bTfs, if
 // not already cached. Cheap (a field compare) when the cursor stays within a block.
 func (it *wandIter) ensure() {
-	b := it.idx / BlockSize
-	if b != it.curBlk {
-		it.blen = it.tp.fillBlock(b, it.bDocs, it.bTfs)
-		it.curBlk = b
+	if b := it.idx / BlockSize; b != it.curBlk {
+		it.fill(b)
 	}
 }
 
@@ -114,20 +311,29 @@ func (it *wandIter) tf() uint8 {
 	return it.bTfs[it.idx%BlockSize]
 }
 
-// skipTo advances the cursor to the first doc >= d: locate the block via the
-// RESIDENT blockLastDoc (no decode), then binary-search within that one block.
+// skipTo advances the cursor to the first doc >= d: locate the block from the block
+// bounds (no decode), then binary-search within that one block.
 func (it *wandIter) skipTo(d int64) {
-	b := it.blockIndexAt(d)
-	if b >= it.tp.nblk() {
-		it.idx = it.tp.df() // past the last posting → exhausted
+	var b int
+	if it.tp != nil {
+		b = it.tableBlockIndexAt(d)
+	} else {
+		b = it.dirBlockIndexAt(d)
+	}
+	if b >= it.nblk() {
+		it.idx = it.df // past the last posting → exhausted
 		it.cur = math.MaxInt64
 		return
 	}
 	if b != it.curBlk {
-		it.blen = it.tp.fillBlock(b, it.bDocs, it.bTfs)
-		it.curBlk = b
+		if it.tp != nil {
+			it.blen = it.tp.fillBlock(b, it.bDocs, it.bTfs)
+			it.curBlk = b
+		} else {
+			it.fillDir(b)
+		}
 	}
-	// d <= blockLastDoc[b] = bDocs[blen-1], so the lower bound is within the block
+	// d <= lastDoc(b) = bDocs[blen-1], so the lower bound is within the block
 	// and never moves the cursor backward (d >= current doc). Inline lower-bound
 	// binary search rather than sort.Search: avoids the per-call closure and the
 	// generic sort.Search frame in this hot skip path.
@@ -144,10 +350,12 @@ func (it *wandIter) skipTo(d int64) {
 	it.cur = it.bDocs[lo]
 }
 
-// blockIndexAt returns the index of the block (>= the current block) containing
-// doc d — the first block whose last ord >= d. nblk() if d is past the cursor's
-// last posting. Uses only the resident blockLastDoc (no block decode).
-func (it *wandIter) blockIndexAt(d int64) int {
+// tableBlockIndexAt and dirBlockIndexAt return the index of the block (>= the
+// current block) containing doc d — the first block whose last ord >= d — or the
+// block count if d is past the cursor's last posting. No block is decoded.
+// tableBlockIndexAt reads in-memory block bounds; small enough to inline into the
+// WAND loop's callers.
+func (it *wandIter) tableBlockIndexAt(d int64) int {
 	bl := it.tp.blockLastDoc
 	// blockLastDoc is ascending, so the first block with bl[b] >= d is a lower-bound
 	// binary search from the cursor's current block. The block-skip branch calls this
@@ -166,29 +374,67 @@ func (it *wandIter) blockIndexAt(d int64) int {
 	return lo
 }
 
+// dirBlockIndexAt reads a directory cursor's bounds. The directory is read
+// forward. WAND's targets do not decrease, so the metadata reader advances over
+// each entry about once per query, and a repeated target is answered from the
+// entry it already holds.
+func (it *wandIter) dirBlockIndexAt(d int64) int {
+	cur, n := it.idx/BlockSize, it.src.dir.blockCount
+	if cur >= n {
+		return n
+	}
+	if it.metaIdx < cur || (it.metaIdx > cur && it.metaBlk.prevDoc >= d) {
+		it.metaAt(cur)
+	}
+	b := it.metaIdx
+	for b < n && it.metaAt(b).lastDoc < d {
+		b++
+	}
+	return b
+}
+
 // blockMax is the weighted Block-Max score upper bound for the block containing
 // doc d, in the SAME scorer as termMaxImpact (so it is ≤ the term-level bound). 0
-// if d is past the list. blockMaxTf (max tf in block) and blockMinDocLn (min doc
-// length in block) give the largest bm25Factor achievable in the block.
+// if d is past the list. The block's max tf and min doc length give the largest
+// bm25Factor achievable in the block.
 func (it *wandIter) blockMax(d int64, algo ScoreAlgo, avgDocLen float64) float32 {
-	b := it.blockIndexAt(d)
-	if b >= len(it.tp.blockLastDoc) {
-		return 0
+	var maxTf uint8
+	var minDL int32
+	if tp := it.tp; tp != nil {
+		b := it.tableBlockIndexAt(d)
+		if b >= len(tp.blockLastDoc) {
+			return 0
+		}
+		maxTf, minDL = tp.blockMaxTf[b], tp.blockMinDocLn[b]
+	} else {
+		b := it.dirBlockIndexAt(d)
+		if b >= it.src.dir.blockCount {
+			return 0
+		}
+		m := it.metaAt(b)
+		maxTf, minDL = m.maxTf, m.minDocLen
 	}
 	if algo == BM25 {
-		return it.weight * float32(it.idf2*bm25Factor(float64(it.tp.blockMaxTf[b]), it.tp.blockMinDocLn[b], avgDocLen))
+		return it.weight * float32(it.idf2*bm25Factor(float64(maxTf), minDL, avgDocLen))
 	}
-	return it.weight * float32(float64(it.tp.blockMaxTf[b])*it.idf2) // TfIdf
+	return it.weight * float32(float64(maxTf)*it.idf2) // TfIdf
 }
 
 // blockEndAt is the last ord of the block containing doc d (the upper edge of the
 // region for which blockMax(d) is a valid bound). math.MaxInt64 if past the list.
 func (it *wandIter) blockEndAt(d int64) int64 {
-	b := it.blockIndexAt(d)
-	if b >= len(it.tp.blockLastDoc) {
+	if tp := it.tp; tp != nil {
+		b := it.tableBlockIndexAt(d)
+		if b >= len(tp.blockLastDoc) {
+			return math.MaxInt64
+		}
+		return tp.blockLastDoc[b]
+	}
+	b := it.dirBlockIndexAt(d)
+	if b >= it.src.dir.blockCount {
 		return math.MaxInt64
 	}
-	return it.tp.blockLastDoc[b]
+	return it.metaAt(b).lastDoc
 }
 
 // chooseSkip picks a cursor in [0..pivot] whose curDoc < target (so it makes
@@ -209,27 +455,103 @@ func chooseSkip(iters []*wandIter, pivot int, target int64) int {
 	return best
 }
 
-// topKHeap is the bounded top-k-by-score heap shared by the WAND and full boolean
-// evaluators: a SoA FastMaxHeap keyed by ord (int64) with distance = -score, so keeping
-// the k SMALLEST distances keeps the k HIGHEST scores with zero per-candidate allocation
-// and no interface dispatch. Its root distance is the current threshold θ (the k-th best
-// score, negated). Equal scores are equally relevant — ties are unspecified.
-type topKHeap = vectorindex.FastMaxHeap[float32, int64]
+// topKHeap is the bounded top-k-by-score heap shared by the ranked evaluators: keys
+// with distance = -score in a max-heap on distance, so keeping the k SMALLEST
+// distances keeps the k HIGHEST scores. Its root distance is the threshold θ (the
+// k-th best score, negated). Equal scores are equally relevant — ties are
+// unspecified. Its arrays grow on demand up to the limit, so a large pushed LIMIT
+// costs memory only for the candidates actually admitted.
+type topKHeap struct {
+	keys  []int64
+	dists []float32
+	limit int
+}
 
-// newTopKHeap allocates the bounded heap's backing buffers. k is capped to maxDocs (the
-// segment's live doc count) because the heap can never hold more than that many results:
-// FastMaxHeap needs pre-sized buffers, so an absurd pushed LIMIT (e.g. ORDER BY score
-// LIMIT 5e8) would otherwise eagerly allocate 2×k slices (~GBs) and OOM the CN, even on a
-// tiny table. Bounding to maxDocs is the FastMaxHeap analogue of bm25's lazily-grown topK.
+// newTopKHeap returns a heap of at most min(k, maxDocs) entries: it can never hold
+// more results than there are documents.
 func newTopKHeap(k int, maxDocs int64) *topKHeap {
 	if int64(k) > maxDocs {
 		k = int(maxDocs)
 	}
-	if k < 0 {
-		k = 0
-	}
-	return vectorindex.NewFastMaxHeap[float32, int64](k, make([]int64, k), make([]float32, k))
+	k = max(k, 0)
+	// start small so a large LIMIT costs memory only as candidates arrive
+	n := min(k, 64)
+	return &topKHeap{keys: make([]int64, 0, n), dists: make([]float32, 0, n), limit: k}
 }
+
+func (h *topKHeap) Len() int   { return len(h.keys) }
+func (h *topKHeap) Full() bool { return len(h.keys) >= h.limit }
+
+// Push admits key while the heap has room, then only when dist is below the root.
+func (h *topKHeap) Push(key int64, dist float32) {
+	if len(h.keys) < h.limit {
+		h.keys = append(h.keys, key)
+		h.dists = append(h.dists, dist)
+		h.siftUp(len(h.keys) - 1)
+	} else if h.limit > 0 && dist < h.dists[0] {
+		h.keys[0], h.dists[0] = key, dist
+		h.siftDown(0)
+	}
+}
+
+// Peek returns the root: the eviction candidate and the threshold.
+func (h *topKHeap) Peek() (int64, float32, bool) {
+	if len(h.keys) == 0 {
+		return 0, 0, false
+	}
+	return h.keys[0], h.dists[0], true
+}
+
+// Pop removes and returns the root (the lowest score).
+func (h *topKHeap) Pop() (int64, float32, bool) {
+	n := len(h.keys)
+	if n == 0 {
+		return 0, 0, false
+	}
+	key, dist := h.keys[0], h.dists[0]
+	n--
+	h.keys[0], h.dists[0] = h.keys[n], h.dists[n]
+	h.keys, h.dists = h.keys[:n], h.dists[:n]
+	h.siftDown(0)
+	return key, dist, true
+}
+
+func (h *topKHeap) siftUp(j int) {
+	for j > 0 {
+		i := (j - 1) / 2
+		if h.dists[j] <= h.dists[i] {
+			break
+		}
+		h.dists[i], h.dists[j] = h.dists[j], h.dists[i]
+		h.keys[i], h.keys[j] = h.keys[j], h.keys[i]
+		j = i
+	}
+}
+
+func (h *topKHeap) siftDown(i int) {
+	n := len(h.keys)
+	for {
+		j := 2*i + 1
+		if j >= n {
+			return
+		}
+		if j2 := j + 1; j2 < n && h.dists[j2] > h.dists[j] {
+			j = j2
+		}
+		if h.dists[j] <= h.dists[i] {
+			return
+		}
+		h.dists[i], h.dists[j] = h.dists[j], h.dists[i]
+		h.keys[i], h.keys[j] = h.keys[j], h.keys[i]
+		i = j
+	}
+}
+
+// segKey packs a segment index and an ordinal into one heap key, so one heap can
+// collect candidates from every segment a worker searches.
+func segKey(si int, ord int64) int64 { return int64(si)<<40 | ord }
+
+func splitSegKey(key int64) (int, int64) { return int(key >> 40), key & (1<<40 - 1) }
 
 // searchWAND runs WAND over the disjunctive single-term SHOULD clauses and
 // returns the top-k, score desc (ties by ascending ord). allow (nil = allow all) is
@@ -250,43 +572,63 @@ func newTopKHeap(k int, maxDocs int64) *topKHeap {
 func (s *Segment) queryCeilingWAND(clauses []clause, algo ScoreAlgo, gs *globalStats, avgDocLen float64) float32 {
 	var ceil float32
 	for _, c := range clauses {
-		pl, ok := s.lookup(c.terms[0])
-		if !ok || pl.df() == 0 {
+		src, ok := s.lookupSource(c.terms[0])
+		if !ok {
 			continue
 		}
-		ceil += c.weight * s.termMaxImpact(algo, gs.idfFor(s, c.terms[0], pl), pl, avgDocLen)
+		ceil += c.weight * s.termMaxImpact(algo, gs.idfForDF(s, c.terms[0], src.df), src.maxTf, src.minDocLen, avgDocLen)
 	}
 	return ceil
 }
 
-func (s *Segment) buildWandIters(clauses []clause, algo ScoreAlgo, gs *globalStats, avgDocLen float64) []*wandIter {
-	iters := make([]*wandIter, 0, len(clauses))
+// buildWandIters returns one cursor per present term. With w the cursors and the
+// returned slice reuse the worker's storage and stay valid until its next segment.
+func (s *Segment) buildWandIters(clauses []clause, algo ScoreAlgo, gs *globalStats, avgDocLen float64, w *segScratch) []*wandIter {
+	var iters []*wandIter
+	if w != nil {
+		iters = w.ptrs[:0]
+	} else {
+		iters = make([]*wandIter, 0, len(clauses))
+	}
 	for _, c := range clauses {
-		pl, ok := s.lookup(c.terms[0])
-		if !ok || pl.df() == 0 {
+		src, buf, ok := s.lookupRanking(c.terms[0])
+		if !ok {
 			continue
 		}
-		idf2 := gs.idfFor(s, c.terms[0], pl)
-		it := newWandIter(pl)
+		idf2 := gs.idfForDF(s, c.terms[0], src.df)
+		var it *wandIter
+		if w != nil {
+			it = w.cursor(len(iters), len(clauses))
+			initWandIter(it, src, buf)
+		} else {
+			it = newWandIterBuf(src, buf)
+		}
 		it.idf2 = idf2
 		it.weight = c.weight
-		it.maxImpact = c.weight * s.termMaxImpact(algo, idf2, pl, avgDocLen)
+		it.maxImpact = c.weight * s.termMaxImpact(algo, idf2, src.maxTf, src.minDocLen, avgDocLen)
 		iters = append(iters, it)
+	}
+	if w != nil {
+		w.ptrs = iters
 	}
 	return iters
 }
 
-func (s *Segment) searchWAND(clauses []clause, algo ScoreAlgo, k int, allow Membership, gs *globalStats) []Result {
+func (s *Segment) searchWANDInto(clauses []clause, algo ScoreAlgo, k int, allow Membership, gs *globalStats, h *topKHeap, si int, w *segScratch) {
 	avgDocLen := gs.avgdl(s)
 
-	iters := s.buildWandIters(clauses, algo, gs, avgDocLen)
+	iters := s.buildWandIters(clauses, algo, gs, avgDocLen, w)
 	defer releaseWandIters(iters) // recycle the per-cursor block buffers
 	if len(iters) == 0 {
-		return nil
+		return
 	}
 
-	h := newTopKHeap(k, s.N)
-	theta := float32(math.Inf(-1)) // until the heap holds k, accept everything
+	// h may already hold other segments' candidates; until it is full, accept everything.
+	theta := float32(math.Inf(-1))
+	if h.Full() {
+		_, negRoot, _ := h.Peek()
+		theta = -negRoot
+	}
 
 	for {
 		// Order cursors by current doc ascending (exhausted ones, doc()==sentinel,
@@ -396,7 +738,7 @@ func (s *Segment) searchWAND(clauses []clause, algo ScoreAlgo, k int, allow Memb
 				// FastMaxHeap.Push fills until full, then admits iff -score < root
 				// distance (i.e. score > θ) with a single sift — the same replace-root
 				// behaviour, done internally. θ is the k-th best score = negated root.
-				h.Push(pivotDoc, -score)
+				h.Push(segKey(si, pivotDoc), -score)
 				if h.Full() {
 					_, negRoot, _ := h.Peek()
 					theta = -negRoot
@@ -421,17 +763,15 @@ func (s *Segment) searchWAND(clauses []clause, algo ScoreAlgo, k int, allow Memb
 			iters[chooseSkip(iters, pivot, pivotDoc)].skipTo(pivotDoc)
 		}
 	}
-
-	return heapToResults(s, h)
 }
 
 // termMaxImpact is the largest weighted-free score a term can contribute to any
 // document, from its raw maxTf (and minDocLen for BM25's saturating factor).
-func (s *Segment) termMaxImpact(algo ScoreAlgo, idf2 float64, pl *termPostings, avgDocLen float64) float32 {
+func (s *Segment) termMaxImpact(algo ScoreAlgo, idf2 float64, maxTf uint8, minDocLen int32, avgDocLen float64) float32 {
 	if algo == BM25 {
-		return float32(idf2 * bm25Factor(float64(pl.maxTf), pl.minDocLen, avgDocLen))
+		return float32(idf2 * bm25Factor(float64(maxTf), minDocLen, avgDocLen))
 	}
-	return float32(float64(pl.maxTf) * idf2) // TfIdf
+	return float32(float64(maxTf) * idf2) // TfIdf
 }
 
 // heapToResults drains the bounded top-k heap into results ordered by score descending
@@ -441,7 +781,8 @@ func heapToResults(s *Segment, h *topKHeap) []Result {
 	n := h.Len()
 	results := make([]Result, n)
 	for i := n - 1; i >= 0; i-- {
-		ord, negScore, _ := h.Pop()
+		key, negScore, _ := h.Pop()
+		_, ord := splitSegKey(key)
 		results[i] = Result{Pk: s.pk(ord), Score: -negScore, Include: s.decodeInclude(ord)}
 	}
 	return results

@@ -154,6 +154,7 @@ func (c *Compile) arbitrateSequenceRetryAdmission(retryState *process.SequenceRe
 	// records the entry young and the next expiry decision retries its
 	// initialization first inside the single probe round.
 	for _, item := range items {
+		retryState.CarryLockDeadline(item.Identity, item.Pending.LockDeadline)
 		if retryState.HasWatch(item.Identity) {
 			continue
 		}

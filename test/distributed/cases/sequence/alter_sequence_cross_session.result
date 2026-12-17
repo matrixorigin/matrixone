@@ -44,4 +44,47 @@ select id,v from t_cs_03;
 id    v
 1    10
 3    20
+create sequence edge as int minvalue 1 maxvalue 10 start 3 no cycle;
+create table issued(id int primary key);
+insert into issued values (nextval('edge'));
+alter sequence edge increment by 4294967296;
+insert into issued values (nextval('edge'));
+internal error: Reached maximum value of sequence edge
+alter sequence edge cycle;
+insert into issued values (nextval('edge'));
+select id from issued order by id;
+id
+1
+3
+set autocommit=0;
+alter sequence edge increment by 2;
+select nextval('edge') as v;
+v
+3
+rollback;
+set autocommit=1;
+select nextval('edge') as v;
+v
+1
+set autocommit=0;
+alter sequence edge increment by 2;
+select setval('edge',4,true) as v;
+v
+4
+commit;
+set autocommit=1;
+select nextval('edge') as v;
+v
+6
+alter sequence edge start 0;
+invalid input: STARTVALUE (0) for sequence must between MINVALUE (1) and MAXVALUE (10)
+select setval('edge',999999999999999999999,true) as v;
+invalid input: SETVAL requires a value between 1 and 10
+select currval('edge') as v;
+v
+6
+prepare p from 'alter sequence if exists edge increment by 1';
+drop sequence edge;
+execute p;
+deallocate prepare p;
 drop database issue30371;

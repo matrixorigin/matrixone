@@ -831,7 +831,7 @@ func (param *ExternalParam) addIcebergDeleteLoadProfile(states map[string]*icebe
 //
 // These columns are not part of the user projection. A P0 read leaves a
 // non-projected Iceberg column NULL-filled at the same batch position (see
-// ParquetHandler.fillIcebergDefaultNullColumns), and downstream operators
+// ParquetHandler.fillMissingNullColumns), and downstream operators
 // reference scan output columns by absolute position. So we must preserve the
 // batch shape (column count and ordinals) rather than physically dropping
 // columns, which would shift every column after a non-trailing hidden one and
