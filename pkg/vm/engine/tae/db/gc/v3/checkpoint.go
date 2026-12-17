@@ -947,7 +947,7 @@ func (c *checkpointCleaner) mergeCheckpointFilesLocked(
 		return
 	}
 
-	sourcer := window.MakeFilesReader(ctx, c.fs)
+	sourcer := window.makeFilesReaderLocked(ctx, c.fs)
 	defer sourcer.Close()
 	bf, err := BuildBloomfilter(
 		ctx,
