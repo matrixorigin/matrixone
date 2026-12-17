@@ -484,9 +484,32 @@ func TestConstructBasePKFilterRejectsMixedTemporalEncoding(t *testing.T) {
 		})
 	})
 	t.Run("timestamp column", func(t *testing.T) {
-		assertInvalid(t, makeTable(types.T_timestamp), "=", []*plan.Expr{
+		// Supply mixed operands directly to verify ConstructBasePKFilter still
+		// rejects raw cross-typed TIMESTAMP/DATETIME predicates (e.g. legacy plans).
+		expr := MakeFunctionExprForTest("=", []*plan.Expr{
 			column(types.T_timestamp), datetimeValue(),
 		})
+		foldExpressionForTest(t, proc, expr)
+		filter, err := ConstructBasePKFilter(expr, makeTable(types.T_timestamp), proc.Mp())
+		require.NoError(t, err)
+		require.False(t, filter.Valid)
+	})
+	t.Run("timestamp column between datetime", func(t *testing.T) {
+		assertInvalid(t, makeTable(types.T_timestamp), "between", []*plan.Expr{
+			column(types.T_timestamp), datetimeValue(), datetimeValue(),
+		})
+	})
+	t.Run("timestamp column with bound datetime folds in session timezone", func(t *testing.T) {
+		expr, err := plan2.BindFuncExprImplByPlanExpr(proc.Ctx, "=", []*plan.Expr{
+			column(types.T_timestamp), datetimeValue(),
+		})
+		require.NoError(t, err)
+		foldExpressionForTest(t, proc, expr)
+		filter, err := ConstructBasePKFilter(expr, makeTable(types.T_timestamp), proc.Mp())
+		require.NoError(t, err)
+		require.True(t, filter.Valid)
+		require.Equal(t, types.T_timestamp, filter.Oid)
+		require.Equal(t, types.EncodeTimestamp(&timestamp), filter.LB)
 	})
 	t.Run("same physical type remains valid", func(t *testing.T) {
 		expr, err := plan2.BindFuncExprImplByPlanExpr(proc.Ctx, "=", []*plan.Expr{
