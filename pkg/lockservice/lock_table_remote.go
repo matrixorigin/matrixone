@@ -17,7 +17,6 @@ package lockservice
 import (
 	"bytes"
 	"context"
-	"encoding/hex"
 	"errors"
 	"io"
 	"net"
@@ -102,6 +101,15 @@ func newRemoteLockTable(
 	return l
 }
 
+func (l *remoteLockTable) sendLock(ctx context.Context, req *pb.Request) (*pb.Response, bool, error) {
+	if c, ok := l.client.(*client); ok {
+		return c.send(ctx, req)
+	}
+	// Custom transports expose no submission proof.
+	resp, err := l.client.Send(ctx, req)
+	return resp, true, err
+}
+
 func (l *remoteLockTable) lock(
 	ctx context.Context,
 	txn *activeTxn,
@@ -174,7 +182,7 @@ func (l *remoteLockTable) lock(
 			rpcCancel()
 		}
 	}()
-	resp, err := l.client.Send(rpcCtx, req)
+	resp, submitted, err := l.sendLock(rpcCtx, req)
 	if writerFairAdmission && moerr.IsMoErrCode(err, moerr.ErrNotSupported) {
 		// The capability-bearing method is rejected by an old or locally
 		// downgraded owner before admission. Retrying as Exclusive is stronger
@@ -183,7 +191,7 @@ func (l *remoteLockTable) lock(
 		req.Method = pb.Method_Lock
 		req.Lock.Options.Mode = pb.LockMode_Exclusive
 		req.Lock.Options.WriterFair = false
-		resp, err = l.client.Send(rpcCtx, req)
+		resp, submitted, err = l.sendLock(rpcCtx, req)
 	}
 	if resp != nil {
 		defer releaseResponse(resp)
@@ -478,13 +486,18 @@ func (l *remoteLockTable) lock(
 		return
 	}
 
-	// Transport failures are indeterminate. Keep one unconfirmed witness for
+	// Retire an unsubmitted first intent before publishing a refreshed
+	// bind. Otherwise our own refresh fences the transaction as if the old
+	// owner might have granted this lock.
+	released := first && !submitted && opts.firstRemoteBind.releaseUnsentBind(txn, l.bind)
+
+	// Transport failures after submission are indeterminate. Keep one unconfirmed witness for
 	// cleanup; remote unlock releases the owner's complete table ownership by
 	// transaction ID. Unconfirmed rows are excluded from wait-for traversal, so
 	// an ambiguous failed Lock cannot invent holder edges.
 	// ErrNotSupported is an application response proving that the owner published
 	// no ownership.
-	if !moerr.IsMoErrCode(err, moerr.ErrNotSupported) {
+	if !released && !moerr.IsMoErrCode(err, moerr.ErrNotSupported) {
 		txn.markRemoteUnlockRequiredLocked(l.bind.Group, l.bind.Table)
 		if trackingErr := txn.ensureRemoteLockTableTracked(
 			l.bind.Group,
@@ -516,12 +529,9 @@ func (l *remoteLockTable) lock(
 		cb(pb.Result{}, err)
 		return
 	}
-	// encounter any error, we need try to check bind is valid.
-	// And use origin error to return, because once handlerError
-	// swallows the error, the transaction will not be abort.
-	originalErr := err
+	// Refresh the route outside txn's mutex, then recheck the generation.
 	txn.Unlock()
-	e := l.handleErrorWithContext(ctx, err, true)
+	err = l.handleErrorWithContext(ctx, err, true)
 	txn.Lock()
 	if txnGeneration != txn.generation ||
 		!bytes.Equal(req.Lock.TxnID, txn.txnID) {
@@ -532,20 +542,12 @@ func (l *remoteLockTable) lock(
 		cb(pb.Result{}, ErrLockTableBindChanged)
 		return
 	}
-	if e != nil {
-		err = e
-	} else {
-		// handleError returned nil, meaning bind changed and error was swallowed
-		// This is a critical issue: lock failed but error was swallowed, transaction may continue incorrectly
-		// Return ErrLockTableBindChanged to trigger retry in lockWithRetry
-		l.logger.Error("CRITICAL: lock failed but error swallowed due to bind change",
-			zap.String("txn-id", hex.EncodeToString(txn.txnID)),
-			zap.Uint64("table-id", l.bind.Table),
-			zap.String("original-error", originalErr.Error()),
-			zap.String("bind", l.bind.DebugString()),
-		)
-		// Return ErrLockTableBindChanged to trigger retry, preventing transaction from continuing without lock
+	if err == nil {
+		// A refreshed route is not a lock grant. Retry through normal admission.
 		err = ErrLockTableBindChanged
+		if released {
+			err = ErrLockRouteRefreshed
+		}
 	}
 	cb(pb.Result{}, err)
 }

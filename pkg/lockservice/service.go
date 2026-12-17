@@ -1599,6 +1599,26 @@ func (s *service) acquireRemoteTxnBindRef(txn *activeTxn, bind pb.LockTable, adm
 	return s.acquireRemoteBindRefLocked(key, bind)
 }
 
+// releaseUnsentBind runs under txn's mutex. Only this request's private
+// intent can be retired. Keep the fence if another lock or in-flight
+// request may depend on the unavailable owner.
+func (s *service) releaseUnsentBind(txn *activeTxn, bind pb.LockTable) bool {
+	h := txn.lockHolders[bind.Group]
+	intent, ok := h.tableBindIntents[bind.Table]
+	if !ok || makeRemoteBindKey(intent.LockTable) != makeRemoteBindKey(bind) || intent.shared || txn.closing.Load() {
+		return false
+	}
+	if _, held := h.tableBinds[bind.Table]; held || txn.isRemoteUnlockRequiredLocked(bind.Group, bind.Table) {
+		return false
+	}
+	ts, _ := parseServiceID(bind.ServiceID)
+	if txn.hasStaleOwnerDependencyLocked(bind, ts) {
+		return false
+	}
+	s.releaseBindIntent(txn, bind)
+	return true
+}
+
 // A NewBind response rejects the request before admission. Only retire a
 // freshly published intent while it is still exclusive to that request.
 // The caller holds bindChangeMu for reading and txn's mutex.
@@ -1627,8 +1647,12 @@ func (s *service) releaseRedirectedBind(txn *activeTxn, bind, successor pb.LockT
 		txn.markBindChangedLocked(s.logger)
 		return
 	}
+	s.releaseBindIntent(txn, bind)
+}
+
+func (s *service) releaseBindIntent(txn *activeTxn, bind pb.LockTable) {
 	delete(txn.restartFences, makeRemoteBindKey(bind))
-	delete(h.tableBindIntents, bind.Table)
+	delete(txn.lockHolders[bind.Group].tableBindIntents, bind.Table)
 	s.mu.Lock()
 	s.releaseRemoteBindRefLocked(bind)
 	s.mu.Unlock()

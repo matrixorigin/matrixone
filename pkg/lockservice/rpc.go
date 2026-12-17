@@ -269,22 +269,30 @@ func closeCreatedClients(clients []io.Closer) error {
 }
 
 func (c *client) Send(ctx context.Context, request *pb.Request) (*pb.Response, error) {
+	resp, _, err := c.send(ctx, request)
+	return resp, err
+}
+
+// Only a failure before MORPC accepts the request proves that the owner
+// cannot have granted it. The same error code from Future.Get or a peer
+// does not carry that guarantee.
+func (c *client) send(ctx context.Context, request *pb.Request) (resp *pb.Response, submitted bool, err error) {
 	method := request.Method
 	if err := checkMethodVersion(ctx, c.service, request); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	f, err := c.asyncSend(ctx, request, false)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	defer f.Close()
 
 	v, err := f.Get()
 	if err != nil {
 		observeLockserviceRemoteRPCError(method, err)
-		return nil, err
+		return nil, true, err
 	}
-	resp := v.(*pb.Response)
+	resp = v.(*pb.Response)
 	if err := resp.UnwrapError(); err != nil {
 		observeLockserviceRemoteRPCError(method, err)
 		releaseResponse(resp)
@@ -292,9 +300,9 @@ func (c *client) Send(ctx context.Context, request *pb.Request) (*pb.Response, e
 		if moerr.IsMoErrCode(err, moerr.ErrNotSupported) {
 			c.cluster.ForceRefresh(false)
 		}
-		return nil, err
+		return nil, true, err
 	}
-	return resp, nil
+	return resp, true, nil
 }
 
 func checkMethodVersion(

@@ -3330,6 +3330,51 @@ func TestAsyncRemoteLockCompletionUsesPooledRequestSnapshot(t *testing.T) {
 	)
 }
 
+// The survivor still caches a route to a drained CN. The old owner is absent
+// from service discovery, so the first RPC cannot have been submitted.
+func TestFirstLockAfterOwnerRemoval(t *testing.T) {
+	runLockServiceTests(t, []string{"survivor"}, func(alloc *lockTableAllocator, services []*service) {
+		s := services[0]
+		const table = uint64(2)
+		removed := getServiceIdentifier("removed", time.Now().UnixNano())
+		old := alloc.Get(removed, 0, table, table, pb.Sharding_None)
+		require.True(t, old.Valid)
+		s.tableGroups.set(0, table, s.createLockTableByBind(old))
+		alloc.disableTableBinds(alloc.getServiceBinds(removed))
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+		txn := []byte("first-drop")
+		defer func() { assert.NoError(t, s.Unlock(ctx, txn, timestamp.Timestamp{})) }()
+		rows := [][]byte{[]byte("catalog")}
+		opts := pb.LockOptions{Granularity: pb.Granularity_Row, Mode: pb.LockMode_Shared, Policy: pb.WaitPolicy_Wait}
+		_, err := s.Lock(ctx, table, rows, txn, opts)
+		require.ErrorIs(t, err, ErrLockRouteRefreshed)
+		s.mu.RLock()
+		_, retained := s.mu.remoteBindRefs[makeRemoteBindKey(old)]
+		s.mu.RUnlock()
+		require.False(t, retained)
+		result, err := s.Lock(ctx, table, rows, txn, opts)
+		require.NoError(t, err)
+		require.Equal(t, s.serviceID, result.LockedOn.ServiceID)
+		require.Greater(t, result.LockedOn.Version, old.Version)
+	})
+}
+
+func TestUnsentLockRetainsPriorOwnerDependency(t *testing.T) {
+	s := &service{}
+	txn := &activeTxn{RWMutex: &sync.RWMutex{}, lockHolders: make(map[uint32]*tableLockHolder)}
+	txn.Lock()
+	defer txn.Unlock()
+	bind := pb.LockTable{ServiceID: getServiceIdentifier("owner", time.Now().UnixNano()), Table: 1, Version: 1, Valid: true}
+	require.True(t, s.acquireRemoteTxnBindRef(txn, bind, &lockAdmission{}))
+	next := bind
+	next.Table++
+	require.True(t, s.acquireRemoteTxnBindRef(txn, next, &lockAdmission{}))
+	require.False(t, s.releaseUnsentBind(txn, next))
+	require.Contains(t, s.mu.remoteBindRefs, makeRemoteBindKey(next))
+	require.Contains(t, txn.lockHolders[next.Group].tableBindIntents, next.Table)
+}
+
 func TestFirstLockAfterOwnerRestart(t *testing.T) {
 	for _, route := range []string{"direct", "proxy", "forward", "forward-proxy"} {
 		t.Run(route, func(t *testing.T) {
@@ -3422,6 +3467,7 @@ func TestRedirectRetainsSharedOrUncertainIntent(t *testing.T) {
 			case "closing":
 				txn.closing.Store(true)
 			}
+			require.False(t, s.releaseUnsentBind(txn, bind))
 			s.releaseRedirectedBind(txn, bind, successor)
 			require.Equal(t, bind, h.tableBindIntents[bind.Table].LockTable)
 			require.Contains(t, s.mu.remoteBindRefs, makeRemoteBindKey(bind))
