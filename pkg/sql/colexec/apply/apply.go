@@ -58,12 +58,12 @@ func (apply *Apply) Prepare(proc *process.Process) (err error) {
 			apply.Source = apply.TableFunction
 		} else if apply.IndexSearchScan != nil {
 			source := NewVectorSource(apply.IndexSearchScan, apply.VectorAttrs, apply.Typs).(*vectorSource)
-			source.txnOffset = apply.TxnOffset
 			apply.Source = source
 		}
 	}
 	if source, ok := apply.Source.(*vectorSource); ok {
 		source.txnOffset = apply.TxnOffset
+		source.membershipSpec = apply.MembershipSpec
 	}
 	if apply.Source == nil {
 		return moerr.NewInvalidState(proc.Ctx, "apply operator missing parameterized source")

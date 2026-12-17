@@ -179,8 +179,13 @@ concurrency is inside the server, such as parallel operators or interleaved
 sessions. Files with a `race` build constraint stay under `-race`.
 
 Every pooled job then runs its roots from the binary without `-race` and skips
-its package's racy roots; one extra job per package runs exactly those roots
-from the race binary. The cost profile stays measured under `-race`; jobs
+its package's racy roots. Each package runs those roots once from the race
+binary. For an already batched `pkg/embed` with at least five profiled race
+roots, the runner reuses the cost partitioner for five race jobs. The current
+profile groups single-CN and dual-CN tests separately and spreads private
+clusters across three jobs. All jobs use the existing pool. Other packages,
+whole-package fallbacks and missing or invalid profiles keep one race job
+per package. The cost profile stays measured under `-race`. Jobs
 without it are ordered at `1/UT_NORACE_COST_DIVISOR` of their profiled cost.
 A failed build without `-race`, a classifier failure or
 `UT_EMBEDDED_RACE_SCOPE=all` keeps every root under `-race`. Packages outside

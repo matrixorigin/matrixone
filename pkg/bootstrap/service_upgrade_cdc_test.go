@@ -146,23 +146,24 @@ func TestLegacyCDCAdmissionEmptyCatalogAdmitsSourceOnward(t *testing.T) {
 		s := newServiceForTest("", &memLocker{}, clock.NewHLCClock(func() int64 { return 0 }, 0), nil, exec, func(s *service) { s.initUpgrade() })
 		t.Cleanup(s.stopper.Stop)
 		require.NoError(t, s.doCheckUpgrade(t.Context()))
-		require.Len(t, routes, 3)
+		require.Len(t, routes, 4)
 		for i, hop := range []struct {
-			from, to string
-			tenant   int32
+			from, to        string
+			cluster, tenant int32
 		}{
-			{source.Version, "4.0.7", versions.Yes},
-			{"4.0.7", "4.0.8", versions.No},
-			{"4.0.8", "4.0.9", versions.Yes},
+			{source.Version, "4.0.7", versions.Yes, versions.Yes},
+			{"4.0.7", "4.0.8", versions.Yes, versions.No},
+			{"4.0.8", "4.0.9", versions.Yes, versions.Yes},
+			{"4.0.9", "4.0.10", versions.No, versions.Yes},
 		} {
 			require.Equal(t, versions.GetVersionUpgradeSQL(versions.VersionUpgrade{
 				FromVersion:        hop.from,
 				ToVersion:          hop.to,
-				FinalVersion:       "4.0.9",
+				FinalVersion:       "4.0.10",
 				FinalVersionOffset: 1,
 				State:              versions.StateCreated,
 				UpgradeOrder:       int32(i),
-				UpgradeCluster:     versions.Yes,
+				UpgradeCluster:     hop.cluster,
 				UpgradeTenant:      hop.tenant,
 			}), routes[i])
 		}
