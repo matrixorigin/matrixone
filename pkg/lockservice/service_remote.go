@@ -180,7 +180,7 @@ func (s *service) initRemote() {
 			morpc.WithDisconnectAfterRead(s.cfg.disconnectAfterRead))
 	}
 
-	rpcClient, err := NewClient(s.cfg.ServiceID, s.cfg.RPC)
+	rpcClient, err := NewClient(s.cfg.ServiceID, s.cfg.RPC, withInitialDialRetry)
 	if err != nil {
 		panic(err)
 	}
