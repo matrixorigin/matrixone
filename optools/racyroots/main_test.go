@@ -51,7 +51,7 @@ func reasons(t *testing.T, rot rotation, dirs ...string) map[string]string {
 // TestMain, lower-case names, methods and non-test files are not roots.
 func TestListRoots(t *testing.T) {
 	got := reasons(t, rotation{})
-	var names []string
+	names := make([]string, 0, len(got))
 	for name, reason := range got {
 		names = append(names, name)
 		if reason != "-" {
