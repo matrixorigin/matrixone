@@ -1857,6 +1857,15 @@ func (b *sqlJSONPlanBuilder) resolveUpdateRef(node *plan.Node, ref *plan.ColRef,
 	return nil, false
 }
 
+func (b *sqlJSONPlanBuilder) isPassthroughProjectRef(node *plan.Node, ref *plan.ColRef) bool {
+	if node == nil || node.NodeType != plan.Node_PROJECT || ref == nil ||
+		ref.RelPos < 0 || int(ref.RelPos) >= len(node.Children) {
+		return false
+	}
+	child := b.resolveChild(node.Children[ref.RelPos])
+	return child != nil && (child.NodeType == plan.Node_PROJECT || child.NodeType == plan.Node_LOCK_OP)
+}
+
 func (b *sqlJSONPlanBuilder) resolveUpdateExpr(node *plan.Node, expr *plan.Expr, active map[sqlJSONUpdateExprKey]bool) (*plan.Expr, bool) {
 	key := sqlJSONUpdateExprKey{node: node, expr: expr}
 	if expr == nil || active[key] || b.ctx.Err() != nil {
@@ -1872,7 +1881,7 @@ func (b *sqlJSONPlanBuilder) resolveUpdateExpr(node *plan.Node, expr *plan.Expr,
 		if impl.Col.Name == "" {
 			return b.resolveUpdateRef(node, impl.Col, active)
 		}
-		if node != nil && node.NodeType == plan.Node_LOCK_OP {
+		if node != nil && (node.NodeType == plan.Node_LOCK_OP || b.isPassthroughProjectRef(node, impl.Col)) {
 			if resolved, ok := b.resolveUpdateRef(node, impl.Col, active); ok {
 				return resolved, true
 			}

@@ -1441,6 +1441,44 @@ func TestSQLJSONUpdateAssignmentsResolveExpressionInputs(t *testing.T) {
 	require.Equal(t, data, second)
 }
 
+func TestSQLJSONUpdateAssignmentsThroughStackedProjections(t *testing.T) {
+	ref := sqlJSONQBCol
+	sum, err := planpkg.BindFuncExprImplByPlanExpr(t.Context(), "+", []*plan.Expr{ref(0, 1, "t.v"), sqlJSONTestInt32(1)})
+	require.NoError(t, err)
+	query := &plan.Query{StmtType: plan.Query_UPDATE, Steps: []int32{0}, Nodes: []*plan.Node{
+		{NodeId: 1, NodeType: plan.Node_MULTI_UPDATE, Children: []int32{2}, UpdateCtxList: []*plan.UpdateCtx{{
+			TableDef: &plan.TableDef{DbName: "db", Name: "t", Cols: []*plan.ColDef{
+				sqlJSONTestColumn("id"), sqlJSONTestColumn("v"), sqlJSONTestColumn("k"),
+			}},
+			InsertCols: []plan.ColRef{{RelPos: 0, ColPos: 0}, {RelPos: 0, ColPos: 1}, {RelPos: 0, ColPos: 2}},
+		}}},
+		{NodeId: 2, NodeType: plan.Node_PROJECT, Children: []int32{3}, ProjectList: []*plan.Expr{
+			ref(0, 0, "t.id"), ref(0, 1, "t.v + 1"), ref(0, 2, "proj.k"),
+		}},
+		{NodeId: 3, NodeType: plan.Node_LOCK_OP, Children: []int32{4}, ProjectList: []*plan.Expr{
+			ref(0, 0, "t.id"), ref(0, 1, "t.v + 1"), ref(0, 2, "lock.k"),
+		}},
+		{NodeId: 4, NodeType: plan.Node_PROJECT, Children: []int32{5}, ProjectList: []*plan.Expr{
+			ref(0, 0, "t.id"), ref(0, 1, "t.v + 1"), ref(0, 9, "passthrough.k"),
+		}},
+		{NodeId: 5, NodeType: plan.Node_PROJECT, Children: []int32{6}, ProjectList: []*plan.Expr{
+			ref(0, 0, "t.id"), sum,
+		}},
+		{NodeId: 6, NodeType: plan.Node_TABLE_SCAN, ProjectList: []*plan.Expr{
+			sqlJSONTestInt32(99), sqlJSONTestInt32(100),
+		}},
+	}}
+	data, err := BuildSQLJSONPlan(t.Context(), query)
+	require.NoError(t, err)
+	var decoded sqlJSONPlan
+	require.NoError(t, json.Unmarshal(data, &decoded))
+	require.Equal(t, []sqlJSONAssignment{
+		{Target: "db.t.id", Value: "t.id"},
+		{Target: "db.t.v", Value: "(t.v + 1)"},
+		{Target: "db.t.k", Value: "passthrough.k"},
+	}, decoded.MatrixOne.Nodes[0].Assignments)
+}
+
 func TestSQLJSONResolveUpdateExpressionBoundaries(t *testing.T) {
 	ref := func(rel, col int32) *plan.Expr { return sqlJSONQBCol(rel, col, "") }
 	rowNumber, err := planpkg.BindFuncExprImplByPlanExpr(t.Context(), "row_number", nil)
