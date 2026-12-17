@@ -33,6 +33,23 @@ func TestPartitionChangesHandleCloseWithTypedNil(t *testing.T) {
 	require.NoError(t, handle.Close())
 }
 
+func TestPartitionChangesHandlePreservesKeepTrailingDeletesContext(t *testing.T) {
+	schema := &engine.CollectChangesSchema{
+		Attrs: []string{"pk"}, Types: []types.Type{types.T_int64.ToType()}, Seqnums: []uint16{0},
+	}
+	handle := &PartitionChangesHandle{
+		changeSchema: schema, snapshotReadPolicy: engine.SnapshotReadPolicyVisibleState,
+	}
+	require.False(t, engine.CollectChangesKeepTrailingDeletesFromContext(
+		handle.withChangeReaderContext(t.Context()),
+	))
+	handle.keepTrailingDeletes = true
+	ctx := handle.withChangeReaderContext(t.Context())
+	require.True(t, engine.CollectChangesKeepTrailingDeletesFromContext(ctx))
+	require.Equal(t, engine.SnapshotReadPolicyVisibleState, engine.SnapshotReadPolicyFromContext(ctx))
+	require.Equal(t, schema, engine.CollectChangesSchemaFromContext(ctx))
+}
+
 func TestPartitionChangesHandleClose_CleansBufferedBatches(t *testing.T) {
 	mp := mpool.MustNewZero()
 	defer mpool.DeleteMPool(mp)
