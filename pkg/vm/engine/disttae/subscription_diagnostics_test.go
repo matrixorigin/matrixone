@@ -340,7 +340,11 @@ func TestSubscriptionDiagnosticsReleaseStateLock(t *testing.T) {
 			case "unsubscribe sent", "unsubscribe failed":
 				require.Equal(t, int32(1), sends.Load())
 				require.Equal(t, api.TableID{DbId: diagnosticDB, TbId: diagnosticCold}, sent)
-				require.Equal(t, Unsubscribing, c.subscribed.m[diagnosticCold].state)
+				wantState := Unsubscribing
+				if scenario == "unsubscribe failed" {
+					wantState = Subscribed
+				}
+				require.Equal(t, wantState, c.subscribed.m[diagnosticCold].state)
 				require.Contains(t, events[0].entry.Message, "1000-100")
 			case "GC rollback":
 				require.Equal(t, int32(3), sends.Load())
