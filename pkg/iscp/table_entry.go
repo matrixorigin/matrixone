@@ -23,7 +23,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
-	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"go.uber.org/zap"
 )
 
@@ -157,6 +156,7 @@ func (t *TableEntry) getCandidate() (iter []*IterationContext, minFromTS types.T
 		candidates = append(candidates, sinker)
 	}
 	iterations := make([]*IterationContext, 0, len(candidates))
+	shareableIterations := make([]*IterationContext, 0, len(candidates))
 	minFromTS = types.MaxTs()
 	for _, sinker := range candidates {
 		if sinker.watermark.IsEmpty() && sinker.state == ISCPJobState_Completed {
@@ -176,8 +176,9 @@ func (t *TableEntry) getCandidate() (iter []*IterationContext, minFromTS types.T
 			continue
 		}
 		foundIteration := false
-		if share {
-			for _, iter := range iterations {
+		// InitSQL requires a singleton iteration, even when the range matches.
+		if share && sinker.stage != JobStage_Init {
+			for _, iter := range shareableIterations {
 				if iter.fromTS.EQ(&from) && iter.toTS.EQ(&to) {
 					iter.jobNames = append(iter.jobNames, sinker.jobName)
 					iter.jobIDs = append(iter.jobIDs, sinker.jobID)
@@ -188,7 +189,7 @@ func (t *TableEntry) getCandidate() (iter []*IterationContext, minFromTS types.T
 			}
 		}
 		if !foundIteration {
-			iterations = append(iterations, &IterationContext{
+			iter := &IterationContext{
 				tableID:   t.tableID,
 				accountID: t.accountID,
 				jobNames:  []string{sinker.jobName},
@@ -196,7 +197,11 @@ func (t *TableEntry) getCandidate() (iter []*IterationContext, minFromTS types.T
 				lsn:       []uint64{sinker.currentLSN + 1},
 				fromTS:    from,
 				toTS:      to,
-			})
+			}
+			iterations = append(iterations, iter)
+			if sinker.stage != JobStage_Init {
+				shareableIterations = append(shareableIterations, iter)
+			}
 			if from.LT(&minFromTS) {
 				minFromTS = from
 			}
@@ -255,20 +260,23 @@ func (t *TableEntry) UpdateWatermark(iter *IterationContext) {
 	}
 }
 
-func (t *TableEntry) tryFlushWatermark(
-	ctx context.Context,
-	txn client.TxnOperator,
-	threshold time.Duration,
-) (flushCount int) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	for _, jobEntry := range t.jobs {
-		needFlush, err := jobEntry.tryFlushWatermark(ctx, txn, threshold)
-		if needFlush && err == nil {
-			flushCount++
+type watermarkFlush struct {
+	job       *JobEntry
+	lsn       uint64
+	watermark types.TS
+}
+
+func (t *TableEntry) idleWatermarkFlushes(threshold time.Duration) []watermarkFlush {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	var updates []watermarkFlush
+	for _, job := range t.jobs {
+		if job.dropAt == 0 && job.state == ISCPJobState_Completed && !job.idleWatermarkStale &&
+			job.watermark.Physical()-job.persistedWatermark.Physical() >= threshold.Nanoseconds() {
+			updates = append(updates, watermarkFlush{job: job, lsn: job.currentLSN, watermark: job.watermark})
 		}
 	}
-	return flushCount
+	return updates
 }
 
 func (t *TableEntry) String() string {

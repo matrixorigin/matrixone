@@ -19,11 +19,7 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/matrixorigin/matrixone/pkg/cdc"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
-	"github.com/matrixorigin/matrixone/pkg/logutil"
-	"github.com/matrixorigin/matrixone/pkg/txn/client"
-	"go.uber.org/zap"
 )
 
 const (
@@ -58,8 +54,10 @@ func NewJobEntryWithStatus(
 	dropAt types.Timestamp,
 ) *JobEntry {
 	var currentLSN uint64
+	stage := JobStage_Running
 	if jobStatus != nil {
 		currentLSN = jobStatus.LSN
+		stage = jobStatus.Stage
 	}
 	jobEntry := &JobEntry{
 		tableInfo:          tableInfo,
@@ -69,6 +67,7 @@ func NewJobEntryWithStatus(
 		watermark:          watermark,
 		persistedWatermark: watermark,
 		state:              state,
+		stage:              stage,
 		dropAt:             dropAt,
 		currentLSN:         currentLSN,
 	}
@@ -87,6 +86,13 @@ func (jobEntry *JobEntry) update(
 	jobEntry.dropAt = dropAt
 	if jobEntry.state == ISCPJobState_Error {
 		return
+	}
+	if jobStatus.LSN >= jobEntry.currentLSN {
+		jobEntry.idleWatermarkStale = false
+	}
+	// InitSQL completion can advance the durable stage at the same LSN.
+	if jobEntry.stage < jobStatus.Stage {
+		jobEntry.stage = jobStatus.Stage
 	}
 	needApply := false
 	if jobEntry.currentLSN < jobStatus.LSN {
@@ -152,57 +158,6 @@ func (jobEntry *JobEntry) UpdateWatermark(
 		)
 	}
 	jobEntry.watermark = to
-}
-
-func (jobEntry *JobEntry) tryFlushWatermark(
-	ctx context.Context,
-	txn client.TxnOperator,
-	threshold time.Duration,
-) (needFlush bool, err error) {
-	if jobEntry.state != ISCPJobState_Completed ||
-		jobEntry.watermark.Physical()-jobEntry.persistedWatermark.Physical() < threshold.Nanoseconds() {
-		return
-	}
-	needFlush = true
-	emptyStatus := &JobStatus{LSN: jobEntry.currentLSN + 1}
-	statusJson, err := MarshalJobStatus(emptyStatus)
-	if err != nil {
-		return
-	}
-	sql := cdc.CDCSQLBuilder.ISCPLogUpdateResultSQL(
-		jobEntry.tableInfo.accountID,
-		jobEntry.tableInfo.tableID,
-		jobEntry.jobName,
-		jobEntry.jobID,
-		jobEntry.watermark,
-		statusJson,
-		ISCPJobState_Completed,
-		jobEntry.currentLSN,
-	)
-	result, err := ExecWithResult(
-		ctx,
-		sql,
-		jobEntry.tableInfo.exec.cnUUID,
-		txn,
-	)
-	if err != nil {
-		logutil.Error(
-			"ISCP-Task flush watermark failed",
-			zap.String("job", jobEntry.jobName),
-			zap.String("table", jobEntry.tableInfo.tableName),
-			zap.String("database", jobEntry.tableInfo.dbName),
-			zap.Uint64("tableID", jobEntry.tableInfo.tableID),
-			zap.Uint64("jobID", jobEntry.jobID),
-			zap.String("watermark", jobEntry.watermark.ToString()),
-			zap.String("persistedWatermark", jobEntry.persistedWatermark.ToString()),
-			zap.Error(err),
-		)
-		return
-	}
-	jobEntry.state = ISCPJobState_Pending
-	result.Close()
-	jobEntry.persistedWatermark = jobEntry.watermark
-	return
 }
 
 func (jobEntry *JobEntry) StringLocked() string {

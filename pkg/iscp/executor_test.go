@@ -18,12 +18,16 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"runtime"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/container/bytejson"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/txn/client"
+	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/stretchr/testify/require"
 )
 
@@ -171,6 +175,44 @@ func TestNewJobEntryRestoresPersistedLSN(t *testing.T) {
 	require.Equal(t, uint64(5), job.currentLSN)
 }
 
+func TestTableEntryDoesNotShareInitIterations(t *testing.T) {
+	table := NewTableEntry(newRuntimeTestExecutor(), 1, 2, 3, "db", "table")
+	spec := &JobSpec{
+		ConsumerInfo: ConsumerInfo{InitSQL: "select 1"},
+		TriggerSpec:  TriggerSpec{JobType: TriggerType_Default},
+	}
+	watermark := types.BuildTS(10, 0)
+	update := func(name string, id uint64, stage int8) {
+		table.AddOrUpdateSinker(t.Context(), name, spec, &JobStatus{LSN: 5, Stage: stage}, id, watermark, ISCPJobState_Completed, 0)
+	}
+	assertIsolated := func() {
+		t.Helper()
+		iters, _ := table.getCandidate()
+		require.Len(t, iters, 2)
+		var names []string
+		for _, iter := range iters {
+			require.Len(t, iter.jobNames, 1)
+			require.Equal(t, []uint64{6}, iter.lsn)
+			names = append(names, iter.jobNames[0])
+		}
+		require.ElementsMatch(t, []string{"index_ft", "index_hv"}, names)
+	}
+	update("index_ft", 1, JobStage_Init)
+	update("index_hv", 2, JobStage_Init)
+	assertIsolated()
+
+	update("index_ft", 1, JobStage_Running)
+	require.Equal(t, JobStage_Running, table.jobs[JobKey{JobName: "index_ft", JobID: 1}].stage)
+	assertIsolated()
+
+	update("index_hv", 2, JobStage_Running)
+	update("index_ft", 1, JobStage_Init) // A stale stage at the same LSN must not undo completion.
+	iters, _ := table.getCandidate()
+	require.Len(t, iters, 1)
+	require.ElementsMatch(t, []string{"index_ft", "index_hv"}, iters[0].jobNames)
+	require.Equal(t, []uint64{6, 6}, iters[0].lsn)
+}
+
 func TestPublishRebuiltStateReplacesAbandonedGeneration(t *testing.T) {
 	exec := &ISCPTaskExecutor{tables: newISCPTableTree()}
 	oldTable := NewTableEntry(exec, 1, 2, 3, "db", "table")
@@ -258,61 +300,229 @@ func TestMarkIterationPendingIsAtomic(t *testing.T) {
 	require.Equal(t, ISCPJobState_Pending, table.jobs[JobKey{JobName: "job-2", JobID: 2}].state)
 }
 
-func TestTryFlushWatermarkSerializesWithReaders(t *testing.T) {
-	table := NewTableEntry(nil, 1, 2, 3, "db", "table")
-	jobKey := JobKey{JobName: "job", JobID: 1}
-	table.jobs[jobKey] = NewJobEntry(
-		table,
-		jobKey.JobName,
-		&JobSpec{},
-		jobKey.JobID,
-		types.BuildTS(1, 0),
-		ISCPJobState_Pending,
-		0,
-	)
-	table.mu.RLock()
+func TestIdleWatermarkPreservesStageAndPublishesAfterCommit(t *testing.T) {
+	oldExec := ExecWithResult
+	t.Cleanup(func() { ExecWithResult = oldExec })
+	initial := types.BuildTS(10, 0)
+	advanced := types.BuildTS(20, 0)
+	commitErr := errors.New("watermark commit failed")
+	for _, tc := range []struct {
+		name      string
+		rows      uint64
+		commitErr error
+		retire    bool
+	}{
+		{name: "commit succeeds", rows: 1},
+		{name: "commit fails", rows: 1, commitErr: commitErr},
+		{name: "stale LSN defers flush"},
+		{name: "job retired during commit", rows: 1, retire: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			exec := newRuntimeTestExecutor()
+			exec.txnEngine = catalogWriteTestEngine{}
+			table := NewTableEntry(exec, 1, 2, 3, "db", "table")
+			exec.setTable(table)
+			status := &JobStatus{LSN: 5, Stage: JobStage_Running}
+			job := NewJobEntryWithStatus(table, "idx", &JobSpec{}, status, 1, initial, ISCPJobState_Completed, 0)
+			table.jobs[JobKey{JobName: "idx", JobID: 1}] = job
+			job.watermark = advanced
+			retired := NewJobEntryWithStatus(table, "idx", &JobSpec{}, status, 2, initial, ISCPJobState_Completed, 1)
+			table.jobs[JobKey{JobName: "idx", JobID: 2}] = retired
+			retired.watermark = advanced
 
-	started := make(chan struct{})
-	done := make(chan struct{})
-	go func() {
-		close(started)
-		table.tryFlushWatermark(context.Background(), nil, time.Hour)
-		close(done)
-	}()
-	<-started
-
-	deadline := time.NewTimer(5 * time.Second)
-	defer deadline.Stop()
-	for {
-		select {
-		case <-done:
-			table.mu.RUnlock()
-			t.Fatal("watermark flush completed while a reader held the table lock")
-		case <-deadline.C:
-			table.mu.RUnlock()
-			t.Fatal("watermark flush did not wait as an exclusive writer")
-		default:
-			if table.mu.TryRLock() {
-				table.mu.RUnlock()
-				runtime.Gosched()
-				continue
+			assertUnpublished := func() {
+				t.Helper()
+				require.Equal(t, ISCPJobState_Completed, job.state)
+				require.Equal(t, uint64(5), job.currentLSN)
+				require.Equal(t, initial, job.persistedWatermark)
+				require.Equal(t, advanced, job.watermark)
 			}
-		}
-		break
-	}
+			commits, writes := 0, 0
+			write := &catalogWriteTestTxn{commit: func() error {
+				commits++
+				assertUnpublished()
+				if tc.retire {
+					table.AddOrUpdateSinker(t.Context(), "idx", &JobSpec{}, status, 1, initial, ISCPJobState_Completed, 1)
+				}
+				return tc.commitErr
+			}}
+			exec.cnTxnClient = catalogWriteTestClient{newTxn: func() client.TxnOperator { return write }}
+			ExecWithResult = func(_ context.Context, sql, _ string, txn client.TxnOperator) (executor.Result, error) {
+				writes++
+				require.Same(t, write, txn)
+				// LSN is the only JSON path written, so Stage and diagnostics survive.
+				require.Equal(t, fmt.Sprintf("UPDATE mo_catalog.mo_iscp_log SET watermark = '%s', job_status = JSON_SET(job_status, '$.LSN', 6) "+
+					"WHERE account_id = 1 AND table_id = 3 AND job_name = 'idx' AND job_id = 1 AND job_state = 3 AND drop_at IS NULL AND JSON_EXTRACT(job_status, '$.LSN') = '5'", advanced.ToString()), sql)
+				assertUnpublished()
+				return executor.Result{AffectedRows: tc.rows}, nil
+			}
 
-	select {
-	case <-done:
-		table.mu.RUnlock()
-		t.Fatal("watermark flush completed before the existing reader released the table lock")
-	default:
+			err := exec.FlushWatermarkForAllTables(time.Nanosecond)
+			require.Equal(t, 1, writes)
+			require.Equal(t, JobStage_Running, job.stage)
+			if tc.rows == 0 {
+				require.NoError(t, err)
+				require.Equal(t, 1, commits)
+				require.Zero(t, write.rollbackCount)
+				require.True(t, job.idleWatermarkStale)
+				assertUnpublished()
+				return
+			}
+			require.ErrorIs(t, err, tc.commitErr)
+			require.Equal(t, 1, commits)
+			require.Zero(t, write.rollbackCount)
+			if tc.commitErr != nil || tc.retire {
+				assertUnpublished()
+				return
+			}
+			require.Equal(t, ISCPJobState_Pending, job.state)
+			require.Equal(t, uint64(6), job.currentLSN)
+			require.Equal(t, advanced, job.persistedWatermark)
+			table.AddOrUpdateSinker(t.Context(), "idx", &JobSpec{}, &JobStatus{LSN: 6, Stage: JobStage_Running}, 1, advanced, ISCPJobState_Completed, 0)
+			require.Equal(t, ISCPJobState_Completed, job.state)
+		})
 	}
+}
 
-	table.mu.RUnlock()
-	select {
-	case <-done:
-	case <-time.After(5 * time.Second):
-		t.Fatal("watermark flush did not complete after the reader released the table lock")
+func TestIdleWatermarkFlushIsolatesJobFailures(t *testing.T) {
+	oldExec := ExecWithResult
+	t.Cleanup(func() { ExecWithResult = oldExec })
+	conflict := moerr.NewTxnWriteConflictNoCtx("competing job update")
+	for _, tc := range []struct {
+		name      string
+		writeErr  error
+		commitErr error
+		retire    bool
+		sameTable bool
+		badWrites int
+	}{
+		{name: "zero rows defer until catalog refresh", badWrites: 2},
+		{name: "retirement returns zero rows", retire: true, badWrites: 1},
+		{name: "statement conflicts", writeErr: conflict, badWrites: 3},
+		{name: "commit conflicts on the same table", commitErr: conflict, sameTable: true, badWrites: 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			exec := newRuntimeTestExecutor()
+			exec.txnEngine = catalogWriteTestEngine{}
+			// Visit the failing table before the healthy table on every flush.
+			badTable := NewTableEntry(exec, 1, 2, 3, "db", "bad_table")
+			goodTable := NewTableEntry(exec, 1, 2, 4, "db", "good_table")
+			if tc.sameTable {
+				goodTable = badTable
+			}
+			exec.setTable(badTable)
+			exec.setTable(goodTable)
+			spec := &JobSpec{}
+			initial := types.BuildTS(10, 0)
+			badStatus := &JobStatus{LSN: 5, Stage: JobStage_Running}
+			badTable.AddOrUpdateSinker(t.Context(), "bad", spec, badStatus, 1, initial, ISCPJobState_Completed, 0)
+			bad := badTable.jobs[JobKey{JobName: "bad", JobID: 1}]
+			bad.watermark = types.BuildTS(20, 0)
+
+			// Feed the real decoder a legacy catalog row without LSN.
+			doc, err := bytejson.ParseFromString(`{"Stage":1,"ErrorCode":42,"ErrorMsg":"saved diagnostic","Other":"retained"}`)
+			require.NoError(t, err)
+			decodeStatus := func(doc bytejson.ByteJson) *JobStatus {
+				t.Helper()
+				stored, err := doc.Marshal()
+				require.NoError(t, err)
+				status, err := UnmarshalJobStatus(stored)
+				require.NoError(t, err)
+				return status
+			}
+			goodStatus := decodeStatus(doc)
+			require.Zero(t, goodStatus.LSN)
+			goodTable.AddOrUpdateSinker(t.Context(), "good", spec, goodStatus, 1, initial, ISCPJobState_Completed, 0)
+			good := goodTable.jobs[JobKey{JobName: "good", JobID: 1}]
+
+			exec.cnTxnClient = catalogWriteTestClient{newTxn: func() client.TxnOperator { return &catalogWriteTestTxn{} }}
+			var healthyTxn *catalogWriteTestTxn
+			var committedWatermark types.TS
+			var failedTxns []*catalogWriteTestTxn
+			goodCommits := 0
+			ExecWithResult = func(_ context.Context, sql, _ string, txn client.TxnOperator) (executor.Result, error) {
+				writer := txn.(*catalogWriteTestTxn)
+				require.Nil(t, writer.commit, "each idle watermark needs its own transaction")
+				if strings.Contains(sql, "job_name = 'bad'") {
+					failedTxns = append(failedTxns, writer)
+					writer.commit = func() error { return tc.commitErr }
+					if tc.retire {
+						badTable.AddOrUpdateSinker(t.Context(), "bad", spec, badStatus, 1, initial, ISCPJobState_Completed, 1)
+					}
+					if tc.writeErr != nil {
+						return executor.Result{}, tc.writeErr
+					}
+					if tc.commitErr != nil {
+						return executor.Result{AffectedRows: 1}, nil
+					}
+					return executor.Result{}, nil
+				}
+				require.Contains(t, sql, fmt.Sprintf("table_id = %d AND job_name = 'good'", goodTable.tableID))
+				require.Contains(t, sql, "job_state = 3 AND drop_at IS NULL")
+				if good.currentLSN == 0 {
+					require.Contains(t, sql, "(JSON_EXTRACT(job_status, '$.LSN') = '0' OR JSON_EXTRACT(job_status, '$.LSN') IS NULL)")
+				} else {
+					require.True(t, strings.HasSuffix(sql, fmt.Sprintf("JSON_EXTRACT(job_status, '$.LSN') = '%d'", good.currentLSN)), sql)
+				}
+				// Apply the emitted JSON_SET path and value with the engine's JSON modifier.
+				_, args, found := strings.Cut(sql, "job_status = JSON_SET(job_status, '")
+				require.True(t, found, sql)
+				pathText, args, found := strings.Cut(args, "', ")
+				require.True(t, found, sql)
+				valueText, _, found := strings.Cut(args, ") WHERE ")
+				require.True(t, found, sql)
+				path, err := bytejson.ParseJsonPath(pathText)
+				require.NoError(t, err)
+				value, err := bytejson.ParseFromString(valueText)
+				require.NoError(t, err)
+				nextDoc, err := doc.Modify([]*bytejson.Path{&path}, []bytejson.ByteJson{value}, bytejson.JsonModifySet)
+				require.NoError(t, err)
+				require.Contains(t, sql, fmt.Sprintf("watermark = '%s'", good.watermark.ToString()))
+				watermark := good.watermark
+				healthyTxn = writer
+				writer.commit = func() error {
+					goodCommits++
+					committedWatermark = watermark
+					doc = nextDoc
+					return nil
+				}
+				return executor.Result{AffectedRows: 1}, nil
+			}
+
+			for round := 1; round <= 3; round++ {
+				if round == 3 && !tc.retire && tc.writeErr == nil && tc.commitErr == nil {
+					// Model a new catalog observation allowing the previously skipped job to retry.
+					badTable.AddOrUpdateSinker(t.Context(), "bad", spec, badStatus, 1, initial, ISCPJobState_Completed, 0)
+				}
+				watermark := types.BuildTS(10+int64(round), 0)
+				good.watermark = watermark
+				err := exec.FlushWatermarkForAllTables(time.Nanosecond)
+				if tc.writeErr != nil || tc.commitErr != nil {
+					require.ErrorIs(t, err, conflict)
+				} else {
+					require.NoError(t, err)
+				}
+				require.Equal(t, round, goodCommits)
+				require.Zero(t, healthyTxn.rollbackCount)
+				require.Equal(t, watermark, committedWatermark)
+				require.Equal(t, watermark, good.persistedWatermark)
+				require.Equal(t, uint64(round), good.currentLSN)
+				require.Equal(t, ISCPJobState_Pending, good.state)
+				require.Equal(t, initial, bad.persistedWatermark)
+				require.Equal(t, uint64(5), bad.currentLSN)
+				require.JSONEq(t, fmt.Sprintf(`{"Stage":1,"ErrorCode":42,"ErrorMsg":"saved diagnostic","Other":"retained","LSN":%d}`, round), doc.String())
+				goodStatus = decodeStatus(doc)
+				goodTable.AddOrUpdateSinker(t.Context(), "good", spec, goodStatus, 1, watermark, ISCPJobState_Completed, 0)
+			}
+			require.Len(t, failedTxns, tc.badWrites)
+			for _, writer := range failedTxns {
+				if tc.writeErr != nil {
+					require.Equal(t, 1, writer.rollbackCount)
+				} else {
+					require.Zero(t, writer.rollbackCount)
+				}
+			}
+		})
 	}
 }
 
