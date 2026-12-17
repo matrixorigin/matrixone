@@ -17,6 +17,7 @@ package frontend
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/url"
@@ -41,7 +42,10 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/txn"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	sqlplan "github.com/matrixorigin/matrixone/pkg/sql/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/stage"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
@@ -1320,4 +1324,110 @@ func TestTableSchemaHashFallback(t *testing.T) {
 	require.Error(t, err)
 	_, err = tableSchemaHash(&plan.TableDef{Createsql: "not valid sql", Cols: []*plan.ColDef{{Name: "a"}}})
 	require.Error(t, err)
+}
+
+func TestTableDumpVersionedExpressionBindings(t *testing.T) {
+	mock := sqlplan.NewMockOptimizer(false)
+	build := func(ddl string) *plan.TableDef {
+		t.Helper()
+		stmt, err := mysql.ParseOne(t.Context(), ddl, 1)
+		require.NoError(t, err)
+		defer stmt.Free()
+		p, err := sqlplan.BuildPlan(mock.CurrentContext(), stmt, false)
+		require.NoError(t, err)
+		return p.GetDdl().GetCreateTable().TableDef
+	}
+	downgradeToLegacySlot := func(def *plan.TableDef, fid int32, legacyOffset int32) *plan.TableDef {
+		t.Helper()
+		cloned := sqlplan.DeepCopyTableDef(def, true)
+		replaced := 0
+		var walk func(*plan.Expr)
+		walk = func(e *plan.Expr) {
+			if e == nil {
+				return
+			}
+			if fn := e.GetF(); fn != nil {
+				if fn.GetFunc() != nil {
+					gotFID, gotSlot := function.DecodeOverloadID(fn.Func.Obj)
+					if gotFID == fid && gotSlot >= legacyOffset {
+						fn.Func.Obj = function.EncodeOverloadID(fid, gotSlot-legacyOffset)
+						replaced++
+					}
+				}
+				for _, arg := range fn.Args {
+					walk(arg)
+				}
+			}
+		}
+		for _, ck := range cloned.Checks {
+			walk(ck.GetCheck())
+		}
+		for _, col := range cloned.Cols {
+			if gen := col.GetGeneratedCol(); gen != nil {
+				walk(gen.Expr)
+			}
+		}
+		require.Positive(t, replaced, "expected versioned overload binding to downgrade")
+		return cloned
+	}
+
+	v429Manifest, err := decodeTableDumpManifest([]byte(`{"version":1,"schema_hash":"placeholder"}`))
+	require.NoError(t, err)
+	require.Empty(t, v429Manifest.ExpressionSemantics)
+
+	for _, tc := range []struct {
+		name         string
+		ddl          string
+		fid          int32
+		legacyOffset int32
+	}{
+		{"compress check", "create table t(id int primary key, s varchar(32), check (length(compress(s)) > 0))", function.COMPRESS, 4},
+		{"uncompress check", "create table t(id int primary key, b blob, check (uncompress(b) is not null))", function.UNCOMPRESS, 4},
+		{"uncompressed_length check", "create table t(id int primary key, b blob, check (uncompressed_length(b) >= 0))", function.UNCOMPRESSED_LENGTH, 4},
+		{"period_add check", "create table t(id int primary key, p bigint, check (period_add(p, 1) > 0))", function.PERIOD_ADD, 7},
+		{"period_diff check", "create table t(id int primary key, a bigint, b bigint, check (period_diff(a, b) >= 0))", function.PERIOD_DIFF, 7},
+		{"compress generated column", "create table t(id int primary key, s varchar(32), g blob generated always as (compress(s)) stored)", function.COMPRESS, 4},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fresh := build(tc.ddl)
+			legacy := downgradeToLegacySlot(fresh, tc.fid, tc.legacyOffset)
+
+			// Same DDL text produces the same historical schema hash despite
+			// incompatible function overload bindings.
+			legacyHash, err := tableSchemaHashForVersion(legacy, 1)
+			require.NoError(t, err)
+			freshHash, err := tableSchemaHashForVersion(fresh, 1)
+			require.NoError(t, err)
+			require.Equal(t, legacyHash, freshHash)
+
+			legacyProfile, legacyCompat, err := tableDumpExpressionSemantics(legacy)
+			require.NoError(t, err)
+			require.True(t, legacyCompat)
+			require.True(t, strings.HasPrefix(legacyProfile, "v2:"))
+
+			freshProfile, freshCompat, err := tableDumpExpressionSemantics(fresh)
+			require.NoError(t, err)
+			require.False(t, freshCompat)
+			require.True(t, strings.HasPrefix(freshProfile, "v2:"))
+			require.NotEqual(t, legacyProfile, freshProfile)
+
+			// Positive control: matching legacy destination accepts both
+			// unprofiled v4.2.9 and profiled legacy dumps.
+			require.NoError(t, validateTableDumpExpressionBindings(legacy, v429Manifest.ExpressionSemantics))
+			require.NoError(t, validateTableDumpExpressionBindings(legacy, legacyProfile))
+
+			// Negative controls: incompatible bindings are rejected before install.
+			require.ErrorContains(t, validateTableDumpExpressionBindings(fresh, v429Manifest.ExpressionSemantics), "expression bindings")
+			require.ErrorContains(t, validateTableDumpExpressionBindings(fresh, legacyProfile), "expression bindings")
+			require.ErrorContains(t, validateTableDumpExpressionBindings(legacy, freshProfile), "expression bindings")
+
+			// Positive control: fresh-to-fresh round-trip through manifest JSON.
+			data, err := json.Marshal(tableDumpManifest{Version: 1, SchemaHash: freshHash, ExpressionSemantics: freshProfile})
+			require.NoError(t, err)
+			manifest, err := decodeTableDumpManifest(data)
+			require.NoError(t, err)
+			require.Equal(t, freshProfile, manifest.ExpressionSemantics)
+			require.NoError(t, validateTableDumpExpressionBindings(fresh, manifest.ExpressionSemantics))
+		})
+	}
 }
