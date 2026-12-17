@@ -197,8 +197,9 @@ func TestSetJournalAmbiguousQuotes(t *testing.T) {
 	cc := &clientConn{tun: &tunnel{}}
 	trackSetForTest(t, cc, sql)
 	cc.tun.trackServerResponse(makeOKPacket(8))
-	// The default parser sees only @dir. The target must filter the
-	// assignments under the SQL mode in effect when the SET was issued.
+	require.True(t, cc.tun.journalIncomplete.Load())
+	// The default parser sees only @dir. Keep the original SQL intact
+	// while fencing its ambiguous journal from migration replay.
 	require.Equal(t, []string{sql}, cc.migration.setVarStmts)
 	require.Equal(t, []string{sql}, cc.migration.systemSetVarStmts)
 }
