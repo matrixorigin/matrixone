@@ -643,6 +643,18 @@ func TestAggregateDependsOnInputOrder(t *testing.T) {
 	require.True(t, aggregateDependsOnInputOrder(makeAgg("sum", aggexec.AggIdOfGroupConcat)))
 	// An aggregate without traits, such as a UDA, keeps its input order.
 	require.True(t, aggregateDependsOnInputOrder(makeAgg("my_agg", 9999<<32)))
+	// A user-defined aggregate keeps its input order without a COMBINEFUNC.
+	for _, combine := range []bool{false, true} {
+		def := &plan.UdaDefinition{Name: "u", StateTypes: []*plan.Type{{Id: int32(types.T_int64)}}}
+		if combine {
+			def.Combinefunc = []*plan.Expr{{}}
+		}
+		raw, err := def.Marshal()
+		require.NoError(t, err)
+		uda := makeAgg("u", aggexec.AggIdOfUda)
+		uda.GetF().AggConfig = &plan.AggregateConfig{Kind: &plan.AggregateConfig_Uda{Uda: &plan.UdaConfig{Definition: raw}}}
+		require.Equal(t, !combine, aggregateDependsOnInputOrder(uda), "combine %v", combine)
+	}
 
 	require.False(t, aggregateDependsOnInputOrder(GetColExpr(plan.Type{Id: int32(types.T_int64)}, 1, 0)))
 	require.False(t, aggregateDependsOnInputOrder(&plan.Expr{Expr: &plan.Expr_F{F: &plan.Function{}}}))

@@ -630,10 +630,8 @@ func TestBitOpsBlobPartialRoundTrip(t *testing.T) {
 			source := newExec()
 			require.NoError(t, source.GroupGrow(1))
 			require.NoError(t, source.Fill(0, 0, []*vector.Vector{input}))
-			var wire bytes.Buffer
-			require.NoError(t, source.SaveIntermediateResultOfChunk(0, &wire))
 			restored := newExec()
-			require.NoError(t, restored.UnmarshalFromReader(bytes.NewReader(wire.Bytes()), mp))
+			transferPartial(t, source, 0, restored, mp)
 			target := newExec()
 			require.NoError(t, target.GroupGrow(1))
 			require.NoError(t, target.BatchMerge(restored, 0, []uint64{1}))

@@ -145,10 +145,16 @@ type AggFuncExec interface {
 	// Flush return the aggregation result.
 	Flush() ([]*vector.Vector, error)
 
-	// Serialize intermediate result to bytes.
+	// Spill: serialize groups to bytes, and read them back.
 	SaveIntermediateResult(cnt int64, flags [][]uint8, writer io.Writer) error
-	SaveIntermediateResultOfChunk(chunk int, writer io.Writer) error
 	UnmarshalFromReader(reader io.Reader, mp *mpool.MPool) error
+
+	// A partial result travels as batch columns, one row per group, after
+	// the group keys. PartialTypes are their types; PartialColumns appends a
+	// chunk's groups to them, and LoadPartial makes such columns the state.
+	PartialTypes() []types.Type
+	PartialColumns(chunk int, vecs []*vector.Vector, mp *mpool.MPool) error
+	LoadPartial(vecs []*vector.Vector, mp *mpool.MPool) error
 
 	// Size reports the bytes the executor's state currently retains.
 	Size() int64
@@ -180,10 +186,11 @@ type sourcePreservingMerger interface {
 }
 
 // MergePreservesSource reports whether repeated merges can safely snapshot
-// exec without consuming or otherwise mutating its source group.
+// exec without consuming or otherwise mutating its source group: an
+// aggregate whose partial states do not merge (MergeError) cannot.
 func MergePreservesSource(exec AggFuncExec) bool {
 	_, ok := exec.(sourcePreservingMerger)
-	return ok
+	return ok && MergeError(exec) == nil
 }
 
 // windowSlidingAggregator is implemented by aggregates that can remove the
@@ -203,6 +210,10 @@ func SupportsWindowSliding(exec AggFuncExec) bool {
 	sliding, ok := exec.(windowSlidingAggregator)
 	return ok && sliding.windowSlidingSupported()
 }
+
+// ErrWindowRecompute is what a SlidingRemove returns when it cannot take
+// the row out of the state: the window recomputes the frame from its rows.
+var ErrWindowRecompute error = moerr.NewInternalErrorNoCtx("window frame needs recomputing")
 
 // AddWindowRow adds one row to a one-group sliding aggregate.
 func AddWindowRow(exec AggFuncExec, row int, vectors []*vector.Vector) error {
@@ -337,7 +348,7 @@ func MakeGroupAgg(
 	param ...types.Type,
 ) (GroupAggFuncExec, error) {
 	return makeGroupAgg(
-		mg, aggID, isDistinct, false, allocation, config, param...)
+		mg, nil, aggID, isDistinct, false, allocation, config, param...)
 }
 
 // MakeSingleGroupAgg constructs an aggregate for an execution path whose
@@ -352,7 +363,24 @@ func MakeSingleGroupAgg(
 	param ...types.Type,
 ) (GroupAggFuncExec, error) {
 	return makeGroupAgg(
-		mg, aggID, isDistinct, true, allocation, config, param...)
+		mg, nil, aggID, isDistinct, true, allocation, config, param...)
+}
+
+// MakeDefinedGroupAgg is MakeGroupAgg, or MakeSingleGroupAgg when
+// singleGroup, for an aggregate whose definition factory the operator made:
+// a user-defined aggregate's, which evaluates expressions in the operator's
+// process (package udaexec).
+func MakeDefinedGroupAgg(
+	mg *mpool.MPool,
+	factory AggregateFactory,
+	aggID int64, isDistinct bool,
+	singleGroup bool,
+	allocation *AllocationAccount,
+	config []byte,
+	param ...types.Type,
+) (GroupAggFuncExec, error) {
+	return makeGroupAgg(
+		mg, factory, aggID, isDistinct, singleGroup, allocation, config, param...)
 }
 
 type singleGroupAggregate interface {
@@ -361,6 +389,7 @@ type singleGroupAggregate interface {
 
 func makeGroupAgg(
 	mg *mpool.MPool,
+	factory AggregateFactory,
 	aggID int64, isDistinct bool,
 	singleGroup bool,
 	allocation *AllocationAccount,
@@ -371,6 +400,11 @@ func makeGroupAgg(
 	var err error
 	// A group operator's SUM keeps no count.
 	switch {
+	case factory != nil:
+		var def *AggregateDef
+		if def, err = factory(param); err == nil {
+			exec, err = newGroupAggExec(mg, aggID, def, isDistinct)
+		}
 	case groupSum128(aggID, isDistinct, param):
 		exec, err = newGroupAggExec(mg, aggID, groupSum128Def(param[0]), false)
 	case groupSum64(aggID, isDistinct, param):

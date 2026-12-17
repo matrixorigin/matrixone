@@ -43,8 +43,10 @@ func columns46ShapeChain() []bootstrap.VersionHandle {
 
 // stageReady406Predecessor boots one generation on the 4.2-shaped chain,
 // installs the mask probes and the undecorated persisted COLUMNS definition
-// in the sys tenant, and stops holding READY-4.0.6/5 content.
-func stageReady406Predecessor(t *testing.T, budget time.Duration) (Cluster, func() (context.Context, error)) {
+// in the sys tenant, and stops holding READY-4.0.6/5 content. Each beforeStop
+// hook runs in that same source-version generation after the staged state is
+// verified, so scenario seeds need no extra generation of their own.
+func stageReady406Predecessor(t *testing.T, budget time.Duration, beforeStop ...func(context.Context, ServiceOperator)) (Cluster, func() (context.Context, error)) {
 	t.Helper()
 	c := newColumnsUpgradeCluster(t, t.Context(), columns46ShapeChain())
 	start, cleanup := newRecoveryClusterStarterWithBudget(t.Context(), c.Start, time.Now, budget)
@@ -77,6 +79,9 @@ func stageReady406Predecessor(t *testing.T, budget time.Duration) (Cluster, func
 	execInternalStatement(t, ctx, cn, "DROP VIEW IF EXISTS information_schema.COLUMNS;")
 	execInternalStatement(t, ctx, cn, preChangeCurrentColumnsDDL())
 	requireAccountColumnsDefinitionsPreChange(t, ctx, cn, 0)
+	for _, hook := range beforeStop {
+		hook(ctx, cn)
+	}
 	require.NoError(t, c.Stop())
 	return c, start
 }
@@ -188,18 +193,13 @@ func requireColumnsCrossingComplete(t *testing.T, ctx context.Context, cn Servic
 func TestColumnsUpgradeLegacyCDCAbortsBootBeforeCrossing(t *testing.T) {
 	require.NoError(t, CloseBaseClusterTests())
 	require.NoError(t, CloseSingleCNBaseClusterTests())
-	c, start := stageReady406Predecessor(t, 10*time.Minute)
+	// The legacy task row is seeded on the source version, in the staging
+	// generation itself.
+	c, start := stageReady406Predecessor(t, 10*time.Minute, func(ctx context.Context, cn ServiceOperator) {
+		seedLegacyCDCTask(t, ctx, cn, "legacy-task", "paused")
+	})
 	var ctx context.Context
 	var err error
-
-	func() {
-		ctx, err = start()
-		require.NoError(t, err)
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
-		seedLegacyCDCTask(t, ctx, cn, "legacy-task", "paused")
-		require.NoError(t, c.Stop())
-	}()
 
 	setRecoveryCNHandles(c, append(columns46ShapeChain(), v4_0_7.Handler), true)
 	_, err = start()

@@ -189,18 +189,19 @@ func TestNarrowSumStateMatchesWideState(t *testing.T) {
 					require.False(t, narrowed, "a sum beyond int64 widens every chunk")
 				}
 
-				// The intermediate, per-chunk and spill encodings are unchanged.
+				// The intermediate and spill encodings and the partial columns
+				// are unchanged.
 				flags := make([][]uint8, len(narrowTestChunks(t, wide)))
 				for i, chunk := range narrowTestChunks(t, wide) {
 					flags[i] = bytes.Repeat([]byte{1}, int(chunk.length))
 					flags[i][0] = 0
 				}
-				encode := func(exec narrowTestExec) (all, chunk, spill []byte) {
-					var a, c, s bytes.Buffer
+				encode := func(exec narrowTestExec) (all []byte, chunk [][]byte, spill []byte) {
+					var a, s bytes.Buffer
 					require.NoError(t, exec.SaveIntermediateResult(int64(narrowTestGroups), flags, &a))
-					require.NoError(t, exec.SaveIntermediateResultOfChunk(1, &c))
+					chunk = partialBytes(t, exec, 1, mp)
 					require.NoError(t, exec.SaveSpillIntermediateRows(2, []int64{0, 7, 999}, &s))
-					return a.Bytes(), c.Bytes(), s.Bytes()
+					return a.Bytes(), chunk, s.Bytes()
 				}
 				na, nc, ns := encode(narrow)
 				wa, wc, ws := encode(wide)
@@ -212,10 +213,17 @@ func TestNarrowSumStateMatchesWideState(t *testing.T) {
 					require.True(t, isNarrow(narrowTestChunks(t, narrow)[1].vecs[0]))
 				}
 
-				// A decoded state flushes as the wide one does.
+				// The partial columns are of the declared state types, and a
+				// loaded state flushes as the wide one does.
+				require.Equal(t, wide.PartialTypes(), narrow.PartialTypes())
+				cols := partialColumns(t, narrow, 1, mp)
+				for i, col := range cols {
+					require.Equal(t, narrow.PartialTypes()[i], *col.GetType())
+				}
 				decoded := newNarrowTestExec(t, mp, id, tc.param, false)
 				defer decoded.Free()
-				require.NoError(t, decoded.UnmarshalFromReader(bytes.NewReader(wc), mp))
+				require.NoError(t, decoded.LoadPartial(cols, mp))
+				freeVecs(cols, mp)
 				for _, chunk := range narrowTestChunks(t, decoded) {
 					require.False(t, isNarrow(chunk.vecs[0]), "decoded chunks keep the wire type")
 				}

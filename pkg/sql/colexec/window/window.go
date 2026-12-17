@@ -17,6 +17,7 @@ package window
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -27,6 +28,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/aggexec"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/udaexec"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
@@ -125,6 +127,10 @@ func (window *Window) Prepare(proc *process.Process) (err error) {
 				return err
 			}
 		}
+	}
+
+	if err = ctr.prepareUdas(window, proc); err != nil {
+		return err
 	}
 
 	w := window.WinSpecList[0].Expr.(*plan.Expr_W).W
@@ -645,7 +651,18 @@ func (ctr *container) newAggregateExecutor(
 		argTypes[j] = types.MustTypeFromPlan(arg.Typ)
 	}
 
-	exec, err := aggexec.MakeAgg(proc.Mp(), ag.GetAggID(), ag.IsDistinct(), argTypes...)
+	var exec aggexec.AggFuncExec
+	var err error
+	if idx < len(ctr.udas) && ctr.udas[idx] != nil {
+		factory := ctr.udas[idx].Definition
+		if ctr.udas[idx].HasMoving() && ctr.slidingFrame(idx, ap) {
+			factory = ctr.udas[idx].MovingDefinition
+		}
+		exec, err = aggexec.MakeDefinedGroupAgg(proc.Mp(), factory,
+			ag.GetAggID(), ag.IsDistinct(), false, nil, nil, argTypes...)
+	} else {
+		exec, err = aggexec.MakeAgg(proc.Mp(), ag.GetAggID(), ag.IsDistinct(), argTypes...)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -695,6 +712,36 @@ func (ctr *container) newAggregateExecutor(
 	}
 	succeeded = true
 	return exec, nil
+}
+
+// slidingFrame reports whether aggregate idx's frame is one whose start
+// moves, which a sliding aggregate maintains.
+func (ctr *container) slidingFrame(idx int, ap *Window) bool {
+	w := ap.WinSpecList[idx].Expr.(*plan.Expr_W).W
+	frame := ctr.frameAt(idx, w.Frame)
+	return boundedSlidingRowsFrame(frame) || boundedSlidingRangeFrame(frame, ctr.orderVecs)
+}
+
+// prepareUdas makes the program of each user-defined aggregate of
+// window.Aggs, in proc.
+func (ctr *container) prepareUdas(window *Window, proc *process.Process) error {
+	ctr.freeUdas()
+	for i, ag := range window.Aggs {
+		if ag.GetAggID() != aggexec.AggIdOfUda {
+			continue
+		}
+		mp, err := ctr.expressionMP(proc)
+		if err != nil {
+			return err
+		}
+		if ctr.udas == nil {
+			ctr.udas = make([]*udaexec.Program, len(window.Aggs))
+		}
+		if ctr.udas[i], err = udaexec.New(proc, ag.GetExtraConfig(), mp); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (ctr *container) processAggregateFuncRange(
@@ -1321,7 +1368,18 @@ func (ctr *container) processSlidingAggregateFuncRange(
 					return nil, err
 				}
 				edgeWork++
-				if err = aggexec.RemoveWindowRow(ctr.runningAgg, row, ctr.aggVecs[idx].Vec); err != nil {
+				err = aggexec.RemoveWindowRow(ctr.runningAgg, row, ctr.aggVecs[idx].Vec)
+				if errors.Is(err, aggexec.ErrWindowRecompute) {
+					// The aggregate cannot take the row out: start the
+					// frame over, adding its rows below.
+					ctr.runningAgg.Free()
+					if ctr.runningAgg, err = ctr.newAggregateExecutor(idx, ap, proc, 1); err != nil {
+						return nil, err
+					}
+					ctr.runningRight = left
+					break
+				}
+				if err != nil {
 					return nil, err
 				}
 			}

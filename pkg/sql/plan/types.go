@@ -606,8 +606,10 @@ type QueryBuilder struct {
 	// to refuse a function that reaches itself.
 	tableUdfPath []string
 	// tableUdfNodes are the output nodes of inlined SQL table functions.
-	tableUdfNodes               map[int32]struct{}
-	udfResolutionCount          uint64
+	tableUdfNodes      map[int32]struct{}
+	udfResolutionCount uint64
+	// udaNames: whether a "db.name" is a user-defined aggregate.
+	udaNames                    map[string]bool
 	udfExpansionDepth           uint32
 	zeroScalarRewriteGeneration uint64
 	zeroScalarArgumentWrappers  []int32
@@ -809,6 +811,9 @@ type QueryBuilder struct {
 	// populated lazily so unused CTE bodies retain their existing lazy-binding
 	// semantics.
 	cteRefs []*CTERef
+	// viewRefs holds the CTERef recording each view's expansions, by
+	// viewReuseKey; each is also in cteRefs.
+	viewRefs map[string]*CTERef
 
 	// Required CTE identity belongs to this builder, including validation-only builders.
 	boundCTEs        map[*CTERef]map[*BindContext]*boundCTE
@@ -1260,7 +1265,11 @@ type BindContext struct {
 
 	groupByAst          map[string]int32
 	groupByCanonicalAst map[string]int32
-	groupByParamAst     map[string]int32
+	// callValues holds the values of each N-value call whose f(x).k was
+	// bound in this block, by the call's AST key: a whole f(x) later in the
+	// block is then the row of its values without binding f(x) to learn them.
+	callValues      map[string][]function.ReturnValue
+	groupByParamAst map[string]int32
 	// sampleGroupByAst retains the logical identity of stable GROUP BY
 	// literals removed from the physical key. SAMPLE must still reject those
 	// expressions even though ordinary projection binding should see literals.

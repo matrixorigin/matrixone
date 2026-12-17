@@ -46,7 +46,9 @@ type AggregateDef struct {
 	Step StepFunc
 	// Combine folds src group srcOffset+i into dst group groups[i]-1
 	// (GroupNotMatched skips). It must leave src unchanged; dst and src may
-	// be the same States.
+	// be the same States. Nil, for a definition whose state is not SavedArgs:
+	// its states do not merge, so it runs in one stage and its executor does
+	// not spill (CanMerge).
 	Combine CombineFunc
 	// Final appends the result of each group of one state chunk to out, in
 	// group order, growing out through out.MPool(). A nil Final means state
@@ -59,6 +61,14 @@ type AggregateDef struct {
 	// Runtime is what the executor holds for the aggregate outside its
 	// groups. Nil: nothing.
 	Runtime AggRuntime
+
+	// ReserveFill and ReserveMerge, with VarlenaGrowth GrowthReserved,
+	// reserve through States.ReserveArea the bytes Step and Combine will
+	// add to the varlena state columns for the same call. The executor calls
+	// them under an allocation account, before Step and Combine, which must
+	// then not fail for want of memory.
+	ReserveFill  func(s *States, offset int, groups []uint64, args []*vector.Vector) error
+	ReserveMerge func(dst *States, groups []uint64, src *States, srcOffset int) error
 
 	// Kernels are faster forms of Step for particular calls.
 	Kernels AggregateKernels
@@ -240,6 +250,10 @@ const (
 	// the column by at most the bytes of those values. Replaced values stay
 	// in the area until the executor compacts it.
 	GrowthArgBytes
+	// GrowthReserved: the definition's ReserveFill and ReserveMerge reserve
+	// what Step and Combine add to its varlena state columns, which are
+	// among its first three.
+	GrowthReserved
 )
 
 // AggregateProps are the properties of an aggregate the executor needs.
@@ -284,6 +298,8 @@ type States struct {
 	// DISTINCT, which such a column leaves to Final.
 	encode   SavedEncoder
 	distinct bool
+	// varlena lists the varlena state columns.
+	varlena []int
 }
 
 // Context is, during Final, the context of the Flush: a long Final checks
@@ -427,6 +443,14 @@ func (s *States) clearSaved() error {
 	n := s.ae.GetNumGroups()
 	s.ae.Free()
 	return s.ae.GroupGrow(n)
+}
+
+// ReserveArea reserves, in a ReserveFill or ReserveMerge, room in the
+// varlena state columns for the values a call will store: value(col, i) is
+// the value it stores in column col of group groups[i] (a group number as in
+// Step's groups), or nil.
+func (s *States) ReserveArea(groups []uint64, value func(col, i int) ([]byte, error)) error {
+	return s.ae.reserveVarlena(s.varlena, groups, value)
 }
 
 // Scratch returns n bytes of the executor's scratch buffer, growing it when

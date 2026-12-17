@@ -141,6 +141,17 @@ func WithTxnLockWaitTimeout(timeout time.Duration) TxnOption {
 	}
 }
 
+// WithBoundedTxnUnlock bounds the wait for remote lock release after the
+// transaction outcome is known. Healthy unlocks complete inline without
+// consuming deferred cleanup capacity; failed or timed-out unlocks hand off to
+// lockservice's bounded sweeper, and new transactions wait cancellably before
+// acquiring locks only when deferred cleanup backlog is full.
+func WithBoundedTxnUnlock(wait time.Duration) TxnOption {
+	return func(tc *txnOperator) {
+		tc.opts.unlockWait = wait
+	}
+}
+
 // WithTxnCreateBy set txn create by.
 func WithTxnCreateBy(
 	accountID uint32,
@@ -305,6 +316,8 @@ type txnOperator struct {
 		internalUnknownCommitAdmissionHeld bool
 		tryAcquireUnknownCommit            func() bool
 		unknownCommitResolved              func()
+		boundedUnlock                      *lockservice.BoundedUnlockToken
+		lastBoundedUnlockStatus            atomic.Uint32
 		cache                              sync.Map
 	}
 
@@ -316,6 +329,7 @@ type txnOperator struct {
 		snapshotAdmission     *SnapshotAdmission
 		authorizationSnapshot *SnapshotAdmission
 		explicitSnapshot      bool
+		unlockWait            time.Duration
 	}
 }
 
@@ -725,6 +739,7 @@ func (tc *txnOperator) initWithRunSQLGate(
 }
 
 func (tc *txnOperator) initReset(sealRunSQL bool) {
+	tc.opts.unlockWait = 0
 	tc.reset.txnID = nil
 	tc.reset.parent.Store(nil)
 	tc.reset.waiter = nil
@@ -748,6 +763,8 @@ func (tc *txnOperator) initReset(sealRunSQL bool) {
 	tc.reset.internalUnknownCommitAdmissionHeld = false
 	tc.reset.tryAcquireUnknownCommit = nil
 	tc.reset.unknownCommitResolved = nil
+	tc.reset.boundedUnlock = nil
+	tc.reset.lastBoundedUnlockStatus.Store(uint32(lockservice.BoundedUnlockNone))
 	tc.reset.cache = sync.Map{}
 }
 
@@ -1195,7 +1212,7 @@ func (tc *txnOperator) rollback(ctx context.Context) (err error) {
 		return err
 	}
 	outcome := txnTerminalOutcomeFailed
-	if err == nil {
+	if err == nil && tc.LastBoundedUnlockStatus() != lockservice.BoundedUnlockFailed {
 		outcome = txnTerminalOutcomeSucceeded
 	}
 	tc.mu.Lock()
@@ -1521,7 +1538,7 @@ func (tc *txnOperator) doWrite(
 				// successful commit into an error and make workspace finalization
 				// roll back committed objects, but the unresolved locks still make
 				// this operator generation unsafe to reuse.
-				if tc.unlock(ctx) != nil {
+				if tc.unlock(ctx) != nil || tc.LastBoundedUnlockStatus() == lockservice.BoundedUnlockFailed {
 					tc.mu.terminalOutcome = txnTerminalOutcomeFailed
 				}
 			}()
@@ -2012,13 +2029,39 @@ func (tc *txnOperator) unlock(ctx context.Context) error {
 		}
 	}
 
-	err := tc.lockService.Unlock(ctx, tc.mu.txn.ID, tc.mu.txn.CommitTS)
+	var err error
+	if token := tc.reset.boundedUnlock; token != nil {
+		tc.reset.boundedUnlock = nil
+		unlockCtx, cancel := context.WithTimeout(ctx, tc.opts.unlockWait)
+		defer cancel()
+		var status lockservice.BoundedUnlockStatus
+		status, err = token.UnlockWithStatus(unlockCtx, tc.mu.txn.ID, tc.mu.txn.CommitTS)
+		tc.reset.lastBoundedUnlockStatus.Store(uint32(status))
+		if err != nil {
+			tc.logger.Error("failed to unlock txn",
+				util.TxnField(tc.mu.txn),
+				zap.String("bounded-unlock-status", status.String()),
+				zap.Error(err))
+		} else if status != lockservice.BoundedUnlockInlineReleased {
+			tc.logger.Warn("bounded txn unlock did not release inline",
+				util.TxnField(tc.mu.txn),
+				zap.String("bounded-unlock-status", status.String()))
+		}
+		return err
+	}
+	err = tc.lockService.Unlock(ctx, tc.mu.txn.ID, tc.mu.txn.CommitTS)
 	if err != nil {
 		tc.logger.Error("failed to unlock txn",
 			util.TxnField(tc.mu.txn),
 			zap.Error(err))
 	}
 	return err
+}
+
+var _ BoundedUnlockStatusProvider = (*txnOperator)(nil)
+
+func (tc *txnOperator) LastBoundedUnlockStatus() lockservice.BoundedUnlockStatus {
+	return lockservice.BoundedUnlockStatus(tc.reset.lastBoundedUnlockStatus.Load())
 }
 
 func (tc *txnOperator) releaseInternalUnknownCommitAdmission() {
@@ -2048,6 +2091,10 @@ func (tc *txnOperator) closeLocked(ctx context.Context) {
 	if !tc.mu.closed {
 		tc.reset.runSQLTracker.seal()
 		tc.mu.closed = true
+		if token := tc.reset.boundedUnlock; token != nil {
+			token.Release()
+			tc.reset.boundedUnlock = nil
+		}
 		// A missing Commit response only describes the CN's observation. TN may
 		// already have committed, so do not rewrite the status to Aborted.
 		if tc.reset.commitErr != nil &&
@@ -2101,6 +2148,10 @@ func (tc *txnOperator) closeUnadmitted(err error) {
 	tc.reset.commitErr = err
 	tc.mu.txn.Status = txn.TxnStatus_Aborted
 	tc.mu.closed = true
+	if token := tc.reset.boundedUnlock; token != nil {
+		token.Release()
+		tc.reset.boundedUnlock = nil
+	}
 }
 
 // scheduleRollbackAfterRunningSQL preserves the transaction's cleanup owner when

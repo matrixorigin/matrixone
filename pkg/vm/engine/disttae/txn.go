@@ -4073,6 +4073,25 @@ func (txn *Transaction) batchAllocNewRowIds(count int) (ret *vector.Vector, err 
 	return ret, nil
 }
 
+// workspaceMergeMaxBytes bounds the combined byte size of a single merged
+// workspace batch in mergeTxnWorkspaceLocked, symmetric with BlockMaxRows.
+// Without a byte cap, wide-row / large-blob writes (such as FULLTEXT2 index
+// chunk batches with very few rows but ~8 MiB each) are all coalesced into one
+// multi-hundred-MiB staged copy right before dumpBatchLocked spills them,
+// doubling workspace memory and overflowing tight container budgets on COMMIT.
+const workspaceMergeMaxBytes = WriteWorkspaceThreshold
+
+func workspaceBatchBytes(bat *batch.Batch) uint64 {
+	if bat == nil {
+		return 0
+	}
+	sz := bat.Size()
+	if sz <= 0 {
+		return 0
+	}
+	return uint64(sz)
+}
+
 func (txn *Transaction) mergeTxnWorkspaceLocked(ctx context.Context) error {
 	clear(txn.restoreTxnTableFunc)
 	txn.restoreTxnTableFunc = txn.restoreTxnTableFunc[:0]
@@ -4141,7 +4160,7 @@ func (txn *Transaction) mergeTxnWorkspaceLocked(ctx context.Context) error {
 			continue
 		}
 
-		if e.bat.RowCount() >= objectio.BlockMaxRows/2 {
+		if e.bat.RowCount() >= objectio.BlockMaxRows/2 || workspaceBatchBytes(e.bat) >= workspaceMergeMaxBytes/2 {
 			continue
 		}
 
@@ -4173,7 +4192,7 @@ func (txn *Transaction) mergeTxnWorkspaceLocked(ctx context.Context) error {
 
 		for i := 0; i < len(idxes); i++ {
 			a := &txn.writes[idxes[i]]
-			if a.bat == nil || a.bat.RowCount() == objectio.BlockMaxRows {
+			if a.bat == nil || a.bat.RowCount() >= objectio.BlockMaxRows || workspaceBatchBytes(a.bat) >= workspaceMergeMaxBytes {
 				continue
 			}
 
@@ -4191,15 +4210,22 @@ func (txn *Transaction) mergeTxnWorkspaceLocked(ctx context.Context) error {
 			// deleteTableWrites rely on — and the merge that shrank the
 			// entry count would not run again to repair it.
 			rowCount := a.bat.RowCount()
+			mergedBytes := workspaceBatchBytes(a.bat)
 			sources := make([]int64, 0, 4)
 			for j := next[i]; j >= 0; j = next[j] {
 				b := &txn.writes[idxes[j]]
-				if b.bat != nil && rowCount+b.bat.RowCount() <= objectio.BlockMaxRows {
+				if b.bat == nil {
+					continue
+				}
+				bBytes := workspaceBatchBytes(b.bat)
+				if rowCount+b.bat.RowCount() <= objectio.BlockMaxRows &&
+					mergedBytes+bBytes <= workspaceMergeMaxBytes {
 					sources = append(sources, idxes[j])
 					rowCount += b.bat.RowCount()
+					mergedBytes += bBytes
 				}
 
-				if rowCount == objectio.BlockMaxRows {
+				if rowCount == objectio.BlockMaxRows || mergedBytes >= workspaceMergeMaxBytes {
 					break
 				}
 			}

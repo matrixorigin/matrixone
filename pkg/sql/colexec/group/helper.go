@@ -36,6 +36,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/aggexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/spillio"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/udaexec"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
@@ -718,6 +719,9 @@ func (ctr *container) spillDataToDiskWithInput(proc *process.Process, opAnalyzer
 	if err, canceled := vm.CancelCheck(proc); canceled {
 		return 0, 0, err
 	}
+	if err := ctr.spillError(); err != nil {
+		return 0, 0, err
+	}
 	// Once exact-key spill owns any COUNT(DISTINCT) state, no generic group
 	// record may reintroduce a complete hot-group argument set. Drain the current
 	// resident work set before every root or recursive group-spill write.
@@ -1126,7 +1130,7 @@ func (ctr *container) retrySpillReloadRecord(
 	// A capacity rejection, unlike the local spill threshold, proves that the
 	// current terminal work set cannot grow safely. Preserve the original
 	// requested/used/limit error once no further partition can release it.
-	if !canRepartitionGroupSpill(bkt) {
+	if !canRepartitionGroupSpill(bkt) || !ctr.canSpill() {
 		return false, cause
 	}
 
@@ -1648,12 +1652,60 @@ func (ctr *container) needAdaptiveSpillForGrowth(
 func (ctr *container) shouldSpill(
 	opAnalyzer process.Analyzer,
 ) (bool, error) {
+	if !ctr.canSpill() {
+		return false, nil
+	}
 	staticSpill := ctr.needSpill(opAnalyzer)
 	adaptiveSpill, err := ctr.needAdaptiveSpill(opAnalyzer)
 	if err != nil {
 		return false, err
 	}
 	return staticSpill || adaptiveSpill, nil
+}
+
+// prepareUdas makes the program of each user-defined aggregate of
+// ctr.aggExprs, in proc.
+func (ctr *container) prepareUdas(proc *process.Process) error {
+	ctr.freeUdas()
+	for i, ag := range ctr.aggExprs {
+		if ag.GetAggID() != aggexec.AggIdOfUda {
+			continue
+		}
+		if ctr.udas == nil {
+			ctr.udas = make([]*udaexec.Program, len(ctr.aggExprs))
+		}
+		p, err := udaexec.New(proc, ag.GetExtraConfig(), ctr.expressionAllocation)
+		if err != nil {
+			return err
+		}
+		ctr.udas[i] = p
+	}
+	return nil
+}
+
+func (ctr *container) freeUdas() {
+	for _, p := range ctr.udas {
+		if p != nil {
+			p.Free()
+		}
+	}
+	ctr.udas = nil
+}
+
+// spillError: a spill merges the partial states it reloads, so an aggregate
+// whose states do not merge (a user-defined aggregate without COMBINEFUNC)
+// keeps the operator from spilling; the memory budget then fails the query.
+func (ctr *container) spillError() error {
+	for _, agg := range ctr.aggList {
+		if err := aggexec.MergeError(agg); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (ctr *container) canSpill() bool {
+	return ctr.spillError() == nil
 }
 
 func (ctr *container) makeAggList(aggExprs []aggexec.AggFuncExecExpression) ([]aggexec.GroupAggFuncExec, error) {
@@ -1743,7 +1795,11 @@ func (ctr *container) makeAggListWithAllocationMode(
 		for j, arg := range agExpr.GetArgExpressions() {
 			typs[j] = types.MustTypeFromPlan(arg.Typ)
 		}
-		if singleGroup {
+		if i < len(ctr.udas) && ctr.udas[i] != nil {
+			aggList[i], err = aggexec.MakeDefinedGroupAgg(
+				ctr.mp, ctr.udas[i].Definition, agExpr.GetAggID(), agExpr.IsDistinct(),
+				singleGroup, allocation, agExpr.GetExtraConfig(), typs...)
+		} else if singleGroup {
 			aggList[i], err = aggexec.MakeSingleGroupAgg(
 				ctr.mp, agExpr.GetAggID(), agExpr.IsDistinct(), allocation,
 				agExpr.GetExtraConfig(), typs...)

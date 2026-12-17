@@ -377,49 +377,42 @@ func TestColumnsUpgradeAutomaticScenarioCompletion(t *testing.T) {
 	require.NoError(t, c.Stop())
 }
 
-// TestColumnsUpgradeManualFailFastThenComplete is validation item (iv)'s
-// fail-fast leg on the integrated source: with the automatic worker off, a
-// v4_0_7 binary refuses to start against a catalog that is not READY at its
-// final version, and the operator remedy — enabling the worker and
-// restarting — drives the same completion.
-func TestColumnsUpgradeManualFailFastThenComplete(t *testing.T) {
-	require.NoError(t, CloseBaseClusterTests())
-	require.NoError(t, CloseSingleCNBaseClusterTests())
-	c, start := stageReleasedMetadataPredecessor(t, 5*time.Minute)
-	var ctx context.Context
-	var err error
-
-	setRecoveryCNHandles(c, append(columns46ShapeChain(), v4_0_7.Handler), false)
-	_, err = start()
-	require.Error(t, err, "manual mode must fail startup against a not-ready final catalog")
-	target := v4_0_7.Handler.Metadata()
-	require.Contains(t, err.Error(), fmt.Sprintf("catalog version 4.0.6/5 is not ready for %s/%d; enable auto-upgrade for the stopped upgrade and restart", target.Version, target.VersionOffset))
-
-	err = c.Stop()
-	require.NoError(t, err)
-
-	setRecoveryCNHandles(c, append(columns46ShapeChain(), v4_0_7.Handler), true)
-	ctx, err = start()
-	require.NoError(t, err)
-	cn, err := c.GetCNService(0)
-	require.NoError(t, err)
-	requireColumnsUpgradeComplete(t, ctx, cn)
-	requireDecoratedColumns(t, ctx, cn)
-	requireColumnsEntryNoop(t, ctx, cn)
-	require.NoError(t, c.Stop())
-}
-
+// TestColumnsUpgradeStagedPredecessorLegs runs two scenarios that need the
+// same staged READY-4.0.6/5 predecessor on one staged cluster. Each scenario
+// keeps its own subtest name and every assertion; only the staging is shared.
+//
 // TestColumnsUpgradeWithoutEntryKeepsPredecessorDefinitions is the ablation
 // control for the restoration claim: with the background walker suppressed,
 // a generation that carries no v4_0_7 entry leaves every account's staged
 // predecessor definition untouched — the decorated presentation the
-// completion legs assert is absent — and only the generation that again
+// completion legs assert is absent — and only a generation that again
 // carries the entry performs the repair. This pins the restored metadata to
 // the v4_0_7 entry itself, for the sys tenant and columns_upgrade_tenant.
-func TestColumnsUpgradeWithoutEntryKeepsPredecessorDefinitions(t *testing.T) {
+//
+// TestColumnsUpgradeManualFailFastThenComplete is validation item (iv)'s
+// fail-fast leg on the integrated source: with the automatic worker off, a
+// v4_0_7 binary refuses to start against a catalog that is not READY at its
+// final version, and the operator remedy — enabling the worker and
+// restarting — drives the same completion. The ablation leaves the catalog
+// READY at 4.0.6/5 with no route (asserted below), so the fail-fast start sees
+// the same predecessor; its completion leg is also the ablation's
+// attribution leg.
+func TestColumnsUpgradeStagedPredecessorLegs(t *testing.T) {
 	require.NoError(t, CloseBaseClusterTests())
 	require.NoError(t, CloseSingleCNBaseClusterTests())
 	c, start := stageReleasedMetadataPredecessor(t, 5*time.Minute)
+	if !t.Run("TestColumnsUpgradeWithoutEntryKeepsPredecessorDefinitions", func(t *testing.T) {
+		testColumnsUpgradeWithoutEntryKeepsPredecessorDefinitions(t, c, start)
+	}) {
+		// The next leg depends on the data directory this leg left behind.
+		return
+	}
+	t.Run("TestColumnsUpgradeManualFailFastThenComplete", func(t *testing.T) {
+		testColumnsUpgradeManualFailFastThenComplete(t, c, start)
+	})
+}
+
+func testColumnsUpgradeWithoutEntryKeepsPredecessorDefinitions(t *testing.T, c Cluster, start func() (context.Context, error)) {
 	var ctx context.Context
 	var err error
 
@@ -455,14 +448,29 @@ func TestColumnsUpgradeWithoutEntryKeepsPredecessorDefinitions(t *testing.T) {
 	}()
 	requireColumnsDefinitionsPreChange(t, ctx, cn)
 	require.NoError(t, c.Stop())
+}
 
-	// Attribution leg: the same data directory, the entry carried again. Only
-	// now does the repair execute, proving the completion legs' decorated
-	// state comes from the v4_0_7 entry and not from background machinery.
+func testColumnsUpgradeManualFailFastThenComplete(t *testing.T, c Cluster, start func() (context.Context, error)) {
+	var ctx context.Context
+	var err error
+
+	setRecoveryCNHandles(c, append(columns46ShapeChain(), v4_0_7.Handler), false)
+	_, err = start()
+	require.Error(t, err, "manual mode must fail startup against a not-ready final catalog")
+	target := v4_0_7.Handler.Metadata()
+	require.Contains(t, err.Error(), fmt.Sprintf("catalog version 4.0.6/5 is not ready for %s/%d; enable auto-upgrade for the stopped upgrade and restart", target.Version, target.VersionOffset))
+
+	err = c.Stop()
+	require.NoError(t, err)
+
+	// Completion leg, also the ablation's attribution leg: the same data
+	// directory, the entry carried again with the worker enabled. Only now
+	// does the repair execute, proving the completion legs' decorated state
+	// comes from the v4_0_7 entry and not from background machinery.
 	setRecoveryCNHandles(c, append(columns46ShapeChain(), v4_0_7.Handler), true)
 	ctx, err = start()
 	require.NoError(t, err)
-	cn, err = c.GetCNService(0)
+	cn, err := c.GetCNService(0)
 	require.NoError(t, err)
 	requireColumnsUpgradeComplete(t, ctx, cn)
 	requireDecoratedColumns(t, ctx, cn)

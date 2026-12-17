@@ -166,6 +166,9 @@ func (b *baseBinder) baseBindExpr(astExpr tree.Expr, depth int32, isRoot bool) (
 	case *tree.ValueOf:
 		expr, err = b.bindValueOf(exprImpl, depth, isRoot)
 
+	case *boundAst:
+		expr = exprImpl.take()
+
 	case *tree.RangeCond:
 		expr, err = b.bindRangeCond(exprImpl, depth, isRoot)
 
@@ -459,6 +462,9 @@ func (b *baseBinder) baseBindExpr(astExpr tree.Expr, depth int32, isRoot bool) (
 		expr, err = b.bindFuncExprImplByAstExpr("isnotfalse", []tree.Expr{exprImpl.Expr}, depth)
 
 	case *tree.Tuple:
+		if exprImpl, err = b.spreadTuple(exprImpl, depth); err != nil {
+			return
+		}
 		exprs := make([]*Expr, 0, len(exprImpl.Exprs))
 		var planItem *Expr
 		for _, astItem := range exprImpl.Exprs {
@@ -3003,6 +3009,10 @@ func bindingColumnType(binding *Binding, col string) (Type, bool) {
 }
 
 func (b *baseBinder) bindComparisonExpr(astExpr *tree.ComparisonExpr, depth int32, isRoot bool) (*Expr, error) {
+	astExpr, err := b.rowComparison(astExpr, depth)
+	if err != nil {
+		return nil, err
+	}
 	var op string
 	leftAst := unwrapParenExpr(astExpr.Left)
 	rightAst := unwrapParenExpr(astExpr.Right)
@@ -3790,6 +3800,27 @@ func (b *baseBinder) bindFuncExpr(astExpr *tree.FuncExpr, depth int32, isRoot bo
 		return nil, moerr.NewNYIf(b.GetContext(), "function expr '%v'", astExpr)
 	}
 	funcName := funcRef.ColName()
+	astExpr, err := b.spreadArgs(astExpr, funcName, depth)
+	if err != nil {
+		return nil, err
+	}
+	if len(astExpr.OrderBy) != 0 && !astExpr.WithinGroup && !strings.EqualFold(funcName, NameGroupConcat) {
+		// Only GROUP_CONCAT and user-defined aggregates take an ORDER BY of
+		// their own.
+		if isUda, err := b.isUdaCall(funcName); err != nil {
+			return nil, err
+		} else if !isUda {
+			return nil, moerr.NewSyntaxErrorf(b.GetContext(), "%s takes no ORDER BY", funcName)
+		}
+	}
+	if astExpr.WindowSpec != nil && !function.GetFunctionIsWinFunByName(funcName) {
+		// Only window functions and user-defined aggregates take an OVER.
+		if isUda, err := b.isUdaCall(funcName); err != nil {
+			return nil, err
+		} else if !isUda {
+			return nil, moerr.NewSyntaxErrorf(b.GetContext(), "%s is not a window function", funcName)
+		}
+	}
 	if function.IsScriptUdfBuiltin(funcName) {
 		// These run whatever body they are given. Only bindScriptUdf, after
 		// resolving the catalog revision and recording it as a plan
@@ -3878,6 +3909,17 @@ func (b *baseBinder) bindFuncExpr(astExpr *tree.FuncExpr, depth int32, isRoot bo
 		}
 	}
 
+	if isUda, err := b.isUdaCall(funcName); err != nil {
+		return nil, err
+	} else if isUda {
+		// The grammar has no DISTINCT for a name that is not a builtin
+		// aggregate.
+		if astExpr.WindowSpec != nil {
+			return b.impl.BindWinFunc(funcName, astExpr, depth, isRoot)
+		}
+		return b.impl.BindAggFunc(funcName, astExpr, depth, isRoot)
+	}
+
 	if function.GetFunctionIsAggregateByName(funcName) && astExpr.WindowSpec == nil {
 
 		expr, err := b.impl.BindAggFunc(funcName, astExpr, depth, isRoot)
@@ -3891,7 +3933,6 @@ func (b *baseBinder) bindFuncExpr(astExpr *tree.FuncExpr, depth int32, isRoot bo
 	} else if function.GetFunctionIsWinFunByName(funcName) {
 		return b.impl.BindWinFunc(funcName, astExpr, depth, isRoot)
 	}
-
 	expr, err := b.bindFuncExprImplByAstExpr(funcName, astExpr.Exprs, depth)
 	if err == nil && strings.EqualFold(funcName, "json_merge") {
 		appendJSONMergeWarning(b.GetContext(), astExpr)
@@ -6534,6 +6575,15 @@ func bindFuncExprImplUdf(
 		}
 		query := substmts[0]
 		if valueQuery != nil {
+			if scalar, ok := b.builder.sqlUdfValueScalar(valueQuery); ok {
+				// select ek alone is ek: bind it in place, as an expression
+				// body, so an aggregate or table function can call it.
+				expr, err := b.impl.BindExpr(scalar, depth, false)
+				if err != nil {
+					return nil, err
+				}
+				return validateBoundResult(expr)
+			}
 			query = valueQuery
 		}
 		expr, err := b.impl.BindSubquery(tree.NewSubquery(query, false), false)
@@ -7136,6 +7186,18 @@ func (b *baseBinder) bindPythonUdf(udf *function.Udf, astArgs []tree.Expr, depth
 		if err != nil {
 			return nil, err
 		}
+		args[idx] = expr
+	}
+	return b.bindPythonUdfCall(udf, args, returnValues, valueIndex)
+}
+
+// bindPythonUdfCall is bindPythonUdf of bound arguments.
+func (b *baseBinder) bindPythonUdfCall(udf *function.Udf, args []*Expr, returnValues []function.ReturnValue, valueIndex int) (*plan.Expr, error) {
+	if len(args) != len(udf.GetArgsType()) {
+		return nil, moerr.NewInvalidInputf(b.GetContext(), "Python routine %s expects %d arguments, got %d", udf.Db, len(udf.GetArgsType()), len(args))
+	}
+	var err error
+	for idx, expr := range args {
 		required := udf.GetArgsType()[idx]
 		actual := makeTypeByPlan2Expr(expr)
 		if !actual.Eq(required) {

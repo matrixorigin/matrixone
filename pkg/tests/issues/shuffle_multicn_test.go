@@ -77,20 +77,24 @@ func TestMultiCNShuffleJoinDrainsPersistedInputs(t *testing.T) {
 		var forcedSpills float64
 		for coordinator, conn := range connections {
 			execJoinSpillSQL(t, ctx, conn, "use "+database)
-			patchJoinSpillStats(t, ctx, conn, database, "probe", 5000000)
-			patchJoinSpillStats(t, ctx, conn, database, "build", 4000000)
+			// Keep build fanout independent of the test runner's CPU count.
+			execJoinSpillSQL(t, ctx, conn, "set session max_dop=2")
 			const query = "select count(*) from probe p join build b on p.k=b.k"
-			plan, err := testutils.QueryTextResult(ctx, conn, "explain "+query)
-			require.NoError(t, err)
-			require.Contains(t, plan.ColumnName, "AP QUERY PLAN ON MULTICN", plan)
-			require.Contains(t, plan.Text, "shuffle: range", plan)
 			for _, spill := range []int{0, spillBudget} {
 				t.Logf("coordinator=%d spill=%d", coordinator, spill)
 				execJoinSpillSQL(t, ctx, conn, fmt.Sprintf("set session join_spill_mem=%d", spill))
+				// Each spill setting is planned separately. Refresh the patched
+				// statistics because the preceding execution can replace them.
+				patchJoinSpillStats(t, ctx, conn, database, "probe", 5000000)
+				patchJoinSpillStats(t, ctx, conn, database, "build", 4000000)
+				plan, err := testutils.QueryTextResult(ctx, conn, "explain "+query)
+				require.NoError(t, err)
+				require.Contains(t, plan.ColumnName, "AP QUERY PLAN ON MULTICN", plan)
+				require.Contains(t, plan.Text, "shuffle: range", plan)
 				spillBefore := promtestutil.ToFloat64(spillStarts)
 				queryCtx, stop := context.WithTimeout(ctx, 30*time.Second)
 				var count int64
-				err := conn.QueryRowContext(queryCtx, query).Scan(&count)
+				err = conn.QueryRowContext(queryCtx, query).Scan(&count)
 				stop()
 				require.NoError(t, err)
 				require.Equal(t, int64(80000), count)
