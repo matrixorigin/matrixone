@@ -790,12 +790,22 @@ func TestCompileRunSequenceRetryResolutionClosesAndReadmits(t *testing.T) {
 		f.exec.onAllocTry = func(int) { time.Sleep(time.Until(deadline)) }
 	}
 
-	runErr := f.run()
+	// The new window may itself expire before gen 2 allocates. Capture
+	// the first resolution and re-admission before any such extra probes.
+	var plain, locks int
+	var lockResults []bool
+	var readmitted bool
+	f.sink.beforeGen[2] = func() {
+		plain, locks, _, lockResults = f.exec.counts()
+		readmitted = f.state.HasWatch(crWatchA)
+	}
+
+	runErr := f.runInBubble(t)
 
 	require.NoError(t, runErr, "resolved contention closes the episode and the statement drains")
 	require.Equal(t, "2", f.proc.GetSessionInfo().SeqAddValues[crRelA],
 		"the row never advanced: the final allocation continues from the recorded state")
-	plain, locks, _, lockResults := f.exec.counts()
+	require.True(t, readmitted, "gen 2 starts with a fresh watch for seqa")
 	require.Equal(t, 3, plain,
 		"admission sample, decision tuple probe, and the FRESH episode's new baseline sample")
 	require.Equal(t, 1, locks)
