@@ -6602,7 +6602,7 @@ func bindFuncExprImplUdf(
 			return nil, err
 		}
 		return expr, nil
-	case string(tree.STARLARK), string(tree.JQ):
+	case string(tree.STARLARK), string(tree.JQ), string(tree.C), string(tree.LIB):
 		expr, err := b.bindScriptUdf(udf, boundArgs, returnValues, valueIndex)
 		if err != nil {
 			return nil, err

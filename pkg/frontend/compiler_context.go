@@ -1363,7 +1363,7 @@ func (tcc *TxnCompilerContext) resolveUdfInDatabase(name string, args []*plan.Ex
 				} else if fromList[j].IsDecimal() && argList[j].Type == "decimal" {
 					toList[j] = fromList[j].Oid
 				} else {
-					toList[j] = types.Types[argList[j].Type]
+					toList[j] = function.UdfTypeID(argList[j].Type)
 				}
 			}
 
@@ -1739,7 +1739,7 @@ func readSQLRevision(
 	if revisionValue <= 0 || uint64(revisionValue) != uint64(activeRevision) ||
 		revisionLanguage != language ||
 		definitionSchema != int64(expectedSchema) ||
-		volatility != "VOLATILE" || nullPolicy != udf.NullCallHandler ||
+		volatility != "VOLATILE" || nullPolicy != function.InProcessNullPolicy(language, body) ||
 		!strings.EqualFold(securityType, "DEFINER") ||
 		!strings.EqualFold(baseSecurityType, securityType) {
 		return sqlRevisionCatalogRow{}, false, udferr.Newf("UNSUPPORTED_ROUTINE_VERSION: %s function %d revision contract is not supported", label, functionID)

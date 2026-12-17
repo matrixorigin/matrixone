@@ -28,6 +28,16 @@ select sum(sl_add(a, 1)) from t;
 select sl_u(18446744073709551615);
 ➤ sl_u(18446744073709551615)[-5,64,0]  𝄀
 18446744073709551615
+create function sl_strict(a int) returns int language starlark as 'def main(a): return a + 1' returns null on null input;
+select a, sl_strict(a) from t order by a;
+➤ a[4,32,0]  ¦  sl_strict(a)[4,32,0]  𝄀
+null  ¦  null  𝄀
+1  ¦  2  𝄀
+2  ¦  3  𝄀
+3  ¦  4
+show create function sl_strict;
+➤ Function[12,0,0]  ¦  sql_mode[12,0,0]  ¦  Create Function[12,0,0]  ¦  character_set_client[12,0,0]  ¦  collation_connection[12,0,0]  ¦  Database Collation[12,0,0]  𝄀
+sl_strict  ¦  ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION,NO_ZERO_DATE,NO_ZERO_IN_DATE,ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,ENABLE_BOOL_SUMAVG  ¦  CREATE FUNCTION `sl_strict`(`a` int) RETURNS int LANGUAGE starlark AS 'def main(a): return a + 1' HANDLER 'main' RETURNS NULL ON NULL INPUT  ¦  utf8mb4  ¦  utf8mb4_0900_ai_ci  ¦  utf8mb4_0900_ai_ci
 select sl_add('7', 8), sl_half(3);
 ➤ sl_add(7, 8)[4,32,0]  ¦  sl_half(3)[8,53,31]  𝄀
 15  ¦  1.5
@@ -130,6 +140,7 @@ sl_none  ¦  starlark  𝄀
 sl_rep  ¦  starlark  𝄀
 sl_state  ¦  starlark  𝄀
 sl_str  ¦  starlark  𝄀
+sl_strict  ¦  starlark  𝄀
 sl_total  ¦  starlark  𝄀
 sl_tri  ¦  starlark  𝄀
 sl_u  ¦  starlark

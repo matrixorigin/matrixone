@@ -430,7 +430,7 @@ func routinePlanCatalogIdentityValidForLanguage(
 			fingerprint == expectedFingerprint &&
 			definitionSchema == int64(schemaVersion) &&
 			revisionABI == "" && revisionAdapter == "" && revisionSDK == "" &&
-			revisionNullPolicy == udf.NullCallHandler
+			revisionNullPolicy == function.InProcessNullPolicy(language, rawBody)
 	}
 	if language != udf.LanguagePython {
 		return false

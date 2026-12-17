@@ -2931,6 +2931,32 @@ var supportedStringBuiltIns = []FuncNew{
 		},
 	},
 
+	// function `__mo_native_udf`: the id a CREATE FUNCTION ... LANGUAGE C or
+	// LIB call carries; the executor runs the call's RoutineCall. No stored
+	// expression calls it any other way.
+	{
+		functionId: NATIVE_UDF,
+		class:      plan.Function_INTERNAL,
+		layout:     STANDARD_FUNCTION,
+		checkFn: func([]overload, []types.Type) checkResult {
+			return newCheckResultWithFailure(failedFunctionParametersWrong)
+		},
+		Overloads: []overload{
+			{
+				overloadId: 0,
+				volatile:   true,
+				retType: func(parameters []types.Type) types.Type {
+					return types.T_any.ToType()
+				},
+				newOp: func() executeLogicOfOverload {
+					return func([]*vector.Vector, vector.FunctionResultWrapper, *process.Process, int) error {
+						return moerr.NewInternalErrorNoCtx("a native function call has no routine")
+					}
+				},
+			},
+		},
+	},
+
 	// function `llm_chat`
 	{
 		functionId: LLM_CHAT,

@@ -45,6 +45,8 @@
 #ifndef _XCALL_SDK_H_
 #define _XCALL_SDK_H_
 
+/* A LANGUAGE C function compiles against this header too; its standard
+ * headers are the ones in jit/ beside it. */
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -277,7 +279,7 @@ static inline int64_t xc_bytes(const XCVector *v, int64_t i, const uint8_t **ptr
 }
 
 /* xc_check_input validates the shape of an input against length rows. */
-int32_t xc_check_input(const XCVector *v, int64_t length);
+XC_EXPORT int32_t xc_check_input(const XCVector *v, int64_t length);
 
 /* ---------------------------------------------------------------------------
  * Writing outputs. MatrixOne sets cls, typ and length before the call; the
@@ -287,7 +289,7 @@ int32_t xc_check_input(const XCVector *v, int64_t length);
 /* xc_out_begin makes room for length values in data, empties area, and
  * clears the null bitmap. Existing data is kept, so an aliased input can
  * still be read afterwards. */
-int32_t xc_out_begin(XCVector *out);
+XC_EXPORT int32_t xc_out_begin(XCVector *out);
 
 /* xc_out_fixed returns where row i's fixed-width value goes. */
 static inline void *xc_out_fixed(XCVector *out, int64_t i) {
@@ -295,13 +297,47 @@ static inline void *xc_out_fixed(XCVector *out, int64_t i) {
 }
 
 /* xc_out_set_null marks row i NULL. */
-int32_t xc_out_set_null(XCVector *out, int64_t i);
+XC_EXPORT int32_t xc_out_set_null(XCVector *out, int64_t i);
 
 /* xc_out_set_bytes writes row i of a varlena output. xc_out_begin restarts
  * the area at 0, so a kernel whose varlena output is also an input must read
  * every long (> 23 byte) value it still needs before writing any row. A
  * fixed-width in-place update (row i read, then row i written) is safe. */
-int32_t xc_out_set_bytes(XCVector *out, int64_t i, const uint8_t *p, uint64_t len);
+XC_EXPORT int32_t xc_out_set_bytes(XCVector *out, int64_t i, const uint8_t *p, uint64_t len);
+
+/* ---------------------------------------------------------------------------
+ * The JIT (LANGUAGE C, and SCALAR LANGUAGE LIB functions). libtcc is opened
+ * at first use from beside this library; without it these report
+ * XC_ERR_RUNTIME and every other entry point keeps working.
+ * ------------------------------------------------------------------------ */
+
+/* XCJitArgs are XCJit_Compile's scalar arguments, and its result. */
+typedef struct XCJitArgs {
+    uint64_t src_len;  /* bytes of src, its NUL excluded               */
+    uint64_t err_cap;  /* bytes in err, its NUL included               */
+    int32_t  nsyms;    /* names and addrs entries                      */
+    int32_t  reserved0;
+    void    *unit;     /* out: the compiled unit, for XCJit_Symbol/Free */
+} XCJitArgs;
+
+/* XCJit_Available returns XC_OK when the compiler can be used, otherwise
+ * XC_ERR_RUNTIME with the reason in err. */
+XC_EXPORT int32_t XCJit_Available(char *err, uint64_t err_cap);
+
+/* XCJit_Compile compiles src, NUL-terminated, in memory, after an implicit
+ * #include <xcall_c.h>. Its headers are xcall_include/ beside this library.
+ * names holds args->nsyms NUL-terminated names back to back and addrs their
+ * addresses: symbols the source may use besides the whitelisted ones that
+ * xcall_include/jit declares. On failure the compiler's messages are in
+ * err. */
+XC_EXPORT int32_t XCJit_Compile(const char *src, const char *names, const uint64_t *addrs,
+                                char *err, XCJitArgs *args);
+
+/* XCJit_Symbol returns the address of name in a compiled unit, or NULL. */
+XC_EXPORT void *XCJit_Symbol(void *unit, const char *name);
+
+/* XCJit_Free releases a compiled unit and its code. */
+XC_EXPORT void XCJit_Free(void *unit);
 
 #ifdef __cplusplus
 }

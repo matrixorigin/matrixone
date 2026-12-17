@@ -727,11 +727,21 @@ func (u *Udf) GetRetType() types.Type {
 	}
 	if u.Language == udf.LanguagePython {
 		if u.PythonReturnType == nil {
-			return types.Types[u.RetType].ToType()
+			return UdfTypeID(u.RetType).ToType()
 		}
 		return u.PythonReturnType.Type()
 	}
-	return types.Types[u.RetType].ToType()
+	return UdfTypeID(u.RetType).ToType()
+}
+
+// UdfTypeID is the type of a catalog argument or return type name. The
+// catalog names a vector type by its SQL name, vecf32 for one, which
+// types.Types does not hold.
+func UdfTypeID(name string) types.T {
+	if t, ok := types.ArrayTypeBySQLName(name); ok {
+		return t
+	}
+	return types.Types[name]
 }
 
 // isInProcess reports whether the routine runs in the CN under the

@@ -20,6 +20,11 @@ select a, b, sl_rep(b, a), sl_add(a, 10), sl_half(c), sl_flag(d, b) from t order
 select a from t where sl_add(a, a) > 3 order by a;
 select sum(sl_add(a, 1)) from t;
 select sl_u(18446744073709551615);
+-- RETURNS NULL ON NULL INPUT: a NULL row never reaches the handler (None + 1
+-- would fail) and is NULL.
+create function sl_strict(a int) returns int language starlark as 'def main(a): return a + 1' returns null on null input;
+select a, sl_strict(a) from t order by a;
+show create function sl_strict;
 
 -- Implicit casts to the declared argument types.
 select sl_add('7', 8), sl_half(3);

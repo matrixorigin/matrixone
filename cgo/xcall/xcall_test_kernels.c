@@ -230,3 +230,18 @@ XC_EXPORT int32_t XCall_test_wait_cancel(XCContext *ctx, XCVector *in, int32_t n
     xc_ctx_error(ctx, "never cancelled");
     return XC_ERR_TEST;
 }
+
+/* Per-row functions for SCALAR LANGUAGE LIB tests: a STRICT one, called on
+ * non-NULL rows only, and one that sees NULLs (each argument followed by
+ * its NULL flag; *r_null set returns NULL). */
+XC_EXPORT int64_t xc_test_add_i64(int64_t a, int64_t b) { return a + b; }
+
+XC_EXPORT int64_t xc_test_add_i64_nulls(int64_t a, bool a_null, int64_t b, bool b_null, bool *r_null) {
+    if (a_null && b_null) {
+        *r_null = true;
+        return 0;
+    }
+    return (a_null ? 0 : a) + (b_null ? 0 : b);
+}
+
+XC_EXPORT double xc_test_scale_f64(double x, float k) { return x * (double)k; }

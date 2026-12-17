@@ -72,6 +72,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/taskservice"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/udf"
+	nativeudf "github.com/matrixorigin/matrixone/pkg/udf/native"
 	pythonudf "github.com/matrixorigin/matrixone/pkg/udf/python"
 	"github.com/matrixorigin/matrixone/pkg/util/fault"
 	"github.com/matrixorigin/matrixone/pkg/util/metric/mometric"
@@ -12793,9 +12794,9 @@ func newScriptFunctionBody(ctx context.Context, cf *tree.CreateFunction, languag
 	if err != nil {
 		return "", err
 	}
+	var retType types.Type
 	if returns == nil {
-		retType, err := plan2.GetFunctionTypeFromAst(cf.ReturnType.SingleType())
-		if err != nil {
+		if retType, err = plan2.GetFunctionTypeFromAst(cf.ReturnType.SingleType()); err != nil {
 			return "", err
 		}
 		if err := function.CheckScriptSignature(language, argTypes, retType); err != nil {
@@ -12808,7 +12809,21 @@ func newScriptFunctionBody(ctx context.Context, cf *tree.CreateFunction, languag
 			}
 		}
 	}
-	return function.NewScriptRoutineBody(ctx, language, cf.Handler, cf.Body, cf.Mode, argNames, argTypes, returns)
+	return function.NewScriptRoutineBody(ctx, language, cf.Handler, cf.Body, cf.Mode, cf.NullPolicy, argNames, argTypes, retType, returns)
+}
+
+// checkNativeFunctionCreator refuses a C or LIB function to anyone but the
+// sys account's root or a user acting as its moadmin: native code runs in the
+// CN's address space, with access to every account's data.
+func checkNativeFunctionCreator(tenant *TenantInfo, language string) error {
+	if err := nativeudf.Enabled(); err != nil {
+		return err
+	}
+	if tenant == nil || !tenant.IsSysTenant() || (tenant.GetUser() != rootName && !tenant.IsMoAdminRole()) {
+		return moerr.NewInternalErrorNoCtxf("do not have privilege to execute the statement: LANGUAGE %s functions are created by the sys account's root or moadmin only",
+			function.ScriptLanguageLabel(language))
+	}
+	return nil
 }
 
 // multiReturnValues is the values of a RETURNS (t1, ..., tN) declaration, nil
@@ -12855,6 +12870,11 @@ func InitFunction(ses *Session, execCtx *ExecCtx, tenant *TenantInfo, cf *tree.C
 	var pythonReturns function.PythonRoutineBody
 	if isPython {
 		if err := ensurePythonUdfRuntimeReady(execCtx.reqCtx, ses); err != nil {
+			return err
+		}
+	}
+	if function.IsNativeLanguage(scriptLanguage) {
+		if err := checkNativeFunctionCreator(tenant, scriptLanguage); err != nil {
 			return err
 		}
 	}
@@ -13896,7 +13916,7 @@ func insertSQLRevision(ctx context.Context, bh BackgroundExec, definition userDe
 		%d, %d, %d, "%s", "%s", "%s", "%s", "%s", "%s", %d, "", "", "", "", "", "%s", "VOLATILE", "%s", "%s", "DEFINER");`,
 		functionID, revision, namespace, quote(definition.name), quote(definition.args),
 		quote(definition.argTypes), quote(definition.retType), quote(definition.body), quote(definition.lang),
-		schemaVersion, quote(udf.NullCallHandler), quote(fingerprint), created,
+		schemaVersion, quote(function.InProcessNullPolicy(language, definition.body)), quote(fingerprint), created,
 	)
 	return bh.Exec(ctx, sql)
 }

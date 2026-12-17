@@ -452,3 +452,13 @@ func TestLegacyPythonCheckerRejectsMissingMetadata(t *testing.T) {
 	require.Equal(t, failedFunctionParametersWrong, checkPythonUdf(nil, nil).status)
 	require.Equal(t, failedFunctionParametersWrong, checkPythonUdf(nil, []types.Type{types.T_blob.ToType()}).status)
 }
+
+func TestUdfTypeIDResolvesVectorNames(t *testing.T) {
+	require.Equal(t, types.T_array_float32, UdfTypeID("vecf32"))
+	require.Equal(t, types.T_array_float64, UdfTypeID("vecf64"))
+	require.Equal(t, types.T_int64, UdfTypeID("bigint"))
+	ok, _ := UdfArgTypeMatch([]types.Type{types.New(types.T_array_float32, 3, 0)}, []types.T{UdfTypeID("vecf32")})
+	require.True(t, ok)
+	u := &Udf{Language: udf.LanguageC, RetType: "vecf64"}
+	require.Equal(t, types.T_array_float64, u.GetRetType().Oid)
+}

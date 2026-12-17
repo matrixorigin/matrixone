@@ -256,8 +256,8 @@ func TestStarlarkFunctionLanguage(t *testing.T) {
 	defer imported.Free()
 	require.Error(t, imported.(*tree.CreateFunction).Valid())
 
-	// MODE VECTOR calls the handler once per batch; a NULL policy is
-	// Python's.
+	// MODE VECTOR calls the handler once per batch; RETURNS NULL ON NULL
+	// INPUT skips the rows with a NULL argument.
 	vectorMode, err := ParseOne(context.Background(),
 		"create function sl (x int) returns int language starlark as 'def main(n, x): return x' mode vector", 1)
 	require.NoError(t, err)
@@ -271,7 +271,8 @@ func TestStarlarkFunctionLanguage(t *testing.T) {
 		"create function sl (x int) returns int language starlark as 'def main(x): return x' returns null on null input", 1)
 	require.NoError(t, err)
 	defer options.Free()
-	require.ErrorContains(t, options.(*tree.CreateFunction).Valid(), "require LANGUAGE PYTHON")
+	require.NoError(t, options.(*tree.CreateFunction).Valid())
+	require.Equal(t, "RETURNS_NULL_ON_NULL_INPUT", options.(*tree.CreateFunction).NullPolicy)
 
 	// A quoted language other than starlark still reaches Valid's check.
 	other, err := ParseOne(context.Background(),
@@ -298,7 +299,6 @@ func TestJqFunctionLanguage(t *testing.T) {
 	for _, bad := range []string{
 		"create function jf (x int) returns int language jq as '.' handler 'main'",
 		"create function jf (x int) returns int language jq import 'lib.jq'",
-		"create function jf (x int) returns int language jq as '.' returns null on null input",
 	} {
 		stmt, err := ParseOne(context.Background(), bad, 1)
 		require.NoError(t, err, bad)
@@ -312,6 +312,36 @@ func TestJqFunctionLanguage(t *testing.T) {
 	defer vectorMode.Free()
 	require.NoError(t, vectorMode.(*tree.CreateFunction).Valid())
 	require.Equal(t, "VECTOR", vectorMode.(*tree.CreateFunction).Mode)
+
+	strict, err := ParseOne(context.Background(),
+		"create function jf (x int) returns int language jq as '.' returns null on null input", 1)
+	require.NoError(t, err)
+	defer strict.Free()
+	require.NoError(t, strict.(*tree.CreateFunction).Valid())
+}
+
+// TestNativeFunctionLanguage: LANGUAGE C and LIB take AS and a HANDLER, a
+// MODE and a NULL policy, in MO's form.
+func TestNativeFunctionLanguage(t *testing.T) {
+	for _, sql := range []string{
+		"create function f (a bigint, b bigint) returns bigint language lib as 'udf/add.so' handler 'add_two_ints' returns null on null input",
+		"create function f (a bigint, b bigint) returns bigint language c as 'int64_t f(int64_t a, int64_t b) { return a + b; }' handler 'f' mode vector",
+		"create function f (a bigint) returns bigint language 'C' as 'x' handler 'f' mode scalar called on null input",
+	} {
+		stmt, err := ParseOne(context.Background(), sql, 1)
+		require.NoError(t, err, sql)
+		require.NoError(t, stmt.(*tree.CreateFunction).Valid(), sql)
+		stmt.Free()
+	}
+	for _, bad := range []string{
+		"create function f (a bigint) returns bigint language c as 'x'",
+		"create function f (a bigint) returns bigint language lib import 'x.so' handler 'f'",
+	} {
+		stmt, err := ParseOne(context.Background(), bad, 1)
+		require.NoError(t, err, bad)
+		require.Error(t, stmt.(*tree.CreateFunction).Valid(), bad)
+		stmt.Free()
+	}
 }
 
 func TestPythonOptionKeywordsPreserveBareIdentifiers(t *testing.T) {

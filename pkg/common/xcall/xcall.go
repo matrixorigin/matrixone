@@ -13,7 +13,7 @@
 // limitations under the License.
 
 // Package xcall loads the XCall SDK (xcall_sdk.so) with purego and calls its
-// kernels over vectors. The interface is cgo/xcall/xcall_sdk.h; the design is
+// kernels over vectors. The interface is cgo/xcall/xcall_include/xcall_sdk.h; the design is
 // docs/sql/xcall-sdk.md.
 package xcall
 
@@ -36,6 +36,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
+	"github.com/matrixorigin/matrixone/pkg/util/toml"
 )
 
 // ABIVersion is XC_ABI_VERSION of the header this package was written for.
@@ -321,6 +322,18 @@ type Config struct {
 	// SDKPath is the SDK library. Empty means lib/xcall_sdk.so (.dylib on
 	// macOS) in the directory of the running binary.
 	SDKPath string `toml:"sdk-path"`
+	// CUDF turns LANGUAGE C and LANGUAGE LIB functions on or off; on by
+	// default.
+	CUDF *bool `toml:"c-udf"`
+	// CLibDir is the directory LANGUAGE LIB paths are relative to; empty
+	// means LANGUAGE LIB cannot load a library.
+	CLibDir string `toml:"c-lib-dir"`
+	// JitCacheIdle is how long a compiled unit nothing uses is kept; 10
+	// minutes by default.
+	JitCacheIdle toml.Duration `toml:"jit-cache-idle"`
+	// JitCacheMaxUnits bounds the compiled units kept while unused; 1024 by
+	// default.
+	JitCacheMaxUnits int `toml:"jit-cache-max-units"`
 }
 
 // LibName is the SDK's file name on this platform.
@@ -344,6 +357,8 @@ type sdkFuncs struct {
 	strError uintptr
 	ctxNew   uintptr
 	ctxFree  uintptr
+	// The JIT (xcall_jit.c): XCJit_Available, _Compile, _Symbol, _Free.
+	jitAvailable, jitCompile, jitSymbol, jitFree uintptr
 	// usearchSearch is XCUsearch_FilteredSearch, or 0 for an SDK built
 	// without it.
 	usearchSearch uintptr
@@ -361,7 +376,11 @@ type sdkFuncs struct {
 // where the images install it. A test binary tries the source tree's SDK
 // last.
 func LoadAtStartup(cfg Config) {
-	startupOnce.Do(func() { loadAtStartup(cfg) })
+	startupOnce.Do(func() {
+		settings := cfg.udfSettings()
+		udfSettings.CompareAndSwap(nil, &settings)
+		loadAtStartup(cfg)
+	})
 }
 
 // startupOnce makes LoadAtStartup run once per process: a launch config
@@ -455,6 +474,19 @@ func Load(path string) (err error) {
 	}
 	if f.ctxFree, err = sym("XCall_CtxFree"); err != nil {
 		return err
+	}
+	for _, j := range []struct {
+		name string
+		p    *uintptr
+	}{
+		{"XCJit_Available", &f.jitAvailable},
+		{"XCJit_Compile", &f.jitCompile},
+		{"XCJit_Symbol", &f.jitSymbol},
+		{"XCJit_Free", &f.jitFree},
+	} {
+		if *j.p, err = sym(j.name); err != nil {
+			return err
+		}
 	}
 	if p, err := purego.Dlsym(h, "XCUsearch_FilteredSearch"); err == nil {
 		f.usearchSearch = p
@@ -660,9 +692,11 @@ func NewNative(fn Func) *Native {
 }
 
 // SetFunc makes n an instance of fn. An open instance of another function is
-// closed first; output buffers are kept.
+// closed first; output buffers are kept. A function of the same name and
+// hooks is the same function at another entry point (a JIT wrapper compiled
+// for other input classes): its open instance is kept.
 func (n *Native) SetFunc(fn Func) {
-	if n.ctx != 0 && n.fn.fn != fn.fn {
+	if n.ctx != 0 && (n.fn.name != fn.name || n.fn.init != fn.init || n.fn.free != fn.free) {
 		n.close()
 	}
 	n.fn = fn

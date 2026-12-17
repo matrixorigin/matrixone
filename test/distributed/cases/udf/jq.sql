@@ -108,7 +108,13 @@ create function jq_vec_short(id int) returns int language jq as '$id[:1]' mode v
 select jq_vec_short(id) from t;
 create function jq_vec_many(id int) returns int language jq as '$id[]' mode vector;
 select jq_vec_many(id) from t;
-create function jq_vec_null(id int) returns int language jq as '. as $r | 1' mode vector returns null on null input;
+-- RETURNS NULL ON NULL INPUT: NULL rows never reach the program (null * 2
+-- would fail), and their result is NULL.
+create function jq_vec_null(id int) returns int language jq as '$id | map(. * 2)' mode vector returns null on null input;
+select id, jq_vec_null(nullif(id, 2)) from t order by id;
+create function jq_strict(id int) returns int language jq as '$id * 2' returns null on null input;
+select id, jq_strict(nullif(id, 3)) from t order by id;
+show create function jq_strict;
 -- As in MySQL, a partition expression calls built-in functions only.
 create table jq_part(id int) partition by hash(jq_add(id, 1)) partitions 2;
 

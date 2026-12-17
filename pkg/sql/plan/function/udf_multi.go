@@ -23,6 +23,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/udf"
 	jqudf "github.com/matrixorigin/matrixone/pkg/udf/jq"
+	nativeudf "github.com/matrixorigin/matrixone/pkg/udf/native"
 	starlarkudf "github.com/matrixorigin/matrixone/pkg/udf/starlark"
 	"github.com/matrixorigin/matrixone/pkg/udf/udferr"
 	"github.com/matrixorigin/matrixone/pkg/util/json"
@@ -90,6 +91,12 @@ func (u *Udf) ReturnValues() ([]ReturnValue, error) {
 		values = body.Returns
 	case udf.LanguageJq:
 		body, err := jqudf.DecodeBody(u.Body)
+		if err != nil {
+			return nil, err
+		}
+		values = body.Returns
+	case udf.LanguageC, udf.LanguageLib:
+		body, err := nativeudf.DecodeBody(strings.ToLower(u.Language), u.Body)
 		if err != nil {
 			return nil, err
 		}

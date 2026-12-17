@@ -70,6 +70,29 @@ type Callable interface {
 	RetainedBytes() uint64
 }
 
+// Hints are how the evaluator may run the calls of a definition.
+type Hints struct {
+	// NullRows: the calls of a RETURNS NULL ON NULL INPUT definition answer
+	// NULL for a row with a NULL argument themselves, so the evaluator passes
+	// those rows on instead of taking them out first.
+	NullRows bool
+	// Output: the definition's callables are Outputters.
+	Output bool
+}
+
+// Hinted is a Runtime with Hints for some definitions; a runtime without
+// them has none.
+type Hinted interface {
+	Hints(def Definition) Hints
+}
+
+// Outputter is a Callable whose single result can be read without a copy.
+type Outputter interface {
+	// Output evaluates rows rows and returns the result: a read-only vector,
+	// valid until the next Call, Output, Reset or Free.
+	Output(ctx context.Context, in []*vector.Vector, rows int) (*vector.Vector, error)
+}
+
 // runtimes is written only by Register, from package init functions.
 var runtimes = map[string]Runtime{}
 

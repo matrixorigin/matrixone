@@ -105,14 +105,14 @@ func TestCheckJqSignature(t *testing.T) {
 func TestNewJqScriptBody(t *testing.T) {
 	ctx := context.Background()
 	i64 := types.T_int64.ToType()
-	_, err := NewScriptRoutineBody(ctx, udf.LanguageJq, "", "$a + $b + .[0]", "", []string{"a", "b"}, []types.Type{i64, i64}, nil)
+	_, err := NewScriptRoutineBody(ctx, udf.LanguageJq, "", "$a + $b + .[0]", "", "", []string{"a", "b"}, []types.Type{i64, i64}, i64, nil)
 	require.NoError(t, err)
 	// $c is not declared.
-	_, err = NewScriptRoutineBody(ctx, udf.LanguageJq, "", ". + $c", "", []string{"a", "b"}, []types.Type{i64, i64}, nil)
+	_, err = NewScriptRoutineBody(ctx, udf.LanguageJq, "", ". + $c", "", "", []string{"a", "b"}, []types.Type{i64, i64}, i64, nil)
 	require.Error(t, err)
-	_, err = NewScriptRoutineBody(ctx, udf.LanguageJq, "", ". +", "", []string{"a"}, []types.Type{i64}, nil)
+	_, err = NewScriptRoutineBody(ctx, udf.LanguageJq, "", ". +", "", "", []string{"a"}, []types.Type{i64}, i64, nil)
 	require.Error(t, err)
-	_, err = NewScriptRoutineBody(ctx, udf.LanguageJq, "main", ".", "", []string{"a"}, []types.Type{i64}, nil)
+	_, err = NewScriptRoutineBody(ctx, udf.LanguageJq, "main", ".", "", "", []string{"a"}, []types.Type{i64}, i64, nil)
 	require.Error(t, err)
 }
 

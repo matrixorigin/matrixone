@@ -15,9 +15,11 @@
 package function
 
 import (
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/udf"
 	"github.com/matrixorigin/matrixone/pkg/udf/udferr"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/matrixorigin/matrixone/pkg/xcall/registry"
@@ -98,6 +100,23 @@ func (s *scriptCall) free() error {
 	return nil
 }
 
+// output evaluates every row and returns the callable's own result, for a
+// runtime whose Hints say Output.
+func (s *scriptCall) output(params []*vector.Vector, proc *process.Process, length int) (*vector.Vector, error) {
+	if s.callable == nil {
+		callable, err := s.runtime.Bind(proc.Ctx, s.def)
+		if err != nil {
+			return nil, err
+		}
+		s.callable = callable
+	}
+	o, ok := s.callable.(registry.Outputter)
+	if !ok {
+		return nil, moerr.NewInternalErrorNoCtxf("%s routine call has no output", ScriptLanguageLabel(s.def.Language))
+	}
+	return o.Output(proc.Ctx, params, length)
+}
+
 func (s *scriptCall) retainedBytes() uint64 {
 	if s.callable == nil {
 		return 0
@@ -105,18 +124,46 @@ func (s *scriptCall) retainedBytes() uint64 {
 	return s.callable.RetainedBytes()
 }
 
-// scriptExecution is the execution of the script routine call f.
+// StrictRoutineCall reports whether f calls a RETURNS NULL ON NULL INPUT
+// routine.
+func StrictRoutineCall(f *plan.Function) bool {
+	return f.GetRoutineCall().GetNullPolicy() == udf.NullReturnNull
+}
+
+// hints are the runtime's hints for the call's definition, if it has any.
+func (s *scriptCall) hints() registry.Hints {
+	if h, ok := s.runtime.(registry.Hinted); ok {
+		return h.Hints(s.def)
+	}
+	return registry.Hints{}
+}
+
+// scriptExecution is the execution of the script routine call f. A STRICT
+// call is not given the rows with a NULL argument unless its runtime answers
+// them itself.
 func scriptExecution(f *plan.Function) (Execution, error) {
+	var e Execution
+	var hints registry.Hints
 	if f.ValueIndex == 0 {
 		s, err := newScriptCall(f)
 		if err != nil {
 			return Execution{}, err
 		}
-		return Execution{Eval: s.eval, Reset: s.reset, Free: s.free, Retained: s.retainedBytes}, nil
+		hints = s.hints()
+		e = Execution{Eval: s.eval, Reset: s.reset, Free: s.free, Retained: s.retainedBytes}
+		if hints.Output {
+			e.Output = s.output
+		}
+	} else {
+		v, err := scriptValueCall(f, nil)
+		if err != nil {
+			return Execution{}, err
+		}
+		hints = v.script.hints()
+		e = Execution{Eval: v.Eval, Reset: v.Reset, Free: v.Free, Retained: v.retainedBytes}
 	}
-	v, err := scriptValueCall(f, nil)
-	if err != nil {
-		return Execution{}, err
+	if StrictRoutineCall(f) {
+		e.Strict, e.SkipNullRows = true, !hints.NullRows
 	}
-	return Execution{Eval: v.Eval, Reset: v.Reset, Free: v.Free, Retained: v.retainedBytes}, nil
+	return e, nil
 }

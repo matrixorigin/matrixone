@@ -27,6 +27,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/udf"
 	jqudf "github.com/matrixorigin/matrixone/pkg/udf/jq"
+	nativeudf "github.com/matrixorigin/matrixone/pkg/udf/native"
 	starlarkudf "github.com/matrixorigin/matrixone/pkg/udf/starlark"
 	"github.com/matrixorigin/matrixone/pkg/util/json"
 )
@@ -139,14 +140,21 @@ func ShowCreateFunctionSQL(ctx context.Context, row FunctionCatalogRow) (string,
 			return "", err
 		}
 		values, source = body.Returns, body.Source
-		options = " HANDLER " + quote(body.Handler) + scriptModeOption(body.Mode)
+		options = " HANDLER " + quote(body.Handler) + scriptModeOption(body.Mode) + scriptNullOption(body.NullPolicy)
 	case udf.LanguageJq:
 		body, err := jqudf.DecodeBody(row.Body)
 		if err != nil {
 			return "", err
 		}
 		values, source = body.Returns, body.Source
-		options = scriptModeOption(body.Mode)
+		options = scriptModeOption(body.Mode) + scriptNullOption(body.NullPolicy)
+	case udf.LanguageC, udf.LanguageLib:
+		body, err := nativeudf.DecodeBody(language, row.Body)
+		if err != nil {
+			return "", err
+		}
+		values, source = body.Returns, body.Source
+		options = " HANDLER " + quote(body.Handler) + scriptModeOption(body.Mode) + scriptNullOption(body.NullPolicy)
 	default:
 		return "", moerr.NewNotSupportedf(ctx, "SHOW CREATE FUNCTION of a %s function", row.Language)
 	}
@@ -175,6 +183,15 @@ func scriptModeOption(mode string) string {
 		return ""
 	}
 	return " MODE " + mode
+}
+
+// scriptNullOption is the NULL policy option of a script function: none for
+// CALLED ON NULL INPUT, the default.
+func scriptNullOption(policy string) string {
+	if policy == "" {
+		return ""
+	}
+	return " " + strings.ReplaceAll(policy, "_", " ")
 }
 
 // ShowCreateProcedureSQL rebuilds the CREATE PROCEDURE statement of a catalog

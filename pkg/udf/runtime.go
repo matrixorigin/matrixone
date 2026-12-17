@@ -46,8 +46,13 @@ const (
 	LanguageAggregate = "aggregate"
 	// LanguageCallback is the language of a callback table function's row,
 	// RETURNS TABLE (...) (NEXTFUNC = ...).
-	LanguageCallback     = "callback"
-	LanguageJq           = "jq"
+	LanguageCallback = "callback"
+	LanguageJq       = "jq"
+	// LanguageC is C source the CN compiles (libtcc); LanguageLib a function
+	// of a shared library under [xcall] c-lib-dir. Both run on the native
+	// runtime (pkg/udf/native).
+	LanguageC            = "c"
+	LanguageLib          = "lib"
 	PythonABIContract    = "PYTHON_ARROW"
 	PythonAdapterVersion = "2026-09"
 	PythonSDKVersion     = "1.0"
@@ -66,6 +71,8 @@ const (
 	AggregateDefinitionSchemaVersion = 1
 	CallbackDefinitionSchemaVersion  = 1
 	JqDefinitionSchemaVersion        = 1
+	CDefinitionSchemaVersion         = 1
+	LibDefinitionSchemaVersion       = 1
 	RoutinePlanContractVersion       = 1
 	PythonDefinitionSchemaVersion    = 1
 	// Kept as a source-compatible alias for the Python adapter while the
@@ -86,8 +93,9 @@ const (
 // InProcessDefinitionSchemaVersion reports whether a language runs inside
 // the CN and publishes its revisions under the in-process contract: no
 // artifact, ABI or environment digest, DEFINER security, VOLATILE and
-// CALLED_ON_NULL_INPUT. SQL, Starlark and jq share that contract; each has
-// its own definition schema and fingerprint. ok is false for every other
+// CALLED_ON_NULL_INPUT unless its body says RETURNS_NULL_ON_NULL_INPUT. SQL,
+// Starlark, jq, C and LIB share that contract; each has its own definition
+// schema and fingerprint. ok is false for every other
 // language, including Python, which has an external-runtime contract.
 func InProcessDefinitionSchemaVersion(language string) (version int, ok bool) {
 	switch language {
@@ -97,6 +105,10 @@ func InProcessDefinitionSchemaVersion(language string) (version int, ok bool) {
 		return StarlarkDefinitionSchemaVersion, true
 	case LanguageJq:
 		return JqDefinitionSchemaVersion, true
+	case LanguageC:
+		return CDefinitionSchemaVersion, true
+	case LanguageLib:
+		return LibDefinitionSchemaVersion, true
 	case LanguageAggregate:
 		return AggregateDefinitionSchemaVersion, true
 	case LanguageCallback:

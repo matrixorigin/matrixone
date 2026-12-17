@@ -172,8 +172,23 @@ invalid input: jq function returned 1 results for 4 rows
 create function jq_vec_many(id int) returns int language jq as '$id[]' mode vector;
 select jq_vec_many(id) from t;
 invalid input: jq function returned more than one value; wrap the program in [...] to return an array
-create function jq_vec_null(id int) returns int language jq as '. as $r | 1' mode vector returns null on null input;
-invalid input: Python function options require LANGUAGE PYTHON
+create function jq_vec_null(id int) returns int language jq as '$id | map(. * 2)' mode vector returns null on null input;
+select id, jq_vec_null(nullif(id, 2)) from t order by id;
+➤ id[4,32,0]  ¦  jq_vec_null(nullif(id, 2))[4,32,0]  𝄀
+1  ¦  2  𝄀
+2  ¦  null  𝄀
+3  ¦  6  𝄀
+4  ¦  8
+create function jq_strict(id int) returns int language jq as '$id * 2' returns null on null input;
+select id, jq_strict(nullif(id, 3)) from t order by id;
+➤ id[4,32,0]  ¦  jq_strict(nullif(id, 3))[4,32,0]  𝄀
+1  ¦  2  𝄀
+2  ¦  4  𝄀
+3  ¦  null  𝄀
+4  ¦  8
+show create function jq_strict;
+➤ Function[12,0,0]  ¦  sql_mode[12,0,0]  ¦  Create Function[12,0,0]  ¦  character_set_client[12,0,0]  ¦  collation_connection[12,0,0]  ¦  Database Collation[12,0,0]  𝄀
+jq_strict  ¦  ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION,NO_ZERO_DATE,NO_ZERO_IN_DATE,ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,ENABLE_BOOL_SUMAVG  ¦  CREATE FUNCTION `jq_strict`(`id` int) RETURNS int LANGUAGE jq AS '$id * 2' RETURNS NULL ON NULL INPUT  ¦  utf8mb4  ¦  utf8mb4_0900_ai_ci  ¦  utf8mb4_0900_ai_ci
 create table jq_part(id int) partition by hash(jq_add(id, 1)) partitions 2;
 This partition function is not allowed
 drop function jq_add(int, int);

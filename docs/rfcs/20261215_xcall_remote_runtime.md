@@ -709,17 +709,23 @@ work that `SCALAR` repeats per row.
 ```sql
 -- LIB, SCALAR: a per-row function in a shared library.
 CREATE FUNCTION add_two_ints(a bigint, b bigint) RETURNS bigint
-AS 'udf/add_nums.so', 'add_two_ints' LANGUAGE LIB STRICT;
+LANGUAGE LIB AS 'udf/add_nums.so' HANDLER 'add_two_ints'
+RETURNS NULL ON NULL INPUT;
 
 -- LIB, VECTOR: an XCall function in a shared library.
-CREATE FUNCTION embed_dist(a vecf32(128), b vecf32(128)) RETURNS float
-AS 'udf/embed.so', 'embed_dist' LANGUAGE LIB MODE vector;
+CREATE FUNCTION label(a bigint) RETURNS varchar(16)
+LANGUAGE LIB AS 'udf/labels.so' HANDLER 'label' MODE VECTOR;
 
 -- C, SCALAR: source compiled in the CN by libtcc.
 CREATE FUNCTION add_two_ints(a bigint, b bigint) RETURNS bigint
-AS 'int64_t add_two_ints(int64_t a, int64_t b) { return a + b; }', 'add_two_ints'
-LANGUAGE C STRICT;
+LANGUAGE C AS 'int64_t add_two_ints(int64_t a, int64_t b) { return a + b; }'
+HANDLER 'add_two_ints' RETURNS NULL ON NULL INPUT;
 ```
+
+The syntax is MO's own form of `CREATE FUNCTION`, as for Python, Starlark and
+jq: `LANGUAGE`, `AS` (the source, or the library path), `HANDLER`, then the
+optional `MODE SCALAR | VECTOR` and `CALLED ON NULL INPUT | RETURNS NULL ON
+NULL INPUT`.
 
 Both are languages of the native runtime kind. MO always calls them batch by
 batch, through the XCall ABI; the mode says whether the user's function is
@@ -804,19 +810,29 @@ void    <handler>_free(XCContext *ctx);
   ships with mo-service, so there is no other caller.
 
 **`SCALAR`.** The handler is a per-row C function on fixed-width types, and
-MO generates an XCall wrapper for it with libtcc (9.3):
+MO generates an XCall wrapper for it with libtcc (9.3). Like every UDF, it
+sees NULLs unless it is declared `RETURNS NULL ON NULL INPUT`; the NULLs reach
+it as flags, the way Python's per-row handler gets `None` and its `VECTOR`
+handler a validity bitmap:
 
 ```c
-int64_t add_two_ints(int64_t a, int64_t b);   /* called once per row */
+/* CALLED ON NULL INPUT (the default): each argument is followed by its NULL
+ * flag, a NULL argument's value is 0, and setting *r_null returns NULL */
+int64_t add_two_ints(int64_t a, bool a_null, int64_t b, bool b_null, bool *r_null);
+
+/* RETURNS NULL ON NULL INPUT: values only; a row with a NULL argument is NULL
+ * and never reaches the handler */
+int64_t add_two_ints(int64_t a, int64_t b);
 ```
 
 `SCALAR` functions take and return `bool`, `int8`-`int64`, `uint8`-`uint64`,
 `float32` and `float64`, as `bool`, `int8_t`-`int64_t`, `uint8_t`-`uint64_t`,
-`float` and `double`; they return one value, must be `STRICT` (the wrapper
-skips rows with a NULL argument and marks the result NULL; nothing is
-copied) and cannot report errors. Anything else (strings, vectors, NULL
-handling of its own, several return values, errors, state across calls) is
-written as a `VECTOR` function.
+`float` and `double`, at most 32 arguments; they return one value and cannot
+report errors. Anything else (strings, several return values, errors, state
+across calls) is written as a `VECTOR` function, which reads the NULLs of its
+inputs with `xc_is_null` and sets the result's with `xc_out_set_null`. A
+`VECTOR` function declared `RETURNS NULL ON NULL INPUT` is given only the rows
+without a NULL argument, as a `VECTOR` Python function is.
 
 `CREATE FUNCTION` checks the mode against the handler: for `LIB`, that the
 symbol and, for `VECTOR`, its optional hooks resolve; for `C`, that the
@@ -847,44 +863,72 @@ the `_xc` kernel of the same work (Testing).
 ### 9.3 The JIT (`C`, and `SCALAR` `LIB`)
 
 libtcc is the compiler. It is LGPL, so it is not linked into MO: it is built
-from a pinned TinyCC commit in `thirdparties`, staged as `lib/libtcc.so` with
-its `libtcc1.a` and headers, and opened at run time by the SDK.
+from a pinned TinyCC commit in `thirdparties` (`tinycc-6b8bc7fc.tar.gz`,
+checked by SHA-256), installed as `thirdparties/install/lib/libtcc.so`
+(`libtcc.dylib` on macOS), staged beside `xcall_sdk.so`, and opened at first
+use by the SDK through its run path. Nothing else of TinyCC ships.
 
-The SDK gets a small JIT shim, so Go reaches libtcc through the same C-call
-path as every other XCall function:
+The SDK gets a small JIT shim (`cgo/xcall/xcall_jit.c`), so Go reaches libtcc
+through the same C-call path as every other XCall function:
 
 ```c
-int32_t XCJit_Compile(const char *src, uint64_t len,
-                      const char *const *names, void *const *addrs, int32_t nsyms,
-                      const char *entry, XCJitUnit *unit);  /* unit: handle, entry, error text */
-void    XCJit_Free(XCJitUnit *unit);
+typedef struct XCJitArgs {
+    uint64_t src_len, err_cap;
+    int32_t  nsyms, reserved0;
+    void    *unit;                  /* out */
+} XCJitArgs;
+int32_t XCJit_Available(char *err, uint64_t err_cap);
+int32_t XCJit_Compile(const char *src, const char *names /* NUL-separated */,
+                      const uint64_t *addrs, char *err, XCJitArgs *args);
+void   *XCJit_Symbol(void *unit, const char *name);
+void    XCJit_Free(void *unit);
 ```
 
-`XCJit_Compile` creates a TCC state, adds a preamble, adds `nsyms` symbols by
-address (`tcc_add_symbol`), compiles the source in memory, relocates it and
-returns the entry point; compile errors are collected by a C error callback
-in the shim and returned as text, so Go needs no callback. libtcc's global
-state is serialised by a lock in the shim.
+`XCJit_Compile` creates a TCC state, compiles the source in memory with
+`-nostdlib -nostdinc` after an implicit `#include <xcall_c.h>`, adds the
+whitelisted functions and `nsyms` more by address (`tcc_add_symbol`), and relocates it; compile errors are
+collected by a C error callback in the shim and returned as text, so Go needs
+no callback. libtcc's global state is serialised by a lock in the shim. Go
+passes names and addresses, never Go pointers inside C memory.
 
-- **Preamble**: `stdint.h`/`stdbool.h`, `XCVector`, `XCType`,
-  `XCContext` and the `static inline` readers of `xcall_sdk.h`. The
-  output and error helpers (`xc_out_begin`, `xc_out_set_null`,
-  `xc_out_set_bytes`, `xc_ctx_error`) are exported from the SDK and added by
-  address, so JIT code allocates outputs exactly as `XCall_FreeVec` expects.
-  The same header is what a `LIB` author compiles against.
+- **Headers**: shipped as files beside the SDK, `xcall_include/`
+  (`cgo/xcall/xcall_include/` in the source tree, `lib/xcall_include/` after
+  `make build`, `/usr/local/lib/xcall_include/` in the images), found by the
+  shim from its own path (`dladdr`). It holds `xcall_sdk.h` and
+  `xcall_types.h`, and in `jit/` the standard headers of a C function:
+  `<stdint.h>`, `<stdbool.h>`, `<stddef.h>`, `<limits.h>`, and `<string.h>`,
+  `<stdlib.h>` and `<math.h>` declaring exactly the libc and libm functions
+  JIT code may call (`memcpy`, `memset`, `strlen`, `malloc`/`free`, the math
+  functions); `xcall_c.h` includes them all and is included implicitly, so a
+  source needs no `#include` and may still write one. Without the directory
+  the JIT reports itself unavailable. JIT code sees no file of the host:
+  every function it calls is
+  added by address, including the four unsigned 64-bit conversion helpers
+  tcc's x86_64 code generator calls, which the shim defines, so no
+  `libtcc1.a` is needed. The output and error helpers (`xc_out_begin`,
+  `xc_out_set_null`, `xc_out_set_bytes`, `xc_ctx_error`, `xc_check_input`) are
+  exported from the SDK and added by address, so JIT code allocates outputs
+  exactly as `XCall_FreeVec` expects. The same header is what a `LIB` author
+  compiles against; a `VECTOR` library that uses the helpers links
+  `xcall_sdk.so`, which the process has already loaded.
 - **C source**: the user's source and, for a `SCALAR` handler, the generated
   wrapper are compiled as one unit. A `VECTOR` handler and its hooks are
   looked up in the compiled unit by name.
 - **`SCALAR` LIB**: only the wrapper is compiled; the handler is added as a
   symbol at its `Dlsym` address. A `VECTOR` LIB function needs no compile.
-- **The wrapper** reads each argument, calls the handler per row and writes the
-  result. It is specialised by the classes of its inputs: a CONST argument is
-  read once, outside the loop; a DICT argument is read through its codes. One
-  variant is compiled per class pattern seen, on demand, so the loop has no
-  class branch per row. STRICT: when no argument has a NULL (its bitmap is
-  empty), the loop has no NULL test; otherwise the wrapper ORs the
-  arguments' NULL bitmaps a word at a time, skips the rows set there and
-  marks them NULL in the result.
+- **The wrapper** checks each input (`xc_check_input`), reads each argument,
+  calls the handler per row and writes the result. It is specialised by the
+  classes of its inputs and the NULL policy: a CONST argument is read once,
+  outside the loop; a DICT argument is read through its codes. One variant is
+  compiled per class pattern seen, on demand, so the loop has no class branch
+  per row. Rows run 64 at a time: the NULL rows of a block are gathered into
+  one word per argument (its bitmap word; a DICT's NULL codes), so a
+  `RETURNS NULL ON NULL INPUT` block without NULLs runs a loop with no NULL
+  test, and one with NULLs marks those rows NULL without calling the handler.
+  For `CALLED ON NULL INPUT` the words give the flags. The wrapper polls the
+  cancel flag every 4096 rows. Since the wrapper answers the NULL rows
+  itself, the evaluator neither compacts the batch nor copies the result: a
+  fixed-width result is read in place.
 
 ```c
 /* generated: add_two_ints(FLAT bigint, CONST bigint) -> bigint */
@@ -919,11 +963,12 @@ which need no compiler, keep working.
 
 Compiled units are cached per process.
 
-- **Key**: the function's definition fingerprint (SHA-256, already computed
-  for every catalog revision), the input-class pattern, the preamble's ABI
-  version and the libtcc version.
-  #34644 suggested BLAKE3; the fingerprint already identifies the code, so no
-  second hash is needed.
+- **Key**: a SHA-256 of the function's language, catalog body and declared
+  types (what its catalog fingerprint covers, computed at bind, where the
+  fingerprint is not at hand) and the input-class pattern. The headers and
+  libtcc are those of the running process, so they need no place in a
+  per-process key. #34644 suggested BLAKE3; SHA-256 is already used for
+  fingerprints.
 - **Entry**: the TCC state, the entry point, a reference count and the last
   use time. `Bind` takes a reference; `Free` drops it.
 - **Release**: a unit with no reference that is idle longer than
@@ -950,11 +995,33 @@ Arrow Flight server runs out of process.
 
 ### 9.6 Platforms
 
-Linux on amd64 and arm64 is the target. On macOS, `LIB` works through
-purego; whether TinyCC can relocate executable code there (W^X on Apple
-silicon) is to be verified in phase 5. Where it cannot, `LANGUAGE C` and
-`SCALAR` `LIB` report "not supported on this platform" and `VECTOR` `LIB`
-keeps working.
+Linux on amd64 and arm64 is the target, and macOS builds too: TinyCC's mob
+branch maps run-time code writable, then executable (`CONFIG_RUNMEM_RO`), as
+Apple silicon's W^X requires, and `thirdparties` builds `libtcc.dylib` with an
+`@rpath` install name. Where libtcc cannot be opened, `LANGUAGE C` and
+`SCALAR` `LIB` report the compiler unavailable and `VECTOR` `LIB` keeps
+working.
+
+**As built (phase 5).** `pkg/udf/native` registers the runtimes of `c` and
+`lib`; a call binds as a routine call carrying the hidden built-in
+`__mo_native_udf`, which SQL text cannot call, and runs like a Starlark or jq
+call. Each language has its definition schema (1) and fingerprint domain. The
+body stores the handler, the source or library path, and `mode` and
+`null_policy` only when they are `VECTOR` and `RETURNS_NULL_ON_NULL_INPUT`.
+A `VECTOR` function takes and returns the `SCALAR` types, character and byte
+strings, and `vecf32`/`vecf64`.
+`[xcall]` gains `c-udf` (default `true`), `c-lib-dir` (default empty: no
+library can be loaded), `jit-cache-idle` and `jit-cache-max-units`.
+
+**`RETURNS NULL ON NULL INPUT` for every in-process language.** Starlark and
+jq accept it too: their body stores it only when given, so earlier bodies and
+fingerprints do not change, and the revision's `null_policy` column follows
+the body. The evaluator answers a constant NULL argument without a call, and
+gives a STRICT call only its rows without a NULL argument, unless the runtime
+answers them itself (a `SCALAR` C or LIB wrapper). The values of a STRICT
+multi-value function are not shared between `f(x).a` and `f(x).b`: each is
+its own call, as a Python function's values are, since a shared call would
+give the other values compacted rows.
 
 # Testing
 
@@ -1001,7 +1068,8 @@ rows:
   jq's `.`, `$ARGS` and `$name`); results of the wrong length, of the wrong
   type, and for several return values; a handler that tries to modify its
   input; partial selection and NULL arguments; `MODE` with a language that
-  does not take it, and `NULL POLICY` still refused for both.
+  does not take it. (Phase 5 lets both take `RETURNS NULL ON NULL INPUT`;
+  see 9.6.)
 - **Native UDFs**: `SCALAR` and `VECTOR` handlers, in `LIB` and `C`; every
   `SCALAR` type; CONST and DICT inputs (one wrapper variant per class pattern);
   NULL handling of a `VECTOR` handler; its error code and message in its

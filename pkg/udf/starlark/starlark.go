@@ -66,6 +66,10 @@ type Body struct {
 	// Mode is udf.ModeVector for MODE VECTOR; it is omitted for SCALAR, so
 	// the bodies and fingerprints of SCALAR functions do not change.
 	Mode string `json:"mode,omitempty"`
+	// NullPolicy is udf.NullReturnNull for RETURNS NULL ON NULL INPUT; it is
+	// omitted for the default, CALLED ON NULL INPUT, so earlier bodies and
+	// their fingerprints do not change.
+	NullPolicy string `json:"null_policy,omitempty"`
 }
 
 func NewBody(handler, source string) Body {
@@ -94,6 +98,9 @@ func (body Body) Validate() error {
 	}
 	if body.Mode != "" && body.Mode != udf.ModeVector {
 		return udferr.Newf("UNSUPPORTED_ROUTINE_VERSION: Starlark routine body has mode %q", body.Mode)
+	}
+	if body.NullPolicy != "" && body.NullPolicy != udf.NullReturnNull {
+		return udferr.Newf("UNSUPPORTED_ROUTINE_VERSION: Starlark routine body has NULL policy %q", body.NullPolicy)
 	}
 	return udf.ValidateReturnValues(body.Returns, TypeSupported, "Starlark")
 }

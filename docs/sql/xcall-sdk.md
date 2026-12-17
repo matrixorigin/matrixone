@@ -36,7 +36,7 @@ The tree also carried dead C: `cgo/arith.c`, `cgo/compare.c`, `cgo/logic.c` and 
 ## Goals
 
 1. One C signature for every XCall function, one vector struct, one ownership rule, written
-   down in `cgo/xcall/xcall_sdk.h` and checked at load time.
+   down in `cgo/xcall/xcall_include/xcall_sdk.h` and checked at load time.
 2. The C side sees every vector class (FLAT, CONST, DICT) and every `types.T`, without Go
    converting anything first.
 3. Kernels live in `xcall_sdk.so`, built by `make`, staged into `lib/` beside mo-service, and
@@ -170,7 +170,7 @@ The three classes, as the C side sees them:
 
 ### Types
 
-Every `types.T` is in `cgo/xcall/xcall_types.h`: an `XC_T_<name>` macro with the Go
+Every `types.T` is in `cgo/xcall/xcall_include/xcall_types.h`: an `XC_T_<name>` macro with the Go
 constant's name and value, `xc_type_len[256]` (`T.TypeLen`, 24 for varlena types) and
 `xc_type_varlena[256]`. The header is generated from `pkg/container/types` by
 `go test ./pkg/common/xcall -run TestTypesHeader -update`; the same test without `-update`
@@ -522,6 +522,54 @@ BVT: `test/distributed/cases/vector/vector_finite_extreme.sql` runs `l2_distance
 
 Not yet tested: the CUDA symbols. They compile, but this needs a GPU build (`pixi run`) to
 run.
+
+## User functions in C: `LANGUAGE C` and `LANGUAGE LIB`
+
+A user function can be native code on the same interface
+(`docs/rfcs/20261215_xcall_remote_runtime.md`, section 9). Only the sys account's
+`root` or `moadmin` creates one; `[xcall] c-udf = false` turns both languages off.
+
+```sql
+-- per row; NULL rows never reach it
+CREATE FUNCTION c_add(a bigint, b bigint) RETURNS bigint
+LANGUAGE C AS 'int64_t add(int64_t a, int64_t b) { return a + b; }'
+HANDLER 'add' RETURNS NULL ON NULL INPUT;
+
+-- per row, NULLs as flags
+CREATE FUNCTION c_sum(a bigint, b bigint) RETURNS bigint
+LANGUAGE C AS 'int64_t sum(int64_t a, bool a_null, int64_t b, bool b_null, bool *r_null) { ... }'
+HANDLER 'sum';
+
+-- per batch: an XCall function (and optional sum_init/sum_free hooks)
+CREATE FUNCTION l_label(a bigint) RETURNS varchar(16)
+LANGUAGE LIB AS 'labels.so' HANDLER 'label' MODE VECTOR;
+```
+
+- A `SCALAR` handler (the default mode) takes and returns `bool`, `int8_t` to `int64_t`,
+  `uint8_t` to `uint64_t`, `float` or `double`. Unless the function is `RETURNS NULL ON NULL
+  INPUT`, each argument is followed by a `bool` NULL flag (a NULL argument's value is 0) and
+  the last parameter is `bool *r_null`, cleared before each row. A generated wrapper calls
+  it per row, compiled per pattern of argument classes (FLAT, CONST, DICT).
+- A `VECTOR` handler is an XCall function with the signature and hooks above; besides the
+  `SCALAR` types it may take and return character and byte strings (`char`, `varchar`,
+  `text`, `binary`, `varbinary`, `blob`) and vectors (`vecf32`, `vecf64`), and return
+  several values (`RETURNS (q bigint, r bigint)`).
+- The headers ship beside the SDK as `lib/xcall_include/` (`cgo/xcall/xcall_include/` in
+  the source tree): `xcall_sdk.h` and `xcall_types.h`, which a `LIB` author compiles
+  against, and in `jit/` the standard headers of `LANGUAGE C`.
+- `LANGUAGE C` source is compiled in the CN by libtcc (`lib/libtcc.so` beside the SDK)
+  against those headers only, never the host's. Each source starts with an implicit
+  `#include <xcall_c.h>`, which includes `<stdint.h>`, `<stdbool.h>`, `<stddef.h>`,
+  `<limits.h>`, `<string.h>`, `<stdlib.h>`, `<math.h>` and `<xcall_sdk.h>`; including
+  them again is harmless, and no other header exists. It may call the functions they
+  declare: `memcpy`, `memmove`, `memset`, `memcmp`, `strlen`, `strcmp`, `strncmp`,
+  `malloc`, `calloc`, `realloc`, `free`, `abs`, `llabs` and the common `<math.h>`
+  functions. Names starting with `xc__` are reserved.
+- `LANGUAGE LIB` paths are relative to `[xcall] c-lib-dir` and must resolve inside it. A
+  library stays loaded until the CN restarts. A `VECTOR` library that calls `xc_out_*`
+  links `xcall_sdk.so`.
+- `[xcall] jit-cache-idle` (10 minutes) and `jit-cache-max-units` (1024) bound the compiled
+  code a CN keeps unused.
 
 ## Phases
 
