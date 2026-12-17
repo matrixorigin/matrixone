@@ -811,7 +811,7 @@ class WorkerContractTest(unittest.TestCase):
             )
 
     def test_go_python_type_descriptor_fixtures(self):
-        fixture_path = WORKER_PATH.parent.parent / "testdata" / "type_descriptors.json"
+        fixture_path = WORKER_PATH.parents[3] / "xcall" / "remote" / "testdata" / "type_descriptors.json"
         fixtures = json.loads(fixture_path.read_text())
         self.assertGreaterEqual(len(fixtures), 20)
         for fixture in fixtures:
@@ -829,7 +829,7 @@ class WorkerContractTest(unittest.TestCase):
             )
 
     def test_all_type_fixtures_round_trip_scalar_values_and_nulls(self):
-        fixture_path = WORKER_PATH.parent.parent / "testdata" / "type_descriptors.json"
+        fixture_path = WORKER_PATH.parents[3] / "xcall" / "remote" / "testdata" / "type_descriptors.json"
         fixtures = json.loads(fixture_path.read_text())
         values = {
             "bool": False,
@@ -2499,6 +2499,10 @@ print('ipc-gc-ok')
                     if metadata["kind"] != "ResultBatch":
                         continue
                     saw_result = True
+                    # A version 1 client (a CN of the previous release) keeps
+                    # its single "result" column.
+                    self.assertEqual(1, metadata["version"])
+                    self.assertEqual(["result"], chunk.data.schema.names)
                     self.assertEqual([1.0, 2.0], chunk.data.column(0).to_pylist())
                     list(
                         client.do_action(
@@ -4591,6 +4595,198 @@ except Exception:
 
 
 
+def v2_open_payload(v1, returns, want):
+    """The version 2 form of a complete version 1 open payload."""
+    payload = {k: v for k, v in v1.items() if k in worker._OPEN_PAYLOAD_V2_KEYS}
+    payload.update(
+        language=worker.LANGUAGE,
+        definition={k: v1[k] for k in worker._PYTHON_DEFINITION_KEYS},
+        artifact=v1["source"],
+        returns=returns,
+        want=want,
+    )
+    return payload
+
+
+class ProtocolVersion2Test(unittest.TestCase):
+    INT64 = {"type_id": worker.INT64, "offset_width": 32}
+    TEXT = {"type_id": worker.VARCHAR, "width": 65535, "charset": 3, "offset_width": 32}
+
+    def _three_value_payload(self, source):
+        returns = [self.INT64, self.TEXT, self.INT64]
+        v1 = complete_open_payload({
+            "function_ref": {"account_id": 1, "database_id": 2, "function_id": 3, "revision": 1, "namespace_version": 1},
+            "source": source,
+            "handler": "f",
+            "mode": worker.MODE_SCALAR,
+            "null_policy": worker.NULL_CALL,
+            "abi_contract": worker.ABI_CONTRACT,
+            "adapter_version": worker.ADAPTER_VERSION,
+            "sdk_version": worker.SDK_VERSION,
+            "args": [self.INT64],
+            "return": returns[0],
+            "returns": returns,
+            "value_index": 1,
+            "max_batch_bytes": 1 << 20,
+            "max_batch_rows": 8,
+            "handler_timeout_seconds": 5,
+        })
+        return v1, returns
+
+    def test_open_payload_maps_onto_version_1(self):
+        v1, returns = self._three_value_payload("def f(ctx, x): return (x, str(x), x)")
+        mapped, want = worker._open_payload_from_v2(v2_open_payload(v1, returns, [2, 0]))
+        self.assertEqual([2, 0], want)
+        self.assertEqual(v1["source"], mapped["source"])
+        self.assertEqual(returns, mapped["returns"])
+        self.assertEqual(3, mapped["value_index"])
+        self.assertEqual(returns[2], mapped["return"])
+        self.assertEqual(v1["definition_fingerprint"], worker._definition_fingerprint(mapped))
+        single = complete_open_payload({
+            "function_ref": v1["function_ref"], "source": "def f(ctx, x): return x", "handler": "f",
+            "mode": worker.MODE_SCALAR, "null_policy": worker.NULL_CALL,
+            "abi_contract": worker.ABI_CONTRACT, "adapter_version": worker.ADAPTER_VERSION,
+            "sdk_version": worker.SDK_VERSION, "args": [self.INT64], "return": self.INT64,
+            "max_batch_bytes": 1 << 20, "max_batch_rows": 8, "handler_timeout_seconds": 5,
+        })
+        mapped, want = worker._open_payload_from_v2(v2_open_payload(single, [self.INT64], [0]))
+        self.assertEqual([0], want)
+        self.assertNotIn("returns", mapped)
+        self.assertNotIn("value_index", mapped)
+        self.assertEqual(single["definition_fingerprint"], worker._definition_fingerprint(mapped))
+
+    def test_open_payload_rejects_malformed_fields(self):
+        v1, returns = self._three_value_payload("def f(ctx, x): return (x, str(x), x)")
+        valid = v2_open_payload(v1, returns, [0])
+        for name, mutate in (
+            ("another language", lambda p: p.update(language="java")),
+            ("unknown field", lambda p: p.update(handler="f")),
+            ("no want", lambda p: p.pop("want")),
+            ("empty want", lambda p: p.update(want=[])),
+            ("want out of range", lambda p: p.update(want=[3])),
+            ("want twice", lambda p: p.update(want=[1, 1])),
+            ("want not an integer", lambda p: p.update(want=[True])),
+            ("no returns", lambda p: p.update(returns=[])),
+            ("incomplete definition", lambda p: p["definition"].pop("mode")),
+            ("extra definition field", lambda p: p["definition"].update(source="x")),
+            ("no artifact", lambda p: p.pop("artifact")),
+        ):
+            with self.subTest(name):
+                payload = json.loads(json.dumps(valid))
+                mutate(payload)
+                with self.assertRaises(ValueError):
+                    worker._open_payload_from_v2(payload)
+
+    def test_capabilities_list_both_versions_and_the_python_contract(self):
+        value = json.loads(worker._encode_capabilities_v2(7))
+        self.assertEqual([1, 2], value["protocol_versions"])
+        self.assertEqual(7, value["lease_epoch"])
+        self.assertNotIn("abi_contract", value)
+        python = value["languages"]["python"]
+        self.assertEqual([worker.DEFINITION_SCHEMA_VERSION], python["definition_schema_versions"])
+        self.assertEqual(worker.ABI_CONTRACT, python["abi_contract"])
+        self.assertEqual([worker.MODE_SCALAR, worker.MODE_VECTOR], python["modes"])
+        worker._decode_capability_request(b'{"protocol_version":2}', worker.PROTOCOL_VERSION_2)
+        with self.assertRaises(ValueError):
+            worker._decode_capability_request(b'{"protocol_version":1}', worker.PROTOCOL_VERSION_2)
+
+    def test_definition_validation_maps_onto_version_1(self):
+        v1 = complete_definition_validation_payload()
+        v2 = {
+            "protocol_version": 2,
+            "language": "python",
+            "account_id": v1["account_id"],
+            "definition": {k: v1[k] for k in worker._PYTHON_DEFINITION_KEYS},
+            "definition_fingerprint": v1["definition_fingerprint"],
+            "artifact": v1["source"],
+            "args": v1["args"],
+            "returns": [v1["return"]],
+            "null_policy": v1["null_policy"],
+        }
+        decoded = worker._decode_definition_validation_v2(json.dumps(v2).encode())
+        self.assertEqual(v1, decoded)
+        result = json.loads(worker._encode_definition_validation_result(decoded, "OK", version=2))
+        self.assertEqual({"status": "OK", "definition_fingerprint": v1["definition_fingerprint"]}, result)
+        for name, mutate in (
+            ("version 1", lambda p: p.update(protocol_version=1)),
+            ("another language", lambda p: p.update(language="java")),
+            ("source at the top level", lambda p: p.update(source="x")),
+            ("artifact of another digest", lambda p: p.update(artifact="def f(ctx, value): return 0")),
+        ):
+            with self.subTest(name):
+                payload = json.loads(json.dumps(v2))
+                mutate(payload)
+                with self.assertRaises(ValueError):
+                    worker._decode_definition_validation_v2(json.dumps(payload).encode())
+
+    def test_real_flight_ships_the_wanted_outputs(self):
+        server = worker.RoutineFlightServer("grpc://127.0.0.1:0")
+        client = flight.FlightClient(("127.0.0.1", server.port))
+        thread = threading.Thread(target=server.serve, daemon=True)
+        thread.start()
+        writer = None
+        try:
+            capabilities = json.loads(next(iter(client.do_action(
+                flight.Action("GetCapabilities", b'{"protocol_version":2}')
+            ))).body.to_pybytes())
+            self.assertIn(2, capabilities["protocol_versions"])
+            v1, returns = self._three_value_payload("def f(ctx, x): return (x + 1, str(x), x * 2)")
+            fence = {
+                "account_id": 1, "statement_id": "v2", "group_id": _test_group_id("v2-group"),
+                "group_epoch": 1, "invocation_id": "v2-want", "lease_epoch": 1,
+            }
+
+            def control(kind, **fields):
+                return worker._encode_control({"version": 2, "kind": kind, "tuple": fence, **fields})
+
+            writer, reader = client.do_exchange(
+                flight.FlightDescriptor.for_command(
+                    control("OpenInvocation", payload=v2_open_payload(v1, returns, [2, 0]))
+                ),
+                options=flight.FlightCallOptions(timeout=5),
+            )
+            schema = pa.schema([worker._field("arg_0", self.INT64)])
+            writer.begin(schema)
+            writer.write_with_metadata(
+                pa.RecordBatch.from_arrays([pa.array([1, 2], type=pa.int64())], schema=schema),
+                control("InputBatch", sequence=1),
+            )
+            writer.write_metadata(control("EndInput", last_sequence=1))
+            writer.done_writing()
+            saw_result = saw_finish = False
+            for _ in range(8):
+                chunk = reader.read_chunk()
+                if chunk.app_metadata:
+                    metadata = worker._decode_control(chunk.app_metadata)
+                    self.assertEqual(2, metadata["version"], metadata["kind"])
+                if chunk.data is not None and chunk.app_metadata and metadata["kind"] == "ResultBatch":
+                    saw_result = True
+                    self.assertEqual(["out0", "out1"], chunk.data.schema.names)
+                    self.assertEqual([2, 4], chunk.data.column(0).to_pylist())
+                    self.assertEqual([2, 3], chunk.data.column(1).to_pylist())
+                    ack = next(iter(client.do_action(flight.Action(
+                        "AcknowledgeResults", control("AcknowledgeResults", ack_sequence=1)
+                    ))))
+                    self.assertEqual(2, worker._decode_control(ack.body.to_pybytes())["version"])
+                elif chunk.app_metadata and metadata["kind"] == "Finish":
+                    saw_finish = True
+                    list(client.do_action(flight.Action(
+                        "AcknowledgeFinish", control("AcknowledgeFinish", finish_id=metadata["finish_id"])
+                    )))
+                    break
+            self.assertTrue(saw_result)
+            self.assertTrue(saw_finish)
+        finally:
+            if writer is not None:
+                try:
+                    writer.close()
+                except Exception:
+                    pass
+            client.close()
+            server.shutdown()
+            thread.join(3)
+
+
 class MultiValueContractTest(unittest.TestCase):
     INT64 = {"type_id": worker.INT64, "offset_width": 32}
     TEXT = {"type_id": worker.VARCHAR, "width": 20, "offset_width": 32}
@@ -4632,13 +4828,14 @@ class MultiValueContractTest(unittest.TestCase):
             with self.assertRaises(ValueError, msg=broken):
                 worker._value_selection(broken)
 
-    def test_value_output(self):
+    def test_value_arrays(self):
         returns = [self.INT64, self.TEXT]
         rows = [(1, "a"), None, [3, "c"]]
-        self.assertEqual(worker._value_output(rows, returns, 1, 3, False).to_pylist(), [1, None, 3])
-        self.assertEqual(worker._value_output(rows, returns, 2, 3, False).to_pylist(), ["a", None, "c"])
+        first, second = worker._value_arrays(rows, returns, 3, False)
+        self.assertEqual(first.to_pylist(), [1, None, 3])
+        self.assertEqual(second.to_pylist(), ["a", None, "c"])
         arrays = (pa.array([1, 2], pa.int64()), pa.array(["x", None], pa.string()))
-        self.assertEqual(worker._value_output(arrays, returns, 2, 2, True).to_pylist(), ["x", None])
+        self.assertEqual(worker._value_arrays(arrays, returns, 2, True)[1].to_pylist(), ["x", None])
         for output, vector in (
             ([(1,)], False),
             (["ab"], False),
@@ -4647,7 +4844,7 @@ class MultiValueContractTest(unittest.TestCase):
             ((pa.array([1], pa.int64()), [1]), True),
         ):
             with self.assertRaises(ValueError, msg=output):
-                worker._value_output(output, returns, 1, 1, vector)
+                worker._value_arrays(output, returns, 1, vector)
 
 if __name__ == "__main__":
     unittest.main()

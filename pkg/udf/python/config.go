@@ -19,13 +19,8 @@ import (
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/xcall/remote"
 )
-
-// maxHandlerTimeout is part of the current Gateway/worker payload contract.
-// The worker rejects a handler timeout above one hour; reject it while loading
-// the CN configuration so an enabled runtime cannot appear healthy and then
-// fail every invocation at the Flight boundary.
-const maxHandlerTimeout = time.Hour
 
 type Config struct {
 	UUID    string `toml:"uuid"`
@@ -60,7 +55,7 @@ type ClientConfig struct {
 	// MaxInvocationResultBytes bounds the retained MO result vector for one
 	// invocation.  Arrow frames remain subject to MaxBatchBytes; this separate
 	// limit prevents many individually valid batches from accumulating an
-	// unbounded result in the Gateway.
+	// unbounded result in the remote client.
 	MaxInvocationResultBytes int64 `toml:"max-invocation-result-bytes"`
 	// MaxActiveInvocations is K: a CN refuses a new physical invocation when
 	// all slots are in use. It deliberately does not queue, because queued
@@ -86,32 +81,22 @@ func (c *ClientConfig) Validate() error {
 	if c.ServerAddress == "" {
 		return moerr.NewInternalError(context.Background(), "missing python udf address")
 	}
-	if c.MaxBatchBytes < 0 || c.MaxBatchBytes > 1<<30 {
-		return moerr.NewInternalError(context.Background(), "invalid python udf max batch bytes")
+	cfg := c.Remote()
+	return cfg.Validate()
+}
+
+// Remote is the remote endpoint configuration of c.
+func (c *ClientConfig) Remote() remote.Config {
+	return remote.Config{
+		ServerAddress:            c.ServerAddress,
+		MaxBatchBytes:            c.MaxBatchBytes,
+		MaxBatchRows:             c.MaxBatchRows,
+		MaxInvocationRows:        c.MaxInvocationRows,
+		MaxInvocationResultBytes: c.MaxInvocationResultBytes,
+		MaxActiveInvocations:     c.MaxActiveInvocations,
+		RequestTimeout:           c.RequestTimeout,
+		MaxTerminalEntries:       c.MaxTerminalEntries,
+		MaxTerminalBytes:         c.MaxTerminalBytes,
+		TerminalRecordTTL:        c.TerminalRecordTTL,
 	}
-	if c.MaxBatchRows < 0 || c.MaxBatchRows > 1<<30 {
-		return moerr.NewInternalError(context.Background(), "invalid python udf max batch rows")
-	}
-	if c.MaxInvocationRows < 0 || c.MaxInvocationRows > 1<<32 {
-		return moerr.NewInternalError(context.Background(), "invalid python udf max invocation rows")
-	}
-	if c.MaxInvocationResultBytes < 0 || c.MaxInvocationResultBytes > 1<<40 {
-		return moerr.NewInternalError(context.Background(), "invalid python udf max invocation result bytes")
-	}
-	if c.MaxActiveInvocations < 0 || c.MaxActiveInvocations > 1<<20 {
-		return moerr.NewInternalError(context.Background(), "invalid python udf max active invocations")
-	}
-	if c.RequestTimeout < 0 || c.RequestTimeout > maxHandlerTimeout {
-		return moerr.NewInternalError(context.Background(), "invalid python udf request timeout")
-	}
-	if c.MaxTerminalEntries < 0 || c.MaxTerminalEntries > 1<<30 {
-		return moerr.NewInternalError(context.Background(), "invalid python udf max terminal entries")
-	}
-	if c.MaxTerminalBytes < 0 || c.MaxTerminalBytes > 1<<40 {
-		return moerr.NewInternalError(context.Background(), "invalid python udf max terminal bytes")
-	}
-	if c.TerminalRecordTTL < 0 {
-		return moerr.NewInternalError(context.Background(), "invalid python udf terminal record ttl")
-	}
-	return nil
 }

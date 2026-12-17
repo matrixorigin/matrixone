@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package python
+package remote
 
 import (
 	"bytes"
@@ -736,7 +736,7 @@ func TestNewTypeDescriptorRejectsMediumInt(t *testing.T) {
 	for _, oid := range []types.T{types.T_int32, types.T_uint32} {
 		t.Run(oid.String(), func(t *testing.T) {
 			_, err := NewTypeDescriptor(types.New(oid, 24, 0))
-			require.ErrorContains(t, err, "python udf does not support MEDIUMINT")
+			require.ErrorContains(t, err, "remote udf does not support MEDIUMINT")
 
 			// The ordinary 32-bit domain still admits planner display metadata.
 			descriptor, err := NewTypeDescriptor(types.New(oid, 32, -1))

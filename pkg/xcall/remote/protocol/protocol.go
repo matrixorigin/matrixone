@@ -34,8 +34,10 @@ import (
 
 const (
 	// Version identifies the control envelope understood by this runtime.  It is
-	// a wire compatibility field, not a language or package name.
-	Version = 1
+	// a wire compatibility field, not a language or package name. Version 2
+	// splits the OpenInvocation payload into generic fields and a definition
+	// object, lists the wanted outputs, and names the actions generically.
+	Version = 2
 
 	// MaxControlBytes is a trust-boundary ceiling.  A runtime may negotiate a
 	// smaller limit, but a caller must never silently raise it.
@@ -53,12 +55,12 @@ const (
 )
 
 var (
-	ErrProtocol        = udferr.New("python udf protocol violation")
-	ErrSequence        = udferr.New("python udf sequence violation")
-	ErrGroupClosed     = udferr.New("python udf execution group is closed")
-	ErrDuplicate       = udferr.New("python udf identity is already present")
-	ErrLedgerFull      = udferr.New("python udf terminal ledger is full")
-	ErrUnknownIdentity = udferr.New("python udf identity is unknown")
+	ErrProtocol        = udferr.New("remote udf protocol violation")
+	ErrSequence        = udferr.New("remote udf sequence violation")
+	ErrGroupClosed     = udferr.New("remote udf execution group is closed")
+	ErrDuplicate       = udferr.New("remote udf identity is already present")
+	ErrLedgerFull      = udferr.New("remote udf terminal ledger is full")
+	ErrUnknownIdentity = udferr.New("remote udf identity is unknown")
 )
 
 // FencingTuple is carried by every invocation control and data-plane

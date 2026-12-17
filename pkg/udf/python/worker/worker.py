@@ -64,7 +64,15 @@ else:
 
     _FlightServerBase = flight.FlightServerBase
 
+# Version 1 is the original envelope. The environment digest names it too,
+# and stored definitions keep that digest, so it never changes.
 PROTOCOL_VERSION = 1
+# Version 2 splits the open payload into generic fields and the Python
+# definition object, lists the wanted outputs, and names the actions
+# generically. This worker serves both, so it can be upgraded before the CNs.
+PROTOCOL_VERSION_2 = 2
+PROTOCOL_VERSIONS = (PROTOCOL_VERSION, PROTOCOL_VERSION_2)
+LANGUAGE = "python"
 MAX_CONTROL_BYTES = 1 << 20
 # Keep control parsing shallow even when the total JSON envelope is below the
 # byte limit.  This is the Python counterpart of protocol.MaxJSONNesting; a
@@ -227,6 +235,59 @@ _OPEN_PAYLOAD_REQUIRED_KEYS = _OPEN_PAYLOAD_KEYS - {
     "returns",
     "value_index",
 }
+# The generic fields of a version 2 open payload, and the Python definition
+# object it carries.
+_OPEN_PAYLOAD_V2_KEYS = frozenset(
+    {
+        "function_ref",
+        "language",
+        "definition_fingerprint",
+        "definition",
+        "artifact",
+        "args",
+        "returns",
+        "want",
+        "null_policy",
+        "may_error",
+        "security_mode",
+        "leakproof",
+        "callsite_id",
+        "context",
+        "statement_context",
+        "security_frame",
+        "max_batch_bytes",
+        "max_batch_rows",
+        "max_invocation_rows",
+        "max_invocation_result_bytes",
+        "handler_timeout_seconds",
+    }
+)
+_OPEN_PAYLOAD_V2_REQUIRED_KEYS = _OPEN_PAYLOAD_V2_KEYS - {"context"}
+_PYTHON_DEFINITION_KEYS = frozenset(
+    {
+        "handler",
+        "mode",
+        "abi_contract",
+        "adapter_version",
+        "sdk_version",
+        "definition_schema_version",
+        "artifact_digest",
+        "environment_digest",
+    }
+)
+_DEFINITION_VALIDATION_V2_KEYS = frozenset(
+    {
+        "protocol_version",
+        "language",
+        "account_id",
+        "definition",
+        "definition_fingerprint",
+        "artifact",
+        "args",
+        "returns",
+        "null_policy",
+    }
+)
 _DESCRIPTOR_KEYS = frozenset(
     {
         "type_id",
@@ -881,7 +942,7 @@ def _decode_control(data: bytes) -> Dict[str, Any]:
     if (
         not isinstance(value, dict)
         or type(value.get("version")) is not int
-        or value["version"] != PROTOCOL_VERSION
+        or value["version"] not in PROTOCOL_VERSIONS
         or not isinstance(value.get("kind"), str)
         or not value["kind"]
     ):
@@ -893,7 +954,7 @@ def _decode_control(data: bytes) -> Dict[str, Any]:
     return value
 
 
-def _decode_capability_request(data: bytes) -> Dict[str, Any]:
+def _decode_capability_request(data: bytes, version: int = PROTOCOL_VERSION) -> Dict[str, Any]:
     if not data or len(data) > MAX_CONTROL_BYTES:
         raise ValueError("PROTOCOL: invalid capability request size")
     _validate_json_nesting(data)
@@ -907,7 +968,7 @@ def _decode_capability_request(data: bytes) -> Dict[str, Any]:
         raise ValueError("PROTOCOL: invalid capability request JSON") from exc
     if not isinstance(value, dict) or set(value) != _CAPABILITY_REQUEST_KEYS:
         raise ValueError("PROTOCOL: invalid capability request fields")
-    if type(value.get("protocol_version")) is not int or value["protocol_version"] != PROTOCOL_VERSION:
+    if type(value.get("protocol_version")) is not int or value["protocol_version"] != version:
         raise ValueError("PROTOCOL: unsupported capability protocol version")
     return value
 
@@ -1029,9 +1090,9 @@ def _value_selection(payload: Dict[str, Any]):
     return returns, value_index
 
 
-def _value_output(output: Any, returns: list, value_index: int, rows: int, vector: bool) -> pa.Array:
-    """Value value_index (1-based) of the result of a routine that returns
-    several values, after every value is checked against its descriptor.
+def _value_arrays(output: Any, returns: list, rows: int, vector: bool) -> list:
+    """Every value of the result of a routine that returns several values,
+    each checked against its descriptor.
 
     A SCALAR handler returns a tuple (or list) of the values per row, or None
     for a row whose values are all NULL; a VECTOR handler returns a tuple (or
@@ -1057,11 +1118,32 @@ def _value_output(output: Any, returns: list, value_index: int, rows: int, vecto
                 raise ValueError(f"TYPE_CONTRACT: handler must return a tuple of {count} values")
             for column, item in zip(columns, value):
                 column.append(item)
-    arrays = [
+    return [
         _output_array(column, descriptor, rows)
         for column, descriptor in zip(columns, returns)
     ]
-    return arrays[value_index - 1]
+
+
+def _request_outputs(request: Dict[str, Any]):
+    """Every value a handler request's routine returns, the ones the call
+    wants, and their result names. A request without "want" is a version 1
+    call: its one value, named "result"."""
+    returns, value_index = _value_selection(request)
+    if returns is None:
+        returns = [request["return"]]
+    want = request.get("want")
+    if want is None:
+        return returns, [max(value_index - 1, 0)], ["result"]
+    _v2_want(want, len(returns))
+    names = request.get("result_names")
+    if not isinstance(names, list) or len(names) != len(want):
+        raise ValueError("PROTOCOL: result names do not match the wanted values")
+    return returns, want, names
+
+
+def _result_schema(returns: list, want: list, names: list) -> pa.Schema:
+    """The schema of a result batch: the wanted values, under names."""
+    return pa.schema([_field(name, returns[value]) for name, value in zip(names, want)])
 
 
 def _validate_definition_syntax(value: Dict[str, Any]) -> None:
@@ -1214,14 +1296,113 @@ def _validate_definition_syntax(value: Dict[str, Any]) -> None:
         )
 
 
+def _v2_definition(value: Any) -> Dict[str, Any]:
+    """The Python definition object of a version 2 payload."""
+    if not isinstance(value, dict) or set(value) != _PYTHON_DEFINITION_KEYS:
+        raise ValueError("UNSUPPORTED_ROUTINE_VERSION: invalid Python definition object")
+    return value
+
+
+def _v2_returns(value: Any) -> list:
+    if not isinstance(value, list) or not value or any(not isinstance(item, dict) for item in value):
+        raise ValueError("TYPE_CONTRACT: returns must be a non-empty array of descriptors")
+    return value
+
+
+def _v2_want(value: Any, count: int) -> list:
+    """The outputs (0-based values) a version 2 call wants, each once."""
+    if not isinstance(value, list) or not value:
+        raise ValueError("PROTOCOL: want must list at least one value")
+    seen = set()
+    for index in value:
+        if type(index) is not int or not 0 <= index < count or index in seen:
+            raise ValueError("PROTOCOL: want does not select returned values")
+        seen.add(index)
+    return value
+
+
+def _v1_returns(payload: Dict[str, Any], returns: list, want: list) -> None:
+    """Describe returns in the version 1 fields: "return" alone, or every
+    value in "returns" and the first wanted one in "return" and
+    "value_index"."""
+    if len(returns) == 1:
+        payload["return"] = returns[0]
+    else:
+        payload["returns"] = returns
+        payload["return"] = returns[want[0]]
+        payload["value_index"] = want[0] + 1
+
+
+def _open_payload_from_v2(payload: Dict[str, Any]):
+    """A version 2 open payload in the version 1 shape, and the outputs it
+    wants. The version 1 checks then run on it unchanged."""
+    if set(payload) - _OPEN_PAYLOAD_V2_KEYS:
+        raise ValueError("PROTOCOL: unsupported invocation payload field")
+    if _OPEN_PAYLOAD_V2_REQUIRED_KEYS - set(payload):
+        raise ValueError("PROTOCOL: invocation payload is missing a required field")
+    if payload["language"] != LANGUAGE:
+        raise ValueError("UNSUPPORTED_ROUTINE_VERSION: this worker serves only LANGUAGE PYTHON")
+    definition = _v2_definition(payload["definition"])
+    returns = _v2_returns(payload["returns"])
+    want = _v2_want(payload["want"], len(returns))
+    v1 = {
+        key: value
+        for key, value in payload.items()
+        if key not in ("language", "definition", "artifact", "returns", "want")
+    }
+    v1.update(definition)
+    v1["source"] = payload["artifact"]
+    _v1_returns(v1, returns, [0] if len(returns) == 1 else want)
+    return v1, want
+
+
+def _decode_definition_validation_v2(data: bytes) -> Dict[str, Any]:
+    """Decode a version 2 ValidateDefinition payload into the version 1
+    shape, checked as version 1 is."""
+    if not data or len(data) > MAX_DEFINITION_VALIDATION_BYTES:
+        raise ValueError("PROTOCOL: invalid definition validation size")
+    _validate_json_nesting(data)
+    try:
+        value = json.loads(
+            bytes(data).decode("utf-8"),
+            object_pairs_hook=_reject_duplicate_json_pairs,
+            parse_constant=_reject_nonstandard_json_constant,
+        )
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
+        raise ValueError("PROTOCOL: invalid definition validation JSON") from exc
+    if not isinstance(value, dict) or set(value) != _DEFINITION_VALIDATION_V2_KEYS:
+        raise ValueError("PROTOCOL: invalid definition validation fields")
+    if type(value["protocol_version"]) is not int or value["protocol_version"] != PROTOCOL_VERSION_2:
+        raise ValueError("PROTOCOL: unsupported definition validation protocol version")
+    if value["language"] != LANGUAGE:
+        raise ValueError("UNSUPPORTED_ROUTINE_VERSION: this worker serves only LANGUAGE PYTHON")
+    v1 = {
+        "account_id": value["account_id"],
+        "source": value["artifact"],
+        "null_policy": value["null_policy"],
+        "definition_fingerprint": value["definition_fingerprint"],
+        "args": value["args"],
+    }
+    v1.update(_v2_definition(value["definition"]))
+    returns = _v2_returns(value["returns"])
+    if len(returns) == 1:
+        v1["return"] = returns[0]
+    else:
+        v1["returns"] = returns
+    return _decode_definition_validation(
+        json.dumps(v1, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    )
+
+
 def _encode_definition_validation_result(
-    value: Dict[str, Any], status: str, reason: Optional[str] = None
+    value: Dict[str, Any], status: str, reason: Optional[str] = None, version: int = PROTOCOL_VERSION
 ) -> bytes:
     response = {"status": status}
     if reason:
         response["reason"] = reason
     if status == "OK":
-        response["artifact_digest"] = value["artifact_digest"]
+        if version == PROTOCOL_VERSION:
+            response["artifact_digest"] = value["artifact_digest"]
         response["definition_fingerprint"] = value["definition_fingerprint"]
     return json.dumps(response, separators=(",", ":"), sort_keys=True, allow_nan=False).encode(
         "utf-8"
@@ -1319,6 +1500,43 @@ def _required_uint64(value: Dict[str, Any], key: str, allow_zero: bool = False) 
     if isinstance(item, bool) or not isinstance(item, int) or item < minimum or item > (1 << 64) - 1:
         raise ValueError(f"PROTOCOL: invalid control field {key}")
     return item
+
+
+def _encode_capabilities_v2(lease_epoch: int = 1) -> bytes:
+    """The version 2 capabilities: the protocol versions and generic limits,
+    and the Python contract under "languages"."""
+    if isinstance(lease_epoch, bool) or not isinstance(lease_epoch, int) or lease_epoch <= 0 or lease_epoch > (1 << 64) - 1:
+        raise ValueError("PROTOCOL: invalid worker lease epoch")
+    value = {
+        "protocol_versions": list(PROTOCOL_VERSIONS),
+        "group_identity_contract": GROUP_IDENTITY_CONTRACT,
+        "plan_contract_version": PLAN_CONTRACT_VERSION,
+        "type_descriptor_contract": TYPE_DESCRIPTOR_CONTRACT,
+        "timezone_database_version": TIMEZONE_DATABASE_VERSION,
+        "window_batches": 1,
+        "cumulative_ack": False,
+        "max_execution_frame_bytes": MAX_EXECUTION_FRAME_BYTES,
+        "max_handler_processes": MAX_HANDLER_PROCESSES,
+        "max_account_handler_processes": MAX_ACCOUNT_HANDLER_PROCESSES,
+        "max_owner_handler_processes": MAX_OWNER_HANDLER_PROCESSES,
+        "lease_epoch": lease_epoch,
+        "languages": {
+            LANGUAGE: {
+                "definition_schema_versions": [DEFINITION_SCHEMA_VERSION],
+                "abi_contract": ABI_CONTRACT,
+                "adapter_version": ADAPTER_VERSION,
+                "sdk_version": SDK_VERSION,
+                "modes": [MODE_SCALAR, MODE_VECTOR],
+                "null_policies": [NULL_CALL, NULL_RETURN],
+            }
+        },
+    }
+    encoded = json.dumps(
+        value, separators=(",", ":"), sort_keys=True, allow_nan=False
+    ).encode("utf-8")
+    if len(encoded) > MAX_CONTROL_BYTES:
+        raise ValueError("RESOURCE_EXHAUSTED: capability response is too large")
+    return encoded
 
 
 def _validate_control_fields(value: Dict[str, Any], wire: bool) -> None:
@@ -2023,8 +2241,7 @@ def _execute_handler_batch(
     result_schema: Optional[pa.Schema] = None,
 ) -> bytes:
     args = request["args"]
-    result_descriptor = request["return"]
-    returns, value_index = _value_selection(request)
+    returns, want, result_names = _request_outputs(request)
     arrow_encoding = request.get("arrow_encoding", HANDLER_ARROW_STREAM)
     if arrow_encoding == HANDLER_ARROW_RECORD_BATCH:
         if input_schema is None:
@@ -2050,7 +2267,7 @@ def _execute_handler_batch(
         if mode == MODE_VECTOR:
             call_context = VectorContext(sdk_version, _CallLogger(), statement_context, batch.num_rows)
             output = handler(call_context, *[batch.column(index) for index in range(batch.num_columns)])
-            if returns is None and not isinstance(output, (pa.Array, pa.ChunkedArray)):
+            if len(returns) == 1 and not isinstance(output, (pa.Array, pa.ChunkedArray)):
                 raise ValueError("TYPE_CONTRACT: VECTOR handler must return an Arrow Array or ChunkedArray")
         else:
             call_context = ScalarContext(sdk_version, _CallLogger(), statement_context)
@@ -2096,16 +2313,14 @@ def _execute_handler_batch(
                         else:
                             values.append(handler(call_context, *params))
             output = values
-        if returns is None:
-            output_array = _output_array(output, result_descriptor, batch.num_rows)
+        if len(returns) == 1:
+            arrays = [_output_array(output, returns[0], batch.num_rows)]
         else:
-            output_array = _value_output(
-                output, returns, value_index, batch.num_rows, mode == MODE_VECTOR
-            )
+            arrays = _value_arrays(output, returns, batch.num_rows, mode == MODE_VECTOR)
         if result_schema is None:
-            result_schema = pa.schema([_field("result", result_descriptor)])
+            result_schema = _result_schema(returns, want, result_names)
         result_batch = pa.RecordBatch.from_arrays(
-            [output_array], schema=result_schema
+            [arrays[value] for value in want], schema=result_schema
         )
         if pa.ipc.get_record_batch_size(result_batch) > request["max_batch_bytes"]:
             raise ValueError("RESOURCE_EXHAUSTED: output batch exceeds byte limit")
@@ -2355,7 +2570,7 @@ def _execute_handler_subprocess() -> None:
                         "source", "handler", "mode", "null_policy", "abi_contract",
                         "adapter_version", "sdk_version", "definition_schema_version",
                         "artifact_digest", "environment_digest", "definition_fingerprint",
-                        "context", "args", "return", "returns", "value_index",
+                        "context", "args", "return", "returns", "value_index", "want", "result_names",
                         "max_batch_bytes", "max_batch_rows",
                         "max_invocation_rows", "max_invocation_result_bytes", "arrow_encoding",
                     )
@@ -2372,7 +2587,7 @@ def _execute_handler_subprocess() -> None:
                     handler = _load_handler(request["source"], request["handler"])
                     if request.get("arrow_encoding") == HANDLER_ARROW_RECORD_BATCH:
                         input_schema = _schema_from_descriptors(request["args"], "arg")
-                        result_schema = pa.schema([_field("result", request["return"])])
+                        result_schema = _result_schema(*_request_outputs(request))
                 elif contract != frozen:
                     raise ValueError("PROTOCOL: handler burst contract changed")
                 output = _execute_handler_batch(
@@ -3786,8 +4001,17 @@ class RoutineFlightServer(_FlightServerBase):
             # path before any routine is opened.
             yield flight.Result(_encode_capabilities(request, self._lease_epoch))
             return
-        if action.type == "ValidatePythonDefinition":
-            value = _decode_definition_validation(action.body)
+        if action.type == "GetCapabilities":
+            _decode_capability_request(action.body, PROTOCOL_VERSION_2)
+            yield flight.Result(_encode_capabilities_v2(self._lease_epoch))
+            return
+        if action.type in ("ValidatePythonDefinition", "ValidateDefinition"):
+            if action.type == "ValidateDefinition":
+                version = PROTOCOL_VERSION_2
+                value = _decode_definition_validation_v2(action.body)
+            else:
+                version = PROTOCOL_VERSION
+                value = _decode_definition_validation(action.body)
             try:
                 _validate_definition_syntax(value)
             except Exception as exc:
@@ -3797,11 +4021,11 @@ class RoutineFlightServer(_FlightServerBase):
                 # invocation, handler process, or terminal tombstone.
                 yield flight.Result(
                     _encode_definition_validation_result(
-                        value, "ERROR", _safe_error(exc)
+                        value, "ERROR", _safe_error(exc), version
                     )
                 )
             else:
-                yield flight.Result(_encode_definition_validation_result(value, "OK"))
+                yield flight.Result(_encode_definition_validation_result(value, "OK", version=version))
             return
         control = _decode_control(action.body)
         key = _tuple_key(control["tuple"])
@@ -3852,7 +4076,7 @@ class RoutineFlightServer(_FlightServerBase):
 
     @staticmethod
     def _ack_control(control: Dict[str, Any]) -> Dict[str, Any]:
-        value = {"kind": "Ack", "tuple": control["tuple"], "status": "OK"}
+        value = {"version": control["version"], "kind": "Ack", "tuple": control["tuple"], "status": "OK"}
         if control["kind"] == "AcknowledgeResults":
             value["ack_sequence"] = control["ack_sequence"]
         else:
@@ -3866,6 +4090,7 @@ class RoutineFlightServer(_FlightServerBase):
         handler_session = None
         input_reader = None
         writer_started = False
+        version = PROTOCOL_VERSION
         try:
             if exchange_context.is_cancelled():
                 raise TimeoutError("DEADLINE_EXCEEDED: Flight server is shutting down")
@@ -3878,7 +4103,11 @@ class RoutineFlightServer(_FlightServerBase):
                 raise ValueError("PROTOCOL: invocation payload must be an object")
             key = _tuple_key(open_control["tuple"])
             self._require_current_lease(key)
+            version = open_control["version"]
             payload = open_control["payload"]
+            want = None
+            if version == PROTOCOL_VERSION_2:
+                payload, want = _open_payload_from_v2(payload)
             unknown_payload = set(payload) - _OPEN_PAYLOAD_KEYS
             missing_payload = _OPEN_PAYLOAD_REQUIRED_KEYS - set(payload)
             if unknown_payload:
@@ -3944,8 +4173,17 @@ class RoutineFlightServer(_FlightServerBase):
             # a terminal tombstone behind.
             for index, descriptor in enumerate(args):
                 _field(f"arg_{index}", descriptor)
-            result_field = _field("result", result_descriptor)
             returns, value_index = _value_selection(payload)
+            # Every value the routine returns, the ones the call wants, and
+            # their names in a result batch: version 1 ships one value as
+            # "result", version 2 every wanted one as "out0", "out1", ...
+            returns_all = returns if returns is not None else [result_descriptor]
+            if want is None:
+                want = [value_index - 1] if returns is not None else [0]
+                result_names = ["result"]
+            else:
+                result_names = [f"out{index}" for index in range(len(want))]
+            result_schema = _result_schema(returns_all, want, result_names)
             expected_fingerprint = _definition_fingerprint(payload)
             if definition_fingerprint != expected_fingerprint:
                 raise ValueError(
@@ -3954,10 +4192,9 @@ class RoutineFlightServer(_FlightServerBase):
             state = self._admit(key)
             state.tuple = open_control["tuple"]
             schema = None
-            result_schema = pa.schema([result_field])
             writer.begin(result_schema)
             writer_started = True
-            writer.write_metadata(_encode_control({"kind": "ResultSchema", "tuple": open_control["tuple"]}))
+            writer.write_metadata(_encode_control({"version": version, "kind": "ResultSchema", "tuple": open_control["tuple"]}))
             ended = False
             invocation_rows = 0
             invocation_result_bytes = 0
@@ -3985,6 +4222,7 @@ class RoutineFlightServer(_FlightServerBase):
                     _validate_input_batch_schema(batch, schema, args)
                     control = _decode_control(chunk.app_metadata)
                     _require_tuple(control["tuple"], open_control["tuple"])
+                    if control["version"] != version: raise ValueError("PROTOCOL: control version changed within an invocation")
                     if control["kind"] != "InputBatch": raise ValueError("PROTOCOL: data batch is missing InputBatch")
                     sequence = _required_uint64(control, "sequence")
                     if sequence != state.input_sequence() + 1: raise ValueError("PROTOCOL: input sequence is not contiguous")
@@ -4030,6 +4268,8 @@ class RoutineFlightServer(_FlightServerBase):
                         "return": result_descriptor,
                         "returns": returns,
                         "value_index": value_index if returns is not None else None,
+                        "want": want,
+                        "result_names": result_names,
                         "max_batch_bytes": max_batch_bytes,
                         "max_batch_rows": max_batch_rows,
                         "max_invocation_rows": max_invocation_rows,
@@ -4043,11 +4283,11 @@ class RoutineFlightServer(_FlightServerBase):
                     output_batch = _deserialize_record_batch_message(
                         output_wire, result_schema
                     )
-                    if output_batch.num_rows != batch.num_rows or output_batch.num_columns != 1:
+                    if output_batch.num_rows != batch.num_rows or output_batch.num_columns != len(want):
                         raise ValueError("TYPE_CONTRACT: handler result has the wrong shape")
-                    _validate_field(output_batch.schema.field(0), "result", result_descriptor)
-                    output_array = output_batch.column(0)
-                    _validate_array_values(output_array, result_descriptor)
+                    for index, value in enumerate(want):
+                        _validate_field(output_batch.schema.field(index), result_names[index], returns_all[value])
+                        _validate_array_values(output_batch.column(index), returns_all[value])
                     if pa.ipc.get_record_batch_size(output_batch) > max_batch_bytes:
                         raise ValueError("RESOURCE_EXHAUSTED: output batch exceeds byte limit")
                     invocation_result_bytes += pa.ipc.get_record_batch_size(output_batch)
@@ -4056,6 +4296,7 @@ class RoutineFlightServer(_FlightServerBase):
                     invocation_rows += batch.num_rows
                     state.record_result(sequence)
                     writer.write_metadata(_encode_control({
+                        "version": version,
                         "kind": "InputConsumed",
                         "tuple": open_control["tuple"],
                         "sequence": sequence,
@@ -4069,7 +4310,7 @@ class RoutineFlightServer(_FlightServerBase):
                         "released_bytes": max(int(batch.nbytes), 1),
                         "released_batches": 1,
                     }))
-                    writer.write_with_metadata(output_batch, _encode_control({"kind": "ResultBatch", "tuple": open_control["tuple"], "sequence": sequence}))
+                    writer.write_with_metadata(output_batch, _encode_control({"version": version, "kind": "ResultBatch", "tuple": open_control["tuple"], "sequence": sequence}))
                     state.wait_result_ack(sequence, exchange_context)
                     if handler_session.should_rollover:
                         handler_session.close()
@@ -4077,6 +4318,7 @@ class RoutineFlightServer(_FlightServerBase):
                 elif chunk.app_metadata:
                     control = _decode_control(chunk.app_metadata)
                     _require_tuple(control["tuple"], open_control["tuple"])
+                    if control["version"] != version: raise ValueError("PROTOCOL: control version changed within an invocation")
                     if control["kind"] == "EndInput":
                         last_sequence = _required_uint64(control, "last_sequence", allow_zero=True)
                         if ended:
@@ -4095,6 +4337,7 @@ class RoutineFlightServer(_FlightServerBase):
             if acked_result != last_result: raise ValueError("PROTOCOL: result is not acknowledged")
             finish_id = state.mark_finish_sent(_uuid.uuid4().hex)
             writer.write_metadata(_encode_control({
+                "version": version,
                 "kind": "Finish",
                 "tuple": open_control["tuple"],
                 "status": "OK",
@@ -4108,7 +4351,7 @@ class RoutineFlightServer(_FlightServerBase):
                 state.mark_cancelled()
             if writer_started and key is not None:
                 try:
-                    writer.write_metadata(_encode_control({"kind": "Error", "tuple": open_control["tuple"], "status": "ERROR", "reason": _safe_error(exc)}))
+                    writer.write_metadata(_encode_control({"version": version, "kind": "Error", "tuple": open_control["tuple"], "status": "ERROR", "reason": _safe_error(exc)}))
                 except Exception:
                     pass
             raise

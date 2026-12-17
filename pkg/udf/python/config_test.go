@@ -61,11 +61,11 @@ func TestClientConfigRejectsInvalidInvocationBudgets(t *testing.T) {
 func TestClientConfigMatchesWorkerHandlerTimeoutContract(t *testing.T) {
 	config := &ClientConfig{
 		Enabled: true, AllowUnisolated: true, ServerAddress: "127.0.0.1:50051",
-		RequestTimeout: maxHandlerTimeout,
+		RequestTimeout: time.Hour, // the worker's handler timeout limit
 	}
 	require.NoError(t, config.Validate())
 
-	config.RequestTimeout = maxHandlerTimeout + time.Nanosecond
+	config.RequestTimeout = time.Hour + time.Nanosecond
 	require.ErrorContains(t, config.Validate(), "request timeout")
 }
 

@@ -36,13 +36,13 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/testutil/clusteradmission"
 	"github.com/matrixorigin/matrixone/pkg/udf"
-	"github.com/matrixorigin/matrixone/pkg/udf/protocol"
+	"github.com/matrixorigin/matrixone/pkg/xcall/remote/protocol"
 	"github.com/stretchr/testify/require"
 )
 
 var realWorkerBenchmarkRun atomic.Uint64
 
-func TestGatewayExecutesAgainstRealPythonWorker(t *testing.T) {
+func TestRuntimeExecutesAgainstRealPythonWorker(t *testing.T) {
 	python, err := exec.LookPath("python3")
 	require.NoError(t, err, "python3 is required for the real worker contract test")
 	workerPath := realWorkerPath(t)
@@ -69,7 +69,7 @@ func TestGatewayExecutesAgainstRealPythonWorker(t *testing.T) {
 		MaxTerminalBytes:     1 << 20,
 		TerminalRecordTTL:    time.Minute,
 	}
-	gateway, err := NewGatewayWithArtifactStore(cfg, artifactStore)
+	gateway, err := NewRuntime(cfg, artifactStore)
 	require.NoError(t, err)
 	defer func() {
 		_ = gateway.Close()
@@ -272,7 +272,7 @@ func TestSupervisorExecutesAgainstRealPythonWorker(t *testing.T) {
 	require.NoError(t, err)
 	artifactStore, err := NewFileArtifactStore(artifactFS, DefaultMaxArtifactBytes)
 	require.NoError(t, err)
-	gateway, err := NewGatewayWithArtifactStore(ClientConfig{
+	gateway, err := NewRuntime(ClientConfig{
 		Enabled:                  true,
 		AllowUnisolated:          true,
 		ServerAddress:            "127.0.0.1:" + strconv.Itoa(port),
@@ -322,7 +322,7 @@ func publishIntegrationArtifact(t testing.TB, store *FileArtifactStore, invocati
 	invocation.Source = ""
 }
 
-func TestGatewayRejectsThePreviousWorkerLeaseAfterRestart(t *testing.T) {
+func TestRuntimeRejectsThePreviousWorkerLeaseAfterRestart(t *testing.T) {
 	python, err := exec.LookPath("python3")
 	require.NoError(t, err, "python3 is required for the real worker contract test")
 	workerPath := realWorkerPath(t)
@@ -341,7 +341,7 @@ func TestGatewayRejectsThePreviousWorkerLeaseAfterRestart(t *testing.T) {
 		MaxTerminalBytes:     1 << 20,
 		TerminalRecordTTL:    time.Minute,
 	}
-	gateway, err := NewGateway(cfg)
+	gateway, err := NewInlineRuntime(cfg)
 	require.NoError(t, err)
 	defer gateway.Close()
 	readyContext, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -379,14 +379,14 @@ func TestGatewayRejectsThePreviousWorkerLeaseAfterRestart(t *testing.T) {
 	require.Equal(t, []int64{10}, vector.MustFixedColNoTypeCheck[int64](secondResult.GetResultVector()))
 }
 
-func TestGatewayReadinessRefreshesLeaseAfterWorkerRestart(t *testing.T) {
+func TestRuntimeReadinessRefreshesLeaseAfterWorkerRestart(t *testing.T) {
 	python, err := exec.LookPath("python3")
 	require.NoError(t, err, "python3 is required for the real worker contract test")
 	workerPath := realWorkerPath(t)
 	port := realWorkerPort(t)
 	first := startRealWorker(t, python, workerPath, port)
 
-	gateway, err := NewGateway(ClientConfig{
+	gateway, err := NewInlineRuntime(ClientConfig{
 		Enabled:              true,
 		AllowUnisolated:      true,
 		ServerAddress:        "127.0.0.1:" + strconv.Itoa(port),
@@ -404,9 +404,7 @@ func TestGatewayReadinessRefreshesLeaseAfterWorkerRestart(t *testing.T) {
 	readyContext, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	require.NoError(t, gateway.CheckLanguageReady(readyContext, udf.LanguagePython))
 	cancel()
-	gateway.mu.Lock()
-	firstEpoch := gateway.workerLeaseEpoch
-	gateway.mu.Unlock()
+	firstEpoch := gateway.Client().Stats().LeaseEpoch
 	require.NotZero(t, firstEpoch)
 
 	stopRealWorker(first)
@@ -420,14 +418,12 @@ func TestGatewayReadinessRefreshesLeaseAfterWorkerRestart(t *testing.T) {
 	readyContext, cancel = context.WithTimeout(context.Background(), 5*time.Second)
 	require.NoError(t, gateway.CheckLanguageReady(readyContext, udf.LanguagePython))
 	cancel()
-	gateway.mu.Lock()
-	secondEpoch := gateway.workerLeaseEpoch
-	gateway.mu.Unlock()
+	secondEpoch := gateway.Client().Stats().LeaseEpoch
 	require.NotZero(t, secondEpoch)
 	require.NotEqual(t, firstEpoch, secondEpoch, "readiness must bind to the replacement worker instance")
 }
 
-func TestGatewayCloseCancelsAnInFlightExchange(t *testing.T) {
+func TestRuntimeCloseCancelsAnInFlightExchange(t *testing.T) {
 	python, err := exec.LookPath("python3")
 	require.NoError(t, err, "python3 is required for the real worker contract test")
 	workerPath := realWorkerPath(t)
@@ -452,7 +448,7 @@ def add(ctx, value):
 
 	const requestTimeout = 30 * time.Second
 	const closeTimeout = 5 * time.Second
-	gateway, err := NewGateway(ClientConfig{
+	gateway, err := NewInlineRuntime(ClientConfig{
 		Enabled:              true,
 		AllowUnisolated:      true,
 		ServerAddress:        "127.0.0.1:" + strconv.Itoa(port),
@@ -560,28 +556,25 @@ waitForHandler:
 	// retained exactly one terminal fence for the accepted Open.  Inspect these
 	// after Execute has returned so the assertion is about the real Flight path,
 	// rather than a helper's cleanup callback.
-	gateway.admissionMu.Lock()
-	require.Empty(t, gateway.admittedGroups)
-	require.Empty(t, gateway.active)
-	closedEpoch := gateway.closedGroups[scopedGroupKey(invocation.Tuple.AccountID, invocation.Tuple.GroupID)]
-	gateway.admissionMu.Unlock()
-	require.Equal(t, uint64(1), closedEpoch)
-	entries, _ := gateway.ledger.Counts()
-	require.Equal(t, 1, entries, "accepted Open retains one terminal tombstone")
+	stats := gateway.Client().Stats()
+	require.Zero(t, stats.AdmittedGroups)
+	require.Zero(t, stats.ActiveInvocations)
+	require.Equal(t, 1, stats.ClosedGroups, "the accepted Open closes its group epoch")
+	require.Equal(t, 1, stats.LedgerEntries, "accepted Open retains one terminal tombstone")
 
 	input.Free(mp)
 	result.Free()
 	mpool.DeleteMPool(mp)
 }
 
-// BenchmarkGatewayRealPythonWorkerBurst measures the real Flight path with a
+// BenchmarkRuntimeRealPythonWorkerBurst measures the real Flight path with a
 // fixed two-row batch. The first sub-benchmark performs eight independent
 // one-batch invocations; the second performs one invocation containing eight
 // batches. The handler records module loads in a test-owned file, which makes
 // the child/import count observable instead of inferring reuse from elapsed
 // time. This is a W=1 comparison: it measures bounded burst reuse and does not
 // claim a W>1 pipeline benefit.
-func BenchmarkGatewayRealPythonWorkerBurst(b *testing.B) {
+func BenchmarkRuntimeRealPythonWorkerBurst(b *testing.B) {
 	python, err := exec.LookPath("python3")
 	if err != nil {
 		b.Skip("python3 is required for the real worker benchmark")
@@ -591,7 +584,7 @@ func BenchmarkGatewayRealPythonWorkerBurst(b *testing.B) {
 	worker := startRealWorker(b, python, workerPath, port)
 	defer stopRealWorker(worker)
 
-	gateway, err := NewGateway(ClientConfig{
+	gateway, err := NewInlineRuntime(ClientConfig{
 		Enabled:                  true,
 		AllowUnisolated:          true,
 		ServerAddress:            "127.0.0.1:" + strconv.Itoa(port),
@@ -678,12 +671,12 @@ def add(ctx, value):
 	})
 }
 
-// BenchmarkGatewayRealPythonWorkerLargeBatch compares the two handler modes
+// BenchmarkRuntimeRealPythonWorkerLargeBatch compares the two handler modes
 // on one 8,192-row batch. The small-batch burst benchmark above is dominated
 // by process startup and Flight control traffic; this benchmark makes the
 // scalar conversion cost visible while keeping the complete Gateway/Flight/
 // worker/materialization path intact.
-func BenchmarkGatewayRealPythonWorkerLargeBatch(b *testing.B) {
+func BenchmarkRuntimeRealPythonWorkerLargeBatch(b *testing.B) {
 	python, err := exec.LookPath("python3")
 	if err != nil {
 		b.Skip("python3 is required for the real worker benchmark")
@@ -693,7 +686,7 @@ func BenchmarkGatewayRealPythonWorkerLargeBatch(b *testing.B) {
 	worker := startRealWorker(b, python, workerPath, port)
 	defer stopRealWorker(worker)
 
-	gateway, err := NewGateway(ClientConfig{
+	gateway, err := NewInlineRuntime(ClientConfig{
 		Enabled:                  true,
 		AllowUnisolated:          true,
 		ServerAddress:            "127.0.0.1:" + strconv.Itoa(port),
@@ -965,8 +958,13 @@ func multiValueInvocation(t *testing.T, invocation *udf.Invocation, returnTypes 
 		require.NoError(t, err)
 		args[i] = descriptor
 	}
-	returns, err := returnDescriptors(invocation.ReturnType, returnTypes)
-	require.NoError(t, err)
+	returns := make([]TypeDescriptor, len(returnTypes))
+	for i, typ := range returnTypes {
+		descriptor, err := NewTypeDescriptor(typ)
+		require.NoError(t, err)
+		returns[i] = descriptor
+	}
+	var err error
 	invocation.DefinitionFingerprint, err = DefinitionFingerprint(
 		invocation.DefinitionSchemaVersion, invocation.Handler, invocation.Mode,
 		invocation.NullPolicy, invocation.ABIContract, invocation.AdapterVersion,
@@ -976,7 +974,7 @@ func multiValueInvocation(t *testing.T, invocation *udf.Invocation, returnTypes 
 	require.NoError(t, err)
 }
 
-func testRealWorkerMultiValue(t *testing.T, gateway *Gateway, artifactStore *FileArtifactStore) {
+func testRealWorkerMultiValue(t *testing.T, gateway *Runtime, artifactStore *FileArtifactStore) {
 	returnTypes := []types.Type{types.T_int64.ToType(), types.T_varchar.ToType()}
 	sources := map[string]string{
 		ModeScalar: "def add(ctx, value):\n    return None if value == 2 else (value + 10, 'v' + str(value))\n",

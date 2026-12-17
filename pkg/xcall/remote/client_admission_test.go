@@ -12,60 +12,47 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package python
+package remote
 
 import (
 	"errors"
-	"fmt"
-	"strings"
 	"testing"
 	"time"
 
-	"github.com/google/uuid"
-	"github.com/matrixorigin/matrixone/pkg/udf"
-	"github.com/matrixorigin/matrixone/pkg/udf/protocol"
+	"github.com/matrixorigin/matrixone/pkg/xcall/remote/protocol"
 	"github.com/stretchr/testify/require"
 )
 
-var testGroupExpiry = time.Now().Add(protocol.GroupIdentityLifetime).UnixMilli()
-
-func testGroupID(label string) string {
-	if strings.HasPrefix(label, "py1/") {
-		return label
-	}
-	return fmt.Sprintf("py1/%d/%s", testGroupExpiry, uuid.NewSHA1(uuid.Nil, []byte(label)))
-}
-
-func newAdmissionTestGateway(t *testing.T, maxActive int) *Gateway {
+func newAdmissionTestGateway(t *testing.T, maxActive int) *Client {
 	t.Helper()
-	gateway, err := NewGateway(ClientConfig{
-		Enabled:              true,
-		AllowUnisolated:      true,
-		ServerAddress:        "127.0.0.1:1",
+	return newTestClient(t, Config{
 		MaxActiveInvocations: maxActive,
 		MaxTerminalEntries:   8,
 		MaxTerminalBytes:     1 << 20,
 		TerminalRecordTTL:    time.Minute,
-	})
-	require.NoError(t, err)
-	return gateway
+	}, nil)
 }
 
-func admitTestInvocation(g *Gateway, invocation *udf.Invocation) (*invocationAdmission, error) {
+// testCall is the identity of a call, as the admission tests vary it.
+type testCall struct{ Tuple protocol.FencingTuple }
+
+func newTestCall() *testCall { return &testCall{Tuple: validTuple()} }
+
+func admitTestInvocation(g *Client, call *testCall) (*invocationAdmission, error) {
 	release, err := g.reserveInvocationSlot()
 	if err != nil {
 		return nil, err
 	}
-	admission, err := g.admitInvocation(invocation, release)
+	admission, err := g.admitInvocation(call.Tuple, release)
 	if err != nil {
 		release()
 	}
 	return admission, err
 }
 
-func TestGatewayAdmissionFencesDuplicateAndReleasesOnce(t *testing.T) {
+func TestClientAdmissionFencesDuplicateAndReleasesOnce(t *testing.T) {
 	gateway := newAdmissionTestGateway(t, 2)
-	in := validInvocation()
+	in := newTestCall()
 	admission, err := admitTestInvocation(gateway, in)
 	require.NoError(t, err)
 	registered, active, inFlight := admission.group.Counts()
@@ -89,12 +76,12 @@ func TestGatewayAdmissionFencesDuplicateAndReleasesOnce(t *testing.T) {
 	require.ErrorIs(t, err, protocol.ErrDuplicate)
 }
 
-func TestGatewayAdmissionRejectsAfterClose(t *testing.T) {
+func TestClientAdmissionRejectsAfterClose(t *testing.T) {
 	gateway := newAdmissionTestGateway(t, 1)
 	require.NoError(t, gateway.Close())
 
-	_, err := admitTestInvocation(gateway, validInvocation())
-	require.ErrorIs(t, err, errGatewayClosed)
+	_, err := admitTestInvocation(gateway, newTestCall())
+	require.ErrorIs(t, err, errClientClosed)
 	if gateway.ledger != nil {
 		entries, _ := gateway.ledger.Counts()
 		require.Zero(t, entries)
@@ -102,13 +89,13 @@ func TestGatewayAdmissionRejectsAfterClose(t *testing.T) {
 	require.Len(t, gateway.active, 0)
 }
 
-func TestGatewayAdmissionRejectsAtKWithoutLeavingLedgerEntry(t *testing.T) {
+func TestClientAdmissionRejectsAtKWithoutLeavingLedgerEntry(t *testing.T) {
 	gateway := newAdmissionTestGateway(t, 1)
-	first := validInvocation()
+	first := newTestCall()
 	firstAdmission, err := admitTestInvocation(gateway, first)
 	require.NoError(t, err)
 
-	second := validInvocation()
+	second := newTestCall()
 	second.Tuple.GroupID = testGroupID("second-group")
 	second.Tuple.InvocationID = "second-invocation"
 	_, err = admitTestInvocation(gateway, second)
@@ -126,11 +113,11 @@ func TestGatewayAdmissionRejectsAtKWithoutLeavingLedgerEntry(t *testing.T) {
 	require.Len(t, gateway.active, 0)
 }
 
-func TestGatewayAdmissionReclaimsOnlyClosedEpochTombstones(t *testing.T) {
+func TestClientAdmissionReclaimsOnlyClosedEpochTombstones(t *testing.T) {
 	gateway := newAdmissionTestGateway(t, 1)
 	gateway.cfg.MaxTerminalEntries = 1
 	gateway.ledgerTTL = time.Nanosecond
-	first := validInvocation()
+	first := newTestCall()
 	first.Tuple.GroupID = testGroupID("reclaim-first")
 	first.Tuple.InvocationID = "reclaim-first-invocation"
 	firstAdmission, err := admitTestInvocation(gateway, first)
@@ -140,13 +127,13 @@ func TestGatewayAdmissionReclaimsOnlyClosedEpochTombstones(t *testing.T) {
 	require.Equal(t, 1, entries)
 	gateway.ledgerTTL = time.Nanosecond
 
-	replay := validInvocation()
+	replay := newTestCall()
 	replay.Tuple.GroupID = testGroupID(first.Tuple.GroupID)
 	replay.Tuple.InvocationID = "reclaim-replay"
 	_, err = admitTestInvocation(gateway, replay)
 	require.ErrorIs(t, err, protocol.ErrDuplicate, "a closed group epoch remains fenced after its TTL")
 
-	second := validInvocation()
+	second := newTestCall()
 	second.Tuple.GroupID = testGroupID("reclaim-second")
 	second.Tuple.InvocationID = "reclaim-second-invocation"
 	secondAdmission, err := admitTestInvocation(gateway, second)
@@ -156,9 +143,9 @@ func TestGatewayAdmissionReclaimsOnlyClosedEpochTombstones(t *testing.T) {
 	require.Zero(t, entries)
 }
 
-func TestGatewayAdmissionAcceptedSendIsTerminalOnTransportFailure(t *testing.T) {
+func TestClientAdmissionAcceptedSendIsTerminalOnTransportFailure(t *testing.T) {
 	gateway := newAdmissionTestGateway(t, 1)
-	in := validInvocation()
+	in := newTestCall()
 	admission, err := admitTestInvocation(gateway, in)
 	require.NoError(t, err)
 	require.NoError(t, admission.finish(true, protocol.ReasonFailure))
@@ -168,7 +155,7 @@ func TestGatewayAdmissionAcceptedSendIsTerminalOnTransportFailure(t *testing.T) 
 	require.Len(t, gateway.active, 0)
 }
 
-func TestGatewayAdmissionRetriesOwnerCleanupAfterGroupReleaseFailure(t *testing.T) {
+func TestClientAdmissionRetriesOwnerCleanupAfterGroupReleaseFailure(t *testing.T) {
 	gateway := newAdmissionTestGateway(t, 1)
 	require.NoError(t, gateway.ensureAdmissionState())
 
@@ -192,7 +179,7 @@ func TestGatewayAdmissionRetriesOwnerCleanupAfterGroupReleaseFailure(t *testing.
 	require.NoError(t, credit.Add("release-retry-key", 16, time.Now().Add(time.Minute)))
 
 	admission := &invocationAdmission{
-		gateway: gateway, group: group, credit: credit,
+		client: gateway, group: group, credit: credit,
 		key: "release-retry-key", groupKey: "release-retry", invocationID: "member", memberOpen: true,
 	}
 	require.ErrorContains(t, admission.finish(true, protocol.ReasonFailure), "injected group release failure")
@@ -203,18 +190,18 @@ func TestGatewayAdmissionRetriesOwnerCleanupAfterGroupReleaseFailure(t *testing.
 	require.NoError(t, admission.finish(true, protocol.ReasonFailure))
 }
 
-func TestGatewayAdmissionReservesClosedGroupCapacityWhileActive(t *testing.T) {
+func TestClientAdmissionReservesClosedGroupCapacityWhileActive(t *testing.T) {
 	gateway := newAdmissionTestGateway(t, 2)
 	gateway.closedGroupLimit = 1
 	gateway.closedGroupByteLimit = 1 << 20
 
-	first := validInvocation()
+	first := newTestCall()
 	first.Tuple.GroupID = testGroupID("reserved-first")
 	first.Tuple.InvocationID = "first"
 	firstAdmission, err := admitTestInvocation(gateway, first)
 	require.NoError(t, err)
 
-	second := validInvocation()
+	second := newTestCall()
 	second.Tuple.GroupID = testGroupID("reserved-second")
 	second.Tuple.InvocationID = "second"
 	_, err = admitTestInvocation(gateway, second)
@@ -233,7 +220,7 @@ func TestGatewayAdmissionReservesClosedGroupCapacityWhileActive(t *testing.T) {
 
 	// A new epoch of the same group reuses its already-reserved fence. A
 	// different group remains rejected until the immutable group deadline passes.
-	reentry := validInvocation()
+	reentry := newTestCall()
 	reentry.Tuple.GroupID = testGroupID(first.Tuple.GroupID)
 	reentry.Tuple.GroupEpoch = 2
 	reentry.Tuple.InvocationID = "reentry"
@@ -245,12 +232,12 @@ func TestGatewayAdmissionReservesClosedGroupCapacityWhileActive(t *testing.T) {
 	require.ErrorIs(t, err, protocol.ErrLedgerFull)
 }
 
-func TestGatewayAdmissionScopesGroupByAccount(t *testing.T) {
+func TestClientAdmissionScopesGroupByAccount(t *testing.T) {
 	gateway := newAdmissionTestGateway(t, 2)
-	first := validInvocation()
+	first := newTestCall()
 	first.Tuple.GroupID = testGroupID("same-name")
 	first.Tuple.InvocationID = "account-one"
-	second := validInvocation()
+	second := newTestCall()
 	second.Tuple.AccountID = 2
 	second.Tuple.GroupID = testGroupID(first.Tuple.GroupID)
 	second.Tuple.InvocationID = "account-two"
@@ -274,7 +261,7 @@ func TestGatewayAdmissionScopesGroupByAccount(t *testing.T) {
 	gateway.admissionMu.Unlock()
 }
 
-func TestGatewayAdmissionRetiresExpiredGroups(t *testing.T) {
+func TestClientAdmissionRetiresExpiredGroups(t *testing.T) {
 	gateway := newAdmissionTestGateway(t, 2)
 	gateway.closedGroupLimit = 2
 	gateway.ledgerTTL = time.Nanosecond
@@ -283,7 +270,7 @@ func TestGatewayAdmissionRetiresExpiredGroups(t *testing.T) {
 	var oldID, oldestID string
 	for window := 0; window < 3; window++ {
 		for i := 0; i < 2; i++ {
-			in := validInvocation()
+			in := newTestCall()
 			var err error
 			in.Tuple.GroupID, err = protocol.NewGroupIdentity(now)
 			require.NoError(t, err)
@@ -298,7 +285,7 @@ func TestGatewayAdmissionRetiresExpiredGroups(t *testing.T) {
 		}
 		now = now.Add(protocol.GroupIdentityLifetime + time.Second)
 		for _, epoch := range []uint64{1, 2} {
-			replay := validInvocation()
+			replay := newTestCall()
 			replay.Tuple.GroupID = oldID
 			replay.Tuple.GroupEpoch = epoch
 			replay.Tuple.InvocationID = "late-new-member"
@@ -306,7 +293,7 @@ func TestGatewayAdmissionRetiresExpiredGroups(t *testing.T) {
 			require.ErrorIs(t, err, protocol.ErrGroupClosed)
 		}
 	}
-	fresh := validInvocation()
+	fresh := newTestCall()
 	var err error
 	fresh.Tuple.GroupID, err = protocol.NewGroupIdentity(now)
 	require.NoError(t, err)
@@ -314,7 +301,7 @@ func TestGatewayAdmissionRetiresExpiredGroups(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, admitted.finish(false, protocol.ReasonPartialOpenError))
 	require.NotContains(t, gateway.closedGroups, scopedGroupKey(1, oldestID))
-	replay := validInvocation()
+	replay := newTestCall()
 	replay.Tuple.GroupID, replay.Tuple.GroupEpoch = oldestID, 2
 	_, err = admitTestInvocation(gateway, replay)
 	require.ErrorIs(t, err, protocol.ErrGroupClosed)
@@ -326,13 +313,13 @@ func TestGatewayAdmissionRetiresExpiredGroups(t *testing.T) {
 	require.LessOrEqual(t, gateway.closedGroupBytes, int64(2*(len(scopedGroupKey(1, oldID))+8)))
 }
 
-func TestGatewayAdmissionKeepsActiveExpiredGroup(t *testing.T) {
+func TestClientAdmissionKeepsActiveExpiredGroup(t *testing.T) {
 	gateway := newAdmissionTestGateway(t, 2)
 	gateway.closedGroupLimit = 2
 	gateway.ledgerTTL = time.Nanosecond
 	now := protocol.GroupNow()
 	gateway.groupNow = func() time.Time { return now }
-	first := validInvocation()
+	first := newTestCall()
 	var err error
 	first.Tuple.GroupID, err = protocol.NewGroupIdentity(now)
 	require.NoError(t, err)
@@ -344,7 +331,7 @@ func TestGatewayAdmissionKeepsActiveExpiredGroup(t *testing.T) {
 	a, err = admitTestInvocation(gateway, first)
 	require.NoError(t, err)
 	now = now.Add(protocol.GroupIdentityLifetime + time.Second)
-	second := validInvocation()
+	second := newTestCall()
 	second.Tuple.GroupID, err = protocol.NewGroupIdentity(now)
 	require.NoError(t, err)
 	b, err := admitTestInvocation(gateway, second)
@@ -355,7 +342,7 @@ func TestGatewayAdmissionKeepsActiveExpiredGroup(t *testing.T) {
 	require.NoError(t, a.finish(true, protocol.ReasonInputEOF))
 	require.NoError(t, b.finish(false, protocol.ReasonPartialOpenError))
 	require.Empty(t, gateway.active)
-	third := validInvocation()
+	third := newTestCall()
 	third.Tuple.GroupID, err = protocol.NewGroupIdentity(now)
 	require.NoError(t, err)
 	c, err := admitTestInvocation(gateway, third)
@@ -365,7 +352,7 @@ func TestGatewayAdmissionKeepsActiveExpiredGroup(t *testing.T) {
 	require.Zero(t, gateway.reservedGroupBytes)
 }
 
-func TestGatewayAdmissionRejectsInvalidGroupDeadline(t *testing.T) {
+func TestClientAdmissionRejectsInvalidGroupDeadline(t *testing.T) {
 	gateway := newAdmissionTestGateway(t, 1)
 	now := time.Unix(100, 0)
 	gateway.groupNow = func() time.Time { return now }
@@ -374,7 +361,7 @@ func TestGatewayAdmissionRejectsInvalidGroupDeadline(t *testing.T) {
 	farFuture, err := protocol.NewGroupIdentity(now.Add(protocol.GroupIdentityRenewalMargin + time.Millisecond))
 	require.NoError(t, err)
 	for _, id := range []string{"legacy-group", expired, farFuture} {
-		in := validInvocation()
+		in := newTestCall()
 		in.Tuple.GroupID = id
 		_, err := admitTestInvocation(gateway, in)
 		require.Error(t, err)
@@ -384,7 +371,7 @@ func TestGatewayAdmissionRejectsInvalidGroupDeadline(t *testing.T) {
 	}
 	boundary, err := protocol.NewGroupIdentity(now.Add(protocol.GroupIdentityRenewalMargin))
 	require.NoError(t, err)
-	in := validInvocation()
+	in := newTestCall()
 	in.Tuple.GroupID = boundary
 	a, err := admitTestInvocation(gateway, in)
 	require.NoError(t, err, "exact maximum future deadline remains admissible")

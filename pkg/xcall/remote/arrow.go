@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package python
+package remote
 
 import (
 	"bytes"
@@ -68,21 +68,21 @@ type TypeDescriptor struct {
 
 func NewTypeDescriptor(typ types.Type) (TypeDescriptor, error) {
 	// MEDIUMINT uses INT32 storage, but Width=24 is a value-domain contract,
-	// not display metadata. The current Python ABI has no 24-bit integer
+	// not display metadata. The type descriptor contract has no 24-bit integer
 	// descriptor, so reject it before normalization can widen the domain.
 	if typ.IsMediumInt() {
-		return TypeDescriptor{}, udferr.Newf("python udf does not support MEDIUMINT")
+		return TypeDescriptor{}, udferr.Newf("remote udf does not support MEDIUMINT")
 	}
 	// Planner types use scale=-1 as the sentinel for types whose SQL
 	// definition has no scale (for example INT and BINARY).  That sentinel is
-	// an internal planner representation and cannot cross the Python ABI:
+	// an internal planner representation and cannot cross the type descriptor contract:
 	// descriptors are canonical and use zero for every non-applicable field.
 	// Likewise, display widths on numeric types are not part of their value
 	// contract.  Normalize those fields here so SQL planner metadata and the
 	// persisted/Arrow descriptor have one stable representation.
 	width := typ.Width
 	scale := typ.Scale
-	// typeswitch:partial only vecf32/vecf64 have metadata in the current Python ABI.
+	// typeswitch:partial only vecf32/vecf64 have metadata in the type descriptor contract.
 	switch typ.Oid {
 	case types.T_decimal64, types.T_decimal128:
 		if scale < 0 {
@@ -101,7 +101,7 @@ func NewTypeDescriptor(typ types.Type) (TypeDescriptor, error) {
 		scale = 0
 	}
 	d := TypeDescriptor{TypeID: int32(typ.Oid), Width: width, Scale: scale, Charset: typ.Charset, OffsetWidth: 32}
-	// typeswitch:partial the Python ABI admits float32/64 and vecf32/64; default rejects other floats/vectors.
+	// typeswitch:partial the type descriptor contract admits float32/64 and vecf32/64; default rejects other floats/vectors.
 	switch typ.Oid {
 	case types.T_json:
 		d.JSONEncoding = "canonical_text"
@@ -114,12 +114,12 @@ func NewTypeDescriptor(typ types.Type) (TypeDescriptor, error) {
 		types.T_binary, types.T_varbinary, types.T_blob,
 		types.T_array_float32, types.T_array_float64:
 	default:
-		return TypeDescriptor{}, udferr.Newf("python udf does not support MatrixOne type %s", typ.String())
+		return TypeDescriptor{}, udferr.Newf("remote udf does not support MatrixOne type %s", typ.String())
 	}
 	// typeswitch:partial only admitted vecf32/vecf64 use the fixed-size-list dimension contract.
 	if typ.Oid == types.T_array_float32 || typ.Oid == types.T_array_float64 {
 		if typ.Width <= 0 {
-			return TypeDescriptor{}, udferr.Newf("python udf requires a positive vector dimension for %s", typ.String())
+			return TypeDescriptor{}, udferr.Newf("remote udf requires a positive vector dimension for %s", typ.String())
 		}
 		d.OffsetWidth = 0
 	}
@@ -153,6 +153,7 @@ func (d TypeDescriptor) Fingerprint() (string, error) {
 		physicalFingerprint = "@P[16]"
 	}
 	h := sha256.New()
+	// The salt predates the remote runtime; changing it changes every stored fingerprint.
 	h.Write([]byte("matrixone-python-udf-type\x00"))
 	h.Write(canonical)
 	h.Write([]byte{0})
@@ -199,7 +200,7 @@ func (d TypeDescriptor) Validate() error {
 		return udferr.Newf("TYPE_CONTRACT: temporal descriptor must use sql_zero_struct encoding")
 	}
 
-	// typeswitch:partial validate the frozen Python ABI; default rejects unsupported float/vector IDs.
+	// typeswitch:partial validate the frozen type descriptor contract; default rejects unsupported float/vector IDs.
 	switch oid {
 	case types.T_bool, types.T_int8, types.T_int16, types.T_int32, types.T_int64,
 		types.T_uint8, types.T_uint16, types.T_uint32, types.T_uint64,
@@ -257,7 +258,7 @@ func (d TypeDescriptor) Validate() error {
 }
 
 func (d TypeDescriptor) arrowType() (arrow.DataType, error) {
-	// typeswitch:partial only float32/64 and vecf32/64 have Python Arrow mappings; default rejects others.
+	// typeswitch:partial only float32/64 and vecf32/64 have Arrow mappings; default rejects others.
 	switch types.T(d.TypeID) {
 	case types.T_bool:
 		return arrow.FixedWidthTypes.Boolean, nil
@@ -529,7 +530,7 @@ func BuildInputRecordRange(inputs []*vector.Vector, args []types.Type, start, le
 }
 
 // inputBatchEncoder owns the immutable descriptor/schema portion of the
-// Gateway input boundary for one invocation.  Building it once avoids
+// client input boundary for one invocation.  Building it once avoids
 // re-creating TypeDescriptor, Field metadata, and the Arrow Schema for every
 // physical batch and every size probe.  The record builder and encoded bytes
 // remain per batch, so the encoder does not retain input or output buffers.
@@ -545,7 +546,7 @@ type inputBatchEncoder struct {
 
 func newInputBatchEncoder(inputs []*vector.Vector, args []types.Type) (*inputBatchEncoder, error) {
 	if len(inputs) != len(args) {
-		return nil, udferr.Newf("invalid Python UDF input shape")
+		return nil, udferr.Newf("invalid remote UDF input shape")
 	}
 	fields := make([]arrow.Field, len(args))
 	descriptors := make([]TypeDescriptor, len(args))
@@ -591,7 +592,7 @@ func newInputBatchEncoder(inputs []*vector.Vector, args []types.Type) (*inputBat
 
 func (e *inputBatchEncoder) encode(record arrow.RecordBatch, maxBytes int64) ([]ArrowFrame, error) {
 	if e == nil {
-		return nil, udferr.Newf("invalid Python UDF input encoder")
+		return nil, udferr.Newf("invalid remote UDF input encoder")
 	}
 	if e.wire == nil {
 		e.wire = &inputBatchWireEncoder{schema: e.schema}
@@ -608,7 +609,7 @@ func (e *inputBatchEncoder) close() error {
 
 func (e *inputBatchEncoder) build(start, length int) (arrow.RecordBatch, *arrow.Schema, error) {
 	if e == nil || start < 0 || length <= 0 {
-		return nil, nil, udferr.Newf("invalid Python UDF input shape")
+		return nil, nil, udferr.Newf("invalid remote UDF input shape")
 	}
 	for i, input := range e.inputs {
 		if input.Length() == 0 || (!input.IsConst() && input.Length() < start+length) {
@@ -908,7 +909,7 @@ func appendInputValue(
 		}
 		return nil
 	}
-	// typeswitch:partial encode only validated Python ABI float32/64 and vecf32/64, rejecting other types.
+	// typeswitch:partial encode only contract float32/64 and vecf32/64, rejecting other types.
 	switch typ.Oid {
 	case types.T_bool:
 		b := builder.(*array.BooleanBuilder)
@@ -1056,7 +1057,7 @@ func appendInputValue(
 }
 
 // canonicalJSONInput converts MatrixOne's binary JSON rendering into the
-// compact UTF-8 text required by the Python ABI.  ByteJson.String is intended
+// compact UTF-8 text required by the type descriptor contract.  ByteJson.String is intended
 // for SQL display and includes object/array whitespace; passing it directly
 // would make a valid object fail the worker's canonical-text check even
 // though scalar JSON values happen to work.
@@ -1266,10 +1267,10 @@ func AppendArrowResult(descriptor TypeDescriptor, input arrow.Array, result vect
 		return udferr.Newf("TYPE_CONTRACT: missing Arrow result")
 	}
 	if result == nil {
-		return udferr.Newf("python udf: missing result wrapper")
+		return udferr.Newf("remote udf: missing result wrapper")
 	}
 	// AppendArrowResult is also the public adapter boundary used by runtimes
-	// other than the Flight Gateway. Do not let an invalid manually-built
+	// other than the Flight client. Do not let an invalid manually-built
 	// descriptor become executable merely because its Arrow physical type can
 	// be constructed (for example DECIMAL64 precision 19).
 	if err := descriptor.Validate(); err != nil {
@@ -1285,7 +1286,7 @@ func AppendArrowResult(descriptor TypeDescriptor, input arrow.Array, result vect
 		return nil
 	}
 	if mp == nil {
-		return udferr.Newf("python udf: missing memory pool for Arrow result")
+		return udferr.Newf("remote udf: missing memory pool for Arrow result")
 	}
 	result.GetResultVector().SetTypeScale(descriptor.Scale)
 	typ := types.T(descriptor.TypeID)

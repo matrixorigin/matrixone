@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package python
+package remote
 
 import (
 	"context"
@@ -24,8 +24,6 @@ import (
 	"time"
 
 	"github.com/apache/arrow-go/v18/arrow/flight/gen/flight"
-	"github.com/matrixorigin/matrixone/pkg/udf"
-	"github.com/matrixorigin/matrixone/pkg/udf/protocol"
 	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"google.golang.org/grpc"
 )
@@ -51,7 +49,7 @@ func (c *blockedCapabilityClient) DoAction(ctx context.Context, _ *flight.Action
 }
 
 func TestCancelledReadinessDoesNotWaitForOtherProbe(t *testing.T) {
-	gateway, err := NewGateway(ClientConfig{Enabled: true, AllowUnisolated: true, ServerAddress: "127.0.0.1:1", RequestTimeout: 30 * time.Second})
+	gateway, err := NewClient(Config{ServerAddress: "127.0.0.1:1", RequestTimeout: 30 * time.Second}, nil, testLanguage{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -59,7 +57,7 @@ func TestCancelledReadinessDoesNotWaitForOtherProbe(t *testing.T) {
 	client := &blockedCapabilityClient{started: make(chan struct{}), release: make(chan struct{})}
 	gateway.flight = client
 	firstDone := make(chan error, 1)
-	go func() { firstDone <- gateway.CheckLanguageReady(context.Background(), udf.LanguagePython) }()
+	go func() { firstDone <- gateway.Ready(context.Background(), testLanguageName) }()
 	select {
 	case <-client.started:
 	case <-time.After(time.Second):
@@ -71,7 +69,7 @@ func TestCancelledReadinessDoesNotWaitForOtherProbe(t *testing.T) {
 	secondDone := make(chan error, 1)
 	go func() {
 		close(secondStarted)
-		secondDone <- gateway.CheckLanguageReady(ctx, udf.LanguagePython)
+		secondDone <- gateway.Ready(ctx, testLanguageName)
 	}()
 	<-secondStarted
 	blocked := false
@@ -124,7 +122,7 @@ func TestCapabilityWaitersIsolateOwnerCancellation(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				g, err := NewGateway(ClientConfig{Enabled: true, AllowUnisolated: true, ServerAddress: "127.0.0.1:1", RequestTimeout: 30 * time.Second})
+				g, err := NewClient(Config{ServerAddress: "127.0.0.1:1", RequestTimeout: 30 * time.Second}, nil, testLanguage{})
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -144,7 +142,7 @@ func TestCapabilityWaitersIsolateOwnerCancellation(t *testing.T) {
 					defer cancelTimeout()
 				}
 				ownerDone := make(chan error, 1)
-				go func() { ownerDone <- g.CheckLanguageReady(ownerCtx, udf.LanguagePython) }()
+				go func() { ownerDone <- g.Ready(ownerCtx, testLanguageName) }()
 				synctest.Wait()
 
 				type result struct {
@@ -197,7 +195,7 @@ func TestCapabilityWaitersIsolateOwnerCancellation(t *testing.T) {
 }
 
 func TestCapabilityInvalidationDoesNotWaitForProbe(t *testing.T) {
-	g, err := NewGateway(ClientConfig{Enabled: true, AllowUnisolated: true, ServerAddress: "127.0.0.1:1", RequestTimeout: time.Second})
+	g, err := NewClient(Config{ServerAddress: "127.0.0.1:1", RequestTimeout: time.Second}, nil, testLanguage{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -226,7 +224,7 @@ func TestCapabilityInvalidationDoesNotWaitForProbe(t *testing.T) {
 }
 
 func TestStaleCapabilityFailurePreservesNewGeneration(t *testing.T) {
-	g := &Gateway{capabilityGeneration: 2, capabilityReady: true, workerLeaseEpoch: 42}
+	g := &Client{capabilityGeneration: 2, capabilityReady: true, workerLeaseEpoch: 42}
 	g.invalidateCapabilities(1)
 	if !g.capabilityReady || g.workerLeaseEpoch != 42 {
 		t.Fatal("old failure invalidated new lease")
@@ -237,34 +235,11 @@ func TestStaleCapabilityFailurePreservesNewGeneration(t *testing.T) {
 	}
 }
 
-func currentTestCapabilities() capabilityResponse {
-	response := capabilityResponse{
-		GroupIdentityContract:      protocol.GroupIdentityContract,
-		ProtocolVersion:            protocol.Version,
-		ABIContract:                udf.PythonABIContract,
-		AdapterVersion:             udf.PythonAdapterVersion,
-		SDKVersion:                 udf.PythonSDKVersion,
-		DefinitionSchemaVersion:    udf.PythonDefinitionSchemaVersion,
-		PlanContractVersion:        udf.PythonPlanContractVersion,
-		TypeDescriptorContract:     udf.PythonTypeDescriptorContract,
-		TimezoneDatabaseVersion:    currentTimezoneDatabaseVersion(),
-		Modes:                      []string{ModeScalar, ModeVector},
-		NullPolicies:               []string{NullCallHandler, NullReturnNull},
-		WindowBatches:              1,
-		MaxExecutionFrameBytes:     1 << 30,
-		MaxHandlerProcesses:        DefaultWorkerMaxHandlerProcesses,
-		MaxAccountHandlerProcesses: DefaultWorkerMaxAccountHandlers,
-		MaxOwnerHandlerProcesses:   DefaultWorkerMaxOwnerHandlers,
-	}
-	response.LeaseEpoch = 42
-	return response
-}
-
 type delayedCapabilityClient struct {
 	flight.FlightServiceClient
 	started  chan struct{}
 	release  chan struct{}
-	response capabilityResponse
+	response Capabilities
 }
 
 func (c *delayedCapabilityClient) DoAction(ctx context.Context, _ *flight.Action, _ ...grpc.CallOption) (flight.FlightService_DoActionClient, error) {
@@ -276,7 +251,7 @@ func (c *delayedCapabilityClient) DoAction(ctx context.Context, _ *flight.Action
 func TestCapabilityLateResponseCannotRepublish(t *testing.T) {
 	for _, closeGateway := range []bool{false, true} {
 		t.Run(map[bool]string{false: "invalidate", true: "close"}[closeGateway], func(t *testing.T) {
-			g, err := NewGateway(ClientConfig{Enabled: true, AllowUnisolated: true, ServerAddress: "127.0.0.1:1", RequestTimeout: time.Second})
+			g, err := NewClient(Config{ServerAddress: "127.0.0.1:1", RequestTimeout: time.Second}, nil, testLanguage{})
 			if err != nil {
 				t.Fatal(err)
 			}

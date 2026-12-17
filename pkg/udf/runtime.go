@@ -35,7 +35,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
-	"github.com/matrixorigin/matrixone/pkg/udf/protocol"
+	"github.com/matrixorigin/matrixone/pkg/xcall/remote/protocol"
 )
 
 const (
@@ -109,7 +109,7 @@ func InProcessDefinitionSchemaVersion(language string) (version int, ok bool) {
 // handler. It is intentionally separate from plan metadata: a prepared plan
 // may be reused by many statements, while these values are frozen once per
 // execution. The JSON form is also the cross-process contract used by the
-// Gateway and worker.
+// remote client and worker.
 type StatementContext struct {
 	ContractVersion         int      `json:"contract_version"`
 	StatementTimestampUTC   int64    `json:"statement_timestamp_utc"`

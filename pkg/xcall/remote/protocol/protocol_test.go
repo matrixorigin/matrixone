@@ -65,7 +65,7 @@ func TestControlRejectsUnknownEnvelopeFields(t *testing.T) {
 }
 
 func TestControlRejectsDuplicateJSONFields(t *testing.T) {
-	wire := []byte(`{"version":1,"kind":"InputBatch","tuple":{"account_id":1,"statement_id":"statement","group_id":"group","group_epoch":2,"invocation_id":"invocation","lease_epoch":3},"sequence":1,"sequence":2}`)
+	wire := []byte(`{"version":2,"kind":"InputBatch","tuple":{"account_id":1,"statement_id":"statement","group_id":"group","group_epoch":2,"invocation_id":"invocation","lease_epoch":3},"sequence":1,"sequence":2}`)
 	_, err := UnmarshalControl(wire)
 	require.ErrorIs(t, err, ErrProtocol)
 	require.ErrorContains(t, err, "duplicate control JSON field")
@@ -83,14 +83,14 @@ func TestControlRejectsExcessiveJSONNesting(t *testing.T) {
 
 	// The same bound must protect an incoming frame even when it was produced
 	// by an older or non-Go peer that did not enforce the outbound check.
-	outer := `{"version":1,"kind":"OpenInvocation","tuple":{"account_id":1,"statement_id":"statement","group_id":"group","group_epoch":2,"invocation_id":"invocation","lease_epoch":3},"payload":` + deepPayload + `}`
+	outer := `{"version":2,"kind":"OpenInvocation","tuple":{"account_id":1,"statement_id":"statement","group_id":"group","group_epoch":2,"invocation_id":"invocation","lease_epoch":3},"payload":` + deepPayload + `}`
 	_, err = UnmarshalControl([]byte(outer))
 	require.ErrorContains(t, err, "nesting exceeds")
 }
 
 func TestOpenInvocationPayloadMustBeObject(t *testing.T) {
 	for _, payload := range []string{"null", "[]", `"text"`} {
-		wire := []byte(`{"version":1,"kind":"OpenInvocation","tuple":{"account_id":1,"statement_id":"statement","group_id":"group","group_epoch":2,"invocation_id":"invocation","lease_epoch":3},"payload":` + payload + `}`)
+		wire := []byte(`{"version":2,"kind":"OpenInvocation","tuple":{"account_id":1,"statement_id":"statement","group_id":"group","group_epoch":2,"invocation_id":"invocation","lease_epoch":3},"payload":` + payload + `}`)
 		_, err := UnmarshalControl(wire)
 		require.ErrorIs(t, err, ErrProtocol)
 		require.ErrorContains(t, err, "payload must be a JSON object")
@@ -117,7 +117,7 @@ func TestControlFieldsBelongToTheirKind(t *testing.T) {
 	require.ErrorIs(t, err, ErrProtocol)
 	require.ErrorContains(t, err, "not valid for control kind")
 
-	_, err = UnmarshalControl([]byte(`{"version":1,"kind":"Unknown","tuple":{"account_id":1,"statement_id":"statement","group_id":"group","group_epoch":2,"invocation_id":"invocation","lease_epoch":3}}`))
+	_, err = UnmarshalControl([]byte(`{"version":2,"kind":"Unknown","tuple":{"account_id":1,"statement_id":"statement","group_id":"group","group_epoch":2,"invocation_id":"invocation","lease_epoch":3}}`))
 	require.ErrorIs(t, err, ErrProtocol)
 	require.ErrorContains(t, err, "unsupported control kind")
 }
@@ -202,7 +202,7 @@ func TestFencingTupleRejectsUnboundedIdentityComponents(t *testing.T) {
 }
 
 func TestUnmarshalControlRejectsInvalidWireUTF8(t *testing.T) {
-	wire := []byte(`{"version":1,"kind":"InputBatch","tuple":{"account_id":1,"statement_id":"`)
+	wire := []byte(`{"version":2,"kind":"InputBatch","tuple":{"account_id":1,"statement_id":"`)
 	wire = append(wire, 0xff)
 	wire = append(wire, []byte(`","group_id":"group","group_epoch":2,"invocation_id":"invocation","lease_epoch":3},"sequence":1}`)...)
 	_, err := UnmarshalControl(wire)
