@@ -197,16 +197,22 @@ calls back into the test is invisible to it, and every embedded root runs a
 multi-goroutine cluster. Two mechanisms keep every root under the race
 detector regularly:
 
-- **Rotation.** With `UT_RACE_ROTATION=N` (default 4) the classifier also
-  lists a sequential root when an FNV-1a hash of the seed, the root's
-  module-relative package directory and its name is 0 modulo N. The seed is
+- **Rotation.** With `UT_RACE_ROTATION=N` (default 16) the sequential roots
+  are split into N fixed buckets and one of them also runs under `-race`.
+  Roots listed in `UT_RACE_COST_PROFILE` are spread longest-first, each into
+  the bucket with the least profiled cost so far, so every bucket carries
+  about 1/N of the profiled race cost (on main: 338–339 s of 5422 s in every
+  one of 16 buckets) and the expensive roots never pile up in one bucket. An
+  unprofiled root goes to the bucket an FNV-1a hash of its package and name
+  picks. The partition depends only on checked-in sources and the profile,
+  never on the seed; the seed only picks the bucket. The seed is
   `UT_RACE_ROTATION_SEED`, by default `pr-<number>` from the GitHub event that
   started the run, else the commit under test, else the UTC date. A PR keeps
-  its share for its whole life: neither a rerun nor a new push (an empty
-  commit, an amend, a rebase) re-rolls which roots run under `-race`, so a
-  race cannot be dodged by retrying. Different PRs check different shares.
-  `0` turns rotation off; `1` selects every root. At N=4 a PR run's embedded wave costs about 52% of a full race
-  run, against about 37% without rotation.
+  its bucket for its whole life: neither a rerun nor a new push (an empty
+  commit, an amend, a rebase) changes which roots run under `-race`, so a race
+  cannot be dodged by retrying. `0` turns rotation off; `1` selects every
+  root. At N=16 a PR's embedded wave costs about 41% of a full race run,
+  against about 37% without rotation.
 - **Nightly full race.** [ut-race-nightly](../../.github/workflows/ut-race-nightly.yaml)
   runs the UT suite on main every day. For `schedule` and `workflow_dispatch`
   events `UT_EMBEDDED_RACE_SCOPE` defaults to `all`.

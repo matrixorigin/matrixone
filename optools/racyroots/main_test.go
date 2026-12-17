@@ -104,10 +104,13 @@ func writeFile(t *testing.T, path, content string) {
 	}
 }
 
-// Rotation adds a seed-dependent share of the sequential roots and never
-// changes the reason of a root that needs -race on its own.
+// Rotation lists one fixed, cost-balanced bucket of the sequential roots per
+// seed and never changes the reason of a root that needs -race on its own.
 func TestRotation(t *testing.T) {
 	dir := filepath.Join("testdata", "mod", "pkg", "tests", "a")
+	profile := filepath.Join(t.TempDir(), "profile.tsv")
+	// Two sequential roots: one profiled, one not.
+	writeFile(t, profile, "# comment\nexample.com/m/pkg/tests/a\tTestSequential\t5000\textra\nexample.com/m/pkg/tests/a\tTestGoStatement\t9000\n")
 	reasons := func(rot rotation) map[string]string {
 		t.Helper()
 		lines, err := run("", true, []string{dir}, rot)
@@ -122,58 +125,81 @@ func TestRotation(t *testing.T) {
 		return got
 	}
 	base := reasons(rotation{})
-	if all := reasons(rotation{mod: 1, seed: "x"}); len(all) != len(base) {
-		t.Fatalf("got %d roots, want %d", len(all), len(base))
-	} else {
-		for name, reason := range base {
-			want := reason
-			if reason == "-" {
-				want = "rotation 1/1"
+	all := reasons(rotation{mod: 1, seed: "x", profile: profile})
+	for name, reason := range base {
+		want := reason
+		if reason == "-" {
+			want = "rotation bucket 0/1"
+		}
+		if all[name] != want {
+			t.Errorf("mod 1: %s: got %q, want %q", name, all[name], want)
+		}
+	}
+	// Every seed selects exactly one bucket; over the seeds every sequential
+	// root is selected, and a seed always selects the same roots.
+	seen := map[string]bool{}
+	for i := 0; i < 64; i++ {
+		rot := rotation{mod: 2, seed: fmt.Sprint("pr-", i), profile: profile}
+		got := reasons(rot)
+		if !reflect.DeepEqual(got, reasons(rot)) {
+			t.Fatalf("seed %s is not deterministic", rot.seed)
+		}
+		for name, reason := range got {
+			if base[name] != "-" && reason != base[name] {
+				t.Fatalf("%s: racy reason changed to %q", name, reason)
 			}
-			if all[name] != want {
-				t.Errorf("mod 1: %s: got %q, want %q", name, all[name], want)
+			if base[name] == "-" && reason != "-" {
+				seen[name] = true
 			}
 		}
 	}
-	// Same seed, same pick; over many seeds each sequential root is picked
-	// about 1/mod of the time.
-	if !reflect.DeepEqual(reasons(rotation{mod: 3, seed: "abc"}), reasons(rotation{mod: 3, seed: "abc"})) {
-		t.Fatal("rotation is not deterministic for one seed")
+	if !seen["TestSequential"] || !seen["TestMentionsDirective"] {
+		t.Fatalf("rotation never selected some sequential roots: %v", seen)
 	}
-	const seeds, mod = 3000, 4
-	for _, name := range []string{"TestSequential", "TestMentionsDirective"} {
-		picked := 0
-		for i := 0; i < seeds; i++ {
-			if rotationPick(mod, fmt.Sprint(i), "pkg/tests/a", name) {
-				picked++
-			}
+	if _, err := run("", true, []string{dir}, rotation{mod: 2, seed: "s", profile: filepath.Join(t.TempDir(), "missing")}); err == nil {
+		t.Fatal("an unreadable profile must fail")
+	}
+	writeFile(t, profile, "example.com/m/pkg/tests/a\tTestSequential\tlots\n")
+	if _, err := run("", true, []string{dir}, rotation{mod: 2, seed: "s", profile: profile}); err == nil {
+		t.Fatal("a malformed profile must fail")
+	}
+}
+
+// The buckets balance profiled cost: no bucket holds the expensive roots.
+func TestRotationBalance(t *testing.T) {
+	var roots []rootClass
+	costs := map[string]int64{}
+	var profile strings.Builder
+	for i := 0; i < 400; i++ {
+		name := fmt.Sprintf("TestR%03d", i)
+		cost := int64(1000 + (i*7919)%20000)
+		if i < 8 {
+			cost = 100000 // a few very expensive roots
 		}
-		if picked < seeds/mod*8/10 || picked > seeds/mod*12/10 {
-			t.Errorf("%s picked %d of %d seeds, want about %d", name, picked, seeds, seeds/mod)
-		}
+		costs[name] = cost
+		roots = append(roots, rootClass{dir: "d", rel: "pkg/x", name: name, reason: "-"})
+		fmt.Fprintf(&profile, "m/pkg/x\t%s\t%d\n", name, cost)
 	}
-	if rotationPick(0, "x", "pkg/tests/a", "TestSequential") {
-		t.Fatal("mod 0 must pick nothing")
+	path := filepath.Join(t.TempDir(), "profile.tsv")
+	writeFile(t, path, profile.String())
+	const mod = 16
+	var total int64
+	for _, cost := range costs {
+		total += cost
 	}
-	// The pick uses the module-relative directory, not the path given.
-	abs, err := filepath.Abs(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for i := 0; i < 50; i++ {
-		rot := rotation{mod: 2, seed: fmt.Sprint(i)}
-		rel, err := run("", true, []string{dir}, rot)
-		if err != nil {
+	for b := 0; b < 200; b++ {
+		trial := append([]rootClass(nil), roots...)
+		if err := (rotation{mod: mod, seed: fmt.Sprint(b), profile: path}).apply("m", trial); err != nil {
 			t.Fatal(err)
 		}
-		full, err := run("", true, []string{abs}, rot)
-		if err != nil {
-			t.Fatal(err)
-		}
-		for j := range rel {
-			if strings.SplitN(rel[j], "\t", 2)[1] != strings.SplitN(full[j], "\t", 2)[1] {
-				t.Fatalf("seed %d: %q vs %q", i, rel[j], full[j])
+		var picked int64
+		for _, root := range trial {
+			if root.reason != "-" {
+				picked += costs[root.name]
 			}
+		}
+		if ideal := total / mod; picked < ideal*9/10 || picked > ideal*11/10 {
+			t.Fatalf("seed %d picked %d ms, ideal %d ms", b, picked, ideal)
 		}
 	}
 }

@@ -292,22 +292,24 @@ got=$(race_rotation_args | tr '\n' ' ') || exit 90
 		name string
 		env  []string
 	}{
-		{"default", []string{"UT_RACE_ROTATION_SEED=abc123", "WANT=-rotate 4 -seed abc123 ", "SCOPE=racy"}},
+		{"default", []string{"UT_RACE_ROTATION_SEED=abc123", "WANT=-rotate 16 -seed abc123 ", "SCOPE=racy"}},
 		{"explicit", []string{"UT_RACE_ROTATION=7", "UT_RACE_ROTATION_SEED=s", "WANT=-rotate 7 -seed s ", "SCOPE=racy"}},
 		{"off", []string{"UT_RACE_ROTATION=0", "WANT=", "SCOPE=racy"}},
 		// The harness checkout is not a repository: fall back to the date.
-		{"no-commit", []string{"WANT=-rotate 4 -seed " + today + " ", "SCOPE=racy"}},
+		{"no-commit", []string{"WANT=-rotate 16 -seed " + today + " ", "SCOPE=racy"}},
 		{"bad-mod", []string{"UT_RACE_ROTATION=x", "UT_RACE_ROTATION_SEED=s", "WANT=-rotate 1 -seed s ", "WARN=UT_RACE_ROTATION must be", "SCOPE=racy"}},
 		{"bad-seed", []string{"UT_RACE_ROTATION_SEED=a b", "WANT=-rotate 1 -seed all ", "WARN=UT_RACE_ROTATION_SEED must be", "SCOPE=racy"}},
-		{"nightly", []string{"GITHUB_EVENT_NAME=schedule", "UT_RACE_ROTATION_SEED=s", "WANT=-rotate 4 -seed s ", "SCOPE=all"}},
-		{"nightly-dispatch", []string{"GITHUB_EVENT_NAME=workflow_dispatch", "UT_RACE_ROTATION_SEED=s", "WANT=-rotate 4 -seed s ", "SCOPE=all"}},
-		{"nightly-override", []string{"GITHUB_EVENT_NAME=schedule", "SCOPE_OVERRIDE=racy", "UT_RACE_ROTATION_SEED=s", "WANT=-rotate 4 -seed s ", "SCOPE=racy"}},
+		{"nightly", []string{"GITHUB_EVENT_NAME=schedule", "UT_RACE_ROTATION_SEED=s", "WANT=-rotate 16 -seed s ", "SCOPE=all"}},
+		{"nightly-dispatch", []string{"GITHUB_EVENT_NAME=workflow_dispatch", "UT_RACE_ROTATION_SEED=s", "WANT=-rotate 16 -seed s ", "SCOPE=all"}},
+		{"nightly-override", []string{"GITHUB_EVENT_NAME=schedule", "SCOPE_OVERRIDE=racy", "UT_RACE_ROTATION_SEED=s", "WANT=-rotate 16 -seed s ", "SCOPE=racy"}},
 		// A PR seeds by its number: reruns and new pushes keep the share.
-		{"pr-event", []string{"EVENT={\"pull_request\":{\"number\":34923,\"head\":{\"sha\":\"abc\"}}}", "WANT=-rotate 4 -seed pr-34923 ", "SCOPE=racy"}},
-		{"pr-event-explicit-seed", []string{"EVENT={\"pull_request\":{\"number\":7}}", "UT_RACE_ROTATION_SEED=s", "WANT=-rotate 4 -seed s ", "SCOPE=racy"}},
-		{"non-pr-event", []string{"EVENT={\"ref\":\"refs/heads/main\"}", "WANT=-rotate 4 -seed " + today + " ", "SCOPE=racy"}},
-		{"bad-event", []string{"EVENT={\"pull_request\":{\"number\":\"1; rm\"}}", "WANT=-rotate 4 -seed " + today + " ", "SCOPE=racy"}},
-		{"pull-request", []string{"GITHUB_EVENT_NAME=pull_request_target", "UT_RACE_ROTATION_SEED=s", "WANT=-rotate 4 -seed s ", "SCOPE=racy"}},
+		{"pr-event", []string{"EVENT={\"pull_request\":{\"number\":34923,\"head\":{\"sha\":\"abc\"}}}", "WANT=-rotate 16 -seed pr-34923 ", "SCOPE=racy"}},
+		{"pr-event-explicit-seed", []string{"EVENT={\"pull_request\":{\"number\":7}}", "UT_RACE_ROTATION_SEED=s", "WANT=-rotate 16 -seed s ", "SCOPE=racy"}},
+		{"non-pr-event", []string{"EVENT={\"ref\":\"refs/heads/main\"}", "WANT=-rotate 16 -seed " + today + " ", "SCOPE=racy"}},
+		{"bad-event", []string{"EVENT={\"pull_request\":{\"number\":\"1; rm\"}}", "WANT=-rotate 16 -seed " + today + " ", "SCOPE=racy"}},
+		{"profile", []string{"UT_RACE_COST_PROFILE=/dev/null", "UT_RACE_ROTATION_SEED=s", "WANT=-rotate 16 -seed s -profile /dev/null ", "SCOPE=racy"}},
+		{"missing-profile", []string{"UT_RACE_COST_PROFILE=/nonexistent/profile.tsv", "UT_RACE_ROTATION_SEED=s", "WANT=-rotate 16 -seed s ", "SCOPE=racy"}},
+		{"pull-request", []string{"GITHUB_EVENT_NAME=pull_request_target", "UT_RACE_ROTATION_SEED=s", "WANT=-rotate 16 -seed s ", "SCOPE=racy"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()

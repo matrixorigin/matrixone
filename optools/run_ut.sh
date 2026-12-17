@@ -116,12 +116,14 @@ else
     UT_EMBEDDED_RACE_SCOPE=${UT_EMBEDDED_RACE_SCOPE:-"racy"}
 fi
 # The classifier cannot see concurrency inside the server or in test hooks
-# the server calls, so with "racy" a further 1/UT_RACE_ROTATION of the other
-# roots also runs under -race, picked by UT_RACE_ROTATION_SEED. The default
+# the server calls, so with "racy" the other roots are split into
+# UT_RACE_ROTATION buckets of about equal profiled race cost
+# (UT_RACE_COST_PROFILE) and the bucket UT_RACE_ROTATION_SEED picks also runs
+# under -race. The default
 # seed is the pull request number, so neither a rerun nor a new push changes
 # which roots a PR runs under -race; outside a PR it is the commit under
 # test. 0 turns rotation off and 1 selects every root.
-UT_RACE_ROTATION=${UT_RACE_ROTATION:-"4"}
+UT_RACE_ROTATION=${UT_RACE_ROTATION:-"16"}
 UT_RACE_ROTATION_SEED=${UT_RACE_ROTATION_SEED:-}
 # The cost profile is measured under -race. Divide a job that runs without
 # -race by this factor when ordering the pool (pkg/tests/dml: 3.3x wall time).
@@ -3307,6 +3309,11 @@ function race_rotation_args(){
     fi
     logger "INF" "race rotation 1/${mod} with seed ${seed}" >&2
     printf -- '-rotate\n%s\n-seed\n%s\n' "${mod}" "${seed}"
+    # The profile balances the buckets; without it every root is placed by
+    # the hash of its name.
+    if [[ -n "${UT_RACE_COST_PROFILE:-}" && -r "${UT_RACE_COST_PROFILE}" ]]; then
+        printf -- '-profile\n%s\n' "${UT_RACE_COST_PROFILE}"
+    fi
 }
 
 # Print the pull request number of the GitHub Actions event that started this
