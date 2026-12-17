@@ -591,3 +591,23 @@ func TestGetJobSpecsPermanentErrorFailsWhenFlushReturnsError(t *testing.T) {
 	require.Error(t, err)
 	require.False(t, isPermanentError(err))
 }
+
+func TestIndexSyncChangesContext(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	sqlJob := &JobSpec{ConsumerInfo: ConsumerInfo{
+		ConsumerType: int8(ConsumerType_CNConsumer),
+		InitSQL:      "U0VMRUNUIDE=",
+	}}
+	// An inline build can index rows written in its own transaction even
+	// though the job has no InitSQL and the table was never replaced.
+	inlineIndex := &JobSpec{ConsumerInfo: ConsumerInfo{ConsumerType: int8(ConsumerType_IndexSync)}}
+
+	require.Same(t, ctx, indexSyncChangesContext(ctx, nil))
+	require.Same(t, ctx, indexSyncChangesContext(ctx, []*JobSpec{nil, sqlJob}))
+	for _, jobs := range [][]*JobSpec{{inlineIndex}, {sqlJob, inlineIndex}} {
+		got := indexSyncChangesContext(ctx, jobs)
+		require.True(t, engine.CollectChangesKeepTrailingDeletesFromContext(got))
+		require.Equal(t, ctx.Done(), got.Done())
+	}
+}
