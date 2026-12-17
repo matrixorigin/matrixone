@@ -2761,9 +2761,11 @@ func (c *Compile) reconcileAlterCopyAutoIncrement(
 			return err
 		}
 		colIdent := quoteAlterCopyIdentifier(col.ColName)
+		// Keep MAX directly on the column so both the private copy and any
+		// locked rebuild can use block extrema. Clamp the single result, not
+		// every row. Empty and all-negative copies start at zero.
 		maxSQL := fmt.Sprintf(
-			"select cast(coalesce(max(case when %s > 0 then %s else 0 end), 0) as unsigned) from %s",
-			colIdent,
+			"select case when max(%[1]s) > 0 then cast(max(%[1]s) as unsigned) else cast(0 as unsigned) end from %[2]s",
 			colIdent,
 			quoteAlterCopyTableName(dbName, copyDef.Name),
 		)
