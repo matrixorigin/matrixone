@@ -404,10 +404,18 @@ func (bat *AtomicBatch) GetRowIterator() RowIterator {
 	}
 }
 
+func (bat *AtomicBatch) GetProjectedRowIterator(srcIdx []int) RowIterator {
+	return &atomicBatchRowIter{
+		iter:   bat.Rows.Iter(),
+		srcIdx: srcIdx,
+	}
+}
+
 var _ RowIterator = new(atomicBatchRowIter)
 
 type atomicBatchRowIter struct {
-	iter btree.IterG[AtomicBatchRow]
+	iter   btree.IterG[AtomicBatchRow]
+	srcIdx []int
 }
 
 func (iter *atomicBatchRowIter) Item() AtomicBatchRow {
@@ -420,6 +428,15 @@ func (iter *atomicBatchRowIter) Next() bool {
 
 func (iter *atomicBatchRowIter) Row(ctx context.Context, row []any) error {
 	batchRow := iter.iter.Item()
+	if iter.srcIdx != nil {
+		return extractProjectedRowFromEveryVector(
+			ctx,
+			batchRow.Src,
+			batchRow.Offset,
+			row,
+			iter.srcIdx,
+		)
+	}
 	return extractRowFromEveryVector(
 		ctx,
 		batchRow.Src,

@@ -1,0 +1,114 @@
+drop database if exists show_create_routine;
+create database show_create_routine;
+use show_create_routine;
+create table t_base (id int primary key, v int);
+insert into t_base values (1, 5), (2, 15);
+create function f_lookup(p_id int) returns int language sql as 'select v from t_base where id = $1';
+show create function f_lookup;
+➤ Function[12,0,0]  ¦  sql_mode[12,0,0]  ¦  Create Function[12,0,0]  ¦  character_set_client[12,0,0]  ¦  collation_connection[12,0,0]  ¦  Database Collation[12,0,0]  𝄀
+f_lookup  ¦  ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION,NO_ZERO_DATE,NO_ZERO_IN_DATE,ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,ENABLE_BOOL_SUMAVG  ¦  CREATE FUNCTION `f_lookup`(`p_id` int) RETURNS int LANGUAGE sql AS 'select v from t_base where id = $1'  ¦  utf8mb4  ¦  utf8mb4_0900_ai_ci  ¦  utf8mb4_0900_ai_ci
+show create function show_create_routine.f_lookup;
+➤ Function[12,0,0]  ¦  sql_mode[12,0,0]  ¦  Create Function[12,0,0]  ¦  character_set_client[12,0,0]  ¦  collation_connection[12,0,0]  ¦  Database Collation[12,0,0]  𝄀
+f_lookup  ¦  ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION,NO_ZERO_DATE,NO_ZERO_IN_DATE,ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,ENABLE_BOOL_SUMAVG  ¦  CREATE FUNCTION `f_lookup`(`p_id` int) RETURNS int LANGUAGE sql AS 'select v from t_base where id = $1'  ¦  utf8mb4  ¦  utf8mb4_0900_ai_ci  ¦  utf8mb4_0900_ai_ci
+create function f_lookup(p varchar(20)) returns varchar(30) language sql as 'concat($1, ''!'')';
+show create function f_lookup;
+➤ Function[12,0,0]  ¦  sql_mode[12,0,0]  ¦  Create Function[12,0,0]  ¦  character_set_client[12,0,0]  ¦  collation_connection[12,0,0]  ¦  Database Collation[12,0,0]  𝄀
+f_lookup  ¦  ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION,NO_ZERO_DATE,NO_ZERO_IN_DATE,ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,ENABLE_BOOL_SUMAVG  ¦  CREATE FUNCTION `f_lookup`(`p_id` int) RETURNS int LANGUAGE sql AS 'select v from t_base where id = $1'  ¦  utf8mb4  ¦  utf8mb4_0900_ai_ci  ¦  utf8mb4_0900_ai_ci  𝄀
+f_lookup  ¦  ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION,NO_ZERO_DATE,NO_ZERO_IN_DATE,ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,ENABLE_BOOL_SUMAVG  ¦  CREATE FUNCTION `f_lookup`(`p` varchar) RETURNS varchar LANGUAGE sql AS 'concat($1, ''!'')'  ¦  utf8mb4  ¦  utf8mb4_0900_ai_ci  ¦  utf8mb4_0900_ai_ci
+create function pair(a int) returns (s bigint, label varchar(10)) language sql as 'select $1 + 1, ''x''';
+show create function pair;
+➤ Function[12,0,0]  ¦  sql_mode[12,0,0]  ¦  Create Function[12,0,0]  ¦  character_set_client[12,0,0]  ¦  collation_connection[12,0,0]  ¦  Database Collation[12,0,0]  𝄀
+pair  ¦  ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION,NO_ZERO_DATE,NO_ZERO_IN_DATE,ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,ENABLE_BOOL_SUMAVG  ¦  CREATE FUNCTION `pair`(`a` int) RETURNS (`s` BIGINT, `label` VARCHAR(10)) LANGUAGE sql AS 'select $1 + 1, ''x'''  ¦  utf8mb4  ¦  utf8mb4_0900_ai_ci  ¦  utf8mb4_0900_ai_ci
+create function inc(a bigint) returns bigint language starlark as 'def main(a): return a + 1' handler 'main';
+show create function inc;
+➤ Function[12,0,0]  ¦  sql_mode[12,0,0]  ¦  Create Function[12,0,0]  ¦  character_set_client[12,0,0]  ¦  collation_connection[12,0,0]  ¦  Database Collation[12,0,0]  𝄀
+inc  ¦  ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION,NO_ZERO_DATE,NO_ZERO_IN_DATE,ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,ENABLE_BOOL_SUMAVG  ¦  CREATE FUNCTION `inc`(`a` bigint) RETURNS bigint LANGUAGE starlark AS 'def main(a): return a + 1' HANDLER 'main'  ¦  utf8mb4  ¦  utf8mb4_0900_ai_ci  ¦  utf8mb4_0900_ai_ci
+create function jx(a json) returns int language jq as '.[0].a';
+show create function jx;
+➤ Function[12,0,0]  ¦  sql_mode[12,0,0]  ¦  Create Function[12,0,0]  ¦  character_set_client[12,0,0]  ¦  collation_connection[12,0,0]  ¦  Database Collation[12,0,0]  𝄀
+jx  ¦  ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION,NO_ZERO_DATE,NO_ZERO_IN_DATE,ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,ENABLE_BOOL_SUMAVG  ¦  CREATE FUNCTION `jx`(`a` json) RETURNS int LANGUAGE jq AS '.[0].a'  ¦  utf8mb4  ¦  utf8mb4_0900_ai_ci  ¦  utf8mb4_0900_ai_ci
+create function rows_of(n decimal(12,3)) returns table (id int, v varchar(5)) language sql as 'select 1, ''a''';
+show create function rows_of;
+➤ Function[12,0,0]  ¦  sql_mode[12,0,0]  ¦  Create Function[12,0,0]  ¦  character_set_client[12,0,0]  ¦  collation_connection[12,0,0]  ¦  Database Collation[12,0,0]  𝄀
+rows_of  ¦  ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION,NO_ZERO_DATE,NO_ZERO_IN_DATE,ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,ENABLE_BOOL_SUMAVG  ¦  CREATE FUNCTION `rows_of`(`n` decimal(12, 3)) RETURNS TABLE (`id` int, `v` varchar(5)) LANGUAGE sql AS 'select 1, ''a'''  ¦  utf8mb4  ¦  utf8mb4_0900_ai_ci  ¦  utf8mb4_0900_ai_ci
+create aggregate my_sum (int) (sfunc = '+', stype = bigint, combinefunc = '+', initcond = 0);
+show create function my_sum;
+➤ Function[12,0,0]  ¦  sql_mode[12,0,0]  ¦  Create Function[12,0,0]  ¦  character_set_client[12,0,0]  ¦  collation_connection[12,0,0]  ¦  Database Collation[12,0,0]  𝄀
+my_sum  ¦  ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION,NO_ZERO_DATE,NO_ZERO_IN_DATE,ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,ENABLE_BOOL_SUMAVG  ¦  CREATE AGGREGATE `my_sum`(int) (sfunc = '+', stype = BIGINT, combinefunc = '+', initcond = 0)  ¦  utf8mb4  ¦  utf8mb4_0900_ai_ci  ¦  utf8mb4_0900_ai_ci
+create function quoted() returns varchar(10) language sql as 'concat(''it''''s'', ''\\\\'')';
+show create function quoted;
+➤ Function[12,0,0]  ¦  sql_mode[12,0,0]  ¦  Create Function[12,0,0]  ¦  character_set_client[12,0,0]  ¦  collation_connection[12,0,0]  ¦  Database Collation[12,0,0]  𝄀
+quoted  ¦  ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION,NO_ZERO_DATE,NO_ZERO_IN_DATE,ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,ENABLE_BOOL_SUMAVG  ¦  CREATE FUNCTION `quoted`() RETURNS varchar LANGUAGE sql AS 'concat(''it''''s'', ''\\\\'')'  ¦  utf8mb4  ¦  utf8mb4_0900_ai_ci  ¦  utf8mb4_0900_ai_ci
+select quoted();
+➤ quoted()[12,5,0]  𝄀
+it's\
+set sql_mode = 'NO_BACKSLASH_ESCAPES';
+create function quoted_nbe() returns varchar(10) language sql as 'concat(''a\b'', ''c'')';
+show create function quoted_nbe;
+➤ Function[12,0,0]  ¦  sql_mode[12,0,0]  ¦  Create Function[12,0,0]  ¦  character_set_client[12,0,0]  ¦  collation_connection[12,0,0]  ¦  Database Collation[12,0,0]  𝄀
+quoted_nbe  ¦  NO_BACKSLASH_ESCAPES  ¦  CREATE FUNCTION `quoted_nbe`() RETURNS varchar LANGUAGE sql AS 'concat(''a\b'', ''c'')'  ¦  utf8mb4  ¦  utf8mb4_0900_ai_ci  ¦  utf8mb4_0900_ai_ci
+set sql_mode = default;
+create procedure p_dml(in p_id int, inout p_delta int, out p_v varchar(10))
+'begin
+update t_base set v = v + p_delta where id = p_id;
+select id, v from t_base where id = p_id;
+end';
+show create procedure p_dml;
+➤ Procedure[12,0,0]  ¦  sql_mode[12,0,0]  ¦  Create Procedure[12,0,0]  ¦  character_set_client[12,0,0]  ¦  collation_connection[12,0,0]  ¦  Database Collation[12,0,0]  𝄀
+p_dml  ¦  ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION,NO_ZERO_DATE,NO_ZERO_IN_DATE,ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,ENABLE_BOOL_SUMAVG  ¦  CREATE PROCEDURE `p_dml`(IN `p_id` int, INOUT `p_delta` int, OUT `p_v` varchar(10)) LANGUAGE 'sql' 'begin
+update t_base set v = v + p_delta where id = p_id;
+select id, v from t_base where id = p_id;
+end'  ¦  utf8mb4  ¦  utf8mb4_0900_ai_ci  ¦  utf8mb4_0900_ai_ci
+show create procedure show_create_routine.p_dml;
+➤ Procedure[12,0,0]  ¦  sql_mode[12,0,0]  ¦  Create Procedure[12,0,0]  ¦  character_set_client[12,0,0]  ¦  collation_connection[12,0,0]  ¦  Database Collation[12,0,0]  𝄀
+p_dml  ¦  ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION,NO_ZERO_DATE,NO_ZERO_IN_DATE,ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,ENABLE_BOOL_SUMAVG  ¦  CREATE PROCEDURE `p_dml`(IN `p_id` int, INOUT `p_delta` int, OUT `p_v` varchar(10)) LANGUAGE 'sql' 'begin
+update t_base set v = v + p_delta where id = p_id;
+select id, v from t_base where id = p_id;
+end'  ¦  utf8mb4  ¦  utf8mb4_0900_ai_ci  ¦  utf8mb4_0900_ai_ci
+create function f_quoted(`unit price` int, `a``b` int, int) returns int language sql as '$1 + $2 + $3';
+show create function f_quoted;
+➤ Function[12,0,0]  ¦  sql_mode[12,0,0]  ¦  Create Function[12,0,0]  ¦  character_set_client[12,0,0]  ¦  collation_connection[12,0,0]  ¦  Database Collation[12,0,0]  𝄀
+f_quoted  ¦  ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION,NO_ZERO_DATE,NO_ZERO_IN_DATE,ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,ENABLE_BOOL_SUMAVG  ¦  CREATE FUNCTION `f_quoted`(`unit price` int, `a``b` int, int) RETURNS int LANGUAGE sql AS '$1 + $2 + $3'  ¦  utf8mb4  ¦  utf8mb4_0900_ai_ci  ¦  utf8mb4_0900_ai_ci
+drop function f_quoted(int, int, int);
+create function `f_quoted`(`unit price` int, `a``b` int, int) returns int language sql as '$1 + $2 + $3';
+show create function f_quoted;
+➤ Function[12,0,0]  ¦  sql_mode[12,0,0]  ¦  Create Function[12,0,0]  ¦  character_set_client[12,0,0]  ¦  collation_connection[12,0,0]  ¦  Database Collation[12,0,0]  𝄀
+f_quoted  ¦  ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION,NO_ZERO_DATE,NO_ZERO_IN_DATE,ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,ENABLE_BOOL_SUMAVG  ¦  CREATE FUNCTION `f_quoted`(`unit price` int, `a``b` int, int) RETURNS int LANGUAGE sql AS '$1 + $2 + $3'  ¦  utf8mb4  ¦  utf8mb4_0900_ai_ci  ¦  utf8mb4_0900_ai_ci
+select f_quoted(1, 2, 3);
+➤ f_quoted(1, 2, 3)[-5,22,0]  𝄀
+6
+create procedure p_quoted(in `unit price` int, out `select` int)
+'begin
+set `select` = `unit price` * 2;
+end';
+show create procedure p_quoted;
+➤ Procedure[12,0,0]  ¦  sql_mode[12,0,0]  ¦  Create Procedure[12,0,0]  ¦  character_set_client[12,0,0]  ¦  collation_connection[12,0,0]  ¦  Database Collation[12,0,0]  𝄀
+p_quoted  ¦  ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION,NO_ZERO_DATE,NO_ZERO_IN_DATE,ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,ENABLE_BOOL_SUMAVG  ¦  CREATE PROCEDURE `p_quoted`(IN `unit price` int, OUT `select` int) LANGUAGE 'sql' 'begin
+set `select` = `unit price` * 2;
+end'  ¦  utf8mb4  ¦  utf8mb4_0900_ai_ci  ¦  utf8mb4_0900_ai_ci
+drop procedure p_quoted;
+create procedure `p_quoted`(IN `unit price` int, OUT `select` int) LANGUAGE 'sql' 'begin
+set `select` = `unit price` * 2;
+end';
+show create procedure p_quoted;
+➤ Procedure[12,0,0]  ¦  sql_mode[12,0,0]  ¦  Create Procedure[12,0,0]  ¦  character_set_client[12,0,0]  ¦  collation_connection[12,0,0]  ¦  Database Collation[12,0,0]  𝄀
+p_quoted  ¦  ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION,NO_ZERO_DATE,NO_ZERO_IN_DATE,ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,ENABLE_BOOL_SUMAVG  ¦  CREATE PROCEDURE `p_quoted`(IN `unit price` int, OUT `select` int) LANGUAGE 'sql' 'begin
+set `select` = `unit price` * 2;
+end'  ¦  utf8mb4  ¦  utf8mb4_0900_ai_ci  ¦  utf8mb4_0900_ai_ci
+call p_quoted(21, @doubled);
+select @doubled;
+➤ @doubled[-5,64,0]  𝄀
+42
+show create function no_such_function;
+function no_such_function doesn't exist
+show create procedure no_such_procedure;
+function no_such_procedure doesn't exist
+show create function no_such_db.f_lookup;
+function f_lookup doesn't exist
+drop database show_create_routine;
+select count(*) from mo_catalog.mo_user_defined_function where db = 'show_create_routine';
+➤ count(*)[-5,64,0]  𝄀
+0
+select count(*) from mo_catalog.mo_stored_procedure where db = 'show_create_routine';
+➤ count(*)[-5,64,0]  𝄀
+0

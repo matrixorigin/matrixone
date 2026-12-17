@@ -16,6 +16,7 @@ package fulltext2
 
 import (
 	"bytes"
+	"encoding/binary"
 	"strconv"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -319,79 +320,172 @@ func (p *compiledIncludePred) test(v any, isNull bool) bool {
 		return false // NULL vs value ⇒ UNKNOWN ⇒ excluded
 	}
 	if p.isStr {
-		b := asBytes(v)
-		// CHAR compares with MO's semantics (trailing ASCII spaces trimmed from both operands, then
-		// bytes.Compare -- matching func_compare.go / operator_between.go so the pushed predicate
-		// agrees with the base table); varchar is byte-exact. Prefix is byte HasPrefix for both.
-		strEqual := bytes.Equal
-		strCompare := bytes.Compare
-		if p.charTrim {
-			strEqual = charTrimEqual
-			strCompare = charTrimCompare
-		}
-		switch p.kind {
-		case incEq:
-			return strEqual(b, p.strs[0])
-		case incNe:
-			return !strEqual(b, p.strs[0])
-		case incLt:
-			return strCompare(b, p.strs[0]) < 0
-		case incLe:
-			return strCompare(b, p.strs[0]) <= 0
-		case incGt:
-			return strCompare(b, p.strs[0]) > 0
-		case incGe:
-			return strCompare(b, p.strs[0]) >= 0
-		case incBetween:
-			return strCompare(b, p.strs[0]) >= 0 && strCompare(b, p.strs[1]) <= 0
-		case incPrefix:
-			return bytes.HasPrefix(b, p.strs[0])
-		case incIn:
-			for _, s := range p.strs {
-				if strEqual(b, s) {
-					return true
-				}
-			}
-			return false
-		}
-		return false
+		return p.testBytes(asBytes(v))
 	}
 	if p.isUnsigned {
 		u, ok := includeUint64(v)
-		if !ok {
-			return false
-		}
-		switch p.kind {
-		case incEq:
-			return u == p.uints[0]
-		case incNe:
-			return u != p.uints[0]
-		case incLt:
-			return u < p.uints[0]
-		case incLe:
-			return u <= p.uints[0]
-		case incGt:
-			return u > p.uints[0]
-		case incGe:
-			return u >= p.uints[0]
-		case incBetween:
-			return u >= p.uints[0] && u <= p.uints[1]
-		case incIn:
-			for _, x := range p.uints {
-				if u == x {
-					return true
-				}
-			}
-			return false
-		case incPrefix:
-			return false // prefix is string-only
-		}
-		return false
+		return ok && p.testUint(u)
 	}
 	n, ok := includeInt64(v)
+	return ok && p.testInt(n)
+}
+
+// testRaw is test on a value's stored bytes in a loaded segment (type t), without
+// boxing or copying it. ok is false when t needs the boxed form.
+func (p *compiledIncludePred) testRaw(t types.T, b []byte, isNull bool) (pass, ok bool) {
+	switch p.kind {
+	case incIsNull:
+		return isNull, true
+	case incIsNotNull:
+		return !isNull, true
+	}
+	if isNull {
+		return false, true
+	}
+	switch t {
+	case types.T_varchar, types.T_char, types.T_text, types.T_datalink,
+		types.T_binary, types.T_varbinary, types.T_blob, types.T_json:
+		if !p.isStr {
+			return false, false
+		}
+		return p.testBytes(b), true
+	}
+	if p.isStr {
+		return false, false
+	}
+	n, u, ok := rawInteger(t, b)
 	if !ok {
+		return false, false
+	}
+	if p.isUnsigned {
+		return p.testUint(u), true
+	}
+	return p.testInt(n), true
+}
+
+// rawInteger reads a stored integer of type t (little-endian, fixed width) as its
+// int64 and uint64 forms, as includeInt64 and includeUint64 normalize the decoded value.
+func rawInteger(t types.T, b []byte) (int64, uint64, bool) {
+	switch t {
+	case types.T_int8:
+		if len(b) < 1 {
+			return 0, 0, false
+		}
+		n := int64(int8(b[0]))
+		return n, uint64(n), true
+	case types.T_uint8:
+		if len(b) < 1 {
+			return 0, 0, false
+		}
+		return int64(b[0]), uint64(b[0]), true
+	case types.T_int16:
+		if len(b) < 2 {
+			return 0, 0, false
+		}
+		n := int64(int16(binary.LittleEndian.Uint16(b)))
+		return n, uint64(n), true
+	case types.T_uint16:
+		if len(b) < 2 {
+			return 0, 0, false
+		}
+		u := uint64(binary.LittleEndian.Uint16(b))
+		return int64(u), u, true
+	case types.T_int32:
+		if len(b) < 4 {
+			return 0, 0, false
+		}
+		n := int64(int32(binary.LittleEndian.Uint32(b)))
+		return n, uint64(n), true
+	case types.T_uint32:
+		if len(b) < 4 {
+			return 0, 0, false
+		}
+		u := uint64(binary.LittleEndian.Uint32(b))
+		return int64(u), u, true
+	case types.T_int64:
+		if len(b) < 8 {
+			return 0, 0, false
+		}
+		n := int64(binary.LittleEndian.Uint64(b))
+		return n, uint64(n), true
+	case types.T_uint64, types.T_bit:
+		if len(b) < 8 {
+			return 0, 0, false
+		}
+		u := binary.LittleEndian.Uint64(b)
+		return int64(u), u, true
+	}
+	return 0, 0, false
+}
+
+func (p *compiledIncludePred) testBytes(b []byte) bool {
+	// CHAR compares with MO's semantics (trailing ASCII spaces trimmed from both operands, then
+	// bytes.Compare -- matching func_compare.go / operator_between.go so the pushed predicate
+	// agrees with the base table); varchar is byte-exact. Prefix is byte HasPrefix for both.
+	strEqual := bytes.Equal
+	strCompare := bytes.Compare
+	if p.charTrim {
+		strEqual = charTrimEqual
+		strCompare = charTrimCompare
+	}
+	switch p.kind {
+	case incEq:
+		return strEqual(b, p.strs[0])
+	case incNe:
+		return !strEqual(b, p.strs[0])
+	case incLt:
+		return strCompare(b, p.strs[0]) < 0
+	case incLe:
+		return strCompare(b, p.strs[0]) <= 0
+	case incGt:
+		return strCompare(b, p.strs[0]) > 0
+	case incGe:
+		return strCompare(b, p.strs[0]) >= 0
+	case incBetween:
+		return strCompare(b, p.strs[0]) >= 0 && strCompare(b, p.strs[1]) <= 0
+	case incPrefix:
+		return bytes.HasPrefix(b, p.strs[0])
+	case incIn:
+		for _, s := range p.strs {
+			if strEqual(b, s) {
+				return true
+			}
+		}
 		return false
 	}
+	return false
+}
+
+func (p *compiledIncludePred) testUint(u uint64) bool {
+	switch p.kind {
+	case incEq:
+		return u == p.uints[0]
+	case incNe:
+		return u != p.uints[0]
+	case incLt:
+		return u < p.uints[0]
+	case incLe:
+		return u <= p.uints[0]
+	case incGt:
+		return u > p.uints[0]
+	case incGe:
+		return u >= p.uints[0]
+	case incBetween:
+		return u >= p.uints[0] && u <= p.uints[1]
+	case incIn:
+		for _, x := range p.uints {
+			if u == x {
+				return true
+			}
+		}
+		return false
+	case incPrefix:
+		return false // prefix is string-only
+	}
+	return false
+}
+
+func (p *compiledIncludePred) testInt(n int64) bool {
 	switch p.kind {
 	case incEq:
 		return n == p.ints[0]
@@ -457,6 +551,28 @@ type includePredMembership struct {
 func (m *includePredMembership) Contains(ord int64) bool {
 	for i := range m.preds {
 		p := &m.preds[i]
+		if m.seg.pks == nil { // loaded: test the stored bytes in place
+			var t types.T
+			var content []byte
+			var isNull bool
+			var err error
+			if p.col == IncludePredPkCol {
+				t = types.T(m.seg.PkType)
+				content, err = m.seg.pkContent(ord)
+			} else if p.col >= 0 && p.col < len(m.seg.includeTypes) {
+				t = types.T(m.seg.includeTypes[p.col])
+				content, isNull, err = m.seg.includeRawAt(ord, p.col)
+			}
+			if err == nil && t != 0 {
+				pass, ok := p.testRaw(t, content, isNull)
+				if ok {
+					if !pass {
+						return false
+					}
+					continue
+				}
+			}
+		}
 		var v any
 		var isNull bool
 		if p.col == IncludePredPkCol {
