@@ -465,8 +465,12 @@ def add(ctx, value):
 		TerminalRecordTTL:    time.Minute,
 	})
 	require.NoError(t, err)
+	closeStarted := false
 	defer func() {
-		_ = gateway.Close()
+		// A timed-out Close may still own the gateway lock.
+		if !closeStarted {
+			_ = gateway.Close()
+		}
 		stopRealWorker(worker)
 	}()
 
@@ -481,11 +485,14 @@ def add(ctx, value):
 		GroupEpoch: 1, InvocationID: "gateway-close-invocation", LeaseEpoch: 1,
 	})
 	// Reserve the full Close assertion window before Execute can time out.
+	requestBy := time.Now().Add(requestTimeout)
 	deadline := time.NewTimer(requestTimeout - closeTimeout)
 	defer deadline.Stop()
+	exchangeCtx, cancelExchange := context.WithCancel(t.Context())
+	defer cancelExchange()
 	done := make(chan error, 1)
 	go func() {
-		done <- gateway.Execute(context.Background(), invocation, result, mp)
+		done <- gateway.Execute(exchangeCtx, invocation, result, mp)
 	}()
 
 	// Allow cold Python imports within the invocation's budget. An early
@@ -512,15 +519,31 @@ waitForHandler:
 	select {
 	case err := <-done:
 		t.Fatalf("exchange ended before Gateway.Close: %v", err)
-	case <-deadline.C:
-		t.Fatal("handler startup left no time to verify cancellation")
 	default:
 	}
-	require.NoError(t, gateway.Close())
+
+	// Close itself can block. Both it and Execute must finish inside one
+	// window that ends before the request could expire on its own.
+	closeBy := time.Now().Add(closeTimeout)
+	require.True(t, closeBy.Before(requestBy), "handler startup left no time to verify cancellation")
+	shutdown := time.NewTimer(time.Until(closeBy))
+	defer shutdown.Stop()
+	closed := make(chan error, 1)
+	closeStarted = true
+	go func() { closed <- gateway.Close() }()
+	select {
+	case err := <-closed:
+		require.NoError(t, err)
+	case <-shutdown.C:
+		t.Fatal("Gateway.Close did not return within the shutdown budget")
+	}
 	select {
 	case err := <-done:
+		require.True(t, time.Now().Before(closeBy), "exchange exceeded the shutdown budget")
 		require.Error(t, err, "closing the Gateway must not report a successful in-flight invocation")
-	case <-time.After(closeTimeout):
+		class, _ := classifyStatusError(err)
+		require.NotEqual(t, udf.RuntimeStatusTimeout, class, "exchange timed out instead of being canceled: %v", err)
+	case <-shutdown.C:
 		t.Fatal("Gateway.Close did not cancel the in-flight exchange")
 	}
 	pidBytes, err := os.ReadFile(marker)
