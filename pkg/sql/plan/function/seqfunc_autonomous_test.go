@@ -412,12 +412,19 @@ func (f *seqRouteFixture) expectWorkspaceShadowedDatabase() {
 	f.autoDB.EXPECT().GetDatabaseId(gomock.Any()).Return("dbid-old-committed").AnyTimes()
 }
 
-// expectStaleCommittedRelation resolves the same committed database but a
-// DIFFERENT committed relation id: the generation changed underneath the
-// caller's resolution (a committed drop+recreate between resolution and the
-// attempt). Routing must retry bounded with re-resolution and must never
-// send this committed-generation shape to the in-caller route.
-func (f *seqRouteFixture) expectStaleCommittedRelation() {
+type sequenceWorkspace struct {
+	client.Workspace
+	created uint64
+}
+
+func (w sequenceWorkspace) IsTableCreatedInTxn(id uint64) bool {
+	return w.created == id
+}
+
+// The committed name still resolves, but its physical ID differs from
+// the caller's. Only a creation in the caller's workspace permits local use.
+func (f *seqRouteFixture) expectDifferentRelation(created uint64) {
+	f.callerTxn.EXPECT().GetWorkspace().Return(sequenceWorkspace{created: created}).AnyTimes()
 	f.eng.EXPECT().Database(gomock.Any(), "db", txnIdentity{f.autoTxn}).Return(f.autoDB, nil).AnyTimes()
 	f.autoDB.EXPECT().GetDatabaseId(gomock.Any()).Return(f.dbID).AnyTimes()
 	f.autoDB.EXPECT().Relation(gomock.Any(), "seq", nil).Return(f.autoRel, nil).AnyTimes()
@@ -846,6 +853,11 @@ func TestNextvalTransactionLocalProbeMissRaisesObligation(t *testing.T) {
 		require.Equal(t, []string{"update `db`.`seq` set is_called = true"}, f.state.recordedUpdates())
 	}
 
+	t.Run("own replacement shadows a committed relation", func(t *testing.T) {
+		f := newSeqRouteFixture(t, 7, newSeqMetadataState(10, 1, 100, 10, 3, false, false))
+		f.expectDifferentRelation(f.relID)
+		run(t, f)
+	})
 	t.Run("database probe miss ErrNoSuchTable", func(t *testing.T) {
 		f := newSeqRouteFixture(t, 7, newSeqMetadataState(10, 1, 100, 10, 3, false, false))
 		f.expectLocalDatabaseMiss(moerr.NewNoSuchTableNoCtx("db", "seq"))
@@ -962,7 +974,7 @@ func TestSetvalAutonomousIsCalledNormalization(t *testing.T) {
 		f.expectCommittedRoute()
 
 		_, err := setvalRow(f.proc, "200", true)
-		require.ErrorContains(t, err, "Set value is not in range")
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidInput), "%v", err)
 		require.Equal(t, 1, f.exec.attempts)
 		require.Empty(t, f.state.recordedUpdates())
 		require.Empty(t, f.proc.GetSessionInfo().SeqAddValues)
@@ -1052,7 +1064,7 @@ func TestSetvalLocalFailedBoundaryLeavesObligation(t *testing.T) {
 	}))
 
 	_, err := setvalRow(f.proc, "200", true)
-	require.ErrorContains(t, err, "Set value is not in range")
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidInput), "%v", err)
 	requireObligation(t, f.proc, 7, 10, 10, false)
 
 	value, err := nextvalRow(f.proc)
@@ -1218,7 +1230,7 @@ func TestStaleCommittedRelationRetriesBoundedNeverLocal(t *testing.T) {
 
 	t.Run("nextval", func(t *testing.T) {
 		f := newSeqRouteFixture(t, 7, newSeqMetadataState(1, 1, 100, 1, 1, false, false))
-		f.expectStaleCommittedRelation()
+		f.expectDifferentRelation(f.relID + 5000)
 
 		_, err := nextvalRow(f.proc)
 		require.ErrorContains(t, err, "sequence db.seq: allocation could not acquire")
@@ -1230,7 +1242,7 @@ func TestStaleCommittedRelationRetriesBoundedNeverLocal(t *testing.T) {
 	})
 	t.Run("setval", func(t *testing.T) {
 		f := newSeqRouteFixture(t, 7, newSeqMetadataState(1, 1, 100, 1, 1, false, true))
-		f.expectStaleCommittedRelation()
+		f.expectDifferentRelation(f.relID + 5000)
 
 		_, err := setvalRow(f.proc, "60", true)
 		require.ErrorContains(t, err, "sequence db.seq: allocation could not acquire")
