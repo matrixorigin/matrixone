@@ -481,6 +481,74 @@ insert into t_kw_part(id,`SELECT`) values (11,9);
 select id,g from t_kw_part;
 show create table t_kw_part;
 
+-- COPY recomputes predicates when member ordinals change. Match fresh CREATE.
+create table t_enum_eq(id int primary key, v enum('red','blue'), g bool as (v = 'red') stored, g2 int as (g+1) stored, ne bool as (v != 'red') stored, ns bool as (v <=> 'red') stored, key ix(g));
+insert into t_enum_eq(id,v) values (1,'red'),(2,'blue'),(3,null);
+alter table t_enum_eq change v v enum('blue','red'), algorithm=copy;
+insert into t_enum_eq(id,v) values (4,'red'),(5,'blue');
+select id,v,g,g2,ne,ns from t_enum_eq order by id;
+select id,g2 from t_enum_eq force index(ix) where g=true order by id;
+create table t_enum_eq_fresh(id int primary key, v enum('blue','red'), g bool as (v = 'red') stored, g2 int as (g+1) stored, ne bool as (v != 'red') stored, ns bool as (v <=> 'red') stored);
+insert into t_enum_eq_fresh(id,v) values (1,'red'),(2,'blue'),(3,null),(4,'red'),(5,'blue');
+select count(*) as mismatches from t_enum_eq c join t_enum_eq_fresh f using(id) where not (c.g <=> f.g and c.g2 <=> f.g2 and c.ne <=> f.ne and c.ns <=> f.ns);
+
+create table t_enum_ci(id int primary key, v enum('red','blue') collate utf8mb4_general_ci, g bool as (v = 'RED') stored, g2 int as (g+1) stored, ne bool as (v <> 'RED') stored, ns bool as (v <=> 'RED') stored, key ix(g));
+insert into t_enum_ci(id,v) values (1,'red'),(2,'blue'),(3,null);
+alter table t_enum_ci change v v enum('blue','red') collate utf8mb4_general_ci, algorithm=copy;
+insert into t_enum_ci(id,v) values (4,'red'),(5,'blue');
+select id,v,g,g2,ne,ns from t_enum_ci order by id;
+select id,g2 from t_enum_ci force index(ix) where g=true order by id;
+create table t_enum_ci_fresh(id int primary key, v enum('blue','red') collate utf8mb4_general_ci, g bool as (v = 'RED') stored, g2 int as (g+1) stored, ne bool as (v <> 'RED') stored, ns bool as (v <=> 'RED') stored);
+insert into t_enum_ci_fresh(id,v) values (1,'red'),(2,'blue'),(3,null),(4,'red'),(5,'blue');
+select count(*) as mismatches from t_enum_ci c join t_enum_ci_fresh f using(id) where not (c.g <=> f.g and c.g2 <=> f.g2 and c.ne <=> f.ne and c.ns <=> f.ns);
+
+create table t_set_cmp(id int primary key, v set('a','b'), g bool as (v = 'a') stored, pos int as (find_in_set('a',v)) stored);
+insert into t_set_cmp(id,v) values (1,'a'),(2,'a,b');
+alter table t_set_cmp change v v set('b','a'), algorithm=copy;
+insert into t_set_cmp(id,v) values (3,'a,b');
+select id,v,g,pos from t_set_cmp order by id;
+create table t_set_cmp_fresh(id int primary key, v set('b','a'), g bool as (v = 'a') stored, pos int as (find_in_set('a',v)) stored);
+insert into t_set_cmp_fresh(id,v) values (1,'a'),(2,'a,b'),(3,'a,b');
+select count(*) as mismatches from t_set_cmp c join t_set_cmp_fresh f using(id) where not (c.g <=> f.g and c.pos <=> f.pos);
+
+-- An implicit BIGINT cast must disappear, while the explicit SIGNED cast stays.
+create table t_int_dec(id int primary key, a int, g decimal(20,2) as (a+1) stored, rounded bigint as (cast(a as signed)) stored, unique key uk(g));
+insert into t_int_dec(id,a) values (1,0);
+alter table t_int_dec change a a decimal(10,2), algorithm=copy;
+insert into t_int_dec(id,a) values (2,1.25),(3,1.40);
+select id,a,g,rounded from t_int_dec order by id;
+select id,g from t_int_dec force index(uk) where g=2.25;
+select id,g from t_int_dec force index(uk) where g=2.40;
+create table t_int_dec_fresh(id int primary key, a decimal(10,2), g decimal(20,2) as (a+1) stored, rounded bigint as (cast(a as signed)) stored);
+insert into t_int_dec_fresh(id,a) values (1,0),(2,1.25),(3,1.40);
+select count(*) as mismatches from t_int_dec c join t_int_dec_fresh f using(id) where not (c.g <=> f.g and c.rounded <=> f.rounded);
+
+-- Rebuild temporal coercions and the two-argument INTERVAL syntax.
+create table t_dt_cmp(id int primary key, dt datetime(1), g bool as (dt = '2024-01-01 00:00:01.2341') stored, a datetime(4) as (date_add(dt,interval 1 second)) stored, b datetime(4) as (dt + interval 1 second) stored);
+insert into t_dt_cmp(id,dt) values (1,'2024-01-01 00:00:01.2');
+alter table t_dt_cmp change dt dt datetime(4), algorithm=copy;
+insert into t_dt_cmp(id,dt) values (2,'2024-01-01 00:00:01.2341');
+select id,dt,g,a,b from t_dt_cmp order by id;
+create table t_dt_cmp_fresh(id int primary key, dt datetime(4), g bool as (dt = '2024-01-01 00:00:01.2341') stored, a datetime(4) as (date_add(dt,interval 1 second)) stored, b datetime(4) as (dt + interval 1 second) stored);
+insert into t_dt_cmp_fresh(id,dt) values (1,'2024-01-01 00:00:01.2'),(2,'2024-01-01 00:00:01.2341');
+select count(*) as mismatches from t_dt_cmp c join t_dt_cmp_fresh f using(id) where not (c.g <=> f.g and c.a <=> f.a and c.b <=> f.b);
+
+create table t_ts_cmp(id int primary key, dt datetime(4), ts timestamp(1), g bool as (dt = ts) stored);
+insert into t_ts_cmp(id,dt,ts) values (1,'2024-01-01 00:00:01.2000','2024-01-01 00:00:01.2');
+alter table t_ts_cmp change ts ts timestamp(4), algorithm=copy;
+insert into t_ts_cmp(id,dt,ts) values (2,'2024-01-01 00:00:01.2341','2024-01-01 00:00:01.2341');
+select id,g from t_ts_cmp order by id;
+create table t_ts_cmp_fresh(id int primary key, dt datetime(4), ts timestamp(4), g bool as (dt = ts) stored);
+insert into t_ts_cmp_fresh(id,dt,ts) values (1,'2024-01-01 00:00:01.2000','2024-01-01 00:00:01.2'),(2,'2024-01-01 00:00:01.2341','2024-01-01 00:00:01.2341');
+select count(*) as mismatches from t_ts_cmp c join t_ts_cmp_fresh f using(id) where not (c.g <=> f.g);
+
+create table t_kw_mixed(id int primary key, `NULL` int, status int, g int as (ifnull(`NULL`,NULL)+ifnull(`NULL`,NULL)+ifnull(`NULL`,NULL)+ifnull(`NULL`,NULL)+ifnull(`NULL`,NULL)+status) stored);
+insert into t_kw_mixed(id,`NULL`,status) values (1,7,1),(2,null,1);
+show create table t_kw_mixed;
+alter table t_kw_mixed add column note int, algorithm=copy;
+show create table t_kw_mixed;
+select id,g from t_kw_mixed order by id;
+
 -- ============================================================
 -- 44. Cleanup
 -- ============================================================

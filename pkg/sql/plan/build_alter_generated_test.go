@@ -16,6 +16,7 @@ package plan
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
@@ -203,35 +204,159 @@ func TestAlterCopyGeneratedExprEqualWithIdenticalOrigin(t *testing.T) {
 	require.True(t, alterCopyGeneratedExprEqual(src.Expr, DeepCopyExpr(src.Expr), nil))
 }
 
+func TestAlterCopyGeneratedRebindMatchesCreate(t *testing.T) {
+	for _, tc := range []struct {
+		name, before, after, columns string
+		row                          map[string]string
+		want                         []string
+	}{
+		{"integer to decimal", "a int", "a decimal(10,2)",
+			"g decimal(20,2) as (a+1) stored, h bigint as (cast(a as signed)) stored, unique key uk(g)",
+			map[string]string{"a": "1.25"}, []string{"2.25", "1"}},
+		{"datetime literal", "dt datetime(1)", "dt datetime(4)", "g bool as (dt = '2024-01-01 00:00:01.2341') stored",
+			map[string]string{"dt": "2024-01-01 00:00:01.2341"}, []string{"true"}},
+		{"timestamp comparison", "ts timestamp(1)", "ts timestamp(4)", "dt datetime(4), g bool as (dt = ts) stored",
+			map[string]string{"dt": "2024-01-01 00:00:01.2341", "ts": "2024-01-01 00:00:01.2341"}, []string{"true"}},
+		{"interval lowering", "dt datetime(1)", "dt datetime(4)",
+			"g datetime(4) as (date_add(dt, interval 1 second)) stored, h datetime(4) as (dt + interval 1 second) stored",
+			map[string]string{"dt": "2024-01-01 00:00:01.2341"}, []string{"2024-01-01 00:00:02.2341", "2024-01-01 00:00:02.2341"}},
+		{"enum binary", "v enum('red','blue')", "v enum('blue','red')",
+			"g bool as (v = 'red') stored, h bool as (v != 'red') stored, j bool as (v <=> 'red') stored, k int as (g+1) stored",
+			map[string]string{"v": "2"}, []string{"true", "false", "true", "2"}},
+		{"enum general ci", "v enum('red','blue') collate utf8mb4_general_ci", "v enum('blue','red') collate utf8mb4_general_ci",
+			"g bool as (v = 'RED') stored, h bool as (v <> 'RED') stored, j bool as (v <=> 'RED') stored, k int as (g+1) stored",
+			map[string]string{"v": "2"}, []string{"true", "false", "true", "2"}},
+		{"set", "v set('a','b')", "v set('b','a')",
+			"g bool as (v = 'a') stored, h bigint as (find_in_set('a',v)) stored",
+			map[string]string{"v": "2"}, []string{"true", "1"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			opt := NewMockOptimizer(true)
+			created, err := runOneStmt(opt, t, "create table t (id int primary key, "+tc.before+", "+tc.columns+")")
+			require.NoError(t, err)
+			fresh, err := runOneStmt(opt, t, "create table fresh (id int primary key, "+tc.after+", "+tc.columns+")")
+			require.NoError(t, err)
+			src := created.GetDdl().GetCreateTable().TableDef
+			for i, col := range src.Cols {
+				col.ColId, col.Seqnum = uint64(i+1), uint32(i+1)
+			}
+			cc := opt.CurrentContext().(*MockCompilerContext)
+			cc.tables["t"], cc.objects["t"] = src, &ObjectRef{ObjName: "t"}
+			column, _, _ := strings.Cut(tc.after, " ")
+			alter, err := runOneStmt(opt, t, "alter table t change "+column+" "+tc.after+", algorithm=copy")
+			require.NoError(t, err)
+			dst := alter.GetDdl().GetAlterTable().CopyTableDef
+			spec := fresh.GetDdl().GetCreateTable().TableDef
+			values := make([]string, 0, len(tc.want))
+			for _, col := range dst.Cols {
+				if col.GeneratedCol == nil {
+					continue
+				}
+				expected := FindColumn(spec.Cols, col.Name).GeneratedCol
+				require.Equal(t, expected, col.GeneratedCol, col.Name)
+				// Evaluate the chain against the values generated so far.
+				value, err := evalLegacyRow(t, dst, col.GeneratedCol.Expr, tc.row)
+				require.NoError(t, err, col.Name)
+				values = append(values, value)
+				tc.row[col.Name] = value
+			}
+			require.Equal(t, tc.want, values)
+		})
+	}
+}
+
 func TestGeneratedKeywordOriginRecovery(t *testing.T) {
+	mixed := strings.TrimSuffix(strings.Repeat("ifnull(`NULL`, NULL) + ", 5), " + ")
 	for _, tc := range []struct{ expression, legacy, want string }{
 		{"`NULL`", "NULL", "`NULL`"},
 		{"NULL", "null", "null"},
 		{"ifnull(`NULL`, NULL)", "ifnull(NULL, null)", "ifnull(`NULL`, null)"},
-		{"`SELECT`", "SELECT", "`SELECT`"},
+		{"`SELECT`", "SELECT", "`select`"},
+		{"`order`+1", "(order + 1)", "(`order` + 1)"},
 		{"`MiX``ed Name`+`ORDER`", "", "(`MiX``ed Name` + `ORDER`)"},
+		{"`order`+`select`", "(order + select)", "(`order` + `select`)"},
+		{"if(`TRUE`, true, `FALSE`)", "if(TRUE, true, FALSE)", "if(`TRUE`, true, `FALSE`)"},
+		{mixed, strings.ReplaceAll(mixed, "`", ""), ""},
 	} {
 		t.Run(tc.expression, func(t *testing.T) {
 			opt := NewMockOptimizer(true)
-			p, err := runOneStmt(opt, t, "create table t (id int primary key, `NULL` int, `SELECT` int, `ORDER` int, `MiX``ed Name` int, g int as ("+tc.expression+") stored)")
+			p, err := runOneStmt(opt, t, "create table t (id int primary key, `NULL` int, `select` int, `order` int, `TRUE` int, `FALSE` int, `MiX``ed Name` int, g int as ("+tc.expression+") stored)")
 			require.NoError(t, err)
 			def := p.GetDdl().GetCreateTable().TableDef
 			col := FindColumn(def.Cols, "g")
-			require.Equal(t, tc.want, col.GeneratedCol.OriginString)
+			want := tc.want
+			if want == "" {
+				want = col.GeneratedCol.OriginString
+				require.Equal(t, 5, strings.Count(want, "ifnull(`NULL`, null)"))
+			} else if tc.legacy == "" {
+				require.Equal(t, want, col.GeneratedCol.OriginString)
+			}
 			if tc.legacy != "" {
 				col.GeneratedCol.OriginString = tc.legacy
 			}
+			// Resolution attaches the owning table to the declared types,
+			// including after an upgrade from the released catalog.
+			for _, catalogCol := range def.Cols {
+				catalogCol.Typ.Table = "t"
+			}
+			require.NoError(t, visitPlanExprTree(col.GeneratedCol.Expr, func(expr *Expr) error {
+				expr.Typ.NotNullable = !expr.Typ.NotNullable
+				expr.Typ.CollationCoercibilitySet = false
+				return nil
+			}))
 			gen, err := inheritGeneratedColumn(t.Context(), def.Cols, def.Cols, "g")
 			require.NoError(t, err)
-			require.Equal(t, tc.want, gen.OriginString)
+			require.Equal(t, want, gen.OriginString)
+
+			cc := opt.CurrentContext().(*MockCompilerContext)
+			for i, col := range def.Cols {
+				col.ColId, col.Seqnum = uint64(i+1), uint32(i+1)
+			}
+			cc.tables["t"], cc.objects["t"] = def, &ObjectRef{ObjName: "t"}
+			show, parsed, err := ConstructCreateTableSQL(cc, def, nil, false, nil)
+			require.NoError(t, err)
+			require.NotNil(t, parsed)
+			defer parsed.Free()
+			require.Contains(t, show, "AS ("+want+") STORED")
+			hashSQL, err := ConstructCreateTableSQLForSchemaHash(def)
+			require.NoError(t, err)
+			require.Contains(t, hashSQL, "AS ("+col.GeneratedCol.OriginString+") STORED")
+
+			copyPlan, err := runOneStmt(opt, t, "alter table t add v int first, algorithm=copy")
+			require.NoError(t, err)
+			alter := copyPlan.GetDdl().GetAlterTable()
+			require.True(t, AlterCopyPreservedGeneratedColumns(alter, nil)["g"])
 		})
 	}
+}
+
+func TestGeneratedKeywordOriginFallback(t *testing.T) {
+	opt := NewMockOptimizer(true)
+	created, err := runOneStmt(opt, t, "create table t (id int primary key, `order` int, g int as (`order`) stored)")
+	require.NoError(t, err)
+	def := created.GetDdl().GetCreateTable().TableDef
+	for i, col := range def.Cols {
+		col.ColId, col.Seqnum = uint64(i+1), uint32(i+1)
+	}
+	FindColumn(def.Cols, "g").GeneratedCol.OriginString = "order +"
+	cc := opt.CurrentContext().(*MockCompilerContext)
+	cc.tables["t"], cc.objects["t"] = def, &ObjectRef{ObjName: "t"}
+	show, parsed, err := ConstructCreateTableSQL(cc, def, nil, false, nil)
+	require.NoError(t, err)
+	require.Nil(t, parsed)
+	require.Contains(t, show, "AS (order +) STORED")
+	_, err = runOneStmt(opt, t, "alter table t add v int, algorithm=copy")
+	require.NoError(t, err)
+	_, err = runOneStmt(opt, t, "alter table t change `order` `order` bigint, algorithm=copy")
+	require.ErrorContains(t, err, "redefine it with MODIFY COLUMN")
+	_, err = runOneStmt(opt, t, "alter table t change `order` `order` bigint, modify g int as (`order` + 1) stored, algorithm=copy")
+	require.NoError(t, err)
 }
 
 func TestGeneratedKeywordOriginKeepsContextualColumn(t *testing.T) {
 	// ID is emitted as an identifier token. KEY_BLOCK_SIZE is a contextual
 	// keyword that is also accepted as an unquoted column reference.
-	for _, name := range []string{"id", "key_block_size"} {
+	for _, name := range []string{"id", "key_block_size", "status", "type", "value", "date", "time", "count", "user", "level", "comment", "year", "data", "text", "position"} {
 		t.Run(name, func(t *testing.T) {
 			opt := NewMockOptimizer(true)
 			sql := "create table t (`" + name + "` int, g decimal(4,2) as (case when `" +
@@ -240,8 +365,8 @@ func TestGeneratedKeywordOriginKeepsContextualColumn(t *testing.T) {
 			require.NoError(t, err)
 			def := p.GetDdl().GetCreateTable().TableDef
 			col := FindColumn(def.Cols, "g")
-			origin := "case when " + name + " = 1 then cast(0x01 as decimal(4,2)) else cast(1 as decimal(4,2)) end"
-			col.GeneratedCol.OriginString = origin
+			origin := "case when " + name + " = 1 then cast(0x01 as decimal(4, 2)) else cast(1 as decimal(4, 2)) end"
+			require.Equal(t, origin, col.GeneratedCol.OriginString)
 			// The stored typing can differ from the current binding.
 			col.GeneratedCol.Expr.Typ.NotNullable = !col.GeneratedCol.Expr.Typ.NotNullable
 			gen, err := inheritGeneratedColumn(t.Context(), def.Cols, def.Cols, "g")

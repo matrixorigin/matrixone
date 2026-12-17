@@ -2744,6 +2744,110 @@ func TestRestoredTableForeignKeyCheckSQL(t *testing.T) {
 	require.Error(t, err)
 }
 
+func TestRestoredTableForeignKeyStoredValueSQL(t *testing.T) {
+	for _, typ := range []plan2.Type{
+		{Id: int32(types.T_enum), Enumvalues: "red,blue"},
+		{Id: int32(types.T_uint64), Enumvalues: "red,blue"},
+	} {
+		child := &plan2.TableDef{Cols: []*plan2.ColDef{{ColId: 1, Name: "v", Typ: typ}}}
+		parent := &plan2.TableDef{Cols: []*plan2.ColDef{{ColId: 2, Name: "v", Typ: typ}}}
+		fk := &plan2.ForeignKeyDef{Cols: []uint64{1}, ForeignCols: []uint64{2}}
+		sql, err := restoredTableForeignKeyCheckSQL(t.Context(), "db", "c", "db", "p", child, parent, fk)
+		require.NoError(t, err)
+		require.Contains(t, sql, "c.`v` IS NOT NULL")
+		require.Contains(t, sql, "CAST(p.`v` AS UNSIGNED) = CAST(c.`v` AS UNSIGNED)")
+	}
+}
+
+func TestRestoredTableForeignKeysByScope(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		level      tree.CloneLevelType
+		snapshot   bool
+		parentDB   string
+		disabled   bool
+		wantCheck  bool
+		wantOrphan bool
+	}{
+		{name: "restore table", level: tree.RestoreCloneLevelTable, parentDB: "target", wantCheck: true},
+		{name: "restore database external", level: tree.RestoreCloneLevelDatabase, parentDB: "outside", wantCheck: true, wantOrphan: true},
+		{name: "restore database internal", level: tree.RestoreCloneLevelDatabase, parentDB: "target"},
+		{name: "clone snapshot table", level: tree.NormalCloneLevelTable, snapshot: true, parentDB: "target", wantCheck: true, wantOrphan: true},
+		{name: "clone snapshot database external", level: tree.NormalCloneLevelDatabase, snapshot: true, parentDB: "outside", wantCheck: true},
+		{name: "clone snapshot database internal", level: tree.NormalCloneLevelDatabase, snapshot: true, parentDB: "target"},
+		{name: "live table clone", level: tree.NormalCloneLevelTable},
+		{name: "live database clone", level: tree.NormalCloneLevelDatabase},
+		{name: "account restore", level: tree.RestoreCloneLevelAccount, snapshot: true},
+		{name: "checks disabled", level: tree.RestoreCloneLevelDatabase, parentDB: "outside", disabled: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			spy := &alterCopyInsertSpyExecutor{}
+			c := newAlterCopyPrecheckCompile(t, ctrl, spy)
+			c.proc.Ctx = context.WithValue(c.proc.Ctx, tree.CloneLevelCtxKey{}, tc.level)
+			if tc.disabled {
+				c.proc.SetResolveVariableFunc(func(name string, _, _ bool) (any, error) {
+					require.Equal(t, "foreign_key_checks", name)
+					return int64(0), nil
+				})
+			}
+			var snapshot *plan2.Snapshot
+			if tc.snapshot {
+				snapshot = &plan2.Snapshot{TS: &timestamp.Timestamp{PhysicalTime: 1}}
+			}
+			if tc.parentDB != "" && !tc.disabled {
+				child := mock_frontend.NewMockRelation(ctrl)
+				parent := mock_frontend.NewMockRelation(ctrl)
+				eng := c.e.(*mock_frontend.MockEngine)
+				txn := c.proc.GetTxnOperator()
+				childDef := &plan2.TableDef{
+					Cols: []*plan2.ColDef{{ColId: 1, Name: "fk"}},
+					Fkeys: []*plan2.ForeignKeyDef{
+						{ForeignTbl: 0}, {ForeignTbl: 10},
+						{ForeignTbl: 20, Cols: []uint64{1}, ForeignCols: []uint64{2}},
+					},
+				}
+				eng.EXPECT().GetRelationById(gomock.Any(), txn, uint64(10)).Return("target", "c", child, nil)
+				child.EXPECT().GetTableDef(gomock.Any()).Return(childDef)
+				eng.EXPECT().GetRelationById(gomock.Any(), txn, uint64(20)).Return(tc.parentDB, "p", parent, nil)
+				if tc.wantCheck {
+					locked := false
+					t.Cleanup(gostub.Stub(&lockTable, func(_ context.Context, _ engine.Engine, proc *process.Process, rel engine.Relation, db string, _ bool) error {
+						require.Same(t, parent, rel)
+						require.Same(t, txn, proc.GetTxnOperator())
+						require.Equal(t, tc.parentDB, db)
+						require.Empty(t, spy.executedSQLs)
+						locked = true
+						return nil
+					}).Reset)
+					parentDef := &plan2.TableDef{Cols: []*plan2.ColDef{{ColId: 2, Name: "id"}}}
+					parent.EXPECT().GetTableDef(gomock.Any()).DoAndReturn(func(context.Context) *plan2.TableDef {
+						require.True(t, locked)
+						return parentDef
+					})
+					if tc.wantOrphan {
+						sql, err := restoredTableForeignKeyCheckSQL(t.Context(), "target", "c", tc.parentDB, "p", childDef, parentDef, childDef.Fkeys[2])
+						require.NoError(t, err)
+						result := newAlterCopyFixedResult(t, mpool.MustNewZero(), types.T_int64.ToType(), []int64{1})
+						spy.results = map[string]executor.Result{sql: result}
+					}
+				}
+			}
+			err := c.checkRestoredTableForeignKeys("target", "c", 10, snapshot)
+			if tc.wantOrphan {
+				require.True(t, moerr.IsMoErrCode(err, moerr.ErrFKNoReferencedRow2), "%v", err)
+			} else {
+				require.NoError(t, err)
+			}
+			if tc.wantCheck {
+				require.Len(t, spy.executedSQLs, 1)
+			} else {
+				require.Empty(t, spy.executedSQLs)
+			}
+		})
+	}
+}
+
 func TestCloneSourceCatalogAccount(t *testing.T) {
 	clone := &plan2.CloneTable{}
 	require.EqualValues(t, NoAccountId, cloneSourceCatalogAccount(clone))

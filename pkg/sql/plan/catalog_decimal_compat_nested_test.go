@@ -19,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gogo/protobuf/proto"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -39,6 +40,7 @@ func evalLegacyRow(t *testing.T, def *pb.TableDef, expr *pb.Expr, row map[string
 	t.Helper()
 	proc := testutil.NewProc(t)
 	defer proc.Free()
+	proc.Base.SessionInfo.TimeZone = time.UTC
 	input := batch.NewWithSize(len(def.Cols))
 	defer input.Clean(proc.Mp())
 	for i, col := range def.Cols {
@@ -52,6 +54,10 @@ func evalLegacyRow(t *testing.T, def *pb.TableDef, expr *pb.Expr, row map[string
 		}
 		var err error
 		switch typ.Oid {
+		case types.T_bool:
+			v, perr := strconv.ParseBool(text)
+			require.NoError(t, perr)
+			err = vector.AppendFixed(vec, v, false, proc.Mp())
 		case types.T_int32:
 			v, perr := strconv.ParseInt(text, 10, 32)
 			require.NoError(t, perr)
@@ -62,6 +68,14 @@ func evalLegacyRow(t *testing.T, def *pb.TableDef, expr *pb.Expr, row map[string
 			err = vector.AppendFixed(vec, v, false, proc.Mp())
 		case types.T_uint64, types.T_bit:
 			v, perr := strconv.ParseUint(text, 10, 64)
+			require.NoError(t, perr)
+			err = vector.AppendFixed(vec, v, false, proc.Mp())
+		case types.T_enum:
+			v, perr := strconv.ParseUint(text, 10, 16)
+			require.NoError(t, perr)
+			err = vector.AppendFixed(vec, types.Enum(v), false, proc.Mp())
+		case types.T_timestamp:
+			v, perr := types.ParseTimestamp(time.UTC, text, typ.Scale)
 			require.NoError(t, perr)
 			err = vector.AppendFixed(vec, v, false, proc.Mp())
 		case types.T_time:

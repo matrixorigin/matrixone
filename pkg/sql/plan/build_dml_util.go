@@ -2777,6 +2777,8 @@ func appendJoinNodeForParentFkCheck(builder *QueryBuilder, bindCtx *BindContext,
 						},
 					},
 				}
+				// Compare physical column values, including ENUM ordinals and
+				// SET bitmaps. The SQL-based restore check uses the same values.
 				condExpr, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "=", []*Expr{leftExpr, rightExpr})
 				if err != nil {
 					return -1, err
@@ -5062,7 +5064,7 @@ func IsForeignKeyChecksEnabled(ctx CompilerContext) (bool, error) {
 }
 
 // ResolveForeignKeyChecks applies the same session policy to plans and direct
-// table restores that bypass the DML binder.
+// snapshot clones and restores that bypass the DML binder.
 func ResolveForeignKeyChecks(ctx context.Context, resolve func(string, bool, bool) (any, error)) (bool, error) {
 	ignore := ctx.Value(defines.IgnoreForeignKey{})
 	if ignore != nil {

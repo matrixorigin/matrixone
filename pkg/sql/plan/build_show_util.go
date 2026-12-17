@@ -94,6 +94,7 @@ func constructCreateTableSQLWithFormat(
 ) (string, tree.Statement, error) {
 	var err error
 	var createStr string
+	var unrecoveredGenerated bool
 	noBackslashEscapes := mysql.ParseSQLModeFlags(sqlMode).Has(mysql.SQLModeNoBackslashEscapes)
 	// Match the parser to the rendering mode. In 4.2 getRewriteSQLStmt always
 	// parses ordinary mode, which would corrupt a NO_BACKSLASH_ESCAPES AST.
@@ -216,20 +217,21 @@ func constructCreateTableSQLWithFormat(
 				buf.WriteString(" NOT NULL")
 			}
 			generatedSQL := col.GeneratedCol.OriginString
+			verified := true
 			if inheritGenerated {
 				generatedSQL = "NULL"
-			} else {
-				generatedSQL, err = generatedColumnOrigin(catalogCtx, col, tableDef.Cols)
-				if err != nil {
-					return "", nil, err
-				}
+			} else if !legacySchemaHash {
+				generatedSQL, verified = generatedColumnOrigin(catalogCtx, col, tableDef.Cols)
+				unrecoveredGenerated = unrecoveredGenerated || !verified
 			}
-			if noBackslashEscapes && strings.Contains(generatedSQL, "\\") {
+			if !legacySchemaHash && noBackslashEscapes && strings.Contains(generatedSQL, "\\") {
 				// Catalog origins use ordinary escaping; format the expression
 				// for the session parser without changing its stored AST.
-				generatedSQL, err = formatDefaultWithoutBackslashEscapes(generatedSQL, tree.WithQuoteSpecialIdentifiers(mysql.IsKeyword))
-				if err != nil {
-					return "", nil, err
+				formatted, formatErr := formatDefaultWithoutBackslashEscapes(generatedSQL, tree.WithQuoteSpecialIdentifiers(quoteGeneratedIdentifier))
+				if formatErr == nil {
+					generatedSQL = formatted
+				} else if verified {
+					return "", nil, formatErr
 				}
 			}
 			buf.WriteString(" GENERATED ALWAYS AS (" + generatedSQL + ")")
@@ -933,6 +935,11 @@ func constructCreateTableSQLWithFormat(
 			rewriteStr = strings.Replace(rewriteStr, pair.display, pair.rewrite, 1)
 		}
 		stmt, err = parseRenderedSQL(rewriteStr)
+		if err != nil && unrecoveredGenerated {
+			// SHOW CREATE still reports the stored SQL for a legacy
+			// definition that cannot be verified for replay.
+			return createStr, nil, nil
+		}
 	}
 	return createStr, stmt, err
 }

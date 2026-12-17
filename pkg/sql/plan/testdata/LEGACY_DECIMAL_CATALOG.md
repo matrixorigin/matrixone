@@ -100,11 +100,16 @@ its already stored value can keep the reference. Cloning a parent into a
 standalone table creates no incoming FK reference to the new table and can
 repair the key. A range, duplicate-key or foreign-key error rolls back the
 whole operation, including tables already restored in the same transaction.
-A table-only snapshot or PITR restore also checks outgoing foreign keys
-against live parents before committing. A missing parent key fails the
-restore atomically when foreign key checks are enabled. A NULL in any
-component exempts the tuple under MATCH SIMPLE, and a parent can be in a
-different database.
+A table-level snapshot or PITR restore also checks outgoing foreign keys
+to live non-self parents. A database-level snapshot or PITR restore checks
+outgoing foreign keys to live parents in other databases. Historical table
+and database clones use the same scope rules. The restore or clone locks
+each checked parent table in its transaction before reading parent keys.
+A missing parent key fails the operation with 1452 and rolls it back when
+foreign key checks are enabled. A NULL in any child component exempts the
+tuple under MATCH SIMPLE. As in INSERT, ENUM keys match by stored ordinal
+and SET keys match by stored bitmap, even when member lists have a different
+order.
 Verify new and former key lookups again after restarting the target.
 
 A manual ALTER COPY validates preserved generated DECIMAL values even when

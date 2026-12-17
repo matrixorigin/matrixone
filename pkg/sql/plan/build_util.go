@@ -864,14 +864,17 @@ func getColumnNullAbility(col *tree.ColumnTableDef) bool {
 	return true
 }
 
-func buildGeneratedExpr(col *tree.ColumnTableDef, typ plan.Type, existingCols []*ColDef, ctx context.Context) (*plan.GeneratedCol, error) {
-	var genAttr *tree.AttributeGeneratedAlways
+func extractGeneratedAttr(col *tree.ColumnTableDef) *tree.AttributeGeneratedAlways {
 	for _, attr := range col.Attributes {
-		if ga, ok := attr.(*tree.AttributeGeneratedAlways); ok {
-			genAttr = ga
-			break
+		if generated, ok := attr.(*tree.AttributeGeneratedAlways); ok {
+			return generated
 		}
 	}
+	return nil
+}
+
+func buildGeneratedExpr(col *tree.ColumnTableDef, typ plan.Type, existingCols []*ColDef, ctx context.Context) (*plan.GeneratedCol, error) {
+	genAttr := extractGeneratedAttr(col)
 	if genAttr == nil {
 		return nil, nil
 	}
@@ -939,11 +942,9 @@ func buildGeneratedExpr(col *tree.ColumnTableDef, typ plan.Type, existingCols []
 		return nil, err
 	}
 
-	fmtCtx := tree.NewFmtCtx(dialect.MYSQL, tree.WithSingleQuoteString(), tree.WithQuoteSpecialIdentifiers(mysql.IsKeyword))
-	fmtCtx.PrintExpr(genAttr.Expr, genAttr.Expr, false)
 	return &plan.GeneratedCol{
 		Expr:         genExpr,
-		OriginString: fmtCtx.String(),
+		OriginString: formatGeneratedColumnExpr(genAttr.Expr),
 		IsStored:     genAttr.Stored,
 	}, nil
 }
