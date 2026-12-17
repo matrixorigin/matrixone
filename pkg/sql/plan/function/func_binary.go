@@ -279,7 +279,7 @@ func ceilDecimal64(x types.Decimal64, digits int64, scale int32, isConst bool) t
 
 func ceilDecimal128(x types.Decimal128, digits int64, scale int32, isConst bool) types.Decimal128 {
 	if digits > 39 {
-		digits = 19
+		digits = 39
 	}
 	if digits < -38 {
 		digits = -38
@@ -305,7 +305,7 @@ func CeilDecimal128(ivecs []*vector.Vector, result vector.FunctionResultWrapper,
 	scale := ivecs[0].GetType().Scale
 	if len(ivecs) > 1 {
 		digit := vector.MustFixedColWithTypeCheck[int64](ivecs[1])
-		if len(digit) > 0 && int32(digit[0]) <= scale-38 {
+		if len(digit) > 0 && digit[0] <= int64(scale)-38 {
 			return moerr.NewOutOfRangef(proc.Ctx, "decimal128", "ceil(decimal128(38,%v),%v)", scale, digit[0])
 		}
 	}
