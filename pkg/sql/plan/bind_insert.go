@@ -3259,8 +3259,7 @@ func (builder *QueryBuilder) isUnchangedRepartitionInsert(stmt *tree.Insert, tar
 		return false
 	}
 	opts := executor.InternalInsertFromContext(builder.compCtx.GetContext())
-	if opts == nil || opts.Purpose != executor.InternalInsertRepartition ||
-		!opts.IsCopyTarget(target.DbName, target.Name) ||
+	if !opts.IsRepartitionTarget(target.DbName, target.Name) ||
 		len(stmt.OnDuplicateUpdate) != 0 || stmt.Overwrite || stmt.IsRestore || stmt.HasReturning() ||
 		stmt.With != nil || stmt.Rows == nil || stmt.Rows.With != nil ||
 		stmt.Rows.RewriteOption != nil || stmt.Rows.TimeWindow != nil {
@@ -3309,16 +3308,13 @@ func (builder *QueryBuilder) isUnchangedRepartitionInsert(stmt *tree.Insert, tar
 	return i == len(stmt.Columns)
 }
 
-// getInsertColsFromStmt retrieves the list of column names to be inserted into a table
-// based on the given INSERT statement and table definition.
-// If the INSERT statement does not specify the columns, all columns except the fake primary key column
-// will be included in the list.
-func (builder *QueryBuilder) isAlterTableCopyTarget(tableDef *TableDef) bool {
-	return executor.InternalInsertFromContext(builder.compCtx.GetContext()).IsCopyTarget(tableDef.DbName, tableDef.Name)
+func (builder *QueryBuilder) isRowCopyTarget(tableDef *TableDef) bool {
+	opts := executor.InternalInsertFromContext(builder.compCtx.GetContext())
+	return opts.IsCopyTarget(tableDef.DbName, tableDef.Name) || opts.IsRepartitionTarget(tableDef.DbName, tableDef.Name)
 }
 
 func (builder *QueryBuilder) canCopyGeneratedColumn(tableDef *TableDef, col *ColDef) bool {
-	return col.GeneratedCol != nil && builder.isAlterTableCopyTarget(tableDef)
+	return col.GeneratedCol != nil && builder.isRowCopyTarget(tableDef)
 }
 
 // If the INSERT statement specifies the columns, it validates the column names against the table definition
@@ -3532,7 +3528,7 @@ func (builder *QueryBuilder) initInsertReplaceStmtWithCTEReuse(bindCtx *BindCont
 	if len(insertColumns) != len(lastNode.ProjectList) {
 		return 0, nil, nil, moerr.NewInvalidInput(builder.GetContext(), "insert values does not match the number of columns")
 	}
-	if builder.isAlterTableCopyTarget(tableDef) {
+	if builder.isRowCopyTarget(tableDef) {
 		for i, column := range insertColumns {
 			target := tableDef.Cols[tableDef.Name2ColIndex[column]].Typ
 			if !isEnumOrSetPlanType(&target) {

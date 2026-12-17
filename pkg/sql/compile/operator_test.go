@@ -342,25 +342,26 @@ func TestConstructPreInsertPreservesAutoValuesOnlyForCopyTarget(t *testing.T) {
 		Ref: &plan.ObjectRef{}, TableDef: &plan.TableDef{Name: "t_copy"}, HasAutoCol: true,
 	}}
 	nodes := []*plan.Node{{Stats: &plan.Stats{}}}
+	opt := executor.StatementOption{}
+	copyOpts := opt.WithAlterTableCopy("", &plan.AlterCopyOpt{TargetTableName: "t_copy"}, map[int32]string{2: "kept"})
 	for _, tc := range []struct {
-		name   string
-		copy   bool
-		target string
-		want   []string
+		name string
+		opts executor.StatementOption
+		want []string
 	}{
-		{"copy target", true, "t_copy", []string{"kept"}},
-		{"other target", true, "index_table", nil},
-		{"index backfill", false, "t_copy", nil},
+		{"copy target", copyOpts, []string{"kept"}},
+		{"repartition target", opt.WithRepartitionCopy("", "source", "t_copy", []string{"kept"}), []string{"kept"}},
+		{"other copy target", opt.WithAlterTableCopy("", &plan.AlterCopyOpt{TargetTableName: "index_table"}, map[int32]string{2: "kept"}), nil},
+		{"other repartition target", opt.WithRepartitionCopy("", "source", "index_table", []string{"kept"}), nil},
+		{"other repartition database", opt.WithRepartitionCopy("other", "source", "t_copy", []string{"kept"}), nil},
+		{"index backfill", opt.WithIndexBackfillOpt("", &plan.AlterCopyOpt{TargetTableName: "t_copy"}), nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			opts := executor.StatementOption{}.WithIndexBackfillOpt("", &plan.AlterCopyOpt{TargetTableName: tc.target})
-			if tc.copy {
-				opts = executor.StatementOption{}.WithAlterTableCopy("", &plan.AlterCopyOpt{TargetTableName: tc.target}, map[int32]string{2: "kept"})
-			}
-			ctx := context.WithValue(context.Background(), defines.InternalInsertOptionsKey{}, opts.InternalInsertOptions())
+			ctx := context.WithValue(t.Context(), defines.InternalInsertOptionsKey{}, tc.opts.InternalInsertOptions())
 			proc.Ctx = ctx
 			op, err := constructPreInsert(nodes, node, nil, proc)
 			require.NoError(t, err)
+			defer op.Release()
 			require.Equal(t, tc.want, op.PreservedAutoCols)
 		})
 	}

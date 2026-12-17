@@ -1395,12 +1395,39 @@ func TestTableDumpExpressionBindingStructure(t *testing.T) {
 	moveReferences(gen.Expr)
 	require.NoError(t, validateTableDumpExpressionBindings(recreated, profile))
 
-	// The historical manifest has no way to distinguish an identifier that
-	// the old formatter emitted as a literal, even with released overloads.
+	// A literal binding is compatible with the released manifest. A reference
+	// to the numeric identifier needs the bound profile to disambiguate it.
 	legacy := &plan.TableDef{Cols: []*plan.ColDef{{Name: "1"}, {
 		Name: "g", GeneratedCol: &plan.GeneratedCol{Expr: &plan.Expr{Expr: &plan.Expr_Lit{
 			Lit: &plan.Literal{Value: &plan.Literal_I64Val{I64Val: 1}},
 		}}},
 	}}}
+	require.NoError(t, validateTableDumpExpressionBindings(legacy, ""))
+	legacy.Cols[1].GeneratedCol.Expr = &plan.Expr{Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 0}}}
 	require.ErrorContains(t, validateTableDumpExpressionBindings(legacy, ""), "expression bindings")
+}
+
+func TestTableDumpLegacyReferencedIdentifiers(t *testing.T) {
+	mock := sqlplan.NewMockOptimizer(false)
+	for _, tc := range []struct {
+		condition string
+		want      bool
+	}{
+		{"id > 0", true},
+		{"`select` > 0", false},
+		{"`1` > 0", false},
+	} {
+		t.Run(tc.condition, func(t *testing.T) {
+			stmt, err := mysql.ParseOne(t.Context(), "create table src(id int primary key, `select` int, `1` int, check ("+tc.condition+"))", 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+			p, err := sqlplan.BuildPlan(mock.CurrentContext(), stmt, false)
+			require.NoError(t, err)
+			def := p.GetDdl().GetCreateTable().TableDef
+			profile, legacyCompatible, err := tableDumpExpressionSemantics(def)
+			require.NoError(t, err)
+			require.NotEmpty(t, profile)
+			require.Equal(t, tc.want, legacyCompatible)
+		})
+	}
 }

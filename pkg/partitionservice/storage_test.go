@@ -343,6 +343,11 @@ func (e repartitionTestTxn) Exec(sql string, opts executor.StatementOption) (exe
 	return e.run(sql, opts)
 }
 
+// NewRepartitionStorageForTest shares the storage fixture with tests that import the SQL planner.
+func NewRepartitionStorageForTest(def *plan.TableDef, run func(string, executor.StatementOption) (executor.Result, error)) PartitionStorage {
+	return NewStorage("", repartitionTestExecutor{run: run}, repartitionTestEngine{def: def})
+}
+
 func TestRepartitionCopiesValidatedImages(t *testing.T) {
 	for _, method := range []string{"hash", "key"} {
 		t.Run(method, func(t *testing.T) {
@@ -365,7 +370,7 @@ func TestRepartitionCopiesValidatedImages(t *testing.T) {
 					reject := moerr.NewInternalError(ctx, "copy failure")
 					var target string
 					var calls []string
-					s := &storage{eng: repartitionTestEngine{def: def}, exec: repartitionTestExecutor{run: func(sql string, opts executor.StatementOption) (executor.Result, error) {
+					s := NewRepartitionStorageForTest(def, func(sql string, opts executor.StatementOption) (executor.Result, error) {
 						calls = append(calls, sql)
 						switch len(calls) {
 						case 1:
@@ -378,8 +383,10 @@ func TestRepartitionCopiesValidatedImages(t *testing.T) {
 						case 2:
 							copy := opts.InternalInsertOptions()
 							require.Equal(t, executor.InternalInsertRepartition, copy.Purpose)
-							require.True(t, copy.IsCopyTarget("db", target))
-							require.False(t, copy.IsCopyTarget("db", "p"))
+							require.False(t, copy.IsCopyTarget("db", target))
+							require.True(t, copy.IsRepartitionTarget("db", target))
+							require.False(t, copy.IsRepartitionTarget("db", "p"))
+							require.Nil(t, copy.DedupFor("db", target))
 							require.Equal(t, "p", copy.RepartitionSource)
 							require.Equal(t, "insert into `"+target+"` (`id`, `ts`, `g`) select `id`, `ts`, `g` from `p`", sql)
 							if fail {
@@ -389,7 +396,7 @@ func TestRepartitionCopiesValidatedImages(t *testing.T) {
 							require.Nil(t, opts.InternalInsertOptions())
 						}
 						return executor.Result{}, nil
-					}}}
+					})
 					err := s.Redefine(ctx, def.TblId, newStmt.PartitionOption, nil)
 					if fail {
 						require.ErrorIs(t, err, reject)

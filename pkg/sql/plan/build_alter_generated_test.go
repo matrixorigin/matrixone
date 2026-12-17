@@ -315,13 +315,27 @@ func TestAlterCopyRetypesQuotedGeneratedReference(t *testing.T) {
 func TestRepartitionCopyCheckAdmission(t *testing.T) {
 	mock := NewMockOptimizer(false)
 	const columns = "(id int primary key, ts timestamp(6), g datetime(6) as " +
-		"(convert_tz(ts,'+00:00','+00:00')) stored, constraint ck check(g=convert_tz(ts,'+00:00','+00:00')))"
+		"(convert_tz(ts,'+00:00','+00:00')) stored, body varchar(40), constraint ck check(g=convert_tz(ts,'+00:00','+00:00'))"
+	var indexes []*pb.IndexDef
 	for _, name := range []string{"src", "dst", "other"} {
-		p, err := buildSingleStmt(mock, t, "create table "+name+columns)
+		ddl := "create table " + name + columns
+		if name == "dst" {
+			ddl += ", key sk(ts), index mi using master(body), fulltext index ft(body)"
+		}
+		p, err := buildSingleStmt(mock, t, ddl+") partition by hash(id) partitions 2")
 		require.NoError(t, err)
-		table := p.GetDdl().GetCreateTable().TableDef
+		create := p.GetDdl().GetCreateTable()
+		table := create.TableDef
 		table.Cols = append(table.Cols, MakeRowIdColDef())
 		registerCopyTestTable(mock, table)
+		if name == "dst" {
+			indexes = table.Indexes
+			require.Len(t, indexes, 3)
+			for _, indexTable := range create.IndexTables {
+				indexTable.Cols = append(indexTable.Cols, MakeRowIdColDef())
+				registerCopyTestTable(mock, indexTable)
+			}
+		}
 	}
 	proc := testutil.NewProcess(t)
 	defer proc.Free()
@@ -331,7 +345,7 @@ func TestRepartitionCopyCheckAdmission(t *testing.T) {
 	require.NoError(t, err)
 	materialized, err := types.ParseDatetime(wallTime, 6)
 	require.NoError(t, err)
-	row := batch.NewWithSize(3)
+	row := batch.NewWithSize(4)
 	defer row.Clean(proc.Mp())
 	row.SetRowCount(1)
 	row.Vecs[1], err = vector.NewConstFixed(types.T_timestamp.ToTypeWithScale(6), written, 1, proc.Mp())
@@ -361,9 +375,9 @@ func TestRepartitionCopyCheckAdmission(t *testing.T) {
 		options   *executor.InternalInsertOptions
 		wantCheck bool
 	}{
-		{"unchanged image", "insert into dst(id,ts,g) select id,ts,g from src", opts.InternalInsertOptions(), false},
-		{"transformed image", "insert into dst(id,ts,g) select id,ts,g + interval 1 second from src", opts.InternalInsertOptions(), true},
-		{"other source", "insert into dst(id,ts,g) select id,ts,g from other", opts.InternalInsertOptions(), true},
+		{"unchanged image", "insert into dst(id,ts,g,body) select id,ts,g,body from src", opts.InternalInsertOptions(), false},
+		{"transformed image", "insert into dst(id,ts,g,body) select id,ts,g + interval 1 second,body from src", opts.InternalInsertOptions(), true},
+		{"other source", "insert into dst(id,ts,g,body) select id,ts,g,body from other", opts.InternalInsertOptions(), true},
 		{"other target", "insert into other(id,ts) select id,ts from src", opts.InternalInsertOptions(), true},
 		{"user DML", "insert into dst(id,ts) values(2,'2024-01-02 11:04:05.123456')", nil, true},
 	} {
@@ -374,26 +388,54 @@ func TestRepartitionCopyCheckAdmission(t *testing.T) {
 				stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, tc.sql, 1)
 				require.NoError(t, err)
 				defer stmt.Free()
-				var nodes []*pb.Node
+				var query *pb.Query
 				if planner == "modern" {
 					// Exercise the modern binder directly so a legacy fallback
 					// cannot silently stand in for this test.
 					builder := NewQueryBuilder(pb.Query_INSERT, mock.CurrentContext(), false, true)
-					_, err := builder.bindInsert(stmt.(*tree.Insert), NewBindContext(builder, nil))
+					bindCtx := NewBindContext(builder, nil)
+					rootID, err := builder.bindInsert(stmt.(*tree.Insert), bindCtx)
 					require.NoError(t, err)
-					nodes = builder.qry.Nodes
+					builder.appendStep(rootID)
+					query, err = builder.createQuery()
+					require.NoError(t, err)
+					require.NoError(t, builder.finishIrregularIndexMaintenance(query, bindCtx))
 				} else {
 					p, err := buildInsert(stmt.(*tree.Insert), mock.CurrentContext(), false)
 					require.NoError(t, err)
-					nodes = p.GetQuery().Nodes
+					query = p.GetQuery()
 				}
 				found := false
-				for _, node := range nodes {
+				for _, node := range query.Nodes {
 					for _, filter := range node.FilterList {
 						found = found || filter.GetF().GetFunc().GetObjName() == "_check_constraint_assert"
 					}
 				}
 				require.Equal(t, tc.wantCheck, found)
+				if !tc.wantCheck {
+					insertTargets := make(map[string]int)
+					for _, root := range query.Steps {
+						node := query.Nodes[root]
+						if node.NodeType == pb.Node_INSERT {
+							insertTargets[node.InsertCtx.Ref.ObjName]++
+						}
+						for _, update := range node.UpdateCtxList {
+							if len(update.InsertCols) > 0 {
+								insertTargets[update.ObjRef.ObjName]++
+							}
+						}
+					}
+					require.Equal(t, 1, insertTargets["dst"])
+					for _, index := range indexes {
+						require.Equal(t, 1, insertTargets[index.IndexTableName], index.IndexName)
+					}
+					for _, node := range query.Nodes {
+						for _, projection := range node.ProjectList {
+							require.False(t, exprContainsFunc(projection, "convert_tz"),
+								"the repartition projection should copy the materialized column")
+						}
+					}
+				}
 			})
 		}
 	}

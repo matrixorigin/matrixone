@@ -7,7 +7,7 @@ show create table t1;
 t1  ¦  CREATE TABLE `t1` (
   `a` int DEFAULT NULL,
   `b` int DEFAULT NULL,
-  `c` int GENERATED ALWAYS AS ((a + b)) STORED
+  `c` int GENERATED ALWAYS AS ((`a` + `b`)) STORED
 ) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 desc t1;
 ➤ Field[1,0,0]  ¦  Type[1,0,0]  ¦  Null[1,0,0]  ¦  Key[1,0,0]  ¦  Default[1,0,0]  ¦  Extra[1,0,0]  ¦  Comment[1,0,0]  𝄀
@@ -64,7 +64,7 @@ show create table t4;
 t4  ¦  CREATE TABLE `t4` (
   `x` int DEFAULT NULL,
   `y` int DEFAULT NULL,
-  `z` int GENERATED ALWAYS AS ((x - y)) STORED
+  `z` int GENERATED ALWAYS AS ((`x` - `y`)) STORED
 ) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 insert into t4(x, y) values (100, 30);
 select * from t4;
@@ -93,7 +93,7 @@ show create table t7;
 t7  ¦  CREATE TABLE `t7` (
   `a` int DEFAULT NULL,
   `b` int DEFAULT NULL,
-  `c` int GENERATED ALWAYS AS ((a + b)) VIRTUAL
+  `c` int GENERATED ALWAYS AS ((`a` + `b`)) VIRTUAL
 ) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 insert into t7(a, b) values (1, 2);
 insert into t7(a, b) values (10, 20), (100, 200);
@@ -126,7 +126,7 @@ show create table t8;
 t8  ¦  CREATE TABLE `t8` (
   `x` int DEFAULT NULL,
   `y` int DEFAULT NULL,
-  `z` int GENERATED ALWAYS AS ((x * y)) VIRTUAL
+  `z` int GENERATED ALWAYS AS ((`x` * `y`)) VIRTUAL
 ) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 insert into t8(x, y) values (3, 7);
 select * from t8;
@@ -159,8 +159,8 @@ select column_name, extra, generation_expression from information_schema.columns
 ➤ column_name[12,-1,0]  ¦  extra[12,-1,0]  ¦  generation_expression[12,-1,0]  𝄀
 a  ¦    ¦    𝄀
 b  ¦    ¦    𝄀
-c  ¦  STORED GENERATED  ¦  (a + b)  𝄀
-d  ¦  VIRTUAL GENERATED  ¦  concat(cast(a as varchar), '-', cast(b as varchar))
+c  ¦  STORED GENERATED  ¦  (`a` + `b`)  𝄀
+d  ¦  VIRTUAL GENERATED  ¦  concat(cast(`a` as varchar), '-', cast(`b` as varchar))
 create table t12 (a int, b int, d int, c int generated always as (a + b) stored);
 alter table t12 drop column a;
 invalid input: Cannot modify column 'a': generated column 'c' depends on it
@@ -199,8 +199,8 @@ show create table t15;
 t15  ¦  CREATE TABLE `t15` (
   `a` int DEFAULT NULL,
   `b` int DEFAULT NULL,
-  `c` int GENERATED ALWAYS AS ((a + b)) STORED,
-  `d` varchar(100) GENERATED ALWAYS AS (concat(cast(a as varchar), '-', cast(b as varchar))) VIRTUAL
+  `c` int GENERATED ALWAYS AS ((`a` + `b`)) STORED,
+  `d` varchar(100) GENERATED ALWAYS AS (concat(cast(`a` as varchar), '-', cast(`b` as varchar))) VIRTUAL
 ) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 insert into t15 (a, b) values (10, 20);
 select * from t15;

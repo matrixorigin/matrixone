@@ -325,6 +325,11 @@ func tableDumpExpressionSemantics(def *plan.TableDef) (signature string, legacyC
 			if node.Col == nil || node.Col.RelPos != 0 || pos < 0 || int(pos) >= len(ordinals) || ordinals[pos] < 0 {
 				return nil, moerr.NewInvalidInputNoCtx("invalid column in table dump expression binding")
 			}
+			if legacyCompatible && !tableDumpLegacyIdentifier(def.Cols[pos].GetOriginCaseName()) {
+				// The referenced column and a different expression can share the
+				// released text hash. Require the bound profile in this case.
+				legacyCompatible = false
+			}
 			out.Expr = &plan.Expr_Col{Col: &plan.ColRef{ColPos: ordinals[pos]}}
 		case *plan.Expr_Lit:
 			lit := node.Lit
@@ -404,16 +409,6 @@ func tableDumpExpressionSemantics(def *plan.TableDef) (signature string, legacyC
 	}
 	if !hasExpressions {
 		return "", true, nil
-	}
-	if legacyCompatible {
-		for i, col := range def.Cols {
-			if ordinals[i] >= 0 && !tableDumpLegacyIdentifier(col.GetOriginCaseName()) {
-				// Both the column and literal interpretations can share the
-				// same released text hash. Require the bound profile here.
-				legacyCompatible = false
-				break
-			}
-		}
 	}
 	return "v2:" + hex.EncodeToString(hash.Sum(nil)), legacyCompatible, nil
 }

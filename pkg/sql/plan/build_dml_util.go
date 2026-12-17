@@ -230,8 +230,9 @@ func buildInsertPlans(
 	var fuzzymessage *OriginTableMessageForFuzzy
 	var alterCopyOpt *plan.AlterCopyOpt
 
-	if dedupOpt := executor.InternalInsertFromContext(builder.compCtx.GetContext()).DedupFor(tableDef.DbName, tableDef.Name); dedupOpt != nil {
-		if executor.InternalInsertFromContext(builder.compCtx.GetContext()).IsCopyTarget(tableDef.DbName, tableDef.Name) {
+	insertOptions := executor.InternalInsertFromContext(builder.compCtx.GetContext())
+	if dedupOpt := insertOptions.DedupFor(tableDef.DbName, tableDef.Name); dedupOpt != nil {
+		if insertOptions.IsCopyTarget(tableDef.DbName, tableDef.Name) {
 			alterCopyOpt = dedupOpt
 		}
 		logutil.Info("internal insert dedup exec",
