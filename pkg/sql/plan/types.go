@@ -1118,6 +1118,9 @@ type BindContext struct {
 	// The generated plan consumes the provenance by materializing an ordinary
 	// numeric sort expression, so this metadata never crosses the plan wire.
 	mysqlSpecialOrderTypes map[int32]*plan.Type
+	// The set-operation output has the same column positions as the projection
+	// and is the input relation for hidden ORDER BY expressions.
+	setOperationInputTag int32
 	// mysqlSpecialCanonicalTypes records outputs whose SQL-visible value has
 	// already passed through GROUP BY or DISTINCT and must be canonically
 	// re-encoded when a persisted View exposes an ENUM/SET catalog type.

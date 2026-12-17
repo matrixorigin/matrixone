@@ -892,7 +892,8 @@ func (bc *BindContext) mysqlSpecialOrderTypeForExpr(expr *plan.Expr) *plan.Type 
 	if col == nil {
 		return nil
 	}
-	if col.RelPos == bc.projectTag {
+	if col.RelPos == bc.projectTag ||
+		(bc.setOperationInputTag != 0 && col.RelPos == bc.setOperationInputTag) {
 		if typ, recorded := bc.mysqlSpecialOrderTypes[col.ColPos]; recorded {
 			return DeepCopyType(typ)
 		}
