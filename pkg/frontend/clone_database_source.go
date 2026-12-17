@@ -469,6 +469,20 @@ func collectCloneRoutineReferences(
 	isFunction bool,
 ) (cloneRoutineReferences, cloneRoutineDependencyStatus, error) {
 	references := newCloneRoutineReferences()
+	if body, ok, err := plan2.DecodeRefBody(lang, body); ok {
+		// An aggregate or a callback table function names each UDF it calls
+		// by database and name.
+		if err != nil {
+			return references, cloneRoutineDependenciesUninspectable, err
+		}
+		body.References(func(_ string, ref *plan2.UdaFuncRef) bool {
+			references.functions[cloneRoutineFamilyKey(
+				cloneRoutineFunctionKind, ref.Db, ref.Name, lowerCaseTableNames,
+			)] = struct{}{}
+			return true
+		})
+		return references, cloneRoutineDependenciesInspected, nil
+	}
 	if !strings.EqualFold(lang, string(tree.SQL)) {
 		if isFunction {
 			// Non-SQL UDFs are persisted as opaque bodies. Imported packages are
@@ -593,6 +607,9 @@ func collectCloneDatabaseSource(
 		return source, err
 	}
 	if subMeta != nil {
+		if subMeta.QueryDefinition != "" {
+			return source, moerr.NewNotSupported(ctx, "cloning a query publication database")
+		}
 		srcDBName = subMeta.DbName
 		if snapshot != nil {
 			copy := *snapshot
@@ -1069,6 +1086,13 @@ func rewriteCloneUserDefinedFunctionBodies(
 ) ([]userDefinedFunctionDefinition, error) {
 	rewritten := slices.Clone(functions)
 	for i := range rewritten {
+		if body, ok, err := rewriteCloneRefBody(rewritten[i].lang, rewritten[i].body, srcDBName, dstDBName, lowerCaseTableNames); ok {
+			if err != nil {
+				return nil, err
+			}
+			rewritten[i].body = body
+			continue
+		}
 		if !strings.EqualFold(rewritten[i].lang, string(tree.SQL)) {
 			continue
 		}
@@ -1086,6 +1110,29 @@ func rewriteCloneUserDefinedFunctionBodies(
 		rewritten[i].body = body
 	}
 	return rewritten, nil
+}
+
+// rewriteCloneRefBody points the calls of the source database's UDFs of an
+// aggregate or a callback table function, of language, at the target
+// database's copies; ok is false for any other language.
+func rewriteCloneRefBody(lang, raw, srcDBName, dstDBName string, lowerCaseTableNames int64) (_ string, ok bool, err error) {
+	body, ok, err := plan2.DecodeRefBody(lang, raw)
+	if !ok || err != nil {
+		return raw, ok, err
+	}
+	src := tree.NewCStr(srcDBName, lowerCaseTableNames).Compare()
+	changed := false
+	body.References(func(_ string, ref *plan2.UdaFuncRef) bool {
+		if tree.NewCStr(ref.Db, lowerCaseTableNames).Compare() == src {
+			ref.Db, changed = dstDBName, true
+		}
+		return true
+	})
+	if !changed {
+		return raw, true, nil
+	}
+	encoded, err := body.Encode()
+	return encoded, true, err
 }
 
 func rewriteCloneSQLFunctionBody(
@@ -1106,7 +1153,7 @@ func rewriteCloneSQLFunctionBody(
 	if nullOnNonFinite {
 		rewritten = function.EncodeSQLUdfBody(rewritten)
 	}
-	return function.EncodeSQLRadixBody(rewritten, magnitude), nil
+	return function.WithSQLReturnsOf(body, function.EncodeSQLRadixBody(rewritten, magnitude)), nil
 }
 
 func rewriteCloneSQLRoutineBody(

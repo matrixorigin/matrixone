@@ -39,9 +39,14 @@ import (
 )
 
 const (
-	LanguageSQL          = "sql"
-	LanguagePython       = "python"
-	LanguageStarlark     = "starlark"
+	LanguageSQL      = "sql"
+	LanguagePython   = "python"
+	LanguageStarlark = "starlark"
+	// LanguageAggregate is the language of a user-defined aggregate's row.
+	LanguageAggregate = "aggregate"
+	// LanguageCallback is the language of a callback table function's row,
+	// RETURNS TABLE (...) (NEXTFUNC = ...).
+	LanguageCallback     = "callback"
 	LanguageJq           = "jq"
 	PythonABIContract    = "PYTHON_ARROW"
 	PythonAdapterVersion = "2026-09"
@@ -56,11 +61,13 @@ const (
 	// are intentionally separate from the human-facing adapter/SDK names:
 	// changing a wire or persistent shape must fail closed before user code is
 	// entered, even when the runtime happens to use the same language ABI name.
-	SQLDefinitionSchemaVersion      = 1
-	StarlarkDefinitionSchemaVersion = 1
-	JqDefinitionSchemaVersion       = 1
-	RoutinePlanContractVersion      = 1
-	PythonDefinitionSchemaVersion   = 1
+	SQLDefinitionSchemaVersion       = 1
+	StarlarkDefinitionSchemaVersion  = 1
+	AggregateDefinitionSchemaVersion = 1
+	CallbackDefinitionSchemaVersion  = 1
+	JqDefinitionSchemaVersion        = 1
+	RoutinePlanContractVersion       = 1
+	PythonDefinitionSchemaVersion    = 1
 	// Kept as a source-compatible alias for the Python adapter while the
 	// plan field is shared by SQL and Python routine calls.
 	PythonPlanContractVersion = RoutinePlanContractVersion
@@ -90,6 +97,10 @@ func InProcessDefinitionSchemaVersion(language string) (version int, ok bool) {
 		return StarlarkDefinitionSchemaVersion, true
 	case LanguageJq:
 		return JqDefinitionSchemaVersion, true
+	case LanguageAggregate:
+		return AggregateDefinitionSchemaVersion, true
+	case LanguageCallback:
+		return CallbackDefinitionSchemaVersion, true
 	}
 	return 0, false
 }
@@ -252,12 +263,17 @@ type Invocation struct {
 	// Function identity and revision are copied from the typed plan. They are
 	// part of the execution grant sent to the worker; the runtime never
 	// resolves a function name or latest revision.
-	FunctionRef    FunctionRef
-	Language       string
-	Handler        string
-	Source         string
-	Args           []types.Type
-	ReturnType     types.Type
+	FunctionRef FunctionRef
+	Language    string
+	Handler     string
+	Source      string
+	Args        []types.Type
+	ReturnType  types.Type
+	// ReturnTypes is every value of a function that returns several, nil
+	// otherwise. The invocation yields value ValueIndex (1-based), whose type
+	// is ReturnType.
+	ReturnTypes    []types.Type
+	ValueIndex     int
 	Inputs         []*vector.Vector
 	Length         int
 	Mode           string
@@ -395,12 +411,15 @@ type RuntimeStatusProvider interface {
 // source; a runtime with an ArtifactResolver must resolve the same immutable
 // artifact digest before sending source to the worker.
 type RoutineDefinition struct {
-	Language                string
-	AccountID               uint64
-	Handler                 string
-	Source                  string
-	Args                    []types.Type
-	ReturnType              types.Type
+	Language   string
+	AccountID  uint64
+	Handler    string
+	Source     string
+	Args       []types.Type
+	ReturnType types.Type
+	// ReturnTypes replaces ReturnType for a function that returns several
+	// values.
+	ReturnTypes             []types.Type
 	Mode                    string
 	NullPolicy              string
 	ABIContract             string

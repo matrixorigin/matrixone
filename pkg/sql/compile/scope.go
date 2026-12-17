@@ -297,8 +297,13 @@ func (s *Scope) resetForReuse(c *Compile) (err error) {
 	s.resourceExecutedLocally = false
 
 	if err = vm.HandleAllOp(s.RootOp, func(parentOp vm.Operator, op vm.Operator) error {
-		if op.OpType() == vm.Output {
-			op.(*output.Output).Func = c.resultWriter()
+		switch op := op.(type) {
+		case *output.Output:
+			op.Func = c.resultWriter()
+		case *group.MergeGroup:
+			// A scan fallback on the next snapshot may not install new partials.
+			op.PartialResults = nil
+			op.PartialResultTypes = nil
 		}
 		return nil
 	}); err != nil {
@@ -330,9 +335,6 @@ func (s *Scope) resetForReuse(c *Compile) (err error) {
 
 	// Reset StarCount cache so next run re-executes StarCount with new snapshot.
 	s.StarCountOnly = false
-	if s.StarCountMergeGroup != nil {
-		s.StarCountMergeGroup.PartialResults = nil
-	}
 
 	return nil
 }
@@ -360,7 +362,7 @@ func (s *Scope) Run(c *Compile) (err error) {
 	var p *pipeline.Pipeline
 	defer func() {
 		if e := recover(); e != nil {
-			err = moerr.ConvertPanicError(s.Proc.Ctx, e)
+			err = moerr.ConvertPanic(s.Proc.Ctx, e)
 			c.proc.Error(c.proc.Ctx, "panic in scope run",
 				zap.String("sql", commonutil.Abbreviate(c.sql, 500)),
 				zap.String("error", err.Error()))
@@ -1091,7 +1093,7 @@ func (s *Scope) ParallelRun(c *Compile) (err error) {
 	// instantiated and there is a statistical operation in reset, a null pointer will occur
 	defer func() {
 		if e := recover(); e != nil {
-			err = moerr.ConvertPanicError(s.Proc.Ctx, e)
+			err = moerr.ConvertPanic(s.Proc.Ctx, e)
 			c.proc.Error(c.proc.Ctx, "panic in scope run",
 				zap.String("sql", commonutil.Abbreviate(c.sql, 500)),
 				zap.String("error", err.Error()))
@@ -1389,8 +1391,11 @@ func (s *Scope) waitForRuntimeFilters(c *Compile) (out []receivedRuntimeFilter, 
 				if !ok {
 					panic("expect runtime filter message, receive unknown message!")
 				}
+				if msg.BuildError != nil {
+					return nil, false, msg.BuildError.AsError()
+				}
 				if spec.MustApply && spec.UseMembershipFilter {
-					if err := validateRequiredVectorMembership(spec, msg); err != nil {
+					if err := vectorscan.ValidateRequiredMembership(spec, msg); err != nil {
 						return nil, false, err
 					}
 				}
@@ -1435,21 +1440,6 @@ func (s *Scope) waitForRuntimeFilters(c *Compile) (out []receivedRuntimeFilter, 
 	}
 
 	return runtimeFilters, false, nil
-}
-
-func validateRequiredVectorMembership(spec *plan.RuntimeFilterSpec, msg message.RuntimeFilterMessage) error {
-	if msg.Typ == message.RuntimeFilter_DROP || msg.Typ == message.RuntimeFilter_PASS {
-		// The caller handles terminal DROP and rejects required PASS.
-		return nil
-	}
-	if msg.Typ != message.RuntimeFilter_MEMBERSHIP || msg.Card <= 0 || spec.Expr == nil {
-		return moerr.NewInvalidStateNoCtx("required vector membership is unavailable or malformed")
-	}
-	if msg.Filter == nil || !msg.Filter.Valid() || !msg.Filter.Exact() ||
-		!types.MembershipKeyTypeCompatible(msg.KeyType, types.T(spec.Expr.Typ.Id)) {
-		return moerr.NewInvalidStateNoCtx("required vector membership is not an exact set of the key type")
-	}
-	return nil
 }
 
 func releaseRuntimeKeyFilters(filters []receivedRuntimeFilter) {
@@ -1883,7 +1873,6 @@ func (s *Scope) aggOptimize(c *Compile, rel engine.Relation, ctx context.Context
 						s.NodeInfo.Data = remaining
 						mergeGroup.PartialResults = []any{rows}
 						mergeGroup.PartialResultTypes = []types.T{types.T_int64}
-						s.StarCountMergeGroup = mergeGroup
 						if onSealedRows != nil {
 							onSealedRows(rows)
 						}
@@ -1907,7 +1896,6 @@ func (s *Scope) aggOptimize(c *Compile, rel engine.Relation, ctx context.Context
 				partialResultTypes := []types.T{types.T_int64}
 				mergeGroup.PartialResults = partialResults
 				mergeGroup.PartialResultTypes = partialResultTypes
-				s.StarCountMergeGroup = mergeGroup
 				s.StarCountOnly = true
 				return nil
 			}
@@ -2132,7 +2120,7 @@ func (s *Scope) buildReaders(c *Compile) (readers []engine.Reader, cutoffDataSup
 		crs := new(perfcounter.CounterSet)
 		newCtx := perfcounter.AttachS3RequestKey(ctx, crs)
 
-		hint := engine.FilterHint{}
+		hint := engine.FilterHint{AllowReplayFilter: s.DataSource.allowReplayFilter}
 		// Pass runtime membership filter bytes to reader via FilterHint (for fulltext index table).
 		if n := s.DataSource.node; n != nil && n.TableDef != nil &&
 			catalog.IsFullTextIndexTableType(n.TableDef.TableType, n.TableDef.Name) {
@@ -2191,7 +2179,7 @@ func (s *Scope) buildReaders(c *Compile) (readers []engine.Reader, cutoffDataSup
 		crs := new(perfcounter.CounterSet)
 		newCtx := perfcounter.AttachS3RequestKey(ctx, crs)
 
-		hint := engine.FilterHint{}
+		hint := engine.FilterHint{AllowReplayFilter: s.DataSource.allowReplayFilter}
 		// Pass runtime membership filter bytes to reader via FilterHint (for fulltext index table).
 		if n := s.DataSource.node; n != nil && n.TableDef != nil &&
 			catalog.IsFullTextIndexTableType(n.TableDef.TableType, n.TableDef.Name) {

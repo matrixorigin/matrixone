@@ -98,6 +98,7 @@ type TableChangeStream struct {
 	insCompositedPkColIdx int
 	delTsColIdx           int
 	delCompositedPkColIdx int
+	colIdxErr             error
 
 	// State
 	stateMu            sync.Mutex // Protects lastError, retryable, and cleanupRollbackErr for consistency
@@ -114,6 +115,10 @@ type TableChangeStream struct {
 	lastErrorTime   time.Time     // When last error occurred
 	originalError   error         // Original error that triggered retry (preserved during retries)
 	originalErrType string        // Type of original error (for error type consistency check)
+
+	// BEGIN retry budget for the current source checkpoint, owned by Run.
+	beginBusyFrom  types.TS
+	beginBusyCount int
 
 	// Observability
 	progressTracker *ProgressTracker
@@ -369,18 +374,17 @@ var NewTableChangeStream = func(
 	}
 
 	// Calculate column indices
-	// batch columns layout:
-	// 1. data: user defined cols | cpk (if needed) | commit-ts
+	// batch columns layout (with __mo_rowid stripped by ChangesHandle):
+	// 1. data: non-rowid tableDef.Cols in schema order (including hidden cols
+	//    such as __mo_cpkey_col / __mo_fake_pk_col wherever they sit) | commit-ts
 	// 2. tombstone: pk/cpk | commit-ts
-	insTsColIdx := len(tableDef.Cols) - 1
-	insCompositedPkColIdx := len(tableDef.Cols) - 2
+	insTsColIdx, insCompositedPkColIdx, colIdxErr := resolveInsertBatchColIndices(tableDef)
+	if colIdxErr != nil {
+		insTsColIdx = -1
+		insCompositedPkColIdx = -1
+	}
 	delTsColIdx := 1
 	delCompositedPkColIdx := 0
-
-	// if single col pk, there's no additional cpk col
-	if len(tableDef.Pkey.Names) == 1 {
-		insCompositedPkColIdx = int(tableDef.Name2ColIndex[tableDef.Pkey.Names[0]])
-	}
 
 	// Splitting is safe only when all retries have a durable, stable source
 	// epoch. Legacy tasks lack the protocol marker and stay atomic.
@@ -450,6 +454,7 @@ var NewTableChangeStream = func(
 		insCompositedPkColIdx:     insCompositedPkColIdx,
 		delTsColIdx:               delTsColIdx,
 		delCompositedPkColIdx:     delCompositedPkColIdx,
+		colIdxErr:                 colIdxErr,
 		progressTracker:           progressTracker,
 		watermarkStallThreshold:   opts.watermarkStallThreshold,
 		noProgressWarningInterval: opts.noProgressWarningInterval,
@@ -606,6 +611,20 @@ func (s *TableChangeStream) Run(ctx context.Context, ar *ActiveRoutine) {
 					s.retryable = false
 				}
 			}
+			var beginBusy *targetBeginBusyError
+			beginBusyExhausted := false
+			if s.retryable && errors.As(err, &beginBusy) {
+				// Consecutive-error counters control backoff. A different
+				// transient error cannot replenish the BEGIN retry budget.
+				s.beginBusyCount++
+				beginBusyExhausted = s.beginBusyCount > s.maxRetryCount
+				if beginBusyExhausted {
+					// A replacement reader must not restart the exhausted budget.
+					s.retryable = false
+					s.originalError = err
+					s.originalErrType = targetBeginBusyErrorType
+				}
+			}
 			retryable := s.retryable
 			retryCount := s.retryCount
 			nextRetryDelay := s.nextRetryDelay
@@ -661,12 +680,19 @@ func (s *TableChangeStream) Run(ctx context.Context, ar *ActiveRoutine) {
 
 				// Record retry exhaustion
 				tableLabel := s.tableInfo.String()
-				if retryCount > s.maxRetryCount {
+				if beginBusyExhausted || retryCount > s.maxRetryCount {
 					v2.CdcTableStreamRetryCounter.WithLabelValues(tableLabel, errType, "exhausted").Inc()
 				} else {
 					v2.CdcTableStreamRetryCounter.WithLabelValues(tableLabel, errType, "failed").Inc()
 				}
 				return
+			}
+
+			if tracker := s.txnManager.GetTracker(); tracker != nil && !tracker.hasBegin &&
+				errors.Is(err, s.sinker.Error()) {
+				// A failed BEGIN never marked the tracker active, so cleanup had
+				// no rollback to clear the sink's error before the next attempt.
+				s.sinker.ClearError()
 			}
 
 			// Apply exponential backoff: wait before next retry
@@ -903,6 +929,10 @@ func (s *TableChangeStream) processOneRound(ctx context.Context, ar *ActiveRouti
 	s.cleanupRollbackErr = nil
 	s.stateMu.Unlock()
 
+	if s.colIdxErr != nil {
+		return s.colIdxErr
+	}
+
 	// Create transaction operator
 	txnOp, err := GetTxnOp(ctx, s.cnEngine, s.cnTxnClient, "tableChangeStream")
 	if err != nil {
@@ -1118,6 +1148,16 @@ func (s *TableChangeStream) isAuxiliaryError(err error, errType string) bool {
 
 // determineRetryable determines if an error is retryable based on error type and context
 func (s *TableChangeStream) determineRetryable(err error) bool {
+	if cdcBackendErrorCode(err) == moerr.ErrAllCNServersBusy &&
+		!IsRetryableOwnerFenceError(err) && !IsRetryableTargetLockError(err) &&
+		!IsRetryableConnectionError(err) {
+		// The existing durable snapshot epoch makes replay safe even after
+		// earlier split groups have committed. Busy errors from DML, guards
+		// or COMMIT have no BEGIN marker and remain terminal.
+		var beginBusy *targetBeginBusyError
+		return !errors.Is(err, context.Canceled) && !IsOwnerFenceLostError(err) &&
+			errors.As(err, &beginBusy)
+	}
 	if retryable, classified := ClassifyRetryableError(err); classified {
 		return retryable
 	}
@@ -1193,6 +1233,8 @@ func (s *TableChangeStream) determineRetryable(err error) bool {
 	return false
 }
 
+const targetBeginBusyErrorType = "target_begin_busy"
+
 // classifyErrorType classifies error into categories for different retry strategies
 func (s *TableChangeStream) classifyErrorType(err error) string {
 	if err == nil {
@@ -1203,6 +1245,11 @@ func (s *TableChangeStream) classifyErrorType(err error) string {
 	}
 	if IsRetryableOwnerFenceError(err) {
 		return "owner_check"
+	}
+
+	var beginBusy *targetBeginBusyError
+	if errors.As(err, &beginBusy) {
+		return targetBeginBusyErrorType
 	}
 
 	errMsg := err.Error()
@@ -1337,6 +1384,9 @@ func (s *TableChangeStream) processWithTxn(
 	packer *types.Packer,
 	ar *ActiveRoutine,
 ) (err error) {
+	if s.colIdxErr != nil {
+		return s.colIdxErr
+	}
 	// Get relation
 	s.progressTracker.SetState("reading")
 	_, _, rel, err := GetRelationById(ctx, s.cnEngine, txnOp, s.tableInfo.SourceTblId)
@@ -1358,6 +1408,11 @@ func (s *TableChangeStream) processWithTxn(
 		if s.recoverySnapshot {
 			fromTs = s.recoveryStart
 		}
+	}
+
+	if !fromTs.Equal(&s.beginBusyFrom) {
+		s.beginBusyFrom = fromTs
+		s.beginBusyCount = 0
 	}
 
 	// Check if reached end time

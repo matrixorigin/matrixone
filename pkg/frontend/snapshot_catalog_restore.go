@@ -34,31 +34,50 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/udf"
 	pythonudf "github.com/matrixorigin/matrixone/pkg/udf/python"
+	"github.com/matrixorigin/matrixone/pkg/util/fault"
 )
 
 type systemCatalogRestorePolicy uint8
 
-// A pre-upgrade system snapshot can replace the current CDC watermark table
-// with an older schema while leaving the upgraded catalog version ready. Such
-// a restore would break even newly created CDC tasks, so reject it before any
-// account or catalog mutations. Non-system accounts do not own this catalog.
+// Account restore copies the CDC catalogs but not their mo_task daemon records.
+// Reject restore points containing tasks rather than silently leaving catalog
+// rows without a running replication task. A pre-upgrade system snapshot can
+// also replace the current CDC watermark table with an incompatible schema.
 func preflightHistoricalCDCAccountRestore(ctx context.Context, bh BackgroundExec, ts int64, sourceAccount uint32) error {
-	if sourceAccount != catalog.System_Account {
-		return nil
+	sysCtx := defines.AttachAccountId(ctx, catalog.System_Account)
+	if sourceAccount == catalog.System_Account {
+		query := fmt.Sprintf("select attname from mo_catalog.mo_columns {MO_TS = %d} where account_id = 0 and att_database = 'mo_catalog' and att_relname = 'mo_cdc_watermark' and attname in ('source_table_id','owner_generation','pending_source_table_id','target_identity')", ts)
+		rows, err := getStringColsList(sysCtx, bh, query, 0)
+		if err != nil {
+			return err
+		}
+		columns := make(map[string]bool, len(rows))
+		for _, row := range rows {
+			columns[row[0]] = true
+		}
+		for _, name := range []string{"source_table_id", "owner_generation", "pending_source_table_id", "target_identity"} {
+			if !columns[name] {
+				return moerr.NewNotSupported(ctx, "historical system account restore would replace the CDC watermark catalog with an incompatible schema")
+			}
+		}
 	}
-	query := fmt.Sprintf("select attname from mo_catalog.mo_columns {MO_TS = %d} where account_id = 0 and att_database = 'mo_catalog' and att_relname = 'mo_cdc_watermark' and attname in ('source_table_id','owner_generation','pending_source_table_id','target_identity')", ts)
-	rows, err := getStringColsList(defines.AttachAccountId(ctx, catalog.System_Account), bh, query, 0)
+
+	// CDC tasks are stored in the shared system catalog. A system restore
+	// replaces the whole catalog, while a tenant restore concerns only its own tasks.
+	query := fmt.Sprintf("select '1' from mo_catalog.mo_cdc_task {MO_TS = %d}", ts)
+	if sourceAccount != catalog.System_Account {
+		query += fmt.Sprintf(" where account_id = %d", sourceAccount)
+	}
+	query += " limit 1"
+	rows, err := getStringColsList(sysCtx, bh, query, 0)
 	if err != nil {
+		if moerr.IsMoErrCode(err, moerr.ErrNoSuchTable) {
+			return nil
+		}
 		return err
 	}
-	columns := make(map[string]bool, len(rows))
-	for _, row := range rows {
-		columns[row[0]] = true
-	}
-	for _, name := range []string{"source_table_id", "owner_generation", "pending_source_table_id", "target_identity"} {
-		if !columns[name] {
-			return moerr.NewNotSupported(ctx, "historical system account restore would replace the CDC watermark catalog with an incompatible schema")
-		}
+	if len(rows) > 0 {
+		return moerr.NewNotSupported(ctx, "account restore with CDC tasks at the restore point is not supported; choose a restore point without CDC tasks")
 	}
 	return nil
 }
@@ -585,11 +604,12 @@ func validateRestoredFunctionRevisions(
 			return errutil.Wrapf(err, "UNSUPPORTED_ROUTINE_VERSION: restored Python function %d revision %d arguments are invalid", functionID, revision)
 		}
 		routine := &function.Udf{
-			Language:         udf.LanguagePython,
-			Args:             args,
-			RetType:          row[6],
-			PythonArgTypes:   append([]function.PythonTypeDescriptor(nil), body.ArgTypes...),
-			PythonReturnType: body.ReturnType,
+			Language:           udf.LanguagePython,
+			Args:               args,
+			RetType:            row[6],
+			PythonArgTypes:     append([]function.PythonTypeDescriptor(nil), body.ArgTypes...),
+			PythonReturnType:   &body.ReturnDescriptors()[0],
+			PythonReturnValues: body.ReturnValues(),
 		}
 		if err := routine.ValidatePythonTypeContract(); err != nil {
 			return errutil.Wrapf(err, "UNSUPPORTED_ROUTINE_VERSION: restored Python function %d revision %d type contract mismatch", functionID, revision)
@@ -597,7 +617,7 @@ func validateRestoredFunctionRevisions(
 		if err := routine.ValidatePythonCatalogSignature(); err != nil {
 			return errutil.Wrapf(err, "UNSUPPORTED_ROUTINE_VERSION: restored Python function %d revision %d catalog signature mismatch", functionID, revision)
 		}
-		expectedInput, _, _, err := function.PythonSignatureMetadata(body.ArgTypes, body.ReturnType)
+		expectedInput, _, _, err := function.PythonSignatureMetadata(body.ArgTypes, body.ReturnDescriptors())
 		if err != nil || row[5] != expectedInput {
 			return udferr.Newf("UNSUPPORTED_ROUTINE_VERSION: restored Python function %d revision %d argument descriptor mismatch", functionID, revision)
 		}
@@ -605,7 +625,7 @@ func validateRestoredFunctionRevisions(
 	})
 }
 
-// validateRestoredSQLFunctionRevision checks a restored SQL, Starlark or jq
+// validateRestoredSQLFunctionRevision checks a restored SQL, Starlark, jq or aggregate
 // revision row (the in-process revision contract).
 func validateRestoredSQLFunctionRevision(functionID, revision uint64, row []string, definitionSchema int) error {
 	language := row[8]
@@ -653,7 +673,7 @@ func validateRestoredFunctionHeads(
 			canonical_input_descriptor, return_descriptor, signature_key_schema_version,
 			signature_fingerprint, language, security_type
 		from mo_catalog.mo_user_defined_function
-		where lower(language) in ("python", "sql", "starlark", "jq")`
+		where lower(language) in ("python", "sql", "starlark", "jq", "aggregate", "callback")`
 	const validatePage = `
 		select cast(f.function_id as char), cast(f.active_revision as char), cast(f.namespace_version as char),
 		cast(coalesce(r.revision, 0) as char), cast(coalesce(r.namespace_version, 0) as char),
@@ -757,7 +777,7 @@ func validateRestoredFunctionHeads(
 			if err != nil {
 				return errutil.Wrapf(err, "UNSUPPORTED_ROUTINE_VERSION: restored Python function %d head body is invalid", functionID)
 			}
-			input, output, signature, err := function.PythonSignatureMetadata(body.ArgTypes, body.ReturnType)
+			input, output, signature, err := function.PythonSignatureMetadata(body.ArgTypes, body.ReturnDescriptors())
 			if err != nil {
 				return errutil.Wrapf(err, "UNSUPPORTED_ROUTINE_VERSION: restored Python function %d head signature is invalid", functionID)
 			}
@@ -1502,6 +1522,9 @@ func restoreDatabaseRoutineCatalogs(
 		if schema == "" {
 			continue
 		}
+		if err = validateDatabaseRoutinePrincipals(accountCtx, bh, snapshotTS, account, dbName, sourceSnapshot, catalogName); err != nil {
+			return err
+		}
 		mode, err := historicalRoutineSQLModeExpression(accountCtx, bh, catalogName, sourceSnapshot, account)
 		if err != nil {
 			return err
@@ -1542,16 +1565,21 @@ func restoreDatabaseRoutineCatalogs(
 			return err
 		}
 	}
-	if !revisionsReady {
-		return nil
+	if revisionsReady {
+		if err = validateRestoredFunctionRevisions(ctx, bh, accountCtx, scope); err != nil {
+			return err
+		}
+		if err = validateRestoredFunctionHeads(ctx, bh, accountCtx, scope); err != nil {
+			return err
+		}
+		if err = publishRestoredPythonArtifactsIn(ctx, sid, bh, accountCtx, account, scope); err != nil {
+			return err
+		}
 	}
-	if err = validateRestoredFunctionRevisions(ctx, bh, accountCtx, scope); err != nil {
-		return err
+	if _, db, enabled := fault.TriggerFaultWithContext(accountCtx, "restore-after-database-routines"); enabled && db == dbName {
+		return moerr.NewInternalError(ctx, "injected failure after database routine restore")
 	}
-	if err = validateRestoredFunctionHeads(ctx, bh, accountCtx, scope); err != nil {
-		return err
-	}
-	return publishRestoredPythonArtifactsIn(ctx, sid, bh, accountCtx, account, scope)
+	return nil
 }
 
 // historicalCatalogColumns lists a mo_catalog table's columns at a snapshot,

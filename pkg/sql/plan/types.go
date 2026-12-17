@@ -419,6 +419,7 @@ type QueryBuilder struct {
 	// graphNames holds the binding names of the GRAPH_TABLE factors written
 	// without an alias, assigned per FROM clause.
 	graphNames        map[*tree.AliasedTableExpr]string
+	queryPublication  *queryPublicationBinding
 	dmlRewriteTargets map[*tree.TableName]*dmlTargetRewrite
 	dmlRewriteFilters map[int32]struct{}
 	// syntheticPageSelects marks the exact *tree.Select nodes the ordinary
@@ -605,8 +606,10 @@ type QueryBuilder struct {
 	// to refuse a function that reaches itself.
 	tableUdfPath []string
 	// tableUdfNodes are the output nodes of inlined SQL table functions.
-	tableUdfNodes               map[int32]struct{}
-	udfResolutionCount          uint64
+	tableUdfNodes      map[int32]struct{}
+	udfResolutionCount uint64
+	// udaNames: whether a "db.name" is a user-defined aggregate.
+	udaNames                    map[string]bool
 	udfExpansionDepth           uint32
 	zeroScalarRewriteGeneration uint64
 	zeroScalarArgumentWrappers  []int32
@@ -808,6 +811,9 @@ type QueryBuilder struct {
 	// populated lazily so unused CTE bodies retain their existing lazy-binding
 	// semantics.
 	cteRefs []*CTERef
+	// viewRefs holds the CTERef recording each view's expansions, by
+	// viewReuseKey; each is also in cteRefs.
+	viewRefs map[string]*CTERef
 
 	// Required CTE identity belongs to this builder, including validation-only builders.
 	boundCTEs        map[*CTERef]map[*BindContext]*boundCTE
@@ -1100,6 +1106,9 @@ type BindContext struct {
 	// by output position. An explicit None prevents later transparent-boundary
 	// code from rediscovering metadata after a semantic boundary has cleared it.
 	outputColumnProvenance map[int32]OutputColumnProvenance
+	// Locks are checked during binding. Only the publication's own context
+	// carries this identity, independent of the later executable projection.
+	queryPublicationOutput bool
 
 	// mysqlSpecialOrderTypes records the storage type behind a visible ENUM/SET
 	// display value.  It is planner-local semantic provenance: only a pure
@@ -1109,6 +1118,9 @@ type BindContext struct {
 	// The generated plan consumes the provenance by materializing an ordinary
 	// numeric sort expression, so this metadata never crosses the plan wire.
 	mysqlSpecialOrderTypes map[int32]*plan.Type
+	// compoundOrderInputTag identifies the set output while binding its ORDER BY.
+	// Reversible display values from this input can supply scalar numeric keys.
+	compoundOrderInputTag int32
 	// mysqlSpecialCanonicalTypes records outputs whose SQL-visible value has
 	// already passed through GROUP BY or DISTINCT and must be canonically
 	// re-encoded when a persisted View exposes an ENUM/SET catalog type.
@@ -1256,7 +1268,11 @@ type BindContext struct {
 
 	groupByAst          map[string]int32
 	groupByCanonicalAst map[string]int32
-	groupByParamAst     map[string]int32
+	// callValues holds the values of each N-value call whose f(x).k was
+	// bound in this block, by the call's AST key: a whole f(x) later in the
+	// block is then the row of its values without binding f(x) to learn them.
+	callValues      map[string][]function.ReturnValue
+	groupByParamAst map[string]int32
 	// sampleGroupByAst retains the logical identity of stable GROUP BY
 	// literals removed from the physical key. SAMPLE must still reject those
 	// expressions even though ordinary projection binding should see literals.
@@ -1452,6 +1468,9 @@ type baseBinder struct {
 	ctx       *BindContext
 	impl      Binder
 	boundCols []boundColumn
+	// valueOf is the f(x).k being bound while its call f(x) binds; nil
+	// otherwise. Only that call's UDF binding takes it.
+	valueOf *valueSelection
 	// Catalog FORMAT must choose its legacy string contract before binding
 	// precision: some historical source types (e.g. DATE) cannot cast to INT64.
 	persistedFormatCompatibility bool

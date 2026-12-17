@@ -1,0 +1,98 @@
+drop database if exists udf_python_multi_value;
+create database udf_python_multi_value;
+use udf_python_multi_value;
+create table t (a int, b varchar(10));
+insert into t values (1, 'x'), (2, 'yy'), (null, 'zzz'), (4, null);
+create function py_pair(x int, s varchar(10)) returns (dbl bigint, msg varchar(20)) language python as 'def py_pair(ctx, x, s): return None if x is None else (x * 2, (s or "") + "!")' handler 'py_pair';
+select a, b, py_pair(a, b).dbl, py_pair(a, b).2, py_pair(a, b).MSG from t order by a;
+➤ a[4,32,0]  ¦  b[12,10,0]  ¦  py_pair(a, b).dbl[-5,64,0]  ¦  py_pair(a, b).2[12,20,0]  ¦  py_pair(a, b).msg[12,20,0]  𝄀
+null  ¦  zzz  ¦  null  ¦  null  ¦  null  𝄀
+1  ¦  x  ¦  2  ¦  x!  ¦  x!  𝄀
+2  ¦  yy  ¦  4  ¦  yy!  ¦  yy!  𝄀
+4  ¦  null  ¦  8  ¦  !  ¦  !
+select a from t where py_pair(a, b).1 > 3 order by a;
+➤ a[4,32,0]  𝄀
+2  𝄀
+4
+create function py_vec(x int) returns (lo int, hi int) language python as 'py_vec = lambda ctx, x: (__import__("pyarrow.compute").compute.subtract(x, __import__("pyarrow").scalar(1, __import__("pyarrow").int32())), __import__("pyarrow.compute").compute.add(x, __import__("pyarrow").scalar(1, __import__("pyarrow").int32())))' handler 'py_vec' mode vector;
+select a, py_vec(a).lo, py_vec(a).hi from t order by a;
+➤ a[4,32,0]  ¦  py_vec(a).lo[4,32,0]  ¦  py_vec(a).hi[4,32,0]  𝄀
+null  ¦  null  ¦  null  𝄀
+1  ¦  0  ¦  2  𝄀
+2  ¦  1  ¦  3  𝄀
+4  ¦  3  ¦  5
+select py_pair(1, 'a');
+invalid input: py_pair returns 2 values; use py_pair(...).k to pick one or py_pair(...).* to spread them
+select py_pair(1, 'a').3;
+invalid input: py_pair returns 2 values; value 3 does not exist
+create function py_short(x int) returns (bigint, bigint) language python as 'def py_short(ctx, x): return (x,)' handler 'py_short';
+select py_short(a).1 from t;
+python udf: worker error: TYPE_CONTRACT: handler must return a tuple of 2 values
+create function py_type(x int) returns (bigint, double) language python as 'def py_type(ctx, x): return (x, "no")' handler 'py_type';
+select py_type(a).1 from t;
+python udf: worker error: TYPE_CONTRACT: expected float
+create function py_vbad(x int) returns (int, int) language python as 'def py_vbad(ctx, x): return x' handler 'py_vbad' mode vector;
+select py_vbad(a).1 from t;
+python udf: worker error: TYPE_CONTRACT: VECTOR handler must return 2 Arrow arrays, one per value
+create view v as select a, py_pair(a, b).msg as m from t;
+select * from v order by a;
+➤ a[4,32,0]  ¦  m[12,20,0]  𝄀
+null  ¦  null  𝄀
+1  ¦  x!  𝄀
+2  ¦  yy!  𝄀
+4  ¦  !
+prepare s1 from 'select py_pair(a, b).dbl from t order by a';
+execute s1;
+➤ py_pair(a, b).dbl[-5,64,0]  𝄀
+null  𝄀
+2  𝄀
+4  𝄀
+8
+create or replace function py_pair(x int, s varchar(10)) returns (total bigint, msg varchar(20)) language python as 'def py_pair(ctx, x, s): return (x, s)' handler 'py_pair';
+execute s1;
+invalid input: py_pair has no value named dbl; its values are total, msg
+select * from v order by a;
+➤ a[4,32,0]  ¦  m[12,20,0]  𝄀
+null  ¦  zzz  𝄀
+1  ¦  x  𝄀
+2  ¦  yy  𝄀
+4  ¦  null
+deallocate prepare s1;
+drop view v;
+select name, rettype from mo_catalog.mo_user_defined_function where db = 'udf_python_multi_value' and name in ('py_pair', 'py_vec') order by name;
+➤ name[12,100,0]  ¦  rettype[12,20,0]  𝄀
+py_pair  ¦  TUPLE(2)  𝄀
+py_vec  ¦  TUPLE(2)
+drop database if exists udf_python_multi_value_clone;
+create database udf_python_multi_value_clone clone udf_python_multi_value;
+use udf_python_multi_value_clone;
+select py_pair(3, 'z').total, py_pair(3, 'z').msg, py_vec(3).hi;
+➤ py_pair(3, z).total[-5,64,0]  ¦  py_pair(3, z).msg[12,20,0]  ¦  py_vec(3).hi[4,32,0]  𝄀
+3  ¦  z  ¦  4
+drop database udf_python_multi_value_clone;
+drop snapshot if exists udf_python_multi_value_snapshot;
+drop account if exists udf_python_multi_value_target;
+drop account if exists udf_python_multi_value_source;
+create account udf_python_multi_value_source admin_name = 'udf_admin' identified by '111';
+create account udf_python_multi_value_target admin_name = 'udf_admin' identified by '111';
+create database udf_restore;
+use udf_restore;
+create function r_pair(x int) returns (lo int, hi int) language python as 'def r_pair(ctx, x): return (x - 1, x + 1)' handler 'r_pair';
+select r_pair(5).lo, r_pair(5).hi;
+➤ r_pair(5).lo[4,32,0]  ¦  r_pair(5).hi[4,32,0]  𝄀
+4  ¦  6
+create snapshot udf_python_multi_value_snapshot for account udf_python_multi_value_source;
+use udf_restore;
+create or replace function r_pair(x int) returns (lo int, hi int) language python as 'def r_pair(ctx, x): return (x - 100, x + 100)' handler 'r_pair';
+select r_pair(5).hi as source_value;
+➤ source_value[4,32,0]  𝄀
+105
+restore account udf_python_multi_value_source{snapshot="udf_python_multi_value_snapshot"} to account udf_python_multi_value_target;
+use udf_restore;
+select r_pair(5).lo, r_pair(5).hi;
+➤ r_pair(5).lo[4,32,0]  ¦  r_pair(5).hi[4,32,0]  𝄀
+4  ¦  6
+drop snapshot udf_python_multi_value_snapshot;
+drop account udf_python_multi_value_target;
+drop account udf_python_multi_value_source;
+drop database udf_python_multi_value;

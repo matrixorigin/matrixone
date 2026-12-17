@@ -48,11 +48,15 @@ func joinBuildLocalDomains(q *planpb.Query, root int32, ndv func(*planpb.Node, s
 
 // JoinBuildDomainMaxPass is the largest fraction of the probe's keys a
 // join-build domain may pass (build keys / probe NDV) and still be worth
-// probing. It is looser than a scan-sourced domain's 10%: the join's probe
+// probing. It is much looser than a scan-sourced domain's 10%: the join's probe
 // waits for the hash build anyway, so waiting for the domain costs nothing,
 // and a rejected row saves its shuffle and a random hash-table lookup, both
-// dearer than the Bloom-filter test that rejects it.
-const JoinBuildDomainMaxPass = .5
+// dearer than the Bloom-filter test that rejects it. The bound is checked
+// against the probe NDV estimate, which can be several times low (TPC-H
+// orders.o_custkey: 4.8M estimated, 10M actual at SF100), so it only stops a
+// domain that could pass nearly every key; the probe scan itself stops
+// testing a domain that rejects under a tenth of its rows.
+const JoinBuildDomainMaxPass = .9
 
 func joinBuildLocalDomain(q *planpb.Query, id int32, ndv func(*planpb.Node, string) float64) *planpb.LocalRuntimeFilterDomain {
 	n := q.Nodes[id]
@@ -110,11 +114,15 @@ func joinBuildLocalDomain(q *planpb.Query, id int32, ndv func(*planpb.Node, stri
 	name := probe.TableDef.Cols[scanCol.ColPos].Name
 
 	// The planner's build-key estimate sizes the filter before the build runs.
+	// It is not a reason to refuse the domain: a filter of default selectivity
+	// can make it several times high (TPC-H Q9 estimates 120M build rows for
+	// 32.6M), and at run time the domain stops once the keys it observes
+	// reach JoinBuildDomainMaxPass of the probe NDV.
 	rows := n.Stats.HashmapStats.HashmapSize
 	if build := q.Nodes[n.Children[1]]; rows <= 0 && build.Stats != nil {
 		rows = build.Stats.Outcnt
 	}
-	if !(rows > 0 && rows < 1_000_000_001) || rows > probe.Stats.Outcnt*.3 {
+	if !(rows > 0 && rows < 1_000_000_001) {
 		return nil
 	}
 	probeNDV := float64(0)

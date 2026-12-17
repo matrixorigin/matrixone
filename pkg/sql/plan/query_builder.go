@@ -27,6 +27,8 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/matrixorigin/matrixone/pkg/sql/features"
+
 	"github.com/google/uuid"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -1004,7 +1006,7 @@ func aggregateDependsOnInputOrder(expr *plan.Expr) bool {
 	if fn == nil || fn.Func == nil {
 		return false
 	}
-	return aggexec.TraitsOf(int64(uint64(fn.Func.Obj) & function.DistinctMask)).OrderSensitive
+	return aggexec.TraitsOfCall(int64(uint64(fn.Func.Obj)&function.DistinctMask), fn.AggConfig).OrderSensitive
 }
 
 type rowCarrierCost struct {
@@ -1331,7 +1333,7 @@ func (builder *QueryBuilder) setOperationOutputCanPrune(node *plan.Node, pos int
 		return true
 	}
 	expr := node.ProjectList[pos]
-	result := exprCanRemoveProject(expr) && builder.setOperationAliasesCanPrune(expr, memo)
+	result := canDiscardProjection(expr, inInformationSchemaTables(node)) && builder.setOperationAliasesCanPrune(expr, memo)
 	memo[key] = result
 	return result
 }
@@ -4506,7 +4508,8 @@ func (builder *QueryBuilder) rewriteStarApproxCount(nodeID int32) {
 			if agg := node.AggList[0].GetF(); IsBuiltinFunction(agg, function.APPROX_COUNT) {
 				if len(node.Children) == 1 {
 					child := builder.qry.Nodes[node.Children[0]]
-					if child.NodeType == plan.Node_TABLE_SCAN && len(child.FilterList) == 0 {
+					// metadata_scan resolves a name in the caller's tenant.
+					if child.NodeType == plan.Node_TABLE_SCAN && child.QueryPublicationRef == 0 && len(child.FilterList) == 0 {
 						agg.Func.ObjName = "sum"
 						fr, _ := function.GetFunctionByName(context.TODO(), "sum", []types.Type{types.T_int64.ToType()})
 						agg.Func.Obj = fr.GetEncodedOverloadID()
@@ -5799,7 +5802,9 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 					}
 				}
 				var err error
+				ctx.compoundOrderInputTag = lastTag
 				expr, err = orderBinder.BindExpr(order.Expr)
+				ctx.compoundOrderInputTag = 0
 				if err != nil {
 					return 0, err
 				}
@@ -7053,12 +7058,10 @@ func (builder *QueryBuilder) cteScopedOutputNames(ref *CTERef, useCtx *BindConte
 	return nil
 }
 
-// catalogRelationColumns returns a physical relation's actually-cataloged
-// output columns for the ownership proof: a schema-qualified name (and any
-// unqualified one a visible declaration does not supply) binds to the
-// physical table exactly as buildTable routes it, so its bound columns are
-// the terminal FROM's real local outputs. Hidden and foreign/kafka helper
-// columns are excluded, matching the projection a plain bind would expose.
+// catalogRelationColumns returns the names a terminal FROM source can expose
+// for the column ownership proof. A QUERY subscription has cataloged output
+// names but no physical relation. Physical sources exclude hidden and helper
+// columns, matching the projection a plain bind would expose.
 func (builder *QueryBuilder) catalogRelationColumns(ctx *BindContext, tn *tree.TableName) []string {
 	if tn == nil || builder.compCtx == nil {
 		return nil
@@ -7096,12 +7099,40 @@ func (builder *QueryBuilder) catalogRelationColumns(ctx *BindContext, tn *tree.T
 		snapshot = hintSnapshot
 		explicitNamedSnapshot = tn.AtTsExpr.Type == tree.ATTIMESTAMPSNAPSHOT
 	}
-	_, tableDef, err := builder.compCtx.Resolve(schema, string(tn.ObjectName), snapshot, nil)
-	if err != nil || tableDef == nil {
+	table := string(tn.ObjectName)
+	_, tableDef, err := builder.compCtx.Resolve(schema, table, snapshot, nil)
+	if err != nil {
 		return nil
 	}
+	if tableDef == nil {
+		if snapshot != nil || tn.AtTsExpr != nil || tn.IcebergRef != nil ||
+			ctx.publishedViewSource != nil || builder.queryPublication != nil || builder.isForUpdate {
+			return nil
+		}
+		if schema == "" {
+			if builder.GetContext().Value(viewSchemaContextKey{}) != nil {
+				return nil
+			}
+			schema = builder.compCtx.DefaultDatabase()
+		}
+		sub, err := builder.compCtx.GetSubscriptionMeta(schema, nil)
+		if err != nil || sub == nil || sub.QueryDefinition == "" {
+			return nil
+		}
+		// Only the frozen public headings are relevant here. The real FROM
+		// bind still validates the definition and records authorization.
+		columns, err := queryPublicationColumns(builder.compCtx, sub, table, ctx.lower)
+		if err != nil {
+			return nil
+		}
+		names := make([]string, len(columns))
+		for i, column := range columns {
+			names[i] = column.Name
+		}
+		return names
+	}
 	if explicitNamedSnapshot {
-		if err := ValidateSnapshotScope(snapshot, schema, string(tn.ObjectName), tableDef.DbId, SnapshotTableID(tableDef)); err != nil {
+		if err := ValidateSnapshotScope(snapshot, schema, table, tableDef.DbId, SnapshotTableID(tableDef)); err != nil {
 			return nil
 		}
 	}
@@ -8186,14 +8217,14 @@ func ordinaryPaginationWrap(builder *QueryBuilder, s *tree.Select, captureOrigin
 				// through findCTE - so it never inherits a same-named
 				// declaration's columns. Both it and an UNQUALIFIED name no
 				// visible declaration (region scopes or an enclosing page's)
-				// supplies bind the PHYSICAL: its cataloged columns are
+				// supplies bind a catalog relation: its cataloged columns are
 				// exactly the local outputs the terminal's real FROM bind
 				// exposes, so a bare sort name they contain is locally
 				// supplied.
 				if catalogOutputs != nil && (tbl.SchemaName != "" || !enclosingDeclares(string(tbl.ObjectName))) {
 					for _, col := range catalogOutputs(tbl) {
 						if col != "" {
-							provided[col] = struct{}{}
+							provided[strings.ToLower(col)] = struct{}{}
 							starNote(col)
 						}
 					}
@@ -8219,7 +8250,7 @@ func ordinaryPaginationWrap(builder *QueryBuilder, s *tree.Select, captureOrigin
 					if catalogOutputs != nil && (inner.SchemaName != "" || !enclosingDeclares(string(inner.ObjectName))) {
 						for _, col := range catalogOutputs(inner) {
 							if col != "" {
-								provided[col] = struct{}{}
+								provided[strings.ToLower(col)] = struct{}{}
 								starNote(col)
 							}
 						}
@@ -8350,7 +8381,7 @@ func ordinaryPaginationWrap(builder *QueryBuilder, s *tree.Select, captureOrigin
 		// grouped terminal, restrict them to the same legal group-key
 		// contract used by existing carries; an implicit aggregate
 		// must not be widened by a reference which might be local.
-		if len(sc.OrderByOriginalExprs) > 0 || selectClauseHasSampleExpr(sc) || sc.GroupBy == nil && queryBlockHasPendingAggregate(sc.Exprs, sc.Having, terminal.OrderBy) {
+		if len(sc.OrderByOriginalExprs) > 0 || selectClauseHasSampleExpr(sc) || sc.GroupBy == nil && queryBlockHasPendingAggregate(builder.isAggregateName, sc.Exprs, sc.Having, terminal.OrderBy) {
 			deferredKeys = nil
 		}
 
@@ -9229,6 +9260,15 @@ func (builder *QueryBuilder) bindCte(
 		fullBody = stmt
 	case *tree.ParenSelect:
 		fullBody = stmt.Select
+	case *tree.ValuesStatement:
+		fullBody = DeepCopySelect(&tree.Select{
+			Select: &tree.ValuesClause{
+				Rows:    stmt.Rows,
+				RowWord: true,
+			},
+			OrderBy: stmt.OrderBy,
+			Limit:   stmt.Limit,
+		})
 	default:
 		err = moerr.NewParseErrorf(builder.GetContext(), "unexpected statement: '%v'", tree.String(stmt, dialect.MYSQL))
 		return
@@ -9743,8 +9783,16 @@ func (builder *QueryBuilder) bindSelect(stmt *tree.Select, ctx *BindContext, isR
 		ctx.integerPrecisionTransparentBoundary = true
 	}
 	defer func() {
-		if err == nil && isRoot {
+		if err != nil {
+			return
+		}
+		if len(builder.qry.QueryPublicationReferences) != 0 &&
+			(ctx.isDistinct || len(ctx.groups) > 0 || len(ctx.aggregates) > 0 || len(ctx.times) > 0 || len(ctx.windows) > 0) {
+			ctx.clearQueryPublicationProvenance()
+		}
+		if isRoot {
 			builder.captureEnumSetResultTypes(ctx)
+			builder.captureQueryPublicationResultColumns(ctx)
 			if builder.integerPrecision != nil {
 				builder.captureIntegerPrecisionOutputs(ctx)
 			}
@@ -11940,11 +11988,14 @@ func (state *rollupWindowRewriteState) remapGroupingOrdinals(selectExprs tree.Se
 	for i, list := range groupingSets {
 		remapped[i] = append(tree.Exprs(nil), list...)
 		for j, group := range list {
-			ordinal, ok := unwrapParenExpr(group).(*tree.NumVal)
-			if !ok || ordinal.Kind() != tree.Int {
+			ordinal, ok := groupByOrdinalNumVal(group)
+			if !ok {
 				continue
 			}
 			pos, _ := ordinal.Int64()
+			if ordinal.Negative() {
+				pos = -pos
+			}
 			if pos < 1 || pos > int64(len(selectExprs)) {
 				return nil, moerr.NewSyntaxErrorNoCtxf("GROUP BY position %v is not in select list", pos)
 			}
@@ -12641,24 +12692,26 @@ func rollupWindowFuncMustBeMaterialized(expr *tree.FuncExpr) bool {
 	return function.GetFunctionIsAggregateByName(funcName) || strings.EqualFold(funcName, "grouping")
 }
 
-func queryBlockHasPendingAggregate(selectList tree.SelectExprs, having *tree.Where, orderBy tree.OrderBy) bool {
+func queryBlockHasPendingAggregate(isAggregate func(string) bool, selectList tree.SelectExprs, having *tree.Where, orderBy tree.OrderBy) bool {
 	for _, item := range selectList {
-		if exprHasPendingAggregate(item.Expr) {
+		if exprHasPendingAggregate(isAggregate, item.Expr) {
 			return true
 		}
 	}
-	if having != nil && exprHasPendingAggregate(having.Expr) {
+	if having != nil && exprHasPendingAggregate(isAggregate, having.Expr) {
 		return true
 	}
 	for _, order := range orderBy {
-		if order != nil && exprHasPendingAggregate(order.Expr) {
+		if order != nil && exprHasPendingAggregate(isAggregate, order.Expr) {
 			return true
 		}
 	}
 	return false
 }
 
-func exprHasPendingAggregate(astExpr tree.Expr) bool {
+// exprHasPendingAggregate reports whether astExpr calls an aggregate, by
+// isAggregate of a function name, outside a subquery.
+func exprHasPendingAggregate(isAggregate func(string) bool, astExpr tree.Expr) bool {
 	found := false
 	walkGroupingSetOrderByExpr(astExpr, func(expr tree.Expr) bool {
 		switch e := expr.(type) {
@@ -12666,7 +12719,7 @@ func exprHasPendingAggregate(astExpr tree.Expr) bool {
 			return false
 		case *tree.FuncExpr:
 			funcRef, ok := e.Func.FunctionReference.(*tree.UnresolvedName)
-			if ok && e.WindowSpec == nil && function.GetFunctionIsAggregateByName(funcRef.ColName()) {
+			if ok && e.WindowSpec == nil && isAggregate(funcRef.ColName()) {
 				found = true
 				return false
 			}
@@ -13150,7 +13203,7 @@ func (builder *QueryBuilder) bindSelectClause(
 	// and ORDER BY. This preserves legal per-row correlations in pre-aggregate
 	// filters without making aggregate-query validation order-dependent.
 	ctx.pendingAggregateQuery = ctx.pendingAggregateQuery ||
-		queryBlockHasPendingAggregate(selectList, clause.Having, astOrderBy)
+		queryBlockHasPendingAggregate(builder.isAggregateName, selectList, clause.Having, astOrderBy)
 
 	// bind HAVING clause
 	ctx.fullGroupByInputNode = nodeID
@@ -13290,6 +13343,9 @@ func (builder *QueryBuilder) rewriteSqlAutoIsNull(
 	boundFilters []*plan.Expr,
 	fromNodeID int32,
 ) (rewritten []*plan.Expr, matchedSqlAutoIsNull bool, err error) {
+	if builder.queryPublication != nil {
+		return boundFilters, false, nil
+	}
 	// Parentheses are surface syntax: MySQL resolves
 	// `WHERE (auto_increment_column IS NULL)` to the very same expression and
 	// rewrites it, so the shape gate unwraps them before matching.
@@ -13631,11 +13687,40 @@ func (builder *QueryBuilder) bindGroupBy(
 		!clause.Apart && !clause.Cube && !clause.GroupingSets && !clause.Rollup
 	groupBinder := NewGroupBinder(builder, ctx, selectList, allowScalarSubquery)
 	bindGroup := func(group tree.Expr) error {
-		if name, ok := group.(*tree.UnresolvedName); ok && name.TblName() == "" {
+		// Parentheses around a group identifier do not change alias selection.
+		// Keep the original expression for the non-identifier fallback below.
+		if name, ok := unwrapParenExpr(group).(*tree.UnresolvedName); ok && name.TblName() == "" {
 			col := name.ColName()
 			_, sourceColumn := ctx.bindingByCol[col]
 			alias, aliasExists := ctx.aliasMap[col]
-			if !sourceColumn && aliasExists && alias.astExpr != nil && ctx.aliasFrequency[col] == 1 {
+			if !sourceColumn && aliasExists && alias.astExpr != nil {
+				if ctx.aliasFrequency[col] == 1 {
+					_, bindErr := groupBinder.BindProjectionExpr(alias.idx)
+					return bindErr
+				}
+				// GROUP BY resolves expression-only duplicate aliases to the first
+				// expression, without changing alias behavior in other clauses.
+				// Mixed/direct duplicate lists retain the preexisting last-alias
+				// selection, bound through its projection to preserve provenance.
+				firstExpression := int32(-1)
+				expressionOnly := true
+				for i := range selectList {
+					if selectList[i].As == nil || selectList[i].As.Empty() ||
+						selectList[i].As.Compare() != col {
+						continue
+					}
+					if isDirectOrderColumn(selectList[i].Expr) {
+						expressionOnly = false
+						break
+					}
+					if firstExpression < 0 {
+						firstExpression = int32(i)
+					}
+				}
+				if expressionOnly && firstExpression >= 0 {
+					_, bindErr := groupBinder.BindProjectionExpr(firstExpression)
+					return bindErr
+				}
 				_, bindErr := groupBinder.BindProjectionExpr(alias.idx)
 				return bindErr
 			}
@@ -14461,7 +14546,7 @@ func remapGroupingSetDistinctOrderExpr(
 }
 
 func prepareGroupingSetOrderByProjects(
-	_ *QueryBuilder,
+	builder *QueryBuilder,
 	astOrderBy tree.OrderBy,
 	selectList tree.SelectExprs,
 	distinct bool,
@@ -14527,7 +14612,7 @@ func prepareGroupingSetOrderByProjects(
 				resolve.visibleExpr[i] = cloneTreeExpr(matchedSelectExpr)
 				continue
 			}
-			if groupingSetOrderCanBindAboveUnion(selectList, order.Expr) {
+			if groupingSetOrderCanBindAboveUnion(builder, selectList, order.Expr) {
 				continue
 			}
 		}
@@ -14582,10 +14667,10 @@ func groupingSetSelectListMayExposeName(selectList tree.SelectExprs, name string
 // case: every name in a compound expression is exposed exactly once as an
 // unaliased source column and no explicit alias shadows it. Such expressions
 // can stay above the UNION; all uncertain cases are resolved in real branches.
-func groupingSetOrderCanBindAboveUnion(selectList tree.SelectExprs, astExpr tree.Expr) bool {
+func groupingSetOrderCanBindAboveUnion(builder *QueryBuilder, selectList tree.SelectExprs, astExpr tree.Expr) bool {
 	// ORDER BY aggregates must read the rows of each grouping set. A column
 	// with the same name above the UNION only holds the grouped output value.
-	if exprHasPendingAggregate(astExpr) {
+	if exprHasPendingAggregate(builder.isAggregateName, astExpr) {
 		return false
 	}
 	naturalOutputs := make(map[string]int)
@@ -15217,7 +15302,8 @@ func (builder *QueryBuilder) bindValues(
 
 	ctx.hasSingleRow = rowCount == 1
 	rowSetData := &plan.RowsetData{
-		Cols: make([]*plan.ColData, colCnt),
+		Cols:     make([]*plan.ColData, colCnt),
+		RowCount: int32(rowCount),
 	}
 	tableDef := &plan.TableDef{
 		TblId: 0,
@@ -16261,6 +16347,12 @@ func appendSelectListWithGroupingOrder(
 			}
 			return ctx.qualifyColumnNames(expr, NoAlias)
 		}
+		if all, ok := selectExpr.Expr.(*tree.ValueOf); ok && all.All {
+			if selectList, err = spreadSelectValues(builder, ctx, selectList, all, selectExpr.As, qualifyExpr); err != nil {
+				return nil, err
+			}
+			continue
+		}
 		switch expr := selectExpr.Expr.(type) {
 		case tree.UnqualifiedStar:
 			var cols []tree.SelectExpr
@@ -16944,6 +17036,13 @@ func (builder *QueryBuilder) checkRecursiveTable(stmt tree.TableExpr, name strin
 	case *tree.ParenTableExpr:
 		return builder.checkRecursiveTable(tbl.Expr, name, shadowed)
 
+	case *tree.UnpivotTableExpr:
+		count, err := builder.checkRecursiveTable(tbl.Source, name, shadowed)
+		if err != nil || count == 0 {
+			return count, err
+		}
+		return count, moerr.NewNotSupported(builder.GetContext(), "UNPIVOT over a recursive CTE self-reference")
+
 	case *tree.AliasedTableExpr:
 		return builder.checkRecursiveTable(tbl.Expr, name, shadowed)
 
@@ -17169,6 +17268,7 @@ func (builder *QueryBuilder) bindView(
 	if obj.ObjName != "" {
 		step.ViewName = obj.ObjName
 	}
+	reuseKey := builder.viewReuseKey(ctx, obj, metadataSubscription, viewDependencyKey, viewLowerCaseTableNames)
 	viewCtx.viewPath = append(append([]*plan.ViewStep(nil), ctx.viewPath...), step)
 
 	if viewCtx.viewInBinding(schema, table, viewStmt) {
@@ -17261,6 +17361,9 @@ func (builder *QueryBuilder) bindView(
 	})
 	ctx.recordViews([]string{viewDependencyKey})
 	ctx.recordViews(viewCtx.views)
+	if reuseKey != "" {
+		builder.recordViewOccurrence(reuseKey, table, nodeID, viewCtx)
+	}
 	return
 }
 
@@ -17640,6 +17743,13 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 		schema := string(tbl.SchemaName)
 		table := string(tbl.ObjectName)
 		originTableName := table
+		if builder.queryPublication != nil {
+			if schema == "" {
+				schema = ctx.defaultDatabase
+			}
+			nodeID, err = builder.bindQueryPublicationSource(ctx, schema, table)
+			return nodeID, schema, err
+		}
 		if isPlaceholderTableName(schema, table) { //special table name
 			//special dual cases.
 			//CORNER CASE 1:
@@ -17882,7 +17992,17 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 		// A persisted table-level View resolves through its admitted source,
 		// not through a same-named subscriber database.
 		if ctx.publishedViewSource == nil {
-			_, _ = builder.compCtx.GetSubscriptionMeta(catalogDatabase, snapshot)
+			sub, subErr := builder.compCtx.GetSubscriptionMeta(catalogDatabase, snapshot)
+			if subErr == nil && sub != nil && sub.QueryDefinition != "" {
+				if tree.NewCStr(sub.Name, ctx.lower).Compare() != tree.NewCStr(table, ctx.lower).Compare() {
+					return 0, "", moerr.NewNoSuchTable(builder.GetContext(), catalogDatabase, table)
+				}
+				if tbl.IcebergRef != nil {
+					return 0, "", moerr.NewInvalidInput(builder.GetContext(), "FOR ICEBERG requires an Iceberg external table")
+				}
+				nodeID, err = builder.bindQueryPublication(sub, ctx, snapshot, table)
+				return nodeID, catalogDatabase, err
+			}
 		}
 
 		// SHOW sources retain their exact AST-bound authorization route.
@@ -17965,6 +18085,9 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 		nodeType := plan.Node_TABLE_SCAN
 		var externScan *plan.ExternScan
 		if tableDef.TableType == catalog.SystemExternalRel {
+			if tableDef.FeatureFlag&(features.HiveExternal|features.HiveStageExternal) != 0 && ((obj != nil && obj.PubInfo != nil) || ctx.publishedViewSource != nil || builder.compCtx.GetQueryingSubscription() != nil) {
+				return 0, "", moerr.NewNotSupported(builder.GetContext(), "Hive catalog aliases through a subscription")
+			}
 			nodeType = plan.Node_EXTERNAL_SCAN
 			externType := plan.ExternType_EXTERNAL_TB
 			var icebergEnv sqliceberg.CreateSQLEnvelope
@@ -18286,6 +18409,10 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 
 	case *tree.ParenTableExpr:
 		return builder.buildTable(tbl.Expr, ctx, tableInput)
+
+	case *tree.UnpivotTableExpr:
+		nodeID, err = builder.buildUnpivot(tbl, ctx)
+		return
 
 	case *tree.AliasedTableExpr: //allways AliasedTableExpr first
 		derivedSelect := numericProjectionTableSelect(tbl.Expr)
@@ -19762,6 +19889,10 @@ func (builder *QueryBuilder) collectLockTargets(nodeID int32, callerCtx *BindCon
 	nodeCtx := builder.ctxByNode[nodeID]
 	if callerCtx != nil && !callerCtx.bindingCte() && nodeCtx != nil && nodeCtx.bindingCte() {
 		return targets, nil
+	}
+
+	if node.QueryPublicationRef != 0 || nodeCtx != nil && nodeCtx.queryPublicationOutput {
+		return nil, moerr.NewNotSupported(builder.GetContext(), "locking reads of a query publication")
 	}
 
 	if node.NodeType == plan.Node_JOIN {

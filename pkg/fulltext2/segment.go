@@ -19,6 +19,8 @@ import (
 	"sort"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/util"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex"
 )
 
@@ -129,6 +131,12 @@ func (p *termPostings) fillBlock(b int, outDocs []int64, outTfs []uint8) int {
 	if b > 0 {
 		prev = p.blockLastDoc[b-1]
 	}
+	return fillBlockData(data, prev, blen, outDocs, outTfs)
+}
+
+// fillBlockData decodes one encoded block (blen docID gaps from prev, then the raw tf
+// bytes) and returns the number of postings decoded.
+func fillBlockData(data []byte, prev int64, blen int, outDocs []int64, outTfs []uint8) int {
 	off := 0
 	for i := 0; i < blen; i++ {
 		// Guard corrupt/torn block bytes that survive the CRC: a malformed docID varint
@@ -408,6 +416,9 @@ type Segment struct {
 	// eviction write-lock (no reader in flight). nil on a build-side or in-memory
 	// (tail) segment, whose bytes are GC-managed Go slices.
 	mmapData []byte
+	// heapBytes is the size of the in-memory archive a Deserialized segment views
+	// (a CDC tail); 0 for an mmap'd base or a build-side segment.
+	heapBytes int64
 	// release drops the hold that keeps the index file mmapData maps in the index-file cache.
 	release func()
 }
@@ -428,6 +439,38 @@ func (s *Segment) pk(ord int64) any {
 	l := int(binary.LittleEndian.Uint32(s.pkRaw[off:]))
 	v, _ := decodePk(s.PkType, s.pkRaw[off+4:off+4+l])
 	return v
+}
+
+// residentBytes is the Go heap a loaded segment keeps per document (document
+// lengths, pk offsets, variable-width INCLUDE offsets) plus an in-memory archive
+// it views. A base's mapping is charged separately.
+func (s *Segment) residentBytes() int64 {
+	return 4*int64(len(s.docLen)+len(s.pkOffsets)+len(s.includeVarOffsets)) + s.heapBytes
+}
+
+// pkKey is the pk's canonical encoded bytes as a map key, or false when its stored
+// bytes cannot be read. On a loaded segment it views the docmap without copying and
+// is valid while the segment is. A uuid is compared by value: it is parsed and
+// re-encoded, so equal uuids give equal keys.
+func (s *Segment) pkKey(ord int64) (string, bool) {
+	var b []byte
+	var err error
+	switch {
+	case s.PkType == int32(types.T_uuid):
+		v := s.pk(ord)
+		if v == nil {
+			return "", false
+		}
+		b, err = encodePk(s.PkType, canonicalPk(s.PkType, v))
+	case s.pks != nil:
+		b, err = encodePk(s.PkType, s.pks[ord])
+	default:
+		b, err = s.pkContent(ord)
+	}
+	if err != nil {
+		return "", false
+	}
+	return util.UnsafeBytesToString(b), true
 }
 
 // pkContent returns the canonical PK content bytes for a loaded segment without

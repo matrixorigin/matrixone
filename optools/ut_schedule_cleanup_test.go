@@ -510,7 +510,7 @@ func TestHelperCancellationOwnership(t *testing.T) {
 				case "engine":
 					anchor = "        child_pid=$!\n"
 				case "prebuild":
-					anchor = "            child_pids[package_index]=$!\n"
+					anchor = "            child_pids[entry_index]=$!\n"
 				case "plan":
 					anchor = "    plan_child_pid=$!\n"
 					switch tc.phase {
@@ -632,7 +632,7 @@ func TestHelperFailedDrainKeepsParentOwnership(t *testing.T) {
 				transform := func(text string) string {
 					anchor, hook := "        child_pid=$!\n", "        ut_test_publication \"$!\" \"$*\"\n"
 					if helper == "prebuild" {
-						anchor = "            child_pids[package_index]=$!\n"
+						anchor = "            child_pids[entry_index]=$!\n"
 						hook = "            ut_test_publication \"$!\" ''\n"
 					}
 					if helper == "inventory" {

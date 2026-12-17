@@ -15,6 +15,7 @@
 package mysql
 
 import (
+	"bytes"
 	"context"
 	"encoding/hex"
 	"fmt"
@@ -554,9 +555,19 @@ func (l *Lexer) Lex(lval *yySymType) int {
 	switch typ {
 	case INTEGRAL:
 		lval.str = str // Preserve lexical precision independently of the integer value.
+		// A number ends any qualified name: f(x). 2 FROM must not scan FROM
+		// as the identifier after a dot.
+		l.lastToken = typ
 		l.recordSyntaxToken(typ)
 		return l.toInt(lval, str)
 	case FLOAT:
+		// f(x).k reads k from the token text. Only a ".k" written right
+		// after the call's ')' is a value index: f(x) .5 stays an error.
+		lval.str = ""
+		if start := l.scanner.Pos - len(str); start > 0 && start <= len(l.scanner.buf) && l.scanner.buf[start-1] == ')' {
+			lval.str = str
+		}
+		l.lastToken = typ
 		l.recordSyntaxToken(typ)
 		return l.toFloat(lval, str)
 	}
@@ -579,6 +590,9 @@ func (l *Lexer) Lex(lval *yySymType) int {
 	// table-factor suffix makes the same phrase a native ASOF JOIN.
 	if typ == ID && l.lastToken != int('.') && strings.EqualFold(str, "asof") && l.asofJoinPhraseAhead() {
 		typ = ASOF
+	}
+	if typ == ID && l.lastToken != int('.') && strings.EqualFold(str, "unpivot") && l.unpivotClauseAhead() {
+		typ = UNPIVOT
 	}
 	// ADMIN is contextual to the role-grant clause `WITH ADMIN OPTION`
 	// (MySQL 8.0 GRANT role TO user WITH ADMIN OPTION). Everywhere else the
@@ -711,6 +725,28 @@ func (l *Lexer) adminOptionAhead() bool {
 	return next == OPTION
 }
 
+// unpivotClauseAhead distinguishes a table suffix from a bare identifier,
+// function call, or derived table alias with a column list.
+func (l *Lexer) unpivotClauseAhead() bool {
+	lookahead := *l.scanner
+	lookahead.strBuilder = bytes.Buffer{}
+	if lookahead.MysqlSpecialComment != nil {
+		sub := *lookahead.MysqlSpecialComment
+		sub.strBuilder = bytes.Buffer{}
+		lookahead.MysqlSpecialComment = &sub
+	}
+	if token, _ := lookahead.Scan(); token != int('(') {
+		return false
+	}
+	token, word := lookahead.Scan()
+	// The grammar checks whether a keyword in this position is a valid ident.
+	if token != ID && token != QUOTE_ID && (token <= 0 || !isUnquotedIdentifierLetterAt(word, 0)) {
+		return false
+	}
+	token, _ = lookahead.Scan()
+	return token == FOR
+}
+
 // hasAsofLeftFactorAlias follows the right edge of a table-reference chain,
 // which is the table factor immediately preceding an ASOF modifier.
 func hasAsofLeftFactorAlias(expr tree.TableExpr) bool {
@@ -718,6 +754,8 @@ func hasAsofLeftFactorAlias(expr tree.TableExpr) bool {
 		switch e := expr.(type) {
 		case *tree.AliasedTableExpr:
 			return e.As.Alias != ""
+		case *tree.UnpivotTableExpr:
+			return e.Alias != ""
 		case *tree.JoinTableExpr:
 			if e.Right != nil {
 				expr = e.Right

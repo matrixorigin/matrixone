@@ -515,7 +515,7 @@ func TestDataProcessor_SplitSnapshotCommitsBoundedGroupsWithoutWatermark(t *test
 	}
 	assert.Nil(t, h.txnMgr.GetTracker(), "the ninth batch is staged without holding target ownership")
 	assert.False(t, h.update.updateCalled)
-	expectedOps := []string{"begin"}
+	expectedOps := []string{"begin", "dummy"}
 	for i := 0; i < initialSnapshotTxnBatchLimit; i++ {
 		expectedOps = append(expectedOps, "sink")
 	}
@@ -525,7 +525,7 @@ func TestDataProcessor_SplitSnapshotCommitsBoundedGroupsWithoutWatermark(t *test
 	require.NoError(t, h.dp.ProcessChange(ctx, &ChangeData{Type: ChangeTypeNoMoreData}))
 	assert.True(t, h.update.updateCalled)
 	assert.Nil(t, h.txnMgr.GetTracker())
-	expectedOps = append(expectedOps, "begin", "sink", "sink", "dummy", "commit", "dummy")
+	expectedOps = append(expectedOps, "begin", "dummy", "sink", "sink", "dummy", "commit", "dummy")
 	assert.Equal(t, expectedOps, h.sinker.opsSnapshot())
 }
 
@@ -568,7 +568,7 @@ func TestSplitSnapshotBackpressureFlushesBeforePermitWait(t *testing.T) {
 	next.Release()
 	require.False(t, dp.hasPendingSnapshotGroup())
 	require.Nil(t, txnMgr.GetTracker())
-	require.Equal(t, []string{"begin", "sink", "commit", "dummy"}, sinker.opsSnapshot())
+	require.Equal(t, []string{"begin", "dummy", "sink", "commit", "dummy"}, sinker.opsSnapshot())
 	require.Equal(t, map[int32]struct{}{1: {}}, sinker.durableKeys())
 }
 
@@ -1107,7 +1107,7 @@ func TestDataProcessor_ProcessTailDone_BeginFailureRetainsBatches(t *testing.T) 
 
 	assert.Nil(t, data.InsertBatch, "AtomicBatch owns the appended batch after Begin fails")
 	assert.NotNil(t, h.dp.insertAtmBatch)
-	assert.Equal(t, []string{"begin"}, h.sinker.opsSnapshot())
+	assert.Equal(t, []string{"begin", "dummy"}, h.sinker.opsSnapshot())
 	assert.Len(t, h.sinker.sinkCallsSnapshot(), 0)
 }
 
@@ -1137,7 +1137,7 @@ func TestDataProcessor_ProcessTailDone_UpdatesActiveTransaction(t *testing.T) {
 	require.NoError(t, h.dp.ProcessChange(ctx, data2))
 
 	require.Equal(t, to2, h.txnMgr.GetTracker().GetToTs())
-	assert.Equal(t, []string{"begin", "sink", "sink"}, h.sinker.opsSnapshot())
+	assert.Equal(t, []string{"begin", "dummy", "sink", "sink"}, h.sinker.opsSnapshot())
 }
 
 func TestDataProcessor_ProcessNoMoreData_CommitFailureRequiresRollback(t *testing.T) {

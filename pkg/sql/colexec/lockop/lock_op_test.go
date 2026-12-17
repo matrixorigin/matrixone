@@ -593,6 +593,7 @@ func TestApplyLockWaitDeadlineUsesOneAbsoluteBudget(t *testing.T) {
 	aggregateDeadline := now.Add(5 * time.Minute).UnixNano()
 
 	options, err := applyLockWaitDeadline(
+		context.Background(),
 		lock.LockOptions{}, aggregateDeadline, 10*time.Minute, now)
 	require.NoError(t, err)
 	require.Equal(t, aggregateDeadline, options.LockWaitDeadline,
@@ -600,17 +601,20 @@ func TestApplyLockWaitDeadlineUsesOneAbsoluteBudget(t *testing.T) {
 
 	sessionDeadline := now.Add(time.Minute).UnixNano()
 	options, err = applyLockWaitDeadline(
+		context.Background(),
 		lock.LockOptions{}, aggregateDeadline, time.Minute, now)
 	require.NoError(t, err)
 	require.Equal(t, sessionDeadline, options.LockWaitDeadline,
 		"the session timeout must still clamp a longer aggregate budget")
 
 	options, err = applyLockWaitDeadline(
+		context.Background(),
 		lock.LockOptions{}, aggregateDeadline, 0, now)
 	require.NoError(t, err)
 	require.Equal(t, aggregateDeadline, options.LockWaitDeadline)
 
 	_, err = applyLockWaitDeadline(
+		context.Background(),
 		lock.LockOptions{}, now.Add(-time.Second).UnixNano(), time.Minute, now)
 	require.ErrorIs(t, err, lockservice.ErrLockTimeout)
 }
@@ -1385,6 +1389,19 @@ func TestLockWithRetryFailsFastWhenBackendRetryBudgetDisabled(t *testing.T) {
 	)
 	require.ErrorIs(t, err, expectedErr)
 	require.Less(t, time.Since(start), defaultWaitTimeOnRetryLock)
+}
+
+func TestLockWithRetryStopsOnTxnFence(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	svc := mock_lock.NewMockLockService(ctrl)
+	txn := mock_frontend.NewMockTxnOperator(ctrl)
+	ctx := context.Background()
+	fence := moerr.NewLockTableBindChangedForFencedTxnNoCtx()
+	svc.EXPECT().Lock(ctx, uint64(1), gomock.Nil(), []byte("txn1"), lock.LockOptions{}).
+		Return(lock.Result{}, fence)
+	_, err := lockWithRetry(ctx, svc, 1, nil, []byte("txn1"), lock.LockOptions{}, txn)
+	require.Same(t, fence, err)
+	require.True(t, moerr.MustRollbackTxn(err))
 }
 
 func TestLockWithRetryRetriesInsideLoopAndReturnsSecondResult(t *testing.T) {
@@ -3317,4 +3334,25 @@ func TestClassifyLockRetryMemoryPressure(t *testing.T) {
 			require.Equal(t, tc.want, classifyLockRetryMemoryPressure(tc.host, tc.cgroup, tc.available, tc.measured))
 		})
 	}
+}
+
+func TestSequenceLockDeadlineAcrossRefresh(t *testing.T) {
+	ctx := process.WithSequenceLockBudget(context.Background(), 0)
+	start := time.Now()
+	first, err := applyLockWaitDeadline(ctx, lock.LockOptions{}, 0, time.Minute, start)
+	require.NoError(t, err)
+	retry, err := applyLockWaitDeadline(ctx, lock.LockOptions{}, 0, time.Minute, start.Add(45*time.Second))
+	require.NoError(t, err)
+	require.Equal(t, first.LockWaitDeadline, retry.LockWaitDeadline)
+	require.Equal(t, start.Add(time.Minute).UnixNano(), retry.LockWaitDeadline)
+	earlier := start.Add(50 * time.Second).UnixNano()
+	shorter, err := applyLockWaitDeadline(ctx, lock.LockOptions{}, earlier, time.Minute, start.Add(45*time.Second))
+	require.NoError(t, err)
+	require.Equal(t, earlier, shorter.LockWaitDeadline)
+
+	expired := process.WithSequenceLockBudget(context.Background(), 0)
+	_, err = applyLockWaitDeadline(expired, lock.LockOptions{}, 0, time.Minute, start.Add(-2*time.Minute))
+	require.ErrorIs(t, err, lockservice.ErrLockTimeout)
+	_, err = applyLockWaitDeadline(expired, lock.LockOptions{}, 0, time.Minute, start)
+	require.ErrorIs(t, err, lockservice.ErrLockTimeout)
 }

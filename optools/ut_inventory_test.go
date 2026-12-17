@@ -225,6 +225,62 @@ for ((i=0;i<${#shard_patterns[@]};i++)); do printf '%s\t%s\n' "${shard_patterns[
 	}
 }
 
+func TestRaceInventorySharedFixtures(t *testing.T) {
+	t.Parallel()
+	const names = "TestA\nTestB\nTestC\nTestD\nTestE\nTestF\nTestNew"
+	const costs = "pkg\tTestA\t60\tsingle-cn\npkg\tTestB\t60\tdual-cn\npkg\tTestC\t60\n" +
+		"pkg\tTestD\t40\tsingle-cn\npkg\tTestE\t40\tdual-cn\npkg\tTestF\t40\npkg\tTestGone\t900\tdual-cn"
+	// Three batches can separate both fixtures and private clusters. With
+	// only two, ordinary LPT must still schedule every root, including TestNew.
+	const want = "TestA,TestD,TestNew\nTestB,TestE\nTestC,TestF\nTestA,TestC,TestF\nTestB,TestD,TestE,TestNew\n"
+	checkFixtureBatches(t, names, costs, want, "3", "2")
+}
+
+func TestRaceInventoryFixtureRounding(t *testing.T) {
+	t.Parallel()
+	// Each pool has equal weight. Three independently rounded shares
+	// leave one batch unassigned for seven batches.
+	var names, costs strings.Builder
+	for i := range 9 {
+		fmt.Fprintf(&names, "Test%d\n", i)
+		tag := []string{"\tsingle-cn", "\tdual-cn", ""}[i%3]
+		fmt.Fprintf(&costs, "pkg\tTest%d\t10%s\n", i, tag)
+	}
+	// Both layouts must keep the three fixtures apart.
+	const want = "Test0\nTest3\nTest6\nTest1,Test7\nTest4\nTest2,Test8\nTest5\n" +
+		"Test0,Test6\nTest3\nTest1,Test4,Test7\nTest2,Test5,Test8\n"
+	checkFixtureBatches(t, names.String(), costs.String(), want, "7", "4")
+
+	// Forcing the two small pools into their own batches would leave
+	// three equal expensive roots together in the last batch.
+	const skew = "pkg\tTestA\t60\tsingle-cn\npkg\tTestB\t60\tsingle-cn\npkg\tTestC\t60\tsingle-cn\n" +
+		"pkg\tTestD\t1\tdual-cn\npkg\tTestE\t1\n"
+	checkFixtureBatches(t, "TestA\nTestB\nTestC\nTestD\nTestE", skew, "TestA,TestD\nTestB,TestE\nTestC\n", "3")
+}
+
+func checkFixtureBatches(t *testing.T, names, costs, want string, groups ...string) {
+	t.Helper()
+	dir := t.TempDir()
+	inventory, profile := filepath.Join(dir, "inventory"), filepath.Join(dir, "profile")
+	if err := os.WriteFile(inventory, []byte(names), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(profile, []byte(costs), 0600); err != nil {
+		t.Fatal(err)
+	}
+	args := []string{"-uc", `source ./ut_tools.bash
+for groups in "${@:3}"; do
+    partition_race_test_inventory "$1" "$groups" cost-lpt pkg "$2" || exit $?
+    for pattern in "${shard_patterns[@]}"; do
+        grep -E "$pattern" "$1" | paste -sd, -
+    done
+done`, "bash", inventory, profile}
+	out, err := exec.Command("bash", append(args, groups...)...).CombinedOutput()
+	if err != nil || string(out) != want {
+		t.Fatalf("fixture partition: %v\n%s", err, out)
+	}
+}
+
 func TestUTRaceCostProfile(t *testing.T) {
 	t.Parallel()
 	data, err := os.ReadFile("testdata/ut_race_cost_profile.tsv")
@@ -238,7 +294,10 @@ func TestUTRaceCostProfile(t *testing.T) {
 			continue
 		}
 		fields := strings.Split(line, "\t")
-		if len(fields) != 3 || fields[0] == "" || fields[1] == "" {
+		if (len(fields) != 3 && len(fields) != 4) || fields[0] == "" || fields[1] == "" {
+			t.Fatalf("profile line %d is malformed: %q", lineNumber+1, line)
+		}
+		if len(fields) == 4 && fields[3] != "single-cn" && fields[3] != "dual-cn" {
 			t.Fatalf("profile line %d is malformed: %q", lineNumber+1, line)
 		}
 		cost, err := strconv.Atoi(fields[2])
@@ -278,6 +337,7 @@ func TestRaceInventoryCostLayoutScope(t *testing.T) {
 		{"other-package", "example/other", "4", "4", "roundrobin", "0 1 2 3"},
 		{"embed-eight-batches", embedPackage, "8", "4", "roundrobin", "5 7 0 1 2 3 4 6"},
 		{"embed-measured-lpt", embedPackage, "8", "4", "cost-lpt", "0 1 2 3 4 5 6 7"},
+		{"embed-badfixture-lpt", embedPackage, "8", "4", "roundrobin", "5 7 0 1 2 3 4 6"},
 		{"embed-empty-lpt", embedPackage, "8", "4", "cost-lpt", "5 7 0 1 2 3 4 6"},
 		{"embed-two-workers", embedPackage, "4", "2", "roundrobin", "0 1 2 3"},
 	} {
@@ -287,6 +347,7 @@ if [[ "$USE_LPT" == 1 ]]; then
  : > "$CASE_DIR/lpt-profile"
  case "$PROFILE_MODE" in
   measured) printf '%s\t%s\t%s\n' "$PACKAGE" TestA 50000 > "$CASE_DIR/lpt-profile" ;;
+  badfixture) printf '%s\tTestA\t50000\tunknown\n' "$PACKAGE" > "$CASE_DIR/lpt-profile" ;;
   invalid) printf '%s\t%s\t%s\n' "$PACKAGE" TestA invalid > "$CASE_DIR/lpt-profile" ;;
   invalid-nonl) printf '%s\t%s\t%s' "$PACKAGE" TestA invalid > "$CASE_DIR/lpt-profile" ;;
   overflow) printf '%s\t%s\t%s\n' "$PACKAGE" TestA 999999999999999999999999 > "$CASE_DIR/lpt-profile" ;;
@@ -330,7 +391,7 @@ esac
 				useLPT = "1"
 			}
 			profileMode := "valid"
-			for _, mode := range []string{"measured", "invalid", "invalid-nonl", "overflow", "duplicate", "fifo", "awkfail"} {
+			for _, mode := range []string{"measured", "badfixture", "invalid", "invalid-nonl", "overflow", "duplicate", "fifo", "awkfail"} {
 				if strings.Contains(tc.name, "-"+mode+"-lpt") {
 					profileMode = mode
 				}

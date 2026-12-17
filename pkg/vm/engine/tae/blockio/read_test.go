@@ -3161,3 +3161,86 @@ func TestEnsureCacheVectors(t *testing.T) {
 	ensureCacheVectors(&bat, 3, true)
 	require.Len(t, bat.Vecs, 5)
 }
+
+func TestBlockDataReadBackupSparseAndNonMonotonic(t *testing.T) {
+	ctx := context.Background()
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+
+	tests := []struct {
+		name              string
+		seqnums           []uint16
+		sortKeyPos        int
+		wantSortKeySeqnum uint16
+	}{
+		{
+			name:              "sparse dropped column",
+			seqnums:           []uint16{0, 3, objectio.SEQNUM_COMMITTS, objectio.SEQNUM_ABORT},
+			sortKeyPos:        1,
+			wantSortKeySeqnum: 3,
+		},
+		{
+			name:              "non-monotonic composite pk evolved",
+			seqnums:           []uint16{0, 1, 3, 2, objectio.SEQNUM_COMMITTS, objectio.SEQNUM_ABORT},
+			sortKeyPos:        3,
+			wantSortKeySeqnum: 2,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			fs := testutil.NewSharedFS()
+			userColCount := len(tc.seqnums) - 2
+			input := batch.NewWithSize(len(tc.seqnums))
+			for c := range userColCount {
+				input.Vecs[c] = vector.NewVec(types.T_int32.ToType(), mp)
+				for row := range 4 {
+					require.NoError(t, vector.AppendFixed(input.Vecs[c], int32(c*100+row), false, mp))
+				}
+			}
+			input.Vecs[userColCount] = vector.NewVec(objectio.TSType, mp)
+			input.Vecs[userColCount+1] = vector.NewVec(types.T_bool.ToType(), mp)
+			commitTSs := []types.TS{
+				types.BuildTS(1, 0),
+				types.BuildTS(1, 0),
+				types.BuildTS(1, 0),
+				types.BuildTS(5, 0), // beyond cutoff=2
+			}
+			aborts := []bool{false, true, false, false}
+			for row := range 4 {
+				require.NoError(t, vector.AppendFixed(input.Vecs[userColCount], commitTSs[row], false, mp))
+				require.NoError(t, vector.AppendFixed(input.Vecs[userColCount+1], aborts[row], false, mp))
+			}
+			input.SetRowCount(4)
+
+			writer := ioutil.ConstructWriter(0, tc.seqnums, tc.sortKeyPos, true, false, fs)
+			writer.SetAppendable()
+			_, err := writer.WriteBatch(input)
+			require.NoError(t, err)
+			_, _, err = writer.Sync(ctx)
+			require.NoError(t, err)
+			stats := writer.GetObjectStats(objectio.WithAppendable())
+			info := stats.ConstructBlockInfo(0)
+			input.Clean(mp)
+
+			// Row 1 is aborted, row 2 is deleted by tombstone, row 3 is beyond cutoff => only row 0 survives.
+			loaded, sortKey, err := BlockDataReadBackup(
+				ctx,
+				&info,
+				&blockReadTestDataSource{deleted: []uint64{2}},
+				nil,
+				types.BuildTS(2, 0),
+				fs,
+				engine.DebugAllocator,
+			)
+			require.NoError(t, err)
+			defer loaded.Clean(engine.DebugAllocator)
+			require.Equal(t, tc.wantSortKeySeqnum, sortKey)
+			require.Len(t, loaded.Vecs, len(tc.seqnums))
+			for c := range userColCount {
+				require.Equal(t, []int32{int32(c * 100)}, vector.MustFixedColWithTypeCheck[int32](loaded.Vecs[c]))
+			}
+		})
+	}
+	require.Zero(t, mp.CurrNB())
+}

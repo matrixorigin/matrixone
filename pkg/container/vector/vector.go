@@ -1627,6 +1627,17 @@ func (c *vectorBinaryCursor) readUint32() (uint32, error) {
 	return types.DecodeUint32(value), nil
 }
 
+func (c *vectorBinaryCursor) readSized() ([]byte, error) {
+	size, err := c.readUint32()
+	if err != nil {
+		return nil, err
+	}
+	if uint64(size) > uint64(math.MaxInt) {
+		return nil, moerr.NewInvalidInputNoCtx("vector buffer exceeds platform limit")
+	}
+	return c.read(int(size))
+}
+
 func decodeVectorBinaryLayout(
 	data []byte,
 	validateValues bool,
@@ -1647,25 +1658,15 @@ func decodeVectorBinaryLayout(
 		}
 		return vectorBinaryLayout{}, moerr.NewInvalidInputNoCtx("vector length exceeds platform limit")
 	}
-	readSized := func() ([]byte, error) {
-		size, err := cursor.readUint32()
-		if err != nil {
-			return nil, err
-		}
-		if uint64(size) > uint64(math.MaxInt) {
-			return nil, moerr.NewInvalidInputNoCtx("vector buffer exceeds platform limit")
-		}
-		return cursor.read(int(size))
-	}
-	vectorData, err := readSized()
+	vectorData, err := cursor.readSized()
 	if err != nil {
 		return vectorBinaryLayout{}, err
 	}
-	area, err := readSized()
+	area, err := cursor.readSized()
 	if err != nil {
 		return vectorBinaryLayout{}, err
 	}
-	nullData, err := readSized()
+	nullData, err := cursor.readSized()
 	if err != nil {
 		return vectorBinaryLayout{}, err
 	}
@@ -1730,21 +1731,11 @@ func decodeVectorBinarySplitLayout(
 		return vectorBinaryLayout{}, moerr.NewInvalidInputNoCtx("invalid split vector data section")
 	}
 	cursor = vectorBinaryCursor{data: tail}
-	readSized := func() ([]byte, error) {
-		size, err := cursor.readUint32()
-		if err != nil {
-			return nil, err
-		}
-		if uint64(size) > uint64(math.MaxInt) {
-			return nil, moerr.NewInvalidInputNoCtx("vector buffer exceeds platform limit")
-		}
-		return cursor.read(int(size))
-	}
-	area, err := readSized()
+	area, err := cursor.readSized()
 	if err != nil {
 		return vectorBinaryLayout{}, err
 	}
-	nullData, err := readSized()
+	nullData, err := cursor.readSized()
 	if err != nil {
 		return vectorBinaryLayout{}, err
 	}

@@ -1851,6 +1851,16 @@ func (s *Scope) alterTableCopy(c *Compile, cleanup *alterAutoIncrementResetClean
 			}
 			c.proc.Ctx = replayCtx
 			defer func() { c.proc.Ctx = originalCtx }()
+			if !isTemp {
+				old := originRel.GetTableDef(originalCtx)
+				// The retained-column map belongs to the planned generation.
+				if old.GetTblId() == qry.TableDef.TblId && old.GetVersion() == qry.TableDef.Version {
+					origins := queryPublicationCopyColumnOrigins(old, qry.CopyTableDef, originRel.GetExtraInfo(), qry.ChangeTblColIdMap)
+					if len(origins) != 0 {
+						c.proc.Ctx = api.WithCopyColumnOrigins(c.proc.Ctx, dbName, qry.CopyTableDef.Name, plan2.SnapshotTableID(old), origins)
+					}
+				}
+			}
 			create := func() error {
 				run := func() error { return c.runSqlWithOptions(qry.CreateTmpTableSql, createTmpOpts) }
 				if scalarCandidate {
@@ -2319,6 +2329,11 @@ func (s *Scope) alterTableCopy(c *Compile, cleanup *alterAutoIncrementResetClean
 	}
 
 	newId := newRel.GetTableID(c.proc.Ctx)
+	if !isTemp {
+		if err := c.reconcileQueryPublicationRebuiltColumns(originRel.GetTableDef(c.proc.Ctx), newRel.GetTableDef(c.proc.Ctx), qry.ChangeTblColIdMap); err != nil {
+			return err
+		}
+	}
 	if explicitCandidate {
 		if lineagePlan.enabled {
 			if err = c.lockBranchSnapshotNamesRC([]string{databranchutils.BranchSnapshotName(newId)}); err != nil {
@@ -2746,9 +2761,11 @@ func (c *Compile) reconcileAlterCopyAutoIncrement(
 			return err
 		}
 		colIdent := quoteAlterCopyIdentifier(col.ColName)
+		// Keep MAX directly on the column so both the private copy and any
+		// locked rebuild can use block extrema. Clamp the single result, not
+		// every row. Empty and all-negative copies start at zero.
 		maxSQL := fmt.Sprintf(
-			"select cast(coalesce(max(case when %s > 0 then %s else 0 end), 0) as unsigned) from %s",
-			colIdent,
+			"select case when max(%[1]s) > 0 then cast(max(%[1]s) as unsigned) else cast(0 as unsigned) end from %[2]s",
 			colIdent,
 			quoteAlterCopyTableName(dbName, copyDef.Name),
 		)

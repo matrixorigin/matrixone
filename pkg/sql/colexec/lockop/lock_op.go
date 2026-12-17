@@ -781,6 +781,19 @@ func LockSharedRowsWithoutWidening(
 	})
 }
 
+// LockSharedRowsForSnapshotRefresh acquires the supplied keys without widening
+// the request and accepts an RC snapshot refresh before the caller reads them.
+// A covering lock already held by the transaction is sufficient. The caller
+// must verify the rows under the same transaction.
+func LockSharedRowsForSnapshotRefresh(
+	eng engine.Engine, proc *process.Process, rel engine.Relation, tableID uint64,
+	bat *batch.Batch, idx int32, pkType types.Type, group uint32,
+) error {
+	return lockRows(eng, proc, rel, tableID, bat, idx, pkType, false, LockOptions{
+		mode: lock.LockMode_Shared, group: group, reuseOwnedRange: true,
+	})
+}
+
 // LockRowsWithWaitPolicy uses the existing row-lock path with a request-local policy.
 func LockRowsWithWaitPolicy(
 	eng engine.Engine, proc *process.Process, rel engine.Relation, tableID uint64,
@@ -1016,6 +1029,7 @@ func doLock(
 	lockTimeout := lockWaitTimeout(proc, txnOp)
 	if lockWaitDeadline > 0 || lockTimeout > 0 {
 		options, err = applyLockWaitDeadline(
+			ctx,
 			options,
 			lockWaitDeadline,
 			lockTimeout,
@@ -1429,11 +1443,15 @@ func refreshLockWaitOptions(options lock.LockOptions) (lock.LockOptions, error) 
 }
 
 func applyLockWaitDeadline(
+	ctx context.Context,
 	options lock.LockOptions,
 	absoluteDeadline int64,
 	lockWaitTimeout time.Duration,
 	now time.Time,
 ) (lock.LockOptions, error) {
+	if shared := process.SequenceLockDeadline(ctx, now, lockWaitTimeout); shared > 0 && (absoluteDeadline <= 0 || shared < absoluteDeadline) {
+		absoluteDeadline = shared
+	}
 	options.LockWaitDeadline = absoluteDeadline
 	if lockWaitTimeout > 0 {
 		sessionDeadline := now.Add(lockWaitTimeout).UnixNano()
@@ -1480,7 +1498,9 @@ func canRetryLock(
 	err error,
 	retryState *lockRetryState,
 ) bool {
-	if ctx.Err() != nil || !isRetryLockError(err) {
+	// A fence is terminal even when the first lock never reached the
+	// transaction client's confirmed lock table list.
+	if ctx.Err() != nil || !isRetryLockError(err) || moerr.IsLockTableBindChangedForFencedTxn(err) {
 		return false
 	}
 	if !shouldBypassHeldLockTableCheck(err) &&

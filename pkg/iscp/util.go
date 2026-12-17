@@ -30,24 +30,134 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
+	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 )
 
-// extractRowFromEveryVector gets the j row from the every vector and outputs the row
-// bat columns layout:
-// 1. data: user defined cols | cpk (if needed) | commit-ts
+func isRowIDCol(col *plan.ColDef) bool {
+	return col != nil && (col.Name == catalog.Row_ID || types.T(col.Typ.Id) == types.T_Rowid)
+}
+
+// resolveInsertBatchColIndices resolves the commit-ts and primary-key vector
+// indices in a ChangesHandle insert batch (retainRowID=false). ChangesHandle
+// outputs every non-__mo_rowid column in tableDef.Cols order (including hidden
+// columns like __mo_cpkey_col and __mo_fake_pk_col wherever they sit) followed
+// by commit-ts at the end.
+func resolveInsertBatchColIndices(tableDef *plan.TableDef) (insTSColIdx int, insPkColIdx int, err error) {
+	if tableDef == nil {
+		return 0, 0, moerr.NewInternalErrorNoCtx("table definition is nil")
+	}
+	if len(tableDef.Cols) == 0 {
+		return 0, 0, moerr.NewInternalErrorNoCtx("table definition has no columns")
+	}
+	if tableDef.Pkey == nil {
+		return 0, 0, moerr.NewInternalErrorNoCtx("table definition has no primary key")
+	}
+
+	pkColName := tableDef.Pkey.PkeyColName
+	if pkColName == "" {
+		switch len(tableDef.Pkey.Names) {
+		case 0:
+			return 0, 0, moerr.NewInternalErrorNoCtx("table definition has empty primary key")
+		case 1:
+			pkColName = tableDef.Pkey.Names[0]
+		default:
+			pkColName = catalog.CPrimaryKeyColName
+		}
+	}
+	if pkColName == "" {
+		return 0, 0, moerr.NewInternalErrorNoCtx("primary key column name is empty")
+	}
+
+	insPkColIdx = -1
+	pkDefIdx := -1
+	batchIdx := 0
+	rowIDCount := 0
+	for i, col := range tableDef.Cols {
+		if col == nil {
+			return 0, 0, moerr.NewInternalErrorNoCtxf("column %d is nil", i)
+		}
+		if isRowIDCol(col) {
+			rowIDCount++
+			continue
+		}
+		if col.Name == pkColName {
+			if insPkColIdx >= 0 {
+				return 0, 0, moerr.NewInternalErrorNoCtxf("duplicate primary key column %q in table definition", pkColName)
+			}
+			insPkColIdx = batchIdx
+			pkDefIdx = i
+		}
+		batchIdx++
+	}
+	if rowIDCount > 1 {
+		return 0, 0, moerr.NewInternalErrorNoCtx("duplicate rowid column in table definition")
+	}
+	if insPkColIdx < 0 {
+		return 0, 0, moerr.NewInternalErrorNoCtxf("primary key column %q not found in table definition", pkColName)
+	}
+	if tableDef.Name2ColIndex != nil {
+		if mappedIdx, ok := tableDef.Name2ColIndex[pkColName]; ok && int(mappedIdx) != pkDefIdx {
+			return 0, 0, moerr.NewInternalErrorNoCtxf(
+				"primary key column %q mapping %d does not match column index %d",
+				pkColName, mappedIdx, pkDefIdx,
+			)
+		}
+	}
+
+	if rowIDCount > 0 {
+		insTSColIdx = batchIdx
+	} else {
+		insTSColIdx = len(tableDef.Cols) - 1
+	}
+	return insTSColIdx, insPkColIdx, nil
+}
+
+func validateAtomicBatchColIndices(bat *batch.Batch, tsColIdx, pkColIdx int) error {
+	if bat == nil {
+		return nil
+	}
+	if tsColIdx < 0 || tsColIdx >= len(bat.Vecs) {
+		return moerr.NewInternalErrorNoCtxf("commit-ts column index %d out of range for batch with %d vectors", tsColIdx, len(bat.Vecs))
+	}
+	if pkColIdx < 0 || pkColIdx >= len(bat.Vecs) {
+		return moerr.NewInternalErrorNoCtxf("primary key column index %d out of range for batch with %d vectors", pkColIdx, len(bat.Vecs))
+	}
+	if bat.Vecs[tsColIdx] == nil || bat.Vecs[tsColIdx].GetType().Oid != types.T_TS {
+		return moerr.NewInternalErrorNoCtxf("column %d is not a valid commit-ts vector", tsColIdx)
+	}
+	if bat.Vecs[pkColIdx] == nil {
+		return moerr.NewInternalErrorNoCtxf("primary key vector at column %d is nil", pkColIdx)
+	}
+	return nil
+}
+
+// extractRowFromEveryVector gets the rowIndex row from the first len(row) vectors.
+// bat columns layout (with __mo_rowid stripped by ChangesHandle):
+// 1. data: non-rowid tableDef.Cols in schema order (including hidden cols like cpk) | commit-ts
 // 2. tombstone: pk/cpk | commit-ts
-// return user defined cols for data or only one cpk column for tombstone
 func extractRowFromEveryVector(
 	ctx context.Context,
 	dataSet *batch.Batch,
 	rowIndex int,
 	row []any,
 ) error {
+	if len(row) == 0 {
+		return nil
+	}
+	if dataSet == nil {
+		return moerr.NewInternalError(ctx, "batch is nil")
+	}
+	if len(row) > len(dataSet.Vecs) {
+		return moerr.NewInternalErrorf(ctx, "row length %d exceeds batch vector count %d", len(row), len(dataSet.Vecs))
+	}
 	for i := 0; i < len(row); i++ {
 		vec := dataSet.Vecs[i]
+		if vec == nil {
+			return moerr.NewInternalErrorf(ctx, "batch vector %d is nil", i)
+		}
 		rowIndexBackup := rowIndex
 		if vec.IsConstNull() {
 			row[i] = nil
@@ -58,6 +168,49 @@ func extractRowFromEveryVector(
 		}
 
 		if err := extractRowFromVector(ctx, vec, i, row, rowIndex); err != nil {
+			return err
+		}
+		rowIndex = rowIndexBackup
+	}
+	return nil
+}
+
+// extractProjectedRowFromEveryVector gets the rowIndex row from the vectors
+// selected by srcIdx: row slot j is decoded from vector srcIdx[j].
+func extractProjectedRowFromEveryVector(
+	ctx context.Context,
+	dataSet *batch.Batch,
+	rowIndex int,
+	row []any,
+	srcIdx []int,
+) error {
+	if len(row) == 0 {
+		return nil
+	}
+	if dataSet == nil {
+		return moerr.NewInternalError(ctx, "batch is nil")
+	}
+	if len(srcIdx) < len(row) {
+		return moerr.NewInternalErrorf(ctx, "projected row length %d exceeds source column mapping %d", len(row), len(srcIdx))
+	}
+	for j := 0; j < len(row); j++ {
+		if srcIdx[j] < 0 || srcIdx[j] >= len(dataSet.Vecs) {
+			return moerr.NewInternalErrorf(ctx, "projected column index %d out of range for batch with %d vectors", srcIdx[j], len(dataSet.Vecs))
+		}
+		vec := dataSet.Vecs[srcIdx[j]]
+		if vec == nil {
+			return moerr.NewInternalErrorf(ctx, "batch vector %d is nil", srcIdx[j])
+		}
+		rowIndexBackup := rowIndex
+		if vec.IsConstNull() {
+			row[j] = nil
+			continue
+		}
+		if vec.IsConst() {
+			rowIndex = 0
+		}
+
+		if err := extractRowFromVector(ctx, vec, j, row, rowIndex); err != nil {
 			return err
 		}
 		rowIndex = rowIndexBackup

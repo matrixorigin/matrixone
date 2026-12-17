@@ -19,9 +19,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"strings"
 	"testing"
 	"testing/iotest"
+	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/fileservice/fscache"
@@ -71,6 +73,12 @@ func TestFileServiceDeleteDuringMemoryFill(t *testing.T) {
 					require.NoError(t, fs.Read(ctx, old))
 					require.Equal(t, "old", string(old.Entries[0].CachedData.Bytes()))
 					require.True(t, moerr.IsMoErrCode(fs.Read(ctx, read()), moerr.ErrFileNotFound))
+					if s3, ok := fs.(*S3FS); ok {
+						// The delete completes on a goroutine of its own once the read it
+						// ran in leaves; until then, a read of the object caches nothing.
+						require.Eventually(t, func() bool { return !s3.ghosts.exist(path) },
+							10*time.Second, time.Millisecond)
+					}
 					write("new")
 					current := read()
 					require.NoError(t, fs.Read(ctx, current))
@@ -142,12 +150,20 @@ func TestLocalFSWritesRetireCachedReads(t *testing.T) {
 			require.NoError(t, fs.Write(ctx, IOVector{
 				FilePath: path, Entries: []IOEntry{{Size: 3, Data: []byte("old")}},
 			}))
+			// Register before the vectors so cleanup checks ownership after
+			// every read result has been released, without relying on GC.
+			allocator := &limitedReadAllocator{successes: math.MaxInt}
+			ctx = context.WithValue(ctx, ioEntryAllocatorKey{}, allocator)
+			t.Cleanup(func() {
+				require.Positive(t, allocator.calls)
+				require.Equal(t, allocator.calls, allocator.releases, "raw read buffers")
+			})
 			read := func(policy Policy) *IOVector {
 				t.Helper()
 				v := &IOVector{FilePath: path, Policy: policy, Entries: []IOEntry{{
 					Size: 3, ToCacheData: CacheOriginalData,
 				}}}
-				t.Cleanup(v.ReleaseReadResultOnError)
+				t.Cleanup(v.Release)
 				return v
 			}
 			require.NoError(t, fs.Read(ctx, read(0)))

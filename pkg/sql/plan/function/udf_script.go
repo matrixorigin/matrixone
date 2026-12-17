@@ -52,11 +52,12 @@ func ScriptUdfFunctionName(language string) (string, error) {
 }
 
 // IsScriptUdfBuiltin reports whether name is the built-in of a script
-// language. Those built-ins run whatever body they are given, so only the
-// routine binder may call them; SQL text may not.
+// language or the aggregate of a user-defined aggregate. Those built-ins run
+// whatever body they are given, so only the routine binder may call them; SQL
+// text may not.
 func IsScriptUdfBuiltin(name string) bool {
 	name = strings.ToLower(name)
-	return name == StarlarkUdfFunctionName || name == JqUdfFunctionName
+	return name == StarlarkUdfFunctionName || name == JqUdfFunctionName || name == UdaFunctionName
 }
 
 // ScriptLanguageLabel is the language's name in messages.
@@ -94,11 +95,13 @@ func CheckScriptSignature(language string, args []types.Type, ret types.Type) er
 // NewScriptRoutineBody returns the catalog body of a script function after
 // checking it the way the first call will.
 func NewScriptRoutineBody(
-	ctx context.Context, language, handler, source string, argNames []string, argTypes []types.Type,
+	ctx context.Context, language, handler, source string, argNames []string, argTypes []types.Type, returns []ReturnValue,
 ) (string, error) {
 	switch language {
 	case udf.LanguageStarlark:
-		body, err := EncodeStarlarkRoutineBody(NewStarlarkRoutineBody(handler, source))
+		starlarkBody := NewStarlarkRoutineBody(handler, source)
+		starlarkBody.Returns = returns
+		body, err := EncodeStarlarkRoutineBody(starlarkBody)
 		if err != nil {
 			return "", moerr.NewInvalidInputNoCtxf("%v", err)
 		}
@@ -111,6 +114,7 @@ func NewScriptRoutineBody(
 			return "", moerr.NewInvalidInputNoCtx("jq functions take no HANDLER")
 		}
 		jq := NewJqRoutineBody(source, argNames)
+		jq.Returns = returns
 		body, err := EncodeJqRoutineBody(jq)
 		if err != nil {
 			return "", moerr.NewInvalidInputNoCtxf("%v", err)
@@ -146,6 +150,16 @@ func InProcessRoutineFingerprint(language, body, argTypes, returnType string) (s
 		return StarlarkRoutineFingerprint(body, argTypes, returnType)
 	case udf.LanguageJq:
 		return JqRoutineFingerprint(body, argTypes, returnType)
+	case udf.LanguageAggregate:
+		if !json.Valid([]byte(body)) {
+			return "", udferr.Newf("aggregate definition is not valid JSON")
+		}
+		return scriptRoutineFingerprint("matrixone-aggregate-definition", udf.AggregateDefinitionSchemaVersion, body, argTypes, returnType)
+	case udf.LanguageCallback:
+		if !json.Valid([]byte(body)) {
+			return "", udferr.Newf("table function definition is not valid JSON")
+		}
+		return scriptRoutineFingerprint("matrixone-table-callback-definition", udf.CallbackDefinitionSchemaVersion, body, argTypes, returnType)
 	}
 	return "", udferr.Newf("UNSUPPORTED_ROUTINE_VERSION: language %q has no in-process revision contract", language)
 }

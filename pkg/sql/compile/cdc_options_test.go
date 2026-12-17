@@ -98,50 +98,37 @@ func setCDCOptionTestExecutor(t *testing.T, service string, exec *recordingInter
 }
 
 func TestValidateCDCTargetIdentityCatalog(t *testing.T) {
-	const query = "SELECT pending_source_table_id, target_identity FROM mo_catalog.mo_cdc_watermark LIMIT 0"
 	for _, tc := range []struct {
 		name      string
-		setup     func(sqlmock.Sqlmock)
+		rows      int
+		queryErr  error
 		wantError string
 	}{
-		{
-			name: "supported catalog",
-			setup: func(mock sqlmock.Sqlmock) {
-				mock.ExpectQuery(query).WillReturnRows(sqlmock.NewRows([]string{"pending_source_table_id", "target_identity"}))
-			},
-		},
-		{
-			name: "missing columns",
-			setup: func(mock sqlmock.Sqlmock) {
-				mock.ExpectQuery(query).WillReturnError(fmt.Errorf("unknown column"))
-			},
-			wantError: "target identity catalog columns are not available",
-		},
-		{
-			name: "unexpected row",
-			setup: func(mock sqlmock.Sqlmock) {
-				mock.ExpectQuery(query).WillReturnRows(sqlmock.NewRows([]string{"pending_source_table_id", "target_identity"}).AddRow(uint64(1), "id"))
-			},
-			wantError: "probe unexpectedly returned a row",
-		},
+		{name: "supported catalog"},
+		{name: "missing columns", queryErr: fmt.Errorf("unknown column"), wantError: "target identity catalog columns are not available"},
+		{name: "unexpected row", rows: 1, wantError: "probe unexpectedly returned a row"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherEqual))
-			require.NoError(t, err)
-			defer db.Close()
-			tc.setup(mock)
-			err = validateCDCTargetIdentityCatalog(context.Background(), db)
+			tx := executor.NewMemTxnExecutor(func(sql string) (executor.Result, error) {
+				require.Equal(t, "SELECT pending_source_table_id, target_identity FROM mo_catalog.mo_cdc_watermark LIMIT 0", sql)
+				if tc.queryErr != nil {
+					return executor.Result{}, tc.queryErr
+				}
+				result := executor.NewMemResult(nil, mpool.MustNewZero())
+				result.NewBatchWithRowCount(tc.rows)
+				return result.GetResult(), nil
+			}, nil)
+			err := cdc.ValidateTaskCreationCatalog(context.Background(), tx)
 			if tc.wantError == "" {
 				require.NoError(t, err)
 			} else {
 				require.ErrorContains(t, err, tc.wantError)
 			}
-			require.NoError(t, mock.ExpectationsWereMet())
 		})
 	}
 }
 
-func TestCheckPitrGranularityWildcardRejectsNoPrimaryKey(t *testing.T) {
+func TestCheckCDCSourcePrimaryKeysWildcardRejectsNoPrimaryKey(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	ctx := defines.AttachAccountId(context.Background(), 7)
 	proc.Ctx = ctx
@@ -160,7 +147,7 @@ func TestCheckPitrGranularityWildcardRejectsNoPrimaryKey(t *testing.T) {
 	pts := &cdc.PatternTuples{Pts: []*cdc.PatternTuple{{Source: cdc.PatternTable{
 		Database: "db", Table: cdc.CDCPitrGranularity_All,
 	}}}}
-	err := c.checkPitrGranularity(ctx, pts, "")
+	err := c.checkCDCSourcePrimaryKeys(ctx, pts, "")
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "db.without_pk")
 	require.Len(t, exec.sqls, 1)
@@ -168,7 +155,7 @@ func TestCheckPitrGranularityWildcardRejectsNoPrimaryKey(t *testing.T) {
 	require.Contains(t, exec.sqls[0], "mo_columns")
 }
 
-func TestCheckPitrGranularityMalformedUTF8FiltersCatalogSupersetLocally(t *testing.T) {
+func TestCheckCDCSourcePrimaryKeysMalformedUTF8FiltersCatalogSupersetLocally(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	ctx := defines.AttachAccountId(context.Background(), 7)
 	proc.Ctx = ctx
@@ -188,13 +175,13 @@ func TestCheckPitrGranularityMalformedUTF8FiltersCatalogSupersetLocally(t *testi
 	pts := &cdc.PatternTuples{SourceCaseMode: 2, Pts: []*cdc.PatternTuple{{Source: cdc.PatternTable{
 		Database: malformed, Table: "orders",
 	}}}}
-	require.NoError(t, c.checkPitrGranularity(ctx, pts, ""))
+	require.NoError(t, c.checkCDCSourcePrimaryKeys(ctx, pts, ""))
 	require.NotEmpty(t, exec.sqls)
 	require.NotContains(t, exec.sqls[0], "lower(tbl.reldatabase)")
 	require.Contains(t, exec.sqls[0], "lower(tbl.relname) IN ('orders')")
 }
 
-func TestCheckPitrGranularityWildcardExcludeAndPrimaryKey(t *testing.T) {
+func TestCheckCDCSourcePrimaryKeysWildcardExcludeAndPrimaryKey(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	ctx := defines.AttachAccountId(context.Background(), 7)
 	proc.Ctx = ctx
@@ -222,15 +209,14 @@ func TestCheckPitrGranularityWildcardExcludeAndPrimaryKey(t *testing.T) {
 			c := NewCompile("", "", "create cdc", "", "", nil, proc, nil, false, nil, time.Now())
 			defer c.Release()
 			pts := &cdc.PatternTuples{Pts: []*cdc.PatternTuple{{Source: cdc.PatternTable{Database: "db", Table: cdc.CDCPitrGranularity_All}}}}
-			require.NoError(t, c.checkPitrGranularity(ctx, pts, tc.exclude))
-			require.Len(t, exec.sqls, 2)
+			require.NoError(t, c.checkCDCSourcePrimaryKeys(ctx, pts, tc.exclude))
+			require.Len(t, exec.sqls, 1)
 			require.Contains(t, exec.sqls[0], "mo_columns")
-			require.NotContains(t, exec.sqls[1], "mo_columns")
 		})
 	}
 }
 
-func TestCheckPitrGranularityConcreteForeignKeyIsSkipped(t *testing.T) {
+func TestCheckCDCSourcePrimaryKeysConcreteForeignKeyIsSkipped(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	ctx := defines.AttachAccountId(context.Background(), 7)
 	proc.Ctx = ctx
@@ -249,11 +235,11 @@ func TestCheckPitrGranularityConcreteForeignKeyIsSkipped(t *testing.T) {
 	c := NewCompile("", "", "create cdc", "", "", nil, proc, nil, false, nil, time.Now())
 	defer c.Release()
 	pts := &cdc.PatternTuples{Pts: []*cdc.PatternTuple{{Source: cdc.PatternTable{Database: "db", Table: "child"}}}}
-	require.NoError(t, c.checkPitrGranularity(ctx, pts, ""))
+	require.NoError(t, c.checkCDCSourcePrimaryKeys(ctx, pts, ""))
 	require.Contains(t, exec.sqls[0], "mo_tables")
 }
 
-func TestCheckPitrGranularityConcretePrimaryKeyBranches(t *testing.T) {
+func TestCheckCDCSourcePrimaryKeysConcretePrimaryKeyBranches(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	ctx := defines.AttachAccountId(context.Background(), 7)
 	proc.Ctx = ctx
@@ -285,7 +271,7 @@ func TestCheckPitrGranularityConcretePrimaryKeyBranches(t *testing.T) {
 			c := NewCompile("", "", "create cdc", "", "", nil, proc, nil, false, nil, time.Now())
 			defer c.Release()
 			pts := &cdc.PatternTuples{Pts: []*cdc.PatternTuple{{Source: cdc.PatternTable{Database: "db", Table: "table"}}}}
-			err := c.checkPitrGranularity(ctx, pts, tc.exclude)
+			err := c.checkCDCSourcePrimaryKeys(ctx, pts, tc.exclude)
 			if tc.wantErr {
 				require.Error(t, err)
 			} else {
@@ -310,7 +296,7 @@ func TestCheckPitrGranularityConcretePrimaryKeyBranches(t *testing.T) {
 			SourceCaseMode: 2,
 			Pts:            []*cdc.PatternTuple{{Source: cdc.PatternTable{Database: "mixeddb", Table: "orders"}}},
 		}
-		require.NoError(t, c.checkPitrGranularity(ctx, pts, ""))
+		require.NoError(t, c.checkCDCSourcePrimaryKeys(ctx, pts, ""))
 	})
 
 	t.Run("invalid concrete exclude is returned", func(t *testing.T) {
@@ -324,7 +310,7 @@ func TestCheckPitrGranularityConcretePrimaryKeyBranches(t *testing.T) {
 		c := NewCompile("", "", "create cdc", "", "", nil, proc, nil, false, nil, time.Now())
 		defer c.Release()
 		pts := &cdc.PatternTuples{Pts: []*cdc.PatternTuple{{Source: cdc.PatternTable{Database: "db", Table: "table"}}}}
-		require.Error(t, c.checkPitrGranularity(ctx, pts, "["))
+		require.Error(t, c.checkCDCSourcePrimaryKeys(ctx, pts, "["))
 	})
 }
 
@@ -363,11 +349,6 @@ func TestCDCCreateTaskOptionsPreservePatternValidationError(t *testing.T) {
 	require.EqualError(t, err, expected)
 	require.NotContains(t, err.Error(), "invalid level")
 
-	err = opts.handleFrequency(
-		context.Background(), nil, cdc.CDCPitrGranularity_Table, "1h", tables,
-	)
-	require.EqualError(t, err, expected)
-	require.NotContains(t, err.Error(), "invalid level")
 }
 
 // setupCDCTimestampCompileTest stubs the sink/source connection probe and the
@@ -377,8 +358,7 @@ func setupCDCTimestampCompileTest(t *testing.T) (c *Compile, newPlan func(option
 	proc := testutil.NewProcess(t)
 
 	// Level validation runs before the timestamp options and queries the
-	// catalog for the source pattern; admit db1.t1 with a visible primary key
-	// and a valid PITR so the assertions reach the StartTs/EndTs handling.
+	// catalog for the source pattern; admit db1.t1 with a visible primary key.
 	exec := &recordingInternalSQLExecutor{mocker: func(sql string) (executor.Result, error) {
 		if strings.Contains(sql, catalog.MO_TABLES) {
 			return cdcCandidateTestResult(t, proc.Mp(), cdcCandidateRow{"db1", "t1", nil, true}), nil
