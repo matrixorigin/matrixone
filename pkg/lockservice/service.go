@@ -1955,6 +1955,9 @@ type activeTxnShard struct {
 	// A backward wall clock change must not reopen a deadline already used
 	// to acknowledge cleanup. This watermark is shared by all IDs in the shard.
 	retiredAdmissionDeadline int64
+	// Only ambiguous remote Lock completions need an early fence. The shard
+	// mutex serializes installation with both admission and holder publication.
+	retiredTxns map[string]int64
 }
 
 type mapBasedTxnHolder struct {
@@ -2167,14 +2170,47 @@ func (h *mapBasedTxnHolder) publishHandoffTxns(targets map[string]*lockHandoffTa
 	return true
 }
 
+// Bound early retirements per shard. If all slots are live, cleanup retries
+// until a slot expires or the original admission deadline passes.
+const (
+	maxRetiredTxnsPerShard = 256
+	// The transaction client generates 16-byte IDs. Keep the deadline-only
+	// fallback for longer IDs rather than retaining arbitrary RPC payloads.
+	maxRetiredTxnIDBytes = 16
+)
+
 func (h *mapBasedTxnHolder) retireRemoteAdmission(txnID []byte, cutoff int64) bool {
 	shard := h.getActiveTxnShard(util.UnsafeBytesToString(txnID))
 	shard.Lock()
 	defer shard.Unlock()
-	if cutoff > shard.retiredAdmissionDeadline && cutoff > time.Now().UnixNano() {
+	now := time.Now().UnixNano()
+	if cutoff <= now {
+		shard.retiredAdmissionDeadline = max(shard.retiredAdmissionDeadline, cutoff)
+		return true
+	}
+	previous := shard.retiredTxns[string(txnID)]
+	if cutoff <= shard.retiredAdmissionDeadline || cutoff <= previous {
+		return true
+	}
+	if len(txnID) > maxRetiredTxnIDBytes {
 		return false
 	}
-	shard.retiredAdmissionDeadline = max(shard.retiredAdmissionDeadline, cutoff)
+	if previous == 0 && len(shard.retiredTxns) >= maxRetiredTxnsPerShard {
+		for key, deadline := range shard.retiredTxns {
+			if deadline <= now {
+				// Keep rejecting expired requests even if the wall clock moves back.
+				shard.retiredAdmissionDeadline = max(shard.retiredAdmissionDeadline, deadline)
+				delete(shard.retiredTxns, key)
+			}
+		}
+		if len(shard.retiredTxns) >= maxRetiredTxnsPerShard {
+			return false
+		}
+	}
+	if shard.retiredTxns == nil {
+		shard.retiredTxns = make(map[string]int64)
+	}
+	shard.retiredTxns[string(txnID)] = cutoff
 	return true
 }
 
@@ -2182,14 +2218,15 @@ func (h *mapBasedTxnHolder) remoteAdmissionExpired(txnID []byte, cutoff int64) b
 	if cutoff <= 0 {
 		return false
 	}
-	shard := h.getActiveTxnShard(util.UnsafeBytesToString(txnID))
+	key := util.UnsafeBytesToString(txnID)
+	shard := h.getActiveTxnShard(key)
 	shard.RLock()
 	defer shard.RUnlock()
-	return shard.admissionExpired(cutoff)
+	return shard.admissionExpired(key, cutoff)
 }
 
-func (s *activeTxnShard) admissionExpired(cutoff int64) bool {
-	return cutoff > 0 && cutoff <= max(s.retiredAdmissionDeadline, time.Now().UnixNano())
+func (s *activeTxnShard) admissionExpired(key string, cutoff int64) bool {
+	return cutoff > 0 && cutoff <= max(s.retiredAdmissionDeadline, time.Now().UnixNano(), s.retiredTxns[key])
 }
 
 func (h *mapBasedTxnHolder) findOrCreateTxn(
@@ -2198,7 +2235,7 @@ func (h *mapBasedTxnHolder) findOrCreateTxn(
 	txnKey := util.UnsafeBytesToString(txnID)
 	shard := h.getActiveTxnShard(txnKey)
 	shard.RLock()
-	if shard.admissionExpired(cutoff) || (live != nil && !live(txnID)) {
+	if shard.admissionExpired(txnKey, cutoff) || (live != nil && !live(txnID)) {
 		shard.RUnlock()
 		return activeTxnEntry{}
 	}
@@ -2213,7 +2250,7 @@ func (h *mapBasedTxnHolder) findOrCreateTxn(
 
 	shard.Lock()
 	defer shard.Unlock()
-	if shard.admissionExpired(cutoff) || (live != nil && !live(txnID)) {
+	if shard.admissionExpired(txnKey, cutoff) || (live != nil && !live(txnID)) {
 		return activeTxnEntry{}
 	}
 	entry = shard.txns[txnKey]
