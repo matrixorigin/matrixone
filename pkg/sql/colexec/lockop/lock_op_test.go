@@ -1391,6 +1391,19 @@ func TestLockWithRetryFailsFastWhenBackendRetryBudgetDisabled(t *testing.T) {
 	require.Less(t, time.Since(start), defaultWaitTimeOnRetryLock)
 }
 
+func TestLockWithRetryStopsOnTxnFence(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	svc := mock_lock.NewMockLockService(ctrl)
+	txn := mock_frontend.NewMockTxnOperator(ctrl)
+	ctx := context.Background()
+	fence := moerr.NewLockTableBindChangedForFencedTxnNoCtx()
+	svc.EXPECT().Lock(ctx, uint64(1), gomock.Nil(), []byte("txn1"), lock.LockOptions{}).
+		Return(lock.Result{}, fence)
+	_, err := lockWithRetry(ctx, svc, 1, nil, []byte("txn1"), lock.LockOptions{}, txn)
+	require.Same(t, fence, err)
+	require.True(t, moerr.MustRollbackTxn(err))
+}
+
 func TestLockWithRetryRetriesInsideLoopAndReturnsSecondResult(t *testing.T) {
 	forceLockRetryMemoryPressure(t, lockRetryMemoryPressureNormal)
 

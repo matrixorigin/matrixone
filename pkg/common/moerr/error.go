@@ -920,6 +920,7 @@ func newError(ctx context.Context, code uint16, args ...any) *Error {
 type Error struct {
 	code      uint16
 	mysqlCode uint16
+	txnFence  moerrpb.TxnFence
 	message   string
 	sqlState  string
 	detail    string
@@ -929,14 +930,19 @@ func (e *Error) Error() string {
 	return e.Display()
 }
 
-// Is lets errors.Is see through ConvertGoError: an error it converted from a
-// cancellation or deadline still matches context.Canceled or
-// context.DeadlineExceeded, also after crossing RPC, because the code is what
-// is serialized.  Only the two codes ConvertGoError mints match, so errors
-// that never were context errors (a killed query, a statement timeout) are
-// unaffected.
+// Is preserves cancellation and deadline identities across RPC. A fenced
+// transaction also matches the ordinary bind-change sentinel, never vice versa.
 func (e *Error) Is(target error) bool {
+	if e == nil {
+		return false
+	}
 	switch e.code {
+	case ErrLockTableBindChanged:
+		t, ok := target.(*Error)
+		if !ok || t == nil || t.code != e.code || e.txnFence == moerrpb.TxnFence_NONE {
+			return false
+		}
+		return t.txnFence == moerrpb.TxnFence_NONE || t.txnFence == moerrpb.TxnFence_FENCED || e.txnFence == t.txnFence
 	case ErrContextCanceled:
 		return target == context.Canceled //nolint:errorlint // matching the sentinel itself
 	case ErrDeadlineExceeded:
@@ -989,6 +995,7 @@ func (e *Error) MarshalBinary() ([]byte, error) {
 		MysqlCode: e.mysqlCode,
 		Message:   e.message,
 		SqlState:  e.sqlState,
+		TxnFence:  e.txnFence,
 	}
 	data := make([]byte, ee.ProtoSize())
 	if _, err := ee.MarshalToSizedBuffer(data); err != nil {
@@ -1008,7 +1015,37 @@ func (e *Error) UnmarshalBinary(data []byte) error {
 	e.mysqlCode = ee.MysqlCode
 	e.message = ee.Message
 	e.sqlState = ee.SqlState
+	e.txnFence = ee.TxnFence
 	return nil
+}
+
+// NewLockTableBindChangedForFencedTxnNoCtx marks an irreversible transaction
+// fence while preserving the public lock-table-bind-changed error identity.
+func NewLockTableBindChangedForFencedTxnNoCtx() *Error {
+	err := NewLockTableBindChangedNoCtx()
+	err.txnFence = moerrpb.TxnFence_FENCED
+	return err
+}
+
+var fencedTxn = &Error{code: ErrLockTableBindChanged, txnFence: moerrpb.TxnFence_FENCED}
+
+// IsLockTableBindChangedForFencedTxn distinguishes a fenced transaction from
+// a transient lock table binding change.
+func IsLockTableBindChangedForFencedTxn(err error) bool {
+	return errors.Is(err, fencedTxn)
+}
+
+// NewFencedTxnLockRejectedNoCtx marks a fence reply that proves this Lock
+// request did not reach acquisition.
+func NewFencedTxnLockRejectedNoCtx() *Error {
+	err := NewLockTableBindChangedNoCtx()
+	err.txnFence = moerrpb.TxnFence_REJECTED_BEFORE_LOCK
+	return err
+}
+
+func IsFencedTxnLockRejected(err error) bool {
+	e, ok := err.(*Error)
+	return ok && e != nil && e.code == ErrLockTableBindChanged && e.txnFence == moerrpb.TxnFence_REJECTED_BEFORE_LOCK
 }
 
 func IsMoErrCode(e error, rc uint16) bool {
@@ -1085,14 +1122,9 @@ func ConvertPanic(ctx context.Context, v any) error {
 // ConvertPanicError converts a runtime panic to internal error.
 func ConvertPanicError(ctx context.Context, v interface{}) *Error {
 	if e, ok := v.(*Error); ok {
-		err := &Error{
-			code:      e.code,
-			mysqlCode: e.mysqlCode,
-			message:   e.message,
-			sqlState:  e.sqlState,
-			detail:    fmt.Sprintf("%s\n%+v", e.detail, stack.Callers(3)),
-		}
-		return err
+		err := *e
+		err.detail = fmt.Sprintf("%s\n%+v", e.detail, stack.Callers(3))
+		return &err
 	}
 	return newError(ctx, ErrInternal, fmt.Sprintf("panic %v: %+v", v, stack.Callers(3)))
 }
@@ -1166,13 +1198,13 @@ func (e *Error) IsRealError() bool {
 //
 // They are both fast, one with less typing and the other is consistent
 // with other error code checking.
-var errOkStopCurrRecur = Error{OkStopCurrRecur, 0, "StopCurrRecur", "00000", ""}
-var errOkExpectedEOF = Error{OkExpectedEOF, 0, "ExpectedEOF", "00000", ""}
-var errOkExpectedEOB = Error{OkExpectedEOB, 0, "ExpectedEOB", "00000", ""}
-var errOkExpectedDup = Error{OkExpectedDup, 0, "ExpectedDup", "00000", ""}
-var errOkExpectedPossibleDup = Error{OkExpectedPossibleDup, 0, "OkExpectedPossibleDup", "00000", ""}
-var errOkExpectedNotSafeToStartTransfer = Error{OkExpectedNotSafeToStartTransfer, 0, "OkExpectedNotSafeToStartTransfer", "00000", ""}
-var errMysqlClientQuit = Error{MysqlClientQuit, 0, "MysqlClientQuit", "00000", ""}
+var errOkStopCurrRecur = Error{code: OkStopCurrRecur, message: "StopCurrRecur", sqlState: "00000"}
+var errOkExpectedEOF = Error{code: OkExpectedEOF, message: "ExpectedEOF", sqlState: "00000"}
+var errOkExpectedEOB = Error{code: OkExpectedEOB, message: "ExpectedEOB", sqlState: "00000"}
+var errOkExpectedDup = Error{code: OkExpectedDup, message: "ExpectedDup", sqlState: "00000"}
+var errOkExpectedPossibleDup = Error{code: OkExpectedPossibleDup, message: "OkExpectedPossibleDup", sqlState: "00000"}
+var errOkExpectedNotSafeToStartTransfer = Error{code: OkExpectedNotSafeToStartTransfer, message: "OkExpectedNotSafeToStartTransfer", sqlState: "00000"}
+var errMysqlClientQuit = Error{code: MysqlClientQuit, message: "MysqlClientQuit", sqlState: "00000"}
 
 /*
 GetOk is useless in general, should just use nil.
