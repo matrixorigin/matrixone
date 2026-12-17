@@ -36,6 +36,7 @@ type StorageCfg struct {
 }
 
 type CheckpointCfg struct {
+	EarlyTableFlushCheck      time.Duration `toml:"-" json:"-"`
 	FlushInterval             time.Duration `toml:"flush-inerterval"`
 	TransferInterval          time.Duration `toml:"transfer-interval"`
 	MetadataCheckInterval     time.Duration `toml:"metadata-check-inerterval"`
