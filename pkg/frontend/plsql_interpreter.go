@@ -23,6 +23,8 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
@@ -160,19 +162,48 @@ func (interpreter *Interpreter) GetStatementString(input tree.Statement) string 
 	return interpreter.fmtctx.String()
 }
 
+func prepareStringTargetsDo(ctx context.Context, stmt *tree.PrepareString, sqlMode string) bool {
+	if stmt == nil {
+		return false
+	}
+	stmts, err := parsers.ParseWithSQLMode(ctx, dialect.MYSQL, stmt.Sql, 1, sqlMode)
+	if err != nil {
+		return false
+	}
+	defer func() {
+		for _, parsed := range stmts {
+			if parsed != nil {
+				parsed.Free()
+			}
+		}
+	}()
+	if len(stmts) != 1 {
+		return false
+	}
+	_, ok := stmts[0].(*tree.Do)
+	return ok
+}
+
 func (interpreter *Interpreter) executeSQL(stmt tree.Statement) (spResult, error) {
 	interpreter.bh.ClearExecResultSet()
 	interpreter.ctx = interpreter.storedProcedureContext()
 	// executeSQL compiles persisted procedure body text, not CALL-site arguments.
 	savedBodyCtx := function.WithPersistedRadixBinding(interpreter.ctx, !interpreter.radixMagnitude)
 	var input = UserInput{sql: interpreter.GetStatementString(stmt), procedureStatement: true}
-	switch stmt.(type) {
-	case *tree.Do, *tree.PrepareString:
-		// Borrow the stored-mode AST. The formatted PREPARE is for
-		// recording only: its decoded payload has no outer quotes.
-		input.stmt = stmt
+	switch st := stmt.(type) {
+	case *tree.Do:
+		input.stmt = st
 		input.parserSQLMode = interpreter.bodySQLMode
 		input.useParserSQLMode = true
+	case *tree.PrepareString:
+		// Borrow the stored-mode AST only for procedure-prepared DO handles.
+		// Non-DO procedure PREPARE stays on the ordinary session-mode path so
+		// migration preserves its contract without losing a stored binding.
+		if prepareStringTargetsDo(savedBodyCtx, st, interpreter.bodySQLMode) {
+			input.stmt = st
+			input.parserSQLMode = interpreter.bodySQLMode
+			input.useParserSQLMode = true
+		}
 	}
 	var err error
 	if back, ok := interpreter.bh.(*backExec); ok {

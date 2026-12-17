@@ -361,7 +361,7 @@ func TestDoExecutionScope(t *testing.T) {
 		assertNativeCaller()
 		exec(t, "DEALLOCATE PREPARE pc")
 	})
-	t.Run("procedure prepared SELECT retains runtime temporal mode", func(t *testing.T) {
+	t.Run("procedure prepared DO retains runtime temporal mode", func(t *testing.T) {
 		exec(t, "use do_b")
 		var mode string
 		require.NoError(t, conn.QueryRowContext(ctx, "SELECT @@session.sql_mode").Scan(&mode))
@@ -372,9 +372,9 @@ func TestDoExecutionScope(t *testing.T) {
 		exec(t, "CREATE TABLE times_src (v VARCHAR(32))")
 		exec(t, "INSERT INTO times_src VALUES ('2024-01-02 03:04:05.987654')")
 		exec(t, "SET SESSION sql_mode='TIME_TRUNCATE_FRACTIONAL'")
-		exec(t, `CREATE PROCEDURE p_time() 'begin prepare pt from ''select cast(v as datetime(3)) from times_src''; execute pt; end'`)
+		exec(t, `CREATE PROCEDURE p_time() 'begin prepare pt from ''do @t := (select cast(v as datetime(3)) from times_src)''; execute pt; end'`)
 		exec(t, "SET SESSION sql_mode=''")
-		exec(t, `CREATE PROCEDURE p_time_empty() 'begin prepare pt_empty from ''select cast(v as datetime(3)) from times_src''; execute pt_empty; end'`)
+		exec(t, `CREATE PROCEDURE p_time_empty() 'begin prepare pt_empty from ''do @t := (select cast(v as datetime(3)) from times_src)''; execute pt_empty; end'`)
 		const callerQuery = "SELECT CAST(v AS DATETIME(3)) FROM times_src"
 		assertTime := func(statement, fraction string) {
 			t.Helper()
@@ -382,19 +382,28 @@ func TestDoExecutionScope(t *testing.T) {
 			require.NoError(t, conn.QueryRowContext(ctx, statement).Scan(&value), statement)
 			require.Equal(t, "2024-01-02 03:04:05."+fraction, value, statement)
 		}
+		assertDoTime := func(statement, fraction string) {
+			t.Helper()
+			exec(t, "SET @t = ''")
+			exec(t, statement)
+			assertTime("SELECT @t", fraction)
+		}
 
-		assertTime("CALL p_time()", "987")
+		assertDoTime("CALL p_time()", "987")
 		assertTime(callerQuery, "988")
-		assertTime("EXECUTE pt", "987")
+		assertDoTime("EXECUTE pt", "987")
 		assertTime(callerQuery, "988")
+		exec(t, "SET SESSION sql_mode='TIME_TRUNCATE_FRACTIONAL'")
+		export(t, connID, false) // Stored-mode DO handle declines migration even when modes match.
+		exec(t, "SET SESSION sql_mode=''")
 		exec(t, "ALTER TABLE times_src ADD COLUMN extra INT")
-		assertTime("EXECUTE pt", "987")
+		assertDoTime("EXECUTE pt", "987")
 		assertTime(callerQuery, "988")
 		exec(t, "DEALLOCATE PREPARE pt")
 
 		exec(t, "SET SESSION sql_mode='TIME_TRUNCATE_FRACTIONAL'")
-		assertTime("CALL p_time_empty()", "988")
-		assertTime("EXECUTE pt_empty", "988")
+		assertDoTime("CALL p_time_empty()", "988")
+		assertDoTime("EXECUTE pt_empty", "988")
 		assertTime(callerQuery, "987")
 		exec(t, "DEALLOCATE PREPARE pt_empty")
 	})

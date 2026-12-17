@@ -3336,7 +3336,8 @@ func createPrepareStmtInSession(
 		executionProc = execCtx.proc
 	}
 	sqlMode := prepareSQLMode(execCtx, owner)
-	storedSQLMode := execCtx.input.procedureStatement && execCtx.input.useParserSQLMode
+	_, isDoPrepared := saveStmt.(*tree.Do)
+	storedSQLMode := isDoPrepared && execCtx.input.procedureStatement && execCtx.input.useParserSQLMode
 	if storedSQLMode {
 		defer execCtx.bindPreparedSQLMode(sqlMode)()
 	}
