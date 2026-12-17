@@ -1,0 +1,39 @@
+set @old_ft2_enabled = @@session.experimental_fulltext2_index;
+set @old_ft2_algo = @@session.ft2_relevancy_algorithm;
+set experimental_fulltext2_index = 1;
+set ft2_relevancy_algorithm = 'BM25';
+drop database if exists ft2_live_df;
+create database ft2_live_df;
+use ft2_live_df;
+create table docs(id int primary key, body text);
+insert into docs values (1,'beta'),(2,'alpha'),(3,'beta'),(4,'alpha'),(5,'alpha');
+create fulltext2 index ft on docs(body);
+delete from docs where id in (4, 5);
+set @ft2_store = (
+select index_table_name from mo_catalog.mo_indexes
+where name = 'ft' and algo = 'fulltext2' and algo_table_type = 'ftv2_index'
+and table_id in (select rel_id from mo_catalog.mo_tables where reldatabase = database() and relname = 'docs')
+);
+set @ft2_wait_sql = concat(
+'select coalesce(max(chunk_id), -1) >= 0 as delete_ready from `', database(), '`.`', @ft2_store,
+'` where index_id = ''cdc_tail'' and tag = 1'
+);
+prepare ft2_wait_delete from @ft2_wait_sql;
+execute ft2_wait_delete;
+➤ delete_ready[-7,1,0]  𝄀
+1
+deallocate prepare ft2_wait_delete;
+explain select id, round(match(body) against('alpha beta' in bm25 mode), 5) as score
+from docs where match(body) against('alpha beta' in bm25 mode) order by score desc, id;
+-- @regex("Table Function on fulltext2_search", true)
+➤ TP QUERY PLAN[12,0,0]  𝄀
+Table Function on fulltext2_search
+select id, round(match(body) against('alpha beta' in bm25 mode), 5) as score
+from docs where match(body) against('alpha beta' in bm25 mode) order by score desc, id;
+➤ id[4,32,0]  ¦  score[8,53,31]  𝄀
+2  ¦  0.22764  𝄀
+1  ¦  0.03101  𝄀
+3  ¦  0.03101
+drop database ft2_live_df;
+set ft2_relevancy_algorithm = @old_ft2_algo;
+set experimental_fulltext2_index = @old_ft2_enabled;
