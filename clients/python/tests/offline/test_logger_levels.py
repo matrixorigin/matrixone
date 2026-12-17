@@ -107,3 +107,27 @@ def test_enabled_logs_preserve_caller_location(logging_target):
     sdk.info('visible')
     assert records[0].pathname == __file__
     assert records[0].lineno == line
+
+
+@pytest.mark.parametrize(
+    'changes',
+    [
+        dict(sql_log_mode='full', slow_query_threshold=-1),
+        dict(sql_log_mode='full', slow_query_threshold=2.5, max_sql_display_length=0),
+        dict(slow_query_threshold=2.5, max_sql_display_length=-1),
+    ],
+)
+def test_rejected_config_does_not_partially_change_logging(logging_target, changes):
+    target, records = logging_target
+    target.setLevel(logging.INFO)
+    sdk = MatrixOneLogger(logger=target, sql_log_mode='off', slow_query_threshold=1.5, max_sql_display_length=50)
+    with pytest.raises(ValueError):
+        sdk.update_config(**changes)
+    sdk.log_query('SELECT 1', execution_time=2)
+    assert records == []
+    assert (sdk.sql_log_mode, sdk.slow_query_threshold, sdk.max_sql_display_length) == ('off', 1.5, 50)
+
+    sdk.update_config(sql_log_mode='auto', slow_query_threshold=0, max_sql_display_length=1)
+    sdk.log_query('SELECT 2', execution_time=0)
+    assert '[SLOW] SELECT 2' in records[0].getMessage()
+    assert sdk.max_sql_display_length == 1
