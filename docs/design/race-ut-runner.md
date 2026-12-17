@@ -200,10 +200,12 @@ detector regularly:
 - **Rotation.** With `UT_RACE_ROTATION=N` (default 4) the classifier also
   lists a sequential root when an FNV-1a hash of the seed, the root's
   module-relative package directory and its name is 0 modulo N. The seed is
-  `UT_RACE_ROTATION_SEED`, by default the commit under test (the UTC date
-  outside a repository), so each commit checks a different share and a rerun of
-  the same commit checks the same roots. `0` turns rotation off; `1` selects
-  every root. At N=4 a PR run's embedded wave costs about 52% of a full race
+  `UT_RACE_ROTATION_SEED`, by default `pr-<number>` from the GitHub event that
+  started the run, else the commit under test, else the UTC date. A PR keeps
+  its share for its whole life: neither a rerun nor a new push (an empty
+  commit, an amend, a rebase) re-rolls which roots run under `-race`, so a
+  race cannot be dodged by retrying. Different PRs check different shares.
+  `0` turns rotation off; `1` selects every root. At N=4 a PR run's embedded wave costs about 52% of a full race
   run, against about 37% without rotation.
 - **Nightly full race.** [ut-race-nightly](../../.github/workflows/ut-race-nightly.yaml)
   runs the UT suite on main every day. For `schedule` and `workflow_dispatch`

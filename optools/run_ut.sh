@@ -117,9 +117,10 @@ else
 fi
 # The classifier cannot see concurrency inside the server or in test hooks
 # the server calls, so with "racy" a further 1/UT_RACE_ROTATION of the other
-# roots also runs under -race, picked by UT_RACE_ROTATION_SEED (default: the
-# commit under test). Each commit checks a different, reproducible share;
-# 0 turns rotation off and 1 selects every root.
+# roots also runs under -race, picked by UT_RACE_ROTATION_SEED. The default
+# seed is the pull request number, so neither a rerun nor a new push changes
+# which roots a PR runs under -race; outside a PR it is the commit under
+# test. 0 turns rotation off and 1 selects every root.
 UT_RACE_ROTATION=${UT_RACE_ROTATION:-"4"}
 UT_RACE_ROTATION_SEED=${UT_RACE_ROTATION_SEED:-}
 # The cost profile is measured under -race. Divide a job that runs without
@@ -3279,7 +3280,10 @@ function list_racy_test_roots(){
 }
 
 # Print the racyroots rotation flags, or nothing when rotation is off. A
-# missing seed falls back to the commit under test, then to the UTC date.
+# missing seed falls back to the pull request of the GitHub event, then to the
+# commit under test, then to the UTC date. Seeding by PR rather than by commit
+# keeps the share fixed for the PR's lifetime: pushing an empty commit or
+# rebasing cannot re-roll it to dodge a race.
 function race_rotation_args(){
     local mod=${UT_RACE_ROTATION} seed=${UT_RACE_ROTATION_SEED}
     if ! [[ "${mod}" =~ ^[0-9]+$ ]]; then
@@ -3288,6 +3292,10 @@ function race_rotation_args(){
     fi
     mod=$((10#${mod}))
     (( mod > 0 )) || return 0
+    if [[ -z "${seed}" ]]; then
+        seed=$(github_event_pull_request_number) || seed=""
+        [[ -z "${seed}" ]] || seed="pr-${seed}"
+    fi
     if [[ -z "${seed}" ]]; then
         seed=$(git -C "${BUILD_WKSP}" rev-parse HEAD 2>/dev/null) || seed=""
         [[ -n "${seed}" ]] || seed=$(date -u +%F)
@@ -3299,6 +3307,19 @@ function race_rotation_args(){
     fi
     logger "INF" "race rotation 1/${mod} with seed ${seed}" >&2
     printf -- '-rotate\n%s\n-seed\n%s\n' "${mod}" "${seed}"
+}
+
+# Print the pull request number of the GitHub Actions event that started this
+# run (a reusable workflow sees its caller's event), or nothing.
+function github_event_pull_request_number(){
+    local event=${GITHUB_EVENT_PATH:-} number=""
+    [[ -n "${event}" && -r "${event}" ]] || return 0
+    number=$(python3 -c 'import json, sys
+pr = json.load(open(sys.argv[1])).get("pull_request") or {}
+n = pr.get("number")
+print(n if isinstance(n, int) and n > 0 else "")' "${event}" 2>/dev/null) || number=""
+    [[ "${number}" =~ ^[1-9][0-9]*$ ]] && printf '%s\n' "${number}"
+    return 0
 }
 
 # Run the sequential roots of the pooled embedded jobs without -race. The

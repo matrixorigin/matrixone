@@ -278,6 +278,7 @@ done
 func TestRaceRotationArgs(t *testing.T) {
 	t.Parallel()
 	script := `unset UT_EMBEDDED_RACE_SCOPE
+if [[ -n "${EVENT:-}" ]]; then printf '%s' "$EVENT" > "$CASE_DIR/event.json"; export GITHUB_EVENT_PATH="$CASE_DIR/event.json"; else unset GITHUB_EVENT_PATH; fi
 [[ -z "${SCOPE_OVERRIDE:-}" ]] || UT_EMBEDDED_RACE_SCOPE=$SCOPE_OVERRIDE
 source ./run_ut.sh UT
 function logger() { printf '%s %s\n' "$1" "$2" >> "$CASE_DIR/messages"; }
@@ -301,6 +302,11 @@ got=$(race_rotation_args | tr '\n' ' ') || exit 90
 		{"nightly", []string{"GITHUB_EVENT_NAME=schedule", "UT_RACE_ROTATION_SEED=s", "WANT=-rotate 4 -seed s ", "SCOPE=all"}},
 		{"nightly-dispatch", []string{"GITHUB_EVENT_NAME=workflow_dispatch", "UT_RACE_ROTATION_SEED=s", "WANT=-rotate 4 -seed s ", "SCOPE=all"}},
 		{"nightly-override", []string{"GITHUB_EVENT_NAME=schedule", "SCOPE_OVERRIDE=racy", "UT_RACE_ROTATION_SEED=s", "WANT=-rotate 4 -seed s ", "SCOPE=racy"}},
+		// A PR seeds by its number: reruns and new pushes keep the share.
+		{"pr-event", []string{"EVENT={\"pull_request\":{\"number\":34923,\"head\":{\"sha\":\"abc\"}}}", "WANT=-rotate 4 -seed pr-34923 ", "SCOPE=racy"}},
+		{"pr-event-explicit-seed", []string{"EVENT={\"pull_request\":{\"number\":7}}", "UT_RACE_ROTATION_SEED=s", "WANT=-rotate 4 -seed s ", "SCOPE=racy"}},
+		{"non-pr-event", []string{"EVENT={\"ref\":\"refs/heads/main\"}", "WANT=-rotate 4 -seed " + today + " ", "SCOPE=racy"}},
+		{"bad-event", []string{"EVENT={\"pull_request\":{\"number\":\"1; rm\"}}", "WANT=-rotate 4 -seed " + today + " ", "SCOPE=racy"}},
 		{"pull-request", []string{"GITHUB_EVENT_NAME=pull_request_target", "UT_RACE_ROTATION_SEED=s", "WANT=-rotate 4 -seed s ", "SCOPE=racy"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
