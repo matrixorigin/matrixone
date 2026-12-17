@@ -241,3 +241,15 @@ SELECT id, n, n2, str FROM t_def_enum_num ORDER BY id;
 3  ¦  2  ¦  2  ¦  17  𝄀
 4  ¦  2  ¦  2  ¦  17
 DROP TABLE t_def_enum_num;
+CREATE TABLE t_def_quoted_col (id INT PRIMARY KEY, `with space` INT DEFAULT 5, g INT GENERATED ALWAYS AS (DEFAULT(`with space`)) STORED);
+INSERT INTO t_def_quoted_col (id) VALUES (1);
+SELECT id, `with space`, g FROM t_def_quoted_col ORDER BY id;
+➤ id[4,32,0]  ¦  with space[4,32,0]  ¦  g[4,32,0]  𝄀
+1  ¦  5  ¦  5
+ALTER TABLE t_def_quoted_col ALTER COLUMN `with space` SET DEFAULT 6;
+INSERT INTO t_def_quoted_col (id) VALUES (2);
+SELECT id, `with space`, g FROM t_def_quoted_col ORDER BY id;
+➤ id[4,32,0]  ¦  with space[4,32,0]  ¦  g[4,32,0]  𝄀
+1  ¦  5  ¦  6  𝄀
+2  ¦  6  ¦  6
+DROP TABLE t_def_quoted_col;

@@ -175,3 +175,11 @@ SELECT STATEMENT_DIGEST_TEXT('SELECT CASE -1 WHEN -1 THEN -1 ELSE -1 END'), STAT
 SET sql_mode = 'PIPES_AS_CONCAT';
 SELECT STATEMENT_DIGEST_TEXT('SELECT 1 || -1');
 SET sql_mode = @saved_sql_mode;
+
+# Unquoted dotted system variables split into separate ID tokens while quoted ones stay single IDs
+SELECT STATEMENT_DIGEST_TEXT('SELECT @@GLOBAL.validate_password.policy'), STATEMENT_DIGEST_TEXT('SELECT @@GLOBAL . validate_password.policy'), STATEMENT_DIGEST_TEXT('SELECT @@GLOBAL.`validate_password.policy`');
+SELECT STATEMENT_DIGEST('SELECT @@GLOBAL.validate_password.policy') != STATEMENT_DIGEST('SELECT @@GLOBAL.`validate_password.policy`'), STATEMENT_DIGEST('SELECT @@GLOBAL.validate_password.policy') = STATEMENT_DIGEST('SELECT @@GLOBAL . validate_password.policy');
+SELECT STATEMENT_DIGEST_TEXT('SELECT @@validate_password.policy'), STATEMENT_DIGEST_TEXT('SELECT @@`validate_password.policy`'), STATEMENT_DIGEST('SELECT @@validate_password.policy') != STATEMENT_DIGEST('SELECT @@`validate_password.policy`');
+SET sql_mode = 'ANSI_QUOTES';
+SELECT STATEMENT_DIGEST_TEXT('SELECT @@GLOBAL."validate_password.policy"'), STATEMENT_DIGEST('SELECT @@GLOBAL."validate_password.policy"') = STATEMENT_DIGEST('SELECT @@GLOBAL.`validate_password.policy`'), STATEMENT_DIGEST('SELECT @@GLOBAL."validate_password.policy"') != STATEMENT_DIGEST('SELECT @@GLOBAL.validate_password.policy');
+SET sql_mode = @saved_sql_mode;

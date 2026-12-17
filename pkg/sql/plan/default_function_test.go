@@ -23,6 +23,8 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/stretchr/testify/require"
@@ -923,4 +925,84 @@ func TestDefaultFunctionBindAndPlan(t *testing.T) {
 		_, err = buildSingleStmt(mock, t, "INSERT INTO enum_int_t (id, n) VALUES (5, DEFAULT(wrong_tbl.e) + 0)")
 		require.Error(t, err)
 	})
+}
+
+func TestDefaultFunctionQuotedColumnOriginAndAlterDefault(t *testing.T) {
+	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	for _, tc := range []struct {
+		name       string
+		tableName  string
+		colDDL     string
+		alterCol   string
+		wantOrigin string
+	}{
+		{
+			name:       "space_column",
+			tableName:  "t_def_space_col",
+			colDDL:     "`with space`",
+			alterCol:   "`with space`",
+			wantOrigin: "default(`with space`)",
+		},
+		{
+			name:       "keyword_column",
+			tableName:  "t_def_kw_col",
+			colDDL:     "`select`",
+			alterCol:   "`select`",
+			wantOrigin: "default(`select`)",
+		},
+		{
+			name:       "backtick_column",
+			tableName:  "t_def_bt_col",
+			colDDL:     "`a``b`",
+			alterCol:   "`a``b`",
+			wantOrigin: "default(`a``b`)",
+		},
+		{
+			name:       "dollar_quoted_column",
+			tableName:  "t_def_dollar_col",
+			colDDL:     "`$a$`",
+			alterCol:   "`$a$`",
+			wantOrigin: "default(`$a$`)",
+		},
+		{
+			name:       "ignore_space_func_column",
+			tableName:  "t_def_count_col",
+			colDDL:     "`count`",
+			alterCol:   "`count`",
+			wantOrigin: "default(`count`)",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			createSQL := "CREATE TABLE " + tc.tableName + " (id INT PRIMARY KEY, " + tc.colDDL + " INT DEFAULT 5, g INT GENERATED ALWAYS AS (DEFAULT(" + tc.colDDL + ")) STORED)"
+			registerDefaultFuncTestTable(t, mock, createSQL)
+			td := mock.ctxt.tables[tc.tableName]
+			require.NotNil(t, td)
+			gCol := FindColumn(td.Cols, "g")
+			require.NotNil(t, gCol)
+			require.NotNil(t, gCol.GeneratedCol)
+			require.Equal(t, tc.wantOrigin, gCol.GeneratedCol.OriginString)
+
+			stmt, expr, ok := parseGeneratedColExprWithDefaultFunc(mock.ctxt.GetContext(), gCol.GeneratedCol.OriginString)
+			require.True(t, ok)
+			require.NotNil(t, expr)
+			stmt.Free()
+
+			ignoreSpaceStmt, err := parsers.ParseOneWithSQLMode(mock.ctxt.GetContext(), dialect.MYSQL, "SELECT "+gCol.GeneratedCol.OriginString, 1, "IGNORE_SPACE")
+			require.NoError(t, err)
+			ignoreSpaceStmt.Free()
+
+			alterSQL := "ALTER TABLE " + tc.tableName + " ALTER COLUMN " + tc.alterCol + " SET DEFAULT 6"
+			alterPlan, err := buildSingleStmt(mock, t, alterSQL)
+			require.NoError(t, err, alterSQL)
+			require.NotNil(t, alterPlan)
+			require.Equal(t, planpb.AlterTable_COPY, alterPlan.GetDdl().GetAlterTable().GetAlgorithmType())
+			copyTD := alterPlan.GetDdl().GetAlterTable().GetCopyTableDef()
+			require.NotNil(t, copyTD)
+			copyG := FindColumn(copyTD.Cols, "g")
+			require.NotNil(t, copyG)
+			require.NotNil(t, copyG.GeneratedCol)
+			require.Equal(t, tc.wantOrigin, copyG.GeneratedCol.OriginString)
+			require.Equal(t, int32(6), copyG.GeneratedCol.Expr.GetLit().GetI32Val())
+		})
+	}
 }

@@ -275,3 +275,17 @@ SELECT STATEMENT_DIGEST_TEXT('SELECT 1 || -1');
 ➤ STATEMENT_DIGEST_TEXT(SELECT 1 || -1)[-1,16383,0]  𝄀
 SELECT ? || - ?
 SET sql_mode = @saved_sql_mode;
+SELECT STATEMENT_DIGEST_TEXT('SELECT @@GLOBAL.validate_password.policy'), STATEMENT_DIGEST_TEXT('SELECT @@GLOBAL . validate_password.policy'), STATEMENT_DIGEST_TEXT('SELECT @@GLOBAL.`validate_password.policy`');
+➤ STATEMENT_DIGEST_TEXT(SELECT @@GLOBAL.validate_password.policy)[-1,16383,0]  ¦  STATEMENT_DIGEST_TEXT(SELECT @@GLOBAL . validate_password.policy)[-1,16383,0]  ¦  STATEMENT_DIGEST_TEXT(SELECT @@GLOBAL.`validate_password.policy`)[-1,16383,0]  𝄀
+SELECT @@GLOBAL . `validate_password` . `policy`  ¦  SELECT @@GLOBAL . `validate_password` . `policy`  ¦  SELECT @@GLOBAL . `validate_password.policy`
+SELECT STATEMENT_DIGEST('SELECT @@GLOBAL.validate_password.policy') != STATEMENT_DIGEST('SELECT @@GLOBAL.`validate_password.policy`'), STATEMENT_DIGEST('SELECT @@GLOBAL.validate_password.policy') = STATEMENT_DIGEST('SELECT @@GLOBAL . validate_password.policy');
+➤ STATEMENT_DIGEST(SELECT @@GLOBAL.validate_password.policy) != STATEMENT_DIGEST(SELECT @@GLOBAL.`validate_password.policy`)[-6,8,0]  ¦  STATEMENT_DIGEST(SELECT @@GLOBAL.validate_password.policy) = STATEMENT_DIGEST(SELECT @@GLOBAL . validate_password.policy)[-6,8,0]  𝄀
+1  ¦  1
+SELECT STATEMENT_DIGEST_TEXT('SELECT @@validate_password.policy'), STATEMENT_DIGEST_TEXT('SELECT @@`validate_password.policy`'), STATEMENT_DIGEST('SELECT @@validate_password.policy') != STATEMENT_DIGEST('SELECT @@`validate_password.policy`');
+➤ STATEMENT_DIGEST_TEXT(SELECT @@validate_password.policy)[-1,16383,0]  ¦  STATEMENT_DIGEST_TEXT(SELECT @@`validate_password.policy`)[-1,16383,0]  ¦  STATEMENT_DIGEST(SELECT @@validate_password.policy) != STATEMENT_DIGEST(SELECT @@`validate_password.policy`)[-6,8,0]  𝄀
+SELECT @@`validate_password` . `policy`  ¦  SELECT @@`validate_password.policy`  ¦  1
+SET sql_mode = 'ANSI_QUOTES';
+SELECT STATEMENT_DIGEST_TEXT('SELECT @@GLOBAL."validate_password.policy"'), STATEMENT_DIGEST('SELECT @@GLOBAL."validate_password.policy"') = STATEMENT_DIGEST('SELECT @@GLOBAL.`validate_password.policy`'), STATEMENT_DIGEST('SELECT @@GLOBAL."validate_password.policy"') != STATEMENT_DIGEST('SELECT @@GLOBAL.validate_password.policy');
+➤ STATEMENT_DIGEST_TEXT(SELECT @@GLOBAL."validate_password.policy")[-1,16383,0]  ¦  STATEMENT_DIGEST(SELECT @@GLOBAL."validate_password.policy") = STATEMENT_DIGEST(SELECT @@GLOBAL.`validate_password.policy`)[-6,8,0]  ¦  STATEMENT_DIGEST(SELECT @@GLOBAL."validate_password.policy") != STATEMENT_DIGEST(SELECT @@GLOBAL.validate_password.policy)[-6,8,0]  𝄀
+SELECT @@GLOBAL . `validate_password.policy`  ¦  1  ¦  1
+SET sql_mode = @saved_sql_mode;

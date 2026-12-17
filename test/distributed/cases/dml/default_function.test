@@ -194,3 +194,12 @@ SELECT id, n, n2, str FROM t_def_enum_num ORDER BY id;
 INSERT INTO t_def_enum_num (id, n, n2) VALUES (1, 99, 99) ON DUPLICATE KEY UPDATE n = DEFAULT(e), n2 = DEFAULT(s);
 SELECT id, n, n2, str FROM t_def_enum_num ORDER BY id;
 DROP TABLE t_def_enum_num;
+
+# Generated column with DEFAULT(quoted_col) preserves identifier quoting across ALTER COLUMN SET DEFAULT
+CREATE TABLE t_def_quoted_col (id INT PRIMARY KEY, `with space` INT DEFAULT 5, g INT GENERATED ALWAYS AS (DEFAULT(`with space`)) STORED);
+INSERT INTO t_def_quoted_col (id) VALUES (1);
+SELECT id, `with space`, g FROM t_def_quoted_col ORDER BY id;
+ALTER TABLE t_def_quoted_col ALTER COLUMN `with space` SET DEFAULT 6;
+INSERT INTO t_def_quoted_col (id) VALUES (2);
+SELECT id, `with space`, g FROM t_def_quoted_col ORDER BY id;
+DROP TABLE t_def_quoted_col;

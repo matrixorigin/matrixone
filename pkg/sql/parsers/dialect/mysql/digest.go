@@ -610,6 +610,27 @@ func quoteDigestIdent(ident string) string {
 	return "`" + strings.ReplaceAll(ident, "`", "``") + "`"
 }
 
+func appendSystemVarDigestName(s *digestStorage, varName string) {
+	if len(varName) >= 2 && varName[0] == '`' && varName[len(varName)-1] == '`' {
+		unquotedVar := unquoteBacktickIdent(varName)
+		appendNormalizedDigestToken(s, digestToken{id: ID, text: quoteDigestIdent(unquotedVar), rawText: unquotedVar})
+		return
+	}
+	parts := strings.Split(varName, ".")
+	for i, part := range parts {
+		if s.full {
+			return
+		}
+		if i > 0 {
+			appendNormalizedDigestToken(s, digestToken{id: '.', text: "."})
+			if s.full {
+				return
+			}
+		}
+		appendNormalizedDigestToken(s, digestToken{id: ID, text: quoteDigestIdent(part), rawText: part})
+	}
+}
+
 func unquoteBacktickIdent(ident string) string {
 	if len(ident) >= 2 && ident[0] == '`' && ident[len(ident)-1] == '`' {
 		return strings.ReplaceAll(ident[1:len(ident)-1], "``", "`")
@@ -774,17 +795,18 @@ func appendRawDigestTokens(s *digestStorage, raw []digestToken, flags SQLModeFla
 				if !tok.quoted {
 					if scope, varName, hasDot := strings.Cut(tok.text, "."); hasDot && varName != "" {
 						if scopeTokID, upperScope, ok := systemVarScopeKeyword(scope); ok {
-							unquotedVar := unquoteBacktickIdent(varName)
 							appendNormalizedDigestToken(s, digestToken{id: scopeTokID, text: upperScope})
 							if !s.full {
 								appendNormalizedDigestToken(s, digestToken{id: '.', text: "."})
 							}
 							if !s.full {
-								appendNormalizedDigestToken(s, digestToken{id: ID, text: quoteDigestIdent(unquotedVar), rawText: unquotedVar})
+								appendSystemVarDigestName(s, varName)
 							}
 							break
 						}
 					}
+					appendSystemVarDigestName(s, tok.text)
+					break
 				}
 				appendNormalizedDigestToken(s, digestToken{id: ID, text: quoteDigestIdent(tok.text), rawText: tok.text})
 			}

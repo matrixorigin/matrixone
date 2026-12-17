@@ -1891,9 +1891,30 @@ func (node *DefaultVal) Format(ctx *FmtCtx) {
 	ctx.WriteString("default")
 	if node.Expr != nil {
 		ctx.WriteByte('(')
-		node.Expr.Format(ctx)
+		if !ctx.quoteIdentifier && defaultValNeedsQuotedIdentifier(ctx, node.Expr) {
+			quoted := ctx.quoteIdentifier
+			ctx.quoteIdentifier = true
+			node.Expr.Format(ctx)
+			ctx.quoteIdentifier = quoted
+		} else {
+			node.Expr.Format(ctx)
+		}
 		ctx.WriteByte(')')
 	}
+}
+
+func defaultValNeedsQuotedIdentifier(ctx *FmtCtx, expr Expr) bool {
+	u, ok := expr.(*UnresolvedName)
+	if !ok {
+		return false
+	}
+	for i := 0; i < u.NumParts; i++ {
+		part := u.CStrParts[i].Origin()
+		if !isPlainValueName(part) || isRegisteredKeyword(ctx.dialectType, part) {
+			return true
+		}
+	}
+	return false
 }
 
 // Accept implements NodeChecker interface

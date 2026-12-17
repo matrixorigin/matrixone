@@ -20,6 +20,8 @@ import (
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/stretchr/testify/require"
 )
 
@@ -719,15 +721,34 @@ func TestComputeStatementDigestMySQLCompatibility(t *testing.T) {
 		{sql: "SELECT @@PERSIST_ONLY . max_connections", want: "SELECT @@PERSIST_ONLY . `max_connections`"},
 		{sql: "SET @@GLOBAL. max_digest_length = 1024", want: "SET @@GLOBAL . `max_digest_length` = ?"},
 		{sql: "SET @@GLOBAL . max_digest_length = 1024", want: "SET @@GLOBAL . `max_digest_length` = ?"},
-		{sql: "SELECT @@global.validate_password.policy", want: "SELECT @@GLOBAL . `validate_password.policy`"},
-		{sql: "SELECT @@global . validate_password.policy", want: "SELECT @@GLOBAL . `validate_password.policy`"},
-		{sql: "SELECT @@validate_password.policy", want: "SELECT @@`validate_password.policy`"},
-		{sql: "SET @@global.validate_password.policy = 1", want: "SET @@GLOBAL . `validate_password.policy` = ?"},
+		{sql: "SELECT @@global.validate_password.policy", want: "SELECT @@GLOBAL . `validate_password` . `policy`"},
+		{sql: "SELECT @@global . validate_password.policy", want: "SELECT @@GLOBAL . `validate_password` . `policy`"},
+		{sql: "SELECT @@GLOBAL.`validate_password.policy`", want: "SELECT @@GLOBAL . `validate_password.policy`"},
+		{sql: "SELECT @@validate_password.policy", want: "SELECT @@`validate_password` . `policy`"},
+		{sql: "SELECT @@`validate_password.policy`", want: "SELECT @@`validate_password.policy`"},
+		{sql: "SET @@global.validate_password.policy = 1", want: "SET @@GLOBAL . `validate_password` . `policy` = ?"},
 	} {
 		got, _, err := ComputeStatementDigestText(ctx, tc.sql, "", 1024)
 		require.NoError(t, err, tc.sql)
 		require.Equal(t, tc.want, got, tc.sql)
 	}
+	hDottedScopedUnquoted, _, err := ComputeStatementDigest(ctx, "SELECT @@GLOBAL.validate_password.policy", "", 1024)
+	require.NoError(t, err)
+	hDottedScopedSpaced, _, err := ComputeStatementDigest(ctx, "SELECT @@GLOBAL . validate_password.policy", "", 1024)
+	require.NoError(t, err)
+	hDottedScopedQuoted, _, err := ComputeStatementDigest(ctx, "SELECT @@GLOBAL.`validate_password.policy`", "", 1024)
+	require.NoError(t, err)
+	hDottedScopedANSIQuoted, _, err := ComputeStatementDigest(ctx, `SELECT @@GLOBAL."validate_password.policy"`, "ANSI_QUOTES", 1024)
+	require.NoError(t, err)
+	require.Equal(t, hDottedScopedUnquoted, hDottedScopedSpaced)
+	require.NotEqual(t, hDottedScopedUnquoted, hDottedScopedQuoted)
+	require.Equal(t, hDottedScopedQuoted, hDottedScopedANSIQuoted)
+
+	hDottedBareUnquoted, _, err := ComputeStatementDigest(ctx, "SELECT @@validate_password.policy", "", 1024)
+	require.NoError(t, err)
+	hDottedBareQuoted, _, err := ComputeStatementDigest(ctx, "SELECT @@`validate_password.policy`", "", 1024)
+	require.NoError(t, err)
+	require.NotEqual(t, hDottedBareUnquoted, hDottedBareQuoted)
 	hSysDotSpace1, _, err := ComputeStatementDigest(ctx, "SELECT @@GLOBAL. max_digest_length", "", 1024)
 	require.NoError(t, err)
 	hSysDotSpace2, _, err := ComputeStatementDigest(ctx, "SELECT @@GLOBAL . max_digest_length", "", 1024)
@@ -874,4 +895,25 @@ func TestComputeStatementDigestMySQLCompatibility(t *testing.T) {
 	hDistinctPos, _, err := ComputeStatementDigest(ctx, "SELECT DISTINCT 1", "", 1024)
 	require.NoError(t, err)
 	require.NotEqual(t, hDistinctPos, hDistinctNeg)
+}
+
+func TestDefaultValFormatWithMySQLDialect(t *testing.T) {
+	for _, tc := range []struct {
+		col  string
+		want string
+	}{
+		{col: "a", want: "default(a)"},
+		{col: "id", want: "default(id)"},
+		{col: "$a", want: "default($a)"},
+		{col: "$a$", want: "default(`$a$`)"},
+		{col: "$$", want: "default(`$$`)"},
+		{col: "count", want: "default(`count`)"},
+		{col: "select", want: "default(`select`)"},
+		{col: "with space", want: "default(`with space`)"},
+		{col: "a`b", want: "default(`a``b`)"},
+	} {
+		fmtCtx := tree.NewFmtCtx(dialect.MYSQL)
+		tree.NewDefaultVal(tree.NewUnresolvedColName(tc.col)).Format(fmtCtx)
+		require.Equal(t, tc.want, fmtCtx.String(), tc.col)
+	}
 }

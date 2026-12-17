@@ -51,4 +51,17 @@ func TestDefaultValFormatAcceptAndPredicate(t *testing.T) {
 	visited2, ok2 := withCol.Accept(noopVisitor{})
 	require.True(t, ok2)
 	require.Same(t, withCol, visited2)
+
+	for _, tc := range []struct {
+		name string
+		want string
+	}{
+		{name: "with space", want: "default(`with space`)"},
+		{name: "a`b", want: "default(`a``b`)"},
+		{name: "123abc", want: "default(`123abc`)"},
+	} {
+		c := NewFmtCtx(dialect.MYSQL)
+		NewDefaultVal(NewUnresolvedColName(tc.name)).Format(c)
+		require.Equal(t, tc.want, c.String(), tc.name)
+	}
 }

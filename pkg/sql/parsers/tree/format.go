@@ -17,9 +17,33 @@ package tree
 import (
 	"fmt"
 	"strings"
+	"sync"
 
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 )
+
+var (
+	keywordCheckersMu sync.RWMutex
+	keywordCheckers   = make(map[dialect.DialectType]func(string) bool)
+)
+
+// RegisterKeywordChecker registers a dialect keyword predicate used when
+// formatting identifiers in contexts that must remain re-parseable.
+func RegisterKeywordChecker(dialectType dialect.DialectType, fn func(string) bool) {
+	if fn == nil {
+		return
+	}
+	keywordCheckersMu.Lock()
+	keywordCheckers[dialectType] = fn
+	keywordCheckersMu.Unlock()
+}
+
+func isRegisteredKeyword(dialectType dialect.DialectType, ident string) bool {
+	keywordCheckersMu.RLock()
+	fn := keywordCheckers[dialectType]
+	keywordCheckersMu.RUnlock()
+	return fn != nil && fn(ident)
+}
 
 // FmtCtx contains formatted text of the node.
 type FmtCtx struct {
