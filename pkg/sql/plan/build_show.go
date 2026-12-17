@@ -196,6 +196,9 @@ func buildShowCreateTable(stmt *tree.ShowCreateTable, ctx CompilerContext) (*Pla
 		return nil, err
 	} else if sub != nil {
 		isSubscription = true
+		if sub.QueryDefinition != "" {
+			return nil, moerr.NewNotSupported(ctx.GetContext(), "SHOW CREATE TABLE for a query publication")
+		}
 		if !pubsub.InSubMetaTables(sub, tblName) {
 			return nil, moerr.NewInternalErrorNoCtxf("table %s not found in publication %s", tblName, sub.Name)
 		}
@@ -427,6 +430,9 @@ func buildShowTables(stmt *tree.ShowTables, ctx CompilerContext) (*Plan, error) 
 		return nil, err
 	}
 	if sub != nil {
+		if sub.QueryDefinition != "" {
+			return buildShowQueryPublicationTables(stmt, ctx, sub)
+		}
 		accountId = uint32(sub.AccountId)
 		dbName = sub.DbName
 	}
@@ -524,6 +530,9 @@ func buildShowTableNumber(stmt *tree.ShowTableNumber, ctx CompilerContext) (*Pla
 		return nil, err
 	}
 	if sub != nil {
+		if sub.QueryDefinition != "" {
+			return markQueryPublicationMetadata(returnByRewriteSQL(ctx, "SELECT CAST(1 AS BIGINT) AS "+sqlquote.Ident("Number of tables in "+dbName), plan.DataDefinition_SHOW_TABLES))
+		}
 		accountId = uint32(sub.AccountId)
 		dbName = sub.DbName
 		ctx.SetQueryingSubscription(sub)
@@ -556,6 +565,16 @@ func buildShowColumnNumber(stmt *tree.ShowColumnNumber, ctx CompilerContext) (*P
 	}
 
 	tblName := string(stmt.Table.ToTableName().ObjectName)
+	if sub, err := ctx.GetSubscriptionMeta(dbName, nil); err == nil && sub != nil && sub.QueryDefinition != "" {
+		if !queryPublicationExportMatches(sub.Name, tblName, ctx.GetLowerCaseTableNames()) {
+			return nil, moerr.NewNoSuchTable(ctx.GetContext(), dbName, tblName)
+		}
+		definition, err := pubsub.DecodeQueryPublication(sub.QueryDefinition)
+		if err != nil {
+			return nil, err
+		}
+		return markQueryPublicationMetadata(returnByRewriteSQL(ctx, fmt.Sprintf("SELECT CAST(%d AS BIGINT) AS %s", len(definition.Columns), sqlquote.Ident("Number of columns in "+tblName)), plan.DataDefinition_SHOW_COLUMNS))
+	}
 	obj, tableDef, err := ctx.Resolve(dbName, tblName, nil)
 	if err != nil {
 		return nil, err
@@ -667,6 +686,10 @@ func buildShowColumns(stmt *tree.ShowColumns, ctx CompilerContext) (*Plan, error
 	}
 
 	tblName := string(stmt.Table.ToTableName().ObjectName)
+	if sub, err := ctx.GetSubscriptionMeta(dbName, nil); err == nil && sub != nil && sub.QueryDefinition != "" {
+		return buildShowQueryPublicationColumns(stmt, ctx, sub, tblName)
+	}
+
 	obj, tableDef, err := ctx.Resolve(dbName, tblName, nil)
 	if err != nil {
 		return nil, err
@@ -863,7 +886,7 @@ func showColumnCollationSQL(ctx context.Context, table *TableDef) string {
 	return expr.String()
 }
 
-func buildShowTableStatus(stmt *tree.ShowTableStatus, ctx CompilerContext) (*Plan, error) {
+func buildShowTableStatus(stmt *tree.ShowTableStatus, ctx CompilerContext) (p *Plan, err error) {
 	if stmt.Like != nil && stmt.Where != nil {
 		return nil, moerr.NewSyntaxError(ctx.GetContext(), "like clause and where clause cannot exist at the same time")
 	}
@@ -884,7 +907,12 @@ func buildShowTableStatus(stmt *tree.ShowTableStatus, ctx CompilerContext) (*Pla
 	if err != nil {
 		return nil, err
 	}
-	if sub != nil {
+	logical := sub.GetQueryDefinition() != ""
+	if logical {
+		defer func() { p, err = markQueryPublicationMetadata(p, err) }()
+	}
+
+	if sub != nil && !logical {
 		accountId = uint32(sub.AccountId)
 		dbName = sub.DbName
 	}
@@ -896,13 +924,18 @@ func buildShowTableStatus(stmt *tree.ShowTableStatus, ctx CompilerContext) (*Pla
 	if sub != nil {
 		autoIncrExpr = "0"
 	}
-	projection := showTableStatusProjection(autoIncrExpr, sub != nil && sub.Tables != pubsub.TableAll && sourceID != 0, owners)
+	projection := showTableStatusProjection(autoIncrExpr, !logical && sub != nil && sub.Tables != pubsub.TableAll && sourceID != 0, owners)
 	sql := fmt.Sprintf(`select %s from %s.mo_tables
 		where reldatabase = %s and relkind != '%s' and relname != '%s'
 		and relname not like '%s' and relname != '%s' and (%s)`,
 		projection, MO_CATALOG_DB_NAME, sqlquote.String(dbName), catalog.SystemPartitionRel, catalog.MOAutoIncrTable, catalog.IndexTableNamePrefix+"%", catalog.MO_ACCOUNT_LOCK, accountClause)
 
-	sql += showSubscriptionObjects(sub, sourceID, "")
+	if logical {
+		sql += " and 1=0"
+		sub = nil
+	} else {
+		sql += showSubscriptionObjects(sub, sourceID, "")
+	}
 	return buildShowMetadataQuery(ctx, sql, sub, stmt.Where, stmt.Like, "Name", false)
 }
 
@@ -1382,14 +1415,24 @@ func buildShowProcessList(ctx CompilerContext) (*Plan, error) {
 }
 
 func buildShowCreatePublications(stmt *tree.ShowCreatePublications, ctx CompilerContext) (*Plan, error) {
+	if provider, ok := ctx.(queryPublicationCreateProvider); ok {
+		definition, err := provider.QueryPublicationCreate(stmt.Name)
+		if err != nil {
+			return nil, err
+		}
+		if definition != nil {
+			return buildShowQueryPublicationCreate(ctx, stmt.Name, definition)
+		}
+	}
 	ddlType := plan.DataDefinition_SHOW_TARGET
 	accountId, err := ctx.GetAccountId()
 	if err != nil {
 		return nil, err
 	}
-	sql := fmt.Sprintf("SELECT pub_name AS Publication, concat('CREATE PUBLICATION ', pub_name, ' DATABASE ', database_name, CASE table_list WHEN '*' THEN '' ELSE concat(' TABLE ', table_list) END, ' ACCOUNT ', account_list) AS 'Create Publication' FROM mo_catalog.mo_pubs WHERE account_id = %d AND pub_name='%s';", accountId, stmt.Name)
+	sql := fmt.Sprintf("SELECT pub_name AS Publication, concat('CREATE PUBLICATION ', pub_name, ' DATABASE ', database_name, CASE table_list WHEN '*' THEN '' ELSE concat(' TABLE ', table_list) END, ' ACCOUNT ', account_list) AS 'Create Publication' FROM mo_catalog.mo_pubs WHERE account_id = %d AND pub_name=%s;", accountId, sqlquote.String(stmt.Name))
 	ctx.SetContext(defines.AttachAccountId(ctx.GetContext(), catalog.System_Account))
-	return returnByRewriteSQL(ctx, sql, ddlType)
+	// A missing or TABLE publication can become a QUERY publication with a different result schema.
+	return markQueryPublicationMetadata(returnByRewriteSQL(ctx, sql, ddlType))
 }
 
 func buildShowPublicationCoverage(stmt *tree.ShowPublicationCoverage, ctx CompilerContext) (*Plan, error) {

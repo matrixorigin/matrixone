@@ -20,12 +20,15 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/pubsub"
 	"github.com/matrixorigin/matrixone/pkg/defines"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 )
 
 func accountPublicationsAtTS(ctx context.Context, bh BackgroundExec, accountID uint32, ts int64) ([]*pubsub.PubInfo, error) {
 	sysCtx := defines.AttachAccountId(ctx, catalog.System_Account)
-	query := getAllPubInfoSql + fmt.Sprintf(" {MO_TS = %d} where account_id = %d order by pub_name", ts, accountID)
+	query, err := historicalPublicationProjection(ctx, bh,
+		getAllPubInfoSql+fmt.Sprintf(" {MO_TS = %d} where account_id = %d order by pub_name", ts, accountID), ts)
+	if err != nil {
+		return nil, err
+	}
 	bh.ClearExecResultSet()
 	if err := bh.Exec(sysCtx, query); err != nil {
 		return nil, err
@@ -34,7 +37,16 @@ func accountPublicationsAtTS(ctx context.Context, bh BackgroundExec, accountID u
 	if err != nil {
 		return nil, err
 	}
-	return extractPubInfosFromExecResult(sysCtx, rows)
+	pubs, err := extractPubInfosFromExecResult(sysCtx, rows)
+	if err != nil {
+		return nil, err
+	}
+	for _, pub := range pubs {
+		if pub.InvalidScope {
+			return nil, moerr.NewInvalidInputf(ctx, "cannot restore publication %s with invalid scope", pub.PubName)
+		}
+	}
+	return pubs, nil
 }
 
 // Single-account restore cannot safely transfer historical subscriber bindings
@@ -63,118 +75,122 @@ func checkAccountPublicationRestoreGeneration(
 	return nil
 }
 
-// Before taking database locks, pin the historical explicit grantees to
-// their current account identities. An account recreated under the same
-// name must not receive the old grant. ACCOUNT ALL keeps its dynamic scope.
+// Resolve and pin all historical grants before touching the current publications
+// or acquiring database locks. QUERY and physical grants use one account-ID
+// ordering, including database-wide and account-wide physical grants.
 func prepareAccountPublicationRestore(
 	ctx context.Context, bh BackgroundExec, sourceID, targetID uint32, ts int64,
-) ([]*pubsub.PubInfo, error) {
+) (context.Context, error) {
 	if sourceID != targetID {
-		return nil, nil // Cross-account clones do not copy publication grants.
+		// Cross-account clones do not copy publication grants.
+		return lockQueryPublicationRestoreTarget(ctx, bh, targetID)
 	}
+	if queryPublicationRestoreState(ctx) == nil {
+		ctx = trackQueryPublicationRestore(ctx)
+	}
+	state := queryPublicationRestoreState(ctx)
 	pubs, err := accountPublicationsAtTS(ctx, bh, sourceID, ts)
 	if err != nil {
-		return nil, err
+		return ctx, err
 	}
+	state.ts = ts
+	state.publications = pubs
 	publisherCtx := defines.AttachAccountId(ctx, targetID)
+	recipients := make(map[int32]*pubsub.AccountInfo)
 	if len(pubs) != 0 {
-		_, accounts, err := getAccounts(ctx, bh, false)
+		accountIDs, accounts, err := getAccounts(ctx, bh, false)
 		if err != nil {
-			return nil, err
+			return ctx, err
 		}
 		sysCtx := defines.AttachAccountId(ctx, catalog.System_Account)
-		targets := make(map[int32]*pubsub.AccountInfo)
+		checked := make(map[int32]struct{})
+		allAccounts := false
 		for _, pub := range pubs {
+			publisher := accounts[pub.PubAccountName]
+			if pub.PubAccountId != sourceID || publisher == nil || uint32(publisher.Id) != targetID {
+				return ctx, moerr.NewInternalErrorf(ctx, "cannot restore publication %s: publisher account identity changed", pub.PubName)
+			}
 			if pub.DbName != pubsub.TableAll {
-				// Ordinary CREATE can fall back to a database in another
-				// account. Single-account restore must own the historical source.
 				query := fmt.Sprintf(
 					"select datname from mo_catalog.mo_database {MO_TS = %d} where account_id = %d and dat_id = %d and datname = %s",
 					ts, sourceID, pub.DbId, quoteSQLStringLiteral(pub.DbName),
 				)
 				rows, err := getStringColsListFromTS(publisherCtx, bh, query, sourceID, targetID, 0)
 				if err != nil {
-					return nil, err
+					return ctx, err
 				}
 				if len(rows) != 1 {
-					return nil, moerr.NewInternalErrorf(ctx, "cannot restore publication %s: historical database is outside the account restore", pub.PubName)
+					return ctx, moerr.NewInternalErrorf(ctx, "cannot restore publication %s: historical database is outside the account restore", pub.PubName)
 				}
 			}
-			if strings.ToLower(pub.SubAccountsStr) == pubsub.AccountAll {
+			if pub.IsQuery() {
+				if err := trackRestoredQueryPublicationSources(state, pub); err != nil {
+					return ctx, err
+				}
+			}
+			if strings.EqualFold(pub.SubAccountsStr, pubsub.AccountAll) {
+				allAccounts = true
 				continue
 			}
 			for _, name := range pub.GetSubAccountNames() {
 				account := accounts[name]
 				if account == nil {
-					return nil, moerr.NewInternalErrorf(ctx, "cannot restore publication %s: subscriber account %s no longer exists", pub.PubName, name)
+					return ctx, moerr.NewInternalErrorf(ctx, "cannot restore publication %s: subscriber account %s no longer exists", pub.PubName, name)
 				}
-				if _, locked := targets[account.Id]; locked {
+				if _, ok := checked[account.Id]; ok {
 					continue
 				}
 				query := fmt.Sprintf("select account_id from mo_catalog.mo_account {MO_TS = %d} where account_name = %s", ts, quoteSQLStringLiteral(name))
 				oldID, err := getAccountIdHelper(sysCtx, bh, query, name)
 				if err != nil {
-					return nil, err
+					return ctx, err
 				}
 				if uint32(account.Id) != oldID {
-					return nil, moerr.NewInternalErrorf(ctx, "cannot restore publication %s: subscriber account %s identity changed", pub.PubName, name)
+					return ctx, moerr.NewInternalErrorf(ctx, "cannot restore publication %s: subscriber account %s identity changed", pub.PubName, name)
 				}
-				targets[account.Id] = account
+				checked[account.Id] = struct{}{}
+				recipients[account.Id] = account
 			}
 		}
-		if err := lockPublicationTargetAccounts(ctx, bh, targets, false); err != nil {
-			return nil, err
+		if allAccounts {
+			recipients = accountIDs
 		}
+		delete(recipients, int32(targetID))
 	}
+	if err := lockPublicationAccounts(ctx, bh, recipients, false, &targetID); err != nil {
+		return ctx, err
+	}
+	ctx = defines.WithQueryPublicationPublisherLocks(ctx, map[uint32]struct{}{targetID: {}})
+	state.accountRecipients = recipients
 
-	// Drop publications through the ordinary lifecycle so existing subscriber
-	// databases keep their rows. This also covers DATABASE * publications,
-	// which are not tied to any database dropped by the restore.
+	// Keep existing subscriber databases while replacing the publisher grants,
+	// including DATABASE * publications which survive dropping a database.
+	publisherCtx = defines.AttachAccountId(ctx, targetID)
 	current, err := getPubInfos(publisherCtx, bh, "")
 	if err != nil {
-		return nil, err
+		return ctx, err
 	}
 	for _, pub := range current {
 		if err := dropPublication(publisherCtx, bh, true, pub.PubAccountName, pub.PubName); err != nil {
-			return nil, err
+			return ctx, err
 		}
 	}
-	return pubs, nil
+	return ctx, nil
 }
 
-func publicationStatementForReplay(pub *pubsub.PubInfo) *tree.CreatePublication {
-	// Catalog names are already canonical. Reparsing SQL with a different
-	// lower_case_table_names mode could select a case-distinct private table.
-	// Build the internal AST directly, preserving both names and grants. This
-	// also supports empty account/table lists that CREATE's grammar cannot spell.
-	// The caller carries the separate all-tables bit: an empty AST table list
-	// alone cannot distinguish zero selected tables from an omitted TABLE clause.
-	var tables tree.TableNames
-	if pub.TablesStr != pubsub.TableAll && pub.TablesStr != "" {
-		names := strings.Split(pub.TablesStr, pubsub.Sep)
-		tables = make(tree.TableNames, 0, len(names))
-		for _, name := range names {
-			tables = append(tables, tree.NewTableName(tree.Identifier(name), tree.ObjectNamePrefix{}, nil))
-		}
+// Physical grants may include restored views. Replay these after the views,
+// filtering only tables whose data the account restore deliberately omits.
+func replayAccountPublications(ctx context.Context, sid string, bh BackgroundExec) error {
+	state := queryPublicationRestoreState(ctx)
+	if state == nil {
+		return nil
 	}
-	allAccounts := strings.ToLower(pub.SubAccountsStr) == pubsub.AccountAll
-	var accounts tree.IdentifierList
-	if !allAccounts {
-		for _, name := range pub.GetSubAccountNames() {
-			accounts = append(accounts, tree.Identifier(name))
+	for _, pub := range state.publications {
+		if pub.IsQuery() {
+			continue
 		}
-	}
-	return tree.NewCreatePublication(false, tree.Identifier(pub.PubName), tree.Identifier(pub.DbName), tables,
-		tree.NewAccountsSetOption(allAccounts, accounts, nil, nil), pub.Comment)
-}
-
-// Replay after databases, foreign-key tables, and views have been restored.
-// Only an externally stored table may be omitted by 4.2's single-account
-// restore. Missing ordinary tables must still fail publication validation.
-func replayAccountPublications(ctx context.Context, sid string, bh BackgroundExec, pubs []*pubsub.PubInfo, ts int64) error {
-	for _, pub := range pubs {
 		publisherCtx := defines.AttachAccount(ctx, pub.PubAccountId, pub.Creator, pub.Owner)
-		if err := replayAccountPublication(publisherCtx, sid, bh, pub, ts); err != nil {
+		if err := replayAccountPublication(publisherCtx, sid, bh, pub, state.ts); err != nil {
 			return err
 		}
 	}
@@ -206,5 +222,5 @@ func replayAccountPublication(ctx context.Context, sid string, bh BackgroundExec
 
 	stmt := publicationStatementForReplay(&replay)
 	defer stmt.Free()
-	return createPublicationWithTableSelection(ctx, bh, stmt, allTables, true)
+	return createPublicationWithTableSelection(ctx, bh, stmt, allTables, true, nil)
 }
