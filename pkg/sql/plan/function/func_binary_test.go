@@ -706,6 +706,98 @@ func TestCeilDecimal128Int64ScaleBoundary(t *testing.T) {
 	}
 }
 
+func TestFloorDecimal128Int64ScaleBoundary(t *testing.T) {
+	proc := newMemoryFunctionTestProcess(t)
+	t.Cleanup(func() { proc.Free(); require.Zero(t, proc.Mp().CurrNB()) })
+	decimalType := types.New(types.T_decimal128, 38, 20)
+	positive, err := types.ParseDecimal128("1.00000000000000000001", decimalType.Width, decimalType.Scale)
+	require.NoError(t, err)
+	negative, err := types.ParseDecimal128("-1.00000000000000000001", decimalType.Width, decimalType.Scale)
+	require.NoError(t, err)
+
+	values := []struct {
+		name  string
+		value types.Decimal128
+	}{
+		{name: "positive", value: positive},
+		{name: "negative", value: negative},
+	}
+	for _, value := range values {
+		for _, digits := range []int64{math.MaxInt32, math.MaxInt32 + 1, math.MaxInt32 + 2, 1 << 32} {
+			t.Run(fmt.Sprintf("%s/%d", value.name, digits), func(t *testing.T) {
+				testCase := NewFunctionTestCase(proc,
+					[]FunctionTestInput{
+						NewFunctionTestInput(decimalType, []types.Decimal128{value.value}, []bool{false}),
+						NewFunctionTestConstInput(types.T_int64.ToType(), []int64{digits}, []bool{false}),
+					},
+					NewFunctionTestResult(decimalType, false, []types.Decimal128{value.value}, []bool{false}),
+					FloorDecimal128)
+				succeeded, info := testCase.RunAndFree()
+				require.True(t, succeeded, info)
+			})
+		}
+	}
+
+	t.Run("null", func(t *testing.T) {
+		testCase := NewFunctionTestCase(proc,
+			[]FunctionTestInput{
+				NewFunctionTestInput(decimalType, []types.Decimal128{positive}, []bool{true}),
+				NewFunctionTestConstInput(types.T_int64.ToType(), []int64{math.MaxInt32 + 1}, []bool{false}),
+			},
+			NewFunctionTestResult(decimalType, false, []types.Decimal128{positive}, []bool{true}),
+			FloorDecimal128)
+		succeeded, info := testCase.RunAndFree()
+		require.True(t, succeeded, info)
+	})
+
+	for _, tc := range []struct {
+		name  string
+		value types.Decimal128
+		want  string
+	}{
+		{name: "positive/-17", value: positive, want: "0.00000000000000000000"},
+		{name: "negative/-17", value: negative, want: "-100000000000000000.00000000000000000000"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			want, err := types.ParseDecimal128(tc.want, decimalType.Width, decimalType.Scale)
+			require.NoError(t, err)
+			testCase := NewFunctionTestCase(proc,
+				[]FunctionTestInput{
+					NewFunctionTestInput(decimalType, []types.Decimal128{tc.value}, []bool{false}),
+					NewFunctionTestConstInput(types.T_int64.ToType(), []int64{-17}, []bool{false}),
+				},
+				NewFunctionTestResult(decimalType, false, []types.Decimal128{want}, []bool{false}),
+				FloorDecimal128)
+			succeeded, info := testCase.RunAndFree()
+			require.True(t, succeeded, info)
+		})
+	}
+
+	for _, digits := range []int64{-18, -2147483649} {
+		t.Run(fmt.Sprintf("overflow/%d", digits), func(t *testing.T) {
+			testCase := NewFunctionTestCase(proc,
+				[]FunctionTestInput{
+					NewFunctionTestInput(decimalType, []types.Decimal128{positive}, []bool{false}),
+					NewFunctionTestConstInput(types.T_int64.ToType(), []int64{digits}, []bool{false}),
+				},
+				NewFunctionTestResult(decimalType, true, nil, nil),
+				FloorDecimal128)
+			defer testCase.Free()
+			require.NoError(t, testCase.result.PreExtendAndReset(testCase.fnLength))
+			var err error
+			var failure any
+			func() {
+				defer func() { failure = recover() }()
+				err = FloorDecimal128(testCase.parameters, testCase.result, proc, testCase.fnLength)
+			}()
+			require.Nil(t, failure)
+			require.Error(t, err)
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrOutOfRange), err)
+			require.Contains(t, err.Error(), fmt.Sprintf("floor(decimal128(38,20),%d)", digits), err)
+		})
+	}
+}
+
 func TestCeilFloorDecimal128Int64Boundaries(t *testing.T) {
 	proc := newMemoryFunctionTestProcess(t)
 	t.Cleanup(func() { proc.Free(); require.Zero(t, proc.Mp().CurrNB()) })
