@@ -1027,6 +1027,7 @@ var (
 		icebergsql.TablePublishJobs:     0,
 		icebergsql.TableOrphanFiles:     0,
 		icebergsql.TableMaintenanceJobs: 0,
+		catalog.HiveCatalogs:            0,
 		mongodb.TableConnections:        0,
 		mongodb.TableMappings:           0,
 	}
@@ -1093,6 +1094,7 @@ var (
 		icebergsql.PublishJobsDDL,
 		icebergsql.OrphanFilesDDL,
 		icebergsql.MaintenanceJobsDDL,
+		catalog.HiveCatalogsDDL,
 		mongodb.ConnectionsDDL,
 		mongodb.MappingsDDL,
 	}
@@ -1128,6 +1130,7 @@ var (
 		"mo_iceberg_principal_map",
 		"mo_iceberg_catalogs",
 		"mo_mongodb_tables",
+		catalog.HiveCatalogs,
 		"mo_mongodb_connections",
 	}
 	dropIntegrationCatalogSQL       = dropTenantCatalogTables(dropIntegrationTables...)
@@ -6962,7 +6965,7 @@ func determinePrivilegeSetOfStatement(stmt tree.Statement) *privilege {
 		dbName = string(st.Name)
 		writeDatabaseTargets = append(writeDatabaseTargets, string(st.Name))
 	case *tree.CreateIcebergCatalog, *tree.AlterIcebergCatalog, *tree.DropIcebergCatalog,
-		*tree.CreateMongoDBConnection, *tree.AlterMongoDBConnection, *tree.DropMongoDBConnection:
+		*tree.CreateHiveCatalog, *tree.DropHiveCatalog, *tree.CreateMongoDBConnection, *tree.AlterMongoDBConnection, *tree.DropMongoDBConnection:
 		objType = objectTypeNone
 		kind = privilegeKindSpecial
 		special = specialTagAdmin
@@ -7253,7 +7256,7 @@ func determinePrivilegeSetOfStatement(stmt tree.Statement) *privilege {
 		kind = privilegeKindNone
 		canExecInRestricted = true
 	case *tree.ShowIcebergCatalogs, *tree.ShowIcebergNamespaces, *tree.ShowIcebergTables,
-		*tree.ShowMongoDBConnections:
+		*tree.ShowHiveMetadata, *tree.ShowMongoDBConnections:
 		objType = objectTypeNone
 		kind = privilegeKindSpecial
 		special = specialTagAdmin
@@ -11452,8 +11455,8 @@ func authenticateUserCanExecuteStatementWithObjectTypeNone(ctx context.Context, 
 			*tree.ShowIcebergCatalogs, *tree.ShowIcebergNamespaces, *tree.ShowIcebergTables:
 			yes, err := checkIcebergCatalogPrivilege()
 			return yes, stats, err
-		case *tree.CreateMongoDBConnection, *tree.AlterMongoDBConnection, *tree.DropMongoDBConnection,
-			*tree.ShowMongoDBConnections:
+		case *tree.CreateHiveCatalog, *tree.DropHiveCatalog, *tree.CreateMongoDBConnection, *tree.AlterMongoDBConnection, *tree.DropMongoDBConnection,
+			*tree.ShowHiveMetadata, *tree.ShowMongoDBConnections:
 			return tenant.IsAdminRole(), stats, nil
 		}
 	}

@@ -208,3 +208,64 @@ esac
 		})
 	}
 }
+
+func TestEmbedRaceJobsKeepFixtureGroupsAndCoverage(t *testing.T) {
+	t.Parallel()
+	script := `source ./run_ut.sh UT
+function logger() { :; }
+package=github.com/matrixorigin/matrixone/pkg/embed
+binary="$CASE_DIR/embed.test"
+touch "$binary" "$CASE_DIR/embed.norace.test"
+chmod +x "$binary" "$CASE_DIR/embed.norace.test"
+UT_EMBEDDED_RACE_SCOPE=racy
+UT_RACE_COST_PROFILE="$CASE_DIR/profile"
+classified=(TestSingle1 TestSingle2 TestDual TestA TestB TestC TestUnknown)
+function list_racy_test_roots() {
+    printf 'embed\t%s\n' "${classified[@]}"
+}
+for mode in split missing invalid sparse whole; do
+    printf '%s\tTestSingle1\t5000\tsingle-cn\n%s\tTestSingle2\t5000\tsingle-cn\n%s\tTestDual\t10000\tdual-cn\n' "$package" "$package" "$package" > "$UT_RACE_COST_PROFILE"
+    if [[ "$mode" != sparse ]]; then
+        for name in TestA TestB TestC; do printf '%s\t%s\t10000\n' "$package" "$name" >> "$UT_RACE_COST_PROFILE"; done
+    fi
+    race_packages=("$package" "$package")
+    race_dirs=(embed embed)
+    race_binaries=("$binary" "$binary")
+    race_patterns=('^(TestSingle1|TestSingle2|TestA|TestB|TestOther)$' '^(TestC|TestDual|TestUnknown)$')
+    race_deadlines=(71 71)
+    race_costs=(30000 30000)
+    race_skips=()
+    case "$mode" in
+        missing) rm "$UT_RACE_COST_PROFILE" ;;
+        invalid) printf '%s\tTestA\tbad\n' "$package" >> "$UT_RACE_COST_PROFILE" ;;
+        whole) race_patterns[0]='.*'; race_patterns[1]='^$' ;;
+    esac
+    split_pooled_jobs_by_race_need || exit 90
+    expected=3
+    [[ "$mode" != split ]] || expected=7
+    [[ ${#race_patterns[@]} == "$expected" ]] || { echo "$mode $expected ${race_patterns[*]}"; exit 91; }
+    for root in "${classified[@]}" TestOther; do
+        hits=0
+        for i in "${!race_patterns[@]}"; do
+            [[ "$root" =~ ${race_patterns[i]} ]] || continue
+            [[ -z "${race_skips[i]}" || ! "$root" =~ ${race_skips[i]} ]] || continue
+            hits=$((hits+1))
+            [[ "${race_deadlines[i]}" == 71 && "${race_dirs[i]}" == embed && "${race_packages[i]}" == "$package" ]] || exit 92
+            if [[ "$root" == TestOther ]]; then
+                [[ "${race_binaries[i]}" == "$CASE_DIR/embed.norace.test" ]] || exit 93
+            else
+                [[ "${race_binaries[i]}" == "$binary" ]] || exit 94
+            fi
+        done
+        [[ "$hits" == 1 ]] || { echo "$mode $root ran $hits times"; exit 95; }
+    done
+    if [[ "$mode" == split ]]; then
+        [[ TestSingle1 =~ ${race_patterns[2]} && TestSingle2 =~ ${race_patterns[2]} && TestDual =~ ${race_patterns[3]} ]] || exit 96
+        [[ "${race_costs[*]:2}" == "21000 20000 20000 20000 20000" ]] || exit 97
+    fi
+done
+`
+	if out, err := scheduleHarness(t, script); err != nil {
+		t.Fatalf("embed race jobs: %v\n%s", err, out)
+	}
+}
