@@ -779,6 +779,23 @@ func TestCompileRunSequenceRetryCallerCancelMidConversionDecision(t *testing.T) 
 // closes the episode. Scripted conflicts then force fresh admission,
 // and gen 2 drains from the recorded state.
 func TestCompileRunSequenceRetryResolutionClosesAndReadmits(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		delay time.Duration
+	}{
+		{"immediate", 0},
+		{"before_expiry", crWindow - time.Nanosecond},
+		{"at_expiry", crWindow},
+		{"after_expiry", crWindow + time.Nanosecond},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			checkSequenceRetryReadmission(t, tc.delay)
+		})
+	}
+}
+
+func checkSequenceRetryReadmission(t *testing.T, delay time.Duration) {
+	t.Helper()
 	f := newCrFixture(t, "select nextval('seqa')")
 	f.exec.failAlloc(crSeqA, 0, 1)
 	f.sink.beforeGen[1] = func() {
@@ -795,9 +812,15 @@ func TestCompileRunSequenceRetryResolutionClosesAndReadmits(t *testing.T) {
 	var plain, locks int
 	var lockResults []bool
 	var readmitted bool
+	var remaining time.Duration
 	f.sink.beforeGen[2] = func() {
 		plain, locks, _, lockResults = f.exec.counts()
 		readmitted = f.state.HasWatch(crWatchA)
+		// No virtual time passes between admission and BeginAttempt.
+		// Measure the budget before advancing to the requested boundary.
+		deadline, _ := f.state.RetryDeadline()
+		remaining = time.Until(deadline)
+		time.Sleep(delay)
 	}
 
 	runErr := f.runInBubble(t)
@@ -806,10 +829,23 @@ func TestCompileRunSequenceRetryResolutionClosesAndReadmits(t *testing.T) {
 	require.Equal(t, "2", f.proc.GetSessionInfo().SeqAddValues[crRelA],
 		"the row never advanced: the final allocation continues from the recorded state")
 	require.True(t, readmitted, "gen 2 starts with a fresh watch for seqa")
+	require.Equal(t, crWindow, remaining, "re-admission grants a full retry window")
 	require.Equal(t, 3, plain,
 		"admission sample, decision tuple probe, and the FRESH episode's new baseline sample")
 	require.Equal(t, 1, locks)
 	require.Equal(t, []bool{true}, lockResults, "acquirable: the contention is verifiably resolved")
+	// At expiry the unchanged baseline requires one more tuple and lock
+	// probe. A watch without a saved baseline would skip the lock probe.
+	finalPlain, finalLocks, _, finalResults := f.exec.counts()
+	if delay >= crWindow {
+		require.Equal(t, 4, finalPlain)
+		require.Equal(t, 2, finalLocks)
+		require.Equal(t, []bool{true, true}, finalResults)
+	} else {
+		require.Equal(t, plain, finalPlain)
+		require.Equal(t, locks, finalLocks)
+		require.Equal(t, lockResults, finalResults)
+	}
 	deadlines := f.distinctDeadlines()
 	require.GreaterOrEqual(t, len(deadlines), 2,
 		"closure and fresh re-admission are observable as two distinct windows")
