@@ -31,10 +31,24 @@ rollback;
 -- @session:id=2&user=sys:index_txn_granted_user:index_txn_granted&password=123456
 create index allowed on index_transaction_auth.existing_table(payload);
 drop index allowed on index_transaction_auth.existing_table;
+
+-- Reuse the same prepared statement across privilege changes by the administrator.
+prepare add_payload from 'create index prepared_payload on index_transaction_auth.existing_table(payload)';
+-- @session
+
+revoke index on table index_transaction_auth.existing_table from index_txn_granted;
+-- @session:id=2&user=sys:index_txn_granted_user:index_txn_granted&password=123456
+execute add_payload;
+-- @session
+
+grant index on table index_transaction_auth.existing_table to index_txn_granted;
+-- @session:id=2&user=sys:index_txn_granted_user:index_txn_granted&password=123456
+execute add_payload;
+deallocate prepare add_payload;
 -- @session
 
 select table_name, index_name, index_type from information_schema.statistics
-where table_schema = 'index_transaction_auth' and index_name in ('ft_payload', 'discard_payload', 'keep_payload', 'allowed')
+where table_schema = 'index_transaction_auth' and index_name in ('ft_payload', 'discard_payload', 'keep_payload', 'allowed', 'prepared_payload')
 order by table_name, index_name;
 select count(*) from information_schema.tables
 where table_schema = 'index_transaction_auth' and table_name = 'rolled_back';

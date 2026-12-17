@@ -196,7 +196,9 @@ func constructCreateTableSQLWithFormat(
 			typeStr = strings.ToLower(typeStr)
 		}
 		fmt.Fprintf(buf, "  %s %s", sqlquote.Ident(colNameOrigin), typeStr)
-		buf.WriteString(ColumnCharsetClause(&col.Typ))
+		if !legacySchemaHash {
+			buf.WriteString(ColumnCharsetClause(&col.Typ))
+		}
 
 		//-------------------------------------------------------------------------------------------------------------
 		if col.GeneratedCol != nil && col.GeneratedCol.Expr != nil {
