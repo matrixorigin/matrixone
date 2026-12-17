@@ -90,7 +90,7 @@ func RunWithPanicRecovery(ctx context.Context, work func() error) (err error) {
 
 func catchPanic(ctx context.Context, errPtr *error) {
 	if e := recover(); e != nil {
-		*errPtr = moerr.ConvertPanicError(ctx, e)
+		*errPtr = moerr.ConvertPanic(ctx, e)
 		logutil.Errorf("panic in pipeline: %v", *errPtr)
 	}
 }

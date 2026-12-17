@@ -34,6 +34,8 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// The test code is sequential, but it runs INTERSECT ALL with parallel operators in the server.
+// ut:race
 func TestIntersectAllParallelMultiplicity(t *testing.T) {
 	embed.RunBaseClusterTests(t, func(c embed.Cluster) {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)

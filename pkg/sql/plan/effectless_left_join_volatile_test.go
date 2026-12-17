@@ -44,7 +44,8 @@ func makeEffectlessLeftJoinWithPredicate(predicate *planpb.Expr) *QueryBuilder {
 	}}}
 }
 
-func TestEffectlessLeftJoinRetainsVolatileOnPredicate(t *testing.T) {
+func effectlessLeftJoinSequencePredicate(t *testing.T) *planpb.Expr {
+	t.Helper()
 	nextval, err := BindFuncExprImplByPlanExpr(context.Background(), "nextval", []*planpb.Expr{
 		effectlessLeftJoinStringLiteral("s_bug"),
 		effectlessLeftJoinStringLiteral("test"),
@@ -57,9 +58,60 @@ func TestEffectlessLeftJoinRetainsVolatileOnPredicate(t *testing.T) {
 		effectlessLeftJoinStringLiteral("1"),
 	})
 	require.NoError(t, err)
-	builder := makeEffectlessLeftJoinWithPredicate(predicate)
+	return predicate
+}
+
+func TestEffectlessLeftJoinRetainsVolatileOnPredicate(t *testing.T) {
+	builder := makeEffectlessLeftJoinWithPredicate(effectlessLeftJoinSequencePredicate(t))
 	root := builder.removeEffectlessLeftJoins(2, make(map[int32]int))
 	require.Equal(t, int32(2), root, "an effectful ON predicate must keep the join that evaluates it")
+}
+
+func TestEffectlessLeftJoinRightSubtree(t *testing.T) {
+	volatile := effectlessLeftJoinSequencePredicate(t)
+	stable, err := BindFuncExprImplByPlanExpr(context.Background(), ">", []*planpb.Expr{
+		GetColExpr(types.T_int32.ToType().PlanType(), 2, 0), makePlan2Int32ConstExprWithType(0),
+	})
+	require.NoError(t, err)
+	subquery := &planpb.Expr{Expr: &planpb.Expr_Sub{Sub: &planpb.SubqueryRef{Typ: planpb.SubqueryRef_EXISTS}}}
+	for _, tc := range []struct {
+		name     string
+		filters  []*planpb.Expr
+		project  []*planpb.Expr
+		wantRoot int32
+	}{
+		{name: "scan filter", filters: []*planpb.Expr{volatile}, wantRoot: 2},
+		{name: "later filter", filters: []*planpb.Expr{stable, volatile}, wantRoot: 2},
+		{name: "projection", project: []*planpb.Expr{volatile}, wantRoot: 2},
+		{name: "subquery", filters: []*planpb.Expr{subquery}, wantRoot: 2},
+		{name: "deterministic filter", filters: []*planpb.Expr{stable}, wantRoot: 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			builder := makeEffectlessLeftJoinWithPredicate(makeRedundantJoinCondEquality(t, 1, 2))
+			right := builder.qry.Nodes[1]
+			right.FilterList = tc.filters
+			right.ProjectList = tc.project
+			require.Equal(t, tc.wantRoot, builder.removeEffectlessLeftJoins(2, make(map[int32]int)))
+		})
+	}
+}
+
+func TestEffectlessLeftJoinChecksOnlyDiscardedBranch(t *testing.T) {
+	builder := makeEffectlessLeftJoinWithPredicate(makeRedundantJoinCondEquality(t, 1, 2))
+	builder.qry.Nodes = append(builder.qry.Nodes,
+		&planpb.Node{NodeId: 3, NodeType: planpb.Node_TABLE_SCAN, BindingTags: []int32{3}},
+		&planpb.Node{NodeId: 4, NodeType: planpb.Node_JOIN, JoinType: planpb.Node_INNER,
+			Children: []int32{1, 3}, OnList: []*planpb.Expr{makeRedundantJoinCondEquality(t, 2, 3)}},
+	)
+	nodes := builder.qry.Nodes
+	nodes[2].Children[1] = 4
+	filter := []*planpb.Expr{effectlessLeftJoinSequencePredicate(t)}
+	nodes[3].FilterList = filter
+	require.Equal(t, int32(2), builder.removeEffectlessLeftJoins(2, make(map[int32]int)))
+
+	nodes[3].FilterList = nil
+	nodes[0].FilterList = filter
+	require.Equal(t, int32(0), builder.removeEffectlessLeftJoins(2, make(map[int32]int)))
 }
 
 func TestEffectlessLeftJoinStillRemovesDeterministicPredicate(t *testing.T) {
