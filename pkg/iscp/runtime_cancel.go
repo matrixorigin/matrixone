@@ -384,35 +384,38 @@ func (exec *ISCPTaskExecutor) UnregisterRunningConsumer(h *RunningJobConsumer) {
 	close(h.done)
 }
 
-func (exec *ISCPTaskExecutor) filterFencedIteration(iter *IterationContext) *IterationContext {
-	if exec == nil || iter == nil || len(iter.jobNames) == 0 {
+// Admission reserves an LSN in the scheduler before the worker sees a job.
+// A queued job fenced by DDL has never written that reservation to storage.
+func (exec *ISCPTaskExecutor) skipFencedJobs(iter *IterationContext) *IterationContext {
+	if exec == nil || iter == nil {
 		return iter
 	}
-	keepJobNames := make([]string, 0, len(iter.jobNames))
-	keepJobIDs := make([]uint64, 0, len(iter.jobIDs))
-	keepLSN := make([]uint64, 0, len(iter.lsn))
-	for i, jobName := range iter.jobNames {
-		key := NewJobRuntimeKey(iter.accountID, iter.tableID, jobName, iter.jobIDs[i])
-		if exec.IsJobFenced(key) {
-			continue
+	var kept []int
+	for i, name := range iter.jobNames {
+		if exec.IsJobFenced(NewJobRuntimeKey(iter.accountID, iter.tableID, name, iter.jobIDs[i])) {
+			// Worker admission reserves the LSN before this check. Defer its
+			// release until the DDL outcome is known.
+			exec.deferFencedJobRepair(iter, i)
+		} else {
+			kept = append(kept, i)
 		}
-		keepJobNames = append(keepJobNames, jobName)
-		keepJobIDs = append(keepJobIDs, iter.jobIDs[i])
-		keepLSN = append(keepLSN, iter.lsn[i])
 	}
-	if len(keepJobNames) == 0 {
+	return iter.retainJobs(kept)
+}
+
+func (iter *IterationContext) retainJobs(kept []int) *IterationContext {
+	if len(kept) == len(iter.jobNames) {
+		return iter
+	}
+	if len(kept) == 0 {
 		return nil
 	}
-	if len(keepJobNames) == len(iter.jobNames) {
-		return iter
+	out := *iter
+	out.jobNames, out.jobIDs, out.lsn = nil, nil, nil
+	for _, i := range kept {
+		out.jobNames = append(out.jobNames, iter.jobNames[i])
+		out.jobIDs = append(out.jobIDs, iter.jobIDs[i])
+		out.lsn = append(out.lsn, iter.lsn[i])
 	}
-	return &IterationContext{
-		accountID: iter.accountID,
-		tableID:   iter.tableID,
-		jobNames:  keepJobNames,
-		jobIDs:    keepJobIDs,
-		lsn:       keepLSN,
-		fromTS:    iter.fromTS,
-		toTS:      iter.toTS,
-	}
+	return &out
 }

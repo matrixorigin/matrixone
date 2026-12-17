@@ -293,12 +293,13 @@ const (
 	CDCUpdateMOISCPLogSqlTemplate = `UPDATE mo_catalog.mo_iscp_log SET ` +
 		`job_state = %d,` +
 		`watermark = '%s',` +
-		`job_status = '%s'` +
+		`job_status = %s ` +
 		`WHERE` +
 		` account_id = %d ` +
 		`AND table_id = %d ` +
-		`AND job_name = '%s'` +
+		`AND job_name = %s ` +
 		`AND job_id = %d ` +
+		`AND drop_at IS NULL ` +
 		`AND job_state != 4 ` +
 		`AND  JSON_EXTRACT(job_status, '$.LSN') = '%d'`
 	CDCUpdateMOISCPLogJobSpecSqlTemplate = `UPDATE mo_catalog.mo_iscp_log SET ` +
@@ -1002,10 +1003,10 @@ func (b cdcSQLBuilder) ISCPLogUpdateResultSQL(
 		CDCSQLTemplates[CDCUpdateMOISCPLogSqlTemplate_Idx].SQL,
 		jobState,
 		newWatermark.ToString(),
-		jobStatus,
+		sqlquote.String(jobStatus),
 		accountID,
 		tableID,
-		jobName,
+		sqlquote.String(jobName),
 		jobID,
 		expectPrevLSN,
 	)

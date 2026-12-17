@@ -43,17 +43,18 @@ type IndexEntry struct {
 
 /* IndexConsumer */
 type IndexConsumer struct {
-	cnUUID       string
-	cnEngine     engine.Engine
-	cnTxnClient  client.TxnClient
-	jobID        JobID
-	info         *ConsumerInfo
-	tableDef     *plan.TableDef
-	sqlWriter    IndexSqlWriter
-	rowdata      []any
-	rowdelete    []any
-	sqlBufSendCh chan []byte
-	algo         string
+	cnUUID             string
+	cnEngine           engine.Engine
+	cnTxnClient        client.TxnClient
+	jobID              JobID
+	info               *ConsumerInfo
+	tableDef           *plan.TableDef
+	sqlWriter          IndexSqlWriter
+	rowdata            []any
+	rowdelete          []any
+	sqlBufSendCh       chan []byte
+	algo               string
+	fulltext2OutputIDs [2]uint64
 }
 
 var _ Consumer = new(IndexConsumer)

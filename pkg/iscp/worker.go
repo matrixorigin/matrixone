@@ -16,6 +16,7 @@ package iscp
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -55,6 +56,7 @@ type worker struct {
 	ctx         context.Context
 	closed      atomic.Bool
 	stopOnce    sync.Once
+	recoverOnce sync.Once
 	admissions  workerAdmissionGate
 }
 
@@ -146,15 +148,16 @@ func (w *worker) Submit(iteration *IterationContext) error {
 }
 
 func (w *worker) onItem(iterCtx *IterationContext) {
-	iterCtx = w.exec.filterFencedIteration(iterCtx)
 	if iterCtx == nil {
 		return
 	}
+	var recoveryErr error
+	ctx := w.exec.withIterationLease(w.ctx)
 	err := retry(
-		w.ctx,
+		ctx,
 		func() error {
 			err := ExecuteIterationWithRuntime(
-				w.ctx,
+				ctx,
 				w.exec,
 				w.cnUUID,
 				w.cnEngine,
@@ -170,53 +173,28 @@ func (w *worker) onItem(iterCtx *IterationContext) {
 					zap.Error(err),
 				)
 			}
+			if errors.Is(err, errIterationNeedsRecovery) {
+				recoveryErr = err
+				return nil
+			}
 			return err
 		},
 		SubmitRetryTimes,
 		DefaultRetryInterval,
 		SubmitRetryDuration,
 	)
-	if err != nil {
-		statuses := make([]*JobStatus, len(iterCtx.jobNames))
-		for i := range statuses {
-			statuses[i] = &JobStatus{
-				ErrorMsg: err.Error(),
-			}
-		}
-		preLSN := make([]uint64, len(iterCtx.lsn))
-		for i := range iterCtx.lsn {
-			preLSN[i] = iterCtx.lsn[i] - 1
-		}
-		err = retry(
-			w.ctx,
-			func() error {
-				return FlushJobStatusOnIterationState(
-					w.ctx,
-					w.cnUUID,
-					w.cnEngine,
-					w.cnTxnClient,
-					iterCtx.accountID,
-					iterCtx.tableID,
-					iterCtx.jobNames,
-					iterCtx.jobIDs,
-					iterCtx.lsn,
-					statuses,
-					iterCtx.fromTS,
-					ISCPJobState_Completed,
-					preLSN,
-				)
-			},
-			SubmitRetryTimes,
-			DefaultRetryInterval,
-			SubmitRetryDuration,
-		)
-		if err != nil {
-			logutil.Error(
-				"ISCP-Task workerflush job status failed",
-				zap.Error(err),
-			)
-		}
+	if ctx.Err() == nil && (recoveryErr != nil || err != nil) {
+		// Keep durable job state authoritative. An invented terminal status
+		// here could reset initialization or replace a committed cursor.
+		w.requestRecovery()
 	}
+}
+
+func (w *worker) requestRecovery() {
+	w.recoverOnce.Do(func() {
+		w.cancel()
+		go w.exec.recoverWorker(w)
+	})
 }
 
 func (w *worker) Stop() {
