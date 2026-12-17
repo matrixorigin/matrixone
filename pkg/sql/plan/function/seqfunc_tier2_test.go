@@ -763,6 +763,47 @@ func TestSequenceCallerLockBudgetSurvivesRCRefresh(t *testing.T) {
 	require.Empty(t, f.proc.GetSessionInfo().SeqRetry.ConsumePendings())
 }
 
+func TestSequenceGenerationChangeRequestsStatementRetry(t *testing.T) {
+	for _, route := range []string{"nextval", "setval", "expired"} {
+		t.Run(route, func(t *testing.T) {
+			f := newSeqRouteFixture(t, 7, newSeqMetadataState(3, 1, 100, 3, 1, false, true))
+			f.expectDifferentRelation(0)
+			expectTier2Envelope(f, true, false, txn.TxnIsolation_RC)
+			state := process.NewSequenceRetryState()
+			f.proc.GetSessionInfo().SeqRetry = state
+			f.proc.Base.IsFrontend = true
+			start := time.Now()
+			if route == "expired" {
+				start = start.Add(-2 * time.Minute)
+			}
+			f.exec.inspectTxnCtx = func(ctx context.Context) {
+				process.SequenceLockDeadline(ctx, start, time.Minute)
+			}
+			var err error
+			if route == "setval" {
+				_, err = setvalRow(f.proc, "60", true)
+			} else {
+				_, err = nextvalRow(f.proc)
+			}
+			require.Equal(t, 1, f.exec.attempts)
+			require.Zero(t, f.state.selectCount())
+			require.Zero(t, f.exec.execs)
+			require.Empty(t, f.proc.GetSessionInfo().SeqAddValues)
+			items := state.ConsumePendings()
+			if route == "expired" {
+				require.True(t, moerr.IsMoErrCode(err, moerr.ErrLockWaitTimeout), "%v", err)
+				require.Empty(t, items)
+				return
+			}
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetry), "%v", err)
+			require.Len(t, items, 1)
+			require.Equal(t, tier2WatchIdentity(f), items[0].Identity)
+			require.Equal(t, start.Add(time.Minute).UnixNano(), items[0].Pending.LockDeadline)
+			require.True(t, seqHasMoErrCode(items[0].Pending.Cause, moerr.ErrLockTableBindChanged))
+		})
+	}
+}
+
 func TestSequenceCallerLockBudgetAcrossStatementRetry(t *testing.T) {
 	f := newSeqRouteFixture(t, 7, newSeqMetadataState(1, 1, 100, 1, 1, false, false))
 	f.expectCommittedRoute()
@@ -783,6 +824,8 @@ func TestSequenceCallerLockBudgetAcrossStatementRetry(t *testing.T) {
 	}
 	_, err := nextvalRow(f.proc)
 	require.True(t, moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetry), "%v", err)
+	// A generic binding conflict does not prove the relation was replaced.
+	require.Equal(t, seqAutonomousMaxAttempts, f.exec.attempts)
 	items := state.ConsumePendings()
 	require.Len(t, items, 1)
 	require.Equal(t, deadline, items[0].Pending.LockDeadline)

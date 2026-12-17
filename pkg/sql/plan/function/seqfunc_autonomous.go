@@ -55,6 +55,12 @@ import (
 // transaction-local and falls through to the local route.
 var errSeqLocalGeneration = moerr.NewInternalErrorNoCtx("sequence: generation is transaction-local")
 
+// Only an observed relation ID mismatch proves that retrying with the
+// captured wantRel is futile. Ordinary binding errors can clear in place.
+type seqStaleGenerationError struct{ error }
+
+func (e *seqStaleGenerationError) Unwrap() error { return e.error }
+
 const (
 	// 8 attempts drained the observed worst case (2-CN, 16-client control);
 	// each backoff step stays in the documented 25/50/100 ms window.
@@ -457,6 +463,13 @@ func execSeqAutonomous(proc *process.Process, env *seqExecEnv, db, tblname strin
 			return err
 		}
 		lastErr = err
+		// Let the statement resolve the new identity before backoff consumes
+		// the remaining lock wait. Keep the common timeout and admission gates
+		// below, including the original deadline and publication check.
+		if _, stale := errors.AsType[*seqStaleGenerationError](err); stale && env.tier2Eligible && seqCanRetryStatement(proc) {
+			cancel()
+			break
+		}
 		attempt++
 		backoff := seqAutonomousBackoffStepDur(attempt) + time.Duration(rand.Int63n(int64(seqAutonomousBackoff)))
 		if lockDeadline > 0 {
@@ -542,6 +555,24 @@ func seqAllocationExhaustedError(proc *process.Process, db, tblname string, caus
 		db, tblname, seqAutonomousMaxAttempts, cause)
 }
 
+// seqCanRetryStatement checks the allocation retry envelope before giving
+// up local retries. The compiler rechecks admission after producers stop.
+func seqCanRetryStatement(proc *process.Process) bool {
+	retryState := proc.GetSequenceRetryState()
+	if retryState == nil || retryState.Published() {
+		return false
+	}
+	if _, terminal := retryState.TerminalIdentity(); terminal {
+		return false
+	}
+	op := proc.GetTxnOperator()
+	if op == nil {
+		return false
+	}
+	opts := op.TxnOptions()
+	return opts.GetAutocommit() && !opts.GetByBegin() && op.Txn().IsRCIsolation()
+}
+
 // seqConvertExhaustionToRetry is the conversion-site PRE-FILTER of tier-2
 // admission (design §4 D, v13–v21); nil means the exhaustion stays terminal.
 // Only the allocation route (env.tier2Eligible) reaches it, and only for the
@@ -574,24 +605,10 @@ func seqAllocationExhaustedError(proc *process.Process, db, tblname string, caus
 // path's own bounded committed-tuple sample BEFORE the watch entry is
 // recorded (Z2); a failed sample records the entry YOUNG.
 func seqConvertExhaustionToRetry(proc *process.Process, env *seqExecEnv, db, tblname string, wantRel uint64, namedErr, cause error, lockDeadline int64) error {
+	if !seqCanRetryStatement(proc) {
+		return nil
+	}
 	retryState := proc.GetSequenceRetryState()
-	if retryState == nil || retryState.Published() {
-		return nil
-	}
-	if _, terminal := retryState.TerminalIdentity(); terminal {
-		return nil
-	}
-	op := proc.GetTxnOperator()
-	if op == nil {
-		return nil
-	}
-	opts := op.TxnOptions()
-	if !opts.GetAutocommit() || opts.GetByBegin() {
-		return nil
-	}
-	if !op.Txn().IsRCIsolation() {
-		return nil
-	}
 	budgetExpired := isSeqDerivedBudgetErr(cause)
 	residue := seqUnwrapDerived(cause)
 	id := process.WatchIdentity{DBName: db, TblName: tblname, WantRel: wantRel}
@@ -939,7 +956,7 @@ func checkSequenceGeneration(ctx context.Context, proc *process.Process, e engin
 		if ok && created.IsTableCreatedInTxn(wantRel) {
 			return errSeqLocalGeneration
 		}
-		return moerr.NewLockTableBindChanged(ctx)
+		return &seqStaleGenerationError{moerr.NewLockTableBindChanged(ctx)}
 	}
 	return requireSequence(ctx, rel)
 }
