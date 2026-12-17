@@ -2429,17 +2429,17 @@ func (builder *QueryBuilder) optimizeDateFormatExpr(nodeID int32) {
 			var newFilter *plan.Expr
 			switch str {
 			case "%Y-%m-%d":
-				if len(dateSval) != 10 || dateSval[4] != '-' || dateSval[7] != '-' {
+				if len(dateSval) != 10 || dateSval[4] != '-' || dateSval[7] != '-' || dateSval == "0000-00-00" {
 					continue
 				}
 				newFilter = makeBetweenExprFromDateFormat(equalFunc, dateformatFunc, "day", builder)
 			case "%Y%m%d":
-				if len(dateSval) != 8 {
+				if len(dateSval) != 8 || dateSval == "00000000" {
 					continue
 				}
 				newFilter = makeBetweenExprFromDateFormat(equalFunc, dateformatFunc, "day", builder)
 			case "%Y":
-				if len(dateSval) != 4 {
+				if len(dateSval) != 4 || dateSval == "0000" {
 					continue
 				}
 				newFilter = makeBetweenExprFromDateFormat(equalFunc, dateformatFunc, "year", builder)

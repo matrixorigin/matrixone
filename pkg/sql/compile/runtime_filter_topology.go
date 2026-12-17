@@ -20,6 +20,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/apply"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/connector"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/dispatch"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/hashbuild"
@@ -37,6 +38,9 @@ import (
 type runtimeFilterTopology struct {
 	producers map[int32][]*Scope
 	consumers map[int32][]*Scope
+	// applyConsumers are the consumers whose APPLY searches a vector index per
+	// provider row with the tag's membership.
+	applyConsumers map[int32]map[*Scope]struct{}
 }
 
 func nodeHasLocalRuntimeFilter(node *plan.Node) bool {
@@ -133,8 +137,9 @@ func scalarRuntimeFilterTags(qry *plan.Query, compiledNodeIDs []int32) map[int32
 
 func collectRuntimeFilterTopology(roots []*Scope, tags []int32) runtimeFilterTopology {
 	topology := runtimeFilterTopology{
-		producers: make(map[int32][]*Scope, len(tags)),
-		consumers: make(map[int32][]*Scope, len(tags)),
+		producers:      make(map[int32][]*Scope, len(tags)),
+		consumers:      make(map[int32][]*Scope, len(tags)),
+		applyConsumers: make(map[int32]map[*Scope]struct{}),
 	}
 	if len(tags) == 0 {
 		return topology
@@ -186,6 +191,19 @@ func collectRuntimeFilterTopology(roots []*Scope, tags []int32) runtimeFilterTop
 				spec = build.RuntimeFilterSpec
 			case *indexbuild.IndexBuild:
 				spec = build.RuntimeFilterSpec
+			case *apply.Apply:
+				if consumer := build.MembershipSpec; consumer != nil {
+					if _, ok := tracked[consumer.Tag]; ok {
+						if topology.applyConsumers[consumer.Tag] == nil {
+							topology.applyConsumers[consumer.Tag] = make(map[*Scope]struct{})
+						}
+						if _, duplicate := topology.applyConsumers[consumer.Tag][scope]; !duplicate {
+							topology.applyConsumers[consumer.Tag][scope] = struct{}{}
+							topology.consumers[consumer.Tag] = append(topology.consumers[consumer.Tag], scope)
+						}
+					}
+				}
+				return nil
 			}
 			if spec == nil {
 				return nil
@@ -440,6 +458,35 @@ func disableOptionalRuntimeFilter(tag int32, topology runtimeFilterTopology) {
 	}
 }
 
+// requiredApplyTopologyError checks a required membership consumed by APPLY vector
+// searches: one complete non-shuffle hash build, and every consumer an APPLY on its CN
+// reading its message board.
+func requiredApplyTopologyError(tag int32, producers, consumers []*Scope, applies map[*Scope]struct{}) error {
+	if len(producers) != 1 || len(applies) != len(consumers) {
+		return moerr.NewInternalErrorNoCtxf("required vector membership %d of APPLY needs one producer and only APPLY consumers", tag)
+	}
+	producer := producers[0]
+	validBuild := false
+	_ = vm.HandleAllOp(producer.RootOp, func(_ vm.Operator, op vm.Operator) error {
+		if build, ok := op.(*hashbuild.HashBuild); ok && !build.IsShuffle && build.RuntimeFilterSpec != nil &&
+			build.RuntimeFilterSpec.Tag == tag && build.RuntimeFilterSpec.MustApply && build.RuntimeFilterSpec.UseMembershipFilter {
+			validBuild = true
+		}
+		return nil
+	})
+	if !validBuild {
+		return moerr.NewInternalErrorNoCtxf("required vector membership %d of APPLY must come from a complete non-shuffle hash build", tag)
+	}
+	for _, consumer := range consumers {
+		if !sameRuntimeFilterExecutionNode(consumer.NodeInfo, producer.NodeInfo) ||
+			consumer.Proc == nil || producer.Proc == nil || consumer.Proc.GetMessageBoard() == nil ||
+			consumer.Proc.GetMessageBoard() != producer.Proc.GetMessageBoard() {
+			return moerr.NewInternalErrorNoCtxf("required vector membership %d of APPLY is built outside its consumer's CN", tag)
+		}
+	}
+	return nil
+}
+
 func sameRuntimeFilterExecutionNode(left, right engine.Node) bool {
 	leftUnspecified := left.Id == "" && left.Addr == ""
 	rightUnspecified := right.Id == "" && right.Addr == ""
@@ -482,6 +529,9 @@ func requiredIVFTopologyError(tag int32, topology runtimeFilterTopology, roots [
 	producers, consumers := topology.producers[tag], topology.consumers[tag]
 	if err := perCNLocalRuntimeFilterTopologyError(tag, producers, consumers); err != nil {
 		return err
+	}
+	if applies := topology.applyConsumers[tag]; len(applies) > 0 {
+		return requiredApplyTopologyError(tag, producers, consumers, applies)
 	}
 	if len(producers) == 0 || len(producers) != len(consumers) {
 		return moerr.NewInternalErrorNoCtxf("required IVF tag %d needs one producer per reader", tag)

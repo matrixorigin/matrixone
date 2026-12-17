@@ -18,6 +18,7 @@ import (
 	"slices"
 
 	"github.com/gogo/protobuf/proto"
+	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/refs"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 )
@@ -132,6 +133,20 @@ func (s *SharedSubexpressions) NewBatch() {
 		state.clear()
 	}
 	s.picks.NewBatch()
+}
+
+// Compact is NewBatch for an owner that compacts the batch it evaluates to
+// the rows rows selects, renumbered in order: the value picks keep the
+// results of those rows, so the call is not evaluated again, and the shared
+// subexpressions are evaluated again on the compacted batch.
+func (s *SharedSubexpressions) Compact(rows *bitmap.Bitmap) error {
+	if s == nil {
+		return nil
+	}
+	for _, state := range s.states {
+		state.clear()
+	}
+	return s.picks.Compact(rows)
 }
 
 // ResetForNextQuery resets the shared executors, which the references in the

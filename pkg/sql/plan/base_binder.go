@@ -6575,6 +6575,15 @@ func bindFuncExprImplUdf(
 		}
 		query := substmts[0]
 		if valueQuery != nil {
+			if scalar, ok := b.builder.sqlUdfValueScalar(valueQuery); ok {
+				// select ek alone is ek: bind it in place, as an expression
+				// body, so an aggregate or table function can call it.
+				expr, err := b.impl.BindExpr(scalar, depth, false)
+				if err != nil {
+					return nil, err
+				}
+				return validateBoundResult(expr)
+			}
 			query = valueQuery
 		}
 		expr, err := b.impl.BindSubquery(tree.NewSubquery(query, false), false)

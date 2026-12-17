@@ -334,13 +334,13 @@ func ExecuteIterationWithRuntime(
 		}
 	}
 
-	insTSColIdx := len(tableDef.Cols) - 1
-	insCompositedPkColIdx := len(tableDef.Cols) - 2
+	var insTSColIdx, insCompositedPkColIdx int
+	insTSColIdx, insCompositedPkColIdx, err = resolveInsertBatchColIndices(tableDef)
+	if err != nil {
+		return
+	}
 	delTSColIdx := 1
 	delCompositedPkColIdx := 0
-	if len(tableDef.Pkey.Names) == 1 {
-		insCompositedPkColIdx = int(tableDef.Name2ColIndex[tableDef.Pkey.Names[0]])
-	}
 
 	typ := ISCPDataType_Tail
 	if iterCtx.fromTS.IsEmpty() {
@@ -613,6 +613,9 @@ func runISCPTaskIterationConsumers(
 							err = moerr.NewInternalErrorNoCtx("invalid ISCP snapshot change group")
 							break
 						}
+						if err = validateAtomicBatchColIndices(insertData, insTSColIdx, insCompositedPkColIdx); err != nil {
+							break
+						}
 						insertAtmBatch := NewAtomicBatch(mp)
 						insertAtmBatch.Append(packer, insertData, insTSColIdx, insCompositedPkColIdx)
 						insertData = nil
@@ -620,6 +623,12 @@ func runISCPTaskIterationConsumers(
 					case engine.ChangesHandle_Tail_wip, engine.ChangesHandle_Tail_done:
 						if typ != ISCPDataType_Tail {
 							err = moerr.NewInternalErrorNoCtx("invalid ISCP tail change group")
+							break
+						}
+						if err = validateAtomicBatchColIndices(insertData, insTSColIdx, insCompositedPkColIdx); err != nil {
+							break
+						}
+						if err = validateAtomicBatchColIndices(deleteData, delTSColIdx, delCompositedPkColIdx); err != nil {
 							break
 						}
 						pendingInsert = allocateAtomicBatchIfNeed(pendingInsert)

@@ -326,6 +326,29 @@ message UdaDefinition {
   bool invfunc_strict = 14;
 }
 
+// UdtfDefinition is how a callback table function runs, bound when the
+// query was: the param of its FUNCTION_SCAN, __mo_udtf. Its revisions are
+// pinned by the plan, so a CN runs it with no catalog access. With M
+// arguments, N state columns and K output columns:
+message UdtfDefinition {
+  // The table function's catalog identity, for errors.
+  string name = 1;
+  int64 function_id = 2;
+  uint64 revision = 3;
+  repeated Type state_types = 4;
+  // The output columns' names, in their declared order.
+  repeated string columns = 5;
+  // One expression per state column, the first state, over the columns
+  // 0..M-1 (the arguments). Empty: no INITFUNC, so the arguments are the
+  // state.
+  repeated Expr initfunc = 6;
+  // 1+K+N expressions over the columns 0..N-1 (the state): whether the
+  // call yields a row, the row's K columns, and the next state.
+  repeated Expr nextfunc = 7;
+  bool initfunc_strict = 8;
+  bool nextfunc_strict = 9;
+}
+
 // GroupConcatConfig: GROUP_CONCAT's separator and ORDER BY. With an ORDER
 // BY, the args are the concatenated arguments, then the order keys that are
 // not one of them.
