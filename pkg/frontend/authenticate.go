@@ -2445,6 +2445,7 @@ type privilegeItem struct {
 	tableName             string
 	isClusterTable        bool
 	clusterTableOperation clusterTableOperationType
+	queryPublication      bool
 }
 
 // compoundEntry is the entry has multi privilege items
@@ -6992,6 +6993,7 @@ type privilegeTips struct {
 	tableName             string
 	isClusterTable        bool
 	clusterTableOperation clusterTableOperationType
+	queryPublication      bool
 }
 
 type privilegeTipsArray []privilegeTips
@@ -7101,6 +7103,16 @@ func extractPrivilegeTips(p *plan2.Plan, requirements []plan2.PublishedViewBindi
 			}
 		}
 
+		for _, ref := range q.GetQueryPublicationReferences() {
+			if ref == nil {
+				continue
+			}
+			appendPt(privilegeTips{
+				typ: PrivilegeTypeSelect, objType: objectTypeTable, databaseName: ref.SubscriptionName,
+				tableName: ref.PublicationName, originViews: ref.OriginViews, queryPublication: true,
+				clusterTableOperation: clusterTableSelect,
+			})
+		}
 		var protected map[int32]plan2.PublishedViewBindingRequirement
 		if len(requirements) != 0 {
 			protected = make(map[int32]plan2.PublishedViewBindingRequirement)
@@ -7116,6 +7128,9 @@ func extractPrivilegeTips(p *plan2.Plan, requirements []plan2.PublishedViewBindi
 			}
 		}
 		for i, node := range q.Nodes {
+			if node == nil || node.QueryPublicationRef != 0 {
+				continue
+			}
 			if showPredicate && plan2.IsShowMetadataScan(node) {
 				continue
 			}
@@ -7698,6 +7713,7 @@ func convertPrivilegeTipsToPrivilege(priv *privilege, arr privilegeTipsArray) {
 			privilegeTyp:          tips.typ,
 			objType:               tips.objType,
 			viewOnly:              tips.viewOnly,
+			queryPublication:      tips.queryPublication,
 			originViews:           tips.originViews,
 			directView:            tips.directView,
 			scanSnapshot:          tips.scanSnapshot,
@@ -8039,6 +8055,9 @@ func determineRoleSetHasPrivilegeSet(ctx context.Context, bh BackgroundExec, ses
 						if err != nil {
 							return false, 0, err
 						}
+						if mi.queryPublication {
+							pls = []privilegeLevelType{privilegeLevelStarStar, privilegeLevelDatabaseStar, privilegeLevelStar}
+						}
 
 						yes = false
 						writeDirectly := priv.writeDatabaseAndTableDirectly
@@ -8102,10 +8121,10 @@ func determineRoleSetHasPrivilegeSet(ctx context.Context, bh BackgroundExec, ses
 									int64(tenant.GetDefaultRoleID()) == moAdminRoleID && checkRoleId == roleId
 							}
 							if viewAllowed {
-								if skipBaseCheck || mi.viewOnly {
+								if (skipBaseCheck && !mi.queryPublication) || mi.viewOnly {
 									yes = true
 								} else {
-									useCache := usePrivilegeCache && cache != nil && checkRoleId == roleId &&
+									useCache := !mi.queryPublication && usePrivilegeCache && cache != nil && checkRoleId == roleId &&
 										(mi.scanSnapshot == nil || mi.scanSnapshot.Tenant == nil ||
 											mi.scanSnapshot.Tenant.TenantID == ses.GetTenantInfo().GetTenantID())
 									cacheToUse := cache
@@ -9316,6 +9335,9 @@ func authenticateCreateTableAsSelectSourcePrivilege(
 	if err != nil {
 		return false, stats, err
 	}
+	if err := validateQueryPublicationPlan(sourcePlan); err != nil {
+		return false, stats, err
+	}
 	arr := extractPrivilegeTipsFromPlan(sourcePlan)
 	if len(arr) == 0 {
 		return true, stats, nil
@@ -10435,7 +10457,11 @@ type createAccount struct {
 }
 
 // InitGeneralTenant initializes the application level tenant
-func InitGeneralTenant(ctx context.Context, bh BackgroundExec, ses *Session, ca *createAccount) (err error) {
+func InitGeneralTenant(ctx context.Context, bh BackgroundExec, ses *Session, ca *createAccount) error {
+	return initGeneralTenant(ctx, bh, ses, ca, false)
+}
+
+func initGeneralTenant(ctx context.Context, bh BackgroundExec, ses *Session, ca *createAccount, recreating bool) (err error) {
 	var exists bool
 	var newTenant *TenantInfo
 	var newTenantCtx context.Context
@@ -10483,12 +10509,14 @@ func InitGeneralTenant(ctx context.Context, bh BackgroundExec, ses *Session, ca 
 	defer mpool.DeleteMPool(mp)
 
 	createNewAccount := func() (rtnErr error) {
-		rtnErr = bh.Exec(ctx, "begin;")
-		defer func() {
-			rtnErr = finishTxn(ctx, bh, rtnErr)
-		}()
-		if rtnErr != nil {
-			return rtnErr
+		if !recreating {
+			rtnErr = bh.Exec(ctx, "begin;")
+			defer func() {
+				rtnErr = finishTxn(ctx, bh, rtnErr)
+			}()
+			if rtnErr != nil {
+				return rtnErr
+			}
 		}
 
 		// step 0: lock account name first
@@ -10517,15 +10545,24 @@ func InitGeneralTenant(ctx context.Context, bh BackgroundExec, ses *Session, ca 
 		}
 
 		if exists {
-			if !ca.IfNotExists { // do nothing
+			if recreating {
+				// Restore selected this name as missing. The account found
+				// after serializing on it belongs to a different transaction.
+				return moerr.NewTxnNeedRetry(ctx)
+			}
+			if !ca.IfNotExists {
 				return moerr.NewInternalErrorf(ctx, "the tenant %s exists", ca.Name)
 			}
-			return rtnErr
-		} else {
-			newTenant, newTenantCtx, rtnErr = createTablesInMoCatalogOfGeneralTenant(ctx, bh, finalVersion, ca)
-			if rtnErr != nil {
-				return rtnErr
+			return nil
+		}
+		newTenant, newTenantCtx, rtnErr = createTablesInMoCatalogOfGeneralTenant(ctx, bh, finalVersion, ca)
+		if rtnErr != nil {
+			// An optimistic restore may discover the concurrent name
+			// insertion only when checking the unique key.
+			if recreating && moerr.IsMoErrCode(rtnErr, moerr.ErrDuplicateEntry) {
+				return moerr.NewTxnNeedRetry(ctx)
 			}
+			return rtnErr
 		}
 
 		v2.Step1DurationHistogram.Observe(time.Since(start1).Seconds())

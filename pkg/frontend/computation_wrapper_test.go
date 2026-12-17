@@ -555,8 +555,10 @@ func TestBuildExecuteUserParamsUsesExplicitUserVariables(t *testing.T) {
 	defer prepareStmt.Close()
 	require.NoError(t, ses.setUserDefinedVar("local_shadow", "session-binary", "", true))
 	require.NoError(t, ses.SetUserDefinedVar("numeric", int64(42), ""))
+	require.NoError(t, ses.SetUserDefinedVar("optimizer_hints", int64(50), ""))
+	require.NoError(t, ses.SetSessionSysVar(execCtx.reqCtx, "optimizer_hints", ""))
 	scopes := []map[string]interface{}{
-		{"local_only": int64(10), "local_shadow": int64(20), "numeric": "local text"},
+		{"local_only": int64(10), "local_shadow": int64(20), "numeric": "local text", "optimizer_hints": int64(60)},
 	}
 	execCtx.reqCtx = context.WithValue(execCtx.reqCtx, defines.VarScopeKey{}, &scopes)
 	execCtx.reqCtx = context.WithValue(execCtx.reqCtx, defines.InSp{}, true)
@@ -565,25 +567,30 @@ func TestBuildExecuteUserParamsUsesExplicitUserVariables(t *testing.T) {
 		{Expr: &plan.Expr_V{V: &plan.VarRef{Name: "local_only"}}},
 		{Expr: &plan.Expr_V{V: &plan.VarRef{Name: "local_shadow"}}},
 		{Expr: &plan.Expr_V{V: &plan.VarRef{Name: "numeric"}}},
+		{Expr: &plan.Expr_V{V: &plan.VarRef{Name: "optimizer_hints", System: true}}},
 	}
 	params, paramVals, paramIsBin, paramKinds, err := buildExecuteUserParams(cw.proc, args, ses.txnCompileCtx.lookupSetUserVariable)
 	require.NoError(t, err)
 	defer params.Free(cw.proc.Mp())
 
-	require.Equal(t, []bool{false, true, false}, paramIsBin)
+	require.Equal(t, []bool{false, true, false, false}, paramIsBin)
 	require.Equal(t, []vector.PrepareParamKind{
 		vector.PrepareParamNone,
 		vector.PrepareParamNone,
 		vector.PrepareParamInteger,
+		vector.PrepareParamNone,
 	}, paramKinds)
 	require.Equal(t, []any{
 		plan2.ParamValue{},
 		plan2.ParamValue{Value: "session-binary", IsBin: true},
 		plan2.ParamValue{Value: int64(42)},
+		plan2.ParamValue{Value: ""},
 	}, paramVals)
 	require.True(t, params.IsNull(0))
 	require.Equal(t, "session-binary", params.GetStringAt(1))
 	require.Equal(t, "42", params.GetStringAt(2))
+	require.False(t, params.IsNull(3))
+	require.Empty(t, params.GetStringAt(3))
 }
 
 // A nil cached compile means the statement was rejected for prepare-time

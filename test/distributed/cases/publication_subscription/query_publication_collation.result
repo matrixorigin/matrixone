@@ -1,0 +1,66 @@
+drop publication if exists query_collation_projection;
+drop database if exists query_collation_source;
+drop account if exists query_collation_reader;
+create account query_collation_reader admin_name 'admin' identified by '111';
+create database query_collation_source;
+create table query_collation_source.source_columns (
+legacy_text varchar(10),
+charset_text varchar(10) character set utf8mb4,
+binary_text varchar(10) collate utf8mb4_bin,
+legacy_enum enum('red','blue'),
+binary_enum enum('red','blue') collate utf8mb4_bin,
+general_enum enum('red','blue') collate utf8mb4_general_ci,
+amount int primary key
+);
+insert into query_collation_source.source_columns values ('x','x','x','red','red','red',1);
+select column_name, character_set_name, collation_name from information_schema.columns
+where table_schema = 'query_collation_source' and table_name = 'source_columns' order by ordinal_position;
+➤ column_name[12,-1,0]  ¦  character_set_name[12,-1,0]  ¦  collation_name[12,-1,0]  𝄀
+legacy_text  ¦  utf8  ¦  utf8_bin  𝄀
+charset_text  ¦  utf8mb4  ¦  utf8mb4_bin  𝄀
+binary_text  ¦  utf8mb4  ¦  utf8mb4_bin  𝄀
+legacy_enum  ¦  utf8mb4  ¦  utf8mb4_bin  𝄀
+binary_enum  ¦  utf8mb4  ¦  utf8mb4_bin  𝄀
+general_enum  ¦  utf8mb4  ¦  utf8mb4_general_ci  𝄀
+amount  ¦  null  ¦  null
+show full columns from query_collation_source.source_columns;
+➤ Field[1,0,0]  ¦  Type[1,0,0]  ¦  Collation[1,0,0]  ¦  Null[1,0,0]  ¦  Key[1,0,0]  ¦  Default[1,0,0]  ¦  Extra[1,0,0]  ¦  Privileges[1,0,0]  ¦  Comment[1,0,0]  𝄀
+legacy_text  ¦  VARCHAR(10)  ¦  null  ¦  YES  ¦    ¦  null  ¦    ¦  select,insert,update,references  ¦    𝄀
+charset_text  ¦  VARCHAR(10)  ¦  utf8mb4_bin  ¦  YES  ¦    ¦  null  ¦    ¦  select,insert,update,references  ¦    𝄀
+binary_text  ¦  VARCHAR(10)  ¦  utf8mb4_bin  ¦  YES  ¦    ¦  null  ¦    ¦  select,insert,update,references  ¦    𝄀
+legacy_enum  ¦  ENUM('red','blue')  ¦  utf8mb4_bin  ¦  YES  ¦    ¦  null  ¦    ¦  select,insert,update,references  ¦    𝄀
+binary_enum  ¦  ENUM('red','blue')  ¦  utf8mb4_bin  ¦  YES  ¦    ¦  null  ¦    ¦  select,insert,update,references  ¦    𝄀
+general_enum  ¦  ENUM('red','blue')  ¦  utf8mb4_general_ci  ¦  YES  ¦    ¦  null  ¦    ¦  select,insert,update,references  ¦    𝄀
+amount  ¦  INT(32)  ¦  null  ¦  NO  ¦  PRI  ¦  null  ¦    ¦  select,insert,update,references  ¦  
+create publication query_collation_projection database query_collation_source query
+(select legacy_text, charset_text, binary_text, legacy_enum, binary_enum, general_enum, amount from source_columns)
+account query_collation_reader;
+create database query_collation_sub from sys publication query_collation_projection;
+select column_name, character_set_name, collation_name from information_schema.columns
+where table_schema = 'query_collation_sub' and table_name = 'query_collation_projection' order by ordinal_position;
+➤ column_name[12,-1,0]  ¦  character_set_name[12,-1,0]  ¦  collation_name[12,-1,0]  𝄀
+legacy_text  ¦  utf8  ¦  utf8_bin  𝄀
+charset_text  ¦  utf8mb4  ¦  utf8mb4_bin  𝄀
+binary_text  ¦  utf8mb4  ¦  utf8mb4_bin  𝄀
+legacy_enum  ¦  utf8mb4  ¦  utf8mb4_bin  𝄀
+binary_enum  ¦  utf8mb4  ¦  utf8mb4_bin  𝄀
+general_enum  ¦  utf8mb4  ¦  utf8mb4_general_ci  𝄀
+amount  ¦  null  ¦  null
+show full columns from query_collation_sub.query_collation_projection;
+➤ Field[1,0,0]  ¦  Type[1,0,0]  ¦  Collation[1,0,0]  ¦  Null[1,0,0]  ¦  Key[1,0,0]  ¦  Default[1,0,0]  ¦  Extra[1,0,0]  ¦  Privileges[1,0,0]  ¦  Comment[1,0,0]  𝄀
+legacy_text  ¦  VARCHAR(10)  ¦  null  ¦  YES  ¦    ¦  null  ¦    ¦  select  ¦    𝄀
+charset_text  ¦  VARCHAR(10)  ¦  utf8mb4_bin  ¦  YES  ¦    ¦  null  ¦    ¦  select  ¦    𝄀
+binary_text  ¦  VARCHAR(10)  ¦  utf8mb4_bin  ¦  YES  ¦    ¦  null  ¦    ¦  select  ¦    𝄀
+legacy_enum  ¦  ENUM('red','blue')  ¦  utf8mb4_bin  ¦  YES  ¦    ¦  null  ¦    ¦  select  ¦    𝄀
+binary_enum  ¦  ENUM('red','blue')  ¦  utf8mb4_bin  ¦  YES  ¦    ¦  null  ¦    ¦  select  ¦    𝄀
+general_enum  ¦  ENUM('red','blue')  ¦  utf8mb4_general_ci  ¦  YES  ¦    ¦  null  ¦    ¦  select  ¦    𝄀
+amount  ¦  INT(32)  ¦  null  ¦  NO  ¦    ¦  null  ¦    ¦  select  ¦  
+select amount from query_collation_sub.query_collation_projection where binary_enum = 'RED';
+➤ amount[4,32,0]
+select amount from query_collation_sub.query_collation_projection where general_enum = 'RED';
+➤ amount[4,32,0]  𝄀
+1
+drop database query_collation_sub;
+drop publication query_collation_projection;
+drop database query_collation_source;
+drop account query_collation_reader;

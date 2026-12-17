@@ -1,0 +1,193 @@
+drop snapshot if exists qp_table_restore_staging;
+drop snapshot if exists qp_table_restore_snap;
+drop snapshot if exists qp_table_restore_replaced;
+drop snapshot if exists qp_table_restore_before;
+drop snapshot if exists qp_table_restore_between;
+drop snapshot if exists qp_table_restore_before_replacement;
+drop snapshot if exists qp_table_restore_copy_before;
+drop snapshot if exists qp_table_restore_copy_after;
+drop publication if exists qp_table_restore_join;
+drop publication if exists qp_table_restore_new;
+drop publication if exists qp_table_restore_new_replacement;
+drop publication if exists qp_table_restore_retired;
+drop publication if exists qp_table_restore_copy_columns;
+drop publication if exists qp_table_restore_copy_rows;
+drop database if exists qp_table_restore;
+drop account if exists qp_table_restore_reader;
+drop account if exists qp_table_restore_revoked;
+create account qp_table_restore_reader admin_name 'admin' identified by '111';
+create account qp_table_restore_revoked admin_name 'admin' identified by '111';
+create database qp_table_restore;
+create table qp_table_restore.orders(id int primary key, customer_id int);
+create table qp_table_restore.customers(id int primary key, label varchar(10));
+insert into qp_table_restore.orders values (1,10);
+insert into qp_table_restore.customers values (10,'old peer');
+create publication qp_table_restore_join database qp_table_restore query
+(select o.id as order_id, c.label from orders o join customers c on o.customer_id = c.id)
+account qp_table_restore_reader, qp_table_restore_revoked;
+create publication qp_table_restore_retired database qp_table_restore query
+(select id from orders) account qp_table_restore_reader;
+create database qp_table_sub from sys publication qp_table_restore_join;
+select * from qp_table_sub.qp_table_restore_join;
+➤ order_id[4,32,0]  ¦  label[12,10,0]  𝄀
+1  ¦  old peer
+create database qp_table_sub from sys publication qp_table_restore_join;
+select * from qp_table_sub.qp_table_restore_join;
+➤ order_id[4,32,0]  ¦  label[12,10,0]  𝄀
+1  ¦  old peer
+create table qp_table_restore.staging(id int primary key);
+insert into qp_table_restore.staging values (9);
+create snapshot qp_table_restore_staging for table qp_table_restore staging;
+drop table qp_table_restore.staging;
+restore table qp_table_restore.staging{snapshot='qp_table_restore_staging'};
+select id from qp_table_restore.staging;
+➤ id[4,32,0]  𝄀
+9
+update qp_table_restore.staging set id = 8;
+restore table qp_table_restore.staging{snapshot='qp_table_restore_staging'};
+select id from qp_table_restore.staging;
+➤ id[4,32,0]  𝄀
+9
+drop snapshot qp_table_restore_staging;
+create snapshot qp_table_restore_snap for table qp_table_restore orders;
+truncate table qp_table_restore.orders;
+insert into qp_table_restore.orders values (2,10);
+truncate table qp_table_restore.customers;
+insert into qp_table_restore.customers values (10,'new peer');
+alter publication qp_table_restore_join account drop qp_table_restore_revoked;
+drop publication qp_table_restore_retired;
+select * from qp_table_sub.qp_table_restore_join;
+➤ order_id[4,32,0]  ¦  label[12,10,0]  𝄀
+2  ¦  new peer
+restore table qp_table_restore.orders{snapshot='qp_table_restore_snap'};
+select * from qp_table_sub.qp_table_restore_join;
+➤ order_id[4,32,0]  ¦  label[12,10,0]  𝄀
+1  ¦  new peer
+select * from qp_table_sub.qp_table_restore_join;
+internal error: the account qp_table_restore_revoked is not allowed to subscribe the publication qp_table_restore_join
+select pub_name, account_list from mo_catalog.mo_pubs
+where account_id = 0 and database_name = 'qp_table_restore' order by pub_name;
+➤ pub_name[12,-1,0]  ¦  account_list[12,0,0]  𝄀
+qp_table_restore_join  ¦  qp_table_restore_reader
+update qp_table_restore.orders set id=3 where id=1;
+restore table qp_table_restore.orders{snapshot='qp_table_restore_snap'};
+select * from qp_table_sub.qp_table_restore_join;
+➤ order_id[4,32,0]  ¦  label[12,10,0]  𝄀
+1  ¦  new peer
+create snapshot qp_table_restore_replaced for table qp_table_restore orders;
+alter table qp_table_restore.orders drop column customer_id;
+alter table qp_table_restore.orders add column customer_id int;
+restore table qp_table_restore.orders{snapshot='qp_table_restore_replaced'};
+select * from qp_table_restore.orders;
+➤ id[4,32,0]  ¦  customer_id[4,32,0]  𝄀
+1  ¦  10
+select * from qp_table_sub.qp_table_restore_join;
+invalid input: query publication result qp_table_restore_join is unavailable
+drop database qp_table_sub;
+drop database qp_table_sub;
+create table qp_table_restore.before_registration(id int primary key, amount int);
+insert into qp_table_restore.before_registration values (1,10);
+create publication qp_table_restore_new database qp_table_restore query
+(select id, amount from before_registration) account qp_table_restore_revoked;
+create snapshot qp_table_restore_before for table qp_table_restore before_registration;
+drop publication qp_table_restore_new;
+truncate table qp_table_restore.before_registration;
+insert into qp_table_restore.before_registration values (2,20);
+create snapshot qp_table_restore_between for table qp_table_restore before_registration;
+truncate table qp_table_restore.before_registration;
+insert into qp_table_restore.before_registration values (3,30);
+create publication qp_table_restore_new database qp_table_restore query
+(select id, amount from before_registration) account qp_table_restore_reader;
+create database qp_table_sub from sys publication qp_table_restore_new;
+select * from qp_table_sub.qp_table_restore_new;
+➤ id[4,32,0]  ¦  amount[4,32,0]  𝄀
+3  ¦  30
+restore table qp_table_restore.before_registration{snapshot='qp_table_restore_before'};
+select * from qp_table_sub.qp_table_restore_new;
+➤ id[4,32,0]  ¦  amount[4,32,0]  𝄀
+1  ¦  10
+restore table qp_table_restore.before_registration{snapshot='qp_table_restore_between'};
+select * from qp_table_sub.qp_table_restore_new;
+➤ id[4,32,0]  ¦  amount[4,32,0]  𝄀
+2  ¦  20
+update qp_table_restore.before_registration set amount=40;
+restore table qp_table_restore.before_registration{snapshot='qp_table_restore_between'};
+select * from qp_table_sub.qp_table_restore_new;
+➤ id[4,32,0]  ¦  amount[4,32,0]  𝄀
+2  ¦  20
+drop database qp_table_sub;
+create table qp_table_restore.copy_source(id int primary key, amount int, label varchar(10));
+insert into qp_table_restore.copy_source values (1,10,'before');
+create snapshot qp_table_restore_copy_before for table qp_table_restore copy_source;
+alter table qp_table_restore.copy_source add column prefix int default 8 first, algorithm=copy;
+update qp_table_restore.copy_source set amount=20, label='after';
+insert into qp_table_restore.copy_source(id,amount,label) values (2,30,'second');
+create snapshot qp_table_restore_copy_after for table qp_table_restore copy_source;
+create publication qp_table_restore_copy_columns database qp_table_restore query
+(select id, amount, label from copy_source) account qp_table_restore_reader;
+create publication qp_table_restore_copy_rows database qp_table_restore query
+(select 1 as marker from copy_source) account qp_table_restore_reader;
+create database qp_table_copy_columns_sub from sys publication qp_table_restore_copy_columns;
+create database qp_table_copy_rows_sub from sys publication qp_table_restore_copy_rows;
+select * from qp_table_copy_columns_sub.qp_table_restore_copy_columns order by id;
+➤ id[4,32,0]  ¦  amount[4,32,0]  ¦  label[12,10,0]  𝄀
+1  ¦  20  ¦  after  𝄀
+2  ¦  30  ¦  second
+select count(*) from qp_table_copy_rows_sub.qp_table_restore_copy_rows;
+➤ count(*)[-5,64,0]  𝄀
+2
+restore table qp_table_restore.copy_source{snapshot='qp_table_restore_copy_before'};
+select * from qp_table_copy_columns_sub.qp_table_restore_copy_columns order by id;
+➤ id[4,32,0]  ¦  amount[4,32,0]  ¦  label[12,10,0]  𝄀
+1  ¦  10  ¦  before
+select count(*) from qp_table_copy_rows_sub.qp_table_restore_copy_rows;
+➤ count(*)[-5,64,0]  𝄀
+1
+restore table qp_table_restore.copy_source{snapshot='qp_table_restore_copy_after'};
+select * from qp_table_copy_columns_sub.qp_table_restore_copy_columns order by id;
+➤ id[4,32,0]  ¦  amount[4,32,0]  ¦  label[12,10,0]  𝄀
+1  ¦  20  ¦  after  𝄀
+2  ¦  30  ¦  second
+select count(*) from qp_table_copy_rows_sub.qp_table_restore_copy_rows;
+➤ count(*)[-5,64,0]  𝄀
+2
+drop database qp_table_copy_columns_sub;
+drop database qp_table_copy_rows_sub;
+drop publication qp_table_restore_copy_columns;
+drop publication qp_table_restore_copy_rows;
+drop snapshot qp_table_restore_copy_before;
+drop snapshot qp_table_restore_copy_after;
+create table qp_table_restore.before_replacement(id int primary key, amount int);
+insert into qp_table_restore.before_replacement values (1,10);
+create snapshot qp_table_restore_before_replacement for table qp_table_restore before_replacement;
+begin;
+truncate table qp_table_restore.before_replacement;
+alter table qp_table_restore.before_replacement drop column amount;
+alter table qp_table_restore.before_replacement add column amount int;
+commit;
+truncate table qp_table_restore.before_replacement;
+insert into qp_table_restore.before_replacement values (2,20);
+create publication qp_table_restore_new_replacement database qp_table_restore query
+(select id, amount from before_replacement) account qp_table_restore_reader;
+create database qp_table_sub from sys publication qp_table_restore_new_replacement;
+select * from qp_table_sub.qp_table_restore_new_replacement;
+➤ id[4,32,0]  ¦  amount[4,32,0]  𝄀
+2  ¦  20
+restore table qp_table_restore.before_replacement{snapshot='qp_table_restore_before_replacement'};
+select * from qp_table_restore.before_replacement;
+➤ id[4,32,0]  ¦  amount[4,32,0]  𝄀
+1  ¦  10
+select * from qp_table_sub.qp_table_restore_new_replacement;
+invalid input: query publication result qp_table_restore_new_replacement is unavailable
+drop database qp_table_sub;
+drop publication qp_table_restore_new_replacement;
+drop publication qp_table_restore_new;
+drop snapshot qp_table_restore_before_replacement;
+drop snapshot qp_table_restore_between;
+drop snapshot qp_table_restore_before;
+drop snapshot qp_table_restore_replaced;
+drop snapshot qp_table_restore_snap;
+drop publication qp_table_restore_join;
+drop database qp_table_restore;
+drop account qp_table_restore_reader;
+drop account qp_table_restore_revoked;

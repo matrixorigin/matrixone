@@ -1772,7 +1772,7 @@ func (tbl *txnTable) alterTable(ctx context.Context, c *engine.ConstraintDef, re
 	tbl.extraInfo = &extra
 
 	// update tbl properties and reconstruct supplement TableDef
-	var hasReplaceDef bool
+	var hasReplaceDef, hasRenameTable bool
 	var replaceDefReq *api.AlterTableReq
 	renameColMap := make(map[string]string)
 	for _, req := range reqs {
@@ -1790,6 +1790,7 @@ func (tbl *txnTable) alterTable(ctx context.Context, c *engine.ConstraintDef, re
 			}
 			appendDef = append(appendDef, c)
 		case api.AlterKind_RenameTable:
+			hasRenameTable = true
 			tbl.tableName = req.GetRenameTable().NewName
 		case api.AlterKind_ReplaceDef:
 			hasReplaceDef = true
@@ -1873,6 +1874,12 @@ func (tbl *txnTable) alterTable(ctx context.Context, c *engine.ConstraintDef, re
 		return err
 	}
 
+	// An ALTER of a table created in this transaction may leave its schema
+	// version unchanged. End its truncate chain on column changes or a rename.
+	// Internal constraint updates during CREATE do preserve column identities.
+	if hasReplaceDef || hasRenameTable {
+		tbl.extraInfo.TruncateOriginTableId = 0
+	}
 	// update table defs after deleting old table metadata
 	tbl.defs = append(baseDefs, appendDef...)
 	tbl.RefeshTableDef(ctx)
@@ -2350,7 +2357,10 @@ func (tbl *txnTable) GetTableIdentity() defines.TableIdentity {
 	if logicalID == 0 {
 		logicalID = tbl.tableId
 	}
-	return defines.TableIdentity{LogicalID: logicalID, OwnerRoleID: tbl.owner}
+	return defines.TableIdentity{
+		LogicalID: logicalID, OwnerRoleID: tbl.owner,
+		RestoreSourceLogicalID: tbl.extraInfo.GetRestoreSourceLogicalId(),
+	}
 }
 
 // GetTableName implements the engine.Relation interface.
