@@ -466,13 +466,14 @@ probe keys against that exact set: the hash build then builds no hash map, and w
 membership keeps no build batches either (`HashBuildMembershipProbe` in the hash build's
 operator stats). Without an exact set it builds the hash map as before.
 
-A query vector from a provider row that returns at most one row (#29702) puts the search
-under `CROSS APPLY(provider, IndexSearchScan)`, the left side of the membership join, on hnsw and ivfflat (cagra and ivfpq
-take a literal query vector only). The APPLY receives the membership once per run, at its
-first provider row, and every row's search applies it as a literal query vector's search does,
-so each row's page is filled from qualifying rows. The membership is built on the APPLY's CN:
-a required membership needs one complete producer with every APPLY on its CN, or the
-statement fails, and an APPLY that carries one never runs on another CN (2026-12-16, #34376).
+A query vector from a provider row that returns at most one row (#29702) puts the search under
+`CROSS APPLY(provider, IndexSearchScan)`, the left side of the membership join, on every vector
+index. On cagra and ivfpq, a filter on INCLUDE columns runs inside each row's search and builds
+no membership. The APPLY receives the membership once per run, at its first provider row, and
+every row's search applies it as a literal query vector's search does, so each row's page is
+filled from qualifying rows. The membership is built on the APPLY's CN: a required membership
+needs one complete producer with every APPLY on its CN, or the statement fails, and an APPLY
+that carries one never runs on another CN (2026-12-16, #34376).
 
 The PRE shape evaluates the scan's filters twice, in the membership producer and on the
 row-fetch scan, and the membership join in both. When either reads a sequence function or a
@@ -608,7 +609,7 @@ partitions routes its centroid search on the CPU (`ivfflat/plan_reader.go`).
 | 11 | `iterative` (hnsw, ivfflat) and `pre` (hnsw) return zero rows for zero qualifying rows, all qualifying rows when fewer than `LIMIT` qualify, and the `force` rows when exactly or more than `LIMIT` qualify, with periodic, `IN`, combined and `NULL` filters, `OFFSET` and a prepared `LIMIT`. | `cases/vector/vector_filtered_search_hnsw.sql`, `cases/vector/vector_filtered_search_ivfflat.sql` |
 | 12 | Each short-page cell a fixture reaches: with `max_nprobe` below what the filter needs the `iterative` page is short on ivfflat and ivfpq, and with the cap raised it fills; ivfflat and ivfpq `pre` search one round and are short on the issue fixture; ivfflat `pre` with a filter on INCLUDE columns and the primary key that 10 rows pass is short where `iterative` fills; hnsw `iterative` fills at `max_itopk` = `LIMIT`. | `cases/vector/vector_filtered_search_ivfflat.sql`, `gpu_cases/vector/vector_filtered_search_gpu.sql`, `cases/vector/vector_filtered_search_hnsw.sql` |
 | 13 | A bare `auto` top-k on hnsw runs `iterative` PRE with a filter and one index search without one, never `ADAPTIVE_TOP` or `force`: it returns the qualifying nearest rows where every nearest row fails the filter, also with a prepared `LIMIT`, inside an outer query and with more than one output column; on cagra and ivfpq it runs `iterative` with and without a filter, never `force`, also as the default without `BY RANK`, and returns a full page where `post` is short. | `cases/vector/vector_filtered_search_hnsw.sql` (hnsw), `gpu_cases/vector/vector_filtered_search_gpu.sql`, `gpu_cases/vector/vector_cuvs_auto_iterative.sql` (cagra, ivfpq) |
-| 14 | A hybrid `MATCH` + vector top-k on hnsw uses the fulltext index and the vector index through the PRE shape and returns the rows of the table without a vector index, also with a query vector from a provider row; on ivfflat a query vector from a provider row returns the rows of the table without a vector index. cagra and ivfpq use the PRE shape under `MATCH` and for a primary-key join with another table: cagra returns the rows of the table without a vector index, ivfpq a full page of matching rows ranked by PQ distance. | `cases/vector/vector_hybrid_fulltext.sql` (hnsw), `gpu_cases/vector/vector_hybrid_fulltext_gpu.sql` (cagra, ivfpq) |
+| 14 | A hybrid `MATCH` + vector top-k on hnsw uses the fulltext index and the vector index through the PRE shape and returns the rows of the table without a vector index, also with a query vector from a provider row; on ivfflat a query vector from a provider row returns the rows of the table without a vector index. cagra and ivfpq use the PRE shape under `MATCH` and for a primary-key join with another table, and search per row in `CROSS APPLY` with a query vector from a provider row: cagra returns the rows of the table without a vector index, ivfpq a full page of matching rows ranked by PQ distance. | `cases/vector/vector_hybrid_fulltext.sql` (hnsw), `gpu_cases/vector/vector_hybrid_fulltext_gpu.sql` (cagra, ivfpq) |
 | 15 | ivfflat rounds scan each list once: a query vector that ties every centroid (a zero vector under cosine) returns no duplicate rows in `iterative`. | `cases/vector/vector_filtered_search_ivfflat.sql` |
 | 16 | ivfflat `pre` and `iterative` build the membership key set from every filter: an INCLUDE-column filter narrows the keys as well as the index search. | `cases/vector/vector_filtered_search_ivfflat.sql` |
 | 17 | An ivfpq search whose filter on an INCLUDE column admits no row in the probed lists returns no row instead of an error, in the default mode, `pre` and `iterative`. | `gpu_cases/vector/vector_filtered_search_gpu.sql`; `cgo/cuvs/test/ivf_pq_test.cu` `FilterEmptyInProbedListsPadsWithSentinels` |
@@ -621,7 +622,7 @@ partitions routes its centroid search on the CPU (`ivfflat/plan_reader.go`).
 | 24 | A paged bitmap returns exactly the keys added (count, range, membership, iteration, ascending key list, serialization) for dense, sparse, clustered, duplicated and NULL keys, at any thresholds; with a byte budget it stops at a row and resumes there, never holding more than the budget; merging collectors' sets gives the set of all their keys, with at most a few reservations per merge. | `tests/test_pbitmap.c`, `tests/test_pbitmap_comb.c` of github.com/cpegeric/pbitmap (the design against a sorted reference and a sorted64 build, single and 8 collectors); `pkg/common/docfilter/cbitmap_test.go` `TestPagedBitmap*`; `pkg/sql/colexec/membershipcollect/collect_test.go` |
 | 25 | A join that builds a membership is not shuffled however large its build side; the same join without a membership is. | `pkg/sql/plan/shuffle_test.go` `TestDetermineShuffleForJoinKeepsMembershipBuildWhole` |
 | 26 | A query vector from a provider row that returns at most one row: hnsw and ivfflat `pre`, `iterative`, `auto` and the default return the `force` rows when the nearest rows fail the filter, and no rows when no row qualifies; `post` returns a short page. The search inside the APPLY probes the membership, required for an integer key; a received membership is shared by every row's search and released with the APPLY's run. | `cases/vector/vector_filtered_search_hnsw.sql`, `cases/vector/vector_filtered_search_ivfflat.sql`, `cases/vector/vector_hybrid_fulltext.sql`; `pkg/sql/plan/apply_indices_provider_child_limit_test.go` `TestProviderChildPreFilterBuildsMembership`; `pkg/sql/colexec/vectorscan/membership_test.go`; `pkg/sql/compile/runtime_filter_topology_apply_test.go` |
-| 27 | On cagra and ivfpq, with and without the filter column in INCLUDE, a query vector from a provider row keeps the exact sort: no `CROSS APPLY` and no index search in `pre` and `auto`, and `pre`, `iterative`, `auto`, `post` and the default return the `force` rows, for a provider of one row and of several rows, and no rows when no row qualifies; a literal query vector on the same index uses the index. | `gpu_cases/vector/vector_cuvs_provider_query_vector.sql` |
+| 27 | On cagra and ivfpq, a query vector from a provider row that returns at most one row searches the index per row in `CROSS APPLY`: without the filter column in INCLUDE each row's search probes the membership built through the SEMI join, with it the search evaluates the filter. `pre`, `iterative`, `auto` and the default return the `force` rows when the nearest rows fail the filter, and on cagra also when qualifying rows are among the nearest (ivfpq ranks those by PQ distance); `post` returns a short page, a provider of several rows keeps the exact sort, and no rows return when no row qualifies. | `gpu_cases/vector/vector_cuvs_provider_query_vector.sql`; `pkg/sql/plan/apply_indices_provider_child_limit_test.go` `TestProviderChildCuvsSearchRunsPerProviderRow`, `TestProviderChildPreFilterBuildsMembership` |
 
 ## Decision log
 
@@ -725,6 +726,10 @@ partitions routes its centroid search on the CPU (`ivfflat/plan_reader.go`).
   that cannot be built) and a search with no filter on an index that has not synced deletes.
   The search cannot see what the join drops, so `iterative` does not widen there. A per-row
   query vector getting the membership inside each search is #34376.
+- 2026-12-16 (#34376): cagra and ivfpq search per provider row too, as hnsw and ivfflat do: the
+  rewrite takes the provider's vector column as the query vector and puts the search under
+  `CROSS APPLY`; the plugins already read the query vector and the membership from each row's
+  request.
 - 2026-12-16 (#34376): a query vector from a provider row builds the PRE shape on hnsw and
   ivfflat, and every row's search in the APPLY applies the membership, so it is no longer one
   of `auto`'s one-search fallbacks. A provider of several rows keeps the exact sort (#29702). The membership is required for an integer key, as for a
