@@ -548,6 +548,7 @@ type BindContext struct {
 	// Record a pre-group reference on the subquery that requested it.
 	// Sibling subqueries, even in the same argument, can use other inputs.
 	bindingSubquery         *BindContext
+	allowDeepNotExists      bool
 	deepNotExistsCandidates []deepNotExistsCandidate
 	deepExistenceInput      bool
 	aggregateInputRebound   bool

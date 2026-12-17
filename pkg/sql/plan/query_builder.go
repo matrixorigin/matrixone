@@ -7021,7 +7021,7 @@ func (builder *QueryBuilder) bindSelectClause(
 	builder.rewriteRightJoinToLeftJoin(nodeID)
 	if clause.Where != nil {
 		var boundFilterList []*plan.Expr
-		allowDeepNotExists := isRoot && ctx.parent == nil && builder.qry.StmtType == plan.Query_SELECT &&
+		allowDeepNotExists := ctx.allowDeepNotExists && isRoot && ctx.parent == nil && builder.qry.StmtType == plan.Query_SELECT &&
 			!builder.isForUpdate && builder.showMetadata == nil && ctx.publishedView == nil &&
 			clause.InternalIndexBackfillSourceID == 0 && builder.udfExpansionDepth == 0
 		if nodeID, boundFilterList, notCacheable, err = builder.bindWhere(ctx, clause.Where, nodeID, allowDeepNotExists); err != nil {

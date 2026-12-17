@@ -14,6 +14,13 @@ where a.tenant_id = 1 or (a.tenant_id = 0 and exists (
     and not exists (select 1 from acct c where c.code = a.code and c.tenant_id = 1)
 ));
 
+-- The last VALUES row cannot establish non-nullability for the whole column.
+select a.id from (values row(2,cast(null as signed)), row(3,cast(3 as signed))) a(id,k)
+where a.id = 99 or exists (
+    select 1 from assignment b where b.acct_id = a.id
+    and not exists (select 1 from acct c where c.id = a.k)
+) order by a.id;
+
 -- A NOT NULL key on the null-supplying side can still be NULL.
 select a.id from acct a left join acct d on d.id = a.id and a.id = 2
 where a.tenant_id = 1 or (a.tenant_id = 0 and exists (

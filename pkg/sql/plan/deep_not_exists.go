@@ -72,6 +72,14 @@ func (builder *QueryBuilder) stageDeepNotExists(from int32, where []*Expr, ctx *
 // An independent test of C can leave the EXISTS over B, but must stay at
 // that EXISTS site so it does not filter rows accepted by another OR arm.
 func (builder *QueryBuilder) splitDeepNotExists(from int32, where []*Expr, candidates []deepNotExistsCandidate, outer *BindContext) error {
+	// A SEMI pushed below a FULL OUTER JOIN can leave unmatched rows
+	// on the opposite side. Keep the original rejection for this input.
+	if builder.subtreeContains(from, func(node *plan.Node) bool {
+		return node.NodeType == plan.Node_JOIN && node.JoinType == plan.Node_OUTER
+	}) {
+		return builder.deepNotExistsRejected()
+	}
+
 	owners := make(map[*BindContext]int, len(candidates))
 	for i, candidate := range candidates {
 		owners[candidate.owner] = i
@@ -129,11 +137,11 @@ func (builder *QueryBuilder) splitDeepNotExists(from int32, where []*Expr, candi
 		if err != nil {
 			return err
 		}
-		if err = builder.prepareDeepExistenceKeys(from, site.filter.FilterList); err != nil {
+		if err = builder.prepareDeepExistenceKeys(from, outer, site.filter.FilterList); err != nil {
 			return err
 		}
 		filters := DeepCopyExprList(candidate.filter.FilterList)
-		if err = builder.prepareDeepExistenceKeys(from, filters); err != nil {
+		if err = builder.prepareDeepExistenceKeys(from, outer, filters); err != nil {
 			return err
 		}
 		var adjuster correlationDepthAdjuster
@@ -151,7 +159,7 @@ func (builder *QueryBuilder) splitDeepNotExists(from int32, where []*Expr, candi
 // SQL equality, or when a local column already supplies an exact key. A
 // second bare equality on the same local column could be deduplicated using
 // equivalences from an outer join or from a different MARK.
-func (builder *QueryBuilder) prepareDeepExistenceKeys(from int32, filters []*Expr) error {
+func (builder *QueryBuilder) prepareDeepExistenceKeys(from int32, outer *BindContext, filters []*Expr) error {
 	hashColumns := make(map[int32]bool)
 	for i, filter := range filters {
 		fn := filter.GetF()
@@ -176,15 +184,26 @@ func (builder *QueryBuilder) prepareDeepExistenceKeys(from int32, filters []*Exp
 		}
 		hashColumns[column.ColPos] = true
 
-		// The ancestor input can supply NULL via an outer join even for a
-		// declared NOT NULL column. Use the existing MARK null handling.
-		if filter.Typ.NotNullable &&
-			!builder.colRefEffectivelyNotNullableBeforeRemap(GetColExpr(ancestor.Typ, corr.RelPos, corr.ColPos), from) {
+		if filter.Typ.NotNullable && !builder.deepExistenceKeyNotNullable(from, outer, ancestor) {
 			ancestor.Typ.NotNullable = false
 			filter.Typ.NotNullable = false
 		}
 	}
 	return nil
+}
+
+// Trust a declared non-null type only on a direct base-table slot. Derived
+// inputs, such as VALUES, can carry a type inferred from only part of the
+// input. Also check that no join can null-extend the base-table slot.
+func (builder *QueryBuilder) deepExistenceKeyNotNullable(from int32, outer *BindContext, ancestor *Expr) bool {
+	corr := ancestor.GetCorr()
+	binding := outer.bindingByTag[corr.RelPos]
+	source := builder.qry.Nodes[binding.nodeId]
+	if !correlatedSetScan(source) || source.BindingTags[0] != corr.RelPos ||
+		int(corr.ColPos) >= len(source.TableDef.Cols) || !source.TableDef.Cols[corr.ColPos].Typ.NotNullable {
+		return false
+	}
+	return builder.colRefEffectivelyNotNullableBeforeRemap(GetColExpr(ancestor.Typ, corr.RelPos, corr.ColPos), from)
 }
 
 func (builder *QueryBuilder) deepNotExistsRejected() error {

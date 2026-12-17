@@ -2444,6 +2444,9 @@ func TestIndependentDeepNotExists(t *testing.T) {
 				) and 1 = allocation.r_regionkey and a.n_nationkey = allocation.n_nationkey
 			)) order by a.n_nationkey limit 3 offset 1`},
 		{"two_candidates", prefix + branch + " or " + exists},
+		{"outer_full_join_without_candidate", `select a.n_nationkey from tpch.nation a
+			full outer join tpch.region d on a.n_regionkey = d.r_regionkey where
+			exists (select 1 from tpch.nation2 b where b.n_nationkey = a.n_nationkey)`},
 		{"single_level_not_exists", prefix + "not exists (select 1 from tpch.nation2 b where b.n_nationkey = a.n_nationkey)"},
 		{"only_parent_reference", prefix + strings.Replace(exists, "c.n_name = a.n_name", "c.n_name = b.n_name", 1)},
 		{"ancestor_gate", prefix + strings.Replace(exists, "c.n_name = a.n_name", "a.n_regionkey = 1", 1)},
@@ -2461,6 +2464,10 @@ func TestIndependentDeepNotExists(t *testing.T) {
 		name string
 		sql  string
 	}{
+		{"outer_full_join", "select a.n_nationkey from tpch.nation a full outer join tpch.region d on a.n_regionkey = d.r_regionkey where " + exists},
+		{"outer_full_join_in_derived_table", `select a.n_nationkey from (
+			select n.n_nationkey, n.n_name from tpch.nation n full outer join tpch.region d on n.n_regionkey = d.r_regionkey
+		) a where ` + exists},
 		{"direct_intermediate_dependency", prefix + strings.Replace(exists, "c.n_name = a.n_name", "c.n_name = a.n_name and c.n_nationkey = b.n_nationkey", 1)},
 		{"implicit_intermediate_dependency", prefix + strings.Replace(exists, "c.n_name = a.n_name", "c.n_name = a.n_name and c.n_regionkey = r_regionkey", 1)},
 		{"positive_inner_with_intermediate_key", prefix + strings.Replace(exists, "not exists", "exists", 1)},
@@ -2590,6 +2597,7 @@ func buildOrdinaryDeepExistsPublishedSelect(t *testing.T, ctx CompilerContext, s
 func TestIndependentDeepNotExistsMarkScope(t *testing.T) {
 	builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(false), false, false)
 	ctx := NewBindContext(builder, nil)
+	ctx.allowDeepNotExists = true
 	stmts, err := mysql.Parse(t.Context(),
 		"select a.n_nationkey from tpch.nation a where a.n_regionkey = 1 or (a.n_regionkey = 0 and exists ("+
 			independentDeepNotExistsBody+"))", 1)
@@ -2712,6 +2720,37 @@ func TestIndependentDeepNotExistsRepeatedLocalKey(t *testing.T) {
 	})
 }
 
+func TestIndependentDeepNotExistsViewDefinition(t *testing.T) {
+	const selectSQL = "select a.n_nationkey from tpch.nation a where exists (" + independentDeepNotExistsBody + ")"
+	for _, tc := range []struct {
+		name, sql string
+	}{
+		{"direct", "create view v as " + selectSQL},
+		{"parenthesized", "create view v as (" + selectSQL + ")"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stmts, err := mysql.Parse(t.Context(), tc.sql, 1)
+			require.NoError(t, err)
+			defer stmts[0].Free()
+			_, err = BuildPlan(NewMockCompilerContext(false), stmts[0], false)
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrNYI), "%v", err)
+		})
+	}
+}
+
+func TestIndependentDeepNotExistsValuesKeys(t *testing.T) {
+	const sql = `select a.id from (values row(2,cast(null as signed)), row(3,cast(3 as signed))) a(id,k)
+		where a.id = 99 or exists (
+			select 1 from tpch.nation2 b where b.n_nationkey = a.id
+			and not exists (select 1 from tpch.nation c where c.n_nationkey = a.k)
+		) order by a.id`
+	ctx := NewMockCompilerContext(false)
+	for _, table := range []string{"nation", "nation2"} {
+		setDeepExistenceTestColumnType(t, ctx, table, "n_nationkey", types.T_int64)
+	}
+	assertDeepExistenceMarkPredicates(t, ctx, sql, []bool{true}, []bool{true})
+}
+
 func setDeepExistenceTestColumnType(t *testing.T, ctx *MockCompilerContext, table, name string, typ types.T) *ColDef {
 	t.Helper()
 	def := ctx.tables[table]
@@ -2734,7 +2773,9 @@ func assertDeepExistenceMarkPredicates(t *testing.T, ctx CompilerContext, sql st
 	require.NoError(t, err)
 	defer stmts[0].Free()
 	builder := NewQueryBuilder(plan.Query_SELECT, ctx, false, false)
-	root, err := builder.bindSelect(stmts[0].(*tree.Select), NewBindContext(builder, nil), true)
+	bindCtx := NewBindContext(builder, nil)
+	bindCtx.allowDeepNotExists = true
+	root, err := builder.bindSelect(stmts[0].(*tree.Select), bindCtx, true)
 	require.NoError(t, err)
 	var wrappers [][]bool
 	require.False(t, builder.subtreeContains(root, func(node *plan.Node) bool {
