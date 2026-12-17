@@ -314,6 +314,21 @@ _HANDLER_PARENT_WATCH_FD_ENV = "MATRIXONE_HANDLER_PARENT_WATCH_FD"
 # and expose it through PYTHONPATH. Preserve only that runtime path in handler
 # children; the rest of the parent environment remains excluded.
 _HANDLER_ENV_ALLOWLIST = frozenset({"PATH", "PYTHONPATH"})
+# A handler child loads this file as a module, not as a script: Python
+# caches a module's bytecode in __pycache__ but compiles a script on every
+# start, and a child starts for every invocation burst. argv and sys.path[0]
+# stay what "python worker.py --execute-handler" gives.
+_HANDLER_BOOTSTRAP = (
+    "import importlib.util, os, sys\n"
+    "path = sys.argv[1]\n"
+    "sys.argv[:] = sys.argv[1:]\n"
+    "sys.path[0] = os.path.dirname(path)\n"
+    "spec = importlib.util.spec_from_file_location('_mo_udf_handler', path)\n"
+    "module = importlib.util.module_from_spec(spec)\n"
+    "sys.modules[spec.name] = module\n"
+    "spec.loader.exec_module(module)\n"
+    "module.main()\n"
+)
 _MICROS_PER_SECOND = 1_000_000
 _MAX_TIME_MICROS = (838 * 60 * 60 + 59 * 60 + 59) * _MICROS_PER_SECOND
 _MIN_TIMESTAMP = _datetime.datetime(1970, 1, 1, 0, 0, 1, tzinfo=_datetime.timezone.utc)
@@ -3020,7 +3035,7 @@ class _HandlerProcessSession:
             child_env[_HANDLER_PARENT_WATCH_FD_ENV] = str(parent_watch_read_fd)
             popen_kwargs["env"] = child_env
             self._process = subprocess.Popen(
-                [sys.executable, os.path.abspath(__file__), "--execute-handler"],
+                [sys.executable, "-c", _HANDLER_BOOTSTRAP, os.path.abspath(__file__), "--execute-handler"],
                 **popen_kwargs,
             )
             os.close(response_write_fd)

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 
+import ast
 import datetime
 import decimal
 import errno
@@ -789,6 +790,34 @@ class WorkerContractTest(unittest.TestCase):
             client.close()
             if server_thread.is_alive():
                 server_thread.join(2)
+
+    def test_handler_bootstrap_loads_a_cached_module(self):
+        """A handler child sees what "python worker.py --execute-handler"
+        gives it, but its code comes from the bytecode cache: a script would
+        be compiled again for every invocation burst."""
+        with tempfile.TemporaryDirectory(prefix="mo-udf-bootstrap-") as directory:
+            path = pathlib.Path(directory) / "entry.py"
+            path.write_text(
+                "import sys\n"
+                "def main():\n"
+                "    print(repr((sys.argv, sys.path[0], __name__)))\n",
+                encoding="utf-8",
+            )
+            command = [sys.executable, "-c", worker._HANDLER_BOOTSTRAP, str(path), "--execute-handler"]
+            for _ in range(2):
+                result = subprocess.run(
+                    command, capture_output=True, text=True, timeout=30,
+                    env={**os.environ, "PYTHONDONTWRITEBYTECODE": ""},
+                )
+                self.assertEqual(0, result.returncode, result.stderr)
+                argv, path0, name = ast.literal_eval(result.stdout)
+                self.assertEqual([str(path), "--execute-handler"], argv)
+                self.assertEqual(directory, path0)
+                self.assertEqual("_mo_udf_handler", name)
+            self.assertTrue(
+                list((pathlib.Path(directory) / "__pycache__").glob("entry.*.pyc")),
+                "the module's bytecode is cached for the next child",
+            )
 
     def test_inline_contract_rejects_external_handler_import(self):
         with self.assertRaisesRegex(ValueError, "immutable artifact catalog"):
