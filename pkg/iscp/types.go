@@ -92,6 +92,7 @@ type IterationContext struct {
 	lsn       []uint64
 	fromTS    types.TS
 	toTS      types.TS
+	needsInit bool
 }
 
 type ISCPData struct {
@@ -131,13 +132,20 @@ type InitWatermark struct {
 // Intra-System Change Propagation Task Executor
 // iscp executor manages iterations, updates watermarks, and updates the iscp table.
 type ISCPTaskExecutor struct {
-	tables      *btree.BTreeG[*TableEntry]
-	tableMu     sync.RWMutex
-	packer      *types.Packer
-	mp          *mpool.MPool
-	cnUUID      string
-	txnEngine   engine.Engine
-	cnTxnClient client.TxnClient
+	tables       *btree.BTreeG[*TableEntry]
+	tableMu      sync.RWMutex
+	packer       *types.Packer
+	mp           *mpool.MPool
+	cnUUID       string
+	daemonTaskID uint64
+	txnEngine    engine.Engine
+	cnTxnClient  client.TxnClient
+	// Stop uses this lock to interrupt an automatic rebuild before waiting
+	// on runningMu. Explicit Start and Cancel retain their existing owner.
+	recoveryMu     sync.Mutex
+	recoveryCancel context.CancelFunc
+	stopRequests   int
+
 	// rootFS is the CN's root FileService (the one that resolves the LOCAL SSD
 	// sub-service). Set by ISCPTaskExecutorFactory before Start(). Index CDC
 	// consumers that spill to disk (e.g. fulltext2's tail) read it via
@@ -170,6 +178,7 @@ type ISCPTaskExecutor struct {
 	runtimeMu        sync.Mutex
 	fencedJobs       map[JobRuntimeKey]JobFence
 	runningConsumers map[JobRuntimeKey]map[uint64]*RunningJobConsumer
+	fencedRepairs    map[JobRuntimeKey]uint64
 }
 
 type JobRuntimeKey struct {

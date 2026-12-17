@@ -17,7 +17,6 @@ package iscp
 import (
 	"context"
 	"encoding/hex"
-	"errors"
 	"fmt"
 	"slices"
 
@@ -452,6 +451,9 @@ func getTxn(
 	options ...client.TxnOption,
 ) (client.TxnOperator, error) {
 	nowTs := cnEngine.LatestLogtailAppliedTime()
+	if committed := cnTxnClient.GetLatestCommitTS(); committed.Greater(nowTs) {
+		nowTs = committed
+	}
 	createByOpt := client.WithTxnCreateBy(
 		0,
 		"",
@@ -459,11 +461,13 @@ func getTxn(
 		0)
 	op, err := cnTxnClient.New(ctx, nowTs, append(options, createByOpt)...)
 	if err != nil {
-		return nil, err
+		return nil, finishISCPTransaction(ctx, op, err)
 	}
-	err = cnEngine.New(ctx, op)
-	if err != nil {
-		return nil, errors.Join(err, op.Rollback(ctx))
+	if op == nil {
+		return nil, moerr.NewInternalError(ctx, "iscp transaction client returned a nil transaction")
+	}
+	if err = cnEngine.New(ctx, op); err != nil {
+		return nil, finishISCPTransaction(ctx, op, err)
 	}
 	return op, nil
 }

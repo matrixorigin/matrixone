@@ -50,6 +50,10 @@ type catalogWriteTestClient struct {
 	newTxn func() client.TxnOperator
 }
 
+func (catalogWriteTestClient) GetLatestCommitTS() timestamp.Timestamp {
+	return timestamp.Timestamp{}
+}
+
 func (c catalogWriteTestClient) New(context.Context, timestamp.Timestamp, ...client.TxnOption) (client.TxnOperator, error) {
 	return c.newTxn(), nil
 }
@@ -191,72 +195,26 @@ func TestGetJobSpecsReadsAcrossBatchesAndMatchesJobsByKey(t *testing.T) {
 	require.Equal(t, uint64(22), prevStatuses[1].LSN)
 }
 
-func TestGetJobSpecsMissingJobFlushesPermanentErrorWithoutNilStatuses(t *testing.T) {
-	oldExecWithResult := ExecWithResult
-	oldFlushJobStatusOnIterationState := FlushJobStatusOnIterationState
-	defer func() {
-		ExecWithResult = oldExecWithResult
-		FlushJobStatusOnIterationState = oldFlushJobStatusOnIterationState
-	}()
-
-	result, mp := newISCPLogResult(t, []iscpLogBatch{
-		{
-			jobNames:   []string{"index_idx02"},
-			jobIDs:     []uint64{2},
-			jobSpecs:   []string{mustMarshalJobSpec(t, "idx02")},
-			jobStatuss: []string{mustMarshalJobStatus(t, 22, JobStage_Running)},
-		},
-	})
-	defer func() {
-		require.Equal(t, int64(0), mp.CurrNB())
-		mpool.DeleteMPool(mp)
-	}()
-
+func TestGetJobSpecsLeavesRetiredGenerationOutOfIteration(t *testing.T) {
+	oldExec := ExecWithResult
+	t.Cleanup(func() { ExecWithResult = oldExec })
+	result, mp := newISCPLogResult(t, []iscpLogBatch{{
+		jobNames: []string{"live"}, jobIDs: []uint64{2}, jobSpecs: []string{mustMarshalJobSpec(t, "idx02")},
+		jobStatuss: []string{mustMarshalJobStatus(t, 22, JobStage_Running)},
+	}})
+	defer mpool.DeleteMPool(mp)
 	ExecWithResult = func(context.Context, string, string, client.TxnOperator) (executor.Result, error) {
 		return result, nil
 	}
-
-	var capturedStatuses []*JobStatus
-	FlushJobStatusOnIterationState = func(
-		_ context.Context,
-		_ string,
-		_ engine.Engine,
-		_ client.TxnClient,
-		_ uint32,
-		_ uint64,
-		_ []string,
-		_ []uint64,
-		_ []uint64,
-		jobStatuses []*JobStatus,
-		_ types.TS,
-		_ int8,
-		_ []uint64,
-	) error {
-		capturedStatuses = jobStatuses
-		return nil
-	}
-
-	_, _, err := GetJobSpecs(
-		context.Background(),
-		"",
-		nil,
-		nil,
-		nil,
-		0,
-		42,
-		[]string{"index_idx01", "index_idx02"},
-		[]uint64{101, 202},
-		types.TS{},
-		make([]*JobStatus, 2),
-		[]uint64{3, 2},
-	)
-	require.Error(t, err)
-	require.True(t, isPermanentError(err))
-	require.Len(t, capturedStatuses, 2)
-	require.NotNil(t, capturedStatuses[0])
-	require.NotNil(t, capturedStatuses[1])
-	require.Equal(t, uint64(101), capturedStatuses[0].LSN)
-	require.Equal(t, uint64(202), capturedStatuses[1].LSN)
+	iter := NewIterationContext(0, 42, []string{"retired", "live"}, []uint64{1, 2}, []uint64{3, 23}, types.TS{}, types.TS{})
+	specs, previous, err := GetJobSpecs(t.Context(), "", nil, nil, nil, 0, 42, iter.jobNames, iter.lsn, types.TS{}, nil, iter.jobIDs)
+	require.NoError(t, err)
+	kept, specs, previous, err := skipPublishedJobs(t.Context(), "", nil, iter, specs, previous)
+	require.NoError(t, err)
+	require.Equal(t, []string{"live"}, kept.jobNames)
+	require.Equal(t, "idx02", specs[0].IndexName)
+	require.Equal(t, uint64(22), previous[0].LSN)
+	require.Zero(t, mp.CurrNB())
 }
 
 func TestGetJobSpecsFlushesPermanentErrorForInvalidRows(t *testing.T) {
@@ -583,7 +541,7 @@ func TestGetJobSpecsPermanentErrorFailsWhenFlushReturnsError(t *testing.T) {
 
 	result, mp := newISCPLogResult(t, []iscpLogBatch{
 		{
-			jobNames:   []string{"index_idx02"},
+			jobNames:   []string{"unexpected"},
 			jobIDs:     []uint64{2},
 			jobSpecs:   []string{mustMarshalJobSpec(t, "idx02")},
 			jobStatuss: []string{mustMarshalJobStatus(t, 22, JobStage_Running)},
