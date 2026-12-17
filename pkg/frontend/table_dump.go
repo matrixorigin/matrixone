@@ -360,7 +360,8 @@ func tableDumpExpressionSemantics(def *plan.TableDef) (signature string, legacyC
 			fid, _ := function.DecodeOverloadID(id)
 			if fid == function.CONVERT_TZ && typ.Id == int32(types.T_datetime) ||
 				fid == function.STR_TO_DATE && (len(node.F.Args) != 3 || !node.F.Args[2].GetLit().GetIsnull()) ||
-				function.IsFullPrecisionTemporalComparison(id) {
+				function.IsFullPrecisionTemporalComparison(id) &&
+					!tableDumpLegacyTemporalComparisonCompatible(fid, node.F.Args) {
 				legacyCompatible = false
 			}
 			fn := &plan.Function{Func: &plan.ObjectRef{Obj: id}, Args: make([]*plan.Expr, len(node.F.Args))}
@@ -431,6 +432,152 @@ func tableDumpExpressionSemantics(def *plan.TableDef) (signature string, legacyC
 		legacyCompatible = !tableDumpAmbiguousGeneratedOrigins(def, ordinals, generatedRefs, generatedOrigins)
 	}
 	return "v2:" + hex.EncodeToString(hash.Sum(nil)), legacyCompatible, nil
+}
+
+func tableDumpCastSource(expr *plan.Expr) (*plan.Expr, bool) {
+	fn := expr.GetF()
+	if fn == nil || fn.GetFunc() == nil || len(fn.Args) != 2 {
+		return nil, false
+	}
+	fid, _ := function.DecodeOverloadID(fn.Func.Obj)
+	if fid != function.CAST {
+		return nil, false
+	}
+	return fn.Args[0], true
+}
+
+func tableDumpLosslessTemporalLiteral(expr *plan.Expr, domain types.T, scale int32) bool {
+	lit := expr.GetLit()
+	if lit == nil {
+		return false
+	}
+	if lit.Isnull {
+		return true
+	}
+	switch domain {
+	case types.T_datetime:
+		v, ok := lit.Value.(*plan.Literal_Datetimeval)
+		if !ok {
+			return false
+		}
+		dt := types.Datetime(v.Datetimeval)
+		return dt >= 0 && dt.TruncateToScale(scale) == dt && dt.TruncateToScaleWithoutRounding(scale) == dt
+	case types.T_timestamp:
+		v, ok := lit.Value.(*plan.Literal_Timestampval)
+		if !ok {
+			return false
+		}
+		ts := types.Timestamp(v.Timestampval)
+		return ts >= 0 && ts.TruncateToScale(scale) == ts && ts.TruncateToScaleWithoutRounding(scale) == ts
+	default:
+		return false
+	}
+}
+
+func tableDumpLosslessTextTemporalLiteral(src *plan.Expr, scale int32) bool {
+	lit := src.GetLit()
+	if lit == nil {
+		return false
+	}
+	if lit.Isnull {
+		return true
+	}
+	sval, ok := lit.Value.(*plan.Literal_Sval)
+	if !ok {
+		return false
+	}
+	full, err := types.ParseDatetime(sval.Sval, 6)
+	if err != nil {
+		return false
+	}
+	narrow, err := types.ParseDatetime(sval.Sval, scale)
+	return err == nil && full == narrow
+}
+
+func tableDumpKnownNonNullTemporalArg(expr *plan.Expr) bool {
+	if expr == nil {
+		return false
+	}
+	if lit := expr.GetLit(); lit != nil {
+		return !lit.Isnull
+	}
+	src, isCast := tableDumpCastSource(expr)
+	if !isCast {
+		return false
+	}
+	lit := src.GetLit()
+	if lit == nil || lit.Isnull {
+		return false
+	}
+	sval, ok := lit.Value.(*plan.Literal_Sval)
+	if !ok {
+		return false
+	}
+	_, err := types.ParseDatetime(sval.Sval, 6)
+	return err == nil
+}
+
+// tableDumpLegacyTemporalComparisonCompatible reports whether a freshly bound
+// slot-2 temporal comparison has identical runtime semantics to v4.2.9 slot 0.
+// It fails closed whenever fractional precision, cross-type rounding, or
+// three-valued BETWEEN NULL propagation could diverge.
+func tableDumpLegacyTemporalComparisonCompatible(fid int32, args []*plan.Expr) bool {
+	if fid == function.BETWEEN {
+		if len(args) != 3 {
+			return false
+		}
+		if !tableDumpKnownNonNullTemporalArg(args[1]) || !tableDumpKnownNonNullTemporalArg(args[2]) {
+			return false
+		}
+	} else if len(args) != 2 {
+		return false
+	}
+
+	domain := types.T(args[0].Typ.Id)
+	if domain != types.T_datetime && domain != types.T_timestamp {
+		return false
+	}
+	baseScale := int32(-1)
+	for _, arg := range args {
+		if arg == nil || types.T(arg.Typ.Id) != domain {
+			return false
+		}
+		if src, isCast := tableDumpCastSource(arg); isCast {
+			srcOid := types.T(src.Typ.Id)
+			if srcOid.IsMySQLString() || srcOid == types.T_any {
+				continue
+			}
+			if domain == types.T_timestamp && srcOid == types.T_datetime {
+				return false
+			}
+		}
+		if baseScale < 0 || arg.Typ.Scale < baseScale {
+			baseScale = arg.Typ.Scale
+		}
+	}
+	if baseScale < 0 || baseScale > 6 {
+		return false
+	}
+	for _, arg := range args {
+		src, isCast := tableDumpCastSource(arg)
+		if !isCast {
+			if arg.Typ.Scale > baseScale && !tableDumpLosslessTemporalLiteral(arg, domain, baseScale) {
+				return false
+			}
+			continue
+		}
+		srcOid := types.T(src.Typ.Id)
+		if !srcOid.IsMySQLString() && srcOid != types.T_any {
+			continue
+		}
+		if baseScale == 6 {
+			continue
+		}
+		if !tableDumpLosslessTextTemporalLiteral(src, baseScale) {
+			return false
+		}
+	}
+	return true
 }
 
 type tableDumpSQLToken struct {

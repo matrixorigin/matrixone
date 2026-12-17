@@ -1436,3 +1436,75 @@ func TestTableSchemaHashFallback(t *testing.T) {
 	_, err = tableSchemaHash(&plan.TableDef{Createsql: "not valid sql", Cols: []*plan.ColDef{{Name: "a"}}})
 	require.Error(t, err)
 }
+
+func TestTableDumpLegacyTemporalComparisonCompatibility(t *testing.T) {
+	mock := sqlplan.NewMockOptimizer(false)
+	build := func(ddl string) *plan.TableDef {
+		t.Helper()
+		stmt, err := mysql.ParseOne(t.Context(), ddl, 1)
+		require.NoError(t, err)
+		defer stmt.Free()
+		p, err := sqlplan.BuildPlan(mock.CurrentContext(), stmt, false)
+		require.NoError(t, err)
+		return p.GetDdl().GetCreateTable().TableDef
+	}
+	hasSlot2 := func(expr *plan.Expr) bool {
+		found := false
+		var walk func(*plan.Expr)
+		walk = func(e *plan.Expr) {
+			if e == nil || found {
+				return
+			}
+			if fn := e.GetF(); fn != nil {
+				if fn.GetFunc() != nil && function.IsFullPrecisionTemporalComparison(fn.Func.Obj) {
+					found = true
+					return
+				}
+				for _, arg := range fn.Args {
+					walk(arg)
+				}
+			}
+		}
+		walk(expr)
+		return found
+	}
+
+	v429Manifest, err := decodeTableDumpManifest([]byte(`{"version":1,"schema_hash":"placeholder"}`))
+	require.NoError(t, err)
+	require.Empty(t, v429Manifest.ExpressionSemantics)
+
+	for _, tc := range []struct {
+		name           string
+		ddl            string
+		wantCompatible bool
+	}{
+		{"datetime6 exact literal", "create table dst(id int primary key, d datetime(6), check (d >= '2024-01-01 00:00:00'))", true},
+		{"timestamp6 exact literal", "create table dst(id int primary key, ts timestamp(6), check (ts >= '2024-01-01 00:00:00'))", true},
+		{"datetime0 lossless literal", "create table dst(id int primary key, d datetime(0), check (d >= '2024-01-01 00:00:00'))", true},
+		{"timestamp0 lossless literal", "create table dst(id int primary key, ts timestamp(0), check (ts >= '2024-01-01 00:00:00'))", true},
+		{"datetime6 between non-null literals", "create table dst(id int primary key, d datetime(6), check (d between '2024-01-01 00:00:00' and '2024-12-31 23:59:59'))", true},
+		{"negative control: datetime0 precision-changing literal", "create table dst(id int primary key, d datetime(0), check (d = '2024-01-01 00:00:00.123456'))", false},
+		{"negative control: timestamp0 precision-changing literal", "create table dst(id int primary key, ts timestamp(0), check (ts = '2024-01-01 00:00:00.123456'))", false},
+		{"negative control: datetime0 dynamic varchar", "create table dst(id int primary key, d datetime(0), s varchar(32), check (d = s))", false},
+		{"negative control: mixed datetime6 vs timestamp0", "create table dst(id int primary key, d datetime(6), check (d = cast('2024-01-01 00:00:00' as timestamp(0))))", false},
+		{"negative control: nullable between bounds", "create table dst(id int primary key, d datetime(6), lo varchar(32), hi varchar(32), check (d between lo and hi))", false},
+		{"negative control: str_to_date inside comparison", "create table dst(id int primary key, d datetime(6), s varchar(32), check (str_to_date(s, '%Y-%m-%d %H:%i:%s') < '2025-01-01 00:00:00'))", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			candidate := build(tc.ddl)
+			require.Len(t, candidate.Checks, 1)
+			require.True(t, hasSlot2(candidate.Checks[0].Check))
+			profile, legacyCompatible, err := tableDumpExpressionSemantics(candidate)
+			require.NoError(t, err)
+			require.True(t, strings.HasPrefix(profile, "v2:"))
+			require.Equal(t, tc.wantCompatible, legacyCompatible)
+			err = validateTableDumpExpressionBindings(candidate, v429Manifest.ExpressionSemantics)
+			if tc.wantCompatible {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, "expression bindings")
+			}
+			require.NoError(t, validateTableDumpExpressionBindings(candidate, profile))
+		})
+	}
+}

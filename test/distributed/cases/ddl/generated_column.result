@@ -248,15 +248,14 @@ create table t21 (a int, b int, c int generated always as (a + b) stored);
 alter table t21 change column a a2 int;
 invalid input: Cannot modify column 'a': generated column 'c' depends on it
 alter table t21 change column a a bigint;
-invalid input: Cannot modify column 'a': generated column 'c' depends on it
 desc t21;
 ➤ Field[1,0,0]  ¦  Type[1,0,0]  ¦  Null[1,0,0]  ¦  Key[1,0,0]  ¦  Default[1,0,0]  ¦  Extra[1,0,0]  ¦  Comment[1,0,0]  𝄀
-a  ¦  INT(32)  ¦  YES  ¦    ¦  null  ¦    ¦    𝄀
+a  ¦  BIGINT(64)  ¦  YES  ¦    ¦  null  ¦    ¦    𝄀
 b  ¦  INT(32)  ¦  YES  ¦    ¦  null  ¦    ¦    𝄀
 c  ¦  INT(32)  ¦  YES  ¦    ¦  null  ¦  STORED GENERATED  ¦  
 create table t22 (a int, b int generated always as (a + 1) stored);
 alter table t22 change column a a int generated always as (b + 1) stored;
-invalid input: Cannot modify column 'a': generated column 'b' depends on it
+invalid input: generated column 'a' has a circular dependency
 create table t23 (a int, c int generated always as (a + b) stored, b int);
 insert into t23 (a, b) values (1, 2);
 select * from t23;

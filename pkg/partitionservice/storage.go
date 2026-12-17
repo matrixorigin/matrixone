@@ -987,7 +987,7 @@ func (s *storage) updatePartitionCount(
 }
 
 func repartitionCopyStatement(def *plan.TableDef, target string) (string, executor.StatementOption) {
-	var columns []string
+	columns := make([]string, 0, len(def.Cols))
 	var copyGenerated bool
 	for _, col := range def.Cols {
 		if col.Hidden {
