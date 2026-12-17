@@ -49,7 +49,7 @@ CREATE TABLE t_float32 (
 
 INSERT INTO t_float32 VALUES (1, 9.0), (2, 9.5), (3, 10.0);
 
--- Should NOT have cast on column: FLOAT32 = DECIMAL
+-- FLOAT32 = DECIMAL compares in DOUBLE instead of rounding the decimal bound.
 -- @separator:table
 EXPLAIN SELECT * FROM t_float32 WHERE val = 9.0;
 
@@ -131,7 +131,7 @@ SELECT COUNT(*) FROM t_float32 WHERE val <> 9;
 -- Test 6: Column compared with expressions/functions
 -- Verify optimization works for non-constant expressions too
 
--- FLOAT = CAST expression
+-- FLOAT = CAST-to-DECIMAL expression also compares in DOUBLE.
 -- @separator:table
 EXPLAIN SELECT * FROM t_float32 WHERE val = CAST(9.0 AS DECIMAL);
 

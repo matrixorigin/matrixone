@@ -61,6 +61,7 @@ INSERT INTO test_table VALUES(0, @float1_num, @double_num1), (1, @float2_num, @d
 
 INSERT INTO test_table VALUES(0, 1.2345678, 1.223344556677889900), (1, 1.876599999432, 1.223344556677889900);
 select * from test_table;
+-- The decimal literal differs from the stored FLOAT value in the DOUBLE comparison domain.
 select * from test_table where fl=1.2345678;
 
 SET @fl_hit=1.2345678;
