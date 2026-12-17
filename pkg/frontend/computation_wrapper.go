@@ -3323,6 +3323,9 @@ func compileOutputCallback(
 			}
 			if session, ok := ses.(*Session); ok {
 				if ep := session.GetExportConfig(); ep.needExportToFile() {
+					// The export file is an externally visible result prefix. Publish
+					// before writing so sequence retry cannot replay partial output.
+					markSequenceRetryPublished(execCtx)
 					return ep.Write(execCtx, crs, bat)
 				}
 			}

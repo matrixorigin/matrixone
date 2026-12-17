@@ -30,6 +30,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/perfcounter"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
 
 type explainOutfileTestWriter struct {
@@ -240,6 +241,74 @@ func TestExplainAnalyzeOutfileWriterError(t *testing.T) {
 	requireExportFinished(t, ep)
 	ses.ClearExportParam()
 	require.Nil(t, ses.GetExportConfig())
+}
+
+func TestExplainAnalyzeOutfileSequenceRetryPublication(t *testing.T) {
+	installRetryState := func(ses *Session) *process.SequenceRetryState {
+		retryState := process.NewSequenceRetryState()
+		ses.proc.GetSessionInfo().SeqRetry = retryState
+		return retryState
+	}
+
+	t.Run("export publishes before retry boundary", func(t *testing.T) {
+		cfg := newDiffCSVUserConfig()
+		cfg.FilePath = filepath.Join(t.TempDir(), "published.csv")
+		ses, execCtx, ep, _ := newExplainOutfileContext(t, cfg)
+		retryState := installRetryState(ses)
+
+		require.False(t, retryState.Published(), "no result exists before the first export batch")
+		require.NoError(t, executeResultRowStmt(ses, execCtx))
+		require.True(t, retryState.Published(),
+			"the real export callback must make sequence retry arbitration decline replay")
+		requireExportFinished(t, ep)
+		contents, err := os.ReadFile(cfg.FilePath)
+		require.NoError(t, err)
+		require.Equal(t, "1\n2\n3\n", string(contents))
+	})
+
+	t.Run("nil batch stays unpublished", func(t *testing.T) {
+		cfg := newDiffCSVUserConfig()
+		cfg.FilePath = filepath.Join(t.TempDir(), "nil.csv")
+		ses, execCtx, ep, _ := newExplainOutfileContext(t, cfg)
+		retryState := installRetryState(ses)
+		execCtx.runner = exportStatusRunner{run: func() error {
+			return compileOutputCallback(execCtx, ses, execCtx.stmt, nil)(nil, nil)
+		}}
+
+		require.NoError(t, executeResultRowStmt(ses, execCtx))
+		require.False(t, retryState.Published(), "the nil early-out has no externally visible batch")
+		requireExportFinished(t, ep)
+	})
+
+	t.Run("without outfile stays unpublished", func(t *testing.T) {
+		ses, execCtx, ep, writer := newExplainOutfileContext(t, nil)
+		retryState := installRetryState(ses)
+
+		require.NoError(t, executeResultRowStmt(ses, execCtx))
+		require.Nil(t, ep)
+		require.False(t, retryState.Published(), "discard-only EXPLAIN output is not a result publication")
+		require.Zero(t, writer.otherRows)
+	})
+
+	t.Run("write failure is already published", func(t *testing.T) {
+		cfg := newDiffCSVUserConfig()
+		cfg.FilePath = filepath.Join(t.TempDir(), "write-error.csv")
+		ses, execCtx, ep, _ := newExplainOutfileContext(t, cfg)
+		retryState := installRetryState(ses)
+		injected := errors.New("injected ordered export failure")
+		publishedAtWrite := false
+		originalWrite := Write
+		Write = func(*ExportConfig, []byte) (int, error) {
+			publishedAtWrite = retryState.Published()
+			return 0, injected
+		}
+		t.Cleanup(func() { Write = originalWrite })
+
+		require.ErrorIs(t, executeResultRowStmt(ses, execCtx), injected)
+		require.True(t, publishedAtWrite, "publication must precede the attempted export write")
+		require.True(t, retryState.Published(), "a failed write cannot make a partial export replayable")
+		requireExportFinished(t, ep)
+	})
 }
 
 func TestExplainAnalyzeOutfilePanic(t *testing.T) {
