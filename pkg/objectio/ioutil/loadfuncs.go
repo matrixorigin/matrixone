@@ -17,6 +17,7 @@ package ioutil
 import (
 	"context"
 	"math"
+	"slices"
 
 	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -858,11 +859,10 @@ func LoadOneBlockWithSpecialLayout(
 	if data.BlockHeader().Appendable() {
 		sortKey = data.BlockHeader().SortKey()
 	}
-	layout = objectio.ResolveSpecialColumnLayout(data.GetBlockMeta(uint32(key.ID())))
-	idxes := make([]uint16, data.BlockHeader().ColumnCount())
-	for i := range idxes {
-		idxes[i] = uint16(i)
-	}
+	blockMeta := data.GetBlockMeta(uint32(key.ID()))
+	rawLayout := objectio.ResolveSpecialColumnLayout(blockMeta)
+	idxes := objectio.PersistedColumnSeqnums(blockMeta)
+	layout = objectio.RemapSpecialColumnLayout(rawLayout, idxes)
 	bat, err := objectio.ReadOneBlockAllColumns(ctx, &data, key.Name().String(),
 		uint32(key.ID()), idxes, fileservice.SkipAllCache, fs)
 	return bat, sortKey, layout, err
@@ -941,22 +941,32 @@ func LoadBlocksWithSpecialLayouts(
 	blockIDs []uint16,
 	mp *mpool.MPool,
 ) ([]*batch.Batch, []objectio.SpecialColumnLayout, error) {
+	if len(blockIDs) == 0 {
+		return nil, nil, nil
+	}
 	meta, err := objectio.FastLoadObjectMeta(ctx, &key, false, fs)
 	if err != nil {
 		return nil, nil, err
 	}
 	data := meta.MustGetMeta(objectio.SchemaData)
-	cols := make([]uint16, data.BlockHeader().ColumnCount())
-	for i := range cols {
-		cols[i] = uint16(i)
+	cols := objectio.PersistedColumnSeqnums(data.GetBlockMeta(uint32(blockIDs[0])))
+	layouts := make([]objectio.SpecialColumnLayout, len(blockIDs))
+	for i, id := range blockIDs {
+		blockMeta := data.GetBlockMeta(uint32(id))
+		if i > 0 {
+			blockCols := objectio.PersistedColumnSeqnums(blockMeta)
+			if !slices.Equal(blockCols, cols) {
+				return nil, nil, moerr.NewInternalErrorNoCtx("block column layout mismatch within object")
+			}
+		}
+		layouts[i] = objectio.RemapSpecialColumnLayout(
+			objectio.ResolveSpecialColumnLayout(blockMeta),
+			cols,
+		)
 	}
 	batches, err := objectio.ReadBlocksAllColumns(ctx, &data, key.Name().String(), blockIDs, cols, fileservice.SkipAllCache, fs, mp)
 	if err != nil {
 		return nil, nil, err
-	}
-	layouts := make([]objectio.SpecialColumnLayout, len(blockIDs))
-	for i, id := range blockIDs {
-		layouts[i] = objectio.ResolveSpecialColumnLayout(data.GetBlockMeta(uint32(id)))
 	}
 	return batches, layouts, nil
 }

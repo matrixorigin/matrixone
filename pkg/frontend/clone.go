@@ -46,6 +46,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/matrixorigin/matrixone/pkg/util/sysview"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
@@ -269,6 +270,119 @@ func withCloneLockContext(
 	return lockRows()
 }
 
+func lockTableCatalogRowWithProcess(
+	ctx context.Context,
+	lockProc *process.Process,
+	accountID uint32,
+	databaseName, tableName string,
+	mode lock.LockMode,
+) error {
+	if lockProc == nil || lockProc.Base == nil {
+		return moerr.NewInternalError(ctx, "table catalog lock requires a process")
+	}
+	txnOp := lockProc.GetTxnOperator()
+	if txnOp == nil {
+		return moerr.NewInternalError(ctx, "table catalog lock requires an active transaction")
+	}
+	if !txnOp.Txn().IsPessimistic() {
+		return moerr.NewNotSupported(ctx, "table catalog lock requires a pessimistic transaction")
+	}
+	if lockProc.GetLockService() == nil {
+		return moerr.NewInternalError(ctx, "table catalog lock requires a lock service")
+	}
+	if lockProc.Mp() == nil {
+		return moerr.NewInternalError(ctx, "table catalog lock requires a memory pool")
+	}
+	eng := lockProc.GetSessionInfo().StorageEngine
+	if eng == nil {
+		return moerr.NewInternalError(ctx, "table catalog lock requires a storage engine")
+	}
+	if ee, ok := eng.(*engine.EntireEngine); ok && (ee == nil || ee.Engine == nil) {
+		return moerr.NewInternalError(ctx, "table catalog lock requires a storage engine")
+	}
+	sourceCtx := defines.AttachAccountId(ctx, accountID)
+	db, err := eng.Database(sourceCtx, catalog.MO_CATALOG, txnOp)
+	if err != nil {
+		return err
+	}
+	rel, err := db.Relation(sourceCtx, catalog.MO_TABLES, nil)
+	if err != nil {
+		return err
+	}
+	lockBat, err := cloneCatalogLockBatch(
+		lockProc, accountID, databaseName, tableName,
+	)
+	if err != nil {
+		return err
+	}
+	defer lockBat.Vecs[0].Free(lockProc.Mp())
+	// DDL (lockMoTable) locks this exact mo_tables composite key
+	// (account_id, reldatabase, relname) in group = accountID.
+	return withCloneLockContext(lockProc, sourceCtx, func() error {
+		return lockop.LockRows(
+			eng,
+			lockProc,
+			rel,
+			rel.GetTableID(sourceCtx),
+			lockBat,
+			0,
+			*lockBat.Vecs[0].GetType(),
+			mode,
+			lock.Sharding_None,
+			accountID,
+		)
+	})
+}
+
+func newTableCatalogLockProcess(
+	ctx context.Context,
+	ses *Session,
+	bh BackgroundExec,
+) (*process.Process, error) {
+	back, ok := bh.(*backExec)
+	if !ok || back == nil || back.backSes == nil {
+		return nil, moerr.NewInternalError(ctx, "table catalog lock requires a background executor")
+	}
+	txnHandler := back.backSes.GetTxnHandler()
+	if txnHandler == nil {
+		return nil, moerr.NewInternalError(ctx, "table catalog lock requires a transaction handler")
+	}
+	txnOp := txnHandler.GetTxn()
+	if txnOp == nil {
+		return nil, moerr.NewInternalError(ctx, "table catalog lock requires an active transaction")
+	}
+	if ses == nil {
+		ses = upstreamUserSession(back.backSes)
+	}
+	if ses == nil || ses.proc == nil || ses.proc.Base == nil {
+		return nil, moerr.NewInternalError(ctx, "table catalog lock requires a session-backed executor")
+	}
+	lockProc := newCloneLockProcess(ctx, ses, txnOp)
+	if lockProc.Base.SessionInfo.StorageEngine == nil {
+		lockProc.Base.SessionInfo.StorageEngine = txnHandler.GetStorage()
+	}
+	return lockProc, nil
+}
+
+// lockTableCatalogRow acquires an explicit row lock on mo_catalog.mo_tables
+// for (accountID, databaseName, tableName) in group = accountID using the
+// background executor's active pessimistic transaction.
+func lockTableCatalogRow(
+	ctx context.Context,
+	ses *Session,
+	bh BackgroundExec,
+	accountID uint32,
+	databaseName, tableName string,
+	mode lock.LockMode,
+) error {
+	lockProc, err := newTableCatalogLockProcess(ctx, ses, bh)
+	if err != nil {
+		return err
+	}
+	defer lockProc.Free()
+	return lockTableCatalogRowWithProcess(ctx, lockProc, accountID, databaseName, tableName, mode)
+}
+
 func lockDataBranchCloneSource(
 	ctx context.Context,
 	ses *Session,
@@ -285,40 +399,12 @@ func lockDataBranchCloneSource(
 	if err := validateDataBranchCreateTxn(txnOp.Txn().IsPessimistic()); err != nil {
 		return err
 	}
-	sourceCtx := defines.AttachAccountId(ctx, fromAccountID)
-	eng := lockProc.GetSessionInfo().StorageEngine
-	db, err := eng.Database(sourceCtx, catalog.MO_CATALOG, txnOp)
-	if err != nil {
-		return err
-	}
-	rel, err := db.Relation(sourceCtx, catalog.MO_TABLES, nil)
-	if err != nil {
-		return err
-	}
-	lockBat, err := cloneCatalogLockBatch(
-		lockProc, fromAccountID, databaseName, tableName,
-	)
-	if err != nil {
-		return err
-	}
-	defer lockBat.Vecs[0].Free(lockProc.Mp())
 	// ALTER locks this exact mo_tables composite key exclusively. A shared
 	// catalog-row lock serializes source-ID/snapshot selection with ALTER while
 	// allowing source-table DML and sibling branch clones to continue.
-	return withCloneLockContext(lockProc, sourceCtx, func() error {
-		return lockop.LockRows(
-			eng,
-			lockProc,
-			rel,
-			rel.GetTableID(sourceCtx),
-			lockBat,
-			0,
-			*lockBat.Vecs[0].GetType(),
-			lock.LockMode_Shared,
-			lock.Sharding_None,
-			fromAccountID,
-		)
-	})
+	return lockTableCatalogRowWithProcess(
+		ctx, lockProc, fromAccountID, databaseName, tableName, lock.LockMode_Shared,
+	)
 }
 
 func lockDatabaseCatalogRow(

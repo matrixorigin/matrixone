@@ -127,10 +127,33 @@ func TestJoinBuildDomainKeys(t *testing.T) {
 		{5_000_000, 150_000_000, 5_000_000}, // past 4 MiB: the estimate's own size
 		{500_000, 150_000_000, 3_355_443},   // 8x would pass 4 MiB of filter
 		{2_970_000, 20_000_000, 3_355_443},  // TPC-H Q16: still the 4 MiB its estimate needs
-		{1_000, 10_000, 5_000},              // capped by the accepted build
+		{1_000, 10_000, 8_000},              // 8x the estimate
+		{2_000, 10_000, 9_000},              // capped by the accepted build
 		{1_000, 1_000, 1_000},               // never below the estimate
-		{10_000, 15_000, 10_000},            // the estimate already exceeds the accepted build
+		{20_000, 15_000, 20_000},            // the estimate already exceeds the accepted build
 	} {
 		require.Equal(t, tc.want, joinBuildDomainKeys(tc.estimate, tc.ndv), "%+v", tc)
 	}
+}
+
+// An estimate above what the domain's memory cap can size is clamped to the
+// largest filter that fits, not refused: TPC-H Q9 estimates 120M build rows
+// for 32.6M.
+func TestJoinBuildDomainFittingRows(t *testing.T) {
+	typ := types.T_int64
+	const sources, probes, ndv = 10, 10, 150e6
+	require.Equal(t, float64(1e6), joinBuildDomainFittingRows(typ, 1e6, sources, probes, ndv), "a fitting estimate is kept")
+	fitted := joinBuildDomainFittingRows(typ, 120e6, sources, probes, ndv)
+	require.Less(t, fitted, 120e6)
+	domain, peak := runtimefilter.NewLocalDomain(typ, int64(fitted), sources, probes, ndv)
+	require.NotNil(t, domain, "the clamped estimate fits")
+	require.LessOrEqual(t, peak, runtimefilter.LocalDomainQueryCap)
+	domain, _ = runtimefilter.NewLocalDomain(typ, int64(fitted)+1<<20, sources, probes, ndv)
+	require.Nil(t, domain, "the clamp is the largest that fits, up to the allocator's size classes")
+	require.Equal(t, float64(1), joinBuildDomainFittingRows(typ, 1, sources, probes, ndv))
+}
+
+// The planner predicts which scan-sourced domains switch themselves off.
+func TestScanDomainMaxPassAgrees(t *testing.T) {
+	require.Equal(t, runtimefilter.ScanDomainMaxPass, plan2.ScanDomainMaxPass)
 }

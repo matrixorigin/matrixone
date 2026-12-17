@@ -16,9 +16,11 @@ package clusteradmission
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -207,7 +209,12 @@ func TestAdmissionSubprocessHelper(t *testing.T) {
 		return
 	}
 	manager := NewManager(os.Getenv(helperPathEnv), time.Millisecond)
-	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	// Only the negative probe expects the acquisition deadline to expire.
+	timeout := 5 * time.Second
+	if mode == "blocked" {
+		timeout = 100 * time.Millisecond
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), timeout)
 	defer cancel()
 	modeValue := Exclusive
 	if mode == "pooled-acquired" {
@@ -224,10 +231,7 @@ func TestAdmissionSubprocessHelper(t *testing.T) {
 		var buffer [1]byte
 		_, _ = os.Stdin.Read(buffer[:])
 		require.NoError(t, lease.Release())
-	case "acquired":
-		require.NoError(t, err)
-		require.NoError(t, lease.Release())
-	case "pooled-acquired":
+	case "acquired", "pooled-acquired":
 		require.NoError(t, err)
 		require.NoError(t, lease.Release())
 	default:
@@ -237,13 +241,39 @@ func TestAdmissionSubprocessHelper(t *testing.T) {
 
 func runAdmissionHelper(t *testing.T, path, mode string) {
 	t.Helper()
-	cmd := exec.Command(os.Args[0], "-test.run=^TestAdmissionSubprocessHelper$")
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestAdmissionSubprocessHelper$")
 	cmd.Env = append(os.Environ(),
 		helperModeEnv+"="+mode,
 		helperPathEnv+"="+path,
 	)
 	output, err := cmd.CombinedOutput()
-	require.NoError(t, err, string(output))
+	require.NoErrorf(t, err, "admission helper %s: %s", mode, output)
+}
+
+// The test binary may print a failure header before the acquisition error.
+// Keep reading until readiness, exit or the pipe deadline, retaining bounded diagnostics.
+func waitForAdmissionReady(r io.Reader) error {
+	var output bytes.Buffer
+	reader := bufio.NewReader(io.TeeReader(io.LimitReader(r, 64<<10), &output))
+	for {
+		line, err := reader.ReadString('\n')
+		if err != nil {
+			return fmt.Errorf("admission helper did not signal readiness: %w\n%s", err, output.String())
+		}
+		if line == "ready\n" {
+			return nil
+		}
+	}
+}
+
+func TestAdmissionReadinessDiagnostics(t *testing.T) {
+	output := "--- FAIL: TestAdmissionSubprocessHelper\n    acquire: context deadline exceeded\n"
+	err := waitForAdmissionReady(bytes.NewBufferString(output))
+	require.ErrorIs(t, err, io.EOF)
+	require.ErrorContains(t, err, output)
+	require.Error(t, waitForAdmissionReady(bytes.NewBufferString("not ready\n")))
 }
 
 func TestProcessDeathReleasesAdmission(t *testing.T) {
@@ -258,16 +288,15 @@ func TestProcessDeathReleasesAdmission(t *testing.T) {
 	defer inputWrite.Close()
 	cmd := exec.Command(os.Args[0], "-test.run=^TestAdmissionSubprocessHelper$")
 	cmd.Env = append(os.Environ(), helperModeEnv+"=hold", helperPathEnv+"="+path)
-	cmd.Stdin, cmd.Stdout = inputRead, readyWrite
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = inputRead, readyWrite, readyWrite
 	require.NoError(t, cmd.Start())
 	var stopped sync.Once
 	stop := func() { stopped.Do(func() { _ = cmd.Process.Kill(); _ = cmd.Wait() }) }
 	t.Cleanup(stop)
 	require.NoError(t, readyWrite.Close())
-	require.NoError(t, readyRead.SetReadDeadline(time.Now().Add(5*time.Second)))
-	message, err := bufio.NewReader(readyRead).ReadString('\n')
-	require.NoError(t, err)
-	require.Equal(t, "ready\n", message)
+	// Allow time for process startup and failure reporting around Acquire.
+	require.NoError(t, readyRead.SetReadDeadline(time.Now().Add(10*time.Second)))
+	require.NoError(t, waitForAdmissionReady(readyRead))
 	runAdmissionHelper(t, path, "blocked")
 	stop()
 	runAdmissionHelper(t, path, "acquired")

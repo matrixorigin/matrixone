@@ -101,6 +101,10 @@ func (apply *Apply) Prepare(proc *process.Process) (err error) {
 	if err != nil {
 		return
 	}
+	apply.ctr.batchSource = nil
+	if source, ok := apply.Source.(BatchAppliedSource); ok && source.ApplyBatch() {
+		apply.ctr.batchSource = source
+	}
 	return
 }
 
@@ -152,6 +156,11 @@ func (apply *Apply) Call(proc *process.Process) (vm.CallResult, error) {
 			if err = apply.Source.ApplyArgsEval(ctr.inbat, proc); err != nil {
 				return result, err
 			}
+			if ctr.batchSource != nil {
+				if err = ctr.startBatch(apply, proc); err != nil {
+					return result, err
+				}
+			}
 		}
 		if ctr.rbat == nil {
 			ctr.rbat = batch.NewWithSize(len(apply.Result))
@@ -166,7 +175,11 @@ func (apply *Apply) Call(proc *process.Process) (vm.CallResult, error) {
 			ctr.rbat.CleanOnlyData()
 		}
 
-		err = ctr.probe(apply, proc, &result, analyzer)
+		if ctr.batchSource != nil {
+			err = ctr.probeBatch(apply, proc, &result)
+		} else {
+			err = ctr.probe(apply, proc, &result, analyzer)
+		}
 		if err != nil {
 			return result, err
 		}
@@ -249,6 +262,125 @@ func (ctr *container) probe(ap *Apply, proc *process.Process, result *vm.CallRes
 	return nil
 }
 
+// startBatch starts the source's invocations for every row of inbat.
+func (ctr *container) startBatch(ap *Apply, proc *process.Process) error {
+	if err := ctr.batchSource.ApplyBatchStart(ctr.inbat, proc); err != nil {
+		return err
+	}
+	ctr.batchLive, ctr.batIdx = true, 0
+	if ap.ApplyType == OUTER {
+		n := ctr.inbat.RowCount()
+		if cap(ctr.matched) < n {
+			ctr.matched = make([]bool, n)
+		}
+		ctr.matched = ctr.matched[:n]
+		clear(ctr.matched)
+	}
+	return nil
+}
+
+// probeBatch is probe for a batch source: it joins each output batch of the
+// source to the left rows that produced it. Once every invocation has
+// ended, OUTER APPLY adds the left rows that produced no row, NULL
+// extended; batIdx is the next left row to look at.
+func (ctr *container) probeBatch(ap *Apply, proc *process.Process, result *vm.CallResult) error {
+	mp := proc.Mp()
+	for ctr.batchLive && ctr.rbat.RowCount() == 0 {
+		right, src, err := ctr.batchSource.ApplyBatchCall(proc)
+		if err != nil {
+			return err
+		}
+		if right == nil {
+			ctr.batchLive = false
+			break
+		}
+		selected, err := ctr.selectBatchRows(right, src, proc)
+		if err != nil {
+			return err
+		}
+		ctr.leftRows = ctr.leftRows[:0]
+		for _, r := range selected {
+			ctr.leftRows = append(ctr.leftRows, src[r])
+		}
+		for j, rp := range ap.Result {
+			if rp.Rel == 0 {
+				err = ctr.rbat.Vecs[j].Union(ctr.inbat.Vecs[rp.Pos], ctr.leftRows, mp)
+			} else {
+				err = ctr.rbat.Vecs[j].Union(right.Vecs[rp.Pos], selected, mp)
+			}
+			if err != nil {
+				return err
+			}
+		}
+		ctr.rbat.SetRowCount(ctr.rbat.RowCount() + len(selected))
+		if ap.ApplyType == OUTER {
+			for _, r := range ctr.leftRows {
+				ctr.matched[r] = true
+			}
+		}
+	}
+	if !ctr.batchLive {
+		count := ctr.inbat.RowCount()
+		if ap.ApplyType == OUTER {
+			for ; ctr.batIdx < count && ctr.rbat.RowCount() < colexec.DefaultBatchSize; ctr.batIdx++ {
+				if ctr.matched[ctr.batIdx] {
+					continue
+				}
+				for j, rp := range ap.Result {
+					var err error
+					if rp.Rel == 0 {
+						err = ctr.rbat.Vecs[j].UnionOne(ctr.inbat.Vecs[rp.Pos], int64(ctr.batIdx), mp)
+					} else {
+						err = vector.AppendAny(ctr.rbat.Vecs[j], nil, true, mp)
+					}
+					if err != nil {
+						return err
+					}
+				}
+				ctr.rbat.SetRowCount(ctr.rbat.RowCount() + 1)
+			}
+		} else {
+			ctr.batIdx = count
+		}
+		if ctr.batIdx == count {
+			ctr.inbat = nil
+		}
+	}
+	result.Batch = ctr.rbat
+	return nil
+}
+
+// selectBatchRows is selectRows for rows of many left rows: src[i] is the
+// left row of right row i.
+func (ctr *container) selectBatchRows(right *batch.Batch, src []int64, proc *process.Process) ([]int64, error) {
+	rowCount := right.RowCount()
+	if rowCount == 0 || len(ctr.conditionExecutors) == 0 {
+		return ctr.identity(rowCount), nil
+	}
+	if ctr.conditionGather == nil {
+		ctr.conditionGather = batch.NewWithSize(ctr.inbat.VectorCount())
+		for _, col := range ctr.conditionColumns {
+			ctr.conditionGather.Vecs[col.pos] = vector.NewVec(*ctr.inbat.Vecs[col.pos].GetType(), proc.Mp())
+		}
+	}
+	for _, col := range ctr.conditionColumns {
+		vec := ctr.conditionGather.Vecs[col.pos]
+		vec.CleanOnlyData()
+		if err := vec.Union(ctr.inbat.Vecs[col.pos], src, proc.Mp()); err != nil {
+			return nil, err
+		}
+	}
+	ctr.conditionGather.SetRowCount(rowCount)
+	return ctr.filter(proc, []*batch.Batch{ctr.conditionGather, right}, rowCount)
+}
+
+func (ctr *container) identity(n int) []int64 {
+	for len(ctr.sels) < n {
+		ctr.sels = append(ctr.sels, int64(len(ctr.sels)))
+	}
+	return ctr.sels[:n]
+}
+
 // selectRows returns right rows whose ON predicates all evaluate to TRUE.
 func (ctr *container) selectRows(right *batch.Batch, leftRow int, proc *process.Process) ([]int64, error) {
 	rowCount := right.RowCount()
@@ -265,11 +397,15 @@ func (ctr *container) selectRows(right *batch.Batch, leftRow int, proc *process.
 	if err := ctr.bindConditionLeft(proc, leftRow, rowCount); err != nil {
 		return nil, err
 	}
-	selected := ctr.sels[:rowCount]
+	return ctr.filter(proc, []*batch.Batch{ctr.conditionLeft, right}, rowCount)
+}
+
+// filter returns the rows of inputs on which every ON condition is TRUE.
+func (ctr *container) filter(proc *process.Process, inputs []*batch.Batch, rowCount int) ([]int64, error) {
+	selected := ctr.identity(rowCount)
 	for i := range selected {
 		selected[i] = int64(i)
 	}
-	inputs := []*batch.Batch{ctr.conditionLeft, right}
 	for _, executor := range ctr.conditionExecutors {
 		vec, err := executor.Eval(proc, inputs, nil)
 		if err != nil {

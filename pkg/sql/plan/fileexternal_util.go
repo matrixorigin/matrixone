@@ -42,7 +42,7 @@ func IsFileExternalTableDef(tableDef *TableDef) bool {
 	// read side does (GetFilePathFromParam) and keep stage mappings (StageName)
 	// classified as file mappings too; unknown envelope shapes keep their own
 	// contracts.
-	return GetFilePathFromParam(param) != "" || param.StageFilepath != "" || param.StageName != ""
+	return param.HiveTable != nil || GetFilePathFromParam(param) != "" || param.StageFilepath != "" || param.StageName != ""
 }
 
 // IsWritableFileExternalTableDef reports whether a file-backed external

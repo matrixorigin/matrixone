@@ -276,6 +276,7 @@ func makeWindowSpec(refName *tree.CStr, partitionBy tree.Exprs, orderBy tree.Ord
     funcArgDecl *tree.FunctionArgDecl
     funcReturn *tree.ReturnType
     aggOptions *tree.AggregateOptions
+    tableCallbacks *tree.TableCallbacks
     aggFuncRef *tree.AggregateFuncRef
     typeRefs []tree.ResolvableTypeReference
     funcReturnColumn *tree.ReturnColumn
@@ -769,6 +770,7 @@ func makeWindowSpec(refName *tree.CStr, partitionBy tree.Exprs, orderBy tree.Ord
 // user-defined aggregates
 %token <str> AGGREGATE SFUNC STYPE COMBINEFUNC FINALFUNC INITCOND
 %token <str> MSFUNC MINVFUNC MSTYPE MFINALFUNC MINITCOND
+%token <str> INITFUNC NEXTFUNC
 
 // Sample Related.
 %token <str> PERCENT SAMPLE
@@ -785,7 +787,7 @@ func makeWindowSpec(refName *tree.CStr, partitionBy tree.Exprs, orderBy tree.Ord
 %token <str> CDC
 
 // Iceberg
-%token <str> ICEBERG CATALOG CATALOGS NAMESPACE NAMESPACES REF FOR_ICEBERG
+%token <str> HIVE ICEBERG CATALOG CATALOGS NAMESPACE NAMESPACES REF FOR_ICEBERG
 %token <str> MONGODB MONGODB_PATH MONGODB_CONVERT CONNECTIONS
 %token <str> DATASTREAM ESQL KAFKA
 
@@ -936,6 +938,7 @@ func makeWindowSpec(refName *tree.CStr, partitionBy tree.Exprs, orderBy tree.Ord
 %type <funcArg> func_arg
 %type <funcArgDecl> func_arg_decl
 %type <aggOptions> aggregate_option_list aggregate_option
+%type <tableCallbacks> table_callback_option_list table_callback_option
 %type <aggFuncRef> aggregate_func_ref
 %type <typeRefs> aggregate_stype_list
 %type <exprs> aggregate_init_list
@@ -5495,7 +5498,13 @@ sql_task_runs_limit_opt:
     }
 
 show_iceberg_stmt:
-    SHOW ICEBERG CATALOGS like_opt where_expression_opt
+    SHOW HIVE CATALOGS
+    { $$ = &tree.ShowHiveMetadata{} }
+|   SHOW HIVE DATABASES IN CATALOG ident
+    { $$ = &tree.ShowHiveMetadata{Catalog:tree.Identifier($6.Compare())} }
+|   SHOW HIVE TABLES IN DATABASE ident IN CATALOG ident
+    { $$ = &tree.ShowHiveMetadata{Catalog:tree.Identifier($9.Compare()), Database:tree.Identifier($6.Compare())} }
+|   SHOW ICEBERG CATALOGS like_opt where_expression_opt
     {
         $$ = &tree.ShowIcebergCatalogs{
             Like: $4,
@@ -6135,6 +6144,14 @@ show_create_stmt:
     {
 	    $$ = &tree.ShowCreatePublications{Name: $4}
     }
+|   SHOW CREATE FUNCTION proc_name
+    {
+        $$ = &tree.ShowCreateRoutine{IsFunction: true, Name: $4}
+    }
+|   SHOW CREATE PROCEDURE proc_name
+    {
+        $$ = &tree.ShowCreateRoutine{Name: $4}
+    }
 
 show_servers_stmt:
     SHOW BACKEND SERVERS
@@ -6228,7 +6245,11 @@ drop_sql_task_stmt:
     }
 
 drop_iceberg_catalog_stmt:
-    DROP ICEBERG CATALOG exists_opt ident
+    DROP HIVE CATALOG exists_opt ident
+    {
+        $$ = &tree.DropHiveCatalog{Name:tree.Identifier($5.Compare()), IfExists:$4}
+    }
+|   DROP ICEBERG CATALOG exists_opt ident
     {
         $$ = &tree.DropIcebergCatalog{
             IfExists: $4,
@@ -9418,7 +9439,11 @@ graph_property:
     }
 
 create_iceberg_catalog_stmt:
-    CREATE ICEBERG CATALOG not_exists_opt ident iceberg_option_list_opt
+    CREATE HIVE CATALOG not_exists_opt ident iceberg_option_list_opt
+    {
+        $$ = &tree.CreateHiveCatalog{Name:tree.Identifier($5.Compare()), IfNotExists:$4, Options:$6}
+    }
+|   CREATE ICEBERG CATALOG not_exists_opt ident iceberg_option_list_opt
     {
         $$ = &tree.CreateIcebergCatalog{
             IfNotExists: $4,
@@ -9651,6 +9676,44 @@ create_function_stmt:
         node.Mode = Options.Mode
         node.NullPolicy = Options.NullPolicy
         $$ = node
+    }
+|   CREATE replace_opt FUNCTION func_name '(' func_args_list_opt ')' RETURNS TABLE '(' func_return_column_list ')' '(' table_callback_option_list ')'
+    {
+        node := tree.NewCreateFunction($2, $4, $6, tree.NewTableReturnType($11), "", false, "", "")
+        node.Callbacks = $14
+        $$ = node
+    }
+
+table_callback_option_list:
+    table_callback_option
+    {
+        $$ = $1
+    }
+|   table_callback_option_list ',' table_callback_option
+    {
+        if err := $1.Merge($3); err != nil {
+            yylex.Error(err.Error())
+            goto ret1
+        }
+        $$ = $1
+    }
+
+table_callback_option:
+    STYPE '=' column_type
+    {
+        $$ = &tree.TableCallbacks{SType: []tree.ResolvableTypeReference{$3}}
+    }
+|   STYPE '=' '(' aggregate_stype_list ')'
+    {
+        $$ = &tree.TableCallbacks{SType: $4, Multi: true}
+    }
+|   INITFUNC '=' aggregate_func_ref
+    {
+        $$ = &tree.TableCallbacks{InitFunc: $3}
+    }
+|   NEXTFUNC '=' aggregate_func_ref
+    {
+        $$ = &tree.TableCallbacks{NextFunc: $3}
     }
 
 create_aggregate_stmt:
@@ -11827,6 +11890,14 @@ create_table_stmt:
         t.Options = $9
         t.PartitionOption =$10
         t.ClusterByOption =$11
+        $$ = t
+    }
+|   CREATE EXTERNAL TABLE not_exists_opt table_name FROM HIVE CATALOG ident DATABASE ident TABLE ident
+    {
+        t := tree.NewCreateTable()
+        t.IfNotExists = $4
+        t.Table = *$5
+        t.Param = &tree.ExternParam{ExParamConst:tree.ExParamConst{HiveTable:&tree.HiveTableRef{Catalog:$9.Compare(), Database:$11.Compare(), Table:$13.Compare()}}}
         $$ = t
     }
 |   CREATE EXTERNAL TABLE not_exists_opt table_name '(' table_elem_list_opt ')' load_param_opt_2
@@ -18227,6 +18298,7 @@ non_reserved_keyword:
 |   INTEGER
 |   INDEXES
 |   IGNORED
+|   HIVE
 |   ICEBERG
 |   MONGODB
 |   MONGODB_PATH
@@ -18576,6 +18648,8 @@ non_reserved_keyword:
 |	MSTYPE
 |	MFINALFUNC
 |	MINITCOND
+|	INITFUNC
+|	NEXTFUNC
 |	SAMPLE
 |	PERCENT
 |	OWNERSHIP

@@ -197,13 +197,12 @@ func (idx *Index) streamJSONProbeDocs(p JSONProbePayload, filter *prefilter, sin
 			if sink.stopped {
 				return false, nil
 			}
-			pl, ok := seg.lookup(term)
+			src, ok := seg.lookupSource(term)
 			if !ok {
 				return true, sink.err
 			}
-			for b := range pl.nblk() {
-				n := pl.fillBlockDocs(b, docs[:])
-				for _, ord := range docs[:n] {
+			src.eachBlockDocs(docs[:], func(block []int64) bool {
+				for _, ord := range block {
 					if !allowed(allow, ord) {
 						continue
 					}
@@ -211,9 +210,13 @@ func (idx *Index) streamJSONProbeDocs(p JSONProbePayload, filter *prefilter, sin
 					// reads the score column.
 					sink.pushPk(seg, ord, 0)
 					if sink.stopped {
-						return false, nil
+						return false
 					}
 				}
+				return true
+			})
+			if sink.stopped {
+				return false, nil
 			}
 			return true, sink.err
 		}

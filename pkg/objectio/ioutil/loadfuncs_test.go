@@ -944,3 +944,116 @@ func TestObjectReadersRejectEmptyLocation(t *testing.T) {
 	require.Zero(t, destination.Length())
 	require.Zero(t, mp.CurrNB())
 }
+
+func TestLoadBlockWithSpecialLayoutSparseAndNonMonotonic(t *testing.T) {
+	ctx := context.Background()
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+
+	tests := []struct {
+		name              string
+		seqnums           []uint16
+		sortKeyPos        int
+		wantSortKeySeqnum uint16
+		wantCommitIdx     uint16
+		wantAbortIdx      uint16
+	}{
+		{
+			name:              "sparse dropped columns with commitTS and abort",
+			seqnums:           []uint16{0, 3, objectio.SEQNUM_COMMITTS, objectio.SEQNUM_ABORT},
+			sortKeyPos:        1,
+			wantSortKeySeqnum: 3,
+			wantCommitIdx:     2,
+			wantAbortIdx:      3,
+		},
+		{
+			name:              "non-monotonic composite pk evolved layout",
+			seqnums:           []uint16{0, 1, 3, 2, objectio.SEQNUM_COMMITTS, objectio.SEQNUM_ABORT},
+			sortKeyPos:        3,
+			wantSortKeySeqnum: 2,
+			wantCommitIdx:     4,
+			wantAbortIdx:      5,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			fs := testutil.NewSharedFS()
+			writer := ConstructWriter(0, tc.seqnums, tc.sortKeyPos, true, false, fs)
+			writer.SetAppendable()
+
+			userColCount := len(tc.seqnums) - 2
+			for blk := range 2 {
+				bat := batch.NewWithSize(len(tc.seqnums))
+				for c := range userColCount {
+					bat.Vecs[c] = vector.NewVec(types.T_int64.ToType(), mp)
+					require.NoError(t, vector.AppendFixedList(
+						bat.Vecs[c],
+						[]int64{int64(blk*100 + c*10 + 1), int64(blk*100 + c*10 + 2)},
+						nil,
+						mp,
+					))
+				}
+				bat.Vecs[userColCount] = vector.NewVec(types.T_TS.ToType(), mp)
+				require.NoError(t, vector.AppendFixedList(
+					bat.Vecs[userColCount],
+					[]types.TS{types.BuildTS(int64(blk+10), 0), types.BuildTS(int64(blk+20), 0)},
+					nil,
+					mp,
+				))
+				bat.Vecs[userColCount+1] = vector.NewVec(types.T_bool.ToType(), mp)
+				require.NoError(t, vector.AppendFixedList(
+					bat.Vecs[userColCount+1],
+					[]bool{false, true},
+					nil,
+					mp,
+				))
+				bat.SetRowCount(2)
+				_, err := writer.WriteBatch(bat)
+				bat.Clean(mp)
+				require.NoError(t, err)
+			}
+			_, _, err := writer.Sync(ctx)
+			require.NoError(t, err)
+			stats := writer.GetObjectStats(objectio.WithAppendable())
+
+			// Single-block loader must load all present columns and remap special positions to batch indices.
+			loc0 := stats.BlockLocation(0, objectio.BlockMaxRows)
+			loaded, sortKey, layout, err := LoadOneBlockWithSpecialLayout(ctx, fs, loc0, objectio.SchemaData)
+			require.NoError(t, err)
+			defer loaded.Clean(mp)
+			require.Equal(t, tc.wantSortKeySeqnum, sortKey)
+			require.Equal(t, tc.wantCommitIdx, layout.CommitTS)
+			require.Equal(t, tc.wantAbortIdx, layout.Abort)
+			require.Len(t, loaded.Vecs, len(tc.seqnums))
+			require.Equal(t, []int64{1, 2}, vector.MustFixedColWithTypeCheck[int64](loaded.Vecs[0]))
+			require.Equal(t, []types.TS{types.BuildTS(10, 0), types.BuildTS(20, 0)},
+				vector.MustFixedColWithTypeCheck[types.TS](loaded.Vecs[layout.CommitTS]))
+			require.Equal(t, []bool{false, true},
+				vector.MustFixedColWithTypeCheck[bool](loaded.Vecs[layout.Abort]))
+
+			// Multi-block coalesced loader must load both blocks with matching remapped layouts.
+			batches, layouts, err := LoadBlocksWithSpecialLayouts(ctx, fs, loc0, []uint16{0, 1}, mp)
+			require.NoError(t, err)
+			require.Len(t, batches, 2)
+			require.Len(t, layouts, 2)
+			for i, b := range batches {
+				require.Equal(t, tc.wantCommitIdx, layouts[i].CommitTS)
+				require.Equal(t, tc.wantAbortIdx, layouts[i].Abort)
+				require.Len(t, b.Vecs, len(tc.seqnums))
+				require.Equal(t, []int64{int64(i*100 + 1), int64(i*100 + 2)},
+					vector.MustFixedColWithTypeCheck[int64](b.Vecs[0]))
+				require.Equal(t, []bool{false, true},
+					vector.MustFixedColWithTypeCheck[bool](b.Vecs[layouts[i].Abort]))
+				b.Clean(mp)
+			}
+
+			// Empty block list is handled cleanly without panic.
+			emptyBatches, emptyLayouts, err := LoadBlocksWithSpecialLayouts(ctx, fs, loc0, nil, mp)
+			require.NoError(t, err)
+			require.Nil(t, emptyBatches)
+			require.Nil(t, emptyLayouts)
+		})
+	}
+	require.Zero(t, mp.CurrNB())
+}

@@ -822,7 +822,13 @@ func (h *daatTopK) results(segments []*Segment) []Result {
 	}
 	results := make([]Result, len(*h))
 	for i := len(results) - 1; i >= 0; i-- {
-		hit := heap.Pop(h).(daatHit)
+		n := len(*h) - 1
+		h.Swap(0, n)
+		hit := (*h)[n]
+		*h = (*h)[:n]
+		if n > 0 {
+			heap.Fix(h, 0) // heap.Pop would box the hit
+		}
 		s := segments[hit.si]
 		results[i] = Result{Pk: s.pk(hit.ord), Score: hit.score, Include: s.decodeInclude(hit.ord)}
 	}

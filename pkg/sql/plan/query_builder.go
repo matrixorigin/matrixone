@@ -27,6 +27,8 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/matrixorigin/matrixone/pkg/sql/features"
+
 	"github.com/google/uuid"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -5800,7 +5802,9 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 					}
 				}
 				var err error
+				ctx.compoundOrderInputTag = lastTag
 				expr, err = orderBinder.BindExpr(order.Expr)
+				ctx.compoundOrderInputTag = 0
 				if err != nil {
 					return 0, err
 				}
@@ -9256,6 +9260,15 @@ func (builder *QueryBuilder) bindCte(
 		fullBody = stmt
 	case *tree.ParenSelect:
 		fullBody = stmt.Select
+	case *tree.ValuesStatement:
+		fullBody = DeepCopySelect(&tree.Select{
+			Select: &tree.ValuesClause{
+				Rows:    stmt.Rows,
+				RowWord: true,
+			},
+			OrderBy: stmt.OrderBy,
+			Limit:   stmt.Limit,
+		})
 	default:
 		err = moerr.NewParseErrorf(builder.GetContext(), "unexpected statement: '%v'", tree.String(stmt, dialect.MYSQL))
 		return
@@ -17255,6 +17268,7 @@ func (builder *QueryBuilder) bindView(
 	if obj.ObjName != "" {
 		step.ViewName = obj.ObjName
 	}
+	reuseKey := builder.viewReuseKey(ctx, obj, metadataSubscription, viewDependencyKey, viewLowerCaseTableNames)
 	viewCtx.viewPath = append(append([]*plan.ViewStep(nil), ctx.viewPath...), step)
 
 	if viewCtx.viewInBinding(schema, table, viewStmt) {
@@ -17347,6 +17361,9 @@ func (builder *QueryBuilder) bindView(
 	})
 	ctx.recordViews([]string{viewDependencyKey})
 	ctx.recordViews(viewCtx.views)
+	if reuseKey != "" {
+		builder.recordViewOccurrence(reuseKey, table, nodeID, viewCtx)
+	}
 	return
 }
 
@@ -18068,6 +18085,9 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 		nodeType := plan.Node_TABLE_SCAN
 		var externScan *plan.ExternScan
 		if tableDef.TableType == catalog.SystemExternalRel {
+			if tableDef.FeatureFlag&(features.HiveExternal|features.HiveStageExternal) != 0 && ((obj != nil && obj.PubInfo != nil) || ctx.publishedViewSource != nil || builder.compCtx.GetQueryingSubscription() != nil) {
+				return 0, "", moerr.NewNotSupported(builder.GetContext(), "Hive catalog aliases through a subscription")
+			}
 			nodeType = plan.Node_EXTERNAL_SCAN
 			externType := plan.ExternType_EXTERNAL_TB
 			var icebergEnv sqliceberg.CreateSQLEnvelope

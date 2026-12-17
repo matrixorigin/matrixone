@@ -619,7 +619,7 @@ func adjustTestingClusterTiming(svc ServiceOperator) {
 	case metadata.ServiceType_LOG:
 		svc.Adjust(func(config *ServiceConfig) {
 			// A single local LOG needs no production network RTT allowance.
-			config.LogService.RTTMillisecond = 50
+			config.LogService.RTTMillisecond = 20
 			config.LogService.HAKeeperBootstrapRetryInterval.Duration =
 				basicClusterHAKeeperBootstrapRetryInterval
 		})
@@ -632,6 +632,9 @@ func adjustTestingClusterTiming(svc ServiceOperator) {
 			}
 			if tn != nil {
 				tn.LockService.KeepBindTimeout.Duration = testLockBindTimeout
+				// Small local flushes usually finish well before the default
+				// 500ms retry. Check once early without enqueuing more work.
+				tn.Ckp.EarlyTableFlushCheck = 50 * time.Millisecond
 				// Functional fixtures use small object sets; explicit estimates
 				// remain available for capacity and large-data scenarios.
 				if tn.GCCfg.GCestimateRows == 0 {

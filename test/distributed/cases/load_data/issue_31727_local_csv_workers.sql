@@ -18,6 +18,21 @@ select count(*) as parallel_count from parallel_rows;
 select count(*) as matched_rows from serial_rows s join parallel_rows p
 on s.id = p.id and s.i <=> p.i and s.d <=> p.d and s.dt <=> p.dt
 and s.vc <=> p.vc and s.nullable_i <=> p.nullable_i;
+-- Both transports consume a whole stream. Read the zstd header as data.
+create table gzip_rows(a int, b int, c int, d int, tail_field varchar(8));
+load data local infile '$resources/load_data/parallel_1.txt.gz'
+into table gzip_rows fields terminated by '|' lines terminated by '\n';
+load data infile '$resources/load_data/parallel_1.txt.gz'
+into table gzip_rows fields terminated by '|' lines terminated by '\n' parallel 'true';
+select count(*) as gzip_pairs from
+(select a,b,c,d from gzip_rows group by a,b,c,d having count(*) = 2) as pairs;
+create table zstd_rows(k varchar(8), v varchar(16));
+load data local infile '$resources/load_data/zipzstd/rows_zst.csv.zst'
+into table zstd_rows fields terminated by ',' lines terminated by '\n' parallel 'true';
+load data infile '$resources/load_data/zipzstd/rows_zst.csv.zst'
+into table zstd_rows fields terminated by ',' lines terminated by '\n';
+select count(*) as zstd_pairs from
+(select k,v from zstd_rows group by k,v having count(*) = 2) as pairs;
 -- A fresh session keeps the rollout default.
 -- @session:id=2&user=dump&password=111
 select @@session.local_csv_workers = 0 as default_serial;

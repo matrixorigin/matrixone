@@ -23,6 +23,8 @@ const (
 	ForeignExternal    = 1 << iota
 	KafkaExternal      = 1 << iota
 	SchemaEvolved      = 1 << iota
+	HiveExternal       = 1 << iota
+	HiveStageExternal  = 1 << iota
 )
 
 func IsPartitioned(f uint64) bool {

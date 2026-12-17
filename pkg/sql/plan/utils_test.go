@@ -35,6 +35,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
@@ -3045,9 +3046,28 @@ func TestValidateAndSetHivePartitionOptions_StageFilepath(t *testing.T) {
 		"hive_partition_columns", "year",
 	}
 	ct := makeHivePlan(&plan.ColDef{Name: "year", Typ: plan.Type{Id: int32(types.T_int32)}})
-	err := validateAndSetHivePartitionOptions(context.Background(), nil, stmt, ct)
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "does not support stage external tables")
+	ctx := defines.AttachAccountId(context.Background(), 42)
+	proc := process.NewTopProcess(ctx, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+	u, err := url.Parse("s3://warehouse/policy/")
+	require.NoError(t, err)
+	proc.GetStageCache().Set("mystage", stage.StageDef{Name: "mystage", Url: u, Credentials: map[string]string{
+		stage.PARAMKEY_AWS_KEY_ID: "worker-test-key", stage.PARAMKEY_AWS_SECRET_KEY: "worker-test-secret",
+		stage.PARAMKEY_AWS_REGION: "region", stage.PARAMKEY_ENDPOINT: "endpoint",
+	}})
+	require.NoError(t, validateAndSetHivePartitionOptions(ctx, proc, stmt, ct))
+	require.Nil(t, stmt.Param.S3Param)
+	raw, err := marshalExternalTableParam(stmt.Param)
+	require.NoError(t, err)
+	require.Contains(t, raw, "stage://mystage/data/")
+	require.NotContains(t, raw, "worker-test")
+	var param tree.ExternParam
+	require.NoError(t, json.Unmarshal([]byte(raw), &param))
+	param.Ctx = ctx
+	require.NoError(t, InitInfileOrStageParam(&param, proc))
+	require.Equal(t, "/policy/data/", param.Filepath)
+	require.Equal(t, "warehouse", param.S3Param.Bucket)
+	other := process.NewTopProcess(defines.AttachAccountId(ctx, 88), nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+	require.ErrorContains(t, InitInfileOrStageParam(&param, other), "different account")
 }
 
 func TestValidateAndSetHivePartitionOptions_StageNameSet(t *testing.T) {

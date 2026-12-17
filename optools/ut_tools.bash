@@ -116,7 +116,8 @@ function install_go_ut_analysis() {
 # Partition roots from the exact race binary. Keep each root indivisible so
 # subtests, fuzz seeds and internal stress loops retain their ordinary selection.
 # Callers own shard_patterns, shard_counts and test_count in their local scope;
-# cost-lpt also returns profiled_count.
+# cost-lpt also returns profiled_count, and shard_costs/shard_unknown (profiled
+# milliseconds and unprofiled roots per shard) for cross-package ordering.
 # Bash dynamic scoping keeps this compatible with Bash 3.2.
 function partition_race_test_inventory() {
     local inventory=$1 groups=$2 layout=$3 package=${4:-} profile=${5:-}
@@ -127,6 +128,8 @@ function partition_race_test_inventory() {
 
     shard_patterns=()
     shard_counts=()
+    shard_costs=()
+    shard_unknown=()
     test_count=0
     if ! [[ "${groups}" =~ ^[1-9][0-9]*$ ]] || (( groups > 64 )) ||
         [[ "${layout}" != roundrobin && "${layout}" != contiguous && "${layout}" != cost-roundrobin && "${layout}" != cost-lpt ]] ||
@@ -194,17 +197,27 @@ function partition_race_test_inventory() {
                 }
                 END {
                     if (failed) exit 2
-                    # Switching CN topology retires the shared cluster. Allocate
-                    # batches by measured work, then balance within each pool.
-                    # Use ordinary LPT when the rounded shares do not fit;
-                    # giving all rounding error to one pool can overload it.
-                    if (weight["single-cn"] && weight["dual-cn"]) {
-                        single = int(groups * weight["single-cn"] / total + 0.5)
-                        dual = int(groups * weight["dual-cn"] / total + 0.5)
-                        other = int(groups * weight[""] / total + 0.5)
-                        usePools = single && dual && other && single + dual + other == groups &&
-                                   single <= size["single-cn"] && dual <= size["dual-cn"] && other <= size[""]
+                    # A topology change retires a cluster. Start with one batch
+                    # per pool, then split the heaviest average batch. Rounding
+                    # the three shares independently can lose isolation for
+                    # every batch when the profile changes by just one root.
+                    single = dual = other = 1
+                    usePools = groups >= 3 && weight["single-cn"] && weight["dual-cn"] && weight[""]
+                    for (n = 3; usePools && n < groups; n++) {
+                        singleCost = single < size["single-cn"] ? weight["single-cn"] / single : 0
+                        dualCost = dual < size["dual-cn"] ? weight["dual-cn"] / dual : 0
+                        privateCost = other < size[""] ? weight[""] / other : 0
+                        if (!(singleCost || dualCost || privateCost)) usePools = 0
+                        else if (singleCost >= dualCost && singleCost >= privateCost) single++
+                        else if (dualCost >= privateCost) dual++
+                        else other++
                     }
+                    # Preserve the worst-case load of nearest rounding: a pool
+                    # just below 1.5 ideal batches used to receive one batch.
+                    # Fall back to ordinary LPT for more extreme skew.
+                    maxAverage = 1.5 * total / groups
+                    usePools = usePools && weight["single-cn"] <= single * maxAverage &&
+                               weight["dual-cn"] <= dual * maxAverage && weight[""] <= other * maxAverage
                     for (i = 1; i <= count; i++) {
                         name = roots[i]
                         first = 0
@@ -278,6 +291,10 @@ function partition_race_test_inventory() {
             fi
         fi
         index=$((index + 1))
+    done
+    for (( group=0; group<groups; group++ )); do
+        shard_costs[group]=${group_costs[group]}
+        shard_unknown[group]=${group_unknown[group]}
     done
     for (( group=0; group<groups; group++ )); do
         # Factor the leading word of sorted literal roots. Large packages

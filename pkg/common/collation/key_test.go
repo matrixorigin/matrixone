@@ -237,3 +237,44 @@ func BenchmarkKey(b *testing.B) {
 		}
 	}
 }
+
+// TestGeneralCIKeyBytesASCII agrees with KeyPrefix wherever it applies.
+func TestGeneralCIKeyBytesASCII(t *testing.T) {
+	pieces := []string{"a", "B", " ", "  ", "\t", "\x01", "z", "0", "-", "~", "\x7f", "é", "中"}
+	r := uint64(1)
+	next := func(n int) int {
+		r ^= r << 13
+		r ^= r >> 7
+		r ^= r << 17
+		return int(r % uint64(n))
+	}
+	applied := 0
+	for k := 0; k < 200000; k++ {
+		var v []byte
+		for i := next(12); i > 0; i-- {
+			v = append(v, pieces[next(len(pieces))]...)
+		}
+		for _, off := range []int{0, 1, 3, 8, 16} {
+			var got [8]byte
+			ok, more := GeneralCIKeyBytesASCII(&got, v, off)
+			if !ok {
+				continue
+			}
+			applied++
+			key, err := UTF8MB4GeneralCI.KeyPrefix(nil, v, off+8)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var want [8]byte
+			if len(key) > off {
+				copy(want[:], key[off:])
+			}
+			if got != want || more != (len(key) > off) {
+				t.Fatalf("%q off %d: got %x more %v, want %x more %v", v, off, got, more, want, len(key) > off)
+			}
+		}
+	}
+	if applied == 0 {
+		t.Fatal("never applied")
+	}
+}
