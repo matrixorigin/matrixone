@@ -60,7 +60,10 @@ type functionInformationForEval struct {
 		parameters []*vector.Vector,
 		proc *process.Process,
 		rowCount int) (*vector.Vector, error)
-	fid                     int32
+	fid int32
+	// strict: a constant NULL argument makes the result NULL without the
+	// call (function.Execution.Strict).
+	strict                  bool
 	volatile, timeDependent bool
 	stringToNumericCast     bool
 	rowScopedDiagnostics    bool

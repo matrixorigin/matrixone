@@ -1473,6 +1473,9 @@ type CallableOp interface {
 	Reset() error
 	Free() error
 	RetainedBytes() uint64
+	// Strict reports that a NULL argument makes the row's result NULL, so a
+	// batch with a constant NULL argument is NULL without a call.
+	Strict() bool
 }
 
 // an overload of a function.
@@ -1596,6 +1599,10 @@ type Execution struct {
 	Free     executeFreeOfOverload
 	Retained executeRetainedBytesOfOverload
 	Output   func(parameters []*vector.Vector, proc *process.Process, length int) (*vector.Vector, error)
+	// Strict: a NULL argument makes the row's result NULL. The executor
+	// answers a batch with a constant NULL argument without the call; the
+	// call handles the NULL rows of its other arguments.
+	Strict bool
 }
 
 // GetPlanExecution is GetPlanExecuteMethod, with the callable output of an
@@ -1603,7 +1610,7 @@ type Execution struct {
 func (ov *overload) GetPlanExecution(f *plan.Function) (Execution, error) {
 	if f.GetValueIndex() == 0 && ov.newCallableOp != nil {
 		op := ov.newCallableOp()
-		return Execution{Eval: op.Eval, Reset: op.Reset, Free: op.Free, Retained: op.RetainedBytes, Output: op.Output}, nil
+		return Execution{Eval: op.Eval, Reset: op.Reset, Free: op.Free, Retained: op.RetainedBytes, Output: op.Output, Strict: op.Strict()}, nil
 	}
 	var e Execution
 	var err error

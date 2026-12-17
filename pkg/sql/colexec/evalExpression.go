@@ -2065,6 +2065,14 @@ func (expr *FunctionExpressionExecutor) Eval(proc *process.Process, batches []*b
 		}
 	}
 
+	if expr.strict && rowCount > 0 {
+		for _, p := range expr.parameterResults {
+			if p.IsConstNull() {
+				return expr.makeNullResult(rowCount)
+			}
+		}
+	}
+
 	// Bound consumers share the same row demand and use physical row indexes.
 	if bound := expr.jsonProjection; bound != nil && bound.group.frame.input == batches[0] &&
 		expr.parameterResults[0].GetType().Oid != types.T_json {
@@ -2184,6 +2192,7 @@ func (expr *FunctionExpressionExecutor) bindExecution(e function.Execution, err 
 		return err
 	}
 	expr.evalFn, expr.resetFn, expr.freeFn, expr.outputFn = e.Eval, e.Reset, e.Free, e.Output
+	expr.strict = e.Strict
 	return nil
 }
 

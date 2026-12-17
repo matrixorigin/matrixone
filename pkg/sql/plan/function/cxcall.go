@@ -99,6 +99,9 @@ func (f *XCallFunction) Free() error {
 	return nil
 }
 
+// Strict: the kernels return NULL for a row with a NULL argument.
+func (f *XCallFunction) Strict() bool { return true }
+
 func (f *XCallFunction) RetainedBytes() uint64 {
 	return f.nat.RetainedBytes()
 }

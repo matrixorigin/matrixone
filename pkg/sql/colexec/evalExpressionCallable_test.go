@@ -133,12 +133,14 @@ func TestCallableBuiltinInExecutor(t *testing.T) {
 	xcExec.Free()
 	refExec.Free()
 
-	// The kernel makes every row NULL for a constant NULL argument.
+	// A constant NULL argument makes every row NULL: the executor answers it
+	// for a strict callable, without a call.
 	nullExec, err := NewExpressionExecutor(proc, dependentFunction(t, proc, "l2_distance_xc", a, callableTestColumn(2)))
 	require.NoError(t, err)
 	got, err := nullExec.Eval(proc, batches, nil)
 	require.NoError(t, err)
 	require.Equal(t, n, got.GetNulls().Count())
+	require.False(t, got.IsReadOnly(), "the executor's NULL result, not the kernel's output")
 	nullExec.Free()
 
 	// Under CASE, the call sees only the rows its branch selects.
