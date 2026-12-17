@@ -1663,6 +1663,30 @@ func (s *S3FS) cachesIndexObjects() bool {
 	return s.indexFileCache != nil && s.diskCache != nil
 }
 
+// SharedMemoryCacheCapacity returns the current SHARED memory cache budget
+// in bytes, or zero if it is unavailable. Occupancy includes reusable data
+// and must not be subtracted from the budget.
+func SharedMemoryCacheCapacity(fs FileService) int64 {
+	if fs == nil {
+		return 0
+	}
+	shared, err := Get[FileService](fs, defines.SharedFileServiceName)
+	if err != nil {
+		return 0
+	}
+	var mem *MemCache
+	switch s := shared.(type) {
+	case *LocalFS:
+		mem = s.memCache
+	case *S3FS:
+		mem = s.memCache
+	}
+	if mem == nil {
+		return 0
+	}
+	return mem.cache.Capacity()
+}
+
 // PreferDiskForIndexObjects reports whether an estimated local working set
 // exceeds the dedicated whole-object cache but fits the ordinary disk cache.
 // Unknown sizes and configurations without both tiers keep their old policy.

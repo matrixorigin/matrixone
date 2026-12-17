@@ -1451,6 +1451,8 @@ func TestQueryPublicationLockGroupAndOrder(t *testing.T) {
 
 			_, err = restoreConn.ExecContext(ctx, restoreSQL)
 			require.NoError(t, err)
+			// Observe CN1's successful replay on CN0 before reading mo_pubs.
+			waitForAuthCatalogReplay(t, ctx, cluster)
 
 			rows, err := sysCN0.QueryContext(ctx,
 				"select pub_name, scope_kind from mo_catalog.mo_pubs where account_id = 0 and database_name = 'qp_sys_db' order by pub_name")
