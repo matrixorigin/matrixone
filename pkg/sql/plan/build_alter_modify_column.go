@@ -32,6 +32,7 @@ func updateNewColumnInTableDef(
 	oCol *ColDef,
 	nColSpec *tree.ColumnTableDef,
 	nPos *tree.ColumnPosition,
+	deferGenerated bool,
 ) error {
 	ctx := cctx.GetContext()
 
@@ -56,7 +57,7 @@ func updateNewColumnInTableDef(
 		return err
 	}
 
-	nCol, err := buildColumnAndConstraint(cctx, tableDef, oCol, nColSpec, nTy)
+	nCol, err := buildColumnAndConstraint(cctx, tableDef, oCol, nColSpec, nTy, deferGenerated)
 	if err != nil {
 		return err
 	}
@@ -102,7 +103,7 @@ func ModifyColumn(
 		return err
 	}
 
-	err := updateNewColumnInTableDef(cctx, tableDef, oCol, nColSpec, nPos)
+	err := updateNewColumnInTableDef(cctx, tableDef, oCol, nColSpec, nPos, true)
 	if err != nil {
 		return err
 	}

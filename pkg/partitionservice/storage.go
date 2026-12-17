@@ -365,7 +365,8 @@ func (s *storage) Redefine(
 			}
 			rs.Close()
 
-			// Copy writable inputs and recompute generated values in the new layout.
+			// Repartitioning preserves every existing materialized value. Generated
+			// expressions can depend on the original writer's session time zone.
 			sql, copyOpts := repartitionCopyStatement(def, tmp)
 			rs, err = txn.Exec(sql, copyOpts)
 			if err != nil {
@@ -990,26 +991,20 @@ func (s *storage) updatePartitionCount(
 }
 
 func repartitionCopyStatement(def *plan.TableDef, target string) (string, executor.StatementOption) {
-	var writable, generated []string
+	names := make([]string, 0, len(def.Cols))
+	hasGenerated := false
 	for _, col := range def.Cols {
 		if col.Hidden {
 			continue
 		}
-		name := sqlquote.Ident(col.GetOriginCaseName())
-		if col.GeneratedCol == nil {
-			writable = append(writable, name)
-		} else {
-			generated = append(generated, name)
-		}
+		names = append(names, sqlquote.Ident(col.GetOriginCaseName()))
+		hasGenerated = hasGenerated || col.GeneratedCol != nil
 	}
 	var opts executor.StatementOption
-	if len(writable) == 0 {
-		// The internal COPY path can stream materialized generated values,
-		// including zero source rows, without fabricating a writable column.
-		writable = generated
+	if hasGenerated {
 		opts = opts.WithAlterTableCopy(def.DbName, &plan.AlterCopyOpt{TargetTableName: target}, nil)
 	}
-	columns := strings.Join(writable, ", ")
+	columns := strings.Join(names, ", ")
 	return fmt.Sprintf("insert into %s (%s) select %s from %s",
 		sqlquote.Ident(target), columns, columns, sqlquote.Ident(def.Name)), opts
 }

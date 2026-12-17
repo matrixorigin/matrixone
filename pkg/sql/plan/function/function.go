@@ -187,6 +187,15 @@ func GetFunctionByName(ctx context.Context, name string, args []types.Type) (r F
 	if r.fid == MINUS && signedUnsignedSubtraction(ctx, args) {
 		check = newCheckResultWithCast(3, integerDomainOperands(args))
 	}
+	if isTemporalComparisonFunction(r.fid) {
+		inputs := args
+		if check.status == succeedWithCast {
+			inputs = check.finalType
+		}
+		if temporalComparisonTypes(inputs) {
+			check.idx = TemporalComparisonOverload
+		}
+	}
 	switch check.status {
 	case succeedMatched:
 		r.overloadId = int32(check.idx)

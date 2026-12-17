@@ -256,7 +256,7 @@ func TestCompileTemporalFilterExprUsesSessionTimezone(t *testing.T) {
 		require.True(t, selected)
 	})
 
-	t.Run("between preserves common value scale", func(t *testing.T) {
+	t.Run("between follows bound precision", func(t *testing.T) {
 		value := parseDatetime("2026-08-10 12:00:00.123456")
 		lower := makeTimestampExpr("2026-08-10 12:00:00.123456")
 		lower.Typ.Scale = 3
@@ -264,11 +264,22 @@ func TestCompileTemporalFilterExprUsesSessionTimezone(t *testing.T) {
 			Timestampval: int64(value.ToTimestamp(zone).TruncateToScale(3)),
 		}
 		upper := makeTimestampExpr("2026-08-10 12:00:00.123100")
-		blockFilter := compile(t, "between", []*plan.Expr{column(), lower, upper})
-
-		_, selected, err := blockFilter(0, makeDatetimeMeta(value), nil)
-		require.NoError(t, err)
-		require.True(t, selected)
+		for _, tc := range []struct {
+			name string
+			slot int32
+			keep bool
+		}{{"fresh", function.TemporalComparisonOverload, false}, {"released", 0, true}} {
+			t.Run(tc.name, func(t *testing.T) {
+				expr, err := plan2.BindFuncExprImplByPlanExpr(proc.Ctx, "between",
+					[]*plan.Expr{column(), plan2.DeepCopyExpr(lower), plan2.DeepCopyExpr(upper)})
+				require.NoError(t, err)
+				expr.GetF().Func.Obj = function.EncodeOverloadID(function.BETWEEN, tc.slot)
+				blockFilter := compileMixed(t, expr)
+				_, selected, err := blockFilter(0, makeDatetimeMeta(value), nil)
+				require.NoError(t, err)
+				require.Equal(t, tc.keep, selected)
+			})
+		}
 	})
 
 	t.Run("timestamp column with datetime bound", func(t *testing.T) {

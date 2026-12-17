@@ -4818,6 +4818,7 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext) (*Plan, 
 				original,
 				opt.NewColumn,
 				opt.Position,
+				false,
 			)
 			if err != nil {
 				return nil, err
@@ -4858,6 +4859,10 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext) (*Plan, 
 
 			if oldColNameOrigin == newColNameOrigin {
 				continue
+			}
+
+			if err := checkColumnWithCheckDependency(ctx.GetContext(), tableDef, col); err != nil {
+				return nil, err
 			}
 
 			sqls, err := updateRenameColumnInTableDef(

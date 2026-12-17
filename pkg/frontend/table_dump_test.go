@@ -17,6 +17,7 @@ package frontend
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/url"
@@ -42,6 +43,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/txn"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/stage"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
@@ -1258,6 +1260,51 @@ func TestTableSchemaHashExpandsCreateLike(t *testing.T) {
 	rightHash, err = tableSchemaHash(right)
 	require.NoError(t, err)
 	require.NotEqual(t, leftHash, rightHash)
+}
+
+func TestTableDumpExpressionSemantics(t *testing.T) {
+	def := &plan.TableDef{Name: "src", Cols: []*plan.ColDef{
+		{Name: "d", Typ: plan.Type{Id: int32(types.T_datetime), Scale: 6}, Default: &plan.Default{NullAbility: true}},
+		{Name: "g", Typ: plan.Type{Id: int32(types.T_varchar), Width: 32}, Default: &plan.Default{NullAbility: true}},
+	}}
+	convert := &plan.Expr{
+		Typ: plan.Type{Id: int32(types.T_varchar)},
+		Expr: &plan.Expr_F{F: &plan.Function{Func: &plan.ObjectRef{
+			Obj: function.EncodeOverloadID(function.CONVERT_TZ, 0), ObjName: "convert_tz",
+		}}},
+	}
+	def.Cols[1].GeneratedCol = &plan.GeneratedCol{
+		Expr: convert, IsStored: true, OriginString: "convert_tz(d,'+00:00','+14:01')",
+	}
+	cmp := &plan.Expr{Expr: &plan.Expr_F{F: &plan.Function{Func: &plan.ObjectRef{
+		Obj: function.EncodeOverloadID(function.EQUAL, 0), ObjName: "=",
+	}}}}
+	def.Checks = []*plan.CheckDef{{Name: "ck", Check: cmp, OriginSql: "d = cast('2024-01-02 03:04:05' as timestamp)"}}
+
+	legacy, err := decodeTableDumpManifest([]byte(`{"version":1,"schema_hash":"released"}`))
+	require.NoError(t, err)
+	require.Equal(t, legacy.ExpressionSemantics, tableDumpExpressionSemantics(def))
+	textHash, err := tableSchemaHash(def)
+	require.NoError(t, err)
+
+	convert.Typ = plan.Type{Id: int32(types.T_datetime), Scale: 6}
+	freshGen := tableDumpExpressionSemantics(def)
+	require.True(t, strings.HasPrefix(freshGen, "v1:"))
+	convert.Typ.Id = int32(types.T_varchar)
+	cmp.GetF().Func.Obj = function.EncodeOverloadID(function.EQUAL, function.TemporalComparisonOverload)
+	freshCheck := tableDumpExpressionSemantics(def)
+	require.True(t, strings.HasPrefix(freshCheck, "v1:"))
+	require.NotEqual(t, freshGen, freshCheck)
+
+	data, err := json.Marshal(tableDumpManifest{Version: 1, SchemaHash: textHash, ExpressionSemantics: freshCheck})
+	require.NoError(t, err)
+	manifest, err := decodeTableDumpManifest(data)
+	require.NoError(t, err)
+	def.Name = "dst"
+	newHash, err := tableSchemaHash(def)
+	require.NoError(t, err)
+	require.Equal(t, manifest.SchemaHash, newHash)
+	require.Equal(t, manifest.ExpressionSemantics, tableDumpExpressionSemantics(def))
 }
 
 func TestTableSchemaHashFallback(t *testing.T) {

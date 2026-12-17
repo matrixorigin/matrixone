@@ -155,7 +155,7 @@ func TestEvaluateFilterByZoneMapDatetimeTimestampComparison(t *testing.T) {
 		require.False(t, selected, plan2.FormatExpr(expr, plan2.FormatOption{}))
 	})
 
-	t.Run("between preserves common value scale", func(t *testing.T) {
+	t.Run("between follows bound precision", func(t *testing.T) {
 		proc := testutil.NewProcess(t)
 		defer proc.Free()
 		proc.GetSessionInfo().TimeZone = time.UTC
@@ -174,13 +174,21 @@ func TestEvaluateFilterByZoneMapDatetimeTimestampComparison(t *testing.T) {
 		upper.Typ.Scale = 6
 		expr, err := plan2.BindFuncExprImplByPlanExpr(proc.Ctx, "between", []*plan.Expr{column, lower, upper})
 		require.NoError(t, err)
-		zms, vecs := makeZoneMapEvalScratch(expr)
-		defer freeZoneMapEvalVectors(proc, vecs)
-
-		selected := colexec.EvaluateFilterByZoneMap(
-			proc.Ctx, proc, expr, makeDatetimeBlockMeta(value), map[int]int{0: 0}, zms, vecs,
-		)
-		require.True(t, selected, plan2.FormatExpr(expr, plan2.FormatOption{}))
+		for _, tc := range []struct {
+			name string
+			slot int32
+			keep bool
+		}{{"fresh", function.TemporalComparisonOverload, false}, {"released", 0, true}} {
+			t.Run(tc.name, func(t *testing.T) {
+				expr.GetF().Func.Obj = function.EncodeOverloadID(function.BETWEEN, tc.slot)
+				zms, vecs := makeZoneMapEvalScratch(expr)
+				defer freeZoneMapEvalVectors(proc, vecs)
+				selected := colexec.EvaluateFilterByZoneMap(
+					proc.Ctx, proc, expr, makeDatetimeBlockMeta(value), map[int]int{0: 0}, zms, vecs,
+				)
+				require.Equal(t, tc.keep, selected)
+			})
+		}
 	})
 }
 

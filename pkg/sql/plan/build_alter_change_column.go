@@ -67,6 +67,9 @@ func ChangeColumn(
 
 	// If renaming the column, check if any generated column depends on it
 	if newColName != oldColName {
+		if err := checkColumnWithCheckDependency(ctx, alterPlan.TableDef, oCol); err != nil {
+			return err
+		}
 		if err := checkColumnWithGeneratedDependency(ctx, tableDef, oldColName); err != nil {
 			return err
 		}
@@ -82,7 +85,7 @@ func ChangeColumn(
 	}
 
 	err := updateNewColumnInTableDef(
-		cctx, tableDef, oCol, specNewColumn, spec.Position,
+		cctx, tableDef, oCol, specNewColumn, spec.Position, true,
 	)
 	if err != nil {
 		return err
@@ -115,6 +118,7 @@ func buildColumnAndConstraint(
 	oldCol *ColDef,
 	specNewColumn *tree.ColumnTableDef,
 	colType plan.Type,
+	deferGenerated bool,
 ) (*ColDef, error) {
 	newColName := specNewColumn.Name.ColName()
 	newColNameOrigin := specNewColumn.Name.ColNameOrigin()
@@ -218,13 +222,21 @@ func buildColumnAndConstraint(
 			}
 			newCol.OnUpdate = onUpdateExpr
 		case *tree.AttributeGeneratedAlways:
-			generatedCol, err := buildGeneratedExpr(specNewColumn, colType, targetTableDef.Cols, ctx.GetProcess())
+			generatedCol, err := prepareGeneratedColumn(ctx.GetContext(), specNewColumn, attribute)
 			if err != nil {
 				return nil, err
 			}
-			// Check for circular dependency (includes self-reference)
-			if err := checkGeneratedColCycle(ctx.GetContext(), targetTableDef, oldCol.Name, generatedCol.Expr); err != nil {
-				return nil, err
+			if !deferGenerated {
+				generatedCol.Expr, err = bindGeneratedExpr(attribute.Expr, colType, targetTableDef.Cols, ctx.GetProcess())
+				if err != nil {
+					return nil, err
+				}
+				if err := checkGeneratedExprReferences(ctx.GetContext(), generatedCol.Expr, newColNameOrigin, targetTableDef.Cols, make(map[int32]bool)); err != nil {
+					return nil, err
+				}
+				if err := checkGeneratedColCycle(ctx.GetContext(), targetTableDef, oldCol.Name, generatedCol.Expr); err != nil {
+					return nil, err
+				}
 			}
 			newCol.GeneratedCol = generatedCol
 		case *tree.AttributeCharset, *tree.AttributeCollate:

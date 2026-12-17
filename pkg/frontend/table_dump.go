@@ -44,6 +44,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	sqlplan "github.com/matrixorigin/matrixone/pkg/sql/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
@@ -68,13 +69,14 @@ const (
 )
 
 type tableDumpManifest struct {
-	Version        int                 `json:"version"`
-	SourceDatabase string              `json:"source_database"`
-	SourceTable    string              `json:"source_table"`
-	CreateSQL      string              `json:"create_sql,omitempty"`
-	SchemaHash     string              `json:"schema_hash"`
-	MetadataOnly   bool                `json:"metadata_only"`
-	Relations      []tableDumpRelation `json:"relations"`
+	Version             int                 `json:"version"`
+	SourceDatabase      string              `json:"source_database"`
+	SourceTable         string              `json:"source_table"`
+	CreateSQL           string              `json:"create_sql,omitempty"`
+	SchemaHash          string              `json:"schema_hash"`
+	ExpressionSemantics string              `json:"expression_semantics,omitempty"`
+	MetadataOnly        bool                `json:"metadata_only"`
+	Relations           []tableDumpRelation `json:"relations"`
 }
 
 type tableDumpRelation struct {
@@ -289,6 +291,52 @@ func tableDumpVersion(def *plan.TableDef) int {
 		}
 	}
 	return tableDumpFormatVersion
+}
+
+// The original text hash covers the declared columns and expression SQL.
+// Record bindings that differ from v4.2.9 separately, so a manifest with no
+// signature still represents the released expression semantics.
+func tableDumpExpressionSemantics(def *plan.TableDef) string {
+	hash := sha256.New()
+	hasFreshBinding := false
+	var visit func(*plan.Expr)
+	visit = func(expr *plan.Expr) {
+		if fn := expr.GetF(); fn != nil {
+			id := fn.GetFunc().GetObj()
+			fid, _ := function.DecodeOverloadID(id)
+			freshConvertTZ := fid == function.CONVERT_TZ && expr.Typ.Id == int32(types.T_datetime)
+			if freshConvertTZ || function.IsFullPrecisionTemporalComparison(id) {
+				hasFreshBinding = true
+				var binding [13]byte
+				binding[0] = 1
+				binary.BigEndian.PutUint64(binding[1:9], uint64(id))
+				binary.BigEndian.PutUint32(binding[9:], uint32(expr.Typ.Scale))
+				_, _ = hash.Write(binding[:])
+			}
+			for _, arg := range fn.Args {
+				visit(arg)
+			}
+		}
+		for _, item := range expr.GetList().GetList() {
+			visit(item)
+		}
+	}
+	// Include expression boundaries. The text hash already establishes the
+	// visible column order and expression text, independent of table identity.
+	for _, col := range def.Cols {
+		if gen := col.GetGeneratedCol(); gen != nil {
+			_, _ = hash.Write([]byte{0})
+			visit(gen.Expr)
+		}
+	}
+	for _, check := range def.Checks {
+		_, _ = hash.Write([]byte{0})
+		visit(check.GetCheck())
+	}
+	if !hasFreshBinding {
+		return ""
+	}
+	return "v1:" + hex.EncodeToString(hash.Sum(nil))
 }
 
 func tableSchemaHash(def *plan.TableDef) (string, error) {
@@ -659,6 +707,8 @@ func decodeTableDumpManifest(data []byte) (*tableDumpManifest, error) {
 			err = decoder.Decode(&manifest.CreateSQL)
 		case "schema_hash":
 			err = decoder.Decode(&manifest.SchemaHash)
+		case "expression_semantics":
+			err = decoder.Decode(&manifest.ExpressionSemantics)
 		case "metadata_only":
 			err = decoder.Decode(&manifest.MetadataOnly)
 		case "relations":
@@ -927,7 +977,8 @@ func handleDumpTable(ctx context.Context, ses *Session, stmt *tree.DumpTable) er
 	manifest := &tableDumpManifest{
 		Version: version, SourceDatabase: dbName, SourceTable: tableName,
 		CreateSQL: def.Createsql, SchemaHash: refs[0].SchemaHash, MetadataOnly: stmt.MetadataOnly,
-		Relations: make([]tableDumpRelation, 0, len(refs)),
+		ExpressionSemantics: tableDumpExpressionSemantics(def),
+		Relations:           make([]tableDumpRelation, 0, len(refs)),
 	}
 	dumpFS, closeDumpFS, err := openTableDumpFS(ctx, ses, stmt.Path)
 	if err != nil {
@@ -1225,6 +1276,9 @@ func handleLoadTable(ctx context.Context, ses *Session, stmt *tree.LoadTable) (e
 	}
 	if targetHash != manifest.SchemaHash {
 		return moerr.NewInvalidInputNoCtx("target table schema does not match table dump")
+	}
+	if tableDumpExpressionSemantics(targetDef) != manifest.ExpressionSemantics {
+		return moerr.NewInvalidInputNoCtx("target table expression bindings do not match table dump")
 	}
 	targetRefs, err := getTableDumpRelations(ctx, ses, dbName, rel, manifest.Version)
 	if err != nil {

@@ -1910,7 +1910,7 @@ func GetExprZoneMap(
 				if f() {
 					return zms[expr.AuxId]
 				}
-				if foldTemporalComparisonZoneMap(proc, args, zms, expr.AuxId, ">") {
+				if foldTemporalComparisonZoneMap(proc, args, zms, expr.AuxId, t.F.Func.Obj, ">") {
 					return zms[expr.AuxId]
 				}
 				if res, ok = zms[args[0].AuxId].AnyGT(zms[args[1].AuxId]); !ok {
@@ -1927,7 +1927,7 @@ func GetExprZoneMap(
 				if f() {
 					return zms[expr.AuxId]
 				}
-				if foldTemporalComparisonZoneMap(proc, args, zms, expr.AuxId, "<") {
+				if foldTemporalComparisonZoneMap(proc, args, zms, expr.AuxId, t.F.Func.Obj, "<") {
 					return zms[expr.AuxId]
 				}
 				if res, ok = zms[args[0].AuxId].AnyLT(zms[args[1].AuxId]); !ok {
@@ -1944,7 +1944,7 @@ func GetExprZoneMap(
 				if f() {
 					return zms[expr.AuxId]
 				}
-				if foldTemporalComparisonZoneMap(proc, args, zms, expr.AuxId, ">=") {
+				if foldTemporalComparisonZoneMap(proc, args, zms, expr.AuxId, t.F.Func.Obj, ">=") {
 					return zms[expr.AuxId]
 				}
 				if res, ok = zms[args[0].AuxId].AnyGE(zms[args[1].AuxId]); !ok {
@@ -1961,7 +1961,7 @@ func GetExprZoneMap(
 				if f() {
 					return zms[expr.AuxId]
 				}
-				if foldTemporalComparisonZoneMap(proc, args, zms, expr.AuxId, "<=") {
+				if foldTemporalComparisonZoneMap(proc, args, zms, expr.AuxId, t.F.Func.Obj, "<=") {
 					return zms[expr.AuxId]
 				}
 				if res, ok = zms[args[0].AuxId].AnyLE(zms[args[1].AuxId]); !ok {
@@ -1978,7 +1978,7 @@ func GetExprZoneMap(
 				if f() {
 					return zms[expr.AuxId]
 				}
-				if foldTemporalComparisonZoneMap(proc, args, zms, expr.AuxId, "=") {
+				if foldTemporalComparisonZoneMap(proc, args, zms, expr.AuxId, t.F.Func.Obj, "=") {
 					return zms[expr.AuxId]
 				}
 				if res, ok = zms[args[0].AuxId].Intersect(zms[args[1].AuxId]); !ok {
@@ -1995,7 +1995,7 @@ func GetExprZoneMap(
 				if f() {
 					return zms[expr.AuxId]
 				}
-				if foldTemporalComparisonZoneMap(proc, args, zms, expr.AuxId, "!=") {
+				if foldTemporalComparisonZoneMap(proc, args, zms, expr.AuxId, t.F.Func.Obj, "!=") {
 					return zms[expr.AuxId]
 				}
 				if res, ok = anyNotEqualZoneMap(zms[args[0].AuxId], zms[args[1].AuxId]); !ok {
@@ -2012,7 +2012,7 @@ func GetExprZoneMap(
 				if f() {
 					return zms[expr.AuxId]
 				}
-				if foldTemporalBetweenZoneMap(proc, args, zms, expr.AuxId) {
+				if foldTemporalBetweenZoneMap(proc, args, zms, expr.AuxId, t.F.Func.Obj) {
 					return zms[expr.AuxId]
 				}
 				if res, ok = zms[args[0].AuxId].AnyBetween(zms[args[1].AuxId], zms[args[2].AuxId]); !ok {
@@ -2243,6 +2243,7 @@ func foldTemporalComparisonZoneMap(
 	args []*plan.Expr,
 	zms []objectio.ZoneMap,
 	auxID int32,
+	overloadID int64,
 	op string,
 ) bool {
 	lhs := zms[args[0].AuxId]
@@ -2252,7 +2253,15 @@ func foldTemporalComparisonZoneMap(
 		return false
 	}
 
-	result, ok := temporalZoneMapComparison(lhs, rhs, proc.GetSessionInfo().TimeZone, op, 6)
+	scale := int32(6)
+	if !function.IsFullPrecisionTemporalComparison(overloadID) {
+		if lhs.GetType() == types.T_timestamp {
+			scale = lhs.GetScale()
+		} else {
+			scale = rhs.GetScale()
+		}
+	}
+	result, ok := temporalZoneMapComparison(lhs, rhs, proc.GetSessionInfo().TimeZone, op, scale)
 	if !ok {
 		zms[auxID].Reset()
 		return true
@@ -2322,6 +2331,7 @@ func foldTemporalBetweenZoneMap(
 	args []*plan.Expr,
 	zms []objectio.ZoneMap,
 	auxID int32,
+	overloadID int64,
 ) bool {
 	if len(args) != 3 {
 		return false
@@ -2349,25 +2359,15 @@ func foldTemporalBetweenZoneMap(
 	valueZM := zms[args[0].AuxId]
 	lowerZM := zms[args[1].AuxId]
 	upperZM := zms[args[2].AuxId]
-	if valueZM.GetType() == types.T_datetime &&
-		lowerZM.GetType() == types.T_timestamp &&
-		upperZM.GetType() == types.T_timestamp {
-		scale := lowerZM.GetScale()
-		valueRange, valueOK := temporalZoneMapAsTimestampRange(valueZM, zone, scale)
-		lowerRange, lowerOK := temporalZoneMapAsTimestampRange(lowerZM, zone, scale)
-		upperRange, upperOK := temporalZoneMapAsTimestampRange(upperZM, zone, scale)
-		if !valueOK || !lowerOK || !upperOK {
-			zms[auxID].Reset()
-		} else {
-			result := valueRange.max >= lowerRange.min && valueRange.min <= upperRange.max
-			zms[auxID] = index.SetBool(zms[auxID], result)
+	lowerScale, upperScale := int32(6), int32(6)
+	if !function.IsFullPrecisionTemporalComparison(overloadID) {
+		lowerScale, upperScale = valueZM.GetScale(), valueZM.GetScale()
+		if valueZM.GetType() == types.T_datetime {
+			lowerScale, upperScale = lowerZM.GetScale(), upperZM.GetScale()
+			if lowerZM.GetType() == types.T_timestamp && upperZM.GetType() == types.T_timestamp {
+				upperScale = lowerScale
+			}
 		}
-		return true
-	}
-
-	lowerScale, upperScale := valueZM.GetScale(), valueZM.GetScale()
-	if valueZM.GetType() == types.T_datetime {
-		lowerScale, upperScale = lowerZM.GetScale(), upperZM.GetScale()
 	}
 	lowerResult, lowerOK := temporalZoneMapComparison(valueZM, lowerZM, zone, ">=", lowerScale)
 	upperResult, upperOK := temporalZoneMapComparison(valueZM, upperZM, zone, "<=", upperScale)

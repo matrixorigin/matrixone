@@ -27,11 +27,11 @@ import (
 )
 
 func betweenImpl(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+	if isMixedDatetimeTimestampTypes(parameters) {
+		return opBetweenDatetimeTimestamp(parameters, vector.MustFunctionResult[bool](result), proc, length, true)
+	}
 	paramType := parameters[0].GetType()
 	rs := vector.MustFunctionResult[bool](result)
-	if isMixedDatetimeTimestampTypes(parameters) {
-		return opBetweenDatetimeTimestamp(parameters, rs, proc, length)
-	}
 	switch paramType.Oid {
 	case types.T_bool:
 		return opBetweenBool(parameters, rs, proc, length)
@@ -105,22 +105,31 @@ func isMixedDatetimeTimestampTypes(parameters []*vector.Vector) bool {
 	return hasDatetime && hasTimestamp
 }
 
+func fullPrecisionTemporalBetween(parameters []*vector.Vector, result vector.FunctionResultWrapper,
+	proc *process.Process, length int, _ *FunctionSelectList) error {
+	return opBetweenDatetimeTimestamp(parameters, vector.MustFunctionResult[bool](result), proc, length, false)
+}
+
 func opBetweenDatetimeTimestamp(
 	parameters []*vector.Vector,
 	result *vector.FunctionResult[bool],
 	proc *process.Process,
 	length int,
+	legacy bool,
 ) error {
 	zone := proc.GetSessionInfo().TimeZone
-	valueScale := parameters[0].GetType().Scale
-	lowerScale := parameters[1].GetType().Scale
-	upperScale := parameters[2].GetType().Scale
+	valueScale, lowerScale, upperScale := int32(6), int32(6), int32(6)
+	if legacy {
+		valueScale = parameters[0].GetType().Scale
+		lowerScale = parameters[1].GetType().Scale
+		upperScale = parameters[2].GetType().Scale
+	}
 
 	switch {
 	case parameters[0].GetType().Oid == types.T_datetime &&
 		parameters[1].GetType().Oid == types.T_datetime:
 		return opBetweenTemporal[types.Datetime, types.Datetime, types.Timestamp](
-			parameters, result, length,
+			parameters, result, length, legacy,
 			func(value, lower types.Datetime) bool { return value >= lower },
 			func(value types.Datetime, upper types.Timestamp) bool {
 				return value.ToTimestamp(zone).TruncateToScale(upperScale) <= upper
@@ -128,19 +137,19 @@ func opBetweenDatetimeTimestamp(
 	case parameters[0].GetType().Oid == types.T_datetime &&
 		parameters[2].GetType().Oid == types.T_datetime:
 		return opBetweenTemporal[types.Datetime, types.Timestamp, types.Datetime](
-			parameters, result, length,
+			parameters, result, length, legacy,
 			func(value types.Datetime, lower types.Timestamp) bool {
 				return value.ToTimestamp(zone).TruncateToScale(lowerScale) >= lower
 			},
 			func(value, upper types.Datetime) bool { return value <= upper })
 	case parameters[0].GetType().Oid == types.T_datetime:
 		return opBetweenDatetimeAndTimestampBounds(
-			parameters, result, zone, lowerScale, length,
+			parameters, result, zone, lowerScale, length, legacy,
 		)
 	case parameters[0].GetType().Oid == types.T_timestamp &&
 		parameters[1].GetType().Oid == types.T_timestamp:
 		return opBetweenTemporal[types.Timestamp, types.Timestamp, types.Datetime](
-			parameters, result, length,
+			parameters, result, length, legacy,
 			func(value, lower types.Timestamp) bool { return value >= lower },
 			func(value types.Timestamp, upper types.Datetime) bool {
 				return value <= upper.ToTimestamp(zone).TruncateToScale(valueScale)
@@ -148,14 +157,14 @@ func opBetweenDatetimeTimestamp(
 	case parameters[0].GetType().Oid == types.T_timestamp &&
 		parameters[2].GetType().Oid == types.T_timestamp:
 		return opBetweenTemporal[types.Timestamp, types.Datetime, types.Timestamp](
-			parameters, result, length,
+			parameters, result, length, legacy,
 			func(value types.Timestamp, lower types.Datetime) bool {
 				return value >= lower.ToTimestamp(zone).TruncateToScale(valueScale)
 			},
 			func(value, upper types.Timestamp) bool { return value <= upper })
 	default:
 		return opBetweenTemporal[types.Timestamp, types.Datetime, types.Datetime](
-			parameters, result, length,
+			parameters, result, length, legacy,
 			func(value types.Timestamp, lower types.Datetime) bool {
 				return value >= lower.ToTimestamp(zone).TruncateToScale(valueScale)
 			},
@@ -175,6 +184,7 @@ func opBetweenDatetimeAndTimestampBounds(
 	zone *time.Location,
 	timestampScale int32,
 	length int,
+	legacy bool,
 ) error {
 	valueParam := vector.GenerateFunctionFixedTypeParameter[types.Datetime](parameters[0])
 	lowerParam := vector.GenerateFunctionFixedTypeParameter[types.Timestamp](parameters[1])
@@ -187,12 +197,18 @@ func opBetweenDatetimeAndTimestampBounds(
 		value, valueNull := valueParam.GetValue(i)
 		lower, lowerNull := lowerParam.GetValue(i)
 		upper, upperNull := upperParam.GetValue(i)
-		if valueNull || lowerNull || upperNull {
+		if valueNull || legacy && (lowerNull || upperNull) {
 			resultNulls.Add(i)
 			continue
 		}
 		instant := value.ToTimestamp(zone).TruncateToScale(timestampScale)
-		values[i] = instant >= lower && instant <= upper
+		if !lowerNull && instant < lower || !upperNull && instant > upper {
+			values[i] = false
+		} else if lowerNull || upperNull {
+			resultNulls.Add(i)
+		} else {
+			values[i] = true
+		}
 	}
 	return nil
 }
@@ -205,6 +221,7 @@ func opBetweenTemporal[
 	parameters []*vector.Vector,
 	result *vector.FunctionResult[bool],
 	length int,
+	legacy bool,
 	matchesLower func(V, L) bool,
 	matchesUpper func(V, U) bool,
 ) error {
@@ -219,11 +236,17 @@ func opBetweenTemporal[
 		value, valueNull := valueParam.GetValue(i)
 		lower, lowerNull := lowerParam.GetValue(i)
 		upper, upperNull := upperParam.GetValue(i)
-		if valueNull || lowerNull || upperNull {
+		if valueNull || legacy && (lowerNull || upperNull) {
 			resultNulls.Add(i)
 			continue
 		}
-		values[i] = matchesLower(value, lower) && matchesUpper(value, upper)
+		if !lowerNull && !matchesLower(value, lower) || !upperNull && !matchesUpper(value, upper) {
+			values[i] = false
+		} else if lowerNull || upperNull {
+			resultNulls.Add(i)
+		} else {
+			values[i] = true
+		}
 	}
 	return nil
 }

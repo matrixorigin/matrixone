@@ -468,12 +468,21 @@ func TestNowDynamicPrecisionComparison(t *testing.T) {
 	now, err := BindFuncExprImplByPlanExpr(t.Context(), "now", []*Expr{length})
 	require.NoError(t, err)
 	require.Equal(t, int32(6), now.Typ.Scale)
+	require.Equal(t, int32(6), now.Typ.Width)
+	// The keyword grammar for the aliases accepts literal FSP only. Their
+	// conservative type still applies when a plan binds a dynamic argument.
+	for _, name := range []string{"current_timestamp", "localtime", "localtimestamp"} {
+		expr, err := BindFuncExprImplByPlanExpr(t.Context(), name, []*Expr{DeepCopyExpr(length)})
+		require.NoError(t, err)
+		require.Equal(t, int32(6), expr.Typ.Scale, name)
+		require.Equal(t, int32(6), expr.Typ.Width, name)
+	}
 
 	for _, tc := range []struct {
 		op         string
 		fsp3, fsp6 bool
 	}{
-		{"=", false, true}, {"<=>", false, true}, {"<>", true, false},
+		{"=", false, true}, {"<=>", false, true}, {"<>", true, false}, {"!=", true, false},
 		{"<", false, false}, {"<=", false, true}, {">", true, false}, {">=", true, true},
 	} {
 		t.Run(tc.op, func(t *testing.T) {

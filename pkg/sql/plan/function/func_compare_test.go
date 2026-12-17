@@ -83,9 +83,20 @@ func TestDatetimeTimestampComparisonPreservesInstantSemantics(t *testing.T) {
 			NewFunctionTestInput(types.T_datetime.ToTypeWithScale(6), []types.Datetime{preciseDatetime}, nil),
 			NewFunctionTestInput(types.T_timestamp.ToTypeWithScale(3), []types.Timestamp{millisecondTimestamp}, nil),
 		}
-		expect := NewFunctionTestResult(types.T_bool.ToType(), false, []bool{false}, nil)
-		testCase := NewFunctionTestCase(proc, inputs, expect, equalFn)
-		ok, info := testCase.Run()
+		legacy := NewFunctionTestResult(types.T_bool.ToType(), false, []bool{true}, nil)
+		testCase := NewFunctionTestCase(proc, inputs, legacy, equalFn)
+		ok, info := testCase.RunAndFree()
+		require.True(t, ok, info)
+
+		precise := NewFunctionTestResult(types.T_bool.ToType(), false, []bool{false}, nil)
+		bound, err := GetFunctionByName(proc.Ctx, "=", []types.Type{types.T_datetime.ToTypeWithScale(6), types.T_timestamp.ToTypeWithScale(3)})
+		require.NoError(t, err)
+		require.True(t, IsFullPrecisionTemporalComparison(bound.GetEncodedOverloadID()))
+		overload, err := GetFunctionById(proc.Ctx, bound.GetEncodedOverloadID())
+		require.NoError(t, err)
+		run, _, _, _ := overload.GetExecuteMethod()
+		testCase = NewFunctionTestCase(proc, inputs, precise, fEvalFn(run))
+		ok, info = testCase.RunAndFree()
 		require.True(t, ok, info)
 	})
 }

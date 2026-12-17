@@ -864,39 +864,53 @@ func getColumnNullAbility(col *tree.ColumnTableDef) bool {
 	return true
 }
 
-func buildGeneratedExpr(col *tree.ColumnTableDef, typ plan.Type, existingCols []*ColDef, proc *process.Process) (*plan.GeneratedCol, error) {
-	var genAttr *tree.AttributeGeneratedAlways
+func buildGeneratedExpr(col *tree.ColumnTableDef, typ plan.Type, cols []*ColDef, proc *process.Process) (*plan.GeneratedCol, error) {
 	for _, attr := range col.Attributes {
 		if ga, ok := attr.(*tree.AttributeGeneratedAlways); ok {
-			genAttr = ga
-			break
+			gen, err := prepareGeneratedColumn(proc.Ctx, col, ga)
+			if err != nil {
+				return nil, err
+			}
+			gen.Expr, err = bindGeneratedExpr(ga.Expr, typ, cols, proc)
+			if err != nil {
+				return nil, err
+			}
+			if err := checkGeneratedExprReferences(proc.Ctx, gen.Expr, col.Name.ColNameOrigin(), cols, make(map[int32]bool)); err != nil {
+				return nil, err
+			}
+			return gen, nil
 		}
 	}
-	if genAttr == nil {
-		return nil, nil
-	}
+	return nil, nil
+}
 
+func prepareGeneratedColumn(ctx context.Context, col *tree.ColumnTableDef, genAttr *tree.AttributeGeneratedAlways) (*plan.GeneratedCol, error) {
 	colNameOrigin := col.Name.ColNameOrigin()
-
 	// Validate: generated column cannot have DEFAULT
 	for _, attr := range col.Attributes {
 		if _, ok := attr.(*tree.AttributeDefault); ok {
-			return nil, moerr.NewInvalidInputf(proc.Ctx, "generated column '%s' cannot have a default value", colNameOrigin)
+			return nil, moerr.NewInvalidInputf(ctx, "generated column '%s' cannot have a default value", colNameOrigin)
 		}
 	}
 	// Validate: generated column cannot have ON UPDATE
 	for _, attr := range col.Attributes {
 		if _, ok := attr.(*tree.AttributeOnUpdate); ok {
-			return nil, moerr.NewInvalidInputf(proc.Ctx, "generated column '%s' cannot have ON UPDATE", colNameOrigin)
+			return nil, moerr.NewInvalidInputf(ctx, "generated column '%s' cannot have ON UPDATE", colNameOrigin)
 		}
 	}
 	// Validate: generated column cannot have AUTO_INCREMENT
 	for _, attr := range col.Attributes {
 		if _, ok := attr.(*tree.AttributeAutoIncrement); ok {
-			return nil, moerr.NewInvalidInputf(proc.Ctx, "generated column '%s' cannot have AUTO_INCREMENT", colNameOrigin)
+			return nil, moerr.NewInvalidInputf(ctx, "generated column '%s' cannot have AUTO_INCREMENT", colNameOrigin)
 		}
 	}
 
+	fmtCtx := tree.NewFmtCtx(dialect.MYSQL, tree.WithSingleQuoteString())
+	fmtCtx.PrintExpr(genAttr.Expr, genAttr.Expr, false)
+	return &plan.GeneratedCol{OriginString: fmtCtx.String(), IsStored: genAttr.Stored}, nil
+}
+
+func bindGeneratedExpr(astExpr tree.Expr, typ plan.Type, existingCols []*ColDef, proc *process.Process) (*plan.Expr, error) {
 	// Collect column names and types from existing (non-generated or already-defined generated) columns
 	colNames := make([]string, len(existingCols))
 	colTypes := make([]plan.Type, len(existingCols))
@@ -906,7 +920,7 @@ func buildGeneratedExpr(col *tree.ColumnTableDef, typ plan.Type, existingCols []
 	}
 
 	binder := NewGeneratedColBinder(proc.Ctx, colNames, colTypes)
-	planExpr, err := binder.BindExpr(genAttr.Expr, 0, false)
+	planExpr, err := binder.BindExpr(astExpr, 0, false)
 	if err != nil {
 		return nil, err
 	}
@@ -915,15 +929,12 @@ func buildGeneratedExpr(col *tree.ColumnTableDef, typ plan.Type, existingCols []
 	if err := checkSchemaExprFunctions(proc.Ctx, planExpr); err != nil {
 		return nil, err
 	}
-	if err := checkGeneratedExprReferences(proc.Ctx, planExpr, colNameOrigin, existingCols, make(map[int32]bool)); err != nil {
-		return nil, err
-	}
-	if _, direct := unwrapParenExpr(genAttr.Expr).(*tree.UnresolvedName); direct {
+	if _, direct := unwrapParenExpr(astExpr).(*tree.UnresolvedName); direct {
 		if raw := mysqlSpecialDisplayColumn(planExpr); raw != nil {
 			if makeTypeByPlan2Type(typ).IsNumeric() {
 				planExpr, _ = storedMySQLSpecialTypeExpr(planExpr)
 			} else if typ.Id == int32(types.T_bool) {
-				planExpr, err = bindMySQLSpecialTruthOperand(proc.Ctx, nil, nil, genAttr.Expr, planExpr)
+				planExpr, err = bindMySQLSpecialTruthOperand(proc.Ctx, nil, nil, astExpr, planExpr)
 				if err != nil {
 					return nil, err
 				}
@@ -934,18 +945,7 @@ func buildGeneratedExpr(col *tree.ColumnTableDef, typ plan.Type, existingCols []
 	// Persist only stable function IDs in generated-column catalog metadata.
 	// DML plan construction rewrites this wrapper to cast_assign/cast_ignore
 	// when the active protocol supports those functions.
-	genExpr, err := makePlan2AssignmentCastExpr(proc.Ctx, planExpr, typ)
-	if err != nil {
-		return nil, err
-	}
-
-	fmtCtx := tree.NewFmtCtx(dialect.MYSQL, tree.WithSingleQuoteString())
-	fmtCtx.PrintExpr(genAttr.Expr, genAttr.Expr, false)
-	return &plan.GeneratedCol{
-		Expr:         genExpr,
-		OriginString: fmtCtx.String(),
-		IsStored:     genAttr.Stored,
-	}, nil
+	return makePlan2AssignmentCastExpr(proc.Ctx, planExpr, typ)
 }
 
 func mapDDLAssignmentCastError(ctx context.Context, typ plan.Type, colName string, err error) error {

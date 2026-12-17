@@ -8783,7 +8783,8 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					typ := types.T_timestamp.ToType()
 					if len(parameters) != 0 {
-						typ.Scale = 6 // Explicit precision is resolved at evaluation.
+						// Literal precision is narrowed by the binder. Dynamic FSP can use all six digits.
+						typ.Width, typ.Scale = 6, 6
 					}
 					return typ
 				},
@@ -8816,7 +8817,8 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					typ := types.T_timestamp.ToType()
 					if len(parameters) != 0 {
-						typ.Scale = 6 // Explicit precision is resolved at evaluation.
+						// Literal precision is narrowed by the binder. Dynamic FSP can use all six digits.
+						typ.Width, typ.Scale = 6, 6
 					}
 					return typ
 				},

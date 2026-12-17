@@ -4478,7 +4478,8 @@ func bindFuncExprImplByPlanExpr(ctx context.Context, name string, args []*Expr, 
 	for idx, expr := range args {
 		argsType[idx] = makeTypeByPlan2Expr(expr)
 	}
-	if err := normalizeTemporalComparisonArgs(ctx, name, args, argsType); err != nil {
+	normalizedTemporal, err := normalizeTemporalComparisonArgs(ctx, name, args, argsType)
+	if err != nil {
 		return nil, err
 	}
 
@@ -4487,7 +4488,12 @@ func bindFuncExprImplByPlanExpr(ctx context.Context, name string, args []*Expr, 
 	var argsCastType []types.Type
 
 	// get function definition
-	fGet, err := function.GetFunctionByName(ctx, name, argsType)
+	var fGet function.FuncGetResult
+	if normalizedTemporal {
+		fGet, err = function.GetFunctionByNameWithOverload(ctx, name, argsType, function.TemporalComparisonOverload)
+	} else {
+		fGet, err = function.GetFunctionByName(ctx, name, argsType)
+	}
 	if err != nil {
 		if name == "between" {
 			leftFn, err := BindFuncExprImplByPlanExpr(ctx, ">=", []*plan.Expr{DeepCopyExpr(args[0]), args[1]})
@@ -4885,16 +4891,16 @@ func normalizeTemporalComparisonArgs(
 	name string,
 	args []*Expr,
 	argsType []types.Type,
-) error {
+) (bool, error) {
 	switch name {
 	case "=", "<", "<=", ">", ">=", "<>", "!=", "<=>":
 	default:
-		return nil
+		return false, nil
 	}
 	if len(argsType) != 2 ||
 		!((argsType[0].Oid == types.T_datetime && argsType[1].Oid == types.T_timestamp) ||
 			(argsType[0].Oid == types.T_timestamp && argsType[1].Oid == types.T_datetime)) {
-		return nil
+		return false, nil
 	}
 
 	datetimeIndex, timestampIndex := 0, 1
@@ -4903,17 +4909,19 @@ func normalizeTemporalComparisonArgs(
 	}
 	// Keep a DATETIME column visible for timezone-aware zonemap pruning.
 	if args[datetimeIndex].GetCol() != nil && isRuntimeConstExpr(args[timestampIndex]) {
-		return nil
+		return false, nil
 	}
-	targetType := argsType[timestampIndex]
-	targetType.Scale = max(targetType.Scale, argsType[datetimeIndex].Scale)
+	// DATETIME-to-TIMESTAMP uses the full signed timestamp carrier without
+	// assignment range checks. Scale 6 preserves every microsecond.
+	targetType := types.T_timestamp.ToTypeWithScale(6)
+	targetType.Width = 6
 	casted, err := appendCastBeforeExpr(ctx, args[datetimeIndex], makePlan2Type(&targetType))
 	if err != nil {
-		return err
+		return false, err
 	}
 	args[datetimeIndex] = casted
 	argsType[datetimeIndex] = targetType
-	return nil
+	return true, nil
 }
 
 func invalidUTCFunctionFSPError(ctx context.Context, name string) error {
