@@ -1,0 +1,90 @@
+drop database if exists array_sparse_text;
+create database array_sparse_text;
+use array_sparse_text;
+select '{0:1.5,2:3.5}/5'::vecf32(5);
+➤ cast({0:1.5,2:3.5}/5 as vecf32(5))[12,5,0]  𝄀
+[1.5, 0, 3.5, 0, 0]
+select cast('{0:1.5,2:3.5}/5' as vecf32(5));
+➤ cast({0:1.5,2:3.5}/5 as vecf32(5))[12,5,0]  𝄀
+[1.5, 0, 3.5, 0, 0]
+select '{0:1.5,2:3.5}/5'::vecf32(4);
+invalid input: expected vector dimension 4 != actual dimension 5.
+select '[0,1.5,0,3.5,0]'::vecf32(5) = '{1:1.5,3:3.5}/5'::vecf32(5);
+➤ cast([0,1.5,0,3.5,0] as vecf32(5)) = cast({1:1.5,3:3.5}/5 as vecf32(5))[-6,8,0]  𝄀
+1
+select '{ 3 : 2 , 0 : 1 }/4'::vecf64(4);
+➤ cast({ 3 : 2 , 0 : 1 }/4 as vecf64(4))[12,4,0]  𝄀
+[1, 0, 0, 2]
+select '{}/3'::vecf32(3);
+➤ cast({}/3 as vecf32(3))[12,3,0]  𝄀
+[0, 0, 0]
+select '{1:2.5}/3'::vecbf16(3), '{1:2.5}/3'::vecf16(3);
+➤ cast({1:2.5}/3 as vecbf16(3))[12,3,0]  ¦  cast({1:2.5}/3 as vecf16(3))[12,3,0]  𝄀
+[0, 2.5, 0]  ¦  [0, 2.5, 0]
+select '{0:-128,2:127}/3'::vecint8(3), '{1:255}/2'::vecuint8(2);
+➤ cast({0:-128,2:127}/3 as vecint8(3))[12,3,0]  ¦  cast({1:255}/2 as vecuint8(2))[12,2,0]  𝄀
+[-128, 0, 127]  ¦  [0, 255]
+select '{0:1.5,2:3.5}/3'::vecf8(3) = '[1.5,0,3.5]'::vecf8(3);
+➤ cast({0:1.5,2:3.5}/3 as vecf8(3)) = cast([1.5,0,3.5] as vecf8(3))[-6,8,0]  𝄀
+1
+select '{0:1.5,2:3.5}/3'::vecf4(3) = '[1.5,0,3.5]'::vecf4(3);
+➤ cast({0:1.5,2:3.5}/3 as vecf4(3)) = cast([1.5,0,3.5] as vecf4(3))[-6,8,0]  𝄀
+1
+select '{0:1.5}/2'::vecint8(2);
+invalid input: error while casting 1.5 to VECINT8
+select '{0:300}/2'::vecuint8(2);
+invalid input: error while casting 300 to VECUINT8
+select '{0:NaN}/2'::vecf32(2);
+invalid input: vector element cannot be NaN or Inf: NaN
+select '{0:1}'::vecf32(1);
+invalid input: malformed sparse vector input: {0:1}
+select '{0:1}/0'::vecf32(1);
+invalid input: malformed sparse vector input: {0:1}/0
+select '{2:1}/2'::vecf32(2);
+invalid input: sparse vector index 2 is out of range for dimension 2
+select '{1:1,1:2}/2'::vecf32(2);
+invalid input: sparse vector index 1 appears twice
+select '{-1:1}/2'::vecf32(2);
+invalid input: malformed sparse vector input: {-1:1}/2
+select '{0:1}/65536'::vecf32(3);
+invalid input: typeLen is over the MaxVectorLen: 65535
+create table t (id int primary key, v vecf32(4), w vecint8(4));
+insert into t values (1, '{0:1.5,2:3.5}/4', '{3:-2}/4'), (2, '[1,2,3,4]', '[0,0,0,0]');
+insert into t values (3, '{1:1}/5', '{}/4');
+invalid input: expected vector dimension 4 != actual dimension 5.
+select * from t order by id;
+➤ id[4,32,0]  ¦  v[12,4,0]  ¦  w[12,4,0]  𝄀
+1  ¦  [1.5, 0, 3.5, 0]  ¦  [0, 0, 0, -2]  𝄀
+2  ¦  [1, 2, 3, 4]  ¦  [0, 0, 0, 0]
+select id, l2_distance(v, '{2:3.5}/4') d, inner_product(v, '{0:2}/4') ip from t order by id;
+➤ id[4,32,0]  ¦  d[8,53,31]  ¦  ip[8,53,31]  𝄀
+1  ¦  1.5  ¦  -3.0  𝄀
+2  ¦  4.609772205352783  ¦  -2.0
+update t set v = '{3:9}/4' where id = 2;
+select v from t where id = 2;
+➤ v[12,4,0]  𝄀
+[0, 0, 0, 9]
+select id from t where v = '{0:1.5,2:3.5}/4';
+➤ id[4,32,0]  𝄀
+1
+prepare s from 'select ?::vecf32(4)';
+set @p = '{1:7}/4';
+execute s using @p;
+➤ cast(? as vecf32(4))[12,4,0]  𝄀
+[0, 7, 0, 0]
+deallocate prepare s;
+create table lt (id int, v vecf32(4));
+load data infile '$resources/load_data/vec_sparse_text.csv' into table lt fields terminated by ',' enclosed by '"' ignore 1 lines;
+select * from lt order by id;
+➤ id[4,32,0]  ¦  v[12,4,0]  𝄀
+1  ¦  [1.5, 0, 3.5, 0]  𝄀
+2  ¦  [1, 2, 3, 4]  𝄀
+3  ¦  [0, 0, 0, 0]  𝄀
+4  ¦  [0, 2, 0, -1]
+create table lt_bad (id int, v vecf32(4));
+load data infile '$resources/load_data/vec_sparse_text_bad.csv' into table lt_bad fields terminated by ',' enclosed by '"' ignore 1 lines;
+invalid input: sparse vector index 4 is out of range for dimension 4
+select count(*) from lt_bad;
+➤ count(*)[-5,64,0]  𝄀
+0
+drop database array_sparse_text;

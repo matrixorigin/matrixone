@@ -106,6 +106,12 @@ func TestApplyRemapDb(t *testing.T) {
 		require.NotContains(t, out, "dbxxx")
 	})
 
+	t.Run("unpivot source", func(t *testing.T) {
+		out := applyRemapDbToSQL(t, "select u.v from dbxxx.t unpivot (v for k in (a)) u", remap)
+		require.Contains(t, out, "`dbyyy`.`t` unpivot (`v` for `k` in (`a`)) as `u`")
+		require.NotContains(t, out, "dbxxx")
+	})
+
 	t.Run("union", func(t *testing.T) {
 		out := applyRemapDbToSQL(t, "select id from dbxxx.a union select id from dbxxx.b", remap)
 		require.Contains(t, out, "dbyyy.a")

@@ -917,6 +917,11 @@ func (builder *QueryBuilder) removeEffectlessLeftJoins(nodeID int32, tagCnt map[
 			goto END
 		}
 	}
+	// HashOnPK proves cardinality only. Dropping the right input also
+	// discards evaluations such as NEXTVAL in a pushed-down scan filter.
+	if builder.planSubtreeContainsVolatile(node.Children[1], nil) {
+		goto END
+	}
 	if builder.joinOwnsConstantDiagnostic(node) || builder.subtreeOwnsConstantDiagnostic(node.Children[1]) {
 		goto END
 	}
@@ -2424,17 +2429,17 @@ func (builder *QueryBuilder) optimizeDateFormatExpr(nodeID int32) {
 			var newFilter *plan.Expr
 			switch str {
 			case "%Y-%m-%d":
-				if len(dateSval) != 10 || dateSval[4] != '-' || dateSval[7] != '-' {
+				if len(dateSval) != 10 || dateSval[4] != '-' || dateSval[7] != '-' || dateSval == "0000-00-00" {
 					continue
 				}
 				newFilter = makeBetweenExprFromDateFormat(equalFunc, dateformatFunc, "day", builder)
 			case "%Y%m%d":
-				if len(dateSval) != 8 {
+				if len(dateSval) != 8 || dateSval == "00000000" {
 					continue
 				}
 				newFilter = makeBetweenExprFromDateFormat(equalFunc, dateformatFunc, "day", builder)
 			case "%Y":
-				if len(dateSval) != 4 {
+				if len(dateSval) != 4 || dateSval == "0000" {
 					continue
 				}
 				newFilter = makeBetweenExprFromDateFormat(equalFunc, dateformatFunc, "year", builder)

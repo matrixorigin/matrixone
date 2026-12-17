@@ -247,6 +247,7 @@ func TestIcebergSQLEngineEmbeddedHarness(t *testing.T) {
 			{name: "native schema evolution", run: runIcebergSQLEngineEmbeddedSchemaEvolution},
 			{name: "native snapshot-less table", run: runIcebergSQLEngineEmbeddedSnapshotlessTable},
 			{name: "native parquet row group pruning", run: runIcebergSQLEngineEmbeddedParquetRowGroups},
+			{name: "native expire snapshots keeps shared files", run: runIcebergSQLEngineEmbeddedExpireSnapshots},
 			// This scenario replaces the fixture's object provider and disables its
 			// residency row, so keep it last while the suite shares catalog state.
 			{name: "credential security and redaction", run: runIcebergSQLEngineEmbeddedCredentialSecurityAndRedaction},
@@ -698,21 +699,23 @@ func newEmbeddedIcebergFixture(t *testing.T, c Cluster) *embeddedIcebergFixture 
 		fixture.fileSizes["s3://"+path] = stat.Size
 	}
 
-	ref, err := icebergio.RegisterObjectIOProvider(context.Background(), icebergio.ScopedProvider{FileService: fs}, func(location string) icebergio.ObjectScope {
-		return icebergio.ObjectScope{
-			AccountID:       uint32(fixture.accountID),
-			CatalogID:       fixture.catalogID,
-			StorageLocation: strings.TrimPrefix(strings.TrimSpace(location), "s3://"),
-			Endpoint:        fixture.endpoint,
-			Region:          "me-central-1",
-			Bucket:          "warehouse",
-			Principal:       "embedded-principal",
-		}
-	}, time.Hour)
+	ref, err := icebergio.RegisterObjectIOProvider(context.Background(), icebergio.ScopedProvider{FileService: fs}, fixture.scopedObjectLocation, time.Hour)
 	require.NoError(t, err)
 	fixture.objectRef = ref
 	fixture.planner = &embeddedIcebergPlanner{fixture: fixture}
 	return fixture
+}
+
+func (f *embeddedIcebergFixture) scopedObjectLocation(location string) icebergio.ObjectScope {
+	return icebergio.ObjectScope{
+		AccountID:       uint32(f.accountID),
+		CatalogID:       f.catalogID,
+		StorageLocation: strings.TrimPrefix(strings.TrimSpace(location), "s3://"),
+		Endpoint:        f.endpoint,
+		Region:          "me-central-1",
+		Bucket:          "warehouse",
+		Principal:       "embedded-principal",
+	}
 }
 
 func (f *embeddedIcebergFixture) UseVendedObjectIO(t *testing.T, now time.Time) *atomic.Int32 {

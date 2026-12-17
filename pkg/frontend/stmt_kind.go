@@ -265,6 +265,7 @@ func statementCanBeExecutedInUncommittedTransaction(
 		*tree.ShowIndexIgnored,
 		*tree.ShowIndexStatus,
 		*tree.ShowFunctionOrProcedureStatus,
+		*tree.ShowCreateRoutine,
 		*tree.ShowNodeList,
 		*tree.ShowLocks,
 		*tree.ShowTableNumber,
