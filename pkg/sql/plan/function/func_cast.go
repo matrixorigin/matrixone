@@ -7401,6 +7401,11 @@ func strToStr(
 					if strictStringWidth {
 						return formatDataTruncationError(ctx, from.GetSourceVector(), totype, fmt.Sprintf("Src length %v is larger than Dest length %v", len(v), destLen), reportDataTooLong)
 					}
+					if warnings := proc.GetWarningDiagnosticBatch(); warnings != nil {
+						warnings.AddWarning(moerr.WARN_DATA_TRUNCATED, func() string {
+							return "Data truncated for binary assignment"
+						})
+					}
 					v = v[:destLen]
 				}
 			} else if (toType.Oid == types.T_char || toType.Oid == types.T_varchar) && utf8.RuneCountInString(s) > destLen {

@@ -1766,21 +1766,27 @@ func MakeInsertValueConstExpr(proc *process.Process, numVal *tree.NumVal, colTyp
 		planType := MakePlan2TypeValue(colType)
 		return MakePlan2Decimal128ExprWithType(num, &planType), err
 	case types.T_char, types.T_varchar, types.T_binary, types.T_varbinary:
-		// Hex literals are decoded, byte-checked and padded during planning.
-		// Defer ordinary string width checks to the SQL-mode-aware assignment cast.
 		literalType := *colType
 		binaryTarget := literalType.Oid == types.T_binary || literalType.Oid == types.T_varbinary
 		decodedHex := binaryTarget && numVal.ValType == tree.P_hexnum
-		if binaryTarget && !decodedHex {
+		// Keep decoding and fixed-width padding for fitting hex literals. The
+		// decoder rounds an odd digit count up to a byte. Oversized literals
+		// must reach the runtime assignment cast so SQL mode can govern them.
+		hexFits := decodedHex && (literalType.Width == 0 ||
+			len(numVal.String())-2 <= 2*int(literalType.Width))
+		if binaryTarget && !hexFits {
 			literalType.Width = 0
 		}
 		canInsert, num, err := util.SetInsertValueString(proc, numVal, &literalType)
 		if err != nil || !canInsert {
 			return nil, err
 		}
+		if hexFits {
+			return MakePlan2StringConstExprWithType(string(num)), nil
+		}
 		expr := MakePlan2StringConstExprWithType(string(num))
 		if decodedHex {
-			return expr, nil
+			expr = makePlan2VarBinaryConstExprWithType(string(num))
 		}
 		return forceAssignmentCastExprWithProcess(proc.Ctx, expr, makePlan2Type(colType), isIgnore, proc)
 	case types.T_blob, types.T_text, types.T_datalink, types.T_geometry,

@@ -1172,11 +1172,13 @@ func (rs *regexpSet) regularInstr(pat string, str string, pos, occurrence int64,
 		return 0, moerr.NewInvalidArgNoCtx("regexp_instr have invalid regexp pattern arg", pat)
 	}
 
-	matches := reg.FindAllStringSubmatchIndexFrom(str, start, -1)
+	// The start position defines the input to the matcher, including its
+	// beginning-of-string assertions. Report positions in the original string.
+	matches := reg.FindAllStringSubmatchIndex(str[start:], -1)
 	if int64(len(matches)) < occurrence {
 		return 0, nil
 	}
-	return int64(utf8.RuneCountInString(str[:matches[occurrence-1][retOption]])) + 1, nil
+	return int64(utf8.RuneCountInString(str[:start+matches[occurrence-1][retOption]])) + 1, nil
 }
 
 func (rs *regexpSet) regularLike(pat string, str string, matchType string) (bool, error) {

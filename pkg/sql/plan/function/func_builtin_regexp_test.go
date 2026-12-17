@@ -38,6 +38,10 @@ func Test_BuiltIn_RegularInstr(t *testing.T) {
 	}{
 		{pat: "at", str: "Cat", pos: 1, ocr: 1, retOption: 0, expected: 2},
 		{pat: "^at", str: "at", pos: 1, ocr: 1, retOption: 0, expected: 1},
+		{pat: "^b", str: "abc", pos: 2, ocr: 1, retOption: 0, expected: 2},
+		{pat: "^b", str: "界b界", pos: 2, ocr: 1, retOption: 1, expected: 3},
+		{pat: "^猫", str: "界猫界", pos: 2, ocr: 1, retOption: 0, expected: 2},
+		{pat: "^猫", str: "界猫界", pos: 2, ocr: 2, retOption: 0, expected: 0},
 		{pat: "Cat", str: "Cat Cat", pos: 2, ocr: 1, retOption: 0, expected: 5},
 		{pat: "Cat", str: "Cat Cat", pos: 3, ocr: 1, retOption: 0, expected: 5},
 		{pat: "C.t", str: "Cat City is SO Cute!", pos: 1, ocr: 1, retOption: 0, expected: 1},

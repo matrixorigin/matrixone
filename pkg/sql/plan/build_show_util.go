@@ -55,7 +55,7 @@ func ConstructCreateTableSQL(
 	if ctx != nil {
 		sqlMode = *parserSQLModeFromContext(ctx)
 	}
-	return constructCreateTableSQLWithFormat(ctx, tableDef, snapshot, useDbName, cloneStmt, true, false, sqlMode)
+	return constructCreateTableSQLWithFormat(ctx, tableDef, snapshot, useDbName, cloneStmt, true, false, false, sqlMode)
 }
 
 func constructCreateTableSQL(
@@ -69,14 +69,14 @@ func constructCreateTableSQL(
 	// CREATE LIKE and ALTER COPY reconstruct catalog metadata, not display
 	// text. Keep their SQL and parser in ordinary mode independently of
 	// the caller so ordinary-mode spellings keep their original meaning.
-	return constructCreateTableSQLWithFormat(ctx, tableDef, snapshot, useDbName, cloneStmt, includeChecks, false, "")
+	return constructCreateTableSQLWithFormat(ctx, tableDef, snapshot, useDbName, cloneStmt, includeChecks, false, true, "")
 }
 
 // ConstructCreateTableSQLForSchemaHash preserves the 4.2 persisted DUMP
 // fingerprint. This is hash input, not executable DDL: its legacy default
 // escaping must not change when SHOW CREATE becomes replayable (#31066).
 func ConstructCreateTableSQLForSchemaHash(tableDef *plan.TableDef) (string, error) {
-	sql, _, err := constructCreateTableSQLWithFormat(nil, tableDef, nil, false, nil, true, true, "")
+	sql, _, err := constructCreateTableSQLWithFormat(nil, tableDef, nil, false, nil, true, true, false, "")
 	return sql, err
 }
 
@@ -88,6 +88,7 @@ func constructCreateTableSQLWithFormat(
 	cloneStmt *tree.CloneTable,
 	includeChecks bool,
 	legacySchemaHash bool,
+	preserveInternalCollations bool,
 	sqlMode string,
 ) (string, tree.Statement, error) {
 	var err error
@@ -200,7 +201,14 @@ func constructCreateTableSQLWithFormat(
 		}
 		fmt.Fprintf(buf, "  %s %s", sqlquote.Ident(colNameOrigin), typeStr)
 		if !legacySchemaHash {
-			buf.WriteString(ColumnCharsetClause(&col.Typ))
+			clause := ColumnCharsetClause(&col.Typ)
+			if clause == "" && preserveInternalCollations && supportsColumnCharset(&col.Typ) &&
+				col.Typ.EnumEncoding == uint32(types.CharsetUTF8) {
+				// Internal replay must re-create the stored case-insensitive
+				// matcher. Both accepted UTF-8 CI aliases use this identity.
+				clause = " CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci"
+			}
+			buf.WriteString(clause)
 		}
 
 		//-------------------------------------------------------------------------------------------------------------

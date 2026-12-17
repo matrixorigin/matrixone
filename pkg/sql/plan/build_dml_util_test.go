@@ -236,11 +236,11 @@ func TestMakeInsertValueConstExprBinaryHexPadding(t *testing.T) {
 	proc := testutil.NewProcess(t)
 
 	testCases := []struct {
-		name        string
-		literal     string
-		colType     types.Type
-		expected    []byte
-		expectError bool
+		name      string
+		literal   string
+		colType   types.Type
+		expected  []byte
+		needsCast bool
 	}{
 		{
 			name:     "binary pads to declared width",
@@ -249,16 +249,18 @@ func TestMakeInsertValueConstExprBinaryHexPadding(t *testing.T) {
 			expected: []byte{0x41, 0x42, 0x00, 0x00},
 		},
 		{
-			name:        "binary rejects decoded value over declared width",
-			literal:     "0x4142",
-			colType:     types.New(types.T_binary, 1, 0),
-			expectError: true,
+			name:      "binary defers oversized decoded bytes to the assignment cast",
+			literal:   "0x4142",
+			colType:   types.New(types.T_binary, 1, 0),
+			expected:  []byte{0x41, 0x42},
+			needsCast: true,
 		},
 		{
-			name:        "varbinary counts decoded bytes instead of runes",
-			literal:     "0xC3A9",
-			colType:     types.New(types.T_varbinary, 1, 0),
-			expectError: true,
+			name:      "varbinary counts decoded bytes instead of runes",
+			literal:   "0xC3A9",
+			colType:   types.New(types.T_varbinary, 1, 0),
+			expected:  []byte{0xc3, 0xa9},
+			needsCast: true,
 		},
 		{
 			name:     "binary accepts odd digit hex literal",
@@ -272,11 +274,16 @@ func TestMakeInsertValueConstExprBinaryHexPadding(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			numVal := tree.NewNumVal(tc.literal, tc.literal, false, tree.P_hexnum)
 			expr, err := MakeInsertValueConstExpr(proc, numVal, &tc.colType, false)
-			if tc.expectError {
-				require.Error(t, err)
-				return
-			}
 			require.NoError(t, err)
+			if tc.needsCast {
+				require.Equal(t, int32(tc.colType.Oid), expr.Typ.Id)
+				require.Equal(t, tc.colType.Width, expr.Typ.Width)
+				fn := expr.GetF()
+				require.NotNil(t, fn)
+				require.Equal(t, int32(types.T_varbinary), fn.Args[0].Typ.Id)
+				require.Equal(t, int32(len(tc.expected)), fn.Args[0].Typ.Width)
+				expr = fn.Args[0]
+			}
 			require.Equal(t, string(tc.expected), expr.GetLit().GetSval())
 		})
 	}

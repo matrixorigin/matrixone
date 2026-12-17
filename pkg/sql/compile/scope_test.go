@@ -113,14 +113,14 @@ func TestRefreshGroupConcatMaxLenForNonPreparedCompileReuse(t *testing.T) {
 		{RootOp: windowArg},
 	}
 
-	require.NoError(t, refreshGroupConcatMaxLen(scopes, proc, false))
+	require.NoError(t, refreshGroupConcatMaxLen(scopes, proc, false, 0))
 	require.Equal(t, aggexec.EncodeGroupConcatConfig("", 5), groupArg.Aggs[0].GetExtraConfig())
 	require.Equal(t, aggexec.EncodeGroupConcatOrderedConfig(orderConfig, 5), groupArg.Aggs[1].GetExtraConfig())
 	require.Equal(t, aggexec.EncodeGroupConcatConfig("|", 5), mergeGroupArg.Aggs[0].GetExtraConfig())
 	require.Equal(t, aggexec.EncodeGroupConcatConfig(",", 5), windowArg.Aggs[0].GetExtraConfig())
 
 	sessionMaxLen = 1024
-	require.NoError(t, refreshGroupConcatMaxLen(scopes, proc, false))
+	require.NoError(t, refreshGroupConcatMaxLen(scopes, proc, false, 0))
 	require.Equal(t, aggexec.EncodeGroupConcatConfig("", 1024), groupArg.Aggs[0].GetExtraConfig())
 	require.Equal(t, aggexec.EncodeGroupConcatOrderedConfig(orderConfig, 1024), groupArg.Aggs[1].GetExtraConfig())
 	require.Equal(t, aggexec.EncodeGroupConcatConfig("|", 1024), mergeGroupArg.Aggs[0].GetExtraConfig())
@@ -3457,7 +3457,7 @@ func TestPreparedGroupConcatFloorM4A(t *testing.T) {
 		want    uint64
 	}{{4, 100}, {150, 150}, {4, 150}} {
 		limit = tc.session
-		require.NoError(t, refreshGroupConcatMaxLen(scopes, proc, true))
+		require.NoError(t, refreshGroupConcatMaxLen(scopes, proc, true, 0))
 		require.Equal(t, aggexec.EncodeGroupConcatConfig(":", tc.want), arg.Aggs[0].GetExtraConfig())
 	}
 }

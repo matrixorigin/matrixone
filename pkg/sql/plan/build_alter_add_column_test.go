@@ -116,6 +116,33 @@ func TestDropColumnThenChangePreservesSurvivingIndexPrefix(t *testing.T) {
 	}
 }
 
+func TestAlterCopyPreservesTextCollation(t *testing.T) {
+	mock := NewMockOptimizer(false)
+	source, err := buildTestCreateTableStmt(mock, "CREATE TABLE copy_collation (s VARCHAR(16) COLLATE utf8mb4_general_ci, "+
+		"u VARCHAR(16) COLLATE utf8mb4_unicode_ci, b VARCHAR(16) COLLATE utf8mb4_bin, i VARCHAR(16))")
+	require.NoError(t, err)
+	mock.ctxt.tables[source.Name] = source
+	mock.ctxt.objects[source.Name] = &ObjectRef{SchemaName: mock.ctxt.DefaultDatabase(), ObjName: source.Name}
+
+	stmt, err := mysql.ParseOne(t.Context(), "ALTER TABLE copy_collation ADD COLUMN n INT, ALGORITHM=COPY", 1)
+	require.NoError(t, err)
+	defer stmt.Free()
+	built, err := BuildPlan(&mock.ctxt, stmt, false)
+	require.NoError(t, err)
+	alter := built.GetDdl().GetAlterTable()
+	require.NotEmpty(t, alter.GetCreateTmpTableSql())
+	replayed, err := buildTestCreateTableStmt(mock, alter.GetCreateTmpTableSql())
+	require.NoError(t, err)
+
+	const matcher = uint32(types.CharsetUTF8)
+	for _, def := range []*TableDef{source, alter.GetCopyTableDef(), replayed} {
+		require.Equal(t, matcher, FindColumn(def.Cols, "s").Typ.EnumEncoding)
+		require.Equal(t, matcher, FindColumn(def.Cols, "u").Typ.EnumEncoding)
+		require.True(t, hasExplicitUTF8MB4Bin(&FindColumn(def.Cols, "b").Typ))
+		require.Empty(t, ColumnCharsetClause(&FindColumn(def.Cols, "i").Typ))
+	}
+}
+
 func TestCheckGeometryKeyPartTypes(t *testing.T) {
 	typ := plan.Type{Id: int32(types.T_geometry)}
 
