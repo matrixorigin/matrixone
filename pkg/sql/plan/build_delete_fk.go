@@ -151,10 +151,14 @@ func (actions *deleteForeignKeyActions) excludeDeletedRows(
 	}
 	deleted, deletedTag := int32(-1), int32(1)
 	addRows := func(step, pos int32, filterNotNull bool) error {
-		scan := appendSinkScanNode(builder, bindCtx, step)
+		var scan, scanTag, branchTag int32
 		var projTags []int32
-		var branchTag int32
 		if actions.preRemap {
+			// The key projection can be inlined before join simplification.
+			// Give each sink reader its own binding so separate anti joins
+			// cannot inherit each other's row-id equality.
+			scanTag = builder.genNewBindTag()
+			scan = builder.appendTaggedSinkScan(bindCtx, step, scanTag)
 			if builder.preserveScanProjection == nil {
 				builder.preserveScanProjection = make(map[int32]struct{})
 			}
@@ -165,10 +169,12 @@ func (actions *deleteForeignKeyActions) excludeDeletedRows(
 			builder.positionalSinkScans[scan] = struct{}{}
 			branchTag = builder.genNewBindTag()
 			projTags = []int32{branchTag}
+		} else {
+			scan = appendSinkScanNode(builder, bindCtx, step)
 		}
 		rows := builder.appendNode(&plan.Node{
 			NodeType: plan.Node_PROJECT, Children: []int32{scan},
-			ProjectList: []*Expr{GetColExpr(typ, 0, pos)},
+			ProjectList: []*Expr{GetColExpr(typ, scanTag, pos)},
 			BindingTags: projTags,
 		}, bindCtx)
 		if actions.preRemap && filterNotNull {
@@ -1516,10 +1522,12 @@ func excludeRowIDSteps(
 	}
 	rowIDTyp := tableDef.Cols[rowIDPos].Typ
 	for _, src := range sources {
-		delScan := appendSinkScanNode(builder, bindCtx, src.step)
+		var delScan, scanTag int32
 		var delTags []int32
 		delRel := int32(1)
 		if preRemap {
+			scanTag = builder.genNewBindTag()
+			delScan = builder.appendTaggedSinkScan(bindCtx, src.step, scanTag)
 			if builder.preserveScanProjection == nil {
 				builder.preserveScanProjection = make(map[int32]struct{})
 			}
@@ -1530,10 +1538,12 @@ func excludeRowIDSteps(
 			builder.positionalSinkScans[delScan] = struct{}{}
 			delRel = builder.genNewBindTag()
 			delTags = []int32{delRel}
+		} else {
+			delScan = appendSinkScanNode(builder, bindCtx, src.step)
 		}
 		delProj := builder.appendNode(&plan.Node{
 			NodeType: plan.Node_PROJECT, Children: []int32{delScan},
-			ProjectList: []*Expr{GetColExpr(rowIDTyp, 0, src.rowIDPos)},
+			ProjectList: []*Expr{GetColExpr(rowIDTyp, scanTag, src.rowIDPos)},
 			BindingTags: delTags,
 		}, bindCtx)
 		eq, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "=", []*Expr{

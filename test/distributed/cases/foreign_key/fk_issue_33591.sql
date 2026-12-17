@@ -365,4 +365,12 @@ insert into tm_x_c(id, pid, fb) values (10, 1, '01:02:03.000');
 delete from tm_x_p where id = 1;
 select id, pid, fb, g from tm_x_c order by id;
 
+-- 14. REPLACE merges same-parent SET NULL matches by row and excludes CASCADE-owned rows.
+create table fk33591_overlap_p (id int primary key);
+create table fk33591_overlap_c (id int primary key, a int, b int, c int, key sk_a (a), key sk_b (b), foreign key (a) references fk33591_overlap_p(id) on delete set null, foreign key (b) references fk33591_overlap_p(id) on delete set null, foreign key (c) references fk33591_overlap_p(id) on delete cascade);
+insert into fk33591_overlap_p values (1), (2);
+insert into fk33591_overlap_c values (10, 1, 2, 2), (11, 2, 1, 2), (12, 1, 1, null), (20, 2, 2, 1), (30, 1, 1, 1), (40, 2, 2, 2);
+replace into fk33591_overlap_p values (1);
+select id, a, b, c from fk33591_overlap_c order by id;
+
 drop database fk_issue_33591;
