@@ -734,8 +734,6 @@ func setRemoteAdmissionWindow(t *testing.T, window time.Duration) {
 }
 
 func TestCannotHungWithUnstableNetwork(t *testing.T) {
-	// Losing a Lock response makes Unlock wait out the admission window.
-	// Exercise that fence without spending the production 10s on a single loss.
 	setRemoteAdmissionWindow(t, 200*time.Millisecond)
 	var lostLock, lostUnlock atomic.Bool
 	runLockServiceTestsWithLevel(
@@ -840,6 +838,38 @@ func TestCannotHungWithUnstableNetwork(t *testing.T) {
 			}
 			c.RemoteLockTimeout.Duration = time.Millisecond * 200
 		})
+}
+
+func TestRetireRemoteAdmissionBeforeDeadline(t *testing.T) {
+	h := &mapBasedTxnHolder{}
+	id := []byte("canceled")
+	shard := h.getActiveTxnShard(string(id))
+	cutoff := time.Now().Add(time.Hour).UnixNano()
+	require.True(t, h.retireRemoteAdmission(id, cutoff))
+	// A pooled RPC buffer can be reused as soon as Unlock returns.
+	id[0] = 'x'
+	id = []byte("canceled")
+	require.True(t, h.retireRemoteAdmission(id, cutoff-1))
+	require.Nil(t, h.admitRemoteTxn(id, "owner", cutoff))
+	require.True(t, h.remoteAdmissionExpired(id, cutoff))
+	require.False(t, h.remoteAdmissionExpired(id, cutoff+1))
+	require.False(t, shard.admissionExpired("other", cutoff))
+	require.False(t, h.remoteAdmissionExpired(id, 0))
+	require.False(t, h.retireRemoteAdmission(make([]byte, maxRetiredTxnIDBytes+1), cutoff))
+
+	// A live fence cannot be evicted to make room for another cancellation.
+	for i := 1; i < maxRetiredTxnsPerShard; i++ {
+		shard.retiredTxns[string(rune(i))] = cutoff
+	}
+	delete(shard.retiredTxns, string(id))
+	shard.retiredTxns["other"] = cutoff
+	require.False(t, h.retireRemoteAdmission(id, cutoff))
+	require.True(t, shard.admissionExpired("other", cutoff))
+	expired := time.Now().Add(-time.Second).UnixNano()
+	shard.retiredTxns["other"] = expired
+	require.True(t, h.retireRemoteAdmission(id, cutoff))
+	require.Equal(t, expired, shard.retiredAdmissionDeadline)
+	require.Len(t, shard.retiredTxns, maxRetiredTxnsPerShard)
 }
 
 func TestLateRemoteLockCannotGrantAfterSourceUnlock(t *testing.T) {

@@ -146,7 +146,7 @@ func BuildPublishedViewSelect(ctx CompilerContext, stmt *tree.Select, prepare bo
 		return nil, publishedViewBindingUnsupported(ctx.GetContext())
 	}
 	state := &publishedViewBuild{entry: entry}
-	p, err := buildSelectWithMetadata(pb.Query_SELECT, ctx, stmt, prepare, false, true, nil, state, nil)
+	p, err := buildSelectWithMetadata(pb.Query_SELECT, ctx, stmt, prepare, false, true, true, nil, state, nil)
 	if err != nil {
 		return nil, err
 	}

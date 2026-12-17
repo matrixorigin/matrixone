@@ -177,6 +177,11 @@ func (b *baseBinder) baseBindExpr(astExpr tree.Expr, depth int32, isRoot bool) (
 		expr, err = b.bindFuncExprImplByAstExpr("serial_extract", []tree.Expr{astExpr}, depth)
 
 	case *tree.CastExpr:
+		if b.ctx != nil {
+			// Some explicit CAST targets use the same overload as an implicit
+			// comparison cast. Preserve the distinction for this rewrite.
+			b.ctx.deepExistenceInput = false
+		}
 		var typ Type
 		typ, err = getTypeFromAst(b.GetContext(), exprImpl.Type)
 		if err != nil {

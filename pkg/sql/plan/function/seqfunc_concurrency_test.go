@@ -279,6 +279,38 @@ func TestSequenceMetadataRejectsInvalidRows(t *testing.T) {
 	}
 }
 
+func TestSequenceMetadataKeepsTypeFromLockedRow(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	t.Cleanup(proc.Free)
+
+	b := batch.NewWithSize(7)
+	b.SetRowCount(1)
+	t.Cleanup(func() { b.Clean(proc.Mp()) })
+	values := []any{int16(7), int16(1), int16(99), int16(3), int64(2), true, true}
+	for i, value := range values {
+		var err error
+		switch v := value.(type) {
+		case int16:
+			b.Vecs[i], err = vector.NewConstFixed(types.T_int16.ToType(), v, 1, proc.Mp())
+		case int64:
+			b.Vecs[i], err = vector.NewConstFixed(types.T_int64.ToType(), v, 1, proc.Mp())
+		case bool:
+			b.Vecs[i], err = vector.NewConstFixed(types.T_bool.ToType(), v, 1, proc.Mp())
+		}
+		require.NoError(t, err)
+	}
+
+	metadata, err := sequenceMetadata(context.Background(), executor.Result{Mp: proc.Mp(), Batches: []*batch.Batch{b}})
+	require.NoError(t, err)
+	require.Equal(t, types.T_int16, metadata.ValueType.Oid)
+	require.Equal(t, int16(7), metadata.Last)
+	require.Equal(t, int16(1), metadata.Min)
+	require.Equal(t, int16(99), metadata.Max)
+	require.Equal(t, int64(2), metadata.Increment)
+	require.True(t, metadata.Cycle)
+	require.True(t, metadata.Called)
+}
+
 type sequenceAdmissionContext struct {
 	context.Context
 	once    sync.Once
