@@ -1690,18 +1690,6 @@ func recreateTable(
 		return
 	}
 
-	if !isRestoreByCloneSql.MatchString(restoreTableDataByTsFmt) {
-		// create table
-		getLogger(sid).Debug(fmt.Sprintf("[%s] start to create table: %v, create table sql: %s", snapshotName, tblInfo.tblName, tblInfo.createSql))
-		if err = bh.Exec(ctx, tblInfo.createSql); err != nil {
-			if strings.Contains(err.Error(), "no such table") {
-				getLogger(sid).Debug(fmt.Sprintf("[%s] foreign key table %v referenced table not exists, skip restore", snapshotName, tblInfo.tblName))
-				err = nil
-			}
-			return
-		}
-	}
-
 	if curAccountId == toAccountId {
 		// insert data
 		insertIntoSql := restoreTableDataByTsSQL(tblInfo.dbName, tblInfo.tblName, snapshotTs)
@@ -2326,7 +2314,7 @@ func getCreateTableSql(
 	tblName string,
 ) (string, error) {
 
-	newCtx := ctx
+	newCtx := plan.WithRestoreTableMetadata(ctx)
 
 	sql := fmt.Sprintf("show create table %s.%s",
 		quoteIdentifierForSQL(dbName), quoteIdentifierForSQL(tblName))

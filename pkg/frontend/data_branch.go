@@ -309,23 +309,49 @@ func canonicalizeDataBranchMembershipTerms(expr *plan.Expr, connective, membersh
 
 func dataBranchMembershipOperand(expr *plan.Expr) *plan.Expr {
 	for expr != nil && types.T(expr.Typ.Id).IsDecimal() {
-		if expr.GetCol() != nil {
+		fn := expr.GetF()
+		if fn != nil && fn.Func != nil && len(fn.Args) == 2 && fn.Args[1].GetT() != nil {
+			id, overload := function.DecodeOverloadID(fn.Func.Obj)
+			source := fn.Args[0]
+			if id == function.CAST && overload == 0 && types.T(source.Typ.Id).IsDecimal() &&
+				source.Typ.Width > 0 && source.Typ.Scale <= expr.Typ.Scale &&
+				source.Typ.Width-source.Typ.Scale <= expr.Typ.Width-expr.Typ.Scale {
+				expr = source
+				continue
+			}
+		}
+		if dataBranchDeterministicOperand(expr) {
 			return expr
 		}
-		fn := expr.GetF()
-		if fn == nil || fn.Func == nil || len(fn.Args) != 2 || fn.Args[1].GetT() == nil {
-			return nil
-		}
-		id, overload := function.DecodeOverloadID(fn.Func.Obj)
-		source := fn.Args[0]
-		if id != function.CAST || overload != 0 || !types.T(source.Typ.Id).IsDecimal() ||
-			source.Typ.Width <= 0 || source.Typ.Scale > expr.Typ.Scale ||
-			source.Typ.Width-source.Typ.Scale > expr.Typ.Width-expr.Typ.Scale {
-			return nil
-		}
-		expr = source
+		break
 	}
 	return nil
+}
+
+func dataBranchDeterministicOperand(expr *plan.Expr) bool {
+	switch e := expr.GetExpr().(type) {
+	case *plan.Expr_Col, *plan.Expr_T:
+		return true
+	case *plan.Expr_Lit:
+		return e.Lit != nil && (e.Lit.Src == nil || dataBranchDeterministicOperand(e.Lit.Src))
+	case *plan.Expr_F:
+		if e.F == nil || e.F.Func == nil {
+			return false
+		}
+		overload, ok := function.GetFunctionByIdWithoutError(e.F.Func.Obj)
+		if !ok || overload.IsAgg() || overload.CannotFold() || overload.IsRealTimeRelated() ||
+			function.EvaluationCountMatters(e.F.Func.Obj) {
+			return false
+		}
+		for _, arg := range e.F.Args {
+			if !dataBranchDeterministicOperand(arg) {
+				return false
+			}
+		}
+		return true
+	default:
+		return false
+	}
 }
 
 func dataBranchMembershipLiteral(expr *plan.Expr) bool {

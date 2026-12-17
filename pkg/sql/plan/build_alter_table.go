@@ -170,6 +170,13 @@ func AlterCopyColumnNotNull(col *ColDef) bool {
 }
 
 func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext) (*Plan, error) {
+	return BuildAlterTableCopy(stmt, cctx, nil)
+}
+
+// BuildAlterTableCopy finalizes the COPY projection and index policy. The
+// execution owner supplies recompute only after checking stored values under
+// the source locks.
+func BuildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, recompute map[string]bool) (*Plan, error) {
 	ctx := cctx.GetContext()
 	// 1. get origin table name and Schema name
 	schemaName, tableName := string(stmt.Table.Schema()), string(stmt.Table.Name())
@@ -194,7 +201,6 @@ func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext) (*Plan, er
 	if tableDef == nil {
 		return nil, moerr.NewNoSuchTable(ctx, schemaName, tableName)
 	}
-	storedCols := tableDef.Cols
 	if err := MigrateLegacyCatalogTableDef(ctx, tableDef); err != nil {
 		return nil, err
 	}
@@ -214,14 +220,7 @@ func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext) (*Plan, er
 		return nil, err
 	}
 	alterTableCtx := initAlterTableContext(tableDef, copyTableDef, schemaName)
-	for i, col := range tableDef.Cols {
-		if col.GetGeneratedCol() != storedCols[i].GetGeneratedCol() {
-			if alterTableCtx.recomputeGenerated == nil {
-				alterTableCtx.recomputeGenerated = make(map[string]bool)
-			}
-			alterTableCtx.recomputeGenerated[col.Name] = true
-		}
-	}
+	alterTableCtx.recomputeGenerated = recompute
 
 	// 3. check alter_option list
 	// set name for anonymous foreign key.

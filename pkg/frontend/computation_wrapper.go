@@ -1425,6 +1425,11 @@ func createCompile(
 		retCompile.SetResourceAttemptOwnerEligible()
 	}
 	retCompile.SetSchedulingTraceRecorder(schedulingTrace)
+	if alter, ok := stmt.(*tree.AlterTable); ok {
+		retCompile.SetAlterCopyReplanner(func(names map[string]bool) (*plan2.Plan, error) {
+			return plan2.BuildAlterTableCopy(alter, ses.GetTxnCompileCtx(), names)
+		})
+	}
 	if published != nil {
 		if !published.authorized || published.bound.Plan != plan {
 			err = publishedViewDenied(execCtx.reqCtx)

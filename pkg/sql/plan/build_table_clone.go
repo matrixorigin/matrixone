@@ -79,7 +79,13 @@ func buildCloneTable(
 		builder.compCtx.SetSnapshot(bindCtx.snapshot)
 	}
 
-	if srcObj, srcTblDef, err = builder.compCtx.Resolve(
+	resolve := builder.compCtx.Resolve
+	if raw, ok := builder.compCtx.(interface {
+		ResolveUnnormalizedTable(string, string, *Snapshot) (*ObjectRef, *TableDef, error)
+	}); ok {
+		resolve = raw.ResolveUnnormalizedTable
+	}
+	if srcObj, srcTblDef, err = resolve(
 		string(stmt.SrcTable.Schema()), string(stmt.SrcTable.Name()), bindCtx.snapshot,
 	); err != nil {
 		return nil, err

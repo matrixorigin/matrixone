@@ -606,3 +606,43 @@ func (opts StatementOption) WithSkipIndexTaskRegistration() StatementOption {
 func (opts StatementOption) SkipIndexTaskRegistration() bool {
 	return opts.skipIndexTaskRegistration
 }
+
+// WithInheritedGenerated supplies bound expressions for internal CREATE skeletons.
+func (opts StatementOption) WithInheritedGenerated(cols []*plan.ColDef) StatementOption {
+	opts.inheritedGenerated = cols
+	return opts
+}
+
+func (opts StatementOption) InheritedGenerated() []*plan.ColDef {
+	return opts.inheritedGenerated
+}
+
+// WithGeneratedDecimalReconcile requests a repair-only COPY of a catalog table.
+// A consistent table is left in place.
+func (opts StatementOption) WithGeneratedDecimalReconcile(cols []string) StatementOption {
+	opts.generatedDecimalReconcile = cols
+	return opts
+}
+
+func (opts StatementOption) GeneratedDecimalReconcile() []string {
+	return opts.generatedDecimalReconcile
+}
+
+func (opts StatementOption) WithGeneratedDecimalCheck(check *GeneratedDecimalCheck) StatementOption {
+	opts.generatedDecimalCheck = check
+	return opts
+}
+
+func (opts StatementOption) GeneratedDecimalCheck() *GeneratedDecimalCheck {
+	return opts.generatedDecimalCheck
+}
+
+// WithLowerCaseTableNames overrides parsing for physical catalog identifiers.
+func (opts StatementOption) WithLowerCaseTableNames(lower *int64) StatementOption {
+	opts.lowerCaseTableNames = lower
+	return opts
+}
+
+func (opts StatementOption) LowerCaseTableNames() *int64 {
+	return opts.lowerCaseTableNames
+}

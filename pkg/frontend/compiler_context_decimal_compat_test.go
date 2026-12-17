@@ -354,6 +354,9 @@ func TestDataBranchGeneratedDecimalMembership(t *testing.T) {
 	for _, tc := range []struct{ fresh, split, different string }{
 		{"d in (5, 2147483648, 500, NULL)", "d in (5, NULL) or d = 500 or d = 2147483648", "d in (5, NULL) or e = 500 or d = 2147483648"},
 		{"d not in (5, 2147483648, 500, NULL)", "d not in (5, NULL) and d <> 500 and d <> 2147483648", "d not in (5, NULL) and d <> 501 and d <> 2147483648"},
+		{"abs(d) in (5,2147483648,500,5,NULL)", "abs(d) in (5,5,NULL) or abs(d)=500 or abs(d)=2147483648", "abs(d) in (5,5,NULL) or abs(e)=500 or abs(d)=2147483648"},
+		{"abs(d) not in (5,2147483648,500,5,NULL)", "abs(d) not in (5,5,NULL) and abs(d)<>500 and abs(d)<>2147483648", "abs(d) not in (5,5,NULL) and abs(d)<>500 or abs(d)<>2147483648"},
+		{"abs(d) in (5,2147483648,500)", "abs(d) in (5,500) or abs(d)=2147483648", "abs(d) in (5,500) or cast(abs(d) as decimal(3,2))=2147483648"},
 	} {
 		fresh, split, different := build(tc.fresh), build(tc.split), build(tc.different)
 		for _, endpoints := range [][2]*pbplan.TableDef{{fresh, split}, {split, fresh}} {

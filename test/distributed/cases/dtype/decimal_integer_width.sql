@@ -259,6 +259,8 @@ show create table scaled_u;
 -- Separate copy sources keep exactly one invalid value per physical scan.
 create table scaled_copy_s (id int primary key, n bigint);
 create table scaled_copy_n (id int primary key, n bigint);
+create table scaled_copy_u (id int primary key, n bigint unsigned);
+insert into scaled_copy_u select * from scaled_u where id in (8, 11);
 insert into scaled_copy_s select * from scaled_s where id in (1, 7);
 insert into scaled_copy_n select * from scaled_s where id in (2, 7);
 create table scaled_copy_ok (id int primary key, n bigint);
@@ -276,7 +278,7 @@ select * from scaled_16_1 order by id;
 show create table scaled_16_1;
 alter table scaled_copy_s modify column n decimal(16,1), algorithm=copy;
 alter table scaled_copy_n modify column n decimal(16,1), algorithm=copy;
-alter table scaled_u modify column n decimal(16,1), algorithm=copy;
+alter table scaled_copy_u modify column n decimal(16,1), algorithm=copy;
 
 create table scaled_10_10 (id int primary key, n decimal(10,10));
 insert into scaled_10_10 select * from scaled_s where id = 7;
@@ -288,7 +290,7 @@ select * from scaled_10_10 order by id;
 show create table scaled_10_10;
 alter table scaled_copy_s modify column n decimal(10,10), algorithm=copy;
 alter table scaled_copy_n modify column n decimal(10,10), algorithm=copy;
-alter table scaled_u modify column n decimal(10,10), algorithm=copy;
+alter table scaled_copy_u modify column n decimal(10,10), algorithm=copy;
 
 create table scaled_38_25 (id int primary key, n decimal(38,25));
 insert into scaled_38_25 select * from scaled_s where id in (5, 6);
@@ -300,7 +302,7 @@ select * from scaled_38_25 order by id;
 show create table scaled_38_25;
 alter table scaled_copy_s modify column n decimal(38,25), algorithm=copy;
 alter table scaled_copy_n modify column n decimal(38,25), algorithm=copy;
-alter table scaled_u modify column n decimal(38,25), algorithm=copy;
+alter table scaled_copy_u modify column n decimal(38,25), algorithm=copy;
 
 create table scaled_38_38 (id int primary key, n decimal(38,38));
 insert into scaled_38_38 select * from scaled_s where id = 7;
@@ -312,7 +314,7 @@ select * from scaled_38_38 order by id;
 show create table scaled_38_38;
 alter table scaled_copy_s modify column n decimal(38,38), algorithm=copy;
 alter table scaled_copy_n modify column n decimal(38,38), algorithm=copy;
-alter table scaled_u modify column n decimal(38,38), algorithm=copy;
+alter table scaled_copy_u modify column n decimal(38,38), algorithm=copy;
 
 create table scaled_65_60 (id int primary key, n decimal(65,60));
 insert into scaled_65_60 select id, n from scaled_s where id = 7;
@@ -323,8 +325,14 @@ select * from scaled_65_60 order by id;
 show create table scaled_65_60;
 alter table scaled_copy_s modify column n decimal(65,60), algorithm=copy;
 alter table scaled_copy_n modify column n decimal(65,60), algorithm=copy;
-alter table scaled_u modify column n decimal(65,60), algorithm=copy;
+alter table scaled_copy_u modify column n decimal(65,60), algorithm=copy;
 
+show create table scaled_copy_s;
+show create table scaled_copy_n;
+show create table scaled_copy_u;
+select * from scaled_copy_s order by id;
+select * from scaled_copy_n order by id;
+select * from scaled_copy_u order by id;
 show create table scaled_s;
 show create table scaled_u;
 select * from scaled_s order by id;
@@ -404,4 +412,13 @@ select * from enum_scaled order by id;
 
 set session sql_mode = @old_sql_mode;
 select @@sql_mode = @old_sql_mode;
+create table flow_g (id int primary key, b bit(64), a decimal(16,0), d decimal(65,60),
+    g decimal(65,60) as (least(coalesce(greatest(b,a),a),d)) stored, unique key uk_g(g));
+insert into flow_g(id,b,a,d) values
+    (1,1,0,'0.5'), (2,1,0,'0.500000000000000000000000000000000000000000000000000000000001');
+select id,g,g=d from flow_g order by id;
+select id,if(id=1,greatest(b,a),d),case when id=1 then greatest(b,a) else d end,
+    coalesce(d,greatest(b,a)) from flow_g order by id;
+insert into flow_g(id,b,a,d) values (3,1,0,'0.5');
+select id from flow_g force index(uk_g) where g='0.500000000000000000000000000000000000000000000000000000000001';
 drop database decimal_int_width_34559;

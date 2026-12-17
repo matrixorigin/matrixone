@@ -345,6 +345,8 @@ scaled_u  ¦  CREATE TABLE `scaled_u` (
 ) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 create table scaled_copy_s (id int primary key, n bigint);
 create table scaled_copy_n (id int primary key, n bigint);
+create table scaled_copy_u (id int primary key, n bigint unsigned);
+insert into scaled_copy_u select * from scaled_u where id in (8, 11);
 insert into scaled_copy_s select * from scaled_s where id in (1, 7);
 insert into scaled_copy_n select * from scaled_s where id in (2, 7);
 create table scaled_copy_ok (id int primary key, n bigint);
@@ -380,7 +382,7 @@ alter table scaled_copy_s modify column n decimal(16,1), algorithm=copy;
 invalid input: 1844674407370955161 beyond the range, can't be converted to Decimal64(16,1).
 alter table scaled_copy_n modify column n decimal(16,1), algorithm=copy;
 invalid input: -1844674407370955161 beyond the range, can't be converted to Decimal64(16,1).
-alter table scaled_u modify column n decimal(16,1), algorithm=copy;
+alter table scaled_copy_u modify column n decimal(16,1), algorithm=copy;
 invalid input: 1844674407370955161 beyond the range, can't be converted to Decimal64(16,1).
 create table scaled_10_10 (id int primary key, n decimal(10,10));
 insert into scaled_10_10 select * from scaled_s where id = 7;
@@ -406,7 +408,7 @@ alter table scaled_copy_s modify column n decimal(10,10), algorithm=copy;
 invalid input: 1844674407370955161 beyond the range, can't be converted to Decimal64(10,10).
 alter table scaled_copy_n modify column n decimal(10,10), algorithm=copy;
 invalid input: -1844674407370955161 beyond the range, can't be converted to Decimal64(10,10).
-alter table scaled_u modify column n decimal(10,10), algorithm=copy;
+alter table scaled_copy_u modify column n decimal(10,10), algorithm=copy;
 invalid input: 1844674407370955161 beyond the range, can't be converted to Decimal64(10,10).
 create table scaled_38_25 (id int primary key, n decimal(38,25));
 insert into scaled_38_25 select * from scaled_s where id in (5, 6);
@@ -433,7 +435,7 @@ alter table scaled_copy_s modify column n decimal(38,25), algorithm=copy;
 invalid input: 1844674407370955161 beyond the range, can't be converted to Decimal128(38,25).
 alter table scaled_copy_n modify column n decimal(38,25), algorithm=copy;
 invalid input: -1844674407370955161 beyond the range, can't be converted to Decimal128(38,25).
-alter table scaled_u modify column n decimal(38,25), algorithm=copy;
+alter table scaled_copy_u modify column n decimal(38,25), algorithm=copy;
 invalid input: 1844674407370955161 beyond the range, can't be converted to Decimal128(38,25).
 create table scaled_38_38 (id int primary key, n decimal(38,38));
 insert into scaled_38_38 select * from scaled_s where id = 7;
@@ -459,7 +461,7 @@ alter table scaled_copy_s modify column n decimal(38,38), algorithm=copy;
 invalid input: 1844674407370955161 beyond the range, can't be converted to Decimal128(38,38).
 alter table scaled_copy_n modify column n decimal(38,38), algorithm=copy;
 invalid input: -1844674407370955161 beyond the range, can't be converted to Decimal128(38,38).
-alter table scaled_u modify column n decimal(38,38), algorithm=copy;
+alter table scaled_copy_u modify column n decimal(38,38), algorithm=copy;
 invalid input: 1844674407370955161 beyond the range, can't be converted to Decimal128(38,38).
 create table scaled_65_60 (id int primary key, n decimal(65,60));
 insert into scaled_65_60 select id, n from scaled_s where id = 7;
@@ -483,8 +485,41 @@ alter table scaled_copy_s modify column n decimal(65,60), algorithm=copy;
 invalid input: 1844674407370955161 beyond the range, can't be converted to Decimal256(65,60).
 alter table scaled_copy_n modify column n decimal(65,60), algorithm=copy;
 invalid input: -1844674407370955161 beyond the range, can't be converted to Decimal256(65,60).
-alter table scaled_u modify column n decimal(65,60), algorithm=copy;
+alter table scaled_copy_u modify column n decimal(65,60), algorithm=copy;
 invalid input: 1844674407370955161 beyond the range, can't be converted to Decimal256(65,60).
+show create table scaled_copy_s;
+➤ Table[12,-1,0]  ¦  Create Table[12,-1,0]  𝄀
+scaled_copy_s  ¦  CREATE TABLE `scaled_copy_s` (
+  `id` int NOT NULL,
+  `n` bigint DEFAULT NULL,
+  PRIMARY KEY (`id`)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+show create table scaled_copy_n;
+➤ Table[12,-1,0]  ¦  Create Table[12,-1,0]  𝄀
+scaled_copy_n  ¦  CREATE TABLE `scaled_copy_n` (
+  `id` int NOT NULL,
+  `n` bigint DEFAULT NULL,
+  PRIMARY KEY (`id`)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+show create table scaled_copy_u;
+➤ Table[12,-1,0]  ¦  Create Table[12,-1,0]  𝄀
+scaled_copy_u  ¦  CREATE TABLE `scaled_copy_u` (
+  `id` int NOT NULL,
+  `n` bigint unsigned DEFAULT NULL,
+  PRIMARY KEY (`id`)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+select * from scaled_copy_s order by id;
+➤ id[4,32,0]  ¦  n[-5,64,0]  𝄀
+1  ¦  1844674407370955161  𝄀
+7  ¦  0
+select * from scaled_copy_n order by id;
+➤ id[4,32,0]  ¦  n[-5,64,0]  𝄀
+2  ¦  -1844674407370955161  𝄀
+7  ¦  0
+select * from scaled_copy_u order by id;
+➤ id[4,32,0]  ¦  n[-5,64,0]  𝄀
+8  ¦  1844674407370955161  𝄀
+11  ¦  0
 show create table scaled_s;
 ➤ Table[12,-1,0]  ¦  Create Table[12,-1,0]  𝄀
 scaled_s  ¦  CREATE TABLE `scaled_s` (
@@ -632,4 +667,22 @@ set session sql_mode = @old_sql_mode;
 select @@sql_mode = @old_sql_mode;
 ➤ @@sql_mode = @old_sql_mode[-7,1,0]  𝄀
 1
+create table flow_g (id int primary key, b bit(64), a decimal(16,0), d decimal(65,60),
+g decimal(65,60) as (least(coalesce(greatest(b,a),a),d)) stored, unique key uk_g(g));
+insert into flow_g(id,b,a,d) values
+(1,1,0,'0.5'), (2,1,0,'0.500000000000000000000000000000000000000000000000000000000001');
+select id,g,g=d from flow_g order by id;
+➤ id[4,32,0]  ¦  g[3,65,60]  ¦  g = d[-7,1,0]  𝄀
+1  ¦  0.500000000000000000000000000000000000000000000000000000000000  ¦  1  𝄀
+2  ¦  0.500000000000000000000000000000000000000000000000000000000001  ¦  1
+select id,if(id=1,greatest(b,a),d),case when id=1 then greatest(b,a) else d end,
+coalesce(d,greatest(b,a)) from flow_g order by id;
+➤ id[4,32,0]  ¦  if(id = 1, greatest(b, a), d)[3,76,60]  ¦  case when id = 1 then greatest(b, a) else d end[3,76,60]  ¦  coalesce(d, greatest(b, a))[3,76,60]  𝄀
+1  ¦  1.000000000000000000000000000000000000000000000000000000000000  ¦  1.000000000000000000000000000000000000000000000000000000000000  ¦  0.500000000000000000000000000000000000000000000000000000000000  𝄀
+2  ¦  0.500000000000000000000000000000000000000000000000000000000001  ¦  0.500000000000000000000000000000000000000000000000000000000001  ¦  0.500000000000000000000000000000000000000000000000000000000001
+insert into flow_g(id,b,a,d) values (3,1,0,'0.5');
+Duplicate entry '0.500000000000000000000000000000000000000000000000000000000000' for key 'g'
+select id from flow_g force index(uk_g) where g='0.500000000000000000000000000000000000000000000000000000000001';
+➤ id[4,32,0]  𝄀
+2
 drop database decimal_int_width_34559;

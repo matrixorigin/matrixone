@@ -108,7 +108,30 @@ func MigrateLegacyCatalogTableDef(ctx context.Context, tableDef *plan.TableDef) 
 // same normalization as the DDL and DML planners.
 func LegacyCatalogGeneratedExprChanged(ctx context.Context, generated *plan.GeneratedCol) (bool, error) {
 	_, changed, err := normalizeCatalogColumnExpr(ctx, generated.GetExpr())
-	return changed, err
+	return changed || catalogBinaryDecimalEvaluationChanged(generated.GetExpr()), err
+}
+
+// Flagged literal casts historically interpreted the binary magnitude as an
+// already scaled coefficient. The cast stays bound to the same overload even
+// though evaluation now scales the integer magnitude before storing it.
+func catalogBinaryDecimalEvaluationChanged(expr *plan.Expr) bool {
+	if fn := expr.GetF(); fn != nil && fn.Func != nil {
+		if catalogCastFunction(fn.Func.ObjName) && len(fn.Args) == 2 && types.T(expr.Typ.Id).IsDecimal() &&
+			fn.Args[0].GetLit().GetIsBin() {
+			return true
+		}
+		for _, arg := range fn.Args {
+			if catalogBinaryDecimalEvaluationChanged(arg) {
+				return true
+			}
+		}
+	}
+	for _, arg := range expr.GetList().GetList() {
+		if catalogBinaryDecimalEvaluationChanged(arg) {
+			return true
+		}
+	}
+	return false
 }
 
 // Only the operator that synthesized a coercion may remove it. A top-level

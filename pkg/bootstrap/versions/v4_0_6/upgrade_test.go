@@ -29,6 +29,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	pbplan "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/mongodb"
+	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/matrixorigin/matrixone/pkg/util/sysview"
 	"github.com/stretchr/testify/require"
@@ -310,6 +311,15 @@ func TestUpgradeV406ViewEntriesReplayIdempotently(t *testing.T) {
 	require.Empty(t, executedDDL)
 }
 
+type generatedDecimalExec struct {
+	executor.TxnExecutor
+	exec func(string, executor.StatementOption) (executor.Result, error)
+}
+
+func (txn generatedDecimalExec) Exec(sql string, opts executor.StatementOption) (executor.Result, error) {
+	return txn.exec(sql, opts)
+}
+
 func TestReconcileGeneratedDecimals(t *testing.T) {
 	data, err := os.ReadFile("../../../sql/plan/testdata/legacy_decimal_catalog_bf93e48cd3.json")
 	require.NoError(t, err)
@@ -317,59 +327,53 @@ func TestReconcileGeneratedDecimals(t *testing.T) {
 	require.NoError(t, json.Unmarshal(data, &fixtures))
 	var stored pbplan.TableDef
 	require.NoError(t, stored.Unmarshal(fixtures["old_greatest"]))
-	raw, err := stored.Cols[3].GeneratedCol.Marshal()
+	generated := stored.Cols[3].GeneratedCol
+	// This display spelling is ambiguous and cannot be used as executable SQL.
+	generated.OriginString = "greatest(a-z,key)"
+	raw, err := generated.Marshal()
+	require.NoError(t, err)
+	generated.IsStored = false
+	virtual, err := generated.Marshal()
 	require.NoError(t, err)
 	for _, tc := range []struct {
-		name     string
-		differs  bool
-		conflict bool
+		name string
+		err  error
 	}{
-		{"consistent", false, false},
-		{"changed", true, false},
-		{"duplicate key", true, true},
+		{name: "consistent"},
+		{name: "repaired"},
+		{name: "assignment range error", err: moerr.NewInvalidInput(t.Context(), "generated assignment overflows")},
+		{name: "duplicate key", err: moerr.NewDuplicateEntry(t.Context(), "184467440737095516.00", "uk_g")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			var ddl int
-			txn := executor.NewMemTxnExecutor(func(sql string) (executor.Result, error) {
-				switch {
-				case strings.HasPrefix(sql, "select c.att_database"):
+			op, closeTxn := client.NewTestTxnOperator(t.Context())
+			t.Cleanup(closeTxn)
+			txn := generatedDecimalExec{TxnExecutor: executor.NewMemTxnExecutor(nil, op)}
+			calls := 0
+			txn.exec = func(sql string, opts executor.StatementOption) (executor.Result, error) {
+				calls++
+				require.True(t, opts.HasAccountID())
+				require.Equal(t, uint32(42), opts.AccountID())
+				if calls == 1 {
+					require.Contains(t, sql, "c.account_id = 42")
 					result := executor.NewMemResult([]types.Type{
 						types.T_varchar.ToType(), types.T_varchar.ToType(),
 						types.T_varchar.ToType(), types.T_varchar.ToType(),
 					}, mpool.MustNewZero())
-					result.NewBatchWithRowCount(1)
-					require.NoError(t, executor.AppendStringRows(result, 0, []string{"legacy"}))
-					require.NoError(t, executor.AppendStringRows(result, 1, []string{"drift"}))
-					require.NoError(t, executor.AppendStringRows(result, 2, []string{"g"}))
-					require.NoError(t, executor.AppendStringRows(result, 3, []string{string(raw)}))
+					result.NewBatchWithRowCount(2)
+					require.NoError(t, executor.AppendStringRows(result, 0, []string{"Shop", "Shop"}))
+					require.NoError(t, executor.AppendStringRows(result, 1, []string{"Orders", "Orders"}))
+					require.NoError(t, executor.AppendStringRows(result, 2, []string{"a-z", "key"}))
+					require.NoError(t, executor.AppendStringRows(result, 3, []string{string(raw), string(virtual)}))
 					return result.GetResult(), nil
-				case strings.HasPrefix(sql, "SELECT 1 FROM `legacy`.`drift` WHERE NOT (`g` <=>"):
-					result := executor.NewMemResult(nil, nil)
-					if tc.differs {
-						result.NewBatchWithRowCount(1)
-					}
-					return result.GetResult(), nil
-				default:
-					require.Equal(t, "ALTER TABLE `legacy`.`drift` ALGORITHM=COPY", sql)
-					ddl++
-					if tc.conflict {
-						return executor.Result{}, moerr.NewDuplicateEntry(t.Context(), "184467440737095516.00", "uk_g")
-					}
-					return executor.Result{}, nil
 				}
-			}, nil)
-			err := reconcileGeneratedDecimals(t.Context(), txn, 42)
-			if tc.conflict {
-				require.True(t, moerr.IsMoErrCode(err, moerr.ErrDuplicateEntry), "%v", err)
-				require.ErrorContains(t, err, "uk_g")
-			} else {
-				require.NoError(t, err)
+				require.Equal(t, "ALTER TABLE `Shop`.`Orders` ALGORITHM=COPY", sql)
+				require.Equal(t, []string{"a-z", "key"}, opts.GeneratedDecimalReconcile())
+				require.NotNil(t, opts.LowerCaseTableNames())
+				require.Zero(t, *opts.LowerCaseTableNames())
+				return executor.Result{}, tc.err
 			}
-			if tc.differs {
-				require.Equal(t, 1, ddl)
-			} else {
-				require.Zero(t, ddl)
-			}
+			require.ErrorIs(t, reconcileGeneratedDecimals(t.Context(), txn, 42), tc.err)
+			require.Equal(t, 2, calls)
 		})
 	}
 }

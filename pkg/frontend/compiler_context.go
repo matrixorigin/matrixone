@@ -605,7 +605,11 @@ func (tcc *TxnCompilerContext) ResolvePublishedViewRelation(dbName, tableName st
 // ResolveForAlterCopy exposes the persisted bindings so the COPY planner can
 // identify materialized values whose definitions need recomputing.
 func (tcc *TxnCompilerContext) ResolveForAlterCopy(dbName, tableName string) (*plan2.ObjectRef, *plan2.TableDef, error) {
-	return tcc.resolveTable(dbName, tableName, nil, nil, false)
+	return tcc.ResolveUnnormalizedTable(dbName, tableName, nil)
+}
+
+func (tcc *TxnCompilerContext) ResolveUnnormalizedTable(dbName, tableName string, snapshot *plan2.Snapshot) (*plan2.ObjectRef, *plan2.TableDef, error) {
+	return tcc.resolveTable(dbName, tableName, snapshot, nil, false)
 }
 
 func (tcc *TxnCompilerContext) resolveTable(dbName, tableName string, snapshot *plan2.Snapshot, local *bool, normalize bool) (*plan2.ObjectRef, *plan2.TableDef, error) {

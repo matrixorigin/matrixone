@@ -1032,6 +1032,7 @@ func buildCreateTable(
 			stmtLike.IfNotExists = stmt.IfNotExists
 			stmtLike.InheritedEnumSetTypes = tree.InheritedEnumSetTypes(tableDef)
 			stmtLike.InheritedDefaults = tree.InheritedDefaults(tableDef)
+			stmtLike.InheritedGenerated = tableDef.Cols
 			p, err := buildCreateTable(ctx, stmtLike, nil, isPrepareStmt)
 			if err != nil {
 				return nil, err
@@ -1620,7 +1621,10 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 			if isGenerated {
 				// Build generated column expression using the full column list
 				// so that base columns defined later can be referenced (forward reference).
-				generatedCol, err = buildGeneratedExpr(def, colType, allColDefs, ctx.GetProcess())
+				generatedCol, err = inheritGeneratedColumn(ctx.GetContext(), stmt.InheritedGenerated, allColDefs, colName)
+				if err == nil && generatedCol == nil {
+					generatedCol, err = buildGeneratedExpr(def, colType, allColDefs, ctx.GetProcess())
+				}
 				if err != nil {
 					return err
 				}

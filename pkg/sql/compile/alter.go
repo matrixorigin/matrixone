@@ -1637,6 +1637,42 @@ func (c *Compile) preserveAlterCopyIndexMetadata(src, copyDef *plan.TableDef, so
 	return nil
 }
 
+// checkGeneratedDecimalValues returns the columns with differing values. The
+// single aggregate scan has a bounded result and validates every selected
+// column, even when another one has already been found to differ.
+func (c *Compile) checkGeneratedDecimalValues(
+	db, table string, def *plan.TableDef, names []string, allowHistoricalRange bool,
+) (map[string]bool, error) {
+	predicates, err := plan2.GeneratedDecimalChecks(c.proc.Ctx, def, names, allowHistoricalRange)
+	if err != nil {
+		return nil, err
+	}
+	sql := "SELECT " + strings.Repeat("COUNT(CASE WHEN FALSE THEN 1 END), ", len(names)-1) +
+		"COUNT(CASE WHEN FALSE THEN 1 END) FROM " + sqlquote.QualifiedIdent(db, table)
+	lower := int64(0)
+	options := executor.StatementOption{}.WithLowerCaseTableNames(&lower).
+		WithGeneratedDecimalCheck(&executor.GeneratedDecimalCheck{Columns: def.Cols, Predicates: predicates})
+	result, err := c.runSqlWithResultAndOptions(sql, NoAccountId, options)
+	if err != nil {
+		c.proc.Error(c.proc.Ctx, "evaluate generated decimal assignments",
+			zap.String("database", db), zap.String("table", table), zap.Strings("columns", names), zap.Error(err))
+		return nil, err
+	}
+	defer result.Close()
+	diff := make(map[string]bool)
+	result.ReadRows(func(rows int, cols []*vector.Vector) bool {
+		for i, col := range cols {
+			for _, count := range executor.GetFixedRows[int64](col)[:rows] {
+				if count != 0 {
+					diff[names[i]] = true
+				}
+			}
+		}
+		return true
+	})
+	return diff, nil
+}
+
 func (s *Scope) AlterTableCopy(c *Compile) (err error) {
 	cleanup := newAlterCopyAutoIncrementCleanup(c)
 	publicationStarted := false
@@ -1773,6 +1809,56 @@ func (s *Scope) AlterTableCopy(c *Compile) (err error) {
 		}
 	}
 
+	// Recompute only after establishing that the normalized assignment
+	// changes a materialized value in the locked source.
+	repairOnly := len(c.generatedDecimalReconcile) > 0
+	if repairOnly || slices.ContainsFunc(qry.TableDef.Cols, func(col *plan.ColDef) bool {
+		return col.GetGeneratedCol() != nil
+	}) {
+		candidates, checkErr := plan2.GeneratedDecimalCandidates(c.proc.Ctx,
+			originRel.GetTableDef(c.proc.Ctx), c.generatedDecimalReconcile)
+		if checkErr != nil {
+			return checkErr
+		}
+		// Removed generated columns require no validation. This also permits
+		// operators to remove a problematic definition as remediation.
+		candidates = slices.DeleteFunc(candidates, func(name string) bool {
+			old := plan2.FindColumn(qry.TableDef.Cols, name)
+			if old == nil {
+				return true
+			}
+			replacement := qry.ChangeTblColIdMap[old.ColId]
+			return replacement == nil || plan2.FindColumn(qry.CopyTableDef.Cols, replacement.Name).GetGeneratedCol() == nil
+		})
+		if len(candidates) > 0 {
+			diff, err := c.checkGeneratedDecimalValues(dbName, tblName, qry.TableDef, candidates, repairOnly)
+			if err != nil {
+				return err
+			}
+			if len(diff) > 0 && repairOnly {
+				diff, err = c.checkGeneratedDecimalValues(dbName, tblName, qry.TableDef, candidates, false)
+				if err != nil {
+					return err
+				}
+			}
+			if len(diff) > 0 {
+				if c.alterCopyReplanner == nil {
+					return moerr.NewInternalError(c.proc.Ctx, "missing ALTER COPY planner for generated column repair")
+				}
+				replanned, err := c.alterCopyReplanner(diff)
+				if err != nil {
+					return err
+				}
+				s.Plan = replanned
+				qry = replanned.GetDdl().GetAlterTable()
+			} else if repairOnly {
+				return nil
+			}
+		} else if repairOnly {
+			return nil
+		}
+	}
+
 	if err = c.validateAlterEnumSetDomains(qry); err != nil {
 		return err
 	}
@@ -1832,6 +1918,7 @@ func (s *Scope) AlterTableCopy(c *Compile) (err error) {
 	createTmpOpts := executor.StatementOption{}.
 		WithInheritedEnumSetTypes(tree.InheritedEnumSetTypes(qry.GetCopyTableDef())).
 		WithInheritedDefaults(tree.InheritedDefaults(qry.GetCopyTableDef())).
+		WithInheritedGenerated(qry.CopyTableDef.Cols).
 		WithReplacementTable(originRel.GetTableIdentity()).
 		WithSkipIndexTaskRegistration()
 	err = c.runSqlWithOptions(qry.CreateTmpTableSql, createTmpOpts)
@@ -2342,6 +2429,11 @@ func (s *Scope) AlterTable(c *Compile) (err error) {
 
 	// Check if target table is a CCPR shared table (from publication)
 	if c.shouldBlockCCPRReadOnly(qry.TableDef) {
+		if len(c.generatedDecimalReconcile) > 0 {
+			c.proc.Warn(c.proc.Ctx, "skip generated decimal repair on CCPR table",
+				zap.String("database", qry.Database), zap.String("table", qry.TableDef.Name))
+			return nil
+		}
 		return moerr.NewCCPRReadOnly(c.proc.Ctx)
 	}
 	ps := c.proc.GetPartitionService()

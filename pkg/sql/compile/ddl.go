@@ -4241,6 +4241,30 @@ func (s *Scope) RestoreTable(c *Compile, clonePlan *plan.CloneTable) error {
 		return err
 	}
 
+	candidates, err := plan2.GeneratedDecimalCandidates(c.proc.Ctx, clonePlan.SrcTableDef, nil)
+	if err != nil {
+		return err
+	}
+	if len(candidates) > 0 {
+		lower := int64(0)
+		opts := executor.StatementOption{}.WithLowerCaseTableNames(&lower).WithGeneratedDecimalReconcile(candidates)
+		if err := c.runSqlWithOptions("ALTER TABLE "+sqlquote.QualifiedIdent(dbName, tblName)+" ALGORITHM=COPY", opts); err != nil {
+			return err
+		}
+		db, err := c.e.Database(c.proc.Ctx, dbName, c.proc.GetTxnOperator())
+		if err != nil {
+			return err
+		}
+		rel, err := db.Relation(c.proc.Ctx, tblName, nil)
+		if err != nil {
+			return err
+		}
+		if rel.GetTableID(c.proc.Ctx) != tableDef.TblId {
+			// COPY owns CDC task creation for the replacement.
+			return nil
+		}
+	}
+
 	// 4. Restore each logical index once, after the source clone commits.
 	multiTableIndexes := make(map[string]*MultiTableIndex)
 	for _, idx := range tableDef.GetIndexes() {

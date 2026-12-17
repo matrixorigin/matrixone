@@ -15,6 +15,10 @@
 package plan
 
 import (
+	"context"
+
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 )
@@ -111,4 +115,137 @@ func alterCopyPreservedGeneratedColumns(old, target *TableDef, alterCtx *AlterTa
 		}
 	}
 	return result
+}
+
+// inheritGeneratedColumn remaps catalog positions to the CREATE skeleton's
+// column order. The display string stays available for SHOW CREATE.
+func inheritGeneratedColumn(ctx context.Context, source, target []*ColDef, name string) (*plan.GeneratedCol, error) {
+	col := FindColumn(source, name)
+	if col.GetGeneratedCol() == nil {
+		return nil, nil
+	}
+	gen := DeepCopyGeneratedCol(col.GeneratedCol)
+	positions := make(map[string]int32, len(target))
+	for pos, col := range target {
+		positions[col.Name] = int32(pos)
+	}
+	if err := visitGeneratedColumnRefs(gen.Expr, func(ref *plan.ColRef, _ *Expr) error {
+		if ref.RelPos != 0 || ref.ColPos < 0 || int(ref.ColPos) >= len(source) {
+			return moerr.NewInternalError(ctx, "invalid generated column reference")
+		}
+		pos, ok := positions[source[ref.ColPos].Name]
+		if !ok {
+			return moerr.NewInternalErrorf(ctx, "missing inherited generated column dependency %s", source[ref.ColPos].Name)
+		}
+		ref.ColPos = pos
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	return gen, nil
+}
+
+func visitGeneratedColumnRefs(expr *Expr, visit func(*plan.ColRef, *Expr) error) error {
+	if ref := expr.GetCol(); ref != nil {
+		return visit(ref, expr)
+	}
+	for _, arg := range expr.GetF().GetArgs() {
+		if err := visitGeneratedColumnRefs(arg, visit); err != nil {
+			return err
+		}
+	}
+	for _, arg := range expr.GetList().GetList() {
+		if err := visitGeneratedColumnRefs(arg, visit); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// GeneratedDecimalCandidates reads the unnormalized table definition. Extra
+// names come from a historical clone source whose destination is normalized.
+func GeneratedDecimalCandidates(ctx context.Context, table *TableDef, extra []string) ([]string, error) {
+	selected := make(map[string]bool, len(extra))
+	for _, name := range extra {
+		selected[name] = true
+	}
+	var names []string
+	for _, col := range table.GetCols() {
+		if col.GetGeneratedCol() == nil || col.Hidden {
+			continue
+		}
+		changed, err := LegacyCatalogGeneratedExprChanged(ctx, col.GeneratedCol)
+		if err != nil {
+			return nil, err
+		}
+		if changed || selected[col.Name] {
+			names = append(names, col.Name)
+		}
+	}
+	return names, nil
+}
+
+// GeneratedDecimalChecks returns position-bound predicates. The scanner
+// supplies the ordinary query tags, without interpreting display SQL.
+func GeneratedDecimalChecks(ctx context.Context, table *TableDef, names []string, allowHistoricalRange bool) ([]*Expr, error) {
+	result := make([]*Expr, 0, len(names))
+	for _, name := range names {
+		var col *ColDef
+		var pos int
+		for i, candidate := range table.Cols {
+			if candidate.Name == name {
+				col, pos = candidate, i
+				break
+			}
+		}
+		if col.GetGeneratedCol().GetExpr() == nil {
+			return nil, moerr.NewInternalErrorf(ctx, "missing generated column %s", name)
+		}
+		stored := GetColExpr(col.Typ, 0, int32(pos))
+		assigned := DeepCopyExpr(col.GeneratedCol.Expr)
+		raw := assigned
+		isDecimal := types.T(col.Typ.Id).IsDecimal()
+		if wrap := catalogImplicitCast(assigned); isDecimal && wrap != nil && isSameColumnType(assigned.Typ, col.Typ) {
+			raw = wrap.Args[0]
+		}
+		var err error
+		if isDecimal {
+			assigned, err = makePlan2AssignmentCastExpr(ctx, assigned, col.Typ)
+			if err != nil {
+				return nil, err
+			}
+			// A same-type DECIMAL cast can trust its input declaration. A
+			// released coefficient can violate that declaration. Validate it
+			// through the lossless base-10 representation even in that case.
+			text, err := forceCastExpr(ctx, assigned, Type{Id: int32(types.T_varchar), Width: 128})
+			if err != nil {
+				return nil, err
+			}
+			assigned, err = forceAssignmentCastExpr(ctx, text, col.Typ)
+			if err != nil {
+				return nil, err
+			}
+		}
+		equal, err := BindFuncExprImplByPlanExpr(ctx, "<=>", []*Expr{DeepCopyExpr(stored), assigned})
+		if err != nil {
+			return nil, err
+		}
+		diff, err := BindFuncExprImplByPlanExpr(ctx, "not", []*Expr{equal})
+		if err != nil {
+			return nil, err
+		}
+		rawType := types.T(raw.Typ.Id)
+		if allowHistoricalRange && isDecimal && (rawType.IsDecimal() || rawType.IsInteger() || rawType == types.T_bit) {
+			same, err := BindFuncExprImplByPlanExpr(ctx, "<=>", []*Expr{stored, DeepCopyExpr(raw)})
+			if err != nil {
+				return nil, err
+			}
+			diff, err = BindFuncExprImplByPlanExpr(ctx, "case", []*Expr{same, MakePlan2BoolConstExprWithType(false), diff})
+			if err != nil {
+				return nil, err
+			}
+		}
+		result = append(result, diff)
+	}
+	return result, nil
 }

@@ -17,6 +17,7 @@ package plan
 import (
 	"math"
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/gogo/protobuf/proto"
@@ -521,6 +522,101 @@ func TestNestedBitLeastKeepsExactScale(t *testing.T) {
 	row["b"] = "10000000000000000"
 	_, err = evalLegacyRow(t, def, expr, row)
 	requireDecimalWidthError(t, err)
+}
+
+func TestNestedBitDecimalControlFlow(t *testing.T) {
+	const fraction = "0.500000000000000000000000000000000000000000000000000000000001"
+	const one = "1.000000000000000000000000000000000000000000000000000000000000"
+	for _, tc := range []struct {
+		expr          string
+		first, second string
+		lazy          bool
+	}{
+		{"least(coalesce(greatest(b,a),a),d)", fraction, fraction, false},
+		{"least(d,coalesce(a,greatest(b,a)),greatest(b,a))", "0." + strings.Repeat("0", 60), "0." + strings.Repeat("0", 60), false},
+		{"if(id=1,greatest(b,a),d)", one, fraction, true},
+		{"iff(id=2,d,greatest(b,a))", one, fraction, true},
+		{"case when id=1 then greatest(b,a) else d end", one, fraction, true},
+		{"coalesce(d,greatest(b,a))", fraction, fraction, true},
+		{"coalesce(greatest(b,a),d,a)", one, one, false},
+	} {
+		t.Run(tc.expr, func(t *testing.T) {
+			p, err := runOneStmt(NewMockOptimizer(false), t, `CREATE TABLE flow_g (
+				id INT PRIMARY KEY, b BIT(64), a DECIMAL(16,0), d DECIMAL(65,60),
+				g DECIMAL(65,60) AS (`+tc.expr+`) STORED, UNIQUE KEY uk_g(g))`)
+			require.NoError(t, err)
+			def := p.GetDdl().GetCreateTable().GetTableDef()
+			expr := def.Cols[4].GetGeneratedCol().GetExpr()
+			row := map[string]string{"id": "1", "b": "1", "a": "0", "d": fraction}
+			got, err := evalLegacyRow(t, def, expr, row)
+			require.NoError(t, err)
+			require.Equal(t, tc.first, got)
+			row["id"] = "2"
+			got, err = evalLegacyRow(t, def, expr, row)
+			require.NoError(t, err)
+			require.Equal(t, tc.second, got)
+			row["b"] = "10000000000000000"
+			got, err = evalLegacyRow(t, def, expr, row)
+			if tc.lazy {
+				require.NoError(t, err)
+				require.Equal(t, fraction, got)
+				row["id"] = "1"
+				if strings.HasPrefix(tc.expr, "coalesce") {
+					delete(row, "d")
+				}
+				_, err = evalLegacyRow(t, def, expr, row)
+			}
+			requireDecimalWidthError(t, err)
+		})
+	}
+}
+
+func TestGeneratedBinaryDecimalEvaluationChange(t *testing.T) {
+	for _, literal := range []string{"0x01", "0b1"} {
+		for _, ddl := range []string{
+			"g DECIMAL(4,2) AS (" + literal + ") VIRTUAL",
+			"g DECIMAL(4,2) AS (GREATEST(d, CAST(" + literal + " AS DECIMAL(4,2)))) STORED",
+		} {
+			t.Run(ddl, func(t *testing.T) {
+				p, err := runOneStmt(NewMockOptimizer(false), t, "CREATE TABLE bin_g(id INT PRIMARY KEY, d DECIMAL(4,2), "+ddl+")")
+				require.NoError(t, err)
+				def := p.GetDdl().GetCreateTable().GetTableDef()
+				expr := def.Cols[2].GetGeneratedCol().GetExpr()
+				_, structural, err := normalizeCatalogColumnExpr(t.Context(), expr)
+				require.NoError(t, err)
+				require.False(t, structural)
+				candidates, err := GeneratedDecimalCandidates(t.Context(), def, nil)
+				require.NoError(t, err)
+				require.Equal(t, []string{"g"}, candidates)
+				assigned, err := evalLegacyRow(t, def, expr, map[string]string{"id": "1", "d": "0.00"})
+				require.NoError(t, err)
+				require.Equal(t, "1.00", assigned)
+			})
+		}
+	}
+}
+
+func TestGeneratedDecimalChecksUseAssignment(t *testing.T) {
+	p, err := runOneStmt(NewMockOptimizer(false), t, "CREATE TABLE quoted_g ("+
+		"id INT PRIMARY KEY, a DECIMAL(4,2), z DECIMAL(4,2), `a-z` BIT(8), `key` DECIMAL(4,2), "+
+		"g DECIMAL(4,1) AS (GREATEST(`a-z`,`key`)) STORED, "+
+		"h DECIMAL(4,2) AS (LEAST(`a-z`,`key`)) VIRTUAL)")
+	require.NoError(t, err)
+	def := p.GetDdl().GetCreateTable().GetTableDef()
+	for _, historical := range []bool{false, true} {
+		checks, err := GeneratedDecimalChecks(t.Context(), def, []string{"g", "h"}, historical)
+		require.NoError(t, err)
+		row := map[string]string{"id": "1", "a": "20", "z": "1", "a-z": "1", "key": "12.34", "g": "12.3", "h": "1.00"}
+		for _, check := range checks {
+			diff, err := evalLegacyRow(t, def, check, row)
+			require.NoError(t, err)
+			require.Equal(t, "false", diff)
+		}
+		row["h"] = "12.34"
+		diff, err := evalLegacyRow(t, def, checks[1], row)
+		require.NoError(t, err)
+		require.Equal(t, "true", diff)
+	}
 }
 
 // The base cast an integer literal to the other operand's DECIMAL type

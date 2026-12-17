@@ -276,6 +276,9 @@ func TestBinaryLiteralDecimalAssignment(t *testing.T) {
 			{"mixed batch over width", types.New(oid, 1, 0), []string{"\x09", "\x0a"}, nil, NewCast},
 			{"no integral digits", types.New(oid, 2, 2), []string{"\x01"}, nil, NewCast},
 			{"oversized", types.New(oid, 1, 0), []string{"\x01" + string(make([]byte, 32))}, nil, NewCast},
+			{"explicit oversized", types.New(oid, 4, 2), []string{"\x01" + string(make([]byte, 32))}, nil, NewExplicitCast},
+			{"explicit sign bit", types.New(oid, 4, 2), []string{"\x80" + string(make([]byte, 31))}, nil, NewExplicitCast},
+			{"explicit empty", types.New(oid, 4, 2), []string{""}, nil, NewExplicitCast},
 			{"explicit clamp", types.New(oid, 1, 0), []string{"\x0a"}, []string{"9"}, NewExplicitCast},
 		} {
 			t.Run(oid.String()+"/"+tc.name, func(t *testing.T) {
@@ -308,6 +311,8 @@ func TestSameScaleDecimalNarrowing(t *testing.T) {
 		{types.T_decimal64, types.T_decimal64}, {types.T_decimal64, types.T_decimal128},
 		{types.T_decimal128, types.T_decimal64}, {types.T_decimal128, types.T_decimal128},
 		{types.T_decimal256, types.T_decimal128}, {types.T_decimal256, types.T_decimal256},
+		{types.T_decimal64, types.T_decimal256}, {types.T_decimal128, types.T_decimal256},
+		{types.T_decimal256, types.T_decimal64},
 	} {
 		for _, width := range []int32{0, 5} {
 			t.Run(fmt.Sprintf("%s/%s/width%d", pair[0], pair[1], width), func(t *testing.T) {
@@ -336,6 +341,31 @@ func TestSameScaleDecimalNarrowing(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestDecimalNarrowingSelectionAndConstNull(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	source := types.New(types.T_decimal256, 65, 2)
+	target := types.New(types.T_decimal64, 4, 2)
+	fc := NewFunctionTestCase(proc, []FunctionTestInput{
+		NewFunctionTestInput(source, decimalTestValues(t, source, "99.99", "100.00"), nil),
+		NewFunctionTestInput(target, integerDecimalCastTarget(target), nil),
+	}, NewFunctionTestResult(target, false, decimalTestValues(t, target, "99.99", "0.00"), []bool{false, true}), NewCast).
+		WithSelectList(&FunctionSelectList{AnyNull: true, SelectList: []bool{true, false}})
+	defer fc.Free()
+	ok, detail := fc.Run()
+	require.True(t, ok, detail)
+	require.Equal(t, source, *fc.parameters[0].GetType())
+
+	null := vector.NewConstNull(source, 3, proc.Mp())
+	defer null.Free(proc.Mp())
+	result := vector.NewFunctionResultWrapper(target, proc.Mp())
+	defer result.Free()
+	require.NoError(t, result.PreExtendAndReset(3))
+	require.NoError(t, NewCast([]*vector.Vector{null, fc.parameters[1]}, result, proc, 3, nil))
+	for i := range 3 {
+		require.True(t, result.GetResultVector().IsNull(uint64(i)))
 	}
 }
 

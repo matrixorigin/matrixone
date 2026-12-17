@@ -20,34 +20,75 @@ keep an out-of-range folded default. A subsequent INSERT that applies that
 default fails with 20301. For example, replace a stored `10` and `DEFAULT 10`
 in a `DECIMAL(1,0)` column with the intended in-range values. COPY also
 preserves materialized generated values when their definitions and inputs are
-unchanged. If the persisted binding needs decimal repair, COPY recomputes
-that generated column and its generated dependents and validates their
-declared types and keys.
+unchanged. For a persisted binding or binary-literal conversion that needs repair,
+ordinary COPY checks the strictly assigned value under its source table
+locks. An equal value and unchanged inputs allow COPY to preserve the
+materialized value and its keys. A changed value requires recomputation
+of the affected column and its generated dependents. Invalid historical
+coefficients in affected columns still cause ordinary COPY to fail.
 
 ### Generated values and keys during shutdown upgrade
 
-The `4.0.6` tenant upgrade at offset 9 checks persisted generated definitions
-that require decimal normalization. It compares existing materializations
-with the repaired expressions using NULL-safe equality. Where the values
-differ, ALTER COPY builds a replacement with recomputed values, checks their
-declared types and validates unique keys before it publishes the rows,
-indexes and catalog together. The original table remains intact if the
-tenant transaction fails. Tables whose materializations already agree retain
-their stored data and receive repaired bindings at resolution.
+The `4.0.6` tenant upgrade at offset 9 checks both STORED and VIRTUAL
+materializations whose bound coercions or flagged binary-literal conversions
+changed. For example, a released `CAST(0x01 AS DECIMAL(4,2))` or
+`CAST(0b1 AS DECIMAL(4,2))` materialized `0.01`. The repaired conversion
+reads the magnitude as an integer and assigns `1.00`. Explicit casts still
+clamp a decodable magnitude to the declared range. More than 32 significant
+bytes, a full 32-byte magnitude with the high bit set, and empty `X''` raise
+an error, including on explicit CAST.
+
+The scan reads bound column positions in the catalog. It compares NULL-safe
+assignment values, including declared scale rounding. During automatic
+upgrade, an already equal raw result can also preserve a historical
+out-of-domain coefficient such as the one in `t_narrow_sum` or
+`t_greatest_declared`. If actual drift requires replacement, COPY validates
+the affected assignments and unique keys and publishes the rows, indexes and
+catalog together. The original table remains intact if the tenant transaction
+fails. Equal tables retain their table IDs and use repaired bindings at
+resolution. Read-only CCPR replicas are skipped and logged. Reconcile the
+publisher independently according to the replication deployment's procedure.
 
 Before production upgrade, stop v4.2.9 and back up the entire data directory
-**before the first target start**. Rehearse on a copy of that backup. For a
-reported table, compare each generated value to its expression and check
-that the results fit the declared types. Group the proposed values by every
-affected primary or unique key to identify collisions, accounting for nullable
-unique-key parts. Check the upgrade log for the tenant, table and underlying
-range or duplicate-key error. For example, BIT(64) scaled into a released
-Decimal64 intermediate could make two distinct materialized keys converge
-after repair. Resolve the duplicate source rows, correct source values or
-widen the generated declaration on the restored source release, then stop it,
-take a fresh backup and retry. Keep applications disconnected until
-`mo_catalog.mo_version` reports the target offset ready. Verify new and
-former key lookups after upgrade and again after restarting the target.
+**before the first target start**. Rehearse on a copy of that backup. COPY
+changes the table ID, so account for ID-dependent CDC/ISCP tasks, publication
+consumers and DATA BRANCH lineage. Keep applications disconnected until
+`mo_catalog.mo_version` reports offset 9 in state 2. Equal-version accounts
+can otherwise admit connections ahead of the asynchronous tenant pass, and a
+write can introduce a conflicting key. An interrupted offset 9 must finish
+with an offset-9 binary or be rolled back to the stopped backup. A binary
+with a different offset for `4.0.6` exits fatally while 9 is incomplete.
+
+For a reported table, check the assignments and group the proposed values
+by affected primary and unique keys to identify collisions, accounting for
+nullable unique-key parts. An FK-referenced generated key that would change
+is rejected even when the child is empty. Rehearse on the stopped release
+backup, drop the dependent FK, correct the source data and child references,
+complete the upgrade, and re-add the FK against the repaired keys. A key that
+rounds to its existing value can retain its foreign key.
+
+For a BIT(64) branch compared exactly with DECIMAL(65,60), the checked
+intermediate is DECIMAL(76,60). Run this check for each affected definition
+on the source release, substituting its table and BIT operand:
+
+```sql
+SELECT id, CAST(b AS UNSIGNED) AS bit_value
+FROM wb
+WHERE CAST(b AS UNSIGNED) >= 10000000000000000;
+```
+
+A row returned by this query can raise 20301, even when `LEAST(b,d)` used to
+return a small `d` and the generated declaration could hold it. Reduce the
+BIT input, or change the definition's required comparison scale on the
+source backup. Widening only the generated declaration cannot enlarge the
+intermediate. An unselected conditional arm retains lazy evaluation.
+
+Snapshot or PITR restore and CREATE TABLE CLONE check the raw source
+definition before publishing the cloned data. If its stored generated keys
+differ from their repaired assignment values, the destination is rebuilt
+inside the clone or restore transaction. A range, duplicate-key or
+foreign-key error rolls back the operation. Verify new and former key
+lookups on restored data and again after restarting the target.
 
 To roll back, stop every upgraded service, restore the full stopped backup
 and start v4.2.9 on the restored directory. This discards all writes made

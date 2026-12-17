@@ -156,11 +156,22 @@ type StatementOption struct {
 	replacementTable          defines.TableIdentity
 	inheritedEnumSetTypes     map[string]plan.Type
 	inheritedDefaults         map[string]*plan.Default
+	inheritedGenerated        []*plan.ColDef
+	generatedDecimalReconcile []string
+	generatedDecimalCheck     *GeneratedDecimalCheck
+	lowerCaseTableNames       *int64
 	indexBackfillSourceID     uint64
 	disableLock               bool
 	skipIndexTaskRegistration bool
 
 	alterCopyLineageReplacement bool
+}
+
+// GeneratedDecimalCheck supplies position-bound predicates for the aggregate
+// projection of an internal consistency scan.
+type GeneratedDecimalCheck struct {
+	Columns    []*plan.ColDef
+	Predicates []*plan.Expr
 }
 
 // Result exec sql result

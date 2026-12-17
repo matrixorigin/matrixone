@@ -151,6 +151,32 @@ func TestDecimal64ModMagnitudeOverflow(t *testing.T) {
 	}
 }
 
+func TestDecimal64ModSignedBoundary(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		x              int64
+		scaleX, scaleY int32
+		want           int64
+	}{
+		{"same scale", math.MinInt64, 4, 4, -2},
+		{"widen dividend", math.MinInt64, 0, 4, -2},
+		{"fast zero", 17, 4, 4, 0},
+		{"wide zero", math.MinInt64, 0, 4, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.want == 0 {
+				_, _, err := Decimal64(tc.x).Mod(0, tc.scaleX, tc.scaleY)
+				require.ErrorContains(t, err, "Mod by Zero")
+				return
+			}
+			got, scale, err := Decimal64(tc.x).Mod(3, tc.scaleX, tc.scaleY)
+			require.NoError(t, err)
+			require.Equal(t, int32(4), scale)
+			require.Equal(t, tc.want, int64(got))
+		})
+	}
+}
+
 func TestParseDecimal64SignedScale(t *testing.T) {
 	for _, tc := range []struct {
 		input        string

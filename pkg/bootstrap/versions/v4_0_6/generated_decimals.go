@@ -16,12 +16,10 @@ package v4_0_6
 import (
 	"context"
 	"fmt"
-	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
-	"github.com/matrixorigin/matrixone/pkg/logutil"
 	pbplan "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
@@ -29,8 +27,8 @@ import (
 )
 
 type generatedDecimalRebuild struct {
-	table string
-	tests []string
+	table   string
+	columns []string
 }
 
 // Collect candidates from persisted catalog bytes, before the ordinary
@@ -57,16 +55,16 @@ func legacyGeneratedDecimalTables(
 				return false
 			}
 			table := sqlquote.QualifiedIdent(cols[0].GetStringAt(i), cols[1].GetStringAt(i))
-			column := sqlquote.Ident(cols[2].GetStringAt(i))
+			column := cols[2].GetStringAt(i)
 			var generated pbplan.GeneratedCol
 			if decodeErr := types.Decode(cols[3].GetBytesAt(i), &generated); decodeErr != nil {
-				logutil.Error("decode generated column during decimal upgrade", zap.String("table", table), zap.String("column", column), zap.Error(decodeErr))
+				getLogger(txn.Txn().TxnOptions().CN).Error("decode generated column during decimal upgrade", zap.String("table", table), zap.String("column", column), zap.Error(decodeErr))
 				err = decodeErr
 				return false
 			}
 			changed, migrateErr := plan.LegacyCatalogGeneratedExprChanged(ctx, &generated)
 			if migrateErr != nil {
-				logutil.Error("bind generated column during decimal upgrade", zap.String("table", table), zap.String("column", column), zap.Error(migrateErr))
+				getLogger(txn.Txn().TxnOptions().CN).Error("bind generated column during decimal upgrade", zap.String("table", table), zap.String("column", column), zap.Error(migrateErr))
 				err = migrateErr
 				return false
 			}
@@ -77,7 +75,7 @@ func legacyGeneratedDecimalTables(
 				tables = append(tables, generatedDecimalRebuild{table: table})
 			}
 			rebuild := &tables[len(tables)-1]
-			rebuild.tests = append(rebuild.tests, fmt.Sprintf("NOT (%s <=> (%s))", column, generated.OriginString))
+			rebuild.columns = append(rebuild.columns, column)
 		}
 		return true
 	})
@@ -89,33 +87,13 @@ func reconcileGeneratedDecimals(ctx context.Context, txn executor.TxnExecutor, a
 	if err != nil {
 		return err
 	}
-	options := executor.StatementOption{}.WithAccountID(accountID)
+	lower := int64(0)
+	options := executor.StatementOption{}.WithAccountID(accountID).WithLowerCaseTableNames(&lower)
 	for _, rebuild := range tables {
-		// Leave already consistent materializations in place. Their bindings
-		// are repaired when resolved, and the tenant version records completion.
-		sql := "SELECT 1 FROM " + rebuild.table + " WHERE " + strings.Join(rebuild.tests, " OR ") + " LIMIT 1"
-		result, err := txn.Exec(sql, options)
+		result, err := txn.Exec("ALTER TABLE "+rebuild.table+" ALGORITHM=COPY",
+			options.WithGeneratedDecimalReconcile(rebuild.columns))
 		if err != nil {
-			logutil.Error("decimal upgrade preflight failed; remediate source rows before retry",
-				zap.Uint32("account", accountID), zap.String("table", rebuild.table), zap.Error(err))
-			return err
-		}
-		differs := false
-		result.ReadRows(func(rows int, _ []*vector.Vector) bool {
-			differs = rows != 0
-			return !differs
-		})
-		result.Close()
-		if !differs {
-			continue
-		}
-
-		// COPY validates every proposed value and unique key in a private
-		// replacement. Its existing publication transaction installs the rows,
-		// indexes and catalog together.
-		result, err = txn.Exec("ALTER TABLE "+rebuild.table+" ALGORITHM=COPY", options)
-		if err != nil {
-			logutil.Error("decimal upgrade rebuild failed; remediate source rows or keys before retry",
+			getLogger(txn.Txn().TxnOptions().CN).Error("reconcile generated decimals failed; check assignment range, duplicate and foreign keys before retry",
 				zap.Uint32("account", accountID), zap.String("table", rebuild.table), zap.Error(err))
 			return err
 		}

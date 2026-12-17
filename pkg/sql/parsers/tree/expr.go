@@ -21,6 +21,7 @@ import (
 	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 )
 
 // AST for the expression
@@ -36,6 +37,23 @@ type exprImpl struct {
 
 func (node *exprImpl) String() string {
 	return ""
+}
+
+// CatalogBoundExpr is constructed by the internal executor for a table scan.
+type CatalogBoundExpr struct {
+	exprImpl
+	Bound   *planpb.Expr
+	Columns []*planpb.ColDef
+	Label   string
+}
+
+func (node *CatalogBoundExpr) Format(ctx *FmtCtx) {
+	ctx.WriteString(node.Label)
+}
+
+func (node *CatalogBoundExpr) Accept(v Visitor) (Expr, bool) {
+	newNode, _ := v.Enter(node)
+	return v.Exit(newNode)
 }
 
 // Binary Operator

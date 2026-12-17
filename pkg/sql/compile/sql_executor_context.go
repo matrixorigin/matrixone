@@ -340,7 +340,11 @@ func (c *compilerContext) Resolve(dbName string, tableName string, snapshot *pla
 }
 
 func (c *compilerContext) ResolveForAlterCopy(dbName, tableName string) (*plan.ObjectRef, *plan.TableDef, error) {
-	return c.resolveTable(dbName, tableName, nil, false)
+	return c.ResolveUnnormalizedTable(dbName, tableName, nil)
+}
+
+func (c *compilerContext) ResolveUnnormalizedTable(dbName, tableName string, snapshot *plan.Snapshot) (*plan.ObjectRef, *plan.TableDef, error) {
+	return c.resolveTable(dbName, tableName, snapshot, false)
 }
 
 func (c *compilerContext) resolveTable(dbName, tableName string, snapshot *plan.Snapshot, normalize bool) (*plan.ObjectRef, *plan.TableDef, error) {
