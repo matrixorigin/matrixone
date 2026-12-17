@@ -901,12 +901,18 @@ func buildGeneratedExpr(col *tree.ColumnTableDef, typ plan.Type, existingCols []
 		}
 	}
 
-	// Collect column names and types from existing (non-generated or already-defined generated) columns
+	// Generated expressions are bound by column position. Keep catalog-derived
+	// table names and nullability out of the persisted expression, including
+	// its assignment cast, so it matches the CREATE TABLE binding.
+	typ.Table = ""
+	typ.NotNullable = false
 	colNames := make([]string, len(existingCols))
 	colTypes := make([]plan.Type, len(existingCols))
 	for i, c := range existingCols {
 		colNames[i] = c.Name
 		colTypes[i] = c.Typ
+		colTypes[i].Table = ""
+		colTypes[i].NotNullable = false
 	}
 
 	binder := NewGeneratedColBinder(ctx, colNames, colTypes)

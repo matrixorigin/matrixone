@@ -204,6 +204,135 @@ func TestAlterCopyGeneratedExprEqualWithIdenticalOrigin(t *testing.T) {
 	require.True(t, alterCopyGeneratedExprEqual(src.Expr, DeepCopyExpr(src.Expr), nil))
 }
 
+func TestAlterCopyAddGeneratedCharsetMatchesCreate(t *testing.T) {
+	for _, tc := range []struct{ table, charset string }{
+		{"charset_generated_plain", ""},
+		{"charset_generated_explicit", " character set utf8mb4 collate utf8mb4_bin"},
+	} {
+		t.Run(tc.table, func(t *testing.T) {
+			opt := NewMockOptimizer(true)
+			baseDDL := "create table " + tc.table + " (id int primary key, payload varchar(20), n int not null"
+			names := []string{"copied", "fixed", "pk_ref", "nn_ref"}
+			generated := []string{
+				"copied varchar(20)" + tc.charset + " generated always as (payload) stored",
+				"fixed varchar(20)" + tc.charset + " generated always as ('a') stored",
+				// Catalog readers mark PRIMARY KEY and NOT NULL columns as non-nullable.
+				"pk_ref int generated always as (id + 1) stored",
+				"nn_ref int generated always as (n) stored",
+			}
+			src, err := runOneStmt(opt, t, baseDDL+")")
+			require.NoError(t, err)
+			source := src.GetDdl().GetCreateTable().TableDef
+			source.DbName = "tpch"
+			for i, col := range source.Cols {
+				col.ColId, col.Seqnum = uint64(i+1), uint32(i+1)
+				col.Typ.Table = tc.table
+				col.Typ.NotNullable = col.Default != nil && !col.Default.NullAbility
+			}
+			require.True(t, FindColumn(source.Cols, "id").Typ.NotNullable)
+			require.True(t, FindColumn(source.Cols, "n").Typ.NotNullable)
+			cc := opt.CurrentContext().(*MockCompilerContext)
+			cc.tables[tc.table], cc.objects[tc.table] = source, &ObjectRef{ObjName: tc.table}
+
+			p, err := runOneStmt(opt, t, "alter table "+tc.table+" add column "+strings.Join(generated, ", add column ")+", algorithm=copy")
+			require.NoError(t, err)
+			alter := p.GetDdl().GetAlterTable()
+			stmt, err := mysql.ParseOne(t.Context(), alter.CreateTmpTableSql, 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+			create := stmt.(*tree.CreateTable)
+			create.InheritedGenerated = alter.CopyTableDef.Cols
+			replacement, err := BuildPlan(cc, create, false)
+			require.NoError(t, err)
+			direct, err := runOneStmt(opt, t, baseDDL+", "+strings.Join(generated, ", ")+")")
+			require.NoError(t, err)
+
+			for _, dst := range []*TableDef{alter.CopyTableDef, replacement.GetDdl().GetCreateTable().TableDef} {
+				for _, name := range names {
+					got := FindColumn(dst.Cols, name).GeneratedCol
+					want := FindColumn(direct.GetDdl().GetCreateTable().TableDef.Cols, name).GeneratedCol
+					refs := 0
+					require.NoError(t, visitPlanExprTree(got.Expr, func(expr *Expr) error {
+						if expr.GetCol() != nil {
+							refs++
+							require.Empty(t, expr.Typ.Table, name)
+							require.False(t, expr.Typ.NotNullable, name)
+						}
+						return nil
+					}))
+					require.Equal(t, name != "fixed", refs == 1, name)
+					wantBytes, err := want.Marshal()
+					require.NoError(t, err)
+					gotBytes, err := got.Marshal()
+					require.NoError(t, err)
+					require.Equal(t, wantBytes, gotBytes, name)
+				}
+			}
+			for _, name := range []string{"id", "payload", "n"} {
+				col := FindColumn(source.Cols, name)
+				require.Equal(t, tc.table, col.Typ.Table, name)
+				require.Equal(t, name != "payload", col.Typ.NotNullable, name)
+			}
+		})
+	}
+}
+
+// A dependency type change rebinds the stored origin against catalog-loaded
+// columns. The generated column's own catalog type becomes the cast target.
+func TestAlterCopyGeneratedRebindDetachesCatalogType(t *testing.T) {
+	opt := NewMockOptimizer(true)
+	const generated = "g int as (coalesce(a, id)) stored not null"
+	created, err := runOneStmt(opt, t, "create table t (id int primary key, a int, "+generated+")")
+	require.NoError(t, err)
+	direct, err := runOneStmt(opt, t, "create table fresh (id int primary key, a bigint, "+generated+")")
+	require.NoError(t, err)
+	src := created.GetDdl().GetCreateTable().TableDef
+	src.DbName = "tpch"
+	for i, col := range src.Cols {
+		col.ColId, col.Seqnum = uint64(i+1), uint32(i+1)
+		col.Typ.Table = "t"
+		col.Typ.NotNullable = col.Default != nil && !col.Default.NullAbility
+	}
+	require.True(t, FindColumn(src.Cols, "id").Typ.NotNullable)
+	require.True(t, FindColumn(src.Cols, "g").Typ.NotNullable)
+	cc := opt.CurrentContext().(*MockCompilerContext)
+	cc.tables["t"], cc.objects["t"] = src, &ObjectRef{ObjName: "t"}
+
+	p, err := runOneStmt(opt, t, "alter table t change a a bigint, algorithm=copy")
+	require.NoError(t, err)
+	alter := p.GetDdl().GetAlterTable()
+	require.Equal(t, "t", FindColumn(alter.CopyTableDef.Cols, "g").Typ.Table)
+	require.True(t, FindColumn(alter.CopyTableDef.Cols, "g").Typ.NotNullable)
+	stmt, err := mysql.ParseOne(t.Context(), alter.CreateTmpTableSql, 1)
+	require.NoError(t, err)
+	defer stmt.Free()
+	create := stmt.(*tree.CreateTable)
+	create.InheritedGenerated = alter.CopyTableDef.Cols
+	replacement, err := BuildPlan(cc, create, false)
+	require.NoError(t, err)
+
+	wantBytes, err := FindColumn(direct.GetDdl().GetCreateTable().TableDef.Cols, "g").GeneratedCol.Marshal()
+	require.NoError(t, err)
+	for _, dst := range []*TableDef{alter.CopyTableDef, replacement.GetDdl().GetCreateTable().TableDef} {
+		got := FindColumn(dst.Cols, "g").GeneratedCol
+		cast := got.Expr.GetF()
+		require.NotNil(t, cast)
+		require.Contains(t, []string{"cast", "cast_strict"}, cast.Func.ObjName)
+		require.Len(t, cast.Args, 2)
+		require.NotNil(t, cast.Args[1].GetT())
+		for _, typ := range []Type{got.Expr.Typ, cast.Args[1].Typ} {
+			require.Equal(t, int32(types.T_int32), typ.Id)
+			require.Empty(t, typ.Table)
+			require.False(t, typ.NotNullable)
+		}
+		gotBytes, err := got.Marshal()
+		require.NoError(t, err)
+		require.Equal(t, wantBytes, gotBytes)
+	}
+	require.Equal(t, "t", FindColumn(src.Cols, "id").Typ.Table)
+	require.True(t, FindColumn(src.Cols, "id").Typ.NotNullable)
+}
+
 func TestAlterCopyGeneratedRebindMatchesCreate(t *testing.T) {
 	for _, tc := range []struct {
 		name, before, after, columns string
