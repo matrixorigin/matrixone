@@ -3324,7 +3324,7 @@ func TestClassifyLockRetryMemoryPressure(t *testing.T) {
 }
 
 func TestSequenceLockDeadlineAcrossRefresh(t *testing.T) {
-	ctx := process.WithSequenceLockBudget(context.Background())
+	ctx := process.WithSequenceLockBudget(context.Background(), 0)
 	start := time.Now()
 	first, err := applyLockWaitDeadline(ctx, lock.LockOptions{}, 0, time.Minute, start)
 	require.NoError(t, err)
@@ -3337,7 +3337,7 @@ func TestSequenceLockDeadlineAcrossRefresh(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, earlier, shorter.LockWaitDeadline)
 
-	expired := process.WithSequenceLockBudget(context.Background())
+	expired := process.WithSequenceLockBudget(context.Background(), 0)
 	_, err = applyLockWaitDeadline(expired, lock.LockOptions{}, 0, time.Minute, start.Add(-2*time.Minute))
 	require.ErrorIs(t, err, lockservice.ErrLockTimeout)
 	_, err = applyLockWaitDeadline(expired, lock.LockOptions{}, 0, time.Minute, start)
