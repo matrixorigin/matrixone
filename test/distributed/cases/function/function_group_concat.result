@@ -361,7 +361,7 @@ prepare group_concat_max_len_stmt from 'select group_concat(s order by s separat
 set session group_concat_max_len = 5;
 execute group_concat_max_len_stmt;
 group_concat(s, ,order by s)
-aabbc
+aabbcc
 set session group_concat_max_len = 1024;
 execute group_concat_max_len_stmt;
 group_concat(s, ,order by s)

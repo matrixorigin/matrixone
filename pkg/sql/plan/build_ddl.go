@@ -1514,7 +1514,7 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 			// Preserve the supported pair so SHOW CREATE and ALTER COPY round trip.
 			applyColumnCharset(&colType, def.Attributes)
 			if supportsColumnCharset(&colType) {
-				name := fallback.collation
+				var name string
 				for _, attr := range def.Attributes {
 					if c, ok := attr.(*tree.AttributeCollate); ok {
 						name = c.Collate

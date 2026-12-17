@@ -4435,9 +4435,7 @@ func TestFormatDataTruncationError(t *testing.T) {
 	)
 	require.Contains(t, err3.Error(), "Can't cast column from VARCHAR type to VARCHAR type because of one or more values in that column.")
 
-	// Generic casts and non-CHAR/VARCHAR targets preserve the legacy internal
-	// error contract even if the caller accidentally marks the operation as an
-	// assignment.
+	// Generic casts retain the legacy error. Binary assignments use byte widths and 1406.
 	genericErr := formatDataTruncationError(ctx, constVec, toType, "")
 	require.Equal(t, moerr.ErrInternal, genericErr.(*moerr.Error).ErrorCode())
 	binaryErr := formatDataTruncationError(
@@ -4447,7 +4445,11 @@ func TestFormatDataTruncationError(t *testing.T) {
 		"",
 		true,
 	)
-	require.Equal(t, moerr.ErrInternal, binaryErr.(*moerr.Error).ErrorCode())
+	require.Equal(t, moerr.ErrCastWidthExceeded, binaryErr.(*moerr.Error).ErrorCode())
+	require.EqualValues(t, 1406, binaryErr.(*moerr.Error).MySQLCode())
+	require.Equal(t, "22001", binaryErr.(*moerr.Error).SqlState())
+	genericBinary := formatDataTruncationError(ctx, constVec, types.New(types.T_varbinary, 3, 0), "")
+	require.Equal(t, moerr.ErrInternal, genericBinary.(*moerr.Error).ErrorCode())
 }
 
 // TestIsStrictSqlModeSessionInfoFallback covers the branches TestIsStrictSqlMode
