@@ -670,6 +670,14 @@ func TestCompileRunSequenceRetryDerivedBudgetRenewalSucceeds(t *testing.T) {
 	}
 }
 
+// BeginAttempt runs after the admission sample has been recorded. Advance
+// only the decision clock by one renewal interval so a delayed sample cannot
+// take the young-baseline path. The real attempt deadline still drives expiry.
+func (f *crFixture) ageAdmissionBaseline() {
+	eligible := time.Now().Add(crWindow)
+	f.state.SetClockForTesting(func() time.Time { return eligible })
+}
+
 // T3 — static-and-held no-progress terminal: the committed tuple never
 // changes and the availability check keeps failing safe to held, so the
 // first eligible expiry decision surfaces the named terminal exactly once.
@@ -678,16 +686,9 @@ func TestCompileRunSequenceRetryStaticHeldTerminal(t *testing.T) {
 	f.exec.failAlloc(crSeqA)
 	f.exec.probeHeld[crSeqA] = true
 	f.sink.beforeGen[1] = func() {
-		// Park the first retry generation past the window plus a fixed
-		// margin. The compressed schedule sets the renewal interval equal
-		// to the window, so a natural first arrival overshoots the
-		// deadline by about one generation cycle — the same order as the
-		// admission sample's stamping delay, which is a coin flip against
-		// the Z2 young-baseline ride (terminal eligibility needs a
-		// baseline one full interval old). Parking past the margin makes
-		// the first decision's baseline age deterministically exceed the
-		// interval, keeping the exact probe counts below.
-		sleepUntilDeadlineDelta(f.state, 100*time.Millisecond)
+		f.ageAdmissionBaseline()
+		deadline, _ := f.state.RetryDeadline()
+		time.Sleep(time.Until(deadline))
 	}
 
 	runErr := f.run()
@@ -766,7 +767,7 @@ func TestCompileRunSequenceRetryCallerCancelMidConversionDecision(t *testing.T) 
 // distinct from the retired one, the new watch entry carries a new
 // baseline sample, and the drained generation then succeeds. Choreography:
 // gen 0 fails and admits the episode; gen 1 (the first retry) spans the
-// window (50 ms per attempt), so its in-flight decision finds the row
+// window in a single allocation, so its in-flight decision finds the row
 // unchanged but acquirable — resolution closes the episode; the retry's
 // scripted failures re-conflict after closure, so the conversion-facing
 // seam admits a FRESH episode with a new baseline sample and a new
@@ -774,7 +775,14 @@ func TestCompileRunSequenceRetryCallerCancelMidConversionDecision(t *testing.T) 
 func TestCompileRunSequenceRetryResolutionClosesAndReadmits(t *testing.T) {
 	f := newCrFixture(t, "select nextval('seqa')")
 	f.exec.failAlloc(crSeqA, 0, 1)
-	f.exec.sleepGens[1] = 50 * time.Millisecond
+	f.sink.beforeGen[1] = func() {
+		f.ageAdmissionBaseline()
+		// Target only the original window. If a slow admission already
+		// expired it, the entry decision closes it and the new budget
+		// must remain available for the scripted re-conflict.
+		deadline, _ := f.state.RetryDeadline()
+		f.exec.onAllocTry = func(int) { time.Sleep(time.Until(deadline)) }
+	}
 
 	runErr := f.run()
 
@@ -855,20 +863,6 @@ func TestCompileRunSequenceRetryTerminalNamesRecordedIdentity(t *testing.T) {
 	deadlines := f.distinctDeadlines()
 	require.GreaterOrEqual(t, len(deadlines), 2,
 		"Z1 closure retires seqa's window and seqb's fresh admission opens its own: two distinct deadlines")
-}
-
-// sleepUntilDeadlineDelta parks until the statement's live retry window
-// plus delta (negative for before it). Admission-time jitter otherwise
-// makes fixed wall-clock sleeps land on either side of the compressed
-// 300 ms window unpredictably.
-func sleepUntilDeadlineDelta(st *process.SequenceRetryState, delta time.Duration) {
-	d, ok := st.RetryDeadline()
-	if !ok {
-		return
-	}
-	if s := time.Until(d.Add(delta)); s > 0 {
-		time.Sleep(s)
-	}
 }
 
 // C1 — RETAINED conjunctive contention across a renewal (#30359 review
