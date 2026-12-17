@@ -1055,3 +1055,41 @@ func TestIssue32120AlterCopyPreservesLateBranchDiff(t *testing.T) {
 		require.Equal(t, 1, queryIssue277xxInt(t, ctx, ddl, "data branch diff "+source+" against "+branch+" output count"))
 	})
 }
+
+// An explicit reset keeps the previous allocator reservation from masking a
+// wrong maximum computed from the COPY replica.
+func TestIssue34727AlterCopyAutoIncrementMaximum(t *testing.T) {
+	runAuthenticatedClusterTest(t, func(cluster embed.Cluster) {
+		cn, err := cluster.GetCNService(0)
+		require.NoError(t, err)
+		db := openIssue277xxDB(t, cn.GetServiceConfig().CN.Frontend.Port)
+		t.Cleanup(func() { require.NoError(t, db.Close()) })
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		name := fmt.Sprintf("issue34727_%d", time.Now().UnixNano())
+		t.Cleanup(func() { require.NoError(t, cleanupIssue31401Databases(context.Background(), db, name)) })
+		execSQLRequire(t, ctx, db, "create database "+name)
+		for _, tc := range []struct {
+			name, typ, seed string
+			next            uint64
+		}{
+			{"empty", "bigint", "", 1},
+			{"negative", "bigint", "(-9,1),(-3,2)", 1},
+			{"mixed", "int", "(-1,1),(42,2),(5,3)", 43},
+			{"unsigned", "bigint unsigned", "(9223372036854775811,1),(2,2)", 9223372036854775812},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				table := name + ".t_" + tc.name
+				execSQLRequire(t, ctx, db, "create table "+table+" (id "+tc.typ+" primary key auto_increment, v int) auto_id_cache=1")
+				if tc.seed != "" {
+					execSQLRequire(t, ctx, db, "insert into "+table+" values "+tc.seed)
+				}
+				execSQLRequire(t, ctx, db, "alter table "+table+" add column d int default 7, auto_increment=1, algorithm=copy")
+				execSQLRequire(t, ctx, db, "insert into "+table+"(v) values(10)")
+				var next uint64
+				require.NoError(t, db.QueryRowContext(ctx, "select id from "+table+" where v=10").Scan(&next))
+				require.Equal(t, tc.next, next)
+			})
+		}
+	})
+}

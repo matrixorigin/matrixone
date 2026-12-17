@@ -94,6 +94,20 @@ func runCDCGenerationContract(t *testing.T, cnCount int, fn func(Cluster)) {
 	})
 }
 
+// runCDCSharedSingleCNContract runs a CDC check that creates no CDC task and
+// changes no configuration on the shared single-CN fixture. That fixture is
+// started by the same startBasicCluster(1) a dedicated contract cluster uses;
+// the precondition below is the one runCDCGenerationContract asserts.
+func runCDCSharedSingleCNContract(t *testing.T, fn func(Cluster)) {
+	t.Helper()
+	RunSingleCNBaseClusterTests(t, func(cluster Cluster) {
+		cn, err := cluster.GetCNService(0)
+		require.NoError(t, err)
+		require.Equal(t, time.Second, cn.GetServiceConfig().CN.TaskRunner.FetchInterval.Duration)
+		fn(cluster)
+	})
+}
+
 func TestCDCGenerationContractFetchConfiguration(t *testing.T) {
 	for _, kind := range []metadata.ServiceType{metadata.ServiceType_CN, metadata.ServiceType_TN} {
 		t.Run(kind.String(), func(t *testing.T) {
@@ -314,7 +328,8 @@ func testCDCTenantCatalogGuardBlocksOtherCNDrop(t *testing.T, cluster Cluster) {
 // ordinary state for an all-ordinary target; any denial is recorded as the
 // exact legacy-route permission blocker for root.
 func TestCDCLegacyWireSignalAndRoleEvidence(t *testing.T) {
-	runCDCGenerationContract(t, 1, func(cluster Cluster) {
+	// Probes its own account only and creates no CDC task.
+	runCDCSharedSingleCNContract(t, func(cluster Cluster) {
 		cn, err := cluster.GetCNService(0)
 		require.NoError(t, err)
 		port := int(cn.GetServiceConfig().CN.Frontend.Port)
@@ -451,7 +466,8 @@ func TestCDCLegacyWireSignalAndRoleEvidence(t *testing.T) {
 }
 
 func TestCDCGenerationSignatureCallAuthority(t *testing.T) {
-	runCDCGenerationContract(t, 1, func(cluster Cluster) {
+	// Probes its own account only and creates no CDC task.
+	runCDCSharedSingleCNContract(t, func(cluster Cluster) {
 		cn, err := cluster.GetCNService(0)
 		require.NoError(t, err)
 		port := int(cn.GetServiceConfig().CN.Frontend.Port)
