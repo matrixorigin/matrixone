@@ -67,6 +67,34 @@ func schemaExprRebindContext(ctx context.Context, expr *Expr) context.Context {
 	return ctx
 }
 
+// Saved-declaration proof can bind with the released temporal coercions.
+type legacyTemporalComparisonBindingKey struct{}
+
+func bindLegacyTemporalComparisonArgs(ctx context.Context, name string, args []*Expr, argTypes []types.Type) error {
+	switch name {
+	case "=", "<", "<=", ">", ">=", "<>":
+	default:
+		return nil
+	}
+	if len(args) != 2 || isRuntimeConstExpr(args[0]) || isRuntimeConstExpr(args[1]) {
+		return nil
+	}
+	datetime, timestamp := 0, 1
+	if argTypes[0].Oid == types.T_timestamp {
+		datetime, timestamp = 1, 0
+	}
+	if argTypes[datetime].Oid != types.T_datetime || argTypes[timestamp].Oid != types.T_timestamp {
+		return nil
+	}
+	target := argTypes[timestamp]
+	cast, err := appendCastBeforeExpr(ctx, args[datetime], makePlan2Type(&target))
+	if err != nil {
+		return err
+	}
+	args[datetime], argTypes[datetime] = cast, target
+	return nil
+}
+
 // The third STR_TO_DATE argument is an internal return-type marker, not a
 // SQL argument. Released plans stored a typed NULL there. A newly bound plan
 // uses a typed zero to opt into ordinal and week parsing while retaining the

@@ -38,7 +38,7 @@ func isDatetimeTimestampComparison(left, right types.Type) bool {
 }
 
 // TemporalComparisonOverload is used for freshly bound mixed DATETIME/TIMESTAMP
-// and DATETIME/text comparisons. Released plans use slot 0. Main uses slot 1
+// and temporal/text comparisons. Released plans use slot 0. Main uses slot 1
 // for collation.
 const TemporalComparisonOverload = 2
 

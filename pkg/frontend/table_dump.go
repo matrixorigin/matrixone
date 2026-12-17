@@ -233,42 +233,6 @@ func getTableDumpRelations(
 	return refs, nil
 }
 
-// v4.2.9 readers ignore additive manifest fields. Give newly bound
-// STR_TO_DATE expressions a different hash so those readers reject the archive.
-func newStrToDateBinding(expr *plan.Expr) bool {
-	if call := expr.GetF(); call != nil {
-		fid, _ := function.DecodeOverloadID(call.GetFunc().GetObj())
-		if fid == function.STR_TO_DATE && (len(call.Args) != 3 || !call.Args[2].GetLit().GetIsnull()) {
-			return true
-		}
-		for _, arg := range call.Args {
-			if newStrToDateBinding(arg) {
-				return true
-			}
-		}
-	}
-	for _, item := range expr.GetList().GetList() {
-		if newStrToDateBinding(item) {
-			return true
-		}
-	}
-	return false
-}
-
-func tableDumpHasNewStrToDate(def *plan.TableDef) bool {
-	for _, col := range def.GetCols() {
-		if newStrToDateBinding(col.GetGeneratedCol().GetExpr()) {
-			return true
-		}
-	}
-	for _, check := range def.GetChecks() {
-		if newStrToDateBinding(check.GetCheck()) {
-			return true
-		}
-	}
-	return false
-}
-
 // Version 1 predates ENUM/SET assignment identities. Version 4 supplements
 // its schema hash with each ordered domain and collation.
 func tableSchemaHashForVersion(def *plan.TableDef, version int) (string, error) {
@@ -276,8 +240,13 @@ func tableSchemaHashForVersion(def *plan.TableDef, version int) (string, error) 
 	if err != nil {
 		return "", err
 	}
-	if tableDumpHasNewStrToDate(def) {
-		semanticHash := sha256.Sum256([]byte("matrixone-table-dump-str-to-date\x00" + legacy))
+	profile, legacyCompatible, err := tableDumpExpressionSemantics(def)
+	if err != nil {
+		return "", err
+	}
+	if !legacyCompatible {
+		// Released readers ignore the profile but verify both schema hashes.
+		semanticHash := sha256.Sum256([]byte("matrixone-table-dump-expressions\x00" + profile + "\x00" + legacy))
 		legacy = hex.EncodeToString(semanticHash[:])
 	}
 	if version == tableDumpFormatVersion {
@@ -348,7 +317,7 @@ func tableDumpExpressionSemantics(def *plan.TableDef) (signature string, legacyC
 			visible++
 		}
 	}
-	legacyCompatible = !tableDumpHasNewStrToDate(def)
+	legacyCompatible = true
 	hash := sha256.New()
 	hasExpressions := false
 	var normalize func(*plan.Expr) (*plan.Expr, error)
@@ -383,7 +352,9 @@ func tableDumpExpressionSemantics(def *plan.TableDef) (signature string, legacyC
 			}
 			id := node.F.Func.Obj
 			fid, _ := function.DecodeOverloadID(id)
-			if fid == function.CONVERT_TZ && typ.Id == int32(types.T_datetime) || function.IsFullPrecisionTemporalComparison(id) {
+			if fid == function.CONVERT_TZ && typ.Id == int32(types.T_datetime) ||
+				fid == function.STR_TO_DATE && (len(node.F.Args) != 3 || !node.F.Args[2].GetLit().GetIsnull()) ||
+				function.IsFullPrecisionTemporalComparison(id) {
 				legacyCompatible = false
 			}
 			fn := &plan.Function{Func: &plan.ObjectRef{Obj: id}, Args: make([]*plan.Expr, len(node.F.Args))}
@@ -433,8 +404,10 @@ func tableDumpExpressionSemantics(def *plan.TableDef) (signature string, legacyC
 		hasExpressions = true
 		return nil
 	}
+	hasGenerated := false
 	for i, col := range def.Cols {
 		if gen := col.GetGeneratedCol(); gen != nil && ordinals[i] >= 0 {
+			hasGenerated = true
 			if err := writeExpr('g', ordinals[i], gen.Expr); err != nil {
 				return "", false, err
 			}
@@ -448,7 +421,7 @@ func tableDumpExpressionSemantics(def *plan.TableDef) (signature string, legacyC
 	if !hasExpressions {
 		return "", true, nil
 	}
-	if legacyCompatible {
+	if hasGenerated && legacyCompatible {
 		for i, col := range def.Cols {
 			if ordinals[i] >= 0 && !tableDumpUnambiguousLegacyIdentifier(col.GetOriginCaseName()) {
 				// Both the column and literal interpretations can share the

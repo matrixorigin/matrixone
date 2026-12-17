@@ -931,7 +931,7 @@ func repairGeneratedDeclarations(ctx context.Context, table *plan.TableDef, stmt
 		if !requireAll && !repair {
 			continue
 		}
-		if (!matchesSQL && !repair) || !generatedDeclarationMatchesBinding(ctx, decl.Expr, col, table.Cols[:pos]) {
+		if (!matchesSQL && !repair) || !generatedDeclarationMatchesBinding(ctx, decl.Expr, table.Cols, pos) {
 			return moerr.NewInvalidInputf(ctx, "cannot prove the saved declaration for generated column '%s'", col.GetOriginCaseName())
 		}
 		if repair {
@@ -956,16 +956,13 @@ func repairGeneratedDeclarations(ctx context.Context, table *plan.TableDef, stmt
 	return nil
 }
 
-func generatedDeclarationMatchesBinding(ctx context.Context, ast tree.Expr, col *ColDef, preceding []*ColDef) bool {
+func generatedDeclarationMatchesBinding(ctx context.Context, ast tree.Expr, cols []*ColDef, pos int) bool {
+	col := cols[pos]
 	gen := col.GeneratedCol
 	if gen.GetExpr() == nil {
 		return false
 	}
 	ctx = schemaExprRebindContext(ctx, gen.Expr)
-	bound, err := bindGeneratedColumnExpression(ctx, ast, col.Typ, col.GetOriginCaseName(), preceding)
-	if err != nil {
-		return false
-	}
 	normalize := func(expr *Expr) *Expr {
 		out := DeepCopyExpr(expr)
 		_ = visitPlanExprTree(out, func(node *Expr) error {
@@ -982,7 +979,20 @@ func generatedDeclarationMatchesBinding(ctx context.Context, ast tree.Expr, col 
 		})
 		return out
 	}
-	return proto.Equal(normalize(gen.Expr), normalize(bound))
+	saved := normalize(gen.Expr)
+	generated := make([]bool, len(cols))
+	for i, input := range cols {
+		generated[i] = input.GetGeneratedCol() != nil
+	}
+	matches := func(bindCtx context.Context) bool {
+		bound, err := bindGeneratedColumnExpression(bindCtx, ast, col.Typ, col.GetOriginCaseName(), cols)
+		return err == nil && !exprReferencesColumn(bound, col.Name, cols) &&
+			validateNoForwardGenRef(ctx, bound, pos, cols, generated) == nil &&
+			proto.Equal(saved, normalize(bound))
+	}
+	// A declaration can have been bound before or after the precision fix.
+	// Prove an exact binding in either mode, including the overload and casts.
+	return matches(ctx) || matches(context.WithValue(ctx, legacyTemporalComparisonBindingKey{}, true))
 }
 
 func generatedExprSQL(expr tree.Expr, opts ...tree.FmtCtxOption) string {

@@ -569,13 +569,14 @@ func TestHandleLoadTableExpressionSemantics(t *testing.T) {
 	require.NoError(t, err)
 	require.NotEqual(t, legacyHash, newHash)
 
-	repaired := build(t, "create table orders(id int primary key, `a b` int, g int as (`a b` + 1) stored)")
+	repaired := build(t, "create table orders(id int primary key, g int as (`a b` + 1) stored, `a b` int)")
 	released := sqlplan.DeepCopyTableDef(repaired, true)
-	released.Cols[2].GeneratedCol.OriginString = "(a b + 1)"
+	released.Cols[1].GeneratedCol.OriginString = "(a b + 1)"
 	identifier := build(t, "create table orders(id int primary key, `1` int, g int as (`1` + 1) stored)")
 	releasedIdentifier := sqlplan.DeepCopyTableDef(identifier, true)
 	releasedIdentifier.Cols[2].GeneratedCol.OriginString = "(1 + 1)"
 	literal := build(t, "create table orders(id int primary key, `1` int, g int as (1 + 1) stored)")
+	checkOnly := build(t, "create table orders(id int primary key, `1` int, constraint pos check (`1` > 0))")
 	for _, tc := range []struct {
 		name           string
 		source, target *plan.TableDef
@@ -590,6 +591,8 @@ func TestHandleLoadTableExpressionSemantics(t *testing.T) {
 		{"released origin to repaired", released, repaired, true, ""},
 		{"repaired origin to released", repaired, released, false, ""},
 		{"unprofiled numeric identifier rejected", releasedIdentifier, identifier, true, "expression bindings do not match"},
+		{"unprofiled numeric literal rejected", releasedIdentifier, literal, true, "expression bindings do not match"},
+		{"released check with quoted numeric identifier", checkOnly, checkOnly, true, ""},
 		{"profiled numeric identifier preserved", releasedIdentifier, identifier, false, ""},
 		{"numeric identifier differs from literal", releasedIdentifier, literal, false, "expression bindings do not match"},
 	} {
@@ -648,10 +651,13 @@ func testHandleLoadTable(t *testing.T, source, target *plan.TableDef, released b
 		FilePath: tableDumpReadyName,
 		Entries:  []fileservice.IOEntry{{Offset: 0, Size: 1, Data: []byte("1")}},
 	}))
-	schemaHash, err := tableSchemaHashForVersion(source, tableDumpFormatVersion)
-	require.NoError(t, err)
-	var profile string
-	if !released {
+	var schemaHash, profile string
+	if released {
+		schemaHash, err = tableSchemaHash(source)
+		require.NoError(t, err)
+	} else {
+		schemaHash, err = tableSchemaHashForVersion(source, tableDumpFormatVersion)
+		require.NoError(t, err)
 		profile, _, err = tableDumpExpressionSemantics(source)
 		require.NoError(t, err)
 	}
@@ -710,13 +716,25 @@ func TestHandleDumpTable(t *testing.T) {
 	eng.EXPECT().Database(gomock.Any(), "tpch", txnOp).Return(db, nil).Times(2)
 	db.EXPECT().Relation(gomock.Any(), "orders", nil).Return(rel, nil)
 
-	def := &plan.TableDef{
-		Name: "orders",
-		Cols: []*plan.ColDef{{
-			Name: "o_orderkey", Typ: plan.Type{Id: int32(types.T_int64)},
-			Default: &plan.Default{},
-		}},
-	}
+	const ddl = "create table orders (id int primary key, ts timestamp(0), d datetime(6), constraint different check (ts <> d))"
+	create, err := mysql.ParseOne(t.Context(), ddl, 1)
+	require.NoError(t, err)
+	defer create.Free()
+	built, err := sqlplan.BuildPlan(sqlplan.NewMockOptimizer(false).CurrentContext(), create, false)
+	require.NoError(t, err)
+	def := built.GetDdl().GetCreateTable().GetTableDef()
+	check := def.Checks[0].Check.GetF()
+	require.True(t, function.IsFullPrecisionTemporalComparison(check.Func.Obj))
+	legacy := sqlplan.DeepCopyTableDef(def, true)
+	comparison := legacy.Checks[0].Check.GetF()
+	comparison.Func.Obj = function.EncodeOverloadID(function.NOT_EQUAL, 0)
+	comparison.Args[1].Typ = comparison.Args[0].Typ
+	comparison.Args[1].GetF().Args[1].Typ = comparison.Args[0].Typ
+	releasedHash, err := tableSchemaHash(legacy)
+	require.NoError(t, err)
+	legacyHash, err := tableSchemaHashForVersion(legacy, tableDumpFormatVersion)
+	require.NoError(t, err)
+	require.Equal(t, releasedHash, legacyHash)
 	rel.EXPECT().GetTableDef(gomock.Any()).Return(def).AnyTimes()
 	rel.EXPECT().GetTableName().Return("orders")
 	txnOp.EXPECT().Txn().Return(txn.TxnMeta{}).AnyTimes()
@@ -759,6 +777,16 @@ func TestHandleDumpTable(t *testing.T) {
 	require.Len(t, manifest.Relations, 1)
 	require.Len(t, manifest.Relations[0].Objects, 1)
 	require.Equal(t, object.Name, manifest.Relations[0].Objects[0].Name)
+	require.NoError(t, validateTableDumpTarget(def, manifest))
+	require.ErrorContains(t, validateTableDumpTarget(legacy, manifest), "expression bindings do not match")
+	// The released reader independently compares both hashes and ignores the
+	// additive field. The legacy renderer alone hashes the two schemas alike.
+	rawHash, err := tableSchemaHash(def)
+	require.NoError(t, err)
+	require.Equal(t, releasedHash, rawHash)
+	require.NotEqual(t, releasedHash, manifest.SchemaHash)
+	require.NotEqual(t, releasedHash, manifest.Relations[0].SchemaHash)
+	require.Equal(t, manifest.SchemaHash, manifest.Relations[0].SchemaHash)
 	_, err = dumpFS.StatFile(context.Background(), tableDumpReadyName)
 	require.NoError(t, err)
 }

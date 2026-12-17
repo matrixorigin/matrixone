@@ -169,34 +169,10 @@ func AlterCopyColumnNotNull(col *ColDef) bool {
 	return col.NotNull || col.Typ.NotNullable
 }
 
-func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext) (*Plan, error) {
+func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, tableDef *TableDef, schemaName string) (*Plan, error) {
 	ctx := cctx.GetContext()
-	// 1. get origin table name and Schema name
-	schemaName, tableName := string(stmt.Table.Schema()), string(stmt.Table.Name())
-	if schemaName == "" {
-		schemaName = cctx.DefaultDatabase()
-	}
-
-	var snapshot *Snapshot
-	_, tableDef, err := cctx.Resolve(schemaName, tableName, snapshot)
-	if err != nil {
-		return nil, err
-	}
-	if tableDef == nil {
-		return nil, moerr.NewNoSuchTable(ctx, schemaName, tableName)
-	}
-
-	isClusterTable := util.TableIsClusterTable(tableDef.GetTableType())
-	accountId, err := cctx.GetAccountId()
-	if err != nil {
-		return nil, err
-	}
-	if isClusterTable && accountId != catalog.System_Account {
-		return nil, moerr.NewInternalError(ctx, "only the sys account can alter the cluster table")
-	}
-
 	// Recover legacy declarations before mapping references to the replacement.
-	tableDef, err = tableDefForSchemaReplay(cctx, tableDef)
+	tableDef, err := tableDefForSchemaReplay(cctx, tableDef)
 	if err != nil {
 		return nil, err
 	}
@@ -225,7 +201,7 @@ func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext) (*Plan, er
 		Database:       schemaName,
 		TableDef:       tableDef,
 		CopyTableDef:   copyTableDef,
-		IsClusterTable: isClusterTable,
+		IsClusterTable: util.TableIsClusterTable(tableDef.GetTableType()),
 		AlgorithmType:  plan.AlterTable_COPY,
 	}
 
@@ -319,7 +295,7 @@ func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext) (*Plan, er
 	// COPY executes this SQL with the ordinary-mode internal parser, regardless
 	// of the initiating session's SQL mode.
 	createTmpDdl, createTmpStmt, err := constructCreateTableSQLWithFormat(
-		cctx, copyTableDef, snapshot, true, nil, true, false, "", columnCollations, &tableDefault, false,
+		cctx, copyTableDef, nil, true, nil, true, false, "", columnCollations, &tableDefault, false,
 	)
 	if createTmpStmt != nil {
 		createTmpStmt.Free()
@@ -381,7 +357,7 @@ func remapAlterCopyChecks(ctx context.Context, source, target *TableDef, columns
 		if check.GetCheck() == nil {
 			continue
 		}
-		rebind := false
+		changed := make([]bool, len(target.Cols))
 		err := visitPlanExprTree(check.Check, func(expr *plan.Expr) error {
 			ref := expr.GetCol()
 			if ref == nil {
@@ -398,17 +374,18 @@ func remapAlterCopyChecks(ctx context.Context, source, target *TableDef, columns
 					oldCol.GetOriginCaseName(), check.Name)
 			}
 			ref.ColPos = pos
-			if !sameInheritedColumnType(oldCol.Typ, target.Cols[pos].Typ) {
-				rebind = true
-			}
+			changed[pos] = !sameInheritedColumnType(oldCol.Typ, target.Cols[pos].Typ)
 			return nil
 		})
 		if err != nil {
 			return err
 		}
-		if rebind {
-			var err error
-			check.Check, err = bindCheckExpr(schemaExprRebindContext(ctx, check.Check), target, check.OriginSql, -1)
+		if slices.Contains(changed, true) {
+			bound, err := bindCheckExpr(schemaExprRebindContext(ctx, check.Check), target, check.OriginSql, -1)
+			if err != nil {
+				return err
+			}
+			check.Check, err = preserveRetypedCheck(ctx, check.Check, bound, changed, check.Name)
 			if err != nil {
 				return err
 			}
@@ -633,10 +610,13 @@ func buildAlterTable(stmt *tree.AlterTable, ctx CompilerContext) (*Plan, error) 
 		if stmt.Options != nil {
 			return nil, moerr.NewParseError(ctx.GetContext(), "Unsupported multi schema change")
 		}
-		return buildAlterTableInplace(stmt, ctx)
+		return buildAlterTableInplace(stmt, ctx, tableDef, schemaName)
 	}
 
-	if err := checkAlterColumnCheckDependencies(ctx, tableDef, stmt.Options); err != nil {
+	// Keep any recovered CHECKs on a private header shared by dependency
+	// validation and the chosen algorithm.
+	source := *tableDef
+	if err := checkAlterColumnCheckDependencies(ctx, &source, stmt.Options); err != nil {
 		return nil, err
 	}
 	algorithm, err := ResolveAlterTableAlgorithm(ctx.GetContext(), stmt.Options, tableDef)
@@ -649,16 +629,16 @@ func buildAlterTable(stmt *tree.AlterTable, ctx CompilerContext) (*Plan, error) 
 	}
 
 	if algorithm == plan.AlterTable_COPY {
-		return buildAlterTableCopy(stmt, ctx)
+		return buildAlterTableCopy(stmt, ctx, &source, schemaName)
 	} else {
-		return buildAlterTableInplace(stmt, ctx)
+		return buildAlterTableInplace(stmt, ctx, &source, schemaName)
 	}
 }
 
 // CHECK SQL is persisted with the original column names. Reject changes that
 // would make that SQL resolve differently before either ALTER algorithm runs.
+// The caller supplies a private table header for any recovered CHECKs.
 func checkAlterColumnCheckDependencies(ctx CompilerContext, table *TableDef, options []tree.AlterTableOption) error {
-	var checks []*plan.CheckDef
 	for _, option := range options {
 		var name string
 		switch opt := option.(type) {
@@ -678,17 +658,15 @@ func checkAlterColumnCheckDependencies(ctx CompilerContext, table *TableDef, opt
 		if name == "" {
 			continue
 		}
-		if checks == nil {
-			source := *table
-			if err := recoverLegacyChecks(ctx, &source); err != nil {
+		if len(table.Checks) == 0 {
+			if err := recoverLegacyChecks(ctx, table); err != nil {
 				return err
 			}
-			checks = source.Checks
-			if len(checks) == 0 {
+			if len(table.Checks) == 0 {
 				return nil
 			}
 		}
-		for _, check := range checks {
+		for _, check := range table.Checks {
 			if exprReferencesColumn(check.GetCheck(), name, table.Cols) {
 				return moerr.NewInvalidInputf(ctx.GetContext(),
 					"Cannot rename or drop column '%s': CHECK constraint '%s' depends on it", name, check.Name)

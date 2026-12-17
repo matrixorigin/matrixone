@@ -18,6 +18,7 @@ import (
 	"context"
 	"strings"
 
+	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
@@ -37,6 +38,24 @@ func textColumnCollationScale(name string) (int32, bool) {
 	default:
 		return 0, false
 	}
+}
+
+// CREATE accepts text collation declarations independently of the names
+// represented by a released storage selector. Render either kind for replay.
+func declaredTextColumnCollationClause(typ *Type, name, redundant string) string {
+	if name == "" || !supportsColumnCharset(typ) {
+		return ""
+	}
+	prefix := ""
+	if strings.HasPrefix(name, "utf8mb4_") {
+		prefix = " CHARACTER SET utf8mb4"
+	}
+	if _, supported := textColumnCollationScale(name); !supported {
+		name = sqlquote.Ident(name)
+	} else if strings.EqualFold(name, redundant) {
+		return ""
+	}
+	return prefix + " COLLATE " + name
 }
 
 func columnCollationAttribute(attrs []tree.ColumnAttribute) string {

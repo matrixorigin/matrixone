@@ -51,6 +51,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/sql/util"
 )
 
@@ -858,7 +859,7 @@ func buildCreateTable(
 			}()
 		}
 
-		_, tableDef, err := ctx.Resolve(dbName, tblName, snapshot)
+		ref, tableDef, err := ctx.Resolve(dbName, tblName, snapshot)
 		if err != nil {
 			return nil, err
 		}
@@ -888,6 +889,10 @@ func buildCreateTable(
 			return nil, moerr.NewInternalErrorf(ctx.GetContext(), "%s.%s is not BASE TABLE", dbName, tblName)
 		}
 
+		invisibleIndexes, err := invisibleIndexesForReplay(ctx, ref, tableDef, snapshot)
+		if err != nil {
+			return nil, err
+		}
 		tableDef.Name = string(newTable.ObjectName)
 		tableDef.DbName = string(newTable.SchemaName)
 		if len(tableDef.DbName) == 0 {
@@ -900,7 +905,7 @@ func buildCreateTable(
 		includeChecks := recoveredLegacyChecks || tableDef.Partition != nil
 		columnCollations, tableDefault := declaredColumnCollations(ctx.GetContext(), tableDef)
 		_, newStmt, err := constructCreateTableSQLWithFormat(
-			ctx, tableDef, snapshot, true, cloneStmt, includeChecks, false, "", columnCollations, &tableDefault, false,
+			ctx, tableDef, snapshot, true, cloneStmt, includeChecks, false, "", columnCollations, &tableDefault, false, invisibleIndexes...,
 		)
 		if err != nil {
 			return nil, err
@@ -2207,6 +2212,119 @@ func schemaSelectExpr(stmt tree.Statement) tree.Expr {
 		}
 	}
 	return nil
+}
+
+type schemaColumnOccurrence struct {
+	relation int32
+	position int32
+}
+
+// Use the final positions, which remap proved correspond to source ColIds.
+// Casts do not add column occurrences. Keep duplicates and their order.
+func schemaExprColumnOccurrences(expr *Expr) []schemaColumnOccurrence {
+	var refs []schemaColumnOccurrence
+	_ = visitPlanExprTree(expr, func(node *Expr) error {
+		if ref := node.GetCol(); ref != nil {
+			refs = append(refs, schemaColumnOccurrence{ref.RelPos, ref.ColPos})
+		}
+		return nil
+	})
+	return refs
+}
+
+func preserveRetypedCheck(ctx context.Context, old, rebound *Expr, changed []bool, name string) (*Expr, error) {
+	// A stale catalog origin can resolve to a permutation of the same IDs, or
+	// turn a quoted identifier into a literal. Reject both before reusing it.
+	if !slices.Equal(schemaExprColumnOccurrences(old), schemaExprColumnOccurrences(rebound)) {
+		return nil, moerr.NewInvalidInputf(ctx, "CHECK constraint '%s' changed column dependencies", name)
+	}
+	if expr, ok := preserveRetypedSchemaSubtree(old, rebound, changed); ok {
+		return expr, nil
+	}
+	return nil, moerr.NewInvalidInputf(ctx, "cannot preserve binding of CHECK constraint '%s' after changing a column type", name)
+}
+
+func preserveRetypedSchemaSubtree(old, rebound *Expr, changed []bool) (*Expr, bool) {
+	if old == nil || rebound == nil {
+		return nil, false
+	}
+	oldRefs := schemaExprColumnOccurrences(old)
+	if !slices.Equal(oldRefs, schemaExprColumnOccurrences(rebound)) {
+		return nil, false
+	}
+	unchanged := true
+	for _, ref := range oldRefs {
+		unchanged = unchanged && !changed[ref.position]
+	}
+	if unchanged && isSameColumnType(old.Typ, rebound.Typ) {
+		// Preserve the complete original expression, including implicit casts
+		// and overload semantics that its displayed SQL cannot reconstruct.
+		return old, true
+	}
+	// Retyping can insert or remove coercions. Compare the underlying nodes,
+	// then keep the casts from the rebind on this changed path.
+	oldCore := *schemaExprAfterImplicitCasts(&old)
+	newCore := schemaExprAfterImplicitCasts(&rebound)
+	if unchanged && isSameColumnType(oldCore.Typ, (*newCore).Typ) {
+		*newCore = oldCore
+		return rebound, true
+	}
+	oldFn, newFn := oldCore.GetF(), (*newCore).GetF()
+	switch {
+	case oldFn != nil && newFn != nil:
+		id := oldFn.GetFunc().GetObj()
+		fid, _ := function.DecodeOverloadID(id)
+		if unchanged || id != newFn.GetFunc().GetObj() || len(oldFn.Args) != len(newFn.Args) ||
+			(fid == function.CONVERT_TZ || fid == function.CAST) && oldCore.Typ.Id != (*newCore).Typ.Id {
+			return nil, false
+		}
+		if !preserveRetypedSchemaArgs(oldFn.Args, newFn.Args, changed) {
+			return nil, false
+		}
+	case oldCore.GetList() != nil && (*newCore).GetList() != nil:
+		if !preserveRetypedSchemaArgs(oldCore.GetList().List, (*newCore).GetList().List, changed) {
+			return nil, false
+		}
+	case oldCore.GetCol() != nil && (*newCore).GetCol() != nil:
+		// The ordered correspondence check has verified this reference.
+	default:
+		// Literal operands can acquire a new coercion, but the value under
+		// those casts must still be the value from the stored expression.
+		oldLit, newLit := oldCore.GetLit(), (*newCore).GetLit()
+		if oldLit == nil || newLit == nil || !proto.Equal(oldLit, newLit) {
+			return nil, false
+		}
+	}
+	return rebound, true
+}
+
+func preserveRetypedSchemaArgs(old, rebound []*Expr, changed []bool) bool {
+	if len(old) != len(rebound) {
+		return false
+	}
+	for i, arg := range old {
+		preserved, ok := preserveRetypedSchemaSubtree(arg, rebound[i], changed)
+		if !ok {
+			return false
+		}
+		rebound[i] = preserved
+	}
+	return true
+}
+
+func schemaExprAfterImplicitCasts(expr **Expr) **Expr {
+	for {
+		fn := (*expr).GetF()
+		if fn == nil || len(fn.Args) != 2 || fn.Args[1].GetT() == nil {
+			return expr
+		}
+		obj := fn.GetFunc().GetObj()
+		if obj != function.EncodeOverloadID(function.CAST, 0) &&
+			obj != function.EncodeOverloadID(function.CAST_STRICT, 0) {
+			return expr
+		}
+		expr = &fn.Args[0]
+	}
 }
 
 var errInheritedSchemaColumn = moerr.NewInternalErrorNoCtx("inherited schema expression references a changed column")
@@ -4163,20 +4281,8 @@ func formatTreeNode(opt tree.NodeFormatter) string {
 	return ft.String()
 }
 
-func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext) (*Plan, error) {
+func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext, tableDef *TableDef, databaseName string) (*Plan, error) {
 	tableName := string(stmt.Table.ObjectName)
-	databaseName := string(stmt.Table.SchemaName)
-	if databaseName == "" {
-		databaseName = ctx.DefaultDatabase()
-	}
-
-	_, tableDef, err := ctx.Resolve(databaseName, tableName, nil)
-	if err != nil {
-		return nil, err
-	}
-	if tableDef == nil {
-		return nil, moerr.NewNoSuchTable(ctx.GetContext(), databaseName, tableName)
-	}
 
 	alterTable := &plan.AlterTable{
 		Actions:        make([]*plan.AlterTable_Action, len(stmt.Options)),
@@ -4191,17 +4297,6 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext) (*Plan, 
 			tree.WithSingleQuoteString(),
 		),
 	}
-	accountId, err := ctx.GetAccountId()
-	if err != nil {
-		return nil, err
-	}
-	if alterTable.IsClusterTable && accountId != catalog.System_Account {
-		return nil, moerr.NewInternalError(
-			ctx.GetContext(),
-			"only the sys account can alter the cluster table",
-		)
-	}
-
 	colMap := make(map[string]*ColDef)
 	for _, col := range tableDef.Cols {
 		colMap[col.Name] = col
@@ -4213,7 +4308,25 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext) (*Plan, 
 	unsupportedErrFmt := "unsupported alter option in inplace mode: %s"
 
 	columnCollations, tableDefault := declaredColumnCollations(ctx.GetContext(), tableDef)
-	var refreshCreateSQL, recoveredForRename bool
+	if slices.ContainsFunc(stmt.Options, func(option tree.AlterTableOption) bool {
+		switch opt := option.(type) {
+		case *tree.AlterTableRenameColumnClause:
+			return true
+		case *tree.AlterTableModifyColumnClause:
+			return columnCollationAttribute(opt.NewColumn.Attributes) != "" ||
+				columnCollations[opt.NewColumn.Name.ColName()] != ""
+		}
+		return false
+	}) {
+		// Recover against the original ordinals, types and SQL spelling
+		// before any clause changes the replacement definition.
+		source, err := tableDefForSchemaReplay(ctx, tableDef)
+		if err != nil {
+			return nil, err
+		}
+		alterTable.CopyTableDef = DeepCopyTableDef(source, true)
+	}
+	var refreshCreateSQL bool
 	var detectSqls []string
 	var updateSqls []string
 	uniqueIndexInfos := make([]*tree.UniqueIndex, 0)
@@ -4286,8 +4399,7 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext) (*Plan, 
 		case *tree.AlterOptionAdd:
 			switch def := opt.Def.(type) {
 			case *tree.ForeignKey:
-				err = adjustConstraintName(ctx.GetContext(), def)
-				if err != nil {
+				if err := adjustConstraintName(ctx.GetContext(), def); err != nil {
 					return nil, err
 				}
 
@@ -4752,19 +4864,6 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext) (*Plan, 
 		case *tree.AlterTableRenameColumnClause:
 			if err := checkTableType(ctx.GetContext(), tableDef, ""); err != nil {
 				return nil, err
-			}
-
-			if alterTable.CopyTableDef == nil {
-				alterTable.CopyTableDef = DeepCopyTableDef(tableDef, true)
-			}
-			if !recoveredForRename {
-				if err := recoverLegacyChecks(ctx, alterTable.CopyTableDef); err != nil {
-					return nil, err
-				}
-				if err := recoverLegacyGeneratedOrigins(ctx.GetContext(), alterTable.CopyTableDef); err != nil {
-					return nil, err
-				}
-				recoveredForRename = true
 			}
 
 			col := FindColumn(

@@ -68,6 +68,8 @@ func TestJsonDepthRegistrationAndTypeCheck(t *testing.T) {
 
 func TestJsonDepthTextAndTypedJSON(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	t.Cleanup(proc.Free)
+	require.Zero(t, proc.Mp().CurrNB())
 	texts := []string{
 		`null`, `true`, `0`, `"叶"`, `[]`, `{}`,
 		`[null, 1, {"值": [false, "文字"]}]`,
@@ -82,8 +84,9 @@ func TestJsonDepthTextAndTypedJSON(t *testing.T) {
 				[]FunctionTestInput{NewFunctionTestInput(typ, texts, nil)},
 				NewFunctionTestResult(types.T_int64.ToType(), false, want, nil),
 				JsonDepth)
-			succeed, info := fc.Run()
+			succeed, info := fc.RunAndFree()
 			require.True(t, succeed, info)
+			require.Zero(t, proc.Mp().CurrNB())
 		})
 	}
 
@@ -95,19 +98,23 @@ func TestJsonDepthTextAndTypedJSON(t *testing.T) {
 		[]FunctionTestInput{NewFunctionTestInput(types.T_json.ToType(), encoded, nil)},
 		NewFunctionTestResult(types.T_int64.ToType(), false, want, nil),
 		JsonDepth)
-	succeed, info := fc.Run()
+	succeed, info := fc.RunAndFree()
 	require.True(t, succeed, info)
+	require.Zero(t, proc.Mp().CurrNB())
 
 	fc = NewFunctionTestCase(proc,
 		[]FunctionTestInput{NewFunctionTestInput(types.T_varchar.ToType(), []string{"", `1`}, []bool{true, false})},
 		NewFunctionTestResult(types.T_int64.ToType(), false, []int64{0, 1}, []bool{true, false}),
 		JsonDepth)
-	succeed, info = fc.Run()
+	succeed, info = fc.RunAndFree()
 	require.True(t, succeed, info)
+	require.Zero(t, proc.Mp().CurrNB())
 }
 
 func TestJsonDepthRejectsMalformedTypeAndBinaryDomain(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	t.Cleanup(proc.Free)
+	require.Zero(t, proc.Mp().CurrNB())
 	for _, input := range []FunctionTestInput{
 		NewFunctionTestInput(types.T_varchar.ToType(), []string{`not-json`}, nil),
 		NewFunctionTestInput(types.T_int64.ToType(), []int64{1}, nil),
@@ -118,16 +125,18 @@ func TestJsonDepthRejectsMalformedTypeAndBinaryDomain(t *testing.T) {
 			[]FunctionTestInput{input},
 			NewFunctionTestResult(types.T_int64.ToType(), true, nil, nil),
 			JsonDepth)
-		succeed, info := fc.Run()
+		succeed, info := fc.RunAndFree()
 		require.True(t, succeed, info)
+		require.Zero(t, proc.Mp().CurrNB())
 	}
 
 	fc := NewFunctionTestCase(proc,
 		[]FunctionTestInput{NewFunctionTestInput(types.Type{Oid: types.T_varchar, Size: 24, Width: 16, Charset: types.CharsetBinary}, []string{`1`}, nil)},
 		NewFunctionTestResult(types.T_int64.ToType(), true, nil, nil),
 		JsonDepth)
-	succeed, info := fc.Run()
+	succeed, info := fc.RunAndFree()
 	require.True(t, succeed, info)
+	require.Zero(t, proc.Mp().CurrNB())
 
 	input := vector.NewVec(types.T_varchar.ToType())
 	defer input.Free(proc.Mp())
@@ -211,6 +220,8 @@ func TestJsonDepthPreparedProvenanceAndSelectList(t *testing.T) {
 
 func TestJsonDepthLimitAndErrorRecovery(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	t.Cleanup(proc.Free)
+	require.Zero(t, proc.Mp().CurrNB())
 	limit := bytejson.JSONDocumentMaxNestingDepth
 	atLimit := strings.Repeat(`{"a":`, limit) + `1` + strings.Repeat(`}`, limit)
 	tooDeep := strings.Repeat(`{"a":`, limit+1) + `1` + strings.Repeat(`}`, limit+1)
@@ -219,15 +230,17 @@ func TestJsonDepthLimitAndErrorRecovery(t *testing.T) {
 		[]FunctionTestInput{NewFunctionTestInput(types.T_varchar.ToType(), []string{atLimit}, nil)},
 		NewFunctionTestResult(types.T_int64.ToType(), false, []int64{int64(limit + 1)}, nil),
 		JsonDepth)
-	succeed, info := fc.Run()
+	succeed, info := fc.RunAndFree()
 	require.True(t, succeed, info)
+	require.Zero(t, proc.Mp().CurrNB())
 
 	fc = NewFunctionTestCase(proc,
 		[]FunctionTestInput{NewFunctionTestInput(types.T_varchar.ToType(), []string{tooDeep}, nil)},
 		NewFunctionTestResult(types.T_int64.ToType(), true, nil, nil),
 		JsonDepth)
-	succeed, info = fc.Run()
+	succeed, info = fc.RunAndFree()
 	require.True(t, succeed, info)
+	require.Zero(t, proc.Mp().CurrNB())
 
 	input := vector.NewVec(types.T_varchar.ToType())
 	defer input.Free(proc.Mp())

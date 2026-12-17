@@ -39,6 +39,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	pb "github.com/matrixorigin/matrixone/pkg/pb/statsinfo"
 	"github.com/matrixorigin/matrixone/pkg/perfcounter"
+	"github.com/matrixorigin/matrixone/pkg/sql/compile"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
@@ -663,6 +664,10 @@ func (tcc *TxnCompilerContext) resolveTable(dbName, tableName string, snapshot *
 		}
 	}
 	return obj, tableDef, nil
+}
+
+func (tcc *TxnCompilerContext) ResolveInvisibleIndexNames(ref *plan.ObjectRef, snapshot *plan.Snapshot) ([]string, error) {
+	return compile.ResolveInvisibleIndexNames(tcc.GetContext(), tcc.GetProcess(), ref, snapshot)
 }
 
 func (tcc *TxnCompilerContext) ResolveIndexTableByRef(

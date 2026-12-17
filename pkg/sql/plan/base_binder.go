@@ -4502,7 +4502,13 @@ func bindFuncExprImplByPlanExpr(ctx context.Context, name string, args []*Expr, 
 	for idx, expr := range args {
 		argsType[idx] = makeTypeByPlan2Expr(expr)
 	}
-	normalizedTemporal, err := normalizeTemporalComparisonArgs(ctx, name, args, argsType)
+	var normalizedTemporal bool
+	legacyTemporal, _ := ctx.Value(legacyTemporalComparisonBindingKey{}).(bool)
+	if legacyTemporal {
+		err = bindLegacyTemporalComparisonArgs(ctx, name, args, argsType)
+	} else {
+		normalizedTemporal, err = normalizeTemporalComparisonArgs(ctx, name, args, argsType)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -4517,6 +4523,9 @@ func bindFuncExprImplByPlanExpr(ctx context.Context, name string, args []*Expr, 
 		fGet, err = function.GetFunctionByNameWithOverload(ctx, name, argsType, function.TemporalComparisonOverload)
 	} else {
 		fGet, err = function.GetFunctionByName(ctx, name, argsType)
+		if err == nil && legacyTemporal && function.IsFullPrecisionTemporalComparison(fGet.GetEncodedOverloadID()) {
+			fGet, err = function.GetFunctionByNameWithOverload(ctx, name, argsType, 0)
+		}
 	}
 	if err != nil {
 		if name == "between" {
@@ -4899,21 +4908,28 @@ func normalizeTemporalComparisonArgs(
 	default:
 		return false, nil
 	}
-	hasDatetime, hasText := false, false
+	hasDatetime, hasTimestamp, hasText := false, false, false
 	for _, typ := range argsType {
 		switch {
 		case typ.Oid == types.T_datetime:
 			hasDatetime = true
+		case typ.Oid == types.T_timestamp:
+			hasTimestamp = true
 		case typ.Oid.IsMySQLString(), typ.Oid == types.T_any:
 			hasText = true
-		case typ.Oid != types.T_timestamp:
+		default:
 			return false, nil
 		}
 	}
-	if hasDatetime && hasText {
-		// Cast only the textual operands. A DATETIME column must remain bare
-		// for index and zonemap predicates, and its scale cannot narrow a bound.
-		target := types.T_datetime.ToTypeWithScale(MaxFsp)
+	if hasText && (hasDatetime || hasTimestamp) {
+		// Cast the text at full precision while leaving temporal columns
+		// available for index and zonemap predicates. A TIMESTAMP cast
+		// interprets the text in the session time zone.
+		domain := types.T_datetime
+		if !hasDatetime {
+			domain = types.T_timestamp
+		}
+		target := domain.ToTypeWithScale(MaxFsp)
 		target.Width = MaxFsp
 		for i, typ := range argsType {
 			if typ.Oid.IsMySQLString() || typ.Oid == types.T_any {

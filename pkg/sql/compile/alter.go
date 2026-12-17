@@ -54,6 +54,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/idxcron"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
+	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"go.uber.org/zap"
 )
 
@@ -1627,8 +1628,45 @@ func (c *Compile) preserveAlterCopyIndexMetadata(src, copyDef *plan.TableDef, so
 
 // The catalog is authoritative because released CREATE did not populate IndexDef.Visible.
 func (c *Compile) invisibleIndexNames(tableID uint64) ([]string, error) {
+	return readInvisibleIndexNames(tableID, func(sql string) (executor.Result, error) {
+		return c.runSqlWithResultAndOptions(sql, NoAccountId, executor.StatementOption{}.WithDisableLog())
+	})
+}
+
+// ResolveInvisibleIndexNames reads visibility in the same account and snapshot
+// as the relation being rendered.
+func ResolveInvisibleIndexNames(ctx context.Context, proc *process.Process, ref *plan.ObjectRef, snapshot *plan.Snapshot) ([]string, error) {
+	txn := proc.GetTxnOperator()
+	if txn == nil {
+		return nil, moerr.NewInternalError(ctx, "missing transaction for index visibility")
+	}
+	if plan2.IsSnapshotValid(snapshot) && snapshot.TS.Less(txn.Txn().SnapshotTS) {
+		txn = txn.CloneSnapshotOp(*snapshot.TS)
+		if snapshot.Tenant != nil {
+			ctx = defines.AttachAccountId(ctx, snapshot.Tenant.TenantID)
+		}
+	}
+	if ref.PubInfo != nil {
+		ctx = defines.AttachAccountId(ctx, uint32(ref.PubInfo.TenantId))
+	}
+	rt := moruntime.ServiceRuntime(proc.GetService())
+	if rt == nil {
+		return nil, moerr.NewInternalError(ctx, "missing service runtime for index visibility")
+	}
+	v, ok := rt.GetGlobalVariables(moruntime.InternalSQLExecutor)
+	if !ok {
+		return nil, moerr.NewInternalError(ctx, "missing internal SQL executor for index visibility")
+	}
+	return readInvisibleIndexNames(uint64(ref.Obj), func(sql string) (executor.Result, error) {
+		return v.(executor.SQLExecutor).Exec(ctx, sql, executor.Options{}.
+			WithTxn(txn).WithDisableIncrStatement().
+			WithStatementOption(executor.StatementOption{}.WithDisableLog()))
+	})
+}
+
+func readInvisibleIndexNames(tableID uint64, run func(string) (executor.Result, error)) ([]string, error) {
 	sql := fmt.Sprintf("select distinct name from mo_catalog.mo_indexes where table_id = %d and is_visible = 0", tableID)
-	result, err := c.runSqlWithResultAndOptions(sql, NoAccountId, executor.StatementOption{}.WithDisableLog())
+	result, err := run(sql)
 	if err != nil {
 		return nil, err
 	}

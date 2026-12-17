@@ -206,7 +206,7 @@ func buildShowCreateTable(stmt *tree.ShowCreateTable, ctx CompilerContext) (*Pla
 		}()
 	}
 
-	_, tableDef, err := ctx.Resolve(dbName, tblName, snapshot)
+	ref, tableDef, err := ctx.Resolve(dbName, tblName, snapshot)
 	if err != nil {
 		return nil, err
 	}
@@ -238,7 +238,11 @@ func buildShowCreateTable(stmt *tree.ShowCreateTable, ctx CompilerContext) (*Pla
 		tableDef = &newTableDef
 	}
 
-	ddlStr, _, err := constructShowCreateTableSQL(ctx, tableDef, snapshot)
+	invisibleIndexes, err := invisibleIndexesForReplay(ctx, ref, tableDef, snapshot)
+	if err != nil {
+		return nil, err
+	}
+	ddlStr, _, err := constructShowCreateTableSQL(ctx, tableDef, snapshot, invisibleIndexes...)
 	if err != nil {
 		return nil, err
 	}

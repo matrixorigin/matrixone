@@ -76,12 +76,15 @@ func TestRepartitionReleasedGeneratedRows(t *testing.T) {
 				def.Createsql = text
 				return def
 			}
-			const columns = " (id int primary key, `raw value` varchar(64), g date as (str_to_date(`raw value`, '%Y-%m-%d %j')) stored)"
+			const columns = " (id int primary key, g date as (str_to_date(`raw value`, '%Y-%m-%d %j')) stored, `raw value` varchar(64))"
 			suffix := " partition by " + partitionBy + "(id) partitions "
 			source := build("create table src"+columns+suffix+"2", executor.StatementOption{})
 			source.DbName, source.TblId = "tpch", 41
 			source.DefaultCharset = types.EnumCollationGeneralCI
-			generated := source.Cols[2].GeneratedCol
+			freshReplay, err := partitionservice.ParsePartitionCreateForTest(t.Context(), source, sqlplan.ValidatePartitionGeneratedDeclarations)
+			require.NoError(t, err)
+			freshReplay.Free()
+			generated := source.Cols[1].GeneratedCol
 			generated.OriginString = "str_to_date(raw value, '%Y-%m-%d %j')"
 			call := generated.Expr.GetF()
 			for fid, _ := function.DecodeOverloadID(call.GetFunc().GetObj()); fid != function.STR_TO_DATE; fid, _ = function.DecodeOverloadID(call.GetFunc().GetObj()) {
@@ -89,7 +92,7 @@ func TestRepartitionReleasedGeneratedRows(t *testing.T) {
 				call = call.Args[0].GetF()
 			}
 			call.Args[2].Expr = &plan.Expr_Lit{Lit: &plan.Literal{Isnull: true}}
-			sourcePlan := source.Cols[2].GeneratedCol.Expr
+			sourcePlan := source.Cols[1].GeneratedCol.Expr
 
 			// Plan the replacement and child using the same statement options as storage.
 			replay, err := partitionservice.ParsePartitionCreateForTest(t.Context(), source, sqlplan.ValidatePartitionGeneratedDeclarations)
@@ -106,7 +109,7 @@ func TestRepartitionReleasedGeneratedRows(t *testing.T) {
 			replacement.DbName, replacement.TblId = "tpch", 42
 			for _, target := range []*plan.TableDef{replacement, child} {
 				require.Equal(t, source.DefaultCharset, target.DefaultCharset)
-				require.True(t, proto.Equal(sourcePlan, target.Cols[2].GeneratedCol.Expr))
+				require.True(t, proto.Equal(sourcePlan, target.Cols[1].GeneratedCol.Expr))
 			}
 			fresh := build("create table fresh"+columns, executor.StatementOption{})
 
@@ -117,18 +120,18 @@ func TestRepartitionReleasedGeneratedRows(t *testing.T) {
 			row.SetRowCount(1)
 			row.Vecs[0], err = vector.NewConstFixed(types.T_int32.ToType(), int32(1), 1, proc.Mp())
 			require.NoError(t, err)
-			row.Vecs[1], err = vector.NewConstBytes(types.T_varchar.ToType(), []byte("2024-02-20 060"), 1, proc.Mp())
+			row.Vecs[2], err = vector.NewConstBytes(types.T_varchar.ToType(), []byte("2024-02-20 060"), 1, proc.Mp())
 			require.NoError(t, err)
 			stored := types.DateFromCalendar(2024, 2, 20)
-			row.Vecs[2], err = vector.NewConstFixed(types.T_date.ToType(), stored, 1, proc.Mp())
+			row.Vecs[1], err = vector.NewConstFixed(types.T_date.ToType(), stored, 1, proc.Mp())
 			require.NoError(t, err)
 			for _, tc := range []struct {
 				expr *plan.Expr
 				want string
 			}{
 				{sourcePlan, "2024-02-20"},
-				{replacement.Cols[2].GeneratedCol.Expr, "2024-02-20"},
-				{fresh.Cols[2].GeneratedCol.Expr, "2024-02-29"},
+				{replacement.Cols[1].GeneratedCol.Expr, "2024-02-20"},
+				{fresh.Cols[1].GeneratedCol.Expr, "2024-02-29"},
 			} {
 				eval, err := colexec.NewExpressionExecutor(proc, tc.expr)
 				require.NoError(t, err)
@@ -140,7 +143,7 @@ func TestRepartitionReleasedGeneratedRows(t *testing.T) {
 
 			ctx.tables["src"], ctx.tables["dst"] = source, replacement
 			sql, copyOpts := partitionservice.RepartitionCopyStatementForTest(source, "dst")
-			require.Equal(t, "insert into `dst` (`id`, `raw value`, `g`) select `id`, `raw value`, `g` from `src`", sql)
+			require.Equal(t, "insert into `dst` (`id`, `g`, `raw value`) select `id`, `g`, `raw value` from `src`", sql)
 			ctx.ctx = context.WithValue(t.Context(), defines.InternalInsertOptionsKey{}, copyOpts.InternalInsertOptions())
 			stmt, err := mysql.ParseOne(t.Context(), sql, 1)
 			require.NoError(t, err)
@@ -163,7 +166,7 @@ func TestRepartitionReleasedGeneratedRows(t *testing.T) {
 			require.True(t, found)
 
 			bad := sqlplan.DeepCopyTableDef(source, true)
-			bad.Cols[2].GeneratedCol.Expr = &plan.Expr{Typ: plan.Type{Id: int32(types.T_date)}, Expr: &plan.Expr_Lit{Lit: &plan.Literal{Isnull: true}}}
+			bad.Cols[1].GeneratedCol.Expr = &plan.Expr{Typ: plan.Type{Id: int32(types.T_date)}, Expr: &plan.Expr_Lit{Lit: &plan.Literal{Isnull: true}}}
 			_, err = partitionservice.ParsePartitionCreateForTest(t.Context(), bad, sqlplan.ValidatePartitionGeneratedDeclarations)
 			require.ErrorContains(t, err, "cannot prove the saved declaration")
 		})

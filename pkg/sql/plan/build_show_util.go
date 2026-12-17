@@ -76,14 +76,28 @@ func ConstructCreateTableSQLForTruncate(ctx CompilerContext, tableDef *plan.Tabl
 	return sql, source, err
 }
 
-func constructShowCreateTableSQL(ctx CompilerContext, tableDef *plan.TableDef, snapshot *Snapshot) (string, tree.Statement, error) {
+// Index visibility lives in mo_indexes. A released IndexDef can have an unset
+// Visible field even when the index is visible.
+func invisibleIndexesForReplay(ctx CompilerContext, ref *ObjectRef, table *TableDef, snapshot *Snapshot) ([]string, error) {
+	if len(table.Indexes) == 0 || ref.GetObj() == 0 {
+		return nil, nil
+	}
+	if catalog, ok := ctx.(interface {
+		ResolveInvisibleIndexNames(*ObjectRef, *Snapshot) ([]string, error)
+	}); ok {
+		return catalog.ResolveInvisibleIndexNames(ref, snapshot)
+	}
+	return nil, nil
+}
+
+func constructShowCreateTableSQL(ctx CompilerContext, tableDef *plan.TableDef, snapshot *Snapshot, invisibleIndexes ...string) (string, tree.Statement, error) {
 	source := *tableDef
 	if err := recoverLegacyGeneratedOrigins(ctx.GetContext(), &source); err != nil {
 		return "", nil, err
 	}
 	tableDef = &source
 	columnCollations, tableDefault := declaredColumnCollations(ctx.GetContext(), tableDef)
-	return constructCreateTableSQLWithFormat(ctx, tableDef, snapshot, false, nil, true, false, *parserSQLModeFromContext(ctx), columnCollations, &tableDefault, true)
+	return constructCreateTableSQLWithFormat(ctx, tableDef, snapshot, false, nil, true, false, *parserSQLModeFromContext(ctx), columnCollations, &tableDefault, true, invisibleIndexes...)
 }
 
 // ConstructCreateTableSQLForSchemaHash preserves the 4.2 persisted DUMP
@@ -120,7 +134,7 @@ func GeneratedOriginsForSchemaHash(ctx context.Context, table *plan.TableDef, le
 			return nil, moerr.NewInvalidInput(ctx, "invalid generated column origin in table dump")
 		}
 		released := generatedExprSQL(ast)
-		proven := released == gen.OriginString || generatedDeclarationMatchesBinding(ctx, ast, col, source.Cols[:pos])
+		proven := released == gen.OriginString || generatedDeclarationMatchesBinding(ctx, ast, source.Cols, pos)
 		stmt.Free()
 		if !proven {
 			return nil, moerr.NewInvalidInputf(ctx, "cannot prove the released origin for generated column '%s'", col.GetOriginCaseName())
@@ -285,12 +299,8 @@ func constructCreateTableSQLWithFormat(
 		fmt.Fprintf(buf, "  %s %s", sqlquote.Ident(colNameOrigin), typeStr)
 		if !legacySchemaHash {
 			name := columnCollations[col.Name]
-			if _, supported := textColumnCollationScale(name); name != "" && supported &&
-				supportsColumnCharset(&col.Typ) && !strings.EqualFold(name, redundantCollation) {
-				if strings.HasPrefix(name, "utf8mb4_") {
-					buf.WriteString(" CHARACTER SET utf8mb4")
-				}
-				buf.WriteString(" COLLATE " + name)
+			if clause := declaredTextColumnCollationClause(&col.Typ, name, redundantCollation); clause != "" {
+				buf.WriteString(clause)
 			} else if name == "" && hasExplicitUTF8MB4Bin(&col.Typ) &&
 				savedTableDefault != nil && savedTableDefault.collation != "" {
 				// The type selector is shared by an explicit binary collation

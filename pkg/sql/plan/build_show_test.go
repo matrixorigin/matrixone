@@ -15,6 +15,7 @@
 package plan
 
 import (
+	"context"
 	"strings"
 	"testing"
 	"time"
@@ -1126,4 +1127,182 @@ func TestTruncateReplaysCatalogIndexVisibility(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, replacement.Indexes[0].Visible)
 	require.False(t, replacement.Indexes[1].Visible)
+}
+
+func TestTimestampTextComparisonPrecision(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	zone := time.FixedZone("UTC+08", 8*60*60)
+	proc.GetSessionInfo().TimeZone = zone
+	tsType, textType := types.T_timestamp.ToTypeWithScale(0), types.T_varchar.ToType()
+	input := batch.NewWithSize(2)
+	defer input.Clean(proc.Mp())
+	input.SetRowCount(2)
+	input.Vecs[0], input.Vecs[1] = vector.NewVec(tsType), vector.NewVec(textType)
+	const aboveHalf = "2024-02-29 13:14:15.900001"
+	for i, text := range []string{"2024-02-29 13:14:15.123456", aboveHalf} {
+		stamp, err := types.ParseTimestamp(zone, []string{"2024-02-29 13:14:15", "2024-02-29 13:14:16"}[i], 0)
+		require.NoError(t, err)
+		require.NoError(t, vector.AppendFixed(input.Vecs[0], stamp, false, proc.Mp()))
+		require.NoError(t, vector.AppendBytes(input.Vecs[1], []byte(text), false, proc.Mp()))
+	}
+	params, err := vector.NewConstBytes(textType, []byte(aboveHalf), 1, proc.Mp())
+	require.NoError(t, err)
+	defer params.Free(proc.Mp())
+	proc.SetPrepareParams(params)
+	ts := GetColExpr(makePlan2Type(&tsType), 0, 0)
+	eval := func(t *testing.T, predicate *Expr, want []bool) {
+		t.Helper()
+		exec, err := colexec.NewExpressionExecutor(proc, predicate)
+		require.NoError(t, err)
+		defer exec.Free()
+		out, err := exec.Eval(proc, []*batch.Batch{input}, nil)
+		require.NoError(t, err)
+		for i, expected := range want {
+			require.False(t, out.IsNull(uint64(i)))
+			require.Equal(t, expected, vector.GetFixedAtWithTypeCheck[bool](out, i))
+		}
+	}
+	for _, input := range []struct {
+		name string
+		term *Expr
+	}{
+		{"column", GetColExpr(makePlan2Type(&textType), 0, 1)},
+		{"parameter", &Expr{Typ: makeSimplePlan2Type(types.T_any), Expr: &plan.Expr_P{P: &plan.ParamRef{Pos: 0}}}},
+		{"folded", makePlan2StringConstExprWithType(aboveHalf)},
+	} {
+		for _, tc := range []struct {
+			op   string
+			args []*Expr
+			raw  int
+			want []bool
+		}{
+			{"=", []*Expr{ts, input.term}, 0, []bool{false, false}},
+			{"=", []*Expr{input.term, ts}, 1, []bool{false, false}},
+			{"<=>", []*Expr{ts, input.term}, 0, []bool{false, false}},
+			{"<=>", []*Expr{input.term, ts}, 1, []bool{false, false}},
+			{"<", []*Expr{ts, input.term}, 0, []bool{true, false}},
+			{"<", []*Expr{input.term, ts}, 1, []bool{false, true}},
+			{"between", []*Expr{ts, input.term, input.term}, 0, []bool{false, false}},
+			{"between", []*Expr{input.term, ts, ts}, 1, []bool{false, false}},
+		} {
+			direction := []string{"timestamp first", "text first"}[tc.raw]
+			t.Run(input.name+"/"+tc.op+"/"+direction, func(t *testing.T) {
+				predicate, err := BindFuncExprImplByPlanExpr(t.Context(), tc.op, tc.args)
+				require.NoError(t, err)
+				fn := predicate.GetF()
+				require.True(t, function.IsFullPrecisionTemporalComparison(fn.Func.Obj))
+				require.Same(t, ts, fn.Args[tc.raw])
+				if tc.op == "=" && input.name != "column" {
+					require.True(t, serializedIndexComparisonUsable(fn, ts.Typ))
+				}
+				if input.name == "folded" {
+					predicate, err = ConstantFold(batch.EmptyForConstFoldBatch, predicate, proc, true, false)
+					require.NoError(t, err)
+				}
+				for i, arg := range predicate.GetF().Args {
+					if arg.GetCol() != nil {
+						continue
+					}
+					require.EqualValues(t, types.T_timestamp, arg.Typ.Id)
+					require.EqualValues(t, 6, arg.Typ.Scale)
+					if input.name == "folded" {
+						bound, err := types.ParseTimestamp(zone, aboveHalf, 6)
+						require.NoError(t, err)
+						require.Equal(t, int64(bound), arg.GetLit().GetTimestampval())
+					} else {
+						require.NotNil(t, predicate.GetF().Args[i].GetF())
+					}
+				}
+				eval(t, predicate, tc.want)
+			})
+		}
+	}
+	legacyCtx := context.WithValue(t.Context(), legacyTemporalComparisonBindingKey{}, true)
+	legacy, err := BindFuncExprImplByPlanExpr(legacyCtx, "=", []*Expr{ts, GetColExpr(makePlan2Type(&textType), 0, 1)})
+	require.NoError(t, err)
+	require.False(t, function.IsFullPrecisionTemporalComparison(legacy.GetF().Func.Obj))
+	require.Zero(t, legacy.GetF().Args[1].Typ.Scale)
+	eval(t, legacy, []bool{true, true})
+}
+
+type indexVisibilityTestContext struct {
+	CompilerContext
+	invisible []string
+}
+
+func (ctx *indexVisibilityTestContext) ResolveInvisibleIndexNames(*ObjectRef, *Snapshot) ([]string, error) {
+	return ctx.invisible, nil
+}
+
+func TestShowAndLikeUseCatalogIndexVisibility(t *testing.T) {
+	mock := NewMockOptimizer(false)
+	const sql = "create table source_t (id int primary key, v int, index ix(v) invisible, index iy(v))"
+	source, err := buildTestCreateTableStmt(mock, sql)
+	require.NoError(t, err)
+	source.Createsql = sql
+	// Released definitions left both protobuf booleans unset.
+	source.Indexes[0].Visible, source.Indexes[1].Visible = false, false
+	mock.ctxt.tables["source_t"] = source
+	mock.ctxt.objects["source_t"] = &ObjectRef{Obj: 42, SchemaName: "tpch", ObjName: "source_t"}
+	ctx := &indexVisibilityTestContext{CompilerContext: mock.CurrentContext(), invisible: []string{"ix"}}
+	hashSQL, err := ConstructCreateTableSQLForSchemaHash(source)
+	require.NoError(t, err)
+	require.NotContains(t, hashSQL, "INVISIBLE")
+
+	visible := false
+	verify := func() {
+		t.Helper()
+		show, err := mysql.ParseOne(t.Context(), "show create table source_t", 1)
+		require.NoError(t, err)
+		defer show.Free()
+		built, err := BuildPlan(ctx, show, false)
+		require.NoError(t, err)
+		require.Equal(t, !visible, strings.Contains(built.GetQuery().String(), "INVISIBLE"))
+
+		like, err := mysql.ParseOne(t.Context(), "create table clone_t like source_t", 1)
+		require.NoError(t, err)
+		defer like.Free()
+		built, err = BuildPlan(ctx, like, false)
+		require.NoError(t, err)
+		indexes := built.GetDdl().GetCreateTable().GetTableDef().Indexes
+		require.Len(t, indexes, 2)
+		require.Equal(t, visible, indexes[0].Visible)
+		require.True(t, indexes[1].Visible)
+	}
+	verify()
+
+	alter, err := runOneStmt(mock, t, "alter table source_t alter index ix visible")
+	require.NoError(t, err)
+	require.True(t, alter.GetDdl().GetAlterTable().Actions[0].GetAlterIndex().GetVisible())
+	ctx.invisible, visible = nil, true
+	verify()
+}
+
+func TestShowAndTruncatePreserveDeclaredTextCollations(t *testing.T) {
+	mock := NewMockOptimizer(false)
+	build := func(ddl string) *TableDef {
+		t.Helper()
+		stmt, err := mysql.ParseOne(t.Context(), ddl, 1)
+		require.NoError(t, err)
+		defer stmt.Free()
+		built, err := BuildPlan(mock.CurrentContext(), stmt, false)
+		require.NoError(t, err)
+		def := built.GetDdl().GetCreateTable().GetTableDef()
+		def.Createsql = canonicalCreateTableSQL(stmt.(*tree.CreateTable))
+		return def
+	}
+	source := build("create table source_t (a varchar(10) collate utf8mb4_spanish_ci, b varchar(10) collate utf8mb4_general_ci)")
+	want := map[string]string{"a": "utf8mb4_spanish_ci", "b": "utf8mb4_general_ci"}
+	initial, _ := declaredColumnCollations(t.Context(), source)
+	require.Equal(t, want, initial)
+	show, stmt, err := constructShowCreateTableSQL(mock.CurrentContext(), source, nil)
+	require.NoError(t, err)
+	defer stmt.Free()
+	truncate, _, err := ConstructCreateTableSQLForTruncate(mock.CurrentContext(), source)
+	require.NoError(t, err)
+	for _, ddl := range []string{show, truncate} {
+		got, _ := declaredColumnCollations(t.Context(), build(ddl))
+		require.Equal(t, want, got)
+	}
 }

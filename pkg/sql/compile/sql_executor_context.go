@@ -331,6 +331,10 @@ func (c *compilerContext) ResolveById(tableId uint64, snapshot *plan.Snapshot) (
 	return c.Resolve(dbName, tableName, snapshot)
 }
 
+func (c *compilerContext) ResolveInvisibleIndexNames(ref *plan.ObjectRef, snapshot *plan.Snapshot) ([]string, error) {
+	return ResolveInvisibleIndexNames(c.GetContext(), c.proc, ref, snapshot)
+}
+
 func (c *compilerContext) ResolveIndexTableByRef(ref *plan.ObjectRef, tblName string, snapshot *plan.Snapshot) (*plan.ObjectRef, *plan.TableDef, error) {
 	return c.Resolve(plan.DbNameOfObjRef(ref), tblName, snapshot)
 }

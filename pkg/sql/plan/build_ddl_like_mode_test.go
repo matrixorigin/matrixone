@@ -15,6 +15,7 @@
 package plan
 
 import (
+	"context"
 	"testing"
 
 	"github.com/gogo/protobuf/proto"
@@ -25,6 +26,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/stretchr/testify/require"
 )
 
@@ -344,7 +346,7 @@ func TestTruncateRecoversLegacyInlineCheckForLike(t *testing.T) {
 
 func TestTruncateAndLikeRecoverReleasedGeneratedOrigin(t *testing.T) {
 	mock := NewMockOptimizer(false)
-	const createSQL = "CREATE TABLE source_t (`a b` INT, g INT AS (`a b` + 1) STORED)"
+	const createSQL = "CREATE TABLE source_t (g INT AS (`a b` + 1) STORED, `a b` INT)"
 	source, err := buildTestCreateTableStmt(mock, createSQL)
 	require.NoError(t, err)
 	source.Createsql = createSQL
@@ -370,7 +372,7 @@ func TestTruncateAndLikeRecoverReleasedGeneratedOrigin(t *testing.T) {
 		table := replay.GetDdl().GetCreateTable().GetTableDef()
 		generated := FindColumn(table.Cols, "g").GeneratedCol
 		require.Equal(t, "(`a b` + 1)", generated.OriginString)
-		require.Equal(t, []int32{0}, collectRefColPos(generated.Expr))
+		require.Equal(t, []int32{1}, collectRefColPos(generated.Expr))
 		require.True(t, proto.Equal(gen.Expr, generated.Expr))
 	}
 	require.Equal(t, "(a b + 1)", gen.OriginString)
@@ -459,4 +461,141 @@ func TestAlterCopyPreservesImplicitSiblingCollation(t *testing.T) {
 	require.Equal(t, before, after)
 	require.Equal(t, beforeDefault, afterDefault)
 	require.Equal(t, source.DefaultCharset, target.DefaultCharset)
+}
+
+func TestAlterCopyKeepsReleasedTemporalCheckSubtree(t *testing.T) {
+	for _, op := range []string{"=", "<>"} {
+		t.Run(op, func(t *testing.T) {
+			mock := NewMockOptimizer(false)
+			sql := "create table source_t (id int primary key, ts timestamp(0), d datetime(6), s varchar(8), " +
+				"constraint keep_rule check (ts " + op + " d and s <> ''))"
+			source, err := buildTestCreateTableStmt(mock, sql)
+			require.NoError(t, err)
+			check := source.Checks[0]
+			fresh := check.Check.GetF().Args[0]
+			require.True(t, function.IsFullPrecisionTemporalComparison(fresh.GetF().Func.Obj))
+			ctx := context.WithValue(t.Context(), legacyTemporalComparisonBindingKey{}, true)
+			check.Check, err = bindCheckExpr(ctx, source, check.OriginSql, -1)
+			require.NoError(t, err)
+			legacy := check.Check.GetF().Args[0]
+			_, slot := function.DecodeOverloadID(legacy.GetF().Func.Obj)
+			require.Zero(t, slot)
+			require.EqualValues(t, types.T_timestamp, legacy.GetF().Args[1].Typ.Id)
+			require.Zero(t, legacy.GetF().Args[1].Typ.Scale)
+			require.EqualValues(t, 6, fresh.GetF().Args[1].Typ.Scale)
+
+			mock.ctxt.tables["source_t"] = source
+			mock.ctxt.objects["source_t"] = &ObjectRef{SchemaName: "tpch", ObjName: "source_t"}
+			built, err := runOneStmt(mock, t, "alter table source_t modify s varchar(16), algorithm=copy")
+			require.NoError(t, err)
+			replacement := built.GetDdl().GetAlterTable()
+			verify := func(def *TableDef) {
+				t.Helper()
+				require.Len(t, def.Checks, 1)
+				args := def.Checks[0].Check.GetF().Args
+				require.True(t, proto.Equal(legacy, args[0]))
+				require.EqualValues(t, 16, args[1].GetF().Args[0].Typ.Width)
+			}
+			verify(replacement.CopyTableDef)
+			stmt, err := mysql.ParseOne(t.Context(), replacement.CreateTmpTableSql, 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+			create := stmt.(*tree.CreateTable)
+			create.InheritedChecks = tree.InheritedChecks(replacement.CopyTableDef)
+			replayed, err := BuildPlan(mock.CurrentContext(), create, false)
+			require.NoError(t, err)
+			verify(replayed.GetDdl().GetCreateTable().GetTableDef())
+		})
+	}
+}
+
+func TestAlterInplaceModifyRecoversOriginalDeclarations(t *testing.T) {
+	for _, extra := range []string{"", ", rename column g to h"} {
+		t.Run("modify"+extra, func(t *testing.T) {
+			mock := NewMockOptimizer(false)
+			const sql = "create table source_t (a int check (a > 0), g int as (`1` + 1) stored, `1` int, c varchar(8) collate utf8mb4_general_ci)"
+			source, err := buildTestCreateTableStmt(mock, sql)
+			require.NoError(t, err)
+			wantCheck := source.Checks[0].Check
+			source.Checks, source.Createsql = nil, sql
+			const unquoted = "(1 + 1)"
+			gen := FindColumn(source.Cols, "g").GeneratedCol
+			gen.OriginString = unquoted
+			mock.ctxt.tables["source_t"] = source
+			mock.ctxt.objects["source_t"] = &ObjectRef{SchemaName: "tpch", ObjName: "source_t"}
+
+			built, err := runOneStmt(mock, t, "alter table source_t modify column c varchar(12) collate utf8mb4_general_ci"+extra+", algorithm=inplace")
+			require.NoError(t, err)
+			target := built.GetDdl().GetAlterTable().CopyTableDef
+			require.Contains(t, target.Createsql, "CHECK (`a` > 0)")
+			require.Contains(t, target.Createsql, "AS ((`1` + 1))")
+			require.EqualValues(t, 12, FindColumn(target.Cols, "c").Typ.Width)
+			require.Empty(t, source.Checks)
+			require.Equal(t, sql, source.Createsql)
+			require.Equal(t, unquoted, gen.OriginString)
+
+			var savedSQL string
+			for _, def := range target.Defs {
+				for _, property := range def.GetProperties().GetProperties() {
+					if property.Key == catalog.SystemRelAttr_CreateSQL {
+						savedSQL = property.Value
+					}
+				}
+			}
+			require.Equal(t, target.Createsql, savedSQL)
+			reopened := DeepCopyTableDef(target, true)
+			reopened.Createsql = savedSQL
+			mock.ctxt.tables["source_t"] = reopened
+			like, err := runOneStmt(mock, t, "create table clone_t like source_t")
+			require.NoError(t, err)
+			ddl, truncate, err := ConstructCreateTableSQLForTruncate(mock.CurrentContext(), reopened)
+			require.NoError(t, err)
+			require.Contains(t, ddl, "AS ((`1` + 1))")
+			output := "g"
+			if extra != "" {
+				output = "h"
+			}
+			for _, replay := range []*TableDef{target, truncate, like.GetDdl().GetCreateTable().GetTableDef()} {
+				require.Len(t, replay.Checks, 1)
+				require.True(t, proto.Equal(wantCheck, replay.Checks[0].Check))
+				require.True(t, proto.Equal(gen.Expr, FindColumn(replay.Cols, output).GeneratedCol.Expr))
+			}
+		})
+	}
+}
+
+func TestPartitionProvesReleasedTemporalGeneratedDeclaration(t *testing.T) {
+	for _, method := range []string{"HASH", "KEY"} {
+		t.Run(method, func(t *testing.T) {
+			mock := NewMockOptimizer(false)
+			sql := "create table source_t (id int primary key, ts timestamp(0), d datetime(6), " +
+				"g bool as (ts = d) stored) partition by " + method + "(id) partitions 2"
+			source, err := buildTestCreateTableStmt(mock, sql)
+			require.NoError(t, err)
+			stmt, err := mysql.ParseOne(t.Context(), sql, 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+			create := stmt.(*tree.CreateTable)
+			require.NoError(t, ValidatePartitionGeneratedDeclarations(t.Context(), source, create))
+			decl := create.Defs[3].(*tree.ColumnTableDef).Attributes[0].(*tree.AttributeGeneratedAlways)
+			column := source.Cols[3]
+			legacyCtx := context.WithValue(t.Context(), legacyTemporalComparisonBindingKey{}, true)
+			column.GeneratedCol.Expr, err = bindGeneratedColumnExpression(legacyCtx, decl.Expr, column.Typ, column.Name, source.Cols)
+			require.NoError(t, err)
+			require.NoError(t, ValidatePartitionGeneratedDeclarations(t.Context(), source, create))
+			fake := DeepCopyTableDef(source, true)
+			comparison := *schemaExprAfterImplicitCasts(&fake.Cols[3].GeneratedCol.Expr)
+			_, slot := function.DecodeOverloadID(comparison.GetF().Func.Obj)
+			require.Zero(t, slot)
+			cast := comparison.GetF().Args[1]
+			require.Zero(t, cast.Typ.Scale)
+			cast.GetF().Args[1].Typ.Scale = 6
+			require.ErrorContains(t, ValidatePartitionGeneratedDeclarations(t.Context(), fake, create), "cannot prove the saved declaration")
+
+			fake = DeepCopyTableDef(source, true)
+			comparison = *schemaExprAfterImplicitCasts(&fake.Cols[3].GeneratedCol.Expr)
+			comparison.GetF().Func.Obj = function.EncodeOverloadID(function.NOT_EQUAL, 0)
+			require.ErrorContains(t, ValidatePartitionGeneratedDeclarations(t.Context(), fake, create), "cannot prove the saved declaration")
+		})
+	}
 }
