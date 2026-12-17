@@ -253,20 +253,27 @@ func closeCreatedClients(clients []io.Closer) error {
 }
 
 func (c *client) Send(ctx context.Context, request *pb.Request) (*pb.Response, error) {
+	resp, _, err := c.send(ctx, request)
+	return resp, err
+}
+
+// send distinguishes rejection before enqueue from a failed response. Once
+// morpc returns a Future, a transport error cannot prove non-delivery.
+func (c *client) send(ctx context.Context, request *pb.Request) (*pb.Response, bool, error) {
 	method := request.Method
 	if err := checkMethodVersion(ctx, c.service, request); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	f, err := c.asyncSend(ctx, request, false)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	defer f.Close()
 
 	v, err := f.Get()
 	if err != nil {
 		observeLockserviceRemoteRPCError(method, err)
-		return nil, err
+		return nil, true, err
 	}
 	resp := v.(*pb.Response)
 	if err := resp.UnwrapError(); err != nil {
@@ -276,9 +283,9 @@ func (c *client) Send(ctx context.Context, request *pb.Request) (*pb.Response, e
 		if moerr.IsMoErrCode(err, moerr.ErrNotSupported) {
 			c.cluster.ForceRefresh(false)
 		}
-		return nil, err
+		return nil, true, err
 	}
-	return resp, nil
+	return resp, true, nil
 }
 
 func checkMethodVersion(

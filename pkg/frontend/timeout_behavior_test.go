@@ -120,6 +120,16 @@ func TestInteractiveWaitTimeoutOverrideOnce(t *testing.T) {
 	require.Equal(t, 7*time.Second, rs.timeout)
 }
 
+func TestSessionApplyInteractiveWaitTimeout(t *testing.T) {
+	_, _, ses, _ := newTestServerWithRoutine(t, CLIENT_INTERACTIVE)
+	require.NoError(t, ses.SetSessionSysVar(context.Background(), "interactive_timeout", int64(20)))
+	require.NoError(t, ses.SetSessionSysVar(context.Background(), "wait_timeout", int64(5)))
+	require.NoError(t, ses.applyInteractiveWaitTimeout(context.Background()))
+	val, err := ses.GetSessionSysVar("wait_timeout")
+	require.NoError(t, err)
+	require.Equal(t, int64(20), val)
+}
+
 func TestNonInteractiveNoOverride(t *testing.T) {
 	server, rs, ses, proto := newTestServerWithRoutine(t, 0)
 

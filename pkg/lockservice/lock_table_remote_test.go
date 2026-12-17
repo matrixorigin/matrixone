@@ -1004,6 +1004,7 @@ func TestLockRemoteWithCanceledContextBeforeSendSkipsRemoteTracking(t *testing.T
 				}
 			}()
 
+			require.True(t, txn.lockTableBindTouched(l.bind, l))
 			l.lock(ctx, txn, [][]byte{{1}}, LockOptions{}, func(r pb.Result, err error) {
 				require.Error(t, err)
 			})
@@ -1011,6 +1012,7 @@ func TestLockRemoteWithCanceledContextBeforeSendSkipsRemoteTracking(t *testing.T
 			require.NotContains(t, holder.tableKeys, l.bind.Table)
 			require.NotContains(t, holder.tableBinds, l.bind.Table)
 
+			require.NotContains(t, holder.tableBindIntents, l.bind.Table)
 			require.NoError(t, txn.close(txnID, timestamp.Timestamp{}, func(uint32, uint64) (lockTable, error) {
 				return l, nil
 			}, l.logger))
@@ -2032,7 +2034,8 @@ func testRemoteLockUpgradeRelease(t *testing.T, lost bool) {
 			}
 			close(gate.release)
 			source.remote.client = gate
-			firstOptions.LockWaitDeadline = time.Now().Add(1500 * time.Millisecond).UnixNano()
+			deadline, _ := ctx.Deadline()
+			firstOptions.LockWaitDeadline = deadline.UnixNano()
 		}
 		_, err = source.Lock(ctx, table, newTestRows(1), id, firstOptions)
 		if lost {
@@ -2048,20 +2051,14 @@ func testRemoteLockUpgradeRelease(t *testing.T, lost bool) {
 		_, err = source.Lock(ctx, table, newTestRows(0, 9), id, rangeOptions)
 		require.NoError(t, err)
 
-		commitTS := timestamp.Timestamp{PhysicalTime: 20}
+		// A later successful range upgrade must neither delay cleanup nor
+		// erase the fence for an earlier Lock whose response was lost.
+		unlockCtx, cancelUnlock := context.WithTimeout(ctx, time.Second)
+		defer cancelUnlock()
+		require.NoError(t, source.unlockWithContext(unlockCtx, id, timestamp.Timestamp{PhysicalTime: 20}))
 		if lost {
-			earlyCtx, cancelEarly := context.WithTimeout(ctx, 200*time.Millisecond)
-			err := source.unlockWithContext(earlyCtx, id, commitTS)
-			cancelEarly()
-			require.ErrorIs(t, err, context.DeadlineExceeded)
-			_, held, err := owner.GetLockHolder(ctx, table, newTestRows(9)[0], options)
-			require.NoError(t, err)
-			require.True(t, held)
-			require.NoError(t, source.unlockWithContext(ctx, id, commitTS))
-		} else {
-			unlockCtx, cancelUnlock := context.WithTimeout(ctx, time.Second)
-			defer cancelUnlock()
-			require.NoError(t, source.unlockWithContext(unlockCtx, id, commitTS))
+			require.NoError(t, ctx.Err())
+			require.True(t, owner.activeTxnHolder.remoteAdmissionExpired(id, firstOptions.LockWaitDeadline))
 		}
 		_, held, err := owner.GetLockHolder(ctx, table, newTestRows(9)[0], options)
 		require.NoError(t, err)
