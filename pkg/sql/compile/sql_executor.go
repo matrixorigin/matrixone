@@ -79,7 +79,8 @@ func newInternalStatementContext(parent context.Context) context.Context {
 func attachInheritedSchema(ctx context.Context, stmts []tree.Statement, opts executor.StatementOption) error {
 	domains, defaults := opts.InheritedEnumSetTypes(), opts.InheritedDefaults()
 	checks, generated := opts.InheritedChecks(), opts.InheritedGenerated()
-	if len(domains) > 0 || len(defaults) > 0 || len(checks) > 0 || len(generated) > 0 {
+	tableDefault := opts.InheritedTableDefault()
+	if tableDefault != nil || len(domains) > 0 || len(defaults) > 0 || len(checks) > 0 || len(generated) > 0 {
 		if len(stmts) != 1 {
 			return moerr.NewInternalError(ctx, "inherited schema definitions require one CREATE TABLE")
 		}
@@ -89,6 +90,7 @@ func attachInheritedSchema(ctx context.Context, stmts []tree.Statement, opts exe
 		}
 		create.InheritedEnumSetTypes = domains
 		create.InheritedDefaults = defaults
+		create.InheritedTableDefault = tableDefault
 		create.InheritedChecks = checks
 		create.InheritedGenerated = generated
 	}

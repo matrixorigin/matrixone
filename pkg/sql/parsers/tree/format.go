@@ -27,9 +27,10 @@ type FmtCtx struct {
 	*strings.Builder
 	dialectType dialect.DialectType
 	// quoteString string
-	quoteString       bool
-	singleQuoteString bool
-	quoteIdentifier   bool
+	quoteString                bool
+	singleQuoteString          bool
+	quoteIdentifier            bool
+	legacyCheckConstraintNames bool
 	// noBackslashEscape mirrors the NO_BACKSLASH_ESCAPES sql_mode: when set, string
 	// literals are emitted without backslash escaping (backslash is a literal char),
 	// so a value deparsed here re-parses to the same string under that mode. Nodes that
@@ -89,6 +90,12 @@ func WithQuoteIdentifier() FmtCtxOption {
 	return FmtCtxOption(func(ctx *FmtCtx) {
 		ctx.quoteIdentifier = true
 	})
+}
+
+// WithLegacyCheckConstraintNames preserves the v4.2.9 AST spelling in DUMP
+// fingerprints. The resulting CHECK names may be invalid in executable SQL.
+func WithLegacyCheckConstraintNames() FmtCtxOption {
+	return func(ctx *FmtCtx) { ctx.legacyCheckConstraintNames = true }
 }
 
 // WithNoBackslashEscape makes string-literal formatting match the

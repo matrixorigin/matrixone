@@ -1260,6 +1260,39 @@ func TestTableSchemaHashExpandsCreateLike(t *testing.T) {
 	require.NotEqual(t, leftHash, rightHash)
 }
 
+func TestTableSchemaHashV429CheckNames(t *testing.T) {
+	for _, tc := range []struct {
+		name, releasedDDL string
+		def               *plan.TableDef
+	}{
+		{
+			name: "reconstructed",
+			releasedDDL: "CREATE TABLE `__table_dump_target__` (\n" +
+				"  `a` int DEFAULT NULL,\n  CONSTRAINT `a''b` CHECK (a > 0)\n)",
+			def: &plan.TableDef{
+				Name:   "s",
+				Cols:   []*plan.ColDef{{Name: "a", Typ: plan.Type{Id: int32(types.T_int32)}, Default: &plan.Default{NullAbility: true}}},
+				Checks: []*plan.CheckDef{{Name: "a'b", OriginSql: "a > 0"}},
+			},
+		},
+		{
+			name: "normalized catalog AST",
+			releasedDDL: "create table __table_dump_target__ (a int constraint a'b check (a > 0) enforced, " +
+				"constraint t'b check (a < 10) enforced)",
+			def: &plan.TableDef{
+				Createsql: "create table db.s (a int constraint `a'b` check (a > 0), constraint `t'b` check (a < 10))",
+				Cols:      []*plan.ColDef{{Name: "a"}},
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := tableSchemaHashForVersion(tc.def, tableDumpFormatVersion)
+			require.NoError(t, err)
+			require.Equal(t, fmt.Sprintf("%x", sha256.Sum256([]byte(tc.releasedDDL))), got)
+		})
+	}
+}
+
 func TestTableSchemaHashFallback(t *testing.T) {
 	def := &plan.TableDef{
 		TblId: 10, DbId: 20, DbName: "db", Name: "table", OriginalName: "old",

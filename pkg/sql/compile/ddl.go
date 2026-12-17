@@ -3497,6 +3497,7 @@ func (s *Scope) TruncateTable(c *Compile) error {
 	createOpts := executor.StatementOption{}.WithIgnoreForeignKey().WithIgnorePublish().WithIgnoreCheckExperimental().
 		WithInheritedEnumSetTypes(tree.InheritedEnumSetTypes(&tableDef)).
 		WithInheritedDefaults(tree.InheritedDefaults(&tableDef)).
+		WithInheritedTableDefault(tree.TableDefault{Charset: tableDef.DefaultCharset, Unsupported: tableDef.EnumUnsupportedDefault}).
 		WithInheritedChecks(tree.InheritedChecks(&tableDef)).
 		WithInheritedGenerated(tree.InheritedGenerated(&tableDef))
 	createOpts = createOpts.WithReplacementTable(rel.GetTableIdentity())

@@ -967,9 +967,17 @@ type CreateTable struct {
 	InheritedEnumSetTypes map[string]planpb.Type
 	// InheritedDefaults is populated only for internal schema reconstruction.
 	InheritedDefaults map[string]*planpb.Default
+	// A non-nil default carries persisted metadata, including the legacy zero value.
+	InheritedTableDefault *TableDefault
 	// Bound expressions for internal schema reconstruction.
 	InheritedChecks    map[string]InheritedSchemaExpr
 	InheritedGenerated map[string]InheritedSchemaExpr
+}
+
+// TableDefault carries the persisted table-wide charset and collation metadata.
+type TableDefault struct {
+	Charset     uint32
+	Unsupported *planpb.EnumUnsupportedDefault
 }
 
 // InheritedSchemaExpr retains the source order used by its bound column references.
@@ -2733,6 +2741,10 @@ func (node *CheckIndex) Format(ctx *FmtCtx) {
 
 // Use the parser's lexical decision only while it matches the current name.
 func (ctx *FmtCtx) writeCheckConstraintName(name, bareName string) {
+	if ctx.legacyCheckConstraintNames {
+		ctx.WriteString(name)
+		return
+	}
 	if name == bareName {
 		ctx.WriteIdentifier(Identifier(name))
 		return

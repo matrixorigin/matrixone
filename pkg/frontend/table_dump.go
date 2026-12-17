@@ -331,7 +331,7 @@ func tableSchemaHash(def *plan.TableDef) (string, error) {
 		create.Table.ExplicitSchema = false
 		create.Table.SchemaName = ""
 		create.Table.ObjectName = "__table_dump_target__"
-		normalized := tree.String(create, dialect.MYSQL)
+		normalized := tree.StringWithOpts(create, dialect.MYSQL, tree.WithLegacyCheckConstraintNames())
 		sum := sha256.Sum256([]byte(normalized))
 		return hex.EncodeToString(sum[:]), nil
 	}

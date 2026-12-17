@@ -1004,14 +1004,13 @@ func buildCreateTable(
 			stmtLike.IfNotExists = stmt.IfNotExists
 			stmtLike.InheritedEnumSetTypes = tree.InheritedEnumSetTypes(tableDef)
 			stmtLike.InheritedDefaults = tree.InheritedDefaults(tableDef)
+			stmtLike.InheritedTableDefault = &tree.TableDefault{Charset: tableDef.DefaultCharset, Unsupported: tableDef.EnumUnsupportedDefault}
 			stmtLike.InheritedChecks = tree.InheritedChecks(tableDef)
 			stmtLike.InheritedGenerated = tree.InheritedGenerated(tableDef)
 			p, err := buildCreateTable(ctx, stmtLike, nil, isPrepareStmt)
 			if err != nil {
 				return nil, err
 			}
-			p.GetDdl().GetCreateTable().TableDef.DefaultCharset = tableDef.DefaultCharset
-			p.GetDdl().GetCreateTable().TableDef.EnumUnsupportedDefault = plan.CloneEnumUnsupportedDefault(tableDef.EnumUnsupportedDefault)
 			// ConstructCreateTableSQL above rebuilds each index from its flat
 			// options only (session_vars is not an index option), so re-attach the
 			// source's algo_params.session_vars onto the clone — otherwise the
@@ -1026,9 +1025,17 @@ func buildCreateTable(
 		return nil, moerr.NewInternalError(ctx.GetContext(), "rewrite for create table like failed")
 	}
 
-	defaultCharset, unsupportedDefault, defaultErr := enumTableDefault(ctx, stmt.Options)
-	if defaultErr != nil {
-		return nil, defaultErr
+	var defaultCharset uint32
+	var unsupportedDefault *plan.EnumUnsupportedDefault
+	if inherited := stmt.InheritedTableDefault; inherited != nil {
+		defaultCharset = inherited.Charset
+		unsupportedDefault = plan.CloneEnumUnsupportedDefault(inherited.Unsupported)
+	} else {
+		var err error
+		defaultCharset, unsupportedDefault, err = enumTableDefault(ctx, stmt.Options)
+		if err != nil {
+			return nil, err
+		}
 	}
 	createTable := &plan.CreateTable{
 		IfNotExists: stmt.IfNotExists,

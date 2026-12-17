@@ -304,7 +304,7 @@ func TestBuildCreateTableCheckConstraints(t *testing.T) {
 		require.Len(t, def.Checks, 1)
 		require.NotNil(t, def.Checks[0].Check)
 		require.Empty(t, def.EnforcedChecks())
-		require.Contains(t, constructCheckDefs(def)[0], " NOT ENFORCED")
+		require.Contains(t, constructCheckDefs(def, false)[0], " NOT ENFORCED")
 		_, err = build("create table t(a int, check (missing > 0) not enforced)", false)
 		require.Error(t, err)
 	})
