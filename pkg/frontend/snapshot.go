@@ -163,6 +163,7 @@ var (
 		icebergsql.TablePublishJobs:     systemCatalogRestoreCopy,
 		icebergsql.TableOrphanFiles:     systemCatalogRestoreCopy,
 		icebergsql.TableMaintenanceJobs: systemCatalogRestoreCopy,
+		catalog.HiveCatalogs:            systemCatalogRestoreCopy,
 		sqlmongodb.TableConnections:     systemCatalogRestoreCopy,
 
 		"mo_sessions":       systemCatalogRestoreSkip,
