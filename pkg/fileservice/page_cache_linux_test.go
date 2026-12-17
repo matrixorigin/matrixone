@@ -20,10 +20,12 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sys/unix"
 )
 
 // stallPageCacheAdvice makes the page-cache advice for the bytes [offset, offset+length) of
@@ -123,4 +125,88 @@ func TestQueuedPageCacheAdviceHoldsNoFile(t *testing.T) {
 		require.False(t, strings.HasPrefix(target, queued), "queued advice holds %s", target)
 	}
 	release()
+}
+
+// adviceRecord is a page-cache advice given: the file's path and inode.
+type adviceRecord struct {
+	path string
+	ino  uint64
+}
+
+// recordPageCacheAdvice reports each page-cache advice given on the returned channel.
+func recordPageCacheAdvice(t *testing.T) chan adviceRecord {
+	given := make(chan adviceRecord, 1024)
+	prev := pageCacheAdvise.Load()
+	record := func(fd int, off, n int64) {
+		path, _ := os.Readlink(fmt.Sprintf("/proc/self/fd/%d", fd))
+		var st unix.Stat_t
+		_ = unix.Fstat(fd, &st)
+		select {
+		case given <- adviceRecord{path: path, ino: st.Ino}:
+		default:
+		}
+		(*prev)(fd, off, n)
+	}
+	pageCacheAdvise.Store(&record)
+	t.Cleanup(func() { pageCacheAdvise.Store(prev) })
+	return given
+}
+
+// waitAdvice waits for an advice ok accepts.
+func waitAdvice(t *testing.T, given chan adviceRecord, ok func(adviceRecord) bool, msg string) {
+	deadline := time.After(diskCacheLifecycleTestTimeout)
+	for {
+		select {
+		case a := <-given:
+			if ok(a) {
+				return
+			}
+		case <-deadline:
+			t.Fatal(msg)
+		}
+	}
+}
+
+// A write of S3FS to disk object storage gives the advice for the object it publishes.
+func TestDiskObjectWriteGivesPageCacheAdvice(t *testing.T) {
+	ctx := context.Background()
+	bucket := t.TempDir()
+	fs, err := NewS3FS(ctx, ObjectStorageArguments{Name: "s3", Endpoint: "disk", Bucket: bucket},
+		DisabledCacheConfig, nil, false, false)
+	require.NoError(t, err)
+	t.Cleanup(func() { fs.Close(ctx) })
+	given := recordPageCacheAdvice(t)
+	require.NoError(t, fs.Write(ctx, IOVector{FilePath: "written", Entries: []IOEntry{{Size: 4096, Data: make([]byte, 4096)}}}))
+	waitAdvice(t, given, func(a adviceRecord) bool {
+		return strings.HasPrefix(a.path, bucket+string(os.PathSeparator)) && filepath.Base(a.path) == "written"
+	}, "the write gives no page-cache advice for the object it publishes")
+}
+
+// Advice queued for a file whose path is replaced before it is given is not given to the
+// file that replaced it.
+func TestQueuedPageCacheAdviceSkipsReplacedFile(t *testing.T) {
+	dir := t.TempDir()
+	blocking, path, replacement := filepath.Join(dir, "blocking"), filepath.Join(dir, "file"), filepath.Join(dir, "replacement")
+	for _, p := range []string{blocking, path, replacement} {
+		require.NoError(t, os.WriteFile(p, make([]byte, 4096), 0644))
+	}
+	entered, release := stallPageCacheAdvice(t, dir, 0, 0)
+	fadviseDontNeedPath(blocking, 0, 0)
+	select {
+	case <-entered:
+	case <-time.After(diskCacheLifecycleTestTimeout):
+		t.Fatal("the advice was not given")
+	}
+	fadviseDontNeedPath(path, 0, 0)
+	info, err := os.Stat(replacement)
+	require.NoError(t, err)
+	replaced := info.Sys().(*syscall.Stat_t).Ino
+	require.NoError(t, os.Rename(replacement, path))
+	given := recordPageCacheAdvice(t)
+	release()
+	fadviseDontNeedPath(blocking, 0, 0)
+	waitAdvice(t, given, func(a adviceRecord) bool {
+		require.NotEqual(t, replaced, a.ino, "the advice is given to the file that replaced %s", path)
+		return a.path == blocking
+	}, "the advice queued after it was not given")
 }

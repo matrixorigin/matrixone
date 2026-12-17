@@ -249,11 +249,7 @@ func (d *diskObjectStorage) Write(ctx context.Context, key string, r io.Reader, 
 	if err != nil {
 		return err
 	}
-	if err := d.publish(ctx, key, tempPath); err != nil {
-		return err
-	}
-	fadviseDontNeedPath(filepath.Join(d.path, key), 0, 0)
-	return nil
+	return d.publish(ctx, key, tempPath)
 }
 
 // stage writes the bytes of r, sizeHint when set, into a durable temporary file of d and
@@ -326,11 +322,16 @@ func (d *diskObjectStorage) publish(ctx context.Context, key, tempPath string) (
 	}
 	if exclusiveWrite(ctx) {
 		owned = false
-		return publishExclusive(tempPath, path, key)
+		if err := publishExclusive(tempPath, path, key); err != nil {
+			return err
+		}
+		fadviseDontNeedPath(path, 0, 0)
+		return nil
 	}
 	if err := os.Rename(tempPath, path); err != nil {
 		return err
 	}
 	owned = false
+	fadviseDontNeedPath(path, 0, 0)
 	return nil
 }
