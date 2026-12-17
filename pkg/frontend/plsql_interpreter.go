@@ -692,7 +692,7 @@ func (interpreter *Interpreter) interpret(stmt tree.Statement) (SpStatus, error)
 		return SpOk, nil
 	case *tree.SetVar:
 		interpreter.resetProcedureDiagnostics()
-		if back, ok := interpreter.bh.(*backExec); ok && back.backSes != nil && back.backSes.procedureReadOnly {
+		if back, ok := unwrapBackgroundExec(interpreter.bh).(*backExec); ok && back.backSes != nil && back.backSes.procedureReadOnly {
 			walk := readOnlyAST{ses: back.backSes, db: back.backSes.GetDatabaseName()}
 			if walk.statementHasWriteEffects(st) {
 				return SpNotOk, moerr.NewCantExecuteInReadOnlyTransaction(interpreter.ctx)
@@ -704,7 +704,7 @@ func (interpreter *Interpreter) interpret(stmt tree.Statement) (SpStatus, error)
 					return SpNotOk, err
 				}
 			}
-			if back, ok := interpreter.bh.(*backExec); ok {
+			if back, ok := unwrapBackgroundExec(interpreter.bh).(*backExec); ok && back.backSes != nil {
 				if err := back.backSes.GetTxnHandler().checkNextTransactionAccessMode(interpreter.ctx); err != nil {
 					return SpNotOk, err
 				}
@@ -718,7 +718,7 @@ func (interpreter *Interpreter) interpret(stmt tree.Statement) (SpStatus, error)
 				continue
 			}
 			if first < i {
-				if status, err := interpreter.executeSQL(tree.NewSetVar(st.Assignments[first:i])); err != nil {
+				if status, err := interpreter.executeSetVarAssignments(st.Assignments[first:i]); err != nil {
 					return status, err
 				}
 			}
@@ -736,13 +736,36 @@ func (interpreter *Interpreter) interpret(stmt tree.Statement) (SpStatus, error)
 			}
 		}
 		if first < len(st.Assignments) {
-			return interpreter.executeSQL(tree.NewSetVar(st.Assignments[first:]))
+			return interpreter.executeSetVarAssignments(st.Assignments[first:])
 		}
 	default: // normal sql. Since we don't support SELECT INTO for now, we don't have to worry about updating variables
 		if !isDiagnosticsStatement(stmt) {
 			interpreter.resetProcedureDiagnostics()
 		}
 		return interpreter.executeSQL(st)
+	}
+	return SpOk, nil
+}
+
+func (interpreter *Interpreter) executeSetVarAssignments(assignments []*tree.VarAssignmentExpr) (SpStatus, error) {
+	if _, ok := unwrapBackgroundExec(interpreter.bh).(*backExec); ok {
+		return interpreter.executeSQL(tree.NewSetVar(assignments))
+	}
+	for _, assign := range assignments {
+		if assign.System || assign.SetNames || assign.ExplicitSession || assign.TxnScope != tree.TransactionScopeSession {
+			return interpreter.executeSQL(tree.NewSetVar(assignments))
+		}
+	}
+	for _, assign := range assignments {
+		value, err := interpreter.GetSimpleExprValueWithSpVar(assign.Value)
+		if err != nil {
+			return SpNotOk, err
+		}
+		setSQL := "set @" + assign.Name + " = " + interpreter.GetExprString(assign.Value)
+		if err = interpreter.ses.SetUserDefinedVar(assign.Name, value, setSQL); err != nil {
+			return SpNotOk, err
+		}
+		interpreter.setAffectedRows(0)
 	}
 	return SpOk, nil
 }
