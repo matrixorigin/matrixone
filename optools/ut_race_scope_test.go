@@ -14,7 +14,10 @@
 
 package optools
 
-import "testing"
+import (
+	"testing"
+	"time"
+)
 
 // The pooled embedded wave runs each root exactly once: a racy root from the
 // package's race binary, every other root from the binary built without
@@ -267,5 +270,45 @@ done
 `
 	if out, err := scheduleHarness(t, script); err != nil {
 		t.Fatalf("embed race jobs: %v\n%s", err, out)
+	}
+}
+
+// race_rotation_args turns UT_RACE_ROTATION and its seed into racyroots
+// flags, and a scheduled run defaults to every embedded root under -race.
+func TestRaceRotationArgs(t *testing.T) {
+	t.Parallel()
+	script := `unset UT_EMBEDDED_RACE_SCOPE
+[[ -z "${SCOPE_OVERRIDE:-}" ]] || UT_EMBEDDED_RACE_SCOPE=$SCOPE_OVERRIDE
+source ./run_ut.sh UT
+function logger() { printf '%s %s\n' "$1" "$2" >> "$CASE_DIR/messages"; }
+got=$(race_rotation_args | tr '\n' ' ') || exit 90
+[[ "$got" == "$WANT" ]] || { printf 'got %q want %q\n' "$got" "$WANT" >&2; exit 91; }
+[[ -z "$WARN" ]] || grep -q "$WARN" "$CASE_DIR/messages" || exit 92
+[[ "$UT_EMBEDDED_RACE_SCOPE" == "$SCOPE" ]] || { printf 'scope %s want %s\n' "$UT_EMBEDDED_RACE_SCOPE" "$SCOPE" >&2; exit 93; }
+`
+	today := time.Now().UTC().Format("2006-01-02")
+	for _, tc := range []struct {
+		name string
+		env  []string
+	}{
+		{"default", []string{"UT_RACE_ROTATION_SEED=abc123", "WANT=-rotate 4 -seed abc123 ", "SCOPE=racy"}},
+		{"explicit", []string{"UT_RACE_ROTATION=7", "UT_RACE_ROTATION_SEED=s", "WANT=-rotate 7 -seed s ", "SCOPE=racy"}},
+		{"off", []string{"UT_RACE_ROTATION=0", "WANT=", "SCOPE=racy"}},
+		// The harness checkout is not a repository: fall back to the date.
+		{"no-commit", []string{"WANT=-rotate 4 -seed " + today + " ", "SCOPE=racy"}},
+		{"bad-mod", []string{"UT_RACE_ROTATION=x", "UT_RACE_ROTATION_SEED=s", "WANT=-rotate 1 -seed s ", "WARN=UT_RACE_ROTATION must be", "SCOPE=racy"}},
+		{"bad-seed", []string{"UT_RACE_ROTATION_SEED=a b", "WANT=-rotate 1 -seed all ", "WARN=UT_RACE_ROTATION_SEED must be", "SCOPE=racy"}},
+		{"nightly", []string{"GITHUB_EVENT_NAME=schedule", "UT_RACE_ROTATION_SEED=s", "WANT=-rotate 4 -seed s ", "SCOPE=all"}},
+		{"nightly-dispatch", []string{"GITHUB_EVENT_NAME=workflow_dispatch", "UT_RACE_ROTATION_SEED=s", "WANT=-rotate 4 -seed s ", "SCOPE=all"}},
+		{"nightly-override", []string{"GITHUB_EVENT_NAME=schedule", "SCOPE_OVERRIDE=racy", "UT_RACE_ROTATION_SEED=s", "WANT=-rotate 4 -seed s ", "SCOPE=racy"}},
+		{"pull-request", []string{"GITHUB_EVENT_NAME=pull_request_target", "UT_RACE_ROTATION_SEED=s", "WANT=-rotate 4 -seed s ", "SCOPE=racy"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			env := append([]string{"GITHUB_EVENT_NAME=", "WARN="}, tc.env...)
+			if out, err := scheduleHarness(t, script, env...); err != nil {
+				t.Fatalf("%v\n%s", err, out)
+			}
+		})
 	}
 }

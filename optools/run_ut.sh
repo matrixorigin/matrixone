@@ -107,8 +107,21 @@ UT_EMBEDDED_POOL_GOGC=${UT_EMBEDDED_POOL_GOGC:-"50"}
 # only roots whose own test code runs work concurrently (optools/racyroots)
 # use the race binary; every other root drives a cluster through SQL one
 # statement at a time and runs from a binary built without -race, at about a
-# seventh of the CPU. "all" runs every root under -race.
-UT_EMBEDDED_RACE_SCOPE=${UT_EMBEDDED_RACE_SCOPE:-"racy"}
+# seventh of the CPU. "all" runs every root under -race, and is the default
+# for a scheduled or manually dispatched GitHub Actions run: the nightly
+# full-race UT (.github/workflows/ut-race-nightly.yaml). PR runs use "racy".
+if [[ "${GITHUB_EVENT_NAME:-}" == schedule || "${GITHUB_EVENT_NAME:-}" == workflow_dispatch ]]; then
+    UT_EMBEDDED_RACE_SCOPE=${UT_EMBEDDED_RACE_SCOPE:-"all"}
+else
+    UT_EMBEDDED_RACE_SCOPE=${UT_EMBEDDED_RACE_SCOPE:-"racy"}
+fi
+# The classifier cannot see concurrency inside the server or in test hooks
+# the server calls, so with "racy" a further 1/UT_RACE_ROTATION of the other
+# roots also runs under -race, picked by UT_RACE_ROTATION_SEED (default: the
+# commit under test). Each commit checks a different, reproducible share;
+# 0 turns rotation off and 1 selects every root.
+UT_RACE_ROTATION=${UT_RACE_ROTATION:-"4"}
+UT_RACE_ROTATION_SEED=${UT_RACE_ROTATION_SEED:-}
 # The cost profile is measured under -race. Divide a job that runs without
 # -race by this factor when ordering the pool (pkg/tests/dml: 3.3x wall time).
 UT_NORACE_COST_DIVISOR=${UT_NORACE_COST_DIVISOR:-"3"}
@@ -3257,9 +3270,35 @@ function order_pooled_jobs_by_cost(){
 }
 
 # Print DIR<TAB>ROOT for every root in the given package directories that
-# needs the race detector. Tests replace this function.
+# needs the race detector, plus this run's rotation share of the others.
+# Tests replace this function.
 function list_racy_test_roots(){
-    (cd "${BUILD_WKSP}" && go run ${GO_MODULE_MODE} ./optools/racyroots "$@")
+    local -a rotation=()
+    rotation=($(race_rotation_args)) || return 1
+    (cd "${BUILD_WKSP}" && go run ${GO_MODULE_MODE} ./optools/racyroots ${rotation[@]+"${rotation[@]}"} "$@")
+}
+
+# Print the racyroots rotation flags, or nothing when rotation is off. A
+# missing seed falls back to the commit under test, then to the UTC date.
+function race_rotation_args(){
+    local mod=${UT_RACE_ROTATION} seed=${UT_RACE_ROTATION_SEED}
+    if ! [[ "${mod}" =~ ^[0-9]+$ ]]; then
+        logger "WRN" "UT_RACE_ROTATION must be a non-negative integer, got '${mod}'; use 1 (every root under -race)" >&2
+        mod=1
+    fi
+    mod=$((10#${mod}))
+    (( mod > 0 )) || return 0
+    if [[ -z "${seed}" ]]; then
+        seed=$(git -C "${BUILD_WKSP}" rev-parse HEAD 2>/dev/null) || seed=""
+        [[ -n "${seed}" ]] || seed=$(date -u +%F)
+    fi
+    if ! [[ "${seed}" =~ ^[[:alnum:]._-]+$ ]]; then
+        logger "WRN" "UT_RACE_ROTATION_SEED must be alphanumeric, got '${seed}'; use every root under -race" >&2
+        mod=1
+        seed=all
+    fi
+    logger "INF" "race rotation 1/${mod} with seed ${seed}" >&2
+    printf -- '-rotate\n%s\n-seed\n%s\n' "${mod}" "${seed}"
 }
 
 # Run the sequential roots of the pooled embedded jobs without -race. The
@@ -3962,7 +4001,7 @@ function run_tests(){
     echo "#  EMBEDDED PREBUILD: $UT_PREBUILD_EMBEDDED"
     echo "#  EMBEDDED BATCHES: $UT_EMBEDDED_BATCHES"
     echo "#  EMBEDDED PACKAGE PARALLEL: $UT_EMBEDDED_PACKAGE_PARALLEL"
-    echo "#  EMBEDDED RACE SCOPE: $UT_EMBEDDED_RACE_SCOPE (no-race cost divisor $UT_NORACE_COST_DIVISOR)"
+    echo "#  EMBEDDED RACE SCOPE: $UT_EMBEDDED_RACE_SCOPE (rotation 1/$UT_RACE_ROTATION, no-race cost divisor $UT_NORACE_COST_DIVISOR)"
     echo "#  PLAN OVERLAP:    $UT_OVERLAP_PLAN"
     echo "#  LIGHT OVERLAP:   $UT_OVERLAP_LIGHT (parallel $UT_OVERLAP_LIGHT_PARALLEL)"
     echo "#  HELPER TERM GRACE: $UT_HELPER_TERM_GRACE_TICKS ticks"

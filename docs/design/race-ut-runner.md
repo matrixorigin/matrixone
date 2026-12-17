@@ -191,6 +191,24 @@ A failed build without `-race`, a classifier failure or
 `UT_EMBEDDED_RACE_SCOPE=all` keeps every root under `-race`. Packages outside
 the embedded-cluster wave always run under `-race`.
 
+The classifier sees only the test's own code. Concurrency in the server
+(parallel scopes, flush, merge, logtail, multiple CNs) or in hooks the server
+calls back into the test is invisible to it, and every embedded root runs a
+multi-goroutine cluster. Two mechanisms keep every root under the race
+detector regularly:
+
+- **Rotation.** With `UT_RACE_ROTATION=N` (default 4) the classifier also
+  lists a sequential root when an FNV-1a hash of the seed, the root's
+  module-relative package directory and its name is 0 modulo N. The seed is
+  `UT_RACE_ROTATION_SEED`, by default the commit under test (the UTC date
+  outside a repository), so each commit checks a different share and a rerun of
+  the same commit checks the same roots. `0` turns rotation off; `1` selects
+  every root. At N=4 a PR run's embedded wave costs about 52% of a full race
+  run, against about 37% without rotation.
+- **Nightly full race.** [ut-race-nightly](../../.github/workflows/ut-race-nightly.yaml)
+  runs the UT suite on main every day. For `schedule` and `workflow_dispatch`
+  events `UT_EMBEDDED_RACE_SCOPE` defaults to `all`.
+
 ## Native preparation and temporary linking
 
 Make owns its CGo prerequisite. Its invocation-local prepared indication is

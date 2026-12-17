@@ -27,7 +27,14 @@
 // cluster under test always runs goroutines. A "ut:race" line in a root's doc
 // comment forces it into the set.
 //
-// Usage: racyroots [-module path] DIR...
+// The classification misses concurrency that lives in the server or in test
+// hooks the server calls, so with -rotate N every other root is also listed
+// when a hash of the seed, its module-relative directory and its name is 0
+// modulo N. A seed per commit puts a different, reproducible 1/N of the
+// sequential roots under -race on every run; a full run (the UT runner's
+// UT_EMBEDDED_RACE_SCOPE=all) covers them all.
+//
+// Usage: racyroots [-module path] [-rotate N -seed S] DIR...
 // Output: DIR<TAB>ROOT for every racy root, sorted.
 package main
 
@@ -39,6 +46,7 @@ import (
 	"go/build/constraint"
 	"go/parser"
 	"go/token"
+	"hash/fnv"
 	"os"
 	"path/filepath"
 	"sort"
@@ -64,7 +72,11 @@ type funcRef struct {
 type pkgFuncs map[string][]funcRef
 
 type classifier struct {
-	module  string
+	module string
+	// rotate > 0 also selects the sequential roots that rotationPick picks
+	// for seed.
+	rotate  int
+	seed    string
 	root    string // module root directory
 	fset    *token.FileSet
 	helpers map[string]pkgFuncs // import path -> non-test functions
@@ -78,12 +90,14 @@ type classifier struct {
 func main() {
 	module := flag.String("module", "", "module path (default: read from the nearest go.mod)")
 	verbose := flag.Bool("v", false, "print every root with the reason it needs -race, or \"-\"")
+	rotate := flag.Int("rotate", 0, "also select about 1/N of the sequential roots, picked by -seed (0: none)")
+	seed := flag.String("seed", "", "rotation seed, such as the commit under test")
 	flag.Parse()
-	if flag.NArg() == 0 {
-		fmt.Fprintln(os.Stderr, "usage: racyroots [-module path] DIR...")
+	if flag.NArg() == 0 || *rotate < 0 {
+		fmt.Fprintln(os.Stderr, "usage: racyroots [-module path] [-rotate N -seed S] DIR...")
 		os.Exit(2)
 	}
-	lines, err := run(*module, *verbose, flag.Args())
+	lines, err := run(*module, *verbose, flag.Args(), rotation{*rotate, *seed})
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "racyroots:", err)
 		os.Exit(1)
@@ -98,9 +112,17 @@ func main() {
 	}
 }
 
-func run(module string, verbose bool, dirs []string) ([]string, error) {
+// rotation selects 1/mod of the sequential roots by seed; mod 0 selects none.
+type rotation struct {
+	mod  int
+	seed string
+}
+
+func run(module string, verbose bool, dirs []string, rot rotation) ([]string, error) {
 	c := &classifier{
 		module:  module,
+		rotate:  rot.mod,
+		seed:    rot.seed,
 		fset:    token.NewFileSet(),
 		helpers: map[string]pkgFuncs{},
 		racy:    map[*ast.FuncDecl]string{},
@@ -235,6 +257,10 @@ func (c *classifier) classify(dir string) ([]rootClass, error) {
 	if err != nil {
 		return nil, err
 	}
+	rel, err := c.relDir(dir)
+	if err != nil {
+		return nil, err
+	}
 	classes := make([]rootClass, 0, len(roots))
 	for _, root := range roots {
 		c.visited = map[*ast.FuncDecl]bool{}
@@ -245,12 +271,40 @@ func (c *classifier) classify(dir string) ([]rootClass, error) {
 		case root.raceTagged:
 			reason = "race build constraint"
 		}
+		if reason == "" && rotationPick(c.rotate, c.seed, rel, root.decl.Name.Name) {
+			reason = fmt.Sprintf("rotation 1/%d", c.rotate)
+		}
 		if reason == "" {
 			reason = "-"
 		}
 		classes = append(classes, rootClass{root.decl.Name.Name, reason})
 	}
 	return classes, nil
+}
+
+// relDir returns dir relative to the module root with forward slashes, so a
+// root's rotation does not depend on where the checkout lives.
+func (c *classifier) relDir(dir string) (string, error) {
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return "", err
+	}
+	rel, err := filepath.Rel(c.root, abs)
+	if err != nil {
+		return "", err
+	}
+	return filepath.ToSlash(rel), nil
+}
+
+// rotationPick reports whether the root name in the module-relative package
+// directory rel is in this seed's 1/mod share of the sequential roots.
+func rotationPick(mod int, seed, rel, name string) bool {
+	if mod <= 0 {
+		return false
+	}
+	h := fnv.New64a()
+	h.Write([]byte(seed + "\x00" + rel + "\x00" + name))
+	return h.Sum64()%uint64(mod) == 0
 }
 
 // hasDirective accepts "// ut:race" and "//ut:race". CommentGroup.Text

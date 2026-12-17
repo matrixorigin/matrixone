@@ -1,0 +1,30 @@
+name: UT nightly full race
+
+# Pull requests run the embedded-cluster UT roots that only drive SQL one
+# statement at a time without -race, except a rotating share of them
+# (optools/run_ut.sh, UT_RACE_ROTATION). This run puts every root of main
+# under -race once a day: run_ut.sh defaults UT_EMBEDDED_RACE_SCOPE to "all"
+# for schedule and workflow_dispatch events.
+
+on:
+  schedule:
+    # 17:00 UTC, 01:00 Asia/Shanghai: clear of the daily image build and robot.
+    - cron: '0 17 * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  ut-full-race:
+    name: UT full race
+    if: github.repository == 'matrixorigin/matrixone'
+    uses: matrixorigin/CI/.github/workflows/ci.yaml@main
+    with:
+      ut_parallel: 8
+      ut_sharded: false
+    secrets: inherit
