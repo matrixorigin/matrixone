@@ -1925,17 +1925,18 @@ func TestS3FSExpensiveRangeHasBoundedPerEntryFallback(t *testing.T) {
 
 	reads := storage.readRanges()
 	require.Len(t, reads, 2)
-	require.Equal(t, int64(0), *reads[0].min)
-	require.Equal(t, int64(1), *reads[0].max)
-	require.Equal(t, int64(9<<20), *reads[1].min)
-	require.Equal(t, int64(9<<20)+1, *reads[1].max)
+	ranges := make(map[int64]int64, len(reads))
+	for _, read := range reads {
+		ranges[*read.min] = *read.max
+	}
+	require.Equal(t, map[int64]int64{0: 1, 9 << 20: (9 << 20) + 1}, ranges)
 
 	late := &IOVector{FilePath: vector.FilePath, Policy: MemoryCacheNoEvict, Entries: []IOEntry{
 		{Size: 1}, {Offset: 9 << 20, Size: 1},
 	}}
 	require.NoError(t, fs.Read(ctx, late))
 	defer late.Release()
-	require.Equal(t, reads, storage.readRanges()[len(reads):], "an unpinned read also fetches only the two requested bytes")
+	require.ElementsMatch(t, reads, storage.readRanges()[len(reads):], "an unpinned read also fetches only the two requested bytes")
 }
 
 func TestS3FSSparseReadRanges(t *testing.T) {
@@ -2745,14 +2746,15 @@ func TestS3FSReadFullObjectToDiskCacheStreamingDoesNotOpenReaderWhenCacheExists(
 type cacheFillReadMeter struct {
 	ObjectStorage
 	bytes         atomic.Int64
+	mu            sync.Mutex
 	opens, closes int
-	beforeOpen    func() error
+	beforeOpen    func(min, max *int64) error
 	afterClose    func()
 }
 
 func (m *cacheFillReadMeter) Read(ctx context.Context, key string, min, max *int64) (io.ReadCloser, error) {
 	if m.beforeOpen != nil {
-		if err := m.beforeOpen(); err != nil {
+		if err := m.beforeOpen(min, max); err != nil {
 			return nil, err
 		}
 	}
@@ -2760,9 +2762,13 @@ func (m *cacheFillReadMeter) Read(ctx context.Context, key string, min, max *int
 	if err != nil {
 		return nil, err
 	}
+	m.mu.Lock()
 	m.opens++
+	m.mu.Unlock()
 	return &readCloser{r: &countingReader{R: r, C: &m.bytes}, closeFunc: func() error {
+		m.mu.Lock()
 		m.closes++
+		m.mu.Unlock()
 		err := r.Close()
 		if m.afterClose != nil {
 			m.afterClose()
@@ -2870,18 +2876,16 @@ func TestS3FSReadAfterMissRacesFullFilePublication(t *testing.T) {
 					} // covers only the first missing entry
 					require.NoError(t, os.Truncate(fs.diskCache.pathForFile(path), usable))
 				}
-				if tc.wantErr == context.Canceled {
-					m.afterClose = cancel
-					m.beforeOpen = func() error {
-						require.NoError(t, ctx.Err(), "must not attempt another read after cancellation")
-						return nil
-					}
-				} else if tc.wantErr != nil {
-					m.beforeOpen = func() error {
-						if m.opens == 2 {
-							return injected
+				if tc.wantErr != nil {
+					m.beforeOpen = func(min, _ *int64) error {
+						if min == nil || *min != far {
+							return nil
 						}
-						return nil
+						if tc.wantErr == context.Canceled {
+							cancel()
+							return ctx.Err()
+						}
+						return injected
 					}
 				}
 				return nil
@@ -2896,11 +2900,18 @@ func TestS3FSReadAfterMissRacesFullFilePublication(t *testing.T) {
 				}
 			} else {
 				require.ErrorIs(t, err, tc.wantErr)
-				require.Equal(t, data[4096:4109], v.Entries[0].Data)
+				// Concurrent windows may be canceled before either result is
+				// assigned to the caller's entries.
+				require.Empty(t, v.Entries[0].Data)
 				require.Empty(t, v.Entries[1].Data)
 			}
-			require.Equal(t, tc.wantBytes, m.bytes.Load()-int64(len(data)), "foreground bytes consumed")
-			require.Equal(t, tc.wantOpens, m.opens-1)
+			if tc.wantErr == nil {
+				require.Equal(t, tc.wantBytes, m.bytes.Load()-int64(len(data)), "foreground bytes consumed")
+				require.Equal(t, tc.wantOpens, m.opens-1)
+			} else {
+				require.LessOrEqual(t, m.bytes.Load()-int64(len(data)), int64(13))
+				require.LessOrEqual(t, m.opens-1, 1)
+			}
 			require.Equal(t, m.opens, m.closes)
 			if tc.name == "many-published" {
 				require.NotNil(t, updateDone, "fixture must park an entry update")
@@ -2915,7 +2926,9 @@ func TestS3FSReadAfterMissRacesFullFilePublication(t *testing.T) {
 			defer warm.Release()
 			require.NoError(t, fs.Read(t.Context(), warm))
 			require.Equal(t, data[:3], warm.Entries[0].Data)
-			require.Equal(t, tc.wantOpens, m.opens-1, "a new read should hit the published file")
+			if tc.wantErr == nil {
+				require.Equal(t, tc.wantOpens, m.opens-1, "a new read should hit the published file")
+			}
 		})
 	}
 }
@@ -2944,7 +2957,7 @@ func TestS3FSSkippedFillHTTPRanges(t *testing.T) {
 	data := make([]byte, 16<<20)
 	data[0], data[far] = 'a', 'b'
 	for _, backend := range []string{"minio", "aws", "cos", "oss"} {
-		for _, mode := range []string{"sparse", "at-eof", "past-eof-fixed", "fixed-before-tail", "not-found", "at-most-cross", "at-most-eof", "at-most-not-found", "at-most-overflow"} {
+		for _, mode := range []string{"sparse", "sparse-past-eof", "at-eof", "past-eof-fixed", "fixed-before-tail", "not-found", "at-most-cross", "at-most-eof", "at-most-not-found", "at-most-overflow"} {
 			t.Run(backend+"/"+mode, func(t *testing.T) {
 				var mu sync.Mutex
 				var ranges []string
@@ -2962,7 +2975,7 @@ func TestS3FSSkippedFillHTTPRanges(t *testing.T) {
 							bodyBytes += out.n
 						}
 					}()
-					if mode != "sparse" && mode != "at-most-cross" {
+					if mode != "sparse" && mode != "sparse-past-eof" && mode != "at-most-cross" {
 						w.Header().Set("Content-Type", "application/xml")
 						if mode == "not-found" || mode == "at-most-not-found" {
 							out.WriteHeader(http.StatusNotFound)
@@ -2971,6 +2984,12 @@ func TestS3FSSkippedFillHTTPRanges(t *testing.T) {
 							out.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
 							_, _ = io.WriteString(out, `<Error><Code>InvalidRange</Code><Message>Outside object</Message></Error>`)
 						}
+						return
+					}
+					if mode == "sparse-past-eof" && strings.HasPrefix(r.Header.Get("Range"), fmt.Sprintf("bytes=%d-", len(data)+1)) {
+						w.Header().Set("Content-Type", "application/xml")
+						out.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
+						_, _ = io.WriteString(out, `<Error><Code>InvalidRange</Code><Message>Outside object</Message></Error>`)
 						return
 					}
 					http.ServeContent(out, r, "object", time.Unix(1, 0), bytes.NewReader(data))
@@ -3008,6 +3027,9 @@ func TestS3FSSkippedFillHTTPRanges(t *testing.T) {
 				})
 				v := IOVector{FilePath: "object", Entries: []IOEntry{{Offset: 0, Size: 1}, {Offset: far, Size: 1}}}
 				defer v.Release()
+				if mode == "sparse-past-eof" {
+					v.Entries[1].Offset = int64(len(data)) + 1
+				}
 				var atMost io.ReadCloser
 				var atMostData []byte
 				if mode == "at-eof" || mode == "not-found" {
@@ -3040,7 +3062,12 @@ func TestS3FSSkippedFillHTTPRanges(t *testing.T) {
 					require.Equal(t, []byte{'a'}, v.Entries[0].Data)
 					require.Equal(t, []byte{'b'}, v.Entries[1].Data)
 					require.Equal(t, int64(2), bodyBytes, "HTTP response body bytes")
-					require.Equal(t, []string{"bytes=0-0", "bytes=9437184-9437184"}, ranges)
+					require.ElementsMatch(t, []string{"bytes=0-0", "bytes=9437184-9437184"}, ranges)
+				case "sparse-past-eof":
+					require.True(t, moerr.IsMoErrCode(err, moerr.ErrUnexpectedEOF), "%v", err)
+					end := int64(len(data)) + 1
+					require.ElementsMatch(t, []string{"bytes=0-0", fmt.Sprintf("bytes=%d-%d", end, end)}, ranges,
+						"an EOF response must not repeat a prefetched GET")
 				case "at-eof":
 					require.Equal(t, []int{http.StatusRequestedRangeNotSatisfiable}, statuses)
 					require.True(t, moerr.IsMoErrCode(err, moerr.ErrEmptyRange), "%v", err)

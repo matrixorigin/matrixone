@@ -293,9 +293,10 @@ func (s *service) Lock(
 	bind := l.getBind()
 	current := s.tableGroups.get(bind.Group, bind.Table)
 	if !sameLockTableForTxn(current, l) {
+		err := s.bindChangeError(txn, bind, current)
 		txn.Unlock()
 		s.bindChangeMu.RUnlock()
-		return pb.Result{}, ErrLockTableBindChanged
+		return pb.Result{}, err
 	}
 	if txn.fenceReplacedLockTableLocked(bind, l, s.logger) {
 		txn.Unlock()
@@ -326,8 +327,32 @@ func (s *service) Lock(
 			result = pb.Result{}
 			err = e
 		}
+	} else if err == ErrLockTableBindChanged && bind.ServiceID != s.serviceID {
+		err = s.bindChangeError(txn, bind, s.tableGroups.get(bind.Group, bind.Table))
 	}
 	return result, err
+}
+
+// Allocator invalidation can bump the version without publishing a new owner.
+func hasNewLockOwner(old, next pb.LockTable) bool {
+	return next.Valid && next.ServiceID != "" && next.ServiceID != old.ServiceID
+}
+
+// A request that never started or was definitively rejected has no remaining
+// intent. Held locks, uncertain delivery and sibling attempts retain theirs.
+func (s *service) bindChangeError(txn *activeTxn, old pb.LockTable, current lockTable) error {
+	if txn.isFenced() {
+		return moerr.NewLockTableBindChangedForFencedTxnNoCtx()
+	}
+	if old.ServiceID == s.serviceID || current == nil || !hasNewLockOwner(old, current.getBind()) {
+		return ErrLockTableBindChanged
+	}
+	if h := txn.lockHolders[old.Group]; h != nil {
+		if _, pending := h.tableBindIntents[old.Table]; pending {
+			return ErrLockTableBindChanged
+		}
+	}
+	return ErrLockTableOwnerChanged
 }
 
 // applyLockWaitTimeoutCeiling bounds missing or oversized wait budgets and
@@ -1504,6 +1529,12 @@ func (s *service) handleBindChangedFromAllocator(
 	allocator allocatorState,
 	requestAllocator allocatorState,
 ) error {
+	// The allocator epoch can stay constant across multiple owner changes.
+	// A delayed reply must not roll back the request's binding, even if its
+	// cached table was evicted while the request was in flight.
+	if oldBind.AllocatorID != "" && oldBind.AllocatorID == newBind.AllocatorID && newBind.Version < oldBind.Version {
+		return ErrLockTableBindChanged
+	}
 	if !s.beginLockTablePublication() {
 		return ErrLockTableBindChanged
 	}

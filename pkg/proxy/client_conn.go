@@ -21,7 +21,7 @@ import (
 	"fmt"
 	"io"
 	"net"
-	"strconv"
+	"net/netip"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -63,6 +63,8 @@ func (c *clientInfo) parse(full string) error {
 	}
 	c.labelInfo.Tenant = Tenant(tenant.GetTenant())
 	c.username = tenant.GetUser()
+	c.role = tenant.GetDefaultRole()
+	c.userInput = userPart
 
 	// For label part.
 	if len(labelPart) > 0 {
@@ -289,11 +291,18 @@ func newClientConn(
 	options ...clientConnOption,
 ) (ClientConn, error) {
 	var originIP net.IP
-	var port int
-	host, portStr, err := net.SplitHostPort(conn.RemoteAddress())
+	var originAddr string
+	var originScopeless bool
+	var port uint16
+	addrPort, err := netip.ParseAddrPort(conn.RemoteAddress())
 	if err == nil {
-		originIP = net.ParseIP(host)
-		port, _ = strconv.Atoi(portStr)
+		addr := addrPort.Addr()
+		originAddr = addr.String()
+		originIP = net.IP(addr.WithZone("").AsSlice())
+		port = addrPort.Port()
+		// A link-local IPv6 address without an interface cannot safely
+		// distinguish cache origins on different links.
+		originScopeless = addr.Is6() && !addr.Is4In6() && addr.IsLinkLocalUnicast() && addr.Zone() == ""
 	}
 	c := &clientConn{
 		ctx:            ctx,
@@ -305,8 +314,10 @@ func newClientConn(
 		router:         router,
 		tun:            tun,
 		clientInfo: clientInfo{
-			originIP:   originIP,
-			originPort: uint16(port),
+			originIP:        originIP,
+			originAddr:      originAddr,
+			originScopeless: originScopeless,
+			originPort:      port,
 		},
 		ipNetList: ipNetList,
 		// set the connection timeout value.
@@ -884,7 +895,7 @@ func (c *clientConn) handleQuitEventInternal(ctx context.Context, waitClientPipe
 		}
 		// c2s is terminal and s2c is paused, so no pipe from the originating
 		// generation can issue a command or consume a reset response after Push.
-		if !c.connCache.Push(pauseCtx, c.clientInfo.hash, c.sc, silentPending) {
+		if !c.connCache.Push(pauseCtx, c.clientInfo.hash, c.sc, silentPending, c.clientInfo) {
 			discardBackend()
 		} else {
 			c.quit.cached = true
@@ -1028,26 +1039,17 @@ func (c *clientConn) connectToBackendContext(
 		if _, pluginMode := c.router.(*pluginRouter); pluginMode {
 			goto skipConnCache
 		}
-		if contextual, ok := c.connCache.(contextConnCache); ok {
-			cacheCtx, cancel := context.WithTimeoutCause(ctx, defaultTransferTimeout, nil)
-			sc = contextual.PopContext(
-				cacheCtx,
-				c.clientInfo.hash,
-				c.connID,
-				c.mysqlProto.GetSalt(),
-				c.mysqlProto.GetAuthResponse(),
-				c.clientInfo,
-			)
-			cancel()
-		} else {
-			sc = c.connCache.Pop(
-				c.clientInfo.hash,
-				c.connID,
-				c.mysqlProto.GetSalt(),
-				c.mysqlProto.GetAuthResponse(),
-				c.clientInfo,
-			)
-		}
+		c.clientInfo.database = c.mysqlProto.GetDatabaseName()
+		cacheCtx, cancel := context.WithTimeout(ctx, defaultTransferTimeout)
+		sc = c.connCache.Pop(
+			cacheCtx,
+			c.clientInfo.hash,
+			c.connID,
+			c.mysqlProto.GetSalt(),
+			c.mysqlProto.GetAuthResponse(),
+			c.clientInfo,
+		)
+		cancel()
 		if sc != nil {
 			// Pop transfers the physical backend, but serverConn and connManager
 			// still name its terminal originating tunnel. Move both owners to this
@@ -1138,7 +1140,7 @@ skipConnCache:
 
 		// Update the internal connection.
 		cn.internalConn = containIP(c.ipNetList, c.clientInfo.originIP)
-		cn.clientAddr = fmt.Sprintf("%s:%d", c.clientInfo.originIP.String(), c.clientInfo.originPort)
+		cn.clientAddr = c.clientInfo.clientAddress()
 
 		// After select a CN server, we try to connect to it. If connect
 		// fails, and it is a retryable error, we reselect another CN server.
@@ -1307,8 +1309,16 @@ func (c *clientConn) readPacketBefore(deadline time.Time) (*frontend.Packet, err
 			}
 			c.proxyHeaderReceived = true
 			if proxyAddr.SourceAddress != nil {
-				c.clientInfo.originIP = proxyAddr.SourceAddress
+				source := proxyAddr.SourceAddress
+				c.clientInfo.originIP = source
+				c.clientInfo.originAddr = source.String()
 				c.clientInfo.originPort = proxyAddr.SourcePort
+				c.clientInfo.originScopeless = false
+				if source.To4() == nil && source.IsLinkLocalUnicast() {
+					// PROXY v2 carries no zone; the accepted socket's zone
+					// describes the proxy-side link, not the original client.
+					c.clientInfo.originScopeless = true
+				}
 			}
 			continue
 		}

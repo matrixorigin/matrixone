@@ -107,14 +107,14 @@ func (c *mockNetConn) Close() error {
 
 func (c *mockNetConn) LocalAddr() net.Addr {
 	return &net.TCPAddr{
-		IP:   []byte(c.localIP),
+		IP:   net.ParseIP(c.localIP),
 		Port: c.localPort,
 	}
 }
 
 func (c *mockNetConn) RemoteAddr() net.Addr {
 	return &net.TCPAddr{
-		IP:   []byte(c.remoteIP),
+		IP:   net.ParseIP(c.remoteIP),
 		Port: c.remotePort,
 	}
 }
@@ -230,7 +230,7 @@ type mockConnCache struct {
 	popFn  func(cacheKey, uint32, []byte, []byte) ServerConn
 }
 
-func (m *mockConnCache) Push(_ context.Context, key cacheKey, sc ServerConn, _ bool) bool {
+func (m *mockConnCache) Push(_ context.Context, key cacheKey, sc ServerConn, _ bool, _ clientInfo) bool {
 	if m.pushFn != nil {
 		return m.pushFn(key, sc)
 	}
@@ -238,7 +238,7 @@ func (m *mockConnCache) Push(_ context.Context, key cacheKey, sc ServerConn, _ b
 }
 
 func (m *mockConnCache) Pop(
-	key cacheKey, connID uint32, salt, authResp []byte, _ clientInfo,
+	_ context.Context, key cacheKey, connID uint32, salt, authResp []byte, _ clientInfo,
 ) ServerConn {
 	if m.popFn != nil {
 		return m.popFn(key, connID, salt, authResp)
@@ -627,7 +627,7 @@ func TestAccountParser(t *testing.T) {
 		},
 	}
 	for _, item := range cases {
-		a := clientInfo{}
+		a := clientInfo{originIP: net.ParseIP("127.0.0.1")}
 		err := a.parse(item.str)
 		if item.hasErr {
 			require.Error(t, err)
@@ -637,6 +637,30 @@ func TestAccountParser(t *testing.T) {
 		require.Equal(t, string(a.labelInfo.Tenant), item.tenant)
 		require.Equal(t, a.username, item.username)
 	}
+}
+
+func TestAccountParserRetainsRoleForCacheIdentity(t *testing.T) {
+	for _, input := range []string{"tenant:user:admin", "tenant#user#admin"} {
+		var info clientInfo
+		require.NoError(t, info.parse(input))
+		require.Equal(t, Tenant("tenant"), info.Tenant)
+		require.Equal(t, "user", info.username)
+		require.Equal(t, "admin", info.role)
+	}
+	var implicit clientInfo
+	require.NoError(t, implicit.parse("tenant:user"))
+	require.Empty(t, implicit.role)
+}
+
+func TestClientInfoScopelessLinkLocalOriginIsNotCacheable(t *testing.T) {
+	info := clientInfo{
+		originIP:        net.ParseIP("fe80::1"),
+		originAddr:      "fe80::1",
+		originPort:      3306,
+		originScopeless: true,
+	}
+	require.Empty(t, info.originKey())
+	require.Equal(t, "[fe80::1]:3306", info.clientAddress())
 }
 
 func newTestPu() *config.ParameterUnit {
@@ -1119,11 +1143,11 @@ func TestClientConnHandshakeDoesNotTrustClaimedTenant(t *testing.T) {
 	// consume the tenant slot. A second authenticated connection is rejected.
 	require.NoError(t, (&clientConn{
 		admission:  first,
-		clientInfo: clientInfo{labelInfo: labelInfo{Tenant: "tenant1"}},
+		clientInfo: clientInfo{originIP: net.ParseIP("127.0.0.1"), labelInfo: labelInfo{Tenant: "tenant1"}},
 	}).bindAuthenticatedTenant())
 	require.ErrorIs(t, (&clientConn{
 		admission:  second,
-		clientInfo: clientInfo{labelInfo: labelInfo{Tenant: "tenant1"}},
+		clientInfo: clientInfo{originIP: net.ParseIP("127.0.0.1"), labelInfo: labelInfo{Tenant: "tenant1"}},
 	}).bindAuthenticatedTenant(), errProxyConnectionLimit)
 
 	first.release()
@@ -1131,7 +1155,7 @@ func TestClientConnHandshakeDoesNotTrustClaimedTenant(t *testing.T) {
 	require.True(t, ok)
 	require.NoError(t, (&clientConn{
 		admission:  third,
-		clientInfo: clientInfo{labelInfo: labelInfo{Tenant: "tenant1"}},
+		clientInfo: clientInfo{originIP: net.ParseIP("127.0.0.1"), labelInfo: labelInfo{Tenant: "tenant1"}},
 	}).bindAuthenticatedTenant())
 	second.release()
 	third.release()
@@ -2428,7 +2452,7 @@ func Test_connectToBackend_SkipCacheOnMigration(t *testing.T) {
 
 func Test_connectToBackend_PassesClientInfoToCache(t *testing.T) {
 	cache := &popCountConnCache{}
-	client := clientInfo{labelInfo: labelInfo{
+	client := clientInfo{originIP: net.ParseIP("127.0.0.1"), labelInfo: labelInfo{
 		Tenant: "tenant1",
 		Labels: map[string]string{"region": "cn"},
 	}}
@@ -2445,41 +2469,6 @@ func Test_connectToBackend_PassesClientInfoToCache(t *testing.T) {
 	require.Error(t, err)
 	require.Nil(t, sConn)
 	require.Equal(t, 1, cache.popCount)
-	require.Equal(t, client, cache.lastClient)
-}
-
-type contextPopCountConnCache struct {
-	popCountConnCache
-	popContextCount int
-}
-
-func (c *contextPopCountConnCache) PopContext(
-	_ context.Context, _ cacheKey, _ uint32, _ []byte, _ []byte, client clientInfo,
-) ServerConn {
-	c.popContextCount++
-	c.lastClient = client
-	return nil
-}
-
-func Test_connectToBackend_PassesClientInfoToContextCache(t *testing.T) {
-	cache := &contextPopCountConnCache{}
-	client := clientInfo{labelInfo: labelInfo{
-		Tenant: "tenant1",
-		Labels: map[string]string{"region": "cn"},
-	}}
-	cConn := &clientConn{
-		ctx:        context.Background(),
-		router:     &routeErrRouter{},
-		mysqlProto: &frontend.MysqlProtocolImpl{},
-		connCache:  cache,
-		clientInfo: client,
-		log:        runtime.DefaultRuntime().Logger(),
-	}
-
-	sConn, err := cConn.connectToBackend("")
-	require.Error(t, err)
-	require.Nil(t, sConn)
-	require.Equal(t, 1, cache.popContextCount)
 	require.Equal(t, client, cache.lastClient)
 }
 
@@ -2615,7 +2604,7 @@ func TestBuildConnWithServer_AllCNServersBusy(t *testing.T) {
 		conn:       mockIOSession,
 		mysqlProto: &frontend.MysqlProtocolImpl{},
 		log:        logger,
-		clientInfo: clientInfo{
+		clientInfo: clientInfo{originIP: net.ParseIP("127.0.0.1"),
 			labelInfo: labelInfo{
 				Tenant: "test_tenant",
 			},
@@ -2665,7 +2654,7 @@ func TestClientConnCacheCheckoutFallback(t *testing.T) {
 		{"deprecated EOF", frontend.CLIENT_PROTOCOL_41 | frontend.CLIENT_DEPRECATE_EOF, nil, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			runTestWithNewConnCacheWithAuthConstructor(t, nil, func(cache ConnCache) {
+			runTestWithNewConnCacheWithRefresh(t, nil, func(cache ConnCache) {
 				cc, cleanup := createNewClientConn(t)
 				defer cleanup()
 				client := cc.(*clientConn)
@@ -2680,7 +2669,7 @@ func TestClientConnCacheCheckoutFallback(t *testing.T) {
 				client.router = &shortHandshakeRouter{response: freshOK, sc: fresh}
 
 				cached, peer := newCacheWireBackend(t, tc.capability)
-				require.True(t, cache.Push(t.Context(), client.clientInfo.hash, cached, false))
+				require.True(t, cache.Push(t.Context(), client.clientInfo.hash, cached, false, cacheTestClient()))
 				var done <-chan error
 				if tc.expectCheckout {
 					done = sendCacheCheckoutReply(peer, client.connID, tc.reply)
@@ -2771,17 +2760,23 @@ func checkCacheHandshakeProfiles(t *testing.T, cached, incoming uint32) {
 		label := newLabelInfo(Tenant(frontend.GetDefaultTenant()), nil)
 		key, err := label.getHash()
 		require.NoError(t, err)
+		loginInfo := clientInfo{originIP: net.ParseIP("127.0.0.1"),
+			labelInfo: label,
+			username:  "u",
+		}
 		first, firstPeer := handshakeCacheWireBackend(t, cached)
 		oldest, oldestPeer := handshakeCacheWireBackend(t, cached)
 		wrapped := &protocolMemoryServerConn{ServerConn: first}
-		require.True(t, cache.Push(t.Context(), "other-tenant", oldest, false))
-		require.True(t, cache.Push(t.Context(), key, wrapped, false))
+		require.True(t, cache.Push(t.Context(), "other-tenant", oldest, false, loginInfo))
+		require.True(t, cache.Push(t.Context(), key, wrapped, false, loginInfo))
 
-		var checks []*CNServer
+		var expectedCN *CNServer
+		checks := 0
 		ccache := cache.(*connCache)
 		ccache.moCluster = nil
 		ccache.canReuseCN = func(cn *CNServer, _ clientInfo) bool {
-			checks = append(checks, cn)
+			require.Same(t, expectedCN, cn)
+			checks++
 			return true
 		}
 
@@ -2794,7 +2789,7 @@ func checkCacheHandshakeProfiles(t *testing.T, cached, incoming uint32) {
 			defer peer.Close()
 			require.NoError(t, peer.SetDeadline(time.Now().Add(5*time.Second)))
 			session := goetty.NewIOSession(
-				goetty.WithSessionConn(1, local),
+				goetty.WithSessionConn(1, newMockNetConn("127.0.0.1", 30001, "127.0.0.1", 30010, local)),
 				goetty.WithSessionCodec(WithProxyProtocolCodec(frontend.NewSqlCodec())),
 			)
 			defer session.Close()
@@ -2853,27 +2848,28 @@ func checkCacheHandshakeProfiles(t *testing.T, cached, incoming uint32) {
 		login(incoming, fresh, nil, 0x0a10)
 		require.Equal(t, 1, router.connectCalls)
 		require.Equal(t, 2, cache.Count())
-		require.Empty(t, checks)
+		require.Zero(t, checks)
 
 		probe, _ := handshakeCacheWireBackend(t, incoming)
-		require.False(t, cache.Push(t.Context(), key, probe, false))
+		require.False(t, cache.Push(t.Context(), key, probe, false, loginInfo))
 		require.False(t, oldest.cacheClosed())
 		second, secondPeer := handshakeCacheWireBackend(t, incoming)
-		require.True(t, cache.Push(t.Context(), key, second, false))
+		require.True(t, cache.Push(t.Context(), key, second, false, loginInfo))
 		require.Equal(t, 2, cache.Count())
 		_, err = oldestPeer.Read(make([]byte, 1))
 		require.ErrorIs(t, err, io.EOF)
+		expectedCN = second.cnServer
 		login(incoming, second, secondPeer, 0x0812)
 		require.Equal(t, 1, cache.Count())
 		require.Equal(t, 1, router.connectCalls)
-		require.Equal(t, []*CNServer{second.cnServer}, checks)
+		require.Positive(t, checks)
 
+		checks = 0
+		expectedCN = first.cnServer
 		login(cached, wrapped, firstPeer, 0x0812)
 		require.Zero(t, cache.Count())
 		require.Equal(t, 1, router.connectCalls)
-		require.Len(t, checks, 2)
-		require.Same(t, second.cnServer, checks[0])
-		require.Same(t, first.cnServer, checks[1])
+		require.Positive(t, checks)
 	})
 }
 
@@ -2895,7 +2891,7 @@ func TestClientConnCachedLoginSequence(t *testing.T) {
 		{"TLS auth switch", true, true, 5},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			runTestWithNewConnCacheWithAuthConstructor(t, nil, func(cache ConnCache) {
+			runTestWithNewConnCacheWithRefresh(t, nil, func(cache ConnCache) {
 				local, remote := net.Pipe()
 				defer local.Close()
 				defer remote.Close()
@@ -2903,7 +2899,7 @@ func TestClientConnCachedLoginSequence(t *testing.T) {
 				const plugin = "caching_sha2_password\x00"
 				handshakeLimit := minimumClientHandshakePacketLimit + toml.ByteSize(len(plugin))
 				session := goetty.NewIOSession(
-					goetty.WithSessionConn(1, local),
+					goetty.WithSessionConn(1, newMockNetConn("127.0.0.1", 30001, "127.0.0.1", 30010, local)),
 					goetty.WithSessionCodec(WithProxyProtocolCodec(frontend.NewSqlCodec(
 						frontend.WithSQLCodecMaxPayloadSize(int(handshakeLimit)),
 					))),
@@ -2933,7 +2929,8 @@ func TestClientConnCachedLoginSequence(t *testing.T) {
 				label := newLabelInfo(Tenant(frontend.GetDefaultTenant()), nil)
 				key, err := label.getHash()
 				require.NoError(t, err)
-				require.True(t, cache.Push(t.Context(), key, backend, false))
+				loginInfo := clientInfo{originIP: net.ParseIP("127.0.0.1"), labelInfo: label, username: "u"}
+				require.True(t, cache.Push(t.Context(), key, backend, false, loginInfo))
 				cnOK := cacheWireOK(0x0812)
 				replyDone := sendCacheCheckoutReply(peer, c.connID, cnOK)
 

@@ -388,6 +388,7 @@ func (m *MemCache) reserveCacheData(ctx context.Context, bytes int) *memoryCache
 	}
 
 	want := int64(bytes)
+	retried := false
 	for {
 		capacity := m.cache.Capacity()
 		if m.dataCache.Reserve(want, capacity) {
@@ -414,6 +415,10 @@ func (m *MemCache) reserveCacheData(ctx context.Context, bytes int) *memoryCache
 		if target < 0 {
 			return nil
 		}
+		if retried {
+			perfcounter.ScanReads(ctx).Add(perfcounter.EvictionRetryCount, 1)
+		}
+		retried = true
 		if m.dataCache.EvictToIfReachable(withoutEventLogger(ctx), target) > target {
 			return nil
 		}
@@ -564,6 +569,9 @@ func (m *MemCache) readValues(ctx context.Context, vector *IOVector, cacheOnly b
 		return err
 	}
 
+	// Time the lookup loop once per vector, starting at the first eligible key.
+	var reads *perfcounter.ScanReadStats
+	var started time.Time
 	for i := range vector.Entries {
 		entry := &vector.Entries[i]
 		if entry.done {
@@ -572,6 +580,10 @@ func (m *MemCache) readValues(ctx context.Context, vector *IOVector, cacheOnly b
 		key, eligible := vector.cacheKey(path, i, cacheOnly)
 		if !eligible {
 			continue
+		}
+		if numRead == 0 {
+			reads = perfcounter.ScanReads(ctx)
+			started = reads.Start()
 		}
 		bs, ok := m.cache.Get(ctx, key)
 		numRead++
@@ -583,6 +595,7 @@ func (m *MemCache) readValues(ctx context.Context, vector *IOVector, cacheOnly b
 			numHit++
 		}
 	}
+	reads.End(perfcounter.MemoryCacheReadNS, started)
 	return nil
 }
 
