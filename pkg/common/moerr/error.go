@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"runtime"
 	"strings"
 	"sync/atomic"
 
@@ -1053,6 +1054,22 @@ func DowncastError(e error) *Error {
 	}
 	return newError(Context(), ErrInternal, "downcast error failed: %v", e)
 
+}
+
+// ConvertPanic converts a recovered panic value to the error the panicking
+// code reported. An accessor without an error result panics with the error
+// it would have returned, a pool rejection for one; that error is returned
+// unchanged, so callers classify it (errors.Is, a capacity check) as if it
+// had been returned. A runtime fault, a *Error or any other value is
+// converted by ConvertPanicError. Only the panic value itself is inspected:
+// a returned error may wrap a *Error and must still keep its identity.
+func ConvertPanic(ctx context.Context, v any) error {
+	switch e := v.(type) {
+	case runtime.Error, *Error:
+	case error:
+		return e
+	}
+	return ConvertPanicError(ctx, v)
 }
 
 // ConvertPanicError converts a runtime panic to internal error.

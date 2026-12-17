@@ -747,7 +747,7 @@ func (group *Group) buildOneBatch(proc *process.Process, bat *batch.Batch) (bool
 			for {
 				err = nil
 				if group.ctr.hr.IsEmpty() {
-					err = group.ctr.buildHashTable(proc.Ctx, 0)
+					err = group.ctr.buildInputHashTable(proc.Ctx, group.OpAnalyzer)
 					if err == nil {
 						hashBytesBefore = group.ctr.hr.Hash.Size()
 					}
@@ -1053,6 +1053,37 @@ func observeHashGrowth(stats *process.OperatorStats, prefix string, before, afte
 	stats.AddExtraStat(prefix+"GrowthBatches", 1)
 	stats.AddExtraStat(prefix+"GrowthBytes", after-before)
 	stats.SetMaxExtraStat(prefix+"MaxBytes", after)
+}
+
+// Only input builds can spill a resident prefix and retry the unpublished
+// chunk. Reload has a separate repartition policy and must make progress.
+func (ctr *container) buildInputHashTable(ctx context.Context, analyzer process.Analyzer) error {
+	if err := ctr.buildHashTable(ctx, 0); err != nil {
+		return err
+	}
+	if !ctr.autoSpill || ctr.allocationAccount == nil {
+		return nil
+	}
+	h, ok := ctr.hr.Hash.(interface {
+		SetResizeAdmission(hashtable.ResizeAdmission)
+	})
+	if !ok {
+		return nil
+	}
+	h.SetResizeAdmission(func(plan hashtable.ResizePlan) (hashtable.ResizeReservation, error) {
+		// The old cells are already in memUsed. A replacement needs the
+		// entire new table alongside them; segmented growth only appends.
+		// Refresh the share on actual resizes, not on each input chunk.
+		if !ctr.canSpill() {
+			return nil, nil
+		}
+		spill, err := ctr.needAdaptiveSpillForGrowth(analyzer, plan.AdditionalBytes)
+		if spill {
+			return nil, mpool.ErrAllocationAccountCapacity
+		}
+		return nil, err
+	})
+	return nil
 }
 
 func (ctr *container) buildHashTable(ctx context.Context, preAllocated uint64) error {

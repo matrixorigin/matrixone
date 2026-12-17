@@ -1390,6 +1390,11 @@ func Test_DMLOperatorSerializationRoundtrip(t *testing.T) {
 		require.Equal(t, "idx", restoredOp.IndexSearchScan.GetIndex().GetIndexName())
 		require.Equal(t, uint64(8), restoredOp.IndexSearchScan.GetCandidateLimit().GetLit().GetU64Val())
 		require.Equal(t, 19, restoredOp.TxnOffset)
+
+		// A membership is built and delivered on the CN that builds it only.
+		op.MembershipSpec = &planpb.RuntimeFilterSpec{Tag: 3, UseMembershipFilter: true, MustApply: true}
+		_, _, err = convertToPipelineInstruction(op, proc, ctx, 1)
+		require.ErrorContains(t, err, "must execute on the CN that builds it")
 	})
 
 	t.Run("TableFunction_Limit", func(t *testing.T) {

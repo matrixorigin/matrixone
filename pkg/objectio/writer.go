@@ -315,6 +315,33 @@ func (w *objectWriterV1) GetObjectStats(opts ...ObjectStatsOptions) (copied Obje
 	return copied
 }
 
+func (w *objectWriterV1) sortKeyColumnIndex(idx DataMetaType, colmetaLen int) (int, bool) {
+	if w.sortKeySeqnum == math.MaxUint16 || colmetaLen == 0 {
+		return 0, false
+	}
+	var seqs []uint16
+	if len(w.blocks[idx]) > 0 && w.blocks[idx][0].seqnums != nil {
+		seqs = w.blocks[idx][0].seqnums.Seqs
+	} else if w.seqnums != nil {
+		seqs = w.seqnums.Seqs
+	}
+	if len(seqs) > 0 {
+		for i, seq := range seqs {
+			if seq == w.sortKeySeqnum {
+				if i < colmetaLen {
+					return i, true
+				}
+				return 0, false
+			}
+		}
+		return 0, false
+	}
+	if int(w.sortKeySeqnum) < colmetaLen {
+		return int(w.sortKeySeqnum), true
+	}
+	return 0, false
+}
+
 func describeObjectHelper(w *objectWriterV1, colmeta []ColumnMeta, idx DataMetaType) ObjectStats {
 	ss := NewObjectStats()
 	SetObjectStatsObjectName(ss, w.name)
@@ -322,8 +349,8 @@ func describeObjectHelper(w *objectWriterV1, colmeta []ColumnMeta, idx DataMetaT
 	SetObjectStatsRowCnt(ss, w.totalRow)
 	SetObjectStatsBlkCnt(ss, uint32(len(w.blocks[idx])))
 
-	if len(colmeta) > int(w.sortKeySeqnum) {
-		SetObjectStatsSortKeyZoneMap(ss, colmeta[w.sortKeySeqnum].rawZoneMap())
+	if sortKeyIdx, ok := w.sortKeyColumnIndex(idx, len(colmeta)); ok {
+		SetObjectStatsSortKeyZoneMap(ss, colmeta[sortKeyIdx].rawZoneMap())
 	}
 	SetObjectStatsSize(ss, w.size)
 	SetObjectStatsOriginSize(ss, w.originSize)
@@ -595,7 +622,7 @@ func (w *objectWriterV1) prepareZoneMapArea(blocks []blockData, blockCount uint3
 	zoneMapAreaIndex.SetBlockCount(blockCount)
 	zoneMapAreaStart := uint32(zoneMapAreaIndex.Length())
 	for i, block := range blocks {
-		n := uint32(block.meta.GetMetaColumnCount() * ZoneMapSize)
+		n := uint32(block.meta.GetMetaColumnCount()) * ZoneMapSize
 		zoneMapAreaIndex.SetBlockMetaPos(uint32(i), zoneMapAreaStart, n)
 		zoneMapAreaStart += n
 	}

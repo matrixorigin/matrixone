@@ -789,6 +789,8 @@ func init() {
 		"mstype":                   MSTYPE,
 		"mfinalfunc":               MFINALFUNC,
 		"minitcond":                MINITCOND,
+		"initfunc":                 INITFUNC,
+		"nextfunc":                 NEXTFUNC,
 		"sample":                   SAMPLE,
 		"percent":                  PERCENT,
 		"master":                   MASTER,
