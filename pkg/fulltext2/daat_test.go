@@ -926,16 +926,24 @@ func TestDAATAllocationDoesNotScaleWithSegment(t *testing.T) {
 				daat := func(idx *Index) uint64 {
 					return measure(func() ([]Result, error) { return idx.SearchBoolean(q, BM25, k, nil) }, tc.hits)
 				}
-				dense := func(idx *Index) uint64 {
+				dense := func(idx *Index, pooled bool) uint64 {
 					return measure(func() ([]Result, error) {
+						if !pooled {
+							// an empty pool makes the dense arrays a fresh allocation
+							denseScratchPool = sync.Pool{New: func() any { return new(denseScratch) }}
+						}
 						return idx.segments[0].searchBooleanFull(q, BM25, k, nil, idx.newGlobalStats())
 					}, tc.hits)
 				}
 				smallDAAT, largeDAAT := daat(small), daat(large)
-				smallDense, largeDense := dense(small), dense(large)
-				t.Logf("k=%d, DAAT %d → %d B/op, dense %d → %d B/op", k, smallDAAT, largeDAAT, smallDense, largeDense)
+				smallDense, largeDense := dense(small, true), dense(large, true)
+				smallFresh, largeFresh := dense(small, false), dense(large, false)
+				t.Logf("k=%d, DAAT %d → %d B/op, dense %d → %d B/op, dense unpooled %d → %d B/op",
+					k, smallDAAT, largeDAAT, smallDense, largeDense, smallFresh, largeFresh)
 				require.LessOrEqual(t, largeDAAT, smallDAAT+2048)
-				require.Greater(t, largeDense, smallDense+4*(65536-1024)-4096)
+				require.LessOrEqual(t, largeDense, smallDense+2048)
+				// control: the measurement sees the dense arrays when they are not reused
+				require.Greater(t, largeFresh, smallFresh+4*(65536-1024)-4096)
 			}
 		})
 	}
