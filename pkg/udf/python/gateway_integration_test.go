@@ -442,11 +442,16 @@ func TestGatewayCloseCancelsAnInFlightExchange(t *testing.T) {
 import time
 
 def add(ctx, value):
-    pathlib.Path(%q).write_text(str(__import__("os").getpid()))
+    marker = pathlib.Path(%q)
+    pending = marker.with_suffix(".tmp")
+    pending.write_text(str(__import__("os").getpid()))
+    pending.replace(marker)
     while True:
         time.sleep(1)
 `, marker)
 
+	const requestTimeout = 30 * time.Second
+	const closeTimeout = 5 * time.Second
 	gateway, err := NewGateway(ClientConfig{
 		Enabled:              true,
 		AllowUnisolated:      true,
@@ -454,14 +459,18 @@ def add(ctx, value):
 		MaxBatchBytes:        1 << 20,
 		MaxBatchRows:         1,
 		MaxActiveInvocations: 1,
-		RequestTimeout:       30 * time.Second,
+		RequestTimeout:       requestTimeout,
 		MaxTerminalEntries:   32,
 		MaxTerminalBytes:     1 << 20,
 		TerminalRecordTTL:    time.Minute,
 	})
 	require.NoError(t, err)
+	closeStarted := false
 	defer func() {
-		_ = gateway.Close()
+		// A timed-out Close may still own the gateway lock.
+		if !closeStarted {
+			_ = gateway.Close()
+		}
 		stopRealWorker(worker)
 	}()
 
@@ -475,20 +484,66 @@ def add(ctx, value):
 		AccountID: 1, StatementID: "gateway-close", GroupID: testGroupID("gateway-close-group"),
 		GroupEpoch: 1, InvocationID: "gateway-close-invocation", LeaseEpoch: 1,
 	})
+	// Reserve the full Close assertion window before Execute can time out.
+	requestBy := time.Now().Add(requestTimeout)
+	deadline := time.NewTimer(requestTimeout - closeTimeout)
+	defer deadline.Stop()
+	exchangeCtx, cancelExchange := context.WithCancel(t.Context())
+	defer cancelExchange()
 	done := make(chan error, 1)
 	go func() {
-		done <- gateway.Execute(context.Background(), invocation, result, mp)
+		done <- gateway.Execute(exchangeCtx, invocation, result, mp)
 	}()
 
-	require.Eventually(t, func() bool {
-		_, statErr := os.Stat(marker)
-		return statErr == nil
-	}, 5*time.Second, 10*time.Millisecond, "handler did not reach the cancellation barrier")
-	require.NoError(t, gateway.Close())
+	// Allow cold Python imports within the invocation's budget. An early
+	// transport failure must surface here, before testing Close latency.
+	started := time.NewTicker(10 * time.Millisecond)
+	defer started.Stop()
+waitForHandler:
+	for {
+		select {
+		case err := <-done:
+			t.Fatalf("exchange ended before handler startup: %v", err)
+		case <-deadline.C:
+			t.Fatal("handler did not reach the cancellation barrier within the request timeout")
+		case <-started.C:
+			if _, err := os.Stat(marker); err == nil {
+				break waitForHandler
+			} else if !os.IsNotExist(err) {
+				t.Fatal(err)
+			}
+		}
+	}
+	// A ready marker and an already-ended exchange can be observed in the
+	// same poll. Do not count an earlier failure as a cancellation by Close.
 	select {
 	case err := <-done:
+		t.Fatalf("exchange ended before Gateway.Close: %v", err)
+	default:
+	}
+
+	// Close itself can block. Both it and Execute must finish inside one
+	// window that ends before the request could expire on its own.
+	closeBy := time.Now().Add(closeTimeout)
+	require.True(t, closeBy.Before(requestBy), "handler startup left no time to verify cancellation")
+	shutdown := time.NewTimer(time.Until(closeBy))
+	defer shutdown.Stop()
+	closed := make(chan error, 1)
+	closeStarted = true
+	go func() { closed <- gateway.Close() }()
+	select {
+	case err := <-closed:
+		require.NoError(t, err)
+	case <-shutdown.C:
+		t.Fatal("Gateway.Close did not return within the shutdown budget")
+	}
+	select {
+	case err := <-done:
+		require.True(t, time.Now().Before(closeBy), "exchange exceeded the shutdown budget")
 		require.Error(t, err, "closing the Gateway must not report a successful in-flight invocation")
-	case <-time.After(5 * time.Second):
+		class, _ := classifyStatusError(err)
+		require.NotEqual(t, udf.RuntimeStatusTimeout, class, "exchange timed out instead of being canceled: %v", err)
+	case <-shutdown.C:
 		t.Fatal("Gateway.Close did not cancel the in-flight exchange")
 	}
 	pidBytes, err := os.ReadFile(marker)
