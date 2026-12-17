@@ -206,7 +206,11 @@ func TestSubscriptionDiagnosticsReleaseStateLock(t *testing.T) {
 				}
 			case "unsubscribe cleanup", "unsubscribe action":
 				message = "logtail.consumer.set.table.unsubscribe"
-				c.subscribed.m[diagnosticCold] = &subEntry{dbID: diagnosticDB, state: Subscribed}
+				state := Subscribed
+				if scenario == "unsubscribe action" {
+					state = Unsubscribing
+				}
+				c.subscribed.m[diagnosticCold] = &subEntry{dbID: diagnosticDB, state: state}
 				c.eng.GetOrCreateLatestPart(t.Context(), 0, diagnosticDB, diagnosticCold)
 				c.eng.globalStats.mu.statsInfoMap = map[statsinfo.StatsInfoKey]*statsinfo.StatsInfo{{DatabaseID: diagnosticDB, TableID: diagnosticCold}: nil, {DatabaseID: diagnosticDB, TableID: diagnosticWarm}: nil}
 				action = func(ctx context.Context) error {
