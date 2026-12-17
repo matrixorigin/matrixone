@@ -17,6 +17,7 @@ package frontend
 import (
 	"context"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/util/trace/impl/motrace/statistic"
@@ -663,7 +664,15 @@ func execInFrontend(ses *Session, execCtx *ExecCtx) (stats statistic.StatsArray,
 	case *tree.SetConnectionID:
 		ses.EnterFPrint(FPSetConnectionID)
 		defer ses.ExitFPrint(FPSetConnectionID)
-		ses.SetConnectionID(st.ConnectionID)
+		routine := ses.getRoutine()
+		if routine == nil || !routine.consumeProxyCheckout() {
+			err = moerr.NewInvalidInputNoCtx(
+				"SET CONNECTION ID is only available for proxy connection management")
+			return
+		}
+		if err = ses.SetConnectionID(st.ConnectionID); err != nil {
+			return
+		}
 	case *tree.CreateCDC:
 		ses.EnterFPrint(FPCreateCDC)
 		defer ses.ExitFPrint(FPCreateCDC)

@@ -80,6 +80,11 @@ func (s *service) forwardLock(
 		if err := s.handleBindChangedFromAllocator("forward-lock", req.LockTable, *bind, allocator, requestAllocator); err != nil {
 			return pb.Result{}, err
 		}
+		// NewBind precedes coordinator lock admission. Only a published
+		// owner change qualifies for the SQL layer's one immediate retry.
+		if hasNewLockOwner(req.LockTable, *bind) {
+			return pb.Result{}, ErrLockTableOwnerChanged
+		}
 		return pb.Result{}, ErrLockTableBindChanged
 	}
 	if !resp.Lock.Result.LockedOn.Valid {

@@ -38,6 +38,9 @@ var (
 	ErrDeadlockCheckBusy = moerr.NewDeadlockCheckBusyNoCtx()
 	// ErrLockTableBindChanged lock table and lock service bind changed
 	ErrLockTableBindChanged = moerr.NewLockTableBindChangedNoCtx()
+	// ErrLockTableOwnerChanged signals a safe first retry on a new owner.
+	// Across RPC it remains an ordinary bind change (20702).
+	ErrLockTableOwnerChanged = moerr.NewLockTableBindChangedNoCtx()
 	// ErrLockTableNotFound lock table not found on remote lock service
 	ErrLockTableNotFound = moerr.NewLockTableNotFoundNoCtx()
 	// ErrLockConflict lock option conflict
@@ -295,6 +298,7 @@ type Server interface {
 
 // LockOptions options for lock
 type LockOptions struct {
+	shared *sharedOps // local proxy batch, never sent to the owner
 	pb.LockOptions
 	async                      bool
 	remoteLockOwnerWaitTimeout time.Duration

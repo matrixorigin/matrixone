@@ -265,7 +265,7 @@ func (w *waiter) wait(
 	// wait. Once a notifier has published notified, it owns completion and its
 	// channel value must be consumed even though ctx is already done.
 	if w.casStatus(blocking, completed, logger) {
-		return notifyValue{err: ctx.Err()}
+		return notifyValue{err: ctx.Err(), waitCanceled: true}
 	}
 	// Notification and cancellation raced; notification won the status claim.
 	w.beforeWaitNotificationReceiveFunc()
@@ -367,9 +367,10 @@ func (w *waiter) reset() {
 }
 
 type notifyValue struct {
-	err        error
-	ts         timestamp.Timestamp
-	defChanged bool
+	err          error
+	ts           timestamp.Timestamp
+	defChanged   bool
+	waitCanceled bool // local cancellation won the wait, no notification was consumed
 }
 
 func (v notifyValue) String() string {
