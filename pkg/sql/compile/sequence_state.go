@@ -93,7 +93,7 @@ func (c *Compile) arbitrateSequenceRetryAdmission(retryState *process.SequenceRe
 	if err := c.proc.GetQueryContextError(); err != nil {
 		return false, err
 	}
-	if retryState.Published() {
+	if retryState.ReplayBlocked() {
 		return false, nil
 	}
 	if id, terminal := retryState.TerminalIdentity(); terminal {

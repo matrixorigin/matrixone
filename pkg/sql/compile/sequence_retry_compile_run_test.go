@@ -397,6 +397,7 @@ type crSink struct {
 	// retained-output discard test (N1) models the frontend cursor's
 	// retained row set with it.
 	writeHook func()
+	writeErr  error
 	begins    int
 	writes    int
 	deadlines []time.Time
@@ -431,7 +432,7 @@ func (s *crSink) Write(_ uint64, bat *batch.Batch, _ *perfcounter.CounterSet) er
 	if hook != nil {
 		hook()
 	}
-	return nil
+	return s.writeErr
 }
 
 func (s *crSink) SealAttempt(uint64) error { return nil }
@@ -1405,4 +1406,28 @@ func TestCompileRunRetryDiscardOutputErrorPreventsReplay(t *testing.T) {
 	require.Equal(t, 1, hookCalls, "the transition invokes the discard exactly once")
 	require.False(t, genRebuilt, "no retried generation is built over surviving retained output")
 	require.Zero(t, writes, "no client output is emitted after the abandoned retry")
+}
+
+func TestCompileRunSequenceRetryCommittedSetval(t *testing.T) {
+	t.Run("contended sibling", func(t *testing.T) {
+		f := newCrFixture(t, "select setval('seqa', '60'), nextval('seqb')")
+		f.exec.failAlloc(crSeqB, 0)
+		require.ErrorContains(t, f.run(), "sequence testdb.seqb: allocation could not acquire")
+		require.Equal(t, int64(60), f.store.last[crSeqA])
+		require.Equal(t, 1, f.sink.begins)
+	})
+	t.Run("generic retry after concurrent advance", func(t *testing.T) {
+		f := newCrFixture(t, "select setval('seqa', '60')")
+		f.sink.writeHook = func() { f.store.advance(crSeqA, 61) }
+		f.sink.writeErr = moerr.NewTxnNeedRetryNoCtx()
+		// Inject the advance and retry only once so a replay would expose 60.
+		f.sink.beforeGen[1] = func() {
+			f.sink.writeHook = nil
+			f.sink.writeErr = nil
+		}
+		err := f.run()
+		require.Equal(t, int64(61), f.store.last[crSeqA])
+		require.ErrorContains(t, err, "cannot retry statement after committed SETVAL")
+		require.Equal(t, 1, f.sink.begins)
+	})
 }

@@ -763,6 +763,26 @@ func TestSequenceCallerLockBudgetSurvivesRCRefresh(t *testing.T) {
 	require.Empty(t, f.proc.GetSessionInfo().SeqRetry.ConsumePendings())
 }
 
+func TestSequenceGenerationChangeAfterCommittedSetval(t *testing.T) {
+	state := process.NewSequenceRetryState()
+	a := newSeqRouteFixture(t, 7, newSeqMetadataState(1, 1, 100, 1, 1, false, true))
+	a.expectCommittedRoute()
+	a.proc.GetSessionInfo().SeqRetry = state
+	_, err := setvalRow(a.proc, "60", false)
+	require.NoError(t, err)
+	require.False(t, state.Published())
+
+	b := newSeqRouteFixture(t, 8, newSeqMetadataState(3, 1, 100, 3, 1, false, true))
+	b.expectDifferentRelation(0)
+	expectTier2Envelope(b, true, false, txn.TxnIsolation_RC)
+	b.proc.GetSessionInfo().SeqRetry = state
+	b.proc.Base.IsFrontend = true
+	_, err = nextvalRow(b.proc)
+	require.Error(t, err)
+	require.False(t, moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetry), "%v", err)
+	require.Empty(t, state.ConsumePendings())
+}
+
 func TestSequenceGenerationChangeRequestsStatementRetry(t *testing.T) {
 	for _, route := range []string{"nextval", "setval", "expired"} {
 		t.Run(route, func(t *testing.T) {

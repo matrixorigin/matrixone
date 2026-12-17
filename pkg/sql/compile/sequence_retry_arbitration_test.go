@@ -177,6 +177,15 @@ func TestSequenceRetryArbitrationAdmissionProbesEveryNewIdentity(t *testing.T) {
 		"the tightest statement-deadline observation caps the single conjunctive window")
 }
 
+func TestSequenceRetryArbitrationSetvalAfterObservationDeclines(t *testing.T) {
+	proc := newTier2ArbitrationProc(t, true, false, txn.TxnIsolation_RC)
+	state := process.NewSequenceRetryState()
+	proc.GetSessionInfo().SeqRetry = state
+	state.SetPending(tier2WatchID, tier2Pending(time.Time{}))
+	state.MarkSetvalCommitted()
+	require.False(t, requireArbAdmission(t, &Compile{proc: proc}, state, state.ConsumePendings(), moerr.NewTxnNeedRetryNoCtx()))
+}
+
 // The publish-after-observation barrier oracle (G1/F1, deterministic
 // choreography; executed under -race in the ladder): the pre-filter recorded
 // a conversion while the flag was unset, then one batch entered the client

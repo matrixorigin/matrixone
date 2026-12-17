@@ -559,7 +559,7 @@ func seqAllocationExhaustedError(proc *process.Process, db, tblname string, caus
 // up local retries. The compiler rechecks admission after producers stop.
 func seqCanRetryStatement(proc *process.Process) bool {
 	retryState := proc.GetSequenceRetryState()
-	if retryState == nil || retryState.Published() {
+	if retryState == nil || retryState.ReplayBlocked() {
 		return false
 	}
 	if _, terminal := retryState.TerminalIdentity(); terminal {
@@ -1266,6 +1266,7 @@ func setvalAutonomous(tblname, setnum string, iscalled bool, db string, proc *pr
 	// contention on this identity (A1); an empty watch set retires the
 	// window (Z1).
 	if retryState := proc.GetSequenceRetryState(); retryState != nil {
+		retryState.MarkSetvalCommitted()
 		retryState.RemoveWatchByName(db, tblname)
 	}
 	setvalPublish(proc, wantRel, out, iscalled)

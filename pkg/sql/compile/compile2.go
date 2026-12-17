@@ -827,6 +827,10 @@ func (c *Compile) Run(_ uint64) (queryResult *util2.RunResult, err error) {
 					err = abortSinkAttempt(cause)
 					return nil, err
 				}
+			} else if retryState.SetvalCommitted() {
+				// A generic retry can also replay an autonomous assignment.
+				finishCurrentAttempt(false)
+				return nil, abortSinkAttempt(moerr.NewInternalErrorf(c.proc.Ctx, "cannot retry statement after committed SETVAL: %v", err))
 			}
 		}
 		if c.resultSink != nil {

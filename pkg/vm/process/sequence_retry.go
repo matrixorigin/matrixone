@@ -187,8 +187,9 @@ type watchEntry struct {
 // remote-rebuilt processes — is the design's default-deny: no conversion,
 // no arbitration.
 type SequenceRetryState struct {
-	published atomic.Bool
-	mu        sync.Mutex
+	published       atomic.Bool
+	setvalCommitted atomic.Bool
+	mu              sync.Mutex
 
 	deadline    time.Time
 	deadlineSet bool
@@ -242,6 +243,21 @@ func (st *SequenceRetryState) nowT() time.Time {
 		return st.now()
 	}
 	return time.Now()
+}
+
+// MarkSetvalCommitted prevents replay from overwriting another session's
+// advance. Statement rollback cannot undo an autonomous assignment.
+func (st *SequenceRetryState) MarkSetvalCommitted() {
+	st.setvalCommitted.Store(true)
+}
+
+func (st *SequenceRetryState) SetvalCommitted() bool {
+	return st.setvalCommitted.Load()
+}
+
+// ReplayBlocked is checked both before conversion and after producers join.
+func (st *SequenceRetryState) ReplayBlocked() bool {
+	return st.Published() || st.SetvalCommitted()
 }
 
 // MarkPublished records that the statement's first result batch entered the
