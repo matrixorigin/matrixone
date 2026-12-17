@@ -741,8 +741,8 @@ func TestRouteWithCNHealthChecker(t *testing.T) {
 	require.NotNil(t, cn)
 
 	// Trip cn1 and cn2; cn3 must always be the one returned.
-	ru.health.reportFailure("cn1", "cn1-addr")
-	ru.health.reportFailure("cn2", "cn2-addr")
+	ru.health.fail("cn1")
+	ru.health.fail("cn2")
 	for i := 0; i < 10; i++ {
 		cn, err = ru.Route(context.TODO(), "", ci, nil)
 		require.NoError(t, err)
@@ -752,7 +752,7 @@ func TestRouteWithCNHealthChecker(t *testing.T) {
 
 	// Trip cn3 as well: every candidate is now in active cooldown, so the
 	// router fast-fails with the busy error instead of "no available CN".
-	ru.health.reportFailure("cn3", "cn3-addr")
+	ru.health.fail("cn3")
 	cn, err = ru.Route(context.TODO(), "", ci, nil)
 	require.Nil(t, cn)
 	require.True(t, moerr.IsMoErrCode(err, moerr.ErrAllCNServersBusy),
@@ -766,7 +766,7 @@ func TestRouteWithCNHealthChecker(t *testing.T) {
 	require.NotNil(t, cn)
 
 	// A successful connect on that probe restores the CN to healthy.
-	ru.health.reportSuccess(cn.uuid, cn.addr)
+	ru.health.reportSuccess(cn)
 	require.Equal(t, 2, ru.health.unhealthyCount())
 }
 
@@ -798,9 +798,9 @@ func TestCanReuseCachedCNRequiresCurrentRouteEligibility(t *testing.T) {
 	require.True(t, ru.CanReuseCachedCN(nil, commonClient))
 	require.True(t, ru.CanReuseCachedCN(cn, commonClient))
 	ru.health = newCNHealthChecker(withCNHealthFailThreshold(1))
-	ru.health.reportFailure(cn.uuid, "cn1-addr")
+	ru.health.fail(cn.uuid)
 	require.False(t, ru.CanReuseCachedCN(cn, commonClient), "unhealthy CN must not receive cached sessions")
-	ru.health.reportSuccess(cn.uuid, "cn1-addr")
+	ru.health.ok(cn.uuid)
 	require.True(t, ru.CanReuseCachedCN(cn, commonClient))
 
 	// The CN kept the same UUID, but its labels no longer match this login.
