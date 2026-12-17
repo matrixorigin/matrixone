@@ -2541,7 +2541,7 @@ func TestIndependentDeepNotExistsPrepare(t *testing.T) {
 	deps, parameterTypes, err := ResetPreparePlanWithParameters(ctx, result, &tree.ParameterRange{First: 1, Count: 4})
 	require.NoError(t, err)
 	require.Len(t, parameterTypes, 4)
-	var tables []string
+	tables := make([]string, 0, len(deps))
 	for _, dep := range deps {
 		tables = append(tables, dep.ObjName)
 	}
