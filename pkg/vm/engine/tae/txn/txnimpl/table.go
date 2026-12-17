@@ -49,6 +49,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/index/indexwrapper"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logstore/wal"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/model"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/tables"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/txn/txnbase"
 	"go.uber.org/zap"
 )
@@ -813,19 +814,19 @@ func (tbl *txnTable) CreateObject(isTombstone bool) (obj handle.Object, err erro
 		false,
 	)
 	return tbl.createCommittedAppendableObject(
-		&objectio.CreateObjOpt{Stats: stats, IsTombstone: isTombstone},
+		&objectio.CreateObjOpt{Stats: stats, IsTombstone: isTombstone}, true,
 	)
 }
 
 func (tbl *txnTable) CreateObjectWithOpt(opts *objectio.CreateObjOpt) (obj handle.Object, err error) {
-	return tbl.createCommittedAppendableObject(opts)
+	return tbl.createCommittedAppendableObject(opts, false)
 }
 
 func (tbl *txnTable) CreateNonAppendableObject(opts *objectio.CreateObjOpt) (obj handle.Object, err error) {
 	return tbl.createObject(opts)
 }
 
-func (tbl *txnTable) createCommittedAppendableObject(opts *objectio.CreateObjOpt) (obj handle.Object, err error) {
+func (tbl *txnTable) createCommittedAppendableObject(opts *objectio.CreateObjOpt, newID bool) (obj handle.Object, err error) {
 	if !opts.Stats.GetAppendable() {
 		return nil, moerr.NewInternalErrorNoCtx("CreateObject outside txn only supports appendable object")
 	}
@@ -837,6 +838,9 @@ func (tbl *txnTable) createCommittedAppendableObject(opts *objectio.CreateObjOpt
 	var factory catalog.ObjectDataFactory
 	if tbl.store.catalog.DataFactory != nil {
 		factory = tbl.store.catalog.DataFactory.MakeObjectFactory()
+		if newID && factory != nil {
+			factory = tables.ForNewAppendableID(factory)
+		}
 	}
 	var meta *catalog.ObjectEntry
 	if txn.GetTxnState(false) == txnif.TxnStatePreparing {
