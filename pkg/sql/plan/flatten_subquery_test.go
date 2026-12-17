@@ -2472,6 +2472,8 @@ func TestIndependentDeepNotExists(t *testing.T) {
 		{"inner_page", prefix + strings.Replace(exists, "c.n_regionkey = 1)", "c.n_regionkey = 1 limit 1 offset 1)", 1)},
 		{"intermediate_distinct", prefix + strings.Replace(exists, "select 1", "select distinct b.n_nationkey", 1)},
 		{"inner_aggregate", prefix + strings.Replace(exists, "select 1 from tpch.nation c", "select count(*) from tpch.nation c", 1)},
+		{"inner_having_false", prefix + strings.Replace(exists, "c.n_regionkey = 1)", "c.n_regionkey = 1 having false)", 1)},
+		{"inner_order_by", prefix + strings.Replace(exists, "c.n_regionkey = 1)", "c.n_regionkey = 1 order by c.n_name)", 1)},
 		{"inner_volatile_filter", prefix + strings.Replace(exists, "c.n_regionkey = 1", "c.n_regionkey = 1 and rand() > 0.1", 1)},
 		{"inner_row_conversion", prefix + strings.Replace(exists, "c.n_regionkey = 1", "cast(c.n_comment as signed) = 1", 1)},
 		{"no_intermediate_key", prefix + strings.Replace(exists, "b.n_nationkey = a.n_nationkey and ", "", 1)},
@@ -2491,14 +2493,36 @@ func TestIndependentDeepNotExistsPrepare(t *testing.T) {
 			select 1 from tpch.nation2 b where b.n_nationkey = a.n_nationkey and b.r_regionkey = ?
 			and not exists (select 1 from tpch.nation c where c.n_name = a.n_name and c.n_regionkey = ?)
 		))`
-	ctx := NewMockCompilerContext(false)
-	for table, column := range map[string]string{"nation": "n_regionkey", "nation2": "r_regionkey"} {
-		def := ctx.tables[table]
-		def.Cols[def.Name2ColIndex[column]].Typ.Id = int32(types.T_int64)
+	newContext := func() *MockCompilerContext {
+		ctx := NewMockCompilerContext(false)
+		for table, column := range map[string]string{"nation": "n_regionkey", "nation2": "r_regionkey"} {
+			setDeepExistenceTestColumnType(t, ctx, table, column, types.T_int64)
+		}
+		return ctx
 	}
-	t.Run("explicit_parameter_cast", func(t *testing.T) {
-		_, err := buildOrdinaryDeepExistsPublishedSelect(t, ctx,
-			strings.Replace(sql, "c.n_regionkey = ?", "c.n_regionkey = cast(? as signed)", 1), true)
+	ctx := newContext()
+	for _, tc := range []struct {
+		name, sql string
+	}{
+		{"explicit_signed_cast", strings.Replace(sql, "c.n_regionkey = ?", "c.n_regionkey = cast(? as signed)", 1)},
+		{"explicit_bigint_cast", strings.Replace(sql, "c.n_regionkey = ?", "c.n_regionkey = cast(? as bigint)", 1)},
+		{"intermediate_explicit_bigint_cast", strings.Replace(sql, "b.r_regionkey = ?", "b.r_regionkey = cast(? as bigint)", 1)},
+		{"inner_having_parameter", strings.Replace(sql, "c.n_regionkey = ?)", "c.n_regionkey = ? having ? = 1)", 1)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := buildOrdinaryDeepExistsPublishedSelect(t, ctx, tc.sql, true)
+			require.Error(t, err)
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrNYI), "%v", err)
+		})
+	}
+	t.Run("explicit_date_cast", func(t *testing.T) {
+		dateCtx := newContext()
+		setDeepExistenceTestColumnType(t, dateCtx, "nation", "n_comment", types.T_date)
+		dateSQL := strings.Replace(sql, "c.n_regionkey = ?", "c.n_comment = ?", 1)
+		_, err := buildOrdinaryDeepExistsPublishedSelect(t, dateCtx, dateSQL, true)
+		require.NoError(t, err)
+		_, err = buildOrdinaryDeepExistsPublishedSelect(t, dateCtx,
+			strings.Replace(dateSQL, "c.n_comment = ?", "c.n_comment = cast(? as date)", 1), true)
 		require.Error(t, err)
 		require.True(t, moerr.IsMoErrCode(err, moerr.ErrNYI), "%v", err)
 	})
@@ -2604,4 +2628,132 @@ func TestIndependentDeepNotExistsMarkScope(t *testing.T) {
 			return col.RelPos == outerTag
 		}))
 	}
+}
+
+func TestIndependentDeepNotExistsOuterJoinKeys(t *testing.T) {
+	const prefix = "select a.n_nationkey from tpch.nation a "
+	const filter = " where a.n_regionkey = 1 or (a.n_regionkey = 0 and exists (" + independentDeepNotExistsBody + "))"
+	for _, tc := range []struct {
+		name, join, middleKey, innerKey   string
+		wantMiddleIsTrue, wantInnerIsTrue bool
+	}{
+		{"middle_and_inner_null_extension",
+			"left join tpch.nation d on d.n_nationkey = a.n_nationkey and a.n_nationkey = 2",
+			"b.n_nationkey = d.n_nationkey", "c.n_nationkey = d.n_nationkey", true, true},
+		{"inner_commuted",
+			"left join tpch.nation d on d.n_nationkey = a.n_nationkey and a.n_nationkey = 2",
+			"b.n_nationkey = a.n_nationkey", "d.n_nationkey = c.n_nationkey", false, true},
+		{"preserved_side",
+			"left join tpch.nation d on d.n_nationkey = a.n_nationkey and a.n_nationkey = 2",
+			"b.n_nationkey = a.n_nationkey", "c.n_nationkey = a.n_nationkey", false, false},
+		{"inner_join",
+			"join tpch.nation d on d.n_nationkey = a.n_nationkey",
+			"b.n_nationkey = d.n_nationkey", "c.n_nationkey = d.n_nationkey", false, false},
+		{"already_nullable",
+			"left join tpch.nation d on d.n_nationkey = a.n_nationkey",
+			"b.n_nationkey = a.n_nationkey", "c.n_comment = d.n_comment", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sql := prefix + tc.join + strings.NewReplacer(
+				"b.n_nationkey = a.n_nationkey", tc.middleKey,
+				"c.n_name = a.n_name", tc.innerKey,
+			).Replace(filter)
+			assertDeepExistenceMarkPredicates(t, NewMockCompilerContext(false), sql,
+				[]bool{tc.wantInnerIsTrue}, []bool{tc.wantMiddleIsTrue})
+		})
+	}
+}
+
+func TestIndependentDeepNotExistsHashEquality(t *testing.T) {
+	const prefix = "select a.n_nationkey from tpch.nation a where a.n_regionkey = 1 or exists ("
+	for _, tc := range []struct {
+		name string
+		typ  types.T
+	}{
+		{"json", types.T_json},
+		{"double", types.T_float64},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := NewMockCompilerContext(false)
+			for _, table := range []string{"nation", "nation2"} {
+				col := setDeepExistenceTestColumnType(t, ctx, table, "n_comment", tc.typ)
+				col.Typ.NotNullable = true
+				col.Default.NullAbility = false
+			}
+			for _, site := range []struct {
+				name, sql string
+				want      []bool
+			}{
+				{"inner", strings.Replace(independentDeepNotExistsBody, "c.n_name = a.n_name", "c.n_comment = a.n_comment", 1), []bool{true, false}},
+				{"middle", strings.NewReplacer("b.n_nationkey = a.n_nationkey", "b.n_comment = a.n_comment",
+					"c.n_name = a.n_name", "c.n_nationkey = a.n_nationkey").Replace(independentDeepNotExistsBody), []bool{false, true}},
+			} {
+				t.Run(site.name, func(t *testing.T) {
+					assertDeepExistenceMarkPredicates(t, ctx, prefix+site.sql+")", site.want[:1], site.want[1:])
+				})
+			}
+		})
+	}
+}
+
+func TestIndependentDeepNotExistsRepeatedLocalKey(t *testing.T) {
+	const prefix = `select a.n_nationkey, d.n_nationkey from tpch.nation a
+		left join tpch.nation2 d on d.n_nationkey = a.n_nationkey and d.n_nationkey = a.n_regionkey
+		where exists (`
+	const body = `select b.n_nationkey from tpch.nation2 b where b.n_nationkey = a.n_nationkey
+		and not exists (select c.n_nationkey from tpch.nation2 c where c.n_nationkey = a.n_regionkey)`
+	t.Run("middle", func(t *testing.T) {
+		sql := prefix + strings.Replace(body, "b.n_nationkey = a.n_nationkey", "b.n_nationkey = a.n_nationkey and a.n_regionkey = b.n_nationkey", 1) + ")"
+		assertDeepExistenceMarkPredicates(t, NewMockCompilerContext(false), sql, []bool{false}, []bool{false, true})
+	})
+	t.Run("inner", func(t *testing.T) {
+		sql := prefix + strings.Replace(body, "c.n_nationkey = a.n_regionkey", "c.n_nationkey = a.n_nationkey and a.n_regionkey = c.n_nationkey", 1) + ")"
+		assertDeepExistenceMarkPredicates(t, NewMockCompilerContext(false), sql, []bool{false, true}, []bool{false})
+	})
+}
+
+func setDeepExistenceTestColumnType(t *testing.T, ctx *MockCompilerContext, table, name string, typ types.T) *ColDef {
+	t.Helper()
+	def := ctx.tables[table]
+	require.NotNil(t, def)
+	for _, column := range def.Cols {
+		if column.Name == name {
+			column.Typ.Id = int32(typ)
+			column.Typ.Width = 0
+			column.Typ.Scale = 0
+			return column
+		}
+	}
+	t.Fatalf("column %s.%s not found", table, name)
+	return nil
+}
+
+func assertDeepExistenceMarkPredicates(t *testing.T, ctx CompilerContext, sql string, wantWrappers ...[]bool) {
+	t.Helper()
+	stmts, err := mysql.Parse(t.Context(), sql, 1)
+	require.NoError(t, err)
+	defer stmts[0].Free()
+	builder := NewQueryBuilder(plan.Query_SELECT, ctx, false, false)
+	root, err := builder.bindSelect(stmts[0].(*tree.Select), NewBindContext(builder, nil), true)
+	require.NoError(t, err)
+	var wrappers [][]bool
+	require.False(t, builder.subtreeContains(root, func(node *plan.Node) bool {
+		if node.NodeType != plan.Node_JOIN || node.JoinType != plan.Node_MARK {
+			return false
+		}
+		var matches []bool
+		for _, pred := range node.OnList {
+			wrapped := pred.GetF().GetFunc().GetObjName() == "istrue"
+			matches = append(matches, wrapped)
+			if wrapped {
+				require.Len(t, pred.GetF().Args, 1)
+				pred = pred.GetF().Args[0]
+			}
+			require.Equal(t, "=", pred.GetF().GetFunc().GetObjName())
+		}
+		wrappers = append(wrappers, matches)
+		return false
+	}))
+	// The outermost mark is from the innermost NOT EXISTS in the SQL.
+	require.Equal(t, wantWrappers, wrappers)
 }

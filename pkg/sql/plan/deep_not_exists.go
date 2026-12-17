@@ -34,7 +34,7 @@ type deepNotExistsCandidate struct {
 func (builder *QueryBuilder) stageDeepNotExists(from int32, where []*Expr, ctx *BindContext) []*Expr {
 	outer := ctx.parent
 	if outer == nil || outer.deepNotExistsCandidates == nil || outer.bindingSubquery != ctx ||
-		!ctx.existenceOnly || !ctx.witnessJoin || len(where) < 2 || builder.isForUpdate ||
+		!ctx.deepExistenceInput || len(where) < 2 || builder.isForUpdate ||
 		builder.udfExpansionDepth != 0 {
 		return where
 	}
@@ -71,12 +71,16 @@ func (builder *QueryBuilder) stageDeepNotExists(from int32, where []*Expr, ctx *
 
 // An independent test of C can leave the EXISTS over B, but must stay at
 // that EXISTS site so it does not filter rows accepted by another OR arm.
-func (builder *QueryBuilder) splitDeepNotExists(where []*Expr, candidates []deepNotExistsCandidate, outer *BindContext) error {
+func (builder *QueryBuilder) splitDeepNotExists(from int32, where []*Expr, candidates []deepNotExistsCandidate, outer *BindContext) error {
 	owners := make(map[*BindContext]int, len(candidates))
 	for i, candidate := range candidates {
 		owners[candidate.owner] = i
 	}
-	sites := make([]*Expr, len(candidates))
+	type existsSite struct {
+		expr   *Expr
+		filter *plan.Node
+	}
+	sites := make([]existsSite, len(candidates))
 	var findSites func(*Expr, bool) bool
 	findSites = func(expr *Expr, allowed bool) bool {
 		if expr == nil {
@@ -85,14 +89,14 @@ func (builder *QueryBuilder) splitDeepNotExists(where []*Expr, candidates []deep
 		if ref := expr.GetSub(); ref != nil {
 			ctx := builder.ctxByNode[ref.NodeId]
 			if i, ok := owners[ctx]; ok {
-				if !allowed || ref.Typ != plan.SubqueryRef_EXISTS || ref.Child != nil || sites[i] != nil {
+				if !allowed || ref.Typ != plan.SubqueryRef_EXISTS || ref.Child != nil || sites[i].expr != nil {
 					return false
 				}
 				filter := builder.deepExistenceFilter(ref.NodeId, ctx)
 				if filter == nil || !deepExistencePredicates(filter.FilterList, deepExistenceBinding(ctx), outer, 1) {
 					return false
 				}
-				sites[i] = expr
+				sites[i] = existsSite{expr: expr, filter: filter}
 			}
 			return findSites(ref.Child, false)
 		}
@@ -114,25 +118,71 @@ func (builder *QueryBuilder) splitDeepNotExists(where []*Expr, candidates []deep
 		}
 	}
 	for _, site := range sites {
-		if site == nil {
+		if site.expr == nil {
 			return builder.deepNotExistsRejected()
 		}
 	}
 
 	for i, candidate := range candidates {
 		site := sites[i]
-		replacement, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "and", []*Expr{DeepCopyExpr(site), candidate.expr})
+		replacement, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "and", []*Expr{DeepCopyExpr(site.expr), candidate.expr})
 		if err != nil {
 			return err
 		}
+		if err = builder.prepareDeepExistenceKeys(from, site.filter.FilterList); err != nil {
+			return err
+		}
 		filters := DeepCopyExprList(candidate.filter.FilterList)
+		if err = builder.prepareDeepExistenceKeys(from, filters); err != nil {
+			return err
+		}
 		var adjuster correlationDepthAdjuster
 		for i, filter := range filters {
 			filters[i], _ = adjuster.decreaseDepth(filter)
 		}
 		candidate.filter.FilterList = filters
 		builder.ctxByNode[candidate.expr.GetSub().NodeId].whereFilters = filters
-		*site = *replacement
+		*site.expr = *replacement
+	}
+	return nil
+}
+
+// Keep comparisons as residuals when hash encoding cannot implement their
+// SQL equality, or when a local column already supplies an exact key. A
+// second bare equality on the same local column could be deduplicated using
+// equivalences from an outer join or from a different MARK.
+func (builder *QueryBuilder) prepareDeepExistenceKeys(from int32, filters []*Expr) error {
+	hashColumns := make(map[int32]bool)
+	for i, filter := range filters {
+		fn := filter.GetF()
+		if fn.GetFunc().GetObjName() != "=" || len(fn.GetArgs()) != 2 {
+			continue
+		}
+		local, ancestor := fn.Args[0], fn.Args[1]
+		if local.GetCorr() != nil {
+			local, ancestor = ancestor, local
+		}
+		corr, column := ancestor.GetCorr(), local.GetCol()
+		if corr == nil || column == nil {
+			continue
+		}
+		if hashColumns[column.ColPos] || !exactHashJoinEquality(local, ancestor) {
+			residual, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "istrue", []*Expr{filter})
+			if err != nil {
+				return err
+			}
+			filters[i] = residual
+			continue
+		}
+		hashColumns[column.ColPos] = true
+
+		// The ancestor input can supply NULL via an outer join even for a
+		// declared NOT NULL column. Use the existing MARK null handling.
+		if filter.Typ.NotNullable &&
+			!builder.colRefEffectivelyNotNullableBeforeRemap(GetColExpr(ancestor.Typ, corr.RelPos, corr.ColPos), from) {
+			ancestor.Typ.NotNullable = false
+			filter.Typ.NotNullable = false
+		}
 	}
 	return nil
 }
@@ -152,7 +202,7 @@ func deepExistenceBinding(ctx *BindContext) *Binding {
 // only transparent projections in the path from the subquery reference.
 func (builder *QueryBuilder) deepExistenceFilter(root int32, ctx *BindContext) *plan.Node {
 	local := deepExistenceBinding(ctx)
-	if local == nil || ctx.isDistinct || ctx.normalizeGroupingSetDistinct {
+	if local == nil || !ctx.deepExistenceInput || ctx.isDistinct || ctx.normalizeGroupingSetDistinct {
 		return nil
 	}
 	var filter *plan.Node

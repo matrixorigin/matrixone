@@ -549,6 +549,7 @@ type BindContext struct {
 	// Sibling subqueries, even in the same argument, can use other inputs.
 	bindingSubquery         *BindContext
 	deepNotExistsCandidates []deepNotExistsCandidate
+	deepExistenceInput      bool
 	aggregateInputRebound   bool
 
 	//cteName denotes the alias of this BindContext.

@@ -4846,6 +4846,13 @@ func (builder *QueryBuilder) bindSelect(stmt *tree.Select, ctx *BindContext, isR
 				}
 			}
 		}
+		// Keep the original SELECT shape: bindWhere reuses witnessJoin for
+		// positive witnesses and may clear it before an enclosing bind reads it.
+		if ctx.witnessJoin && ctx.parent != nil {
+			parent := ctx.parent
+			ctx.deepExistenceInput = parent.deepNotExistsCandidates != nil ||
+				(parent.deepExistenceInput && parent.parent != nil && parent.parent.deepNotExistsCandidates != nil)
+		}
 		if selectClause.GroupBy != nil && (selectClause.GroupBy.Rollup || selectClause.GroupBy.Cube) {
 			// ROLLUP/CUBE expansion rewrites the clause below. CTE bodies may bind
 			// the same parsed SELECT once per reference, so keep the declaration
@@ -7114,7 +7121,7 @@ func (builder *QueryBuilder) bindWhere(
 		return
 	}
 	if len(candidates) != 0 {
-		if err = builder.splitDeepNotExists(whereList, candidates, ctx); err != nil {
+		if err = builder.splitDeepNotExists(nodeID, whereList, candidates, ctx); err != nil {
 			return
 		}
 	}
