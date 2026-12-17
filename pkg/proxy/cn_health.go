@@ -86,6 +86,12 @@ type cnBreaker struct {
 	// guarantees that a probe which is never reported back (an edge case)
 	// cannot wedge the breaker into a permanently half-open state.
 	probeDeadline time.Time
+	// generation advances whenever the breaker opens or resets. A result
+	// admitted by an older generation cannot change newer health state.
+	generation uint64
+	// nextAttemptID identifies admitted connects, including half-open probes.
+	nextAttemptID  uint64
+	probeAttemptID uint64
 	// lastFailure is when the most recent failure was reported. It is used to
 	// detect idle entries that can be swept.
 	lastFailure time.Time
@@ -113,8 +119,9 @@ type cnBreaker struct {
 // All methods are safe for concurrent use, and are nil-receiver safe so the
 // breaker can be disabled by leaving it nil.
 type cnHealthChecker struct {
-	mu       sync.Mutex
-	breakers map[string]*cnBreaker
+	mu             sync.Mutex
+	breakers       map[string]*cnBreaker
+	nextGeneration uint64
 
 	// now returns the current time. It is a field so tests can use a fake
 	// clock.
@@ -249,76 +256,92 @@ func (h *cnHealthChecker) cooldownFor(failures int) time.Duration {
 
 // reportSuccess marks a CN as healthy, closing its breaker and clearing any
 // failure history. addr is used only for logging. It is nil-receiver safe.
-func (h *cnHealthChecker) reportSuccess(uuid, addr string) {
+func (h *cnHealthChecker) reportSuccess(cn *CNServer) {
 	if h == nil {
 		return
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if b, ok := h.breakers[uuid]; ok {
-		wasOpen := !b.openUntil.IsZero()
-		// Healthy is represented by the absence of a breaker entry.
-		delete(h.breakers, uuid)
-		if wasOpen {
-			v2.ProxyCNHealthCounter.WithLabelValues("recover").Inc()
-			eventProxyCNHealthRecovered.InfoLazy(func() []zap.Field {
-				fields := logutil.StringFingerprintFields("cn", uuid)
-				return append(fields, logutil.StringFingerprintFields("address", addr)...)
-			})
-		}
+	b := h.breakers[cn.uuid]
+	if b == nil || cn.healthGeneration != b.generation || cn.healthAttemptID == 0 {
+		return
 	}
+	wasOpen := !b.openUntil.IsZero()
+	if !wasOpen {
+		b.consecutiveFailures = 0
+		return
+	}
+	if !b.probeInFlight || b.probeAttemptID != cn.healthAttemptID {
+		return
+	}
+	delete(h.breakers, cn.uuid)
+	v2.ProxyCNHealthCounter.WithLabelValues("recover").Inc()
+	eventProxyCNHealthRecovered.InfoLazy(func() []zap.Field {
+		fields := logutil.StringFingerprintFields("cn", cn.uuid)
+		return append(fields, logutil.StringFingerprintFields("address", cn.addr)...)
+	})
 }
 
 // reportFailure records a connect failure for a CN and, once the failure
 // threshold is reached, opens its breaker for an exponentially backed-off
 // cooldown. addr is used only for logging. It is nil-receiver safe.
-func (h *cnHealthChecker) reportFailure(uuid, addr string) {
+func (h *cnHealthChecker) reportFailure(cn *CNServer) {
 	if h == nil {
 		return
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	now := h.now()
-	b, ok := h.breakers[uuid]
-	if !ok {
-		b = &cnBreaker{}
-		h.breakers[uuid] = b
+	b := h.breakers[cn.uuid]
+	if b == nil || cn.healthGeneration != b.generation || cn.healthAttemptID == 0 {
+		return
+	}
+	if !b.openUntil.IsZero() {
+		if !b.probeInFlight || b.probeAttemptID != cn.healthAttemptID {
+			return
+		}
+		b.probeInFlight = false
+		b.probeDeadline = time.Time{}
+		b.probeAttemptID = 0
+		b.consecutiveFailures++
+		b.lastFailure = h.now()
+		cooldown := h.cooldownFor(b.consecutiveFailures)
+		b.openUntil = b.lastFailure.Add(cooldown)
+		v2.ProxyConnectCNHealthRetripCounter.Inc()
+		v2.ProxyCNHealthCounter.WithLabelValues("retrip").Inc()
+		eventProxyCNHealthRetripped.WarnLazy(func() []zap.Field {
+			fields := logutil.StringFingerprintFields("cn", cn.uuid)
+			fields = append(fields, logutil.StringFingerprintFields("address", cn.addr)...)
+			return append(fields, zap.Bool("after-probe", true), zap.Int("consecutive-failure-count", b.consecutiveFailures), zap.Duration("cooldown", cooldown), zap.Time("open-until", b.openUntil))
+		})
+		h.nextGeneration++
+		b.generation = h.nextGeneration
+		return
 	}
 	b.consecutiveFailures++
-	b.lastFailure = now
-	wasProbing := b.probeInFlight
-	// A failed probe (or any failure) releases the half-open slot.
-	b.probeInFlight = false
-	b.probeDeadline = time.Time{}
+	b.lastFailure = h.now()
 	if b.consecutiveFailures >= h.failThreshold {
-		wasOpen := !b.openUntil.IsZero()
-		cooldown := h.cooldownFor(b.consecutiveFailures)
-		b.openUntil = now.Add(cooldown)
-		switch {
-		case !wasOpen:
-			// closed -> open: the CN just became unhealthy.
-			v2.ProxyConnectCNHealthTripCounter.Inc()
-			v2.ProxyCNHealthCounter.WithLabelValues("trip").Inc()
-			eventProxyCNHealthTripped.WarnLazy(func() []zap.Field {
-				fields := logutil.StringFingerprintFields("cn", uuid)
-				fields = append(fields, logutil.StringFingerprintFields("address", addr)...)
-				return append(fields, zap.Int("consecutive-failure-count", b.consecutiveFailures), zap.Duration("cooldown", cooldown), zap.Time("open-until", b.openUntil))
-			})
-		default:
-			// Already open: this is a continued failure, which for an open
-			// CN means a half-open probe just failed. Without a distinct
-			// signal here a CN stuck in a trip -> probe-fail -> re-trip loop
-			// would only ever log its first trip, hiding a persistent outage.
-			// The probe rate is bounded (one per CN per cooldown), so this
-			// cannot storm.
-			v2.ProxyConnectCNHealthRetripCounter.Inc()
-			v2.ProxyCNHealthCounter.WithLabelValues("retrip").Inc()
-			eventProxyCNHealthRetripped.WarnLazy(func() []zap.Field {
-				fields := logutil.StringFingerprintFields("cn", uuid)
-				fields = append(fields, logutil.StringFingerprintFields("address", addr)...)
-				return append(fields, zap.Bool("after-probe", wasProbing), zap.Int("consecutive-failure-count", b.consecutiveFailures), zap.Duration("cooldown", cooldown), zap.Time("open-until", b.openUntil))
-			})
-		}
+		cooldown := h.baseCooldown
+		b.openUntil = b.lastFailure.Add(cooldown)
+		h.nextGeneration++
+		b.generation = h.nextGeneration
+		v2.ProxyConnectCNHealthTripCounter.Inc()
+		v2.ProxyCNHealthCounter.WithLabelValues("trip").Inc()
+		eventProxyCNHealthTripped.WarnLazy(func() []zap.Field {
+			fields := logutil.StringFingerprintFields("cn", cn.uuid)
+			fields = append(fields, logutil.StringFingerprintFields("address", cn.addr)...)
+			return append(fields, zap.Int("consecutive-failure-count", b.consecutiveFailures), zap.Duration("cooldown", cooldown), zap.Time("open-until", b.openUntil))
+		})
+	}
+}
+
+func (h *cnHealthChecker) admit(cn *CNServer, probe bool, b *cnBreaker) {
+	b.nextAttemptID++
+	cn.healthGeneration = b.generation
+	cn.healthAttemptID = b.nextAttemptID
+	if probe {
+		b.probeInFlight = true
+		b.probeAttemptID = cn.healthAttemptID
+		b.probeDeadline = h.now().Add(h.probeWindow)
 	}
 }
 
@@ -383,10 +406,15 @@ func (h *cnHealthChecker) pick(cns []*CNServer) (candidates []*CNServer, allBusy
 	for _, cn := range cns {
 		b := h.breakers[cn.uuid]
 		if b == nil {
+			h.nextGeneration++
+			hb := &cnBreaker{lastFailure: now, generation: h.nextGeneration}
+			h.breakers[cn.uuid] = hb
+			h.admit(cn, false, hb)
 			closed = append(closed, cn)
 			continue
 		}
 		if b.openUntil.IsZero() {
+			h.admit(cn, false, b)
 			closed = append(closed, cn)
 			continue
 		}
@@ -409,8 +437,7 @@ func (h *cnHealthChecker) pick(cns []*CNServer) (candidates []*CNServer, allBusy
 		// sweeping. This caps recovery traffic to one connection per CN per
 		// cooldown window, avoiding a thundering herd onto a CN that may still
 		// be unhealthy.
-		probeBreaker.probeInFlight = true
-		probeBreaker.probeDeadline = now.Add(h.probeWindow)
+		h.admit(probe, true, probeBreaker)
 		v2.ProxyConnectCNHealthProbeCounter.Inc()
 		v2.ProxyCNHealthCounter.WithLabelValues("probe").Inc()
 		// Bounded to one probe per CN per cooldown window, so this is safe to
