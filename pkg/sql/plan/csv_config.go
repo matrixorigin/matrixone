@@ -15,6 +15,7 @@
 package plan
 
 import (
+	"github.com/matrixorigin/matrixone/pkg/config"
 	pbplan "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/util/csvparser"
@@ -67,7 +68,12 @@ func CSVConfigForLoad(extern *tree.ExternParam) *csvparser.CSVConfig {
 		fieldsEscapedBy = ""
 	}
 
+	var recordLimit int64
+	if extern.CSVRecordLimit > 0 && extern.Format == tree.CSV {
+		recordLimit = min(extern.CSVRecordLimit, int64(config.LargestEntryLimit))
+	}
 	config := csvparser.CSVConfig{
+		MaxRecordSize:      recordLimit,
 		FieldsTerminatedBy: fieldsTerminatedBy,
 		FieldsEnclosedBy:   fieldsEnclosedBy,
 		FieldsEscapedBy:    fieldsEscapedBy,

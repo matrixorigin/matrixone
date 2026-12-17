@@ -27,6 +27,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/defines"
+	"github.com/matrixorigin/matrixone/pkg/lockservice"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	pbtxn "github.com/matrixorigin/matrixone/pkg/pb/txn"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
@@ -269,6 +270,17 @@ type FeTxnOption struct {
 	// transaction has already been committed before authorization/planning;
 	// the transaction created for the statement must be finalized separately.
 	implicitCommitBefore bool
+	// txnUnlockWait bounds the inline wait for remote lock release after the
+	// statement's transaction commits or rolls back. Zero preserves ordinary
+	// unbounded unlock behavior.
+	txnUnlockWait time.Duration
+}
+
+func (opt *FeTxnOption) withTxnUnlockWait(wait time.Duration) *FeTxnOption {
+	if opt != nil {
+		opt.txnUnlockWait = wait
+	}
+	return opt
 }
 
 func (opt *FeTxnOption) Close() {
@@ -281,6 +293,7 @@ func (opt *FeTxnOption) Close() {
 	opt.forcePessimisticObjectLifecycle = false
 	opt.forcePessimisticLifecycleMode = false
 	opt.implicitCommitBefore = false
+	opt.txnUnlockWait = 0
 }
 
 const (
@@ -346,6 +359,12 @@ type TxnHandler struct {
 	// long it remains open. Commit instead fast-fails on the row, performs the SI
 	// validation write, and immediately commits while holding the row.
 	lineageOwnerLifecycleValidation bool
+
+	// lastBoundedUnlockStatus records the terminal bounded-unlock outcome of the
+	// most recently finished transaction owned by this handler. It is reset when
+	// a new transaction starts, cleared on Close/SetShareTxn, and captured before
+	// Commit/Rollback invalidates txnOp.
+	lastBoundedUnlockStatus lockservice.BoundedUnlockStatus
 }
 
 func InitTxnHandler(service string, storage engine.Engine, connCtx context.Context, txnOp TxnOperator) *TxnHandler {
@@ -382,6 +401,7 @@ func (th *TxnHandler) Close() {
 	th.hasSessionTxnIsolation = false
 	th.hasNextTxnIsolation = false
 	th.lineageOwnerLifecycleValidation = false
+	th.lastBoundedUnlockStatus = lockservice.BoundedUnlockNone
 }
 
 func txnIsolationFromSystemValue(ctx context.Context, value interface{}) (pbtxn.TxnIsolation, error) {
@@ -875,6 +895,7 @@ func (th *TxnHandler) createTxnOpUnsafe(execCtx *ExecCtx) error {
 	if th.shareTxn {
 		return moerr.NewInternalError(execCtx.reqCtx, "NewTxnOperator: the share txn is not allowed to create new txn")
 	}
+	th.lastBoundedUnlockStatus = lockservice.BoundedUnlockNone
 
 	var opts []txnclient.TxnOption
 	rt := moruntime.ServiceRuntime(execCtx.ses.GetService())
@@ -952,9 +973,17 @@ func (th *TxnHandler) createTxnOpUnsafe(execCtx *ExecCtx) error {
 	} else if hasSelectedIsolation {
 		opts = append(opts, txnclient.WithTxnIsolation(selectedIsolation))
 	}
-	boundedUnlock := backSes != nil && backSes.txnUnlockWait > 0
+	txnUnlockWait := execCtx.txnOpt.txnUnlockWait
+	if txnUnlockWait <= 0 && backSes != nil {
+		txnUnlockWait = backSes.txnUnlockWait
+	}
+	boundedUnlock := txnUnlockWait > 0
+	requestOwnsTimeout := backSes != nil && backSes.cancelTxnCreateWithRequest && !boundedUnlock
+	if (requestOwnsTimeout || boundedUnlock) && execCtx.reqCtx == nil {
+		return moerr.NewInternalErrorNoCtx("request context is required for cancellable transaction creation")
+	}
 	if boundedUnlock {
-		opts = append(opts, txnclient.WithBoundedTxnUnlock(backSes.txnUnlockWait))
+		opts = append(opts, txnclient.WithBoundedTxnUnlock(txnUnlockWait))
 	}
 	if backSes != nil && backSes.authorizationSnapshot != nil {
 		opts = append(opts, txnclient.WithAuthorizationSnapshot(backSes.authorizationSnapshot))
@@ -972,10 +1001,6 @@ func (th *TxnHandler) createTxnOpUnsafe(execCtx *ExecCtx) error {
 		tempCtx    context.Context
 		tempCancel context.CancelFunc
 	)
-	requestOwnsTimeout := backSes != nil && backSes.cancelTxnCreateWithRequest && !boundedUnlock
-	if (requestOwnsTimeout || boundedUnlock) && execCtx.reqCtx == nil {
-		return moerr.NewInternalErrorNoCtx("request context is required for cancellable transaction creation")
-	}
 	if requestOwnsTimeout {
 		// The request deadline owns the freshness wait for this control-plane
 		// transaction. Do not shorten it with the ordinary creation timeout.
@@ -983,8 +1008,9 @@ func (th *TxnHandler) createTxnOpUnsafe(execCtx *ExecCtx) error {
 	} else {
 		parentCtx := th.txnCtx
 		if boundedUnlock {
-			// KILL QUERY cancels the request while this BEGIN can be waiting for
-			// lock cleanup capacity. Keep the configured creation timeout too.
+			// KILL QUERY cancels the request while transaction creation can be
+			// waiting for lock cleanup capacity. Keep the configured creation
+			// timeout too.
 			parentCtx = execCtx.reqCtx
 		}
 		tempCtx, tempCancel = context.WithTimeoutCause(
@@ -1022,6 +1048,19 @@ func (th *TxnHandler) GetTxn() TxnOperator {
 	th.mu.Lock()
 	defer th.mu.Unlock()
 	return th.txnOp
+}
+
+// LastBoundedUnlockStatus returns the terminal bounded-unlock status captured
+// when this handler's most recent transaction finished committing or rolling
+// back, or lockservice.BoundedUnlockNone if no bounded unlock has finished for
+// the current/previous transaction.
+func (th *TxnHandler) LastBoundedUnlockStatus() lockservice.BoundedUnlockStatus {
+	if th == nil {
+		return lockservice.BoundedUnlockNone
+	}
+	th.mu.Lock()
+	defer th.mu.Unlock()
+	return th.lastBoundedUnlockStatus
 }
 
 // Commit commits the txn.
@@ -1192,6 +1231,7 @@ func (th *TxnHandler) commitUnsafe(execCtx *ExecCtx) error {
 		// left in a state that is unsafe to inspect.
 		if !hasRecovered {
 			commitTs = th.txnOp.Txn().CommitTS
+			th.lastBoundedUnlockStatus = txnclient.LastBoundedUnlockStatus(th.txnOp)
 		}
 		if err != nil {
 			err = moerr.AttachCause(ctx2, err)
@@ -1202,6 +1242,11 @@ func (th *TxnHandler) commitUnsafe(execCtx *ExecCtx) error {
 				err2, hasRecovered2 = ExecuteFuncWithRecover(func() error {
 					return th.txnOp.Rollback(ctx2)
 				})
+				if !hasRecovered2 {
+					th.lastBoundedUnlockStatus = txnclient.LastBoundedUnlockStatus(th.txnOp)
+				} else {
+					th.lastBoundedUnlockStatus = lockservice.BoundedUnlockNone
+				}
 				if err2 != nil || hasRecovered2 {
 					//rollback error or panic again
 					err = errors.Join(err, moerr.AttachCause(ctx2, err2))
@@ -1503,6 +1548,11 @@ func (th *TxnHandler) rollbackUnsafe(
 		err, hasRecovered = ExecuteFuncWithRecover(func() error {
 			return th.txnOp.Rollback(ctx2)
 		})
+		if !hasRecovered {
+			th.lastBoundedUnlockStatus = txnclient.LastBoundedUnlockStatus(th.txnOp)
+		} else {
+			th.lastBoundedUnlockStatus = lockservice.BoundedUnlockNone
+		}
 		advanceDDLVersionAfterDiscardedTxnDDL(execCtx.ses, haveDDL)
 		if err != nil || hasRecovered {
 			err = moerr.AttachCause(ctx2, err)
@@ -1608,6 +1658,7 @@ func (th *TxnHandler) SetShareTxn(txnOp TxnOperator) {
 	defer th.mu.Unlock()
 	th.txnOp = txnOp
 	th.shareTxn = txnOp != nil
+	th.lastBoundedUnlockStatus = lockservice.BoundedUnlockNone
 }
 
 func (th *TxnHandler) SetOptionBits(bits uint32) {

@@ -47,42 +47,65 @@ func scanColumnDomains(query *planpb.Query, table, column string) []*planpb.Node
 // above the 10% at which a scan-sourced domain switches itself off, so
 // lineitem went unfiltered and its 323M / 600M rows were all probed. The
 // join builds held 9.7% and 3%.
+//
+// orders is also the probe of its join with customer. Its own scan domain
+// would only be lineitem's fallback, so it gives way, and orders takes the
+// customer keys of that join's build: at SF100 that cut the orders rows
+// entering the join from 73.7M to 15.2M (Q3) and from 22.8M to 4.7M (Q5).
 func TestLineitemTakesTheTighterOrderKeyDomain(t *testing.T) {
-	for _, test := range []struct {
-		query  int
-		source planpb.Node_NodeType
-	}{
-		{3, planpb.Node_JOIN},
-		{5, planpb.Node_JOIN},
-		// Control: Q10 joins lineitem with the filtered orders scan itself,
-		// so the join builds on the same keys and the scan source stays.
-		{10, planpb.Node_TABLE_SCAN},
-	} {
-		t.Run(fmt.Sprintf("q%d", test.query), func(t *testing.T) {
-			sql, err := os.ReadFile(fmt.Sprintf("tpch/q%d.sql", test.query))
+	for _, query := range []int{3, 5} {
+		t.Run(fmt.Sprintf("q%d", query), func(t *testing.T) {
+			sql, err := os.ReadFile(fmt.Sprintf("tpch/q%d.sql", query))
 			require.NoError(t, err)
 			query := optimizeTPCHWithStats(t, string(sql), nil)
 			sources := scanColumnDomains(query, "lineitem", "l_orderkey")
-			displaced := LocalDomainDisplaced(query, query.LocalRuntimeFilterDomains)
-			if test.source == planpb.Node_TABLE_SCAN {
-				require.Len(t, sources, 1, "one domain filters lineitem.l_orderkey")
-				require.Equal(t, test.source, sources[0].NodeType)
-				require.Empty(t, displaced)
-			} else {
-				// The orders scan domain keeps lineitem only as the fallback
-				// should the join's domain not fit the budget.
-				require.Len(t, sources, 2)
-				require.Len(t, displaced, 1)
-				for scan, builds := range displaced {
-					require.Equal(t, planpb.Node_TABLE_SCAN, query.Nodes[scan.SourceScanNodeId].NodeType)
-					require.Len(t, builds, 1, "the join build is preferred for lineitem.l_orderkey")
-					require.Equal(t, test.source, query.Nodes[builds[0].SourceScanNodeId].NodeType)
+			require.Len(t, sources, 1, "only the join build filters lineitem.l_orderkey")
+			require.Equal(t, planpb.Node_JOIN, sources[0].NodeType)
+			// orders.o_custkey prefers the customer join's build; a customer
+			// scan domain with the same keys may stay as its fallback.
+			var builds int
+			for _, source := range scanColumnDomains(query, "orders", "o_custkey") {
+				if source.NodeType == planpb.Node_JOIN {
+					builds++
+				}
+			}
+			require.Equal(t, 1, builds, "the customer join's build filters orders.o_custkey")
+			for scan, preferred := range LocalDomainDisplaced(query, query.LocalRuntimeFilterDomains) {
+				require.Equal(t, planpb.Node_TABLE_SCAN, query.Nodes[scan.SourceScanNodeId].NodeType)
+				for _, build := range preferred {
+					require.Equal(t, planpb.Node_JOIN, query.Nodes[build.SourceScanNodeId].NodeType)
+					require.NotEqual(t, "l_orderkey", build.Targets[0].ColumnName)
 				}
 			}
 			require.Len(t, ValidLocalRuntimeFilterDomains(query), len(query.LocalRuntimeFilterDomains),
 				"compilation revalidates every planned domain")
 		})
 	}
+	// Control: Q10 joins lineitem with the filtered orders scan itself, so the
+	// join builds on the same keys, and the orders keys pass under 10% of
+	// lineitem's: the scan source stays.
+	sql, err := os.ReadFile("tpch/q10.sql")
+	require.NoError(t, err)
+	query := optimizeTPCHWithStats(t, string(sql), nil)
+	sources := scanColumnDomains(query, "lineitem", "l_orderkey")
+	require.Len(t, sources, 1, "one domain filters lineitem.l_orderkey")
+	require.Equal(t, planpb.Node_TABLE_SCAN, sources[0].NodeType)
+	require.Empty(t, LocalDomainDisplaced(query, query.LocalRuntimeFilterDomains))
+}
+
+// A join-build domain is planned even when its build estimate is far too high
+// for the old 30%-of-the-probe gate: TPC-H Q9 estimates 120M rows for the
+// lineitem join under p_name LIKE '%green%' (default selectivity), where
+// SF100 builds 32.6M. Filtering orders on those keys cut the orders rows
+// entering the join from 150M to 31.6M.
+func TestOrdersTakesTheQ9JoinBuildDomain(t *testing.T) {
+	sql, err := os.ReadFile("tpch/q9.sql")
+	require.NoError(t, err)
+	query := optimizeTPCHWithStats(t, string(sql), nil)
+	sources := scanColumnDomains(query, "orders", "o_orderkey")
+	require.Len(t, sources, 1)
+	require.Equal(t, planpb.Node_JOIN, sources[0].NodeType)
+	require.Len(t, ValidLocalRuntimeFilterDomains(query), len(query.LocalRuntimeFilterDomains))
 }
 
 // Compilation has no statistics, so it must not repeat the planner's choice

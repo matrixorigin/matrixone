@@ -92,7 +92,7 @@ func CnServerMessageHandler(
 				lifecycle.remove()
 				lifecycle.markCleaned()
 			}
-			err = moerr.ConvertPanicError(ctx, e)
+			err = moerr.ConvertPanic(ctx, e)
 			getLogger(lockService.GetConfig().ServiceID).Error("panic in CnServerMessageHandler",
 				zap.String("error", err.Error()))
 			err = errors.Join(err, cs.Close())
@@ -483,7 +483,7 @@ func handlePipelineMessage(receiver *messageReceiverOnServer) (err error) {
 				if recovered != nil {
 					cause = joinAllocationLifecycleErrors(
 						cause,
-						moerr.ConvertPanicError(receiver.messageCtx, recovered),
+						moerr.ConvertPanic(receiver.messageCtx, recovered),
 					)
 				}
 				_, terminalErr := allocationParticipant.finish(cause)
@@ -498,7 +498,7 @@ func handlePipelineMessage(receiver *messageReceiverOnServer) (err error) {
 			if recovered := recover(); recovered != nil {
 				err = joinAllocationLifecycleErrors(
 					err,
-					moerr.ConvertPanicError(receiver.messageCtx, recovered),
+					moerr.ConvertPanic(receiver.messageCtx, recovered),
 				)
 			}
 			allocationParticipant.recordFailure(err)

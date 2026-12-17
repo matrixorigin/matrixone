@@ -58,4 +58,13 @@ select id from docs2 where match(body) against('brown') order by id;
 create table bad(id bigint primary key, body text);
 create fulltext2 index ftbad on bad(body) max_postings_capacity 0;
 
+-- Wide documents and a two-document cap produce many segment writes in one DDL.
+-- Check committed index contents after both CREATE and REBUILD.
+create table wide_docs(id bigint primary key, body text);
+insert into wide_docs select result, concat(if(result % 38 = 1, 'mercury ', 'venus '), repeat('alpha beta gamma delta ', 512)) from generate_series(1,80,1) g;
+create fulltext2 index ft_wide on wide_docs(body) max_index_capacity 2;
+select id from wide_docs where match(body) against('mercury') order by id;
+alter table wide_docs alter reindex ft_wide fulltext2;
+select id from wide_docs where match(body) against('mercury') order by id;
+
 drop database ft2_postcap;

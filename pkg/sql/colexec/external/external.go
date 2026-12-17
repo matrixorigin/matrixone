@@ -688,6 +688,8 @@ func readFileOffsets(ctx context.Context, param *tree.ExternParam, mcpu int, fil
 	legacyBoundary := param.Format != tree.CSV
 	requiresVerifiedBoundaries := false
 	tryParallelProof := source.bound != nil
+	tryWindow := param.CSVRecordLimit > 0 && param.CSVRecordLimit == source.config.MaxRecordSize &&
+		param.CSVRecordLimit <= batchSize/2
 	var err error
 
 	for i := 1; i < mcpu; i++ {
@@ -789,7 +791,18 @@ func readFileOffsets(ctx context.Context, param *tree.ExternParam, mcpu int, fil
 				break
 			}
 			if tryParallelProof && framingPrefix > 0 && strictProofFits(guess, next, fileSize, *attempt) {
-				verified, err := source.prove(ctx, param, cfg, start, guess, next, *attempt)
+				var verified bool
+				if tryWindow {
+					verified, err = source.proveWindow(ctx, next)
+					if err != nil {
+						return nil, err
+					}
+					// Pay at most one inconclusive window per file.
+					tryWindow = verified
+				}
+				if !verified {
+					verified, err = source.prove(ctx, param, cfg, start, guess, next, *attempt)
+				}
 				if err != nil {
 					return nil, err
 				}

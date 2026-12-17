@@ -5536,6 +5536,16 @@ var (
 			input: "show create publication pub1",
 		},
 		{
+			input: "show create function f1",
+		},
+		{
+			input:  "SHOW CREATE FUNCTION db1.F1",
+			output: "show create function db1.f1",
+		},
+		{
+			input: "show create procedure db1.p1",
+		},
+		{
 			input: "show publications",
 		},
 		{
@@ -7981,6 +7991,21 @@ func TestEmptyRadixLiteralDeparseRoundTrip(t *testing.T) {
 			num := cast.Expr.(*tree.NumVal)
 			require.Equal(t, tc.valType, num.ValType)
 			require.Equal(t, text, tree.StringWithOpts(reparsed, dialect.MYSQL, tree.WithSingleQuoteString()))
+		})
+	}
+}
+
+func TestUnpivotKeywordPreservesIdentifierUses(t *testing.T) {
+	for _, sql := range []string{
+		"select unpivot from unpivot",
+		"select unpivot.c from t unpivot",
+		"select unpivot(1)",
+	} {
+		t.Run(sql, func(t *testing.T) {
+			stmt, err := ParseOne(t.Context(), sql, 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+			require.IsType(t, &tree.Select{}, stmt)
 		})
 	}
 }
