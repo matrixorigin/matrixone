@@ -493,7 +493,7 @@ func doCreatePitr(ctx context.Context, ses *Session, stmt *tree.CreatePitr) (err
 		}
 		getDatabaseIdFunc := func(dbName string) (dbId uint64, rtnErr error) {
 			var erArray []ExecResult
-			sql, rtnErr = getSqlForCheckDatabase(ctx, dbName)
+			sql, rtnErr = getSqlForCheckDatabaseByAccount(ctx, dbName)
 			if rtnErr != nil {
 				return 0, rtnErr
 			}
@@ -508,16 +508,23 @@ func doCreatePitr(ctx context.Context, ses *Session, stmt *tree.CreatePitr) (err
 				return 0, rtnErr
 			}
 
-			if execResultArrayHasData(erArray) {
-				for i := uint64(0); i < erArray[0].GetRowCount(); i++ {
-					dbId, rtnErr = erArray[0].GetUint64(ctx, i, 0)
-					if rtnErr != nil {
-						return 0, rtnErr
-					}
+			var (
+				rowCount uint64
+				dbResult ExecResult
+			)
+			for _, er := range erArray {
+				rowCount += er.GetRowCount()
+				if er.GetRowCount() > 0 {
+					dbResult = er
 				}
-			} else {
+			}
+			if rowCount == 0 {
 				return 0, moerr.NewInternalErrorf(ctx, "database %s does not exist", dbName)
 			}
+			if rowCount != 1 {
+				return 0, moerr.NewInternalErrorf(ctx, "find %v database records by name(%v), expect only 1", rowCount, dbName)
+			}
+			dbId, rtnErr = dbResult.GetUint64(ctx, 0, 0)
 			return dbId, rtnErr
 		}
 		dbId, err = getDatabaseIdFunc(databaseName)
