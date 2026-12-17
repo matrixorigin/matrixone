@@ -1327,7 +1327,42 @@ func (ses *Session) GetShowStmtType() ShowStatementType {
 	return ses.showStmtType
 }
 
+// Defer assignment until the entire result has been checked. A second
+// row, even from another batch, must leave the original variables intact.
+type selectIntoResult struct {
+	mu     sync.Mutex
+	row    []any
+	binary []bool
+}
+
 func (ses *Session) GetOutputCallback(execCtx *ExecCtx) func(*batch.Batch, *perfcounter.CounterSet) error {
+	if execCtx != nil {
+		if st, ok := execCtx.stmt.(*tree.Select); ok && st != nil && len(st.IntoVariables()) > 0 {
+			vars := st.IntoVariables()
+			result := &selectIntoResult{}
+			execCtx.intoResult = result
+			return func(bat *batch.Batch, _ *perfcounter.CounterSet) error {
+				if bat == nil || bat.RowCount() == 0 {
+					return nil
+				}
+				result.mu.Lock()
+				defer result.mu.Unlock()
+				if len(bat.Vecs) != len(vars) {
+					return moerr.NewSelectIntoColumns(execCtx.reqCtx)
+				}
+				if result.row != nil || bat.RowCount() > 1 {
+					return moerr.NewSelectIntoRows(execCtx.reqCtx)
+				}
+				result.row = make([]any, len(vars))
+				result.binary = make([]bool, len(vars))
+				for i, v := range bat.Vecs {
+					typ := v.GetType()
+					result.binary[i] = typ.Oid == types.T_binary || typ.Oid == types.T_varbinary || typ.Oid == types.T_blob
+				}
+				return extractRowFromEveryVector(execCtx.reqCtx, ses, bat, 0, result.row, false)
+			}
+		}
+	}
 	ses.mu.Lock()
 	defer ses.mu.Unlock()
 	return func(bat *batch.Batch, crs *perfcounter.CounterSet) error {

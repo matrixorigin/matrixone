@@ -920,6 +920,7 @@ type rootSQLSource struct {
 }
 
 type ExecCtx struct {
+	intoResult             *selectIntoResult
 	reqCtx                 context.Context
 	boundUserVariableTypes []userVariableTypeDependency
 	selectExecutionLimit   *selectExecutionLimit

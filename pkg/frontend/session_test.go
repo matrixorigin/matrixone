@@ -44,6 +44,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/txn"
 	"github.com/matrixorigin/matrixone/pkg/queryservice"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
@@ -1490,4 +1491,25 @@ func TestTempTableCleanupPreservesReplacement(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, "replacement", got)
 	require.Equal(t, uint64(2), ses.GetTempTableVersion())
+}
+
+func TestSelectIntoCaptureAcrossBatches(t *testing.T) {
+	ses := &Session{}
+	exec := &ExecCtx{reqCtx: t.Context(), stmt: &tree.Select{Select: &tree.SelectClause{IntoVars: []*tree.VarExpr{{Name: "x"}}}}}
+	capture := ses.GetOutputCallback(exec)
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	b := batch.NewWithSize(1)
+	defer b.Clean(mp)
+	var err error
+	b.Vecs[0], err = vector.NewConstFixed(types.T_int64.ToType(), int64(8), 1, mp)
+	require.NoError(t, err)
+	b.SetRowCount(1)
+	require.NoError(t, capture(nil, nil))
+	require.NoError(t, capture(b, nil))
+	require.Equal(t, []any{int64(8)}, exec.intoResult.row)
+	require.True(t, moerr.IsMoErrCode(capture(b, nil), moerr.ErrSelectIntoRows))
+	next := ses.GetOutputCallback(exec)
+	require.Nil(t, exec.intoResult.row)
+	require.NoError(t, next(b, nil))
 }

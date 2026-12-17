@@ -5703,3 +5703,20 @@ func TestCharUsingBuildsConvertExpr(t *testing.T) {
 		reparsed.Free()
 	}
 }
+
+func TestSelectIntoUserVariables(t *testing.T) {
+	stmt, err := ParseOne(t.Context(), "select id, total into @i, @t from bills where id = 1 order by id limit 1", 1)
+	require.NoError(t, err)
+	defer stmt.Free()
+	vars := stmt.(*tree.Select).IntoVariables()
+	require.Len(t, vars, 2)
+	require.Equal(t, "i", vars[0].Name)
+	require.Equal(t, "t", vars[1].Name)
+	sql := tree.String(stmt, dialect.MYSQL)
+	again, err := ParseOne(t.Context(), sql, 1)
+	require.NoError(t, err, sql)
+	defer again.Free()
+	require.Len(t, again.(*tree.Select).IntoVariables(), 2)
+	_, err = ParseOne(t.Context(), "select (select 1 into @x)", 1)
+	require.Error(t, err)
+}
