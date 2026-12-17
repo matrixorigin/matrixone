@@ -799,6 +799,10 @@ type CNServer struct {
 	hash LabelHash
 	// uuid of the CN server.
 	uuid string
+	// healthGeneration and healthAttemptID identify this connection's health
+	// admission so late results cannot mutate a newer breaker state.
+	healthGeneration uint64
+	healthAttemptID  uint64
 	// addr is the net address of CN server.
 	addr string
 	// internalConn indicates the connection is from internal network. Default is false,
