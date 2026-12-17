@@ -12808,7 +12808,7 @@ func newScriptFunctionBody(ctx context.Context, cf *tree.CreateFunction, languag
 			}
 		}
 	}
-	return function.NewScriptRoutineBody(ctx, language, cf.Handler, cf.Body, argNames, argTypes, returns)
+	return function.NewScriptRoutineBody(ctx, language, cf.Handler, cf.Body, cf.Mode, argNames, argTypes, returns)
 }
 
 // multiReturnValues is the values of a RETURNS (t1, ..., tN) declaration, nil

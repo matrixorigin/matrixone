@@ -12,11 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package function
+package jq
 
 import (
 	"bytes"
 	"context"
+
 	"math"
 	"math/big"
 	"strings"
@@ -31,7 +32,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/udf/udferr"
 	"github.com/matrixorigin/matrixone/pkg/util/errutil"
 	"github.com/matrixorigin/matrixone/pkg/util/json"
-	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
 
 // A jq function (CREATE FUNCTION ... LANGUAGE jq) runs a jq program on gojq,
@@ -44,35 +44,35 @@ import (
 //
 // gojq gives a program no environment ($ENV is empty) and no input/inputs.
 
-// JqUdfFunctionName is the built-in a jq function call binds to.
-const JqUdfFunctionName = "__mo_jq_udf"
+// argsVariable is bound to the program's input, the argument array.
+const argsVariable = "$ARGS"
 
-// jqArgsVariable is bound to the program's input, the argument array.
-const jqArgsVariable = "$ARGS"
-
-// JqRoutineBody is the catalog body of a jq function. ArgNames are the
+// Body is the catalog body of a jq function. ArgNames are the
 // declared argument names, which the program sees as variables.
-type JqRoutineBody struct {
+type Body struct {
 	DefinitionSchemaVersion int      `json:"definition_schema_version"`
 	Source                  string   `json:"source"`
 	ArgNames                []string `json:"arg_names"`
 	// Returns lists the values of a function declared RETURNS (t1, ..., tN),
 	// in order; it is empty for a function that returns one value.
-	Returns []ReturnValue `json:"returns,omitempty"`
+	Returns []udf.ReturnValue `json:"returns,omitempty"`
+	// Mode is udf.ModeVector for MODE VECTOR; it is omitted for SCALAR, so
+	// the bodies and fingerprints of SCALAR functions do not change.
+	Mode string `json:"mode,omitempty"`
 }
 
-func NewJqRoutineBody(source string, argNames []string) JqRoutineBody {
+func NewBody(source string, argNames []string) Body {
 	if argNames == nil {
 		argNames = []string{}
 	}
-	return JqRoutineBody{
+	return Body{
 		DefinitionSchemaVersion: udf.JqDefinitionSchemaVersion,
 		Source:                  source,
 		ArgNames:                argNames,
 	}
 }
 
-func (body JqRoutineBody) Validate() error {
+func (body Body) Validate() error {
 	if body.DefinitionSchemaVersion != udf.JqDefinitionSchemaVersion {
 		return udferr.Newf("UNSUPPORTED_ROUTINE_VERSION: jq definition schema %d is not supported", body.DefinitionSchemaVersion)
 	}
@@ -85,11 +85,14 @@ func (body JqRoutineBody) Validate() error {
 	if body.ArgNames == nil {
 		return udferr.Newf("UNSUPPORTED_ROUTINE_VERSION: jq routine body has no argument names")
 	}
-	return validateReturnValues(body.Returns, JqTypeSupported, "jq")
+	if body.Mode != "" && body.Mode != udf.ModeVector {
+		return udferr.Newf("UNSUPPORTED_ROUTINE_VERSION: jq routine body has mode %q", body.Mode)
+	}
+	return udf.ValidateReturnValues(body.Returns, TypeSupported, "jq")
 }
 
-// EncodeJqRoutineBody returns the catalog form of body.
-func EncodeJqRoutineBody(body JqRoutineBody) (string, error) {
+// EncodeBody returns the catalog form of body.
+func EncodeBody(body Body) (string, error) {
 	if err := body.Validate(); err != nil {
 		return "", err
 	}
@@ -103,40 +106,40 @@ func EncodeJqRoutineBody(body JqRoutineBody) (string, error) {
 	return string(encoded), nil
 }
 
-// DecodeJqRoutineBody decodes the one catalog form a jq function may have.
-func DecodeJqRoutineBody(raw string) (JqRoutineBody, error) {
-	var body JqRoutineBody
-	if err := decodeStrictJSON(raw, &body, "jq"); err != nil {
-		return JqRoutineBody{}, err
+// DecodeBody decodes the one catalog form a jq function may have.
+func DecodeBody(raw string) (Body, error) {
+	var body Body
+	if err := udf.DecodeStrictJSON(raw, &body, "jq"); err != nil {
+		return Body{}, err
 	}
 	if err := body.Validate(); err != nil {
-		return JqRoutineBody{}, err
+		return Body{}, err
 	}
 	return body, nil
 }
 
-// JqRoutineFingerprint is the integrity key of a jq revision.
-func JqRoutineFingerprint(body, argTypes, returnType string) (string, error) {
-	if _, err := DecodeJqRoutineBody(body); err != nil {
+// Fingerprint is the integrity key of a jq revision.
+func Fingerprint(body, argTypes, returnType string) (string, error) {
+	if _, err := DecodeBody(body); err != nil {
 		return "", err
 	}
-	return scriptRoutineFingerprint("matrixone-jq-udf-definition", udf.JqDefinitionSchemaVersion, body, argTypes, returnType)
+	return udf.RoutineFingerprint("matrixone-jq-udf-definition", udf.JqDefinitionSchemaVersion, body, argTypes, returnType)
 }
 
-// JqTypeSupported reports whether a jq function may take or return a value of
+// TypeSupported reports whether a jq function may take or return a value of
 // type t: the Starlark types and JSON.
-func JqTypeSupported(t types.T) bool {
-	return t == types.T_json || StarlarkTypeSupported(t)
+func TypeSupported(t types.T) bool {
+	return t == types.T_json || udf.ScriptTypeSupported(t)
 }
 
-// jqRoutine is a compiled jq function. variables lists the declared argument
+// routine is a compiled jq function. variables lists the declared argument
 // positions bound as $name, in the order the compiled program expects them.
-type jqRoutine struct {
+type routine struct {
 	code      *gojq.Code
 	variables []int
 }
 
-func isJqIdentifier(name string) bool {
+func isIdentifier(name string) bool {
 	if name == "" {
 		return false
 	}
@@ -149,20 +152,20 @@ func isJqIdentifier(name string) bool {
 	return true
 }
 
-// compileJqRoutine parses and compiles the program with its variables. An
+// compile parses and compiles the program with its variables. An
 // argument whose name is not a jq identifier, repeats an earlier one or is
 // ARGS is reachable only by position.
-func compileJqRoutine(ctx context.Context, body JqRoutineBody) (*jqRoutine, error) {
+func compile(ctx context.Context, body Body) (*routine, error) {
 	query, err := gojq.Parse(body.Source)
 	if err != nil {
 		return nil, moerr.NewInvalidInputf(ctx, "jq function: %v", err)
 	}
-	routine := &jqRoutine{}
-	names := []string{jqArgsVariable}
-	seen := map[string]bool{jqArgsVariable: true}
+	routine := &routine{}
+	names := []string{argsVariable}
+	seen := map[string]bool{argsVariable: true}
 	for i, name := range body.ArgNames {
 		variable := "$" + name
-		if !isJqIdentifier(name) || seen[variable] {
+		if !isIdentifier(name) || seen[variable] {
 			continue
 		}
 		seen[variable] = true
@@ -178,16 +181,22 @@ func compileJqRoutine(ctx context.Context, body JqRoutineBody) (*jqRoutine, erro
 // run evaluates the program on one row, with args as its input, and returns
 // its single result (nil for no result or null). args must not be reused:
 // the result may contain it.
-func (r *jqRoutine) run(ctx context.Context, args []any) (any, error) {
+func (r *routine) run(ctx context.Context, args []any) (any, error) {
 	if args == nil {
 		args = []any{}
 	}
+	return r.runWith(ctx, args, args)
+}
+
+// runWith evaluates the program on input, $ARGS, with $name bound to
+// variables[i] for the argument i, and returns its single result.
+func (r *routine) runWith(ctx context.Context, input any, variables []any) (any, error) {
 	values := make([]any, len(r.variables)+1)
-	values[0] = args
+	values[0] = input
 	for j, i := range r.variables {
-		values[j+1] = args[i]
+		values[j+1] = variables[i]
 	}
-	iter := r.code.RunWithContext(ctx, args, values...)
+	iter := r.code.RunWithContext(ctx, input, values...)
 	var result any
 	count := 0
 	for {
@@ -209,34 +218,34 @@ func (r *jqRoutine) run(ctx context.Context, args []any) (any, error) {
 	return result, nil
 }
 
-// jqArgReader returns the row's value as a jq value (nil for NULL).
-type jqArgReader func(row uint64) (any, error)
+// argReader returns the row's value as a jq value (nil for NULL).
+type argReader func(row uint64) (any, error)
 
-func newJqArgReader(ctx context.Context, v *vector.Vector) (jqArgReader, error) {
+func newArgReader(ctx context.Context, v *vector.Vector) (argReader, error) {
 	// typeswitch:partial jq functions exchange bool, integer, float, character-string and JSON values only.
 	switch v.GetType().Oid {
 	case types.T_bool:
-		return fixedJqReader[bool](v), nil
+		return fixedReader[bool](v), nil
 	case types.T_int8:
-		return fixedJqReader[int8](v), nil
+		return fixedReader[int8](v), nil
 	case types.T_int16:
-		return fixedJqReader[int16](v), nil
+		return fixedReader[int16](v), nil
 	case types.T_int32:
-		return fixedJqReader[int32](v), nil
+		return fixedReader[int32](v), nil
 	case types.T_int64:
-		return fixedJqReader[int64](v), nil
+		return fixedReader[int64](v), nil
 	case types.T_uint8:
-		return fixedJqReader[uint8](v), nil
+		return fixedReader[uint8](v), nil
 	case types.T_uint16:
-		return fixedJqReader[uint16](v), nil
+		return fixedReader[uint16](v), nil
 	case types.T_uint32:
-		return fixedJqReader[uint32](v), nil
+		return fixedReader[uint32](v), nil
 	case types.T_uint64:
-		return fixedJqReader[uint64](v), nil
+		return fixedReader[uint64](v), nil
 	case types.T_float32:
-		return fixedJqReader[float32](v), nil
+		return fixedReader[float32](v), nil
 	case types.T_float64:
-		return fixedJqReader[float64](v), nil
+		return fixedReader[float64](v), nil
 	case types.T_char, types.T_varchar, types.T_text:
 		p := vector.GenerateFunctionStrParameter(v)
 		return func(row uint64) (any, error) {
@@ -253,7 +262,7 @@ func newJqArgReader(ctx context.Context, v *vector.Vector) (jqArgReader, error) 
 			if null {
 				return nil, nil
 			}
-			text, err := marshalJSONForFloatStringProof(ctx, types.DecodeJson(raw))
+			text, err := types.DecodeJson(raw).MarshalJSONIn(ctx)
 			if err != nil {
 				return nil, err
 			}
@@ -269,7 +278,7 @@ func newJqArgReader(ctx context.Context, v *vector.Vector) (jqArgReader, error) 
 	return nil, moerr.NewNotSupportedf(ctx, "jq function argument of type %s", v.GetType().String())
 }
 
-func fixedJqReader[T bool | int8 | int16 | int32 | int64 | uint8 | uint16 | uint32 | uint64 | float32 | float64](v *vector.Vector) jqArgReader {
+func fixedReader[T bool | int8 | int16 | int32 | int64 | uint8 | uint16 | uint32 | uint64 | float32 | float64](v *vector.Vector) argReader {
 	p := vector.GenerateFunctionFixedTypeParameter[T](v)
 	return func(row uint64) (any, error) {
 		x, null := p.GetValue(row)
@@ -281,8 +290,8 @@ func fixedJqReader[T bool | int8 | int16 | int32 | int64 | uint8 | uint16 | uint
 	}
 }
 
-// jqResultWriter appends one program result; nil appends NULL.
-type jqResultWriter func(value any) error
+// resultWriter appends one program result; nil appends NULL.
+type resultWriter func(value any) error
 
 // jqInteger returns value as an integer: a jq int, a big integer, or a float
 // with no fractional part (jq numbers are doubles).
@@ -331,7 +340,7 @@ func jqTypeName(value any) string {
 	return "null"
 }
 
-func newJqResultWriter(ctx context.Context, result vector.FunctionResultWrapper) (jqResultWriter, error) {
+func newResultWriter(ctx context.Context, result vector.FunctionResultWrapper) (resultWriter, error) {
 	typ := *result.GetResultVector().GetType()
 	mismatch := func(value any) error {
 		return moerr.NewInvalidInputf(ctx, "jq function returned a %s, expected %s", jqTypeName(value), typ.String())
@@ -354,21 +363,21 @@ func newJqResultWriter(ctx context.Context, result vector.FunctionResultWrapper)
 			return rs.Append(b, false)
 		}, nil
 	case types.T_int8:
-		return signedJqWriter[int8](result, math.MinInt8, math.MaxInt8, mismatch, outOfRange), nil
+		return signedWriter[int8](result, math.MinInt8, math.MaxInt8, mismatch, outOfRange), nil
 	case types.T_int16:
-		return signedJqWriter[int16](result, math.MinInt16, math.MaxInt16, mismatch, outOfRange), nil
+		return signedWriter[int16](result, math.MinInt16, math.MaxInt16, mismatch, outOfRange), nil
 	case types.T_int32:
-		return signedJqWriter[int32](result, math.MinInt32, math.MaxInt32, mismatch, outOfRange), nil
+		return signedWriter[int32](result, math.MinInt32, math.MaxInt32, mismatch, outOfRange), nil
 	case types.T_int64:
-		return signedJqWriter[int64](result, math.MinInt64, math.MaxInt64, mismatch, outOfRange), nil
+		return signedWriter[int64](result, math.MinInt64, math.MaxInt64, mismatch, outOfRange), nil
 	case types.T_uint8:
-		return unsignedJqWriter[uint8](result, math.MaxUint8, mismatch, outOfRange), nil
+		return unsignedWriter[uint8](result, math.MaxUint8, mismatch, outOfRange), nil
 	case types.T_uint16:
-		return unsignedJqWriter[uint16](result, math.MaxUint16, mismatch, outOfRange), nil
+		return unsignedWriter[uint16](result, math.MaxUint16, mismatch, outOfRange), nil
 	case types.T_uint32:
-		return unsignedJqWriter[uint32](result, math.MaxUint32, mismatch, outOfRange), nil
+		return unsignedWriter[uint32](result, math.MaxUint32, mismatch, outOfRange), nil
 	case types.T_uint64:
-		return unsignedJqWriter[uint64](result, math.MaxUint64, mismatch, outOfRange), nil
+		return unsignedWriter[uint64](result, math.MaxUint64, mismatch, outOfRange), nil
 	case types.T_float32:
 		rs := vector.MustFunctionResult[float32](result)
 		return func(value any) error {
@@ -379,7 +388,7 @@ func newJqResultWriter(ctx context.Context, result vector.FunctionResultWrapper)
 			if !ok {
 				return mismatch(value)
 			}
-			if !scriptFloatInRange(f, math.MaxFloat32) {
+			if !udf.FloatInRange(f, math.MaxFloat32) {
 				return outOfRange(value)
 			}
 			return rs.Append(float32(f), false)
@@ -394,7 +403,7 @@ func newJqResultWriter(ctx context.Context, result vector.FunctionResultWrapper)
 			if !ok {
 				return mismatch(value)
 			}
-			if !scriptFloatInRange(f, math.MaxFloat64) {
+			if !udf.FloatInRange(f, math.MaxFloat64) {
 				return outOfRange(value)
 			}
 			return rs.Append(f, false)
@@ -420,17 +429,17 @@ func newJqResultWriter(ctx context.Context, result vector.FunctionResultWrapper)
 		}, nil
 	case types.T_json:
 		rs := vector.MustFunctionResult[types.Varlena](result)
-		var enc JqEncoder
-		enc.intialize(false, 0)
+		var enc Encoder
+		enc.Init(false, 0)
 		return func(value any) error {
 			if value == nil {
 				return rs.AppendBytes(nil, true)
 			}
-			defer enc.done()
-			if err := enc.encode(value); err != nil {
+			defer enc.Reset()
+			if err := enc.Encode(value); err != nil {
 				return err
 			}
-			bj, err := bytejson.ParseFromByteSlice(enc.bytes())
+			bj, err := bytejson.ParseFromByteSlice(enc.Bytes())
 			if err != nil {
 				return err
 			}
@@ -440,9 +449,9 @@ func newJqResultWriter(ctx context.Context, result vector.FunctionResultWrapper)
 	return nil, moerr.NewNotSupportedf(ctx, "jq function return type %s", typ.String())
 }
 
-func signedJqWriter[T int8 | int16 | int32 | int64](
+func signedWriter[T int8 | int16 | int32 | int64](
 	result vector.FunctionResultWrapper, lo, hi int64, mismatch, outOfRange func(any) error,
-) jqResultWriter {
+) resultWriter {
 	rs := vector.MustFunctionResult[T](result)
 	return func(value any) error {
 		if value == nil {
@@ -459,9 +468,9 @@ func signedJqWriter[T int8 | int16 | int32 | int64](
 	}
 }
 
-func unsignedJqWriter[T uint8 | uint16 | uint32 | uint64](
+func unsignedWriter[T uint8 | uint16 | uint32 | uint64](
 	result vector.FunctionResultWrapper, hi uint64, mismatch, outOfRange func(any) error,
-) jqResultWriter {
+) resultWriter {
 	rs := vector.MustFunctionResult[T](result)
 	return func(value any) error {
 		if value == nil {
@@ -476,119 +485,4 @@ func unsignedJqWriter[T uint8 | uint16 | uint32 | uint64](
 		}
 		return rs.Append(T(i.Uint64()), false)
 	}
-}
-
-// opJqUdf evaluates JqUdfFunctionName. The program is compiled on the first
-// batch and kept for the life of the expression executor.
-type opJqUdf struct {
-	routine *jqRoutine
-}
-
-func newOpJqUdf() *opJqUdf {
-	return &opJqUdf{}
-}
-
-func (op *opJqUdf) eval(params []*vector.Vector, result vector.FunctionResultWrapper,
-	proc *process.Process, length int) error {
-	if err := op.prepare(proc.Ctx, params); err != nil {
-		return err
-	}
-	write, err := newJqResultWriter(proc.Ctx, result)
-	if err != nil {
-		return err
-	}
-	return op.run(proc.Ctx, params[2:], length, write)
-}
-
-// evalMulti runs a function declared RETURNS (t1, ..., tN): the program
-// returns an array of N values per row, value i going to results[i].
-func (op *opJqUdf) evalMulti(params []*vector.Vector, results []vector.FunctionResultWrapper,
-	proc *process.Process, length int) error {
-	ctx := proc.Ctx
-	if err := op.prepare(ctx, params); err != nil {
-		return err
-	}
-	writes := make([]jqResultWriter, len(results))
-	for i, result := range results {
-		write, err := newJqResultWriter(ctx, result)
-		if err != nil {
-			return err
-		}
-		writes[i] = write
-	}
-	return op.run(ctx, params[2:], length, func(value any) error {
-		if value == nil {
-			// null is a row whose values are all NULL.
-			for _, write := range writes {
-				if err := write(nil); err != nil {
-					return err
-				}
-			}
-			return nil
-		}
-		values, ok := value.([]any)
-		if !ok {
-			return moerr.NewInvalidInputf(ctx, "jq function returned %s, expected an array of %d values", jqTypeName(value), len(writes))
-		}
-		if len(values) != len(writes) {
-			return moerr.NewInvalidInputf(ctx, "jq function returned %d values, expected %d", len(values), len(writes))
-		}
-		for i, write := range writes {
-			if err := write(values[i]); err != nil {
-				return err
-			}
-		}
-		return nil
-	})
-}
-
-// prepare compiles the program of the call's constant body, on the first batch.
-func (op *opJqUdf) prepare(ctx context.Context, params []*vector.Vector) error {
-	if len(params) < 2 || !params[0].IsConst() || params[0].IsConstNull() {
-		return moerr.NewInternalError(ctx, "jq function call has no constant body")
-	}
-	if op.routine != nil {
-		return nil
-	}
-	raw, _ := vector.GenerateFunctionStrParameter(params[0]).GetStrValue(0)
-	body, err := DecodeJqRoutineBody(string(raw))
-	if err != nil {
-		return err
-	}
-	if len(body.ArgNames) != len(params)-2 {
-		return moerr.NewInternalErrorf(ctx, "jq function has %d arguments, called with %d", len(body.ArgNames), len(params)-2)
-	}
-	op.routine, err = compileJqRoutine(ctx, body)
-	return err
-}
-
-// run evaluates the program once per row of args and hands each result to emit.
-func (op *opJqUdf) run(ctx context.Context, args []*vector.Vector, length int, emit jqResultWriter) error {
-	readers := make([]jqArgReader, len(args))
-	for i, arg := range args {
-		reader, err := newJqArgReader(ctx, arg)
-		if err != nil {
-			return err
-		}
-		readers[i] = reader
-	}
-	for row := uint64(0); row < uint64(length); row++ {
-		// A fresh slice per row: it is the program's input, which the
-		// result may contain.
-		values := make([]any, len(readers))
-		var err error
-		for i, read := range readers {
-			if values[i], err = read(row); err != nil {
-				return err
-			}
-		}
-		value, err := op.routine.run(ctx, values)
-		if err != nil {
-			return err
-		}
-		if err = emit(value); err != nil {
-			return err
-		}
-	}
-	return nil
 }

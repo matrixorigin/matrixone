@@ -17,6 +17,9 @@ package plan
 import (
 	"testing"
 
+	jqudf "github.com/matrixorigin/matrixone/pkg/udf/jq"
+	starlarkudf "github.com/matrixorigin/matrixone/pkg/udf/starlark"
+
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
@@ -54,11 +57,11 @@ func TestShowCreateFunctionSQL(t *testing.T) {
 	sqlSource := "select a + b\n  from t where s = 'x\\y'"
 	multiSQL, err := function.EncodeSQLReturnsBody(function.EncodeSQLRadixBody(sqlSource, true), values)
 	require.NoError(t, err)
-	starlark, err := function.EncodeStarlarkRoutineBody(function.NewStarlarkRoutineBody("f", "def f(a):\n  return a"))
+	starlark, err := starlarkudf.EncodeBody(starlarkudf.NewBody("f", "def f(a):\n  return a"))
 	require.NoError(t, err)
-	jq := function.NewJqRoutineBody(".a + 1", []string{"a"})
+	jq := jqudf.NewBody(".a + 1", []string{"a"})
 	jq.Returns = values
-	jqBody, err := function.EncodeJqRoutineBody(jq)
+	jqBody, err := jqudf.EncodeBody(jq)
 	require.NoError(t, err)
 	py := pythonBody(t, decimal, values)
 	table, err := EncodeTableUdfReturnDescriptor(ctx,

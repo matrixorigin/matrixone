@@ -19,6 +19,8 @@ import (
 	"encoding/json"
 	"testing"
 
+	starlarkudf "github.com/matrixorigin/matrixone/pkg/udf/starlark"
+
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
@@ -151,7 +153,7 @@ func TestResolveUdaUdfs(t *testing.T) {
 		function.NewReturnValue("", types.T_float64.ToType()),
 		function.NewReturnValue("", types.T_int64.ToType()),
 	}
-	pairBody, err := function.EncodeStarlarkRoutineBody(function.StarlarkRoutineBody{
+	pairBody, err := starlarkudf.EncodeBody(starlarkudf.Body{
 		DefinitionSchemaVersion: udf.StarlarkDefinitionSchemaVersion,
 		Handler:                 "main",
 		Source:                  "def main(s, n, x): return (s, n)",

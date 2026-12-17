@@ -94,6 +94,25 @@ select sl_add(5, 6), sl_flag(true, 'ok');
 drop database udf_starlark_clone;
 
 use udf_starlark;
+-- MODE VECTOR calls main(n, a, ...) once per batch with a frozen list of n
+-- values per argument, NULL as None; it returns a list or tuple of n values.
+create function sl_vec(a int, b varchar(20)) returns varchar(64) language starlark as 'def main(n, a, b):\n    return ["%d:%s:%s" % (n, a[i], b[i]) for i in range(n)]' mode vector;
+select a, sl_vec(a, b) from t order by a;
+select a, sl_vec(a, 'k') from t where a > 1 order by a;
+select a from t where sl_vec(a, b) like '4:None%';
+show create function sl_vec;
+create function sl_vec_pair(a int) returns (lo int, hi varchar(10)) language starlark as 'def main(n, a):\n    return ([None if x == None else x * 10 for x in a], [None if x == None else str(x) for x in a])' mode vector;
+select a, sl_vec_pair(a).lo, sl_vec_pair(a).hi from t order by a;
+create function sl_vec_short(a int) returns int language starlark as 'def main(n, a): return a[:1]' mode vector;
+select sl_vec_short(a) from t;
+create function sl_vec_mutate(a int) returns int language starlark as 'def main(n, a):\n    a.append(1)\n    return a' mode vector;
+select sl_vec_mutate(a) from t;
+create function sl_vec_scalar(a int) returns int language starlark as 'def main(a): return a' mode vector;
+create function sql_vec(a int) returns int language sql as '$1' mode vector;
+-- As in MySQL, a partition expression calls built-in functions only.
+create table sl_part(a int) partition by hash(sl_add(a, 1)) partitions 2;
+create table sl_part(a int) partition by range(sl_add(a, 1)) (partition p0 values less than (10), partition p1 values less than maxvalue);
+
 drop function sl_add(int, int);
 select sl_add(1, 2);
 drop database udf_starlark;

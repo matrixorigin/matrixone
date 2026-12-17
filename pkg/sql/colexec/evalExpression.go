@@ -619,7 +619,9 @@ func newExpressionExecutorWithAllocation(
 		return executor, nil
 
 	case *plan.Expr_F:
-		if routineCall := t.F.GetRoutineCall(); routineCall != nil {
+		// A Starlark or jq routine call runs as the call of its language's
+		// built-in, whose execution binds the body to the language's runtime.
+		if routineCall := t.F.GetRoutineCall(); routineCall != nil && !function.IsScriptLanguage(routineCall.Language) {
 			executor, err := newRoutineCallExecutor(proc, t.F, routineCall, typ, selection)
 			if err != nil {
 				return nil, err

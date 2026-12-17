@@ -536,7 +536,7 @@ func (body PythonRoutineBody) Validate() error {
 		}
 	}
 	if body.ReturnTypes != nil {
-		if err := validateReturnValues(body.ReturnValues(), func(types.T) bool { return true }, "Python"); err != nil {
+		if err := udf.ValidateReturnValues(body.ReturnValues(), func(types.T) bool { return true }, "Python"); err != nil {
 			return err
 		}
 		if body.ReturnNames != nil && body.ReturnNames[0] == "" {
@@ -635,10 +635,10 @@ func (u *Udf) GetRoutineCall() (*plan.RoutineCall, error) {
 }
 
 // getInProcessRoutineCall builds the common catalog envelope for a current
-// SQL, Starlark or jq revision. The binder expands a SQL body and turns a
-// script call into a built-in call, but the exact revision and integrity
-// key are retained in the plan dependency so replace/drop cannot silently
-// reuse the old definition.
+// SQL, Starlark or jq revision. The binder expands a SQL body; a script call
+// runs the body this record carries. The exact revision and integrity key are
+// retained in the plan dependency so replace/drop cannot silently reuse the
+// old definition.
 func (u *Udf) getInProcessRoutineCall() (*plan.RoutineCall, error) {
 	schemaVersion, _ := udf.InProcessDefinitionSchemaVersion(u.Language)
 	if u.FunctionID <= 0 || u.DatabaseID == 0 || u.Revision == 0 || u.NamespaceVersion == 0 {
@@ -653,6 +653,10 @@ func (u *Udf) getInProcessRoutineCall() (*plan.RoutineCall, error) {
 		arguments[index] = type2PlanType(typ)
 	}
 	returnType := type2PlanType(u.GetRetType())
+	var scriptBody string
+	if IsScriptLanguage(u.Language) {
+		scriptBody = u.Body
+	}
 	volatility := u.Volatility
 	if volatility == "" {
 		volatility = "VOLATILE"
@@ -679,11 +683,13 @@ func (u *Udf) getInProcessRoutineCall() (*plan.RoutineCall, error) {
 		MayError:      true,
 		SecurityMode:  "DEFINER",
 		Leakproof:     false,
-		// Script languages carry their fingerprint in the same in-process
-		// implementation record; Language tells them apart.
+		// Script languages carry their fingerprint, and the body the call
+		// runs, in the same in-process implementation record; Language tells
+		// them apart.
 		Implementation: &plan.RoutineCall_Sql{Sql: &plan.SqlRoutineImplementation{
 			DefinitionFingerprint:           []byte(u.DefinitionFingerprint),
 			SemanticDefinitionSchemaVersion: int32(u.SemanticDefinitionSchemaVersion),
+			Body:                            scriptBody,
 		}},
 	}, nil
 }

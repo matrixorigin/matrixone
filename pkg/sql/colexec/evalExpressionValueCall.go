@@ -109,7 +109,8 @@ func bindValueCalls(picks *ValuePicks, exprs ...*plan.Expr) map[*plan.Function]*
 			for _, arg := range t.F.Args {
 				volatile = visit(arg) || volatile
 			}
-			if t.F.ValueIndex > 0 && t.F.RoutineCall == nil && !volatile {
+			if t.F.ValueIndex > 0 && !volatile &&
+				(t.F.RoutineCall == nil || function.IsScriptLanguage(t.F.RoutineCall.Language)) {
 				calls = append(calls, t.F)
 			}
 			ov, ok := function.GetFunctionByIdWithoutError(t.F.GetFunc().GetObj())

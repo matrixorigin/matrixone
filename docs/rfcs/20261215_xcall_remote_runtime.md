@@ -189,6 +189,17 @@ filled an output owns it". The native runtime owns `malloc` buffers, freed by
 `XCall_FreeVec`, as today. The remote and in-process runtimes own mpool
 vectors (section 4). `Free` goes to the owning runtime.
 
+**As built (phase 4).** The registry is `pkg/xcall/registry`; Starlark and jq
+are its first runtimes. They need neither the statement context nor `want`
+when they bind, and the evaluator already reuses its result vector across
+batches and scatters a partial selection back, so the interface that landed is
+narrower than the one above: `Fingerprint(body, argTypes, returnType)`,
+`Bind(ctx, def)`, and a `Callable` whose `Call` takes the evaluator's argument
+vectors and result wrappers directly (the `VectorCallable` form; a nil output
+is a value the call site does not use). An in-process runtime's outputs are
+therefore the evaluator's own vectors, and `GoOutputs` is not needed. The
+remote and native runtimes keep the interfaces of phases 1 to 3.
+
 ## 2. One evaluator
 
 The builtin function executor (`FunctionExpressionExecutor`) is the one
@@ -594,6 +605,22 @@ defaults, `ON UPDATE`, generated columns, functional indexes and any other
 stored plan expression). If any can hold one of the two ids, the id stays
 resolvable as an alias that binds to the new runtime.
 
+**As built (phase 4).** Calls bind as routine calls: the arguments are the
+call's own, and the `RoutineCall` carries the catalog body
+(`SqlRoutineImplementation.body`), which the evaluator binds to the language's
+registered runtime once per function instance. The persisted-expression check
+found one place that stores a bound expression and accepted a user-defined
+function: a partition expression (`PARTITION BY HASH | RANGE | LIST` of an
+expression). Column defaults, `ON UPDATE`, generated columns and functional
+indexes bind without a query builder, which already refuses user-defined
+functions. So `STARLARK_UDF` and `JQ_UDF` stay: a stored
+`__mo_starlark_udf(body, NULL, args)` runs the body on the new runtime, and a
+new call carries the id as well, so the planner sees the same internal,
+volatile call as before. New partition expressions refuse user-defined
+functions, as MySQL does ("This partition function is not allowed"). A script
+call has no call site id: its runtime keeps no per-site state, and two calls
+of one function on the same arguments remain the same expression.
+
 **Cost.** One interface call per batch, against an interpreter call per row;
 the per-batch work of the evaluator is constant (section 2).
 
@@ -658,6 +685,24 @@ format), computing a result per distinct value of a low-cardinality column
 and indexing it per row, or returning a column it can build without a
 Starlark loop. The documentation says so. `SCALAR` stays the default for
 both languages.
+
+**As measured (phase 4).** Through the whole evaluator (`BenchmarkScriptVector`
+in `pkg/sql/plan`: 1M rows, 8192-row batches, one slow core of the build
+host, median of 3), nanoseconds per row:
+
+| Function | `SCALAR` | `VECTOR` | Gain |
+|---|---:|---:|---:|
+| Starlark, returns its first argument | 96 | 19 | 5.1x |
+| Starlark, `a + b` | 284 | 320 (`range` loop), 407 (`zip`) | none |
+| Starlark, a 32-entry table built from a CONST argument, indexed per row | 3871 | 149 | 26x |
+| Starlark, a 32-step loop per value of a 16-value DICT column | 3585 | 223 | 16x |
+| jq, `$a + $b` / `map(.[0] + .[1])` | 2029 | 797 | 2.5x |
+| jq, a table built from a CONST argument, indexed per row | 20000 | 1080 | 19x |
+| jq, a 32-step reduction per value of a 16-value DICT column | 19651 | 1229 | 16x |
+
+The shape of the prototype's table holds: jq gains on every program, and
+Starlark gains only where the handler does per-batch or per-distinct-value
+work that `SCALAR` repeats per row.
 
 ## 9. Native UDFs: `LANGUAGE LIB` and `LANGUAGE C` (#34644)
 

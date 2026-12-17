@@ -1614,8 +1614,12 @@ type Execution struct {
 }
 
 // GetPlanExecution is GetPlanExecuteMethod, with the callable output of an
-// overload that has one.
+// overload that has one. A script routine call runs on its language's
+// runtime.
 func (ov *overload) GetPlanExecution(f *plan.Function) (Execution, error) {
+	if isScriptRoutineCall(f) {
+		return scriptExecution(f)
+	}
 	if f.GetValueIndex() == 0 && ov.newCallableOp != nil {
 		op := ov.newCallableOp()
 		return Execution{Eval: op.Eval, Reset: op.Reset, Free: op.Free, Retained: op.RetainedBytes, Output: op.Output, Strict: op.Strict()}, nil

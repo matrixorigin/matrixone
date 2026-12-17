@@ -256,8 +256,19 @@ func TestStarlarkFunctionLanguage(t *testing.T) {
 	defer imported.Free()
 	require.Error(t, imported.(*tree.CreateFunction).Valid())
 
+	// MODE VECTOR calls the handler once per batch; a NULL policy is
+	// Python's.
+	vectorMode, err := ParseOne(context.Background(),
+		"create function sl (x int) returns int language starlark as 'def main(n, x): return x' mode vector", 1)
+	require.NoError(t, err)
+	defer vectorMode.Free()
+	require.NoError(t, vectorMode.(*tree.CreateFunction).Valid())
+	require.Equal(t, "VECTOR", vectorMode.(*tree.CreateFunction).Mode)
+	require.Equal(t,
+		"create function sl (x int) returns int language starlark as 'def main(n, x): return x' mode vector",
+		tree.String(vectorMode, dialect.MYSQL))
 	options, err := ParseOne(context.Background(),
-		"create function sl (x int) returns int language starlark as 'def main(x): return x' mode vector", 1)
+		"create function sl (x int) returns int language starlark as 'def main(x): return x' returns null on null input", 1)
 	require.NoError(t, err)
 	defer options.Free()
 	require.ErrorContains(t, options.(*tree.CreateFunction).Valid(), "require LANGUAGE PYTHON")
@@ -287,13 +298,20 @@ func TestJqFunctionLanguage(t *testing.T) {
 	for _, bad := range []string{
 		"create function jf (x int) returns int language jq as '.' handler 'main'",
 		"create function jf (x int) returns int language jq import 'lib.jq'",
-		"create function jf (x int) returns int language jq as '.' mode vector",
+		"create function jf (x int) returns int language jq as '.' returns null on null input",
 	} {
 		stmt, err := ParseOne(context.Background(), bad, 1)
 		require.NoError(t, err, bad)
 		require.Error(t, stmt.(*tree.CreateFunction).Valid(), bad)
 		stmt.Free()
 	}
+
+	vectorMode, err := ParseOne(context.Background(),
+		"create function jf (x int) returns int language jq as '$x' mode vector", 1)
+	require.NoError(t, err)
+	defer vectorMode.Free()
+	require.NoError(t, vectorMode.(*tree.CreateFunction).Valid())
+	require.Equal(t, "VECTOR", vectorMode.(*tree.CreateFunction).Mode)
 }
 
 func TestPythonOptionKeywordsPreserveBareIdentifiers(t *testing.T) {

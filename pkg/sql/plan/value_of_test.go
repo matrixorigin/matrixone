@@ -20,6 +20,9 @@ import (
 	"strings"
 	"testing"
 
+	jqudf "github.com/matrixorigin/matrixone/pkg/udf/jq"
+	starlarkudf "github.com/matrixorigin/matrixone/pkg/udf/starlark"
+
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
@@ -54,22 +57,22 @@ func (c *multiValueMockCompilerContext) ResolveUdf(name string, _ []*plan.Expr) 
 	}
 	switch name {
 	case "mv":
-		body := function.NewStarlarkRoutineBody("", "def main(a): return (a, str(a))")
+		body := starlarkudf.NewBody("", "def main(a): return (a, str(a))")
 		body.Returns = []function.ReturnValue{function.NewReturnValue("total", i64), function.NewReturnValue("label", vc)}
-		raw, err := function.EncodeStarlarkRoutineBody(body)
+		raw, err := starlarkudf.EncodeBody(body)
 		require.NoError(c.t, err)
 		return identity(&function.Udf{Body: raw, RetType: function.MultiReturnTypeName(2)}, udf.LanguageStarlark), nil
 	case "nv":
 		// a value named `1`, which is not value 1
-		body := function.NewStarlarkRoutineBody("", "def main(a): return (a, a + 100)")
+		body := starlarkudf.NewBody("", "def main(a): return (a, a + 100)")
 		body.Returns = []function.ReturnValue{function.NewReturnValue("lo", i64), function.NewReturnValue("1", i64)}
-		raw, err := function.EncodeStarlarkRoutineBody(body)
+		raw, err := starlarkudf.EncodeBody(body)
 		require.NoError(c.t, err)
 		return identity(&function.Udf{Body: raw, RetType: function.MultiReturnTypeName(2)}, udf.LanguageStarlark), nil
 	case "jv":
-		body := function.NewJqRoutineBody("[$a, $a]", []string{"a"})
+		body := jqudf.NewBody("[$a, $a]", []string{"a"})
 		body.Returns = []function.ReturnValue{function.NewReturnValue("", i64), function.NewReturnValue("", i64)}
-		raw, err := function.EncodeJqRoutineBody(body)
+		raw, err := jqudf.EncodeBody(body)
 		require.NoError(c.t, err)
 		return identity(&function.Udf{Body: raw, RetType: function.MultiReturnTypeName(2)}, udf.LanguageJq), nil
 	case "qv":
@@ -109,15 +112,15 @@ func (c *multiValueMockCompilerContext) ResolveUdf(name string, _ []*plan.Expr) 
 		return u, nil
 	case "cv":
 		// takes and returns two values, as a COMBINEFUNC does a state
-		body := function.NewStarlarkRoutineBody("", "def main(a, b): return (a, b)")
+		body := starlarkudf.NewBody("", "def main(a, b): return (a, b)")
 		body.Returns = []function.ReturnValue{function.NewReturnValue("", i64), function.NewReturnValue("", i64)}
-		raw, err := function.EncodeStarlarkRoutineBody(body)
+		raw, err := starlarkudf.EncodeBody(body)
 		require.NoError(c.t, err)
 		u := identity(&function.Udf{Body: raw, RetType: function.MultiReturnTypeName(2)}, udf.LanguageStarlark)
 		u.ArgsType = []types.Type{i64, i64}
 		return u, nil
 	case "sv":
-		raw, err := function.EncodeStarlarkRoutineBody(function.NewStarlarkRoutineBody("", "def main(a): return a"))
+		raw, err := starlarkudf.EncodeBody(starlarkudf.NewBody("", "def main(a): return a"))
 		require.NoError(c.t, err)
 		return identity(&function.Udf{Body: raw, RetType: "bigint"}, udf.LanguageStarlark), nil
 	}
@@ -178,8 +181,8 @@ func TestBindValueOf(t *testing.T) {
 	for _, f := range calls {
 		require.Len(t, f.ReturnTypes, 2)
 		indexes[f.ValueIndex]++
-		// the carrier has the type of the value picked
-		require.Equal(t, f.ReturnTypes[f.ValueIndex-1].Id, f.Args[1].Typ.Id)
+		// the routine call returns the value picked
+		require.Equal(t, f.ReturnTypes[f.ValueIndex-1].Id, f.RoutineCall.ReturnType.Id)
 	}
 	require.Positive(t, indexes[1])
 	require.Positive(t, indexes[2])

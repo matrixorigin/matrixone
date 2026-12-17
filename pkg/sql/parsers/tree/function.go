@@ -258,9 +258,10 @@ type CreateFunction struct {
 	Import     bool
 	Body       string
 	Handler    string
-	// Mode and NullPolicy are Python routine options. Empty values mean that
-	// the language default applies; the frontend persists the resolved values
-	// in the routine body so execution never has to infer them later.
+	// Mode (Python, Starlark, jq) and NullPolicy (Python) are routine
+	// options. Empty values mean that the language default applies; the
+	// frontend persists the resolved values in the routine body so execution
+	// never has to infer them later.
 	Mode       string
 	NullPolicy string
 	// Aggregate makes the statement CREATE AGGREGATE: Args are its inputs
@@ -601,10 +602,10 @@ func (node *CreateFunction) Valid() error {
 		if node.Import {
 			return moerr.NewInvalidInputNoCtx("Starlark functions take an inline body; IMPORT is not supported")
 		}
-		if node.Mode != "" || node.NullPolicy != "" {
+		if node.NullPolicy != "" {
 			return moerr.NewInvalidInputNoCtx("Python function options require LANGUAGE PYTHON")
 		}
-		return nil
+		return node.validScriptMode("Starlark")
 	case string(JQ):
 		if node.Import {
 			return moerr.NewInvalidInputNoCtx("jq functions take an inline body; IMPORT is not supported")
@@ -612,10 +613,10 @@ func (node *CreateFunction) Valid() error {
 		if node.Handler != "" {
 			return moerr.NewInvalidInputNoCtx("jq functions take no HANDLER")
 		}
-		if node.Mode != "" || node.NullPolicy != "" {
+		if node.NullPolicy != "" {
 			return moerr.NewInvalidInputNoCtx("Python function options require LANGUAGE PYTHON")
 		}
-		return nil
+		return node.validScriptMode("jq")
 	case string(PYTHON):
 		if node.Import {
 			return moerr.NewNotSupportedNoCtx("Python artifact import requires the immutable artifact catalog")
@@ -636,6 +637,19 @@ func (node *CreateFunction) Valid() error {
 	default:
 		return moerr.NewInvalidArgNoCtx("function language", node.Language)
 	}
+}
+
+// validScriptMode checks the MODE of a Starlark or jq function: SCALAR (the
+// handler is called per row) or VECTOR (once per batch).
+func (node *CreateFunction) validScriptMode(label string) error {
+	if node.Mode == "" {
+		return nil
+	}
+	node.Mode = strings.ToUpper(node.Mode)
+	if node.Mode != "SCALAR" && node.Mode != "VECTOR" {
+		return moerr.NewInvalidArgNoCtx(label+" function mode", node.Mode)
+	}
+	return nil
 }
 
 func (node *CreateFunction) Format(ctx *FmtCtx) {
