@@ -43,7 +43,7 @@ id
 restore table recovery_case_db.`Tt`{snapshot="recovery_case_s"};
 internal error: table Tt not exists at snapshot recovery_case_s
 restore database recovery_case_db table Tt from pitr recovery_case_p '{{recovery_case_time}}';
-internal error: table 'Tt' not exists at pitr 'recovery_case_p'
+internal error: database 'recovery_case_db' table 'Tt' does not exists at timestamp: 2026-01-01 00:00:00
 select id from recovery_case_db.TT;
 id
 1
@@ -51,7 +51,7 @@ select id from recovery_case_db.tt;
 id
 112
 create database `RecoveryMixedDb`;
-create table `RecoveryMixedDb`.`MixedTable` (id int primary key);
+create table RecoveryMixedDb.MixedTable (id int primary key);
 insert into `RecoveryMixedDb`.`MixedTable` values (3);
 create snapshot recovery_mixed_s for database `RecoveryMixedDb`;
 show recovery_window for database `RecoveryMixedDb`;

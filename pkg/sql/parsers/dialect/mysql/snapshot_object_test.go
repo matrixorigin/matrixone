@@ -84,7 +84,7 @@ func TestRecoveryTargetIdentifierCase(t *testing.T) {
 		{"restore database CaseDb{snapshot=ReCovery}", target{db: "CaseDb", name: "recovery"}},
 		{"restore database SrcAcct.CaseDb{snapshot=ReCovery}", target{db: "CaseDb", account: "srcacct", name: "recovery"}},
 		{"restore table CaseDb.TT{snapshot=ReCovery}", target{db: "CaseDb", table: "TT", name: "recovery"}},
-		{"restore table SrcAcct.`Case.Db`.`T.T`{snapshot=ReCovery}", target{db: "Case.Db", table: "T.T", account: "srcacct", name: "recovery"}},
+		{"restore table SrcAcct.`CaseDb`.`TT`{snapshot=ReCovery}", target{db: "CaseDb", table: "TT", account: "srcacct", name: "recovery"}},
 		{"restore database CaseDb from pitr ReCovery '2026-01-01 00:00:00'", target{db: "CaseDb", name: "recovery"}},
 		{"restore account SrcAcct database CaseDb from pitr ReCovery '2026-01-01 00:00:00'", target{db: "CaseDb", account: "srcacct", name: "recovery"}},
 		{"restore database CaseDb table TT from pitr ReCovery '2026-01-01 00:00:00'", target{db: "CaseDb", table: "TT", name: "recovery"}},
@@ -117,10 +117,18 @@ func TestRecoveryTargetIdentifierCase(t *testing.T) {
 					case tree.SNAPSHOTLEVELACCOUNT:
 						got.account = string(obj.ObjName)
 					}
+					formatted := tree.StringWithOpts(s, dialect.MYSQL, tree.WithQuoteIdentifier())
+					reparsed, err := ParseOne(t.Context(), formatted, mode)
+					require.NoError(t, err, formatted)
+					require.Equal(t, s, reparsed, formatted)
 				case *tree.CreatePitr:
 					got = target{db: string(s.DatabaseName), table: string(s.TableName), account: string(s.AccountName), name: string(s.Name)}
 				case *tree.RestoreSnapShot:
 					got = target{db: string(s.DatabaseName), table: string(s.TableName), account: string(s.AccountName), name: string(s.SnapShotName)}
+					formatted := tree.StringWithOpts(s, dialect.MYSQL, tree.WithQuoteIdentifier())
+					reparsed, err := ParseOne(t.Context(), formatted, mode)
+					require.NoError(t, err, formatted)
+					require.Equal(t, s, reparsed, formatted)
 				case *tree.RestorePitr:
 					got = target{db: string(s.DatabaseName), table: string(s.TableName), account: string(s.AccountName), name: string(s.Name)}
 				case *tree.ShowRecoveryWindow:

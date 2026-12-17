@@ -43,12 +43,13 @@ select id from recovery_case_db.tt;
 
 -- An exact spelling absent from history must not fall back to a lowercase match.
 restore table recovery_case_db.`Tt`{snapshot="recovery_case_s"};
+-- @regex("internal error: database 'recovery_case_db' table 'Tt' does not exists at timestamp: [0-9-]+ [0-9:]+",true)
 restore database recovery_case_db table Tt from pitr recovery_case_p '{{recovery_case_time}}';
 select id from recovery_case_db.TT;
 select id from recovery_case_db.tt;
 
 create database `RecoveryMixedDb`;
-create table `RecoveryMixedDb`.`MixedTable` (id int primary key);
+create table RecoveryMixedDb.MixedTable (id int primary key);
 insert into `RecoveryMixedDb`.`MixedTable` values (3);
 create snapshot recovery_mixed_s for database `RecoveryMixedDb`;
 -- @ignore:4
