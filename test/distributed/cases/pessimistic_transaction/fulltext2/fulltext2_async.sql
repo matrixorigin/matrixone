@@ -109,5 +109,26 @@ select id from src where match(body, title) against('green') order by id;
 alter table src rename to src1;
 select id from src1 where match(body, title) against('green') order by id;
 
+-- REBUILD replaces the old tail with a marker above its high-water chunk.
+-- The first CDC append must take the next chunk after that marker.
+prepare capture_src_tail from @capture_src_tail_sql;
+execute capture_src_tail;
+deallocate prepare capture_src_tail;
+alter table src1 alter reindex ftidx fulltext2 force_sync;
+set @read_rebuilt_tail_sql = concat(
+    'select coalesce(count(*) = ? and min(chunk_id) = ', @src_tail_before_mutation, ' + 1 ',
+    'and max(chunk_id) = ', @src_tail_before_mutation, ' + ?, false) as tail_generation_ready ',
+    'from `', database(), '`.`', @src_ft2_index, '` where index_id = ''cdc_tail'' and tag = 1'
+);
+prepare read_rebuilt_tail from @read_rebuilt_tail_sql;
+set @expected_tail_chunks = 1;
+execute read_rebuilt_tail using @expected_tail_chunks, @expected_tail_chunks;
+insert into src1 values (11, 'orange', 't2');
+set @expected_tail_chunks = 2;
+-- @wait_expect(2, 120)
+execute read_rebuilt_tail using @expected_tail_chunks, @expected_tail_chunks;
+deallocate prepare read_rebuilt_tail;
+select id from src1 where match(body, title) against('orange') order by id;
+
 drop table src1;
 drop table src2;
