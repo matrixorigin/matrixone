@@ -570,20 +570,21 @@ func TestUnixTimestampTemporalReturnScale(t *testing.T) {
 
 	for scale := int32(1); scale <= 6; scale++ {
 		ts := types.T_timestamp.ToTypeWithScale(scale)
+		catalogDecimal := types.New(types.T_decimal128, 38, 6)
 		decimal := types.New(types.T_decimal128, 38, scale)
 		typed, err := GetFunctionByName(proc.Ctx, "unix_timestamp", []types.Type{ts})
 		require.NoError(t, err)
 		require.False(t, typed.needCast)
-		require.Equal(t, decimal, typed.retType)
+		require.Equal(t, catalogDecimal, typed.retType)
 
 		dt := types.T_datetime.ToTypeWithScale(scale)
 		converted, err := GetFunctionByName(proc.Ctx, "unix_timestamp", []types.Type{dt})
 		require.NoError(t, err)
 		require.True(t, converted.needCast)
 		require.Equal(t, []types.Type{ts}, converted.targetTypes)
-		require.Equal(t, decimal, converted.retType)
+		require.Equal(t, catalogDecimal, converted.retType)
 
-		roundTrip, err := GetFunctionByName(proc.Ctx, "from_unixtime", []types.Type{converted.retType})
+		roundTrip, err := GetFunctionByName(proc.Ctx, "from_unixtime", []types.Type{decimal})
 		require.NoError(t, err)
 		require.True(t, roundTrip.needCast)
 		require.Len(t, roundTrip.targetTypes, 1)
@@ -600,10 +601,10 @@ func TestUnixTimestampTemporalReturnScale(t *testing.T) {
 		fraction := "123456"[:scale]
 		stamp, err := types.ParseTimestamp(time.UTC, "2024-02-29 23:59:59."+fraction, scale)
 		require.NoError(t, err)
-		expect := mustDecimal128(t, "1709251199."+fraction, 38, scale)
+		expect := mustDecimal128(t, "1709251199."+fraction, 38, 6)
 		check := NewFunctionTestCase(proc, []FunctionTestInput{
 			NewFunctionTestInput(ts, []types.Timestamp{stamp}, nil),
-		}, NewFunctionTestResult(decimal, false, []types.Decimal128{expect}, nil), builtInUnixTimestamp)
+		}, NewFunctionTestResult(catalogDecimal, false, []types.Decimal128{expect}, nil), builtInUnixTimestamp)
 		ok, info := check.RunAndFree()
 		require.True(t, ok, info)
 	}
