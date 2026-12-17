@@ -312,7 +312,7 @@ func (srv *Server) GetCnSegmentMap() map[string]int32 {
 func (srv *Server) GetCnSegmentType(sid *objectio.Segmentid, tableId uint64, txnID []byte) int32 {
 	srv.cnSegmentMap.Lock()
 	defer srv.cnSegmentMap.Unlock()
-	return srv.cnSegmentMap.mp[segmentKey(txnID, tableId, sid)]
+	return lookupSegment(srv.cnSegmentMap.mp, txnID, tableId, sid)
 }
 
 // GenerateObject used to generate a new object name for CN
