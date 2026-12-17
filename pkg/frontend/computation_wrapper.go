@@ -1426,7 +1426,7 @@ func createCompile(
 	}
 	retCompile.SetSchedulingTraceRecorder(schedulingTrace)
 	if alter, ok := stmt.(*tree.AlterTable); ok {
-		retCompile.SetAlterCopyReplanner(func(names map[string]bool) (*plan2.Plan, error) {
+		retCompile.SetAlterCopyReplanner(func(_ *compile.Compile, names map[string]bool) (*plan2.Plan, error) {
 			return plan2.BuildAlterTableCopy(alter, ses.GetTxnCompileCtx(), names)
 		})
 	}

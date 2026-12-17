@@ -97,9 +97,14 @@ func ModifyColumn(
 		)
 	}
 
-	// If the column is referenced by a generated column, block the modification
-	if err := checkColumnWithGeneratedDependency(cctx.GetContext(), tableDef, nColName); err != nil {
-		return err
+	redefinesGenerated := oCol.GeneratedCol != nil && slices.ContainsFunc(nColSpec.Attributes, func(attr tree.ColumnAttribute) bool {
+		_, ok := attr.(*tree.AttributeGeneratedAlways)
+		return ok
+	})
+	if !redefinesGenerated {
+		if err := checkColumnWithGeneratedDependency(cctx.GetContext(), tableDef, nColName); err != nil {
+			return err
+		}
 	}
 
 	err := updateNewColumnInTableDef(cctx, tableDef, oCol, nColSpec, nPos)
@@ -119,32 +124,36 @@ func modifyColPosition(
 	pos *tree.ColumnPosition,
 ) error {
 	if pos != nil && pos.Typ != tree.ColumnPositionNone {
-		// Find old column position before removing
-		oldPos := int32(-1)
-		for i, col := range tableDef.Cols {
-			if sqlcompat.EqualFold(col.Name, oCol.Name) {
-				oldPos = int32(i)
-				break
+		oldCols := tableDef.Cols
+		remaining := make([]*ColDef, 0, len(oldCols)-1)
+		for _, col := range oldCols {
+			if col != oCol {
+				remaining = append(remaining, col)
 			}
 		}
-
-		// delete old column
-		tableDef.Cols = RemoveIf[*ColDef](tableDef.Cols, func(col *ColDef) bool {
-			return sqlcompat.EqualFold(col.Name, oCol.Name)
-		})
-		if oldPos >= 0 {
-			remapGeneratedColExprsAfterDrop(tableDef, oldPos)
-		}
-
-		targetPos, err := findPositionRelativeColumn(ctx, tableDef.Cols, pos)
+		targetPos, err := findPositionRelativeColumn(ctx, remaining, pos)
 		if err != nil {
 			return err
 		}
-		tableDef.Cols = append(
-			tableDef.Cols[:targetPos],
-			append([]*ColDef{nCol}, tableDef.Cols[targetPos:]...)...,
-		)
-		remapGeneratedColExprsAfterInsert(tableDef, int32(targetPos))
+		tableDef.Cols = slices.Insert(remaining, targetPos, nCol)
+		// Later clauses still run dependency guards against the scratch schema.
+		positions := make(map[*ColDef]int32, len(oldCols))
+		for i, col := range tableDef.Cols {
+			positions[col] = int32(i)
+		}
+		positions[oCol] = int32(targetPos)
+		for _, col := range tableDef.Cols {
+			if expr := col.GetGeneratedCol().GetExpr(); expr != nil {
+				if err := visitGeneratedColumnRefs(expr, func(ref *plan.ColRef, _ *Expr) error {
+					if ref.RelPos == 0 && ref.ColPos >= 0 && int(ref.ColPos) < len(oldCols) {
+						ref.ColPos = positions[oldCols[ref.ColPos]]
+					}
+					return nil
+				}); err != nil {
+					return err
+				}
+			}
+		}
 	} else {
 		for i, col := range tableDef.Cols {
 			if sqlcompat.EqualFold(col.Name, oCol.Name) {

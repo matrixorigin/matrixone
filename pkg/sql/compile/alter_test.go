@@ -822,6 +822,159 @@ func (e *alterCopyInsertSpyExecutor) ExecTxn(
 	}, opts.Txn()))
 }
 
+func TestCloneRepairUsesSnapshotIndexVisibility(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	resultMP := mpool.MustNewZero()
+	result := executor.NewMemResult([]types.Type{types.T_varchar.ToType()}, resultMP)
+	result.NewBatchWithRowCount(1)
+	require.NoError(t, executor.AppendStringRows(result, 0, []string{"hidden_key"}))
+	snapshot := &plan2.Snapshot{
+		TS:     &timestamp.Timestamp{PhysicalTime: 51, LogicalTime: 2},
+		Tenant: &plan2.SnapshotTenant{TenantID: 4},
+	}
+	wantRead := "select distinct name from mo_catalog.mo_indexes {MO_TS = '51-2'} where table_id = 17 and is_visible = 0"
+	wantWrite := "update mo_catalog.mo_indexes set is_visible = 0 where table_id = 31 and name = 'hidden_key'"
+	spy := &alterCopyInsertSpyExecutor{results: map[string]executor.Result{wantRead: result.GetResult()}}
+	c := newAlterCopyPrecheckCompile(t, ctrl, spy)
+	names, err := c.invisibleIndexNames(17, snapshot)
+	require.NoError(t, err)
+	require.Equal(t, []string{"hidden_key"}, names)
+	require.NoError(t, c.setInvisibleIndexes(31, names))
+	require.Equal(t, []string{wantRead, wantWrite}, spy.executedSQLs)
+	require.Zero(t, resultMP.CurrNB())
+}
+
+type generatedRetryWorkspace struct {
+	Ws
+	snapshot timestamp.Timestamp
+}
+
+func (w *generatedRetryWorkspace) AdvanceSnapshot(_ context.Context, ts timestamp.Timestamp) error {
+	w.snapshot.PhysicalTime = ts.PhysicalTime + 1
+	return nil
+}
+
+func TestGeneratedDecimalSourceLockRetry(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		repair bool
+		count  int64
+	}{
+		{"equal repair", true, 0},
+		{"drifting repair", true, 1},
+		{"drifting manual copy", false, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			proc := testutil.NewProcess(t)
+			proc.Base.SessionInfo.Buf = buffer.New()
+			proc.Base.SessionInfo.TimeZone = time.Local
+			ctx := defines.AttachAccountId(t.Context(), 0)
+			proc.Ctx = ctx
+			proc.ReplaceTopCtx(ctx)
+			lockSvc := mock_lock.NewMockLockService(ctrl)
+			lockSvc.EXPECT().GetConfig().Return(lockservice.Config{ServiceID: "generated-retry-" + tc.name}).AnyTimes()
+			proc.Base.LockService = lockSvc
+			ws := &generatedRetryWorkspace{}
+			op := mock_frontend.NewMockTxnOperator(ctrl)
+			op.EXPECT().Txn().Return(txn.TxnMeta{Mode: txn.TxnMode_Pessimistic, Isolation: txn.TxnIsolation_RC}).AnyTimes()
+			op.EXPECT().TxnOptions().Return(txn.TxnOptions{}).AnyTimes()
+			op.EXPECT().GetWorkspace().Return(ws).AnyTimes()
+			op.EXPECT().NextSequence().Return(uint64(1)).AnyTimes()
+			op.EXPECT().SnapshotTS().DoAndReturn(func() timestamp.Timestamp { return ws.snapshot }).AnyTimes()
+			proc.Base.TxnOperator = op
+
+			stubs := gostub.New()
+			t.Cleanup(stubs.Reset)
+			stubs.Stub(&lockMoDatabase, func(*Compile, string, lock.LockMode) error { return nil })
+			stubs.Stub(&lockMoTable, func(*Compile, string, string, lock.LockMode) error { return nil })
+			locks := 0
+			stubs.Stub(&lockTable, func(ctx context.Context, _ engine.Engine, _ *process.Process, _ engine.Relation, _ string, _ bool) error {
+				locks++
+				if locks == 1 {
+					return moerr.NewTxnNeedRetryWithDefChanged(ctx)
+				}
+				return nil
+			})
+
+			expr, err := plan.BindFuncExprImplByPlanExpr(ctx, "cast", []*plan2.Expr{
+				{Typ: plan2.Type{Id: int32(types.T_varbinary), Width: 1}, Expr: &plan2.Expr_Lit{Lit: &plan2.Literal{IsBin: true, Value: &plan2.Literal_Sval{Sval: "\x01"}}}},
+				{Typ: plan2.Type{Id: int32(types.T_decimal64), Width: 4, Scale: 2}, Expr: &plan2.Expr_T{T: &plan2.TargetType{}}},
+			})
+			require.NoError(t, err)
+			col := &plan2.ColDef{ColId: 1, Name: "g", Typ: expr.Typ, GeneratedCol: &plan2.GeneratedCol{Expr: expr, IsStored: true}}
+			src := &plan2.TableDef{TblId: 41, Name: "source", Cols: []*plan2.ColDef{col}}
+			dst := plan.DeepCopyTableDef(src, true)
+			dst.Name = "replacement"
+			qry := &plan2.AlterTable{Database: "MiXeD", TableDef: src, CopyTableDef: dst,
+				ChangeTblColIdMap: map[uint64]*plan2.ColDef{1: {Name: "g"}}}
+			p := &plan2.Plan{Plan: &plan2.Plan_Ddl{Ddl: &plan2.DataDefinition{
+				DdlType: plan2.DataDefinition_ALTER_TABLE, Definition: &plan2.DataDefinition_AlterTable{AlterTable: qry},
+			}}}
+			rel := mock_frontend.NewMockRelation(ctrl)
+			rel.EXPECT().GetTableID(gomock.Any()).Return(src.TblId).AnyTimes()
+			rel.EXPECT().GetTableDef(gomock.Any()).Return(src).AnyTimes()
+			db := mock_frontend.NewMockDatabase(ctrl)
+			db.EXPECT().Relation(gomock.Any(), "source", gomock.Any()).Return(rel, nil).AnyTimes()
+			eng := mock_frontend.NewMockEngine(ctrl)
+			eng.EXPECT().Database(gomock.Any(), "MiXeD", gomock.Any()).Return(db, nil).AnyTimes()
+			const scan = "SELECT COUNT(CASE WHEN FALSE THEN 1 END) FROM `MiXeD`.`source`"
+			resultMP := mpool.MustNewZero()
+			spy := &alterCopyInsertSpyExecutor{resultSequences: map[string][]executor.Result{}}
+			scans := 1
+			if tc.repair && tc.count != 0 {
+				scans++
+			}
+			for range scans {
+				spy.resultSequences[scan] = append(spy.resultSequences[scan],
+					newAlterCopyFixedResult(t, resultMP, types.T_int64.ToType(), []int64{tc.count}))
+			}
+			rt := moruntime.DefaultRuntime()
+			rt.SetGlobalVariables(moruntime.InternalSQLExecutor, spy)
+			moruntime.SetupServiceBasedRuntime(proc.GetService(), rt)
+
+			c := NewCompile("test", "MiXeD", "ALTER TABLE source ALGORITHM=COPY", "", "", eng, proc, nil, false, nil, time.Now())
+			t.Cleanup(c.Release)
+			c.pn = p
+			lower := int64(0)
+			c.lowerCaseTableNames = &lower
+			if tc.repair {
+				c.generatedDecimalReconcile = []string{"g"}
+			}
+			c.SetBuildPlanFunc(func(context.Context) (*plan2.Plan, error) { return p, nil })
+			stop := errors.New("stop after checking generated repair plan")
+			var replannedBy *Compile
+			c.SetAlterCopyReplanner(func(attempt *Compile, diff map[string]bool) (*plan2.Plan, error) {
+				replannedBy = attempt
+				require.Equal(t, map[string]bool{"g": true}, diff)
+				require.Same(t, op, attempt.proc.GetTxnOperator())
+				return nil, stop
+			})
+			first := &Scope{Plan: p}
+			err = first.AlterTableCopy(c)
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetryWithDefChanged), err)
+			require.Empty(t, spy.executedSQLs)
+			next, err := c.buildRetryCompile(true)
+			require.NoError(t, err)
+			t.Cleanup(next.Release)
+			require.Same(t, &lower, next.lowerCaseTableNames)
+			second := &Scope{Plan: next.pn}
+			err = second.AlterTableCopy(next)
+			if tc.count == 0 {
+				require.NoError(t, err)
+				require.Nil(t, replannedBy)
+				require.Equal(t, uint64(41), rel.GetTableID(ctx))
+			} else {
+				require.ErrorIs(t, err, stop)
+				require.Same(t, next, replannedBy)
+			}
+			require.Equal(t, 2, locks)
+			require.Empty(t, spy.resultSequences[scan])
+			require.Zero(t, resultMP.CurrNB())
+		})
+	}
+}
+
 func TestScopeAlterTableCopyInsertTmpDataPipelineFlush(t *testing.T) {
 	insertErr := errors.New("stop after insert-copy")
 
@@ -832,6 +985,7 @@ func TestScopeAlterTableCopyInsertTmpDataPipelineFlush(t *testing.T) {
 		wantPipelineFlush  bool
 		insertErr          error
 		wantReplan         bool
+		convertedGenerated string
 	}{
 		{
 			name:               "skip pk dedup false",
@@ -863,6 +1017,14 @@ func TestScopeAlterTableCopyInsertTmpDataPipelineFlush(t *testing.T) {
 		{
 			name:      "cancellation is preserved",
 			insertErr: context.Canceled,
+		},
+		{
+			name:               "generated decimal conversion skips legacy expression",
+			convertedGenerated: "legacy",
+		},
+		{
+			name:               "generated decimal conversion skips stored-only scan",
+			convertedGenerated: "normalized",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -904,6 +1066,44 @@ func TestScopeAlterTableCopyInsertTmpDataPipelineFlush(t *testing.T) {
 				InsertTmpDataSql:  "insert into dept_copy select * from dept",
 				Options:           &plan2.AlterCopyOpt{SkipPkDedup: tc.skipPkDedup, TargetTableName: "dept_copy"},
 			}
+			const generatedScan = "SELECT COUNT(CASE WHEN FALSE THEN 1 END) FROM `test`.`dept`"
+			if tc.convertedGenerated != "" {
+				typ := plan2.Type{Id: int32(types.T_decimal64), Width: 4, Scale: 2}
+				expr := &plan2.Expr{
+					Typ: typ,
+					Expr: &plan2.Expr_Lit{Lit: &plan2.Literal{
+						Value: &plan2.Literal_Decimal64Val{Decimal64Val: &plan2.Decimal64{A: 50}},
+					}},
+				}
+				if tc.convertedGenerated == "legacy" {
+					var err error
+					expr, err = plan.BindFuncExprImplByPlanExpr(ctx, "cast", []*plan2.Expr{
+						{
+							Typ: plan2.Type{Id: int32(types.T_varbinary), Width: 1},
+							Expr: &plan2.Expr_Lit{Lit: &plan2.Literal{
+								IsBin: true,
+								Value: &plan2.Literal_Sval{Sval: "\x01"},
+							}},
+						},
+						{Typ: typ, Expr: &plan2.Expr_T{T: &plan2.TargetType{}}},
+					})
+					require.NoError(t, err)
+				}
+				tableDef.Cols = []*plan2.ColDef{{
+					ColId: 1, Name: "g", Typ: typ,
+					GeneratedCol: &plan2.GeneratedCol{Expr: expr, IsStored: true},
+				}}
+				copyTableDef.Cols = []*plan2.ColDef{{ColId: 1, Name: "g", Typ: typ}}
+				alterTable.ChangeTblColIdMap = map[uint64]*plan2.ColDef{1: copyTableDef.Cols[0]}
+				alterTable.InsertTmpDataSql = "insert into dept_copy(g) select g from dept"
+				candidates, err := plan.GeneratedDecimalCandidates(ctx, tableDef, nil)
+				require.NoError(t, err)
+				if tc.convertedGenerated == "legacy" {
+					require.Equal(t, []string{"g"}, candidates)
+				} else {
+					require.Empty(t, candidates)
+				}
+			}
 			s := &Scope{
 				Magic: AlterTable,
 				Plan: &plan.Plan{
@@ -921,6 +1121,9 @@ func TestScopeAlterTableCopyInsertTmpDataPipelineFlush(t *testing.T) {
 			originRel := mock_frontend.NewMockRelation(ctrl)
 			originRel.EXPECT().GetTableID(gomock.Any()).Return(uint64(1)).AnyTimes()
 			originRel.EXPECT().GetTableIdentity().Return(defines.TableIdentity{LogicalID: 1}).AnyTimes()
+			if tc.convertedGenerated != "" {
+				originRel.EXPECT().GetTableDef(gomock.Any()).Return(tableDef).Times(1)
+			}
 
 			copyRel := mock_frontend.NewMockRelation(ctrl)
 			if tc.nilCtxBeforeInsert {
@@ -953,6 +1156,9 @@ func TestScopeAlterTableCopyInsertTmpDataPipelineFlush(t *testing.T) {
 				insertSQL: alterTable.InsertTmpDataSql,
 				insertErr: caseErr,
 			}
+			if tc.convertedGenerated != "" {
+				spyExec.errs = map[string]error{generatedScan: errors.New("obsolete generated expression was checked")}
+			}
 			rt := moruntime.DefaultRuntime()
 			rt.SetGlobalVariables(moruntime.InternalSQLExecutor, spyExec)
 			moruntime.SetupServiceBasedRuntime(proc.GetService(), rt)
@@ -967,6 +1173,7 @@ func TestScopeAlterTableCopyInsertTmpDataPipelineFlush(t *testing.T) {
 			} else {
 				require.ErrorIs(t, err, caseErr)
 			}
+			require.NotContains(t, spyExec.executedSQLs, generatedScan)
 			require.NotNil(t, spyExec.insertCtx)
 			assert.Equal(t, tc.wantPipelineFlush, spyExec.insertCtx.Value(ioutil.PipelineFlushKey) == true)
 

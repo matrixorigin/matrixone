@@ -537,6 +537,11 @@ func TestNestedBitDecimalControlFlow(t *testing.T) {
 		{"if(id=1,greatest(b,a),d)", one, fraction, true},
 		{"iff(id=2,d,greatest(b,a))", one, fraction, true},
 		{"case when id=1 then greatest(b,a) else d end", one, fraction, true},
+		{"case id when 1 then greatest(b,a) when 2 then d end", one, fraction, true},
+		{"case id when 1 then greatest(b,a) when 2 then d else null end", one, fraction, true},
+		{"case when id=1 then greatest(b,a) when id=2 then d end", one, fraction, true},
+		{"case when id=1 then greatest(b,a) when id=2 then d else null end", one, fraction, true},
+		{"coalesce(if(id=1, greatest(b,a), null), iff(id=2,d,null))", one, fraction, true},
 		{"coalesce(d,greatest(b,a))", fraction, fraction, true},
 		{"coalesce(greatest(b,a),d,a)", one, one, false},
 	} {
@@ -604,7 +609,7 @@ func TestGeneratedDecimalChecksUseAssignment(t *testing.T) {
 	require.NoError(t, err)
 	def := p.GetDdl().GetCreateTable().GetTableDef()
 	for _, historical := range []bool{false, true} {
-		checks, err := GeneratedDecimalChecks(t.Context(), def, []string{"g", "h"}, historical)
+		checks, err := GeneratedDecimalChecks(t.Context(), def, []string{"g", "h"}, historical, nil)
 		require.NoError(t, err)
 		row := map[string]string{"id": "1", "a": "20", "z": "1", "a-z": "1", "key": "12.34", "g": "12.3", "h": "1.00"}
 		for _, check := range checks {
@@ -617,6 +622,27 @@ func TestGeneratedDecimalChecksUseAssignment(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, "true", diff)
 	}
+}
+
+func TestGeneratedDecimalChecksValidateNormalizedStoredValues(t *testing.T) {
+	p, err := runOneStmt(NewMockOptimizer(false), t,
+		"create table hist (id int primary key, b bit(8), d decimal(4,2), g decimal(4,2) as (greatest(b,d)) stored)")
+	require.NoError(t, err)
+	def := p.GetDdl().GetCreateTable().GetTableDef()
+	candidates, err := GeneratedDecimalCandidates(t.Context(), def, nil)
+	require.NoError(t, err)
+	require.Empty(t, candidates)
+	checks, err := GeneratedDecimalChecks(t.Context(), def, []string{"g"}, false, map[string]bool{"g": true})
+	require.NoError(t, err)
+	// The released coefficient occupies the same physical carrier and scale.
+	// Widen the input fixture so ParseDecimal64 can construct that coefficient.
+	input := DeepCopyTableDef(def, true)
+	input.Cols[3].Typ.Width = 6
+	_, err = evalLegacyRow(t, input, checks[0], map[string]string{"g": "100.00"})
+	requireDecimalWidthError(t, err)
+	diff, err := evalLegacyRow(t, input, checks[0], map[string]string{"g": "99.99"})
+	require.NoError(t, err)
+	require.Equal(t, "false", diff)
 }
 
 // The base cast an integer literal to the other operand's DECIMAL type

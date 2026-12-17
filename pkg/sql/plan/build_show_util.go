@@ -55,7 +55,7 @@ func ConstructCreateTableSQL(
 	if ctx != nil {
 		sqlMode = *parserSQLModeFromContext(ctx)
 	}
-	return constructCreateTableSQLWithFormat(ctx, tableDef, snapshot, useDbName, cloneStmt, true, false, sqlMode, false)
+	return constructCreateTableSQLWithFormat(ctx, tableDef, snapshot, useDbName, cloneStmt, true, false, sqlMode, false, true)
 }
 
 func constructCreateTableSQL(
@@ -69,14 +69,14 @@ func constructCreateTableSQL(
 	// CREATE LIKE and ALTER COPY reconstruct catalog metadata, not display
 	// text. Keep their SQL and parser in ordinary mode independently of
 	// the caller so ordinary-mode spellings keep their original meaning.
-	return constructCreateTableSQLWithFormat(ctx, tableDef, snapshot, useDbName, cloneStmt, includeChecks, false, "", true)
+	return constructCreateTableSQLWithFormat(ctx, tableDef, snapshot, useDbName, cloneStmt, includeChecks, false, "", true, true)
 }
 
 // ConstructCreateTableSQLForSchemaHash preserves the 4.2 persisted DUMP
 // fingerprint. This is hash input, not executable DDL: its legacy default
 // escaping must not change when SHOW CREATE becomes replayable (#31066).
 func ConstructCreateTableSQLForSchemaHash(tableDef *plan.TableDef) (string, error) {
-	sql, _, err := constructCreateTableSQLWithFormat(nil, tableDef, nil, false, nil, true, true, "", false)
+	sql, _, err := constructCreateTableSQLWithFormat(nil, tableDef, nil, false, nil, true, true, "", false, false)
 	return sql, err
 }
 
@@ -90,6 +90,7 @@ func constructCreateTableSQLWithFormat(
 	legacySchemaHash bool,
 	sqlMode string,
 	inheritGenerated bool,
+	parse bool,
 ) (string, tree.Statement, error) {
 	var err error
 	var createStr string
@@ -916,7 +917,7 @@ func constructCreateTableSQLWithFormat(
 		}
 	}
 	var stmt tree.Statement
-	if ctx != nil {
+	if parse && ctx != nil {
 		rewriteStr := createStr
 		for _, pair := range rewritePairs {
 			rewriteStr = strings.Replace(rewriteStr, pair.display, pair.rewrite, 1)

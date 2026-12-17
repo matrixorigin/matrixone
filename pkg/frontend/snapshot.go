@@ -19,7 +19,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
-	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -86,8 +85,6 @@ const (
 )
 
 var (
-	isRestoreByCloneSql = regexp.MustCompile("create table.*clone")
-
 	skipDbs = []string{"mysql", "system", "system_metrics", "mo_task", "mo_debug", "information_schema", moCatalog}
 
 	needSkipTablesInMocatalog = map[string]int8{
@@ -202,7 +199,9 @@ type tableInfo struct {
 	viewDef                string
 	batchCloneIndexCatalog bool
 	parallelClone          bool
-	createSql              string
+	// createSql is a non-executable CREATE skeleton for dependency discovery.
+	// The ensuing CLONE consumes the bound definition from the source catalog.
+	createSql string
 }
 
 type accountRecord struct {

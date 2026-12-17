@@ -403,10 +403,12 @@ type Compile struct {
 	adjustTableExtraFunc      func(*api.SchemaExtra) error
 	lowerCaseTableNames       *int64
 	generatedDecimalReconcile []string
-	alterCopyReplanner        func(map[string]bool) (*plan.Plan, error)
+	alterCopyReplanner        func(*Compile, map[string]bool) (*plan.Plan, error)
 	disableDropAutoIncrement  bool
 	keepAutoIncrement         uint64
 	replacementTable          defines.TableIdentity
+
+	generatedDecimalRepairGuard func(*plan.AlterTable, map[string]bool) error
 	// lastInsertIDBaseline is the session-visible LAST_INSERT_ID when this
 	// statement started; a retry restores it.
 	lastInsertIDBaseline      uint64

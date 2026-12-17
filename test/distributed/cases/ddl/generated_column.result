@@ -253,6 +253,10 @@ desc t21;
 a  ¦  BIGINT(64)  ¦  YES  ¦    ¦  null  ¦    ¦    𝄀
 b  ¦  INT(32)  ¦  YES  ¦    ¦  null  ¦    ¦    𝄀
 c  ¦  INT(32)  ¦  YES  ¦    ¦  null  ¦  STORED GENERATED  ¦  
+insert into t21(a,b) values (1,2);
+select a,b,c from t21;
+➤ a[-5,64,0]  ¦  b[4,32,0]  ¦  c[4,32,0]  𝄀
+1  ¦  2  ¦  3
 create table t22 (a int, b int generated always as (a + 1) stored);
 alter table t22 change column a a int generated always as (b + 1) stored;
 invalid input: generated column 'a' has a circular dependency

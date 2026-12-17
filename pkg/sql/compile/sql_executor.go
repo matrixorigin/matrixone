@@ -568,9 +568,12 @@ func (exec *txnExecutor) Exec(
 	c.adjustTableExtraFunc = exec.opts.AdjustTableExtraFunc()
 	c.lowerCaseTableNames = statementOption.LowerCaseTableNames()
 	c.generatedDecimalReconcile = statementOption.GeneratedDecimalReconcile()
+	c.generatedDecimalRepairGuard = statementOption.GeneratedDecimalRepairGuard()
 	if alter, ok := stmts[0].(*tree.AlterTable); ok {
-		c.SetAlterCopyReplanner(func(names map[string]bool) (*plan.Plan, error) {
-			return plan.BuildAlterTableCopy(alter, compileContext, names)
+		c.SetAlterCopyReplanner(func(attempt *Compile, names map[string]bool) (*plan.Plan, error) {
+			proc := attempt.proc
+			replanCtx := exec.s.getCompileContext(proc.GetTopContext(), proc, attempt.db, lower)
+			return plan.BuildAlterTableCopy(alter, replanCtx, names)
 		})
 	}
 	c.disableDropAutoIncrement = statementOption.DisableDropIncrStatement()

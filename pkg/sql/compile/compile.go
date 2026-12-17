@@ -381,6 +381,7 @@ func (c *Compile) clear() {
 	c.adjustTableExtraFunc = nil
 	c.lowerCaseTableNames = nil
 	c.generatedDecimalReconcile = nil
+	c.generatedDecimalRepairGuard = nil
 	c.alterCopyReplanner = nil
 	c.disableDropAutoIncrement = false
 	c.keepAutoIncrement = 0
@@ -7873,7 +7874,7 @@ func (c *Compile) SetResourceAttemptOwnerEligible() {
 	c.resourceAttemptOwnerEligible = true
 }
 
-func (c *Compile) SetAlterCopyReplanner(replan func(map[string]bool) (*plan.Plan, error)) {
+func (c *Compile) SetAlterCopyReplanner(replan func(*Compile, map[string]bool) (*plan.Plan, error)) {
 	c.alterCopyReplanner = replan
 }
 

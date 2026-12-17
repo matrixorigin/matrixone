@@ -42,12 +42,15 @@ The scan reads bound column positions in the catalog. It compares NULL-safe
 assignment values, including declared scale rounding. During automatic
 upgrade, an already equal raw result can also preserve a historical
 out-of-domain coefficient such as the one in `t_narrow_sum` or
-`t_greatest_declared`. If actual drift requires replacement, COPY validates
-the affected assignments and unique keys and publishes the rows, indexes and
-catalog together. The original table remains intact if the tenant transaction
+`t_greatest_declared`. A drifting table requires a second aggregate scan
+under the same source lock with strict assignment checks. COPY then validates
+the unique keys and publishes the rows, indexes and catalog together. The original table remains intact if the tenant transaction
 fails. Equal tables retain their table IDs and use repaired bindings at
 resolution. Read-only CCPR replicas are skipped and logged. Reconcile the
 publisher independently according to the replication deployment's procedure.
+An evaluation error on any historical row stalls the tenant batch of up to
+16 accounts until the affected data or definition is fixed. The upgrade logs
+identify the affected account and table.
 
 Before production upgrade, stop v4.2.9 and back up the entire data directory
 **before the first target start**. Rehearse on a copy of that backup. COPY
@@ -86,9 +89,18 @@ intermediate. An unselected conditional arm retains lazy evaluation.
 Snapshot or PITR restore and CREATE TABLE CLONE check the raw source
 definition before publishing the cloned data. If its stored generated keys
 differ from their repaired assignment values, the destination is rebuilt
-inside the clone or restore transaction. A range, duplicate-key or
-foreign-key error rolls back the operation. Verify new and former key
-lookups on restored data and again after restarting the target.
+inside the clone or restore transaction. A restored parent key that would
+change is rejected if it is referenced by an existing child or a child in
+the source restore scope, even if that child is empty. A key that rounds to
+its already stored value can keep the reference. Cloning a parent into a
+standalone table creates no incoming FK reference to the new table and can
+repair the key. A range, duplicate-key or foreign-key error rolls back the
+whole operation, including tables already restored in the same transaction.
+Verify new and former key lookups again after restarting the target.
+
+A manual ALTER COPY validates preserved generated DECIMAL values even when
+CLONE has normalized the expression metadata. Widening or redefining the
+generated column recomputes its values under the new declaration.
 
 To roll back, stop every upgraded service, restore the full stopped backup
 and start v4.2.9 on the restored directory. This discards all writes made

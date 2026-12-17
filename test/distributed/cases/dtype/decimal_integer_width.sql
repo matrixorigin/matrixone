@@ -421,4 +421,56 @@ select id,if(id=1,greatest(b,a),d),case when id=1 then greatest(b,a) else d end,
     coalesce(d,greatest(b,a)) from flow_g order by id;
 insert into flow_g(id,b,a,d) values (3,1,0,'0.5');
 select id from flow_g force index(uk_g) where g='0.500000000000000000000000000000000000000000000000000000000001';
+
+-- COPY binds generated columns against the finalized schema and index keys.
+create table copy_move_input (id int primary key, a int, b int,
+    g int as (a+b) stored, unique key uk(g));
+insert into copy_move_input(id,a,b) values (1,1,10);
+alter table copy_move_input change a a int first, algorithm=copy;
+insert into copy_move_input(id,a,b) values (2,2,10);
+update copy_move_input set a=5 where id=1;
+select id,g from copy_move_input order by id;
+select id from copy_move_input force index(uk) where g=15;
+select instr(upper(rel_createsql),'AS (NULL)')=0 and instr(rel_createsql,'a + b')>0 as real_expression
+from mo_catalog.mo_tables where reldatabase='decimal_int_width_34559' and relname='copy_move_input';
+
+create table copy_move_generated (id int primary key, g int as (id) stored, a int, b int);
+insert into copy_move_generated(id,a,b) values (1,1,100);
+alter table copy_move_generated modify g int as (b) stored first, algorithm=copy;
+select id,g from copy_move_generated;
+alter table copy_move_generated modify g int as (a+1) stored after b, algorithm=copy;
+insert into copy_move_generated(id,a,b) values (2,4,120);
+select id,g from copy_move_generated order by id;
+
+create table copy_same_display (id int primary key, `1` int, g int as (1) stored, unique key uk(g));
+insert into copy_same_display(id,`1`) values (1,7);
+alter table copy_same_display modify g int as (`1`) stored, algorithm=copy;
+select id,g from copy_same_display force index(uk) where g=7;
+insert into copy_same_display(id,`1`) values (2,7);
+select count(*) from copy_same_display;
+
+create table copy_retype (id int primary key, d decimal(10,2),
+    g decimal(20,2) as (d+1) stored, unique key uk(g));
+insert into copy_retype(id,d) values (1,1.25);
+alter table copy_retype change d d decimal(12,4), algorithm=copy;
+select id,d,g from copy_retype;
+alter table copy_retype change d d decimal(24,4), algorithm=copy;
+insert into copy_retype(id,d) values (2,2.25);
+select id,g from copy_retype force index(uk) where g=3.25;
+create table copy_retype_clone clone copy_retype;
+alter table copy_retype_clone add column note int, algorithm=copy;
+alter table copy_retype_clone modify g decimal(22,2) as (d+1) stored, algorithm=copy;
+select id,g from copy_retype_clone order by id;
+
+-- NULL result arms do not change the scale of the concrete DECIMAL arms.
+create table case_null (id int primary key, b bit(64), a decimal(16,0), d decimal(65,60));
+insert into case_null values
+    (1,10000000000000000,0,'0.4'), (2,10000000000000000,0,'0.25'),
+    (3,10000000000000000,0,'0.500000000000000000000000000000000000000000000000000000000001');
+select id, (case id when 1 then greatest(b,a) when 2 then d when 3 then d end)=d as simple_exact,
+    (case when id=1 then greatest(b,a) when id>1 then d else null end)=d as searched_exact,
+    coalesce(if(id=1,greatest(b,a),null),iff(id>1,d,null))=d as nested_exact
+from case_null where id>1 order by id;
+select case when id=1 then greatest(b,a) when id=2 then d end from case_null where id=1;
+
 drop database decimal_int_width_34559;

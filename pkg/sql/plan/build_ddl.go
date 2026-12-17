@@ -119,12 +119,27 @@ func canonicalCreateTableSQL(stmt *tree.CreateTable) string {
 // formatting consumed by SHOW CREATE TABLE. For a multi-statement COM_QUERY,
 // GetRootSql contains the whole request and cannot identify the row's creating
 // statement, so persist this statement's canonical AST instead.
-func createTableSQLForCatalog(ctx CompilerContext, stmt *tree.CreateTable) string {
+func createTableSQLForCatalog(ctx CompilerContext, stmt *tree.CreateTable, def *TableDef) (string, error) {
+	if slices.ContainsFunc(def.Cols, func(col *ColDef) bool {
+		return col.GetGeneratedCol() != nil && FindColumn(stmt.InheritedGenerated, col.Name).GetGeneratedCol() != nil
+	}) {
+		// Render the final generated definitions in ordinary SQL mode.
+		// Partition metadata has not been created yet; use the parsed clause.
+		sql, _, err := constructCreateTableSQLWithFormat(ctx, def, nil, false, nil, true, false, "", false, false)
+		if err != nil {
+			return "", err
+		}
+		if stmt.PartitionOption != nil {
+			sql += " " + tree.StringWithOpts(stmt.PartitionOption, dialect.MYSQL, tree.WithQuoteIdentifier(), tree.WithSingleQuoteString())
+		}
+		return sql, nil
+	}
+
 	// Partition metadata is parsed again by ALTER TABLE ADD PARTITION. Keep it
 	// independent of the creating session's SQL mode, even when the request
 	// contains only this statement.
 	if stmt.PartitionOption != nil {
-		return canonicalCreateTableSQL(stmt)
+		return canonicalCreateTableSQL(stmt), nil
 	}
 
 	rootSQL := ctx.GetRootSql()
@@ -140,11 +155,11 @@ func createTableSQLForCatalog(ctx CompilerContext, stmt *tree.CreateTable) strin
 				}
 			}()
 			if len(statements) == 1 {
-				return rootSQL
+				return rootSQL, nil
 			}
 		}
 	}
-	return canonicalCreateTableSQL(stmt)
+	return canonicalCreateTableSQL(stmt), nil
 }
 
 func genViewTableDef(ctx CompilerContext, stmt *tree.Select, colNames tree.IdentifierList) (*plan.TableDef, error) {
@@ -1216,7 +1231,10 @@ func buildCreateTable(
 		if catalog.IsHiddenTable(createTable.TableDef.Name) {
 			kind = ""
 		}
-		createSQL := createTableSQLForCatalog(ctx, stmt)
+		createSQL, err := createTableSQLForCatalog(ctx, stmt, createTable.TableDef)
+		if err != nil {
+			return nil, err
+		}
 		properties := []*plan.Property{
 			{
 				Key:   catalog.SystemRelAttr_Kind,

@@ -339,8 +339,9 @@ func TestReconcileGeneratedDecimals(t *testing.T) {
 		name string
 		err  error
 	}{
-		{name: "consistent"},
-		{name: "repaired"},
+		// This mock covers catalog selection and hand-off. COPY's runtime
+		// decides whether the table ID and indexed keys need to change.
+		{name: "repair delegated"},
 		{name: "assignment range error", err: moerr.NewInvalidInput(t.Context(), "generated assignment overflows")},
 		{name: "duplicate key", err: moerr.NewDuplicateEntry(t.Context(), "184467440737095516.00", "uk_g")},
 	} {

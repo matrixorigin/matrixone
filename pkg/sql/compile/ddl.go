@@ -4149,6 +4149,58 @@ func (s *Scope) TableClone(c *Compile) error {
 	return s.RestoreTable(c, clonePlan)
 }
 
+// A child restored after its parent still carries the key from the snapshot.
+func (c *Compile) checkRestoreGeneratedForeignKeys(clone *plan.CloneTable, alter *plan.AlterTable, changed map[string]bool) error {
+	ctx := c.proc.Ctx
+	level, _ := ctx.Value(tree.CloneLevelCtxKey{}).(tree.CloneLevelType)
+	switch level {
+	case tree.RestoreCloneLevelDatabase, tree.RestoreCloneLevelAccount, tree.RestoreCloneLevelCluster:
+	default:
+		// A standalone clone has no incoming edges. A table-only restore
+		// uses ALTER COPY's ordinary check for children in the live catalog.
+		return nil
+	}
+	source := clone.GetSrcTableDef()
+	snapshot := clone.GetScanSnapshot()
+	if len(source.GetRefChildTbls()) == 0 || !plan2.IsSnapshotValid(snapshot) {
+		return nil
+	}
+	preserved := plan2.AlterCopyPreservedGeneratedColumns(alter, changed)
+	affected := make(map[uint64]string)
+	for _, col := range source.Cols {
+		if col.GeneratedCol != nil && !preserved[col.Name] {
+			affected[col.ColId] = col.Name
+		}
+	}
+	txn := c.proc.GetTxnOperator().CloneSnapshotOp(*snapshot.TS)
+	if snapshot.Tenant != nil {
+		ctx = defines.AttachAccountId(ctx, snapshot.Tenant.TenantID)
+	}
+	for _, childID := range source.RefChildTbls {
+		if childID == 0 || childID == source.TblId {
+			continue
+		}
+		db, name, child, err := c.e.GetRelationById(ctx, txn, childID)
+		if err != nil {
+			return err
+		}
+		if level == tree.RestoreCloneLevelDatabase && db != source.DbName {
+			continue
+		}
+		for _, fk := range child.GetTableDef(ctx).Fkeys {
+			if fk.ForeignTbl != source.TblId {
+				continue
+			}
+			for _, id := range fk.ForeignCols {
+				if col, ok := affected[id]; ok {
+					return moerr.NewErrForeignKeyColumnCannotChangeChild(ctx, col, fk.Name, db+"."+name)
+				}
+			}
+		}
+	}
+	return nil
+}
+
 // RestoreTable is the clone/restore-path twin of cloneUnaffectedIndexes
 // (pkg/sql/compile/alter.go). CreateTable (already run by TableClone) seeds the
 // index hidden tables and registers their CDC; the block-level clone in
@@ -4204,8 +4256,28 @@ func (s *Scope) RestoreTable(c *Compile, clonePlan *plan.CloneTable) error {
 		return err
 	}
 	if len(candidates) > 0 {
+		if batch, _ := c.proc.Ctx.Value(cloneIndexCatalogBatchKey{}).(*CloneIndexCatalogBatch); batch != nil {
+			if err := batch.FinishTable(); err != nil {
+				return err
+			}
+			if err := batch.Flush(); err != nil {
+				return err
+			}
+			if len(clonePlan.SrcTableDef.Indexes) != 0 {
+				invisible, err := c.invisibleIndexNames(clonePlan.SrcTableDef.TblId, clonePlan.ScanSnapshot)
+				if err != nil {
+					return err
+				}
+				if err := c.setInvisibleIndexes(tableDef.TblId, invisible); err != nil {
+					return err
+				}
+			}
+		}
 		lower := int64(0)
-		opts := executor.StatementOption{}.WithLowerCaseTableNames(&lower).WithGeneratedDecimalReconcile(candidates)
+		opts := executor.StatementOption{}.WithLowerCaseTableNames(&lower).WithGeneratedDecimalReconcile(candidates).
+			WithGeneratedDecimalRepairGuard(func(alter *plan.AlterTable, changed map[string]bool) error {
+				return c.checkRestoreGeneratedForeignKeys(clonePlan, alter, changed)
+			})
 		if err := c.runSqlWithOptions("ALTER TABLE "+sqlquote.QualifiedIdent(dbName, tblName)+" ALGORITHM=COPY", opts); err != nil {
 			return err
 		}

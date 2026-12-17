@@ -939,7 +939,7 @@ func buildGeneratedExpr(col *tree.ColumnTableDef, typ plan.Type, existingCols []
 		return nil, err
 	}
 
-	fmtCtx := tree.NewFmtCtx(dialect.MYSQL, tree.WithSingleQuoteString())
+	fmtCtx := tree.NewFmtCtx(dialect.MYSQL, tree.WithSingleQuoteString(), tree.WithQuoteSpecialIdentifiers())
 	fmtCtx.PrintExpr(genAttr.Expr, genAttr.Expr, false)
 	return &plan.GeneratedCol{
 		Expr:         genExpr,

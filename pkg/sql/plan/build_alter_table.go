@@ -245,7 +245,9 @@ func BuildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, recompute 
 
 	const unsupportedErrorFmt = "unsupported alter option in copy mode: %s"
 
+	freshGenerated := make(map[*plan.GeneratedCol]*tree.ColumnTableDef)
 	for _, spec := range validAlterSpecs {
+		var columnSpec *tree.ColumnTableDef
 		switch option := spec.(type) {
 		case *tree.AlterOptionAdd:
 			switch optionAdd := option.Def.(type) {
@@ -270,10 +272,13 @@ func BuildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, recompute 
 			}
 		case *tree.AlterAddCol:
 			err = AddColumn(cctx, alterTablePlan, option, alterTableCtx)
+			columnSpec = option.Column
 		case *tree.AlterTableModifyColumnClause:
 			err = ModifyColumn(cctx, alterTablePlan, option)
+			columnSpec = option.NewColumn
 		case *tree.AlterTableChangeColumnClause:
 			err = ChangeColumn(cctx, alterTablePlan, option, alterTableCtx)
+			columnSpec = option.NewColumn
 		case *tree.AlterTableRenameColumnClause:
 			err = RenameColumn(cctx, alterTablePlan, option, alterTableCtx)
 		case *tree.AlterTableAlterColumnClause:
@@ -293,6 +298,15 @@ func BuildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, recompute 
 		if err != nil {
 			return nil, err
 		}
+		if columnSpec != nil {
+			col := FindColumn(copyTableDef.Cols, columnSpec.Name.ColName())
+			if gen := col.GetGeneratedCol(); gen != nil {
+				freshGenerated[gen] = columnSpec
+			}
+		}
+	}
+	if err = finalizeAlterCopyGenerated(cctx, tableDef, copyTableDef, alterTableCtx.changColDefMap, freshGenerated); err != nil {
+		return nil, err
 	}
 
 	preservedGenerated := alterCopyPreservedGeneratedColumns(tableDef, copyTableDef, alterTableCtx)

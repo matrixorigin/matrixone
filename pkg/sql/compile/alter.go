@@ -1612,25 +1612,46 @@ func (c *Compile) preserveAlterCopyIndexMetadata(src, copyDef *plan.TableDef, so
 	}
 	// Visibility is stored in mo_indexes; IndexDef.Visible alone is not the
 	// authoritative value for indexes created before the current planner.
-	sql := fmt.Sprintf("select distinct name from mo_catalog.mo_indexes where table_id = %d and is_visible = 0", sourceID)
-	result, err := c.runSqlWithResultAndOptions(sql, NoAccountId, executor.StatementOption{}.WithDisableLog())
+	invisible, err := c.invisibleIndexNames(sourceID, nil)
 	if err != nil {
 		return err
 	}
-	var invisible []string
+	invisible = slices.DeleteFunc(invisible, func(name string) bool {
+		return !survivingNames[sqlcompat.ToLower(name)]
+	})
+	return c.setInvisibleIndexes(targetID, invisible)
+}
+
+func (c *Compile) invisibleIndexNames(tableID uint64, snapshot *plan.Snapshot) ([]string, error) {
+	const catalogTable = "mo_catalog.mo_indexes"
+	table := catalogTable
+	account := int32(NoAccountId)
+	if plan2.IsSnapshotValid(snapshot) {
+		table += " {MO_TS = " + sqlquote.String(snapshot.TS.DebugString()) + "}"
+		if snapshot.Tenant != nil {
+			account = int32(snapshot.Tenant.TenantID)
+		}
+	}
+	sql := fmt.Sprintf("select distinct name from %s where table_id = %d and is_visible = 0", table, tableID)
+	result, err := c.runSqlWithResultAndOptions(sql, account, executor.StatementOption{}.WithDisableLog())
+	if err != nil {
+		return nil, err
+	}
+	defer result.Close()
+	var names []string
 	result.ReadRows(func(rows int, cols []*vector.Vector) bool {
 		for i := 0; i < rows; i++ {
-			name := cols[0].GetStringAt(i)
-			if survivingNames[sqlcompat.ToLower(name)] {
-				invisible = append(invisible, name)
-			}
+			names = append(names, cols[0].GetStringAt(i))
 		}
 		return true
 	})
-	result.Close()
-	for _, name := range invisible {
-		sql = fmt.Sprintf("update mo_catalog.mo_indexes set is_visible = 0 where table_id = %d and name = %s", targetID, sqlquote.String(name))
-		if err = c.runSqlWithOptions(sql, executor.StatementOption{}.WithDisableLog()); err != nil {
+	return names, nil
+}
+
+func (c *Compile) setInvisibleIndexes(targetID uint64, names []string) error {
+	for _, name := range names {
+		sql := fmt.Sprintf("update mo_catalog.mo_indexes set is_visible = 0 where table_id = %d and name = %s", targetID, sqlquote.String(name))
+		if err := c.runSqlWithOptions(sql, executor.StatementOption{}.WithDisableLog()); err != nil {
 			return err
 		}
 	}
@@ -1641,9 +1662,9 @@ func (c *Compile) preserveAlterCopyIndexMetadata(src, copyDef *plan.TableDef, so
 // single aggregate scan has a bounded result and validates every selected
 // column, even when another one has already been found to differ.
 func (c *Compile) checkGeneratedDecimalValues(
-	db, table string, def *plan.TableDef, names []string, allowHistoricalRange bool,
+	db, table string, def *plan.TableDef, names []string, allowHistoricalRange bool, storedOnly map[string]bool,
 ) (map[string]bool, error) {
-	predicates, err := plan2.GeneratedDecimalChecks(c.proc.Ctx, def, names, allowHistoricalRange)
+	predicates, err := plan2.GeneratedDecimalChecks(c.proc.Ctx, def, names, allowHistoricalRange, storedOnly)
 	if err != nil {
 		return nil, err
 	}
@@ -1820,32 +1841,51 @@ func (s *Scope) AlterTableCopy(c *Compile) (err error) {
 		if checkErr != nil {
 			return checkErr
 		}
-		// Removed generated columns require no validation. This also permits
-		// operators to remove a problematic definition as remediation.
+		preserved := plan2.AlterCopyPreservedGeneratedColumns(qry, nil)
+		// An ordinary destination copies the materialized value without
+		// evaluating or validating it against the former generation expression.
+		for _, col := range qry.CopyTableDef.Cols {
+			if col.GeneratedCol == nil {
+				delete(preserved, col.Name)
+			}
+		}
+		storedOnly := make(map[string]bool)
 		candidates = slices.DeleteFunc(candidates, func(name string) bool {
 			old := plan2.FindColumn(qry.TableDef.Cols, name)
-			if old == nil {
-				return true
-			}
-			replacement := qry.ChangeTblColIdMap[old.ColId]
-			return replacement == nil || plan2.FindColumn(qry.CopyTableDef.Cols, replacement.Name).GetGeneratedCol() == nil
+			return old == nil || !preserved[qry.ChangeTblColIdMap[old.ColId].GetName()]
 		})
+		if !repairOnly {
+			// A clone may have normalized the tree while retaining a historic
+			// coefficient. Validate those preserved values on every manual COPY.
+			for _, col := range qry.TableDef.Cols {
+				if col.GeneratedCol != nil && types.T(col.Typ.Id).IsDecimal() &&
+					preserved[qry.ChangeTblColIdMap[col.ColId].GetName()] && !slices.Contains(candidates, col.Name) {
+					candidates = append(candidates, col.Name)
+					storedOnly[col.Name] = true
+				}
+			}
+		}
 		if len(candidates) > 0 {
-			diff, err := c.checkGeneratedDecimalValues(dbName, tblName, qry.TableDef, candidates, repairOnly)
+			diff, err := c.checkGeneratedDecimalValues(dbName, tblName, qry.TableDef, candidates, repairOnly, storedOnly)
 			if err != nil {
 				return err
 			}
 			if len(diff) > 0 && repairOnly {
-				diff, err = c.checkGeneratedDecimalValues(dbName, tblName, qry.TableDef, candidates, false)
+				diff, err = c.checkGeneratedDecimalValues(dbName, tblName, qry.TableDef, candidates, false, nil)
 				if err != nil {
 					return err
 				}
 			}
 			if len(diff) > 0 {
+				if c.generatedDecimalRepairGuard != nil {
+					if err := c.generatedDecimalRepairGuard(qry, diff); err != nil {
+						return err
+					}
+				}
 				if c.alterCopyReplanner == nil {
 					return moerr.NewInternalError(c.proc.Ctx, "missing ALTER COPY planner for generated column repair")
 				}
-				replanned, err := c.alterCopyReplanner(diff)
+				replanned, err := c.alterCopyReplanner(c, diff)
 				if err != nil {
 					return err
 				}

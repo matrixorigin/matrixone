@@ -628,6 +628,17 @@ func (opts StatementOption) GeneratedDecimalReconcile() []string {
 	return opts.generatedDecimalReconcile
 }
 
+// WithGeneratedDecimalRepairGuard validates operation-wide constraints after a
+// locked reconciliation scan detects drift and before COPY starts writing.
+func (opts StatementOption) WithGeneratedDecimalRepairGuard(guard func(*plan.AlterTable, map[string]bool) error) StatementOption {
+	opts.generatedDecimalRepairGuard = guard
+	return opts
+}
+
+func (opts StatementOption) GeneratedDecimalRepairGuard() func(*plan.AlterTable, map[string]bool) error {
+	return opts.generatedDecimalRepairGuard
+}
+
 func (opts StatementOption) WithGeneratedDecimalCheck(check *GeneratedDecimalCheck) StatementOption {
 	opts.generatedDecimalCheck = check
 	return opts

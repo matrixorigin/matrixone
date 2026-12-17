@@ -47,13 +47,24 @@ func (node *IdentifierList) Format(ctx *FmtCtx) {
 }
 
 func (ctx *FmtCtx) WriteIdentifier(identifier Identifier) {
-	if ctx.quoteIdentifier {
+	if ctx.quoteIdentifier || (ctx.quoteSpecialIdentifiers && requiresIdentifierQuotes(identifier)) {
 		ctx.WriteByte('`')
 		ctx.WriteString(strings.ReplaceAll(string(identifier), "`", "``"))
 		ctx.WriteByte('`')
 		return
 	}
 	ctx.WriteString(string(identifier))
+}
+
+func requiresIdentifierQuotes(identifier Identifier) bool {
+	for i, c := range identifier {
+		if c == '_' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' ||
+			i > 0 && (c >= '0' && c <= '9' || c == '$') {
+			continue
+		}
+		return true
+	}
+	return len(identifier) == 0
 }
 
 type ColumnItem struct {

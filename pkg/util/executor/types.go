@@ -165,6 +165,7 @@ type StatementOption struct {
 	skipIndexTaskRegistration bool
 
 	alterCopyLineageReplacement bool
+	generatedDecimalRepairGuard func(*plan.AlterTable, map[string]bool) error
 }
 
 // GeneratedDecimalCheck supplies position-bound predicates for the aggregate
