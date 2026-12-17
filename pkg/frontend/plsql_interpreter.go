@@ -693,6 +693,26 @@ func (interpreter *Interpreter) interpret(stmt tree.Statement) (SpStatus, error)
 		for _, assign := range st.Assignments {
 			name := assign.Name
 
+			if assign.ExplicitSession && assign.IsTransactionReadOnly() {
+				if client, ok := interpreter.ses.(*Session); ok {
+					var value any
+					var err error
+					if _, useDefault := assign.Value.(*tree.DefaultVal); useDefault {
+						value, err = client.sessionSysVarDefault(interpreter.ctx, name)
+					} else {
+						value, err = interpreter.GetSimpleExprValueWithSpVar(assign.Value)
+					}
+					if err != nil {
+						return SpNotOk, err
+					}
+					if err := setSystemVariable(client, &ExecCtx{reqCtx: interpreter.ctx}, name, value, false); err != nil {
+						return SpNotOk, err
+					}
+					client.hasUnreplayableSessionSet.Store(true)
+					continue
+				}
+			}
+
 			if !assign.System {
 				value, err := interpreter.GetSimpleExprValueWithSpVar(assign.Value)
 				if err != nil {

@@ -21,6 +21,8 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	pb "github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/stretchr/testify/require"
@@ -129,4 +131,31 @@ func TestCopyGeneratedColumnAdmission(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestAlterCopyCheckRenameKeepsIdentifierAndLiteral(t *testing.T) {
+	mock := newAutoIncrementAlterOptimizer()
+	table := mock.ctxt.tables["auto_incr_t"]
+	table.Cols[1].OriginName = "v"
+	stmt := "case when `v` is null then false else `v` > 0 and concat('v', `v`) <> 'v' end"
+	check, err := parsers.ParseOne(t.Context(), dialect.MYSQL, "select "+stmt, 1)
+	require.NoError(t, err)
+	defer check.Free()
+	expr := check.(*tree.Select).Select.(*tree.SelectClause).Exprs[0].Expr
+	require.NoError(t, appendCheckDef(mock.CurrentContext(), table, "ck", expr, -1))
+	alter, err := buildSingleStmt(mock, t, "alter table constraint_test.auto_incr_t algorithm=copy, rename column v to b, add column v int first")
+	require.NoError(t, err)
+	rebound := alter.GetDdl().GetAlterTable().CopyTableDef
+	require.Equal(t, "v", rebound.Cols[0].Name)
+	require.Equal(t, "b", rebound.Cols[2].Name)
+	require.Len(t, rebound.Checks, 1)
+	require.Contains(t, rebound.Checks[0].OriginSql, "`b` > 0")
+	require.Contains(t, rebound.Checks[0].OriginSql, "'v'")
+	references := 0
+	require.True(t, remapSchemaExprColumns(rebound.Checks[0].Check, func(pos int32) (int32, bool) {
+		require.EqualValues(t, 2, pos)
+		references++
+		return pos, true
+	}))
+	require.Positive(t, references)
 }

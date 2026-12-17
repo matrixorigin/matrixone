@@ -425,8 +425,13 @@ func (ses *Session) setUserDefinedVarWithType(
 	ses.mu.Lock()
 	defer ses.mu.Unlock()
 	name = sqlcompat.ToLower(name)
+	ses.userDefinedVars[name] = newUserDefinedVar(value, sql, typ, ses.userDefinedVars[name])
+	return nil
+}
+
+func newUserDefinedVar(value any, sql string, typ types.Type, previous *UserDefinedVar) *UserDefinedVar {
 	if typ.Oid == types.T_any {
-		if previous := ses.userDefinedVars[name]; previous != nil {
+		if previous != nil {
 			typ = previous.Type
 		} else {
 			typ = types.T_text.ToType()
@@ -437,8 +442,7 @@ func (ses *Session) setUserDefinedVarWithType(
 	}
 	// A later assignment can make the variable NULL without changing its type.
 	typ.SetNotNull(false)
-	ses.userDefinedVars[name] = &UserDefinedVar{Value: value, Sql: sql, Type: typ}
-	return nil
+	return &UserDefinedVar{Value: value, Sql: sql, Type: typ}
 }
 
 // GetUserDefinedVar gets value of the user defined variable
@@ -2745,12 +2749,19 @@ func Migrate(ctx context.Context, ses *Session, req *query.MigrateConnToRequest)
 	}
 	// Replayed statements must observe at least the source session's commits.
 	var snapshot migrationSnapshot
+	var readOnly int64
 	if len(req.UserDefinedVars) != 0 {
-		snapshot.UserVars = make(map[string]*UserDefinedVar)
 		if err := gob.NewDecoder(bytes.NewReader(req.UserDefinedVars)).Decode(&snapshot); err != nil {
 			return moerr.GetOkExpectedNotSafeToStartTransfer()
 		}
-		ses.updateLastCommitTS(snapshot.LastCommitTS)
+		switch snapshot.SessionState.SessionAccessMode {
+		case tree.ACCESS_MODE_READ_ONLY:
+			readOnly = 1
+		case tree.ACCESS_MODE_READ_WRITE:
+		default:
+			return moerr.GetOkExpectedNotSafeToStartTransfer()
+		}
+		ses.updateLastCommitTS(snapshot.SessionState.LastCommitTS)
 	}
 	pending, err := replayMigrationVariables(migrationCtx, ses, req.SetVarStmts)
 	if err != nil {
@@ -2772,10 +2783,16 @@ func Migrate(ctx context.Context, ses *Session, req *query.MigrateConnToRequest)
 	}
 	// Restore final values after the SET journal and before preparing statements
 	// that may bind user-variable type metadata.
-	if snapshot.UserVars != nil {
-		ses.mu.Lock()
-		ses.userDefinedVars = snapshot.UserVars
-		ses.mu.Unlock()
+	if len(req.UserDefinedVars) != 0 {
+		if err := ses.SetSessionSysVar(migrationCtx, "transaction_read_only", readOnly); err != nil {
+			return err
+		}
+		state := snapshot.SessionState
+		if state.UserVars != nil {
+			ses.mu.Lock()
+			ses.userDefinedVars = state.UserVars
+			ses.mu.Unlock()
+		}
 	}
 	if err := replayMigrationPrepares(migrationCtx, ses, req.PrepareStmts); err != nil {
 		return err

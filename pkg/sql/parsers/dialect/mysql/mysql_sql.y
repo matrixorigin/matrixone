@@ -2961,7 +2961,7 @@ var_assignment:
     {
         $$ = &tree.VarAssignmentExpr{
             System: true,
-            TxnScope: tree.TransactionScopeSession,
+            TxnScope: tree.TransactionScopeSession, ExplicitSession: true,
             Name: $2,
             Value: $4,
         }
@@ -2970,7 +2970,7 @@ var_assignment:
     {
         $$ = &tree.VarAssignmentExpr{
             System: true,
-            TxnScope: tree.TransactionScopeSession,
+            TxnScope: tree.TransactionScopeSession, ExplicitSession: true,
             Name: $2,
             Value: $4,
         }
@@ -3017,7 +3017,7 @@ var_assignment:
         $$ = &tree.VarAssignmentExpr{
             System: true,
             Global: isGlobal,
-			TxnScope: txnScope,
+			TxnScope: txnScope, ExplicitSession: txnScope == tree.TransactionScopeSession,
             Name: v,
             Value: $3,
         }

@@ -1037,33 +1037,27 @@ func doSetVar(
 			return err
 		}
 	}
-	// Validate all next-transaction assignments before applying any changes.
-	// The last one wins, and a failed companion assignment leaves the
-	// existing next-transaction mode in place.
-	var nextMode tree.AccessModeType
-	for _, assign := range assignments {
-		if !assign.SetsNextTransactionReadOnly() {
-			continue
-		}
-		var value any
-		var err error
-		if _, useDefault := assign.Value.(*tree.DefaultVal); useDefault {
-			value, err = ses.sessionSysVarDefault(execCtx.reqCtx, "transaction_read_only")
-		} else {
-			value, err = getExprValueWithPrepareMeta(assign.Value, ses, execCtx, preparedExpression, nil)
-		}
-		if err != nil {
-			return err
-		}
-		nextMode, err = nextTransactionReadOnlyMode(execCtx.reqCtx, assign.Name, value)
-		if err != nil {
-			return err
+	// Mixed SETs containing a one-shot mode validate the whole list before
+	// publishing any assignment. The overlay exposes earlier values to RHS
+	// expressions without changing the live session.
+	var staged *setAssignmentValues
+	var publish []func() error
+	if setsNextTransactionReadOnly(sv) {
+		staged = &setAssignmentValues{
+			users:   make(map[string]*UserDefinedVar),
+			session: make(map[string]any),
+			global:  make(map[string]any),
 		}
 	}
-	for _, assign := range assignments {
-		if assign.SetsNextTransactionReadOnly() {
-			continue
+	apply := func(publishValue func() error) error {
+		if staged == nil {
+			return publishValue()
 		}
+		publish = append(publish, publishValue)
+		return nil
+	}
+	var nextMode tree.AccessModeType
+	for _, assign := range assignments {
 		_, useDefault := assign.Value.(*tree.DefaultVal)
 		if assign.SetNames {
 			var charset string
@@ -1082,55 +1076,141 @@ func doSetVar(
 			if explicitCollation {
 				collation = assign.Reserved.String()
 			}
-			if err := ses.setNames(execCtx.reqCtx, charset, collation, explicitCollation); err != nil {
+			lookup := ses.GetSessionSysVar
+			if staged != nil {
+				lookup = func(name string) (any, error) {
+					if v, ok := staged.session[name]; ok {
+						return v, nil
+					}
+					return ses.GetSessionSysVar(name)
+				}
+			}
+			charset, collation, err := resolveSetNames(execCtx.reqCtx, charset, collation, explicitCollation, lookup)
+			if err != nil {
 				return err
 			}
-			if !canReplayMigrationAssignment(assign) {
-				ses.hasUnreplayableSessionSet.Store(true)
+			if staged != nil {
+				staged.session["character_set_client"] = charset
+				staged.session["character_set_connection"] = charset
+				staged.session["character_set_results"] = charset
+				staged.session["collation_connection"] = collation
+			}
+			if err := apply(func() error {
+				ses.applySetNames(charset, collation)
+				if !canReplayMigrationAssignment(assign) {
+					ses.hasUnreplayableSessionSet.Store(true)
+				}
+				return nil
+			}); err != nil {
+				return err
 			}
 			continue
 		}
-		name := assign.Name
-		var value interface{}
+		name := canonicalSystemVariableName(assign.Name)
+		var value any
 		var userVarValueType types.Type
 		var err error
-
 		if assign.System && useDefault {
-			def, exists := gSysVarsDefs[canonicalSystemVariableName(name)]
+			def, exists := gSysVarsDefs[name]
 			if !exists {
 				return moerr.NewInternalErrorNoCtx(errorSystemVariableDoesNotExist())
 			}
 			value = def.Default
 			if !assign.Global && def.Scope == ScopeBoth {
 				value, err = ses.sessionSysVarDefault(execCtx.reqCtx, name)
-				if err != nil {
-					return err
+				if staged != nil {
+					if v, ok := staged.global[name]; ok {
+						value = v
+					}
 				}
 			}
 		} else {
-			value, err = getExprValueWithPrepareMeta(
-				assign.Value, ses, execCtx, preparedExpression,
-				&userVarValueType)
-			if err != nil {
-				return err
-			}
+			// Derived expression evaluation receives the same staging overlay.
+			execCtx.setAssignments = staged
+			value, err = getExprValueWithPrepareMeta(assign.Value, ses, execCtx, preparedExpression, &userVarValueType)
+			execCtx.setAssignments = nil
+		}
+		if err != nil {
+			return err
 		}
 
-		if !assign.System {
-			if err := ses.setUserDefinedVarWithType(name, value, sql, userVarValueType); err != nil {
+		if assign.SetsNextTransactionReadOnly() {
+			nextMode, err = nextTransactionReadOnlyMode(execCtx.reqCtx, assign.Name, value)
+			if err != nil {
 				return err
 			}
 			continue
 		}
-		if err := setSystemVariable(ses, execCtx, name, value, assign.Global); err != nil {
+		if !assign.System {
+			if staged != nil {
+				key := sqlcompat.ToLower(assign.Name)
+				previous := staged.users[key]
+				if previous == nil {
+					previous, _ = ses.lookupUserDefinedVar(key)
+				}
+				staged.users[key] = newUserDefinedVar(value, sql, userVarValueType, previous)
+			}
+			if err := apply(func() error {
+				return ses.setUserDefinedVarWithType(assign.Name, value, sql, userVarValueType)
+			}); err != nil {
+				return err
+			}
+			continue
+		}
+		if staged != nil {
+			if assign.Global {
+				if name != "clear_privilege_cache" {
+					if err := doCheckRole(execCtx.reqCtx, ses); err != nil {
+						return err
+					}
+					v, err := ses.validateGlobalSysVar(execCtx.reqCtx, assign.Name, value)
+					if err != nil {
+						return err
+					}
+					staged.global[name] = v
+				}
+			} else {
+				v, _, err := ses.validateSessionSysVar(execCtx.reqCtx, assign.Name, value)
+				if err != nil {
+					return err
+				}
+				if name == "time_zone" {
+					v, _, err = parseSessionTimeZone(execCtx.reqCtx, v.(string))
+					if err != nil {
+						return err
+					}
+				}
+				staged.session[name] = v
+				if name == "transaction_read_only" {
+					nextMode = tree.ACCESS_MODE_NONE
+				}
+			}
+		}
+		if err := apply(func() error {
+			if err := setSystemVariable(ses, execCtx, assign.Name, value, assign.Global); err != nil {
+				return err
+			}
+			if !assign.Global && !canReplayMigrationAssignment(assign) {
+				ses.hasUnreplayableSessionSet.Store(true)
+			}
+			return nil
+		}); err != nil {
 			return err
 		}
-		if !assign.Global && !canReplayMigrationAssignment(assign) {
-			ses.hasUnreplayableSessionSet.Store(true)
+	}
+	for _, publishValue := range publish {
+		if err := publishValue(); err != nil {
+			return err
 		}
 	}
 	execCtx.txnOpt.nextAccessMode = nextMode
 	return nil
+}
+
+type setAssignmentValues struct {
+	users   map[string]*UserDefinedVar
+	session map[string]any
+	global  map[string]any
 }
 
 func setSystemVariable(ses *Session, execCtx *ExecCtx, name string, value any, global bool) error {

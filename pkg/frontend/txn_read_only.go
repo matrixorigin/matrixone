@@ -253,7 +253,7 @@ func sessionScalarExpr(expr tree.Expr) bool {
 		ref, ok := e.Func.FunctionReference.(*tree.UnresolvedName)
 		if !ok || ref.NumParts != 1 || ref.Star || e.Type != tree.FUNC_TYPE_DEFAULT ||
 			e.AggType != 0 || e.WindowSpec != nil || len(e.OrderBy) != 0 ||
-			!function.IsRowLocalDataBuiltin(ref.ColName()) {
+			!function.IsSessionScalarBuiltin(ref.ColName(), len(e.Exprs)) {
 			return false
 		}
 		return sessionScalarExprs(e.Exprs)
@@ -342,6 +342,29 @@ func txnAccessMode(ses FeSession, stmt tree.Statement, next tree.AccessModeType)
 	return v == int64(1)
 }
 
+type statementTxnAccess struct {
+	stmt      tree.Statement
+	workspace bool
+	readOnly  bool
+}
+
+// The caller holds th.mu. Session workspaces use the session default and
+// leave a one-shot mode pending. Effectful SET expressions also honor a
+// pending READ ONLY so they cannot write around the application restriction.
+func (th *TxnHandler) statementAccessMode(ses FeSession, stmt tree.Statement) statementTxnAccess {
+	next := th.nextAccessMode
+	_, client := ses.(*Session)
+	workspace := client && (next != tree.ACCESS_MODE_NONE || setsNextTransactionReadOnly(stmt)) && usesSessionWorkspace(stmt)
+	if !workspace {
+		return statementTxnAccess{stmt: stmt, readOnly: txnAccessMode(ses, stmt, next)}
+	}
+	_, set := stmt.(*tree.SetVar)
+	return statementTxnAccess{
+		stmt: stmt, workspace: true,
+		readOnly: txnAccessMode(ses, stmt, tree.ACCESS_MODE_NONE) || set && next == tree.ACCESS_MODE_READ_ONLY,
+	}
+}
+
 func (th *TxnHandler) readOnlyMode() (active, readOnly bool) {
 	th.mu.Lock()
 	defer th.mu.Unlock()
@@ -351,25 +374,35 @@ func (th *TxnHandler) readOnlyMode() (active, readOnly bool) {
 func enforceReadOnlyTxnAccessMode(ses *Session, execCtx *ExecCtx, input *UserInput, stmt tree.Statement) error {
 	// A multi-statement request reuses ExecCtx across transaction boundaries.
 	execCtx.readOnlyLockCheck, execCtx.readOnlyUpdateTargetCheck = false, false
+	execCtx.statementAccess = statementTxnAccess{}
 	if execCtx.inMigration || ses.GetIsInternal() || input.isInternal() {
 		return nil
 	}
-	active, readOnly := ses.GetTxnHandler().readOnlyMode()
-	if !active {
-		readOnly = resolveTxnReadOnlyAccessMode(ses, stmt)
+	txnStmt := stmt
+	if execute, ok := stmt.(*tree.Execute); ok {
+		prepared, err := getSQLExecutePreparedStmt(execCtx.reqCtx, ses, string(execute.Name))
+		if err != nil {
+			return err
+		}
+		txnStmt = prepared.PrepareStmt
 	}
+	th := ses.GetTxnHandler()
+	th.mu.Lock()
+	active, readOnly := th.inActiveTxnUnsafe(), th.txnReadOnly
+	if !active {
+		execCtx.statementAccess = th.statementAccessMode(ses, txnStmt)
+		readOnly = execCtx.statementAccess.readOnly
+	}
+	th.mu.Unlock()
 	if !readOnly {
 		return nil
 	}
 
 	err := checkReadOnlyStatement(ses, execCtx, input, stmt)
-	if !active && moerr.IsMoErrCode(err, moerr.ErrCantExecuteInReadOnlyTransaction) {
-		// Admission precedes Create. A rejected implicit write is itself
-		// the next transaction, even though it never opens a workspace.
-		th := ses.GetTxnHandler()
-		th.mu.Lock()
-		th.nextAccessMode = tree.ACCESS_MODE_NONE
-		th.mu.Unlock()
+	if !active && !execCtx.statementAccess.workspace && moerr.IsMoErrCode(err, moerr.ErrCantExecuteInReadOnlyTransaction) {
+		// Admission precedes Create. A rejected implicit application write
+		// consumes the one-shot mode even though it never opens a workspace.
+		th.setNextTransactionAccessMode(tree.ACCESS_MODE_NONE)
 	}
 	return err
 }

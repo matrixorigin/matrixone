@@ -5661,11 +5661,15 @@ func TestTxnReadOnlyAssignmentScope(t *testing.T) {
 			a := stmt.(*tree.SetVar).Assignments[0]
 			require.Equal(t, tc.scope, a.TxnScope)
 			require.Equal(t, tc.scope == tree.TransactionScopeNext, a.SetsNextTransactionReadOnly())
-			if a.SetsNextTransactionReadOnly() {
+			explicitSession := tc.scope == tree.TransactionScopeSession && tc.lhs != "transaction_read_only"
+			require.Equal(t, explicitSession, a.ExplicitSession)
+			if a.SetsNextTransactionReadOnly() || explicitSession {
 				reparsed, err := ParseOne(t.Context(), tree.String(stmt, dialect.MYSQL), 1)
 				require.NoError(t, err)
 				defer reparsed.Free()
-				require.True(t, reparsed.(*tree.SetVar).Assignments[0].SetsNextTransactionReadOnly())
+				assignment := reparsed.(*tree.SetVar).Assignments[0]
+				require.Equal(t, a.SetsNextTransactionReadOnly(), assignment.SetsNextTransactionReadOnly())
+				require.Equal(t, explicitSession, assignment.ExplicitSession)
 			}
 		})
 	}

@@ -267,7 +267,12 @@ func (c *Compile) finishInsertRows(result *util.RunResult) error {
 		check, fk := uint64(i) < records-checked, uint64(i) < records-referenced
 		if r.allGaps != nil {
 			ordinal = r.allGaps.missing[i]
-			check, fk = r.checkGaps.contains(ordinal), r.fkGaps.contains(ordinal)
+			// A singleton may count CHECK rejections without tracking its
+			// ordinal. It still reaches this ordered FK/unique admission path.
+			if r.checkGaps != nil {
+				check = r.checkGaps.contains(ordinal)
+			}
+			fk = r.fkGaps.contains(ordinal)
 		}
 		switch {
 		case check:

@@ -25,19 +25,19 @@ unix_timestamp(2039-01-20 01:00:00)
 2179098000
 select unix_timestamp('1968-01-20 01:00:00');
 unix_timestamp(1968-01-20 01:00:00)
-null
+0
 select unix_timestamp('2038-02-10 01:00:00');
 unix_timestamp(2038-02-10 01:00:00)
 2149376400
 select unix_timestamp('1969-11-20 01:00:00');
 unix_timestamp(1969-11-20 01:00:00)
-null
+0
 select unix_timestamp('2038-01-20 01:00:00');
 unix_timestamp(2038-01-20 01:00:00)
 2147562000
 select unix_timestamp('1969-12-30 01:00:00');
 unix_timestamp(1969-12-30 01:00:00)
-null
+0
 select unix_timestamp('2038-01-17 12:00:00');
 unix_timestamp(2038-01-17 12:00:00)
 2147342400

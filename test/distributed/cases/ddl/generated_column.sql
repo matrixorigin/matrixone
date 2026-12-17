@@ -225,7 +225,7 @@ desc t20;
 create table t21 (a int, b int, c int generated always as (a + b) stored);
 -- Should fail: column 'a' is referenced by generated column 'c' (name change)
 alter table t21 change column a a2 int;
--- Should succeed: no name change, just type change (not dependent)
+-- Should fail: changing the type would invalidate the bound expression for 'c'
 alter table t21 change column a a bigint;
 desc t21;
 

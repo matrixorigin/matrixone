@@ -36,16 +36,19 @@ const (
 )
 
 type allocator struct {
-	logger  *log.MOLogger
-	store   IncrValueStore
-	c       chan action
-	done    chan struct{}
-	stopper *stopper.Stopper
-	mu      sync.RWMutex
-	closed  bool
+	logger       *log.MOLogger
+	store        IncrValueStore
+	c            chan action
+	done         chan struct{}
+	publicCtx    context.Context
+	cancelPublic context.CancelFunc
+	stopper      *stopper.Stopper
+	mu           sync.RWMutex
+	closed       bool
 }
 
 func newValueAllocator(
+	parent context.Context,
 	sid string,
 	store IncrValueStore,
 ) valueAllocator {
@@ -56,6 +59,7 @@ func newValueAllocator(
 		stopper: stopper.NewStopper("valueAllocator"),
 		store:   store,
 	}
+	a.publicCtx, a.cancelPublic = context.WithCancel(parent)
 	a.adjust()
 	a.stopper.RunTask(a.run)
 	return a
@@ -134,15 +138,32 @@ func (a *allocator) asyncAllocate(
 	if err != nil {
 		return err
 	}
-	return a.enqueue(ctx, action{
-		ctx:           ctx,
-		txnOp:         txnOp,
-		accountID:     accountId,
-		actionType:    allocType,
-		tableID:       tableID,
-		col:           col,
-		count:         count,
-		applyAllocate: apply})
+	// A public grant belongs to the shared cache. Start its budget before it
+	// enters the queue and keep the request's tenant and epoch values.
+	if txnOp != nil {
+		return a.enqueue(ctx, action{
+			ctx: ctx, txnOp: txnOp, accountID: accountId, actionType: allocType,
+			tableID: tableID, col: col, count: count, applyAllocate: apply,
+		})
+	}
+	opCtx, cancel := context.WithTimeoutCause(context.WithoutCancel(ctx), defaultAllocateTimeout, moerr.CauseDoAllocate)
+	stop := context.AfterFunc(a.publicCtx, cancel)
+	release := func() {
+		stop()
+		cancel()
+	}
+	err = a.enqueue(opCtx, action{
+		ctx: opCtx, accountID: accountId, actionType: allocType,
+		tableID: tableID, col: col, count: count,
+		applyAllocate: func(from, to uint64, ts timestamp.Timestamp, err error) {
+			release()
+			apply(from, to, ts, err)
+		},
+	})
+	if err != nil {
+		release()
+	}
+	return err
 }
 
 func (a *allocator) updateMinValue(
@@ -280,6 +301,11 @@ func (a *allocator) doAllocate(act action) {
 	ctx, cancel := context.WithTimeoutCause(ctx, defaultAllocateTimeout, moerr.CauseDoAllocate)
 	defer cancel()
 
+	if err := context.Cause(ctx); err != nil {
+		act.applyAllocate(0, 0, timestamp.Timestamp{}, err)
+		return
+	}
+
 	from, to, lastAllocateAt, err := a.store.Allocate(
 		ctx,
 		act.tableID,
@@ -328,6 +354,7 @@ func (a *allocator) doUpdate(act action) {
 }
 
 func (a *allocator) close() {
+	a.cancelPublic()
 	a.mu.Lock()
 	if a.closed {
 		a.mu.Unlock()

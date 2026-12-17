@@ -549,6 +549,29 @@ func TestUnixTimestampDecimalEpochBoundary(t *testing.T) {
 	require.True(t, ok, info)
 }
 
+func TestUnixTimestampWholeSecondEpochBoundary(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	proc.GetSessionInfo().TimeZone = time.UTC
+	for _, tc := range []struct {
+		name string
+		run  fEvalFn
+		want FunctionTestResult
+	}{
+		{"integer", builtInUnixTimestampVarcharToInt64, NewFunctionTestResult(types.T_int64.ToType(), false, []int64{0, 0, 1, 0, 0}, []bool{false, false, false, true, true})},
+		{"decimal", builtInUnixTimestampVarcharToDecimal128, NewFunctionTestResult(types.New(types.T_decimal128, 38, 6), false, []types.Decimal128{{}, {}, {B0_63: 1000000}, {}, {}}, []bool{false, false, false, true, true})},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			input := NewFunctionTestInput(types.T_varchar.ToType(), []string{
+				"1969-12-31 23:59:59", "1970-01-01 00:00:00", "1970-01-01 00:00:01", "invalid", "",
+			}, []bool{false, false, false, false, true})
+			check := NewFunctionTestCase(proc, []FunctionTestInput{input}, tc.want, tc.run)
+			ok, info := check.RunAndFree()
+			require.True(t, ok, info)
+		})
+	}
+}
+
 func TestUnixTimestampNoArgReturnsCurrentSecond(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	defer proc.Free()

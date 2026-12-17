@@ -216,12 +216,17 @@ func init() {
 	gob.Register([]types.Float16{})
 }
 
-// The proxy forwards UserDefinedVars as opaque bytes. Keep the read
-// minimum and evaluated values in one snapshot so a map-only decoder
-// rejects the transfer instead of silently dropping the read minimum.
+// The proxy forwards UserDefinedVars as opaque bytes. The envelope makes
+// older CNs refuse a snapshot whose effective transaction default they
+// cannot restore, including peers that understood the previous struct.
 type migrationSnapshot struct {
-	LastCommitTS timestamp.Timestamp
-	UserVars     map[string]*UserDefinedVar
+	SessionState migrationSessionState
+}
+
+type migrationSessionState struct {
+	LastCommitTS      timestamp.Timestamp
+	UserVars          map[string]*UserDefinedVar
+	SessionAccessMode tree.AccessModeType
 }
 
 func exportMigrationSnapshot(ses *Session, supported bool) ([]byte, error) {
@@ -229,20 +234,21 @@ func exportMigrationSnapshot(ses *Session, supported bool) ([]byte, error) {
 	if ses.hasUnreplayableSessionSet.Load() {
 		return nil, moerr.GetOkExpectedNotSafeToStartTransfer()
 	}
-	snapshot := migrationSnapshot{LastCommitTS: ses.getLastCommitTS()}
-	ses.mu.Lock()
 	if !supported {
-		hasUserVars := len(ses.userDefinedVars) != 0
-		ses.mu.Unlock()
-		if hasUserVars || !snapshot.LastCommitTS.IsEmpty() {
-			return nil, moerr.GetOkExpectedNotSafeToStartTransfer()
-		}
-		return nil, nil
+		return nil, moerr.GetOkExpectedNotSafeToStartTransfer()
 	}
-	snapshot.UserVars = maps.Clone(ses.userDefinedVars)
+	state := migrationSessionState{
+		LastCommitTS:      ses.getLastCommitTS(),
+		SessionAccessMode: tree.ACCESS_MODE_READ_WRITE,
+	}
+	if txnAccessMode(ses, nil, tree.ACCESS_MODE_NONE) {
+		state.SessionAccessMode = tree.ACCESS_MODE_READ_ONLY
+	}
+	ses.mu.Lock()
+	state.UserVars = maps.Clone(ses.userDefinedVars)
 	ses.mu.Unlock()
 	var data bytes.Buffer
-	if err := gob.NewEncoder(&data).Encode(snapshot); err != nil {
+	if err := gob.NewEncoder(&data).Encode(migrationSnapshot{SessionState: state}); err != nil {
 		return nil, err
 	}
 	return data.Bytes(), nil

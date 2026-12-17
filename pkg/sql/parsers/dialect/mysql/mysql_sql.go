@@ -16510,9 +16510,9 @@ yydefault:
 		{
 			yyLOCAL = &tree.VarAssignmentExpr{
 				System:   true,
-				TxnScope: tree.TransactionScopeSession,
-				Name:     yyDollar[2].str,
-				Value:    yyDollar[4].exprUnion(),
+				TxnScope: tree.TransactionScopeSession, ExplicitSession: true,
+				Name:  yyDollar[2].str,
+				Value: yyDollar[4].exprUnion(),
 			}
 		}
 		yyVAL.union = yyLOCAL
@@ -16523,9 +16523,9 @@ yydefault:
 		{
 			yyLOCAL = &tree.VarAssignmentExpr{
 				System:   true,
-				TxnScope: tree.TransactionScopeSession,
-				Name:     yyDollar[2].str,
-				Value:    yyDollar[4].exprUnion(),
+				TxnScope: tree.TransactionScopeSession, ExplicitSession: true,
+				Name:  yyDollar[2].str,
+				Value: yyDollar[4].exprUnion(),
 			}
 		}
 		yyVAL.union = yyLOCAL
@@ -16578,9 +16578,9 @@ yydefault:
 			yyLOCAL = &tree.VarAssignmentExpr{
 				System:   true,
 				Global:   isGlobal,
-				TxnScope: txnScope,
-				Name:     v,
-				Value:    yyDollar[3].exprUnion(),
+				TxnScope: txnScope, ExplicitSession: txnScope == tree.TransactionScopeSession,
+				Name:  v,
+				Value: yyDollar[3].exprUnion(),
 			}
 		}
 		yyVAL.union = yyLOCAL

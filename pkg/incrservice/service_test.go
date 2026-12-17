@@ -373,12 +373,7 @@ func TestReloadIncrCache(t *testing.T) {
 			c.mu.Lock()
 			cc := c.mu.cols[def[0].ColName]
 			c.mu.Unlock()
-			err = cc.updateTo(
-				ctx,
-				0,
-				v,
-				nil,
-			)
+			err = cc.persistManualValue(ctx, 0, v, nil)
 			require.NoError(t, err)
 
 			require.NoError(t, s2.Reload(ctx, 0))
@@ -475,7 +470,7 @@ func TestSetOffsetPreservesMaxUint64TerminalValue(t *testing.T) {
 func TestSetOffsetDoesNotReadCommittedColumns(t *testing.T) {
 	ctx := defines.AttachAccountId(context.Background(), catalog.System_Account)
 	store := &setOffsetStore{t: t}
-	allocator := newValueAllocator("", store)
+	allocator := newValueAllocator(t.Context(), "", store)
 	defer allocator.close()
 	s := &service{store: store, allocator: allocator}
 
@@ -1757,7 +1752,7 @@ func TestForceSetOffsetUsesBoundedContext(t *testing.T) {
 		deadline:       make(chan time.Time, 1),
 	}
 	require.NoError(t, store.Create(ctx, 0, newTestTableDef(1), nil))
-	allocator := newValueAllocator("", store).(*allocator)
+	allocator := newValueAllocator(t.Context(), "", store).(*allocator)
 	defer allocator.close()
 
 	require.NoError(t, allocator.forceSetOffset(ctx, 0, "auto_0", 99, nil))
@@ -1794,7 +1789,7 @@ func TestPreAllocateClearsStateWhenEnqueueFails(t *testing.T) {
 	}
 	col.preAllocate(context.Background(), 1, 2, nil)
 	col.Lock()
-	allocating := col.allocating
+	allocating := col.allocation != nil
 	col.Unlock()
 	require.False(t, allocating)
 }

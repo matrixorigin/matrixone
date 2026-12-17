@@ -46,7 +46,7 @@ func AlterCopyOffset(svc AutoIncrementService, tableID uint64, epoch uint32, col
 func (col *columnCache) alterCopyOffset(persisted uint64) uint64 {
 	col.RLock()
 	defer col.RUnlock()
-	if !col.committed || col.retired || col.allocating || col.overflow || col.col.Step != 1 {
+	if !col.committed || col.retired || col.allocation != nil || col.overflow || col.col.Step != 1 {
 		return persisted
 	}
 	// The wrapped exclusive bound is stored separately. Reclaim the

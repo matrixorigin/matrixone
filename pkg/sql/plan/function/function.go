@@ -133,6 +133,27 @@ func IsRowLocalDataBuiltin(name string) bool {
 	}
 }
 
+// IsSessionScalarBuiltin recognizes resolved scalar builtins with no access
+// to storage or external state and no observable execution effects.
+func IsSessionScalarBuiltin(name string, argCount int) bool {
+	id, ok := getFunctionIdByNameWithoutErr(strings.ToLower(name))
+	if !ok {
+		return false
+	}
+	fn := &allSupportedFunctions[id]
+	if fn.isAggregate() || fn.isWindowOrder() || fn.isWindowValue() ||
+		(id == LAST_INSERT_ID && argCount != 0) {
+		return false
+	}
+	for index := range fn.Overloads {
+		if EvaluationCountMatters(encodeOverloadID(id, int32(index))) &&
+			!(id == UNIX_TIMESTAMP && argCount != 0) {
+			return false
+		}
+	}
+	return true
+}
+
 func GetFunctionIsWinOrderFunById(overloadID int64) bool {
 	fid, _ := DecodeOverloadID(overloadID)
 	return allSupportedFunctions[fid].isWindowOrder()

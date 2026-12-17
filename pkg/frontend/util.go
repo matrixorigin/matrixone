@@ -285,9 +285,10 @@ func evalScalarExpression(
 	}
 
 	tempExecCtx := ExecCtx{
-		reqCtx:  execCtx.reqCtx,
-		ses:     ses,
-		remapDb: execCtx.remapDb,
+		reqCtx:         execCtx.reqCtx,
+		ses:            ses,
+		remapDb:        execCtx.remapDb,
+		setAssignments: execCtx.setAssignments,
 	}
 	if preparedExpression && execCtx.prepareStmt != nil {
 		// An unqualified table in this derived SELECT belongs to the

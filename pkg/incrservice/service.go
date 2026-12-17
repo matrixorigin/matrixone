@@ -106,14 +106,14 @@ func NewIncrService(
 	logger := getLogger(sid)
 	cfg.adjust()
 	s := &service{
-		sid:       sid,
-		logger:    logger,
-		cfg:       cfg,
-		store:     store,
-		allocator: newValueAllocator(sid, store),
-		stopper:   stopper.NewStopper("incr-service", stopper.WithLogger(getLogger(sid).RawLogger())),
+		sid:     sid,
+		logger:  logger,
+		cfg:     cfg,
+		store:   store,
+		stopper: stopper.NewStopper("incr-service", stopper.WithLogger(getLogger(sid).RawLogger())),
 	}
 	s.buildCtx, s.buildCancel = context.WithCancel(context.Background())
+	s.allocator = newValueAllocator(s.buildCtx, sid, store)
 	s.mu.destroyed = make(map[uint64]deleteCtx)
 	s.mu.tables = make(map[uint64]incrTableCache, 1024)
 	s.mu.generation = make(map[uint64]uint64, 1024)

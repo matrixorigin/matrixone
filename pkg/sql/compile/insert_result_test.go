@@ -103,6 +103,38 @@ func TestInsertActionCounts(t *testing.T) {
 	}
 }
 
+func TestInsertIgnoreSingletonCheckBeforeForeignKey(t *testing.T) {
+	for _, tc := range []struct {
+		checked uint64
+		code    uint16
+	}{
+		{0, 3819},
+		{1, 1452},
+	} {
+		c, _ := newRunLifecycleCompile(t)
+		defer c.Release()
+		parent := process.NewWarningDiagnosticBatch(3, true, process.NewWarningDiagnosticBudget(4096))
+		defer parent.Discard()
+		c.proc.SetWarningDiagnosticBatch(parent)
+		c.insertCounts = insertRowCounts{
+			source: &atomic.Uint64{}, afterChecks: &atomic.Uint64{},
+			afterFK: &atomic.Uint64{}, afterUnique: &atomic.Uint64{},
+			fkGaps: &ordinalGaps{}, allGaps: &ordinalGaps{},
+		}
+		c.insertCounts.source.Store(1)
+		c.insertCounts.afterChecks.Store(tc.checked)
+		result := &util.RunResult{}
+		require.NoError(t, c.finishInsertRows(result))
+		c.finishWarnings(true)
+		require.Zero(t, result.AffectRows)
+		total, records, budget, charge, _ := parent.Take()
+		budget.Release(charge)
+		require.EqualValues(t, 1, total)
+		require.Len(t, records, 1)
+		require.Equal(t, tc.code, records[0].Code)
+	}
+}
+
 func TestReplaceDistinctOldRows(t *testing.T) {
 	c := &Compile{insertCounts: insertRowCounts{
 		source: &atomic.Uint64{}, replaceInserts: &atomic.Uint64{}, replaceDeletes: &atomic.Uint64{},

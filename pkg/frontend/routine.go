@@ -739,8 +739,14 @@ func (rt *Routine) migrateConnectionFromWithContext(
 		return moerr.NewInternalErrorNoCtx("cannot migrate connection while user-level locks are held")
 	}
 	if req.Action == query.MigrateConnFromAction_MigrateConnFromSkipUserLevelLockRelease {
-		if _, err := exportMigrationSnapshot(ses, false); err != nil {
-			return err
+		if ses.hasUnreplayableSessionSet.Load() {
+			return moerr.GetOkExpectedNotSafeToStartTransfer()
+		}
+		ses.mu.Lock()
+		hasUserVars := len(ses.userDefinedVars) != 0
+		ses.mu.Unlock()
+		if hasUserVars || !ses.getLastCommitTS().IsEmpty() {
+			return moerr.GetOkExpectedNotSafeToStartTransfer()
 		}
 		ses.userLevelLocksMigrated = true
 		return nil

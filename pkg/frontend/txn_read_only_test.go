@@ -746,3 +746,77 @@ func TestReadOnlyMultiStatementReset(t *testing.T) {
 	require.False(t, ec.readOnlyUpdateTargetCheck)
 	require.True(t, resolveTxnReadOnlyAccessMode(ses, parseReadOnlyStatement(t, "begin")))
 }
+
+func TestScalarBuiltinsPreservePendingAccessMode(t *testing.T) {
+	ses, wire := newScalarSQLTestSession(t, 57)
+	for _, mode := range []string{"only", "write"} {
+		t.Run(mode, func(t *testing.T) {
+			defaultValue := "0"
+			if mode == "write" {
+				defaultValue = "1"
+			}
+			scalarSQL(t, ses, wire, "set session transaction_read_only="+defaultValue)
+			for _, stmt := range []string{"select concat('a','b')", "do concat('a','b')", "select coalesce(null, substr('abc', 2))"} {
+				scalarSQL(t, ses, wire, "set transaction read "+mode)
+				scalarSQL(t, ses, wire, stmt)
+				require.True(t, ses.hasPendingTxnAccessMode(), stmt)
+				scalarSQL(t, ses, wire, "begin")
+				active, readOnly := ses.GetTxnHandler().readOnlyMode()
+				require.True(t, active)
+				require.Equal(t, mode == "only", readOnly)
+				scalarSQL(t, ses, wire, "rollback")
+			}
+		})
+	}
+	for _, stmt := range []string{
+		"select concat(a,'b') from t", "select a from t for update",
+		"select concat(nextval('s'),'b')", "do currval('s')",
+		"select get_lock('x',0)", "select load_file('x')",
+		"select mo_table_rows('d','t')", "select ext_unknown('x')",
+	} {
+		require.False(t, usesSessionWorkspace(parseReadOnlyStatement(t, stmt)), stmt)
+	}
+}
+
+func TestTxnReadOnlyMultiAssignmentOrdering(t *testing.T) {
+	ses, wire := newScalarSQLTestSession(t, 58)
+	activeMode := func(want bool) {
+		t.Helper()
+		scalarSQL(t, ses, wire, "begin")
+		active, readOnly := ses.GetTxnHandler().readOnlyMode()
+		require.True(t, active)
+		require.Equal(t, want, readOnly)
+		scalarSQL(t, ses, wire, "rollback")
+	}
+	for _, name := range []string{"transaction_read_only", "tx_read_only"} {
+		scalarSQL(t, ses, wire, "set @@"+name+"=0, @@session.transaction_read_only=1")
+		require.False(t, ses.hasPendingTxnAccessMode())
+		activeMode(true)
+		scalarSQL(t, ses, wire, "set @@session."+name+"=1, @@transaction_read_only=0")
+		require.True(t, ses.hasPendingTxnAccessMode())
+		activeMode(false)
+	}
+	scalarSQL(t, ses, wire, "set session transaction_read_only=0")
+	scalarSQL(t, ses, wire, "set @m=0")
+	scalarSQL(t, ses, wire, "set @m=1, @@transaction_read_only=@m")
+	activeMode(true)
+	scalarSQL(t, ses, wire, "prepare p_mode from 'set @m=?, @@tx_read_only=@m'")
+	scalarSQL(t, ses, wire, "set @argument=1, @m=0")
+	scalarSQL(t, ses, wire, "execute p_mode using @argument")
+	activeMode(true)
+
+	scalarSQL(t, ses, wire, "set transaction read write")
+	for _, sql := range []string{
+		"set @m=5, @@session.tx_read_only=1, @@transaction_read_only=@m",
+		"set @m=0, @@transaction_read_only=@m, @@session.tx_read_only=2",
+		"set @@session.tx_read_only=1, @@transaction_read_only=1, @@unknown_session_var=2",
+		"set @m=0, @@session.tx_read_only=1, @@transaction_read_only=@m, @@session.time_zone='+15:00'",
+	} {
+		_, err := scalarSQLRequest(t, ses, wire, COM_QUERY, []byte(sql))
+		require.Error(t, err)
+		require.True(t, ses.hasPendingTxnAccessMode())
+		requireScalarText(t, scalarSQL(t, ses, wire, "select @m"), "1")
+		requireScalarText(t, scalarSQL(t, ses, wire, "select @@session.transaction_read_only"), "0")
+	}
+	activeMode(false)
+}

@@ -20,6 +20,9 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
+
+	"github.com/RoaringBitmap/roaring/v2/roaring64"
 
 	"github.com/lni/goutils/leaktest"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
@@ -29,6 +32,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
+	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -372,7 +376,10 @@ func TestOverflow(t *testing.T) {
 		func(
 			ctx context.Context,
 			cc *columnCache) {
-			require.NoError(t, cc.updateTo(ctx, 0, math.MaxUint64, nil))
+			persist, err := cc.excludeManualValues(ctx, roaring64.BitmapOf(math.MaxUint64), &ranges{step: 1})
+			require.NoError(t, err)
+			require.True(t, persist)
+			require.NoError(t, cc.persistManualValue(ctx, 0, math.MaxUint64, nil))
 			require.True(t, cc.overflow)
 
 			require.NoError(t,
@@ -591,19 +598,19 @@ func TestOldestAllocateAtFollowsConsumableRange(t *testing.T) {
 				Step:    1,
 			}
 			cc := &columnCache{
-				logger:      getLogger(sid),
-				col:         col,
-				cfg:         Config{CountPerAllocate: 100},
-				ranges:      &ranges{step: 1, values: make([]uint64, 0, 1)},
-				committed:   true,
-				allocatingC: make(chan error, 1), // Initialize allocatingC channel
+				logger:     getLogger(sid),
+				col:        col,
+				cfg:        Config{CountPerAllocate: 100},
+				ranges:     &ranges{step: 1, values: make([]uint64, 0, 1)},
+				committed:  true,
+				allocation: newAllocationAttempt(),
 			}
 
 			ts1 := timestamp.Timestamp{PhysicalTime: 1000, LogicalTime: 1}
 			cc.applyAllocateLocked(1, 4, ts1, nil)
 			assert.Equal(t, ts1, cc.ranges.oldestAllocateAt())
 
-			cc.allocatingC = make(chan error, 1)
+			cc.allocation = newAllocationAttempt()
 			ts2 := timestamp.Timestamp{PhysicalTime: 2000, LogicalTime: 2}
 			cc.applyAllocateLocked(4, 7, ts2, nil)
 
@@ -634,12 +641,12 @@ func TestLastAllocateAtEmptyInitial(t *testing.T) {
 				Step:    1,
 			}
 			cc := &columnCache{
-				logger:      getLogger(sid),
-				col:         col,
-				cfg:         Config{CountPerAllocate: 100},
-				ranges:      &ranges{step: 1, values: make([]uint64, 0, 1)},
-				committed:   true,
-				allocatingC: make(chan error, 1), // Initialize allocatingC channel
+				logger:     getLogger(sid),
+				col:        col,
+				cfg:        Config{CountPerAllocate: 100},
+				ranges:     &ranges{step: 1, values: make([]uint64, 0, 1)},
+				committed:  true,
+				allocation: newAllocationAttempt(),
 			}
 
 			// Verify initial state
@@ -657,9 +664,9 @@ func TestLastAllocateAtEmptyInitial(t *testing.T) {
 func TestTerminalValueRetainsAllocateTimestamp(t *testing.T) {
 	ts := timestamp.Timestamp{PhysicalTime: 1000, LogicalTime: 1}
 	cc := &columnCache{
-		col:         AutoColumn{Step: 1},
-		ranges:      &ranges{step: 1},
-		allocatingC: make(chan error, 1),
+		col:        AutoColumn{Step: 1},
+		ranges:     &ranges{step: 1},
+		allocation: newAllocationAttempt(),
 	}
 
 	cc.applyAllocateLocked(math.MaxUint64, 0, ts, nil)
@@ -671,9 +678,9 @@ func TestTerminalValueRetainsAllocateTimestamp(t *testing.T) {
 
 func TestWrappedAllocationPreservesAllTerminalValues(t *testing.T) {
 	cc := &columnCache{
-		col:         AutoColumn{Step: 1},
-		ranges:      &ranges{step: 1},
-		allocatingC: make(chan error, 1),
+		col:        AutoColumn{Step: 1},
+		ranges:     &ranges{step: 1},
+		allocation: newAllocationAttempt(),
 	}
 
 	cc.applyAllocateLocked(math.MaxUint64-1, 0, timestamp.Timestamp{}, nil)
@@ -681,4 +688,164 @@ func TestWrappedAllocationPreservesAllTerminalValues(t *testing.T) {
 	require.Equal(t, uint64(math.MaxUint64-1), cc.ranges.next())
 	require.True(t, cc.terminal)
 	require.Equal(t, uint64(math.MaxUint64), cc.terminalValue)
+}
+
+func TestManualFloorClipsConcurrentRefill(t *testing.T) {
+	t.Run("overlapping block", testManualFloorOverlappingRefill)
+	t.Run("floor ahead of the whole block", func(t *testing.T) {
+		ctx := defines.AttachAccountId(t.Context(), 1)
+		store := NewMemStore()
+		def := AutoColumn{ColName: "id", TableID: 1, Offset: 49, Step: 1}
+		require.NoError(t, store.Create(ctx, 1, []AutoColumn{def}, nil))
+		alloc := newValueAllocator(ctx, "", store)
+		defer alloc.close()
+		col := newColumnCache("", def, Config{CountPerAllocate: 49}, true, alloc)
+		persist, err := col.excludeManualValues(ctx, roaring64.BitmapOf(120), &ranges{step: 1})
+		require.NoError(t, err)
+		require.True(t, persist)
+		// The manual writer never reaches the durable update. The automatic
+		// caller must recover after its first grant is fully clipped.
+		var id uint64
+		require.NoError(t, col.applyAutoValues(ctx, 1, 1, nil, func(int) bool { return false }, func(_ int, v uint64) error {
+			id = v
+			return nil
+		}, nil))
+		require.EqualValues(t, 121, id)
+	})
+}
+
+func testManualFloorOverlappingRefill(t *testing.T) {
+	ctx := defines.AttachAccountId(t.Context(), 1)
+	store := NewMemStore()
+	def := AutoColumn{ColName: "id", TableID: 1, Step: 1, Offset: 49}
+	require.NoError(t, store.Create(ctx, 1, []AutoColumn{def}, nil))
+	alloc := newValueAllocator(ctx, "", store)
+	defer alloc.close()
+	col := newColumnCache("", def, Config{CountPerAllocate: 49}, true, alloc)
+	col.ranges.add(1, 50)
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	done := make(chan struct{})
+	var manualErr error
+	skipped := &ranges{step: 1}
+	go func() {
+		defer close(done)
+		persist, err := col.excludeManualValues(ctx, roaring64.BitmapOf(52), skipped)
+		manualErr = err
+		close(started)
+		if err != nil {
+			return
+		}
+		<-release
+		if persist {
+			manualErr = col.persistManualValue(ctx, 1, 52, nil)
+		}
+	}()
+	defer func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+		<-done
+	}()
+	<-started
+	var ids []uint64
+	take := func(n int, skipped *ranges) error {
+		return col.applyAutoValues(ctx, 1, n, skipped, func(int) bool { return false }, func(_ int, id uint64) error {
+			ids = append(ids, id)
+			return nil
+		}, nil)
+	}
+	// Install and consume [50,99) while the manual writer is between
+	// exclusion and SQL persistence.
+	require.NoError(t, take(1, nil))
+	close(release)
+	<-done
+	require.NoError(t, manualErr)
+	skipped.updateTo(52)
+	require.NoError(t, take(2, skipped))
+	require.Equal(t, []uint64{53, 54, 55}, ids)
+}
+
+type warmRefillStore struct {
+	IncrValueStore
+	started chan context.Context
+	release chan struct{}
+	err     error
+}
+
+func (s warmRefillStore) Allocate(ctx context.Context, tableID uint64, col string, count int, op client.TxnOperator) (uint64, uint64, timestamp.Timestamp, error) {
+	s.started <- ctx
+	<-s.release
+	if err := ctx.Err(); err != nil {
+		return 0, 0, timestamp.Timestamp{}, err
+	}
+	if s.err != nil {
+		return 0, 0, timestamp.Timestamp{}, s.err
+	}
+	return s.IncrValueStore.Allocate(ctx, tableID, col, count, op)
+}
+
+func TestWarmRefillWaitersSurviveCallerCancellation(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		storeErr error
+	}{
+		{"success", nil},
+		{"shared failure", context.DeadlineExceeded},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx := defines.AttachAccountId(t.Context(), 23)
+				store := warmRefillStore{NewMemStore(), make(chan context.Context, 1), make(chan struct{}), tc.storeErr}
+				def := AutoColumn{ColName: "id", TableID: 1, Step: 1, Offset: 49, epoch: 9}
+				require.NoError(t, store.Create(ctx, 1, []AutoColumn{def}, nil))
+				alloc := newValueAllocator(ctx, "", store)
+				defer alloc.close()
+				defer func() {
+					select {
+					case <-store.release:
+					default:
+						close(store.release)
+					}
+				}()
+				col := newColumnCache("", def, Config{CountPerAllocate: 49}, true, alloc)
+				caller, cancel := context.WithCancel(ctx)
+				defer cancel()
+				col.preAllocate(caller, 1, 1, nil)
+				refillCtx := <-store.started
+				tenant, err := defines.GetAccountId(refillCtx)
+				require.NoError(t, err)
+				require.Equal(t, uint32(23), tenant)
+				require.Equal(t, autoIncrementEpoch{epoch: 9}, refillCtx.Value(autoIncrementEpochKey{}))
+				_, bounded := refillCtx.Deadline()
+				require.True(t, bounded)
+
+				wait := func(ctx context.Context) <-chan error {
+					result := make(chan error, 1)
+					go func() {
+						col.Lock()
+						defer col.Unlock()
+						result <- col.waitPrevAllocatingLocked(ctx)
+					}()
+					return result
+				}
+				a, b, c := wait(caller), wait(ctx), wait(ctx)
+				synctest.Wait()
+				cancel()
+				require.ErrorIs(t, <-a, context.Canceled)
+				require.NoError(t, refillCtx.Err())
+				close(store.release)
+				require.ErrorIs(t, <-b, tc.storeErr)
+				require.ErrorIs(t, <-c, tc.storeErr)
+				if tc.storeErr == nil {
+					col.Lock()
+					defer col.Unlock()
+					require.Equal(t, uint64(50), col.ranges.next())
+				}
+			})
+		})
+	}
 }

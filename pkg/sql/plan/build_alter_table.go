@@ -224,6 +224,10 @@ func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext) (*Plan, er
 	if err != nil {
 		return nil, err
 	}
+	// Resolve legacy names while they still describe the original schema.
+	if err := recoverLegacyChecksForCreateLike(cctx, copyTableDef); err != nil {
+		return nil, err
+	}
 	alterTableCtx := initAlterTableContext(tableDef, copyTableDef, schemaName)
 	retainedGenerated := make(map[*plan.GeneratedCol]*plan.GeneratedCol)
 	for i, col := range copyTableDef.Cols {
@@ -312,7 +316,7 @@ func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext) (*Plan, er
 		copyTableDef.AutoIncrOffset = autoIncrement.GetAlterAutoIncrement().NewOffset
 		alterTablePlan.Actions = append(alterTablePlan.Actions, autoIncrement)
 	}
-	if err := remapAlterCopyExpressions(ctx, tableDef, copyTableDef, retainedGenerated); err != nil {
+	if err := remapAlterCopyExpressions(cctx, tableDef, copyTableDef, retainedGenerated); err != nil {
 		return nil, err
 	}
 	preservedGenerated := alterCopyPreservedGeneratedColumns(tableDef, copyTableDef, alterTableCtx)

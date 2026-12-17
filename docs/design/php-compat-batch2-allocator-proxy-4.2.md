@@ -2,27 +2,30 @@
 
 ## 1. Scope and review triggers
 
-PHP compatibility series #34155 brings two design decisions to 4.2 in
-#34583. Both meet complexity triggers.
-The allocator also crosses the 500-line threshold in incrservice alone
-(787 additions and 351 deletions excluding tests).
+PHP compatibility series #34155 brings allocator, session migration and
+transaction access-mode changes to 4.2 in #34583.
 
 | Owner | User-visible failure to prevent | Design trigger |
 | --- | --- | --- |
 | #30466, SQL compiler, incrservice and storage | An INSERT uses a range reserved before an ALTER reset, or exhausts a small integer column by reserving the same block twice | New ALTER capability, persistent catalog state, cross-service concurrency and recovery |
 | #30909, Proxy and frontend | A PHP connection moves to a CN with different transaction defaults, or waits forever after a failed reply | Change to session ownership, wire response tracking and transfer lifecycle |
+| Frontend and SQL executor | A session default or one-shot characteristic is lost, reaches the wrong transaction, or allows a persistent write in READ ONLY | Transaction admission, prepared execution and session state |
 
-The other routine PHP compatibility fixes in #34583 correct behavior within
-existing contracts. They introduce no separate ownership or protocol change
-and are ordinary bug fixes outside this gate.
+The allocator comparison against the #34583 merge base `6de3519a9945`
+covers 10 production Go files in `pkg/incrservice` (997 additions and
+482 deletions, excluding tests). They are `allocator.go`, `alter_copy.go`,
+`column_cache.go`, `private_table_cache.go`, `range_cache.go`, `service.go`,
+`store_mem.go`, `store_sql.go`, `table_cache.go`, and `types.go`.
+The count covers incrservice only. The compiler and TAE epoch wiring
+described below lives outside that package.
 
 ## 2. Review boundary
 
 Review this file at its immutable commit in #34583. Record the revision,
 reviewer and approval decision in the PR before implementation approval.
 Re-review changes to the invariants below. The comparison uses 4.2 at
-`2ef5a64067` and main at `c581b52fb0`. @XuPeng-SH approved the design in
-[review 6365527010](https://github.com/matrixorigin/matrixone/pull/34583#pullrequestreview-6365527010).
+`2ef5a64067` and main at `c581b52fb0`. @XuPeng-SH approved the allocator
+and migration design in [review 6365527010](https://github.com/matrixorigin/matrixone/pull/34583#pullrequestreview-6365527010).
 
 ## 3. Contracts and verification
 
@@ -84,6 +87,13 @@ also exposes an uncommitted reset and loses the previous range on abort.
    the cache and pending build under the mutex. Join a racing reservation
    to report its next value. Metadata reads never initiate reservations.
 
+A manual INSERT raises the cache's exclusive lower bound under the column
+lock that removes its explicit keys. Every arriving grant respects that
+bound. The durable update runs outside the column lock. A public refill
+uses a bounded allocator context with the caller's tenant and epoch, and
+publishes one result to all waiters. Each waiter can cancel independently.
+Private reservations use the transaction owner's context.
+
 The allocator buffers 1,024 actions for a single consumer. When the queue
 fills, producers wait for space, caller cancellation or allocator shutdown.
 Cancellation returns the context cause and shutdown returns a retry error.
@@ -115,6 +125,7 @@ before retrying. A visibility failure warrants checking logtail progress.
 | Respect stored maxima, reject unsupported TN and overflow, discard canceled resets | `pkg/sql/compile` — TestAppendAlterAutoIncrementReqsRespectsMax, TestAppendAlterAutoIncrementReqsRejectsLegacyTNBeforeQuery, TestAppendAlterAutoIncrementReqsRejectsNarrowedOverflow, TestAppendAlterAutoIncrementReqsDiscardsResetAfterCancellation |
 | Abort restores ownership, delayed close preserves successors, stale allocation fails | `pkg/incrservice` — TestInsertValuesRollbackDiscardsPrivateEpoch, TestResetClosePreservesSuccessorEpoch, TestAllocateChecksLockedCatalogEpoch |
 | Manual-ID updates from an old CN leave the successor offset intact | `pkg/incrservice` — TestUpdateMinValueRejectsStaleEpoch |
+| Manual key exclusion survives a racing refill, and canceling one warm-cache caller leaves other waiters live | `pkg/incrservice` — TestManualFloorClipsConcurrentRefill, TestWarmRefillWaitersSurviveCallerCancellation |
 | One tinyint reservation, no lost grants or stuck waiters, SHOW sees the next value | `pkg/incrservice` — TestColdEpochSharesTinyIntReservation, TestColdEpochWaiterLifecycle, TestColdReservationSurvivesCommitVisibilityError, TestColdReservationSurvivesHiddenKeyFailure, TestCurrentValueRechecksColdReservation |
 
 Before rollout, also restart after a committed reset and restore a matching
@@ -179,11 +190,44 @@ Run these tests under race detection in `pkg/proxy` before rollout.
 | Silent traffic cannot confirm the wrong SET or permit early transfer | TestSilentCommandOrdering, TestSilentCommandErrorCannotConfirmSet, TestSilentCommandTransferBarrier |
 | Statistics preserves eligibility and a failed or canceled write wakes QUIT exactly once | TestCOMStatisticsPreservesTransferEligibility, TestStatisticsWriteFailureReleasesQueuedQuit |
 
+### Transaction access mode
+
+| State | Transition |
+| --- | --- |
+| Account GLOBAL default | A connection copies this value at login. Later GLOBAL changes affect new sessions. |
+| Session default | `SET SESSION TRANSACTION READ ONLY/WRITE` and explicitly scoped `transaction_read_only` or `tx_read_only` change the session default. A change outside an application transaction clears any earlier one-shot mode. A change inside a transaction applies to later transactions. |
+| Pending one-shot | Unscoped `SET TRANSACTION READ ONLY/WRITE` or unqualified `@@transaction_read_only` assignment sets this mode outside an active transaction. The next application transaction consumes it, even if its first write is rejected at admission. |
+| Active mode | An explicit `START TRANSACTION` mode takes precedence over the one-shot mode, then the session default. Commit and rollback end active mode. `AND CHAIN` starts a transaction with the ending mode. |
+
+Scalar SELECT and DO, preparation and deallocation, and session SET can
+use a temporary workspace while the one-shot mode remains pending. Table
+access, locking reads, sequence calls, and side effects make SELECT or DO
+participate in an application transaction. SET evaluates in a session
+workspace and honors both the session default and a pending READ ONLY for
+write admission. Admission precedes assignment evaluation and supplies the
+workspace mode. Active READ ONLY rejects persistent writes, exclusive locks,
+and sequence mutations with MySQL 1792 / SQLSTATE 25006. Prepared execution
+uses the prepared statement's access classification.
+
+In a SET containing a one-shot assignment, expressions see earlier
+assignments in the same list. A later SESSION assignment supersedes an
+earlier one-shot assignment. Validation precedes publication of the
+assignments, and a final pending mode is installed after successful
+workspace completion.
+
+Migration refuses pending one-shot mode. The opaque CN snapshot carries
+the effective session default, including an inherited value that differs
+from the current GLOBAL default. The destination restores it after the
+confirmed SET journal and before replaying prepared statements. The
+snapshot envelope makes peers that lack this field refuse the transfer.
+
 ## 4. Decision record
 
-- Scope covers both subsystems in #34155 and #34583 under the triggers above.
+- Scope covers the allocator and migration design plus the transaction
+  access-mode transitions documented above.
 - Proposed tradeoffs are epoch-fenced range reuse with possible restart gaps
   and conservative session pinning with fewer migration opportunities.
 - @XuPeng-SH approved the design in review [6365527010](https://github.com/matrixorigin/matrixone/pull/34583#pullrequestreview-6365527010).
-  No technical question is deferred to implementation.
+  Round 10 records the transaction transitions and final journal bound
+  for review.
 - Check implementation deviations against this record after design approval.

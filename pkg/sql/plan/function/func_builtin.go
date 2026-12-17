@@ -2281,13 +2281,13 @@ func builtInUnixTimestampVarcharToInt64(parameters []*vector.Vector, result vect
 		} else {
 			timestamp := mustTimestamp(proc.GetSessionInfo().TimeZone, string(v1))
 			val := timestamp.Unix()
-			if timestamp == types.ZeroTimestamp || val < 0 {
+			if timestamp == types.ZeroTimestamp {
 				if err := rs.Append(0, true); err != nil {
 					return err
 				}
 				continue
 			}
-			if err := rs.Append(val, false); err != nil {
+			if err := rs.Append(max(val, 0), false); err != nil {
 				return err
 			}
 		}
@@ -2310,13 +2310,13 @@ func builtInUnixTimestampVarcharToFloat64(parameters []*vector.Vector, result ve
 		} else {
 			val := mustTimestamp(proc.GetSessionInfo().TimeZone, string(v1))
 			unix := val.UnixToFloat()
-			if val == types.ZeroTimestamp || unix < 0 {
+			if val == types.ZeroTimestamp {
 				if err := rs.Append(0, true); err != nil {
 					return err
 				}
 				continue
 			}
-			if err := rs.Append(unix, false); err != nil {
+			if err := rs.Append(max(unix, 0), false); err != nil {
 				return err
 			}
 		}

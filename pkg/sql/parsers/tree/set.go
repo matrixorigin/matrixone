@@ -66,11 +66,12 @@ type VarAssignmentExpr struct {
 	Global bool
 	// TxnScope preserves the distinction between an unqualified @@ assignment
 	// and a session assignment for transaction characteristics.
-	TxnScope TransactionScope
-	SetNames bool
-	Name     string
-	Value    Expr
-	Reserved Expr
+	TxnScope        TransactionScope
+	ExplicitSession bool
+	SetNames        bool
+	Name            string
+	Value           Expr
+	Reserved        Expr
 }
 
 func (node *VarAssignmentExpr) Format(ctx *FmtCtx) {
@@ -78,6 +79,8 @@ func (node *VarAssignmentExpr) Format(ctx *FmtCtx) {
 		ctx.WriteString("global ")
 	} else if node.SetsNextTransactionReadOnly() {
 		ctx.WriteString("@@")
+	} else if node.ExplicitSession && node.IsTransactionReadOnly() {
+		ctx.WriteString("@@session.")
 	}
 	ctx.WriteString(node.Name)
 	ctx.WriteString(" =")
@@ -107,7 +110,11 @@ func NewVarAssignmentExpr(s bool, g bool, n string, v Expr, r Expr) *VarAssignme
 }
 
 func (node *VarAssignmentExpr) SetsNextTransactionReadOnly() bool {
-	return node.System && !node.Global && node.TxnScope == TransactionScopeNext &&
+	return node.TxnScope == TransactionScopeNext && node.IsTransactionReadOnly()
+}
+
+func (node *VarAssignmentExpr) IsTransactionReadOnly() bool {
+	return node.System && !node.Global &&
 		(strings.EqualFold(node.Name, "transaction_read_only") || strings.EqualFold(node.Name, "tx_read_only"))
 }
 

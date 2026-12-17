@@ -325,18 +325,16 @@ func (th *TxnHandler) create(execCtx *ExecCtx, stmt tree.Statement, inherited *b
 	defer th.mu.Unlock()
 
 	execCtx.txnOpt.sessionWorkspace = false
+	access := execCtx.statementAccess
+	execCtx.statementAccess = statementTxnAccess{}
 	// BEGIN replaces the previous transaction. Session statements only own
 	// a temporary workspace when there is no existing application transaction.
 	if execCtx.txnOpt.byBegin || !th.inActiveTxnUnsafe() {
-		if _, isClient := execCtx.ses.(*Session); isClient &&
-			(th.nextAccessMode != tree.ACCESS_MODE_NONE || setsNextTransactionReadOnly(stmt)) {
-			execCtx.txnOpt.sessionWorkspace = usesSessionWorkspace(stmt)
+		if access.stmt == nil || access.stmt != stmt {
+			access = th.statementAccessMode(execCtx.ses, stmt)
 		}
-		nextMode := tree.ACCESS_MODE_NONE
-		if !execCtx.txnOpt.sessionWorkspace {
-			nextMode = th.nextAccessMode
-		}
-		readOnly := txnAccessMode(execCtx.ses, stmt, nextMode)
+		execCtx.txnOpt.sessionWorkspace = access.workspace
+		readOnly := access.readOnly
 		if inherited != nil {
 			readOnly = *inherited
 		}

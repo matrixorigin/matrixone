@@ -296,6 +296,38 @@ func TestMigrationPreservesReadMinimumWithoutUserVariables(t *testing.T) {
 	require.ErrorIs(t, Migrate(t.Context(), dst, req), moerr.GetOkExpectedNotSafeToStartTransfer())
 }
 
+func TestMigrationPreservesInheritedTransactionDefault(t *testing.T) {
+	source, _ := newScalarSQLTestSession(t, 55)
+	dst, wire := newScalarSQLTestSession(t, 56)
+	source.SetTenantInfo(getDefaultAccount())
+	dst.SetTenantInfo(getDefaultAccount())
+	// Both sessions clone the same GLOBAL map at connection time, with
+	// a GLOBAL change between the two connections.
+	globals := source.sessionVariablesForWrite().Clone()
+	globals.Set("transaction_read_only", int64(1))
+	source.gSysVars, source.sesSysVars = globals, globals.Clone()
+	globals.Set("transaction_read_only", int64(0))
+	dst.gSysVars, dst.sesSysVars = globals, globals.Clone()
+	rt := &Routine{mc: newMigrateController()}
+	rt.setSession(source)
+	exported := &query.MigrateConnFromResponse{}
+	require.NoError(t, rt.migrateConnectionFromWithContext(t.Context(), &query.MigrateConnFromRequest{UserDefinedVarsSupported: true}, exported))
+	var previousSnapshot struct {
+		LastCommitTS timestamp.Timestamp
+		UserVars     map[string]*UserDefinedVar
+	}
+	require.Error(t, gob.NewDecoder(bytes.NewReader(exported.UserDefinedVars)).Decode(&previousSnapshot))
+	request := &query.MigrateConnToRequest{ConnID: 56, RoleState: exported.RoleState, UserDefinedVars: exported.UserDefinedVars}
+	require.NoError(t, Migrate(t.Context(), dst, request))
+	dst.SetTenantInfo(nil)
+	requireScalarText(t, scalarSQL(t, dst, wire, "select @@session.transaction_read_only"), "1")
+	scalarSQL(t, dst, wire, "begin")
+	active, readOnly := dst.GetTxnHandler().readOnlyMode()
+	require.True(t, active)
+	require.True(t, readOnly)
+	scalarSQL(t, dst, wire, "rollback")
+}
+
 func TestDoUserVariablesSurviveConnectionMigration(t *testing.T) {
 	source, wire := newScalarSQLTestSession(t, 47)
 	scalarSQL(t, source, wire, "do @x := 7, @source_id := connection_id(), @bin := x'ff00', @n := cast(null as decimal(10,2))")

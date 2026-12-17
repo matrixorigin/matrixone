@@ -17,10 +17,16 @@ package plan
 import (
 	"context"
 	"reflect"
+	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
 	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 )
 
 // ALTER's original catalog IDs survive renames and reordering. A dropped
@@ -42,31 +48,113 @@ func alterCopyColumnPositions(old, target *TableDef) func(int32) (int32, bool) {
 	}
 }
 
-func remapAlterCopyExpressions(ctx context.Context, old, target *TableDef, retained map[*plan.GeneratedCol]*plan.GeneratedCol) error {
+func remapAlterCopyExpressions(cctx CompilerContext, old, target *TableDef, retained map[*plan.GeneratedCol]*plan.GeneratedCol) error {
+	ctx := cctx.GetContext()
 	position := alterCopyColumnPositions(old, target)
 	for _, col := range target.Cols {
 		if gen, ok := retained[col.GeneratedCol]; ok {
 			col.GeneratedCol = DeepCopyGeneratedCol(gen)
-			if !remapSchemaExprColumns(col.GeneratedCol.Expr, position) {
-				return moerr.NewInvalidInputf(ctx, "generated column %q references a dropped column", col.Name)
+			if !remapSchemaExprColumns(col.GeneratedCol.Expr, func(pos int32) (int32, bool) {
+				p, ok := position(pos)
+				return p, ok && alterCopyTypeValueUnchanged(old.Cols[pos], target.Cols[p], false)
+			}) {
+				return moerr.NewInvalidInputf(ctx, "generated column %q references a dropped or retyped column", col.Name)
 			}
 		}
 	}
 	for _, check := range target.Checks {
-		if check == nil || check.Check == nil {
+		if check == nil {
 			continue
 		}
-		// Rebind a CHECK if an ALTER replaced a referenced column or changed
-		// its name or type. Its origin SQL remains authoritative in that case.
+		if check.Check == nil {
+			return moerr.NewInvalidInputf(ctx, "cannot resolve CHECK constraint %q in the original schema", check.Name)
+		}
+		var renamed map[string]string
+		rebind := false
 		if !remapSchemaExprColumns(check.Check, func(pos int32) (int32, bool) {
 			p, ok := position(pos)
-			return p, ok && old.Cols[pos].Name == target.Cols[p].Name &&
-				alterCopyTypeValueUnchanged(old.Cols[pos], target.Cols[p], false)
+			if !ok {
+				return 0, false
+			}
+			src, dst := old.Cols[pos], target.Cols[p]
+			if src.Name != dst.Name || src.OriginName != dst.OriginName {
+				if renamed == nil {
+					renamed = make(map[string]string)
+				}
+				name := dst.OriginName
+				if name == "" {
+					name = dst.Name
+				}
+				renamed[src.Name] = name
+			}
+			rebind = rebind || !alterCopyTypeValueUnchanged(src, dst, false)
+			return p, true
 		}) {
+			return moerr.NewInvalidInputf(ctx, "CHECK constraint %q references a dropped column", check.Name)
+		}
+		if len(renamed) != 0 {
+			sql, err := renameCheckSQL(ctx, check, renamed)
+			if err != nil {
+				return err
+			}
+			check.OriginSql = sql
+		}
+		if rebind {
+			// The CREATE binder will resolve changed types using the rewritten names.
 			check.Check = nil
 		}
 	}
 	return nil
+}
+
+func renameCheckSQL(ctx context.Context, check *plan.CheckDef, renamed map[string]string) (string, error) {
+	stmt, err := parsers.ParseOne(ctx, dialect.MYSQL, "select "+check.OriginSql, 1)
+	if err != nil {
+		return "", err
+	}
+	defer stmt.Free()
+	selectStmt, ok := stmt.(*tree.Select)
+	if !ok {
+		return "", moerr.NewInvalidInputf(ctx, "invalid SQL for CHECK constraint %q", check.Name)
+	}
+	clause, ok := selectStmt.Select.(*tree.SelectClause)
+	if !ok || len(clause.Exprs) != 1 {
+		return "", moerr.NewInvalidInputf(ctx, "invalid expression for CHECK constraint %q", check.Name)
+	}
+
+	// The canonical formatter quotes column references, including in CASE,
+	// ESCAPE and INTERVAL expressions. Scan whole tokens so literals, parser
+	// keywords and quoted function names cannot be mistaken for a column.
+	sql := formatCheckConstraintExpr(clause.Exprs[0].Expr)
+	scanner := mysql.NewScanner(dialect.MYSQL, sql)
+	defer mysql.PutScanner(scanner)
+	var rewritten strings.Builder
+	matched := make(map[string]bool, len(renamed))
+	end := 0
+	for token, name := scanner.Scan(); token != 0 && token != mysql.EofChar(); token, name = scanner.Scan() {
+		if token == mysql.LEX_ERROR {
+			return "", moerr.NewInvalidInputf(ctx, "invalid SQL for CHECK constraint %q", check.Name)
+		}
+		if token != mysql.QUOTE_ID {
+			continue
+		}
+		name = sqlcompat.ToLower(name)
+		replacement, ok := renamed[name]
+		if !ok || strings.HasPrefix(strings.TrimSpace(sql[scanner.Pos:]), "(") {
+			continue
+		}
+		ident := strings.TrimLeft(sql[scanner.PrePos:scanner.Pos], " \t\n\r")
+		start := scanner.Pos - len(ident)
+		rewritten.WriteString(sql[end:start])
+		rewritten.WriteString(sqlquote.Ident(replacement))
+		end = scanner.Pos
+		matched[name] = true
+	}
+	if len(matched) != len(renamed) {
+		return "", moerr.NewInvalidInputf(ctx, "cannot rewrite CHECK constraint %q", check.Name)
+	}
+	rewritten.WriteString(sql[end:])
+	return rewritten.String(), nil
 }
 
 // alterCopyPreservedGeneratedColumns identifies materialized values that can be

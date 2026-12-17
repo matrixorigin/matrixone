@@ -102,13 +102,18 @@ func TestLazyDeleteKeepsCacheGuardUntilApplied(t *testing.T) {
 		te := mock_executor.NewMockTxnExecutor(ctrl)
 		commitTS := timestamp.Timestamp{PhysicalTime: 17}
 		expectDeleteSQL(t, exec, te, 1, commitTS, nil)
-		waiter := client.NewTimestampWaiter(runtime.DefaultRuntime().Logger())
-		defer waiter.Close()
-		waiter.NotifyLatestCommitTS(timestamp.Timestamp{PhysicalTime: 16})
+		// Keep the visibility dependency inside this bubble. The production
+		// timestamp waiter pools channels globally across tests and iterations.
+		applied := make(chan struct{})
 		waitStarted := make(chan timestamp.Timestamp, 2)
 		store := &sqlStore{exec: exec, waitLogtail: func(ctx context.Context, ts timestamp.Timestamp) (timestamp.Timestamp, error) {
 			waitStarted <- ts
-			return waiter.GetTimestamp(ctx, ts)
+			select {
+			case <-ctx.Done():
+				return timestamp.Timestamp{}, ctx.Err()
+			case <-applied:
+				return commitTS, nil
+			}
 		}}
 		s := &service{store: store}
 		s.mu.destroyed = map[uint64]deleteCtx{42: {tableID: 42, accountID: 12}}
@@ -145,7 +150,7 @@ func TestLazyDeleteKeepsCacheGuardUntilApplied(t *testing.T) {
 		_, err = s.acquireTableCacheForEpoch(t.Context(), 42, 0, nil)
 		require.True(t, moerr.IsMoErrCode(err, moerr.ErrNoSuchTable), "%v", err)
 
-		waiter.NotifyLatestCommitTS(commitTS)
+		close(applied)
 		synctest.Wait()
 		s.mu.Lock()
 		_, guarded = s.mu.destroyed[42]

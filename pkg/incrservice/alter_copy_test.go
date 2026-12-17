@@ -46,7 +46,7 @@ func TestAlterCopyOffset(t *testing.T) {
 			require.EqualValues(t, 10030, AlterCopyOffset(s, 8, 3, 1, 10030))
 			require.EqualValues(t, 10030, AlterCopyOffset(s, 8, 2, 0, 10030))
 			require.EqualValues(t, 10030, AlterCopyOffset(s, 7, 2, 1, 10030))
-			cc.allocating = true
+			cc.allocation = newAllocationAttempt()
 			require.EqualValues(t, 10030, AlterCopyOffset(s, 8, 2, 1, 10030))
 			require.Zero(t, table.lifecycle.users)
 		})

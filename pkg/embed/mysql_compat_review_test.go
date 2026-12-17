@@ -149,6 +149,41 @@ func TestTxnReadOnlyAssignmentSQL(t *testing.T) {
 			require.NoError(t, exec("deallocate prepare p"))
 			assertNextValue(2)
 		})
+		run("conflicting SET workspace modes", func(t *testing.T, exec func(string) error, conn *sql.Conn) {
+			require.NoError(t, exec("set @x=7"))
+			require.NoError(t, exec("prepare set_seq from 'set @x=?, @y=nextval(''s'')'"))
+			require.NoError(t, exec("set @arg=42"))
+			for _, tc := range []struct{ session, next, set string }{
+				{"1", "write", "set @x=42, @y=nextval('s')"},
+				{"0", "only", "set @x=42, @y=nextval('s')"},
+				{"1", "write", "execute set_seq using @arg"},
+				{"0", "only", "execute set_seq using @arg"},
+			} {
+				require.NoError(t, exec("set session transaction_read_only="+tc.session))
+				require.NoError(t, exec("set transaction read "+tc.next))
+				mysqlError(t, exec(tc.set), 1792, "25006")
+				var value int
+				require.NoError(t, conn.QueryRowContext(ctx, "select @x").Scan(&value))
+				require.Equal(t, 7, value)
+			}
+			require.NoError(t, exec("set session transaction_read_only=0"))
+			require.NoError(t, exec("set transaction read write"))
+			require.NoError(t, exec("execute set_seq using @arg"))
+			var value int
+			require.NoError(t, conn.QueryRowContext(ctx, "select @x").Scan(&value))
+			require.Equal(t, 42, value)
+		})
+		run("CALL assigns the explicit session variable", func(t *testing.T, exec func(string) error, conn *sql.Conn) {
+			require.NoError(t, exec("set session transaction_read_only=0"))
+			require.NoError(t, exec("create procedure set_ro() 'begin declare transaction_read_only int default 0; set @@session.transaction_read_only=1; end'"))
+			require.NoError(t, exec("call set_ro()"))
+			checkDefaults(t, conn, 1)
+			require.NoError(t, exec("begin"))
+			mysqlError(t, exec("insert into t values (60)"), 1792, "25006")
+			require.NoError(t, exec("rollback"))
+			require.NoError(t, exec("set session transaction_read_only=0"))
+		})
+
 		run("read-only SET rejects exclusive locks before assignments", func(t *testing.T, exec func(string) error, conn *sql.Conn) {
 			require.NoError(t, exec("create table perm_t (id int primary key, v int)"))
 			require.NoError(t, exec("insert into perm_t values (1, 4096)"))
@@ -434,6 +469,45 @@ func TestReconstructionPreservesLegacyExpressionsSQL(t *testing.T) {
 		exec("use " + database)
 		exec("set time_zone='+00:00'")
 		exec("set sql_mode='STRICT_TRANS_TABLES'")
+
+		t.Run("renamed CHECK input keeps its identity", func(t *testing.T) {
+			exec("create table rename_check(a int, constraint ck check(a>0))")
+			exec("alter table rename_check algorithm=copy, rename column a to b, add column a int first")
+			_, err := conn.ExecContext(ctx, "insert into rename_check(b,a) values(-1,1)")
+			var myErr *mysql.MySQLError
+			require.ErrorAs(t, err, &myErr)
+			require.EqualValues(t, 3819, myErr.Number)
+			exec("insert into rename_check(b,a) values(1,-1)")
+			var table, ddl string
+			require.NoError(t, conn.QueryRowContext(ctx, "show create table rename_check").Scan(&table, &ddl))
+			require.Contains(t, ddl, "CHECK (`b` > 0)")
+			_, err = conn.ExecContext(ctx, "alter table rename_check algorithm=copy, drop column b, add column b int")
+			require.ErrorContains(t, err, "references a dropped column")
+		})
+		t.Run("CHANGE guards the generated overload", func(t *testing.T) {
+			exec("create table retype_generated(d double, dt datetime(6) generated always as (from_unixtime(d)) stored)")
+			_, err := conn.ExecContext(ctx, "alter table retype_generated algorithm=copy, change column d d bigint")
+			require.ErrorContains(t, err, "references a dropped or retyped column")
+			exec("insert into retype_generated(d) values(1.5)")
+			var dt string
+			require.NoError(t, conn.QueryRowContext(ctx, "select dt from retype_generated").Scan(&dt))
+			require.Equal(t, "1970-01-01 00:00:01.500000", dt)
+		})
+
+		t.Run("UNIX_TIMESTAMP agrees across SQL parameter paths", func(t *testing.T) {
+			const preEpoch = "1969-12-31 23:59:59"
+			exec("set @epoch_probe='" + preEpoch + "'")
+			var literal, variable, prepared, invalid, nullValue sql.NullFloat64
+			require.NoError(t, conn.QueryRowContext(ctx,
+				"select unix_timestamp('"+preEpoch+"'), unix_timestamp(@epoch_probe), unix_timestamp(?), unix_timestamp('invalid'), unix_timestamp(NULL)", preEpoch).
+				Scan(&literal, &variable, &prepared, &invalid, &nullValue))
+			want := sql.NullFloat64{Valid: true}
+			require.Equal(t, want, literal)
+			require.Equal(t, want, variable)
+			require.Equal(t, want, prepared)
+			require.False(t, invalid.Valid)
+			require.False(t, nullValue.Valid)
+		})
 
 		// Seed catalog trees using the v4.2.9 function IDs while retaining the
 		// original CREATE text. All subsequent rebuilds use the regular SQL paths.
