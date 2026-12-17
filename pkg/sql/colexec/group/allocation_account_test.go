@@ -579,6 +579,56 @@ func TestRecoveryCapacityCoverCheckMatchesExactTarget(t *testing.T) {
 	require.Zero(t, mp.CurrNB())
 }
 
+func TestGroupAutoSpillRespectsExecutionCapacity(t *testing.T) {
+	budget := process.MustNewExecutionResourceBudget(1<<30, 1<<30)
+	gen, err := budget.OpenGeneration(1)
+	require.NoError(t, err)
+	defer gen.Close()
+	// A host-sized threshold can exceed the whole generation. The existing
+	// 128 MiB minimum applies even on a single worker with this budget.
+	ctr := container{budget: gen, mtyp: H8, spillMem: 2 << 30}
+	require.NoError(t, ctr.ensureMemoryGrowthParticipant())
+	require.Equal(t, int64(2<<30), ctr.spillMem, "explicit limit")
+	ctr.autoSpill = true
+	require.NoError(t, ctr.ensureMemoryGrowthParticipant())
+	defer ctr.releaseMemoryGrowthParticipant()
+	require.Equal(t, int64(128<<20), ctr.spillMem)
+}
+
+func TestGroupAdaptiveSpillBeforeHashResize(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	g := newGroupOp(proc, []*plan.Expr{colExpr(0, types.T_varchar)}, nil)
+	allocation := installGroupTestAllocation(t, g, proc, 6<<20)
+	defer func() {
+		g.Free(proc, false, nil)
+		finalizeGroupTestAllocation(t, g, allocation)
+	}()
+	require.NoError(t, g.Prepare(proc))
+	require.NoError(t, g.ctr.ensureMemoryGrowthParticipant())
+	input := batch.NewWithSize(1)
+	defer input.Clean(proc.Mp())
+	input.Vecs[0] = testutil.MakeVarcharVector([]string{"a"}, nil, proc.Mp())
+	input.SetRowCount(1)
+	spill, err := g.buildOneBatch(proc, input)
+	require.NoError(t, err)
+	require.False(t, spill)
+
+	// A second participant arrives after the batch cached its limit. The
+	// replacement fits the hard budget, but not the new fair share.
+	peer, err := allocation.generation.RegisterMemoryGrowthParticipant()
+	require.NoError(t, err)
+	defer peer.Release()
+	hash := g.ctr.hr.Hash
+	before := hash.Size()
+	require.ErrorIs(t, hash.PreAlloc(1<<16-1), mpool.ErrAllocationAccountCapacity)
+	require.Equal(t, before, hash.Size())
+	require.Equal(t, uint64(1), hash.GroupCount())
+	peer.Release()
+	require.NoError(t, hash.PreAlloc(1<<16-1))
+	require.Greater(t, hash.Size(), before)
+}
+
 func TestGroupAdaptiveSpillProjectsRecoveryGrowth(t *testing.T) {
 	// This boundary is the query ledger, not the test host's live pressure.
 	budget := process.MustNewExecutionResourceBudget(64<<20, 64<<20)

@@ -629,10 +629,46 @@ func generalMathMultiWithError[T mathMultiT](funcName string, ivecs []*vector.Ve
 	})
 }
 
+// Above this magnitude, half the gap to either neighboring float64 exceeds
+// the 1e-308 decimal step. Both operations then round back to the input.
+const float64Scale308Limit = 0x1p-970
+
+// scaleFloat64At308 quantizes a finite DOUBLE on the exact 1e-308 decimal grid.
+// A float64 that represents either adjacent grid point is already a fixed
+// point, including grid points whose nearest float64 lies slightly below them.
+func scaleFloat64At308(x float64, truncate bool) float64 {
+	magnitude := math.Abs(x)
+	scale := pow10ExactTable[308]
+	var scaled, grid big.Rat
+	scaled.SetFloat64(magnitude)
+	scaled.Mul(&scaled, grid.SetInt(scale))
+
+	var lower, upper big.Int
+	lower.Quo(scaled.Num(), scaled.Denom())
+	lowerFloat, _ := grid.SetFrac(&lower, scale).Float64()
+	if lowerFloat == magnitude {
+		return x
+	}
+	upper.Add(&lower, big.NewInt(1))
+	upperFloat, _ := grid.SetFrac(&upper, scale).Float64()
+	if upperFloat == magnitude {
+		return x
+	}
+
+	if !truncate && roundHalfEvenRat(&scaled).Cmp(&lower) > 0 {
+		return math.Copysign(upperFloat, x)
+	}
+	return math.Copysign(lowerFloat, x)
+}
+
 func roundFloat64(x float64, digits int64) (float64, error) {
 	if digits == 0 {
 		x = math.RoundToEven(x)
-	} else if digits >= 308 { // the range of float64
+	} else if digits >= 308 {
+		// 10^308 is finite; higher positive precisions preserve the input.
+		if digits == 308 && math.Abs(x) <= float64Scale308Limit {
+			x = scaleFloat64At308(x, false)
+		}
 	} else if digits <= -309 {
 		// |x| < 0.17977e309, so any scale coarser than -308 rounds to zero.
 		x = 0
@@ -695,8 +731,10 @@ func TruncateInt64(ivecs []*vector.Vector, result vector.FunctionResultWrapper, 
 func truncateFloat64(x float64, digits int64) (float64, error) {
 	if digits == 0 {
 		x = math.Trunc(x)
-	} else if digits >= 308 { // the range of float64
-		// No truncation needed
+	} else if digits >= 308 {
+		if digits == 308 && math.Abs(x) <= float64Scale308Limit {
+			x = scaleFloat64At308(x, true)
+		}
 	} else if digits <= -309 {
 		// |x| < 0.17977e309, so any scale coarser than -308 truncates to zero.
 		x = 0

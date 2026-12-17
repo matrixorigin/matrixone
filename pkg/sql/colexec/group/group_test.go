@@ -1804,6 +1804,7 @@ func BenchmarkGroupAccountedPhysicalHashKey(b *testing.B) {
 				b.StopTimer()
 				g.Free(proc, false, nil)
 				finalizeGroupTestAllocation(b, g, allocation)
+				g.GetChildren(0).Free(proc, false, nil)
 				if allocated := proc.Mp().CurrNB(); allocated != 0 {
 					b.Fatalf("group leaked %d bytes", allocated)
 				}

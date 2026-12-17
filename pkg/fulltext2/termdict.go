@@ -16,8 +16,10 @@ package fulltext2
 
 import (
 	"bytes"
+	"sync"
 
 	"github.com/blevesearch/vellum"
+	"github.com/matrixorigin/matrixone/pkg/common/util"
 )
 
 // termDict is the on-disk / loaded term dictionary of a segment: a vellum FST
@@ -34,6 +36,9 @@ import (
 // (character-boundary) prefixes.
 type termDict struct {
 	fst *vellum.FST
+	// readers holds vellum readers, which keep their traversal state between lookups
+	// so an exact lookup does not allocate. A reader serves one goroutine at a time.
+	readers sync.Pool
 }
 
 // buildTermDictFST encodes ascending (term → value) pairs into vellum FST bytes.
@@ -70,7 +75,16 @@ func loadTermDict(data []byte) (*termDict, error) {
 // get returns the value (posting-offset) for an exact term, or ok=false if the
 // term is absent.
 func (d *termDict) get(term string) (val uint64, ok bool, err error) {
-	return d.fst.Get([]byte(term))
+	r, _ := d.readers.Get().(*vellum.Reader)
+	if r == nil {
+		if r, err = d.fst.Reader(); err != nil {
+			return 0, false, err
+		}
+	}
+	// vellum only reads the key, so it can view the string's bytes.
+	val, ok, err = r.Get(util.UnsafeStringToBytes(term))
+	d.readers.Put(r)
+	return val, ok, err
 }
 
 // len returns the number of terms in the dictionary.
@@ -135,6 +149,36 @@ func (s *Segment) forEachPrefixPosting(prefix string, fn func(string, *termPosti
 			if pl, valid := s.decodeTermEntry(int(off)); valid {
 				fn(string(term), pl)
 			}
+		}
+		if err := it.Next(); err == vellum.ErrIteratorDone {
+			return nil
+		} else if err != nil {
+			return err
+		}
+	}
+}
+
+// forEachPrefixSource calls fn for every term starting with prefix whose postings
+// pass validation, as forEachPrefixPosting does, without decoding block metadata.
+// The term bytes are valid only during fn.
+func (s *Segment) forEachPrefixSource(prefix string, fn func([]byte, termSource)) error {
+	if s.dict == nil {
+		for _, term := range s.PrefixRange(prefix) {
+			if tp, ok := s.terms[term]; ok {
+				fn(util.UnsafeStringToBytes(term), sourceOf(tp))
+			}
+		}
+		return nil
+	}
+	it, ok, err := s.dict.prefixIter(prefix)
+	if err != nil || !ok {
+		return err
+	}
+	defer func() { _ = it.Close() }()
+	for {
+		term, off := it.Current()
+		if dir, valid := s.validatedPhraseDirectoryAt(off); valid {
+			fn(term, termSource{dir: dir, df: dir.df, maxTf: dir.maxTf, minDocLen: dir.minDocLen})
 		}
 		if err := it.Next(); err == vellum.ErrIteratorDone {
 			return nil

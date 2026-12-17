@@ -1136,6 +1136,9 @@ func convertToPipelineInstruction(op vm.Operator, proc *process.Process, ctx *sc
 		if len(t.Conditions) != 0 {
 			return ctxId, nil, moerr.NewInternalErrorNoCtx("APPLY with ON predicates must execute on the coordinator")
 		}
+		if t.MembershipSpec != nil {
+			return ctxId, nil, moerr.NewInternalErrorNoCtx("APPLY with a membership runtime filter must execute on the CN that builds it")
+		}
 		relList, colList := getRelColList(t.Result)
 		applySpec, err := remoteIndexSearchScan(t.IndexSearchScan, proc)
 		if err != nil {
