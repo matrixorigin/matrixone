@@ -1467,13 +1467,11 @@ func TestTNStartWakeup(t *testing.T) {
 		{ServiceType: pb.TNService},
 		{ServiceType: pb.LogService, ConfigChange: &pb.ConfigChange{ChangeType: pb.StartReplica}},
 		{ServiceType: pb.TNService, ConfigChange: &pb.ConfigChange{ChangeType: pb.RemoveReplica}},
+		{ServiceType: pb.TNService, ConfigChange: &pb.ConfigChange{ChangeType: pb.StartReplica}},
 	}
-	s.notifyTNStart(cmds)
+	s.notifyTNStart(cmds[:len(cmds)-1])
 	require.Empty(t, wakeup)
 
-	cmds = append(cmds, pb.ScheduleCommand{
-		ServiceType: pb.TNService, ConfigChange: &pb.ConfigChange{ChangeType: pb.StartReplica},
-	})
 	s.notifyTNStart(cmds)
 	s.notifyTNStart(cmds)
 	require.Len(t, wakeup, 1)
