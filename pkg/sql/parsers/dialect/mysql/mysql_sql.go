@@ -18868,7 +18868,7 @@ yydefault:
 			}
 			yyLOCAL = tree.ObjectInfo{
 				SLevel:  spLevel,
-				ObjName: tree.Identifier(yyDollar[2].cstrUnion().Compare()),
+				ObjName: tree.Identifier(yylex.(*Lexer).GetDbOrTblNameCStr(yyDollar[2].cstrUnion().Origin()).Compare()),
 			}
 		}
 		yyVAL.union = yyLOCAL
@@ -18877,14 +18877,14 @@ yydefault:
 		var yyLOCAL tree.ObjectInfo
 //line mysql_sql.y:1625
 		{
-			spLevel := tree.SnapshotLevelType{
-				Level: tree.SNAPSHOTLEVELTABLE,
-			}
+			dbName := yylex.(*Lexer).GetDbOrTblNameCStr(yyDollar[2].cstrUnion().Origin()).Compare()
+			tableName := yylex.(*Lexer).GetDbOrTblNameCStr(yyDollar[3].cstrUnion().Origin()).Compare()
+			spLevel := tree.SnapshotLevelType{Level: tree.SNAPSHOTLEVELTABLE}
 			yyLOCAL = tree.ObjectInfo{
 				SLevel:       spLevel,
-				ObjName:      tree.Identifier(yyDollar[2].cstrUnion().Compare() + "." + yyDollar[3].cstrUnion().Compare()),
-				DatabaseName: tree.Identifier(yyDollar[2].cstrUnion().Compare()),
-				TableName:    tree.Identifier(yyDollar[3].cstrUnion().Compare()),
+				ObjName:      tree.Identifier(dbName + "." + tableName),
+				DatabaseName: tree.Identifier(dbName),
+				TableName:    tree.Identifier(tableName),
 			}
 		}
 		yyVAL.union = yyLOCAL
@@ -18893,14 +18893,14 @@ yydefault:
 		var yyLOCAL tree.ObjectInfo
 //line mysql_sql.y:1637
 		{
-			spLevel := tree.SnapshotLevelType{
-				Level: tree.SNAPSHOTLEVELTABLE,
-			}
+			dbName := yylex.(*Lexer).GetDbOrTblNameCStr(yyDollar[2].cstrUnion().Origin()).Compare()
+			tableName := yylex.(*Lexer).GetDbOrTblNameCStr(yyDollar[3].cstrUnion().Origin()).Compare()
+			spLevel := tree.SnapshotLevelType{Level: tree.SNAPSHOTLEVELTABLE}
 			yyLOCAL = tree.ObjectInfo{
 				SLevel:       spLevel,
-				ObjName:      tree.Identifier(yyDollar[2].cstrUnion().Compare() + "." + yyDollar[3].cstrUnion().Compare()),
-				DatabaseName: tree.Identifier(yyDollar[2].cstrUnion().Compare()),
-				TableName:    tree.Identifier(yyDollar[3].cstrUnion().Compare()),
+				ObjName:      tree.Identifier(dbName + "." + tableName),
+				DatabaseName: tree.Identifier(dbName),
+				TableName:    tree.Identifier(tableName),
 				AccountName:  tree.Identifier(yyDollar[5].cstrUnion().Compare()),
 				PubName:      tree.Identifier(yyDollar[7].cstrUnion().Compare()),
 			}
@@ -18916,7 +18916,7 @@ yydefault:
 			}
 			yyLOCAL = tree.ObjectInfo{
 				SLevel:      spLevel,
-				ObjName:     tree.Identifier(yyDollar[2].cstrUnion().Compare()),
+				ObjName:     tree.Identifier(yylex.(*Lexer).GetDbOrTblNameCStr(yyDollar[2].cstrUnion().Origin()).Compare()),
 				AccountName: tree.Identifier(yyDollar[4].cstrUnion().Compare()),
 				PubName:     tree.Identifier(yyDollar[6].cstrUnion().Compare()),
 			}
@@ -18992,7 +18992,7 @@ yydefault:
 				IfNotExists:  yyDollar[3].ifNotExistsUnion(),
 				Name:         tree.Identifier(yyDollar[4].cstrUnion().Compare()),
 				Level:        tree.PITRLEVELDATABASE,
-				DatabaseName: tree.Identifier(yyDollar[7].cstrUnion().Compare()),
+				DatabaseName: tree.Identifier(yylex.(*Lexer).GetDbOrTblNameCStr(yyDollar[7].cstrUnion().Origin()).Compare()),
 				PitrValue:    yyDollar[9].int64ValUnion(),
 				PitrUnit:     yyDollar[10].str,
 				Internal:     yyDollar[11].boolValUnion(),
@@ -19008,8 +19008,8 @@ yydefault:
 				IfNotExists:  yyDollar[3].ifNotExistsUnion(),
 				Name:         tree.Identifier(yyDollar[4].cstrUnion().Compare()),
 				Level:        tree.PITRLEVELTABLE,
-				DatabaseName: tree.Identifier(yyDollar[7].cstrUnion().Compare()),
-				TableName:    tree.Identifier(yyDollar[8].cstrUnion().Compare()),
+				DatabaseName: tree.Identifier(yylex.(*Lexer).GetDbOrTblNameCStr(yyDollar[7].cstrUnion().Origin()).Compare()),
+				TableName:    tree.Identifier(yylex.(*Lexer).GetDbOrTblNameCStr(yyDollar[8].cstrUnion().Origin()).Compare()),
 				PitrValue:    yyDollar[10].int64ValUnion(),
 				PitrUnit:     yyDollar[11].str,
 				Internal:     yyDollar[12].boolValUnion(),
@@ -19040,8 +19040,8 @@ yydefault:
 				IfNotExists:  yyDollar[3].ifNotExistsUnion(),
 				Name:         tree.Identifier(yyDollar[4].cstrUnion().Compare()),
 				Level:        tree.PITRLEVELTABLE,
-				DatabaseName: tree.Identifier(yyDollar[7].cstrUnion().Compare()),
-				TableName:    tree.Identifier(yyDollar[9].cstrUnion().Compare()),
+				DatabaseName: tree.Identifier(yylex.(*Lexer).GetDbOrTblNameCStr(yyDollar[7].cstrUnion().Origin()).Compare()),
+				TableName:    tree.Identifier(yylex.(*Lexer).GetDbOrTblNameCStr(yyDollar[9].cstrUnion().Origin()).Compare()),
 				PitrValue:    yyDollar[11].int64ValUnion(),
 				PitrUnit:     yyDollar[12].str,
 				Internal:     yyDollar[13].boolValUnion(),
@@ -19192,7 +19192,7 @@ yydefault:
 		var yyLOCAL tree.IdentifierList
 //line mysql_sql.y:1877
 		{
-			yyLOCAL = tree.IdentifierList{tree.Identifier(yyDollar[1].cstrUnion().Compare())}
+			yyLOCAL = tree.IdentifierList{tree.Identifier(yylex.(*Lexer).GetDbOrTblNameCStr(yyDollar[1].cstrUnion().Origin()).Compare())}
 		}
 		yyVAL.union = yyLOCAL
 	case 120:
@@ -19202,7 +19202,7 @@ yydefault:
 		{
 			yyLOCAL = tree.IdentifierList{
 				tree.Identifier(yyDollar[1].cstrUnion().Compare()),
-				tree.Identifier(yyDollar[3].cstrUnion().Compare()),
+				tree.Identifier(yylex.(*Lexer).GetDbOrTblNameCStr(yyDollar[3].cstrUnion().Origin()).Compare()),
 			}
 		}
 		yyVAL.union = yyLOCAL
@@ -19212,8 +19212,8 @@ yydefault:
 //line mysql_sql.y:1890
 		{
 			yyLOCAL = tree.IdentifierList{
-				tree.Identifier(yyDollar[1].cstrUnion().Compare()),
-				tree.Identifier(yyDollar[3].cstrUnion().Compare()),
+				tree.Identifier(yylex.(*Lexer).GetDbOrTblNameCStr(yyDollar[1].cstrUnion().Origin()).Compare()),
+				tree.Identifier(yylex.(*Lexer).GetDbOrTblNameCStr(yyDollar[3].cstrUnion().Origin()).Compare()),
 			}
 		}
 		yyVAL.union = yyLOCAL
@@ -19224,8 +19224,8 @@ yydefault:
 		{
 			yyLOCAL = tree.IdentifierList{
 				tree.Identifier(yyDollar[1].cstrUnion().Compare()),
-				tree.Identifier(yyDollar[3].cstrUnion().Compare()),
-				tree.Identifier(yyDollar[5].cstrUnion().Compare()),
+				tree.Identifier(yylex.(*Lexer).GetDbOrTblNameCStr(yyDollar[3].cstrUnion().Origin()).Compare()),
+				tree.Identifier(yylex.(*Lexer).GetDbOrTblNameCStr(yyDollar[5].cstrUnion().Origin()).Compare()),
 			}
 		}
 		yyVAL.union = yyLOCAL
@@ -19284,7 +19284,7 @@ yydefault:
 		{
 			yyLOCAL = &tree.RestorePitr{
 				Level:        tree.RESTORELEVELDATABASE,
-				DatabaseName: tree.Identifier(yyDollar[3].cstrUnion().Compare()),
+				DatabaseName: tree.Identifier(yylex.(*Lexer).GetDbOrTblNameCStr(yyDollar[3].cstrUnion().Origin()).Compare()),
 				Name:         tree.Identifier(yyDollar[6].cstrUnion().Compare()),
 				TimeStamp:    yyDollar[7].str,
 			}
@@ -19298,7 +19298,7 @@ yydefault:
 			yyLOCAL = &tree.RestorePitr{
 				Level:        tree.RESTORELEVELDATABASE,
 				AccountName:  tree.Identifier(yyDollar[3].cstrUnion().Compare()),
-				DatabaseName: tree.Identifier(yyDollar[5].cstrUnion().Compare()),
+				DatabaseName: tree.Identifier(yylex.(*Lexer).GetDbOrTblNameCStr(yyDollar[5].cstrUnion().Origin()).Compare()),
 				Name:         tree.Identifier(yyDollar[8].cstrUnion().Compare()),
 				TimeStamp:    yyDollar[9].str,
 			}
@@ -19311,8 +19311,8 @@ yydefault:
 		{
 			yyLOCAL = &tree.RestorePitr{
 				Level:        tree.RESTORELEVELTABLE,
-				DatabaseName: tree.Identifier(yyDollar[3].cstrUnion().Compare()),
-				TableName:    tree.Identifier(yyDollar[5].cstrUnion().Compare()),
+				DatabaseName: tree.Identifier(yylex.(*Lexer).GetDbOrTblNameCStr(yyDollar[3].cstrUnion().Origin()).Compare()),
+				TableName:    tree.Identifier(yylex.(*Lexer).GetDbOrTblNameCStr(yyDollar[5].cstrUnion().Origin()).Compare()),
 				Name:         tree.Identifier(yyDollar[8].cstrUnion().Compare()),
 				TimeStamp:    yyDollar[9].str,
 			}
@@ -19326,8 +19326,8 @@ yydefault:
 			yyLOCAL = &tree.RestorePitr{
 				Level:        tree.RESTORELEVELTABLE,
 				AccountName:  tree.Identifier(yyDollar[3].cstrUnion().Compare()),
-				DatabaseName: tree.Identifier(yyDollar[5].cstrUnion().Compare()),
-				TableName:    tree.Identifier(yyDollar[7].cstrUnion().Compare()),
+				DatabaseName: tree.Identifier(yylex.(*Lexer).GetDbOrTblNameCStr(yyDollar[5].cstrUnion().Origin()).Compare()),
+				TableName:    tree.Identifier(yylex.(*Lexer).GetDbOrTblNameCStr(yyDollar[7].cstrUnion().Origin()).Compare()),
 				Name:         tree.Identifier(yyDollar[10].cstrUnion().Compare()),
 				TimeStamp:    yyDollar[11].str,
 			}
@@ -24487,7 +24487,7 @@ yydefault:
 		{
 			yyLOCAL = &tree.ShowRecoveryWindow{
 				Level:        tree.RECOVERYWINDOWLEVELDATABASE,
-				DatabaseName: tree.Identifier(yyDollar[5].cstrUnion().Compare()),
+				DatabaseName: tree.Identifier(yylex.(*Lexer).GetDbOrTblNameCStr(yyDollar[5].cstrUnion().Origin()).Compare()),
 			}
 		}
 		yyVAL.union = yyLOCAL
@@ -24498,8 +24498,8 @@ yydefault:
 		{
 			yyLOCAL = &tree.ShowRecoveryWindow{
 				Level:        tree.RECOVERYWINDOWLEVELTABLE,
-				DatabaseName: tree.Identifier(yyDollar[5].cstrUnion().Compare()),
-				TableName:    tree.Identifier(yyDollar[6].cstrUnion().Compare()),
+				DatabaseName: tree.Identifier(yylex.(*Lexer).GetDbOrTblNameCStr(yyDollar[5].cstrUnion().Origin()).Compare()),
+				TableName:    tree.Identifier(yylex.(*Lexer).GetDbOrTblNameCStr(yyDollar[6].cstrUnion().Origin()).Compare()),
 			}
 		}
 		yyVAL.union = yyLOCAL
