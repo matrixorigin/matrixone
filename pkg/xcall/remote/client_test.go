@@ -107,26 +107,6 @@ func (c *resultAckFlightClient) DoAction(context.Context, *flight.Action, ...grp
 	return &finishAckActionStream{result: &flight.Result{Body: c.response}, err: c.err}, nil
 }
 
-type capabilityActionClient struct {
-	flight.FlightServiceClient
-	response []byte
-	err      error
-}
-
-func (c *capabilityActionClient) DoAction(
-	_ context.Context,
-	action *flight.Action,
-	_ ...grpc.CallOption,
-) (flight.FlightService_DoActionClient, error) {
-	if c.err != nil {
-		return nil, c.err
-	}
-	if action.Type != "GetCapabilities" {
-		return nil, errors.New("unexpected capability action")
-	}
-	return &finishAckActionStream{result: &flight.Result{Body: c.response}}, nil
-}
-
 type scriptedCapabilityActionStream struct {
 	grpc.ClientStream
 	results []*flight.Result
