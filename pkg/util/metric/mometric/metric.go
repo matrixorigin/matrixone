@@ -582,6 +582,25 @@ func GetSchemaForAccount(ctx context.Context, account string) []string {
 	return sqls
 }
 
+// TrustedMetricViewDefinitions returns the canonical CREATE VIEW DDLs for
+// built-in views in the `system_metrics` database, keyed by lowercased view name.
+func TrustedMetricViewDefinitions(ctx context.Context) map[string]string {
+	descChan := make(chan *prom.Desc, 10)
+	go func() {
+		for _, c := range metric.InitCollectors {
+			c.Describe(descChan)
+		}
+		close(descChan)
+	}()
+
+	defs := make(map[string]string)
+	for desc := range descChan {
+		view := getView(ctx, desc)
+		defs[strings.ToLower(view.Table)] = view.ToCreateSql(ctx, true)
+	}
+	return defs
+}
+
 func init() {
 	if table.RegisterTableDefine(SingleMetricTable) != nil {
 		panic(moerr.NewInternalError(context.Background(), "metric table already registered"))

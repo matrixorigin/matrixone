@@ -27,7 +27,9 @@ import (
 	pbtxn "github.com/matrixorigin/matrixone/pkg/pb/txn"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/util/json"
+	"github.com/matrixorigin/matrixone/pkg/util/metric/mometric"
 	"github.com/matrixorigin/matrixone/pkg/util/sysview"
+	"github.com/matrixorigin/matrixone/pkg/util/trace/impl/motrace"
 )
 
 const (
@@ -269,9 +271,37 @@ func validatePersistedViewRowForDerivedMode(ctx context.Context, dbName, relName
 		if strings.TrimSpace(stmt) == "" {
 			return moerr.NewNotSupportedf(ctx, "system view %s.%s has empty definition", dbName, relName)
 		}
+		if !isTrustedSystemMetadataViewDefinition(ctx, dbName, relName, stmt) {
+			return moerr.NewNotSupportedf(ctx, "unsupported system view %s.%s template for derived view metadata", dbName, relName)
+		}
 		return nil
 	}
 	return plan2.ValidateViewDefinitionForDerivedMode(ctx, dbName, relName, createSQL)
+}
+
+func isTrustedSystemMetadataViewDefinition(ctx context.Context, dbName, relName, definition string) bool {
+	key := strings.ToLower(relName)
+	switch strings.ToLower(dbName) {
+	case "mo_catalog":
+		trusted := map[string]string{
+			"mo_sessions":       MoCatalogMoSessionsDDL,
+			"mo_configurations": MoCatalogMoConfigurationsDDL,
+			"mo_locks":          MoCatalogMoLocksDDL,
+			"mo_variables":      MoCatalogMoVariablesDDL,
+			"mo_transactions":   MoCatalogMoTransactionsDDL,
+			"mo_cache":          MoCatalogMoCacheDDL,
+		}
+		expected, ok := trusted[key]
+		return ok && sysview.InformationSchemaViewDefinitionMatches(definition, expected)
+	case "system":
+		expected, ok := motrace.TrustedSystemViewDefinitions(ctx)[key]
+		return ok && sysview.InformationSchemaViewDefinitionMatches(definition, expected)
+	case "system_metrics":
+		expected, ok := mometric.TrustedMetricViewDefinitions(ctx)[key]
+		return ok && sysview.InformationSchemaViewDefinitionMatches(definition, expected)
+	default:
+		return false
+	}
 }
 
 func isKnownSystemMetadataDatabase(database string, _ uint64) bool {

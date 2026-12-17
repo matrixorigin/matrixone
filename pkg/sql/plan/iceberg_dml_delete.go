@@ -72,6 +72,13 @@ func buildIcebergUpdatePlan(stmt *tree.Update, ctx CompilerContext, isPrepareStm
 		With:          stmt.With,
 		RewriteOption: stmt.RewriteOption,
 	}
+	var writeTargetNodes []*tree.TableName
+	for _, tbl := range stmt.Tables {
+		walkDMLSourceAliases(tbl, "", func(_ string, source *tree.TableName, _ bool) {
+			writeTargetNodes = append(writeTargetNodes, source)
+		})
+	}
+	defer builder.markDMLWriteTargetNodes(writeTargetNodes)()
 	lastNodeID, err := builder.bindSelect(selectStmt, bindCtx, false)
 	if err != nil {
 		return nil, err
@@ -165,6 +172,7 @@ func buildIcebergDeletePlan(stmt *tree.Delete, ctx CompilerContext, isPrepareStm
 		With:          stmt.With,
 		RewriteOption: stmt.RewriteOption,
 	}
+	defer builder.markDMLWriteTargetNodes(collectDeleteWriteTargetNodes(stmt))()
 	lastNodeID, err := builder.bindSelect(selectStmt, bindCtx, false)
 	if err != nil {
 		return nil, err

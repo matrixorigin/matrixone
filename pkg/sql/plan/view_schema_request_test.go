@@ -2296,3 +2296,55 @@ func TestUpdateAndDeleteSkipWriteTargetQueryRootAuthorization(t *testing.T) {
 		})
 	}
 }
+
+func TestIcebergDMLSkipWriteTargetQueryRootAuthorization(t *testing.T) {
+	f := newViewSchemaTestFixture(t)
+	var authorized []string
+	r := NewViewSchemaRequest(t.Context(), viewSchemaTestProvider(func(openCtx context.Context) (*ViewSchemaBinding, error) {
+		binding, err := f.provider(openCtx)
+		if err != nil {
+			return nil, err
+		}
+		binding.Compiler = newIcebergTestCompilerContext(t, nil)
+		binding.Authorize = func(_ context.Context, database, name string, _ *Snapshot) error {
+			authorized = append(authorized, database+"."+name)
+			return nil
+		}
+		return binding, nil
+	}))
+	defer r.Close()
+
+	for _, tc := range []struct {
+		name string
+		sql  string
+	}{
+		{
+			name: "iceberg merge skips target and authorizes source",
+			sql:  "merge into gold_orders as t using dim_orders as s on t.id = s.id when matched then update set id = s.id",
+		},
+		{
+			name: "iceberg update skips target and authorizes predicate source",
+			sql:  "update gold_orders set id = 2 where exists (select 1 from dim_orders)",
+		},
+		{
+			name: "iceberg delete skips target and authorizes predicate source",
+			sql:  "delete from gold_orders where exists (select 1 from dim_orders)",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			authorized = nil
+			stmt, err := mysql.ParseOne(t.Context(), tc.sql, 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+
+			p, err := r.BuildPlan(stmt, false)
+			require.NoError(t, err)
+			require.NotNil(t, p)
+			require.NotEmpty(t, authorized)
+			for _, got := range authorized {
+				require.NotContains(t, got, "gold_orders")
+				require.Contains(t, got, "dim_orders")
+			}
+		})
+	}
+}

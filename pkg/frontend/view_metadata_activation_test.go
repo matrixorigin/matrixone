@@ -27,7 +27,9 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
+	"github.com/matrixorigin/matrixone/pkg/util/metric/mometric"
 	"github.com/matrixorigin/matrixone/pkg/util/sysview"
+	"github.com/matrixorigin/matrixone/pkg/util/trace/impl/motrace"
 )
 
 func newActivationAccountRowResultSet(rows [][]interface{}) *MysqlResultSet {
@@ -406,10 +408,15 @@ func TestActivationAdminRoleAndSystemTemplateValidation(t *testing.T) {
 	require.NoError(t, validatePersistedViewRowForDerivedMode(t.Context(), "information_schema", "partitions", sysview.InformationSchemaPartitionsRelease428DDL))
 	require.ErrorContains(t, validatePersistedViewRowForDerivedMode(t.Context(), "information_schema", "views", "CREATE VIEW information_schema.VIEWS AS SELECT 1"), "unsupported system view information_schema.views template")
 	require.ErrorContains(t, validatePersistedViewRowForDerivedMode(t.Context(), "information_schema", "tables", "   "), "empty definition")
-	// Legacy bootstrap views in other protected system databases (e.g. mo_catalog, system_metrics)
-	// upgraded from predecessor releases omit creation-time lower_case_table_names.
-	require.NoError(t, validatePersistedViewRowForDerivedMode(t.Context(), "mo_catalog", "mo_sessions", mustEncodeViewDataJSON(t, "CREATE VIEW mo_catalog.mo_sessions AS SELECT 1", nil, nil)))
-	require.NoError(t, validatePersistedViewRowForDerivedMode(t.Context(), "system_metrics", "server_connections", mustEncodeViewDataJSON(t, "CREATE VIEW IF NOT EXISTS system_metrics.server_connections AS SELECT 1", nil, nil)))
+	// Legacy bootstrap views in other protected system databases (mo_catalog, system, system_metrics)
+	// upgraded from predecessor releases omit creation-time lower_case_table_names, but must still
+	// match their canonical built-in templates.
+	require.NoError(t, validatePersistedViewRowForDerivedMode(t.Context(), "mo_catalog", "mo_sessions", mustEncodeViewDataJSON(t, MoCatalogMoSessionsDDL, nil, nil)))
+	require.NoError(t, validatePersistedViewRowForDerivedMode(t.Context(), "system", "error_info", mustEncodeViewDataJSON(t, motrace.TrustedSystemViewDefinitions(t.Context())["error_info"], nil, nil)))
+	require.NoError(t, validatePersistedViewRowForDerivedMode(t.Context(), "system_metrics", "server_connections", mustEncodeViewDataJSON(t, mometric.TrustedMetricViewDefinitions(t.Context())["server_connections"], nil, nil)))
+	require.ErrorContains(t, validatePersistedViewRowForDerivedMode(t.Context(), "mo_catalog", "mo_sessions", mustEncodeViewDataJSON(t, "CREATE VIEW mo_catalog.mo_sessions AS SELECT 1", nil, nil)), "unsupported system view mo_catalog.mo_sessions template")
+	require.ErrorContains(t, validatePersistedViewRowForDerivedMode(t.Context(), "system_metrics", "server_connections", mustEncodeViewDataJSON(t, "CREATE VIEW IF NOT EXISTS system_metrics.server_connections AS SELECT 1", nil, nil)), "unsupported system view system_metrics.server_connections template")
+	require.ErrorContains(t, validatePersistedViewRowForDerivedMode(t.Context(), "mo_catalog", "custom_view", mustEncodeViewDataJSON(t, "CREATE VIEW mo_catalog.custom_view AS SELECT 1", nil, nil)), "unsupported system view mo_catalog.custom_view template")
 	require.ErrorContains(t, validatePersistedViewRowForDerivedMode(t.Context(), "mo_catalog", "mo_sessions", "   "), "empty definition")
 
 	// Same-name unknown template in activation leaves mode unchanged (never updates view_metadata_version = 1).
@@ -447,6 +454,37 @@ func TestActivationAdminRoleAndSystemTemplateValidation(t *testing.T) {
 	errUnknown := doAlterAccountViewMetadata(t.Context(), ses, "t1", "DERIVED")
 	stubUnknown.Reset()
 	require.ErrorContains(t, errUnknown, "unsupported system view information_schema.views template")
+	require.False(t, updatedToDerived)
+
+	// Noncanonical mo_catalog system view template is also rejected during activation with mode unchanged.
+	bhNonCanonicalSys := &backgroundExecTest{}
+	bhNonCanonicalSys.init()
+	updatedToDerived = false
+	nonCanonicalSysDef := mustEncodeViewDataJSON(t, "CREATE VIEW mo_catalog.mo_sessions AS SELECT 1", nil, nil)
+	nonCanonicalSysWrapper := &viewModeExecWrapper{
+		backgroundExecTest: bhNonCanonicalSys,
+		onQuery: func(sql string) (*MysqlResultSet, error) {
+			if strings.Contains(sql, "update mo_catalog.mo_account set view_metadata_version = 1") {
+				updatedToDerived = true
+			}
+			if strings.Contains(sql, "from mo_catalog.mo_account where account_name") {
+				return newActivationAccountRowResultSet([][]interface{}{{uint64(10), "t1", uint64(0)}}), nil
+			}
+			if strings.Contains(sql, "select viewdef from mo_catalog.mo_tables") {
+				return newActivationViewDefResultSet(nonCanonicalSysDef), nil
+			}
+			if strings.Contains(sql, "from mo_catalog.mo_tables") {
+				return newActivationViewsPageResultSet([][]interface{}{
+					{uint64(51), "mo_catalog", "mo_sessions", nonCanonicalSysDef},
+				}), nil
+			}
+			return nil, nil
+		},
+	}
+	stubNonCanonicalSys := gostub.StubFunc(&NewBackgroundExec, nonCanonicalSysWrapper)
+	errNonCanonicalSys := doAlterAccountViewMetadata(t.Context(), ses, "t1", "DERIVED")
+	stubNonCanonicalSys.Reset()
+	require.ErrorContains(t, errNonCanonicalSys, "unsupported system view mo_catalog.mo_sessions template")
 	require.False(t, updatedToDerived)
 
 	// Unknown view inside system database is NOT exempted and must pass user-view validation.
