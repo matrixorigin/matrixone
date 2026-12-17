@@ -135,8 +135,7 @@ func ExecuteIterationWithRuntime(
 	for i := range prevStatus {
 		if prevStatus[i].Stage == JobStage_Init && jobSpecs[i].ConsumerInfo.InitSQL != "" {
 			if len(iterCtx.jobNames) != 1 {
-				errMsg := "init sql is not supported for multiple jobs"
-				FlushPermanentErrorMessage(
+				return FlushPermanentErrorMessage(
 					ctx,
 					cnUUID,
 					cnEngine,
@@ -148,7 +147,7 @@ func ExecuteIterationWithRuntime(
 					iterCtx.lsn,
 					statuses,
 					types.MaxTs(),
-					errMsg,
+					"init sql is not supported for multiple jobs",
 					preLSN,
 				)
 			}
@@ -178,8 +177,9 @@ func ExecuteIterationWithRuntime(
 			}
 			return
 		}
-		statuses[0] = prevStatus[0]
-		statuses[0].Stage = JobStage_Running
+		completedStatus := *prevStatus[0]
+		completedStatus.Stage = JobStage_Running
+		statuses[0] = &completedStatus
 		err = retry(
 			ctx,
 			func() error {

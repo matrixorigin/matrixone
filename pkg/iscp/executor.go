@@ -1132,33 +1132,72 @@ func (exec *ISCPTaskExecutor) FlushWatermarkForAllTables(ttl time.Duration) erro
 	if len(tables) == 0 {
 		return nil
 	}
-	txn, err := getTxn(exec.ctx, exec.txnEngine, exec.cnTxnClient, "flush watermark for all tables")
-	if err != nil {
-		return err
-	}
 	ctx, cancel := context.WithTimeout(exec.ctx, time.Minute*5)
 	defer cancel()
-	defer func() {
-		if err != nil {
-			err2 := txn.Rollback(ctx)
-			if err2 != nil {
-				logutil.Errorf("flush watermark for all tables rollback failed, err: %v", err2)
-			}
-		} else {
-			err = txn.Commit(ctx)
-		}
-	}()
+	var flushErrors []error
 	jobCount := 0
 	for _, table := range tables {
-		flushCount := table.tryFlushWatermark(ctx, txn, ttl)
-		jobCount += flushCount
+		for _, update := range table.idleWatermarkFlushes(ttl) {
+			if err := ctx.Err(); err != nil {
+				return errors.Join(append(flushErrors, err)...)
+			}
+			flushed, err := exec.flushIdleWatermark(ctx, update)
+			if err != nil {
+				flushErrors = append(flushErrors, fmt.Errorf("flush idle watermark for account %d table %d job %s/%d: %w",
+					table.accountID, table.tableID, update.job.jobName, update.job.jobID, err))
+			} else if flushed {
+				jobCount++
+			}
+		}
 	}
 	logutil.Info(
 		"ISCP-Task flush watermark",
 		zap.Any("table count", len(tables)),
 		zap.Int("jobCount", jobCount),
 	)
-	return nil
+	return errors.Join(flushErrors...)
+}
+
+func (exec *ISCPTaskExecutor) flushIdleWatermark(ctx context.Context, update watermarkFlush) (bool, error) {
+	// A competing update can fail at commit under SI. One transaction per job
+	// keeps the failure local even when the UPDATE initially matched a row.
+	writer, err := getTxn(ctx, exec.txnEngine, exec.cnTxnClient, "flush idle watermark",
+		client.WithTxnIsolation(txn.TxnIsolation_SI),
+	)
+	if err != nil {
+		return false, err
+	}
+	job := update.job
+	table := job.tableInfo
+	sql := cdc.CDCSQLBuilder.ISCPLogAdvanceWatermarkSQL(table.accountID, table.tableID, job.jobName, job.jobID, update.watermark, update.lsn)
+	result, err := ExecWithResult(ctx, sql, exec.cnUUID, writer)
+	if err != nil {
+		return false, finishISCPTransaction(ctx, writer, err)
+	}
+	rows := result.AffectedRows
+	result.Close()
+	if rows > 1 {
+		err = moerr.NewInternalErrorNoCtxf("idle watermark update affected %d rows, expected at most 1", rows)
+		return false, finishISCPTransaction(ctx, writer, err)
+	}
+	if err := writer.Commit(ctx); err != nil {
+		return false, err
+	}
+
+	table.mu.Lock()
+	defer table.mu.Unlock()
+	current := table.jobs[JobKey{JobName: job.jobName, JobID: job.jobID}]
+	if current == job && current.dropAt == 0 && current.state == ISCPJobState_Completed && current.currentLSN == update.lsn {
+		if rows == 0 {
+			// Let logtail refresh this job before trying the same catalog row again.
+			current.idleWatermarkStale = true
+		} else {
+			current.state = ISCPJobState_Pending
+			current.currentLSN = update.lsn + 1
+			current.persistedWatermark = update.watermark
+		}
+	}
+	return rows == 1, nil
 }
 
 func (exec *ISCPTaskExecutor) GC(cleanupThreshold time.Duration) (err error) {
