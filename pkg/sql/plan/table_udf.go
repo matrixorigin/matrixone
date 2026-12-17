@@ -220,6 +220,9 @@ func (builder *QueryBuilder) buildTableUdf(tbl *tree.TableFunction, ctx *BindCon
 	if !IsTableUdfRetType(udf.RetType) {
 		return 0, moerr.NewInvalidInputf(builder.GetContext(), "%s is not a table function", name)
 	}
+	if IsCallbackTableUdf(udf.Language) {
+		return builder.buildCallbackTableUdf(name, udf, ctx, binder, args)
+	}
 	if udf.Language != string(tree.SQL) {
 		return 0, moerr.NewNotSupportedf(builder.GetContext(), "table function %s in language %s", name, udf.Language)
 	}

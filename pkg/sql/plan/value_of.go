@@ -573,6 +573,36 @@ func selectSQLUdfValue(ctx context.Context, name string, statements []tree.State
 	}}, nil
 }
 
+// sqlUdfValueScalar is the expression of q, a value of a multi-value SQL
+// function that selectSQLUdfValue made, when q is select ek with no table
+// and ek means the same in any query: no aggregate, window or subquery.
+func (builder *QueryBuilder) sqlUdfValueScalar(q *tree.Select) (tree.Expr, bool) {
+	clause, ok := q.Select.(*tree.SelectClause)
+	if !ok || len(clause.Exprs) != 1 || !selectsNoTable(clause) || clause.Where != nil ||
+		clause.GroupBy != nil || clause.Having != nil || clause.Distinct ||
+		q.OrderBy != nil || q.Limit != nil || q.With != nil {
+		return nil, false
+	}
+	e := clause.Exprs[0].Expr
+	scalar := true
+	walkGroupingSetOrderByExpr(e, func(candidate tree.Expr) bool {
+		switch x := candidate.(type) {
+		case *tree.Subquery:
+			scalar = false
+		case *tree.FuncExpr:
+			name, _ := x.Func.FunctionReference.(*tree.UnresolvedName)
+			// A volatile or real-time function stays in a subquery: one
+			// that reads no argument is evaluated once per query there.
+			if x.WindowSpec != nil || name == nil || builder.isAggregateName(name.ColName()) ||
+				function.GetFunctionIsVolatileOrRealTimeRelatedByName(name.ColName()) {
+				scalar = false
+			}
+		}
+		return scalar
+	})
+	return e, scalar
+}
+
 // selectsNoTable reports whether clause has no FROM, or FROM DUAL: the parser
 // gives a select without FROM an unnamed placeholder table.
 func selectsNoTable(clause *tree.SelectClause) bool {
