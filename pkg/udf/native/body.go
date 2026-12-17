@@ -43,6 +43,10 @@ type Body struct {
 	Source string `json:"source"`
 	// Returns lists the values of a function declared RETURNS (t1, ..., tN).
 	Returns []udf.ReturnValue `json:"returns,omitempty"`
+	// Return is the type of a single-value function in full: the catalog's
+	// return type names it without its width, and a vector's dimension is
+	// part of the handler's ABI.
+	Return *udf.ReturnValue `json:"return,omitempty"`
 	// Mode is udf.ModeVector for MODE VECTOR, empty for SCALAR.
 	Mode string `json:"mode,omitempty"`
 	// NullPolicy is udf.NullReturnNull for RETURNS NULL ON NULL INPUT, empty
@@ -101,7 +105,22 @@ func (body Body) Validate(language string) error {
 	if body.NullPolicy != "" && body.NullPolicy != udf.NullReturnNull {
 		return udferr.Newf("UNSUPPORTED_ROUTINE_VERSION: %s routine body has NULL policy %q", l, body.NullPolicy)
 	}
-	return udf.ValidateReturnValues(body.Returns, func(t types.T) bool { return TypeSupported(t, body.Vector()) }, l)
+	supported := func(t types.T) bool { return TypeSupported(t, body.Vector()) }
+	if body.Return != nil {
+		if len(body.Returns) > 0 || body.Return.Name != "" || !supported(body.Return.Oid) {
+			return udferr.Newf("UNSUPPORTED_ROUTINE_VERSION: %s routine body has an invalid return type", l)
+		}
+	}
+	return udf.ValidateReturnValues(body.Returns, supported, l)
+}
+
+// ReturnType is the declared type of a single-value function, false when
+// the body does not hold it.
+func (body Body) ReturnType() (types.Type, bool) {
+	if body.Return == nil {
+		return types.Type{}, false
+	}
+	return body.Return.Type(), true
 }
 
 // reservedPrefix starts the names of the generated code.

@@ -527,7 +527,8 @@ run.
 
 A user function can be native code on the same interface
 (`docs/rfcs/20261215_xcall_remote_runtime.md`, section 9). Only the sys account's
-`root` or `moadmin` creates one; `[xcall] c-udf = false` turns both languages off.
+`root` or `moadmin` creates one; `[xcall] c-udf = false` turns both languages off. The CNs
+of one process must have the same `[xcall]` C function settings.
 
 ```sql
 -- per row; NULL rows never reach it
@@ -535,9 +536,12 @@ CREATE FUNCTION c_add(a bigint, b bigint) RETURNS bigint
 LANGUAGE C AS 'int64_t add(int64_t a, int64_t b) { return a + b; }'
 HANDLER 'add' RETURNS NULL ON NULL INPUT;
 
--- per row, NULLs as flags
+-- per row, NULLs as flags: a NULL argument reads 0; NULL only when both are
 CREATE FUNCTION c_sum(a bigint, b bigint) RETURNS bigint
-LANGUAGE C AS 'int64_t sum(int64_t a, bool a_null, int64_t b, bool b_null, bool *r_null) { ... }'
+LANGUAGE C AS 'int64_t sum(int64_t a, bool a_null, int64_t b, bool b_null, bool *r_null) {
+  if (a_null && b_null) { *r_null = true; return 0; }
+  return a + b;
+}'
 HANDLER 'sum';
 
 -- per batch: an XCall function (and optional sum_init/sum_free hooks)

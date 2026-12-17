@@ -542,6 +542,29 @@ func TestBodyAndFingerprint(t *testing.T) {
 	require.NotEqual(t, fc, fl) // a domain per language
 	_, err = DecodeBody(udf.LanguageC, `{"definition_schema_version":1,"handler":"add","source":"x","extra":1}`)
 	require.Error(t, err)
+
+	// A single value's declared type, in full.
+	vec := udf.NewReturnValue("", types.New(types.T_array_float32, 3, 0))
+	body = NewBody(udf.LanguageC, "vd", addStrict)
+	body.Mode, body.Return = udf.ModeVector, &vec
+	raw, err = EncodeBody(udf.LanguageC, body)
+	require.NoError(t, err)
+	decoded, err := DecodeBody(udf.LanguageC, raw)
+	require.NoError(t, err)
+	typ, ok := decoded.ReturnType()
+	require.True(t, ok)
+	require.Equal(t, types.New(types.T_array_float32, 3, 0), typ)
+	// not with RETURNS (...), not named, not a type SCALAR cannot return
+	body.Returns = []udf.ReturnValue{udf.NewReturnValue("", types.T_int64.ToType()), udf.NewReturnValue("", types.T_int64.ToType())}
+	_, err = EncodeBody(udf.LanguageC, body)
+	require.Error(t, err)
+	body.Returns, body.Mode = nil, ""
+	_, err = EncodeBody(udf.LanguageC, body)
+	require.Error(t, err)
+	named := udf.NewReturnValue("v", types.T_int64.ToType())
+	body.Return = &named
+	_, err = EncodeBody(udf.LanguageC, body)
+	require.Error(t, err)
 }
 
 // TestHeaders: a C function sees the shipped headers (xcall_include beside

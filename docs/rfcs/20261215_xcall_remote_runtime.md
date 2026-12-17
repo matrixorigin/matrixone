@@ -1020,7 +1020,9 @@ strings, and `vecf32`/`vecf64`.
 library can be loaded), `jit-cache-idle` and `jit-cache-max-units`. They
 are read from a CN's configuration: in a launch configuration, whose
 services share one process, the CN's `[xcall]` applies, not the log or TN
-service's.
+service's. The CNs of one process share these settings and the unit cache,
+so a launch whose CNs set them differently is refused before any service
+starts.
 
 **`RETURNS NULL ON NULL INPUT` for every in-process language.** Starlark and
 jq accept it too: their body stores it only when given, so earlier bodies and

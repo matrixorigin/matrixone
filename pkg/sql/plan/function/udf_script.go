@@ -163,6 +163,10 @@ func NewScriptRoutineBody(
 	case udf.LanguageC, udf.LanguageLib:
 		nativeBody := nativeudf.NewBody(language, handler, source)
 		nativeBody.Returns, nativeBody.Mode, nativeBody.NullPolicy = returns, mode, nullPolicy
+		if len(returns) == 0 {
+			value := udf.NewReturnValue("", ret)
+			nativeBody.Return = &value
+		}
 		body, err = nativeudf.EncodeBody(language, nativeBody)
 	}
 	if err != nil {

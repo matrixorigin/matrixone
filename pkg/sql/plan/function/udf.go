@@ -32,6 +32,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/udf"
+	nativeudf "github.com/matrixorigin/matrixone/pkg/udf/native"
 	pythonudf "github.com/matrixorigin/matrixone/pkg/udf/python"
 	"github.com/matrixorigin/matrixone/pkg/udf/udferr"
 	"github.com/matrixorigin/matrixone/pkg/util/errutil"
@@ -79,6 +80,10 @@ type Udf struct {
 	// SQLReturns is the values of a multi-value SQL function, read from its
 	// catalog body by SetCatalogBody.
 	SQLReturns []ReturnValue `json:"-"`
+	// NativeReturnType is the declared return type of a single-value C or
+	// LIB function, in full, read from its catalog body by SetCatalogBody:
+	// the catalog's return type names it without its width.
+	NativeReturnType *types.Type `json:"-"`
 }
 
 // SetCatalogBody sets the executable body of u from its catalog form raw,
@@ -91,6 +96,16 @@ func (u *Udf) SetCatalogBody(raw string) error {
 			return err
 		}
 		u.SQLReturns = values
+	}
+	u.NativeReturnType = nil
+	if u.Language == udf.LanguageC || u.Language == udf.LanguageLib {
+		body, err := nativeudf.DecodeBody(u.Language, raw)
+		if err != nil {
+			return err
+		}
+		if typ, ok := body.ReturnType(); ok {
+			u.NativeReturnType = &typ
+		}
 	}
 	u.Body, u.LegacyPower, u.RadixMagnitude = DecodeUdfCatalogBodyWithRadix(u.Language, raw)
 	return nil
@@ -730,6 +745,9 @@ func (u *Udf) GetRetType() types.Type {
 			return UdfTypeID(u.RetType).ToType()
 		}
 		return u.PythonReturnType.Type()
+	}
+	if u.NativeReturnType != nil {
+		return *u.NativeReturnType
 	}
 	return UdfTypeID(u.RetType).ToType()
 }

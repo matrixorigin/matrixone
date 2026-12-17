@@ -358,15 +358,25 @@ func TestBadInput(t *testing.T) {
 
 // TestConfigureUDFs: a CN's [xcall] sets the C UDF settings; LoadAtStartup,
 // which every service of a process calls, does not.
+// The CNs of one process share the settings: one that differs is refused.
 func TestConfigureUDFs(t *testing.T) {
-	old := Settings()
-	defer SetSettings(old)
+	old := udfSettings.Swap(nil)
+	defer udfSettings.Store(old)
 	off := false
-	ConfigureUDFs(Config{CUDF: &off, CLibDir: "/udf"})
+	cfg := Config{CUDF: &off, CLibDir: "/udf"}
+	require.NoError(t, ConfigureUDFs(cfg))
 	require.Equal(t, UDFSettings{LibDir: "/udf", JitCacheIdle: DefaultJitCacheIdle, JitCacheMaxUnits: DefaultJitCacheMaxUnits}, Settings())
 	LoadAtStartup(Config{})
 	require.False(t, Settings().Enabled)
-	ConfigureUDFs(Config{})
-	require.True(t, Settings().Enabled)
-	require.Empty(t, Settings().LibDir)
+	// A second CN with the same settings; one with the default c-udf = true
+	// or another c-lib-dir is refused and changes nothing.
+	require.NoError(t, ConfigureUDFs(cfg))
+	require.ErrorContains(t, ConfigureUDFs(Config{CLibDir: "/udf"}), "must have the same [xcall]")
+	require.ErrorContains(t, ConfigureUDFs(Config{CUDF: &off, CLibDir: "/other"}), "must have the same [xcall]")
+	require.False(t, Settings().Enabled)
+	require.Equal(t, "/udf", Settings().LibDir)
+
+	require.NoError(t, CheckUDFSettings())
+	require.NoError(t, CheckUDFSettings(cfg, Config{CUDF: &off, CLibDir: "/udf", JitCacheMaxUnits: DefaultJitCacheMaxUnits}))
+	require.ErrorContains(t, CheckUDFSettings(cfg, Config{CLibDir: "/udf"}), "must have the same [xcall]")
 }

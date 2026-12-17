@@ -38,7 +38,7 @@ select count(*), sum(c_add(result, 1)) from generate_series(1, 100000) g;
 100000  ¦  5000150000
 create function c_parity(a bigint) returns varchar(8) language c as 'int32_t parity(XCContext *ctx, XCVector *in, int32_t nin, XCVector *out, int32_t nout) {\nint32_t rc = xc_out_begin(&out[0]);\nif (rc) return rc;\nfor (int64_t i = 0; i < out[0].length; i++) {\nconst char *s = "none";\nif (!xc_is_null(&in[0], i)) {\nint64_t x = XC_FIXED(int64_t, &in[0], i);\nif (x < 0) { xc_ctx_error(ctx, "negative value %lld", (long long)x); return XC_ERR_TYPE; }\ns = x % 2 ? "odd" : "even";\n}\nif ((rc = xc_out_set_bytes(&out[0], i, (const uint8_t *)s, strlen(s)))) return rc;\n}\nreturn XC_OK;\n}' handler 'parity' mode vector;
 select a, c_parity(a) from t order by a, b;
-➤ a[-5,64,0]  ¦  c_parity(a)[12,65535,0]  𝄀
+➤ a[-5,64,0]  ¦  c_parity(a)[12,8,0]  𝄀
 null  ¦  none  𝄀
 null  ¦  none  𝄀
 1  ¦  odd  𝄀
@@ -60,13 +60,32 @@ select id, c_vsum(v) from tv order by id;
 1  ¦  6.0  𝄀
 2  ¦  null  𝄀
 3  ¦  2.0
+create function c_vfill(x double) returns vecf32(3) language c as 'int32_t vfill(XCContext *ctx, XCVector *in, int32_t nin, XCVector *out, int32_t nout) {\nint32_t rc = xc_out_begin(&out[0]);\nif (rc) return rc;\nif (out[0].typ.width != 3) return XC_ERR_DIM;\nfloat v[3];\nfor (int64_t i = 0; i < out[0].length; i++) {\nfor (int k = 0; k < 3; k++) v[k] = (float)XC_FIXED(double, &in[0], i);\nif ((rc = xc_out_set_bytes(&out[0], i, (const uint8_t *)v, sizeof v))) return rc;\n}\nreturn XC_OK;\n}' handler 'vfill' mode vector returns null on null input;
+select id, c_vfill(id) from tv order by id;
+➤ id[4,32,0]  ¦  c_vfill(id)[12,3,0]  𝄀
+1  ¦  [1, 1, 1]  𝄀
+2  ¦  [2, 2, 2]  𝄀
+3  ¦  [3, 3, 3]
+show create function c_vfill;
+➤ Function[12,0,0]  ¦  sql_mode[12,0,0]  ¦  Create Function[12,0,0]  ¦  character_set_client[12,0,0]  ¦  collation_connection[12,0,0]  ¦  Database Collation[12,0,0]  𝄀
+c_vfill  ¦  ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION,NO_ZERO_DATE,NO_ZERO_IN_DATE,ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,ENABLE_BOOL_SUMAVG  ¦  CREATE FUNCTION `c_vfill`(`x` double) RETURNS VECF32(3) LANGUAGE c AS 'int32_t vfill(XCContext *ctx, XCVector *in, int32_t nin, XCVector *out, int32_t nout) {
+int32_t rc = xc_out_begin(&out[0]);
+if (rc) return rc;
+if (out[0].typ.width != 3) return XC_ERR_DIM;
+float v[3];
+for (int64_t i = 0; i < out[0].length; i++) {
+for (int k = 0; k < 3; k++) v[k] = (float)XC_FIXED(double, &in[0], i);
+if ((rc = xc_out_set_bytes(&out[0], i, (const uint8_t *)v, sizeof v))) return rc;
+}
+return XC_OK;
+}' HANDLER 'vfill' MODE VECTOR RETURNS NULL ON NULL INPUT  ¦  utf8mb4  ¦  utf8mb4_0900_ai_ci  ¦  utf8mb4_0900_ai_ci
 create function sql_vfirst(v vecf32(3)) returns bigint language sql as 'select 1';
 select sql_vfirst(v) from tv where id = 1;
 ➤ sql_vfirst(v)[-5,64,0]  𝄀
 1
 show create function c_add;
 ➤ Function[12,0,0]  ¦  sql_mode[12,0,0]  ¦  Create Function[12,0,0]  ¦  character_set_client[12,0,0]  ¦  collation_connection[12,0,0]  ¦  Database Collation[12,0,0]  𝄀
-c_add  ¦  ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION,NO_ZERO_DATE,NO_ZERO_IN_DATE,ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,ENABLE_BOOL_SUMAVG  ¦  CREATE FUNCTION `c_add`(`a` bigint, `b` bigint) RETURNS bigint LANGUAGE c AS 'int64_t add(int64_t a, int64_t b) { return a + b; }' HANDLER 'add' RETURNS NULL ON NULL INPUT  ¦  utf8mb4  ¦  utf8mb4_0900_ai_ci  ¦  utf8mb4_0900_ai_ci
+c_add  ¦  ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION,NO_ZERO_DATE,NO_ZERO_IN_DATE,ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,ENABLE_BOOL_SUMAVG  ¦  CREATE FUNCTION `c_add`(`a` bigint, `b` bigint) RETURNS BIGINT LANGUAGE c AS 'int64_t add(int64_t a, int64_t b) { return a + b; }' HANDLER 'add' RETURNS NULL ON NULL INPUT  ¦  utf8mb4  ¦  utf8mb4_0900_ai_ci  ¦  utf8mb4_0900_ai_ci
 show create function c_divmod;
 ➤ Function[12,0,0]  ¦  sql_mode[12,0,0]  ¦  Create Function[12,0,0]  ¦  character_set_client[12,0,0]  ¦  collation_connection[12,0,0]  ¦  Database Collation[12,0,0]  𝄀
 c_divmod  ¦  ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION,NO_ZERO_DATE,NO_ZERO_IN_DATE,ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,ENABLE_BOOL_SUMAVG  ¦  CREATE FUNCTION `c_divmod`(`a` bigint, `b` bigint) RETURNS (`q` BIGINT, `r` BIGINT) LANGUAGE c AS 'int32_t dm(XCContext *ctx, XCVector *in, int32_t nin, XCVector *out, int32_t nout) {
@@ -113,5 +132,6 @@ drop account native_acc;
 drop function c_add(bigint, bigint);
 drop function c_divmod(bigint, bigint);
 drop function c_vsum(vecf32);
+drop function c_vfill(double);
 drop function sql_vfirst(vecf32);
 drop database udf_native;

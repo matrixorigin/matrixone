@@ -42,6 +42,11 @@ create table tv(id int, v vecf32(3));
 insert into tv values (1, '[1,2,3]'), (2, null), (3, '[0.5,0.5,1]');
 create function c_vsum(v vecf32(3)) returns double language c as 'int32_t vsum(XCContext *ctx, XCVector *in, int32_t nin, XCVector *out, int32_t nout) {\nint32_t rc = xc_out_begin(&out[0]);\nif (rc) return rc;\nfor (int64_t i = 0; i < out[0].length; i++) {\nconst uint8_t *p;\nint64_t n = xc_bytes(&in[0], i, &p);\ndouble s = 0;\nfor (int64_t k = 0; k < n / 4; k++) s += ((const float *)p)[k];\n*(double *)xc_out_fixed(&out[0], i) = s;\n}\nreturn XC_OK;\n}' handler 'vsum' mode vector returns null on null input;
 select id, c_vsum(v) from tv order by id;
+-- A VECTOR return keeps its declared dimension: the handler sizes each value
+-- from out[0].typ.width.
+create function c_vfill(x double) returns vecf32(3) language c as 'int32_t vfill(XCContext *ctx, XCVector *in, int32_t nin, XCVector *out, int32_t nout) {\nint32_t rc = xc_out_begin(&out[0]);\nif (rc) return rc;\nif (out[0].typ.width != 3) return XC_ERR_DIM;\nfloat v[3];\nfor (int64_t i = 0; i < out[0].length; i++) {\nfor (int k = 0; k < 3; k++) v[k] = (float)XC_FIXED(double, &in[0], i);\nif ((rc = xc_out_set_bytes(&out[0], i, (const uint8_t *)v, sizeof v))) return rc;\n}\nreturn XC_OK;\n}' handler 'vfill' mode vector returns null on null input;
+select id, c_vfill(id) from tv order by id;
+show create function c_vfill;
 create function sql_vfirst(v vecf32(3)) returns bigint language sql as 'select 1';
 select sql_vfirst(v) from tv where id = 1;
 show create function c_add;
@@ -75,5 +80,6 @@ drop account native_acc;
 drop function c_add(bigint, bigint);
 drop function c_divmod(bigint, bigint);
 drop function c_vsum(vecf32);
+drop function c_vfill(double);
 drop function sql_vfirst(vecf32);
 drop database udf_native;

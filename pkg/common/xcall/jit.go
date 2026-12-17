@@ -69,14 +69,36 @@ func SetSettings(s UDFSettings) {
 
 // ConfigureUDFs sets the settings of C UDFs from a CN service's [xcall]: C
 // UDFs run in CNs, so the other services of a launch config, which share
-// the process, do not set them. CNs of one process share them; the last one
-// started wins, with a warning when they differ.
-func ConfigureUDFs(cfg Config) {
+// the process, do not set them. The CNs of one process share the settings
+// and the unit cache, so a CN whose settings differ from those of a CN
+// started before it is refused (CheckUDFSettings refuses such a launch
+// before any service starts).
+func ConfigureUDFs(cfg Config) error {
 	s := cfg.udfSettings()
-	if old := udfSettings.Swap(&s); old != nil && *old != s {
-		logutil.Warn("xcall: CNs of one process have different C UDF settings; the last one applies",
-			zap.Bool("c-udf", s.Enabled), zap.String("c-lib-dir", s.LibDir))
+	if udfSettings.CompareAndSwap(nil, &s) {
+		return nil
 	}
+	if old := udfSettings.Load(); *old != s {
+		logutil.Error("xcall: CNs of one process have different C UDF settings",
+			zap.Bool("c-udf", s.Enabled), zap.String("c-lib-dir", s.LibDir),
+			zap.Bool("running c-udf", old.Enabled), zap.String("running c-lib-dir", old.LibDir))
+		return errDifferentUDFSettings
+	}
+	return nil
+}
+
+var errDifferentUDFSettings = moerr.NewBadConfigNoCtx(
+	"the CNs of one process must have the same [xcall] c-udf, c-lib-dir, jit-cache-idle and jit-cache-max-units")
+
+// CheckUDFSettings refuses the [xcall] sections of CNs that would run in one
+// process with different C UDF settings.
+func CheckUDFSettings(cfgs ...Config) error {
+	for _, c := range cfgs[min(1, len(cfgs)):] {
+		if c.udfSettings() != cfgs[0].udfSettings() {
+			return errDifferentUDFSettings
+		}
+	}
+	return nil
 }
 
 func (c Config) udfSettings() UDFSettings {

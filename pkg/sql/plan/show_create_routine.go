@@ -154,6 +154,9 @@ func ShowCreateFunctionSQL(ctx context.Context, row FunctionCatalogRow) (string,
 			return "", err
 		}
 		values, source = body.Returns, body.Source
+		if typ, ok := body.ReturnType(); ok {
+			returns = routineTypeText(typ)
+		}
 		options = " HANDLER " + quote(body.Handler) + scriptModeOption(body.Mode) + scriptNullOption(body.NullPolicy)
 	default:
 		return "", moerr.NewNotSupportedf(ctx, "SHOW CREATE FUNCTION of a %s function", row.Language)
