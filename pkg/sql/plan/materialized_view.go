@@ -124,11 +124,23 @@ func (materializedViewExpressionRule) IsApplyExpr() bool     { return true }
 func (materializedViewExpressionRule) ApplyNode(*Node) error { return nil }
 func (r *materializedViewExpressionRule) ApplyExpr(root *Expr) (*Expr, error) {
 	return root, visitExecutablePlanExprTree(root, func(expr *Expr) error {
-		if r.rejectUnsignedSubtraction && types.T(expr.Typ.Id).IsUnsignedInt() {
+		if r.rejectUnsignedSubtraction {
 			if f := expr.GetF(); f != nil {
 				id, _ := function.DecodeOverloadID(f.Func.Obj)
 				if id == function.MINUS {
-					return moerr.NewNotSupportedNoCtx("materialized view refresh cannot preserve NO_UNSIGNED_SUBTRACTION for unsigned subtraction")
+					// Implicit casts can make the background result signed even
+					// when an unsigned source operand changes its width under
+					// NO_UNSIGNED_SUBTRACTION. Inspect the operands below casts.
+					unsignedOperand := false
+					for _, arg := range f.Args {
+						_ = visitExecutablePlanExprTree(arg, func(child *Expr) error {
+							unsignedOperand = unsignedOperand || types.T(child.Typ.Id).IsUnsignedInt()
+							return nil
+						})
+					}
+					if unsignedOperand || types.T(expr.Typ.Id).IsUnsignedInt() {
+						return moerr.NewNotSupportedNoCtx("materialized view refresh cannot preserve NO_UNSIGNED_SUBTRACTION for unsigned subtraction")
+					}
 				}
 			}
 		}

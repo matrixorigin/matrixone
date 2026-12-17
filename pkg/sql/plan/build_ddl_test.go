@@ -2906,6 +2906,7 @@ func TestMaterializedViewRefreshRejectsUnsignedSubtractionModeMismatch(t *testin
 		{"tiny", types.T_uint8, types.T_uint8},
 		{"small", types.T_uint16, types.T_uint16},
 		{"mixed width", types.T_uint32, types.T_uint16},
+		{"mixed sign and width", types.T_uint32, types.T_int16},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			for _, column := range nation.Cols {
