@@ -584,9 +584,10 @@ func TestISCPRunConsumers_InvalidBatchIndicesFailClosedWithoutLeak(t *testing.T)
 		context.Background(),
 		nil,
 		iterCtx,
-		changes,
+		[]iterationSourceChanges{{tableID: iterCtx.tableID, changes: changes}},
 		[]Consumer{consumer},
 		statuses,
+		nil,
 		ISCPDataType_Tail,
 		packer,
 		mp,
@@ -594,6 +595,8 @@ func TestISCPRunConsumers_InvalidBatchIndicesFailClosedWithoutLeak(t *testing.T)
 		99, // invalid PK index
 		1,
 		0,
+		false,
+		nil,
 	)
 	packer.Close()
 	require.Error(t, consumer.err)
