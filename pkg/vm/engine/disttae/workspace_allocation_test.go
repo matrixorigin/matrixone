@@ -448,3 +448,189 @@ func TestWorkspaceCatalogInsertOwnsSuccessAndFailure(t *testing.T) {
 		})
 	}
 }
+
+func TestWorkspaceMergeByteCapSkipsLargeAndBoundsMediumBatches(t *testing.T) {
+	colexec.NewServer("")
+
+	t.Run("large insert batches skip merge under tight budget", func(t *testing.T) {
+		const (
+			numBatches = 30 // reaches the >= 30 mergeTxnWorkspaceLocked trigger
+			chunkSize  = int(WriteWorkspaceThreshold / 2)
+			budgetCap  = 90 * mpool.MB // fits 30 x 2.5 MiB (~75 MiB), fails if merged into one staged copy (~150 MiB)
+		)
+		txn := newTransactionWithActivePKTableForTest(t, "v")
+		txn.deletedBlocks = &deletedBlocks{}
+		txn.currentRowId.SetSegment(colexec.TxnWorkspaceSegment)
+		budget := process.MustNewExecutionResourceBudget(budgetCap, budgetCap)
+		parent, err := budget.OpenGeneration(1)
+		require.NoError(t, err)
+		require.NoError(t, txn.proc.SetExecutionResourceBudgetForTesting(parent))
+		defer func() {
+			txn.delTransaction()
+			require.Zero(t, txn.workspaceAccount.Snapshot().Used)
+			require.Zero(t, budget.AggregateUsed())
+			parent.Close()
+		}()
+
+		payload := []byte(strings.Repeat("a", chunkSize))
+		for k := range numBatches {
+			src := batch.NewWithSize(1)
+			src.Vecs[0] = vector.NewVec(types.T_varchar.ToType(), txn.proc.Mp())
+			payload[0] = byte(k)
+			require.NoError(t, vector.AppendBytes(src.Vecs[0], payload, false, txn.proc.Mp()))
+			src.SetRowCount(1)
+			b, err := txn.copyWorkspaceBatch(src)
+			src.Clean(txn.proc.Mp())
+			require.NoError(t, err)
+			_, err = txn.WriteBatch(INSERT, "", 1, 7, 42, "db", "tbl", b, []string{"v"}, DNStore{})
+			if err != nil {
+				b.Clean(txn.workspaceMP())
+			}
+			require.NoError(t, err)
+		}
+
+		beforeUsed := txn.workspaceAccount.Snapshot().Used
+		beforePeak := txn.workspaceAccount.Snapshot().Peak
+		txn.Lock()
+		err = txn.mergeTxnWorkspaceLocked(context.Background())
+		txn.Unlock()
+		require.NoError(t, err)
+		require.Equal(t, beforeUsed, txn.workspaceAccount.Snapshot().Used)
+		require.Equal(t, beforePeak, txn.workspaceAccount.Snapshot().Peak, "large batches must not allocate staged copies")
+
+		active := 0
+		for _, e := range txn.writes {
+			if e.bat == nil {
+				continue
+			}
+			require.Equal(t, 1, e.bat.RowCount())
+			got := e.bat.Vecs[1].GetBytesAt(0)
+			require.Len(t, got, chunkSize)
+			require.Equal(t, byte(active), got[0])
+			active++
+		}
+		require.Equal(t, numBatches, active)
+	})
+
+	t.Run("medium insert batches coalesce within byte cap without doubling workspace", func(t *testing.T) {
+		const (
+			numBatches = 30            // reaches the >= 30 mergeTxnWorkspaceLocked trigger
+			chunkSize  = 600 * 1024    // ~600 KiB (< 2.5 MiB), 8 fit in 5 MiB, 9 exceed 5 MiB; 30 total ~18 MiB
+			budgetCap  = 32 * mpool.MB // fits ~18 MiB live + one <=5 MiB staged group (with 2x varlena area growth), fails if all 18 MiB merged at once (>50 MiB)
+		)
+		txn := newTransactionWithActivePKTableForTest(t, "v")
+		txn.deletedBlocks = &deletedBlocks{}
+		txn.currentRowId.SetSegment(colexec.TxnWorkspaceSegment)
+		budget := process.MustNewExecutionResourceBudget(budgetCap, budgetCap)
+		parent, err := budget.OpenGeneration(1)
+		require.NoError(t, err)
+		require.NoError(t, txn.proc.SetExecutionResourceBudgetForTesting(parent))
+		defer func() {
+			txn.delTransaction()
+			require.Zero(t, txn.workspaceAccount.Snapshot().Used)
+			require.Zero(t, budget.AggregateUsed())
+			parent.Close()
+		}()
+
+		payload := []byte(strings.Repeat("b", chunkSize))
+		for k := range numBatches {
+			src := batch.NewWithSize(1)
+			src.Vecs[0] = vector.NewVec(types.T_varchar.ToType(), txn.proc.Mp())
+			payload[0] = byte(k)
+			require.NoError(t, vector.AppendBytes(src.Vecs[0], payload, false, txn.proc.Mp()))
+			src.SetRowCount(1)
+			b, err := txn.copyWorkspaceBatch(src)
+			src.Clean(txn.proc.Mp())
+			require.NoError(t, err)
+			_, err = txn.WriteBatch(INSERT, "", 1, 7, 42, "db", "tbl", b, []string{"v"}, DNStore{})
+			if err != nil {
+				b.Clean(txn.workspaceMP())
+			}
+			require.NoError(t, err)
+		}
+
+		txn.Lock()
+		err = txn.mergeTxnWorkspaceLocked(context.Background())
+		txn.Unlock()
+		require.NoError(t, err)
+		require.LessOrEqual(t, txn.workspaceAccount.Snapshot().Peak, uint64(budgetCap))
+
+		active := 0
+		seen := make(map[byte]bool, numBatches)
+		for _, e := range txn.writes {
+			if e.bat == nil {
+				continue
+			}
+			active++
+			require.LessOrEqual(t, uint64(e.bat.Size()), WriteWorkspaceThreshold)
+			ids := vector.MustFixedColNoTypeCheck[types.Rowid](e.bat.Vecs[0])
+			for i, id := range ids {
+				require.Equal(t, uint32(i), id.GetRowOffset())
+				b := e.bat.Vecs[1].GetBytesAt(i)
+				require.Len(t, b, chunkSize)
+				seen[b[0]] = true
+			}
+		}
+		require.Equal(t, 4, active, "30 x 600 KiB batches should coalesce into 4 batches (8+8+8+6 rows) within 5 MiB cap")
+		require.Len(t, seen, numBatches)
+	})
+
+	t.Run("large delete batches skip merge under tight budget", func(t *testing.T) {
+		const (
+			numBatches = 30
+			chunkSize  = int(WriteWorkspaceThreshold / 2)
+			budgetCap  = 90 * mpool.MB
+		)
+		txn := newTransactionWithActivePKTableForTest(t, "v")
+		txn.deletedBlocks = &deletedBlocks{}
+		txn.currentRowId.SetSegment(colexec.TxnWorkspaceSegment)
+		budget := process.MustNewExecutionResourceBudget(budgetCap, budgetCap)
+		parent, err := budget.OpenGeneration(1)
+		require.NoError(t, err)
+		require.NoError(t, txn.proc.SetExecutionResourceBudgetForTesting(parent))
+		defer func() {
+			txn.delTransaction()
+			require.Zero(t, txn.workspaceAccount.Snapshot().Used)
+			require.Zero(t, budget.AggregateUsed())
+			parent.Close()
+		}()
+
+		payload := []byte(strings.Repeat("d", chunkSize))
+		for k := range numBatches {
+			src := batch.NewWithSize(2)
+			src.Vecs[0] = vector.NewVec(types.T_Rowid.ToType(), txn.proc.Mp())
+			src.Vecs[1] = vector.NewVec(types.T_varchar.ToType(), txn.proc.Mp())
+			var rid types.Rowid
+			rid.SetRowOffset(uint32(k))
+			require.NoError(t, vector.AppendFixed(src.Vecs[0], rid, false, txn.proc.Mp()))
+			payload[0] = byte(k)
+			require.NoError(t, vector.AppendBytes(src.Vecs[1], payload, false, txn.proc.Mp()))
+			src.SetRowCount(1)
+			b, err := txn.copyWorkspaceBatch(src)
+			src.Clean(txn.proc.Mp())
+			require.NoError(t, err)
+			_, err = txn.WriteBatch(DELETE, "", 1, 7, 42, "db", "tbl", b, []string{catalog.Row_ID, "v"}, DNStore{})
+			if err != nil {
+				b.Clean(txn.workspaceMP())
+			}
+			require.NoError(t, err)
+		}
+
+		beforeUsed := txn.workspaceAccount.Snapshot().Used
+		beforePeak := txn.workspaceAccount.Snapshot().Peak
+		txn.Lock()
+		err = txn.mergeTxnWorkspaceLocked(context.Background())
+		txn.Unlock()
+		require.NoError(t, err)
+		require.Equal(t, beforeUsed, txn.workspaceAccount.Snapshot().Used)
+		require.Equal(t, beforePeak, txn.workspaceAccount.Snapshot().Peak)
+
+		active := 0
+		for _, e := range txn.writes {
+			if e.bat != nil {
+				active++
+			}
+		}
+		require.Equal(t, numBatches, active)
+	})
+}

@@ -734,3 +734,38 @@ func TestChangeWatchErrorIdentity(t *testing.T) {
 		})
 	}
 }
+
+type panicSentinel struct{ inner error }
+
+func (e panicSentinel) Error() string { return "sentinel: " + e.inner.Error() }
+func (e panicSentinel) Unwrap() error { return e.inner }
+
+func TestConvertPanic(t *testing.T) {
+	recovered := func(f func()) (err error) {
+		defer func() {
+			err = ConvertPanic(context.TODO(), recover())
+		}()
+		f()
+		return nil
+	}
+
+	// A panicked error keeps its identity, also when it wraps a *Error.
+	cause := panicSentinel{inner: NewInternalErrorNoCtx("admission rejected")}
+	err := recovered(func() { panic(cause) })
+	require.Equal(t, error(cause), err)
+
+	// A runtime fault is an internal panic error.
+	err = recovered(func() { _ = pf2(1, 0) })
+	require.True(t, IsMoErrCode(err, ErrInternal))
+	require.Contains(t, err.Error(), "panic")
+
+	// A *Error keeps its code.
+	err = recovered(pf3)
+	require.True(t, IsMoErrCode(err, ErrInternal))
+	require.Contains(t, err.Error(), "foo bar zoo 2")
+
+	// Any other value is an internal panic error.
+	err = recovered(pf1)
+	require.True(t, IsMoErrCode(err, ErrInternal))
+	require.Contains(t, err.Error(), "panic foo")
+}

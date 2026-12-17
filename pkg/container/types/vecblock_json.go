@@ -36,9 +36,11 @@ import (
 // text, so parsing the text rebuilds the same cell bytes, without quantization.
 
 // IsBlockScaledJSON reports whether s is the exact text form (a JSON object) rather than a
-// "[...]" list of values.
+// "[...]" list of values or the sparse "{i:v,...}/N" form, which ends with the dimension
+// where an object ends with "}".
 func IsBlockScaledJSON(s string) bool {
-	return strings.HasPrefix(strings.TrimLeft(s, " \t\r\n"), "{")
+	t := strings.Trim(s, " \t\r\n")
+	return strings.HasPrefix(t, "{") && strings.HasSuffix(t, "}")
 }
 
 // BlockScaledToJSON returns the exact text of a cell.

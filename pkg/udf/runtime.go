@@ -43,7 +43,10 @@ const (
 	LanguagePython   = "python"
 	LanguageStarlark = "starlark"
 	// LanguageAggregate is the language of a user-defined aggregate's row.
-	LanguageAggregate    = "aggregate"
+	LanguageAggregate = "aggregate"
+	// LanguageCallback is the language of a callback table function's row,
+	// RETURNS TABLE (...) (NEXTFUNC = ...).
+	LanguageCallback     = "callback"
 	LanguageJq           = "jq"
 	PythonABIContract    = "PYTHON_ARROW"
 	PythonAdapterVersion = "2026-09"
@@ -61,6 +64,7 @@ const (
 	SQLDefinitionSchemaVersion       = 1
 	StarlarkDefinitionSchemaVersion  = 1
 	AggregateDefinitionSchemaVersion = 1
+	CallbackDefinitionSchemaVersion  = 1
 	JqDefinitionSchemaVersion        = 1
 	RoutinePlanContractVersion       = 1
 	PythonDefinitionSchemaVersion    = 1
@@ -95,6 +99,8 @@ func InProcessDefinitionSchemaVersion(language string) (version int, ok bool) {
 		return JqDefinitionSchemaVersion, true
 	case LanguageAggregate:
 		return AggregateDefinitionSchemaVersion, true
+	case LanguageCallback:
+		return CallbackDefinitionSchemaVersion, true
 	}
 	return 0, false
 }

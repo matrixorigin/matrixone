@@ -233,7 +233,7 @@ func (m MarshalNodeImpl) GetNodeTitle(ctx context.Context, options *ExplainOptio
 	case plan.Node_FUNCTION_SCAN:
 		//"title" : "SNOWFLAKE_SAMPLE_DATA.TPCDS_SF10TCL.DATE_DIM",
 		if m.node.TableDef != nil && m.node.TableDef.TblFunc != nil {
-			fmt.Fprintf(buf, "Table Function[%s]", m.node.TableDef.TblFunc.Name)
+			fmt.Fprintf(buf, "Table Function[%s]", m.node.TableDef.TblFunc.DisplayName())
 		} else {
 			return "", moerr.NewInvalidInput(ctx, "Table definition not found when plan is serialized to json")
 		}
@@ -332,7 +332,7 @@ func (m MarshalNodeImpl) GetNodeLabels(ctx context.Context, options *ExplainOpti
 		tableDef := m.node.TableDef
 		fullTableName := ""
 		if tableDef != nil && tableDef.TblFunc != nil {
-			fullTableName += tableDef.TblFunc.GetName()
+			fullTableName += tableDef.TblFunc.DisplayName()
 		} else {
 			return nil, moerr.NewInternalError(ctx, "Table Function definition not found when plan is serialized to json")
 		}

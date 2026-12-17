@@ -1926,6 +1926,16 @@ func (builder *QueryBuilder) pushdownLimitToTableScan(nodeID int32) {
 			// Compilation retains the global LIMIT at the function scan.
 			// Only a serial numeric producer also uses it to cap generation.
 			child.Limit, node.Limit = node.Limit, nil
+		} else if canPushLimitToCallbackUdtf(node, child) {
+			// A callback table function stops calling NEXTFUNC once it
+			// has made the rows LIMIT and OFFSET read. The LIMIT stays
+			// above it as well: compilation keeps a pushed LIMIT at the
+			// function scan, and the project keeps an OFFSET.
+			if node.Offset == nil {
+				child.Limit, node.Limit = node.Limit, nil
+			} else if limit, ok := buildCandidateLimit(node.Limit, node.Offset); ok {
+				child.Limit = limit
+			}
 		} else if node.Offset == nil &&
 			child.NodeType == plan.Node_FUNCTION_SCAN &&
 			child.TableDef != nil && child.TableDef.TblFunc != nil &&
@@ -1942,6 +1952,30 @@ func (builder *QueryBuilder) pushdownLimitToTableScan(nodeID int32) {
 			}
 		}
 	}
+}
+
+// canPushLimitToCallbackUdtf says whether the LIMIT of project can cap a
+// callback table function's rows: the function is called once, from
+// constant arguments (not per row of another FROM item), and the project
+// passes its rows through in order.
+func canPushLimitToCallbackUdtf(project, scan *plan.Node) bool {
+	if scan.NodeType != plan.Node_FUNCTION_SCAN ||
+		scan.GetTableDef().GetTblFunc().GetName() != UdtfFunctionName ||
+		len(scan.Children) != 0 || !plainUnboundedInputNode(scan) ||
+		project.Limit == nil || len(project.Children) != 1 || project.RankOption != nil ||
+		len(project.OrderBy) != 0 || len(project.FilterList) != 0 || project.ExtraOptions != "" {
+		return false
+	}
+	// A literal LIMIT 0 on the project lets compilation skip the producer.
+	if limit, ok := getLiteralUint64(project.Limit); ok && limit == 0 {
+		return false
+	}
+	for _, arg := range scan.TblFuncExprList {
+		if exprHasColRef(arg) || hasCorrCol(arg) {
+			return false
+		}
+	}
+	return true
 }
 
 func canPushLimitToGenerateSeries(project, scan *plan.Node) bool {

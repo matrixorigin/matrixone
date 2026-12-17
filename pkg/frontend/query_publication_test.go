@@ -12,19 +12,31 @@
 package frontend
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/golang/mock/gomock"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/pubsub"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
-
+	mock_frontend "github.com/matrixorigin/matrixone/pkg/frontend/test"
+	"github.com/matrixorigin/matrixone/pkg/lockservice"
+	"github.com/matrixorigin/matrixone/pkg/pb/lock"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
+	"github.com/matrixorigin/matrixone/pkg/pb/txn"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/util/json"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
+	"github.com/prashantv/gostub"
 	"github.com/stretchr/testify/require"
 )
 
@@ -346,4 +358,1021 @@ func TestQueryPublicationStatementUsesBoundSubscriber(t *testing.T) {
 	publication.SubAccountsStr = "other"
 	_, err = queryPublicationSubscriptionAtStatement(ctx, ses, sub, data, authority)
 	require.ErrorContains(t, err, "the account reader is not allowed")
+}
+
+type recordedCatalogLockRequest struct {
+	tableID uint64
+	rows    [][]byte
+	txnID   []byte
+	options lock.LockOptions
+}
+
+type recordingCatalogLockService struct {
+	lockservice.LockService
+	serviceID string
+	requests  []recordedCatalogLockRequest
+	lockErr   error
+}
+
+func (s *recordingCatalogLockService) GetServiceID() string {
+	return s.serviceID
+}
+
+func (s *recordingCatalogLockService) GetConfig() lockservice.Config {
+	return lockservice.Config{MaxLockRowCount: 1000}
+}
+
+func (s *recordingCatalogLockService) Lock(
+	_ context.Context,
+	tableID uint64,
+	rows [][]byte,
+	txnID []byte,
+	options lock.LockOptions,
+) (lock.Result, error) {
+	clonedRows := make([][]byte, len(rows))
+	for i, row := range rows {
+		clonedRows[i] = append([]byte(nil), row...)
+	}
+	s.requests = append(s.requests, recordedCatalogLockRequest{
+		tableID: tableID,
+		rows:    clonedRows,
+		txnID:   append([]byte(nil), txnID...),
+		options: options,
+	})
+	if s.lockErr != nil {
+		return lock.Result{}, s.lockErr
+	}
+	return lock.Result{
+		NewLockAdd: true,
+		Timestamp:  timestamp.Timestamp{PhysicalTime: 10},
+		LockedOn: lock.LockTable{
+			Valid:     true,
+			Table:     tableID,
+			Group:     options.Group,
+			ServiceID: s.serviceID,
+		},
+	}, nil
+}
+
+func TestLockTableCatalogRowGroupAndKeyMatchesDDL(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		accountID uint32
+		dbName    string
+		tableName string
+	}{
+		{name: "sys tenant group 0", accountID: catalog.System_Account, dbName: "sales", tableName: "orders"},
+		{name: "ordinary tenant group sourceAccountID", accountID: 7, dbName: "tenant_sales", tableName: "orders"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			ls := &recordingCatalogLockService{serviceID: "cn-lock-test"}
+			storage := mock_frontend.NewMockEngine(ctrl)
+			moCatalogDB := mock_frontend.NewMockDatabase(ctrl)
+			moTablesRel := mock_frontend.NewMockRelation(ctrl)
+			txnOp := mock_frontend.NewMockTxnOperator(ctrl)
+
+			txnMeta := txn.TxnMeta{
+				ID:          []byte("qp-txn-1"),
+				Mode:        txn.TxnMode_Pessimistic,
+				Isolation:   txn.TxnIsolation_RC,
+				SnapshotTS:  timestamp.Timestamp{PhysicalTime: 20},
+				LockService: ls.serviceID,
+			}
+			txnOp.EXPECT().Txn().Return(txnMeta).AnyTimes()
+			txnOp.EXPECT().TxnOptions().Return(txn.TxnOptions{}).AnyTimes()
+			txnOp.EXPECT().CreateTS().Return(timestamp.Timestamp{PhysicalTime: 10}).AnyTimes()
+			txnOp.EXPECT().AddWaitLock(uint64(catalog.MO_TABLES_ID), gomock.Any(), gomock.Any()).Return(uint64(1)).Times(1)
+			txnOp.EXPECT().RemoveWaitLock(uint64(1)).Times(1)
+			txnOp.EXPECT().AddLockTable(gomock.Any()).DoAndReturn(func(lt lock.LockTable) error {
+				require.Equal(t, tc.accountID, lt.Group)
+				require.Equal(t, uint64(catalog.MO_TABLES_ID), lt.Table)
+				return nil
+			}).Times(1)
+
+			storage.EXPECT().Database(gomock.Any(), catalog.MO_CATALOG, txnOp).DoAndReturn(
+				func(ctx context.Context, _ string, _ TxnOperator) (engine.Database, error) {
+					gotAccount, err := defines.GetAccountId(ctx)
+					require.NoError(t, err)
+					require.Equal(t, tc.accountID, gotAccount)
+					return moCatalogDB, nil
+				},
+			).Times(1)
+			moCatalogDB.EXPECT().Relation(gomock.Any(), catalog.MO_TABLES, nil).Return(moTablesRel, nil).Times(1)
+			moTablesRel.EXPECT().GetTableID(gomock.Any()).Return(uint64(catalog.MO_TABLES_ID)).Times(1)
+			moTablesRel.EXPECT().GetTableDef(gomock.Any()).Return(&plan.TableDef{
+				DbName: catalog.MO_CATALOG,
+				Name:   catalog.MO_TABLES,
+			}).AnyTimes()
+			moTablesRel.EXPECT().GetTableName().Return(catalog.MO_TABLES).AnyTimes()
+
+			ses := newFeatureLimitTestSession(t)
+			ses.proc.Base.LockService = ls
+			ses.proc.Base.SessionInfo.StorageEngine = nil // verify fallback to txnHandler.GetStorage()
+			getPu(ses.GetService()).StorageEngine = storage
+
+			bh := ses.InitBackExec(txnOp, "", fakeDataSetFetcher2, &BackgroundExecOption{
+				forcePessimisticRC: true,
+			})
+			beforeAlloc := ses.proc.Mp().CurrNB()
+
+			err := lockTableCatalogRow(t.Context(), nil, bh, tc.accountID, tc.dbName, tc.tableName, lock.LockMode_Shared)
+			require.NoError(t, err)
+			require.Equal(t, beforeAlloc, ses.proc.Mp().CurrNB(), "lockTableCatalogRow must free all temporary mpool allocations")
+
+			require.Len(t, ls.requests, 1)
+			req := ls.requests[0]
+			require.Equal(t, uint64(catalog.MO_TABLES_ID), req.tableID)
+			require.Equal(t, tc.accountID, req.options.Group)
+			require.Equal(t, lock.LockMode_Shared, req.options.Mode)
+			require.Equal(t, lock.Sharding_None, req.options.Sharding)
+			require.Equal(t, lock.Granularity_Row, req.options.Granularity)
+			require.Len(t, req.rows, 1)
+
+			// Verify byte-for-byte identical composite key encoding to lockMoTable/getLockBatch.
+			expectedBat, err := cloneCatalogLockBatch(ses.proc, tc.accountID, tc.dbName, tc.tableName)
+			require.NoError(t, err)
+			defer expectedBat.Vecs[0].Free(ses.proc.Mp())
+			packer := types.NewPacker()
+			defer packer.Close()
+			packer.EncodeStringType(expectedBat.Vecs[0].GetBytesAt(0))
+			require.True(t, bytes.Equal(packer.Bytes(), req.rows[0]),
+				"locked row key must match lockMoTable composite key (account_id, reldatabase, relname)")
+		})
+	}
+
+	t.Run("nil and non-pessimistic guards", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		require.ErrorContains(t,
+			lockTableCatalogRow(t.Context(), nil, &backgroundExecTest{}, 7, "db", "t", lock.LockMode_Shared),
+			"background executor",
+		)
+		require.ErrorContains(t,
+			lockTableCatalogRow(t.Context(), nil, (*backExec)(nil), 7, "db", "t", lock.LockMode_Shared),
+			"background executor",
+		)
+
+		ses := newFeatureLimitTestSession(t)
+		noTxnBH := ses.InitBackExec(nil, "", fakeDataSetFetcher2)
+		require.ErrorContains(t,
+			lockTableCatalogRow(t.Context(), nil, noTxnBH, 7, "db", "t", lock.LockMode_Shared),
+			"active transaction",
+		)
+
+		optTxn := mock_frontend.NewMockTxnOperator(ctrl)
+		optTxn.EXPECT().Txn().Return(txn.TxnMeta{Mode: txn.TxnMode_Optimistic}).AnyTimes()
+		optBH := ses.InitBackExec(optTxn, "", fakeDataSetFetcher2)
+		err := lockTableCatalogRow(t.Context(), nil, optBH, 7, "db", "t", lock.LockMode_Shared)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrNotSupported))
+
+		pessTxn := mock_frontend.NewMockTxnOperator(ctrl)
+		pessTxn.EXPECT().Txn().Return(txn.TxnMeta{Mode: txn.TxnMode_Pessimistic}).AnyTimes()
+		noLSBH := ses.InitBackExec(pessTxn, "", fakeDataSetFetcher2)
+		ses.proc.Base.LockService = nil
+		require.ErrorContains(t,
+			lockTableCatalogRow(t.Context(), nil, noLSBH, 7, "db", "t", lock.LockMode_Shared),
+			"lock service",
+		)
+
+		ses.proc.Base.LockService = &recordingCatalogLockService{serviceID: "ls"}
+		ses.proc.Base.SessionInfo.StorageEngine = nil
+		getPu(ses.GetService()).StorageEngine = nil
+		noEngBH := ses.InitBackExec(pessTxn, "", fakeDataSetFetcher2)
+		require.ErrorContains(t,
+			lockTableCatalogRow(t.Context(), nil, noEngBH, 7, "db", "t", lock.LockMode_Shared),
+			"storage engine",
+		)
+
+		// Verify mpool cleanup even when storage lookup fails.
+		beforeFailAlloc := ses.proc.Mp().CurrNB()
+		failEng := mock_frontend.NewMockEngine(ctrl)
+		failEng.EXPECT().Database(gomock.Any(), catalog.MO_CATALOG, pessTxn).Return(nil, moerr.NewInternalErrorNoCtx("boom"))
+		ses.proc.Base.SessionInfo.StorageEngine = failEng
+		failBH := ses.InitBackExec(pessTxn, "", fakeDataSetFetcher2)
+		require.ErrorContains(t,
+			lockTableCatalogRow(t.Context(), nil, failBH, 7, "db", "t", lock.LockMode_Shared),
+			"boom",
+		)
+		require.Equal(t, beforeFailAlloc, ses.proc.Mp().CurrNB())
+	})
+}
+
+type queryPubTestBackExec struct {
+	*backgroundExecTest
+	ses FeSession
+}
+
+func (q *queryPubTestBackExec) queryPublicationSession() FeSession {
+	return q.ses
+}
+
+func makeQueryPubOrdinaryTableDef(dbID, logicalID, physicalID uint64, name string, cols ...*plan.ColDef) *plan.TableDef {
+	return &plan.TableDef{
+		DbId:      dbID,
+		TblId:     physicalID,
+		LogicalId: logicalID,
+		Name:      name,
+		TableType: catalog.SystemOrdinaryRel,
+		Cols:      cols,
+	}
+}
+
+func makeQueryPubIntCol(name string, seqnum uint32) *plan.ColDef {
+	return &plan.ColDef{
+		Name:   name,
+		Seqnum: seqnum,
+		Typ:    plan.Type{Id: int32(types.T_int32), Width: 32},
+	}
+}
+
+func newQueryPubDynamicStorage(
+	t *testing.T,
+	ctrl *gomock.Controller,
+	accountID uint32,
+	dbName string,
+	dbID uint64,
+	tables func() map[string]*plan.TableDef,
+	onResolve func(string),
+) (*Session, *mock_frontend.MockTxnOperator) {
+	t.Helper()
+	storage := mock_frontend.NewMockEngine(ctrl)
+	txnOp := mock_frontend.NewMockTxnOperator(ctrl)
+	txnOp.EXPECT().Txn().Return(txn.TxnMeta{
+		ID:        []byte("qp-dyn-txn"),
+		Mode:      txn.TxnMode_Pessimistic,
+		Isolation: txn.TxnIsolation_RC,
+	}).AnyTimes()
+	txnOp.EXPECT().SetFootPrints(gomock.Any(), gomock.Any()).AnyTimes()
+	txnOp.EXPECT().CloneSnapshotOp(gomock.Any()).Return(txnOp).AnyTimes()
+
+	storage.EXPECT().Database(gomock.Any(), dbName, gomock.Any()).DoAndReturn(
+		func(ctx context.Context, _ string, _ TxnOperator) (engine.Database, error) {
+			gotAcc, err := defines.GetAccountId(ctx)
+			require.NoError(t, err)
+			require.Equal(t, accountID, gotAcc)
+			db := mock_frontend.NewMockDatabase(ctrl)
+			db.EXPECT().IsSubscription(gomock.Any()).Return(false).AnyTimes()
+			db.EXPECT().GetDatabaseId(gomock.Any()).Return(strconv.FormatUint(dbID, 10)).AnyTimes()
+			db.EXPECT().Relation(gomock.Any(), gomock.Any(), nil).DoAndReturn(
+				func(ctx context.Context, relName string, _ any) (engine.Relation, error) {
+					if onResolve != nil {
+						onResolve(relName)
+					}
+					def := tables()[relName]
+					if def == nil {
+						return nil, moerr.NewNoSuchTable(ctx, dbName, relName)
+					}
+					rel := mock_frontend.NewMockRelation(ctrl)
+					rel.EXPECT().GetTableID(gomock.Any()).Return(def.TblId).AnyTimes()
+					rel.EXPECT().GetTableDef(gomock.Any()).Return(def).AnyTimes()
+					return rel, nil
+				},
+			).AnyTimes()
+			return db, nil
+		},
+	).AnyTimes()
+
+	ses := newFeatureLimitTestSession(t)
+	ses.txnHandler = InitTxnHandler(ses.GetService(), storage, t.Context(), txnOp)
+	return ses, txnOp
+}
+
+func TestQueryPublicationCreateLockOrderAndTenantGroup(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		accountID   uint32
+		accountName string
+	}{
+		{name: "sys tenant", accountID: catalog.System_Account, accountName: sysAccountName},
+		{name: "ordinary tenant", accountID: 7, accountName: "tenant_pub"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			const (
+				dbName = "sales"
+				dbID   = uint64(42)
+			)
+			currentTables := map[string]*plan.TableDef{
+				"z_orders": makeQueryPubOrdinaryTableDef(dbID, 101, 101, "z_orders",
+					makeQueryPubIntCol("id", 0), makeQueryPubIntCol("amount", 1)),
+				"a_customers": makeQueryPubOrdinaryTableDef(dbID, 102, 102, "a_customers",
+					makeQueryPubIntCol("id", 0), makeQueryPubIntCol("score", 1)),
+			}
+
+			var events []string
+			afterAdmission := false
+			ses, _ := newQueryPubDynamicStorage(t, ctrl, tc.accountID, dbName, dbID,
+				func() map[string]*plan.TableDef { return currentTables },
+				func(relName string) {
+					if afterAdmission {
+						events = append(events, "rebind:"+relName)
+					}
+				},
+			)
+
+			ctx := defines.AttachAccount(t.Context(), tc.accountID, rootID, moAdminRoleID)
+			baseBH := &backgroundExecTest{}
+			baseBH.init()
+			baseBH.beforeExec = func(sql string) {
+				switch {
+				case strings.HasPrefix(sql, "select account_id from mo_catalog.mo_account where account_id in"):
+					events = append(events, "R:mo_account")
+				case strings.HasPrefix(sql, "insert into mo_catalog.mo_pubs"):
+					events = append(events, "write:mo_pubs")
+				}
+			}
+			baseBH.sql2result[getAccountIdNamesSql] = newMrsForGetAllAccounts([][]interface{}{
+				{int64(catalog.System_Account), sysAccountName, "open", uint64(1), nil},
+				{int64(7), "tenant_pub", "open", uint64(1), nil},
+				{int64(11), "reader_a", "open", uint64(1), nil},
+			})
+			mockPublicationTargetRows(baseBH, 11)
+			dbSQL, err := getSqlForGetDbIdAndType(ctx, dbName, true, uint64(tc.accountID))
+			require.NoError(t, err)
+			baseBH.sql2result[dbSQL] = newMrsForRestoreStringRows([]string{"dat_id", "dat_type"}, [][]interface{}{{dbID, ""}})
+			baseBH.sql2result["select 1 from mo_catalog.mo_columns where account_id = 0 and att_database = 'mo_catalog' and att_relname = 'mo_pubs' and attname = 'account_name'"] =
+				newMrsForRestoreStringRows([]string{"exists"}, [][]interface{}{{1}})
+			baseBH.sql2result[getSubsSql+fmt.Sprintf(" and pub_account_name = '%s' and pub_name = 'qp_order'", tc.accountName)] =
+				newMrsForPublicationColumns(nil, nil)
+
+			bh := &queryPubTestBackExec{backgroundExecTest: baseBH, ses: ses}
+
+			dbLockStub := gostub.Stub(&lockPublicationDatabase, func(lockCtx context.Context, _ BackgroundExec, gotDB string, gotID uint64) (string, error) {
+				require.False(t, afterAdmission, "D-S must never be acquired after A-S")
+				gotAcc, accErr := defines.GetAccountId(lockCtx)
+				require.NoError(t, accErr)
+				require.Equal(t, tc.accountID, gotAcc)
+				require.Equal(t, dbName, gotDB)
+				require.Equal(t, dbID, gotID)
+				events = append(events, fmt.Sprintf("D-S:%d:%s", gotAcc, gotDB))
+				return "", nil
+			})
+			defer dbLockStub.Reset()
+
+			tblLockStub := gostub.Stub(&lockQueryPublicationSourceRow, func(lockCtx context.Context, _ BackgroundExec, gotAcc uint32, gotDB, gotTbl string) error {
+				require.False(t, afterAdmission, "T-S must never be acquired after A-S")
+				ctxAcc, accErr := defines.GetAccountId(lockCtx)
+				require.NoError(t, accErr)
+				require.Equal(t, tc.accountID, ctxAcc)
+				require.Equal(t, tc.accountID, gotAcc)
+				require.Equal(t, dbName, gotDB)
+				events = append(events, fmt.Sprintf("T-S:%d:%s.%s", gotAcc, gotDB, gotTbl))
+				return nil
+			})
+			defer tblLockStub.Reset()
+
+			admitStub := gostub.Stub(&lockPublicationSchemaEvolution, func(_ context.Context, _ BackgroundExec) error {
+				events = append(events, "A-S:0:mo_pubs")
+				afterAdmission = true
+				return nil
+			})
+			defer admitStub.Reset()
+
+			stmts, err := mysql.Parse(ctx,
+				"create publication qp_order database sales query (select amount + 1, a.*, z.id as exported_id from z_orders z join a_customers a on z.id = a.id) account reader_a", 1)
+			require.NoError(t, err)
+			defer freeStatements(stmts)
+
+			err = createPublicationWithTableSelection(ctx, bh, stmts[0].(*tree.CreatePublication), false, 1)
+			require.NoError(t, err)
+
+			// Verify exact order: R -> D-S -> sorted T-S (a_customers before z_orders!) -> A-S -> post-barrier rebind -> write mo_pubs.
+			wantPrefix := []string{
+				"R:mo_account",
+				fmt.Sprintf("D-S:%d:sales", tc.accountID),
+				fmt.Sprintf("T-S:%d:sales.a_customers", tc.accountID),
+				fmt.Sprintf("T-S:%d:sales.z_orders", tc.accountID),
+				"A-S:0:mo_pubs",
+			}
+			require.Greater(t, len(events), len(wantPrefix))
+			require.Equal(t, wantPrefix, events[:len(wantPrefix)])
+			require.Equal(t, "write:mo_pubs", events[len(events)-1])
+			require.Contains(t, events[len(wantPrefix):len(events)-1], "rebind:a_customers")
+			require.Contains(t, events[len(wantPrefix):len(events)-1], "rebind:z_orders")
+		})
+	}
+}
+
+func TestQueryPublicationCreatePostBarrierDriftRetriesWithoutBackwardLock(t *testing.T) {
+	cases := []struct {
+		name   string
+		sql    string
+		mutate func(tables map[string]*plan.TableDef)
+	}{
+		{
+			name: "physical table replaced by COPY ALTER",
+			sql:  "create publication qp_drift database sales query (select id, amount from orders) account reader_a",
+			mutate: func(tables map[string]*plan.TableDef) {
+				tables["orders"] = makeQueryPubOrdinaryTableDef(42, 101, 201, "orders",
+					makeQueryPubIntCol("id", 0), makeQueryPubIntCol("amount", 1))
+			},
+		},
+		{
+			name: "source table dropped across barrier",
+			sql:  "create publication qp_drift database sales query (select id, amount from orders) account reader_a",
+			mutate: func(tables map[string]*plan.TableDef) {
+				delete(tables, "orders")
+			},
+		},
+		{
+			name: "column seqnum changed across barrier",
+			sql:  "create publication qp_drift database sales query (select id, amount from orders) account reader_a",
+			mutate: func(tables map[string]*plan.TableDef) {
+				tables["orders"] = makeQueryPubOrdinaryTableDef(42, 101, 101, "orders",
+					makeQueryPubIntCol("id", 0), makeQueryPubIntCol("amount", 5))
+			},
+		},
+		{
+			name: "SELECT star expanded with new column across barrier",
+			sql:  "create publication qp_drift database sales query (select * from orders) account reader_a",
+			mutate: func(tables map[string]*plan.TableDef) {
+				tables["orders"] = makeQueryPubOrdinaryTableDef(42, 101, 101, "orders",
+					makeQueryPubIntCol("id", 0), makeQueryPubIntCol("amount", 1), makeQueryPubIntCol("extra", 2))
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			const (
+				accountID = uint32(7)
+				dbName    = "sales"
+				dbID      = uint64(42)
+			)
+			currentTables := map[string]*plan.TableDef{
+				"orders": makeQueryPubOrdinaryTableDef(dbID, 101, 101, "orders",
+					makeQueryPubIntCol("id", 0), makeQueryPubIntCol("amount", 1)),
+			}
+			ses, _ := newQueryPubDynamicStorage(t, ctrl, accountID, dbName, dbID,
+				func() map[string]*plan.TableDef { return currentTables }, nil)
+
+			ctx := defines.AttachAccount(t.Context(), accountID, rootID, moAdminRoleID)
+			baseBH := &backgroundExecTest{}
+			baseBH.init()
+			baseBH.sql2result[getAccountIdNamesSql] = newMrsForGetAllAccounts([][]interface{}{
+				{int64(7), "tenant_pub", "open", uint64(1), nil},
+				{int64(11), "reader_a", "open", uint64(1), nil},
+			})
+			mockPublicationTargetRows(baseBH, 11)
+			dbSQL, err := getSqlForGetDbIdAndType(ctx, dbName, true, uint64(accountID))
+			require.NoError(t, err)
+			baseBH.sql2result[dbSQL] = newMrsForRestoreStringRows([]string{"dat_id", "dat_type"}, [][]interface{}{{dbID, ""}})
+			baseBH.sql2result["select 1 from mo_catalog.mo_columns where account_id = 0 and att_database = 'mo_catalog' and att_relname = 'mo_pubs' and attname = 'account_name'"] =
+				newMrsForRestoreStringRows([]string{"exists"}, [][]interface{}{{1}})
+			bh := &queryPubTestBackExec{backgroundExecTest: baseBH, ses: ses}
+
+			afterAdmission := false
+			tblLockCalls := 0
+			dbLockCalls := 0
+			dbLockStub := gostub.Stub(&lockPublicationDatabase, func(context.Context, BackgroundExec, string, uint64) (string, error) {
+				require.False(t, afterAdmission, "D-S must not be acquired after A-S")
+				dbLockCalls++
+				return "", nil
+			})
+			defer dbLockStub.Reset()
+			tblLockStub := gostub.Stub(&lockQueryPublicationSourceRow, func(context.Context, BackgroundExec, uint32, string, string) error {
+				require.False(t, afterAdmission, "T-S must not be acquired after A-S")
+				tblLockCalls++
+				return nil
+			})
+			defer tblLockStub.Reset()
+			admitStub := gostub.Stub(&lockPublicationSchemaEvolution, func(context.Context, BackgroundExec) error {
+				afterAdmission = true
+				tc.mutate(currentTables)
+				return nil
+			})
+			defer admitStub.Reset()
+
+			stmts, err := mysql.Parse(ctx, tc.sql, 1)
+			require.NoError(t, err)
+			defer freeStatements(stmts)
+
+			err = createPublicationWithTableSelection(ctx, bh, stmts[0].(*tree.CreatePublication), false, 1)
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetryWithDefChanged), "got %v", err)
+			require.Equal(t, 1, dbLockCalls)
+			require.Equal(t, 1, tblLockCalls)
+			for _, executed := range baseBH.executedSQLs {
+				require.NotContains(t, executed, "insert into mo_catalog.mo_pubs")
+			}
+		})
+	}
+}
+
+func TestQueryPublicationAlterLockOrderExpansionVsRevocation(t *testing.T) {
+	const (
+		dbName = "sales"
+		dbID   = uint64(42)
+	)
+	makeDef := func(unavailable bool) (*pubsub.QueryPublicationDefinition, string) {
+		def := &pubsub.QueryPublicationDefinition{
+			Version:               pubsub.QueryPublicationVersion,
+			ID:                    "0cb30205-6369-40e9-a847-45ac784c0d5b",
+			SQL:                   "select z.id, a.score from z_orders as z join a_customers as a on z.id = a.id",
+			LowerCaseTableNames:   1,
+			DivPrecisionIncrement: 4,
+			Unavailable:           unavailable,
+			Sources: []pubsub.QueryPublicationSource{
+				{
+					Name: "a_customers", LogicalID: 102, PhysicalID: 102,
+					Columns: []pubsub.QueryPublicationColumn{
+						{Name: "id", Sequence: 0, Type: plan.Type{Id: int32(types.T_int32), Width: 32}},
+						{Name: "score", Sequence: 1, Type: plan.Type{Id: int32(types.T_int32), Width: 32}},
+					},
+				},
+				{
+					Name: "z_orders", LogicalID: 101, PhysicalID: 101,
+					Columns: []pubsub.QueryPublicationColumn{{Name: "id", Sequence: 0, Type: plan.Type{Id: int32(types.T_int32), Width: 32}}},
+				},
+			},
+			Columns: []pubsub.QueryPublicationColumn{
+				{Name: "id", Type: plan.Type{Id: int32(types.T_int32), Width: 32}},
+				{Name: "score", Type: plan.Type{Id: int32(types.T_int32), Width: 32}},
+			},
+		}
+		raw, err := pubsub.MarshalQueryPublication(def)
+		require.NoError(t, err)
+		return def, string(raw)
+	}
+
+	runAlter := func(
+		t *testing.T,
+		accountID uint32,
+		accountName string,
+		existingAccounts string,
+		unavailable bool,
+		sqlStmt string,
+		tables map[string]*plan.TableDef,
+		onAdmission func(map[string]*plan.TableDef),
+	) (error, []string, []string) {
+		t.Helper()
+		ctrl := gomock.NewController(t)
+		_, rawDef := makeDef(unavailable)
+		pub := &pubsub.PubInfo{
+			PubAccountId:    accountID,
+			PubAccountName:  accountName,
+			PubName:         "qp_alter",
+			DbName:          dbName,
+			DbId:            dbID,
+			SubAccountsStr:  existingAccounts,
+			ScopeKind:       pubsub.PublicationScopeQuery,
+			ScopePersisted:  true,
+			QueryDefinition: rawDef,
+			CreateTime:      "now",
+			Creator:         rootID,
+			Owner:           moAdminRoleID,
+		}
+
+		var events []string
+		afterAdmission := false
+		ses, _ := newQueryPubDynamicStorage(t, ctrl, accountID, dbName, dbID,
+			func() map[string]*plan.TableDef { return tables },
+			func(relName string) {
+				if afterAdmission {
+					events = append(events, "rebind:"+relName)
+				}
+			},
+		)
+		roleName, roleID := moAdminRoleName, uint32(moAdminRoleID)
+		if accountID != catalog.System_Account {
+			roleName, roleID = accountAdminRoleName, uint32(accountAdminRoleID)
+		}
+		ses.tenant = &TenantInfo{
+			Tenant:        accountName,
+			User:          rootName,
+			DefaultRole:   roleName,
+			TenantID:      accountID,
+			UserID:        rootID,
+			DefaultRoleID: roleID,
+		}
+		sysVars := &SystemVariables{mp: map[string]interface{}{"lower_case_table_names": int64(1)}}
+		ses.gSysVars = sysVars
+		ses.sesSysVars = sysVars.Clone()
+		if accountID != catalog.System_Account {
+			getPu(ses.GetService()).SV.PubAllAccounts = accountName
+		}
+
+		ctx := defines.AttachAccount(t.Context(), accountID, rootID, moAdminRoleID)
+		baseBH := &backgroundExecTest{}
+		baseBH.init()
+		baseBH.beforeExec = func(sql string) {
+			switch {
+			case strings.HasPrefix(sql, "select account_id from mo_catalog.mo_account where account_id in"):
+				events = append(events, "R:mo_account")
+			case strings.Contains(sql, "from mo_catalog.mo_pubs") && strings.Contains(sql, "for update"):
+				events = append(events, "lock:mo_pubs")
+			case strings.HasPrefix(sql, "update mo_catalog.mo_pubs"):
+				events = append(events, "write:mo_pubs")
+			}
+		}
+		baseBH.sql2result[getAccountIdNamesSql] = newMrsForGetAllAccounts([][]interface{}{
+			{int64(catalog.System_Account), sysAccountName, "open", uint64(1), nil},
+			{int64(7), "tenant_pub", "open", uint64(1), nil},
+			{int64(11), "reader_a", "open", uint64(1), nil},
+			{int64(12), "reader_b", "open", uint64(1), nil},
+		})
+		for _, ids := range [][]int32{{0}, {7}, {11}, {12}, {0, 11}, {0, 12}, {7, 11}, {7, 12}, {11, 12}, {0, 11, 12}, {7, 11, 12}} {
+			mockPublicationTargetRows(baseBH, ids...)
+		}
+		forUpdateSQL := fmt.Sprintf(getPubInfoSql, accountID) + " and pub_name = 'qp_alter' for update"
+		pubRow := []any{
+			int32(accountID), accountName, "qp_alter", dbName, dbID, "", existingAccounts, "now",
+			nil, uint32(moAdminRoleID), uint32(rootID), "", false, uint8(pubsub.PublicationScopeQuery), rawDef,
+		}
+		baseBH.sql2result[forUpdateSQL] = &MysqlResultSet{Columns: make([]Column, len(pubRow)), Data: [][]any{pubRow}}
+		baseBH.sql2result[getSubsSql+fmt.Sprintf(" and pub_account_name = '%s' and pub_name = 'qp_alter'", accountName)] =
+			newMrsForPublicationColumns(nil, nil)
+
+		bh := &queryPubTestBackExec{backgroundExecTest: baseBH, ses: ses}
+		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
+		defer bhStub.Reset()
+		pubStub := gostub.StubFunc(&getPubInfo, pub, nil)
+		defer pubStub.Reset()
+		invalidateStub := gostub.StubFunc(&invalidatePublicationViewMetadata, nil)
+		defer invalidateStub.Reset()
+		dbLockStub := gostub.Stub(&lockPublicationDatabase, func(lockCtx context.Context, _ BackgroundExec, gotDB string, gotID uint64) (string, error) {
+			require.False(t, afterAdmission, "D-S must not be acquired after A-S")
+			gotAcc, accErr := defines.GetAccountId(lockCtx)
+			require.NoError(t, accErr)
+			require.Equal(t, accountID, gotAcc)
+			require.Equal(t, dbName, gotDB)
+			require.Equal(t, dbID, gotID)
+			events = append(events, fmt.Sprintf("D-S:%d:%s", gotAcc, gotDB))
+			return "", nil
+		})
+		defer dbLockStub.Reset()
+		tblLockStub := gostub.Stub(&lockQueryPublicationSourceRow, func(lockCtx context.Context, _ BackgroundExec, gotAcc uint32, gotDB, gotTbl string) error {
+			require.False(t, afterAdmission, "T-S must not be acquired after A-S")
+			ctxAcc, accErr := defines.GetAccountId(lockCtx)
+			require.NoError(t, accErr)
+			require.Equal(t, accountID, ctxAcc)
+			require.Equal(t, accountID, gotAcc)
+			require.Equal(t, dbName, gotDB)
+			events = append(events, fmt.Sprintf("T-S:%d:%s.%s", gotAcc, gotDB, gotTbl))
+			return nil
+		})
+		defer tblLockStub.Reset()
+		admitStub := gostub.Stub(&lockPublicationSchemaEvolution, func(context.Context, BackgroundExec) error {
+			events = append(events, "A-S:0:mo_pubs")
+			afterAdmission = true
+			if onAdmission != nil {
+				onAdmission(tables)
+			}
+			return nil
+		})
+		defer admitStub.Reset()
+
+		stmts, err := mysql.Parse(ctx, sqlStmt, 1)
+		require.NoError(t, err)
+		defer freeStatements(stmts)
+		err = doAlterPublication(ctx, ses, stmts[0].(*tree.AlterPublication))
+		return err, events, baseBH.executedSQLs
+	}
+
+	healthyTables := func(zPhysicalID uint64) map[string]*plan.TableDef {
+		return map[string]*plan.TableDef{
+			"z_orders":    makeQueryPubOrdinaryTableDef(dbID, 101, zPhysicalID, "z_orders", makeQueryPubIntCol("id", 0)),
+			"a_customers": makeQueryPubOrdinaryTableDef(dbID, 102, 102, "a_customers", makeQueryPubIntCol("id", 0), makeQueryPubIntCol("score", 1)),
+		}
+	}
+
+	t.Run("ordinary tenant ACCOUNT ADD obeys strict sorted lock order and allows prior compatible COPY", func(t *testing.T) {
+		// z_orders has PhysicalID 201 (prior compatible COPY) while LogicalID 101 & column seqnum 0 match.
+		err, events, _ := runAlter(t, 7, "tenant_pub", "reader_a", false,
+			"alter publication qp_alter account add reader_b", healthyTables(201), nil)
+		require.NoError(t, err)
+		wantPrefix := []string{
+			"R:mo_account",
+			"D-S:7:sales",
+			"T-S:7:sales.a_customers",
+			"T-S:7:sales.z_orders",
+			"A-S:0:mo_pubs",
+			"lock:mo_pubs",
+		}
+		require.Greater(t, len(events), len(wantPrefix))
+		require.Equal(t, wantPrefix, events[:len(wantPrefix)])
+		require.Equal(t, "write:mo_pubs", events[len(events)-1])
+	})
+
+	t.Run("sys ACCOUNT ALL validates and locks in strict order", func(t *testing.T) {
+		err, events, _ := runAlter(t, catalog.System_Account, sysAccountName, "tenant_pub,reader_a,reader_b", false,
+			"alter publication qp_alter account all", healthyTables(101), nil)
+		require.NoError(t, err)
+		wantPrefix := []string{
+			"R:mo_account",
+			"D-S:0:sales",
+			"T-S:0:sales.a_customers",
+			"T-S:0:sales.z_orders",
+			"A-S:0:mo_pubs",
+			"lock:mo_pubs",
+		}
+		require.Greater(t, len(events), len(wantPrefix))
+		require.Equal(t, wantPrefix, events[:len(wantPrefix)])
+		require.Equal(t, "write:mo_pubs", events[len(events)-1])
+	})
+
+	t.Run("ACCOUNT ADD post-barrier physical drift returns retryable error without backward lock", func(t *testing.T) {
+		err, events, sqls := runAlter(t, 7, "tenant_pub", "reader_a", false,
+			"alter publication qp_alter account add reader_b", healthyTables(101),
+			func(tables map[string]*plan.TableDef) {
+				tables["z_orders"] = makeQueryPubOrdinaryTableDef(dbID, 101, 301, "z_orders", makeQueryPubIntCol("id", 0))
+			})
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetryWithDefChanged), "got %v", err)
+		require.Equal(t, []string{
+			"R:mo_account",
+			"D-S:7:sales",
+			"T-S:7:sales.a_customers",
+			"T-S:7:sales.z_orders",
+			"A-S:0:mo_pubs",
+			"lock:mo_pubs",
+		}, events[:6])
+		for _, sql := range sqls {
+			require.NotContains(t, sql, "update mo_catalog.mo_pubs")
+		}
+	})
+
+	t.Run("ACCOUNT ADD rejects already dropped source without spinning retries", func(t *testing.T) {
+		tables := healthyTables(101)
+		delete(tables, "a_customers")
+		err, _, sqls := runAlter(t, 7, "tenant_pub", "reader_a", false,
+			"alter publication qp_alter account add reader_b", tables, nil)
+		require.ErrorContains(t, err, "query publication result qp_alter is unavailable")
+		for _, sql := range sqls {
+			require.NotContains(t, sql, "update mo_catalog.mo_pubs")
+		}
+	})
+
+	t.Run("pure revocation ACCOUNT DROP stays safe on broken and unavailable query publications", func(t *testing.T) {
+		for _, unavailable := range []bool{false, true} {
+			t.Run(fmt.Sprintf("unavailable=%v", unavailable), func(t *testing.T) {
+				err, events, _ := runAlter(t, 7, "tenant_pub", "reader_a,reader_b", unavailable,
+					"alter publication qp_alter account drop reader_b", map[string]*plan.TableDef{}, nil)
+				require.NoError(t, err)
+				require.Equal(t, []string{"R:mo_account", "A-S:0:mo_pubs", "lock:mo_pubs", "write:mo_pubs"}, events)
+			})
+		}
+	})
+
+	t.Run("comment-only ALTER stays safe on unavailable query publication", func(t *testing.T) {
+		err, events, _ := runAlter(t, 7, "tenant_pub", "reader_a", true,
+			"alter publication qp_alter comment 'updated'", map[string]*plan.TableDef{}, nil)
+		require.NoError(t, err)
+		require.Equal(t, []string{"R:mo_account", "A-S:0:mo_pubs", "lock:mo_pubs", "write:mo_pubs"}, events)
+	})
+}
+
+func TestQueryPublicationReplayLockOrderAndPostBarrierVerification(t *testing.T) {
+	const (
+		accountID    = uint32(7)
+		accountName  = "tenant_pub"
+		dbName       = "sales"
+		oldDBID      = uint64(42)
+		restoredDBID = uint64(84)
+		snapshotTS   = int64(500)
+	)
+	runReplay := func(t *testing.T, unavailable, mixedBatch bool, mutateOnAdmission func(map[string]*plan.TableDef)) (error, []string, []string) {
+		t.Helper()
+		ctrl := gomock.NewController(t)
+		historicalTables := map[string]*plan.TableDef{
+			"z_orders":    makeQueryPubOrdinaryTableDef(oldDBID, 101, 101, "z_orders", makeQueryPubIntCol("id", 0)),
+			"a_customers": makeQueryPubOrdinaryTableDef(oldDBID, 102, 102, "a_customers", makeQueryPubIntCol("id", 0), makeQueryPubIntCol("score", 1)),
+		}
+		restoredTables := map[string]*plan.TableDef{
+			"z_orders":    makeQueryPubOrdinaryTableDef(restoredDBID, 201, 201, "z_orders", makeQueryPubIntCol("id", 0)),
+			"a_customers": makeQueryPubOrdinaryTableDef(restoredDBID, 202, 202, "a_customers", makeQueryPubIntCol("id", 0), makeQueryPubIntCol("score", 1)),
+		}
+
+		def := &pubsub.QueryPublicationDefinition{
+			Version:               pubsub.QueryPublicationVersion,
+			ID:                    "71ab72d1-62c0-4a8e-9b29-1c209e2f0a51",
+			SQL:                   "select z.id, a.score from z_orders as z join a_customers as a on z.id = a.id",
+			LowerCaseTableNames:   1,
+			DivPrecisionIncrement: 4,
+			Unavailable:           unavailable,
+			Sources: []pubsub.QueryPublicationSource{
+				{
+					Name: "a_customers", LogicalID: 102, PhysicalID: 102,
+					Columns: []pubsub.QueryPublicationColumn{
+						{Name: "id", Sequence: 0, Type: plan.Type{Id: int32(types.T_int32), Width: 32}},
+						{Name: "score", Sequence: 1, Type: plan.Type{Id: int32(types.T_int32), Width: 32}},
+					},
+				},
+				{
+					Name: "z_orders", LogicalID: 101, PhysicalID: 101,
+					Columns: []pubsub.QueryPublicationColumn{{Name: "id", Sequence: 0, Type: plan.Type{Id: int32(types.T_int32), Width: 32}}},
+				},
+			},
+			Columns: []pubsub.QueryPublicationColumn{
+				{Name: "id", Type: plan.Type{Id: int32(types.T_int32), Width: 32}},
+				{Name: "score", Type: plan.Type{Id: int32(types.T_int32), Width: 32}},
+			},
+		}
+		rawDef, err := pubsub.MarshalQueryPublication(def)
+		require.NoError(t, err)
+
+		var events []string
+		afterAdmission := false
+
+		storage := mock_frontend.NewMockEngine(ctrl)
+		liveTxn := mock_frontend.NewMockTxnOperator(ctrl)
+		histTxn := mock_frontend.NewMockTxnOperator(ctrl)
+		liveTxn.EXPECT().Txn().Return(txn.TxnMeta{
+			ID:         []byte("restore-live"),
+			Mode:       txn.TxnMode_Pessimistic,
+			Isolation:  txn.TxnIsolation_RC,
+			SnapshotTS: timestamp.Timestamp{PhysicalTime: 1000},
+		}).AnyTimes()
+		liveTxn.EXPECT().CloneSnapshotOp(timestamp.Timestamp{PhysicalTime: snapshotTS}).Return(histTxn).AnyTimes()
+		histTxn.EXPECT().Txn().Return(txn.TxnMeta{
+			ID:         []byte("restore-hist"),
+			SnapshotTS: timestamp.Timestamp{PhysicalTime: snapshotTS},
+		}).AnyTimes()
+
+		makeDB := func(id uint64, tables func() map[string]*plan.TableDef, trackRebind bool) engine.Database {
+			db := mock_frontend.NewMockDatabase(ctrl)
+			db.EXPECT().IsSubscription(gomock.Any()).Return(false).AnyTimes()
+			db.EXPECT().GetDatabaseId(gomock.Any()).Return(strconv.FormatUint(id, 10)).AnyTimes()
+			db.EXPECT().Relation(gomock.Any(), gomock.Any(), nil).DoAndReturn(
+				func(ctx context.Context, relName string, _ any) (engine.Relation, error) {
+					if trackRebind && afterAdmission {
+						events = append(events, "rebind:"+relName)
+					}
+					td := tables()[relName]
+					if td == nil {
+						return nil, moerr.NewNoSuchTable(ctx, dbName, relName)
+					}
+					rel := mock_frontend.NewMockRelation(ctrl)
+					rel.EXPECT().GetTableID(gomock.Any()).Return(td.TblId).AnyTimes()
+					rel.EXPECT().GetTableDef(gomock.Any()).Return(td).AnyTimes()
+					return rel, nil
+				},
+			).AnyTimes()
+			return db
+		}
+		storage.EXPECT().Database(gomock.Any(), dbName, gomock.Any()).DoAndReturn(
+			func(_ context.Context, _ string, op TxnOperator) (engine.Database, error) {
+				if op == histTxn {
+					return makeDB(oldDBID, func() map[string]*plan.TableDef { return historicalTables }, false), nil
+				}
+				return makeDB(restoredDBID, func() map[string]*plan.TableDef { return restoredTables }, true), nil
+			},
+		).AnyTimes()
+
+		ses := newFeatureLimitTestSession(t)
+		ses.txnHandler = InitTxnHandler(ses.GetService(), storage, t.Context(), liveTxn)
+
+		ctx := trackQueryPublicationRestore(defines.AttachAccount(t.Context(), accountID, rootID, moAdminRoleID))
+		state := queryPublicationRestoreState(ctx)
+		state.recreated[queryPublicationRestoreTarget{source: accountID, target: accountID, db: dbName, table: "z_orders"}] = 201
+		state.recreated[queryPublicationRestoreTarget{source: accountID, target: accountID, db: dbName, table: "a_customers"}] = 202
+
+		baseBH := &backgroundExecTest{}
+		baseBH.init()
+		baseBH.beforeExec = func(sql string) {
+			switch {
+			case strings.HasPrefix(sql, "select account_id from mo_catalog.mo_account where account_id in"):
+				events = append(events, "R:mo_account")
+			case strings.HasPrefix(sql, "insert into mo_catalog.mo_pubs"):
+				events = append(events, "write:mo_pubs")
+			}
+		}
+		baseBH.sql2result[getAccountIdNamesSql] = newMrsForGetAllAccounts([][]interface{}{
+			{int64(accountID), accountName, "open", uint64(1), nil},
+			{int64(11), "reader_a", "open", uint64(1), nil},
+		})
+		mockPublicationTargetRows(baseBH, 11)
+		dbSQL, err := getSqlForGetDbIdAndType(ctx, dbName, true, uint64(accountID))
+		require.NoError(t, err)
+		baseBH.sql2result[dbSQL] = newMrsForRestoreStringRows([]string{"dat_id", "dat_type"}, [][]interface{}{{restoredDBID, ""}})
+		baseBH.sql2result["select 1 from mo_catalog.mo_columns where account_id = 0 and att_database = 'mo_catalog' and att_relname = 'mo_pubs' and attname = 'account_name'"] =
+			newMrsForRestoreStringRows([]string{"exists"}, [][]interface{}{{1}})
+		for _, name := range []string{"qp_replay", "qp_replay_table", "qp_replay_first"} {
+			baseBH.sql2result[getSubsSql+fmt.Sprintf(" and pub_account_name = '%s' and pub_name = '%s'", accountName, name)] =
+				newMrsForPublicationColumns(nil, nil)
+		}
+		bh := &queryPubTestBackExec{backgroundExecTest: baseBH, ses: ses}
+
+		dbLockStub := gostub.Stub(&lockPublicationDatabase, func(lockCtx context.Context, _ BackgroundExec, gotDB string, gotID uint64) (string, error) {
+			require.False(t, afterAdmission, "D-S must not be acquired after A-S")
+			gotAcc, accErr := defines.GetAccountId(lockCtx)
+			require.NoError(t, accErr)
+			require.Equal(t, accountID, gotAcc)
+			require.Equal(t, dbName, gotDB)
+			require.Equal(t, restoredDBID, gotID)
+			events = append(events, fmt.Sprintf("D-S:%d:%s", gotAcc, gotDB))
+			return "", nil
+		})
+		defer dbLockStub.Reset()
+		tblLockStub := gostub.Stub(&lockQueryPublicationSourceRow, func(lockCtx context.Context, _ BackgroundExec, gotAcc uint32, gotDB, gotTbl string) error {
+			require.False(t, afterAdmission, "T-S must not be acquired after A-S")
+			ctxAcc, accErr := defines.GetAccountId(lockCtx)
+			require.NoError(t, accErr)
+			require.Equal(t, accountID, ctxAcc)
+			require.Equal(t, accountID, gotAcc)
+			require.Equal(t, dbName, gotDB)
+			events = append(events, fmt.Sprintf("T-S:%d:%s.%s", gotAcc, gotDB, gotTbl))
+			return nil
+		})
+		defer tblLockStub.Reset()
+		admitStub := gostub.Stub(&lockPublicationSchemaEvolution, func(context.Context, BackgroundExec) error {
+			events = append(events, "A-S:0:mo_pubs")
+			afterAdmission = true
+			if mutateOnAdmission != nil {
+				mutateOnAdmission(restoredTables)
+			}
+			return nil
+		})
+		defer admitStub.Reset()
+
+		pub := &pubsub.PubInfo{
+			PubAccountId:    accountID,
+			PubAccountName:  accountName,
+			PubName:         "qp_replay",
+			DbName:          dbName,
+			DbId:            oldDBID,
+			SubAccountsStr:  "reader_a",
+			ScopeKind:       pubsub.PublicationScopeQuery,
+			ScopePersisted:  true,
+			QueryDefinition: string(rawDef),
+		}
+		var batch publicationReplayBatch
+		if mixedBatch {
+			tablePub := *pub
+			tablePub.PubName, tablePub.TablesStr = "qp_replay_table", pubsub.TableAll
+			tablePub.ScopeKind, tablePub.QueryDefinition = pubsub.PublicationScopeTables, ""
+			require.NoError(t, createPublicationFromRestoreInfo(ctx, bh, &tablePub, snapshotTS, nil, &batch))
+
+			firstQuery := *def
+			firstQuery.SQL = "select id from z_orders"
+			firstQuery.Sources, firstQuery.Columns = def.Sources[1:], def.Columns[:1]
+			firstRaw, err := pubsub.MarshalQueryPublication(&firstQuery)
+			require.NoError(t, err)
+			firstPub := *pub
+			firstPub.PubName, firstPub.QueryDefinition = "qp_replay_first", string(firstRaw)
+			require.NoError(t, createPublicationFromRestoreInfo(ctx, bh, &firstPub, snapshotTS, nil, &batch))
+		}
+		require.NoError(t, createPublicationFromRestoreInfo(ctx, bh, pub, snapshotTS, nil, &batch))
+		err = batch.write(ctx, bh)
+		return err, events, baseBH.executedSQLs
+	}
+
+	t.Run("active replay obeys strict sorted lock order", func(t *testing.T) {
+		err, events, _ := runReplay(t, false, false, nil)
+		require.NoError(t, err)
+		wantPrefix := []string{
+			"R:mo_account",
+			"D-S:7:sales",
+			"T-S:7:sales.a_customers",
+			"T-S:7:sales.z_orders",
+			"A-S:0:mo_pubs",
+		}
+		require.Greater(t, len(events), len(wantPrefix))
+		require.Equal(t, wantPrefix, events[:len(wantPrefix)])
+		require.Equal(t, "write:mo_pubs", events[len(events)-1])
+		require.Contains(t, events[len(wantPrefix):len(events)-1], "rebind:a_customers")
+		require.Contains(t, events[len(wantPrefix):len(events)-1], "rebind:z_orders")
+	})
+
+	t.Run("mixed publications lock all distinct sources before first admission", func(t *testing.T) {
+		err, events, _ := runReplay(t, false, true, nil)
+		require.NoError(t, err)
+		wantPrefix := []string{
+			"R:mo_account", "D-S:7:sales", // TABLE replay prepares before the queries.
+			"R:mo_account", "D-S:7:sales",
+			"R:mo_account", "D-S:7:sales",
+			"T-S:7:sales.a_customers", "T-S:7:sales.z_orders",
+			"A-S:0:mo_pubs", "write:mo_pubs",
+		}
+		require.Greater(t, len(events), len(wantPrefix))
+		require.Equal(t, wantPrefix, events[:len(wantPrefix)])
+		require.Equal(t, 3, strings.Count(strings.Join(events, ","), "write:mo_pubs"))
+	})
+
+	t.Run("post-barrier replaced source aborts without backward lock", func(t *testing.T) {
+		err, events, sqls := runReplay(t, false, false, func(tables map[string]*plan.TableDef) {
+			tables["z_orders"] = makeQueryPubOrdinaryTableDef(restoredDBID, 201, 999, "z_orders", makeQueryPubIntCol("id", 0))
+		})
+		require.ErrorContains(t, err, "restored query publication table was replaced")
+		require.Equal(t, []string{
+			"R:mo_account",
+			"D-S:7:sales",
+			"T-S:7:sales.a_customers",
+			"T-S:7:sales.z_orders",
+			"A-S:0:mo_pubs",
+		}, events[:5])
+		for _, sql := range sqls {
+			require.NotContains(t, sql, "insert into mo_catalog.mo_pubs")
+		}
+	})
+
+	t.Run("unavailable replay skips T-S and preserves R -> D-S -> A-S", func(t *testing.T) {
+		err, events, _ := runReplay(t, true, false, nil)
+		require.NoError(t, err)
+		require.Equal(t, []string{
+			"R:mo_account",
+			"D-S:7:sales",
+			"A-S:0:mo_pubs",
+			"write:mo_pubs",
+		}, events)
+	})
 }
