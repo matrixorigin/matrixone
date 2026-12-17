@@ -201,17 +201,49 @@ func checkUdaInitCondOf(ctx context.Context, ses *Session, opts *tree.AggregateO
 	return nil
 }
 
-// udaDependentsSQL reads the account's aggregates.
-const udaDependentsSQL = "select db, name, body from mo_catalog.mo_user_defined_function where language = 'aggregate';"
-
-// udaDependent is an aggregate that calls a UDF.
-type udaDependent struct {
-	db, name, role string
-	body           *plan2.UdaBody
+// newUdtfCatalogBody is the catalog body of a callback table function of
+// database db with the return_descriptor descriptor. It resolves the
+// functions as a call binds them, outside the catalog transaction, and pins
+// each UDF's signature.
+func newUdtfCatalogBody(ctx context.Context, ses *Session, db string, opts *tree.TableCallbacks, descriptor string) (string, error) {
+	args, _, cols, err := plan2.TableUdfSignature(ctx, descriptor)
+	if err != nil {
+		return "", err
+	}
+	body, err := plan2.NewUdtfBody(db, opts, args, cols)
+	if err != nil {
+		return "", err
+	}
+	if _, err = plan2.ResolveUdtf(ctx, ses.GetTxnCompileCtx(), body, args, cols); err != nil {
+		return "", err
+	}
+	encoded, err := plan2.EncodeUdtfBody(body)
+	if err != nil {
+		return "", err
+	}
+	if len(encoded) > types.MaxStringSize {
+		return "", moerr.NewInvalidInputNoCtxf("table function definition exceeds %d bytes", types.MaxStringSize)
+	}
+	return encoded, nil
 }
 
-// udaDependents lists the aggregates of the account that call the UDF
-// db.name of signature, the argument types its catalog row lists.
+// udaDependentsSQL reads the account's aggregates and callback table
+// functions, the routines that call functions by reference.
+const udaDependentsSQL = "select db, name, body, language from mo_catalog.mo_user_defined_function where language in ('aggregate', 'callback');"
+
+// udaDependent is an aggregate or a callback table function that calls a
+// UDF.
+type udaDependent struct {
+	db, name, role string
+	// kind is "aggregate" or "table function".
+	kind string
+	// want is what the UDF must return in its role; nil when unknown.
+	want []types.Type
+}
+
+// udaDependents lists the aggregates and callback table functions of the
+// account that call the UDF db.name of signature, the argument types its
+// catalog row lists.
 func udaDependents(ctx context.Context, bh BackgroundExec, db, name string, signature []string) ([]udaDependent, error) {
 	bh.ClearExecResultSet()
 	if err := bh.Exec(ctx, udaDependentsSQL); err != nil {
@@ -227,26 +259,36 @@ func udaDependents(ctx context.Context, bh BackgroundExec, db, name string, sign
 			continue
 		}
 		for i := uint64(0); i < rs.GetRowCount(); i++ {
-			aggDb, err := rs.GetString(ctx, i, 0)
-			if err != nil {
-				return nil, err
+			var cols [4]string
+			for c := range cols {
+				if cols[c], err = rs.GetString(ctx, i, uint64(c)); err != nil {
+					return nil, err
+				}
 			}
-			aggName, err := rs.GetString(ctx, i, 1)
-			if err != nil {
-				return nil, err
+			dep := udaDependent{db: cols[0], name: cols[1]}
+			var references func(func(string, *plan2.UdaFuncRef) bool)
+			var want func(role string) []types.Type
+			if plan2.IsCallbackTableUdf(cols[3]) {
+				body, err := plan2.DecodeUdtfBody(cols[2])
+				if err != nil {
+					// A routine this binary cannot read calls nothing it can drop.
+					continue
+				}
+				dep.kind, references, want = "table function", body.References, body.Returns
+			} else {
+				body, err := plan2.DecodeUdaBody(cols[2])
+				if err != nil {
+					continue
+				}
+				dep.kind, references, want = "aggregate", body.References, func(role string) []types.Type {
+					return udaReturns(body, role)
+				}
 			}
-			raw, err := rs.GetString(ctx, i, 2)
-			if err != nil {
-				return nil, err
-			}
-			body, err := plan2.DecodeUdaBody(raw)
-			if err != nil {
-				// An aggregate this binary cannot read calls nothing it can drop.
-				continue
-			}
-			body.References(func(role string, ref *plan2.UdaFuncRef) bool {
+			references(func(role string, ref *plan2.UdaFuncRef) bool {
 				if ref.Db == db && strings.EqualFold(ref.Name, name) && slices.Equal(ref.Signature, signature) {
-					out = append(out, udaDependent{db: aggDb, name: aggName, role: role, body: body})
+					d := dep
+					d.role, d.want = role, want(role)
+					out = append(out, d)
 				}
 				return true
 			})
@@ -255,46 +297,50 @@ func udaDependents(ctx context.Context, bh BackgroundExec, db, name string, sign
 	return out, nil
 }
 
-// checkUdaDependentsOnDrop refuses to drop a UDF an aggregate calls.
+// udaReturns is what the function of role in an aggregate returns: its
+// definition's state, or for a FINALFUNC the result; a moving one (MSFUNC
+// ...) the moving state. Nil when unknown.
+func udaReturns(body *plan2.UdaBody, role string) []types.Type {
+	if strings.HasSuffix(role, "FINALFUNC") {
+		if body.Result == nil {
+			return nil
+		}
+		return []types.Type{body.Result.Type()}
+	}
+	state := body
+	if strings.HasPrefix(role, "M") {
+		state = body.Moving
+	}
+	return state.StateTypes()
+}
+
+// checkUdaDependentsOnDrop refuses to drop a UDF an aggregate or a callback
+// table function calls.
 func checkUdaDependentsOnDrop(ctx context.Context, bh BackgroundExec, db, name string, signature []string) error {
 	deps, err := udaDependents(ctx, bh, db, name, signature)
 	if err != nil || len(deps) == 0 {
 		return err
 	}
-	return moerr.NewInvalidInputNoCtxf("function %s.%s is the %s of aggregate %s.%s; drop the aggregate first",
-		db, name, deps[0].role, deps[0].db, deps[0].name)
+	return moerr.NewInvalidInputNoCtxf("function %s.%s is the %s of %s %s.%s; drop the %s first",
+		db, name, deps[0].role, deps[0].kind, deps[0].db, deps[0].name, deps[0].kind)
 }
 
 // checkUdaDependentsOnReplace refuses a CREATE OR REPLACE FUNCTION that
-// changes what a function an aggregate calls returns: returns are the new
-// definition's return types.
+// changes what a function an aggregate or a callback table function calls
+// returns: returns are the new definition's return types.
 func checkUdaDependentsOnReplace(ctx context.Context, bh BackgroundExec, db, name string, signature []string, returns []types.Type) error {
 	deps, err := udaDependents(ctx, bh, db, name, signature)
 	if err != nil {
 		return err
 	}
 	for _, dep := range deps {
-		// A function returns its definition's state, or a FINALFUNC the
-		// result; a moving one (MSFUNC ...) the moving state.
-		state := dep.body
-		if strings.HasPrefix(dep.role, "M") {
-			state = dep.body.Moving
+		if dep.want == nil {
+			continue
 		}
-		want := state.StateTypes()
-		if strings.HasSuffix(dep.role, "FINALFUNC") {
-			if dep.body.Result == nil {
-				continue
-			}
-			want = []types.Type{dep.body.Result.Type()}
-		}
-		same := len(want) == len(returns)
-		for i := 0; same && i < len(want); i++ {
-			same = plan2.UdaSameType(returns[i], want[i])
-		}
-		if !same {
+		if len(dep.want) != len(returns) || !slices.EqualFunc(returns, dep.want, plan2.UdaSameType) {
 			return moerr.NewInvalidInputNoCtxf(
-				"function %s.%s is the %s of aggregate %s.%s; REPLACE cannot change what it returns",
-				db, name, dep.role, dep.db, dep.name)
+				"function %s.%s is the %s of %s %s.%s; REPLACE cannot change what it returns",
+				db, name, dep.role, dep.kind, dep.db, dep.name)
 		}
 	}
 	return nil

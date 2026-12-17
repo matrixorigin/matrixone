@@ -108,6 +108,8 @@ type container struct {
 	sortScratch            mosort.ByVectorsScratch
 	sortPartitionsMP       *mpool.MPool
 	sortDiffsMP            *mpool.MPool
+	sortRadixKeysMP        *mpool.MPool
+	sortRadixRowsMP        *mpool.MPool
 	appendScratch          *mpool.AccountedBuffer
 	growthParticipant      *process.ExecutionMemoryGrowthParticipant
 	recoveryCapacity       *process.ExecutionRecoveryCapacity
@@ -258,7 +260,9 @@ func (ctr *container) setAllocationAccount(account *mpool.AllocationAccount) err
 		len(ctr.sortExprExecutor) != 0 || cap(ctr.resultOrderList) != 0 ||
 		ctr.resultOrderMP != nil || cap(ctr.sortScratch.Partitions) != 0 ||
 		ctr.sortPartitionsMP != nil || cap(ctr.sortScratch.Diffs) != 0 ||
-		ctr.sortDiffsMP != nil {
+		ctr.sortDiffsMP != nil || cap(ctr.sortScratch.RadixKeys) != 0 ||
+		ctr.sortRadixKeysMP != nil || cap(ctr.sortScratch.RadixRows) != 0 ||
+		ctr.sortRadixRowsMP != nil {
 		return mpool.ErrAllocationAccountInvariant
 	}
 	recoveryCapacity := process.NewExecutionRecoveryCapacitySlot()
@@ -289,7 +293,9 @@ func (ctr *container) clearAllocationAccount(account *mpool.AllocationAccount) e
 		len(ctr.sortExprExecutor) != 0 || cap(ctr.resultOrderList) != 0 ||
 		ctr.resultOrderMP != nil || cap(ctr.sortScratch.Partitions) != 0 ||
 		ctr.sortPartitionsMP != nil || cap(ctr.sortScratch.Diffs) != 0 ||
-		ctr.sortDiffsMP != nil {
+		ctr.sortDiffsMP != nil || cap(ctr.sortScratch.RadixKeys) != 0 ||
+		ctr.sortRadixKeysMP != nil || cap(ctr.sortScratch.RadixRows) != 0 ||
+		ctr.sortRadixRowsMP != nil {
 		return mpool.ErrAllocationAccountInvariant
 	}
 	if err := ctr.clearRecoveryCapacity(account); err != nil {
@@ -374,6 +380,8 @@ func (ctr *container) clearRecoveryCapacity(
 	return nil
 }
 
+// growOrderSliceWithCapacityClass returns values resized to required, grown through
+// account when it is too small. On an error it returns values and owner unchanged.
 func growOrderSliceWithCapacityClass[T any](
 	values []T,
 	owner *mpool.MPool,
@@ -386,7 +394,7 @@ func growOrderSliceWithCapacityClass[T any](
 	if required < 0 || proc == nil ||
 		(account == nil && owner != nil) ||
 		(account != nil && (cap(values) == 0) != (owner == nil)) {
-		return nil, owner, mpool.ErrAllocationAccountInvalid
+		return values, owner, mpool.ErrAllocationAccountInvalid
 	}
 	if required <= cap(values) {
 		return values[:required], owner, nil
@@ -398,13 +406,13 @@ func growOrderSliceWithCapacityClass[T any](
 	var value T
 	elementSize := uint64(unsafe.Sizeof(value))
 	if elementSize == 0 || uint64(required) > uint64(math.MaxInt64)/elementSize {
-		return nil, owner, mpool.ErrAllocationAllocatorLimit
+		return values, owner, mpool.ErrAllocationAllocatorLimit
 	}
 	oldBytes := int64(uint64(cap(values)) * elementSize)
 	requiredBytes := int64(uint64(required) * elementSize)
 	nextBytes, ok := mpool.GrowCapacity(oldBytes, requiredBytes)
 	if !ok || nextBytes < requiredBytes {
-		return nil, owner, mpool.ErrAllocationAllocatorLimit
+		return values, owner, mpool.ErrAllocationAllocatorLimit
 	}
 	capacity := int((uint64(nextBytes) + elementSize - 1) / elementSize)
 	next, err := mpool.MakeSliceAccountedWithCapacityClass[T](
@@ -416,7 +424,7 @@ func growOrderSliceWithCapacityClass[T any](
 		capacityClass,
 	)
 	if err != nil {
-		return nil, owner, err
+		return values, owner, err
 	}
 	copy(next, values)
 	if cap(values) != 0 {
@@ -475,12 +483,20 @@ func (ctr *container) releaseSlices() {
 		if cap(ctr.sortScratch.Diffs) != 0 {
 			mpool.FreeSlice(ctr.sortDiffsMP, ctr.sortScratch.Diffs)
 		}
+		if cap(ctr.sortScratch.RadixKeys) != 0 {
+			mpool.FreeSlice(ctr.sortRadixKeysMP, ctr.sortScratch.RadixKeys)
+		}
+		if cap(ctr.sortScratch.RadixRows) != 0 {
+			mpool.FreeSlice(ctr.sortRadixRowsMP, ctr.sortScratch.RadixRows)
+		}
 	}
 	ctr.resultOrderList = nil
 	ctr.resultOrderMP = nil
 	ctr.sortScratch = mosort.ByVectorsScratch{}
 	ctr.sortPartitionsMP = nil
 	ctr.sortDiffsMP = nil
+	ctr.sortRadixKeysMP = nil
+	ctr.sortRadixRowsMP = nil
 }
 
 func (ctr *container) releaseAttempt() {

@@ -30,7 +30,7 @@ import (
 
 func udaDependentsResult(rows [][]interface{}) *MysqlResultSet {
 	mrs := &MysqlResultSet{}
-	for _, name := range []string{"db", "name", "body"} {
+	for _, name := range []string{"db", "name", "body", "language"} {
 		col := &MysqlColumn{}
 		col.SetName(name)
 		mrs.AddColumn(col)
@@ -55,13 +55,19 @@ func TestUdaDependents(t *testing.T) {
 		`"sfunc":{"db":"d","name":"mstep","arg_types":["double","bigint","double"]},` +
 		`"invfunc":{"db":"d","name":"unstep","arg_types":["double","bigint","double"]},` +
 		`"finalfunc":{"db":"e","name":"mfin","arg_types":["double","bigint"]}}}`
+	// A callback table function of (bigint, bigint) returning (n bigint).
+	series := `{"definition_schema_version":1,"stype":[{"oid":23},{"oid":23}],"columns":[{"oid":23}],` +
+		`"initfunc":{"db":"d","name":"sinit","arg_types":["bigint","bigint"]},` +
+		`"nextfunc":{"db":"d","name":"snext","arg_types":["bigint","bigint"]}}`
 	bh := &backgroundExecTest{}
 	bh.init()
 	bh.sql2result[udaDependentsSQL] = udaDependentsResult([][]interface{}{
-		{"d", "agg", step},
-		{"d", "mov", moving},
-		{"d", "old", noResult},
-		{"d", "broken", "{not json"},
+		{"d", "agg", step, "aggregate"},
+		{"d", "mov", moving, "aggregate"},
+		{"d", "old", noResult, "aggregate"},
+		{"d", "broken", "{not json", "aggregate"},
+		{"d", "series", series, "callback"},
+		{"d", "tbroken", "{not json", "callback"},
 	})
 
 	deps, err := udaDependents(ctx, bh, "d", "STEP", []string{"double", "bigint", "double"})
@@ -107,6 +113,21 @@ func TestUdaDependents(t *testing.T) {
 	require.NoError(t, checkUdaDependentsOnReplace(ctx, bh, "e", "mfin", fin, state[:1]))
 	err = checkUdaDependentsOnReplace(ctx, bh, "e", "mfin", fin, state[1:])
 	require.ErrorContains(t, err, "is the MFINALFUNC of aggregate d.mov")
+
+	// A callback table function's INITFUNC returns its state; its NEXTFUNC
+	// whether it yields a row, the row and the next state.
+	pair := []string{"bigint", "bigint"}
+	err = checkUdaDependentsOnDrop(ctx, bh, "d", "snext", pair)
+	require.ErrorContains(t, err, "is the NEXTFUNC of table function d.series; drop the table function first")
+	i64 := types.T_int64.ToType()
+	require.NoError(t, checkUdaDependentsOnReplace(ctx, bh, "d", "sinit", pair, []types.Type{i64, i64}))
+	err = checkUdaDependentsOnReplace(ctx, bh, "d", "sinit", pair, []types.Type{i64})
+	require.ErrorContains(t, err, "is the INITFUNC of table function d.series")
+	require.NoError(t, checkUdaDependentsOnReplace(ctx, bh, "d", "snext", pair,
+		[]types.Type{types.T_bool.ToType(), i64, i64, i64}))
+	err = checkUdaDependentsOnReplace(ctx, bh, "d", "snext", pair,
+		[]types.Type{types.T_bool.ToType(), types.T_int32.ToType(), i64, i64})
+	require.ErrorContains(t, err, "REPLACE cannot change what it returns")
 }
 
 func TestUdaCatalogHelpers(t *testing.T) {

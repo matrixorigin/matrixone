@@ -1333,7 +1333,7 @@ const restoredHeadPageFixtureQuery = `with head_page as (
 			canonical_input_descriptor, return_descriptor, signature_key_schema_version,
 			signature_fingerprint, language, security_type
 		from mo_catalog.mo_user_defined_function
-		where lower(language) in ("python", "sql", "starlark", "jq", "aggregate") order by function_id limit 128)
+		where lower(language) in ("python", "sql", "starlark", "jq", "aggregate", "callback") order by function_id limit 128)
 		select cast(f.function_id as char), cast(f.active_revision as char), cast(f.namespace_version as char),
 		cast(coalesce(r.revision, 0) as char), cast(coalesce(r.namespace_version, 0) as char),
 		f.canonical_input_descriptor, f.return_descriptor,
