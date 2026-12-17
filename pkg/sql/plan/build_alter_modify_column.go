@@ -32,6 +32,7 @@ func updateNewColumnInTableDef(
 	oCol *ColDef,
 	nColSpec *tree.ColumnTableDef,
 	nPos *tree.ColumnPosition,
+	alterCtx *AlterTableContext,
 ) error {
 	ctx := cctx.GetContext()
 
@@ -56,7 +57,7 @@ func updateNewColumnInTableDef(
 		return err
 	}
 
-	nCol, err := buildColumnAndConstraint(cctx, tableDef, oCol, nColSpec, nTy)
+	nCol, err := buildColumnAndConstraint(cctx, tableDef, oCol, nColSpec, nTy, alterCtx != nil)
 	if err != nil {
 		return err
 	}
@@ -70,8 +71,10 @@ func updateNewColumnInTableDef(
 		return err
 	}
 
+	if alterCtx != nil && oCol.ColId != UnKnownColId && nCol.GeneratedCol != nil {
+		alterCtx.replacedGenerated[oCol.ColId] = true
+	}
 	return nil
-
 }
 
 // ModifyColumn Can change a column definition but not its name.
@@ -81,6 +84,7 @@ func ModifyColumn(
 	cctx CompilerContext,
 	alterPlan *plan.AlterTable,
 	spec *tree.AlterTableModifyColumnClause,
+	alterCtx *AlterTableContext,
 ) error {
 	tableDef := alterPlan.CopyTableDef
 	nColSpec := spec.NewColumn
@@ -102,7 +106,7 @@ func ModifyColumn(
 		return err
 	}
 
-	err := updateNewColumnInTableDef(cctx, tableDef, oCol, nColSpec, nPos)
+	err := updateNewColumnInTableDef(cctx, tableDef, oCol, nColSpec, nPos, alterCtx)
 	if err != nil {
 		return err
 	}
@@ -132,13 +136,6 @@ func modifyColPosition(
 		tableDef.Cols = RemoveIf[*ColDef](tableDef.Cols, func(col *ColDef) bool {
 			return sqlcompat.EqualFold(col.Name, oCol.Name)
 		})
-		if oldPos >= 0 {
-			remapGeneratedColExprsAfterDrop(tableDef, oldPos)
-			// The replacement's expression was bound before removing the old slot.
-			if nCol.GeneratedCol != nil {
-				shiftColPosInExpr(nCol.GeneratedCol.Expr, oldPos+1, -1)
-			}
-		}
 
 		targetPos, err := findPositionRelativeColumn(ctx, tableDef.Cols, pos)
 		if err != nil {
@@ -148,7 +145,23 @@ func modifyColPosition(
 			tableDef.Cols[:targetPos],
 			append([]*ColDef{nCol}, tableDef.Cols[targetPos:]...)...,
 		)
-		remapGeneratedColExprsAfterInsert(tableDef, int32(targetPos))
+		// Moving a column preserves references to the moved slot, too.
+		for _, col := range tableDef.Cols {
+			if expr := col.GeneratedCol.GetExpr(); expr != nil {
+				remapSchemaExprColumns(expr, func(pos int32) (int32, bool) {
+					if pos == oldPos {
+						return int32(targetPos), true
+					}
+					if pos > oldPos {
+						pos--
+					}
+					if pos >= int32(targetPos) {
+						pos++
+					}
+					return pos, true
+				})
+			}
+		}
 	} else {
 		for i, col := range tableDef.Cols {
 			if sqlcompat.EqualFold(col.Name, oCol.Name) {

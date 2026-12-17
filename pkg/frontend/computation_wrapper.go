@@ -1084,7 +1084,7 @@ func initExecuteStmtParamWithResolverInSession(
 		if len(execPlan.Args) != numParams {
 			return nil, nil, nil, originSQL, false, moerr.NewInvalidInput(reqCtx, "Incorrect arguments to EXECUTE")
 		}
-		params, paramVals, paramIsBin, paramKinds, err := buildExecuteUserParams(cwft.proc, execPlan.Args)
+		params, paramVals, paramIsBin, paramKinds, err := buildExecuteUserParams(cwft.proc, execPlan.Args, executionSes.GetTxnCompileCtx().lookupSetUserVariable)
 		if err != nil {
 			return nil, nil, nil, originSQL, false, err
 		}
@@ -1261,6 +1261,7 @@ func preparedParamValues(proc *process.Process) ([]any, error) {
 func buildExecuteUserParams(
 	proc *process.Process,
 	args []*plan.Expr,
+	lookup func(string) (*UserDefinedVar, error),
 ) (
 	params *vector.Vector,
 	paramVals []any,
@@ -1278,32 +1279,21 @@ func buildExecuteUserParams(
 	paramIsBin = make([]bool, len(args))
 	paramKinds = make([]vector.PrepareParamKind, len(args))
 	for i, arg := range args {
-		exprImpl := arg.Expr.(*plan.Expr_V)
 		var param any
-		param, err = proc.GetResolveVariableFunc()(exprImpl.V.Name, exprImpl.V.System, exprImpl.V.Global)
+		var variable *UserDefinedVar
+		variable, err = lookup(arg.GetV().Name)
 		if err != nil {
 			return
 		}
-		resolveIsBin := proc.GetResolveVariableIsBinFunc()
-		if resolveIsBin != nil {
-			paramIsBin[i], err = resolveIsBin(exprImpl.V.Name, exprImpl.V.System, exprImpl.V.Global)
-			if err != nil {
-				return
-			}
-		}
-		resolveKind := proc.GetResolveVariablePrepareParamKindFunc()
-		if resolveKind != nil {
-			paramKinds[i], err = resolveKind(exprImpl.V.Name, exprImpl.V.System, exprImpl.V.Global)
-			if err != nil {
-				return
-			}
-			// SQL EXECUTE markers use their resolved string type, even when
-			// the supplying user variable is a binary string.
+		if variable != nil {
+			param = variable.Value
+			paramIsBin[i] = variable.Type.Oid == types.T_varbinary
+			paramKinds[i] = prepareParamKindFromType(variable.Type.Oid)
+			// Keep SQL EXECUTE's string parameter coercion and carry binary
+			// provenance separately for byte-oriented consumers.
 			if paramKinds[i] == vector.PrepareParamBinaryString {
 				paramKinds[i] = vector.PrepareParamNone
 			}
-		} else {
-			paramKinds[i] = prepareParamKindFromValue(param)
 		}
 		err = util.AppendAnyToStringVector(proc, param, params)
 		if err != nil {

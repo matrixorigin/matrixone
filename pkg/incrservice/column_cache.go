@@ -436,6 +436,11 @@ func (col *columnCache) preAllocateLocked(ctx context.Context, tableID uint64, c
 		})
 	col.Lock()
 	if err != nil {
+		if txnOp == nil && ctx.Err() != nil && errors.Is(err, context.Cause(ctx)) {
+			// Admission failed before any range could commit. Wake live
+			// waiters so one can submit again on its own context.
+			err = nil
+		}
 		col.applyAllocateLocked(0, 0, timestamp.Timestamp{}, err)
 	}
 	return attempt
@@ -512,6 +517,10 @@ func (col *columnCache) allocateLocked(
 	}
 	if err != nil {
 		from, to, allocateAt = 0, 0, timestamp.Timestamp{}
+		if txnOp == nil && ctx.Err() != nil && errors.Is(err, context.Cause(ctx)) {
+			col.applyAllocateLocked(0, 0, timestamp.Timestamp{}, nil)
+			return err
+		}
 	}
 	col.applyAllocateLocked(from, to, allocateAt, err)
 	if err == nil && ctx.Err() != nil {

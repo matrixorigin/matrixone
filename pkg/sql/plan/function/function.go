@@ -145,7 +145,10 @@ func IsSessionScalarBuiltin(name string, argCount int) bool {
 		(id == LAST_INSERT_ID && argCount != 0) {
 		return false
 	}
-	for index := range fn.Overloads {
+	for index, ov := range fn.Overloads {
+		if ov.retType == nil {
+			continue
+		}
 		if EvaluationCountMatters(encodeOverloadID(id, int32(index))) &&
 			!(id == UNIX_TIMESTAMP && argCount != 0) {
 			return false

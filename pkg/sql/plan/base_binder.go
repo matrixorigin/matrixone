@@ -4328,9 +4328,10 @@ func bindFuncExprImplByPlanExpr(ctx context.Context, name string, args []*Expr, 
 	case "unix_timestamp":
 		if len(args) == 1 {
 			if types.T(args[0].Typ.Id).IsMySQLString() {
-				if exprC := args[0].GetLit(); exprC != nil {
-					sval := exprC.Value.(*plan.Literal_Sval)
-					tp := judgeUnixTimestampReturnType(sval.Sval)
+				// The selector chooses the fresh string overload in the
+				// registry. Persisted plans already carry their overload ID.
+				if exprC := args[0].GetLit(); exprC != nil && !exprC.Isnull {
+					tp := judgeUnixTimestampReturnType(exprC.GetSval())
 					if tp == types.T_int64 {
 						args = append(args, makePlan2Int64ConstExprWithType(0))
 					} else {
@@ -4844,7 +4845,7 @@ func bindFuncExprImplByPlanExpr(ctx context.Context, name string, args []*Expr, 
 		Typ.CollationCoercibility = resultStringType.CollationCoercibility
 		Typ.CollationCoercibilitySet = true
 	}
-	return &Expr{
+	expr := &Expr{
 		Expr: &plan.Expr_F{
 			F: &plan.Function{
 				Func: getFunctionObjRef(funcID, name),
@@ -4852,7 +4853,15 @@ func bindFuncExprImplByPlanExpr(ctx context.Context, name string, args []*Expr, 
 			},
 		},
 		Typ: Typ,
-	}, nil
+	}
+	if name == "unix_timestamp" && len(args) == 1 && Typ.Id == int32(types.T_decimal128) && args[0].Typ.Scale < Typ.Scale {
+		// The saved overload produces microseconds at scale 6 on both
+		// branches. Keep SQL's declared TIMESTAMP precision on the result.
+		target := Typ
+		target.Scale = args[0].Typ.Scale
+		return makePlan2CastExpr(ctx, expr, target)
+	}
+	return expr, nil
 }
 
 // normalizeNonConstantTemporalComparisonArgs keeps both sides of equality and

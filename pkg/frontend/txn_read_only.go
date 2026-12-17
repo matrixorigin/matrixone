@@ -192,7 +192,7 @@ func sessionOnlySelectClause(clause *tree.SelectClause) bool {
 
 func sessionScalarExpr(expr tree.Expr) bool {
 	switch e := expr.(type) {
-	case nil, *tree.NumVal, *tree.StrVal, *tree.ParamExpr, *tree.UnresolvedName:
+	case nil, *tree.NumVal, *tree.StrVal, *tree.ParamExpr, *tree.UnresolvedName, *tree.TimeUnitExpr:
 		return true
 	case *tree.VarExpr:
 		return e.Expr == nil

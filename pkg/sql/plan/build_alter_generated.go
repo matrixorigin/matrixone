@@ -17,6 +17,7 @@ package plan
 import (
 	"context"
 	"reflect"
+	"slices"
 	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -48,13 +49,39 @@ func alterCopyColumnPositions(old, target *TableDef) func(int32) (int32, bool) {
 	}
 }
 
-func remapAlterCopyExpressions(cctx CompilerContext, old, target *TableDef, retained map[*plan.GeneratedCol]*plan.GeneratedCol) error {
+func deferAlterCopyGeneratedCol(ctx context.Context, def *tree.ColumnTableDef) (*plan.GeneratedCol, error) {
+	attr, err := generatedColumnDefinition(ctx, def)
+	if err != nil {
+		return nil, err
+	}
+	return &plan.GeneratedCol{IsStored: attr.Stored, OriginString: formatCheckConstraintExpr(attr.Expr)}, nil
+}
+
+func remapAlterCopyExpressions(cctx CompilerContext, old, target *TableDef, replaced map[uint64]bool) error {
 	ctx := cctx.GetContext()
 	position := alterCopyColumnPositions(old, target)
+	retained := make(map[uint64]*ColDef)
+	for _, col := range old.Cols {
+		if col.ColId != UnKnownColId && col.GeneratedCol.GetExpr() != nil {
+			retained[col.ColId] = col
+		}
+	}
+	isGenerated := make([]bool, len(target.Cols))
+	for i, col := range target.Cols {
+		isGenerated[i] = col.GeneratedCol != nil
+	}
+	// Generated outputs can only depend on earlier generated outputs.
+	// Resolve each definition before validating its dependents.
 	for _, col := range target.Cols {
-		if gen, ok := retained[col.GeneratedCol]; ok {
-			col.GeneratedCol = DeepCopyGeneratedCol(gen)
-			rebind := false
+		if col.GeneratedCol == nil {
+			continue
+		}
+		rebind := true
+		src := retained[col.ColId]
+		keepOrigin := src != nil && src.Seqnum == col.Seqnum && !replaced[col.ColId]
+		if keepOrigin {
+			col.GeneratedCol = DeepCopyGeneratedCol(src.GeneratedCol)
+			rebind = false
 			if !remapSchemaExprColumns(col.GeneratedCol.Expr, func(pos int32) (int32, bool) {
 				p, ok := position(pos)
 				if !ok {
@@ -65,14 +92,33 @@ func remapAlterCopyExpressions(cctx CompilerContext, old, target *TableDef, reta
 			}) {
 				return moerr.NewInvalidInputf(ctx, "generated column %q references a dropped column", col.Name)
 			}
-			if rebind {
-				// Rebind against the changed input type instead of retaining a stale overload.
-				rebound, err := rebindAlterCopyGeneratedCol(cctx, col, target.Cols)
-				if err != nil {
-					return err
-				}
-				col.GeneratedCol = rebound
+		}
+		if rebind {
+			rebound, err := rebindAlterCopyGeneratedCol(cctx, col, target.Cols)
+			if err != nil {
+				return err
 			}
+			if keepOrigin {
+				rebound.OriginString = src.GeneratedCol.OriginString
+			}
+			col.GeneratedCol = rebound
+		}
+	}
+	for i, col := range target.Cols {
+		if col.GeneratedCol == nil {
+			continue
+		}
+		if exprReferencesColumn(col.GeneratedCol.Expr, col.Name, target.Cols) {
+			return moerr.NewInvalidInputf(ctx, "generated column '%s' has a circular dependency", col.Name)
+		}
+		if err := validateNoForwardGenRef(ctx, col.GeneratedCol.Expr, i, target.Cols, isGenerated); err != nil {
+			if cycle := checkGeneratedColCycle(ctx, target, col.Name, col.GeneratedCol.Expr); cycle != nil {
+				return cycle
+			}
+			return err
+		}
+		if err := checkGeneratedExprReferences(ctx, col.GeneratedCol.Expr, col.Name, target.Cols, make(map[int32]bool)); err != nil {
+			return err
 		}
 	}
 	for _, check := range target.Checks {
@@ -84,7 +130,8 @@ func remapAlterCopyExpressions(cctx CompilerContext, old, target *TableDef, reta
 		}
 		var renamed map[string]string
 		rebind := false
-		if !remapSchemaExprColumns(check.Check, func(pos int32) (int32, bool) {
+		remapped := DeepCopyExpr(check.Check)
+		if !remapSchemaExprColumns(remapped, func(pos int32) (int32, bool) {
 			p, ok := position(pos)
 			if !ok {
 				return 0, false
@@ -105,6 +152,11 @@ func remapAlterCopyExpressions(cctx CompilerContext, old, target *TableDef, reta
 		}) {
 			return moerr.NewInvalidInputf(ctx, "CHECK constraint %q references a dropped column", check.Name)
 		}
+		if rebind || len(renamed) != 0 {
+			if err := verifyCheckSQLDependencies(ctx, old, check); err != nil {
+				return err
+			}
+		}
 		if len(renamed) != 0 {
 			sql, err := renameCheckSQL(ctx, check, renamed)
 			if err != nil {
@@ -115,6 +167,8 @@ func remapAlterCopyExpressions(cctx CompilerContext, old, target *TableDef, reta
 		if rebind {
 			// The CREATE binder will resolve changed types using the rewritten names.
 			check.Check = nil
+		} else {
+			check.Check = remapped
 		}
 	}
 	return nil
@@ -148,12 +202,30 @@ func rebindAlterCopyGeneratedCol(cctx CompilerContext, col *ColDef, cols []*ColD
 			},
 		},
 	}
-	rebound, err := buildGeneratedExpr(def, col.Typ, cols, cctx.GetProcess())
+	return buildGeneratedExpr(def, col.Typ, cols, cctx.GetProcess())
+}
+
+// A rebind may use fresh overloads, but every reference must still name
+// the same catalog column as the persisted expression in the original schema.
+func verifyCheckSQLDependencies(ctx context.Context, table *TableDef, check *plan.CheckDef) error {
+	rebound, err := bindCheckConstraintSQL(ctx, table, check.OriginSql, -1)
 	if err != nil {
-		return nil, err
+		return moerr.NewInvalidInputf(ctx, "cannot resolve stored SQL for CHECK constraint %q: %v", check.Name, err)
 	}
-	rebound.OriginString = col.GeneratedCol.OriginString
-	return rebound, nil
+	positions := func(expr *Expr) ([]int32, bool) {
+		var refs []int32
+		valid := remapSchemaExprColumns(DeepCopyExpr(expr), func(pos int32) (int32, bool) {
+			refs = append(refs, pos)
+			return pos, pos >= 0 && int(pos) < len(table.Cols)
+		})
+		return refs, valid
+	}
+	boundRefs, boundOK := positions(check.Check)
+	sqlRefs, sqlOK := positions(rebound)
+	if !boundOK || !sqlOK || !slices.Equal(boundRefs, sqlRefs) {
+		return moerr.NewInvalidInputf(ctx, "stored SQL disagrees with bound columns for CHECK constraint %q", check.Name)
+	}
+	return nil
 }
 
 func renameCheckSQL(ctx context.Context, check *plan.CheckDef, renamed map[string]string) (string, error) {
@@ -285,7 +357,7 @@ func alterCopyPreservedGeneratedColumns(old, target *TableDef, alterCtx *AlterTa
 		// An ordinary destination reads the materialized source value. Only a
 		// generated destination depends on the expression and its inputs.
 		if gen := dst.GeneratedCol; gen != nil {
-			if src.GeneratedCol == nil || src.GeneratedCol.IsStored != gen.IsStored ||
+			if alterCtx.replacedGenerated[src.ColId] || src.GeneratedCol == nil || src.GeneratedCol.IsStored != gen.IsStored ||
 				src.GeneratedCol.OriginString != gen.OriginString || !expressionUnchanged(src.GeneratedCol.Expr) {
 				return false
 			}

@@ -225,8 +225,12 @@ desc t20;
 create table t21 (a int, b int, c int generated always as (a + b) stored);
 -- Should fail: column 'a' is referenced by generated column 'c' (name change)
 alter table t21 change column a a2 int;
--- Should fail: changing the type would invalidate the bound expression for 'c'
+insert into t21(a,b) values(1,2);
+select c from t21 order by a;
+-- The width change rebinds the expression against the new type.
 alter table t21 change column a a bigint;
+insert into t21(a,b) values(3,4);
+select c from t21 order by a;
 desc t21;
 
 -- ============================================================

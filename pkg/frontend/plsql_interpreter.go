@@ -183,10 +183,18 @@ func (interpreter *Interpreter) executeSQL(stmt tree.Statement) (SpStatus, error
 	interpreter.bh.ClearExecResultSet()
 	interpreter.ctx = interpreter.storedProcedureContext()
 	var err error
-	if _, ok := stmt.(*tree.PrepareString); ok && interpreter.procedure != nil {
-		// The embedded SQL is raw text, not a formatted procedure AST.
+	switch stmt.(type) {
+	case *tree.Do, *tree.SetVar:
+		// Preserve the assignment namespaces from the procedure AST.
 		err = interpreter.bh.ExecStmt(interpreter.ctx, stmt)
-	} else {
+	case *tree.PrepareString:
+		if interpreter.procedure != nil {
+			// The embedded SQL retains the procedure parser mode.
+			err = interpreter.bh.ExecStmt(interpreter.ctx, stmt)
+		} else {
+			err = interpreter.execFormattedSQL(interpreter.GetStatementString(stmt))
+		}
+	default:
 		err = interpreter.execFormattedSQL(interpreter.GetStatementString(stmt))
 	}
 	if err != nil {
@@ -690,57 +698,45 @@ func (interpreter *Interpreter) interpret(stmt tree.Statement) (SpStatus, error)
 				return SpNotOk, moerr.NewCantExecuteInReadOnlyTransaction(interpreter.ctx)
 			}
 		}
-		for _, assign := range st.Assignments {
-			name := assign.Name
-
-			if assign.ExplicitSession && assign.IsTransactionReadOnly() {
-				if client, ok := interpreter.ses.(*Session); ok {
-					var value any
-					var err error
-					if _, useDefault := assign.Value.(*tree.DefaultVal); useDefault {
-						value, err = client.sessionSysVarDefault(interpreter.ctx, name)
-					} else {
-						value, err = interpreter.GetSimpleExprValueWithSpVar(assign.Value)
-					}
-					if err != nil {
-						return SpNotOk, err
-					}
-					if err := setSystemVariable(client, &ExecCtx{reqCtx: interpreter.ctx}, name, value, false); err != nil {
-						return SpNotOk, err
-					}
-					client.hasUnreplayableSessionSet.Store(true)
-					continue
-				}
-			}
-
-			if !assign.System {
-				value, err := interpreter.GetSimpleExprValueWithSpVar(assign.Value)
-				if err != nil {
-					return SpNotOk, err
-				}
-				setSQL := "set @" + name + " = " + interpreter.GetExprString(assign.Value)
-				if err = interpreter.ses.SetUserDefinedVar(name, value, setSQL); err != nil {
-					return SpNotOk, err
-				}
-				interpreter.setAffectedRows(0)
-			} else {
-				// custom defined variable
-				declaredType, ok := interpreter.GetSpVarType(name)
-				if !ok {
-					return SpNotOk, moerr.NewNotSupported(interpreter.ctx, fmt.Sprintf("variable %s has to be declared using DECLARE.", name))
-				}
-				// get updated value
-				value, err := interpreter.evaluateStoredProcedureExpr(assign.Value, &declaredType)
-				if err != nil {
-					return SpNotOk, err
-				}
-
-				// update local value
-				err = interpreter.SetSpVar(name, value)
-				if err != nil {
+		if setsNextTransactionReadOnly(st) {
+			if client := upstreamUserSession(interpreter.ses); client != nil {
+				if err := client.GetTxnHandler().checkNextTransactionAccessMode(interpreter.ctx); err != nil {
 					return SpNotOk, err
 				}
 			}
+			if back, ok := interpreter.bh.(*backExec); ok {
+				if err := back.backSes.GetTxnHandler().checkNextTransactionAccessMode(interpreter.ctx); err != nil {
+					return SpNotOk, err
+				}
+			}
+		}
+		// Bare assignments are procedure-local. Execute contiguous SQL
+		// assignments together so the session SET handler keeps their ordering.
+		first := 0
+		for i, assign := range st.Assignments {
+			if !assign.System || assign.SetNames || assign.ExplicitSession || assign.TxnScope != tree.TransactionScopeSession {
+				continue
+			}
+			if first < i {
+				if status, err := interpreter.executeSQL(tree.NewSetVar(st.Assignments[first:i])); err != nil {
+					return status, err
+				}
+			}
+			first = i + 1
+			declaredType, ok := interpreter.GetSpVarType(assign.Name)
+			if !ok {
+				return SpNotOk, moerr.NewNotSupportedf(interpreter.ctx, "variable %s has to be declared using DECLARE.", assign.Name)
+			}
+			value, err := interpreter.evaluateStoredProcedureExpr(assign.Value, &declaredType)
+			if err != nil {
+				return SpNotOk, err
+			}
+			if err := interpreter.SetSpVar(assign.Name, value); err != nil {
+				return SpNotOk, err
+			}
+		}
+		if first < len(st.Assignments) {
+			return interpreter.executeSQL(tree.NewSetVar(st.Assignments[first:]))
 		}
 	default: // normal sql. Since we don't support SELECT INTO for now, we don't have to worry about updating variables
 		if !isDiagnosticsStatement(stmt) {

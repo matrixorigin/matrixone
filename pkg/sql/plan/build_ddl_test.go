@@ -2315,6 +2315,7 @@ func TestReconstructionKeepsBoundSchemaExpressions(t *testing.T) {
 		{clause: "drop column n, drop column v, add column v varchar(10), add column n bigint generated always as (cast(v as signed)) stored", wantErr: `CHECK constraint "c_chk" references a dropped column`},
 		{clause: "drop column n, modify column v varchar(20), add column n bigint generated always as (cast(v as signed)) stored", dateCol: "dt", intCol: "n", newInt: true, newCheck: true},
 		{clause: "change column d d bigint", dateCol: "dt", intCol: "n", newDate: true, newDateCheck: true},
+		{clause: "rename column dt to stamp, change column d d bigint", dateCol: "stamp", intCol: "n", newDate: true, newDateCheck: true},
 		{clause: "modify column n bigint generated always as (cast(concat(v, '') as signed)) stored first", dateCol: "dt", intCol: "n", newInt: true},
 		{clause: "change column dt renamed datetime(6) generated always as (from_unixtime(d+0e0)) stored first", dateCol: "renamed", intCol: "n", newDate: true},
 	} {

@@ -87,6 +87,53 @@ func TestTxnReadOnlyAssignmentSQL(t *testing.T) {
 			require.Equal(t, want, unqualified)
 			require.Equal(t, want, session)
 		}
+		run("nested CALL transaction assignment namespaces", func(t *testing.T, exec func(string) error, conn *sql.Conn) {
+			require.NoError(t, exec("set session transaction_read_only=0, @local_seen=0"))
+			require.NoError(t, exec("create procedure p_inner() 'begin declare transaction_read_only int default 7; set transaction_read_only=8; set @@session.transaction_read_only=1; set @local_seen=transaction_read_only; insert into t values (31); end'"))
+			require.NoError(t, exec("create procedure p_outer() 'begin call p_inner(); end'"))
+			require.NoError(t, exec("call p_outer()"))
+			checkDefaults(t, conn, 1)
+			var seen int
+			require.NoError(t, conn.QueryRowContext(ctx, "select @local_seen").Scan(&seen))
+			require.Equal(t, 8, seen)
+			mysqlError(t, exec("insert into t values (32)"), 1792, "25006")
+			require.NoError(t, exec("set session transaction_read_only=0"))
+			require.NoError(t, exec("drop procedure p_inner"))
+			require.NoError(t, exec("create procedure p_inner() 'begin declare transaction_read_only int default 7; set @local_seen=99, @@transaction_read_only=1; end'"))
+			require.NoError(t, exec("begin"))
+			mysqlError(t, exec("call p_outer()"), 1568, "25001")
+			require.NoError(t, exec("rollback"))
+			checkDefaults(t, conn, 0)
+			require.NoError(t, conn.QueryRowContext(ctx, "select @local_seen").Scan(&seen))
+			require.Equal(t, 8, seen)
+		})
+		run("CALL DO and prepared SET retain explicit USING values", func(t *testing.T, exec func(string) error, conn *sql.Conn) {
+			require.NoError(t, exec("create procedure d() 'begin do @seen := 1; end'"))
+			require.NoError(t, exec("call d()"))
+			var seen int
+			require.NoError(t, conn.QueryRowContext(ctx, "select @seen").Scan(&seen))
+			require.Equal(t, 1, seen)
+			require.NoError(t, exec("create table procedure_args(n int, b varbinary(8))"))
+			require.NoError(t, exec("set @arg=42, @bytes=_binary X'00FF', @seen=0"))
+			require.NoError(t, exec("create procedure bind_args() 'begin declare arg varchar(5) default ''local''; declare bytes int default 7; prepare d_arg from ''do @seen := ?''; execute d_arg using @arg; deallocate prepare d_arg; prepare s_arg from ''set @seen_bytes = ?''; execute s_arg using @bytes; deallocate prepare s_arg; prepare ins from ''insert into procedure_args values(?, ?)''; execute ins using @arg, @bytes; deallocate prepare ins; end'"))
+			require.NoError(t, exec("call bind_args()"))
+			var binary string
+			require.NoError(t, conn.QueryRowContext(ctx, "select @seen, hex(@seen_bytes)").Scan(&seen, &binary))
+			require.Equal(t, 42, seen)
+			require.Equal(t, "00FF", binary)
+			require.NoError(t, conn.QueryRowContext(ctx, "select n, hex(b) from procedure_args").Scan(&seen, &binary))
+			require.Equal(t, 42, seen)
+			require.Equal(t, "00FF", binary)
+
+			require.NoError(t, exec("create sequence call_do_seq start with 10"))
+			require.NoError(t, exec("create procedure do_next() 'begin do nextval(''call_do_seq''); end'"))
+			require.NoError(t, exec("start transaction read only"))
+			mysqlError(t, exec("call do_next()"), 1792, "25006")
+			require.NoError(t, exec("rollback"))
+			require.NoError(t, conn.QueryRowContext(ctx, "select nextval('call_do_seq')").Scan(&seen))
+			require.Equal(t, 10, seen)
+		})
+
 		run("read-only transaction blocks sequence mutations", func(t *testing.T, exec func(string) error, conn *sql.Conn) {
 			require.NoError(t, exec("create sequence s start with 1"))
 			assertNextValue := func(want int) {
@@ -221,7 +268,7 @@ func TestTxnReadOnlyAssignmentSQL(t *testing.T) {
 			require.NoError(t, exec("set session transaction_read_only = 1"))
 			require.NoError(t, exec("rollback"))
 			var rows int
-			require.NoError(t, conn.QueryRowContext(ctx, "select count(*) from t").Scan(&rows))
+			require.NoError(t, conn.QueryRowContext(ctx, "select count(*) from t where id=20").Scan(&rows))
 			require.Zero(t, rows)
 			mysqlError(t, exec("insert into t values (20)"), 1792, "25006")
 		})
@@ -502,6 +549,61 @@ func TestReconstructionPreservesLegacyExpressionsSQL(t *testing.T) {
 			require.Equal(t, []string{"1970-01-01 00:00:02.000000", "1970-01-01 00:00:10.000000"}, got)
 		})
 
+		t.Run("INPLACE CHECK rename survives COPY retype", func(t *testing.T) {
+			for _, table := range []string{"empty_check", "populated_check"} {
+				exec("create table " + table + "(a int, constraint ck check(a>0))")
+				if table == "populated_check" {
+					exec("insert into " + table + " values(3)")
+				}
+				exec("alter table " + table + " algorithm=inplace, rename column a to b")
+				var name, ddl string
+				require.NoError(t, conn.QueryRowContext(ctx, "show create table "+table).Scan(&name, &ddl))
+				require.Contains(t, ddl, "CHECK (`b` > 0)")
+				exec("alter table " + table + " algorithm=copy, change column b b bigint, add column a int")
+				_, err := conn.ExecContext(ctx, "insert into "+table+"(b,a) values(-1,1)")
+				var myErr *mysql.MySQLError
+				require.ErrorAs(t, err, &myErr)
+				require.EqualValues(t, 3819, myErr.Number)
+				exec("insert into " + table + "(b,a) values(1,-1)")
+				if table == "populated_check" {
+					var count int
+					require.NoError(t, conn.QueryRowContext(ctx, "select count(*) from "+table+" where b=3").Scan(&count))
+					require.Equal(t, 1, count)
+				}
+			}
+		})
+		for _, tc := range []struct {
+			name, columns string
+			alter         [2]string
+			query, want   string
+		}{
+			{"generated_rename", "a int,b int,g int generated always as (a+1) stored",
+				[2]string{"rename column g to h", "change column a a int after b"}, "select group_concat(h order by a) from ", "8,9"},
+			{"generated_add", "a int,b int",
+				[2]string{"add column g int generated always as (a+1) stored", "change column a a int after b"}, "select group_concat(k order by a) from ", "9,10"},
+			{"generated_chain", "a int,b int,g int generated always as (a+1) stored,k int generated always as (g+1) stored",
+				[2]string{"change column g g int generated always as (a+2) stored", "change column a a int after b"}, "select group_concat(k order by a) from ", "10,11"},
+			{"generated_retype", "a double,b int,dt datetime(6) generated always as (from_unixtime(a)) stored",
+				[2]string{"rename column dt to stamp", "change column a a bigint"}, "select group_concat(stamp order by a) from ", "1970-01-01 00:00:07,1970-01-01 00:00:08"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				for i := range tc.alter {
+					table := fmt.Sprintf("%s_%d", tc.name, i)
+					exec("create table " + table + "(" + tc.columns + ")")
+					exec("insert into " + table + "(a,b) values(7,99)")
+					options := tc.alter[i] + ", " + tc.alter[1-i]
+					if tc.name == "generated_add" {
+						options += ", add column k int generated always as (g+1) stored"
+					}
+					exec("alter table " + table + " algorithm=copy, " + options)
+					exec("insert into " + table + "(a,b) values(8,199)")
+					var got string
+					require.NoError(t, conn.QueryRowContext(ctx, tc.query+table).Scan(&got))
+					require.Equal(t, tc.want, got)
+				}
+			})
+		}
+
 		t.Run("UNIX_TIMESTAMP agrees across SQL parameter paths", func(t *testing.T) {
 			const preEpoch = "1969-12-31 23:59:59"
 			exec("set @epoch_probe='" + preEpoch + "'")
@@ -553,6 +655,62 @@ func TestReconstructionPreservesLegacyExpressionsSQL(t *testing.T) {
 		cn, err := cluster.GetCNService(0)
 		require.NoError(t, err)
 		internal := cn.RawService().(cnservice.Service).GetSQLExecutor()
+		t.Run("released UNIX_TIMESTAMP DEFAULT overloads", func(t *testing.T) {
+			const preEpoch = "1969-12-31 23:59:59"
+			const epoch = "1970-01-01 00:00:00.000000"
+			const stmt = "create table %s (id int primary key, " +
+				"ts bigint default (unix_timestamp(cast('" + preEpoch + "' as timestamp))), " +
+				"whole bigint default (unix_timestamp('" + preEpoch + "')), " +
+				"fraction decimal(38,6) default (unix_timestamp('" + epoch + "')))"
+			tsType := plan.Type{Id: int32(types.T_timestamp)}
+			decimal := plan.Type{Id: int32(types.T_decimal128), Width: 38, Scale: 6}
+			ts := &plan.Expr{Typ: tsType, Expr: &plan.Expr_Lit{Lit: &plan.Literal{
+				Value: &plan.Literal_Timestampval{Timestampval: int64(types.UnixToTimestamp(-1))},
+			}}}
+			preEpochText := sqlplan.MakePlan2StringConstExprWithType(preEpoch)
+			epochText := sqlplan.MakePlan2StringConstExprWithType(epoch)
+			intSelector := &plan.Expr{Typ: signed, Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_I64Val{}}}}
+			decimalSelector := &plan.Expr{Typ: decimal, Expr: &plan.Expr_Lit{Lit: &plan.Literal{Isnull: true}}}
+			// Install the released physical plans so INSERT has to execute the
+			// catalog IDs without using the fresh binder.
+			defaults := map[string]*plan.Default{
+				"ts": {NullAbility: true, OriginString: "unix_timestamp(cast('" + preEpoch + "' as timestamp))",
+					Expr: call("unix_timestamp", function.UNIX_TIMESTAMP, 1, signed, ts)},
+				"whole": {NullAbility: true, OriginString: "unix_timestamp('" + preEpoch + "')",
+					Expr: call("unix_timestamp", function.UNIX_TIMESTAMP, 2, signed, preEpochText, intSelector)},
+				"fraction": {NullAbility: true, OriginString: "unix_timestamp('" + epoch + "')",
+					Expr: call("unix_timestamp", function.UNIX_TIMESTAMP, 3, decimal, epochText, decimalSelector)},
+			}
+			res, err := internal.Exec(defines.AttachAccountId(ctx, 0), fmt.Sprintf(stmt, "old_unix"),
+				executor.Options{}.WithDatabase(database).WithWaitCommittedLogApplied().
+					WithStatementOption(executor.StatementOption{}.WithInheritedDefaults(defaults)))
+			require.NoError(t, err)
+			res.Close()
+			check := func(table string, id int, valid bool) {
+				t.Helper()
+				exec(fmt.Sprintf("insert into %s(id) values(%d)", table, id))
+				var ts, whole sql.NullInt64
+				var fraction sql.NullString
+				require.NoError(t, conn.QueryRowContext(ctx, "select ts,whole,fraction from "+table+" where id=?", id).Scan(&ts, &whole, &fraction))
+				require.Equal(t, sql.NullInt64{Valid: valid}, ts)
+				require.Equal(t, sql.NullInt64{Valid: valid}, whole)
+				if valid {
+					require.Equal(t, sql.NullString{Valid: true, String: "0.000000"}, fraction)
+				} else {
+					require.False(t, fraction.Valid)
+				}
+			}
+			check("old_unix", 1, false)
+			exec("create table like_unix like old_unix")
+			check("like_unix", 1, false)
+			exec("alter table old_unix algorithm=copy, add column pad int")
+			check("old_unix", 2, false)
+			exec("truncate table old_unix")
+			check("old_unix", 3, false)
+			exec(fmt.Sprintf(stmt, "fresh_unix"))
+			check("fresh_unix", 1, true)
+		})
+
 		createBoundTable := func(name, partition string) {
 			t.Helper()
 			res, err := internal.Exec(defines.AttachAccountId(ctx, 0), "create table "+name+"(pad int, d double, v varchar(10), "+

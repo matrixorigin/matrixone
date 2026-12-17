@@ -613,7 +613,7 @@ func roleRuleMetadataFilterSupported(where *tree.Where, like *tree.ComparisonExp
 
 // applyRoleRulesToSetExpression covers the SELECT synthesized by SET, which
 // enters planning with an AST in place of materialized SQL.
-func applyRoleRulesToSetExpression(execCtx *ExecCtx, ses *Session, stmt *tree.Select, expr tree.Expr, preparedExpression bool) error {
+func applyRoleRulesToSetExpression(execCtx *ExecCtx, ses FeSession, stmt *tree.Select, expr tree.Expr, preparedExpression bool) error {
 	switch expr.(type) {
 	case *tree.NumVal, *tree.DefaultVal:
 		// Literals also allow SQL mode recovery when a rule cannot be parsed.
@@ -624,6 +624,15 @@ func applyRoleRulesToSetExpression(execCtx *ExecCtx, ses *Session, stmt *tree.Se
 		cache = execCtx.prepareStmt.roleRules
 	} else if execCtx.input != nil && execCtx.input.rewritePolicy != nil {
 		cache = execCtx.input.rewritePolicy.roleRules
+	}
+	if cache == nil && !preparedExpression && ses.IsBackgroundSession() {
+		if owner := upstreamUserSession(ses); owner != nil {
+			var err error
+			cache, err = captureRoleRuleCache(execCtx.reqCtx, owner)
+			if err != nil {
+				return err
+			}
+		}
 	}
 	if cache == nil || len(cache.first) == 0 {
 		return nil

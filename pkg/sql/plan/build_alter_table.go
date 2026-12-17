@@ -229,12 +229,6 @@ func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext) (*Plan, er
 		return nil, err
 	}
 	alterTableCtx := initAlterTableContext(tableDef, copyTableDef, schemaName)
-	retainedGenerated := make(map[*plan.GeneratedCol]*plan.GeneratedCol)
-	for i, col := range copyTableDef.Cols {
-		if col.GeneratedCol.GetExpr() != nil {
-			retainedGenerated[col.GeneratedCol] = tableDef.Cols[i].GeneratedCol
-		}
-	}
 
 	// 3. check alter_option list
 	// set name for anonymous foreign key.
@@ -286,7 +280,7 @@ func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext) (*Plan, er
 		case *tree.AlterAddCol:
 			err = AddColumn(cctx, alterTablePlan, option, alterTableCtx)
 		case *tree.AlterTableModifyColumnClause:
-			err = ModifyColumn(cctx, alterTablePlan, option)
+			err = ModifyColumn(cctx, alterTablePlan, option, alterTableCtx)
 		case *tree.AlterTableChangeColumnClause:
 			err = ChangeColumn(cctx, alterTablePlan, option, alterTableCtx)
 		case *tree.AlterTableRenameColumnClause:
@@ -316,7 +310,7 @@ func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext) (*Plan, er
 		copyTableDef.AutoIncrOffset = autoIncrement.GetAlterAutoIncrement().NewOffset
 		alterTablePlan.Actions = append(alterTablePlan.Actions, autoIncrement)
 	}
-	if err := remapAlterCopyExpressions(cctx, tableDef, copyTableDef, retainedGenerated); err != nil {
+	if err := remapAlterCopyExpressions(cctx, tableDef, copyTableDef, alterTableCtx.replacedGenerated); err != nil {
 		return nil, err
 	}
 	preservedGenerated := alterCopyPreservedGeneratedColumns(tableDef, copyTableDef, alterTableCtx)
@@ -444,8 +438,9 @@ type AlterTableContext struct {
 	originTableName string
 	copyTableName   string
 	// key oldColId -> new ColDef
-	changColDefMap map[uint64]*ColDef
-	UpdateSqls     []string
+	changColDefMap    map[uint64]*ColDef
+	replacedGenerated map[uint64]bool
+	UpdateSqls        []string
 }
 
 func (ctx *AlterTableContext) renameColumnSource(oldName, newName string) {
@@ -488,11 +483,12 @@ func initAlterTableContext(originTableDef *TableDef, copyTableDef *TableDef, sch
 		}
 	}
 	return &AlterTableContext{
-		alterColMap:     alterTblColMap,
-		schemaName:      schemaName,
-		originTableName: originTableDef.Name,
-		copyTableName:   copyTableDef.Name,
-		changColDefMap:  changTblColIdMap,
+		alterColMap:       alterTblColMap,
+		schemaName:        schemaName,
+		originTableName:   originTableDef.Name,
+		copyTableName:     copyTableDef.Name,
+		changColDefMap:    changTblColIdMap,
+		replacedGenerated: make(map[uint64]bool),
 	}
 }
 

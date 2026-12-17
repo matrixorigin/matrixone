@@ -82,7 +82,7 @@ func ChangeColumn(
 	}
 
 	err := updateNewColumnInTableDef(
-		cctx, tableDef, oCol, specNewColumn, spec.Position,
+		cctx, tableDef, oCol, specNewColumn, spec.Position, alterCtx,
 	)
 	if err != nil {
 		return err
@@ -115,6 +115,7 @@ func buildColumnAndConstraint(
 	oldCol *ColDef,
 	specNewColumn *tree.ColumnTableDef,
 	colType plan.Type,
+	deferGenerated bool,
 ) (*ColDef, error) {
 	newColName := specNewColumn.Name.ColName()
 	newColNameOrigin := specNewColumn.Name.ColNameOrigin()
@@ -218,15 +219,17 @@ func buildColumnAndConstraint(
 			}
 			newCol.OnUpdate = onUpdateExpr
 		case *tree.AttributeGeneratedAlways:
-			generatedCol, err := buildGeneratedExpr(specNewColumn, colType, targetTableDef.Cols, ctx.GetProcess())
+			if deferGenerated {
+				newCol.GeneratedCol, err = deferAlterCopyGeneratedCol(ctx.GetContext(), specNewColumn)
+			} else {
+				newCol.GeneratedCol, err = buildGeneratedExpr(specNewColumn, colType, targetTableDef.Cols, ctx.GetProcess())
+				if err == nil {
+					err = checkGeneratedColCycle(ctx.GetContext(), targetTableDef, oldCol.Name, newCol.GeneratedCol.Expr)
+				}
+			}
 			if err != nil {
 				return nil, err
 			}
-			// Check for circular dependency (includes self-reference)
-			if err := checkGeneratedColCycle(ctx.GetContext(), targetTableDef, oldCol.Name, generatedCol.Expr); err != nil {
-				return nil, err
-			}
-			newCol.GeneratedCol = generatedCol
 		case *tree.AttributeCharset, *tree.AttributeCollate:
 			// Already applied to the new column type.
 		default:

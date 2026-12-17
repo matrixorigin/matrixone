@@ -96,6 +96,31 @@ func execInFrontendInBack(backSes *backSession,
 		if err = handleCallProcedure(backSes, execCtx, st, true); err != nil {
 			return
 		}
+	case *tree.Do:
+		owner := upstreamUserSession(backSes)
+		if owner == nil {
+			return moerr.NewInternalError(execCtx.reqCtx, "DO in background execution requires a client session")
+		}
+		return executeDo(owner, execCtx, st)
+	case *tree.SetVar:
+		owner := upstreamUserSession(backSes)
+		if owner == nil {
+			return moerr.NewInternalError(execCtx.reqCtx, "SET in background execution requires a client session")
+		}
+		if setsNextTransactionReadOnly(st) {
+			if err := owner.GetTxnHandler().checkNextTransactionAccessMode(execCtx.reqCtx); err != nil {
+				return err
+			}
+			if err := backSes.GetTxnHandler().checkNextTransactionAccessMode(execCtx.reqCtx); err != nil {
+				return err
+			}
+		}
+		if err := doSetVar(owner, execCtx, st, execCtx.sqlOfStmt, preparedSetExpression(execCtx)); err != nil {
+			return err
+		}
+		if mode := execCtx.txnOpt.nextAccessMode; mode != tree.ACCESS_MODE_NONE {
+			owner.GetTxnHandler().setNextTransactionAccessMode(mode)
+		}
 	case *tree.PrepareStmt:
 		if backSes.upstream == nil {
 			return moerr.NewInternalError(execCtx.reqCtx, "prepare in background exec requires an upstream session")

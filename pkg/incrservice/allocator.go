@@ -138,8 +138,8 @@ func (a *allocator) asyncAllocate(
 	if err != nil {
 		return err
 	}
-	// A public grant belongs to the shared cache. Start its budget before it
-	// enters the queue and keep the request's tenant and epoch values.
+	// Admission belongs to the caller. Once admitted, the public grant
+	// belongs to the shared cache and keeps the request's tenant and epoch.
 	if txnOp != nil {
 		return a.enqueue(ctx, action{
 			ctx: ctx, txnOp: txnOp, accountID: accountId, actionType: allocType,
@@ -152,7 +152,7 @@ func (a *allocator) asyncAllocate(
 		stop()
 		cancel()
 	}
-	err = a.enqueue(opCtx, action{
+	err = a.enqueue(ctx, action{
 		ctx: opCtx, accountID: accountId, actionType: allocType,
 		tableID: tableID, col: col, count: count,
 		applyAllocate: func(from, to uint64, ts timestamp.Timestamp, err error) {
@@ -245,11 +245,20 @@ func (a *allocator) enqueue(ctx context.Context, act action) error {
 	if a.closed {
 		return moerr.NewTxnNeedRetryWithDefChanged(ctx)
 	}
+	if err := context.Cause(ctx); err != nil {
+		return err
+	}
+	var workDone <-chan struct{}
+	if act.ctx != nil {
+		workDone = act.ctx.Done()
+	}
 	select {
 	case a.c <- act:
 		return nil
 	case <-ctx.Done():
 		return context.Cause(ctx)
+	case <-workDone:
+		return context.Cause(act.ctx)
 	case <-a.done:
 		return moerr.NewTxnNeedRetryWithDefChanged(ctx)
 	}
@@ -358,18 +367,20 @@ func (a *allocator) close() {
 	a.mu.Lock()
 	if a.closed {
 		a.mu.Unlock()
+		<-a.done
 		return
 	}
+	a.closed = true
+	a.mu.Unlock()
+
 	drained := make(chan struct{})
 	a.c <- action{
 		actionType:  barrierType,
 		applyUpdate: func(error) { close(drained) },
 	}
 	<-drained
-	a.closed = true
-	close(a.done)
-	a.mu.Unlock()
 	a.stopper.Stop()
+	close(a.done)
 }
 
 var (

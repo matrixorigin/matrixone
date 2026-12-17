@@ -951,6 +951,8 @@ func (tcc *TxnCompilerContext) ResolveVariable(varName string, isSystemVar, isGl
 	return
 }
 
+// lookupSetUserVariable reads the explicit @variable namespace, including
+// staged values from SET. Callers resolve bare procedure locals separately.
 func (tcc *TxnCompilerContext) lookupSetUserVariable(name string) (*UserDefinedVar, error) {
 	if tcc.execCtx != nil && tcc.execCtx.setAssignments != nil {
 		if v := tcc.execCtx.setAssignments.users[sqlcompat.ToLower(name)]; v != nil {

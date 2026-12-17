@@ -428,7 +428,7 @@ func TestExecuteWithUndefinedUserVariable(t *testing.T) {
 	defer prepareStmt.Close()
 
 	arg := &plan.Expr{Expr: &plan.Expr_V{V: &plan.VarRef{Name: "unassigned"}}}
-	params, values, binary, kinds, err := buildExecuteUserParams(cw.proc, []*plan.Expr{arg})
+	params, values, binary, kinds, err := buildExecuteUserParams(cw.proc, []*plan.Expr{arg}, ses.txnCompileCtx.lookupSetUserVariable)
 	require.NoError(t, err)
 	defer params.Free(cw.proc.Mp())
 	require.True(t, params.IsNull(0))
@@ -470,16 +470,13 @@ func TestInitExecuteStmtParamFreesParamsOnResolveError(t *testing.T) {
 	ses, prepareStmt, cw, _ := newPreparedExecuteEnvForSQL(t, 103, "select ?, ?")
 	defer prepareStmt.Close()
 	require.NoError(t, ses.SetUserDefinedVar("first", "allocated", ""))
-	cw.proc.SetResolveVariableFunc(func(name string, _, _ bool) (interface{}, error) {
+	lookup := func(name string) (*UserDefinedVar, error) {
 		if name == "second" {
 			return nil, assert.AnError
 		}
-		variable, err := ses.GetUserDefinedVar(name)
-		if err != nil {
-			return nil, err
-		}
-		return variable.Value, nil
-	})
+		return ses.GetUserDefinedVar(name)
+	}
+
 	execPlan := &plan.Execute{
 		Name: prepareStmt.Name,
 		Args: []*plan.Expr{
@@ -487,7 +484,7 @@ func TestInitExecuteStmtParamFreesParamsOnResolveError(t *testing.T) {
 			{Expr: &plan.Expr_V{V: &plan.VarRef{Name: "second"}}},
 		},
 	}
-	params, _, _, _, err := buildExecuteUserParams(cw.proc, execPlan.Args)
+	params, _, _, _, err := buildExecuteUserParams(cw.proc, execPlan.Args, lookup)
 	require.ErrorIs(t, err, assert.AnError)
 	require.Zero(t, params.Length())
 	require.Nil(t, params.GetData())
@@ -553,13 +550,13 @@ func TestResolveVariableSystemScopeIgnoresStoredProcedureLocal(t *testing.T) {
 	require.Equal(t, wantGlobal, value, "global lookup must also bypass procedure locals")
 }
 
-func TestBuildExecuteUserParamsHonorsStoredProcedureScope(t *testing.T) {
+func TestBuildExecuteUserParamsUsesExplicitUserVariables(t *testing.T) {
 	ses, prepareStmt, cw, execCtx := newPreparedExecuteEnv(t, 105)
 	defer prepareStmt.Close()
 	require.NoError(t, ses.setUserDefinedVar("local_shadow", "session-binary", "", true))
-	require.NoError(t, ses.setUserDefinedVar("session_only", "session-binary", "", true))
+	require.NoError(t, ses.SetUserDefinedVar("numeric", int64(42), ""))
 	scopes := []map[string]interface{}{
-		{"local_only": int64(10), "local_shadow": int64(20)},
+		{"local_only": int64(10), "local_shadow": int64(20), "numeric": "local text"},
 	}
 	execCtx.reqCtx = context.WithValue(execCtx.reqCtx, defines.VarScopeKey{}, &scopes)
 	execCtx.reqCtx = context.WithValue(execCtx.reqCtx, defines.InSp{}, true)
@@ -567,26 +564,26 @@ func TestBuildExecuteUserParamsHonorsStoredProcedureScope(t *testing.T) {
 	args := []*plan.Expr{
 		{Expr: &plan.Expr_V{V: &plan.VarRef{Name: "local_only"}}},
 		{Expr: &plan.Expr_V{V: &plan.VarRef{Name: "local_shadow"}}},
-		{Expr: &plan.Expr_V{V: &plan.VarRef{Name: "session_only"}}},
+		{Expr: &plan.Expr_V{V: &plan.VarRef{Name: "numeric"}}},
 	}
-	params, paramVals, paramIsBin, paramKinds, err := buildExecuteUserParams(cw.proc, args)
+	params, paramVals, paramIsBin, paramKinds, err := buildExecuteUserParams(cw.proc, args, ses.txnCompileCtx.lookupSetUserVariable)
 	require.NoError(t, err)
 	defer params.Free(cw.proc.Mp())
 
-	require.Equal(t, []bool{false, false, true}, paramIsBin)
+	require.Equal(t, []bool{false, true, false}, paramIsBin)
 	require.Equal(t, []vector.PrepareParamKind{
-		vector.PrepareParamInteger,
-		vector.PrepareParamInteger,
 		vector.PrepareParamNone,
+		vector.PrepareParamNone,
+		vector.PrepareParamInteger,
 	}, paramKinds)
 	require.Equal(t, []any{
-		plan2.ParamValue{Value: int64(10), IsBin: false},
-		plan2.ParamValue{Value: int64(20), IsBin: false},
+		plan2.ParamValue{},
 		plan2.ParamValue{Value: "session-binary", IsBin: true},
+		plan2.ParamValue{Value: int64(42)},
 	}, paramVals)
-	require.Equal(t, "10", params.GetStringAt(0))
-	require.Equal(t, "20", params.GetStringAt(1))
-	require.Equal(t, "session-binary", params.GetStringAt(2))
+	require.True(t, params.IsNull(0))
+	require.Equal(t, "session-binary", params.GetStringAt(1))
+	require.Equal(t, "42", params.GetStringAt(2))
 }
 
 // A nil cached compile means the statement was rejected for prepare-time

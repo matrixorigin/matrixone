@@ -1030,6 +1030,7 @@ func doSetVar(
 	preparedExpression bool,
 ) error {
 	assignments := sv.Assignments
+	indirect := execCtx.ses != nil && execCtx.ses.IsBackgroundSession()
 	if execCtx.migrationRuntimeVars != nil {
 		var err error
 		assignments, err = migrationSetAssignments(sv)
@@ -1097,7 +1098,7 @@ func doSetVar(
 			}
 			if err := apply(func() error {
 				ses.applySetNames(charset, collation)
-				if !canReplayMigrationAssignment(assign) {
+				if indirect || !canReplayMigrationAssignment(assign) {
 					ses.hasUnreplayableSessionSet.Store(true)
 				}
 				return nil
@@ -1175,7 +1176,7 @@ func doSetVar(
 					return err
 				}
 				if name == "time_zone" {
-					v, _, err = parseSessionTimeZone(execCtx.reqCtx, v.(string))
+					v, staged.timeZone, err = parseSessionTimeZone(execCtx.reqCtx, v.(string))
 					if err != nil {
 						return err
 					}
@@ -1190,7 +1191,7 @@ func doSetVar(
 			if err := setSystemVariable(ses, execCtx, assign.Name, value, assign.Global); err != nil {
 				return err
 			}
-			if !assign.Global && !canReplayMigrationAssignment(assign) {
+			if !assign.Global && (indirect || !canReplayMigrationAssignment(assign)) {
 				ses.hasUnreplayableSessionSet.Store(true)
 			}
 			return nil
@@ -1208,9 +1209,17 @@ func doSetVar(
 }
 
 type setAssignmentValues struct {
-	users   map[string]*UserDefinedVar
-	session map[string]any
-	global  map[string]any
+	users    map[string]*UserDefinedVar
+	session  map[string]any
+	global   map[string]any
+	timeZone *time.Location
+}
+
+func expressionTimeZone(ses FeSession, staged *setAssignmentValues) *time.Location {
+	if staged != nil && staged.timeZone != nil {
+		return staged.timeZone
+	}
+	return ses.GetTimeZone()
 }
 
 func setSystemVariable(ses *Session, execCtx *ExecCtx, name string, value any, global bool) error {
@@ -3928,8 +3937,14 @@ func effectivePreparedSQLMode(owner FeSession, executionSes FeSession) string {
 	return sessionSQLModeForParser(owner)
 }
 
-func refreshStatementScopedSessionInfo(ses FeSession, proc *process.Process) {
-	refreshStatementScopedSessionInfoWithSQLMode(sessionSQLMode(ses), proc)
+func refreshStatementScopedSessionInfo(ses FeSession, proc *process.Process, assignments ...*setAssignmentValues) {
+	sqlMode := sessionSQLMode(ses)
+	if len(assignments) != 0 && assignments[0] != nil {
+		if mode, ok := assignments[0].session["sql_mode"].(string); ok {
+			sqlMode = mode
+		}
+	}
+	refreshStatementScopedSessionInfoWithSQLMode(sqlMode, proc)
 	if proc == nil || proc.Base == nil {
 		return
 	}
@@ -5365,7 +5380,7 @@ func doComQuery(ses *Session, execCtx *ExecCtx, input *UserInput) (retErr error)
 		ConnectionID:  uint64(resper.GetU32(CONNID)),
 		Database:      ses.GetDatabaseName(),
 		Version:       makeServerVersion(pu, version),
-		TimeZone:      ses.GetTimeZone(),
+		TimeZone:      expressionTimeZone(ses, execCtx.setAssignments),
 		StorageEngine: pu.StorageEngine,
 		LastInsertID:  ses.GetLastInsertID(),
 		SqlHelper:     ses.GetSqlHelper(),
@@ -5387,7 +5402,7 @@ func doComQuery(ses *Session, execCtx *ExecCtx, input *UserInput) (retErr error)
 	proc.SetResolveVariableFunc(ses.txnCompileCtx.ResolveVariable)
 	proc.SetResolveVariableIsBinFunc(ses.txnCompileCtx.ResolveVariableIsBin)
 	proc.SetResolveVariablePrepareParamKindFunc(ses.txnCompileCtx.ResolveVariablePrepareParamKind)
-	refreshStatementScopedSessionInfo(ses, proc)
+	refreshStatementScopedSessionInfo(ses, proc, execCtx.setAssignments)
 	// Frontend client SQL — session-bound resolver. Procs constructed
 	// via pkg/sql/compile/sql_executor.go's NewTopProcess inherit
 	// IsFrontend from opts.IsFrontend() (default false → background);
@@ -5602,7 +5617,7 @@ func doComQuery(ses *Session, execCtx *ExecCtx, input *UserInput) (retErr error)
 
 		// Authorization can run background SQL before executeStmtWithResponse.
 		// Refresh here for every statement, including multi-statement requests.
-		refreshStatementScopedSessionInfo(ses, proc)
+		refreshStatementScopedSessionInfo(ses, proc, execCtx.setAssignments)
 		tenant := ses.GetTenantNameWithStmt(stmt)
 		//skip PREPARE statement here
 		if ses.GetTenantInfo() != nil && !IsPrepareStatement(stmt) {
@@ -5675,7 +5690,7 @@ func doComQuery(ses *Session, execCtx *ExecCtx, input *UserInput) (retErr error)
 		proc.Base.SessionInfo.CNLabels = maps.Clone(ses.getCNLabels())
 		proc.Base.SessionInfo.QuerySchedulingIntent = querySchedulingIntentForStatement(ses, schedulingSQL)
 
-		refreshStatementScopedSessionInfo(ses, proc)
+		refreshStatementScopedSessionInfo(ses, proc, execCtx.setAssignments)
 		_, createView := stmt.(*tree.CreateView)
 		_, alterView := stmt.(*tree.AlterView)
 		if !singleStatement && (createView || alterView) {
@@ -5718,7 +5733,7 @@ func doComQuery(ses *Session, execCtx *ExecCtx, input *UserInput) (retErr error)
 				return recordParseError(nextInput, nextErr)
 			}
 			execCtx.input = nextInput
-			refreshStatementScopedSessionInfo(ses, proc)
+			refreshStatementScopedSessionInfo(ses, proc, execCtx.setAssignments)
 			nextCWs, nextErr := GetComputationWrapper(execCtx, ses.GetDatabaseName(),
 				ses.GetUserName(),
 				pu.StorageEngine,

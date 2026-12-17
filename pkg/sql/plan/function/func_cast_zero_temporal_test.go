@@ -891,3 +891,29 @@ func TestTimestampDiffZeroTemporalReturnsNull(t *testing.T) {
 		})
 	}
 }
+
+func TestUnixTimestampOverloadCompatibility(t *testing.T) {
+	for _, tc := range []struct {
+		args []types.Type
+		want int32
+	}{
+		{nil, 0},
+		{[]types.Type{types.T_timestamp.ToType()}, 5},
+		{[]types.Type{types.T_varchar.ToType(), types.T_int64.ToType()}, 6},
+		{[]types.Type{types.T_varchar.ToType(), types.T_decimal128.ToType()}, 7},
+		{[]types.Type{types.T_datetime.ToType()}, 5},
+	} {
+		bound, err := GetFunctionByName(t.Context(), "unix_timestamp", tc.args)
+		require.NoError(t, err)
+		require.Equal(t, encodeOverloadID(UNIX_TIMESTAMP, tc.want), bound.GetEncodedOverloadID())
+	}
+	_, ok := GetFunctionByIdWithoutError(encodeOverloadID(UNIX_TIMESTAMP, 4))
+	require.False(t, ok)
+	_, err := GetFunctionById(t.Context(), encodeOverloadID(UNIX_TIMESTAMP, 4))
+	require.Error(t, err)
+	for id, oid := range map[int32]types.T{1: types.T_int64, 2: types.T_int64, 3: types.T_decimal128} {
+		legacy, err := GetFunctionById(t.Context(), encodeOverloadID(UNIX_TIMESTAMP, id))
+		require.NoError(t, err)
+		require.Equal(t, oid, legacy.GetReturnTypeMethod()(nil).Oid)
+	}
+}

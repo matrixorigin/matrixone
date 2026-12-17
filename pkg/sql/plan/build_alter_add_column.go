@@ -201,7 +201,7 @@ func buildAddColumnAndConstraint(ctx CompilerContext, alterPlan *plan.AlterTable
 			}
 			newCol.OnUpdate = onUpdateExpr
 		case *tree.AttributeGeneratedAlways:
-			generatedCol, err := buildGeneratedExpr(specNewColumn, colType, alterPlan.CopyTableDef.Cols, ctx.GetProcess())
+			generatedCol, err := deferAlterCopyGeneratedCol(ctx.GetContext(), specNewColumn)
 			if err != nil {
 				return nil, err
 			}

@@ -2260,6 +2260,19 @@ func builtInUnixTimestamp(parameters []*vector.Vector, result vector.FunctionRes
 	return nil
 }
 
+func builtInUnixTimestampLegacy(parameters []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int, _ *FunctionSelectList) error {
+	p1 := vector.GenerateFunctionFixedTypeParameter[types.Timestamp](parameters[0])
+	rs := vector.MustFunctionResult[int64](result)
+	for i := uint64(0); i < uint64(length); i++ {
+		ts, null := p1.GetValue(i)
+		seconds := ts.Unix()
+		if err := rs.Append(seconds, null || ts == types.ZeroTimestamp || seconds < 0); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func mustTimestamp(loc *time.Location, s string) types.Timestamp {
 	ts, err := types.ParseTimestamp(loc, s, 6)
 	if err != nil {
@@ -2269,6 +2282,14 @@ func mustTimestamp(loc *time.Location, s string) types.Timestamp {
 }
 
 func builtInUnixTimestampVarcharToInt64(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+	return executeUnixTimestampVarcharToInt64(parameters, result, proc, length, false)
+}
+
+func builtInUnixTimestampVarcharToInt64Legacy(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, _ *FunctionSelectList) error {
+	return executeUnixTimestampVarcharToInt64(parameters, result, proc, length, true)
+}
+
+func executeUnixTimestampVarcharToInt64(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, legacy bool) error {
 	p1 := vector.GenerateFunctionStrParameter(parameters[0])
 	rs := vector.MustFunctionResult[int64](result)
 
@@ -2281,7 +2302,7 @@ func builtInUnixTimestampVarcharToInt64(parameters []*vector.Vector, result vect
 		} else {
 			timestamp := mustTimestamp(proc.GetSessionInfo().TimeZone, string(v1))
 			val := timestamp.Unix()
-			if timestamp == types.ZeroTimestamp {
+			if timestamp == types.ZeroTimestamp || (legacy && val < 0) {
 				if err := rs.Append(0, true); err != nil {
 					return err
 				}
@@ -2325,6 +2346,14 @@ func builtInUnixTimestampVarcharToFloat64(parameters []*vector.Vector, result ve
 }
 
 func builtInUnixTimestampVarcharToDecimal128(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+	return executeUnixTimestampVarcharToDecimal128(parameters, result, proc, length, false)
+}
+
+func builtInUnixTimestampVarcharToDecimal128Legacy(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, _ *FunctionSelectList) error {
+	return executeUnixTimestampVarcharToDecimal128(parameters, result, proc, length, true)
+}
+
+func executeUnixTimestampVarcharToDecimal128(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, legacy bool) error {
 	p1 := vector.GenerateFunctionStrParameter(parameters[0])
 	rs := vector.MustFunctionResult[types.Decimal128](result)
 
@@ -2340,7 +2369,7 @@ func builtInUnixTimestampVarcharToDecimal128(parameters []*vector.Vector, result
 		if err != nil {
 			return err
 		}
-		if err := rs.Append(val, ts == types.ZeroTimestamp); err != nil {
+		if err := rs.Append(val, ts == types.ZeroTimestamp || (legacy && val == (types.Decimal128{}))); err != nil {
 			return err
 		}
 	}

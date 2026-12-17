@@ -16,6 +16,7 @@ package frontend
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/golang/mock/gomock"
@@ -749,6 +750,9 @@ func TestReadOnlyMultiStatementReset(t *testing.T) {
 
 func TestScalarBuiltinsPreservePendingAccessMode(t *testing.T) {
 	ses, wire := newScalarSQLTestSession(t, 57)
+	scalarSQL(t, ses, wire, "prepare p_extract from 'select extract(year from cast(? as date))'")
+	scalarSQL(t, ses, wire, "prepare p_diff from 'do timestampdiff(day,?,''2020-01-02'')'")
+	scalarSQL(t, ses, wire, "set @date_arg='2020-01-01'")
 	for _, mode := range []string{"only", "write"} {
 		t.Run(mode, func(t *testing.T) {
 			defaultValue := "0"
@@ -756,7 +760,13 @@ func TestScalarBuiltinsPreservePendingAccessMode(t *testing.T) {
 				defaultValue = "1"
 			}
 			scalarSQL(t, ses, wire, "set session transaction_read_only="+defaultValue)
-			for _, stmt := range []string{"select concat('a','b')", "do concat('a','b')", "select coalesce(null, substr('abc', 2))"} {
+			for _, stmt := range []string{
+				"select concat('a','b')", "do concat('a','b')", "select coalesce(null, substr('abc', 2))",
+				"select extract(year from cast('2020-01-01' as date))",
+				"do timestampdiff(day,'2020-01-01','2020-01-02')",
+				"do timestampadd(day,1,'2020-01-01')",
+				"execute p_extract using @date_arg", "execute p_diff using @date_arg",
+			} {
 				scalarSQL(t, ses, wire, "set transaction read "+mode)
 				scalarSQL(t, ses, wire, stmt)
 				require.True(t, ses.hasPendingTxnAccessMode(), stmt)
@@ -819,4 +829,37 @@ func TestTxnReadOnlyMultiAssignmentOrdering(t *testing.T) {
 		requireScalarText(t, scalarSQL(t, ses, wire, "select @@session.transaction_read_only"), "0")
 	}
 	activeMode(false)
+}
+
+func TestTxnReadOnlySetUsesStagedTimeZone(t *testing.T) {
+	ses, wire := newScalarSQLTestSession(t, 59)
+	const predicate = "@@transaction_read_only=if(unix_timestamp('2000-01-01 01:00:00')=946684800,1,0)"
+	checkMode := func(want bool) {
+		t.Helper()
+		scalarSQL(t, ses, wire, "begin")
+		active, readOnly := ses.GetTxnHandler().readOnlyMode()
+		require.True(t, active)
+		require.Equal(t, want, readOnly)
+		scalarSQL(t, ses, wire, "rollback")
+	}
+	scalarSQL(t, ses, wire, "set time_zone='+00:00', @@session.transaction_read_only=0")
+	scalarSQL(t, ses, wire, "set @@session.time_zone='+01:00', "+predicate)
+	checkMode(true)
+	scalarSQL(t, ses, wire, "set time_zone='+00:00', @zone_arg='+01:00'")
+	scalarSQL(t, ses, wire, "prepare p_zone from 'set @@session.time_zone=?, "+strings.ReplaceAll(predicate, "'", "''")+"'")
+	scalarSQL(t, ses, wire, "execute p_zone using @zone_arg")
+	checkMode(true)
+	scalarSQL(t, ses, wire, "set time_zone='+00:00'")
+	scalarSQL(t, ses, wire, "set transaction read write")
+	_, err := scalarSQLRequest(t, ses, wire, COM_QUERY, []byte("set @@session.time_zone='+01:00', "+predicate+", @@unknown_session_var=1"))
+	require.Error(t, err)
+	require.Same(t, ses.GetTimeZone(), ses.GetProc().GetSessionInfo().TimeZone)
+	requireScalarText(t, scalarSQL(t, ses, wire, "select @@session.time_zone"), "+00:00")
+	requireScalarText(t, scalarSQL(t, ses, wire, "select unix_timestamp('2000-01-01 01:00:00')"), "946688400")
+	require.True(t, ses.hasPendingTxnAccessMode())
+	checkMode(false)
+
+	scalarSQL(t, ses, wire, "set sql_mode='', @@session.transaction_read_only=0")
+	scalarSQL(t, ses, wire, "set sql_mode='NO_UNSIGNED_SUBTRACTION', @@transaction_read_only=if(cast(0 as unsigned)-1=-1,1,0)")
+	checkMode(true)
 }

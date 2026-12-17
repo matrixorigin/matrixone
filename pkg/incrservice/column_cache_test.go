@@ -849,3 +849,75 @@ func TestWarmRefillWaitersSurviveCallerCancellation(t *testing.T) {
 		})
 	}
 }
+
+func TestPublicRefillQueueSaturationCancellation(t *testing.T) {
+	for _, name := range []string{"single caller", "live follower"} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx := defines.AttachAccountId(t.Context(), 23)
+				store := warmRefillStore{NewMemStore(), make(chan context.Context, 4), make(chan struct{}), nil}
+				def := AutoColumn{ColName: "id", TableID: 1, Step: 1, Offset: 49}
+				require.NoError(t, store.Create(ctx, 1, []AutoColumn{def, {ColName: "blocker", Step: 1}}, nil))
+				alloc := newValueAllocator(ctx, "", store).(*allocator)
+				defer alloc.close()
+				release := sync.OnceFunc(func() { close(store.release) })
+				defer release()
+				require.NoError(t, alloc.asyncAllocate(ctx, 1, "blocker", 1, nil, func(uint64, uint64, timestamp.Timestamp, error) {}))
+				<-store.started
+				for range cap(alloc.c) {
+					alloc.c <- action{actionType: barrierType, applyUpdate: func(error) {}}
+				}
+
+				col := newColumnCache("", def, Config{CountPerAllocate: 3}, true, alloc)
+				caller, cancel := context.WithCancel(ctx)
+				defer cancel()
+				producer := make(chan error, 1)
+				go func() {
+					col.preAllocate(caller, 1, 1, nil)
+					col.Lock()
+					defer col.Unlock()
+					producer <- col.waitPrevAllocatingLocked(caller)
+				}()
+				synctest.Wait()
+				var follower chan error
+				var id uint64
+				if name == "live follower" {
+					follower = make(chan error, 1)
+					go func() {
+						follower <- col.applyAutoValues(ctx, 1, 1, nil, func(int) bool { return false }, func(_ int, v uint64) error {
+							id = v
+							return nil
+						}, nil)
+					}()
+					synctest.Wait()
+				}
+				cancel()
+				synctest.Wait()
+				select {
+				case err := <-producer:
+					require.ErrorIs(t, err, context.Canceled)
+				default:
+					t.Fatal("canceled producer is still waiting for queue space")
+				}
+				require.Len(t, alloc.c, cap(alloc.c))
+				if follower != nil {
+					require.Empty(t, follower)
+				}
+				release()
+				if follower != nil {
+					require.NoError(t, <-follower)
+					require.EqualValues(t, 50, id)
+					require.Len(t, store.started, 1)
+					col.Lock()
+					defer col.Unlock()
+					require.EqualValues(t, 51, col.ranges.next())
+					require.EqualValues(t, 52, col.ranges.next())
+					require.True(t, col.ranges.empty())
+				} else {
+					synctest.Wait()
+					require.Empty(t, store.started)
+				}
+			})
+		})
+	}
+}

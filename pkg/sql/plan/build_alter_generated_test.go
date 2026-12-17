@@ -24,6 +24,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/stretchr/testify/require"
 )
@@ -158,4 +159,33 @@ func TestAlterCopyCheckRenameKeepsIdentifierAndLiteral(t *testing.T) {
 		return pos, true
 	}))
 	require.Positive(t, references)
+}
+
+func TestAlterCopyRejectsStaleCheckSQL(t *testing.T) {
+	mock := NewMockOptimizer(false)
+	source, err := buildTestCreateTableStmt(mock, "create table t(a int, b int, constraint ck check(a>0))")
+	require.NoError(t, err)
+	for i, col := range source.Cols {
+		col.ColId, col.Seqnum = uint64(i+1), uint32(i)
+	}
+	mock.ctxt.tables[source.Name] = source
+	mock.ctxt.objects[source.Name] = &ObjectRef{SchemaName: mock.ctxt.DefaultDatabase(), ObjName: source.Name}
+	for _, oldSQL := range []string{"`b` > 0", "`dropped_name` > 0"} {
+		t.Run(oldSQL, func(t *testing.T) {
+			source.Checks[0].OriginSql = oldSQL
+			_, err := buildSingleStmt(mock, t, "alter table t algorithm=copy, change column a a bigint")
+			require.ErrorContains(t, err, "stored SQL")
+		})
+	}
+}
+
+func TestBindUnixTimestampKeepsCatalogResultScale(t *testing.T) {
+	ts := makePlan2TimestampConstExprWithType(int64(types.UnixToTimestamp(1)))
+	ts.Typ.Scale = 3
+	expr, err := BindFuncExprImplByPlanExpr(t.Context(), "unix_timestamp", []*Expr{ts})
+	require.NoError(t, err)
+	require.EqualValues(t, 3, expr.Typ.Scale)
+	inner := expr.GetF().GetArgs()[0]
+	require.EqualValues(t, 6, inner.Typ.Scale)
+	require.Equal(t, function.EncodeOverloadID(function.UNIX_TIMESTAMP, 5), inner.GetF().GetFunc().GetObj())
 }

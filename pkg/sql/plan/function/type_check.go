@@ -206,6 +206,18 @@ func sha2TypeMatch(overloads []overload, inputs []types.Type) checkResult {
 }
 
 // a fixed type match method.
+// Keep the released executors and main's reserved slot out of SQL binding.
+func unixTimestampTypeMatch(overloads []overload, inputs []types.Type) checkResult {
+	if len(inputs) == 0 {
+		return fixedTypeMatch(overloads[:1], inputs)
+	}
+	result := fixedTypeMatch(overloads[5:8], inputs)
+	if result.status == succeedMatched || result.status == succeedWithCast {
+		result.idx += 5
+	}
+	return result
+}
+
 func fixedTypeMatch(overloads []overload, inputs []types.Type) checkResult {
 	minIndex := -1
 	minCost := math.MaxInt
