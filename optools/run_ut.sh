@@ -103,26 +103,34 @@ UT_OVERLAP_PLAN=${UT_OVERLAP_PLAN:-"1"}
 # A caller-supplied GOGC is kept.
 UT_EMBEDDED_POOL_PARALLEL=${UT_EMBEDDED_POOL_PARALLEL:-"5"}
 UT_EMBEDDED_POOL_GOGC=${UT_EMBEDDED_POOL_GOGC:-"50"}
-# Which roots of the embedded-cluster packages run under -race. With "racy",
-# only roots whose own test code runs work concurrently (optools/racyroots)
-# use the race binary; every other root drives a cluster through SQL one
-# statement at a time and runs from a binary built without -race, at about a
-# seventh of the CPU. "all" runs every root under -race, and is the default
-# for a scheduled or manually dispatched GitHub Actions run: the nightly
-# full-race UT (.github/workflows/ut-race-nightly.yaml). PR runs use "racy".
-if [[ "${GITHUB_EVENT_NAME:-}" == schedule || "${GITHUB_EVENT_NAME:-}" == workflow_dispatch ]]; then
+# The nightly run (.github/workflows/ut-race-nightly.yaml) is the scheduled or
+# manually dispatched GitHub Actions run. It runs every embedded-cluster root
+# under -race and doubles the per-package UT_TIMEOUT; the Makefile also gives
+# it a longer UT_HARD_TIMEOUT.
+if [[ -z "${UT_NIGHTLY:-}" ]]; then
+    case "${GITHUB_EVENT_NAME:-}" in
+        schedule|workflow_dispatch) UT_NIGHTLY=1 ;;
+        *) UT_NIGHTLY=0 ;;
+    esac
+fi
+if [[ "${UT_NIGHTLY}" == 1 && "${UT_TIMEOUT}" =~ ^[1-9][0-9]*$ ]]; then
+    UT_TIMEOUT=$((10#${UT_TIMEOUT} * 2))
+fi
+# Which roots of the embedded-cluster packages run under -race. Every root
+# runs a multi-goroutine cluster, so all are treated alike. With "rotate" (the
+# default outside the nightly run) the roots are split into UT_RACE_ROTATION
+# buckets of about equal profiled race cost (UT_RACE_COST_PROFILE, see
+# optools/racyroots) and only the bucket UT_RACE_ROTATION_SEED picks runs
+# under -race; every other root runs from a binary built without -race, at
+# about a seventh of the CPU. "all" runs every root under -race.
+if [[ "${UT_NIGHTLY}" == 1 ]]; then
     UT_EMBEDDED_RACE_SCOPE=${UT_EMBEDDED_RACE_SCOPE:-"all"}
 else
-    UT_EMBEDDED_RACE_SCOPE=${UT_EMBEDDED_RACE_SCOPE:-"racy"}
+    UT_EMBEDDED_RACE_SCOPE=${UT_EMBEDDED_RACE_SCOPE:-"rotate"}
 fi
-# The classifier cannot see concurrency inside the server or in test hooks
-# the server calls, so with "racy" the other roots are split into
-# UT_RACE_ROTATION buckets of about equal profiled race cost
-# (UT_RACE_COST_PROFILE) and the bucket UT_RACE_ROTATION_SEED picks also runs
-# under -race. The default
-# seed is the pull request number, so neither a rerun nor a new push changes
-# which roots a PR runs under -race; outside a PR it is the commit under
-# test. 0 turns rotation off and 1 selects every root.
+# The default seed is the pull request number, so neither a rerun nor a new
+# push changes which roots a PR runs under -race; outside a PR it is the
+# commit under test. 0 runs no embedded root under -race; 1 runs all.
 UT_RACE_ROTATION=${UT_RACE_ROTATION:-"16"}
 UT_RACE_ROTATION_SEED=${UT_RACE_ROTATION_SEED:-}
 # The cost profile is measured under -race. Divide a job that runs without
@@ -2338,8 +2346,9 @@ function remove_packages_from_scope(){
 # Build the exact binaries that the embedded stage can execute after the
 # exclusive issues fixture exits. Every artifact is indexed by the immutable
 # package order so package names containing path separators never become paths.
-# With UT_EMBEDDED_RACE_SCOPE=racy each package also gets a binary built
-# without -race (.package.N.norace.test) for its sequential roots. That build
+# With UT_EMBEDDED_RACE_SCOPE=rotate each package also gets a binary built
+# without -race (.package.N.norace.test) for the roots outside this run's
+# rotation bucket. That build
 # is optional: on failure its jobs keep the race binary.
 function run_embedded_prebuild(){
     local package_scope=$1
@@ -2375,7 +2384,7 @@ function run_embedded_prebuild(){
     for (( package_index=0; package_index<${#packages[@]}; package_index++ )); do
         entry_packages+=("${package_index}")
         entry_norace+=(0)
-        if [[ "${UT_EMBEDDED_RACE_SCOPE}" == racy ]]; then
+        if [[ "${UT_EMBEDDED_RACE_SCOPE}" == rotate ]]; then
             entry_packages+=("${package_index}")
             entry_norace+=(1)
         fi
@@ -3273,8 +3282,8 @@ function order_pooled_jobs_by_cost(){
 }
 
 # Print DIR<TAB>ROOT for every root in the given package directories that
-# needs the race detector, plus this run's rotation share of the others.
-# Tests replace this function.
+# runs under -race in this run: the rotation bucket. Tests replace this
+# function.
 function list_racy_test_roots(){
     local -a rotation=()
     rotation=($(race_rotation_args)) || return 1
@@ -3329,24 +3338,24 @@ print(n if isinstance(n, int) and n > 0 else "")' "${event}" 2>/dev/null) || num
     return 0
 }
 
-# Run the sequential roots of the pooled embedded jobs without -race. The
-# caller's job arrays are rewritten in place: every job whose package has a
-# binary built without -race (.norace.test beside its race binary) switches to
-# it and skips the package's racy roots, and each package with racy roots gets
-# additional jobs running exactly those roots from the race binary, with the
-# deadline of the package's first job. A job without that binary, a classifier
-# failure or UT_EMBEDDED_RACE_SCOPE=all leaves everything under -race. The
-# caller orders the jobs afterwards.
+# Run the roots of the pooled embedded jobs outside this run's rotation bucket
+# without -race. The caller's job arrays are rewritten in place: every job
+# whose package has a binary built without -race (.norace.test beside its
+# race binary) switches to it and skips the package's selected roots, and each
+# package with selected roots gets additional jobs running exactly those roots
+# from the race binary, with the deadline of the package's first job. A job
+# without that binary, a racyroots failure or UT_EMBEDDED_RACE_SCOPE=all
+# leaves everything under -race. The caller orders the jobs afterwards.
 function split_pooled_jobs_by_race_need(){
     local index position dir root norace divisor=${UT_NORACE_COST_DIVISOR} roots="" racy_count=0 norace_jobs=0
     local count=${#race_packages[@]}
     # Parallel arrays keyed by position in dirs (Bash 3.2 has no maps).
     local -a dirs=() dir_roots=() dir_split=()
     case "${UT_EMBEDDED_RACE_SCOPE}" in
-        racy) ;;
+        rotate) ;;
         all) return 0 ;;
         *)
-            logger "WRN" "UT_EMBEDDED_RACE_SCOPE must be racy or all, got '${UT_EMBEDDED_RACE_SCOPE}'; run every embedded root under -race" >&2
+            logger "WRN" "UT_EMBEDDED_RACE_SCOPE must be rotate or all, got '${UT_EMBEDDED_RACE_SCOPE}'; run every embedded root under -race" >&2
             return 0
             ;;
     esac
@@ -3363,13 +3372,13 @@ function split_pooled_jobs_by_race_need(){
     done
     (( ${#dirs[@]} > 0 )) || return 0
     if ! roots=$(list_racy_test_roots "${dirs[@]}"); then
-        logger "WRN" "cannot classify embedded roots; run every embedded root under -race" >&2
+        logger "WRN" "cannot select the rotation bucket; run every embedded root under -race" >&2
         return 0
     fi
     while IFS=$'\t' read -r dir root; do
         [[ -n "${dir}${root}" ]] || continue
         if ! race_dir_position "${dir}" || ! [[ "${root}" =~ ^Test[[:alnum:]_]*$ ]]; then
-            logger "WRN" "unexpected classifier output '${dir} ${root}'; run every embedded root under -race" >&2
+            logger "WRN" "unexpected racyroots output '${dir} ${root}'; run every embedded root under -race" >&2
             return 0
         fi
         dir_roots[position]+="${dir_roots[position]:+|}${root}"
@@ -3392,14 +3401,14 @@ function split_pooled_jobs_by_race_need(){
         race_costs[index]=$(( ${race_costs[index]:-0} / divisor ))
         norace_jobs=$((norace_jobs + 1))
     done
-    logger "INF" "Run ${racy_count} racy embedded roots in $(( ${#race_packages[@]} - count )) race jobs; ${norace_jobs} jobs run the other roots without -race" >&2
+    logger "INF" "Run ${racy_count} rotated embedded roots under -race in $(( ${#race_packages[@]} - count )) race jobs; ${norace_jobs} jobs run the other roots without -race" >&2
 }
 
 # Keep the audited embed batches from collapsing into a single long race
 # process that repeatedly retires shared clusters. Reserve room for both
 # shared topologies and three private batches, using the same cost model
 # and worker pool as the original inventory. Never split a whole-package
-# fallback. The classifier remains the sole source of race membership.
+# fallback. racyroots remains the sole source of race membership.
 function append_racy_root_jobs(){
     local index=$1 roots=$2 package=${race_packages[$1]} group cost
     local batches=5 test_count=0 profiled_count=0
@@ -4029,6 +4038,7 @@ function run_tests(){
     echo "#  EMBEDDED PREBUILD: $UT_PREBUILD_EMBEDDED"
     echo "#  EMBEDDED BATCHES: $UT_EMBEDDED_BATCHES"
     echo "#  EMBEDDED PACKAGE PARALLEL: $UT_EMBEDDED_PACKAGE_PARALLEL"
+    echo "#  NIGHTLY:         $UT_NIGHTLY"
     echo "#  EMBEDDED RACE SCOPE: $UT_EMBEDDED_RACE_SCOPE (rotation 1/$UT_RACE_ROTATION, no-race cost divisor $UT_NORACE_COST_DIVISOR)"
     echo "#  PLAN OVERLAP:    $UT_OVERLAP_PLAN"
     echo "#  LIGHT OVERLAP:   $UT_OVERLAP_LIGHT (parallel $UT_OVERLAP_LIGHT_PARALLEL)"

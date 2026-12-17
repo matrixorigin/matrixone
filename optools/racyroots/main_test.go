@@ -19,69 +19,54 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"sort"
 	"strings"
 	"testing"
 )
 
-func TestClassify(t *testing.T) {
-	dir := filepath.Join("testdata", "mod", "pkg", "tests", "a")
-	lines, err := run("", true, []string{dir}, rotation{})
+var testDir = filepath.Join("testdata", "mod", "pkg", "tests", "a")
+
+// reasons returns root -> reason for the test package under rot.
+func reasons(t *testing.T, rot rotation, dirs ...string) map[string]string {
+	t.Helper()
+	if len(dirs) == 0 {
+		dirs = []string{testDir}
+	}
+	lines, err := run("", true, dirs, rot)
 	if err != nil {
 		t.Fatal(err)
 	}
 	got := map[string]string{}
 	for _, line := range lines {
 		fields := strings.Split(line, "\t")
-		if len(fields) != 3 || fields[0] != dir {
+		if len(fields) != 3 {
 			t.Fatalf("malformed line %q", line)
 		}
 		got[fields[1]] = fields[2]
 	}
-	want := map[string]string{
-		"TestSequential":           "-",
-		"TestMentionsDirective":    "-",
-		"TestGoStatement":          "go statement in TestGoStatement",
-		"TestClosure":              "go statement in TestClosure",
-		"TestLocalWaitGroup":       "sync.WaitGroup in waitGroupHelper",
-		"TestErrgroup":             "errgroup in TestErrgroup",
-		"TestGoMethod":             "Go call in TestGoMethod",
-		"TestStartMethod":          "Go call in start",
-		"TestParallel":             "Parallel in TestParallel",
-		"TestTimeAfterFunc":        "time.AfterFunc in TestTimeAfterFunc",
-		"TestContextAfterFunc":     "context.AfterFunc in TestContextAfterFunc",
-		"TestCrossPackage":         "sync.WaitGroup in Spawn",
-		"TestCrossPackageIndirect": "sync.WaitGroup in Spawn",
-		"TestDirective":            directive,
-		"TestDirectiveNoSpace":     directive,
-		"TestCycleA":               "go statement in cycleA",
-		"TestCycleB":               "go statement in cycleA",
-		"TestRaceTagged":           "race build constraint",
-	}
-	if !reflect.DeepEqual(got, want) {
-		for name := range want {
-			if got[name] != want[name] {
-				t.Errorf("%s: got %q, want %q", name, got[name], want[name])
-			}
-		}
-		for name := range got {
-			if _, ok := want[name]; !ok {
-				t.Errorf("unexpected root %s (%q)", name, got[name])
-			}
-		}
-	}
+	return got
+}
 
-	// The default output lists only the racy roots.
-	racy, err := run("", false, []string{dir}, rotation{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(racy) != len(want)-2 {
-		t.Fatalf("racy roots: got %d lines, want %d:\n%s", len(racy), len(want)-2, strings.Join(racy, "\n"))
-	}
-	for _, line := range racy {
-		if name := strings.Split(line, "\t")[1]; want[name] == "-" {
-			t.Fatalf("sequential root %s listed as racy", name)
+// Every root of the test files is listed, whatever its build constraint;
+// TestMain, lower-case names, methods and non-test files are not roots.
+func TestListRoots(t *testing.T) {
+	got := reasons(t, rotation{})
+	var names []string
+	for name, reason := range got {
+		names = append(names, name)
+		if reason != "-" {
+			t.Errorf("%s: without rotation got %q, want -", name, reason)
 		}
+	}
+	sort.Strings(names)
+	want := []string{"Test", "TestOne", "TestRaceOnly", "TestThree", "TestTwo", "Test_Underscore"}
+	if !reflect.DeepEqual(names, want) {
+		t.Fatalf("roots: got %v, want %v", names, want)
+	}
+	// Without -v nothing is selected without rotation.
+	lines, err := run("", false, []string{testDir}, rotation{})
+	if err != nil || len(lines) != 0 {
+		t.Fatalf("got %v, %v; want nothing", lines, err)
 	}
 }
 
@@ -90,6 +75,10 @@ func TestErrors(t *testing.T) {
 		t.Fatal("a directory without go.mod above it must fail")
 	}
 	dir := t.TempDir()
+	writeFile(t, filepath.Join(dir, "go.mod"), "go 1.25\n")
+	if _, err := run("", false, []string{dir}, rotation{}); err == nil {
+		t.Fatal("a go.mod without a module path must fail")
+	}
 	writeFile(t, filepath.Join(dir, "go.mod"), "module example.com/x\n")
 	writeFile(t, filepath.Join(dir, "x_test.go"), "package x\nfunc TestBroken(t *testing.T) {\n")
 	if _, err := run("", false, []string{dir}, rotation{}); err == nil {
@@ -97,71 +86,54 @@ func TestErrors(t *testing.T) {
 	}
 }
 
-func writeFile(t *testing.T, path, content string) {
-	t.Helper()
-	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
-		t.Fatal(err)
-	}
-}
-
-// Rotation lists one fixed, cost-balanced bucket of the sequential roots per
-// seed and never changes the reason of a root that needs -race on its own.
+// Rotation selects one fixed bucket per seed: the same roots for the same
+// seed, every root for some seed, every root with mod 1.
 func TestRotation(t *testing.T) {
-	dir := filepath.Join("testdata", "mod", "pkg", "tests", "a")
 	profile := filepath.Join(t.TempDir(), "profile.tsv")
-	// Two sequential roots: one profiled, one not.
-	writeFile(t, profile, "# comment\nexample.com/m/pkg/tests/a\tTestSequential\t5000\textra\nexample.com/m/pkg/tests/a\tTestGoStatement\t9000\n")
-	reasons := func(rot rotation) map[string]string {
-		t.Helper()
-		lines, err := run("", true, []string{dir}, rot)
-		if err != nil {
-			t.Fatal(err)
-		}
-		got := map[string]string{}
-		for _, line := range lines {
-			fields := strings.Split(line, "\t")
-			got[fields[1]] = fields[2]
-		}
-		return got
-	}
-	base := reasons(rotation{})
-	all := reasons(rotation{mod: 1, seed: "x", profile: profile})
-	for name, reason := range base {
-		want := reason
-		if reason == "-" {
-			want = "rotation bucket 0/1"
-		}
-		if all[name] != want {
-			t.Errorf("mod 1: %s: got %q, want %q", name, all[name], want)
+	writeFile(t, profile, "# comment\nexample.com/m/pkg/tests/a\tTestOne\t5000\textra\nexample.com/m/pkg/tests/a\tTestTwo\t9000\n")
+	base := reasons(t, rotation{})
+	for name, reason := range reasons(t, rotation{mod: 1, seed: "x", profile: profile}) {
+		if reason != "rotation bucket 0/1" {
+			t.Errorf("mod 1: %s: got %q", name, reason)
 		}
 	}
-	// Every seed selects exactly one bucket; over the seeds every sequential
-	// root is selected, and a seed always selects the same roots.
 	seen := map[string]bool{}
 	for i := 0; i < 64; i++ {
 		rot := rotation{mod: 2, seed: fmt.Sprint("pr-", i), profile: profile}
-		got := reasons(rot)
-		if !reflect.DeepEqual(got, reasons(rot)) {
+		got := reasons(t, rot)
+		if !reflect.DeepEqual(got, reasons(t, rot)) {
 			t.Fatalf("seed %s is not deterministic", rot.seed)
 		}
 		for name, reason := range got {
-			if base[name] != "-" && reason != base[name] {
-				t.Fatalf("%s: racy reason changed to %q", name, reason)
-			}
-			if base[name] == "-" && reason != "-" {
+			if reason != "-" {
 				seen[name] = true
 			}
 		}
 	}
-	if !seen["TestSequential"] || !seen["TestMentionsDirective"] {
-		t.Fatalf("rotation never selected some sequential roots: %v", seen)
+	if len(seen) != len(base) {
+		t.Fatalf("rotation selected %v of %v", seen, base)
 	}
-	if _, err := run("", true, []string{dir}, rotation{mod: 2, seed: "s", profile: filepath.Join(t.TempDir(), "missing")}); err == nil {
+	// The bucket depends on the module-relative directory, not the path given.
+	abs, err := filepath.Abs(testDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 16; i++ {
+		rot := rotation{mod: 4, seed: fmt.Sprint(i), profile: profile}
+		if !reflect.DeepEqual(reasons(t, rot), reasons(t, rot, abs)) {
+			t.Fatalf("seed %d: bucket depends on the path spelling", i)
+		}
+	}
+	if _, err := run("", true, []string{testDir}, rotation{mod: 2, seed: "s", profile: filepath.Join(t.TempDir(), "missing")}); err == nil {
 		t.Fatal("an unreadable profile must fail")
 	}
-	writeFile(t, profile, "example.com/m/pkg/tests/a\tTestSequential\tlots\n")
-	if _, err := run("", true, []string{dir}, rotation{mod: 2, seed: "s", profile: profile}); err == nil {
-		t.Fatal("a malformed profile must fail")
+	writeFile(t, profile, "example.com/m/pkg/tests/a\tTestOne\tlots\n")
+	if _, err := run("", true, []string{testDir}, rotation{mod: 2, seed: "s", profile: profile}); err == nil {
+		t.Fatal("a malformed cost must fail")
+	}
+	writeFile(t, profile, "example.com/m/pkg/tests/a\tTestOne\n")
+	if _, err := run("", true, []string{testDir}, rotation{mod: 2, seed: "s", profile: profile}); err == nil {
+		t.Fatal("a short profile line must fail")
 	}
 }
 
@@ -201,5 +173,12 @@ func TestRotationBalance(t *testing.T) {
 		if ideal := total / mod; picked < ideal*9/10 || picked > ideal*11/10 {
 			t.Fatalf("seed %d picked %d ms, ideal %d ms", b, picked, ideal)
 		}
+	}
+}
+
+func writeFile(t *testing.T, path, content string) {
+	t.Helper()
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
 	}
 }

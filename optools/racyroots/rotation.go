@@ -24,7 +24,7 @@ import (
 	"strings"
 )
 
-// rotation puts one of mod buckets of the sequential roots under -race.
+// rotation puts one of mod buckets of the roots under -race.
 //
 // The buckets are a fixed partition that depends only on the checked-in
 // sources and cost profile, never on the seed: profiled roots are spread by
@@ -52,25 +52,22 @@ func (r rotation) apply(module string, roots []rootClass) error {
 			return err
 		}
 	}
-	type seqRoot struct {
+	type bucketRoot struct {
 		index int
 		key   string // import path<TAB>root, the profile's key
 		cost  int64
 	}
-	var profiled, unprofiled []seqRoot
+	var profiled, unprofiled []bucketRoot
 	for i, root := range roots {
-		if root.reason != "-" {
-			continue
-		}
 		pkg := module
 		if root.rel != "." {
 			pkg += "/" + root.rel
 		}
 		key := pkg + "\t" + root.name
 		if cost, ok := costs[key]; ok && cost > 0 {
-			profiled = append(profiled, seqRoot{i, key, cost})
+			profiled = append(profiled, bucketRoot{i, key, cost})
 		} else {
-			unprofiled = append(unprofiled, seqRoot{i, key, 0})
+			unprofiled = append(unprofiled, bucketRoot{i, key, 0})
 		}
 	}
 	sort.Slice(profiled, func(a, b int) bool {

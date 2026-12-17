@@ -585,7 +585,11 @@ UT_LIGHT_COST_PROFILE ?= $(ROOT_DIR)/optools/testdata/ut_light_cost_profile.tsv
 # A cold race run can spend over an hour in light/issues/embedded before the
 # heavy/engine/plan stages start. Keep per-package UT_TIMEOUT unchanged and
 # leave enough time after TERM for checkpoint flushing and artifact upload.
-UT_HARD_TIMEOUT ?= 120m
+# The nightly full-race run (a scheduled or manually dispatched GitHub Actions
+# run, .github/workflows/ut-race-nightly.yaml) runs every embedded root under
+# -race, so it gets twice the budget; run_ut.sh also doubles its UT_TIMEOUT.
+UT_NIGHTLY ?= $(if $(filter schedule workflow_dispatch,$(GITHUB_EVENT_NAME)),1,0)
+UT_HARD_TIMEOUT ?= $(if $(filter 1,$(UT_NIGHTLY)),240m,120m)
 # Emit one bounded progress heartbeat per interval while UT is running.
 UT_HEARTBEAT_INTERVAL ?= 60
 # Optional: build embedded race binaries with one compiler while the issues
@@ -633,7 +637,7 @@ UT_OVERLAP_LIGHT_PARALLEL ?= 2
 # to receive TERM and bounded KILL cleanup in sequence.
 UT_HELPER_TERM_GRACE_TICKS ?= 60
 export UT_EMBEDDED_BATCHES
-export UT_SHARD UT_HARD_TIMEOUT UT_HEARTBEAT_INTERVAL UT_PREBUILD_EMBEDDED UT_PREBUILD_MIN_FREE_KB UT_EMBEDDED_HARD_TIMEOUT_SECONDS UT_ISSUES_BATCHES UT_ISSUES_BATCH_PARALLEL UT_EMBEDDED_PACKAGE_PARALLEL UT_OVERLAP_PLAN PLAN_RACE_PARALLEL PLAN_TEST_PARALLEL UT_OVERLAP_LIGHT UT_OVERLAP_LIGHT_PARALLEL UT_LIGHT_PARALLEL UT_LINK_PARALLEL UT_GOLD_LINKER UT_HNSW_IN_LIGHT UT_HELPER_TERM_GRACE_TICKS UT_RACE_COST_PROFILE UT_LIGHT_COST_PROFILE
+export UT_SHARD UT_NIGHTLY UT_HARD_TIMEOUT UT_HEARTBEAT_INTERVAL UT_PREBUILD_EMBEDDED UT_PREBUILD_MIN_FREE_KB UT_EMBEDDED_HARD_TIMEOUT_SECONDS UT_ISSUES_BATCHES UT_ISSUES_BATCH_PARALLEL UT_EMBEDDED_PACKAGE_PARALLEL UT_OVERLAP_PLAN PLAN_RACE_PARALLEL PLAN_TEST_PARALLEL UT_OVERLAP_LIGHT UT_OVERLAP_LIGHT_PARALLEL UT_LIGHT_PARALLEL UT_LINK_PARALLEL UT_GOLD_LINKER UT_HNSW_IN_LIGHT UT_HELPER_TERM_GRACE_TICKS UT_RACE_COST_PROFILE UT_LIGHT_COST_PROFILE
 # Native compilation runs before Go tests, so it can use an explicit UT CPU
 # budget without increasing peak race-test memory. With the default UT value,
 # omit -j and preserve recursive make's jobserver contract: a plain make stays

@@ -15,12 +15,15 @@
 package optools
 
 import (
+	"os"
+	"os/exec"
+	"strings"
 	"testing"
 	"time"
 )
 
-// The pooled embedded wave runs each root exactly once: a racy root from the
-// package's race binary, every other root from the binary built without
+// The pooled embedded wave runs each root exactly once: a rotated root from
+// the package's race binary, every other root from the binary built without
 // -race. Each test binary here applies -test.run and -test.skip itself and
 // records what it ran.
 func TestEmbeddedPoolRunsOnlyRacyRootsUnderRace(t *testing.T) {
@@ -80,12 +83,12 @@ function logger() { printf '%s %s\n' "$1" "$2" >> "$CASE_DIR/messages"; }
 trap handle_ut_termination TERM
 UT_PARALLEL=8 OSTYPE_PREFIX=linux UT_EMBEDDED_BATCHES=4 UT_EMBEDDED_PACKAGE_PARALLEL=4
 UT_PREBUILD_MIN_FREE_KB=1 UT_TIMEOUT=17 TAGS=matrixone_test
-UT_EMBEDDED_RACE_SCOPE=racy
+UT_EMBEDDED_RACE_SCOPE=rotate
 root=github.com/matrixorigin/matrixone/pkg/tests
 scope="$root/upgrade"$'\n'"$root/arrowload"$'\n'"$root/sqlintegration/multicn"$'\n'"$root/dml"$'\n'"$root/sqlintegration"$'\n'"$root/issues"
 shard_engine=1 engine_package=example/engine engine_race_parallel=3
 function run_engine_stage() { ENGINE_STAGE_DONE=1; }
-# TestZ is racy in source but missing from the binary: harmless.
+# TestZ is selected in source but missing from the binary: harmless.
 function list_racy_test_roots() {
  local dir
  printf '%s\n' "$@" > "$CASE_DIR/classified"
@@ -163,7 +166,7 @@ function list_racy_test_roots() {
 case "$MODE" in
  scope-all) UT_EMBEDDED_RACE_SCOPE=all ;;
  scope-invalid) UT_EMBEDDED_RACE_SCOPE=some ;;
- *) UT_EMBEDDED_RACE_SCOPE=racy ;;
+ *) UT_EMBEDDED_RACE_SCOPE=rotate ;;
 esac
 [[ "$MODE" != bad-divisor ]] || UT_NORACE_COST_DIVISOR=0
 split_pooled_jobs_by_race_need || exit 90
@@ -196,9 +199,9 @@ example/a|da|a.test|^(TestA2|TestA9)\$||0|15000"
 esac
 [[ "$(dump)" == "$expected" ]] || { printf 'got:\n%s\nwant:\n%s\n' "$(dump)" "$expected" >&2; exit 93; }
 case "$MODE" in
- classifier-failure) grep -q 'cannot classify embedded roots' "$CASE_DIR/messages" || exit 94 ;;
- bad-output|unknown-dir) grep -q 'unexpected classifier output' "$CASE_DIR/messages" || exit 95 ;;
- scope-invalid) grep -q 'UT_EMBEDDED_RACE_SCOPE must be racy or all' "$CASE_DIR/messages" || exit 96 ;;
+ classifier-failure) grep -q 'cannot select the rotation bucket' "$CASE_DIR/messages" || exit 94 ;;
+ bad-output|unknown-dir) grep -q 'unexpected racyroots output' "$CASE_DIR/messages" || exit 95 ;;
+ scope-invalid) grep -q 'UT_EMBEDDED_RACE_SCOPE must be rotate or all' "$CASE_DIR/messages" || exit 96 ;;
  bad-divisor) grep -q 'UT_NORACE_COST_DIVISOR must be a positive integer' "$CASE_DIR/messages" || exit 97 ;;
 esac
 `
@@ -220,7 +223,7 @@ package=github.com/matrixorigin/matrixone/pkg/embed
 binary="$CASE_DIR/embed.test"
 touch "$binary" "$CASE_DIR/embed.norace.test"
 chmod +x "$binary" "$CASE_DIR/embed.norace.test"
-UT_EMBEDDED_RACE_SCOPE=racy
+UT_EMBEDDED_RACE_SCOPE=rotate
 UT_RACE_COST_PROFILE="$CASE_DIR/profile"
 classified=(TestSingle1 TestSingle2 TestDual TestA TestB TestC TestUnknown)
 function list_racy_test_roots() {
@@ -286,37 +289,76 @@ got=$(race_rotation_args | tr '\n' ' ') || exit 90
 [[ "$got" == "$WANT" ]] || { printf 'got %q want %q\n' "$got" "$WANT" >&2; exit 91; }
 [[ -z "$WARN" ]] || grep -q "$WARN" "$CASE_DIR/messages" || exit 92
 [[ "$UT_EMBEDDED_RACE_SCOPE" == "$SCOPE" ]] || { printf 'scope %s want %s\n' "$UT_EMBEDDED_RACE_SCOPE" "$SCOPE" >&2; exit 93; }
+[[ "$UT_TIMEOUT" == "${WANT_TIMEOUT:-40}" ]] || { printf 'UT_TIMEOUT %s want %s\n' "$UT_TIMEOUT" "${WANT_TIMEOUT:-40}" >&2; exit 94; }
 `
 	today := time.Now().UTC().Format("2006-01-02")
 	for _, tc := range []struct {
 		name string
 		env  []string
 	}{
-		{"default", []string{"UT_RACE_ROTATION_SEED=abc123", "WANT=-rotate 16 -seed abc123 ", "SCOPE=racy"}},
-		{"explicit", []string{"UT_RACE_ROTATION=7", "UT_RACE_ROTATION_SEED=s", "WANT=-rotate 7 -seed s ", "SCOPE=racy"}},
-		{"off", []string{"UT_RACE_ROTATION=0", "WANT=", "SCOPE=racy"}},
+		{"default", []string{"UT_RACE_ROTATION_SEED=abc123", "WANT=-rotate 16 -seed abc123 ", "SCOPE=rotate"}},
+		{"explicit", []string{"UT_RACE_ROTATION=7", "UT_RACE_ROTATION_SEED=s", "WANT=-rotate 7 -seed s ", "SCOPE=rotate"}},
+		{"off", []string{"UT_RACE_ROTATION=0", "WANT=", "SCOPE=rotate"}},
 		// The harness checkout is not a repository: fall back to the date.
-		{"no-commit", []string{"WANT=-rotate 16 -seed " + today + " ", "SCOPE=racy"}},
-		{"bad-mod", []string{"UT_RACE_ROTATION=x", "UT_RACE_ROTATION_SEED=s", "WANT=-rotate 1 -seed s ", "WARN=UT_RACE_ROTATION must be", "SCOPE=racy"}},
-		{"bad-seed", []string{"UT_RACE_ROTATION_SEED=a b", "WANT=-rotate 1 -seed all ", "WARN=UT_RACE_ROTATION_SEED must be", "SCOPE=racy"}},
-		{"nightly", []string{"GITHUB_EVENT_NAME=schedule", "UT_RACE_ROTATION_SEED=s", "WANT=-rotate 16 -seed s ", "SCOPE=all"}},
-		{"nightly-dispatch", []string{"GITHUB_EVENT_NAME=workflow_dispatch", "UT_RACE_ROTATION_SEED=s", "WANT=-rotate 16 -seed s ", "SCOPE=all"}},
-		{"nightly-override", []string{"GITHUB_EVENT_NAME=schedule", "SCOPE_OVERRIDE=racy", "UT_RACE_ROTATION_SEED=s", "WANT=-rotate 16 -seed s ", "SCOPE=racy"}},
+		{"no-commit", []string{"WANT=-rotate 16 -seed " + today + " ", "SCOPE=rotate"}},
+		{"bad-mod", []string{"UT_RACE_ROTATION=x", "UT_RACE_ROTATION_SEED=s", "WANT=-rotate 1 -seed s ", "WARN=UT_RACE_ROTATION must be", "SCOPE=rotate"}},
+		{"bad-seed", []string{"UT_RACE_ROTATION_SEED=a b", "WANT=-rotate 1 -seed all ", "WARN=UT_RACE_ROTATION_SEED must be", "SCOPE=rotate"}},
+		// The nightly run races every root and doubles the per-package timeout.
+		{"nightly", []string{"GITHUB_EVENT_NAME=schedule", "UT_RACE_ROTATION_SEED=s", "WANT=-rotate 16 -seed s ", "SCOPE=all", "WANT_TIMEOUT=80"}},
+		{"nightly-dispatch", []string{"GITHUB_EVENT_NAME=workflow_dispatch", "UT_RACE_ROTATION_SEED=s", "WANT=-rotate 16 -seed s ", "SCOPE=all", "WANT_TIMEOUT=80"}},
+		{"nightly-override", []string{"GITHUB_EVENT_NAME=schedule", "SCOPE_OVERRIDE=rotate", "UT_RACE_ROTATION_SEED=s", "WANT=-rotate 16 -seed s ", "SCOPE=rotate", "WANT_TIMEOUT=80"}},
+		{"nightly-explicit", []string{"UT_NIGHTLY=1", "UT_RACE_ROTATION_SEED=s", "WANT=-rotate 16 -seed s ", "SCOPE=all", "WANT_TIMEOUT=80"}},
+		{"nightly-off", []string{"GITHUB_EVENT_NAME=schedule", "UT_NIGHTLY=0", "UT_RACE_ROTATION_SEED=s", "WANT=-rotate 16 -seed s ", "SCOPE=rotate"}},
 		// A PR seeds by its number: reruns and new pushes keep the share.
-		{"pr-event", []string{"EVENT={\"pull_request\":{\"number\":34923,\"head\":{\"sha\":\"abc\"}}}", "WANT=-rotate 16 -seed pr-34923 ", "SCOPE=racy"}},
-		{"pr-event-explicit-seed", []string{"EVENT={\"pull_request\":{\"number\":7}}", "UT_RACE_ROTATION_SEED=s", "WANT=-rotate 16 -seed s ", "SCOPE=racy"}},
-		{"non-pr-event", []string{"EVENT={\"ref\":\"refs/heads/main\"}", "WANT=-rotate 16 -seed " + today + " ", "SCOPE=racy"}},
-		{"bad-event", []string{"EVENT={\"pull_request\":{\"number\":\"1; rm\"}}", "WANT=-rotate 16 -seed " + today + " ", "SCOPE=racy"}},
-		{"profile", []string{"UT_RACE_COST_PROFILE=/dev/null", "UT_RACE_ROTATION_SEED=s", "WANT=-rotate 16 -seed s -profile /dev/null ", "SCOPE=racy"}},
-		{"missing-profile", []string{"UT_RACE_COST_PROFILE=/nonexistent/profile.tsv", "UT_RACE_ROTATION_SEED=s", "WANT=-rotate 16 -seed s ", "SCOPE=racy"}},
-		{"pull-request", []string{"GITHUB_EVENT_NAME=pull_request_target", "UT_RACE_ROTATION_SEED=s", "WANT=-rotate 16 -seed s ", "SCOPE=racy"}},
+		{"pr-event", []string{"EVENT={\"pull_request\":{\"number\":34923,\"head\":{\"sha\":\"abc\"}}}", "WANT=-rotate 16 -seed pr-34923 ", "SCOPE=rotate"}},
+		{"pr-event-explicit-seed", []string{"EVENT={\"pull_request\":{\"number\":7}}", "UT_RACE_ROTATION_SEED=s", "WANT=-rotate 16 -seed s ", "SCOPE=rotate"}},
+		{"non-pr-event", []string{"EVENT={\"ref\":\"refs/heads/main\"}", "WANT=-rotate 16 -seed " + today + " ", "SCOPE=rotate"}},
+		{"bad-event", []string{"EVENT={\"pull_request\":{\"number\":\"1; rm\"}}", "WANT=-rotate 16 -seed " + today + " ", "SCOPE=rotate"}},
+		{"profile", []string{"UT_RACE_COST_PROFILE=/dev/null", "UT_RACE_ROTATION_SEED=s", "WANT=-rotate 16 -seed s -profile /dev/null ", "SCOPE=rotate"}},
+		{"missing-profile", []string{"UT_RACE_COST_PROFILE=/nonexistent/profile.tsv", "UT_RACE_ROTATION_SEED=s", "WANT=-rotate 16 -seed s ", "SCOPE=rotate"}},
+		{"pull-request", []string{"GITHUB_EVENT_NAME=pull_request_target", "UT_RACE_ROTATION_SEED=s", "WANT=-rotate 16 -seed s ", "SCOPE=rotate"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			env := append([]string{"GITHUB_EVENT_NAME=", "WARN="}, tc.env...)
+			env := append([]string{"GITHUB_EVENT_NAME=", "WARN=", "UT_TIMEOUT=40"}, tc.env...)
 			if out, err := scheduleHarness(t, script, env...); err != nil {
 				t.Fatalf("%v\n%s", err, out)
 			}
 		})
+	}
+}
+
+// Make gives the nightly run twice the hard budget; an explicit value wins.
+func TestNightlyHardTimeout(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{nil, "0 120m"},
+		{[]string{"GITHUB_EVENT_NAME=pull_request_target"}, "0 120m"},
+		{[]string{"GITHUB_EVENT_NAME=schedule"}, "1 240m"},
+		{[]string{"GITHUB_EVENT_NAME=workflow_dispatch"}, "1 240m"},
+		{[]string{"UT_NIGHTLY=1"}, "1 240m"},
+		{[]string{"GITHUB_EVENT_NAME=schedule", "UT_HARD_TIMEOUT=300m"}, "1 300m"},
+	} {
+		args := append([]string{"--no-print-directory", "-s", "-f", "Makefile", "-f", "-", "print-nightly"}, tc.args...)
+		cmd := exec.CommandContext(t.Context(), "make", args...)
+		cmd.Dir = ".."
+		cmd.Stdin = strings.NewReader(".PHONY: print-nightly\nprint-nightly:\n\t@printf '%s %s\\n' \"$$UT_NIGHTLY\" \"$$UT_HARD_TIMEOUT\"\n")
+		for _, value := range os.Environ() {
+			key, _, _ := strings.Cut(value, "=")
+			if strings.HasPrefix(key, "UT_") || strings.HasPrefix(key, "GITHUB_") || key == "MAKEFLAGS" || key == "MFLAGS" || key == "MAKEOVERRIDES" {
+				continue
+			}
+			cmd.Env = append(cmd.Env, value)
+		}
+		out, err := cmd.Output()
+		if err != nil {
+			t.Fatalf("%v: %v", tc.args, err)
+		}
+		if got := strings.TrimSpace(string(out)); got != tc.want {
+			t.Errorf("%v: got %q, want %q", tc.args, got, tc.want)
+		}
 	}
 }
