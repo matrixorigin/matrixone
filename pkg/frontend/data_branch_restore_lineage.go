@@ -413,7 +413,7 @@ func loadCurrentRestoredBranchLineage(
 }
 
 func refreshRestoredBranchLineageSnapshot(ctx context.Context, bh BackgroundExec) error {
-	back, ok := bh.(*backExec)
+	back, ok := unwrapBackgroundExec(bh).(*backExec)
 	if !ok {
 		return nil
 	}

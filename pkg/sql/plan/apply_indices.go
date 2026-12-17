@@ -1523,11 +1523,14 @@ func (builder *QueryBuilder) buildHintedIndexBackfillJoin(idxDef *plan.IndexDef,
 		return -1, -1, nil
 	}
 	idxTag := builder.genNewBindTag()
-	idxObjRef, idxTableDef, err := builder.compCtx.ResolveIndexTableByRef(node.ObjRef, idxDef.IndexTableName, snapshot)
+	idxObjRef, idxTableDef, err := builder.resolveScanIndex(node, idxDef, snapshot)
 	if err != nil {
 		return -1, -1, err
 	}
 	if idxObjRef == nil || idxTableDef == nil {
+		if node.QueryPublicationRef != 0 {
+			return -1, -1, nil
+		}
 		return -1, -1, moerr.NewInternalErrorf(builder.GetContext(), "index table metadata for %s is unavailable", idxDef.IndexName)
 	}
 	if len(idxTableDef.Cols) < 2 {
@@ -1551,10 +1554,11 @@ func (builder *QueryBuilder) buildHintedIndexBackfillJoin(idxDef *plan.IndexDef,
 			IsIndexScan: true, IndexName: idxDef.IndexName, BelongToTable: node.ObjRef.ObjName,
 			Parts: slices.Clone(idxDef.Parts), IsUnique: idxDef.Unique, IndexTableName: idxDef.IndexTableName,
 		},
-		BindingTags:  []int32{idxTag},
-		ScanSnapshot: node.ScanSnapshot,
-		OriginViews:  append([]string(nil), node.OriginViews...),
-		DirectView:   node.DirectView,
+		BindingTags:         []int32{idxTag},
+		ScanSnapshot:        node.ScanSnapshot,
+		QueryPublicationRef: node.QueryPublicationRef,
+		OriginViews:         append([]string(nil), node.OriginViews...),
+		DirectView:          node.DirectView,
 	}, builder.ctxByNode[node.NodeId])
 	builder.inheritIndexHints(idxNodeID, node.NodeId)
 	joinNodeID := builder.appendNode(&plan.Node{
@@ -1598,11 +1602,14 @@ func (builder *QueryBuilder) tryCoveringIndexScan(idxDef *plan.IndexDef, node *p
 		snapshot = &Snapshot{}
 	}
 	idxTag := builder.genNewBindTag()
-	idxObjRef, idxTableDef, err := builder.compCtx.ResolveIndexTableByRef(node.ObjRef, idxDef.IndexTableName, snapshot)
+	idxObjRef, idxTableDef, err := builder.resolveScanIndex(node, idxDef, snapshot)
 	if err != nil {
 		return -1, err
 	}
 	if idxObjRef == nil || idxTableDef == nil {
+		if node.QueryPublicationRef != 0 {
+			return -1, nil
+		}
 		return -1, moerr.NewInternalErrorf(builder.GetContext(), "index table metadata for %s is unavailable", idxDef.IndexName)
 	}
 	if len(idxTableDef.Cols) < 2 {
@@ -1640,13 +1647,14 @@ func (builder *QueryBuilder) tryCoveringIndexScan(idxDef *plan.IndexDef, node *p
 			IsIndexScan: true, IndexName: idxDef.IndexName, BelongToTable: node.ObjRef.ObjName,
 			Parts: slices.Clone(idxDef.Parts), IsUnique: idxDef.Unique, IndexTableName: idxDef.IndexTableName,
 		},
-		FilterList:   newFilters,
-		Limit:        node.Limit,
-		Offset:       node.Offset,
-		BindingTags:  []int32{idxTag},
-		ScanSnapshot: node.ScanSnapshot,
-		OriginViews:  append([]string(nil), node.OriginViews...),
-		DirectView:   node.DirectView,
+		FilterList:          newFilters,
+		Limit:               node.Limit,
+		Offset:              node.Offset,
+		BindingTags:         []int32{idxTag},
+		ScanSnapshot:        node.ScanSnapshot,
+		QueryPublicationRef: node.QueryPublicationRef,
+		OriginViews:         append([]string(nil), node.OriginViews...),
+		DirectView:          node.DirectView,
 	}
 	builder.tightenCoveringIndexRange(idxDef, node, idxNode, colMap)
 	idxNodeID := builder.appendNode(idxNode, builder.ctxByNode[node.NodeId])
@@ -3459,9 +3467,12 @@ func (builder *QueryBuilder) tryIndexOnlyScanWithOrigFilters(idxDef *IndexDef, n
 	}
 
 	idxTag := builder.genNewBindTag()
-	idxObjRef, idxTableDef, e := builder.compCtx.ResolveIndexTableByRef(node.ObjRef, idxDef.IndexTableName, scanSnapshot)
+	idxObjRef, idxTableDef, e := builder.resolveScanIndex(node, idxDef, scanSnapshot)
 	if e != nil {
 		panic(e)
+	}
+	if node.QueryPublicationRef != 0 && idxTableDef == nil {
+		return -1
 	}
 	colMap, err := builder.regularIndexColumnMap(idxDef, node, idxTag, idxTableDef)
 	if err != nil {
@@ -3524,16 +3535,17 @@ func (builder *QueryBuilder) tryIndexOnlyScanWithOrigFilters(idxDef *IndexDef, n
 	}
 
 	idxTableNode := &plan.Node{
-		NodeType:      plan.Node_TABLE_SCAN,
-		TableDef:      idxTableDef,
-		IndexScanInfo: idxScanInfo,
-		ObjRef:        idxObjRef,
-		ParentObjRef:  node.ObjRef,
-		FilterList:    newFilterList,
-		Limit:         node.Limit,
-		Offset:        node.Offset,
-		BindingTags:   []int32{idxTag},
-		ScanSnapshot:  node.ScanSnapshot,
+		NodeType:            plan.Node_TABLE_SCAN,
+		TableDef:            idxTableDef,
+		IndexScanInfo:       idxScanInfo,
+		ObjRef:              idxObjRef,
+		ParentObjRef:        node.ObjRef,
+		FilterList:          newFilterList,
+		Limit:               node.Limit,
+		Offset:              node.Offset,
+		BindingTags:         []int32{idxTag},
+		ScanSnapshot:        node.ScanSnapshot,
+		QueryPublicationRef: node.QueryPublicationRef,
 	}
 	if leadingEqualCond && indexRangeFiltersAreTotal(node) {
 		builder.installSecondaryIndexPrefixRanges(idxDef, node, idxTableNode, leadingPos, colMap)
@@ -3960,11 +3972,11 @@ func (builder *QueryBuilder) prepareIndexJoinWithBudget(idxDef *IndexDef, node *
 		}
 	}
 	idxTag := builder.genNewBindTag()
-	idxObjRef, idxTableDef, err := builder.compCtx.ResolveIndexTableByRef(node.ObjRef, idxDef.IndexTableName, scanSnapshot)
+	idxObjRef, idxTableDef, err := builder.resolveScanIndex(node, idxDef, scanSnapshot)
 	if err != nil {
 		return nil, err
 	}
-	if filterType == KeySetIndexCondition && (idxObjRef == nil || idxTableDef == nil) {
+	if (filterType == KeySetIndexCondition || node.QueryPublicationRef != 0) && (idxObjRef == nil || idxTableDef == nil) {
 		return nil, nil
 	}
 	if reservation != nil && !reservation.budget.revalidate(node.FilterList, filterIdx, reservation.work, builder.indexKeySetCostStats(node.Stats), builder.scanHintsForceIndexes(node)) {
@@ -4040,14 +4052,15 @@ func (builder *QueryBuilder) publishIndexJoinWithOrigFilters(prepared *preparedI
 	}
 
 	idxTableNode := &plan.Node{
-		NodeType:      plan.Node_TABLE_SCAN,
-		TableDef:      idxTableDef,
-		ObjRef:        idxObjRef,
-		IndexScanInfo: idxScanInfo,
-		ParentObjRef:  DeepCopyObjectRef(node.ObjRef),
-		FilterList:    []*plan.Expr{idxFilter},
-		BindingTags:   []int32{idxTag},
-		ScanSnapshot:  node.ScanSnapshot,
+		NodeType:            plan.Node_TABLE_SCAN,
+		TableDef:            idxTableDef,
+		ObjRef:              idxObjRef,
+		IndexScanInfo:       idxScanInfo,
+		ParentObjRef:        DeepCopyObjectRef(node.ObjRef),
+		FilterList:          []*plan.Expr{idxFilter},
+		BindingTags:         []int32{idxTag},
+		ScanSnapshot:        node.ScanSnapshot,
+		QueryPublicationRef: node.QueryPublicationRef,
 	}
 	// appendNode derives statistics. Publish the complete access predicate so
 	// the scan and its parent join cannot retain a leading-prefix-only estimate.
@@ -4434,9 +4447,12 @@ selectIndex:
 				continue
 			}
 
-			idxObjRef, idxTableDef, err := builder.compCtx.ResolveIndexTableByRef(leftChild.ObjRef, idxDef.IndexTableName, scanSnapshot)
+			idxObjRef, idxTableDef, err := builder.resolveScanIndex(leftChild, idxDef, scanSnapshot)
 			if err != nil {
 				return -1, err
+			}
+			if leftChild.QueryPublicationRef != 0 && idxTableDef == nil {
+				continue
 			}
 			if idxObjRef == nil || idxTableDef == nil || len(idxTableDef.Cols) < 2 || leftChild.ObjRef == nil ||
 				leftChild.TableDef.Pkey == nil || len(leftChild.BindingTags) == 0 {
@@ -4541,15 +4557,16 @@ selectIndex:
 			}
 
 			idxTableNode := &plan.Node{
-				NodeType:      plan.Node_TABLE_SCAN,
-				TableDef:      idxTableDef,
-				ObjRef:        idxObjRef,
-				IndexScanInfo: idxScanInfo,
-				ParentObjRef:  DeepCopyObjectRef(leftChild.ObjRef),
-				BindingTags:   []int32{idxTag},
-				ScanSnapshot:  leftChild.ScanSnapshot,
-				OriginViews:   append([]string(nil), leftChild.OriginViews...),
-				DirectView:    leftChild.DirectView,
+				NodeType:            plan.Node_TABLE_SCAN,
+				TableDef:            idxTableDef,
+				ObjRef:              idxObjRef,
+				IndexScanInfo:       idxScanInfo,
+				ParentObjRef:        DeepCopyObjectRef(leftChild.ObjRef),
+				BindingTags:         []int32{idxTag},
+				ScanSnapshot:        leftChild.ScanSnapshot,
+				QueryPublicationRef: leftChild.QueryPublicationRef,
+				OriginViews:         append([]string(nil), leftChild.OriginViews...),
+				DirectView:          leftChild.DirectView,
 			}
 			if hasRuntimeFilter {
 				idxTableNode.RuntimeFilterProbeList =
