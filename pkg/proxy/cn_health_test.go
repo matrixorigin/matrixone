@@ -489,6 +489,37 @@ func TestCNHealthChecker_SweepKeepsInFlightProbe(t *testing.T) {
 	require.Equal(t, 0, h.unhealthyCount())
 }
 
+func TestCNHealthChecker_SweepKeepsRecentOrdinaryAttempts(t *testing.T) {
+	clock := newFakeClock()
+	h := newCNHealthChecker(
+		withCNHealthClock(clock.Now),
+		withCNHealthFailThreshold(2),
+		withCNHealthCooldown(5*time.Second, 30*time.Second),
+		withCNHealthSweep(10*time.Minute, time.Second),
+	)
+
+	// Create a healthy entry, then start two ordinary connects just before
+	// its original idle deadline.
+	h.pick([]*CNServer{{uuid: "cn1"}})
+	clock.advance(10*time.Minute - time.Second)
+	first, _ := h.pick([]*CNServer{{uuid: "cn1"}})
+	second, _ := h.pick([]*CNServer{{uuid: "cn1"}})
+	clock.advance(2 * time.Second)
+	h.pick([]*CNServer{{uuid: "trigger"}})
+	require.Contains(t, h.breakers, "cn1")
+
+	// Both in-flight results must still reach the same breaker and trip it.
+	h.reportFailure(first[0])
+	h.reportFailure(second[0])
+	require.Equal(t, 2, h.breakers["cn1"].consecutiveFailures)
+	require.Equal(t, clock.Now().Add(5*time.Second), h.breakers["cn1"].openUntil)
+
+	// A genuinely idle entry is still reclaimed after its cooldown and TTL.
+	clock.advance(11 * time.Minute)
+	h.pick([]*CNServer{{uuid: "trigger"}})
+	require.NotContains(t, h.breakers, "cn1")
+}
+
 func TestCNHealthChecker_ConcurrentAccess(t *testing.T) {
 	clock := newFakeClock()
 	h := newTestBreaker(clock)

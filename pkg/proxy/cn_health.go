@@ -95,6 +95,9 @@ type cnBreaker struct {
 	// lastFailure is when the most recent failure was reported. It is used to
 	// detect idle entries that can be swept.
 	lastFailure time.Time
+	// lastAdmission tracks recent ordinary connects without changing cooldown
+	// timing. A pending connect must retain its breaker until it can report.
+	lastAdmission time.Time
 }
 
 // cnHealthChecker is a per-CN circuit breaker used by the router to avoid
@@ -338,6 +341,7 @@ func (h *cnHealthChecker) admit(cn *CNServer, probe bool, b *cnBreaker) {
 	b.nextAttemptID++
 	cn.healthGeneration = b.generation
 	cn.healthAttemptID = b.nextAttemptID
+	b.lastAdmission = h.now()
 	if probe {
 		b.probeInFlight = true
 		b.probeAttemptID = cn.healthAttemptID
@@ -348,7 +352,7 @@ func (h *cnHealthChecker) admit(cn *CNServer, probe bool, b *cnBreaker) {
 // sweepStale removes idle breaker entries to bound the map under CN churn.
 // The caller must hold h.mu. An entry is idle when it is not in an active
 // cooldown (healthy, or its cooldown has already expired), has no half-open
-// probe in flight, and has reported no failure within staleTTL. Such entries
+// probe in flight, and has had no failure or admission within staleTTL. Such entries
 // belong to CNs that briefly failed and then went quiet (most commonly because
 // they were removed from the cluster). Deleting them is safe: an absent entry
 // is treated as healthy, and a CN that is still genuinely unhealthy keeps
@@ -365,7 +369,11 @@ func (h *cnHealthChecker) sweepStale(now time.Time) {
 		// otherwise the probe's later report would land on a fresh entry and
 		// reset its failure history.
 		probing := b.probeInFlight && now.Before(b.probeDeadline)
-		if !inActiveCooldown && !probing && now.Sub(b.lastFailure) > h.staleTTL {
+		lastActivity := b.lastFailure
+		if b.lastAdmission.After(lastActivity) {
+			lastActivity = b.lastAdmission
+		}
+		if !inActiveCooldown && !probing && now.Sub(lastActivity) > h.staleTTL {
 			delete(h.breakers, uuid)
 		}
 	}
