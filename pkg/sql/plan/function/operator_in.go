@@ -19,6 +19,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/container/nulls"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
@@ -452,6 +453,11 @@ func (op *opOperatorIntegerIn[T]) eval(parameters []*vector.Vector, result vecto
 		// A NULL probe row is a NULL result. Set them all at once: a call per
 		// row to add each one cost more than the rest of the loop.
 		resultNulls.Or(probeNulls)
+		if probeNulls.Len() > int64(length) {
+			// A LIMIT shortens a vector without clearing its NULL bits past
+			// the new length; keep them out of the result's NULL count.
+			nulls.RemoveRange(resultNulls, uint64(length), uint64(resultNulls.Len()))
+		}
 		for i, v := range values[:length] {
 			if probeNulls.Contains(uint64(i)) {
 				continue

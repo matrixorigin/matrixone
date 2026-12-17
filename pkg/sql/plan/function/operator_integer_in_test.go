@@ -63,10 +63,16 @@ func checkIntegerMembership[T constraints.Integer](t *testing.T, typ types.T, me
 					out := vector.NewFunctionResultWrapper(types.T_bool.ToType(), proc.Mp())
 					defer out.Free()
 					// The same closure processes multiple batches and vector shapes.
-					for _, rows := range []int{len(probes), 0, len(probes)} {
+					// A LIMIT shortens a vector without clearing its NULL bits past
+					// the new length: the shortened batch drops the NULL last row.
+					for _, rows := range []int{len(probes), 0, len(probes) - 1, len(probes)} {
+						if !constant {
+							input.SetLength(rows)
+						}
 						require.NoError(t, out.PreExtendAndReset(rows))
 						require.NoError(t, fn([]*vector.Vector{input, list}, out, proc, rows))
 						result := out.GetResultVector()
+						wantNulls := 0
 						for i := 0; i < rows; i++ {
 							physical := i
 							v := probes[physical]
@@ -82,10 +88,14 @@ func checkIntegerMembership[T constraints.Integer](t *testing.T, typ types.T, me
 							}
 							wantNull := mode == "all_null" || mode == "const_null" || !constant && physical == len(probes)-1 || !found && nullable
 							require.Equal(t, wantNull, result.IsNull(uint64(i)), "row %d", i)
-							if !wantNull {
+							if wantNull {
+								wantNulls++
+							} else {
 								require.Equal(t, found != (name == "not_in"), vector.GetFixedAtWithTypeCheck[bool](result, i), "row %d", i)
 							}
 						}
+						// Sort trusts the NULL count, so no NULL may sit past the rows.
+						require.Equal(t, wantNulls, result.GetNulls().Count(), "rows %d", rows)
 					}
 				})
 			}
