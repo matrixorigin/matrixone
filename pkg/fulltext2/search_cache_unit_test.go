@@ -25,6 +25,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -32,6 +33,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex"
 	veccache "github.com/matrixorigin/matrixone/pkg/vectorindex/cache"
+	cuvscdc "github.com/matrixorigin/matrixone/pkg/vectorindex/cuvs"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/sqlexec"
 	"github.com/stretchr/testify/require"
 )
@@ -68,6 +70,80 @@ func TestFulltext2SearchNewAndUnloaded(t *testing.T) {
 	require.ErrorContains(t, s.SearchFloat32(proc, nil, vectorindex.RuntimeConfig{}, nil, nil), "not supported")
 }
 
+func TestFulltext2CacheDistinguishesEmptyGenerations(t *testing.T) {
+	b := NewBuilder("tail", int32(types.T_int64))
+	feed(t, b, int64(42), "apple")
+	seg, err := b.Finish()
+	require.NoError(t, err)
+	frame, err := FrameSegment(seg)
+	require.NoError(t, err)
+	for _, into := range []bool{false, true} {
+		t.Run(map[bool]string{false: "Search", true: "SearchInto"}[into], func(t *testing.T) {
+			sp, mp := mockSqlProc(t)
+			cfg := testStorageCfg()
+			c := veccache.NewVectorIndexCache()
+			t.Cleanup(c.Destroy)
+			var chunks []TailChunk
+			var tailReads int
+			swapRunSql(t, func(_ *sqlexec.SqlProcess, sql string) (executor.Result, error) {
+				var result *batch.Batch
+				switch {
+				case strings.Contains(sql, "MIN(chunk_id)"):
+					if len(chunks) == 0 {
+						result = tailBoundsBatch(mp, -1, -1)
+					} else {
+						result = tailBoundsBatch(mp, chunks[0].ChunkId, chunks[len(chunks)-1].ChunkId)
+					}
+				case strings.Contains(sql, "MAX(timestamp)"), strings.Contains(sql, "LENGTH("):
+					result = int64Batch(mp, 0)
+				case strings.Contains(sql, vectorindex.CdcTailId):
+					tailReads++
+					result = tailChunkBatch(mp, chunks)
+				default:
+					return executor.Result{}, nil // no base segments
+				}
+				return executor.Result{Mp: mp, Batches: []*batch.Batch{result}}, nil
+			})
+			search := func(term string, hits int) {
+				q := Fulltext2Query{Pattern: []byte(term), Algo: BM25}
+				rt := vectorindex.RuntimeConfig{Limit: 1}
+				handle := NewFulltext2Search(cfg)
+				if into {
+					var out vectorindex.SearchOutput
+					require.NoError(t, c.SearchInto(sp, cfg.IndexTable, handle, q, rt, &out))
+					require.Equal(t, hits, out.Keys.N)
+					require.Len(t, out.Dists, hits)
+					return
+				}
+				keys, scores, err := c.Search(sp, cfg.IndexTable, handle, q, rt)
+				require.NoError(t, err)
+				require.Len(t, keys, hits)
+				require.Len(t, scores, hits)
+			}
+			search("apple", 0)
+			_, cached := c.IndexMap.Load(cfg.IndexTable)
+			require.False(t, cached, "storage with no physical rows must reload on the next search")
+
+			chunks = []TailChunk{{ChunkId: 3, Data: cuvscdc.FrameCdcChunk(nil, nil, 0, 0, 0)}}
+			search("apple", 0)
+			marker, cached := c.IndexMap.Load(cfg.IndexTable)
+			require.True(t, cached, "a persisted marker is a durable generation")
+			require.Equal(t, 2, tailReads, "the next search loaded the new generation")
+			require.Equal(t, int64(3), marker.(*veccache.VectorIndexSearch).Algo.(*Fulltext2Search).loadedTail)
+
+			c.Remove(cfg.IndexTable) // the existing local CDC invalidation path
+			chunks = append(chunks, splitFrameChunks(4, frame)...)
+			search("banana", 0)
+			populated, cached := c.IndexMap.Load(cfg.IndexTable)
+			require.True(t, cached, "a normal zero-hit query must keep its generation")
+			search("apple", 1)
+			warm, _ := c.IndexMap.Load(cfg.IndexTable)
+			require.Same(t, populated, warm)
+			require.Equal(t, 3, tailReads, "the hit used the same warm generation")
+		})
+	}
+}
+
 func TestFulltext2SearchLoadFailurePreservesOtherGeneration(t *testing.T) {
 	loadedBasePool.clearAll()
 	loadedTailPool.clearAll()
@@ -83,7 +159,7 @@ func TestFulltext2SearchLoadFailurePreservesOtherGeneration(t *testing.T) {
 	}, 0)
 	require.NoError(t, err)
 	view.Free()
-	tailViews, _ := loadedTailPool.installAndAcquire("db.__store", newTailState(1, 1, []*Segment{NewSegment("tail-1", 0)}, nil))
+	tailViews, _ := loadedTailPool.installAndAcquire("db.__store", newTailState(1, 1, 1, []*Segment{NewSegment("tail-1", 0)}, nil))
 	freeSegs(tailViews)
 
 	sp, mp := mockSqlProc(t)
@@ -137,7 +213,7 @@ func TestFulltext2SearchLoadConsumesInvalidationReasonAfterSuccess(t *testing.T)
 				case strings.Contains(sql, "MAX(timestamp)"):
 					return executor.Result{Mp: mp, Batches: []*batch.Batch{int64Batch(mp, 11)}}, nil
 				case strings.Contains(sql, "MAX(chunk_id)"):
-					return executor.Result{Mp: mp, Batches: []*batch.Batch{int64Batch(mp, 22)}}, nil
+					return executor.Result{Mp: mp, Batches: []*batch.Batch{tailBoundsBatch(mp, 22, 22)}}, nil
 				case strings.Contains(sql, "LENGTH("):
 					return executor.Result{Mp: mp, Batches: []*batch.Batch{int64Batch(mp, 0)}}, nil
 				default:
@@ -576,13 +652,14 @@ func TestVectorIndexCacheRetriesSupersededFulltext2Load(t *testing.T) {
 }
 
 // TestStaleGenSqls pins the cache-freshness generation queries: MAX(timestamp) over the
-// metadata table (REBUILD/MERGE signal) and MAX(chunk_id) over the tag=1 CdcTail (CDC-append
-// signal), scoped to (CdcTailId, tag=1) so a base sub-index cannot mask a fresh append.
+// metadata table and MIN/MAX(chunk_id) over the tag=1 CdcTail, scoped to the
+// CDC tail so a base sub-index cannot mask a fresh append or replacement.
 func TestStaleGenSqls(t *testing.T) {
 	cfg := TableConfig{DbName: "db", IndexTable: "__store", MetadataTable: "__meta"}
 	tsSQL, tailSQL := StaleGenSqls(cfg)
 	require.Contains(t, tsSQL, "MAX(timestamp)")
 	require.Contains(t, tsSQL, "`db`.`__meta`")
+	require.Contains(t, tailSQL, "MIN(chunk_id)")
 	require.Contains(t, tailSQL, "MAX(chunk_id)")
 	require.Contains(t, tailSQL, "`db`.`__store`")
 	require.Contains(t, tailSQL, "tag = 1")             // tag=Tag_CdcEvents
@@ -702,19 +779,17 @@ func TestLoadGenerationHappy(t *testing.T) {
 	n := 0
 	runSql = func(_ *sqlexec.SqlProcess, _ string) (executor.Result, error) {
 		n++
-		bat := batch.NewWithSize(1)
-		bat.Vecs[0] = vector.NewVec(types.T_int64.ToType())
-		v := int64(11)
+		bat := int64Batch(mp, 11)
 		if n == 2 {
-			v = 22
+			bat.Clean(mp)
+			bat = tailBoundsBatch(mp, 13, 22)
 		}
-		require.NoError(t, vector.AppendFixed[int64](bat.Vecs[0], v, false, mp))
-		bat.SetRowCount(1)
 		return executor.Result{Mp: mp, Batches: []*batch.Batch{bat}}, nil
 	}
-	ts, tail, err := LoadGeneration(nil, TableConfig{DbName: "db", MetadataTable: "m", IndexTable: "s"})
+	ts, first, tail, err := LoadGeneration(nil, TableConfig{DbName: "db", MetadataTable: "m", IndexTable: "s"})
 	require.NoError(t, err)
-	require.Equal(t, int64(11), ts)   // MAX(timestamp)
+	require.Equal(t, int64(11), ts) // MAX(timestamp)
+	require.Equal(t, int64(13), first)
 	require.Equal(t, int64(22), tail) // MAX(chunk_id) tag=1
 }
 
@@ -728,7 +803,7 @@ func TestLoadGenerationRecover(t *testing.T) {
 	runSql = func(_ *sqlexec.SqlProcess, _ string) (executor.Result, error) {
 		panic("simulated executor teardown")
 	}
-	_, _, err := LoadGeneration(nil, TableConfig{DbName: "db", MetadataTable: "m", IndexTable: "s"})
+	_, _, _, err := LoadGeneration(nil, TableConfig{DbName: "db", MetadataTable: "m", IndexTable: "s"})
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "LoadGeneration recovered")
 }
@@ -744,6 +819,33 @@ func TestFulltext2IsStaleQueryError(t *testing.T) {
 	stale, err := s.IsStale()
 	require.Error(t, err)
 	require.True(t, stale)
+}
+
+func TestFulltext2IsStaleWhenOnlyTailMinChanges(t *testing.T) {
+	const service = "ft2-stale-tail-bounds"
+	moruntime.RunTest(service, func(moruntime.Runtime) {
+		mp := mpool.MustNewZero()
+		sp := sqlexec.NewSqlProcessWithContext(&sqlexec.SqlContext{CNUuid: service})
+		cfg := testStorageCfg()
+		tsSQL, tailSQL := StaleGenSqls(cfg)
+		minChunk := int64(3)
+		installPersistenceExecutor(t, sp, func(sql string, _ executor.StatementOption) (executor.Result, error) {
+			if sql == tsSQL {
+				return executor.Result{Mp: mp, Batches: []*batch.Batch{int64Batch(mp, 5)}}, nil
+			}
+			require.Equal(t, tailSQL, sql)
+			return executor.Result{Mp: mp, Batches: []*batch.Batch{tailBoundsBatch(mp, minChunk, 8)}}, nil
+		})
+		s := &Fulltext2Search{cfg: cfg, cnUUID: service, genValid: true, loadedTs: 5, loadedTailMin: 3, loadedTail: 8}
+		stale, err := s.IsStale()
+		require.NoError(t, err)
+		require.False(t, stale)
+
+		minChunk = 8
+		stale, err = s.IsStale()
+		require.NoError(t, err)
+		require.True(t, stale)
+	})
 }
 
 // TestFulltext2SearchInto pins the box-free LIMIT path: SearchInto fills the caller-owned
