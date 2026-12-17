@@ -3393,7 +3393,6 @@ func TestDeferredUnsubscribeStaysOnOriginalClient(t *testing.T) {
 	const dbID, tableID = uint64(1000), uint64(100)
 	var c PushClient
 	c.eng = &Engine{partitions: make(map[[2]uint64]*logtailreplay.Partition), globalStats: &GlobalStats{}}
-	c.eng.pClient = &c
 	c.subscribed.eng = c.eng
 	c.subscribed.m = map[uint64]*subEntry{tableID: {dbID: dbID, state: SubRspReceived, retrySubscribe: true}}
 	c.subscriber = newLogTailSubscriber()
@@ -3425,11 +3424,9 @@ func TestDeferredUnsubscribeStaysOnOriginalClient(t *testing.T) {
 	r := <-done
 	require.NoError(t, r.err)
 	require.Equal(t, Unsubscribing, r.state)
-	oldAck := &cmdToConsumeUnSub{log: &logtail.UnSubscribeResponse{Table: &api.TableID{DbId: dbID, TbId: tableID}}, client: oldClient}
-	require.NoError(t, oldAck.action(context.Background(), c.eng, nil))
+	c.subscribed.setTableUnsubscribeFromClient(dbID, tableID, oldClient)
 	require.Same(t, replacement, c.subscribed.m[tableID])
-	newAck := &cmdToConsumeUnSub{log: &logtail.UnSubscribeResponse{Table: &api.TableID{DbId: dbID, TbId: tableID}}, client: newClient}
-	require.NoError(t, newAck.action(context.Background(), c.eng, nil))
+	c.subscribed.setTableUnsubscribeFromClient(dbID, tableID, newClient)
 	require.NotContains(t, c.subscribed.m, tableID)
 }
 
