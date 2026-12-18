@@ -59,16 +59,25 @@ func TestGroupBucketRemovalAccounting(t *testing.T) {
 		require.NoError(t, err)
 		fs := &spillRemovalFS{err: tc.err}
 		bucket := &spillBucket{fileFS: fs, name: "bucket", diskToken: token}
-		for i := range 2 {
-			err = bucket.free()
-			if i == 0 && tc.used != 0 {
-				require.ErrorIs(t, err, tc.err)
-			} else {
-				require.NoError(t, err)
-			}
-			require.Equal(t, 1, fs.calls)
-			require.Equal(t, tc.used, gen.SpillDiskUsed())
-			require.Equal(t, tc.used, budget.SpillDiskUsed())
+		err = bucket.free()
+		if tc.used != 0 {
+			require.ErrorIs(t, err, tc.err)
+		} else {
+			require.NoError(t, err)
+		}
+		require.Equal(t, tc.used, gen.SpillDiskUsed())
+		require.Equal(t, tc.used, budget.SpillDiskUsed())
+		wantCalls := 1
+		if tc.used != 0 {
+			require.Equal(t, 2, fs.calls)
+			fs.err = nil
+			wantCalls = 3
+		}
+		for range 2 {
+			require.NoError(t, bucket.free())
+			require.Equal(t, wantCalls, fs.calls)
+			require.Zero(t, gen.SpillDiskUsed())
+			require.Zero(t, budget.SpillDiskUsed())
 		}
 	}
 }

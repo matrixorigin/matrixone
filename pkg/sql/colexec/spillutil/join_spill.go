@@ -450,17 +450,16 @@ func (w *BucketWriter) getSpillFileService(proc *process.Process) (fileservice.M
 func (w *BucketWriter) Created() bool { return w.created }
 
 func (w *BucketWriter) Close() {
-	var err error
 	if w.created && w.fileFS != nil && w.Name != "" {
-		err = w.fileFS.RemoveFile(context.Background(), w.Name)
+		err := message.RemoveSpillFile(func() error { return w.fileFS.RemoveFile(context.Background(), w.Name) })
+		if err != nil {
+			logutil.Errorf("remove JOIN spill file %q: %v; retaining disk charge", w.Name, err)
+			return
+		}
 	}
 	w.created = false
 	w.fileFS = nil
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		logutil.Errorf("remove JOIN spill file %q: %v; retaining disk charge", w.Name, err)
-	} else {
-		w.diskReservation.Release()
-	}
+	w.diskReservation.Release()
 	w.diskReservation = nil
 }
 

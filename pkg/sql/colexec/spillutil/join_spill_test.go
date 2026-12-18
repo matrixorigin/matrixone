@@ -64,11 +64,20 @@ func TestBucketWriterRemovalAccounting(t *testing.T) {
 		require.NoError(t, err)
 		fs := &spillRemovalFS{err: tc.err}
 		writer := BucketWriter{created: true, fileFS: fs, Name: "bucket", diskReservation: token}
+		writer.Close()
+		require.Equal(t, tc.used, gen.SpillDiskUsed())
+		require.Equal(t, tc.used, budget.SpillDiskUsed())
+		wantCalls := 1
+		if tc.used != 0 {
+			require.Equal(t, 2, fs.calls)
+			fs.err = nil
+			wantCalls = 3
+		}
 		for range 2 {
 			writer.Close()
-			require.Equal(t, 1, fs.calls)
-			require.Equal(t, tc.used, gen.SpillDiskUsed())
-			require.Equal(t, tc.used, budget.SpillDiskUsed())
+			require.Equal(t, wantCalls, fs.calls)
+			require.Zero(t, gen.SpillDiskUsed())
+			require.Zero(t, budget.SpillDiskUsed())
 		}
 	}
 }

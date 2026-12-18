@@ -69,11 +69,20 @@ func TestSpillBundleRemovalAccounting(t *testing.T) {
 		bundle := &spillFileBundle{entries: map[int]*spillFileEntry{
 			0: {created: true, fs: fs, name: "bucket", diskToken: token},
 		}}
+		bundle.release()
+		require.Equal(t, tc.used, gen.SpillDiskUsed())
+		require.Equal(t, tc.used, budget.SpillDiskUsed())
+		wantCalls := 1
+		if tc.used != 0 {
+			require.Equal(t, 2, fs.calls)
+			fs.err = nil
+			wantCalls = 3
+		}
 		for range 2 {
 			bundle.release()
-			require.Equal(t, 1, fs.calls)
-			require.Equal(t, tc.used, gen.SpillDiskUsed())
-			require.Equal(t, tc.used, budget.SpillDiskUsed())
+			require.Equal(t, wantCalls, fs.calls)
+			require.Zero(t, gen.SpillDiskUsed())
+			require.Zero(t, budget.SpillDiskUsed())
 		}
 	}
 }

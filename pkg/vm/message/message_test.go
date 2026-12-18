@@ -261,10 +261,18 @@ func TestSpillFileRemovalAccounting(t *testing.T) {
 			removes++
 			return tc.err
 		}, 1, 8, func() { releases++ })
+		require.ErrorIs(t, file.Close(), tc.wantErr)
+		require.Equal(t, tc.releases, releases)
+		wantCalls := 1
+		if tc.wantErr != nil {
+			require.Equal(t, 2, removes)
+			tc.err = nil
+			wantCalls = 3
+		}
 		for range 2 {
-			require.ErrorIs(t, file.Close(), tc.wantErr)
-			require.Equal(t, 1, removes)
-			require.Equal(t, tc.releases, releases)
+			require.NoError(t, file.Close())
+			require.Equal(t, wantCalls, removes)
+			require.Equal(t, 1, releases)
 		}
 	}
 }
@@ -515,4 +523,37 @@ func TestJoinMapBuildPayloadChecks(t *testing.T) {
 	require.Zero(t, jm.payloadColumnChecks[2], "unprojected column")
 	require.False(t, jm.BuildPayloadExceeds(1, 128), "use the caller's byte limit")
 	require.True(t, jm.BuildPayloadExceeds(1, 64))
+}
+
+func TestSpillFileTransientRemoval(t *testing.T) {
+	removes, releases := 0, 0
+	file := NewReopenableSpillFile(nil, func() error {
+		removes++
+		if removes == 1 {
+			return os.ErrPermission
+		}
+		return nil
+	}, 1, 8, func() { releases++ })
+	require.NoError(t, file.Close())
+	require.NoError(t, file.Close())
+	require.Equal(t, 2, removes)
+	require.Equal(t, 1, releases)
+}
+
+func TestSpillPayloadRemovalRetry(t *testing.T) {
+	fail := true
+	releases := 0
+	file := NewReopenableSpillFile(nil, func() error {
+		if fail {
+			return os.ErrPermission
+		}
+		return nil
+	}, 1, 8, func() { releases++ })
+	payload := SpillBuildPayload{Files: []*SpillFile{nil, file}}
+	require.ErrorIs(t, payload.Close(), os.ErrPermission)
+	require.Zero(t, releases)
+	fail = false
+	require.NoError(t, payload.Close())
+	require.Nil(t, payload.Files)
+	require.Equal(t, 1, releases)
 }

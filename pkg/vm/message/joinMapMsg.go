@@ -267,22 +267,28 @@ type SpillBuildPayload struct {
 }
 
 // Close releases payload ownership that has not been transferred to a
-// SpillEngine. It is safe on a partially populated payload and clears every
-// handle so repeated cleanup is harmless.
+// SpillEngine. It is safe on a partially populated payload and retains only
+// files whose removal still needs to be retried.
 func (p *SpillBuildPayload) Close() error {
 	if p == nil {
 		return nil
 	}
 	var firstErr error
+	pending := false
 	for i, file := range p.Files {
-		if file != nil {
-			if err := file.Close(); err != nil && firstErr == nil {
-				firstErr = err
-			}
+		retry, err := file.closeAndReportPending()
+		if err != nil && firstErr == nil {
+			firstErr = err
+		}
+		if retry {
+			pending = true
+		} else {
 			p.Files[i] = nil
 		}
 	}
-	p.Files = nil
+	if !pending {
+		p.Files = nil
+	}
 	p.BudgetRef = nil
 	return firstErr
 }
@@ -297,15 +303,15 @@ func (p *SpillBuildPayload) Close() error {
 // message -> process import cycle while still keeping physical cleanup with the
 // move-only payload.
 type SpillFile struct {
-	mu        sync.Mutex
-	fd        *os.File
-	open      func(context.Context) (*os.File, error)
-	remove    func() error
-	rows      int64
-	bytes     uint64
-	release   func()
-	closeOnce sync.Once
-	closeErr  error
+	mu       sync.Mutex
+	fd       *os.File
+	open     func(context.Context) (*os.File, error)
+	remove   func() error
+	rows     int64
+	bytes    uint64
+	release  func()
+	closeMu  sync.Mutex
+	closeErr error
 }
 
 // NewReopenableSpillFile creates a dormant spill payload. open must return the
@@ -424,34 +430,50 @@ func validateSpillFileDescriptor(fd *os.File, rows int64, bytes uint64) error {
 	return nil
 }
 
-func (f *SpillFile) Close() error {
-	if f == nil {
-		return nil
+// RemoveSpillFile retries once for transient storage failures. Callers retain
+// the name and disk reservation on failure so a later teardown can retry.
+func RemoveSpillFile(remove func() error) error {
+	var err error
+	for range 2 {
+		err = remove()
+		if err == nil || errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
 	}
-	f.closeOnce.Do(func() {
-		f.mu.Lock()
-		fd := f.fd
-		f.fd = nil
-		f.open = nil
-		f.mu.Unlock()
-		if fd != nil {
-			f.closeErr = fd.Close()
+	return err
+}
+
+func (f *SpillFile) Close() error {
+	_, err := f.closeAndReportPending()
+	return err
+}
+
+func (f *SpillFile) closeAndReportPending() (bool, error) {
+	if f == nil {
+		return false, nil
+	}
+	f.closeMu.Lock()
+	defer f.closeMu.Unlock()
+	f.mu.Lock()
+	fd := f.fd
+	f.fd = nil
+	f.open = nil
+	f.mu.Unlock()
+	if fd != nil {
+		f.closeErr = fd.Close()
+	}
+	if f.remove != nil {
+		if err := RemoveSpillFile(f.remove); err != nil {
+			logutil.Errorf("remove handed-off spill file: %v; retaining disk charge", err)
+			return true, errors.Join(f.closeErr, err)
 		}
-		if f.remove != nil {
-			err := f.remove()
-			f.remove = nil
-			if err != nil && !errors.Is(err, os.ErrNotExist) {
-				logutil.Errorf("remove handed-off spill file: %v; retaining disk charge", err)
-				f.closeErr = errors.Join(f.closeErr, err)
-				f.release = nil
-			}
-		}
-		if f.release != nil {
-			f.release()
-			f.release = nil
-		}
-	})
-	return f.closeErr
+		f.remove = nil
+	}
+	if f.release != nil {
+		f.release()
+		f.release = nil
+	}
+	return false, f.closeErr
 }
 
 func NewJoinMap(sels GroupSels, ihm *hashmap.IntHashMap, shm *hashmap.StrHashMap, delRows *bitmap.Bitmap, batches []*batch.Batch, m *mpool.MPool) *JoinMap {

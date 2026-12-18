@@ -16,7 +16,7 @@ package hashbuild
 
 import (
 	"context"
-	"errors"
+
 	"io"
 	"os"
 	"sync"
@@ -195,16 +195,11 @@ func (b *spillFileBundle) release() {
 		return
 	}
 	b.mu.Lock()
-	if b.released {
-		b.mu.Unlock()
-		return
-	}
+	defer b.mu.Unlock()
 	b.released = true
-	entries := b.entries
-	b.entries = nil
-	b.mu.Unlock()
-	for _, entry := range entries {
+	for id, entry := range b.entries {
 		if entry == nil {
+			delete(b.entries, id)
 			continue
 		}
 		if entry.file != nil {
@@ -215,13 +210,19 @@ func (b *spillFileBundle) release() {
 		}
 		entry.cacheToken.Release()
 		if entry.fs != nil && entry.name != "" {
-			err := entry.fs.RemoveFile(context.Background(), entry.name)
-			if err != nil && !errors.Is(err, os.ErrNotExist) {
+			err := message.RemoveSpillFile(func() error { return entry.fs.RemoveFile(context.Background(), entry.name) })
+			if err != nil {
+				// Keep only deletion ownership; the descriptor and cache are closed.
+				b.entries[id] = &spillFileEntry{fs: entry.fs, name: entry.name, diskToken: entry.diskToken}
 				logutil.Errorf("remove HashBuild spill file %q: %v; retaining disk charge", entry.name, err)
 				continue
 			}
 		}
 		entry.diskToken.Release()
+		delete(b.entries, id)
+	}
+	if len(b.entries) == 0 {
+		b.entries = nil
 	}
 }
 

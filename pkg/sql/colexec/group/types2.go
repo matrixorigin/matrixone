@@ -43,6 +43,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/util/trace"
 	"github.com/matrixorigin/matrixone/pkg/vm"
+	"github.com/matrixorigin/matrixone/pkg/vm/message"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"go.uber.org/zap"
 )
@@ -242,18 +243,16 @@ func (bkt *spillBucket) free() error {
 	if closeErr := bkt.closeFile(); err == nil {
 		err = closeErr
 	}
-	disk := bkt.diskToken
-	bkt.diskToken = nil
 	if bkt.fileFS != nil {
-		// Cancellation must not prevent deletion of a bucket owned by the query.
-		removeErr := bkt.fileFS.RemoveFile(context.Background(), bkt.name)
-		bkt.fileFS = nil
-		if removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
+		removeErr := message.RemoveSpillFile(func() error { return bkt.fileFS.RemoveFile(context.Background(), bkt.name) })
+		if removeErr != nil {
 			logutil.Errorf("remove GROUP spill file %q: %v; retaining disk charge", bkt.name, removeErr)
 			return errors.Join(err, removeErr)
 		}
+		bkt.fileFS = nil
 	}
-	disk.Release()
+	bkt.diskToken.Release()
+	bkt.diskToken = nil
 	return err
 }
 
