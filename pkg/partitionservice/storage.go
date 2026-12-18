@@ -368,9 +368,10 @@ func (s *storage) Redefine(
 			}
 			rs.Close()
 
-			// 2. Copy the source rows into the new partition layout.
-			copySQL, copyOpts := repartitionCopyStatement(def, tmp)
-			rs, err = txn.Exec(copySQL, copyOpts)
+			// Repartitioning preserves every existing materialized value. Generated
+			// expressions can depend on the original writer's session time zone.
+			sql, copyOpts := repartitionCopyStatement(def, tmp)
+			rs, err = txn.Exec(sql, copyOpts)
 			if err != nil {
 				return err
 			}
@@ -989,23 +990,22 @@ func (s *storage) updatePartitionCount(
 }
 
 func repartitionCopyStatement(def *plan.TableDef, target string) (string, executor.StatementOption) {
-	columns := make([]string, 0, len(def.Cols))
-	var copyGenerated bool
+	names := make([]string, 0, len(def.Cols))
+	var autoCols []string
 	for _, col := range def.Cols {
 		if col.Hidden {
 			continue
 		}
-		columns = append(columns, sqlquote.Ident(col.GetOriginCaseName()))
-		// MatrixOne materializes both STORED and VIRTUAL generated columns.
-		copyGenerated = copyGenerated || col.GeneratedCol != nil
+		names = append(names, sqlquote.Ident(col.GetOriginCaseName()))
+		if col.Typ.AutoIncr {
+			autoCols = append(autoCols, col.Name)
+		}
 	}
-	var opts executor.StatementOption
-	if copyGenerated {
-		opts = opts.WithAlterTableCopy(def.DbName, &plan.AlterCopyOpt{TargetTableName: target}, nil)
-	}
-	projection := strings.Join(columns, ", ")
+	slices.Sort(autoCols)
+	opts := executor.StatementOption{}.WithRepartitionCopy(def.DbName, def.Name, target, autoCols)
+	columns := strings.Join(names, ", ")
 	return fmt.Sprintf("insert into %s (%s) select %s from %s",
-		sqlquote.Ident(target), projection, projection, sqlquote.Ident(def.Name)), opts
+		sqlquote.Ident(target), columns, columns, sqlquote.Ident(def.Name)), opts
 }
 
 func partitionCreateOptions(stmt *tree.CreateTable, opts executor.StatementOption) executor.StatementOption {

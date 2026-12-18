@@ -323,6 +323,8 @@ func tableDumpExpressionSemantics(def *plan.TableDef) (signature string, legacyC
 	hash := sha256.New()
 	hasExpressions := false
 	generatedRefs := make([]bool, len(def.Cols))
+	var checkOrigin string
+	var quotedCheckRefs map[string]struct{}
 	var normalize func(*plan.Expr, byte) (*plan.Expr, error)
 	normalize = func(expr *plan.Expr, kind byte) (*plan.Expr, error) {
 		if expr == nil {
@@ -342,6 +344,15 @@ func tableDumpExpressionSemantics(def *plan.TableDef) (signature string, legacyC
 			}
 			if kind == 'g' {
 				generatedRefs[pos] = true
+			} else if name := def.Cols[pos].GetOriginCaseName(); legacyCompatible && !tableDumpLegacyIdentifier(name) {
+				// Released CHECK SQL quotes identifiers. Require that spelling
+				// for each unsafe reference in an archive without a profile.
+				if quotedCheckRefs == nil {
+					quotedCheckRefs = tableDumpQuotedIdentifiers(checkOrigin)
+				}
+				if _, quoted := quotedCheckRefs[strings.ToLower(name)]; !quoted {
+					legacyCompatible = false
+				}
 			}
 			out.Expr = &plan.Expr_Col{Col: &plan.ColRef{ColPos: ordinals[pos]}}
 		case *plan.Expr_Lit:
@@ -421,6 +432,8 @@ func tableDumpExpressionSemantics(def *plan.TableDef) (signature string, legacyC
 		}
 	}
 	for i, check := range def.Checks {
+		checkOrigin = check.GetOriginSql()
+		quotedCheckRefs = nil
 		if err := writeExpr('c', int32(i), check.GetCheck()); err != nil {
 			return "", false, err
 		}
@@ -610,6 +623,19 @@ func tableDumpSQLTokens(sql string) (tokens []tableDumpSQLToken, complete bool) 
 		}
 		tokens = append(tokens, tableDumpSQLToken{kind, text, scanner.PrePos, scanner.Pos})
 	}
+}
+
+func tableDumpQuotedIdentifiers(sql string) map[string]struct{} {
+	quoted := make(map[string]struct{})
+	tokens, complete := tableDumpSQLTokens(sql)
+	if complete {
+		for _, token := range tokens {
+			if token.kind == mysql.QUOTE_ID {
+				quoted[strings.ToLower(token.text)] = struct{}{}
+			}
+		}
+	}
+	return quoted
 }
 
 // A release hash could confuse a quoted column with a literal or operator
