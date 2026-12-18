@@ -28,7 +28,8 @@ func TestReadOnlyTransactionSQL(t *testing.T) {
 		ctx := t.Context()
 		cn, err := cluster.GetCNService(0)
 		require.NoError(t, err)
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
+		dsn := fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port)
+		db, err := sql.Open("mysql", dsn)
 		require.NoError(t, err)
 		defer db.Close()
 		conn, err := db.Conn(ctx)
@@ -167,6 +168,30 @@ func TestReadOnlyTransactionSQL(t *testing.T) {
 			var value int
 			require.NoError(t, fresh.QueryRowContext(ctx, "select @@transaction_read_only").Scan(&value))
 			require.Equal(t, 1, value)
+		})
+
+		t.Run("multi-clause global and session restore", func(t *testing.T) {
+			defer exec(t, "set session transaction read write", "set global transaction read write")
+			exec(t,
+				"set transaction isolation level read committed",
+				"set global transaction isolation level read committed , read write , isolation level read committed , read only",
+				"set session transaction isolation level read committed , read write , isolation level read committed , read only",
+				"set session transaction isolation level read committed , isolation level read uncommitted , isolation level repeatable read , isolation level serializable",
+				"set session transaction read write",
+				"set global transaction read write",
+			)
+			checkValue(t, "select @@session.transaction_read_only", 0)
+			checkValue(t, "select @@global.transaction_read_only", 0)
+			freshDB, err := sql.Open("mysql", dsn)
+			require.NoError(t, err)
+			defer freshDB.Close()
+			var value int
+			require.NoError(t, freshDB.QueryRowContext(ctx, "select @@transaction_read_only").Scan(&value))
+			require.Equal(t, 0, value)
+			_, err = freshDB.ExecContext(ctx, "create database if not exists ro_restore_probe_db")
+			require.NoError(t, err)
+			_, err = freshDB.ExecContext(ctx, "drop database ro_restore_probe_db")
+			require.NoError(t, err)
 		})
 	})
 }
