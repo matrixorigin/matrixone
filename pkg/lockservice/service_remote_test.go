@@ -1833,6 +1833,11 @@ func TestLockWithBindNotFound(t *testing.T) {
 			l1, l2, l3 *service,
 			table uint64) {
 
+			// Join the source keeper before installing the stale route. Otherwise
+			// KeepRemoteLock can populate s3's cache before txn3 and turn the
+			// missing-table response into a NewBind reply. s1 still renews its bind.
+			require.NoError(t, l2.remote.keeper.Close())
+
 			txnID3 := []byte("txn3")
 			observer := &bindNotFoundObserver{Client: l2.remote.client, txnID: txnID3, serviceID: l3.serviceID}
 			l2.remote.client = observer

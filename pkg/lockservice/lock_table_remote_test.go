@@ -1436,6 +1436,12 @@ func (c *bindNotFoundClient) Send(ctx context.Context, req *pb.Request) (*pb.Res
 }
 
 func TestRemoteBindNotFoundDeadline(t *testing.T) {
+	// The transaction and its lock keys share pools with checked service tests.
+	// Keep the checker active through Free and run its GC outside virtual time.
+	reuse.RunReuseTests(func() { testRemoteBindNotFoundDeadline(t) })
+}
+
+func testRemoteBindNotFoundDeadline(t *testing.T) {
 	const budget = 200 * time.Millisecond
 	for _, tc := range []struct {
 		name                   string
