@@ -5029,6 +5029,12 @@ func bindFuncExprImplByPlanExpr(ctx context.Context, name string, args []*Expr, 
 					args[idx] = userVariableTextRead(args[idx])
 					if argsType[idx].IsNumeric() {
 						(stringCollation{rank: 5}).apply(&typ)
+					} else if idx == 0 && (name == "reg_match" || name == "not_reg_match") {
+						// The regexp matcher reads the subject's collation. A
+						// CHAR/TEXT to VARCHAR cast must carry that metadata.
+						if collation, ok := expressionStringCollation(args[idx]); ok {
+							collation.apply(&typ)
+						}
 					}
 				}
 				if idx == 1 && args[idx].GetP() != nil && argsType[idx].Oid == types.T_text &&

@@ -72,3 +72,7 @@ select 'abc' rlike '';
 select 'abc' not regexp '';
 select 'abc' regexp 'a';
 select 'abc' rlike '^a';
+CREATE TABLE regexp_subject_collation (c CHAR(5) COLLATE utf8mb4_general_ci, t TEXT COLLATE utf8mb4_unicode_ci, b CHAR(5) COLLATE utf8mb4_bin);
+INSERT INTO regexp_subject_collation VALUES ('Alice', 'Alice', 'Alice');
+SELECT c REGEXP '^alice$' AS char_ci, t REGEXP '^alice$' AS text_ci, b REGEXP '^alice$' AS char_bin, c NOT REGEXP '^alice$' AS not_char_ci FROM regexp_subject_collation;
+DROP TABLE regexp_subject_collation;

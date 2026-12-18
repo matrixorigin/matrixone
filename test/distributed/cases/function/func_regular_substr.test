@@ -59,3 +59,4 @@ INSERT INTO t VALUES ('W * P', 'W + Z - O'), ('have has having', 'do does doing'
 INSERT INTO t VALUES ('XV*XZ', 'PP-ZZ-DXA'), ('aa bbb cc ddd', 'k ii lll oooo');
 SELECT REGEXP_SUBSTR(str1, '*'), REGEXP_SUBSTR(str2,'hav','hiv') FROM t;
 drop table t;
+SELECT REGEXP_SUBSTR('猫', '.', 2) AS at_end, REGEXP_SUBSTR('猫', '.', 1) AS at_start;

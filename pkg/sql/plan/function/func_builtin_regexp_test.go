@@ -588,8 +588,16 @@ func TestRegexpCharacterPositionsM4A(t *testing.T) {
 	if err != nil || !ok || got != "😀" {
 		t.Fatalf("substr: got %q, %v", got, err)
 	}
-	if _, _, err := rs.regularSubstr(".", input, 5, 1); err == nil {
-		t.Fatal("accepted position beyond last character")
+	for _, tc := range []struct {
+		input string
+		end   int64
+	}{{"猫", 2}, {input, 5}} {
+		match, value, err := rs.regularSubstr(".", tc.input, tc.end, 1)
+		require.NoError(t, err)
+		require.False(t, match)
+		require.Empty(t, value)
+		_, _, err = rs.regularSubstr(".", tc.input, tc.end+1, 1)
+		require.Error(t, err, "positions beyond the end boundary must be rejected")
 	}
 }
 

@@ -1020,7 +1020,9 @@ func regexpStartOffset(str string, pos int64) int {
 func (rs *regexpSet) regularSubstr(pat string, str string, pos, occurrence int64) (match bool, substr string, err error) {
 	// check position
 	start := regexpStartOffset(str, pos)
-	if pos < 1 || start == len(str) {
+	// A position immediately after the last character is searchable;
+	// offsets beyond it map to the same byte offset but remain invalid.
+	if pos < 1 || (start == len(str) && pos > int64(utf8.RuneCountInString(str))+1) {
 		return false, "", moerr.NewInvalidInputNoCtxf("regexp_substr: Index out of bounds in regular expression search. Search start position: %d, Search string length: %d", pos, utf8.RuneCountInString(str))
 	}
 	// check occurrence

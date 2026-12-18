@@ -58,6 +58,12 @@ func TestBinaryAssignmentWidthDiagnostics(t *testing.T) {
 				require.Equal(t, tc.fitting, value)
 				execSQLDB(t, ctx, db, "delete from "+table)
 
+				execSQLDB(t, ctx, db, "insert ignore into "+table+" values (0x6162636465)")
+				require.Equal(t, []uint16{1265}, mysqlWarningCodes(t, ctx, db))
+				require.NoError(t, db.QueryRowContext(ctx, "select hex(v) from "+table).Scan(&value))
+				require.Equal(t, "61626364", value)
+				execSQLDB(t, ctx, db, "delete from "+table)
+
 				execSQLDB(t, ctx, db, "set session sql_mode=''")
 				for _, literal := range []string{"'abcde'", "0x6162636465"} {
 					execSQLDB(t, ctx, db, "insert into "+table+" values ("+literal+")")
