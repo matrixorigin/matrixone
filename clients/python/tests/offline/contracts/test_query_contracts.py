@@ -688,6 +688,55 @@ def test_joined_mutation_fails_before_changing_rows(query_client, legacy, operat
     assert [r.value for r in query_client.query(Item).order_by(Item.id).all()] == [2, 1, None]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize('operation', ['update', 'delete'])
+@pytest.mark.parametrize('clause', ['group_by', 'having', 'both'])
+@pytest.mark.parametrize(
+    'query_client,legacy', [('sync', False), ('async', False), ('sync', True)], indirect=['query_client']
+)
+async def test_grouped_mutation_cannot_discard_select_clauses(query_client, legacy, clause, operation):
+    from matrixone.orm import Query
+
+    query = Query(Item, query_client) if legacy else query_client.query(Item)
+    query.select('id')
+    if clause != 'having':
+        query.group_by('id')
+    if clause != 'group_by':
+        query.having('COUNT(*) > ?', 1)
+    if clause == 'both':
+        assert await resolve(query.count()) == 0
+
+    with pytest.raises(ValueError, match='GROUP BY.*HAVING'):
+        if operation == 'update':
+            await resolve(query.update(value=99).execute())
+        else:
+            await resolve(query.delete())
+
+    rows = await resolve(query_client.query(Item).order_by(Item.id).all())
+    assert [(row.id, row.value) for row in rows] == [(1, 2), (2, 1), (3, None)]
+
+
+@pytest.mark.parametrize('operation', ['update', 'delete'])
+@pytest.mark.parametrize('clause', ['group_by', 'having', 'join'])
+def test_sql_builder_rejects_unrepresentable_mutation_clauses(operation, clause):
+    from matrixone.sql_builder import MatrixOneSQLBuilder
+
+    builder = MatrixOneSQLBuilder()
+    if operation == 'update':
+        builder.update('items').set(value=99)
+    else:
+        builder.delete_from('items')
+    if clause == 'group_by':
+        builder.group_by('id')
+    elif clause == 'having':
+        builder.having('COUNT(*) > ?', 1)
+    else:
+        builder.join('other', 'items.id = other.ref')
+
+    with pytest.raises(ValueError, match='Joined UPDATE/DELETE' if clause == 'join' else 'GROUP BY.*HAVING'):
+        builder.clone().build_with_parameter_substitution()
+
+
 @pytest.mark.parametrize('query_client', ['sync'], indirect=True)
 def test_legacy_mapped_physical_names_and_projection_order(query_client):
     from matrixone.orm import Query

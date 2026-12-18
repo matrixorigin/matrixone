@@ -27,6 +27,14 @@ from enum import Enum
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 
+def _validate_mutation_clauses(joins, group_by, having):
+    """Reject SELECT-only constraints before building a broader UPDATE or DELETE."""
+    if joins:
+        raise ValueError('Joined UPDATE/DELETE is not supported; use explicit SQL')
+    if group_by or having:
+        raise ValueError('UPDATE/DELETE does not support GROUP BY or HAVING; use explicit SQL')
+
+
 class SQLClause(Enum):
     """SQL clause types"""
 
@@ -431,6 +439,8 @@ class MatrixOneSQLBuilder:
     # SQL building methods
     def build(self) -> Tuple[str, List[Any]]:
         """Build the final SQL query and return (sql, params)"""
+        if self._query_type in ("UPDATE", "DELETE"):
+            _validate_mutation_clauses(self._joins, self._group_by_columns, self._having_conditions)
         if self._query_type == "INSERT":
             return self._build_insert()
         elif self._query_type == "UPDATE":
