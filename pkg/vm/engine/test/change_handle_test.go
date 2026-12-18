@@ -45,6 +45,7 @@ import (
 	pbtxn "github.com/matrixorigin/matrixone/pkg/pb/txn"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/util/fault"
+	"github.com/matrixorigin/matrixone/pkg/util/internalExecutor"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	cmd_util "github.com/matrixorigin/matrixone/pkg/vm/engine/cmd_util"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae"
@@ -87,6 +88,11 @@ func TestGetErrorMsg(t *testing.T) {
 	err = exec_sql(disttaeEngine, ctxWithTimeout, frontend.MoCatalogMoCdcWatermarkDDL)
 	require.NoError(t, err)
 	taskID := uuid.New().String()
+	// Only the task identity participates in the late error write fence.
+	require.NoError(t, exec_sql(disttaeEngine, ctxWithTimeout,
+		"create table mo_catalog.mo_cdc_task (account_id bigint unsigned, task_id uuid, primary key(account_id, task_id))"))
+	require.NoError(t, exec_sql(disttaeEngine, ctxWithTimeout,
+		fmt.Sprintf("insert into mo_catalog.mo_cdc_task values (%d, '%s')", accountId, taskID)))
 
 	ie := &mockCDCIE{de: disttaeEngine}
 	hasError, err := frontend.GetTableErrMsg(ctxWithTimeout, accountId, ie, taskID, &cdc.DbTableInfo{
@@ -108,8 +114,19 @@ func TestGetErrorMsg(t *testing.T) {
 	require.NoError(t, err)
 
 	values := fmt.Sprintf("(%d, '%s', '%s', '%s', '%s')", accountId, taskID, "test_db", "test_table", "error_msg")
-	err = exec_sql(disttaeEngine, ctxWithTimeout, cdc.CDCSQLBuilder.OnDuplicateUpdateWatermarkErrMsgSQL(values))
+	dropped := uuid.New().String()
+	rows := "ROW" + values + fmt.Sprintf(",ROW(%d, '%s', 'test_db', 'test_table', 'late'),ROW(%d, '%s', 'test_db', 'test_table', 'other')",
+		accountId, dropped, accountId+1, taskID)
+	err = exec_sql(disttaeEngine, ctxWithTimeout, cdc.CDCSQLBuilder.UpsertLiveWatermarkErrorsSQL(rows))
 	require.NoError(t, err)
+	for _, key := range []struct {
+		account uint32
+		id      string
+	}{{accountId, dropped}, {accountId + 1, taskID}} {
+		res := ie.Query(ctxWithTimeout, cdc.CDCSQLBuilder.GetTaskWatermarksSQL(uint64(key.account), key.id), internalExecutor.SessionOverrideOptions{})
+		require.NoError(t, res.Error())
+		require.Zero(t, res.RowCount(), "stale error must not recreate a watermark")
+	}
 
 	hasError, err = frontend.GetTableErrMsg(ctxWithTimeout, accountId, ie, taskID, &cdc.DbTableInfo{
 		SourceDbName:  "test_db",
