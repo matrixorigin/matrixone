@@ -940,7 +940,8 @@ var predefinedFunids = map[int]int{
 	STARLARK_UDF:             660,
 	JQ_UDF:                   661,
 	UDA:                      662,
-	FUNCTION_END_NUMBER:      663,
+	NATIVE_UDF:               663,
+	FUNCTION_END_NUMBER:      664,
 }
 
 func Test_funids(t *testing.T) {

@@ -2650,6 +2650,7 @@ type timeoutConnectSession struct {
 	*testIOSession
 	mu       sync.Mutex
 	failures int
+	dialTime time.Duration
 	timeouts []time.Duration
 	elapse   func(time.Duration)
 }
@@ -2659,7 +2660,8 @@ func (s *timeoutConnectSession) Connect(_ string, timeout time.Duration) error {
 	s.timeouts = append(s.timeouts, timeout)
 	attempt := len(s.timeouts)
 	s.mu.Unlock()
-	if attempt > s.failures {
+	if attempt > s.failures && s.dialTime < timeout {
+		s.elapse(s.dialTime)
 		return nil
 	}
 	s.elapse(timeout)
@@ -2707,6 +2709,7 @@ func newConnectTimeoutTestBackend(
 	t *testing.T,
 	connectTimeout time.Duration,
 	failures int,
+	opts ...BackendOption,
 ) (*remoteBackend, *timeoutConnectSession, *connectTestClock) {
 	t.Helper()
 	clock := newConnectTestClock()
@@ -2727,7 +2730,9 @@ func newConnectTimeoutTestBackend(
 		readStopper: readStopper,
 	}
 	rb.options.connectTimeout = connectTimeout
-	rb.options.connectAttemptTimeout = 50 * time.Millisecond
+	for _, opt := range opts {
+		opt(rb)
+	}
 	rb.options.connectNow = clock.Now
 	rb.options.connectWait = clock.Wait
 	rb.adjust()
@@ -2735,9 +2740,10 @@ func newConnectTimeoutTestBackend(
 }
 
 func TestBackendConnectAttemptTimeoutRecoversOnRetry(t *testing.T) {
-	rb, conn, clock := newConnectTimeoutTestBackend(t, 1150*time.Millisecond, 1)
+	rb, conn, clock := newConnectTimeoutTestBackend(t, 1150*time.Millisecond, 1,
+		WithBackendConnectAttemptTimeout(50*time.Millisecond))
 
-	err := rb.resetConn()
+	err := rb.resetConn(initialConnect)
 	require.NoError(t, err)
 	require.Equal(t,
 		[]time.Duration{50 * time.Millisecond, 50 * time.Millisecond},
@@ -2747,14 +2753,161 @@ func TestBackendConnectAttemptTimeoutRecoversOnRetry(t *testing.T) {
 }
 
 func TestBackendConnectAttemptTimeoutHonorsTotalBudget(t *testing.T) {
-	rb, conn, clock := newConnectTimeoutTestBackend(t, 1075*time.Millisecond, 2)
+	rb, conn, clock := newConnectTimeoutTestBackend(t, 1075*time.Millisecond, 2,
+		WithBackendConnectAttemptTimeout(50*time.Millisecond))
 
-	err := rb.resetConn()
+	err := rb.resetConn(initialConnect)
 	require.True(t, moerr.IsMoErrCode(err, moerr.ErrRPCTimeout), err)
 	require.Equal(t,
 		[]time.Duration{50 * time.Millisecond, 25 * time.Millisecond},
 		conn.connectTimeouts())
 	require.Equal(t, 1075*time.Millisecond, clock.Now().Sub(time.Unix(0, 0)))
+}
+
+func TestBackendInitialDialBudget(t *testing.T) {
+	const ms = time.Millisecond
+	retry := WithBackendInitialDialTimeout(2 * time.Second)
+	for _, tc := range []struct {
+		name     string
+		options  []BackendOption
+		failures int
+		dialTime time.Duration
+		want     []time.Duration
+		elapsed  time.Duration
+		timeout  bool
+	}{
+		{"default", nil, 1, 0, []time.Duration{5 * time.Second}, 5 * time.Second, true},
+		{"transient", []BackendOption{retry}, 1, 0, []time.Duration{2 * time.Second, 2800 * ms}, 2200 * ms, false},
+		{"persistent", []BackendOption{retry}, 2, 0, []time.Duration{2 * time.Second, 2800 * ms}, 5 * time.Second, true},
+		{"slow", []BackendOption{retry}, 0, 1500 * ms, []time.Duration{2 * time.Second}, 1500 * ms, false},
+		{"slow retry", []BackendOption{retry}, 0, 2500 * ms, []time.Duration{2 * time.Second, 2800 * ms}, 4700 * ms, false},
+		{"short budget", []BackendOption{retry, WithBackendConnectTimeout(3 * time.Second)}, 1, 0,
+			[]time.Duration{3 * time.Second}, 3 * time.Second, true},
+		{"shorter cap", []BackendOption{retry, WithBackendConnectAttemptTimeout(time.Second)}, 1, 0,
+			[]time.Duration{time.Second, time.Second}, 2 * time.Second, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rb, conn, clock := newConnectTimeoutTestBackend(t, 0, tc.failures, tc.options...)
+			conn.dialTime = tc.dialTime
+			start := clock.Now()
+			err := rb.resetConn(initialConnect)
+			if tc.timeout {
+				require.True(t, moerr.IsMoErrCode(err, moerr.ErrRPCTimeout), err)
+				require.ErrorIs(t, definitiveBackendCreateError(err), err)
+			} else {
+				require.NoError(t, err)
+			}
+			require.Equal(t, tc.want, conn.connectTimeouts())
+			require.Equal(t, tc.elapsed, clock.Now().Sub(start))
+		})
+	}
+}
+
+type slowDialFactory struct {
+	t        *testing.T
+	dialTime time.Duration
+	budgets  [][]time.Duration
+}
+
+func (f *slowDialFactory) Create(_ string, opts ...BackendOption) (Backend, error) {
+	opts = append([]BackendOption{WithBackendInitialDialTimeout(2 * time.Second)}, opts...)
+	rb, conn, _ := newConnectTimeoutTestBackend(f.t, 0, 0, opts...)
+	conn.dialTime = f.dialTime
+	err := rb.resetConn(initialConnect)
+	f.budgets = append(f.budgets, conn.connectTimeouts())
+	if err != nil {
+		return nil, err
+	}
+	return &testBackend{activeTime: time.Now()}, nil
+}
+
+func TestBackendInitialDialRecoveryAfterTimeout(t *testing.T) {
+	factory := &slowDialFactory{t: t, dialTime: 4 * time.Second}
+	rpc, err := NewClient(t.Name(), factory, WithClientDisableCircuitBreaker())
+	require.NoError(t, err)
+	defer func() { require.NoError(t, rpc.Close()) }()
+	c := rpc.(*client)
+	split := []time.Duration{2 * time.Second, 2800 * time.Millisecond}
+	full := []time.Duration{5 * time.Second}
+	create := func(remote string, want []time.Duration, timeout bool) Backend {
+		t.Helper()
+		before := len(factory.budgets)
+		b, err := c.createBackendWithBookkeeping(remote, false)
+		require.Len(t, factory.budgets, before+1)
+		require.Equal(t, want, factory.budgets[before])
+		if timeout {
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrRPCTimeout), err)
+			require.Nil(t, b)
+		} else {
+			require.NoError(t, err)
+			require.NotNil(t, b)
+		}
+		return b
+	}
+
+	// Each attempt needs 4s. Repeating the split on every replacement
+	// would prevent an unlock from ever reaching this owner.
+	create("owner", split, true)
+	create("other", split, true)
+	b := create("owner", full, false)
+	c.retireBackend("owner", b)
+	create("owner", split, true)
+	factory.dialTime = 6 * time.Second
+	create("owner", full, true)
+	factory.dialTime = 4 * time.Second
+	create("owner", full, false)
+	require.NoError(t, c.CloseBackendFor("other"))
+	create("other", split, true)
+}
+
+func TestBackendInitialDialFailureLogs(t *testing.T) {
+	core, logs := observer.New(zap.ErrorLevel)
+	rb, _, _ := newConnectTimeoutTestBackend(t, 0, 2,
+		WithBackendInitialDialTimeout(2*time.Second), WithBackendLogger(zap.New(core)))
+	require.True(t, moerr.IsMoErrCode(rb.resetConn(initialConnect), moerr.ErrRPCTimeout))
+	attempts := logs.FilterMessage("backend connection attempt failed").All()
+	require.Len(t, attempts, 2)
+	for i, entry := range attempts {
+		fields := entry.ContextMap()
+		require.Equal(t, "initial", fields["connect-phase"])
+		require.EqualValues(t, i+1, fields["attempt"])
+		require.Equal(t, fields["attempt-timeout"], fields["attempt-elapsed"])
+		require.Equal(t, time.Duration(1-i)*3*time.Second, fields["remaining-budget"])
+		require.Equal(t, i == 0, fields["can-retry"])
+	}
+}
+
+func TestBackendInitialDialCancelBackoff(t *testing.T) {
+	rb, conn, clock := newConnectTimeoutTestBackend(t, 0, 1, WithBackendInitialDialTimeout(2*time.Second))
+	rb.ctx, rb.cancel = context.WithCancel(context.Background())
+	defer rb.cancel()
+	rb.options.connectWait = func(ctx context.Context, delay time.Duration) error {
+		require.Equal(t, 200*time.Millisecond, delay)
+		rb.cancel()
+		return clock.Wait(ctx, delay)
+	}
+	require.ErrorIs(t, rb.resetConn(initialConnect), backendClosed)
+	require.Equal(t, []time.Duration{2 * time.Second}, conn.connectTimeouts())
+}
+
+func TestBackendInitialDialDoesNotChangeReconnect(t *testing.T) {
+	rb, conn, _ := newConnectTimeoutTestBackend(t, 0, 1, WithBackendInitialDialTimeout(2*time.Second))
+	rb.codec = newTestCodec()
+	rb.writeC = make(chan *Future, 1)
+	rb.mu.futures = make(map[uint64]*Future)
+	rb.pool.futures = &sync.Pool{New: func() any { return newFuture(rb.releaseFuture) }}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	f, err := rb.Send(ctx, newTestMessage(1))
+	require.NoError(t, err)
+	defer f.Close()
+	err = rb.handleResetConn()
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrRPCTimeout), err)
+	require.Equal(t, []time.Duration{5 * time.Second}, conn.connectTimeouts())
+	require.Len(t, rb.writeC, 1, "the write loop still owns queued requests")
+	rb.makeAllWritesDoneWithClosed()
+	_, err = f.Get()
+	require.ErrorIs(t, err, backendClosed)
 }
 
 func TestInactiveAfterCannotConnect(t *testing.T) {

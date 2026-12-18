@@ -2899,9 +2899,15 @@ message FunctionRef {
   uint64 database_id = 5;
 }
 
+// SqlRoutineImplementation is the in-process implementation record of a
+// SQL, Starlark or jq revision; RoutineCall.language tells them apart.
 message SqlRoutineImplementation {
   bytes definition_fingerprint = 1;
   int32 semantic_definition_schema_version = 2;
+  // The catalog body of a Starlark or jq function, which the call runs on
+  // the language's registered runtime. Empty for SQL, whose body the binder
+  // expands.
+  string body = 3;
 }
 
 message PythonRoutineImplementation {

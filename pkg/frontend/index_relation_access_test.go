@@ -214,6 +214,34 @@ func TestIndexRelationAccessCallerAndInternalScope(t *testing.T) {
 	require.Error(t, checkResolvedIndexRelation(body, index, index, "", 0))
 }
 
+func TestIndexRelationPitrTimestampOutsideUnixNanoRangeBeforeCatalog(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	proc.Ctx = defines.AttachAccountId(context.Background(), 0)
+	txnOp := mock_frontend.NewMockTxnOperator(ctrl)
+	txnOp.EXPECT().Txn().Return(txn.TxnMeta{}).AnyTimes()
+	storage := mock_frontend.NewMockEngine(ctrl)
+	lookupCalls := 0
+	storage.EXPECT().Database(gomock.Any(), "db", gomock.Any()).DoAndReturn(
+		func(context.Context, string, any) (engine.Database, error) {
+			lookupCalls++
+			return nil, errors.New("catalog lookup must not happen")
+		}).AnyTimes()
+	ses, _ := newObservedProtocolSession()
+	ses.SetFromRealUser(true)
+	ses.SetTenantInfo(&TenantInfo{Tenant: "sys", User: "reader", DefaultRole: "public"})
+	ses.txnHandler = InitTxnHandler("", storage, proc.Ctx, txnOp)
+	execCtx := &ExecCtx{reqCtx: proc.Ctx, ses: ses, proc: proc, input: &UserInput{}}
+	ses.txnCompileCtx = &TxnCompilerContext{execCtx: execCtx}
+
+	err := checkExplicitIndexTargetCatalog(execCtx, explicitIndexTarget{
+		database: "db", table: "t", pitrTimestamp: "2999-01-01 00:00:00",
+	})
+	require.ErrorContains(t, err, "outside the range representable by UnixNano")
+	require.Zero(t, lookupCalls)
+}
+
 func TestCloneIndexAdmissionRestoresSourceScopeOnError(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	proc := testutil.NewProcess(t)
