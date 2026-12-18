@@ -1360,8 +1360,35 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindReplace(
 		if cascade != nil {
 			err = builder.buildCyclicReplaceCascade(bindCtx, delCtx, actionTag, sharedStep, cascade)
 		} else {
+			builder.deleteFKActions = &deleteForeignKeyActions{
+				explicitStep:   actionStep,
+				explicitRowIDs: map[uint64][]int32{tableDef.TblId: {int32(delCtx.rowIdPos)}},
+				preRemap:       true,
+			}
+			defer func() {
+				builder.deleteFKActions = nil
+			}()
 			err = buildDeletePlans(builder.compCtx, builder, bindCtx, delCtx)
+			if err == nil {
+				err = builder.deleteFKActions.buildSetNullUpdates(builder.compCtx, builder, bindCtx)
+			}
 		}
+		if err == nil && len(builder.deferredGeneratedFkGuards) > 0 {
+			newColPos := make(map[string]int32, len(tableDef.Cols))
+			for _, col := range tableDef.Cols {
+				if pos, ok := colName2Idx[tableDef.Name+"."+col.Name]; ok {
+					newColPos[col.Name] = pos
+				}
+			}
+			err = builder.flushDeferredGeneratedFkGuards(&replaceTargetInfo{
+				tblID:       tableDef.TblId,
+				oldStep:     actionStep,
+				oldRowIDPos: int32(delCtx.rowIdPos),
+				newStep:     sharedStep,
+				newColPos:   newColPos,
+			})
+		}
+		builder.deleteFKActions = nil
 		putDmlPlanCtx(delCtx)
 		if err != nil {
 			return 0, err
