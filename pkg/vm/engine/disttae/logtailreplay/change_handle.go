@@ -1866,7 +1866,7 @@ func (p *baseHandle) objectFileExists(ctx context.Context, obj *objectio.ObjectE
 }
 
 type ChangeHandler struct {
-	isRecoveryMode  bool // When true, Case 2.2 (insert->delete) will keep the delete for CDC restart scenarios
+	isRecoveryMode  bool // Keep trailing deletes when the consumer may already hold the key.
 	tombstoneHandle *baseHandle
 	dataHandle      *baseHandle
 	coarseMaxRow    int
@@ -2059,6 +2059,7 @@ func NewChangesHandlerWithPartitionStateRange(
 		mp:                       mp,
 		scheduler:                tasks.NewParallelJobScheduler(LoadParallism),
 		pkFilter:                 engine.PKFilterFromContext(ctx),
+		isRecoveryMode:           engine.CollectChangesKeepTrailingDeletesFromContext(ctx),
 		enableCommitTSBlockPrune: true,
 		strictCommitTSBlockPrune: true,
 		enableDeleteChainResolve: true,
@@ -2130,7 +2131,7 @@ func newChangesHandlerWithCheckpointEntries(
 		primarySeqnum:  primarySeqnum,
 		mp:             mp,
 		scheduler:      tasks.NewParallelJobScheduler(LoadParallism),
-		isRecoveryMode: isRecoveryMode,
+		isRecoveryMode: isRecoveryMode || engine.CollectChangesKeepTrailingDeletesFromContext(ctx),
 		pkFilter:       engine.PKFilterFromContext(ctx),
 		debugLabel:     engine.CollectChangesDebugLabelFromContext(ctx),
 		retainRowID:    engine.RetainRowIDFromContext(ctx),
@@ -2461,19 +2462,20 @@ func NewChangesHandler(
 		return nil, moerr.NewErrStaleReadNoCtx(state.start.ToString(), start.ToString())
 	}
 	changeHandle = &ChangeHandler{
-		coarseMaxRow:  int(maxRow),
-		start:         start,
-		end:           end,
-		fs:            fs,
-		minTS:         state.start,
-		skipDeletes:   skipDeletes,
-		LogThreshold:  LogThreshold,
-		primarySeqnum: primarySeqnum,
-		mp:            mp,
-		scheduler:     tasks.NewParallelJobScheduler(LoadParallism),
-		pkFilter:      engine.PKFilterFromContext(ctx),
-		debugLabel:    engine.CollectChangesDebugLabelFromContext(ctx),
-		retainRowID:   engine.RetainRowIDFromContext(ctx),
+		coarseMaxRow:   int(maxRow),
+		start:          start,
+		end:            end,
+		fs:             fs,
+		minTS:          state.start,
+		skipDeletes:    skipDeletes,
+		LogThreshold:   LogThreshold,
+		primarySeqnum:  primarySeqnum,
+		mp:             mp,
+		scheduler:      tasks.NewParallelJobScheduler(LoadParallism),
+		isRecoveryMode: engine.CollectChangesKeepTrailingDeletesFromContext(ctx),
+		pkFilter:       engine.PKFilterFromContext(ctx),
+		debugLabel:     engine.CollectChangesDebugLabelFromContext(ctx),
+		retainRowID:    engine.RetainRowIDFromContext(ctx),
 	}
 	defer func() {
 		if err != nil {
@@ -2608,9 +2610,9 @@ func (p *ChangeHandler) quickNext(ctx context.Context, mp *mpool.MPool) (data, t
 // This ensures that for any pk, we only keep the most recent operation,
 // whether it's an insert/update from data batch or a delete from tombstone batch.
 //
-// isRecoveryMode: When true (e.g., CDC restart from checkpoint), Case 2.2 (first insert, last delete)
-// will keep the delete to ensure downstream consistency. When false (normal operation),
-// Case 2.2 deletes all rows since the net effect is "no change".
+// When isRecoveryMode is set by checkpoint recovery or an opted-in caller,
+// keep the trailing DELETE of an insert-then-delete key that the consumer may
+// already hold. In normal replay the pair has no net effect.
 func filterBatch(data, tombstone *batch.Batch, primarySeqnum int, skipDeletes bool, isRecoveryMode bool) (err error) {
 	if data == nil || tombstone == nil {
 		return
