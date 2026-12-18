@@ -1,0 +1,55 @@
+drop database if exists uda_bind;
+create database uda_bind;
+use uda_bind;
+create table t (g int, a int, d double);
+insert into t values (1, 1, 1.5), (1, 2, 2.5), (2, 3, null), (2, null, 4.0);
+create function avg_step(s double, n bigint, x double) returns (s double, n bigint) language starlark as 'def main(s, n, x): return (s + x, n + 1)' handler 'main';
+create function add_one(x bigint) returns bigint language sql as '$1 + 1';
+create function add_g(x bigint) returns bigint language sql as '$1 + g';
+create aggregate my_sum (bigint) (sfunc = '+', stype = bigint, combinefunc = '+');
+create aggregate my_avg (double) (sfunc = avg_step, stype = (double, bigint), finalfunc = '/', initcond = (0, 0));
+create aggregate plus_one (bigint) (sfunc = '+', stype = bigint, finalfunc = add_one);
+create aggregate leaks (bigint) (sfunc = '+', stype = bigint, finalfunc = add_g);
+explain select g, my_sum(a), my_avg(d), plus_one(a) from t group by g;
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Aggregate  𝄀
+        Group Key: t.g  𝄀
+        Aggregate Functions: uda_bind.my_sum(cast(t.a AS BIGINT)), uda_bind.my_avg(t.d), uda_bind.plus_one(cast(t.a AS BIGINT))  𝄀
+        ->  Table Scan on uda_bind.t
+explain select my_sum(a) + 1 from t having my_sum(a) > 1;
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Aggregate  𝄀
+        Aggregate Functions: uda_bind.my_sum(cast(t.a AS BIGINT))  𝄀
+        Filter Cond: (my_sum(t.a) > 1)  𝄀
+        ->  Table Scan on uda_bind.t
+explain select leaks(a) from t;
+invalid input: a function of aggregate uda_bind.leaks reads column g
+select g from t where my_sum(a) > 1;
+SQL syntax error: aggregate function my_sum not allowed in WHERE clause
+select my_sum(sum(a)) from t;
+SQL syntax error: aggregate function sum calls cannot be nested
+select my_sum(a, a) from t;
+invalid input: No matching function for call to my_sum(int, int)
+select __mo_uda(a) from t;
+not supported: function or operator '__mo_uda'
+select add_one(a) from t where a = 1;
+➤ add_one(a)[-5,12,0]  𝄀
+2
+create view v as select g, my_sum(a) s from t group by g;
+desc v;
+➤ Field[12,64,0]  ¦  Type[-1,16777215,0]  ¦  Null[12,3,0]  ¦  Key[1,3,0]  ¦  Default[-1,65535,0]  ¦  Extra[12,256,0]  ¦  Comment[-1,6144,0]  𝄀
+g  ¦  int  ¦  YES  ¦    ¦  null  ¦    ¦    𝄀
+s  ¦  bigint  ¦  YES  ¦    ¦  null  ¦    ¦  
+explain select * from v;
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Aggregate  𝄀
+        Group Key: t.g  𝄀
+        Aggregate Functions: uda_bind.my_sum(cast(t.a AS BIGINT))  𝄀
+        ->  Table Scan on uda_bind.t
+drop aggregate my_sum(bigint);
+explain select * from v;
+not supported: function or operator 'my_sum'
+drop database uda_bind;

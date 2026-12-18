@@ -1122,6 +1122,7 @@ func (ls *LocalDisttaeDataSource) filterInMemCommittedInserts(
 	if v := ctx.Value(defines.ReaderSummaryKey{}); v != nil {
 		summaryBuf = v.(*bytes.Buffer)
 	}
+	filter := ls.replay.pred.Name != "" && summaryBuf == nil
 	if ls.pStateRows.insIter == nil {
 		switch {
 		case ls.memPKFilter.Valid():
@@ -1133,6 +1134,8 @@ func (ls *LocalDisttaeDataSource) filterInMemCommittedInserts(
 				ls.memPKFilter.ClusterKeyTS(),
 				ls.memPKFilter.ClusterKeyDescriptor(),
 				ls.memPKFilter.ClusterKeySpecs())
+		case filter:
+			ls.pStateRows.insIter = ls.pState.NewPrunedRowsIter(ls.ctx, ls.snapshotTS, ls.replay.pred)
 		default:
 			ls.pStateRows.insIter = ls.pState.NewRowsIter(ls.snapshotTS, nil, false)
 		}
@@ -1187,10 +1190,18 @@ func (ls *LocalDisttaeDataSource) filterInMemCommittedInserts(
 	)
 
 	checkDeletes := ls.pState.ApproxInMemRows() > 0 && ls.hasUncommittedDeletes()
-	filter := ls.replay.pred.Name != "" && summaryBuf == nil
+
 	for goNext && outBatch.Vecs[0].Length() < int(objectio.BlockMaxRows) {
 		for outBatch.Vecs[0].Length() < int(objectio.BlockMaxRows) {
 			if goNext = ls.pStateRows.insIter.Next(); !goNext {
+				if filter {
+					if err := ls.ctx.Err(); err != nil {
+						return err
+					}
+					if err := ctx.Err(); err != nil {
+						return err
+					}
+				}
 				break
 			}
 

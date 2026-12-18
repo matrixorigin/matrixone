@@ -22,7 +22,7 @@ select nextval('alter_seq_01'),currval('alter_seq_01');
 alter sequence alter_seq_01 cycle;
 select * from alter_seq_01;
 ➤ last_seq_num[-5,64,0]  ¦  min_value[-5,64,0]  ¦  max_value[-5,64,0]  ¦  start_value[-5,64,0]  ¦  increment_value[-5,64,0]  ¦  cycle[-7,1,0]  ¦  is_called[-7,1,0]  𝄀
-5  ¦  1  ¦  100  ¦  4  ¦  1  ¦  1  ¦  0
+4  ¦  1  ¦  100  ¦  4  ¦  1  ¦  1  ¦  1
 select nextval('alter_seq_01'),currval('alter_seq_01');
 ➤ nextval(alter_seq_01)[12,65535,0]  ¦  currval(alter_seq_01)[12,65535,0]  𝄀
 5  ¦  5
@@ -36,13 +36,13 @@ alter sequence alter_seq_01 maxvalue 1000;
 alter sequence alter_seq_01 increment by 10;
 select nextval('alter_seq_01'),currval('alter_seq_01');
 ➤ nextval(alter_seq_01)[12,65535,0]  ¦  currval(alter_seq_01)[12,65535,0]  𝄀
-8  ¦  8
+17  ¦  17
 select nextval('alter_seq_01'),currval('alter_seq_01');
 ➤ nextval(alter_seq_01)[12,65535,0]  ¦  currval(alter_seq_01)[12,65535,0]  𝄀
-18  ¦  18
+27  ¦  27
 select nextval('alter_seq_01'),currval('alter_seq_01');
 ➤ nextval(alter_seq_01)[12,65535,0]  ¦  currval(alter_seq_01)[12,65535,0]  𝄀
-28  ¦  28
+37  ¦  37
 alter sequence alter_seq_01 start with 900;
 select nextval('alter_seq_01'),currval('alter_seq_01');
 ➤ nextval(alter_seq_01)[12,65535,0]  ¦  currval(alter_seq_01)[12,65535,0]  𝄀
@@ -183,4 +183,4 @@ select nextval('alter_seq_06'),currval('alter_seq_06');
 select nextval('alter_seq_06'),currval('alter_seq_06');
 internal error: Reached maximum value of sequence alter_seq_06
 alter sequence alter_seq_02 increment by -10;
-invalid input: no such sequence alter_seq_02
+no such sequence alter_sequence_1.alter_seq_02

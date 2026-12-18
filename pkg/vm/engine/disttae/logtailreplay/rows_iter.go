@@ -17,6 +17,7 @@ package logtailreplay
 import (
 	"bytes"
 	"container/heap"
+	"context"
 	"fmt"
 	"math"
 
@@ -34,6 +35,7 @@ type RowsIter interface {
 }
 
 type rowsIter struct {
+	prune        *rowPruner
 	ts           types.TS
 	iter         btree.IterG[*RowEntry]
 	firstCalled  bool
@@ -69,6 +71,101 @@ func (p *rawReplayRowsIter) Close() error {
 	return nil
 }
 
+// rowPruner only positions the physical cursor. rowsIter.Next retains sole
+// ownership of visibility and version arbitration, including after a seek.
+type rowPruner struct {
+	ctx          context.Context
+	ranges       *btree.BTreeG[*blockRangeSummary]
+	pred         readutil.ReplayInt32Equal
+	block        types.Blockid
+	initialized  bool
+	chunks       *[replayChunkCount]int32Range
+	through      uint32
+	unproductive int
+	steps, seeks int
+	pivot        RowEntry
+	key          blockRangeSummary
+}
+
+func (p *PartitionState) NewPrunedRowsIter(ctx context.Context, ts types.TS, pred readutil.ReplayInt32Equal) *rowsIter {
+	it := p.NewRowsIter(ts, nil, false)
+	if p.blockRanges != nil && pred.Name != "" {
+		it.prune = &rowPruner{ctx: ctx, ranges: p.blockRanges, pred: pred}
+	}
+	return it
+}
+
+// skipTo returns the inclusive last offset of a disjoint interval. For
+// candidates cache its end so sequential rows need no more tree lookups.
+func (r *rowPruner) skipTo(e *RowEntry) (uint32, bool) {
+	offset := e.RowID.GetRowOffset()
+	if !r.initialized || r.block != e.BlockID {
+		r.initialized = true
+		r.block = e.BlockID
+		r.key.block = e.BlockID
+		r.chunks = nil
+		if s, ok := r.ranges.Get(&r.key); ok {
+			for i, c := range s.cols {
+				if c.seq != r.pred.Seq || c.name != r.pred.Name {
+					continue
+				}
+				if c.bounds.excludes(r.pred.Value) {
+					return math.MaxUint32, true
+				}
+				if s.chunks != nil {
+					r.chunks = &s.chunks[i]
+				}
+				break
+			}
+		}
+	} else if offset <= r.through {
+		return 0, false
+	}
+	r.through = math.MaxUint32
+	if chunk := offset / replayChunkRows; r.chunks != nil && chunk < uint32(len(r.chunks)) {
+		r.through = (chunk+1)*replayChunkRows - 1
+		if r.chunks[chunk].excludes(r.pred.Value) {
+			return r.through, true
+		}
+	}
+	r.unproductive++
+	return 0, false
+}
+
+func (r *rowPruner) advance(iter *btree.IterG[*RowEntry]) bool {
+	for {
+		r.steps++
+		if r.steps%256 == 1 && r.ctx.Err() != nil {
+			return false
+		}
+		// Scattered keys can overlap every chunk. Stop probing this reader
+		// after one full block's worth of consecutive unproductive intervals.
+		if r.unproductive >= replayChunkCount {
+			return true
+		}
+		e := iter.Item()
+		end, skip := r.skipTo(e)
+		if !skip {
+			return true
+		}
+		r.unproductive = 0
+		r.seeks++
+		// Seek is inclusive. Use the last RowID with the oldest timestamp,
+		// then consume any versions still at that offset (also MaxUint32).
+		r.pivot.BlockID = e.BlockID
+		r.pivot.RowID = types.NewRowid(&e.BlockID, end)
+		if !iter.Seek(&r.pivot) {
+			return false
+		}
+		for iter.Item().RowID == r.pivot.RowID {
+			if !iter.Next() {
+				return false
+			}
+		}
+		// Inspect the seek landing itself, without another Next.
+	}
+}
+
 func (p *rowsIter) Next() bool {
 	for {
 		if !p.firstCalled {
@@ -90,6 +187,9 @@ func (p *rowsIter) Next() bool {
 			}
 		}
 
+		if p.prune != nil && !p.prune.advance(&p.iter) {
+			return false
+		}
 		entry := p.iter.Item()
 
 		if p.checkBlockID && entry.BlockID != p.blockID {
@@ -120,6 +220,7 @@ func (p *rowsIter) Entry() *RowEntry {
 }
 
 func (p *rowsIter) Close() error {
+	p.prune = nil
 	p.iter.Release()
 	return nil
 }

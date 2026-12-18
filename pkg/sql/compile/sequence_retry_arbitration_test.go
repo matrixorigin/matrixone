@@ -689,3 +689,23 @@ func TestSequenceRetryArbitrationCallerCancellationWins(t *testing.T) {
 	require.True(t, ok, "the cancelled arbitration neither renews nor retires the window")
 	require.Empty(t, retryState.ConsumePendings(), "the pending set stays consumed exactly once")
 }
+
+func TestSequenceRetryAdmissionKeepsEarliestLockDeadline(t *testing.T) {
+	proc := newTier2ArbitrationProc(t, true, false, txn.TxnIsolation_RC)
+	state := process.NewSequenceRetryState()
+	proc.GetSessionInfo().SeqRetry = state
+	c := &Compile{proc: proc}
+	id := tier2WatchID
+	deadline := time.Now().Add(time.Second).UnixNano()
+	for _, d := range []int64{deadline, deadline + 1, 0} {
+		p := tier2Pending(time.Time{})
+		p.LockDeadline = d
+		state.SetPending(id, p)
+	}
+	items := state.ConsumePendings()
+	require.Zero(t, state.LockDeadline(id.DBName, id.TblName))
+	require.True(t, requireArbAdmission(t, c, state, items, moerr.NewTxnNeedRetryNoCtx()))
+	require.Equal(t, deadline, state.LockDeadline(id.DBName, id.TblName))
+	require.Zero(t, state.LockDeadline(id.DBName+"2", id.TblName))
+	require.Zero(t, state.LockDeadline(id.DBName, id.TblName+"2"))
+}

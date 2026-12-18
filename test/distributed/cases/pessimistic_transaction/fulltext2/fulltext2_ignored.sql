@@ -66,6 +66,30 @@ create fulltext2 index fp on p(body);
 show index ignored from p;
 select id from p where match(body) against('plain');
 
+-- #34843: count eligible rows in the build. INCLUDE payloads do not turn a
+-- NULL text row into a kept row, and valid JSON without tokens still counts.
+set fulltext2_threads_build = 1;
+create table single_pass(id varchar(12) primary key, body text, payload int);
+insert into single_pass values ('bad key','{bad',1),('null text',null,2);
+create fulltext2 index fsp on single_pass(body) include(payload) with parser json max_bad_records 1;
+show index ignored from single_pass;
+insert into single_pass values ('empty json','{}',3);
+create fulltext2 index fsp on single_pass(body) include(payload) with parser json max_bad_records 1;
+-- @ignore:4
+show index ignored from single_pass;
+set fulltext2_threads_build = 2;
+alter table single_pass alter reindex fsp fulltext2 max_bad_records=0;
+alter table single_pass alter reindex fsp fulltext2 max_bad_records=1;
+-- @ignore:4
+show index ignored from single_pass;
+select id from single_pass where match(body) against('missing') order by id;
+set fulltext2_threads_build = 0;
+
+-- BIT keys use the same VARCHAR representation as SHOW INDEX IGNORED.
+create table bit_key(id bit(8) primary key, body text);
+insert into bit_key values (65,'{bad');
+create fulltext2 index fb on bit_key(body) with parser json max_bad_records 1;
+
 -- ---------------- #32856: MERGE enforces the bound on existing ignored rows -----
 create table t(id bigint primary key, v text);
 insert into t values (1,'{"a":"controlword"}'),(2,'{bad');

@@ -64,7 +64,15 @@ else:
 
     _FlightServerBase = flight.FlightServerBase
 
+# Version 1 is the original envelope. The environment digest names it too,
+# and stored definitions keep that digest, so it never changes.
 PROTOCOL_VERSION = 1
+# Version 2 splits the open payload into generic fields and the Python
+# definition object, lists the wanted outputs, and names the actions
+# generically. This worker serves both, so it can be upgraded before the CNs.
+PROTOCOL_VERSION_2 = 2
+PROTOCOL_VERSIONS = (PROTOCOL_VERSION, PROTOCOL_VERSION_2)
+LANGUAGE = "python"
 MAX_CONTROL_BYTES = 1 << 20
 # Keep control parsing shallow even when the total JSON envelope is below the
 # byte limit.  This is the Python counterpart of protocol.MaxJSONNesting; a
@@ -119,13 +127,27 @@ HANDLER_ARROW_RECORD_BATCH = "record_batch"
 # the action envelope separate from MAX_CONTROL_BYTES, which bounds the
 # smaller per-invocation control frames.
 MAX_DEFINITION_VALIDATION_BYTES = (2 << 20) + MAX_CONTROL_BYTES
-MAX_HANDLER_PROCESSES = 8
-# H is a worker-wide child limit.  The two narrower limits prevent one
-# account, or one principal inside an account, from consuming all H slots.
-# They are advertised as part of the worker capability so a Gateway can fail
-# closed when it talks to a worker with a different fairness contract.
+
+def _cpu_count() -> int:
+    try:
+        return len(os.sched_getaffinity(0))
+    except (AttributeError, OSError):
+        return os.cpu_count() or 1
+
+
+# H is the number of calls the worker runs at once, each on one CPU-bound
+# child: one slot per CPU the worker may run on, and at least 8. The two
+# narrower limits keep one account, or one principal inside an account, from
+# taking every slot. Version 2 capabilities advertise the worker's own values;
+# a CN's active-call bound follows H.
+MAX_HANDLER_PROCESSES = max(8, _cpu_count())
 MAX_ACCOUNT_HANDLER_PROCESSES = MAX_HANDLER_PROCESSES
-MAX_OWNER_HANDLER_PROCESSES = MAX_HANDLER_PROCESSES // 2
+MAX_OWNER_HANDLER_PROCESSES = max(1, MAX_HANDLER_PROCESSES // 2)
+# A CN of protocol version 1 accepts only these exact values; it bounds its
+# own calls by 8, which every H above admits.
+LEGACY_MAX_HANDLER_PROCESSES = 8
+LEGACY_MAX_ACCOUNT_HANDLER_PROCESSES = 8
+LEGACY_MAX_OWNER_HANDLER_PROCESSES = 4
 _DEFAULT_HANDLER_SLOTS = threading.BoundedSemaphore(MAX_HANDLER_PROCESSES)
 # Materializing a scalar column once is useful for a substantial batch, but
 # costs more than indexed access for the tiny batches common in short calls.
@@ -227,6 +249,59 @@ _OPEN_PAYLOAD_REQUIRED_KEYS = _OPEN_PAYLOAD_KEYS - {
     "returns",
     "value_index",
 }
+# The generic fields of a version 2 open payload, and the Python definition
+# object it carries.
+_OPEN_PAYLOAD_V2_KEYS = frozenset(
+    {
+        "function_ref",
+        "language",
+        "definition_fingerprint",
+        "definition",
+        "artifact",
+        "args",
+        "returns",
+        "want",
+        "null_policy",
+        "may_error",
+        "security_mode",
+        "leakproof",
+        "callsite_id",
+        "context",
+        "statement_context",
+        "security_frame",
+        "max_batch_bytes",
+        "max_batch_rows",
+        "max_invocation_rows",
+        "max_invocation_result_bytes",
+        "handler_timeout_seconds",
+    }
+)
+_OPEN_PAYLOAD_V2_REQUIRED_KEYS = _OPEN_PAYLOAD_V2_KEYS - {"context"}
+_PYTHON_DEFINITION_KEYS = frozenset(
+    {
+        "handler",
+        "mode",
+        "abi_contract",
+        "adapter_version",
+        "sdk_version",
+        "definition_schema_version",
+        "artifact_digest",
+        "environment_digest",
+    }
+)
+_DEFINITION_VALIDATION_V2_KEYS = frozenset(
+    {
+        "protocol_version",
+        "language",
+        "account_id",
+        "definition",
+        "definition_fingerprint",
+        "artifact",
+        "args",
+        "returns",
+        "null_policy",
+    }
+)
 _DESCRIPTOR_KEYS = frozenset(
     {
         "type_id",
@@ -244,6 +319,9 @@ _DESCRIPTOR_INT_KEYS = frozenset(
 _DESCRIPTOR_TEXT_KEYS = frozenset({"json_encoding", "temporal_encoding"})
 _HANDLER_RESPONSE_ERROR = 0
 _HANDLER_RESPONSE_OK = 1
+# The user's handler raised, or returned values that fail their check, and
+# the child is still reading requests: the pipe is clean.
+_HANDLER_RESPONSE_USER_ERROR = 2
 _HANDLER_REQUEST_KIND_KEY = "__matrixone_handler_request_kind"
 _HANDLER_REQUEST_FULL = "full"
 _HANDLER_REQUEST_BATCH = "batch"
@@ -253,6 +331,21 @@ _HANDLER_PARENT_WATCH_FD_ENV = "MATRIXONE_HANDLER_PARENT_WATCH_FD"
 # and expose it through PYTHONPATH. Preserve only that runtime path in handler
 # children; the rest of the parent environment remains excluded.
 _HANDLER_ENV_ALLOWLIST = frozenset({"PATH", "PYTHONPATH"})
+# A handler child loads this file as a module, not as a script: Python
+# caches a module's bytecode in __pycache__ but compiles a script on every
+# start, and a child starts for every invocation burst. argv and sys.path[0]
+# stay what "python worker.py --execute-handler" gives.
+_HANDLER_BOOTSTRAP = (
+    "import importlib.util, os, sys\n"
+    "path = sys.argv[1]\n"
+    "sys.argv[:] = sys.argv[1:]\n"
+    "sys.path[0] = os.path.dirname(path)\n"
+    "spec = importlib.util.spec_from_file_location('_mo_udf_handler', path)\n"
+    "module = importlib.util.module_from_spec(spec)\n"
+    "sys.modules[spec.name] = module\n"
+    "spec.loader.exec_module(module)\n"
+    "module.main()\n"
+)
 _MICROS_PER_SECOND = 1_000_000
 _MAX_TIME_MICROS = (838 * 60 * 60 + 59 * 60 + 59) * _MICROS_PER_SECOND
 _MIN_TIMESTAMP = _datetime.datetime(1970, 1, 1, 0, 0, 1, tzinfo=_datetime.timezone.utc)
@@ -881,7 +974,7 @@ def _decode_control(data: bytes) -> Dict[str, Any]:
     if (
         not isinstance(value, dict)
         or type(value.get("version")) is not int
-        or value["version"] != PROTOCOL_VERSION
+        or value["version"] not in PROTOCOL_VERSIONS
         or not isinstance(value.get("kind"), str)
         or not value["kind"]
     ):
@@ -893,7 +986,7 @@ def _decode_control(data: bytes) -> Dict[str, Any]:
     return value
 
 
-def _decode_capability_request(data: bytes) -> Dict[str, Any]:
+def _decode_capability_request(data: bytes, version: int = PROTOCOL_VERSION) -> Dict[str, Any]:
     if not data or len(data) > MAX_CONTROL_BYTES:
         raise ValueError("PROTOCOL: invalid capability request size")
     _validate_json_nesting(data)
@@ -907,9 +1000,48 @@ def _decode_capability_request(data: bytes) -> Dict[str, Any]:
         raise ValueError("PROTOCOL: invalid capability request JSON") from exc
     if not isinstance(value, dict) or set(value) != _CAPABILITY_REQUEST_KEYS:
         raise ValueError("PROTOCOL: invalid capability request fields")
-    if type(value.get("protocol_version")) is not int or value["protocol_version"] != PROTOCOL_VERSION:
+    if type(value.get("protocol_version")) is not int or value["protocol_version"] != version:
         raise ValueError("PROTOCOL: unsupported capability protocol version")
     return value
+
+
+_CLOSE_GROUP_KEYS = frozenset({"version", "account_id", "group_id", "lease_epoch"})
+MAX_GROUP_EPOCH = (1 << 64) - 1
+
+
+def _decode_close_group(data: bytes, lease_epoch: int) -> tuple:
+    """Decode a CloseGroup request into its account-scoped group key."""
+    if not data or len(data) > MAX_CONTROL_BYTES:
+        raise ValueError("PROTOCOL: invalid CloseGroup size")
+    _validate_json_nesting(data)
+    try:
+        value = json.loads(
+            bytes(data).decode("utf-8"),
+            object_pairs_hook=_reject_duplicate_json_pairs,
+            parse_constant=_reject_nonstandard_json_constant,
+        )
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
+        raise ValueError("PROTOCOL: invalid CloseGroup JSON") from exc
+    if not isinstance(value, dict) or set(value) != _CLOSE_GROUP_KEYS:
+        raise ValueError("PROTOCOL: invalid CloseGroup fields")
+    if type(value["version"]) is not int or value["version"] != PROTOCOL_VERSION_2:
+        raise ValueError("PROTOCOL: unsupported CloseGroup protocol version")
+    account_id, group_id = value["account_id"], value["group_id"]
+    if type(account_id) is not int or not 0 <= account_id <= (1 << 64) - 1:
+        raise ValueError("PROTOCOL: invalid CloseGroup account")
+    if not isinstance(group_id, str):
+        raise ValueError("PROTOCOL: invalid CloseGroup group")
+    _group_deadline(group_id)
+    if type(value["lease_epoch"]) is not int or value["lease_epoch"] != lease_epoch:
+        raise ValueError(
+            "STALE_LEASE_EPOCH: CloseGroup belongs to a different worker instance"
+        )
+    return account_id, group_id
+
+
+def _encode_action_status(kind: str, **fields) -> bytes:
+    value = {"version": PROTOCOL_VERSION_2, "kind": kind, "status": "OK", **fields}
+    return json.dumps(value, separators=(",", ":"), sort_keys=True, allow_nan=False).encode("utf-8")
 
 
 def _decode_definition_validation(data: bytes) -> Dict[str, Any]:
@@ -1029,9 +1161,9 @@ def _value_selection(payload: Dict[str, Any]):
     return returns, value_index
 
 
-def _value_output(output: Any, returns: list, value_index: int, rows: int, vector: bool) -> pa.Array:
-    """Value value_index (1-based) of the result of a routine that returns
-    several values, after every value is checked against its descriptor.
+def _value_arrays(output: Any, returns: list, rows: int, vector: bool) -> list:
+    """Every value of the result of a routine that returns several values,
+    each checked against its descriptor.
 
     A SCALAR handler returns a tuple (or list) of the values per row, or None
     for a row whose values are all NULL; a VECTOR handler returns a tuple (or
@@ -1057,11 +1189,32 @@ def _value_output(output: Any, returns: list, value_index: int, rows: int, vecto
                 raise ValueError(f"TYPE_CONTRACT: handler must return a tuple of {count} values")
             for column, item in zip(columns, value):
                 column.append(item)
-    arrays = [
+    return [
         _output_array(column, descriptor, rows)
         for column, descriptor in zip(columns, returns)
     ]
-    return arrays[value_index - 1]
+
+
+def _request_outputs(request: Dict[str, Any]):
+    """Every value a handler request's routine returns, the ones the call
+    wants, and their result names. A request without "want" is a version 1
+    call: its one value, named "result"."""
+    returns, value_index = _value_selection(request)
+    if returns is None:
+        returns = [request["return"]]
+    want = request.get("want")
+    if want is None:
+        return returns, [max(value_index - 1, 0)], ["result"]
+    _v2_want(want, len(returns))
+    names = request.get("result_names")
+    if not isinstance(names, list) or len(names) != len(want):
+        raise ValueError("PROTOCOL: result names do not match the wanted values")
+    return returns, want, names
+
+
+def _result_schema(returns: list, want: list, names: list) -> pa.Schema:
+    """The schema of a result batch: the wanted values, under names."""
+    return pa.schema([_field(name, returns[value]) for name, value in zip(names, want)])
 
 
 def _validate_definition_syntax(value: Dict[str, Any]) -> None:
@@ -1214,14 +1367,113 @@ def _validate_definition_syntax(value: Dict[str, Any]) -> None:
         )
 
 
+def _v2_definition(value: Any) -> Dict[str, Any]:
+    """The Python definition object of a version 2 payload."""
+    if not isinstance(value, dict) or set(value) != _PYTHON_DEFINITION_KEYS:
+        raise ValueError("UNSUPPORTED_ROUTINE_VERSION: invalid Python definition object")
+    return value
+
+
+def _v2_returns(value: Any) -> list:
+    if not isinstance(value, list) or not value or any(not isinstance(item, dict) for item in value):
+        raise ValueError("TYPE_CONTRACT: returns must be a non-empty array of descriptors")
+    return value
+
+
+def _v2_want(value: Any, count: int) -> list:
+    """The outputs (0-based values) a version 2 call wants, each once."""
+    if not isinstance(value, list) or not value:
+        raise ValueError("PROTOCOL: want must list at least one value")
+    seen = set()
+    for index in value:
+        if type(index) is not int or not 0 <= index < count or index in seen:
+            raise ValueError("PROTOCOL: want does not select returned values")
+        seen.add(index)
+    return value
+
+
+def _v1_returns(payload: Dict[str, Any], returns: list, want: list) -> None:
+    """Describe returns in the version 1 fields: "return" alone, or every
+    value in "returns" and the first wanted one in "return" and
+    "value_index"."""
+    if len(returns) == 1:
+        payload["return"] = returns[0]
+    else:
+        payload["returns"] = returns
+        payload["return"] = returns[want[0]]
+        payload["value_index"] = want[0] + 1
+
+
+def _open_payload_from_v2(payload: Dict[str, Any]):
+    """A version 2 open payload in the version 1 shape, and the outputs it
+    wants. The version 1 checks then run on it unchanged."""
+    if set(payload) - _OPEN_PAYLOAD_V2_KEYS:
+        raise ValueError("PROTOCOL: unsupported invocation payload field")
+    if _OPEN_PAYLOAD_V2_REQUIRED_KEYS - set(payload):
+        raise ValueError("PROTOCOL: invocation payload is missing a required field")
+    if payload["language"] != LANGUAGE:
+        raise ValueError("UNSUPPORTED_ROUTINE_VERSION: this worker serves only LANGUAGE PYTHON")
+    definition = _v2_definition(payload["definition"])
+    returns = _v2_returns(payload["returns"])
+    want = _v2_want(payload["want"], len(returns))
+    v1 = {
+        key: value
+        for key, value in payload.items()
+        if key not in ("language", "definition", "artifact", "returns", "want")
+    }
+    v1.update(definition)
+    v1["source"] = payload["artifact"]
+    _v1_returns(v1, returns, [0] if len(returns) == 1 else want)
+    return v1, want
+
+
+def _decode_definition_validation_v2(data: bytes) -> Dict[str, Any]:
+    """Decode a version 2 ValidateDefinition payload into the version 1
+    shape, checked as version 1 is."""
+    if not data or len(data) > MAX_DEFINITION_VALIDATION_BYTES:
+        raise ValueError("PROTOCOL: invalid definition validation size")
+    _validate_json_nesting(data)
+    try:
+        value = json.loads(
+            bytes(data).decode("utf-8"),
+            object_pairs_hook=_reject_duplicate_json_pairs,
+            parse_constant=_reject_nonstandard_json_constant,
+        )
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
+        raise ValueError("PROTOCOL: invalid definition validation JSON") from exc
+    if not isinstance(value, dict) or set(value) != _DEFINITION_VALIDATION_V2_KEYS:
+        raise ValueError("PROTOCOL: invalid definition validation fields")
+    if type(value["protocol_version"]) is not int or value["protocol_version"] != PROTOCOL_VERSION_2:
+        raise ValueError("PROTOCOL: unsupported definition validation protocol version")
+    if value["language"] != LANGUAGE:
+        raise ValueError("UNSUPPORTED_ROUTINE_VERSION: this worker serves only LANGUAGE PYTHON")
+    v1 = {
+        "account_id": value["account_id"],
+        "source": value["artifact"],
+        "null_policy": value["null_policy"],
+        "definition_fingerprint": value["definition_fingerprint"],
+        "args": value["args"],
+    }
+    v1.update(_v2_definition(value["definition"]))
+    returns = _v2_returns(value["returns"])
+    if len(returns) == 1:
+        v1["return"] = returns[0]
+    else:
+        v1["returns"] = returns
+    return _decode_definition_validation(
+        json.dumps(v1, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    )
+
+
 def _encode_definition_validation_result(
-    value: Dict[str, Any], status: str, reason: Optional[str] = None
+    value: Dict[str, Any], status: str, reason: Optional[str] = None, version: int = PROTOCOL_VERSION
 ) -> bytes:
     response = {"status": status}
     if reason:
         response["reason"] = reason
     if status == "OK":
-        response["artifact_digest"] = value["artifact_digest"]
+        if version == PROTOCOL_VERSION:
+            response["artifact_digest"] = value["artifact_digest"]
         response["definition_fingerprint"] = value["definition_fingerprint"]
     return json.dumps(response, separators=(",", ":"), sort_keys=True, allow_nan=False).encode(
         "utf-8"
@@ -1250,9 +1502,9 @@ def _encode_capabilities(request: Dict[str, Any], lease_epoch: int = 1) -> bytes
         "window_batches": 1,
         "cumulative_ack": False,
         "max_execution_frame_bytes": MAX_EXECUTION_FRAME_BYTES,
-        "max_handler_processes": MAX_HANDLER_PROCESSES,
-        "max_account_handler_processes": MAX_ACCOUNT_HANDLER_PROCESSES,
-        "max_owner_handler_processes": MAX_OWNER_HANDLER_PROCESSES,
+        "max_handler_processes": LEGACY_MAX_HANDLER_PROCESSES,
+        "max_account_handler_processes": LEGACY_MAX_ACCOUNT_HANDLER_PROCESSES,
+        "max_owner_handler_processes": LEGACY_MAX_OWNER_HANDLER_PROCESSES,
         # This is an instance lease, not a liveness timer.  A new worker
         # process gets a new value, so a Gateway cannot accidentally reuse an
         # invocation tuple that was admitted by a previous worker instance.
@@ -1319,6 +1571,44 @@ def _required_uint64(value: Dict[str, Any], key: str, allow_zero: bool = False) 
     if isinstance(item, bool) or not isinstance(item, int) or item < minimum or item > (1 << 64) - 1:
         raise ValueError(f"PROTOCOL: invalid control field {key}")
     return item
+
+
+def _encode_capabilities_v2(lease_epoch: int = 1, limits: Optional["PoolLimits"] = None) -> bytes:
+    """The version 2 capabilities: the protocol versions and generic limits,
+    and the Python contract under "languages"."""
+    limits = limits or _default_pool_limits()
+    if isinstance(lease_epoch, bool) or not isinstance(lease_epoch, int) or lease_epoch <= 0 or lease_epoch > (1 << 64) - 1:
+        raise ValueError("PROTOCOL: invalid worker lease epoch")
+    value = {
+        "protocol_versions": list(PROTOCOL_VERSIONS),
+        "group_identity_contract": GROUP_IDENTITY_CONTRACT,
+        "plan_contract_version": PLAN_CONTRACT_VERSION,
+        "type_descriptor_contract": TYPE_DESCRIPTOR_CONTRACT,
+        "timezone_database_version": TIMEZONE_DATABASE_VERSION,
+        "window_batches": 1,
+        "cumulative_ack": False,
+        "max_execution_frame_bytes": MAX_EXECUTION_FRAME_BYTES,
+        "max_handler_processes": limits.handler_slots,
+        "max_account_handler_processes": limits.handler_slots,
+        "max_owner_handler_processes": limits.owner_slots,
+        "lease_epoch": lease_epoch,
+        "languages": {
+            LANGUAGE: {
+                "definition_schema_versions": [DEFINITION_SCHEMA_VERSION],
+                "abi_contract": ABI_CONTRACT,
+                "adapter_version": ADAPTER_VERSION,
+                "sdk_version": SDK_VERSION,
+                "modes": [MODE_SCALAR, MODE_VECTOR],
+                "null_policies": [NULL_CALL, NULL_RETURN],
+            }
+        },
+    }
+    encoded = json.dumps(
+        value, separators=(",", ":"), sort_keys=True, allow_nan=False
+    ).encode("utf-8")
+    if len(encoded) > MAX_CONTROL_BYTES:
+        raise ValueError("RESOURCE_EXHAUSTED: capability response is too large")
+    return encoded
 
 
 def _validate_control_fields(value: Dict[str, Any], wire: bool) -> None:
@@ -2023,8 +2313,7 @@ def _execute_handler_batch(
     result_schema: Optional[pa.Schema] = None,
 ) -> bytes:
     args = request["args"]
-    result_descriptor = request["return"]
-    returns, value_index = _value_selection(request)
+    returns, want, result_names = _request_outputs(request)
     arrow_encoding = request.get("arrow_encoding", HANDLER_ARROW_STREAM)
     if arrow_encoding == HANDLER_ARROW_RECORD_BATCH:
         if input_schema is None:
@@ -2047,18 +2336,54 @@ def _execute_handler_batch(
     with contextlib.redirect_stdout(_DiscardText()), contextlib.redirect_stderr(_DiscardText()):
         if handler is None:
             handler = _load_handler(request["source"], request["handler"])
-        if mode == MODE_VECTOR:
-            call_context = VectorContext(sdk_version, _CallLogger(), statement_context, batch.num_rows)
-            output = handler(call_context, *[batch.column(index) for index in range(batch.num_columns)])
-            if returns is None and not isinstance(output, (pa.Array, pa.ChunkedArray)):
-                raise ValueError("TYPE_CONTRACT: VECTOR handler must return an Arrow Array or ChunkedArray")
+        try:
+            return _call_user_handler(
+                request, handler, batch, args, returns, want, result_names,
+                mode, null_policy, sdk_version, statement_context, result_schema,
+                arrow_encoding,
+            )
+        except MemoryError:
+            raise
+        except Exception as exc:
+            # The user's handler raised, or what it returned failed its
+            # check. The request was read whole, so the child can serve the
+            # next one.
+            exc._matrixone_user_error = True
+            raise
+
+
+def _call_user_handler(
+    request, handler, batch, args, returns, want, result_names,
+    mode, null_policy, sdk_version, statement_context, result_schema,
+    arrow_encoding,
+) -> bytes:
+    if mode == MODE_VECTOR:
+        call_context = VectorContext(sdk_version, _CallLogger(), statement_context, batch.num_rows)
+        output = handler(call_context, *[batch.column(index) for index in range(batch.num_columns)])
+        if len(returns) == 1 and not isinstance(output, (pa.Array, pa.ChunkedArray)):
+            raise ValueError("TYPE_CONTRACT: VECTOR handler must return an Arrow Array or ChunkedArray")
+    else:
+        call_context = ScalarContext(sdk_version, _CallLogger(), statement_context)
+        values = []
+        if batch.num_rows < SCALAR_MATERIALIZATION_MIN_ROWS:
+            for row in range(batch.num_rows):
+                params = [
+                    _scalar_input(batch.column(index), row, args[index])
+                    for index in range(batch.num_columns)
+                ]
+                if null_policy == NULL_RETURN and any(value is None for value in params):
+                    values.append(None)
+                else:
+                    values.append(handler(call_context, *params))
         else:
-            call_context = ScalarContext(sdk_version, _CallLogger(), statement_context)
-            values = []
-            if batch.num_rows < SCALAR_MATERIALIZATION_MIN_ROWS:
+            columns = [batch.column(index) for index in range(batch.num_columns)]
+            scalar_columns = [
+                _scalar_column_values(column) for column in columns
+            ]
+            if not any(column_values is not None for column_values in scalar_columns):
                 for row in range(batch.num_rows):
                     params = [
-                        _scalar_input(batch.column(index), row, args[index])
+                        _scalar_input(columns[index], row, args[index])
                         for index in range(batch.num_columns)
                     ]
                     if null_policy == NULL_RETURN and any(value is None for value in params):
@@ -2066,52 +2391,35 @@ def _execute_handler_batch(
                     else:
                         values.append(handler(call_context, *params))
             else:
-                columns = [batch.column(index) for index in range(batch.num_columns)]
-                scalar_columns = [
-                    _scalar_column_values(column) for column in columns
-                ]
-                if not any(column_values is not None for column_values in scalar_columns):
-                    for row in range(batch.num_rows):
-                        params = [
-                            _scalar_input(columns[index], row, args[index])
-                            for index in range(batch.num_columns)
-                        ]
-                        if null_policy == NULL_RETURN and any(value is None for value in params):
-                            values.append(None)
-                        else:
-                            values.append(handler(call_context, *params))
-                else:
-                    for row in range(batch.num_rows):
-                        params = [
-                            _scalar_input_value(
-                                column_values[row]
-                                if column_values is not None
-                                else columns[index][row].as_py(),
-                                args[index],
-                            )
-                            for index, column_values in enumerate(scalar_columns)
-                        ]
-                        if null_policy == NULL_RETURN and any(value is None for value in params):
-                            values.append(None)
-                        else:
-                            values.append(handler(call_context, *params))
-            output = values
-        if returns is None:
-            output_array = _output_array(output, result_descriptor, batch.num_rows)
-        else:
-            output_array = _value_output(
-                output, returns, value_index, batch.num_rows, mode == MODE_VECTOR
-            )
-        if result_schema is None:
-            result_schema = pa.schema([_field("result", result_descriptor)])
-        result_batch = pa.RecordBatch.from_arrays(
-            [output_array], schema=result_schema
-        )
-        if pa.ipc.get_record_batch_size(result_batch) > request["max_batch_bytes"]:
-            raise ValueError("RESOURCE_EXHAUSTED: output batch exceeds byte limit")
-        if arrow_encoding == HANDLER_ARROW_RECORD_BATCH:
-            return _serialize_record_batch_message(result_batch)
-        return _serialize_record_batch(result_batch)
+                for row in range(batch.num_rows):
+                    params = [
+                        _scalar_input_value(
+                            column_values[row]
+                            if column_values is not None
+                            else columns[index][row].as_py(),
+                            args[index],
+                        )
+                        for index, column_values in enumerate(scalar_columns)
+                    ]
+                    if null_policy == NULL_RETURN and any(value is None for value in params):
+                        values.append(None)
+                    else:
+                        values.append(handler(call_context, *params))
+        output = values
+    if len(returns) == 1:
+        arrays = [_output_array(output, returns[0], batch.num_rows)]
+    else:
+        arrays = _value_arrays(output, returns, batch.num_rows, mode == MODE_VECTOR)
+    if result_schema is None:
+        result_schema = _result_schema(returns, want, result_names)
+    result_batch = pa.RecordBatch.from_arrays(
+        [arrays[value] for value in want], schema=result_schema
+    )
+    if pa.ipc.get_record_batch_size(result_batch) > request["max_batch_bytes"]:
+        raise ValueError("RESOURCE_EXHAUSTED: output batch exceeds byte limit")
+    if arrow_encoding == HANDLER_ARROW_RECORD_BATCH:
+        return _serialize_record_batch_message(result_batch)
+    return _serialize_record_batch(result_batch)
 
 
 def _read_exact(stream, size: int) -> bytearray:
@@ -2319,13 +2627,13 @@ def _execute_handler_subprocess() -> None:
     except (OSError, TypeError, ValueError) as exc:
         raise ValueError("PROTOCOL: handler response channel is invalid") from exc
     try:
-        # A child is reused only within one bounded invocation burst.  The
-        # source is compiled once and every later request must carry the same
-        # frozen contract; input Arrow batches remain independently validated
-        # by the parent and by _execute_handler_batch.
-        frozen = None
-        frozen_request = None
+        # A child serves calls of one definition. A FULL request starts a
+        # call: it carries the call's statement context, limits and schemas,
+        # and, until the module is loaded, the source. Compact requests reuse
+        # the current call. The loaded module is kept across calls.
+        loaded_fingerprint = None
         handler = None
+        call_request = None
         statement_context = None
         input_schema = None
         result_schema = None
@@ -2333,7 +2641,7 @@ def _execute_handler_subprocess() -> None:
             try:
                 request = _read_execution_request(sys.stdin.buffer)
                 if request is None:
-                    # EOF before a new frame is the normal burst shutdown.
+                    # EOF before a new frame is the normal shutdown.
                     break
                 request_kind = request.get(_HANDLER_REQUEST_KIND_KEY)
                 if request_kind not in (
@@ -2342,39 +2650,31 @@ def _execute_handler_subprocess() -> None:
                 ):
                     raise ValueError("PROTOCOL: handler request kind is invalid")
                 if request_kind == _HANDLER_REQUEST_BATCH:
-                    if frozen is None or frozen_request is None:
+                    if call_request is None:
                         raise ValueError(
                             "PROTOCOL: compact handler request arrived before the full contract"
                         )
                     batch_input = request.get("input")
-                    request = dict(frozen_request)
+                    request = dict(call_request)
                     request["input"] = batch_input
-                contract = {
-                    key: request.get(key)
-                    for key in (
-                        "source", "handler", "mode", "null_policy", "abi_contract",
-                        "adapter_version", "sdk_version", "definition_schema_version",
-                        "artifact_digest", "environment_digest", "definition_fingerprint",
-                        "context", "args", "return", "returns", "value_index",
-                        "max_batch_bytes", "max_batch_rows",
-                        "max_invocation_rows", "max_invocation_result_bytes", "arrow_encoding",
-                    )
-                }
-                if frozen is None:
-                    frozen = contract
-                    # Do not retain the first Arrow batch while the child is
-                    # reused. The immutable contract is enough to reconstruct
-                    # later compact requests.
-                    frozen_request = {
-                        key: value for key, value in request.items() if key != "input"
+                else:
+                    fingerprint = request.get("definition_fingerprint")
+                    if handler is None:
+                        handler = _load_handler(request["source"], request["handler"])
+                        loaded_fingerprint = fingerprint
+                    elif fingerprint is None or fingerprint != loaded_fingerprint:
+                        raise ValueError("PROTOCOL: handler definition changed")
+                    # Do not retain the call's first Arrow batch while the
+                    # child serves the call's later ones.
+                    call_request = {
+                        key: value for key, value in request.items()
+                        if key not in ("input", "source")
                     }
                     statement_context = _statement_context(request.get("context"))
-                    handler = _load_handler(request["source"], request["handler"])
+                    input_schema = result_schema = None
                     if request.get("arrow_encoding") == HANDLER_ARROW_RECORD_BATCH:
                         input_schema = _schema_from_descriptors(request["args"], "arg")
-                        result_schema = pa.schema([_field("result", request["return"])])
-                elif contract != frozen:
-                    raise ValueError("PROTOCOL: handler burst contract changed")
+                        result_schema = _result_schema(*_request_outputs(request))
                 output = _execute_handler_batch(
                     request,
                     handler=handler,
@@ -2383,17 +2683,17 @@ def _execute_handler_subprocess() -> None:
                     result_schema=result_schema,
                 )
                 response_parts = (bytes([_HANDLER_RESPONSE_OK]), output)
-                succeeded = True
+                serving = True
             except Exception as exc:
+                serving = getattr(exc, "_matrixone_user_error", False)
                 response_parts = (
-                    bytes([_HANDLER_RESPONSE_ERROR]),
+                    bytes([_HANDLER_RESPONSE_USER_ERROR if serving else _HANDLER_RESPONSE_ERROR]),
                     _safe_error(exc).encode("utf-8"),
                 )
-                succeeded = False
             # This descriptor is created by the adapter and is distinct from
             # process stdout/stderr descriptors available to handler code.
             _write_execution_frame_parts(response_stream, response_parts)
-            if not succeeded:
+            if not serving:
                 break
     finally:
         response_stream.close()
@@ -2608,9 +2908,149 @@ def _execution_group_alive(process: subprocess.Popen) -> bool:
     return True
 
 
-DEFAULT_BURST_BATCHES = 64
-DEFAULT_BURST_BYTES = 64 << 20
-DEFAULT_BURST_SECONDS = 30.0
+# Pool limits. A child serves calls of one (account, principal, definition)
+# until it is retired: idle too long, too old, past its work budget (batches
+# or bytes), or too large. These guard against leaks in user code; they are
+# not part of any call's contract.
+DEFAULT_CHILD_IDLE_SECONDS = 60.0
+DEFAULT_CHILD_MAX_AGE_SECONDS = 600.0
+DEFAULT_CHILD_MAX_BATCHES = 1 << 16
+DEFAULT_CHILD_MAX_BYTES = 64 << 30
+DEFAULT_CHILD_MEMORY_BYTES = 2 << 30
+
+
+def _memory_limit_bytes() -> int:
+    """The worker's memory limit: its cgroup limit, else the host's memory."""
+    for path in ("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"):
+        try:
+            with open(path, "r", encoding="ascii") as file:
+                text = file.read().strip()
+        except OSError:
+            continue
+        # cgroup v1 reports "no limit" as a value near the largest page-aligned
+        # int64; treat anything beyond 1 PiB the same way.
+        if text.isdigit() and 0 < int(text) < (1 << 50):
+            return int(text)
+    try:
+        return os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
+    except (AttributeError, OSError, ValueError):
+        return 8 << 30
+
+
+_proc_pidinfo = None
+if sys.platform == "darwin" and not _HANDLER_ENTRY:
+    try:
+        import ctypes
+
+        _proc_pidinfo = ctypes.CDLL("/usr/lib/libSystem.B.dylib").proc_pidinfo
+    except (ImportError, OSError, AttributeError):
+        pass
+    else:
+        # struct proc_taskinfo in the macOS SDK's sys/proc_info.h.
+        class _ProcTaskInfo(ctypes.Structure):
+            _fields_ = [
+                ("virtual_size", ctypes.c_uint64),
+                ("resident_size", ctypes.c_uint64),
+                ("cpu_times", ctypes.c_uint64 * 4),
+                ("counters", ctypes.c_int32 * 12),
+            ]
+
+        _PROC_PIDTASKINFO = 4
+        _PROC_TASKINFO_SIZE = ctypes.sizeof(_ProcTaskInfo)
+        _proc_pidinfo.argtypes = (
+            ctypes.c_int, ctypes.c_int, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_int
+        )
+        _proc_pidinfo.restype = ctypes.c_int
+
+
+def _resident_bytes(pid: int) -> int:
+    """Return process RSS in bytes from Linux procfs or macOS, or 0 if unavailable."""
+    if sys.platform == "darwin":
+        if _proc_pidinfo is None or not 0 < pid < (1 << 31):
+            return 0
+        info = _ProcTaskInfo()
+        size = _proc_pidinfo(pid, _PROC_PIDTASKINFO, 0, ctypes.byref(info), _PROC_TASKINFO_SIZE)
+        return info.resident_size if size == _PROC_TASKINFO_SIZE else 0
+    try:
+        with open(f"/proc/{pid}/statm", "rb") as file:
+            fields = file.read().split()
+        return int(fields[1]) * _PAGE_SIZE
+    except (OSError, IndexError, ValueError):
+        return 0
+
+
+try:
+    _PAGE_SIZE = os.sysconf("SC_PAGE_SIZE")
+except (AttributeError, OSError, ValueError):
+    _PAGE_SIZE = 4096
+
+
+@dataclass(frozen=True)
+class PoolLimits:
+    """The worker's slot and pool settings; zero picks the default.
+
+    handler_slots is H. max_children is P, the live children, idle or not
+    (default 2H); one account may hold half of them. pool_memory bounds the
+    children's resident total (default a quarter of the worker's memory
+    limit): over it, idle children retire, least recently used first.
+    max_pinned_per_account bounds the children execution groups pin
+    (default H/2).
+    """
+
+    handler_slots: int = 0
+    max_children: int = 0
+    idle_seconds: float = DEFAULT_CHILD_IDLE_SECONDS
+    max_age_seconds: float = DEFAULT_CHILD_MAX_AGE_SECONDS
+    max_batches: int = DEFAULT_CHILD_MAX_BATCHES
+    max_bytes: int = DEFAULT_CHILD_MAX_BYTES
+    pool_memory: int = 0
+    child_memory: int = DEFAULT_CHILD_MEMORY_BYTES
+    max_pinned_per_account: int = 0
+
+    def __post_init__(self):
+        for name in ("handler_slots", "max_children", "max_batches", "max_bytes",
+                     "pool_memory", "child_memory", "max_pinned_per_account"):
+            value = getattr(self, name)
+            if type(value) is not int or value < 0:
+                raise ValueError(f"invalid pool limit {name}")
+        for name in ("idle_seconds", "max_age_seconds"):
+            value = getattr(self, name)
+            if not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
+                raise ValueError(f"invalid pool limit {name}")
+        slots = self.handler_slots or MAX_HANDLER_PROCESSES
+        defaults = {
+            "handler_slots": slots,
+            "max_children": self.max_children or 2 * slots,
+            "max_batches": self.max_batches or DEFAULT_CHILD_MAX_BATCHES,
+            "max_bytes": self.max_bytes or DEFAULT_CHILD_MAX_BYTES,
+            "pool_memory": self.pool_memory or _memory_limit_bytes() // 4,
+            "child_memory": self.child_memory or DEFAULT_CHILD_MEMORY_BYTES,
+            "max_pinned_per_account": self.max_pinned_per_account or max(1, slots // 2),
+        }
+        for name, value in defaults.items():
+            object.__setattr__(self, name, value)
+        if self.max_children < self.handler_slots:
+            raise ValueError("invalid pool limits: fewer live children than handler slots")
+
+    @property
+    def owner_slots(self) -> int:
+        return max(1, self.handler_slots // 2)
+
+    @property
+    def max_account_children(self) -> int:
+        return max(1, self.max_children // 2)
+
+
+_DEFAULT_POOL_LIMITS: Optional[PoolLimits] = None
+
+
+def _default_pool_limits() -> PoolLimits:
+    # Built on first use: a handler child imports this module and never
+    # needs it.
+    global _DEFAULT_POOL_LIMITS
+    if _DEFAULT_POOL_LIMITS is None:
+        _DEFAULT_POOL_LIMITS = PoolLimits()
+    return _DEFAULT_POOL_LIMITS
 # A pending cleanup retains an admitted invocation, so it is bounded by the
 # same ledger entry budget as active invocations. H is only the bound for
 # child processes; empty/ALL-NULL invocations can still own a Flight reader
@@ -2657,11 +3097,7 @@ class _HandlerQuota:
         max_account_handlers: int = MAX_ACCOUNT_HANDLER_PROCESSES,
         max_owner_handlers: int = MAX_OWNER_HANDLER_PROCESSES,
     ):
-        if (
-            type(max_account_handlers) is not int
-            or max_account_handlers <= 0
-            or max_account_handlers > MAX_HANDLER_PROCESSES
-        ):
+        if type(max_account_handlers) is not int or max_account_handlers <= 0:
             raise ValueError("PROTOCOL: invalid account handler budget")
         if (
             type(max_owner_handlers) is not int
@@ -2745,8 +3181,29 @@ def _python_child_environment() -> dict[str, str]:
     return env
 
 
+def _acquire_handler_slot(
+    slots: threading.BoundedSemaphore,
+    quota: Optional[_HandlerQuota],
+    account_id: int,
+    owner_id: str,
+) -> Optional[_HandlerQuotaLease]:
+    """Take one active slot, H and the account/principal quota, or fail
+    without waiting."""
+    lease = quota.acquire(account_id, owner_id) if quota is not None else None
+    if not slots.acquire(blocking=False):
+        if lease is not None:
+            lease.release()
+        raise ValueError("RESOURCE_EXHAUSTED: handler execution slots are full")
+    return lease
+
+
+class _HandlerUserCodeError(ValueError):
+    """The user's handler failed and the child is still serving requests."""
+
+
 class _HandlerProcessSession:
-    """One handler child reused only inside a bounded invocation burst."""
+    """One handler child. It runs calls of one pool key, one call at a time;
+    while it runs a call it holds an active slot."""
 
     def __init__(
         self,
@@ -2755,10 +3212,30 @@ class _HandlerProcessSession:
         handler_quota: Optional[_HandlerQuota] = None,
         account_id: int = 0,
         owner_id: str = "__anonymous__",
+        pool: Optional["_HandlerPool"] = None,
+        pool_key: Optional[tuple] = None,
+        slot_held: bool = False,
+        quota_lease: Optional[_HandlerQuotaLease] = None,
     ):
         self._slots = execution_slots or _DEFAULT_HANDLER_SLOTS
         self._slot_acquired = False
         self._quota_lease = None
+        self._pool = pool
+        self.pool_key = pool_key
+        self._limits = pool.limits if pool is not None else _default_pool_limits()
+        self._clock = pool._clock if pool is not None else time.monotonic
+        self._created = self._clock()
+        self._batches = 0
+        self._bytes = 0
+        self._call_batches = 0
+        # The definition whose module the child has loaded; a later call of
+        # it does not send the source again.
+        self.loaded_fingerprint = None
+        # True when the last batch ended with a whole response and nothing
+        # left in either direction of the pipe.
+        self.reusable = False
+        self.retire_reason: Optional[str] = None
+        self._forgotten = False
         self._process = None
         self._watchdog_process = None
         self._selector = None
@@ -2767,15 +3244,14 @@ class _HandlerProcessSession:
         self._response_buffer = bytearray()
         self._closed = False
         self._close_lock = threading.Lock()
-        self._burst_started = time.monotonic()
-        self._burst_batches = 0
-        self._burst_bytes = 0
         try:
-            if handler_quota is not None:
-                self._quota_lease = handler_quota.acquire(account_id, owner_id)
-            if not self._slots.acquire(blocking=False):
-                raise ValueError("RESOURCE_EXHAUSTED: handler execution slots are full")
-            self._slot_acquired = True
+            if slot_held:
+                self._slot_acquired, self._quota_lease = True, quota_lease
+            else:
+                self._quota_lease = _acquire_handler_slot(
+                    self._slots, handler_quota, account_id, owner_id
+                )
+                self._slot_acquired = True
             response_read_fd, response_write_fd = os.pipe()
             # Publish each acquired descriptor to its cleanup owner before
             # the next allocation can fail (in particular under FD pressure).
@@ -2805,7 +3281,7 @@ class _HandlerProcessSession:
             child_env[_HANDLER_PARENT_WATCH_FD_ENV] = str(parent_watch_read_fd)
             popen_kwargs["env"] = child_env
             self._process = subprocess.Popen(
-                [sys.executable, os.path.abspath(__file__), "--execute-handler"],
+                [sys.executable, "-c", _HANDLER_BOOTSTRAP, os.path.abspath(__file__), "--execute-handler"],
                 **popen_kwargs,
             )
             os.close(response_write_fd)
@@ -2862,12 +3338,46 @@ class _HandlerProcessSession:
             raise
 
     @property
+    def pid(self) -> Optional[int]:
+        return self._process.pid if self._process is not None else None
+
+    def alive(self) -> bool:
+        return self._process is not None and not self._closed and self._process.poll() is None
+
+    def retire_due(self, now: Optional[float] = None) -> Optional[str]:
+        """Why the child must not run another batch: its age or work budget."""
+        if now is None:
+            now = self._clock()
+        if now - self._created >= self._limits.max_age_seconds:
+            return "age"
+        if self._batches >= self._limits.max_batches or self._bytes >= self._limits.max_bytes:
+            return "budget"
+        return None
+
+    @property
     def should_rollover(self) -> bool:
-        return (
-            self._burst_batches >= DEFAULT_BURST_BATCHES
-            or self._burst_bytes >= DEFAULT_BURST_BYTES
-            or time.monotonic() - self._burst_started >= DEFAULT_BURST_SECONDS
-        )
+        reason = self.retire_due()
+        if reason is not None:
+            self.retire_reason = reason
+        return reason is not None
+
+    def begin_call(self) -> None:
+        """Start a call: its first request carries the call's whole contract."""
+        self._call_batches = 0
+
+    def release_slot(self) -> None:
+        """Give back the active slot of a child going idle."""
+        if self._slot_acquired:
+            self._slots.release()
+            self._slot_acquired = False
+        if self._quota_lease is not None:
+            self._quota_lease.release()
+            self._quota_lease = None
+
+    def take_slot(self, slots, quota, account_id: int, owner_id: str) -> None:
+        """Take an active slot for the next call of an idle child."""
+        lease = _acquire_handler_slot(slots, quota, account_id, owner_id)
+        self._slots, self._slot_acquired, self._quota_lease = slots, True, lease
 
     def _take_response(self, max_payload_size: int = MAX_EXECUTION_FRAME_BYTES) -> Optional[tuple[int, bytes]]:
         if len(self._response_buffer) < 8:
@@ -2900,8 +3410,14 @@ class _HandlerProcessSession:
         # unbounded part of the caller's budget before the deadline was even
         # installed.
         deadline = time.monotonic() + timeout_seconds
+        compact = self._call_batches > 0
+        fingerprint = request.get("definition_fingerprint")
+        if not compact and fingerprint is not None and fingerprint == self.loaded_fingerprint:
+            request = dict(request)
+            request["source"] = None
+        self.reusable = False
         request_parts, request_size = _encode_execution_request(
-            request, compact=self._burst_batches > 0
+            request, compact=compact
         )
         max_batch_bytes = request.get("max_batch_bytes")
         if max_batch_bytes is None:
@@ -2989,16 +3505,31 @@ class _HandlerProcessSession:
                         raise ValueError("USER_CODE: handler process left descendant processes")
                     raise ValueError("USER_CODE: handler process exited before the burst completed")
             status, output = response
+            if status not in (_HANDLER_RESPONSE_OK, _HANDLER_RESPONSE_ERROR, _HANDLER_RESPONSE_USER_ERROR):
+                raise ValueError("PROTOCOL: handler process returned an unknown status")
+            self._batches += 1
+            self._bytes += request_size + len(output) + 1
             if status == _HANDLER_RESPONSE_ERROR:
                 try:
                     message = output.decode("utf-8")
                 except UnicodeDecodeError as exc:
                     raise ValueError("PROTOCOL: handler process returned an invalid error") from exc
                 raise ValueError(message or "USER_CODE: handler process failed")
-            if status != _HANDLER_RESPONSE_OK:
-                raise ValueError("PROTOCOL: handler process returned an unknown status")
-            self._burst_batches += 1
-            self._burst_bytes += request_size + len(output) + 1
+            # The child loaded the module of a FULL request before it ran the
+            # handler, whether the handler then succeeded or raised.
+            if not compact:
+                self.loaded_fingerprint = fingerprint
+            self.reusable = (
+                not self._response_buffer and request_part_index == len(request_parts)
+            )
+            if status == _HANDLER_RESPONSE_USER_ERROR:
+                try:
+                    message = output.decode("utf-8")
+                except UnicodeDecodeError as exc:
+                    self.reusable = False
+                    raise ValueError("PROTOCOL: handler process returned an invalid error") from exc
+                raise _HandlerUserCodeError(message or "USER_CODE: handler process failed")
+            self._call_batches += 1
             return output
         finally:
             # A failed write/read must not leave a stale registration that a
@@ -3102,8 +3633,436 @@ class _HandlerProcessSession:
             quota_lease = getattr(self, "_quota_lease", None)
             if resources_closed and quota_lease is not None:
                 attempt(quota_lease.release, lambda: setattr(self, "_quota_lease", None))
+            # The child is gone: it no longer counts against the pool.
+            pool = getattr(self, "_pool", None)
+            if resources_closed and pool is not None and not self._forgotten:
+                self._forgotten = True
+                pool.forget(self)
             if close_error is not None:
                 raise close_error
+
+
+class _PoolGroup:
+    """One execution group's tie to a child: affinity, and the pin."""
+
+    __slots__ = ("account_id", "child", "deadline", "lease", "pinned")
+
+    def __init__(self, account_id: int, lease: float, now: float):
+        self.account_id = account_id
+        self.child = None
+        self.lease = lease
+        self.deadline = now + lease
+        self.pinned = False
+
+
+_RETIRE_REASONS = ("idle", "age", "budget", "memory", "error", "eviction")
+# Group records the pool keeps for affinity and pins.
+MAX_POOL_GROUPS = MAX_LEDGER_ENTRIES
+
+
+class _HandlerPool:
+    """Warm handler children of one worker.
+
+    A child serves calls of one key, (account, principal, definition
+    fingerprint), and is never shared across keys. A call takes an active
+    slot, then a child: its group's, else the most recently used idle child
+    of its key, else a new one. Idle children hold no slot. Every live child
+    counts against P and its account's share of P; at the limit, the least
+    recently used idle child is killed first.
+
+    A child returns to the pool only when the call ended cleanly or with a
+    user error, and its pipe is clean (see release). The maintenance thread
+    retires children idle or older than the limits, and drops expired group
+    leases.
+    """
+
+    def __init__(self, limits: PoolLimits, *, clock=time.monotonic,
+                 resident=_resident_bytes, on_group_expired=None):
+        self.limits = limits
+        self._clock = clock
+        self._resident = resident
+        self._on_group_expired = on_group_expired
+        self._lock = threading.Lock()
+        self._live = 0
+        self._account_live: Dict[int, int] = {}
+        # Idle children, least recently used first, overall and by key.
+        self._idle: OrderedDict = OrderedDict()
+        self._idle_by_key: Dict[tuple, OrderedDict] = {}
+        self._last_used: Dict[Any, float] = {}
+        self._rss: Dict[Any, int] = {}
+        self._parked: set = set()
+        # Children running a call: taken from the pool or new, not yet back.
+        self._active: set = set()
+        self._groups: Dict[tuple, _PoolGroup] = {}
+        self._pinned: Dict[int, int] = {}
+        self._closing: list = []
+        self._spawned = 0
+        self._reused = 0
+        self._retired = {reason: 0 for reason in _RETIRE_REASONS}
+        self._closed = False
+        self._wake = threading.Condition(self._lock)
+        self._thread: Optional[threading.Thread] = None
+
+    # Acquisition -------------------------------------------------------
+
+    def acquire(self, slots, quota, account_id: int, owner_id: str,
+                fingerprint: str, group_key: Optional[tuple] = None,
+                lease_seconds: float = 0.0, *, pin: bool = False):
+        """Return a child holding an active slot for one call."""
+        key = (account_id, owner_id, fingerprint)
+        now = self._clock()
+        lease_seconds = max(lease_seconds, self.limits.idle_seconds)
+        with self._lock:
+            if self._closed:
+                raise TimeoutError("DEADLINE_EXCEEDED: Flight server is shutting down")
+            group = self._groups.get(group_key) if group_key is not None else None
+            if pin and (group is None or not group.pinned):
+                # Refuse before anything is pinned.
+                if self._pinned.get(account_id, 0) >= self.limits.max_pinned_per_account:
+                    raise ValueError("RESOURCE_EXHAUSTED: pinned handler budget is full")
+            child, dead = None, []
+            while True:
+                if group is not None and group.child is not None and group.child.pool_key == key:
+                    if group.child in self._idle or group.child in self._parked:
+                        child = group.child
+                if child is None:
+                    idle = self._idle_by_key.get(key)
+                    if idle:
+                        child = next(reversed(idle))
+                parked = child is not None and child in self._parked
+                if child is not None:
+                    self._take_idle_locked(child)
+                if child is None or child.alive():
+                    break
+                # A child that died while idle (killed, or a user thread
+                # ended it) cannot run the call.
+                child.retire_reason = "error"
+                dead.append(child)
+                child = None
+        self._close_all(dead)
+        if child is not None:
+            try:
+                child.take_slot(slots, quota, account_id, owner_id)
+            except BaseException:
+                with self._lock:
+                    if parked:
+                        self._parked.add(child)
+                    else:
+                        self._put_idle_locked(child, self._last_used.get(child, now))
+                raise
+            with self._lock:
+                self._reused += 1
+        else:
+            child = self._spawn(slots, quota, account_id, owner_id, key)
+        child.begin_call()
+        with self._lock:
+            self._active.add(child)
+        if group_key is not None:
+            with self._lock:
+                group = self._groups.get(group_key)
+                if group is None:
+                    if len(self._groups) >= MAX_POOL_GROUPS:
+                        # Affinity is a hint: forget the oldest group that
+                        # pins nothing. Pins are bounded per account.
+                        oldest = next((k for k, g in self._groups.items() if not g.pinned), None)
+                        if oldest is not None:
+                            del self._groups[oldest]
+                    group = self._groups[group_key] = _PoolGroup(account_id, lease_seconds, now)
+                    self._ensure_thread_locked()
+                group.lease = max(group.lease, lease_seconds)
+                group.deadline = now + group.lease
+                group.child = child
+                if pin and not group.pinned:
+                    group.pinned = True
+                    self._pinned[account_id] = self._pinned.get(account_id, 0) + 1
+        return child
+
+    def _spawn(self, slots, quota, account_id, owner_id, key):
+        # Take the slot first: a full worker must not kill an idle child for
+        # a call that cannot run.
+        lease = _acquire_handler_slot(slots, quota, account_id, owner_id)
+        close_failed = False
+        try:
+            while True:
+                with self._lock:
+                    if self._live < self.limits.max_children and (
+                        self._account_live.get(account_id, 0) < self.limits.max_account_children
+                    ):
+                        self._live += 1
+                        self._account_live[account_id] = self._account_live.get(account_id, 0) + 1
+                        break
+                    if close_failed:
+                        raise ValueError("RESOURCE_EXHAUSTED: handler pool is full")
+                    if self._live >= self.limits.max_children:
+                        victim = next(iter(self._idle), None)
+                    else:
+                        victim = next(
+                            (child for child in self._idle if child.pool_key[0] == account_id),
+                            None,
+                        )
+                    if victim is None:
+                        raise ValueError("RESOURCE_EXHAUSTED: handler pool is full")
+                    self._take_idle_locked(victim)
+                    victim.retire_reason = "eviction"
+                # The victim counts until it is gone: its close returns its
+                # capacity (forget). One that fails to close stays live until
+                # the maintenance thread closes it; evict no other child for
+                # this call.
+                close_failed = not self._close_all([victim])
+        except BaseException:
+            slots.release()
+            if lease is not None:
+                lease.release()
+            raise
+        # From here the session owns the slot and its place in the pool: a
+        # failed start closes it, which releases both, or hands it to the
+        # caller in _HandlerCleanupPending until it closes.
+        child = _HandlerProcessSession(
+            slots, handler_quota=quota, account_id=account_id, owner_id=owner_id,
+            pool=self, pool_key=key, slot_held=True, quota_lease=lease,
+        )
+        if not isinstance(child, _HANDLER_PROCESS_SESSION_TYPE):
+            # A test double owns no process and no slot.
+            slots.release()
+            if lease is not None:
+                lease.release()
+            with self._lock:
+                self._unreserve_locked(account_id)
+            return child
+        with self._lock:
+            self._spawned += 1
+        return child
+
+    # Return ------------------------------------------------------------
+
+    def release(self, child, group_key: Optional[tuple] = None) -> bool:
+        """Return a child after a clean finish or a user error.
+
+        Returns False when the caller must close the child instead: it is
+        not a pooled child, its pipe is not clean, it is past a limit, or the
+        pool is closed.
+        """
+        if not isinstance(child, _HANDLER_PROCESS_SESSION_TYPE) or child._pool is not self:
+            return False
+        with self._lock:
+            self._active.discard(child)
+        if not child.reusable:
+            return False
+        now = self._clock()
+        reason = child.retire_due(now)
+        rss = self._resident(child.pid) if child.pid is not None else 0
+        if reason is None and rss > self.limits.child_memory:
+            reason = "memory"
+        if reason is not None:
+            child.retire_reason = reason
+            return False
+        try:
+            child.release_slot()
+        except Exception:
+            return False
+        # An idle child keeps no receive buffer sized by its last call.
+        child._response_buffer = bytearray()
+        victims = []
+        with self._lock:
+            if self._closed:
+                return False
+            self._rss[child] = rss
+            group = self._groups.get(group_key) if group_key is not None else None
+            if group is not None:
+                group.deadline = now + group.lease
+            if group is not None and group.child is child and group.pinned:
+                self._parked.add(child)
+                self._last_used[child] = now
+            else:
+                self._put_idle_locked(child, now)
+            victims = self._over_memory_locked()
+            self._ensure_thread_locked()
+        self._close_all(victims)
+        return True
+
+    def close_group(self, group_key: tuple) -> bool:
+        """End a group's affinity and pin; its parked child becomes idle."""
+        with self._lock:
+            group = self._groups.pop(group_key, None)
+            if group is None:
+                return False
+            self._unpin_locked(group)
+        return True
+
+    # Lifecycle ---------------------------------------------------------
+
+    def forget(self, child) -> None:
+        """A child is gone; called once by its close."""
+        with self._lock:
+            if child in self._idle:
+                self._take_idle_locked(child)
+            self._parked.discard(child)
+            self._active.discard(child)
+            self._rss.pop(child, None)
+            self._last_used.pop(child, None)
+            if child in self._closing:
+                self._closing.remove(child)
+            self._unreserve_locked(child.pool_key[0])
+            for group in self._groups.values():
+                if group.child is child:
+                    group.child = None
+            reason = child.retire_reason or "error"
+            self._retired[reason] = self._retired.get(reason, 0) + 1
+
+    def maintain(self) -> None:
+        """Retire idle and old children; drop expired group leases."""
+        now = self._clock()
+        expired = []
+        with self._lock:
+            victims = []
+            for child in list(self._idle):
+                if now - self._last_used.get(child, now) >= self.limits.idle_seconds:
+                    reason = "idle"
+                else:
+                    reason = child.retire_due(now)
+                if reason is not None:
+                    self._take_idle_locked(child)
+                    child.retire_reason = reason
+                    victims.append(child)
+            for group_key, group in list(self._groups.items()):
+                if group.child in self._active:
+                    # A call is running on the group: its lease runs from the
+                    # call's end.
+                    continue
+                if group.deadline <= now:
+                    del self._groups[group_key]
+                    if group.pinned:
+                        expired.append(group_key)
+                    self._unpin_locked(group)
+            victims.extend(self._closing)
+            self._closing = []
+        self._close_all(victims)
+        for group_key in expired:
+            if self._on_group_expired is not None:
+                try:
+                    self._on_group_expired(group_key)
+                except Exception as exc:
+                    logging.error("Python UDF group expiry failed for %r: %s", group_key, exc)
+
+    def close(self) -> None:
+        """Kill every idle and parked child; later releases are refused."""
+        with self._lock:
+            self._closed = True
+            victims = list(self._idle) + list(self._parked) + self._closing
+            for child in list(self._idle):
+                self._take_idle_locked(child)
+            self._parked.clear()
+            self._closing = []
+            self._groups.clear()
+            self._wake.notify_all()
+            thread = self._thread
+        self._close_all(victims)
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=2.0)
+
+    def status(self) -> Dict[str, Any]:
+        with self._lock:
+            idle, parked = len(self._idle), len(self._parked)
+            return {
+                "children_spawned": self._spawned,
+                "reused_calls": self._reused,
+                "idle_children": idle,
+                "active_children": len(self._active),
+                "pinned_children": parked,
+                "pinned_groups": sum(self._pinned.values()),
+                "resident_bytes": sum(self._rss.values()),
+                "retirements": dict(self._retired),
+            }
+
+    # Internals ---------------------------------------------------------
+
+    def _take_idle_locked(self, child) -> None:
+        if child in self._parked:
+            self._parked.discard(child)
+            return
+        self._idle.pop(child, None)
+        by_key = self._idle_by_key.get(child.pool_key)
+        if by_key is not None:
+            by_key.pop(child, None)
+            if not by_key:
+                del self._idle_by_key[child.pool_key]
+
+    def _put_idle_locked(self, child, last_used: float) -> None:
+        self._idle[child] = None
+        self._idle_by_key.setdefault(child.pool_key, OrderedDict())[child] = None
+        self._last_used[child] = last_used
+
+    def _unreserve_locked(self, account_id: int) -> None:
+        self._live -= 1
+        count = self._account_live.get(account_id, 0) - 1
+        if count > 0:
+            self._account_live[account_id] = count
+        else:
+            self._account_live.pop(account_id, None)
+
+    def _unpin_locked(self, group: _PoolGroup) -> None:
+        if not group.pinned:
+            return
+        group.pinned = False
+        count = self._pinned.get(group.account_id, 0) - 1
+        if count > 0:
+            self._pinned[group.account_id] = count
+        else:
+            self._pinned.pop(group.account_id, None)
+        child = group.child
+        if child is not None and child in self._parked:
+            self._parked.discard(child)
+            self._put_idle_locked(child, self._last_used.get(child, self._clock()))
+
+    def _over_memory_locked(self) -> list:
+        victims = []
+        total = sum(self._rss.values())
+        for child in list(self._idle):
+            if total <= self.limits.pool_memory:
+                break
+            self._take_idle_locked(child)
+            child.retire_reason = "memory"
+            total -= self._rss.pop(child, 0)
+            victims.append(child)
+        return victims
+
+    def _close_all(self, victims) -> bool:
+        """Close children outside the lock; one that fails is retried by the
+        maintenance thread and stays live until then. Returns whether every
+        child closed."""
+        closed = True
+        for child in victims:
+            try:
+                child.close()
+            except Exception as exc:
+                logging.error("Python UDF handler child close failed: %s", exc)
+                closed = False
+                with self._lock:
+                    self._closing.append(child)
+                    self._ensure_thread_locked()
+        return closed
+
+    def _ensure_thread_locked(self) -> None:
+        if self._closed or (self._thread is not None and self._thread.is_alive()):
+            return
+        self._thread = threading.Thread(
+            target=self._maintenance_loop, name="matrixone-python-udf-pool", daemon=True
+        )
+        self._thread.start()
+
+    def _maintenance_loop(self) -> None:
+        interval = min(1.0, self.limits.idle_seconds / 4)
+        while True:
+            with self._lock:
+                if self._closed:
+                    return
+                self._wake.wait(interval)
+                if self._closed:
+                    return
+            try:
+                self.maintain()
+            except Exception as exc:
+                logging.error("Python UDF pool maintenance failed: %s", exc)
 
 
 # Keep stable class identities for cleanup ownership checks. Contract tests
@@ -3343,6 +4302,7 @@ class RoutineFlightServer(_FlightServerBase):
         terminal_ttl_seconds=TERMINAL_TTL_SECONDS,
         lease_epoch=1,
         wall_clock=time.time,
+        pool_limits: Optional[PoolLimits] = None,
     ):
         if isinstance(lease_epoch, bool) or not isinstance(lease_epoch, int) or lease_epoch <= 0 or lease_epoch > (1 << 64) - 1:
             raise ValueError("PROTOCOL: invalid worker lease epoch")
@@ -3368,8 +4328,12 @@ class RoutineFlightServer(_FlightServerBase):
         # H is independent from the number of admitted Flight invocations K.
         # A rejected acquire fails before the handler process is created and
         # therefore cannot accumulate a hidden Python task queue.
-        self._handler_slots = threading.BoundedSemaphore(MAX_HANDLER_PROCESSES)
-        self._handler_quota = _HandlerQuota()
+        self._pool_limits = pool_limits or _default_pool_limits()
+        self._handler_slots = threading.BoundedSemaphore(self._pool_limits.handler_slots)
+        self._handler_quota = _HandlerQuota(
+            self._pool_limits.handler_slots, self._pool_limits.owner_slots
+        )
+        self._pool = _HandlerPool(self._pool_limits, on_group_expired=self._expire_group)
         # A Flight reader or handler session remains owned by the Flight
         # server until every resource close has succeeded. This queue is
         # bounded by the active ledger budget, so a transient cleanup failure
@@ -3706,7 +4670,21 @@ class RoutineFlightServer(_FlightServerBase):
         try:
             return super().shutdown()
         finally:
+            # Exchanges have returned: every child is idle, parked or
+            # already closed by its exchange.
+            self._pool.close()
             self._stop_pending_cleanup_reaper()
+
+    def _close_group(self, group_key: tuple) -> None:
+        """Fence a closed group: a later call on it fails."""
+        with self._lock:
+            if group_key in self._closed_groups and group_key not in self._active_groups:
+                self._closed_groups[group_key] = MAX_GROUP_EPOCH
+
+    def _expire_group(self, group_key: tuple) -> None:
+        # A pinned group whose lease ran out has lost its runtime state;
+        # fail its later calls instead of starting over.
+        self._close_group(group_key)
 
     def _cleanup_exchange(
         self,
@@ -3786,8 +4764,27 @@ class RoutineFlightServer(_FlightServerBase):
             # path before any routine is opened.
             yield flight.Result(_encode_capabilities(request, self._lease_epoch))
             return
-        if action.type == "ValidatePythonDefinition":
-            value = _decode_definition_validation(action.body)
+        if action.type == "GetCapabilities":
+            _decode_capability_request(action.body, PROTOCOL_VERSION_2)
+            yield flight.Result(_encode_capabilities_v2(self._lease_epoch, self._pool_limits))
+            return
+        if action.type == "CloseGroup":
+            group_key = _decode_close_group(action.body, self._lease_epoch)
+            self._pool.close_group(group_key)
+            self._close_group(group_key)
+            yield flight.Result(_encode_action_status("CloseGroup"))
+            return
+        if action.type == "GetStatus":
+            _decode_capability_request(action.body, PROTOCOL_VERSION_2)
+            yield flight.Result(_encode_action_status("Status", pool=self._pool.status()))
+            return
+        if action.type in ("ValidatePythonDefinition", "ValidateDefinition"):
+            if action.type == "ValidateDefinition":
+                version = PROTOCOL_VERSION_2
+                value = _decode_definition_validation_v2(action.body)
+            else:
+                version = PROTOCOL_VERSION
+                value = _decode_definition_validation(action.body)
             try:
                 _validate_definition_syntax(value)
             except Exception as exc:
@@ -3797,11 +4794,11 @@ class RoutineFlightServer(_FlightServerBase):
                 # invocation, handler process, or terminal tombstone.
                 yield flight.Result(
                     _encode_definition_validation_result(
-                        value, "ERROR", _safe_error(exc)
+                        value, "ERROR", _safe_error(exc), version
                     )
                 )
             else:
-                yield flight.Result(_encode_definition_validation_result(value, "OK"))
+                yield flight.Result(_encode_definition_validation_result(value, "OK", version=version))
             return
         control = _decode_control(action.body)
         key = _tuple_key(control["tuple"])
@@ -3852,7 +4849,7 @@ class RoutineFlightServer(_FlightServerBase):
 
     @staticmethod
     def _ack_control(control: Dict[str, Any]) -> Dict[str, Any]:
-        value = {"kind": "Ack", "tuple": control["tuple"], "status": "OK"}
+        value = {"version": control["version"], "kind": "Ack", "tuple": control["tuple"], "status": "OK"}
         if control["kind"] == "AcknowledgeResults":
             value["ack_sequence"] = control["ack_sequence"]
         else:
@@ -3866,6 +4863,7 @@ class RoutineFlightServer(_FlightServerBase):
         handler_session = None
         input_reader = None
         writer_started = False
+        version = PROTOCOL_VERSION
         try:
             if exchange_context.is_cancelled():
                 raise TimeoutError("DEADLINE_EXCEEDED: Flight server is shutting down")
@@ -3878,7 +4876,11 @@ class RoutineFlightServer(_FlightServerBase):
                 raise ValueError("PROTOCOL: invocation payload must be an object")
             key = _tuple_key(open_control["tuple"])
             self._require_current_lease(key)
+            version = open_control["version"]
             payload = open_control["payload"]
+            want = None
+            if version == PROTOCOL_VERSION_2:
+                payload, want = _open_payload_from_v2(payload)
             unknown_payload = set(payload) - _OPEN_PAYLOAD_KEYS
             missing_payload = _OPEN_PAYLOAD_REQUIRED_KEYS - set(payload)
             if unknown_payload:
@@ -3944,8 +4946,17 @@ class RoutineFlightServer(_FlightServerBase):
             # a terminal tombstone behind.
             for index, descriptor in enumerate(args):
                 _field(f"arg_{index}", descriptor)
-            result_field = _field("result", result_descriptor)
             returns, value_index = _value_selection(payload)
+            # Every value the routine returns, the ones the call wants, and
+            # their names in a result batch: version 1 ships one value as
+            # "result", version 2 every wanted one as "out0", "out1", ...
+            returns_all = returns if returns is not None else [result_descriptor]
+            if want is None:
+                want = [value_index - 1] if returns is not None else [0]
+                result_names = ["result"]
+            else:
+                result_names = [f"out{index}" for index in range(len(want))]
+            result_schema = _result_schema(returns_all, want, result_names)
             expected_fingerprint = _definition_fingerprint(payload)
             if definition_fingerprint != expected_fingerprint:
                 raise ValueError(
@@ -3954,10 +4965,9 @@ class RoutineFlightServer(_FlightServerBase):
             state = self._admit(key)
             state.tuple = open_control["tuple"]
             schema = None
-            result_schema = pa.schema([result_field])
             writer.begin(result_schema)
             writer_started = True
-            writer.write_metadata(_encode_control({"kind": "ResultSchema", "tuple": open_control["tuple"]}))
+            writer.write_metadata(_encode_control({"version": version, "kind": "ResultSchema", "tuple": open_control["tuple"]}))
             ended = False
             invocation_rows = 0
             invocation_result_bytes = 0
@@ -3985,6 +4995,7 @@ class RoutineFlightServer(_FlightServerBase):
                     _validate_input_batch_schema(batch, schema, args)
                     control = _decode_control(chunk.app_metadata)
                     _require_tuple(control["tuple"], open_control["tuple"])
+                    if control["version"] != version: raise ValueError("PROTOCOL: control version changed within an invocation")
                     if control["kind"] != "InputBatch": raise ValueError("PROTOCOL: data batch is missing InputBatch")
                     sequence = _required_uint64(control, "sequence")
                     if sequence != state.input_sequence() + 1: raise ValueError("PROTOCOL: input sequence is not contiguous")
@@ -3997,18 +5008,18 @@ class RoutineFlightServer(_FlightServerBase):
                         _validate_array_values(batch.column(index), descriptor)
                     state.record_input(sequence)
                     if handler_session is None:
-                        # Start the bounded child while the parent builds the
-                        # handler request.  The child imports the frozen
-                        # runtime concurrently with this Arrow snapshot;
-                        # admission and all input validation still happen
-                        # before a handler slot is acquired.
-                        owner_id = _handler_quota_owner(payload)
+                        # Admission and all input validation happen before a
+                        # handler slot is taken. A new child imports the
+                        # runtime while the parent builds the request.
                         try:
-                            handler_session = _HandlerProcessSession(
+                            handler_session = self._pool.acquire(
                                 self._handler_slots,
-                                handler_quota=self._handler_quota,
-                                account_id=key[0],
-                                owner_id=owner_id,
+                                self._handler_quota,
+                                key[0],
+                                _handler_quota_owner(payload),
+                                definition_fingerprint,
+                                self._group_key(key),
+                                handler_timeout_seconds,
                             )
                         except _HandlerCleanupPending as pending:
                             handler_session = pending.session
@@ -4030,6 +5041,8 @@ class RoutineFlightServer(_FlightServerBase):
                         "return": result_descriptor,
                         "returns": returns,
                         "value_index": value_index if returns is not None else None,
+                        "want": want,
+                        "result_names": result_names,
                         "max_batch_bytes": max_batch_bytes,
                         "max_batch_rows": max_batch_rows,
                         "max_invocation_rows": max_invocation_rows,
@@ -4043,11 +5056,11 @@ class RoutineFlightServer(_FlightServerBase):
                     output_batch = _deserialize_record_batch_message(
                         output_wire, result_schema
                     )
-                    if output_batch.num_rows != batch.num_rows or output_batch.num_columns != 1:
+                    if output_batch.num_rows != batch.num_rows or output_batch.num_columns != len(want):
                         raise ValueError("TYPE_CONTRACT: handler result has the wrong shape")
-                    _validate_field(output_batch.schema.field(0), "result", result_descriptor)
-                    output_array = output_batch.column(0)
-                    _validate_array_values(output_array, result_descriptor)
+                    for index, value in enumerate(want):
+                        _validate_field(output_batch.schema.field(index), result_names[index], returns_all[value])
+                        _validate_array_values(output_batch.column(index), returns_all[value])
                     if pa.ipc.get_record_batch_size(output_batch) > max_batch_bytes:
                         raise ValueError("RESOURCE_EXHAUSTED: output batch exceeds byte limit")
                     invocation_result_bytes += pa.ipc.get_record_batch_size(output_batch)
@@ -4056,6 +5069,7 @@ class RoutineFlightServer(_FlightServerBase):
                     invocation_rows += batch.num_rows
                     state.record_result(sequence)
                     writer.write_metadata(_encode_control({
+                        "version": version,
                         "kind": "InputConsumed",
                         "tuple": open_control["tuple"],
                         "sequence": sequence,
@@ -4069,7 +5083,7 @@ class RoutineFlightServer(_FlightServerBase):
                         "released_bytes": max(int(batch.nbytes), 1),
                         "released_batches": 1,
                     }))
-                    writer.write_with_metadata(output_batch, _encode_control({"kind": "ResultBatch", "tuple": open_control["tuple"], "sequence": sequence}))
+                    writer.write_with_metadata(output_batch, _encode_control({"version": version, "kind": "ResultBatch", "tuple": open_control["tuple"], "sequence": sequence}))
                     state.wait_result_ack(sequence, exchange_context)
                     if handler_session.should_rollover:
                         handler_session.close()
@@ -4077,6 +5091,7 @@ class RoutineFlightServer(_FlightServerBase):
                 elif chunk.app_metadata:
                     control = _decode_control(chunk.app_metadata)
                     _require_tuple(control["tuple"], open_control["tuple"])
+                    if control["version"] != version: raise ValueError("PROTOCOL: control version changed within an invocation")
                     if control["kind"] == "EndInput":
                         last_sequence = _required_uint64(control, "last_sequence", allow_zero=True)
                         if ended:
@@ -4095,6 +5110,7 @@ class RoutineFlightServer(_FlightServerBase):
             if acked_result != last_result: raise ValueError("PROTOCOL: result is not acknowledged")
             finish_id = state.mark_finish_sent(_uuid.uuid4().hex)
             writer.write_metadata(_encode_control({
+                "version": version,
                 "kind": "Finish",
                 "tuple": open_control["tuple"],
                 "status": "OK",
@@ -4108,12 +5124,18 @@ class RoutineFlightServer(_FlightServerBase):
                 state.mark_cancelled()
             if writer_started and key is not None:
                 try:
-                    writer.write_metadata(_encode_control({"kind": "Error", "tuple": open_control["tuple"], "status": "ERROR", "reason": _safe_error(exc)}))
+                    writer.write_metadata(_encode_control({"version": version, "kind": "Error", "tuple": open_control["tuple"], "status": "ERROR", "reason": _safe_error(exc)}))
                 except Exception:
                     pass
             raise
         finally:
             exchange_error = sys.exc_info()[1]
+            if handler_session is not None and (
+                exchange_error is None or isinstance(exchange_error, _HandlerUserCodeError)
+            ) and not exchange_context.is_cancelled():
+                # A clean finish or a user error leaves the child serving.
+                if self._pool.release(handler_session, self._group_key(key)):
+                    handler_session = None
             cleanup_error = self._cleanup_exchange(
                 key, state, input_reader, handler_session
             )
@@ -4154,9 +5176,31 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--execute-handler", action="store_true")
     parser.add_argument("--address")
+    # Slot and pool settings; 0 picks the default (see PoolLimits).
+    parser.add_argument("--handler-slots", type=int, default=0)
+    parser.add_argument("--pool-children", type=int, default=0)
+    parser.add_argument("--pool-idle-seconds", type=float, default=DEFAULT_CHILD_IDLE_SECONDS)
+    parser.add_argument("--pool-max-age-seconds", type=float, default=DEFAULT_CHILD_MAX_AGE_SECONDS)
+    parser.add_argument("--pool-work-batches", type=int, default=0)
+    parser.add_argument("--pool-memory", type=int, default=0)
+    parser.add_argument("--child-memory", type=int, default=0)
+    parser.add_argument("--pool-pinned-per-account", type=int, default=0)
     args = parser.parse_args()
     if not args.address:
         parser.error("--address is required for the Flight server")
+    try:
+        limits = PoolLimits(
+            handler_slots=args.handler_slots,
+            max_children=args.pool_children,
+            idle_seconds=args.pool_idle_seconds,
+            max_age_seconds=args.pool_max_age_seconds,
+            max_batches=args.pool_work_batches,
+            pool_memory=args.pool_memory,
+            child_memory=args.child_memory,
+            max_pinned_per_account=args.pool_pinned_per_account,
+        )
+    except ValueError as exc:
+        parser.error(str(exc))
     logging.basicConfig(level=logging.INFO, format="[%(asctime)s] %(levelname)s %(message)s")
     address = args.address if "://" in args.address else "grpc://" + args.address
     # Every worker process is a distinct execution owner.  A random positive
@@ -4164,7 +5208,7 @@ def main() -> None:
     # control messages issued to the previous process.  Direct unit-test
     # servers keep the deterministic default of one.
     lease_epoch = secrets.randbits(63) or 1
-    server = RoutineFlightServer(address, lease_epoch=lease_epoch)
+    server = RoutineFlightServer(address, lease_epoch=lease_epoch, pool_limits=limits)
     server.serve()
 
 

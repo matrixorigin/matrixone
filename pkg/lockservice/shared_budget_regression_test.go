@@ -1038,9 +1038,9 @@ func TestProxyRepeatedSharedLockDoesNotDuplicateBookkeeping(t *testing.T) {
 			lockCount := txn.lockHolders[0].tableKeys[table].mustGet().len()
 			txn.RUnlock()
 			proxy := caller.tableGroups.get(0, table).(*localLockTableProxy)
-			proxy.mu.RLock()
+			proxy.mu.Lock()
 			proxyHolderCount := len(proxy.mu.holders[string(rows[0])].txns)
-			proxy.mu.RUnlock()
+			proxy.mu.Unlock()
 			require.Equal(t, 1, lockCount)
 			require.Equal(t, 2, proxyHolderCount)
 		},

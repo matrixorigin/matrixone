@@ -118,6 +118,12 @@ func (external *External) Prepare(proc *process.Process) error {
 			if err := json.Unmarshal([]byte(param.CreateSql), param.Extern); err != nil {
 				return err
 			}
+			if param.Extern.HiveTable != nil {
+				if param.Extern.Format != tree.HiveCatalogWireFormat || param.Extern.HiveFiles == nil {
+					return moerr.NewInvalidInput(proc.Ctx, "incomplete Hive catalog scan descriptor")
+				}
+				param.Extern.Format = tree.PARQUET
+			}
 			if err := plan2.InitS3Param(param.Extern); err != nil {
 				return err
 			}
@@ -366,6 +372,13 @@ func (external *External) Call(proc *process.Process) (vm.CallResult, error) {
 			param.Fileparam.FileIndex++
 		}
 
+		if external.HiveRuntimeEnabled && external.skipHiveFile(proc) {
+			external.finishCurrentFile(param)
+			if param.Fileparam.End {
+				break
+			}
+			continue
+		}
 		fileEmpty, err := external.reader.Open(param, proc)
 		if err != nil {
 			external.reader.Close()
@@ -688,6 +701,8 @@ func readFileOffsets(ctx context.Context, param *tree.ExternParam, mcpu int, fil
 	legacyBoundary := param.Format != tree.CSV
 	requiresVerifiedBoundaries := false
 	tryParallelProof := source.bound != nil
+	tryWindow := param.CSVRecordLimit > 0 && param.CSVRecordLimit == source.config.MaxRecordSize &&
+		param.CSVRecordLimit <= batchSize/2
 	var err error
 
 	for i := 1; i < mcpu; i++ {
@@ -789,7 +804,18 @@ func readFileOffsets(ctx context.Context, param *tree.ExternParam, mcpu int, fil
 				break
 			}
 			if tryParallelProof && framingPrefix > 0 && strictProofFits(guess, next, fileSize, *attempt) {
-				verified, err := source.prove(ctx, param, cfg, start, guess, next, *attempt)
+				var verified bool
+				if tryWindow {
+					verified, err = source.proveWindow(ctx, next)
+					if err != nil {
+						return nil, err
+					}
+					// Pay at most one inconclusive window per file.
+					tryWindow = verified
+				}
+				if !verified {
+					verified, err = source.prove(ctx, param, cfg, start, guess, next, *attempt)
+				}
 				if err != nil {
 					return nil, err
 				}

@@ -32,11 +32,13 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/runtime"
 	logservicepb "github.com/matrixorigin/matrixone/pkg/pb/logservice"
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
 	"github.com/matrixorigin/matrixone/pkg/pb/task"
+	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
@@ -954,40 +956,64 @@ func TestRefreshTaskStorageCanClose(t *testing.T) {
 	<-s.refreshC
 }
 
-func Test_refreshAddCdcTask(t *testing.T) {
+func TestRefreshableStorageDrainsCDCRegistrationOnClose(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
 	storage, mock := newMockStorage(t)
-
-	stores := map[string]TaskStorage{
-		"s1": storage,
-		"s2": NewMemTaskStorage(),
-	}
-	address := "s1"
+	mock.ExpectClose()
 	s := newRefreshableTaskStorage(
 		runtime.DefaultRuntime(),
-		func(context.Context, bool) (string, error) { return address, nil },
-		&testStorageFactory{stores: stores}).(*refreshableTaskStorage)
+		func(context.Context, bool) (string, error) { return "s1", nil },
+		&testStorageFactory{stores: map[string]TaskStorage{"s1": storage}},
+	).(*refreshableTaskStorage)
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	storage.rt = cdcRegistrationRuntime(executor.NewMemExecutor(func(sql string) (executor.Result, error) {
+		if sql == catalog.SchemaEvolutionAdmissionSQL+" for share" {
+			return cdcAdmissionLockResult(), nil
+		}
+		return executor.Result{AffectedRows: 1}, nil
+	}))
 	dt := newCdcInfo(t)
-
-	mock.ExpectBegin()
-	newInsertDaemonTaskExpect(t, mock)
-
-	callback := func(context.Context, SqlExecutor) (int, error) {
-		return 1, nil
+	registration := make(chan error, 1)
+	go func() {
+		_, err := s.AddCDCTask(ctx, dt, func(ctx context.Context, _ executor.TxnExecutor) (int, error) {
+			close(started)
+			select {
+			case <-release:
+				return 1, nil
+			case <-ctx.Done():
+				return 0, ctx.Err()
+			}
+		})
+		registration <- err
+	}()
+	select {
+	case <-started:
+	case <-ctx.Done():
+		t.Fatal("CDC registration did not reach the callback")
 	}
 
-	mock.ExpectCommit()
-	cnt, err := s.AddCDCTask(context.Background(), dt, callback)
-	assert.NoError(t, err)
-	assert.Greater(t, cnt, 0)
+	closed := make(chan error, 1)
+	go func() { closed <- s.Close() }()
+	require.Eventually(t, func() bool {
+		s.mu.RLock()
+		defer s.mu.RUnlock()
+		return s.mu.closed
+	}, time.Second, time.Millisecond)
+	select {
+	case err := <-closed:
+		t.Fatalf("storage closed before the registration finished: %v", err)
+	default:
+	}
+	_, err := s.AddCDCTask(ctx, dt, nil)
+	require.ErrorIs(t, err, ErrNotReady)
 
-	mock.ExpectClose()
-
-	address = "s2"
-	require.True(t, s.maybeRefresh("s1"))
-	require.NoError(t, s.Close())
-	<-s.refreshC
-
-	_ = storage.Close()
+	close(release)
+	require.NoError(t, <-registration)
+	require.NoError(t, <-closed)
+	require.NoError(t, mock.ExpectationsWereMet())
 }
 
 func TestNewTaskServiceHolderDefault(t *testing.T) {
@@ -1107,7 +1133,7 @@ func TestRefreshTaskStorageErrNotReadyBranches(t *testing.T) {
 }
 
 func TestMySQLBasedTaskStorageFactoryCreate(t *testing.T) {
-	factory := newMySQLBasedTaskStorageFactory("root", "111", "mo_task")
+	factory := newMySQLBasedTaskStorageFactory(runtime.DefaultRuntime(), "root", "111", "mo_task")
 	store, err := factory.Create("127.0.0.1:3306")
 	require.NoError(t, err)
 	require.NotNil(t, store)

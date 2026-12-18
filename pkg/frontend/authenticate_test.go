@@ -789,6 +789,9 @@ func TestSQLUdfCatalogPowerBody(t *testing.T) {
 					[]string{"function_id", "args", "body", "language", "rettype", "db", "modified_time", "sql_mode"},
 					[]interface{}{int64(42), "[]", record.raw, "sql", "double", db, modified, tc.sqlMode},
 				)
+				bh.sql2result[catalogSQLOf(t, compiler, name, db)] = routineCatalogReadResult(catalogTestRoutine{
+					id: 42, args: "[]", body: record.raw, language: "sql", rettype: "double", db: db, modified: modified, sqlMode: tc.sqlMode,
+				})
 				udf, err := compiler.ResolveUdf(name, nil)
 				require.NoError(t, err)
 				require.NotNil(t, udf)
@@ -13609,6 +13612,9 @@ func (bt *backgroundExecTest) GetExecResultSet() []interface{} {
 		return bt.resultSets
 	}
 	result, ok := bt.sql2result[bt.currentSql]
+	if !ok && bt.currentSql == catalog.SchemaEvolutionAdmissionSQL {
+		return []interface{}{newMrsForRestoreStringRows([]string{"rel_id"}, [][]interface{}{{uint64(1)}})}
+	}
 	// Legacy fixture databases have no persisted charset/collation row.
 	// Tests of the new metadata contract provide explicit results/errors.
 	if !ok && strings.HasPrefix(bt.currentSql, "select cast(dd.collation_id as varchar(10)), cast(dd.collation_revision as varchar(10)), cast(dd.version as varchar(20)) from mo_catalog.mo_database") {
@@ -14072,13 +14078,16 @@ func newMrsForCheckDatabase(rows [][]interface{}) *MysqlResultSet {
 func newMrsForCheckUdfArgs(rows [][]interface{}) *MysqlResultSet {
 	mrs := &MysqlResultSet{}
 
-	for _, name := range []string{"args", "function_id", "body"} {
+	for _, name := range []string{"args", "function_id", "body", "type"} {
 		col := &MysqlColumn{}
 		col.SetName(name)
 		mrs.AddColumn(col)
 	}
 
 	for _, row := range rows {
+		if len(row) == 3 {
+			row = append(row, "FUNCTION")
+		}
 		mrs.AddRow(row)
 	}
 

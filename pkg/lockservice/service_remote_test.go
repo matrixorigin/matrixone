@@ -3548,8 +3548,11 @@ func TestConcurrentFirstLocksAfterOwnerRestart(t *testing.T) {
 				}
 				fast := lock("fast")
 				close(client.resume)
-				require.ErrorIs(t, <-done, ErrLockTableBindChanged)
+				slowErr := <-done
+				require.ErrorIs(t, slowErr, ErrLockTableBindChanged)
+				require.Equal(t, prior || outcome == "lost" || outcome == "grant", moerr.IsLockTableBindChangedForFencedTxn(slowErr))
 				require.ErrorIs(t, fast, ErrLockTableBindChanged)
+				require.Equal(t, outcome == "prior grant", moerr.IsLockTableBindChangedForFencedTxn(fast))
 				if prior {
 					if outcome == "prior grant" {
 						require.ErrorIs(t, lock("fast"), ErrLockTableBindChanged)
@@ -3694,4 +3697,36 @@ func TestRestartRedirectWithPriorOwnerDependency(t *testing.T) {
 			})
 		}
 	}
+}
+
+func TestRemoteOwnerFenceStopsOriginAndPreservesUnlock(t *testing.T) {
+	runLockServiceTests(t, []string{"owner", "origin"}, func(_ *lockTableAllocator, services []*service) {
+		owner, origin := services[0], services[1]
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+		const table = 26789
+		id := []byte("fenced")
+		rows := newTestRows(1)
+		opts := newTestRowExclusiveOptions()
+		mustAddTestLock(t, ctx, owner, table, []byte("pin"), newTestRows(2), pb.Granularity_Row)
+		require.NoError(t, owner.Unlock(ctx, []byte("pin"), timestamp.Timestamp{}))
+		_, err := origin.Lock(ctx, table, rows, id, opts)
+		require.NoError(t, err)
+
+		// Only the physical owner has observed the fence. Its reply must cross
+		// the RPC boundary without being downgraded to a routing error.
+		txn := owner.activeTxnHolder.getActiveTxn(id, false, "")
+		require.NotNil(t, txn)
+		txn.Lock()
+		txn.markBindChangedLocked(owner.logger)
+		txn.Unlock()
+		_, err = origin.Lock(ctx, table, newTestRows(3), id, opts)
+		require.True(t, moerr.IsLockTableBindChangedForFencedTxn(err), "%v", err)
+		_, err = origin.Lock(ctx, table+1, rows, id, opts)
+		require.True(t, moerr.IsFencedTxnLockRejected(err), "%v", err)
+		require.NoError(t, origin.Unlock(ctx, id, timestamp.Timestamp{}))
+		_, err = owner.Lock(ctx, table, rows, []byte("fresh"), opts)
+		require.NoError(t, err)
+		require.NoError(t, owner.Unlock(ctx, []byte("fresh"), timestamp.Timestamp{}))
+	})
 }

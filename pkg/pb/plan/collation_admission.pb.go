@@ -246,6 +246,10 @@ func (v *legacyCollationVisitor) typed(owner any) (bool, error) {
 		return true, v.walkTableLockInfo(p)
 	case *Type:
 		return true, v.walkType(p)
+	case *UdaDefinition:
+		return true, v.walkUdaDefinition(p)
+	case *UdtfDefinition:
+		return true, v.walkUdtfDefinition(p)
 	case *UpdateCtx:
 		return true, v.walkUpdateCtx(p)
 	case *VectorMatmulConfig:
@@ -1786,6 +1790,67 @@ func (v *legacyCollationVisitor) walkType(p *Type) error {
 		return nil
 	}
 	return requireLegacyType(*p)
+}
+func (v *legacyCollationVisitor) walkUdaDefinition(p *UdaDefinition) error {
+	if p == nil {
+		return nil
+	}
+	if v.visited(p) {
+		return nil
+	}
+	for _, item0 := range p.StateTypes {
+		if err := v.walkType(item0); err != nil {
+			return err
+		}
+	}
+	for _, item0 := range p.Initcond {
+		if err := v.walkExpr(item0); err != nil {
+			return err
+		}
+	}
+	for _, item0 := range p.Sfunc {
+		if err := v.walkExpr(item0); err != nil {
+			return err
+		}
+	}
+	for _, item0 := range p.Combinefunc {
+		if err := v.walkExpr(item0); err != nil {
+			return err
+		}
+	}
+	if err := v.walkExpr(p.Finalfunc); err != nil {
+		return err
+	}
+	if err := v.walkUdaDefinition(p.Moving); err != nil {
+		return err
+	}
+	for _, item0 := range p.Invfunc {
+		if err := v.walkExpr(item0); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+func (v *legacyCollationVisitor) walkUdtfDefinition(p *UdtfDefinition) error {
+	if p == nil {
+		return nil
+	}
+	for _, item0 := range p.StateTypes {
+		if err := v.walkType(item0); err != nil {
+			return err
+		}
+	}
+	for _, item0 := range p.Initfunc {
+		if err := v.walkExpr(item0); err != nil {
+			return err
+		}
+	}
+	for _, item0 := range p.Nextfunc {
+		if err := v.walkExpr(item0); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 func (v *legacyCollationVisitor) walkUpdateCtx(p *UpdateCtx) error {
 	if p == nil {

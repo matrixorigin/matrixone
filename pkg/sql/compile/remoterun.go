@@ -936,6 +936,8 @@ func convertToPipelineInstruction(op vm.Operator, proc *process.Process, ctx *sc
 			Types:               convertToPlanTypes(t.GroupByTypes),
 			EmptyGroupingSetIds: t.EmptyGroupingSetIDs,
 			EmptyGroupingSet:    t.EmptyGroupingSet,
+			PartialHashMode:     t.PartialHashMode,
+			PartialKeyNullable:  t.PartialKeyNullable,
 		}
 		in.ProjectList = t.ProjectList
 		EncodeMergeGroup(t, in.Agg)
@@ -1133,6 +1135,9 @@ func convertToPipelineInstruction(op vm.Operator, proc *process.Process, ctx *sc
 	case *apply.Apply:
 		if len(t.Conditions) != 0 {
 			return ctxId, nil, moerr.NewInternalErrorNoCtx("APPLY with ON predicates must execute on the coordinator")
+		}
+		if t.MembershipSpec != nil {
+			return ctxId, nil, moerr.NewInternalErrorNoCtx("APPLY with a membership runtime filter must execute on the CN that builds it")
 		}
 		relList, colList := getRelColList(t.Result)
 		applySpec, err := remoteIndexSearchScan(t.IndexSearchScan, proc)
@@ -1605,6 +1610,8 @@ func convertToVmOperator(opr *pipeline.Instruction, ctx *scopeContext, eng engin
 		arg.GroupByTypes = convertToTypes(t.Types)
 		arg.EmptyGroupingSetIDs = t.EmptyGroupingSetIds
 		arg.EmptyGroupingSet = t.EmptyGroupingSet
+		arg.PartialHashMode = t.PartialHashMode
+		arg.PartialKeyNullable = t.PartialKeyNullable
 		arg.ProjectList = opr.ProjectList
 		op = arg
 		DecodeMergeGroup(op.(*group.MergeGroup), opr.Agg)

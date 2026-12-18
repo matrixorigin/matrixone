@@ -22,6 +22,7 @@ import (
 	"hash/crc32"
 	"io"
 	"math"
+	"slices"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 )
@@ -90,7 +91,7 @@ func Deserialize(id string, r io.Reader) (*Segment, error) {
 	if err != nil {
 		return nil, err
 	}
-	s := &Segment{Id: id}
+	s := &Segment{Id: id, heapBytes: int64(cap(data))}
 	if err := s.decodeSegment(data); err != nil {
 		return nil, err
 	}
@@ -634,21 +635,35 @@ func (s *Segment) decodeTermEntry(off int) (*termPostings, bool) {
 	if !ok {
 		return nil, false
 	}
-	nblk := r.blockCount
-	tp := &termPostings{ndoc: r.df, maxTf: r.maxTf, minDocLen: r.minDocLen}
-	if nblk == 0 {
-		return tp, true
+	tp := &termPostings{}
+	if !decodeTermEntryInto(r, tp) {
+		return nil, false
 	}
-	tp.blockLastDoc = make([]int64, nblk)
-	tp.blockMaxTf = make([]uint8, nblk)
-	tp.blockMinDocLn = make([]int32, nblk)
-	tp.blockOff = make([]int64, nblk+1)
-	tp.blockPosOff = make([]int64, nblk+1)
+	return tp, true
+}
+
+// decodeTermEntryInto fills tp from a directory whose header r has read, reusing
+// tp's slices when they are large enough. It reports false if any entry fails
+// validation.
+func decodeTermEntryInto(r termDirectoryReader, tp *termPostings) bool {
+	nblk := r.blockCount
+	*tp = termPostings{ndoc: r.df, maxTf: r.maxTf, minDocLen: r.minDocLen,
+		blockLastDoc: tp.blockLastDoc[:0], blockMaxTf: tp.blockMaxTf[:0], blockMinDocLn: tp.blockMinDocLn[:0],
+		blockOff: tp.blockOff[:0], blockPosOff: tp.blockPosOff[:0]}
+	if nblk == 0 {
+		return true
+	}
+	tp.blockLastDoc = slices.Grow(tp.blockLastDoc, nblk)[:nblk]
+	tp.blockMaxTf = slices.Grow(tp.blockMaxTf, nblk)[:nblk]
+	tp.blockMinDocLn = slices.Grow(tp.blockMinDocLn, nblk)[:nblk]
+	tp.blockOff = slices.Grow(tp.blockOff, nblk+1)[:nblk+1]
+	tp.blockPosOff = slices.Grow(tp.blockPosOff, nblk+1)[:nblk+1]
+	tp.blockOff[0], tp.blockPosOff[0] = 0, 0
 	blocks, positions := r.blocks, r.positions
 	for i := 0; i < nblk; i++ {
 		block, ok := r.next()
 		if !ok {
-			return nil, false
+			return false
 		}
 		tp.blockLastDoc[i], tp.blockMaxTf[i], tp.blockMinDocLn[i] = block.lastDoc, block.maxTf, block.minDocLen
 		tp.blockOff[i+1] = int64(len(blocks) - len(r.blocks))
@@ -656,7 +671,7 @@ func (s *Segment) decodeTermEntry(off int) (*termPostings, bool) {
 	}
 	tp.blockData = blocks[:tp.blockOff[nblk]]
 	tp.posRaw = positions[:tp.blockPosOff[nblk]]
-	return tp, true
+	return true
 }
 
 // deriveTermStats fills tp's raw, scorer-agnostic score-UB fields from its

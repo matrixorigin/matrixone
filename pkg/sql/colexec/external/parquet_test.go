@@ -5050,7 +5050,7 @@ func TestParquet_RowGroupSelection_IcebergWholeFile(t *testing.T) {
 				param.ParquetRowGroupShards = append(param.ParquetRowGroupShards, tt.shard)
 			}
 			h := ParquetHandler{file: file}
-			require.NoError(t, h.initRowGroupSelection(param))
+			require.NoError(t, h.selectRowGroups(param, nil))
 			require.Equal(t, tt.rows, h.rowGroupRows)
 			require.Equal(t, tt.ordinal, h.rowOrdinalBase)
 		})

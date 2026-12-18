@@ -349,3 +349,46 @@ func BenchmarkPrefixPostingIteration(b *testing.B) {
 		}
 	})
 }
+
+// A group clause scores each document with the MAX of its children's weighted
+// contributions, then its weight, as the map evaluator does, and reuses pooled
+// per-document storage instead of allocating per segment.
+func TestGroupClauseMatchesMapEvaluator(t *testing.T) {
+	docs := make([]daatTestDoc, 4096)
+	for i := range docs {
+		docs[i] = daatTestDoc{int64(i), []string{"alpha", "alpine beta", "beta beta", "gamma alpha"}[i%4], nil}
+	}
+	built := buildDAATTestSegment(t, ParserDefault, docs)
+	for _, seg := range []*Segment{built, loadDAATTestSegment(t, built)} {
+		idx := NewIndex([]*Segment{seg}, nil)
+		term := func(w string, weight float32) clause {
+			return clause{kind: clauseTerm, terms: []string{w}, weight: weight}
+		}
+		inner := clause{kind: clauseGroup, weight: -0.5, children: []clause{term("gamma", 1), {kind: clausePrefix, terms: []string{"alp"}, weight: 2}}}
+		group := clause{kind: clauseGroup, weight: 0.5, children: []clause{term("alpha", 1), term("beta", 2), inner, term("absent", 1)}}
+		for _, algo := range []ScoreAlgo{BM25, TfIdf} {
+			for _, scored := range []bool{false, true} {
+				gs := idx.newGlobalStats()
+				want, err := seg.evalClause(group, algo, gs.avgdl(seg), gs, scored)
+				require.NoError(t, err)
+				got := make(map[int64]float32)
+				require.NoError(t, seg.evalClauseInto(group, algo, gs.avgdl(seg), gs, scored, func(ord int64, sc float32) {
+					_, dup := got[ord]
+					require.False(t, dup)
+					got[ord] = sc
+				}))
+				require.Equal(t, len(want), len(got))
+				for ord, sc := range want {
+					require.Contains(t, got, ord)
+					if scored {
+						require.Equal(t, math.Float32bits(sc), math.Float32bits(got[ord]), "ord %d", ord)
+					}
+				}
+				allocs := testing.AllocsPerRun(20, func() {
+					_ = seg.evalClauseInto(group, algo, gs.avgdl(seg), gs, scored, func(int64, float32) {})
+				})
+				require.Less(t, allocs, float64(64), "allocations must not grow with documents")
+			}
+		}
+	}
+}

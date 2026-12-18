@@ -22,6 +22,9 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	cagraplan "github.com/matrixorigin/matrixone/pkg/vectorindex/cagra/plugin/plan"
+	hnswplan "github.com/matrixorigin/matrixone/pkg/vectorindex/hnsw/plugin/plan"
+	ivfpqplan "github.com/matrixorigin/matrixone/pkg/vectorindex/ivfpq/plugin/plan"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/metric"
 )
 
@@ -75,8 +78,7 @@ func newVectorJoinTwoTableIndex(algo, metaType, storageType string) *MultiTableI
 // hnsw search: the query vector comes from the joined provider row, so the
 // INDEX_SEARCH_SCAN runs under a CROSS APPLY of the provider and carries the
 // semantic k and the post-filter flag; execution sizes the candidate budget per
-// row (#26869). Only hnsw and ivfflat consume vecCtx.vecArgExpr; ivfpq and cagra
-// decline the rewrite (TestProviderChildShapeUnsupportedByIvfpqAndCagra).
+// row (#26869). ivfpq and cagra: TestProviderChildCuvsSearchRunsPerProviderRow.
 func TestProviderChildSearchRunsPerProviderRow(t *testing.T) {
 	const literalK = uint64(7)
 	for _, lim := range []struct {
@@ -126,17 +128,16 @@ func TestProviderChildSearchRunsPerProviderRow(t *testing.T) {
 	}
 }
 
-// TestProviderChildShapeUnsupportedByIvfpqAndCagra pins the reason the regression
-// above covers only hnsw. Neither ivfpq nor cagra consumes vecCtx.vecArgExpr, so
-// neither can be driven by a joined provider row and neither ever produces a search
-// with a child. If that changes, this test fails and whoever adds the support has to
-// confirm the node.Limit transport still holds for the newly reachable remote path.
-func TestProviderChildShapeUnsupportedByIvfpqAndCagra(t *testing.T) {
-	for _, algo := range []struct {
-		name  string
-		index func() *MultiTableIndex
-		apply func(*QueryBuilder, int32, *vectorSortContext, *MultiTableIndex) (int32, error)
-	}{
+type providerChildCuvsAlgo struct {
+	name  string
+	index func() *MultiTableIndex
+	apply func(*QueryBuilder, int32, *vectorSortContext, *MultiTableIndex) (int32, error)
+	// iterative decodes the iterative flag of the search's scan options.
+	iterative func([]byte) (bool, error)
+}
+
+func providerChildCuvsAlgos() []providerChildCuvsAlgo {
+	return []providerChildCuvsAlgo{
 		{
 			name: "ivfpq",
 			index: func() *MultiTableIndex {
@@ -145,6 +146,10 @@ func TestProviderChildShapeUnsupportedByIvfpqAndCagra(t *testing.T) {
 			},
 			apply: func(b *QueryBuilder, id int32, vc *vectorSortContext, m *MultiTableIndex) (int32, error) {
 				return b.applyIndicesForSortUsingIvfpq(id, vc, m, nil)
+			},
+			iterative: func(data []byte) (bool, error) {
+				opts, err := ivfpqplan.DecodeScanOptions(data)
+				return opts.Iterative, err
 			},
 		},
 		{
@@ -156,8 +161,20 @@ func TestProviderChildShapeUnsupportedByIvfpqAndCagra(t *testing.T) {
 			apply: func(b *QueryBuilder, id int32, vc *vectorSortContext, m *MultiTableIndex) (int32, error) {
 				return b.applyIndicesForSortUsingCagra(id, vc, m, nil)
 			},
+			iterative: func(data []byte) (bool, error) {
+				opts, err := cagraplan.DecodeScanOptions(data)
+				return opts.Iterative, err
+			},
 		},
-	} {
+	}
+}
+
+// TestProviderChildCuvsSearchRunsPerProviderRow pins the provider-child shape of an ivfpq
+// and a cagra search without a filter: the query vector is the provider row's column, the
+// INDEX_SEARCH_SCAN runs under a CROSS APPLY of the provider, and the APPLY joins the
+// table on the primary key (#34376).
+func TestProviderChildCuvsSearchRunsPerProviderRow(t *testing.T) {
+	for _, algo := range providerChildCuvsAlgos() {
 		t.Run(algo.name, func(t *testing.T) {
 			tc := newVectorJoinPlanCase(t, vectorJoinPlanOptions{
 				joinType:              plan.Node_INNER,
@@ -167,14 +184,113 @@ func TestProviderChildShapeUnsupportedByIvfpqAndCagra(t *testing.T) {
 			tc.builder.compCtx = newGpuAlgoVectorJoinCtx(t)
 
 			vecCtx := tc.builder.buildVectorSortContextThroughJoin(tc.projNode)
-			require.NotNil(t, vecCtx, "the shared context still builds; only the rewrite declines")
+			require.NotNil(t, vecCtx, "test setup: the provider-child context must build")
 			require.NotNil(t, vecCtx.vecArgExpr, "the provider supplies the query vector")
 
-			newNodeID, err := algo.apply(tc.builder, tc.projNodeID, vecCtx, algo.index())
+			_, err := algo.apply(tc.builder, tc.projNodeID, vecCtx, algo.index())
 			require.NoError(t, err)
-			require.Equal(t, tc.projNodeID, newNodeID, "the plan must be left untouched")
-			require.Nil(t, findFirstNodeByType(tc.builder, plan.Node_FUNCTION_SCAN),
-				"%s does not consume vecArgExpr, so it cannot serve a provider-child search", algo.name)
+
+			apply := findFirstNodeByType(tc.builder, plan.Node_APPLY)
+			require.NotNil(t, apply, "a provider row drives the search through CROSS APPLY")
+			require.Equal(t, plan.Node_CROSSAPPLY, apply.ApplyType)
+			require.Len(t, apply.Children, 2)
+			require.Equal(t, tc.providerNodeID, apply.Children[0])
+			search := tc.builder.qry.Nodes[apply.Children[1]]
+			require.Equal(t, plan.Node_INDEX_SEARCH_SCAN, search.NodeType)
+			require.Empty(t, search.Children)
+			require.NotNil(t, search.IndexSearchScan.QueryPayload.GetCol(), "the query vector is the provider's column")
+			require.Equal(t, vecCtx.limit.GetLit().GetU64Val(), search.IndexSearchScan.CandidateLimit.GetLit().GetU64Val())
+
+			var join *plan.Node
+			for _, n := range tc.builder.qry.Nodes {
+				if n.NodeType == plan.Node_JOIN && n.JoinType == plan.Node_INNER && len(n.Children) == 2 && n.Children[1] == apply.NodeId {
+					join = n
+				}
+			}
+			require.NotNil(t, join, "the table joins the APPLY's candidates on the primary key")
+			require.Equal(t, tc.mainScanNodeID, join.Children[0])
 		})
 	}
+}
+
+// TestProviderChildPreFilterBuildsMembership pins the filtered provider-child shape of an
+// hnsw, ivfpq and cagra search in pre, iterative and auto: the APPLY of the provider and the per-row
+// search is the left side of the membership SEMI join, and the search, not the APPLY,
+// probes the membership of the filtered rows' primary keys, required for an integer key
+// as for a literal query vector (#34376).
+func TestProviderChildPreFilterBuildsMembership(t *testing.T) {
+	for _, mode := range []struct {
+		name      string
+		iterative bool
+	}{
+		{name: "pre"}, {name: "iterative", iterative: true}, {name: "auto", iterative: true},
+	} {
+		for _, pk := range []types.T{types.T_varchar, types.T_int64} {
+			t.Run("hnsw/"+mode.name+"/"+pk.String(), func(t *testing.T) {
+				providerChildPreFilter(t, mode.name, mode.iterative, pk, func(b *QueryBuilder, id int32, vc *vectorSortContext) error {
+					_, err := b.applyIndicesForSortUsingHnsw(id, vc, newVectorJoinHnswIndex(), nil)
+					return err
+				}, func(data []byte) (bool, error) {
+					opts, err := hnswplan.DecodeScanOptions(data)
+					return opts.Iterative, err
+				})
+			})
+			for _, algo := range providerChildCuvsAlgos() {
+				t.Run(algo.name+"/"+mode.name+"/"+pk.String(), func(t *testing.T) {
+					providerChildPreFilter(t, mode.name, mode.iterative, pk, func(b *QueryBuilder, id int32, vc *vectorSortContext) error {
+						_, err := algo.apply(b, id, vc, algo.index())
+						return err
+					}, algo.iterative)
+				})
+			}
+		}
+	}
+}
+
+func providerChildPreFilter(t *testing.T, mode string, iterative bool, pk types.T,
+	apply func(*QueryBuilder, int32, *vectorSortContext) error, decodeIterative func([]byte) (bool, error)) {
+	tc := newVectorJoinPlanCase(t, vectorJoinPlanOptions{
+		joinType:              plan.Node_INNER,
+		providerSingle:        true,
+		providerVectorNotNull: true,
+	})
+	mainScan := tc.builder.qry.Nodes[tc.mainScanNodeID]
+	mainScan.TableDef.Cols[0].Typ = plan.Type{Id: int32(pk)}
+	mainScan.FilterList = append(mainScan.FilterList,
+		newVectorJoinEqFilter(mainScan.BindingTags[0], 0))
+	tc.builder.compCtx = newGpuAlgoVectorJoinCtx(t)
+
+	vecCtx := tc.builder.buildVectorSortContextThroughJoin(tc.projNode)
+	require.NotNil(t, vecCtx, "test setup: the provider-child context must build")
+	vecCtx.rankOption = &plan.RankOption{Mode: mode}
+
+	require.NoError(t, apply(tc.builder, tc.projNodeID, vecCtx))
+
+	applyNode := findFirstNodeByType(tc.builder, plan.Node_APPLY)
+	require.NotNil(t, applyNode, "a provider row drives the search through CROSS APPLY")
+	search := tc.builder.qry.Nodes[applyNode.Children[1]]
+	require.Equal(t, plan.Node_INDEX_SEARCH_SCAN, search.NodeType)
+	require.Len(t, search.RuntimeFilterProbeList, 1)
+	probe := search.RuntimeFilterProbeList[0]
+	require.True(t, probe.UseMembershipFilter)
+	require.Equal(t, pk.IsInteger(), probe.MustApply, "an integer key set is required; a bloom is not")
+	require.True(t, search.Stats.ForceOneCN, "the membership is delivered on the CN that builds it")
+
+	var semi *plan.Node
+	for _, n := range tc.builder.qry.Nodes {
+		if n.NodeType == plan.Node_JOIN && n.JoinType == plan.Node_SEMI {
+			semi = n
+		}
+	}
+	require.NotNil(t, semi, "the filtered rows build the membership through a SEMI join")
+	require.Equal(t, applyNode.NodeId, semi.Children[0], "the APPLY is the SEMI join's probe side")
+	require.Len(t, semi.RuntimeFilterBuildList, 1)
+	build := semi.RuntimeFilterBuildList[0]
+	require.Equal(t, probe.Tag, build.Tag)
+	require.Equal(t, probe.MustApply, build.MustApply)
+	require.True(t, build.UseMembershipFilter)
+
+	gotIterative, err := decodeIterative(search.IndexSearchScan.AlgoOptions)
+	require.NoError(t, err)
+	require.Equal(t, iterative, gotIterative)
 }
