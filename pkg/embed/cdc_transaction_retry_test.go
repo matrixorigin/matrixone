@@ -28,6 +28,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/cdc"
@@ -186,14 +187,44 @@ func dropCDCTestTask(ctx context.Context, db *sql.DB, name string) error {
 	return nil
 }
 
+func waitForCDCReaderExit(ctx context.Context, monitor *cdc.ProgressMonitor, taskID string) error {
+	for monitor.HasTaskStream(0, taskID) {
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("CDC reader for %s still registered: %w", taskID, ctx.Err())
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+	return nil
+}
+
+func TestCDCReaderExitAfterPause(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		monitor := cdc.NewProgressMonitor(time.Minute, time.Minute, time.Minute)
+		reader := cdc.NewProgressTracker(0, "target", "src", "t")
+		monitor.Register(reader)
+		monitor.Register(cdc.NewProgressTracker(0, "other", "src", "t"))
+		monitor.Register(cdc.NewProgressTracker(1, "target", "src", "t"))
+		// PAUSE may already have reported success after its internal wait timed out.
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		require.ErrorIs(t, waitForCDCReaderExit(ctx, monitor, "target"), context.DeadlineExceeded)
+		retry, stop := context.WithTimeout(t.Context(), time.Second)
+		defer stop()
+		time.AfterFunc(300*time.Millisecond, func() { monitor.Unregister(reader) })
+		require.NoError(t, waitForCDCReaderExit(retry, monitor, "target"))
+		require.False(t, monitor.HasTaskStream(0, "target"))
+	})
+}
+
 func TestCDCBeginBusyRetriesOnMO(t *testing.T) {
 	RunBaseClusterTests(t, func(cluster Cluster) {
 		cn, err := cluster.GetCNService(0)
 		require.NoError(t, err)
 		port := int(cn.GetServiceConfig().CN.Frontend.Port)
 		// Leave room for setup, both protocol barriers and catch-up in
-		// addition to the independently bounded initial snapshot.
-		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+		// addition to independently bounded dispatch and initial snapshot.
+		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
 		defer cancel()
 		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", port))
 		require.NoError(t, err)
@@ -285,12 +316,14 @@ func TestCDCBeginBusyRetriesOnMO(t *testing.T) {
 			}
 			return got, result.Err()
 		}
+		monitor := cdc.GetObservabilityManager().GetProgressMonitor()
+		var taskID string
 		status := func(ctx context.Context) (watermark, state string, err error) {
 			// A failed task may never publish its first watermark.
-			err = db.QueryRowContext(ctx, "SELECT coalesce(w.watermark, ''), t.state "+
+			err = db.QueryRowContext(ctx, "SELECT coalesce(w.watermark, ''), t.state, t.task_id "+
 				"FROM mo_catalog.mo_cdc_task t LEFT JOIN mo_catalog.mo_cdc_watermark w "+
 				"ON w.account_id=t.account_id AND w.task_id=t.task_id AND w.db_name=? AND w.table_name='t' "+
-				"WHERE t.account_id=0 AND t.task_name=?", src, task).Scan(&watermark, &state)
+				"WHERE t.account_id=0 AND t.task_name=?", src, task).Scan(&watermark, &state, &taskID)
 			return
 		}
 		// DROP only requests cancellation. A live reader can outlast DROP and
@@ -304,7 +337,7 @@ func TestCDCBeginBusyRetriesOnMO(t *testing.T) {
 				t.Errorf("pause CDC %s: %v", task, err)
 				return
 			}
-			// The executor publishes paused only after draining its readers.
+			// PAUSE can time out joining a reader and still publish paused.
 			for {
 				_, state, err := status(pause)
 				if err != nil || state == cdc.CDCState_Failed {
@@ -312,6 +345,7 @@ func TestCDCBeginBusyRetriesOnMO(t *testing.T) {
 					return
 				}
 				if state == cdc.CDCState_Paused {
+					assert.NoError(t, waitForCDCReaderExit(pause, monitor, taskID))
 					return
 				}
 				select {
@@ -355,8 +389,25 @@ func TestCDCBeginBusyRetriesOnMO(t *testing.T) {
 				}
 			}
 		}
+		// CREATE writes "running" before daemon dispatch. Wait through both
+		// daemon and table discovery scans for this task's actual reader.
+		dispatch, stopDispatch := context.WithTimeout(ctx, 90*time.Second)
+		defer stopDispatch()
+		for {
+			_, state, err := status(dispatch)
+			require.NotEqual(t, cdc.CDCState_Failed, state, "dispatch: task %s failed", task)
+			if err == nil && state == cdc.CDCState_Running && monitor.HasTaskStream(0, taskID) {
+				break
+			}
+			select {
+			case <-dispatch.Done():
+				t.Fatalf("CDC dispatch: %v (state=%q status error=%v)", dispatch.Err(), state, err)
+			case <-time.After(500 * time.Millisecond):
+			}
+		}
+		stopDispatch()
 		initial := [][2]int{{1, 10}, {2, 20}}
-		waitForRows("initial snapshot", time.Minute, initial, types.TS{})
+		waitForRows("initial snapshot", 30*time.Second, initial, types.TS{})
 
 		// The running task has installed the updater. Flush already buffered
 		// heartbeats at both barriers before comparing the durable checkpoint.
