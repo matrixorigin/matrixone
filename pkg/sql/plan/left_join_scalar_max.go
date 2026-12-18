@@ -26,6 +26,7 @@ func (builder *QueryBuilder) bindLeftJoinOn(
 ) (int32, []*plan.Expr, error) {
 	terms := splitAstConjunction(on)
 	conds := make([]*plan.Expr, len(terms))
+	flattened := false
 	for i, term := range terms {
 		binder := ctx.binder
 		scalarArg := leftJoinScalarMaxOperand(term)
@@ -48,8 +49,18 @@ func (builder *QueryBuilder) bindLeftJoinOn(
 			if err != nil {
 				return 0, nil, err
 			}
+			flattened = true
 		}
 		conds[i] = cond
+	}
+	if flattened {
+		// A different ON conjunct can still reference an enclosing query.
+		// The LEFT join cannot execute either kind of unresolved expression.
+		for _, cond := range conds {
+			if hasCorrCol(cond) || hasSubquery(cond) {
+				return 0, nil, moerr.NewNYI(builder.GetContext(), "subquery in JOIN condition")
+			}
+		}
 	}
 	return leftID, conds, nil
 }

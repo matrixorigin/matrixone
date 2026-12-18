@@ -7007,7 +7007,39 @@ func TestLeftJoinOnCorrelatedScalarMax(t *testing.T) {
 	require.Equal(t, rightTag, equal.Args[1].GetCol().RelPos)
 	require.True(t, HasTag(outer.OnList[1], rightTag))
 
+	// A locking query still owns lock targets reached through a derived
+	// table, even though the derived binder clears its local lock state.
+	const derived = "SELECT * FROM (SELECT a.n_nationkey AS aid, b.n_nationkey AS bid" +
+		from + "b.n_nationkey = " + maxByRegion + ") d"
 	mock := NewMockOptimizer(false)
+	t.Run("ordinary derived table", func(t *testing.T) {
+		p, err := runOneStmt(mock, t, derived)
+		require.NoError(t, err)
+		require.NotNil(t, p)
+	})
+	for _, lock := range []string{"FOR UPDATE", "FOR SHARE"} {
+		t.Run("derived table "+lock, func(t *testing.T) {
+			p, err := runOneStmt(mock, t, derived+" "+lock)
+			require.Nil(t, p)
+			require.ErrorContains(t, err, "subquery in JOIN condition")
+		})
+	}
+
+	// PREPARE must reject an outer reference anywhere in the rewritten ON,
+	// including a conjunct bound before the scalar lookup was inserted.
+	const nested = "SELECT x.n_nationkey, (SELECT count(b.n_nationkey)" + from
+	const match = "b.n_nationkey = " + maxByRegion
+	const outerRef = "a.n_nationkey = x.n_nationkey"
+	for _, on := range []string{match + " AND " + outerRef, outerRef + " AND " + match} {
+		sql := nested + on + ") FROM nation x"
+		stmt, err := mysql.ParseOne(compileCtx.GetContext(), sql, 1)
+		require.NoError(t, err, sql)
+		p, err := BuildPlan(compileCtx, stmt, true)
+		stmt.Free()
+		require.Nil(t, p, sql)
+		require.ErrorContains(t, err, "subquery in JOIN condition", sql)
+	}
+
 	for _, tc := range []struct {
 		name string
 		sql  string
