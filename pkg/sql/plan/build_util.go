@@ -865,20 +865,17 @@ func getColumnNullAbility(col *tree.ColumnTableDef) bool {
 	return true
 }
 
-func buildGeneratedExpr(
-	col *tree.ColumnTableDef,
-	typ plan.Type,
-	existingCols []*ColDef,
-	proc *process.Process,
-	inherited map[string]tree.InheritedSchemaExpr,
-) (*plan.GeneratedCol, error) {
-	var genAttr *tree.AttributeGeneratedAlways
+func extractGeneratedAttr(col *tree.ColumnTableDef) *tree.AttributeGeneratedAlways {
 	for _, attr := range col.Attributes {
-		if ga, ok := attr.(*tree.AttributeGeneratedAlways); ok {
-			genAttr = ga
-			break
+		if generated, ok := attr.(*tree.AttributeGeneratedAlways); ok {
+			return generated
 		}
 	}
+	return nil
+}
+
+func buildGeneratedExpr(col *tree.ColumnTableDef, typ plan.Type, existingCols []*ColDef, ctx context.Context) (*plan.GeneratedCol, error) {
+	genAttr := extractGeneratedAttr(col)
 	if genAttr == nil {
 		return nil, nil
 	}
@@ -888,64 +885,47 @@ func buildGeneratedExpr(
 	// Validate: generated column cannot have DEFAULT
 	for _, attr := range col.Attributes {
 		if _, ok := attr.(*tree.AttributeDefault); ok {
-			return nil, moerr.NewInvalidInputf(proc.Ctx, "generated column '%s' cannot have a default value", colNameOrigin)
+			return nil, moerr.NewInvalidInputf(ctx, "generated column '%s' cannot have a default value", colNameOrigin)
 		}
 	}
 	// Validate: generated column cannot have ON UPDATE
 	for _, attr := range col.Attributes {
 		if _, ok := attr.(*tree.AttributeOnUpdate); ok {
-			return nil, moerr.NewInvalidInputf(proc.Ctx, "generated column '%s' cannot have ON UPDATE", colNameOrigin)
+			return nil, moerr.NewInvalidInputf(ctx, "generated column '%s' cannot have ON UPDATE", colNameOrigin)
 		}
 	}
 	// Validate: generated column cannot have AUTO_INCREMENT
 	for _, attr := range col.Attributes {
 		if _, ok := attr.(*tree.AttributeAutoIncrement); ok {
-			return nil, moerr.NewInvalidInputf(proc.Ctx, "generated column '%s' cannot have AUTO_INCREMENT", colNameOrigin)
+			return nil, moerr.NewInvalidInputf(ctx, "generated column '%s' cannot have AUTO_INCREMENT", colNameOrigin)
 		}
 	}
 
-	legacyOrigin := formatGeneratedColumnExpr(genAttr.Expr)
-	originString := legacyOrigin
-	if !generatedColumnOriginRoundTrips(proc.Ctx, legacyOrigin, genAttr.Expr) {
-		originString = formatGeneratedColumnExpr(genAttr.Expr, tree.WithQuoteIdentifier())
-	}
-
-	columnName := col.Name.ColName()
-	source := inherited[sqlcompat.ToLower(columnName)]
-	if previous := source.ResultColumn; previous != nil && sameInheritedColumnType(previous.Typ, typ) {
-		// A legacy origin may be missing quotes that the replacement SQL
-		// restores. Match that spelling before translating bound references.
-		if source.SQL == legacyOrigin {
-			source.SQL = originString
-		}
-		expr := inheritBoundSchemaExpr(proc.Ctx, source, genAttr.Expr, originString, existingCols)
-		if expr != nil {
-			if err := checkGeneratedExprReferences(proc.Ctx, expr, colNameOrigin, existingCols, make(map[int32]bool)); err != nil {
-				return nil, err
-			}
-			return &plan.GeneratedCol{Expr: expr, OriginString: originString, IsStored: genAttr.Stored}, nil
-		}
-	}
-
-	// Collect column names and types from existing (non-generated or already-defined generated) columns
+	// Generated expressions are bound by column position. Keep catalog-derived
+	// table names and nullability out of the persisted expression, including
+	// its assignment cast, so it matches the CREATE TABLE binding.
+	typ.Table = ""
+	typ.NotNullable = false
 	colNames := make([]string, len(existingCols))
 	colTypes := make([]plan.Type, len(existingCols))
 	for i, c := range existingCols {
 		colNames[i] = c.Name
 		colTypes[i] = c.Typ
+		colTypes[i].Table = ""
+		colTypes[i].NotNullable = false
 	}
 
-	binder := NewGeneratedColBinder(proc.Ctx, colNames, colTypes)
+	binder := NewGeneratedColBinder(ctx, colNames, colTypes)
 	planExpr, err := binder.BindExpr(genAttr.Expr, 0, false)
 	if err != nil {
 		return nil, err
 	}
 
 	// Validate functions according to the schema's admission policy.
-	if err := checkSchemaExprFunctions(proc.Ctx, planExpr); err != nil {
+	if err := checkSchemaExprFunctions(ctx, planExpr); err != nil {
 		return nil, err
 	}
-	if err := checkGeneratedExprReferences(proc.Ctx, planExpr, colNameOrigin, existingCols, make(map[int32]bool)); err != nil {
+	if err := checkGeneratedExprReferences(ctx, planExpr, colNameOrigin, existingCols, make(map[int32]bool)); err != nil {
 		return nil, err
 	}
 	if _, direct := unwrapParenExpr(genAttr.Expr).(*tree.UnresolvedName); direct {
@@ -953,7 +933,7 @@ func buildGeneratedExpr(
 			if makeTypeByPlan2Type(typ).IsNumeric() {
 				planExpr, _ = storedMySQLSpecialTypeExpr(planExpr)
 			} else if typ.Id == int32(types.T_bool) {
-				planExpr, err = bindMySQLSpecialTruthOperand(proc.Ctx, nil, nil, genAttr.Expr, planExpr)
+				planExpr, err = bindMySQLSpecialTruthOperand(ctx, nil, nil, genAttr.Expr, planExpr)
 				if err != nil {
 					return nil, err
 				}
@@ -964,14 +944,14 @@ func buildGeneratedExpr(
 	// Persist only stable function IDs in generated-column catalog metadata.
 	// DML plan construction rewrites this wrapper to cast_assign/cast_ignore
 	// when the active protocol supports those functions.
-	genExpr, err := makePlan2AssignmentCastExpr(proc.Ctx, planExpr, typ)
+	genExpr, err := makePlan2AssignmentCastExpr(ctx, planExpr, typ)
 	if err != nil {
 		return nil, err
 	}
 
 	return &plan.GeneratedCol{
 		Expr:         genExpr,
-		OriginString: originString,
+		OriginString: formatGeneratedColumnExpr(genAttr.Expr),
 		IsStored:     genAttr.Stored,
 	}, nil
 }
@@ -1363,8 +1343,84 @@ func getDefaultExpr(ctx context.Context, d *plan.ColDef) (*Expr, error) {
 		}, nil
 	}
 	newDefExpr := DeepCopyExpr(d.Default.Expr)
+	if err := checkFoldedDecimalDefault(ctx, d, newDefExpr); err != nil {
+		return nil, err
+	}
 	err := replaceFuncId(ctx, newDefExpr)
 	return newDefExpr, err
+}
+
+// checkFoldedDecimalDefault validates a constant DECIMAL default against its
+// column's declared precision when a write applies it. CREATE TABLE folds a
+// constant DEFAULT into a typed literal. Catalogs written before integer ->
+// DECIMAL casts enforced their target width (#34559) can hold a literal outside
+// the column's domain, e.g. DEFAULT 10 for DECIMAL(1,0). Existing rows, SELECT,
+// SHOW CREATE TABLE and ALTER keep the stored definition, and a write that
+// supplies the column is unaffected. Only DECIMAL64 and DECIMAL128 fold into
+// literals; a DECIMAL256 default keeps its cast, which checks the width when
+// it runs.
+//
+// The stored binary coefficient is checked directly. Formatting it and
+// parsing the text again is not exact: DECIMAL(38,38) .99999999999999999999999999999999999999
+// formats as "0.999...", whose leading zero costs the parser a digit, so the
+// parser rounds the valid value up to the out-of-range 1.
+func checkFoldedDecimalDefault(ctx context.Context, col *plan.ColDef, expr *Expr) error {
+	lit := expr.GetLit()
+	if lit == nil || lit.Isnull || col.Typ.Width <= 0 {
+		return nil
+	}
+	var coefficient types.Decimal256
+	var text string
+	switch v := lit.Value.(type) {
+	case *plan.Literal_Decimal64Val:
+		value := types.Decimal64(v.Decimal64Val.GetA())
+		coefficient = types.Decimal256FromInt64(int64(value))
+		text = value.Format(expr.Typ.Scale)
+	case *plan.Literal_Decimal128Val:
+		value := types.Decimal128{
+			B0_63:   uint64(v.Decimal128Val.GetA()),
+			B64_127: uint64(v.Decimal128Val.GetB()),
+		}
+		coefficient = types.Decimal256FromDecimal128(value)
+		text = value.Format(expr.Typ.Scale)
+	default:
+		return nil
+	}
+	var target string
+	switch types.T(col.Typ.Id) {
+	case types.T_decimal64:
+		target = "Decimal64"
+	case types.T_decimal128:
+		target = "Decimal128"
+	case types.T_decimal256:
+		target = "Decimal256"
+	default:
+		return nil
+	}
+	if decimalCoefficientFitsColumn(coefficient, expr.Typ.Scale, col.Typ.Width, col.Typ.Scale) {
+		return nil
+	}
+	return moerr.NewInvalidInputf(ctx, "%s beyond the range, can't be converted to %s(%d,%d).",
+		text, target, col.Typ.Width, col.Typ.Scale)
+}
+
+// decimalCoefficientFitsColumn reports whether the value coefficient*10^-scale
+// fits DECIMAL(width, targetScale) after the rescaling a DECIMAL cast applies:
+// exact when targetScale is larger, rounded half away from zero when it is
+// smaller. A DECIMAL(w,s) value v satisfies -10^w < v*10^s < 10^w; the
+// magnitude check cannot overflow because coefficients come from 64- or
+// 128-bit literals and are widened to 256 bits first.
+func decimalCoefficientFitsColumn(coefficient types.Decimal256, scale, width, targetScale int32) bool {
+	if scale < 0 || targetScale < 0 {
+		return true
+	}
+	if scale != targetScale {
+		var err error
+		if coefficient, err = coefficient.Scale(targetScale - scale); err != nil {
+			return false
+		}
+	}
+	return decimal256FitsPrecision(coefficient, width)
 }
 
 func replaceFuncId(ctx context.Context, expr *Expr) error {

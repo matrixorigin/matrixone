@@ -410,3 +410,20 @@ func TestRedefineGeneratedOnlyTable(t *testing.T) {
 	err := store.Redefine(defines.AttachAccountId(t.Context(), 0), def.TblId, grown.PartitionOption, nil)
 	require.ErrorContains(t, err, "repartitioning a table without writable columns")
 }
+
+func TestPartitionCreateUsesBoundLegacyGeneratedExpression(t *testing.T) {
+	expr := &plan.Expr{Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 1}}}
+	def := &plan.TableDef{
+		Createsql: "CREATE TABLE t (id INT PRIMARY KEY, `SELECT` INT, g INT AS (COALESCE(SELECT, 7)) STORED, CHECK (id > 0)) PARTITION BY RANGE(id) (PARTITION p0 VALUES LESS THAN (10))",
+		Cols: []*plan.ColDef{
+			{Name: "id"}, {Name: "select"},
+			{Name: "g", GeneratedCol: &plan.GeneratedCol{Expr: expr, OriginString: "COALESCE(SELECT, 7)", IsStored: true}},
+		},
+	}
+	stmt, err := parsePartitionCreate(t.Context(), def)
+	require.NoError(t, err)
+	defer stmt.Free()
+	require.NotNil(t, stmt.PartitionOption)
+	require.Len(t, stmt.Defs, 4)
+	require.Same(t, expr, stmt.InheritedGenerated["g"].Expr)
+}

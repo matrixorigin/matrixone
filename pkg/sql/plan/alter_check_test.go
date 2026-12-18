@@ -315,6 +315,9 @@ func TestAlterCopyRenamePreservesLegacyGenerated(t *testing.T) {
 
 	_, err = BuildPlan(mock.CurrentContext(), parse("alter table source_t rename column s to payload, algorithm=copy"), false)
 	require.ErrorContains(t, err, "generated column 'g' depends on it")
+
+	retyped := build(parse("alter table source_t change s s varchar(32), algorithm=copy")).GetDdl().GetAlterTable()
+	compression(FindColumn(retyped.CopyTableDef.Cols, "g").GeneratedCol.Expr, 4)
 	compression(source.Cols[2].GeneratedCol.Expr, 0)
 }
 

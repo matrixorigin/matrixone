@@ -923,6 +923,159 @@ func (e *alterCopyInsertSpyExecutor) ExecTxn(
 	}, opts.Txn()))
 }
 
+func TestCloneRepairUsesSnapshotIndexVisibility(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	resultMP := mpool.MustNewZero()
+	result := executor.NewMemResult([]types.Type{types.T_varchar.ToType()}, resultMP)
+	result.NewBatchWithRowCount(1)
+	require.NoError(t, executor.AppendStringRows(result, 0, []string{"hidden_key"}))
+	snapshot := &plan2.Snapshot{
+		TS:     &timestamp.Timestamp{PhysicalTime: 51, LogicalTime: 2},
+		Tenant: &plan2.SnapshotTenant{TenantID: 4},
+	}
+	wantRead := "select distinct name from mo_catalog.mo_indexes {MO_TS = '51-2'} where table_id = 17 and is_visible = 0"
+	wantWrite := "update mo_catalog.mo_indexes set is_visible = 0 where table_id = 31 and name = 'hidden_key'"
+	spy := &alterCopyInsertSpyExecutor{results: map[string]executor.Result{wantRead: result.GetResult()}}
+	c := newAlterCopyPrecheckCompile(t, ctrl, spy)
+	names, err := c.invisibleIndexNames(17, snapshot, int32(snapshot.Tenant.TenantID))
+	require.NoError(t, err)
+	require.Equal(t, []string{"hidden_key"}, names)
+	require.NoError(t, c.setInvisibleIndexes(31, names))
+	require.Equal(t, []string{wantRead, wantWrite}, spy.executedSQLs)
+	require.Zero(t, resultMP.CurrNB())
+}
+
+type generatedRetryWorkspace struct {
+	Ws
+	snapshot timestamp.Timestamp
+}
+
+func (w *generatedRetryWorkspace) AdvanceSnapshot(_ context.Context, ts timestamp.Timestamp) error {
+	w.snapshot.PhysicalTime = ts.PhysicalTime + 1
+	return nil
+}
+
+func TestGeneratedDecimalSourceLockRetry(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		repair bool
+		count  int64
+	}{
+		{"equal repair", true, 0},
+		{"drifting repair", true, 1},
+		{"drifting manual copy", false, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			proc := testutil.NewProcess(t)
+			proc.Base.SessionInfo.Buf = buffer.New()
+			proc.Base.SessionInfo.TimeZone = time.Local
+			ctx := defines.AttachAccountId(t.Context(), 0)
+			proc.Ctx = ctx
+			proc.ReplaceTopCtx(ctx)
+			lockSvc := mock_lock.NewMockLockService(ctrl)
+			lockSvc.EXPECT().GetConfig().Return(lockservice.Config{ServiceID: "generated-retry-" + tc.name}).AnyTimes()
+			proc.Base.LockService = lockSvc
+			ws := &generatedRetryWorkspace{}
+			op := mock_frontend.NewMockTxnOperator(ctrl)
+			op.EXPECT().Txn().Return(txn.TxnMeta{Mode: txn.TxnMode_Pessimistic, Isolation: txn.TxnIsolation_RC}).AnyTimes()
+			op.EXPECT().TxnOptions().Return(txn.TxnOptions{}).AnyTimes()
+			op.EXPECT().GetWorkspace().Return(ws).AnyTimes()
+			op.EXPECT().NextSequence().Return(uint64(1)).AnyTimes()
+			op.EXPECT().SnapshotTS().DoAndReturn(func() timestamp.Timestamp { return ws.snapshot }).AnyTimes()
+			proc.Base.TxnOperator = op
+
+			stubs := gostub.New()
+			t.Cleanup(stubs.Reset)
+			stubs.Stub(&lockMoDatabase, func(*Compile, string, lock.LockMode) error { return nil })
+			stubs.Stub(&lockMoTable, func(*Compile, string, string, lock.LockMode) error { return nil })
+			locks := 0
+			stubs.Stub(&lockTable, func(ctx context.Context, _ engine.Engine, _ *process.Process, _ engine.Relation, _ string, _ bool) error {
+				locks++
+				if locks == 1 {
+					return moerr.NewTxnNeedRetryWithDefChanged(ctx)
+				}
+				return nil
+			})
+
+			expr, err := plan.BindFuncExprImplByPlanExpr(ctx, "cast", []*plan2.Expr{
+				{Typ: plan2.Type{Id: int32(types.T_varbinary), Width: 1}, Expr: &plan2.Expr_Lit{Lit: &plan2.Literal{IsBin: true, Value: &plan2.Literal_Sval{Sval: "\x01"}}}},
+				{Typ: plan2.Type{Id: int32(types.T_decimal64), Width: 4, Scale: 2}, Expr: &plan2.Expr_T{T: &plan2.TargetType{}}},
+			})
+			require.NoError(t, err)
+			col := &plan2.ColDef{ColId: 1, Name: "g", Typ: expr.Typ, GeneratedCol: &plan2.GeneratedCol{Expr: expr, IsStored: true}}
+			src := &plan2.TableDef{TblId: 41, Name: "source", Cols: []*plan2.ColDef{col}}
+			dst := plan.DeepCopyTableDef(src, true)
+			dst.Name = "replacement"
+			qry := &plan2.AlterTable{Database: "MiXeD", TableDef: src, CopyTableDef: dst,
+				ChangeTblColIdMap: map[uint64]*plan2.ColDef{1: {Name: "g"}}}
+			p := &plan2.Plan{Plan: &plan2.Plan_Ddl{Ddl: &plan2.DataDefinition{
+				DdlType: plan2.DataDefinition_ALTER_TABLE, Definition: &plan2.DataDefinition_AlterTable{AlterTable: qry},
+			}}}
+			rel := mock_frontend.NewMockRelation(ctrl)
+			rel.EXPECT().GetTableID(gomock.Any()).Return(src.TblId).AnyTimes()
+			rel.EXPECT().GetTableDef(gomock.Any()).Return(src).AnyTimes()
+			db := mock_frontend.NewMockDatabase(ctrl)
+			db.EXPECT().Relation(gomock.Any(), "source", gomock.Any()).Return(rel, nil).AnyTimes()
+			eng := mock_frontend.NewMockEngine(ctrl)
+			eng.EXPECT().Database(gomock.Any(), "MiXeD", gomock.Any()).Return(db, nil).AnyTimes()
+			const scan = "SELECT COUNT(CASE WHEN FALSE THEN 1 END) FROM `MiXeD`.`source`"
+			resultMP := mpool.MustNewZero()
+			spy := &alterCopyInsertSpyExecutor{resultSequences: map[string][]executor.Result{}}
+			scans := 1
+			if tc.repair && tc.count != 0 {
+				scans++
+			}
+			for range scans {
+				spy.resultSequences[scan] = append(spy.resultSequences[scan],
+					newAlterCopyFixedResult(t, resultMP, types.T_int64.ToType(), []int64{tc.count}))
+			}
+			rt := moruntime.DefaultRuntime()
+			rt.SetGlobalVariables(moruntime.InternalSQLExecutor, spy)
+			moruntime.SetupServiceBasedRuntime(proc.GetService(), rt)
+
+			c := NewCompile("test", "MiXeD", "ALTER TABLE source ALGORITHM=COPY", "", "", eng, proc, nil, false, nil, time.Now())
+			t.Cleanup(c.Release)
+			c.pn = p
+			lower := int64(0)
+			c.lowerCaseTableNames = &lower
+			if tc.repair {
+				c.generatedDecimalReconcile = []string{"g"}
+			}
+			c.SetBuildPlanFunc(func(context.Context) (*plan2.Plan, error) { return p, nil })
+			stop := errors.New("stop after checking generated repair plan")
+			var replannedBy *Compile
+			c.SetAlterCopyReplanner(func(attempt *Compile, diff map[string]bool) (*plan2.Plan, error) {
+				replannedBy = attempt
+				require.Equal(t, map[string]bool{"g": true}, diff)
+				require.Same(t, op, attempt.proc.GetTxnOperator())
+				return nil, stop
+			})
+			first := &Scope{Plan: p}
+			err = first.AlterTableCopy(c)
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetryWithDefChanged), err)
+			require.Empty(t, spy.executedSQLs)
+			next, err := c.buildRetryCompile(true)
+			require.NoError(t, err)
+			t.Cleanup(next.Release)
+			require.Same(t, &lower, next.lowerCaseTableNames)
+			second := &Scope{Plan: next.pn}
+			err = second.AlterTableCopy(next)
+			if tc.count == 0 {
+				require.NoError(t, err)
+				require.Nil(t, replannedBy)
+				require.Equal(t, uint64(41), rel.GetTableID(ctx))
+			} else {
+				require.ErrorIs(t, err, stop)
+				require.Same(t, next, replannedBy)
+			}
+			require.Equal(t, 2, locks)
+			require.Empty(t, spy.resultSequences[scan])
+			require.Zero(t, resultMP.CurrNB())
+		})
+	}
+}
+
 func TestScopeAlterTableCopyInsertTmpDataPipelineFlush(t *testing.T) {
 	insertErr := errors.New("stop after insert-copy")
 
@@ -933,6 +1086,7 @@ func TestScopeAlterTableCopyInsertTmpDataPipelineFlush(t *testing.T) {
 		wantPipelineFlush  bool
 		insertErr          error
 		wantReplan         bool
+		convertedGenerated string
 	}{
 		{
 			name:               "skip pk dedup false",
@@ -964,6 +1118,14 @@ func TestScopeAlterTableCopyInsertTmpDataPipelineFlush(t *testing.T) {
 		{
 			name:      "cancellation is preserved",
 			insertErr: context.Canceled,
+		},
+		{
+			name:               "generated decimal conversion skips legacy expression",
+			convertedGenerated: "legacy",
+		},
+		{
+			name:               "generated decimal conversion skips stored-only scan",
+			convertedGenerated: "normalized",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1005,6 +1167,44 @@ func TestScopeAlterTableCopyInsertTmpDataPipelineFlush(t *testing.T) {
 				InsertTmpDataSql:  "insert into dept_copy select * from dept",
 				Options:           &plan2.AlterCopyOpt{SkipPkDedup: tc.skipPkDedup, TargetTableName: "dept_copy"},
 			}
+			const generatedScan = "SELECT COUNT(CASE WHEN FALSE THEN 1 END) FROM `test`.`dept`"
+			if tc.convertedGenerated != "" {
+				typ := plan2.Type{Id: int32(types.T_decimal64), Width: 4, Scale: 2}
+				expr := &plan2.Expr{
+					Typ: typ,
+					Expr: &plan2.Expr_Lit{Lit: &plan2.Literal{
+						Value: &plan2.Literal_Decimal64Val{Decimal64Val: &plan2.Decimal64{A: 50}},
+					}},
+				}
+				if tc.convertedGenerated == "legacy" {
+					var err error
+					expr, err = plan.BindFuncExprImplByPlanExpr(ctx, "cast", []*plan2.Expr{
+						{
+							Typ: plan2.Type{Id: int32(types.T_varbinary), Width: 1},
+							Expr: &plan2.Expr_Lit{Lit: &plan2.Literal{
+								IsBin: true,
+								Value: &plan2.Literal_Sval{Sval: "\x01"},
+							}},
+						},
+						{Typ: typ, Expr: &plan2.Expr_T{T: &plan2.TargetType{}}},
+					})
+					require.NoError(t, err)
+				}
+				tableDef.Cols = []*plan2.ColDef{{
+					ColId: 1, Name: "g", Typ: typ,
+					GeneratedCol: &plan2.GeneratedCol{Expr: expr, IsStored: true},
+				}}
+				copyTableDef.Cols = []*plan2.ColDef{{ColId: 1, Name: "g", Typ: typ}}
+				alterTable.ChangeTblColIdMap = map[uint64]*plan2.ColDef{1: copyTableDef.Cols[0]}
+				alterTable.InsertTmpDataSql = "insert into dept_copy(g) select g from dept"
+				candidates, err := plan.GeneratedDecimalCandidates(ctx, tableDef, nil)
+				require.NoError(t, err)
+				if tc.convertedGenerated == "legacy" {
+					require.Equal(t, []string{"g"}, candidates)
+				} else {
+					require.Empty(t, candidates)
+				}
+			}
 			s := &Scope{
 				Magic: AlterTable,
 				Plan: &plan.Plan{
@@ -1022,7 +1222,11 @@ func TestScopeAlterTableCopyInsertTmpDataPipelineFlush(t *testing.T) {
 			originRel := mock_frontend.NewMockRelation(ctrl)
 			originRel.EXPECT().GetTableID(gomock.Any()).Return(uint64(1)).AnyTimes()
 			originRel.EXPECT().GetTableIdentity().Return(defines.TableIdentity{LogicalID: 1}).AnyTimes()
-			originRel.EXPECT().GetTableDef(ctx).Return(tableDef)
+			getTableDefCalls := 1
+			if tc.convertedGenerated != "" {
+				getTableDefCalls++
+			}
+			originRel.EXPECT().GetTableDef(ctx).Return(tableDef).Times(getTableDefCalls)
 
 			copyRel := mock_frontend.NewMockRelation(ctrl)
 			if tc.nilCtxBeforeInsert {
@@ -1055,6 +1259,9 @@ func TestScopeAlterTableCopyInsertTmpDataPipelineFlush(t *testing.T) {
 				insertSQL: alterTable.InsertTmpDataSql,
 				insertErr: caseErr,
 			}
+			if tc.convertedGenerated != "" {
+				spyExec.errs = map[string]error{generatedScan: errors.New("obsolete generated expression was checked")}
+			}
 			rt := moruntime.DefaultRuntime()
 			rt.SetGlobalVariables(moruntime.InternalSQLExecutor, spyExec)
 			moruntime.SetupServiceBasedRuntime(proc.GetService(), rt)
@@ -1069,6 +1276,7 @@ func TestScopeAlterTableCopyInsertTmpDataPipelineFlush(t *testing.T) {
 			} else {
 				require.ErrorIs(t, err, caseErr)
 			}
+			require.NotContains(t, spyExec.executedSQLs, generatedScan)
 			require.NotNil(t, spyExec.insertCtx)
 			assert.Equal(t, tc.wantPipelineFlush, spyExec.insertCtx.Value(ioutil.PipelineFlushKey) == true)
 
@@ -2642,4 +2850,207 @@ func TestAttachInheritedCopyExpressions(t *testing.T) {
 	require.Same(t, source.Cols[1].GeneratedCol.Expr, stmt.InheritedGenerated["g"].Expr)
 	require.Error(t, attachInheritedSchema(t.Context(), []tree.Statement{&tree.Select{}}, opts))
 	require.Error(t, attachInheritedSchema(t.Context(), []tree.Statement{stmt, stmt}, opts))
+}
+
+func TestRestoredTableForeignKeyCheckSQL(t *testing.T) {
+	child := &plan2.TableDef{Cols: []*plan2.ColDef{{ColId: 3, OriginName: "Local B"}, {ColId: 4, OriginName: "a"}}}
+	parent := &plan2.TableDef{Cols: []*plan2.ColDef{{ColId: 10, OriginName: "remote_a"}, {ColId: 11, OriginName: "remote_b"}}}
+	fk := &plan2.ForeignKeyDef{Cols: []uint64{3, 4}, ForeignCols: []uint64{11, 10}}
+	sql, err := restoredTableForeignKeyCheckSQL(t.Context(), "child_db", "c", "parent_db", "p", child, parent, fk)
+	require.NoError(t, err)
+	require.Equal(t,
+		"SELECT 1 FROM `child_db`.`c` AS c WHERE c.`Local B` IS NOT NULL AND c.`a` IS NOT NULL"+
+			" AND NOT EXISTS (SELECT 1 FROM `parent_db`.`p` AS p WHERE p.`remote_b` = c.`Local B` AND p.`remote_a` = c.`a`) LIMIT 1", sql)
+	fk.ForeignCols[1] = 99
+	_, err = restoredTableForeignKeyCheckSQL(t.Context(), "child_db", "c", "parent_db", "p", child, parent, fk)
+	require.Error(t, err)
+}
+
+func TestRestoredTableForeignKeyStoredValueSQL(t *testing.T) {
+	for _, typ := range []plan2.Type{
+		{Id: int32(types.T_enum), Enumvalues: "red,blue"},
+		{Id: int32(types.T_uint64), Enumvalues: "red,blue"},
+	} {
+		child := &plan2.TableDef{Cols: []*plan2.ColDef{{ColId: 1, Name: "v", Typ: typ}}}
+		parent := &plan2.TableDef{Cols: []*plan2.ColDef{{ColId: 2, Name: "v", Typ: typ}}}
+		fk := &plan2.ForeignKeyDef{Cols: []uint64{1}, ForeignCols: []uint64{2}}
+		sql, err := restoredTableForeignKeyCheckSQL(t.Context(), "db", "c", "db", "p", child, parent, fk)
+		require.NoError(t, err)
+		require.Contains(t, sql, "c.`v` IS NOT NULL")
+		require.Contains(t, sql, "CAST(p.`v` AS UNSIGNED) = CAST(c.`v` AS UNSIGNED)")
+	}
+}
+
+func TestRestoredTableForeignKeysByScope(t *testing.T) {
+	live, historical := false, true
+	for _, tc := range []struct {
+		name       string
+		level      tree.CloneLevelType
+		snapshot   bool
+		historical *bool
+		outer      *bool
+		ignore     *bool
+		disable    *bool
+		parentDB   string
+		disabled   bool
+		wantCheck  bool
+		wantOrphan bool
+	}{
+		{name: "restore table", level: tree.RestoreCloneLevelTable, parentDB: "target", wantCheck: true},
+		{name: "restore database external", level: tree.RestoreCloneLevelDatabase, parentDB: "outside", wantCheck: true, wantOrphan: true},
+		{name: "restore database internal", level: tree.RestoreCloneLevelDatabase, parentDB: "target"},
+		{name: "clone snapshot table", level: tree.NormalCloneLevelTable, snapshot: true, parentDB: "target", wantCheck: true, wantOrphan: true},
+		{name: "clone snapshot database external", level: tree.NormalCloneLevelDatabase, snapshot: true, parentDB: "outside", wantCheck: true},
+		{name: "clone snapshot database internal", level: tree.NormalCloneLevelDatabase, snapshot: true, parentDB: "target"},
+		{name: "live table clone", level: tree.NormalCloneLevelTable},
+		{name: "live database clone", level: tree.NormalCloneLevelDatabase},
+		{name: "live table with pinned read fence", level: tree.NormalCloneLevelTable, snapshot: true, historical: &live},
+		{name: "live database with pinned read fence", level: tree.NormalCloneLevelDatabase, snapshot: true, historical: &live},
+		{name: "historical table with pinned snapshot", level: tree.NormalCloneLevelTable, snapshot: true, historical: &historical, parentDB: "target", wantCheck: true, wantOrphan: true},
+		{name: "historical database with pinned snapshot", level: tree.NormalCloneLevelDatabase, snapshot: true, historical: &historical, parentDB: "outside", wantCheck: true},
+		{name: "cyclic clone checks enabled by caller", level: tree.NormalCloneLevelDatabase, snapshot: true, historical: &historical, parentDB: "outside", outer: &historical, disabled: true, wantCheck: true, wantOrphan: true},
+		{name: "cyclic clone checks disabled by caller", level: tree.NormalCloneLevelDatabase, snapshot: true, historical: &historical, outer: &live},
+		{name: "ignore overrides enabled caller", level: tree.NormalCloneLevelDatabase, snapshot: true, outer: &historical, ignore: &historical},
+		{name: "disable overrides enabled caller", level: tree.NormalCloneLevelDatabase, snapshot: true, outer: &historical, disable: &historical},
+		{name: "explicit enable overrides disabled caller", level: tree.NormalCloneLevelDatabase, snapshot: true, outer: &live, ignore: &live, parentDB: "outside", wantCheck: true},
+		{name: "account restore", level: tree.RestoreCloneLevelAccount, snapshot: true},
+		{name: "checks disabled", level: tree.RestoreCloneLevelDatabase, parentDB: "outside", disabled: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			spy := &alterCopyInsertSpyExecutor{}
+			c := newAlterCopyPrecheckCompile(t, ctrl, spy)
+			c.proc.Ctx = context.WithValue(c.proc.Ctx, tree.CloneLevelCtxKey{}, tc.level)
+			if tc.historical != nil {
+				c.proc.Ctx = context.WithValue(c.proc.Ctx, tree.CloneHistoricalCtxKey{}, *tc.historical)
+			}
+			if tc.outer != nil {
+				c.proc.Ctx = context.WithValue(c.proc.Ctx, tree.CloneOuterForeignKeyChecksCtxKey{}, *tc.outer)
+			}
+			if tc.ignore != nil {
+				c.proc.Ctx = context.WithValue(c.proc.Ctx, defines.IgnoreForeignKey{}, *tc.ignore)
+			}
+			if tc.disable != nil {
+				c.proc.Ctx = context.WithValue(c.proc.Ctx, defines.DisableFkCheck{}, *tc.disable)
+			}
+			if tc.disabled {
+				c.proc.SetResolveVariableFunc(func(name string, _, _ bool) (any, error) {
+					if name != "foreign_key_checks" {
+						return int64(1), nil
+					}
+					require.Nil(t, tc.outer, "outer policy should avoid reading the session FK switch")
+					return int64(0), nil
+				})
+			}
+			var snapshot *plan2.Snapshot
+			if tc.snapshot {
+				snapshot = &plan2.Snapshot{TS: &timestamp.Timestamp{PhysicalTime: 1}}
+			}
+			if tc.parentDB != "" && (!tc.disabled || tc.wantCheck) {
+				child := mock_frontend.NewMockRelation(ctrl)
+				parent := mock_frontend.NewMockRelation(ctrl)
+				eng := c.e.(*mock_frontend.MockEngine)
+				txn := c.proc.GetTxnOperator()
+				childDef := &plan2.TableDef{
+					Cols: []*plan2.ColDef{{ColId: 1, Name: "fk"}},
+					Fkeys: []*plan2.ForeignKeyDef{
+						{ForeignTbl: 0}, {ForeignTbl: 10},
+						{ForeignTbl: 20, Cols: []uint64{1}, ForeignCols: []uint64{2}},
+					},
+				}
+				eng.EXPECT().GetRelationById(gomock.Any(), txn, uint64(10)).Return("target", "c", child, nil)
+				child.EXPECT().GetTableDef(gomock.Any()).Return(childDef)
+				eng.EXPECT().GetRelationById(gomock.Any(), txn, uint64(20)).Return(tc.parentDB, "p", parent, nil)
+				if tc.wantCheck {
+					locked := false
+					t.Cleanup(gostub.Stub(&lockTable, func(_ context.Context, _ engine.Engine, proc *process.Process, rel engine.Relation, db string, _ bool) error {
+						require.Same(t, parent, rel)
+						require.Same(t, txn, proc.GetTxnOperator())
+						require.Equal(t, tc.parentDB, db)
+						require.Empty(t, spy.executedSQLs)
+						locked = true
+						return nil
+					}).Reset)
+					parentDef := &plan2.TableDef{Cols: []*plan2.ColDef{{ColId: 2, Name: "id"}}}
+					parent.EXPECT().GetTableDef(gomock.Any()).DoAndReturn(func(context.Context) *plan2.TableDef {
+						require.True(t, locked)
+						return parentDef
+					})
+					if tc.wantOrphan {
+						sql, err := restoredTableForeignKeyCheckSQL(t.Context(), "target", "c", tc.parentDB, "p", childDef, parentDef, childDef.Fkeys[2])
+						require.NoError(t, err)
+						result := newAlterCopyFixedResult(t, mpool.MustNewZero(), types.T_int64.ToType(), []int64{1})
+						spy.results = map[string]executor.Result{sql: result}
+					}
+				}
+			}
+			err := c.checkRestoredTableForeignKeys("target", "c", 10, snapshot)
+			if tc.wantOrphan {
+				require.True(t, moerr.IsMoErrCode(err, moerr.ErrFKNoReferencedRow2), "%v", err)
+			} else {
+				require.NoError(t, err)
+			}
+			if tc.wantCheck {
+				require.Len(t, spy.executedSQLs, 1)
+			} else {
+				require.Empty(t, spy.executedSQLs)
+			}
+		})
+	}
+}
+
+func TestCloneSourceCatalogAccount(t *testing.T) {
+	clone := &plan2.CloneTable{}
+	require.EqualValues(t, NoAccountId, cloneSourceCatalogAccount(clone))
+	clone.ScanSnapshot = &plan2.Snapshot{Tenant: &plan2.SnapshotTenant{TenantID: 23}}
+	require.EqualValues(t, 23, cloneSourceCatalogAccount(clone))
+	clone.SrcObjDef = &plan2.ObjectRef{PubInfo: &plan2.PubInfo{TenantId: 17}}
+	require.EqualValues(t, 17, cloneSourceCatalogAccount(clone))
+}
+
+func TestCloneIncomingGeneratedForeignKeysByScope(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		level   tree.CloneLevelType
+		childDB string
+		reject  bool
+	}{
+		{"standalone", tree.NormalCloneLevelTable, "src", false},
+		{"database live child", tree.NormalCloneLevelDatabase, "src", true},
+		{"database child outside scope", tree.NormalCloneLevelDatabase, "other_db", false},
+		{"account cross-database child", tree.NormalCloneLevelAccount, "other_db", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			c := newAlterCopyPrecheckCompile(t, ctrl, &alterCopyInsertSpyExecutor{})
+			c.proc.Ctx = context.WithValue(c.proc.Ctx, tree.CloneLevelCtxKey{}, tc.level)
+			source := &plan2.TableDef{TblId: 10, Name: "p", DbName: "src", RefChildTbls: []uint64{20}, Cols: []*plan2.ColDef{
+				{ColId: 7, Name: "g", GeneratedCol: &plan2.GeneratedCol{Expr: plan.MakePlan2Int64ConstExprWithType(1)}},
+			}}
+			clone := &plan2.CloneTable{SrcTableDef: source, ScanSnapshot: &plan2.Snapshot{Tenant: &plan2.SnapshotTenant{TenantID: 23}}}
+			alter := &plan2.AlterTable{TableDef: source, CopyTableDef: plan.DeepCopyTableDef(source, true),
+				ChangeTblColIdMap: map[uint64]*plan2.ColDef{7: {Name: "g"}}}
+			if tc.level != tree.NormalCloneLevelTable {
+				child := mock_frontend.NewMockRelation(ctrl)
+				c.e.(*mock_frontend.MockEngine).EXPECT().GetRelationById(gomock.Any(), c.proc.GetTxnOperator(), uint64(20)).
+					DoAndReturn(func(ctx context.Context, _ client.TxnOperator, _ uint64) (string, string, engine.Relation, error) {
+						account, err := defines.GetAccountId(ctx)
+						require.NoError(t, err)
+						require.EqualValues(t, 23, account)
+						return tc.childDB, "c", child, nil
+					})
+				if tc.reject {
+					child.EXPECT().GetTableDef(gomock.Any()).Return(&plan2.TableDef{
+						Fkeys: []*plan2.ForeignKeyDef{{Name: "fk", ForeignTbl: 10, ForeignCols: []uint64{7}}},
+					})
+				}
+			}
+			err := c.checkRestoreGeneratedForeignKeys(clone, alter, map[string]bool{"g": true})
+			if tc.reject {
+				require.True(t, moerr.IsMoErrCode(err, moerr.ErrForeignKeyColumnCannotChangeChild), "%v", err)
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
 }

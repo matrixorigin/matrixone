@@ -434,5 +434,8 @@ func TestGeneratedColumnQuotedIdentifierReplay(t *testing.T) {
 		alter, err := buildSingleStmt(mock, t, "alter table quoted add column spare int, algorithm=copy")
 		require.NoError(t, err)
 		require.Contains(t, alter.GetDdl().GetAlterTable().CreateTmpTableSql, "(`a b` + 1)")
+		retyped, err := buildSingleStmt(mock, t, "alter table quoted change `a b` `a b` bigint, algorithm=copy")
+		require.NoError(t, err)
+		require.Contains(t, retyped.GetDdl().GetAlterTable().CreateTmpTableSql, "(`a b` + 1)")
 	}
 }

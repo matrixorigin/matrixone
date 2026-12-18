@@ -55,7 +55,7 @@ func ConstructCreateTableSQL(
 	if ctx != nil {
 		sqlMode = *parserSQLModeFromContext(ctx)
 	}
-	return constructCreateTableSQLWithFormat(ctx, tableDef, snapshot, useDbName, cloneStmt, true, false, sqlMode)
+	return constructCreateTableSQLWithFormat(ctx, tableDef, snapshot, useDbName, cloneStmt, true, false, sqlMode, generatedDDLDisplay, true)
 }
 
 func constructCreateTableSQL(
@@ -69,15 +69,23 @@ func constructCreateTableSQL(
 	// CREATE LIKE and ALTER COPY reconstruct catalog metadata, not display
 	// text. Keep their SQL and parser in ordinary mode independently of
 	// the caller so ordinary-mode spellings keep their original meaning.
-	return constructCreateTableSQLWithFormat(ctx, tableDef, snapshot, useDbName, cloneStmt, includeChecks, false, "")
+	return constructCreateTableSQLWithFormat(ctx, tableDef, snapshot, useDbName, cloneStmt, includeChecks, false, "", generatedDDLReconstruct, true)
 }
 
 // ConstructCreateTableSQLForSchemaHash preserves the 4.2 persisted DUMP
 // fingerprint, including the historical escaping of defaults and CHECK names.
 func ConstructCreateTableSQLForSchemaHash(tableDef *plan.TableDef) (string, error) {
-	sql, _, err := constructCreateTableSQLWithFormat(nil, tableDef, nil, false, nil, true, true, "")
+	sql, _, err := constructCreateTableSQLWithFormat(nil, tableDef, nil, false, nil, true, true, "", generatedDDLDisplay, false)
 	return sql, err
 }
+
+type generatedDDLMode uint8
+
+const (
+	generatedDDLDisplay generatedDDLMode = iota
+	generatedDDLReconstruct
+	generatedDDLSkeleton
+)
 
 func constructCreateTableSQLWithFormat(
 	ctx CompilerContext,
@@ -88,9 +96,12 @@ func constructCreateTableSQLWithFormat(
 	includeChecks bool,
 	legacySchemaHash bool,
 	sqlMode string,
+	generatedMode generatedDDLMode,
+	parse bool,
 ) (string, tree.Statement, error) {
 	var err error
 	var createStr string
+	var unrecoveredGenerated bool
 	noBackslashEscapes := mysql.ParseSQLModeFlags(sqlMode).Has(mysql.SQLModeNoBackslashEscapes)
 	// Match the parser to the rendering mode. In 4.2 getRewriteSQLStmt always
 	// parses ordinary mode, which would corrupt a NO_BACKSLASH_ESCAPES AST.
@@ -148,6 +159,10 @@ func constructCreateTableSQLWithFormat(
 		createStr = fmt.Sprintf("CREATE TABLE %s (", dbTblName)
 	}
 
+	catalogCtx := context.Background()
+	if ctx != nil {
+		catalogCtx = ctx.GetContext()
+	}
 	rowCount := 0
 	var pkDefs []string
 	isClusterTable := util.TableIsClusterTable(tableDef.TableType)
@@ -216,15 +231,35 @@ func constructCreateTableSQLWithFormat(
 				buf.WriteString(" NOT NULL")
 			}
 			generatedSQL := col.GeneratedCol.OriginString
-			if ctx != nil {
-				generatedSQL = recoverGeneratedColumnOrigin(ctx, tableDef, col)
+			verified := true
+			if generatedMode == generatedDDLSkeleton {
+				generatedSQL = "NULL"
+			} else if !legacySchemaHash {
+				generatedSQL, verified = generatedColumnOrigin(catalogCtx, col, tableDef.Cols)
+				if !verified && ctx != nil {
+					// Original CREATE text can still supply a spelling for names
+					// that the legacy formatter emitted as multiple tokens.
+					recovered := recoverGeneratedColumnOrigin(ctx, tableDef, col)
+					if recovered != col.GeneratedCol.OriginString {
+						generatedSQL, verified = recovered, true
+					}
+				}
+				if generatedMode == generatedDDLReconstruct && (!verified || !generatedColumnOriginRoundTrips(catalogCtx, generatedSQL, nil)) {
+					// The replacement can use the bound catalog even when
+					// its display expression cannot be parsed.
+					generatedSQL, verified = "NULL", true
+				}
+				unrecoveredGenerated = unrecoveredGenerated || !verified
 			}
-			if noBackslashEscapes && strings.Contains(generatedSQL, "\\") {
+			if !legacySchemaHash && noBackslashEscapes && strings.Contains(generatedSQL, "\\") {
 				// Catalog origins use ordinary escaping; format the expression
 				// for the session parser without changing its stored AST.
-				generatedSQL, err = formatStoredExprWithoutBackslashEscapes(generatedSQL, tree.WithQuoteIdentifier())
-				if err != nil {
-					return "", nil, err
+				stmt, spec, formatErr := parseGeneratedColumnOrigin(catalogCtx, generatedSQL, col.GeneratedCol.IsStored)
+				if formatErr == nil {
+					generatedSQL = formatReplayableGeneratedColumnExpr(extractGeneratedAttr(spec).Expr, tree.WithNoBackslashEscape())
+					stmt.Free()
+				} else if verified {
+					return "", nil, formatErr
 				}
 			}
 			buf.WriteString(" GENERATED ALWAYS AS (" + generatedSQL + ")")
@@ -922,17 +957,22 @@ func constructCreateTableSQLWithFormat(
 		}
 	}
 	var stmt tree.Statement
-	if ctx != nil {
+	if parse && ctx != nil {
 		rewriteStr := createStr
 		for _, pair := range rewritePairs {
 			rewriteStr = strings.Replace(rewriteStr, pair.display, pair.rewrite, 1)
 		}
 		stmt, err = parseRenderedSQL(rewriteStr)
+		if err != nil && unrecoveredGenerated {
+			// SHOW CREATE still reports the stored SQL for a legacy
+			// definition that cannot be verified for replay.
+			return createStr, nil, nil
+		}
 	}
 	return createStr, stmt, err
 }
 
-func formatGeneratedColumnExpr(expr tree.Expr, options ...tree.FmtCtxOption) string {
+func formatLegacyGeneratedColumnExpr(expr tree.Expr, options ...tree.FmtCtxOption) string {
 	ctx := tree.NewFmtCtx(dialect.MYSQL, append([]tree.FmtCtxOption{tree.WithSingleQuoteString()}, options...)...)
 	ctx.PrintExpr(expr, expr, false)
 	return ctx.String()
@@ -974,8 +1014,8 @@ func recoverGeneratedColumnOrigin(ctx CompilerContext, tableDef *plan.TableDef, 
 					continue
 				}
 				for _, attr := range column.Attributes {
-					if gen, ok := attr.(*tree.AttributeGeneratedAlways); ok && formatGeneratedColumnExpr(gen.Expr) == origin {
-						quoted := formatGeneratedColumnExpr(gen.Expr, tree.WithQuoteIdentifier())
+					if gen, ok := attr.(*tree.AttributeGeneratedAlways); ok && formatLegacyGeneratedColumnExpr(gen.Expr) == origin {
+						quoted := formatLegacyGeneratedColumnExpr(gen.Expr, tree.WithQuoteIdentifier())
 						stmt.Free()
 						return quoted
 					}

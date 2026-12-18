@@ -97,9 +97,14 @@ func ModifyColumn(
 		)
 	}
 
-	// If the column is referenced by a generated column, block the modification
-	if err := checkColumnWithGeneratedDependency(cctx.GetContext(), tableDef, nColName); err != nil {
-		return err
+	redefinesGenerated := oCol.GeneratedCol != nil && slices.ContainsFunc(nColSpec.Attributes, func(attr tree.ColumnAttribute) bool {
+		_, ok := attr.(*tree.AttributeGeneratedAlways)
+		return ok
+	})
+	if !redefinesGenerated {
+		if err := checkColumnWithGeneratedDependency(cctx.GetContext(), tableDef, nColName); err != nil {
+			return err
+		}
 	}
 
 	err := updateNewColumnInTableDef(cctx, tableDef, oCol, nColSpec, nPos)
@@ -118,22 +123,33 @@ func modifyColPosition(
 	oCol, nCol *ColDef,
 	pos *tree.ColumnPosition,
 ) error {
+	// Callers may supply the original column from outside this detached table.
+	oldCols := tableDef.Cols
+	oldPos := -1
+	for i, col := range oldCols {
+		if col == oCol || (col.ColId == oCol.ColId && sqlcompat.EqualFold(col.Name, oCol.Name)) {
+			if oldPos != -1 {
+				return moerr.NewInternalErrorf(ctx, "duplicate slot for column %s", oCol.Name)
+			}
+			oldPos = i
+		}
+	}
+	if oldPos == -1 {
+		return moerr.NewInternalErrorf(ctx, "missing slot for column %s", oCol.Name)
+	}
 	if pos != nil && pos.Typ != tree.ColumnPositionNone {
-		oldPos := slices.Index(tableDef.Cols, oCol)
-		tableDef.Cols = slices.Delete(tableDef.Cols, oldPos, oldPos+1)
-		targetPos, err := findPositionRelativeColumn(ctx, tableDef.Cols, pos)
+		remaining := make([]*ColDef, 0, len(oldCols)-1)
+		remaining = append(remaining, oldCols[:oldPos]...)
+		remaining = append(remaining, oldCols[oldPos+1:]...)
+		targetPos, err := findPositionRelativeColumn(ctx, remaining, pos)
 		if err != nil {
 			return err
 		}
-		tableDef.Cols = slices.Insert(tableDef.Cols, targetPos, nCol)
+		tableDef.Cols = slices.Insert(remaining, targetPos, nCol)
+		// Later clauses still run dependency guards against the scratch schema.
 		remapGeneratedColExprsAfterMove(tableDef, int32(oldPos), int32(targetPos))
 	} else {
-		for i, col := range tableDef.Cols {
-			if sqlcompat.EqualFold(col.Name, oCol.Name) {
-				tableDef.Cols[i] = nCol
-				break
-			}
-		}
+		tableDef.Cols[oldPos] = nCol
 	}
 	return nil
 }

@@ -839,5 +839,9 @@ func (a *publishedViewAuth) resolveDependency(ctx context.Context, parent *publi
 		return nil, nil, nil, false, err
 	}
 	ref := &plan.ObjectRef{SchemaName: object.database, ObjName: object.name, Obj: int64(object.tableID), SubscriptionName: s.mapping.alias, PubInfo: &plan.PubInfo{TenantId: int32(object.account)}}
-	return ref, plan2.CloneTableDefForPlan(def, true), checked, named, nil
+	owned := plan2.CloneTableDefForPlan(def, true)
+	if err := plan2.MigrateLegacyCatalogTableDef(ctx, owned); err != nil {
+		return nil, nil, nil, false, err
+	}
+	return ref, owned, checked, named, nil
 }

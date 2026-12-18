@@ -22,6 +22,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
+	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 )
 
 // AST for the expression
@@ -37,6 +38,23 @@ type exprImpl struct {
 
 func (node *exprImpl) String() string {
 	return ""
+}
+
+// CatalogBoundExpr is constructed by the internal executor for a table scan.
+type CatalogBoundExpr struct {
+	exprImpl
+	Bound   *planpb.Expr
+	Columns []*planpb.ColDef
+	Label   string
+}
+
+func (node *CatalogBoundExpr) Format(ctx *FmtCtx) {
+	ctx.WriteString(node.Label)
+}
+
+func (node *CatalogBoundExpr) Accept(v Visitor) (Expr, bool) {
+	newNode, _ := v.Enter(node)
+	return v.Exit(newNode)
 }
 
 // Binary Operator
@@ -312,7 +330,16 @@ func (node *ComparisonExpr) Format(ctx *FmtCtx) {
 		ctx.PrintExpr(node, node.Left, true)
 		ctx.WriteByte(' ')
 	}
-	ctx.WriteString(node.Op.ToString())
+	op := node.Op.ToString()
+	if ctx.replayableComparisonOps {
+		switch node.Op {
+		case REG_MATCH:
+			op = "regexp"
+		case NOT_REG_MATCH:
+			op = "not regexp"
+		}
+	}
+	ctx.WriteString(op)
 	ctx.WriteByte(' ')
 
 	if node.SubOp != ComparisonOp(0) {
@@ -931,7 +958,12 @@ type ResolvableFunctionReference struct {
 }
 
 func (node *ResolvableFunctionReference) Format(ctx *FmtCtx) {
+	// Special-identifier quoting is for column references. Built-in function
+	// names may need their bare keyword token to match the parser's grammar.
+	needsQuotes := ctx.identifierNeedsQuotes
+	ctx.identifierNeedsQuotes = nil
 	node.FunctionReference.(*UnresolvedName).Format(ctx)
+	ctx.identifierNeedsQuotes = needsQuotes
 }
 
 func FuncName2ResolvableFunctionReference(funcName *UnresolvedName) ResolvableFunctionReference {

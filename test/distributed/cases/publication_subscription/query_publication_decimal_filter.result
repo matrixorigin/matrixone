@@ -269,7 +269,7 @@ create table decimal_bits(q decimal(8,0), p decimal(18,0), b64 bit(64), b63 bit(
 insert into decimal_bits values (5,5,18446744073709551615,9223372036854775807);
 select q*b64 as product, b64*q as reverse_product, q*(b63+b63) as composed_bits from decimal_bits;
 ➤ product[3,38,0]  ¦  reverse_product[3,38,0]  ¦  composed_bits[3,38,0]  𝄀
--5  ¦  -5  ¦  -10
+92233720368547758075  ¦  92233720368547758075  ¦  92233720368547758070
 create publication bad_bit_product database src query
 (select q*b64 as product from decimal_bits) account decimal_reader;
 not supported: DECIMAL * with incompatible BIT operand in a query publication

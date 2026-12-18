@@ -138,7 +138,8 @@ The release tag v4.2.9 (`0b4ae73bd9`, commit `6c05e42f9f`) computes
 installs the declared COLUMNS and prefix-aware STATISTICS views at
 4.0.6/8. Both starting versions can still have the index-only
 TABLE_CONSTRAINTS view. In `pkg/bootstrap/versions/v4_0_6`, `upgrade.go`
-sets VersionOffset to 9 and `tenant_upgrade_list.go` appends
+sets VersionOffset to 10 to converge the two offset 9 histories, and
+`tenant_upgrade_list.go` appends
 `upgradeCheckConstraintsView` at `tenantUpgEntries[9]` after the two /8
 entries. The handler checks the full list for every account, including sys.
 The view checks keep the /8 definitions in place when they are already current.
@@ -211,7 +212,7 @@ for /9 are recorded in the Round 6 receipt.
 | Boundary | Observed result |
 | --- | --- |
 | Release 4.0.6/5 | READY. Four AUTO_INCREMENT tables accepted 10, rejected 0 with 3819 and reported only PRIMARY. |
-| Stopped upgrade to the CHECK offset (now 4.0.6/9) | READY, 2 of 2 accounts complete. All four retained (1, 10), reported exactly one CHECK with YES and rejected 0. |
+| Stopped upgrade to the original CHECK offset (4.0.6/9) | READY, 2 of 2 accounts complete. All four retained (1, 10), reported exactly one CHECK with YES and rejected 0. |
 | INPLACE disable | Both tenants saw NO and NOT ENFORCED in SHOW CREATE and inserted −5. Separate same-boot probes generated IDs 1 then 2 across ALTER. The old tables allocated 20001 after restart. |
 | Failed and successful enable | Both failed with 3819 and retained (1, 10), (20001, −5) and NO. Deleting −5 allowed explicit COPY. Both returned YES and rejected −9. |
 | Restart at the CHECK offset (now /9) | Still READY with 2 of 2 accounts complete. Both enabled tables rejected −9. Both disabled tables kept −5, reported NO and NOT ENFORCED and accepted −9. All three servers exited 0. |

@@ -15,6 +15,8 @@
 package v4_0_6
 
 import (
+	"encoding/json"
+	"os"
 	"strings"
 	"testing"
 
@@ -22,9 +24,13 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/bootstrap/versions"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	pbplan "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/mongodb"
+	sqlplan "github.com/matrixorigin/matrixone/pkg/sql/plan"
+	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/matrixorigin/matrixone/pkg/util/sysview"
 	"github.com/stretchr/testify/require"
@@ -87,7 +93,7 @@ func TestUpgradeEntries(t *testing.T) {
 	require.Equal(t, "4.0.6", meta.Version)
 	require.Equal(t, "4.0.5", meta.MinUpgradeVersion)
 	require.Equal(t, versions.Yes, meta.UpgradeTenant)
-	require.Equal(t, uint32(9), meta.VersionOffset)
+	require.Equal(t, uint32(10), meta.VersionOffset)
 }
 
 func TestUpgradeColumnCharsetViewIsIdempotent(t *testing.T) {
@@ -179,8 +185,6 @@ func TestEnsureInformationSchemaCharacterSetsTableIsIdempotent(t *testing.T) {
 
 func TestUpgradeCheckConstraintsViewFromOffset8(t *testing.T) {
 	// Offset 8 already installed the latest COLUMNS and STATISTICS views.
-	const previousOffset = 8
-	require.Equal(t, uint32(previousOffset+1), Handler.Metadata().VersionOffset)
 	entry := tenantUpgEntries[len(tenantUpgEntries)-1]
 	require.Equal(t, "TABLE_CONSTRAINTS", entry.TableName)
 	require.Equal(t, versions.MODIFY_VIEW, entry.UpgType)
@@ -334,7 +338,7 @@ func TestUpgradeV406ViewEntriesReplayIdempotently(t *testing.T) {
 	}, nil)
 
 	viewEntries := tenantUpgEntries[4:]
-	// First run upgrades from offset 7 to 9 in view order.
+	// First run upgrades from offset 7 to 10 in view order.
 	for _, entry := range viewEntries {
 		require.NoError(t, entry.Upgrade(txn, 42))
 	}
@@ -356,4 +360,205 @@ func TestUpgradeV406ViewEntriesReplayIdempotently(t *testing.T) {
 		require.NoError(t, entry.Upgrade(txn, 42))
 	}
 	require.Empty(t, executedDDL)
+}
+
+type generatedDecimalExec struct {
+	executor.TxnExecutor
+	exec func(string, executor.StatementOption) (executor.Result, error)
+}
+
+func (txn generatedDecimalExec) Exec(sql string, opts executor.StatementOption) (executor.Result, error) {
+	return txn.exec(sql, opts)
+}
+
+func TestUpgradeV406ToOffset10IsIdempotent(t *testing.T) {
+	const accountID = uint32(42)
+	require.Equal(t, uint32(10), Handler.Metadata().VersionOffset)
+	data, err := os.ReadFile("../../../sql/plan/testdata/legacy_decimal_catalog_bf93e48cd3.json")
+	require.NoError(t, err)
+	var fixtures map[string][]byte
+	require.NoError(t, json.Unmarshal(data, &fixtures))
+	var stored pbplan.TableDef
+	require.NoError(t, stored.Unmarshal(fixtures["old_greatest"]))
+	legacy, err := stored.Cols[3].GeneratedCol.Marshal()
+	require.NoError(t, err)
+	require.NoError(t, sqlplan.MigrateLegacyCatalogTableDef(t.Context(), &stored))
+	repaired, err := stored.Cols[3].GeneratedCol.Marshal()
+	require.NoError(t, err)
+	require.NotEqual(t, legacy, repaired)
+
+	latestColumns := sysview.InformationSchemaColumnsDeclaredMetadataDDL()
+	latestStats := sysview.InformationSchemaStatisticsPrefixSubPartDDL
+	latestChecks := sysview.InformationSchemaTableConstraintsWithChecksDDL()
+	tableConstraints := upgradeCheckConstraintsView()
+	for _, tc := range []struct {
+		name, columns, statistics, processlist string
+		hasChecks, repaired                    bool
+	}{
+		{name: "4.0.6/5", columns: sysview.InformationSchemaColumnsDDL, statistics: versions.HistoricalStatisticsDDL, processlist: sysview.InformationSchemaProcesslistDDL},
+		{name: "4.0.6/8", columns: latestColumns, statistics: latestStats},
+		{name: "4.0.6/9 with CHECK metadata", columns: latestColumns, statistics: latestStats, hasChecks: true},
+		{name: "4.0.6/9 with generated repair", columns: latestColumns, statistics: latestStats, repaired: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			op, closeTxn := client.NewTestTxnOperator(t.Context())
+			t.Cleanup(closeTxn)
+			views := map[string]string{
+				"columns":           tc.columns,
+				"statistics":        tc.statistics,
+				"processlist":       sysview.InformationSchemaProcesslistWithIDDDL,
+				"table_constraints": sysview.InformationSchemaTableConstraintsDDL,
+			}
+			if tc.processlist != "" {
+				views["processlist"] = tc.processlist
+			}
+			if tc.hasChecks {
+				views["table_constraints"] = latestChecks
+			}
+			value := legacy
+			if tc.repaired {
+				value = repaired
+			}
+			stubs := gostub.Stub(&versions.CheckViewDefinition, func(_ executor.TxnExecutor, account uint32, schema, name string) (bool, string, error) {
+				require.Equal(t, accountID, account)
+				require.Equal(t, sysview.InformationDBConst, schema)
+				def, exists := views[name]
+				return exists, def, nil
+			})
+			stubs.Stub(&versions.CheckTableDefinition, func(_ executor.TxnExecutor, account uint32, _, _ string) (bool, error) {
+				require.Equal(t, accountID, account)
+				return true, nil
+			})
+			t.Cleanup(stubs.Reset)
+
+			var checkDDL, repairs, scans int
+			var writes []string
+			txn := generatedDecimalExec{TxnExecutor: executor.NewMemTxnExecutor(nil, op)}
+			txn.exec = func(sql string, opts executor.StatementOption) (executor.Result, error) {
+				require.True(t, opts.HasAccountID())
+				require.Equal(t, accountID, opts.AccountID())
+				switch {
+				case strings.HasPrefix(sql, "SELECT 1 FROM information_schema.CHARACTER_SETS"):
+					result := executor.NewMemResult(nil, nil)
+					result.NewBatchWithRowCount(1)
+					return result.GetResult(), nil
+				case strings.HasPrefix(sql, "select c.att_database, c.att_relname, c.attname, c.attr_generated"):
+					scans++
+					textType := types.T_varchar.ToType()
+					result := executor.NewMemResult([]types.Type{textType, textType, textType, textType}, mpool.MustNewZero())
+					result.NewBatchWithRowCount(1)
+					for i, cell := range []string{"Shop", "Orders", "g", string(value)} {
+						require.NoError(t, executor.AppendStringRows(result, i, []string{cell}))
+					}
+					return result.GetResult(), nil
+				case sql == "ALTER TABLE `Shop`.`Orders` ALGORITHM=COPY":
+					require.Equal(t, []string{"g"}, opts.GeneratedDecimalReconcile())
+					require.Equal(t, latestChecks, views["table_constraints"])
+					repairs++
+					value = repaired
+				case strings.HasPrefix(sql, "DROP VIEW IF EXISTS information_schema."):
+					writes = append(writes, sql)
+				case sql == tableConstraints.UpgSql:
+					checkDDL++
+					views["table_constraints"] = sql
+				case sql == sysview.InformationSchemaColumnsUTF8MB4DDL() || sql == latestColumns:
+					writes = append(writes, sql)
+					views["columns"] = sql
+				case sql == sysview.InformationSchemaProcesslistWithIDDDL:
+					writes = append(writes, sql)
+					views["processlist"] = sql
+				case sql == latestStats || sql == sysview.InformationSchemaStatisticsDDL:
+					writes = append(writes, sql)
+					views["statistics"] = sql
+				default:
+					t.Fatalf("unexpected upgrade SQL %s", sql)
+				}
+				return executor.Result{}, nil
+			}
+
+			require.NoError(t, Handler.HandleTenantUpgrade(t.Context(), int32(accountID), txn))
+			require.Equal(t, latestColumns, views["columns"])
+			require.Equal(t, latestStats, views["statistics"])
+			require.Equal(t, sysview.InformationSchemaProcesslistWithIDDDL, views["processlist"])
+			require.Equal(t, latestChecks, views["table_constraints"])
+			if tc.hasChecks {
+				require.Zero(t, checkDDL)
+			} else {
+				require.Equal(t, 1, checkDDL)
+			}
+			if tc.repaired {
+				require.Zero(t, repairs)
+			} else {
+				require.Equal(t, 1, repairs)
+			}
+			require.Equal(t, 1, scans)
+
+			writes = nil
+			previousCheckDDL, previousRepairs := checkDDL, repairs
+			require.NoError(t, Handler.HandleTenantUpgrade(t.Context(), int32(accountID), txn))
+			require.Equal(t, 2, scans)
+			require.Empty(t, writes)
+			require.Equal(t, previousCheckDDL, checkDDL)
+			require.Equal(t, previousRepairs, repairs)
+		})
+	}
+}
+
+func TestReconcileGeneratedDecimals(t *testing.T) {
+	data, err := os.ReadFile("../../../sql/plan/testdata/legacy_decimal_catalog_bf93e48cd3.json")
+	require.NoError(t, err)
+	var fixtures map[string][]byte
+	require.NoError(t, json.Unmarshal(data, &fixtures))
+	var stored pbplan.TableDef
+	require.NoError(t, stored.Unmarshal(fixtures["old_greatest"]))
+	generated := stored.Cols[3].GeneratedCol
+	// This display spelling is ambiguous and cannot be used as executable SQL.
+	generated.OriginString = "greatest(a-z,key)"
+	raw, err := generated.Marshal()
+	require.NoError(t, err)
+	generated.IsStored = false
+	virtual, err := generated.Marshal()
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		// This mock covers catalog selection and hand-off. COPY's runtime
+		// decides whether the table ID and indexed keys need to change.
+		{name: "repair delegated"},
+		{name: "assignment range error", err: moerr.NewInvalidInput(t.Context(), "generated assignment overflows")},
+		{name: "duplicate key", err: moerr.NewDuplicateEntry(t.Context(), "184467440737095516.00", "uk_g")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			op, closeTxn := client.NewTestTxnOperator(t.Context())
+			t.Cleanup(closeTxn)
+			txn := generatedDecimalExec{TxnExecutor: executor.NewMemTxnExecutor(nil, op)}
+			calls := 0
+			txn.exec = func(sql string, opts executor.StatementOption) (executor.Result, error) {
+				calls++
+				require.True(t, opts.HasAccountID())
+				require.Equal(t, uint32(42), opts.AccountID())
+				if calls == 1 {
+					require.Contains(t, sql, "c.account_id = 42")
+					result := executor.NewMemResult([]types.Type{
+						types.T_varchar.ToType(), types.T_varchar.ToType(),
+						types.T_varchar.ToType(), types.T_varchar.ToType(),
+					}, mpool.MustNewZero())
+					result.NewBatchWithRowCount(2)
+					require.NoError(t, executor.AppendStringRows(result, 0, []string{"Shop", "Shop"}))
+					require.NoError(t, executor.AppendStringRows(result, 1, []string{"Orders", "Orders"}))
+					require.NoError(t, executor.AppendStringRows(result, 2, []string{"a-z", "key"}))
+					require.NoError(t, executor.AppendStringRows(result, 3, []string{string(raw), string(virtual)}))
+					return result.GetResult(), nil
+				}
+				require.Equal(t, "ALTER TABLE `Shop`.`Orders` ALGORITHM=COPY", sql)
+				require.Equal(t, []string{"a-z", "key"}, opts.GeneratedDecimalReconcile())
+				require.NotNil(t, opts.LowerCaseTableNames())
+				require.Zero(t, *opts.LowerCaseTableNames())
+				return executor.Result{}, tc.err
+			}
+			require.ErrorIs(t, reconcileGeneratedDecimals(t.Context(), txn, 42), tc.err)
+			require.Equal(t, 2, calls)
+		})
+	}
 }

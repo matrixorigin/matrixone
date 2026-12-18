@@ -23,6 +23,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	pbplan "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan"
 )
 
 func fkTablesTopoSortWithTS(
@@ -252,7 +253,7 @@ func getCreateTableSqlFromTS(ctx context.Context, bh BackgroundExec, dbName stri
 	}
 
 	// cols: table_name, create_sql
-	colsList, err := getStringColsListFromTS(newCtx, bh, sql, from, to, 1)
+	colsList, err := getStringColsListFromTS(plan.WithRestoreTableMetadata(newCtx), bh, sql, from, to, 1)
 	if err != nil {
 		return "", err
 	}
@@ -544,14 +545,6 @@ func recreateTableFromTS(
 	getLogger(sid).Info(fmt.Sprintf("[%d:%d] start to drop table: %v,", restoreAccount, snapshotTs, tblInfo.tblName))
 	if err = bh.Exec(ctx, dropTableIfExistsSQL("", tblInfo.tblName)); err != nil {
 		return
-	}
-
-	if !isRestoreByCloneSql.MatchString(restoreTableDataByTsFmt) {
-		// create table
-		getLogger(sid).Info(fmt.Sprintf("[%d:%d] start to create table: %v, create table sql: %s", restoreAccount, snapshotTs, tblInfo.tblName, tblInfo.createSql))
-		if err = bh.Exec(ctx, tblInfo.createSql); err != nil {
-			return
-		}
 	}
 
 	insertIntoSql := restoreTableDataByTsSQL(tblInfo.dbName, tblInfo.tblName, snapshotTs)

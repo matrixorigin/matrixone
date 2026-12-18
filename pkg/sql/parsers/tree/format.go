@@ -41,6 +41,9 @@ type FmtCtx struct {
 	// as hex-to-varchar casts so the SQL reparses identically with or without
 	// NO_BACKSLASH_ESCAPES.
 	modeIndependentStringLiterals bool
+	quoteSpecialIdentifiers       bool
+	identifierNeedsQuotes         func(string) bool
+	replayableComparisonOps       bool
 	byteExactBinaryLiterals       bool
 	paramExprOffset               bool
 	normalizeExprNames            bool
@@ -96,6 +99,22 @@ func WithQuoteIdentifier() FmtCtxOption {
 // fingerprints. The resulting CHECK names may be invalid in executable SQL.
 func WithLegacyCheckConstraintNames() FmtCtxOption {
 	return func(ctx *FmtCtx) { ctx.legacyCheckConstraintNames = true }
+}
+
+// WithQuoteSpecialIdentifiers retains quotes around names that cannot be
+// represented as bare identifiers. A supplied classifier determines which
+// identifiers the SQL parser accepts bare.
+func WithQuoteSpecialIdentifiers(needsQuotes func(string) bool) FmtCtxOption {
+	return func(ctx *FmtCtx) {
+		ctx.quoteSpecialIdentifiers = true
+		ctx.identifierNeedsQuotes = needsQuotes
+	}
+}
+
+// WithReplayableComparisonOps emits SQL syntax for comparisons whose catalog
+// spelling is retained for compatibility.
+func WithReplayableComparisonOps() FmtCtxOption {
+	return func(ctx *FmtCtx) { ctx.replayableComparisonOps = true }
 }
 
 // WithNoBackslashEscape makes string-literal formatting match the

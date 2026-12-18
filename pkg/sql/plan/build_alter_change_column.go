@@ -90,9 +90,7 @@ func ChangeColumn(
 		return err
 	}
 
-	if oldColName == newColName {
-		alterCtx.recordGeneratedInputChange(tableDef, oCol)
-	} else {
+	if oldColName != newColName {
 		sqls, err := handleAlterRenameColumnWithPluginHooks(tableDef, oldColName, newColName)
 		if err != nil {
 			return err
@@ -222,15 +220,8 @@ func buildColumnAndConstraint(
 			}
 			newCol.OnUpdate = onUpdateExpr
 		case *tree.AttributeGeneratedAlways:
-			generatedCol, err := buildGeneratedExpr(specNewColumn, colType, targetTableDef.Cols, ctx.GetProcess(), nil)
-			if err != nil {
-				return nil, err
-			}
-			// Check for circular dependency (includes self-reference)
-			if err := checkGeneratedColCycle(ctx.GetContext(), targetTableDef, oldCol.Name, generatedCol.Expr); err != nil {
-				return nil, err
-			}
-			newCol.GeneratedCol = generatedCol
+			// COPY binds the expression after all column changes.
+			newCol.GeneratedCol = &plan.GeneratedCol{IsStored: attribute.Stored}
 		case *tree.AttributeCharset, *tree.AttributeCollate:
 			// Already applied to the new column type.
 		default:
