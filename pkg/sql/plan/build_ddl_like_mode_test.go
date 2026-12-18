@@ -323,7 +323,7 @@ func TestCreateTableLikePreservesLegacyCheck(t *testing.T) {
 					}
 				}
 			}
-			require.Contains(t, createSQL, strings.Replace(tc.persistedText, "constraint "+tc.checkName+" ", "constraint clone_t_chk_1 ", 1))
+			require.Contains(t, createSQL, strings.Replace(tc.persistedText, "constraint `"+tc.checkName+"` ", "constraint `clone_t_chk_1` ", 1))
 		})
 	}
 }
