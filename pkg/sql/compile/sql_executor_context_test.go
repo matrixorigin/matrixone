@@ -16,8 +16,10 @@ package compile
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"testing"
 	"time"
 
@@ -26,6 +28,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/pb/txn"
@@ -305,6 +308,7 @@ func TestCompilerContextBuildTableDefByMoColumns(t *testing.T) {
 	relation.EXPECT().GetTableDef(gomock.Any()).Return(tableDef)
 	relation.EXPECT().GetTableID(gomock.Any()).Return(uint64(42))
 	database := mock_frontend.NewMockDatabase(ctrl)
+	database.EXPECT().IsSubscription(gomock.Any()).Return(false)
 	database.EXPECT().Relation(gomock.Any(), "src", nil).Return(relation, nil)
 	eng := mock_frontend.NewMockEngine(ctrl)
 	eng.EXPECT().Database(gomock.Any(), "db", gomock.Any()).Return(database, nil)
@@ -320,12 +324,49 @@ func TestCompilerContextBuildTableDefByMoColumns(t *testing.T) {
 	require.NotSame(t, tableDef, actual)
 }
 
+// Issue #34559: the internal SQL executor resolves catalog definitions too, so
+// it must repair persisted operator coercions before planning DML.
+func TestInternalResolverNormalizesPersistedDecimalCoercions(t *testing.T) {
+	data, err := os.ReadFile("../plan/testdata/legacy_decimal_catalog_bf93e48cd3.json")
+	require.NoError(t, err)
+	var fixtures map[string][]byte
+	require.NoError(t, json.Unmarshal(data, &fixtures))
+	catalogDef := new(plan.TableDef)
+	require.NoError(t, catalogDef.Unmarshal(fixtures["signed_compare"]))
+	wire, err := catalogDef.Marshal()
+	require.NoError(t, err)
+	ctrl := gomock.NewController(t)
+	proc := testutil.NewProcessWithMPool(t, "", mpool.MustNewZero())
+	relation := mock_frontend.NewMockRelation(ctrl)
+	relation.EXPECT().GetTableDef(gomock.Any()).Return(catalogDef).Times(2)
+	relation.EXPECT().GetTableID(gomock.Any()).Return(uint64(42)).Times(2)
+	database := mock_frontend.NewMockDatabase(ctrl)
+	database.EXPECT().IsSubscription(gomock.Any()).Return(false).Times(2)
+	database.EXPECT().Relation(gomock.Any(), "legacy_cmp", nil).Return(relation, nil).Times(2)
+	eng := mock_frontend.NewMockEngine(ctrl)
+	eng.EXPECT().Database(gomock.Any(), "db", gomock.Any()).Return(database, nil).Times(2)
+	c := &compilerContext{defaultDB: "db", engine: eng, proc: proc}
+	for range 2 {
+		_, resolved, err := c.Resolve("db", "legacy_cmp", nil)
+		require.NoError(t, err)
+		require.NotSame(t, catalogDef.Checks[0], resolved.Checks[0])
+		integer := resolved.Checks[0].Check.GetF().Args[0]
+		require.Equal(t, int32(types.T_decimal128), integer.Typ.Id)
+		require.GreaterOrEqual(t, integer.Typ.Width-integer.Typ.Scale, int32(19))
+		require.Equal(t, int32(types.T_int64), integer.GetF().Args[0].Typ.Id)
+	}
+	after, err := catalogDef.Marshal()
+	require.NoError(t, err)
+	require.Equal(t, wire, after)
+}
+
 func TestCompilerContextBuildTableDefByMoColumnsPropagatesRelationError(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	proc := testutil.NewProcessWithMPool(t, "", mpool.MustNewZero())
 	relationErr := moerr.NewInternalErrorNoCtx("relation failed")
 
 	database := mock_frontend.NewMockDatabase(ctrl)
+	database.EXPECT().IsSubscription(gomock.Any()).Return(false)
 	database.EXPECT().Relation(gomock.Any(), "src", nil).Return(nil, relationErr)
 	eng := mock_frontend.NewMockEngine(ctrl)
 	eng.EXPECT().Database(gomock.Any(), "db", gomock.Any()).Return(database, nil)
@@ -345,6 +386,7 @@ func TestCompilerContextBuildTableDefByMoColumnsNoSuchTable(t *testing.T) {
 	proc := testutil.NewProcessWithMPool(t, "", mpool.MustNewZero())
 
 	database := mock_frontend.NewMockDatabase(ctrl)
+	database.EXPECT().IsSubscription(gomock.Any()).Return(false)
 	database.EXPECT().Relation(gomock.Any(), "src", nil).Return(nil, nil)
 	eng := mock_frontend.NewMockEngine(ctrl)
 	eng.EXPECT().Database(gomock.Any(), "db", gomock.Any()).Return(database, nil)
@@ -358,6 +400,24 @@ func TestCompilerContextBuildTableDefByMoColumnsNoSuchTable(t *testing.T) {
 	require.Nil(t, actual)
 	require.Error(t, err)
 	require.True(t, moerr.IsMoErrCode(err, moerr.ErrNoSuchTable))
+}
+
+func TestCompilerContextRejectsPhysicalSubscriptionAccess(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	proc := testutil.NewProcessWithMPool(t, "", mpool.MustNewZero())
+	database := mock_frontend.NewMockDatabase(ctrl)
+	database.EXPECT().IsSubscription(gomock.Any()).Return(true)
+	eng := mock_frontend.NewMockEngine(ctrl)
+	eng.EXPECT().Database(gomock.Any(), "sub", gomock.Any()).Return(database, nil)
+
+	c := &compilerContext{
+		defaultDB: "sub",
+		engine:    eng,
+		proc:      proc,
+	}
+	actual, err := c.BuildTableDefByMoColumns("sub", "src")
+	require.Nil(t, actual)
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrNotSupported), "%v", err)
 }
 
 // showCreateDatabaseTenantCtx matches a context derived for a historical

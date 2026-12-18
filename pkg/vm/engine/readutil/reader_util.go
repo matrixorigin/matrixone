@@ -39,6 +39,15 @@ func WithColumns(
 	}
 }
 
+// WithPinnedDiskCache allows late blocks to reuse the disk cache without
+// admitting decoded data to the memory cache. The caller must keep the
+// write-once objects alive until the reader closes.
+func WithPinnedDiskCache() ReaderOption {
+	return func(r *reader) {
+		r.lateScanPolicy |= fileservice.PinnedObjectLifetime | fileservice.SkipMemoryCacheWrites
+	}
+}
+
 func WithBlockFilter(
 	filter objectio.BlockReadFilter, seqnum uint16, typ types.Type,
 ) ReaderOption {

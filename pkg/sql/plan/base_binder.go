@@ -73,6 +73,22 @@ func (b *baseBinder) baseBindExpr(astExpr tree.Expr, depth int32, isRoot bool) (
 	}
 
 	switch exprImpl := astExpr.(type) {
+	case *tree.CatalogBoundExpr:
+		expr = DeepCopyExpr(exprImpl.Bound)
+		saved := b.bindRawMySQLSpecialType
+		b.bindRawMySQLSpecialType = true
+		defer func() { b.bindRawMySQLSpecialType = saved }()
+		err = visitGeneratedColumnRefs(expr, func(ref *plan.ColRef, target *Expr) error {
+			if ref.RelPos != 0 || ref.ColPos < 0 || int(ref.ColPos) >= len(exprImpl.Columns) {
+				return moerr.NewInternalError(b.GetContext(), "invalid catalog check column position")
+			}
+			source, bindErr := b.baseBindColRef(tree.NewUnresolvedColName(exprImpl.Columns[ref.ColPos].Name), depth, false)
+			if bindErr != nil {
+				return bindErr
+			}
+			*target = *source
+			return nil
+		})
 	case *tree.NumVal:
 		expr, err = b.bindNumVal(exprImpl, b.defaultValueBindType())
 	case *tree.TimeUnitExpr:
@@ -177,6 +193,11 @@ func (b *baseBinder) baseBindExpr(astExpr tree.Expr, depth int32, isRoot bool) (
 		expr, err = b.bindFuncExprImplByAstExpr("serial_extract", []tree.Expr{astExpr}, depth)
 
 	case *tree.CastExpr:
+		if b.ctx != nil {
+			// Some explicit CAST targets use the same overload as an implicit
+			// comparison cast. Preserve the distinction for this rewrite.
+			b.ctx.deepExistenceInput = false
+		}
 		var typ Type
 		typ, err = getTypeFromAst(b.GetContext(), exprImpl.Type)
 		if err != nil {
@@ -594,6 +615,14 @@ func (b *baseBinder) resolveColRef(astExpr *tree.UnresolvedName, depth int32, is
 	}
 
 	if colPos != NotFound {
+		if b.builder != nil && b.builder.queryPublication != nil {
+			if err = b.builder.queryPublication.recordColumn(relPos, colPos, b.builder.compCtx); err != nil {
+				return nil, err
+			}
+			if typ != nil && b.builder.queryPublication.nullExtended[relPos] {
+				typ.NotNullable = false
+			}
+		}
 		rawSpecial := b.bindRawMySQLSpecialType
 		binding := b.ctx.bindingByTag[relPos]
 		if binding != nil && binding.indexBackfillRaw {
@@ -2756,7 +2785,30 @@ func (b *baseBinder) bindPreparedNumericAggregateFuncExpr(
 }
 
 func (b *baseBinder) bindFunction(name string, args []*plan.Expr) (*plan.Expr, error) {
-	return bindFuncExprAndConstFoldMode(b.GetContext(), b.builder.compCtx.GetProcess(), name, args, b.builder)
+	var expression *plan.Expr
+	var domain queryPublicationIntegerDomain
+	var err error
+	binding := b.builder.queryPublication
+	if binding != nil {
+		if !queryPublicationComparisonIsStable(name, args) {
+			return nil, moerr.NewNotSupported(b.GetContext(), "session-dependent timestamp comparison in a query publication")
+		}
+		expression, domain, err = b.bindQueryPublicationArithmetic(name, args)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	if expression == nil {
+		expression, err = bindFuncExprAndConstFoldMode(b.GetContext(), b.builder.compCtx.GetProcess(), name, args, b.builder)
+	}
+	if err == nil && domain.ordinary.Oid != types.T_any && !isNullExpr(expression) {
+		if binding.integerArithmetic == nil {
+			binding.integerArithmetic = make(map[*Expr]queryPublicationIntegerDomain)
+		}
+		binding.integerArithmetic[expression] = domain
+	}
+	return expression, err
 }
 
 func (b *baseBinder) bindFullTextMatchExpr(astExpr *tree.FullTextMatchExpr, depth int32, isRoot bool) (*Expr, error) {
@@ -3003,6 +3055,17 @@ func (b *baseBinder) bindFuncExprImplByAstExprWithRepeatedOperands(
 			}
 		}
 	}
+	if b.builder != nil && b.builder.queryPublication != nil {
+		switch name {
+		case "and", "or", "xor", "not", "unary_mark":
+			for _, arg := range args {
+				if err := b.validateQueryPublicationTruthOperand(b.GetContext(), arg); err != nil {
+					return nil, err
+				}
+			}
+		}
+	}
+
 	requiredZeroScalarRoots = zeroScalarSubqueryRoots(b.builder, args)
 	// An all-NULL conditional has a string result in MySQL. Without a type
 	// witness overload resolution otherwise picks the first numeric overload.
@@ -3087,7 +3150,7 @@ func (b *baseBinder) bindFuncExprImplByAstExprWithRepeatedOperands(
 			builtinResult = true
 			return e, nil
 		}
-		if !strings.Contains(err.Error(), "not supported") {
+		if b.builder.queryPublication != nil || !strings.Contains(err.Error(), "not supported") {
 			return nil, err
 		}
 	} else {
@@ -3992,6 +4055,71 @@ func normalizePrefixInCandidateTypes(ctx context.Context, args []*Expr) error {
 	return nil
 }
 
+// Follow value-selection functions to distinguish widening caused by BIT
+// from a wide integer or decimal explicitly supplied by the user.
+func appendExactValueDomains(dst []types.Type, expr *Expr) ([]types.Type, bool) {
+	if source := catalogExactCastSource(expr); source != nil {
+		expr = source
+	}
+	typ := makeTypeByPlan2Expr(expr)
+	fn := expr.GetF()
+	if !typ.IsDecimal() || fn == nil || fn.Func == nil {
+		return append(dst, typ), typ.Oid == types.T_bit
+	}
+	name := fn.Func.ObjName
+	if name == "least" || name == "greatest" {
+		hasBit := false
+		for _, arg := range fn.Args {
+			var bit bool
+			dst, bit = appendExactValueDomains(dst, arg)
+			hasBit = hasBit || bit
+		}
+		return dst, hasBit
+	}
+	if indexes := exactConditionalValueIndexes(name, len(fn.Args)); len(indexes) != 0 {
+		hasBit := false
+		for _, i := range indexes {
+			var bit bool
+			dst, bit = appendExactValueDomains(dst, fn.Args[i])
+			hasBit = hasBit || bit
+		}
+		return dst, hasBit
+	}
+	return append(dst, typ), false
+}
+
+func exactConditionalValueIndexes(name string, count int) []int {
+	switch name {
+	case "coalesce", "if", "iff", "case":
+		return controlFlowValueIndexes(name, count)
+	default:
+		return nil
+	}
+}
+
+func checkedBitValueDomain(args []*Expr, indexes []int) (types.Type, bool) {
+	domains := make([]types.Type, 0, len(args))
+	nestedBit := false
+	add := func(arg *Expr) {
+		var bit bool
+		domains, bit = appendExactValueDomains(domains, arg)
+		nestedBit = nestedBit || (bit && types.T(arg.Typ.Id).IsDecimal())
+	}
+	if indexes == nil {
+		for _, arg := range args {
+			add(arg)
+		}
+	} else {
+		for _, i := range indexes {
+			add(args[i])
+		}
+	}
+	if nestedBit {
+		return function.LeastGreatestWideBitDecimalType(domains)
+	}
+	return types.Type{}, false
+}
+
 func BindFuncExprImplByPlanExpr(ctx context.Context, name string, args []*Expr) (*plan.Expr, error) {
 	return bindFuncExprImplByPlanExpr(ctx, name, args, nil)
 }
@@ -4472,6 +4600,8 @@ func bindFuncExprImplByPlanExpr(ctx context.Context, name string, args []*Expr, 
 		name = "power"
 	}
 
+	setBitmap := normalizeSetNumericComparison(name, args)
+
 	// get args(exprs) & types
 	argsLength := len(args)
 	argsType := make([]types.Type, argsLength)
@@ -4488,6 +4618,24 @@ func bindFuncExprImplByPlanExpr(ctx context.Context, name string, args []*Expr, 
 
 	// get function definition
 	fGet, err := function.GetFunctionByName(ctx, name, argsType)
+	var exactConditionalCasts []types.Type
+	if err != nil || fGet.GetReturnType().Oid == types.T_float64 {
+		if indexes := exactConditionalValueIndexes(name, len(args)); len(indexes) != 0 {
+			if target, ok := checkedBitValueDomain(args, indexes); ok {
+				casts := slices.Clone(argsType)
+				for _, i := range indexes {
+					casts[i] = target
+				}
+				if exact, exactErr := function.GetFunctionByName(ctx, name, casts); exactErr == nil {
+					fGet, err = exact, nil
+					exactConditionalCasts, _ = exact.ShouldDoImplicitTypeCast()
+					if len(exactConditionalCasts) == 0 {
+						exactConditionalCasts = casts
+					}
+				}
+			}
+		}
+	}
 	if err != nil {
 		if name == "between" {
 			leftFn, err := BindFuncExprImplByPlanExpr(ctx, ">=", []*plan.Expr{DeepCopyExpr(args[0]), args[1]})
@@ -4509,6 +4657,18 @@ func bindFuncExprImplByPlanExpr(ctx context.Context, name string, args []*Expr, 
 	funcID = fGet.GetEncodedOverloadID()
 	returnType = fGet.GetReturnType()
 	argsCastType, _ = fGet.ShouldDoImplicitTypeCast()
+	if exactConditionalCasts != nil {
+		argsCastType = exactConditionalCasts
+	}
+	if (name == "least" || name == "greatest") && returnType.Oid == types.T_float64 {
+		if target, ok := checkedBitValueDomain(args, nil); ok {
+			returnType = target
+			argsCastType = make([]types.Type, len(args))
+			for i := range argsCastType {
+				argsCastType[i] = target
+			}
+		}
+	}
 	adjustControlFlowStringMetadata(name, args, argsType, &returnType)
 	resultStringType := Type{Id: int32(returnType.Oid)}
 	stringResultCollation(name, args, &resultStringType)
@@ -4538,6 +4698,11 @@ func bindFuncExprImplByPlanExpr(ctx context.Context, name string, args []*Expr, 
 						// Avoiding a column cast must not narrow their comparison domain.
 						if otherExpr != nil && (hasCorrCol(otherExpr) || evaluationCountMatters(otherExpr)) {
 							return integerDomainContains(colOid, otherOid)
+						}
+						// Keep the common numeric domain when a SET bitmap is
+						// compared with an expression that can produce negative values.
+						if colExpr == setBitmap && otherOid.IsSignedInt() {
+							return false
 						}
 						// If not a literal, conservatively allow (e.g., column vs column)
 						return true
@@ -4847,6 +5012,34 @@ func bindFuncExprImplByPlanExpr(ctx context.Context, name string, args []*Expr, 
 		},
 		Typ: Typ,
 	}, nil
+}
+
+// In a numeric comparison the bound SET column supplies only its uint64 bitmap.
+// Otherwise, the comparison binder can copy the SET collation to a numeric
+// cast target and turn an integer literal into a SET with an empty member.
+func normalizeSetNumericComparison(name string, args []*Expr) *Expr {
+	if len(args) != 2 {
+		return nil
+	}
+	switch name {
+	case "=", "!=", "<>", "<", "<=", ">", ">=", "<=>":
+	default:
+		return nil
+	}
+	for i, arg := range args {
+		other := args[1-i]
+		if arg.GetCol() == nil || !isSetPlanType(&arg.Typ) ||
+			isSetPlanType(&other.Typ) || !makeTypeByPlan2Type(other.Typ).IsNumeric() {
+			continue
+		}
+		bitmap := *arg
+		bitmap.Typ.Enumvalues = ""
+		bitmap.Typ.EnumEncoding = 0
+		bitmap.Typ.EnumCollation = 0
+		args[i] = &bitmap
+		return &bitmap
+	}
+	return nil
 }
 
 // normalizeNonConstantTemporalComparisonArgs keeps both sides of equality and

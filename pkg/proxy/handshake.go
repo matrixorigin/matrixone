@@ -292,7 +292,7 @@ func (s *serverConn) readInitialHandshake() error {
 		return newConnectErr(moerr.NewInternalErrorNoCtxf(
 			"backend handshake connection ID mismatch: expected %d, received %d", expected, connID))
 	}
-	s.connID = connID
+	s.connID.Store(connID)
 	return nil
 }
 

@@ -15,6 +15,7 @@
 package function
 
 import (
+	"math"
 	"math/bits"
 	"math/rand"
 	"testing"
@@ -7388,6 +7389,35 @@ func TestD128Div_DivByZeroPaths(t *testing.T) {
 		nul := &nulls.Nulls{}
 		require.NoError(t, d128Div(v1, v2, rs, 18, 2, nul, false))
 	})
+}
+
+func TestD128Div_MaxUint64DivisorRounding(t *testing.T) {
+	oddDivisor := types.Decimal128{B0_63: math.MaxUint64}
+	evenDivisor := types.Decimal128{B0_63: math.MaxUint64 - 1}
+	belowHalf := types.Decimal128{B0_63: 1<<63 - 1}
+	aboveHalf := types.Decimal128{B0_63: 1 << 63}
+	one := types.Decimal128{B0_63: 1}
+
+	for _, tc := range []struct {
+		name string
+		x, y types.Decimal128
+		want types.Decimal128
+	}{
+		{"zero remainder", oddDivisor, oddDivisor, one},
+		{"below half", belowHalf, oddDivisor, types.Decimal128{}},
+		{"above half", aboveHalf, oddDivisor, one},
+		{"negative numerator", aboveHalf.Minus(), oddDivisor, one.Minus()},
+		{"negative denominator", aboveHalf, oddDivisor.Minus(), one.Minus()},
+		{"both negative", aboveHalf.Minus(), oddDivisor.Minus(), one},
+		{"even divisor tie", belowHalf, evenDivisor, one},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rs := make([]types.Decimal128, 1)
+			require.NoError(t, d128DivAtScale([]types.Decimal128{tc.x}, []types.Decimal128{tc.y},
+				rs, 0, 0, 0, nulls.NewWithSize(1), true))
+			require.Equal(t, tc.want, rs[0])
+		})
+	}
 }
 
 // TestD128Div_InlineFallback covers paths where d128DivInline returns false.

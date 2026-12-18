@@ -31,7 +31,7 @@ import (
 )
 
 func bindAndOptimizeSelectQuery(stmtType plan.Query_StatementType, ctx CompilerContext, stmt *tree.Select, isPrepareStmt bool, skipStats bool) (*Plan, error) {
-	return bindAndOptimizeSelectQueryWithValidator(stmtType, ctx, stmt, isPrepareStmt, skipStats, true, nil)
+	return buildSelectWithMetadata(stmtType, ctx, stmt, isPrepareStmt, skipStats, true, true, nil, nil, nil)
 }
 
 func bindAndOptimizeSelectQueryWithValidator(
@@ -43,14 +43,14 @@ func bindAndOptimizeSelectQueryWithValidator(
 	allowZeroScalarRewrite bool,
 	validate func(*Query, *BindContext) error,
 ) (*Plan, error) {
-	return buildSelectWithMetadata(stmtType, ctx, stmt, isPrepareStmt, skipStats, allowZeroScalarRewrite, validate, nil, nil)
+	return buildSelectWithMetadata(stmtType, ctx, stmt, isPrepareStmt, skipStats, allowZeroScalarRewrite, false, validate, nil, nil)
 }
 
 func buildSelectWithMetadata(
 	stmtType plan.Query_StatementType,
 	ctx CompilerContext,
 	stmt *tree.Select,
-	isPrepareStmt, skipStats, allowZeroScalarRewrite bool,
+	isPrepareStmt, skipStats, allowZeroScalarRewrite, allowDeepNotExists bool,
 	validate func(*Query, *BindContext) error,
 	published *publishedViewBuild,
 	show *showMetadataRewrite,
@@ -64,6 +64,7 @@ func buildSelectWithMetadata(
 	builder.publishedViews = published
 	builder.showMetadata = show
 	bindCtx := NewBindContext(builder, nil)
+	bindCtx.allowDeepNotExists = allowDeepNotExists
 	if allowZeroScalarRewrite {
 		builder.zeroScalarRootCtx = bindCtx
 	}
@@ -75,6 +76,7 @@ func buildSelectWithMetadata(
 	if err != nil {
 		return nil, err
 	}
+	builder.recordQueryPublicationResultColumns(rootId)
 	protected := published != nil && len(published.requirements) != 0
 	builder.skipStats = skipStats
 	if !protected {
@@ -528,6 +530,9 @@ func buildExplainPlan(ctx CompilerContext, stmt tree.Statement, isPrepareStmt bo
 	if plan.GetQuery() == nil {
 		return nil, moerr.NewNotSupported(ctx.GetContext(), "the sql query plan does not support explain.")
 	}
+	if len(plan.GetQuery().GetQueryPublicationReferences()) != 0 {
+		return nil, moerr.NewNotSupported(ctx.GetContext(), "EXPLAIN for a query publication")
+	}
 
 	return plan, nil
 }
@@ -848,10 +853,22 @@ func GetResultColumnsFromPlan(p *Plan) []*ColDef {
 					} else {
 						columns[idx].Typ.NotNullable = columns[idx].Typ.NotNullable || source.notNull
 					}
-					columns[idx].Typ.AutoIncr = columns[idx].Typ.AutoIncr || source.autoIncr
+					columns[idx].Typ.AutoIncr = !source.publication && (columns[idx].Typ.AutoIncr || source.autoIncr)
 				}
 			}
-
+		}
+		for _, result := range query.QueryPublicationResultColumns {
+			if result == nil || int(result.Position) >= len(columns) ||
+				result.Reference == 0 || int(result.Reference) > len(query.QueryPublicationReferences) {
+				continue
+			}
+			column := columns[result.Position]
+			ref := query.QueryPublicationReferences[result.Reference-1]
+			column.DbName, column.TblName, column.OriginName = ref.SubscriptionName, ref.PublicationName, result.Name
+			column.Primary, column.Unique, column.NotNull = false, false, false
+			column.Typ.AutoIncr = false
+			column.Typ.Table = ""
+			column.QueryPublicationMetadata = result.Metadata
 		}
 
 		return columns
@@ -899,6 +916,7 @@ func GetResultColumnsFromPlan(p *Plan) []*ColDef {
 }
 
 type resultColumnSource struct {
+	publication  bool
 	primary      bool
 	unique       bool
 	notNull      bool
@@ -931,6 +949,11 @@ func findResultColumnSourceFromNodeExpr(
 	node := query.Nodes[nodeID]
 	if node == nil {
 		return nil
+	}
+	// A publication is a logical relation. Keep a source for outer-join
+	// nullability without following it to the publisher's physical columns.
+	if node.QueryPublicationRef != 0 || node.QueryPublicationBarrier {
+		return &resultColumnSource{publication: true}
 	}
 	ref := expr.GetCol()
 
@@ -1012,6 +1035,12 @@ func findResultColumnSourceFromOutputSlot(
 	}
 
 	visited[nodeID] = true
+	if node.QueryPublicationRef != 0 || node.QueryPublicationBarrier {
+		if !preferLocal && !resultColumnNodeHasBindingTag(query, nodeID, ref.RelPos, make(map[int32]bool)) {
+			return nil
+		}
+		return &resultColumnSource{publication: true}
+	}
 	if node.TableDef != nil && isResultColumnSourceNode(node.NodeType) {
 		return resultColumnSourceFromTableDef(node.TableDef, ref.ColPos)
 	}

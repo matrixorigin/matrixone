@@ -341,6 +341,23 @@ func (m *connManager) disconnect(cn *CNServer, t *tunnel) {
 	})
 }
 
+// updateConnID keeps the in-memory connection index aligned when a cached
+// backend is rebound to a new CN session connection ID during checkout.
+func (m *connManager) updateConnID(cn *CNServer, connID uint32) {
+	m.Lock()
+	defer m.Unlock()
+	if cn == nil {
+		return
+	}
+	if cn.connID != connID {
+		if m.connIDServers[cn.connID] == cn {
+			delete(m.connIDServers, cn.connID)
+		}
+		cn.connID = connID
+	}
+	m.connIDServers[connID] = cn
+}
+
 // rebind moves an already-established backend from one tunnel generation to
 // another without changing the physical connection count. Unlike connect, it
 // must not consume a route-selection placeholder.

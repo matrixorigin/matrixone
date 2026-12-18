@@ -146,7 +146,7 @@ func BuildPublishedViewSelect(ctx CompilerContext, stmt *tree.Select, prepare bo
 		return nil, publishedViewBindingUnsupported(ctx.GetContext())
 	}
 	state := &publishedViewBuild{entry: entry}
-	p, err := buildSelectWithMetadata(pb.Query_SELECT, ctx, stmt, prepare, false, true, nil, state, nil)
+	p, err := buildSelectWithMetadata(pb.Query_SELECT, ctx, stmt, prepare, false, true, true, nil, state, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -197,6 +197,15 @@ func publishedViewBindingIdentity(ref *ObjectRef, def *TableDef, alias, db, name
 		uint64(ref.Obj) == def.TblId && ref.SubscriptionName == alias &&
 		(def.TableType == catalog.SystemOrdinaryRel && def.ViewSql == nil ||
 			def.TableType == catalog.SystemViewRel && def.GetViewSql().GetView() != "")
+}
+
+func (builder *QueryBuilder) subscriptionMetaForBinding(schema string, snapshot *Snapshot) (*SubscriptionMeta, error) {
+	if resolver, ok := builder.compCtx.(interface {
+		GetPublishedViewBindingSubscriptionMeta(string, *Snapshot) (*SubscriptionMeta, error)
+	}); builder.publishedViews != nil && ok {
+		return resolver.GetPublishedViewBindingSubscriptionMeta(schema, snapshot)
+	}
+	return builder.compCtx.GetSubscriptionMeta(schema, snapshot)
 }
 
 func (builder *QueryBuilder) bindPublishedViewEntry(ctx *BindContext, meta *SubscriptionMeta, schema, name string, ref *ObjectRef, def *TableDef) (node int32, handled bool, err error) {

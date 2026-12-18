@@ -55,6 +55,11 @@ import (
 )
 
 func getViewSecurityTypeFromContext(ctx CompilerContext) string {
+	if provider, ok := ctx.(interface{ GetRestoreViewSecurityType() string }); ok {
+		if securityType := provider.GetRestoreViewSecurityType(); securityType != "" {
+			return securityType
+		}
+	}
 	securityType := ""
 	val, err := ctx.ResolveVariable("view_security_type", true, false)
 	if err == nil {
@@ -119,12 +124,32 @@ func canonicalCreateTableSQL(stmt *tree.CreateTable) string {
 // formatting consumed by SHOW CREATE TABLE. For a multi-statement COM_QUERY,
 // GetRootSql contains the whole request and cannot identify the row's creating
 // statement, so persist this statement's canonical AST instead.
-func createTableSQLForCatalog(ctx CompilerContext, stmt *tree.CreateTable) string {
+func createTableSQLForCatalog(ctx CompilerContext, stmt *tree.CreateTable, create *plan.CreateTable) (string, error) {
+	def := create.TableDef
+	if slices.ContainsFunc(def.Cols, func(col *ColDef) bool {
+		return col.GetGeneratedCol() != nil && FindColumn(stmt.InheritedGenerated, col.Name).GetGeneratedCol() != nil
+	}) {
+		// Render the final generated definitions in ordinary SQL mode.
+		// Partition metadata has not been created yet; use the parsed clause.
+		renderDef, err := catalogCreateForeignKeyColumns(ctx.GetContext(), def, create.FkCols)
+		if err != nil {
+			return "", err
+		}
+		sql, _, err := constructCreateTableSQLWithFormat(ctx, renderDef, nil, false, nil, true, false, "", false, false)
+		if err != nil {
+			return "", err
+		}
+		if stmt.PartitionOption != nil {
+			sql += " " + tree.StringWithOpts(stmt.PartitionOption, dialect.MYSQL, tree.WithQuoteIdentifier(), tree.WithSingleQuoteString())
+		}
+		return sql, nil
+	}
+
 	// Partition metadata is parsed again by ALTER TABLE ADD PARTITION. Keep it
 	// independent of the creating session's SQL mode, even when the request
 	// contains only this statement.
 	if stmt.PartitionOption != nil {
-		return canonicalCreateTableSQL(stmt)
+		return canonicalCreateTableSQL(stmt), nil
 	}
 
 	rootSQL := ctx.GetRootSql()
@@ -140,11 +165,41 @@ func createTableSQLForCatalog(ctx CompilerContext, stmt *tree.CreateTable) strin
 				}
 			}()
 			if len(statements) == 1 {
-				return rootSQL
+				return rootSQL, nil
 			}
 		}
 	}
-	return canonicalCreateTableSQL(stmt)
+	return canonicalCreateTableSQL(stmt), nil
+}
+
+// CREATE has local FK names before the engine assigns column IDs. Give the
+// renderer its own positional IDs, which also match CREATE's self-FK IDs.
+func catalogCreateForeignKeyColumns(ctx context.Context, def *TableDef, names []*plan.FkColName) (*TableDef, error) {
+	if len(def.Fkeys) == 0 {
+		return def, nil
+	}
+	if len(def.Fkeys) != len(names) {
+		return nil, moerr.NewInternalError(ctx, "missing local foreign key columns in CREATE")
+	}
+	renderDef := DeepCopyTableDef(def, true)
+	ids := make(map[string]uint64, len(renderDef.Cols))
+	for i, col := range renderDef.Cols {
+		col.ColId = uint64(i)
+		ids[col.Name] = col.ColId
+	}
+	for i, fk := range renderDef.Fkeys {
+		if len(fk.Cols) != len(names[i].GetCols()) {
+			return nil, moerr.NewInternalErrorf(ctx, "invalid local columns for foreign key %s", fk.Name)
+		}
+		for j, name := range names[i].Cols {
+			id, ok := ids[name]
+			if !ok {
+				return nil, moerr.NewInternalErrorf(ctx, "missing foreign key column %s", name)
+			}
+			fk.Cols[j] = id
+		}
+	}
+	return renderDef, nil
 }
 
 func genViewTableDef(ctx CompilerContext, stmt *tree.Select, colNames tree.IdentifierList) (*plan.TableDef, error) {
@@ -177,20 +232,9 @@ func genViewTableDef(ctx CompilerContext, stmt *tree.Select, colNames tree.Ident
 		return nil
 	}
 
-	// check view statement
-	var stmtPlan *Plan
-	var err error
-	switch s := stmt.Select.(type) {
-	case *tree.ParenSelect:
-		stmtPlan, err = bindAndOptimizeSelectQueryWithValidator(plan.Query_SELECT, ctx, s.Select, false, true, false, validate)
-		if err != nil {
-			return nil, err
-		}
-	default:
-		stmtPlan, err = bindAndOptimizeSelectQueryWithValidator(plan.Query_SELECT, ctx, stmt, false, true, false, validate)
-		if err != nil {
-			return nil, err
-		}
+	stmtPlan, err := bindAndOptimizeSelectQueryWithValidator(plan.Query_SELECT, ctx, viewSelectSource(stmt), false, true, false, validate)
+	if err != nil {
+		return nil, err
 	}
 
 	query := stmtPlan.GetQuery()
@@ -374,6 +418,31 @@ func ctasExprCanBeNull(expr *Expr) bool {
 		types.T(expr.Typ.Id) == types.T_datetime
 }
 
+func viewSelectSource(stmt *tree.Select) *tree.Select {
+	if paren, ok := stmt.Select.(*tree.ParenSelect); ok {
+		return paren.Select
+	}
+	return stmt
+}
+
+// CollectRestoreViewDependencies binds a stored view against the restore
+// snapshot to discover dependency edges. Only the edges leave this builder.
+func CollectRestoreViewDependencies(ctx CompilerContext, stmt *tree.CreateView, restoreSnapshot *Snapshot, resolveSubscription func(string) (*SubscriptionMeta, error)) ([]string, error) {
+	builder := NewQueryBuilder(plan.Query_SELECT, ctx, false, true)
+	if IsSnapshotValid(restoreSnapshot) {
+		builder.viewDependencySnapshot = restoreSnapshot
+		builder.resolveRestoreViewSubscription = resolveSubscription
+	}
+	bindCtx := NewBindContext(builder, nil)
+	if snapshot := ctx.GetSnapshot(); IsSnapshotValid(snapshot) {
+		bindCtx.snapshot = snapshot
+	}
+	if _, err := builder.bindSelect(viewSelectSource(stmt.AsSource), bindCtx, true); err != nil {
+		return nil, err
+	}
+	return bindCtx.views, nil
+}
+
 func buildCreateView(stmt *tree.CreateView, ctx CompilerContext) (*Plan, error) {
 	viewName := stmt.Name.ObjectName
 
@@ -427,186 +496,52 @@ func buildCreateView(stmt *tree.CreateView, ctx CompilerContext) (*Plan, error) 
 	}, nil
 }
 
-func buildSequenceTableDef(stmt *tree.CreateSequence, ctx CompilerContext, cs *plan.CreateSequence) error {
-	// Sequence table got 1 row and 7 col
-	// sequence_value, maxvalue,minvalue,startvalue,increment,cycleornot,iscalled.
-	cols := make([]*plan.ColDef, len(Sequence_cols_name))
-
-	typ, err := getTypeFromAst(ctx.GetContext(), stmt.Type)
-	if err != nil {
-		return err
-	}
-	for i := range cols {
-		if i == 4 {
-			break
+// Only an explicit type is a property of the statement. An ALTER without
+// AS must inherit its columns from the row locked by each execution attempt.
+func buildSequenceTableDef(ctx CompilerContext, def *TableDef, typ tree.ResolvableTypeReference) error {
+	if typ != nil {
+		t, err := getTypeFromAst(ctx.GetContext(), typ)
+		if err != nil {
+			return err
 		}
-		cols[i] = &plan.ColDef{
-			Name: Sequence_cols_name[i],
-			Alg:  plan.CompressType_Lz4,
-			Typ:  typ,
-			Default: &plan.Default{
-				NullAbility:  true,
-				Expr:         nil,
-				OriginString: "",
-			},
-		}
+		def.Cols = SequenceColumns(t)
 	}
-	cols[4] = &plan.ColDef{
-		Name: Sequence_cols_name[4],
-		Alg:  plan.CompressType_Lz4,
-		Typ: plan.Type{
-			Id:    int32(types.T_int64),
-			Width: 0,
-			Scale: 0,
-		},
-		Primary: true,
-		Default: &plan.Default{
-			NullAbility:  true,
-			Expr:         nil,
-			OriginString: "",
-		},
-	}
-	cs.TableDef.Pkey = &PrimaryKeyDef{
+	def.Pkey = &PrimaryKeyDef{
 		Names:       []string{Sequence_cols_name[4]},
 		PkeyColName: Sequence_cols_name[4],
 	}
-	for i := 5; i <= 6; i++ {
-		cols[i] = &plan.ColDef{
-			Name: Sequence_cols_name[i],
-			Alg:  plan.CompressType_Lz4,
-			Typ: plan.Type{
-				Id:    int32(types.T_bool),
-				Width: 0,
-				Scale: 0,
-			},
-			Default: &plan.Default{
-				NullAbility:  true,
-				Expr:         nil,
-				OriginString: "",
-			},
-		}
-	}
-
-	cs.TableDef.Cols = cols
-
-	properties := []*plan.Property{
-		{
-			Key:   catalog.SystemRelAttr_Kind,
-			Value: catalog.SystemSequenceRel,
-		},
-		{
-			Key:   catalog.SystemRelAttr_CreateSQL,
-			Value: ctx.GetRootSql(),
-		},
-	}
-
-	cs.TableDef.Defs = append(cs.TableDef.Defs, &plan.TableDef_DefType{
+	def.Defs = []*plan.TableDef_DefType{{
 		Def: &plan.TableDef_DefType_Properties{
-			Properties: &plan.PropertiesDef{
-				Properties: properties,
-			},
+			Properties: &plan.PropertiesDef{Properties: []*plan.Property{
+				{Key: catalog.SystemRelAttr_Kind, Value: catalog.SystemSequenceRel},
+				{Key: catalog.SystemRelAttr_CreateSQL, Value: ctx.GetRootSql()},
+			}},
 		},
-	})
+	}}
 	return nil
 }
 
-func buildAlterSequenceTableDef(stmt *tree.AlterSequence, ctx CompilerContext, as *plan.AlterSequence) error {
-	// Sequence table got 1 row and 7 col
-	// sequence_value, maxvalue,minvalue,startvalue,increment,cycleornot,iscalled.
+// SequenceColumns describes the single row shared by CREATE and ALTER.
+// Only the position, bounds and start use the sequence's integer type.
+func SequenceColumns(typ plan.Type) []*plan.ColDef {
 	cols := make([]*plan.ColDef, len(Sequence_cols_name))
-
-	var typ plan.Type
-	var err error
-	if stmt.Type == nil {
-		_, tableDef, err := ctx.Resolve(as.GetDatabase(), as.TableDef.Name, nil)
-		if err != nil {
-			return err
-		}
-		if tableDef == nil {
-			return moerr.NewInvalidInputf(ctx.GetContext(), "no such sequence %s", as.TableDef.Name)
-		} else {
-			typ = tableDef.Cols[0].Typ
-		}
-	} else {
-		typ, err = getTypeFromAst(ctx.GetContext(), stmt.Type.Type)
-		if err != nil {
-			return err
-		}
-	}
-
-	for i := range cols {
-		if i == 4 {
-			break
+	for i, name := range Sequence_cols_name {
+		colType := typ
+		switch i {
+		case 4:
+			colType = plan.Type{Id: int32(types.T_int64)}
+		case 5, 6:
+			colType = plan.Type{Id: int32(types.T_bool)}
 		}
 		cols[i] = &plan.ColDef{
-			Name: Sequence_cols_name[i],
-			Alg:  plan.CompressType_Lz4,
-			Typ:  typ,
-			Default: &plan.Default{
-				NullAbility:  true,
-				Expr:         nil,
-				OriginString: "",
-			},
+			Name:    name,
+			Alg:     plan.CompressType_Lz4,
+			Typ:     colType,
+			Primary: i == 4,
+			Default: &plan.Default{NullAbility: true},
 		}
 	}
-	cols[4] = &plan.ColDef{
-		Name: Sequence_cols_name[4],
-		Alg:  plan.CompressType_Lz4,
-		Typ: plan.Type{
-			Id:    int32(types.T_int64),
-			Width: 0,
-			Scale: 0,
-		},
-		Primary: true,
-		Default: &plan.Default{
-			NullAbility:  true,
-			Expr:         nil,
-			OriginString: "",
-		},
-	}
-	as.TableDef.Pkey = &PrimaryKeyDef{
-		Names:       []string{Sequence_cols_name[4]},
-		PkeyColName: Sequence_cols_name[4],
-	}
-	for i := 5; i <= 6; i++ {
-		cols[i] = &plan.ColDef{
-			Name: Sequence_cols_name[i],
-			Alg:  plan.CompressType_Lz4,
-			Typ: plan.Type{
-				Id:    int32(types.T_bool),
-				Width: 0,
-				Scale: 0,
-			},
-			Default: &plan.Default{
-				NullAbility:  true,
-				Expr:         nil,
-				OriginString: "",
-			},
-		}
-	}
-
-	as.TableDef.Cols = cols
-
-	properties := []*plan.Property{
-		{
-			Key:   catalog.SystemRelAttr_Kind,
-			Value: catalog.SystemSequenceRel,
-		},
-		{
-			Key:   catalog.SystemRelAttr_CreateSQL,
-			Value: ctx.GetRootSql(),
-		},
-	}
-
-	as.TableDef.Defs = append(as.TableDef.Defs, &plan.TableDef_DefType{
-		Def: &plan.TableDef_DefType_Properties{
-			Properties: &plan.PropertiesDef{
-				Properties: properties,
-			},
-		},
-	})
-	return nil
-
+	return cols
 }
 
 func buildDropSequence(stmt *tree.DropSequence, ctx CompilerContext) (*Plan, error) {
@@ -672,8 +607,11 @@ func buildAlterSequence(stmt *tree.AlterSequence, ctx CompilerContext) (*Plan, e
 		return nil, moerr.NewInternalError(ctx.GetContext(), "cannot alter sequence in subscription database")
 	}
 
-	err := buildAlterSequenceTableDef(stmt, ctx, alterSequence)
-	if err != nil {
+	var typ tree.ResolvableTypeReference
+	if stmt.Type != nil {
+		typ = stmt.Type.Type
+	}
+	if err := buildSequenceTableDef(ctx, alterSequence.TableDef, typ); err != nil {
 		return nil, err
 	}
 
@@ -709,8 +647,7 @@ func buildCreateSequence(stmt *tree.CreateSequence, ctx CompilerContext) (*Plan,
 		return nil, moerr.NewInternalError(ctx.GetContext(), "cannot create sequence in subscription database")
 	}
 
-	err := buildSequenceTableDef(stmt, ctx, createSequence)
-	if err != nil {
+	if err := buildSequenceTableDef(ctx, createSequence.TableDef, stmt.Type); err != nil {
 		return nil, err
 	}
 
@@ -1032,6 +969,7 @@ func buildCreateTable(
 			stmtLike.IfNotExists = stmt.IfNotExists
 			stmtLike.InheritedEnumSetTypes = tree.InheritedEnumSetTypes(tableDef)
 			stmtLike.InheritedDefaults = tree.InheritedDefaults(tableDef)
+			stmtLike.InheritedGenerated = tableDef.Cols
 			p, err := buildCreateTable(ctx, stmtLike, nil, isPrepareStmt)
 			if err != nil {
 				return nil, err
@@ -1347,7 +1285,10 @@ func buildCreateTable(
 		if catalog.IsHiddenTable(createTable.TableDef.Name) {
 			kind = ""
 		}
-		createSQL := createTableSQLForCatalog(ctx, stmt)
+		createSQL, err := createTableSQLForCatalog(ctx, stmt, createTable)
+		if err != nil {
+			return nil, err
+		}
 		properties := []*plan.Property{
 			{
 				Key:   catalog.SystemRelAttr_Kind,
@@ -1620,7 +1561,10 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 			if isGenerated {
 				// Build generated column expression using the full column list
 				// so that base columns defined later can be referenced (forward reference).
-				generatedCol, err = buildGeneratedExpr(def, colType, allColDefs, ctx.GetProcess())
+				generatedCol, err = inheritGeneratedColumn(ctx.GetContext(), stmt.InheritedGenerated, allColDefs, colName)
+				if err == nil && generatedCol == nil {
+					generatedCol, err = buildGeneratedExpr(def, colType, allColDefs, ctx.GetContext())
+				}
 				if err != nil {
 					return err
 				}
@@ -5095,6 +5039,16 @@ func getForeignKeyData(ctx CompilerContext, dbName string, tableDef *TableDef, d
 			return nil, err
 		}
 		if !enabled {
+			// A cyclic historical clone disables session checks to admit
+			// forward references within the destination database.
+			fkCtx := ctx.GetContext()
+			if parentDbName != dbName &&
+				fkCtx.Value(tree.CloneHistoricalCtxKey{}) == true &&
+				fkCtx.Value(tree.CloneOuterForeignKeyChecksCtxKey{}) == true &&
+				fkCtx.Value(defines.IgnoreForeignKey{}) != true &&
+				fkCtx.Value(defines.DisableFkCheck{}) != true {
+				return nil, moerr.NewNoSuchTable(fkCtx, parentDbName, parentTableName)
+			}
 			fkData.ForwardRefer = true
 			return &fkData, nil
 		}
