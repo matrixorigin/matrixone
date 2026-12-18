@@ -33,7 +33,15 @@ func TestEvictAndReserveClaimsBeforeRelease(t *testing.T) {
 			called = true
 			require.True(t, c.evictor.TryLock(), "removal must run outside the evictor")
 			c.evictor.Unlock()
-			require.False(t, c.Reserve(1, capacity), "a concurrent reservation must not steal the freed bytes")
+			competitor := make(chan bool, 1)
+			go func() {
+				reserved := c.Reserve(1, capacity)
+				if reserved {
+					c.Unreserve(1)
+				}
+				competitor <- reserved
+			}()
+			require.False(t, <-competitor, "a concurrent reservation must not steal the freed bytes")
 		}
 	})
 	v := newValue(1, &misuse)
