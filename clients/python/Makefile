@@ -68,7 +68,7 @@ help: ## Show help information
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | grep -E '^(example)' | sort | awk 'BEGIN {FS = ":.*?## "}; {printf "  $(GREEN)%-20s$(NC) %s\n", $$1, $$2}'
 	@echo ""
 	@echo "$(YELLOW)🏗️  Build & Publish:$(NC)"
-	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | grep -E '^(build|build-release|publish-test|publish|release-check):' | sort | awk 'BEGIN {FS = ":.*?## "}; {printf "  $(GREEN)%-20s$(NC) %s\n", $$1, $$2}'
+	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | grep -E '^(build|build-release|check-build|publish-test|publish|release-check):' | sort | awk 'BEGIN {FS = ":.*?## "}; {printf "  $(GREEN)%-20s$(NC) %s\n", $$1, $$2}'
 	@echo ""
 	@echo "$(YELLOW)📋 Version Management:$(NC)"
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | grep -E '^(version|version-bump):' | sort | awk 'BEGIN {FS = ":.*?## "}; {printf "  $(GREEN)%-20s$(NC) %s\n", $$1, $$2}'
@@ -451,6 +451,10 @@ build: clean ## Build package (wheel + sdist)
 	@echo "$(BLUE)Building package...$(NC)"
 	$(PYTHON) -m build --wheel --sdist --outdir $(BUILD_DIR)
 	@echo "$(GREEN)Package built! Output directory: $(BUILD_DIR)/$(NC)"
+
+.PHONY: check-build
+check-build: ## Validate the built wheel and source distribution without uploading
+	$(PYTHON) -m twine check "$(BUILD_DIR)"/*.whl "$(BUILD_DIR)"/*.tar.gz
 
 .PHONY: build-release
 build-release: clean ## Build release package (with user README)
