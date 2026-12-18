@@ -548,6 +548,9 @@ type QueryBuilder struct {
 	preserveInsertProjection    map[int32]struct{}
 	preserveScanProjection      map[int32]struct{}
 	positionalSinkScans         map[int32]struct{}
+	logicalDeleteSteps          map[uint64][]replaceDeleteSource
+	recursiveUpdateSteps        map[uint64][]recursiveUpdateSource
+	deferredGeneratedFkGuards   []func(replaceTarget *replaceTargetInfo) error
 	// fullTableUpdateLockTargets contains only the exclusive targets admitted for
 	// an unrestricted, single-target UPDATE after complete-keyspace and lock-order
 	// checks. Planner-local metadata lets the final cardinality pass choose table

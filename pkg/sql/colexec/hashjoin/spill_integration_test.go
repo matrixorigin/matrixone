@@ -314,6 +314,11 @@ func TestShuffleJoinFiniteBudgetInitialSpillAndReSpill(t *testing.T) {
 }
 
 func TestShuffleJoinCompressedRowCountAcrossSpilledBuckets(t *testing.T) {
+	t.Run("forced", func(t *testing.T) { testCompressedSpill(t, false) })
+	t.Run("automatic_with_misses", func(t *testing.T) { testCompressedSpill(t, true) })
+}
+
+func testCompressedSpill(t *testing.T, automatic bool) {
 	tc := newTestCase(
 		t, []types.Type{types.T_int32.ToType()}, nil,
 		[][]*plan.Expr{makeKeyExpr(), makeKeyExpr()},
@@ -335,7 +340,11 @@ func TestShuffleJoinCompressedRowCountAcrossSpilledBuckets(t *testing.T) {
 
 	tc.proc.Base.Lim.Size = 8 << 20
 	tc.proc.Base.Lim.SpillSize = 64 << 20
-	const distinctRows = 8192
+	distinctRows := colexec.DefaultBatchSize
+	if automatic {
+		// Exceed the automatic share with several retained and streamed batches.
+		distinctRows *= 17
+	}
 	probeValues := make([]int32, distinctRows)
 	buildValues := make([]int32, distinctRows*2)
 	for i := range probeValues {
@@ -349,14 +358,33 @@ func TestShuffleJoinCompressedRowCountAcrossSpilledBuckets(t *testing.T) {
 	tc.arg.EmitCompressedRowCount = true
 	tc.arg.IsShuffle = true
 	tc.arg.ShuffleIdx = 0
-	tc.arg.SpillThreshold = 50
+	if !automatic {
+		tc.arg.SpillThreshold = 50
+		tc.barg.SpillThreshold = 50
+	}
 	tc.barg.IsShuffle = true
 	tc.barg.ShuffleIdx = 0
-	tc.barg.SpillThreshold = 50
+	tc.barg.LocalSpillKeyFilter = tc.arg.CanPruneSpillMisses()
 	tc.barg.NeedBatches = false
 	tc.barg.RuntimeFilterSpec = &plan.RuntimeFilterSpec{Tag: tc.arg.JoinMapTag + 1100}
-	resetChildrenWithBatch(tc.arg, makeInt32Batch(tc.proc, probeValues))
-	resetHashBuildChildrenWithBatch(tc.barg, makeInt32Batch(tc.proc, buildValues))
+	if automatic {
+		for i := 0; i < len(probeValues); i += 2 {
+			probeValues[i] += int32(distinctRows)
+		}
+		batches := func(input []int32) []*batch.Batch {
+			var ret []*batch.Batch
+			for len(input) > 0 {
+				ret = append(ret, makeInt32Batch(tc.proc, input[:colexec.DefaultBatchSize]))
+				input = input[colexec.DefaultBatchSize:]
+			}
+			return ret
+		}
+		tc.arg.AppendChild(colexec.NewMockOperator().WithBatchs(batches(probeValues)))
+		tc.barg.AppendChild(colexec.NewMockOperator().WithBatchs(batches(buildValues)))
+	} else {
+		resetChildrenWithBatch(tc.arg, makeInt32Batch(tc.proc, probeValues))
+		resetHashBuildChildrenWithBatch(tc.barg, makeInt32Batch(tc.proc, buildValues))
+	}
 
 	spillBefore := promtestutil.ToFloat64(
 		metricv2.HashBuildSpillDepthCounter.WithLabelValues("spill", "1"))
@@ -378,7 +406,13 @@ func TestShuffleJoinCompressedRowCountAcrossSpilledBuckets(t *testing.T) {
 			break
 		}
 	}
-	require.Equal(t, len(buildValues), resultRows)
+	if automatic {
+		require.Equal(t, len(buildValues)/2, resultRows)
+		require.Positive(t, tc.arg.OpAnalyzer.GetOpStats().ExtraStats["JoinSpillProbeMissRows"])
+	} else {
+		require.Equal(t, len(buildValues), resultRows)
+		require.Zero(t, tc.barg.OpAnalyzer.GetOpStats().ExtraStats["HashBuildSpillKeyFilters"])
+	}
 	require.Greater(t, promtestutil.ToFloat64(
 		metricv2.HashBuildSpillDepthCounter.WithLabelValues("spill", "1")), spillBefore)
 }
