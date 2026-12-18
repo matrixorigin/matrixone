@@ -72,6 +72,15 @@ func TestTemporaryTableGCProtectsOriginalConnections(t *testing.T) {
 	peerTable, ok := peerSession.GetTempTable(schema, "live_t")
 	require.True(t, ok)
 	require.NotEqual(t, localTable, peerTable)
+	checkOwner := func(name string, cn embed.ServiceOperator, session *frontend.Session) {
+		t.Helper()
+		service, id, valid := defines.ParseTempTableOwner(schema, name)
+		require.True(t, valid, name)
+		require.Equal(t, cn.ServiceID(), service)
+		require.Equal(t, session.GetUUIDString(), id.String())
+	}
+	checkOwner(localTable, local, localSession)
+	checkOwner(peerTable, peer, peerSession)
 	waitTempGCCommit(t, ctx, peer, local)
 
 	// Leave two committed physical tables behind when their real SQL session
@@ -90,14 +99,7 @@ func TestTemporaryTableGCProtectsOriginalConnections(t *testing.T) {
 	}
 	require.Contains(t, orphanNames[1], "`")
 	require.NoError(t, orphanConn.Close())
-	require.Eventually(t, func() bool {
-		for _, session := range manager.GetAllSessions() {
-			if session.GetUUIDString() == orphanID {
-				return false
-			}
-		}
-		return true
-	}, 10*time.Second, 20*time.Millisecond, "orphan creator must be gone before GC")
+	waitTempGCOwnerGone(t, manager, orphanID)
 
 	before := readTempGCCatalog(t, ctx, local, schema)
 	for _, name := range []string{localTable, peerTable, orphanNames[0], orphanNames[1]} {
@@ -109,6 +111,7 @@ func TestTemporaryTableGCProtectsOriginalConnections(t *testing.T) {
 	for name := range before {
 		if strings.HasPrefix(name, defines.TempTableNamePrefix+strings.ReplaceAll(peerSession.GetUUIDString(), "-", "")+"_") &&
 			strings.Contains(name, catalog.SecondaryIndexTableNamePrefix) {
+			checkOwner(name, peer, peerSession)
 			peerIndexes = append(peerIndexes, name)
 		}
 	}
@@ -204,4 +207,16 @@ func readTempGCCatalog(t *testing.T, ctx context.Context, cn embed.ServiceOperat
 		return true
 	})
 	return out
+}
+
+func waitTempGCOwnerGone(t *testing.T, manager *queryservice.SessionManager, orphanID string) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		for _, session := range manager.GetAllSessions() {
+			if session.GetUUIDString() == orphanID {
+				return false
+			}
+		}
+		return true
+	}, 10*time.Second, 20*time.Millisecond, "orphan creator must be gone before GC")
 }

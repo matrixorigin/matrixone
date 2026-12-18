@@ -151,8 +151,6 @@ type store struct {
 	hakeeperTickerErr   error
 	hakeeperCheckWakeup chan struct{}
 
-	legacyCNSessionsReadbackTerm uint64
-
 	bootstrapCheckDeadline time.Time
 	bootstrapCheckTerm     uint64
 	bootstrapMgr           *bootstrap.Manager

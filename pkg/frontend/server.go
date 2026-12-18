@@ -21,7 +21,6 @@ import (
 	"fmt"
 	"io"
 	"net"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -37,10 +36,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/iscp"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
-	logpb "github.com/matrixorigin/matrixone/pkg/pb/logservice"
-	querypb "github.com/matrixorigin/matrixone/pkg/pb/query"
 	"github.com/matrixorigin/matrixone/pkg/queryservice"
-	queryclient "github.com/matrixorigin/matrixone/pkg/queryservice/client"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
 	"github.com/matrixorigin/matrixone/pkg/util/trace"
@@ -333,22 +329,42 @@ func (rm *RoutineManager) cleanOrphanTempTables() error {
 		return err
 	}
 
-	// Only consider tables already visible before taking the session inventories.
-	// Remove live owners from the candidate set, and use the remainder only after
-	// every possible owner CN has supplied a complete inventory.
-	unowned := make(map[uuid.UUID]struct{}, len(candidates))
-	for _, tbl := range candidates {
-		unowned[tbl.owner] = struct{}{}
+	// Read raw registrations, including draining CNs hidden from routing.
+	// A registered peer owns its whole namespace, even if it cannot answer RPCs.
+	if rm.pu.HAKeeperClient == nil || rm.service == "" {
+		return moerr.NewInvalidStateNoCtx("temporary table GC requires CN membership")
 	}
-	if err := rm.excludeLiveTempTableOwners(ctx, unowned); err != nil {
+	state, err := rm.pu.HAKeeperClient.GetClusterState(ctx)
+	if err != nil {
 		return err
+	}
+	stores := state.CNState.Stores
+	if _, ok := stores[rm.service]; !ok {
+		return moerr.NewInvalidStatef(ctx, "temporary table GC: local CN %q is not registered", rm.service)
+	}
+
+	// Snapshot local sessions after the catalog scan so a concurrent CREATE
+	// cannot appear in the scan before its owner appears in the snapshot.
+	sessions := rm.sessionManager.GetAllSessions()
+	active := make(map[uuid.UUID]struct{}, len(sessions))
+	for _, session := range sessions {
+		id, err := uuid.Parse(session.GetUUIDString())
+		if err != nil || id == uuid.Nil {
+			return moerr.NewInvalidStateNoCtx("temporary table GC: invalid local session ID")
+		}
+		active[id] = struct{}{}
 	}
 
 	for _, tbl := range candidates {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if _, ok := unowned[tbl.owner]; !ok {
+		if _, live := active[tbl.owner]; live {
+			continue
+		}
+		// Registration removal retires a peer's namespace for GC. Untagged
+		// tables predate the shutdown upgrade, so no session can inherit them.
+		if _, registered := stores[tbl.cn]; registered && tbl.cn != rm.service {
 			continue
 		}
 		dropSQL := "drop table if exists " + sqlquote.QualifiedIdent(tbl.db, tbl.name)
@@ -362,146 +378,8 @@ func (rm *RoutineManager) cleanOrphanTempTables() error {
 	return ctx.Err()
 }
 
-func (rm *RoutineManager) excludeLiveTempTableOwners(ctx context.Context, unowned map[uuid.UUID]struct{}) error {
-	keeper := rm.pu.HAKeeperClient
-	if keeper == nil {
-		return moerr.NewInvalidStateNoCtx("temporary table GC requires HAKeeper")
-	}
-	state, err := keeper.GetClusterState(ctx)
-	if err != nil {
-		return errors.Join(err, moerr.NewInternalError(ctx, "temporary table GC: read HAKeeper registrations"))
-	}
-	// Routing and ClusterDetails can hide registered CNs that still have SQL
-	// sessions. Use the raw registrations and supplement them with deletions.
-	stores := state.CNState.Stores
-	if _, ok := stores[rm.service]; !ok {
-		return moerr.NewInvalidStatef(ctx, "temporary table GC: local CN %q is missing from HAKeeper", rm.service)
-	}
-	endpoints := make(map[string]string, len(stores))
-	for id, store := range stores {
-		if id == "" || store.QueryAddress == "" {
-			return moerr.NewInvalidStatef(ctx, "temporary table GC: incomplete registration for CN %q", id)
-		}
-		if other, exists := endpoints[store.QueryAddress]; exists {
-			return moerr.NewInvalidStatef(ctx, "temporary table GC: CNs %q and %q share a query address", other, id)
-		}
-		endpoints[store.QueryAddress] = id
-	}
-
-	details, err := keeper.GetClusterDetails(ctx)
-	if err != nil {
-		return errors.Join(err, moerr.NewInternalError(ctx, "temporary table GC: read HAKeeper cluster details"))
-	}
-	if details.CNDeletionSessionsUnresolved {
-		return moerr.NewInvalidState(ctx, "temporary table GC: departed CN sessions are unresolved")
-	}
-	// ClusterDetails preserves the HAKeeper Raft application order. Walk it
-	// backward so a drain can cover earlier Tracked deletions of the same CN instance.
-	type cnInstance struct {
-		id         string
-		generation uint64
-	}
-	drained := make(map[cnInstance]struct{})
-	for i := len(details.DeletedStores) - 1; i >= 0; i-- {
-		deleted := details.DeletedStores[i]
-		if deleted.StoreType != "CN" {
-			continue
-		}
-		registered, live := stores[deleted.UUID]
-		evidence := deleted.CNDeletionSessionEvidence
-		if deleted.UUID != "" && evidence != nil &&
-			evidence.Generation == 0 && evidence.State == logpb.CNSQLSessionLegacyRetired {
-			continue
-		}
-		if deleted.UUID != "" && evidence != nil && evidence.Generation != 0 {
-			instance := cnInstance{id: deleted.UUID, generation: evidence.Generation}
-			if evidence.State == logpb.CNSQLSessionDrained {
-				drained[instance] = struct{}{}
-				continue
-			}
-			if evidence.State == logpb.CNSQLSessionTracked {
-				if _, covered := drained[instance]; covered ||
-					(live && registered.ViewMetadataAdmissionGeneration == evidence.Generation) {
-					continue
-				}
-			}
-		}
-		return moerr.NewInvalidStatef(ctx, "temporary table GC: deleted CN %q lacks complete SQL session evidence", deleted.UUID)
-	}
-	visible := make(map[string]struct{}, len(details.CNStores))
-	for _, store := range details.CNStores {
-		registered, ok := stores[store.UUID]
-		if _, duplicate := visible[store.UUID]; duplicate || !ok ||
-			registered.QueryAddress != store.QueryAddress || registered.UpTime != store.UpTime ||
-			registered.ViewMetadataAdmissionGeneration != store.ViewMetadataAdmissionGeneration {
-			return moerr.NewInvalidStatef(ctx, "temporary table GC: inconsistent registration for CN %q", store.UUID)
-		}
-		visible[store.UUID] = struct{}{}
-	}
-	for id, store := range stores {
-		if _, ok := visible[id]; !ok &&
-			!(details.ViewMetadataAdmission != nil && !store.ViewMetadataAdmissionReady &&
-				store.ViewMetadataAdmissionGeneration == 0) {
-			return moerr.NewInvalidStatef(ctx, "temporary table GC: CN %q is missing from cluster details", id)
-		}
-	}
-
-	for _, session := range rm.sessionManager.GetAllSessions() {
-		id, err := uuid.Parse(session.GetUUIDString())
-		if err != nil || id == uuid.Nil {
-			return moerr.NewInvalidStateNoCtx("temporary table GC: invalid local session ID")
-		}
-		delete(unowned, id)
-	}
-	for id, store := range stores {
-		if id == rm.service {
-			continue
-		}
-		if err := excludePeerTempTableOwners(ctx, rm.pu.QueryClient, id, store.QueryAddress, unowned); err != nil {
-			return err
-		}
-	}
-	return ctx.Err()
-}
-
-func excludePeerTempTableOwners(
-	ctx context.Context,
-	qc queryclient.QueryClient,
-	cnID, address string,
-	unowned map[uuid.UUID]struct{},
-) error {
-	if qc == nil {
-		return moerr.NewInvalidStateNoCtx("temporary table GC requires the CN query client")
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	req := qc.NewRequest(querypb.CmdMethod_ShowProcessList)
-	req.ShowProcessListRequest = &querypb.ShowProcessListRequest{SysTenant: true}
-	resp, err := qc.SendMessage(ctx, address, req)
-	if resp != nil {
-		defer qc.Release(resp)
-	}
-	if err != nil {
-		return errors.Join(err, moerr.NewInternalErrorf(ctx, "temporary table GC: read sessions on CN %q", cnID))
-	}
-	if resp == nil || resp.CmdMethod != querypb.CmdMethod_ShowProcessList || resp.ShowProcessListResponse == nil {
-		return moerr.NewInvalidStatef(ctx, "temporary table GC: incomplete session inventory from CN %q", cnID)
-	}
-	for _, session := range resp.ShowProcessListResponse.Sessions {
-		if session == nil || (session.NodeID != "" && session.NodeID != cnID) {
-			return moerr.NewInvalidStatef(ctx, "temporary table GC: invalid session inventory from CN %q", cnID)
-		}
-		id, err := uuid.Parse(session.SessionID)
-		if err != nil || id == uuid.Nil {
-			return moerr.NewInvalidStatef(ctx, "temporary table GC: invalid session ID from CN %q", cnID)
-		}
-		delete(unowned, id)
-	}
-	return nil
-}
-
 type tempTableEntry struct {
+	cn    string
 	db    string
 	name  string
 	owner uuid.UUID
@@ -521,16 +399,11 @@ func queryTempTables(ctx context.Context, service string) ([]tempTableEntry, err
 		names := executor.GetStringRows(cols[1])
 		for i, db := range dbs {
 			name := names[i]
-			physical, temporary := strings.CutPrefix(name, defines.TempTableNamePrefix)
-			owner, _, hasSuffix := strings.Cut(physical, "_")
-			if db == "" || !temporary || !hasSuffix || len(owner) != 32 {
+			cn, id, ok := defines.ParseTempTableOwner(db, name)
+			if !ok {
 				continue
 			}
-			id, err := uuid.Parse(owner)
-			if err != nil || id == uuid.Nil {
-				continue
-			}
-			entries = append(entries, tempTableEntry{db: db, name: name, owner: id})
+			entries = append(entries, tempTableEntry{cn: cn, db: db, name: name, owner: id})
 		}
 		return true
 	})

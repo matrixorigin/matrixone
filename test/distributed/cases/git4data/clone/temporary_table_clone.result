@@ -70,10 +70,15 @@ create temporary table temp_txn_rollback clone src;
 select count(*) from temp_txn_rollback;
 ➤ count(*)[-5,64,0]  𝄀
 2
+select count(*) from mo_catalog.mo_tables
+where reldatabase = 'clone_temp_target'
+and relkind = 'temporary_table' and endswith(relname, '_temp_txn_rollback');
+➤ count(*)[-5,64,0]  𝄀
+1
 rollback;
 select count(*) from mo_catalog.mo_tables
 where reldatabase = 'clone_temp_target'
-and relname like '__mo_tmp_%_clone_temp_target_temp_txn_rollback';
+and relkind = 'temporary_table' and endswith(relname, '_temp_txn_rollback');
 ➤ count(*)[-5,64,0]  𝄀
 0
 create temporary table temp_txn_rollback (id int primary key);
@@ -142,7 +147,7 @@ select disable_fault_injection();
 1
 select count(*) from mo_catalog.mo_tables
 where reldatabase = 'clone_temp_target'
-and relname like '__mo_tmp_%_clone_temp_target_temp_failed';
+and relkind = 'temporary_table' and endswith(relname, '_temp_failed');
 ➤ count(*)[-5,64,0]  𝄀
 0
 create temporary table temp_failed (id int primary key);
@@ -274,7 +279,7 @@ drop temporary table temp_cross_account;
 use clone_temp_target;
 select count(*) from mo_catalog.mo_tables
 where reldatabase = 'clone_temp_target'
-and relname like '__mo_tmp_%_clone_temp_target_temp_cross_account';
+and relkind = 'temporary_table' and endswith(relname, '_temp_cross_account');
 ➤ count(*)[-5,64,0]  𝄀
 0
 select * from temp_cross_account;
@@ -293,7 +298,7 @@ alter account clone_temp_disconnect_account suspend;
 alter account clone_temp_disconnect_account open;
 select count(*) from mo_catalog.mo_tables
 where reldatabase = 'clone_temp_disconnect'
-and relname like '__mo_tmp_%_clone_temp_disconnect_temp_disconnect';
+and relkind = 'temporary_table' and endswith(relname, '_temp_disconnect');
 ➤ count(*)[-5,64,0]  𝄀
 0
 drop database clone_temp_disconnect;

@@ -60,41 +60,6 @@ any commits with an unknown outcome have resolved; a network error can leave a
 remote commit pending after its local operation exits. Do not treat an empty
 metadata or job table as proof that remote writes have finished.
 
-## Retire legacy temporary-table owners
-
-4.2 HAKeeper records lack generation and session-drain evidence for CNs.
-Confirm that every old CN process, including partitioned or previously removed
-CNs, has permanently stopped. Disable any automation that could restart the old
-binaries against the upgraded cluster. Once all old HAKeeper replicas have also
-stopped, add the following setting to each upgraded LogService that hosts a
-HAKeeper replica before starting it:
-
-```toml
-[logservice]
-confirm-stopped-legacy-cn-sessions = true
-```
-
-Keep the setting enabled until the elected HAKeeper logs
-`stopped legacy CN session confirmation verified` for the target
-`deployment_id`. The message comes from a linearizable read of the persisted
-confirmation. It can appear on a later checker pass or leader even when the
-original proposal times out. After an interruption, keep the legacy processes
-stopped and restore HAKeeper quorum with the upgraded LogServices. Read the
-current leader's log with the setting still enabled. If the log was lost,
-restart the current leader through the deployment's normal maintenance
-procedure while preserving quorum where applicable. Read the newly elected
-leader's log for the confirmation readback. After observing the message,
-remove the setting.
-
-Legacy registrations still present in HAKeeper must be replaced or expire
-through normal membership handling before a sweep can obtain a complete
-inventory. Until confirmation, leave orphan temporary tables in place.
-Unresolved modern CN generations, evidence-capacity exhaustion, and old CN
-heartbeats after confirmation still block cleanup. Use the complete stopped
-backup for any rollback to 4.2. See the
-[retirement design](../rfcs/20261214_legacy_cn_session_retirement.md) for the
-persisted state and readback contract.
-
 ## Legacy metric CSV preflight
 
 After stopping the 4.2 metric importer and draining the old producers, record

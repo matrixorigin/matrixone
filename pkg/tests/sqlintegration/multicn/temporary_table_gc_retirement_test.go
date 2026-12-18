@@ -19,17 +19,15 @@ import (
 	"testing"
 	"time"
 
-	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/embed"
 	"github.com/matrixorigin/matrixone/pkg/frontend"
 	"github.com/matrixorigin/matrixone/pkg/logservice"
-	logpb "github.com/matrixorigin/matrixone/pkg/pb/logservice"
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
-func TestTemporaryTableGCCleansLocalOrphanAfterGracefulCNRetirement(t *testing.T) {
+func TestTemporaryTableGCReclaimsDepartedCN(t *testing.T) {
 	cluster := startPrivateMultiCNCluster(t, embed.WithPreStart(func(op embed.ServiceOperator) {
 		if op.ServiceType() == metadata.ServiceType_LOG {
 			op.Adjust(func(cfg *embed.ServiceConfig) {
@@ -38,7 +36,7 @@ func TestTemporaryTableGCCleansLocalOrphanAfterGracefulCNRetirement(t *testing.T
 			})
 		}
 	}))
-	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 	defer cancel()
 	survivor, err := cluster.GetCNService(0)
 	require.NoError(t, err)
@@ -53,73 +51,52 @@ func TestTemporaryTableGCCleansLocalOrphanAfterGracefulCNRetirement(t *testing.T
 	state, err := keeper.GetClusterState(ctx)
 	require.NoError(t, err)
 	require.Contains(t, state.CNState.Stores, retiredID)
-	retiredGeneration := state.CNState.Stores[retiredID].ViewMetadataAdmissionGeneration
-	require.NotZero(t, retiredGeneration)
-	require.NoError(t, retired.Close())
-
-	var evidence *logpb.CNDeletionSessionEvidence
-	require.Eventually(t, func() bool {
-		pollCtx, stop := context.WithTimeout(ctx, time.Second)
-		defer stop()
-		details, err := keeper.GetClusterDetails(pollCtx)
-		if err != nil {
-			return false
-		}
-		for _, store := range details.DeletedStores {
-			if store.StoreType == "CN" && store.UUID == retiredID {
-				evidence = store.CNDeletionSessionEvidence
-				return true
-			}
-		}
-		return false
-	}, 25*time.Second, 100*time.Millisecond, "HAKeeper must observe the stopped CN's heartbeat expiry")
-	state, err = keeper.GetClusterState(ctx)
-	require.NoError(t, err)
-	require.Contains(t, state.CNState.Stores, survivorID)
-	require.NotContains(t, state.CNState.Stores, retiredID)
-
-	// Create the orphan on the surviving CN after the peer has shut down.
-	// Drop the session alias before closing to model a missed disconnect cleanup.
+	// Leave a committed table on the departing CN and verify that its
+	// registration protects it even after the creating session has closed.
 	const schema = "temp_gc_retirement"
 	const alias = "orphan_t"
+	// The permanent control must survive every sweep.
 	conn := openTempGCConnection(t, ctx, survivor)
-	// The DROP takes the snapshot lifecycle gate, whose lock binding may
-	// still point to the retired CN after the setup DDL has succeeded.
-	// Establish that the surviving CN can acquire the gate before running GC.
-	require.EventuallyWithT(t, func(c *assert.CollectT) {
-		var feature string
-		err := conn.QueryRowContext(ctx, catalog.SnapshotLifecycleSharedGateSQL).Scan(&feature)
-		if !assert.NoError(c, err) || !assert.Equal(c, catalog.SnapshotLifecycleFeatureCode, feature) {
-			return
-		}
-		_, err = conn.ExecContext(ctx, "create database if not exists "+schema)
-		if assert.NoError(c, err) {
-			_, err = conn.ExecContext(ctx, "create temporary table if not exists "+schema+"."+alias+"(v int)")
-			assert.NoError(c, err)
-		}
-	}, 25*time.Second, 200*time.Millisecond)
-	owner, manager := tempGCOwner(t, ctx, survivor, conn)
+	_, err = conn.ExecContext(ctx, "create database "+schema)
+	require.NoError(t, err)
+	_, err = conn.ExecContext(ctx, "create table "+schema+".control_t(v int)")
+	require.NoError(t, err)
+	waitTempGCCommit(t, ctx, survivor, retired)
+	creator := openTempGCConnection(t, ctx, retired)
+	_, err = creator.ExecContext(ctx, "create temporary table "+schema+"."+alias+"(v int)")
+	require.NoError(t, err)
+	owner, manager := tempGCOwner(t, ctx, retired, creator)
 	ownerID := owner.GetUUIDString()
 	physical, ok := owner.GetTempTable(schema, alias)
 	require.True(t, ok)
 	owner.RemoveTempTable(schema, alias)
-	require.NoError(t, conn.Close())
-	require.Eventually(t, func() bool {
-		for _, session := range manager.GetAllSessions() {
-			if session.GetUUIDString() == ownerID {
-				return false
-			}
-		}
-		return true
-	}, 10*time.Second, 20*time.Millisecond)
-	before := readTempGCCatalog(t, ctx, survivor, schema)
-	require.Contains(t, before, physical)
-	require.Equal(t, "temporary_table", before[physical].kind)
+	require.NoError(t, creator.Close())
+	waitTempGCOwnerGone(t, manager, ownerID)
+	waitTempGCCommit(t, ctx, retired, survivor)
+	require.NoError(t, frontend.RunTempTableGC(survivorID))
+	require.Contains(t, readTempGCCatalog(t, ctx, survivor, schema), physical)
+	require.NoError(t, retired.Close())
 
-	assert.NoError(t, frontend.RunTempTableGC(survivorID))
-	assert.NotContains(t, readTempGCCatalog(t, ctx, survivor, schema), physical,
-		"a gracefully retired peer cannot own a table created later on the surviving CN")
-	require.NotNil(t, evidence)
-	assert.Equal(t, retiredGeneration, evidence.Generation)
-	assert.Equal(t, logpb.CNSQLSessionDrained, evidence.State)
+	require.Eventually(t, func() bool {
+		pollCtx, stop := context.WithTimeout(ctx, time.Second)
+		defer stop()
+		state, err := keeper.GetClusterState(pollCtx)
+		_, registered := state.CNState.Stores[retiredID]
+		_, local := state.CNState.Stores[survivorID]
+		return err == nil && local && !registered
+	}, 25*time.Second, 100*time.Millisecond, "HAKeeper must observe the stopped CN's heartbeat expiry")
+
+	require.Contains(t, readTempGCCatalog(t, ctx, survivor, schema), physical)
+	// A stale catalog or snapshot lock binding can reject DROP after
+	// membership changes. Drive subsequent ticks just as the periodic GC
+	// would, checking committed catalog state after each sweep.
+	for range 6 {
+		require.NoError(t, frontend.RunTempTableGC(survivorID))
+		after := readTempGCCatalog(t, ctx, survivor, schema)
+		require.Contains(t, after, "control_t")
+		if _, exists := after[physical]; !exists {
+			return
+		}
+	}
+	t.Fatalf("temporary table %q still present after CN retirement", physical)
 }

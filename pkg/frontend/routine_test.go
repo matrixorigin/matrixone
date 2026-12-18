@@ -43,10 +43,8 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	mock_frontend "github.com/matrixorigin/matrixone/pkg/frontend/test"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
-	logpb "github.com/matrixorigin/matrixone/pkg/pb/logservice"
 	plan2 "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/query"
-	"github.com/matrixorigin/matrixone/pkg/pb/status"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/pb/txn"
 	"github.com/matrixorigin/matrixone/pkg/perfcounter"
@@ -1617,32 +1615,16 @@ func TestRoutineResetSessionKeepsReplacementRegistered(t *testing.T) {
 	require.Same(t, newSession, registered[0])
 
 	firstReplacement := newSession
-	const collector, ownerCN = "cn-reset-gc-collector", "cn-reset-gc-owner"
+	const collector = "cn-reset-gc"
 	owner := uuid.UUID(firstReplacement.GetUUID())
-	physicalName := defines.GenTempTableName(owner, "db1", "reused")
+	physicalName := defines.GenTempTableNameForCN(collector, owner, "db1", "reused")
 	exec := &stubExecutor{query: func() executor.Result {
 		// The catalog read can still return the old relation at this name.
 		return buildResult([]string{"db1"}, []string{physicalName})
 	}}
 	collectorRM := newTempGCRoutineManager(t, collector, exec)
-	state, details := tempGCInventory(collector, ownerCN)
-	collectorRM.pu.HAKeeperClient = tempGCKeeper{
-		state:   func(context.Context) (logpb.CheckerState, error) { return state, nil },
-		details: func(context.Context) (logpb.ClusterDetails, error) { return details, nil },
-	}
-	collectorRM.pu.QueryClient = tempGCQueryClient{
-		send: func(_ context.Context, addr string, req *query.Request) (*query.Response, error) {
-			require.Equal(t, ownerCN+"-query", addr)
-			require.Equal(t, query.CmdMethod_ShowProcessList, req.CmdMethod)
-			inventory := &query.ShowProcessListResponse{}
-			for _, session := range rm.sessionManager.GetAllSessions() {
-				inventory.Sessions = append(inventory.Sessions,
-					&status.Session{NodeID: ownerCN, SessionID: session.GetUUIDString()})
-			}
-			return &query.Response{CmdMethod: query.CmdMethod_ShowProcessList, ShowProcessListResponse: inventory}, nil
-		},
-		release: func(*query.Response) {},
-	}
+	collectorRM.sessionManager = rm.sessionManager
+	collectorRM.pu.HAKeeperClient = registeredTempGCNodes(collector)
 	swept := false
 	routine.protocol.Store(&holder[MysqlRrWr]{value: resetObservingProtocol{
 		MysqlRrWr: protocol,

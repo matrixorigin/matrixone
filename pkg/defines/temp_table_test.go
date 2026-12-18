@@ -37,3 +37,27 @@ func TestTempTableAliasKeyIsInjectiveForDottedNames(t *testing.T) {
 	assert.NotEqual(t, first, second)
 	assert.Equal(t, first, TempTableAliasKey("x", "y.t"))
 }
+
+func TestParseTempTableOwner(t *testing.T) {
+	sid := uuid.New()
+	const db, service = "db_with_`quotes", "CN_A-1"
+	name := GenTempTableNameForCN(service, sid, db, "cn$ff_x_y")
+	cn, id, ok := ParseTempTableOwner(db, name)
+	assert.True(t, ok)
+	assert.Equal(t, service, cn)
+	assert.Equal(t, sid, id)
+	cn, id, ok = ParseTempTableOwner(db, GenTempTableName(sid, db, "old_table"))
+	assert.True(t, ok)
+	assert.Empty(t, cn)
+	assert.Equal(t, sid, id)
+	for _, invalid := range []string{
+		"ordinary", GenTempTableNameForCN("", sid, db, "t"),
+		GenTempTableNameForCN(service, uuid.Nil, db, "t"),
+		GenTempTableNameForCN(service, sid, "other", "t"),
+		GenTempTableNameForCN(service, sid, db, ""),
+		GenTempTableName(sid, db, "cn$xx_t"),
+	} {
+		_, _, ok := ParseTempTableOwner(db, invalid)
+		assert.False(t, ok, invalid)
+	}
+}

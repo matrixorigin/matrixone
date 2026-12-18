@@ -137,13 +137,16 @@ func (ses *Session) forgetTemporaryTableChildrenLocked(db, alias, physical strin
 // Only a canonical generated root establishes ownership of an inferred child
 // namespace. A legacy root shares its prefix with every table in the database.
 func (ses *Session) temporaryGenerationPrefix(db, alias, physical string) string {
-	base := defines.GenTempTableName(ses.GetSessId(), db, "")
+	base := defines.GenTempTableNameForCN(ses.GetService(), ses.GetSessId(), db, "")
+	if !strings.HasPrefix(physical, base) {
+		base = defines.GenTempTableName(ses.GetSessId(), db, "")
+	}
 	if !strings.HasPrefix(physical, base) || !strings.HasSuffix(physical, "_"+alias) {
 		return ""
 	}
 	generation := strings.TrimSuffix(strings.TrimPrefix(physical, base), "_"+alias)
 	id, err := uuid.Parse(generation)
-	if err != nil || id.String() != generation || physical != defines.GenTempTableName(ses.GetSessId(), db, generation+"_"+alias) {
+	if err != nil || id.String() != generation || physical != base+generation+"_"+alias {
 		return ""
 	}
 	return base + generation + "_"

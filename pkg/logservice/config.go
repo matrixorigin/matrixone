@@ -75,9 +75,6 @@ type Config struct {
 	// CatalogMetadataMaintenance requires the controlled stop of all legacy
 	// HAKeeper executors before enabling; its durable latch cannot be unset.
 	CatalogMetadataMaintenance bool `toml:"catalog-metadata-maintenance"`
-	// ConfirmStoppedLegacyCNSessions applies once after a stopped 4.2 upgrade.
-	// The operator must permanently stop all legacy CNs before enabling it.
-	ConfirmStoppedLegacyCNSessions bool `toml:"confirm-stopped-legacy-cn-sessions"`
 
 	// FS is the underlying virtual FS used by the log service. Leave it as empty
 	// in production.
