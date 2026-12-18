@@ -34,7 +34,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 )
 
-var errIterationNeedsRecovery = errors.New("iscp iteration needs durable recovery")
+var errIterationNeedsRecovery = moerr.NewInternalErrorNoCtx("iscp iteration needs durable recovery")
 
 type iterationLeaseKey struct{}
 
