@@ -268,9 +268,7 @@ func addComparison(column, literal *pb.Expr, op objectio.ExactScanOp, columns []
 func (tableScan *TableScan) prepareReaderFilter(proc *process.Process) {
 	tableScan.ctr.readerFilter.FreeMembership(proc.Mp())
 	tableScan.ctr.membershipPrepared, tableScan.ctr.membershipApplied = false, false
-	if tableScan.ctr.readerFilter != nil && tableScan.ctr.readerFilter.Exact != nil {
-		tableScan.ctr.readerFilter.Exact.Close()
-	}
+	tableScan.closeExactScan()
 	var program *objectio.ExactScanFilter
 	if len(tableScan.RuntimeFilterExprs) == 0 && !tableScan.ctr.padCharToFullLength {
 		program = compileExactScanFilter(tableScan.FilterExprs, tableScan.Types)
@@ -327,4 +325,14 @@ func (tableScan *TableScan) prepareReaderFilter(proc *process.Process) {
 			return tableScan.selectReaderFilter(proc, bat, loaded)
 		}
 	}
+}
+
+// closeExactScan closes the exact program's state, including one parked while
+// a reader membership is live.
+func (tableScan *TableScan) closeExactScan() {
+	if tableScan.ctr.readerFilter != nil {
+		tableScan.ctr.readerFilter.Exact.Close()
+	}
+	tableScan.ctr.parkedExact.Close()
+	tableScan.ctr.parkedExact = nil
 }
