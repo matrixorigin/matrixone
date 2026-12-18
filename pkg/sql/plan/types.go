@@ -355,6 +355,7 @@ type QueryBuilder struct {
 	mysqlCompatible       bool
 	noUnsignedSubtraction bool
 	isForUpdate           bool // if it's a query plan for update
+	inLockingSelect       bool // includes enclosing SELECTs while binding nested queries
 	isRestore             bool
 	isRestoreByTs         bool
 	isSkipResolveTableDef bool
