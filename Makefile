@@ -372,6 +372,7 @@ cgo: cgo-native-thirdparties-internal
 	@(cd cgo; ${MAKE} $(if $(NATIVE_BUILD_JOBS),-j$(NATIVE_BUILD_JOBS)) ${CGO_DEBUG_OPT})
 	@"$(ROOT_DIR)/cgo/mo-stage-native-libs" --file \
 		"$(CGO_DIR)/xcall/$(XCALL_SDK_NAME)" "$(ROOT_DIR)/lib/$(XCALL_SDK_NAME)"
+	@rm -rf "$(ROOT_DIR)/lib/xcall_include" && cp -R "$(CGO_DIR)/xcall/xcall_include" "$(ROOT_DIR)/lib/xcall_include"
 ifeq ($(MO_CL_CUDA),1)
 	@"$(ROOT_DIR)/cgo/mo-stage-native-libs" --file \
 		"$(CGO_DIR)/cuvs/libmocuvs.so" "$(ROOT_DIR)/lib/libmocuvs.so"
@@ -475,6 +476,7 @@ endif
 	@"$(ROOT_DIR)/cgo/mo-stage-native-libs" "$(THIRDPARTIES_INSTALL_DIR)/lib" "$(ROOT_DIR)/lib"
 	@"$(ROOT_DIR)/cgo/mo-stage-native-libs" --file \
 		"$(CGO_DIR)/xcall/$(XCALL_SDK_NAME)" "$(ROOT_DIR)/lib/$(XCALL_SDK_NAME)"
+	@rm -rf "$(ROOT_DIR)/lib/xcall_include" && cp -R "$(CGO_DIR)/xcall/xcall_include" "$(ROOT_DIR)/lib/xcall_include"
 ifeq ($(MO_CL_CUDA),1)
 	@"$(ROOT_DIR)/cgo/mo-stage-native-libs" --file \
 		"$(CGO_DIR)/cuvs/libmocuvs.so" "$(ROOT_DIR)/lib/libmocuvs.so"

@@ -22,6 +22,9 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/udf"
+	jqudf "github.com/matrixorigin/matrixone/pkg/udf/jq"
+	nativeudf "github.com/matrixorigin/matrixone/pkg/udf/native"
+	starlarkudf "github.com/matrixorigin/matrixone/pkg/udf/starlark"
 	"github.com/matrixorigin/matrixone/pkg/udf/udferr"
 	"github.com/matrixorigin/matrixone/pkg/util/json"
 )
@@ -34,21 +37,11 @@ import (
 const multiReturnTypePrefix = "TUPLE("
 
 // ReturnValue is one value of a multi-value function.
-type ReturnValue struct {
-	Name    string  `json:"name,omitempty"`
-	Oid     types.T `json:"oid"`
-	Width   int32   `json:"width,omitempty"`
-	Scale   int32   `json:"scale,omitempty"`
-	Charset uint8   `json:"charset,omitempty"`
-}
+type ReturnValue = udf.ReturnValue
 
 // NewReturnValue is a value of type t, named name (empty when unnamed).
 func NewReturnValue(name string, t types.Type) ReturnValue {
-	return ReturnValue{Name: name, Oid: t.Oid, Width: t.Width, Scale: t.Scale, Charset: t.Charset}
-}
-
-func (v ReturnValue) Type() types.Type {
-	return types.NewWithCharset(v.Oid, v.Width, v.Scale, v.Charset)
+	return udf.NewReturnValue(name, t)
 }
 
 // MultiReturnTypeName is the catalog rettype of a function that returns n
@@ -75,32 +68,6 @@ func MultiReturnCount(retType string) (int, bool) {
 	return n, true
 }
 
-// validateReturnValues checks the values a body declares: none for a
-// single-value function, else at least two, all named or none, names unique.
-func validateReturnValues(values []ReturnValue, supported func(types.T) bool, label string) error {
-	if len(values) == 0 {
-		return nil
-	}
-	if len(values) < 2 {
-		return udferr.Newf("%s function returns %d values; a multi-value function returns at least two", label, len(values))
-	}
-	named := values[0].Name != ""
-	for i, v := range values {
-		if (v.Name != "") != named {
-			return udferr.Newf("%s function must name every returned value or none", label)
-		}
-		for _, earlier := range values[:i] {
-			if named && strings.EqualFold(earlier.Name, v.Name) {
-				return udferr.Newf("%s function names returned value %s twice", label, v.Name)
-			}
-		}
-		if !supported(v.Oid) {
-			return udferr.Newf("%s function cannot return %s", label, v.Type().String())
-		}
-	}
-	return nil
-}
-
 // IsMultiValue reports whether u returns several values per call.
 func (u *Udf) IsMultiValue() bool {
 	_, ok := MultiReturnCount(u.RetType)
@@ -117,13 +84,19 @@ func (u *Udf) ReturnValues() ([]ReturnValue, error) {
 	var values []ReturnValue
 	switch strings.ToLower(u.Language) {
 	case udf.LanguageStarlark:
-		body, err := DecodeStarlarkRoutineBody(u.Body)
+		body, err := starlarkudf.DecodeBody(u.Body)
 		if err != nil {
 			return nil, err
 		}
 		values = body.Returns
 	case udf.LanguageJq:
-		body, err := DecodeJqRoutineBody(u.Body)
+		body, err := jqudf.DecodeBody(u.Body)
+		if err != nil {
+			return nil, err
+		}
+		values = body.Returns
+	case udf.LanguageC, udf.LanguageLib:
+		body, err := nativeudf.DecodeBody(strings.ToLower(u.Language), u.Body)
 		if err != nil {
 			return nil, err
 		}
@@ -180,7 +153,7 @@ const sqlUdfReturnsHeader = "{mo_sql_udf_returns_v1:"
 // EncodeSQLReturnsBody wraps the catalog body of a SQL function with the
 // values it returns.
 func EncodeSQLReturnsBody(body string, values []ReturnValue) (string, error) {
-	if err := validateReturnValues(values, func(types.T) bool { return true }, "SQL"); err != nil {
+	if err := udf.ValidateReturnValues(values, func(types.T) bool { return true }, "SQL"); err != nil {
 		return "", err
 	}
 	encoded, err := json.Marshal(values)
@@ -215,7 +188,7 @@ func DecodeSQLReturns(body string) ([]ReturnValue, error) {
 	if !ok || json.Unmarshal([]byte(encoded), &values) != nil {
 		return nil, udferr.Newf("SQL function body has a malformed list of returned values")
 	}
-	if err := validateReturnValues(values, func(types.T) bool { return true }, "SQL"); err != nil {
+	if err := udf.ValidateReturnValues(values, func(types.T) bool { return true }, "SQL"); err != nil {
 		return nil, err
 	}
 	return values, nil
