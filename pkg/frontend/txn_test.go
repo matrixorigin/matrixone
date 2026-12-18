@@ -1061,6 +1061,7 @@ func TestSessionLockWaitTimeoutPreservesExplicitTxn(t *testing.T) {
 		"SET SESSION innodb_lock_wait_timeout=1, @x=2",
 		"SET GLOBAL innodb_lock_wait_timeout=1",
 		"SET lock_wait_timeout=1, @autocommit=2",
+		"SET @innodb_lock_wait_timeout=1",
 	} {
 		t.Run(sql, func(t *testing.T) {
 			ctrl := gomock.NewController(t)
@@ -1110,7 +1111,6 @@ func TestSessionLockWaitTimeoutPreservesExplicitTxn(t *testing.T) {
 	}
 
 	for _, sql := range []string{
-		"SET @innodb_lock_wait_timeout=1",
 		"SET @@autocommit=1",
 		"SET lock_wait_timeout=1, @@autocommit=1",
 		"SET @@autocommit=1, lock_wait_timeout=1",
