@@ -220,7 +220,16 @@ func TestCDCBeginBusyRetriesOnMO(t *testing.T) {
 				stop()
 				assert.NoError(t, err, stmt)
 			}
-			t.Logf("CDC cleanup took %s", time.Since(start))
+			// This source database belongs to this run only, even after the
+			// task row is gone and can no longer be joined by name.
+			verify, cancelVerify := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancelVerify()
+			var remaining int
+			err = db.QueryRowContext(verify, "SELECT COUNT(*) FROM mo_catalog.mo_cdc_watermark WHERE account_id=0 AND db_name=?", src).Scan(&remaining)
+			if assert.NoError(t, err) {
+				assert.Zero(t, remaining, "CDC watermarks left for %s", src)
+			}
+			t.Logf("CDC drops and verification took %s", time.Since(start))
 		}()
 		exec := func(stmt string) {
 			_, err := db.ExecContext(ctx, stmt)
@@ -235,6 +244,7 @@ func TestCDCBeginBusyRetriesOnMO(t *testing.T) {
 		var attempts atomic.Int32
 		beforeFailure, beforeRetry := make(chan struct{}), make(chan struct{})
 		fail, recoverTarget := make(chan struct{}), make(chan struct{})
+		release := make(chan struct{})
 		proxyPort := startCDCBeginFaultProxy(t, ctx, port, func(ctx context.Context) bool {
 			if armed.Load() {
 				switch attempts.Add(1) {
@@ -243,19 +253,20 @@ func TestCDCBeginBusyRetriesOnMO(t *testing.T) {
 					select {
 					case <-fail:
 						return true
+					case <-release:
 					case <-ctx.Done():
 					}
 				case 2:
 					close(beforeRetry)
 					select {
 					case <-recoverTarget:
+					case <-release:
 					case <-ctx.Done():
 					}
 				}
 			}
 			return false
 		})
-		defer cancel() // Release either protocol barrier before dropping the task.
 		exec(fmt.Sprintf("CREATE CDC %s 'mysql://sys#dump:111@127.0.0.1:%d' 'matrixone' 'mysql://sys#dump:111@127.0.0.1:%d' '%s.t:%s.t' {'Level'='table'}", task, port, proxyPort, src, dst))
 
 		rows := func(ctx context.Context, database string) ([][2]int, error) {
@@ -282,6 +293,35 @@ func TestCDCBeginBusyRetriesOnMO(t *testing.T) {
 				"WHERE t.account_id=0 AND t.task_name=?", src, task).Scan(&watermark, &state)
 			return
 		}
+		// DROP only requests cancellation. A live reader can outlast DROP and
+		// recreate its watermark when it reports the missing source table.
+		// Register after CREATE so partial setup still runs the outer drops.
+		defer func() {
+			close(release) // Unblock either BEGIN without disconnecting the sink.
+			pause, stop := context.WithTimeout(context.Background(), time.Minute)
+			defer stop()
+			if _, err := db.ExecContext(pause, "PAUSE CDC TASK "+task); err != nil {
+				t.Errorf("pause CDC %s: %v", task, err)
+				return
+			}
+			// The executor publishes paused only after draining its readers.
+			for {
+				_, state, err := status(pause)
+				if err != nil || state == cdc.CDCState_Failed {
+					t.Errorf("waiting for CDC %s to pause: state=%q error=%v", task, state, err)
+					return
+				}
+				if state == cdc.CDCState_Paused {
+					return
+				}
+				select {
+				case <-pause.Done():
+					t.Errorf("waiting for CDC %s to pause: state=%q: %v", task, state, pause.Err())
+					return
+				case <-time.After(500 * time.Millisecond):
+				}
+			}
+		}()
 		waitForRows := func(phase string, budget time.Duration, want [][2]int, after types.TS) {
 			t.Helper()
 			wait, stop := context.WithTimeout(ctx, budget)
