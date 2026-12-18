@@ -2,6 +2,7 @@
 # Licensed under the Apache License, Version 2.0.
 
 import importlib.util
+import json
 import pathlib
 import tempfile
 import unittest
@@ -98,11 +99,29 @@ class CompareResultsTest(unittest.TestCase):
         self.assertFalse(MODULE.exact_equal({"zero": -0.0}, {"zero": 0.0}))
 
     def test_expected_difference_document_shape_is_validated(self):
-        with tempfile.NamedTemporaryFile("w", encoding="utf-8") as source:
-            source.write('[]')
-            source.flush()
-            with self.assertRaisesRegex(ValueError, "rules array"):
-                MODULE.load_rules(source.name)
+        with tempfile.TemporaryDirectory() as directory:
+            path = pathlib.Path(directory) / "rules.json"
+            for document in ([], {}, {"rules": None}):
+                with self.subTest(document=document):
+                    path.write_text(json.dumps(document), encoding="utf-8")
+                    with self.assertRaisesRegex(ValueError, "rules array"):
+                        MODULE.load_rules(path)
+            path.write_text('{"rules":[]}', encoding="utf-8")
+            self.assertEqual({}, MODULE.load_rules(path))
+
+    def test_expected_difference_requires_key_array_and_named_rule(self):
+        rule = {"key": ["a", "b", "c"], "column": "source_batch", "expected": "old",
+                "actual": None, "rule": "missing-source-batch"}
+        with tempfile.TemporaryDirectory() as directory:
+            path = pathlib.Path(directory) / "rules.json"
+            for field, value in (("key", "abc"), ("key", {"a": 1, "b": 2, "c": 3}),
+                                 ("key", None), ("key", []), ("column", ["source_batch"]),
+                                 ("rule", True), ("rule", "  ")):
+                with self.subTest(field=field, value=value):
+                    document = {"rules": [{**rule, field: value}]}
+                    path.write_text(json.dumps(document), encoding="utf-8")
+                    with self.assertRaises(ValueError):
+                        MODULE.load_rules(path)
 
 
 if __name__ == "__main__":
