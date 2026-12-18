@@ -23,9 +23,11 @@ import (
 
 	"github.com/golang/mock/gomock"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
 	mock_frontend "github.com/matrixorigin/matrixone/pkg/frontend/test"
 	"github.com/matrixorigin/matrixone/pkg/iscp"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
+	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/query"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
@@ -486,6 +488,43 @@ func TestDrainIndexCdcTaskConsumerNoRunnerExecutorFailsClosed(t *testing.T) {
 	require.ErrorContains(t, DrainIndexCdcTaskConsumer(c, tbldef, "db", "tbl", "idx1"), "cannot confirm ISCP consumer quiescence on CN runner-cn")
 }
 
+type iscpDiscoveryCluster struct {
+	schedulerTestCluster
+	refreshes []bool
+}
+
+func (c *iscpDiscoveryCluster) ForceRefresh(sync bool) {
+	c.refreshes = append(c.refreshes, sync)
+}
+
+func TestISCPQueryAddressRefreshOnlyOnMissingRunner(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	rt := moruntime.ServiceRuntime(proc.GetService())
+	old, exists := rt.GetGlobalVariables(moruntime.ClusterService)
+	cluster := &iscpDiscoveryCluster{}
+	rt.SetGlobalVariables(moruntime.ClusterService, cluster)
+	t.Cleanup(func() {
+		if exists {
+			rt.SetGlobalVariables(moruntime.ClusterService, old)
+		} else {
+			rt.CompareAndDeleteGlobalVariables(moruntime.ClusterService, cluster)
+		}
+	})
+	addr, err := getCNQueryAddress(t.Context(), proc.GetService(), "runner")
+	require.NoError(t, err)
+	require.Empty(t, addr)
+	require.Equal(t, []bool{false}, cluster.refreshes)
+	cluster.cns = []metadata.CNService{{ServiceID: "runner", QueryAddress: "runner:18101"}}
+	addr, err = getCNQueryAddress(t.Context(), proc.GetService(), "runner")
+	require.NoError(t, err)
+	require.Equal(t, "runner:18101", addr)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, err = getCNQueryAddress(ctx, proc.GetService(), "runner")
+	require.ErrorIs(t, err, context.Canceled)
+	require.Len(t, cluster.refreshes, 1)
+}
+
 func TestDrainIndexCdcTaskConsumerRetriesNotReadyWithFreshRunner(t *testing.T) {
 	oldTimeout, oldInterval := iscpDrainReadyTimeout, iscpDrainRetryInterval
 	iscpDrainReadyTimeout, iscpDrainRetryInterval = time.Second, time.Millisecond
@@ -512,6 +551,9 @@ func TestDrainIndexCdcTaskConsumerRetriesNotReadyWithFreshRunner(t *testing.T) {
 		require.True(t, hasDeadline, "runner discovery must use the readiness context")
 		runnerCalls++
 		if runnerCalls == 1 {
+			return "not-published", nil
+		}
+		if runnerCalls == 2 {
 			return "runner-a", nil
 		}
 		return "runner-b", nil
@@ -523,6 +565,9 @@ func TestDrainIndexCdcTaskConsumerRetriesNotReadyWithFreshRunner(t *testing.T) {
 	iscpGetCNQueryAddress = func(ctx context.Context, _ string, runnerCN string) (string, error) {
 		_, hasDeadline := ctx.Deadline()
 		require.True(t, hasDeadline, "address discovery must use the readiness context")
+		if runnerCN == "not-published" {
+			return "", nil
+		}
 		return runnerCN + ":18101", nil
 	}
 	defer func() {
@@ -551,7 +596,7 @@ func TestDrainIndexCdcTaskConsumerRetriesNotReadyWithFreshRunner(t *testing.T) {
 	}
 
 	require.NoError(t, DrainIndexCdcTaskConsumer(c, tbldef, "db", "tbl", "idx1"))
-	require.Equal(t, 3, runnerCalls)
+	require.Equal(t, 4, runnerCalls)
 	require.Equal(t, []string{"runner-a:18101", "runner-b:18101"}, qc.addresses)
 	require.Len(t, qc.requests, 2)
 	require.NotNil(t, commitStart.Func)
@@ -1044,6 +1089,14 @@ func TestDrainIndexCdcTaskConsumerBoundsRunnerDiscovery(t *testing.T) {
 }
 
 func TestDrainIndexCdcTaskConsumerBoundsPersistentNotReady(t *testing.T) {
+	testPersistentNotReady(t, false)
+}
+
+func TestDrainIndexCdcTaskConsumerBoundsMissingAddress(t *testing.T) {
+	testPersistentNotReady(t, true)
+}
+
+func testPersistentNotReady(t *testing.T, missingAddress bool) {
 	proc := testutil.NewProcess(t)
 	synctest.Test(t, func(t *testing.T) {
 		oldTimeout, oldInterval := iscpDrainReadyTimeout, iscpDrainRetryInterval
@@ -1069,6 +1122,9 @@ func TestDrainIndexCdcTaskConsumerBoundsPersistentNotReady(t *testing.T) {
 		iscpGetCNQueryAddress = func(ctx context.Context, _ string, _ string) (string, error) {
 			_, hasDeadline := ctx.Deadline()
 			require.True(t, hasDeadline)
+			if missingAddress {
+				return "", nil
+			}
 			return "runner-cn:18101", nil
 		}
 		defer func() {
@@ -1102,6 +1158,11 @@ func TestDrainIndexCdcTaskConsumerBoundsPersistentNotReady(t *testing.T) {
 		require.ErrorContains(t, err, "ISCP executor on task runner runner-cn did not become ready")
 		require.NoError(t, outerCtx.Err(), "readiness deadline must fire before the statement deadline")
 		require.Positive(t, runnerCalls)
+		if missingAddress {
+			require.Greater(t, runnerCalls, 1)
+			require.Empty(t, qc.requests)
+			return
+		}
 		require.NotEmpty(t, qc.requests)
 		var drainRequests int
 		for _, req := range qc.requests {
