@@ -618,7 +618,7 @@ selftest_external_runner() {
       },
       {
         "name": "official",
-        "command_template": "printf '1 ksa\\ns3://bucket/raw-token/path\\n' # {sql}",
+        "command_env": "ICEBERG_SELFTEST_SQL_CMD",
         "sql": "select 1"
       }
     ]
@@ -639,10 +639,18 @@ selftest_external_runner() {
   }
 ]
 JSON
-  run python3 "${ROOT_DIR}/optools/iceberg_external_runner.py" \
-    --profile selftest \
-    --scenario-file "$scenario_file" \
-    --report-dir "$tmp_dir"
+  local runner=(python3 "${ROOT_DIR}/optools/iceberg_external_runner.py"
+    --profile selftest --scenario-file "$scenario_file")
+  local output
+  # A command without {sql} can return matching rows without receiving the query.
+  local fixed="printf '1 ksa\ns3://bucket/raw-token/path\n'"
+  if output="$(ICEBERG_SELFTEST_SQL_CMD="$fixed" "${runner[@]}" --report-dir "$tmp_dir/invalid" 2>&1)"; then
+    die "external runner accepted a command_env value without {sql}"
+  fi
+  [[ "$output" == *"engine official command_template must contain {sql}"* ]] ||
+    die "external runner did not report the missing SQL placeholder"
+  [[ ! -e "$tmp_dir/invalid" ]] || die "external runner began execution before validating commands"
+  ICEBERG_SELFTEST_SQL_CMD="test {sql} = 'select 1' && $fixed" run "${runner[@]}" --report-dir "$tmp_dir"
   rm -f "$scenario_file"
   local old_expected="${MO_ICEBERG_EXTERNAL_EXPECTED_TESTS:-}"
   export MO_ICEBERG_EXTERNAL_EXPECTED_TESTS="ICE-TEST-124 ICE-TEST-135"

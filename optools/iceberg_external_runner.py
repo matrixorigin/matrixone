@@ -76,8 +76,10 @@ def command_template(engine):
     return template
 
 
-def validate_command_template(engine):
+def validate_command_template(engine, *, resolve):
     template = engine.get("command_template", "")
+    if resolve and not template:
+        template = command_template(engine)
     if template and "{sql}" not in template:
         die(f"engine {engine.get('name', '<unknown>')} command_template must contain {{sql}}")
     if not template and not engine.get("command_env"):
@@ -160,7 +162,7 @@ def fingerprint(rows, mode):
     return hashlib.sha256(payload).hexdigest()
 
 
-def validate_scenarios(scenarios):
+def validate_scenarios(scenarios, *, resolve_commands=False):
     if not isinstance(scenarios, list) or not scenarios:
         die("scenario file must contain a non-empty JSON array")
     seen = set()
@@ -181,7 +183,7 @@ def validate_scenarios(scenarios):
             name = str(engine.get("name", "")).strip()
             if not name:
                 die(f"{case_id} engine requires name")
-            validate_command_template(engine)
+            validate_command_template(engine, resolve=resolve_commands)
             if not engine.get("sql") and not engine.get("actions"):
                 die(f"{case_id} engine {name} requires sql or actions")
             if engine.get("expect_error_contains") and not engine.get("sql"):
@@ -323,7 +325,7 @@ def main():
         scenarios = json.loads(scenario_path.read_text(encoding="utf-8"))
     except Exception as exc:
         die(f"read/parse {scenario_path}: {exc}")
-    validate_scenarios(scenarios)
+    validate_scenarios(scenarios, resolve_commands=not args.validate_only)
     if args.validate_only:
         print(f"[iceberg-external] validated {len(scenarios)} scenarios from {scenario_path}")
         return
