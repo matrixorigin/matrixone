@@ -18,6 +18,7 @@ import (
 	"context"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 )
@@ -81,4 +82,40 @@ func TestEvictAndReserveRollsBack(t *testing.T) {
 			require.Zero(t, misuse.Load())
 		})
 	}
+}
+
+func TestEvictAndReserveOversizedBypassesEvictor(t *testing.T) {
+	const capacity = 8
+	c := newCache(capacity)
+	c.evictor.Lock()
+	defer c.evictor.Unlock()
+
+	result := make(chan bool, 1)
+	go func() {
+		result <- c.EvictAndReserve(context.Background(), capacity+1)
+	}()
+	select {
+	case reserved := <-result:
+		require.False(t, reserved)
+		require.Zero(t, c.Used())
+	case <-time.After(time.Second):
+		t.Fatal("oversized reservation waited for the evictor")
+	}
+}
+
+func TestEvictAndReserveRechecksCapacityUnderEvictor(t *testing.T) {
+	const capacity = 8
+	reads := 0
+	c := newCache(capacity, func(o *Options[int, *value]) {
+		o.Capacity = func() int64 {
+			reads++
+			if reads == 1 {
+				return capacity
+			}
+			return capacity - 1
+		}
+	})
+	reads = 0 // New reads capacity when sizing the sketch.
+	require.False(t, c.EvictAndReserve(context.Background(), capacity))
+	require.Zero(t, c.Used())
 }

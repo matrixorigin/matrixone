@@ -441,13 +441,14 @@ func (m *MemCache) reserveCacheData(ctx context.Context, bytes int) *memoryCache
 
 	want := int64(bytes)
 	for {
-		if !m.cache.Reserve(want, m.cache.Capacity()) {
+		capacity := m.cache.Capacity()
+		if !m.cache.Reserve(want, capacity) {
 			// Idle buffers keep their reservations in Used without being cached.
 			// Release them before evicting live cache entries.
 			if m.releaseIdleCacheData() > 0 {
 				continue
 			}
-			if !m.cache.EvictAndReserve(withoutEventLogger(ctx), want) {
+			if want > capacity || !m.cache.EvictAndReserve(withoutEventLogger(ctx), want) {
 				return nil
 			}
 		}

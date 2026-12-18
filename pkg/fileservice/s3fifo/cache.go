@@ -715,6 +715,10 @@ func (c *Cache[K, V]) EvictAndReserve(ctx context.Context, n int64) (reserved bo
 		}
 	}()
 	for {
+		// An oversized reservation cannot benefit from waiting for eviction.
+		if n > c.capacity() {
+			return false
+		}
 		c.evictor.Lock()
 		capacity := c.capacity()
 		if n > capacity || fscache.PressureEvictionCanceled(ctx) {
