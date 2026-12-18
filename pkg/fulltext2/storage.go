@@ -420,15 +420,15 @@ func readMetadata(sqlproc *sqlexec.SqlProcess, cfg TableConfig, id string) (chec
 	return checksum, filesize, recency, found, nil
 }
 
-// estBytesPerDocHeap approximates the Go-heap cost of loading ONE document's
-// index-level metadata: the docmap slot (pk `any` + docLen) plus the per-doc
-// liveness structures NewIndex builds from it (liveLoc/top map entries + a liveOrd
-// bit). Base posting blocks are mmap'd (reclaimable OS page cache) and are excluded —
-// they cannot OOM-kill the CN. It is deliberately generous so checkBaseLoadBudget
-// fails a doomed load fast rather than letting it crash the node; a modest
-// over-estimate only rejects a borderline load (recoverable via compaction / more
-// memory), never silently OOMs.
-const estBytesPerDocHeap = 256
+// estBytesPerDocLoad approximates the Go-heap peak of loading ONE document's
+// index-level metadata: the docmap tables kept resident plus the transient live-copy
+// map NewIndex builds (about 100 B per document measured over 128 segments). Base
+// posting blocks are mmap'd (reclaimable OS page cache) and are excluded — they
+// cannot OOM-kill the CN. It keeps a margin so checkBaseLoadBudget fails a doomed load
+// fast rather than letting it crash the node; a modest over-estimate only rejects a
+// borderline load (recoverable via compaction / more memory), never silently OOMs.
+// After the load the cache charges the resident tables themselves (residentBytes).
+const estBytesPerDocLoad = 128
 
 // checkBaseLoadBudget fails fast if loading every tag=0 base's per-doc metadata into
 // the Go heap would blow the CN memory budget — the base analogue of
@@ -485,7 +485,7 @@ func baseDocCountAndBytes(sqlproc *sqlexec.SqlProcess, cfg TableConfig) (ndoc in
 
 // checkBaseLoadBudgetFor is the budget decision itself, over an already-counted ndoc.
 func checkBaseLoadBudgetFor(sqlproc *sqlexec.SqlProcess, cfg TableConfig, ndoc int64) error {
-	need := ndoc * estBytesPerDocHeap
+	need := ndoc * estBytesPerDocLoad
 	avail := int64(system.MemoryTotal())*8/10 - int64(system.MemoryGolang())
 	if need > avail {
 		return moerr.NewInternalError(sqlproc.GetContext(), fmt.Sprintf(

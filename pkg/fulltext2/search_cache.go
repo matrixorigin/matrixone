@@ -111,18 +111,17 @@ type Fulltext2Search struct {
 	// Load. A generation with neither serves no docs (see EmptyGeneration).
 	baseSegs int
 	tailSegs int
-
-	// threadsSearch is the fulltext2_threads_search degree of parallelism for the
-	// multi-segment top-k search, set by the reader (SetThreadsSearch) before Load and
-	// baked onto the Index at Load. 0 = use GOMAXPROCS. Perf-only hint.
-	threadsSearch int
 }
 
-// SetThreadsSearch records the per-query search parallelism (fulltext2_threads_search)
-// before Load bakes it onto the Index. Called by the search reader on the handle it
-// hands the cache; a warm cache entry keeps the value from its own cold Load (like the
-// vector plugins' ThreadsSearch), which is safe because it is a perf-only hint.
-func (s *Fulltext2Search) SetThreadsSearch(n int) { s.threadsSearch = n }
+// queryIndex returns a copy of the loaded index that searches with this query's
+// fulltext2_threads_search (rt.NThreads; 0 = GOMAXPROCS). The copy shares the
+// loaded segments.
+func (s *Fulltext2Search) queryIndex(rt vectorindex.RuntimeConfig) *Index {
+	idx := *s.idx
+	idx.threadsSearch = int(rt.NThreads)
+	idx.streamDone = rt.EmitDone
+	return &idx
+}
 
 var _ veccache.VectorIndexSearchIf = (*Fulltext2Search)(nil)
 
@@ -195,7 +194,6 @@ func (s *Fulltext2Search) Load(sqlproc *sqlexec.SqlProcess) error {
 	}
 	segs := append(bases, tails...)
 	s.idx = NewIndex(segs, deletes)
-	s.idx.threadsSearch = s.threadsSearch
 	// Bake the token_filter chain from the index's config so every query path
 	// strips the same tokens (stopwords) the build/CDC paths stripped.
 	filters, ferr := tokenfilter.Build(s.cfg.TokenFilters)
@@ -239,13 +237,14 @@ func (s *Fulltext2Search) EmptyGeneration() bool {
 	return s.loaded && s.baseSegs == 0 && s.tailSegs == 0
 }
 
-// GetIndexSize reports the Go-heap cost of the loaded index, charged with the SAME per-doc
-// model checkBaseLoadBudget uses to admit the load in the first place (estBytesPerDocHeap), so
-// the governor bounds exactly the quantity that gate measured. Base posting blocks are excluded
-// for the same reason they are excluded there: they are views into a shared read-only mmap --
-// reclaimable OS page cache, not heap, and they cannot OOM the CN. Nothing here is device
-// resident, so the device figure is 0.
-// GetIndexSize charges the doc heap PLUS the file this entry maps.
+// GetIndexSize reports the Go-heap cost of the index. Before Load it reports what the load is
+// about to cost, with the same per-doc peak checkBaseLoadBudget admits it by
+// (estBytesPerDocLoad). After Load it charges each segment's resident tables and any
+// in-memory archive it views (residentBytes), plus the liveness bitsets. Base posting blocks
+// are excluded from the heap figure for the same reason they are excluded from the gate: they
+// are views into a read-only mmap -- reclaimable OS page cache, not heap. Nothing here is
+// device resident, so the device figure is 0.
+// GetIndexSize charges the heap PLUS the file this entry maps.
 //
 // The mapping is not shared between cache entries: LoadFromStorage spills to a fresh LOCAL file
 // per load and mmaps it whole, so a second named-snapshot key of the same index maps its own
@@ -255,17 +254,19 @@ func (s *Fulltext2Search) EmptyGeneration() bool {
 func (s *Fulltext2Search) GetIndexSize() (hostBytes, deviceBytes int64) {
 	if !s.loaded || s.idx == nil {
 		// Between Preload and Load: report what Load is about to cost, mapping included.
-		return s.preloadNdoc*estBytesPerDocHeap + max(s.preloadBytes, 0) + max(s.preloadTailBytes, 0), 0
+		return s.preloadNdoc*estBytesPerDocLoad + max(s.preloadBytes, 0) + max(s.preloadTailBytes, 0), 0
 	}
-	var ndoc, mapped int64
+	var host int64
 	for _, seg := range s.idx.segments {
 		if seg == nil {
 			continue
 		}
-		ndoc += seg.N
-		mapped += int64(len(seg.mmapData))
+		host += seg.residentBytes() + int64(len(seg.mmapData))
 	}
-	return ndoc*estBytesPerDocHeap + mapped, 0
+	for _, live := range s.idx.liveOrd {
+		host += 8 * int64(len(live))
+	}
+	return host, 0
 }
 
 // BuildTS returns the greatest source-table commit this loaded generation reflects
@@ -359,17 +360,18 @@ func (s *Fulltext2Search) prepare(proc *sqlexec.SqlProcess, query any, rt vector
 // runTopK dispatches the bounded top-k search (ranked bag-of-words vs positional query).
 // dfCutoff is the per-query high-df term cutoff (fulltext2_search_df_cutoff), applied only
 // on the ranked bag-of-words path.
-func (s *Fulltext2Search) runTopK(q Fulltext2Query, k int, pf *prefilter, dfCutoff float64) ([]Result, error) {
+func (s *Fulltext2Search) runTopK(q Fulltext2Query, k int, pf *prefilter, rt vectorindex.RuntimeConfig) ([]Result, error) {
 	var (
 		res []Result
 		err error
 	)
+	idx := s.queryIndex(rt)
 	if q.JSONProbe {
-		res, err = s.idx.SearchJSONProbe(q.Pattern, q.Algo, k, pf)
+		res, err = idx.SearchJSONProbe(q.Pattern, q.Algo, k, pf)
 	} else if q.BagOfWords {
-		res, err = s.idx.SearchBagOfWords(q.Pattern, s.cfg.Parser, q.Algo, k, pf, dfCutoff)
+		res, err = idx.SearchBagOfWords(q.Pattern, s.cfg.Parser, q.Algo, k, pf, rt.SearchDFCutoff)
 	} else {
-		res, err = s.idx.SearchQuery(q.Pattern, q.Boolean, s.cfg.Parser, q.Algo, k, pf)
+		res, err = idx.SearchQuery(q.Pattern, q.Boolean, s.cfg.Parser, q.Algo, k, pf)
 	}
 	if err != nil || pf == nil || pf.scoreRange == nil {
 		return res, err
@@ -409,13 +411,14 @@ func (s *Fulltext2Search) Search(proc *sqlexec.SqlProcess, query any, rt vectori
 	// values (segment order) through Emit's 3rd arg.
 	if rt.Emit != nil {
 		wantInclude := len(rt.RequestedIncludeColumns) > 0
+		idx := s.queryIndex(rt)
 		var serr error
 		if q.JSONProbe {
-			serr = s.idx.StreamJSONProbe(q.Pattern, q.Algo, pf, wantInclude, rt.Emit)
+			serr = idx.StreamJSONProbe(q.Pattern, q.Algo, pf, wantInclude, rt.Emit)
 		} else if q.BagOfWords {
-			serr = s.idx.StreamBagOfWords(q.Pattern, s.cfg.Parser, q.Algo, pf, wantInclude, rt.Emit, rt.SearchDFCutoff)
+			serr = idx.StreamBagOfWords(q.Pattern, s.cfg.Parser, q.Algo, pf, wantInclude, rt.Emit, rt.SearchDFCutoff)
 		} else {
-			serr = s.idx.StreamQuery(q.Pattern, q.Boolean, s.cfg.Parser, q.Algo, pf, wantInclude, rt.Emit)
+			serr = idx.StreamQuery(q.Pattern, q.Boolean, s.cfg.Parser, q.Algo, pf, wantInclude, rt.Emit)
 		}
 		if serr != nil {
 			return nil, nil, serr
@@ -423,7 +426,7 @@ func (s *Fulltext2Search) Search(proc *sqlexec.SqlProcess, query any, rt vectori
 		return []any{}, []float64{}, nil
 	}
 
-	results, err := s.runTopK(q, k, pf, rt.SearchDFCutoff)
+	results, err := s.runTopK(q, k, pf, rt)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -465,7 +468,7 @@ func (s *Fulltext2Search) SearchInto(proc *sqlexec.SqlProcess, query any, rt vec
 		return nil
 	}
 
-	results, err := s.runTopK(q, k, pf, rt.SearchDFCutoff)
+	results, err := s.runTopK(q, k, pf, rt)
 	if err != nil {
 		return err
 	}

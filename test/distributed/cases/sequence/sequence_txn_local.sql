@@ -193,7 +193,10 @@ insert into csrc values (7), (7);
 -- @regex("Duplicate", true)
 create table cfail (primary key (v)) as select nextval('s') as id, v from csrc;
 show tables like 'cfail';
--- the retry continues past the failed statement's issued values:
+-- the retry continues past the failed statement's issued values. LIMIT 1
+-- bounds output rows, not NEXTVAL evaluation: both source rows are evaluated
+-- before the limit, so the retry issues 5 and 6, retains the row with id 5,
+-- and commits position 6. Default and disabled limit pushdown agree.
 create table cfix (primary key (v)) as select nextval('s') as id, v from csrc where v = 7 limit 1;
 select id, v from cfix order by id;
 select last_seq_num, is_called from s;
@@ -239,18 +242,36 @@ use stl_base;
 drop database stl_shd;
 drop database stl_sh1;
 
--- Supported-path controls: foreground sequence DDL is rejected inside an
--- explicit transaction (transaction-local generations come only from the
--- supported clone/restore routes).
+-- An explicit BEGIN rejects sequence DDL. With autocommit off, ALTER
+-- as the first statement is covered by alter_sequence_cross_session.sql.
 use stl_base;
 begin;
 -- @regex("Only CREATE of DDL is supported in transactions", true)
 create sequence rejected_seq;
 rollback;
+prepare alter_s from 'alter sequence stl_base.s start with 5';
 begin;
--- @regex("unclassified statement appears in uncommitted transaction", true)
+-- @regex("^not supported: ALTER SEQUENCE in an active transaction$", true)
 alter sequence stl_base.s start with 5;
+-- @regex("^not supported: ALTER SEQUENCE in an active transaction$", true)
+execute alter_s;
 rollback;
+deallocate prepare alter_s;
+
+-- The first ALTER opens a transaction. A second ALTER must not replace it.
+-- A competing allocator must surface the lock timeout without consuming a value.
+set autocommit=0;
+alter sequence s increment by 2;
+-- @regex("^not supported: ALTER SEQUENCE in an active transaction$", true)
+alter sequence s increment by 3;
+-- @session:id=1{
+use stl_base;
+set session lock_wait_timeout = 1;
+-- @regex("^Lock wait timeout exceeded; try restarting transaction$", true)
+select nextval('s');
+-- @session}
+rollback;
+set autocommit=1;
 select last_seq_num, is_called from s;
 
 drop database stl_base;

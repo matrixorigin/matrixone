@@ -18,6 +18,9 @@ import (
 	"context"
 	"testing"
 
+	jqudf "github.com/matrixorigin/matrixone/pkg/udf/jq"
+	starlarkudf "github.com/matrixorigin/matrixone/pkg/udf/starlark"
+
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
@@ -39,7 +42,7 @@ func TestMultiValueScriptFunctionBody(t *testing.T) {
 	cf := parseCreateFunction(t, `create function f(a bigint) returns (total bigint, label varchar(20)) language starlark as 'def f(a): return (a, str(a))' handler 'f'`)
 	raw, err := newScriptFunctionBody(ctx, cf, "starlark")
 	require.NoError(t, err)
-	body, err := function.DecodeStarlarkRoutineBody(raw)
+	body, err := starlarkudf.DecodeBody(raw)
 	require.NoError(t, err)
 	require.Equal(t, []function.ReturnValue{
 		{Name: "total", Oid: types.T_int64, Width: 64, Scale: -1},
@@ -49,7 +52,7 @@ func TestMultiValueScriptFunctionBody(t *testing.T) {
 	cf = parseCreateFunction(t, `create function g(a bigint) returns (json, bigint) language jq as '[$a, $a]'`)
 	raw, err = newScriptFunctionBody(ctx, cf, "jq")
 	require.NoError(t, err)
-	jq, err := function.DecodeJqRoutineBody(raw)
+	jq, err := jqudf.DecodeBody(raw)
 	require.NoError(t, err)
 	require.Len(t, jq.Returns, 2)
 

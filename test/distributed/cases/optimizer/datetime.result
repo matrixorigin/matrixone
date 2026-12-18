@@ -64,4 +64,89 @@ id
 3
 4
 5
+set @old_sql_mode_optimizer_datetime = @@sql_mode;
+set @old_optimizer_hints_optimizer_datetime = @@optimizer_hints;
+set session sql_mode = '';
+set session optimizer_hints = '';
+CREATE TABLE zero_date_rewrite(id INT PRIMARY KEY, dt DATETIME, dt6 DATETIME(6));
+INSERT INTO zero_date_rewrite VALUES
+(1,'0000-00-00 00:00:00','0000-00-00 00:00:00.000000'),
+(2,'2024-04-01 00:00:00','2024-04-01 00:00:00.000000'),
+(3,'2024-12-31 23:59:59','2024-12-31 23:59:59.999999'),
+(4,'2025-01-01 00:00:00','2025-01-01 00:00:00.000000'),
+(5,NULL,NULL);
+SELECT id FROM zero_date_rewrite WHERE DATE_FORMAT(dt,'%Y')='0000' ORDER BY id;
+id
+1
+SELECT id FROM zero_date_rewrite WHERE DATE_FORMAT(dt6,'%Y')='0000' ORDER BY id;
+id
+1
+SELECT id FROM zero_date_rewrite WHERE DATE_FORMAT(dt,'%Y-%m-%d')='0000-00-00' ORDER BY id;
+id
+1
+SELECT id FROM zero_date_rewrite WHERE DATE_FORMAT(dt6,'%Y-%m-%d')='0000-00-00' ORDER BY id;
+id
+1
+SELECT id FROM zero_date_rewrite WHERE DATE_FORMAT(dt,'%Y%m%d')='00000000' ORDER BY id;
+id
+1
+SELECT id FROM zero_date_rewrite WHERE DATE_FORMAT(dt6,'%Y%m%d')='00000000' ORDER BY id;
+id
+1
+SELECT id FROM zero_date_rewrite WHERE DATE_FORMAT(dt,'%Y')='2024' ORDER BY id;
+id
+2
+3
+SELECT id FROM zero_date_rewrite WHERE DATE_FORMAT(dt,'%Y-%m-%d')='2024-04-01' ORDER BY id;
+id
+2
+SELECT id FROM zero_date_rewrite WHERE DATE_FORMAT(dt,'%Y%m%d')='20240401' ORDER BY id;
+id
+2
+EXPLAIN SELECT * FROM zero_date_rewrite WHERE DATE_FORMAT(dt,'%Y')='0000';
+QUERY PLAN
+Project
+  ->  Table Scan on d1.zero_date_rewrite
+        Filter Cond: (date_format(zero_date_rewrite.dt, '%Y') = '0000')
+EXPLAIN SELECT * FROM zero_date_rewrite WHERE DATE_FORMAT(dt,'%Y-%m-%d')='0000-00-00';
+QUERY PLAN
+Project
+  ->  Table Scan on d1.zero_date_rewrite
+        Filter Cond: (date_format(zero_date_rewrite.dt, '%Y-%m-%d') = '0000-00-00')
+EXPLAIN SELECT * FROM zero_date_rewrite WHERE DATE_FORMAT(dt,'%Y%m%d')='00000000';
+QUERY PLAN
+Project
+  ->  Table Scan on d1.zero_date_rewrite
+        Filter Cond: (date_format(zero_date_rewrite.dt, '%Y%m%d') = '00000000')
+set session optimizer_hints = 'optimizeDateFormatExpr=1';
+SELECT id FROM zero_date_rewrite WHERE DATE_FORMAT(dt,'%Y')='0000' ORDER BY id;
+id
+1
+SELECT id FROM zero_date_rewrite WHERE DATE_FORMAT(dt6,'%Y')='0000' ORDER BY id;
+id
+1
+SELECT id FROM zero_date_rewrite WHERE DATE_FORMAT(dt,'%Y-%m-%d')='0000-00-00' ORDER BY id;
+id
+1
+SELECT id FROM zero_date_rewrite WHERE DATE_FORMAT(dt6,'%Y-%m-%d')='0000-00-00' ORDER BY id;
+id
+1
+SELECT id FROM zero_date_rewrite WHERE DATE_FORMAT(dt,'%Y%m%d')='00000000' ORDER BY id;
+id
+1
+SELECT id FROM zero_date_rewrite WHERE DATE_FORMAT(dt6,'%Y%m%d')='00000000' ORDER BY id;
+id
+1
+SELECT id FROM zero_date_rewrite WHERE DATE_FORMAT(dt,'%Y')='2024' ORDER BY id;
+id
+2
+3
+SELECT id FROM zero_date_rewrite WHERE DATE_FORMAT(dt,'%Y-%m-%d')='2024-04-01' ORDER BY id;
+id
+2
+SELECT id FROM zero_date_rewrite WHERE DATE_FORMAT(dt,'%Y%m%d')='20240401' ORDER BY id;
+id
+2
+set session optimizer_hints = @old_optimizer_hints_optimizer_datetime;
+set session sql_mode = @old_sql_mode_optimizer_datetime;
 drop database if exists d1;

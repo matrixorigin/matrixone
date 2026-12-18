@@ -90,9 +90,13 @@ func (projection *Projection) EvalProjection(bat *batch.Batch, proc *process.Pro
 		return bat, nil
 	}
 
-	if projection.jsonFrame != nil && !bat.HasSelection() {
-		projection.jsonFrame.Begin(bat)
-		defer projection.jsonFrame.End()
+	if projection.jsonFrame != nil {
+		if bat.HasSelection() {
+			projection.jsonFrame.NewBatch()
+		} else {
+			projection.jsonFrame.Begin(bat)
+			defer projection.jsonFrame.End()
+		}
 	}
 	projection.projectBat.ShuffleIDX = bat.ShuffleIDX
 

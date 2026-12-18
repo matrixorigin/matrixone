@@ -89,7 +89,38 @@ func (ctr *container) orderScratchBytes() uint64 {
 	bytes = addOrderBytes(bytes,
 		multiplyOrderBytes(uint64(cap(ctr.sortScratch.Partitions)), 8))
 	bytes = addOrderBytes(bytes, uint64(cap(ctr.sortScratch.Diffs)))
+	bytes = addOrderBytes(bytes,
+		multiplyOrderBytes(uint64(cap(ctr.sortScratch.RadixKeys)), 8))
+	bytes = addOrderBytes(bytes,
+		multiplyOrderBytes(uint64(cap(ctr.sortScratch.RadixRows)), 4))
 	return bytes
+}
+
+// growRadixScratch reserves the radix scratch the first sort key would use. The scratch is
+// optional: when the account cannot grow for it (capacity or allocator limit), the sort
+// runs the comparator instead, so a sort that fits without it never fails for it.
+func (ctr *container) growRadixScratch(proc *process.Process) error {
+	if ctr.allocationAccount == nil || len(ctr.sortVectors) == 0 || len(ctr.sortTypes) == 0 {
+		return nil
+	}
+	keys, rows := sort.RadixScratchFor(ctr.sortVectors[0], ctr.sortTypes[0], true)
+	if keys == 0 {
+		return nil
+	}
+	var err error
+	ctr.sortScratch.RadixKeys, ctr.sortRadixKeysMP, err = growOrderSliceWithCapacityClass(
+		ctr.sortScratch.RadixKeys, ctr.sortRadixKeysMP, keys, proc, ctr.allocationAccount,
+		ordersites.OrderSortRadixKeys, ctr.recoveryCapacityClass)
+	if err == nil {
+		ctr.sortScratch.RadixRows, ctr.sortRadixRowsMP, err = growOrderSliceWithCapacityClass(
+			ctr.sortScratch.RadixRows, ctr.sortRadixRowsMP, rows, proc, ctr.allocationAccount,
+			ordersites.OrderSortRadixRows, ctr.recoveryCapacityClass)
+	}
+	switch mpool.AllocationFailureReasonOf(err) {
+	case mpool.AllocationFailureCapacity, mpool.AllocationFailureAllocatorLimit:
+		return nil
+	}
+	return err
 }
 
 func (ctr *container) retainedOrderBytes() uint64 {
@@ -407,6 +438,10 @@ func (ctr *container) sortAndSend(proc *process.Process, result *vm.CallResult) 
 			if err != nil {
 				return err
 			}
+		}
+
+		if err = ctr.growRadixScratch(proc); err != nil {
+			return err
 		}
 
 		for i := range ctr.resultOrderList {

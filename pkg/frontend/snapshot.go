@@ -160,6 +160,7 @@ var (
 		icebergsql.TablePublishJobs:     systemCatalogRestoreCopy,
 		icebergsql.TableOrphanFiles:     systemCatalogRestoreCopy,
 		icebergsql.TableMaintenanceJobs: systemCatalogRestoreCopy,
+		catalog.HiveCatalogs:            systemCatalogRestoreCopy,
 		sqlmongodb.TableConnections:     systemCatalogRestoreCopy,
 
 		"mo_sessions":       systemCatalogRestoreSkip,
@@ -295,6 +296,39 @@ var resolvePublicationSnapshotDatabaseID = func(ctx context.Context, ses *Sessio
 	return strconv.ParseUint(db.GetDatabaseId(ctx), 10, 64)
 }
 
+func snapshotTableIdentifiers(ctx context.Context, object tree.ObjectInfo) (string, string, error) {
+	if object.DatabaseName != "" && object.TableName != "" {
+		return string(object.DatabaseName), string(object.TableName), nil
+	}
+	// Keep compatibility with statements constructed before the parser retained
+	// the two components separately.
+	objects := strings.Split(string(object.ObjName), ".")
+	if len(objects) != 2 {
+		return "", "", moerr.NewInternalErrorf(ctx, "invalid table name %s", object.ObjName)
+	}
+	return objects[0], objects[1], nil
+}
+
+// Use the effective account after publication routing. A sys catalog scan
+// can see other accounts' databases with the same name.
+func resolveSnapshotDatabaseID(ctx context.Context, bh BackgroundExec, dbName string) (uint64, error) {
+	sql, err := getSqlForCheckDatabaseByAccount(ctx, dbName)
+	if err != nil {
+		return 0, err
+	}
+	results, err := executeSQLInBackgroundSession(ctx, bh, sql)
+	if err != nil {
+		return 0, err
+	}
+	if !execResultArrayHasData(results) {
+		return 0, moerr.NewInternalErrorf(ctx, "database %s does not exist", dbName)
+	}
+	if len(results) != 1 || results[0].GetRowCount() != 1 {
+		return 0, moerr.NewInternalErrorf(ctx, "ambiguous snapshot database %s", dbName)
+	}
+	return results[0].GetUint64(ctx, 0, 0)
+}
+
 func doCreateSnapshot(ctx context.Context, ses *Session, stmt *tree.CreateSnapShot) (err error) {
 	var snapshotLevel tree.SnapshotLevel
 	var snapshotForAccount string
@@ -357,11 +391,10 @@ func doCreateSnapshot(ctx context.Context, ses *Session, stmt *tree.CreateSnapSh
 		if snapshotLevel == tree.SNAPSHOTLEVELDATABASE {
 			databaseName = string(stmt.Object.ObjName)
 		} else {
-			objects := strings.Split(string(stmt.Object.ObjName), ".")
-			if len(objects) != 2 {
-				return moerr.NewInternalErrorf(ctx, "invalid table name %s", stmt.Object.ObjName)
+			databaseName, tableName, err = snapshotTableIdentifiers(ctx, stmt.Object)
+			if err != nil {
+				return err
 			}
-			databaseName, tableName = objects[0], objects[1]
 		}
 		if !fromPublication && snapshotLevel == tree.SNAPSHOTLEVELTABLE {
 			// Subscription alias form (design §4.1/§4.4): classify N.t. A
@@ -592,37 +625,7 @@ func doCreateSnapshot(ctx context.Context, ses *Session, stmt *tree.CreateSnapSh
 			return moerr.NewInternalError(ctx, fmt.Sprintf("can not create snapshot for system database %s", databaseName))
 		}
 
-		// Original logic for non-publication snapshot
-		getDatabaseIdFunc := func(dbName string) (dbId uint64, rtnErr error) {
-			var erArray []ExecResult
-			sql, rtnErr = getSqlForCheckDatabase(ctx, dbName)
-			if rtnErr != nil {
-				return 0, rtnErr
-			}
-			bh.ClearExecResultSet()
-			rtnErr = bh.Exec(ctx, sql)
-			if rtnErr != nil {
-				return 0, rtnErr
-			}
-
-			erArray, rtnErr = getResultSet(ctx, bh)
-			if rtnErr != nil {
-				return 0, rtnErr
-			}
-
-			if execResultArrayHasData(erArray) {
-				for i := uint64(0); i < erArray[0].GetRowCount(); i++ {
-					dbId, rtnErr = erArray[0].GetUint64(ctx, i, 0)
-					if rtnErr != nil {
-						return 0, rtnErr
-					}
-				}
-			} else {
-				return 0, moerr.NewInternalErrorf(ctx, "database %s does not exist", dbName)
-			}
-			return dbId, rtnErr
-		}
-		objId, err = getDatabaseIdFunc(databaseName)
+		objId, err = resolveSnapshotDatabaseID(ctx, bh, databaseName)
 		if err != nil {
 			return err
 		}
@@ -920,7 +923,12 @@ func shouldInvalidateTimestampSnapshotBindings(
 
 func doRestoreSnapshot(ctx context.Context, ses *Session, stmt *tree.RestoreSnapShot) (stats statistic.StatsArray, err error) {
 	ctx = trackQueryPublicationRestore(ctx)
-	bh := ses.GetBackgroundExec(ctx, &BackgroundExecOption{forcePessimisticRC: true})
+	opts := &BackgroundExecOption{forcePessimisticRC: true}
+	if stmt.Level != tree.RESTORELEVELTABLE {
+		// Publication replay can acquire admission in this restore transaction.
+		opts.txnUnlockWait = publicationTxnUnlockWait
+	}
+	bh := ses.GetBackgroundExec(ctx, opts)
 	bh.SetRestore(true)
 	defer func() {
 		stats = bh.GetExecStatsArray()
@@ -4558,6 +4566,7 @@ func createPubs(
 		return err
 	}
 	principalMaps := make(map[catalogRestoreAccountPair]*catalogRestorePrincipalIdentityMap)
+	var batch publicationReplayBatch
 
 	for _, pubInfo := range pubInfos {
 		targetAccount, ok := targetAccounts[pubInfo.PubAccountName]
@@ -4599,12 +4608,12 @@ func createPubs(
 		// The CREATE statement carries the stable database name. createPublication
 		// resolves it inside the target tenant and persists the current database
 		// ID, so the historical PubInfo.DbId must not be replayed.
-		err = createPublicationFromRestoreInfo(toCtx, bh, pubInfo, snapshotTs, omittedViews)
+		err = createPublicationFromRestoreInfo(toCtx, bh, pubInfo, snapshotTs, omittedViews, &batch)
 		if err != nil {
 			return
 		}
 	}
-	return
+	return batch.write(ctx, bh)
 }
 
 func findSnapshotSubscriptionToRestore(

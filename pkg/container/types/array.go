@@ -114,6 +114,9 @@ func StringToArray[T ArrayElement](str string) ([]T, error) {
 
 func stringToArrayWithContext[T ArrayElement](ctx context.Context, str string) ([]T, error) {
 	input := strings.ReplaceAll(str, " ", "")
+	if strings.HasPrefix(input, "{") {
+		return sparseTextToArray[T](ctx, str, input)
+	}
 
 	if !(strings.HasPrefix(input, "[") && strings.HasSuffix(input, "]")) {
 		return nil, moerr.NewInvalidInputf(parseErrorContext(ctx), "malformed vector input: %s", str)

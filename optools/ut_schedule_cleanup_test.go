@@ -510,21 +510,23 @@ func TestHelperCancellationOwnership(t *testing.T) {
 				case "engine":
 					anchor = "        child_pid=$!\n"
 				case "prebuild":
-					anchor = "            child_pids[package_index]=$!\n"
+					anchor = "            child_pids[entry_index]=$!\n"
 				case "plan":
 					anchor = "    plan_child_pid=$!\n"
 					switch tc.phase {
 					case "build":
 						occurrence = 1
 					case "list":
-						occurrence = 2
+						// The third is the optional build without -race,
+						// which UT_RACE_SCOPE=all (the fixture default) skips.
+						occurrence = 3
 					case "shard", "shards":
 						anchor = "            shard_pids[shard]=$!\n"
 					}
 				}
 				expected := 1
 				if tc.helper == "plan" && tc.phase != "shard" && tc.phase != "shards" {
-					expected = 3
+					expected = 4
 				}
 				if strings.Count(text, anchor) != expected {
 					t.Fatalf("publication anchor %q: count %d", anchor, strings.Count(text, anchor))
@@ -632,7 +634,7 @@ func TestHelperFailedDrainKeepsParentOwnership(t *testing.T) {
 				transform := func(text string) string {
 					anchor, hook := "        child_pid=$!\n", "        ut_test_publication \"$!\" \"$*\"\n"
 					if helper == "prebuild" {
-						anchor = "            child_pids[package_index]=$!\n"
+						anchor = "            child_pids[entry_index]=$!\n"
 						hook = "            ut_test_publication \"$!\" ''\n"
 					}
 					if helper == "inventory" {

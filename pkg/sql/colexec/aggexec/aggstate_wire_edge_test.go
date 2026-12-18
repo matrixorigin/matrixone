@@ -293,8 +293,6 @@ func TestAccountedAggregateWireWriterFailuresAndPolicyEdges(t *testing.T) {
 
 	var stable bytes.Buffer
 	require.NoError(t, exec.SaveIntermediateResult(2, [][]uint8{{1, 1}}, &stable))
-	var chunk bytes.Buffer
-	require.NoError(t, exec.SaveIntermediateResultOfChunk(0, &chunk))
 	var spill bytes.Buffer
 	require.NoError(t, exec.SaveSpillIntermediateRows(0, []int64{0, 1}, &spill))
 	baseline := account.Snapshot().Used
@@ -306,9 +304,6 @@ func TestAccountedAggregateWireWriterFailuresAndPolicyEdges(t *testing.T) {
 	}{
 		{name: "stable", payload: stable.Bytes(), write: func(w io.Writer) error {
 			return exec.SaveIntermediateResult(2, [][]uint8{{1, 1}}, w)
-		}},
-		{name: "chunk", payload: chunk.Bytes(), write: func(w io.Writer) error {
-			return exec.SaveIntermediateResultOfChunk(0, w)
 		}},
 		{name: "spill", payload: spill.Bytes(), write: func(w io.Writer) error {
 			return exec.SaveSpillIntermediateRows(0, []int64{0, 1}, w)
@@ -326,8 +321,11 @@ func TestAccountedAggregateWireWriterFailuresAndPolicyEdges(t *testing.T) {
 
 	require.NoError(t, exec.SaveIntermediateResult(1, [][]uint8{{1, 1}}, io.Discard))
 	require.Error(t, exec.SaveIntermediateResult(1, [][]uint8{{1}, {1}}, io.Discard))
-	require.Error(t, exec.SaveIntermediateResultOfChunk(-1, io.Discard))
-	require.Error(t, exec.SaveIntermediateResultOfChunk(2, io.Discard))
+	for _, chunk := range []int{-1, 2} {
+		vecs := newPartialVecs(exec, mp)
+		require.Error(t, exec.PartialColumns(chunk, vecs, mp))
+		freeVecs(vecs, mp)
+	}
 	require.Error(t, exec.SaveSpillIntermediateRows(-1, []int64{0}, io.Discard))
 	require.Error(t, exec.SaveSpillIntermediateRows(0, []int64{0, 1, 2}, io.Discard))
 	require.Error(t, exec.UnmarshalFromReader(nil, mp))

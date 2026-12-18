@@ -1165,10 +1165,12 @@ func (d *DiskCache) publishDir(ctx context.Context, diskPath, tmp string, files 
 		return false, err
 	}
 
-	for _, f := range files {
+	staged := make([]os.FileInfo, len(files))
+	for i, f := range files {
 		if err := d.syncPath(filepath.Join(tmp, f.Name)); err != nil {
 			return false, err
 		}
+		staged[i] = stagedFile(filepath.Join(tmp, f.Name))
 	}
 	if err := syncDir(tmp); err != nil {
 		return false, err
@@ -1217,6 +1219,9 @@ func (d *DiskCache) publishDir(ctx context.Context, diskPath, tmp string, files 
 		}
 		return false, err
 	}
+	for i, f := range files {
+		fadviseDontNeedPublished(filepath.Join(diskPath, f.Name), staged[i], 0, 0)
+	}
 
 	// An entry whose fence a delete tripped is removed, not indexed.
 	if !d.ranges.unstale(diskPath, fc) {
@@ -1244,11 +1249,7 @@ func (d *DiskCache) syncPath(path string) error {
 		return err
 	}
 	defer f.Close()
-	if err := d.fileSync(f); err != nil {
-		return err
-	}
-	fadviseDontNeed(f, 0, 0)
-	return nil
+	return d.fileSync(f)
 }
 
 func (d *DiskCache) createCacheTempDir(dir string) (string, error) {
@@ -1660,6 +1661,30 @@ func IndexObjectCache(fs FileService) (*IndexFileCache, FileService) {
 func (s *S3FS) cachesIndexObjects() bool {
 	// Index objects enter the index-file cache through the disk cache's download.
 	return s.indexFileCache != nil && s.diskCache != nil
+}
+
+// SharedMemoryCacheCapacity returns the current SHARED memory cache budget
+// in bytes, or zero if it is unavailable. Occupancy includes reusable data
+// and must not be subtracted from the budget.
+func SharedMemoryCacheCapacity(fs FileService) int64 {
+	if fs == nil {
+		return 0
+	}
+	shared, err := Get[FileService](fs, defines.SharedFileServiceName)
+	if err != nil {
+		return 0
+	}
+	var mem *MemCache
+	switch s := shared.(type) {
+	case *LocalFS:
+		mem = s.memCache
+	case *S3FS:
+		mem = s.memCache
+	}
+	if mem == nil {
+		return 0
+	}
+	return mem.cache.Capacity()
 }
 
 // PreferDiskForIndexObjects reports whether an estimated local working set

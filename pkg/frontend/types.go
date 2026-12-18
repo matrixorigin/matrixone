@@ -795,6 +795,7 @@ func execResultArrayHasData(arr []ExecResult) bool {
 type BackgroundExecOption struct {
 	fromRealUser                   bool
 	forcePessimisticRC             bool
+	txnUnlockWait                  time.Duration
 	cloneSnapshotUsesBackgroundTxn bool
 	// cancelTxnCreateWithRequest is reserved for short-lived background
 	// transactions whose request context owns a blocked TxnClient.New call.
@@ -1233,6 +1234,10 @@ type ExecCtx struct {
 	// implicitCommitBefore is the generation-level policy for a top-level
 	// implicit-commit statement. It is copied into txnOpt after admission.
 	implicitCommitBefore bool
+	// txnUnlockWait is the generation-level bounded unlock wait copied into
+	// txnOpt by executeStmtWithWorkspace. Zero preserves ordinary unbounded
+	// unlock behavior.
+	txnUnlockWait time.Duration
 	//isLastStmt : true denotes the last statement in the query
 	isLastStmt bool
 	// singleStatementQuery is true only for a raw COM_QUERY containing one
@@ -1292,6 +1297,7 @@ func (execCtx *ExecCtx) beginStatementGeneration(input *UserInput) {
 	execCtx.effectiveTxnDefaultDatabase = ""
 	execCtx.effectiveTxnStatement = nil
 	execCtx.implicitCommitBefore = false
+	execCtx.txnUnlockWait = 0
 	if input != nil {
 		execCtx.effectiveTxnDefaultDatabase = input.preparedDefaultDatabase
 	}
@@ -1357,6 +1363,7 @@ func (execCtx *ExecCtx) Close() {
 	execCtx.effectiveTxnDefaultDatabase = ""
 	execCtx.effectiveTxnStatement = nil
 	execCtx.implicitCommitBefore = false
+	execCtx.txnUnlockWait = 0
 	execCtx.singleStatementQuery = false
 	execCtx.clearDiagnosticCountsSnapshot()
 	execCtx.tenant = ""

@@ -353,6 +353,41 @@ func TestQCloudSDKWriteRetriesHTTPEOF(t *testing.T) {
 	}
 }
 
+func TestQCloudSDKUploadPartRetriesHTTPEOF(t *testing.T) {
+	payload := []byte("complete-part")
+	var attempts atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		query := r.URL.Query()
+		body, err := io.ReadAll(r.Body)
+		if err != nil || r.Method != http.MethodPut || r.URL.Path != "/object" ||
+			query.Get("uploadId") != "upload-1" || query.Get("partNumber") != "1" ||
+			!bytes.Equal(body, payload) {
+			t.Errorf("unexpected part: %s %s body=%q err=%v", r.Method, r.URL, body, err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		if attempts.Add(1) == 1 {
+			// Lose the response after the entire part has been consumed.
+			conn, _, err := w.(http.Hijacker).Hijack()
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			_ = conn.Close()
+			return
+		}
+		w.Header().Set("ETag", `"part-etag"`)
+	}))
+	t.Cleanup(server.Close)
+	sdk := newTestCOSClient(t, server)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	etag, err := sdk.uploadPart(ctx, "object", "upload-1", 1, bytes.NewReader(payload), int64(len(payload)))
+	require.NoError(t, err)
+	require.Equal(t, int32(2), attempts.Load())
+	require.Equal(t, `"part-etag"`, etag)
+}
+
 func TestQCloudPutRetryableError(t *testing.T) {
 	httpEOF := &url.Error{Op: "Put", URL: "http://cos.local/object", Err: io.EOF}
 	require.False(t, IsRetryableError(httpEOF), "the shared retry policy must remain unchanged")

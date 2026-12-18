@@ -32,6 +32,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/udf"
+	nativeudf "github.com/matrixorigin/matrixone/pkg/udf/native"
 	pythonudf "github.com/matrixorigin/matrixone/pkg/udf/python"
 	"github.com/matrixorigin/matrixone/pkg/udf/udferr"
 	"github.com/matrixorigin/matrixone/pkg/util/errutil"
@@ -79,6 +80,10 @@ type Udf struct {
 	// SQLReturns is the values of a multi-value SQL function, read from its
 	// catalog body by SetCatalogBody.
 	SQLReturns []ReturnValue `json:"-"`
+	// NativeReturnType is the declared return type of a single-value C or
+	// LIB function, in full, read from its catalog body by SetCatalogBody:
+	// the catalog's return type names it without its width.
+	NativeReturnType *types.Type `json:"-"`
 }
 
 // SetCatalogBody sets the executable body of u from its catalog form raw,
@@ -91,6 +96,16 @@ func (u *Udf) SetCatalogBody(raw string) error {
 			return err
 		}
 		u.SQLReturns = values
+	}
+	u.NativeReturnType = nil
+	if u.Language == udf.LanguageC || u.Language == udf.LanguageLib {
+		body, err := nativeudf.DecodeBody(u.Language, raw)
+		if err != nil {
+			return err
+		}
+		if typ, ok := body.ReturnType(); ok {
+			u.NativeReturnType = &typ
+		}
 	}
 	u.Body, u.LegacyPower, u.RadixMagnitude = DecodeUdfCatalogBodyWithRadix(u.Language, raw)
 	return nil
@@ -536,7 +551,7 @@ func (body PythonRoutineBody) Validate() error {
 		}
 	}
 	if body.ReturnTypes != nil {
-		if err := validateReturnValues(body.ReturnValues(), func(types.T) bool { return true }, "Python"); err != nil {
+		if err := udf.ValidateReturnValues(body.ReturnValues(), func(types.T) bool { return true }, "Python"); err != nil {
 			return err
 		}
 		if body.ReturnNames != nil && body.ReturnNames[0] == "" {
@@ -635,10 +650,10 @@ func (u *Udf) GetRoutineCall() (*plan.RoutineCall, error) {
 }
 
 // getInProcessRoutineCall builds the common catalog envelope for a current
-// SQL, Starlark or jq revision. The binder expands a SQL body and turns a
-// script call into a built-in call, but the exact revision and integrity
-// key are retained in the plan dependency so replace/drop cannot silently
-// reuse the old definition.
+// SQL, Starlark or jq revision. The binder expands a SQL body; a script call
+// runs the body this record carries. The exact revision and integrity key are
+// retained in the plan dependency so replace/drop cannot silently reuse the
+// old definition.
 func (u *Udf) getInProcessRoutineCall() (*plan.RoutineCall, error) {
 	schemaVersion, _ := udf.InProcessDefinitionSchemaVersion(u.Language)
 	if u.FunctionID <= 0 || u.DatabaseID == 0 || u.Revision == 0 || u.NamespaceVersion == 0 {
@@ -653,6 +668,10 @@ func (u *Udf) getInProcessRoutineCall() (*plan.RoutineCall, error) {
 		arguments[index] = type2PlanType(typ)
 	}
 	returnType := type2PlanType(u.GetRetType())
+	var scriptBody string
+	if IsScriptLanguage(u.Language) {
+		scriptBody = u.Body
+	}
 	volatility := u.Volatility
 	if volatility == "" {
 		volatility = "VOLATILE"
@@ -679,11 +698,13 @@ func (u *Udf) getInProcessRoutineCall() (*plan.RoutineCall, error) {
 		MayError:      true,
 		SecurityMode:  "DEFINER",
 		Leakproof:     false,
-		// Script languages carry their fingerprint in the same in-process
-		// implementation record; Language tells them apart.
+		// Script languages carry their fingerprint, and the body the call
+		// runs, in the same in-process implementation record; Language tells
+		// them apart.
 		Implementation: &plan.RoutineCall_Sql{Sql: &plan.SqlRoutineImplementation{
 			DefinitionFingerprint:           []byte(u.DefinitionFingerprint),
 			SemanticDefinitionSchemaVersion: int32(u.SemanticDefinitionSchemaVersion),
+			Body:                            scriptBody,
 		}},
 	}, nil
 }
@@ -721,11 +742,24 @@ func (u *Udf) GetRetType() types.Type {
 	}
 	if u.Language == udf.LanguagePython {
 		if u.PythonReturnType == nil {
-			return types.Types[u.RetType].ToType()
+			return UdfTypeID(u.RetType).ToType()
 		}
 		return u.PythonReturnType.Type()
 	}
-	return types.Types[u.RetType].ToType()
+	if u.NativeReturnType != nil {
+		return *u.NativeReturnType
+	}
+	return UdfTypeID(u.RetType).ToType()
+}
+
+// UdfTypeID is the type of a catalog argument or return type name. The
+// catalog names a vector type by its SQL name, vecf32 for one, which
+// types.Types does not hold.
+func UdfTypeID(name string) types.T {
+	if t, ok := types.ArrayTypeBySQLName(name); ok {
+		return t
+	}
+	return types.Types[name]
 }
 
 // isInProcess reports whether the routine runs in the CN under the

@@ -65,8 +65,11 @@ func TestBitmapAggregate(t *testing.T) {
 			require.ErrorContains(t, err, "syntax error")
 		}
 	}
-	_, err := ParseOne(t.Context(), "select unrelated_fn(v) over () from t", 1)
-	require.ErrorContains(t, err, "syntax error")
+	// Any call parses with OVER, for a user-defined aggregate; the binder
+	// refuses it on a function that is not a window function.
+	stmt, err := ParseOne(t.Context(), "select unrelated_fn(v) over () from t", 1)
+	require.NoError(t, err)
+	stmt.Free()
 }
 
 func TestBitmapAggregateNamesInIDPositions(t *testing.T) {

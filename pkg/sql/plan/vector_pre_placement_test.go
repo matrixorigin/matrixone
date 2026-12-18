@@ -82,12 +82,46 @@ func TestRequiredIVFPlacementProvesPrimaryKeyAndCompleteTree(t *testing.T) {
 }
 
 func TestRequiredIVFPlacementOuterPKFilter(t *testing.T) {
+	cover := func(q *pb.Query) {
+		n := q.Nodes[0]
+		n.ParentObjRef = n.ObjRef
+		n.ObjRef = &pb.ObjectRef{Obj: 11, Db: 1, ObjName: "idx_table"}
+		n.IndexScanInfo = pb.IndexScanInfo{IsIndexScan: true, IndexName: "idx", IndexTableName: "idx_table"}
+		n.TableDef.Indexes = []*pb.IndexDef{{IndexName: "idx", IndexTableName: "idx_table", TableExist: true, IndexAlgo: "btree"}}
+		n.TableDef = &pb.TableDef{Cols: []*pb.ColDef{
+			{Name: catalog.IndexTablePrimaryColName, Typ: n.TableDef.Cols[0].Typ},
+			{Name: catalog.IndexTableIndexColName, Typ: n.TableDef.Cols[1].Typ},
+		}}
+		n.RuntimeFilterProbeList[0].NotOnPk = true
+		q.Nodes[4].RuntimeFilterBuildList[0].NotOnPk = true
+	}
 	for _, tc := range []struct {
 		name   string
 		mutate func(*pb.Query)
 		want   bool
 	}{
 		{"versioned", func(q *pb.Query) {}, true},
+		{"covered source PK", cover, true},
+		{"covered unrelated column", func(q *pb.Query) {
+			cover(q)
+			q.Nodes[0].RuntimeFilterProbeList[0].Expr.GetCol().ColPos = 1
+		}, false},
+		{"covered mismatched endpoints", func(q *pb.Query) {
+			cover(q)
+			q.Nodes[4].RuntimeFilterBuildList[0].NotOnPk = false
+		}, false},
+		{"covered prefix", func(q *pb.Query) {
+			cover(q)
+			q.Nodes[0].RuntimeFilterProbeList[0].MatchPrefix = true
+		}, false},
+		{"foreign covering index", func(q *pb.Query) {
+			cover(q)
+			q.Nodes[0].ParentObjRef = &pb.ObjectRef{Obj: 12, Db: 1}
+		}, false},
+		{"non-PK on source table", func(q *pb.Query) {
+			q.Nodes[0].RuntimeFilterProbeList[0].NotOnPk = true
+			q.Nodes[4].RuntimeFilterBuildList[0].NotOnPk = true
+		}, false},
 		{"legacy", func(q *pb.Query) { b := q.Nodes[4].RuntimeFilterBuildList[0]; b.Expr, b.BuildExpr = b.BuildExpr, nil }, true},
 		{"legacy dual expression", func(q *pb.Query) { b := q.Nodes[4].RuntimeFilterBuildList[0]; b.Expr = DeepCopyExpr(b.BuildExpr) }, true},
 		{"pruned PK ordinal", func(q *pb.Query) {
@@ -138,8 +172,10 @@ func TestRequiredIVFPlacementOuterPKFilter(t *testing.T) {
 			q.Nodes[4].RuntimeFilterBuildList = []*pb.RuntimeFilterSpec{{Tag: 13, BuildExpr: &pb.Expr{Typ: typ, Expr: &pb.Expr_Col{Col: &pb.ColRef{RelPos: -1, ColPos: 0}}}}}
 			q.Nodes[0].RuntimeFilterProbeList = []*pb.RuntimeFilterSpec{{Tag: 13, Expr: &pb.Expr{Typ: typ, Expr: &pb.Expr_Col{Col: &pb.ColRef{RelPos: 0, ColPos: 0}}}}}
 			tc.mutate(q)
-			_, _, _, eligible := RequiredIVFPlacement(q)
+			_, covered, _, eligible := RequiredIVFPlacement(q)
+			require.Equal(t, tc.name == "covered source PK", covered)
 			require.Equal(t, tc.want, eligible)
+			require.Equal(t, tc.want, GetExecType(q, false, false) == ExecTypeAP_MULTICN)
 		})
 	}
 }

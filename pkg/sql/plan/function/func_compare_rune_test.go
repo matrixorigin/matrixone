@@ -18,12 +18,73 @@ import (
 	"math/rand"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/require"
 )
+
+func TestDictComparisonWithoutFlatten(t *testing.T) {
+	const n = 8192
+	for _, tc := range []struct {
+		name string
+		typ  types.Type
+		fn   executeLogicOfOverload
+	}{
+		{"rune", types.T_rune1.ToType(), equalFn},
+		{"prefix", types.T_varchar.ToType(), PrefixEq},
+	} {
+		for _, nullable := range []bool{false, true} {
+			t.Run(tc.name, func(t *testing.T) {
+				proc := testutil.NewProcess(t)
+				mp := proc.Mp()
+				src := vector.NewVec(tc.typ, mp)
+				defer src.Free(mp)
+				for i := 0; i < n; i++ {
+					null := nullable && i%11 == 3
+					if tc.typ.Oid == types.T_rune1 {
+						require.NoError(t, vector.AppendFixed(src, types.Rune1{'a' + rune(i%7)}, null, mp))
+					} else {
+						require.NoError(t, vector.AppendBytes(src, []byte{"abcdefg"[i%7]}, null, mp))
+					}
+				}
+				encoded := vector.NewVec(tc.typ, mp)
+				defer encoded.Free(mp)
+				ok, err := vector.EncodeDict(encoded, src, mp)
+				require.NoError(t, err)
+				require.True(t, ok)
+				bs, err := encoded.MarshalBinary()
+				require.NoError(t, err)
+				var borrowed vector.Vector
+				require.NoError(t, borrowed.UnmarshalBinary(bs))
+				reg, err := mpool.NewAllocationAccountRegistry(1, 64)
+				require.NoError(t, err)
+				acct, err := reg.Open(16 << 10)
+				require.NoError(t, err)
+				q, err := mp.WithAccount(acct, mpool.AllocationOwnerSelection, 1, mpool.AllocationCapacityClassDefault)
+				require.NoError(t, err)
+				borrowed.ChargeFlattenTo(q)
+				constant := constOf(t, proc, src, n)
+				defer constant.Free(mp)
+				check := func(fn executeLogicOfOverload, a, b, x, y *vector.Vector) {
+					require.Equal(t, evalBool(t, proc, fn, []*vector.Vector{a, b}, n), evalBool(t, proc, fn, []*vector.Vector{x, y}, n))
+					require.True(t, borrowed.IsDict())
+				}
+				check(tc.fn, src, constant, &borrowed, constant)
+				if tc.typ.Oid == types.T_rune1 {
+					check(equalFn, constant, src, constant, &borrowed)
+					check(lessThanFn, src, src, src, &borrowed)
+					check(equalFn, src, src, &borrowed, encoded)
+				}
+				acct.Seal()
+				_, err = reg.Finalize(acct)
+				require.NoError(t, err)
+			})
+		}
+	}
+}
 
 // randomRuneStrings returns n values of at most x code points, about one in
 // seven NULL, from a small alphabet with spaces and multi-byte code points

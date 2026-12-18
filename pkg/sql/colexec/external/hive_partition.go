@@ -90,9 +90,11 @@ type PartitionPruneExpr interface {
 }
 
 type PartitionAtom struct {
-	ColName string
-	Op      PartitionOp
-	Values  []string
+	// Bound SQL text/date comparisons. Unbound hints retain their conservative semantics.
+	typedMatch func(string, tree.HivePartColType) MatchResult
+	ColName    string
+	Op         PartitionOp
+	Values     []string
 }
 
 type PartitionAnd struct {
@@ -114,6 +116,9 @@ func (a *PartitionAtom) EvalPartial(values map[string]string, colTypes map[strin
 	colType, ok := colTypes[strings.ToLower(a.ColName)]
 	if !ok {
 		colType = tree.HivePartColType{Id: int32(types.T_any)}
+	}
+	if a.typedMatch != nil {
+		return a.typedMatch(dirValue, colType)
 	}
 	switch a.Op {
 	case PartOpEq, PartOpIn:
@@ -1326,11 +1331,8 @@ func tryExtractPruneExpr(
 		if !bumpPartitionPruneNode(count) {
 			return nil, false, true
 		}
-		return &PartitionAtom{
-			ColName: pred.ColName,
-			Op:      pred.Op,
-			Values:  pred.Values,
-		}, true, false
+		return &PartitionAtom{ColName: pred.ColName, Op: pred.Op, Values: pred.Values,
+			typedMatch: bindTypedPartitionComparison(pred, fn.F.Args)}, true, false
 
 	default:
 		return nil, false, false
@@ -1519,7 +1521,11 @@ func tryExtractBetween(tableDef *plan.TableDef, args []*plan.Expr, partColSet ma
 }
 
 // extractVecValues decodes a folded LiteralVec into string values for pruning.
-func extractVecValues(litVec *plan.LiteralVec, typ plan.Type) (values []string, ok bool) {
+func extractVecValues(litVec *plan.LiteralVec, typ plan.Type) ([]string, bool) {
+	return extractBoundedVecValues(litVec, typ, 0)
+}
+
+func extractBoundedVecValues(litVec *plan.LiteralVec, typ plan.Type, maxKeyBytes int) (values []string, ok bool) {
 	if litVec == nil || litVec.Len <= 0 || len(litVec.Data) == 0 {
 		return nil, false
 	}
@@ -1541,6 +1547,14 @@ func extractVecValues(litVec *plan.LiteralVec, typ plan.Type) (values []string, 
 
 	n := vec.Length()
 	values = make([]string, 0, n)
+	// Hive supports DATE partition values. Other temporal types must fall back
+	// to row filtering since they have no matching Hive partition parser.
+	if oid == types.T_date {
+		for _, d := range vector.MustFixedColNoTypeCheck[types.Date](vec) {
+			values = append(values, dateLiteralText(d))
+		}
+		return values, true
+	}
 	switch oid {
 	case types.T_int8:
 		col := vector.MustFixedColNoTypeCheck[int8](vec)
@@ -1587,7 +1601,7 @@ func extractVecValues(litVec *plan.LiteralVec, typ plan.Type) (values []string, 
 		area := vec.GetArea()
 		for i := 0; i < n; i++ {
 			bs, ok := safeVarlenaBytes(&col[i], area)
-			if !ok {
+			if !ok || (maxKeyBytes > 0 && len(bs) > maxKeyBytes) {
 				return nil, false
 			}
 			values = append(values, string(bs))
@@ -1675,6 +1689,8 @@ func getLiteralString(expr *plan.Expr) (string, bool) {
 		return "", false
 	}
 	switch v := lit.Lit.Value.(type) {
+	case *plan.Literal_Dateval:
+		return dateLiteralText(types.Date(v.Dateval)), true
 	case *plan.Literal_Sval:
 		return v.Sval, true
 	case *plan.Literal_I8Val:

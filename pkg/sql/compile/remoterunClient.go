@@ -75,7 +75,7 @@ func (s *Scope) remoteRun(c *Compile) (sender *messageSenderOnClient, err error)
 	// a defer for safety.
 	defer func() {
 		if e := recover(); e != nil {
-			err = moerr.ConvertPanicError(s.Proc.Ctx, e)
+			err = moerr.ConvertPanic(s.Proc.Ctx, e)
 			getLogger(s.Proc.GetService()).Error("panic in scope remoteRun",
 				zap.String("sql", c.sql),
 				zap.String("error", err.Error()))

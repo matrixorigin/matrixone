@@ -256,11 +256,23 @@ func TestStarlarkFunctionLanguage(t *testing.T) {
 	defer imported.Free()
 	require.Error(t, imported.(*tree.CreateFunction).Valid())
 
+	// MODE VECTOR calls the handler once per batch; RETURNS NULL ON NULL
+	// INPUT skips the rows with a NULL argument.
+	vectorMode, err := ParseOne(context.Background(),
+		"create function sl (x int) returns int language starlark as 'def main(n, x): return x' mode vector", 1)
+	require.NoError(t, err)
+	defer vectorMode.Free()
+	require.NoError(t, vectorMode.(*tree.CreateFunction).Valid())
+	require.Equal(t, "VECTOR", vectorMode.(*tree.CreateFunction).Mode)
+	require.Equal(t,
+		"create function sl (x int) returns int language starlark as 'def main(n, x): return x' mode vector",
+		tree.String(vectorMode, dialect.MYSQL))
 	options, err := ParseOne(context.Background(),
-		"create function sl (x int) returns int language starlark as 'def main(x): return x' mode vector", 1)
+		"create function sl (x int) returns int language starlark as 'def main(x): return x' returns null on null input", 1)
 	require.NoError(t, err)
 	defer options.Free()
-	require.ErrorContains(t, options.(*tree.CreateFunction).Valid(), "require LANGUAGE PYTHON")
+	require.NoError(t, options.(*tree.CreateFunction).Valid())
+	require.Equal(t, "RETURNS_NULL_ON_NULL_INPUT", options.(*tree.CreateFunction).NullPolicy)
 
 	// A quoted language other than starlark still reaches Valid's check.
 	other, err := ParseOne(context.Background(),
@@ -287,7 +299,43 @@ func TestJqFunctionLanguage(t *testing.T) {
 	for _, bad := range []string{
 		"create function jf (x int) returns int language jq as '.' handler 'main'",
 		"create function jf (x int) returns int language jq import 'lib.jq'",
-		"create function jf (x int) returns int language jq as '.' mode vector",
+	} {
+		stmt, err := ParseOne(context.Background(), bad, 1)
+		require.NoError(t, err, bad)
+		require.Error(t, stmt.(*tree.CreateFunction).Valid(), bad)
+		stmt.Free()
+	}
+
+	vectorMode, err := ParseOne(context.Background(),
+		"create function jf (x int) returns int language jq as '$x' mode vector", 1)
+	require.NoError(t, err)
+	defer vectorMode.Free()
+	require.NoError(t, vectorMode.(*tree.CreateFunction).Valid())
+	require.Equal(t, "VECTOR", vectorMode.(*tree.CreateFunction).Mode)
+
+	strict, err := ParseOne(context.Background(),
+		"create function jf (x int) returns int language jq as '.' returns null on null input", 1)
+	require.NoError(t, err)
+	defer strict.Free()
+	require.NoError(t, strict.(*tree.CreateFunction).Valid())
+}
+
+// TestNativeFunctionLanguage: LANGUAGE C and LIB take AS and a HANDLER, a
+// MODE and a NULL policy, in MO's form.
+func TestNativeFunctionLanguage(t *testing.T) {
+	for _, sql := range []string{
+		"create function f (a bigint, b bigint) returns bigint language lib as 'udf/add.so' handler 'add_two_ints' returns null on null input",
+		"create function f (a bigint, b bigint) returns bigint language c as 'int64_t f(int64_t a, int64_t b) { return a + b; }' handler 'f' mode vector",
+		"create function f (a bigint) returns bigint language 'C' as 'x' handler 'f' mode scalar called on null input",
+	} {
+		stmt, err := ParseOne(context.Background(), sql, 1)
+		require.NoError(t, err, sql)
+		require.NoError(t, stmt.(*tree.CreateFunction).Valid(), sql)
+		stmt.Free()
+	}
+	for _, bad := range []string{
+		"create function f (a bigint) returns bigint language c as 'x'",
+		"create function f (a bigint) returns bigint language lib import 'x.so' handler 'f'",
 	} {
 		stmt, err := ParseOne(context.Background(), bad, 1)
 		require.NoError(t, err, bad)
@@ -5433,8 +5481,7 @@ var (
 			input: "create snapshot snapshot_01 for database db1",
 		},
 		{
-			input:  "create snapshot snapshot_01 for table db1 t1",
-			output: "create snapshot snapshot_01 for table db1.t1",
+			input: "create snapshot snapshot_01 for table db1 t1",
 		},
 		{
 			input:  "select * from t1 {as of timestamp '2019-01-01 00:00:00'}",
@@ -5535,6 +5582,16 @@ var (
 		},
 		{
 			input: "show create publication pub1",
+		},
+		{
+			input: "show create function f1",
+		},
+		{
+			input:  "SHOW CREATE FUNCTION db1.F1",
+			output: "show create function db1.f1",
+		},
+		{
+			input: "show create procedure db1.p1",
 		},
 		{
 			input: "show publications",
@@ -7982,6 +8039,21 @@ func TestEmptyRadixLiteralDeparseRoundTrip(t *testing.T) {
 			num := cast.Expr.(*tree.NumVal)
 			require.Equal(t, tc.valType, num.ValType)
 			require.Equal(t, text, tree.StringWithOpts(reparsed, dialect.MYSQL, tree.WithSingleQuoteString()))
+		})
+	}
+}
+
+func TestUnpivotKeywordPreservesIdentifierUses(t *testing.T) {
+	for _, sql := range []string{
+		"select unpivot from unpivot",
+		"select unpivot.c from t unpivot",
+		"select unpivot(1)",
+	} {
+		t.Run(sql, func(t *testing.T) {
+			stmt, err := ParseOne(t.Context(), sql, 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+			require.IsType(t, &tree.Select{}, stmt)
 		})
 	}
 }
