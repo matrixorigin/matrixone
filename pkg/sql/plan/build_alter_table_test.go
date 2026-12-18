@@ -812,7 +812,13 @@ func TestAlterTableInplaceModifyGeneratedColumnDependency(t *testing.T) {
 	mock.ctxt.objects["t"] = &ObjectRef{SchemaName: "tpch", ObjName: "t"}
 	mock.ctxt.tables["t"] = table
 
+	// Without the explicit collation, MODIFY also changes the matcher and
+	// must not take the storage-compatible width-only path.
 	_, err = buildSingleStmt(mock, t, "ALTER TABLE t MODIFY c VARCHAR(12), ALGORITHM=INPLACE")
+	require.ErrorContains(t, err, "this operation requires ALGORITHM=COPY")
+
+	// Preserve the matcher to reach the generated-column dependency check.
+	_, err = buildSingleStmt(mock, t, "ALTER TABLE t MODIFY c VARCHAR(12) COLLATE utf8mb4_unicode_ci, ALGORITHM=INPLACE")
 	require.ErrorContains(t, err, "Cannot modify column 'c': generated column 'g' depends on it")
 }
 
