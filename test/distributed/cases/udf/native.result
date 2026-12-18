@@ -1,0 +1,137 @@
+drop database if exists udf_native;
+create database udf_native;
+use udf_native;
+create function c_add(a bigint, b bigint) returns bigint language c as 'int64_t add(int64_t a, int64_t b) { return a + b; }' handler 'add' returns null on null input;
+create function c_sum(a bigint, b bigint) returns bigint language c as 'int64_t sum(int64_t a, bool a_null, int64_t b, bool b_null, bool *r_null) {\nif (a_null && b_null) { *r_null = true; return 0; }\nreturn a + b;\n}' handler 'sum';
+create function c_half(x double) returns double language c as 'double half(double x) { return x / 2; }' handler 'half' returns null on null input;
+create function c_flag(b bool, k tinyint unsigned) returns int language c as 'int32_t flag(bool b, uint8_t k) { return b ? k : -(int32_t)k; }' handler 'flag' returns null on null input;
+create function c_root(x float) returns float language c as '#include <math.h>\nfloat root(float x) { return sqrtf(x); }' handler 'root' returns null on null input;
+drop table if exists t;
+create table t(a bigint, b bigint, c double, d bool);
+insert into t values (1, 10, 1.5, true), (2, null, 2.5, false), (null, 30, null, true), (null, null, -4.0, false);
+select a, b, c_add(a, b), c_sum(a, b), c_half(c), c_flag(d, 7) from t order by a, b;
+➤ a[-5,64,0]  ¦  b[-5,64,0]  ¦  c_add(a, b)[-5,64,0]  ¦  c_sum(a, b)[-5,64,0]  ¦  c_half(c)[8,53,31]  ¦  c_flag(d, 7)[4,32,0]  𝄀
+null  ¦  null  ¦  null  ¦  null  ¦  -2.0  ¦  -7  𝄀
+null  ¦  30  ¦  null  ¦  30  ¦  null  ¦  7  𝄀
+1  ¦  10  ¦  11  ¦  11  ¦  0.75  ¦  7  𝄀
+2  ¦  null  ¦  null  ¦  2  ¦  1.25  ¦  -7
+select a, c_add(a, 100), c_add(a, null), c_sum(null, b) from t order by a, b;
+➤ a[-5,64,0]  ¦  c_add(a, 100)[-5,64,0]  ¦  c_add(a, null)[-5,64,0]  ¦  c_sum(null, b)[-5,64,0]  𝄀
+null  ¦  null  ¦  null  ¦  null  𝄀
+null  ¦  null  ¦  null  ¦  30  𝄀
+1  ¦  101  ¦  null  ¦  10  𝄀
+2  ¦  102  ¦  null  ¦  null
+select a, case when a > 1 then c_add(a, a) else -1 end from t order by a, b;
+➤ a[-5,64,0]  ¦  case when a > 1 then c_add(a, a) else -1 end[-5,64,0]  𝄀
+null  ¦  -1  𝄀
+null  ¦  -1  𝄀
+1  ¦  -1  𝄀
+2  ¦  4
+select a from t where c_add(a, b) > 5 order by a;
+➤ a[-5,64,0]  𝄀
+1
+select c_add('7', 8), c_half(3), c_root(16);
+➤ c_add(7, 8)[-5,64,0]  ¦  c_half(3)[8,53,31]  ¦  c_root(16)[7,23,31]  𝄀
+15  ¦  1.5  ¦  4.0
+select count(*), sum(c_add(result, 1)) from generate_series(1, 100000) g;
+➤ count(*)[-5,64,0]  ¦  sum(c_add(result, 1))[3,38,0]  𝄀
+100000  ¦  5000150000
+create function c_parity(a bigint) returns varchar(8) language c as 'int32_t parity(XCContext *ctx, XCVector *in, int32_t nin, XCVector *out, int32_t nout) {\nint32_t rc = xc_out_begin(&out[0]);\nif (rc) return rc;\nfor (int64_t i = 0; i < out[0].length; i++) {\nconst char *s = "none";\nif (!xc_is_null(&in[0], i)) {\nint64_t x = XC_FIXED(int64_t, &in[0], i);\nif (x < 0) { xc_ctx_error(ctx, "negative value %lld", (long long)x); return XC_ERR_TYPE; }\ns = x % 2 ? "odd" : "even";\n}\nif ((rc = xc_out_set_bytes(&out[0], i, (const uint8_t *)s, strlen(s)))) return rc;\n}\nreturn XC_OK;\n}' handler 'parity' mode vector;
+select a, c_parity(a) from t order by a, b;
+➤ a[-5,64,0]  ¦  c_parity(a)[12,8,0]  𝄀
+null  ¦  none  𝄀
+null  ¦  none  𝄀
+1  ¦  odd  𝄀
+2  ¦  even
+select c_parity(-3);
+internal error: xcall parity failed (2): unsupported argument type: negative value -3
+create function c_divmod(a bigint, b bigint) returns (q bigint, r bigint) language c as 'int32_t dm(XCContext *ctx, XCVector *in, int32_t nin, XCVector *out, int32_t nout) {\nint32_t rc;\nif ((rc = xc_out_begin(&out[0])) || (rc = xc_out_begin(&out[1]))) return rc;\nfor (int64_t i = 0; i < out[0].length; i++) {\nint64_t a = XC_FIXED(int64_t, &in[0], i), b = XC_FIXED(int64_t, &in[1], i);\nif (b == 0) { xc_ctx_error(ctx, "division by zero"); return XC_ERR_TYPE; }\n*(int64_t *)xc_out_fixed(&out[0], i) = a / b;\n*(int64_t *)xc_out_fixed(&out[1], i) = a % b;\n}\nreturn XC_OK;\n}' handler 'dm' mode vector returns null on null input;
+select a, b, c_divmod(b, a).q, c_divmod(b, a).r from t order by a, b;
+➤ a[-5,64,0]  ¦  b[-5,64,0]  ¦  c_divmod(b, a).q[-5,64,0]  ¦  c_divmod(b, a).r[-5,64,0]  𝄀
+null  ¦  null  ¦  null  ¦  null  𝄀
+null  ¦  30  ¦  null  ¦  null  𝄀
+1  ¦  10  ¦  10  ¦  0  𝄀
+2  ¦  null  ¦  null  ¦  null
+create table tv(id int, v vecf32(3));
+insert into tv values (1, '[1,2,3]'), (2, null), (3, '[0.5,0.5,1]');
+create function c_vsum(v vecf32(3)) returns double language c as 'int32_t vsum(XCContext *ctx, XCVector *in, int32_t nin, XCVector *out, int32_t nout) {\nint32_t rc = xc_out_begin(&out[0]);\nif (rc) return rc;\nfor (int64_t i = 0; i < out[0].length; i++) {\nconst uint8_t *p;\nint64_t n = xc_bytes(&in[0], i, &p);\ndouble s = 0;\nfor (int64_t k = 0; k < n / 4; k++) s += ((const float *)p)[k];\n*(double *)xc_out_fixed(&out[0], i) = s;\n}\nreturn XC_OK;\n}' handler 'vsum' mode vector returns null on null input;
+select id, c_vsum(v) from tv order by id;
+➤ id[4,32,0]  ¦  c_vsum(v)[8,53,31]  𝄀
+1  ¦  6.0  𝄀
+2  ¦  null  𝄀
+3  ¦  2.0
+create function c_vfill(x double) returns vecf32(3) language c as 'int32_t vfill(XCContext *ctx, XCVector *in, int32_t nin, XCVector *out, int32_t nout) {\nint32_t rc = xc_out_begin(&out[0]);\nif (rc) return rc;\nif (out[0].typ.width != 3) return XC_ERR_DIM;\nfloat v[3];\nfor (int64_t i = 0; i < out[0].length; i++) {\nfor (int k = 0; k < 3; k++) v[k] = (float)XC_FIXED(double, &in[0], i);\nif ((rc = xc_out_set_bytes(&out[0], i, (const uint8_t *)v, sizeof v))) return rc;\n}\nreturn XC_OK;\n}' handler 'vfill' mode vector returns null on null input;
+select id, c_vfill(id) from tv order by id;
+➤ id[4,32,0]  ¦  c_vfill(id)[12,3,0]  𝄀
+1  ¦  [1, 1, 1]  𝄀
+2  ¦  [2, 2, 2]  𝄀
+3  ¦  [3, 3, 3]
+show create function c_vfill;
+➤ Function[12,0,0]  ¦  sql_mode[12,0,0]  ¦  Create Function[12,0,0]  ¦  character_set_client[12,0,0]  ¦  collation_connection[12,0,0]  ¦  Database Collation[12,0,0]  𝄀
+c_vfill  ¦  ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION,NO_ZERO_DATE,NO_ZERO_IN_DATE,ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,ENABLE_BOOL_SUMAVG  ¦  CREATE FUNCTION `c_vfill`(`x` double) RETURNS VECF32(3) LANGUAGE c AS 'int32_t vfill(XCContext *ctx, XCVector *in, int32_t nin, XCVector *out, int32_t nout) {
+int32_t rc = xc_out_begin(&out[0]);
+if (rc) return rc;
+if (out[0].typ.width != 3) return XC_ERR_DIM;
+float v[3];
+for (int64_t i = 0; i < out[0].length; i++) {
+for (int k = 0; k < 3; k++) v[k] = (float)XC_FIXED(double, &in[0], i);
+if ((rc = xc_out_set_bytes(&out[0], i, (const uint8_t *)v, sizeof v))) return rc;
+}
+return XC_OK;
+}' HANDLER 'vfill' MODE VECTOR RETURNS NULL ON NULL INPUT  ¦  utf8mb4  ¦  utf8mb4_0900_ai_ci  ¦  utf8mb4_0900_ai_ci
+create function sql_vfirst(v vecf32(3)) returns bigint language sql as 'select 1';
+select sql_vfirst(v) from tv where id = 1;
+➤ sql_vfirst(v)[-5,64,0]  𝄀
+1
+show create function c_add;
+➤ Function[12,0,0]  ¦  sql_mode[12,0,0]  ¦  Create Function[12,0,0]  ¦  character_set_client[12,0,0]  ¦  collation_connection[12,0,0]  ¦  Database Collation[12,0,0]  𝄀
+c_add  ¦  ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION,NO_ZERO_DATE,NO_ZERO_IN_DATE,ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,ENABLE_BOOL_SUMAVG  ¦  CREATE FUNCTION `c_add`(`a` bigint, `b` bigint) RETURNS BIGINT LANGUAGE c AS 'int64_t add(int64_t a, int64_t b) { return a + b; }' HANDLER 'add' RETURNS NULL ON NULL INPUT  ¦  utf8mb4  ¦  utf8mb4_0900_ai_ci  ¦  utf8mb4_0900_ai_ci
+show create function c_divmod;
+➤ Function[12,0,0]  ¦  sql_mode[12,0,0]  ¦  Create Function[12,0,0]  ¦  character_set_client[12,0,0]  ¦  collation_connection[12,0,0]  ¦  Database Collation[12,0,0]  𝄀
+c_divmod  ¦  ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION,NO_ZERO_DATE,NO_ZERO_IN_DATE,ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,ENABLE_BOOL_SUMAVG  ¦  CREATE FUNCTION `c_divmod`(`a` bigint, `b` bigint) RETURNS (`q` BIGINT, `r` BIGINT) LANGUAGE c AS 'int32_t dm(XCContext *ctx, XCVector *in, int32_t nin, XCVector *out, int32_t nout) {
+int32_t rc;
+if ((rc = xc_out_begin(&out[0])) || (rc = xc_out_begin(&out[1]))) return rc;
+for (int64_t i = 0; i < out[0].length; i++) {
+int64_t a = XC_FIXED(int64_t, &in[0], i), b = XC_FIXED(int64_t, &in[1], i);
+if (b == 0) { xc_ctx_error(ctx, "division by zero"); return XC_ERR_TYPE; }
+*(int64_t *)xc_out_fixed(&out[0], i) = a / b;
+*(int64_t *)xc_out_fixed(&out[1], i) = a % b;
+}
+return XC_OK;
+}' HANDLER 'dm' MODE VECTOR RETURNS NULL ON NULL INPUT  ¦  utf8mb4  ¦  utf8mb4_0900_ai_ci  ¦  utf8mb4_0900_ai_ci
+create function c_bad(a bigint) returns bigint language c as 'int64_t bad(int64_t a) { return a + b; }' handler 'bad' returns null on null input;
+invalid input: C function bad does not compile:
+<source>:1: error: 'b' undeclared
+create function c_bad(a bigint) returns bigint language c as 'int64_t bad(int64_t a) { return a; }' handler 'bad';
+invalid input: C function bad does not compile:
+<wrapper>:1: error: incompatible types for redefinition of 'bad'
+create function c_bad(a bigint) returns bigint language c as '#include <stdio.h>\nint64_t bad(int64_t a) { return a; }' handler 'bad' returns null on null input;
+invalid input: C function bad does not compile:
+<source>:1: error: include file 'stdio.h' not found
+create function c_bad(a varchar(10)) returns bigint language c as 'x' handler 'bad';
+not supported: C function argument 1 of type VARCHAR
+create function c_bad(a bigint) returns (x bigint, y bigint) language c as 'x' handler 'bad';
+a C function returning several values needs MODE VECTOR
+create function c_bad(a bigint) returns bigint language c as 'int64_t bad(int64_t a) { return a; }';
+invalid input: LANGUAGE C functions need a HANDLER
+create function c_bad(a bigint) returns bigint language c as 'x' handler 'xc__bad';
+invalid input: C handler "xc__bad" uses the reserved prefix xc__
+create function l_add(a bigint, b bigint) returns bigint language lib as 'xcall_sdk.so' handler 'xc_test_add_i64';
+not supported: LANGUAGE LIB needs [xcall] c-lib-dir
+select name from mo_catalog.mo_user_defined_function where db = 'udf_native' and name like '%bad%';
+➤ name[12,100,0]
+create account native_acc admin_name 'admin' identified by '111';
+create database native_x;
+use native_x;
+create function c_add(a bigint, b bigint) returns bigint language c as 'int64_t add(int64_t a, int64_t b) { return a + b; }' handler 'add';
+internal error: do not have privilege to execute the statement: LANGUAGE C functions are created by the sys account's root or moadmin only
+create function c_add(a bigint, b bigint) returns bigint language lib as 'x.so' handler 'add';
+internal error: do not have privilege to execute the statement: LANGUAGE LIB functions are created by the sys account's root or moadmin only
+drop database native_x;
+drop account native_acc;
+drop function c_add(bigint, bigint);
+drop function c_divmod(bigint, bigint);
+drop function c_vsum(vecf32);
+drop function c_vfill(double);
+drop function sql_vfirst(vecf32);
+drop database udf_native;

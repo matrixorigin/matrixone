@@ -517,14 +517,16 @@ func TestHelperCancellationOwnership(t *testing.T) {
 					case "build":
 						occurrence = 1
 					case "list":
-						occurrence = 2
+						// The third is the optional build without -race,
+						// which UT_RACE_SCOPE=all (the fixture default) skips.
+						occurrence = 3
 					case "shard", "shards":
 						anchor = "            shard_pids[shard]=$!\n"
 					}
 				}
 				expected := 1
 				if tc.helper == "plan" && tc.phase != "shard" && tc.phase != "shards" {
-					expected = 3
+					expected = 4
 				}
 				if strings.Count(text, anchor) != expected {
 					t.Fatalf("publication anchor %q: count %d", anchor, strings.Count(text, anchor))

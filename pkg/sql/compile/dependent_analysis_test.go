@@ -18,6 +18,7 @@ import (
 	"context"
 	"fmt"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
@@ -129,14 +130,15 @@ const dependentUnionAllSQL = `SELECT (WITH RECURSIVE x(k) AS (SELECT (SELECT n1.
 // directly does, and not as active time.
 func TestDependentAnalysisClassifiesNativeScanWait(t *testing.T) {
 	const delay = 50 * time.Millisecond
-	// requireWait requires each delayed read to count as filesystem wait and
-	// none of it as active time.
+	// Run only the scan under virtual time. The reader's two sleeps are
+	// the only clock advances, so scheduler delays cannot look like active
+	// work and any double counting is observable.
 	requireWait := func(t *testing.T, reads int, active int64, wait [resource.WaitKindCount]int64) {
 		t.Helper()
 		require.Equal(t, 2, reads) // keys 1, 2 and 3, then the end
 		delayed := int64(reads) * int64(delay)
-		require.GreaterOrEqual(t, wait[resource.WaitFilesystem], delayed)
-		require.Less(t, active, delayed)
+		require.Equal(t, delayed, wait[resource.WaitFilesystem])
+		require.Zero(t, active)
 	}
 
 	t.Run("direct scan", func(t *testing.T) {
@@ -147,7 +149,7 @@ func TestDependentAnalysisClassifiesNativeScanWait(t *testing.T) {
 		defer scan.Release()
 		require.NoError(t, vm.Prepare(scan, proc))
 		defer vm.Free(scan, proc, false, nil)
-		require.Equal(t, 3, drainRows(t, scan, proc))
+		synctest.Test(t, func(t *testing.T) { require.Equal(t, 3, drainRows(t, scan, proc)) })
 		stats := scan.OpAnalyzer.GetOpStats()
 		requireWait(t, reader.reads, stats.TimeConsumed, stats.ResourceWaitNS)
 		vm.Reset(scan, proc, false, nil)
@@ -165,7 +167,7 @@ func TestDependentAnalysisClassifiesNativeScanWait(t *testing.T) {
 		}
 		proc, query, op := newAnalyzedDependentOperator(t, dependentUnionAllSQL, sources)
 		require.NoError(t, op.Prepare(proc))
-		require.Equal(t, 3, drainRows(t, op, proc))
+		synctest.Test(t, func(t *testing.T) { require.Equal(t, 3, drainRows(t, op, proc)) })
 		var scanned bool
 		for _, n := range op.AnalyzedNodes() {
 			if query.Nodes[n.Idx].NodeType == plan.Node_TABLE_SCAN {

@@ -109,7 +109,10 @@ func bindValueCalls(picks *ValuePicks, exprs ...*plan.Expr) map[*plan.Function]*
 			for _, arg := range t.F.Args {
 				volatile = visit(arg) || volatile
 			}
-			if t.F.ValueIndex > 0 && t.F.RoutineCall == nil && !volatile {
+			// A STRICT routine's values are not shared: its calls skip the
+			// rows with a NULL argument, so each value is its own call.
+			if t.F.ValueIndex > 0 && !volatile &&
+				(t.F.RoutineCall == nil || function.IsScriptLanguage(t.F.RoutineCall.Language) && !function.StrictRoutineCall(t.F)) {
 				calls = append(calls, t.F)
 			}
 			ov, ok := function.GetFunctionByIdWithoutError(t.F.GetFunc().GetObj())

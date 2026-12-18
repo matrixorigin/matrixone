@@ -276,14 +276,7 @@ func (builder *QueryBuilder) ivfAutoFilters(vecCtx *vectorSortContext) []*plan.E
 	partPos := vectorSortColumnPos(vecCtx)
 	filters := scan.FilterList
 	if partPos >= 0 && vecCtx.distFnExpr != nil {
-		var vecLitArg *plan.Expr
-		var found bool
-		if vecCtx.vecArgExpr != nil {
-			_, vecLitArg, found = builder.getArgsFromDistFnForJoin(vecCtx.distFnExpr, partPos, scan.BindingTags[0])
-		} else {
-			_, vecLitArg, found = builder.getArgsFromDistFn(vecCtx.distFnExpr, partPos, nodeBindingTag(scan))
-		}
-		if found {
+		if vecLitArg, found := builder.vectorQueryArg(vecCtx, partPos); found {
 			filters, _ = builder.getDistRangeFromFilters(DeepCopyExprList(filters), partPos,
 				vecCtx.distFnExpr.Func.ObjName, vecLitArg, scan.BindingTags[0])
 		}
@@ -594,17 +587,7 @@ func (builder *QueryBuilder) prepareIvfIndexContext(vecCtx *vectorSortContext, m
 	}
 	keyPart := idxDef.Parts[0]
 	partPos := vecCtx.scanNode.TableDef.Name2ColIndex[keyPart]
-	var vecLitArg *plan.Expr
-	var found bool
-	if vecCtx.vecArgExpr != nil {
-		_, vecLitArg, found = builder.getArgsFromDistFnForJoin(
-			vecCtx.distFnExpr,
-			partPos,
-			vecCtx.scanNode.BindingTags[0],
-		)
-	} else {
-		_, vecLitArg, found = builder.getArgsFromDistFn(vecCtx.distFnExpr, partPos, nodeBindingTag(vecCtx.scanNode))
-	}
+	vecLitArg, found := builder.vectorQueryArg(vecCtx, partPos)
 	if !found {
 		return nil, nil
 	}

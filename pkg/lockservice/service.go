@@ -570,7 +570,7 @@ func (s *service) Lock(
 	if txn.bindChanged {
 		txn.Unlock()
 		s.bindChangeMu.RUnlock()
-		return pb.Result{}, ErrLockTableBindChanged
+		return pb.Result{}, moerr.NewFencedTxnLockRejectedNoCtx()
 	}
 	if txn.closing.Load() {
 		txn.Unlock()
