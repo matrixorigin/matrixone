@@ -2430,6 +2430,16 @@ var supportedStringBuiltIns = []FuncNew{
 					return Length
 				},
 			},
+			{
+				overloadId: 4,
+				args:       []types.T{types.T_bit},
+				retType: func(parameters []types.Type) types.Type {
+					return types.T_int64.ToType()
+				},
+				newOp: func() executeLogicOfOverload {
+					return LengthBit
+				},
+			},
 		},
 	},
 
@@ -2499,6 +2509,16 @@ var supportedStringBuiltIns = []FuncNew{
 				},
 				newOp: func() executeLogicOfOverload {
 					return LengthBinary
+				},
+			},
+			{
+				overloadId: 6,
+				args:       []types.T{types.T_bit},
+				retType: func(parameters []types.Type) types.Type {
+					return types.T_int64.ToType()
+				},
+				newOp: func() executeLogicOfOverload {
+					return LengthBit
 				},
 			},
 		},
@@ -6329,7 +6349,7 @@ var supportedStringBuiltIns = []FuncNew{
 		functionId: SHA2,
 		class:      plan.Function_STRICT,
 		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
+		checkFn:    sha2TypeMatch,
 
 		Overloads: []overload{
 			{
@@ -8766,7 +8786,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 	// function `convert_tz`
 	{
 		functionId: CONVERT_TZ,
-		class:      plan.Function_STRICT,
+		class:      plan.Function_NONE,
 		layout:     STANDARD_FUNCTION,
 		checkFn:    fixedTypeMatch,
 
@@ -8775,7 +8795,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				overloadId: 0,
 				args:       []types.T{types.T_datetime, types.T_varchar, types.T_varchar},
 				retType: func(parameters []types.Type) types.Type {
-					return types.T_varchar.ToType()
+					return types.T_datetime.ToTypeWithScale(parameters[0].Scale)
 				},
 				newOp: func() executeLogicOfOverload {
 					return ConvertTz
@@ -8850,7 +8870,8 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					typ := types.T_timestamp.ToType()
 					if len(parameters) != 0 {
-						typ.Scale = 6 // Explicit precision is resolved at evaluation.
+						// Literal precision is narrowed by the binder. Dynamic FSP can use all six digits.
+						typ.Width, typ.Scale = 6, 6
 					}
 					return typ
 				},
@@ -8883,7 +8904,8 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					typ := types.T_timestamp.ToType()
 					if len(parameters) != 0 {
-						typ.Scale = 6 // Explicit precision is resolved at evaluation.
+						// Literal precision is narrowed by the binder. Dynamic FSP can use all six digits.
+						typ.Width, typ.Scale = 6, 6
 					}
 					return typ
 				},

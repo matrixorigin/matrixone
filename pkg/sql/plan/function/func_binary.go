@@ -1248,16 +1248,49 @@ func ConvertTz(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc
 	dates := vector.GenerateFunctionFixedTypeParameter[types.Datetime](ivecs[0])
 	fromTzs := vector.GenerateFunctionStrParameter(ivecs[1])
 	toTzs := vector.GenerateFunctionStrParameter(ivecs[2])
-	rs := vector.MustFunctionResult[types.Varlena](result)
+	resultIsDatetime := result.GetResultVector().GetType().Oid == types.T_datetime
+
+	var appendValue func(time.Time) error
+	var appendNull func() error
+	if resultIsDatetime {
+		rs := vector.MustFunctionResult[types.Datetime](result)
+		appendValue = func(value time.Time) error {
+			dt := types.DatetimeFromClock(int32(value.Year()), uint8(value.Month()), uint8(value.Day()),
+				uint8(value.Hour()), uint8(value.Minute()), uint8(value.Second()), uint32(value.Nanosecond()/1000))
+			return rs.Append(dt, false)
+		}
+		appendNull = func() error { return rs.Append(types.ZeroDatetime, true) }
+	} else {
+		// Released plans store this overload with a VARCHAR result.
+		rs := vector.MustFunctionResult[types.Varlena](result)
+		appendValue = func(value time.Time) error {
+			return rs.AppendBytes([]byte(value.Format(time.DateTime)), false)
+		}
+		appendNull = func() error { return rs.AppendBytes(nil, true) }
+	}
 
 	var fromLoc, toLoc *time.Location
 	if ivecs[1].IsConst() && !ivecs[1].IsConstNull() {
 		fromTz, _ := fromTzs.GetStrValue(0)
-		fromLoc = convertTimezone(string(fromTz))
+		fromLoc = convertTimezone(string(fromTz), resultIsDatetime)
 	}
 	if ivecs[2].IsConst() && !ivecs[2].IsConstNull() {
 		toTz, _ := toTzs.GetStrValue(0)
-		toLoc = convertTimezone(string(toTz))
+		toLoc = convertTimezone(string(toTz), resultIsDatetime)
+	}
+
+	maxNanos := 0
+	if resultIsDatetime {
+		maxNanos = 999999000
+	}
+	var maxStartTime, maxEndTime, minStartTime, minEndTime time.Time
+	if ivecs[1].IsConst() && fromLoc != nil {
+		maxStartTime = time.Date(9999, 12, 31, 23, 59, 59, maxNanos, fromLoc)
+		minStartTime = time.Date(1, 1, 1, 0, 0, 0, 0, fromLoc)
+	}
+	if ivecs[2].IsConst() && toLoc != nil {
+		maxEndTime = time.Date(9999, 12, 31, 23, 59, 59, maxNanos, toLoc)
+		minEndTime = time.Date(1, 1, 1, 0, 0, 0, 0, toLoc)
 	}
 
 	for i := uint64(0); i < uint64(length); i++ {
@@ -1265,94 +1298,83 @@ func ConvertTz(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc
 		fromTz, null2 := fromTzs.GetStrValue(i)
 		toTz, null3 := toTzs.GetStrValue(i)
 
-		if null1 || null2 || null3 || date == types.ZeroDatetime {
-			if err = rs.AppendBytes(nil, true); err != nil {
+		if null1 || null2 || null3 || date == types.ZeroDatetime || len(fromTz) == 0 || len(toTz) == 0 {
+			if err = appendNull(); err != nil {
 				return err
 			}
 			continue
-		} else if len(fromTz) == 0 || len(toTz) == 0 {
-			if err = rs.AppendBytes(nil, true); err != nil {
+		}
+		if !ivecs[1].IsConst() {
+			fromLoc = convertTimezone(string(fromTz), resultIsDatetime)
+		}
+		if !ivecs[2].IsConst() {
+			toLoc = convertTimezone(string(toTz), resultIsDatetime)
+		}
+		if fromLoc == nil || toLoc == nil {
+			if err = appendNull(); err != nil {
 				return err
 			}
 			continue
-		} else {
-			if !ivecs[1].IsConst() {
-				fromLoc = convertTimezone(string(fromTz))
-			}
-			if !ivecs[2].IsConst() {
-				toLoc = convertTimezone(string(toTz))
-			}
-			if fromLoc == nil || toLoc == nil {
-				if err = rs.AppendBytes(nil, true); err != nil {
-					return err
-				}
-				continue
-			}
-			maxStartTime := time.Date(9999, 12, 31, 23, 59, 59, 0, fromLoc)
-			maxEndTime := time.Date(9999, 12, 31, 23, 59, 59, 0, toLoc)
-			minStartTime := time.Date(0001, 1, 1, 0, 0, 0, 0, fromLoc)
-			minEndTime := time.Date(0001, 1, 1, 0, 0, 0, 0, toLoc)
-			startTime := date.ConvertToGoTime(fromLoc)
-			if startTime.After(maxStartTime) { // if startTime > maxTime, return maxTime
-				if err = rs.AppendBytes([]byte(maxStartTime.Format(time.DateTime)), false); err != nil {
-					return err
-				}
-			} else if startTime.Before(minStartTime) { // if startTime < minTime, return minTime
-				if err = rs.AppendBytes([]byte(minStartTime.Format(time.DateTime)), false); err != nil {
-					return err
-				}
-			} else { // if minTime <= startTime <= maxTime
-				endTime := startTime.In(toLoc)
-				if endTime.After(maxEndTime) || endTime.Before(minEndTime) { // if endTime > maxTime or endTime < maxTime, return startTime
-					if err = rs.AppendBytes([]byte(startTime.Format(time.DateTime)), false); err != nil {
-						return err
-					}
-				} else {
-					if err = rs.AppendBytes([]byte(endTime.Format(time.DateTime)), false); err != nil {
-						return err
-					}
-				}
-			}
+		}
+		if !ivecs[1].IsConst() {
+			maxStartTime = time.Date(9999, 12, 31, 23, 59, 59, maxNanos, fromLoc)
+			minStartTime = time.Date(1, 1, 1, 0, 0, 0, 0, fromLoc)
+		}
+		if !ivecs[2].IsConst() {
+			maxEndTime = time.Date(9999, 12, 31, 23, 59, 59, maxNanos, toLoc)
+			minEndTime = time.Date(1, 1, 1, 0, 0, 0, 0, toLoc)
+		}
+
+		startTime := date.ConvertToGoTime(fromLoc)
+		value := startTime
+		if startTime.After(maxStartTime) {
+			value = maxStartTime
+		} else if startTime.Before(minStartTime) {
+			value = minStartTime
+		} else if endTime := startTime.In(toLoc); !endTime.After(maxEndTime) && !endTime.Before(minEndTime) {
+			value = endTime
+		}
+		if err = appendValue(value); err != nil {
+			return err
 		}
 	}
 
 	return nil
 }
 
-func convertTimezone(tz string) *time.Location {
+func convertTimezone(tz string, strictOffset bool) *time.Location {
 	if tz == "" {
 		return nil
 	}
+	if tz[0] != '+' && tz[0] != '-' {
+		loc, err := time.LoadLocation(tz)
+		if err != nil {
+			return nil
+		}
+		return loc
+	}
 
-	loc, err := time.LoadLocation(tz)
-	if err != nil && tz[0] != '+' && tz[0] != '-' {
+	hourPart, minutePart, found := strings.Cut(tz, ":")
+	if !found || strings.Contains(minutePart, ":") {
 		return nil
 	}
-	// convert from timezone offset to location
-	if tz[0] == '+' || tz[0] == '-' {
-		parts := strings.Split(tz, ":")
-		if len(parts) != 2 {
-			return nil
-		}
-		hours, err := strconv.Atoi(parts[0])
-		if err != nil {
-			return nil
-		} else if hours < -13 || hours > 14 { // timezone should be in [-13, 14]
-			return nil
-		}
-		minutes, err := strconv.Atoi(parts[1])
-		if tz[0] == '-' {
-			minutes = -minutes
-		}
-		if err != nil {
-			return nil
-		}
-
-		offset := time.Duration(hours)*time.Hour + time.Duration(minutes)*time.Minute
-		loc = time.FixedZone("GMT", int(offset.Seconds()))
+	if strictOffset && (!isAllDigits(hourPart[1:]) || !isAllDigits(minutePart)) {
+		return nil
 	}
-
-	return loc
+	hours, err := strconv.Atoi(hourPart)
+	if err != nil || hours < -13 || hours > 14 {
+		return nil
+	}
+	minutes, err := strconv.Atoi(minutePart)
+	// VARCHAR result plans retain the offset parsing used when they were stored.
+	if err != nil || (strictOffset && (minutes > 59 || (hours == 14 && minutes != 0))) {
+		return nil
+	}
+	if tz[0] == '-' {
+		minutes = -minutes
+	}
+	offset := time.Duration(hours)*time.Hour + time.Duration(minutes)*time.Minute
+	return time.FixedZone("GMT", int(offset.Seconds()))
 }
 
 // dateOverflowMaxError is a special error to indicate maximum date overflow

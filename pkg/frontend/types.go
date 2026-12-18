@@ -300,6 +300,7 @@ type PrepareStmt struct {
 	PrepareStmt           tree.Statement
 	NativeMode            bool
 	NoUnsignedSubtraction bool
+	timeZone              *time.Location
 	ParamTypes            []byte
 	ColDefData            [][]byte
 	IsCloudNonuser        bool
@@ -1560,6 +1561,7 @@ func (ses *Session) setSessionSysVar(ctx context.Context, name string, val any, 
 	oldMatrixOneNative := false
 	oldNoUnsignedSubtraction := false
 	oldOptimizerHints := ""
+	oldTimeZone := ses.GetTimeZone()
 	if name == "sql_mode" {
 		oldMatrixOneNative = ses.sqlModeHasMatrixOneNative()
 		oldNoUnsignedSubtraction = ses.sqlModeHasNoUnsignedSubtraction()
@@ -1639,6 +1641,9 @@ func (ses *Session) setSessionSysVar(ctx context.Context, name string, val any, 
 		ses.updateSqlModeCaches(oldMatrixOneNative, oldNoUnsignedSubtraction, val)
 	}
 	if err == nil && name == "optimizer_hints" && oldOptimizerHints != val.(string) {
+		ses.cleanCache()
+	}
+	if err == nil && name == "time_zone" && oldTimeZone != ses.GetTimeZone() {
 		ses.cleanCache()
 	}
 	if err == nil && foreignKeyChecks && oldForeignKeyChecks != val {
