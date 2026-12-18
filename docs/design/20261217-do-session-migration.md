@@ -15,8 +15,11 @@ a DO from its parsed body.
 The catalog write preserves the definition bytes through its internal SQL literal.
 The SQL procedure interpreter borrows each parsed `DO` and quoted `PREPARE`
 from the body parsed under its stored creation mode. The interpreter owns
-the body tree throughout the call. Any quoted `PREPARE` captures the owning
-connection's rewrite policy; creation-mode binding, rebind behavior, and the
+the body tree throughout the call. Both direct procedure `DO` and
+procedure-prepared `DO` bind the routine's creation SQL mode during runtime
+evaluation (including derived scalar `SELECT` queries) and restore the
+caller's mode on return. Any quoted `PREPARE` captures the owning
+connection's rewrite policy; creation-mode parsing, rebind behavior, and the
 source-CN migration restriction apply specifically to procedure-prepared `DO`
 (including statements whose stored-mode parse fails or splits into multiple
 statements when caller mode would parse them as a single `DO`). Ordinary

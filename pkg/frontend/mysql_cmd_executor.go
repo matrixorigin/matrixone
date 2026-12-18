@@ -6626,7 +6626,8 @@ func dispatchStmt(ses FeSession,
 	}
 
 	// The client and background paths both resolve and compile EXECUTE before
-	// dispatching its body. Keep the mode bound until the body and any retries
+	// dispatching its body, and procedures execute direct DO under their saved
+	// creation SQL mode. Keep the mode bound until the body and any retries
 	// return, including frontend statements that issue a derived query.
 	stmt := execCtx.stmt
 	switch explain := stmt.(type) {
@@ -6644,8 +6645,8 @@ func dispatchStmt(ses FeSession,
 	} else if execCtx.input != nil && execCtx.input.isBinaryProtExecute {
 		prepared = execCtx.prepareStmt
 	}
-	if prepared != nil && prepared.storedSQLMode {
-		defer execCtx.bindPreparedSQLMode(prepared.schedulingSQLMode)()
+	if mode, ok := dispatchStoredSQLMode(execCtx, stmt, prepared); ok {
+		defer execCtx.bindPreparedSQLMode(mode)()
 	}
 
 	switch sesImpl := ses.(type) {
@@ -6656,6 +6657,18 @@ func dispatchStmt(ses FeSession,
 	default:
 		return moerr.NewInternalError(execCtx.reqCtx, "no such session implementation")
 	}
+}
+
+func dispatchStoredSQLMode(execCtx *ExecCtx, stmt tree.Statement, prepared *PrepareStmt) (string, bool) {
+	if prepared != nil && prepared.storedSQLMode {
+		return prepared.schedulingSQLMode, true
+	}
+	if _, isDo := stmt.(*tree.Do); isDo &&
+		execCtx != nil && execCtx.input != nil &&
+		execCtx.input.procedureStatement && execCtx.input.useParserSQLMode {
+		return execCtx.input.parserSQLMode, true
+	}
+	return "", false
 }
 
 func executeStmt(ses *Session,

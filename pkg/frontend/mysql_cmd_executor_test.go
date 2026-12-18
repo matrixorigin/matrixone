@@ -5991,6 +5991,49 @@ func TestPreparedSQLModeScope(t *testing.T) {
 	}
 }
 
+func TestDispatchStoredSQLMode(t *testing.T) {
+	doStmt := &tree.Do{}
+	selStmt := &tree.Select{}
+
+	mode, ok := dispatchStoredSQLMode(
+		&ExecCtx{input: &UserInput{procedureStatement: true, useParserSQLMode: true, parserSQLMode: "TIME_TRUNCATE_FRACTIONAL"}},
+		doStmt,
+		nil,
+	)
+	require.True(t, ok)
+	require.Equal(t, "TIME_TRUNCATE_FRACTIONAL", mode)
+
+	mode, ok = dispatchStoredSQLMode(
+		&ExecCtx{input: &UserInput{procedureStatement: true, useParserSQLMode: true, parserSQLMode: ""}},
+		doStmt,
+		nil,
+	)
+	require.True(t, ok)
+	require.Equal(t, "", mode)
+
+	_, ok = dispatchStoredSQLMode(
+		&ExecCtx{input: &UserInput{procedureStatement: false, useParserSQLMode: true, parserSQLMode: "TIME_TRUNCATE_FRACTIONAL"}},
+		doStmt,
+		nil,
+	)
+	require.False(t, ok)
+
+	_, ok = dispatchStoredSQLMode(
+		&ExecCtx{input: &UserInput{procedureStatement: true, useParserSQLMode: true, parserSQLMode: "TIME_TRUNCATE_FRACTIONAL"}},
+		selStmt,
+		nil,
+	)
+	require.False(t, ok)
+
+	mode, ok = dispatchStoredSQLMode(
+		&ExecCtx{input: &UserInput{procedureStatement: true, useParserSQLMode: true, parserSQLMode: ""}},
+		&tree.Execute{},
+		&PrepareStmt{storedSQLMode: true, schedulingSQLMode: "ANSI_QUOTES"},
+	)
+	require.True(t, ok)
+	require.Equal(t, "ANSI_QUOTES", mode)
+}
+
 func TestBackgroundSessionInheritsUpstreamSQLMode(t *testing.T) {
 	ctx := defines.AttachAccountId(context.TODO(), catalog.System_Account)
 	setPu("", config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil))
