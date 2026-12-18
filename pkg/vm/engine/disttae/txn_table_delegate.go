@@ -151,6 +151,19 @@ func (tbl *txnTableDelegate) CollectChanges(ctx context.Context, from, to types.
 	return tbl.origin.CollectChanges(ctx, from, to, skipDeletes, mp)
 }
 
+func (tbl *txnTableDelegate) CreatedInCurrentTxn(ctx context.Context) (bool, error) {
+	if tbl == nil {
+		return false, nil
+	}
+	if tbl.combined.is {
+		return tbl.combined.tbl.CreatedInCurrentTxn(ctx)
+	}
+	if tbl.origin == nil {
+		return false, nil
+	}
+	return tbl.origin.CreatedInCurrentTxn(ctx)
+}
+
 func (tbl *txnTableDelegate) CollectObjectList(ctx context.Context, from, to types.TS, bat *batch.Batch, mp *mpool.MPool) error {
 	if tbl.combined.is {
 		return tbl.combined.tbl.CollectObjectList(ctx, from, to, bat, mp)

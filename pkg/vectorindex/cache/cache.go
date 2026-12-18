@@ -229,6 +229,8 @@ type VectorIndexSearch struct {
 	ttlMu       sync.Mutex  // serializes sliding TTL renewal with eviction claims
 	stale       atomic.Bool // set by the IsStale freshness check; reclaimed next sweep. Separate from
 	// ExpireAt so a concurrent Search's extend() (sliding TTL) can't un-mark a stale entry.
+	emptyUsers       int  // protected by ttlMu; searches that may use an empty load
+	emptyDetached    bool // protected by ttlMu; last user destroys the detached entry
 	evicting         atomic.Bool
 	invalidationOnce sync.Once
 	destroyed        chan struct{}
@@ -244,7 +246,10 @@ type VectorIndexSearch struct {
 	invalidationResult  atomic.Pointer[entryLoadResult]
 }
 
-type entryLoadResult struct{ err error }
+type entryLoadResult struct {
+	err             error
+	emptyGeneration bool
+}
 
 func newVectorIndexSearch(algo VectorIndexSearchIf) *VectorIndexSearch {
 	s := &VectorIndexSearch{Algo: algo, destroyed: make(chan struct{}), ready: make(chan struct{}), evictionResultReady: make(chan struct{})}
@@ -471,6 +476,9 @@ func (s *VectorIndexSearch) recoverInvalidation(reason string) (supported bool, 
 func (s *VectorIndexSearch) beginEviction(recheckTTL bool) bool {
 	s.ttlMu.Lock()
 	defer s.ttlMu.Unlock()
+	if s.emptyDetached {
+		return false
+	}
 	if recheckTTL {
 		// Search renews ExpireAt under the same gate. The final TTL check and
 		// claim are therefore atomic with respect to a sliding renewal.
@@ -528,12 +536,13 @@ func (s *VectorIndexSearch) Load(sqlproc *sqlexec.SqlProcess) (err error) {
 		}
 		return moerr.NewInvalidStateNoCtx("index entry already initialized")
 	}
+	var emptyGeneration bool
 	defer func() {
 		if p := recover(); p != nil {
 			err = moerr.ConvertPanicError(searchContext(sqlproc), p)
 			s.Status.Store(STATUS_ERROR)
 		}
-		s.loadResult.Store(&entryLoadResult{err: err})
+		s.loadResult.Store(&entryLoadResult{err: err, emptyGeneration: err == nil && emptyGeneration})
 		s.Mutex.Unlock()
 		s.markReady()
 	}()
@@ -559,6 +568,10 @@ func (s *VectorIndexSearch) Load(sqlproc *sqlexec.SqlProcess) (err error) {
 			s.Status.Store(STATUS_ERROR)
 		}
 		return err
+	}
+	if algo, ok := s.Algo.(interface{ EmptyGeneration() bool }); ok {
+		// Record the generation under the same lock that protects Load and Destroy.
+		emptyGeneration = algo.EmptyGeneration()
 	}
 	// Loaded
 	s.Status.Store(STATUS_LOADED)
@@ -889,6 +902,51 @@ func (c *VectorIndexCache) finishEviction(key string, algo *VectorIndexSearch, i
 	return true
 }
 
+// pinEmptyUser keeps a loading or empty entry alive across retirement. A
+// ready populated entry uses the ordinary search lock and eviction protocol.
+// If detachment won before admission, the caller repeats the map lookup.
+func (s *VectorIndexSearch) pinEmptyUser() (pinned, detached bool) {
+	if result := s.loadResult.Load(); result != nil && !result.emptyGeneration {
+		return false, false
+	}
+	s.ttlMu.Lock()
+	defer s.ttlMu.Unlock()
+	if s.emptyDetached {
+		return false, true
+	}
+	s.emptyUsers++
+	return true, false
+}
+
+// retireEmptyGeneration unlinks only the loader's entry. Already admitted
+// callers can still search it. Ordinary invalidation claims exclude retirement.
+func (c *VectorIndexCache) retireEmptyGeneration(key string, entry *VectorIndexSearch) {
+	if !c.beginCleanup() {
+		return
+	}
+	entry.ttlMu.Lock()
+	if entry.evicting.Load() || !c.IndexMap.CompareAndDelete(key, entry) {
+		entry.ttlMu.Unlock()
+		c.cleanups.Done()
+		return
+	}
+	// The loader still has its pin. Transfer cleanup to the last user so
+	// shutdown joins destruction even though the entry is no longer mapped.
+	entry.emptyDetached = true
+	entry.ttlMu.Unlock()
+}
+
+func (c *VectorIndexCache) unpinEmptyUser(entry *VectorIndexSearch) {
+	entry.ttlMu.Lock()
+	entry.emptyUsers--
+	destroy := entry.emptyDetached && entry.emptyUsers == 0
+	entry.ttlMu.Unlock()
+	if destroy {
+		defer c.cleanups.Done()
+		entry.Destroy()
+	}
+}
+
 func (c *VectorIndexCache) discardFailedLoad(key string, algo *VectorIndexSearch) {
 	if !c.beginCleanup() {
 		return
@@ -1040,7 +1098,7 @@ func (c *VectorIndexCache) SearchInto(sqlproc *sqlexec.SqlProcess, key string, n
 func (c *VectorIndexCache) search(sqlproc *sqlexec.SqlProcess, key string, newalgo VectorIndexSearchIf,
 	query any, rt vectorindex.RuntimeConfig, out *vectorindex.SearchOutput, into bool) (any, []float64, error) {
 	ctx := searchContext(sqlproc)
-	for attempt := 0; ; attempt++ {
+	for attempt := 0; ; {
 		if err := ctx.Err(); err != nil {
 			return nil, nil, err
 		}
@@ -1063,9 +1121,23 @@ func (c *VectorIndexCache) search(sqlproc *sqlexec.SqlProcess, key string, newal
 			c.lifecycleMu.Unlock()
 		}
 		entry := value.(*VectorIndexSearch)
+		pinned, detached := entry.pinEmptyUser()
+		if detached {
+			// A successful empty load was unlinked before this caller joined.
+			// Its retirement does not consume the invalidation retry budget.
+			continue
+		}
+		if pinned {
+			defer c.unpinEmptyUser(entry)
+		}
 		var err error
 		if !loaded {
 			err = entry.Load(sqlproc)
+			if err == nil && entry.loadResult.Load().emptyGeneration {
+				// Let the loader serve the empty result, then retire this exact entry
+				// even if the request was canceled or the search failed after Load.
+				defer c.retireEmptyGeneration(key, entry)
+			}
 			if e := entry.invalidationError(ctx); e != nil {
 				return nil, nil, e
 			}
@@ -1184,6 +1256,7 @@ func (c *VectorIndexCache) search(sqlproc *sqlexec.SqlProcess, key string, newal
 			}
 			return nil, nil, c.resolveShutdown(errCacheClosed)
 		}
+		attempt++
 	}
 }
 
