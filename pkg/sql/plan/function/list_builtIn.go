@@ -93,20 +93,35 @@ func versionedBuiltin(fn FuncNew, latest []overload) FuncNew {
 	return fn
 }
 
-func versionedPeriodBuiltin(id int, legacy, current executeLogicOfOverload) FuncNew {
-	// Keep the seven released signatures in catalog order.
-	signatures := [...][2]types.T{
-		{types.T_int64, types.T_int64},
-		{types.T_uint64, types.T_int64},
-		{types.T_int64, types.T_uint64},
-		{types.T_uint64, types.T_uint64},
-		{types.T_float64, types.T_int64},
-		{types.T_int64, types.T_float64},
-		{types.T_float64, types.T_float64},
+// Keep the seven released signatures in catalog order.
+var periodSignatures = [...][2]types.T{
+	{types.T_int64, types.T_int64},
+	{types.T_uint64, types.T_int64},
+	{types.T_int64, types.T_uint64},
+	{types.T_uint64, types.T_uint64},
+	{types.T_float64, types.T_int64},
+	{types.T_int64, types.T_float64},
+	{types.T_float64, types.T_float64},
+}
+
+func IsLegacyPeriodOverload(id int64) bool {
+	fid, slot := DecodeOverloadID(id)
+	return (fid == PERIOD_ADD || fid == PERIOD_DIFF) && slot >= 0 && slot < int32(len(periodSignatures))
+}
+
+func LegacyPeriodOverloadIndex(id int64) (int32, bool) {
+	fid, slot := DecodeOverloadID(id)
+	count := int32(len(periodSignatures))
+	if (fid == PERIOD_ADD || fid == PERIOD_DIFF) && slot >= count && slot < 2*count {
+		return slot - count, true
 	}
+	return 0, false
+}
+
+func versionedPeriodBuiltin(id int, legacy, current executeLogicOfOverload) FuncNew {
 	overloads := func(exec executeLogicOfOverload) []overload {
-		result := make([]overload, len(signatures))
-		for i, signature := range signatures {
+		result := make([]overload, len(periodSignatures))
+		for i, signature := range periodSignatures {
 			result[i] = overload{
 				overloadId: i,
 				args:       []types.T{signature[0], signature[1]},
