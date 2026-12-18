@@ -14,10 +14,18 @@
 
 package optools
 
-import "testing"
+import (
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
 
-// The pooled embedded wave runs each root exactly once: a racy root from the
-// package's race binary, every other root from the binary built without
+// The pooled embedded wave runs each root exactly once: a rotated root from
+// the package's race binary, every other root from the binary built without
 // -race. Each test binary here applies -test.run and -test.skip itself and
 // records what it ran.
 func TestEmbeddedPoolRunsOnlyRacyRootsUnderRace(t *testing.T) {
@@ -77,12 +85,12 @@ function logger() { printf '%s %s\n' "$1" "$2" >> "$CASE_DIR/messages"; }
 trap handle_ut_termination TERM
 UT_PARALLEL=8 OSTYPE_PREFIX=linux UT_EMBEDDED_BATCHES=4 UT_EMBEDDED_PACKAGE_PARALLEL=4
 UT_PREBUILD_MIN_FREE_KB=1 UT_TIMEOUT=17 TAGS=matrixone_test
-UT_EMBEDDED_RACE_SCOPE=racy
+UT_RACE_SCOPE=rotate
 root=github.com/matrixorigin/matrixone/pkg/tests
 scope="$root/upgrade"$'\n'"$root/arrowload"$'\n'"$root/sqlintegration/multicn"$'\n'"$root/dml"$'\n'"$root/sqlintegration"$'\n'"$root/issues"
 shard_engine=1 engine_package=example/engine engine_race_parallel=3
 function run_engine_stage() { ENGINE_STAGE_DONE=1; }
-# TestZ is racy in source but missing from the binary: harmless.
+# TestZ is selected in source but missing from the binary: harmless.
 function list_racy_test_roots() {
  local dir
  printf '%s\n' "$@" > "$CASE_DIR/classified"
@@ -158,9 +166,9 @@ function list_racy_test_roots() {
  printf '%s\tTestA2\n%s\tTestA9\n' "$CASE_DIR/da" "$CASE_DIR/da"
 }
 case "$MODE" in
- scope-all) UT_EMBEDDED_RACE_SCOPE=all ;;
- scope-invalid) UT_EMBEDDED_RACE_SCOPE=some ;;
- *) UT_EMBEDDED_RACE_SCOPE=racy ;;
+ scope-all) UT_RACE_SCOPE=all ;;
+ scope-invalid) UT_RACE_SCOPE=some ;;
+ *) UT_RACE_SCOPE=rotate ;;
 esac
 [[ "$MODE" != bad-divisor ]] || UT_NORACE_COST_DIVISOR=0
 split_pooled_jobs_by_race_need || exit 90
@@ -193,9 +201,9 @@ example/a|da|a.test|^(TestA2|TestA9)\$||0|15000"
 esac
 [[ "$(dump)" == "$expected" ]] || { printf 'got:\n%s\nwant:\n%s\n' "$(dump)" "$expected" >&2; exit 93; }
 case "$MODE" in
- classifier-failure) grep -q 'cannot classify embedded roots' "$CASE_DIR/messages" || exit 94 ;;
- bad-output|unknown-dir) grep -q 'unexpected classifier output' "$CASE_DIR/messages" || exit 95 ;;
- scope-invalid) grep -q 'UT_EMBEDDED_RACE_SCOPE must be racy or all' "$CASE_DIR/messages" || exit 96 ;;
+ classifier-failure) grep -q 'cannot select the rotation bucket' "$CASE_DIR/messages" || exit 94 ;;
+ bad-output|unknown-dir) grep -q 'unexpected racyroots output' "$CASE_DIR/messages" || exit 95 ;;
+ scope-invalid) grep -q 'UT_RACE_SCOPE must be rotate or all' "$CASE_DIR/messages" || exit 96 ;;
  bad-divisor) grep -q 'UT_NORACE_COST_DIVISOR must be a positive integer' "$CASE_DIR/messages" || exit 97 ;;
 esac
 `
@@ -207,4 +215,443 @@ esac
 			}
 		})
 	}
+}
+
+func TestEmbedRaceJobsKeepFixtureGroupsAndCoverage(t *testing.T) {
+	t.Parallel()
+	script := `source ./run_ut.sh UT
+function logger() { :; }
+package=github.com/matrixorigin/matrixone/pkg/embed
+binary="$CASE_DIR/embed.test"
+touch "$binary" "$CASE_DIR/embed.norace.test"
+chmod +x "$binary" "$CASE_DIR/embed.norace.test"
+UT_RACE_SCOPE=rotate
+UT_RACE_COST_PROFILE="$CASE_DIR/profile"
+classified=(TestSingle1 TestSingle2 TestDual TestA TestB TestC TestUnknown)
+function list_racy_test_roots() {
+    printf 'embed\t%s\n' "${classified[@]}"
+}
+for mode in split missing invalid sparse whole; do
+    printf '%s\tTestSingle1\t5000\tsingle-cn\n%s\tTestSingle2\t5000\tsingle-cn\n%s\tTestDual\t10000\tdual-cn\n' "$package" "$package" "$package" > "$UT_RACE_COST_PROFILE"
+    if [[ "$mode" != sparse ]]; then
+        for name in TestA TestB TestC; do printf '%s\t%s\t10000\n' "$package" "$name" >> "$UT_RACE_COST_PROFILE"; done
+    fi
+    race_packages=("$package" "$package")
+    race_dirs=(embed embed)
+    race_binaries=("$binary" "$binary")
+    race_patterns=('^(TestSingle1|TestSingle2|TestA|TestB|TestOther)$' '^(TestC|TestDual|TestUnknown)$')
+    race_deadlines=(71 71)
+    race_costs=(30000 30000)
+    race_skips=()
+    case "$mode" in
+        missing) rm "$UT_RACE_COST_PROFILE" ;;
+        invalid) printf '%s\tTestA\tbad\n' "$package" >> "$UT_RACE_COST_PROFILE" ;;
+        whole) race_patterns[0]='.*'; race_patterns[1]='^$' ;;
+    esac
+    split_pooled_jobs_by_race_need || exit 90
+    expected=3
+    [[ "$mode" != split ]] || expected=7
+    [[ ${#race_patterns[@]} == "$expected" ]] || { echo "$mode $expected ${race_patterns[*]}"; exit 91; }
+    for root in "${classified[@]}" TestOther; do
+        hits=0
+        for i in "${!race_patterns[@]}"; do
+            [[ "$root" =~ ${race_patterns[i]} ]] || continue
+            [[ -z "${race_skips[i]}" || ! "$root" =~ ${race_skips[i]} ]] || continue
+            hits=$((hits+1))
+            [[ "${race_deadlines[i]}" == 71 && "${race_dirs[i]}" == embed && "${race_packages[i]}" == "$package" ]] || exit 92
+            if [[ "$root" == TestOther ]]; then
+                [[ "${race_binaries[i]}" == "$CASE_DIR/embed.norace.test" ]] || exit 93
+            else
+                [[ "${race_binaries[i]}" == "$binary" ]] || exit 94
+            fi
+        done
+        [[ "$hits" == 1 ]] || { echo "$mode $root ran $hits times"; exit 95; }
+    done
+    if [[ "$mode" == split ]]; then
+        [[ TestSingle1 =~ ${race_patterns[2]} && TestSingle2 =~ ${race_patterns[2]} && TestDual =~ ${race_patterns[3]} ]] || exit 96
+        [[ "${race_costs[*]:2}" == "21000 20000 20000 20000 20000" ]] || exit 97
+    fi
+done
+`
+	if out, err := scheduleHarness(t, script); err != nil {
+		t.Fatalf("embed race jobs: %v\n%s", err, out)
+	}
+}
+
+// race_rotation_args turns UT_RACE_ROTATION and its seed into racyroots
+// flags, and a scheduled run defaults to every embedded root under -race.
+func TestRaceRotationArgs(t *testing.T) {
+	t.Parallel()
+	script := `unset UT_RACE_SCOPE
+if [[ -n "${EVENT:-}" ]]; then printf '%s' "$EVENT" > "$CASE_DIR/event.json"; export GITHUB_EVENT_PATH="$CASE_DIR/event.json"; else unset GITHUB_EVENT_PATH; fi
+[[ -z "${SCOPE_OVERRIDE:-}" ]] || UT_RACE_SCOPE=$SCOPE_OVERRIDE
+source ./run_ut.sh UT
+function logger() { printf '%s %s\n' "$1" "$2" >> "$CASE_DIR/messages"; }
+got=$(race_rotation_args | tr '\n' ' ') || exit 90
+[[ "$got" == "$WANT" ]] || { printf 'got %q want %q\n' "$got" "$WANT" >&2; exit 91; }
+[[ -z "$WARN" ]] || grep -q "$WARN" "$CASE_DIR/messages" || exit 92
+[[ "$UT_RACE_SCOPE" == "$SCOPE" ]] || { printf 'scope %s want %s\n' "$UT_RACE_SCOPE" "$SCOPE" >&2; exit 93; }
+[[ "$UT_TIMEOUT" == "${WANT_TIMEOUT:-40}" ]] || { printf 'UT_TIMEOUT %s want %s\n' "$UT_TIMEOUT" "${WANT_TIMEOUT:-40}" >&2; exit 94; }
+`
+	today := time.Now().UTC().Format("2006-01-02")
+	for _, tc := range []struct {
+		name string
+		env  []string
+	}{
+		{"default", []string{"UT_RACE_ROTATION_SEED=abc123", "WANT=-rotate 16 -seed abc123 ", "SCOPE=rotate"}},
+		{"explicit", []string{"UT_RACE_ROTATION=7", "UT_RACE_ROTATION_SEED=s", "WANT=-rotate 7 -seed s ", "SCOPE=rotate"}},
+		{"off", []string{"UT_RACE_ROTATION=0", "WANT=", "SCOPE=rotate"}},
+		// The harness checkout is not a repository: fall back to the date.
+		{"no-commit", []string{"WANT=-rotate 16 -seed " + today + " ", "SCOPE=rotate"}},
+		{"bad-mod", []string{"UT_RACE_ROTATION=x", "UT_RACE_ROTATION_SEED=s", "WANT=-rotate 1 -seed s ", "WARN=UT_RACE_ROTATION must be", "SCOPE=rotate"}},
+		{"bad-seed", []string{"UT_RACE_ROTATION_SEED=a b", "WANT=-rotate 1 -seed all ", "WARN=UT_RACE_ROTATION_SEED must be", "SCOPE=rotate"}},
+		// The nightly run races every root and doubles the per-package timeout.
+		{"nightly", []string{"GITHUB_EVENT_NAME=schedule", "UT_RACE_ROTATION_SEED=s", "WANT=-rotate 16 -seed s ", "SCOPE=all", "WANT_TIMEOUT=80"}},
+		{"nightly-dispatch", []string{"GITHUB_EVENT_NAME=workflow_dispatch", "UT_RACE_ROTATION_SEED=s", "WANT=-rotate 16 -seed s ", "SCOPE=all", "WANT_TIMEOUT=80"}},
+		{"nightly-override", []string{"GITHUB_EVENT_NAME=schedule", "SCOPE_OVERRIDE=rotate", "UT_RACE_ROTATION_SEED=s", "WANT=-rotate 16 -seed s ", "SCOPE=rotate", "WANT_TIMEOUT=80"}},
+		{"nightly-explicit", []string{"UT_NIGHTLY=1", "UT_RACE_ROTATION_SEED=s", "WANT=-rotate 16 -seed s ", "SCOPE=all", "WANT_TIMEOUT=80"}},
+		{"nightly-off", []string{"GITHUB_EVENT_NAME=schedule", "UT_NIGHTLY=0", "UT_RACE_ROTATION_SEED=s", "WANT=-rotate 16 -seed s ", "SCOPE=rotate"}},
+		// A PR seeds by its number: reruns and new pushes keep the share.
+		{"pr-event", []string{"EVENT={\"pull_request\":{\"number\":34923,\"head\":{\"sha\":\"abc\"}}}", "WANT=-rotate 16 -seed pr-34923 ", "SCOPE=rotate"}},
+		{"pr-event-explicit-seed", []string{"EVENT={\"pull_request\":{\"number\":7}}", "UT_RACE_ROTATION_SEED=s", "WANT=-rotate 16 -seed s ", "SCOPE=rotate"}},
+		{"non-pr-event", []string{"EVENT={\"ref\":\"refs/heads/main\"}", "WANT=-rotate 16 -seed " + today + " ", "SCOPE=rotate"}},
+		{"bad-event", []string{"EVENT={\"pull_request\":{\"number\":\"1; rm\"}}", "WANT=-rotate 16 -seed " + today + " ", "SCOPE=rotate"}},
+		{"profile", []string{"UT_RACE_COST_PROFILE=/dev/null", "UT_RACE_ROTATION_SEED=s", "WANT=-rotate 16 -seed s -profile /dev/null ", "SCOPE=rotate"}},
+		{"missing-profile", []string{"UT_RACE_COST_PROFILE=/nonexistent/profile.tsv", "UT_RACE_ROTATION_SEED=s", "WANT=-rotate 16 -seed s ", "SCOPE=rotate"}},
+		{"pull-request", []string{"GITHUB_EVENT_NAME=pull_request_target", "UT_RACE_ROTATION_SEED=s", "WANT=-rotate 16 -seed s ", "SCOPE=rotate"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			env := append([]string{"GITHUB_EVENT_NAME=", "WARN=", "UT_TIMEOUT=40"}, tc.env...)
+			if out, err := scheduleHarness(t, script, env...); err != nil {
+				t.Fatalf("%v\n%s", err, out)
+			}
+		})
+	}
+}
+
+// Make gives the nightly run twice the hard budget; an explicit value wins.
+func TestNightlyHardTimeout(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{nil, "0 120m"},
+		{[]string{"GITHUB_EVENT_NAME=pull_request_target"}, "0 120m"},
+		{[]string{"GITHUB_EVENT_NAME=schedule"}, "1 240m"},
+		{[]string{"GITHUB_EVENT_NAME=workflow_dispatch"}, "1 240m"},
+		{[]string{"UT_NIGHTLY=1"}, "1 240m"},
+		{[]string{"GITHUB_EVENT_NAME=schedule", "UT_HARD_TIMEOUT=300m"}, "1 300m"},
+	} {
+		args := append([]string{"--no-print-directory", "-s", "-f", "Makefile", "-f", "-", "print-nightly"}, tc.args...)
+		cmd := exec.CommandContext(t.Context(), "make", args...)
+		cmd.Dir = ".."
+		cmd.Stdin = strings.NewReader(".PHONY: print-nightly\nprint-nightly:\n\t@printf '%s %s\\n' \"$$UT_NIGHTLY\" \"$$UT_HARD_TIMEOUT\"\n")
+		for _, value := range os.Environ() {
+			key, _, _ := strings.Cut(value, "=")
+			if strings.HasPrefix(key, "UT_") || strings.HasPrefix(key, "GITHUB_") || key == "MAKEFLAGS" || key == "MFLAGS" || key == "MAKEOVERRIDES" {
+				continue
+			}
+			cmd.Env = append(cmd.Env, value)
+		}
+		out, err := cmd.Output()
+		if err != nil {
+			t.Fatalf("%v: %v", tc.args, err)
+		}
+		if got := strings.TrimSpace(string(out)); got != tc.want {
+			t.Errorf("%v: got %q, want %q", tc.args, got, tc.want)
+		}
+	}
+}
+
+// go test stages rotate whole packages: the bucket runs with -race, the rest
+// in a second go test without it; any doubt runs everything under -race.
+func TestGoTestRaceRotated(t *testing.T) {
+	t.Parallel()
+	script := `source ./run_ut.sh UT
+function logger() { printf '%s %s\n' "$1" "$2" >> "$CASE_DIR/messages"; }
+UT_RACE_SCOPE=$SCOPE
+function list_race_rotation_packages() {
+ printf '%s\n' "$@" > "$CASE_DIR/asked"
+ case "$MODE" in
+  fail) return 3 ;;
+  bad) printf 'example/zzz\n' ;;
+  none) ;;
+  *) printf 'example/b\nexample/d\n' ;;
+ esac
+}
+select_race_rotation_packages example/a example/b example/c example/d
+status=0
+go_test_race_rotated $'example/a\nexample/b' -short -p 2 example/c example/d || status=$?
+[[ "$status" == "$WANT_STATUS" ]] || { printf 'status %s want %s\n' "$status" "$WANT_STATUS" >&2; exit 90; }
+[[ -z "$WARN" ]] || grep -q "$WARN" "$CASE_DIR/messages" || exit 91
+diff <(printf '%s' "$WANT_CALLS") "$CASE_DIR/calls" >&2 || exit 92
+`
+	mock := `#!/bin/bash
+if [[ "$1" == version ]]; then exit 0; fi
+[[ "$1" == test ]] || exit 99
+shift
+race=0
+args=()
+for arg; do
+ case "$arg" in
+  -race) race=1 ;;
+  -mod=*|-vet=*|-gcflags=*) ;;
+  *) args+=("$arg") ;;
+ esac
+done
+printf 'race=%s %s\n' "$race" "${args[*]}" >> "$CASE_DIR/calls"
+if [[ "$race" == 1 ]]; then exit "${FAIL_RACE:-0}"; fi
+exit "${FAIL_NORACE:-0}"
+`
+	// The scope argument lists packages, the trailing ones arrive as plain
+	// go test arguments: the wrapper only splits its first argument.
+	for _, tc := range []struct {
+		name string
+		env  []string
+	}{
+		{"rotate", []string{"SCOPE=rotate", "WANT_STATUS=0", "WANT_CALLS=race=1 -short -p 2 example/c example/d example/b\nrace=0 -short -p 2 example/c example/d example/a\n"}},
+		{"none-selected", []string{"SCOPE=rotate", "MODE=none", "WANT_STATUS=0", "WANT_CALLS=race=0 -short -p 2 example/c example/d example/a example/b\n"}},
+		{"all", []string{"SCOPE=all", "WANT_STATUS=0", "WANT_CALLS=race=1 -short -p 2 example/c example/d example/a example/b\n"}},
+		{"invalid-scope", []string{"SCOPE=some", "WANT_STATUS=0", "WARN=must be rotate or all", "WANT_CALLS=race=1 -short -p 2 example/c example/d example/a example/b\n"}},
+		{"classifier-failure", []string{"SCOPE=rotate", "MODE=fail", "WANT_STATUS=0", "WARN=cannot select the package rotation bucket", "WANT_CALLS=race=1 -short -p 2 example/c example/d example/a example/b\n"}},
+		{"unexpected-package", []string{"SCOPE=rotate", "MODE=bad", "WANT_STATUS=0", "WARN=unexpected racyroots package", "WANT_CALLS=race=1 -short -p 2 example/c example/d example/a example/b\n"}},
+		{"norace-fails", []string{"SCOPE=rotate", "FAIL_NORACE=1", "WANT_STATUS=1", "WANT_CALLS=race=1 -short -p 2 example/c example/d example/b\nrace=0 -short -p 2 example/c example/d example/a\n"}},
+		// Both run; the first failure wins.
+		{"both-fail", []string{"SCOPE=rotate", "FAIL_RACE=2", "FAIL_NORACE=1", "WANT_STATUS=2", "WANT_CALLS=race=1 -short -p 2 example/c example/d example/b\nrace=0 -short -p 2 example/c example/d example/a\n"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			env := append([]string{"MODE=", "WARN=", "FAIL_RACE=0", "FAIL_NORACE=0"}, tc.env...)
+			if out, err := scheduleHarnessWithMock(t, script, mock, env...); err != nil {
+				t.Fatalf("%v\n%s", err, out)
+			}
+		})
+	}
+}
+
+// prebuiltRotationMock builds a fake test binary for go test -c, recording
+// whether it was built with -race, and records every test2json dispatch as
+// BINARY<TAB>RUN<TAB>SKIP.
+const prebuiltRotationMock = `#!/bin/bash
+case "$1" in
+ version) exit 0 ;;
+ list) printf '%s\t%s\n' "$CASE_DIR" "$PKG"; exit 0 ;;
+ test)
+  [[ " $* " == *' -c '* ]] || exit 97
+  race=0; output=""; previous=""
+  for arg; do
+   [[ "$arg" == -race ]] && race=1
+   [[ "$previous" == -o ]] && output=$arg
+   previous=$arg
+  done
+  printf '%s %s\n' "${output##*/}" "$race" >> "$CASE_DIR/builds"
+  [[ "$race" == 1 || "${NORACE_BUILD_FAILS:-0}" != 1 ]] || exit 3
+  printf '#!/bin/bash\nprintf "TestA\\nTestB\\nTestC\\nTestD\\n"\n' > "$output"
+  chmod +x "$output"
+  exit 0
+  ;;
+ tool)
+  bin=""; run=""; skip=""
+  for arg; do
+   case "$arg" in
+    *.test) bin=${arg##*/} ;;
+    -test.run=*) run=${arg#*=} ;;
+    -test.skip=*) skip=${arg#*=} ;;
+   esac
+  done
+  printf '%s\t%s\t%s\n' "$bin" "$run" "$skip" >> "$CASE_DIR/runs"
+  exit 0
+  ;;
+esac
+exit 99
+`
+
+// The engine and plan stages rotate per root: their shards run from a binary
+// built without -race and skip this run's bucket, which one more job runs
+// from the race binary.
+func TestPrebuiltStagesRotateRoots(t *testing.T) {
+	t.Parallel()
+	script := `source ./run_ut.sh UT
+function logger() { printf '%s %s\n' "$1" "$2" >> "$CASE_DIR/messages"; }
+UT_RACE_SCOPE=$SCOPE
+function list_racy_test_roots() {
+ printf '%s\n' "$@" >> "$CASE_DIR/classified"
+ case "$MODE" in
+  fail) return 3 ;;
+  bad) printf '/elsewhere\tTestB\n' ;;
+  *) printf '%s\tTestB\n%s\tTestD\n' "$CASE_DIR" "$CASE_DIR" ;;
+ esac
+}
+case "$STAGE" in
+ engine)
+  ENGINE_RACE_REPORT="$CASE_DIR/engine-report"
+  ENGINE_RACE_REPORT_READY="$ENGINE_RACE_REPORT.ready"
+  ENGINE_RACE_TEST_BINARY="$CASE_DIR/engine.test"
+  run_engine_race_shards "$PKG" 2 || exit 90
+  race=engine.test norace=engine.norace.test
+  ;;
+ plan)
+  PLAN_RACE_SHARDS=2 PLAN_RACE_PARALLEL=1
+  run_plan_race_shards "$PKG" || exit 90
+  race=$(basename "$(plan_race_test_binary_path)") norace=$(basename "$(plan_norace_test_binary_path)")
+  ;;
+esac
+sort "$CASE_DIR/builds" | sed "s#^$race #RACE #; s#^$norace #NORACE #" > "$CASE_DIR/builds.sorted"
+diff <(printf '%s' "$WANT_BUILDS") "$CASE_DIR/builds.sorted" >&2 || exit 91
+# Every dispatch: binary kind, whether it carries a run filter, its skip.
+while IFS=$'\t' read -r bin run skip; do
+ case "$bin" in "$race") kind=RACE ;; "$norace") kind=NORACE ;; *) kind="?$bin" ;; esac
+ printf '%s %s\n' "$kind" "$skip"
+ [[ "$kind" != RACE || -z "$skip" ]] || exit 92
+ [[ "$kind" != RACE || "$WANT_RACE_RUN" == '*' || "$run" == "$WANT_RACE_RUN" ]] || { printf 'race run %s\n' "$run" >&2; exit 93; }
+done < "$CASE_DIR/runs" | sort | uniq -c | sed 's/^ *//' > "$CASE_DIR/runs.sorted"
+diff <(printf '%s' "$WANT_RUNS") "$CASE_DIR/runs.sorted" >&2 || exit 94
+[[ -z "$WARN" ]] || grep -q "$WARN" "$CASE_DIR/messages" || { cat "$CASE_DIR/messages" >&2; exit 95; }
+`
+	const rotated = "2 NORACE ^(TestB|TestD)$\n1 RACE \n"
+	const allRace = "2 RACE \n"
+	for _, stage := range []struct{ name, pkg string }{
+		{"engine", "github.com/matrixorigin/matrixone/pkg/vm/engine/test"},
+		{"plan", "example/plan"},
+	} {
+		for _, tc := range []struct {
+			name string
+			env  []string
+		}{
+			{"rotate", []string{"SCOPE=rotate", "WANT_BUILDS=NORACE 0\nRACE 1\n", "WANT_RACE_RUN=^(TestB|TestD)$", "WANT_RUNS=" + rotated}},
+			{"all", []string{"SCOPE=all", "WANT_BUILDS=RACE 1\n", "WANT_RACE_RUN=*", "WANT_RUNS=" + allRace}},
+			{"norace-build-fails", []string{"SCOPE=rotate", "NORACE_BUILD_FAILS=1", "WANT_BUILDS=NORACE 0\nRACE 1\n", "WANT_RACE_RUN=*", "WANT_RUNS=" + allRace, "WARN=without -race; every root runs under -race"}},
+			{"classifier-failure", []string{"SCOPE=rotate", "MODE=fail", "WANT_BUILDS=NORACE 0\nRACE 1\n", "WANT_RACE_RUN=*", "WANT_RUNS=" + allRace, "WARN=cannot select the rotation bucket"}},
+			{"unexpected-output", []string{"SCOPE=rotate", "MODE=bad", "WANT_BUILDS=NORACE 0\nRACE 1\n", "WANT_RACE_RUN=*", "WANT_RUNS=" + allRace, "WARN=unexpected racyroots output"}},
+		} {
+			t.Run(stage.name+"/"+tc.name, func(t *testing.T) {
+				t.Parallel()
+				env := append([]string{"STAGE=" + stage.name, "PKG=" + stage.pkg, "MODE=", "WARN="}, tc.env...)
+				if out, err := scheduleHarnessWithMock(t, script, prebuiltRotationMock, env...); err != nil {
+					t.Fatalf("%v\n%s", err, out)
+				}
+			})
+		}
+	}
+}
+
+// touchedRepos builds an upstream repository whose main moved on after a PR
+// branched off, and a depth-1 clone of the PR head, like the CI checkout.
+// It returns the clone, the upstream URL and main's tip.
+func touchedRepos(t *testing.T) (string, string, string) {
+	t.Helper()
+	root := t.TempDir()
+	upstream := filepath.Join(root, "upstream")
+	git := func(dir string, args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", dir, "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"}, args...)...)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	write := func(name, content string) {
+		t.Helper()
+		path := filepath.Join(upstream, name)
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.MkdirAll(upstream, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	git(upstream, "init", "-q", "-b", "main")
+	write("pkg/m/m_test.go", "package m\n")
+	write("pkg/p/p_test.go", "package p\n")
+	git(upstream, "add", ".")
+	git(upstream, "commit", "-q", "-m", "fork point")
+	git(upstream, "checkout", "-q", "-b", "pr")
+	for i := 0; i < 3; i++ {
+		write("pkg/p/p_test.go", fmt.Sprintf("package p\n\n// %d\n", i))
+		write("pkg/p/p.go", fmt.Sprintf("package p\n\n// %d\n", i))
+		git(upstream, "commit", "-q", "-am", "pr")
+	}
+	git(upstream, "checkout", "-q", "main")
+	// Main changes another test file after the fork: not the PR's change.
+	write("pkg/m/m_test.go", "package m\n\n// main\n")
+	git(upstream, "commit", "-q", "-am", "main")
+	base := git(upstream, "rev-parse", "HEAD")
+	clone := filepath.Join(root, "clone")
+	url := "file://" + upstream
+	if out, err := exec.Command("git", "clone", "-q", "--depth=1", "--branch", "pr", url, clone).CombinedOutput(); err != nil {
+		t.Fatalf("clone: %v\n%s", err, out)
+	}
+	return clone, url, base
+}
+
+// The PR's touched test files are diffed from the merge base with its base
+// commit, deepening a shallow checkout as needed; any doubt leaves only the
+// rotation bucket.
+func TestPrepareRaceTouchedDiff(t *testing.T) {
+	t.Parallel()
+	clone, url, base := touchedRepos(t)
+	script := `source ./run_ut.sh UT
+function logger() { printf '%s %s\n' "$1" "$2" >> "$CASE_DIR/messages"; }
+BUILD_WKSP=$CLONE
+UT_RACE_SCOPE=$SCOPE UT_RACE_TOUCHED=$TOUCHED UT_RACE_TOUCHED_BASE=$TOUCHED_BASE UT_RACE_TOUCHED_DIFF=$TOUCHED_DIFF
+UT_RACE_ROTATION=16 UT_RACE_ROTATION_SEED=s
+if [[ -n "$EVENT" ]]; then
+ printf '%s' "$EVENT" > "$CASE_DIR/event.json"
+ GITHUB_EVENT_PATH="$CASE_DIR/event.json"
+fi
+prepare_race_touched_diff
+if [[ -z "$RACE_TOUCHED_DIFF_FILE" ]]; then
+ files=none
+else
+ files=$(sed -n 's#^+++ b/##p' "$RACE_TOUCHED_DIFF_FILE" | tr '\n' ' ')
+fi
+[[ "$files" == "$WANT_FILES" ]] || { printf 'files %q want %q\n' "$files" "$WANT_FILES" >&2; exit 90; }
+args=$(race_rotation_args | tr '\n' ' ')
+if [[ "$WANT_FILES" == none ]]; then
+ [[ "$args" != *-touched* ]] || exit 91
+else
+ [[ "$args" == "-touched $RACE_TOUCHED_DIFF_FILE -rotate 16 -seed s "* ]] || { printf 'args %s\n' "$args" >&2; exit 92; }
+fi
+[[ -z "$WARN" ]] || grep -q "$WARN" "$CASE_DIR/messages" || { cat "$CASE_DIR/messages" >&2; exit 93; }
+`
+	event := fmt.Sprintf(`{"pull_request":{"number":7,"base":{"sha":%q,"repo":{"clone_url":%q}}}}`, base, url)
+	diff := filepath.Join(t.TempDir(), "ready.diff")
+	if err := os.WriteFile(diff, []byte("+++ b/pkg/z/z_test.go\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name string
+		env  []string
+	}{
+		{"pull-request", []string{"EVENT=" + event, "WANT_FILES=pkg/p/p_test.go "}},
+		{"off", []string{"EVENT=" + event, "TOUCHED=0", "WANT_FILES=none"}},
+		{"scope-all", []string{"EVENT=" + event, "SCOPE=all", "WANT_FILES=none"}},
+		{"no-pull-request", []string{"WANT_FILES=none"}},
+		{"unknown-base", []string{"EVENT=" + strings.Replace(event, base, strings.Repeat("0", 40), 1), "WANT_FILES=none", "WARN=cannot find the merge base"}},
+		{"bad-event", []string{"EVENT=" + strings.Replace(event, url, "ssh://x", 1), "WANT_FILES=none"}},
+		{"ready-diff", []string{"TOUCHED_DIFF=" + diff, "WANT_FILES=pkg/z/z_test.go "}},
+		{"missing-diff", []string{"TOUCHED_DIFF=" + diff + ".missing", "WANT_FILES=none", "WARN=is not readable"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// The cases share the clone and fetch into it: run them in order.
+			env := append([]string{"CLONE=" + clone, "SCOPE=rotate", "TOUCHED=1", "TOUCHED_BASE=", "TOUCHED_DIFF=", "EVENT=", "WARN="}, tc.env...)
+			if out, err := scheduleHarnessWithMock(t, script, scheduleHarnessMock(), env...); err != nil {
+				t.Fatalf("%v\n%s", err, out)
+			}
+		})
+	}
+	// After the fetches the clone knows main: a local base ref works without
+	// an event.
+	t.Run("local-base", func(t *testing.T) {
+		env := []string{"CLONE=" + clone, "SCOPE=rotate", "TOUCHED=1", "TOUCHED_BASE=" + base, "TOUCHED_DIFF=", "EVENT=", "WARN=", "WANT_FILES=pkg/p/p_test.go "}
+		if out, err := scheduleHarnessWithMock(t, script, scheduleHarnessMock(), env...); err != nil {
+			t.Fatalf("%v\n%s", err, out)
+		}
+	})
 }

@@ -62,6 +62,12 @@ func (nsp *Nulls) InitView(src *Nulls, start, end int) {
 	nsp.np.InitView(bm, int64(start), int64(end))
 }
 
+// InitReadOnlyWords makes nsp a read-only bitmap of nbits rows over words,
+// which it references without copying (see bitmap.InitReadOnlyWords).
+func (nsp *Nulls) InitReadOnlyWords(words []uint64, nbits int) {
+	nsp.np.InitReadOnlyWords(words, int64(nbits))
+}
+
 func Ptr(nsp *Nulls) *uint64 {
 	if nsp == nil {
 		return nil

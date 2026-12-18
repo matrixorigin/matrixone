@@ -97,17 +97,7 @@ func (builder *QueryBuilder) prepareHnswIndexContext(vecCtx *vectorSortContext, 
 	}
 	keyPart := idxDef.Parts[0]
 	partPos := vecCtx.scanNode.TableDef.Name2ColIndex[keyPart]
-	var vecLitArg *plan.Expr
-	var found bool
-	if vecCtx.vecArgExpr != nil {
-		_, vecLitArg, found = builder.getArgsFromDistFnForJoin(
-			vecCtx.distFnExpr,
-			partPos,
-			vecCtx.scanNode.BindingTags[0],
-		)
-	} else {
-		_, vecLitArg, found = builder.getArgsFromDistFn(vecCtx.distFnExpr, partPos, nodeBindingTag(vecCtx.scanNode))
-	}
+	vecLitArg, found := builder.vectorQueryArg(vecCtx, partPos)
 	if !found {
 		return nil, nil
 	}
@@ -211,13 +201,12 @@ func (builder *QueryBuilder) applyIndicesForSortUsingHnswWithColRefCnt(nodeID in
 	if builder.ivfAutoRequested(vecCtx) {
 		// auto: a filtered search runs iterative PRE, which searches the membership keys
 		// exactly up to its exact threshold and widens the graph search above.
-		// Without a filter, with a query vector from a provider row (which receives no
-		// membership) or with a filter the PRE scans cannot both evaluate, it runs the index
-		// search once. It never scans the table: the index is maintained asynchronously, and
-		// only mode=force reads the table (#29889).
+		// Without a filter, or with a filter the PRE scans cannot both evaluate, it runs the
+		// index search once. It never scans the table: the index is maintained
+		// asynchronously, and only mode=force reads the table (#29889).
 		filtered := vecCtx.hasMembership || hasFilterBesidesNotNull(scanNode, hnswCtx.partPos) ||
 			builder.scanHasMatchedFullTextFilter(scanNode)
-		if filtered && vecCtx.providerNodeID < 0 && builder.vectorPreFilterReplaySafe(vecCtx) {
+		if filtered && builder.vectorPreFilterReplaySafe(vecCtx) {
 			builder.setVectorRankMode(vecCtx, "iterative")
 		} else {
 			builder.setVectorRankMode(vecCtx, "post")
@@ -225,10 +214,9 @@ func (builder *QueryBuilder) applyIndicesForSortUsingHnswWithColRefCnt(nodeID in
 	}
 
 	usePreFilter := builder.hnswUsesPreFilter(vecCtx)
-	if usePreFilter && (vecCtx.providerNodeID >= 0 || !builder.vectorPreFilterReplaySafe(vecCtx)) {
-		// A per-row query vector runs the search in APPLY, which receives no membership
-		// runtime filter, and a sequence or volatile filter cannot run in both PRE scans:
-		// leave the query to the exact sort.
+	if usePreFilter && !builder.vectorPreFilterReplaySafe(vecCtx) {
+		// A sequence or volatile filter cannot run in both PRE scans: leave the query to
+		// the exact sort.
 		return nodeID, nil
 	}
 
@@ -446,6 +434,18 @@ func (builder *QueryBuilder) getArgsFromDistFn(distFnExpr *plan.Function, partPo
 	}
 
 	return vecColArg, vecLitArg, true
+}
+
+// vectorQueryArg returns the query vector argument of the distance function of vecCtx on
+// the scan's column partPos: a provider row's column when vecCtx has a provider, a
+// constant otherwise.
+func (builder *QueryBuilder) vectorQueryArg(vecCtx *vectorSortContext, partPos int32) (*plan.Expr, bool) {
+	if vecCtx.vecArgExpr != nil {
+		_, arg, found := builder.getArgsFromDistFnForJoin(vecCtx.distFnExpr, partPos, vecCtx.scanNode.BindingTags[0])
+		return arg, found
+	}
+	_, arg, found := builder.getArgsFromDistFn(vecCtx.distFnExpr, partPos, nodeBindingTag(vecCtx.scanNode))
+	return arg, found
 }
 
 func (builder *QueryBuilder) getArgsFromDistFnForJoin(

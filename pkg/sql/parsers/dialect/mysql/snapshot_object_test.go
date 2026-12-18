@@ -15,6 +15,7 @@
 package mysql
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
@@ -60,6 +61,83 @@ func TestCreateSnapshotObjectInfoPreservesQuotedDots(t *testing.T) {
 			roundTrip := reparsed.(*tree.CreateSnapShot)
 			require.Equal(t, create.Object.DatabaseName, roundTrip.Object.DatabaseName, formatted)
 			require.Equal(t, create.Object.TableName, roundTrip.Object.TableName, formatted)
+		})
+	}
+}
+
+func TestRecoveryTargetIdentifierCase(t *testing.T) {
+	type target struct {
+		db, table, account, publication, name string
+	}
+	cases := []struct {
+		sql  string
+		want target
+	}{
+		{"create snapshot ReCovery for database CaseDb", target{db: "CaseDb", name: "recovery"}},
+		{"create snapshot ReCovery for table CaseDb TT", target{db: "CaseDb", table: "TT", name: "recovery"}},
+		{"create snapshot ReCovery for database CaseDb from SrcAcct publication SrcPub", target{db: "CaseDb", account: "srcacct", publication: "srcpub", name: "recovery"}},
+		{"create snapshot ReCovery for table `Case.Db` `T.T` from SrcAcct publication SrcPub", target{db: "Case.Db", table: "T.T", account: "srcacct", publication: "srcpub", name: "recovery"}},
+		{"create snapshot ReCovery for account SrcAcct", target{account: "srcacct", name: "recovery"}},
+		{"create pitr ReCovery for database CaseDb range 1 'h'", target{db: "CaseDb", name: "recovery"}},
+		{"create pitr ReCovery for table CaseDb TT range 1 'h'", target{db: "CaseDb", table: "TT", name: "recovery"}},
+		{"create pitr ReCovery for database CaseDb table TT range 1 'h'", target{db: "CaseDb", table: "TT", name: "recovery"}},
+		{"restore database CaseDb{snapshot=ReCovery}", target{db: "CaseDb", name: "recovery"}},
+		{"restore database SrcAcct.CaseDb{snapshot=ReCovery}", target{db: "CaseDb", account: "srcacct", name: "recovery"}},
+		{"restore table CaseDb.TT{snapshot=ReCovery}", target{db: "CaseDb", table: "TT", name: "recovery"}},
+		{"restore table SrcAcct.`CaseDb`.`TT`{snapshot=ReCovery}", target{db: "CaseDb", table: "TT", account: "srcacct", name: "recovery"}},
+		{"restore database CaseDb from pitr ReCovery '2026-01-01 00:00:00'", target{db: "CaseDb", name: "recovery"}},
+		{"restore account SrcAcct database CaseDb from pitr ReCovery '2026-01-01 00:00:00'", target{db: "CaseDb", account: "srcacct", name: "recovery"}},
+		{"restore database CaseDb table TT from pitr ReCovery '2026-01-01 00:00:00'", target{db: "CaseDb", table: "TT", name: "recovery"}},
+		{"restore account SrcAcct database CaseDb table TT from pitr ReCovery '2026-01-01 00:00:00'", target{db: "CaseDb", table: "TT", account: "srcacct", name: "recovery"}},
+		{"show recovery_window for database CaseDb", target{db: "CaseDb"}},
+		{"show recovery_window for table CaseDb TT", target{db: "CaseDb", table: "TT"}},
+		{"show recovery_window for account SrcAcct", target{account: "srcacct"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.sql, func(t *testing.T) {
+			for _, mode := range []int64{0, 1, 2} {
+				want := tc.want
+				if mode != 0 {
+					want.db = strings.ToLower(want.db)
+					want.table = strings.ToLower(want.table)
+				}
+
+				stmt, err := ParseOne(t.Context(), tc.sql, mode)
+				require.NoError(t, err, "lower_case_table_names=%d", mode)
+				var got target
+				switch s := stmt.(type) {
+				case *tree.CreateSnapShot:
+					obj := s.Object
+					got = target{db: string(obj.DatabaseName), table: string(obj.TableName), account: string(obj.AccountName), publication: string(obj.PubName), name: string(s.Name)}
+					switch obj.SLevel.Level {
+					case tree.SNAPSHOTLEVELDATABASE:
+						got.db = string(obj.ObjName)
+					case tree.SNAPSHOTLEVELTABLE:
+						require.Equal(t, want.db+"."+want.table, string(obj.ObjName), "lower_case_table_names=%d", mode)
+					case tree.SNAPSHOTLEVELACCOUNT:
+						got.account = string(obj.ObjName)
+					}
+					formatted := tree.StringWithOpts(s, dialect.MYSQL, tree.WithQuoteIdentifier())
+					reparsed, err := ParseOne(t.Context(), formatted, mode)
+					require.NoError(t, err, formatted)
+					require.Equal(t, s, reparsed, formatted)
+				case *tree.CreatePitr:
+					got = target{db: string(s.DatabaseName), table: string(s.TableName), account: string(s.AccountName), name: string(s.Name)}
+				case *tree.RestoreSnapShot:
+					got = target{db: string(s.DatabaseName), table: string(s.TableName), account: string(s.AccountName), name: string(s.SnapShotName)}
+					formatted := tree.StringWithOpts(s, dialect.MYSQL, tree.WithQuoteIdentifier())
+					reparsed, err := ParseOne(t.Context(), formatted, mode)
+					require.NoError(t, err, formatted)
+					require.Equal(t, s, reparsed, formatted)
+				case *tree.RestorePitr:
+					got = target{db: string(s.DatabaseName), table: string(s.TableName), account: string(s.AccountName), name: string(s.Name)}
+				case *tree.ShowRecoveryWindow:
+					got = target{db: string(s.DatabaseName), table: string(s.TableName), account: string(s.AccountName)}
+				default:
+					t.Fatalf("unexpected recovery statement %T", stmt)
+				}
+				require.Equal(t, want, got, "lower_case_table_names=%d", mode)
+			}
 		})
 	}
 }

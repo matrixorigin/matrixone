@@ -17,6 +17,7 @@ package cnservice
 import (
 	"bytes"
 	"context"
+	"maps"
 	"runtime/debug"
 	"strings"
 	"sync"
@@ -756,6 +757,16 @@ func (s *service) handleGetPythonUdfStatus(ctx context.Context, _ *query.Request
 		LeaseEpoch:                 status.LeaseEpoch,
 		Modes:                      append([]string(nil), status.Modes...),
 		NullPolicies:               append([]string(nil), status.NullPolicies...),
+		ActiveInvocations:          status.ActiveInvocations,
+		MaxActiveInvocations:       status.MaxActiveInvocations,
+		WaitingForResultBytes:      status.WaitingForResultBytes,
+		PoolChildrenSpawned:        status.Pool.ChildrenSpawned,
+		PoolReusedCalls:            status.Pool.ReusedCalls,
+		PoolIdleChildren:           status.Pool.IdleChildren,
+		PoolActiveChildren:         status.Pool.ActiveChildren,
+		PoolPinnedChildren:         status.Pool.PinnedChildren,
+		PoolResidentBytes:          status.Pool.ResidentBytes,
+		PoolRetirements:            maps.Clone(status.Pool.Retirements),
 	}
 	return nil
 }

@@ -51,18 +51,19 @@ func TestPublishedCatalogUpgradeRoutes(t *testing.T) {
 		offset uint32
 		route  string
 	}{
-		{name: "4.1", offset: 1, route: "4.0.1 4.0.2 4.0.3 4.0.4 4.0.5 4.0.6 4.0.7 4.0.8 4.0.9"},
-		{name: "4.2", offset: 5, route: "4.0.6 4.0.7 4.0.8 4.0.9"},
-		{name: "4.2_query_preview", offset: 6, route: "4.0.6 4.0.7 4.0.8 4.0.9"},
-		{name: "main_before_metric_tables", offset: 53, route: "4.0.7 4.0.8 4.0.9"},
-		{name: "main_before_graph_views", offset: 55, route: "4.0.7 4.0.8 4.0.9"},
-		{name: "query_preview", offset: 55, route: "4.0.7 4.0.8 4.0.9"},
-		{name: "main_with_graph_views", offset: 65, route: "4.0.7 4.0.8 4.0.9"},
-		{name: "main_with_branch_restore_origin", offset: 66, route: "4.0.7 4.0.8 4.0.9"},
-		{name: "main_with_iceberg_admission_token", offset: 67, route: "4.0.7 4.0.8 4.0.9"},
-		{name: "query_catalog_before_metrics", offset: 1, route: "4.0.8 4.0.9"},
-		{name: "query_catalog_with_metrics", offset: 2, route: "4.0.8 4.0.9"},
-		{name: "already_current", offset: 1, route: "4.0.9"},
+		{name: "4.1", offset: 1, route: "4.0.1 4.0.2 4.0.3 4.0.4 4.0.5 4.0.6 4.0.7 4.0.8 4.0.9 4.0.10"},
+		{name: "4.2", offset: 5, route: "4.0.6 4.0.7 4.0.8 4.0.9 4.0.10"},
+		{name: "4.2_query_preview", offset: 6, route: "4.0.6 4.0.7 4.0.8 4.0.9 4.0.10"},
+		{name: "main_before_metric_tables", offset: 53, route: "4.0.7 4.0.8 4.0.9 4.0.10"},
+		{name: "main_before_graph_views", offset: 55, route: "4.0.7 4.0.8 4.0.9 4.0.10"},
+		{name: "query_preview", offset: 55, route: "4.0.7 4.0.8 4.0.9 4.0.10"},
+		{name: "main_with_graph_views", offset: 65, route: "4.0.7 4.0.8 4.0.9 4.0.10"},
+		{name: "main_with_branch_restore_origin", offset: 66, route: "4.0.7 4.0.8 4.0.9 4.0.10"},
+		{name: "main_with_iceberg_admission_token", offset: 67, route: "4.0.7 4.0.8 4.0.9 4.0.10"},
+		{name: "query_catalog_before_metrics", offset: 1, route: "4.0.8 4.0.9 4.0.10"},
+		{name: "query_catalog_with_metrics", offset: 2, route: "4.0.8 4.0.9 4.0.10"},
+		{name: "main_with_catalog_repairs", offset: 1, route: "4.0.9 4.0.10"},
+		{name: "already_current", offset: 1, route: "4.0.10"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			runtime.RunTest("", func(runtime.Runtime) {
@@ -84,7 +85,7 @@ func TestPublishedCatalogUpgradeRoutes(t *testing.T) {
 				}, &testTxnOperator{})
 				s := newServiceForTest("", &memLocker{}, clock.NewHLCClock(func() int64 { return 0 }, 0), nil, exec, func(s *service) { s.initUpgrade() })
 				t.Cleanup(s.stopper.Stop)
-				require.Equal(t, "4.0.9", s.GetFinalVersion())
+				require.Equal(t, "4.0.10", s.GetFinalVersion())
 				require.Equal(t, int32(1), s.GetFinalVersionOffset())
 				require.Equal(t, uint32(2), v4_0_8.Handler.Metadata().VersionOffset)
 				require.Equal(t, uint32(67), v4_0_7.Handler.Metadata().VersionOffset)
@@ -93,12 +94,14 @@ func TestPublishedCatalogUpgradeRoutes(t *testing.T) {
 				require.Len(t, upgrades, len(route)-1)
 				require.Equal(t, len(route) == 1, s.upgrade.finalVersionCompleted.Load())
 				for i, to := range route[1:] {
-					values := fmt.Sprintf("values ('%s', '%s', '4.0.9', 1,", route[i], to)
+					values := fmt.Sprintf("values ('%s', '%s', '4.0.10', 1,", route[i], to)
 					switch to {
 					case "4.0.8":
 						values += fmt.Sprintf(" %d, %d, %d, %d, 0, 0,", versions.StateCreated, versions.Yes, versions.No, i)
 					case "4.0.9":
 						values += fmt.Sprintf(" %d, %d, %d, %d, 0, 0,", versions.StateCreated, versions.Yes, versions.Yes, i)
+					case "4.0.10":
+						values += fmt.Sprintf(" %d, %d, %d, %d, 0, 0,", versions.StateCreated, versions.No, versions.Yes, i)
 					}
 					require.Contains(t, upgrades[i], values)
 				}

@@ -274,9 +274,37 @@ type ExParamConst struct {
 	Tail                  *TailParameter
 	StageName             Identifier
 
+	HiveStageAccountID    *uint32       `json:",omitempty"`
+	HiveTable             *HiveTableRef `json:",omitempty"`
 	HivePartitioning      bool
 	HivePartitionCols     []string
 	HivePartitionColTypes []HivePartColType
+}
+
+const HiveCatalogWireFormat = "hive_catalog_parquet_v1"
+
+// HiveTableRef binds a local read-only alias to a tenant catalog identity.
+// The schema snapshot keeps a prepared projection tied to its original types.
+type HiveTableRef struct {
+	AccountID     uint32
+	Catalog       string
+	CatalogID     uint64
+	Database      string
+	Table         string
+	Columns       []HiveColumn
+	PartitionKeys []HiveColumn
+}
+
+type HiveColumn struct {
+	Name string
+	Type string
+}
+
+// HiveScanFiles holds only the current shard's registered partition values.
+// A nil value is SQL NULL. An empty partition tuple denotes an unpartitioned table.
+type HiveScanFiles struct {
+	FilePartition map[string]int
+	Values        [][]*string
 }
 
 // HivePartColType is a compact snapshot of a partition column's type info.
@@ -291,6 +319,7 @@ type HivePartColType struct {
 }
 
 type ExParam struct {
+	HiveFiles             *HiveScanFiles `json:",omitempty"`
 	ExternType            int32
 	JsonData              string
 	JsonBinary            string

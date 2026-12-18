@@ -19,6 +19,8 @@ import (
 	"strings"
 	"testing"
 
+	starlarkudf "github.com/matrixorigin/matrixone/pkg/udf/starlark"
+
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
@@ -79,7 +81,7 @@ func udaIdentity(u *function.Udf, language string, args ...types.Type) *function
 
 func newUdaBindMockContext(t *testing.T) *udaBindMockContext {
 	i64, f64 := types.T_int64.ToType(), types.T_float64.ToType()
-	pair, err := function.EncodeStarlarkRoutineBody(function.StarlarkRoutineBody{
+	pair, err := starlarkudf.EncodeBody(starlarkudf.Body{
 		DefinitionSchemaVersion: udf.StarlarkDefinitionSchemaVersion,
 		Handler:                 "main",
 		Source:                  "def main(s, n, x): return (s + x, n + 1)",

@@ -2364,66 +2364,12 @@ func buildCreateView(stmt *tree.CreateView, ctx CompilerContext) (*Plan, error) 
 }
 
 func buildSequenceTableDef(stmt *tree.CreateSequence, ctx CompilerContext, cs *plan.CreateSequence) error {
-	// Sequence table got 1 row and 7 col
-	// sequence_value, maxvalue,minvalue,startvalue,increment,cycleornot,iscalled.
-	cols := make([]*plan.ColDef, len(Sequence_cols_name))
-
 	typ, err := getTypeFromAst(ctx.GetContext(), stmt.Type)
 	if err != nil {
 		return err
 	}
-	for i := range cols {
-		if i == 4 {
-			break
-		}
-		cols[i] = &plan.ColDef{
-			Name: Sequence_cols_name[i],
-			Alg:  plan.CompressType_Lz4,
-			Typ:  typ,
-			Default: &plan.Default{
-				NullAbility:  true,
-				Expr:         nil,
-				OriginString: "",
-			},
-		}
-	}
-	cols[4] = &plan.ColDef{
-		Name: Sequence_cols_name[4],
-		Alg:  plan.CompressType_Lz4,
-		Typ: plan.Type{
-			Id:    int32(types.T_int64),
-			Width: 0,
-			Scale: 0,
-		},
-		Primary: true,
-		Default: &plan.Default{
-			NullAbility:  true,
-			Expr:         nil,
-			OriginString: "",
-		},
-	}
-	cs.TableDef.Pkey = &PrimaryKeyDef{
-		Names:       []string{Sequence_cols_name[4]},
-		PkeyColName: Sequence_cols_name[4],
-	}
-	for i := 5; i <= 6; i++ {
-		cols[i] = &plan.ColDef{
-			Name: Sequence_cols_name[i],
-			Alg:  plan.CompressType_Lz4,
-			Typ: plan.Type{
-				Id:    int32(types.T_bool),
-				Width: 0,
-				Scale: 0,
-			},
-			Default: &plan.Default{
-				NullAbility:  true,
-				Expr:         nil,
-				OriginString: "",
-			},
-		}
-	}
-
-	cs.TableDef.Cols = cols
+	cs.TableDef.Cols = SequenceColumns(typ)
+	cs.TableDef.Pkey = sequencePrimaryKey()
 
 	properties := []*plan.Property{
 		{
@@ -2529,82 +2475,39 @@ func AlterSequenceEffectiveCreateSQL(database, tableName string, def AlterSequen
 	return sb.String()
 }
 
-func buildAlterSequenceTableDef(stmt *tree.AlterSequence, ctx CompilerContext, as *plan.AlterSequence) error {
-	// Sequence table got 1 row and 7 col
-	// sequence_value, maxvalue,minvalue,startvalue,increment,cycleornot,iscalled.
+// SequenceColumns describes the single metadata row shared by CREATE and ALTER.
+func SequenceColumns(typ plan.Type) []*plan.ColDef {
 	cols := make([]*plan.ColDef, len(Sequence_cols_name))
+	for i, name := range Sequence_cols_name {
+		columnType := typ
+		switch i {
+		case 4:
+			columnType = plan.Type{Id: int32(types.T_int64)}
+		case 5, 6:
+			columnType = plan.Type{Id: int32(types.T_bool)}
+		}
+		cols[i] = &plan.ColDef{
+			Name: name, Alg: plan.CompressType_Lz4, Typ: columnType,
+			Primary: i == 4, Default: &plan.Default{NullAbility: true},
+		}
+	}
+	return cols
+}
 
-	var typ plan.Type
-	var err error
-	if stmt.Type == nil {
-		_, tableDef, err := ctx.Resolve(as.GetDatabase(), as.TableDef.Name, nil, nil)
+func sequencePrimaryKey() *PrimaryKeyDef {
+	return &PrimaryKeyDef{Names: []string{Sequence_cols_name[4]}, PkeyColName: Sequence_cols_name[4]}
+}
+
+func buildAlterSequenceTableDef(stmt *tree.AlterSequence, ctx CompilerContext, as *plan.AlterSequence) error {
+	// Existence and the inherited type depend on the generation at execution.
+	if stmt.Type != nil {
+		typ, err := getTypeFromAst(ctx.GetContext(), stmt.Type.Type)
 		if err != nil {
 			return err
 		}
-		if tableDef == nil {
-			return moerr.NewInvalidInputf(ctx.GetContext(), "no such sequence %s", as.TableDef.Name)
-		} else {
-			typ = tableDef.Cols[0].Typ
-		}
-	} else {
-		typ, err = getTypeFromAst(ctx.GetContext(), stmt.Type.Type)
-		if err != nil {
-			return err
-		}
+		as.TableDef.Cols = SequenceColumns(typ)
 	}
-
-	for i := range cols {
-		if i == 4 {
-			break
-		}
-		cols[i] = &plan.ColDef{
-			Name: Sequence_cols_name[i],
-			Alg:  plan.CompressType_Lz4,
-			Typ:  typ,
-			Default: &plan.Default{
-				NullAbility:  true,
-				Expr:         nil,
-				OriginString: "",
-			},
-		}
-	}
-	cols[4] = &plan.ColDef{
-		Name: Sequence_cols_name[4],
-		Alg:  plan.CompressType_Lz4,
-		Typ: plan.Type{
-			Id:    int32(types.T_int64),
-			Width: 0,
-			Scale: 0,
-		},
-		Primary: true,
-		Default: &plan.Default{
-			NullAbility:  true,
-			Expr:         nil,
-			OriginString: "",
-		},
-	}
-	as.TableDef.Pkey = &PrimaryKeyDef{
-		Names:       []string{Sequence_cols_name[4]},
-		PkeyColName: Sequence_cols_name[4],
-	}
-	for i := 5; i <= 6; i++ {
-		cols[i] = &plan.ColDef{
-			Name: Sequence_cols_name[i],
-			Alg:  plan.CompressType_Lz4,
-			Typ: plan.Type{
-				Id:    int32(types.T_bool),
-				Width: 0,
-				Scale: 0,
-			},
-			Default: &plan.Default{
-				NullAbility:  true,
-				Expr:         nil,
-				OriginString: "",
-			},
-		}
-	}
-
-	as.TableDef.Cols = cols
+	as.TableDef.Pkey = sequencePrimaryKey()
 
 	properties := []*plan.Property{
 		{
@@ -3013,6 +2916,11 @@ func recoverLegacyChecks(ctx CompilerContext, tableDef *plan.TableDef) error {
 // property strips them on a copy.
 func marshalExternalTableParam(param *tree.ExternParam) (string, error) {
 	copied := *param
+	if copied.HiveStageAccountID != nil {
+		// Old coordinators and readers reject the unknown option rather than
+		// rebinding a publisher's Stage in another account.
+		copied.Option = append(slices.Clone(copied.Option), "hive_stage_version", "1")
+	}
 	if param.Tail != nil {
 		copiedTail := *param.Tail
 		copiedTail.ColumnList = nil
@@ -3302,6 +3210,12 @@ func buildCreateTable(
 		}
 	}
 
+	if stmt.Param != nil && stmt.Param.HiveTable != nil {
+		stmt, err = bindHiveAlias(ctx, stmt)
+		if err != nil {
+			return nil, err
+		}
+	}
 	if err = buildTableDefs(stmt, ctx, createTable, asSelectCols, isPrepareStmt); err != nil {
 		return nil, err
 	}
@@ -3542,6 +3456,18 @@ func buildCreateTable(
 		if err := InitNullMap(stmt.Param, ctx); err != nil {
 			return nil, err
 		}
+		if stmt.Param.HiveTable != nil {
+			createTable.TableDef.FeatureFlag |= features.HiveExternal
+			for _, key := range stmt.Param.HivePartitionCols {
+				col := findColInTableDefCaseInsensitive(createTable.TableDef.Cols, key)
+				if col == nil {
+					return nil, moerr.NewInvalidInputf(ctx.GetContext(), "missing Hive partition column %q", key)
+				}
+				stmt.Param.HivePartitionColTypes = append(stmt.Param.HivePartitionColTypes, tree.HivePartColType{Id: col.Typ.Id, Width: col.Typ.Width, Scale: col.Typ.Scale, Charset: col.Typ.Charset, NullAbility: true})
+			}
+			// Older coordinators must reject this unrecognized S3 option at bind time.
+			stmt.Param.Option = []string{"hive_catalog_version", "1"}
+		}
 		json_byte, err := marshalExternalTableParam(stmt.Param)
 		if err != nil {
 			return nil, err
@@ -3636,6 +3562,10 @@ func buildCreateTable(
 		}
 
 		partitionBinder := NewPartitionBinder(builder, bindContext)
+		// LIKE, CLONE, TRUNCATE and a copying ALTER replay the table's stored
+		// definition, which may call a user-defined function created before
+		// new definitions refused them.
+		partitionBinder.stored = ddlReplayForTable(ctx.GetContext(), createTable.TableDef.Name) != nil
 		createTable.TableDef.Partition, err = partitionBinder.buildPartitionDefs(ctx.GetContext(), stmt.PartitionOption)
 		if err != nil {
 			return nil, err
@@ -9678,6 +9608,43 @@ func buildDropCDC(stmt *tree.DropCDC, ctx CompilerContext) (*Plan, error) {
 	}, nil
 }
 
+// refuseUdfInBounds binds each bound of parts on its own with binder, which
+// refuses user-defined functions, and returns that refusal. Any other error
+// is left to the binding of the whole definition, which reports it.
+func refuseUdfInBounds(binder *PartitionBinder, parts []*tree.Partition) error {
+	var check func(exprs tree.Exprs) error
+	check = func(exprs tree.Exprs) error {
+		for _, expr := range exprs {
+			switch e := expr.(type) {
+			case *tree.MaxValue:
+			case *tree.Tuple:
+				if err := check(e.Exprs); err != nil {
+					return err
+				}
+			default:
+				if _, err := binder.BindExpr(e, 0, true); err != nil &&
+					moerr.IsMoErrCode(err, moerr.ErrPartitionFunctionIsNotAllowed) {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+	for _, part := range parts {
+		var values tree.Exprs
+		switch v := part.Values.(type) {
+		case *tree.ValuesLessThan:
+			values = v.ValueList
+		case *tree.ValuesIn:
+			values = v.ValueList
+		}
+		if err := check(values); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func constructAddedPartitionDefs(
 	ctx CompilerContext,
 	tableDef *plan.TableDef,
@@ -9733,7 +9700,14 @@ func constructAddedPartitionDefs(
 		if err := partBuilder.addBinding(nodeID, tree.AliasClause{}, partBindCtx, tableDef.DbName); err != nil {
 			return nil, err
 		}
+		// The bounds this statement adds are new definitions: they call
+		// built-in functions only. The stored definition they join may call
+		// a user-defined function.
+		if err := refuseUdfInBounds(NewPartitionBinder(partBuilder, partBindCtx), newParts); err != nil {
+			return nil, err
+		}
 		partitionBinder := NewPartitionBinder(partBuilder, partBindCtx)
+		partitionBinder.stored = true
 		allDefs, err := partitionBinder.buildPartitionDefs(ctx.GetContext(), combined)
 		if err != nil {
 			return nil, err
@@ -10069,20 +10043,43 @@ func validateAndSetHivePartitionOptions(ctx context.Context, proc *process.Proce
 	}
 
 	rawFilepath := getRawOption(raw, "filepath")
-	if len(stmt.Param.StageName) != 0 || strings.HasPrefix(rawFilepath, "stage://") {
+	if len(stmt.Param.StageName) != 0 {
 		return moerr.NewBadConfig(ctx, "hive_partitioning does not support stage external tables")
 	}
 
-	if len(hiveCols) == 0 || (len(hiveCols) == 1 && strings.EqualFold(strings.TrimSpace(hiveCols[0]), "auto")) {
-		prepareHiveInferenceParam(stmt.Param, raw)
-		if err := AuthorizeExternalFileAccess(stmt.Param, proc); err != nil {
-			return err
-		}
+	infer := len(hiveCols) == 0 || (len(hiveCols) == 1 && strings.EqualFold(strings.TrimSpace(hiveCols[0]), "auto"))
+	stagePath := strings.HasPrefix(rawFilepath, "stage://")
+	if stagePath || infer {
 		scoped := *stmt.Param
 		scoped.Ctx = process.SQLFileAccessContext(ctx, proc)
-		hiveCols, err = inferHivePartitionColumns(scoped.Ctx, &scoped)
-		if err != nil {
+		if stagePath {
+			if stmt.Param.ScanType != tree.INFILE {
+				return moerr.NewBadConfig(ctx, "Hive Stage paths require INFILE")
+			}
+			owner, err := defines.GetAccountId(ctx)
+			if err != nil {
+				return err
+			}
+			scoped.HiveStageAccountID = &owner
+			scoped.HivePartitioning = true
+			if err = InitInfileOrStageParam(&scoped, proc); err != nil {
+				return err
+			}
+			stmt.Param.HiveStageAccountID = &owner
+			createTable.TableDef.FeatureFlag |= features.HiveStageExternal
+		} else {
+			prepareHiveInferenceParam(stmt.Param, raw)
+			scoped.ExParamConst = stmt.Param.ExParamConst
+			scoped.S3Param = stmt.Param.S3Param
+		}
+		if err := AuthorizeExternalFileAccess(&scoped, proc); err != nil {
 			return err
+		}
+		if infer {
+			hiveCols, err = inferHivePartitionColumns(scoped.Ctx, &scoped)
+			if err != nil {
+				return err
+			}
 		}
 	}
 

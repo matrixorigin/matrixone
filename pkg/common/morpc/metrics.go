@@ -160,6 +160,14 @@ func requestOutcomeForError(err error, fallback requestOutcome) requestOutcome {
 	return fallback
 }
 
+func (m *metrics) observeConnectAttempt(phase connectPhase, elapsed time.Duration, err error) {
+	outcome := "success"
+	if err != nil {
+		outcome = "failed"
+	}
+	v2.NewRPCBackendConnectAttemptDurationHistogram(m.name, string(phase), outcome).Observe(elapsed.Seconds())
+}
+
 func (m *metrics) observeBackendError(backend, phase string, err error) {
 	if m == nil || err == nil {
 		return
