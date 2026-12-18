@@ -239,6 +239,22 @@ func (c *compilerContext) ResolveUdf(name string, args []*plan.Expr) (*function.
 
 func (c *compilerContext) IndexMaintenanceRestricted() bool { return c.indexRelationPolicy != nil }
 
+// IsUda and ResolveUda forward the aggregates of a view's delegate. The
+// internal executor resolves no other routine by name.
+func (c *compilerContext) IsUda(name, database string) (bool, error) {
+	if r, ok := c.viewDelegate.(plan.UdaResolver); ok {
+		return r.IsUda(name, database)
+	}
+	return false, nil
+}
+
+func (c *compilerContext) ResolveUda(name string, args []*plan.Expr, database string) (*function.Udf, error) {
+	if r, ok := c.viewDelegate.(plan.UdaResolver); ok {
+		return r.ResolveUda(name, args, database)
+	}
+	return nil, moerr.NewNotSupportedf(c.GetContext(), "function or operator '%s'", name)
+}
+
 func (c *compilerContext) ResolveViewUdf(name string, args []*plan.Expr, database string) (*function.Udf, error) {
 	if c.viewDelegate != nil {
 		if resolver, ok := c.viewDelegate.(plan.ViewUdfResolver); ok {
@@ -298,7 +314,7 @@ func (c *compilerContext) ResolveViewUdf(name string, args []*plan.Expr, databas
 				if from[j].IsDecimal() && arg.Type == "decimal" {
 					to[j] = from[j].Oid
 				} else {
-					to[j] = types.Types[arg.Type]
+					to[j] = function.UdfTypeID(arg.Type)
 				}
 			}
 			if ok, cost := function.UdfArgTypeMatch(from, to); ok {

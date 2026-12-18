@@ -23,6 +23,8 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/udf"
+	jqudf "github.com/matrixorigin/matrixone/pkg/udf/jq"
+	starlarkudf "github.com/matrixorigin/matrixone/pkg/udf/starlark"
 	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/stretchr/testify/require"
 )
@@ -59,9 +61,9 @@ func TestSelectReturnValue(t *testing.T) {
 
 func TestScriptBodyReturnValues(t *testing.T) {
 	i64, vc := types.T_int64.ToType(), types.T_varchar.ToType()
-	ok := NewStarlarkRoutineBody("", "def main(a): return (a, a)")
+	ok := starlarkudf.NewBody("", "def main(a): return (a, a)")
 	ok.Returns = []ReturnValue{NewReturnValue("a", i64), NewReturnValue("b", vc)}
-	raw, err := EncodeStarlarkRoutineBody(ok)
+	raw, err := starlarkudf.EncodeBody(ok)
 	require.NoError(t, err)
 	u := &Udf{Language: udf.LanguageStarlark, RetType: MultiReturnTypeName(2), Body: raw}
 	values, err := u.ReturnValues()
@@ -73,7 +75,7 @@ func TestScriptBodyReturnValues(t *testing.T) {
 	_, err = u.ReturnValues()
 	require.Error(t, err)
 	// a single-value body does not change: its catalog form has no returns
-	single, err := EncodeStarlarkRoutineBody(NewStarlarkRoutineBody("", "def main(a): return a"))
+	single, err := starlarkudf.EncodeBody(starlarkudf.NewBody("", "def main(a): return a"))
 	require.NoError(t, err)
 	require.NotContains(t, single, "returns")
 
@@ -83,14 +85,14 @@ func TestScriptBodyReturnValues(t *testing.T) {
 		{NewReturnValue("a", i64), NewReturnValue("A", i64)},
 		{NewReturnValue("", i64), NewReturnValue("", types.T_date.ToType())},
 	} {
-		bad := NewStarlarkRoutineBody("", "def main(a): return a")
+		bad := starlarkudf.NewBody("", "def main(a): return a")
 		bad.Returns = returns
-		_, err := EncodeStarlarkRoutineBody(bad)
+		_, err := starlarkudf.EncodeBody(bad)
 		require.Error(t, err, "%v", returns)
 	}
-	jq := NewJqRoutineBody(".", []string{"a"})
+	jq := jqudf.NewBody(".", []string{"a"})
 	jq.Returns = []ReturnValue{NewReturnValue("", types.T_json.ToType()), NewReturnValue("", i64)}
-	_, err = EncodeJqRoutineBody(jq)
+	_, err = jqudf.EncodeBody(jq)
 	require.NoError(t, err)
 }
 
@@ -117,19 +119,19 @@ func runMultiValueCase(t *testing.T, info string, ov overload, body string, args
 			// The operator takes the result types from the results.
 			NewFunctionTestConstInput(types.T_int64.ToType(), make([]int64, n), allNull(n)),
 		}, args...)
-		eval, _, free, _, err := ov.GetValueExecuteMethod(returnTypes, k+1)
+		call, err := ov.newValueCall(returnTypes, k+1, nil)
 		require.NoError(t, err)
-		tc := NewFunctionTestCase(proc, inputs, want[k], eval)
+		tc := NewFunctionTestCase(proc, inputs, want[k], call.Eval)
 		ok, msg := tc.RunAndFree()
-		require.NoError(t, free())
+		require.NoError(t, call.Free())
 		require.True(t, ok, fmt.Sprintf("case %s value %d: %s", info, k+1, msg))
 	}
 }
 
 func TestMultiValueScriptEval(t *testing.T) {
 	i64, f64, vc := types.T_int64.ToType(), types.T_float64.ToType(), types.T_varchar.ToType()
-	starlark := overload{newMultiOp: func() executeMultiLogicOfOverload { return newOpStarlarkUdf().evalMulti }}
-	jq := overload{newMultiOp: func() executeMultiLogicOfOverload { return newOpJqUdf().evalMulti }}
+	starlark := overload{newMultiOp: func() executeMultiLogicOfOverload { return newOpScriptUdfAlias(udf.LanguageStarlark).evalMulti }}
+	jq := overload{newMultiOp: func() executeMultiLogicOfOverload { return newOpScriptUdfAlias(udf.LanguageJq).evalMulti }}
 	args := []FunctionTestInput{NewFunctionTestInput(i64, []int64{1, 2, 0}, []bool{false, false, true})}
 
 	runMultiValueCase(t, "starlark tuple with NULL positions", starlark, mustStarlarkBody(t, "", `
@@ -182,9 +184,9 @@ def main(a):
 	}
 
 	none := overload{}
-	_, _, _, _, err := none.GetValueExecuteMethod([]types.Type{i64, i64}, 1)
+	_, err := none.newValueCall([]types.Type{i64, i64}, 1, nil)
 	require.Error(t, err)
-	_, _, _, _, err = starlark.GetValueExecuteMethod([]types.Type{i64, i64}, 3)
+	_, err = starlark.newValueCall([]types.Type{i64, i64}, 3, nil)
 	require.Error(t, err)
 }
 

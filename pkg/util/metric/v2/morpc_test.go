@@ -68,6 +68,23 @@ func TestRPCRequestLifecycleMetricsAreRegisteredWithBoundedLabels(t *testing.T) 
 	}
 }
 
+func TestRPCBackendConnectAttemptMetric(t *testing.T) {
+	const name = "connect-attempt-test"
+	NewRPCBackendConnectAttemptDurationHistogram(name, "initial", "failed").Observe(2)
+	NewRPCBackendConnectAttemptDurationHistogram(name, "reconnect", "success").Observe(0.01)
+	families, err := GetPrometheusGatherer().Gather()
+	require.NoError(t, err)
+	for _, family := range families {
+		if family.GetName() == "mo_rpc_backend_connect_attempt_duration_seconds" {
+			require.Equal(t, dto.MetricType_HISTOGRAM, family.GetType())
+			require.Equal(t, []string{"initial", "reconnect"}, metricLabelValues(family, "phase", name))
+			require.Equal(t, []string{"failed", "success"}, metricLabelValues(family, "outcome", name))
+			return
+		}
+	}
+	t.Fatal("missing backend dial histogram")
+}
+
 func metricLabelValues(family *dto.MetricFamily, labelName, metricName string) []string {
 	values := make([]string, 0, len(family.Metric))
 	for _, metric := range family.Metric {

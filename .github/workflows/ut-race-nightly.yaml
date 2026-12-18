@@ -1,0 +1,30 @@
+name: UT nightly full race
+
+# Pull requests run a fixed, cost-balanced 1/16 of the UT race work under
+# -race, picked by PR number (optools/run_ut.sh, UT_RACE_ROTATION). This run
+# puts every test of main under -race once a day: for schedule and
+# workflow_dispatch events the Makefile and run_ut.sh set UT_NIGHTLY=1, which
+# defaults UT_RACE_SCOPE to "all" and doubles UT_TIMEOUT and UT_HARD_TIMEOUT.
+
+on:
+  schedule:
+    # 17:00 UTC, 01:00 Asia/Shanghai: clear of the daily image build and robot.
+    - cron: '0 17 * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  ut-full-race:
+    name: UT full race
+    if: github.repository == 'matrixorigin/matrixone'
+    uses: matrixorigin/CI/.github/workflows/ci.yaml@main
+    with:
+      ut_parallel: 8
+      ut_sharded: false
+    secrets: inherit

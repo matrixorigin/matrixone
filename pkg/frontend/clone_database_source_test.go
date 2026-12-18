@@ -36,6 +36,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	sqlplan "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 )
@@ -325,7 +326,7 @@ func TestUdfCatalogLookupUsesSnapshot(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, uint32(7), accountID)
 	require.Equal(t,
-		`select function_id, args, body, language, rettype, db, modified_time, sql_mode from mo_catalog.mo_user_defined_function {MO_TS = 42} where name = "f_snapshot" and db = "source_db";`,
+		`select function_id, args, body, language, rettype, db, modified_time, sql_mode from mo_catalog.mo_user_defined_function {MO_TS = 42} where name = "f_snapshot" and db = "source_db" and language != 'aggregate';`,
 		sql,
 	)
 
@@ -333,7 +334,7 @@ func TestUdfCatalogLookupUsesSnapshot(t *testing.T) {
 	_, err = defines.GetAccountId(queryCtx)
 	require.Error(t, err)
 	require.Equal(t,
-		`select function_id, args, body, language, rettype, db, modified_time, sql_mode from mo_catalog.mo_user_defined_function where name = "f_live" and db = "live_db";`,
+		`select function_id, args, body, language, rettype, db, modified_time, sql_mode from mo_catalog.mo_user_defined_function where name = "f_live" and db = "live_db" and language != 'aggregate';`,
 		sql,
 	)
 }
@@ -1649,4 +1650,49 @@ func TestCloneSQLRoutineRetainsRadixAuthoringPolicy(t *testing.T) {
 		require.Equal(t, cloneRoutineDependenciesInspected, state)
 		require.Contains(t, refs.tables, cloneDatabaseObjectKey("dst", "t", 1))
 	}
+}
+
+// A cloned aggregate calls the target database's copies of the source
+// database's UDFs, and other databases' UDFs unchanged. The dependency
+// walker sees the same references.
+func TestCloneAggregateReferences(t *testing.T) {
+	ref := func(db string) *plan2.UdaFuncRef {
+		return &plan2.UdaFuncRef{Db: db, Name: "step", Signature: []string{"bigint", "bigint"}}
+	}
+	body, err := plan2.EncodeUdaBody(&plan2.UdaBody{
+		DefinitionSchemaVersion: 1,
+		SType:                   []function.ReturnValue{{Oid: types.T_int64, Width: 64, Scale: -1}},
+		SFunc:                   *ref("Source_DB"),
+		CombineFunc:             ref("other_db"),
+		FinalFunc:               &plan2.UdaFuncRef{Builtin: "abs"},
+	})
+	require.NoError(t, err)
+	functions := []userDefinedFunctionDefinition{{name: "agg", lang: plan2.UdaLanguage, body: body}}
+
+	rewritten, err := rewriteCloneUserDefinedFunctionBodies(t.Context(), functions, "source_db", "target_db", 1)
+	require.NoError(t, err)
+	got, err := plan2.DecodeUdaBody(rewritten[0].body)
+	require.NoError(t, err)
+	require.Equal(t, "target_db", got.SFunc.Db)
+	require.Equal(t, "other_db", got.CombineFunc.Db)
+	require.Equal(t, "abs", got.FinalFunc.Builtin)
+
+	// Under case-sensitive names another database is left alone.
+	rewritten, err = rewriteCloneUserDefinedFunctionBodies(t.Context(), functions, "source_db", "target_db", 0)
+	require.NoError(t, err)
+	require.Equal(t, body, rewritten[0].body)
+
+	refs, status, err := collectCloneRoutineReferences(t.Context(), body, plan2.UdaLanguage, "", "source_db", 1, true)
+	require.NoError(t, err)
+	require.Equal(t, cloneRoutineDependenciesInspected, status)
+	require.Equal(t, map[string]struct{}{
+		cloneRoutineFamilyKey(cloneRoutineFunctionKind, "source_db", "step", 1): {},
+		cloneRoutineFamilyKey(cloneRoutineFunctionKind, "other_db", "step", 1):  {},
+	}, refs.functions)
+
+	_, err = rewriteCloneUserDefinedFunctionBodies(t.Context(),
+		[]userDefinedFunctionDefinition{{name: "agg", lang: plan2.UdaLanguage, body: "{}"}}, "source_db", "target_db", 1)
+	require.Error(t, err)
+	_, _, err = collectCloneRoutineReferences(t.Context(), "{}", plan2.UdaLanguage, "", "source_db", 1, true)
+	require.Error(t, err)
 }

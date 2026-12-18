@@ -45,6 +45,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/pb/pipeline"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/pb/txn"
 	"github.com/matrixorigin/matrixone/pkg/perfcounter"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/aggexec"
@@ -68,6 +69,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/timewin"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/top"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/value_scan"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/vectorscan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/window"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
@@ -3527,6 +3529,45 @@ func TestWaitForRuntimeFiltersPreservesUniqueJoinKeyPayloadForVectorScan(t *test
 	require.Equal(t, uint64(1), filters[0].card)
 }
 
+func TestIVFFlatPreservesMembershipBuildFailure(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	board := message.NewMessageBoard()
+	defer board.Reset()
+	proc.SetMessageBoard(board)
+	ctrl := gomock.NewController(t)
+	op := mock_frontend.NewMockTxnOperator(ctrl)
+	op.EXPECT().Txn().Return(txn.TxnMeta{}).AnyTimes()
+	proc.Base.TxnOperator = op
+	proc.Base.SessionInfo.StorageEngine = mock_frontend.NewMockEngine(ctrl)
+	spec := &plan.RuntimeFilterSpec{Tag: 110, UseMembershipFilter: true}
+	build := hashbuild.NewArgument()
+	defer build.Release()
+	build.JoinMapTag = 111
+	build.RuntimeFilterSpec = spec
+	cause := moerr.NewResourceExhaustedf(proc.Ctx, "hash build memory budget exceeded")
+	build.Reset(proc, true, cause)
+	defer build.Free(proc, true, cause)
+	scan := &plan.IndexSearchScan{
+		Index:       &plan.IndexDef{IndexAlgo: "ivfflat"},
+		SourceTable: &plan.ObjectRef{},
+		QueryPayload: &plan.Expr{
+			Typ: plan.Type{Id: int32(types.T_array_float32), Width: 2},
+			Expr: &plan.Expr_Lit{Lit: &plan.Literal{
+				Value: &plan.Literal_VecVal{VecVal: string(types.ArrayToBytes([]float32{1, 2}))},
+			}},
+		},
+		CandidateLimit: plan2.MakePlan2Uint64ConstExprWithType(1),
+	}
+	scope := &Scope{Proc: proc, DataSource: &Source{
+		RuntimeFilterSpecs: []*plan.RuntimeFilterSpec{spec},
+		node:               &plan.Node{NodeType: plan.Node_INDEX_SEARCH_SCAN, IndexSearchScan: scan},
+	}}
+	readers, _, err := scope.buildReaders(&Compile{proc: proc})
+	require.Empty(t, readers)
+	require.EqualError(t, err, cause.Error())
+	require.True(t, moerr.IsMoErrCode(err, cause.ErrorCode()))
+}
+
 func TestWaitForRuntimeFiltersRejectsPassForRequiredFilter(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	board := message.NewMessageBoard()
@@ -3632,7 +3673,7 @@ func TestRequiredVectorDomainRejectsCharBloomMembership(t *testing.T) {
 		MustApply: true,
 		Expr:      plan2.GetColExpr(plan.Type{Id: int32(types.T_char), Width: 8}, 1, 0),
 	}
-	err = validateRequiredVectorMembership(spec, message.RuntimeFilterMessage{
+	err = vectorscan.ValidateRequiredMembership(spec, message.RuntimeFilterMessage{
 		Typ:     message.RuntimeFilter_MEMBERSHIP,
 		Card:    1,
 		Filter:  filter,

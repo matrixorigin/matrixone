@@ -470,6 +470,86 @@ func TestWaitServerReady(t *testing.T) {
 	})
 }
 
+func TestPushClient_UnsubscribeTableSendErrorRetry(t *testing.T) {
+	c := subscriptionDiagnosticsFixture(t)
+	subscriber := c.subscriber
+	ent := &subEntry{dbID: diagnosticDB, state: Subscribed}
+	lastTs := time.Now().UnixNano()
+	ent.lastTs.Store(lastTs)
+	c.subscribed.m[diagnosticCold] = ent
+	c.eng.GetOrCreateLatestPart(t.Context(), 0, diagnosticDB, diagnosticCold)
+
+	sendErr := errors.New("injected manual unsubscribe send error")
+	var unsubscribeSends atomic.Int32
+	var subscribeSends atomic.Int32
+	var reconnects atomic.Int32
+	var sendWithoutLock atomic.Bool
+	var sentIDs []api.TableID
+	var sentStates []SubscribeState
+	c.SetReconnectHandler(func() { reconnects.Add(1) })
+	c.subscriber.sendSubscribe = func(context.Context, api.TableID) error {
+		subscribeSends.Add(1)
+		return nil
+	}
+	c.subscriber.sendUnSubscribe = func(_ context.Context, id api.TableID) error {
+		if c.subscribed.rw.TryRLock() {
+			sendWithoutLock.Store(true)
+			c.subscribed.rw.RUnlock()
+		}
+		sentIDs = append(sentIDs, id)
+		sentStates = append(sentStates, ent.state)
+		if unsubscribeSends.Add(1) == 1 {
+			return sendErr
+		}
+		return nil
+	}
+
+	// The entry's actual database ID, not the caller's stale ID, is sent. The
+	// synchronous error is returned unchanged after restoring a retryable state.
+	err := c.UnsubscribeTable(t.Context(), 0, diagnosticDB+1, diagnosticCold)
+	require.Same(t, sendErr, err)
+	require.Equal(t, int32(1), unsubscribeSends.Load())
+	require.Equal(t, []api.TableID{{DbId: diagnosticDB, TbId: diagnosticCold}}, sentIDs)
+	require.Equal(t, []SubscribeState{Unsubscribing}, sentStates)
+	require.False(t, sendWithoutLock.Load())
+	require.Same(t, ent, c.subscribed.m[diagnosticCold])
+	require.Equal(t, Subscribed, ent.state)
+	require.Equal(t, lastTs, ent.lastTs.Load())
+
+	// A subsequent subscribe uses this client's existing subscription and does
+	// not wait for an unsubscribe ack, reconnect, or send a duplicate request.
+	require.NoError(t, c.TryToSubscribeTable(
+		t.Context(), 0, diagnosticDB, diagnosticCold, "db", "cold"))
+	require.Zero(t, subscribeSends.Load())
+	require.Equal(t, int32(1), unsubscribeSends.Load())
+	require.Same(t, subscriber, c.subscriber)
+	require.Zero(t, reconnects.Load())
+	require.Equal(t, Subscribed, ent.state)
+	require.Equal(t, lastTs, ent.lastTs.Load())
+
+	// Retrying sends once more. Success remains Unsubscribing until the ack.
+	require.NoError(t, c.UnsubscribeTable(t.Context(), 0, diagnosticDB+1, diagnosticCold))
+	require.Equal(t, int32(2), unsubscribeSends.Load())
+	require.Equal(t, []api.TableID{
+		{DbId: diagnosticDB, TbId: diagnosticCold},
+		{DbId: diagnosticDB, TbId: diagnosticCold},
+	}, sentIDs)
+	require.Equal(t, []SubscribeState{Unsubscribing, Unsubscribing}, sentStates)
+	require.False(t, sendWithoutLock.Load())
+	require.Same(t, subscriber, c.subscriber)
+	require.Zero(t, reconnects.Load())
+	require.Same(t, ent, c.subscribed.m[diagnosticCold])
+	require.Equal(t, Unsubscribing, ent.state)
+	require.Equal(t, lastTs, ent.lastTs.Load())
+
+	c.subscribed.setTableUnsubscribe(diagnosticDB, diagnosticCold)
+	require.NotContains(t, c.subscribed.m, diagnosticCold)
+	require.NoError(t, c.UnsubscribeTable(t.Context(), 0, diagnosticDB+1, diagnosticCold))
+	require.Equal(t, int32(2), unsubscribeSends.Load())
+	require.Zero(t, subscribeSends.Load())
+	require.Zero(t, reconnects.Load())
+}
+
 func TestPushClient_DoGCUnusedTable(t *testing.T) {
 	initFn := func(ctx context.Context, c *PushClient) {
 		c.eng = &Engine{}

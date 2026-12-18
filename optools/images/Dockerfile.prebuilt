@@ -23,6 +23,7 @@ RUN apt-get update \
 COPY --chmod=0755 mo-service /mo-service
 COPY etc /etc
 COPY lib/*.so /usr/local/lib/
+COPY lib/xcall_include /usr/local/lib/xcall_include
 COPY dict /usr/local/share/jieba
 ENV MO_JIEBA_DICT_DIR=/usr/local/share/jieba
 # mo-service loads xcall_sdk.so by name with dlopen. ldconfig caches only

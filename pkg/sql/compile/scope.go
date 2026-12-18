@@ -362,7 +362,7 @@ func (s *Scope) Run(c *Compile) (err error) {
 	var p *pipeline.Pipeline
 	defer func() {
 		if e := recover(); e != nil {
-			err = moerr.ConvertPanicError(s.Proc.Ctx, e)
+			err = moerr.ConvertPanic(s.Proc.Ctx, e)
 			c.proc.Error(c.proc.Ctx, "panic in scope run",
 				zap.String("sql", commonutil.Abbreviate(c.sql, 500)),
 				zap.String("error", err.Error()))
@@ -1093,7 +1093,7 @@ func (s *Scope) ParallelRun(c *Compile) (err error) {
 	// instantiated and there is a statistical operation in reset, a null pointer will occur
 	defer func() {
 		if e := recover(); e != nil {
-			err = moerr.ConvertPanicError(s.Proc.Ctx, e)
+			err = moerr.ConvertPanic(s.Proc.Ctx, e)
 			c.proc.Error(c.proc.Ctx, "panic in scope run",
 				zap.String("sql", commonutil.Abbreviate(c.sql, 500)),
 				zap.String("error", err.Error()))
@@ -1391,8 +1391,11 @@ func (s *Scope) waitForRuntimeFilters(c *Compile) (out []receivedRuntimeFilter, 
 				if !ok {
 					panic("expect runtime filter message, receive unknown message!")
 				}
+				if msg.BuildError != nil {
+					return nil, false, msg.BuildError.AsError()
+				}
 				if spec.MustApply && spec.UseMembershipFilter {
-					if err := validateRequiredVectorMembership(spec, msg); err != nil {
+					if err := vectorscan.ValidateRequiredMembership(spec, msg); err != nil {
 						return nil, false, err
 					}
 				}
@@ -1437,21 +1440,6 @@ func (s *Scope) waitForRuntimeFilters(c *Compile) (out []receivedRuntimeFilter, 
 	}
 
 	return runtimeFilters, false, nil
-}
-
-func validateRequiredVectorMembership(spec *plan.RuntimeFilterSpec, msg message.RuntimeFilterMessage) error {
-	if msg.Typ == message.RuntimeFilter_DROP || msg.Typ == message.RuntimeFilter_PASS {
-		// The caller handles terminal DROP and rejects required PASS.
-		return nil
-	}
-	if msg.Typ != message.RuntimeFilter_MEMBERSHIP || msg.Card <= 0 || spec.Expr == nil {
-		return moerr.NewInvalidStateNoCtx("required vector membership is unavailable or malformed")
-	}
-	if msg.Filter == nil || !msg.Filter.Valid() || !msg.Filter.Exact() ||
-		!types.MembershipKeyTypeCompatible(msg.KeyType, types.T(spec.Expr.Typ.Id)) {
-		return moerr.NewInvalidStateNoCtx("required vector membership is not an exact set of the key type")
-	}
-	return nil
 }
 
 func releaseRuntimeKeyFilters(filters []receivedRuntimeFilter) {

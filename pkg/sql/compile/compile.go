@@ -95,6 +95,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/window"
 	"github.com/matrixorigin/matrixone/pkg/sql/crt"
 	sqldatastream "github.com/matrixorigin/matrixone/pkg/sql/datastream"
+	"github.com/matrixorigin/matrixone/pkg/sql/features"
 	"github.com/matrixorigin/matrixone/pkg/sql/foreignext"
 	"github.com/matrixorigin/matrixone/pkg/sql/internal/materialized"
 	sqlmongodb "github.com/matrixorigin/matrixone/pkg/sql/mongodb"
@@ -1139,7 +1140,7 @@ func (c *Compile) runOnce() (quiesced bool, err error) {
 			errSubmit := ants.Submit(func() {
 				defer func() {
 					if e := recover(); e != nil {
-						err := moerr.ConvertPanicError(c.proc.Ctx, e)
+						err := moerr.ConvertPanic(c.proc.Ctx, e)
 						c.proc.Error(c.proc.Ctx, "panic in run",
 							zap.String("sql", commonutil.Abbreviate(c.sql, 500)),
 							zap.String("error", err.Error()))
@@ -1477,11 +1478,13 @@ func (c *Compile) compileQuery(qry *plan.Query) ([]*Scope, error) {
 	c.auxiliaryProductScopes = nil
 	c.compiledLocalRuntimeFilterNodes = nil
 	deepTags, deepLogicalSafe := plan2.DeepOrdinaryRuntimeFilterTags(qry)
+	hiveTags := plan2.HivePartitionRuntimeFilterTags(qry)
+	trackedTags := append(append([]int32(nil), deepTags...), hiveTags...)
 	c.deepRuntimeFilterTags = nil
 	c.completeDeepRuntimeFilterBuilds = nil
-	if len(deepTags) > 0 {
-		c.deepRuntimeFilterTags = make(map[int32]bool, len(deepTags))
-		for _, tag := range deepTags {
+	if len(trackedTags) > 0 {
+		c.deepRuntimeFilterTags = make(map[int32]bool, len(trackedTags))
+		for _, tag := range trackedTags {
 			c.deepRuntimeFilterTags[tag] = true
 		}
 	}
@@ -1567,6 +1570,7 @@ func (c *Compile) compileQuery(qry *plan.Query) ([]*Scope, error) {
 	if c.execType == plan2.ExecTypeAP_MULTICN {
 		pruneUnreachableOptionalScanRuntimeFilters(qry, steps)
 	}
+	c.enableLocalHiveRuntimeFilters(hiveTags, steps)
 	c.bindLocalRuntimeFilterDomains(qry, steps)
 
 	c.installMarkScanGuard(qry, steps)
@@ -2754,6 +2758,9 @@ func (c *Compile) getExternParam(proc *process.Process, externScan *plan.ExternS
 		}
 		param.Tail.Fields.EscapedBy.Value = externScan.EscapedBy[0]
 	}
+	if param.HiveTable != nil || param.HiveFiles != nil {
+		return nil, moerr.NewInvalidInput(proc.Ctx, "Hive catalog metadata requires a Hive table binding")
+	}
 	param.ExternType = externScan.Type
 	param.FileService = c.proc.Base.FileService
 	param.Ctx = process.SQLFileAccessContext(c.proc.Ctx, c.proc)
@@ -2844,6 +2851,9 @@ func arrowParamForRollout(
 func (c *Compile) getExternalFileListAndSize(node *plan.Node, param *tree.ExternParam) (fileList []string, fileSize []int64, err error) {
 	// Hive partition tables use recursive list-and-filter discovery, not ReadDir.
 	// ReadDir requires glob patterns in filepath; Hive base paths are opaque directories.
+	if param.HiveTable != nil {
+		return c.listHiveCatalogFiles(node, param)
+	}
 	if param.HivePartitioning {
 		return c.getHivePartitionFileList(node, param)
 	}
@@ -3161,7 +3171,12 @@ func (c *Compile) compileExternScanSource(node *plan.Node, planNodeID int32, iso
 		return c.compileIcebergScanWithAccessForPlanNode(planNodeID, node, strictSqlMode, access)
 	}
 
-	param, err := c.getExternParam(c.proc, node.ExternScan, node.TableDef.Createsql)
+	var param *tree.ExternParam
+	if node.ExternScan.Type == int32(plan.ExternType_EXTERNAL_TB) && node.TableDef.FeatureFlag&features.HiveExternal != 0 {
+		param, err = c.bindHiveCatalogScan(node)
+	} else {
+		param, err = c.getExternParam(c.proc, node.ExternScan, node.TableDef.Createsql)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -4201,6 +4216,9 @@ type icebergExternalScanRuntime struct {
 }
 
 func (c *Compile) compileExternScanHiveFileFanout(node *plan.Node, param *tree.ExternParam, fileList []string, fileSize []int64, strictSqlMode bool) ([]*Scope, error) {
+	if param.HiveTable != nil {
+		return c.compileHiveCatalogBatches(node, param, fileList, fileSize, strictSqlMode)
+	}
 	return c.compileExternScanWholeFileFanout(node, param, fileList, fileSize, strictSqlMode, false)
 }
 
@@ -4307,30 +4325,35 @@ func (c *Compile) compileExternScanWholeFileFanout(node *plan.Node, param *tree.
 				return nil, err
 			}
 		}
-		scope := c.constructScopeForExternalNode(shard.node, remote)
-		scope.NodeInfo.Mcpu = 1
-		scope.IsLoad = true
-		op := constructExternal(
-			node, shardParam, c.proc.Ctx,
-			shard.fileList, shard.fileSize,
-			makeWholeFileOffsets(len(shard.fileList)),
-			strictSqlMode,
-			c.arrowExecutionScope(node, shardParam),
-			arrowRuntime...,
-		)
-		if remote {
-			op.Es.CreateSql = remoteCreateSql
-		}
-		op.Es.ParquetWholeFileFanout = parquetWholeFileFanout
-		// Whole-file Arrow fanout also clears Extern.Parallel above. Keep the
-		// execution-side authorization signal independent of that user request.
-		op.Es.ArrowDistributedExecution = len(arrowRuntime) > 0
-		op.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
-		scope.setRootOperator(op)
+		scope := c.wholeFileReaderScope(node, shardParam, shard, remote, remoteCreateSql, strictSqlMode, parquetWholeFileFanout, currentFirstFlag, arrowRuntime...)
 		ss = append(ss, scope)
 	}
 	c.anal.isFirst = false
 	return ss, nil
+}
+
+func (c *Compile) wholeFileReaderScope(node *plan.Node, shardParam *tree.ExternParam, shard hiveFileShard, remote bool, remoteCreateSql string, strictSqlMode, parquetWholeFileFanout, currentFirstFlag bool, arrowRuntime ...*arrowCompileRuntime) *Scope {
+	scope := c.constructScopeForExternalNode(shard.node, remote)
+	scope.NodeInfo.Mcpu = 1
+	scope.IsLoad = true
+	op := constructExternal(
+		node, shardParam, c.proc.Ctx,
+		shard.fileList, shard.fileSize,
+		makeWholeFileOffsets(len(shard.fileList)),
+		strictSqlMode,
+		c.arrowExecutionScope(node, shardParam),
+		arrowRuntime...,
+	)
+	if remote {
+		op.Es.CreateSql = remoteCreateSql
+	}
+	op.Es.ParquetWholeFileFanout = parquetWholeFileFanout
+	// Whole-file Arrow fanout also clears Extern.Parallel above. Keep the
+	// execution-side authorization signal independent of that user request.
+	op.Es.ArrowDistributedExecution = len(arrowRuntime) > 0
+	op.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
+	scope.setRootOperator(op)
+	return scope
 }
 
 // resolvedExternParamJSON serializes a compile-time normalized external param
@@ -4357,6 +4380,11 @@ func resolvedExternParamJSON(param *tree.ExternParam) (string, error) {
 	}
 	if resolved.ScanType == tree.S3 && resolved.S3Param != nil {
 		resolved.Option = s3ParamOptions(resolved.Option, resolved.S3Param)
+	}
+	if resolved.HiveTable != nil {
+		// An older receiver rejects this format instead of reinterpreting the
+		// catalog as a path-based scan and silently reconstructing wrong values.
+		resolved.Format = tree.HiveCatalogWireFormat
 	}
 	b, err := json.Marshal(&resolved)
 	if err != nil {
@@ -8474,6 +8502,7 @@ func (c *Compile) compileTPGroup(node *plan.Node, ss []*Scope, ns []*plan.Node) 
 		op.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 		ss[0].setRootOperator(op)
 		arg := constructMergeGroup(node, ns[node.Children[0]], op.Aggs, op.ProducesGroupingSets())
+		arg.PartialHashMode, arg.PartialKeyNullable = op.PartialHashMode()
 		arg.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 		ss[0].setRootOperator(arg)
 	} else {
@@ -8696,6 +8725,7 @@ func (c *Compile) compileMergeGroup(
 
 		currentFirstFlag = c.anal.isFirst
 		arg := constructMergeGroup(node, ns[node.Children[0]], op.Aggs, op.ProducesGroupingSets())
+		arg.PartialHashMode, arg.PartialKeyNullable = op.PartialHashMode()
 		arg.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 		rs.setRootOperator(arg)
 		c.anal.isFirst = false
@@ -8704,6 +8734,8 @@ func (c *Compile) compileMergeGroup(
 	} else {
 		var aggs []aggexec.AggFuncExecExpression
 		groupingAware := false
+		var hashMode int32
+		keyNullable := false
 
 		currentFirstFlag := c.anal.isFirst
 		for i := range ss {
@@ -8714,6 +8746,7 @@ func (c *Compile) compileMergeGroup(
 			if i == 0 {
 				aggs = op.Aggs
 				groupingAware = op.ProducesGroupingSets()
+				hashMode, keyNullable = op.PartialHashMode()
 			}
 		}
 		c.anal.isFirst = false
@@ -8726,6 +8759,7 @@ func (c *Compile) compileMergeGroup(
 
 		currentFirstFlag = c.anal.isFirst
 		arg := constructMergeGroup(node, ns[node.Children[0]], aggs, groupingAware)
+		arg.PartialHashMode, arg.PartialKeyNullable = hashMode, keyNullable
 		arg.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 		rs.setRootOperator(arg)
 		c.anal.isFirst = false
@@ -8762,7 +8796,7 @@ func hasSingleStageAggregate(node *plan.Node) bool {
 			continue
 		}
 		if fn.GetAggConfig().GetGroupConcat().GetConcatArgCount() > 0 ||
-			aggexec.TraitsOf(int64(uint64(fn.Func.Obj)&function.DistinctMask)).SingleStage {
+			aggexec.TraitsOfCall(int64(uint64(fn.Func.Obj)&function.DistinctMask), fn.AggConfig).SingleStage {
 			return true
 		}
 	}

@@ -985,6 +985,16 @@ func (node *CreateTable) Format(ctx *FmtCtx) {
 	ctx.WriteByte(' ')
 	node.Table.Format(ctx)
 
+	if node.Param != nil && node.Param.HiveTable != nil {
+		ref := node.Param.HiveTable
+		ctx.WriteString(" from hive catalog ")
+		ctx.WriteIdentifier(Identifier(ref.Catalog))
+		ctx.WriteString(" database ")
+		ctx.WriteIdentifier(Identifier(ref.Database))
+		ctx.WriteString(" table ")
+		ctx.WriteIdentifier(Identifier(ref.Table))
+		return
+	}
 	if node.IsAsLike {
 		ctx.WriteString(" like ")
 		node.LikeTableName.Format(ctx)

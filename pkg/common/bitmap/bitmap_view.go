@@ -68,6 +68,33 @@ func (n *Bitmap) InitView(src *Bitmap, start, end int64) {
 	n.popCount = int64(src.CountRange(uint64(start), uint64(end)))
 }
 
+// InitReadOnlyWords makes n a read-only bitmap of nbits rows over words,
+// which it references without copying: row r is bit r%64 of words[r/64].
+// Bits at or beyond nbits are ignored. The words must stay alive and
+// unchanged while n is in use. n's previous words are released first.
+func (n *Bitmap) InitReadOnlyWords(words []uint64, nbits int64) {
+	if nbits < 0 || int64(len(words)) < (nbits+63)/64 {
+		panic(moerr.NewInternalErrorNoCtxf("invalid read-only bitmap: %d words for %d bits", len(words), nbits))
+	}
+	n.Free()
+	n.mp = nil
+	n.numBits = nbits
+	if nbits == 0 {
+		return
+	}
+	nw := int((nbits + 63) / 64)
+	n.data = words[:nw:nw]
+	var count int
+	for _, w := range n.data[:nw-1] {
+		count += bits.OnesCount64(w)
+	}
+	last := n.data[nw-1]
+	if tail := nbits % 64; tail != 0 {
+		last &= uint64(1)<<tail - 1
+	}
+	n.popCount = int64(count + bits.OnesCount64(last))
+}
+
 // UnmarshalNoCopy makes n a read-only bitmap over the words encoded in
 // data, which must outlive n. n's previous words are released first.
 func (n *Bitmap) UnmarshalNoCopy(data []byte) {

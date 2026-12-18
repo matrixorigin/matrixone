@@ -364,6 +364,11 @@ type Session struct {
 	expiredTime time.Time
 
 	planCache *planCache
+	// routineCheckedPlan is the plan of a one-statement cached input whose
+	// routine dependencies the cache lookup has just validated; the
+	// statement's own check of them takes it, and so does not read the
+	// catalog again.
+	routineCheckedPlan *plan.Plan
 
 	statsCacheMu       sync.Mutex
 	statsCache         *plan2.StatsCache
@@ -2795,6 +2800,7 @@ func (ses *Session) InitBackExec(txnOp TxnOperator, db string, callBack outputCa
 	if len(opts) > 0 && opts[0] != nil {
 		be.backSes.fromRealUser = opts[0].fromRealUser
 		be.backSes.forcePessimisticRC = opts[0].forcePessimisticRC
+		be.backSes.txnUnlockWait = opts[0].txnUnlockWait
 		be.backSes.cloneSnapshotUsesBackgroundTxn = opts[0].cloneSnapshotUsesBackgroundTxn
 		be.backSes.cancelTxnCreateWithRequest = opts[0].cancelTxnCreateWithRequest
 		be.backSes.authorizationSnapshot = opts[0].authorizationSnapshot

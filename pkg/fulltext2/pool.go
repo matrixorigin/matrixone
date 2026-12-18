@@ -34,11 +34,26 @@ import (
 type wandBuf struct {
 	docs []int64 // cap BlockSize
 	tfs  []uint8 // cap BlockSize
+	// table holds a loaded term's decoded block metadata when the term has at most
+	// wandTableBlocks blocks; its slices keep that fixed capacity.
+	table termPostings
 }
+
+// wandTableBlocks is the largest term (in blocks) whose block metadata a cursor
+// decodes into its pooled table; longer terms read the directory in place.
+// A variable so tests can send every term through the directory reader.
+var wandTableBlocks = 256
 
 var wandBufPool = sync.Pool{
 	New: func() any {
-		return &wandBuf{docs: make([]int64, BlockSize), tfs: make([]uint8, BlockSize)}
+		return &wandBuf{docs: make([]int64, BlockSize), tfs: make([]uint8, BlockSize),
+			table: termPostings{
+				blockLastDoc:  make([]int64, 0, wandTableBlocks),
+				blockMaxTf:    make([]uint8, 0, wandTableBlocks),
+				blockMinDocLn: make([]int32, 0, wandTableBlocks),
+				blockOff:      make([]int64, 0, wandTableBlocks+1),
+				blockPosOff:   make([]int64, 0, wandTableBlocks+1),
+			}}
 	},
 }
 
@@ -46,7 +61,11 @@ var wandBufPool = sync.Pool{
 // They are variables so tests can count buffers taken and returned.
 var (
 	getWandBuf = func() *wandBuf { return wandBufPool.Get().(*wandBuf) }
-	putWandBuf = func(b *wandBuf) { wandBufPool.Put(b) }
+	putWandBuf = func(b *wandBuf) {
+		// drop references into segment bytes so a pooled buffer keeps no segment alive
+		b.table.blockData, b.table.posRaw = nil, nil
+		wandBufPool.Put(b)
+	}
 )
 
 // releaseWandIters returns every cursor's block buffer to the pool. Safe to defer right

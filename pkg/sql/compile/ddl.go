@@ -5475,14 +5475,7 @@ func (s *Scope) AlterSequence(c *Compile) error {
 	s.ScopeAnalyzer.Start()
 	defer s.ScopeAnalyzer.Stop()
 
-	var values []interface{}
-	var curval string
-	var oldLogicalID uint64
 	qry := s.Plan.GetDdl().GetAlterSequence()
-	// convert the plan's cols to the execution's cols
-	planCols := qry.GetTableDef().GetCols()
-	exeCols := engine.PlanColsToExeCols(planCols)
-
 	// convert the plan's defs to the execution's defs
 	exeDefs, _, err := engine.PlanDefsToExeDefs(qry.GetTableDef())
 	if err != nil {
@@ -5502,92 +5495,76 @@ func (s *Scope) AlterSequence(c *Compile) error {
 		return err
 	}
 
-	var bat *batch.Batch
-	var effDef plan2.AlterSequenceEffectiveDefinition
-	if rel, err := dbSource.Relation(c.proc.Ctx, tblName, nil); err == nil {
-		// The exclusive mo_tables catalog lock fences the row capture and the
-		// drop/recreate below against concurrent ALTER/DROP and allocators
-		// (design §4 D: catalog key before data row). The nested DROP SEQUENCE
-		// re-locks the same key inside this transaction; same-txn re-entry is
-		// compatible (lockservice tryHold re-entry).
-		if err := lockMoTable(c, dbName, tblName, lock.LockMode_Exclusive); err != nil {
+	ctx := c.proc.Ctx
+	rel, err := dbSource.Relation(ctx, tblName, nil)
+	if err != nil {
+		if !moerr.IsMoErrCode(err, moerr.ErrNoSuchTable) {
 			return err
 		}
-		// ALTER SEQUENCE replaces the physical relation but preserves the logical
-		// privilege identity, like ALTER VIEW/TABLE replacement.
-		oldLogicalID = plan2.SnapshotTableID(rel.GetTableDef(c.proc.Ctx))
-		// sequence table exists
-		// get pre sequence table row values
-		ctx := process.ContextWithWarningSink(c.proc.Ctx, c.proc.WarningSink)
-		_values, err := c.proc.GetSessionInfo().SqlHelper.ExecSqlWithCtx(ctx, fmt.Sprintf("select * from `%s`.`%s`", dbName, tblName))
-		if err != nil {
-			return err
-		}
-		if _values == nil {
-			return moerr.NewInternalError(c.proc.Ctx, "Failed to get sequence meta data.")
-		}
-		values = _values[0]
-
-		// get pre curval
-
-		curval = c.proc.GetSessionInfo().SeqCurValues[rel.GetTableID(c.proc.Ctx)]
-		// Compute the replacement row and the validated effective definition
-		// BEFORE the drop+create, so the catalog CREATE text below derives
-		// from the same computation that persists the row (#30679;
-		// v12-review F2). The plan-time synthesis only knows the clauses the
-		// ALTER itself named.
-		bat, effDef, err = makeSequenceAlterBatch(c.proc.Ctx, c.stmt.(*tree.AlterSequence), qry.GetTableDef(), c.proc, values, curval)
-		if err != nil {
-			return err
-		}
-		defer func() {
-			if bat != nil {
-				bat.Clean(c.proc.Mp())
-			}
-		}()
-		for _, def := range exeDefs {
-			props, ok := def.(*engine.PropertiesDef)
-			if !ok {
-				continue
-			}
-			for i := range props.Properties {
-				if props.Properties[i].Key == catalog.SystemRelAttr_CreateSQL {
-					props.Properties[i].Value = plan2.AlterSequenceEffectiveCreateSQL(dbName, tblName, effDef)
-				}
-			}
-		}
-		// dorp the pre sequence
-		if err = c.runSqlWithOptions(
-			fmt.Sprintf("DROP SEQUENCE %s", quoteAlterCopyTableName(dbName, tblName)),
-			executor.StatementOption{}.WithDisableLog().WithIgnoreForeignKey(),
-		); err != nil {
-			return err
-		}
-	} else {
-		// sequence table not exists
 		if qry.GetIfExists() {
 			return nil
 		}
-		return moerr.NewInternalErrorf(c.proc.Ctx, "sequence %s not exists", tblName)
+		return moerr.NewNoSuchSequence(ctx, dbName, tblName)
 	}
-
+	// Fence the generation before reading its definition and position.
+	if err := lockMoTable(c, dbName, tblName, lock.LockMode_Exclusive); err != nil {
+		return err
+	}
+	if err := function.RequireSequenceRel(ctx, rel); err != nil {
+		return err
+	}
+	oldDef := rel.GetTableDef(ctx)
+	if len(oldDef.GetCols()) == 0 || oldDef.Cols[0] == nil {
+		return moerr.NewInternalError(ctx, "missing sequence value column")
+	}
+	oldLogicalID := plan2.SnapshotTableID(oldDef)
+	cols := qry.GetTableDef().GetCols()
+	if len(cols) == 0 {
+		cols = plan2.SequenceColumns(oldDef.Cols[0].Typ)
+	}
+	exeCols := engine.PlanColsToExeCols(cols)
+	values, err := function.ReadSequenceForUpdate(c.proc, dbName, tblName)
+	if err != nil {
+		return err
+	}
+	// Validate before replacing the relation. The catalog CREATE text and
+	// stored row must describe the same effective definition.
+	bat, effDef, err := makeSequenceAlterBatch(ctx, c.stmt.(*tree.AlterSequence), plan2.MakeTypeByPlan2Type(cols[0].Typ), c.proc, values)
+	if err != nil {
+		return err
+	}
+	defer bat.Clean(c.proc.Mp())
+	for _, def := range exeDefs {
+		props, ok := def.(*engine.PropertiesDef)
+		if !ok {
+			continue
+		}
+		for i := range props.Properties {
+			if props.Properties[i].Key == catalog.SystemRelAttr_CreateSQL {
+				props.Properties[i].Value = plan2.AlterSequenceEffectiveCreateSQL(dbName, tblName, effDef)
+			}
+		}
+	}
+	if err = c.runSqlWithOptions(
+		fmt.Sprintf("DROP SEQUENCE %s", quoteAlterCopyTableName(dbName, tblName)),
+		executor.StatementOption{}.WithDisableLog().WithIgnoreForeignKey(),
+	); err != nil {
+		return err
+	}
 	createCtx := context.WithValue(c.proc.Ctx, defines.SqlKey{}, c.sql)
 	createCtx = context.WithValue(createCtx, defines.LogicalIdKey{}, oldLogicalID)
 	if err := dbSource.Create(createCtx, tblName, append(exeCols, exeDefs...)); err != nil {
 		return err
 	}
 
-	//Init the only row of sequence.
-	if rel, err := dbSource.Relation(c.proc.Ctx, tblName, nil); err == nil {
-		if rel == nil {
-			return moerr.NewLockTableNotFound(c.proc.Ctx)
-		}
-		err = rel.Write(c.proc.Ctx, bat, plan2.Sequence_cols_name)
-		if err != nil {
-			return err
-		}
+	rel, err = dbSource.Relation(ctx, tblName, nil)
+	if err != nil {
+		return err
 	}
-	return nil
+	if rel == nil {
+		return moerr.NewLockTableNotFound(ctx)
+	}
+	return rel.Write(ctx, bat, plan2.Sequence_cols_name)
 }
 
 // RestoreCloneReceipt identifies the source generation bound by the clone plan.
@@ -5803,10 +5780,10 @@ last_seq_num | min_value| max_value| start_value| increment_value| cycle| is_cal
 // definition in canonical-clause form — the same computation the persisted
 // row comes from, so the catalog CREATE text can never drift from the row
 // (#30679; v12-review F2).
-func makeAlterSequenceArm[T constraints.Integer](ctx context.Context, stmt *tree.AlterSequence, result []interface{}, curval string,
+func makeAlterSequenceArm[T constraints.Integer](ctx context.Context, stmt *tree.AlterSequence, result []interface{},
 	vecs []*vector.Vector, typ types.Type, proc *process.Process) (plan2.AlterSequenceEffectiveDefinition, error) {
 	var def plan2.AlterSequenceEffectiveDefinition
-	lastV, incr, minV, maxV, startN, cycle, isCalled, err := makeAlterSequenceParam[T](ctx, stmt, result, curval)
+	lastV, incr, minV, maxV, startN, cycle, isCalled, err := makeAlterSequenceParam[T](ctx, stmt, result)
 	if err != nil {
 		return def, err
 	}
@@ -5825,29 +5802,27 @@ func makeAlterSequenceArm[T constraints.Integer](ctx context.Context, stmt *tree
 	return def, nil
 }
 
-func makeSequenceAlterBatch(ctx context.Context, stmt *tree.AlterSequence, tableDef *plan.TableDef, proc *process.Process, result []interface{}, curval string) (*batch.Batch, plan2.AlterSequenceEffectiveDefinition, error) {
+func makeSequenceAlterBatch(ctx context.Context, stmt *tree.AlterSequence, typ types.Type, proc *process.Process, result []interface{}) (*batch.Batch, plan2.AlterSequenceEffectiveDefinition, error) {
 	var def plan2.AlterSequenceEffectiveDefinition
 	var bat batch.Batch
 	bat.SetRowCount(1)
 
-	// typ is sequenece's type now
-	typ := plan2.MakeTypeByPlan2Type(tableDef.Cols[0].Typ)
 	vecs := make([]*vector.Vector, len(plan2.Sequence_cols_name))
 
 	var err error
 	switch typ.Oid {
 	case types.T_int16:
-		def, err = makeAlterSequenceArm[int16](ctx, stmt, result, curval, vecs, typ, proc)
+		def, err = makeAlterSequenceArm[int16](ctx, stmt, result, vecs, typ, proc)
 	case types.T_int32:
-		def, err = makeAlterSequenceArm[int32](ctx, stmt, result, curval, vecs, typ, proc)
+		def, err = makeAlterSequenceArm[int32](ctx, stmt, result, vecs, typ, proc)
 	case types.T_int64:
-		def, err = makeAlterSequenceArm[int64](ctx, stmt, result, curval, vecs, typ, proc)
+		def, err = makeAlterSequenceArm[int64](ctx, stmt, result, vecs, typ, proc)
 	case types.T_uint16:
-		def, err = makeAlterSequenceArm[uint16](ctx, stmt, result, curval, vecs, typ, proc)
+		def, err = makeAlterSequenceArm[uint16](ctx, stmt, result, vecs, typ, proc)
 	case types.T_uint32:
-		def, err = makeAlterSequenceArm[uint32](ctx, stmt, result, curval, vecs, typ, proc)
+		def, err = makeAlterSequenceArm[uint32](ctx, stmt, result, vecs, typ, proc)
 	case types.T_uint64:
-		def, err = makeAlterSequenceArm[uint64](ctx, stmt, result, curval, vecs, typ, proc)
+		def, err = makeAlterSequenceArm[uint64](ctx, stmt, result, vecs, typ, proc)
 	default:
 		err = moerr.NewNotSupported(ctx, "Unsupported type for sequence")
 	}
@@ -6175,17 +6150,9 @@ func makeSequenceParam[T constraints.Integer](ctx context.Context, stmt *tree.Cr
 	return incrNum, minValue, maxValue, startNum, nil
 }
 
-func makeAlterSequenceParam[T constraints.Integer](ctx context.Context, stmt *tree.AlterSequence, result []interface{}, curval string) (T, int64, T, T, T, bool, bool, error) {
-	var minValue, maxValue, startNum, lastNum T
-	var incrNum int64
-	var cycle bool
-	var isCalled bool
-
-	if incr, ok := result[4].(int64); ok {
-		incrNum = incr
-	}
-
-	// if alter increment value
+func makeAlterSequenceParam[T constraints.Integer](ctx context.Context, stmt *tree.AlterSequence, result []interface{}) (T, int64, T, T, T, bool, bool, error) {
+	var minValue, maxValue T
+	incrNum := result[4].(int64)
 	if stmt.IncrementBy != nil {
 		switch stmt.IncrementBy.Num.(type) {
 		case uint64:
@@ -6197,9 +6164,8 @@ func makeAlterSequenceParam[T constraints.Integer](ctx context.Context, stmt *tr
 		return 0, 0, 0, 0, 0, false, false, moerr.NewInvalidInput(ctx, "Incr value for sequence must not be 0")
 	}
 
-	_, sameType := result[0].(T)
 	preLastSeqNum, positionRange, positionErr := getStoredSequenceValue[T](ctx, "LASTVALUE", result[0])
-	preIsCalled, _ := result[6].(bool)
+	preIsCalled := result[6].(bool)
 	if positionErr != nil && stmt.StartWith == nil {
 		return 0, 0, 0, 0, 0, false, false, positionErr
 	}
@@ -6222,123 +6188,39 @@ func makeAlterSequenceParam[T constraints.Integer](ctx context.Context, stmt *tr
 	if err != nil {
 		return 0, 0, 0, 0, 0, false, false, err
 	}
-	if sameType {
-		maxValue = alterEffectiveMaxBound(maxValue)
+	cycle := result[5].(bool)
+	if stmt.Cycle != nil {
+		cycle = stmt.Cycle.Cycle
 	}
 
-	// Cycle state of the final definition first: a declared override wins,
-	// otherwise the stored state is preserved. The never-issued guard below
-	// needs the final cycle state, so it is computed before the arms.
-	preCycle := result[5]
-	if preCycleVal, ok := preCycle.(bool); ok {
-		if stmt.Cycle != nil {
-			cycle = stmt.Cycle.Cycle
-		} else {
-			cycle = preCycleVal
-		}
-	}
-
+	// ALTER never issues a value. Only NEXTVAL advances the stored position,
+	// checks exhaustion and wraps a cycling sequence.
+	lastNum, startNum, isCalled := preLastSeqNum, preLastSeqNum, preIsCalled
 	if stmt.StartWith != nil {
-		// START WITH follows a direction-aware restart rule (#30679): the
-		// effective increment (possibly replaced by this statement) fixes the
-		// direction, and a start strictly ahead of the stored position
-		// (ascending n > f, descending n < f) restarts the sequence. The
-		// restart is persisted in the row, so the next NEXTVAL in every
-		// session returns exactly n; the altering session's curval cache is
-		// irrelevant here.
-		startVal, startValErr := getSequenceValue[T](ctx, "STARTVALUE", stmt.StartWith.Minus, stmt.StartWith.Num)
-		if startValErr != nil {
-			return 0, 0, 0, 0, 0, false, false, startValErr
+		start, err := getSequenceValue[T](ctx, "STARTVALUE", stmt.StartWith.Minus, stmt.StartWith.Num)
+		if err != nil {
+			return 0, 0, 0, 0, 0, false, false, err
 		}
+		// Validate the requested start before clamping to an issued position.
+		if err := valueCheckOut(maxValue, minValue, start, ctx); err != nil {
+			return 0, 0, 0, 0, 0, false, false, err
+		}
+		ahead := (incrNum > 0 && start > preLastSeqNum) || (incrNum < 0 && start < preLastSeqNum)
 		if positionErr != nil {
-			// A valid start is ahead of a position below the target range
-			// when ascending, or above the target range when descending.
-			// An unissued position outside the range can always restart.
-			ahead := (incrNum > 0 && positionRange < 0) || (incrNum < 0 && positionRange > 0)
+			ahead = (incrNum > 0 && positionRange < 0) || (incrNum < 0 && positionRange > 0)
 			if positionRange == 0 || (preIsCalled && !ahead) {
 				return 0, 0, 0, 0, 0, false, false, positionErr
 			}
 		}
-		startNum = startVal
-		if positionErr != nil || (incrNum > 0 && startNum > preLastSeqNum) || (incrNum < 0 && startNum < preLastSeqNum) {
-			lastNum = startNum
-			isCalled = false
-		} else {
-			// A start at or behind the stored position keeps the position;
-			// only the recorded start boundary moves, so a consumed range is
-			// never re-entered. For an issued sequence the boundary clamps to
-			// the direction-aware frontier (ascending max(n, f), descending
-			// min(n, f)). A never-issued sequence (is_called=false) has an
-			// empty consumed range, so the declared start itself is the
-			// boundary and is recorded unclamped; M2 then validates it
-			// against the final bounds. This keeps wholesale-redefinition
-			// ALTERs on fresh sequences (flip increment, tighten MIN/MAX and
-			// START WITH in one statement) legal instead of spuriously
-			// rejecting on the stale start (#27049 clone preserves them).
-			lastNum = preLastSeqNum
-			isCalled = preIsCalled
-			if preIsCalled {
-				if incrNum > 0 && startNum < preLastSeqNum {
-					startNum = preLastSeqNum
-				} else if incrNum < 0 && startNum > preLastSeqNum {
-					startNum = preLastSeqNum
-				}
-			} else if preLastSeqNum < minValue || preLastSeqNum > maxValue {
-				// The kept pending value lies outside the final bounds.
-				// An uncalled sequence emits the stored last value as-is
-				// (the uncalled arm of the emission engine applies no
-				// wrap), so keeping it would let the next NEXTVAL return a
-				// value the tightened definition no longer admits — for
-				// CYCLE too: the wrap only applies to emissions after the
-				// first one. Restart at the declared start instead, exactly
-				// as the NO CYCLE arm did. The declared start still passes
-				// the final-state validation below, which rejects the whole
-				// ALTER atomically when it is itself out of bounds, and
-				// wholesale-redefinition ALTERs (#27049 clone) stay legal
-				// because a legal definition supplies an in-range start.
-				lastNum = startNum
-				isCalled = false
-			}
+		switch {
+		case ahead || positionErr != nil || (!preIsCalled && (preLastSeqNum < minValue || preLastSeqNum > maxValue)):
+			lastNum, startNum, isCalled = start, start, false
+		case !preIsCalled:
+			// A pending value still in range is retained until first use.
+			startNum = start
 		}
-	} else if sameType && len(curval) != 0 {
-		// Keep the legacy same-type ALTER behavior.
-		startNum = preLastSeqNum
-		lastNum = preLastSeqNum + T(incrNum)
-	} else {
-		// A type change preserves the stored frontier regardless of which
-		// session performs it. NEXTVAL applies the increment and cycle
-		// rules in the target domain. Same-type ALTERs without a cached
-		// curval also keep the persisted is_called flag (#30371).
-		startNum = preLastSeqNum
-		lastNum = preLastSeqNum
-		isCalled = preIsCalled
 	}
-
 	return lastNum, incrNum, minValue, maxValue, startNum, cycle, isCalled, nil
-}
-
-// alterEffectiveMaxBound preserves the legacy same-type ALTER behavior
-// of normalizing negative signed maxima.
-func alterEffectiveMaxBound[T constraints.Integer](maxV T) T {
-	if maxV >= 0 {
-		return maxV
-	}
-	// The kind maxima come from variables, not constant expressions:
-	// converting a constant to the type parameter T would require it to be
-	// representable in every integer kind of the constraint (int8 included),
-	// while a typed variable converts freely to any integer instantiation.
-	switch any(maxV).(type) {
-	case int16:
-		var v int16 = math.MaxInt16
-		return T(v)
-	case int32:
-		var v int32 = math.MaxInt32
-		return T(v)
-	case int64:
-		var v int64 = math.MaxInt64
-		return T(v)
-	}
-	return maxV
 }
 
 // Checkout values.
@@ -7532,45 +7414,36 @@ func (s *Scope) CreateCDC(c *Compile) error {
 		return moerr.NewInternalErrorf(ctx, "taskService is nil")
 	}
 
-	// 4. Create a task job function
-	createTaskJob := func(
-		ctx context.Context,
-		tx taskservice.SqlExecutor,
-	) (ret int, err error) {
-		// Ensure ParameterUnit is available in ctx for helpers using config.GetParameterUnit(ctx)
+	_, err = taskService.AddCDCTask(ctx, opts.BuildTaskMetadata(), details, func(ctx context.Context, tx executor.TxnExecutor) (int, error) {
 		if ctx.Value(config.ParameterUnitKey) == nil {
 			if v, ok := moruntime.ServiceRuntime(c.proc.GetService()).GetGlobalVariables("parameter-unit"); ok {
-				if pu, ok2 := v.(*config.ParameterUnit); ok2 && pu != nil {
+				if pu, ok := v.(*config.ParameterUnit); ok && pu != nil {
 					ctx = context.WithValue(ctx, config.ParameterUnitKey, pu)
 				}
 			}
 		}
-		if err = validateCDCTargetIdentityCatalog(ctx, tx); err != nil {
+		if err := cdc.ValidateTaskCreationCatalog(ctx, tx); err != nil {
 			return 0, err
 		}
-
-		var (
-			insertSql    string
-			rowsAffected int64
-		)
-
-		// Generate SQL for inserting tasks
-		if insertSql, err = opts.ToInsertTaskSQL(ctx, tx); err != nil {
+		if err := cdc.ValidateTaskSourceEligibility(
+			ctx, tx, opts.UserInfo.AccountId, opts.PitrTables, opts.ExcludePattern, opts.ExtraOpts,
+		); err != nil {
+			if retention, ok := err.(*cdc.InsufficientPITRRetentionError); ok {
+				return 0, retention.Unwrap()
+			}
 			return 0, err
 		}
-
-		// Execute SQL and obtain the number of affected rows
-		if rowsAffected, err = ExecuteAndGetRowsAffected(ctx, tx, insertSql); err != nil {
+		insert, err := opts.ToInsertTaskSQL(ctx, tx)
+		if err != nil {
 			return 0, err
 		}
-
-		return int(rowsAffected), nil
-	}
-
-	// 5. Add CDC task
-	_, err = taskService.AddCDCTask(
-		ctx, opts.BuildTaskMetadata(), details, createTaskJob,
-	)
+		result, err := tx.Exec(insert, executor.StatementOption{})
+		if err != nil {
+			return 0, err
+		}
+		defer result.Close()
+		return int(result.AffectedRows), nil
+	})
 
 	return err
 }
@@ -7804,64 +7677,15 @@ func (opts *CDCCreateTaskOptions) BuildTaskDetails() (details *task.Details, err
 		opts.UserInfo.UserName, opts.TaskName, opts.TaskId), nil
 }
 
-var initAesKeyBySqlExecutor = func(
-	ctx context.Context,
-	executor taskservice.SqlExecutor,
-	accountId uint32,
-) (err error) {
-	if len(cdc.AesKey) > 0 {
-		return nil
-	}
-
-	var (
-		encryptedKey string
-		cnt          int64
-	)
-	querySql := cdc.CDCSQLBuilder.GetDataKeySQL(uint64(accountId), cdc.InitKeyId)
-
-	if cnt, err = ForeachQueriedRow(
-		ctx,
-		executor,
-		querySql,
-		func(ctx context.Context, rows *sql.Rows) (bool, error) {
-			if cnt > 0 {
-				return false, nil
-			}
-			if err2 := rows.Scan(&encryptedKey); err2 != nil {
-				return false, err2
-			}
-			cnt++
-			return true, nil
-		},
-	); err != nil {
-		return
-	} else if cnt == 0 {
-		return moerr.NewInternalError(ctx, "no data key")
-	}
-
-	cdc.AesKey, err = cdc.AesCFBDecodeWithKey(
-		ctx,
-		encryptedKey,
-		[]byte(config.GetParameterUnit(ctx).SV.KeyEncryptionKey),
-	)
-	return
-}
-
-var ForeachQueriedRow = taskservice.ForeachQueriedRow
-
 func (opts *CDCCreateTaskOptions) ToInsertTaskSQL(
 	ctx context.Context,
-	tx taskservice.SqlExecutor,
+	tx executor.TxnExecutor,
 ) (sql string, err error) {
 	var encodedSinkPwd string
 	if !opts.UseConsole {
-		if err = initAesKeyBySqlExecutor(
-			ctx, tx, catalog.System_Account,
-		); err != nil {
-			return
-		}
-		if encodedSinkPwd, err = opts.SinkUriInfo.GetEncodedPassword(); err != nil {
-			return
+		encodedSinkPwd, err = cdc.EncodeTaskPassword(ctx, tx, opts.SinkUriInfo.Password, config.GetParameterUnit(ctx).SV.KeyEncryptionKey)
+		if err != nil {
+			return "", err
 		}
 	}
 
@@ -8021,7 +7845,6 @@ func (opts *CDCCreateTaskOptions) ValidateAndFill(
 	var (
 		startTs, endTs time.Time
 		extraOpts      = make(map[string]any)
-		level          string
 	)
 
 	for _, key := range cdc.CDCRequestOptions {
@@ -8033,7 +7856,6 @@ func (opts *CDCCreateTaskOptions) ValidateAndFill(
 			if err = opts.handleLevel(ctx, c, value, planCDC.Tables); err != nil {
 				return
 			}
-			level = value
 		case cdc.CDCRequestOptions_Exclude:
 			if _, err = regexp.Compile(value); err != nil {
 				err = moerr.NewInternalErrorf(ctx, "invalid exclude: %s, err: %v", value, err)
@@ -8082,11 +7904,9 @@ func (opts *CDCCreateTaskOptions) ValidateAndFill(
 				opts.ConfigFile = value
 			}
 		case cdc.CDCRequestOptions_Frequency:
-			extraOpts[cdc.CDCTaskExtraOptions_Frequency] = ""
-			if value != "" {
-				if err = opts.handleFrequency(ctx, c, level, value, planCDC.Tables); err != nil {
-					return
-				}
+			if value != "" && !cdc.IsValidFrequency(value) {
+				err = moerr.NewInternalErrorf(ctx, "invalid frequency: %s", value)
+				return
 			}
 			extraOpts[cdc.CDCTaskExtraOptions_Frequency] = value
 		}
@@ -8162,23 +7982,6 @@ func compileProtocolVersion(c *Compile) int64 {
 	return defines.MORPCVersion4
 }
 
-func validateCDCTargetIdentityCatalog(ctx context.Context, tx taskservice.SqlExecutor) error {
-	rows, err := tx.QueryContext(ctx,
-		"SELECT pending_source_table_id, target_identity FROM mo_catalog.mo_cdc_watermark LIMIT 0")
-	if err != nil {
-		return moerr.NewNotSupportedf(ctx,
-			"CDC target identity catalog columns are not available: %v", err)
-	}
-	defer rows.Close()
-	if rows.Next() {
-		return moerr.NewInternalError(ctx, "CDC target identity catalog probe unexpectedly returned a row")
-	}
-	if err = rows.Err(); err != nil {
-		return err
-	}
-	return nil
-}
-
 func validateStableInitialSnapshotCompileProtocol(
 	ctx context.Context,
 	c *Compile,
@@ -8235,9 +8038,9 @@ func (opts *CDCCreateTaskOptions) handleLevel(
 		return
 	}
 
-	// ensure PITR checks run with the target tenant account id
+	// Check source primary keys using the target account.
 	ctx = defines.AttachAccountId(ctx, opts.UserInfo.AccountId)
-	if err = c.checkPitrGranularity(ctx, patterTupples, opts.ExcludePattern); err != nil {
+	if err = c.checkCDCSourcePrimaryKeys(ctx, patterTupples, opts.ExcludePattern); err != nil {
 		return
 	}
 
@@ -8245,11 +8048,10 @@ func (opts *CDCCreateTaskOptions) handleLevel(
 	return
 }
 
-func (c *Compile) checkPitrGranularity(
+func (c *Compile) checkCDCSourcePrimaryKeys(
 	ctx context.Context,
 	pts *cdc.PatternTuples,
 	exclude string,
-	minLength ...int64,
 ) error {
 	accountId, err := defines.GetAccountId(ctx)
 	if err != nil {
@@ -8365,162 +8167,6 @@ func (c *Compile) checkPitrGranularity(
 		if !valid {
 			return moerr.NewInternalErrorf(ctx, "source table %s has no primary key; CDC does not support tables without a user-visible primary key", pt.Source)
 		}
-	}
-	var minPitrLen int64 = 2
-	if len(minLength) > 1 {
-		return moerr.NewInternalErrorf(ctx, "only one length parameter allowed")
-	}
-	if len(minLength) > 0 {
-		minPitrLen = max(minLength[0]+1, minPitrLen)
-	}
-	sqlCluster := fmt.Sprintf(`SELECT pitr_length,pitr_unit FROM %s.%s WHERE level='cluster' AND account_id = %d`,
-		catalog.MO_CATALOG, catalog.MO_PITR, accountId)
-	if res, err := c.runSqlWithResultAndOptions(sqlCluster, int32(catalog.System_Account), executor.StatementOption{}.WithDisableLog()); err == nil {
-		if len(res.Batches) > 0 && res.Batches[0].Vecs[0].Length() > 0 {
-			val := int64(vector.MustFixedColNoTypeCheck[uint8](res.Batches[0].Vecs[0])[0])
-			unit := strings.ToLower(res.Batches[0].Vecs[1].GetStringAt(0))
-			if toHours(val, unit) >= minPitrLen {
-				res.Close()
-				return nil
-			}
-		}
-		res.Close()
-	}
-
-	for _, pt := range pts.Pts {
-		// normalize names to lowercase to match stored mo_pitr values
-		dbNameLower := strings.ToLower(pt.Source.Database)
-		tblNameLower := strings.ToLower(pt.Source.Table)
-		isAccountPattern := pt.Source.Database == cdc.CDCPitrGranularity_All && pt.Source.Table == cdc.CDCPitrGranularity_All
-		// helper to run query and evaluate requirement
-		checkQuery := func(q string) (bool, error) {
-			res, err := c.runSqlWithResultAndOptions(q, int32(catalog.System_Account), executor.StatementOption{}.WithDisableLog())
-			if err != nil {
-				return false, err
-			}
-			defer res.Close()
-			if len(res.Batches) > 0 && res.Batches[0].Vecs[0].Length() > 0 {
-				val := int64(vector.MustFixedColNoTypeCheck[uint8](res.Batches[0].Vecs[0])[0])
-				unit := strings.ToLower(res.Batches[0].Vecs[1].GetStringAt(0))
-				return toHours(val, unit) >= minPitrLen, nil
-			}
-			return false, nil
-		}
-
-		checkDBByName := func(nameLower string) (bool, error) {
-			qDB := getPitrDatabaseGranularitySql(nameLower, accountId, true)
-			if ok, err := checkQuery(qDB); err != nil {
-				return false, err
-			} else if ok {
-				return true, nil
-			}
-			qDB2 := getPitrDatabaseGranularitySql(nameLower, accountId, false)
-			return checkQuery(qDB2)
-		}
-
-		// 1) account level always checked first for any pattern
-		qAcc := fmt.Sprintf(`select pitr_length,pitr_unit from %s.%s where level='account' and account_id = %d`,
-			catalog.MO_CATALOG, catalog.MO_PITR, accountId)
-		if ok, err := checkQuery(qAcc); err != nil {
-			return err
-		} else if ok {
-			continue
-		}
-
-		// determine if db/table
-		isDB := pt.Source.Table == cdc.CDCPitrGranularity_All
-		// Special handling: account-level pattern ("*.*"). If account-level is not configured,
-		// allow a database-level PITR of the current database to satisfy the requirement.
-		if isAccountPattern {
-			if c.db != "" {
-				if ok, err := checkDBByName(strings.ToLower(c.db)); err != nil {
-					return err
-				} else if ok {
-					continue
-				}
-			}
-		}
-		// 2) db level if applicable
-		if isDB || !isDB { // both db and table pattern can be satisfied by db-level PITR
-			if ok, err := checkDBByName(dbNameLower); err != nil {
-				return err
-			} else if ok {
-				continue
-			}
-		}
-
-		// 3) table level only for table pattern
-		if !isDB {
-			qTbl := getPitrTableGranularitySql(dbNameLower, tblNameLower, accountId)
-			if ok, err := checkQuery(qTbl); err != nil {
-				return err
-			} else if ok {
-				continue
-			}
-		}
-
-		return moerr.NewInternalErrorf(ctx,
-			"PITR config of %s.%s insufficient (<%dh)", pt.Source.Database, pt.Source.Table, minPitrLen)
-	}
-	return nil
-}
-
-func getPitrDatabaseGranularitySql(nameLower string, accountId uint32, withAccount bool) string {
-	nameLit := sqlquote.EscapeString(nameLower)
-	if withAccount {
-		return fmt.Sprintf(`select pitr_length,pitr_unit from %s.%s where level='database' and lower(database_name) = '%s' and account_id = %d`,
-			catalog.MO_CATALOG, catalog.MO_PITR, nameLit, accountId)
-	}
-	return fmt.Sprintf(`select pitr_length,pitr_unit from %s.%s where level='database' and lower(database_name) = '%s'`,
-		catalog.MO_CATALOG, catalog.MO_PITR, nameLit)
-}
-
-func getPitrTableGranularitySql(dbNameLower, tblNameLower string, accountId uint32) string {
-	return fmt.Sprintf(`select pitr_length,pitr_unit from %s.%s where level='table' and lower(database_name)='%s' and lower(table_name)='%s' and account_id = %d`,
-		catalog.MO_CATALOG, catalog.MO_PITR,
-		sqlquote.EscapeString(dbNameLower), sqlquote.EscapeString(tblNameLower), accountId)
-}
-
-func toHours(val int64, unit string) int64 {
-	switch unit {
-	case "h":
-		return val
-	case "d":
-		return val * 24
-	case "mo":
-		return val * 24 * 30
-	case "y":
-		return val * 24 * 365
-	default:
-		return val
-	}
-}
-func (opts *CDCCreateTaskOptions) handleFrequency(
-	ctx context.Context,
-	c *Compile,
-	level, frequency, tables string,
-) (err error) {
-	if level != cdc.CDCPitrGranularity_Account && level != cdc.CDCPitrGranularity_DB && level != cdc.CDCPitrGranularity_Table {
-		err = moerr.NewInternalErrorf(ctx, "invalid level: %s", level)
-		return
-	}
-	if !cdc.IsValidFrequency(frequency) {
-		return moerr.NewInternalErrorf(ctx, "invalid frequency: %s", frequency)
-	}
-
-	normalized := cdc.FrequencyHours(frequency)
-	var patterTupples *cdc.PatternTuples
-	if patterTupples, err = CDCParsePitrGranularity(
-		ctx, level, tables,
-	); err != nil {
-		return
-	}
-	if err = cdc.NormalizeCDCSourcePatternCase(patterTupples, c.getLower()); err != nil {
-		return
-	}
-
-	if err = c.checkPitrGranularity(ctx, patterTupples, opts.ExcludePattern, normalized); err != nil {
-		return err
 	}
 	return nil
 }
