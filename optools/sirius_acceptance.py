@@ -92,13 +92,18 @@ def validate(
     if identity["sdk_build_mode"] != "release":
         raise campaign.CampaignError("final acceptance requires a merged release SDK")
     _record_identity(identity, resource_campaign["provenance"])
-    if len({row["query_id"] for row in timing_records + resource_records}) != len(
-        timing_records
-    ) + len(resource_records):
+    query_ids = {row["query_id"] for row in timing_records + resource_records}
+    if len(query_ids) != len(timing_records) + len(resource_records):
         raise campaign.CampaignError(
             "timing/resource campaigns reused a query identity"
         )
-    by_query = {row["query_id"]: row for row in timing_records + resource_records}
+    # Mirror attach_pools: only the next embedded query in the validated
+    # schedule can witness cleanup. Independent CNs reuse window numbers.
+    successors = {}
+    for records in (timing_records, resource_records):
+        embedded = [row for row in records if row["backend"] == "embedded"]
+        for current, following in zip(embedded, embedded[1:]):
+            successors[current["query_id"]] = following
     for spec, record in zip(
         timing_campaign["schedule"] + resource_campaign["schedule"],
         timing_records + resource_records,
@@ -138,7 +143,7 @@ def validate(
                 ):
                     continue
                 observed = pool.get("after_close", {})
-                successor = by_query.get(observed.get("query_id"), {})
+                successor = successors.get(record["query_id"], {})
                 next_pools = successor.get("native_pools", {})
                 matching = [
                     item
@@ -148,6 +153,7 @@ def validate(
                 ]
                 if (
                     observed.get("source") != "next-query-window-begin"
+                    or observed.get("query_id") != successor.get("query_id")
                     or type(pools.get("window")) is not int
                     or observed.get("window") != pools["window"] + 1
                     or next_pools.get("window") != observed["window"]
@@ -224,7 +230,7 @@ def validate(
                 query in span_identities
                 or query in physical_query_ids
                 or span.get("phase") != "resource-validation"
-                and query in by_query
+                and query in query_ids
                 or type(start) is not int
                 or type(end) is not int
                 or not previous_end <= start < end

@@ -464,6 +464,43 @@ class AcceptanceTest(unittest.TestCase):
         with self.assertRaisesRegex(campaign.CampaignError, "retains"):
             acceptance.validate(*inputs)
 
+    def test_gpu_cleanup_cannot_borrow_the_resource_campaign_window(self):
+        inputs = evidence()
+
+        def embedded(rows):
+            return [
+                row for row in rows
+                if row["backend"] == "embedded"
+                and row["scale_factor"] == 1 and row["streams"] == 2
+            ]
+
+        # The timing CN starts at window 1. The independent resource CN
+        # runs 22 warmups before its first measured query, also window 23.
+        timing = embedded(inputs[1])
+        for window, row in enumerate(timing, 1):
+            row["native_pools"]["window"] = window
+        current, following = timing[21:23]
+        unrelated = embedded(inputs[3])[0]
+        self.assertEqual(following["native_pools"]["window"], unrelated["native_pools"]["window"])
+
+        pool = current["native_pools"]["pools"][1]
+        pool["end"]["allocated_bytes"] = 768
+        idle = {"allocated_bytes": 0, "reserved_bytes": 0, "lifetime_peak_bytes": 1024}
+        following["native_pools"]["pools"][1]["begin"] = {**idle, "allocated_bytes": 768}
+        unrelated["native_pools"]["pools"][1]["begin"] = idle
+        pool["after_close"] = {
+            "source": "next-query-window-begin",
+            "query_id": unrelated["query_id"],
+            "window": 23,
+            **idle,
+        }
+        with self.assertRaisesRegex(campaign.CampaignError, "retains"):
+            acceptance.validate(*inputs)
+
+        pool["after_close"]["query_id"] = following["query_id"]
+        following["native_pools"]["pools"][1]["begin"] = idle
+        self.assertTrue(acceptance.validate(*inputs)["local_acceptance_complete"])
+
     def test_free_host_capacity_growth_is_reconciled_but_not_a_query_leak(self):
         inputs = evidence()
         allocation = inputs[4][0]
