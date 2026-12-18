@@ -739,9 +739,12 @@ func (db *txnDatabase) getTableItem(
 		AccountId:  accountID,
 		Ts:         db.op.SnapshotTS(),
 	}
-	var err error
 	c := engine.GetLatestCatalogCache()
-	if ok := c.GetTable(&item); !ok {
+	ok, err := c.GetTableWithSchema(ctx, &item)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
 		var tableitem *cache.TableItem
 		if !c.CanServe(types.TimestampToTS(db.op.SnapshotTS())) {
 			logutil.Info("FIND_TABLE loadTableFromStorage", zap.String("table", name), zap.Uint32("accountID", accountID), zap.String("txn", db.op.Txn().DebugString()), zap.String("cacheTS", c.GetStartTS().ToString()))

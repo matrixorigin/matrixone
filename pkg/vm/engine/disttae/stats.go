@@ -1037,7 +1037,10 @@ func (gs *GlobalStats) RefreshWithMode(ctx context.Context, key pb.StatsInfoKey,
 	}
 
 	// Get table definition
-	tableDef := gs.engine.GetLatestCatalogCache().ReadPlanTableDefByID(key.AccId, key.DatabaseID, key.TableID)
+	tableDef, err := gs.engine.GetLatestCatalogCache().ReadPlanTableDefByID(ctx, key.AccId, key.DatabaseID, key.TableID)
+	if err != nil {
+		return err
+	}
 	if tableDef == nil {
 		return moerr.NewInternalErrorNoCtx("table not found")
 	}
@@ -1082,9 +1085,9 @@ func (gs *GlobalStats) RefreshWithMode(ctx context.Context, key pb.StatsInfoKey,
 }
 
 func (gs *GlobalStats) executeStatsUpdate(ctx context.Context, ps *logtailreplay.PartitionState, key pb.StatsInfoKey, stats *pb.StatsInfo) (bool, float64) {
-	tableDef := gs.engine.GetLatestCatalogCache().ReadPlanTableDefByID(key.AccId, key.DatabaseID, key.TableID)
-	if tableDef == nil {
-		logutil.Errorf("cannot get table by ID %v", key)
+	tableDef, err := gs.engine.GetLatestCatalogCache().ReadPlanTableDefByID(ctx, key.AccId, key.DatabaseID, key.TableID)
+	if err != nil || tableDef == nil {
+		logutil.Errorf("cannot get table by ID %v, err: %v", key, err)
 		return false, 0
 	}
 

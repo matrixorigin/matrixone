@@ -56,7 +56,8 @@ const tableChangeBucketCount = 4096
 
 // catalog cache
 type CatalogCache struct {
-	mu struct {
+	residency *schemaResidency
+	mu        struct {
 		sync.Mutex
 		start types.TS
 		end   types.TS
@@ -136,6 +137,7 @@ type TableItem struct {
 	// table value
 	Id           uint64
 	schema       *candidateSchema
+	ref          *schemaRef
 	Defs         []engine.TableDef
 	Version      uint32
 	Owner        uint32
@@ -168,11 +170,15 @@ func (item *TableItem) IsDeleted() bool {
 }
 
 func (item *TableItem) IsPartitionTable() bool {
-	return (item.Defs != nil || item.schema != nil) && features.IsPartitioned(item.ExtraInfo.GetFeatureFlag())
+	return item.schemaPublished() && features.IsPartitioned(item.ExtraInfo.GetFeatureFlag())
 }
 
 func (item *TableItem) IsIndexTable() bool {
-	return (item.Defs != nil || item.schema != nil) && features.IsIndexTable(item.ExtraInfo.GetFeatureFlag())
+	return item.schemaPublished() && features.IsIndexTable(item.ExtraInfo.GetFeatureFlag())
+}
+
+func (item *TableItem) schemaPublished() bool {
+	return item.Defs != nil || item.schema != nil || item.ref != nil
 }
 
 func (item *TableItem) String() string {
@@ -327,6 +333,7 @@ func copyTableItem(dst, src *TableItem) {
 	dst.DatabaseName = src.DatabaseName
 	dst.CatalogVersion = src.CatalogVersion
 	dst.Defs = src.Defs
+	dst.ref = src.ref
 	dst.schema = src.schema
 	dst.Kind = src.Kind
 	dst.Comment = src.Comment

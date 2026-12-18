@@ -74,6 +74,7 @@ func TestPublishedProjectionIndependentOracle(t *testing.T) {
 	})
 	require.Nil(t, item.Defs)
 	require.NotNil(t, item.schema)
+	checkSchemaImage(t, item)
 	source := item.SchemaSource()
 	require.True(t, source.Valid())
 	pkCol := &plan.ColDef{ColId: 22, Name: catalog.CPrimaryKeyColName, OriginName: catalog.CPrimaryKeyColName, Hidden: true, Typ: plan.Type{Table: "T", NotNullable: true}, Default: &plan.Default{}}

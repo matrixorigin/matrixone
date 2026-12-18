@@ -249,6 +249,10 @@ func WithSQLExecFunc(f func() ie.InternalExecutor) EngineOptions {
 	}
 }
 
+func WithSchemaCache(cfg cache.SchemaCacheConfig) EngineOptions {
+	return func(e *Engine) { e.config.schemaCache = cfg }
+}
+
 func WithMoTableStatsConf(conf MoTableStatsConfig) EngineOptions {
 	return func(e *Engine) {
 		e.config.statsConf = conf
@@ -277,6 +281,7 @@ type Engine struct {
 	localInsertObjects *colexec.LocalInsertObjectRegistry
 
 	config struct {
+		schemaCache              cache.SchemaCacheConfig
 		checkWorkspaceAccounting bool
 		insertEntryMaxCount      int
 		commitWorkspaceThreshold uint64
