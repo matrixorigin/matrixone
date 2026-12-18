@@ -111,6 +111,56 @@ func TestBoundedPickRestoreLevels(t *testing.T) {
 		}
 	}
 
+	t.Run("pruned_fork", func(t *testing.T) {
+		for _, scenario := range []string{"ordinary", "after_restore"} {
+			t.Run(scenario, func(t *testing.T) {
+				run(t, system, "create database pick_pruned")
+				t.Cleanup(func() {
+					run(t, system, "drop snapshot if exists pick_pruned_after",
+						"drop snapshot if exists pick_pruned_empty",
+						"drop snapshot if exists pick_pruned_lo",
+						"drop snapshot if exists pick_pruned_saved",
+						"drop database if exists pick_pruned")
+				})
+				run(t, system, "create table pick_pruned.parent(k int primary key,v int)",
+					"insert into pick_pruned.parent values(1,10)")
+				if scenario == "after_restore" {
+					run(t, system, "create snapshot pick_pruned_saved for database pick_pruned",
+						"drop database pick_pruned",
+						"restore database pick_pruned {snapshot=pick_pruned_saved}")
+				}
+				// The clone reads exactly the lower snapshot, and its creation
+				// commits later. The inherited row must stay outside the PICK.
+				run(t, system, "create snapshot pick_pruned_lo for database pick_pruned",
+					"data branch create table pick_pruned.src from pick_pruned.parent {snapshot=pick_pruned_lo}",
+					"create snapshot pick_pruned_empty for database pick_pruned",
+					"insert into pick_pruned.src values(2,20)",
+					"create snapshot pick_pruned_after for database pick_pruned")
+				for _, window := range []struct{ upper, want string }{
+					{"pick_pruned_empty", ""},
+					{"pick_pruned_after", "2:20"},
+				} {
+					for _, options := range []struct{ name, clause string }{
+						{"default", ""},
+						{"fail", " when conflict fail"},
+						{"skip_keys", " keys(1,2) when conflict skip"},
+						{"accept", " when conflict accept"},
+					} {
+						t.Run(window.upper+"/"+options.name, func(t *testing.T) {
+							run(t, system, "create table pick_pruned.dst(k int primary key,v int)")
+							t.Cleanup(func() { run(t, system, "drop table pick_pruned.dst") })
+							run(t, system, "data branch pick pick_pruned.src into pick_pruned.dst between snapshot pick_pruned_lo and "+window.upper+options.clause)
+							var rows string
+							require.NoError(t, system.QueryRowContext(ctx,
+								"select coalesce(group_concat(concat_ws(':',k,v) order by k),'') from pick_pruned.dst").Scan(&rows))
+							require.Equal(t, window.want, rows)
+						})
+					}
+				}
+			})
+		}
+	})
+
 	t.Run("cross_account", func(t *testing.T) {
 		run(t, system,
 			"create account pick_scope_source admin_name='admin' identified by '111'",

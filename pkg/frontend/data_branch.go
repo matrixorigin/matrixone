@@ -2776,11 +2776,11 @@ func decideCollectRange(
 	}
 
 	explicitTxn := ses.GetTxnHandler().InMultiStmtTransactionMode()
-	resolveEndpoint := func(rel engine.Relation, tableID uint64, snap types.TS, path []uint64) (types.TS, error) {
+	resolveEndpoint := func(rel engine.Relation, tableID uint64, snap types.TS, path []uint64, startsAtFork bool) (types.TS, error) {
 		// An explicit transaction can see uncommitted catalog writes. Check its
 		// endpoints before CollectChanges reads their committed history.
-		if !explicitTxn && !dagInfo.hasLCA() && len(path) == 1 {
-			// This side reads from the beginning of its physical history.
+		if !explicitTxn && !dagInfo.hasLCA() && len(path) == 1 && !startsAtFork {
+			// An unpruned root reads from the beginning of its physical history.
 			return types.TS{}, nil
 		}
 		// The resolved LCA boundary also bounds changes for the endpoint
@@ -2795,11 +2795,11 @@ func decideCollectRange(
 		return timestamps[0], nil
 	}
 
-	tarCTS, err := resolveEndpoint(tables.tarRel, tarTableID, tarSp, dagInfo.pathFromLCAToTar)
+	tarCTS, err := resolveEndpoint(tables.tarRel, tarTableID, tarSp, dagInfo.pathFromLCAToTar, dagInfo.tarPathStartsAtFork)
 	if err != nil {
 		return
 	}
-	baseCTS, err := resolveEndpoint(tables.baseRel, baseTableID, baseSp, dagInfo.pathFromLCAToBase)
+	baseCTS, err := resolveEndpoint(tables.baseRel, baseTableID, baseSp, dagInfo.pathFromLCAToBase, false)
 	if err != nil {
 		return
 	}
