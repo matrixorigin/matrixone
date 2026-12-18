@@ -553,11 +553,6 @@ func (s *Scanner) matchCharsetIntroducer() (int, bool) {
 	return 0, false
 }
 
-func (s *Scanner) isCharsetIntroducer() bool {
-	_, ok := s.matchCharsetIntroducer()
-	return ok
-}
-
 // ScanComment finds all Comment (/*  */, //) until gets EOF or LEX_ERROR
 func (s *Scanner) ScanComment() (int, string) {
 	s.PrePos = s.Pos
