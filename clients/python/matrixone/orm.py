@@ -1424,15 +1424,15 @@ class BaseMatrixOneQuery:
             unknown = set(kwargs) - self._columns.keys()
             if unknown:
                 raise ValueError('Unknown mapped UPDATE attributes: ' + ', '.join(sorted(unknown)))
-        self._query_type = "UPDATE"
-
-        # Handle both SQLAlchemy expressions and simple values
+        # A later bind processor can reject a value. Publish this call's
+        # assignments only after the entire call has been validated.
+        set_columns = []
+        set_values = []
         for key, value in kwargs.items():
             value = normalize_expression(value)
             if hasattr(value, "compile"):  # SQLAlchemy expression
                 physical_name = self._columns[key].name if self._is_sqlalchemy_model else key
-                self._append_clause(
-                    '_update_set_columns',
+                set_columns.append(
                     lambda key=physical_name, value=value: f"{sql_identifier(key)} = "
                     + self._compile(value, dialect=self._result_dialect()),
                 )
@@ -1440,7 +1440,7 @@ class BaseMatrixOneQuery:
                 from sqlalchemy import bindparam
 
                 column = self._columns[key]
-                self._update_set_columns.append(
+                set_columns.append(
                     sql_identifier(column.name)
                     + ' = '
                     + compile_expression(
@@ -1448,9 +1448,12 @@ class BaseMatrixOneQuery:
                     )
                 )
             else:  # Simple value
-                self._update_set_columns.append(f"{key} = ?")
-                self._update_set_values.append(value)
+                set_columns.append(f"{key} = ?")
+                set_values.append(value)
 
+        self._update_set_columns.extend(set_columns)
+        self._update_set_values.extend(set_values)
+        self._query_type = "UPDATE"
         return self
 
     @statement_compilation

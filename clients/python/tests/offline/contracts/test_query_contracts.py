@@ -139,6 +139,28 @@ async def test_invalid_additional_predicate_does_not_modify_query(query_client):
     assert [row.id for row in await resolve(query.all())] == [1]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize('retry', [False, True])
+async def test_rejected_update_preserves_query(query_client, retry):
+    class TypedItem(declarative_base()):
+        __tablename__ = 'items'
+        id = sa.Column(sa.Integer, primary_key=True)
+        value = sa.Column(sa.Integer)
+        text = sa.Column(sa.Enum('red', 'blue', validate_strings=True))
+
+    query = query_client.query(TypedItem).filter_by(id=1)
+    with pytest.raises(LookupError, match='bogus'):
+        query.update(value=100, text='bogus')
+
+    if retry:
+        await resolve(query.update(text='blue').execute())
+        row = await resolve(query_client.query(TypedItem).filter_by(id=1).first())
+        assert (row.value, row.text) == (2, 'blue')
+    else:
+        result = await resolve(query.execute())
+        assert result.rows == [(1, 2, 'red')]
+
+
 def test_multiple_fulltext_and_column_predicates(query_client):
     from matrixone.sqlalchemy_ext.fulltext_search import boolean_match
 
