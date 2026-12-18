@@ -31,6 +31,7 @@ import (
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	pb "github.com/matrixorigin/matrixone/pkg/pb/lock"
+	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/util/toml"
 	"github.com/stretchr/testify/assert"
@@ -3360,6 +3361,120 @@ func TestFirstLockAfterOwnerRemoval(t *testing.T) {
 	})
 }
 
+// The first lookup returns a stale address only after a second transaction
+// has refreshed the table. No request should reach that address.
+type delayedOwnerDiscovery struct {
+	clusterservice.MOCluster
+	waiting atomic.Bool
+	arrived chan struct{}
+	resume  chan struct{}
+}
+
+func (d *delayedOwnerDiscovery) GetCNServiceWithoutWorkingState(sel clusterservice.Selector, apply func(metadata.CNService) bool) {
+	if d.waiting.CompareAndSwap(false, true) {
+		close(d.arrived)
+		<-d.resume
+		apply(metadata.CNService{ServiceID: "removed", LockServiceAddress: "stale-address"})
+		return
+	}
+	d.MOCluster.GetCNServiceWithoutWorkingState(sel, apply)
+}
+
+type staleOwnerTransport struct {
+	morpc.RPCClient
+	sent atomic.Bool
+}
+
+func (c *staleOwnerTransport) Send(ctx context.Context, addr string, msg morpc.Message) (*morpc.Future, error) {
+	if addr == "stale-address" {
+		c.sent.Store(true)
+		return nil, syscall.ECONNRESET
+	}
+	return c.RPCClient.Send(ctx, addr, msg)
+}
+
+func TestConcurrentFirstLocksAfterOwnerRemoval(t *testing.T) {
+	runLockServiceTests(t, []string{"survivor"}, func(alloc *lockTableAllocator, services []*service) {
+		s := services[0]
+		const table = uint64(2)
+		removed := getServiceIdentifier("removed", time.Now().UnixNano())
+		old := alloc.Get(removed, 0, table, table, pb.Sharding_None)
+		remote := s.createLockTableByBind(old).(*remoteLockTable)
+		c := remote.client.(*client)
+		d := &delayedOwnerDiscovery{MOCluster: c.cluster, arrived: make(chan struct{}), resume: make(chan struct{})}
+		transport := &staleOwnerTransport{RPCClient: c.client}
+		remote.client = &client{service: c.service, logger: c.logger, cluster: d, client: transport}
+		s.tableGroups.set(0, table, remote)
+		alloc.disableTableBinds(alloc.getServiceBinds(removed))
+
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+		lock := func(id string) error {
+			_, err := s.Lock(ctx, table, [][]byte{[]byte(id)}, []byte(id), newTestRowSharedOptions())
+			return err
+		}
+		for _, id := range []string{"slow", "fast"} {
+			defer func() { assert.NoError(t, s.Unlock(ctx, []byte(id), timestamp.Timestamp{})) }()
+		}
+		done := make(chan error, 1)
+		go func() { done <- lock("slow") }()
+		select {
+		case <-d.arrived:
+		case <-ctx.Done():
+			close(d.resume)
+			t.Fatal(ctx.Err())
+		}
+		fast := lock("fast")
+		close(d.resume)
+		slow := <-done
+		require.False(t, transport.sent.Load())
+		require.Same(t, ErrLockRouteRefreshed, fast)
+		require.Same(t, ErrLockRouteRefreshed, slow)
+		require.NoError(t, lock("fast"))
+		require.NoError(t, lock("slow"))
+	})
+}
+
+// Publication and dispatch must have exactly one winner. Once dispatch wins,
+// even a lost reply needs an unlock route to the original owner.
+func TestFirstLockDispatchFence(t *testing.T) {
+	for _, owner := range []string{"owner", "replacement"} {
+		for _, sent := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/sent=%t", owner, sent), func(t *testing.T) {
+				id := []byte("dispatch")
+				txn := newActiveTxn(id, string(id), newFixedSlicePool(8), "")
+				defer reuse.Free(txn, nil)
+				old := pb.LockTable{ServiceID: getServiceIdentifier("owner", 1700000000000000000), Table: 1, Version: 1, Valid: true}
+				next := old
+				next.ServiceID = getServiceIdentifier(owner, 1700000000000000001)
+				next.Version++
+				txn.Lock()
+				require.True(t, txn.lockTableBindTouched(old))
+				txn.setBindPhaseLocked(old, bindDiscovering)
+				txn.Unlock()
+				if sent {
+					require.True(t, txn.beginBindSend(old))
+				}
+				fenced := txn.fenceByBindChanged(next, getLogger(""))
+				if !sent {
+					require.False(t, fenced)
+					require.False(t, txn.beginBindSend(old))
+					txn.Lock()
+					defer txn.Unlock()
+					require.False(t, txn.fenceByExactBindLocked(old, makeRemoteBindKey(next), getLogger("")))
+					return
+				}
+				txn.Lock()
+				defer txn.Unlock()
+				require.NoError(t, txn.finishBindReplyLocked(old, newTestRows(1), newTestRowSharedOptions(), true, getLogger("")))
+				require.True(t, txn.bindChanged)
+				require.True(t, txn.isRemoteUnlockRequiredLocked(old.Group, old.Table))
+				require.Equal(t, old, txn.lockHolders[old.Group].tableBinds[old.Table])
+			})
+		}
+	}
+}
+
 // TN rebinds tables independently. A stale route to T0 can coexist with
 // a grant on T1 even after T2 has taken over the first table.
 func TestUnsentLockFencesIntermediateOwnerGrant(t *testing.T) {
@@ -3474,7 +3589,7 @@ func TestRedirectRetainsSharedOrUncertainIntent(t *testing.T) {
 			successor.Version++
 			s.tableGroups = &lockTableHolders{holders: make(map[uint32]*lockTableHolder)}
 			s.tableGroups.set(bind.Group, bind.Table, &remoteLockTable{bind: successor})
-			txn.setBindReplyPendingLocked(bind, true)
+			txn.setBindPhaseLocked(bind, bindAwaitingReply)
 			require.False(t, txn.fenceByBindChangedLocked(successor, s.logger))
 
 			h := txn.lockHolders[bind.Group]

@@ -53,9 +53,18 @@ type tableLockHolder struct {
 // outstanding remote RPC can prove that the intent never became a grant.
 type bindIntent struct {
 	pb.LockTable
-	shared        bool
-	awaitingReply bool
+	shared bool
+	phase  bindRPCPhase
 }
+
+type bindRPCPhase uint8
+
+const (
+	bindIdle bindRPCPhase = iota
+	bindDiscovering
+	bindSuperseded
+	bindAwaitingReply
+)
 
 func (h *tableLockHolder) intentBind(table uint64) (pb.LockTable, bool) {
 	intent, ok := h.tableBindIntents[table]
@@ -1400,23 +1409,44 @@ func (txn *activeTxn) markDeadlockLocked(
 
 // The first ordinary RPC can defer a restart fence until its outcome is
 // known. A redirect stays pending through the allocator refresh.
-func (txn *activeTxn) setBindReplyPendingLocked(bind pb.LockTable, pending bool) {
+func (txn *activeTxn) setBindPhaseLocked(bind pb.LockTable, phase bindRPCPhase) {
 	h := txn.lockHolders[bind.Group]
 	intent := h.tableBindIntents[bind.Table]
-	intent.awaitingReply = pending
+	intent.phase = phase
 	h.tableBindIntents[bind.Table] = intent
 }
 
-// A grant or ambiguous outcome cannot discharge a deferred restart fence.
-// Preserve the old physical route even if recording the rows fails.
-func (txn *activeTxn) finishBindReplyLocked(bind pb.LockTable, rows [][]byte, opts pb.LockOptions, logger *log.MOLogger) error {
-	txn.setBindReplyPendingLocked(bind, false)
-	if _, deferred := txn.restartFences[makeRemoteBindKey(bind)]; !deferred {
+// Serialize dispatch with route publication. Once this returns true the
+// transport may have sent the request. Never hold txn across transport I/O.
+func (txn *activeTxn) beginBindSend(bind pb.LockTable) bool {
+	txn.Lock()
+	defer txn.Unlock()
+	if txn.bindChanged || txn.closing.Load() {
+		return false
+	}
+	h := txn.lockHolders[bind.Group]
+	intent := h.tableBindIntents[bind.Table]
+	if intent.phase != bindDiscovering {
+		return false
+	}
+	intent.phase = bindAwaitingReply
+	h.tableBindIntents[bind.Table] = intent
+	return true
+}
+
+// A submitted request may have acquired locks before a concurrent fence
+// canceled the RPC. Keep its cleanup route even if no reply was received.
+func (txn *activeTxn) finishBindReplyLocked(bind pb.LockTable, rows [][]byte, opts pb.LockOptions, submitted bool, logger *log.MOLogger) error {
+	txn.setBindPhaseLocked(bind, bindIdle)
+	_, deferred := txn.restartFences[makeRemoteBindKey(bind)]
+	if !deferred && !(submitted && txn.bindChanged) {
 		return nil
 	}
 	txn.markRemoteUnlockRequiredLocked(bind.Group, bind.Table)
 	err := txn.ensureRemoteLockTableTracked(bind.Group, bind, rows, opts, false, logger)
-	txn.markBindChangedLocked(logger)
+	if !txn.bindChanged {
+		txn.markBindChangedLocked(logger)
+	}
 	return err
 }
 
@@ -1475,14 +1505,21 @@ func (txn *activeTxn) fenceByBindChangedLocked(bind pb.LockTable, logger *log.MO
 		return false
 	}
 
-	// A concurrent redirect can publish the restarted owner before our own
-	// reply arrives. Let that RPC settle its intent under txn.Lock before
-	// publishing any result. Other ownership changes still cancel immediately.
-	if !actualOK && intent.awaitingReply && !intent.shared && bind.Valid &&
+	// A private first lock can still be stopped during discovery. After
+	// dispatch only a confirmed restart may defer fencing until the reply.
+	if !actualOK && intent.phase != bindIdle && !intent.shared && bind.Valid &&
 		intent.AllocatorID == bind.AllocatorID && !txn.isRemoteUnlockRequiredLocked(bind.Group, bind.Table) {
 		oldTS, oldID := parseServiceID(intent.ServiceID)
 		newTS, newID := parseServiceID(bind.ServiceID)
-		if oldTS > 0 && newTS > oldTS && oldID == newID &&
+		// Stop before transport dispatch, even if discovery returns the
+		// old address. Recheck dependencies when the caller retires the intent.
+		if intent.phase == bindDiscovering && oldTS > 0 && newTS > 0 &&
+			(oldID != newID || newTS > oldTS) &&
+			!txn.hasStaleOwnerDependencyLocked(intent.LockTable, 0) {
+			txn.setBindPhaseLocked(intent.LockTable, bindSuperseded)
+			return false
+		}
+		if intent.phase == bindAwaitingReply && oldTS > 0 && newTS > oldTS && oldID == newID &&
 			!txn.hasStaleOwnerDependencyLocked(intent.LockTable, newTS) {
 			if txn.restartFences == nil {
 				txn.restartFences = make(map[remoteBindKey]remoteBindKey)
@@ -1530,8 +1567,16 @@ func (txn *activeTxn) fenceByExactBindLocked(bind pb.LockTable, duplicate remote
 	}
 
 	// A duplicate refresh may retire the same old generation again.
-	if !actualOK && intent.awaitingReply && !intent.shared && txn.matchesRestartLocked(bind, duplicate) {
-		return false
+	if !actualOK && !intent.shared && intent.phase != bindIdle {
+		if intent.phase == bindSuperseded {
+			// Dispatch is already revoked. A duplicate retirement cannot
+			// create a grant. Recheck dependencies when discovery returns.
+			if duplicate.serviceID != "" && duplicate.allocatorID == bind.AllocatorID {
+				return false
+			}
+		} else if txn.matchesRestartLocked(bind, duplicate) {
+			return false
+		}
 	}
 	txn.markBindChangedLocked(logger)
 	return true

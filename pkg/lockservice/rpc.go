@@ -269,19 +269,19 @@ func closeCreatedClients(clients []io.Closer) error {
 }
 
 func (c *client) Send(ctx context.Context, request *pb.Request) (*pb.Response, error) {
-	resp, _, err := c.send(ctx, request)
+	resp, _, err := c.send(ctx, request, nil)
 	return resp, err
 }
 
 // Only a failure before MORPC accepts the request proves that the owner
 // cannot have granted it. The same error code from Future.Get or a peer
 // does not carry that guarantee.
-func (c *client) send(ctx context.Context, request *pb.Request) (resp *pb.Response, submitted bool, err error) {
+func (c *client) send(ctx context.Context, request *pb.Request, first *activeTxn) (resp *pb.Response, submitted bool, err error) {
 	method := request.Method
 	if err := checkMethodVersion(ctx, c.service, request); err != nil {
 		return nil, false, err
 	}
-	f, err := c.asyncSend(ctx, request, false)
+	f, err := c.asyncSend(ctx, request, false, first)
 	if err != nil {
 		return nil, false, err
 	}
@@ -341,7 +341,7 @@ func checkMethodVersion(
 }
 
 func (c *client) AsyncSend(ctx context.Context, request *pb.Request) (*morpc.Future, error) {
-	return c.asyncSend(ctx, request, true)
+	return c.asyncSend(ctx, request, true, nil)
 }
 
 // lookupLockServiceAddress resolves an internal lock protocol endpoint from
@@ -422,6 +422,7 @@ func (c *client) asyncSend(
 	ctx context.Context,
 	request *pb.Request,
 	useKeeperTransport bool,
+	first *activeTxn,
 ) (*morpc.Future, error) {
 	// FIXME(fagongzi): too many mem alloc in trace
 	ctx, span := trace.Debug(ctx, "lockservice.client.send")
@@ -517,6 +518,9 @@ func (c *client) asyncSend(
 	} else if isActiveTxnMethod(request.Method) {
 		address = c.activeTxnBackend(sid, address)
 		transport = c.activeTxnTransport()
+	}
+	if first != nil && !first.beginBindSend(request.LockTable) {
+		return nil, ErrLockTableBindChanged
 	}
 	f, err := transport.Send(ctx, address, request)
 	if err != nil {

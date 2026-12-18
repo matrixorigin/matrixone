@@ -101,9 +101,9 @@ func newRemoteLockTable(
 	return l
 }
 
-func (l *remoteLockTable) sendLock(ctx context.Context, req *pb.Request) (*pb.Response, bool, error) {
+func (l *remoteLockTable) sendLock(ctx context.Context, req *pb.Request, first *activeTxn) (*pb.Response, bool, error) {
 	if c, ok := l.client.(*client); ok {
-		return c.send(ctx, req)
+		return c.send(ctx, req, first)
 	}
 	// Custom transports expose no submission proof.
 	resp, err := l.client.Send(ctx, req)
@@ -162,8 +162,14 @@ func (l *remoteLockTable) lock(
 	}
 	txnGeneration := txn.generation
 	first := opts.firstRemoteBind != nil && req.Method != pb.Method_TryLock
+	var discovery *activeTxn
 	if first {
-		txn.setBindReplyPendingLocked(l.bind, true)
+		phase := bindAwaitingReply
+		if _, ok := l.client.(*client); ok {
+			phase = bindDiscovering
+			discovery = txn
+		}
+		txn.setBindPhaseLocked(l.bind, phase)
 	}
 
 	// rpc maybe wait too long, to avoid deadlock, we need unlock txn, and lock again
@@ -182,7 +188,7 @@ func (l *remoteLockTable) lock(
 			rpcCancel()
 		}
 	}()
-	resp, submitted, err := l.sendLock(rpcCtx, req)
+	resp, submitted, err := l.sendLock(rpcCtx, req, discovery)
 	if writerFairAdmission && moerr.IsMoErrCode(err, moerr.ErrNotSupported) {
 		// The capability-bearing method is rejected by an old or locally
 		// downgraded owner before admission. Retrying as Exclusive is stronger
@@ -191,7 +197,16 @@ func (l *remoteLockTable) lock(
 		req.Method = pb.Method_Lock
 		req.Lock.Options.Mode = pb.LockMode_Exclusive
 		req.Lock.Options.WriterFair = false
-		resp, submitted, err = l.sendLock(rpcCtx, req)
+		if discovery != nil && submitted {
+			// The rejected method acquired nothing. Give the fallback its
+			// own discovery phase unless publication already pinned a restart.
+			txn.Lock()
+			if _, pinned := txn.restartFences[makeRemoteBindKey(l.bind)]; !pinned && !txn.bindChanged {
+				txn.setBindPhaseLocked(l.bind, bindDiscovering)
+			}
+			txn.Unlock()
+		}
+		resp, submitted, err = l.sendLock(rpcCtx, req, discovery)
 	}
 	if resp != nil {
 		defer releaseResponse(resp)
@@ -231,10 +246,24 @@ func (l *remoteLockTable) lock(
 		cb(pb.Result{}, ErrTxnNotFound)
 		return
 	}
+	// A concurrent publication already refreshed the route and revoked
+	// dispatch. Retire only this private intent, without another TN lookup.
+	if discovery != nil && !submitted &&
+		txn.lockHolders[l.bind.Group].tableBindIntents[l.bind.Table].phase == bindSuperseded {
+		if txn.bindChanged || !opts.firstRemoteBind.releaseUnsentBind(txn, l.bind) {
+			txn.markBindChangedLocked(l.logger)
+			cb(pb.Result{}, ErrLockTableBindChanged)
+		} else if ctx.Err() != nil {
+			cb(pb.Result{}, ctx.Err())
+		} else {
+			cb(pb.Result{}, ErrLockRouteRefreshed)
+		}
+		return
+	}
 	// Keep a redirected request visible to the bind fence until the allocator
 	// refresh below completes. NewBind itself may already be out of date.
 	if first && (err != nil || resp.NewBind == nil) {
-		if trackErr := txn.finishBindReplyLocked(l.bind, req.Lock.Rows, req.Lock.Options, l.logger); trackErr != nil {
+		if trackErr := txn.finishBindReplyLocked(l.bind, req.Lock.Rows, req.Lock.Options, submitted, l.logger); trackErr != nil {
 			cb(pb.Result{}, errors.Join(ErrLockTableBindChanged, trackErr))
 			return
 		}
