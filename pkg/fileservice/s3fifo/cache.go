@@ -601,6 +601,71 @@ func (c *Cache[K, V]) EvictToIfReachable(ctx context.Context, target int64) int6
 	}
 }
 
+// EvictAndReserve charges n bytes to Used as in Reserve, evicting reachable
+// queued entries if needed. It claims space under the evictor before notifying
+// and releasing removed values outside the lock. A successful charge is
+// returned even if the context is canceled during that cleanup. Non-positive
+// requests succeed without changing Used.
+func (c *Cache[K, V]) EvictAndReserve(ctx context.Context, n, limit int64) (reserved bool) {
+	if n <= 0 {
+		return true
+	}
+	if limit < n {
+		return false
+	}
+
+	var buf [evictBatch]removal[K, V]
+	target := limit - n
+	reads := perfcounter.ScanReads(ctx)
+	charged := false
+	defer func() {
+		// If a removal callback panics, the caller never receives the charge.
+		if charged && !reserved {
+			c.Unreserve(n)
+		}
+	}()
+	for pass := 0; ctx.Err() == nil; pass++ {
+		started := reads.Start()
+		c.evictor.Lock()
+		acquired := reads.Start()
+		charged = c.Reserve(n, limit)
+		removed := buf[:0]
+		stop := false
+		if !charged {
+			used, reachable := c.evictionReachable(target, c.Used)
+			stop = !reachable || ctx.Err() != nil
+			if !stop {
+				var done bool
+				if used > target {
+					removed, used, done = c.evictBatch(target, removed)
+				}
+				charged = c.Reserve(n, limit)
+				// A batch can also stop because it reached target. A
+				// lock-free charge can take that room before our CAS.
+				stop = done && used > target
+			}
+		}
+		finished := reads.Start()
+		c.evictor.Unlock()
+		if reads != nil {
+			reads.RecordEviction(acquired.Sub(started), finished.Sub(acquired))
+			if pass > 0 {
+				reads.Add(perfcounter.EvictionRetryCount, 1)
+			}
+		}
+		if len(removed) > 0 {
+			released := reads.Start()
+			c.finishAll(removed)
+			reads.End(perfcounter.EvictionReleaseNS, released)
+			clear(removed)
+		}
+		if charged || stop {
+			return charged
+		}
+	}
+	return false
+}
+
 // evictionReachable samples Used between the cumulative queue additions and
 // removals. This bounds the evictable bytes from below at that Used sample:
 // a concurrent enqueue cannot inflate the bound, and a concurrent dequeue

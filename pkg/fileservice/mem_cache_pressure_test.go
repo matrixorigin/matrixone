@@ -25,6 +25,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/malloc"
 	"github.com/matrixorigin/matrixone/pkg/fileservice/fscache"
 	"github.com/matrixorigin/matrixone/pkg/fileservice/s3fifo"
+	"github.com/matrixorigin/matrixone/pkg/perfcounter"
 	"github.com/stretchr/testify/require"
 )
 
@@ -208,6 +209,65 @@ func TestMemCacheUnsatisfiableReservationPreservesResidents(t *testing.T) {
 		require.Zero(t, cachedBytes(cache))
 		require.Equal(t, capacity, cache.cache.Used())
 	})
+}
+
+func TestMemCacheEvictAndReserveConcurrent(t *testing.T) {
+	const workers, iterations, size = 32, 80, 64
+	unit := int64(DefaultCacheDataAllocator().(*bytesAllocator).BackingSize(size))
+	capacity := 2 * workers * unit
+	ctx, stats := perfcounter.WithScanReadStats(t.Context())
+	var residents atomic.Int64
+	cache := NewMemCache(fscache.ConstCapacity(capacity), &CacheCallbacks{
+		PostSet:   []CacheCallbackFunc{func(fscache.CacheKey, fscache.Data) { residents.Add(1) }},
+		PostEvict: []CacheCallbackFunc{func(fscache.CacheKey, fscache.Data) { residents.Add(-1) }},
+	}, nil, "")
+	defer cache.Close(ctx)
+	publish := func(path string, offset int, data fscache.Data) bool {
+		ok, err := cache.cache.Set(ctx, fscache.CacheKey{Path: path, Offset: int64(offset), Sz: size}, data, fscache.ReadVersion{})
+		if err != nil {
+			t.Error(err)
+		}
+		return ok
+	}
+	for i := range 2 * workers {
+		data := cache.AllocateCacheDataWithHint(ctx, size, malloc.DoNotReuse)
+		ok := publish("seed", i, data)
+		data.Release()
+		require.True(t, ok)
+	}
+	require.Equal(t, capacity, cache.cache.Used())
+
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for worker := range workers {
+		wg.Go(func() {
+			<-start
+			for i := range iterations {
+				if i%4 == 0 {
+					// Exercise both recycling and concurrent drains during admission.
+					data := cache.AllocateCacheData(ctx, size)
+					data.Release()
+					continue
+				}
+				data := cache.AllocateCacheDataWithHint(ctx, size, malloc.DoNotReuse)
+				if cache.cacheAdmissionAllowed(data) && !publish("stress", worker*iterations+i, data) {
+					t.Error("publishing a unique reserved buffer failed")
+				}
+				data.Release()
+			}
+		})
+	}
+	close(start)
+	wg.Wait()
+	require.Positive(t, stats.Load(perfcounter.EvictionLockCount))
+	require.Equal(t, residents.Load()*unit+cache.reservedBytes.Load(), cache.cache.Used())
+	require.Equal(t, cache.cache.Used(), cache.backingBytes.Load())
+	require.LessOrEqual(t, cache.cache.Used(), capacity)
+	cache.Flush(ctx)
+	require.Zero(t, residents.Load())
+	require.Zero(t, cache.cache.Used())
+	require.Zero(t, cache.reservedBytes.Load())
+	require.Zero(t, cache.backingBytes.Load())
 }
 
 func TestMemCacheNoEvictConcurrentRace(t *testing.T) {
