@@ -15,8 +15,11 @@
 package table_scan
 
 import (
+	"bytes"
+
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	pb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
@@ -39,12 +42,6 @@ func compileExactScanFilter(exprs []*pb.Expr, columns []pb.Type) *objectio.Exact
 			}
 		}
 	}
-	// V1 keeps varlen projection materialization and its metadata on the old path.
-	for _, typ := range columns {
-		if !types.T(typ.Id).IsFixedLen() {
-			return nil
-		}
-	}
 	var predicates []objectio.ExactScanPredicate
 	var add func(*pb.Expr) bool
 	add = func(e *pb.Expr) bool {
@@ -58,6 +55,9 @@ func compileExactScanFilter(exprs []*pb.Expr, columns []pb.Type) *objectio.Exact
 		fid, _ := function.DecodeOverloadID(call.Func.Obj)
 		if fid == function.AND && call.Func.ObjName == "and" && len(call.Args) == 2 {
 			return add(call.Args[0]) && add(call.Args[1])
+		}
+		if fid == function.IN && call.Func.ObjName == "in" && len(call.Args) == 2 {
+			return addStringIn(call.Args[0], call.Args[1], columns, &predicates)
 		}
 		if fid == function.BETWEEN && call.Func.ObjName == "between" && len(call.Args) == 3 {
 			return addComparison(call.Args[0], call.Args[1], objectio.ExactScanGE, columns, &predicates) &&
@@ -108,6 +108,50 @@ func compileExactScanFilter(exprs []*pb.Expr, columns []pb.Type) *objectio.Exact
 		}
 	}
 	return objectio.NewExactScanFilter(predicates)
+}
+
+// addStringIn admits column IN (constant list) on a CHAR or VARCHAR column
+// whose comparison is by bytes: no Unicode collation on either side, and
+// trailing spaces removed when either side is CHAR, as the IN operator
+// compares (opOperatorStrIn). The planner types the list expression as a
+// tuple, so the list's string type is the one its vector carries, the type
+// the IN operator reads. Lists with a NULL keep the generic path.
+func addStringIn(column, list *pb.Expr, columns []pb.Type, out *[]objectio.ExactScanPredicate) bool {
+	col := column.GetCol()
+	vec := list.GetVec()
+	if col == nil || vec == nil || col.RelPos != 0 || col.ColPos < 0 || int(col.ColPos) >= len(columns) {
+		return false
+	}
+	typ := columns[col.ColPos]
+	byteString := func(oid types.T, charset uint32) bool {
+		return (oid == types.T_char || oid == types.T_varchar) &&
+			charset <= 255 && !types.IsUnicodeCollation(uint8(charset))
+	}
+	if !byteString(types.T(typ.Id), typ.Charset) || !byteString(types.T(column.Typ.Id), column.Typ.Charset) ||
+		column.Typ.Id != typ.Id {
+		return false
+	}
+	var values vector.Vector
+	if err := values.UnmarshalBinary(vec.Data); err != nil || values.Length() == 0 || values.IsConst() {
+		return false
+	}
+	listType := values.GetType()
+	if !byteString(listType.Oid, uint32(listType.Charset)) {
+		return false
+	}
+	members := make([][]byte, 0, values.Length())
+	for i := 0; i < values.Length(); i++ {
+		if values.IsNull(uint64(i)) {
+			return false
+		}
+		members = append(members, bytes.Clone(values.GetBytesAt(i)))
+	}
+	*out = append(*out, objectio.ExactScanPredicate{
+		Column: int(col.ColPos), Type: types.New(types.T(typ.Id), typ.Width, typ.Scale),
+		Op: objectio.ExactScanIn, Values: members,
+		PadSpace: types.T(typ.Id) == types.T_char || listType.Oid == types.T_char,
+	})
+	return true
 }
 
 // addColumnComparison admits left op right for two different scan columns
@@ -227,7 +271,11 @@ func (tableScan *TableScan) prepareReaderFilter(proc *process.Process) {
 	tableScan.ctr.membershipPrepared, tableScan.ctr.membershipApplied = false, false
 	tableScan.closeExactScan()
 	var program *objectio.ExactScanFilter
-	if len(tableScan.RuntimeFilterExprs) == 0 && !tableScan.ctr.padCharToFullLength {
+	// The exact loader reads every column before it filters; a scan that
+	// defers wide columns (TEXT, BLOB, JSON, wide VARCHAR) keeps its deferred
+	// schedule, which reads them only for blocks with surviving rows.
+	if len(tableScan.RuntimeFilterExprs) == 0 && !tableScan.ctr.padCharToFullLength &&
+		len(tableScan.ctr.lateColumns) == 0 {
 		program = compileExactScanFilter(tableScan.FilterExprs, tableScan.Types)
 	}
 	if program != nil && len(tableScan.ctr.earlyColumns) == 0 {

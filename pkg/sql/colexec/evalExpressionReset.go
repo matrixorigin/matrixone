@@ -106,6 +106,7 @@ func (expr *FunctionExpressionExecutor) ResetForNextQuery() {
 	expr.folded.reset(expr.m)
 	// reset the function information.
 	expr.functionInformationForEval.reset()
+	expr.bindByteRoundTrip()
 	expr.freeIffNullResults()
 
 	// reset its parameters.

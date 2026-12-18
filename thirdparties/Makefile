@@ -49,7 +49,9 @@ JEMALLOC_SHA256=3826bc80232f22ed5c4662f3034f799ca316e819103bdc7bb99018a421706f92
 # is installed: the SDK compiles with -nostdlib and its own preamble, so tcc
 # needs no headers or libtcc1.a at run time. On macOS tcc maps the code
 # writable, then executable (its CONFIG_RUNMEM_RO), as Apple's W^X requires,
-# and its libtcc.dylib carries the install name @rpath/libtcc.dylib.
+# and its libtcc.dylib carries the install name @rpath/libtcc.dylib. The patch
+# also links it with two-level namespaces, so that its globals cannot bind to
+# symbols of other libraries in the process.
 TINYCC_DIR=_tinycc_build
 TINYCC_TAR=tinycc-6b8bc7fc.tar.gz
 TINYCC_SHA256=80d09b0f99b5fecbccc90d819644b5730296260030594a276c8a3e1094ee61f4
