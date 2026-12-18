@@ -614,7 +614,7 @@ GROUP BY db_name, table_name, constraint_name, refer_db_name, refer_table_name, 
 		"PAD_ATTRIBUTE enum('PAD SPACE','NO PAD') NOT NULL" +
 		")"
 
-	InformationSchemaTableConstraintsDDL = fmt.Sprintf("CREATE VIEW information_schema.TABLE_CONSTRAINTS AS SELECT "+
+	InformationSchemaTableConstraintsDDL = fmt.Sprintf("CREATE VIEW information_schema.TABLE_CONSTRAINTS AS SELECT DISTINCT "+
 		"'def' AS CONSTRAINT_CATALOG, "+
 		"tbl.reldatabase AS CONSTRAINT_SCHEMA, "+
 		"idx.name AS CONSTRAINT_NAME, "+
@@ -625,6 +625,10 @@ GROUP BY db_name, table_name, constraint_name, refer_db_name, refer_table_name, 
 		"FROM mo_catalog.mo_indexes idx "+
 		"join mo_catalog.mo_tables tbl on idx.table_id = tbl.rel_id "+
 		"where %s UNION ALL "+
+		"SELECT DISTINCT 'def', fk.db_name, fk.constraint_name, fk.db_name, fk.table_name, 'FOREIGN KEY', 'YES' "+
+		"FROM mo_catalog.mo_foreign_keys fk JOIN mo_catalog.mo_tables tbl "+
+		"ON tbl.reldatabase = fk.db_name AND tbl.relname = fk.table_name "+
+		"WHERE tbl.account_id = current_account_id() AND %[1]s UNION ALL "+
 		"SELECT cc.constraint_catalog, cc.constraint_schema, cc.constraint_name, cc.constraint_schema, "+
 		"cc.table_name, cc.constraint_type, cc.enforced FROM mo_check_constraints() cc", catalog.NonTemporaryTableSQLPredicate("tbl"))
 
