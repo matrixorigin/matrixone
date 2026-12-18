@@ -331,6 +331,32 @@ func (s *Segment) newWidePrefixCursor(prefix string, terms []string) *widePrefix
 func (c *widePrefixCursor) currentDoc() int64 { return c.doc }
 func (c *widePrefixCursor) advance()          { c.skipTo(c.doc + 1) }
 
+func (c *widePrefixCursor) liveDF(live docBitset) int {
+	if live == nil {
+		return c.df
+	}
+	df := 0
+	for i, word := range c.docs {
+		df += bits.OnesCount64(word & live[i])
+	}
+	return df
+}
+
+func (s *Segment) singlePrefixPhraseDF(prefix string, live docBitset) int {
+	c := s.newPrefixSlotCursor(prefix)
+	if c.wide {
+		return s.newWidePrefixCursor(prefix, c.terms).liveDF(live)
+	}
+	df := 0
+	for d := c.currentDoc(); d != math.MaxInt64; d = c.currentDoc() {
+		if live.live(d) {
+			df++
+		}
+		c.advance()
+	}
+	return df
+}
+
 func (c *widePrefixCursor) skipTo(target int64) {
 	if target <= c.doc {
 		return

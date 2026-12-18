@@ -17,6 +17,7 @@ package hashmap
 import (
 	"bytes"
 	"io"
+	"math/bits"
 	"unsafe"
 
 	"github.com/matrixorigin/matrixone/pkg/common/hashmap/keycodec"
@@ -175,13 +176,31 @@ func (m *IntHashMap) Cardinality() uint64 {
 func (itr *intHashMapIterator) encodeHashKeys(vecs []*vector.Vector, start, count int) {
 	if len(vecs) == 1 && !itr.mp.hasNull {
 		vec := vecs[0]
-		// One full-width fixed key already has the H8 representation. Copy
-		// into iterator-owned scratch so preview/commit never borrows vector
-		// storage. Floats still need canonicalization, and NULL/const inputs
-		// still use the generic codec below.
-		if vec.GetType().TypeSize() == 8 && vec.GetType().Oid != types.T_float64 &&
-			!vec.IsConst() && !vec.GetNulls().Any() {
-			copy(types.EncodeSlice(itr.keys[:count]), vec.GetData()[start*8:(start+count)*8])
+		// A single fixed key begins at byte zero; the iterator has
+		// already cleared the unused bytes. Floats need canonicalization.
+		typ := vec.GetType()
+		size := typ.TypeSize()
+		if !vec.IsConst() && !typ.IsFloat() && (size == 8 || size == 4) {
+			if size == 8 {
+				copy(types.EncodeSlice(itr.keys[:count]), vec.GetData()[start*8:(start+count)*8])
+			} else {
+				for i, val := range vector.MustFixedColNoTypeCheck[uint32](vec)[start : start+count] {
+					*(*uint32)(unsafe.Pointer(&itr.keys[i])) = val
+				}
+			}
+			// Non-matching NULLs must retain the zero key and zero weight.
+			// Visit only the set bits in this (possibly unaligned) window.
+			if vec.GetNulls().Any() {
+				bm := vec.GetNulls().GetBitmap()
+				end := min(start+count, int(bm.Len()))
+				for base := start &^ 63; base < end; base += 64 {
+					for word := bm.Word(base / 64); word != 0; word &= word - 1 {
+						if i := base + bits.TrailingZeros64(word) - start; uint(i) < uint(count) {
+							itr.keys[i], itr.zValues[i] = 0, 0
+						}
+					}
+				}
+			}
 			return
 		}
 	}
@@ -464,22 +483,22 @@ func fillKeys[T types.FixedSizeT](itr *intHashMapIterator, vec *vector.Vector, s
 			uint32AddScalar(1+size, keyOffs[:n], keyOffs[:n])
 		}
 	} else if !vec.GetNulls().Any() {
+		values := vector.MustFixedColNoTypeCheck[T](vec)[start : start+n]
 		if itr.mp.hasNull {
 			for i := 0; i < n; i++ {
 				*(*int8)(unsafe.Add(unsafe.Pointer(&keys[i]), keyOffs[i])) = 0
-				ptr := vector.GetPtrAt[T](vec, int64(i+start))
-				*(*T)(unsafe.Add(unsafe.Pointer(&keys[i]), keyOffs[i]+1)) = *ptr
+				*(*T)(unsafe.Add(unsafe.Pointer(&keys[i]), keyOffs[i]+1)) = values[i]
 			}
 			uint32AddScalar(1+size, keyOffs[:n], keyOffs[:n])
 		} else {
 			for i := 0; i < n; i++ {
-				ptr := vector.GetPtrAt[T](vec, int64(i+start))
-				*(*T)(unsafe.Add(unsafe.Pointer(&keys[i]), keyOffs[i])) = *ptr
+				*(*T)(unsafe.Add(unsafe.Pointer(&keys[i]), keyOffs[i])) = values[i]
 			}
 			uint32AddScalar(size, keyOffs[:n], keyOffs[:n])
 		}
 	} else {
 		nsp := vec.GetNulls()
+		values := vector.MustFixedColNoTypeCheck[T](vec)[start : start+n]
 		if itr.mp.hasNull {
 			for i := 0; i < n; i++ {
 				if nsp.Contains(uint64(i + start)) {
@@ -487,8 +506,7 @@ func fillKeys[T types.FixedSizeT](itr *intHashMapIterator, vec *vector.Vector, s
 					keyOffs[i]++
 				} else {
 					*(*int8)(unsafe.Add(unsafe.Pointer(&keys[i]), keyOffs[i])) = 0
-					ptr := vector.GetPtrAt[T](vec, int64(i+start))
-					*(*T)(unsafe.Add(unsafe.Pointer(&keys[i]), keyOffs[i]+1)) = *ptr
+					*(*T)(unsafe.Add(unsafe.Pointer(&keys[i]), keyOffs[i]+1)) = values[i]
 					keyOffs[i] += 1 + size
 				}
 			}
@@ -498,8 +516,7 @@ func fillKeys[T types.FixedSizeT](itr *intHashMapIterator, vec *vector.Vector, s
 					itr.zValues[i] = 0
 					continue
 				}
-				ptr := vector.GetPtrAt[T](vec, int64(i+start))
-				*(*T)(unsafe.Add(unsafe.Pointer(&keys[i]), keyOffs[i])) = *ptr
+				*(*T)(unsafe.Add(unsafe.Pointer(&keys[i]), keyOffs[i])) = values[i]
 				keyOffs[i] += size
 			}
 		}

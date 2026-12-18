@@ -89,12 +89,36 @@ func finalDistinctKey(n, child *plan.Node) (int32, float64, float64) {
 	return best, ndv, width
 }
 
+// A DISTINCT set operation inserts its complete inputs into a membership
+// table. Copies left by independent partial groups cannot change the result;
+// never elide the global merge through a limit, ALL, or shared input.
+func distinctConsumedBySet(q *plan.Query, aggregate *plan.Node) bool {
+	for id, node := range q.Nodes {
+		if node == nil || (node.NodeType != plan.Node_INTERSECT && node.NodeType != plan.Node_MINUS) || node.Limit != nil || node.Offset != nil || len(node.Children) != 2 {
+			continue
+		}
+		for _, child := range node.Children {
+			if child < 0 || int(child) >= len(q.Nodes) || q.Nodes[child] == nil {
+				continue
+			}
+			input := q.Nodes[child]
+			if input.NodeType == plan.Node_PROJECT && input.Limit == nil && input.Offset == nil && len(input.FilterList) == 0 && len(input.Children) == 1 && input.Children[0] >= 0 && int(input.Children[0]) < len(q.Nodes) {
+				input = q.Nodes[input.Children[0]]
+			}
+			if input == aggregate && setMembershipBlockingDistinctOutput(q, child, make(map[int32]bool)) && setMembershipInputsAreTotal(q, int32(id)) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (c *Compile) tryPartitionFinalDistinct(n, child *plan.Node, ss []*Scope) *Scope {
 	// As for local parallel UNION DISTINCT, never multiply the auto spill
 	// minimum or change an explicit small threshold into independent grants.
 	const minOwnerSpill = 128 << 20
 	if c.IsTpQuery() || c.isPrepare || c.ncpu <= 1 || c.addr == "" || len(c.cnList) != 1 ||
-		c.cnList[0].Addr != c.addr || n.SpillMem < 2*minOwnerSpill {
+		c.cnList[0].Addr != c.addr || (n.SpillMem != 0 && n.SpillMem < 2*minOwnerSpill) {
 		return nil
 	}
 	key, ndv, width := finalDistinctKey(n, child)
@@ -113,7 +137,12 @@ func (c *Compile) tryPartitionFinalDistinct(n, child *plan.Node, ss []*Scope) *S
 		}
 		lanes += s.NodeInfo.Mcpu
 	}
-	dop := min(shuffle.MaxOwnedBuckets, c.capFanoutByMaxDop(c.ncpu), lanes, int(n.SpillMem/minOwnerSpill))
+	unit := float64(minOwnerSpill) + 2*float64(objectio.BlockMaxRows)*width
+	capacity := int(n.SpillMem / minOwnerSpill)
+	if n.SpillMem == 0 {
+		capacity = int(float64(c.autoLocalSpillTarget()) / unit)
+	}
+	dop := min(shuffle.MaxOwnedBuckets, c.capFanoutByMaxDop(c.ncpu), lanes, capacity)
 	if dop < 2 || ndv < float64(dop) {
 		return nil
 	}
@@ -128,7 +157,6 @@ func (c *Compile) tryPartitionFinalDistinct(n, child *plan.Node, ss []*Scope) *S
 	// One gathered router, two key-vector batches and room for a useful
 	// hash owner. Leave half the snapshot for concurrent stages; allocations
 	// remain subject to the live query budget.
-	unit := float64(minOwnerSpill) + 2*float64(objectio.BlockMaxRows)*width
 	for dop > 1 && unit > float64(available)/(2*float64(dop)) {
 		dop--
 	}
@@ -136,6 +164,9 @@ func (c *Compile) tryPartitionFinalDistinct(n, child *plan.Node, ss []*Scope) *S
 		return nil
 	}
 
+	if distinctConsumedBySet(q, n) {
+		return c.newMergeScope(ss)
+	}
 	owners := c.newScopeListWithNode(dop, 1, c.cnList[0])
 	// The gatherer is a single local producer; construct the dispatch before
 	// adding connectors to input scopes so fallback never needs to undo them.

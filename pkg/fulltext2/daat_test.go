@@ -146,8 +146,8 @@ func TestDAATSegmentParity(t *testing.T) {
 		{pattern: `+"a b" ~"c d"`, fallback: true},
 		{pattern: `+"a b" (c d)`, fallback: true},
 		{pattern: `+"a b" word*`, fallback: true},
-		{pattern: `+"a b" -"中"`, fallback: true},
-		{pattern: `+中文简 "中文"`, fallback: true},
+		{pattern: `+"a b" -"中"`},
+		{pattern: `+中文简 "中文"`},
 	}
 	for _, source := range []struct {
 		name string
