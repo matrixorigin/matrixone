@@ -2120,7 +2120,7 @@ func (v *Vector) UnmarshalWithReader(r io.Reader, mp *mpool.MPool) (retErr error
 
 // readNullsWithReader reads the null bitmap straight into words allocated
 // from the vector's pool: one copy, from the reader into the bitmap.
-func (v *Vector) readNullsWithReader(r io.Reader, _ *mpool.MPool) error {
+func (v *Vector) readNullsWithReader(r io.Reader, mp *mpool.MPool) error {
 	size, err := types.ReadInt32(r)
 	if err != nil {
 		return err
@@ -2132,6 +2132,12 @@ func (v *Vector) readNullsWithReader(r io.Reader, _ *mpool.MPool) error {
 		return err
 	}
 	if size == 0 {
+		// A stream can alternate nullable and non-null batches. Keep at
+		// most one page of owned bitmap storage, with no visible bits.
+		b := v.nsp.GetBitmap()
+		if b.MPool() == mp && mp != nil && b.CapWords() <= 4*mpool.KB/8 {
+			return v.nsp.InitWithSize(0, mp)
+		}
 		v.nsp.Reset()
 		return nil
 	}

@@ -318,7 +318,8 @@ func (mergeGroup *MergeGroup) buildOneBatch(proc *process.Process, bat *batch.Ba
 			return false, retryErr
 		}
 	}
-	if err := mergeGroup.ctr.ensureMemoryGrowthParticipant(); err != nil {
+	// One merger consumes all partial groups in this lane.
+	if err := mergeGroup.ctr.ensureMemoryGrowthParticipant(1); err != nil {
 		return false, err
 	}
 

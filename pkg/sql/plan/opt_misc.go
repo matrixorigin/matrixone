@@ -634,7 +634,9 @@ func (builder *QueryBuilder) swapJoinChildren(nodeID int32) {
 		builder.swapJoinChildren(child)
 	}
 
-	if node.IsRightJoin {
+	// FULL OUTER already has its build on the right. For this join the
+	// flag requests unmatched build rows, not another orientation change.
+	if node.IsRightJoin && node.JoinType != plan.Node_OUTER {
 		node.Children[0], node.Children[1] = node.Children[1], node.Children[0]
 		if node.JoinType == plan.Node_LEFT {
 			node.JoinType = plan.Node_RIGHT

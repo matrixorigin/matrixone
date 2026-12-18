@@ -292,6 +292,9 @@ func TestOwnedSetMembershipTopology(t *testing.T) {
 			for i, owner := range result[0].PreScopes {
 				op := owner.RootOp.GetOperatorBase().GetChildren(0)
 				require.IsType(t, tc.want, op)
+				if arg, ok := op.(*intersect.Intersect); ok {
+					require.True(t, arg.SharedProbe)
+				}
 				require.Len(t, owner.Proc.Reg.MergeReceivers, 3)
 				for _, reg := range owner.Proc.Reg.MergeReceivers {
 					require.Equal(t, 1, reg.NilBatchCnt)
