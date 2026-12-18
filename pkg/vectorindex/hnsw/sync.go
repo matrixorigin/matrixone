@@ -801,6 +801,12 @@ func (s *HnswSync[T]) SaveInTxn(sqlproc *sqlexec.SqlProcess) (func(), error) {
 	}
 	key := s.tblcfg.IndexTable
 	return func() {
+		if sqlproc != nil && sqlproc.SqlCtx != nil {
+			if txnOp := sqlproc.SqlCtx.Txn(); txnOp != nil {
+				veccache.Cache.InvalidateCommitted(key, txnOp.Txn().CommitTS)
+				return
+			}
+		}
 		veccache.Cache.RemoveWithReason(key, veccache.ReasonGenerationChanged)
 	}, nil
 }
