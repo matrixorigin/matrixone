@@ -17,6 +17,7 @@ package partitionservice
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/google/uuid"
@@ -32,6 +33,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/features"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
@@ -355,7 +357,8 @@ func (s *storage) Redefine(
 			rs, err := txn.Exec(
 				sql,
 				replacement.WithInheritedEnumSetTypes(stmt.InheritedEnumSetTypes).
-					WithInheritedDefaults(stmt.InheritedDefaults),
+					WithInheritedDefaults(stmt.InheritedDefaults).
+					WithInheritedGenerated(stmt.InheritedGenerated),
 			)
 			if err != nil {
 				return err
@@ -830,7 +833,8 @@ func (s *storage) createPartitionTable(
 				WithIgnoreForeignKey().
 				WithIgnorePublish().
 				WithInheritedEnumSetTypes(stmt.InheritedEnumSetTypes).
-				WithInheritedDefaults(stmt.InheritedDefaults),
+				WithInheritedDefaults(stmt.InheritedDefaults).
+				WithInheritedGenerated(stmt.InheritedGenerated),
 		)
 		if err != nil {
 			return err
@@ -994,6 +998,13 @@ func (s *storage) updatePartitionCount(
 // The typed catalog owns the member boundaries for existing ENUM/SET columns.
 func parsePartitionCreate(ctx context.Context, def *plan.TableDef) (*tree.CreateTable, error) {
 	parsed, err := parsers.ParseOne(ctx, dialect.MYSQL, def.Createsql, 1)
+	if err != nil && slices.ContainsFunc(def.Cols, func(col *plan.ColDef) bool {
+		return col.GetGeneratedCol().GetExpr() != nil
+	}) {
+		if skeleton := partitionCreateGeneratedSkeleton(def.Createsql); skeleton != "" {
+			parsed, err = parsers.ParseOne(ctx, dialect.MYSQL, skeleton, 1)
+		}
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -1009,8 +1020,45 @@ func parsePartitionCreate(ctx context.Context, def *plan.TableDef) (*tree.Create
 	return stmt, nil
 }
 
+// Old rel_createsql can contain an unquoted keyword in a generated column.
+// Parse a skeleton with the same partition and constraint clauses. CREATE
+// obtains each generated expression from InheritedGenerated (the bound catalog).
+func partitionCreateGeneratedSkeleton(sql string) string {
+	scanner := mysql.NewScanner(dialect.MYSQL, sql)
+	defer mysql.PutScanner(scanner)
+	var skeleton strings.Builder
+	depth, last, copied, start := 0, 0, 0, 0
+	for {
+		token, _ := scanner.Scan()
+		switch token {
+		case int('('):
+			if depth == 1 && last == mysql.AS {
+				start = scanner.Pos
+			}
+			depth++
+		case int(')'):
+			depth--
+			if depth == 1 && start != 0 {
+				skeleton.WriteString(sql[copied:start])
+				skeleton.WriteString("NULL")
+				copied, start = scanner.Pos-1, 0
+			}
+			if depth == 0 && copied != 0 {
+				skeleton.WriteString(sql[copied:])
+				return skeleton.String()
+			}
+		default:
+			if token <= 0 || token == mysql.LEX_ERROR {
+				return ""
+			}
+		}
+		last = token
+	}
+}
+
 func inheritPartitionColumns(ctx context.Context, stmt *tree.CreateTable, def *plan.TableDef) error {
 	stmt.InheritedDefaults = tree.InheritedDefaults(def)
+	stmt.InheritedGenerated = def.Cols
 	stmt.InheritedEnumSetTypes = tree.InheritedEnumSetTypes(def)
 	if len(stmt.InheritedEnumSetTypes) == 0 {
 		return nil

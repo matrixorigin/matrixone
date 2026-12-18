@@ -183,6 +183,69 @@ func fixedTypeCastRule2(s1, s2 types.Type) (bool, types.Type, types.Type) {
 	return false, s1, s2
 }
 
+// arithmeticTypeCastRule1 and arithmeticTypeCastRule2 are the fixed
+// arithmetic coercions (+ - * % and / div respectively) with the integer
+// operand's synthesized DECIMAL target widened to hold its full domain.
+// Integer -> DECIMAL casts enforce the target width (#30367, #34559), so a
+// synthesized target such as DECIMAL64(18,0) for BIGINT (TIME + BIGINT)
+// must not reject in-domain values.
+func arithmeticTypeCastRule1(s1, s2 types.Type) (bool, types.Type, types.Type) {
+	cast, left, right := fixedTypeCastRule1(s1, s2)
+	left, right = widenArithmeticDecimalIntegerTargets(s1, s2, left, right)
+	return cast, left, right
+}
+
+func arithmeticTypeCastRule2(s1, s2 types.Type) (bool, types.Type, types.Type) {
+	cast, left, right := fixedTypeCastRule2(s1, s2)
+	left, right = widenArithmeticDecimalIntegerTargets(s1, s2, left, right)
+	return cast, left, right
+}
+
+// Arithmetic operands need an executable common physical decimal type, but
+// retain their individual scales (unlike comparison coefficient alignment).
+// Only widen an integer's insufficient synthesized target; declared assignment
+// casts and already sufficient arithmetic targets keep their existing domains.
+func widenArithmeticDecimalIntegerTargets(s1, s2, left, right types.Type) (types.Type, types.Type) {
+	if !left.Oid.IsDecimal() || !right.Oid.IsDecimal() {
+		return left, right
+	}
+	targets := [2]types.Type{left, right}
+	widen := false
+	for i, source := range [2]types.Type{s1, s2} {
+		if digits, ok := IntegerDecimalDigits(source); ok && targets[i].Width > 0 {
+			required := digits + targets[i].Scale
+			if required > targets[i].Width {
+				targets[i].Width = required
+				widen = true
+			}
+		}
+	}
+	if !widen {
+		return left, right
+	}
+	oid := left.Oid
+	if right.Oid.TypeLen() > oid.TypeLen() {
+		oid = right.Oid
+	}
+	for _, target := range targets {
+		var ok bool
+		oid, ok = decimalTypeForRequiredWidth(oid, target.Width)
+		if !ok {
+			return left, right
+		}
+	}
+	// A promoted pair shares its precision envelope as well as its physical
+	// representation, just like the existing fixed decimal coercions. Keep
+	// the operand scales separate: arithmetic aligns them in its own kernel.
+	width := max(targets[0].Width, targets[1].Width)
+	for i := range targets {
+		targets[i].Oid = oid
+		targets[i].Size = int32(oid.TypeLen())
+		targets[i].Width = width
+	}
+	return targets[0], targets[1]
+}
+
 type matchCheckStatus int
 
 const (
@@ -518,9 +581,11 @@ func setSafeDecimalWidthAndScaleFromSource(t *types.Type, source []types.Type) b
 			continue
 		}
 
-		if source[i].IsIntOrUint() {
+		// Integer -> DECIMAL casts enforce the target width (#34559), so an
+		// integer or BIT operand needs its whole declared domain here.
+		if integralWidth, ok := IntegerDecimalDigits(source[i]); ok {
 			hasDecimalOrInteger = true
-			if integralWidth := integerIntegralWidth(source[i].Oid); integralWidth > maxIntegralWidth {
+			if integralWidth > maxIntegralWidth {
 				maxIntegralWidth = integralWidth
 			}
 		}
@@ -590,6 +655,33 @@ func integerIntegralWidth(oid types.T) int32 {
 	default:
 		return 0
 	}
+}
+
+// IntegerDecimalDigits returns the number of integral decimal digits that hold
+// every value of an integer-family type, and whether t is one. BIT is stored
+// as uint64 but does not satisfy Type.IsIntOrUint. BIT(n) holds 0..2^n-1, so
+// its digit count follows the declared width: BIT(8) needs 3 digits (255) and
+// BIT(64) needs 20. A width outside 1..64 is treated as BIT(64).
+func IntegerDecimalDigits(t types.Type) (int32, bool) {
+	if t.Oid == types.T_bit {
+		return bitDecimalDigits(t.Width), true
+	}
+	if !t.IsIntOrUint() {
+		return 0, false
+	}
+	return integerIntegralWidth(t.Oid), true
+}
+
+func bitDecimalDigits(width int32) int32 {
+	if width <= 0 || width > types.MaxBitLen {
+		width = types.MaxBitLen
+	}
+	maxValue := uint64(math.MaxUint64) >> (types.MaxBitLen - width)
+	digits := int32(1)
+	for ; maxValue >= 10; maxValue /= 10 {
+		digits++
+	}
+	return digits
 }
 
 func setMaxWidthFromSource(t *types.Type, source []types.Type) {

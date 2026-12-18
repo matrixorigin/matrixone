@@ -156,7 +156,7 @@ drop table row02;
 drop table if exists row03;
 create table row03(col1 int unsigned,col2 bigint,col3 decimal(20,10),col4 double);
 insert into row03 values(1,39438432094940434,838209302.34094043234,3239283092.23830922);
-insert into row03 values(2,37394,-93298439024,4830403434.4329043);
+insert into row03 values(2,37394,-9329843902,4830403434.4329043);
 insert into row03 values(3,null,null,null);
 select (col1,col2,col3) > (-1,32893,32932) from row03;
 select (col1,col2,col3) < (col1,col2,12345678989) from row03;

@@ -408,10 +408,15 @@ type Compile struct {
 	// ncpu set as system.GoRoutines() while NewCompile, instead of global static value.
 	ncpu int
 
-	adjustTableExtraFunc     func(*api.SchemaExtra) error
-	disableDropAutoIncrement bool
-	keepAutoIncrement        uint64
-	replacementTable         defines.TableIdentity
+	adjustTableExtraFunc      func(*api.SchemaExtra) error
+	lowerCaseTableNames       *int64
+	generatedDecimalReconcile []string
+	alterCopyReplanner        func(*Compile, map[string]bool) (*plan.Plan, error)
+	disableDropAutoIncrement  bool
+	keepAutoIncrement         uint64
+	replacementTable          defines.TableIdentity
+
+	generatedDecimalRepairGuard func(*plan.AlterTable, map[string]bool) error
 	// lastInsertIDBaseline is the session-visible LAST_INSERT_ID when this
 	// statement started; a retry restores it.
 	lastInsertIDBaseline      uint64

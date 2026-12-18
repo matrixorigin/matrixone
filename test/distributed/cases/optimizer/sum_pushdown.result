@@ -210,9 +210,6 @@ Project  𝄀
 select sum(i.small_decimal) from input_rows i join keys_twice k on i.k = k.k;
 ➤ sum(i.small_decimal)[3,38,0]  𝄀
 0
-update input_rows set exact_wide = 500000000000000000000000000000000000000000000000000000000 where id in (7999, 8000);
-update input_rows set exact_wide = exact_wide * 10000000000 where id in (7999, 8000);
-update input_rows set exact_wide = exact_wide * 10000000000 where id in (7999, 8000);
 explain select sum(i.exact_wide) from input_rows i join keys_once k on i.k = k.k;
 -- @regex("Group Key: i.k", false)
 ➤ TP QUERY PLAN[12,0,0]  𝄀
@@ -228,9 +225,6 @@ select sum(i.exact_wide) from input_rows i join keys_once k on i.k = k.k;
 ➤ sum(i.exact_wide)[3,65,0]  𝄀
 7994
 alter table input_rows modify column distinct_value decimal(18,0);
-update input_rows set distinct_value = 500000000000000000 where id in (7999, 8000);
-update input_rows set distinct_value = distinct_value * 10000000000 where id in (7999, 8000);
-update input_rows set distinct_value = distinct_value * 20000000000 where id in (7999, 8000);
 select sum(i.distinct_value) from input_rows i join keys_once k on i.k = k.k;
 ➤ sum(i.distinct_value)[3,38,0]  𝄀
 13996

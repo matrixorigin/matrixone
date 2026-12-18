@@ -55,7 +55,7 @@ func ConstructCreateTableSQL(
 	if ctx != nil {
 		sqlMode = *parserSQLModeFromContext(ctx)
 	}
-	return constructCreateTableSQLWithFormat(ctx, tableDef, snapshot, useDbName, cloneStmt, true, false, false, sqlMode)
+	return constructCreateTableSQLWithFormat(ctx, tableDef, snapshot, useDbName, cloneStmt, true, false, sqlMode, false, true)
 }
 
 func constructCreateTableSQL(
@@ -69,14 +69,14 @@ func constructCreateTableSQL(
 	// CREATE LIKE and ALTER COPY reconstruct catalog metadata, not display
 	// text. Keep their SQL and parser in ordinary mode independently of
 	// the caller so ordinary-mode spellings keep their original meaning.
-	return constructCreateTableSQLWithFormat(ctx, tableDef, snapshot, useDbName, cloneStmt, includeChecks, false, true, "")
+	return constructCreateTableSQLWithFormat(ctx, tableDef, snapshot, useDbName, cloneStmt, includeChecks, false, "", true, true)
 }
 
 // ConstructCreateTableSQLForSchemaHash preserves the 4.2 persisted DUMP
 // fingerprint. This is hash input, not executable DDL: its legacy default
 // escaping must not change when SHOW CREATE becomes replayable (#31066).
 func ConstructCreateTableSQLForSchemaHash(tableDef *plan.TableDef) (string, error) {
-	sql, _, err := constructCreateTableSQLWithFormat(nil, tableDef, nil, false, nil, true, true, false, "")
+	sql, _, err := constructCreateTableSQLWithFormat(nil, tableDef, nil, false, nil, true, true, "", false, false)
 	return sql, err
 }
 
@@ -88,11 +88,13 @@ func constructCreateTableSQLWithFormat(
 	cloneStmt *tree.CloneTable,
 	includeChecks bool,
 	legacySchemaHash bool,
-	preserveInternalCollations bool,
 	sqlMode string,
+	internalRebuild bool,
+	parse bool,
 ) (string, tree.Statement, error) {
 	var err error
 	var createStr string
+	var unrecoveredGenerated bool
 	noBackslashEscapes := mysql.ParseSQLModeFlags(sqlMode).Has(mysql.SQLModeNoBackslashEscapes)
 	// Match the parser to the rendering mode. In 4.2 getRewriteSQLStmt always
 	// parses ordinary mode, which would corrupt a NO_BACKSLASH_ESCAPES AST.
@@ -143,6 +145,10 @@ func constructCreateTableSQLWithFormat(
 		createStr = fmt.Sprintf("CREATE TABLE %s (", dbTblName)
 	}
 
+	catalogCtx := context.Background()
+	if ctx != nil {
+		catalogCtx = ctx.GetContext()
+	}
 	rowCount := 0
 	var pkDefs []string
 	isClusterTable := util.TableIsClusterTable(tableDef.TableType)
@@ -202,7 +208,7 @@ func constructCreateTableSQLWithFormat(
 		fmt.Fprintf(buf, "  %s %s", sqlquote.Ident(colNameOrigin), typeStr)
 		if !legacySchemaHash {
 			clause := ColumnCharsetClause(&col.Typ)
-			if clause == "" && preserveInternalCollations && supportsColumnCharset(&col.Typ) &&
+			if clause == "" && internalRebuild && supportsColumnCharset(&col.Typ) &&
 				col.Typ.EnumEncoding == uint32(types.CharsetUTF8) {
 				// Internal replay must re-create the stored case-insensitive
 				// matcher. Both accepted UTF-8 CI aliases use this identity.
@@ -218,12 +224,22 @@ func constructCreateTableSQLWithFormat(
 				buf.WriteString(" NOT NULL")
 			}
 			generatedSQL := col.GeneratedCol.OriginString
-			if noBackslashEscapes && strings.Contains(generatedSQL, "\\") {
+			verified := true
+			if internalRebuild {
+				generatedSQL = "NULL"
+			} else if !legacySchemaHash {
+				generatedSQL, verified = generatedColumnOrigin(catalogCtx, col, tableDef.Cols)
+				unrecoveredGenerated = unrecoveredGenerated || !verified
+			}
+			if !legacySchemaHash && noBackslashEscapes && strings.Contains(generatedSQL, "\\") {
 				// Catalog origins use ordinary escaping; format the expression
 				// for the session parser without changing its stored AST.
-				generatedSQL, err = formatDefaultWithoutBackslashEscapes(generatedSQL)
-				if err != nil {
-					return "", nil, err
+				stmt, spec, formatErr := parseGeneratedColumnOrigin(catalogCtx, generatedSQL, col.GeneratedCol.IsStored)
+				if formatErr == nil {
+					generatedSQL = formatReplayableGeneratedColumnExpr(extractGeneratedAttr(spec).Expr, tree.WithNoBackslashEscape())
+					stmt.Free()
+				} else if verified {
+					return "", nil, formatErr
 				}
 			}
 			buf.WriteString(" GENERATED ALWAYS AS (" + generatedSQL + ")")
@@ -921,12 +937,17 @@ func constructCreateTableSQLWithFormat(
 		}
 	}
 	var stmt tree.Statement
-	if ctx != nil {
+	if parse && ctx != nil {
 		rewriteStr := createStr
 		for _, pair := range rewritePairs {
 			rewriteStr = strings.Replace(rewriteStr, pair.display, pair.rewrite, 1)
 		}
 		stmt, err = parseRenderedSQL(rewriteStr)
+		if err != nil && unrecoveredGenerated {
+			// SHOW CREATE still reports the stored SQL for a legacy
+			// definition that cannot be verified for replay.
+			return createStr, nil, nil
+		}
 	}
 	return createStr, stmt, err
 }
@@ -1757,8 +1778,7 @@ func formatDefaultWithoutBackslashEscapes(origin string) (string, error) {
 	if !ok || name.ObjectName != "" {
 		return "", moerr.NewInternalErrorNoCtx("invalid stored default expression")
 	}
-	return tree.StringWithOpts(clause.Exprs[0].Expr, dialect.MYSQL,
-		tree.WithSingleQuoteString(), tree.WithNoBackslashEscape()), nil
+	return tree.StringWithOpts(clause.Exprs[0].Expr, dialect.MYSQL, tree.WithSingleQuoteString(), tree.WithNoBackslashEscape()), nil
 }
 
 func getTimeStampByTsHint(ctx CompilerContext, AtTsExpr *tree.AtTimeStamp) (snapshot *plan.Snapshot, err error) {

@@ -1212,6 +1212,13 @@ func NewRelationHandle(rel Relation) Relation {
 	return rel
 }
 
+// RelationCreatedInCurrentTxn reports whether the relation was created by the
+// transaction bound to the relation. Engines without a transaction-local
+// relation cache do not implement it.
+type RelationCreatedInCurrentTxn interface {
+	CreatedInCurrentTxn(context.Context) (bool, error)
+}
+
 type BaseReader interface {
 	Close() error
 	Read(context.Context, []string, *plan.Expr, *mpool.MPool, *batch.Batch) (bool, error)

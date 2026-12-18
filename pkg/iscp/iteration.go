@@ -278,7 +278,7 @@ func ExecuteIterationWithRuntime(
 		}
 		statuses[i].StartAt = startAt
 	}
-	changes, err := CollectChanges(ctx, rel, iterCtx.fromTS, iterCtx.toTS, mp)
+	changes, err := CollectChanges(indexSyncChangesContext(ctx, jobSpecs), rel, iterCtx.fromTS, iterCtx.toTS, mp)
 	if err != nil {
 		return
 	}
@@ -409,6 +409,18 @@ func ExecuteIterationWithRuntime(
 	}
 
 	return errors.Join(publicationErr, runtime.checkIterationFences(iterCtx))
+}
+
+// IndexSync can already have a key from a copied or inline-built index, even
+// when the key's source INSERT is inside the collected range. Keep its final
+// DELETE for every IndexSync range so it can shadow the materialized entry.
+func indexSyncChangesContext(ctx context.Context, jobs []*JobSpec) context.Context {
+	for _, job := range jobs {
+		if job.ConsumerInfo.ConsumerType == int8(ConsumerType_IndexSync) {
+			return engine.WithCollectChangesKeepTrailingDeletes(ctx)
+		}
+	}
+	return ctx
 }
 
 func runISCPTaskIterationConsumers(

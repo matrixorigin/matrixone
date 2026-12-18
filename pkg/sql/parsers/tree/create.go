@@ -966,6 +966,8 @@ type CreateTable struct {
 	InheritedEnumSetTypes map[string]planpb.Type
 	// InheritedDefaults is populated only for internal schema reconstruction.
 	InheritedDefaults map[string]*planpb.Default
+	// InheritedGenerated carries the original position space and bound definitions.
+	InheritedGenerated []*planpb.ColDef
 }
 
 // InheritedDefaults takes the final schema, after ALTER has bound any new

@@ -361,6 +361,18 @@ func (c *compilerContext) ResolveIndexTableByRef(ref *plan.ObjectRef, tblName st
 }
 
 func (c *compilerContext) Resolve(dbName string, tableName string, snapshot *plan.Snapshot) (*plan.ObjectRef, *plan.TableDef, error) {
+	return c.resolveTable(dbName, tableName, snapshot, true)
+}
+
+func (c *compilerContext) ResolveForAlterCopy(dbName, tableName string) (*plan.ObjectRef, *plan.TableDef, error) {
+	return c.ResolveUnnormalizedTable(dbName, tableName, nil)
+}
+
+func (c *compilerContext) ResolveUnnormalizedTable(dbName, tableName string, snapshot *plan.Snapshot) (*plan.ObjectRef, *plan.TableDef, error) {
+	return c.resolveTable(dbName, tableName, snapshot, false)
+}
+
+func (c *compilerContext) resolveTable(dbName, tableName string, snapshot *plan.Snapshot, normalize bool) (*plan.ObjectRef, *plan.TableDef, error) {
 	// In order to be compatible with various GUI clients and BI tools, lower case db and table name if it's a mysql system table
 	if slices.Contains(mysql.CaseInsensitiveDbs, sqlcompat.ToLower(dbName)) {
 		dbName = sqlcompat.ToLower(dbName)
@@ -394,6 +406,11 @@ func (c *compilerContext) Resolve(dbName string, tableName string, snapshot *pla
 	}
 
 	tableDef := plan.CloneTableDefForPlan(table.GetTableDef(ctx), true)
+	if normalize {
+		if err := plan.MigrateLegacyCatalogTableDef(ctx, tableDef); err != nil {
+			return nil, nil, err
+		}
+	}
 	if isTmpTable || tableDef.IsTemporary {
 		tableDef.IsTemporary = true
 		tableDef.Name = tableName

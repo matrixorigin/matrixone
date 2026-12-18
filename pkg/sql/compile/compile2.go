@@ -1009,6 +1009,10 @@ func (c *Compile) buildRetryCompile(defChanged bool) (*Compile, error) {
 	runC.resultSink = c.resultSink
 	runC.clientFoundRows = c.clientFoundRows
 	runC.preparedGroupConcatMaxLen = c.preparedGroupConcatMaxLen
+	runC.lowerCaseTableNames = c.lowerCaseTableNames
+	runC.generatedDecimalReconcile = c.generatedDecimalReconcile
+	runC.generatedDecimalRepairGuard = c.generatedDecimalRepairGuard
+	runC.alterCopyReplanner = c.alterCopyReplanner
 	runC.executionGeneration = c.executionGeneration
 	runC.resourceAttemptOwnerEligible = c.resourceAttemptOwnerEligible
 	c.copyAllocationAccountLifecycleTo(runC)

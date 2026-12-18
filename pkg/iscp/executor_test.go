@@ -171,6 +171,44 @@ func TestNewJobEntryRestoresPersistedLSN(t *testing.T) {
 	require.Equal(t, uint64(5), job.currentLSN)
 }
 
+func TestTableEntryDoesNotShareInitIterations(t *testing.T) {
+	table := NewTableEntry(nil, 1, 2, 3, "db", "table")
+	spec := &JobSpec{
+		ConsumerInfo: ConsumerInfo{InitSQL: "select 1"},
+		TriggerSpec:  TriggerSpec{JobType: TriggerType_Default},
+	}
+	watermark := types.BuildTS(10, 0)
+	update := func(name string, id uint64, stage int8) {
+		table.AddOrUpdateSinker(t.Context(), name, spec, &JobStatus{LSN: 5, Stage: stage}, id, watermark, ISCPJobState_Completed, 0)
+	}
+	assertIsolated := func() {
+		t.Helper()
+		iters, _ := table.getCandidate()
+		require.Len(t, iters, 2)
+		var names []string
+		for _, iter := range iters {
+			require.Len(t, iter.jobNames, 1)
+			require.Equal(t, []uint64{6}, iter.lsn)
+			names = append(names, iter.jobNames[0])
+		}
+		require.ElementsMatch(t, []string{"index_ft", "index_hv"}, names)
+	}
+
+	update("index_ft", 1, JobStage_Init)
+	update("index_hv", 2, JobStage_Init)
+	assertIsolated()
+
+	update("index_ft", 1, JobStage_Running)
+	assertIsolated()
+
+	update("index_hv", 2, JobStage_Running)
+	update("index_ft", 1, JobStage_Init) // Stale status at the same LSN must not undo initialization.
+	iters, _ := table.getCandidate()
+	require.Len(t, iters, 1)
+	require.ElementsMatch(t, []string{"index_ft", "index_hv"}, iters[0].jobNames)
+	require.Equal(t, []uint64{6, 6}, iters[0].lsn)
+}
+
 func TestPublishRebuiltStateReplacesAbandonedGeneration(t *testing.T) {
 	exec := &ISCPTaskExecutor{tables: newISCPTableTree()}
 	oldTable := NewTableEntry(exec, 1, 2, 3, "db", "table")
