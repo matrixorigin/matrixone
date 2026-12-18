@@ -3475,6 +3475,71 @@ func TestFirstLockDispatchFence(t *testing.T) {
 	}
 }
 
+type delayedBindLookup struct {
+	morpc.RPCClient
+	arrived chan struct{}
+	resume  chan struct{}
+}
+
+func (c *delayedBindLookup) Send(ctx context.Context, addr string, msg morpc.Message) (*morpc.Future, error) {
+	if msg.(*pb.Request).Method == pb.Method_GetBind {
+		close(c.arrived)
+		select {
+		case <-c.resume:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	return c.RPCClient.Send(ctx, addr, msg)
+}
+
+// A's RPC never leaves discovery. While A is looking up its replacement,
+// the same transaction acquires B on T1. TN moves A to T2 but still records
+// B at T1, so commit validation alone cannot detect the lost grant.
+func TestUnsentLockFencesGrantDuringRefresh(t *testing.T) {
+	runLockServiceTests(t, []string{"origin", "owner"}, func(alloc *lockTableAllocator, services []*service) {
+		s, owner := services[0], services[1]
+		ts, uuid := parseServiceID(owner.serviceID)
+		old := alloc.Get(getServiceIdentifier(uuid, ts-1), 0, 1, 1, pb.Sharding_None)
+		remote := s.createLockTableByBind(old).(*remoteLockTable)
+		c := remote.client.(*client)
+		lookup := &delayedBindLookup{RPCClient: c.client, arrived: make(chan struct{}), resume: make(chan struct{})}
+		// Only A sees a discovery miss. B uses normal discovery and RPC.
+		remote.client = &client{service: c.service, logger: c.logger, cluster: &refreshOnDemandCluster{MOCluster: c.cluster}, client: lookup}
+		s.tableGroups.set(0, 1, remote)
+		b := alloc.Get(owner.serviceID, 0, 2, 2, pb.Sharding_None)
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+		id := []byte("grant-during-refresh")
+		defer func() { assert.NoError(t, s.Unlock(ctx, id, timestamp.Timestamp{})) }()
+		lock := func(table uint64) (pb.Result, error) {
+			return s.Lock(ctx, table, [][]byte{[]byte("row")}, id, newTestRowExclusiveOptions())
+		}
+		done := make(chan error, 1)
+		go func() { _, err := lock(1); done <- err }()
+		select {
+		case <-lookup.arrived:
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+		grant, err := lock(2)
+		// Drop the physical grant without invalidating B at the allocator.
+		lost := owner.Unlock(ctx, id, timestamp.Timestamp{})
+		next := alloc.Get(getServiceIdentifier(uuid, ts+1), 0, 1, 1, pb.Sharding_None)
+		close(lookup.resume)
+		first := <-done
+		require.NoError(t, err)
+		require.Equal(t, b, grant.LockedOn)
+		require.NoError(t, lost)
+		require.False(t, owner.activeTxnHolder.hasActiveTxn(id))
+		require.Equal(t, b, alloc.GetLatest(0, 2))
+		require.Equal(t, getServiceIdentifier(uuid, ts+1), next.ServiceID)
+		require.True(t, moerr.IsLockTableBindChangedForFencedTxn(first), "expected terminal fence, got %v", first)
+		_, err = lock(1)
+		require.True(t, moerr.IsLockTableBindChangedForFencedTxn(err), "retry must stay fenced, got %v", err)
+	})
+}
+
 // TN rebinds tables independently. A stale route to T0 can coexist with
 // a grant on T1 even after T2 has taken over the first table.
 func TestUnsentLockFencesIntermediateOwnerGrant(t *testing.T) {

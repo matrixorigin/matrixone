@@ -1599,25 +1599,32 @@ func (s *service) acquireRemoteTxnBindRef(txn *activeTxn, bind pb.LockTable, adm
 	return s.acquireRemoteBindRefLocked(key, bind)
 }
 
-// releaseUnsentBind runs under txn's mutex. Only this request's private
-// intent can be retired. Keep the fence if another lock or in-flight
-// request may depend on the unavailable owner.
+// Recheck under txn's mutex after discovery or TN lookup. A different table
+// may have acquired a grant or published an intent while txn was unlocked.
 func (s *service) releaseUnsentBind(txn *activeTxn, bind pb.LockTable) bool {
-	h := txn.lockHolders[bind.Group]
-	intent, ok := h.tableBindIntents[bind.Table]
-	if !ok || makeRemoteBindKey(intent.LockTable) != makeRemoteBindKey(bind) || intent.shared || txn.closing.Load() {
-		return false
-	}
-	if _, held := h.tableBinds[bind.Table]; held || txn.isRemoteUnlockRequiredLocked(bind.Group, bind.Table) {
-		return false
-	}
-	// Discovery failed before we learned the replacement generation.
-	// Even a newer grant on this CN may already have been lost.
-	if txn.hasStaleOwnerDependencyLocked(bind, 0) {
+	if !txn.privateBindIntentLocked(bind) || txn.hasStaleOwnerDependencyLocked(bind, 0) {
 		return false
 	}
 	s.releaseBindIntent(txn, bind)
 	return true
+}
+
+// The caller holds bindChangeMu for reading and txn's mutex. An unrelated
+// publication can supersede the intent even when our own TN lookup failed.
+func (s *service) finishUnsentRefreshLocked(txn *activeTxn, bind pb.LockTable, err error) error {
+	if s.releaseUnsentBind(txn, bind) {
+		if err == nil {
+			return ErrLockRouteRefreshed
+		}
+		return err
+	}
+	if err == nil || txn.lockHolders[bind.Group].tableBindIntents[bind.Table].phase == bindSuperseded {
+		txn.markBindChangedLocked(s.logger)
+		return ErrLockTableBindChanged
+	}
+	// No replacement was observed. Preserve any shared or dependent intent.
+	txn.setBindPhaseLocked(bind, bindIdle)
+	return err
 }
 
 // A NewBind response rejects the request before admission. Only retire a

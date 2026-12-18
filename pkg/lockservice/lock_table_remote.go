@@ -515,10 +515,7 @@ func (l *remoteLockTable) lock(
 		return
 	}
 
-	// Retire an unsubmitted first intent before publishing a refreshed
-	// bind. Otherwise our own refresh fences the transaction as if the old
-	// owner might have granted this lock.
-	released := first && !submitted && opts.firstRemoteBind.releaseUnsentBind(txn, l.bind)
+	unsent := first && !submitted && txn.privateBindIntentLocked(l.bind)
 
 	// Transport failures after submission are indeterminate. Keep one unconfirmed witness for
 	// cleanup; remote unlock releases the owner's complete table ownership by
@@ -526,7 +523,7 @@ func (l *remoteLockTable) lock(
 	// an ambiguous failed Lock cannot invent holder edges.
 	// ErrNotSupported is an application response proving that the owner published
 	// no ownership.
-	if !released && !moerr.IsMoErrCode(err, moerr.ErrNotSupported) {
+	if !unsent && !moerr.IsMoErrCode(err, moerr.ErrNotSupported) {
 		txn.markRemoteUnlockRequiredLocked(l.bind.Group, l.bind.Table)
 		if trackingErr := txn.ensureRemoteLockTableTracked(
 			l.bind.Group,
@@ -558,25 +555,30 @@ func (l *remoteLockTable) lock(
 		cb(pb.Result{}, err)
 		return
 	}
-	// Refresh the route outside txn's mutex, then recheck the generation.
+	// Keep the intent and heartbeat reference through the unlocked lookup.
+	// Otherwise a concurrent grant on another table can escape the fence.
+	if unsent {
+		txn.setBindPhaseLocked(l.bind, bindRefreshing)
+	}
 	txn.Unlock()
 	err = l.handleErrorWithContext(ctx, err, true)
+	if unsent {
+		opts.firstRemoteBind.bindChangeMu.RLock()
+	}
 	txn.Lock()
-	if txnGeneration != txn.generation ||
-		!bytes.Equal(req.Lock.TxnID, txn.txnID) {
-		cb(pb.Result{}, ErrTxnNotFound)
-		return
-	}
-	if txn.bindChanged {
-		cb(pb.Result{}, ErrLockTableBindChanged)
-		return
-	}
-	if err == nil {
-		// A refreshed route is not a lock grant. Retry through normal admission.
-		err = ErrLockTableBindChanged
-		if released {
-			err = ErrLockRouteRefreshed
+	sameTxn := txnGeneration == txn.generation && bytes.Equal(req.Lock.TxnID, txn.txnID)
+	if unsent {
+		s := opts.firstRemoteBind
+		if sameTxn && !txn.bindChanged {
+			err = s.finishUnsentRefreshLocked(txn, l.bind, err)
 		}
+		s.bindChangeMu.RUnlock()
+	}
+	if !sameTxn {
+		err = ErrTxnNotFound
+	} else if txn.bindChanged || err == nil {
+		// A refreshed route is not a lock grant.
+		err = ErrLockTableBindChanged
 	}
 	cb(pb.Result{}, err)
 }

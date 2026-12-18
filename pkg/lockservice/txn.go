@@ -62,6 +62,7 @@ type bindRPCPhase uint8
 const (
 	bindIdle bindRPCPhase = iota
 	bindDiscovering
+	bindRefreshing // unsent, awaiting the allocator lookup, never dispatchable
 	bindSuperseded
 	bindAwaitingReply
 )
@@ -1407,6 +1408,17 @@ func (txn *activeTxn) markDeadlockLocked(
 	}
 }
 
+// Only this request's private intent can be retired. Called under txn's mutex.
+func (txn *activeTxn) privateBindIntentLocked(bind pb.LockTable) bool {
+	h := txn.lockHolders[bind.Group]
+	intent, ok := h.tableBindIntents[bind.Table]
+	if !ok || makeRemoteBindKey(intent.LockTable) != makeRemoteBindKey(bind) || intent.shared || txn.closing.Load() {
+		return false
+	}
+	_, held := h.tableBinds[bind.Table]
+	return !held && !txn.isRemoteUnlockRequiredLocked(bind.Group, bind.Table)
+}
+
 // The first ordinary RPC can defer a restart fence until its outcome is
 // known. A redirect stays pending through the allocator refresh.
 func (txn *activeTxn) setBindPhaseLocked(bind pb.LockTable, phase bindRPCPhase) {
@@ -1511,9 +1523,10 @@ func (txn *activeTxn) fenceByBindChangedLocked(bind pb.LockTable, logger *log.MO
 		intent.AllocatorID == bind.AllocatorID && !txn.isRemoteUnlockRequiredLocked(bind.Group, bind.Table) {
 		oldTS, oldID := parseServiceID(intent.ServiceID)
 		newTS, newID := parseServiceID(bind.ServiceID)
-		// Stop before transport dispatch, even if discovery returns the
-		// old address. Recheck dependencies when the caller retires the intent.
-		if intent.phase == bindDiscovering && oldTS > 0 && newTS > 0 &&
+		// An unsent intent stays visible through discovery and TN refresh.
+		// Publication and final retirement both check other owner dependencies.
+		if (intent.phase == bindDiscovering || intent.phase == bindRefreshing) &&
+			oldTS > 0 && newTS > 0 &&
 			(oldID != newID || newTS > oldTS) &&
 			!txn.hasStaleOwnerDependencyLocked(intent.LockTable, 0) {
 			txn.setBindPhaseLocked(intent.LockTable, bindSuperseded)
