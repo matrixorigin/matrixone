@@ -112,3 +112,31 @@ func TestExactScanStringInAdmission(t *testing.T) {
 	values[0][0] = 'b'
 	require.True(t, f.predicates[0].members.contains([]byte("a")), "the filter owns its members")
 }
+
+// TestExactStringSetLengths: a short list (compared member by member) and a
+// long one (a map) agree with a reference on hits, misses, duplicates and
+// CHAR's trailing spaces.
+func TestExactStringSetLengths(t *testing.T) {
+	for _, members := range []int{1, 2, exactStringShortMembers, exactStringShortMembers + 1, 40} {
+		for _, padSpace := range []bool{false, true} {
+			t.Run(fmt.Sprintf("members=%d/pad=%t", members, padSpace), func(t *testing.T) {
+				var values [][]byte
+				want := map[string]bool{}
+				for i := range members {
+					value := fmt.Sprintf("m%02d", i)
+					values = append(values, []byte(value))
+					want[value] = true
+				}
+				values = append(values, []byte("m00")) // a duplicate
+				set := newExactStringSet(values, padSpace)
+				require.Equal(t, len(values) <= exactStringShortMembers, set.keys == nil, "short lists skip the map")
+				for i := range members + 3 {
+					probe := fmt.Sprintf("m%02d", i)
+					require.Equal(t, want[probe], set.contains([]byte(probe)), probe)
+					require.Equal(t, want[probe] && padSpace, set.contains([]byte(probe+"  ")), probe+" with trailing spaces")
+				}
+				require.False(t, set.contains(nil))
+			})
+		}
+	}
+}

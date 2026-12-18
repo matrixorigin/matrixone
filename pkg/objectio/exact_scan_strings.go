@@ -17,19 +17,36 @@ package objectio
 import (
 	"bytes"
 	"math/bits"
+	"slices"
 
+	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 )
 
 // exactStringSet is the member set of an ExactScanIn predicate. It owns its
-// keys; padSpace removes trailing spaces from members and probes alike.
+// keys; padSpace removes trailing spaces from members and probes alike. A
+// short list is compared member by member, which is cheaper than hashing
+// every probe; a longer one is a map.
 type exactStringSet struct {
+	short    []string
 	keys     map[string]struct{}
 	padSpace bool
 }
 
+// exactStringShortMembers is the longest list compared member by member.
+const exactStringShortMembers = 8
+
 func newExactStringSet(values [][]byte, padSpace bool) *exactStringSet {
-	set := &exactStringSet{keys: make(map[string]struct{}, len(values)), padSpace: padSpace}
+	set := &exactStringSet{padSpace: padSpace}
+	if len(values) <= exactStringShortMembers {
+		for _, value := range values {
+			if key := string(set.key(value)); !slices.Contains(set.short, key) {
+				set.short = append(set.short, key)
+			}
+		}
+		return set
+	}
+	set.keys = make(map[string]struct{}, len(values))
 	for _, value := range values {
 		set.keys[string(set.key(value))] = struct{}{}
 	}
@@ -44,7 +61,16 @@ func (s *exactStringSet) key(value []byte) []byte {
 }
 
 func (s *exactStringSet) contains(value []byte) bool {
-	_, ok := s.keys[string(s.key(value))]
+	key := s.key(value)
+	if s.keys == nil {
+		for _, member := range s.short {
+			if member == string(key) {
+				return true
+			}
+		}
+		return false
+	}
+	_, ok := s.keys[string(key)]
 	return ok
 }
 
@@ -65,7 +91,9 @@ func andExactStringIn(v *vector.Vector, set *exactStringSet, words []uint64, n i
 	if v.IsDict() {
 		var dict vector.Vector
 		v.DictEntries(&dict)
-		entries, area := vector.MustVarlenaRawData(&dict)
+		// Read the entries as the fixed-width dictionary path does, so the
+		// view stays on the stack.
+		entries, area := vector.MustFixedColNoTypeCheck[types.Varlena](&dict), dict.GetArea()
 		var pass [256]bool // the NULL code stays false
 		for c := range entries {
 			pass[c] = set.contains(entries[c].GetByteSlice(area))
