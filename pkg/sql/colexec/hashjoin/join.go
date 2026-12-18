@@ -448,6 +448,14 @@ func (hashJoin *HashJoin) Call(proc *process.Process) (vm.CallResult, error) {
 			return result, nil
 
 		default:
+			// A local shuffle probe has consumed the last result, including
+			// unmatched build rows. Do not pin the build through a blocking
+			// parent (partition, sort or aggregation) until pipeline Reset.
+			if hashJoin.IsShuffle && hashJoin.NumCPU <= 1 && ctr.spillEngine == nil && !hashJoin.IsAsof() && ctr.mp != nil {
+				ctr.rightMatchedIter = nil
+				ctr.freeRightRowsMatched(proc)
+				ctr.cleanHashMap()
+			}
 			result.Batch = nil
 			result.Status = vm.ExecStop
 			return result, nil
@@ -589,7 +597,7 @@ func (hashJoin *HashJoin) build(analyzer process.Analyzer, proc *process.Process
 				ctr.cleanEqCondExecutors()
 				return engineErr
 			}
-			engine.InitFromSpilledFiles(payload.Files)
+			engine.InitFromSpillPayload(&payload, hashJoin.CanPruneSpillMisses())
 			ctr.spillEngine = engine
 			if err := engine.ScatterProbeTable(proc,
 				func() (*batch.Batch, error) {
