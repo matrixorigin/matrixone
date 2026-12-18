@@ -626,6 +626,38 @@ func TestBuildSQLJSONPlanWithRealPlannerSelectAndJoin(t *testing.T) {
 	selfJoinCTE := run("EXPLAIN FORMAT=JSON WITH c AS (SELECT n_nationkey, n_name FROM nation) SELECT a.n_name, b.n_name FROM c a JOIN c b ON a.n_nationkey = b.n_nationkey")
 	require.Nil(t, selfJoinCTE.QueryBlock.Table)
 	require.Len(t, selfJoinCTE.QueryBlock.NestedLoop, 2)
+
+	// Reversed literal equality still classifies as a primary-key const lookup
+	// while preserving the MatrixOne plan graph.
+	reversedLit := run("EXPLAIN FORMAT=JSON SELECT n_name FROM nation WHERE 1 = n_nationkey")
+	require.NotNil(t, reversedLit.QueryBlock.Table)
+	require.Equal(t, "nation", strings.ToLower(reversedLit.QueryBlock.Table.TableName))
+	require.Equal(t, "PRIMARY", reversedLit.QueryBlock.Table.Key)
+	require.Equal(t, "const", reversedLit.QueryBlock.Table.AccessType)
+	require.Contains(t, reversedLit.QueryBlock.Table.PossibleKeys, "PRIMARY")
+	require.NotEmpty(t, reversedLit.MatrixOne.Steps)
+	require.NotEmpty(t, reversedLit.MatrixOne.Nodes)
+
+	// Row-dependent and volatile filters on the primary key are not point or
+	// range lookups in the planner, so EXPLAIN FORMAT=JSON must report ALL with
+	// no chosen key while keeping the MatrixOne plan graph intact.
+	for _, sql := range []string{
+		"EXPLAIN FORMAT=JSON SELECT n_name FROM nation WHERE n_nationkey = n_regionkey + 1",
+		"EXPLAIN FORMAT=JSON SELECT n_name FROM nation WHERE n_regionkey + 1 = n_nationkey",
+		"EXPLAIN FORMAT=JSON SELECT n_name FROM nation WHERE n_nationkey > n_regionkey + 1",
+		"EXPLAIN FORMAT=JSON SELECT n_name FROM nation WHERE n_nationkey IN (1, n_regionkey + 1)",
+		"EXPLAIN FORMAT=JSON SELECT n_name FROM nation WHERE n_nationkey = CAST(RAND() AS INT)",
+	} {
+		decoded := run(sql)
+		require.NotNil(t, decoded.QueryBlock.Table, sql)
+		require.Equal(t, "nation", strings.ToLower(decoded.QueryBlock.Table.TableName), sql)
+		require.Empty(t, decoded.QueryBlock.Table.Key, sql)
+		require.Equal(t, "ALL", decoded.QueryBlock.Table.AccessType, sql)
+		require.Empty(t, decoded.QueryBlock.Table.PossibleKeys, sql)
+		require.NotEmpty(t, decoded.QueryBlock.Table.AttachedCondition, sql)
+		require.NotEmpty(t, decoded.MatrixOne.Steps, sql)
+		require.NotEmpty(t, decoded.MatrixOne.Nodes, sql)
+	}
 }
 
 func sqlJSONTestCol(relPos, colPos int32, name string) *plan.Expr {
@@ -1142,8 +1174,29 @@ func TestSQLJSONInspectIndexKeyExpr(t *testing.T) {
 	check(sqlJSONTestNamedFunc("prefix_eq", keyCol(), lit), info(false, "a"), predEq, false)
 	check(sqlJSONTestNamedFunc("prefix_eq", other(), lit), info(true, "a"), predNone, false)
 	check(sqlJSONTestNamedFunc("between", keyCol(), lit, lit), info(false, "a"), predRange, false)
+	check(sqlJSONTestNamedFunc("in_range", keyCol(), lit, lit, lit), info(false, "a"), predRange, false)
 	check(sqlJSONTestNamedFunc(">=", lit, keyCol()), info(false, "a"), predRange, false)
 	check(sqlJSONTestNamedFunc("like", keyCol(), lit), info(false, "a"), predNone, false)
+
+	// Row-dependent expressions on the opposite side of an index key filter are
+	// not runtime constants and must not be classified as const/ref/range.
+	rowDep := &plan.Expr{
+		Typ: plan.Type{Id: int32(types.T_int64)},
+		Expr: &plan.Expr_F{F: &plan.Function{
+			Func: &plan.ObjectRef{Obj: function.EncodeOverloadID(function.PLUS, 0), ObjName: "+"},
+			Args: []*plan.Expr{other(), lit},
+		}},
+	}
+	rowDepSerial := sqlJSONTestNamedFunc("serial", lit, other())
+	check(sqlJSONTestNamedFunc("=", keyCol(), rowDep), info(true, "a"), predNone, false)
+	check(sqlJSONTestNamedFunc("=", rowDep, keyCol()), info(true, "a"), predNone, false)
+	check(sqlJSONTestNamedFunc("=", keyCol(), other()), info(true, "a"), predNone, false)
+	check(sqlJSONTestNamedFunc("prefix_eq", keyCol(), rowDepSerial), info(true, "a", "b"), predNone, false)
+	check(sqlJSONTestNamedFunc("in", keyCol(), &plan.Expr{Expr: &plan.Expr_List{List: &plan.ExprList{List: []*plan.Expr{lit, rowDep}}}}), info(false, "a"), predNone, false)
+	check(sqlJSONTestNamedFunc("between", keyCol(), lit, rowDep), info(false, "a"), predNone, false)
+	check(sqlJSONTestNamedFunc("in_range", keyCol(), lit, rowDep, lit), info(false, "a"), predNone, false)
+	check(sqlJSONTestNamedFunc(">=", keyCol(), rowDep), info(false, "a"), predNone, false)
+	check(sqlJSONTestNamedFunc("<=", rowDep, keyCol()), info(false, "a"), predNone, false)
 }
 
 func TestSQLJSONIsIndexKeyColExpr(t *testing.T) {
@@ -1265,6 +1318,43 @@ func TestSQLJSONCollectExprColumnPredicates(t *testing.T) {
 	}, out)
 
 	require.Empty(t, singleSideScanCol(scan, lit, lit))
+	require.Empty(t, singleSideScanCol(scan, nil, lit))
+	require.Empty(t, singleSideScanCol(scan, lit, nil))
+	require.False(t, allRuntimeConstants(nil))
+
+	rowDep := &plan.Expr{
+		Typ: plan.Type{Id: int32(types.T_int64)},
+		Expr: &plan.Expr_F{F: &plan.Function{
+			Func: &plan.ObjectRef{Obj: function.EncodeOverloadID(function.PLUS, 0), ObjName: "+"},
+			Args: []*plan.Expr{sqlJSONTestCol(0, 1, "t.b"), lit},
+		}},
+	}
+	volatile := &plan.Expr{
+		Typ: plan.Type{Id: int32(types.T_float64)},
+		Expr: &plan.Expr_F{F: &plan.Function{
+			Func: &plan.ObjectRef{Obj: function.EncodeOverloadID(function.RANDOM, 0), ObjName: "rand"},
+		}},
+	}
+	rowDepOut := make(map[string]sqlJSONPredicateKind)
+	collectScanColumnPredicates(scan, []*plan.Expr{
+		sqlJSONTestNamedFunc("=", sqlJSONTestCol(0, 0, "t.a"), rowDep),
+		sqlJSONTestNamedFunc("=", rowDep, sqlJSONTestCol(0, 0, "t.a")),
+		sqlJSONTestNamedFunc("=", sqlJSONTestCol(0, 0, "t.a"), volatile),
+		sqlJSONTestNamedFunc(">", sqlJSONTestCol(0, 0, "t.a"), rowDep),
+		sqlJSONTestNamedFunc("<", rowDep, sqlJSONTestCol(0, 0, "t.a")),
+		sqlJSONTestNamedFunc("prefix_eq", sqlJSONTestCol(0, 0, "t.a"), rowDep),
+		sqlJSONTestNamedFunc("in", sqlJSONTestCol(0, 0, "t.a"), &plan.Expr{Expr: &plan.Expr_List{List: &plan.ExprList{List: []*plan.Expr{lit, rowDep}}}}),
+		sqlJSONTestNamedFunc("between", sqlJSONTestCol(0, 0, "t.a"), lit, rowDep),
+		sqlJSONTestNamedFunc("in_range", sqlJSONTestCol(0, 0, "t.a"), lit, rowDep, lit),
+	}, rowDepOut)
+	require.Empty(t, rowDepOut)
+
+	inRangeOut := make(map[string]sqlJSONPredicateKind)
+	collectScanColumnPredicates(scan, []*plan.Expr{
+		sqlJSONTestNamedFunc("in_range", sqlJSONTestCol(0, 0, "t.a"), lit, lit, lit),
+	}, inRangeOut)
+	require.Equal(t, map[string]sqlJSONPredicateKind{"a": predRange}, inRangeOut)
+
 	require.Empty(t, resolveScanColName(scan, nil))
 	require.Equal(t, "c", resolveScanColName(scan, &plan.ColRef{ColPos: 2, Name: " db.t.c "}))
 	require.Equal(t, "plain", resolveScanColName(nil, &plan.ColRef{ColPos: 0, Name: "plain"}))
