@@ -6626,6 +6626,7 @@ func (c *Compile) compileMinusAndIntersect(node *plan.Node, left []*Scope, right
 			merge0.WithPartial(0, 1)
 			merge1 := merge.NewArgument().WithPartial(1, 2)
 			arg := intersect.NewArgument()
+			arg.SharedProbe = len(rs) > 1
 			arg.KeyExprs = node.PhysicalEqualityKeyList
 			arg.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 			rs[i].setRootOperator(arg)
@@ -7095,6 +7096,9 @@ func (c *Compile) compileLocalShuffleJoinWithBuildLeft(
 
 	for i := range probeScopes {
 		buildOp := constructShuffleHashBuild(node, probeScopes[i].RootOp, c.proc)
+		if join, ok := probeScopes[i].RootOp.(*hashjoin.HashJoin); ok {
+			buildOp.LocalSpillKeyFilter = join.CanPruneSpillMisses()
+		}
 		buildOp.SetAnalyzeControl(c.anal.curNodeIdx, firstFlag)
 		buildScopes[i].setRootOperator(buildOp)
 	}
@@ -9339,6 +9343,30 @@ func (c *Compile) compileDelete(node *plan.Node, ss []*Scope) ([]*Scope, error) 
 	}
 }
 
+func (c *Compile) recordPrePipelineTableLock(tbl *plan.LockTarget) {
+	if existing, ok := c.lockTables[tbl.TableId]; ok && existing.Mode == lock.LockMode_Exclusive {
+		return
+	}
+	c.lockTables[tbl.TableId] = tbl
+}
+
+func (c *Compile) prePipelineTableLockCovers(tbl *plan.LockTarget) bool {
+	existing, ok := c.lockTables[tbl.TableId]
+	if !ok {
+		return false
+	}
+	return existing.Mode == lock.LockMode_Exclusive || tbl.Mode == lock.LockMode_Shared
+}
+
+func (c *Compile) hasSharedPrePipelineTableLock() bool {
+	for _, tbl := range c.lockTables {
+		if tbl != nil && tbl.Mode == lock.LockMode_Shared {
+			return true
+		}
+	}
+	return false
+}
+
 func (c *Compile) compileLock(node *plan.Node, ss []*Scope) ([]*Scope, error) {
 	// Build the physical lock pipeline before any Scope.Run, RemoteRun, or
 	// MergeRun can start a source. Waiting until LockOp.Prepare is too late for
@@ -9354,7 +9382,23 @@ func (c *Compile) compileLock(node *plan.Node, ss []*Scope) ([]*Scope, error) {
 
 	lockRows := make([]*plan.LockTarget, 0, len(node.LockTargets))
 	coordinatorLock := false
-	localizeLockPlan := c.loadUniqueIndexPromotion != nil || c.prePipelineLockTableID != 0
+	hasSharedTableLock := false
+	for _, target := range node.LockTargets {
+		if target != nil && target.Mode == lock.LockMode_Shared && (target.LockTable || target.LockTableAtTheEnd) {
+			hasSharedTableLock = true
+			break
+		}
+	}
+	// FK-action plans and shared table-lock nodes must not mutate canonical
+	// LockTargets in place: an ordinary RC retry constructs a fresh Compile
+	// with an empty lockTables map and recompiles the same logical plan, so
+	// stripping table locks during attempt 1 would drop any unacquired table
+	// lock after a conflict retry.
+	localizeLockPlan := c.loadUniqueIndexPromotion != nil ||
+		c.prePipelineLockTableID != 0 ||
+		c.pn.GetQuery().GetHasForeignKeyAction() ||
+		hasSharedTableLock ||
+		c.hasSharedPrePipelineTableLock()
 	promotedNewTable := false
 	filterPromotedRows := false
 	if state := c.loadUniqueIndexPromotion; state != nil &&
@@ -9382,7 +9426,7 @@ func (c *Compile) compileLock(node *plan.Node, ss []*Scope) ([]*Scope, error) {
 			tableTarget := *canonicalTarget
 			tableTarget.LockTable = true
 			tableTarget.LockTableAtTheEnd = false
-			c.lockTables[tableTarget.TableId] = &tableTarget
+			c.recordPrePipelineTableLock(&tableTarget)
 			promotedNewTable = true
 			continue
 		}
@@ -9395,9 +9439,9 @@ func (c *Compile) compileLock(node *plan.Node, ss []*Scope) ([]*Scope, error) {
 			tbl = &localTarget
 		}
 		if c.shouldPrePipelineLockTable(tbl) {
-			c.lockTables[tbl.TableId] = tbl
+			c.recordPrePipelineTableLock(tbl)
 		} else {
-			if _, ok := c.lockTables[tbl.TableId]; !ok {
+			if !c.prePipelineTableLockCovers(tbl) {
 				lockRows = append(lockRows, tbl)
 			}
 		}

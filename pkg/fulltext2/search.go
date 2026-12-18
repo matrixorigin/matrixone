@@ -340,6 +340,10 @@ func exactPhraseSlots(slots []phraseSlot) bool {
 	return len(slots) > 0
 }
 
+func isLonePrefixPhrase(slots []phraseSlot) bool {
+	return len(slots) == 1 && slots[0].star
+}
+
 // phraseDocCursor walks one exact or prefix slot in ascending document order.
 type phraseDocCursor interface {
 	currentDoc() int64
@@ -774,11 +778,15 @@ func (t *phraseTopK) results(segments []*Segment, n int64, score func(idf2, fact
 		return nil
 	}
 	idf2 := idfSquared(n, t.df)
+	return t.resultsForFactors(segments, func(factor float64) float32 { return score(idf2, factor) })
+}
+
+func (t *phraseTopK) resultsForFactors(segments []*Segment, score func(float64) float32) []Result {
 	results := make([]Result, len(t.hits))
 	for i := len(results) - 1; i >= 0; i-- {
 		hit := popPhrase(&t.hits)
 		seg := segments[hit.si]
-		results[i] = Result{Pk: seg.pk(hit.ord), Score: score(idf2, hit.rawFactor), Include: seg.decodeInclude(hit.ord)}
+		results[i] = Result{Pk: seg.pk(hit.ord), Score: score(hit.rawFactor), Include: seg.decodeInclude(hit.ord)}
 	}
 	return results
 }
