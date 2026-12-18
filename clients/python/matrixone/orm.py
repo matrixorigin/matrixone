@@ -41,7 +41,7 @@ from ._query_compilation import (
 )
 from ._sql_literals import sql_identifier, sql_literal, substitute_parameters
 from copy import copy
-from typing import Any, Dict, List, Optional, TypeVar
+from typing import Any, Dict, Iterable, List, Optional, TypeVar
 
 # SQLAlchemy compatibility import
 try:
@@ -637,10 +637,11 @@ class Query:
         self._insert_values.append(kwargs)
         return self
 
-    def bulk_insert(self, values_list: List[Dict[str, Any]]) -> "Query":
-        """Bulk insert multiple records"""
+    def bulk_insert(self, values_list: Iterable[Dict[str, Any]]) -> "Query":
+        """Queue a shallow copy of each row only after the entire batch is read."""
+        rows = [{**row} for row in values_list]
         self._query_type = "INSERT"
-        self._insert_values.extend(values_list)
+        self._insert_values.extend(rows)
         return self
 
     def _build_insert_sql(self) -> tuple[str, List[Any]]:
