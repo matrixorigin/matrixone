@@ -32,6 +32,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex"
 	veccache "github.com/matrixorigin/matrixone/pkg/vectorindex/cache"
+	cuvscdc "github.com/matrixorigin/matrixone/pkg/vectorindex/cuvs"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/sqlexec"
 	"github.com/stretchr/testify/require"
 )
@@ -66,6 +67,80 @@ func TestFulltext2SearchNewAndUnloaded(t *testing.T) {
 
 	// SearchFloat32 is unsupported.
 	require.ErrorContains(t, s.SearchFloat32(proc, nil, vectorindex.RuntimeConfig{}, nil, nil), "not supported")
+}
+
+func TestFulltext2CacheDistinguishesEmptyGenerations(t *testing.T) {
+	b := NewBuilder("tail", int32(types.T_int64))
+	feed(t, b, int64(42), "apple")
+	seg, err := b.Finish()
+	require.NoError(t, err)
+	frame, err := FrameSegment(seg)
+	require.NoError(t, err)
+	for _, into := range []bool{false, true} {
+		t.Run(map[bool]string{false: "Search", true: "SearchInto"}[into], func(t *testing.T) {
+			sp, mp := mockSqlProc(t)
+			cfg := testStorageCfg()
+			c := veccache.NewVectorIndexCache()
+			t.Cleanup(c.Destroy)
+			var chunks []TailChunk
+			var tailReads int
+			swapRunSql(t, func(_ *sqlexec.SqlProcess, sql string) (executor.Result, error) {
+				var result *batch.Batch
+				switch {
+				case strings.Contains(sql, "MIN(chunk_id)"):
+					if len(chunks) == 0 {
+						result = tailBoundsBatch(mp, -1, -1)
+					} else {
+						result = tailBoundsBatch(mp, chunks[0].ChunkId, chunks[len(chunks)-1].ChunkId)
+					}
+				case strings.Contains(sql, "MAX(timestamp)"), strings.Contains(sql, "LENGTH("):
+					result = int64Batch(mp, 0)
+				case strings.Contains(sql, vectorindex.CdcTailId):
+					tailReads++
+					result = tailChunkBatch(mp, chunks)
+				default:
+					return executor.Result{}, nil // no base segments
+				}
+				return executor.Result{Mp: mp, Batches: []*batch.Batch{result}}, nil
+			})
+			search := func(term string, hits int) {
+				q := Fulltext2Query{Pattern: []byte(term), Algo: BM25}
+				rt := vectorindex.RuntimeConfig{Limit: 1}
+				handle := NewFulltext2Search(cfg)
+				if into {
+					var out vectorindex.SearchOutput
+					require.NoError(t, c.SearchInto(sp, cfg.IndexTable, handle, q, rt, &out))
+					require.Equal(t, hits, out.Keys.N)
+					require.Len(t, out.Dists, hits)
+					return
+				}
+				keys, scores, err := c.Search(sp, cfg.IndexTable, handle, q, rt)
+				require.NoError(t, err)
+				require.Len(t, keys, hits)
+				require.Len(t, scores, hits)
+			}
+			search("apple", 0)
+			_, cached := c.IndexMap.Load(cfg.IndexTable)
+			require.False(t, cached, "storage with no physical rows must reload on the next search")
+
+			chunks = []TailChunk{{ChunkId: 3, Data: cuvscdc.FrameCdcChunk(nil, nil, 0, 0, 0)}}
+			search("apple", 0)
+			marker, cached := c.IndexMap.Load(cfg.IndexTable)
+			require.True(t, cached, "a persisted marker is a durable generation")
+			require.Equal(t, 2, tailReads, "the next search loaded the new generation")
+			require.Equal(t, int64(3), marker.(*veccache.VectorIndexSearch).Algo.(*Fulltext2Search).loadedTail)
+
+			c.Remove(cfg.IndexTable) // the existing local CDC invalidation path
+			chunks = append(chunks, splitFrameChunks(4, frame)...)
+			search("banana", 0)
+			populated, cached := c.IndexMap.Load(cfg.IndexTable)
+			require.True(t, cached, "a normal zero-hit query must keep its generation")
+			search("apple", 1)
+			warm, _ := c.IndexMap.Load(cfg.IndexTable)
+			require.Same(t, populated, warm)
+			require.Equal(t, 3, tailReads, "the hit used the same warm generation")
+		})
+	}
 }
 
 func TestFulltext2SearchLoadFailurePreservesOtherGeneration(t *testing.T) {

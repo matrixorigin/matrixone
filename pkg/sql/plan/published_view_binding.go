@@ -199,6 +199,15 @@ func publishedViewBindingIdentity(ref *ObjectRef, def *TableDef, alias, db, name
 			def.TableType == catalog.SystemViewRel && def.GetViewSql().GetView() != "")
 }
 
+func (builder *QueryBuilder) subscriptionMetaForBinding(schema string, snapshot *Snapshot) (*SubscriptionMeta, error) {
+	if resolver, ok := builder.compCtx.(interface {
+		GetPublishedViewBindingSubscriptionMeta(string, *Snapshot) (*SubscriptionMeta, error)
+	}); builder.publishedViews != nil && ok {
+		return resolver.GetPublishedViewBindingSubscriptionMeta(schema, snapshot)
+	}
+	return builder.compCtx.GetSubscriptionMeta(schema, snapshot)
+}
+
 func (builder *QueryBuilder) bindPublishedViewEntry(ctx *BindContext, meta *SubscriptionMeta, schema, name string, ref *ObjectRef, def *TableDef) (node int32, handled bool, err error) {
 	if builder.publishedViews == nil || len(ctx.viewChain) != 0 || ctx.snapshot != nil || builder.isForUpdate || meta == nil || ref == nil || ref.PubInfo == nil ||
 		!publishedViewBindingIdentity(ref, def, schema, ref.SchemaName, name) {

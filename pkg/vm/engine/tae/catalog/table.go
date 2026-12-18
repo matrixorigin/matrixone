@@ -936,6 +936,8 @@ func (entry *TableEntry) AlterTable(ctx context.Context, txn txnif.TxnReader, re
 			DefaultCharset:         newSchema.Extra.DefaultCharset,
 			EnumUnsupportedDefault: clonedExtra.EnumUnsupportedDefault,
 			Checks:                 clonedExtra.Checks,
+			RestoreSourceLogicalId: clonedExtra.RestoreSourceLogicalId,
+			CopyColumnOrigins:      clonedExtra.CopyColumnOrigins,
 		}
 
 	}

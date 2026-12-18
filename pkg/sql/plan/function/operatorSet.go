@@ -169,7 +169,7 @@ func requireDecimalReturn(source []types.Type) bool {
 			hasDecimal = true
 			continue
 		}
-		if source[i].IsIntOrUint() {
+		if source[i].Oid == types.T_any || source[i].IsIntOrUint() {
 			continue
 		}
 		return false
@@ -310,15 +310,15 @@ func caseCheck(_ []overload, inputs []types.Type) checkResult {
 				continue
 			}
 			if cost < minCost {
-				retType = rett.ToType()
-				if retType.Oid.IsDecimal() {
-					if !setSafeDecimalWidthAndScaleFromSource(&retType, source) {
+				candidate := rett.ToType()
+				if candidate.Oid.IsDecimal() {
+					if !setSafeDecimalWidthAndScaleFromSource(&candidate, source) {
 						continue
 					}
-				} else if retType.Oid.IsMySQLString() {
-					setMaxWidthFromSource(&retType, source)
+				} else if candidate.Oid.IsMySQLString() {
+					setMaxWidthFromSource(&candidate, source)
 				}
-				minCost = cost
+				retType, minCost = candidate, cost
 			}
 		}
 		if minCost == math.MaxInt32 {
@@ -636,15 +636,15 @@ func iffCheck(_ []overload, inputs []types.Type) checkResult {
 				continue
 			}
 			if cost < minCost {
-				retType = rett.ToType()
-				if retType.Oid.IsDecimal() {
-					if !setSafeDecimalWidthAndScaleFromSource(&retType, source) {
+				candidate := rett.ToType()
+				if candidate.Oid.IsDecimal() {
+					if !setSafeDecimalWidthAndScaleFromSource(&candidate, source) {
 						continue
 					}
-				} else if retType.Oid.IsMySQLString() {
-					setMaxWidthFromSource(&retType, source)
+				} else if candidate.Oid.IsMySQLString() {
+					setMaxWidthFromSource(&candidate, source)
 				}
-				minCost = cost
+				retType, minCost = candidate, cost
 			}
 		}
 
