@@ -16,10 +16,12 @@ package plan
 
 import (
 	"context"
+	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
 
 // use for on duplicate key update clause:  eg: insert into t1 values(1,1),(2,2) on duplicate key update a = a + abs(b), b = values(b)-2
@@ -88,4 +90,27 @@ func (b *UpdateBinder) BindSubquery(astExpr *tree.Subquery, isRoot bool) (*plan.
 
 func (b *UpdateBinder) BindTimeWindowFunc(funcName string, astExpr *tree.FuncExpr, depth int32, isRoot bool) (*plan.Expr, error) {
 	return nil, moerr.NewInvalidInputf(b.GetContext(), "cannot bind time window functions '%s'", funcName)
+}
+
+func (b *UpdateBinder) BindDefaultFunc(astExpr *tree.UnresolvedName, depth int32) (*plan.Expr, error) {
+	if b.cols != nil {
+		if astExpr.NumParts > 1 {
+			if b.ctx != nil {
+				return b.baseBinder.BindDefaultFunc(astExpr, depth)
+			}
+			return nil, moerr.NewBadFieldError(b.GetContext(), qualifiedInsertColumnName(astExpr), "field list")
+		}
+		col := astExpr.ColName()
+		for _, c := range b.cols {
+			if c != nil && !c.Hidden && strings.EqualFold(c.Name, col) {
+				var proc *process.Process
+				if b.builder != nil && b.builder.compCtx != nil {
+					proc = b.builder.compCtx.GetProcess()
+				}
+				return resolveColumnDefaultFuncExpr(b.GetContext(), c, astExpr.ColNameOrigin(), "", proc, false, "", "")
+			}
+		}
+		return nil, moerr.NewBadFieldError(b.GetContext(), astExpr.ColNameOrigin(), "field list")
+	}
+	return b.baseBinder.BindDefaultFunc(astExpr, depth)
 }

@@ -1890,8 +1890,31 @@ type DefaultVal struct {
 func (node *DefaultVal) Format(ctx *FmtCtx) {
 	ctx.WriteString("default")
 	if node.Expr != nil {
-		node.Expr.Format(ctx)
+		ctx.WriteByte('(')
+		if !ctx.quoteIdentifier && defaultValNeedsQuotedIdentifier(ctx, node.Expr) {
+			quoted := ctx.quoteIdentifier
+			ctx.quoteIdentifier = true
+			node.Expr.Format(ctx)
+			ctx.quoteIdentifier = quoted
+		} else {
+			node.Expr.Format(ctx)
+		}
+		ctx.WriteByte(')')
 	}
+}
+
+func defaultValNeedsQuotedIdentifier(ctx *FmtCtx, expr Expr) bool {
+	u, ok := expr.(*UnresolvedName)
+	if !ok {
+		return false
+	}
+	for i := 0; i < u.NumParts; i++ {
+		part := u.CStrParts[i].Origin()
+		if !isPlainValueName(part) || isRegisteredKeyword(ctx.dialectType, part) {
+			return true
+		}
+	}
+	return false
 }
 
 // Accept implements NodeChecker interface
@@ -1901,11 +1924,13 @@ func (node *DefaultVal) Accept(v Visitor) (Expr, bool) {
 		return v.Exit(newNode)
 	}
 	node = newNode.(*DefaultVal)
-	tmpNode, ok := node.Expr.Accept(v)
-	if !ok {
-		return node, false
+	if node.Expr != nil {
+		tmpNode, ok := node.Expr.Accept(v)
+		if !ok {
+			return node, false
+		}
+		node.Expr = tmpNode
 	}
-	node.Expr = tmpNode
 	return v.Exit(node)
 }
 
@@ -1913,6 +1938,12 @@ func NewDefaultVal(e Expr) *DefaultVal {
 	return &DefaultVal{
 		Expr: e,
 	}
+}
+
+// IsBareDefaultVal reports whether expr is a bare DEFAULT keyword (without a column argument).
+func IsBareDefaultVal(expr Expr) bool {
+	d, ok := expr.(*DefaultVal)
+	return ok && d.Expr == nil
 }
 
 type UpdateVal struct {

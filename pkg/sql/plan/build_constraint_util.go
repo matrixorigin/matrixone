@@ -839,7 +839,7 @@ func initInsertStmt(builder *QueryBuilder, bindCtx *BindContext, stmt *tree.Inse
 				info.idx = info.idx + 1
 				idxs[i] = info.idx
 				if updateExpr, exists := updateCols[col.Name]; exists {
-					if _, ok := updateExpr.(*tree.DefaultVal); ok {
+					if tree.IsBareDefaultVal(updateExpr) {
 						defExpr, err = getDefaultExprForAssignment(builder.GetContext(), col, tableDef.DbName, builder.compCtx.GetProcess(), builder.isInsertIgnore)
 						if err != nil {
 							return false, nil, nil, err
@@ -2151,6 +2151,37 @@ func (builder *QueryBuilder) materializeProjectedSetBitmapAtNode(
 	return GetColExpr(bitmapType, outputTag, pos), true
 }
 
+func bindInsertValueExpr(binder Binder, astExpr tree.Expr, colTyp Type) (*plan.Expr, error) {
+	if defVal, ok := unwrapParenExpr(astExpr).(*tree.DefaultVal); ok && defVal.Expr != nil {
+		if isEnumOrSetPlanType(&colTyp) {
+			switch nb := binder.(type) {
+			case *DefaultBinder:
+				previousTarget := nb.mysqlSpecialTargetType
+				nb.mysqlSpecialTargetType = &colTyp
+				defer func() { nb.mysqlSpecialTargetType = previousTarget }()
+			case *ReplaceValueBinder:
+				previousTarget := nb.mysqlSpecialTargetType
+				nb.mysqlSpecialTargetType = &colTyp
+				defer func() { nb.mysqlSpecialTargetType = previousTarget }()
+			}
+			return binder.BindExpr(astExpr, 0, true)
+		}
+		if isNumericAssignmentTarget(colTyp) {
+			switch nb := binder.(type) {
+			case *DefaultBinder:
+				return nb.bindWithRawMySQLSpecialTypes(func() (*plan.Expr, error) {
+					return nb.BindExpr(astExpr, 0, true)
+				})
+			case *ReplaceValueBinder:
+				return nb.bindWithRawMySQLSpecialTypes(func() (*plan.Expr, error) {
+					return nb.BindExpr(astExpr, 0, true)
+				})
+			}
+		}
+	}
+	return binder.BindExpr(astExpr, 0, true)
+}
+
 func forceCastExprWithName(ctx context.Context, expr *Expr, targetType Type, funcName string) (*Expr, error) {
 	return forceCastExprWithNameAndAssignment(ctx, expr, targetType, funcName, false, false)
 }
@@ -2602,6 +2633,7 @@ func buildValueScan(
 			}
 			binder := NewDefaultBinder(builder.GetContext(), nil, nil, sourceType, nil)
 			binder.builder = builder
+			binder.tableDef = tableDef
 			for _, r := range slt.Rows {
 				// Keep legacy implicit TIMESTAMP NULL semantics consistent with
 				// the main INSERT value-scan path. This must run before the
@@ -2660,13 +2692,13 @@ func buildValueScan(
 					}
 				}
 
-				if _, ok := r[i].(*tree.DefaultVal); ok {
+				if tree.IsBareDefaultVal(r[i]) {
 					defExpr, err = getDefaultExprForAssignment(builder.GetContext(), col, tableDef.DbName, builder.compCtx.GetProcess(), builder.isInsertIgnore)
 					if err != nil {
 						return nil, err
 					}
 				} else {
-					defExpr, err = binder.BindExpr(r[i], 0, true)
+					defExpr, err = bindInsertValueExpr(binder, r[i], col.Typ)
 					if err != nil {
 						return nil, err
 					}

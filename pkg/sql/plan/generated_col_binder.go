@@ -16,10 +16,12 @@ package plan
 
 import (
 	"context"
+	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
 
 // GeneratedColBinder binds expressions for generated columns.
@@ -27,8 +29,12 @@ import (
 // column's own type instead of a single shared type.
 type GeneratedColBinder struct {
 	baseBinder
-	colNames []string
-	colTypes []plan.Type
+	colNames       []string
+	colTypes       []plan.Type
+	colDefs        []*plan.ColDef
+	currentColName string
+	ownerDb        string
+	proc           *process.Process
 	// displayMySQLSpecialTypes binds ENUM/SET column references with the same
 	// SQL-visible label wrapper ordinary query binding produces
 	// (cast_index_to_value / cast_index_to_set_value), unless the surrounding
@@ -131,4 +137,41 @@ func (b *GeneratedColBinder) BindSubquery(astExpr *tree.Subquery, isRoot bool) (
 
 func (b *GeneratedColBinder) BindTimeWindowFunc(funcName string, astExpr *tree.FuncExpr, depth int32, isRoot bool) (*plan.Expr, error) {
 	return nil, moerr.NewInvalidInputf(b.GetContext(), "expression of generated column cannot contain time window function '%s'", funcName)
+}
+
+func (b *GeneratedColBinder) setDefaultFuncContext(colDefs []*plan.ColDef, currentColName string, ownerDb string, proc *process.Process) {
+	b.colDefs = colDefs
+	b.currentColName = currentColName
+	b.ownerDb = ownerDb
+	b.proc = proc
+}
+
+func (b *GeneratedColBinder) BindDefaultFunc(astExpr *tree.UnresolvedName, _ int32) (*plan.Expr, error) {
+	if astExpr.NumParts > 1 {
+		return nil, moerr.NewInvalidInputf(b.GetContext(), "generated column expression cannot use qualified column name '%s'", astExpr.ColNameOrigin())
+	}
+	if len(b.colDefs) == 0 {
+		return nil, moerr.NewInvalidInput(b.GetContext(), "expression of generated column cannot contain DEFAULT function")
+	}
+	colName := astExpr.ColName()
+	if b.currentColName != "" && strings.EqualFold(colName, b.currentColName) {
+		return nil, moerr.NewInvalidInputf(b.GetContext(), "generated column '%s' cannot refer to itself in DEFAULT()", astExpr.ColNameOrigin())
+	}
+	var targetCol *plan.ColDef
+	for _, c := range b.colDefs {
+		if c == nil || c.Hidden {
+			continue
+		}
+		if strings.EqualFold(c.Name, colName) {
+			targetCol = c
+			break
+		}
+	}
+	if targetCol == nil {
+		return nil, moerr.NewBadFieldError(b.GetContext(), astExpr.ColNameOrigin(), "generated column")
+	}
+	if targetCol.GeneratedCol != nil {
+		return nil, moerr.NewInvalidInputf(b.GetContext(), "generated column cannot refer to generated column '%s' in DEFAULT()", astExpr.ColNameOrigin())
+	}
+	return resolveColumnDefaultFuncExpr(b.GetContext(), targetCol, astExpr.ColNameOrigin(), b.ownerDb, b.proc, false, "", "")
 }

@@ -37,6 +37,32 @@ type MySQLParser struct {
 	// parser  yyParserImpl
 }
 
+func init() {
+	tree.RegisterKeywordChecker(dialect.MYSQL, needsBacktickInDefaultExpr)
+}
+
+func needsBacktickInDefaultExpr(ident string) bool {
+	if len(ident) > 1 && ident[0] == '$' && strings.IndexByte(ident[1:], '$') >= 0 {
+		return true
+	}
+	lower := strings.ToLower(ident)
+	if isSQLModeSensitiveFunctionName(lower) {
+		return true
+	}
+	if _, ok := keywords[lower]; !ok {
+		return false
+	}
+	var p MySQLParser
+	stmts, err := p.Parse(context.Background(), "SELECT DEFAULT("+ident+")", 1)
+	if err != nil {
+		return true
+	}
+	for _, stmt := range stmts {
+		stmt.Free()
+	}
+	return len(stmts) != 1
+}
+
 // JSONTablePolicyWarnings returns counts by statement index from the last
 // successful parse. Statements without deprecated clause order have no entry.
 func (p *MySQLParser) JSONTablePolicyWarnings() map[int]uint64 {

@@ -742,11 +742,26 @@ func remapGeneratedColExprsAfterDrop(tableDef *TableDef, dropPos int32) {
 // by any generated column expression. If so, the operation is rejected.
 func checkColumnWithGeneratedDependency(ctx context.Context, tableDef *TableDef, colName string) error {
 	for _, col := range tableDef.Cols {
-		if col.GeneratedCol != nil && col.GeneratedCol.Expr != nil {
-			if exprReferencesColumn(col.GeneratedCol.Expr, colName, tableDef.Cols) {
-				return moerr.NewInvalidInputf(ctx,
-					"Cannot modify column '%s': generated column '%s' depends on it", colName, col.Name)
-			}
+		if col.GeneratedCol == nil {
+			continue
+		}
+		if (col.GeneratedCol.Expr != nil && exprReferencesColumn(col.GeneratedCol.Expr, colName, tableDef.Cols)) ||
+			generatedColReferencesDefaultOf(ctx, col.GeneratedCol.OriginString, colName) {
+			return moerr.NewInvalidInputf(ctx,
+				"Cannot modify column '%s': generated column '%s' depends on it", colName, col.Name)
+		}
+	}
+	return nil
+}
+
+func checkColumnWithGeneratedDefaultDependency(ctx context.Context, tableDef *TableDef, colName string) error {
+	for _, col := range tableDef.Cols {
+		if col.GeneratedCol == nil {
+			continue
+		}
+		if generatedColReferencesDefaultOf(ctx, col.GeneratedCol.OriginString, colName) {
+			return moerr.NewInvalidInputf(ctx,
+				"Cannot modify column '%s': generated column '%s' depends on it", colName, col.Name)
 		}
 	}
 	return nil
