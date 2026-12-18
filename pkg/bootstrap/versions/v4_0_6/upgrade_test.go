@@ -36,7 +36,7 @@ import (
 )
 
 func TestUpgradeEntries(t *testing.T) {
-	require.Len(t, tenantUpgEntries, 9)
+	require.Len(t, tenantUpgEntries, 12)
 	require.Len(t, clusterUpgEntries, 1)
 	require.Equal(t, retireKafkaSinkDaemonTasks.UpgSql, clusterUpgEntries[0].UpgSql)
 	require.Equal(t, mongodb.TableConnections, tenantUpgEntries[0].TableName)
@@ -92,7 +92,7 @@ func TestUpgradeEntries(t *testing.T) {
 	require.Equal(t, "4.0.6", meta.Version)
 	require.Equal(t, "4.0.5", meta.MinUpgradeVersion)
 	require.Equal(t, versions.Yes, meta.UpgradeTenant)
-	require.Equal(t, uint32(9), meta.VersionOffset)
+	require.Equal(t, uint32(10), meta.VersionOffset)
 }
 
 func TestUpgradeColumnCharsetViewIsIdempotent(t *testing.T) {
@@ -259,6 +259,19 @@ func TestUpgradeV406ViewEntriesReplayIdempotently(t *testing.T) {
 	}
 	var executedDDL []string
 	txn := executor.NewMemTxnExecutor(func(sql string) (executor.Result, error) {
+		for _, entry := range tenantUpgEntries[9:] {
+			if strings.Contains(sql, "tbl.relname = '"+entry.TableName+"'") {
+				res := executor.NewMemResult([]types.Type{types.T_varchar.ToType()}, mpool.MustNewZero())
+				res.NewBatch()
+				executor.AppendStringRows(res, 0, []string{views[entry.TableName]})
+				return res.GetResult(), nil
+			}
+			if sql == entry.UpgSql {
+				executedDDL = append(executedDDL, sql)
+				views[entry.TableName] = sql
+				return executor.Result{}, nil
+			}
+		}
 		switch {
 		case strings.Contains(sql, "tbl.relname = 'columns'"):
 			res := executor.NewMemResult([]types.Type{types.T_varchar.ToType()}, mpool.MustNewZero())
@@ -290,7 +303,7 @@ func TestUpgradeV406ViewEntriesReplayIdempotently(t *testing.T) {
 	}, nil)
 
 	viewEntries := tenantUpgEntries[4:]
-	// First run upgrades from offset 7 -> offset 8 (only COLUMNS and STATISTICS mutate).
+	// First run refreshes the older views and installs the constraint views.
 	for _, entry := range viewEntries {
 		require.NoError(t, entry.Upgrade(txn, 42))
 	}
@@ -301,6 +314,12 @@ func TestUpgradeV406ViewEntriesReplayIdempotently(t *testing.T) {
 		sysview.InformationSchemaColumnsDeclaredMetadataDDL(),
 		"DROP VIEW IF EXISTS information_schema.STATISTICS;",
 		sysview.InformationSchemaStatisticsPrefixSubPartDDL,
+		"DROP VIEW IF EXISTS information_schema.check_constraints",
+		sysview.InformationSchemaCheckConstraintsDDL,
+		"DROP VIEW IF EXISTS information_schema.table_constraints",
+		sysview.InformationSchemaTableConstraintsDDL,
+		"DROP VIEW IF EXISTS information_schema.referential_constraints",
+		sysview.InformationSchemaReferentialConstraintsDDL,
 	}, executedDDL)
 
 	// Second full replay is a complete no-op (no historical downgrade or re-creation).

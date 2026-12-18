@@ -942,6 +942,21 @@ func buildCreateTable(
 			return nil, moerr.NewInternalErrorf(ctx.GetContext(), "%s.%s is not BASE TABLE", dbName, tblName)
 		}
 
+		// MySQL assigns new names to copied CHECKs. Never rename a
+		// shared source constraint when rendering the clone's CREATE SQL.
+		// CLONE also drives snapshot restore and must retain the original names.
+		if cloneStmt == nil && len(tableDef.Checks) > 0 {
+			cloned := *tableDef
+			cloned.Checks = make([]*plan.CheckDef, len(tableDef.Checks))
+			for i, check := range tableDef.Checks {
+				if check != nil {
+					copyCheck := *check
+					copyCheck.Name = fmt.Sprintf("%s_chk_%d", newTable.ObjectName, i+1)
+					cloned.Checks[i] = &copyCheck
+				}
+			}
+			tableDef = &cloned
+		}
 		tableDef.Name = string(newTable.ObjectName)
 		tableDef.DbName = string(newTable.SchemaName)
 		if len(tableDef.DbName) == 0 {
@@ -4923,6 +4938,9 @@ func buildUnLockTables(stmt *tree.UnLockTableStmt, ctx CompilerContext) (*Plan, 
 }
 
 type FkData struct {
+	// Only the catalog distinguishes omitted actions from explicit RESTRICT.
+	// Keep the engine definition and SHOW CREATE serialization stable.
+	omitDeleteRule, omitUpdateRule bool
 	// fk reference to itself
 	IsSelfRefer bool
 	// the database that the fk refers to
@@ -4950,6 +4968,8 @@ type FkData struct {
 func getForeignKeyData(ctx CompilerContext, dbName string, tableDef *TableDef, def *tree.ForeignKey) (*FkData, error) {
 	refer := def.Refer
 	fkData := FkData{
+		omitDeleteRule: refer.OnDelete == tree.REFERENCE_OPTION_INVALID,
+		omitUpdateRule: refer.OnUpdate == tree.REFERENCE_OPTION_INVALID,
 		Def: &plan.ForeignKeyDef{
 			Name:        def.ConstraintSymbol,
 			Cols:        make([]uint64, len(def.KeyParts)),

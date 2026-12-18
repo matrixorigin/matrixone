@@ -4858,7 +4858,7 @@ func convertIntoReferAction(s string) plan.ForeignKeyDef_RefAction {
 	switch strings.ToLower(s) {
 	case "cascade":
 		return plan.ForeignKeyDef_CASCADE
-	case "restrict":
+	case "", "restrict":
 		return plan.ForeignKeyDef_RESTRICT
 	case "set null":
 		fallthrough
@@ -4902,6 +4902,14 @@ func getSqlForAddFk(db, table string, data *FkData) string {
 		row[13] = "0"
 		row[14] = data.Def.OnDelete.String()
 		row[15] = data.Def.OnUpdate.String()
+		// Keep an omitted rule distinct from explicit NO ACTION. Rebinding
+		// a missing parent must restore the same engine default as CREATE.
+		if data.omitDeleteRule {
+			row[14] = ""
+		}
+		if data.omitUpdateRule {
+			row[15] = ""
+		}
 		{
 			if rows > 0 {
 				sb.WriteByte(',')

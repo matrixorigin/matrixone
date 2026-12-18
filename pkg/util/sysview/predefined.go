@@ -473,21 +473,42 @@ var (
 		"mo_index_sub_part(`idx`.`algo_params`, `idx`.`column_name`) AS `SUB_PART`,",
 	).Replace(InformationSchemaStatisticsDDL)
 
-	InformationSchemaReferentialConstraintsDDL = "CREATE VIEW information_schema.REFERENTIAL_CONSTRAINTS AS " +
-		"SELECT DISTINCT " +
-		"'def' AS CONSTRAINT_CATALOG, " +
-		"fk.db_name AS CONSTRAINT_SCHEMA, " +
-		"fk.constraint_name AS CONSTRAINT_NAME, " +
-		"'def' AS UNIQUE_CONSTRAINT_CATALOG, " +
-		"fk.refer_db_name AS UNIQUE_CONSTRAINT_SCHEMA, " +
-		"idx.type AS UNIQUE_CONSTRAINT_NAME," +
-		"'NONE' AS MATCH_OPTION, " +
-		"fk.on_update AS UPDATE_RULE, " +
-		"fk.on_delete AS DELETE_RULE, " +
-		"fk.table_name AS TABLE_NAME, " +
-		"fk.refer_table_name AS REFERENCED_TABLE_NAME " +
-		"FROM mo_catalog.mo_foreign_keys fk " +
-		"JOIN mo_catalog.mo_indexes idx ON (fk.refer_column_name = idx.column_name)"
+	InformationSchemaCheckConstraintsDDL = "CREATE VIEW information_schema.CHECK_CONSTRAINTS AS " +
+		"SELECT cc.constraint_catalog AS CONSTRAINT_CATALOG, cc.constraint_schema AS CONSTRAINT_SCHEMA, " +
+		"cc.constraint_name AS CONSTRAINT_NAME, concat('(',cc.check_clause,')') AS CHECK_CLAUSE FROM mo_check_constraints() cc"
+
+		// Catalog FK rows carry names, but their object IDs may be zero.
+	// Match the full key in the referenced table, not a same-named
+	// column from another table. Prefer PRIMARY for equivalent keys.
+	InformationSchemaReferentialConstraintsDDL = `CREATE VIEW information_schema.REFERENTIAL_CONSTRAINTS AS
+WITH fk AS (
+    SELECT db_name, table_name, constraint_name, refer_db_name, refer_table_name,
+           on_update, on_delete, refer_column_name,
+           count(*) OVER (PARTITION BY db_name, table_name, constraint_name) AS width_fk
+    FROM mo_catalog.mo_foreign_keys
+), key_cols AS (
+    SELECT t.reldatabase, t.relname, i.name, i.column_name,
+           count(*) OVER (PARTITION BY i.table_id, i.id) AS width_key
+    FROM mo_catalog.mo_tables t JOIN mo_catalog.mo_indexes i ON t.rel_id = i.table_id
+    WHERE t.account_id = current_account_id() AND i.type IN ('PRIMARY','UNIQUE')
+), matches_fk AS (
+    SELECT fk.db_name, fk.table_name, fk.constraint_name, fk.refer_db_name, fk.refer_table_name,
+           fk.on_update, fk.on_delete, k.name,
+           count(k.column_name) = fk.width_fk AND k.width_key = fk.width_fk AS exact_match
+    FROM fk LEFT JOIN key_cols k ON k.reldatabase = fk.refer_db_name
+        AND k.relname = fk.refer_table_name AND k.column_name = fk.refer_column_name
+    GROUP BY fk.db_name, fk.table_name, fk.constraint_name, fk.refer_db_name, fk.refer_table_name,
+             fk.on_update, fk.on_delete, k.name, fk.width_fk, k.width_key
+)
+SELECT 'def' AS CONSTRAINT_CATALOG, db_name AS CONSTRAINT_SCHEMA, constraint_name AS CONSTRAINT_NAME,
+       'def' AS UNIQUE_CONSTRAINT_CATALOG, refer_db_name AS UNIQUE_CONSTRAINT_SCHEMA,
+       coalesce(max(case when exact_match and name = 'PRIMARY' then name end),
+                min(case when exact_match then name end)) AS UNIQUE_CONSTRAINT_NAME,
+       'NONE' AS MATCH_OPTION, case when on_update = '' then 'NO ACTION' else replace(on_update, '_', ' ') end AS UPDATE_RULE,
+       case when on_delete = '' then 'NO ACTION' else replace(on_delete, '_', ' ') end AS DELETE_RULE, table_name AS TABLE_NAME,
+       refer_table_name AS REFERENCED_TABLE_NAME
+FROM matches_fk
+GROUP BY db_name, table_name, constraint_name, refer_db_name, refer_table_name, on_update, on_delete`
 
 	InformationSchemaEnginesDDL = "CREATE TABLE information_schema.ENGINES (" +
 		"ENGINE varchar(64)," +
@@ -603,7 +624,9 @@ var (
 		"'YES' AS ENFORCED "+
 		"FROM mo_catalog.mo_indexes idx "+
 		"join mo_catalog.mo_tables tbl on idx.table_id = tbl.rel_id "+
-		"where %s", catalog.NonTemporaryTableSQLPredicate("tbl"))
+		"where %s UNION ALL "+
+		"SELECT cc.constraint_catalog, cc.constraint_schema, cc.constraint_name, cc.constraint_schema, "+
+		"cc.table_name, cc.constraint_type, cc.enforced FROM mo_check_constraints() cc", catalog.NonTemporaryTableSQLPredicate("tbl"))
 
 	InformationSchemaEventsDDL = "CREATE TABLE information_schema.EVENTS (" +
 		"EVENT_CATALOG varchar(64)," +
