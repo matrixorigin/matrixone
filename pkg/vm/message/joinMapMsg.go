@@ -782,6 +782,11 @@ func (jm *JoinMap) IsDeleted(row uint64) bool {
 }
 
 func (jm *JoinMap) FreeMemory() {
+	jm.freeMemoryWithPending()
+}
+
+// Return only failed removals so a draining board need not retain the map.
+func (jm *JoinMap) freeMemoryWithPending() []*SpillFile {
 	defer jm.memoryReleaseOnce.Do(func() {
 		if jm.memoryRelease != nil {
 			jm.memoryRelease()
@@ -825,6 +830,7 @@ func (jm *JoinMap) FreeMemory() {
 	mpool.FreeSlice(jm.mpool, jm.batchRowEnds)
 	jm.batchRowEnds = nil
 	jm.valid = false
+	return payload.Files
 }
 
 func (jm *JoinMap) Free() {
@@ -873,10 +879,14 @@ func (t JoinMapMsg) NeedBlock() bool {
 }
 
 func (t JoinMapMsg) Destroy() {
-	jm := t.Result.JoinMap()
-	if jm != nil {
-		jm.FreeMemory()
+	t.destroyWithPending()
+}
+
+func (t JoinMapMsg) destroyWithPending() []*SpillFile {
+	if jm := t.Result.JoinMap(); jm != nil {
+		return jm.freeMemoryWithPending()
 	}
+	return nil
 }
 
 func (t JoinMapMsg) GetMsgTag() int32 {
@@ -991,7 +1001,7 @@ func resolveJoinMapCancellation(ctx context.Context, err error, preserveDeadline
 
 // SendJoinMapResult publishes one terminal dependency value without waiting
 // for consumer acknowledgement. True means the MessageBoard accepted the
-// value's ownership (or was already closed and destroyed it); false leaves
+// value's ownership. A closed board rejects the message and leaves
 // ownership with the caller.
 func SendJoinMapResult(result JoinMapResult, tag int32, isShuffle bool, shuffleIdx int32, mb *MessageBoard) bool {
 	if !result.Finalized() || mb == nil || mb.rwMutex == nil {
@@ -1003,8 +1013,7 @@ func SendJoinMapResult(result JoinMapResult, tag int32, isShuffle bool, shuffleI
 		Tag:        tag,
 		Result:     result,
 	}
-	SendMessage(msg, mb)
-	return true
+	return trySendMessage(msg, mb)
 }
 
 // FinalizeJoinMapBuildError publishes a typed BuildError terminal value.

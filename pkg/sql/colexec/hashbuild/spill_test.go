@@ -149,8 +149,8 @@ func TestHashBuildResetFreeRetriesOnlyPendingSpillDeletion(t *testing.T) {
 }
 
 func TestHashBuildUnpublishedSpillRetainsFailedRemoval(t *testing.T) {
-	for _, shared := range []bool{true, false} {
-		t.Run(fmt.Sprintf("shared-map=%t", shared), func(t *testing.T) {
+	for _, mode := range []string{"shared", "nil-board", "closed-board", "queued"} {
+		t.Run(mode, func(t *testing.T) {
 			h := newSpillTestHarness(t, 1<<30)
 			t.Cleanup(func() { h.close(t); h.generation.Close(); h.budget.Close() })
 			fs, err := h.op.ctr.getSpillFS(h.proc)
@@ -159,16 +159,38 @@ func TestHashBuildUnpublishedSpillRetainsFailedRemoval(t *testing.T) {
 			h.op.ctr.spillFS = fault
 			h.op.JoinMapTag = 42
 			h.op.JoinMapRefCnt = 1
-			if shared {
+			board := message.NewMessageBoard()
+			h.proc.SetMessageBoard(board)
+			switch mode {
+			case "shared":
 				// The payload cannot be installed on a map with two recipients.
 				h.op.JoinMapRefCnt = 2
-			} else {
+			case "closed-board":
+				board.Close()
+			case "nil-board":
 				// Installation succeeds, but there is no board to accept the map.
 				h.proc.SetMessageBoard(nil)
 			}
 			h.op.ctr.hashmapBuilder.InputBatchRowCount = 1
 			require.NoError(t, h.op.ctr.writeSpillPayload(h.proc, h.files, 0, []byte("value"), 1, nil))
 			entry := h.op.ctr.spillBundle.entries[0]
+			if mode == "queued" {
+				require.NoError(t, h.op.sendJoinMap(h.proc))
+				require.True(t, board.CloseAndDrain())
+				require.Equal(t, 2, fault.calls)
+				require.EqualValues(t, 5, h.budget.SpillDiskUsed())
+				require.False(t, board.CloseAndDrain())
+				require.Equal(t, 4, fault.calls)
+				require.EqualValues(t, 5, h.generation.SpillDiskUsed())
+				require.False(t, board.CloseAndDrain())
+				require.False(t, board.CloseAndDrain())
+				require.Equal(t, 5, fault.calls)
+				require.Zero(t, h.budget.SpillDiskUsed())
+				require.Zero(t, h.generation.SpillDiskUsed())
+				_, err = fs.OpenFile(h.proc.Ctx, entry.name)
+				require.ErrorIs(t, err, os.ErrNotExist)
+				return
+			}
 			require.Error(t, h.op.sendJoinMap(h.proc))
 			require.Nil(t, h.op.ctr.spillBundle)
 			require.Nil(t, entry.diskToken)
