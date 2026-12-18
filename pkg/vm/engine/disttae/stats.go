@@ -1428,12 +1428,15 @@ func collectTableStats(
 		return 0, err
 	}
 
+	// A failed read invalidates both sampled and full statistics, even
+	// when other workers successfully read their objects.
+	if sampleErr != nil {
+		return 0, sampleErr
+	}
+
 	// Wait for all workers before forcing a sample. Otherwise every worker
 	// arriving before the first metadata read completes bypasses the hash.
 	if isSampling && exactObjectNumber > 0 && sampledObjectCount == 0 {
-		if sampleErr != nil {
-			return 0, sampleErr
-		}
 		if err := readSample(fallback); err != nil {
 			return 0, err
 		}
