@@ -1444,6 +1444,112 @@ func TestSeqAutonomousAttemptCtxBoundsEngineResolution(t *testing.T) {
 	})
 }
 
+func TestEmitFromRowExhaustionDiagnostic(t *testing.T) {
+	row := func(domain SequenceDomain, last, minv, maxv uint64, incr int64, cycle bool) seqRowData {
+		return seqRowData{
+			domain: domain, last: last, minv: minv, maxv: maxv,
+			incr: incr, cycle: cycle, isCalled: true,
+		}
+	}
+	tests := []struct {
+		name    string
+		row     seqRowData
+		want    seqEmission
+		wantErr string
+	}{
+		{
+			name:    "int16 descending ordinary exhaustion",
+			row:     row(SeqDomainInt16, seqBits(int16(1)), seqBits(int16(1)), seqBits(int16(3)), -1, false),
+			wantErr: "Reached minimum value of sequence s",
+		},
+		{
+			name:    "int32 descending large step",
+			row:     row(SeqDomainInt32, seqBits(int32(0)), seqBits(int32(-10)), seqBits(int32(10)), -11, false),
+			wantErr: "Reached minimum value of sequence s",
+		},
+		{
+			name:    "int64 descending arithmetic underflow",
+			row:     row(SeqDomainInt64, seqBits(int64(math.MinInt64+1)), seqBits(int64(math.MinInt64)), seqBits(int64(10)), -2, false),
+			wantErr: "Reached minimum value of sequence s",
+		},
+		{
+			name:    "uint16 descending oversized step",
+			row:     row(SeqDomainUint16, seqBits(uint16(10)), seqBits(uint16(1)), seqBits(uint16(20)), -65536, false),
+			wantErr: "Reached minimum value of sequence s",
+		},
+		{
+			name:    "uint32 descending oversized step",
+			row:     row(SeqDomainUint32, seqBits(uint32(10)), seqBits(uint32(1)), seqBits(uint32(20)), -4294967296, false),
+			wantErr: "Reached minimum value of sequence s",
+		},
+		{
+			name:    "uint64 descending arithmetic underflow",
+			row:     row(SeqDomainUint64, seqBits(uint64(10)), seqBits(uint64(1)), seqBits(uint64(20)), -11, false),
+			wantErr: "Reached minimum value of sequence s",
+		},
+		{
+			name:    "int32 ascending maximum is unchanged",
+			row:     row(SeqDomainInt32, seqBits(int32(3)), seqBits(int32(1)), seqBits(int32(3)), 1, false),
+			wantErr: "Reached maximum value of sequence s",
+		},
+		{
+			name:    "uint16 ascending oversized step is unchanged",
+			row:     row(SeqDomainUint16, seqBits(uint16(10)), seqBits(uint16(1)), seqBits(uint16(20)), 65536, false),
+			wantErr: "Reached maximum value of sequence s",
+		},
+		{
+			name:    "uint64 ascending arithmetic overflow is unchanged",
+			row:     row(SeqDomainUint64, seqBits(uint64(math.MaxUint64)), seqBits(uint64(0)), seqBits(uint64(math.MaxUint64)), 1, false),
+			wantErr: "Reached maximum value of sequence s",
+		},
+		{
+			name: "int16 descending large step cycles to maximum",
+			row:  row(SeqDomainInt16, seqBits(int16(0)), seqBits(int16(-10)), seqBits(int16(10)), -11, true),
+			want: seqEmission{bits: seqBits(int16(10)), wrapped: true},
+		},
+		{
+			name: "uint16 descending oversized step cycles to maximum",
+			row:  row(SeqDomainUint16, seqBits(uint16(10)), seqBits(uint16(1)), seqBits(uint16(20)), -65536, true),
+			want: seqEmission{bits: seqBits(uint16(20)), wrapped: true},
+		},
+		{
+			name: "int64 descending underflow cycles to maximum",
+			row:  row(SeqDomainInt64, seqBits(int64(math.MinInt64+1)), seqBits(int64(math.MinInt64)), seqBits(int64(10)), -2, true),
+			want: seqEmission{bits: seqBits(int64(10)), wrapped: true},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			original := tt.row
+			got, err := emitFromRow(context.Background(), tt.row, "s")
+			require.Equal(t, original, tt.row, "the metadata row is unchanged")
+			if tt.wantErr != "" {
+				require.EqualError(t, err, "internal error: "+tt.wantErr)
+				require.True(t, moerr.IsMoErrCode(err, moerr.ErrInternal))
+				require.Equal(t, seqEmission{}, got)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tt.want, got)
+		})
+	}
+}
+
+func TestNextvalCommittedMinExhaustionIsAtomic(t *testing.T) {
+	f := newSeqRouteFixture(t, 7, newSeqMetadataState(1, 1, 10, 1, -1, false, true))
+	f.expectCommittedRoute()
+
+	_, err := nextvalRow(f.proc)
+	require.EqualError(t, err, "internal error: Reached minimum value of sequence seq")
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrInternal))
+	require.Equal(t, 1, f.exec.attempts, "range exhaustion is not retryable")
+	require.Empty(t, f.state.recordedUpdates())
+	require.Equal(t, int64(1), f.state.last)
+	require.True(t, f.state.called)
+	require.Empty(t, f.proc.GetSessionInfo().SeqAddValues)
+	require.Empty(t, f.proc.GetSessionInfo().SeqLastValue[0])
+}
+
 // Burst oracles (design §6 bulk gate): the vector's rows share one identity,
 // so the whole burst commits in ONE autonomous transaction whose composed
 // values and final stored state equal n serialized single-value transactions
