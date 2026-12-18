@@ -24,12 +24,16 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestBoundedPickRestoreLevels(t *testing.T) {
-	// All restore scenarios share one cluster and run serially, including
-	// cluster-wide snapshot and PITR restores under race-enabled CI.
+// Bound each scenario group independently while keeping one shared cluster.
+func boundedPickScenario(t *testing.T) context.Context {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Minute)
-	defer cancel()
-	cluster, err := startBasicCluster(ctx, WithCNCount(1), WithDataPath(t.TempDir()))
+	t.Cleanup(cancel)
+	return ctx
+}
+
+func TestBoundedPickRestoreLevels(t *testing.T) {
+	cluster, err := startBasicCluster(t.Context(), WithCNCount(1), WithDataPath(t.TempDir()))
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, cluster.Close()) })
 	cn, err := cluster.GetCNService(0)
@@ -39,7 +43,7 @@ func TestBoundedPickRestoreLevels(t *testing.T) {
 	require.NoError(t, err)
 	defer system.Close()
 
-	run := func(t *testing.T, db *sql.DB, statements ...string) {
+	run := func(t *testing.T, ctx context.Context, db *sql.DB, statements ...string) {
 		t.Helper()
 		for _, stmt := range statements {
 			_, err := db.ExecContext(ctx, stmt)
@@ -54,9 +58,9 @@ func TestBoundedPickRestoreLevels(t *testing.T) {
 		{"sys_account", "account sys", "restore account sys", "account", "restore"},
 		{"cluster", "cluster", "restore cluster", "cluster", "restore cluster"},
 	}
-	checkPick := func(t *testing.T, db *sql.DB) {
+	checkPick := func(t *testing.T, ctx context.Context, db *sql.DB) {
 		t.Helper()
-		run(t, db,
+		run(t, ctx, db,
 			"create snapshot pick_scope_lo for database pick_scope",
 			"update pick_scope.src set v=52 where k=2", "insert into pick_scope.src values(3,80)",
 			"create snapshot pick_scope_hi for database pick_scope")
@@ -69,15 +73,15 @@ func TestBoundedPickRestoreLevels(t *testing.T) {
 			require.NoError(t, db.QueryRowContext(ctx, query).Scan(&rows))
 			require.Equal(t, "1:10", rows)
 		}
-		run(t, db, pick+" when conflict accept")
+		run(t, ctx, db, pick+" when conflict accept")
 		var rows string
 		require.NoError(t, db.QueryRowContext(ctx, query).Scan(&rows))
 		require.Equal(t, "1:10,2:52,3:80", rows)
-		run(t, db, "drop snapshot pick_scope_lo", "drop snapshot pick_scope_hi")
+		run(t, ctx, db, "drop snapshot pick_scope_lo", "drop snapshot pick_scope_hi")
 	}
-	fixture := func(t *testing.T, db *sql.DB) {
+	fixture := func(t *testing.T, ctx context.Context, db *sql.DB) {
 		t.Helper()
-		run(t, db, "create database pick_scope")
+		run(t, ctx, db, "create database pick_scope")
 		conn, err := db.Conn(ctx)
 		require.NoError(t, err)
 		defer conn.Close()
@@ -94,21 +98,22 @@ func TestBoundedPickRestoreLevels(t *testing.T) {
 	for _, tc := range scopes {
 		for _, method := range []string{"snapshot", "pitr"} {
 			t.Run(tc.name+"/"+method, func(t *testing.T) {
-				run(t, system, "drop snapshot if exists pick_scope_lo", "drop snapshot if exists pick_scope_hi",
+				ctx := boundedPickScenario(t)
+				run(t, ctx, system, "drop snapshot if exists pick_scope_lo", "drop snapshot if exists pick_scope_hi",
 					"drop snapshot if exists pick_scope_state", "drop pitr if exists pick_scope_policy", "drop database if exists pick_scope")
-				fixture(t, system)
+				fixture(t, ctx, system)
 				if method == "snapshot" {
-					run(t, system, "create snapshot pick_scope_state for "+tc.snapshotScope,
+					run(t, ctx, system, "create snapshot pick_scope_state for "+tc.snapshotScope,
 						"update pick_scope.dst set v=99 where k=1", tc.restoreSnapshot+" {snapshot=pick_scope_state}",
 						"drop snapshot pick_scope_state")
 				} else {
-					run(t, system, "create pitr pick_scope_policy for "+tc.pitrScope+" range 1 'h'")
+					run(t, ctx, system, "create pitr pick_scope_policy for "+tc.pitrScope+" range 1 'h'")
 					at := time.Now().Format("2006-01-02 15:04:05.999999999")
-					run(t, system, "update pick_scope.dst set v=99 where k=1",
+					run(t, ctx, system, "update pick_scope.dst set v=99 where k=1",
 						tc.restorePitr+" from pitr pick_scope_policy '"+at+"'", "drop pitr pick_scope_policy")
 				}
-				checkPick(t, system)
-				run(t, system, "drop database pick_scope")
+				checkPick(t, ctx, system)
+				run(t, ctx, system, "drop database pick_scope")
 			})
 		}
 	}
@@ -116,24 +121,27 @@ func TestBoundedPickRestoreLevels(t *testing.T) {
 	t.Run("pruned_fork", func(t *testing.T) {
 		for _, scenario := range []string{"ordinary", "after_restore"} {
 			t.Run(scenario, func(t *testing.T) {
-				run(t, system, "create database pick_pruned")
+				ctx := boundedPickScenario(t)
+				run(t, ctx, system, "create database pick_pruned")
 				t.Cleanup(func() {
-					run(t, system, "drop snapshot if exists pick_pruned_after",
+					cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
+					defer cancel()
+					run(t, cleanupCtx, system, "drop snapshot if exists pick_pruned_after",
 						"drop snapshot if exists pick_pruned_empty",
 						"drop snapshot if exists pick_pruned_lo",
 						"drop snapshot if exists pick_pruned_saved",
 						"drop database if exists pick_pruned")
 				})
-				run(t, system, "create table pick_pruned.parent(k int primary key,v int)",
+				run(t, ctx, system, "create table pick_pruned.parent(k int primary key,v int)",
 					"insert into pick_pruned.parent values(1,10)")
 				if scenario == "after_restore" {
-					run(t, system, "create snapshot pick_pruned_saved for database pick_pruned",
+					run(t, ctx, system, "create snapshot pick_pruned_saved for database pick_pruned",
 						"drop database pick_pruned",
 						"restore database pick_pruned {snapshot=pick_pruned_saved}")
 				}
 				// The clone reads exactly the lower snapshot, and its creation
 				// commits later. The inherited row must stay outside the PICK.
-				run(t, system, "create snapshot pick_pruned_lo for database pick_pruned",
+				run(t, ctx, system, "create snapshot pick_pruned_lo for database pick_pruned",
 					"data branch create table pick_pruned.src from pick_pruned.parent {snapshot=pick_pruned_lo}",
 					"create snapshot pick_pruned_empty for database pick_pruned",
 					"insert into pick_pruned.src values(2,20)",
@@ -149,9 +157,13 @@ func TestBoundedPickRestoreLevels(t *testing.T) {
 						{"accept", " when conflict accept"},
 					} {
 						t.Run(window.upper+"/"+options.name, func(t *testing.T) {
-							run(t, system, "create table pick_pruned.dst(k int primary key,v int)")
-							t.Cleanup(func() { run(t, system, "drop table pick_pruned.dst") })
-							run(t, system, "data branch pick pick_pruned.src into pick_pruned.dst between snapshot pick_pruned_lo and "+window.upper+options.clause)
+							run(t, ctx, system, "create table pick_pruned.dst(k int primary key,v int)")
+							t.Cleanup(func() {
+								cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
+								defer cancel()
+								run(t, cleanupCtx, system, "drop table pick_pruned.dst")
+							})
+							run(t, ctx, system, "data branch pick pick_pruned.src into pick_pruned.dst between snapshot pick_pruned_lo and "+window.upper+options.clause)
 							var rows string
 							require.NoError(t, system.QueryRowContext(ctx,
 								"select coalesce(group_concat(concat_ws(':',k,v) order by k),'') from pick_pruned.dst").Scan(&rows))
@@ -164,11 +176,13 @@ func TestBoundedPickRestoreLevels(t *testing.T) {
 	})
 
 	t.Run("accept_delta", func(t *testing.T) {
+		ctx := boundedPickScenario(t)
 		testRestoredBoundedPickAccept(t, ctx, system)
 	})
 
 	t.Run("cross_account", func(t *testing.T) {
-		run(t, system,
+		ctx := boundedPickScenario(t)
+		run(t, ctx, system,
 			"create account pick_scope_source admin_name='admin' identified by '111'",
 			"create account pick_scope_target admin_name='admin' identified by '111'")
 		source, err := sql.Open("mysql", "pick_scope_source#admin#accountadmin:111@"+server)
@@ -177,22 +191,22 @@ func TestBoundedPickRestoreLevels(t *testing.T) {
 		target, err := sql.Open("mysql", "pick_scope_target#admin#accountadmin:111@"+server)
 		require.NoError(t, err)
 		defer target.Close()
-		fixture(t, source)
-		run(t, system, "create snapshot pick_scope_state for cluster",
+		fixture(t, ctx, source)
+		run(t, ctx, system, "create snapshot pick_scope_state for cluster",
 			"restore account pick_scope_source {snapshot=pick_scope_state} to account pick_scope_target",
 			"drop snapshot pick_scope_state")
-		checkPick(t, target)
-		run(t, system, "create pitr pick_scope_policy for cluster range 1 'h'")
+		checkPick(t, ctx, target)
+		run(t, ctx, system, "create pitr pick_scope_policy for cluster range 1 'h'")
 		at := time.Now().Format("2006-01-02 15:04:05.999999999")
-		run(t, system, "restore account pick_scope_target from pitr pick_scope_policy '"+at+"' pick_scope_source",
+		run(t, ctx, system, "restore account pick_scope_target from pitr pick_scope_policy '"+at+"' pick_scope_source",
 			"drop pitr pick_scope_policy")
-		checkPick(t, target)
-		run(t, system, "drop account pick_scope_target", "drop account pick_scope_source")
+		checkPick(t, ctx, target)
+		run(t, ctx, system, "drop account pick_scope_target", "drop account pick_scope_source")
 	})
 }
 
 func testRestoredBoundedPickAccept(t *testing.T, ctx context.Context, db *sql.DB) {
-	exec := func(t *testing.T, statements ...string) {
+	exec := func(t *testing.T, ctx context.Context, statements ...string) {
 		t.Helper()
 		for _, stmt := range statements {
 			_, err := db.ExecContext(ctx, stmt)
@@ -201,18 +215,20 @@ func testRestoredBoundedPickAccept(t *testing.T, ctx context.Context, db *sql.DB
 	}
 	fixture := func(t *testing.T, values string) {
 		t.Helper()
-		exec(t, "create database pick_accept")
+		exec(t, ctx, "create database pick_accept")
 		t.Cleanup(func() {
-			exec(t, "drop snapshot if exists pick_accept_saved", "drop snapshot if exists pick_accept_lo",
+			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
+			defer cancel()
+			exec(t, cleanupCtx, "drop snapshot if exists pick_accept_saved", "drop snapshot if exists pick_accept_lo",
 				"drop snapshot if exists pick_accept_hi", "drop database if exists pick_accept")
 		})
-		exec(t, "create table pick_accept.root(k int primary key,v int)",
+		exec(t, ctx, "create table pick_accept.root(k int primary key,v int)",
 			"insert into pick_accept.root values "+values,
 			"data branch create table pick_accept.src from pick_accept.root")
 	}
 	restore := func(t *testing.T, table string) {
 		t.Helper()
-		exec(t, "create snapshot pick_accept_saved for table pick_accept "+table,
+		exec(t, ctx, "create snapshot pick_accept_saved for table pick_accept "+table,
 			"restore table pick_accept."+table+" {snapshot=pick_accept_saved}",
 			"drop snapshot pick_accept_saved")
 	}
@@ -232,14 +248,14 @@ func testRestoredBoundedPickAccept(t *testing.T, ctx context.Context, db *sql.DB
 	t.Run("restored_source_pure_delete", func(t *testing.T) {
 		fixture(t, "(1,10),(2,20)")
 		restore(t, "src")
-		exec(t, lo, "delete from pick_accept.src where k=2", hi)
+		exec(t, ctx, lo, "delete from pick_accept.src where k=2", hi)
 		pick := "data branch pick pick_accept.src into pick_accept.root" + bounds
 		for _, mode := range []string{"", " when conflict fail", " keys(2) when conflict skip"} {
 			_, err := db.ExecContext(ctx, pick+mode)
 			require.ErrorContains(t, err, "branch history unavailable after restore")
 			checkRows(t, "root", "1:10,2:20")
 		}
-		exec(t, pick+accept)
+		exec(t, ctx, pick+accept)
 		checkRows(t, "root", "1:10")
 	})
 
@@ -247,31 +263,31 @@ func testRestoredBoundedPickAccept(t *testing.T, ctx context.Context, db *sql.DB
 		t.Run(topology, func(t *testing.T) {
 			fixture(t, "(1,10),(2,20),(3,30),(4,40),(5,50)")
 			if topology == "detached" {
-				exec(t, "data branch create table pick_accept.dst from pick_accept.root",
+				exec(t, ctx, "data branch create table pick_accept.dst from pick_accept.root",
 					"drop table pick_accept.root", "create snapshot pick_accept_saved for database pick_accept",
 					"drop database pick_accept", "restore database pick_accept {snapshot=pick_accept_saved}")
 			} else {
-				exec(t, "data branch create table pick_accept.dst from pick_accept.src")
+				exec(t, ctx, "data branch create table pick_accept.dst from pick_accept.src")
 				restore(t, "dst")
 				if topology == "both" {
 					restore(t, "src")
 				}
 			}
-			exec(t, "delete from pick_accept.dst where k=3",
+			exec(t, ctx, "delete from pick_accept.dst where k=3",
 				"update pick_accept.dst set v=45 where k=4",
 				"insert into pick_accept.dst values(6,65)",
 				lo, "delete from pick_accept.src where k in (2,4,5)",
 				"update pick_accept.src set v=31 where k=3",
 				"insert into pick_accept.src values(4,40),(5,51),(6,60),(7,70),(8,80)",
 				"delete from pick_accept.src where k=6", hi)
-			exec(t, "data branch pick pick_accept.src into pick_accept.dst"+bounds+" keys(2,3,4,5,6,7)"+accept)
+			exec(t, ctx, "data branch pick pick_accept.src into pick_accept.dst"+bounds+" keys(2,3,4,5,6,7)"+accept)
 			checkRows(t, "dst", "1:10,3:31,4:45,5:51,6:65,7:70")
 		})
 	}
 
 	t.Run("restore_inside_window", func(t *testing.T) {
 		fixture(t, "(1,10),(2,20)")
-		exec(t, "create snapshot pick_accept_saved for table pick_accept src",
+		exec(t, ctx, "create snapshot pick_accept_saved for table pick_accept src",
 			"delete from pick_accept.src where k=2", "delete from pick_accept.root where k=2",
 			lo, "restore table pick_accept.src {snapshot=pick_accept_saved}", hi,
 			"data branch pick pick_accept.src into pick_accept.root"+bounds+accept)
@@ -285,9 +301,9 @@ func testRestoredBoundedPickAccept(t *testing.T, ctx context.Context, db *sql.DB
 			{"skip", " when conflict skip"}, {"accept", accept},
 		}
 		for _, mode := range modes {
-			exec(t, "create table pick_accept.dst_"+mode.name+"(k int primary key,v int)")
+			exec(t, ctx, "create table pick_accept.dst_"+mode.name+"(k int primary key,v int)")
 		}
-		exec(t, "create snapshot pick_accept_saved for table pick_accept src",
+		exec(t, ctx, "create snapshot pick_accept_saved for table pick_accept src",
 			"delete from pick_accept.src where k=2", lo,
 			"restore table pick_accept.src {snapshot=pick_accept_saved}", hi)
 		check := func(t *testing.T, want string) {
@@ -295,21 +311,21 @@ func testRestoredBoundedPickAccept(t *testing.T, ctx context.Context, db *sql.DB
 			for _, mode := range modes {
 				t.Run(mode.name, func(t *testing.T) {
 					dst := "dst_" + mode.name
-					exec(t, "data branch pick pick_accept.src into pick_accept."+dst+bounds+mode.clause)
+					exec(t, ctx, "data branch pick pick_accept.src into pick_accept."+dst+bounds+mode.clause)
 					checkRows(t, dst, want)
 				})
 			}
 		}
 		t.Run("restore_only", func(t *testing.T) { check(t, "") })
-		exec(t, "drop snapshot pick_accept_hi", "insert into pick_accept.src values(3,80)", hi)
+		exec(t, ctx, "drop snapshot pick_accept_hi", "insert into pick_accept.src values(3,80)", hi)
 		t.Run("post_restore_insert", func(t *testing.T) { check(t, "3:80") })
 	})
 
 	t.Run("shared_restored_root", func(t *testing.T) {
 		fixture(t, "(1,10),(2,20)")
-		exec(t, "drop table pick_accept.src")
+		exec(t, ctx, "drop table pick_accept.src")
 		restore(t, "root")
-		exec(t, "data branch create table pick_accept.src from pick_accept.root",
+		exec(t, ctx, "data branch create table pick_accept.src from pick_accept.root",
 			"update pick_accept.src set v=11 where k=1", "insert into pick_accept.src values(8,80)",
 			"update pick_accept.root set v=12 where k=1", "insert into pick_accept.root values(8,85)",
 			lo, "update pick_accept.src set v=10 where k=1", "delete from pick_accept.src where k=8", hi,
@@ -321,7 +337,7 @@ func testRestoredBoundedPickAccept(t *testing.T, ctx context.Context, db *sql.DB
 		t.Run("recreated_column_"+table, func(t *testing.T) {
 			fixture(t, "(1,10),(2,20)")
 			restore(t, "src")
-			exec(t, "alter table pick_accept."+table+" drop column v, algorithm=copy",
+			exec(t, ctx, "alter table pick_accept."+table+" drop column v, algorithm=copy",
 				"alter table pick_accept."+table+" add column v int, algorithm=copy",
 				lo, "insert into pick_accept.src values(3,80)", hi)
 			_, err := db.ExecContext(ctx, "data branch pick pick_accept.src into pick_accept.root"+bounds+accept)
@@ -337,7 +353,7 @@ func testRestoredBoundedPickAccept(t *testing.T, ctx context.Context, db *sql.DB
 	t.Run("renamed_column", func(t *testing.T) {
 		fixture(t, "(1,10),(2,20)")
 		restore(t, "src")
-		exec(t, lo, "alter table pick_accept.src change column v renamed int, algorithm=copy",
+		exec(t, ctx, lo, "alter table pick_accept.src change column v renamed int, algorithm=copy",
 			"delete from pick_accept.src where k=2", "insert into pick_accept.src values(3,80)", hi,
 			"data branch pick pick_accept.src into pick_accept.root"+bounds+accept)
 		checkRows(t, "root", "1:10,3:80")
@@ -346,7 +362,7 @@ func testRestoredBoundedPickAccept(t *testing.T, ctx context.Context, db *sql.DB
 	t.Run("renamed_column_to_null", func(t *testing.T) {
 		fixture(t, "(1,10),(2,20)")
 		restore(t, "src")
-		exec(t, lo, "alter table pick_accept.src change column v intermediate int, algorithm=copy",
+		exec(t, ctx, lo, "alter table pick_accept.src change column v intermediate int, algorithm=copy",
 			"alter table pick_accept.src change column intermediate renamed int, algorithm=copy",
 			"update pick_accept.src set renamed=null where k=1", hi,
 			"data branch pick pick_accept.src into pick_accept.root"+bounds+accept)
@@ -356,7 +372,7 @@ func testRestoredBoundedPickAccept(t *testing.T, ctx context.Context, db *sql.DB
 	t.Run("renamed_column_equal_reinsert", func(t *testing.T) {
 		fixture(t, "(1,10),(2,20)")
 		restore(t, "src")
-		exec(t, "update pick_accept.root set v=99 where k=2", lo,
+		exec(t, ctx, "update pick_accept.root set v=99 where k=2", lo,
 			"alter table pick_accept.src change column v renamed int, algorithm=copy",
 			"delete from pick_accept.src where k=2", "insert into pick_accept.src values(2,20)", hi,
 			"data branch pick pick_accept.src into pick_accept.root"+bounds+" keys(2)"+accept)
@@ -366,7 +382,7 @@ func testRestoredBoundedPickAccept(t *testing.T, ctx context.Context, db *sql.DB
 	t.Run("renamed_primary_key_delete", func(t *testing.T) {
 		fixture(t, "(1,10),(2,20),(3,30)")
 		restore(t, "src")
-		exec(t, lo, "alter table pick_accept.src change column k intermediate int, algorithm=copy",
+		exec(t, ctx, lo, "alter table pick_accept.src change column k intermediate int, algorithm=copy",
 			"alter table pick_accept.src change column intermediate renamed int, algorithm=copy",
 			"delete from pick_accept.src where renamed in (2,3)", hi,
 			"data branch pick pick_accept.src into pick_accept.root"+bounds+" keys(2)"+accept)
