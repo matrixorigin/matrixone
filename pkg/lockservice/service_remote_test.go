@@ -1805,21 +1805,25 @@ func TestGetLockWithBindTimeout(t *testing.T) {
 	)
 }
 
-// Observe the actual owner reply before the generic error path can turn
-// an unrelated transport or server failure into a successful bind refresh.
+// Capture the deadline at dispatch and the owner reply before generic
+// error handling can turn an unrelated failure into a successful refresh.
 type bindNotFoundObserver struct {
 	Client
 	txnID     []byte
 	serviceID string
-	replies   []error
+	calls     int
+	deadline  time.Time
+	reply     error
 }
 
 func (c *bindNotFoundObserver) Send(ctx context.Context, req *pb.Request) (*pb.Response, error) {
-	observe := req.Method == pb.Method_Lock && req.LockTable.ServiceID == c.serviceID && bytes.Equal(req.Lock.TxnID, c.txnID)
-	resp, err := c.Client.Send(ctx, req)
-	if observe {
-		c.replies = append(c.replies, err)
+	if req.Method != pb.Method_Lock || req.LockTable.ServiceID != c.serviceID || !bytes.Equal(req.Lock.TxnID, c.txnID) {
+		return c.Client.Send(ctx, req)
 	}
+	c.calls++
+	c.deadline, _ = ctx.Deadline()
+	resp, err := c.Client.Send(ctx, req)
+	c.reply = err
 	return resp, err
 }
 
@@ -1863,9 +1867,13 @@ func TestLockWithBindNotFound(t *testing.T) {
 			// Only a fresh transaction reaches s3 and refreshes from the allocator.
 			// Use the fixture deadline for real RPCs. TestRemoteBindNotFoundDeadline
 			// checks the 200ms boundary independently of scheduling and dial time.
+			callerDeadline, ok := ctx.Deadline()
+			require.True(t, ok)
 			_, err = l2.Lock(ctx, table, rows, txnID3, opts)
-			require.Len(t, observer.replies, 1)
-			require.True(t, moerr.IsMoErrCode(observer.replies[0], moerr.ErrLockTableNotFound), "s3 reply: %v", observer.replies[0])
+			require.Equal(t, 1, observer.calls, "expected one txn3 Lock to s3")
+			require.True(t, observer.deadline.Equal(callerDeadline),
+				"txn3 Lock deadline changed from %v to %v", callerDeadline, observer.deadline)
+			require.True(t, moerr.IsMoErrCode(observer.reply, moerr.ErrLockTableNotFound), "s3 reply: %v", observer.reply)
 			require.True(t, moerr.IsMoErrCode(err, moerr.ErrLockTableBindChanged), "%v", err)
 
 			checkBind(
