@@ -211,9 +211,6 @@ type Session struct {
 	// session system variable is known to be captured by the proxy's raw SET
 	// replay stream. A prepared assignment is not visible to that stream.
 	migrationSystemVarReplayable map[string]bool
-	// Login clones mutable account defaults outside the proxy's SET journal.
-	// The target login may observe a different generation of those defaults.
-	migrationInheritedGlobalDefaults bool
 	// tempTables records the relationship between the temporary table created by the session and the actual table.
 	// Key: dbName.alias, Value: realName
 	tempTables map[string]string
@@ -559,7 +556,6 @@ func (ses *Session) initSystemVariablesFromGlobal(ctx context.Context, sv *Syste
 	ses.mu.Lock()
 	ses.gSysVars = sv
 	ses.sesSysVars = sessionVars
-	ses.migrationInheritedGlobalDefaults = true
 	if ses.errInfo != nil {
 		ses.errInfo.setMaxCnt(maxErrorCount)
 	}
@@ -736,11 +732,6 @@ func (ses *Session) restoreMigrationSystemVarReplayability(
 func (ses *Session) hasUnreplayableMigrationSystemVars() bool {
 	ses.mu.Lock()
 	defer ses.mu.Unlock()
-	// A few captured SETs cannot establish the full login baseline. This
-	// includes the initial SQL mode used to interpret the journal itself.
-	if ses.migrationInheritedGlobalDefaults {
-		return true
-	}
 	for _, replayable := range ses.migrationSystemVarReplayable {
 		if !replayable {
 			return true
@@ -4876,14 +4867,18 @@ func Migrate(ctx context.Context, ses *Session, req *query.MigrateConnToRequest)
 					return moerr.AttachCause(migrationCtx, err)
 				}
 				ses.markMigrationSystemVarReplayable(
-					migrationNextTxnIsolationKey, false)
+					migrationNextTxnIsolationKey, req.SystemVariablesReplayable)
 				continue
 			}
 			if err := ses.restoreSessionSysVar(migrationCtx, variable.name, variable.value); err != nil {
 				return moerr.AttachCause(migrationCtx, err)
 			}
 			ses.markMigrationSystemVarReplayable(variable.name, req.SystemVariablesReplayable)
-			ses.applySessionSysVarSideEffects(variable.name, variable.value)
+			if variable.runtimeValuePresent {
+				ses.applySessionSysVarSideEffects(variable.name, variable.runtimeValue)
+			} else {
+				ses.applySessionSysVarSideEffects(variable.name, variable.value)
+			}
 			// The typed snapshot carries only the final value. Invalidate for
 			// both cache-control variables so a source toggle (0->1 or 1->0)
 			// cannot leave stale target entries after migration.
@@ -4893,20 +4888,8 @@ func Migrate(ctx context.Context, ses *Session, req *query.MigrateConnToRequest)
 		}
 	} else {
 		for _, stmt := range req.SetVarStmts {
-			input := &UserInput{sql: stmt}
-			if req.UserDefinedVarsExported {
-				set, err := migrationSystemSet(migrationCtx, ses, stmt)
-				if err != nil {
-					return err
-				}
-				if len(set.Assignments) == 0 {
-					set.Free()
-					continue
-				}
-				input = &UserInput{stmt: set, isInternalInput: true}
-			}
 			tempExecCtx := &ExecCtx{reqCtx: migrationCtx, inMigration: true, ses: ses}
-			err := doComQuery(ses, tempExecCtx, input)
+			err := doComQuery(ses, tempExecCtx, &UserInput{sql: stmt})
 			tempExecCtx.Close()
 			if err != nil {
 				return moerr.AttachCause(migrationCtx, err)
@@ -4951,6 +4934,8 @@ func Migrate(ctx context.Context, ses *Session, req *query.MigrateConnToRequest)
 
 func (ses *Session) applySessionSysVarSideEffects(name string, value interface{}) {
 	switch strings.ToLower(name) {
+	case "runtime_filter_limit_in", "runtime_filter_limit_bloom_filter":
+		moruntime.ServiceRuntime(ses.service).SetGlobalVariables(strings.ToLower(name), value)
 	case "disable_agg_statement":
 		boolVal := InitSystemVariableBoolType("_")
 		ses.disableAgg = boolVal.IsTrue(value)

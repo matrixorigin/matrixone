@@ -31,10 +31,7 @@ import (
 
 const maxMigrateUserDefinedVarsSize = 16 << 20
 
-const (
-	migrationNextTxnIsolationKey = transactionIsolationSystemVariable + ":next"
-	migrationGlobalSetKey        = ":global-set"
-)
+const migrationNextTxnIsolationKey = transactionIsolationSystemVariable + ":next"
 
 func isMigrationSnapshotSizeLimitError(err error) bool {
 	return err != nil &&
@@ -271,9 +268,11 @@ func decodeUserDefinedVars(
 }
 
 type migratedSystemVariable struct {
-	name            string
-	value           any
-	nextTransaction bool
+	name                string
+	value               any
+	runtimeValue        any
+	runtimeValuePresent bool
+	nextTransaction     bool
 }
 
 func decodeSessionSystemVars(ctx context.Context, vars []*query.MigrateSystemVariable) ([]migratedSystemVariable, error) {
@@ -318,14 +317,17 @@ func decodeSessionSystemVars(ctx context.Context, vars []*query.MigrateSystemVar
 		if err != nil {
 			return nil, err
 		}
-		if item.RuntimeValue != nil {
-			// Decode legacy fields for wire compatibility. The destination
-			// service owns its runtime configuration.
+		var runtimeValue any
+		runtimeValuePresent := item.RuntimeValue != nil
+		if runtimeValuePresent {
+			// Older sources may send optimizer_hints in RuntimeValue. Decode it
+			// for compatibility, but migration never applies it to CN runtime.
 			if name != "optimizer_hints" && !hasMigrationRuntimeSideEffect(name) {
 				return nil, moerr.NewInternalErrorf(ctx,
 					"runtime side effect is invalid for session system variable %q", name)
 			}
-			if _, err := decodeUserDefinedVarValue(ctx, item.RuntimeValue); err != nil {
+			runtimeValue, err = decodeUserDefinedVarValue(ctx, item.RuntimeValue)
+			if err != nil {
 				return nil, err
 			}
 		}
@@ -335,9 +337,11 @@ func decodeSessionSystemVars(ctx context.Context, vars []*query.MigrateSystemVar
 			}
 		}
 		migrated := migratedSystemVariable{
-			name:            name,
-			value:           value,
-			nextTransaction: item.NextTransaction,
+			name:                name,
+			value:               value,
+			runtimeValue:        runtimeValue,
+			runtimeValuePresent: runtimeValuePresent,
+			nextTransaction:     item.NextTransaction,
 		}
 		if isTransactionReadOnlySystemVariable(name) {
 			if readOnlyIndex < 0 {

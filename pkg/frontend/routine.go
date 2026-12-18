@@ -972,11 +972,9 @@ func (rt *Routine) migrateConnectionFromActionWithCapabilities(
 	resp.PreparedStmtCursorsChecked = true
 	resp.PreparedStmtLongDataChecked = true
 	resp.FoundRows = ses.GetLastFoundRows()
-	// Legacy export requires proof that the proxy journal reconstructs the
-	// session values, including defaults inherited from the account at login.
-	resp.UserDefinedVarsReplayable = !ses.hasUnreplayableMigrationUserVars()
-	resp.SystemVariablesReplayable = !needsSystemSnapshot && !ses.hasUnreplayableMigrationSystemVars()
 	if currentProtocolVersion(ses.proc) >= defines.MORPCVersion22 {
+		resp.UserDefinedVarsReplayable = !ses.hasUnreplayableMigrationUserVars()
+		resp.SystemVariablesReplayable = !needsSystemSnapshot && !ses.hasUnreplayableMigrationSystemVars()
 		var userVars []*query.MigrateUserDefinedVar
 		var userVarsExported bool
 		vars, err := ses.snapshotUserDefinedVars(operationCtx)
@@ -1011,9 +1009,9 @@ func (rt *Routine) migrateConnectionFromActionWithCapabilities(
 		resp.UserDefinedVarsExported = userVarsExported
 		resp.SystemVariables = systemVars
 		resp.SystemVariablesExported = systemVarsExported
-	} else if !resp.UserDefinedVarsReplayable || !resp.SystemVariablesReplayable {
-		// Pre-v22 source exports rely on the proxy journal for session
-		// assignments. Reject state that journal cannot reconstruct.
+	} else if needsSystemSnapshot || ses.hasUnreplayableMigrationUserVars() {
+		// Legacy exports cannot carry the mode of prepared DO or evaluated
+		// user variables from statements such as DO.
 		return moerr.GetOkExpectedNotSafeToStartTransfer()
 	}
 	for i, st := range prepareStmts {

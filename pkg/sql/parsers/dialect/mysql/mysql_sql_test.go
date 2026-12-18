@@ -8063,6 +8063,23 @@ func TestDoExpressions(t *testing.T) {
 	}
 }
 
+func TestDoParameterMarkers(t *testing.T) {
+	stmts, err := Parse(t.Context(), "do ?; do '?'; do (select ?); begin select ?; do 1; do (select ?); end", 1)
+	require.NoError(t, err)
+	defer func() {
+		for _, stmt := range stmts {
+			stmt.Free()
+		}
+	}()
+	require.Len(t, stmts, 4)
+	require.True(t, stmts[0].(*tree.Do).HasParameterMarkers)
+	require.False(t, stmts[1].(*tree.Do).HasParameterMarkers)
+	require.True(t, stmts[2].(*tree.Do).HasParameterMarkers)
+	body := stmts[3].(*tree.CompoundStmt)
+	require.False(t, body.Stmts[1].(*tree.Do).HasParameterMarkers)
+	require.True(t, body.Stmts[2].(*tree.Do).HasParameterMarkers)
+}
+
 func TestUnpivotKeywordPreservesIdentifierUses(t *testing.T) {
 	for _, sql := range []string{
 		"select unpivot from unpivot",

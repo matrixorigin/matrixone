@@ -15,13 +15,10 @@
 package proxy
 
 import (
-	"bytes"
 	"context"
 	"fmt"
-	"io"
 	"net"
 	"os"
-	"strings"
 	"testing"
 	"time"
 
@@ -128,10 +125,7 @@ func runTestWithQueryServiceHandlersAndRefresh(
 				if !req.MigrateConnFromRequest.LastInsertIDMigrationSupported {
 					return moerr.NewInternalError(ctx, "missing LAST_INSERT_ID migration capability")
 				}
-				resp.MigrateConnFromResponse = &pb.MigrateConnFromResponse{
-					Principal:                     &pb.MigrateSessionPrincipal{},
-					UserDefinedVarsReplayable:     true,
-					SystemVariablesReplayable:     true,
+				resp.MigrateConnFromResponse = &pb.MigrateConnFromResponse{Principal: &pb.MigrateSessionPrincipal{},
 					DB:                            "d1",
 					LastAffectedRows:              7,
 					LastInsertID:                  13,
@@ -303,12 +297,9 @@ func TestQueryServiceMigrateToClearsReadDeadlineAfterControlReads(t *testing.T) 
 		defer sc.Close()
 
 		cc.migration.setVarStmts = []string{"set @mode = 'PIPES_AS_CONCAT'"}
-		require.NoError(t, cc.migrateConnTo(sc, &pb.MigrateConnFromResponse{
-			Principal:                 &pb.MigrateSessionPrincipal{},
-			UserDefinedVarsReplayable: true,
-			SystemVariablesReplayable: true,
-			LastAffectedRows:          7,
-			LastInsertIDExported:      true,
+		require.NoError(t, cc.migrateConnTo(sc, &pb.MigrateConnFromResponse{Principal: &pb.MigrateSessionPrincipal{},
+			LastAffectedRows:     7,
+			LastInsertIDExported: true,
 		}))
 		assert.Equal(t, []string{
 			"/* cloud_nonuser */ set transferred=1;",
@@ -331,7 +322,7 @@ func TestQueryServiceMigrateToRejectsReadDeadlineClearFailure(t *testing.T) {
 		}
 		defer sc.Close()
 
-		err := cc.migrateConnTo(sc, &pb.MigrateConnFromResponse{Principal: &pb.MigrateSessionPrincipal{}, UserDefinedVarsReplayable: true, SystemVariablesReplayable: true, LastInsertIDExported: true})
+		err := cc.migrateConnTo(sc, &pb.MigrateConnFromResponse{Principal: &pb.MigrateSessionPrincipal{}, LastInsertIDExported: true})
 		assert.ErrorContains(t, err, "read deadline clear failed")
 		assert.False(t, raw.readDeadline().IsZero(),
 			"a failed clear must not make the backend eligible for handoff")
@@ -354,14 +345,6 @@ func TestQueryServiceMigrateToRejectsDependentPreparedOnOldTarget(t *testing.T) 
 			PrepareStmts:         []*pb.PrepareStmt{{Name: "p", SQL: "select 1", RequiredProtocolVersion: defines.MORPCVersion112}},
 		})
 		assert.ErrorContains(t, err, "requires protocol version 112")
-		for _, version := range []int64{defines.MORPCVersion20, defines.MORPCVersion21} {
-			targetRuntime.SetGlobalVariables(runtime.MOProtocolVersion, version)
-			err = cc.migrateConnTo(sc, &pb.MigrateConnFromResponse{Principal: &pb.MigrateSessionPrincipal{},
-				LastInsertIDExported: true, SystemVariablesExported: true, SystemVariablesReplayable: true,
-				PrepareStmts: []*pb.PrepareStmt{{SQL: "do @x:=1", RequiredProtocolVersion: defines.MORPCVersion22}},
-			})
-			require.ErrorContains(t, err, "requires protocol version 22")
-		}
 		assert.Empty(t, sc.statements, "no target session mutation before admission")
 	})
 }
@@ -441,12 +424,9 @@ func TestQueryServiceMigrateToAllowsZeroFoundRowsForPreV22Target(t *testing.T) {
 		sc := &recordingMigrationServerConn{mockServerConn: newMockServerConn(local)}
 		defer sc.Close()
 
-		assert.NoError(t, cc.migrateConnTo(sc, &pb.MigrateConnFromResponse{
-			Principal:                 &pb.MigrateSessionPrincipal{},
-			UserDefinedVarsReplayable: true,
-			SystemVariablesReplayable: true,
-			LastAffectedRows:          7,
-			LastInsertIDExported:      true,
+		assert.NoError(t, cc.migrateConnTo(sc, &pb.MigrateConnFromResponse{Principal: &pb.MigrateSessionPrincipal{},
+			LastAffectedRows:     7,
+			LastInsertIDExported: true,
 		}))
 		assert.Equal(t, []string{"/* cloud_nonuser */ set transferred=1;"}, sc.statements)
 	})
@@ -472,12 +452,9 @@ func TestQueryServiceMigrateToCarriesTemporaryTables(t *testing.T) {
 		sc := &recordingMigrationServerConn{mockServerConn: newMockServerConn(local)}
 		defer sc.Close()
 
-		require.NoError(t, cc.migrateConnTo(sc, &pb.MigrateConnFromResponse{
-			Principal:                 &pb.MigrateSessionPrincipal{},
-			UserDefinedVarsReplayable: true,
-			SystemVariablesReplayable: true,
-			TempTables:                tables,
-			LastInsertIDExported:      true,
+		require.NoError(t, cc.migrateConnTo(sc, &pb.MigrateConnFromResponse{Principal: &pb.MigrateSessionPrincipal{},
+			TempTables:           tables,
+			LastInsertIDExported: true,
 		}))
 		assert.Equal(t, []string{"/* cloud_nonuser */ set transferred=1;"}, sc.statements)
 	})
@@ -511,444 +488,6 @@ func TestQueryServiceMigrateToRejectsTemporaryTablesForPreV38Target(t *testing.T
 		assert.ErrorContains(t, err, "cannot migrate temporary tables to a pre-v38 target")
 		assert.Empty(t, sc.statements)
 	})
-}
-
-func TestSetPacketCaptureMigration(t *testing.T) {
-	const limit = defaultBufLen + defaultExtraBufLen
-	cn := metadata.CNService{ServiceID: "s1", SQLAddress: "pipe"}
-	runTestWithQueryService(t, cn, func(cc *clientConn, _ string) {
-		for _, size := range []int{2059, limit, limit + 1} {
-			t.Run(fmt.Sprint(size), func(t *testing.T) {
-				cc.migration = migration{}
-				cc.tun = newTunnel(t.Context(), runtime.DefaultRuntime().Logger(), nil)
-				defer cc.tun.Close()
-				const stmt = "set autocommit = 0"
-				sql := stmt + strings.Repeat(" ", size-preRecvLen-len(stmt))
-				wire := makeSimplePacket(sql)
-				// Exactly the tracking prefix is available on the first TCP read.
-				reader := io.MultiReader(bytes.NewReader(wire[:11]), bytes.NewReader(wire[11:]))
-				forwardClientCommand(t, cc, reader, wire)
-				require.Empty(t, cc.migration.setVarStmts)
-				cc.tun.trackServerResponse(makeOKPacket(8))
-
-				local, remote := net.Pipe()
-				defer remote.Close()
-				sc := &recordingMigrationServerConn{mockServerConn: newMockServerConn(local)}
-				defer sc.Close()
-				info := &pb.MigrateConnFromResponse{
-					Principal: &pb.MigrateSessionPrincipal{}, UserDefinedVarsReplayable: true, SystemVariablesReplayable: true, LastInsertIDExported: true, LastAffectedRows: 7,
-				}
-				if size <= limit {
-					require.Equal(t, []string{sql}, cc.migration.setVarStmts)
-					require.Equal(t, []string{sql}, cc.migration.systemSetVarStmts)
-					require.NoError(t, cc.migrateConnTo(sc, info))
-					require.Equal(t, []string{"/* cloud_nonuser */ set transferred=1;", sql}, sc.statements)
-					return
-				}
-				require.Empty(t, cc.migration.setVarStmts)
-				require.Empty(t, cc.migration.systemSetVarStmts)
-				// A later OK cannot fill a gap in either journal.
-				trackSetForTest(t, cc, "set time_zone = '+01:00'")
-				cc.tun.trackServerResponse(makeOKPacket(8))
-				require.ErrorIs(t, cc.migrateConnTo(sc, info), moerr.GetOkExpectedNotSafeToStartTransfer())
-				info.UserDefinedVarsExported = true
-				require.ErrorIs(t, cc.migrateConnTo(sc, info), moerr.GetOkExpectedNotSafeToStartTransfer())
-				info.UserDefinedVarsExported, info.SystemVariablesExported = false, true
-				require.ErrorIs(t, cc.migrateConnTo(sc, info), moerr.GetOkExpectedNotSafeToStartTransfer())
-				require.Empty(t, sc.statements)
-				info.UserDefinedVarsExported = true
-				require.NoError(t, cc.migrateConnTo(sc, info))
-				require.Equal(t, []string{"/* cloud_nonuser */ set transferred=1;"}, sc.statements)
-			})
-		}
-	})
-}
-
-func TestRejectedSetMigration(t *testing.T) {
-	cc := &clientConn{tun: &tunnel{}}
-	trackSetForTest(t, cc, "set names latin1")
-	require.Empty(t, cc.migration.setVarStmts)
-	cc.tun.trackServerResponse([]byte{4, 0, 0, 1, 0xff, 0x5b, 4, 'x'})
-	require.False(t, cc.tun.hasUntransferableClientState())
-	require.Empty(t, cc.migration.systemSetVarStmts)
-	require.True(t, cc.tun.journalIncomplete.Load())
-}
-
-func TestSuccessfulSetMigrationOrder(t *testing.T) {
-	const mode = "SET sql_mode='NO_BACKSLASH_ESCAPES'"
-	const hints = "SET optimizer_hints='a,b'"
-	const mixed = "SET @dir='C:/', sql_select_limit=7, @color='#fff'"
-	cn := metadata.CNService{ServiceID: "s1", SQLAddress: "pipe"}
-	handler := func(ctx context.Context, req *pb.Request, resp *pb.Response, _ *morpc.Buffer) error {
-		assert.Equal(t, []string{
-			"set autocommit=1", "set time_zone = '+01:00'",
-			mode, hints, "set sql_select_limit=7",
-		}, req.MigrateConnToRequest.SetVarStmts)
-		resp.MigrateConnToResponse = &pb.MigrateConnToResponse{PrincipalVerified: true, Success: true}
-		return nil
-	}
-	runTestWithQueryServiceHandler(t, cn, handler, func(cc *clientConn, _ string) {
-		cc.tun = &tunnel{}
-		trackSetForTest(t, cc, "set autocommit=1")
-		require.Empty(t, cc.migration.setVarStmts)
-		cc.tun.trackServerResponse([]byte{7, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0})
-		require.Equal(t, []string{"set autocommit=1"}, cc.migration.setVarStmts)
-		for _, stmt := range []string{
-			"set @skip=1, time_zone = '+01:00'",
-			mode, hints, mode, mixed,
-		} {
-			trackSetForTest(t, cc, stmt)
-			cc.tun.trackServerResponse(makeOKPacket(8))
-		}
-		require.False(t, cc.tun.journalIncomplete.Load())
-		local, remote := net.Pipe()
-		defer remote.Close()
-		sc := &recordingMigrationServerConn{mockServerConn: newMockServerConn(local)}
-		defer sc.Close()
-		info := &pb.MigrateConnFromResponse{Principal: &pb.MigrateSessionPrincipal{}, UserDefinedVarsReplayable: true, SystemVariablesReplayable: true, UserDefinedVarsExported: true, UserLevelLockReleaseSupported: true, LastInsertIDExported: true}
-		require.NoError(t, cc.migrateConnTo(sc, info))
-	})
-}
-
-func TestLegacySetMigrationPreservesDependencies(t *testing.T) {
-	const (
-		emptyMode     = "SET sql_mode=''"
-		ansiMode      = "SET sql_mode='ANSI_QUOTES'"
-		wait100       = "SET wait_timeout=100"
-		wait200       = "SET wait_timeout=200"
-		readWait      = "SET interactive_timeout=@@session.wait_timeout"
-		computedWait  = "SET wait_timeout=100+100"
-		readZone      = "SET time_zone=@tz"
-		defaultColl   = "SET default_collation_for_utf8mb4='utf8mb4_general_ci'"
-		implicitNames = "SET NAMES utf8mb4"
-		defaultNames  = "SET NAMES DEFAULT"
-		serverCollA   = "SET GLOBAL collation_server='utf8mb4_general_ci'"
-		serverCollB   = "SET GLOBAL collation_server='utf8mb4_0900_ai_ci'"
-		migrationInit = "/* cloud_nonuser */ set transferred=1;"
-	)
-	cn := metadata.CNService{ServiceID: "s1", SQLAddress: "pipe"}
-	runTestWithQueryService(t, cn, func(cc *clientConn, _ string) {
-		for _, tc := range []struct {
-			name                    string
-			source, raw, systemOnly []string
-			needsSnapshot           bool
-		}{
-			{
-				name:       "user variable read across equivalent mode",
-				source:     []string{"SET @a=0", emptyMode, "SET @a=1", "SET @b=@a", emptyMode, "SET @a=1"},
-				raw:        []string{"SET @a=0", emptyMode, "SET @a=1", "SET @b=@a", "SET @a=1"},
-				systemOnly: []string{emptyMode},
-			},
-			{
-				name:   "user variable read before a repeated write",
-				source: []string{"SET @a=1", "SET @b=@a", "SET @a=2", "SET @a=1"},
-				raw:    []string{"SET @a=1", "SET @b=@a", "SET @a=2", "SET @a=1"},
-			},
-			{
-				name:          "system assignment reads a user variable",
-				needsSnapshot: true,
-				source:        []string{"SET @tz='+01:00'", readZone, "SET @tz='+02:00'", readZone},
-				raw:           []string{"SET @tz='+01:00'", readZone, "SET @tz='+02:00'", readZone},
-				systemOnly:    []string{readZone, readZone},
-			},
-			{
-				name:          "system variable read across equivalent mode",
-				needsSnapshot: true,
-				source:        []string{ansiMode, wait100, wait200, readWait, "SET sql_mode='ANSI_QUOTES,ANSI_QUOTES'", wait200},
-				raw:           []string{ansiMode, wait100, wait200, readWait, "SET sql_mode='ANSI_QUOTES,ANSI_QUOTES'", wait200},
-				systemOnly:    []string{ansiMode, wait100, wait200, readWait, "SET sql_mode='ANSI_QUOTES,ANSI_QUOTES'", wait200},
-			},
-			{
-				name:       "repeated computed RHS",
-				source:     []string{computedWait, wait100, computedWait},
-				raw:        []string{computedWait, wait100, computedWait},
-				systemOnly: []string{computedWait, wait100, computedWait},
-			},
-			{
-				name:          "implicit SET NAMES reads the default collation",
-				needsSnapshot: true,
-				source:        []string{defaultColl, implicitNames, implicitNames, defaultColl},
-				raw:           []string{defaultColl, implicitNames, implicitNames, defaultColl},
-				systemOnly:    []string{defaultColl, implicitNames, implicitNames, defaultColl},
-			},
-			{
-				name:          "SET NAMES DEFAULT reads each intervening server collation",
-				needsSnapshot: true,
-				source:        []string{serverCollA, defaultNames, defaultNames, serverCollB, defaultNames, defaultNames},
-			},
-		} {
-			t.Run(tc.name, func(t *testing.T) {
-				cc.migration = migration{}
-				cc.tun = &tunnel{}
-				for _, stmt := range tc.source {
-					trackSetForTest(t, cc, stmt)
-					cc.tun.trackServerResponse(makeOKPacket(8))
-				}
-				require.Equal(t, tc.raw, cc.migration.setVarStmts)
-				require.Equal(t, tc.systemOnly, cc.migration.systemSetVarStmts)
-
-				local, remote := net.Pipe()
-				defer remote.Close()
-				sc := &recordingMigrationServerConn{mockServerConn: newMockServerConn(local)}
-				defer sc.Close()
-				info := &pb.MigrateConnFromResponse{
-					Principal:                     &pb.MigrateSessionPrincipal{},
-					LastAffectedRows:              7,
-					LastInsertIDExported:          true,
-					UserDefinedVarsReplayable:     true,
-					SystemVariablesReplayable:     true,
-					UserLevelLockReleaseSupported: true,
-				}
-				if tc.needsSnapshot {
-					require.ErrorIs(t, cc.migrateConnTo(sc, info), moerr.GetOkExpectedNotSafeToStartTransfer())
-					require.Empty(t, sc.statements)
-					return
-				}
-				require.NoError(t, cc.migrateConnTo(sc, info))
-				require.Equal(t, append([]string{migrationInit}, tc.raw...), sc.statements)
-			})
-		}
-	})
-}
-
-func TestTransactionReadOnlyLegacySetJournal(t *testing.T) {
-	for _, tc := range []struct {
-		sql           string
-		needsSnapshot bool
-	}{
-		{"SET SESSION transaction_read_only = DEFAULT", true},
-		{"SET @@local.tx_read_only = 1 + 0", true},
-		{"SET SESSION transaction_read_only = 1", false},
-		{"SET SESSION tx_read_only = OFF", false},
-	} {
-		t.Run(tc.sql, func(t *testing.T) {
-			cc := &clientConn{tun: &tunnel{}}
-			trackSetForTest(t, cc, tc.sql)
-			require.False(t, cc.tun.journalIncomplete.Load())
-			cc.tun.trackServerResponse(makeOKPacket(8))
-			require.Equal(t, tc.needsSnapshot, cc.tun.journalIncomplete.Load())
-		})
-	}
-}
-
-func TestLegacyMigrationRequiresSystemSnapshot(t *testing.T) {
-	cn := metadata.CNService{ServiceID: "s1", SQLAddress: "pipe"}
-	runTestWithQueryService(t, cn, func(cc *clientConn, _ string) {
-		for _, sql := range []string{
-			`SET @d='C:\', SESSION "transaction_read_only"=DEFAULT, @c='#fff'`,
-			"SET SESSION TRANSACTION READ ONLY",
-			"SET SESSION TRANSACTION READ WRITE",
-			"SET TRANSACTION ISOLATION LEVEL READ COMMITTED",
-			"SET @saved=@@global.transaction_read_only, SESSION transaction_read_only=0",
-			"SET SESSION transaction_isolation=DEFAULT",
-			"SET NAMES DEFAULT",
-			"SET @marker=17, NAMES DEFAULT",
-			"SET @@transaction_isolation='READ-COMMITTED'",
-			"SET SESSION transaction_read_only=1",
-		} {
-			t.Run(sql, func(t *testing.T) {
-				tun := newTunnel(t.Context(), runtime.DefaultRuntime().Logger(), nil)
-				t.Cleanup(func() { require.NoError(t, tun.Close()) })
-				cc.tun, cc.migration = tun, migration{}
-				tun.cc = cc
-				query := func(sql string) {
-					wire := makeSimplePacket(sql)
-					forwardClientCommand(t, cc, bytes.NewReader(wire), wire)
-					tun.trackServerResponse(makeOKPacket(8))
-				}
-				switch sql {
-				case "SET SESSION transaction_read_only=1":
-					wire := makeSimplePacket(sql)
-					wire[4] = byte(frontend.COM_STMT_PREPARE)
-					forwardClientCommand(t, cc, bytes.NewReader(wire), wire)
-					tun.trackServerResponse(makePrepareOKPacket(0, 0))
-					require.False(t, tun.journalIncomplete.Load())
-					wire = makeStmtCommandPacket(frontend.COM_STMT_EXECUTE, 1, 0, 1, 0, 0, 0)
-					forwardClientCommand(t, cc, bytes.NewReader(wire), wire)
-					require.True(t, tun.journalIncomplete.Load())
-					tun.trackServerResponse(makeOKPacket(8))
-					wire = makeStmtCommandPacket(frontend.COM_STMT_CLOSE, 1)
-					forwardClientCommand(t, cc, bytes.NewReader(wire), wire)
-					require.Empty(t, cc.migration.setVarStmts)
-				default:
-					query("SET sql_mode='ANSI_QUOTES,NO_BACKSLASH_ESCAPES'")
-					query(sql)
-				}
-				require.True(t, tun.journalIncomplete.Load())
-				require.False(t, tun.hasInFlightClientRequest())
-
-				local, remote := net.Pipe()
-				t.Cleanup(func() { _ = remote.Close() })
-				sc := &recordingMigrationServerConn{mockServerConn: newMockServerConn(local)}
-				t.Cleanup(func() { require.NoError(t, sc.Close()) })
-				info := &pb.MigrateConnFromResponse{
-					Principal: &pb.MigrateSessionPrincipal{}, UserDefinedVarsReplayable: true, SystemVariablesReplayable: true, LastInsertIDExported: true, LastAffectedRows: 7,
-				}
-				require.ErrorIs(t, cc.migrateConnTo(sc, info), moerr.GetOkExpectedNotSafeToStartTransfer())
-				require.Empty(t, sc.statements)
-
-				if sql == "SET @@transaction_isolation='READ-COMMITTED'" {
-					query("START TRANSACTION")
-					query("COMMIT")
-					require.ErrorIs(t, cc.migrateConnTo(sc, info), moerr.GetOkExpectedNotSafeToStartTransfer())
-					require.Empty(t, sc.statements)
-				}
-
-				info.UserDefinedVarsExported = true
-				info.SystemVariablesExported = true
-				require.NoError(t, cc.migrateConnTo(sc, info))
-				require.Equal(t, []string{"/* cloud_nonuser */ set transferred=1;"}, sc.statements)
-
-				wire := makePayloadPacket(0, byte(frontend.COM_RESET_CONNECTION))
-				forwardClientCommand(t, cc, bytes.NewReader(wire), wire)
-				tun.trackServerResponse(makeOKPacket(8))
-				require.False(t, tun.journalIncomplete.Load())
-			})
-		}
-	})
-}
-
-func TestLegacyMigrationRejectsInheritedReadOnlyWithoutReplayProof(t *testing.T) {
-	cn := metadata.CNService{ServiceID: "s1", SQLAddress: "pipe"}
-	runTestWithQueryService(t, cn, func(cc *clientConn, _ string) {
-		targetRuntime := runtime.ServiceRuntime(cn.ServiceID)
-		oldVersion, hadVersion := targetRuntime.GetGlobalVariables(runtime.MOProtocolVersion)
-		t.Cleanup(func() {
-			if hadVersion {
-				targetRuntime.SetGlobalVariables(runtime.MOProtocolVersion, oldVersion)
-			} else {
-				targetRuntime.SetGlobalVariables(runtime.MOProtocolVersion, defines.MORPCLatestVersion)
-			}
-		})
-		targetRuntime.SetGlobalVariables(runtime.MOProtocolVersion, defines.MORPCVersion21)
-		local, remote := net.Pipe()
-		t.Cleanup(func() { _ = remote.Close() })
-		sc := &recordingMigrationServerConn{mockServerConn: newMockServerConn(local)}
-		t.Cleanup(func() { require.NoError(t, sc.Close()) })
-		info := &pb.MigrateConnFromResponse{
-			Principal: &pb.MigrateSessionPrincipal{}, LastInsertIDExported: true, LastAffectedRows: 7,
-			UserDefinedVarsExported: true, UserDefinedVarsReplayable: true, SystemVariablesExported: true,
-		}
-		require.ErrorContains(t, cc.migrateConnTo(sc, info), "complete raw replay")
-		require.Empty(t, sc.statements)
-		info.UserDefinedVarsExported, info.SystemVariablesExported = false, false
-		require.ErrorContains(t, cc.migrateConnTo(sc, info), "complete raw replay")
-		require.Empty(t, sc.statements)
-
-		targetRuntime.SetGlobalVariables(runtime.MOProtocolVersion, defines.MORPCVersion22)
-		info.UserDefinedVarsExported, info.SystemVariablesExported = true, true
-		require.NoError(t, cc.migrateConnTo(sc, info))
-		require.Equal(t, []string{"/* cloud_nonuser */ set transferred=1;"}, sc.statements)
-	})
-}
-
-func TestSetJournalSQLModeEquivalentPoolInit(t *testing.T) {
-	const first = "SET SESSION sql_mode='ANSI_QUOTES,NO_BACKSLASH_ESCAPES'"
-	const reordered = "SET SESSION sql_mode='NO_BACKSLASH_ESCAPES ,ansi_quotes '"
-	const duplicates = "SET SESSION sql_mode='ANSI_QUOTES,ANSI_QUOTES,NO_BACKSLASH_ESCAPES'"
-	const scopedZone = "SET @@session.time_zone='+00:00'"
-	for _, tc := range []struct {
-		name        string
-		stmts, want []string
-	}{
-		{"equivalent mode only", []string{first, reordered, duplicates}, []string{first}},
-		{"equivalent mode and scoped time zone", []string{first, scopedZone, reordered, scopedZone, duplicates, scopedZone}, []string{first, scopedZone}},
-		{"autocommit and scoped time zone", []string{"SET autocommit = 1", scopedZone}, []string{"SET autocommit = 1", scopedZone}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			cc := &clientConn{tun: &tunnel{}}
-			for range 50 {
-				for _, stmt := range tc.stmts {
-					trackSetForTest(t, cc, stmt)
-					cc.tun.trackServerResponse(makeOKPacket(8))
-				}
-			}
-			var wantBytes int
-			for _, stmt := range tc.want {
-				wantBytes += len(stmt)
-			}
-			require.Equal(t, tc.want, cc.migration.setVarStmts)
-			require.Equal(t, tc.want, cc.migration.systemSetVarStmts)
-			require.Equal(t, 2*wantBytes, cc.migration.journalBytes)
-			require.False(t, cc.tun.journalIncomplete.Load())
-		})
-	}
-}
-
-func TestSetJournalLiteralPoolInitByteLimit(t *testing.T) {
-	const mode = "SET @@session.sql_mode='NO_BACKSLASH_ESCAPES'"
-	const zone = `SET time_zone="+00:00"`
-	const names = "SET NAMES utf8mb4 COLLATE utf8mb4_unicode_ci"
-	for _, tc := range []struct {
-		name       string
-		repeats    int
-		stmts      []string
-		systemOnly bool
-	}{
-		{"mode and double-quoted time zone", 600, []string{mode, zone}, true},
-		{"mode and double-quoted time zone with colon assignment", 600, []string{mode, `SET time_zone:="+00:00"`}, true},
-		{"explicit charset and collation", 800, []string{names}, true},
-		{"implicit constant collation", 2000, []string{"SET NAMES latin1"}, true},
-		{"charset request", 2000, []string{"SET CHARSET utf8mb4"}, false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			cc := &clientConn{tun: &tunnel{}}
-			for range tc.repeats {
-				for _, stmt := range tc.stmts {
-					trackSetForTest(t, cc, stmt)
-					cc.tun.trackServerResponse(makeOKPacket(8))
-				}
-			}
-			require.False(t, cc.migration.journalDropped)
-			require.False(t, cc.tun.journalIncomplete.Load())
-			require.Equal(t, tc.stmts, cc.migration.setVarStmts)
-			var wantBytes int
-			for _, stmt := range tc.stmts {
-				wantBytes += len(stmt)
-			}
-			if tc.systemOnly {
-				require.Equal(t, tc.stmts, cc.migration.systemSetVarStmts)
-				wantBytes *= 2
-			} else {
-				require.Empty(t, cc.migration.systemSetVarStmts)
-			}
-			require.Equal(t, wantBytes, cc.migration.journalBytes)
-		})
-	}
-}
-
-func TestSetJournalIncompleteKeepsCharsetRepeats(t *testing.T) {
-	const names = "SET NAMES DEFAULT"
-	cc := &clientConn{tun: &tunnel{}}
-	trackSetForTest(t, cc, names)
-	cc.tun.trackServerResponse(makeOKPacket(8))
-	trackSetForTest(t, cc, "SET time_zone='invalid'")
-	cc.tun.trackServerResponse(makeErrPacket(8))
-	trackSetForTest(t, cc, names)
-	cc.tun.trackServerResponse(makeOKPacket(8))
-	require.True(t, cc.tun.journalIncomplete.Load())
-	require.Equal(t, []string{names, names}, cc.migration.setVarStmts)
-	require.Equal(t, []string{names, names}, cc.migration.systemSetVarStmts)
-	require.Equal(t, 4*len(names), cc.migration.journalBytes)
-}
-
-func TestSetJournalRejectedSQLMode(t *testing.T) {
-	const valid = "SET SESSION sql_mode='ANSI_QUOTES,NO_BACKSLASH_ESCAPES'"
-	const invalid = "NO_BACKSLASH_ESCAPES , ansi_quotes "
-	_, err := frontend.CanonicalSQLMode(invalid)
-	require.Error(t, err)
-
-	cc := &clientConn{tun: &tunnel{}}
-	trackSetForTest(t, cc, valid)
-	cc.tun.trackServerResponse(makeOKPacket(8))
-	trackSetForTest(t, cc, "SET SESSION sql_mode='"+invalid+"'")
-	cc.tun.trackServerResponse(makeErrPacket(8))
-
-	require.False(t, cc.tun.hasUntransferableClientState())
-	require.True(t, cc.tun.journalIncomplete.Load())
-	require.Equal(t, []string{valid}, cc.migration.setVarStmts)
-	require.Equal(t, []string{valid}, cc.migration.systemSetVarStmts)
-	require.Equal(t, 2*len(valid), cc.migration.journalBytes)
 }
 
 func TestQueryServiceMigrateToCarriesTypedUserVariables(t *testing.T) {
@@ -1034,233 +573,6 @@ func (s *recordingMigrationServerConn) ExecStmt(stmt internalStmt, resp chan<- [
 	return s.mockServerConn.ExecStmt(stmt, resp)
 }
 
-func TestMigrationNeverReplaysGlobalSet(t *testing.T) {
-	for _, tc := range []struct {
-		name, sql string
-		readOnly  int64
-	}{
-		{"standalone", "SET GLOBAL connect_timeout=30", 1},
-		{"mixed", "SET SESSION transaction_read_only=0, GLOBAL connect_timeout=30", 0},
-		{"qualified", "SET @@GLOBAL.connect_timeout=30", 1},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			cluster := clusterservice.NewMOCluster("", nil, 0, clusterservice.WithDisableRefresh(),
-				clusterservice.WithServices([]metadata.CNService{{ServiceID: "target", SQLAddress: "pipe", QueryAddress: "query"}}, nil))
-			t.Cleanup(cluster.Close)
-			var imports []*pb.MigrateConnToRequest
-			var targetProtocol int64 = defines.MORPCVersion21
-			var failImport bool
-			client := &disconnectQueryClient{send: func(ctx context.Context, addr string, req *pb.Request) (*pb.Response, error) {
-				require.Equal(t, "query", addr)
-				switch req.CmdMethod {
-				case pb.CmdMethod_GetProtocolVersion:
-					return &pb.Response{GetProtocolVersion: &pb.GetProtocolVersionResponse{Version: targetProtocol}}, nil
-				case pb.CmdMethod_MigrateConnTo:
-					if !req.MigrateConnToRequest.VerifyPrincipalOnly {
-						imports = append(imports, req.MigrateConnToRequest)
-						if failImport {
-							return nil, moerr.NewInternalError(ctx, "final import failed")
-						}
-					}
-					return &pb.Response{MigrateConnToResponse: &pb.MigrateConnToResponse{Success: true, PrincipalVerified: true}}, nil
-				default:
-					return nil, moerr.NewInternalError(ctx, "unexpected migration RPC")
-				}
-			}}
-			rawClient, closeClient := createNewClientConn(t)
-			t.Cleanup(closeClient)
-			cc := rawClient.(*clientConn)
-			cc.moCluster, cc.queryClient = cluster, client
-			cc.tun = &tunnel{}
-			for _, sql := range []string{"SET SESSION transaction_read_only=1", tc.sql} {
-				trackSetForTest(t, cc, sql)
-				cc.tun.trackServerResponse(makeOKPacket(8))
-			}
-			require.True(t, cc.tun.journalIncomplete.Load())
-			require.Empty(t, cc.migration.setVarStmts)
-			require.Empty(t, cc.migration.systemSetVarStmts)
-
-			local, remote := net.Pipe()
-			t.Cleanup(func() { _ = remote.Close() })
-			t.Cleanup(func() { _ = local.Close() })
-			// A newer admin write is already visible on the target.
-			connectTimeout, globalWrites := 60, 0
-			sc := &recordingShortHandshakeServerConn{
-				shortHandshakeServerConn: &shortHandshakeServerConn{mockServerConn: newMockServerConn(local)},
-				execFn: func(stmt internalStmt) (bool, error) {
-					require.Equal(t, cmdQuery, stmt.cmdType)
-					if stmt.s == tc.sql {
-						connectTimeout = 30
-						globalWrites++
-					}
-					return true, nil
-				},
-			}
-			info := &pb.MigrateConnFromResponse{
-				Principal: &pb.MigrateSessionPrincipal{}, LastInsertIDExported: true,
-				UserDefinedVarsReplayable: true, SystemVariablesReplayable: true,
-			}
-			require.ErrorIs(t, cc.migrateConnTo(sc, info), moerr.GetOkExpectedNotSafeToStartTransfer())
-			require.Empty(t, sc.statements)
-			info.UserDefinedVarsExported = true
-			info.SystemVariablesExported = true
-			info.SystemVariables = []*pb.MigrateSystemVariable{{
-				Name: "transaction_read_only",
-				Value: &plan.Expr{Expr: &plan.Expr_Lit{Lit: &plan.Literal{
-					Value: &plan.Literal_I64Val{I64Val: tc.readOnly},
-				}}},
-			}}
-			require.ErrorIs(t, cc.migrateConnTo(sc, info), moerr.GetOkExpectedNotSafeToStartTransfer())
-			require.Empty(t, sc.statements)
-			require.Empty(t, imports)
-
-			targetProtocol = defines.MORPCVersion22
-			require.NoError(t, cc.migrateConnTo(sc, info))
-			failImport = true
-			require.ErrorContains(t, cc.migrateConnTo(sc, info), "final import failed")
-			require.Len(t, imports, 2)
-			for _, req := range imports {
-				require.True(t, req.UserDefinedVarsExported)
-				require.True(t, req.SystemVariablesExported)
-				require.Equal(t, info.SystemVariables, req.SystemVariables)
-				require.Empty(t, req.SetVarStmts)
-			}
-			require.Equal(t, []internalStmt{
-				{cmdType: cmdQuery, s: "/* cloud_nonuser */ set transferred=1;"},
-				{cmdType: cmdQuery, s: "/* cloud_nonuser */ set transferred=1;"},
-			}, sc.statements)
-			require.Zero(t, globalWrites)
-			require.Equal(t, 60, connectTimeout)
-		})
-	}
-}
-
-type migrationCandidateRouter struct {
-	testRouter
-	candidate ServerConn
-}
-
-func (r *migrationCandidateRouter) Connect(*CNServer, *frontend.Packet, *tunnel) (ServerConn, []byte, error) {
-	return r.candidate, makeOKPacket(8), nil
-}
-
-func TestMigrationStopsAfterRejectedSQL(t *testing.T) {
-	const (
-		initSQL  = "/* cloud_nonuser */ set transferred=1;"
-		firstSet = "SET SESSION transaction_read_only=0"
-		lastSet  = "SET SESSION wait_timeout=200"
-	)
-	for _, tc := range []struct {
-		name, failAt, wantError string
-		transport               error
-		cancel                  bool
-		want                    []string
-	}{
-		{name: "initialization ERR", failAt: initSQL, wantError: "target rejected migration initialization", want: []string{initSQL}},
-		{name: "SET ERR", failAt: firstSet, wantError: "target rejected migration SET replay", want: []string{initSQL, firstSet}},
-		{name: "transport error", failAt: firstSet, transport: io.ErrUnexpectedEOF, want: []string{initSQL, firstSet}},
-		{name: "cancellation", failAt: firstSet, transport: context.Canceled, cancel: true, want: []string{initSQL, firstSet}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			cluster := clusterservice.NewMOCluster("", nil, 0, clusterservice.WithDisableRefresh(),
-				clusterservice.WithServices([]metadata.CNService{{ServiceID: "target", SQLAddress: "pipe", QueryAddress: "query"}}, nil))
-			t.Cleanup(cluster.Close)
-			sourceState := &pb.MigrateConnFromResponse{
-				Principal: &pb.MigrateSessionPrincipal{}, LastInsertIDExported: true,
-				UserDefinedVarsReplayable: true, SystemVariablesReplayable: true,
-				UserLevelLockReleaseSupported: true, PreparedStmtCursorsChecked: true, TempTableStateExported: true,
-			}
-			var preflight, imports int
-			client := &disconnectQueryClient{send: func(ctx context.Context, _ string, req *pb.Request) (*pb.Response, error) {
-				switch req.CmdMethod {
-				case pb.CmdMethod_MigrateConnFrom:
-					return &pb.Response{MigrateConnFromResponse: sourceState}, nil
-				case pb.CmdMethod_MigrateConnTo:
-					if req.MigrateConnToRequest.VerifyPrincipalOnly {
-						preflight++
-					} else {
-						imports++
-					}
-					return &pb.Response{MigrateConnToResponse: &pb.MigrateConnToResponse{Success: true, PrincipalVerified: true}}, nil
-				default:
-					return nil, moerr.NewInternalError(ctx, "unexpected migration RPC")
-				}
-			}}
-			rawClient, closeClient := createNewClientConn(t)
-			t.Cleanup(closeClient)
-			cc := rawClient.(*clientConn)
-			cc.moCluster, cc.queryClient = cluster, client
-			cc.migration.setVarStmts = []string{firstSet, lastSet}
-			ctx, cancel := context.WithCancel(t.Context())
-			defer cancel()
-			local, remote := net.Pipe()
-			t.Cleanup(func() { _ = remote.Close() })
-			t.Cleanup(func() { _ = local.Close() })
-			candidate := &recordingShortHandshakeServerConn{
-				shortHandshakeServerConn: &shortHandshakeServerConn{mockServerConn: newMockServerConn(local)},
-				execFn: func(stmt internalStmt) (bool, error) {
-					if stmt.s != tc.failAt {
-						return true, nil
-					}
-					if tc.cancel {
-						cancel()
-					}
-					return false, tc.transport
-				},
-			}
-			checkStatements := func() {
-				var statements []string
-				for _, stmt := range candidate.statements {
-					require.Equal(t, cmdQuery, stmt.cmdType)
-					statements = append(statements, stmt.s)
-				}
-				require.Equal(t, tc.want, statements)
-				require.Zero(t, imports, "rejected SQL must stop before final import")
-			}
-			err := cc.migrateConnToContext(ctx, candidate, sourceState)
-			if tc.transport != nil {
-				require.ErrorIs(t, err, tc.transport)
-			} else {
-				require.ErrorContains(t, err, tc.wantError)
-			}
-			require.Equal(t, 1, preflight)
-			checkStatements()
-			if tc.cancel {
-				return
-			}
-
-			// Exercise the candidate owner too. A failed transfer closes the
-			// candidate and keeps the original tunnel endpoint usable.
-			candidate.statements = nil
-			cc.router = &migrationCandidateRouter{testRouter: testRouter{mod: routerReturnErrSecondTime}, candidate: candidate}
-			tun := newTunnel(ctx, cc.log, cc.counterSet)
-			t.Cleanup(func() { require.NoError(t, tun.Close()) })
-			cc.tun, tun.cc = tun, cc
-			source, peer := net.Pipe()
-			t.Cleanup(func() { _ = peer.Close() })
-			sourceConn := newMockServerConn(source)
-			tun.mu.sc = sourceConn
-			tun.mu.serverConn = newMySQLConn(connServerName, source, 0, tun.reqC, tun.respC, false, sourceConn.ConnID())
-			require.Error(t, tun.doReplaceConnection(ctx, false, transferByRebalance))
-			require.Equal(t, 2, preflight)
-			checkStatements()
-			require.Equal(t, 1, candidate.closeCount)
-			require.Same(t, sourceConn, tun.mu.sc)
-			require.NoError(t, source.SetReadDeadline(time.Now().Add(defaultTransferTimeout)))
-			writeResult := make(chan error, 1)
-			go func() {
-				_, err := peer.Write([]byte{0x42})
-				writeResult <- err
-			}()
-			var result [1]byte
-			_, err = io.ReadFull(tun.mu.sc.RawConn(), result[:])
-			require.NoError(t, err)
-			require.NoError(t, <-writeResult)
-			require.Equal(t, [1]byte{0x42}, result)
-		})
-	}
-}
-
 func TestQueryServiceMigrateToFallsBackForPreV22Target(t *testing.T) {
 	cn := metadata.CNService{ServiceID: "s1", SQLAddress: "pipe"}
 	handler := func(ctx context.Context, req *pb.Request, resp *pb.Response, _ *morpc.Buffer) error {
@@ -1268,18 +580,10 @@ func TestQueryServiceMigrateToFallsBackForPreV22Target(t *testing.T) {
 		if migration == nil {
 			return moerr.NewInternalError(ctx, "bad request")
 		}
-		if migration.UserDefinedVarsExported {
-			assert.True(t, migration.SystemVariablesExported)
-			assert.Empty(t, migration.SetVarStmts)
-			if assert.Len(t, migration.UserDefinedVars, 1) {
-				assert.Equal(t, "x", migration.UserDefinedVars[0].Name)
-				assert.Equal(t, int64(2), migration.UserDefinedVars[0].Value.GetLit().GetI64Val())
-			}
-		} else {
-			assert.False(t, migration.SystemVariablesExported)
-			assert.Empty(t, migration.UserDefinedVars)
-			assert.Empty(t, migration.SystemVariables)
-		}
+		assert.False(t, migration.UserDefinedVarsExported)
+		assert.False(t, migration.SystemVariablesExported)
+		assert.Empty(t, migration.UserDefinedVars)
+		assert.Empty(t, migration.SystemVariables)
 		resp.MigrateConnToResponse = &pb.MigrateConnToResponse{PrincipalVerified: true, Success: true}
 		return nil
 	}
@@ -1312,27 +616,6 @@ func TestQueryServiceMigrateToFallsBackForPreV22Target(t *testing.T) {
 			"/* cloud_nonuser */ set transferred=1;",
 			"set @mode = 'PIPES_AS_CONCAT'",
 		}, sc.statements)
-
-		// Even two snapshots require a complete raw journal on a pre-v22 target.
-		cc.tun = newTunnel(t.Context(), runtime.DefaultRuntime().Logger(), nil)
-		defer cc.tun.Close()
-		trackSetForTest(t, cc, "SET @x=1")
-		cc.tun.trackServerResponse(makeOKPacket(8))
-		wire := makeSimplePacket(`/* ANSI_QUOTES */ SET @x=2, "no_such_system_variable"=1`)
-		forwardClientCommand(t, cc, bytes.NewReader(wire), wire)
-		require.True(t, cc.tun.journalIncomplete.Load())
-		cc.tun.trackServerResponse(makeErrPacket(8))
-		info.UserDefinedVars = []*pb.MigrateUserDefinedVar{{Name: "x", Value: &plan.Expr{Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_I64Val{I64Val: 2}}}}}}
-		require.ErrorIs(t, cc.migrateConnTo(sc, info), moerr.GetOkExpectedNotSafeToStartTransfer())
-		require.Len(t, sc.statements, 2)
-		targetRuntime.SetGlobalVariables(runtime.MOProtocolVersion, defines.MORPCVersion22)
-		info.SystemVariablesExported = false
-		require.ErrorIs(t, cc.migrateConnTo(sc, info), moerr.GetOkExpectedNotSafeToStartTransfer())
-		info.SystemVariablesExported, info.UserDefinedVarsExported = true, false
-		require.ErrorIs(t, cc.migrateConnTo(sc, info), moerr.GetOkExpectedNotSafeToStartTransfer())
-		info.UserDefinedVarsExported = true
-		require.NoError(t, cc.migrateConnTo(sc, info))
-		require.Equal(t, []string{"/* cloud_nonuser */ set transferred=1;"}, sc.statements[2:])
 	})
 }
 
@@ -1355,9 +638,7 @@ func TestQueryServiceMigrateToAllowsOversizedSystemSnapshotForPreV22Target(t *te
 		sc := &recordingMigrationServerConn{mockServerConn: newMockServerConn(local)}
 		defer sc.Close()
 		cc.migration.setVarStmts = []string{"set optimizer_hints = 'legacy'"}
-		info := &pb.MigrateConnFromResponse{
-			Principal:                       &pb.MigrateSessionPrincipal{},
-			UserDefinedVarsReplayable:       true,
+		info := &pb.MigrateConnFromResponse{Principal: &pb.MigrateSessionPrincipal{},
 			LastAffectedRows:                7,
 			SystemVariablesSnapshotTooLarge: true,
 			SystemVariablesReplayable:       true,
@@ -1493,12 +774,9 @@ func TestQueryServiceMigrateToReplaysRawUserStateWhenTypedUserSnapshotMissing(t 
 		sc := &recordingMigrationServerConn{mockServerConn: newMockServerConn(local)}
 		defer sc.Close()
 		cc.migration.setVarStmts = []string{"set @mode = 'PIPES_AS_CONCAT'"}
-		info := &pb.MigrateConnFromResponse{
-			Principal:                 &pb.MigrateSessionPrincipal{},
-			UserDefinedVarsReplayable: true,
-			SystemVariablesReplayable: true,
-			SystemVariablesExported:   true,
-			LastInsertIDExported:      true,
+		info := &pb.MigrateConnFromResponse{Principal: &pb.MigrateSessionPrincipal{},
+			SystemVariablesExported: true,
+			LastInsertIDExported:    true,
 		}
 		assert.NoError(t, cc.migrateConnTo(sc, info))
 		assert.Equal(t, []string{
@@ -1539,11 +817,8 @@ func TestMigrateConnToUsesTransferDeadline(t *testing.T) {
 		deadline, ok := ctx.Deadline()
 		assert.True(t, ok)
 		transferDeadline <- deadline
-		err := cc.migrateConnToContext(ctx, sc, &pb.MigrateConnFromResponse{
-			Principal:                 &pb.MigrateSessionPrincipal{},
-			UserDefinedVarsReplayable: true,
-			SystemVariablesReplayable: true,
-			LastInsertIDExported:      true,
+		err := cc.migrateConnToContext(ctx, sc, &pb.MigrateConnFromResponse{Principal: &pb.MigrateSessionPrincipal{},
+			LastInsertIDExported: true,
 		})
 		assert.NoError(t, err)
 	})
@@ -1574,11 +849,8 @@ func TestMigrateConnToPropagatesCancellation(t *testing.T) {
 		defer cancel()
 		result := make(chan error, 1)
 		go func() {
-			result <- cc.migrateConnToContext(ctx, sc, &pb.MigrateConnFromResponse{
-				Principal:                 &pb.MigrateSessionPrincipal{},
-				UserDefinedVarsReplayable: true,
-				SystemVariablesReplayable: true,
-				LastInsertIDExported:      true,
+			result <- cc.migrateConnToContext(ctx, sc, &pb.MigrateConnFromResponse{Principal: &pb.MigrateSessionPrincipal{},
+				LastInsertIDExported: true,
 			})
 		}()
 
@@ -1634,11 +906,8 @@ func TestMigrateConnToContextCancelsReplay(t *testing.T) {
 	defer cancel()
 	result := make(chan error, 1)
 	go func() {
-		result <- cc.migrateConnToContext(ctx, blocked, &pb.MigrateConnFromResponse{
-			Principal:                 &pb.MigrateSessionPrincipal{},
-			UserDefinedVarsReplayable: true,
-			SystemVariablesReplayable: true,
-			LastInsertIDExported:      true,
+		result <- cc.migrateConnToContext(ctx, blocked, &pb.MigrateConnFromResponse{Principal: &pb.MigrateSessionPrincipal{},
+			LastInsertIDExported: true,
 		})
 	}()
 
@@ -1681,10 +950,7 @@ func (c *migrationUserLockQueryClient) SendMessage(ctx context.Context, address 
 		if c.migrateFromErr != nil {
 			return nil, c.migrateFromErr
 		}
-		return &pb.Response{MigrateConnFromResponse: &pb.MigrateConnFromResponse{
-			Principal:                     &pb.MigrateSessionPrincipal{},
-			UserDefinedVarsReplayable:     true,
-			SystemVariablesReplayable:     true,
+		return &pb.Response{MigrateConnFromResponse: &pb.MigrateConnFromResponse{Principal: &pb.MigrateSessionPrincipal{},
 			DB:                            "d1",
 			PrepareStmts:                  append([]*pb.PrepareStmt(nil), c.prepareStmts...),
 			UserLevelLocks:                c.userLevelLocks,
@@ -1947,74 +1213,4 @@ func TestMigrateConnContextRejectsOldUserLevelLockProtocol(t *testing.T) {
 
 	err := ccc.migrateConnContext(context.Background(), "pipe", nil)
 	assert.ErrorContains(t, err, "cannot migrate connection from CN without user-level lock release support")
-}
-
-func TestSetJournalByteLimit(t *testing.T) {
-	for _, modes := range []bool{true, false} {
-		cc := &clientConn{tun: &tunnel{}}
-		for i := 0; i < 4000 && !cc.migration.journalDropped; i++ {
-			var sql string
-			if modes {
-				sql = []string{"SET sql_mode=''", "SET sql_mode='NO_BACKSLASH_ESCAPES'"}[i%2]
-			} else {
-				sql = "SET @x='" + strings.Repeat("a", 8000) + "'"
-			}
-			trackSetForTest(t, cc, sql)
-			cc.tun.trackServerResponse(makeOKPacket(8))
-			require.LessOrEqual(t, cc.migration.journalBytes, maxSetJournalBytes)
-		}
-		require.True(t, cc.tun.journalIncomplete.Load())
-		trackSetForTest(t, cc, "SET @later=1")
-		cc.tun.trackServerResponse(makeOKPacket(8))
-		require.Equal(t, migration{journalDropped: true}, cc.migration)
-	}
-}
-
-func TestSetJournalResetAfterOverflow(t *testing.T) {
-	cn := metadata.CNService{ServiceID: "s1", SQLAddress: "pipe"}
-	runTestWithQueryService(t, cn, func(cc *clientConn, _ string) {
-		cc.tun = &tunnel{cc: cc}
-		record := func(sql string) {
-			t.Helper()
-			trackSetForTest(t, cc, sql)
-			cc.tun.trackServerResponse(makeOKPacket(8))
-		}
-		largeSet := "SET @x='" + strings.Repeat("a", 8000) + "'"
-		for range maxSetJournalBytes/len(largeSet) + 1 {
-			record(largeSet)
-		}
-		require.True(t, cc.migration.journalDropped)
-		require.True(t, cc.tun.journalIncomplete.Load())
-
-		local, remote := net.Pipe()
-		defer remote.Close()
-		sc := &recordingMigrationServerConn{mockServerConn: newMockServerConn(local)}
-		defer sc.Close()
-		info := &pb.MigrateConnFromResponse{
-			Principal:                 &pb.MigrateSessionPrincipal{},
-			LastAffectedRows:          7,
-			LastInsertIDExported:      true,
-			UserDefinedVarsReplayable: true,
-			SystemVariablesReplayable: true,
-		}
-		require.ErrorIs(t, cc.migrateConnTo(sc, info), moerr.GetOkExpectedNotSafeToStartTransfer())
-		require.Empty(t, sc.statements)
-
-		reset := makePayloadPacket(0, byte(frontend.COM_RESET_CONNECTION))
-		cc.tun.trackClientRequest(reset)
-		cc.tun.trackServerResponse(makeErrPacket(8))
-		require.True(t, cc.migration.journalDropped)
-		require.True(t, cc.tun.journalIncomplete.Load())
-		cc.tun.trackClientRequest(reset)
-		cc.tun.trackServerResponse(makeOKPacket(8))
-		require.Equal(t, migration{}, cc.migration)
-		require.False(t, cc.tun.journalIncomplete.Load())
-
-		const zone = "SET time_zone='+00:00'"
-		record(zone)
-		require.Equal(t, []string{zone}, cc.migration.setVarStmts)
-		require.Equal(t, []string{zone}, cc.migration.systemSetVarStmts)
-		require.NoError(t, cc.migrateConnTo(sc, info))
-		require.Equal(t, []string{"/* cloud_nonuser */ set transferred=1;", zone}, sc.statements)
-	})
 }

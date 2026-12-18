@@ -179,19 +179,19 @@ func (c *clientConn) migrateConnToContext(
 				"cannot migrate typed user variables because the snapshot exceeds the connection migration size limit")
 		}
 	}
-	// Only two authoritative snapshots can bypass both SET journals.
-	if (c.migration.journalDropped || c.tun != nil && c.tun.journalIncomplete.Load()) &&
-		(!typedMigrationSupported || !info.UserDefinedVarsExported || !info.SystemVariablesExported) {
-		return moerr.GetOkExpectedNotSafeToStartTransfer()
-	}
-	// A missing replayability attestation is unsafe too, including legacy
-	// exports that cannot prove the effective login baseline.
-	useRawReplay := !typedMigrationSupported || !info.UserDefinedVarsExported
-	if useRawReplay && !info.UserDefinedVarsReplayable {
-		return moerr.NewInternalError(ctx, "cannot migrate user variables without a typed snapshot or complete raw replay")
-	}
-	if (useRawReplay || !info.SystemVariablesExported) && !info.SystemVariablesReplayable {
-		return moerr.NewInternalError(ctx, "cannot migrate system variables without a typed snapshot or complete raw replay")
+	if !typedMigrationSupported {
+		if info.UserDefinedVarsSnapshotTooLarge && !info.UserDefinedVarsReplayable {
+			return moerr.NewInternalError(ctx,
+				"cannot migrate oversized user variables to a pre-v22 target without complete raw replay")
+		}
+		if info.UserDefinedVarsExported && !info.UserDefinedVarsReplayable {
+			return moerr.NewInternalError(ctx,
+				"cannot migrate typed user variables to a pre-v22 target without complete raw replay")
+		}
+		if info.SystemVariablesExported && !info.SystemVariablesReplayable {
+			return moerr.NewInternalError(ctx,
+				"cannot migrate typed system variables to a pre-v22 target without complete raw replay")
+		}
 	}
 
 	// Authenticate identity before any initialization or raw SET replay. The
@@ -214,30 +214,24 @@ func (c *clientConn) migrateConnToContext(
 	// SQLs to initialize the session and account in handler.
 	// Currently, the session variable transferred is not used anywhere else,
 	// and just used here.
-	ok, err := execStmtWithContext(ctx, sc, internalStmt{
+	if _, err := execStmtWithContext(ctx, sc, internalStmt{
 		cmdType: cmdQuery,
 		s:       "/* cloud_nonuser */ set transferred=1;",
-	}, nil)
-	if err != nil {
+	}, nil); err != nil {
 		return err
-	}
-	if !ok {
-		return moerr.NewInternalError(ctx, "target rejected migration initialization")
 	}
 
 	// Preserve raw replay whenever the target cannot consume typed state or the
 	// source did not export evaluated user variables. Typed system variables can
 	// still be applied by the target after that replay.
-	if useRawReplay {
+	if !typedMigrationSupported || !info.UserDefinedVarsExported {
 		for _, stmt := range c.migration.setVarStmts {
-			ok, err := execStmtWithContext(ctx, sc, internalStmt{cmdType: cmdQuery, s: stmt}, nil)
-			if err != nil {
+			if _, err := execStmtWithContext(ctx, sc, internalStmt{
+				cmdType: cmdQuery,
+				s:       stmt,
+			}, nil); err != nil {
 				v2.ProxyConnectCommonFailCounter.Inc()
 				return err
-			}
-			if !ok {
-				v2.ProxyConnectCommonFailCounter.Inc()
-				return moerr.NewInternalError(ctx, "target rejected migration SET replay")
 			}
 		}
 	}

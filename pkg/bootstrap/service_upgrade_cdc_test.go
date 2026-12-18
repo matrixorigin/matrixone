@@ -147,7 +147,6 @@ func TestLegacyCDCAdmissionEmptyCatalogAdmitsSourceOnward(t *testing.T) {
 		t.Cleanup(s.stopper.Stop)
 		require.NoError(t, s.doCheckUpgrade(t.Context()))
 		require.Len(t, routes, 4)
-		final := s.getFinalVersionHandle().Metadata()
 		for i, hop := range []struct {
 			from, to        string
 			cluster, tenant int32
@@ -160,8 +159,8 @@ func TestLegacyCDCAdmissionEmptyCatalogAdmitsSourceOnward(t *testing.T) {
 			require.Equal(t, versions.GetVersionUpgradeSQL(versions.VersionUpgrade{
 				FromVersion:        hop.from,
 				ToVersion:          hop.to,
-				FinalVersion:       final.Version,
-				FinalVersionOffset: final.VersionOffset,
+				FinalVersion:       "4.0.10",
+				FinalVersionOffset: 1,
 				State:              versions.StateCreated,
 				UpgradeOrder:       int32(i),
 				UpgradeCluster:     hop.cluster,

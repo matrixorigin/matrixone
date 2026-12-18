@@ -16,13 +16,11 @@ package proxy
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"fmt"
 	"io"
 	"net"
 	"sync"
-	"sync/atomic"
 
 	"go.uber.org/zap"
 
@@ -100,15 +98,17 @@ func newMySQLConn(
 // identify what kind the statement is, and to check whether it is safe
 // to transfer a connection.
 type msgBuf struct {
-	journalIncomplete *atomic.Bool
-	cid               uint32
+	cid uint32
 	// for debug
 	name string
 	src  io.Reader
 
 	// buf keeps message which is read from src. It can contain multiple messages.
-	// Normal reads use availLen. A client command may use the entire buffer
-	// so that event capture does not depend on TCP read boundaries.
+	// The default available part of buffer is only [0:defaultBufLen]. The rest part
+	// [defaultBufLen:] is used to save data to handle events when the first part is full.
+	//
+	// TODO(volgariver6): As a result, only the event statement whose length is less
+	// than defaultExtraBufLen is supported.
 	buf []byte
 	// availLen is the available length of the buffer.
 	availLen int
@@ -197,21 +197,8 @@ func (b *msgBuf) preRecv() (int, error) {
 		return 0, moerr.NewInternalErrorNoCtxf("mysql protocol error: body length %d", bodyLen)
 	}
 
-	size := bodyLen + mysqlHeadLen
-	if b.name == connClientName && b.readAvail() < size {
-		// Request tracking needs the command, statement ID and parameter ID.
-		// Use that same prefix to decide whether the event needs the whole SQL.
-		const requestTrackingPrefixLen = preRecvLen + 4 + 2
-		if err := b.receiveAtLeast(min(size, requestTrackingPrefixLen, len(b.buf))); err != nil {
-			return 0, err
-		}
-		if b.readAvail() < size && size <= len(b.buf) && b.buf[b.begin+3] == 0 && needsQueryCapture(b.readAvailBuf()) {
-			if err := b.receiveAtLeast(size); err != nil {
-				return 0, err
-			}
-		}
-	}
-	return size, nil
+	// Data length does not count header length, so header length is added to it.
+	return bodyLen + mysqlHeadLen, nil
 }
 
 // consumeMsg consumes the MySQL packet in the buffer, handles it by event
@@ -268,25 +255,9 @@ func (b *msgBuf) flushBufDst() error {
 	return b.bufDst.Flush()
 }
 
-// Inspect a bounded, streamed COM_QUERY before forwarding its final
-// chunk. The prefix alone cannot exclude a later SET in the same batch.
-type queryMirror struct {
-	*bytes.Buffer
-	size       int
-	incomplete *atomic.Bool
-}
-
-func (m *queryMirror) Write(p []byte) (int, error) {
-	n, err := m.Buffer.Write(p)
-	if m.Len() == m.size && m.incomplete != nil && containsSetStatement(getStatement(m.Bytes()), false) {
-		m.incomplete.Store(true)
-	}
-	return n, err
-}
-
 // sendTo sends the data in buffer to destination. handled is true when the
 // complete client command was consumed by the proxy event path instead.
-func (b *msgBuf) sendTo(ctx context.Context, dst io.Writer, singlePacketRequest bool) (handled bool, err error) {
+func (b *msgBuf) sendTo(ctx context.Context, dst io.Writer) (handled bool, err error) {
 	l, err := b.preRecv()
 	if err != nil {
 		return false, err
@@ -303,10 +274,9 @@ func (b *msgBuf) sendTo(ctx context.Context, dst io.Writer, singlePacketRequest 
 		panic(fmt.Sprintf("%d bytes have to be read", mysqlHeadLen))
 	}
 
-	// Client events were captured before request tracking. Stream all other
-	// client packets immediately, including tails smaller than extraLen.
+	// Try to consume the message synchronously.
 	extraLen := 0
-	if b.name != connClientName && dataLeft > 0 && dataLeft < b.extraLen {
+	if dataLeft > 0 && dataLeft < b.extraLen {
 		// If the available part can hold the left data, receive it and save
 		// the data at the position of writePos.
 		extraLen, err = io.ReadFull(b.src, b.buf[writePos:writePos+dataLeft])
@@ -323,23 +293,14 @@ func (b *msgBuf) sendTo(ctx context.Context, dst io.Writer, singlePacketRequest 
 	// add debug logs
 	b.debugLogs(b.buf[readPos:writePos], dataLeft)
 
-	var streamedQuery *queryMirror
-	if singlePacketRequest && b.name == connClientName {
-		if dataLeft == 0 {
-			handled, err = b.consumeClient(ctx, b.buf[readPos:writePos])
-			if err != nil || handled {
-				return handled, err
-			}
-		} else if (b.connCacheEnabled || b.journalIncomplete != nil) && l <= len(b.buf) && isCmdQuery(b.buf[readPos:writePos]) {
-			// A later statement may change identity even after a SELECT.
-			// Mirror the stream into the drained buffer without delaying the
-			// prefix. Check it after unlocking, before the next client command.
-			streamedQuery = &queryMirror{Buffer: bytes.NewBuffer(b.buf[:0]), size: l, incomplete: b.journalIncomplete}
-			defer func() {
-				if err == nil && b.connCacheEnabled {
-					_, err = b.consumeClient(ctx, streamedQuery.Bytes())
-				}
-			}()
+	if dataLeft == 0 && b.name == connClientName {
+		handled, err = b.consumeClient(ctx, b.buf[readPos:writePos])
+		if err != nil {
+			return false, err
+		}
+		// means the query has been handled
+		if handled {
+			return true, nil
 		}
 	}
 
@@ -364,10 +325,6 @@ func (b *msgBuf) sendTo(ctx context.Context, dst io.Writer, singlePacketRequest 
 
 	// The buffer does not hold all packet data, so continue to read the packet.
 	if dataLeft > 0 {
-		if streamedQuery != nil {
-			_, _ = streamedQuery.Write(b.buf[readPos:writePos])
-			w = io.MultiWriter(streamedQuery, w)
-		}
 		m, err := io.CopyN(w, b.src, int64(dataLeft))
 		if err != nil {
 			return false, err
@@ -422,7 +379,7 @@ func (b *msgBuf) receive() ([]byte, error) {
 }
 
 func (b *msgBuf) receiveAtLeast(n int) error {
-	if n < 0 || n > len(b.buf) {
+	if n < 0 || n > b.availLen {
 		return moerr.NewInternalErrorNoCtxf("invalid receive bytes size %d", n)
 	}
 	// Buffer already has n bytes.
@@ -430,11 +387,11 @@ func (b *msgBuf) receiveAtLeast(n int) error {
 		return nil
 	}
 	minReadSize := n - b.readAvail()
-	if b.begin != 0 && b.writeAvail() < minReadSize {
+	if b.writeAvail() < minReadSize {
 		b.end = copy(b.buf, b.buf[b.begin:b.end])
 		b.begin = 0
 	}
-	c, err := io.ReadAtLeast(b.src, b.buf[b.end:max(b.availLen, n)], minReadSize)
+	c, err := io.ReadAtLeast(b.src, b.buf[b.end:b.availLen], minReadSize)
 	b.end += c
 	return err
 }

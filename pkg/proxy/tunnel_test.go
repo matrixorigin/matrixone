@@ -24,7 +24,6 @@ import (
 	"io"
 	"math/rand"
 	"net"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -1861,11 +1860,6 @@ func TestTunnelRequestBoundaryTracker(t *testing.T) {
 			tun := &tunnel{}
 			tun.trackClientRequest(makeStmtCommandPacket(
 				frontend.COM_STMT_SEND_LONG_DATA, 1, 0, 0, 'x'))
-			if isErrPacket(response) {
-				// Fence the silent upload so the ERR belongs to EXECUTE.
-				tun.trackClientRequest(makePayloadPacket(0, byte(frontend.COM_PING)))
-				tun.trackServerResponse(makeOKPacket(8))
-			}
 			tun.trackClientRequest(makeStmtCommandPacket(frontend.COM_STMT_EXECUTE, 1))
 			require.True(t, tun.hasInFlightClientRequest())
 			tun.trackServerResponse(response)
@@ -1877,8 +1871,6 @@ func TestTunnelRequestBoundaryTracker(t *testing.T) {
 		tun := &tunnel{}
 		tun.trackClientRequest(makeStmtCommandPacket(
 			frontend.COM_STMT_SEND_LONG_DATA, 1, 0, 0, 'x'))
-		tun.trackClientRequest(makePayloadPacket(0, byte(frontend.COM_PING)))
-		tun.trackServerResponse(makeOKPacket(8))
 		tun.trackClientRequest(makeStmtCommandPacket(frontend.COM_STMT_RESET, 1))
 		tun.trackServerResponse(makeErrPacket(8))
 		require.True(t, tun.hasUnsafeClientState())
@@ -2180,145 +2172,6 @@ func TestTunnelIdentityChangeDisablesCachePublication(t *testing.T) {
 	e.wait()
 	require.NoError(t, <-eventDone)
 	require.True(t, tun.hasCacheIdentityChanged())
-}
-
-func forwardClientCommand(t *testing.T, cc *clientConn, reader io.Reader, wire []byte) {
-	t.Helper()
-	tun := cc.tun
-	var forwarded bytes.Buffer
-	forwarded.Grow(len(wire))
-	src := newMsgBuf(connClientName, reader, 0, tun.reqC, nil, tun.connCacheEnabled, 1)
-	src.bufDst = bufio.NewWriter(&forwarded)
-	csp := tun.newPipe(pipeClientToServer, &MySQLConn{msgBuf: src}, &MySQLConn{})
-	done := make(chan error, 1)
-	go func() { done <- csp.kickoff(tun.ctx, &pipe{}, nil) }()
-	select {
-	case e := <-tun.reqC:
-		require.NoError(t, cc.HandleEvent(tun.ctx, e, nil))
-		require.ErrorIs(t, <-done, io.EOF)
-	case err := <-done:
-		require.ErrorIs(t, err, io.EOF)
-	}
-	require.True(t, bytes.Equal(wire, forwarded.Bytes()), "forward the entire request unchanged")
-}
-
-func TestStreamedQueryCacheIdentity(t *testing.T) {
-	for _, tc := range []struct {
-		sql     string
-		discard bool
-	}{
-		{"select 1", false},
-		{"select 1; set role analyst", true},
-		{"select 1; select 2", false},
-	} {
-		t.Run(tc.sql, func(t *testing.T) {
-			tun := newTunnel(t.Context(), runtime.DefaultRuntime().Logger(), nil, withConnCacheEnabled(true))
-			defer tun.Close()
-			wire := makeSimplePacket(tc.sql)
-			reader := io.MultiReader(bytes.NewReader(wire[:11]), bytes.NewReader(wire[11:]))
-			forwardClientCommand(t, &clientConn{tun: tun}, reader, wire)
-			require.Equal(t, tc.discard, tun.hasCacheIdentityChanged())
-			require.Equal(t, tc.discard, tun.journalIncomplete.Load())
-		})
-	}
-}
-
-func TestSplitQueryDoesNotJournalComment(t *testing.T) {
-	for _, tc := range []struct {
-		name      string
-		fragments int
-	}{{"continuation", 1}, {"sequence wrap", 256}} {
-		t.Run(tc.name, func(t *testing.T) {
-			tun := newTunnel(t.Context(), runtime.DefaultRuntime().Logger(), nil)
-			defer func() { require.NoError(t, tun.Close()) }()
-			cc := &clientConn{tun: tun}
-			first := makeSimplePacket("do 1 # ")
-			first[0], first[1], first[2] = 0xff, 0xff, 0xff
-			tail := makeSimplePacket("set autocommit=0")
-			tail[3] = byte(tc.fragments)
-			wire := tail
-			if tc.fragments == 1 {
-				// Both the padding and the embedded COM_QUERY byte are inside
-				// the comment of a single request split at MaxPayloadSize.
-				n := mysqlHeadLen + int(frontend.MaxPayloadSize)
-				wire = bytes.Repeat([]byte{' '}, n+len(tail))
-				copy(wire, first)
-				copy(wire[n:], tail)
-			} else {
-				// Feed just the tracking prefixes for the first 4 GiB.
-				tun.trackClientRequest(first)
-				for i := 1; i < tc.fragments; i++ {
-					tun.trackClientRequest([]byte{0xff, 0xff, 0xff, byte(i)})
-				}
-			}
-			forwardClientCommand(t, cc, bytes.NewReader(wire), wire)
-			ok := makeOKPacket(8)
-			ok[3] = tail[3] + 1
-			tun.trackServerResponse(ok)
-			require.False(t, tun.hasUnsafeClientState())
-			require.Empty(t, cc.migration.setVarStmts)
-			require.Empty(t, cc.migration.systemSetVarStmts)
-			trackSetForTest(t, cc, "set autocommit=1")
-			tun.trackServerResponse(makeOKPacket(8))
-			require.Equal(t, []string{"set autocommit=1"}, cc.migration.setVarStmts)
-		})
-	}
-}
-
-func TestAmbiguousSilentCommandErrorBlocksSetReplay(t *testing.T) {
-	for name, cmd := range map[string][]byte{
-		"close":     makeStmtCommandPacket(frontend.COM_STMT_CLOSE, 41),
-		"long data": makeStmtCommandPacket(frontend.COM_STMT_SEND_LONG_DATA, 41, 0, 0, 'a'),
-	} {
-		t.Run(name, func(t *testing.T) {
-			cc := &clientConn{tun: &tunnel{}}
-			tun := cc.tun
-			tun.commitClientRequest(tun.trackClientRequest(cmd))
-			tun.trackClientRequest(makePayloadPacket(0, byte(frontend.COM_PING)))
-			tun.trackServerResponse(makeErrPacket(8)) // late error from the silent command
-			require.True(t, tun.hasUntransferableClientState())
-			trackSetForTest(t, cc, "set names latin1")
-			tun.trackServerResponse(makeOKPacket(8))  // PING
-			tun.trackServerResponse(makeErrPacket(8)) // SET
-			require.Empty(t, cc.migration.setVarStmts)
-			require.Empty(t, cc.migration.systemSetVarStmts)
-			require.True(t, tun.hasUntransferableClientState())
-			require.True(t, tun.hasUnsafeClientState())
-		})
-		t.Run(name+" with pipelined requests", func(t *testing.T) {
-			cc := &clientConn{tun: &tunnel{}}
-			tun := cc.tun
-			tun.commitClientRequest(tun.trackClientRequest(cmd))
-			trackSetForTest(t, cc, "set autocommit=0")
-			tun.trackClientRequest(makeSimplePacket("select 1"))
-			tun.trackServerResponse(makeErrPacket(8))
-			require.Nil(t, tun.requestBoundary.commitSet)
-			tun.trackServerResponse(makeOKPacket(8))
-			require.Empty(t, cc.migration.setVarStmts)
-			require.True(t, tun.hasUntransferableClientState())
-		})
-		t.Run(name+" before the next request", func(t *testing.T) {
-			tun := &tunnel{}
-			commit := tun.trackClientRequest(cmd)
-			tun.trackServerResponse(makeErrPacket(8))
-			tun.commitClientRequest(commit)
-			require.True(t, tun.hasUntransferableClientState())
-		})
-		t.Run(name+" after a successful fence", func(t *testing.T) {
-			cc := &clientConn{tun: &tunnel{}}
-			tun := cc.tun
-			tun.commitClientRequest(tun.trackClientRequest(cmd))
-			tun.trackClientRequest(makePayloadPacket(0, byte(frontend.COM_PING)))
-			tun.trackServerResponse(makeOKPacket(8))
-			trackSetForTest(t, cc, "set names latin1")
-			tun.trackServerResponse(makeErrPacket(8))
-			require.False(t, tun.hasUntransferableClientState())
-			require.Empty(t, cc.migration.setVarStmts)
-			trackSetForTest(t, cc, "set autocommit=1")
-			tun.trackServerResponse(makeOKPacket(8))
-			require.Equal(t, []string{"set autocommit=1"}, cc.migration.setVarStmts)
-		})
-	}
 }
 
 func TestTunnelTransferAfterStmtLongDataIsClosed(t *testing.T) {
@@ -3021,86 +2874,5 @@ func TestSyncTransferPublicationDrainStop(t *testing.T) {
 			require.False(t, tun.mu.inTransfer)
 			tun.mu.Unlock()
 		})
-	}
-}
-
-func TestSilentCommandReplyOwnership(t *testing.T) {
-	for name, cmd := range map[string][]byte{
-		"close":     makeStmtCommandPacket(frontend.COM_STMT_CLOSE, 41),
-		"long data": makeStmtCommandPacket(frontend.COM_STMT_SEND_LONG_DATA, 41, 0, 0, 'a'),
-	} {
-		t.Run(name, func(t *testing.T) {
-			tun := &tunnel{}
-			tun.commitClientRequest(tun.trackClientRequest(cmd))
-			tun.trackServerResponse(makeErrPacket(8))
-			require.True(t, tun.requestBoundary.ambiguous)
-			require.True(t, tun.hasUnsafeClientState())
-			for _, kind := range []string{"select", "set", "execute"} {
-				for _, status := range []string{"OK", "ERR"} {
-					t.Run(kind+"/"+status, func(t *testing.T) {
-						cc := &clientConn{tun: &tunnel{}}
-						tun := cc.tun
-						tun.commitClientRequest(tun.trackClientRequest(cmd))
-						switch kind {
-						case "select":
-							tun.trackClientRequest(makeSimplePacket("SELECT * FROM missing_tbl"))
-						case "set":
-							trackSetForTest(t, cc, "SET @x=1")
-						case "execute":
-							tun.trackClientRequest(makeStmtCommandPacket(frontend.COM_STMT_EXECUTE, 41, 0, 1, 0, 0, 0))
-						}
-						if status == "ERR" {
-							tun.trackServerResponse(makeErrPacket(8))
-						} else {
-							tun.trackServerResponse(makeOKPacket(8))
-						}
-						require.False(t, tun.hasUntransferableClientState())
-						require.Equal(t, name == "long data" && kind != "execute", tun.hasUnsafeClientState())
-						require.Equal(t, kind == "execute" || kind == "set" && status == "ERR", tun.journalIncomplete.Load())
-						if kind == "set" && status == "OK" {
-							require.Equal(t, []string{"SET @x=1"}, cc.migration.setVarStmts)
-						} else {
-							require.Empty(t, cc.migration.setVarStmts)
-						}
-					})
-				}
-			}
-		})
-	}
-}
-
-func TestQueryJournalClassification(t *testing.T) {
-	for _, tc := range []struct {
-		sql                string
-		stream, incomplete bool
-	}{
-		{`SET @x=2, "no_such_system_variable"=1`, false, true},
-		{"SELECT 1; SET @x=2", false, true},
-		{`SELECT 'a\'; SET @x=2; -- '`, false, true},
-		{`SELECT "a\"; SET @x=2; -- "`, false, true},
-		{`SET @x='a\'; SELECT 1; -- '`, false, true},
-		{"SELECT 1; /* later */ SET @x=2", true, true},
-		{"SELECT 1;" + strings.Repeat(" ", defaultBufLen+defaultExtraBufLen) + "SET @x=2", true, true},
-		{"SELECT '; SET @x=1'", true, false},
-		{"SELECT 'hello'", false, false},
-		{"SELECT 'a;b'", false, false},
-		{"UPDATE t SET x=2", false, false},
-		{"INSERT INTO t VALUES (1)", false, false},
-		{"DELETE FROM t", false, false},
-		{"SELECT 1; SELECT 2", false, false},
-		{"SET @x=1", false, false},
-	} {
-		tun := newTunnel(t.Context(), runtime.DefaultRuntime().Logger(), nil)
-		cc := &clientConn{tun: tun}
-		wire := makeSimplePacket(tc.sql)
-		var reader io.Reader = bytes.NewReader(wire)
-		if tc.stream {
-			reader = io.MultiReader(bytes.NewReader(wire[:11]), bytes.NewReader(wire[11:]))
-		}
-		forwardClientCommand(t, cc, reader, wire)
-		require.Equal(t, tc.incomplete, tun.journalIncomplete.Load(), "%.40s", tc.sql)
-		tun.trackServerResponse(makeOKPacket(8))
-		require.Equal(t, tc.incomplete, tun.journalIncomplete.Load())
-		require.NoError(t, tun.Close())
 	}
 }

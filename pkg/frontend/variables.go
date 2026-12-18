@@ -947,15 +947,6 @@ func (svst SystemVariableSetType) ConvertFromString(value string) (interface{}, 
 	return svst.bits2string(bits)
 }
 
-// CanonicalSQLMode returns the stored representation of a sql_mode literal.
-func CanonicalSQLMode(value string) (string, error) {
-	mode, err := gSysVarsDefs["sql_mode"].Type.ConvertFromString(value)
-	if err != nil {
-		return "", err
-	}
-	return mode.(string), nil
-}
-
 func InitSystemVariableSetType(name string, values ...string) SystemVariableSetType {
 	if len(values) == 0 {
 		panic(errorValuesOfSetIsEmpty)

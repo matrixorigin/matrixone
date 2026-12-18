@@ -205,15 +205,28 @@ func TestDoExecutionScope(t *testing.T) {
 	t.Run("procedure DO validates parameters before evaluating expressions", func(t *testing.T) {
 		exec(t, "use do_b")
 		exec(t, "set @x=7")
-		exec(t, "create procedure p_bad() 'begin do @x := 8, coalesce(?, 1); end'")
-		_, err := conn.ExecContext(ctx, "call p_bad()")
-		var sqlErr *mysql.MySQLError
-		require.ErrorAs(t, err, &sqlErr)
-		require.Equal(t, moerr.ER_PARSE_ERROR, sqlErr.Number)
-		require.Contains(t, sqlErr.Message, "parameter markers")
 		var x int
-		require.NoError(t, conn.QueryRowContext(ctx, "select @x").Scan(&x))
-		require.Equal(t, 7, x)
+		for _, body := range []string{
+			"do ?",
+			"begin do @x := 8, coalesce(?, 1); end",
+			"begin if 1 = 1 then do @x := 1, (select ?); end if; end",
+			"begin if 1 = 0 then do 0; elseif 1 = 1 then do ?; end if; end",
+			"begin case 1 when 1 then do ?; else do 0; end case; end",
+			"begin loop do ?; end loop; end",
+			"begin while 1 = 1 do do ?; end while; end",
+			"begin repeat do ?; until 1 = 1 end repeat; end",
+		} {
+			t.Run(body, func(t *testing.T) {
+				exec(t, "create or replace procedure p_bad() '"+body+"'")
+				_, err := conn.ExecContext(ctx, "call p_bad()")
+				var sqlErr *mysql.MySQLError
+				require.ErrorAs(t, err, &sqlErr)
+				require.Equal(t, moerr.ER_PARSE_ERROR, sqlErr.Number)
+				require.Contains(t, sqlErr.Message, "parameter markers")
+				require.NoError(t, conn.QueryRowContext(ctx, "select @x").Scan(&x))
+				require.Equal(t, 7, x)
+			})
+		}
 
 		exec(t, "set @side=0")
 		exec(t, "create procedure p_marker_controls() 'begin do @side := 1; do @x := ''?''; do @side := @side + 1; end'")

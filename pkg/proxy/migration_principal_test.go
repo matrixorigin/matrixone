@@ -103,10 +103,7 @@ func TestMigrationPrincipalBeforeReplay(t *testing.T) {
 			}}
 			c := &clientConn{queryClient: client, moCluster: cluster, log: runtime.DefaultRuntime().Logger()}
 			c.migration.setVarStmts = []string{"set @replayed=1"}
-			err := c.migrateConnToContext(context.Background(), sc, &query.MigrateConnFromResponse{
-				Principal: &query.MigrateSessionPrincipal{AccountID: 7, UserID: 8}, LastInsertIDExported: true,
-				UserDefinedVarsReplayable: true, SystemVariablesReplayable: true,
-			})
+			err := c.migrateConnToContext(context.Background(), sc, &query.MigrateConnFromResponse{Principal: &query.MigrateSessionPrincipal{AccountID: 7, UserID: 8}, LastInsertIDExported: true})
 			if mode == "success" {
 				require.NoError(t, err)
 			} else {

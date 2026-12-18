@@ -63,28 +63,3 @@ func TestDoUserVariablesSurviveConnectionMigration(t *testing.T) {
 	}), moerr.GetOkExpectedNotSafeToStartTransfer())
 	require.Empty(t, dst.userDefinedVars)
 }
-
-func TestMigrationReplaysSafeSystemVariableSet(t *testing.T) {
-	ses := newTestSession(t, gomock.NewController(t))
-	t.Cleanup(ses.Close)
-	for _, sql := range []string{
-		"set @x = get_lock('migration-set-test', 0), session block_encryption_mode = cast('aes-128-cbc' as char)",
-		"set session time_zone = concat('+00', ':00')",
-	} {
-		func() {
-			set, err := migrationSystemSet(t.Context(), ses, sql)
-			require.NoError(t, err)
-			defer set.Free()
-			require.Len(t, set.Assignments, 1)
-			require.True(t, set.Assignments[0].System)
-		}()
-	}
-	for _, value := range []string{
-		"coalesce(@x, '+00:00')", "concat((select '+00'), ':00')",
-		"concat(get_lock('migration-set-test', 0), ':00')", "cast(nextval('migration_set_test') as char)",
-		"setval('migration_set_test', 1)", "sleep(0)", "rand()",
-	} {
-		_, err := migrationSystemSet(t.Context(), ses, "set session time_zone = "+value)
-		require.ErrorIs(t, err, moerr.GetOkExpectedNotSafeToStartTransfer(), value)
-	}
-}

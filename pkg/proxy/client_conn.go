@@ -117,14 +117,7 @@ type ClientConn interface {
 	Close() error
 }
 
-// Count both replay projections, even when they share a backing string.
-const maxSetJournalBytes = 64 << 10
-
 type migration struct {
-	journalBytes        int
-	journalDropped      bool
-	sqlModeKnown        bool
-	sqlModeValue        string
 	setVarStmtMap       map[string]struct{}
 	setVarStmts         []string
 	systemSetVarStmtMap map[string]struct{}
@@ -765,92 +758,34 @@ func (c *clientConn) KillCurrentBackendConn(sc ServerConn) error {
 	return nil
 }
 
-// The event runs before the request is forwarded. Publish the journal entry
-// with the corresponding CN response, before the tunnel can admit migration.
+// handleSetVar handles the set variable event.
 func (c *clientConn) handleSetVar(e *setVarEvent) error {
 	defer e.notify()
-	if c.tun != nil {
-		s := &c.tun.requestBoundary
-		s.Lock()
-		defer s.Unlock()
-		if s.inFlight && !s.ambiguous && s.command == frontend.COM_QUERY && !s.localInfileUpload && !s.requestContinuation {
-			s.commitSet = func() { c.recordSuccessfulSet(e) }
-		}
+	if c.migration.setVarStmtMap == nil {
+		c.migration.setVarStmtMap = make(map[string]struct{})
+	}
+	if c.migration.systemSetVarStmtMap == nil {
+		c.migration.systemSetVarStmtMap = make(map[string]struct{})
+	}
+	recordSetVarStmt(&c.migration.setVarStmts, c.migration.setVarStmtMap, e.stmt)
+	if e.systemStmt != "" {
+		recordSetVarStmt(&c.migration.systemSetVarStmts, c.migration.systemSetVarStmtMap, e.systemStmt)
 	}
 	return nil
 }
 
-func (c *clientConn) recordSuccessfulSet(e *setVarEvent) {
-	if e.requiresSnapshot && c.tun != nil {
-		c.tun.journalIncomplete.Store(true)
-	}
-	m := &c.migration
-	if e.globalAssignment {
-		// The entire SET needs typed state, including any assignments in
-		// the list that changed session variables on the source.
-		*m = migration{journalDropped: true}
-	}
-	if m.journalDropped {
-		return
-	}
-	if e.coalesceConsecutive && (c.tun == nil || !c.tun.journalIncomplete.Load()) &&
-		len(m.setVarStmts) > 0 && m.setVarStmts[len(m.setVarStmts)-1] == e.stmt &&
-		(e.systemStmt == "" || (len(m.systemSetVarStmts) > 0 && m.systemSetVarStmts[len(m.systemSetVarStmts)-1] == e.systemStmt)) {
-		// A repeat can be dropped here while the first SET still fences its default reads.
-		return
-	}
-	if m.setVarStmtMap == nil {
-		m.setVarStmtMap = make(map[string]struct{})
-	}
-	if m.systemSetVarStmtMap == nil {
-		m.systemSetVarStmtMap = make(map[string]struct{})
-	}
-	if e.changesSQLMode {
-		// Unrelated SETs do not end a mode interval. Expressions and
-		// mixed assignments cannot establish a known literal mode.
-		if !e.orderingBarrier && e.literalSQLMode && m.sqlModeKnown && m.sqlModeValue == e.sqlModeValue && (c.tun == nil || !c.tun.journalIncomplete.Load()) {
-			return
-		}
-		m.sqlModeKnown, m.sqlModeValue = e.literalSQLMode, e.sqlModeValue
-	}
-	rawMap, systemMap := m.setVarStmtMap, m.systemSetVarStmtMap
-	if e.changesSQLMode || e.orderingBarrier {
-		// Keep earlier writes ahead of any SET that can observe them.
-		clear(m.setVarStmtMap)
-		clear(m.systemSetVarStmtMap)
-	}
-	if e.orderingBarrier {
-		rawMap, systemMap = nil, nil
-	}
-	m.journalBytes += recordSetVarStmt(&m.setVarStmts, rawMap, e.stmt)
-	if e.systemStmt != "" {
-		m.journalBytes += recordSetVarStmt(&m.systemSetVarStmts, systemMap, e.systemStmt)
-	}
-	if m.journalBytes > maxSetJournalBytes {
-		*m = migration{journalDropped: true}
-		if c.tun != nil {
-			c.tun.journalIncomplete.Store(true)
-		}
-	}
-}
-
-// Return only newly retained bytes. Moving a duplicate is size-neutral.
-func recordSetVarStmt(stmts *[]string, stmtMap map[string]struct{}, stmt string) int {
+func recordSetVarStmt(stmts *[]string, stmtMap map[string]struct{}, stmt string) {
 	if _, ok := stmtMap[stmt]; ok {
-		// An identical statement before the last ordering barrier must stay put.
-		for i := len(*stmts) - 1; i >= 0; i-- {
+		for i := 0; i < len(*stmts); i++ {
 			if (*stmts)[i] == stmt {
-				copy((*stmts)[i:], (*stmts)[i+1:])
-				(*stmts)[len(*stmts)-1] = stmt
-				return 0
+				*stmts = append((*stmts)[:i], (*stmts)[i+1:]...)
+				break
 			}
 		}
-	}
-	if stmtMap != nil {
+	} else {
 		stmtMap[stmt] = struct{}{}
 	}
 	*stmts = append(*stmts, stmt)
-	return len(stmt)
 }
 
 // handleQuitCommand handles an intercepted COM_QUIT while c2s is synchronously

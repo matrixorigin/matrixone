@@ -635,7 +635,7 @@ func TestCreateTablesInformationSchemaPublishesDeclaredMetadataUnconditionally(t
 
 	require.NoError(t, createTablesInInformationSchemaOfGeneralTenant(ctx, bh))
 	require.Contains(t, executed, sysview.InformationSchemaColumnsDDL)
-	require.Contains(t, executed, sysview.InformationSchemaStatisticsIndexOrderDDL)
+	require.Contains(t, executed, sysview.InformationSchemaStatisticsPrefixSubPartDDL)
 	// A fresh publication never installs the predecessor templates; they are
 	// recognized only for reading state older binaries persisted (historical
 	// snapshots), never authored here.

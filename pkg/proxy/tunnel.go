@@ -155,9 +155,6 @@ type tunnel struct {
 	// COM_CHANGE_USER and SET ROLE alter CN-side identity that ResetSession does
 	// not reconstruct from the original handshake.
 	cacheIdentityChanged atomic.Bool
-	// A command may have changed variables without a safe SET replay.
-	// This gap lasts until the session is reset, even across backend changes.
-	journalIncomplete atomic.Bool
 	// requestBoundary is the authoritative request/response ownership state.
 	// It deliberately becomes permanently unsafe for this tunnel generation if
 	// a client pipelines commands: the MySQL command protocol is sequential and
@@ -177,7 +174,6 @@ type tunnel struct {
 		phase                    responsePhase
 		legacyResultEOFSeen      bool
 		prepareMetadataRemaining uint32
-		commitSet                func() // at most one SET, cleared on every request reset
 		// pendingLongData records whether a later backend response has fenced
 		// each statement's most recent COM_STMT_SEND_LONG_DATA. An unfenced
 		// entry cannot be reconciled through the query service because the
@@ -392,16 +388,8 @@ const (
 const maxTrackedStatementIDs = 1024
 
 type clientRequestCommit struct {
-	// Only a standalone command can be parsed as a proxy event. In
-	// particular, a continuation can wrap its sequence number back to zero.
-	singlePacket      bool
 	closedStatementID uint32
 	closesStatement   bool
-}
-
-func (t *tunnel) markAmbiguousLocked() {
-	t.requestBoundary.ambiguous = true
-	t.requestBoundary.commitSet = nil
 }
 
 func (t *tunnel) trackClientRequest(msg []byte) clientRequestCommit {
@@ -419,7 +407,7 @@ func (t *tunnel) trackClientRequest(msg []byte) clientRequestCommit {
 	s := &t.requestBoundary
 	if s.localInfileUpload {
 		if msg[3] != s.requestNextSequence {
-			t.markAmbiguousLocked()
+			s.ambiguous = true
 			return commit
 		}
 		s.requestNextSequence++
@@ -430,7 +418,7 @@ func (t *tunnel) trackClientRequest(msg []byte) clientRequestCommit {
 	}
 	if s.requestContinuation {
 		if msg[3] != s.requestNextSequence {
-			t.markAmbiguousLocked()
+			s.ambiguous = true
 			return commit
 		}
 		s.requestNextSequence++
@@ -444,52 +432,37 @@ func (t *tunnel) trackClientRequest(msg []byte) clientRequestCommit {
 		// multi-packet request phases above. The CN packet reader does not reject
 		// an otherwise unexpected sequence, so ignoring it here could let a
 		// second command execute without owning a tracked response.
-		t.markAmbiguousLocked()
+		s.ambiguous = true
 		return commit
 	}
 	if len(msg) < preRecvLen || mysqlPacketPayloadLength(msg) < 1 {
-		t.markAmbiguousLocked()
-		return commit
-	}
-	payloadLen := mysqlPacketPayloadLength(msg)
-	commit.singlePacket = payloadLen < int(frontend.MaxPayloadSize)
-	// Bounded streams are inspected by queryMirror before their final write.
-	oversizedQuery := isCmdQuery(msg) && mysqlHeadLen+payloadLen > defaultBufLen+defaultExtraBufLen
-	if !commit.singlePacket || (len(msg) < mysqlHeadLen+payloadLen && (needsQueryCapture(msg) || oversizedQuery)) {
-		t.journalIncomplete.Store(true)
-	}
-	// An oversized query cannot be inspected for administrative statements.
-	if t.connCacheEnabled && oversizedQuery {
-		t.markCacheIdentityChanged()
-	}
-	if !commit.singlePacket {
-		s.requestContinuation = true
-		s.requestNextSequence = 1
-	}
-	cmd := frontend.CommandType(msg[4])
-	if cmd == frontend.COM_QUIT {
+		s.ambiguous = true
 		return commit
 	}
 	if s.inFlight {
 		// MySQL commands are sequential. Once a peer pipelines two commands we
 		// keep this generation non-cacheable instead of retaining an unbounded
 		// command queue or guessing which response belongs to which request.
-		t.markAmbiguousLocked()
+		s.ambiguous = true
 		return commit
 	}
+	if mysqlPacketPayloadLength(msg) == int(frontend.MaxPayloadSize) {
+		s.requestContinuation = true
+		s.requestNextSequence = 1
+	}
+
+	cmd := frontend.CommandType(msg[4])
 	switch cmd {
+	case frontend.COM_QUIT:
+		return commit
 	case frontend.COM_CHANGE_USER:
 		// COM_CHANGE_USER carries a new authenticated principal and database.
 		// The backend generation cannot be safely reconstructed by ResetSession,
 		// so never publish it to the cache after this command is observed.
 		t.cacheIdentityChanged.Store(true)
-	case frontend.COM_STMT_EXECUTE:
-		// The wire command contains a handle and parameters. Even an error
-		// reply or a subsequent CLOSE cannot account for partial SET effects.
-		t.journalIncomplete.Store(true)
 	case frontend.COM_STMT_SEND_LONG_DATA:
 		if mysqlPacketPayloadLength(msg) < 7 || len(msg) < mysqlHeadLen+7 {
-			t.markAmbiguousLocked()
+			s.ambiguous = true
 			return commit
 		}
 		statementID := binary.LittleEndian.Uint32(msg[5:9])
@@ -509,7 +482,7 @@ func (t *tunnel) trackClientRequest(msg []byte) clientRequestCommit {
 		return commit
 	case frontend.COM_STMT_CLOSE:
 		if mysqlPacketPayloadLength(msg) < 5 || len(msg) < mysqlHeadLen+5 {
-			t.markAmbiguousLocked()
+			s.ambiguous = true
 			return commit
 		}
 		statementID := binary.LittleEndian.Uint32(msg[5:9])
@@ -625,13 +598,12 @@ func (t *tunnel) hasUntransferableClientState() bool {
 	}
 	t.requestBoundary.Lock()
 	defer t.requestBoundary.Unlock()
-	s := &t.requestBoundary
-	return s.inFlight || s.requestContinuation || s.localInfileUpload ||
-		s.ambiguous || s.closedStatementsOverflow || t.hasUnfencedLongDataLocked()
-}
-
-func (t *tunnel) hasUnfencedLongDataLocked() bool {
-	if t.requestBoundary.pendingLongDataOverflow && !t.requestBoundary.pendingLongDataOverflowFenced {
+	if t.requestBoundary.inFlight || t.requestBoundary.requestContinuation ||
+		t.requestBoundary.localInfileUpload ||
+		t.requestBoundary.ambiguous ||
+		t.requestBoundary.closedStatementsOverflow ||
+		(t.requestBoundary.pendingLongDataOverflow &&
+			!t.requestBoundary.pendingLongDataOverflowFenced) {
 		return true
 	}
 	for _, fenced := range t.requestBoundary.pendingLongData {
@@ -727,7 +699,6 @@ func (t *tunnel) resetTrackedRequestLocked() {
 	// gated until the final packet is forwarded. A valid backend response only
 	// arrives after both substates have already closed.
 	t.requestBoundary.inFlight = false
-	t.requestBoundary.commitSet = nil
 	t.requestBoundary.command = 0
 	t.requestBoundary.statementID = 0
 	t.requestBoundary.statementIDValid = false
@@ -795,27 +766,14 @@ func (t *tunnel) trackServerResponse(msg []byte) {
 	t.requestBoundary.Lock()
 	defer t.requestBoundary.Unlock()
 	s := &t.requestBoundary
-	if s.ambiguous {
-		return
-	}
-	// A well-formed CLOSE or LONG_DATA never replies. A subsequent
-	// tracked command owns its ERR (including a deferred EXECUTE error).
-	// With no reply due, or an OK-only PING, an ERR is out of order.
-	if !s.responseContinuation && isErrPacket(msg) &&
-		(!s.inFlight || s.command == frontend.COM_STMT_CLOSE || s.command == frontend.COM_PING) &&
-		(s.command == frontend.COM_STMT_CLOSE || len(s.closedStatements) > 0 ||
-			s.closedStatementsOverflow || t.hasUnfencedLongDataLocked()) {
-		t.markAmbiguousLocked()
-		return
-	}
-	if !s.inFlight {
+	if !s.inFlight || s.ambiguous {
 		return
 	}
 	if s.requestContinuation || s.localInfileUpload {
 		// A backend response cannot complete while the corresponding client
 		// request is still being framed or uploaded. Keep this generation
 		// permanently non-transferable rather than guessing packet ownership.
-		t.markAmbiguousLocked()
+		s.ambiguous = true
 		return
 	}
 	// MySQL splits one logical response packet into MaxPayloadSize wire
@@ -824,7 +782,7 @@ func (t *tunnel) trackServerResponse(msg []byte) {
 	// is still row data. Do not interpret any fragment as a response boundary.
 	if s.responseContinuation {
 		if msg[3] != s.responseNextSequence {
-			t.markAmbiguousLocked()
+			s.ambiguous = true
 			return
 		}
 		s.responseNextSequence++
@@ -842,11 +800,6 @@ func (t *tunnel) trackServerResponse(msg []byte) {
 		return
 	}
 	if isErrPacket(msg) {
-		// SET applies assignments in order. An ERR can follow writes that
-		// neither replaying nor dropping the statement can reproduce.
-		if s.commitSet != nil {
-			t.journalIncomplete.Store(true)
-		}
 		t.finishTrackedResponseLocked(0, false)
 		return
 	}
@@ -919,15 +872,6 @@ func (t *tunnel) trackServerResponse(msg []byte) {
 		return
 	}
 	if status, ok := okPacketStatus(msg); ok {
-		if s.command == frontend.COM_RESET_CONNECTION || s.command == frontend.COM_CHANGE_USER {
-			if c, ok := t.cc.(*clientConn); ok {
-				c.migration = migration{}
-				t.journalIncomplete.Store(false)
-			}
-		}
-		if s.commitSet != nil && status&frontend.SERVER_MORE_RESULTS_EXISTS == 0 {
-			s.commitSet()
-		}
 		t.finishTrackedResponseLocked(status, true)
 		return
 	}
@@ -1484,9 +1428,6 @@ func (t *tunnel) newPipe(name string, src, dst *MySQLConn) *pipe {
 		tun:    t,
 	}
 	p.mu.cond = sync.NewCond(&p.mu)
-	if name == pipeClientToServer && src != nil && src.msgBuf != nil {
-		src.journalIncomplete = &t.journalIncomplete
-	}
 	// Enable write batching for the server-to-client direction.
 	// Result sets flow s2c and generate many small write syscalls;
 	// bufDst accumulates them and flushes when the read buffer drains.
@@ -1560,11 +1501,21 @@ func (p *pipe) kickoff(ctx context.Context, peer *pipe, ready <-chan struct{}) (
 		}
 		packetSize, re := p.src.preRecv()
 		// A fragmented packet may leave only its four-byte header in the buffer.
-		// A fragmented terminal response still needs both length-encoded OK
-		// fields and its status flags to release request ownership.
-		if re == nil && packetSize >= preRecvLen && p.name == pipeServerToClient {
-			const responseTrackingPrefixLen = mysqlHeadLen + 1 + 9 + 9 + 2
-			re = p.src.receiveAtLeast(min(packetSize, responseTrackingPrefixLen))
+		// c2s needs the command and prepared-statement identifiers for request
+		// tracking. s2c needs a bounded prefix containing both length-encoded OK
+		// fields and its status flags;
+		// otherwise a fragmented terminal response would never release request
+		// ownership and every later clean QUIT would unnecessarily miss cache.
+		if re == nil && packetSize >= preRecvLen {
+			var prefixLen int
+			if p.name == pipeServerToClient {
+				const responseTrackingPrefixLen = mysqlHeadLen + 1 + 9 + 9 + 2
+				prefixLen = min(packetSize, responseTrackingPrefixLen)
+			} else {
+				const requestTrackingPrefixLen = mysqlHeadLen + 1 + 4 + 2
+				prefixLen = min(packetSize, requestTrackingPrefixLen)
+			}
+			re = p.src.receiveAtLeast(prefixLen)
 		}
 		p.mu.Lock()
 		defer p.mu.Unlock()
@@ -1694,10 +1645,9 @@ func (p *pipe) kickoff(ctx context.Context, peer *pipe, ready <-chan struct{}) (
 				// publish and forward it after migration.
 				return nil
 			}
-			stopAfterSend = stopAfterSend && clientCommit.singlePacket
 		}
 
-		handled, err := p.src.sendTo(ctx, p.dst, clientCommit.singlePacket)
+		handled, err := p.src.sendTo(ctx, p.dst)
 		if err != nil {
 			// finish publishes the terminal pipe state before waking a waiter.
 			// A failed write must not look like a successfully drained claim.
@@ -1767,9 +1717,10 @@ func (p *pipe) claimClientMessage(
 		p.clientMessageActive.Store(true)
 		var commit clientRequestCommit
 		if len(request) > 0 {
-			commit = p.tun.trackClientRequest(request)
-			if quit && commit.singlePacket {
+			if quit {
 				p.tun.markExpectedClientQuit()
+			} else {
+				commit = p.tun.trackClientRequest(request)
 			}
 		}
 		p.mu.Unlock()

@@ -46,7 +46,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/common/pubsub"
-	"github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
 	commonutil "github.com/matrixorigin/matrixone/pkg/common/util"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
@@ -1465,10 +1464,6 @@ func doSetVar(
 	sql string,
 	preparedExpression bool,
 ) error {
-	if execCtx.inMigration && slices.ContainsFunc(sv.Assignments, RequiresSetMigrationSnapshot) {
-		return moerr.GetOkExpectedNotSafeToStartTransfer()
-	}
-	hasGlobal := slices.ContainsFunc(sv.Assignments, IsGlobalSetAssignment)
 	if preparedExpression && len(sv.Assignments) > 1 {
 		for _, assign := range sv.Assignments {
 			if assign.System || assign.SetNames {
@@ -1493,6 +1488,9 @@ func doSetVar(
 
 	var err error = nil
 	var ok bool
+	var userVarIsBin bool
+	var userVarRuntimeDomain types.RuntimeStringDomain
+	var userVarType plan.Type
 	type evaluatedAssignment struct {
 		assign               *tree.VarAssignmentExpr
 		value                interface{}
@@ -1667,39 +1665,48 @@ func doSetVar(
 			valueType:            valueType,
 		}, nil
 	}
-	capturedSet := !hasGlobal && !preparedExpression && sql != "" && execCtx.singleStatementQuery
-	setVarFunc := func(global bool, name string, value interface{}) error {
+	setVarFunc := func(system, global bool, name string, value interface{}, sql string) error {
 		var oldValueRaw interface{}
-		if global {
-			if err = doCheckRole(execCtx.reqCtx, ses); err != nil {
-				return err
-			}
-			if err = ses.SetGlobalSysVar(execCtx.reqCtx, name, value); err != nil {
-				return err
+		if system {
+			if global {
+				if err = doCheckRole(execCtx.reqCtx, ses); err != nil {
+					return err
+				}
+				if err = ses.SetGlobalSysVar(execCtx.reqCtx, name, value); err != nil {
+					return err
+				}
+			} else {
+				if strings.ToLower(name) == "autocommit" {
+					if oldValueRaw, err = ses.GetSessionSysVar("autocommit"); err != nil {
+						return err
+					}
+				}
+				if err = ses.SetSessionSysVar(execCtx.reqCtx, name, value); err != nil {
+					return err
+				}
+				if strings.ToLower(name) == "autocommit" {
+					var oldValue, newValue bool
+
+					if oldValue, err = valueIsBoolTrue(oldValueRaw); err != nil {
+						return err
+					}
+
+					if newValue, err = valueIsBoolTrue(value); err != nil {
+						return err
+					}
+
+					if err = ses.GetTxnHandler().SetAutocommit(execCtx, oldValue, newValue); err != nil {
+						return err
+					}
+				}
 			}
 		} else {
-			if strings.ToLower(name) == "autocommit" {
-				if oldValueRaw, err = ses.GetSessionSysVar("autocommit"); err != nil {
-					return err
-				}
-			}
-			if err = ses.SetSessionSysVar(execCtx.reqCtx, name, value); err != nil {
+			err = ses.setUserDefinedVarWithTypeAndReplayability(
+				name, value, sql, userVarIsBin, userVarType,
+				!preparedExpression && sql != "" && execCtx.singleStatementQuery,
+				userVarRuntimeDomain)
+			if err != nil {
 				return err
-			}
-			if strings.ToLower(name) == "autocommit" {
-				var oldValue, newValue bool
-
-				if oldValue, err = valueIsBoolTrue(oldValueRaw); err != nil {
-					return err
-				}
-
-				if newValue, err = valueIsBoolTrue(value); err != nil {
-					return err
-				}
-
-				if err = ses.GetTxnHandler().SetAutocommit(execCtx, oldValue, newValue); err != nil {
-					return err
-				}
 			}
 		}
 		return nil
@@ -1716,16 +1723,10 @@ func doSetVar(
 			}
 			ses.markMigrationSystemVarReplayable(name, replayable)
 		}
-		if IsGlobalSetAssignment(assign) {
-			// The proxy cannot replay any part of this SET list. Keep that
-			// history separate from the session variable of the same name.
-			ses.markMigrationSystemVarReplayable(migrationGlobalSetKey, false)
-			return
-		}
 		if !assign.System && !assign.SetNames {
 			return
 		}
-		replayable := capturedSet && !RequiresSetMigrationSnapshot(assign)
+		replayable := !preparedExpression && sql != "" && execCtx.singleStatementQuery
 		if assign.SetNames {
 			names := make([]string, 0, 4)
 			names = append(names,
@@ -1737,20 +1738,34 @@ func doSetVar(
 			}
 			return
 		}
-		// Proxy raw replay runs SET as SQL on the destination. A setting
-		// with a CN-wide side effect must travel as typed session state.
-		mark(assign.Name, replayable && !hasMigrationRuntimeSideEffect(assign.Name))
+		if assign.Global {
+			if def, ok := gSysVarsDefs[canonicalSystemVariableName(assign.Name)]; ok && def.Scope == ScopeBoth {
+				// SET GLOBAL changes the value inherited by a future session but
+				// leaves this session's value unchanged. Replaying it on a legacy
+				// target after the handshake would therefore lose the source value.
+				ses.markMigrationSystemVarReplayable(assign.Name, false)
+				return
+			}
+			// Only global variables with a session-migration runtime side
+			// effect need replayability tracking. A prepared or multi-statement
+			// SET GLOBAL for these variables is not present in the proxy raw
+			// stream, so legacy targets must fail closed instead of silently
+			// losing the source runtime value.
+			if hasMigrationRuntimeSideEffect(assign.Name) {
+				mark(assign.Name, replayable)
+			}
+			return
+		}
+		mark(assign.Name, replayable)
 	}
 
 	applyAssignment := func(item evaluatedAssignment) error {
 		assign := item.assign
 		name := assign.Name
 		value := item.value
-		if !assign.System && !assign.SetNames {
-			return ses.setUserDefinedVarWithTypeAndReplayability(
-				name, value, sql, item.userVarIsBin, item.valueType,
-				capturedSet && !RequiresSetMigrationSnapshot(assign), item.userVarRuntimeDomain)
-		}
+		userVarIsBin = item.userVarIsBin
+		userVarRuntimeDomain = item.userVarRuntimeDomain
+		userVarType = item.valueType
 
 		//TODO : fix SET NAMES after parser is ready
 		if assign.SetNames {
@@ -1760,7 +1775,7 @@ func doSetVar(
 				"character_set_client", "character_set_connection", "character_set_results",
 			}
 			for _, rb := range replacedBy {
-				err = setVarFunc(false, rb, value)
+				err = setVarFunc(true, false, rb, value, sql)
 				if err != nil {
 					return err
 				}
@@ -1768,7 +1783,7 @@ func doSetVar(
 			// SET NAMES always changes the implicit connection collation when
 			// COLLATE is omitted. Explicit COLLATE and DEFAULT resolution were
 			// validated while evaluating the assignment, before any writes.
-			if err = setVarFunc(false, "collation_connection", item.setNamesCollation); err != nil {
+			if err = setVarFunc(true, false, "collation_connection", item.setNamesCollation, sql); err != nil {
 				return err
 			}
 		} else if scope, isTxnIsolation := transactionIsolationAssignmentScope(assign); isTxnIsolation {
@@ -1794,12 +1809,12 @@ func doSetVar(
 					return err
 				}
 				ses.markMigrationSystemVarReplayable(
-					migrationNextTxnIsolationKey, false)
+					migrationNextTxnIsolationKey, !preparedExpression && sql != "" && execCtx.singleStatementQuery)
 				return nil
 			case tree.TransactionScopeSession:
-				return setVarFunc(false, name, value)
+				return setVarFunc(true, false, name, value, sql)
 			case tree.TransactionScopeGlobal:
-				return setVarFunc(true, name, value)
+				return setVarFunc(true, true, name, value, sql)
 			default:
 				return moerr.NewInvalidInputf(execCtx.reqCtx,
 					"unsupported transaction scope %d", scope)
@@ -1810,9 +1825,9 @@ func doSetVar(
 				return moerr.NewNotSupported(execCtx.reqCtx,
 					"transaction access mode is only supported for SESSION scope")
 			case tree.TransactionScopeSession:
-				return setVarFunc(false, name, value)
+				return setVarFunc(true, false, name, value, sql)
 			case tree.TransactionScopeGlobal:
-				return setVarFunc(true, name, value)
+				return setVarFunc(true, true, name, value, sql)
 			default:
 				return moerr.NewInvalidInputf(execCtx.reqCtx,
 					"unsupported transaction scope %d", scope)
@@ -1832,7 +1847,7 @@ func doSetVar(
 						cache.invalidate()
 					}
 				}
-				err = setVarFunc(assign.Global, name, value)
+				err = setVarFunc(assign.System, assign.Global, name, value, sql)
 				if err != nil {
 					return err
 				}
@@ -1853,27 +1868,30 @@ func doSetVar(
 					cache.invalidate()
 				}
 			}
-			err = setVarFunc(assign.Global, name, value)
+			err = setVarFunc(assign.System, assign.Global, name, value, sql)
 			if err != nil {
 				return err
 			}
-		} else if assign.System && (name == "runtime_filter_limit_in" || name == "runtime_filter_limit_bloom_filter") {
-			err = setVarFunc(assign.Global, name, value)
+		} else if assign.System && name == "runtime_filter_limit_in" {
+			err = setVarFunc(assign.System, assign.Global, name, value, sql)
 			if err != nil {
 				return err
 			}
-			// Legacy migration replay restores only the connection's value.
-			if !execCtx.inMigration {
-				runtime.ServiceRuntime(ses.service).SetGlobalVariables(name, value)
+			ses.applySessionSysVarSideEffects(name, value)
+		} else if assign.System && name == "runtime_filter_limit_bloom_filter" {
+			err = setVarFunc(assign.System, assign.Global, name, value, sql)
+			if err != nil {
+				return err
 			}
+			ses.applySessionSysVarSideEffects(name, value)
 		} else if assign.System && name == "disable_agg_statement" {
-			err = setVarFunc(assign.Global, name, value)
+			err = setVarFunc(assign.System, assign.Global, name, value, sql)
 			if err != nil {
 				return err
 			}
 			ses.applySessionSysVarSideEffects(name, value)
 		} else {
-			err = setVarFunc(assign.Global, name, value)
+			err = setVarFunc(assign.System, assign.Global, name, value, sql)
 			if err != nil {
 				return err
 			}
@@ -1959,9 +1977,6 @@ func handleSetVar(ses FeSession, execCtx *ExecCtx, sv *tree.SetVar, sql string) 
 }
 
 func handleSetTransaction(ses *Session, execCtx *ExecCtx, stmt *tree.SetTransaction) error {
-	if stmt.Scope == tree.TransactionScopeGlobal && execCtx.inMigration {
-		return moerr.GetOkExpectedNotSafeToStartTransfer()
-	}
 	var isolationCharacteristic *tree.TransactionCharacteristic
 	var accessCharacteristic *tree.TransactionCharacteristic
 	for i, characteristic := range stmt.CharacterList {
@@ -2068,7 +2083,6 @@ func handleSetTransaction(ses *Session, execCtx *ExecCtx, stmt *tree.SetTransact
 		if err := ses.SetGlobalSysVar(execCtx.reqCtx, "transaction_isolation", value); err != nil {
 			return err
 		}
-		ses.markMigrationSystemVarReplayable(migrationGlobalSetKey, false)
 	default:
 		return moerr.NewInvalidInputf(execCtx.reqCtx, "unsupported transaction scope %d", stmt.Scope)
 	}
@@ -2077,7 +2091,7 @@ func handleSetTransaction(ses *Session, execCtx *ExecCtx, stmt *tree.SetTransact
 
 func executeDo(ses *Session, execCtx *ExecCtx, stmt *tree.Do) error {
 	prepared := preparedSetExpression(execCtx)
-	if !prepared && doHasParameterMarkers(stmt) {
+	if !prepared && stmt.HasParameterMarkers {
 		return moerr.NewParseError(execCtx.reqCtx, "parameter markers are only allowed in prepared statements")
 	}
 	prevReqCtx := execCtx.reqCtx
@@ -2109,60 +2123,6 @@ func executeDo(ses *Session, execCtx *ExecCtx, stmt *tree.Do) error {
 		}
 	}
 	return nil
-}
-
-func doHasParameterMarkers(stmt *tree.Do) bool {
-	if stmt.HasParameterMarkers {
-		return true
-	}
-	// A DO borrowed from a compound body has no lexer marker flag. Inspect
-	// its original expressions, including subqueries that Accept does not walk.
-	visited := make(map[reflect.Value]struct{})
-	for _, item := range stmt.Exprs {
-		if containsASTParameter(reflect.ValueOf(item.Expr), visited) {
-			return true
-		}
-	}
-	return false
-}
-
-func containsASTParameter(node reflect.Value, visited map[reflect.Value]struct{}) bool {
-	switch node.Kind() {
-	case reflect.Interface:
-		return containsASTParameter(node.Elem(), visited)
-	case reflect.Pointer:
-		if node.IsNil() {
-			return false
-		}
-		if node.Type() == reflect.TypeFor[*tree.ParamExpr]() {
-			return true
-		}
-		if _, ok := visited[node]; ok {
-			return false
-		}
-		visited[node] = struct{}{}
-		return containsASTParameter(node.Elem(), visited)
-	case reflect.Struct:
-		for i := range node.NumField() {
-			if containsASTParameter(node.Field(i), visited) {
-				return true
-			}
-		}
-	case reflect.Slice, reflect.Array:
-		for i := range node.Len() {
-			if containsASTParameter(node.Index(i), visited) {
-				return true
-			}
-		}
-	case reflect.Map:
-		iter := node.MapRange()
-		for iter.Next() {
-			if containsASTParameter(iter.Value(), visited) {
-				return true
-			}
-		}
-	}
-	return false
 }
 
 func preparedSetExpression(execCtx *ExecCtx) bool {

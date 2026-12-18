@@ -563,13 +563,6 @@ func constructCreateTableSQLWithCommentFormat(
 				if err != nil {
 					return "", nil, err
 				}
-				order := ""
-				if value, err := json.Get([]byte(indexdef.IndexAlgoParams), catalog.IndexAlgoParamKeyPartOrder); err == nil {
-					order, err = value.StrictString()
-					if err != nil {
-						return "", nil, err
-					}
-				}
 				indexStr += "("
 				rewriteIndexStr += "("
 				i := 0
@@ -589,19 +582,16 @@ func constructCreateTableSQLWithCommentFormat(
 						expressionPart := "(" + col.GeneratedCol.OriginString + ")"
 						indexStr += expressionPart
 						rewriteIndexStr += expressionPart
-					} else {
-						originPart := colNameToOriginName[part]
-						indexStr += sqlquote.Ident(originPart)
-						rewriteIndexStr += sqlquote.Ident(originPart)
-						if length, ok := prefixLengths[part]; ok {
-							prefixLength := fmt.Sprintf("(%d)", length)
-							indexStr += prefixLength
-							rewriteIndexStr += prefixLength
-						}
+						i++
+						continue
 					}
-					if i < len(order) && order[i] == 'D' {
-						indexStr += " DESC"
-						rewriteIndexStr += " DESC"
+					originPart := colNameToOriginName[part]
+					indexStr += sqlquote.Ident(originPart)
+					rewriteIndexStr += sqlquote.Ident(originPart)
+					if length, ok := prefixLengths[part]; ok {
+						prefixLength := fmt.Sprintf("(%d)", length)
+						indexStr += prefixLength
+						rewriteIndexStr += prefixLength
 					}
 					i++
 				}

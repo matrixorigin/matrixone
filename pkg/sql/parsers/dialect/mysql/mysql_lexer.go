@@ -20,6 +20,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"math"
+	"reflect"
 	"strconv"
 	"strings"
 	"unicode"
@@ -842,8 +843,12 @@ func (l *Lexer) Error(err string) {
 }
 
 func (l *Lexer) AppendStmt(stmt tree.Statement) {
-	if do, ok := stmt.(*tree.Do); ok {
-		do.HasParameterMarkers = l.paramIndex > l.statementParamStart
+	if l.paramIndex > l.statementParamStart {
+		if do, ok := stmt.(*tree.Do); ok {
+			do.HasParameterMarkers = true
+		} else {
+			markNestedDoParameters(stmt)
+		}
 	}
 	l.statementParamStart = l.paramIndex
 	l.stmts = append(l.stmts, stmt)
@@ -851,6 +856,86 @@ func (l *Lexer) AppendStmt(stmt tree.Statement) {
 		l.statementEnd = l.scanner.Pos
 		l.stopLexing = true
 	}
+}
+
+// A CREATE PROCEDURE holds its body as SQL text. When the interpreter
+// parses that text under the stored SQL mode, the resulting statements pass
+// through AppendStmt before the interpreter can borrow any DO nodes.
+func markNestedDoParameters(stmts ...tree.Statement) {
+	for _, stmt := range stmts {
+		switch node := stmt.(type) {
+		case *tree.Do:
+			seen := make(map[reflect.Value]struct{})
+			for _, item := range node.Exprs {
+				if containsDOParameter(reflect.ValueOf(item.Expr), seen) {
+					node.HasParameterMarkers = true
+					break
+				}
+			}
+		case *tree.CompoundStmt:
+			markNestedDoParameters(node.Stmts...)
+		case *tree.IfStmt:
+			markNestedDoParameters(node.Body...)
+			for _, branch := range node.Elifs {
+				markNestedDoParameters(branch.Body...)
+			}
+			markNestedDoParameters(node.Else...)
+		case *tree.CaseStmt:
+			for _, branch := range node.Whens {
+				markNestedDoParameters(branch.Body...)
+			}
+			markNestedDoParameters(node.Else...)
+		case *tree.LoopStmt:
+			markNestedDoParameters(node.Body...)
+		case *tree.WhileStmt:
+			markNestedDoParameters(node.Body...)
+		case *tree.RepeatStmt:
+			markNestedDoParameters(node.Body...)
+		case *tree.PrepareStmt:
+			markNestedDoParameters(node.Stmt)
+		}
+	}
+}
+
+// Expr.Accept does not traverse SELECT bodies inside subqueries. Inspect
+// those AST fields here, while parsing a statement known to contain a marker.
+func containsDOParameter(node reflect.Value, seen map[reflect.Value]struct{}) bool {
+	switch node.Kind() {
+	case reflect.Interface:
+		return containsDOParameter(node.Elem(), seen)
+	case reflect.Pointer:
+		if node.IsNil() {
+			return false
+		}
+		if node.Type() == reflect.TypeFor[*tree.ParamExpr]() {
+			return true
+		}
+		if _, visited := seen[node]; visited {
+			return false
+		}
+		seen[node] = struct{}{}
+		return containsDOParameter(node.Elem(), seen)
+	case reflect.Struct:
+		for i := range node.NumField() {
+			if containsDOParameter(node.Field(i), seen) {
+				return true
+			}
+		}
+	case reflect.Slice, reflect.Array:
+		for i := range node.Len() {
+			if containsDOParameter(node.Index(i), seen) {
+				return true
+			}
+		}
+	case reflect.Map:
+		iter := node.MapRange()
+		for iter.Next() {
+			if containsDOParameter(iter.Value(), seen) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (l *Lexer) AppendTopLevelSemicolon(end int) {

@@ -840,11 +840,7 @@ func TestSession_Migrate(t *testing.T) {
 					Value: plan2.MakePlan2StringConstExprWithType("ONLY_FULL_GROUP_BY"),
 				},
 			},
-			SetVarStmts: []string{
-				"set sql_mode = 'ONLY_FULL_GROUP_BY'",
-				"set time_zone = '+01:00'",
-				`set optimizer_hints = 'a''b, ; "q"\\end'`,
-			},
+			SetVarStmts: []string{"set sql_mode = @mode"},
 			PrepareStmts: []*query.PrepareStmt{
 				{Name: "p1", SQL: `select ?`},
 				{Name: "p2", SQL: `select ?`},
@@ -856,12 +852,6 @@ func TestSession_Migrate(t *testing.T) {
 		})
 		assert.NoError(t, err)
 		assert.Equal(t, "d1", s.GetDatabaseName())
-		zone, err := s.GetSessionSysVar("time_zone")
-		require.NoError(t, err)
-		require.Equal(t, "+01:00", zone)
-		hints, err := s.GetSessionSysVar("optimizer_hints")
-		require.NoError(t, err)
-		require.Equal(t, `a'b, ; "q"\end`, hints)
 		userVar, getErr := s.GetUserDefinedVar("ts0")
 		require.NoError(t, getErr)
 		require.Equal(t, "2026-08-07 04:20:01.123456", userVar.Value)
@@ -914,27 +904,6 @@ func TestSession_Migrate(t *testing.T) {
 		require.True(t, moerr.IsMoErrCode(err, moerr.OkExpectedNotSafeToStartTransfer))
 		require.Equal(t, uint64(9), s.GetLastInsertID())
 		require.Equal(t, uint64(9), s.GetProc().GetLastInsertID())
-	})
-
-	t.Run("partial snapshot rejects dependent system assignment", func(t *testing.T) {
-		runtime.SetupServiceBasedRuntime(sid, runtime.DefaultRuntime())
-		runtime.ServiceRuntime(sid).SetGlobalVariables(runtime.MOProtocolVersion, defines.MORPCLatestVersion)
-		InitServerLevelVars(sid)
-		SetSessionAlloc(sid, NewSessionAllocator(&config.ParameterUnit{SV: sv}))
-		target := genSession(gomock.NewController(t), "d1", nil)
-		defer target.Close()
-		before, err := target.GetSessionSysVar("time_zone")
-		require.NoError(t, err)
-		// Source executed SET @z = '+01:00', SET time_zone = @z, then SET @z = '+02:00'.
-		err = Migrate(t.Context(), target, &query.MigrateConnToRequest{
-			Principal: principal, LastInsertIDExported: true, UserDefinedVarsExported: true,
-			UserDefinedVars: []*query.MigrateUserDefinedVar{{Name: "z", Value: plan2.MakePlan2StringConstExprWithType("+02:00")}},
-			SetVarStmts:     []string{"set time_zone = @z"},
-		})
-		require.ErrorIs(t, err, moerr.GetOkExpectedNotSafeToStartTransfer())
-		after, err := target.GetSessionSysVar("time_zone")
-		require.NoError(t, err)
-		require.Equal(t, before, after)
 	})
 
 	t.Run("typed user variables", func(t *testing.T) {
@@ -1175,16 +1144,13 @@ func TestSession_Migrate(t *testing.T) {
 		require.NoError(t, err)
 		require.False(t, target.hasUnreplayableMigrationSystemVars())
 
-		for name, expected := range map[string]int64{
-			"runtime_filter_limit_in":           77,
-			"runtime_filter_limit_bloom_filter": 88,
+		for name, expected := range map[string]interface{}{
+			"runtime_filter_limit_in":           int64(77),
+			"runtime_filter_limit_bloom_filter": int64(88),
 		} {
-			value, err := target.GetSessionSysVar(name)
-			require.NoError(t, err)
-			require.Equal(t, expected, value, name)
-			shared, ok := targetRuntime.GetGlobalVariables(name)
+			value, ok := targetRuntime.GetGlobalVariables(name)
 			require.True(t, ok, name)
-			require.Equal(t, "migration-side-effect-sentinel", shared, name)
+			require.Equal(t, expected, value, name)
 		}
 		optimizerHint, err := target.GetSessionSysVar("optimizer_hints")
 		require.NoError(t, err)
@@ -1201,65 +1167,6 @@ func TestSession_Migrate(t *testing.T) {
 		require.Equal(t, int8(0), enablePrivilegeCache)
 		require.False(t, target.GetPrivilegeCache().has(objectTypeTable, privilegeLevelStar, "d1", "t1", PrivilegeTypeSelect))
 		require.False(t, target.GetPrivilegeCache().has(objectTypeTable, privilegeLevelDatabaseStar, "d1", "", PrivilegeTypeSelect))
-	})
-
-	t.Run("runtime filter limits stay local to migration", func(t *testing.T) {
-		for _, test := range []struct {
-			name       string
-			legacySET  bool
-			badPrepare bool
-		}{
-			{name: "typed import"},
-			{name: "typed import with failed PREPARE", badPrepare: true},
-			{name: "legacy SET replay", legacySET: true},
-		} {
-			t.Run(test.name, func(t *testing.T) {
-				bh := &backgroundExecTest{}
-				bh.init()
-				stub := gostub.StubFunc(&NewBackgroundExec, bh)
-				t.Cleanup(stub.Reset)
-
-				runtime.SetupServiceBasedRuntime(sid, runtime.DefaultRuntime())
-				targetRuntime := runtime.ServiceRuntime(sid)
-				targetRuntime.SetGlobalVariables(runtime.MOProtocolVersion, defines.MORPCLatestVersion)
-				InitServerLevelVars(sid)
-				SetSessionAlloc(sid, NewSessionAllocator(&config.ParameterUnit{SV: sv}))
-				target := genSession(gomock.NewController(t), "d1", nil)
-				t.Cleanup(target.Close)
-				targetRuntime.SetGlobalVariables("runtime_filter_limit_in", int64(60))
-				targetRuntime.SetGlobalVariables("runtime_filter_limit_bloom_filter", int64(6000))
-				req := &query.MigrateConnToRequest{Principal: principal, DB: "d1", LastInsertIDExported: true}
-				if test.legacySET {
-					req.SetVarStmts = []string{"SET SESSION runtime_filter_limit_in=77, SESSION runtime_filter_limit_bloom_filter=88"}
-				} else {
-					req.SystemVariablesExported = true
-					req.SystemVariables = []*query.MigrateSystemVariable{
-						{Name: "runtime_filter_limit_in", Value: plan2.MakePlan2Int64ConstExprWithType(77), RuntimeValue: plan2.MakePlan2Int64ConstExprWithType(30)},
-						{Name: "runtime_filter_limit_bloom_filter", Value: plan2.MakePlan2Int64ConstExprWithType(88), RuntimeValue: plan2.MakePlan2Int64ConstExprWithType(3000)},
-					}
-				}
-				if test.badPrepare {
-					req.PrepareStmts = []*query.PrepareStmt{{Name: "bad", SQL: "do ("}}
-				}
-				err := Migrate(t.Context(), target, req)
-				if test.badPrepare {
-					require.Error(t, err)
-				} else {
-					require.NoError(t, err)
-				}
-				// Both values have been restored even when the subsequent PREPARE fails.
-				in, err := target.GetSessionSysVar("runtime_filter_limit_in")
-				require.NoError(t, err)
-				require.Equal(t, int64(77), in)
-				bloom, err := target.GetSessionSysVar("runtime_filter_limit_bloom_filter")
-				require.NoError(t, err)
-				require.Equal(t, int64(88), bloom)
-				require.Equal(t, int32(60), plan2.GetInFilterCardLimit(sid))
-				sharedBloom, ok := targetRuntime.GetGlobalVariables("runtime_filter_limit_bloom_filter")
-				require.True(t, ok)
-				require.Equal(t, int64(6000), sharedBloom)
-			})
-		}
 	})
 
 	t.Run("typed system variables invalidate privilege cache after toggle-back", func(t *testing.T) {
@@ -1409,10 +1316,10 @@ func TestSession_Migrate(t *testing.T) {
 				UserDefinedVars: []*query.MigrateUserDefinedVar{{
 					Name: "color", Value: plan2.MakePlan2StringConstExprWithType("snapshot"),
 				}},
-				SetVarStmts: []string{
-					"SET sql_mode='NO_BACKSLASH_ESCAPES'", `SET optimizer_hints='a\qb'`,
-					"SET sql_mode='NO_BACKSLASH_ESCAPES'", `SET @dir='C:\', sql_select_limit=7, @color='#fff'`,
-				},
+				SystemVariablesExported: true,
+				SystemVariables: []*query.MigrateSystemVariable{{
+					Name: "sql_mode", Value: plan2.MakePlan2StringConstExprWithType("NO_BACKSLASH_ESCAPES"),
+				}},
 				PrepareStmts: []*query.PrepareStmt{{Name: "d", SQL: "do @x := database()"}},
 			})
 			if db != "" {
@@ -1426,17 +1333,9 @@ func TestSession_Migrate(t *testing.T) {
 			require.Empty(t, s.GetTxnCompileCtx().GetDatabase())
 			require.Contains(t, s.prepareStmts, "d")
 			require.Empty(t, s.prepareStmts["d"].defaultDatabase)
-			hints, err := s.GetSessionSysVar("optimizer_hints")
-			require.NoError(t, err)
-			require.Equal(t, `a\qb`, hints)
-			limit, err := s.GetSessionSysVar("sql_select_limit")
-			require.NoError(t, err)
-			require.Equal(t, uint64(7), limit)
 			color, err := s.GetUserDefinedVar("color")
 			require.NoError(t, err)
 			require.Equal(t, "snapshot", color.Value)
-			_, err = s.GetUserDefinedVar("dir")
-			require.ErrorContains(t, err, "does not exist")
 		}
 	})
 

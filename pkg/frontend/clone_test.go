@@ -209,6 +209,9 @@ func TestGetOpAndToAccountIDPropagatesOtherSnapshotErrors(t *testing.T) {
 }
 
 func TestCloneForeignKeyChecksRestoresMigrationReplayability(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
 	for _, test := range []struct {
 		name       string
 		tracked    bool
@@ -219,8 +222,9 @@ func TestCloneForeignKeyChecksRestoresMigrationReplayability(t *testing.T) {
 		{name: "tracked unreplayable", tracked: true, replayable: false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			// Exercise the journal metadata independently of login defaults.
-			ses := &Session{}
+			ses := newTestSession(t, ctrl)
+			t.Cleanup(ses.Close)
+			ses.migrationSystemVarReplayable = make(map[string]bool)
 			if test.tracked {
 				ses.markMigrationSystemVarReplayable(
 					"foreign_key_checks", test.replayable)
