@@ -96,3 +96,13 @@ should_be_true
 select localtimestamp = now() as should_be_true;
 should_be_true
 1
+drop table if exists clk, src_clock;
+create table src_clock(s varchar(6));
+insert into src_clock values ('abcdef');
+create table clk as select now(length(s)) as x from src_clock;
+truncate table clk;
+insert into clk values ('2024-01-02 03:04:05.123456');
+select microsecond(x) as retained_microseconds from clk;
+retained_microseconds
+123456
+drop table clk, src_clock;
