@@ -90,6 +90,7 @@ func (builder *QueryBuilder) bindInsert(stmt *tree.Insert, bindCtx *BindContext)
 	// createQuery from the materialized new-row image. HNSW/CAGRA/IVF-PQ are cron-
 	// maintained and ride the modern path with no inline sub-plan.
 	tableDef := dmlCtx.tableDefs[0]
+	dmlCtx.repartitionUnchanged = builder.isUnchangedRepartitionInsert(stmt, tableDef)
 	declaredIndexes := slices.Clone(tableDef.Indexes)
 	if stmt.HasReturning() {
 		target := dmlCtx.objRefs[0]
@@ -3128,8 +3129,9 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 
 	// Ordered replay validates each logical action before publication. A second
 	// final-image CHECK would duplicate evaluation and can cross its row-image
-	// projection during filter pushdown.
-	if onDupAction != plan.Node_IGNORE && !useTargetPk {
+	// projection during filter pushdown. Repartition copies already validated
+	// row images, which may have been written in different session time zones.
+	if onDupAction != plan.Node_IGNORE && !useTargetPk && !dmlCtx.repartitionUnchanged {
 		lastNodeID, err = appendCheckConstraintPlan(
 			builder,
 			bindCtx,
@@ -3250,16 +3252,69 @@ func insertUniqueLockKeyPrefixLengths(idxDef *IndexDef, skip bool) (map[string]i
 		(len(idxDef.Parts) > 1 || len(prefixLengths) > 0), nil
 }
 
-// getInsertColsFromStmt retrieves the list of column names to be inserted into a table
-// based on the given INSERT statement and table definition.
-// If the INSERT statement does not specify the columns, all columns except the fake primary key column
-// will be included in the list.
-func (builder *QueryBuilder) isAlterTableCopyTarget(tableDef *TableDef) bool {
-	return executor.InternalInsertFromContext(builder.compCtx.GetContext()).IsCopyTarget(tableDef.DbName, tableDef.Name)
+// A repartition copy can reuse CHECK admission only for a direct, complete
+// projection of the original row into the replacement's identical layout.
+func (builder *QueryBuilder) isUnchangedRepartitionInsert(stmt *tree.Insert, target *TableDef) bool {
+	if len(target.Checks) == 0 {
+		return false
+	}
+	opts := executor.InternalInsertFromContext(builder.compCtx.GetContext())
+	if !opts.IsRepartitionTarget(target.DbName, target.Name) ||
+		len(stmt.OnDuplicateUpdate) != 0 || stmt.Overwrite || stmt.IsRestore || stmt.HasReturning() ||
+		stmt.With != nil || stmt.Rows == nil || stmt.Rows.With != nil ||
+		stmt.Rows.RewriteOption != nil || stmt.Rows.TimeWindow != nil {
+		return false
+	}
+	query, ok := stmt.Rows.Select.(*tree.SelectClause)
+	if !ok || query.GroupBy != nil || query.From == nil || len(query.From.Tables) != 1 {
+		return false
+	}
+	// The parser wraps a single explicit FROM in a CROSS node without a
+	// right-hand input. A real join cannot prove a direct source projection.
+	join, ok := query.From.Tables[0].(*tree.JoinTableExpr)
+	if !ok || join.JoinType != tree.JOIN_TYPE_CROSS || join.Right != nil || join.Cond != nil {
+		return false
+	}
+	from, ok := join.Left.(*tree.AliasedTableExpr)
+	if !ok || len(from.As.Cols) != 0 {
+		return false
+	}
+	sourceName, ok := from.Expr.(*tree.TableName)
+	if !ok || sourceName.ExplicitSchema || sourceName.ExplicitCatalog ||
+		sourceName.AtTsExpr != nil || sourceName.IcebergRef != nil ||
+		string(sourceName.Name()) != opts.RepartitionSource {
+		return false
+	}
+	_, source, err := builder.compCtx.Resolve(target.DbName, opts.RepartitionSource, nil)
+	if err != nil || source == nil || len(query.Exprs) != len(stmt.Columns) {
+		return false
+	}
+	i := 0
+	for _, col := range target.Cols {
+		if col.Hidden || col.Name == catalog.Row_ID {
+			continue
+		}
+		if i == len(stmt.Columns) || !sqlcompat.EqualFold(string(stmt.Columns[i]), col.Name) {
+			return false
+		}
+		ref, ok := query.Exprs[i].Expr.(*tree.UnresolvedName)
+		src := FindColumn(source.Cols, col.Name)
+		if !ok || ref.NumParts != 1 || ref.Star || ref.ColName() != col.Name ||
+			src == nil || src.Hidden || !alterCopyTypeValueUnchanged(src, col, true) {
+			return false
+		}
+		i++
+	}
+	return i == len(stmt.Columns)
+}
+
+func (builder *QueryBuilder) isRowCopyTarget(tableDef *TableDef) bool {
+	opts := executor.InternalInsertFromContext(builder.compCtx.GetContext())
+	return opts.IsCopyTarget(tableDef.DbName, tableDef.Name) || opts.IsRepartitionTarget(tableDef.DbName, tableDef.Name)
 }
 
 func (builder *QueryBuilder) canCopyGeneratedColumn(tableDef *TableDef, col *ColDef) bool {
-	return col.GeneratedCol != nil && builder.isAlterTableCopyTarget(tableDef)
+	return col.GeneratedCol != nil && builder.isRowCopyTarget(tableDef)
 }
 
 // If the INSERT statement specifies the columns, it validates the column names against the table definition
@@ -3473,7 +3528,7 @@ func (builder *QueryBuilder) initInsertReplaceStmtWithCTEReuse(bindCtx *BindCont
 	if len(insertColumns) != len(lastNode.ProjectList) {
 		return 0, nil, nil, moerr.NewInvalidInput(builder.GetContext(), "insert values does not match the number of columns")
 	}
-	if builder.isAlterTableCopyTarget(tableDef) {
+	if builder.isRowCopyTarget(tableDef) {
 		for i, column := range insertColumns {
 			target := tableDef.Cols[tableDef.Name2ColIndex[column]].Typ
 			if !isEnumOrSetPlanType(&target) {
