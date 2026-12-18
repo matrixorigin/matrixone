@@ -499,7 +499,19 @@ func tableDumpKnownNonNullTemporalArg(expr *plan.Expr) bool {
 		return false
 	}
 	if lit := expr.GetLit(); lit != nil {
-		return !lit.Isnull
+		if lit.Isnull {
+			return false
+		}
+		switch v := lit.Value.(type) {
+		case *plan.Literal_Datetimeval:
+			return types.Datetime(v.Datetimeval) != types.ZeroDatetime
+		case *plan.Literal_Timestampval:
+			return types.Timestamp(v.Timestampval) != types.ZeroTimestamp
+		case *plan.Literal_Dateval:
+			return types.Date(v.Dateval) != types.ZeroDate
+		default:
+			return true
+		}
 	}
 	src, isCast := tableDumpCastSource(expr)
 	if !isCast {
@@ -513,8 +525,10 @@ func tableDumpKnownNonNullTemporalArg(expr *plan.Expr) bool {
 	if !ok {
 		return false
 	}
-	_, err := types.ParseDatetime(sval.Sval, 6)
-	return err == nil
+	// Zero dates can convert to NULL under strict NO_ZERO_DATE, which changes
+	// three-valued BETWEEN outcomes against values outside the other bound.
+	dt, err := types.ParseDatetime(sval.Sval, 6)
+	return err == nil && dt != types.ZeroDatetime
 }
 
 // tableDumpLegacyTemporalComparisonCompatible reports whether a freshly bound
