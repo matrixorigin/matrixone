@@ -25,7 +25,9 @@ import (
 )
 
 func TestBoundedPickRestoreLevels(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
+	// All restore scenarios share one cluster and run serially, including
+	// cluster-wide snapshot and PITR restores under race-enabled CI.
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Minute)
 	defer cancel()
 	cluster, err := startBasicCluster(ctx, WithCNCount(1), WithDataPath(t.TempDir()))
 	require.NoError(t, err)
