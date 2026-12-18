@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -190,37 +191,45 @@ func TestCDCBeginBusyRetriesOnMO(t *testing.T) {
 		cn, err := cluster.GetCNService(0)
 		require.NoError(t, err)
 		port := int(cn.GetServiceConfig().CN.Frontend.Port)
-		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		// Leave room for setup, both protocol barriers and catch-up in
+		// addition to the independently bounded initial snapshot.
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 		defer cancel()
 		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", port))
 		require.NoError(t, err)
-		defer db.Close()
+		defer func() { assert.NoError(t, db.Close()) }()
 
-		cleanup := func(ctx context.Context) {
-			t.Helper()
-			require.NoError(t, dropCDCTestTask(ctx, db, "cdc_begin_busy"))
-			for _, stmt := range []string{
-				"DROP PITR IF EXISTS cdc_busy_pitr",
-				"DROP DATABASE IF EXISTS cdc_busy_src", "DROP DATABASE IF EXISTS cdc_busy_dst",
-			} {
-				_, err := db.ExecContext(ctx, stmt)
-				require.NoError(t, err)
-			}
-		}
-		cleanup(ctx)
+		// Fresh names avoid a second teardown on entry to the shared cluster.
+		suffix := strconv.FormatInt(time.Now().UnixNano(), 10)
+		task := "cdc_begin_busy_" + suffix
+		pitr := "cdc_busy_pitr_" + suffix
+		src, dst := "cdc_busy_src_"+suffix, "cdc_busy_dst_"+suffix
 		defer func() {
-			cleanupCtx, stop := context.WithTimeout(context.Background(), 15*time.Second)
-			defer stop()
-			cleanup(cleanupCtx)
+			start := time.Now()
+			cleanup, stop := context.WithTimeout(context.Background(), 30*time.Second)
+			err := dropCDCTestTask(cleanup, db, task)
+			stop()
+			assert.NoError(t, err, "drop CDC %s", task)
+			for _, stmt := range []string{
+				"DROP PITR IF EXISTS " + pitr,
+				"DROP DATABASE IF EXISTS " + src,
+				"DROP DATABASE IF EXISTS " + dst,
+			} {
+				cleanup, stop := context.WithTimeout(context.Background(), 30*time.Second)
+				_, err := db.ExecContext(cleanup, stmt)
+				stop()
+				assert.NoError(t, err, stmt)
+			}
+			t.Logf("CDC cleanup took %s", time.Since(start))
 		}()
 		exec := func(stmt string) {
 			_, err := db.ExecContext(ctx, stmt)
 			require.NoError(t, err)
 		}
-		exec("CREATE DATABASE cdc_busy_src")
-		exec("CREATE TABLE cdc_busy_src.t (id INT PRIMARY KEY, v INT)")
-		exec("INSERT INTO cdc_busy_src.t VALUES (1,10),(2,20)")
-		exec("CREATE PITR cdc_busy_pitr FOR DATABASE cdc_busy_src RANGE 2 'h'")
+		exec("CREATE DATABASE " + src)
+		exec("CREATE TABLE " + src + ".t (id INT PRIMARY KEY, v INT)")
+		exec("INSERT INTO " + src + ".t VALUES (1,10),(2,20)")
+		exec("CREATE PITR " + pitr + " FOR DATABASE " + src + " RANGE 2 'h'")
 
 		var armed atomic.Bool
 		var attempts atomic.Int32
@@ -247,10 +256,10 @@ func TestCDCBeginBusyRetriesOnMO(t *testing.T) {
 			return false
 		})
 		defer cancel() // Release either protocol barrier before dropping the task.
-		exec(fmt.Sprintf("CREATE CDC cdc_begin_busy 'mysql://sys#dump:111@127.0.0.1:%d' 'matrixone' 'mysql://sys#dump:111@127.0.0.1:%d' 'cdc_busy_src.t:cdc_busy_dst.t' {'Level'='table'}", port, proxyPort))
+		exec(fmt.Sprintf("CREATE CDC %s 'mysql://sys#dump:111@127.0.0.1:%d' 'matrixone' 'mysql://sys#dump:111@127.0.0.1:%d' '%s.t:%s.t' {'Level'='table'}", task, port, proxyPort, src, dst))
 
-		rows := func(table string) ([][2]int, error) {
-			result, err := db.QueryContext(ctx, "SELECT id,v FROM "+table+" ORDER BY id")
+		rows := func(ctx context.Context, database string) ([][2]int, error) {
+			result, err := db.QueryContext(ctx, "SELECT id,v FROM "+database+".t ORDER BY id")
 			if err != nil {
 				return nil, err
 			}
@@ -265,20 +274,49 @@ func TestCDCBeginBusyRetriesOnMO(t *testing.T) {
 			}
 			return got, result.Err()
 		}
-		status := func() (watermark, state string, err error) {
-			err = db.QueryRowContext(ctx, "SELECT w.watermark, t.state FROM mo_catalog.mo_cdc_watermark w JOIN mo_catalog.mo_cdc_task t ON w.account_id=t.account_id AND w.task_id=t.task_id WHERE t.task_name='cdc_begin_busy' AND w.db_name='cdc_busy_src' AND w.table_name='t'").Scan(&watermark, &state)
+		status := func(ctx context.Context) (watermark, state string, err error) {
+			// A failed task may never publish its first watermark.
+			err = db.QueryRowContext(ctx, "SELECT coalesce(w.watermark, ''), t.state "+
+				"FROM mo_catalog.mo_cdc_task t LEFT JOIN mo_catalog.mo_cdc_watermark w "+
+				"ON w.account_id=t.account_id AND w.task_id=t.task_id AND w.db_name=? AND w.table_name='t' "+
+				"WHERE t.account_id=0 AND t.task_name=?", src, task).Scan(&watermark, &state)
 			return
 		}
+		waitForRows := func(phase string, budget time.Duration, want [][2]int, after types.TS) {
+			t.Helper()
+			wait, stop := context.WithTimeout(ctx, budget)
+			defer stop()
+			start := time.Now()
+			queries := 0
+			defer func() { t.Logf("CDC %s: queries=%d elapsed=%s", phase, queries, time.Since(start)) }()
+			var got [][2]int
+			var rowErr error
+			for delay := 50 * time.Millisecond; ; delay = min(2*delay, 500*time.Millisecond) {
+				queries++
+				wm, state, err := status(wait)
+				require.NotEqual(t, cdc.CDCState_Failed, state, "%s: task %s failed", phase, task)
+				// The initial 0-0 watermark can precede sink DDL. Wait for a
+				// committed checkpoint before reading the target in either phase.
+				if err == nil && state == cdc.CDCState_Running && wm != "" {
+					checkpoint := types.StringToTS(wm)
+					if after.LT(&checkpoint) {
+						queries++
+						got, rowErr = rows(wait, dst)
+						if rowErr == nil && slices.Equal(want, got) {
+							return
+						}
+					}
+				}
+				select {
+				case <-wait.Done():
+					t.Fatalf("CDC %s: %v (state=%q watermark=%q after=%q status error=%v rows=%v want=%v row error=%v)",
+						phase, wait.Err(), state, wm, after.ToString(), err, got, want, rowErr)
+				case <-time.After(delay):
+				}
+			}
+		}
 		initial := [][2]int{{1, 10}, {2, 20}}
-		require.EventuallyWithT(t, func(c *assert.CollectT) {
-			got, err := rows("cdc_busy_dst.t")
-			assert.NoError(c, err)
-			assert.Equal(c, initial, got)
-			watermark, state, err := status()
-			assert.NoError(c, err)
-			assert.NotEmpty(c, watermark)
-			assert.Equal(c, "running", state)
-		}, 30*time.Second, 50*time.Millisecond)
+		waitForRows("initial snapshot", time.Minute, initial, types.TS{})
 
 		// The running task has installed the updater. Flush already buffered
 		// heartbeats at both barriers before comparing the durable checkpoint.
@@ -287,52 +325,46 @@ func TestCDCBeginBusyRetriesOnMO(t *testing.T) {
 		tx, err := db.BeginTx(ctx, nil)
 		require.NoError(t, err)
 		defer tx.Rollback()
-		for _, stmt := range []string{"UPDATE cdc_busy_src.t SET v=11 WHERE id=1", "DELETE FROM cdc_busy_src.t WHERE id=2", "INSERT INTO cdc_busy_src.t VALUES (3,30)"} {
+		for _, stmt := range []string{"UPDATE " + src + ".t SET v=11 WHERE id=1", "DELETE FROM " + src + ".t WHERE id=2", "INSERT INTO " + src + ".t VALUES (3,30)"} {
 			_, err := tx.ExecContext(ctx, stmt)
 			require.NoError(t, err)
 		}
 		require.NoError(t, tx.Commit())
 		select {
 		case <-beforeFailure:
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
 		case <-time.After(10 * time.Second):
 			t.Fatal("CDC did not open the transaction for the new source rows")
 		}
 		require.NoError(t, updater.ForceFlush(ctx))
-		oldWatermark, state, err := status()
+		oldWatermark, state, err := status(ctx)
 		require.NoError(t, err)
 		require.Equal(t, "running", state)
+		require.NotEmpty(t, oldWatermark)
 		close(fail)
 		select {
 		case <-beforeRetry:
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
 		case <-time.After(10 * time.Second):
-			current, state, err := status()
+			current, state, err := status(ctx)
 			t.Fatalf("CDC did not retry BEGIN after wire error 20508 (state=%s, watermark=%s, query error=%v)", state, current, err)
 		}
 		require.NoError(t, updater.ForceFlush(ctx))
-		current, state, err := status()
+		current, state, err := status(ctx)
 		require.NoError(t, err)
 		require.Equal(t, oldWatermark, current)
 		require.Equal(t, "running", state)
-		got, err := rows("cdc_busy_dst.t")
+		got, err := rows(ctx, dst)
 		require.NoError(t, err)
 		require.Equal(t, initial, got)
 		close(recoverTarget)
 
-		sourceRows, err := rows("cdc_busy_src.t")
+		sourceRows, err := rows(ctx, src)
 		require.NoError(t, err)
 		require.Equal(t, [][2]int{{1, 11}, {3, 30}}, sourceRows)
-		old := types.StringToTS(oldWatermark)
-		require.EventuallyWithT(t, func(c *assert.CollectT) {
-			got, err := rows("cdc_busy_dst.t")
-			assert.NoError(c, err)
-			assert.Equal(c, sourceRows, got)
-			current, state, err := status()
-			if assert.NoError(c, err) && assert.NotEmpty(c, current) {
-				checkpoint := types.StringToTS(current)
-				assert.True(c, old.LT(&checkpoint), "checkpoint must advance after commit")
-			}
-			assert.Equal(c, "running", state)
-		}, 15*time.Second, 50*time.Millisecond)
+		waitForRows("commit", 15*time.Second, sourceRows, types.StringToTS(oldWatermark))
 	})
 }
 
