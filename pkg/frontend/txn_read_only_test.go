@@ -21,6 +21,7 @@ import (
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/pb/query"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
@@ -91,28 +92,61 @@ func TestReadOnlyTransactionState(t *testing.T) {
 
 func TestReadOnlyTransactionMigration(t *testing.T) {
 	ses, wire := newScalarSQLTestSession(t, 81)
+	dst, dstWire := newScalarSQLTestSession(t, 83)
+	migrateTo := func(payload []byte) {
+		t.Helper()
+		ses.SetTenantInfo(getDefaultAccount())
+		roleState := migrationRoleState(ses)
+		ses.SetTenantInfo(nil)
+		dst.SetTenantInfo(getDefaultAccount())
+		defer dst.SetTenantInfo(nil)
+		require.NoError(t, Migrate(t.Context(), dst, &query.MigrateConnToRequest{
+			ConnID:          83,
+			RoleState:       roleState,
+			UserDefinedVars: payload,
+		}))
+	}
+
+	// Pending one-shot access mode blocks migration.
 	scalarSQL(t, ses, wire, "set transaction read only")
 	_, err := exportMigrationSnapshot(ses, true)
-	require.Error(t, err)
+	require.ErrorIs(t, err, moerr.GetOkExpectedNotSafeToStartTransfer())
+	scalarSQL(t, ses, wire, "begin")
+	scalarSQL(t, ses, wire, "rollback")
+
+	// READ ONLY session default requires snapshot support and restores on a READ WRITE destination.
 	scalarSQL(t, ses, wire, "set session transaction read only")
 	_, err = exportMigrationSnapshot(ses, false)
-	require.Error(t, err)
+	require.ErrorIs(t, err, moerr.GetOkExpectedNotSafeToStartTransfer())
 	payload, err := exportMigrationSnapshot(ses, true)
 	require.NoError(t, err)
-	var legacy struct {
-		UserVars map[string]*UserDefinedVar
-	}
-	require.Error(t, gob.NewDecoder(bytes.NewReader(payload)).Decode(&legacy))
-	snapshot, err := decodeMigrationSnapshot(payload)
-	require.NoError(t, err)
+	var snapshot migrationSnapshot
+	require.NoError(t, gob.NewDecoder(bytes.NewReader(payload)).Decode(&snapshot))
 	require.Equal(t, tree.ACCESS_MODE_READ_ONLY, snapshot.AccessMode)
+	migrateTo(payload)
+	requireScalarText(t, scalarSQL(t, dst, dstWire, "select @@transaction_read_only"), "1")
+	requireScalarText(t, scalarSQL(t, dst, dstWire, "select @@tx_read_only"), "1")
+	scalarSQL(t, dst, dstWire, "begin")
+	active, readOnly := dst.GetTxnHandler().readOnlyMode()
+	require.True(t, active)
+	require.True(t, readOnly)
+	scalarSQL(t, dst, dstWire, "rollback")
+
+	// READ WRITE session default restores cleanly on a destination currently set to READ ONLY.
 	scalarSQL(t, ses, wire, "set session transaction read write")
 	payload, err = exportMigrationSnapshot(ses, true)
 	require.NoError(t, err)
-	require.NoError(t, gob.NewDecoder(bytes.NewReader(payload)).Decode(&legacy))
-	snapshot, err = decodeMigrationSnapshot(payload)
-	require.NoError(t, err)
+	snapshot = migrationSnapshot{}
+	require.NoError(t, gob.NewDecoder(bytes.NewReader(payload)).Decode(&snapshot))
 	require.Equal(t, tree.ACCESS_MODE_READ_WRITE, snapshot.AccessMode)
+	migrateTo(payload)
+	requireScalarText(t, scalarSQL(t, dst, dstWire, "select @@transaction_read_only"), "0")
+	requireScalarText(t, scalarSQL(t, dst, dstWire, "select @@tx_read_only"), "0")
+	scalarSQL(t, dst, dstWire, "begin")
+	active, readOnly = dst.GetTxnHandler().readOnlyMode()
+	require.True(t, active)
+	require.False(t, readOnly)
+	scalarSQL(t, dst, dstWire, "rollback")
 }
 
 type failChainedTxnEngine struct {

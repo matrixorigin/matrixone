@@ -225,22 +225,6 @@ type migrationSnapshot struct {
 	AccessMode   tree.AccessModeType
 }
 
-// Older CNs must reject transfers of READ ONLY sessions. A separate gob
-// envelope has no field in common with the snapshot those CNs can decode.
-type readOnlyMigrationSnapshot struct {
-	ReadOnlySession migrationSnapshot
-}
-
-func decodeMigrationSnapshot(data []byte) (migrationSnapshot, error) {
-	var snapshot migrationSnapshot
-	if err := gob.NewDecoder(bytes.NewReader(data)).Decode(&snapshot); err == nil {
-		return snapshot, nil
-	}
-	var wrapped readOnlyMigrationSnapshot
-	err := gob.NewDecoder(bytes.NewReader(data)).Decode(&wrapped)
-	return wrapped.ReadOnlySession, err
-}
-
 func exportMigrationSnapshot(ses *Session, supported bool) ([]byte, error) {
 	// Check after the routine's in-flight gate, including multi-statement SET.
 	if ses.hasSessionDefault.Load() || ses.GetTxnHandler().hasPendingAccessMode() {
@@ -265,11 +249,7 @@ func exportMigrationSnapshot(ses *Session, supported bool) ([]byte, error) {
 	snapshot.UserVars = maps.Clone(ses.userDefinedVars)
 	ses.mu.Unlock()
 	var data bytes.Buffer
-	var state any = snapshot
-	if snapshot.AccessMode == tree.ACCESS_MODE_READ_ONLY {
-		state = readOnlyMigrationSnapshot{ReadOnlySession: snapshot}
-	}
-	if err := gob.NewEncoder(&data).Encode(state); err != nil {
+	if err := gob.NewEncoder(&data).Encode(snapshot); err != nil {
 		return nil, err
 	}
 	return data.Bytes(), nil

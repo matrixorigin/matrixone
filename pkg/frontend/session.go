@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/gob"
 	"errors"
 	"fmt"
 	"net"
@@ -2719,8 +2720,8 @@ func Migrate(ctx context.Context, ses *Session, req *query.MigrateConnToRequest)
 	// Replayed statements must observe at least the source session's commits.
 	var snapshot migrationSnapshot
 	if len(req.UserDefinedVars) != 0 {
-		snapshot, err = decodeMigrationSnapshot(req.UserDefinedVars)
-		if err != nil {
+		snapshot.UserVars = make(map[string]*UserDefinedVar)
+		if err := gob.NewDecoder(bytes.NewReader(req.UserDefinedVars)).Decode(&snapshot); err != nil {
 			return moerr.GetOkExpectedNotSafeToStartTransfer()
 		}
 		ses.updateLastCommitTS(snapshot.LastCommitTS)
