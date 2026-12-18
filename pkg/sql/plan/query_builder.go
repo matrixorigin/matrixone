@@ -2354,6 +2354,7 @@ func (builder *QueryBuilder) remapAllColRefsForConsumer(
 			}
 			return remapping, nil
 		}
+		builder.dropConstantHashKeys(node)
 		// DISTINCT lowering may provide a provisional positional projection to
 		// earlier optimizer passes. Rebuild it from the demanded group and
 		// aggregate slots below, as we do for other tagged operators.

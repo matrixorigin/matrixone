@@ -79,18 +79,25 @@ func (loopJoin *LoopJoin) Prepare(proc *process.Process) error {
 		loopJoin.OpAnalyzer.Reset()
 	}
 
-	if loopJoin.PairCondition == nil && loopJoin.NonEqCond != nil && loopJoin.ctr.expr == nil {
-		var execs []colexec.ExpressionExecutor
-		execs, err = hashbuild.NewExpressionExecutors(
-			proc,
-			[]*plan.Expr{loopJoin.NonEqCond},
-			loopJoin.allocationAccount,
-			loopJoin.OwnsConstantFilterDiagnostics,
-		)
-		if err != nil {
-			return err
+	if loopJoin.PairCondition == nil && loopJoin.NonEqCond != nil {
+		loopJoin.ctr.conditionProbeCols = nil
+		if columns, safe := conditionProbeColumns(
+			loopJoin.NonEqCond, len(loopJoin.LeftTypes), len(loopJoin.RightTypes)); safe {
+			loopJoin.ctr.conditionProbeCols = columns
 		}
-		loopJoin.ctr.expr = execs[0]
+		if loopJoin.ctr.expr == nil {
+			var execs []colexec.ExpressionExecutor
+			execs, err = hashbuild.NewExpressionExecutors(
+				proc,
+				[]*plan.Expr{loopJoin.NonEqCond},
+				loopJoin.allocationAccount,
+				loopJoin.OwnsConstantFilterDiagnostics,
+			)
+			if err != nil {
+				return err
+			}
+			loopJoin.ctr.expr = execs[0]
+		}
 	}
 	return err
 }

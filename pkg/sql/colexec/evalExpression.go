@@ -752,6 +752,7 @@ func newExpressionExecutorWithAllocation(
 			}
 			return &valuePickExecutor{state: group.state, pick: group.state.pick}, nil
 		}
+		executor.fuseByteRoundTrip(planExpr)
 		return executor, nil
 	}
 
@@ -896,6 +897,7 @@ type FunctionExpressionExecutor struct {
 	// kernel through its result wrapper; nil while no argument is binary.
 	argumentIsBin  []bool
 	jsonProjection *jsonProjectionBinding
+	byteRoundTrip  byteRoundTripKind
 	iffNullResults [2]*vector.Vector
 }
 

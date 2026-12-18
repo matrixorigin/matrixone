@@ -42,7 +42,11 @@ func tryCachedObjectBlocks(ctx context.Context, location Location, maxBlocks int
 		return cachedObjectBlocks{}, false
 	}
 	defer raw.Release()
-	if len(raw) < IOEntryHeaderSize+metaHeaderLen {
+	return parseObjectDataBlocks(raw, location, maxBlocks)
+}
+
+func parseObjectDataBlocks(raw []byte, location Location, maxBlocks int) (cachedObjectBlocks, bool) {
+	if len(location) != LocationLen || len(raw) < IOEntryHeaderSize+metaHeaderLen {
 		return cachedObjectBlocks{}, false
 	}
 	header := DecodeIOEntryHeader(raw)
