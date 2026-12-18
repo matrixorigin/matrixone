@@ -35,6 +35,20 @@ type iscpLogBatch struct {
 	jobStatuss []string
 }
 
+func TestIndexSyncChangesContext(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	sqlJob := &JobSpec{ConsumerInfo: ConsumerInfo{ConsumerType: int8(ConsumerType_CNConsumer)}}
+	indexJob := &JobSpec{ConsumerInfo: ConsumerInfo{ConsumerType: int8(ConsumerType_IndexSync)}}
+
+	require.Same(t, ctx, indexSyncChangesContext(ctx, []*JobSpec{sqlJob}))
+	for _, jobs := range [][]*JobSpec{{indexJob}, {sqlJob, indexJob}} {
+		got := indexSyncChangesContext(ctx, jobs)
+		require.True(t, engine.CollectChangesKeepTrailingDeletesFromContext(got))
+		require.Equal(t, ctx.Done(), got.Done())
+	}
+}
+
 func TestGetJobSpecsReadsAcrossBatchesAndMatchesJobsByKey(t *testing.T) {
 	oldExecWithResult := ExecWithResult
 	defer func() {
