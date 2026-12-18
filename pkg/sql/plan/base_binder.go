@@ -4703,6 +4703,23 @@ func bindFuncExprImplByPlanExpr(ctx context.Context, name string, args []*Expr, 
 			}
 		}
 	}
+	if name == "convert_tz" {
+		scale := argsType[0].Scale
+		if argsType[0].Oid.IsMySQLString() || argsType[0].Oid == types.T_any {
+			scale = MaxFsp
+			if literal := args[0].GetLit(); literal != nil {
+				scale = 0
+				if value, ok := literal.Value.(*plan.Literal_Sval); ok && !literal.Isnull {
+					if _, err := types.ParseDatetime(value.Sval, MaxFsp); err == nil {
+						scale = datetimeLiteralScale(value.Sval)
+					}
+				}
+			}
+			argsCastType[0].Scale = scale
+		}
+		returnType.Scale = scale
+		returnType.Width = scale
+	}
 	adjustControlFlowStringMetadata(name, args, argsType, &returnType)
 	resultStringType := Type{Id: int32(returnType.Oid)}
 	stringResultCollation(name, args, &resultStringType)
@@ -4935,6 +4952,17 @@ func bindFuncExprImplByPlanExpr(ctx context.Context, name string, args []*Expr, 
 			fsp, _ := utcFunctionFSPFromPlanExpr(ctx, name, args[0])
 			returnType.Width = fsp
 			returnType.Scale = fsp
+		}
+
+	case "current_timestamp", "now", "localtime", "localtimestamp":
+		// Explicit runtime precision retains the overload's conservative bound.
+		if len(args) == 1 {
+			if literal := args[0].GetLit(); literal != nil && !literal.Isnull {
+				if fsp, ok := literal.Value.(*plan.Literal_I64Val); ok && fsp.I64Val >= 0 && fsp.I64Val <= MaxFsp {
+					returnType.Scale = int32(fsp.I64Val)
+					returnType.Width = returnType.Scale
+				}
+			}
 		}
 
 	case "timestampadd":
