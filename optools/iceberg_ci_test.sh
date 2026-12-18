@@ -62,6 +62,18 @@ for arg in "$@"; do
 done
 exec /bin/rm "$@"
 EOF
+  cat >"$dir/bin/mkdir" <<'EOF'
+#!/usr/bin/env bash
+if [[ "${ICEBERG_CI_TEST_MODE:-}" == cleanup-log-failure && -e "$GO_RUN_MARKER" && "$2" == "$MO_ICEBERG_REPORT_DIR" ]]; then
+  # Allow log collection in the body and fail only the repeat from the EXIT trap.
+  if [[ -e "$GO_RUN_MARKER.collected" ]]; then
+    printf 'injected log collection directory failure\n' >&2
+    exit 42
+  fi
+  : >"$GO_RUN_MARKER.collected"
+fi
+exec /bin/mkdir "$@"
+EOF
   cat >"$dir/bin/make" <<'EOF'
 #!/usr/bin/env bash
 for arg in "$@"; do
@@ -73,7 +85,7 @@ if [[ "${ICEBERG_CI_TEST_MODE}" == build-failure && "${1:-}" == build ]]; then
   exit 22
 fi
 if [[ -n "${bin:-}" ]]; then
-  if [[ "${ICEBERG_CI_TEST_MODE}" == cleanup-failure ]]; then
+  if [[ "${ICEBERG_CI_TEST_MODE}" == cleanup-* ]]; then
     printf '#!/usr/bin/env bash\nwhile :; do sleep 1; done\n' >"$bin"
   else
     printf '#!/usr/bin/env bash\nexit 24\n' >"$bin"
@@ -81,7 +93,7 @@ if [[ -n "${bin:-}" ]]; then
   chmod +x "$bin"
 fi
 EOF
-  chmod +x "$dir/bin"/{go,python3,docker,curl,rm,make} "$dir/$SCRIPT_REL"
+  chmod +x "$dir/bin"/{go,python3,docker,curl,rm,mkdir,make} "$dir/$SCRIPT_REL"
 }
 
 run_failure_case() {
@@ -118,31 +130,38 @@ run_failure_case adapter-failure
 run_failure_case child-failure
 
 run_cleanup_failure_case() {
+  local mode="$1" expected="$2"
   local dir
   dir="$(mktemp -d "${TMPDIR:-/tmp}/iceberg-ci-test.XXXXXX")"
   trap 'rm -rf -- "$dir"' RETURN
   make_fixture "$dir"
   local output="$dir/output.log"
-  if (
+  local status=0
+  (
     cd "$dir"
     PATH="$dir/bin:$PATH" \
       TMPDIR="$dir/tmp" \
       MO_ICEBERG_REPORT_DIR="$dir/reports" \
-      ICEBERG_CI_TEST_MODE=cleanup-failure \
+      ICEBERG_CI_TEST_MODE="$mode" \
       GO_RUN_MARKER="$dir/go-run" \
       "$dir/$SCRIPT_REL" e2e-local
-  ) >"$output" 2>&1; then
+  ) >"$output" 2>&1 || status=$?
+  if [[ "$status" -ne "$expected" ]]; then
     cat "$output" >&2
-    fail "cleanup failure unexpectedly preserved a successful exit"
+    fail "$mode should exit with status $expected, got $status"
   fi
   [[ -e "$dir/go-run" ]] || {
     cat "$output" >&2
     fail "cleanup failure did not run a successful E2E body"
   }
-  grep -F 'Iceberg E2E cleanup failed (status 31); promoting successful body exit' "$output" >/dev/null || {
+  grep -F "Iceberg E2E cleanup failed (status $expected); promoting successful body exit" "$output" >/dev/null || {
     cat "$output" >&2
     fail "cleanup failure did not emit its promotion diagnostic"
   }
+  if [[ "$mode" == cleanup-log-failure ]] && compgen -G "$dir/tmp/mo-iceberg-e2e-local.*" >/dev/null; then
+    fail "$mode left an owned E2E temporary directory"
+  fi
 }
 
-run_cleanup_failure_case
+run_cleanup_failure_case cleanup-failure 31
+run_cleanup_failure_case cleanup-log-failure 42
