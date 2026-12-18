@@ -18,11 +18,9 @@ package cache
 // exemption that keeps an immutable snapshot generation from being swept (#27927).
 
 import (
-	"context"
 	"sync"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex"
@@ -57,11 +55,6 @@ func (m *countingSearch) Destroy()                       {}
 
 // IsStale implements StaleChecker.
 func (m *countingSearch) IsStale() (bool, error) { return m.stale, nil }
-
-func (m *countingSearch) SnapshotStaleCheck() func() (bool, error) {
-	stale := m.stale
-	return func() (bool, error) { return stale, nil }
-}
 
 func snapshotTS(physical int64) timestamp.Timestamp {
 	return timestamp.Timestamp{PhysicalTime: physical, LogicalTime: 1}
@@ -106,7 +99,7 @@ func TestSnapshotBoundSameTSSharesOneLoad(t *testing.T) {
 	require.NoError(t, searchAt(c, key, shared), "a resident generation is never refused")
 }
 
-// checkStale skips snapshot entries and evicts stale current generations.
+// checkStale skips snapshot entries and still marks current-generation ones.
 func TestStaleSweepSkipsSnapshotGenerations(t *testing.T) {
 	c := newBoundCache(t)
 
@@ -116,11 +109,17 @@ func TestStaleSweepSkipsSnapshotGenerations(t *testing.T) {
 	histKey := SnapshotKey(boundIdxTable, snapshotTS(100))
 	require.NoError(t, searchAt(c, histKey, historical))
 
-	c.checkStale(true)
-	_, ok := c.IndexMap.Load(boundIdxTable)
-	require.False(t, ok, "evict the stale current generation in this sweep")
-	_, ok = c.IndexMap.Load(histKey)
-	require.True(t, ok, "a snapshot generation is immutable")
+	c.checkStale()
+
+	curEntry, ok := c.IndexMap.Load(boundIdxTable)
+	require.True(t, ok)
+	require.True(t, curEntry.(*VectorIndexSearch).stale.Load(),
+		"a stale CURRENT generation must still be marked -- the exemption must not disable the sweep")
+
+	histEntry, ok := c.IndexMap.Load(histKey)
+	require.True(t, ok)
+	require.False(t, histEntry.(*VectorIndexSearch).stale.Load(),
+		"a snapshot generation is immutable and must never be marked stale")
 
 	houseKeepingSync(t, c)
 	_, ok = c.IndexMap.Load(histKey)
@@ -139,156 +138,3 @@ func TestSnapshotKeyRoundTrip(t *testing.T) {
 
 // BuildTS stubs (fulltext2 async-freshness interface method).
 func (m *countingSearch) BuildTS() int64 { return 0 }
-
-func TestActiveSweepRetiresBusyGeneration(t *testing.T) {
-	c := newBoundCache(t)
-	old := &countingSearch{stale: true}
-	require.NoError(t, searchAt(c, boundIdxTable, old))
-	value, _ := c.IndexMap.Load(boundIdxTable)
-	entry := value.(*VectorIndexSearch)
-
-	// Hold a reader through detection. New reads must reject the stale
-	// generation while the old reader still pins its memory.
-	started, release := make(chan struct{}), make(chan struct{})
-	done := make(chan error, 1)
-	go func() {
-		done <- c.Read(nil, boundIdxTable, old, func(VectorIndexSearchIf) error {
-			close(started)
-			<-release
-			return nil
-		})
-	}()
-	unblock := sync.OnceFunc(func() { close(release) })
-	defer unblock()
-	select {
-	case <-started:
-	case <-time.After(5 * time.Second):
-		t.Fatal("reader failed to start")
-	}
-	c.checkStale(true)
-	require.True(t, entry.stale.Load())
-	// Wait until the drain writer queues, then exercise a full sweep that
-	// includes the draining entry as well as an unrelated stale index.
-	require.Eventually(t, func() bool {
-		if !entry.Mutex.TryRLock() {
-			return true
-		}
-		entry.Mutex.RUnlock()
-		return false
-	}, 5*time.Second, time.Millisecond)
-	require.NoError(t, searchAt(c, "other", &countingSearch{stale: true}))
-	swept := make(chan struct{})
-	go func() {
-		c.checkStale(false)
-		close(swept)
-	}()
-	select {
-	case <-swept:
-	case <-time.After(5 * time.Second):
-		t.Fatal("draining entry blocked unrelated freshness checks")
-	}
-	require.Zero(t, c.CountKey("other"))
-	require.EqualValues(t, 1, c.CountKey(boundIdxTable))
-	loaded, err := c.ReadIfLoaded(boundIdxTable, func(VectorIndexSearchIf) error {
-		t.Fatal("admitted reader to stale generation")
-		return nil
-	})
-	require.NoError(t, err)
-	require.False(t, loaded)
-	require.Equal(t, int32(STATUS_LOADED), entry.Status.Load())
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	proc := sqlexec.NewSqlProcessWithContext(sqlexec.NewSqlContext(ctx, "", nil, 0, nil))
-	_, _, err = c.Search(proc, boundIdxTable, old, nil, vectorindex.RuntimeConfig{})
-	require.ErrorIs(t, err, context.Canceled)
-	err = c.SearchInto(proc, boundIdxTable, old, nil, vectorindex.RuntimeConfig{}, &vectorindex.SearchOutput{})
-	require.ErrorIs(t, err, context.Canceled)
-	unblock()
-	require.NoError(t, <-done)
-	replacement := &countingSearch{}
-	require.NoError(t, searchAt(c, boundIdxTable, replacement))
-	require.EqualValues(t, 1, replacement.loads.Load())
-	require.False(t, c.evictEntry(boundIdxTable, entry, ReasonGenerationChanged))
-	require.Eventually(t, func() bool { return entry.Status.Load() == STATUS_DESTROYED }, 5*time.Second, time.Millisecond)
-	require.EqualValues(t, 1, c.CountKey(boundIdxTable))
-}
-
-func TestActiveSweepSkipsIdleUntilNextRead(t *testing.T) {
-	c := newBoundCache(t)
-	algo := &countingSearch{}
-	require.NoError(t, searchAt(c, boundIdxTable, algo))
-	c.checkStale(true)
-	algo.stale = true
-	c.checkStale(true)
-	require.EqualValues(t, 1, c.CountKey(boundIdxTable))
-	require.NoError(t, c.SearchInto(nil, boundIdxTable, algo, nil, vectorindex.RuntimeConfig{}, &vectorindex.SearchOutput{}))
-	c.checkStale(true)
-	require.Zero(t, c.CountKey(boundIdxTable))
-}
-
-type storageChangeSearch struct{ countingSearch }
-
-func (*storageChangeSearch) InvalidateOnStorageChange() {}
-
-func TestLogtailInvalidatesOnlyLiveGeneration(t *testing.T) {
-	c := newBoundCache(t)
-	snapshot := SnapshotKey(boundIdxTable, timestamp.Timestamp{PhysicalTime: 3})
-	require.NoError(t, searchAt(c, snapshot, &storageChangeSearch{}))
-	require.NoError(t, searchAt(c, "other", &countingSearch{}))
-	c.InvalidateOnLogtail("other")
-	other, _ := c.IndexMap.Load("other")
-	require.False(t, other.(*VectorIndexSearch).stale.Load())
-
-	require.NoError(t, searchAt(c, boundIdxTable, &storageChangeSearch{}))
-	value, _ := c.IndexMap.Load(boundIdxTable)
-	entry := value.(*VectorIndexSearch)
-	entry.Mutex.RLock()
-	c.InvalidateOnLogtail(boundIdxTable)
-	c.InvalidateOnLogtail(boundIdxTable)
-	entry.Mutex.RUnlock()
-	require.True(t, entry.stale.Load())
-	require.Eventually(t, func() bool { return c.CountKey(boundIdxTable) == 0 }, 5*time.Second, time.Millisecond)
-	require.EqualValues(t, 1, c.CountKey(snapshot))
-}
-
-type gatedStorageSearch struct {
-	storageChangeSearch
-	started chan struct{}
-	release chan struct{}
-}
-
-func (s *gatedStorageSearch) Load(*sqlexec.SqlProcess) error {
-	if s.loads.Add(1) == 1 {
-		close(s.started)
-		<-s.release
-	}
-	return nil
-}
-
-func TestLogtailDuringLoadDoesNotRestartSnapshot(t *testing.T) {
-	c := newBoundCache(t)
-	old := &gatedStorageSearch{started: make(chan struct{}), release: make(chan struct{})}
-	old.stale = true
-	done := make(chan error, 1)
-	go func() { done <- searchAt(c, boundIdxTable, old) }()
-	unblock := sync.OnceFunc(func() { close(old.release) })
-	defer unblock()
-	select {
-	case <-old.started:
-	case <-time.After(5 * time.Second):
-		t.Fatal("load did not start")
-	}
-	c.InvalidateOnLogtail(boundIdxTable)
-	unblock()
-	select {
-	case err := <-done:
-		require.NoError(t, err)
-	case <-time.After(5 * time.Second):
-		t.Fatal("search stalled during CDC")
-	}
-	require.EqualValues(t, 1, old.loads.Load())
-	c.checkStale(true)
-	fresh := &storageChangeSearch{}
-	require.NoError(t, searchAt(c, boundIdxTable, fresh))
-	require.EqualValues(t, 1, fresh.loads.Load())
-}

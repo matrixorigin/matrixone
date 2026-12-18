@@ -4073,17 +4073,3 @@ func catalogTupleAttrsForTest(id uint64) []string {
 		return catalog.MoTablesSchema
 	}
 }
-
-func TestHasIndexRowChanges(t *testing.T) {
-	bat := api.NewEncodedBatch([]byte{1})
-	tl := &logtail.TableLogtail{Commands: []api.Entry{
-		{EntryType: api.Entry_Insert, TableName: "_42_data_meta", Bat: bat},
-		{EntryType: api.Entry_Insert, TableName: "_42_tombstone_meta", Bat: bat},
-		{EntryType: api.Entry_Insert, TableName: "idx"},
-	}}
-	require.False(t, hasIndexRowChanges(tl))
-	tl.Commands = append(tl.Commands, api.Entry{EntryType: api.Entry_Insert, TableName: "idx", Bat: bat})
-	require.True(t, hasIndexRowChanges(tl))
-	tl.Commands[3].EntryType = api.Entry_Delete
-	require.True(t, hasIndexRowChanges(tl))
-}

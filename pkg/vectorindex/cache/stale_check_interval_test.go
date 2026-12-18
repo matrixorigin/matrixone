@@ -181,7 +181,14 @@ func TestStaleSweepEvictsStaleEntryAndKeepsFresh(t *testing.T) {
 	fresh.Status.Store(STATUS_LOADED)
 	c.IndexMap.Store("fresh", fresh)
 
-	c.checkStale(false)
+	// checkStale marks only the stale one.
+	c.checkStale()
+	require.True(t, stale.stale.Load(), "checkStale must mark a stale entry")
+	require.False(t, fresh.stale.Load(), "checkStale must not mark a current entry")
+
+	// HouseKeeping force-evicts the marked entry (regardless of warm/busy) and keeps the fresh one;
+	// the next Search on the evicted key would reload a current generation.
+	c.HouseKeeping()
 	_, staleStillCached := c.IndexMap.Load("stale")
 	_, freshStillCached := c.IndexMap.Load("fresh")
 	require.False(t, staleStillCached, "the stale entry must be evicted by the sweep")
@@ -220,7 +227,7 @@ func TestPeriodicSweepTickerEvictsStaleEntry(t *testing.T) {
 	fresh.Status.Store(STATUS_LOADED)
 	c.IndexMap.Store("fresh", fresh)
 
-	// The ticker-driven sweep (checkStale evicts) must remove the stale entry
+	// The ticker-driven sweep (checkStale marks -> HouseKeeping evicts) must remove the stale entry
 	// with NO manual call, and must not touch the current one.
 	require.Eventually(t, func() bool { return c.CountKey("stale") == 0 }, 5*time.Second, 5*time.Millisecond,
 		"the periodic sweep ticker must evict a stale entry on its own")
