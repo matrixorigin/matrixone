@@ -118,6 +118,8 @@ service-addresses = [
 [[fileservice]]
 name = "LOCAL"
 backend = "DISK"
+# Each CN owns an exclusive spill lease under its LOCAL root.
+data-dir = "{{.DataDir}}/local-cn-{{.I}}"
 
 [[fileservice]]
 name = "SHARED"
