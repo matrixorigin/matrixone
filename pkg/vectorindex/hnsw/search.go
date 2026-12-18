@@ -311,6 +311,16 @@ func (s *HnswSearch[T]) Load(sqlproc *sqlexec.SqlProcess) error {
 	return nil
 }
 
+// SnapshotStaleCheck captures the loaded generation without retaining the
+// search object or its native resources during the background metadata query.
+func (s *HnswSearch[T]) SnapshotStaleCheck() func() (bool, error) {
+	generation := &HnswSearch[T]{
+		genValid: s.genValid, cnUUID: s.cnUUID, accountID: s.accountID,
+		Tblcfg: s.Tblcfg, loadedFp: s.loadedFp, loadedCount: s.loadedCount,
+	}
+	return generation.IsStale
+}
+
 // IsStale reports whether the loaded model has fallen behind the persisted index — any content
 // change (CDC append/delete rewriting a model file, REBUILD/MERGE, or an emptied model) changes the
 // checksum fingerprint / model count — for the VectorIndexCache cross-CN freshness check.

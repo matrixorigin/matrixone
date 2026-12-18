@@ -811,3 +811,73 @@ func (m *MockSearchSearchError) SearchInto(_ *sqlexec.SqlProcess, _ any, _ vecto
 func (m *MockRuntimeSearch) SearchInto(_ *sqlexec.SqlProcess, _ any, _ vectorindex.RuntimeConfig, _ *vectorindex.SearchOutput) error {
 	return nil
 }
+
+type generationSearch struct {
+	MockSearch
+	checks, loads int
+	stale         bool
+	onLoad        func()
+}
+
+func (s *generationSearch) Load(*sqlexec.SqlProcess) error {
+	s.loads++
+	if s.onLoad != nil {
+		s.onLoad()
+	}
+	return nil
+}
+
+func (*generationSearch) InvalidateOnStorageChange() {}
+
+func (s *generationSearch) IsStale() (bool, error) {
+	return s.SnapshotStaleCheck()()
+}
+
+func (s *generationSearch) SnapshotStaleCheck() func() (bool, error) {
+	s.checks++
+	stale := s.stale
+	return func() (bool, error) { return stale, nil }
+}
+
+func TestActiveGenerationRefresh(t *testing.T) {
+	c := NewVectorIndexCache()
+	defer c.Destroy()
+	const key = "idx"
+	old := &generationSearch{}
+	old.onLoad = func() { c.InvalidateOnLogtail(key) }
+	search := func(algo *generationSearch) {
+		_, _, err := c.Search(nil, key, algo, nil, vectorindex.RuntimeConfig{})
+		require.NoError(t, err)
+	}
+	search(old)
+	require.Equal(t, 1, old.loads, "a logtail notification must not restart a load on the same snapshot")
+	c.checkStale(true)
+	c.checkStale(true)
+	require.Equal(t, 1, old.checks, "an idle index should not be polled every ten seconds")
+	old.stale = true
+	search(old)
+	c.checkStale(true)
+	fresh := &generationSearch{}
+	search(fresh)
+	require.Equal(t, 1, fresh.loads, "reload without waiting for the TTL sweep")
+}
+
+func TestLogtailRetiresOnlyWarmOptedInEntry(t *testing.T) {
+	c := NewVectorIndexCache()
+	defer c.Destroy()
+	for key, algo := range map[string]VectorIndexSearchIf{"live": &generationSearch{}, "other": &MockSearch{}} {
+		_, _, err := c.Search(nil, key, algo, nil, vectorindex.RuntimeConfig{})
+		require.NoError(t, err)
+		value, ok := c.IndexMap.Load(key)
+		require.True(t, ok)
+		entry := value.(*VectorIndexSearch)
+		entry.Mutex.RLock()
+		c.InvalidateOnLogtail(key)
+		entry.Mutex.RUnlock()
+		require.Equal(t, key == "live", entry.stale.Load())
+	}
+	fresh := &generationSearch{}
+	_, _, err := c.Search(nil, "live", fresh, nil, vectorindex.RuntimeConfig{})
+	require.NoError(t, err)
+	require.Equal(t, 1, fresh.loads)
+}

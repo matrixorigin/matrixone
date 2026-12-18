@@ -32,10 +32,10 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/sqlexec"
 )
 
-// stalenessCheckEveryNTicks runs the IsStale freshness sweep every Nth HouseKeeping tick.
-// The ticker is VectorIndexCacheTTL/2 (2.5m), so N=4 ≈ a 10-minute cross-CN freshness
-// cadence — the bound on how long a remote CN can serve a stale index before it ages out.
+// Keep the full sweep for idle entries. Recently read entries get a shorter
+// check independent of the sliding residency TTL, at most once per active sweep.
 const stalenessCheckEveryNTicks = 4
+const activeCheckInterval = 10 * time.Second
 
 const (
 	evictionTTL        = "ttl_expired"
@@ -194,43 +194,27 @@ type loadObservationFinisher interface {
 	FinishLoadObservation()
 }
 
-// StaleChecker is an OPTIONAL capability an algo's search impl may implement (currently
-// fulltext2). It reports whether the loaded index has fallen behind the persisted index —
-// e.g. a CDC append / REBUILD applied on ANOTHER CN, which the local process-scoped Remove
-// never sees. HouseKeeping calls it periodically and force-expires stale entries so the next
-// search reloads; this is how cross-CN cache coherence is maintained by PULL (each CN checks
-// its own entries) with no invalidation broadcast. Impls MUST run their own short background
-// txn (the check fires on the housekeeping goroutine, not the search path) and MUST return an
-// error rather than "stale" on a transient failure, so a meta-read blip can't trigger a
-// reload storm. An impl that cannot determine freshness returns (false, nil).
-//
-// DESIGN DECISION — EVENTUAL consistency, not immediate (won't-fix, by design): Search serves a
-// warmed entry directly and does NOT validate freshness on the query path (that would put a meta
-// read on every search — the perf floor this cache exists to avoid). Coherence is the periodic
-// PULL sweep only: it runs every stalenessCheckEveryNTicks ticks of the TTL/2 ticker and evicts a
-// stale entry on the NEXT housekeeping pass, so after a writer commits on another CN a warm remote
-// entry can keep answering the pre-CDC/MERGE/REBUILD snapshot for up to ~10–12.5 minutes before it
-// is reloaded. This is intentional: the contract is that a stale entry is EVENTUALLY removed, not
-// that reads are correct the instant the writer commits. Do NOT "fix" it by validating on the
-// search path or by broadcasting invalidations; if a caller ever needs read-your-writes across CNs,
-// that is a separate, opt-in requirement (or disable this cache for that index in multi-CN).
+// StaleChecker compares a loaded generation with durable metadata in a background
+// transaction. Each CN checks its own current entries, including updates written
+// elsewhere. Searches remain free of metadata SQL and may see the old generation
+// until the background check detects a change.
 type StaleChecker interface {
 	IsStale() (bool, error)
 }
 
 // base VectorIndex Search structure for VectorIndexSearchIf (see HnswSearch)
 type VectorIndexSearch struct {
-	Mutex       sync.RWMutex
-	ExpireAt    atomic.Int64
-	LastUpdate  atomic.Int64
-	Status      atomic.Int32 // one of the STATUS_* constants
-	Algo        VectorIndexSearchIf
-	loadWaiters atomic.Int64
-	ttlMu       sync.Mutex  // serializes sliding TTL renewal with eviction claims
-	stale       atomic.Bool // set by the IsStale freshness check; reclaimed next sweep. Separate from
-	// ExpireAt so a concurrent Search's extend() (sliding TTL) can't un-mark a stale entry.
-	emptyUsers       int  // protected by ttlMu; searches that may use an empty load
-	emptyDetached    bool // protected by ttlMu; last user destroys the detached entry
+	Mutex            sync.RWMutex
+	ExpireAt         atomic.Int64
+	LastUpdate       atomic.Int64
+	Status           atomic.Int32 // one of the STATUS_* constants
+	Algo             VectorIndexSearchIf
+	loadWaiters      atomic.Int64
+	ttlMu            sync.Mutex  // serializes sliding TTL renewal with eviction claims
+	stale            atomic.Bool // reject readers until the old entry is detached
+	active           atomic.Bool // read since the previous generation check
+	emptyUsers       int         // protected by ttlMu; searches that may use an empty load
+	emptyDetached    bool        // protected by ttlMu; last user destroys the detached entry
 	evicting         atomic.Bool
 	invalidationOnce sync.Once
 	destroyed        chan struct{}
@@ -588,15 +572,6 @@ func (s *VectorIndexSearch) Expired() bool {
 	return (ts > 0 && ts < now)
 }
 
-// markStale flags this entry for reclamation by the NEXT HouseKeeping sweep. Used by the
-// IsStale freshness check to schedule eviction of a stale index without evicting inline (the
-// removal always goes through the single expired/stale-sweep path, keeping Search pure-read).
-// A dedicated flag (not ExpireAt) so a concurrent Search's extend() sliding TTL cannot
-// un-mark a hot stale entry.
-func (s *VectorIndexSearch) markStale() {
-	s.stale.Store(true)
-}
-
 func (s *VectorIndexSearch) extend(update bool) {
 	s.ttlMu.Lock()
 	defer s.ttlMu.Unlock()
@@ -617,7 +592,7 @@ func (s *VectorIndexSearch) extendLocked(update bool) {
 func (s *VectorIndexSearch) lockForSearch() error {
 	s.ttlMu.Lock()
 	defer s.ttlMu.Unlock()
-	if s.evicting.Load() {
+	if s.evicting.Load() || s.stale.Load() {
 		return errIndexDestroyed
 	}
 	s.Mutex.RLock()
@@ -629,6 +604,7 @@ func (s *VectorIndexSearch) lockForSearch() error {
 		return s.loadResult.Load().err
 	}
 	s.extendLocked(false)
+	s.active.Store(true)
 	return nil
 }
 
@@ -769,6 +745,8 @@ func (c *VectorIndexCache) serve() {
 
 	go func() {
 		defer c.ticker.Stop()
+		activeTicker := time.NewTicker(activeCheckInterval)
+		defer activeTicker.Stop()
 		defer signal.Stop(c.sigc)
 		for {
 			select {
@@ -778,16 +756,15 @@ func (c *VectorIndexCache) serve() {
 				// sig can be syscall.SIGTERM or syscall.SIGINT
 				c.Destroy()
 				return
+			case <-activeTicker.C:
+				c.startFreshnessCheck()
 			case <-c.ticker.C:
 				// delete expired index (fast, no SQL) — always runs synchronously so TTL
 				// reclamation and shutdown never wait on a freshness read.
 				c.HouseKeeping()
 				c.hkTicks++
-				if c.hkTicks%stalenessCheckEveryNTicks == 0 && c.staleChecking.CompareAndSwap(false, true) {
-					go func() {
-						defer c.staleChecking.Store(false)
-						c.checkStale()
-					}()
+				if c.hkTicks >= stalenessCheckEveryNTicks {
+					c.startFreshnessCheck()
 				}
 			}
 		}
@@ -1008,17 +985,70 @@ func (c *VectorIndexCache) HouseKeeping() {
 	}
 }
 
-// checkStale asks every loaded StaleChecker entry whether it is stale and marks the stale ones
-// (the next HouseKeeping sweep reclaims them; Search stays pure-read). Runs on its own
-// goroutine off the ticker (see serve), single-flighted, because each IsStale opens a short
-// background txn — so a slow/stalled executor delays only the next freshness sweep, never TTL
-// eviction or shutdown. The IsStale calls are collected out of the IndexMap.Range callback so a
-// slow meta read never holds up the map iteration, and the loop bails on shutdown.
-func (c *VectorIndexCache) checkStale() {
+func (c *VectorIndexCache) startFreshnessCheck() {
+	if !c.staleChecking.CompareAndSwap(false, true) {
+		return
+	}
+	// Keep a due full sweep pending if the active sweep was still running.
+	activeOnly := c.hkTicks < stalenessCheckEveryNTicks
+	if !activeOnly {
+		c.hkTicks = 0
+	}
+	go func() {
+		defer c.staleChecking.Store(false)
+		c.checkStale(activeOnly)
+	}()
+}
+
+// Snapshot the generation under the entry lock. Metadata SQL must run outside
+// that lock so a slow check cannot stall eviction or shutdown.
+type generationSnapshotter interface {
+	SnapshotStaleCheck() func() (bool, error)
+}
+
+func (s *VectorIndexSearch) generationCheck(sc StaleChecker) func() (bool, error) {
+	// A draining generation can already have a writer queued behind a long
+	// reader. Do not let it stall checks for unrelated keys.
+	if !s.Mutex.TryRLock() {
+		return nil
+	}
+	defer s.Mutex.RUnlock()
+	if s.evicting.Load() || s.stale.Load() || s.Status.Load() != STATUS_LOADED {
+		return nil
+	}
+	if snapshotter, ok := sc.(generationSnapshotter); ok {
+		return snapshotter.SnapshotStaleCheck()
+	}
+	return sc.IsStale
+}
+
+// Publish staleness before queueing eviction. Existing readers can finish,
+// and new callers wait on evictionResultReady with their original context.
+// The normal cleanup path owns invalidation, recovery and shutdown.
+func (c *VectorIndexCache) retireStale(key string, entry *VectorIndexSearch) {
+	if entry.stale.CompareAndSwap(false, true) {
+		go c.evictEntry(key, entry, evictionGeneration)
+	}
+}
+
+// InvalidateOnLogtail only retires a warm live entry. Restarting an in-flight
+// load on the same snapshot can starve the query under continuous writes.
+func (c *VectorIndexCache) InvalidateOnLogtail(key string) {
+	value, ok := c.IndexMap.Load(key)
+	if !ok {
+		return
+	}
+	entry := value.(*VectorIndexSearch)
+	if _, ok := entry.Algo.(interface{ InvalidateOnStorageChange() }); ok && entry.Status.Load() == STATUS_LOADED {
+		c.retireStale(key, entry)
+	}
+}
+
+func (c *VectorIndexCache) checkStale(activeOnly bool) {
 	type staleEntry struct {
 		s   *VectorIndexSearch
 		sc  StaleChecker
-		key any
+		key string
 	}
 	entries := make([]staleEntry, 0, 16)
 	c.IndexMap.Range(func(key, value any) bool {
@@ -1026,8 +1056,11 @@ func (c *VectorIndexCache) checkStale() {
 		if algo.Status.Load() != STATUS_LOADED {
 			return true // skip loading/errored/destroyed entries
 		}
-		if sc, ok := algo.Algo.(StaleChecker); ok {
-			entries = append(entries, staleEntry{algo, sc, key})
+		if _, ok := algo.Algo.(generationSnapshotter); activeOnly && !ok {
+			return true
+		}
+		if sc, ok := algo.Algo.(StaleChecker); ok && (algo.active.Swap(false) || !activeOnly) {
+			entries = append(entries, staleEntry{algo, sc, key.(string)})
 		}
 		return true
 	})
@@ -1037,15 +1070,19 @@ func (c *VectorIndexCache) checkStale() {
 		if c.exited.Load() {
 			return
 		}
-		stale, err := e.sc.IsStale()
+		check := e.s.generationCheck(e.sc)
+		if check == nil {
+			continue
+		}
+		stale, err := check()
 		if err != nil {
 			// A query error usually means the index was dropped/rebuilt out from under us —
 			// IsStale returns stale=true so the dead entry is reclaimed; log the cause.
 			logutil.Warnf("[veccache] IsStale for index %v errored (treating as stale): %v", e.key, err)
 		}
 		if stale {
-			logutil.Infof("[veccache] index %v is stale — marking for eviction on next sweep", e.key)
-			e.s.markStale()
+			logutil.Infof("[veccache] index %v is stale — scheduling eviction", e.key)
+			c.retireStale(e.key, e.s)
 		}
 	}
 }

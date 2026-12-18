@@ -398,7 +398,6 @@ func TestVectorIndexCacheEvictEntrySkipsRenewedTTLAfterHousekeepingCheck(t *test
 	stale.Status.Store(STATUS_LOADED)
 	stale.markReady()
 	stale.ExpireAt.Store(time.Now().Add(time.Minute).UnixMicro())
-	stale.markStale()
 	c.IndexMap.Store("stale", stale)
 	require.True(t, c.evictEntry("stale", stale, "generation_changed"))
 
