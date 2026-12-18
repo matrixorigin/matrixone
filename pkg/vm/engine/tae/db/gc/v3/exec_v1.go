@@ -202,6 +202,8 @@ func (e *CheckpointBasedGCJob) Execute(ctx context.Context) error {
 		finalSinker,
 	)
 	if err != nil {
+		e.result.vecToGC.Free(e.mp)
+		e.result.vecToGC = nil
 		return err
 	}
 	transObjects = nil

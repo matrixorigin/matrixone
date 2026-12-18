@@ -154,6 +154,7 @@ func (t *TableEntry) getCandidate() (iter []*IterationContext, minFromTS types.T
 		candidates = append(candidates, sinker)
 	}
 	iterations := make([]*IterationContext, 0, len(candidates))
+	shareableIterations := make([]*IterationContext, 0, len(candidates))
 	minFromTS = types.MaxTs()
 	for _, sinker := range candidates {
 		if sinker.watermark.IsEmpty() {
@@ -173,8 +174,9 @@ func (t *TableEntry) getCandidate() (iter []*IterationContext, minFromTS types.T
 			continue
 		}
 		foundIteration := false
-		if share {
-			for _, iter := range iterations {
+		// InitSQL requires a single-job iteration even when the ranges match.
+		if share && sinker.stage != JobStage_Init {
+			for _, iter := range shareableIterations {
 				if iter.fromTS.EQ(&from) && iter.toTS.EQ(&to) {
 					iter.jobNames = append(iter.jobNames, sinker.jobName)
 					iter.jobIDs = append(iter.jobIDs, sinker.jobID)
@@ -185,7 +187,7 @@ func (t *TableEntry) getCandidate() (iter []*IterationContext, minFromTS types.T
 			}
 		}
 		if !foundIteration {
-			iterations = append(iterations, &IterationContext{
+			iter := &IterationContext{
 				tableID:   t.tableID,
 				accountID: t.accountID,
 				jobNames:  []string{sinker.jobName},
@@ -193,7 +195,11 @@ func (t *TableEntry) getCandidate() (iter []*IterationContext, minFromTS types.T
 				lsn:       []uint64{sinker.currentLSN + 1},
 				fromTS:    from,
 				toTS:      to,
-			})
+			}
+			iterations = append(iterations, iter)
+			if sinker.stage != JobStage_Init {
+				shareableIterations = append(shareableIterations, iter)
+			}
 			if from.LT(&minFromTS) {
 				minFromTS = from
 			}

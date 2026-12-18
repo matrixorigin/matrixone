@@ -717,6 +717,10 @@ Loop:
 		case *tree.AlterTableChangeColumnClause:
 			algorithm = plan.AlterTable_COPY
 		case *tree.AlterTableRenameColumnClause:
+			algorithm = plan.AlterTable_INPLACE
+			if option.OldColumnName.ColName() == option.NewColumnName.ColName() {
+				break
+			}
 			if reset && tableDef != nil {
 				if col := FindColumn(tableDef.Cols, option.OldColumnName.ColName()); col != nil && col.Typ.AutoIncr && !col.Hidden {
 					algorithm = plan.AlterTable_COPY
@@ -729,8 +733,6 @@ Loop:
 			}
 			if requiresRebuild {
 				algorithm = plan.AlterTable_COPY
-			} else {
-				algorithm = plan.AlterTable_INPLACE
 			}
 		case *tree.AlterTableAlterColumnClause:
 			algorithm = plan.AlterTable_COPY
