@@ -238,12 +238,11 @@ func (a *AliyunSDK) Stat(
 	return
 }
 
-type aliyunFreshKey struct{}
+type aliyunConfirmKey struct{}
 
-// S3FS installs the storage key only for the call that claimed the owner's
-// fresh file name. Upstream Write calls retain their original context.
-func isFreshAliyunKey(ctx context.Context, key string) bool {
-	name, ok := ctx.Value(aliyunFreshKey{}).(string)
+// S3FS opts fresh outputs in before Exists and snapshots only after Exists.
+func canConfirmAliyunKey(ctx context.Context, key string) bool {
+	name, ok := ctx.Value(aliyunConfirmKey{}).(string)
 	return ok && name == key
 }
 
@@ -259,7 +258,7 @@ func (a *AliyunSDK) Exists(
 		return false, err
 	}
 
-	fresh := isFreshAliyunKey(ctx, key)
+	fresh := canConfirmAliyunKey(ctx, key)
 	retry := IsRetryableError
 	if fresh {
 		// Let the bounded probe below handle EOF for a fresh output.
@@ -621,7 +620,7 @@ func (a *AliyunSDK) putObject(
 	var writeID string
 	if sizeHint != nil {
 		opts = append(opts, oss.ContentLength(*sizeHint))
-		if *sizeHint >= 0 && isFreshAliyunKey(ctx, key) {
+		if *sizeHint >= 0 && canConfirmAliyunKey(ctx, key) {
 			switch source := r.(type) {
 			case *bytes.Reader:
 				snapshot := *source

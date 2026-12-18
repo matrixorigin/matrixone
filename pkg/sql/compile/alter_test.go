@@ -2733,6 +2733,36 @@ func TestPluginCdcCopyReplacementScope(t *testing.T) {
 	require.False(t, ctx.isCopyReplacement("db", "t", 20))
 }
 
+func TestAttachInheritedCopyExpressions(t *testing.T) {
+	source := &plan2.TableDef{
+		Cols: []*plan2.ColDef{
+			{Name: "s"},
+			{Name: "g", GeneratedCol: &plan2.GeneratedCol{Expr: &plan2.Expr{}, OriginString: "compress(s)"}},
+		},
+		Checks: []*plan2.CheckDef{{Name: "legacy_ck", Check: &plan2.Expr{}, OriginSql: "compress(s) is not null"}},
+	}
+	opts := executor.StatementOption{}.
+		WithInheritedChecks(tree.InheritedChecks(source)).
+		WithInheritedGenerated(tree.InheritedGenerated(source))
+	stmt := &tree.CreateTable{}
+	require.NoError(t, attachInheritedSchema(t.Context(), []tree.Statement{stmt}, opts))
+	require.Same(t, source.Checks[0].Check, stmt.InheritedChecks["legacy_ck"].Expr)
+	require.Same(t, source.Cols[1].GeneratedCol.Expr, stmt.InheritedGenerated["g"].Expr)
+	require.Error(t, attachInheritedSchema(t.Context(), []tree.Statement{&tree.Select{}}, opts))
+	require.Error(t, attachInheritedSchema(t.Context(), []tree.Statement{stmt, stmt}, opts))
+}
+
+func TestAttachInheritedTableDefaultWithoutEnumSetColumns(t *testing.T) {
+	persisted := &tree.InheritedTableDefault{
+		EnumUnsupportedDefault: &plan2.EnumUnsupportedDefault{Collation: "utf8mb4_0900_ai_ci"},
+	}
+	opts := executor.StatementOption{}.WithInheritedTableDefault(persisted)
+	stmt := &tree.CreateTable{}
+	require.NoError(t, attachInheritedSchema(t.Context(), []tree.Statement{stmt}, opts))
+	require.Same(t, persisted, stmt.InheritedTableDefault)
+	require.Error(t, attachInheritedSchema(t.Context(), []tree.Statement{&tree.Select{}}, opts))
+}
+
 func TestRestoredTableForeignKeyCheckSQL(t *testing.T) {
 	child := &plan2.TableDef{Cols: []*plan2.ColDef{{ColId: 3, OriginName: "Local B"}, {ColId: 4, OriginName: "a"}}}
 	parent := &plan2.TableDef{Cols: []*plan2.ColDef{{ColId: 10, OriginName: "remote_a"}, {ColId: 11, OriginName: "remote_b"}}}

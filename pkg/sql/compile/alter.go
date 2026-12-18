@@ -55,6 +55,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/idxcron"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
+	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"go.uber.org/zap"
 )
 
@@ -1624,25 +1625,13 @@ func (c *Compile) preserveAlterCopyIndexMetadata(src, copyDef *plan.TableDef, so
 }
 
 func (c *Compile) invisibleIndexNames(tableID uint64, snapshot *plan.Snapshot, account int32) ([]string, error) {
-	const catalogTable = "mo_catalog.mo_indexes"
-	table := catalogTable
+	var snapshotTS string
 	if plan2.IsSnapshotValid(snapshot) {
-		table += " {MO_TS = " + sqlquote.String(snapshot.TS.DebugString()) + "}"
+		snapshotTS = snapshot.TS.DebugString()
 	}
-	sql := fmt.Sprintf("select distinct name from %s where table_id = %d and is_visible = 0", table, tableID)
-	result, err := c.runSqlWithResultAndOptions(sql, account, executor.StatementOption{}.WithDisableLog())
-	if err != nil {
-		return nil, err
-	}
-	defer result.Close()
-	var names []string
-	result.ReadRows(func(rows int, cols []*vector.Vector) bool {
-		for i := 0; i < rows; i++ {
-			names = append(names, cols[0].GetStringAt(i))
-		}
-		return true
+	return executor.ReadInvisibleIndexNames(tableID, snapshotTS, func(sql string) (executor.Result, error) {
+		return c.runSqlWithResultAndOptions(sql, account, executor.StatementOption{}.WithDisableLog())
 	})
-	return names, nil
 }
 
 func (c *Compile) setInvisibleIndexes(targetID uint64, names []string) error {
@@ -1653,6 +1642,37 @@ func (c *Compile) setInvisibleIndexes(targetID uint64, names []string) error {
 		}
 	}
 	return nil
+}
+
+// ResolveInvisibleIndexNames reads visibility in the same account and snapshot
+// as the relation being rendered.
+func ResolveInvisibleIndexNames(ctx context.Context, proc *process.Process, ref *plan.ObjectRef, snapshot *plan.Snapshot) ([]string, error) {
+	txn := proc.GetTxnOperator()
+	if txn == nil {
+		return nil, moerr.NewInternalError(ctx, "missing transaction for index visibility")
+	}
+	if plan2.IsSnapshotValid(snapshot) && snapshot.TS.Less(txn.Txn().SnapshotTS) {
+		txn = txn.CloneSnapshotOp(*snapshot.TS)
+		if snapshot.Tenant != nil {
+			ctx = defines.AttachAccountId(ctx, snapshot.Tenant.TenantID)
+		}
+	}
+	if ref.PubInfo != nil {
+		ctx = defines.AttachAccountId(ctx, uint32(ref.PubInfo.TenantId))
+	}
+	rt := moruntime.ServiceRuntime(proc.GetService())
+	if rt == nil {
+		return nil, moerr.NewInternalError(ctx, "missing service runtime for index visibility")
+	}
+	v, ok := rt.GetGlobalVariables(moruntime.InternalSQLExecutor)
+	if !ok {
+		return nil, moerr.NewInternalError(ctx, "missing internal SQL executor for index visibility")
+	}
+	return executor.ReadInvisibleIndexNames(uint64(ref.Obj), "", func(sql string) (executor.Result, error) {
+		return v.(executor.SQLExecutor).Exec(ctx, sql, executor.Options{}.
+			WithTxn(txn).WithDisableIncrStatement().
+			WithStatementOption(executor.StatementOption{}.WithDisableLog()))
+	})
 }
 
 // checkGeneratedDecimalValues returns the columns with differing values. The
@@ -1958,10 +1978,13 @@ func (s *Scope) AlterTableCopy(c *Compile) (err error) {
 	}
 
 	// 3. Create the temporary replica; child references are transferred later.
+	// The final COPY schema has the remapped CHECKs and any newly bound generated expressions.
 	createTmpOpts := executor.StatementOption{}.
+		WithInheritedTableDefault(tree.NewInheritedTableDefault(qry.GetCopyTableDef())).
 		WithInheritedEnumSetTypes(tree.InheritedEnumSetTypes(qry.GetCopyTableDef())).
 		WithInheritedDefaults(tree.InheritedDefaults(qry.GetCopyTableDef())).
-		WithInheritedGenerated(qry.CopyTableDef.Cols).
+		WithInheritedChecks(tree.InheritedChecks(qry.GetCopyTableDef())).
+		WithInheritedGenerated(tree.InheritedGeneratedForReplay(qry.GetCopyTableDef())).
 		WithReplacementTable(originRel.GetTableIdentity()).
 		WithSkipIndexTaskRegistration()
 	originalCtx := c.proc.Ctx

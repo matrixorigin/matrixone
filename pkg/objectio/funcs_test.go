@@ -1349,7 +1349,12 @@ func TestCompressedColumnAndRawExtentUseDistinctCacheKeys(t *testing.T) {
 							}}}
 							err = fs.Read(ctx, &v)
 						}
-						defer v.ReleaseReadResultOnError()
+						if err != nil {
+							v.ReleaseReadResultOnError()
+						} else {
+							// A successful LocalFS read can own a raw buffer without a cache hit.
+							defer v.Release()
+						}
 						require.NoError(t, err)
 						require.Equal(t, want, v.Entries[0].CachedData.Bytes())
 						require.Equal(t, hit, v.Entries[0].WasFromCache())

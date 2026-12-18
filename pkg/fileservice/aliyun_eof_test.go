@@ -502,11 +502,14 @@ func TestAliyunEOFFreshNameCannotAuthorizeAnotherWrite(t *testing.T) {
 		file      string
 		collision bool
 		firstPut  bool
+		snapshot  bool
 	}{
 		{name: "no fresh name grant"},
 		{name: "different file", file: "another-object"},
 		{name: "rewrite after existing file", file: "object", collision: true},
 		{name: "second write with the same grant", file: "object", firstPut: true},
+		{name: "snapshot rewrite after collision", file: "object", snapshot: true, collision: true},
+		{name: "snapshot second write", file: "object", snapshot: true, firstPut: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var steps []aliyunEOFStep
@@ -539,7 +542,9 @@ func TestAliyunEOFFreshNameCannotAuthorizeAnotherWrite(t *testing.T) {
 			sdk := newAliyunEOFFixture(t, nil, steps...)
 			fs := &S3FS{keyPrefix: "prefix", rawStorage: sdk, storage: sdk}
 			ctx := aliyunEOFContext(t)
-			if tc.file != "" {
+			if tc.snapshot {
+				ctx = WithSnapshotWrite(ctx, tc.file)
+			} else if tc.file != "" {
 				ctx = WithFreshObjectWrite(ctx, tc.file)
 			}
 			vector := IOVector{FilePath: "object", Entries: []IOEntry{{Size: int64(len(data)), Data: data}}}
@@ -1011,15 +1016,17 @@ func TestAliyunEOFS3FSLargeWrite(t *testing.T) {
 		name       string
 		replayable bool
 		fresh      bool
+		snapshot   bool
 		diskCache  bool
 	}{
 		{name: "fresh key with stable entries confirms", replayable: true, fresh: true},
+		{name: "first snapshot confirms", replayable: true, snapshot: true},
 		{name: "confirmed fresh PUT fills disk cache", replayable: true, fresh: true, diskCache: true},
 		{name: "stable entries without ownership panic on EOF", replayable: true},
 		{name: "one-shot entry on fresh key returns internal error", fresh: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			wantConfirmation := tc.fresh && tc.replayable
+			wantConfirmation := (tc.fresh || tc.snapshot) && tc.replayable
 			writeEntries := slices.Clone(entries)
 			if !tc.replayable {
 				writeEntries[0].ReaderForWrite = bytes.NewReader(writeEntries[0].Data)
@@ -1078,6 +1085,8 @@ func TestAliyunEOFS3FSLargeWrite(t *testing.T) {
 			}
 			if tc.fresh {
 				ctx = WithFreshObjectWrite(ctx, "object")
+			} else if tc.snapshot {
+				ctx = WithSnapshotWrite(ctx, "object")
 			}
 			write := func() error {
 				return fs.Write(ctx, IOVector{
@@ -1238,7 +1247,7 @@ func (f aliyunEOFRoundTripper) RoundTrip(r *http.Request) (*http.Response, error
 
 // SDK-only controls enter at the boundary after S3FS has claimed the name.
 func aliyunEOFOwnedContext(ctx context.Context) context.Context {
-	return context.WithValue(ctx, aliyunFreshKey{}, aliyunEOFKey)
+	return context.WithValue(ctx, aliyunConfirmKey{}, aliyunEOFKey)
 }
 
 func aliyunEOFContext(t *testing.T) context.Context {
