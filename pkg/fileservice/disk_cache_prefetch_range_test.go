@@ -4374,3 +4374,63 @@ func TestPrefetchFileAliasesShareWholeMerge(t *testing.T) {
 		require.Zero(t, storage.reads.Load(), "duplicate download for %q", alias)
 	}
 }
+
+// An alias can lead a merge while a whole prefetch is still waiting for a
+// background slot. It must download the service-relative object itself.
+func TestPrefetchFileAliasLeader(t *testing.T) {
+	_ = stagedFile("") // Start Linux page-cache advice outside synctest.
+	for _, tc := range []struct {
+		path   string
+		queued bool
+	}{
+		{"s3:object", false},
+		{"object", true},
+		{"/object", true},
+		{"s3:object", true},
+	} {
+		t.Run(fmt.Sprintf("%s/queued=%t", tc.path, tc.queued), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				const size = 300 << 10
+				ctx := t.Context()
+				storage := &firstPartStorage{header: make(chan struct{})}
+				fs, data := newFirstPartFS(t, size, storage)
+				// A raw key containing the service prefix is a different object.
+				n := int64(size)
+				require.NoError(t, fs.rawStorage.Write(ctx, "s3:object", bytes.NewReader(bytes.Repeat([]byte{0xff}, size)), &n, nil))
+				d := fs.diskCache
+				var release func()
+				if tc.queued {
+					// A previous attempt learned the size but left no cached file.
+					d.prefetched.store(d.objectKey("object"), size)
+					release = busyFills(t, fs)
+					require.NoError(t, fs.PrefetchObject(ctx, ObjectPrefetch{FilePath: "object", Size: size}))
+					synctest.Wait()
+					require.Len(t, d.prefetchObjects.waitingFills, 1)
+				}
+				done := make(chan error, 1)
+				go func() { done <- fs.PrefetchFile(ctx, tc.path) }()
+				synctest.Wait()
+				leading := fs.ioMerger.IsMerging(fs.fullObjectMergeKey("object", 0, true))
+				if release != nil {
+					release()
+					synctest.Wait()
+				}
+				follower := make(chan error, 1)
+				go func() { follower <- fs.PrefetchFile(ctx, "object") }()
+				synctest.Wait()
+				close(storage.header)
+				require.NoError(t, <-done)
+				require.NoError(t, <-follower)
+				waitPrefetcherIdle(t, fs)
+				d.Flush(ctx)
+				require.True(t, leading, "prefetch delegated to a worker without a slot")
+				before := storage.requests()
+				require.NotEmpty(t, before)
+				got, err := readOf(ctx, fs, 0, size)
+				require.NoError(t, err)
+				require.True(t, bytes.Equal(data, got), "cached bytes came from the wrong storage key")
+				require.Equal(t, before, storage.requests(), "demand read missed the cache")
+			})
+		})
+	}
+}

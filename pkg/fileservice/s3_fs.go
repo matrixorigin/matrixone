@@ -595,7 +595,7 @@ func (s *S3FS) prefetchFile(ctx context.Context, filePath string, splitAt int64)
 	}
 
 	// load to disk cache, or to the index-file cache for an object it keeps
-	target := s.fillTarget(GetFileServicePolicy(ctx), filePath)
+	target := s.fillTarget(GetFileServicePolicy(ctx), path.File)
 	layout := s.prefetchedSize(path.File, splitAt)
 	if target == nil {
 		layout = s.cachedObjectSize(path.File, splitAt)
@@ -603,7 +603,7 @@ func (s *S3FS) prefetchFile(ctx context.Context, filePath string, splitAt int64)
 	if err := s.diskCache.fillFileTo(
 		withPrefetchFile(withBackgroundRequests(ctx)), path.File,
 		func(ctx context.Context) (io.ReadCloser, error) {
-			return s.newReadCloser(ctx, filePath)
+			return s.newReadCloser(ctx, path.File)
 		},
 		true,
 		storageFill,

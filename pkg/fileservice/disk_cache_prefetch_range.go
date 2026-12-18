@@ -1310,16 +1310,15 @@ func (f *prefetchObjects) holdingLocked(p *cacheFill) *cacheFill {
 			continue
 		}
 		end := p.end
-		if p.whole && o.whole && o.running && !o.content {
-			// A queue worker runs before acquiring the prefetch merge key.
-			// It can still yield to PrefetchFile, even if it published the size.
-			// Until it starts a download, neither delegate the merge leader's
-			// work to it nor use its size to satisfy an unsized request.
+		if p.whole && o.whole && !o.content {
+			// A queued fill may still be waiting for a slot or the merge key.
+			// It can yield to PrefetchFile, so the leader cannot delegate to
+			// it or infer EOF from it until its download exists.
 			if o.queued && (p.prefetched || end == math.MaxInt64) && o.joinableDownload() == nil {
 				continue
 			}
 			// A whole download can learn its end before publishing the size hint.
-			if end == math.MaxInt64 {
+			if o.running && end == math.MaxInt64 {
 				end = o.end
 			}
 		}
