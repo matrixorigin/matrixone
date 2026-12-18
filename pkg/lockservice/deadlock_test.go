@@ -27,6 +27,11 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// check injects a synthetic graph edge without a local wait queue.
+func (d *detector) check(holder []byte, txn pb.WaitTxn) error {
+	return d.enqueue(holder, txn, nil)
+}
+
 func TestCheckWithDeadlock(t *testing.T) {
 	reuse.RunReuseTests(func() {
 		txn1 := []byte("t1")
@@ -575,4 +580,41 @@ func TestCheckDeadlock(t *testing.T) {
 		}, string(victim))
 		d.txnClosed(victim)
 	})
+}
+
+func TestDeadlockSeedTracksExactWaitAndHolder(t *testing.T) {
+	table := &localLockTable{}
+	table.mu.store = newBtreeBasedStorage()
+	row := []byte("b")
+	holder := pb.WaitTxn{TxnID: []byte("holder")}
+	w := newWaiter()
+	w.txn = pb.WaitTxn{TxnID: []byte("waiting")}
+	w.conflictKey.Store(&row)
+	w.setStatus(blocking)
+	q := &sliceBasedWaiterQueue{beginChangeIdx: -1, waiters: []*waiter{w}}
+	lock := Lock{holders: newHolders(), waiters: q, value: flagLockRow}
+	lock.holders.add(holder)
+	table.mu.store.Add(row, lock)
+	seed := deadlockTxn{holdTxnID: holder.TxnID, waitTxn: w.txn, table: table, waitKey: &row, row: row}
+	require.True(t, seed.stillWaiting())
+
+	lock.holders.remove(holder.TxnID)
+	require.False(t, seed.stillWaiting(), "the original holder released its share")
+	lock.holders.add(holder)
+	table.mu.store.Delete(row)
+	table.mu.store.Add([]byte("a"), lock.toRangeStartLock())
+	table.mu.store.Add([]byte("c"), lock.toRangeEndLock())
+	require.True(t, seed.stillWaiting(), "a merge moves the live queue without requeueing the waiter")
+	w.setStatus(notified)
+	require.False(t, seed.stillWaiting())
+	w.setStatus(completed)
+	require.False(t, seed.stillWaiting())
+	again := row
+	w.conflictKey.Store(&again)
+	w.setStatus(blocking)
+	require.False(t, seed.stillWaiting(), "same transaction, same row, different wait")
+	seed.waitKey = &again
+	require.True(t, seed.stillWaiting())
+	q.waiters = nil
+	require.False(t, seed.stillWaiting(), "no longer queued")
 }

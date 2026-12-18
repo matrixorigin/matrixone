@@ -100,9 +100,7 @@ func (d *detector) txnClosed(txnID []byte) {
 	d.ignoreTxns.Delete(v)
 }
 
-func (d *detector) check(
-	holdTxnID []byte,
-	txn pb.WaitTxn) error {
+func (d *detector) enqueue(holdTxnID []byte, txn pb.WaitTxn, seed *waiter) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.mu.closed {
@@ -124,11 +122,19 @@ func (d *detector) check(
 		return nil
 	}
 
+	check := deadlockTxn{holdTxnID: holdTxnID, waitTxn: txn}
+	if seed != nil {
+		check.table = seed.lt.Load()
+		check.waitKey = seed.conflictKey.Load()
+		if check.table == nil || check.waitKey == nil {
+			return nil
+		}
+		// The detector may outlive the caller's row buffer. Copy only after
+		// deduplication and never retain the pooled waiter itself.
+		check.row = bytes.Clone(*check.waitKey)
+	}
 	select {
-	case d.c <- deadlockTxn{
-		holdTxnID: holdTxnID,
-		waitTxn:   txn,
-	}:
+	case d.c <- check:
 		d.mu.activeCheckTxn[key] = struct{}{}
 		v2.TxnDeadlockDetectorEnqueueCounter.WithLabelValues("queued").Inc()
 	default:
@@ -161,7 +167,8 @@ func (d *detector) doCheck(ctx context.Context) {
 			v2.TxnDeadlockDetectorQueueDepthGauge.Set(float64(len(d.c)))
 			w.reset(txn)
 			hasDeadlock, deadlockTxn, err := d.checkDeadlock(ctx, w)
-			if hasDeadlock {
+			if hasDeadlock && txn.stillWaiting() {
+				logDeadLockFound(d.logger, deadlockTxn, printPathFromRoot(w.deadlockNode()))
 				if err == nil {
 					err = ErrDeadLockDetected
 				}
@@ -205,10 +212,7 @@ func (d *detector) checkDeadlock(ctx context.Context, w *waiters) (bool, pb.Wait
 }
 
 func (d *detector) deadlockFound(w *waiters) (bool, pb.WaitTxn, error) {
-	node := w.deadlockNode()
-	victim := canonicalDeadlockVictim(node)
-	logDeadLockFound(d.logger, victim, printPathFromRoot(node))
-	return true, victim, nil
+	return true, canonicalDeadlockVictim(w.deadlockNode()), nil
 }
 
 // canonicalDeadlockVictim selects the same victim for every traversal of a
@@ -414,4 +418,36 @@ func printPathFromRoot(node *lockNode) string {
 type deadlockTxn struct {
 	holdTxnID []byte
 	waitTxn   pb.WaitTxn
+	table     *localLockTable
+	waitKey   *[]byte
+	row       []byte
+}
+
+// The initial edge is not fetched by DFS. Revalidate it after traversal,
+// before dispatching an abort, without holding the table lock across RPCs.
+func (txn *deadlockTxn) stillWaiting() bool {
+	if txn.table == nil {
+		return true // synthetic detector graphs have no backing table
+	}
+	lt := txn.table
+	lt.mu.RLock()
+	defer lt.mu.RUnlock()
+	if lt.mu.closed {
+		return false
+	}
+	// A holder can merge this row into a wider range without waking its
+	// waiters. The queue then lives on the covering range's end key.
+	key, lock, ok := lt.mu.store.Seek(txn.row)
+	if !ok || (!bytes.Equal(key, txn.row) && !lock.isLockRangeEnd()) ||
+		!lock.holders.contains(txn.holdTxnID) {
+		return false
+	}
+	found := false
+	lock.waiters.iter(func(w *waiter) bool {
+		// handleLockConflictLocked publishes a fresh key pointer on each
+		// enqueue, even if the same waiter retries the same row.
+		found = w.conflictKey.Load() == txn.waitKey && w.getStatus() == blocking
+		return !found
+	})
+	return found
 }

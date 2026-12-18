@@ -8417,3 +8417,158 @@ func TestOwnerChangeCanceledBeforeEnqueue(t *testing.T) {
 		require.Equal(t, peer.serviceID, result.LockedOn.ServiceID)
 	})
 }
+
+// Exercise the detector on a real table. Only the B -> A seed is needed;
+// suppress reverse checks so they cannot resolve the cycle before each barrier.
+func runDeadlockWaitRace(t *testing.T, test func(context.Context, *service, *localLockTable, []byte, []byte)) {
+	t.Helper()
+	getRunner(false)(t, 1, func(ctx context.Context, s *service, lt *localLockTable) {
+		a, b := []byte("t1"), []byte("t2")
+		require.Greater(t, deadlockVictimRank(a), deadlockVictimRank(b))
+		d := s.deadlockDetector
+		d.mu.Lock()
+		d.mu.preCheckFunc = func(_ []byte, txn pb.WaitTxn) error {
+			if !bytes.Equal(txn.TxnID, a) {
+				return ErrDeadlockCheckBusy
+			}
+			return nil
+		}
+		d.mu.Unlock()
+		mustAddTestLock(t, ctx, s, 1, a, newTestRows(1), pb.Granularity_Row)
+		mustAddTestLock(t, ctx, s, 1, b, newTestRows(2), pb.Granularity_Row)
+		defer s.Unlock(ctx, a, timestamp.Timestamp{})
+		defer s.Unlock(ctx, b, timestamp.Timestamp{})
+		test(ctx, s, lt, a, b)
+	})
+}
+
+func deadlockWaitLock(ctx context.Context, s *service, txn []byte, row byte) <-chan error {
+	result := make(chan error, 1)
+	go func() {
+		_, err := s.Lock(ctx, 1, newTestRows(row), txn, newTestRowExclusiveOptions())
+		result <- err
+	}()
+	return result
+}
+
+func TestDeadlockLateAbortAfterWake(t *testing.T) {
+	runDeadlockWaitRace(t, func(ctx context.Context, s *service, lt *localLockTable, a, b []byte) {
+		d := s.deadlockDetector
+		abort := d.waitTxnAbortFunc
+		victim := make(chan []byte, 1)
+		resumeAbort, aborted := make(chan struct{}), make(chan struct{})
+		releaseAbort := sync.OnceFunc(func() { close(resumeAbort) })
+		defer releaseAbort()
+		d.waitTxnAbortFunc = func(txn pb.WaitTxn, err error) {
+			victim <- txn.TxnID
+			<-resumeAbort
+			abort(txn, err)
+			close(aborted)
+		}
+		awake, resumeWait := make(chan struct{}), make(chan struct{})
+		releaseWait := sync.OnceFunc(func() { close(resumeWait) })
+		defer releaseWait()
+		lt.options.afterWait = func(c *lockContext) func() {
+			return func() {
+				if c.w.isTxn(a) {
+					close(awake)
+					<-resumeWait
+				}
+			}
+		}
+		waitA := deadlockWaitLock(ctx, s, a, 2)
+		waitWaiters(t, s, 1, newTestRows(2)[0], 1)
+		ctxB, cancelB := context.WithCancel(ctx)
+		defer cancelB()
+		waitB := deadlockWaitLock(ctxB, s, b, 1)
+		select {
+		case id := <-victim:
+			require.Equal(t, a, id)
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+		cancelB()
+		require.ErrorIs(t, <-waitB, context.Canceled)
+		require.NoError(t, s.Unlock(ctx, b, timestamp.Timestamp{}))
+		select {
+		case <-awake:
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+		releaseAbort()
+		<-aborted
+		releaseWait()
+		err := <-waitA
+		// A nil result must imply ownership, even if a late abort raced
+		// with the successful wake-up.
+		probe := []byte("probe")
+		defer s.Unlock(ctx, probe, timestamp.Timestamp{})
+		opts := newTestRowExclusiveOptions()
+		opts.Policy = pb.WaitPolicy_FastFail
+		_, probeErr := s.Lock(ctx, 1, newTestRows(2), probe, opts)
+		if err == nil {
+			require.ErrorIs(t, probeErr, ErrLockConflict, "two exclusive lock calls reported success")
+		}
+		require.ErrorIs(t, err, ErrDeadLockDetected)
+		require.NoError(t, probeErr)
+	})
+}
+
+func TestDeadlockDiscardsCanceledSeed(t *testing.T) {
+	runDeadlockWaitRace(t, func(ctx context.Context, s *service, lt *localLockTable, a, b []byte) {
+		d := s.deadlockDetector
+		fetch := d.waitTxnsFetchFunc
+		started, resume := make(chan struct{}), make(chan struct{})
+		release := sync.OnceFunc(func() { close(resume) })
+		defer release()
+		pause := sync.OnceFunc(func() { close(started); <-resume })
+		d.waitTxnsFetchFunc = func(ctx context.Context, txn pb.WaitTxn, w *waiters) (bool, error) {
+			pause()
+			return fetch(ctx, txn, w)
+		}
+		ctxA, cancelA := context.WithCancel(ctx)
+		defer cancelA()
+		waitA := deadlockWaitLock(ctxA, s, a, 2)
+		select {
+		case <-started:
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+		cancelA()
+		require.ErrorIs(t, <-waitA, context.Canceled)
+		waitWaiters(t, s, 1, newTestRows(2)[0], 0)
+		mustAddTestLock(t, ctx, s, 1, a, newTestRows(3), pb.Granularity_Row)
+		// These two waits never overlap. Both transactions are still live.
+		waitB := deadlockWaitLock(ctx, s, b, 1)
+		waitWaiters(t, s, 1, newTestRows(1)[0], 1)
+		release()
+		require.Eventually(t, func() bool {
+			d.mu.Lock()
+			defer d.mu.Unlock()
+			_, active := d.mu.activeCheckTxn[string(a)]
+			return !active
+		}, 5*time.Second, time.Millisecond)
+		_, err := s.Lock(ctx, 1, newTestRows(4), a, newTestRowExclusiveOptions())
+		require.NoError(t, s.Unlock(ctx, a, timestamp.Timestamp{}))
+		require.NoError(t, <-waitB)
+		require.NoError(t, err)
+	})
+}
+
+// The abort can also race a failed wait. Keep the error that actually ended
+// that wait instead of replacing it with the subsequent deadlock notification.
+func TestDeadlockLateAbortPreservesWaitError(t *testing.T) {
+	runDeadlockWaitRace(t, func(ctx context.Context, s *service, lt *localLockTable, a, _ []byte) {
+		lt.options.afterWait = func(c *lockContext) func() {
+			return func() {
+				c.txn.abort(c.w.txn, ErrDeadLockDetected, s.deadlockDetector)
+			}
+		}
+		waitCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		result := deadlockWaitLock(waitCtx, s, a, 2)
+		waitWaiters(t, s, 1, newTestRows(2)[0], 1)
+		cancel()
+		require.ErrorIs(t, <-result, context.Canceled)
+	})
+}

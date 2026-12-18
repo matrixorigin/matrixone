@@ -221,8 +221,12 @@ func (l *localLockTable) doLock(
 			!bytes.Equal(c.w.txn.TxnID, oldTxnID) {
 			e = ErrTxnNotFound
 		}
-		if e != nil ||
-			c.txn.deadlockFound {
+		// A wake-up only permits another acquisition attempt. A late abort
+		// cannot overwrite a consumed notification, but it prevents that retry.
+		if e == nil && c.txn.deadlockFound {
+			e = ErrDeadLockDetected
+		}
+		if e != nil {
 			c.closed = true
 			if e != ErrTxnNotFound {
 				c.txn.closeBlockWaiters(l.logger)
@@ -879,6 +883,8 @@ func (l *localLockTable) handleLockConflictLocked(
 		l.closeRangeWaiterLocked(c, c.w, false)
 	}
 
+	// The detector uses this fresh pointer to distinguish successive waits
+	// by the same transaction on the same key, including pooled waiter reuse.
 	c.w.conflictKey.Store(&key)
 	c.w.lt.Store(l)
 	c.w.lockWaitMode = c.opts.Mode
