@@ -394,6 +394,12 @@ func drainIndexCdcTaskConsumer(
 			if readyCtx.Err() != nil {
 				return cleanupAfterFailure(notReadyErr(), nil)
 			}
+			if queryAddress == "" {
+				// Task assignment can precede CN discovery. No request was sent,
+				// so there is no fence to track on this runner yet.
+				waitForISCPReadiness(readyCtx)
+				continue
+			}
 			target = iscpDrainTarget{
 				runnerCN:     runnerCN,
 				qc:           qc,
@@ -417,13 +423,7 @@ func drainIndexCdcTaskConsumer(
 				if readyCtx.Err() != nil {
 					return cleanupAfterFailure(notReadyErr(), nil)
 				}
-				timer := time.NewTimer(iscpDrainRetryInterval)
-				select {
-				case <-readyCtx.Done():
-					timer.Stop()
-					return cleanupAfterFailure(notReadyErr(), nil)
-				case <-timer.C:
-				}
+				waitForISCPReadiness(readyCtx)
 				continue
 			}
 		}
@@ -673,6 +673,17 @@ func (l iscpJobFenceLease) Stop() {
 	}
 }
 
+func waitForISCPReadiness(ctx context.Context) {
+	timer := time.NewTimer(iscpDrainRetryInterval)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+	case <-timer.C:
+	}
+}
+
+// An empty address with no error means the cluster snapshot has not published
+// the runner yet. The caller must rediscover ownership before trying again.
 func getCNQueryAddress(ctx context.Context, service string, cnUUID string) (string, error) {
 	cluster, err := clusterservice.GetMOClusterWithContext(ctx, service)
 	if err != nil {
@@ -692,7 +703,7 @@ func getCNQueryAddress(ctx context.Context, service string, cnUUID string) (stri
 		return "", err
 	}
 	if queryAddress == "" {
-		return "", moerr.NewInternalErrorf(ctx, "cannot find query address for CN %s", cnUUID)
+		cluster.ForceRefresh(false)
 	}
 	return queryAddress, nil
 }
