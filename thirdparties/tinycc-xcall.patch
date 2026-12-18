@@ -1,3 +1,21 @@
+--- a/Makefile
++++ b/Makefile
+@@ -67,12 +67,9 @@
+  NATIVE_TARGET = $(ARCH)
+  ifdef CONFIG_OSX
+   NATIVE_TARGET = $(ARCH)-osx
+-  ifneq ($(CC_NAME),tcc)
+-    LDFLAGS += -flat_namespace
+-    ifneq (1,$(shell expr $(GCC_MAJOR) ">=" 15))
+-      LDFLAGS += -undefined warning # depreciated in clang >= 15.0
+-    endif
+-  endif
++  # MatrixOne XCall: no -flat_namespace (nor -undefined warning, which needs
++  # it): libtcc's globals must not bind to another library's symbols, as
++  # parse_flags did to a function of Apple's Heimdal framework (SIGBUS).
+   export MACOSX_DEPLOYMENT_TARGET := 10.6
+  endif
+ endif
 --- a/tccpp.c
 +++ b/tccpp.c
 @@ -1360,20 +1360,18 @@
