@@ -25,6 +25,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
@@ -172,8 +173,18 @@ func prepareStringUsesStoredSQLMode(
 	if stmt == nil {
 		return false
 	}
+	return prepareSQLUsesStoredSQLMode(ctx, stmt.Sql, lowerCase, storedSQLMode, callerSQLMode)
+}
+
+func prepareSQLUsesStoredSQLMode(
+	ctx context.Context,
+	sql string,
+	lowerCase int64,
+	storedSQLMode string,
+	callerSQLMode string,
+) bool {
 	parseSingleDo := func(mode string) (isDo bool, single bool, err error) {
-		stmts, err := parsers.ParseWithSQLMode(ctx, dialect.MYSQL, stmt.Sql, lowerCase, mode)
+		stmts, err := parsers.ParseWithSQLMode(ctx, dialect.MYSQL, sql, lowerCase, mode)
 		if err != nil {
 			return false, false, err
 		}
@@ -201,6 +212,24 @@ func prepareStringUsesStoredSQLMode(
 	return false
 }
 
+func (interpreter *Interpreter) prepareSQLUsesStoredSQLMode(ctx context.Context, sql string) bool {
+	lowerCase := int64(1)
+	callerSQLMode := ""
+	if interpreter.ses != nil {
+		lowerCase = parserLowerCaseTableNames(interpreter.ses)
+		callerSQLMode = sessionSQLModeForParser(interpreter.ses)
+	}
+	return prepareSQLUsesStoredSQLMode(ctx, sql, lowerCase, interpreter.bodySQLMode, callerSQLMode)
+}
+
+func formatProcedureStatementForSQLMode(stmt tree.Statement, sqlMode string) string {
+	opts := []tree.FmtCtxOption{tree.WithQuoteString(true), tree.WithQuoteIdentifier()}
+	if mysql.ParseSQLModeFlags(sqlMode).Has(mysql.SQLModeNoBackslashEscapes) {
+		opts = append(opts, tree.WithNoBackslashEscape())
+	}
+	return tree.StringWithOpts(stmt, dialect.MYSQL, opts...)
+}
+
 func (interpreter *Interpreter) executeSQL(stmt tree.Statement) (spResult, error) {
 	interpreter.bh.ClearExecResultSet()
 	interpreter.ctx = interpreter.storedProcedureContext()
@@ -212,6 +241,13 @@ func (interpreter *Interpreter) executeSQL(stmt tree.Statement) (spResult, error
 		input.stmt = st
 		input.parserSQLMode = interpreter.bodySQLMode
 		input.useParserSQLMode = true
+	case *tree.PrepareStmt:
+		if _, ok := st.Stmt.(*tree.Do); ok {
+			input.sql = formatProcedureStatementForSQLMode(st, interpreter.bodySQLMode)
+			input.stmt = st
+			input.parserSQLMode = interpreter.bodySQLMode
+			input.useParserSQLMode = true
+		}
 	case *tree.PrepareString:
 		// Borrow the already-parsed PrepareString AST directly so outer
 		// formatting never corrupts inner backslash/quote literals, and enable
@@ -220,15 +256,20 @@ func (interpreter *Interpreter) executeSQL(stmt tree.Statement) (spResult, error
 		// stays on the ordinary caller-mode path so established non-DO parsing
 		// and migration semantics remain intact.
 		input.stmt = st
-		lowerCase := int64(1)
-		callerSQLMode := ""
-		if interpreter.ses != nil {
-			lowerCase = parserLowerCaseTableNames(interpreter.ses)
-			callerSQLMode = sessionSQLModeForParser(interpreter.ses)
-		}
-		if prepareStringUsesStoredSQLMode(savedBodyCtx, st, lowerCase, interpreter.bodySQLMode, callerSQLMode) {
+		if interpreter.prepareSQLUsesStoredSQLMode(savedBodyCtx, st.Sql) {
 			input.parserSQLMode = interpreter.bodySQLMode
 			input.useParserSQLMode = true
+		}
+	case *tree.PrepareVar:
+		// Resolve the runtime SQL text from the user variable and apply the
+		// same DO-only stored-mode classification as PREPARE ... FROM '...'.
+		input.stmt = st
+		if interpreter.ses != nil {
+			if prepareSQL, err := prepareSQLFromUserVar(interpreter.ses, st.Var); err == nil &&
+				interpreter.prepareSQLUsesStoredSQLMode(savedBodyCtx, prepareSQL) {
+				input.parserSQLMode = interpreter.bodySQLMode
+				input.useParserSQLMode = true
+			}
 		}
 	}
 	var err error

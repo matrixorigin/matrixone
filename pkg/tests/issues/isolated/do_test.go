@@ -450,10 +450,16 @@ func TestDoExecutionScope(t *testing.T) {
 		exec(t, "INSERT INTO times_src VALUES ('2024-01-02 03:04:05.987654')")
 		exec(t, "SET SESSION sql_mode='TIME_TRUNCATE_FRACTIONAL'")
 		exec(t, `CREATE PROCEDURE p_time() 'begin prepare pt from ''do @t := (select cast(v as datetime(3)) from times_src)''; execute pt; end'`)
+		exec(t, `CREATE PROCEDURE p_time_var() 'begin prepare pt_var from @do_time_sql; execute pt_var; end'`)
+		exec(t, `CREATE PROCEDURE p_time_stmt() 'begin prepare pt_stmt from do @t := (select cast(v as datetime(3)) from times_src); execute pt_stmt; end'`)
 		exec(t, `CREATE PROCEDURE p_time_direct() 'begin do @t := (select cast(v as datetime(3)) from times_src); end'`)
+		exec(t, `CREATE PROCEDURE p_select_var() 'begin prepare ps_var from @sel_time_sql; end'`)
 		exec(t, "SET SESSION sql_mode=''")
 		exec(t, `CREATE PROCEDURE p_time_empty() 'begin prepare pt_empty from ''do @t := (select cast(v as datetime(3)) from times_src)''; execute pt_empty; end'`)
+		exec(t, `CREATE PROCEDURE p_time_var_empty() 'begin prepare pt_var_empty from @do_time_sql; execute pt_var_empty; end'`)
 		exec(t, `CREATE PROCEDURE p_time_direct_empty() 'begin do @t := (select cast(v as datetime(3)) from times_src); end'`)
+		exec(t, `SET @do_time_sql = 'do @t := (select cast(v as datetime(3)) from times_src)'`)
+		exec(t, `SET @sel_time_sql = 'select cast(v as datetime(3)) from times_src'`)
 		const callerQuery = "SELECT CAST(v AS DATETIME(3)) FROM times_src"
 		assertTime := func(statement, fraction string) {
 			t.Helper()
@@ -484,6 +490,43 @@ func TestDoExecutionScope(t *testing.T) {
 		assertTime(callerQuery, "988")
 		exec(t, "DEALLOCATE PREPARE pt")
 
+		// Variable-form PREPARE ... FROM @sql inside a procedure classifies DO
+		// consistently: retains procedure creation mode across CALL, EXECUTE,
+		// schema-change reprepare, and refuses migration even when modes match.
+		assertDoTime("CALL p_time_var()", "987")
+		assertTime(callerQuery, "988")
+		assertDoTime("EXECUTE pt_var", "987")
+		assertTime(callerQuery, "988")
+		exec(t, "SET SESSION sql_mode='TIME_TRUNCATE_FRACTIONAL'")
+		export(t, connID, false) // Stored-mode variable-prepared DO handle declines migration.
+		exec(t, "SET SESSION sql_mode=''")
+		exec(t, "ALTER TABLE times_src ADD COLUMN extra_var INT")
+		assertDoTime("EXECUTE pt_var", "987")
+		assertTime(callerQuery, "988")
+		exec(t, "DEALLOCATE PREPARE pt_var")
+
+		// Direct PREPARE ... FROM DO ... retains procedure creation mode too.
+		assertDoTime("CALL p_time_stmt()", "987")
+		assertTime(callerQuery, "988")
+		assertDoTime("EXECUTE pt_stmt", "987")
+		assertTime(callerQuery, "988")
+		exec(t, "SET SESSION sql_mode='TIME_TRUNCATE_FRACTIONAL'")
+		export(t, connID, false)
+		exec(t, "SET SESSION sql_mode=''")
+		exec(t, "ALTER TABLE times_src ADD COLUMN extra_stmt INT")
+		assertDoTime("EXECUTE pt_stmt", "987")
+		assertTime(callerQuery, "988")
+		exec(t, "DEALLOCATE PREPARE pt_stmt")
+
+		// Ordinary non-DO PREPARE ... FROM @sql keeps caller-mode semantics
+		// and remains migratable.
+		exec(t, "CALL p_select_var()")
+		assertTime("EXECUTE ps_var", "988")
+		exec(t, "SET SESSION sql_mode='TIME_TRUNCATE_FRACTIONAL'")
+		assertTime("EXECUTE ps_var", "987")
+		export(t, connID, true)
+		exec(t, "DEALLOCATE PREPARE ps_var")
+
 		exec(t, "SET SESSION sql_mode='TIME_TRUNCATE_FRACTIONAL'")
 		assertDoTime("CALL p_time_direct_empty()", "988")
 		assertTime(callerQuery, "987")
@@ -491,6 +534,10 @@ func TestDoExecutionScope(t *testing.T) {
 		assertDoTime("EXECUTE pt_empty", "988")
 		assertTime(callerQuery, "987")
 		exec(t, "DEALLOCATE PREPARE pt_empty")
+		assertDoTime("CALL p_time_var_empty()", "988")
+		assertDoTime("EXECUTE pt_var_empty", "988")
+		assertTime(callerQuery, "987")
+		exec(t, "DEALLOCATE PREPARE pt_var_empty")
 	})
 	t.Run("procedure last insert ID", func(t *testing.T) {
 		exec(t, "use do_b")

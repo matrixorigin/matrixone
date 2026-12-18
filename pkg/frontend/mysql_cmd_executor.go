@@ -3018,7 +3018,7 @@ func doPrepareStmtInSession(
 	sql string,
 	paramTypes []byte,
 ) (*PrepareStmt, error) {
-	originSql, err := extractPrepareStmtSQL(execCtx.reqCtx, sql, sessionSQLModeForParser(owner))
+	originSql, err := extractPrepareStmtSQL(execCtx.reqCtx, sql, prepareSQLMode(execCtx, owner))
 	if err != nil {
 		return nil, err
 	}
