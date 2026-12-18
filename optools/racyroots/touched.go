@@ -65,7 +65,10 @@ func readTouched(path string) (touchedFiles, error) {
 		case strings.HasPrefix(text, "--- "):
 			fromNull = strings.TrimSpace(text[4:]) == "/dev/null"
 		case strings.HasPrefix(text, "+++ "):
-			name := strings.TrimSpace(text[4:])
+			name, err := diffPath(text[4:])
+			if err != nil {
+				return nil, fmt.Errorf("%s:%d: %v", path, line, err)
+			}
 			if name == "/dev/null" {
 				current = nil
 				continue
@@ -95,6 +98,22 @@ func readTouched(path string) (touchedFiles, error) {
 		}
 	}
 	return files, sc.Err()
+}
+
+// diffPath returns the path of a "--- " or "+++ " line of a diff. Git quotes
+// a path with unusual characters, a non-ASCII name included unless
+// core.quotePath is off, C style: "b/pkg/\303\251_test.go". Its escapes are
+// a subset of Go's, octal bytes among them.
+func diffPath(field string) (string, error) {
+	name := strings.TrimSpace(field)
+	if !strings.HasPrefix(name, `"`) {
+		return name, nil
+	}
+	unquoted, err := strconv.Unquote(name)
+	if err != nil {
+		return "", fmt.Errorf("bad quoted path %s", name)
+	}
+	return unquoted, nil
 }
 
 // parseHunk returns the start and length of the new side of a hunk header,
@@ -163,8 +182,8 @@ type testDecl struct {
 // declaration of the same test files (a helper, a test table, a type)
 // through the names it mentions. Names are matched without types, so a
 // root may be selected because of an unrelated declaration of the same name;
-// that only adds race coverage. A changed TestMain or init touches every
-// root. Helpers outside the test files are not followed.
+// that only adds race coverage. A TestMain or init that changed, or that
+// reaches a change, touches every root. Helpers outside the test files are not followed.
 func touchedRoots(fset *token.FileSet, files map[string]*ast.File, rels map[string]string, touched touchedFiles) map[string]bool {
 	var decls []*testDecl
 	for path, f := range files {
@@ -216,8 +235,7 @@ func touchedRoots(fset *token.FileSet, files map[string]*ast.File, rels map[stri
 			}
 		}
 	}
-	all := hit["TestMain"] || hit["init"]
-	for grew := len(hit) > 0 && !all; grew; {
+	for grew := len(hit) > 0; grew; {
 		grew = false
 		for _, d := range decls {
 			if d.hit {
@@ -234,6 +252,10 @@ func touchedRoots(fset *token.FileSet, files map[string]*ast.File, rels map[stri
 			}
 		}
 	}
+	// Decide after the propagation: a change to a helper only TestMain or
+	// init reaches is a change to the package's setup. Neither is a root, so
+	// it has no other way in.
+	all := hit["TestMain"] || hit["init"]
 	roots := map[string]bool{}
 	for _, d := range decls {
 		for _, name := range d.names {

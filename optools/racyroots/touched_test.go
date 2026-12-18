@@ -56,11 +56,15 @@ const touchedR = `package r
 
 import "testing"
 
-func TestMain(m *testing.M) { m.Run() }
+func TestMain(m *testing.M) { setupR(); m.Run() }
 
 func TestR1(t *testing.T) {}
 
 func TestR2(t *testing.T) {}
+
+func setupR() {}
+
+func unusedR() {}
 `
 
 // touchedModule writes a module with packages p, q and r and returns its root.
@@ -100,6 +104,9 @@ func TestTouchedRoots(t *testing.T) {
 		{"new-file", "diff --git a/pkg/q/q_test.go b/pkg/q/q_test.go\nnew file mode 100644\n--- /dev/null\n+++ b/pkg/q/q_test.go\n@@ -0,0 +1,7 @@\n+package q\n", []string{"q TestQ1", "q TestQ2"}},
 		{"deleted-file", "diff --git a/pkg/q/q_test.go b/pkg/q/q_test.go\ndeleted file mode 100644\n--- a/pkg/q/q_test.go\n+++ /dev/null\n@@ -1,7 +0,0 @@\n-package q\n", nil},
 		{"test-main", diffOf("pkg/r/r_test.go", "@@ -5 +5 @@"), []string{"r TestR1", "r TestR2"}},
+		// A helper only TestMain reaches changes every root's setup.
+		{"indirect-setup", diffOf("pkg/r/r_test.go", "@@ -11 +11 @@"), []string{"r TestR1", "r TestR2"}},
+		{"unrelated-helper", diffOf("pkg/r/r_test.go", "@@ -13 +13 @@"), nil},
 		{"other-files", diffOf("pkg/p/p.go", "@@ -1 +1 @@") + diffOf("pkg/z/z_test.go", "@@ -1 +1 @@"), nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -177,6 +184,11 @@ func TestTouchedErrors(t *testing.T) {
 	if _, err := readTouched(filepath.Join(t.TempDir(), "missing")); err == nil {
 		t.Fatal("missing diff accepted")
 	}
+	path := filepath.Join(t.TempDir(), "diff")
+	writeFile(t, path, "+++ \"b/pkg/p/\\q_test.go\"\n")
+	if _, err := readTouched(path); err == nil {
+		t.Error("bad quoted path accepted")
+	}
 	for _, hunk := range []string{"@@ -1 1 @@", "@@ -1 +x @@", "@@ -1 +1,y @@", "@@ -1 +1,-2 @@", "@@ -1 @@"} {
 		path := filepath.Join(t.TempDir(), "diff")
 		writeFile(t, path, diffOf("pkg/p/p_test.go", hunk))
@@ -185,7 +197,7 @@ func TestTouchedErrors(t *testing.T) {
 		}
 	}
 	// A hunk outside any file is ignored.
-	path := filepath.Join(t.TempDir(), "diff")
+	path = filepath.Join(t.TempDir(), "diff")
 	writeFile(t, path, "@@ -1 +1 @@\n")
 	if touched, err := readTouched(path); err != nil || len(touched) != 0 {
 		t.Fatalf("stray hunk: %v %v", touched, err)
@@ -193,13 +205,16 @@ func TestTouchedErrors(t *testing.T) {
 }
 
 // The diff the UT runner feeds racyroots, from real git: an edit inside a
-// helper, a whole new test file, a deleted file and a rename.
+// helper, a whole new test file, a deleted file, a rename and a file whose
+// name git quotes.
 func TestTouchedFromGitDiff(t *testing.T) {
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("no git")
 	}
 	root := touchedModule(t)
 	writeFile(t, filepath.Join(root, "pkg", "s", "s_test.go"), "package s\n\nimport \"testing\"\n\nfunc TestS(t *testing.T) {}\n")
+	const quoted = "package u\n\nimport \"testing\"\n\nfunc TestU1(t *testing.T) {}\n\nfunc TestU2(t *testing.T) {}\n"
+	writeFile(t, filepath.Join(root, "pkg", "u", "ü_test.go"), quoted)
 	git := func(args ...string) string {
 		t.Helper()
 		cmd := exec.Command("git", append([]string{"-C", root, "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"}, args...)...)
@@ -216,16 +231,17 @@ func TestTouchedFromGitDiff(t *testing.T) {
 	git("rm", "-q", "pkg/q/q_test.go")
 	git("mv", "pkg/r/r_test.go", "pkg/r/renamed_test.go")
 	writeFile(t, filepath.Join(root, "pkg", "s", "new_test.go"), "package s\n\nimport \"testing\"\n\nfunc TestNew(t *testing.T) {}\n")
+	writeFile(t, filepath.Join(root, "pkg", "u", "ü_test.go"), strings.Replace(quoted, "TestU2(t *testing.T) {}", "TestU2(t *testing.T) { _ = 1 }", 1))
 	git("add", "-A")
 	git("commit", "-q", "-m", "change")
 	path := filepath.Join(t.TempDir(), "diff")
-	writeFile(t, path, git("diff", "--no-color", "--no-ext-diff", "--no-renames", "-U0", "HEAD~1", "HEAD", "--", "*_test.go"))
+	writeFile(t, path, git("-c", "core.quotePath=true", "diff", "--no-color", "--no-ext-diff", "--no-renames", "-U0", "HEAD~1", "HEAD", "--", "*_test.go"))
 	touched, err := readTouched(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	dirs := make([]string, 0, 3)
-	for _, d := range []string{"p", "r", "s"} {
+	dirs := make([]string, 0, 4)
+	for _, d := range []string{"p", "r", "s", "u"} {
 		dirs = append(dirs, filepath.Join(root, "pkg", d))
 	}
 	lines, err := run("", false, dirs, rotation{}, touched)
@@ -238,7 +254,7 @@ func TestTouchedFromGitDiff(t *testing.T) {
 		got = append(got, filepath.Base(dir)+" "+name)
 	}
 	// The renamed file is new under its new name; TestS is untouched.
-	want := []string{"p TestHelper", "r TestR1", "r TestR2", "s TestNew"}
+	want := []string{"p TestHelper", "r TestR1", "r TestR2", "s TestNew", "u TestU2"}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("got %q, want %q\ndiff:\n%s", got, want, mustRead(t, path))
 	}
