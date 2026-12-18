@@ -3174,3 +3174,48 @@ func TestEnumFramedNativeMetadata(t *testing.T) {
 		}
 	}
 }
+
+func TestBuiltInInternalCharacterSet(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	enum := types.T_enum.ToType()
+	enum.SetEnumCollation(types.EnumCollationGeneralCI)
+	set := types.T_uint64.ToType()
+	set.SetEnumCollation(types.EnumCollationUTF8Bin)
+	for _, tc := range []struct {
+		typ  types.Type
+		want int64
+		null bool
+	}{
+		{types.T_blob.ToType(), 0, false},
+		{types.T_datalink.ToType(), 0, false},
+		{types.New(types.T_binary, 4, 0), 0, true},
+		{types.New(types.T_varbinary, 8, 0), 0, true},
+		{types.T_int32.ToType(), 0, true},
+		{types.T_uint64.ToType(), 0, true},
+		{types.T_float64.ToType(), 0, true},
+		{types.T_date.ToType(), 0, true},
+		{types.T_datetime.ToType(), 0, true},
+		{types.T_json.ToType(), 0, true},
+		{types.New(types.T_varchar, 10, 0), 0, false},
+		{types.New(types.T_char, 4, types.UTF8MB4BinColumnScale), 1, false},
+		{types.T_text.ToType(), 0, false},
+		{enum, 3, false},
+		{set, 2, false},
+	} {
+		t.Run(tc.typ.String(), func(t *testing.T) {
+			data, err := tc.typ.Marshal()
+			require.NoError(t, err)
+			input, err := vector.NewConstBytes(types.T_varbinary.ToType(), data, 1, proc.Mp())
+			require.NoError(t, err)
+			defer input.Free(proc.Mp())
+			result, err := RunFunctionDirectly(proc, EncodeOverloadID(INTERNAL_COLUMN_CHARACTER_SET, 0),
+				[]*vector.Vector{input}, 1)
+			require.NoError(t, err)
+			defer result.Free(proc.Mp())
+			require.Equal(t, tc.null, result.IsNull(0))
+			if !tc.null {
+				require.Equal(t, tc.want, vector.GetFixedAtNoTypeCheck[int64](result, 0))
+			}
+		})
+	}
+}

@@ -31,23 +31,61 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/dbutils"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/tables"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/tasks"
 	"github.com/stretchr/testify/require"
 )
 
 func TestMergeObjectsPrepareNewWriterFreshObjectWrite(t *testing.T) {
-	for _, tc := range []struct {
-		name      string
-		tombstone bool
-	}{
-		{name: "data"},
-		{name: "tombstone", tombstone: true},
-	} {
+	testTNObjectWrite(t, false)
+}
+
+func TestAppendableSnapshotPutReply(t *testing.T) {
+	testTNObjectWrite(t, true)
+}
+
+type snapshotTestFactory struct{ *tables.DataFactory }
+
+func (f snapshotTestFactory) MakeObjectFactory() catalog.ObjectDataFactory {
+	return tables.ForNewAppendableID(f.DataFactory.MakeObjectFactory())
+}
+
+func testTNObjectWrite(t *testing.T, snapshot bool) {
+	t.Helper()
+	type scenario struct {
+		name                          string
+		tombstone, ack, stale, replay bool
+	}
+	cases := []scenario{{name: "data"}, {name: "tombstone", tombstone: true}}
+	if snapshot {
+		cases = []scenario{
+			{name: "ack", ack: true},
+			{name: "lost"},
+			{name: "stale", stale: true},
+			{name: "replayed ID", replay: true},
+		}
+	}
+	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
 			const bucket = "fixture-bucket"
 			const writeIDHeader = "X-Oss-Meta-Mo-Write-Id"
 			segment := objectio.NewSegmentid()
+			var meta *catalog.ObjectEntry
+			if snapshot {
+				table := catalog.MockStaloneTableEntry(42, catalog.MockSchema(1, 0))
+				meta = catalog.NewStandaloneObject(table, types.TS{}, false)
+				factory := tables.NewDataFactory(&dbutils.Runtime{}, "")
+				if tc.replay {
+					meta.InitData(factory)
+				} else {
+					meta.InitData(snapshotTestFactory{factory})
+				}
+				defer meta.GetObjectData().Close()
+				segment = meta.ID().Segment()
+			}
 			file := objectio.BuildObjectName(segment, 0).String()
 			path := "/" + bucket + "/" + file
 
@@ -57,7 +95,9 @@ func TestMergeObjectsPrepareNewWriterFreshObjectWrite(t *testing.T) {
 			want := []request{
 				{http.MethodHead, path, "objectMeta"},
 				{http.MethodPut, path, ""},
-				{http.MethodHead, path, ""},
+			}
+			if !tc.ack && !tc.replay {
+				want = append(want, request{http.MethodHead, path, ""})
 			}
 			var mu sync.Mutex
 			var requests []request
@@ -85,10 +125,15 @@ func TestMergeObjectsPrepareNewWriterFreshObjectWrite(t *testing.T) {
 					var err error
 					size, err = io.Copy(checksum, r.Body)
 					writeID = r.Header.Get(writeIDHeader)
-					if err != nil || size <= 0 || (r.ContentLength >= 0 && size != r.ContentLength) || writeID == "" {
+					if err != nil || size <= 0 || (r.ContentLength >= 0 && size != r.ContentLength) {
 						t.Errorf("PUT received %d of %d bytes, write-id present %t, read error %v",
 							size, r.ContentLength, writeID != "", err)
 						w.WriteHeader(http.StatusBadRequest)
+						return
+					}
+					if tc.ack {
+						w.Header().Set("X-Oss-Hash-Crc64ecma", strconv.FormatUint(checksum.Sum64(), 10))
+						w.WriteHeader(http.StatusOK)
 						return
 					}
 					// The body has been accepted. Drop only the PUT response.
@@ -100,6 +145,9 @@ func TestMergeObjectsPrepareNewWriterFreshObjectWrite(t *testing.T) {
 					_ = conn.Close()
 				default:
 					w.Header().Set(writeIDHeader, writeID)
+					if tc.stale {
+						w.Header().Set(writeIDHeader, "previous-attempt")
+					}
 					w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
 					w.Header().Set("X-Oss-Hash-Crc64ecma", strconv.FormatUint(checksum.Sum64(), 10))
 					w.WriteHeader(http.StatusOK)
@@ -118,6 +166,26 @@ func TestMergeObjectsPrepareNewWriterFreshObjectWrite(t *testing.T) {
 			}, fileservice.DisabledCacheConfig, nil, true, true)
 			require.NoError(t, err)
 			defer fs.Close(ctx)
+
+			if snapshot {
+				data := containers.MockBatch([]types.Type{types.T_int32.ToType()}, 3, 0, nil)
+				task := NewFlushObjTask(tasks.WaitableCtx, 0, []uint16{0}, fs, meta, data, "test")
+				defer task.release()
+				if tc.stale || tc.replay {
+					require.PanicsWithValue(t, "found EOF in Write", func() { _ = task.Execute(ctx) })
+					require.Zero(t, task.stat.Rows())
+				} else {
+					require.NoError(t, task.Execute(ctx))
+					require.EqualValues(t, 3, task.stat.Rows())
+					require.Equal(t, file, task.stat.ObjectName().String())
+				}
+				mu.Lock()
+				defer mu.Unlock()
+				require.False(t, tables.ClaimFirstSnapshot(meta.GetObjectData()))
+				require.Equal(t, !tc.replay, writeID != "")
+				require.Equal(t, want, requests)
+				return
+			}
 
 			schema := catalog.MockSchema(1, 0)
 			pkIndex := int32(0)
@@ -158,6 +226,7 @@ func TestMergeObjectsPrepareNewWriterFreshObjectWrite(t *testing.T) {
 
 			mu.Lock()
 			defer mu.Unlock()
+			require.NotEmpty(t, writeID)
 			require.Equal(t, want, requests)
 		})
 	}

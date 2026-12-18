@@ -96,7 +96,7 @@ func getPreparedResultColumnsFor(stmt tree.Statement, plan *plan.Plan, txnHaveDD
 			}}
 		}
 	}
-	return plan2.GetResultColumnsFromPlan(plan)
+	return statementResultColumns(stmt, plan)
 }
 
 func explainJSONFormat(options []tree.OptionElem) bool {

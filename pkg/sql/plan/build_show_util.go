@@ -19,6 +19,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -42,8 +43,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/util"
 )
 
-// ConstructCreateTableSQL renders CREATE TABLE for replay in the caller's
-// session mode. Internal DDL reconstruction uses constructCreateTableSQL.
+// ConstructCreateTableSQL renders replay DDL with the catalog's stored defaults.
 func ConstructCreateTableSQL(
 	ctx CompilerContext,
 	tableDef *plan.TableDef,
@@ -51,33 +51,105 @@ func ConstructCreateTableSQL(
 	useDbName bool,
 	cloneStmt *tree.CloneTable,
 ) (string, tree.Statement, error) {
+	parseCtx := context.Background()
 	sqlMode := ""
 	if ctx != nil {
+		parseCtx = ctx.GetContext()
 		sqlMode = *parserSQLModeFromContext(ctx)
 	}
-	return constructCreateTableSQLWithFormat(ctx, tableDef, snapshot, useDbName, cloneStmt, true, false, sqlMode, false, true)
+	columnCollations, _ := declaredColumnCollations(parseCtx, tableDef)
+	return constructCreateTableSQLWithFormat(ctx, tableDef, snapshot, useDbName, cloneStmt, true, false, sqlMode, columnCollations, nil, false, false, true)
 }
 
-func constructCreateTableSQL(
-	ctx CompilerContext,
-	tableDef *plan.TableDef,
-	snapshot *Snapshot,
-	useDbName bool,
-	cloneStmt *tree.CloneTable,
-	includeChecks bool,
-) (string, tree.Statement, error) {
-	// CREATE LIKE and ALTER COPY reconstruct catalog metadata, not display
-	// text. Keep their SQL and parser in ordinary mode independently of
-	// the caller so ordinary-mode spellings keep their original meaning.
-	return constructCreateTableSQLWithFormat(ctx, tableDef, snapshot, useDbName, cloneStmt, includeChecks, false, "", true, true)
+// ConstructCreateTableSQLForTruncate preserves the catalog's declarations
+// when rebuilding a table with the ordinary-mode internal executor.
+func ConstructCreateTableSQLForTruncate(ctx CompilerContext, tableDef *plan.TableDef, invisibleIndexes ...string) (string, *plan.TableDef, error) {
+	source, err := tableDefForSchemaReplay(ctx, tableDef)
+	if err != nil {
+		return "", nil, err
+	}
+	columnCollations, tableDefault := declaredColumnCollations(ctx.GetContext(), source)
+	sql, stmt, err := constructCreateTableSQLWithFormat(ctx, source, nil, false, nil, true, false, "", columnCollations, &tableDefault, false, true, true, invisibleIndexes...)
+	if stmt != nil {
+		stmt.Free()
+	}
+	return sql, source, err
+}
+
+// Index visibility lives in mo_indexes. A released IndexDef can have an unset
+// Visible field even when the index is visible.
+func invisibleIndexesForReplay(ctx CompilerContext, ref *ObjectRef, table *TableDef, snapshot *Snapshot) ([]string, error) {
+	if len(table.Indexes) == 0 || ref.GetObj() == 0 {
+		return nil, nil
+	}
+	if catalog, ok := ctx.(interface {
+		ResolveInvisibleIndexNames(*ObjectRef, *Snapshot) ([]string, error)
+	}); ok {
+		return catalog.ResolveInvisibleIndexNames(ref, snapshot)
+	}
+	return nil, nil
+}
+
+func constructShowCreateTableSQL(ctx CompilerContext, tableDef *plan.TableDef, snapshot *Snapshot, invisibleIndexes ...string) (string, tree.Statement, error) {
+	source := *tableDef
+	if err := recoverLegacyGeneratedOrigins(ctx.GetContext(), &source); err != nil {
+		return "", nil, err
+	}
+	tableDef = &source
+	columnCollations, tableDefault := declaredColumnCollations(ctx.GetContext(), tableDef)
+	restoreMetadata := ctx.GetContext().Value(restoreTableMetadataKey{}) != nil
+	sqlMode := ""
+	if !restoreMetadata {
+		sqlMode = *parserSQLModeFromContext(ctx)
+	}
+	return constructCreateTableSQLWithFormat(ctx, tableDef, snapshot, false, nil, true, false, sqlMode, columnCollations, &tableDefault, true, restoreMetadata, true, invisibleIndexes...)
 }
 
 // ConstructCreateTableSQLForSchemaHash preserves the 4.2 persisted DUMP
 // fingerprint. This is hash input, not executable DDL: its legacy default
 // escaping must not change when SHOW CREATE becomes replayable (#31066).
 func ConstructCreateTableSQLForSchemaHash(tableDef *plan.TableDef) (string, error) {
-	sql, _, err := constructCreateTableSQLWithFormat(nil, tableDef, nil, false, nil, true, true, "", false, false)
+	sql, _, err := constructCreateTableSQLWithFormat(nil, tableDef, nil, false, nil, true, true, "", nil, nil, false, false, false)
 	return sql, err
+}
+
+// GeneratedOriginsForSchemaHash maps the executable generated declaration to
+// either spelling accepted by LOAD. The legacy spelling is hash input only.
+func GeneratedOriginsForSchemaHash(ctx context.Context, table *plan.TableDef, legacy bool) (*plan.TableDef, error) {
+	source := *table
+	if err := recoverLegacyGeneratedOrigins(ctx, &source); err != nil {
+		return nil, err
+	}
+	if !legacy {
+		return &source, nil
+	}
+	source.Cols = slices.Clone(source.Cols)
+	for pos, col := range source.Cols {
+		gen := col.GetGeneratedCol()
+		if gen == nil || !strings.Contains(gen.OriginString, "`") {
+			continue
+		}
+		stmt, err := mysql.ParseOne(ctx, "select "+gen.OriginString, 1)
+		if err != nil {
+			return nil, err
+		}
+		ast := schemaSelectExpr(stmt)
+		if ast == nil {
+			stmt.Free()
+			return nil, moerr.NewInvalidInput(ctx, "invalid generated column origin in table dump")
+		}
+		released := generatedExprSQL(ast)
+		proven := released == gen.OriginString || generatedDeclarationMatchesBinding(ctx, ast, source.Cols, pos)
+		stmt.Free()
+		if !proven {
+			return nil, moerr.NewInvalidInputf(ctx, "cannot prove the released origin for generated column '%s'", col.GetOriginCaseName())
+		}
+		updatedGen, updatedCol := *gen, *col
+		updatedGen.OriginString = released
+		updatedCol.GeneratedCol = &updatedGen
+		source.Cols[pos] = &updatedCol
+	}
+	return &source, nil
 }
 
 func constructCreateTableSQLWithFormat(
@@ -89,12 +161,43 @@ func constructCreateTableSQLWithFormat(
 	includeChecks bool,
 	legacySchemaHash bool,
 	sqlMode string,
-	internalRebuild bool,
+	columnCollations map[string]string,
+	savedTableDefault *enumDDLDefault,
+	showCreate bool,
+	inheritGenerated bool,
 	parse bool,
+	invisibleIndexes ...string,
 ) (string, tree.Statement, error) {
 	var err error
 	var createStr string
 	var unrecoveredGenerated bool
+	var tableDefaultClause, redundantCollation string
+	if !legacySchemaHash && tableDef.TableType != catalog.SystemExternalRel {
+		catalogCollation := types.EnumCollationName(tableDef.DefaultCharset)
+		switch {
+		case savedTableDefault != nil && !showCreate:
+			// Preserve an absent declaration when the caller reconstructs a
+			// table using its original table options.
+			tableDefaultClause = formatDeclaredTableDefault(*savedTableDefault)
+		case savedTableDefault != nil && (savedTableDefault.charset != "" || savedTableDefault.collation != ""):
+			declared := *savedTableDefault
+			if declared.collation == "" && enumUTF8Charset(declared.charset) && catalogCollation != "" {
+				declared = enumDDLDefault{collation: catalogCollation}
+			}
+			tableDefaultClause = formatDeclaredTableDefault(declared)
+			redundantCollation = declared.collation
+		case tableDef.EnumUnsupportedDefault != nil:
+			unsupported := tableDef.EnumUnsupportedDefault
+			tableDefaultClause = formatDeclaredTableDefault(enumDDLDefault{charset: unsupported.Charset, collation: unsupported.Collation})
+			redundantCollation = unsupported.Collation
+		case catalogCollation != "":
+			tableDefaultClause = " DEFAULT CHARACTER SET utf8mb4 COLLATE " + catalogCollation
+			redundantCollation = catalogCollation
+		}
+	}
+	if !showCreate {
+		redundantCollation = ""
+	}
 	noBackslashEscapes := mysql.ParseSQLModeFlags(sqlMode).Has(mysql.SQLModeNoBackslashEscapes)
 	// Match the parser to the rendering mode. In 4.2 getRewriteSQLStmt always
 	// parses ordinary mode, which would corrupt a NO_BACKSLASH_ESCAPES AST.
@@ -107,7 +210,7 @@ func constructCreateTableSQLWithFormat(
 	}, 0)
 	var checkDefs []string
 	if includeChecks {
-		checkDefs = constructCheckDefs(tableDef)
+		checkDefs = constructCheckDefs(tableDef, legacySchemaHash)
 	}
 	var mongoEnvelope sqlmongodb.CreateSQLEnvelope
 	mongoColumns := make(map[string]sqlmongodb.ColumnMapping)
@@ -149,6 +252,7 @@ func constructCreateTableSQLWithFormat(
 	if ctx != nil {
 		catalogCtx = ctx.GetContext()
 	}
+	restoreSkeleton := inheritGenerated && catalogCtx.Value(restoreTableMetadataKey{}) != nil
 	rowCount := 0
 	var pkDefs []string
 	isClusterTable := util.TableIsClusterTable(tableDef.TableType)
@@ -207,14 +311,23 @@ func constructCreateTableSQLWithFormat(
 		}
 		fmt.Fprintf(buf, "  %s %s", sqlquote.Ident(colNameOrigin), typeStr)
 		if !legacySchemaHash {
-			clause := ColumnCharsetClause(&col.Typ)
-			if clause == "" && internalRebuild && supportsColumnCharset(&col.Typ) &&
+			name := columnCollations[col.Name]
+			// Older catalogs may carry only the case-insensitive matcher.
+			// Respect the declared spelling whenever it is available.
+			if name == "" && inheritGenerated && !showCreate && supportsColumnCharset(&col.Typ) &&
 				col.Typ.EnumEncoding == uint32(types.CharsetUTF8) {
-				// Internal replay must re-create the stored case-insensitive
-				// matcher. Both accepted UTF-8 CI aliases use this identity.
-				clause = " CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci"
+				name = "utf8mb4_general_ci"
 			}
-			buf.WriteString(clause)
+			if clause := declaredTextColumnCollationClause(&col.Typ, name, redundantCollation); clause != "" {
+				buf.WriteString(clause)
+			} else if name == "" && hasExplicitUTF8MB4Bin(&col.Typ) &&
+				savedTableDefault != nil && savedTableDefault.collation != "" {
+				// The type selector is shared by an explicit binary collation
+				// and a charset-only column. Preserve table collation inheritance.
+				buf.WriteString(" CHARACTER SET utf8mb4")
+			} else {
+				buf.WriteString(ColumnCharsetClause(&col.Typ))
+			}
 		}
 
 		//-------------------------------------------------------------------------------------------------------------
@@ -225,11 +338,15 @@ func constructCreateTableSQLWithFormat(
 			}
 			generatedSQL := col.GeneratedCol.OriginString
 			verified := true
-			if internalRebuild {
+			if restoreSkeleton {
 				generatedSQL = "NULL"
 			} else if !legacySchemaHash {
 				generatedSQL, verified = generatedColumnOrigin(catalogCtx, col, tableDef.Cols)
-				unrecoveredGenerated = unrecoveredGenerated || !verified
+				if inheritGenerated && !verified {
+					generatedSQL = "NULL"
+				} else {
+					unrecoveredGenerated = unrecoveredGenerated || !verified
+				}
 			}
 			if !legacySchemaHash && noBackslashEscapes && strings.Contains(generatedSQL, "\\") {
 				// Catalog origins use ordinary escaping; format the expression
@@ -268,7 +385,7 @@ func constructCreateTableSQLWithFormat(
 				if legacySchemaHash {
 					defaultSQL = formatDefaultExpr(col.Default.OriginString)
 				} else if noBackslashEscapes && strings.Contains(defaultSQL, "\\") {
-					defaultSQL, err = formatDefaultWithoutBackslashEscapes(defaultSQL)
+					defaultSQL, err = formatExprWithoutBackslashEscapes(defaultSQL)
 					if err != nil {
 						return "", nil, err
 					}
@@ -513,8 +630,11 @@ func constructCreateTableSQLWithFormat(
 				}
 			}
 			if indexdef.Comment != "" {
-				formattedComment := formatStr(indexdef.Comment)
-				indexStr += fmt.Sprintf(" COMMENT '%s'", formattedComment)
+				comment := " COMMENT " + formatDDLString(indexdef.Comment, noBackslashEscapes)
+				if legacySchemaHash {
+					comment = " COMMENT '" + formatStr(indexdef.Comment) + "'"
+				}
+				indexStr += comment
 				if len(rewritePairs) > 0 && rewritePairs[len(rewritePairs)-1].display != rewritePairs[len(rewritePairs)-1].rewrite &&
 					strings.HasPrefix(indexStr, rewritePairs[len(rewritePairs)-1].display) {
 					rewritePairs[len(rewritePairs)-1] = struct {
@@ -522,9 +642,12 @@ func constructCreateTableSQLWithFormat(
 						rewrite string
 					}{
 						display: indexStr,
-						rewrite: rewritePairs[len(rewritePairs)-1].rewrite + fmt.Sprintf(" COMMENT '%s'", formattedComment),
+						rewrite: rewritePairs[len(rewritePairs)-1].rewrite + comment,
 					}
 				}
+			}
+			if slices.Contains(invisibleIndexes, indexdef.IndexName) {
+				indexStr += " INVISIBLE"
 			}
 			if rowCount != 0 {
 				createStr += ",\n"
@@ -678,22 +801,7 @@ func constructCreateTableSQLWithFormat(
 	if rowCount != 0 {
 		createStr += "\n"
 	}
-	createStr += ")"
-	if !legacySchemaHash && tableDef.TableType != catalog.SystemExternalRel {
-		if unsupported := tableDef.EnumUnsupportedDefault; unsupported != nil {
-			if unsupported.Charset != "" {
-				createStr += " DEFAULT CHARACTER SET " + sqlquote.Ident(unsupported.Charset)
-			}
-			if unsupported.Collation != "" {
-				if unsupported.Charset == "" {
-					createStr += " DEFAULT"
-				}
-				createStr += " COLLATE " + sqlquote.Ident(unsupported.Collation)
-			}
-		} else if name := types.EnumCollationName(tableDef.DefaultCharset); name != "" {
-			createStr += " DEFAULT CHARACTER SET utf8mb4 COLLATE " + name
-		}
-	}
+	createStr += ")" + tableDefaultClause
 
 	var comment string
 	var properties []*plan.Property // Collect non-system properties for PROPERTIES clause
@@ -952,6 +1060,27 @@ func constructCreateTableSQLWithFormat(
 	return createStr, stmt, err
 }
 
+func formatDeclaredTableDefault(d enumDDLDefault) string {
+	// Keep the canonical spelling for the built-in ENUM/SET defaults.
+	for _, id := range [...]uint32{types.EnumCollationUTF8Bin, types.EnumCollationGeneralCI} {
+		name := types.EnumCollationName(id)
+		if strings.EqualFold(d.collation, name) && (d.charset == "" || enumUTF8Charset(d.charset)) {
+			return " DEFAULT CHARACTER SET utf8mb4 COLLATE " + name
+		}
+	}
+	var clause string
+	if d.charset != "" {
+		clause = " DEFAULT CHARACTER SET " + sqlquote.Ident(d.charset)
+	}
+	if d.collation != "" {
+		if clause == "" {
+			clause = " DEFAULT"
+		}
+		clause += " COLLATE " + sqlquote.Ident(d.collation)
+	}
+	return clause
+}
+
 func indexIncludeColumnsToString(includedColumns []string, colNameToOriginName map[string]string) string {
 	if len(includedColumns) == 0 {
 		return ""
@@ -992,7 +1121,7 @@ func extractTopLevelCheckDefs(tableDef *plan.TableDef) []string {
 	return checks
 }
 
-func constructCheckDefs(tableDef *plan.TableDef) []string {
+func constructCheckDefs(tableDef *plan.TableDef, legacySchemaHash bool) []string {
 	if tableDef == nil || tableDef.TableType == catalog.SystemExternalRel {
 		return nil
 	}
@@ -1005,14 +1134,11 @@ func constructCheckDefs(tableDef *plan.TableDef) []string {
 		if check == nil || check.OriginSql == "" {
 			continue
 		}
-		checks = append(
-			checks,
-			fmt.Sprintf(
-				"CONSTRAINT `%s` CHECK (%s)",
-				formatStr(check.Name),
-				check.OriginSql,
-			),
-		)
+		name := sqlquote.Ident(check.Name)
+		if legacySchemaHash {
+			name = "`" + formatStr(check.Name) + "`"
+		}
+		checks = append(checks, fmt.Sprintf("CONSTRAINT %s CHECK (%s)", name, check.OriginSql))
 	}
 	if len(checks) == 0 {
 		return extractTopLevelCheckDefs(tableDef)
@@ -1222,13 +1348,14 @@ func skipBlockComment(s string, start int) int {
 
 // ColumnCharsetClause returns the explicit charset clause with its leading space.
 func ColumnCharsetClause(typ *plan.Type) string {
+	var name string
 	if isEnumOrSetPlanType(typ) {
-		if name := types.EnumCollationName(typ.EnumCollation); name != "" {
-			return " CHARACTER SET utf8mb4 COLLATE " + name
-		}
+		name = types.EnumCollationName(typ.EnumCollation)
+	} else if hasExplicitUTF8MB4Bin(typ) {
+		name = "utf8mb4_bin"
 	}
-	if hasExplicitUTF8MB4Bin(typ) {
-		return " CHARACTER SET utf8mb4 COLLATE utf8mb4_bin"
+	if name != "" {
+		return " CHARACTER SET utf8mb4 COLLATE " + name
 	}
 	return ""
 }
@@ -1749,8 +1876,8 @@ func formatDefaultExpr(expr string) string {
 }
 
 // Catalog origins use ordinary backslash escaping regardless of the reader's
-// mode. Reformat the scalar AST without evaluating or rebinding its default.
-func formatDefaultWithoutBackslashEscapes(origin string) (string, error) {
+// mode. Reformat the scalar AST without evaluating or rebinding it.
+func formatExprWithoutBackslashEscapes(origin string, opts ...tree.FmtCtxOption) (string, error) {
 	stmt, err := mysql.ParseOne(context.Background(), "select "+origin, 1)
 	if err != nil {
 		return "", err
@@ -1778,7 +1905,8 @@ func formatDefaultWithoutBackslashEscapes(origin string) (string, error) {
 	if !ok || name.ObjectName != "" {
 		return "", moerr.NewInternalErrorNoCtx("invalid stored default expression")
 	}
-	return tree.StringWithOpts(clause.Exprs[0].Expr, dialect.MYSQL, tree.WithSingleQuoteString(), tree.WithNoBackslashEscape()), nil
+	opts = append(opts, tree.WithSingleQuoteString(), tree.WithNoBackslashEscape())
+	return tree.StringWithOpts(clause.Exprs[0].Expr, dialect.MYSQL, opts...), nil
 }
 
 func getTimeStampByTsHint(ctx CompilerContext, AtTsExpr *tree.AtTimeStamp) (snapshot *plan.Snapshot, err error) {

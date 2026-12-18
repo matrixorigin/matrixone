@@ -239,34 +239,24 @@ func (cwft *TxnComputationWrapper) getColumnsWithResultColumns(ctx context.Conte
 	return columns, cols, err
 }
 
-func (cwft *TxnComputationWrapper) GetColumns(ctx context.Context) ([]interface{}, error) {
-	cols := plan2.GetResultColumnsFromPlan(cwft.plan)
-	switch cwft.GetAst().(type) {
-	case *tree.ShowColumns:
-		if len(cols) == 7 {
-			cols = []*plan2.ColDef{
-				{Typ: plan2.Type{Id: int32(types.T_char)}, Name: "Field"},
-				{Typ: plan2.Type{Id: int32(types.T_char)}, Name: "Type"},
-				{Typ: plan2.Type{Id: int32(types.T_char)}, Name: "Null"},
-				{Typ: plan2.Type{Id: int32(types.T_char)}, Name: "Key"},
-				{Typ: plan2.Type{Id: int32(types.T_char)}, Name: "Default"},
-				{Typ: plan2.Type{Id: int32(types.T_char)}, Name: "Extra"},
-				{Typ: plan2.Type{Id: int32(types.T_char)}, Name: "Comment"},
-			}
-		} else {
-			cols = []*plan2.ColDef{
-				{Typ: plan2.Type{Id: int32(types.T_char)}, Name: "Field"},
-				{Typ: plan2.Type{Id: int32(types.T_char)}, Name: "Type"},
-				{Typ: plan2.Type{Id: int32(types.T_char)}, Name: "Collation"},
-				{Typ: plan2.Type{Id: int32(types.T_char)}, Name: "Null"},
-				{Typ: plan2.Type{Id: int32(types.T_char)}, Name: "Key"},
-				{Typ: plan2.Type{Id: int32(types.T_char)}, Name: "Default"},
-				{Typ: plan2.Type{Id: int32(types.T_char)}, Name: "Extra"},
-				{Typ: plan2.Type{Id: int32(types.T_char)}, Name: "Privileges"},
-				{Typ: plan2.Type{Id: int32(types.T_char)}, Name: "Comment"},
-			}
-		}
+func statementResultColumns(stmt tree.Statement, p *plan.Plan) []*plan2.ColDef {
+	cols := plan2.GetResultColumnsFromPlan(p)
+	if _, ok := stmt.(*tree.ShowColumns); !ok {
+		return cols
 	}
+	names := []string{"Field", "Type", "Null", "Key", "Default", "Extra", "Comment"}
+	if len(cols) != len(names) {
+		names = []string{"Field", "Type", "Collation", "Null", "Key", "Default", "Extra", "Privileges", "Comment"}
+	}
+	cols = make([]*plan2.ColDef, len(names))
+	for i, name := range names {
+		cols[i] = &plan2.ColDef{Typ: plan2.Type{Id: int32(types.T_char)}, Name: name}
+	}
+	return cols
+}
+
+func (cwft *TxnComputationWrapper) GetColumns(ctx context.Context) ([]interface{}, error) {
+	cols := statementResultColumns(cwft.GetAst(), cwft.plan)
 	return columnsToMysqlColumns(ctx, cols, cwft.plan.GetQuery())
 }
 
@@ -767,12 +757,17 @@ func binaryProtocolPrepareParamKind(mysqlType defines.MysqlType) vector.PrepareP
 	case defines.MYSQL_TYPE_TINY, defines.MYSQL_TYPE_SHORT, defines.MYSQL_TYPE_INT24,
 		defines.MYSQL_TYPE_LONG, defines.MYSQL_TYPE_LONGLONG, defines.MYSQL_TYPE_YEAR, defines.MYSQL_TYPE_BIT:
 		return vector.PrepareParamInteger
+	case defines.MYSQL_TYPE_BLOB, defines.MYSQL_TYPE_TINY_BLOB,
+		defines.MYSQL_TYPE_MEDIUM_BLOB, defines.MYSQL_TYPE_LONG_BLOB:
+		return vector.PrepareParamBinaryString
 	case defines.MYSQL_TYPE_FLOAT:
 		return vector.PrepareParamFloat32
 	case defines.MYSQL_TYPE_DOUBLE:
 		return vector.PrepareParamFloat
 	case defines.MYSQL_TYPE_DECIMAL, defines.MYSQL_TYPE_NEWDECIMAL:
 		return vector.PrepareParamDecimal
+	case defines.MYSQL_TYPE_DATE, defines.MYSQL_TYPE_TIME, defines.MYSQL_TYPE_DATETIME, defines.MYSQL_TYPE_TIMESTAMP:
+		return vector.PrepareParamTemporal
 	default:
 		return vector.PrepareParamNone
 	}

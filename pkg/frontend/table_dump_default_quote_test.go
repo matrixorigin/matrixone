@@ -169,3 +169,38 @@ func TestTableDumpSetIdentity(t *testing.T) {
 	require.NoError(t, err)
 	require.NotEqual(t, emptyHash, uintHash, "a singleton empty SET is not a plain uint64")
 }
+
+func TestTableDumpCheckNameHashesPreserve429(t *testing.T) {
+	const origin = "`id` > 0"
+	for _, tc := range []struct {
+		name, legacySQL string
+		table           *plan.TableDef
+	}{
+		{
+			name: "structured",
+			legacySQL: "CREATE TABLE `__table_dump_target__` (\n  `id` int NOT NULL,\n" +
+				"  PRIMARY KEY (`id`),\n  CONSTRAINT `a''b` CHECK (" + origin + ")\n)",
+			table: &plan.TableDef{Name: "s", Cols: []*plan.ColDef{{
+				Name: "id", Typ: plan.Type{Id: int32(types.T_int32)}, Default: &plan.Default{}, Primary: true,
+			}}, Checks: []*plan.CheckDef{{Name: "a'b", OriginSql: origin}}},
+		},
+		{
+			name:      "fallback table check",
+			legacySQL: "create table __table_dump_target__ (id int, constraint a'b check (id > 0) enforced)",
+			table: &plan.TableDef{Createsql: "CREATE TABLE s(id INT, CONSTRAINT `a'b` CHECK(id>0))",
+				Cols: []*plan.ColDef{{Name: "id"}}},
+		},
+		{
+			name:      "fallback inline check",
+			legacySQL: "create table __table_dump_target__ (id int constraint a'b check (id > 0) enforced)",
+			table: &plan.TableDef{Createsql: "CREATE TABLE s(id INT CONSTRAINT `a'b` CHECK(id>0))",
+				Cols: []*plan.ColDef{{Name: "id"}}},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := tableSchemaHash(tc.table)
+			require.NoError(t, err)
+			require.Equal(t, fmt.Sprintf("%x", sha256.Sum256([]byte(tc.legacySQL))), got)
+		})
+	}
+}

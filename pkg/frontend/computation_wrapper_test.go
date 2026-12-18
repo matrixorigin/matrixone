@@ -74,6 +74,9 @@ func TestShowResultMetadata(t *testing.T) {
 		cw := build(tc.sql)
 		cols, err := cw.GetColumns(ctx)
 		require.NoError(t, err)
+		for _, col := range cols {
+			require.Equal(t, defines.MYSQL_TYPE_STRING, col.(*MysqlColumn).ColumnType())
+		}
 		defs := getPreparedResultColumnsFor(cw.stmt, cw.plan, false)
 		prepared, err := columnsToMysqlColumns(ctx, defs, cw.plan.GetQuery())
 		require.NoError(t, err)
@@ -365,6 +368,11 @@ func TestBinaryProtocolPrepareParamKind(t *testing.T) {
 		{defines.MYSQL_TYPE_DOUBLE, vector.PrepareParamFloat},
 		{defines.MYSQL_TYPE_DECIMAL, vector.PrepareParamDecimal},
 		{defines.MYSQL_TYPE_NEWDECIMAL, vector.PrepareParamDecimal},
+		{defines.MYSQL_TYPE_BLOB, vector.PrepareParamBinaryString},
+		{defines.MYSQL_TYPE_TINY_BLOB, vector.PrepareParamBinaryString},
+		{defines.MYSQL_TYPE_MEDIUM_BLOB, vector.PrepareParamBinaryString},
+		{defines.MYSQL_TYPE_LONG_BLOB, vector.PrepareParamBinaryString},
+		{defines.MYSQL_TYPE_TEXT, vector.PrepareParamNone},
 		{defines.MYSQL_TYPE_VAR_STRING, vector.PrepareParamNone},
 	} {
 		require.Equal(t, test.want, binaryProtocolPrepareParamKind(test.mysqlType), "type %v", test.mysqlType)
