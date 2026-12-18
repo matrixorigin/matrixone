@@ -181,35 +181,7 @@ func (builder *QueryBuilder) copyScanForIndexPrefilter(ctx *BindContext, scan *N
 }
 
 func isRuntimeConstExpr(expr *plan.Expr) bool {
-	switch exprImpl := expr.Expr.(type) {
-	case *plan.Expr_Lit, *plan.Expr_P, *plan.Expr_V, *plan.Expr_Vec, *plan.Expr_T:
-		return true
-
-	case *plan.Expr_F:
-		f, exists := function.GetFunctionByIdWithoutError(exprImpl.F.Func.GetObj())
-		if !exists || f.CannotFold() {
-			return false
-		}
-		for _, subExpr := range exprImpl.F.Args {
-			if !isRuntimeConstExpr(subExpr) {
-				return false
-			}
-		}
-
-		return true
-
-	case *plan.Expr_List:
-		for _, subExpr := range exprImpl.List.List {
-			if !isRuntimeConstExpr(subExpr) {
-				return false
-			}
-		}
-
-		return true
-
-	default:
-		return false
-	}
+	return function.IsRuntimeConstant(expr)
 }
 
 func checkSpatialIndexFilter(expr *plan.Expr) *plan.ColRef {

@@ -4651,6 +4651,13 @@ func bindFuncExprImplByPlanExpr(ctx context.Context, name string, args []*Expr, 
 		if err == nil && legacyTemporal && function.IsFullPrecisionTemporalComparison(fGet.GetEncodedOverloadID()) {
 			fGet, err = function.GetFunctionByNameWithOverload(ctx, name, argsType, 0)
 		}
+		if err == nil {
+			if legacyPeriod, _ := ctx.Value(legacyPeriodBindingKey{}).(bool); legacyPeriod {
+				if legacyIdx, ok := function.LegacyPeriodOverloadIndex(fGet.GetEncodedOverloadID()); ok {
+					fGet, err = function.GetFunctionByNameWithOverload(ctx, name, argsType, legacyIdx)
+				}
+			}
+		}
 	}
 	var exactConditionalCasts []types.Type
 	if err != nil || fGet.GetReturnType().Oid == types.T_float64 {

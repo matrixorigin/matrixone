@@ -343,6 +343,9 @@ func (cwft *TxnComputationWrapper) Compile(any any, fill func(*batch.Batch, *per
 	_, isTextProtExecute := cwft.stmt.(*tree.Execute)
 	isPreparedExecution := isTextProtExecute || execCtx.input.isBinaryProtExecute
 	if !isPreparedExecution {
+		if err = checkTransactionPlan(execCtx.reqCtx, cwft.ses, execCtx, cwft.stmt, cwft.plan); err != nil {
+			return nil, err
+		}
 		if err = startMaxExecutionForPlan(execCtx, cwft.plan); err != nil {
 			return nil, err
 		}
@@ -1055,6 +1058,14 @@ func initExecuteStmtParamWithResolverInSession(
 		prepareStmt.compile = nil
 	}
 
+	if _, describing := execCtx.stmt.(*tree.ExplainStmt); !describing {
+		if err := guardReadOnlyCommand(reqCtx, executionSes, prepareStmt.PrepareStmt); err != nil {
+			return nil, nil, nil, "", false, err
+		}
+		if err := checkTransactionPlan(reqCtx, executionSes, execCtx, prepareStmt.PrepareStmt, preparePlan.Plan); err != nil {
+			return nil, nil, nil, "", false, err
+		}
+	}
 	if finishBinding != nil {
 		finishBinding(nil)
 		finishBinding = nil
@@ -1540,6 +1551,9 @@ func buildPlanForCompileRetry(
 	retryPlan, err := buildPlanWithPrepareOptions(
 		ctx, ses, compilerContext, stmt, forcePrepare || prepared != nil, forcePrepare)
 	if err != nil {
+		return nil, err
+	}
+	if err := checkTransactionPlan(ctx, ses, nil, stmt, retryPlan); err != nil {
 		return nil, err
 	}
 	if process.StatementTimeoutFromContext(ctx) == process.StatementTimeoutExecution && !compile.IsReadOnlySelectPlan(retryPlan) {
