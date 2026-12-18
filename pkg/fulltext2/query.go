@@ -22,7 +22,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/bytejson"
 	"github.com/matrixorigin/matrixone/pkg/fulltext"
-	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/monlp/tokenizer"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 )
@@ -88,7 +87,7 @@ func normalizeParser(p string) string {
 // ngram-3 index) matches via a word* prefix rather than an empty exact-term lookup.
 func hasCJK(s string) bool {
 	for _, r := range s {
-		if r > 0x7FF && !tokenizer.IsNgramSeparator(r) {
+		if !tokenizer.IsNgramLatin(r) && !tokenizer.IsNgramSeparator(r) {
 			return true
 		}
 	}
@@ -451,7 +450,7 @@ func phraseSlots(pattern, parser string) ([]phraseSlot, error) {
 // chars. A CJK run is covered by EXACT full trigrams at char step ngramSize PLUS a final
 // trigram that ends at the run's end (the last trigram is shifted back to cover the tail),
 // so byte-position adjacency alone pins the whole run — the overlapping/adjacent trigrams
-// uniquely determine the substring. Latin runs become whole (lowercased) word slots. Only
+// uniquely determine the substring. Latin runs become normalized, byte-capped word slots. Only
 // a CJK run SHORTER than ngramSize (1-2 chars, e.g. a bare 2-char term) has no trigram and
 // falls back to a single prefix (star) slot, handled presence-only at match time.
 func ngramPhraseSlots(pattern string) []phraseSlot {
@@ -480,7 +479,9 @@ func ngramPhraseSlots(pattern string) []phraseSlot {
 			for j < n && !tokenizer.IsNgramSeparator(runes[j]) && tokenizer.IsNgramLatin(runes[j]) {
 				j++
 			}
-			slots = append(slots, phraseSlot{term: sqlcompat.ToLower(string(runes[i:j])), off: bpos[i]})
+			// Use the writer's normalization for NL, quoted BOOLEAN, and BM25.
+			term := string(tokenizer.NormalizeLatinToken([]byte(string(runes[i:j]))))
+			slots = append(slots, phraseSlot{term: term, off: bpos[i]})
 			i = j
 			continue
 		}
@@ -573,6 +574,21 @@ func buildBooleanQuery(query, parser string) (BoolQuery, error) {
 	return q, nil
 }
 
+// phraseClause builds a positional-phrase clause for text under parser. It is shared by every
+// operand that decomposes into byte-offset phrase slots: a bare CJK operand, an explicit "quoted"
+// phrase, a starred CJK operand (#29274), and a multi-token default operand. ok is false when the
+// operand has no phrasable slot.
+func phraseClause(text, parser string, w float32) (clause, bool, error) {
+	slots, err := phraseSlots(text, parser)
+	if err != nil {
+		return clause{}, false, err
+	}
+	if len(slots) == 0 {
+		return clause{}, false, nil
+	}
+	return clause{kind: clausePhrase, phrase: slots, weight: w}, true, nil
+}
+
 // rawToClauseParser is the parser-aware form of rawToClause (boolean.go): a bare
 // CJK operand under ngram/json becomes an exact positional phrase (byte-offset
 // slots); quoted phrases, prefixes, groups and gojieba/Latin operands behave as
@@ -617,14 +633,7 @@ func rawToClauseParser(rc rawClause, parser string) (clause, bool, error) {
 	// That was a workaround for the old token-index phrase matcher; byte positions make
 	// the phrase robust, so it is no longer needed.)
 	if parser != ParserGojieba && !rc.quoted && !rc.star && hasCJK(rc.text) {
-		slots, err := phraseSlots(rc.text, parser)
-		if err != nil {
-			return clause{}, false, err
-		}
-		if len(slots) == 0 {
-			return clause{}, false, nil
-		}
-		return clause{kind: clausePhrase, phrase: slots, weight: w}, true, nil
+		return phraseClause(rc.text, parser, w)
 	}
 
 	tok, err := queryTokenizer(parser)
@@ -642,26 +651,31 @@ func rawToClauseParser(rc rawClause, parser string) (clause, bool, error) {
 	case rc.quoted:
 		// Explicit "phrase": positional (byte-offset) slots — deduped/prefixed the same
 		// way NL is, so a CJK phrase matches by byte offset, not fragile token adjacency.
-		slots, serr := phraseSlots(rc.text, parser)
-		if serr != nil {
-			return clause{}, false, serr
-		}
-		if len(slots) == 0 {
-			return clause{}, false, nil
-		}
-		return clause{kind: clausePhrase, phrase: slots, weight: w}, true, nil
+		return phraseClause(rc.text, parser, w)
 	case rc.star:
+		// Match the whole CJK stem positionally. Matching only its first token
+		// lets 苹果香蕉* also select 苹果香瓜 (#29274).
+		if hasCJK(rc.text) && (parser != ParserGojieba || len(terms) > 1) {
+			c, ok, err := phraseClause(rc.text, parser, w)
+			if !ok || err != nil {
+				return c, ok, err
+			}
+			// Keep position-free prefix evaluation for a single slot.
+			if len(c.phrase) == 1 {
+				return clause{kind: clausePrefix, terms: terms[:1], weight: w}, true, nil
+			}
+			// Jieba's final word and an ngram Latin tail may be partial tokens.
+			// Check the original rune class because lowercasing can change it.
+			lastRune, _ := utf8.DecodeLastRuneInString(strings.TrimRightFunc(rc.text, tokenizer.IsNgramSeparator))
+			if parser == ParserGojieba || tokenizer.IsNgramLatin(lastRune) {
+				c.phrase[len(c.phrase)-1].star = true
+			}
+			return c, true, nil
+		}
 		return clause{kind: clausePrefix, terms: terms[:1], weight: w}, true, nil
 	case len(terms) == 1:
 		return clause{kind: clauseTerm, terms: terms, weight: w}, true, nil
 	default:
-		slots, serr := phraseSlots(rc.text, parser)
-		if serr != nil {
-			return clause{}, false, serr
-		}
-		if len(slots) == 0 {
-			return clause{}, false, nil
-		}
-		return clause{kind: clausePhrase, phrase: slots, weight: w}, true, nil
+		return phraseClause(rc.text, parser, w)
 	}
 }

@@ -601,4 +601,26 @@ from
     order by index_name, seq_in_index;
 drop table t13;
 
+create table t_visibility (id int primary key, v int, index ix(v) invisible);
+show index from t_visibility where Key_name = 'ix';
+select is_visible from information_schema.statistics where table_schema = 'db6' and table_name = 't_visibility' and index_name = 'ix';
+show create table t_visibility;
+create table t_visibility_copy like t_visibility;
+select is_visible from information_schema.statistics where table_schema = 'db6' and table_name = 't_visibility_copy' and index_name = 'ix';
+drop table t_visibility_copy;
+alter table t_visibility alter index ix visible;
+show index from t_visibility where Key_name = 'ix';
+select is_visible from information_schema.statistics where table_schema = 'db6' and table_name = 't_visibility' and index_name = 'ix';
+show create table t_visibility;
+create table t_visibility_copy like t_visibility;
+select is_visible from information_schema.statistics where table_schema = 'db6' and table_name = 't_visibility_copy' and index_name = 'ix';
+drop table t_visibility_copy;
+alter table t_visibility alter index ix invisible;
+show index from t_visibility where Key_name = 'ix';
+select is_visible from information_schema.statistics where table_schema = 'db6' and table_name = 't_visibility' and index_name = 'ix';
+truncate table t_visibility;
+show index from t_visibility where Key_name = 'ix';
+select is_visible from information_schema.statistics where table_schema = 'db6' and table_name = 't_visibility' and index_name = 'ix';
+drop table t_visibility;
+
 drop database db6;

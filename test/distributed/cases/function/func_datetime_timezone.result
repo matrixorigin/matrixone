@@ -47,6 +47,30 @@ select cast('2026-08-10 12:00:00.123456' as datetime(6))
 between cast('2026-08-10 12:00:00.123456' as timestamp(3))
 and cast('2026-08-10 12:00:00.123100' as timestamp(6)) as between_scale_result;
 between_scale_result
+0
+create table temporal_cross_type_regression.ranges_t(d datetime(6));
+insert into temporal_cross_type_regression.ranges_t values ('2024-01-02 03:04:05.123456');
+select d between cast('2024-01-02 03:04:04' as timestamp)
+and cast('2024-01-02 03:04:05' as timestamp) as inside_range,
+d not between cast('2024-01-02 03:04:04' as timestamp)
+and cast('2024-01-02 03:04:05' as timestamp) as outside_range
+from temporal_cross_type_regression.ranges_t;
+inside_range    outside_range
+0    1
+select mo_ctl('dn', 'flush', 'temporal_cross_type_regression.ranges_t');
+mo_ctl(dn, flush, temporal_cross_type_regression.ranges_t)
+{\n  "method": "Flush",\n  "result": [\n    {\n      "returnStr": "OK"\n    }\n  ]\n}\n
+select count(*) as persisted_inside_range
+from temporal_cross_type_regression.ranges_t
+where d between cast('2024-01-02 03:04:04' as timestamp)
+and cast('2024-01-02 03:04:05' as timestamp);
+persisted_inside_range
+0
+select count(*) as persisted_outside_range
+from temporal_cross_type_regression.ranges_t
+where d not between cast('2024-01-02 03:04:04' as timestamp)
+and cast('2024-01-02 03:04:05' as timestamp);
+persisted_outside_range
 1
 set optimizer_hints = '';
 set time_zone = '+00:00';

@@ -23,6 +23,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
@@ -45,20 +46,23 @@ const (
 )
 
 type storage struct {
-	sid  string
-	exec executor.SQLExecutor
-	eng  engine.Engine
+	sid               string
+	exec              executor.SQLExecutor
+	eng               engine.Engine
+	validateGenerated func(context.Context, *plan.TableDef, *tree.CreateTable) error
 }
 
 func NewStorage(
 	sid string,
 	exec executor.SQLExecutor,
 	eng engine.Engine,
+	validateGenerated func(context.Context, *plan.TableDef, *tree.CreateTable) error,
 ) PartitionStorage {
 	s := &storage{
-		sid:  sid,
-		exec: exec,
-		eng:  eng,
+		sid:               sid,
+		exec:              exec,
+		eng:               eng,
+		validateGenerated: validateGenerated,
 	}
 	return s
 }
@@ -253,7 +257,7 @@ func (s *storage) Create(
 		return err
 	}
 
-	if err := inheritPartitionColumns(ctx, stmt, def); err != nil {
+	if err := s.inheritPartitionColumns(ctx, stmt, def); err != nil {
 		return err
 	}
 
@@ -329,7 +333,7 @@ func (s *storage) Redefine(
 			}
 			def := source.GetTableDef(ctx)
 			replacement := executor.StatementOption{}.WithReplacementTable(source.GetTableIdentity())
-			stmt, err := parsePartitionCreate(ctx, def)
+			stmt, err := s.replayPartitionCreate(ctx, def, txn)
 			if err != nil {
 				return err
 			}
@@ -348,6 +352,7 @@ func (s *storage) Redefine(
 				dialect.MYSQL,
 				tree.WithQuoteIdentifier(),
 				tree.WithSingleQuoteString(),
+				tree.WithReplayableComparisonOps(),
 			)
 
 			stmt.PartitionOption = originalPartitionOption
@@ -356,24 +361,17 @@ func (s *storage) Redefine(
 			txn.Use(def.DbName)
 			rs, err := txn.Exec(
 				sql,
-				replacement.WithInheritedEnumSetTypes(stmt.InheritedEnumSetTypes).
-					WithInheritedDefaults(stmt.InheritedDefaults).
-					WithInheritedGenerated(stmt.InheritedGenerated),
+				partitionCreateOptions(stmt, replacement),
 			)
 			if err != nil {
 				return err
 			}
 			rs.Close()
 
-			// 2. select data into new temporary table
-			sql = fmt.Sprintf("insert into `%s` select * from `%s`",
-				tmp,
-				def.Name,
-			)
-			rs, err = txn.Exec(
-				sql,
-				executor.StatementOption{},
-			)
+			// Repartitioning preserves every existing materialized value. Generated
+			// expressions can depend on the original writer's session time zone.
+			sql, copyOpts := repartitionCopyStatement(def, tmp)
+			rs, err = txn.Exec(sql, copyOpts)
 			if err != nil {
 				return err
 			}
@@ -513,7 +511,7 @@ func (s *storage) AddPartitions(
 	return s.exec.ExecTxn(
 		ctx,
 		func(txn executor.TxnExecutor) error {
-			stmt, err := parsePartitionCreate(ctx, def)
+			stmt, err := s.replayPartitionCreate(ctx, def, txn)
 			if err != nil {
 				return err
 			}
@@ -828,13 +826,10 @@ func (s *storage) createPartitionTable(
 		)
 		res, err := txn.Exec(
 			sql,
-			executor.StatementOption{}.
+			partitionCreateOptions(stmt, executor.StatementOption{}.
 				WithDisableLock().
 				WithIgnoreForeignKey().
-				WithIgnorePublish().
-				WithInheritedEnumSetTypes(stmt.InheritedEnumSetTypes).
-				WithInheritedDefaults(stmt.InheritedDefaults).
-				WithInheritedGenerated(stmt.InheritedGenerated),
+				WithIgnorePublish()),
 		)
 		if err != nil {
 			return err
@@ -994,15 +989,279 @@ func (s *storage) updatePartitionCount(
 	return nil
 }
 
-// Rebuilds start from the catalog SQL for constraints and partition options.
-// The typed catalog owns the member boundaries for existing ENUM/SET columns.
-func parsePartitionCreate(ctx context.Context, def *plan.TableDef) (*tree.CreateTable, error) {
+func repartitionCopyStatement(def *plan.TableDef, target string) (string, executor.StatementOption) {
+	names := make([]string, 0, len(def.Cols))
+	var autoCols []string
+	for _, col := range def.Cols {
+		if col.Hidden {
+			continue
+		}
+		names = append(names, sqlquote.Ident(col.GetOriginCaseName()))
+		if col.Typ.AutoIncr {
+			autoCols = append(autoCols, col.Name)
+		}
+	}
+	slices.Sort(autoCols)
+	opts := executor.StatementOption{}.WithRepartitionCopy(def.DbName, def.Name, target, autoCols)
+	columns := strings.Join(names, ", ")
+	return fmt.Sprintf("insert into %s (%s) select %s from %s",
+		sqlquote.Ident(target), columns, columns, sqlquote.Ident(def.Name)), opts
+}
+
+func partitionCreateOptions(stmt *tree.CreateTable, opts executor.StatementOption) executor.StatementOption {
+	return opts.WithInheritedTableDefault(stmt.InheritedTableDefault).
+		WithInheritedEnumSetTypes(stmt.InheritedEnumSetTypes).
+		WithInheritedDefaults(stmt.InheritedDefaults).
+		WithInheritedChecks(stmt.InheritedChecks).
+		WithInheritedGenerated(stmt.InheritedGenerated)
+}
+
+func (s *storage) replayPartitionCreate(ctx context.Context, def *plan.TableDef, txn executor.TxnExecutor) (*tree.CreateTable, error) {
+	stmt, err := s.parsePartitionCreate(ctx, def)
+	if err != nil {
+		return nil, err
+	}
+	var invisible []string
+	if len(def.Indexes) > 0 {
+		invisible, err = executor.ReadInvisibleIndexNames(def.TblId, "", func(sql string) (executor.Result, error) {
+			return txn.Exec(sql, executor.StatementOption{}.WithDisableLog())
+		})
+		if err != nil {
+			stmt.Free()
+			return nil, err
+		}
+	}
+
+	indexes, err := reconstructPartitionIndexes(ctx, def, invisible)
+	if err != nil {
+		stmt.Free()
+		return nil, err
+	}
+	// The parsed SQL owns column declarations and partition options. Indexes
+	// can be stale even when the live table has no indexes left.
+	stmt.Defs = slices.DeleteFunc(stmt.Defs, func(def tree.TableDef) bool {
+		switch node := def.(type) {
+		case *tree.Index, *tree.UniqueIndex, *tree.FullTextIndex:
+			node.(interface{ Free() }).Free()
+			return true
+		case *tree.ColumnTableDef:
+			node.Attributes = slices.DeleteFunc(node.Attributes, func(attr tree.ColumnAttribute) bool {
+				switch unique := attr.(type) {
+				case *tree.AttributeUnique, *tree.AttributeUniqueKey:
+					unique.(interface{ Free() }).Free()
+					return true
+				default:
+					return false
+				}
+			})
+		}
+		return false
+	})
+	stmt.Defs = append(stmt.Defs, indexes...)
+	return stmt, nil
+}
+
+// reconstructPartitionIndexes renders logical index declarations from the live
+// catalog. The saved CREATE can predate ALTER or CREATE/DROP INDEX.
+func reconstructPartitionIndexes(ctx context.Context, table *plan.TableDef, invisible []string) ([]tree.TableDef, error) {
+	if len(table.Indexes) == 0 {
+		return nil, nil
+	}
+	columns := make(map[string]string, len(table.Cols))
+	for _, col := range table.Cols {
+		if !col.Hidden && col.Name != catalog.Row_ID {
+			columns[col.Name] = col.GetOriginCaseName()
+		}
+	}
+	logical := make(map[string]*plan.IndexDef)
+	roles := make(map[string]map[string]bool)
+	var ddl strings.Builder
+	for _, index := range table.Indexes {
+		name := index.GetIndexName()
+		fail := func() error {
+			return moerr.NewInvalidInputf(ctx, "cannot reconstruct partition index '%s' from catalog metadata", name)
+		}
+		algo := catalog.ToLower(index.GetIndexAlgo())
+		fullText := catalog.IsFullTextIndexAlgo(algo) || catalog.IsFullText2IndexAlgo(algo)
+		regular := catalog.IsRegularIndexAlgo(algo)
+		multiTable := index.GetIndexAlgoTableType() != ""
+		if name == "" || (index.Unique && algo != "") || (regular && multiTable) {
+			return nil, fail()
+		}
+		key := sqlcompat.ToLower(name)
+		if prior := logical[key]; prior != nil {
+			if !multiTable || roles[key] == nil || roles[key][index.IndexAlgoTableType] ||
+				name != prior.IndexName || index.IndexAlgo != prior.IndexAlgo ||
+				index.IndexAlgoParams != prior.IndexAlgoParams || index.Comment != prior.Comment ||
+				!slices.Equal(index.Parts, prior.Parts) || !slices.Equal(index.IncludedColumns, prior.IncludedColumns) {
+				return nil, fail()
+			}
+			roles[key][index.IndexAlgoTableType] = true
+			continue
+		}
+
+		parts := index.Parts
+		if n := len(parts); n > 0 && catalog.IsAlias(parts[n-1]) &&
+			!index.Unique && regular && table.Pkey.GetPkeyColName() != "" &&
+			parts[n-1] == catalog.CreateAlias(table.Pkey.GetPkeyColName()) {
+			parts = parts[:n-1]
+		}
+		if len(parts) == 0 {
+			return nil, fail()
+		}
+		for _, part := range parts {
+			if catalog.IsAlias(part) || columns[part] == "" {
+				return nil, fail()
+			}
+		}
+		lengths, err := catalog.IndexPrefixLengthsFromParamsWithError(index.IndexAlgoParams)
+		if err != nil {
+			return nil, err
+		}
+		for part := range lengths {
+			if !slices.Contains(parts, part) || (!regular && !catalog.IsMasterIndexAlgo(algo)) {
+				return nil, fail()
+			}
+		}
+		var params map[string]string
+		var options string
+		if index.IndexAlgoParams != "" {
+			params, err = catalog.IndexParamsStringToMap(index.IndexAlgoParams)
+			if err != nil {
+				return nil, err
+			}
+			options, err = catalog.IndexParamsToStringList(index.IndexAlgoParams)
+			if err != nil {
+				return nil, err
+			}
+		}
+		order := params[catalog.IndexAlgoParamKeyPartOrder]
+		if order != "" && (len(order) != len(parts) || strings.Trim(order, "AD") != "" ||
+			!regular || catalog.IsRTreeIndexAlgo(algo)) {
+			return nil, fail()
+		}
+		parser := params["parser"]
+		if parser != "" && !fullText {
+			return nil, fail()
+		}
+		included := index.IncludedColumns
+		if len(included) == 0 {
+			included, err = catalog.ParseIncludeColumnsValue(params[catalog.IncludedColumns])
+			if err != nil {
+				return nil, err
+			}
+		}
+		for _, part := range included {
+			if columns[part] == "" {
+				return nil, fail()
+			}
+		}
+		for param, value := range params {
+			switch param {
+			case catalog.IndexAlgoParamPrefixLengths, catalog.IndexAlgoParamPrefixLengthsV2, catalog.IndexAlgoParamKeyPartOrder,
+				"parser", catalog.IncludedColumns:
+				continue
+			case catalog.Async, catalog.AutoUpdate, catalog.IndexAlgoParamPositionFree:
+				if value == "false" {
+					continue
+				}
+			}
+			// Reject options the catalog formatter would silently omit.
+			single, err := catalog.IndexParamsMapToJsonString(map[string]string{param: value})
+			if err != nil {
+				return nil, err
+			}
+			sql, err := catalog.IndexParamsToStringList(single)
+			if err != nil {
+				return nil, err
+			}
+			if sql == "" || regular {
+				return nil, fail()
+			}
+		}
+
+		logical[key] = index
+		if multiTable {
+			roles[key] = map[string]bool{index.IndexAlgoTableType: true}
+		}
+		if ddl.Len() != 0 {
+			ddl.WriteString(", ")
+		}
+		switch {
+		case index.Unique:
+			ddl.WriteString("unique key ")
+		case fullText:
+			ddl.WriteString(algo + " ")
+		default:
+			ddl.WriteString("index ")
+		}
+		ddl.WriteString(sqlquote.Ident(name))
+		if !fullText && algo != "" {
+			ddl.WriteString(" using " + algo)
+		}
+		ddl.WriteString(" (")
+		for i, part := range parts {
+			if i != 0 {
+				ddl.WriteString(", ")
+			}
+			ddl.WriteString(sqlquote.Ident(columns[part]))
+			if length := lengths[part]; length > 0 {
+				fmt.Fprintf(&ddl, "(%d)", length)
+			}
+			if i < len(order) && order[i] == 'D' {
+				ddl.WriteString(" desc")
+			}
+		}
+		ddl.WriteByte(')')
+		if len(included) > 0 {
+			ddl.WriteString(" include (")
+			for i, part := range included {
+				if i != 0 {
+					ddl.WriteString(", ")
+				}
+				ddl.WriteString(sqlquote.Ident(columns[part]))
+			}
+			ddl.WriteByte(')')
+		}
+		if parser != "" {
+			ddl.WriteString(" with parser " + sqlquote.Ident(parser))
+		}
+		ddl.WriteString(options)
+		if index.Comment != "" {
+			ddl.WriteString(" comment " + sqlquote.String(index.Comment))
+		}
+		if slices.ContainsFunc(invisible, func(other string) bool { return sqlcompat.EqualFold(name, other) }) {
+			ddl.WriteString(" invisible")
+		} else {
+			ddl.WriteString(" visible")
+		}
+	}
+	parsed, err := parsers.ParseOne(ctx, dialect.MYSQL, "create table replay_indexes ("+ddl.String()+")", 1)
+	if err != nil {
+		return nil, err
+	}
+	stmt := parsed.(*tree.CreateTable)
+	if len(stmt.Defs) != len(logical) {
+		stmt.Free()
+		return nil, moerr.NewInvalidInput(ctx, "cannot reconstruct partition index declarations from catalog metadata")
+	}
+	defs := stmt.Defs
+	stmt.Defs = nil
+	stmt.Free()
+	return defs, nil
+}
+
+// Rebuilds start from the catalog SQL for partition options. Structured
+// metadata owns CHECK expressions and the member boundaries of ENUM/SET.
+func (s *storage) parsePartitionCreate(ctx context.Context, def *plan.TableDef) (*tree.CreateTable, error) {
 	parsed, err := parsers.ParseOne(ctx, dialect.MYSQL, def.Createsql, 1)
+	var generatedSkeleton bool
 	if err != nil && slices.ContainsFunc(def.Cols, func(col *plan.ColDef) bool {
 		return col.GetGeneratedCol().GetExpr() != nil
 	}) {
 		if skeleton := partitionCreateGeneratedSkeleton(def.Createsql); skeleton != "" {
 			parsed, err = parsers.ParseOne(ctx, dialect.MYSQL, skeleton, 1)
+			generatedSkeleton = err == nil
 		}
 	}
 	if err != nil {
@@ -1013,7 +1272,14 @@ func parsePartitionCreate(ctx context.Context, def *plan.TableDef) (*tree.Create
 		parsed.Free()
 		return nil, moerr.NewInternalError(ctx, "invalid partition table CREATE metadata")
 	}
-	if err := inheritPartitionColumns(ctx, stmt, def); err != nil {
+	if err := restorePartitionChecks(ctx, stmt, def.Checks); err != nil {
+		stmt.Free()
+		return nil, err
+	}
+	if generatedSkeleton {
+		stmt.InheritedGenerated = tree.InheritedGeneratedForReplay(def)
+	}
+	if err := s.inheritPartitionColumns(ctx, stmt, def); err != nil {
 		stmt.Free()
 		return nil, err
 	}
@@ -1056,10 +1322,68 @@ func partitionCreateGeneratedSkeleton(sql string) string {
 	}
 }
 
-func inheritPartitionColumns(ctx context.Context, stmt *tree.CreateTable, def *plan.TableDef) error {
-	stmt.InheritedDefaults = tree.InheritedDefaults(def)
-	stmt.InheritedGenerated = def.Cols
-	stmt.InheritedEnumSetTypes = tree.InheritedEnumSetTypes(def)
+// CREATE LIKE in older builds persisted a partition skeleton without the
+// checks it had already installed in the catalog. Render from the complete
+// structured list when present. SQL-only legacy tables keep their parsed CHECKs.
+func restorePartitionChecks(ctx context.Context, stmt *tree.CreateTable, checks []*plan.CheckDef) error {
+	if len(checks) == 0 {
+		return nil
+	}
+	var ddl strings.Builder
+	ddl.WriteString("create table t (id int")
+	for _, check := range checks {
+		if check == nil || check.OriginSql == "" {
+			return moerr.NewInternalError(ctx, "invalid partition table CHECK metadata")
+		}
+		fmt.Fprintf(&ddl, ", constraint %s check (%s)", sqlquote.Ident(check.Name), check.OriginSql)
+	}
+	ddl.WriteByte(')')
+	parsed, err := parsers.ParseOne(ctx, dialect.MYSQL, ddl.String(), 1)
+	if err != nil {
+		return err
+	}
+	replay := parsed.(*tree.CreateTable)
+	defer replay.Free()
+
+	stmt.Defs = slices.DeleteFunc(stmt.Defs, func(def tree.TableDef) bool {
+		switch d := def.(type) {
+		case *tree.CheckIndex:
+			d.Free()
+			return true
+		case *tree.ColumnTableDef:
+			d.Attributes = slices.DeleteFunc(d.Attributes, func(attr tree.ColumnAttribute) bool {
+				if check, ok := attr.(*tree.AttributeCheckConstraint); ok {
+					check.Free()
+					return true
+				}
+				return false
+			})
+		}
+		return false
+	})
+	stmt.Defs = append(stmt.Defs, replay.Defs[1:]...)
+	replay.Defs = replay.Defs[:1]
+	return nil
+}
+
+func (s *storage) inheritPartitionColumns(ctx context.Context, stmt *tree.CreateTable, def *plan.TableDef) error {
+	source := *def
+	placeholders := stmt.InheritedGenerated
+	if s.validateGenerated != nil {
+		if err := s.validateGenerated(ctx, &source, stmt); err != nil {
+			return err
+		}
+	}
+	stmt.InheritedTableDefault = tree.NewInheritedTableDefault(&source)
+	stmt.InheritedDefaults = tree.InheritedDefaults(&source)
+	stmt.InheritedChecks = tree.InheritedChecks(&source)
+	stmt.InheritedGenerated = tree.InheritedGenerated(&source)
+	for name, generated := range stmt.InheritedGenerated {
+		generated.RequireSameBinding = true
+		generated.AllowPlaceholder = placeholders[name].AllowPlaceholder
+		stmt.InheritedGenerated[name] = generated
+	}
+	stmt.InheritedEnumSetTypes = tree.InheritedEnumSetTypes(&source)
 	if len(stmt.InheritedEnumSetTypes) == 0 {
 		return nil
 	}
@@ -1110,6 +1434,7 @@ func getPartitionTableCreateSQL(
 		dialect.MYSQL,
 		tree.WithQuoteIdentifier(),
 		tree.WithSingleQuoteString(),
+		tree.WithReplayableComparisonOps(),
 	)
 }
 

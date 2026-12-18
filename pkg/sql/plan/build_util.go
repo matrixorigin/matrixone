@@ -18,9 +18,11 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 
+	"github.com/gogo/protobuf/proto"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
@@ -327,6 +329,11 @@ func GetTypeFromAst(ctx context.Context, typ tree.ResolvableTypeReference) (plan
 }
 
 func applyColumnAttributesToType(ctx context.Context, colType *plan.Type, attrs []tree.ColumnAttribute) error {
+	for _, attr := range attrs {
+		if visibility, ok := attr.(*tree.AttributeVisable); ok && !visibility.Is {
+			return moerr.NewNotSupported(ctx, "invisible columns")
+		}
+	}
 	if !isGeometryPlanType(colType) {
 		for _, attr := range attrs {
 			if _, ok := attr.(*tree.AttributeSRID); ok {
@@ -364,28 +371,26 @@ func hasExplicitUTF8MB4Bin(typ *plan.Type) bool {
 }
 
 func applyColumnCharset(typ *plan.Type, attrs []tree.ColumnAttribute) bool {
-	var explicit bool
+	var charset, collation string
 	for _, attr := range attrs {
 		switch a := attr.(type) {
 		case *tree.AttributeCharset:
-			if !strings.EqualFold(a.Charset, "utf8mb4") {
-				return false
-			}
-			explicit = true
+			charset = strings.ToLower(a.Charset)
 		case *tree.AttributeCollate:
-			if !strings.EqualFold(a.Collate, "utf8mb4_bin") {
-				return false
-			}
-			explicit = true
+			collation = strings.ToLower(a.Collate)
 		}
 	}
-	if explicit {
-		if !supportsColumnCharset(typ) {
-			return false
-		}
-		typ.Scale = types.UTF8MB4BinColumnScale
+	if charset == "" && collation == "" {
+		return true
 	}
-	return true
+	if !supportsColumnCharset(typ) || (charset != "" && charset != "utf8mb4") {
+		return false
+	}
+	scale, ok := textColumnCollationScale(collation)
+	if ok {
+		typ.Scale = scale
+	}
+	return ok
 }
 
 func buildDefaultExpr(col *tree.ColumnTableDef, typ plan.Type, proc *process.Process) (*plan.Default, error) {
@@ -865,6 +870,174 @@ func getColumnNullAbility(col *tree.ColumnTableDef) bool {
 	return true
 }
 
+// recoverLegacyGeneratedOrigins repairs the executable spelling on a private
+// table header. The saved declaration and the bound expression must agree.
+func recoverLegacyGeneratedOrigins(ctx context.Context, table *plan.TableDef) error {
+	if !strings.ContainsAny(table.Createsql, "`\"") || !slices.ContainsFunc(table.Cols, func(col *ColDef) bool {
+		return col.GetGeneratedCol() != nil
+	}) {
+		return nil
+	}
+	for _, mode := range mysql.ParserSQLModeCombinations() {
+		stmt, err := mysql.ParseOneWithSQLMode(ctx, table.Createsql, 1, mode)
+		if err != nil {
+			continue
+		}
+		if create, ok := stmt.(*tree.CreateTable); ok {
+			err = repairGeneratedDeclarations(ctx, table, create, false)
+		}
+		stmt.Free()
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// ValidatePartitionGeneratedDeclarations proves that a partition replay can
+// reuse each source binding. The caller supplies a private table header.
+func ValidatePartitionGeneratedDeclarations(ctx context.Context, table *plan.TableDef, stmt *tree.CreateTable) error {
+	if err := MigrateLegacyCatalogTableDef(ctx, table); err != nil {
+		return err
+	}
+	return repairGeneratedDeclarations(ctx, table, stmt, true)
+}
+
+func repairGeneratedDeclarations(ctx context.Context, table *plan.TableDef, stmt *tree.CreateTable, requireAll bool) error {
+	decls := make(map[string]*tree.AttributeGeneratedAlways)
+	for _, def := range stmt.Defs {
+		if col, ok := def.(*tree.ColumnTableDef); ok {
+			for _, attr := range col.Attributes {
+				if decl, ok := attr.(*tree.AttributeGeneratedAlways); ok {
+					decls[col.Name.ColName()] = decl
+				}
+			}
+		}
+	}
+	cols := table.Cols
+	copied := false
+	for pos, col := range table.Cols {
+		gen := col.GetGeneratedCol()
+		decl := decls[col.GetName()]
+		if gen == nil && (!requireAll || decl == nil) {
+			continue
+		}
+		if requireAll && (decl == nil || gen == nil || gen.Expr == nil || decl.Stored != gen.IsStored) {
+			return moerr.NewInvalidInputf(ctx, "cannot reconstruct generated column '%s' from partition metadata", col.GetOriginCaseName())
+		}
+		if decl == nil || decl.Stored != gen.IsStored {
+			continue
+		}
+		if usesGeneratedPlaceholder(stmt.InheritedGenerated[col.Name], decl) {
+			continue
+		}
+
+		quoted := generatedExprSQL(decl.Expr, tree.WithQuoteIdentifier())
+		matchesSQL := gen.OriginString == quoted || gen.OriginString == formatGeneratedColumnExpr(decl.Expr) ||
+			schemaExprMatchesSQL(ctx, decl.Expr, gen.OriginString)
+		repair := !matchesSQL && generatedExprSQL(decl.Expr) == gen.OriginString
+		if !requireAll && !repair {
+			continue
+		}
+		if (!matchesSQL && !repair) || !generatedDeclarationMatchesBinding(ctx, decl.Expr, table.Cols, pos) {
+			return moerr.NewInvalidInputf(ctx, "cannot prove the saved declaration for generated column '%s'", col.GetOriginCaseName())
+		}
+		if repair {
+			if !copied {
+				cols = slices.Clone(table.Cols)
+				copied = true
+			}
+			updatedGen, updatedCol := *gen, *col
+			updatedGen.OriginString = quoted
+			updatedCol.GeneratedCol = &updatedGen
+			cols[pos] = &updatedCol
+		}
+	}
+	if requireAll {
+		for name := range decls {
+			if FindColumn(cols, name) == nil {
+				return moerr.NewInvalidInputf(ctx, "missing generated column '%s' in partition metadata", name)
+			}
+		}
+	}
+	table.Cols = cols
+	return nil
+}
+
+func generatedDeclarationMatchesBinding(ctx context.Context, ast tree.Expr, cols []*ColDef, pos int) bool {
+	col := cols[pos]
+	gen := col.GeneratedCol
+	if gen.GetExpr() == nil {
+		return false
+	}
+	ctx = schemaExprRebindContext(ctx, gen.Expr)
+	normalize := func(expr *Expr) *Expr {
+		out := DeepCopyExpr(expr)
+		_ = visitPlanExprTree(out, func(node *Expr) error {
+			node.Typ.NotNullable = false
+			node.Typ.Table = ""
+			node.AuxId, node.Ndv, node.Selectivity = 0, 0, 0
+			if ref := node.GetCol(); ref != nil {
+				ref.Name = ""
+				// A prior replay can record the collation selector on the
+				// column while retaining the released reference type.
+				node.Typ.Scale = types.TextStorageScale(types.T(node.Typ.Id), node.Typ.Scale)
+			}
+			if fn := node.GetF(); fn != nil && fn.Func != nil {
+				fn.Func = &plan.ObjectRef{Obj: fn.Func.Obj}
+			}
+			return nil
+		})
+		return out
+	}
+	saved := normalize(gen.Expr)
+	generated := make([]bool, len(cols))
+	for i, input := range cols {
+		generated[i] = input.GetGeneratedCol() != nil
+	}
+	matches := func(bindCtx context.Context, inputs []*ColDef) bool {
+		bound, err := bindGeneratedColumnExpression(bindCtx, ast, col.Typ, col.GetOriginCaseName(), inputs)
+		if err != nil || exprReferencesColumn(bound, col.Name, cols) ||
+			validateNoForwardGenRef(ctx, bound, pos, cols, generated) != nil {
+			return false
+		}
+		if proto.Equal(saved, normalize(bound)) {
+			return true
+		}
+		normalized, changed, err := normalizeCatalogColumnExpr(ctx, bound)
+		return err == nil && changed && proto.Equal(saved, normalize(normalized))
+	}
+	// A declaration can have been bound before or after the precision fix.
+	// Prove an exact binding in either mode, including the overload and casts.
+	if matches(ctx, cols) || matches(context.WithValue(ctx, legacyTemporalComparisonBindingKey{}, true), cols) {
+		return true
+	}
+
+	// Released direct text references can survive replay with scale zero while
+	// the input column gains the utf8mb4_bin selector. Restore the released
+	// input type before assignment so the binder can reproduce the bare column.
+	ref := gen.Expr.GetCol()
+	if _, direct := unwrapParenExpr(ast).(*tree.UnresolvedName); !direct ||
+		ref == nil || ref.ColPos < 0 || int(ref.ColPos) >= pos {
+		return false
+	}
+	input := *cols[ref.ColPos]
+	if gen.Expr.Typ.Scale != 0 || !hasExplicitUTF8MB4Bin(&input.Typ) ||
+		!sameReplayColumnType(gen.Expr.Typ, input.Typ) {
+		return false
+	}
+	input.Typ.Scale = gen.Expr.Typ.Scale
+	inputs := slices.Clone(cols)
+	inputs[ref.ColPos] = &input
+	return matches(ctx, inputs)
+}
+
+func generatedExprSQL(expr tree.Expr, opts ...tree.FmtCtxOption) string {
+	fmtCtx := tree.NewFmtCtx(dialect.MYSQL, append(opts, tree.WithSingleQuoteString())...)
+	fmtCtx.PrintExpr(expr, expr, false)
+	return fmtCtx.String()
+}
+
 func extractGeneratedAttr(col *tree.ColumnTableDef) *tree.AttributeGeneratedAlways {
 	for _, attr := range col.Attributes {
 		if generated, ok := attr.(*tree.AttributeGeneratedAlways); ok {
@@ -874,12 +1047,89 @@ func extractGeneratedAttr(col *tree.ColumnTableDef) *tree.AttributeGeneratedAlwa
 	return nil
 }
 
-func buildGeneratedExpr(col *tree.ColumnTableDef, typ plan.Type, existingCols []*ColDef, ctx context.Context) (*plan.GeneratedCol, error) {
+func usesGeneratedPlaceholder(source tree.InheritedSchemaExpr, decl *tree.AttributeGeneratedAlways) bool {
+	if !source.AllowPlaceholder || decl == nil {
+		return false
+	}
+	value, ok := unwrapParenExpr(decl.Expr).(*tree.NumVal)
+	return ok && value.ValType == tree.P_null
+}
+
+func buildGeneratedExpr(col *tree.ColumnTableDef, typ plan.Type, existingCols []*ColDef, ctx context.Context, inherited map[string]tree.InheritedSchemaExpr) (*plan.GeneratedCol, error) {
 	genAttr := extractGeneratedAttr(col)
 	if genAttr == nil {
 		return nil, nil
 	}
 
+	gen, err := prepareGeneratedColumn(ctx, col, genAttr)
+	if err != nil {
+		return nil, err
+	}
+	colNameOrigin := col.Name.ColNameOrigin()
+	originString := gen.OriginString
+
+	columnName := col.Name.ColName()
+	source := inherited[sqlcompat.ToLower(columnName)]
+	previous := source.ResultColumn
+	if usesGeneratedPlaceholder(source, genAttr) {
+		gen, err := inheritGeneratedColumn(ctx, source, existingCols)
+		if err != nil {
+			return nil, err
+		}
+		if gen == nil || gen.IsStored != genAttr.Stored || !sameReplayColumnType(previous.Typ, typ) {
+			return nil, moerr.NewInvalidInputf(ctx, "cannot reuse the binding for generated column '%s'", colNameOrigin)
+		}
+		if source.RequireSameBinding {
+			err := visitGeneratedColumnRefs(source.Expr, func(ref *plan.ColRef, _ *Expr) error {
+				old := source.Columns[ref.ColPos] // inheritGeneratedColumn validated source ordinals.
+				if current := FindColumn(existingCols, old.Name); !sameReplayColumnType(old.Typ, current.Typ) {
+					return moerr.NewInvalidInputf(ctx, "cannot reuse the binding for generated column '%s' after changing its types", colNameOrigin)
+				}
+				return nil
+			})
+			if err != nil {
+				return nil, err
+			}
+		}
+		return gen, checkGeneratedExprReferences(ctx, gen.Expr, colNameOrigin, existingCols, make(map[int32]bool))
+	}
+	if previous != nil && source.SQL != originString && !schemaExprMatchesSQL(ctx, genAttr.Expr, source.SQL) {
+		if recovered, verified := generatedColumnOrigin(ctx, previous, source.Columns); verified {
+			source.SQL = recovered
+		}
+	}
+	expr, changed, err := inheritBoundSchemaExpr(ctx, source, genAttr.Expr, originString, existingCols,
+		previous != nil && previous.GeneratedCol.GetIsStored() == genAttr.Stored && sameReplayColumnType(previous.Typ, typ))
+	if err != nil {
+		return nil, err
+	}
+	inheritedBinding := expr != nil
+	if expr == nil || changed != nil {
+		rebound, err := bindGeneratedColumnExpression(schemaExprRebindContext(ctx, expr), genAttr.Expr, typ, colNameOrigin, existingCols)
+		if err != nil {
+			return nil, err
+		}
+		if expr != nil {
+			preserved, ok := preserveRetypedSchemaSubtree(expr, rebound, changed)
+			if !ok {
+				return nil, moerr.NewInvalidInputf(ctx, "cannot preserve binding of generated column '%s' after changing a column type", colNameOrigin)
+			}
+			rebound = preserved
+		}
+		expr = rebound
+	} else if err := checkGeneratedExprReferences(ctx, expr, colNameOrigin, existingCols, make(map[int32]bool)); err != nil {
+		return nil, err
+	}
+	if inheritedBinding {
+		originString = source.SQL
+		if hasLegacyGeneratedComparison(previous.GeneratedCol.GetOriginString()) {
+			originString = previous.GeneratedCol.OriginString
+		}
+	}
+	return &plan.GeneratedCol{Expr: expr, OriginString: originString, IsStored: genAttr.Stored}, nil
+}
+
+func prepareGeneratedColumn(ctx context.Context, col *tree.ColumnTableDef, genAttr *tree.AttributeGeneratedAlways) (*plan.GeneratedCol, error) {
 	colNameOrigin := col.Name.ColNameOrigin()
 
 	// Validate: generated column cannot have DEFAULT
@@ -901,6 +1151,29 @@ func buildGeneratedExpr(col *tree.ColumnTableDef, typ plan.Type, existingCols []
 		}
 	}
 
+	originString := formatGeneratedColumnExpr(genAttr.Expr)
+	replaySQL := originString
+	if hasLegacyGeneratedComparison(originString) {
+		replaySQL = formatReplayableGeneratedColumnExpr(genAttr.Expr)
+	}
+	// Prove the executable spelling before storing the archive spelling.
+	if !schemaExprMatchesSQL(ctx, genAttr.Expr, replaySQL) {
+		originString = generatedExprSQL(genAttr.Expr, tree.WithQuoteIdentifier())
+	}
+
+	return &plan.GeneratedCol{OriginString: originString, IsStored: genAttr.Stored}, nil
+}
+
+func bindGeneratedColumnExpression(ctx context.Context, ast tree.Expr, typ plan.Type, colNameOrigin string, existingCols []*ColDef) (*Expr, error) {
+	expr, err := bindGeneratedExpr(ast, typ, existingCols, ctx)
+	if err != nil {
+		return nil, err
+	}
+	return expr, checkGeneratedExprReferences(ctx, expr, colNameOrigin, existingCols, make(map[int32]bool))
+}
+
+func bindGeneratedExpr(ast tree.Expr, typ plan.Type, existingCols []*ColDef, ctx context.Context) (*Expr, error) {
+	// Collect column names and types from existing (non-generated or already-defined generated) columns
 	// Generated expressions are bound by column position. Keep catalog-derived
 	// table names and nullability out of the persisted expression, including
 	// its assignment cast, so it matches the CREATE TABLE binding.
@@ -916,7 +1189,7 @@ func buildGeneratedExpr(col *tree.ColumnTableDef, typ plan.Type, existingCols []
 	}
 
 	binder := NewGeneratedColBinder(ctx, colNames, colTypes)
-	planExpr, err := binder.BindExpr(genAttr.Expr, 0, false)
+	planExpr, err := binder.BindExpr(ast, 0, false)
 	if err != nil {
 		return nil, err
 	}
@@ -925,15 +1198,12 @@ func buildGeneratedExpr(col *tree.ColumnTableDef, typ plan.Type, existingCols []
 	if err := checkSchemaExprFunctions(ctx, planExpr); err != nil {
 		return nil, err
 	}
-	if err := checkGeneratedExprReferences(ctx, planExpr, colNameOrigin, existingCols, make(map[int32]bool)); err != nil {
-		return nil, err
-	}
-	if _, direct := unwrapParenExpr(genAttr.Expr).(*tree.UnresolvedName); direct {
+	if _, direct := unwrapParenExpr(ast).(*tree.UnresolvedName); direct {
 		if raw := mysqlSpecialDisplayColumn(planExpr); raw != nil {
 			if makeTypeByPlan2Type(typ).IsNumeric() {
 				planExpr, _ = storedMySQLSpecialTypeExpr(planExpr)
 			} else if typ.Id == int32(types.T_bool) {
-				planExpr, err = bindMySQLSpecialTruthOperand(ctx, nil, nil, genAttr.Expr, planExpr)
+				planExpr, err = bindMySQLSpecialTruthOperand(ctx, nil, nil, ast, planExpr)
 				if err != nil {
 					return nil, err
 				}
@@ -944,16 +1214,7 @@ func buildGeneratedExpr(col *tree.ColumnTableDef, typ plan.Type, existingCols []
 	// Persist only stable function IDs in generated-column catalog metadata.
 	// DML plan construction rewrites this wrapper to cast_assign/cast_ignore
 	// when the active protocol supports those functions.
-	genExpr, err := makePlan2AssignmentCastExpr(ctx, planExpr, typ)
-	if err != nil {
-		return nil, err
-	}
-
-	return &plan.GeneratedCol{
-		Expr:         genExpr,
-		OriginString: formatGeneratedColumnExpr(genAttr.Expr),
-		IsStored:     genAttr.Stored,
-	}, nil
+	return makePlan2AssignmentCastExpr(ctx, planExpr, typ)
 }
 
 func mapDDLAssignmentCastError(ctx context.Context, typ plan.Type, colName string, err error) error {

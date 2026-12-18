@@ -29,6 +29,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/lock"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/schedule"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
 )
@@ -182,6 +183,16 @@ func (opts StatementOption) WithAlterTableCopy(database string, opt *plan.AlterC
 			Purpose: InternalInsertCopy, Database: database, Dedup: opt,
 			PreservedAutoCols: slices.Sorted(maps.Values(sourceAutoCols)),
 		}
+	}
+	return opts
+}
+
+// WithRepartitionCopy identifies a row copy into a repartition replacement.
+// The INSERT planners verify the projection before reusing CHECK admission.
+func (opts StatementOption) WithRepartitionCopy(database, source, target string, autoCols []string) StatementOption {
+	opts.internalInsertOptions = &InternalInsertOptions{
+		Purpose: InternalInsertRepartition, Database: database, RepartitionSource: source,
+		RepartitionTarget: target, PreservedAutoCols: autoCols,
 	}
 	return opts
 }
@@ -528,6 +539,15 @@ func (opts StatementOption) WithInheritedDefaults(defaults map[string]*plan.Defa
 	return opts
 }
 
+func (opts StatementOption) InheritedTableDefault() *tree.InheritedTableDefault {
+	return opts.inheritedTableDefault
+}
+
+func (opts StatementOption) WithInheritedTableDefault(tableDefault *tree.InheritedTableDefault) StatementOption {
+	opts.inheritedTableDefault = tableDefault
+	return opts
+}
+
 func (opts StatementOption) InheritedEnumSetTypes() map[string]plan.Type {
 	return opts.inheritedEnumSetTypes
 }
@@ -607,14 +627,22 @@ func (opts StatementOption) SkipIndexTaskRegistration() bool {
 	return opts.skipIndexTaskRegistration
 }
 
-// WithInheritedGenerated supplies bound expressions for internal CREATE skeletons.
-func (opts StatementOption) WithInheritedGenerated(cols []*plan.ColDef) StatementOption {
-	opts.inheritedGenerated = cols
+func (opts StatementOption) InheritedChecks() map[string]tree.InheritedSchemaExpr {
+	return opts.inheritedChecks
+}
+
+func (opts StatementOption) WithInheritedChecks(checks map[string]tree.InheritedSchemaExpr) StatementOption {
+	opts.inheritedChecks = checks
 	return opts
 }
 
-func (opts StatementOption) InheritedGenerated() []*plan.ColDef {
+func (opts StatementOption) InheritedGenerated() map[string]tree.InheritedSchemaExpr {
 	return opts.inheritedGenerated
+}
+
+func (opts StatementOption) WithInheritedGenerated(generated map[string]tree.InheritedSchemaExpr) StatementOption {
+	opts.inheritedGenerated = generated
+	return opts
 }
 
 // WithGeneratedDecimalReconcile requests a repair-only COPY of a catalog table.

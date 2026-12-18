@@ -803,7 +803,7 @@ func (s *service) handleRemoteGetLock(
 				if w.getStatus() != blocking {
 					return true
 				}
-				values = append(values, w.txn)
+				values = append(values, w.waitTxn())
 				return true
 			})
 			resp.GetTxnLock.WaitingList = values

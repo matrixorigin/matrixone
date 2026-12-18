@@ -26,6 +26,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/lock"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/schedule"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
 )
@@ -67,13 +68,13 @@ type TxnExecutor interface {
 	Txn() client.TxnOperator
 }
 
-// InternalInsertPurpose distinguishes COPY from other internal inserts that
-// use the same dedup options, such as unique-index backfill.
+// InternalInsertPurpose identifies the internal operation that issued an INSERT.
 type InternalInsertPurpose uint8
 
 const (
 	InternalInsertCopy InternalInsertPurpose = iota + 1
 	InternalInsertIndexBackfill
+	InternalInsertRepartition
 )
 
 type InternalInsertOptions struct {
@@ -81,6 +82,8 @@ type InternalInsertOptions struct {
 	Database          string
 	Dedup             *plan.AlterCopyOpt
 	PreservedAutoCols []string // Sorted destination names of inherited auto-increment columns.
+	RepartitionSource string
+	RepartitionTarget string
 }
 
 func (o *InternalInsertOptions) DedupFor(database, tableName string) *plan.AlterCopyOpt {
@@ -90,8 +93,15 @@ func (o *InternalInsertOptions) DedupFor(database, tableName string) *plan.Alter
 	return o.Dedup
 }
 
+// IsCopyTarget identifies the ALTER COPY path that owns index maintenance.
 func (o *InternalInsertOptions) IsCopyTarget(database, tableName string) bool {
 	return o != nil && o.Purpose == InternalInsertCopy && tableName != "" && o.DedupFor(database, tableName) != nil
+}
+
+// IsRepartitionTarget identifies a row-image copy that uses ordinary INSERT index maintenance.
+func (o *InternalInsertOptions) IsRepartitionTarget(database, tableName string) bool {
+	return o != nil && o.Purpose == InternalInsertRepartition && tableName != "" &&
+		o.Database == database && o.RepartitionTarget == tableName
 }
 
 // Options execute options.
@@ -154,9 +164,11 @@ type StatementOption struct {
 	disableDropAutoIncrement  bool
 	keepAutoIncrement         uint64
 	replacementTable          defines.TableIdentity
+	inheritedTableDefault     *tree.InheritedTableDefault
 	inheritedEnumSetTypes     map[string]plan.Type
 	inheritedDefaults         map[string]*plan.Default
-	inheritedGenerated        []*plan.ColDef
+	inheritedChecks           map[string]tree.InheritedSchemaExpr
+	inheritedGenerated        map[string]tree.InheritedSchemaExpr
 	generatedDecimalReconcile []string
 	generatedDecimalCheck     *GeneratedDecimalCheck
 	lowerCaseTableNames       *int64
