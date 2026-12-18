@@ -1281,6 +1281,7 @@ func (builder *QueryBuilder) remapAllColRefs(nodeID int32, step int32, colRefCnt
 		pruneOutput := node.NodeType == plan.Node_UNION_ALL
 		var neededProj []int
 		if pruneOutput {
+			allowAutoIncrement := inInformationSchemaTables(leftOutput)
 			neededProj = make([]int, 0, len(node.ProjectList))
 			for i, expr := range node.ProjectList {
 				globalRef := [2]int32{thisTag, int32(i)}
@@ -1288,7 +1289,7 @@ func (builder *QueryBuilder) remapAllColRefs(nodeID int32, step int32, colRefCnt
 				// can be removed from both children unless evaluating that
 				// position has an observable side effect.
 				canPrune := colRefCnt[globalRef] == 0
-				if i < len(leftOutput.ProjectList) && !exprCanRemoveProject(leftOutput.ProjectList[i]) {
+				if i < len(leftOutput.ProjectList) && !canDiscardProjection(leftOutput.ProjectList[i], allowAutoIncrement) {
 					canPrune = false
 				}
 				if i < len(rightOutput.ProjectList) && !exprCanRemoveProject(rightOutput.ProjectList[i]) {
