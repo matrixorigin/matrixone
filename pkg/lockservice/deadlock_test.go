@@ -621,37 +621,60 @@ func TestDeadlockSeedTracksExactWaitAndHolder(t *testing.T) {
 
 func TestDeadlockCycleRechecksCachedEdges(t *testing.T) {
 	// The prefix is outside A -> B -> C -> A. C -> A was just fetched.
-	a := pb.WaitTxn{TxnID: []byte("a")}
-	b := pb.WaitTxn{TxnID: []byte("b"), WaiterAddress: "owner-b"}
-	c := pb.WaitTxn{TxnID: []byte("c"), WaiterAddress: "owner-c"}
+	a := pb.WaitTxn{TxnID: []byte("a"), WaitGeneration: 11}
+	b := pb.WaitTxn{TxnID: []byte("b"), WaiterAddress: "owner-b", WaitGeneration: 12}
+	c := pb.WaitTxn{TxnID: []byte("c"), WaiterAddress: "owner-c", WaitGeneration: 13}
 	closing := newLockNode(a).addChild(b).addChild(c).addChild(a)
 	seed := deadlockTxn{holdTxnID: []byte("prefix"), waitTxn: a}
 	for _, tc := range []struct {
-		name    string
-		address string
-		err     error
-		want    bool
+		name                   string
+		address                string
+		err                    error
+		want                   bool
+		holders                []string
+		intermediateGeneration uint64
+		closingGeneration      uint64
 	}{
-		{"live", b.WaiterAddress, nil, true},
-		{"moved", "other-owner", nil, false},
-		{"fetch failed", b.WaiterAddress, context.DeadlineExceeded, false},
+		{"live", b.WaiterAddress, nil, true, []string{"b", "a", "c"}, b.WaitGeneration, a.WaitGeneration},
+		{"moved", "other-owner", nil, false, []string{"b", "a"}, b.WaitGeneration, a.WaitGeneration},
+		{"new intermediate wait", b.WaiterAddress, nil, false, []string{"b", "a"}, b.WaitGeneration + 1, a.WaitGeneration},
+		{"new closing wait", b.WaiterAddress, nil, false, []string{"b", "a", "c"}, b.WaitGeneration, a.WaitGeneration + 1},
+		{"fetch failed", b.WaiterAddress, context.DeadlineExceeded, false, []string{"b", "a"}, b.WaitGeneration, a.WaitGeneration},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			closing.txn.WaitGeneration = tc.closingGeneration
 			var holders []string
 			d := detector{logger: runtime.DefaultRuntime().Logger()}
 			d.waitTxnsFetchFunc = func(_ context.Context, holder pb.WaitTxn, w *waiters) (bool, error) {
 				holders = append(holders, string(holder.TxnID))
-				if string(holder.TxnID) == "b" {
+				switch string(holder.TxnID) {
+				case "b":
 					return w.add(c, c.WaiterAddress), nil
+				case "a":
+					if tc.err != nil {
+						return false, tc.err
+					}
+					require.True(t, w.add(c, c.WaiterAddress))
+					targetB := b
+					targetB.WaitGeneration = tc.intermediateGeneration
+					return w.add(targetB, tc.address), nil
+				case "c":
+					return w.add(a, a.WaiterAddress), nil
+				default:
+					return true, nil
 				}
-				if tc.err != nil {
-					return false, tc.err
-				}
-				require.True(t, w.add(c, c.WaiterAddress))
-				return w.add(b, tc.address), nil
 			}
 			require.Equal(t, tc.want, d.cycleStillWaiting(t.Context(), seed, closing))
-			require.Equal(t, []string{"b", "a"}, holders)
+			require.Equal(t, tc.holders, holders)
 		})
 	}
+}
+
+func TestWaitGenerationRoundTrip(t *testing.T) {
+	want := pb.WaitTxn{TxnID: []byte("txn"), CreatedOn: "cn", WaiterAddress: "lock-cn", WaitGeneration: 42}
+	data, err := want.Marshal()
+	require.NoError(t, err)
+	var got pb.WaitTxn
+	require.NoError(t, got.Unmarshal(data))
+	require.Equal(t, want, got)
 }

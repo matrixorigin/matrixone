@@ -8659,6 +8659,7 @@ func TestDeadlockExpiredIntermediateWait(t *testing.T) {
 		}
 		ctxC, cancel := context.WithCancel(ctx)
 		defer cancel()
+		defer cancel()
 		waitC := deadlockWaitLock(ctxC, s, c, 1)
 		waitWaiters(t, s, 1, newTestRows(1)[0], 1)
 		waitA := deadlockWaitLock(ctx, s, a, 2)
@@ -8696,5 +8697,108 @@ func TestDeadlockExpiredIntermediateWait(t *testing.T) {
 		require.NoError(t, s.Unlock(ctx, b, timestamp.Timestamp{}))
 		require.NoError(t, <-waitA)
 		require.NoError(t, err)
+	})
+}
+
+// Requeueing behind the same holder creates a new wait generation. A stale
+// edge from the earlier row must not make this look like the old cycle.
+func TestDeadlockSameHolderReplacementWait(t *testing.T) {
+	getRunner(false)(t, 1, func(ctx context.Context, s *service, _ *localLockTable) {
+		a, b, c := []byte("t2"), []byte("t3"), []byte("t1")
+		mustAddTestLock(t, ctx, s, 1, a, newTestRows(1), pb.Granularity_Row)
+		mustAddTestLock(t, ctx, s, 1, a, newTestRows(4), pb.Granularity_Row)
+		mustAddTestLock(t, ctx, s, 1, b, newTestRows(2), pb.Granularity_Row)
+		mustAddTestLock(t, ctx, s, 1, c, newTestRows(3), pb.Granularity_Row)
+		defer func() {
+			_ = s.Unlock(ctx, a, timestamp.Timestamp{})
+			_ = s.Unlock(ctx, b, timestamp.Timestamp{})
+			_ = s.Unlock(ctx, c, timestamp.Timestamp{})
+		}()
+
+		d := s.deadlockDetector
+		var checked atomic.Bool
+		d.mu.Lock()
+		d.mu.preCheckFunc = func(_ []byte, txn pb.WaitTxn) error {
+			if bytes.Equal(txn.TxnID, a) && checked.CompareAndSwap(false, true) {
+				return nil
+			}
+			return ErrDeadlockCheckBusy
+		}
+		d.mu.Unlock()
+
+		fetch := d.waitTxnsFetchFunc
+		seedSeen, resumeSeed := make(chan struct{}), make(chan struct{})
+		edgeSeen, resumeEdge := make(chan struct{}), make(chan struct{})
+		releaseSeed := sync.OnceFunc(func() { close(resumeSeed) })
+		releaseEdge := sync.OnceFunc(func() { close(resumeEdge) })
+		defer releaseSeed()
+		defer releaseEdge()
+		d.waitTxnsFetchFunc = func(ctx context.Context, txn pb.WaitTxn, w *waiters) (bool, error) {
+			ok, err := fetch(ctx, txn, w)
+			if bytes.Equal(txn.TxnID, a) {
+				select {
+				case <-seedSeen:
+				default:
+					close(seedSeen)
+					<-resumeSeed
+				}
+			}
+			if bytes.Equal(txn.TxnID, c) {
+				select {
+				case <-edgeSeen:
+				default:
+					close(edgeSeen)
+					<-resumeEdge
+				}
+			}
+			return ok, err
+		}
+
+		ctxC, cancelC := context.WithCancel(ctx)
+		defer cancelC()
+		waitC := deadlockWaitLock(ctxC, s, c, 1)
+		waitWaiters(t, s, 1, newTestRows(1)[0], 1)
+		ctxA, cancelA := context.WithCancel(ctx)
+		defer cancelA()
+		waitA := deadlockWaitLock(ctxA, s, a, 2)
+		select {
+		case <-seedSeen:
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+		cancelC()
+		require.ErrorIs(t, <-waitC, context.Canceled)
+		waitWaiters(t, s, 1, newTestRows(1)[0], 0)
+
+		ctxB, cancelB := context.WithCancel(ctx)
+		defer cancelB()
+		waitB := deadlockWaitLock(ctxB, s, b, 3)
+		waitWaiters(t, s, 1, newTestRows(3)[0], 1)
+		releaseSeed()
+		select {
+		case <-edgeSeen:
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+		cancelB()
+		require.ErrorIs(t, <-waitB, context.Canceled)
+		waitWaiters(t, s, 1, newTestRows(3)[0], 0)
+		ctxC, cancel := context.WithCancel(ctx)
+		defer cancel()
+		waitC = deadlockWaitLock(ctxC, s, c, 4)
+		waitWaiters(t, s, 1, newTestRows(4)[0], 1)
+		releaseEdge()
+		require.Eventually(t, func() bool {
+			d.mu.Lock()
+			defer d.mu.Unlock()
+			_, active := d.mu.activeCheckTxn[string(a)]
+			return !active
+		}, 5*time.Second, time.Millisecond)
+		cancelA()
+		require.ErrorIs(t, <-waitA, context.Canceled)
+		require.NoError(t, s.Unlock(ctx, a, timestamp.Timestamp{}))
+		require.NoError(t, <-waitC)
+		require.NoError(t, s.Unlock(ctx, c, timestamp.Timestamp{}))
+		require.NoError(t, s.Unlock(ctx, b, timestamp.Timestamp{}))
 	})
 }

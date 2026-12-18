@@ -253,7 +253,9 @@ message GetWaitingListResponse {
 message WaitTxn {
   bytes     TxnID         = 1;
   string    CreatedOn     = 2;
-  string    WaiterAddress = 3;
+  string    WaiterAddress  = 3;
+  // WaitGeneration identifies one queued wait across lock table snapshots.
+  uint64    WaitGeneration = 4;
 }
 
 // UnlockRequest unlock lock on remote lock service request. CN -> CN

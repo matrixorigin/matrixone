@@ -883,8 +883,10 @@ func (l *localLockTable) handleLockConflictLocked(
 		l.closeRangeWaiterLocked(c, c.w, false)
 	}
 
-	// The detector uses this fresh pointer to distinguish successive waits
-	// by the same transaction on the same key, including pooled waiter reuse.
+	// A generation distinguishes requeues by the same transaction, including
+	// waits on different rows of the same holder. It is included in wait graph
+	// snapshots so a later detector pass can revalidate this exact edge.
+	c.w.waitGeneration.Store(nextWaitGeneration.Add(1))
 	c.w.conflictKey.Store(&key)
 	c.w.lt.Store(l)
 	c.w.lockWaitMode = c.opts.Mode

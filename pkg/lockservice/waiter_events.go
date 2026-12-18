@@ -481,7 +481,7 @@ func (mw *waiterEvents) check(timeout time.Duration) {
 
 func (mw *waiterEvents) addToDeadlockCheck(w *waiter) error {
 	for _, holder := range w.waitFor {
-		if err := mw.detector.enqueue(holder, w.txn, w); err != nil {
+		if err := mw.detector.enqueue(holder, w.waitTxn(), w); err != nil {
 			return err
 		}
 	}

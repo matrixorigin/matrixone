@@ -1053,7 +1053,7 @@ func (txn *activeTxn) fetchWhoWaitingMe(
 						if !w.isBlocking() || w.isTxn(txnID) {
 							return true
 						}
-						hasDeadLock = !waiters(w.txn, waiterAddress)
+						hasDeadLock = !waiters(w.waitTxn(), waiterAddress)
 						return !hasDeadLock
 					})
 				}); err != nil {

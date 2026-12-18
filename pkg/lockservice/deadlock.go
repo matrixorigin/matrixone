@@ -186,12 +186,15 @@ func (d *detector) doCheck(ctx context.Context) {
 // must not veto a cycle among the other holders.
 func (d *detector) cycleStillWaiting(ctx context.Context, seed deadlockTxn, closing *lockNode) bool {
 	usesSeed := bytes.Equal(closing.txn.TxnID, seed.holdTxnID)
-	// The closing edge was just fetched. Recheck cached edges using their
-	// actual predecessors, not merely whether each txn is blocked somewhere.
-	// The common two-party cycle only needs the local seed check.
+	requireGeneration := seed.table != nil
+	// Recheck every cached edge from its actual predecessor using the wait
+	// generation, not merely whether each transaction is blocked somewhere.
 	for child := closing.parent; child.parent != nil; child = child.parent {
 		if usesSeed && child.parent.parent == nil {
 			break
+		}
+		if requireGeneration && child.txn.WaitGeneration == 0 {
+			return false // an older peer cannot prove this exact wait is still live
 		}
 		probe := &waiters{target: &child.txn}
 		_, err := d.waitTxnsFetchFunc(ctx, child.parent.txn, probe)
@@ -203,7 +206,25 @@ func (d *detector) cycleStillWaiting(ctx context.Context, seed deadlockTxn, clos
 			return false
 		}
 	}
-	return !usesSeed || seed.stillWaiting()
+	if usesSeed && !seed.stillWaiting() {
+		return false
+	}
+	// The closing edge is the newest edge in the candidate cycle. Recheck it
+	// last so an intermediate requeue cannot make an expired closing edge look
+	// live merely because the same transaction now waits on another lock.
+	if requireGeneration && closing.txn.WaitGeneration == 0 {
+		return false
+	}
+	probe := &waiters{target: &closing.txn}
+	_, err := d.waitTxnsFetchFunc(ctx, closing.parent.txn, probe)
+	if err != nil {
+		logCheckDeadLockFailed(d.logger, closing.parent.txn, seed.waitTxn, err)
+		return false
+	}
+	if !probe.matched {
+		return false
+	}
+	return true
 }
 
 func (d *detector) checkDeadlock(ctx context.Context, w *waiters) (bool, pb.WaitTxn, error) {
@@ -309,7 +330,9 @@ func (w *waiters) String() string {
 
 func (w *waiters) add(txn pb.WaitTxn, waiterAddress string) bool {
 	if w.target != nil {
-		w.matched = bytes.Equal(w.target.TxnID, txn.TxnID) && w.target.WaiterAddress == waiterAddress
+		w.matched = bytes.Equal(w.target.TxnID, txn.TxnID) &&
+			w.target.WaiterAddress == waiterAddress &&
+			w.target.WaitGeneration == txn.WaitGeneration
 		return !w.matched
 	}
 	txn.WaiterAddress = waiterAddress
