@@ -429,9 +429,6 @@ func TestUniqueIndexWideBigIntDomainRangeSelectivity(t *testing.T) {
 		uk.IndexName = "uk_val"
 		idxTbl := statsMock.tables[uk.IndexTableName]
 		require.NotNil(t, idxTbl)
-		// The default mock ID depends on map iteration and can collide with a system table ID.
-		idxTbl.TblId = 88903
-		statsMock.id2name[idxTbl.TblId] = idxTbl.Name
 		idxTbl.Cols[0].Typ = planpb.Type{Id: int32(types.T_int64), Width: 64}
 		idxKeyCol := idxTbl.Cols[0].Name
 
