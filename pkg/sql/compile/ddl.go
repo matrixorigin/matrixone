@@ -3609,7 +3609,8 @@ func (s *Scope) TruncateTable(c *Compile) error {
 		})
 	}
 	if truncate.IsDelete {
-		rows, err := rel.Rows(c.proc.Ctx)
+		// DELETE must report visible rows even when optimizer statistics are stale or missing.
+		rows, err := rel.StarCount(c.proc.Ctx)
 		if err != nil {
 			return err
 		}
