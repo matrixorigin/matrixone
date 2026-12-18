@@ -162,26 +162,42 @@ func (interpreter *Interpreter) GetStatementString(input tree.Statement) string 
 	return interpreter.fmtctx.String()
 }
 
-func prepareStringTargetsDo(ctx context.Context, stmt *tree.PrepareString, sqlMode string) bool {
+func prepareStringUsesStoredSQLMode(
+	ctx context.Context,
+	stmt *tree.PrepareString,
+	lowerCase int64,
+	storedSQLMode string,
+	callerSQLMode string,
+) bool {
 	if stmt == nil {
 		return false
 	}
-	stmts, err := parsers.ParseWithSQLMode(ctx, dialect.MYSQL, stmt.Sql, 1, sqlMode)
-	if err != nil {
-		return false
-	}
-	defer func() {
-		for _, parsed := range stmts {
-			if parsed != nil {
-				parsed.Free()
-			}
+	parseSingleDo := func(mode string) (bool, error) {
+		stmts, err := parsers.ParseWithSQLMode(ctx, dialect.MYSQL, stmt.Sql, lowerCase, mode)
+		if err != nil {
+			return false, err
 		}
-	}()
-	if len(stmts) != 1 {
-		return false
+		defer freeStatements(stmts)
+		if len(stmts) != 1 {
+			return false, nil
+		}
+		_, ok := stmts[0].(*tree.Do)
+		return ok, nil
 	}
-	_, ok := stmts[0].(*tree.Do)
-	return ok
+	isDo, err := parseSingleDo(storedSQLMode)
+	if err == nil {
+		return isDo
+	}
+	// Stored-mode parsing failed: if the statement would parse as DO under the
+	// caller's SQL mode, keep it on the stored-mode path so the owning
+	// routine's parse error is preserved instead of succeeding under caller
+	// rules. Ordinary non-DO handles keep their established caller-mode path.
+	if callerSQLMode != storedSQLMode {
+		if callerDo, callerErr := parseSingleDo(callerSQLMode); callerErr == nil && callerDo {
+			return true
+		}
+	}
+	return false
 }
 
 func (interpreter *Interpreter) executeSQL(stmt tree.Statement) (spResult, error) {
@@ -196,11 +212,20 @@ func (interpreter *Interpreter) executeSQL(stmt tree.Statement) (spResult, error
 		input.parserSQLMode = interpreter.bodySQLMode
 		input.useParserSQLMode = true
 	case *tree.PrepareString:
-		// Borrow the stored-mode AST only for procedure-prepared DO handles.
-		// Non-DO procedure PREPARE stays on the ordinary session-mode path so
-		// migration preserves its contract without losing a stored binding.
-		if prepareStringTargetsDo(savedBodyCtx, st, interpreter.bodySQLMode) {
-			input.stmt = st
+		// Borrow the already-parsed PrepareString AST directly so outer
+		// formatting never corrupts inner backslash/quote literals, and enable
+		// stored-mode parsing only for procedure-prepared DO handles (including
+		// DO strings rejected by the stored SQL mode). Non-DO procedure PREPARE
+		// stays on the ordinary caller-mode path so established non-DO parsing
+		// and migration semantics remain intact.
+		input.stmt = st
+		lowerCase := int64(1)
+		callerSQLMode := ""
+		if interpreter.ses != nil {
+			lowerCase = parserLowerCaseTableNames(interpreter.ses)
+			callerSQLMode = sessionSQLModeForParser(interpreter.ses)
+		}
+		if prepareStringUsesStoredSQLMode(savedBodyCtx, st, lowerCase, interpreter.bodySQLMode, callerSQLMode) {
 			input.parserSQLMode = interpreter.bodySQLMode
 			input.useParserSQLMode = true
 		}

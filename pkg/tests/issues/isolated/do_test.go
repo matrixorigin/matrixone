@@ -275,6 +275,35 @@ func TestDoExecutionScope(t *testing.T) {
 		require.NoError(t, conn.QueryRowContext(ctx, "SELECT HEX(@v)").Scan(&hex))
 		require.Equal(t, "785C", hex)
 
+		// Reverse-mode comparisons:
+		// 1) Stored mode '' rejects `do @v := 'x\'` even when the caller enables NO_BACKSLASH_ESCAPES.
+		exec(t, "SET SESSION sql_mode=''")
+		exec(t, `CREATE PROCEDURE p_rev_do() 'begin prepare pd_rev from ''do @v := ''''x\\\\''''''; execute pd_rev; deallocate prepare pd_rev; end'`)
+		exec(t, "SET SESSION sql_mode='NO_BACKSLASH_ESCAPES'")
+		exec(t, "SET @v = 'untouched'")
+		_, err := conn.ExecContext(ctx, "CALL p_rev_do()")
+		require.Error(t, err)
+		var untouched string
+		require.NoError(t, conn.QueryRowContext(ctx, "SELECT @v").Scan(&untouched))
+		require.Equal(t, "untouched", untouched)
+
+		// 2) Stored mode NO_BACKSLASH_ESCAPES rejects `do @v := 'x\''` even when caller clears sql_mode.
+		exec(t, "SET SESSION sql_mode='NO_BACKSLASH_ESCAPES'")
+		exec(t, `CREATE PROCEDURE p_rev_do_nobk() 'begin prepare pd_rev_nobk from ''do @v := ''''x\''''''''''; execute pd_rev_nobk; deallocate prepare pd_rev_nobk; end'`)
+		exec(t, "SET SESSION sql_mode=''")
+		exec(t, "SET @v = 'untouched2'")
+		_, err = conn.ExecContext(ctx, "CALL p_rev_do_nobk()")
+		require.Error(t, err)
+		require.NoError(t, conn.QueryRowContext(ctx, "SELECT @v").Scan(&untouched))
+		require.Equal(t, "untouched2", untouched)
+
+		// 3) Ordinary non-DO handle preserves established caller-mode behavior under NO_BACKSLASH_ESCAPES.
+		exec(t, "SET SESSION sql_mode=''")
+		exec(t, `CREATE PROCEDURE p_rev_select() 'begin prepare ps_rev from ''select hex(''''x\\\\'''')''; execute ps_rev; deallocate prepare ps_rev; end'`)
+		exec(t, "SET SESSION sql_mode='NO_BACKSLASH_ESCAPES'")
+		require.NoError(t, conn.QueryRowContext(ctx, "CALL p_rev_select()").Scan(&hex))
+		require.Equal(t, "785C", hex)
+
 		exec(t, "CREATE TABLE mode_columns(`a-1` INT)")
 		exec(t, "INSERT INTO mode_columns VALUES (42)")
 		exec(t, "SET SESSION sql_mode='ANSI_QUOTES'")
