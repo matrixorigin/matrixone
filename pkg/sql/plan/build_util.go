@@ -1061,42 +1061,18 @@ func buildGeneratedExpr(col *tree.ColumnTableDef, typ plan.Type, existingCols []
 		return nil, nil
 	}
 
+	gen, err := prepareGeneratedColumn(ctx, col, genAttr)
+	if err != nil {
+		return nil, err
+	}
 	colNameOrigin := col.Name.ColNameOrigin()
-
-	// Validate: generated column cannot have DEFAULT
-	for _, attr := range col.Attributes {
-		if _, ok := attr.(*tree.AttributeDefault); ok {
-			return nil, moerr.NewInvalidInputf(ctx, "generated column '%s' cannot have a default value", colNameOrigin)
-		}
-	}
-	// Validate: generated column cannot have ON UPDATE
-	for _, attr := range col.Attributes {
-		if _, ok := attr.(*tree.AttributeOnUpdate); ok {
-			return nil, moerr.NewInvalidInputf(ctx, "generated column '%s' cannot have ON UPDATE", colNameOrigin)
-		}
-	}
-	// Validate: generated column cannot have AUTO_INCREMENT
-	for _, attr := range col.Attributes {
-		if _, ok := attr.(*tree.AttributeAutoIncrement); ok {
-			return nil, moerr.NewInvalidInputf(ctx, "generated column '%s' cannot have AUTO_INCREMENT", colNameOrigin)
-		}
-	}
-
-	originString := formatGeneratedColumnExpr(genAttr.Expr)
-	replaySQL := originString
-	if hasLegacyGeneratedComparison(originString) {
-		replaySQL = formatReplayableGeneratedColumnExpr(genAttr.Expr)
-	}
-	// Prove the executable spelling before storing the archive spelling.
-	if !schemaExprMatchesSQL(ctx, genAttr.Expr, replaySQL) {
-		originString = generatedExprSQL(genAttr.Expr, tree.WithQuoteIdentifier())
-	}
+	originString := gen.OriginString
 
 	columnName := col.Name.ColName()
 	source := inherited[sqlcompat.ToLower(columnName)]
 	previous := source.ResultColumn
 	if usesGeneratedPlaceholder(source, genAttr) {
-		gen, err := inheritGeneratedColumn(ctx, source.Columns, existingCols, columnName)
+		gen, err := inheritGeneratedColumn(ctx, source, existingCols)
 		if err != nil {
 			return nil, err
 		}
@@ -1153,7 +1129,50 @@ func buildGeneratedExpr(col *tree.ColumnTableDef, typ plan.Type, existingCols []
 	return &plan.GeneratedCol{Expr: expr, OriginString: originString, IsStored: genAttr.Stored}, nil
 }
 
+func prepareGeneratedColumn(ctx context.Context, col *tree.ColumnTableDef, genAttr *tree.AttributeGeneratedAlways) (*plan.GeneratedCol, error) {
+	colNameOrigin := col.Name.ColNameOrigin()
+
+	// Validate: generated column cannot have DEFAULT
+	for _, attr := range col.Attributes {
+		if _, ok := attr.(*tree.AttributeDefault); ok {
+			return nil, moerr.NewInvalidInputf(ctx, "generated column '%s' cannot have a default value", colNameOrigin)
+		}
+	}
+	// Validate: generated column cannot have ON UPDATE
+	for _, attr := range col.Attributes {
+		if _, ok := attr.(*tree.AttributeOnUpdate); ok {
+			return nil, moerr.NewInvalidInputf(ctx, "generated column '%s' cannot have ON UPDATE", colNameOrigin)
+		}
+	}
+	// Validate: generated column cannot have AUTO_INCREMENT
+	for _, attr := range col.Attributes {
+		if _, ok := attr.(*tree.AttributeAutoIncrement); ok {
+			return nil, moerr.NewInvalidInputf(ctx, "generated column '%s' cannot have AUTO_INCREMENT", colNameOrigin)
+		}
+	}
+
+	originString := formatGeneratedColumnExpr(genAttr.Expr)
+	replaySQL := originString
+	if hasLegacyGeneratedComparison(originString) {
+		replaySQL = formatReplayableGeneratedColumnExpr(genAttr.Expr)
+	}
+	// Prove the executable spelling before storing the archive spelling.
+	if !schemaExprMatchesSQL(ctx, genAttr.Expr, replaySQL) {
+		originString = generatedExprSQL(genAttr.Expr, tree.WithQuoteIdentifier())
+	}
+
+	return &plan.GeneratedCol{OriginString: originString, IsStored: genAttr.Stored}, nil
+}
+
 func bindGeneratedColumnExpression(ctx context.Context, ast tree.Expr, typ plan.Type, colNameOrigin string, existingCols []*ColDef) (*Expr, error) {
+	expr, err := bindGeneratedExpr(ast, typ, existingCols, ctx)
+	if err != nil {
+		return nil, err
+	}
+	return expr, checkGeneratedExprReferences(ctx, expr, colNameOrigin, existingCols, make(map[int32]bool))
+}
+
+func bindGeneratedExpr(ast tree.Expr, typ plan.Type, existingCols []*ColDef, ctx context.Context) (*Expr, error) {
 	// Collect column names and types from existing (non-generated or already-defined generated) columns
 	// Generated expressions are bound by column position. Keep catalog-derived
 	// table names and nullability out of the persisted expression, including
@@ -1177,9 +1196,6 @@ func bindGeneratedColumnExpression(ctx context.Context, ast tree.Expr, typ plan.
 
 	// Validate functions according to the schema's admission policy.
 	if err := checkSchemaExprFunctions(ctx, planExpr); err != nil {
-		return nil, err
-	}
-	if err := checkGeneratedExprReferences(ctx, planExpr, colNameOrigin, existingCols, make(map[int32]bool)); err != nil {
 		return nil, err
 	}
 	if _, direct := unwrapParenExpr(ast).(*tree.UnresolvedName); direct {

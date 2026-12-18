@@ -187,6 +187,16 @@ func (opts StatementOption) WithAlterTableCopy(database string, opt *plan.AlterC
 	return opts
 }
 
+// WithRepartitionCopy identifies a row copy into a repartition replacement.
+// The INSERT planners verify the projection before reusing CHECK admission.
+func (opts StatementOption) WithRepartitionCopy(database, source, target string, autoCols []string) StatementOption {
+	opts.internalInsertOptions = &InternalInsertOptions{
+		Purpose: InternalInsertRepartition, Database: database, RepartitionSource: source,
+		RepartitionTarget: target, PreservedAutoCols: autoCols,
+	}
+	return opts
+}
+
 func (opts StatementOption) WithIndexBackfillOpt(database string, opt *plan.AlterCopyOpt) StatementOption {
 	if opt == nil {
 		opts.internalInsertOptions = nil

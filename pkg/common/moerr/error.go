@@ -307,6 +307,9 @@ const (
 	ErrSyncProtectionInvalid    uint16 = 20647
 	ErrSyncProtectionExpired    uint16 = 20648
 
+	ErrCantExecuteInReadOnlyTransaction uint16 = 20650
+	ErrCantChangeTxn                    uint16 = 20651
+
 	// Group 7: lock service
 	// ErrDeadLockDetected lockservice has detected a deadlock and should abort the transaction if it receives this error
 	ErrDeadLockDetected uint16 = 20701
@@ -627,6 +630,9 @@ var errorMsgRefer = map[uint16]moErrorMsgItem{
 	ErrSyncProtectionSoftDelete: {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "sync protection is soft deleted: %s"},
 	ErrSyncProtectionInvalid:    {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "invalid sync protection request"},
 	ErrSyncProtectionExpired:    {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "sync protection expired: job %s validTS %d < prepareTS %d"},
+
+	ErrCantExecuteInReadOnlyTransaction: {ER_CANT_EXECUTE_IN_READ_ONLY_TRANSACTION, []string{"25006"}, "Cannot execute statement in a READ ONLY transaction."},
+	ErrCantChangeTxn:                    {ER_CANT_CHANGE_TX_CHARACTERISTICS, []string{"25001"}, "Transaction characteristics can't be changed while a transaction is in progress"},
 
 	// Group 7: lock service
 	ErrDeadLockDetected:           {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "deadlock detected"},
@@ -2097,4 +2103,12 @@ func init() {
 	SetContextFunc(func() context.Context { return context.Background() })
 	// Initialize the no-report context for high-frequency errors
 	noReportCtx = errutil.ContextWithNoReport(context.Background(), true)
+}
+
+func NewCantExecuteInReadOnlyTransaction(ctx context.Context) *Error {
+	return newError(ctx, ErrCantExecuteInReadOnlyTransaction)
+}
+
+func NewCantChangeTxCharacteristics(ctx context.Context) *Error {
+	return newError(ctx, ErrCantChangeTxn)
 }

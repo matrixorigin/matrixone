@@ -1214,7 +1214,7 @@ func (s *service) abortDeadlockTxn(wait pb.WaitTxn, err error) {
 	if activeTxn == nil {
 		return
 	}
-	activeTxn.abort(wait, err, s.logger)
+	activeTxn.abort(wait, err, s.deadlockDetector)
 }
 
 func (s *service) getLockTable(
