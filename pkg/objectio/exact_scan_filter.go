@@ -204,7 +204,8 @@ func MaterializeExactScan(ctx context.Context, entries []fileservice.IOEntry,
 			return stats, moerr.NewInvalidInputNoCtx("invalid exact scan input selection")
 		}
 	}
-	for _, p := range state.filter.predicates {
+	for i := range state.filter.predicates {
+		p := &state.filter.predicates[i]
 		if p.Column >= len(typs) || typs[p.Column].Oid != p.Type.Oid || typs[p.Column].Scale != p.Type.Scale {
 			eligible = false
 			break
@@ -343,7 +344,8 @@ func (s *ExactScanState) selectRows(selection *bitmap.Bitmap, n int) (*bitmap.Bi
 			words[nw-1] = 1<<uint(tail) - 1
 		}
 	}
-	for _, p := range s.filter.predicates {
+	for i := range s.filter.predicates {
+		p := &s.filter.predicates[i]
 		v := &s.views[p.Column]
 		if p.Compare {
 			andExactColumnsOf(v, &s.views[p.Against], p, words, n)
@@ -394,7 +396,7 @@ type exactOrdered interface {
 
 // andExactOrdered clears in words, the kept rows of the block's n rows, every
 // row where v fails p. NULL never passes.
-func andExactOrdered[T, C exactOrdered](v *vector.Vector, p ExactScanPredicate, words []uint64, n int) {
+func andExactOrdered[T, C exactOrdered](v *vector.Vector, p *ExactScanPredicate, words []uint64, n int) {
 	if v.IsConstNull() {
 		clear(words)
 		return
@@ -453,7 +455,7 @@ func andExactOrdered[T, C exactOrdered](v *vector.Vector, p ExactScanPredicate, 
 // andExactDict is andExactOrdered for a DICT vector: p is tested once per
 // dictionary entry, and each row looks its code up. The NULL code never
 // passes.
-func andExactDict[T, C exactOrdered](v *vector.Vector, p ExactScanPredicate, words []uint64, n int) {
+func andExactDict[T, C exactOrdered](v *vector.Vector, p *ExactScanPredicate, words []uint64, n int) {
 	var dict vector.Vector
 	v.DictEntries(&dict)
 	values := vector.MustFixedColNoTypeCheck[T](&dict)

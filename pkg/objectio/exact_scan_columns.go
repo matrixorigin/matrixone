@@ -29,7 +29,7 @@ func exactCompareNeedsGeneric(v *vector.Vector) bool {
 // andExactColumnsOf clears in words every row of the block's n rows where
 // a Op b fails for p, a comparison of two columns. A NULL in either never
 // passes.
-func andExactColumnsOf(a, b *vector.Vector, p ExactScanPredicate, words []uint64, n int) {
+func andExactColumnsOf(a, b *vector.Vector, p *ExactScanPredicate, words []uint64, n int) {
 	switch p.Type.Oid {
 	case types.T_int8:
 		andExactColumns[int8, int8](a, b, p.Op, words, n)
