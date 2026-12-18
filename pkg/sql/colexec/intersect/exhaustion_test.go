@@ -140,6 +140,7 @@ func TestIntersectStopsAfterAllBuildKeysMatch(t *testing.T) {
 		probe     [][]int64
 		want      []int64
 		wantNulls []uint64
+		shared    bool
 		wantCalls int
 		wantFinds int
 	}{
@@ -147,6 +148,8 @@ func TestIntersectStopsAfterAllBuildKeysMatch(t *testing.T) {
 		{name: "partially filled final batch", build: [][]int64{{0, 1}}, probe: [][]int64{{0, 9, 1, 8}, {0}}, want: []int64{0, 1}, wantCalls: 1, wantFinds: 1},
 		{name: "late exhaustion", build: [][]int64{{0}}, probe: [][]int64{{9}, {8, 0}, {7}}, want: []int64{0}, wantCalls: 2, wantFinds: 2},
 		{name: "never exhausted", build: [][]int64{{0, 1}}, probe: [][]int64{{0, 9}, {8}}, want: []int64{0}, wantCalls: 3, wantFinds: 2},
+		{name: "shared last match", shared: true, build: [][]int64{{0}}, probe: [][]int64{{0}, {8}}, want: []int64{0}, wantCalls: 3, wantFinds: 1},
+		{name: "shared empty build", shared: true, probe: [][]int64{{0}}, wantCalls: 2, wantFinds: 0},
 		{name: "empty build", probe: [][]int64{{0}}, wantCalls: 0, wantFinds: 0},
 	}
 	for _, tt := range tests {
@@ -162,6 +165,7 @@ func TestIntersectStopsAfterAllBuildKeysMatch(t *testing.T) {
 			}
 			probe := newIntersectScriptChild(probeBatches)
 			arg, itr := prepareIntersectExhaustion(t, proc, build, probe)
+			arg.SharedProbe = tt.shared
 			defer closeIntersectExhaustion(t, arg, proc)
 			got, gotNulls, _, err := collectIntersectExhaustion(proc, arg)
 			require.NoError(t, err)
@@ -256,6 +260,21 @@ func TestIntersectExhaustionPreservesYieldErrorsAndCancellation(t *testing.T) {
 		_, _, _, err := collectIntersectExhaustion(proc, arg)
 		require.ErrorIs(t, err, injected)
 		require.Equal(t, 2, probe.calls)
+		require.Equal(t, 1, itr.finds)
+	})
+
+	t.Run("shared probe yields then fails after last match", func(t *testing.T) {
+		proc := testutil.NewProcess(t)
+		probe := newIntersectScriptChild([]*batch.Batch{intersectExhaustionBatch(proc, []int64{0}, nil)})
+		probe.yieldAt, probe.failAt = 2, 3
+		probe.err = errors.New("shared input failure")
+		arg, itr := prepareIntersectExhaustion(t, proc, []*batch.Batch{intersectExhaustionBatch(proc, []int64{0}, nil)}, probe)
+		arg.SharedProbe = true
+		defer closeIntersectExhaustion(t, arg, proc)
+		got, _, statuses, err := collectIntersectExhaustion(proc, arg)
+		require.ErrorIs(t, err, probe.err)
+		require.Equal(t, []int64{0}, got)
+		require.Equal(t, []vm.ExecStatus{vm.ExecNext, vm.ExecYield}, statuses)
 		require.Equal(t, 1, itr.finds)
 	})
 
