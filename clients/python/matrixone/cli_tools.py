@@ -1072,13 +1072,13 @@ class MatrixOneCLI(cmd.Cmd):
             cdc_health --strict
             cdc_health --details
 
-        When a numeric threshold or ``--threshold`` is provided, it overrides the
-        default 10 minute tolerance used to detect late watermarks. ``--strict``
-        applies a zero minute tolerance (useful for quick smoke checks).
+        By default, allow the task frequency plus 10 minutes, or 10 minutes if
+        the frequency is unavailable. A numeric threshold or ``--threshold`` sets
+        an explicit tolerance instead. ``--strict`` applies zero tolerance.
         """
 
         tokens = [token for token in arg.strip().split() if token]
-        threshold_delta = datetime.timedelta(minutes=10)
+        threshold_delta = None
         task_filter: Optional[str] = None
         strict_mode = False
         show_details = False
@@ -1110,13 +1110,13 @@ class MatrixOneCLI(cmd.Cmd):
         if strict_mode:
             threshold_delta = datetime.timedelta(0)
 
-        threshold_display = _format_duration(threshold_delta)
+        threshold_display = (
+            _format_duration(threshold_delta) if threshold_delta is not None else "10m plus task frequency if available"
+        )
 
         if not self.client:
             print("❌ Not connected. Use 'connect' first.")
             return
-
-        threshold = threshold_delta
 
         try:
             all_tasks = self.client.cdc.list(task_filter)
@@ -1124,7 +1124,7 @@ class MatrixOneCLI(cmd.Cmd):
             stuck_tasks = self.client.cdc.list_stuck_tasks()
             late_watermarks = self.client.cdc.list_late_table_watermarks(
                 task_name=task_filter,
-                default_threshold=threshold,
+                default_threshold=threshold_delta,
             )
         except Exception as exc:
             print(f"{Colors.RED}❌ CDC health check failed: {exc}{Colors.RESET}")
