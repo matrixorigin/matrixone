@@ -338,7 +338,7 @@ The current defaults are:
 | H, running calls | Worker: one per CPU the worker may run on, at least 8; H per account, H/2 per owner (`handler-slots`) | Advertised in version 2 capabilities (version 1 still reports 8/8/4); admission is all-or-nothing. |
 | P, live handler children | Worker: 2H, half of them per account (`pool-children`) | At P, the least recently used idle child is killed first; when every child is active the call fails as when H is full. |
 | Child retirement | Worker: 60 s idle, 10 min age, 65,536 batches or 64 GiB of work (`pool-idle-time`, `pool-max-age`, `pool-work-batches`) | Checked when a call ends and by the pool's maintenance thread. |
-| Child memory | Worker: 2 GiB per child (`child-memory`); a quarter of the worker's memory limit for the pool (`pool-memory`) | Read from `/proc/<pid>/statm` after each call: a child over its limit retires; over the pool limit, idle children retire, least recently used first. |
+| Child memory | Worker: 2 GiB per child (`child-memory`); a quarter of the worker's memory limit for the pool (`pool-memory`) | Resident memory is sampled when a reusable child returns to the pool. A child over its limit retires. Over the pool limit, idle children retire in least recently used order. |
 | Execution groups | Worker: lease of at least the request timeout and the idle time; H/2 pinned groups per account (`pool-pinned-per-account`) | Reset, Free and cancel send `CloseGroup` asynchronously; it never delays a statement, and the lease ends a group whose close is lost. |
 | Batch | CN/worker: 16 MiB and 65,536 rows | Each Arrow batch is bounded before transfer. |
 | Invocation | CN/worker: 1,048,576 rows; CN result: 256 MiB | Result bound is per invocation; the in-flight budget bounds their sum. |
@@ -346,6 +346,11 @@ The current defaults are:
 | CN terminal state | 8,192 entries, 8 MiB, 10 min | Active entries plus tombstones and separately reserved closed-group fences are bounded. |
 | Worker terminal state | 10,000 entries, 16 MiB, 5 min | Independent bound; worker values intentionally differ from CN values. |
 | Worker pending cleanup | 10,000 invocations | Derived from worker ledger capacity; cleanup failure retains ownership rather than releasing H. |
+
+The worker reads child RSS in bytes from `/proc/<pid>/statm` on Linux and
+from the system process API in macOS development and test environments. RSS
+sampling on other platforms is best effort. An unavailable sample counts as
+zero, which can underestimate the pool's resident memory.
 
 The in-flight result budget bounds the result vectors of running calls, whatever
 K is; it is not a process-wide RSS limit. Arrow/IPC, pickle/pipe,
