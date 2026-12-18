@@ -199,6 +199,13 @@ func TestParenthesizedPaginationOrderSubqueryKeepsPhysicalScan(t *testing.T) {
 			"(select max(dir) from sort_direction) desc limit 1) select column_0 from pick) limit 1", 1},
 		{"values_order_carry", inner + " order by i * (with pick as (values row(-1), row(1) order by column_0 * " +
 			"(select max(dir) from sort_direction) * k desc limit 1) select column_0 from pick) limit 1", 1},
+		{"parenthesized_values_order_carry", inner + " order by i * (with pick as ((values row(-1), row(1)) order by column_0 * " +
+			"(select max(dir) from sort_direction) * k desc limit 1) select column_0 from pick) limit 1", 1},
+		{"nested_values_order_carry", inner + " order by i * (with pick as (((values row(-1), row(1))) order by column_0 * " +
+			"(select max(dir) from sort_direction) * k desc limit 1) select column_0 from pick) limit 1", 1},
+		{"values_order_with_local_cte", inner + " order by i * (with pick as " +
+			"((with sort_direction as (select -1 as dir) (values row(-1), row(1))) order by column_0 * " +
+			"(select max(dir) from sort_direction) * k desc limit 1) select column_0 from pick) limit 1", 0},
 		{"derived_alias_carry", "with src as (select * from (select 10 as old_key, 1 as i union all select 20, 2) as d(k, i)) " +
 			"insert into constraint_test.emp (empno) (with sort_direction as (select 1 as dir) select i from src) " +
 			"order by k * (select max(dir) from sort_direction) limit 1", 1},
@@ -236,6 +243,7 @@ func TestPageScalarValuesFreeNames(t *testing.T) {
 	qualifiedColumn.NumParts = 2
 	qualifiedColumn.CStrParts[1] = tree.NewCStr("src", 1)
 	sortKey := tree.NewUnresolvedColName("k")
+	limitKey := tree.NewUnresolvedColName("lim")
 	rows := []tree.Exprs{{rowColumn}}
 	orders := tree.OrderBy{{Expr: localColumn}, {Expr: qualifiedColumn}, {Expr: sortKey}}
 	for _, tc := range []struct {
@@ -245,6 +253,9 @@ func TestPageScalarValuesFreeNames(t *testing.T) {
 	}{
 		{"statement", &tree.ValuesStatement{Rows: rows, OrderBy: orders}, []*tree.UnresolvedName{rowColumn, qualifiedColumn, sortKey}, nil},
 		{"clause", &tree.Select{Select: &tree.ValuesClause{Rows: rows}, OrderBy: orders}, []*tree.UnresolvedName{rowColumn, qualifiedColumn, sortKey}, nil},
+		{"wrapped_statement", &tree.Select{
+			Select: &tree.ValuesStatement{Rows: rows}, OrderBy: orders, Limit: &tree.Limit{Count: limitKey},
+		}, []*tree.UnresolvedName{rowColumn, qualifiedColumn, sortKey, limitKey}, nil},
 		{"uneven_width", &tree.ValuesStatement{Rows: []tree.Exprs{{rowColumn}, {}}, OrderBy: orders},
 			[]*tree.UnresolvedName{rowColumn}, []*tree.UnresolvedName{localColumn, qualifiedColumn, sortKey}},
 	} {
@@ -256,6 +267,56 @@ func TestPageScalarValuesFreeNames(t *testing.T) {
 			require.Equal(t, tc.free, free)
 			require.Equal(t, tc.uncertain, uncertain)
 			require.Same(t, rowColumn, free[0])
+		})
+	}
+}
+
+func TestPageScalarWrappedFreeNames(t *testing.T) {
+	for _, tc := range []struct {
+		name, sql       string
+		free, uncertain []string
+	}{
+		{"values", "(values row(row_key)) order by column_0, k limit lim offset off_key",
+			[]string{"row_key", "k", "lim", "off_key"}, nil},
+		{"nested_values", "((values row(row_key))) order by column_0, k limit lim",
+			[]string{"row_key", "k", "lim"}, nil},
+		{"values_with", "(with q as (select cte_key as v) (values row(row_key))) order by column_0, k, (select v from q)",
+			[]string{"row_key", "k", "cte_key"}, nil},
+		{"wrapped_select", "(select 1 as a from owned) order by a * k limit lim",
+			nil, []string{"a", "k", "lim"}},
+		{"wrapped_union", "(select 1 as a from owned union all select 2 as a) order by a * k limit lim",
+			nil, []string{"a", "k", "lim"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, tc.sql, 1)
+			require.NoError(t, err)
+			t.Cleanup(stmt.Free)
+			reserved := make(map[string]struct{})
+			var free, uncertain []string
+			ctes := 0
+			visitPageScalarFreeNames(stmt.(tree.SelectStatement), nil, func(te tree.TableExpr, withs []*tree.With) []string {
+				table := te.(*tree.AliasedTableExpr).Expr.(*tree.TableName)
+				if table.ObjectName == "owned" {
+					return []string{"k"}
+				}
+				require.Equal(t, tree.Identifier("q"), table.ObjectName)
+				require.Len(t, withs, 1)
+				require.Equal(t, tree.Identifier("q"), withs[0].CTEs[0].Name.Alias)
+				ctes++
+				return []string{"v"}
+			}, reserved, func(ref *tree.UnresolvedName) {
+				free = append(free, ref.ColName())
+			}, func(ref *tree.UnresolvedName) {
+				uncertain = append(uncertain, ref.ColName())
+			})
+			require.Equal(t, tc.free, free)
+			require.Equal(t, tc.uncertain, uncertain)
+			if tc.free != nil {
+				require.Contains(t, reserved, "column_0")
+			}
+			if tc.name == "values_with" {
+				require.Equal(t, 1, ctes)
+			}
 		})
 	}
 }

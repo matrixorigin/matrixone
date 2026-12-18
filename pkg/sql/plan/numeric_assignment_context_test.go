@@ -956,6 +956,106 @@ func TestPreparedNumericContextUsesPaginatedValuesCTEProjection(t *testing.T) {
 	}
 }
 
+func TestPreparedNumericContextUsesPaginatedTableFunctionProjection(t *testing.T) {
+	const target = "dst_num (i, j, sal) "
+	const source = "(with v(i) as (values row(1)) select "
+	const function = "generate_series(1, 1) as g"
+	const joined = " from v cross join " + function
+	const projection = source + "v.*, g.*, ? + ? as sal" + joined + " limit 2)"
+	const outerLimit = " limit 1"
+	for _, tc := range []struct{ name, sql string }{
+		{"no_outer_limit", "insert into " + target + projection},
+		{"outer_limit", "insert into " + target + projection + outerLimit},
+		{"explicit_columns", "insert into " + target + source + "v.i, g.result, ? + ? as sal" + joined + " limit 2)" + outerLimit},
+		{"unqualified_star", "insert into " + target + source + "*, ? + ? as sal" + joined + " limit 2)" + outerLimit},
+		{"column_alias", "insert into " + target + projection + outerLimit},
+		{"comma_join", "insert into " + target + source + "*, ? + ? as sal from v, " + function + " limit 2)" + outerLimit},
+		{"replace", "replace into " + target + projection + outerLimit},
+		{"keyless_odku", "insert into " + target + projection + outerLimit + " on duplicate key update sal = 0"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			optimizer := NewMockOptimizer(true, newPlanTestProcess(t))
+			ddl, err := runOneStmt(optimizer, t, "create table dst_num (i int, j int, sal decimal(7,2))")
+			require.NoError(t, err)
+			dst := ddl.GetDdl().GetCreateTable().GetTableDef()
+			dst.Cols = append(dst.Cols, &planpb.ColDef{
+				Name: catalog.Row_ID, Typ: planpb.Type{Id: int32(types.T_Rowid)}, Hidden: true,
+			})
+			dst.Name2ColIndex = make(map[string]int32, len(dst.Cols))
+			for i, col := range dst.Cols {
+				dst.Name2ColIndex[col.Name] = int32(i)
+			}
+			optimizer.ctxt.tables["dst_num"] = dst
+			optimizer.ctxt.objects["dst_num"] = &planpb.ObjectRef{SchemaName: "tpch", ObjName: "dst_num"}
+
+			var p *Plan
+			if tc.name == "column_alias" {
+				// The TVF grammar accepts a relation alias. Exercise the
+				// binder's column-alias list through the AST it consumes.
+				stmt, parseErr := mysql.ParseOne(t.Context(), tc.sql, 1)
+				require.NoError(t, parseErr)
+				t.Cleanup(stmt.Free)
+				inner := getSelectTree(stmt.(*tree.Insert).Rows)
+				join := inner.Select.(*tree.SelectClause).From.Tables[0].(*tree.JoinTableExpr)
+				join.Right.(*tree.AliasedTableExpr).As.Cols = tree.IdentifierList{"x"}
+				sources := collectNumericProjectionSources(join.Right, "", nil)
+				require.Len(t, sources, 1)
+				builder := NewQueryBuilder(planpb.Query_SELECT, optimizer.CurrentContext(), false, false)
+				resolveNumericProjectionSourceOutputs(builder, inner, nil, sources, make(map[*tree.Select]bool))
+				require.Equal(t, []string{"x"}, sources[0].outputNames)
+				p, err = BuildPlan(optimizer.CurrentContext(), &tree.PrepareStmt{Name: "p", Stmt: stmt}, false, nil)
+			} else {
+				p, err = runOneStmt(optimizer, t, "prepare p from '"+tc.sql+"'")
+			}
+			require.NoError(t, err)
+			prepared := p.GetDcl().GetPrepare()
+			require.NotNil(t, prepared)
+			require.Len(t, prepared.GetParamTypes(), 2)
+			got := collectUniquePlanParamTypes(t, prepared.GetPlan())
+			require.Len(t, got, 2)
+			require.Equal(t, []int32{32, 32}, []int32{got[0].Id, got[1].Id})
+		})
+	}
+}
+
+func TestPreparedNumericContextUsesPaginationWithDeferredHeadings(t *testing.T) {
+	const inner = `(select h.*, ? + ? as sal from historical {snapshot="daily"} as h limit 2)`
+	const generated = `(with v(i) as (values row(1)) select h.*, ? + ? as sal from historical {snapshot="daily"} as h limit 2) limit 1`
+	for _, tc := range []struct {
+		name, sql string
+		oid       int32
+	}{
+		{"generated_page", generated, 32},
+		{"qualified_star", "select d.* from " + inner + " as d limit 1", 32},
+		{"join_with_deferred_leaf", "select d.* from " + inner + ` as d cross join historical {snapshot="daily"} as other limit 1`, 31},
+		{"join_with_placeholder", "select d.* from " + inner + " as d cross join dual limit 1", 31},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			optimizer := NewMockOptimizer(true, newPlanTestProcess(t))
+			intType := planpb.Type{Id: int32(types.T_int32)}
+			optimizer.ctxt.tables["historical"] = &planpb.TableDef{
+				Name: "historical",
+				Cols: []*planpb.ColDef{{Name: "i", Typ: intType}, {Name: "j", Typ: intType}},
+			}
+			optimizer.ctxt.objects["historical"] = &planpb.ObjectRef{SchemaName: "tpch", ObjName: "historical"}
+
+			ddl, err := runOneStmt(optimizer, t, "create table dst_num (i int, j int, sal decimal(7,2))")
+			require.NoError(t, err)
+			optimizer.ctxt.tables["dst_num"] = ddl.GetDdl().GetCreateTable().GetTableDef()
+			optimizer.ctxt.objects["dst_num"] = &planpb.ObjectRef{SchemaName: "tpch", ObjName: "dst_num"}
+
+			p, err := runOneStmt(optimizer, t, "prepare p from 'insert into dst_num (i, j, sal) "+tc.sql+"'")
+			require.NoError(t, err)
+			prepared := p.GetDcl().GetPrepare()
+			require.NotNil(t, prepared)
+			require.Len(t, prepared.GetParamTypes(), 2)
+			got := collectUniquePlanParamTypes(t, prepared.GetPlan())
+			require.Len(t, got, 2)
+			require.Equal(t, []int32{tc.oid, tc.oid}, []int32{got[0].Id, got[1].Id})
+		})
+	}
+}
+
 func TestNumericProjectionUsesResolvedCTEOutputNames(t *testing.T) {
 	for _, tc := range []struct {
 		name, definition, from string

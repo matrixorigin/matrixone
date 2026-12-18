@@ -7666,28 +7666,46 @@ func ordinaryPaginationWrap(builder *QueryBuilder, s *tree.Select, captureOrigin
 					return scanRows(sel.Rows, inherited)
 				case *tree.Select:
 					shields := inherited
-					if sel.With != nil {
-						// Definitions see earlier siblings and their own
-						// recursive declaration. The main body sees all.
-						shields = make(map[string]struct{}, len(inherited)+len(sel.With.CTEs))
-						maps.Copy(shields, inherited)
-						for _, cte := range sel.With.CTEs {
-							if cte == nil || cte.Name == nil {
-								continue
-							}
-							name := string(cte.Name.Alias)
-							if sel.With.IsRecursive && hit(name) {
-								shields[name] = struct{}{}
-							}
-							if scanSelect(cte.Stmt, shields) {
-								return true
-							}
-							if hit(name) {
-								shields[name] = struct{}{}
+					var orders tree.OrderBy
+					var limit *tree.Limit
+					for {
+						if sel.With != nil {
+							// Definitions see earlier siblings and their own
+							// recursive declaration. The main body sees all.
+							local := make(map[string]struct{}, len(shields)+len(sel.With.CTEs))
+							maps.Copy(local, shields)
+							shields = local
+							for _, cte := range sel.With.CTEs {
+								if cte == nil || cte.Name == nil {
+									continue
+								}
+								name := string(cte.Name.Alias)
+								if sel.With.IsRecursive && hit(name) {
+									shields[name] = struct{}{}
+								}
+								if scanSelect(cte.Stmt, shields) {
+									return true
+								}
+								if hit(name) {
+									shields[name] = struct{}{}
+								}
 							}
 						}
+						if orders == nil {
+							orders = sel.OrderBy
+						}
+						if limit == nil {
+							limit = sel.Limit
+						}
+						paren, ok := sel.Select.(*tree.ParenSelect)
+						if !ok || paren.Select == nil {
+							break
+						}
+						sel = paren.Select
 					}
-					return scanSelect(sel.Select, shields) || scanPage(sel.OrderBy, sel.Limit, shields)
+					// The suffix binds after WITH declarations from all
+					// parenthesis layers have entered scope.
+					return scanSelect(sel.Select, shields) || scanPage(orders, limit, shields)
 				}
 				return false
 			}
@@ -10717,6 +10735,21 @@ func seedNumericTableProjectionTypes(builder *QueryBuilder, stmt *tree.Select, c
 	}
 	sources := collectNumericProjectionSources(clause.From.Tables[0], "", nil)
 	resolveNumericProjectionSourceOutputs(builder, stmt, ctx, sources, make(map[*tree.Select]bool))
+	// A single-source star preserves the projection's positions even when
+	// its headings must be discovered by the binder. Check the FROM tree
+	// because an unsupported join leaf may be absent from sources.
+	if len(clause.Exprs) == 1 && len(sources) == 1 && sources[0].source != nil && !sources[0].outputKnown &&
+		isUnjoinedNumericProjectionSource(clause.From.Tables[0]) {
+		switch star := unwrapParenExpr(clause.Exprs[0].Expr).(type) {
+		case tree.UnqualifiedStar:
+			sources[0].targets = ctx.numericProjectionTypes
+		case *tree.UnresolvedName:
+			if star.Star && star.NumParts == 1 && strings.EqualFold(star.ColName(), sources[0].alias) {
+				sources[0].targets = ctx.numericProjectionTypes
+			}
+		}
+		return storeNumericProjectionSourceTargets(ctx, sources, false)
+	}
 	for i := range sources {
 		if !sources[i].outputKnown || sources[i].source == nil {
 			continue
@@ -11256,8 +11289,29 @@ func storeNumericTableProjectionTargetsWithMerge(
 	return changed
 }
 
+func isUnjoinedNumericProjectionSource(tableExpr tree.TableExpr) bool {
+	for {
+		switch expr := tableExpr.(type) {
+		case *tree.AliasedTableExpr:
+			tableExpr = expr.Expr
+		case *tree.ParenTableExpr:
+			tableExpr = expr.Expr
+		case *tree.JoinTableExpr:
+			if expr.Right != nil {
+				return false
+			}
+			tableExpr = expr.Left
+		case *tree.TableName, *tree.Select:
+			return true
+		default:
+			return false
+		}
+	}
+}
+
 type numericProjectionSourceInfo struct {
 	source                        *tree.Select
+	tableFunc                     *tree.TableFunction
 	sourceName                    string
 	sourceSchema                  string
 	deferMetadata                 bool
@@ -11341,6 +11395,11 @@ func collectNumericProjectionSources(
 		return collectNumericProjectionSources(expr.Expr, alias, aliasCols)
 	case *tree.Select:
 		return []numericProjectionSourceInfo{{source: expr, alias: alias, aliasCols: aliasCols}}
+	case *tree.TableFunction:
+		if alias == "" && expr.Func != nil && expr.Id() == moChangedTablesName {
+			alias = moChangedTablesName
+		}
+		return []numericProjectionSourceInfo{{tableFunc: expr, alias: alias, aliasCols: aliasCols}}
 	case *tree.TableName:
 		sourceName := string(expr.ObjectName)
 		if isPlaceholderTableName(string(expr.SchemaName), sourceName) {
@@ -11373,7 +11432,7 @@ func resolveNumericProjectionSourceOutputs(
 		}
 		var names []string
 		var ref *CTERef
-		if source.source == nil && source.sourceSchema == "" && ctx != nil {
+		if source.source == nil && source.sourceName != "" && source.sourceSchema == "" && ctx != nil {
 			ref = ctx.findCTE(source.sourceName)
 		}
 		switch {
@@ -11382,6 +11441,8 @@ func resolveNumericProjectionSourceOutputs(
 			names = numericProjectionCteSource(builder, owner, ctx, ref, visiting)
 		case source.source != nil:
 			names = numericProjectionOutputNames(builder, source.source, ctx, visiting)
+		case source.tableFunc != nil && builder != nil:
+			names = builder.tableFunctionOutputNames(source.tableFunc)
 		case source.sourceName != "":
 			names = numericPhysicalTableOutputNames(builder, *source, ctx)
 		}

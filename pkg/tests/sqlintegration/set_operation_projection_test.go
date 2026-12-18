@@ -58,6 +58,7 @@ func TestInsertParenthesizedSourcePagination(t *testing.T) {
 			const order = " order by i * (select max(dir) from sort_direction) limit 1"
 			const valuesOrder = " order by i * (with pick as (values row(-1), row(1) " +
 				"order by column_0 * (select max(dir) from sort_direction) * %s desc limit 1) select column_0 from pick) limit 1"
+			parenthesizedValuesOrder := strings.Replace(valuesOrder, "(values row(-1), row(1)", "((values row(-1), row(1))", 1)
 			const aliasedCTE = "with src as (select * from (select 10 as old_key, 1 as i union all select 20, 2) as d(%s)) "
 			const aliasSource = "(with sort_direction as (select 1 as dir) select i from src) " +
 				"order by k * (select max(dir) from sort_direction) limit 1"
@@ -73,6 +74,10 @@ func TestInsertParenthesizedSourcePagination(t *testing.T) {
 				{"values_order", insert + inner + fmt.Sprintf(valuesOrder, "i"), "2"},
 				{"values_order_legacy", insert + inner + fmt.Sprintf(valuesOrder, "k") + legacy, "2"},
 				{"values_order_unprojected", insert + inner + fmt.Sprintf(valuesOrder, "k"), "2"},
+				{"parenthesized_values_insert", insert + inner + fmt.Sprintf(parenthesizedValuesOrder, "k"), "2"},
+				{"parenthesized_values_replace", replace + inner + fmt.Sprintf(parenthesizedValuesOrder, "k"), "2"},
+				{"parenthesized_values_legacy", insert + inner + fmt.Sprintf(parenthesizedValuesOrder, "k") + legacy, "2"},
+				{"parenthesized_values_select", inner + fmt.Sprintf(parenthesizedValuesOrder, "k"), "2"},
 				{"outer_with_insert", insert + outerWith + innerNegative + order, "1"},
 				{"outer_with_legacy", insert + outerWith + innerNegative + order + legacy, "1"},
 				{"outer_with_replace", replace + outerWith + innerNegative + order, "1"},

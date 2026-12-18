@@ -312,6 +312,18 @@ func visitPageScalarFreeNames(
 		})
 	}
 
+	scanPage := func(orders tree.OrderBy, limit *tree.Limit, withs []*tree.With, frames []scope, collect bool) {
+		for _, order := range orders {
+			if order != nil {
+				scanExpr(order.Expr, withs, frames, collect)
+			}
+		}
+		if limit != nil {
+			scanExpr(limit.Count, withs, frames, collect)
+			scanExpr(limit.Offset, withs, frames, collect)
+		}
+	}
+
 	scanValues := func(rows []tree.Exprs, withs []*tree.With, frames []scope, orders tree.OrderBy, limit *tree.Limit, collect bool) {
 		// Only the suffix can resolve the VALUES output headings. Each row
 		// expression binds before the value scan introduces its columns.
@@ -329,54 +341,76 @@ func visitPageScalarFreeNames(
 			local.cols[name] = struct{}{}
 			reserved[name] = struct{}{}
 		}
-		inner := append([]scope{local}, frames...)
-		for _, order := range orders {
-			if order != nil {
-				scanExpr(order.Expr, withs, inner, collect)
-			}
-		}
-		if limit != nil {
-			scanExpr(limit.Count, withs, inner, collect)
-			scanExpr(limit.Offset, withs, inner, collect)
-		}
+		scanPage(orders, limit, withs, append([]scope{local}, frames...), collect)
 	}
 
 	scan = func(stmt tree.SelectStatement, withs []*tree.With, frames []scope, orders tree.OrderBy, collect bool) {
 		switch sel := stmt.(type) {
 		case *tree.Select:
-			if sel.With != nil {
-				// A lazy definition binds at its declaration site, not
-				// inside the FROM of whichever consumer first reads it.
-				// Later siblings are not visible; recursive definitions
-				// additionally see their own name. Keep the outer frames.
-				for i, cte := range sel.With.CTEs {
-					if cte == nil {
-						continue
-					}
-					visible := i
-					if sel.With.IsRecursive {
-						visible++
-					}
-					prefix := *sel.With
-					prefix.CTEs = prefix.CTEs[:visible]
-					declarations[cte] = declaration{
-						withs:  append([]*tree.With{&prefix}, withs...),
-						frames: frames,
-					}
+			var pageOrder tree.OrderBy
+			var pageLimit *tree.Limit
+			addSuffix := func(orders tree.OrderBy, limit *tree.Limit) {
+				// bindSelect rejects duplicate ORDER BY or LIMIT clauses.
+				if pageOrder == nil {
+					pageOrder = orders
 				}
-				withs = append([]*tree.With{sel.With}, withs...)
+				if pageLimit == nil {
+					pageLimit = limit
+				}
 			}
-			// A suffix on a parenthesized or set expression owns a different
-			// scope from its enclosed SELECT. Do not infer input ownership
-			// for such suffixes from the inner arm's local FROM.
+			for {
+				if sel.With != nil {
+					// A lazy definition binds at its declaration site, not
+					// inside the FROM of whichever consumer first reads it.
+					// Later siblings are not visible; recursive definitions
+					// additionally see their own name. Keep the outer frames.
+					for i, cte := range sel.With.CTEs {
+						if cte == nil {
+							continue
+						}
+						visible := i
+						if sel.With.IsRecursive {
+							visible++
+						}
+						prefix := *sel.With
+						prefix.CTEs = prefix.CTEs[:visible]
+						declarations[cte] = declaration{
+							withs:  append([]*tree.With{&prefix}, withs...),
+							frames: frames,
+						}
+					}
+					withs = append([]*tree.With{sel.With}, withs...)
+				}
+				paren, ok := sel.Select.(*tree.ParenSelect)
+				if !ok || paren.Select == nil {
+					break
+				}
+				addSuffix(sel.OrderBy, sel.Limit)
+				sel = paren.Select
+			}
 			switch body := sel.Select.(type) {
 			case *tree.SelectClause:
 				scan(body, withs, frames, sel.OrderBy, collect)
 			case *tree.ValuesClause:
-				scanValues(body.Rows, withs, frames, sel.OrderBy, sel.Limit, collect)
+				addSuffix(sel.OrderBy, sel.Limit)
+				scanValues(body.Rows, withs, frames, pageOrder, pageLimit, collect)
+				return
+			case *tree.ValuesStatement:
+				addSuffix(sel.OrderBy, sel.Limit)
+				addSuffix(body.OrderBy, body.Limit)
+				scanValues(body.Rows, withs, frames, pageOrder, pageLimit, collect)
+				return
 			default:
+				addSuffix(sel.OrderBy, sel.Limit)
 				scan(body, withs, frames, nil, collect)
 			}
+			// For an ORDER BY or LIMIT over a parenthesized SELECT or set
+			// expression, defer ownership to its output binder. The inner
+			// SELECT's FROM cannot establish ownership here.
+			if len(pageOrder) > 0 || pageLimit != nil {
+				scanPage(pageOrder, pageLimit, withs, append([]scope{{incomplete: true}}, frames...), collect)
+			}
+
 		case *tree.ValuesStatement:
 			scanValues(sel.Rows, withs, frames, sel.OrderBy, sel.Limit, collect)
 		case *tree.ValuesClause:
