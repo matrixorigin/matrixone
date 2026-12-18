@@ -142,12 +142,16 @@ run_cmd jq -Rc '
     then error("invalid snapshot or edge")
     else $snapshot | .edge = $edge | .decision = null end
 ' < "$tmpdir/joined" >> "$outtmp"
-run_cmd awk 'length($0) >= 262144 { exit 1 }' "$outtmp"
+# jq can exit successfully if a later input succeeds after an earlier error.
+# Count decisions actually written, excluding the format header.
+run_cmd awk 'length($0) >= 262144 { invalid=1; exit 1 }
+    END { if (invalid || NR == 0) exit 1; print NR-1 }' "$outtmp" > "$tmpdir/decision-count"
 run_cmd wc -l < "$tmpdir/snapshots.sorted" > "$tmpdir/snapshot-count"
 run_cmd wc -l < "$tmpdir/joined" > "$tmpdir/joined-count"
 read -r snapshot_count < "$tmpdir/snapshot-count"
 read -r joined_count < "$tmpdir/joined-count"
-if [[ $snapshot_count != "$joined_count" ]]; then
+read -r decision_count < "$tmpdir/decision-count"
+if [[ $snapshot_count != "$joined_count" || $snapshot_count != "$decision_count" ]]; then
     echo "snapshot merge was incomplete" >&2
     exit 1
 fi

@@ -160,6 +160,11 @@ class PreflightTest(unittest.TestCase):
         self.assertNotEqual(0, result.returncode)
         self.assertEqual("keep", self.output.read_text())
 
+    def test_malformed_row_before_valid_row_never_publishes(self):
+        result = self.run_export(["A\t0\t{}", "C\t0\t{}", "S\t41\t{", "S\t42\t" + encoded(snapshot("42"))])
+        self.assertNotEqual(0, result.returncode, result.stderr)
+        self.assertFalse(self.output.exists())
+
     def test_mysql_force_cannot_hide_query_failure(self):
         self.env["TEST_MYSQL_FORCE_FAILURE"] = "1"
         result = self.run_export([])
