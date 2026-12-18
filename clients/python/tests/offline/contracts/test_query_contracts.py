@@ -91,6 +91,51 @@ def test_legacy_filter_by_excluded_columns_do_not_break_valid_fields():
     assert q._build_select_sql()[1] == [1]
 
 
+@pytest.mark.parametrize('query_client', ['sync'], indirect=True)
+def test_legacy_update_targets_mapped_attribute_even_when_another_column_has_its_name(query_client):
+    from matrixone.orm import Query
+
+    class Renamed(declarative_base()):
+        __tablename__ = 'items'
+        key = sa.Column('id', sa.Integer, primary_key=True)
+        amount = sa.Column('value', sa.Numeric)
+        value = sa.Column('text', sa.String)
+
+    query = Query(Renamed, query_client).filter_by(key=1)
+    query.update(value='17').execute()
+    assert query_client.execute('SELECT id,value,text FROM items ORDER BY id').rows == [
+        (1, 2, '17'),
+        (2, 1, 'blue'),
+        (3, None, None),
+    ]
+    with pytest.raises(ValueError, match='Unknown model field'):
+        query.update(amount=99, typo='ignored')
+    query.update(value="O'Reilly").execute()
+    assert query_client.execute('SELECT value,text FROM items WHERE id=1').rows == [(2, "O'Reilly")]
+
+
+def test_legacy_update_preserves_quoted_column_names_and_rejects_unmapped_fields():
+    from matrixone.orm import Query
+
+    class Partial(declarative_base()):
+        __tablename__ = 'partial_update'
+        __mapper_args__ = {'exclude_properties': ['ignored']}
+        id = sa.Column(sa.Integer, primary_key=True)
+        display = sa.Column('select', sa.String)
+        price = sa.Column('cost = price', sa.Integer)
+        ignored = sa.Column(sa.Integer)
+
+    client = Mock()
+    query = Query(Partial, client).filter_by(id=3)
+    with pytest.raises(ValueError, match='Unknown model field'):
+        query.update(price=99, ignored=1).execute()
+    client.execute.assert_not_called()
+    query.update(display='new', price=12).execute()
+    client.execute.assert_called_once_with(
+        'UPDATE partial_update SET `select` = ?, `cost = price` = ? WHERE id = ?', ['new', 12, 3]
+    )
+
+
 @pytest.fixture(params=['sync', 'async'])
 def query_client(request):
     db = sqlite3.connect(':memory:')

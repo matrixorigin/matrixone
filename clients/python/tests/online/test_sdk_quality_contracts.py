@@ -87,6 +87,28 @@ def test_legacy_filter_by_preserves_mutation_scope(client, tables):
     ]
 
 
+def test_legacy_update_writes_only_the_mapped_column(client, tables):
+    from matrixone.orm import Query
+
+    model, _ = tables
+
+    class Renamed(declarative_base()):
+        __tablename__ = model.__tablename__
+        key = sa.Column('id', sa.Integer, primary_key=True)
+        amount = sa.Column('v', sa.Numeric)
+        v = sa.Column('label', sa.String(100))
+
+    query = Query(Renamed, client).filter_by(key=1)
+    query.update(v='17').execute()
+    readback = f'SELECT id,v,label FROM {model.__tablename__} ORDER BY id'
+    expected = [(1, 2, '17'), (2, 1, 'blue'), (3, None, None)]
+    assert client.execute(readback).rows == expected
+    with pytest.raises(ValueError, match='Unknown model field'):
+        query.update(amount=99, typo='ignored').execute()
+    query.execute()
+    assert client.execute(readback).rows == expected
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize('kind', ['sync', 'async'])
 @pytest.mark.parametrize('offset', [0, 1, 3])
