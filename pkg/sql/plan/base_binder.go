@@ -73,6 +73,22 @@ func (b *baseBinder) baseBindExpr(astExpr tree.Expr, depth int32, isRoot bool) (
 	}
 
 	switch exprImpl := astExpr.(type) {
+	case *tree.CatalogBoundExpr:
+		expr = DeepCopyExpr(exprImpl.Bound)
+		saved := b.bindRawMySQLSpecialType
+		b.bindRawMySQLSpecialType = true
+		defer func() { b.bindRawMySQLSpecialType = saved }()
+		err = visitGeneratedColumnRefs(expr, func(ref *plan.ColRef, target *Expr) error {
+			if ref.RelPos != 0 || ref.ColPos < 0 || int(ref.ColPos) >= len(exprImpl.Columns) {
+				return moerr.NewInternalError(b.GetContext(), "invalid catalog check column position")
+			}
+			source, bindErr := b.baseBindColRef(tree.NewUnresolvedColName(exprImpl.Columns[ref.ColPos].Name), depth, false)
+			if bindErr != nil {
+				return bindErr
+			}
+			*target = *source
+			return nil
+		})
 	case *tree.NumVal:
 		expr, err = b.bindNumVal(exprImpl, b.defaultValueBindType())
 	case *tree.TimeUnitExpr:
@@ -4045,6 +4061,71 @@ func normalizePrefixInCandidateTypes(ctx context.Context, args []*Expr) error {
 	return nil
 }
 
+// Follow value-selection functions to distinguish widening caused by BIT
+// from a wide integer or decimal explicitly supplied by the user.
+func appendExactValueDomains(dst []types.Type, expr *Expr) ([]types.Type, bool) {
+	if source := catalogExactCastSource(expr); source != nil {
+		expr = source
+	}
+	typ := makeTypeByPlan2Expr(expr)
+	fn := expr.GetF()
+	if !typ.IsDecimal() || fn == nil || fn.Func == nil {
+		return append(dst, typ), typ.Oid == types.T_bit
+	}
+	name := fn.Func.ObjName
+	if name == "least" || name == "greatest" {
+		hasBit := false
+		for _, arg := range fn.Args {
+			var bit bool
+			dst, bit = appendExactValueDomains(dst, arg)
+			hasBit = hasBit || bit
+		}
+		return dst, hasBit
+	}
+	if indexes := exactConditionalValueIndexes(name, len(fn.Args)); len(indexes) != 0 {
+		hasBit := false
+		for _, i := range indexes {
+			var bit bool
+			dst, bit = appendExactValueDomains(dst, fn.Args[i])
+			hasBit = hasBit || bit
+		}
+		return dst, hasBit
+	}
+	return append(dst, typ), false
+}
+
+func exactConditionalValueIndexes(name string, count int) []int {
+	switch name {
+	case "coalesce", "if", "iff", "case":
+		return controlFlowValueIndexes(name, count)
+	default:
+		return nil
+	}
+}
+
+func checkedBitValueDomain(args []*Expr, indexes []int) (types.Type, bool) {
+	domains := make([]types.Type, 0, len(args))
+	nestedBit := false
+	add := func(arg *Expr) {
+		var bit bool
+		domains, bit = appendExactValueDomains(domains, arg)
+		nestedBit = nestedBit || (bit && types.T(arg.Typ.Id).IsDecimal())
+	}
+	if indexes == nil {
+		for _, arg := range args {
+			add(arg)
+		}
+	} else {
+		for _, i := range indexes {
+			add(args[i])
+		}
+	}
+	if nestedBit {
+		return function.LeastGreatestWideBitDecimalType(domains)
+	}
+	return types.Type{}, false
+}
+
 func BindFuncExprImplByPlanExpr(ctx context.Context, name string, args []*Expr) (*plan.Expr, error) {
 	return bindFuncExprImplByPlanExpr(ctx, name, args, nil)
 }
@@ -4544,6 +4625,24 @@ func bindFuncExprImplByPlanExpr(ctx context.Context, name string, args []*Expr, 
 
 	// get function definition
 	fGet, err := function.GetFunctionByName(ctx, name, argsType)
+	var exactConditionalCasts []types.Type
+	if err != nil || fGet.GetReturnType().Oid == types.T_float64 {
+		if indexes := exactConditionalValueIndexes(name, len(args)); len(indexes) != 0 {
+			if target, ok := checkedBitValueDomain(args, indexes); ok {
+				casts := slices.Clone(argsType)
+				for _, i := range indexes {
+					casts[i] = target
+				}
+				if exact, exactErr := function.GetFunctionByName(ctx, name, casts); exactErr == nil {
+					fGet, err = exact, nil
+					exactConditionalCasts, _ = exact.ShouldDoImplicitTypeCast()
+					if len(exactConditionalCasts) == 0 {
+						exactConditionalCasts = casts
+					}
+				}
+			}
+		}
+	}
 	if err != nil {
 		if name == "between" {
 			leftFn, err := BindFuncExprImplByPlanExpr(ctx, ">=", []*plan.Expr{DeepCopyExpr(args[0]), args[1]})
@@ -4565,6 +4664,18 @@ func bindFuncExprImplByPlanExpr(ctx context.Context, name string, args []*Expr, 
 	funcID = fGet.GetEncodedOverloadID()
 	returnType = fGet.GetReturnType()
 	argsCastType, _ = fGet.ShouldDoImplicitTypeCast()
+	if exactConditionalCasts != nil {
+		argsCastType = exactConditionalCasts
+	}
+	if (name == "least" || name == "greatest") && returnType.Oid == types.T_float64 {
+		if target, ok := checkedBitValueDomain(args, nil); ok {
+			returnType = target
+			argsCastType = make([]types.Type, len(args))
+			for i := range argsCastType {
+				argsCastType[i] = target
+			}
+		}
+	}
 	adjustControlFlowStringMetadata(name, args, argsType, &returnType)
 	resultStringType := Type{Id: int32(returnType.Oid)}
 	stringResultCollation(name, args, &resultStringType)

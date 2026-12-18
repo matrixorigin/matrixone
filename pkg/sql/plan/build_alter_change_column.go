@@ -222,7 +222,7 @@ func buildColumnAndConstraint(
 			if deferGenerated {
 				newCol.GeneratedCol, err = deferAlterCopyGeneratedCol(ctx.GetContext(), specNewColumn)
 			} else {
-				newCol.GeneratedCol, err = buildGeneratedExpr(specNewColumn, colType, targetTableDef.Cols, ctx.GetProcess())
+				newCol.GeneratedCol, err = buildGeneratedExpr(specNewColumn, colType, targetTableDef.Cols, ctx.GetContext())
 				if err == nil {
 					err = checkGeneratedColCycle(ctx.GetContext(), targetTableDef, oldCol.Name, newCol.GeneratedCol.Expr)
 				}

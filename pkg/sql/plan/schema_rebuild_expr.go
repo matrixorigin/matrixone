@@ -71,6 +71,9 @@ func (r rebuiltSchemaExpressions) generated(ctx context.Context, name string) (*
 		return nil, nil
 	}
 	gen := DeepCopyGeneratedCol(source.GeneratedCol)
+	if !hasLegacyGeneratedComparison(gen.OriginString) {
+		gen.OriginString, _ = generatedColumnOrigin(ctx, source, r.source.Cols)
+	}
 	if !remapSchemaExprColumns(gen.Expr, r.remap) {
 		return nil, moerr.NewInvalidInputf(ctx, "generated column %q references a missing column", name)
 	}

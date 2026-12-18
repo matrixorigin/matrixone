@@ -201,11 +201,10 @@ func buildAddColumnAndConstraint(ctx CompilerContext, alterPlan *plan.AlterTable
 			}
 			newCol.OnUpdate = onUpdateExpr
 		case *tree.AttributeGeneratedAlways:
-			generatedCol, err := deferAlterCopyGeneratedCol(ctx.GetContext(), specNewColumn)
+			newCol.GeneratedCol, err = deferAlterCopyGeneratedCol(ctx.GetContext(), specNewColumn)
 			if err != nil {
 				return nil, err
 			}
-			newCol.GeneratedCol = generatedCol
 			//default:
 			//	return nil, moerr.NewNotSupported(ctx.GetContext(), "unsupport column definition %v", attribute)
 		}

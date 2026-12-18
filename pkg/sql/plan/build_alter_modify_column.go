@@ -101,9 +101,14 @@ func ModifyColumn(
 		)
 	}
 
-	// If the column is referenced by a generated column, block the modification
-	if err := checkColumnWithGeneratedDependency(cctx.GetContext(), tableDef, nColName); err != nil {
-		return err
+	redefinesGenerated := oCol.GeneratedCol != nil && slices.ContainsFunc(nColSpec.Attributes, func(attr tree.ColumnAttribute) bool {
+		_, ok := attr.(*tree.AttributeGeneratedAlways)
+		return ok
+	})
+	if !redefinesGenerated {
+		if err := checkColumnWithGeneratedDependency(cctx.GetContext(), tableDef, nColName); err != nil {
+			return err
+		}
 	}
 
 	err := updateNewColumnInTableDef(cctx, tableDef, oCol, nColSpec, nPos, alterCtx)
@@ -122,53 +127,49 @@ func modifyColPosition(
 	oCol, nCol *ColDef,
 	pos *tree.ColumnPosition,
 ) error {
-	if pos != nil && pos.Typ != tree.ColumnPositionNone {
-		// Find old column position before removing
-		oldPos := int32(-1)
-		for i, col := range tableDef.Cols {
-			if sqlcompat.EqualFold(col.Name, oCol.Name) {
-				oldPos = int32(i)
-				break
+	// Callers may supply the original column from outside this detached table.
+	oldCols := tableDef.Cols
+	oldPos := -1
+	for i, col := range oldCols {
+		if col == oCol || (col.ColId == oCol.ColId && sqlcompat.EqualFold(col.Name, oCol.Name)) {
+			if oldPos != -1 {
+				return moerr.NewInternalErrorf(ctx, "duplicate slot for column %s", oCol.Name)
 			}
+			oldPos = i
 		}
-
-		// delete old column
-		tableDef.Cols = RemoveIf[*ColDef](tableDef.Cols, func(col *ColDef) bool {
-			return sqlcompat.EqualFold(col.Name, oCol.Name)
-		})
-
-		targetPos, err := findPositionRelativeColumn(ctx, tableDef.Cols, pos)
+	}
+	if oldPos == -1 {
+		return moerr.NewInternalErrorf(ctx, "missing slot for column %s", oCol.Name)
+	}
+	if pos != nil && pos.Typ != tree.ColumnPositionNone {
+		remaining := make([]*ColDef, 0, len(oldCols)-1)
+		remaining = append(remaining, oldCols[:oldPos]...)
+		remaining = append(remaining, oldCols[oldPos+1:]...)
+		targetPos, err := findPositionRelativeColumn(ctx, remaining, pos)
 		if err != nil {
 			return err
 		}
-		tableDef.Cols = append(
-			tableDef.Cols[:targetPos],
-			append([]*ColDef{nCol}, tableDef.Cols[targetPos:]...)...,
-		)
-		// Moving a column preserves references to the moved slot, too.
+		tableDef.Cols = slices.Insert(remaining, targetPos, nCol)
+		// Later clauses still run dependency guards against the scratch schema.
+		positions := make(map[*ColDef]int32, len(oldCols))
+		for i, col := range tableDef.Cols {
+			positions[col] = int32(i)
+		}
+		positions[oldCols[oldPos]] = int32(targetPos)
 		for _, col := range tableDef.Cols {
-			if expr := col.GeneratedCol.GetExpr(); expr != nil {
-				remapSchemaExprColumns(expr, func(pos int32) (int32, bool) {
-					if pos == oldPos {
-						return int32(targetPos), true
+			if expr := col.GetGeneratedCol().GetExpr(); expr != nil {
+				if err := visitGeneratedColumnRefs(expr, func(ref *plan.ColRef, _ *Expr) error {
+					if ref.RelPos == 0 && ref.ColPos >= 0 && int(ref.ColPos) < len(oldCols) {
+						ref.ColPos = positions[oldCols[ref.ColPos]]
 					}
-					if pos > oldPos {
-						pos--
-					}
-					if pos >= int32(targetPos) {
-						pos++
-					}
-					return pos, true
-				})
+					return nil
+				}); err != nil {
+					return err
+				}
 			}
 		}
 	} else {
-		for i, col := range tableDef.Cols {
-			if sqlcompat.EqualFold(col.Name, oCol.Name) {
-				tableDef.Cols[i] = nCol
-				break
-			}
-		}
+		tableDef.Cols[oldPos] = nCol
 	}
 	return nil
 }

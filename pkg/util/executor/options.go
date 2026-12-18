@@ -617,3 +617,44 @@ func (opts StatementOption) WithSkipIndexTaskRegistration() StatementOption {
 func (opts StatementOption) SkipIndexTaskRegistration() bool {
 	return opts.skipIndexTaskRegistration
 }
+
+// WithGeneratedDecimalReconcile requests a repair-only COPY of a catalog table.
+// A consistent table is left in place.
+func (opts StatementOption) WithGeneratedDecimalReconcile(cols []string) StatementOption {
+	opts.generatedDecimalReconcile = cols
+	return opts
+}
+
+func (opts StatementOption) GeneratedDecimalReconcile() []string {
+	return opts.generatedDecimalReconcile
+}
+
+// WithGeneratedDecimalRepairGuard validates operation-wide constraints after a
+// locked reconciliation scan detects drift and before COPY starts writing.
+func (opts StatementOption) WithGeneratedDecimalRepairGuard(guard func(*plan.AlterTable, map[string]bool) error) StatementOption {
+	opts.generatedDecimalRepairGuard = guard
+	return opts
+}
+
+func (opts StatementOption) GeneratedDecimalRepairGuard() func(*plan.AlterTable, map[string]bool) error {
+	return opts.generatedDecimalRepairGuard
+}
+
+func (opts StatementOption) WithGeneratedDecimalCheck(check *GeneratedDecimalCheck) StatementOption {
+	opts.generatedDecimalCheck = check
+	return opts
+}
+
+func (opts StatementOption) GeneratedDecimalCheck() *GeneratedDecimalCheck {
+	return opts.generatedDecimalCheck
+}
+
+// WithLowerCaseTableNames overrides parsing for physical catalog identifiers.
+func (opts StatementOption) WithLowerCaseTableNames(lower *int64) StatementOption {
+	opts.lowerCaseTableNames = lower
+	return opts
+}
+
+func (opts StatementOption) LowerCaseTableNames() *int64 {
+	return opts.lowerCaseTableNames
+}

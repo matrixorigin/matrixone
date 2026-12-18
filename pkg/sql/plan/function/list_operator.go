@@ -19,6 +19,11 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 )
 
+func multiplyNeedsWideDecimal(typ types.Type) bool {
+	return typ.Oid == types.T_int64 || typ.Oid == types.T_uint64 ||
+		(typ.Oid == types.T_bit && (typ.Width <= 0 || typ.Width > 59))
+}
+
 func comparisonTypeCastRule(left, right types.Type) (bool, types.Type, types.Type) {
 	if isDatetimeTimestampComparison(left, right) {
 		return false, left, right
@@ -33,7 +38,37 @@ func enumNumericComparisonCastRule(left, right types.Type) (bool, types.Type, ty
 		(right.Oid == types.T_enum && left.Oid.IsDecimal()) {
 		return true, types.T_float64.ToType(), types.T_float64.ToType()
 	}
-	return fixedTypeCastRule1(left, right)
+	hasCast, castLeft, castRight := fixedTypeCastRule1(left, right)
+	if castLeft.Oid.IsDecimal() && castRight.Oid.IsDecimal() &&
+		(!integerDecimalTargetHoldsDomain(left, castLeft) || !integerDecimalTargetHoldsDomain(right, castRight)) {
+		// Integer -> DECIMAL casts enforce the target width (#30367, #34559).
+		// A synthesized comparison target that cannot hold an integer
+		// operand's domain (e.g. BIGINT/TIME as DECIMAL64(18,0)) is replaced
+		// by one common domain holding both operands. Sufficient targets keep
+		// their width and scale.
+		if target, ok := decimalComparisonTarget([]types.Type{castLeft, castRight}, []types.Type{left, right}); ok {
+			return true, target, target
+		}
+	}
+	return hasCast, castLeft, castRight
+}
+
+// integerDecimalTargetHoldsDomain reports whether a synthesized DECIMAL
+// target can represent every value of an integer-family source, including
+// BIT(n). Non-integer sources and zero-width (undeclared precision) targets
+// always qualify.
+func integerDecimalTargetHoldsDomain(source, target types.Type) bool {
+	digits, ok := IntegerDecimalDigits(source)
+	return !ok || target.Width <= 0 || digits <= target.Width-target.Scale
+}
+
+func hasDecimalComparisonIntegerSource(inputs []types.Type) bool {
+	for _, input := range inputs {
+		if _, ok := IntegerDecimalDigits(input); ok {
+			return true
+		}
+	}
+	return false
 }
 
 func isDatetimeTimestampComparison(left, right types.Type) bool {
@@ -50,7 +85,8 @@ func decimalComparisonTarget(targets, inputs []types.Type) (types.Type, bool) {
 		if targets[i].Oid.TypeLen() > target.Oid.TypeLen() {
 			target = targets[i]
 		}
-		if input.Oid.IsDecimal() || input.IsIntOrUint() {
+		_, integer := IntegerDecimalDigits(input)
+		if input.Oid.IsDecimal() || integer {
 			sources[i] = input
 			if input.Oid.IsDecimal() && input.Width <= 0 {
 				sources[i].Width = input.Oid.ToType().Width
@@ -332,6 +368,12 @@ var supportedOperators = []FuncNew{
 
 			if t01.Oid == types.T_decimal64 || t01.Oid == types.T_decimal128 || t01.Oid == types.T_decimal256 {
 				if t01.Scale != t1.Scale || t02.Scale != t2.Scale {
+					return newCheckResultWithFailure(failedFunctionParametersWrong)
+				}
+				// betweenImpl compares raw coefficients. A widened integer
+				// comparison domain is derived per pair, so it must not leave
+				// the two pairs with different scales.
+				if t01.Scale != t02.Scale && hasDecimalComparisonIntegerSource(inputs) {
 					return newCheckResultWithFailure(failedFunctionParametersWrong)
 				}
 			}
@@ -1742,7 +1784,7 @@ var supportedOperators = []FuncNew{
 				if isMixedUnsignedInteger(inputs[0], inputs[1]) {
 					return newCheckResultWithCast(2, integerDomainOperands(inputs))
 				}
-				has, t1, t2 := fixedTypeCastRule1(inputs[0], inputs[1])
+				has, t1, t2 := arithmeticTypeCastRule1(inputs[0], inputs[1])
 				if has {
 					if plusOperatorSupportsVectorScalar(t1, t2) {
 						return newCheckResultWithCast(1, []types.Type{t1, t2})
@@ -1831,7 +1873,7 @@ var supportedOperators = []FuncNew{
 				if isMixedUnsignedInteger(inputs[0], inputs[1]) {
 					return newCheckResultWithCast(2, integerDomainOperands(inputs))
 				}
-				has, t1, t2 := fixedTypeCastRule1(inputs[0], inputs[1])
+				has, t1, t2 := arithmeticTypeCastRule1(inputs[0], inputs[1])
 				if has {
 					if minusOperatorSupportsVectorScalar(t1, t2) {
 						return newCheckResultWithCast(1, []types.Type{t1, t2})
@@ -1927,19 +1969,20 @@ var supportedOperators = []FuncNew{
 				if isMixedUnsignedInteger(inputs[0], inputs[1]) {
 					return newCheckResultWithCast(2, integerDomainOperands(inputs))
 				}
-				has, t1, t2 := fixedTypeCastRule1(inputs[0], inputs[1])
+				has, t1, t2 := arithmeticTypeCastRule1(inputs[0], inputs[1])
 				if has {
 					// Multiply-specific: when coercion promotes intN×D64 to
 					// D128×D128, downgrade to D64×D64. The d64Mul kernel produces
 					// D128 output so overflow is impossible, and it's ~4× faster
 					// than d128Mul (1 vs 4 hardware MUL instructions).
-					// Exclude uint64 (values > max_int64 can't fit in D64=int64).
+					// A signed/unsigned BIGINT or BIT(60..64) needs
+					// more than 18 decimal digits. BIT(59) still fits.
 					if t1.Oid == types.T_decimal128 && t2.Oid == types.T_decimal128 {
 						i0, i1 := inputs[0].Oid, inputs[1].Oid
 						hasD64 := i0 == types.T_decimal64 || i1 == types.T_decimal64
 						noD128 := i0 != types.T_decimal128 && i1 != types.T_decimal128
-						noU64 := i0 != types.T_uint64 && i1 != types.T_uint64
-						if hasD64 && noD128 && noU64 {
+						noWideInt := !multiplyNeedsWideDecimal(inputs[0]) && !multiplyNeedsWideDecimal(inputs[1])
+						if hasD64 && noD128 && noWideInt {
 							t1 = types.T_decimal64.ToType()
 							t2 = types.T_decimal64.ToType()
 							SetTargetScaleFromSource(&inputs[0], &t1)
@@ -2037,7 +2080,7 @@ var supportedOperators = []FuncNew{
 		layout:     BINARY_ARITHMETIC_OPERATOR,
 		checkFn: func(overloads []overload, inputs []types.Type) checkResult {
 			if len(inputs) == 2 {
-				has, t1, t2 := fixedTypeCastRule2(inputs[0], inputs[1])
+				has, t1, t2 := arithmeticTypeCastRule2(inputs[0], inputs[1])
 				if has {
 					if divOperatorSupportsVectorScalar(t1, t2) {
 						return newCheckResultWithCast(1, []types.Type{t1, t2})
@@ -2121,7 +2164,7 @@ var supportedOperators = []FuncNew{
 					return newCheckResultWithSuccess(0)
 				}
 				// Then check with type casting
-				has, t1, t2 := fixedTypeCastRule2(inputs[0], inputs[1])
+				has, t1, t2 := arithmeticTypeCastRule2(inputs[0], inputs[1])
 				if has && integerDivOperatorSupports(t1, t2) {
 					return newCheckResultWithCast(0, []types.Type{t1, t2})
 				}
@@ -2159,7 +2202,7 @@ var supportedOperators = []FuncNew{
 		layout:     BINARY_ARITHMETIC_OPERATOR,
 		checkFn: func(overloads []overload, inputs []types.Type) checkResult {
 			if len(inputs) == 2 {
-				has, t1, t2 := fixedTypeCastRule1(inputs[0], inputs[1])
+				has, t1, t2 := arithmeticTypeCastRule1(inputs[0], inputs[1])
 				if has {
 					if modOperatorSupports(t1, t2) {
 						return newCheckResultWithCast(0, []types.Type{t1, t2})
