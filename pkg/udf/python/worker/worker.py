@@ -2937,8 +2937,40 @@ def _memory_limit_bytes() -> int:
         return 8 << 30
 
 
+_proc_pidinfo = None
+if sys.platform == "darwin" and not _HANDLER_ENTRY:
+    try:
+        import ctypes
+
+        _proc_pidinfo = ctypes.CDLL("/usr/lib/libSystem.B.dylib").proc_pidinfo
+    except (ImportError, OSError, AttributeError):
+        pass
+    else:
+        # struct proc_taskinfo in the macOS SDK's sys/proc_info.h.
+        class _ProcTaskInfo(ctypes.Structure):
+            _fields_ = [
+                ("virtual_size", ctypes.c_uint64),
+                ("resident_size", ctypes.c_uint64),
+                ("cpu_times", ctypes.c_uint64 * 4),
+                ("counters", ctypes.c_int32 * 12),
+            ]
+
+        _PROC_PIDTASKINFO = 4
+        _PROC_TASKINFO_SIZE = ctypes.sizeof(_ProcTaskInfo)
+        _proc_pidinfo.argtypes = (
+            ctypes.c_int, ctypes.c_int, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_int
+        )
+        _proc_pidinfo.restype = ctypes.c_int
+
+
 def _resident_bytes(pid: int) -> int:
-    """A process's resident size from /proc, or 0 where /proc is absent."""
+    """Return process RSS in bytes from Linux procfs or macOS, or 0 if unavailable."""
+    if sys.platform == "darwin":
+        if _proc_pidinfo is None or not 0 < pid < (1 << 31):
+            return 0
+        info = _ProcTaskInfo()
+        size = _proc_pidinfo(pid, _PROC_PIDTASKINFO, 0, ctypes.byref(info), _PROC_TASKINFO_SIZE)
+        return info.resident_size if size == _PROC_TASKINFO_SIZE else 0
     try:
         with open(f"/proc/{pid}/statm", "rb") as file:
             fields = file.read().split()

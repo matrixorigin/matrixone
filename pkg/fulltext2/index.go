@@ -267,8 +267,8 @@ type globalStats struct {
 	n         int64
 	avgDocLen float64
 	idx       *Index
-	// The ranked DAAT path opts in. Streaming and dense scoring keep the
-	// position working set to one segment at a time.
+	// Ranked DAAT and NL streamPhrase opt in to parallel phrase DF. Boolean
+	// streaming and dense scoring count phrase DF one segment at a time.
 	parallelPhraseDF bool
 	// mu guards dfCache/phraseDfCache. The serial search path never contends; the
 	// parallel multi-segment search (SearchBoolean with threadsSearch) shares ONE gs
@@ -457,7 +457,10 @@ func (gs *globalStats) phraseDf(slots []phraseSlot) int {
 	idx := gs.idx
 	countSegment := func(si int) int {
 		seg := idx.segments[si]
-		if len(slots) == 1 && !slots[0].star {
+		if isLonePrefixPhrase(slots) {
+			return seg.singlePrefixPhraseDF(slots[0].term, idx.liveOrd[si])
+		}
+		if len(slots) == 1 {
 			return idx.liveSinglePhraseDF(si, seg, slots[0].term)
 		}
 		count := 0
@@ -646,10 +649,14 @@ func (idx *Index) SearchBoolean(q BoolQuery, algo ScoreAlgo, k int, filter *pref
 	if k <= 0 || idx.globalN == 0 {
 		return nil, nil
 	}
-	c, singlePhrase := singleExactPhrase(q)
+	c, singlePhrase := singleTopKPhrase(q)
 	if singlePhrase && c.canDeferPhraseIDF() {
 		top := idx.collectPhraseTopK(c.phrase, algo, k, filter)
 		return top.booleanResults(idx.segments, idx.globalN, c.weight), nil
+	}
+	prefixesFit := idx.admitsPrefixCursors(q)
+	if prefixesFit && pureSinglePrefixMust(q) {
+		return idx.searchSinglePrefixMust(q, algo, k, filter), nil
 	}
 	gs := idx.newGlobalStats()
 	// Ranked bag-of-words high-df cutoff (fulltext2_search_df_cutoff, carried on the query):
@@ -660,9 +667,9 @@ func (idx *Index) SearchBoolean(q BoolQuery, algo ScoreAlgo, k int, filter *pref
 		q.should = idx.highDFKept(clauses, gs, q.dfCutoff)
 	}
 	_, conjunctive := conjunctiveTerms(q)
-	if !singlePhrase && !conjunctive && !disjunctive && isDAATBoolean(q) {
+	if prefixesFit && !singlePhrase && !conjunctive && !disjunctive && isDAATBoolean(q) {
 		// Score one segment at a time and retain only k candidates across the
-		// query. The global DF pass has its own position scratch budget.
+		// query. The global DF pass has separate scratch and bitmap budgets.
 		gs.parallelPhraseDF = true
 		var top daatTopK
 		for si, seg := range idx.segments {
@@ -775,7 +782,12 @@ func (idx *Index) mergeTopK(heaps []*topKHeap, k int) []Result {
 	return out
 }
 
+const concurrentPrefixSlots = 16
+
 func (idx *Index) phraseWorkers(slots []phraseSlot) int {
+	if isLonePrefixPhrase(slots) {
+		return idx.prefixMustWorkers(1)
+	}
 	workers := min(len(idx.segments), int(vectorindex.GetConcurrency(int64(idx.threadsSearch))))
 	prefixSlots := 0
 	for _, slot := range slots {
@@ -786,16 +798,18 @@ func (idx *Index) phraseWorkers(slots []phraseSlot) int {
 	if prefixSlots != 0 {
 		// Bound concurrent prefix scratch across segments. A query with more
 		// prefix slots than the budget still runs, one segment at a time.
-		const concurrentPrefixSlots = 16
 		workers = min(workers, max(1, concurrentPrefixSlots/prefixSlots))
 	}
 	return workers
 }
 
-// phraseDFWorkers bounds new position buffer growth in the ranked exact-phrase
-// count pass. Single terms are cheap to count serially. Prefix terms use a
-// different cursor with merged positions, so they keep the serial path too.
+// phraseDFWorkers bounds scratch growth in the ranked phrase count pass.
+// Single exact slots are cheap to count serially. Positional prefix phrases
+// retain the serial path, while lone prefixes only need document cursors.
 func (idx *Index) phraseDFWorkers(slots []phraseSlot) int {
+	if isLonePrefixPhrase(slots) {
+		return idx.prefixMustWorkers(1)
+	}
 	if len(slots) <= 1 || !exactPhraseSlots(slots) {
 		return 1
 	}
@@ -827,7 +841,13 @@ func (idx *Index) collectPhraseTopK(slots []phraseSlot, algo ScoreAlgo, k int, f
 		}
 		return top
 	}
+	idx.collectPhraseParallel(top, workers, func(_ int, si int, state *phraseWorker) {
+		idx.collectPhraseSegment(&state.local, si, slots, filter, state.offer)
+	})
+	return top
+}
 
+func (idx *Index) collectPhraseParallel(top *phraseTopK, workers int, collect func(w, si int, state *phraseWorker)) {
 	// Keep one query-wide heap. Small per-worker batches amortize locking and
 	// keep the combined staging space at most max(k, workers) candidates.
 	const maxBatchSize = 64
@@ -859,8 +879,7 @@ func (idx *Index) collectPhraseTopK(slots []phraseSlot, algo ScoreAlgo, k int, f
 		}
 	}
 	fanOut(order, workers, func(w, si int) {
-		state := &states[w]
-		idx.collectPhraseSegment(&state.local, si, slots, filter, state.offer)
+		collect(w, si, &states[w])
 	})
 	for w := range states {
 		state := &states[w]
@@ -869,7 +888,6 @@ func (idx *Index) collectPhraseTopK(slots []phraseSlot, algo ScoreAlgo, k int, f
 		}
 		top.df += state.local.df
 	}
-	return top
 }
 
 type phraseWorker struct {
