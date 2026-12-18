@@ -161,7 +161,8 @@ func alterCopyPreservedGeneratedColumns(old, target *TableDef, alterCtx *AlterTa
 		// generated destination requires proof that its final binding and
 		// every input preserve the source value, even after a redefinition.
 		if gen := dst.GeneratedCol; gen != nil && (src.GeneratedCol == nil ||
-			src.GeneratedCol.IsStored != gen.IsStored || src.GeneratedCol.OriginString != gen.OriginString ||
+			src.GeneratedCol.IsStored != gen.IsStored ||
+			src.GeneratedCol.OriginString != gen.OriginString ||
 			alterCtx.recomputeGenerated[src.Name] ||
 			!expressionUnchanged(src.GeneratedCol.Expr) ||
 			!alterCopyGeneratedExprEqual(src.GeneratedCol.Expr, gen.Expr, positions)) {
@@ -274,7 +275,7 @@ func bindGeneratedColumnOrigin(ctx context.Context, origin string, col *ColDef, 
 	}
 	defer stmt.Free()
 	spec.Name = tree.NewUnresolvedColName(col.Name)
-	return buildGeneratedExpr(spec, col.Typ, cols, ctx)
+	return buildGeneratedExpr(spec, col.Typ, cols, ctx, nil)
 }
 
 // generatedColumnOrigin returns display SQL and verifies any spelling that
@@ -286,6 +287,7 @@ func generatedColumnOrigin(ctx context.Context, col *ColDef, cols []*ColDef) (st
 func resolveGeneratedColumnOrigin(ctx context.Context, col *ColDef, cols []*ColDef, verifySource bool) (string, bool) {
 	gen := col.GeneratedCol
 	origin := gen.OriginString
+	ctx = schemaExprRebindContext(ctx, gen.Expr)
 	names := make(map[string]string)
 	if err := visitGeneratedColumnRefs(gen.Expr, func(ref *plan.ColRef, _ *Expr) error {
 		if ref.RelPos != 0 || ref.ColPos < 0 || int(ref.ColPos) >= len(cols) {
@@ -627,18 +629,32 @@ func generatedOriginExprEqual(ctx context.Context, stored, bound *Expr) bool {
 // inheritGeneratedColumn translates the bound expression into the CREATE
 // skeleton's positions and retains legacy comparison spellings for archives.
 func inheritGeneratedColumn(ctx context.Context, source tree.InheritedSchemaExpr, target []*ColDef) (*plan.GeneratedCol, error) {
-	if source.Expr == nil {
+	col := source.ResultColumn
+	if col.GetGeneratedCol() == nil {
 		return nil, nil
 	}
-	expr, err := replayBoundSchemaExpr(ctx, source.Expr, source.Columns, target)
-	if err != nil {
+	gen := DeepCopyGeneratedCol(col.GeneratedCol)
+	if !hasLegacyGeneratedComparison(gen.OriginString) {
+		gen.OriginString, _ = generatedColumnOrigin(ctx, col, source.Columns)
+	}
+	positions := make(map[string]int32, len(target))
+	for pos, col := range target {
+		positions[col.Name] = int32(pos)
+	}
+	if err := visitGeneratedColumnRefs(gen.Expr, func(ref *plan.ColRef, _ *Expr) error {
+		if ref.RelPos != 0 || ref.ColPos < 0 || int(ref.ColPos) >= len(source.Columns) {
+			return moerr.NewInternalError(ctx, "invalid generated column reference")
+		}
+		pos, ok := positions[source.Columns[ref.ColPos].Name]
+		if !ok {
+			return moerr.NewInternalErrorf(ctx, "missing inherited generated column dependency %s", source.Columns[ref.ColPos].Name)
+		}
+		ref.ColPos = pos
+		return nil
+	}); err != nil {
 		return nil, err
 	}
-	origin := source.SQL
-	if !hasLegacyGeneratedComparison(origin) {
-		origin, _ = generatedColumnOrigin(ctx, source.ResultColumn, source.Columns)
-	}
-	return &plan.GeneratedCol{Expr: expr, OriginString: origin, IsStored: source.ResultColumn.GeneratedCol.IsStored}, nil
+	return gen, nil
 }
 
 func hasLegacyGeneratedComparison(origin string) bool {
@@ -651,20 +667,12 @@ func hasLegacyGeneratedComparison(origin string) bool {
 }
 
 func visitGeneratedColumnRefs(expr *Expr, visit func(*plan.ColRef, *Expr) error) error {
-	if ref := expr.GetCol(); ref != nil {
-		return visit(ref, expr)
-	}
-	for _, arg := range expr.GetF().GetArgs() {
-		if err := visitGeneratedColumnRefs(arg, visit); err != nil {
-			return err
+	return visitPlanExprTree(expr, func(node *Expr) error {
+		if ref := node.GetCol(); ref != nil {
+			return visit(ref, node)
 		}
-	}
-	for _, arg := range expr.GetList().GetList() {
-		if err := visitGeneratedColumnRefs(arg, visit); err != nil {
-			return err
-		}
-	}
-	return nil
+		return nil
+	})
 }
 
 // GeneratedDecimalCandidates reads the unnormalized table definition. Extra

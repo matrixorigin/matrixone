@@ -145,7 +145,7 @@ func TestAlterCopyGeneratedFinalSchema(t *testing.T) {
 		{"modify and drop default", "id int primary key, a int, b int, g int as (a) stored",
 			"modify g int as (b) stored, alter column g drop default", "g", "100", map[string]string{"a": "1", "b": "100"}, false},
 		{"modify and set visibility", "id int primary key, a int, b int, g int as (a) stored",
-			"modify g int as (b) stored, alter column g set invisible", "g", "100", map[string]string{"a": "1", "b": "100"}, false},
+			"modify g int as (b) stored, alter column g set visible", "g", "100", map[string]string{"a": "1", "b": "100"}, false},
 		{"add and rename", "id int primary key, a int, b int",
 			"add g int as (b) stored, rename column g to g2", "g2", "100", map[string]string{"a": "1", "b": "100"}, false},
 		{"explicit cast", "id int primary key, d decimal(10,2), g decimal(20,4) as (cast(d as decimal(10,2))+1) stored",
@@ -181,7 +181,7 @@ func TestAlterCopyGeneratedFinalSchema(t *testing.T) {
 			require.NoError(t, err)
 			defer stmt.Free()
 			create := stmt.(*tree.CreateTable)
-			create.InheritedGenerated = tree.InheritedGenerated(alter.CopyTableDef)
+			create.InheritedGenerated = tree.InheritedGeneratedForReplay(alter.CopyTableDef)
 			bound, err := BuildPlan(cc, create, false)
 			require.NoError(t, err)
 			dst := bound.GetDdl().GetCreateTable().GetTableDef()
@@ -191,9 +191,9 @@ func TestAlterCopyGeneratedFinalSchema(t *testing.T) {
 			for _, def := range dst.Defs {
 				for _, property := range def.GetProperties().GetProperties() {
 					if property.Key == catalog.SystemRelAttr_CreateSQL {
-						require.NotContains(t, property.Value, "AS (NULL)")
+						require.NotContains(t, strings.ToLower(property.Value), "as (null)")
 						if tc.name == "equal display text" {
-							require.Contains(t, property.Value, "AS (`1`)")
+							require.Contains(t, strings.ToLower(property.Value), "as (`1`)")
 						}
 						return
 					}
@@ -202,6 +202,17 @@ func TestAlterCopyGeneratedFinalSchema(t *testing.T) {
 			t.Fatal("missing CREATE SQL catalog property")
 		})
 	}
+
+	t.Run("modify and reject invisible", func(t *testing.T) {
+		opt := NewMockOptimizer(true)
+		created, err := runOneStmt(opt, t, "create table t (id int primary key, a int, b int, g int as (a) stored)")
+		require.NoError(t, err)
+		cc := opt.CurrentContext().(*MockCompilerContext)
+		cc.tables["t"], cc.objects["t"] = created.GetDdl().GetCreateTable().TableDef, &ObjectRef{ObjName: "t"}
+		_, err = runOneStmt(opt, t, "alter table t modify g int as (b) stored, alter column g set invisible, algorithm=copy")
+		require.ErrorContains(t, err, "not supported: invisible columns")
+	})
+
 }
 
 func TestAlterCopyGeneratedExprEqualWithIdenticalOrigin(t *testing.T) {
@@ -249,7 +260,7 @@ func TestAlterCopyAddGeneratedCharsetMatchesCreate(t *testing.T) {
 			require.NoError(t, err)
 			defer stmt.Free()
 			create := stmt.(*tree.CreateTable)
-			create.InheritedGenerated = tree.InheritedGenerated(alter.CopyTableDef)
+			create.InheritedGenerated = tree.InheritedGeneratedForReplay(alter.CopyTableDef)
 			replacement, err := BuildPlan(cc, create, false)
 			require.NoError(t, err)
 			direct, err := runOneStmt(opt, t, baseDDL+", "+strings.Join(generated, ", ")+")")
@@ -315,7 +326,7 @@ func TestAlterCopyGeneratedRebindDetachesCatalogType(t *testing.T) {
 	require.NoError(t, err)
 	defer stmt.Free()
 	create := stmt.(*tree.CreateTable)
-	create.InheritedGenerated = tree.InheritedGenerated(alter.CopyTableDef)
+	create.InheritedGenerated = tree.InheritedGeneratedForReplay(alter.CopyTableDef)
 	replacement, err := BuildPlan(cc, create, false)
 	require.NoError(t, err)
 
@@ -679,7 +690,7 @@ func TestGeneratedColumnShowReplayAndCopy(t *testing.T) {
 			require.NoError(t, err)
 			defer tmpStmt.Free()
 			tmpCreate := tmpStmt.(*tree.CreateTable)
-			tmpCreate.InheritedGenerated = tree.InheritedGenerated(copied)
+			tmpCreate.InheritedGenerated = tree.InheritedGeneratedForReplay(copied)
 			createdCopy, err := BuildPlan(cc, tmpCreate, false)
 			require.NoError(t, err)
 			materialized := createdCopy.GetDdl().GetCreateTable().GetTableDef()

@@ -64,8 +64,6 @@ func ChangeColumn(
 		FindColumn(tableDef.Cols, newColName) != nil {
 		return moerr.NewErrDupFieldName(ctx, newColName)
 	}
-
-	// If renaming the column, check if any generated column depends on it
 	if newColName != oldColName {
 		if err := checkColumnWithCheckDependency(ctx, alterPlan.TableDef, oCol); err != nil {
 			return err

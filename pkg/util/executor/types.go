@@ -164,6 +164,7 @@ type StatementOption struct {
 	disableDropAutoIncrement  bool
 	keepAutoIncrement         uint64
 	replacementTable          defines.TableIdentity
+	inheritedTableDefault     *tree.InheritedTableDefault
 	inheritedEnumSetTypes     map[string]plan.Type
 	inheritedDefaults         map[string]*plan.Default
 	inheritedChecks           map[string]tree.InheritedSchemaExpr

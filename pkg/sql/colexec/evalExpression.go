@@ -1323,7 +1323,7 @@ func generateConstExpressionExecutor(
 	con *plan.Literal,
 	selection *vector.AllocationAccountSelection,
 ) (vec *vector.Vector, err error) {
-	if con.RuntimeParameterKind > uint32(vector.PrepareParamBinaryString) {
+	if con.RuntimeParameterKind > uint32(vector.PrepareParamTemporal) {
 		return nil, moerr.NewInvalidInputNoCtx("invalid runtime parameter kind")
 	}
 	if con.GetIsnull() {

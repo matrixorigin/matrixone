@@ -268,7 +268,7 @@ func TestPartitionCreatePreservesReleasedEnumMembers(t *testing.T) {
 		Createsql: "create table t (id int, e enum('a,b','c'), s set('b','a') default 'missing') partition by hash(id) partitions 2",
 		Cols:      []*plan.ColDef{{Name: "e", Typ: legacy}, {Name: "s", Typ: setType, Default: bound}},
 	}
-	stmt, err := parsePartitionCreate(t.Context(), def)
+	stmt, err := (&storage{}).parsePartitionCreate(t.Context(), def)
 	require.NoError(t, err)
 	defer stmt.Free()
 	require.Equal(t, legacy, stmt.InheritedEnumSetTypes["e"])
@@ -289,7 +289,7 @@ func TestPartitionCreatePreservesInheritedSchemaExpressions(t *testing.T) {
 			{Name: "__mo_chk_2", Check: bound, OriginSql: expr + " is not null"},
 		},
 	}
-	stmt, err := parsePartitionCreate(t.Context(), def)
+	stmt, err := (&storage{}).parsePartitionCreate(t.Context(), def)
 	require.NoError(t, err)
 	defer stmt.Free()
 	require.Same(t, bound, stmt.InheritedChecks["a`b"].Expr)
@@ -302,6 +302,40 @@ func TestPartitionCreatePreservesInheritedSchemaExpressions(t *testing.T) {
 	require.Equal(t, "__mo_chk_2", child.Defs[3].(*tree.CheckIndex).ConstraintSymbol)
 }
 
+func TestRepartitionCopyAllGeneratedColumns(t *testing.T) {
+	const ddl = "create table t (g int as (1) stored) partition by hash(g) partitions 2"
+	def := &plan.TableDef{
+		Createsql: ddl,
+		DbName:    "db", Name: "t",
+		Cols: []*plan.ColDef{
+			{Name: "g", GeneratedCol: &plan.GeneratedCol{OriginString: "1", IsStored: true}},
+			{Name: "__mo_fake_pk_col", Hidden: true},
+		},
+	}
+	stmt, err := (&storage{}).parsePartitionCreate(t.Context(), def)
+	require.NoError(t, err)
+	defer stmt.Free()
+	require.NotNil(t, stmt.PartitionOption)
+
+	sql, opts := repartitionCopyStatement(def, "tmp")
+	require.Equal(t, "insert into `tmp` (`g`) select `g` from `t`", sql)
+	require.True(t, opts.InternalInsertOptions().IsRepartitionTarget("db", "tmp"))
+	require.False(t, opts.InternalInsertOptions().IsRepartitionTarget("db", "t"))
+}
+
+// These test entry points let an external test exercise the storage path with
+// the production planner without an import cycle through process.
+func ParsePartitionCreateForTest(
+	ctx context.Context, def *plan.TableDef,
+	validate func(context.Context, *plan.TableDef, *tree.CreateTable) error,
+) (*tree.CreateTable, error) {
+	return (&storage{validateGenerated: validate}).parsePartitionCreate(ctx, def)
+}
+
+var RepartitionCopyStatementForTest = repartitionCopyStatement
+var PartitionTableCreateSQLForTest = getPartitionTableCreateSQL
+var PartitionCreateOptionsForTest = partitionCreateOptions
+
 func TestPartitionCreateUsesBoundLegacyGeneratedExpression(t *testing.T) {
 	expr := &plan.Expr{Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 1}}}
 	def := &plan.TableDef{
@@ -311,7 +345,7 @@ func TestPartitionCreateUsesBoundLegacyGeneratedExpression(t *testing.T) {
 			{Name: "g", GeneratedCol: &plan.GeneratedCol{Expr: expr, OriginString: "COALESCE(SELECT, 7)", IsStored: true}},
 		},
 	}
-	stmt, err := parsePartitionCreate(t.Context(), def)
+	stmt, err := (&storage{}).parsePartitionCreate(t.Context(), def)
 	require.NoError(t, err)
 	defer stmt.Free()
 	require.NotNil(t, stmt.PartitionOption)
@@ -362,7 +396,7 @@ func (e repartitionTestTxn) Exec(sql string, opts executor.StatementOption) (exe
 
 // NewRepartitionStorageForTest shares the storage fixture with tests that import the SQL planner.
 func NewRepartitionStorageForTest(def *plan.TableDef, run func(string, executor.StatementOption) (executor.Result, error)) PartitionStorage {
-	return NewStorage("", repartitionTestExecutor{run: run}, repartitionTestEngine{def: def})
+	return NewStorage("", repartitionTestExecutor{run: run}, repartitionTestEngine{def: def}, nil)
 }
 
 func TestRepartitionCopiesValidatedImages(t *testing.T) {
@@ -428,4 +462,14 @@ func TestRepartitionCopiesValidatedImages(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestPartitionCreateKeepsReplayableRegex(t *testing.T) {
+	const ddl = "create table src (id int primary key, s varchar(8), g bool as (s regexp '^x') stored) partition by hash(id) partitions 2"
+	stmt := getCreateTableStatement(t, ddl)
+	defer stmt.Free()
+	sql := getPartitionTableCreateSQL(stmt, partition.Partition{PartitionTableName: "child"})
+	require.Contains(t, sql, "`s` regexp '^x'")
+	child := getCreateTableStatement(t, sql)
+	defer child.Free()
 }

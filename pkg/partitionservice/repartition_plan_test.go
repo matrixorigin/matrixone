@@ -16,6 +16,7 @@ package partitionservice_test
 
 import (
 	"context"
+	"fmt"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/defines"
@@ -70,7 +71,7 @@ func TestRepartitionCopyMaintainsIndexes(t *testing.T) {
 	}
 
 	const sourceSQL = "create table p (id int primary key auto_increment, body varchar(40), " +
-		"g int as (char_length(body)) stored, check (g >= 0), index mi using master(body), fulltext index ft(body)) " +
+		"g int as (char_length(body)) stored, check (g >= 0), index ri(body), index mi using master(body), fulltext index ft(body)) " +
 		"partition by key(id) partitions 2"
 	stmt, err := parsers.ParseOne(ctx, dialect.MYSQL, sourceSQL, 1)
 	require.NoError(t, err)
@@ -88,19 +89,22 @@ func TestRepartitionCopyMaintainsIndexes(t *testing.T) {
 		calls++
 		switch calls {
 		case 1:
+			require.Equal(t, fmt.Sprintf("select distinct name from mo_catalog.mo_indexes where table_id = %d and is_visible = 0", source.TblId), sql)
+		case 2:
 			stmt, err := parsers.ParseOne(ctx, dialect.MYSQL, sql, 1)
 			require.NoError(t, err)
 			defer stmt.Free()
 			replacement := stmt.(*tree.CreateTable)
 			require.Equal(t, uint64(4), replacement.PartitionOption.PartBy.Num)
+			replacement.InheritedTableDefault = opts.InheritedTableDefault()
 			replacement.InheritedChecks = opts.InheritedChecks()
 			replacement.InheritedGenerated = opts.InheritedGenerated()
 			create := build(replacement, opts).GetDdl().GetCreateTable()
 			target = create.TableDef
 			require.True(t, features.IsPartitioned(target.FeatureFlag))
-			require.Len(t, target.Indexes, 2)
+			require.Len(t, target.Indexes, 3)
 			register(create)
-		case 2:
+		case 3:
 			require.Equal(t, []string{"id"}, opts.InternalInsertOptions().PreservedAutoCols)
 			stmt, err := parsers.ParseOne(ctx, dialect.MYSQL, sql, 1)
 			require.NoError(t, err)
@@ -119,5 +123,5 @@ func TestRepartitionCopyMaintainsIndexes(t *testing.T) {
 		return executor.Result{}, nil
 	})
 	require.NoError(t, storage.Redefine(ctx, source.TblId, partition, nil))
-	require.Equal(t, 4, calls)
+	require.Equal(t, 5, calls)
 }

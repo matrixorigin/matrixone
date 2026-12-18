@@ -23,7 +23,6 @@ import (
 	"strings"
 	"sync/atomic"
 
-	"github.com/gogo/protobuf/proto"
 	"github.com/google/uuid"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -35,7 +34,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
-	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/sql/util"
 	"go.uber.org/zap"
 )
@@ -171,10 +169,6 @@ func AlterCopyColumnNotNull(col *ColDef) bool {
 	return col.NotNull || col.Typ.NotNullable
 }
 
-func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext) (*Plan, error) {
-	return BuildAlterTableCopy(stmt, cctx, nil)
-}
-
 // BuildAlterTableCopy finalizes the COPY projection and index policy. The
 // execution owner supplies recompute only after checking stored values under
 // the source locks.
@@ -203,9 +197,6 @@ func BuildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, recompute 
 	if tableDef == nil {
 		return nil, moerr.NewNoSuchTable(ctx, schemaName, tableName)
 	}
-	if err := MigrateLegacyCatalogTableDef(ctx, tableDef); err != nil {
-		return nil, err
-	}
 
 	isClusterTable := util.TableIsClusterTable(tableDef.GetTableType())
 	accountId, err := cctx.GetAccountId()
@@ -214,6 +205,20 @@ func BuildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, recompute 
 	}
 	if isClusterTable && accountId != catalog.System_Account {
 		return nil, moerr.NewInternalError(ctx, "only the sys account can alter the cluster table")
+	}
+	source := *tableDef
+	if err := checkAlterColumnCheckDependencies(cctx, &source, stmt.Options); err != nil {
+		return nil, err
+	}
+
+	return buildAlterTableCopy(stmt, cctx, &source, schemaName, recompute)
+}
+
+func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, tableDef *TableDef, schemaName string, recompute map[string]bool) (*Plan, error) {
+	ctx := cctx.GetContext()
+	tableDef, err := tableDefForSchemaReplay(cctx, tableDef)
+	if err != nil {
+		return nil, err
 	}
 
 	// 2. split alter_option list
@@ -241,11 +246,15 @@ func BuildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, recompute 
 		Database:       schemaName,
 		TableDef:       tableDef,
 		CopyTableDef:   copyTableDef,
-		IsClusterTable: isClusterTable,
+		IsClusterTable: util.TableIsClusterTable(tableDef.GetTableType()),
 		AlgorithmType:  plan.AlterTable_COPY,
 	}
 
 	const unsupportedErrorFmt = "unsupported alter option in copy mode: %s"
+	columnCollations, tableDefault := declaredColumnCollations(ctx, tableDef)
+	if columnCollations == nil {
+		columnCollations = make(map[string]string)
+	}
 
 	for _, spec := range validAlterSpecs {
 		switch option := spec.(type) {
@@ -263,6 +272,7 @@ func BuildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, recompute 
 			switch option.Typ {
 			case tree.AlterTableDropColumn:
 				err = DropColumn(cctx, alterTablePlan, string(option.Name), alterTableCtx)
+				delete(columnCollations, string(option.Name))
 			case tree.AlterTableDropPrimaryKey:
 				err = DropPrimaryKey(cctx, alterTablePlan, alterTableCtx)
 			default:
@@ -272,21 +282,29 @@ func BuildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, recompute 
 			}
 		case *tree.AlterAddCol:
 			err = AddColumn(cctx, alterTablePlan, option, alterTableCtx)
+			columnCollations[option.Column.Name.ColName()] = columnCollationAttribute(option.Column.Attributes)
 			if err == nil {
 				alterTableCtx.recordGeneratedRedefinition(copyTableDef, option.Column)
 			}
 		case *tree.AlterTableModifyColumnClause:
 			err = ModifyColumn(cctx, alterTablePlan, option)
+			columnCollations[option.NewColumn.Name.ColName()] = columnCollationAttribute(option.NewColumn.Attributes)
 			if err == nil {
 				alterTableCtx.recordGeneratedRedefinition(copyTableDef, option.NewColumn)
 			}
 		case *tree.AlterTableChangeColumnClause:
 			err = ChangeColumn(cctx, alterTablePlan, option, alterTableCtx)
+			delete(columnCollations, option.OldColumnName.ColName())
+			columnCollations[option.NewColumn.Name.ColName()] = columnCollationAttribute(option.NewColumn.Attributes)
 			if err == nil {
 				alterTableCtx.recordGeneratedRedefinition(copyTableDef, option.NewColumn)
 			}
 		case *tree.AlterTableRenameColumnClause:
 			err = RenameColumn(cctx, alterTablePlan, option, alterTableCtx)
+			oldName, newName := option.OldColumnName.ColName(), option.NewColumnName.ColName()
+			name := columnCollations[oldName]
+			delete(columnCollations, oldName)
+			columnCollations[newName] = name
 		case *tree.AlterTableAlterColumnClause:
 			// Changing a default does not change values already stored in the table.
 			err = alterColumn(cctx, alterTablePlan, option)
@@ -309,6 +327,20 @@ func BuildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, recompute 
 	if err := remapAlterCopySchemaExpressions(cctx, tableDef, copyTableDef, alterTableCtx); err != nil {
 		return nil, err
 	}
+
+	// COPY executes this SQL with the ordinary-mode internal parser, regardless
+	// of the initiating session's SQL mode.
+	createTmpDdl, createTmpStmt, err := constructCreateTableSQLWithFormat(
+		cctx, copyTableDef, nil, true, nil, true, false, "", columnCollations, &tableDefault, false, true, true,
+	)
+	if createTmpStmt != nil {
+		defer createTmpStmt.Free()
+	}
+	if err != nil {
+		return nil, err
+	}
+	alterTablePlan.CreateTmpTableSql = createTmpDdl
+
 	preservedGenerated := alterCopyPreservedGeneratedColumns(tableDef, copyTableDef, alterTableCtx)
 	if err = checkAlterCopyReferencedColumns(cctx, tableDef, copyTableDef, alterTableCtx, preservedGenerated); err != nil {
 		return nil, err
@@ -321,15 +353,6 @@ func BuildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, recompute 
 	if err != nil {
 		return nil, err
 	}
-
-	// COPY executes this SQL with the ordinary-mode internal parser, regardless
-	// of the initiating session's SQL mode.
-	createTmpDdl, _, err := constructCreateTableSQL(cctx, copyTableDef, snapshot, true, nil, true)
-	if err != nil {
-		return nil, err
-	}
-
-	alterTablePlan.CreateTmpTableSql = createTmpDdl
 
 	opt := &plan.AlterCopyOpt{
 		SkipPkDedup:        skipPkDedup(tableDef, copyTableDef, alterTableCtx.alterColMap, preservedGenerated),
@@ -473,7 +496,7 @@ func remapAlterCopySchemaExpressions(cctx CompilerContext, source, target *Table
 			}
 			ref.ColPos = pos
 			typ := target.Cols[pos].Typ
-			changed[pos] = old.Typ.AutoIncr != typ.AutoIncr || !isSameColumnType(old.Typ, typ)
+			changed[pos] = !sameReplayColumnType(old.Typ, typ)
 			return nil
 		})
 		return changed, err
@@ -484,11 +507,11 @@ func remapAlterCopySchemaExpressions(cctx CompilerContext, source, target *Table
 			return err
 		}
 		if slices.Contains(changed, true) {
-			rebound, err := bindCheckExpr(ctx, target, check.OriginSql, -1)
+			rebound, err := bindCheckExpr(schemaExprRebindContext(ctx, check.Check), target, check.OriginSql, -1)
 			if err != nil {
 				return err
 			}
-			check.Check, err = preserveRetypedSchemaExpr(ctx, check.Check, rebound, changed, "CHECK constraint", check.Name)
+			check.Check, err = preserveRetypedCheck(ctx, check.Check, rebound, changed, check.Name)
 			if err != nil {
 				return err
 			}
@@ -552,128 +575,16 @@ func remapAlterCopySchemaExpressions(cctx CompilerContext, source, target *Table
 	return nil
 }
 
-type schemaColumnOccurrence struct {
-	relation int32
-	position int32
-}
-
-// Use the final positions, which remap proved correspond to source ColIds.
-// Casts do not add column occurrences. Keep duplicates and their order.
-func schemaExprColumnOccurrences(expr *Expr) []schemaColumnOccurrence {
-	var refs []schemaColumnOccurrence
-	_ = visitPlanExprTree(expr, func(node *Expr) error {
-		if ref := node.GetCol(); ref != nil {
-			refs = append(refs, schemaColumnOccurrence{ref.RelPos, ref.ColPos})
-		}
-		return nil
-	})
-	return refs
-}
-
-func preserveRetypedSchemaExpr(ctx context.Context, old, rebound *Expr, changed []bool, kind, name string) (*Expr, error) {
-	// A stale catalog origin can resolve to a permutation of the same IDs, or
-	// turn a quoted identifier into a literal. Reject both before reusing it.
-	if !slices.Equal(schemaExprColumnOccurrences(old), schemaExprColumnOccurrences(rebound)) {
-		return nil, moerr.NewInvalidInputf(ctx, "%s '%s' changed column dependencies", kind, name)
-	}
-	if expr, ok := preserveRetypedSchemaSubtree(old, rebound, changed); ok {
-		return expr, nil
-	}
-	return nil, moerr.NewInvalidInputf(ctx, "cannot preserve binding of %s '%s' after changing a column type", kind, name)
-}
-
-func preserveRetypedSchemaSubtree(old, rebound *Expr, changed []bool) (*Expr, bool) {
-	if old == nil || rebound == nil {
-		return nil, false
-	}
-	oldRefs := schemaExprColumnOccurrences(old)
-	if !slices.Equal(oldRefs, schemaExprColumnOccurrences(rebound)) {
-		return nil, false
-	}
-	unchanged := true
-	for _, ref := range oldRefs {
-		unchanged = unchanged && !changed[ref.position]
-	}
-	if unchanged && isSameColumnType(old.Typ, rebound.Typ) {
-		// Preserve the complete original expression, including implicit casts
-		// and overload semantics that its displayed SQL cannot reconstruct.
-		return old, true
-	}
-	// Retyping can insert or remove coercions. Compare the underlying nodes,
-	// then keep the casts from the rebind on this changed path.
-	oldCore := *schemaExprAfterImplicitCasts(&old)
-	newCore := schemaExprAfterImplicitCasts(&rebound)
-	if unchanged && isSameColumnType(oldCore.Typ, (*newCore).Typ) {
-		*newCore = oldCore
-		return rebound, true
-	}
-	oldFn, newFn := oldCore.GetF(), (*newCore).GetF()
-	switch {
-	case oldFn != nil && newFn != nil:
-		id := oldFn.GetFunc().GetObj()
-		fid, _ := function.DecodeOverloadID(id)
-		if unchanged || id != newFn.GetFunc().GetObj() || len(oldFn.Args) != len(newFn.Args) ||
-			(fid == function.CONVERT_TZ || fid == function.CAST) && oldCore.Typ.Id != (*newCore).Typ.Id {
-			return nil, false
-		}
-		if !preserveRetypedSchemaArgs(oldFn.Args, newFn.Args, changed) {
-			return nil, false
-		}
-	case oldCore.GetList() != nil && (*newCore).GetList() != nil:
-		if !preserveRetypedSchemaArgs(oldCore.GetList().List, (*newCore).GetList().List, changed) {
-			return nil, false
-		}
-	case oldCore.GetCol() != nil && (*newCore).GetCol() != nil:
-		// The ordered correspondence check has verified this reference.
-	default:
-		// Literal operands can acquire a new coercion, but the value under
-		// those casts must still be the value from the stored expression.
-		oldLit, newLit := oldCore.GetLit(), (*newCore).GetLit()
-		if oldLit == nil || newLit == nil || !proto.Equal(oldLit, newLit) {
-			return nil, false
-		}
-	}
-	return rebound, true
-}
-
-func preserveRetypedSchemaArgs(old, rebound []*Expr, changed []bool) bool {
-	if len(old) != len(rebound) {
-		return false
-	}
-	for i, arg := range old {
-		preserved, ok := preserveRetypedSchemaSubtree(arg, rebound[i], changed)
-		if !ok {
-			return false
-		}
-		rebound[i] = preserved
-	}
-	return true
-}
-
-func schemaExprAfterImplicitCasts(expr **Expr) **Expr {
-	for {
-		fn := (*expr).GetF()
-		if fn == nil || len(fn.Args) != 2 || fn.Args[1].GetT() == nil {
-			return expr
-		}
-		obj := fn.GetFunc().GetObj()
-		if obj != function.EncodeOverloadID(function.CAST, 0) &&
-			obj != function.EncodeOverloadID(function.CAST_STRICT, 0) {
-			return expr
-		}
-		expr = &fn.Args[0]
-	}
-}
-
 func retypeAlterCopyGeneratedColumn(
 	ctx context.Context, source, target *ColDef, oldCols, newCols []*ColDef, bound *Expr, changed []bool,
 ) (*Expr, error) {
-	origin, verified := resolveGeneratedColumnOrigin(ctx, source, oldCols, true)
-	rebound, err := bindGeneratedColumnOrigin(ctx, origin, target, newCols, source.GeneratedCol.IsStored)
+	bindCtx := schemaExprRebindContext(ctx, source.GeneratedCol.Expr)
+	origin, verified := resolveGeneratedColumnOrigin(bindCtx, source, oldCols, true)
+	rebound, err := bindGeneratedColumnOrigin(bindCtx, origin, target, newCols, source.GeneratedCol.IsStored)
 	if err == nil {
 		name := target.GetOriginCaseName()
 		switch {
-		case verified:
+		case verified && bindCtx.Value(legacyStrToDateBindingKey{}) == nil:
 			// The origin reproduces the entire source binding. The new type
 			// may select a different lowering, such as expanding BETWEEN.
 			target.GeneratedCol.OriginString = rebound.OriginString
@@ -865,9 +776,15 @@ func buildAlterTable(stmt *tree.AlterTable, ctx CompilerContext) (*Plan, error) 
 		if stmt.Options != nil {
 			return nil, moerr.NewParseError(ctx.GetContext(), "Unsupported multi schema change")
 		}
-		return buildAlterTableInplace(stmt, ctx)
+		return buildAlterTableInplace(stmt, ctx, objRef, tableDef, schemaName)
 	}
 
+	// Keep any recovered CHECKs on a private header shared by dependency
+	// validation and the chosen algorithm.
+	source := *tableDef
+	if err := checkAlterColumnCheckDependencies(ctx, &source, stmt.Options); err != nil {
+		return nil, err
+	}
 	algorithm, err := ResolveAlterTableAlgorithm(ctx.GetContext(), stmt.Options, tableDef)
 	if err != nil {
 		return nil, err
@@ -878,10 +795,51 @@ func buildAlterTable(stmt *tree.AlterTable, ctx CompilerContext) (*Plan, error) 
 	}
 
 	if algorithm == plan.AlterTable_COPY {
-		return buildAlterTableCopy(stmt, ctx)
+		return BuildAlterTableCopy(stmt, ctx, nil)
 	} else {
-		return buildAlterTableInplace(stmt, ctx)
+		return buildAlterTableInplace(stmt, ctx, objRef, &source, schemaName)
 	}
+}
+
+// CHECK SQL is persisted with the original column names. Reject changes that
+// would make that SQL resolve differently before either ALTER algorithm runs.
+// The caller supplies a private table header for any recovered CHECKs.
+func checkAlterColumnCheckDependencies(ctx CompilerContext, table *TableDef, options []tree.AlterTableOption) error {
+	for _, option := range options {
+		var name string
+		switch opt := option.(type) {
+		case *tree.AlterTableRenameColumnClause:
+			if opt.OldColumnName.ColName() != opt.NewColumnName.ColName() {
+				name = opt.OldColumnName.ColName()
+			}
+		case *tree.AlterTableChangeColumnClause:
+			if opt.OldColumnName.ColName() != opt.NewColumn.Name.ColName() {
+				name = opt.OldColumnName.ColName()
+			}
+		case *tree.AlterOptionDrop:
+			if opt.Typ == tree.AlterTableDropColumn {
+				name = string(opt.Name)
+			}
+		}
+		if name == "" {
+			continue
+		}
+		if len(table.Checks) == 0 {
+			if err := recoverLegacyChecks(ctx, table); err != nil {
+				return err
+			}
+			if len(table.Checks) == 0 {
+				return nil
+			}
+		}
+		for _, check := range table.Checks {
+			if exprReferencesColumn(check.GetCheck(), name, table.Cols) {
+				return moerr.NewInvalidInputf(ctx.GetContext(),
+					"Cannot rename or drop column '%s': CHECK constraint '%s' depends on it", name, check.Name)
+			}
+		}
+	}
+	return nil
 }
 
 // allowTempTableAlterForIndex returns true if the alter table statement
@@ -1099,6 +1057,71 @@ func isInplaceModifyColumn(
 	}
 
 	return
+}
+
+// refreshInplaceCreateSQL publishes the declaration with the replacement column
+// definitions. The engine writes rel_createsql from the table properties.
+func refreshInplaceCreateSQL(ctx CompilerContext, ref *ObjectRef, alter *plan.AlterTable, collations map[string]string, tableDefault enumDDLDefault) error {
+	invisible, err := invisibleIndexesForReplay(ctx, ref, alter.TableDef, nil)
+	if err != nil {
+		return err
+	}
+	invisible = slices.Clone(invisible)
+	table := alter.CopyTableDef
+	// Constraint actions are executed separately from the column replacement.
+	// Apply them only to the definition handed to the SQL renderer.
+	render := *table
+	render.Indexes = slices.Clone(table.Indexes)
+	setVisibility := func(name string, visible bool) {
+		invisible = slices.DeleteFunc(invisible, func(old string) bool { return sqlcompat.EqualFold(old, name) })
+		if !visible {
+			invisible = append(invisible, name)
+		}
+	}
+	for _, action := range alter.Actions {
+		switch {
+		case action.GetAddIndex() != nil:
+			for _, index := range action.GetAddIndex().GetIndexInfo().GetTableDef().GetIndexes() {
+				render.Indexes = append(render.Indexes, index)
+				setVisibility(index.IndexName, index.Visible)
+			}
+		case action.GetDrop() != nil && action.GetDrop().Typ == plan.AlterTableDrop_INDEX:
+			name := action.GetDrop().Name
+			render.Indexes = slices.DeleteFunc(render.Indexes, func(index *plan.IndexDef) bool {
+				return index.IndexName == name
+			})
+			setVisibility(name, true)
+		case action.GetAlterIndex() != nil:
+			index := action.GetAlterIndex()
+			setVisibility(index.IndexName, index.Visible)
+		}
+	}
+	// The replay renderer normally includes the typed ENUM/SET default. Keep
+	// the original table declaration so implicit text columns keep their
+	// SHOW FULL COLUMNS collation when this metadata is read back.
+	sql, stmt, err := constructCreateTableSQLWithFormat(ctx, &render, nil, false, nil, true, false, "", collations, &tableDefault, false, false, true, invisible...)
+	if err != nil {
+		return err
+	}
+	stmt.Free()
+
+	table.Createsql = sql
+	for _, def := range table.Defs {
+		for _, prop := range def.GetProperties().GetProperties() {
+			if prop.Key == catalog.SystemRelAttr_CreateSQL {
+				prop.Value = sql
+				return nil
+			}
+		}
+	}
+	table.Defs = append(table.Defs, &plan.TableDef_DefType{
+		Def: &plan.TableDef_DefType_Properties{
+			Properties: &plan.PropertiesDef{
+				Properties: []*plan.Property{{Key: catalog.SystemRelAttr_CreateSQL, Value: sql}},
+			},
+		},
+	})
+	return nil
 }
 
 func positionMatched(

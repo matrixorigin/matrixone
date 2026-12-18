@@ -314,7 +314,7 @@ func TestShowCreateKafkaSeparatorReplaysInSessionMode(t *testing.T) {
 func TestDefaultWithoutBackslashEscapesRejectsInvalidScalar(t *testing.T) {
 	for _, origin := range []string{"'unterminated", "'a\\b', 2", "'a\\b' as alias", "'a\\b' from t", "'a\\b' where true", "'a\\b' limit 1"} {
 		t.Run(origin, func(t *testing.T) {
-			_, err := formatDefaultWithoutBackslashEscapes(origin)
+			_, err := formatExprWithoutBackslashEscapes(origin)
 			require.Error(t, err)
 		})
 	}

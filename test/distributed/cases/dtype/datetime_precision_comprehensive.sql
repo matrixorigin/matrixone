@@ -120,7 +120,7 @@ SELECT COUNT(*) AS match_with_rounded
 FROM t_datetime_where
 WHERE dt3 = '2024-01-15 12:34:56.789';
 
--- Expected: 0 (full-precision comparison: stored .789000 != .789456)
+-- Expected: 0 (MySQL compares DATETIME(3) against full-precision text without rounding the literal)
 SELECT COUNT(*) AS match_with_original
 FROM t_datetime_where
 WHERE dt3 = '2024-01-15 12:34:56.789456';

@@ -4433,19 +4433,38 @@ func bindFuncExprImplByPlanExpr(ctx context.Context, name string, args []*Expr, 
 			return nil, moerr.NewInvalidArg(ctx, name+" function have invalid input args length", len(args))
 		}
 
-		if args[1].Typ.Id == int32(types.T_varchar) || args[1].Typ.Id == int32(types.T_char) {
-			var tp = types.T_date
-			var fsp int
-			if exprC := args[1].GetLit(); exprC != nil {
-				sval := exprC.Value.(*plan.Literal_Sval)
-				tp, fsp = ExtractToDateReturnType(sval.Sval)
-			}
-			args = append(args, makePlan2DateConstNullExprWithScale(tp, int32(fsp)))
+		formatType := types.T(args[1].Typ.Id)
+		if !formatType.IsMySQLString() && formatType != types.T_any {
+			return nil, moerr.NewInvalidArg(ctx, name+" format", args[1])
+		}
 
-		} else if args[1].Typ.Id == int32(types.T_any) {
-			args = append(args, makePlan2DateConstNullExpr(types.T_datetime))
+		legacy, _ := ctx.Value(legacyStrToDateBindingKey{}).(bool)
+		if !legacy && formatType == types.T_any && args[1].GetP() != nil {
+			// The protocol supplies format bytes. Give a prepared parameter
+			// a string carrier before a cast or the date evaluator reads it.
+			param := *args[1]
+			param.Typ = makeSimplePlan2Type(types.T_text)
+			args[1] = &param
+		}
+		// A runtime format can contain both date and time, including %f.
+		tp, fsp := types.T_datetime, MaxFsp
+		if legacy {
+			fsp = 0
+			if formatType != types.T_any {
+				tp = types.T_date
+			}
+		}
+		if literal := args[1].GetLit(); literal != nil && !literal.Isnull {
+			format, ok := literal.Value.(*plan.Literal_Sval)
+			if !ok {
+				return nil, moerr.NewInvalidArg(ctx, name+" format", args[1])
+			}
+			tp, fsp = extractToDateReturnType(format.Sval, legacy)
+		}
+		if legacy {
+			args = append(args, makePlan2DateConstNullExprWithScale(tp, int32(fsp)))
 		} else {
-			return nil, moerr.NewInvalidArg(ctx, name+" function have invalid input args length", len(args))
+			args = append(args, makeStrToDateResultMarker(tp, int32(fsp)))
 		}
 	case "unix_timestamp":
 		if len(args) == 1 {
@@ -4608,7 +4627,13 @@ func bindFuncExprImplByPlanExpr(ctx context.Context, name string, args []*Expr, 
 	for idx, expr := range args {
 		argsType[idx] = makeTypeByPlan2Expr(expr)
 	}
-	normalizedTemporal, err := normalizeTemporalComparisonArgs(ctx, name, args, argsType)
+	var normalizedTemporal bool
+	legacyTemporal, _ := ctx.Value(legacyTemporalComparisonBindingKey{}).(bool)
+	if legacyTemporal {
+		err = bindLegacyTemporalComparisonArgs(ctx, name, args, argsType)
+	} else {
+		normalizedTemporal, err = normalizeTemporalComparisonArgs(ctx, name, args, argsType)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -4623,6 +4648,9 @@ func bindFuncExprImplByPlanExpr(ctx context.Context, name string, args []*Expr, 
 		fGet, err = function.GetFunctionByNameWithOverload(ctx, name, argsType, function.TemporalComparisonOverload)
 	} else {
 		fGet, err = function.GetFunctionByName(ctx, name, argsType)
+		if err == nil && legacyTemporal && function.IsFullPrecisionTemporalComparison(fGet.GetEncodedOverloadID()) {
+			fGet, err = function.GetFunctionByNameWithOverload(ctx, name, argsType, 0)
+		}
 	}
 	var exactConditionalCasts []types.Type
 	if err != nil || fGet.GetReturnType().Oid == types.T_float64 {
@@ -5096,21 +5124,28 @@ func normalizeTemporalComparisonArgs(
 	default:
 		return false, nil
 	}
-	hasDatetime, hasText := false, false
+	hasDatetime, hasTimestamp, hasText := false, false, false
 	for _, typ := range argsType {
 		switch {
 		case typ.Oid == types.T_datetime:
 			hasDatetime = true
+		case typ.Oid == types.T_timestamp:
+			hasTimestamp = true
 		case typ.Oid.IsMySQLString(), typ.Oid == types.T_any:
 			hasText = true
-		case typ.Oid != types.T_timestamp:
+		default:
 			return false, nil
 		}
 	}
-	if hasDatetime && hasText {
-		// Cast only the textual operands. A DATETIME column must remain bare
-		// for index and zonemap predicates, and its scale cannot narrow a bound.
-		target := types.T_datetime.ToTypeWithScale(MaxFsp)
+	if hasText && (hasDatetime || hasTimestamp) {
+		// Cast the text at full precision while leaving temporal columns
+		// available for index and zonemap predicates. A TIMESTAMP cast
+		// interprets the text in the session time zone.
+		domain := types.T_datetime
+		if !hasDatetime {
+			domain = types.T_timestamp
+		}
+		target := domain.ToTypeWithScale(MaxFsp)
 		target.Width = MaxFsp
 		for i, typ := range argsType {
 			if typ.Oid.IsMySQLString() || typ.Oid == types.T_any {

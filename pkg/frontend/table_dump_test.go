@@ -513,6 +513,115 @@ func TestSubmitTableDumpObjectsRejectsInvalidMetadata(t *testing.T) {
 }
 
 func TestHandleLoadTable(t *testing.T) {
+	def := &plan.TableDef{
+		Name: "orders",
+		Cols: []*plan.ColDef{{
+			Name: "o_orderkey", Typ: plan.Type{Id: int32(types.T_int64)},
+			Default: &plan.Default{},
+		}},
+	}
+	testHandleLoadTable(t, def, def, false, "")
+}
+
+func TestHandleLoadTableExpressionSemantics(t *testing.T) {
+	build := func(t *testing.T, sql string) *plan.TableDef {
+		t.Helper()
+		stmt, err := mysql.ParseOne(t.Context(), sql, 1)
+		require.NoError(t, err)
+		defer stmt.Free()
+		built, err := sqlplan.BuildPlan(sqlplan.NewMockOptimizer(false).CurrentContext(), stmt, false)
+		require.NoError(t, err)
+		def := built.GetDdl().GetCreateTable().GetTableDef()
+		def.Createsql = sql
+		return def
+	}
+	findDate := func(t *testing.T, expr *plan.Expr) *plan.Expr {
+		t.Helper()
+		for fn := expr.GetF(); fn != nil; fn = expr.GetF() {
+			fid, _ := function.DecodeOverloadID(fn.Func.Obj)
+			if fid == function.STR_TO_DATE {
+				return fn.Args[2]
+			}
+			expr = fn.Args[0]
+		}
+		t.Fatal("missing STR_TO_DATE binding")
+		return nil
+	}
+	const ddl = "create table orders (id int primary key, raw varchar(64), " +
+		"g date as (str_to_date(raw, '%Y-%m-%d %j')) stored, " +
+		"constraint `a'b` check (str_to_date(raw, '%Y-%m-%d %j') = '2024-02-20'))"
+	fresh := build(t, ddl)
+	legacyGenerated := sqlplan.DeepCopyTableDef(fresh, true)
+	legacyCheck := sqlplan.DeepCopyTableDef(fresh, true)
+	for _, marker := range []*plan.Expr{
+		findDate(t, legacyGenerated.Cols[2].GeneratedCol.Expr),
+		findDate(t, legacyCheck.Checks[0].Check),
+	} {
+		marker.Expr = &plan.Expr_Lit{Lit: &plan.Literal{Isnull: true}}
+	}
+	legacy := sqlplan.DeepCopyTableDef(legacyGenerated, true)
+	legacy.Checks = legacyCheck.Checks
+	oldHash, err := tableSchemaHash(legacy)
+	require.NoError(t, err)
+	legacyHash, err := tableSchemaHashForVersion(legacy, tableDumpFormatVersion)
+	require.NoError(t, err)
+	require.Equal(t, oldHash, legacyHash)
+	newHash, err := tableSchemaHashForVersion(fresh, tableDumpFormatVersion)
+	require.NoError(t, err)
+	require.NotEqual(t, legacyHash, newHash)
+
+	repaired := build(t, "create table orders(id int primary key, g int as (`a b` + 1) stored, `a b` int)")
+	released := sqlplan.DeepCopyTableDef(repaired, true)
+	released.Cols[1].GeneratedCol.OriginString = "(a b + 1)"
+	identifier := build(t, "create table orders(id int primary key, `1` int, g int as (`1` + 1) stored)")
+	releasedIdentifier := sqlplan.DeepCopyTableDef(identifier, true)
+	releasedIdentifier.Cols[2].GeneratedCol.OriginString = "(1 + 1)"
+	literal := build(t, "create table orders(id int primary key, `1` int, g int as (1 + 1) stored)")
+	checkOnly := build(t, "create table orders(id int primary key, `1` int, constraint pos check (`1` > 0))")
+	unrelated := build(t, "create table orders(id int primary key, `1` int, g int as (id) stored)")
+	longerNumber := build(t, "create table orders(id int primary key, `1` int, g int as (id + 11) stored)")
+	stringLiteral := build(t, "create table orders(id int primary key, `1` int, g varchar(8) as (concat('1', id)) stored)")
+	castWidth := build(t, "create table orders(id int primary key, `1` int, g char(1) as (cast(id as char(1))) stored)")
+	varcharWidth := build(t, "create table orders(id int primary key, `1` int, g varchar(1) as (cast(id as varchar(1))) stored)")
+	decimalScale := build(t, "create table orders(id int primary key, `1` int, `2` int, g decimal(10, 2) as (cast(id as decimal(10, 2))) stored)")
+	decimalPrecision := build(t, "create table orders(id int primary key, `10` int, g decimal(10, 2) as (cast(id as decimal(10, 2))) stored)")
+	castOperand := build(t, "create table orders(id int primary key, `1` int, g char(1) as (cast(1 + 1 as char(1))) stored)")
+	for _, tc := range []struct {
+		name           string
+		source, target *plan.TableDef
+		released       bool
+		wantError      string
+	}{
+		{"released same mode", legacy, legacy, true, ""},
+		{"new same mode", fresh, fresh, false, ""},
+		{"released to fresh", legacy, fresh, true, "expression bindings do not match"},
+		{"new to legacy generated", fresh, legacyGenerated, false, "expression bindings do not match"},
+		{"new to legacy check", fresh, legacyCheck, false, "expression bindings do not match"},
+		{"released origin to repaired", released, repaired, true, ""},
+		{"repaired origin to released", repaired, released, false, ""},
+		{"released cast char width", castWidth, castWidth, true, ""},
+		{"released cast varchar width", varcharWidth, varcharWidth, true, ""},
+		{"released cast decimal scale", decimalScale, decimalScale, true, ""},
+		{"released cast decimal precision", decimalPrecision, decimalPrecision, true, ""},
+		{"released cast ambiguous operand", castOperand, castOperand, true, "expression bindings do not match"},
+		{"unprofiled ambiguous literal", literal, literal, true, "expression bindings do not match"},
+		{"unprofiled numeric identifier rejected", releasedIdentifier, identifier, true, "expression bindings do not match"},
+		{"unprofiled numeric literal rejected", releasedIdentifier, literal, true, "expression bindings do not match"},
+		{"released generated expression with unrelated numeric identifier", unrelated, unrelated, true, ""},
+		{"released larger numeric token with unrelated numeric identifier", longerNumber, longerNumber, true, ""},
+		{"released string literal with unrelated numeric identifier", stringLiteral, stringLiteral, true, ""},
+		{"released check with quoted numeric identifier", checkOnly, checkOnly, true, ""},
+		{"profiled numeric identifier preserved", releasedIdentifier, identifier, false, ""},
+		{"numeric identifier differs from literal", releasedIdentifier, literal, false, "expression bindings do not match"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testHandleLoadTable(t, tc.source, tc.target, tc.released, tc.wantError)
+		})
+	}
+}
+
+func testHandleLoadTable(t *testing.T, source, target *plan.TableDef, released bool, wantError string) {
+	t.Helper()
 	ctrl := gomock.NewController(t)
 	ses := newTestSession(t, ctrl)
 	ses.proc.Base.SessionInfo.Account = sysAccountName
@@ -528,23 +637,19 @@ func TestHandleLoadTable(t *testing.T) {
 	var targetsLocked atomic.Bool
 	ses.txnHandler.storage = eng
 	ses.txnHandler.txnOp = txnOp
-	eng.EXPECT().Database(gomock.Any(), "tpch", txnOp).Return(db, nil).Times(2)
-	db.EXPECT().Relation(gomock.Any(), "orders", nil).Return(rel, nil)
-
-	def := &plan.TableDef{
-		Name: "orders",
-		Cols: []*plan.ColDef{{
-			Name: "o_orderkey", Typ: plan.Type{Id: int32(types.T_int64)},
-			Default: &plan.Default{},
-		}},
+	dbCalls := 1
+	if wantError == "" {
+		dbCalls++
+		rel.EXPECT().GetTableName().Return("orders")
+		rel.EXPECT().Rows(gomock.Any()).DoAndReturn(func(context.Context) (uint64, error) {
+			require.True(t, targetsLocked.Load())
+			return 0, nil
+		})
+		rel.EXPECT().Write(gomock.Any(), gomock.Any()).Return(nil)
 	}
-	rel.EXPECT().GetTableDef(gomock.Any()).Return(def).AnyTimes()
-	rel.EXPECT().GetTableName().Return("orders")
-	rel.EXPECT().Rows(gomock.Any()).DoAndReturn(func(context.Context) (uint64, error) {
-		require.True(t, targetsLocked.Load())
-		return 0, nil
-	})
-	rel.EXPECT().Write(gomock.Any(), gomock.Any()).Return(nil)
+	eng.EXPECT().Database(gomock.Any(), "tpch", txnOp).Return(db, nil).Times(dbCalls)
+	db.EXPECT().Relation(gomock.Any(), "orders", nil).Return(rel, nil)
+	rel.EXPECT().GetTableDef(gomock.Any()).Return(target).AnyTimes()
 	txnOp.EXPECT().Txn().Return(txn.TxnMeta{}).AnyTimes()
 	txnOp.EXPECT().GetWorkspace().Return(workspace).AnyTimes()
 
@@ -564,12 +669,20 @@ func TestHandleLoadTable(t *testing.T) {
 		FilePath: tableDumpReadyName,
 		Entries:  []fileservice.IOEntry{{Offset: 0, Size: 1, Data: []byte("1")}},
 	}))
-	schemaHash, err := tableSchemaHash(def)
-	require.NoError(t, err)
+	var schemaHash, profile string
+	if released {
+		schemaHash, err = tableSchemaHash(source)
+		require.NoError(t, err)
+	} else {
+		schemaHash, err = tableSchemaHashForVersion(source, tableDumpFormatVersion)
+		require.NoError(t, err)
+		profile, _, err = tableDumpExpressionSemantics(source)
+		require.NoError(t, err)
+	}
 	require.NoError(t, writeTableDumpJSON(context.Background(), dumpFS, tableDumpManifestName, &tableDumpManifest{
 		Version: tableDumpFormatVersion, SourceDatabase: "tpch", SourceTable: "orders",
-		SchemaHash: schemaHash,
-		Relations:  []tableDumpRelation{{Role: "main", SourceTable: "orders", SchemaHash: schemaHash, Objects: []tableDumpObject{object}}},
+		SchemaHash: schemaHash, ExpressionSemantics: profile,
+		Relations: []tableDumpRelation{{Role: "main", SourceTable: "orders", SchemaHash: schemaHash, Objects: []tableDumpObject{object}}},
 	}))
 
 	targetFS, err := fileservice.NewLocalETLFS("target", t.TempDir())
@@ -586,7 +699,17 @@ func TestHandleLoadTable(t *testing.T) {
 	})
 	defer lockStub.Reset()
 	stmt := &tree.LoadTable{Table: tree.NewTableName("orders", tree.ObjectNamePrefix{}, nil), Path: dumpRoot}
-	require.NoError(t, handleLoadTable(context.Background(), ses, stmt))
+	err = handleLoadTable(context.Background(), ses, stmt)
+	if wantError != "" {
+		require.ErrorContains(t, err, wantError)
+		require.False(t, targetsLocked.Load())
+		require.Empty(t, workspace.trackedLoadFiles)
+		require.Empty(t, workspace.protectedCloneFiles)
+		_, err = targetFS.StatFile(t.Context(), object.Name)
+		require.Error(t, err)
+		return
+	}
+	require.NoError(t, err)
 	require.Equal(t, []string{object.Name}, workspace.protectedCloneFiles)
 	require.Equal(t, []string{object.Name}, workspace.trackedLoadFiles)
 	require.NoError(t, verifyTableDumpObject(context.Background(), targetFS, object.Name, object.Size, object.SHA256))
@@ -611,13 +734,25 @@ func TestHandleDumpTable(t *testing.T) {
 	eng.EXPECT().Database(gomock.Any(), "tpch", txnOp).Return(db, nil).Times(2)
 	db.EXPECT().Relation(gomock.Any(), "orders", nil).Return(rel, nil)
 
-	def := &plan.TableDef{
-		Name: "orders",
-		Cols: []*plan.ColDef{{
-			Name: "o_orderkey", Typ: plan.Type{Id: int32(types.T_int64)},
-			Default: &plan.Default{},
-		}},
-	}
+	const ddl = "create table orders (id int primary key, ts timestamp(0), d datetime(6), constraint different check (ts <> d))"
+	create, err := mysql.ParseOne(t.Context(), ddl, 1)
+	require.NoError(t, err)
+	defer create.Free()
+	built, err := sqlplan.BuildPlan(sqlplan.NewMockOptimizer(false).CurrentContext(), create, false)
+	require.NoError(t, err)
+	def := built.GetDdl().GetCreateTable().GetTableDef()
+	check := def.Checks[0].Check.GetF()
+	require.True(t, function.IsFullPrecisionTemporalComparison(check.Func.Obj))
+	legacy := sqlplan.DeepCopyTableDef(def, true)
+	comparison := legacy.Checks[0].Check.GetF()
+	comparison.Func.Obj = function.EncodeOverloadID(function.NOT_EQUAL, 0)
+	comparison.Args[1].Typ = comparison.Args[0].Typ
+	comparison.Args[1].GetF().Args[1].Typ = comparison.Args[0].Typ
+	releasedHash, err := tableSchemaHash(legacy)
+	require.NoError(t, err)
+	legacyHash, err := tableSchemaHashForVersion(legacy, tableDumpFormatVersion)
+	require.NoError(t, err)
+	require.Equal(t, releasedHash, legacyHash)
 	rel.EXPECT().GetTableDef(gomock.Any()).Return(def).AnyTimes()
 	rel.EXPECT().GetTableName().Return("orders")
 	txnOp.EXPECT().Txn().Return(txn.TxnMeta{}).AnyTimes()
@@ -660,6 +795,16 @@ func TestHandleDumpTable(t *testing.T) {
 	require.Len(t, manifest.Relations, 1)
 	require.Len(t, manifest.Relations[0].Objects, 1)
 	require.Equal(t, object.Name, manifest.Relations[0].Objects[0].Name)
+	require.NoError(t, validateTableDumpTarget(def, manifest))
+	require.ErrorContains(t, validateTableDumpTarget(legacy, manifest), "expression bindings do not match")
+	// The released reader independently compares both hashes and ignores the
+	// additive field. The legacy renderer alone hashes the two schemas alike.
+	rawHash, err := tableSchemaHash(def)
+	require.NoError(t, err)
+	require.Equal(t, releasedHash, rawHash)
+	require.NotEqual(t, releasedHash, manifest.SchemaHash)
+	require.NotEqual(t, releasedHash, manifest.Relations[0].SchemaHash)
+	require.Equal(t, manifest.SchemaHash, manifest.Relations[0].SchemaHash)
 	_, err = dumpFS.StatFile(context.Background(), tableDumpReadyName)
 	require.NoError(t, err)
 }
@@ -1356,9 +1501,9 @@ func TestTableDumpExpressionBindingStructure(t *testing.T) {
 		return p.GetDdl().GetCreateTable().TableDef
 	}
 	source, literal := build("`1`"), build("1")
-	schemaHash, err := tableSchemaHashForVersion(source, 1)
+	schemaHash, err := tableSchemaHash(source)
 	require.NoError(t, err)
-	literalHash, err := tableSchemaHashForVersion(literal, 1)
+	literalHash, err := tableSchemaHash(literal)
 	require.NoError(t, err)
 	// Minimal identifier quoting now keeps newly created numeric column names
 	// distinct from literals in schema hashes; released v4.2.9 catalogs stored
@@ -1367,9 +1512,14 @@ func TestTableDumpExpressionBindingStructure(t *testing.T) {
 	legacySource := sqlplan.DeepCopyTableDef(source, true)
 	sqlplan.FindColumn(legacySource.Cols, "g").GeneratedCol.OriginString =
 		sqlplan.FindColumn(literal.Cols, "g").GeneratedCol.OriginString
-	legacyHash, err := tableSchemaHashForVersion(legacySource, 1)
+	legacyHash, err := tableSchemaHash(legacySource)
 	require.NoError(t, err)
 	require.Equal(t, legacyHash, literalHash)
+	legacyVersionedHash, err := tableSchemaHashForVersion(legacySource, tableDumpFormatVersion)
+	require.NoError(t, err)
+	literalVersionedHash, err := tableSchemaHashForVersion(literal, tableDumpFormatVersion)
+	require.NoError(t, err)
+	require.NotEqual(t, legacyVersionedHash, literalVersionedHash)
 	profile, _, err := tableDumpExpressionSemantics(source)
 	require.NoError(t, err)
 	legacyProfile, _, err := tableDumpExpressionSemantics(legacySource)
@@ -1423,11 +1573,11 @@ func TestTableDumpLegacyReferencedIdentifiers(t *testing.T) {
 	mock := sqlplan.NewMockOptimizer(false)
 	for _, tc := range []struct {
 		condition string
-		want      bool
+		ambiguous string
 	}{
-		{"id > 0", true},
-		{"`select` > 0", false},
-		{"`1` > 0", false},
+		{"id > 0", ""},
+		{"`select` > 0", "select > 0"},
+		{"`1` > 0", "1 > 0"},
 	} {
 		t.Run(tc.condition, func(t *testing.T) {
 			stmt, err := mysql.ParseOne(t.Context(), "create table src(id int primary key, `select` int, `1` int, check ("+tc.condition+"))", 1)
@@ -1439,7 +1589,13 @@ func TestTableDumpLegacyReferencedIdentifiers(t *testing.T) {
 			profile, legacyCompatible, err := tableDumpExpressionSemantics(def)
 			require.NoError(t, err)
 			require.NotEmpty(t, profile)
-			require.Equal(t, tc.want, legacyCompatible)
+			require.True(t, legacyCompatible)
+			if tc.ambiguous != "" {
+				def.Checks[0].OriginSql = tc.ambiguous
+				_, legacyCompatible, err := tableDumpExpressionSemantics(def)
+				require.NoError(t, err)
+				require.False(t, legacyCompatible)
+			}
 		})
 	}
 }
@@ -1557,6 +1713,11 @@ func TestTableDumpLegacyTemporalComparisonCompatibility(t *testing.T) {
 			ddl:            "create table dst(id int primary key, d datetime(6), check (convert_tz(d, '+00:00', '+08:00') < '2025-01-01 00:00:00'))",
 			wantCompatible: false,
 		},
+		{"timestamp6 exact literal", "create table dst(id int primary key, ts timestamp(6), check (ts >= '2024-01-01 00:00:00'))", true},
+		{"timestamp0 lossless literal", "create table dst(id int primary key, ts timestamp(0), check (ts >= '2024-01-01 00:00:00'))", true},
+		{"negative control: timestamp between zero-date lower bound under NO_ZERO_DATE", "create table dst(id int primary key, ts timestamp(6), check (ts between '0000-00-00 00:00:00' and '2024-12-31 23:59:59'))", false},
+		{"negative control: timestamp0 precision-changing literal", "create table dst(id int primary key, ts timestamp(0), check (ts = '2024-01-01 00:00:00.123456'))", false},
+		{"negative control: str_to_date inside comparison", "create table dst(id int primary key, d datetime(6), s varchar(32), check (str_to_date(s, '%Y-%m-%d %H:%i:%s') < '2025-01-01 00:00:00'))", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			candidate := build(tc.ddl)

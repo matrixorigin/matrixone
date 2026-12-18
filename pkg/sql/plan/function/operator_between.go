@@ -111,6 +111,11 @@ func fullPrecisionTemporalBetween(parameters []*vector.Vector, result vector.Fun
 	if isMixedDatetimeTimestampTypes(parameters) {
 		return opBetweenDatetimeTimestamp(parameters, rs, proc, length, false)
 	}
+	if parameters[0].GetType().Oid == types.T_timestamp {
+		return opBetweenTemporal[types.Timestamp, types.Timestamp, types.Timestamp](parameters, rs, length, false,
+			func(value, lower types.Timestamp) bool { return value >= lower },
+			func(value, upper types.Timestamp) bool { return value <= upper })
+	}
 	return opBetweenTemporal[types.Datetime, types.Datetime, types.Datetime](parameters, rs, length, false,
 		func(value, lower types.Datetime) bool { return value >= lower },
 		func(value, upper types.Datetime) bool { return value <= upper })

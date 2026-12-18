@@ -99,11 +99,9 @@ func DropPrimaryKey(ctx CompilerContext, alterPlan *plan.AlterTable, alterCtx *A
 				coldef.Primary = false
 			}
 		}
-	} else {
-		if col := FindColumn(tableDef.Cols, pkey.PkeyColName); col != nil && col.Hidden {
-			if err := handleDropColumnPosition(ctx.GetContext(), tableDef, col); err != nil {
-				return err
-			}
+	} else if col := FindColumn(tableDef.Cols, pkey.PkeyColName); col != nil && col.Hidden {
+		if err := handleDropColumnPosition(ctx.GetContext(), tableDef, col); err != nil {
+			return err
 		}
 	}
 	tableDef.Pkey = nil
