@@ -103,12 +103,42 @@ UT_OVERLAP_PLAN=${UT_OVERLAP_PLAN:-"1"}
 # A caller-supplied GOGC is kept.
 UT_EMBEDDED_POOL_PARALLEL=${UT_EMBEDDED_POOL_PARALLEL:-"5"}
 UT_EMBEDDED_POOL_GOGC=${UT_EMBEDDED_POOL_GOGC:-"50"}
-# Which roots of the embedded-cluster packages run under -race. With "racy",
-# only roots whose own test code runs work concurrently (optools/racyroots)
-# use the race binary; every other root drives a cluster through SQL one
-# statement at a time and runs from a binary built without -race, at about a
-# seventh of the CPU. "all" runs every root under -race.
-UT_EMBEDDED_RACE_SCOPE=${UT_EMBEDDED_RACE_SCOPE:-"racy"}
+# The nightly run (.github/workflows/ut-race-nightly.yaml) is the scheduled or
+# manually dispatched GitHub Actions run. It runs every test under -race and
+# doubles the per-package UT_TIMEOUT; the Makefile also gives it a longer
+# UT_HARD_TIMEOUT.
+if [[ -z "${UT_NIGHTLY:-}" ]]; then
+    case "${GITHUB_EVENT_NAME:-}" in
+        schedule|workflow_dispatch) UT_NIGHTLY=1 ;;
+        *) UT_NIGHTLY=0 ;;
+    esac
+fi
+if [[ "${UT_NIGHTLY}" == 1 && "${UT_TIMEOUT}" =~ ^[1-9][0-9]*$ ]]; then
+    UT_TIMEOUT=$((10#${UT_TIMEOUT} * 2))
+fi
+# Which tests run under -race. Every test is treated alike: whether its own
+# code starts goroutines says nothing about the code it drives. With "rotate"
+# (the default outside the nightly run) the tests are split into
+# UT_RACE_ROTATION buckets of about equal profiled race cost
+# (UT_RACE_COST_PROFILE and UT_LIGHT_COST_PROFILE, see optools/racyroots) and
+# only the bucket UT_RACE_ROTATION_SEED picks runs under -race:
+#   - packages run by go test (light, HNSW, resource-heavy) rotate as whole
+#     packages; the others run in a second go test without -race;
+#   - packages run from a prebuilt test binary (engine, plan and the
+#     embedded-cluster pool, issues included) rotate per root; the others run
+#     from a binary built without -race (about a third of the wall time).
+# "all" runs every test under -race. Fallback paths (a failed build without
+# -race, a racyroots failure, unpooled layouts) keep everything under -race.
+if [[ "${UT_NIGHTLY}" == 1 ]]; then
+    UT_RACE_SCOPE=${UT_RACE_SCOPE:-"all"}
+else
+    UT_RACE_SCOPE=${UT_RACE_SCOPE:-"rotate"}
+fi
+# The default seed is the pull request number, so neither a rerun nor a new
+# push changes which tests a PR runs under -race; outside a PR it is the
+# commit under test. 0 runs no rotated test under -race; 1 runs all.
+UT_RACE_ROTATION=${UT_RACE_ROTATION:-"16"}
+UT_RACE_ROTATION_SEED=${UT_RACE_ROTATION_SEED:-}
 # The cost profile is measured under -race. Divide a job that runs without
 # -race by this factor when ordering the pool (pkg/tests/dml: 3.3x wall time).
 UT_NORACE_COST_DIVISOR=${UT_NORACE_COST_DIVISOR:-"3"}
@@ -682,12 +712,9 @@ function start_light_race(){
     checkpoint_ut_event "start" "light" "light race-test packages" "" \
         "parallel=${package_parallel} background=true"
     set -m
-    env LD_LIBRARY_PATH="${LD_LIBRARY_PATH}" \
-        CGO_CFLAGS="${CGO_CFLAGS}" \
-        CGO_LDFLAGS="${CGO_LDFLAGS}" \
-        go test ${GO_MODULE_MODE} "${GO_RACE_TEST_FLAGS[@]}" ${LIGHT_TOOL_FLAGS[@]+"${LIGHT_TOOL_FLAGS[@]}"} -short -v -json \
+    go_test_race_rotated "${package_scope}" ${LIGHT_TOOL_FLAGS[@]+"${LIGHT_TOOL_FLAGS[@]}"} -short -v -json \
         -tags "${TAGS}" -p "${package_parallel}" -timeout "${UT_TIMEOUT}m" \
-        ${package_scope} > "${LIGHT_RACE_REPORT}" 2>> "${UT_STDERR}" &
+        > "${LIGHT_RACE_REPORT}" 2>> "${UT_STDERR}" &
     LIGHT_RACE_JOB_PID=$!
     set +m
     restore_ut_term_trap "${saved_term_trap}"
@@ -756,6 +783,12 @@ function plan_race_test_binary_path(){
     printf '%s\n' "${G_WKSP}/${G_TS}-plan-race.test"
 }
 
+# The plan binary built without -race, for the roots outside this run's
+# rotation bucket.
+function plan_norace_test_binary_path(){
+    printf '%s\n' "${G_WKSP}/${G_TS}-plan-race.norace.test"
+}
+
 # The plan test variant takes about 100 s to compile and link at the start of
 # the heavy/plan wave. Build it during the light wave instead, at nice 19 so it
 # only takes cycles the light wave leaves idle. It is a pure cache warmer: on
@@ -767,12 +800,20 @@ function start_plan_warm(){
     saved_term_trap=$(trap -p TERM)
     trap 'term_pending=1' TERM
     set -m
-    nice -n 19 env LD_LIBRARY_PATH="${LD_LIBRARY_PATH}" \
-        CGO_CFLAGS="${CGO_CFLAGS}" \
-        CGO_LDFLAGS="${CGO_LDFLAGS}" \
-        go test ${GO_MODULE_MODE} "${GO_RACE_TEST_FLAGS[@]}" ${GO_TEST_BINARY_FLAGS} -short -tags "${TAGS}" \
-        -p 1 -c -o "$(plan_race_test_binary_path)" "${plan_package}" \
-        > "${G_WKSP}/${G_TS}-plan-race-warm.out" 2>&1 &
+    {
+        nice -n 19 env LD_LIBRARY_PATH="${LD_LIBRARY_PATH}" \
+            CGO_CFLAGS="${CGO_CFLAGS}" \
+            CGO_LDFLAGS="${CGO_LDFLAGS}" \
+            go test ${GO_MODULE_MODE} "${GO_RACE_TEST_FLAGS[@]}" ${GO_TEST_BINARY_FLAGS} -short -tags "${TAGS}" \
+            -p 1 -c -o "$(plan_race_test_binary_path)" "${plan_package}" &&
+        if [[ "${UT_RACE_SCOPE}" == rotate ]]; then
+            nice -n 19 env LD_LIBRARY_PATH="${LD_LIBRARY_PATH}" \
+                CGO_CFLAGS="${CGO_CFLAGS}" \
+                CGO_LDFLAGS="${CGO_LDFLAGS}" \
+                go test ${GO_MODULE_MODE} "${GO_NORACE_TEST_FLAGS[@]}" ${GO_TEST_BINARY_FLAGS} -short -tags "${TAGS}" \
+                -p 1 -c -o "$(plan_norace_test_binary_path)" "${plan_package}"
+        fi
+    } > "${G_WKSP}/${G_TS}-plan-race-warm.out" 2>&1 &
     PLAN_WARM_PID=$!
     set +m
     restore_ut_term_trap "${saved_term_trap}"
@@ -790,7 +831,7 @@ function join_plan_warm(){
     if (( warm_status != 0 )); then
         logger "WRN" "plan race warm build exited ${warm_status}; the plan wave builds its own binary"
         tail -n 20 "${G_WKSP}/${G_TS}-plan-race-warm.out"
-        rm -f "$(plan_race_test_binary_path)"
+        rm -f "$(plan_race_test_binary_path)" "$(plan_norace_test_binary_path)"
     fi
     return 0
 }
@@ -1559,7 +1600,7 @@ function consume_race_report(){
 
 function consume_engine_race_report(){
     consume_race_report ENGINE_RACE_REPORT ENGINE_RACE_TEST_BINARY || return $?
-    rm -f "${ENGINE_RACE_TEST_BINARY}" "${ENGINE_RACE_REPORT_READY}"
+    rm -f "${ENGINE_RACE_TEST_BINARY}" "${ENGINE_RACE_TEST_BINARY%.test}.norace.test" "${ENGINE_RACE_REPORT_READY}"
     ENGINE_RACE_TEST_BINARY=""
     ENGINE_RACE_REPORT_READY=""
 }
@@ -1746,11 +1787,11 @@ function handle_ut_termination(){
         logger "ERR" "UT cancellation: preserving engine race report and binary while an owner is undrained"
     fi
     if (( ENGINE_RACE_DRAIN_FAILED == 0 )) && [[ -n "${ENGINE_RACE_TEST_BINARY}" ]]; then
-        rm -f "${ENGINE_RACE_TEST_BINARY}"
+        rm -f "${ENGINE_RACE_TEST_BINARY}" "${ENGINE_RACE_TEST_BINARY%.test}.norace.test"
         ENGINE_RACE_TEST_BINARY=""
     fi
     if (( PLAN_RACE_DRAIN_FAILED == 0 )) && [[ -n "${PLAN_RACE_TEST_BINARY}" ]]; then
-        rm -f "${PLAN_RACE_TEST_BINARY}"
+        rm -f "${PLAN_RACE_TEST_BINARY}" "${PLAN_RACE_TEST_BINARY%.test}.norace.test"
         PLAN_RACE_TEST_BINARY=""
     fi
     if ut_drain_failed; then termination_status=125; fi
@@ -1936,6 +1977,33 @@ function run_engine_race_shards(){
         checkpoint_ut_event "finish" "engine" "${engine_package}" "${build_status}" "phase=build"
         return "${build_status}"
     fi
+    # Rotation runs the roots outside this run's bucket from a binary built
+    # without -race. The build is optional: on failure every root keeps the
+    # race binary.
+    rm -f "${ENGINE_RACE_TEST_BINARY%.test}.norace.test"
+    if [[ "${UT_RACE_SCOPE}" == rotate ]]; then
+        start_engine_child 0 env LD_LIBRARY_PATH="${LD_LIBRARY_PATH}" \
+            CGO_CFLAGS="${CGO_CFLAGS}" \
+            CGO_LDFLAGS="${CGO_LDFLAGS}" \
+            go test ${GO_MODULE_MODE} "${GO_NORACE_TEST_FLAGS[@]}" ${GO_TEST_BINARY_FLAGS} -short -tags "${TAGS}" \
+            -p 1 -c -o "${ENGINE_RACE_TEST_BINARY%.test}.norace.test" "${engine_package}" > "${build_log}.norace" 2>&1
+        build_start_status=$?
+        if (( build_start_status != 0 )); then
+            restore_ut_term_trap "${previous_term_trap}"
+            set +m
+            return "${build_start_status}"
+        fi
+        wait "${child_pids[0]}"
+        build_status=$?
+        wait_for_ut_process_group "${child_pids[0]}" 20 || { trap '' TERM; exit 125; }
+        child_pids=(0)
+        if (( build_status != 0 )); then
+            logger "WRN" "Failed to build ${engine_package} without -race; every root runs under -race"
+            tail -n 50 "${build_log}.norace"
+            rm -f "${ENGINE_RACE_TEST_BINARY%.test}.norace.test"
+            build_status=0
+        fi
+    fi
 
     start_engine_child 0 run_engine_test_list > "${test_list}" 2>&1
     list_start_status=$?
@@ -1964,7 +2032,7 @@ function run_engine_race_shards(){
         set +m
         return 2
     fi
-    local -a race_packages=() race_dirs=() race_binaries=() race_patterns=() race_deadlines=()
+    local -a race_packages=() race_dirs=() race_binaries=() race_patterns=() race_deadlines=() race_costs=() race_skips=()
     for (( shard = 0; shard < engine_race_shards; shard++ )); do
         (( shard_counts[shard] > 0 )) || continue
         race_packages+=("${engine_package_import}")
@@ -1972,6 +2040,9 @@ function run_engine_race_shards(){
         race_binaries+=("${ENGINE_RACE_TEST_BINARY}")
         race_patterns+=("${shard_patterns[shard]}")
     done
+    # Rotation: the shards run without -race and skip this run's bucket, which
+    # one more job runs from the race binary.
+    split_pooled_jobs_by_race_need || { restore_ut_term_trap "${previous_term_trap}"; return 1; }
     logger "INF" "Run ${test_count} tests in ${engine_package} across ${engine_race_shards} fresh race-detector processes (${partition_layout}, profiled=${profiled_count}/${test_count})"
     run_prebuilt_race_commands engine "${ENGINE_RACE_REPORT}" "${engine_race_shards}" "$((10#${UT_TIMEOUT} * 60 + 120))"
     shard_status=$?
@@ -2030,6 +2101,10 @@ function run_plan_race_shards(){
     local -a shard_counts
     local -a shard_pids=()
     local -a shard_reports=()
+    local -a shard_binaries=() shard_skips=()
+    local plan_norace_binary
+    plan_norace_binary=$(plan_norace_test_binary_path)
+    local plan_shards=${PLAN_RACE_SHARDS} race_roots="" race_root_count=0 rotation_output="" root_dir="" root=""
 
     if ! [[ "${PLAN_RACE_SHARDS}" =~ ^[1-9][0-9]*$ ]] ||
         (( PLAN_RACE_SHARDS > 64 )); then
@@ -2123,6 +2198,36 @@ function run_plan_race_shards(){
         return "${build_status}"
     fi
 
+    # Rotation runs the roots outside this run's bucket from a binary built
+    # without -race. The build is optional: on failure every root keeps the
+    # race binary.
+    if [[ "${UT_RACE_SCOPE}" == rotate ]]; then
+        term_pending=0
+        trap 'term_pending=1' TERM
+        set -m
+        LD_LIBRARY_PATH="${LD_LIBRARY_PATH}" \
+            CGO_CFLAGS="${CGO_CFLAGS}" \
+            CGO_LDFLAGS="${CGO_LDFLAGS}" \
+            go test ${GO_MODULE_MODE} "${GO_NORACE_TEST_FLAGS[@]}" ${GO_TEST_BINARY_FLAGS} -short -tags "${TAGS}" \
+            -p 1 -c -o "${plan_norace_binary}" "${plan_package}" > "${build_log}.norace" 2>&1 &
+        plan_child_pid=$!
+        set +m
+        restore_ut_term_trap "${plan_term_trap}"
+        if (( term_pending != 0 )); then cancel_plan_shards; fi
+        wait "${plan_child_pid}"
+        build_status=$?
+        wait_for_ut_process_group "${plan_child_pid}" 20 || { trap '' TERM; exit 125; }
+        plan_child_pid=""
+        if (( build_status != 0 )); then
+            logger "WRN" "Failed to build ${plan_package} without -race; every root runs under -race"
+            tail -n 50 "${build_log}.norace"
+            rm -f "${plan_norace_binary}"
+            build_status=0
+        fi
+    else
+        rm -f "${plan_norace_binary}"
+    fi
+
     # Test binaries normally execute with the package source directory as cwd.
     # Preserve that contract for both discovery and shard execution.
     term_pending=0
@@ -2162,8 +2267,47 @@ function run_plan_race_shards(){
         # the OS argument limit on a large package even with one process.
         shard_patterns[0]='^(Test|Fuzz|Example)'
     fi
-    logger "INF" "Run ${test_count} tests in ${plan_package} across ${PLAN_RACE_SHARDS} fresh race-detector processes with process parallelism ${PLAN_RACE_PARALLEL} and test parallelism ${PLAN_TEST_PARALLEL}"
     for (( shard = 0; shard < PLAN_RACE_SHARDS; shard++ )); do
+        shard_binaries[shard]=${plan_test_binary}
+        shard_skips[shard]=""
+    done
+    # Rotation: every shard runs without -race and skips this run's bucket,
+    # which one more shard runs from the race binary. Any doubt keeps every
+    # root under -race.
+    if [[ "${UT_RACE_SCOPE}" == rotate && -x "${plan_norace_binary}" ]]; then
+        if rotation_output=$(list_racy_test_roots "${plan_package_dir}"); then
+            while IFS=$'\t' read -r root_dir root; do
+                [[ -n "${root_dir}${root}" ]] || continue
+                if [[ "${root_dir}" != "${plan_package_dir}" ]] || ! [[ "${root}" =~ ^Test[[:alnum:]_]*$ ]]; then
+                    logger "WRN" "unexpected racyroots output '${root_dir} ${root}'; run every plan root under -race"
+                    race_roots=""
+                    race_root_count=-1
+                    break
+                fi
+                race_roots+="${race_roots:+|}${root}"
+                race_root_count=$(( race_root_count + 1 ))
+            done <<< "${rotation_output}"
+        else
+            logger "WRN" "cannot select the rotation bucket; run every plan root under -race"
+            race_root_count=-1
+        fi
+        if (( race_root_count >= 0 )); then
+            for (( shard = 0; shard < PLAN_RACE_SHARDS; shard++ )); do
+                shard_binaries[shard]=${plan_norace_binary}
+                [[ -z "${race_roots}" ]] || shard_skips[shard]="^(${race_roots})\$"
+            done
+            if (( race_root_count > 0 )); then
+                shard_patterns[plan_shards]="^(${race_roots})\$"
+                shard_counts[plan_shards]=${race_root_count}
+                shard_binaries[plan_shards]=${plan_test_binary}
+                shard_skips[plan_shards]=""
+                plan_shards=$(( plan_shards + 1 ))
+            fi
+            logger "INF" "Run ${race_root_count} rotated roots of ${plan_package} under -race in one shard; the other shards run without -race"
+        fi
+    fi
+    logger "INF" "Run ${test_count} tests in ${plan_package} across ${plan_shards} fresh race-detector processes with process parallelism ${PLAN_RACE_PARALLEL} and test parallelism ${PLAN_TEST_PARALLEL}"
+    for (( shard = 0; shard < plan_shards; shard++ )); do
         if (( shard_counts[shard] == 0 )); then
             continue
         fi
@@ -2177,32 +2321,33 @@ function run_plan_race_shards(){
     # process writes an independent report, so a failed shard cannot leave a
     # partially interleaved JSON stream or hide another shard's status.
     set -m
-    while (( next_shard < PLAN_RACE_SHARDS || active_count > 0 )); do
-        while (( next_shard < PLAN_RACE_SHARDS && active_count < PLAN_RACE_PARALLEL )); do
+    while (( next_shard < plan_shards || active_count > 0 )); do
+        while (( next_shard < plan_shards && active_count < PLAN_RACE_PARALLEL )); do
             shard=${next_shard}
             next_shard=$(( next_shard + 1 ))
             if (( shard_counts[shard] == 0 )); then
                 continue
             fi
-            logger "INF" "Run ${plan_package} race shard $(( shard + 1 ))/${PLAN_RACE_SHARDS} (${shard_counts[shard]} tests)"
-            mark_ut_stage "plan" "${plan_package} shard $(( shard + 1 ))/${PLAN_RACE_SHARDS}" start "" "tests=${shard_counts[shard]}"
+            logger "INF" "Run ${plan_package} race shard $(( shard + 1 ))/${plan_shards} (${shard_counts[shard]} tests)"
+            mark_ut_stage "plan" "${plan_package} shard $(( shard + 1 ))/${plan_shards}" start "" "tests=${shard_counts[shard]}"
             term_pending=0
             trap 'term_pending=1' TERM
             (
                 cd "${plan_package_dir}" || exit 2
                 LD_LIBRARY_PATH="${LD_LIBRARY_PATH}" \
                     go tool test2json -t -p "${plan_package_import}" \
-                    "${plan_test_binary}" -test.short=true -test.v=test2json \
+                    "${shard_binaries[shard]}" -test.short=true -test.v=test2json \
                     -test.paniconexit0=true -test.count=1 \
                     -test.parallel="${PLAN_TEST_PARALLEL}" \
                     -test.timeout="${UT_TIMEOUT}m" \
-                    -test.run="${shard_patterns[shard]}"
+                    -test.run="${shard_patterns[shard]}" \
+                    ${shard_skips[shard]:+-test.skip="${shard_skips[shard]}"}
             ) > "${shard_reports[shard]}" 2>> "${UT_STDERR}" &
             shard_pids[shard]=$!
             restore_ut_term_trap "${plan_term_trap}"
             if (( term_pending != 0 )); then cancel_plan_shards; fi
             active_count=$(( active_count + 1 ))
-            checkpoint_ut_event "pid-start" "plan" "${plan_package} shard $(( shard + 1 ))/${PLAN_RACE_SHARDS}" "" "child_pid=${shard_pids[shard]} tests=${shard_counts[shard]}"
+            checkpoint_ut_event "pid-start" "plan" "${plan_package} shard $(( shard + 1 ))/${plan_shards}" "" "child_pid=${shard_pids[shard]} tests=${shard_counts[shard]}"
         done
 
         if (( active_count == 0 )); then
@@ -2213,7 +2358,7 @@ function run_plan_race_shards(){
         # waiting for the first active index, so a later fast shard releases a
         # bounded slot without being held behind an earlier slow shard.
         scheduler_progress=0
-        for (( shard = 0; shard < PLAN_RACE_SHARDS; shard++ )); do
+        for (( shard = 0; shard < plan_shards; shard++ )); do
             if [[ -z "${shard_pids[shard]:-}" ]]; then
                 continue
             fi
@@ -2227,7 +2372,7 @@ function run_plan_race_shards(){
             shard_pids[shard]=""
             active_count=$(( active_count - 1 ))
             scheduler_progress=1
-            mark_ut_stage "plan" "${plan_package} shard $(( shard + 1 ))/${PLAN_RACE_SHARDS}" finish "${shard_exit_status}"
+            mark_ut_stage "plan" "${plan_package} shard $(( shard + 1 ))/${plan_shards}" finish "${shard_exit_status}"
             if (( shard_exit_status != 0 )); then
                 logger "ERR" "${plan_package} race shard $(( shard + 1 )) failed with status ${shard_exit_status}"
                 shard_status=1
@@ -2250,7 +2395,7 @@ function run_plan_race_shards(){
         restore_ut_term_trap "${previous_term_trap}"
         return 1
     fi
-    for (( shard = 0; shard < PLAN_RACE_SHARDS; shard++ )); do
+    for (( shard = 0; shard < plan_shards; shard++ )); do
         if (( shard_counts[shard] == 0 )); then
             continue
         fi
@@ -2322,8 +2467,9 @@ function remove_packages_from_scope(){
 # Build the exact binaries that the embedded stage can execute after the
 # exclusive issues fixture exits. Every artifact is indexed by the immutable
 # package order so package names containing path separators never become paths.
-# With UT_EMBEDDED_RACE_SCOPE=racy each package also gets a binary built
-# without -race (.package.N.norace.test) for its sequential roots. That build
+# With UT_RACE_SCOPE=rotate each package also gets a binary built
+# without -race (.package.N.norace.test) for the roots outside this run's
+# rotation bucket. That build
 # is optional: on failure its jobs keep the race binary.
 function run_embedded_prebuild(){
     local package_scope=$1
@@ -2359,7 +2505,7 @@ function run_embedded_prebuild(){
     for (( package_index=0; package_index<${#packages[@]}; package_index++ )); do
         entry_packages+=("${package_index}")
         entry_norace+=(0)
-        if [[ "${UT_EMBEDDED_RACE_SCOPE}" == racy ]]; then
+        if [[ "${UT_RACE_SCOPE}" == rotate ]]; then
             entry_packages+=("${package_index}")
             entry_norace+=(1)
         fi
@@ -3256,30 +3402,155 @@ function order_pooled_jobs_by_cost(){
     race_skips=(${skips[@]+"${skips[@]}"})
 }
 
-# Print DIR<TAB>ROOT for every root in the given package directories that
-# needs the race detector. Tests replace this function.
-function list_racy_test_roots(){
-    (cd "${BUILD_WKSP}" && go run ${GO_MODULE_MODE} ./optools/racyroots "$@")
+# Print the packages among the given import paths that run under -race in
+# this run: the rotation bucket of whole packages. Tests replace this
+# function.
+function list_race_rotation_packages(){
+    local -a rotation=() profiles=()
+    rotation=($(race_rotation_args)) || return 1
+    if [[ -n "${UT_LIGHT_COST_PROFILE:-}" && -r "${UT_LIGHT_COST_PROFILE}" ]]; then
+        profiles=(-profile "${UT_LIGHT_COST_PROFILE}")
+    fi
+    (cd "${BUILD_WKSP}" && go run ${GO_MODULE_MODE} ./optools/racyroots -packages \
+        ${rotation[@]+"${rotation[@]}"} ${profiles[@]+"${profiles[@]}"} "$@")
 }
 
-# Run the sequential roots of the pooled embedded jobs without -race. The
-# caller's job arrays are rewritten in place: every job whose package has a
-# binary built without -race (.norace.test beside its race binary) switches to
-# it and skips the package's racy roots, and each package with racy roots gets
-# additional jobs running exactly those roots from the race binary, with the
-# deadline of the package's first job. A job without that binary, a classifier
-# failure or UT_EMBEDDED_RACE_SCOPE=all leaves everything under -race. The
-# caller orders the jobs afterwards.
+# Choose which of the given packages run under -race in go_test_race_rotated:
+# RACE_ROTATION_ALL=1 runs all of them (UT_RACE_SCOPE=all and every
+# fallback), otherwise exactly those in RACE_ROTATION_PACKAGES.
+function select_race_rotation_packages(){
+    local selected="" package line
+    RACE_ROTATION_ALL=1
+    RACE_ROTATION_PACKAGES=""
+    case "${UT_RACE_SCOPE}" in
+        rotate) ;;
+        all) return 0 ;;
+        *)
+            logger "WRN" "UT_RACE_SCOPE must be rotate or all, got '${UT_RACE_SCOPE}'; run every package under -race" >&2
+            return 0
+            ;;
+    esac
+    (( $# > 0 )) || return 0
+    if ! selected=$(list_race_rotation_packages "$@"); then
+        logger "WRN" "cannot select the package rotation bucket; run every package under -race" >&2
+        return 0
+    fi
+    while IFS= read -r line; do
+        [[ -n "${line}" ]] || continue
+        for package; do
+            [[ "${package}" == "${line}" ]] && continue 2
+        done
+        logger "WRN" "unexpected racyroots package '${line}'; run every package under -race" >&2
+        return 0
+    done <<< "${selected}"
+    RACE_ROTATION_ALL=0
+    RACE_ROTATION_PACKAGES=${selected}
+    logger "INF" "Run $(grep -c . <<< "${selected}") of $# go test packages under -race (rotation); the others run without -race" >&2
+}
+
+# go_test_race_rotated SCOPE ARG...: go test the packages of SCOPE, those that
+# select_race_rotation_packages chose with -race and the others without it, in
+# two consecutive go test processes writing to stdout. ARG... (flags, no
+# packages) goes to both. Returns the first failing status.
+function go_test_race_rotated(){
+    local scope=$1 package status=0 norace_status=0
+    shift
+    local -a race=() norace=()
+    for package in ${scope}; do
+        if [[ "${RACE_ROTATION_ALL:-1}" == 1 ||
+              $'\n'"${RACE_ROTATION_PACKAGES}"$'\n' == *$'\n'"${package}"$'\n'* ]]; then
+            race+=("${package}")
+        else
+            norace+=("${package}")
+        fi
+    done
+    if (( ${#race[@]} > 0 )); then
+        env LD_LIBRARY_PATH="${LD_LIBRARY_PATH}" CGO_CFLAGS="${CGO_CFLAGS}" CGO_LDFLAGS="${CGO_LDFLAGS}" \
+            go test ${GO_MODULE_MODE} "${GO_RACE_TEST_FLAGS[@]}" "$@" "${race[@]}" || status=$?
+    fi
+    if (( ${#norace[@]} > 0 )); then
+        env LD_LIBRARY_PATH="${LD_LIBRARY_PATH}" CGO_CFLAGS="${CGO_CFLAGS}" CGO_LDFLAGS="${CGO_LDFLAGS}" \
+            go test ${GO_MODULE_MODE} "${GO_NORACE_TEST_FLAGS[@]}" "$@" "${norace[@]}" || norace_status=$?
+        (( status != 0 )) || status=${norace_status}
+    fi
+    return "${status}"
+}
+
+# Print DIR<TAB>ROOT for every root in the given package directories that
+# runs under -race in this run: the rotation bucket. Tests replace this
+# function.
+function list_racy_test_roots(){
+    local -a rotation=()
+    rotation=($(race_rotation_args)) || return 1
+    (cd "${BUILD_WKSP}" && go run ${GO_MODULE_MODE} ./optools/racyroots ${rotation[@]+"${rotation[@]}"} "$@")
+}
+
+# Print the racyroots rotation flags, or nothing when rotation is off. A
+# missing seed falls back to the pull request of the GitHub event, then to the
+# commit under test, then to the UTC date. Seeding by PR rather than by commit
+# keeps the share fixed for the PR's lifetime: pushing an empty commit or
+# rebasing cannot re-roll it to dodge a race.
+function race_rotation_args(){
+    local mod=${UT_RACE_ROTATION} seed=${UT_RACE_ROTATION_SEED}
+    if ! [[ "${mod}" =~ ^[0-9]+$ ]]; then
+        logger "WRN" "UT_RACE_ROTATION must be a non-negative integer, got '${mod}'; use 1 (every root under -race)" >&2
+        mod=1
+    fi
+    mod=$((10#${mod}))
+    (( mod > 0 )) || return 0
+    if [[ -z "${seed}" ]]; then
+        seed=$(github_event_pull_request_number) || seed=""
+        [[ -z "${seed}" ]] || seed="pr-${seed}"
+    fi
+    if [[ -z "${seed}" ]]; then
+        seed=$(git -C "${BUILD_WKSP}" rev-parse HEAD 2>/dev/null) || seed=""
+        [[ -n "${seed}" ]] || seed=$(date -u +%F)
+    fi
+    if ! [[ "${seed}" =~ ^[[:alnum:]._-]+$ ]]; then
+        logger "WRN" "UT_RACE_ROTATION_SEED must be alphanumeric, got '${seed}'; use every root under -race" >&2
+        mod=1
+        seed=all
+    fi
+    logger "INF" "race rotation 1/${mod} with seed ${seed}" >&2
+    printf -- '-rotate\n%s\n-seed\n%s\n' "${mod}" "${seed}"
+    # The profile balances the buckets; without it every root is placed by
+    # the hash of its name.
+    if [[ -n "${UT_RACE_COST_PROFILE:-}" && -r "${UT_RACE_COST_PROFILE}" ]]; then
+        printf -- '-profile\n%s\n' "${UT_RACE_COST_PROFILE}"
+    fi
+}
+
+# Print the pull request number of the GitHub Actions event that started this
+# run (a reusable workflow sees its caller's event), or nothing.
+function github_event_pull_request_number(){
+    local event=${GITHUB_EVENT_PATH:-} number=""
+    [[ -n "${event}" && -r "${event}" ]] || return 0
+    number=$(python3 -c 'import json, sys
+pr = json.load(open(sys.argv[1])).get("pull_request") or {}
+n = pr.get("number")
+print(n if isinstance(n, int) and n > 0 else "")' "${event}" 2>/dev/null) || number=""
+    [[ "${number}" =~ ^[1-9][0-9]*$ ]] && printf '%s\n' "${number}"
+    return 0
+}
+
+# Run the roots of prebuilt jobs (the embedded pool, the engine shards)
+# outside this run's rotation bucket without -race. The caller's job arrays are rewritten in place: every job
+# whose package has a binary built without -race (.norace.test beside its
+# race binary) switches to it and skips the package's selected roots, and each
+# package with selected roots gets additional jobs running exactly those roots
+# from the race binary, with the deadline of the package's first job. A job
+# without that binary, a racyroots failure or UT_RACE_SCOPE=all
+# leaves everything under -race. The caller orders the jobs afterwards.
 function split_pooled_jobs_by_race_need(){
     local index position dir root norace divisor=${UT_NORACE_COST_DIVISOR} roots="" racy_count=0 norace_jobs=0
     local count=${#race_packages[@]}
     # Parallel arrays keyed by position in dirs (Bash 3.2 has no maps).
     local -a dirs=() dir_roots=() dir_split=()
-    case "${UT_EMBEDDED_RACE_SCOPE}" in
-        racy) ;;
+    case "${UT_RACE_SCOPE}" in
+        rotate) ;;
         all) return 0 ;;
         *)
-            logger "WRN" "UT_EMBEDDED_RACE_SCOPE must be racy or all, got '${UT_EMBEDDED_RACE_SCOPE}'; run every embedded root under -race" >&2
+            logger "WRN" "UT_RACE_SCOPE must be rotate or all, got '${UT_RACE_SCOPE}'; run every root under -race" >&2
             return 0
             ;;
     esac
@@ -3296,13 +3567,13 @@ function split_pooled_jobs_by_race_need(){
     done
     (( ${#dirs[@]} > 0 )) || return 0
     if ! roots=$(list_racy_test_roots "${dirs[@]}"); then
-        logger "WRN" "cannot classify embedded roots; run every embedded root under -race" >&2
+        logger "WRN" "cannot select the rotation bucket; run every root under -race" >&2
         return 0
     fi
     while IFS=$'\t' read -r dir root; do
         [[ -n "${dir}${root}" ]] || continue
         if ! race_dir_position "${dir}" || ! [[ "${root}" =~ ^Test[[:alnum:]_]*$ ]]; then
-            logger "WRN" "unexpected classifier output '${dir} ${root}'; run every embedded root under -race" >&2
+            logger "WRN" "unexpected racyroots output '${dir} ${root}'; run every root under -race" >&2
             return 0
         fi
         dir_roots[position]+="${dir_roots[position]:+|}${root}"
@@ -3325,14 +3596,14 @@ function split_pooled_jobs_by_race_need(){
         race_costs[index]=$(( ${race_costs[index]:-0} / divisor ))
         norace_jobs=$((norace_jobs + 1))
     done
-    logger "INF" "Run ${racy_count} racy embedded roots in $(( ${#race_packages[@]} - count )) race jobs; ${norace_jobs} jobs run the other roots without -race" >&2
+    logger "INF" "Run ${racy_count} rotated roots under -race in $(( ${#race_packages[@]} - count )) race jobs; ${norace_jobs} jobs run the other roots without -race" >&2
 }
 
 # Keep the audited embed batches from collapsing into a single long race
 # process that repeatedly retires shared clusters. Reserve room for both
 # shared topologies and three private batches, using the same cost model
 # and worker pool as the original inventory. Never split a whole-package
-# fallback. The classifier remains the sole source of race membership.
+# fallback. racyroots remains the sole source of race membership.
 function append_racy_root_jobs(){
     local index=$1 roots=$2 package=${race_packages[$1]} group cost
     local batches=5 test_count=0 profiled_count=0
@@ -3352,7 +3623,7 @@ function append_racy_root_jobs(){
         race_dirs+=("${race_dirs[index]}")
         race_binaries+=("${race_binaries[index]}")
         race_patterns+=("${shard_patterns[group]}")
-        race_deadlines+=("${race_deadlines[index]}")
+        race_deadlines+=("${race_deadlines[index]:-0}")
         race_skips[${#race_packages[@]}-1]=""
         race_costs+=($(( shard_costs[group] + shard_unknown[group] * UT_POOL_UNKNOWN_ROOT_MS + UT_POOL_JOB_OVERHEAD_MS )))
     done
@@ -3962,7 +4233,8 @@ function run_tests(){
     echo "#  EMBEDDED PREBUILD: $UT_PREBUILD_EMBEDDED"
     echo "#  EMBEDDED BATCHES: $UT_EMBEDDED_BATCHES"
     echo "#  EMBEDDED PACKAGE PARALLEL: $UT_EMBEDDED_PACKAGE_PARALLEL"
-    echo "#  EMBEDDED RACE SCOPE: $UT_EMBEDDED_RACE_SCOPE (no-race cost divisor $UT_NORACE_COST_DIVISOR)"
+    echo "#  NIGHTLY:         $UT_NIGHTLY"
+    echo "#  RACE SCOPE: $UT_RACE_SCOPE (rotation 1/$UT_RACE_ROTATION, no-race cost divisor $UT_NORACE_COST_DIVISOR)"
     echo "#  PLAN OVERLAP:    $UT_OVERLAP_PLAN"
     echo "#  LIGHT OVERLAP:   $UT_OVERLAP_LIGHT (parallel $UT_OVERLAP_LIGHT_PARALLEL)"
     echo "#  HELPER TERM GRACE: $UT_HELPER_TERM_GRACE_TICKS ticks"
@@ -4312,6 +4584,8 @@ function run_tests(){
             return 0
         fi
         light_test_scope=$(order_scope_by_cost "${light_test_scope}" "${UT_LIGHT_COST_PROFILE:-}")
+        # Packages that go test runs rotate as whole packages under -race.
+        select_race_rotation_packages ${light_test_scope} "${hnsw_package}" ${resource_heavy_test_scope}
 
         if should_run_ut_stage light && [[ -n "${light_test_scope}" ]]; then
             if ! prepare_light_link_gate; then
@@ -4330,7 +4604,7 @@ function run_tests(){
             overlap_light=1
             if should_run_ut_stage hnsw; then
                 logger "INF" "Run HNSW race-test package with exclusive runner CPU before light/issues overlap"
-                run_ut_command "hnsw" "HNSW race-test package" env LD_LIBRARY_PATH="${LD_LIBRARY_PATH}" CGO_CFLAGS="${CGO_CFLAGS}" CGO_LDFLAGS="${CGO_LDFLAGS}" go test ${GO_MODULE_MODE} "${GO_RACE_TEST_FLAGS[@]}" -short -v -json -tags "${TAGS}" -p 1 -timeout "${UT_TIMEOUT}m" "${hnsw_package}"
+                run_ut_command "hnsw" "HNSW race-test package" go_test_race_rotated "${hnsw_package}" -short -v -json -tags "${TAGS}" -p 1 -timeout "${UT_TIMEOUT}m"
                 hnsw_status=$?
                 if ut_drain_failed; then UT_TEST_STATUS=1; return 0; fi
             fi
@@ -4342,7 +4616,7 @@ function run_tests(){
                 # from the authoritative suite. Fall back to the original
                 # foreground command so the package scope still executes.
                 logger "ERR" "failed to start overlapping light race-test helper; retrying in foreground"
-                run_ut_command "light" "light race-test packages" env LD_LIBRARY_PATH="${LD_LIBRARY_PATH}" CGO_CFLAGS="${CGO_CFLAGS}" CGO_LDFLAGS="${CGO_LDFLAGS}" go test ${GO_MODULE_MODE} "${GO_RACE_TEST_FLAGS[@]}" ${LIGHT_TOOL_FLAGS[@]+"${LIGHT_TOOL_FLAGS[@]}"} -short -v -json -tags "${TAGS}" -p ${light_stage_parallel} -timeout "${UT_TIMEOUT}m" $light_test_scope
+                run_ut_command "light" "light race-test packages" go_test_race_rotated "${light_test_scope}" ${LIGHT_TOOL_FLAGS[@]+"${LIGHT_TOOL_FLAGS[@]}"} -short -v -json -tags "${TAGS}" -p ${light_stage_parallel} -timeout "${UT_TIMEOUT}m"
                 light_status=$?
                 if ut_drain_failed; then UT_TEST_STATUS=1; return 0; fi
                 overlap_light=0
@@ -4358,14 +4632,14 @@ function run_tests(){
             if should_run_ut_stage light && [[ -n "${light_test_scope}" ]]; then
                 if should_run_ut_stage plan; then start_plan_warm "${plan_package}"; fi
                 logger "INF" "Run light race-test packages with parallelism ${light_stage_parallel} (requested ${UT_LIGHT_PARALLEL}, global ${UT_PARALLEL}, hnsw included ${hnsw_in_light})"
-                run_ut_command "light" "light race-test packages" env LD_LIBRARY_PATH="${LD_LIBRARY_PATH}" CGO_CFLAGS="${CGO_CFLAGS}" CGO_LDFLAGS="${CGO_LDFLAGS}" go test ${GO_MODULE_MODE} "${GO_RACE_TEST_FLAGS[@]}" ${LIGHT_TOOL_FLAGS[@]+"${LIGHT_TOOL_FLAGS[@]}"} -short -v -json -tags "${TAGS}" -p ${light_stage_parallel} -timeout "${UT_TIMEOUT}m" $light_run_scope
+                run_ut_command "light" "light race-test packages" go_test_race_rotated "${light_run_scope}" ${LIGHT_TOOL_FLAGS[@]+"${LIGHT_TOOL_FLAGS[@]}"} -short -v -json -tags "${TAGS}" -p ${light_stage_parallel} -timeout "${UT_TIMEOUT}m"
                 light_status=$?
                 if ut_drain_failed; then UT_TEST_STATUS=1; return 0; fi
             fi
 
             if should_run_ut_stage hnsw && (( hnsw_in_light == 0 )); then
                 logger "INF" "Run HNSW race-test package with exclusive runner CPU"
-                run_ut_command "hnsw" "HNSW race-test package" env LD_LIBRARY_PATH="${LD_LIBRARY_PATH}" CGO_CFLAGS="${CGO_CFLAGS}" CGO_LDFLAGS="${CGO_LDFLAGS}" go test ${GO_MODULE_MODE} "${GO_RACE_TEST_FLAGS[@]}" -short -v -json -tags "${TAGS}" -p 1 -timeout "${UT_TIMEOUT}m" "${hnsw_package}"
+                run_ut_command "hnsw" "HNSW race-test package" go_test_race_rotated "${hnsw_package}" -short -v -json -tags "${TAGS}" -p 1 -timeout "${UT_TIMEOUT}m"
                 hnsw_status=$?
                 if ut_drain_failed; then UT_TEST_STATUS=1; return 0; fi
             fi
@@ -4471,7 +4745,7 @@ function run_tests(){
             fi
 
             logger "INF" "Run remaining resource-heavy race-test packages with parallelism ${resource_heavy_parallel}"
-            start_ut_command "heavy" "resource-heavy race-test packages" env LD_LIBRARY_PATH="${LD_LIBRARY_PATH}" CGO_CFLAGS="${CGO_CFLAGS}" CGO_LDFLAGS="${CGO_LDFLAGS}" go test ${GO_MODULE_MODE} "${GO_RACE_TEST_FLAGS[@]}" -short -v -json -tags "${TAGS}" -p ${resource_heavy_parallel} -timeout "${UT_TIMEOUT}m" $resource_heavy_test_scope
+            start_ut_command "heavy" "resource-heavy race-test packages" go_test_race_rotated "${resource_heavy_test_scope}" -short -v -json -tags "${TAGS}" -p ${resource_heavy_parallel} -timeout "${UT_TIMEOUT}m"
             finish_ut_command
             resource_heavy_status=$?
             if ut_drain_failed; then UT_TEST_STATUS=1; return 0; fi
@@ -4488,7 +4762,7 @@ function run_tests(){
             if (( report_status != 0 )); then
                 plan_status=1
             fi
-            rm -f "${PLAN_RACE_TEST_BINARY}"
+            rm -f "${PLAN_RACE_TEST_BINARY}" "${PLAN_RACE_TEST_BINARY%.test}.norace.test"
             PLAN_RACE_TEST_BINARY=""
         fi
 
