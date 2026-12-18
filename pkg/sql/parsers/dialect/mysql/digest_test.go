@@ -1350,3 +1350,161 @@ func TestDefaultValFormatWithMySQLDialect(t *testing.T) {
 		require.Equal(t, tc.want, fmtCtx.String(), tc.col)
 	}
 }
+
+func TestDigestRound14ReviewFixes(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Ordinary SQL must preserve column + alias for non-_utf8mb4 introducers,
+	// while digest mode recognizes all MySQL 8.4 charset introducers.
+	for _, sql := range []string{
+		"SELECT _latin1 'x' FROM t",
+		"SELECT _utf8 'x' FROM t",
+		"SELECT _gbk 'x' FROM t",
+	} {
+		stmt, err := ParseOne(ctx, sql, 1)
+		require.NoError(t, err, sql)
+		sel, ok := stmt.(*tree.Select)
+		require.True(t, ok, sql)
+		sc, ok := sel.Select.(*tree.SelectClause)
+		require.True(t, ok, sql)
+		require.Len(t, sc.Exprs, 1, sql)
+		_, isCol := sc.Exprs[0].Expr.(*tree.UnresolvedName)
+		require.True(t, isCol, "expected column projection for %s, got %T", sql, sc.Exprs[0].Expr)
+		require.Equal(t, "x", sc.Exprs[0].As.Origin(), sql)
+		stmt.Free()
+
+		gotText, _, err := ComputeStatementDigestText(ctx, sql, "", 1024)
+		require.NoError(t, err, sql)
+		require.Equal(t, "SELECT (_charset) ? FROM `t`", gotText, sql)
+	}
+
+	// Ordinary SQL continues to treat _utf8mb4 'x' as a string literal.
+	stmt, err := ParseOne(ctx, "SELECT _utf8mb4 'x' FROM t", 1)
+	require.NoError(t, err)
+	sel := stmt.(*tree.Select)
+	sc := sel.Select.(*tree.SelectClause)
+	require.Len(t, sc.Exprs, 1)
+	_, isNumVal := sc.Exprs[0].Expr.(*tree.NumVal)
+	require.True(t, isNumVal)
+	require.Empty(t, sc.Exprs[0].As.Origin())
+	stmt.Free()
+
+	// 2. Quoted literals inside executable comments keep delimiters intact in digests.
+	for _, tc := range []struct {
+		commentSQL string
+		plainSQL   string
+		wantText   string
+	}{
+		{
+			commentSQL: "SELECT _latin1 /*!80000 '!' */",
+			plainSQL:   "SELECT _latin1 '!'",
+			wantText:   "SELECT (_charset) ?",
+		},
+		{
+			commentSQL: `SELECT _latin1 /*!80000 "!" */`,
+			plainSQL:   "SELECT _latin1 '!'",
+			wantText:   "SELECT (_charset) ?",
+		},
+		{
+			commentSQL: "SELECT _latin1 /*!80000 'x' */",
+			plainSQL:   "SELECT _latin1 'x'",
+			wantText:   "SELECT (_charset) ?",
+		},
+		{
+			commentSQL: "SELECT /*!80000 '!' */",
+			plainSQL:   "SELECT '!'",
+			wantText:   "SELECT ?",
+		},
+		{
+			commentSQL: "SELECT /*!80000 'hello' */",
+			plainSQL:   "SELECT 'hello'",
+			wantText:   "SELECT ?",
+		},
+		{
+			commentSQL: "SELECT /*!80000 '+' */",
+			plainSQL:   "SELECT '+'",
+			wantText:   "SELECT ?",
+		},
+		{
+			commentSQL: "SELECT /*!80000 '' */",
+			plainSQL:   "SELECT ''",
+			wantText:   "SELECT ?",
+		},
+		{
+			commentSQL: "SELECT /*!80000 '+00:00' */",
+			plainSQL:   "SELECT '+00:00'",
+			wantText:   "SELECT ?",
+		},
+	} {
+		gotText, _, err := ComputeStatementDigestText(ctx, tc.commentSQL, "", 1024)
+		require.NoError(t, err, tc.commentSQL)
+		require.Equal(t, tc.wantText, gotText, tc.commentSQL)
+
+		gotHash, _, err := ComputeStatementDigest(ctx, tc.commentSQL, "", 1024)
+		require.NoError(t, err, tc.commentSQL)
+		plainHash, _, err := ComputeStatementDigest(ctx, tc.plainSQL, "", 1024)
+		require.NoError(t, err, tc.plainSQL)
+		require.Equal(t, plainHash, gotHash, tc.commentSQL)
+	}
+
+	// Ordinary SQL also accepts quoted '!' inside executable comments.
+	ordinaryExecStmt, err := ParseOne(ctx, "SELECT /*!80000 '!' */", 1)
+	require.NoError(t, err)
+	ordinaryExecStmt.Free()
+
+	// 3. Unterminated executable comments must be rejected.
+	for _, badSQL := range []string{
+		"SELECT @@GLOBAL./*!80000 validate_password.policy",
+		"SELECT /*!80000 1",
+		"SELECT @@GLOBAL./*!80000 sql_mode",
+		"SELECT _latin1 /*!80000 'x'",
+		"SELECT 1 /*!80000",
+	} {
+		_, _, err := ComputeStatementDigestText(ctx, badSQL, "", 1024)
+		require.Error(t, err, badSQL)
+		_, _, err = ComputeStatementDigest(ctx, badSQL, "", 1024)
+		require.Error(t, err, badSQL)
+	}
+
+	// 4. Repeated scope names (GLOBAL/SESSION/LOCAL) in two-part dotted system variables must be rejected.
+	for _, tc := range []struct {
+		sql     string
+		sqlMode string
+	}{
+		{sql: "SELECT @@GLOBAL.GLOBAL.sql_mode"},
+		{sql: "SELECT @@GLOBAL.`GLOBAL`.sql_mode"},
+		{sql: `SELECT @@GLOBAL."GLOBAL".sql_mode`, sqlMode: "ANSI_QUOTES"},
+		{sql: "SELECT @@GLOBAL.SESSION.sql_mode"},
+		{sql: "SELECT @@GLOBAL.`SESSION`.sql_mode"},
+		{sql: "SELECT @@GLOBAL.LOCAL.sql_mode"},
+		{sql: "SELECT @@SESSION.`LOCAL`.sql_mode"},
+		{sql: "SET @@GLOBAL.GLOBAL.sql_mode = 1"},
+		{sql: "SET @@PERSIST.GLOBAL.sql_mode = 1"},
+		{sql: "SET @@PERSIST_ONLY.SESSION.sql_mode = 1"},
+		{sql: "SELECT @@GLOBAL.GLOBAL.123"},
+	} {
+		_, _, err := ComputeStatementDigestText(ctx, tc.sql, tc.sqlMode, 1024)
+		require.Error(t, err, tc.sql)
+		_, _, err = ComputeStatementDigest(ctx, tc.sql, tc.sqlMode, 1024)
+		require.Error(t, err, tc.sql)
+	}
+
+	// Single-component scoped names, PERSIST/PERSIST_ONLY as first component, and scope names as second component remain valid.
+	for _, tc := range []struct {
+		sql      string
+		wantText string
+	}{
+		{sql: "SELECT @@GLOBAL.GLOBAL", wantText: "SELECT @@GLOBAL . `GLOBAL`"},
+		{sql: "SELECT @@GLOBAL.`GLOBAL`", wantText: "SELECT @@GLOBAL . `GLOBAL`"},
+		{sql: "SELECT @@GLOBAL.SESSION", wantText: "SELECT @@GLOBAL . `SESSION`"},
+		{sql: "SELECT @@GLOBAL.LOCAL", wantText: "SELECT @@GLOBAL . `LOCAL`"},
+		{sql: "SELECT @@GLOBAL.PERSIST.sql_mode", wantText: "SELECT @@GLOBAL . `PERSIST` . `sql_mode`"},
+		{sql: "SELECT @@GLOBAL.PERSIST_ONLY.sql_mode", wantText: "SELECT @@GLOBAL . `PERSIST_ONLY` . `sql_mode`"},
+		{sql: "SELECT @@GLOBAL.validate_password.GLOBAL", wantText: "SELECT @@GLOBAL . `validate_password` . `GLOBAL`"},
+		{sql: "SELECT @@GLOBAL.validate_password.SESSION", wantText: "SELECT @@GLOBAL . `validate_password` . `SESSION`"},
+	} {
+		gotText, _, err := ComputeStatementDigestText(ctx, tc.sql, "", 1024)
+		require.NoError(t, err, tc.sql)
+		require.Equal(t, tc.wantText, gotText, tc.sql)
+	}
+}

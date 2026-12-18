@@ -368,3 +368,41 @@ SELECT STATEMENT_DIGEST_TEXT('SELECT _latin1 "x"');
 ➤ STATEMENT_DIGEST_TEXT(SELECT _latin1 "x")[-1,16383,0]  𝄀
 SELECT `_latin1` `x`
 SET sql_mode = @saved_sql_mode;
+DROP TABLE IF EXISTS t_charset_col;
+CREATE TABLE t_charset_col (_latin1 INT);
+INSERT INTO t_charset_col VALUES (42);
+SELECT _latin1 'x' FROM t_charset_col;
+➤ x[4,32,0]  𝄀
+42
+DROP TABLE t_charset_col;
+SELECT STATEMENT_DIGEST_TEXT("SELECT _latin1 'x' FROM t");
+➤ STATEMENT_DIGEST_TEXT(SELECT _latin1 'x' FROM t)[-1,16383,0]  𝄀
+SELECT (_charset) ? FROM `t`
+SELECT STATEMENT_DIGEST_TEXT("SELECT _latin1 /*!80000 '!' */"), STATEMENT_DIGEST("SELECT _latin1 /*!80000 '!' */") = STATEMENT_DIGEST("SELECT _latin1 '!'");
+➤ STATEMENT_DIGEST_TEXT(SELECT _latin1 /*!80000 '!' */)[-1,16383,0]  ¦  STATEMENT_DIGEST(SELECT _latin1 /*!80000 '!' */) = STATEMENT_DIGEST(SELECT _latin1 '!')[-6,8,0]  𝄀
+SELECT (_charset) ?  ¦  1
+SELECT STATEMENT_DIGEST_TEXT("SELECT /*!80000 '!' */"), STATEMENT_DIGEST("SELECT /*!80000 '!' */") = STATEMENT_DIGEST("SELECT '!'");
+➤ STATEMENT_DIGEST_TEXT(SELECT /*!80000 '!' */)[-1,16383,0]  ¦  STATEMENT_DIGEST(SELECT /*!80000 '!' */) = STATEMENT_DIGEST(SELECT '!')[-6,8,0]  𝄀
+SELECT ?  ¦  1
+SELECT STATEMENT_DIGEST_TEXT('SELECT _latin1 /*!80000 "!" */'), STATEMENT_DIGEST('SELECT _latin1 /*!80000 "!" */') = STATEMENT_DIGEST("SELECT _latin1 '!'");
+➤ STATEMENT_DIGEST_TEXT(SELECT _latin1 /*!80000 "!" */)[-1,16383,0]  ¦  STATEMENT_DIGEST(SELECT _latin1 /*!80000 "!" */) = STATEMENT_DIGEST(SELECT _latin1 '!')[-6,8,0]  𝄀
+SELECT (_charset) ?  ¦  1
+SELECT STATEMENT_DIGEST_TEXT('SELECT @@GLOBAL./*!80000 validate_password.policy');
+Could not parse argument to digest function: "You have an error in your SQL syntax; check the manual that corresponds to your MatrixOne server version for the right syntax to use. syntax error at line 1 column 49 near "";".
+SELECT STATEMENT_DIGEST('SELECT @@GLOBAL./*!80000 validate_password.policy');
+Could not parse argument to digest function: "You have an error in your SQL syntax; check the manual that corresponds to your MatrixOne server version for the right syntax to use. syntax error at line 1 column 49 near "";".
+SELECT STATEMENT_DIGEST_TEXT('SELECT /*!80000 1');
+Could not parse argument to digest function: "You have an error in your SQL syntax; check the manual that corresponds to your MatrixOne server version for the right syntax to use. syntax error at line 1 column 17 near "";".
+SELECT STATEMENT_DIGEST_TEXT('SELECT @@GLOBAL./*!80000 sql_mode');
+Could not parse argument to digest function: "You have an error in your SQL syntax; check the manual that corresponds to your MatrixOne server version for the right syntax to use. syntax error at line 1 column 33 near "";".
+SELECT STATEMENT_DIGEST_TEXT('SELECT @@GLOBAL.GLOBAL.sql_mode');
+Could not parse argument to digest function: "You have an error in your SQL syntax; check the manual that corresponds to your MatrixOne server version for the right syntax to use. syntax error at line 1 column 31 near " @@GLOBAL.GLOBAL.sql_mode";".
+SELECT STATEMENT_DIGEST('SELECT @@GLOBAL.`GLOBAL`.sql_mode');
+Could not parse argument to digest function: "You have an error in your SQL syntax; check the manual that corresponds to your MatrixOne server version for the right syntax to use. syntax error at line 1 column 33 near " @@GLOBAL.`GLOBAL`.sql_mode";".
+SELECT STATEMENT_DIGEST_TEXT('SELECT @@GLOBAL.SESSION.sql_mode');
+Could not parse argument to digest function: "You have an error in your SQL syntax; check the manual that corresponds to your MatrixOne server version for the right syntax to use. syntax error at line 1 column 32 near " @@GLOBAL.SESSION.sql_mode";".
+SELECT STATEMENT_DIGEST_TEXT('SET @@PERSIST.GLOBAL.sql_mode = 1');
+Could not parse argument to digest function: "You have an error in your SQL syntax; check the manual that corresponds to your MatrixOne server version for the right syntax to use. syntax error at line 1 column 29 near " @@PERSIST.GLOBAL.sql_mode = 1";".
+SELECT STATEMENT_DIGEST_TEXT('SELECT @@GLOBAL.GLOBAL'), STATEMENT_DIGEST_TEXT('SELECT @@GLOBAL.PERSIST.sql_mode'), STATEMENT_DIGEST_TEXT('SELECT @@GLOBAL.validate_password.GLOBAL');
+➤ STATEMENT_DIGEST_TEXT(SELECT @@GLOBAL.GLOBAL)[-1,16383,0]  ¦  STATEMENT_DIGEST_TEXT(SELECT @@GLOBAL.PERSIST.sql_mode)[-1,16383,0]  ¦  STATEMENT_DIGEST_TEXT(SELECT @@GLOBAL.validate_password.GLOBAL)[-1,16383,0]  𝄀
+SELECT @@GLOBAL . `GLOBAL`  ¦  SELECT @@GLOBAL . `PERSIST` . `sql_mode`  ¦  SELECT @@GLOBAL . `validate_password` . `GLOBAL`

@@ -61,6 +61,7 @@ type Scanner struct {
 	aliasFollowerLookahead          bool
 	soundsPhraseLookahead           bool
 	identifierAfterDot              bool
+	digestMode                      bool
 	preserveCharsetIntroducer       bool
 	digestSQLModeSensitiveFunctions bool
 	lastAtQuoted                    bool
@@ -85,6 +86,7 @@ func (s *Scanner) reset(clearLargeOnly bool, oversized bool) {
 	s.aliasFollowerLookahead = false
 	s.soundsPhraseLookahead = false
 	s.identifierAfterDot = false
+	s.digestMode = false
 	s.preserveCharsetIntroducer = false
 	s.digestSQLModeSensitiveFunctions = false
 	s.lastAtQuoted = false
@@ -222,7 +224,11 @@ func (s *Scanner) scanToken(comments bool) (int, string) {
 			return tID, ""
 		}
 		if tokenID == AT_AT_ID {
-			tBytes = s.scanSystemVarTail(tBytes, s.lastAtQuoted)
+			var ok bool
+			tBytes, ok = s.scanSystemVarTail(tBytes, s.lastAtQuoted)
+			if !ok {
+				return LEX_ERROR, ""
+			}
 		}
 		return tokenID, tBytes
 	case isUnquotedIdentifierLetterAt(s.buf, s.Pos):
@@ -413,32 +419,19 @@ func (s *Scanner) scanToken(comments bool) (int, string) {
 			return s.stepBackOneChar(ch, comments)
 		}
 	case ch == '\'':
-		if !s.CommentFlag {
+		if !s.CommentFlag || s.digestMode {
 			return s.stepBackOneChar(ch, comments)
 		}
 		s.inc()
-		switch {
-		case s.cur() == '+':
+		if s.cur() == '+' {
 			s.inc()
-			switch s.cur() {
-			case '\'':
+			if s.cur() == '\'' {
+				s.inc()
 				return skippedScannerToken, ""
-			default:
-				return s.scanStringAddPlus(ch, STRING)
 			}
-		case isLetter(s.cur()):
-			return s.scanString(ch, STRING)
-		case s.cur() == '-':
-			return s.scanString(ch, STRING)
-		case s.cur() == '\'':
-			return s.scanString(ch, STRING)
-		case s.cur() == '|':
-			return s.scanString(ch, STRING)
-		case isDigit(s.cur()):
-			return s.scanString(ch, STRING)
-		default:
-			return skippedScannerToken, ""
+			return s.scanStringAddPlus(ch, STRING)
 		}
+		return s.scanString(ch, STRING)
 	case ch == '#':
 		s.inc()
 		id, str := s.scanCommentTypeLine(1)
@@ -506,7 +499,35 @@ var mysqlCharsetIntroducers = map[string]struct{}{
 	"_utf8mb4":  {},
 }
 
+func (s *Scanner) isCharsetIntroducer() bool {
+	// The introducer name is matched case-insensitively, like MySQL.
+	const charsetIntroducer = "_utf8mb4"
+	end := s.Pos + len(charsetIntroducer)
+	if end > len(s.buf) || !strings.EqualFold(s.buf[s.Pos:end], charsetIntroducer) {
+		return false
+	}
+
+	pos := end
+	for pos < len(s.buf) {
+		switch s.buf[pos] {
+		case ' ', '\n', '\r', '\t':
+			pos++
+			continue
+		}
+		break
+	}
+	return pos < len(s.buf) && (s.buf[pos] == '\'' ||
+		(pos > end && pos+1 < len(s.buf) && (s.buf[pos] == 'x' || s.buf[pos] == 'X') && s.buf[pos+1] == '\'') ||
+		(pos > end && pos+1 < len(s.buf) && s.buf[pos] == '0' && (s.buf[pos+1] == 'x' || s.buf[pos+1] == 'X')))
+}
+
 func (s *Scanner) matchCharsetIntroducer() (int, bool) {
+	if !s.digestMode && !s.preserveCharsetIntroducer {
+		if s.isCharsetIntroducer() {
+			return len("_utf8mb4"), true
+		}
+		return 0, false
+	}
 	if s.Pos >= len(s.buf) || s.buf[s.Pos] != '_' {
 		return 0, false
 	}
@@ -606,6 +627,9 @@ func (s *Scanner) stepBackOneChar(ch uint16, comments bool) (int, string) {
 	s.inc()
 	switch ch {
 	case eofChar:
+		if s.CommentFlag {
+			return LEX_ERROR, ""
+		}
 		return 0, ""
 	case '=', ',', '(', ')', '+', '*', '%', '^', '~', '{', '}', '[', ']':
 		// '[' and ']' delimit SQL/PGQ edge patterns in GRAPH_TABLE.
@@ -1392,30 +1416,33 @@ func (s *Scanner) scanDottedSystemVarComponent() (string, bool) {
 	return restore()
 }
 
-func (s *Scanner) scanSystemVarTail(prefix string, firstQuoted bool) string {
+func (s *Scanner) scanSystemVarTail(prefix string, firstQuoted bool) (string, bool) {
 	s.lastSysVarScope = ""
 	s.lastSysVarComponents = s.lastSysVarComponents[:0]
 	if firstQuoted && isExprAllowedSystemVarScope(prefix) {
 		s.lastSysVarComponents = append(s.lastSysVarComponents, prefix)
-		return prefix
+		return prefix, true
 	}
 	if !firstQuoted && isSystemVarScopeName(prefix) {
 		if comp1, ok := s.scanDottedSystemVarComponent(); ok {
 			s.lastSysVarScope = prefix
 			s.lastSysVarComponents = append(s.lastSysVarComponents, comp1)
 			if comp2, ok2 := s.scanDottedSystemVarComponent(); ok2 {
+				if isExprAllowedSystemVarScope(comp1) {
+					return "", false
+				}
 				s.lastSysVarComponents = append(s.lastSysVarComponents, comp2)
-				return prefix + "." + comp1 + "." + comp2
+				return prefix + "." + comp1 + "." + comp2, true
 			}
-			return prefix + "." + comp1
+			return prefix + "." + comp1, true
 		}
 	}
 	s.lastSysVarComponents = append(s.lastSysVarComponents, prefix)
 	if comp2, ok2 := s.scanDottedSystemVarComponent(); ok2 {
 		s.lastSysVarComponents = append(s.lastSysVarComponents, comp2)
-		return prefix + "." + comp2
+		return prefix + "." + comp2, true
 	}
-	return prefix
+	return prefix, true
 }
 
 // skipBlankAndCommentsInPlace advances the scanner past whitespace and comments,

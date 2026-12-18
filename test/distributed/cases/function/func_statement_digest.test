@@ -230,3 +230,37 @@ SELECT STATEMENT_DIGEST_TEXT('SELECT _latin1 0b2');
 SET sql_mode = 'ANSI_QUOTES';
 SELECT STATEMENT_DIGEST_TEXT('SELECT _latin1 "x"');
 SET sql_mode = @saved_sql_mode;
+
+# Ordinary SQL preserves column+alias for _latin1 while digest emits (_charset)
+DROP TABLE IF EXISTS t_charset_col;
+CREATE TABLE t_charset_col (_latin1 INT);
+INSERT INTO t_charset_col VALUES (42);
+SELECT _latin1 'x' FROM t_charset_col;
+DROP TABLE t_charset_col;
+SELECT STATEMENT_DIGEST_TEXT("SELECT _latin1 'x' FROM t");
+
+# Quoted literals inside executable comments keep delimiters intact in digests
+SELECT STATEMENT_DIGEST_TEXT("SELECT _latin1 /*!80000 '!' */"), STATEMENT_DIGEST("SELECT _latin1 /*!80000 '!' */") = STATEMENT_DIGEST("SELECT _latin1 '!'");
+SELECT STATEMENT_DIGEST_TEXT("SELECT /*!80000 '!' */"), STATEMENT_DIGEST("SELECT /*!80000 '!' */") = STATEMENT_DIGEST("SELECT '!'");
+SELECT STATEMENT_DIGEST_TEXT('SELECT _latin1 /*!80000 "!" */'), STATEMENT_DIGEST('SELECT _latin1 /*!80000 "!" */') = STATEMENT_DIGEST("SELECT _latin1 '!'");
+
+# Unterminated executable comments fail with 3676
+--error 3676
+SELECT STATEMENT_DIGEST_TEXT('SELECT @@GLOBAL./*!80000 validate_password.policy');
+--error 3676
+SELECT STATEMENT_DIGEST('SELECT @@GLOBAL./*!80000 validate_password.policy');
+--error 3676
+SELECT STATEMENT_DIGEST_TEXT('SELECT /*!80000 1');
+--error 3676
+SELECT STATEMENT_DIGEST_TEXT('SELECT @@GLOBAL./*!80000 sql_mode');
+
+# Repeated scope names in dotted system variables fail with 3676 while valid forms succeed
+--error 3676
+SELECT STATEMENT_DIGEST_TEXT('SELECT @@GLOBAL.GLOBAL.sql_mode');
+--error 3676
+SELECT STATEMENT_DIGEST('SELECT @@GLOBAL.`GLOBAL`.sql_mode');
+--error 3676
+SELECT STATEMENT_DIGEST_TEXT('SELECT @@GLOBAL.SESSION.sql_mode');
+--error 3676
+SELECT STATEMENT_DIGEST_TEXT('SET @@PERSIST.GLOBAL.sql_mode = 1');
+SELECT STATEMENT_DIGEST_TEXT('SELECT @@GLOBAL.GLOBAL'), STATEMENT_DIGEST_TEXT('SELECT @@GLOBAL.PERSIST.sql_mode'), STATEMENT_DIGEST_TEXT('SELECT @@GLOBAL.validate_password.GLOBAL');

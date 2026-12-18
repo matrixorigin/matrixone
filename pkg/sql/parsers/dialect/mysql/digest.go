@@ -311,7 +311,7 @@ func (s *digestStorage) renderText() string {
 }
 
 func prepareDigestStorage(ctx context.Context, sql string, sqlMode string, maxDigestLength int) (*digestStorage, bool, error) {
-	stmts, err := ParseWithSQLMode(ctx, sql, 1, sqlMode)
+	stmts, err := parseWithSQLModeForDigest(ctx, sql, 1, sqlMode)
 	defer func() {
 		for _, s := range stmts {
 			if s != nil {
@@ -331,6 +331,7 @@ func prepareDigestStorage(ctx context.Context, sql string, sqlMode string, maxDi
 
 	flags := ParseSQLModeFlags(sqlMode)
 	scanner := NewScannerWithSQLMode(dialect.MYSQL, sql, flags)
+	scanner.digestMode = true
 	scanner.preserveCharsetIntroducer = true
 	scanner.digestSQLModeSensitiveFunctions = true
 	defer PutScanner(scanner)
