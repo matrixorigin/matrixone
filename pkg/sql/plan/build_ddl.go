@@ -2406,6 +2406,7 @@ func preserveRetypedSchemaSubtree(old, rebound *Expr, changed []bool) (*Expr, bo
 		}
 		if id != newID {
 			if fid == function.CONVERT_TZ || fid == function.CAST || fid == function.STR_TO_DATE ||
+				function.IsLegacyPeriodOverload(id) != function.IsLegacyPeriodOverload(newID) ||
 				function.IsFullPrecisionTemporalComparison(id) || function.IsFullPrecisionTemporalComparison(newID) ||
 				!schemaExprColumnTypeIDChanged(oldCore, *newCore) {
 				return nil, false

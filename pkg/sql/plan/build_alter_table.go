@@ -584,7 +584,7 @@ func retypeAlterCopyGeneratedColumn(
 	if err == nil {
 		name := target.GetOriginCaseName()
 		switch {
-		case verified && bindCtx.Value(legacyStrToDateBindingKey{}) == nil:
+		case verified && bindCtx.Value(legacyStrToDateBindingKey{}) == nil && bindCtx.Value(legacyPeriodBindingKey{}) == nil:
 			// The origin reproduces the entire source binding. The new type
 			// may select a different lowering, such as expanding BETWEEN.
 			target.GeneratedCol.OriginString = rebound.OriginString
