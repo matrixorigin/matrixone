@@ -253,3 +253,49 @@ select count(*) as origin_count from mo_catalog.mo_branch_restore_origin where l
 drop snapshot if exists pick_accept_saved;
 drop database if exists pick_accept_restore;
 select count(*) as origin_count from mo_catalog.mo_branch_restore_origin where logical_id=@pick_accept_origin;
+
+-- @testcase: ACCEPT compares a COPY-renamed column with its lower-bound value
+drop snapshot if exists pick_accept_hi;
+drop snapshot if exists pick_accept_lo;
+drop snapshot if exists pick_accept_saved;
+drop database if exists pick_accept_restore;
+create database pick_accept_restore;
+use pick_accept_restore;
+create table root(k int primary key,v int);
+insert into root values(1,10),(2,20);
+data branch create table src from root;
+create snapshot pick_accept_saved for table pick_accept_restore src;
+restore table pick_accept_restore.src {snapshot=pick_accept_saved};
+create snapshot pick_accept_lo for database pick_accept_restore;
+alter table src change column v renamed int, algorithm=copy;
+update src set renamed=null where k=1;
+create snapshot pick_accept_hi for database pick_accept_restore;
+data branch pick src into root between snapshot pick_accept_lo and pick_accept_hi when conflict accept;
+select k,v from root order by k;
+drop snapshot if exists pick_accept_hi;
+drop snapshot if exists pick_accept_lo;
+drop snapshot if exists pick_accept_saved;
+drop database if exists pick_accept_restore;
+
+-- @testcase: SKIP omits restore materialization in a bounded window
+drop snapshot if exists pick_accept_hi;
+drop snapshot if exists pick_accept_lo;
+drop snapshot if exists pick_accept_saved;
+drop database if exists pick_accept_restore;
+create database pick_accept_restore;
+use pick_accept_restore;
+create table root(k int primary key,v int);
+insert into root values(1,10),(2,20);
+data branch create table src from root;
+create snapshot pick_accept_saved for table pick_accept_restore src;
+create table dst(k int primary key,v int);
+delete from src where k=2;
+create snapshot pick_accept_lo for database pick_accept_restore;
+restore table pick_accept_restore.src {snapshot=pick_accept_saved};
+create snapshot pick_accept_hi for database pick_accept_restore;
+data branch pick src into dst between snapshot pick_accept_lo and pick_accept_hi when conflict skip;
+select k,v from dst order by k;
+drop snapshot if exists pick_accept_hi;
+drop snapshot if exists pick_accept_lo;
+drop snapshot if exists pick_accept_saved;
+drop database if exists pick_accept_restore;

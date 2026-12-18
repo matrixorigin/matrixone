@@ -276,6 +276,33 @@ func testRestoredBoundedPickAccept(t *testing.T, ctx context.Context, db *sql.DB
 		checkRows(t, "root", "1:10")
 	})
 
+	t.Run("restore_inside_window_independent", func(t *testing.T) {
+		fixture(t, "(1,10),(2,20)")
+		modes := []struct{ name, clause string }{
+			{"implicit", ""}, {"fail", " when conflict fail"},
+			{"skip", " when conflict skip"}, {"accept", accept},
+		}
+		for _, mode := range modes {
+			exec(t, "create table pick_accept.dst_"+mode.name+"(k int primary key,v int)")
+		}
+		exec(t, "create snapshot pick_accept_saved for table pick_accept src",
+			"delete from pick_accept.src where k=2", lo,
+			"restore table pick_accept.src {snapshot=pick_accept_saved}", hi)
+		check := func(t *testing.T, want string) {
+			t.Helper()
+			for _, mode := range modes {
+				t.Run(mode.name, func(t *testing.T) {
+					dst := "dst_" + mode.name
+					exec(t, "data branch pick pick_accept.src into pick_accept."+dst+bounds+mode.clause)
+					checkRows(t, dst, want)
+				})
+			}
+		}
+		t.Run("restore_only", func(t *testing.T) { check(t, "") })
+		exec(t, "drop snapshot pick_accept_hi", "insert into pick_accept.src values(3,80)", hi)
+		t.Run("post_restore_insert", func(t *testing.T) { check(t, "3:80") })
+	})
+
 	t.Run("shared_restored_root", func(t *testing.T) {
 		fixture(t, "(1,10),(2,20)")
 		exec(t, "drop table pick_accept.src")
@@ -312,5 +339,35 @@ func testRestoredBoundedPickAccept(t *testing.T, ctx context.Context, db *sql.DB
 			"delete from pick_accept.src where k=2", "insert into pick_accept.src values(3,80)", hi,
 			"data branch pick pick_accept.src into pick_accept.root"+bounds+accept)
 		checkRows(t, "root", "1:10,3:80")
+	})
+
+	t.Run("renamed_column_to_null", func(t *testing.T) {
+		fixture(t, "(1,10),(2,20)")
+		restore(t, "src")
+		exec(t, lo, "alter table pick_accept.src change column v intermediate int, algorithm=copy",
+			"alter table pick_accept.src change column intermediate renamed int, algorithm=copy",
+			"update pick_accept.src set renamed=null where k=1", hi,
+			"data branch pick pick_accept.src into pick_accept.root"+bounds+accept)
+		checkRows(t, "root", "1:NULL,2:20")
+	})
+
+	t.Run("renamed_column_equal_reinsert", func(t *testing.T) {
+		fixture(t, "(1,10),(2,20)")
+		restore(t, "src")
+		exec(t, "update pick_accept.root set v=99 where k=2", lo,
+			"alter table pick_accept.src change column v renamed int, algorithm=copy",
+			"delete from pick_accept.src where k=2", "insert into pick_accept.src values(2,20)", hi,
+			"data branch pick pick_accept.src into pick_accept.root"+bounds+" keys(2)"+accept)
+		checkRows(t, "root", "1:10,2:99")
+	})
+
+	t.Run("renamed_primary_key_delete", func(t *testing.T) {
+		fixture(t, "(1,10),(2,20),(3,30)")
+		restore(t, "src")
+		exec(t, lo, "alter table pick_accept.src change column k intermediate int, algorithm=copy",
+			"alter table pick_accept.src change column intermediate renamed int, algorithm=copy",
+			"delete from pick_accept.src where renamed in (2,3)", hi,
+			"data branch pick pick_accept.src into pick_accept.root"+bounds+" keys(2)"+accept)
+		checkRows(t, "root", "1:10,3:30")
 	})
 }

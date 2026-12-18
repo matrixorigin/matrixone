@@ -1814,7 +1814,10 @@ func resolveRestoredPickSourceDelta(
 	if err != nil {
 		return err
 	}
-	probe := dataBranchHistoricalProbeStuff(ctx, tables, rel)
+	probe, err := restoredPickBeforeProbe(ctx, ses, bh, tables, rel)
+	if err != nil {
+		return err
+	}
 	return findDeleteAndUpdateBat(
 		ctx, ses, bh, probe, tables.tarRel.GetTableName(), diffSideTarget,
 		func(wrapped batchWithKind) error {
@@ -1823,6 +1826,49 @@ func resolveRestoredPickSourceDelta(
 		},
 		before.at, false, true, data, tombstones, nil,
 	)
+}
+
+// Follow the source's schema lineage to the exact generation and snapshot
+// being probed. A COPY rename can change both recorded names while keeping
+// the column identity across the edge.
+func restoredPickBeforeProbe(
+	ctx context.Context, ses *Session, bh BackgroundExec, tables tableStuff, before engine.Relation,
+) (tableStuff, error) {
+	path := tables.pickSourceBefore.path
+	start := slices.Index(path.ids, before.GetTableID(ctx))
+	if start < 0 {
+		return tableStuff{}, moerr.NewInternalError(ctx, "data branch: before-state relation is absent from the source lineage")
+	}
+	path = path.from(start)
+	tarSP, _ := tables.resolvedSnapshots(ses)
+	targetDef := tables.tarRel.GetTableDef(ctx)
+	defs, _, err := dataBranchPathTableDefs(ctx, ses, bh, tables.tarRel, targetDef, tarSP, path.ids, path.times)
+	if err != nil {
+		return tableStuff{}, err
+	}
+	// The lower bound can also precede an in-place rename in the first
+	// physical generation. Include both observations of that generation.
+	defs = append([]*plan2.TableDef{before.GetTableDef(ctx)}, defs...)
+	lineageOnly := append([]bool{false, false}, path.lineageOnly[1:]...)
+	probe := tables
+	probe.lcaRel = before
+	probe.def.lcaColNames = make([]string, len(tables.def.colNames))
+	probe.def.tarOnlyIdxes = slices.Clone(tables.def.tarOnlyIdxes)
+	for idx, name := range tables.def.colNames {
+		if slices.Contains(tables.def.tarOnlyIdxes, idx) {
+			continue
+		}
+		col := catalog.FindColumnByName(targetDef, name)
+		reaches, old, _ := dataBranchColumnReachesLCA(defs, lineageOnly, col)
+		if !reaches {
+			// An unproven historical column must not fall back to a name
+			// match, which may pick an older DROP/ADD generation.
+			probe.def.tarOnlyIdxes = append(probe.def.tarOnlyIdxes, idx)
+			continue
+		}
+		probe.def.lcaColNames[idx] = old.Name
+	}
+	return probe, nil
 }
 
 func classifyRestoredPickSourceRows(
@@ -1905,14 +1951,13 @@ func findDeleteAndUpdateBat(
 		)
 
 		processBatch := func(tombBat *batch.Batch) error {
+			defer tblStuff.retPool.releaseRetBatch(tombBat, true)
 			if len(skippedConflicts) != 0 {
 				if err := skippedConflicts.discardSkippedUpdates(ctx, tombBat, dataHashmap, ses.proc.Mp()); err != nil {
-					tblStuff.retPool.releaseRetBatch(tombBat, true)
 					return err
 				}
 			}
 			if tombBat.RowCount() == 0 {
-				tblStuff.retPool.releaseRetBatch(tombBat, true)
 				return nil
 			}
 
@@ -1920,7 +1965,6 @@ func findDeleteAndUpdateBat(
 				ctx, ses, bh, tombBat, tblStuff, branchTS.ToTimestamp(),
 			)
 			if err2 != nil {
-				tblStuff.retPool.releaseRetBatch(tombBat, true)
 				return err2
 			}
 
@@ -1933,7 +1977,6 @@ func findDeleteAndUpdateBat(
 					keyBytes := tombBat.Vecs[2].GetBytesAt(i)
 					var dataRet databranchutils.GetResult
 					if dataRet, err2 = dataHashmap.GetByEncodedKey(ctx, keyBytes); err2 != nil {
-						tblStuff.retPool.releaseRetBatch(tombBat, true)
 						tblStuff.retPool.releaseRetBatch(dBat, false)
 						return err2
 					}
@@ -1944,7 +1987,6 @@ func findDeleteAndUpdateBat(
 					for _, row := range dataRet.Rows {
 						var liveTuple types.Tuple
 						if liveTuple, _, err2 = dataHashmap.DecodeRow(row); err2 != nil {
-							tblStuff.retPool.releaseRetBatch(tombBat, true)
 							tblStuff.retPool.releaseRetBatch(dBat, false)
 							return err2
 						}
@@ -1964,13 +2006,11 @@ func findDeleteAndUpdateBat(
 					}
 					var removed int
 					if removed, err2 = dataHashmap.PopByEncodedKeyValue(ctx, keyBytes, matchedRow, false); err2 != nil {
-						tblStuff.retPool.releaseRetBatch(tombBat, true)
 						tblStuff.retPool.releaseRetBatch(dBat, false)
 						return err2
 					}
 					removedLiveRows += removed
 				}
-				tblStuff.retPool.releaseRetBatch(tombBat, true)
 			}
 
 			if retainChangedRows {

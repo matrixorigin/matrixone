@@ -2255,7 +2255,12 @@ func constructChangeHandle(
 		tarRange.startBoundaryRel = boundaries
 	}
 	if branchInfo.restoredPick != nil && branchInfo.restoredPick.applySourceDelta && len(tarRange.rel) > 0 {
-		tables.pickSourceBefore = pickSourceBefore{tarRange.rel[0], tarRange.from[0].Prev(), tarRange.end[0]}
+		tables.pickSourceBefore = pickSourceBefore{
+			relation: tarRange.rel[0],
+			at:       tarRange.from[0].Prev(),
+			end:      tarRange.end[0],
+			path:     branchInfo.restoredPick.source,
+		}
 	}
 	tarHydrationRel := tables.tarRel
 	tarHydrationSnapshot := tarSnapshot
@@ -4002,7 +4007,7 @@ func decideLCABranchTSFromBranchDAG(
 			destination = trimPickRestoreBoundary(destination, targetBoundary)
 			// Only source DML contributes to the bounded delta. Destination
 			// collection needs the rows materialized at its restore boundary.
-			source.startAtFork = sourceBoundary != 0 && !protectRestoredPick
+			source.startAtFork = sourceBoundary != 0
 		}
 		if betweenFrom != nil && len(source.ids) > 1 {
 			// Find the last actual fork, leaving any later COPY generations

@@ -110,6 +110,7 @@ type restoredPickCollection struct {
 type pickSourceBefore struct {
 	relation engine.Relation
 	at, end  types.TS
+	path     branchCollectPath
 }
 
 func (r collectRange) startBoundary(i int) engine.Relation {
