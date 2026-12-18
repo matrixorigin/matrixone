@@ -397,14 +397,16 @@ build-typecheck: build
 ###############################################################################
 # Excluding frontend test cases temporarily
 # Argument SKIP_TEST to skip a specific go test
-# Bound the full phased run separately from each package's UT_TIMEOUT.
+# The serial, heavy and plan phases share this outer limit with the light
+# packages and reporting. Keep individual package timeouts independent.
+UT_HARD_TIMEOUT ?= 120m
 .PHONY: ut
 ut: config cgo thirdparties
 	$(info [Unit testing])
 ifeq ($(UNAME_S),darwin)
 	@cd optools && ./run_ut.sh UT $(SKIP_TEST)
 else
-	@cd optools && timeout 90m ./run_ut.sh UT $(SKIP_TEST)
+	@cd optools && timeout --signal=TERM --kill-after=120s $(UT_HARD_TIMEOUT) ./run_ut.sh UT $(SKIP_TEST)
 endif
 
 ###############################################################################

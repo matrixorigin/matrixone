@@ -119,3 +119,68 @@ func TestInstallGoUTAnalysisPreservesFinalFailure(t *testing.T) {
 	}
 	assertAttempts(t, counter, arguments, 3)
 }
+
+// Run the actual shard driver on a tiny module so list and execution must
+// agree on build tags, working directory, per-process isolation and JSON.
+func TestPlanRaceShardDriver(t *testing.T) {
+	tools, err := filepath.Abs("ut_tools.bash")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, "plan"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	for name, data := range map[string]string{
+		"go.mod": "module example.org/fixture\n\ngo 1.22\n",
+		"plan/shard_test.go": `//go:build race && matrixone_test
+
+package plan
+import ("os"; "testing")
+var seen bool
+func check(t *testing.T) {
+ if seen { t.Fatal("shared process") }
+ seen = true
+ if _, err := os.Stat("shard_test.go"); err != nil { t.Fatal(err) }
+ if os.Getenv("MO_TEST_CLUSTER_ADMISSION_SLOTS") != "1" { t.Fatal("missing admission") }
+}
+func TestFirst(t *testing.T) { check(t); if os.Getenv("FAIL_FIRST")=="1" {t.Fatal("injected")} }
+func TestSecond(t *testing.T) { check(t) }
+`,
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(data), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, fail := range []string{"0", "1"} {
+		cmd := exec.Command("bash", "-uc", `
+logger() { echo "$*"; }
+G_WKSP=$PWD G_TS=test PLAN_RACE_SHARDS=2 GO_MODULE_MODE=-mod=readonly TAGS=matrixone_test
+UT_REPORT=$PWD/report UT_TIMEOUT=1 LD_LIBRARY_PATH= CGO_CFLAGS= CGO_LDFLAGS=
+: > "$UT_REPORT"
+source "$1"
+run_plan_race_shards example.org/fixture/plan`, "bash", tools)
+		cmd.Dir = dir
+		cmd.Env = append(os.Environ(), "GOWORK=off", "FAIL_FIRST="+fail, "CGO_ENABLED=1", "GORACE=atexit_sleep_ms=0")
+		out, err := cmd.CombinedOutput()
+		if (err != nil) != (fail == "1") {
+			t.Fatalf("injection %s: %v, %s", fail, err, out)
+		}
+		data, err := os.ReadFile(filepath.Join(dir, "report"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		report := string(data)
+		for _, name := range []string{"TestFirst", "TestSecond"} {
+			if strings.Count(report, `"Action":"run","Package":"example.org/fixture/plan","Test":"`+name+`"`) != 1 {
+				t.Fatalf("invalid report: %s", report)
+			}
+		}
+		if !strings.Contains(report, `"Action":"pass","Package":"example.org/fixture/plan","Test":"TestSecond"`) {
+			t.Fatal(report)
+		}
+		if paths, _ := filepath.Glob(filepath.Join(dir, "plan-race.*")); len(paths) != 0 {
+			t.Fatalf("leaked binaries %v", paths)
+		}
+	}
+}
