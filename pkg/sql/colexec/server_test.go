@@ -15,10 +15,12 @@
 package colexec
 
 import (
+	"bytes"
 	"testing"
 
 	"github.com/google/uuid"
 	"github.com/matrixorigin/matrixone/pkg/common/runtime"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
 	"github.com/stretchr/testify/require"
 
@@ -352,4 +354,44 @@ func TestAttachProcByUuidOrWaitPreservesTerminalOwner(t *testing.T) {
 		require.False(t, registryLeaked)
 		require.False(t, waiterLeaked)
 	})
+}
+
+func TestSegmentLookupKey(t *testing.T) {
+	var seg, other types.Segmentid
+	seg[0], other[0] = 3, 4
+	for _, n := range []int{0, 16, 32, 33, maxTxnIDLen, maxTxnIDLen + 1} {
+		srv := &Server{cnSegmentMap: CnSegmentMap{mp: make(map[string]int32)}}
+		id := bytes.Repeat([]byte{7}, n)
+		srv.PutCnSegment(id, 42, &seg, TxnWorkspaceUnCommitType)
+		require.Equal(t, int32(TxnWorkspaceUnCommitType), srv.GetCnSegmentType(&seg, 42, id))
+		require.Zero(t, srv.GetCnSegmentType(&other, 42, id))
+		require.Zero(t, srv.GetCnSegmentType(&seg, 43, id))
+		if n > maxTxnIDLen {
+			require.Equal(t, int32(TxnWorkspaceUnCommitType), srv.GetCnSegmentType(&seg, 42, id[:maxTxnIDLen]))
+		}
+		original := bytes.Clone(id)
+		if n > 0 {
+			id[0]++
+		} else {
+			id = []byte{1}
+		}
+		require.Zero(t, srv.GetCnSegmentType(&seg, 42, id))
+		require.True(t, IsDeletionOnTxnUnCommitPersisted(srv.GetCnSegmentMap(), &seg, 42, original))
+		srv.DeleteTxnSegmentIds(original)
+		require.Empty(t, srv.GetCnSegmentMap())
+	}
+}
+
+func BenchmarkGetCnSegmentType(b *testing.B) {
+	srv := &Server{cnSegmentMap: CnSegmentMap{mp: make(map[string]int32)}}
+	var seg types.Segmentid
+	id := make([]byte, 16)
+	srv.PutCnSegment(id, 42, &seg, TxnWorkspaceUnCommitType)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if srv.GetCnSegmentType(&seg, 42, id) != TxnWorkspaceUnCommitType {
+			b.Fatal("missing segment")
+		}
+	}
 }

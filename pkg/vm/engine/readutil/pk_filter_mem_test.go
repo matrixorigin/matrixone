@@ -748,3 +748,71 @@ func BenchmarkMemPKFilterPrefixIn(b *testing.B) {
 		})
 	}
 }
+
+func BenchmarkWorkspacePKFilter(b *testing.B) {
+	mp := mpool.MustNewZeroNoFixed()
+	vec := vector.NewVec(types.T_int64.ToType())
+	defer vec.Free(mp)
+	for i := 0; i < 8192; i++ {
+		require.NoError(b, vector.AppendFixed(vec, int64(i), false, mp))
+	}
+	p := types.NewPacker()
+	defer p.Close()
+	mask := objectio.GetReusableBitmap()
+	defer mask.Release()
+	var f MemPKFilter
+	f.SetFullData(function.EQUAL, false, EncodePrimaryKey(int64(42), p))
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		mask.Clear()
+		f.FilterVector(vec, p, &mask)
+	}
+	if mask.Count() != vec.Length()-1 {
+		b.Fatal("unexpected filter result")
+	}
+}
+
+func TestWorkspacePKFilterBorrowedKeys(t *testing.T) {
+	mp := mpool.MustNew(t.Name())
+	defer func() { require.Zero(t, mp.CurrNB()) }()
+	p := types.NewPacker()
+	defer p.Close()
+	mask := objectio.GetReusableBitmap()
+	defer mask.Release()
+
+	check := func(v *vector.Vector, want [][]byte, target []byte, skipped ...uint64) {
+		t.Helper()
+		defer v.Free(mp)
+		owned := EncodePrimaryKeyVector(v, p)
+		var f MemPKFilter
+		f.SetFullData(function.IN, true, target)
+		mask.Clear()
+		mask.Add(42) // caller may already have excluded rows
+		f.FilterVector(v, p, &mask)
+		require.Equal(t, append(skipped, 42), mask.ToArray())
+		// Streaming borrows the packer, while retained keys must survive its reuse.
+		p.Reset()
+		p.EncodeStringType([]byte("overwrite"))
+		require.Equal(t, want, owned)
+	}
+
+	i64 := types.T_int64.ToType()
+	key := EncodePrimaryKey(int64(7), p)
+	v, err := vector.NewConstFixed(i64, int64(7), 3, mp)
+	require.NoError(t, err)
+	check(v, [][]byte{key, key, key}, EncodePrimaryKey(int64(8), p), 0, 1, 2)
+	check(vector.NewConstNull(i64, 3, mp), [][]byte{nil, nil, nil}, key, 0, 1, 2)
+	check(vector.NewVec(i64), nil, key)
+
+	str := types.T_varchar.ToType()
+	a, b := EncodePrimaryKey("a\x00z", p), EncodePrimaryKey("b", p)
+	v, err = vector.NewConstBytes(str, []byte("b"), 3, mp)
+	require.NoError(t, err)
+	check(v, [][]byte{b, b, b}, b)
+	v = vector.NewVec(str)
+	for _, s := range []string{"a\x00z", "b", "a\x00z"} {
+		require.NoError(t, vector.AppendBytes(v, []byte(s), false, mp))
+	}
+	check(v, [][]byte{a, b, a}, b, 0, 2)
+}

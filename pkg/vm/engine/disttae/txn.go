@@ -1942,47 +1942,50 @@ func (txn *Transaction) deleteBatch(
 	trace.GetService(txn.proc.GetService()).TxnWrite(txn.op, tableId, typesNames[DELETE], bat)
 
 	var (
-		mp             = make(map[types.Rowid]uint8)
 		deleteBlkId    = make(map[types.Blockid]bool)
 		rowids         = vector.MustFixedColWithTypeCheck[types.Rowid](bat.GetVector(0))
 		min1           = uint32(math.MaxUint32)
 		max1           = uint32(0)
-		cnRowIdOffsets = make([]int64, 0, len(rowids))
+		cnRowIdOffsets []int64
 	)
 	server := colexec.MustGetServer(txn.engine.service)
 
+	txnID := txn.op.Txn().ID
 	for i, rowid := range rowids {
-
 		blkid := rowid.CloneBlockID()
-		deleteBlkId[blkid] = true
-		mp[rowid] = 0
 		rowOffset := rowid.GetRowOffset()
 
-		if server.GetCnSegmentType(rowid.BorrowSegmentID(), tableId, txn.op.Txn().ID) == colexec.TxnWorkspaceUnCommitType {
+		if server.GetCnSegmentType(rowid.BorrowSegmentID(), tableId, txnID) == colexec.TxnWorkspaceUnCommitType {
 			txn.deletedBlocks.addDeletedBlocks(tableId, &blkid, []int64{int64(rowOffset)})
+			if cnRowIdOffsets == nil {
+				cnRowIdOffsets = make([]int64, 0, len(rowids))
+			}
 			cnRowIdOffsets = append(cnRowIdOffsets, int64(i))
 			continue
 		}
 
-		if rowOffset < (min1) {
+		deleteBlkId[blkid] = true
+		if rowOffset < min1 {
 			min1 = rowOffset
 		}
 
 		if rowOffset > max1 {
 			max1 = rowOffset
 		}
-		// update workspace
 	}
-	// cn rowId antiShrink
-	bat.Shrink(cnRowIdOffsets, true)
-	if bat.RowCount() == 0 {
+	if len(cnRowIdOffsets) > 0 {
+		bat.Shrink(cnRowIdOffsets, true)
+		rowids = vector.MustFixedColWithTypeCheck[types.Rowid](bat.GetVector(0))
+	}
+	if len(rowids) == 0 {
 		return bat
 	}
-	sels := vector.GetSels()
-	txn.deleteTableWrites(databaseId, tableId, sels, deleteBlkId, min1, max1, mp)
+	mp := txn.deleteTableWrites(databaseId, tableId, rowids, deleteBlkId, min1, max1)
+	if mp == nil {
+		return bat
+	}
 
-	sels = sels[:0]
-	rowids = vector.MustFixedColWithTypeCheck[types.Rowid](bat.GetVector(0))
+	sels := vector.GetSels()
 	for k, rowid := range rowids {
 		// put rowid to be deleted into sels.
 		if mp[rowid] != 0 {
@@ -2012,11 +2015,12 @@ func (txn *Transaction) selectAllBatchRowsLocked(bat *batch.Batch) {
 func (txn *Transaction) deleteTableWrites(
 	databaseId uint64,
 	tableId uint64,
-	sels []int64,
+	deletes []types.Rowid,
 	deleteBlkId map[types.Blockid]bool,
 	min, max uint32,
-	mp map[types.Rowid]uint8,
-) {
+) map[types.Rowid]uint8 {
+	var mp map[types.Rowid]uint8
+	var sels []int64
 	txn.Lock()
 	defer txn.Unlock()
 
@@ -2057,6 +2061,15 @@ func (txn *Transaction) deleteTableWrites(
 		if min > max2 || max < min2 {
 			continue
 		}
+		// Most DELETE batches target committed data only. Index individual rows
+		// only when an in-memory write overlaps the deleted blocks and offsets.
+		if mp == nil {
+			mp = make(map[types.Rowid]uint8, len(deletes))
+			for _, id := range deletes {
+				mp[id] = 0
+			}
+			sels = vector.GetSels()
+		}
 		for k, v := range rowids {
 			if _, ok := mp[v]; ok {
 				// if the v will be deleted, then add its index into the sels.
@@ -2068,6 +2081,10 @@ func (txn *Transaction) deleteTableWrites(
 			txn.addBatchSelectionsLocked(entry.bat, sels)
 		}
 	}
+	if sels != nil {
+		vector.PutSels(sels)
+	}
+	return mp
 }
 
 func (txn *Transaction) allocateID(ctx context.Context) (uint64, error) {

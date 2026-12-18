@@ -2496,3 +2496,63 @@ func TestForEachTableWrites_StaleOffsetBeyondLengthIsSafe(t *testing.T) {
 	})
 	require.Equal(t, 1, seen)
 }
+
+func TestDeleteBatchWorkspaceOverlap(t *testing.T) {
+	proc := testutil.NewProc(t)
+	srv := colexec.GetServer("")
+	if srv == nil {
+		srv = colexec.NewServer("")
+	}
+	txn := &Transaction{
+		engine: &Engine{}, op: newTxnOperatorForTest(t), proc: proc,
+		deletedBlocks:   &deletedBlocks{offsets: make(map[uint64]map[types.Blockid][]int64)},
+		batchSelectList: make(map[*batch.Batch][]int64),
+	}
+	makeBatch := func(rows ...types.Rowid) *batch.Batch {
+		pks := make([]int64, len(rows))
+		for i := range pks {
+			pks[i] = int64(i + 1)
+		}
+		b := newDeleteBatchForTest(t, proc, pks)
+		t.Cleanup(func() { b.Clean(proc.Mp()) })
+		copy(vector.MustFixedColWithTypeCheck[types.Rowid](b.Vecs[0]), rows)
+		return b
+	}
+	var raw, committed, flushed types.Blockid
+	copy(raw[:], colexec.TxnWorkspaceSegment[:])
+	committed[0], flushed[0] = 1, 2
+	existing := types.NewRowid(&committed, 10)
+	first, second := types.NewRowid(&raw, 10), types.NewRowid(&raw, 11)
+	persisted := types.NewRowid(&flushed, 7)
+	id := txn.op.Txn().ID
+	srv.PutCnSegment(id, 42, persisted.BorrowSegmentID(), colexec.TxnWorkspaceUnCommitType)
+	defer srv.DeleteTxnSegmentIds(id)
+
+	a, b := makeBatch(first), makeBatch(second)
+	meta := makeBatch(first)
+	meta.Attrs[0] = catalog.BlockMeta_BlockInfo
+	txn.writes = []Entry{
+		{typ: INSERT, databaseId: 8, tableId: 42, bat: a},
+		{typ: INSERT, databaseId: 7, tableId: 43, bat: a},
+		{typ: ALTER, databaseId: 7, tableId: 42, bat: a},
+		{typ: DELETE, databaseId: 7, tableId: 42, bat: a},
+		{typ: INSERT, databaseId: 7, tableId: 42, bat: meta},
+		{typ: INSERT, databaseId: 7, tableId: 42},
+		{typ: INSERT, databaseId: 7, tableId: 42, bat: batch.NewWithSize(0)},
+		{typ: INSERT, databaseId: 7, tableId: 42, bat: b},
+	}
+	require.Nil(t, txn.deleteTableWrites(7, 42, []types.Rowid{first}, map[types.Blockid]bool{raw: true}, 10, 10))
+	require.Nil(t, txn.deleteTableWrites(7, 42, []types.Rowid{existing}, map[types.Blockid]bool{committed: true}, 10, 12))
+	txn.writes = append(txn.writes, Entry{typ: INSERT, databaseId: 7, tableId: 42, bat: a})
+	for i := 0; i < 2; i++ {
+		result := txn.deleteBatch(makeBatch(first, persisted, existing, second), 7, 42)
+		require.Equal(t, 1, result.RowCount())
+		require.Equal(t, []types.Rowid{existing}, vector.MustFixedColWithTypeCheck[types.Rowid](result.Vecs[0]))
+		require.Equal(t, []int64{3}, vector.MustFixedColWithTypeCheck[int64](result.Vecs[1]))
+		require.Equal(t, map[*batch.Batch][]int64{a: {0}, b: {0}}, txn.batchSelectList)
+	}
+	txn.writes = nil
+	require.Zero(t, txn.deleteBatch(makeBatch(persisted), 7, 42).RowCount())
+	require.Equal(t, []int64{7, 7, 7}, txn.deletedBlocks.offsets[42][flushed])
+	require.Equal(t, 1, txn.deleteBatch(makeBatch(existing), 7, 42).RowCount())
+}
