@@ -265,6 +265,11 @@ func callSkipLocked(
 			accepted.Add(uint64(rowIdx))
 		}
 
+		if accepted.IsEmpty() && !input.Last() && result.Status != vm.ExecStop {
+			// An all-skipped batch must not look like EOF to LIMIT or any other
+			// downstream operator. Pull another candidate batch instead.
+			continue
+		}
 		output, err := input.Dup(proc.Mp())
 		if err != nil {
 			return result, err
@@ -274,12 +279,6 @@ func callSkipLocked(
 			return result, err
 		}
 		result.Batch = output
-		if accepted.IsEmpty() && !input.Last() && result.Status != vm.ExecStop {
-			output.Clean(proc.Mp())
-			// An all-skipped batch must not look like EOF to LIMIT or any other
-			// downstream operator. Pull another candidate batch instead.
-			continue
-		}
 		lockOp.ctr.skipLockedOutput = output
 		return result, nil
 	}

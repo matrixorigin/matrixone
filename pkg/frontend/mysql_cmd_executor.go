@@ -4362,6 +4362,10 @@ func buildPlanWithPrepareMode(
 	planningInput *plan2.PlanningInput,
 	execOwner *tree.Select,
 ) (*plan2.Plan, error) {
+	if tcc, ok := ctx.(*TxnCompilerContext); ok {
+		// A statement reads each routine it calls once while it is planned.
+		defer tcc.beginRoutineCatalogMemo()()
+	}
 	return buildPlanWithStats(reqCtx, ses, ctx, func() (*plan2.Plan, error) {
 		// LOAD planning may inspect an external source before producing a plan.
 		// Authorize its target table at this common planning boundary so direct
@@ -4660,6 +4664,8 @@ func checkModify(plan0 *plan.Plan, resolveFn func(string, string, *plan2.Snapsho
 }
 
 func cachedPlanForInput(ses *Session, input *UserInput) *cachedPlan {
+	// A check of an earlier input never stands for this one.
+	ses.routineCheckedPlan = nil
 	if !input.canUsePlanCache() {
 		return nil
 	}
@@ -6493,9 +6499,11 @@ func checkCachedStatementPlan(ses FeSession, execCtx *ExecCtx) error {
 				return err
 			}
 		}
-		routineChanged, err := validateRoutinePlanDependencies(execCtx.reqCtx, ses, execCtx.cw.Plan())
-		if err != nil {
-			return err
+		var routineChanged bool
+		if !takeRoutineCheckedPlan(ses, execCtx.cw.Plan()) {
+			if routineChanged, err = validateRoutinePlanDependencies(execCtx.reqCtx, ses, execCtx.cw.Plan()); err != nil {
+				return err
+			}
 		}
 		if cause := context.Cause(execCtx.reqCtx); cause != nil {
 			return cause

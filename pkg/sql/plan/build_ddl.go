@@ -3562,6 +3562,10 @@ func buildCreateTable(
 		}
 
 		partitionBinder := NewPartitionBinder(builder, bindContext)
+		// LIKE, CLONE, TRUNCATE and a copying ALTER replay the table's stored
+		// definition, which may call a user-defined function created before
+		// new definitions refused them.
+		partitionBinder.stored = ddlReplayForTable(ctx.GetContext(), createTable.TableDef.Name) != nil
 		createTable.TableDef.Partition, err = partitionBinder.buildPartitionDefs(ctx.GetContext(), stmt.PartitionOption)
 		if err != nil {
 			return nil, err
@@ -9655,6 +9659,43 @@ func buildDropCDC(stmt *tree.DropCDC, ctx CompilerContext) (*Plan, error) {
 	}, nil
 }
 
+// refuseUdfInBounds binds each bound of parts on its own with binder, which
+// refuses user-defined functions, and returns that refusal. Any other error
+// is left to the binding of the whole definition, which reports it.
+func refuseUdfInBounds(binder *PartitionBinder, parts []*tree.Partition) error {
+	var check func(exprs tree.Exprs) error
+	check = func(exprs tree.Exprs) error {
+		for _, expr := range exprs {
+			switch e := expr.(type) {
+			case *tree.MaxValue:
+			case *tree.Tuple:
+				if err := check(e.Exprs); err != nil {
+					return err
+				}
+			default:
+				if _, err := binder.BindExpr(e, 0, true); err != nil &&
+					moerr.IsMoErrCode(err, moerr.ErrPartitionFunctionIsNotAllowed) {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+	for _, part := range parts {
+		var values tree.Exprs
+		switch v := part.Values.(type) {
+		case *tree.ValuesLessThan:
+			values = v.ValueList
+		case *tree.ValuesIn:
+			values = v.ValueList
+		}
+		if err := check(values); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func constructAddedPartitionDefs(
 	ctx CompilerContext,
 	tableDef *plan.TableDef,
@@ -9710,7 +9751,14 @@ func constructAddedPartitionDefs(
 		if err := partBuilder.addBinding(nodeID, tree.AliasClause{}, partBindCtx, tableDef.DbName); err != nil {
 			return nil, err
 		}
+		// The bounds this statement adds are new definitions: they call
+		// built-in functions only. The stored definition they join may call
+		// a user-defined function.
+		if err := refuseUdfInBounds(NewPartitionBinder(partBuilder, partBindCtx), newParts); err != nil {
+			return nil, err
+		}
 		partitionBinder := NewPartitionBinder(partBuilder, partBindCtx)
+		partitionBinder.stored = true
 		allDefs, err := partitionBinder.buildPartitionDefs(ctx.GetContext(), combined)
 		if err != nil {
 			return nil, err
