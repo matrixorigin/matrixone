@@ -27,6 +27,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/sql/util"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/index"
 )
@@ -488,8 +489,9 @@ func compileScalarDomainFilterExpr(
 		}
 		rangeFlag = flags[0][0]
 	}
+	legacyTemporal := op != "in_range" && !function.IsFullPrecisionTemporalComparison(exprImpl.F.Func.Obj)
 	commonBetweenScale := int32(-1)
-	if op == "between" && columnType == types.T_datetime &&
+	if legacyTemporal && op == "between" && columnType == types.T_datetime &&
 		types.T(valueExprs[0].Typ.Id) == types.T_timestamp &&
 		types.T(valueExprs[1].Typ.Id) == types.T_timestamp {
 		commonBetweenScale = valueExprs[0].Typ.Scale
@@ -513,11 +515,14 @@ func compileScalarDomainFilterExpr(
 			matchers[i] = makeDecimalFilterMatcher(columnType, values[i], valueExprs[i].Typ, comparisonOp)
 			continue
 		}
-		timestampScale := valueExprs[i].Typ.Scale
-		if columnType == types.T_timestamp {
-			timestampScale = colDef.Typ.Scale
-		} else if commonBetweenScale >= 0 {
-			timestampScale = commonBetweenScale
+		timestampScale := int32(6)
+		if legacyTemporal {
+			timestampScale = valueExprs[i].Typ.Scale
+			if columnType == types.T_timestamp {
+				timestampScale = colDef.Typ.Scale
+			} else if commonBetweenScale >= 0 {
+				timestampScale = commonBetweenScale
+			}
 		}
 		matchers[i], ok = makeTemporalFilterMatcher(
 			columnType,
@@ -548,9 +553,12 @@ func compileScalarDomainFilterExpr(
 		util.GetClusterByColumnOrder(tableDef.ClusterBy.Name, colDef.Name) == 0 {
 		// The object summary stores the packed cluster key. Convert its leading
 		// DATETIME range with the same time zone and precision as the row comparison.
-		cutoff, ok := temporalFilterRangeFromValue(values[0], types.T_timestamp, valueExprs[0].Typ.Scale, zone)
+		scale := int32(6)
+		if legacyTemporal {
+			scale = valueExprs[0].Typ.Scale
+		}
+		cutoff, ok := temporalFilterRangeFromValue(values[0], types.T_timestamp, scale, zone)
 		if ok {
-			timestampScale := valueExprs[0].Typ.Scale
 			fastFilterOp = func(obj *objectio.ObjectStats) (bool, error) {
 				zm := obj.SortKeyZoneMap()
 				if !zm.Valid() || zm.GetType() != types.T_varchar || zm.MaxTruncated() {
@@ -561,7 +569,7 @@ func compileScalarDomainFilterExpr(
 				if !minOK || !maxOK {
 					return true, nil
 				}
-				valueRange, ok := temporalFilterRangeFromDatetimes(minValue, maxValue, timestampScale, zone)
+				valueRange, ok := temporalFilterRangeFromDatetimes(minValue, maxValue, scale, zone)
 				return !ok || temporalFilterMatch(op, valueRange, cutoff).mayMatch(), nil
 			}
 		}

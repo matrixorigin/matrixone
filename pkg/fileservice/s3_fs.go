@@ -545,16 +545,18 @@ func (s *S3FS) Write(ctx context.Context, vector IOVector) (err error) {
 	key := s.pathToKey(path.File)
 	// Consume the owner's grant before Exists. A delete-and-rewrite after
 	// FileAlreadyExists must not inherit permission to confirm an EOF.
-	_, isAliyun := s.rawStorage.(*AliyunSDK)
-	freshAliyunPut := isAliyun && claimFreshObjectWrite(ctx, path.File)
-	if freshAliyunPut {
-		ctx = context.WithValue(ctx, aliyunFreshKey{}, key)
+	mode := ordinaryWrite
+	if _, ok := s.rawStorage.(*AliyunSDK); ok {
+		mode = claimObjectWrite(ctx, path.File)
+	}
+	if mode == freshOutput {
+		ctx = context.WithValue(ctx, aliyunConfirmKey{}, key)
 	}
 	existsStart := time.Now()
 	exists, err := s.storage.Exists(ctx, key)
 	metric.FSWriteDurationExists.Observe(time.Since(existsStart).Seconds())
 	if err != nil {
-		if freshAliyunPut && errors.Is(err, io.EOF) {
+		if mode == freshOutput && errors.Is(err, io.EOF) {
 			// This is the first write to an exclusively allocated name. Only
 			// HEAD has run, so the owner can abort without an outstanding PUT.
 			logutil.Warn("fresh object existence check failed before PUT",
@@ -570,8 +572,13 @@ func (s *S3FS) Write(ctx context.Context, vector IOVector) (err error) {
 		return moerr.NewFileAlreadyExistsNoCtx(vector.FilePath)
 	}
 
+	// Snapshot writes keep the ordinary Exists and unresolved EOF behavior.
+	// Only the PUT may use the SDK's lost-reply check.
+	if mode == confirmSnapshot {
+		ctx = context.WithValue(ctx, aliyunConfirmKey{}, key)
+	}
 	stage = "write"
-	bytesWritten, err = s.write(ctx, vector, freshAliyunPut)
+	bytesWritten, err = s.write(ctx, vector, mode)
 	return err
 }
 
@@ -589,7 +596,7 @@ func canReplayWriteEntries(entries []IOEntry) bool {
 	return true
 }
 
-func (s *S3FS) write(ctx context.Context, vector IOVector, freshAliyunPut bool) (bytesWritten int, err error) {
+func (s *S3FS) write(ctx context.Context, vector IOVector, mode objectWriteMode) (bytesWritten int, err error) {
 	ctx, span := trace.Start(ctx, "S3FS.write")
 	defer span.End()
 
@@ -612,7 +619,7 @@ func (s *S3FS) write(ctx context.Context, vector IOVector, freshAliyunPut bool) 
 		source = s.diskCache.reads.begin(canonicalCachePath(path.File))
 		defer source.release()
 	}
-	largeAliyunPut := freshAliyunPut && size != nil && *size >= smallObjectThreshold
+	largeAliyunPut := mode != ordinaryWrite && size != nil && *size >= smallObjectThreshold
 	replayable := (writeDiskCache || largeAliyunPut) && vector.Policy.Any(ReplayDataForDiskCache) &&
 		size != nil && canReplayWriteEntries(vector.Entries)
 	replayDiskCache := writeDiskCache && replayable
@@ -680,7 +687,7 @@ func (s *S3FS) write(ctx context.Context, vector IOVector, freshAliyunPut bool) 
 		}
 		storageStart := time.Now()
 		if err := s.storage.Write(ctx, key, reader, size, expire); err != nil {
-			if freshAliyunPut && errors.Is(err, io.EOF) {
+			if mode == freshOutput && errors.Is(err, io.EOF) {
 				// The owner publishes references only after Write succeeds and
 				// allocates a new key on retry. Even a late PUT stays unreferenced.
 				if ctxErr := ctx.Err(); ctxErr != nil {

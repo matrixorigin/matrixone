@@ -50,6 +50,18 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestValueScanZeroInputColumnsUsesRowCount(t *testing.T) {
+	op, err := constructValueScan(nil, &plan.Node{
+		NodeType:   plan.Node_VALUE_SCAN,
+		RowsetData: &plan.RowsetData{RowCount: 2},
+		TableDef:   &plan.TableDef{},
+	})
+	require.NoError(t, err)
+	defer op.Release()
+	require.Empty(t, op.Batchs[0].Vecs)
+	require.Equal(t, 2, op.Batchs[0].RowCount())
+}
+
 func TestExtraJoinConditionsRequireSingleInputKeys(t *testing.T) {
 	col := func(side int32) *plan.Expr {
 		return &plan.Expr{Typ: plan.Type{Id: int32(types.T_int64)}, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: side}}}
