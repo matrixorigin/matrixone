@@ -1506,6 +1506,16 @@ func TestTableDumpLegacyTemporalComparisonCompatibility(t *testing.T) {
 			wantCompatible: true,
 		},
 		{
+			name:           "negative control: between zero-date lower bound under NO_ZERO_DATE",
+			ddl:            "create table dst(id int primary key, d datetime(6), check (d between '0000-00-00 00:00:00' and '2024-12-31 23:59:59'))",
+			wantCompatible: false,
+		},
+		{
+			name:           "negative control: between zero-date upper bound under NO_ZERO_DATE",
+			ddl:            "create table dst(id int primary key, d datetime(6), check (d between '2024-01-01 00:00:00' and '0000-00-00'))",
+			wantCompatible: false,
+		},
+		{
 			name:           "negative control: datetime0 precision-changing literal",
 			ddl:            "create table dst(id int primary key, d datetime(0), check (d = '2024-01-01 00:00:00.123456'))",
 			wantCompatible: false,
