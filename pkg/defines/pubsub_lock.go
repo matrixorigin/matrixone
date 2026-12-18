@@ -112,6 +112,9 @@ type QueryPublicationRestoreClone struct {
 	OriginTableID          uint64
 	OriginVersion          uint32
 	RestoreSourceLogicalID uint64
+	// RepairedTableID records the exact successor of the verified clone when
+	// the restore must rebuild its stored generated decimal values.
+	RepairedTableID *atomic.Uint64
 }
 
 func WithQueryPublicationRestoreClone(ctx context.Context, proof QueryPublicationRestoreClone) context.Context {

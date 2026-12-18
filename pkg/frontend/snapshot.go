@@ -20,7 +20,6 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -87,8 +86,6 @@ const (
 )
 
 var (
-	isRestoreByCloneSql = regexp.MustCompile("create table.*clone")
-
 	skipDbs = []string{"mysql", "system", "system_metrics", "mo_task", "mo_debug", "information_schema", moCatalog}
 
 	needSkipTablesInMocatalog = map[string]int8{
@@ -197,7 +194,9 @@ type tableInfo struct {
 	viewDef                string // Raw catalog value, consumed when loading the view's CREATE SQL.
 	batchCloneIndexCatalog bool
 	parallelClone          bool
-	createSql              string
+	// createSql is a non-executable CREATE skeleton for dependency discovery.
+	// The ensuing CLONE consumes the bound definition from the source catalog.
+	createSql string
 
 	viewCreation *restoreViewCreationSettings
 }
@@ -1724,18 +1723,6 @@ func recreateTable(
 		return
 	}
 
-	if !isRestoreByCloneSql.MatchString(restoreTableDataByTsFmt) {
-		// create table
-		getLogger(sid).Debug(fmt.Sprintf("[%s] start to create table: %v, create table sql: %s", snapshotName, tblInfo.tblName, tblInfo.createSql))
-		if err = bh.Exec(ctx, tblInfo.createSql); err != nil {
-			if strings.Contains(err.Error(), "no such table") {
-				getLogger(sid).Debug(fmt.Sprintf("[%s] foreign key table %v referenced table not exists, skip restore", snapshotName, tblInfo.tblName))
-				err = nil
-			}
-			return
-		}
-	}
-
 	if restoreAccount == toAccountId {
 		cloneCtx := tableQueryPublicationRestoreCloneContext(ctx, tblInfo.dbName, tblInfo.tblName)
 		// insert data
@@ -2423,7 +2410,7 @@ func getCreateTableSql(
 	tblName string,
 ) (string, error) {
 
-	newCtx := ctx
+	newCtx := plan.WithRestoreTableMetadata(ctx)
 
 	sql := fmt.Sprintf("show create table %s.%s",
 		quoteIdentifierForSQL(dbName), quoteIdentifierForSQL(tblName))

@@ -173,6 +173,14 @@ func extractDeclaredDatabaseCharsetCollation(ctx context.Context, createSQL stri
 	return rawCharset, defaultCollation, true
 }
 
+type restoreTableMetadataKey struct{}
+
+// WithRestoreTableMetadata requests a CREATE skeleton for dependency
+// discovery. The ensuing CLONE consumes the complete bound definition.
+func WithRestoreTableMetadata(ctx context.Context) context.Context {
+	return context.WithValue(ctx, restoreTableMetadataKey{}, true)
+}
+
 func buildShowCreateTable(stmt *tree.ShowCreateTable, ctx CompilerContext) (*Plan, error) {
 	var err error
 	tblName := stmt.Name.GetTableName()

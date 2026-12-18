@@ -160,11 +160,22 @@ type StatementOption struct {
 	inheritedDefaults         map[string]*plan.Default
 	inheritedChecks           map[string]tree.InheritedSchemaExpr
 	inheritedGenerated        map[string]tree.InheritedSchemaExpr
+	generatedDecimalReconcile []string
+	generatedDecimalCheck     *GeneratedDecimalCheck
+	lowerCaseTableNames       *int64
 	indexBackfillSourceID     uint64
 	disableLock               bool
 	skipIndexTaskRegistration bool
 
 	alterCopyLineageReplacement bool
+	generatedDecimalRepairGuard func(*plan.AlterTable, map[string]bool) error
+}
+
+// GeneratedDecimalCheck supplies position-bound predicates for the aggregate
+// projection of an internal consistency scan.
+type GeneratedDecimalCheck struct {
+	Columns    []*plan.ColDef
+	Predicates []*plan.Expr
 }
 
 // Result exec sql result

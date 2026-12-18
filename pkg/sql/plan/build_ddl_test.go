@@ -237,6 +237,55 @@ func (c *rootSQLCompilerContext) GetRootSql() string {
 	return c.rootSQL
 }
 
+func TestHistoricalCloneMissingForeignKeyParent(t *testing.T) {
+	for _, tc := range []struct {
+		name, parentDB    string
+		historical, outer bool
+		override          any
+		wantError         bool
+	}{
+		{"missing external parent", "live_db", true, true, nil, true},
+		{"caller disabled checks", "live_db", true, false, nil, false},
+		{"ignore foreign key", "live_db", true, true, defines.IgnoreForeignKey{}, false},
+		{"disable foreign key checks", "live_db", true, true, defines.DisableFkCheck{}, false},
+		{"intra-database forward reference", "clone_db", true, true, nil, false},
+		{"live clone", "live_db", false, true, nil, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cc := NewMockOptimizer(true).CurrentContext().(*MockCompilerContext)
+			ctx := context.WithValue(t.Context(), tree.CloneHistoricalCtxKey{}, tc.historical)
+			ctx = context.WithValue(ctx, tree.CloneOuterForeignKeyChecksCtxKey{}, tc.outer)
+			if tc.override != nil {
+				ctx = context.WithValue(ctx, tc.override, true)
+			}
+			cc.SetContext(ctx)
+			cc.ResolveVariableFunc = func(name string, isSystem, isGlobal bool) (any, error) {
+				require.Equal(t, "foreign_key_checks", name)
+				require.True(t, isSystem)
+				require.False(t, isGlobal)
+				return int64(0), nil
+			}
+			stmt, err := mysql.ParseOne(ctx,
+				"create table child (pid int, foreign key (pid) references "+tc.parentDB+".missing_parent(id))", 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+			def := &TableDef{Name: "child", Cols: []*ColDef{{Name: "pid", ColId: 1}}}
+			data, err := getForeignKeyData(cc, "clone_db", def, stmt.(*tree.CreateTable).Defs[1].(*tree.ForeignKey))
+			if tc.wantError {
+				require.True(t, moerr.IsMoErrCode(err, moerr.ErrNoSuchTable), "%v", err)
+				require.ErrorContains(t, err, tc.parentDB)
+				require.ErrorContains(t, err, "missing_parent")
+				require.Nil(t, data)
+				return
+			}
+			require.NoError(t, err)
+			require.True(t, data.ForwardRefer)
+			require.Equal(t, tc.parentDB, data.ParentDbName)
+			require.Equal(t, "missing_parent", data.ParentTableName)
+		})
+	}
+}
+
 func TestBuildCreateTableCheckConstraints(t *testing.T) {
 	build := func(sql string, prepare bool) (*plan.TableDef, error) {
 		stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, sql, 1)
@@ -2537,7 +2586,7 @@ func TestAlterCopyGeneratedIdentifierAndLiteral(t *testing.T) {
 			require.NoError(t, err)
 			defer parsed.Free()
 			stmt := parsed.(*tree.CreateTable)
-			stmt.InheritedGenerated = tree.InheritedGenerated(alter.CopyTableDef)
+			stmt.InheritedGenerated = tree.InheritedGeneratedForReplay(alter.CopyTableDef)
 			replayed, err := BuildPlan(&mock.ctxt, stmt, false)
 			require.NoError(t, err)
 			dst := replayed.GetDdl().GetCreateTable().TableDef

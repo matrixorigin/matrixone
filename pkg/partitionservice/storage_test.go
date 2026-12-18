@@ -331,3 +331,30 @@ func ParsePartitionCreateForTest(
 var RepartitionCopyStatementForTest = repartitionCopyStatement
 var PartitionTableCreateSQLForTest = getPartitionTableCreateSQL
 var PartitionCreateOptionsForTest = partitionCreateOptions
+
+func TestPartitionCreateUsesBoundLegacyGeneratedExpression(t *testing.T) {
+	expr := &plan.Expr{Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 1}}}
+	def := &plan.TableDef{
+		Createsql: "CREATE TABLE t (id INT PRIMARY KEY, `SELECT` INT, g INT AS (COALESCE(SELECT, 7)) STORED, CHECK (id > 0)) PARTITION BY RANGE(id) (PARTITION p0 VALUES LESS THAN (10))",
+		Cols: []*plan.ColDef{
+			{Name: "id"}, {Name: "select"},
+			{Name: "g", GeneratedCol: &plan.GeneratedCol{Expr: expr, OriginString: "COALESCE(SELECT, 7)", IsStored: true}},
+		},
+	}
+	stmt, err := (&storage{}).parsePartitionCreate(t.Context(), def)
+	require.NoError(t, err)
+	defer stmt.Free()
+	require.NotNil(t, stmt.PartitionOption)
+	require.Len(t, stmt.Defs, 4)
+	require.Same(t, expr, stmt.InheritedGenerated["g"].Expr)
+}
+
+func TestPartitionCreateKeepsReplayableRegex(t *testing.T) {
+	const ddl = "create table src (id int primary key, s varchar(8), g bool as (s regexp '^x') stored) partition by hash(id) partitions 2"
+	stmt := getCreateTableStatement(t, ddl)
+	defer stmt.Free()
+	sql := getPartitionTableCreateSQL(stmt, partition.Partition{PartitionTableName: "child"})
+	require.Contains(t, sql, "`s` regexp '^x'")
+	child := getCreateTableStatement(t, sql)
+	defer child.Free()
+}

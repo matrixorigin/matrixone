@@ -96,7 +96,7 @@ func declaredColumnCollations(ctx context.Context, table *TableDef) (map[string]
 		return nil, enumDDLDefault{}
 	}
 
-	tableDefault := enumCreateTableDefault(create.Options)
+	declared, tableDefault := createColumnCollations(create)
 	if create.IsAsLike {
 		// Older CREATE LIKE statements retain the source default separately.
 		if fallback := table.EnumUnsupportedDefault; fallback != nil {
@@ -105,8 +105,12 @@ func declaredColumnCollations(ctx context.Context, table *TableDef) (map[string]
 			tableDefault.collation = types.EnumCollationName(table.DefaultCharset)
 		}
 	}
-	tableDefault.collation = strings.ToLower(tableDefault.collation)
+	return declared, tableDefault
+}
 
+func createColumnCollations(create *tree.CreateTable) (map[string]string, enumDDLDefault) {
+	tableDefault := enumCreateTableDefault(create.Options)
+	tableDefault.collation = strings.ToLower(tableDefault.collation)
 	var declared map[string]string
 	for _, def := range create.Defs {
 		if col, ok := def.(*tree.ColumnTableDef); ok {

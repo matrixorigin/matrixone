@@ -79,7 +79,13 @@ func buildCloneTable(
 		builder.compCtx.SetSnapshot(bindCtx.snapshot)
 	}
 
-	if srcObj, srcTblDef, err = builder.compCtx.Resolve(
+	resolve := builder.compCtx.Resolve
+	if raw, ok := builder.compCtx.(interface {
+		ResolveUnnormalizedTable(string, string, *Snapshot) (*ObjectRef, *TableDef, error)
+	}); ok {
+		resolve = raw.ResolveUnnormalizedTable
+	}
+	if srcObj, srcTblDef, err = resolve(
 		string(stmt.SrcTable.Schema()), string(stmt.SrcTable.Name()), bindCtx.snapshot,
 	); err != nil {
 		return nil, err
@@ -152,6 +158,18 @@ func buildCloneTable(
 		return nil, err
 	}
 
+	// Cross-account restore can carry its source account independently of a
+	// historical timestamp. Keep it in the execution plan for live reads too.
+	scanSnapshot := bindCtx.snapshot
+	if stmt.IsRestoreByTS && srcAccount != dstAccount && scanSnapshot.GetTenant() == nil {
+		snapshot := Snapshot{Tenant: &SnapshotTenant{TenantID: srcAccount}}
+		if scanSnapshot != nil {
+			snapshot.TS = scanSnapshot.TS
+			snapshot.ExtraInfo = scanSnapshot.ExtraInfo
+		}
+		scanSnapshot = &snapshot
+	}
+
 	return &Plan{
 		Plan: &plan.Plan_Ddl{
 			Ddl: &plan.DataDefinition{
@@ -163,7 +181,7 @@ func buildCloneTable(
 						DstDatabaseName: dstDatabaseName,
 						DstTableName:    dstTableName,
 						CreateTable:     createTablePlan,
-						ScanSnapshot:    bindCtx.snapshot,
+						ScanSnapshot:    scanSnapshot,
 					},
 				},
 			},

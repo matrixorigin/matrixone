@@ -103,6 +103,7 @@ func canonicalCreateTableSQL(stmt *tree.CreateTable) string {
 		dialect.MYSQL,
 		tree.WithQuoteIdentifier(),
 		tree.WithSingleQuoteString(),
+		tree.WithReplayableComparisonOps(),
 	)
 	stmt.Format(fmtCtx)
 	// CreateTable.Format does not include ClusterByOption, but rel_createsql is
@@ -125,12 +126,40 @@ func canonicalCreateTableSQL(stmt *tree.CreateTable) string {
 // formatting consumed by SHOW CREATE TABLE. For a multi-statement COM_QUERY,
 // GetRootSql contains the whole request and cannot identify the row's creating
 // statement, so persist this statement's canonical AST instead.
-func createTableSQLForCatalog(ctx CompilerContext, stmt *tree.CreateTable) string {
+func createTableSQLForCatalog(ctx CompilerContext, stmt *tree.CreateTable, create *plan.CreateTable) (string, error) {
+	def := create.TableDef
+	if slices.ContainsFunc(stmt.Defs, func(def tree.TableDef) bool {
+		col, ok := def.(*tree.ColumnTableDef)
+		return ok && usesGeneratedPlaceholder(stmt.InheritedGenerated[col.Name.ColName()], extractGeneratedAttr(col))
+	}) {
+		// Render the final generated definitions in ordinary SQL mode.
+		// Partition metadata has not been created yet; use the parsed clause.
+		renderDef, err := catalogCreateForeignKeyColumns(ctx.GetContext(), def, create.FkCols)
+		if err != nil {
+			return "", err
+		}
+		collations, tableDefault := createColumnCollations(stmt)
+		var invisible []string
+		for _, index := range def.Indexes {
+			if !index.Visible {
+				invisible = append(invisible, index.IndexName)
+			}
+		}
+		sql, _, err := constructCreateTableSQLWithFormat(ctx, renderDef, nil, false, nil, true, false, "", collations, &tableDefault, false, false, false, invisible...)
+		if err != nil {
+			return "", err
+		}
+		if stmt.PartitionOption != nil {
+			sql += " " + tree.StringWithOpts(stmt.PartitionOption, dialect.MYSQL, tree.WithQuoteIdentifier(), tree.WithSingleQuoteString())
+		}
+		return sql, nil
+	}
+
 	// Partition metadata is parsed again by ALTER TABLE ADD PARTITION. Keep it
 	// independent of the creating session's SQL mode, even when the request
 	// contains only this statement.
 	if stmt.PartitionOption != nil {
-		return canonicalCreateTableSQL(stmt)
+		return canonicalCreateTableSQL(stmt), nil
 	}
 
 	rootSQL := ctx.GetRootSql()
@@ -148,13 +177,43 @@ func createTableSQLForCatalog(ctx CompilerContext, stmt *tree.CreateTable) strin
 			if len(statements) == 1 {
 				if create, ok := statements[0].(*tree.CreateTable); ok && create.IsAsLike {
 					// Only the rewritten statement carries the source declarations.
-					return canonicalCreateTableSQL(stmt)
+					return canonicalCreateTableSQL(stmt), nil
 				}
-				return rootSQL
+				return rootSQL, nil
 			}
 		}
 	}
-	return canonicalCreateTableSQL(stmt)
+	return canonicalCreateTableSQL(stmt), nil
+}
+
+// CREATE has local FK names before the engine assigns column IDs. Give the
+// renderer its own positional IDs, which also match CREATE's self-FK IDs.
+func catalogCreateForeignKeyColumns(ctx context.Context, def *TableDef, names []*plan.FkColName) (*TableDef, error) {
+	if len(def.Fkeys) == 0 {
+		return def, nil
+	}
+	if len(def.Fkeys) != len(names) {
+		return nil, moerr.NewInternalError(ctx, "missing local foreign key columns in CREATE")
+	}
+	renderDef := DeepCopyTableDef(def, true)
+	ids := make(map[string]uint64, len(renderDef.Cols))
+	for i, col := range renderDef.Cols {
+		col.ColId = uint64(i)
+		ids[col.Name] = col.ColId
+	}
+	for i, fk := range renderDef.Fkeys {
+		if len(fk.Cols) != len(names[i].GetCols()) {
+			return nil, moerr.NewInternalErrorf(ctx, "invalid local columns for foreign key %s", fk.Name)
+		}
+		for j, name := range names[i].Cols {
+			id, ok := ids[name]
+			if !ok {
+				return nil, moerr.NewInternalErrorf(ctx, "missing foreign key column %s", name)
+			}
+			fk.Cols[j] = id
+		}
+	}
+	return renderDef, nil
 }
 
 func genViewTableDef(ctx CompilerContext, stmt *tree.Select, colNames tree.IdentifierList) (*plan.TableDef, error) {
@@ -876,6 +935,9 @@ func tableDefForSchemaReplay(ctx CompilerContext, tableDef *plan.TableDef) (*pla
 	if err := recoverLegacyChecks(ctx, &source); err != nil {
 		return nil, err
 	}
+	if err := MigrateLegacyCatalogTableDef(ctx.GetContext(), &source); err != nil {
+		return nil, err
+	}
 	if err := recoverLegacyGeneratedOrigins(ctx.GetContext(), &source); err != nil {
 		return nil, err
 	}
@@ -960,7 +1022,7 @@ func buildCreateTable(
 		includeChecks := recoveredLegacyChecks || tableDef.Partition != nil
 		columnCollations, tableDefault := declaredColumnCollations(ctx.GetContext(), tableDef)
 		_, newStmt, err := constructCreateTableSQLWithFormat(
-			ctx, tableDef, snapshot, true, cloneStmt, includeChecks, false, "", columnCollations, &tableDefault, false, invisibleIndexes...,
+			ctx, tableDef, snapshot, true, cloneStmt, includeChecks, false, "", columnCollations, &tableDefault, false, true, true, invisibleIndexes...,
 		)
 		if err != nil {
 			return nil, err
@@ -974,7 +1036,7 @@ func buildCreateTable(
 			stmtLike.InheritedTableDefault = tree.NewInheritedTableDefault(tableDef)
 			stmtLike.InheritedEnumSetTypes = tree.InheritedEnumSetTypes(tableDef)
 			stmtLike.InheritedDefaults = tree.InheritedDefaults(tableDef)
-			stmtLike.InheritedGenerated = tree.InheritedGenerated(tableDef)
+			stmtLike.InheritedGenerated = tree.InheritedGeneratedForReplay(tableDef)
 			if includeChecks {
 				stmtLike.InheritedChecks = tree.InheritedChecks(tableDef)
 			}
@@ -1301,7 +1363,10 @@ func buildCreateTable(
 		if catalog.IsHiddenTable(createTable.TableDef.Name) {
 			kind = ""
 		}
-		createSQL := createTableSQLForCatalog(ctx, stmt)
+		createSQL, err := createTableSQLForCatalog(ctx, stmt, createTable)
+		if err != nil {
+			return nil, err
+		}
 		properties := []*plan.Property{
 			{
 				Key:   catalog.SystemRelAttr_Kind,
@@ -1574,7 +1639,7 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 			if isGenerated {
 				// Build generated column expression using the full column list
 				// so that base columns defined later can be referenced (forward reference).
-				generatedCol, err = buildGeneratedExpr(def, colType, allColDefs, ctx.GetProcess(), stmt.InheritedGenerated)
+				generatedCol, err = buildGeneratedExpr(def, colType, allColDefs, ctx.GetContext(), stmt.InheritedGenerated)
 				if err != nil {
 					return err
 				}
@@ -5287,6 +5352,16 @@ func getForeignKeyData(ctx CompilerContext, dbName string, tableDef *TableDef, d
 			return nil, err
 		}
 		if !enabled {
+			// A cyclic historical clone disables session checks to admit
+			// forward references within the destination database.
+			fkCtx := ctx.GetContext()
+			if parentDbName != dbName &&
+				fkCtx.Value(tree.CloneHistoricalCtxKey{}) == true &&
+				fkCtx.Value(tree.CloneOuterForeignKeyChecksCtxKey{}) == true &&
+				fkCtx.Value(defines.IgnoreForeignKey{}) != true &&
+				fkCtx.Value(defines.DisableFkCheck{}) != true {
+				return nil, moerr.NewNoSuchTable(fkCtx, parentDbName, parentTableName)
+			}
 			fkData.ForwardRefer = true
 			return &fkData, nil
 		}

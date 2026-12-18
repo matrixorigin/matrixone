@@ -3574,7 +3574,7 @@ func (s *Scope) TruncateTable(c *Compile) error {
 	identity := rel.GetTableIdentity()
 	var invisibleIndexes []string
 	if len(source.Indexes) != 0 {
-		invisibleIndexes, err = c.invisibleIndexNames(oldID)
+		invisibleIndexes, err = c.invisibleIndexNames(oldID, nil, NoAccountId)
 		if err != nil {
 			return err
 		}
@@ -3589,7 +3589,7 @@ func (s *Scope) TruncateTable(c *Compile) error {
 		WithInheritedEnumSetTypes(tree.InheritedEnumSetTypes(tableDef)).
 		WithInheritedDefaults(tree.InheritedDefaults(tableDef)).
 		WithInheritedChecks(tree.InheritedChecks(tableDef)).
-		WithInheritedGenerated(tree.InheritedGenerated(tableDef)).
+		WithInheritedGenerated(tree.InheritedGeneratedForReplay(tableDef)).
 		WithReplacementTable(identity)
 	var createExecOpts executor.Options
 	var columnOrigins map[string]api.CopyColumnIdentity
@@ -4381,6 +4381,9 @@ func (s *Scope) TableClone(c *Compile) error {
 				clonePlan.GetScanSnapshot().GetTS().GetPhysicalTime() != proof.Snapshot {
 				return defines.NewQueryPublicationRestoreGenerationError(c.proc.Ctx)
 			}
+			if proof.RepairedTableID != nil {
+				proof.RepairedTableID.Store(0)
+			}
 			restored = &proof
 		}
 		s.Plan = clonePlan.CreateTable
@@ -4390,6 +4393,191 @@ func (s *Scope) TableClone(c *Compile) error {
 	}
 
 	return s.RestoreTable(c, clonePlan)
+}
+
+// A child restored after its parent still carries the key from the snapshot.
+func (c *Compile) checkRestoreGeneratedForeignKeys(clone *plan.CloneTable, alter *plan.AlterTable, changed map[string]bool) error {
+	ctx := c.proc.Ctx
+	level, _ := ctx.Value(tree.CloneLevelCtxKey{}).(tree.CloneLevelType)
+	switch level {
+	case tree.NormalCloneLevelDatabase, tree.NormalCloneLevelAccount, tree.NormalCloneLevelCluster,
+		tree.RestoreCloneLevelDatabase, tree.RestoreCloneLevelAccount, tree.RestoreCloneLevelCluster:
+	default:
+		// A standalone clone has no incoming edges. A table-only restore
+		// uses ALTER COPY's ordinary check for children in the live catalog.
+		return nil
+	}
+	source := clone.GetSrcTableDef()
+	snapshot := clone.GetScanSnapshot()
+	if len(source.GetRefChildTbls()) == 0 {
+		return nil
+	}
+	preserved := plan2.AlterCopyPreservedGeneratedColumns(alter, changed)
+	affected := make(map[uint64]string)
+	for _, col := range source.Cols {
+		if col.GeneratedCol != nil && !preserved[col.Name] {
+			affected[col.ColId] = col.Name
+		}
+	}
+	txn := c.proc.GetTxnOperator()
+	if plan2.IsSnapshotValid(snapshot) {
+		txn = txn.CloneSnapshotOp(*snapshot.TS)
+	}
+	if account := cloneSourceCatalogAccount(clone); account != NoAccountId {
+		ctx = defines.AttachAccountId(ctx, uint32(account))
+	}
+	databaseOnly := level == tree.NormalCloneLevelDatabase || level == tree.RestoreCloneLevelDatabase
+	for _, childID := range source.RefChildTbls {
+		if childID == 0 || childID == source.TblId {
+			continue
+		}
+		db, name, child, err := c.e.GetRelationById(ctx, txn, childID)
+		if err != nil {
+			return err
+		}
+		if databaseOnly && db != source.DbName {
+			continue
+		}
+		for _, fk := range child.GetTableDef(ctx).Fkeys {
+			if fk.ForeignTbl != source.TblId {
+				continue
+			}
+			for _, id := range fk.ForeignCols {
+				if col, ok := affected[id]; ok {
+					return moerr.NewErrForeignKeyColumnCannotChangeChild(ctx, col, fk.Name, db+"."+name)
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func cloneSourceCatalogAccount(clone *plan.CloneTable) int32 {
+	if pub := clone.GetSrcObjDef().GetPubInfo(); pub != nil {
+		return pub.TenantId
+	}
+	if tenant := clone.GetScanSnapshot().GetTenant(); tenant != nil {
+		return int32(tenant.TenantID)
+	}
+	return NoAccountId
+}
+
+// Validate outgoing edges to live parents in the clone transaction. Cloning
+// data objects bypasses INSERT's FK checks.
+func (c *Compile) checkRestoredTableForeignKeys(db, table string, id uint64, snapshot *plan.Snapshot) error {
+	ctx := c.proc.Ctx
+	level, _ := ctx.Value(tree.CloneLevelCtxKey{}).(tree.CloneLevelType)
+	switch level {
+	case tree.RestoreCloneLevelTable, tree.RestoreCloneLevelDatabase:
+	case tree.NormalCloneLevelTable, tree.NormalCloneLevelDatabase:
+		historical, ok := ctx.Value(tree.CloneHistoricalCtxKey{}).(bool)
+		if !ok {
+			historical = plan2.IsSnapshotValid(snapshot)
+		}
+		if !historical {
+			return nil
+		}
+	default:
+		return nil
+	}
+	databaseOnly := level == tree.RestoreCloneLevelDatabase || level == tree.NormalCloneLevelDatabase
+	// Explicit FK context flags still take precedence over the saved session value.
+	if outer, ok := ctx.Value(tree.CloneOuterForeignKeyChecksCtxKey{}).(bool); ok &&
+		ctx.Value(defines.IgnoreForeignKey{}) == nil && ctx.Value(defines.DisableFkCheck{}) == nil {
+		if !outer {
+			return nil
+		}
+	} else {
+		enabled, err := plan2.ResolveForeignKeyChecks(ctx, c.proc.GetResolveVariableFunc())
+		if err != nil || !enabled {
+			return err
+		}
+	}
+	txn := c.proc.GetTxnOperator()
+	_, _, child, err := c.e.GetRelationById(ctx, txn, id)
+	if err != nil {
+		return err
+	}
+	childDef := child.GetTableDef(ctx)
+	for _, fk := range childDef.Fkeys {
+		if fk.ForeignTbl == 0 || fk.ForeignTbl == id {
+			continue
+		}
+		parentDB, parentName, parent, err := c.e.GetRelationById(ctx, txn, fk.ForeignTbl)
+		if err != nil {
+			return err
+		}
+		if databaseOnly && parentDB == db {
+			continue
+		}
+		if err := lockTable(ctx, c.e, c.proc, parent, parentDB, false); err != nil {
+			return err
+		}
+		sql, err := restoredTableForeignKeyCheckSQL(ctx, db, table, parentDB, parentName, childDef, parent.GetTableDef(ctx), fk)
+		if err != nil {
+			return err
+		}
+		lower := int64(0)
+		result, err := c.runSqlWithResultAndOptions(sql, NoAccountId, executor.StatementOption{}.WithLowerCaseTableNames(&lower))
+		if err != nil {
+			return err
+		}
+		hasOrphan := false
+		result.ReadRows(func(rows int, _ []*vector.Vector) bool {
+			hasOrphan = rows != 0
+			return !hasOrphan
+		})
+		result.Close()
+		if hasOrphan {
+			return moerr.NewErrFKNoReferencedRow2(ctx)
+		}
+	}
+	return nil
+}
+
+func restoredTableForeignKeyCheckSQL(
+	ctx context.Context, db, table, parentDB, parentName string,
+	childDef, parentDef *plan.TableDef, fk *plan.ForeignKeyDef,
+) (string, error) {
+	if len(fk.Cols) == 0 || len(fk.Cols) != len(fk.ForeignCols) {
+		return "", moerr.NewInternalErrorf(ctx, "invalid columns for foreign key %s", fk.Name)
+	}
+	childCols := make(map[uint64]*plan.ColDef, len(childDef.Cols))
+	parentCols := make(map[uint64]*plan.ColDef, len(parentDef.Cols))
+	for _, col := range childDef.Cols {
+		childCols[col.ColId] = col
+	}
+	for _, col := range parentDef.Cols {
+		parentCols[col.ColId] = col
+	}
+	match := make([]string, len(fk.Cols))
+	nonNull := make([]string, len(fk.Cols))
+	for i, id := range fk.Cols {
+		childCol, parentCol := childCols[id], parentCols[fk.ForeignCols[i]]
+		if childCol == nil || parentCol == nil || childCol.GetOriginCaseName() == "" || parentCol.GetOriginCaseName() == "" {
+			return "", moerr.NewInternalErrorf(ctx, "missing column for foreign key %s", fk.Name)
+		}
+		childRef := "c." + sqlquote.Ident(childCol.GetOriginCaseName())
+		parentRef := "p." + sqlquote.Ident(parentCol.GetOriginCaseName())
+		nonNull[i] = childRef + " IS NOT NULL"
+		match[i] = restoredForeignKeyOperand(parentRef, parentCol.Typ) + " = " +
+			restoredForeignKeyOperand(childRef, childCol.Typ)
+	}
+	// A NULL in any child column exempts the tuple (MATCH SIMPLE).
+	return "SELECT 1 FROM " + sqlquote.QualifiedIdent(db, table) + " AS c WHERE " +
+		strings.Join(nonNull, " AND ") + " AND NOT EXISTS (SELECT 1 FROM " +
+		sqlquote.QualifiedIdent(parentDB, parentName) + " AS p WHERE " +
+		strings.Join(match, " AND ") + ") LIMIT 1", nil
+}
+
+func restoredForeignKeyOperand(ref string, typ plan.Type) string {
+	id := types.T(typ.Id)
+	if id == types.T_enum || types.IsSetType(id, typ.Enumvalues, typ.EnumCollation) {
+		// Numeric casts unwrap ENUM/SET display conversion, matching the
+		// stored ordinal or bitmap used directly by the INSERT FK join.
+		return "CAST(" + ref + " AS UNSIGNED)"
+	}
+	return ref
 }
 
 // RestoreTable is the clone/restore-path twin of cloneUnaffectedIndexes
@@ -4439,6 +4627,69 @@ func (s *Scope) RestoreTable(c *Compile, clonePlan *plan.CloneTable) error {
 	// 3. clone main table + index hidden tables (append onto empty).
 	logutil.Infof("[RestoreTable] clone (s.Run): %s.%s", dbName, tblName)
 	if err := s.Run(c); err != nil {
+		return err
+	}
+
+	candidates, err := plan2.GeneratedDecimalCandidates(c.proc.Ctx, clonePlan.SrcTableDef, nil)
+	if err != nil {
+		return err
+	}
+	var invisible []string
+	if source := clonePlan.GetSrcTableDef(); len(source.GetIndexes()) != 0 {
+		invisible, err = c.invisibleIndexNames(source.TblId, clonePlan.ScanSnapshot, cloneSourceCatalogAccount(clonePlan))
+		if err != nil {
+			return err
+		}
+	}
+	// Visibility updates and COPY both need to see any staged index rows.
+	if batch, _ := c.proc.Ctx.Value(cloneIndexCatalogBatchKey{}).(*CloneIndexCatalogBatch); batch != nil &&
+		(len(invisible) > 0 || len(candidates) > 0) {
+		if err := batch.FinishTable(); err != nil {
+			return err
+		}
+		if err := batch.Flush(); err != nil {
+			return err
+		}
+	}
+	if err := c.setInvisibleIndexes(tableDef.TblId, invisible); err != nil {
+		return err
+	}
+	if len(candidates) > 0 {
+		lower := int64(0)
+		opts := executor.StatementOption{}.WithLowerCaseTableNames(&lower).WithGeneratedDecimalReconcile(candidates).
+			WithGeneratedDecimalRepairGuard(func(alter *plan.AlterTable, changed map[string]bool) error {
+				return c.checkRestoreGeneratedForeignKeys(clonePlan, alter, changed)
+			})
+		if err := c.runSqlWithOptions("ALTER TABLE "+sqlquote.QualifiedIdent(dbName, tblName)+" ALGORITHM=COPY", opts); err != nil {
+			return err
+		}
+		db, err := c.e.Database(c.proc.Ctx, dbName, c.proc.GetTxnOperator())
+		if err != nil {
+			return err
+		}
+		rel, err := db.Relation(c.proc.Ctx, tblName, nil)
+		if err != nil {
+			return err
+		}
+		if id := rel.GetTableID(c.proc.Ctx); id != tableDef.TblId {
+			// COPY owns CDC task creation for the replacement.
+			if err := c.checkRestoredTableForeignKeys(dbName, tblName, id, clonePlan.ScanSnapshot); err != nil {
+				return err
+			}
+			if proof, ok := defines.QueryPublicationRestoreCloneProof(c.proc.Ctx, dbName, tblName); ok && proof.RepairedTableID != nil {
+				// A private COPY replaces the physical table and ends the
+				// whole-schema origin. Attest the exact replacement of the
+				// verified clone before the frontend rebinds publications.
+				if rel.GetTableIdentity().LogicalID != tableDef.TblId {
+					return defines.NewQueryPublicationRestoreGenerationError(c.proc.Ctx)
+				}
+				proof.RepairedTableID.Store(id)
+			}
+			return nil
+		}
+	}
+
+	if err := c.checkRestoredTableForeignKeys(dbName, tblName, tableDef.TblId, clonePlan.ScanSnapshot); err != nil {
 		return err
 	}
 

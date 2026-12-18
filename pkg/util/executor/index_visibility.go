@@ -18,13 +18,18 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 )
 
 // ReadInvisibleIndexNames reads the authoritative catalog visibility using the
 // caller's transaction and account. The caller supplies the SQL execution context.
-func ReadInvisibleIndexNames(tableID uint64, run func(string) (Result, error)) ([]string, error) {
-	sql := fmt.Sprintf("select distinct name from mo_catalog.mo_indexes where table_id = %d and is_visible = 0", tableID)
+func ReadInvisibleIndexNames(tableID uint64, snapshotTS string, run func(string) (Result, error)) ([]string, error) {
+	table := "mo_catalog.mo_indexes"
+	if snapshotTS != "" {
+		table += " {MO_TS = " + sqlquote.String(snapshotTS) + "}"
+	}
+	sql := fmt.Sprintf("select distinct name from %s where table_id = %d and is_visible = 0", table, tableID)
 	result, err := run(sql)
 	if err != nil {
 		return nil, err

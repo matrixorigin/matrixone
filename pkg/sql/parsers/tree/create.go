@@ -995,6 +995,8 @@ type InheritedSchemaExpr struct {
 	ResultColumn *planpb.ColDef
 	// RequireSameBinding protects materialized generated values during repartition.
 	RequireSameBinding bool
+	// AllowPlaceholder permits an internal CREATE skeleton to supply NULL for the expression.
+	AllowPlaceholder bool
 }
 
 func InheritedChecks(table *planpb.TableDef) map[string]InheritedSchemaExpr {
@@ -1024,6 +1026,16 @@ func InheritedGenerated(table *planpb.TableDef) map[string]InheritedSchemaExpr {
 		inherited[sqlcompat.ToLower(col.Name)] = InheritedSchemaExpr{
 			Expr: gen.Expr, SQL: gen.OriginString, Columns: table.Cols, ResultColumn: col,
 		}
+	}
+	return inherited
+}
+
+// InheritedGeneratedForReplay also accepts placeholders in internally rendered DDL.
+func InheritedGeneratedForReplay(table *planpb.TableDef) map[string]InheritedSchemaExpr {
+	inherited := InheritedGenerated(table)
+	for name, generated := range inherited {
+		generated.AllowPlaceholder = true
+		inherited[name] = generated
 	}
 	return inherited
 }

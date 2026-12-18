@@ -58,7 +58,7 @@ func ConstructCreateTableSQL(
 		sqlMode = *parserSQLModeFromContext(ctx)
 	}
 	columnCollations, _ := declaredColumnCollations(parseCtx, tableDef)
-	return constructCreateTableSQLWithFormat(ctx, tableDef, snapshot, useDbName, cloneStmt, true, false, sqlMode, columnCollations, nil, false)
+	return constructCreateTableSQLWithFormat(ctx, tableDef, snapshot, useDbName, cloneStmt, true, false, sqlMode, columnCollations, nil, false, false, true)
 }
 
 // ConstructCreateTableSQLForTruncate preserves the catalog's declarations
@@ -69,7 +69,7 @@ func ConstructCreateTableSQLForTruncate(ctx CompilerContext, tableDef *plan.Tabl
 		return "", nil, err
 	}
 	columnCollations, tableDefault := declaredColumnCollations(ctx.GetContext(), source)
-	sql, stmt, err := constructCreateTableSQLWithFormat(ctx, source, nil, false, nil, true, false, "", columnCollations, &tableDefault, false, invisibleIndexes...)
+	sql, stmt, err := constructCreateTableSQLWithFormat(ctx, source, nil, false, nil, true, false, "", columnCollations, &tableDefault, false, true, true, invisibleIndexes...)
 	if stmt != nil {
 		stmt.Free()
 	}
@@ -97,14 +97,19 @@ func constructShowCreateTableSQL(ctx CompilerContext, tableDef *plan.TableDef, s
 	}
 	tableDef = &source
 	columnCollations, tableDefault := declaredColumnCollations(ctx.GetContext(), tableDef)
-	return constructCreateTableSQLWithFormat(ctx, tableDef, snapshot, false, nil, true, false, *parserSQLModeFromContext(ctx), columnCollations, &tableDefault, true, invisibleIndexes...)
+	restoreMetadata := ctx.GetContext().Value(restoreTableMetadataKey{}) != nil
+	sqlMode := ""
+	if !restoreMetadata {
+		sqlMode = *parserSQLModeFromContext(ctx)
+	}
+	return constructCreateTableSQLWithFormat(ctx, tableDef, snapshot, false, nil, true, false, sqlMode, columnCollations, &tableDefault, true, restoreMetadata, true, invisibleIndexes...)
 }
 
 // ConstructCreateTableSQLForSchemaHash preserves the 4.2 persisted DUMP
 // fingerprint. This is hash input, not executable DDL: its legacy default
 // escaping must not change when SHOW CREATE becomes replayable (#31066).
 func ConstructCreateTableSQLForSchemaHash(tableDef *plan.TableDef) (string, error) {
-	sql, _, err := constructCreateTableSQLWithFormat(nil, tableDef, nil, false, nil, true, true, "", nil, nil, false)
+	sql, _, err := constructCreateTableSQLWithFormat(nil, tableDef, nil, false, nil, true, true, "", nil, nil, false, false, false)
 	return sql, err
 }
 
@@ -159,10 +164,13 @@ func constructCreateTableSQLWithFormat(
 	columnCollations map[string]string,
 	savedTableDefault *enumDDLDefault,
 	showCreate bool,
+	inheritGenerated bool,
+	parse bool,
 	invisibleIndexes ...string,
 ) (string, tree.Statement, error) {
 	var err error
 	var createStr string
+	var unrecoveredGenerated bool
 	var tableDefaultClause, redundantCollation string
 	if !legacySchemaHash && tableDef.TableType != catalog.SystemExternalRel {
 		catalogCollation := types.EnumCollationName(tableDef.DefaultCharset)
@@ -240,6 +248,11 @@ func constructCreateTableSQLWithFormat(
 		createStr = fmt.Sprintf("CREATE TABLE %s (", dbTblName)
 	}
 
+	catalogCtx := context.Background()
+	if ctx != nil {
+		catalogCtx = ctx.GetContext()
+	}
+	restoreSkeleton := inheritGenerated && catalogCtx.Value(restoreTableMetadataKey{}) != nil
 	rowCount := 0
 	var pkDefs []string
 	isClusterTable := util.TableIsClusterTable(tableDef.TableType)
@@ -318,12 +331,26 @@ func constructCreateTableSQLWithFormat(
 				buf.WriteString(" NOT NULL")
 			}
 			generatedSQL := col.GeneratedCol.OriginString
-			if noBackslashEscapes && strings.Contains(generatedSQL, "\\") {
+			verified := true
+			if restoreSkeleton {
+				generatedSQL = "NULL"
+			} else if !legacySchemaHash {
+				generatedSQL, verified = generatedColumnOrigin(catalogCtx, col, tableDef.Cols)
+				if inheritGenerated && !verified {
+					generatedSQL = "NULL"
+				} else {
+					unrecoveredGenerated = unrecoveredGenerated || !verified
+				}
+			}
+			if !legacySchemaHash && noBackslashEscapes && strings.Contains(generatedSQL, "\\") {
 				// Catalog origins use ordinary escaping; format the expression
 				// for the session parser without changing its stored AST.
-				generatedSQL, err = formatExprWithoutBackslashEscapes(generatedSQL, tree.WithQuoteIdentifier())
-				if err != nil {
-					return "", nil, err
+				stmt, spec, formatErr := parseGeneratedColumnOrigin(catalogCtx, generatedSQL, col.GeneratedCol.IsStored)
+				if formatErr == nil {
+					generatedSQL = formatReplayableGeneratedColumnExpr(extractGeneratedAttr(spec).Expr, tree.WithNoBackslashEscape())
+					stmt.Free()
+				} else if verified {
+					return "", nil, formatErr
 				}
 			}
 			buf.WriteString(" GENERATED ALWAYS AS (" + generatedSQL + ")")
@@ -1012,12 +1039,17 @@ func constructCreateTableSQLWithFormat(
 		}
 	}
 	var stmt tree.Statement
-	if ctx != nil {
+	if parse && ctx != nil {
 		rewriteStr := createStr
 		for _, pair := range rewritePairs {
 			rewriteStr = strings.Replace(rewriteStr, pair.display, pair.rewrite, 1)
 		}
 		stmt, err = parseRenderedSQL(rewriteStr)
+		if err != nil && unrecoveredGenerated {
+			// SHOW CREATE still reports the stored SQL for a legacy
+			// definition that cannot be verified for replay.
+			return createStr, nil, nil
+		}
 	}
 	return createStr, stmt, err
 }
