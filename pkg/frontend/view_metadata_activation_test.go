@@ -414,8 +414,10 @@ func TestActivationAdminRoleAndSystemTemplateValidation(t *testing.T) {
 	require.NoError(t, validatePersistedViewRowForDerivedMode(t.Context(), "mo_catalog", "mo_sessions", mustEncodeViewDataJSON(t, MoCatalogMoSessionsDDL, nil, nil)))
 	require.NoError(t, validatePersistedViewRowForDerivedMode(t.Context(), "system", "error_info", mustEncodeViewDataJSON(t, motrace.TrustedSystemViewDefinitions(t.Context())["error_info"], nil, nil)))
 	require.NoError(t, validatePersistedViewRowForDerivedMode(t.Context(), "system_metrics", "server_connections", mustEncodeViewDataJSON(t, mometric.TrustedMetricViewDefinitions(t.Context())["server_connections"], nil, nil)))
+	require.NoError(t, validatePersistedViewRowForDerivedMode(t.Context(), "system_metrics", "mo_log_message_count", mustEncodeViewDataJSON(t, mometric.TrustedMetricViewDefinitions(t.Context())["mo_log_message_count"], nil, nil)))
 	require.ErrorContains(t, validatePersistedViewRowForDerivedMode(t.Context(), "mo_catalog", "mo_sessions", mustEncodeViewDataJSON(t, "CREATE VIEW mo_catalog.mo_sessions AS SELECT 1", nil, nil)), "unsupported system view mo_catalog.mo_sessions template")
 	require.ErrorContains(t, validatePersistedViewRowForDerivedMode(t.Context(), "system_metrics", "server_connections", mustEncodeViewDataJSON(t, "CREATE VIEW IF NOT EXISTS system_metrics.server_connections AS SELECT 1", nil, nil)), "unsupported system view system_metrics.server_connections template")
+	require.ErrorContains(t, validatePersistedViewRowForDerivedMode(t.Context(), "system_metrics", "mo_log_message_count", mustEncodeViewDataJSON(t, "CREATE VIEW IF NOT EXISTS system_metrics.mo_log_message_count AS SELECT 1", nil, nil)), "unsupported system view system_metrics.mo_log_message_count template")
 	require.ErrorContains(t, validatePersistedViewRowForDerivedMode(t.Context(), "mo_catalog", "custom_view", mustEncodeViewDataJSON(t, "CREATE VIEW mo_catalog.custom_view AS SELECT 1", nil, nil)), "unsupported system view mo_catalog.custom_view template")
 	require.ErrorContains(t, validatePersistedViewRowForDerivedMode(t.Context(), "mo_catalog", "mo_sessions", "   "), "empty definition")
 

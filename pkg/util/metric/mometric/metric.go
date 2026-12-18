@@ -590,6 +590,9 @@ func TrustedMetricViewDefinitions(ctx context.Context) map[string]string {
 		for _, c := range metric.InitCollectors {
 			c.Describe(descChan)
 		}
+		for _, c := range metric.InternalCollectors {
+			c.Describe(descChan)
+		}
 		close(descChan)
 	}()
 

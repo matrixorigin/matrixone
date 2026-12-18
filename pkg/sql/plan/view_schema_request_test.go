@@ -2348,3 +2348,58 @@ func TestIcebergDMLSkipWriteTargetQueryRootAuthorization(t *testing.T) {
 		})
 	}
 }
+
+func TestPreparedSetVarWithViewSubqueryInDerivedPlanning(t *testing.T) {
+	f := newViewSchemaTestFixture(t)
+	f.addView(t, "root_v", "select n_name from nation")
+
+	var authorized []string
+	r := NewViewSchemaRequest(t.Context(), viewSchemaTestProvider(func(openCtx context.Context) (*ViewSchemaBinding, error) {
+		binding, err := f.provider(openCtx)
+		if err != nil {
+			return nil, err
+		}
+		origAuth := binding.Authorize
+		binding.Authorize = func(authCtx context.Context, database, name string, snapshot *Snapshot) error {
+			authorized = append(authorized, database+"."+name)
+			if origAuth != nil {
+				return origAuth(authCtx, database, name, snapshot)
+			}
+			return nil
+		}
+		return binding, nil
+	}))
+	defer r.Close()
+
+	for _, tc := range []struct {
+		name      string
+		sql       string
+		isPrepare bool
+	}{
+		{
+			name:      "prepare set var with view scalar subquery",
+			sql:       "prepare p from 'set @v = (select n_name from tpch.root_v limit 1)'",
+			isPrepare: false,
+		},
+		{
+			name:      "direct set var with view scalar subquery",
+			sql:       "set @v = (select n_name from tpch.root_v limit 1)",
+			isPrepare: false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			authorized = nil
+			stmt, err := mysql.ParseOne(t.Context(), tc.sql, 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+
+			p, err := r.BuildPlan(stmt, tc.isPrepare)
+			require.NoError(t, err)
+			require.NotNil(t, p)
+			require.NotEmpty(t, authorized)
+			for _, got := range authorized {
+				require.Equal(t, "tpch.root_v", got)
+			}
+		})
+	}
+}
