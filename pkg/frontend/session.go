@@ -40,6 +40,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
+	"github.com/matrixorigin/matrixone/pkg/container/bytejson"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
@@ -1359,6 +1360,15 @@ func (ses *Session) GetOutputCallback(execCtx *ExecCtx) func(*batch.Batch, *perf
 				}
 				result.types = make([]types.Type, len(vars))
 				for i, vec := range bat.Vecs {
+					// A SELECT row can contain engine values that cannot travel
+					// in the migration snapshot's interface field. Store their
+					// text like SET, keeping NULL and binary values untouched.
+					switch v := result.row[i].(type) {
+					case types.Date, types.MoYear, bytejson.ByteJson, types.Rowid, types.TS:
+						result.row[i] = fmt.Sprint(v)
+					case types.Blockid:
+						result.row[i] = v.String()
+					}
 					result.types[i] = userVariableResultType(result.row[i], vec, nil)
 				}
 				return nil

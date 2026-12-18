@@ -65,3 +65,4 @@ DROP TABLE t2;
 
 # Explicit charset conversion and MySQL's default binary charset.
 SELECT HEX(CHAR(65, 66 USING utf8mb4)) AS using_utf8mb4, HEX(CHAR(0xF09F8DB5 USING utf8mb4)) AS multibyte, HEX(CHAR(255 USING utf8mb4)) AS invalid_utf8, HEX(CHAR(ORD('') USING utf8mb4)) AS nul_byte, CHARSET(CHAR(65)) AS default_charset, CHARSET(CHAR(65 USING utf8mb4)) AS explicit_charset;
+SELECT CHARSET(CHAR(65 USING binary)) AS binary_charset, HEX(CHAR(255 USING binary)) AS binary_bytes;

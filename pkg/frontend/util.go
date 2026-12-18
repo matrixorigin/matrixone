@@ -1725,7 +1725,7 @@ func setMysqlColumnTypeInfo(ctx context.Context, typ types.Type, col *MysqlColum
 	}
 	setMysqlColumnTypeMetadata(col, typ)
 	setCharacter(col)
-	if typ.Oid == types.T_binary || typ.Oid == types.T_varbinary {
+	if typ.Oid.IsMySQLString() && typ.Charset == types.CharsetBinary {
 		col.SetCharset(charsetBinary)
 	}
 	return nil
@@ -2383,7 +2383,7 @@ func colDef2MysqlColumn(ctx context.Context, col *plan.ColDef) (*MysqlColumn, er
 	c.SetOrgTable(col.TblName)
 	c.SetAutoIncr(col.Typ.AutoIncr)
 	c.SetSchema(col.DbName)
-	typ := types.New(types.T(col.Typ.Id), col.Typ.Width, col.Typ.Scale)
+	typ := vector.ProtoTypeToType(col.Typ)
 	if err = setMysqlColumnTypeInfo(ctx, typ, c); err != nil {
 		return nil, err
 	}

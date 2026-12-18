@@ -4742,10 +4742,8 @@ func bindFuncExprImplByPlanExpr(ctx context.Context, name string, args []*Expr, 
 						return true
 					}
 
-					// A decimal peer such as 0.1 may round to the FLOAT column's
-					// stored value. Preserve the comparison's DOUBLE domain.
 					if colOid == types.T_float32 && otherOid.IsDecimal() {
-						return false
+						return exactFloat32DecimalBound(colType, otherExpr)
 					}
 					// For float types, check if conversion is safe
 					if (colOid == types.T_float32 || colOid == types.T_float64) &&
@@ -5616,6 +5614,46 @@ func (b *baseBinder) bindNumVal(astExpr *tree.NumVal, typ Type) (*Expr, error) {
 }
 
 func (b *baseBinder) GetContext() context.Context { return b.sysCtx }
+
+// The normal comparison promotes FLOAT to DOUBLE. Keep the column bare
+// only if casting the decimal bound to FLOAT preserves that same value.
+func exactFloat32DecimalBound(column types.Type, bound *Expr) bool {
+	if column.Width > 0 && column.Scale >= 0 {
+		// FLOAT(M,D) assignment also rounds to D places and checks M.
+		return false
+	}
+	target := makeTypeByPlan2Expr(bound)
+	// An explicit CAST(9.0 AS DECIMAL) wraps the literal's own cast.
+	// Look through it only when it cannot round or overflow.
+	if fn := bound.GetF(); fn != nil && fn.Func.GetObjName() == "cast" &&
+		len(fn.Args) == 2 && types.T(fn.Args[0].Typ.Id).IsDecimal() {
+		if !losslessIndexDecimalBound(fn.Args[0], target) {
+			return false
+		}
+		bound = fn.Args[0]
+	}
+	value, ok := decimalLiteralCoefficient(bound)
+	if !ok {
+		return false
+	}
+	// Match the execution casts: DECIMAL64/128 parse the formatted
+	// value, whereas DECIMAL256 converts the scaled coefficient directly.
+	var d float64
+	if target.Oid == types.T_decimal256 {
+		scaled, err := value.Scale(target.Scale - bound.Typ.Scale)
+		if err != nil {
+			return false
+		}
+		d = types.Decimal256ToFloat64(scaled, target.Scale)
+	} else {
+		var err error
+		d, err = strconv.ParseFloat(value.Format(bound.Typ.Scale), 64)
+		if err != nil {
+			return false
+		}
+	}
+	return float64(float32(d)) == d
+}
 
 // --- util functions ----
 
