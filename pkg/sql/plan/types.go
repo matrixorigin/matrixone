@@ -271,15 +271,17 @@ type BaseOptimizer struct {
 }
 
 type ViewData struct {
-	Stmt            string
-	DefaultDatabase string
-	SQLMode         *string `json:"sql_mode,omitempty"`
-	SecurityType    string  `json:"security_type,omitempty"`
+	Stmt                    string
+	DefaultDatabase         string
+	SQLMode                 *string `json:"sql_mode,omitempty"`
+	SecurityType            string  `json:"security_type,omitempty"`
+	RightJoinUsingStarOrder bool    `json:"right_join_using_star_order,omitempty"`
 }
 
 type QueryBuilder struct {
 	viewDependencySnapshot           *Snapshot
 	resolveRestoreViewSubscription   func(string) (*SubscriptionMeta, error)
+	legacyRightJoinUsingStar         bool
 	queryPublication                 *queryPublicationBinding
 	queryPublicationOutputs          map[int32][]*plan.QueryPublicationResultColumn
 	queryPublicationEnumOrdinals     map[[2]int32]*plan.QueryPublicationResultColumn

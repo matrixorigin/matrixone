@@ -15,8 +15,16 @@
 package plan
 
 import (
+	"context"
+	"encoding/json"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/stretchr/testify/require"
 )
 
@@ -93,4 +101,187 @@ func TestUnqualifiedStarJoinUsingOrder(t *testing.T) {
 			require.Equal(t, test.want, p.GetQuery().Headings)
 		})
 	}
+}
+
+type restoreViewOrderMockCompilerContext struct {
+	*MockCompilerContext
+	rootSQL                  string
+	legacyRightJoinUsingStar bool
+}
+
+func (c *restoreViewOrderMockCompilerContext) GetRootSql() string {
+	return c.rootSQL
+}
+
+func (c *restoreViewOrderMockCompilerContext) GetRestoreViewLegacyRightJoinUsingStar() bool {
+	return c.legacyRightJoinUsingStar
+}
+
+func TestRightJoinUsingViewUpgradeCompatibility(t *testing.T) {
+	newTables := func() *MockCompilerContext {
+		ctx := NewMockCompilerContext(true)
+		intTyp := plan.Type{Id: int32(types.T_int32), Width: 32}
+		ctx.objects["l"] = &ObjectRef{SchemaName: ctx.DefaultDatabase(), ObjName: "l"}
+		ctx.tables["l"] = &TableDef{
+			Name:      "l",
+			DbName:    ctx.DefaultDatabase(),
+			TableType: catalog.SystemOrdinaryRel,
+			Cols: []*ColDef{
+				{Name: "id", Typ: intTyp},
+				{Name: "left_value", Typ: intTyp},
+			},
+		}
+		ctx.objects["r"] = &ObjectRef{SchemaName: ctx.DefaultDatabase(), ObjName: "r"}
+		ctx.tables["r"] = &TableDef{
+			Name:      "r",
+			DbName:    ctx.DefaultDatabase(),
+			TableType: catalog.SystemOrdinaryRel,
+			Cols: []*ColDef{
+				{Name: "id", Typ: intTyp},
+				{Name: "right_value", Typ: intTyp},
+			},
+		}
+		return ctx
+	}
+
+	addView := func(ctx *MockCompilerContext, name string, data ViewData, colNames []string) {
+		t.Helper()
+		raw, err := json.Marshal(data)
+		require.NoError(t, err)
+		intTyp := plan.Type{Id: int32(types.T_int32), Width: 32}
+		cols := make([]*ColDef, len(colNames))
+		for i, col := range colNames {
+			cols[i] = &ColDef{Name: col, Typ: intTyp}
+		}
+		ctx.objects[name] = &ObjectRef{SchemaName: ctx.DefaultDatabase(), ObjName: name}
+		ctx.tables[name] = &TableDef{
+			Name:      name,
+			DbName:    ctx.DefaultDatabase(),
+			TableType: catalog.SystemViewRel,
+			Cols:      cols,
+			ViewSql:   &plan.ViewDef{View: string(raw)},
+		}
+	}
+
+	buildSelect := func(t *testing.T, ctx CompilerContext, sql string) *Query {
+		t.Helper()
+		stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, sql, 1)
+		require.NoError(t, err)
+		defer stmt.Free()
+		p, err := BuildPlan(ctx, stmt, false)
+		require.NoError(t, err)
+		return p.GetQuery()
+	}
+
+	resolveProjectedSources := func(t *testing.T, q *Query) []string {
+		t.Helper()
+		var trace func(nodeID int32, expr *Expr) string
+		trace = func(nodeID int32, expr *Expr) string {
+			col := expr.GetCol()
+			if col == nil {
+				return ""
+			}
+			node := q.Nodes[nodeID]
+			if node.NodeType == plan.Node_TABLE_SCAN && node.TableDef != nil {
+				return node.TableDef.Name + "." + node.TableDef.Cols[col.ColPos].Name
+			}
+			if len(node.Children) == 0 {
+				return col.Name
+			}
+			childID := node.Children[col.RelPos]
+			child := q.Nodes[childID]
+			if child.NodeType == plan.Node_TABLE_SCAN && child.TableDef != nil {
+				return child.TableDef.Name + "." + child.TableDef.Cols[col.ColPos].Name
+			}
+			if len(child.ProjectList) > int(col.ColPos) {
+				return trace(childID, child.ProjectList[col.ColPos])
+			}
+			return trace(childID, expr)
+		}
+		rootID := q.Steps[len(q.Steps)-1]
+		root := q.Nodes[rootID]
+		names := make([]string, len(root.ProjectList))
+		for i, expr := range root.ProjectList {
+			names[i] = trace(rootID, expr)
+		}
+		return names
+	}
+
+	t.Run("legacy aliased view preserves released ordinal mapping", func(t *testing.T) {
+		ctx := newTables()
+		addView(ctx, "v_legacy", ViewData{
+			Stmt:            "create view v_legacy (id, left_value, right_value) as select * from l right join r using (id)",
+			DefaultDatabase: ctx.DefaultDatabase(),
+			SecurityType:    "DEFINER",
+		}, []string{"id", "left_value", "right_value"})
+
+		q := buildSelect(t, ctx, "select left_value, right_value from v_legacy")
+		require.Equal(t, []string{"left_value", "right_value"}, q.Headings)
+		require.Equal(t, []string{"l.left_value", "r.right_value"}, resolveProjectedSources(t, q))
+	})
+
+	t.Run("fresh view creation stamps flag and uses MySQL 8.0 order", func(t *testing.T) {
+		const createSQL = "create view v_fresh (id, right_value, left_value) as select * from l right join r using (id)"
+		ctx := &restoreViewOrderMockCompilerContext{
+			MockCompilerContext: newTables(),
+			rootSQL:             createSQL,
+		}
+		stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, createSQL, 1)
+		require.NoError(t, err)
+		defer stmt.Free()
+
+		p, err := BuildPlan(ctx, stmt, false)
+		require.NoError(t, err)
+		def := p.GetDdl().GetCreateView().GetTableDef()
+		var data ViewData
+		require.NoError(t, json.Unmarshal([]byte(def.GetViewSql().GetView()), &data))
+		require.True(t, data.RightJoinUsingStarOrder)
+
+		def.DbName = ctx.DefaultDatabase()
+		def.TableType = catalog.SystemViewRel
+		ctx.objects["v_fresh"] = &ObjectRef{SchemaName: ctx.DefaultDatabase(), ObjName: "v_fresh"}
+		ctx.tables["v_fresh"] = def
+
+		q := buildSelect(t, ctx, "select right_value, left_value from v_fresh")
+		require.Equal(t, []string{"right_value", "left_value"}, q.Headings)
+		require.Equal(t, []string{"r.right_value", "l.left_value"}, resolveProjectedSources(t, q))
+	})
+
+	t.Run("restore of legacy view keeps legacy order and omits flag", func(t *testing.T) {
+		const createSQL = "create view v_restored as select * from l right join r using (id)"
+		ctx := &restoreViewOrderMockCompilerContext{
+			MockCompilerContext:      newTables(),
+			rootSQL:                  createSQL,
+			legacyRightJoinUsingStar: true,
+		}
+		stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, createSQL, 1)
+		require.NoError(t, err)
+		defer stmt.Free()
+
+		p, err := BuildPlan(ctx, stmt, false)
+		require.NoError(t, err)
+		def := p.GetDdl().GetCreateView().GetTableDef()
+		require.Equal(t, []string{"id", "left_value", "right_value"}, []string{def.Cols[0].Name, def.Cols[1].Name, def.Cols[2].Name})
+		require.NotContains(t, def.GetViewSql().GetView(), "right_join_using_star_order")
+
+		var data ViewData
+		require.NoError(t, json.Unmarshal([]byte(def.GetViewSql().GetView()), &data))
+		require.False(t, data.RightJoinUsingStarOrder)
+
+		// Also check dependency collection honors the restore legacy flag cleanly.
+		_, err = CollectRestoreViewDependencies(ctx, stmt.(*tree.CreateView), nil, nil)
+		require.NoError(t, err)
+	})
+
+	t.Run("outer fresh right join using over legacy view does not leak legacy order", func(t *testing.T) {
+		ctx := newTables()
+		addView(ctx, "v_legacy", ViewData{
+			Stmt:            "create view v_legacy (id, left_value, right_value) as select * from l right join r using (id)",
+			DefaultDatabase: ctx.DefaultDatabase(),
+			SecurityType:    "DEFINER",
+		}, []string{"id", "left_value", "right_value"})
+
+		q := buildSelect(t, ctx, "select * from v_legacy right join (select 1 as id, 30 as extra_value) x using (id)")
+		require.Equal(t, []string{"id", "extra_value", "left_value", "right_value"}, q.Headings)
+	})
 }
