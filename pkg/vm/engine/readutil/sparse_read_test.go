@@ -402,11 +402,37 @@ func TestSparseProjectionRequiresPhysicalOutputAfterReset(t *testing.T) {
 	require.Empty(t, mixin.filterState.colTypes)
 }
 
-func TestSparseProjectionRejectsVectorFilter(t *testing.T) {
-	r := &reader{withFilterMixin: withFilterMixin{tableDef: sparseReadTableDef(1024)}}
-	WithBlockFilter(objectio.BlockReadFilter{Valid: true}, 2, types.T_array_float32.ToType())(r)
-	r.tryUpdateColumns([]string{"payload"})
-	require.Nil(t, r.columns.sparseProjection)
+func TestSparseProjectionVectorFamilies(t *testing.T) {
+	for _, tc := range []struct {
+		oid      types.T
+		minWidth int32 // First dimension whose encoded cell occupies 4 KiB.
+	}{
+		{types.T_array_float32, 1024}, {types.T_array_float64, 512},
+		{types.T_array_bf16, 2048}, {types.T_array_float16, 2048},
+		{types.T_array_int8, 4096}, {types.T_array_uint8, 4096},
+		// Block-scaled cells include a header and one scale per block.
+		{types.T_array_float8, 3960}, {types.T_array_float4, 7259},
+	} {
+		t.Run(tc.oid.String(), func(t *testing.T) {
+			def := sparseReadTableDef(tc.minWidth - 1)
+			def.Cols[1].Typ.Id = int32(tc.oid)
+			r := &reader{withFilterMixin: withFilterMixin{tableDef: def}}
+			r.tryUpdateColumns([]string{"payload"})
+			require.Nil(t, r.columns.sparseProjection)
+			r.reset()
+			def.Cols[1].Typ.Width = tc.minWidth
+			r.tryUpdateColumns([]string{"payload"})
+			require.NotNil(t, r.columns.sparseProjection)
+			require.Equal(t, tc.oid, r.columns.sparseProjection.OmittedVectors[2])
+			r.reset()
+			r.tryUpdateColumns([]string{"id", "embedding"})
+			require.Nil(t, r.columns.sparseProjection)
+			r.reset()
+			WithBlockFilter(objectio.BlockReadFilter{Valid: true}, 2, tc.oid.ToType())(r)
+			r.tryUpdateColumns([]string{"payload"})
+			require.Nil(t, r.columns.sparseProjection)
+		})
+	}
 }
 
 func TestSparseProjectionCountsOnlyActiveFilterColumns(t *testing.T) {

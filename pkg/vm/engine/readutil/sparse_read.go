@@ -30,19 +30,11 @@ func (mixin *withFilterMixin) bindSparseProjection() *objectio.SparseDataProject
 	var omitted map[uint16]types.T
 	for _, col := range mixin.tableDef.Cols {
 		typ := types.T(col.Typ.Id)
-		if col.Hidden || col.Seqnum >= objectio.SEQNUM_UPPER {
+		if col.Hidden || col.Seqnum >= objectio.SEQNUM_UPPER || !typ.IsArray() {
 			continue
 		}
-		var elementBytes int64
-		switch typ {
-		case types.T_array_float32:
-			elementBytes = 4
-		case types.T_array_float64:
-			elementBytes = 8
-		default:
-			continue
-		}
-		if int64(col.Typ.Width)*elementBytes < 4<<10 {
+		cell := types.Type{Oid: typ, Width: col.Typ.Width}
+		if cell.ArrayCellBytes() < 4<<10 {
 			continue
 		}
 		if omitted == nil {
@@ -60,7 +52,7 @@ func (mixin *withFilterMixin) bindSparseProjection() *objectio.SparseDataProject
 			continue
 		}
 		typ := mixin.columns.colTypes[i].Oid
-		if seq >= objectio.SEQNUM_UPPER || typ.IsArrayRelate() {
+		if seq >= objectio.SEQNUM_UPPER || typ.IsArray() {
 			return nil
 		}
 		projected[seq] = typ
@@ -76,7 +68,7 @@ func (mixin *withFilterMixin) bindSparseProjection() *objectio.SparseDataProject
 		}
 		for i, seq := range filter.seqnums {
 			typ := filter.colTypes[i].Oid
-			if seq >= objectio.SEQNUM_UPPER || typ.IsArrayRelate() {
+			if seq >= objectio.SEQNUM_UPPER || typ.IsArray() {
 				return nil
 			}
 			projected[seq] = typ
