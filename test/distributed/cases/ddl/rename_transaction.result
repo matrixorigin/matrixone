@@ -1,0 +1,11 @@
+drop database if exists rename_transaction;
+create database rename_transaction;
+use rename_transaction;
+create table `old\`(id int);
+insert into `old\` values(7);
+rename table `old\` to `new\`;
+select id from `new\`;
+id
+7
+drop table `new\`;
+drop database rename_transaction;
