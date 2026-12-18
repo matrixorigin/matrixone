@@ -1309,8 +1309,15 @@ func (f *prefetchObjects) holdingLocked(p *cacheFill) *cacheFill {
 		if o == p || o.index != p.index || !o.live() {
 			continue
 		}
-		if joinsLocked(o, p.index, p.start, p.end, !p.skipCache || p.joinsCaching) ||
-			o.start <= p.start && p.end <= o.end && !o.skipCache && o.hasBytes(p.start, p.end) {
+		// A whole download can learn its end before the shared size hint is
+		// published. For an unsized whole request, that end covers the object.
+		// Never infer EOF from a range, a write, or a queued request.
+		end := p.end
+		if p.whole && end == math.MaxInt64 && o.whole && o.running && !o.content {
+			end = o.end
+		}
+		if joinsLocked(o, p.index, p.start, end, !p.skipCache || p.joinsCaching) ||
+			o.start <= p.start && end <= o.end && !o.skipCache && o.hasBytes(p.start, end) {
 			return o
 		}
 	}

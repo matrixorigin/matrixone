@@ -4270,3 +4270,42 @@ func TestS3FSLongObjectNameBoundary(t *testing.T) {
 		})
 	}
 }
+
+// The first download knows its end before it publishes the shared size.
+// Keep its tail in flight and remove the size hint to recreate that view
+// for PrefetchFile without a scheduling hook in the download path.
+func TestFirstPartUnsizedPrefetchReusesWholeDownload(t *testing.T) {
+	const size = 300 << 10
+	storage := &firstPartStorage{rest: make(chan struct{})}
+	fs, data := newFirstPartFS(t, size, storage)
+	release := sync.OnceFunc(func() { close(storage.rest) })
+	defer release()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	got, err := readOf(ctx, fs, 10, 16)
+	require.NoError(t, err)
+	require.Equal(t, data[10:26], got)
+	require.Eventually(t, func() bool { return storage.restStarted(firstPartLen) }, 5*time.Second, time.Millisecond)
+	d := fs.diskCache
+	d.prefetched.forget(d.objectKey("object"))
+	err = fs.PrefetchFile(ctx, "object")
+	release()
+	settled(t, fs)
+	require.NoError(t, err, "requests: %+v", storage.requests())
+	d.Flush(ctx)
+	reqs := storage.requests()
+	slices.SortFunc(reqs, func(a, b firstPartRequest) int { return int(a.start - b.start) })
+	var pos int64
+	for _, r := range reqs {
+		require.Equal(t, pos, r.start, "requests: %+v", reqs)
+		pos = r.end
+		if pos == -1 {
+			pos = size
+		}
+	}
+	require.EqualValues(t, size, pos)
+	got, err = readOf(ctx, fs, 0, size)
+	require.NoError(t, err)
+	require.Equal(t, data, got)
+	require.Len(t, storage.requests(), len(reqs), "read must be served from disk cache")
+}
