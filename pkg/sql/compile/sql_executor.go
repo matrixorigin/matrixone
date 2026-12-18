@@ -76,6 +76,28 @@ func newInternalStatementContext(parent context.Context) context.Context {
 		statistic.NewStatsInfo())
 }
 
+// attachInheritedSchema pairs the reconstructed AST with the catalog's bindings.
+func attachInheritedSchema(ctx context.Context, stmts []tree.Statement, opts executor.StatementOption) error {
+	tableDefault := opts.InheritedTableDefault()
+	domains, defaults := opts.InheritedEnumSetTypes(), opts.InheritedDefaults()
+	checks, generated := opts.InheritedChecks(), opts.InheritedGenerated()
+	if tableDefault != nil || len(domains) > 0 || len(defaults) > 0 || len(checks) > 0 || len(generated) > 0 {
+		if len(stmts) != 1 {
+			return moerr.NewInternalError(ctx, "inherited schema definitions require one CREATE TABLE")
+		}
+		create, ok := stmts[0].(*tree.CreateTable)
+		if !ok {
+			return moerr.NewInternalError(ctx, "inherited schema definitions require CREATE TABLE")
+		}
+		create.InheritedTableDefault = tableDefault
+		create.InheritedEnumSetTypes = domains
+		create.InheritedDefaults = defaults
+		create.InheritedChecks = checks
+		create.InheritedGenerated = generated
+	}
+	return nil
+}
+
 func markIndexBackfillSource(ctx context.Context, stmts []tree.Statement, tableID uint64) error {
 	if tableID == 0 {
 		return nil
@@ -404,19 +426,8 @@ func (exec *txnExecutor) Exec(
 		return executor.Result{}, err
 	}
 
-	domains, defaults := statementOption.InheritedEnumSetTypes(), statementOption.InheritedDefaults()
-	generated := statementOption.InheritedGenerated()
-	if len(domains) > 0 || len(defaults) > 0 || len(generated) > 0 {
-		if len(stmts) != 1 {
-			return executor.Result{}, moerr.NewInternalError(exec.ctx, "inherited column definitions require one CREATE TABLE")
-		}
-		create, ok := stmts[0].(*tree.CreateTable)
-		if !ok {
-			return executor.Result{}, moerr.NewInternalError(exec.ctx, "inherited column definitions require CREATE TABLE")
-		}
-		create.InheritedEnumSetTypes = domains
-		create.InheritedDefaults = defaults
-		create.InheritedGenerated = generated
+	if err := attachInheritedSchema(exec.ctx, stmts, statementOption); err != nil {
+		return executor.Result{}, err
 	}
 	if check := statementOption.GeneratedDecimalCheck(); check != nil {
 		if err := attachGeneratedDecimalCheck(exec.ctx, stmts, check); err != nil {

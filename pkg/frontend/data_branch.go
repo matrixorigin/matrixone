@@ -179,6 +179,9 @@ func canonicalizeDataBranchGeneratedExpr(
 			return false
 		}
 		item.Col = &plan.ColRef{Name: name}
+		// ALTER COPY can inherit the input's catalog table name in the
+		// bound type. The resolved column above supplies its logical identity.
+		expr.Typ.Table = ""
 	case *plan.Expr_Lit:
 		return canonicalizeDataBranchGeneratedExpr(item.Lit.Src, resolveColumn)
 	case *plan.Expr_F:
