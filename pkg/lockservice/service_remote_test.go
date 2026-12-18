@@ -1805,6 +1805,24 @@ func TestGetLockWithBindTimeout(t *testing.T) {
 	)
 }
 
+// Observe the actual owner reply before the generic error path can turn
+// an unrelated transport or server failure into a successful bind refresh.
+type bindNotFoundObserver struct {
+	Client
+	txnID     []byte
+	serviceID string
+	replies   []error
+}
+
+func (c *bindNotFoundObserver) Send(ctx context.Context, req *pb.Request) (*pb.Response, error) {
+	observe := req.Method == pb.Method_Lock && req.LockTable.ServiceID == c.serviceID && bytes.Equal(req.Lock.TxnID, c.txnID)
+	resp, err := c.Client.Send(ctx, req)
+	if observe {
+		c.replies = append(c.replies, err)
+	}
+	return resp, err
+}
+
 func TestLockWithBindNotFound(t *testing.T) {
 	runBindChangedTests(
 		t,
@@ -1814,6 +1832,10 @@ func TestLockWithBindNotFound(t *testing.T) {
 			alloc *lockTableAllocator,
 			l1, l2, l3 *service,
 			table uint64) {
+
+			txnID3 := []byte("txn3")
+			observer := &bindNotFoundObserver{Client: l2.remote.client, txnID: txnID3, serviceID: l3.serviceID}
+			l2.remote.client = observer
 
 			// change l2's bind to s3, no bind in s3
 			l2.handleBindChanged(pb.LockTable{
@@ -1836,8 +1858,9 @@ func TestLockWithBindNotFound(t *testing.T) {
 			// Only a fresh transaction reaches s3 and refreshes from the allocator.
 			// Use the fixture deadline for real RPCs. TestRemoteBindNotFoundDeadline
 			// checks the 200ms boundary independently of scheduling and dial time.
-			txnID3 := []byte("txn3")
 			_, err = l2.Lock(ctx, table, rows, txnID3, opts)
+			require.Len(t, observer.replies, 1)
+			require.True(t, moerr.IsMoErrCode(observer.replies[0], moerr.ErrLockTableNotFound), "s3 reply: %v", observer.replies[0])
 			require.True(t, moerr.IsMoErrCode(err, moerr.ErrLockTableBindChanged), "%v", err)
 
 			checkBind(
