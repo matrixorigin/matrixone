@@ -40,6 +40,9 @@ type IOMergeKey struct {
 	// the artifact they intend to reuse.
 	FullObject bool
 	CacheFill  bool
+	// Ranges published as individual memory-cache entries must agree on
+	// every missing extent and representation, not just the outer bounds.
+	rangeLayout string
 }
 
 func NewIOMerger() *IOMerger {
