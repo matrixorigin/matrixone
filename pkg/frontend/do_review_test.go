@@ -16,6 +16,7 @@ package frontend
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"encoding/gob"
 	"testing"
@@ -26,6 +27,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
 	"github.com/matrixorigin/matrixone/pkg/config"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	mock_frontend "github.com/matrixorigin/matrixone/pkg/frontend/test"
@@ -44,6 +46,11 @@ import (
 )
 
 func newScalarSQLTestSession(t *testing.T, connID uint32) (*Session, *testConn) {
+	t.Helper()
+	return newScalarSQLTestSessionWithCommit(t, connID, func(context.Context) error { return nil })
+}
+
+func newScalarSQLTestSessionWithCommit(t *testing.T, connID uint32, commit func(context.Context) error) (*Session, *testConn) {
 	t.Helper()
 	ctrl := gomock.NewController(t)
 	eng := mock_frontend.NewMockEngine(ctrl)
@@ -76,7 +83,7 @@ func newScalarSQLTestSession(t *testing.T, connID uint32) (*Session, *testConn) 
 	op.EXPECT().GetWaitActiveCost().Return(time.Duration(0)).AnyTimes()
 	op.EXPECT().SetFootPrints(gomock.Any(), gomock.Any()).AnyTimes()
 	op.EXPECT().Status().Return(txn.TxnStatus_Active).AnyTimes()
-	op.EXPECT().Commit(gomock.Any()).Return(nil).AnyTimes()
+	op.EXPECT().Commit(gomock.Any()).DoAndReturn(commit).AnyTimes()
 	op.EXPECT().Rollback(gomock.Any()).Return(nil).AnyTimes()
 	txnClient := mock_frontend.NewMockTxnClient(ctrl)
 	txnClient.EXPECT().New(gomock.Any(), gomock.Any(), gomock.Any()).Return(op, nil).AnyTimes()
@@ -140,6 +147,160 @@ func requireScalarText(t *testing.T, packets [][]byte, want string) {
 	t.Helper()
 	require.Len(t, packets, 5, "a one-column result contains one text row")
 	require.Equal(t, append([]byte{byte(len(want))}, want...), packets[3])
+}
+
+func runStagedSet(t *testing.T, ses *Session, wire *testConn, protocol, sql string) error {
+	t.Helper()
+	switch protocol {
+	case "sql_prepare":
+		scalarSQL(t, ses, wire, "prepare staged from "+sqlquote.String(sql))
+		sql = "execute staged"
+	case "binary_prepare":
+		prepared, err := scalarSQLRequest(t, ses, wire, COM_STMT_PREPARE, []byte(sql))
+		require.NoError(t, err)
+		require.NotEmpty(t, prepared)
+		require.GreaterOrEqual(t, len(prepared[0]), 5)
+		payload := append(bytes.Clone(prepared[0][1:5]), 0, 1, 0, 0, 0)
+		_, err = scalarSQLRequest(t, ses, wire, COM_STMT_EXECUTE, payload)
+		return err
+	}
+	_, err := scalarSQLRequest(t, ses, wire, COM_QUERY, []byte(sql))
+	return err
+}
+
+func TestStagedSetReadsEarlierAssignments(t *testing.T) {
+	for _, protocol := range []string{"text", "sql_prepare", "binary_prepare"} {
+		t.Run(protocol, func(t *testing.T) {
+			ses, wire := newScalarSQLTestSession(t, 40)
+			scalarSQL(t, ses, wire, "set @a = 5, session lock_wait_timeout = 17")
+			// Read the newly staged values in order, including a duplicate
+			// target and the case-insensitive spelling of a user variable.
+			require.NoError(t, runStagedSet(t, ses, wire, protocol,
+				"set @a = 1, @b = @A, session lock_wait_timeout = 18, session lock_wait_timeout = cast(@@lock_wait_timeout as signed) + cast(@b as signed)"))
+			requireScalarText(t, scalarSQL(t, ses, wire, "select @a = 1 and @b = 1 and @@lock_wait_timeout = 19"), "1")
+			require.Error(t, runStagedSet(t, ses, wire, protocol,
+				"set @a = 99, session lock_wait_timeout = 20, @b = cast('invalid_json' as json)"))
+			requireScalarText(t, scalarSQL(t, ses, wire, "select @a = 1 and @b = 1 and @@lock_wait_timeout = 19"), "1")
+		})
+	}
+}
+
+func TestPreparedSetReadsStagedParameterValue(t *testing.T) {
+	ses, wire := newScalarSQLTestSession(t, 47)
+	const sql = "set @a = ?, @b = @a + ?"
+	scalarSQL(t, ses, wire, "set @a = 'old', @p = 19, @q = 2")
+	scalarSQL(t, ses, wire, "prepare staged from "+sqlquote.String(sql))
+	scalarSQL(t, ses, wire, "execute staged using @p, @q")
+	requireScalarText(t, scalarSQL(t, ses, wire, "select @a = 19 and @b = 21"), "1")
+
+	prepared, err := scalarSQLRequest(t, ses, wire, COM_STMT_PREPARE, []byte(sql))
+	require.NoError(t, err)
+	require.NotEmpty(t, prepared)
+	require.GreaterOrEqual(t, len(prepared[0]), 5)
+	payload := append(bytes.Clone(prepared[0][1:5]), 0, 1, 0, 0, 0, 0, 1)
+	payload = append(payload, byte(defines.MYSQL_TYPE_LONG), 0, byte(defines.MYSQL_TYPE_LONG), 0)
+	payload = binary.LittleEndian.AppendUint32(payload, 25)
+	payload = binary.LittleEndian.AppendUint32(payload, 3)
+	_, err = scalarSQLRequest(t, ses, wire, COM_STMT_EXECUTE, payload)
+	require.NoError(t, err)
+	requireScalarText(t, scalarSQL(t, ses, wire, "select @a = 25 and @b = 28"), "1")
+}
+
+func TestStagedSetTimeZone(t *testing.T) {
+	for _, protocol := range []string{"text", "sql_prepare", "binary_prepare"} {
+		t.Run(protocol, func(t *testing.T) {
+			ses, wire := newScalarSQLTestSession(t, 44)
+			scalarSQL(t, ses, wire, "set session time_zone = '+00:00', @h = 'old'")
+			const sql = "set session time_zone = '+02:00', @h = from_unixtime(3600, '%H')"
+			require.Error(t, runStagedSet(t, ses, wire, protocol, sql+", @invalid = cast('invalid_json' as json)"))
+			_, offset := time.Unix(3600, 0).In(ses.GetTimeZone()).Zone()
+			require.Zero(t, offset)
+			_, offset = time.Unix(3600, 0).In(ses.GetProc().Base.SessionInfo.TimeZone).Zone()
+			require.Zero(t, offset)
+			requireScalarText(t, scalarSQL(t, ses, wire, "select concat(@h, '/', @@time_zone, '/', from_unixtime(3600, '%H'))"), "old/+00:00/01")
+
+			require.NoError(t, runStagedSet(t, ses, wire, protocol, sql))
+			requireScalarText(t, scalarSQL(t, ses, wire, "select concat(@h, '/', @@time_zone, '/', from_unixtime(3600, '%H'))"), "03/+02:00/03")
+		})
+	}
+}
+
+func TestStagedSetSQLMode(t *testing.T) {
+	for _, protocol := range []string{"text", "sql_prepare", "binary_prepare"} {
+		t.Run(protocol, func(t *testing.T) {
+			ses, wire := newScalarSQLTestSession(t, 45)
+			scalarSQL(t, ses, wire, "set session sql_mode = '', @one = 1")
+			const sql = "set session sql_mode = 'ANSI,NO_UNSIGNED_SUBTRACTION', @n = cast(@one as unsigned) - 2"
+			require.Error(t, runStagedSet(t, ses, wire, protocol, sql+", @invalid = cast('invalid_json' as json)"))
+			require.Empty(t, sessionSQLMode(ses))
+			require.NoError(t, runStagedSet(t, ses, wire, protocol, sql))
+			requireScalarText(t, scalarSQL(t, ses, wire, "select concat(@n, '/', @@sql_mode)"), "-1/ANSI,NO_UNSIGNED_SUBTRACTION")
+		})
+	}
+}
+
+func TestStagedSetAutocommitAndGlobal(t *testing.T) {
+	for _, protocol := range []string{"text", "sql_prepare", "binary_prepare"} {
+		t.Run(protocol, func(t *testing.T) {
+			commits := 0
+			var commitErr error
+			ses, wire := newScalarSQLTestSessionWithCommit(t, 46, func(context.Context) error {
+				commits++
+				return commitErr
+			})
+			ses.SetTenantInfo(getDefaultAccount())
+			params := getPu(ses.GetService()).SV
+			previousSkip := params.SkipCheckPrivilege
+			params.SkipCheckPrivilege = true
+			t.Cleanup(func() { params.SkipCheckPrivilege = previousSkip })
+			bh := stubGlobalSysVarPersistence(t, sysVarSet{"lock_wait_timeout", int64(19)})
+			stubEmptyRoleRuleRows(bh, ses.GetTenantInfo())
+			ses.gSysVars.Set("lock_wait_timeout", int64(17))
+			const sql = "set session autocommit = 1, global lock_wait_timeout = 19"
+			catalogWrite := getSqlForInsertSysVarWithAccount(sysAccountID, sysAccountName, "lock_wait_timeout", "19")
+			checkAutocommit := func(want int8) {
+				t.Helper()
+				val, err := ses.GetSessionSysVar("autocommit")
+				require.NoError(t, err)
+				require.Equal(t, want, val)
+			}
+			openTxn := func() {
+				t.Helper()
+				scalarSQL(t, ses, wire, "set autocommit = 0")
+				requireScalarText(t, scalarSQL(t, ses, wire, "select 1"), "1")
+				require.True(t, ses.GetTxnHandler().InActiveTxn())
+			}
+			openTxn()
+			before := commits
+			require.Error(t, runStagedSet(t, ses, wire, protocol, sql+", session time_zone = '+25:00'"))
+			require.Equal(t, before, commits)
+			require.True(t, ses.GetTxnHandler().InActiveTxn())
+			require.NotContains(t, bh.executedSQLs, catalogWrite)
+			require.Equal(t, int64(17), ses.gSysVars.Get("lock_wait_timeout"))
+			checkAutocommit(0)
+
+			injected := moerr.NewTxnWriteConflict(t.Context(), "implicit commit")
+			commitErr = injected
+			err := runStagedSet(t, ses, wire, protocol, sql)
+			commitErr = nil
+			require.ErrorIs(t, err, injected)
+			require.Equal(t, before+1, commits)
+			require.Equal(t, int64(17), ses.gSysVars.Get("lock_wait_timeout"))
+			require.GreaterOrEqual(t, len(bh.executedSQLs), 2)
+			require.Equal(t, []string{catalogWrite, "rollback;"}, bh.executedSQLs[len(bh.executedSQLs)-2:])
+			checkAutocommit(0)
+
+			openTxn()
+			before = commits
+			require.NoError(t, runStagedSet(t, ses, wire, protocol, sql))
+			require.Equal(t, before+1, commits)
+			require.False(t, ses.GetTxnHandler().InActiveTxn())
+			require.GreaterOrEqual(t, len(bh.executedSQLs), 2)
+			require.Equal(t, []string{catalogWrite, "commit;"}, bh.executedSQLs[len(bh.executedSQLs)-2:])
+			checkAutocommit(1)
+			require.Equal(t, int64(19), ses.gSysVars.Get("lock_wait_timeout"))
+		})
+	}
 }
 
 func TestPreparedDoKeepsBothProtocolBindings(t *testing.T) {
