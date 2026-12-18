@@ -34,6 +34,7 @@ import (
 )
 
 func TestDynamicBootstrapRecoversLostRepliesWithTwoRaftVoters(t *testing.T) {
+	acquireRecoveryCluster(t)
 	const shard = 77
 	ctx, cancel := context.WithTimeout(t.Context(), 35*time.Second)
 	defer cancel()
@@ -44,7 +45,7 @@ func TestDynamicBootstrapRecoversLostRepliesWithTwoRaftVoters(t *testing.T) {
 		configs[i] = getServiceTestConfig()
 		// Disk-backed Raft needs room for race-runner scheduling delays
 		// when both surviving voters are required for quorum.
-		configs[i].RTTMillisecond = 100
+		configs[i].RTTMillisecond = recoveryRTTMillis
 		configs[i].DataDir = t.TempDir()
 		configs[i].SnapshotExportDir = filepath.Join(configs[i].DataDir, "export")
 		configs[i].FS = vfs.Default
@@ -152,7 +153,7 @@ func TestDynamicBootstrapRecoversLostRepliesWithTwoRaftVoters(t *testing.T) {
 		entry := getTestUserEntry()
 		entry[len(entry)-1] = byte(i + 1)
 		var lsn uint64
-		waitForRecovery(t, ctx, "write and peer read through the surviving cohort", 9*time.Second, time.Second, func(attempt context.Context) bool {
+		waitForRecovery(t, ctx, "write and peer read through the surviving cohort", 9*time.Second, raftAttemptTimeout, func(attempt context.Context) bool {
 			if lsn == 0 {
 				var err error
 				lsn, err = writer.store.append(attempt, shard, entry)
