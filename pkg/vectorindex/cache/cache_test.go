@@ -14,6 +14,8 @@
 package cache
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -34,6 +36,232 @@ import (
 type MockSearch struct {
 	Idxcfg vectorindex.IndexConfig
 	Tblcfg vectorindex.IndexTableConfig
+}
+
+type emptyGenerationSearch struct {
+	recoveryAlgo
+	loadErr, searchErr           error
+	searchEntered, searchRelease chan struct{}
+}
+
+func (*emptyGenerationSearch) EmptyGeneration() bool { return true }
+
+func (m *emptyGenerationSearch) Load(proc *sqlexec.SqlProcess) error {
+	if err := m.recoveryAlgo.Load(proc); err != nil {
+		return err
+	}
+	return m.loadErr
+}
+
+func (m *emptyGenerationSearch) Search(*sqlexec.SqlProcess, any, vectorindex.RuntimeConfig) (any, []float64, error) {
+	return nil, nil, m.search()
+}
+
+func (m *emptyGenerationSearch) SearchInto(*sqlexec.SqlProcess, any, vectorindex.RuntimeConfig, *vectorindex.SearchOutput) error {
+	return m.search()
+}
+
+func (m *emptyGenerationSearch) search() error {
+	if m.searchEntered != nil {
+		close(m.searchEntered)
+		<-m.searchRelease
+	}
+	return m.searchErr
+}
+
+func TestEmptyGenerationRetiresOnLoadCancellationOrSearchError(t *testing.T) {
+	searchErr := errors.New("search failed after load")
+	for _, into := range []bool{false, true} {
+		for _, tc := range []struct {
+			name   string
+			cancel bool
+			load   error
+			search error
+			want   error
+		}{
+			{name: "loaded", cancel: true, want: context.Canceled},
+			{name: "load failed", cancel: true, load: context.Canceled, want: context.Canceled},
+			{name: "search failed", search: searchErr, want: searchErr},
+		} {
+			t.Run(map[bool]string{false: "Search", true: "SearchInto"}[into]+"/"+tc.name, func(t *testing.T) {
+				c := NewVectorIndexCache()
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				proc := &sqlexec.SqlProcess{SqlCtx: &sqlexec.SqlContext{Ctx: ctx}}
+				algo := &emptyGenerationSearch{loadErr: tc.load, searchErr: tc.search}
+				if tc.cancel {
+					algo.started, algo.release = make(chan struct{}), make(chan struct{})
+				}
+				var once sync.Once
+				release := func() {
+					if algo.release != nil {
+						once.Do(func() { close(algo.release) })
+					}
+				}
+				t.Cleanup(func() { release(); waitForCacheShutdown(t, c) })
+				owner := startCacheSearch(c, proc, algo, into)
+				if tc.cancel {
+					select {
+					case <-algo.started:
+					case <-time.After(5 * time.Second):
+						t.Fatal("load did not start")
+					}
+					cancel()
+					release()
+				}
+				select {
+				case err := <-owner:
+					require.ErrorIs(t, err, tc.want)
+				case <-time.After(5 * time.Second):
+					t.Fatal("load owner did not finish")
+				}
+				_, cached := c.IndexMap.Load("key")
+				require.False(t, cached)
+				require.EqualValues(t, 1, algo.destroys.Load())
+				fresh := &recoveryAlgo{}
+				require.NoError(t, searchForInvalidationTest(c, nil, "key", fresh, into))
+				require.EqualValues(t, 1, fresh.loads.Load())
+			})
+		}
+	}
+}
+
+func TestEmptyGenerationRetirementKeepsReplacement(t *testing.T) {
+	for _, into := range []bool{false, true} {
+		t.Run(map[bool]string{false: "Search", true: "SearchInto"}[into], func(t *testing.T) {
+			c := NewVectorIndexCache()
+			old := &emptyGenerationSearch{searchEntered: make(chan struct{}), searchRelease: make(chan struct{})}
+			var once sync.Once
+			release := func() { once.Do(func() { close(old.searchRelease) }) }
+			t.Cleanup(func() { release(); waitForCacheShutdown(t, c) })
+			owner := startCacheSearch(c, nil, old, into)
+			select {
+			case <-old.searchEntered:
+			case <-time.After(5 * time.Second):
+				t.Fatal("old search did not start")
+			}
+			v, ok := c.IndexMap.Load("key")
+			require.True(t, ok)
+			removed := make(chan struct{})
+			go func() { c.Remove("key"); close(removed) }()
+			select {
+			case <-v.(*VectorIndexSearch).evictionResultReady:
+			case <-time.After(5 * time.Second):
+				t.Fatal("old entry was not detached")
+			}
+
+			fresh := &recoveryAlgo{}
+			require.NoError(t, searchForInvalidationTest(c, nil, "key", fresh, into))
+			replacement, ok := c.IndexMap.Load("key")
+			require.True(t, ok)
+			require.Same(t, fresh, replacement.(*VectorIndexSearch).Algo)
+			release()
+			select {
+			case err := <-owner:
+				require.NoError(t, err)
+			case <-time.After(5 * time.Second):
+				t.Fatal("old search did not finish")
+			}
+			select {
+			case <-removed:
+			case <-time.After(5 * time.Second):
+				t.Fatal("old entry was not destroyed")
+			}
+			current, ok := c.IndexMap.Load("key")
+			require.True(t, ok)
+			require.Same(t, replacement, current)
+			require.EqualValues(t, 1, old.destroys.Load())
+			require.Zero(t, fresh.destroys.Load())
+		})
+	}
+}
+
+type pausedLoadWaitContext struct {
+	context.Context
+	waiting, resume chan struct{}
+	once            sync.Once
+}
+
+func (ctx *pausedLoadWaitContext) Done() <-chan struct{} {
+	ctx.once.Do(func() {
+		close(ctx.waiting)
+		<-ctx.resume
+	})
+	return ctx.Context.Done()
+}
+
+func TestConcurrentEmptyRetirementServesJoinedSearches(t *testing.T) {
+	for _, into := range []bool{false, true} {
+		t.Run(map[bool]string{false: "Search", true: "SearchInto"}[into], func(t *testing.T) {
+			c := NewVectorIndexCache()
+			t.Cleanup(func() { waitForCacheShutdown(t, c) })
+			wait := func(ch <-chan struct{}) {
+				t.Helper()
+				select {
+				case <-ch:
+				case <-time.After(5 * time.Second):
+					t.Fatal("search did not reach its barrier")
+				}
+			}
+			await := func(result <-chan error) {
+				t.Helper()
+				select {
+				case err := <-result:
+					require.NoError(t, err)
+				case <-time.After(5 * time.Second):
+					t.Fatal("search did not finish")
+				}
+			}
+
+			type follower struct {
+				algo   *emptyGenerationSearch
+				resume func()
+				result <-chan error
+			}
+			var generations [2]*emptyGenerationSearch
+			var followers [2][2]follower
+			for round := range generations {
+				owner := &emptyGenerationSearch{recoveryAlgo: recoveryAlgo{
+					started: make(chan struct{}), release: make(chan struct{}),
+				}}
+				generations[round] = owner
+				release := sync.OnceFunc(func() { close(owner.release) })
+				t.Cleanup(release)
+				result := startCacheSearch(c, nil, owner, into)
+				wait(owner.started)
+				for i := range followers[round] {
+					ctx := &pausedLoadWaitContext{Context: context.Background(), waiting: make(chan struct{}), resume: make(chan struct{})}
+					resume := sync.OnceFunc(func() { close(ctx.resume) })
+					t.Cleanup(resume)
+					algo := &emptyGenerationSearch{}
+					proc := &sqlexec.SqlProcess{SqlCtx: &sqlexec.SqlContext{Ctx: ctx}}
+					followers[round][i] = follower{algo, resume, startCacheSearch(c, proc, algo, into)}
+					wait(ctx.waiting) // this follower holds the old entry but has yet to take its search lock
+				}
+				release()
+				await(result)
+				_, cached := c.IndexMap.Load("key")
+				require.False(t, cached, "fresh callers must reload while the old followers are parked")
+				require.EqualValues(t, 1, owner.loads.Load())
+			}
+
+			fresh := &recoveryAlgo{}
+			require.NoError(t, searchForInvalidationTest(c, nil, "key", fresh, into))
+			require.EqualValues(t, 1, fresh.loads.Load())
+			for round, owner := range generations {
+				for i, reader := range followers[round] {
+					require.Zero(t, owner.destroys.Load(), "generation must survive until follower %d finishes", i)
+					reader.resume()
+					await(reader.result)
+					require.Zero(t, reader.algo.loads.Load(), "joined search must serve its own generation without a retry")
+				}
+				require.EqualValues(t, 1, owner.destroys.Load())
+			}
+			current, ok := c.IndexMap.Load("key")
+			require.True(t, ok)
+			require.Same(t, fresh, current.(*VectorIndexSearch).Algo)
+		})
+	}
 }
 
 func (m *MockSearch) Search(sqlproc *sqlexec.SqlProcess, query any, rt vectorindex.RuntimeConfig) (keys any, distances []float64, err error) {
