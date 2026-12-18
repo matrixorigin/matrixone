@@ -161,6 +161,10 @@ func TestBoundedPickRestoreLevels(t *testing.T) {
 		}
 	})
 
+	t.Run("accept_delta", func(t *testing.T) {
+		testRestoredBoundedPickAccept(t, ctx, system)
+	})
+
 	t.Run("cross_account", func(t *testing.T) {
 		run(t, system,
 			"create account pick_scope_source admin_name='admin' identified by '111'",
@@ -182,5 +186,131 @@ func TestBoundedPickRestoreLevels(t *testing.T) {
 			"drop pitr pick_scope_policy")
 		checkPick(t, target)
 		run(t, system, "drop account pick_scope_target", "drop account pick_scope_source")
+	})
+}
+
+func testRestoredBoundedPickAccept(t *testing.T, ctx context.Context, db *sql.DB) {
+	exec := func(t *testing.T, statements ...string) {
+		t.Helper()
+		for _, stmt := range statements {
+			_, err := db.ExecContext(ctx, stmt)
+			require.NoError(t, err, stmt)
+		}
+	}
+	fixture := func(t *testing.T, values string) {
+		t.Helper()
+		exec(t, "create database pick_accept")
+		t.Cleanup(func() {
+			exec(t, "drop snapshot if exists pick_accept_saved", "drop snapshot if exists pick_accept_lo",
+				"drop snapshot if exists pick_accept_hi", "drop database if exists pick_accept")
+		})
+		exec(t, "create table pick_accept.root(k int primary key,v int)",
+			"insert into pick_accept.root values "+values,
+			"data branch create table pick_accept.src from pick_accept.root")
+	}
+	restore := func(t *testing.T, table string) {
+		t.Helper()
+		exec(t, "create snapshot pick_accept_saved for table pick_accept "+table,
+			"restore table pick_accept."+table+" {snapshot=pick_accept_saved}",
+			"drop snapshot pick_accept_saved")
+	}
+	checkRows := func(t *testing.T, table, want string) {
+		t.Helper()
+		var rows string
+		require.NoError(t, db.QueryRowContext(ctx, "select coalesce(group_concat(concat_ws(':',k,coalesce(cast(v as varchar),'NULL')) order by k),'') from pick_accept."+table).Scan(&rows))
+		require.Equal(t, want, rows)
+	}
+	const (
+		lo     = "create snapshot pick_accept_lo for database pick_accept"
+		hi     = "create snapshot pick_accept_hi for database pick_accept"
+		bounds = " between snapshot pick_accept_lo and pick_accept_hi"
+		accept = " when conflict accept"
+	)
+
+	t.Run("restored_source_pure_delete", func(t *testing.T) {
+		fixture(t, "(1,10),(2,20)")
+		restore(t, "src")
+		exec(t, lo, "delete from pick_accept.src where k=2", hi)
+		pick := "data branch pick pick_accept.src into pick_accept.root" + bounds
+		for _, mode := range []string{"", " when conflict fail", " keys(2) when conflict skip"} {
+			_, err := db.ExecContext(ctx, pick+mode)
+			require.ErrorContains(t, err, "branch history unavailable after restore")
+			checkRows(t, "root", "1:10,2:20")
+		}
+		exec(t, pick+accept)
+		checkRows(t, "root", "1:10")
+	})
+
+	for _, topology := range []string{"destination", "both", "detached"} {
+		t.Run(topology, func(t *testing.T) {
+			fixture(t, "(1,10),(2,20),(3,30),(4,40),(5,50)")
+			if topology == "detached" {
+				exec(t, "data branch create table pick_accept.dst from pick_accept.root",
+					"drop table pick_accept.root", "create snapshot pick_accept_saved for database pick_accept",
+					"drop database pick_accept", "restore database pick_accept {snapshot=pick_accept_saved}")
+			} else {
+				exec(t, "data branch create table pick_accept.dst from pick_accept.src")
+				restore(t, "dst")
+				if topology == "both" {
+					restore(t, "src")
+				}
+			}
+			exec(t, "delete from pick_accept.dst where k=3",
+				"update pick_accept.dst set v=45 where k=4",
+				"insert into pick_accept.dst values(6,65)",
+				lo, "delete from pick_accept.src where k in (2,4,5)",
+				"update pick_accept.src set v=31 where k=3",
+				"insert into pick_accept.src values(4,40),(5,51),(6,60),(7,70),(8,80)",
+				"delete from pick_accept.src where k=6", hi)
+			exec(t, "data branch pick pick_accept.src into pick_accept.dst"+bounds+" keys(2,3,4,5,6,7)"+accept)
+			checkRows(t, "dst", "1:10,3:31,4:45,5:51,6:65,7:70")
+		})
+	}
+
+	t.Run("restore_inside_window", func(t *testing.T) {
+		fixture(t, "(1,10),(2,20)")
+		exec(t, "create snapshot pick_accept_saved for table pick_accept src",
+			"delete from pick_accept.src where k=2", "delete from pick_accept.root where k=2",
+			lo, "restore table pick_accept.src {snapshot=pick_accept_saved}", hi,
+			"data branch pick pick_accept.src into pick_accept.root"+bounds+accept)
+		checkRows(t, "root", "1:10")
+	})
+
+	t.Run("shared_restored_root", func(t *testing.T) {
+		fixture(t, "(1,10),(2,20)")
+		exec(t, "drop table pick_accept.src")
+		restore(t, "root")
+		exec(t, "data branch create table pick_accept.src from pick_accept.root",
+			"update pick_accept.src set v=11 where k=1", "insert into pick_accept.src values(8,80)",
+			"update pick_accept.root set v=12 where k=1", "insert into pick_accept.root values(8,85)",
+			lo, "update pick_accept.src set v=10 where k=1", "delete from pick_accept.src where k=8", hi,
+			"data branch pick pick_accept.src into pick_accept.root"+bounds+accept)
+		checkRows(t, "root", "1:10,2:20")
+	})
+
+	for _, table := range []string{"src", "root"} {
+		t.Run("recreated_column_"+table, func(t *testing.T) {
+			fixture(t, "(1,10),(2,20)")
+			restore(t, "src")
+			exec(t, "alter table pick_accept."+table+" drop column v, algorithm=copy",
+				"alter table pick_accept."+table+" add column v int, algorithm=copy",
+				lo, "insert into pick_accept.src values(3,80)", hi)
+			_, err := db.ExecContext(ctx, "data branch pick pick_accept.src into pick_accept.root"+bounds+accept)
+			require.ErrorContains(t, err, "column 'v' has different identity")
+			if table == "root" {
+				checkRows(t, "root", "1:NULL,2:NULL")
+			} else {
+				checkRows(t, "root", "1:10,2:20")
+			}
+		})
+	}
+
+	t.Run("renamed_column", func(t *testing.T) {
+		fixture(t, "(1,10),(2,20)")
+		restore(t, "src")
+		exec(t, lo, "alter table pick_accept.src change column v renamed int, algorithm=copy",
+			"delete from pick_accept.src where k=2", "insert into pick_accept.src values(3,80)", hi,
+			"data branch pick pick_accept.src into pick_accept.root"+bounds+accept)
+		checkRows(t, "root", "1:10,3:80")
 	})
 }

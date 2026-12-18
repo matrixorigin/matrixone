@@ -202,3 +202,54 @@ drop snapshot if exists pick_pruned_empty;
 drop snapshot if exists pick_pruned_lo;
 drop snapshot if exists pick_pruned_state;
 drop database if exists pick_pruned_restored;
+
+-- @testcase: ACCEPT preserves a restored source's bounded delete
+drop snapshot if exists pick_accept_hi;
+drop snapshot if exists pick_accept_lo;
+drop snapshot if exists pick_accept_saved;
+drop database if exists pick_accept_restore;
+create database pick_accept_restore;
+use pick_accept_restore;
+create table root(k int primary key,v int);
+insert into root values(1,10),(2,20);
+data branch create table src from root;
+create snapshot pick_accept_saved for table pick_accept_restore src;
+restore table pick_accept_restore.src {snapshot=pick_accept_saved};
+create snapshot pick_accept_lo for database pick_accept_restore;
+delete from src where k=2;
+insert into src values(3,80);
+create snapshot pick_accept_hi for database pick_accept_restore;
+data branch pick src into root between snapshot pick_accept_lo and pick_accept_hi when conflict accept;
+select k,v from root order by k;
+drop snapshot if exists pick_accept_hi;
+drop snapshot if exists pick_accept_lo;
+drop snapshot if exists pick_accept_saved;
+drop database if exists pick_accept_restore;
+
+-- @testcase: ACCEPT checks the restored COPY lineage for a recreated column
+drop snapshot if exists pick_accept_hi;
+drop snapshot if exists pick_accept_lo;
+drop snapshot if exists pick_accept_saved;
+drop database if exists pick_accept_restore;
+create database pick_accept_restore;
+use pick_accept_restore;
+create table root(k int primary key,v int);
+insert into root values(1,10),(2,20);
+data branch create table src from root;
+create snapshot pick_accept_saved for table pick_accept_restore src;
+restore table pick_accept_restore.src {snapshot=pick_accept_saved};
+alter table src drop column v, algorithm=copy;
+alter table src add column v int, algorithm=copy;
+create snapshot pick_accept_lo for database pick_accept_restore;
+insert into src values(3,80);
+create snapshot pick_accept_hi for database pick_accept_restore;
+-- @regex("column 'v' has different identity", true)
+data branch pick src into root between snapshot pick_accept_lo and pick_accept_hi when conflict accept;
+select k,v from root order by k;
+drop snapshot if exists pick_accept_hi;
+drop snapshot if exists pick_accept_lo;
+set @pick_accept_origin = (select rel_logical_id from mo_catalog.mo_tables where account_id=0 and reldatabase='pick_accept_restore' and relname='src');
+select count(*) as origin_count from mo_catalog.mo_branch_restore_origin where logical_id=@pick_accept_origin;
+drop snapshot if exists pick_accept_saved;
+drop database if exists pick_accept_restore;
+select count(*) as origin_count from mo_catalog.mo_branch_restore_origin where logical_id=@pick_accept_origin;

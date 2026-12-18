@@ -487,9 +487,8 @@ func flushRestoredBranchOrigins(ctx context.Context, bh BackgroundExec) error {
 
 const restoredPickHistoryUnavailable = "DATA BRANCH PICK with FAIL or SKIP requires branch history unavailable after restore"
 
-// checkRestoredPickHistory verifies that a bounded PICK can trust the
-// destination history. A shared ancestor is usable only if it belongs to the
-// same materialized lineage as each restored endpoint.
+// checkRestoredPickHistory checks destination conflict history for protected
+// PICK modes and returns data collection boundaries for restored endpoints.
 func checkRestoredPickHistory(ctx context.Context, ses *Session, bh BackgroundExec, dag *databranchutils.DataBranchDAG,
 	source, target engine.Relation, lca uint64, lower types.TS, protect bool,
 ) (sourceBoundary, targetBoundary uint64, err error) {
@@ -500,7 +499,7 @@ func checkRestoredPickHistory(ctx context.Context, ses *Session, bh BackgroundEx
 	}
 
 	snapshot := types.TimestampToTS(ses.GetTxnHandler().GetTxn().SnapshotTS())
-	if lca != 0 {
+	if protect && lca != 0 {
 		lcaOrigin, err := readPickLCAOrigin(ctx, bh, dag, source, target, lca, snapshot)
 		if err != nil {
 			return 0, 0, err
@@ -528,8 +527,8 @@ func checkRestoredPickHistory(ctx context.Context, ses *Session, bh BackgroundEx
 			targetBoundary = targetID
 		}
 	}
-	// ACCEPT explicitly applies this source delta, even when the old
-	// destination conflict history cannot be reconstructed.
+	// ACCEPT compares the source with its bounded before-state. Its DML
+	// can differ from the common ancestor even when the DAG is replayable.
 	if !protect {
 		return sourceBoundary, targetBoundary, nil
 	}
@@ -701,10 +700,10 @@ func provePickRootCreatedAfterRestore(ctx context.Context, ses *Session, bh Back
 	return err == nil && !execResultArrayHasData(rows)
 }
 
-func trimPickRestoreBoundary(path []uint64, times []types.TS, lineageOnly []bool, boundary uint64) ([]uint64, []types.TS, []bool) {
-	start := slices.Index(path, boundary)
+func trimPickRestoreBoundary(path branchCollectPath, boundary uint64) branchCollectPath {
+	start := slices.Index(path.ids, boundary)
 	if start <= 0 {
-		return path, times, lineageOnly
+		return path
 	}
-	return path[start:], times[start:], lineageOnly[start:]
+	return path.from(start)
 }
