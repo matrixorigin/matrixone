@@ -26,9 +26,14 @@
 // prebuilt test binary, or with -packages a whole package, for packages run by
 // go test.
 //
-// Usage: racyroots [-module path] [-v] -rotate N -seed S [-profile TSV]... DIR...
+// With -touched DIFF the units the change under test touches run under -race
+// as well, whatever their bucket (see touched.go): a root whose test code
+// changed, directly or through a helper, table or type of the same test
+// files, or a package whose test files changed.
 //
-//	racyroots [-v] -packages -rotate N -seed S [-profile TSV]... IMPORTPATH...
+// Usage: racyroots [-module path] [-v] [-touched DIFF] -rotate N -seed S [-profile TSV]... DIR...
+//
+//	racyroots [-v] -packages [-touched DIFF] -rotate N -seed S [-profile TSV]... IMPORTPATH...
 //
 // Output: DIR<TAB>ROOT for every selected root, or IMPORTPATH for every
 // selected package, sorted; with -v every unit with its bucket, or "-".
@@ -53,6 +58,7 @@ func main() {
 	rotate := flag.Int("rotate", 0, "select one of N cost-balanced buckets of the roots, picked by -seed (0: none)")
 	seed := flag.String("seed", "", "rotation seed, such as the pull request")
 	packages := flag.Bool("packages", false, "the arguments are import paths and each whole package is one unit")
+	touchedDiff := flag.String("touched", "", "unified diff of the change; the units it touches run under -race too")
 	var profiles profileFlag
 	flag.Var(&profiles, "profile", "race cost profile that balances the buckets (repeatable)")
 	flag.Parse()
@@ -61,12 +67,16 @@ func main() {
 		os.Exit(2)
 	}
 	rot := rotation{*rotate, *seed, profiles}
+	var touched touchedFiles
 	var lines []string
 	var err error
-	if *packages {
-		lines, err = runPackages(*verbose, flag.Args(), rot)
-	} else {
-		lines, err = run(*module, *verbose, flag.Args(), rot)
+	if *touchedDiff != "" {
+		touched, err = readTouched(*touchedDiff)
+	}
+	if err == nil && *packages {
+		lines, err = runPackages(*module, *verbose, flag.Args(), rot, touched)
+	} else if err == nil {
+		lines, err = run(*module, *verbose, flag.Args(), rot, touched)
 	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "racyroots:", err)
@@ -96,7 +106,7 @@ type rootClass struct {
 }
 
 // runPackages buckets whole packages given by import path.
-func runPackages(verbose bool, paths []string, rot rotation) ([]string, error) {
+func runPackages(module string, verbose bool, paths []string, rot rotation, touched touchedFiles) ([]string, error) {
 	seen := map[string]bool{}
 	var all []rootClass
 	for _, path := range paths {
@@ -111,6 +121,24 @@ func runPackages(verbose bool, paths []string, rot rotation) ([]string, error) {
 	if err := rot.apply(all); err != nil {
 		return nil, err
 	}
+	if touched != nil {
+		_, module, err := findModule(".", module)
+		if err != nil {
+			return nil, err
+		}
+		count := 0
+		for i, unit := range all {
+			rel, ok := strings.CutPrefix(unit.dir, module+"/")
+			if unit.dir == module {
+				rel, ok = ".", true
+			}
+			if ok && touched.dirTouched(rel) {
+				all[i].reason = touchedReason
+				count++
+			}
+		}
+		fmt.Fprintf(os.Stderr, "racyroots: the change touches the test files of %d of %d packages\n", count, len(all))
+	}
 	var lines []string
 	for _, unit := range all {
 		switch {
@@ -124,19 +152,20 @@ func runPackages(verbose bool, paths []string, rot rotation) ([]string, error) {
 	return lines, nil
 }
 
-func run(module string, verbose bool, dirs []string, rot rotation) ([]string, error) {
+func run(module string, verbose bool, dirs []string, rot rotation, touched touchedFiles) ([]string, error) {
 	root, module, err := findModule(dirs[0], module)
 	if err != nil {
 		return nil, err
 	}
 	fset := token.NewFileSet()
 	var all []rootClass
+	hits := map[int]bool{}
 	for _, dir := range dirs {
 		rel, err := relDir(root, dir)
 		if err != nil {
 			return nil, err
 		}
-		names, err := listRoots(fset, dir)
+		names, files, err := listRoots(fset, dir)
 		if err != nil {
 			return nil, err
 		}
@@ -144,12 +173,31 @@ func run(module string, verbose bool, dirs []string, rot rotation) ([]string, er
 		if rel != "." {
 			pkg += "/" + rel
 		}
+		var roots map[string]bool
+		if touched != nil && touched.dirTouched(rel) {
+			rels := map[string]string{}
+			for path := range files {
+				if rels[path], err = relDir(root, path); err != nil {
+					return nil, err
+				}
+			}
+			roots = touchedRoots(fset, files, rels, touched)
+		}
 		for _, name := range names {
+			if roots[name] {
+				hits[len(all)] = true
+			}
 			all = append(all, rootClass{dir, name, pkg + "\t" + name, "-"})
 		}
 	}
 	if err := rot.apply(all); err != nil {
 		return nil, err
+	}
+	for i := range hits {
+		all[i].reason = touchedReason
+	}
+	if touched != nil {
+		fmt.Fprintf(os.Stderr, "racyroots: the change touches %d of %d roots\n", len(hits), len(all))
 	}
 	var lines []string
 	for _, root := range all {
@@ -208,25 +256,27 @@ func relDir(root, dir string) (string, error) {
 }
 
 // listRoots returns the root test functions of dir's test files, whatever
-// their build constraints.
-func listRoots(fset *token.FileSet, dir string) ([]string, error) {
-	files, err := filepath.Glob(filepath.Join(dir, "*_test.go"))
+// their build constraints, and the parsed files by path.
+func listRoots(fset *token.FileSet, dir string) ([]string, map[string]*ast.File, error) {
+	paths, err := filepath.Glob(filepath.Join(dir, "*_test.go"))
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	var names []string
-	for _, file := range files {
+	files := make(map[string]*ast.File, len(paths))
+	for _, file := range paths {
 		f, err := parser.ParseFile(fset, file, nil, parser.SkipObjectResolution)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
+		files[file] = f
 		for _, decl := range f.Decls {
 			if fd, ok := decl.(*ast.FuncDecl); ok && fd.Recv == nil && isRoot(fd.Name.Name) {
 				names = append(names, fd.Name.Name)
 			}
 		}
 	}
-	return names, nil
+	return names, files, nil
 }
 
 // isRoot reports whether name is a test function go test runs as a root.
