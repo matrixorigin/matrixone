@@ -48,6 +48,30 @@ var (
 			Name:      "allocator_epoch_observed",
 			Help:      "Latest allocator epoch observed by lockservice.",
 		})
+
+	LockServiceDeferredUnlockEnqueuedCounter = prometheus.NewCounter(
+		prometheus.CounterOpts{
+			Namespace: "mo",
+			Subsystem: "lockservice",
+			Name:      "deferred_unlock_enqueued_total",
+			Help:      "Total number of transactions queued for deferred unlock cleanup.",
+		})
+
+	LockServiceDeferredUnlockRetryFailureCounter = prometheus.NewCounter(
+		prometheus.CounterOpts{
+			Namespace: "mo",
+			Subsystem: "lockservice",
+			Name:      "deferred_unlock_retry_failure_total",
+			Help:      "Total number of failed deferred unlock sweeper attempts.",
+		})
+
+	LockServiceDeferredUnlockPendingGauge = prometheus.NewGauge(
+		prometheus.GaugeOpts{
+			Namespace: "mo",
+			Subsystem: "lockservice",
+			Name:      "deferred_unlock_pending",
+			Help:      "Current number of pending deferred unlock entries awaiting cleanup.",
+		})
 )
 
 func GetLockServiceStaleBindPurgedCounter(source string) prometheus.Counter {
@@ -67,4 +91,7 @@ func initLockServiceMetrics() {
 	registry.MustRegister(lockServiceAllocatorEpochChangedCounter)
 	registry.MustRegister(lockServiceAllocatorEpochRegressionCounter)
 	registry.MustRegister(LockServiceAllocatorEpochObservedGauge)
+	registry.MustRegister(LockServiceDeferredUnlockEnqueuedCounter)
+	registry.MustRegister(LockServiceDeferredUnlockRetryFailureCounter)
+	registry.MustRegister(LockServiceDeferredUnlockPendingGauge)
 }

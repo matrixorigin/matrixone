@@ -43,8 +43,10 @@ type RuntimeFilterMessage struct {
 	Data []byte
 	// Filter is the membership of the build keys, MEMBERSHIP only; Card is its
 	// number of distinct keys and KeyType the key type. Data is the IN wire format.
-	Filter        docfilter.MembershipFilter
-	KeyType       types.T
+	Filter  docfilter.MembershipFilter
+	KeyType types.T
+	// BuildError distinguishes a failed membership producer from a normal PASS.
+	BuildError    *JoinMapBuildError
 	memoryOnce    *sync.Once
 	memoryRelease func()
 }

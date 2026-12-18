@@ -149,6 +149,19 @@ func (node *ReturnType) Multi() bool {
 	return len(node.Values) > 1
 }
 
+// validColumns checks that the columns of RETURNS TABLE have distinct names.
+func (node *ReturnType) validColumns() error {
+	seen := make(map[string]struct{}, len(node.Columns))
+	for _, col := range node.Columns {
+		name := strings.ToLower(string(col.Name))
+		if _, dup := seen[name]; dup {
+			return moerr.NewInvalidInputNoCtxf("duplicate column name '%s' in RETURNS TABLE", col.Name)
+		}
+		seen[name] = struct{}{}
+	}
+	return nil
+}
+
 // IsTable reports whether the function is declared RETURNS TABLE.
 func (node *ReturnType) IsTable() bool {
 	return node != nil && len(node.Columns) != 0
@@ -233,6 +246,9 @@ const (
 	PYTHON   FunctionLanguage = "python"
 	STARLARK FunctionLanguage = "starlark"
 	JQ       FunctionLanguage = "jq"
+	// C is C source the CN compiles; LIB a function of a shared library.
+	C   FunctionLanguage = "c"
+	LIB FunctionLanguage = "lib"
 )
 
 type CreateFunction struct {
@@ -245,15 +261,81 @@ type CreateFunction struct {
 	Import     bool
 	Body       string
 	Handler    string
-	// Mode and NullPolicy are Python routine options. Empty values mean that
-	// the language default applies; the frontend persists the resolved values
-	// in the routine body so execution never has to infer them later.
+	// Mode (Python, Starlark, jq) and NullPolicy (Python) are routine
+	// options. Empty values mean that the language default applies; the
+	// frontend persists the resolved values in the routine body so execution
+	// never has to infer them later.
 	Mode       string
 	NullPolicy string
 	// Aggregate makes the statement CREATE AGGREGATE: Args are its inputs
 	// and the options name its functions. ReturnType, Language and Body are
 	// unset.
 	Aggregate *AggregateOptions
+	// Callbacks makes the statement a callback table function: RETURNS
+	// TABLE followed by the functions the engine drives. Language, Body and
+	// Handler are unset.
+	Callbacks *TableCallbacks
+}
+
+// TableCallbacks are the options of a callback table function,
+// CREATE FUNCTION f(...) RETURNS TABLE (...) (STYPE = ..., INITFUNC = ...,
+// NEXTFUNC = ...).
+type TableCallbacks struct {
+	// SType is the state's types, nil for the argument types; Multi says it
+	// was a parenthesized list.
+	SType    []ResolvableTypeReference
+	Multi    bool
+	InitFunc *AggregateFuncRef
+	NextFunc *AggregateFuncRef
+}
+
+// Merge adds the options of o, failing when one is given twice.
+func (node *TableCallbacks) Merge(o *TableCallbacks) error {
+	dup := func(name string) error {
+		return moerr.NewInvalidInputNoCtxf("table function option %s given twice", name)
+	}
+	for _, r := range []struct {
+		name string
+		dst  **AggregateFuncRef
+		src  *AggregateFuncRef
+	}{
+		{"INITFUNC", &node.InitFunc, o.InitFunc},
+		{"NEXTFUNC", &node.NextFunc, o.NextFunc},
+	} {
+		if r.src == nil {
+			continue
+		}
+		if *r.dst != nil {
+			return dup(r.name)
+		}
+		*r.dst = r.src
+	}
+	if o.SType != nil {
+		if node.SType != nil {
+			return dup("STYPE")
+		}
+		node.SType, node.Multi = o.SType, o.Multi
+	}
+	return nil
+}
+
+func (node *TableCallbacks) Format(ctx *FmtCtx) {
+	ctx.WriteByte('(')
+	if node.SType != nil {
+		ctx.WriteString("stype = ")
+		formatAggregateList(ctx, node.Multi, len(node.SType), func(i int) {
+			node.SType[i].(*T).InternalType.Format(ctx)
+		})
+		ctx.WriteString(", ")
+	}
+	if node.InitFunc != nil {
+		ctx.WriteString("initfunc = ")
+		node.InitFunc.Format(ctx)
+		ctx.WriteString(", ")
+	}
+	ctx.WriteString("nextfunc = ")
+	node.NextFunc.Format(ctx)
+	ctx.WriteByte(')')
 }
 
 // AggregateFuncRef names a function a user-defined aggregate calls: a name,
@@ -492,18 +574,22 @@ func (node *CreateFunction) Valid() error {
 		}
 		return nil
 	}
+	if node.Callbacks != nil {
+		if !node.ReturnType.IsTable() {
+			return moerr.NewInvalidInputNoCtx("table function options need RETURNS TABLE")
+		}
+		if node.Callbacks.NextFunc == nil {
+			return moerr.NewInvalidInputNoCtx("a callback table function needs NEXTFUNC")
+		}
+		return node.ReturnType.validColumns()
+	}
 	node.Language = strings.ToLower(node.Language)
 	if node.ReturnType.IsTable() {
 		if node.Language != string(SQL) {
 			return moerr.NewNotSupportedNoCtxf("RETURNS TABLE with LANGUAGE %s", node.Language)
 		}
-		seen := make(map[string]struct{}, len(node.ReturnType.Columns))
-		for _, col := range node.ReturnType.Columns {
-			name := strings.ToLower(string(col.Name))
-			if _, dup := seen[name]; dup {
-				return moerr.NewInvalidInputNoCtxf("duplicate column name '%s' in RETURNS TABLE", col.Name)
-			}
-			seen[name] = struct{}{}
+		if err := node.ReturnType.validColumns(); err != nil {
+			return err
 		}
 	}
 	switch node.Language {
@@ -519,10 +605,10 @@ func (node *CreateFunction) Valid() error {
 		if node.Import {
 			return moerr.NewInvalidInputNoCtx("Starlark functions take an inline body; IMPORT is not supported")
 		}
-		if node.Mode != "" || node.NullPolicy != "" {
-			return moerr.NewInvalidInputNoCtx("Python function options require LANGUAGE PYTHON")
+		if err := node.validNullPolicy("Starlark"); err != nil {
+			return err
 		}
-		return nil
+		return node.validScriptMode("Starlark")
 	case string(JQ):
 		if node.Import {
 			return moerr.NewInvalidInputNoCtx("jq functions take an inline body; IMPORT is not supported")
@@ -530,10 +616,25 @@ func (node *CreateFunction) Valid() error {
 		if node.Handler != "" {
 			return moerr.NewInvalidInputNoCtx("jq functions take no HANDLER")
 		}
-		if node.Mode != "" || node.NullPolicy != "" {
-			return moerr.NewInvalidInputNoCtx("Python function options require LANGUAGE PYTHON")
+		if err := node.validNullPolicy("jq"); err != nil {
+			return err
 		}
-		return nil
+		return node.validScriptMode("jq")
+	case string(C), string(LIB):
+		label := "C"
+		if node.Language == string(LIB) {
+			label = "LIB"
+		}
+		if node.Import {
+			return moerr.NewInvalidInputNoCtxf("LANGUAGE %s functions take AS, not IMPORT", label)
+		}
+		if node.Handler == "" {
+			return moerr.NewInvalidInputNoCtxf("LANGUAGE %s functions need a HANDLER", label)
+		}
+		if err := node.validNullPolicy(label); err != nil {
+			return err
+		}
+		return node.validScriptMode(label)
 	case string(PYTHON):
 		if node.Import {
 			return moerr.NewNotSupportedNoCtx("Python artifact import requires the immutable artifact catalog")
@@ -544,16 +645,36 @@ func (node *CreateFunction) Valid() error {
 				return moerr.NewInvalidArgNoCtx("Python function mode", node.Mode)
 			}
 		}
-		if node.NullPolicy != "" {
-			node.NullPolicy = strings.ToUpper(node.NullPolicy)
-			if node.NullPolicy != "CALLED_ON_NULL_INPUT" && node.NullPolicy != "RETURNS_NULL_ON_NULL_INPUT" {
-				return moerr.NewInvalidArgNoCtx("Python function NULL policy", node.NullPolicy)
-			}
-		}
-		return nil
+		return node.validNullPolicy("Python")
 	default:
 		return moerr.NewInvalidArgNoCtx("function language", node.Language)
 	}
+}
+
+// validNullPolicy checks the NULL policy: CALLED ON NULL INPUT, the
+// default, or RETURNS NULL ON NULL INPUT.
+func (node *CreateFunction) validNullPolicy(label string) error {
+	if node.NullPolicy == "" {
+		return nil
+	}
+	node.NullPolicy = strings.ToUpper(node.NullPolicy)
+	if node.NullPolicy != "CALLED_ON_NULL_INPUT" && node.NullPolicy != "RETURNS_NULL_ON_NULL_INPUT" {
+		return moerr.NewInvalidArgNoCtx(label+" function NULL policy", node.NullPolicy)
+	}
+	return nil
+}
+
+// validScriptMode checks the MODE of a Starlark, jq, C or LIB function: SCALAR (the
+// handler is called per row) or VECTOR (once per batch).
+func (node *CreateFunction) validScriptMode(label string) error {
+	if node.Mode == "" {
+		return nil
+	}
+	node.Mode = strings.ToUpper(node.Mode)
+	if node.Mode != "SCALAR" && node.Mode != "VECTOR" {
+		return moerr.NewInvalidArgNoCtx(label+" function mode", node.Mode)
+	}
+	return nil
 }
 
 func (node *CreateFunction) Format(ctx *FmtCtx) {
@@ -587,6 +708,11 @@ func (node *CreateFunction) Format(ctx *FmtCtx) {
 	// returns type
 	ctx.WriteString(" returns ")
 	node.ReturnType.Format(ctx)
+	if node.Callbacks != nil {
+		ctx.WriteByte(' ')
+		node.Callbacks.Format(ctx)
+		return
+	}
 
 	// language lang
 	ctx.WriteString(" language ")

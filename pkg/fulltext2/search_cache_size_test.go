@@ -15,9 +15,13 @@
 package fulltext2
 
 import (
-	"github.com/matrixorigin/matrixone/pkg/vectorindex"
+	"bytes"
+	"runtime"
 	"strings"
 	"testing"
+
+	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/vectorindex"
 
 	"github.com/stretchr/testify/require"
 
@@ -44,21 +48,25 @@ func TestFulltext2SearchGetIndexSize(t *testing.T) {
 		s.preloadNdoc, s.preloaded = 100, true
 
 		host, device := s.GetIndexSize()
-		require.Equal(t, int64(100*estBytesPerDocHeap), host)
+		require.Equal(t, int64(100*estBytesPerDocLoad), host)
 		require.Equal(t, int64(0), device)
 	})
 
-	// Once loaded the segments supersede the preload count; a nil segment adds nothing.
+	// Once loaded the segments' resident tables supersede the preload count: document
+	// lengths, pk offsets, variable-width INCLUDE offsets, a tail's in-memory archive and
+	// the liveness bitsets. A nil segment adds nothing.
 	t.Run("after load", func(t *testing.T) {
 		s := NewFulltext2Search(TableConfig{})
 		s.preloadNdoc, s.preloaded = 100, true
 		// Built directly: NewIndex resolves every segment, so it cannot hold the
 		// nil entry GetIndexSize defends against.
-		s.idx = &Index{segments: []*Segment{{N: 3}, nil, {N: 4}}}
+		base := &Segment{N: 3, docLen: make([]int32, 3), pkOffsets: make([]int32, 3), includeVarOffsets: make([]int32, 6)}
+		tail := &Segment{N: 4, docLen: make([]int32, 4), pkOffsets: make([]int32, 4), heapBytes: 1000}
+		s.idx = &Index{segments: []*Segment{base, nil, tail}, liveOrd: []docBitset{nil, nil, newDocBitset(4)}}
 		s.loaded = true
 
 		host, device := s.GetIndexSize()
-		require.Equal(t, int64(7*estBytesPerDocHeap), host)
+		require.Equal(t, int64(4*(3+3+6)+4*(4+4)+1000+8), host)
 		require.Equal(t, int64(0), device)
 	})
 
@@ -69,7 +77,7 @@ func TestFulltext2SearchGetIndexSize(t *testing.T) {
 		s.loaded = true
 
 		host, _ := s.GetIndexSize()
-		require.Equal(t, int64(5*estBytesPerDocHeap), host)
+		require.Equal(t, int64(5*estBytesPerDocLoad), host)
 	})
 }
 
@@ -146,7 +154,7 @@ func TestFulltext2SearchPreload(t *testing.T) {
 	require.Equal(t, int64(9), s.preloadNdoc)
 
 	host, _ := s.GetIndexSize()
-	require.Equal(t, int64(9*estBytesPerDocHeap), host, "the governor charges what Preload measured")
+	require.Equal(t, int64(9*estBytesPerDocLoad), host, "the governor charges what Preload measured")
 }
 
 // A failed count leaves preloaded false.
@@ -169,12 +177,12 @@ func TestGetIndexSizeChargesTheMappingItOwns(t *testing.T) {
 
 	t.Run("after load, the mapping dominates", func(t *testing.T) {
 		s := NewFulltext2Search(TableConfig{})
-		s.idx = &Index{segments: []*Segment{{N: 1, mmapData: make([]byte, mapped)}}}
+		s.idx = &Index{segments: []*Segment{{N: 1, docLen: make([]int32, 1), mmapData: make([]byte, mapped)}}}
 		s.loaded = true
 
 		host, device := s.GetIndexSize()
 		require.Zero(t, device)
-		require.Equal(t, int64(1*estBytesPerDocHeap+mapped), host)
+		require.Equal(t, int64(4+mapped), host)
 		require.Greater(t, host, int64(mapped),
 			"a one-doc segment holding a 16 MiB mapping must not read as a few hundred bytes")
 	})
@@ -184,18 +192,18 @@ func TestGetIndexSizeChargesTheMappingItOwns(t *testing.T) {
 		s.preloadNdoc, s.preloadBytes, s.preloaded = 1, mapped, true
 
 		host, _ := s.GetIndexSize()
-		require.Equal(t, int64(1*estBytesPerDocHeap+mapped), host,
+		require.Equal(t, int64(1*estBytesPerDocLoad+mapped), host,
 			"admission must reserve the mapping before Load creates it")
 	})
 
 	t.Run("N generations are charged N mappings", func(t *testing.T) {
-		one := &Fulltext2Search{idx: &Index{segments: []*Segment{{N: 1, mmapData: make([]byte, mapped)}}}, loaded: true}
+		one := &Fulltext2Search{idx: &Index{segments: []*Segment{{N: 1, docLen: make([]int32, 1), mmapData: make([]byte, mapped)}}}, loaded: true}
 		hostOne, _ := one.GetIndexSize()
 
 		// A second snapshot key maps its own copy; the charge is per entry, not shared.
 		three := int64(0)
 		for i := 0; i < 3; i++ {
-			s := &Fulltext2Search{idx: &Index{segments: []*Segment{{N: 1, mmapData: make([]byte, mapped)}}}, loaded: true}
+			s := &Fulltext2Search{idx: &Index{segments: []*Segment{{N: 1, docLen: make([]int32, 1), mmapData: make([]byte, mapped)}}}, loaded: true}
 			h, _ := s.GetIndexSize()
 			three += h
 		}
@@ -360,4 +368,56 @@ func tailStub(t *testing.T, mp *mpool.MPool, storedBytes, coveredChunks, totalCh
 		}
 		return executor.Result{Mp: mp, Batches: []*batch.Batch{docsAndBytesBatch(mp, storedBytes, coveredChunks)}}, nil
 	})
+}
+
+// A tail segment is read whole onto the heap; the cache charges that archive, so a
+// one-row tail with a 64 KiB INCLUDE value is not charged as one small document.
+func TestGetIndexSizeChargesTailArchive(t *testing.T) {
+	b := NewBuilder("tail", int32(types.T_int64), WithIncludeTypes([]int32{int32(types.T_varchar)}))
+	b.SetDoc(int64(1), []WordPos{{Word: "x", Pos: 0}}, []any{bytes.Repeat([]byte("v"), 64<<10)})
+	seg, err := b.Finish()
+	require.NoError(t, err)
+	blob, err := seg.Serialize()
+	require.NoError(t, err)
+	tail, err := Deserialize("tail", bytes.NewReader(blob))
+	require.NoError(t, err)
+	defer func() { require.NoError(t, tail.dict.Close()) }()
+
+	s := &Fulltext2Search{idx: NewIndex([]*Segment{tail}, nil), loaded: true}
+	host, _ := s.GetIndexSize()
+	require.GreaterOrEqual(t, host, int64(len(blob)))
+}
+
+// A delete-heavy load retains no more heap than the liveness bitsets GetIndexSize charges:
+// the delete set is consumed by NewIndex, not kept.
+func TestNewIndexRetainsNoDeleteSet(t *testing.T) {
+	docs := make([]Doc, 1000)
+	for i := range docs {
+		docs[i] = Doc{int64(i), []byte("alpha")}
+	}
+	seg := buildSeg(t, "base", 0, docs)
+	newDeletes := func() map[any]int64 {
+		d := make(map[any]int64, 200000)
+		for pk := int64(0); pk < 200000; pk++ {
+			d[normalizeKey(pk*2)] = 1
+		}
+		return d
+	}
+
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	idx := NewIndex([]*Segment{seg}, newDeletes())
+	runtime.GC()
+	runtime.ReadMemStats(&after)
+
+	require.Equal(t, int64(500), idx.NumDocs())
+	var charged int64
+	for _, live := range idx.liveOrd {
+		charged += 8 * int64(len(live))
+	}
+	require.NotZero(t, charged)
+	retained := int64(after.HeapAlloc) - int64(before.HeapAlloc)
+	require.Less(t, retained, charged+1<<20, "the index keeps heap the cache does not charge")
+	runtime.KeepAlive(idx)
 }

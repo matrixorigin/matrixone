@@ -76,11 +76,22 @@ func newParquetHandler(param *ExternalParam) (*ParquetHandler, error) {
 			h.closeFS()
 		}
 	}()
-	err := h.openFile(param, hasPhysicalParquetAttrs(param))
+	hints := hiveParquetComparisons(param)
+	var options []parquet.FileOption
+	if len(hints) > 0 {
+		// Read optional indexes on demand after consulting row-group bounds.
+		options = []parquet.FileOption{parquet.SkipPageIndex(true), parquet.SkipBloomFilters(true)}
+	}
+	err := h.openFile(param, len(hints) == 0 && hasPhysicalParquetAttrs(param), options...)
 	if err != nil {
 		return nil, err
 	}
-	if err := h.initRowGroupSelection(param); err != nil {
+	if param.Extern.HiveTable != nil {
+		if err := validateHiveParquetSchema(param.Ctx, h.file.Root(), param.Extern.HiveTable); err != nil {
+			return nil, err
+		}
+	}
+	if err := h.selectRowGroups(param, hints); err != nil {
 		return nil, err
 	}
 
@@ -113,6 +124,28 @@ func newParquetHandler(param *ExternalParam) (*ParquetHandler, error) {
 		return nil, err
 	}
 
+	if h.hivePagePrefix > 0 && !h.hasNestedCols && !h.rowCountOnly && h.hivePagePrefix < h.rowGroupRows {
+		param.addParquetProfile(process.ParquetProfileStats{PageIndexRowsSkipped: h.rowGroupRows - h.hivePagePrefix})
+		h.rowGroupRows = h.hivePagePrefix
+		for i, pages := range h.pages {
+			if pages != nil {
+				h.pages[i] = &hivePrefixPages{Pages: pages, limit: h.hivePagePrefix, remaining: h.hivePagePrefix}
+			}
+		}
+	}
+	// A positive Bloom probe or unusable index can leave every row selected.
+	// For a small S3 object, one GET is cheaper than hundreds of page ranges.
+	// Retain the validated footer and switch only its underlying data reader.
+	if h.hiveDataReader != nil && h.rowGroupRows == h.file.NumRows() {
+		size := h.file.Size()
+		data := make([]byte, size)
+		if _, err := h.hiveDataReader.ReadAt(data, 0); err != nil {
+			h.cleanup()
+			return nil, h.closePagesOnError(param.Ctx, err)
+		}
+		h.hiveDataReader.ReaderAt = bytes.NewReader(data)
+		param.addParquetProfile(process.ParquetProfileStats{PrefetchBytes: size})
+	}
 	opened = true
 	return &h, nil
 }
@@ -125,10 +158,61 @@ func (h *ParquetHandler) closeFS() {
 	}
 }
 
-func (h *ParquetHandler) initRowGroupSelection(param *ExternalParam) error {
+func (h *ParquetHandler) selectRowGroups(param *ExternalParam, hints []hiveParquetComparison) error {
 	all := h.file.RowGroups()
+	bound := bindHiveParquetComparisons(param, h.file, hints)
+	metadata := h.file.Metadata().RowGroups
+	var pruned, bloomPruned, pagePruned int64
+	selectRange := func(start, end int) {
+		if len(bound) == 0 {
+			h.rowGroups = append(h.rowGroups, all[start:end]...)
+			return
+		}
+		for i := start; i < end; i++ {
+			excluded := false
+			for _, b := range bound {
+				if b.excludes(&metadata[i]) {
+					excluded = true
+					break
+				}
+			}
+			if !excluded && metadata[i].TotalByteSize >= hiveMinIndexedGroupBytes &&
+				(metadata[i].TotalCompressedSize == 0 || metadata[i].TotalCompressedSize >= hiveMinIndexedGroupBytes) {
+				for _, b := range bound[:min(len(bound), 4)] {
+					if b.bloomExcludes(h.file, &metadata[i]) {
+						bloomPruned++
+						excluded = true
+						break
+					}
+					prefix, ok := b.pagePrefix(h.file, &metadata[i])
+					if !ok {
+						continue
+					}
+					if prefix == 0 {
+						pagePruned++
+						excluded = true
+						break
+					}
+					// A partial prefix is enabled for a single whole-file row group.
+					// No later row group may be lost at this file-level boundary.
+					if len(all) == 1 && (h.hivePagePrefix == 0 || prefix < h.hivePagePrefix) {
+						h.hivePagePrefix = prefix
+					}
+				}
+			}
+			if excluded {
+				pruned++
+			} else {
+				h.rowGroups = append(h.rowGroups, all[i])
+			}
+		}
+	}
 	if len(param.ParquetRowGroupShards) == 0 {
-		h.rowGroups = all
+		if len(bound) == 0 {
+			h.rowGroups = all
+		} else {
+			selectRange(0, len(all))
+		}
 	} else {
 		rowGroupStarts := parquetRowGroupStartOrdinals(all)
 		currentFileIndex := 0
@@ -155,7 +239,7 @@ func (h *ParquetHandler) initRowGroupSelection(param *ExternalParam) error {
 					"iceberg row ordinal requires contiguous parquet row group shards for file index %d",
 					currentFileIndex)
 			}
-			h.rowGroups = append(h.rowGroups, all[start:end]...)
+			selectRange(start, end)
 			lastEnd = end
 			matched++
 		}
@@ -163,6 +247,16 @@ func (h *ParquetHandler) initRowGroupSelection(param *ExternalParam) error {
 		if matched == 0 && isIcebergWholeFileTask(param, currentFileIndex) {
 			h.rowGroups = all
 		}
+	}
+	if pruned > 0 {
+		// An empty selection must still validate every projected column and its mapper.
+		if len(h.rowGroups) == 0 {
+			h.rowGroup = all[0]
+			if err := h.prepareColumns(param, true); err != nil {
+				return err
+			}
+		}
+		param.addParquetProfile(process.ParquetProfileStats{RowGroupsPruned: pruned, BloomGroupsPruned: bloomPruned, PageIndexGroupsPruned: pagePruned})
 	}
 	if len(h.rowGroups) == 0 {
 		h.rowGroup = parquet.MultiRowGroup()
@@ -220,7 +314,7 @@ func hasPhysicalParquetAttrs(param *ExternalParam) bool {
 	return false
 }
 
-func (h *ParquetHandler) openFile(param *ExternalParam, prefetchS3 bool) error {
+func (h *ParquetHandler) openFile(param *ExternalParam, prefetchS3 bool, options ...parquet.FileOption) error {
 	var r io.ReaderAt
 	var fileSize int64
 	switch {
@@ -274,6 +368,11 @@ func (h *ParquetHandler) openFile(param *ExternalParam, prefetchS3 bool) error {
 				param:    param,
 			}
 			r = baseReader
+			if len(options) > 0 && param.Extern.ScanType == tree.S3 && len(param.ParquetRowGroupShards) == 0 &&
+				fileSize >= hiveMinIndexedGroupBytes && fileSize <= hiveSmallObjectPrefetchBytes && hasPhysicalParquetAttrs(param) {
+				h.hiveDataReader = &hiveParquetDataReader{ReaderAt: baseReader}
+				r = h.hiveDataReader
+			}
 			if shouldReadAheadParquetRanges(param) {
 				r = &parquetRangeReadAheadReaderAt{
 					reader:   baseReader,
@@ -283,7 +382,7 @@ func (h *ParquetHandler) openFile(param *ExternalParam, prefetchS3 bool) error {
 		}
 	}
 	var err error
-	h.file, err = parquet.OpenFile(r, fileSize, parquetLoadFileOptions(param)...)
+	h.file, err = parquet.OpenFile(r, fileSize, append(options, parquetLoadFileOptions(param)...)...)
 	return moerr.ConvertGoError(param.Ctx, err)
 }
 
@@ -431,6 +530,10 @@ func (h *ParquetHandler) findColumnIgnoreCase(ctx context.Context, name string) 
 }
 
 func (h *ParquetHandler) prepare(param *ExternalParam) error {
+	return h.prepareColumns(param, false)
+}
+
+func (h *ParquetHandler) prepareColumns(param *ExternalParam, schemaOnly bool) error {
 	isLoad := param.Extern != nil && param.Extern.ExternType == int32(plan.ExternType_LOAD)
 	h.timeAssignment = isLoad
 	if h.rowGroup == nil && h.file != nil {
@@ -454,8 +557,8 @@ func (h *ParquetHandler) prepare(param *ExternalParam) error {
 	if err != nil {
 		return err
 	}
-	if icebergMappings != nil {
-		h.icebergNullFill = make([]bool, len(param.Cols))
+	if icebergMappings != nil || param.Extern != nil && param.Extern.HiveTable != nil {
+		h.missingColumnNullFill = make([]bool, len(param.Cols))
 	}
 	var rowGroupChunks []parquet.ColumnChunk
 	if h.rowGroup != nil {
@@ -505,7 +608,7 @@ func (h *ParquetHandler) prepare(param *ExternalParam) error {
 			return err
 		}
 		if col == nil {
-			h.icebergNullFill[colIdx] = true
+			h.missingColumnNullFill[colIdx] = true
 			continue
 		}
 		h.hasPhysicalCol = true
@@ -581,6 +684,9 @@ func (h *ParquetHandler) prepare(param *ExternalParam) error {
 		}
 	}
 
+	if schemaOnly {
+		return nil
+	}
 	if !h.hasPhysicalCol {
 		h.rowCountOnly = true
 	}
@@ -675,6 +781,9 @@ func findParquetColumnForAttr(
 		col, err := columnLookup.find(param.Ctx, attr.ColName)
 		if err != nil {
 			return nil, err
+		}
+		if col == nil && param.Extern != nil && param.Extern.HiveTable != nil && !def.NotNull {
+			return nil, nil
 		}
 		if col == nil {
 			return nil, moerr.NewInvalidInputf(param.Ctx, "column %s not found", attr.ColName)
@@ -5524,7 +5633,7 @@ func (h *ParquetHandler) getData(bat *batch.Batch, param *ExternalParam, proc *p
 	if err != nil {
 		return err
 	}
-	return h.fillIcebergDefaultNullColumns(bat, proc)
+	return h.fillMissingNullColumns(bat, proc)
 }
 
 func (h *ParquetHandler) isFinished() bool {
@@ -5590,12 +5699,12 @@ func (h *ParquetHandler) getDataRowCountOnly(bat *batch.Batch, param *ExternalPa
 	return nil
 }
 
-func (h *ParquetHandler) fillIcebergDefaultNullColumns(bat *batch.Batch, proc *process.Process) error {
+func (h *ParquetHandler) fillMissingNullColumns(bat *batch.Batch, proc *process.Process) error {
 	rowCount := bat.RowCount()
-	if rowCount == 0 || len(h.icebergNullFill) == 0 {
+	if rowCount == 0 || len(h.missingColumnNullFill) == 0 {
 		return nil
 	}
-	for colIdx, fillNull := range h.icebergNullFill {
+	for colIdx, fillNull := range h.missingColumnNullFill {
 		if !fillNull {
 			continue
 		}
@@ -5610,7 +5719,7 @@ func (h *ParquetHandler) fillIcebergDefaultNullColumns(bat *batch.Batch, proc *p
 		}
 		if vec.Length() != rowCount {
 			return moerr.NewInternalErrorf(proc.Ctx,
-				"iceberg null-fill column %d length mismatch: vector length %d, row count %d",
+				"parquet null-fill column %d length mismatch: vector length %d, row count %d",
 				colIdx, vec.Length(), rowCount)
 		}
 	}
@@ -6124,7 +6233,7 @@ func (h *ParquetHandler) generatedBatchBytes(rows int, param *ExternalParam) uin
 	if h.icebergDMLRowOrdinalColIndex >= 0 {
 		addColumn(h.icebergDMLRowOrdinalColIndex, 0, false)
 	}
-	for colIdx, fillNull := range h.icebergNullFill {
+	for colIdx, fillNull := range h.missingColumnNullFill {
 		if fillNull {
 			addColumn(colIdx, 0, false)
 		}

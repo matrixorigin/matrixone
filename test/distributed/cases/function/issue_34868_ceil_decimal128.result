@@ -1,0 +1,28 @@
+select cast(ceil(cast('1.00000000000000000001' as decimal(38,20)),40) as char) as ceil_pos_40,
+cast(ceil(cast('1.00000000000000000001' as decimal(38,20)),39) as char) as ceil_pos_39,
+cast(floor(cast('1.00000000000000000001' as decimal(38,20)),40) as char) as floor_pos_40;
+➤ ceil_pos_40[12,65535,0]  ¦  ceil_pos_39[12,65535,0]  ¦  floor_pos_40[12,65535,0]  𝄀
+1.00000000000000000001  ¦  1.00000000000000000001  ¦  1.00000000000000000001
+select cast(ceil(cast('-1.00000000000000000001' as decimal(38,20)),40) as char) as ceil_neg_40,
+cast(ceil(cast('-1.00000000000000000001' as decimal(38,20)),39) as char) as ceil_neg_39,
+cast(floor(cast('-1.00000000000000000001' as decimal(38,20)),40) as char) as floor_neg_40;
+➤ ceil_neg_40[12,65535,0]  ¦  ceil_neg_39[12,65535,0]  ¦  floor_neg_40[12,65535,0]  𝄀
+-1.00000000000000000001  ¦  -1.00000000000000000001  ¦  -1.00000000000000000001
+select cast(ceil(cast('1.00000000000000000001' as decimal(38,20)),19) as char) as ceil_pos_19,
+cast(ceil(cast('-1.00000000000000000001' as decimal(38,20)),19) as char) as ceil_neg_19,
+cast(floor(cast('1.00000000000000000001' as decimal(38,20)),19) as char) as floor_pos_19,
+cast(floor(cast('-1.00000000000000000001' as decimal(38,20)),19) as char) as floor_neg_19;
+➤ ceil_pos_19[12,65535,0]  ¦  ceil_neg_19[12,65535,0]  ¦  floor_pos_19[12,65535,0]  ¦  floor_neg_19[12,65535,0]  𝄀
+1.0000000000000000001  ¦  -1.0000000000000000000  ¦  1.0000000000000000000  ¦  -1.0000000000000000001
+select ceil(cast(null as decimal(38,20)),40) as ceil_null,
+floor(cast(null as decimal(38,20)),40) as floor_null;
+➤ ceil_null[3,38,20]  ¦  floor_null[3,38,20]  𝄀
+null  ¦  null
+select cast(ceil(cast('1.00000000000000000001' as decimal(38,20)),2147483648) as char) as ceil_pos_int64,
+cast(ceil(cast('-1.00000000000000000001' as decimal(38,20)),2147483648) as char) as ceil_neg_int64;
+➤ ceil_pos_int64[12,65535,0]  ¦  ceil_neg_int64[12,65535,0]  𝄀
+1.00000000000000000001  ¦  -1.00000000000000000001
+select ceil(cast('1.00000000000000000001' as decimal(38,20)),-19);
+Data truncation: data out of range: data type decimal128, ceil(decimal128(38,20),-19)
+select ceil(cast('1.00000000000000000001' as decimal(38,20)),-2147483649);
+Data truncation: data out of range: data type decimal128, ceil(decimal128(38,20),-2147483649)

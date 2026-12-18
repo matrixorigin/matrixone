@@ -995,8 +995,10 @@ const (
 	// JQ_UDF evaluates a CREATE FUNCTION ... LANGUAGE jq call.
 	JQ_UDF = 661
 	// UDA runs a CREATE AGGREGATE aggregate; see UdaFunctionName.
-	UDA                 = 662
-	FUNCTION_END_NUMBER = 663
+	UDA = 662
+	// NATIVE_UDF evaluates a CREATE FUNCTION ... LANGUAGE C or LIB call.
+	NATIVE_UDF          = 663
+	FUNCTION_END_NUMBER = 664
 )
 
 // functionIdRegister is what function we have registered already.
@@ -1678,6 +1680,8 @@ var functionIdRegister = map[string]int32{
 	StarlarkUdfFunctionName: STARLARK_UDF,
 	// Bound only from a jq function call; see JqUdfFunctionName.
 	JqUdfFunctionName: JQ_UDF,
+	// Bound only from a C or LIB function call; see NativeUdfFunctionName.
+	NativeUdfFunctionName: NATIVE_UDF,
 	// Bound only from a user-defined aggregate call; see UdaFunctionName.
 	UdaFunctionName: UDA,
 

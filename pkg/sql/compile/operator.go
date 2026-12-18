@@ -496,6 +496,7 @@ func dupOperatorWithContext(sourceOp vm.Operator, index int, maxParallel int, du
 				},
 			},
 		)
+		op.HiveRuntimeProbe, op.HiveRuntimeEnabled = t.HiveRuntimeProbe, t.HiveRuntimeEnabled
 		op.ProjectList = t.ProjectList
 		op.SetInfo(&info)
 		return op
@@ -695,6 +696,7 @@ func dupOperatorWithContext(sourceOp vm.Operator, index int, maxParallel int, du
 		op.Typs = t.Typs
 		op.IndexSearchScan = plan2.DeepCopyIndexSearchScan(t.IndexSearchScan)
 		op.VectorAttrs = slices.Clone(t.VectorAttrs)
+		op.MembershipSpec = t.MembershipSpec
 		op.TxnOffset = t.TxnOffset
 		if t.TableFunction != nil {
 			op.TableFunction = table_function.NewArgument()
@@ -1511,6 +1513,9 @@ func constructExternal(node *plan.Node, param *tree.ExternParam, ctx context.Con
 			},
 		},
 	)
+	if param.HivePartitioning && len(node.RuntimeFilterProbeList) == 1 {
+		op.HiveRuntimeProbe = node.RuntimeFilterProbeList[0]
+	}
 	if len(arrowRuntime) > 0 && arrowRuntime[0] != nil {
 		op.Es.ArrowObjectIdentities = arrowRuntime[0].identitiesFor(fileList)
 		op.Es.ArrowRecordBatchShards = arrowRuntime[0].shardsFor(fileList)
@@ -3486,6 +3491,12 @@ func constructApply(n, right *plan.Node, applyType int, proc *process.Process) *
 		arg.VectorAttrs = make([]string, len(right.TableDef.Cols))
 		for i, col := range right.TableDef.Cols {
 			arg.VectorAttrs[i] = col.GetOriginCaseName()
+		}
+		for _, spec := range right.RuntimeFilterProbeList {
+			if spec != nil && spec.UseMembershipFilter {
+				arg.MembershipSpec = spec
+				break
+			}
 		}
 	} else {
 		arg.TableFunction = constructTableFunction(right, nil)

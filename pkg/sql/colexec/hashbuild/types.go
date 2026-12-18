@@ -169,9 +169,10 @@ type container struct {
 // handoff. Keeping all tokens together prevents a file from becoming an
 // unaccounted orphan on partial failures.
 type spillFileBundle struct {
-	mu       sync.Mutex
-	entries  map[int]*spillFileEntry
-	released bool
+	mu          sync.Mutex
+	entries     map[int]*spillFileEntry
+	released    bool
+	writeWindow uint64
 }
 
 type spillFileEntry struct {
@@ -330,11 +331,10 @@ func (b *spillFileBundle) admitWrite(bucket int, budget *process.ExecutionResour
 	// Only the append crossing the default window can benefit from a larger
 	// grant. If admission fails, continue with the bounded default.
 	const small = spillio.DefaultWriteCacheBytes
-	const large = 4 << 20
-	if entry.bytes <= small && size > small-entry.bytes && budget.Cap()/128 >= large {
-		entry.cacheToken, _ = budget.ReserveTransientMemory(large)
+	if entry.bytes <= small && size > small-entry.bytes && b.writeWindow > small {
+		entry.cacheToken, _ = budget.ReserveTransientMemory(b.writeWindow)
 		if entry.cacheToken != nil {
-			entry.writeCache.GrowWindow(large)
+			entry.writeCache.GrowWindow(int64(b.writeWindow))
 		}
 	}
 	return nil
@@ -841,14 +841,11 @@ func (hashBuild *HashBuild) Reset(proc *process.Process, pipelineFailed bool, er
 	hashBuild.ctr.runtimeFilterIn = false
 	if !hashBuild.ctr.runtimeFilterDone {
 		if pipelineFailed || err != nil {
-			// A failed build must complete the runtime-filter dependency with
-			// PASS.  DROP would incorrectly filter all probe rows because no
-			// unique keys were published.
-			message.FinalizeRuntimeFilterOnBuildError(hashBuild.RuntimeFilterSpec, proc.GetMessageBoard())
+			hashBuild.finalizeFailedRuntimeFilter(proc, err)
 		} else {
 			message.FinalizeRuntimeFilter(hashBuild.RuntimeFilterSpec, runtimeSucceed, proc.GetMessageBoard())
+			hashBuild.ctr.runtimeFilterDone = hashBuild.RuntimeFilterSpec != nil
 		}
-		hashBuild.ctr.runtimeFilterDone = hashBuild.RuntimeFilterSpec != nil
 	}
 	// The domain belongs to this execution; compile binds a new one per run.
 	hashBuild.completeLocalDomain(true)

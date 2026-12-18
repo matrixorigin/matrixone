@@ -26,7 +26,7 @@ import (
 )
 
 func TestPrefixInVarbinarySQL(t *testing.T) {
-	RunBaseClusterTests(t, func(c Cluster) {
+	RunSingleCNBaseClusterTests(t, func(c Cluster) {
 		cn, err := c.GetCNService(0)
 		require.NoError(t, err)
 		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))

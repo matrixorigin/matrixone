@@ -168,9 +168,10 @@ type remoteAllocationStatementGroup struct {
 }
 
 type remoteAllocationStatementParticipant struct {
-	group    *remoteAllocationStatementGroup
-	cancel   func(error)
-	finished bool
+	group     *remoteAllocationStatementGroup
+	ownedPool *mpool.MPool
+	cancel    func(error)
+	finished  bool
 
 	stageOnce  sync.Once
 	finishOnce sync.Once
@@ -443,6 +444,15 @@ func releaseRemoteAllocationStatementGroup(group *remoteAllocationStatementGroup
 		delete(remoteAllocationStatementGroups.byKey, group.key)
 	}
 	remoteAllocationStatementGroups.Unlock()
+
+	// Finalization excludes new participants and all registered RPCs have
+	// finished. This also runs when the registration timer closes the group.
+	for _, p := range group.participants {
+		if p.ownedPool != nil {
+			mpool.DeleteMPool(p.ownedPool)
+			p.ownedPool = nil
+		}
+	}
 }
 
 func cancelRemoteAllocationStatementParticipants(

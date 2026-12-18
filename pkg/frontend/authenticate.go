@@ -72,6 +72,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/taskservice"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/udf"
+	nativeudf "github.com/matrixorigin/matrixone/pkg/udf/native"
 	pythonudf "github.com/matrixorigin/matrixone/pkg/udf/python"
 	"github.com/matrixorigin/matrixone/pkg/util/fault"
 	"github.com/matrixorigin/matrixone/pkg/util/metric/mometric"
@@ -1027,6 +1028,7 @@ var (
 		icebergsql.TablePublishJobs:     0,
 		icebergsql.TableOrphanFiles:     0,
 		icebergsql.TableMaintenanceJobs: 0,
+		catalog.HiveCatalogs:            0,
 		mongodb.TableConnections:        0,
 		mongodb.TableMappings:           0,
 	}
@@ -1093,6 +1095,7 @@ var (
 		icebergsql.PublishJobsDDL,
 		icebergsql.OrphanFilesDDL,
 		icebergsql.MaintenanceJobsDDL,
+		catalog.HiveCatalogsDDL,
 		mongodb.ConnectionsDDL,
 		mongodb.MappingsDDL,
 	}
@@ -1128,6 +1131,7 @@ var (
 		"mo_iceberg_principal_map",
 		"mo_iceberg_catalogs",
 		"mo_mongodb_tables",
+		catalog.HiveCatalogs,
 		"mo_mongodb_connections",
 	}
 	dropIntegrationCatalogSQL       = dropTenantCatalogTables(dropIntegrationTables...)
@@ -6962,7 +6966,7 @@ func determinePrivilegeSetOfStatement(stmt tree.Statement) *privilege {
 		dbName = string(st.Name)
 		writeDatabaseTargets = append(writeDatabaseTargets, string(st.Name))
 	case *tree.CreateIcebergCatalog, *tree.AlterIcebergCatalog, *tree.DropIcebergCatalog,
-		*tree.CreateMongoDBConnection, *tree.AlterMongoDBConnection, *tree.DropMongoDBConnection:
+		*tree.CreateHiveCatalog, *tree.DropHiveCatalog, *tree.CreateMongoDBConnection, *tree.AlterMongoDBConnection, *tree.DropMongoDBConnection:
 		objType = objectTypeNone
 		kind = privilegeKindSpecial
 		special = specialTagAdmin
@@ -7242,7 +7246,7 @@ func determinePrivilegeSetOfStatement(stmt tree.Statement) *privilege {
 		*tree.ShowGrants, *tree.ShowCollation, *tree.ShowIndex,
 		*tree.ShowTableNumber, *tree.ShowColumnNumber,
 		*tree.ShowTableValues, *tree.ShowNodeList, *tree.ShowRolesStmt,
-		*tree.ShowLocks, *tree.ShowFunctionOrProcedureStatus, *tree.ShowPublications, *tree.ShowSubscriptions, *tree.ShowCcprSubscriptions, *tree.ShowPublicationCoverage,
+		*tree.ShowLocks, *tree.ShowFunctionOrProcedureStatus, *tree.ShowCreateRoutine, *tree.ShowPublications, *tree.ShowSubscriptions, *tree.ShowCcprSubscriptions, *tree.ShowPublicationCoverage,
 		*tree.ShowBackendServers, *tree.ShowStages,
 		*tree.ShowRecoveryWindow,
 		*tree.ShowSQLTasks, *tree.ShowSQLTaskRuns,
@@ -7253,7 +7257,7 @@ func determinePrivilegeSetOfStatement(stmt tree.Statement) *privilege {
 		kind = privilegeKindNone
 		canExecInRestricted = true
 	case *tree.ShowIcebergCatalogs, *tree.ShowIcebergNamespaces, *tree.ShowIcebergTables,
-		*tree.ShowMongoDBConnections:
+		*tree.ShowHiveMetadata, *tree.ShowMongoDBConnections:
 		objType = objectTypeNone
 		kind = privilegeKindSpecial
 		special = specialTagAdmin
@@ -11452,8 +11456,8 @@ func authenticateUserCanExecuteStatementWithObjectTypeNone(ctx context.Context, 
 			*tree.ShowIcebergCatalogs, *tree.ShowIcebergNamespaces, *tree.ShowIcebergTables:
 			yes, err := checkIcebergCatalogPrivilege()
 			return yes, stats, err
-		case *tree.CreateMongoDBConnection, *tree.AlterMongoDBConnection, *tree.DropMongoDBConnection,
-			*tree.ShowMongoDBConnections:
+		case *tree.CreateHiveCatalog, *tree.DropHiveCatalog, *tree.CreateMongoDBConnection, *tree.AlterMongoDBConnection, *tree.DropMongoDBConnection,
+			*tree.ShowHiveMetadata, *tree.ShowMongoDBConnections:
 			return tenant.IsAdminRole(), stats, nil
 		}
 	}
@@ -12790,9 +12794,9 @@ func newScriptFunctionBody(ctx context.Context, cf *tree.CreateFunction, languag
 	if err != nil {
 		return "", err
 	}
+	var retType types.Type
 	if returns == nil {
-		retType, err := plan2.GetFunctionTypeFromAst(cf.ReturnType.SingleType())
-		if err != nil {
+		if retType, err = plan2.GetFunctionTypeFromAst(cf.ReturnType.SingleType()); err != nil {
 			return "", err
 		}
 		if err := function.CheckScriptSignature(language, argTypes, retType); err != nil {
@@ -12805,7 +12809,21 @@ func newScriptFunctionBody(ctx context.Context, cf *tree.CreateFunction, languag
 			}
 		}
 	}
-	return function.NewScriptRoutineBody(ctx, language, cf.Handler, cf.Body, argNames, argTypes, returns)
+	return function.NewScriptRoutineBody(ctx, language, cf.Handler, cf.Body, cf.Mode, cf.NullPolicy, argNames, argTypes, retType, returns)
+}
+
+// checkNativeFunctionCreator refuses a C or LIB function to anyone but the
+// sys account's root or a user acting as its moadmin: native code runs in the
+// CN's address space, with access to every account's data.
+func checkNativeFunctionCreator(tenant *TenantInfo, language string) error {
+	if err := nativeudf.Enabled(); err != nil {
+		return err
+	}
+	if tenant == nil || !tenant.IsSysTenant() || (tenant.GetUser() != rootName && !tenant.IsMoAdminRole()) {
+		return moerr.NewInternalErrorNoCtxf("do not have privilege to execute the statement: LANGUAGE %s functions are created by the sys account's root or moadmin only",
+			function.ScriptLanguageLabel(language))
+	}
+	return nil
 }
 
 // multiReturnValues is the values of a RETURNS (t1, ..., tN) declaration, nil
@@ -12829,6 +12847,10 @@ func InitFunction(ses *Session, execCtx *ExecCtx, tenant *TenantInfo, cf *tree.C
 	if cf.Aggregate != nil {
 		return initAggregate(ses, execCtx, tenant, cf)
 	}
+	if cf.Callbacks != nil {
+		// RETURNS TABLE (...) (NEXTFUNC = ...): a callback table function.
+		cf.Language = udf.LanguageCallback
+	}
 	isPython := strings.EqualFold(cf.Language, string(tree.PYTHON))
 	scriptLanguage := strings.ToLower(cf.Language)
 	isScript := function.IsScriptLanguage(scriptLanguage)
@@ -12848,6 +12870,11 @@ func InitFunction(ses *Session, execCtx *ExecCtx, tenant *TenantInfo, cf *tree.C
 	var pythonReturns function.PythonRoutineBody
 	if isPython {
 		if err := ensurePythonUdfRuntimeReady(execCtx.reqCtx, ses); err != nil {
+			return err
+		}
+	}
+	if function.IsNativeLanguage(scriptLanguage) {
+		if err := checkNativeFunctionCreator(tenant, scriptLanguage); err != nil {
 			return err
 		}
 	}
@@ -12880,8 +12907,10 @@ func InitFunction(ses *Session, execCtx *ExecCtx, tenant *TenantInfo, cf *tree.C
 		if returnDescriptor, err = plan2.EncodeTableUdfReturnDescriptor(execCtx.reqCtx, cf.Args, cf.ReturnType.Columns); err != nil {
 			return err
 		}
-		if err = plan2.ValidateSQLTableUdfBody(execCtx.reqCtx, cf.Body, sessionSQLModeForParser(ses)); err != nil {
-			return err
+		if cf.Callbacks == nil {
+			if err = plan2.ValidateSQLTableUdfBody(execCtx.reqCtx, cf.Body, sessionSQLModeForParser(ses)); err != nil {
+				return err
+			}
 		}
 	} else if cf.ReturnType.Multi() {
 		retTypeStr = function.MultiReturnTypeName(len(cf.ReturnType.Values))
@@ -12950,7 +12979,11 @@ func InitFunction(ses *Session, execCtx *ExecCtx, tenant *TenantInfo, cf *tree.C
 
 	sqlMode := sessionSQLModeForParser(ses)
 	var body string
-	if isScript {
+	if cf.Callbacks != nil {
+		if body, err = newUdtfCatalogBody(execCtx.reqCtx, ses, dbName, cf.Callbacks, returnDescriptor); err != nil {
+			return err
+		}
+	} else if isScript {
 		// Check the whole definition before the catalog transaction: the
 		// types must map to the language, and the body must compile (a
 		// Starlark body must also run and define a handler that takes every
@@ -13883,7 +13916,7 @@ func insertSQLRevision(ctx context.Context, bh BackgroundExec, definition userDe
 		%d, %d, %d, "%s", "%s", "%s", "%s", "%s", "%s", %d, "", "", "", "", "", "%s", "VOLATILE", "%s", "%s", "DEFINER");`,
 		functionID, revision, namespace, quote(definition.name), quote(definition.args),
 		quote(definition.argTypes), quote(definition.retType), quote(definition.body), quote(definition.lang),
-		schemaVersion, quote(udf.NullCallHandler), quote(fingerprint), created,
+		schemaVersion, quote(function.InProcessNullPolicy(language, definition.body)), quote(fingerprint), created,
 	)
 	return bh.Exec(ctx, sql)
 }
