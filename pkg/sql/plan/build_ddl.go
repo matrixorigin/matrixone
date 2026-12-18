@@ -721,30 +721,22 @@ func preserveIndexSessionVars(p *Plan, src *plan.TableDef) error {
 	return nil
 }
 
-// preserveChecksForCreateLike installs deep copies of the source table's
-// structured CHECK metadata after the LIKE table skeleton has been rebuilt.
-// OriginSql is formatted for the source table's creation SQL mode, so it must
-// not be reparsed in the LIKE session's mode.
-func preserveChecksForCreateLike(p *Plan, src *plan.TableDef) {
-	if p == nil || src == nil || len(src.Checks) == 0 {
-		return
-	}
-	ct := p.GetDdl().GetCreateTable()
-	if ct == nil || ct.GetTableDef() == nil {
-		return
-	}
-	dstChecks := make([]*plan.CheckDef, len(src.Checks))
-	for i, srcCheck := range src.Checks {
-		if srcCheck == nil {
+// preserveChecksForCreateLike installs the source's structured CHECK metadata
+// without reparsing expressions written under a different SQL mode.
+func preserveChecksForCreateLike(ctx context.Context, target, source *TableDef) error {
+	for _, check := range source.Checks {
+		if check == nil {
 			continue
 		}
-		dstChecks[i] = &plan.CheckDef{
-			Name:      srcCheck.Name,
-			Check:     DeepCopyExpr(srcCheck.Check),
-			OriginSql: srcCheck.OriginSql,
+		bound, err := replayBoundSchemaExpr(ctx, check.Check, source.Cols, target.Cols)
+		if err != nil {
+			return err
 		}
+		target.Checks = append(target.Checks, &plan.CheckDef{
+			Name: check.Name, Check: bound, OriginSql: check.OriginSql,
+		})
 	}
-	ct.GetTableDef().Checks = dstChecks
+	return nil
 }
 
 func bindLegacyChecks(
@@ -1070,7 +1062,9 @@ func buildCreateTable(
 				return nil, err
 			}
 			if !includeChecks {
-				preserveChecksForCreateLike(p, tableDef)
+				if err := preserveChecksForCreateLike(ctx.GetContext(), p.GetDdl().GetCreateTable().TableDef, tableDef); err != nil {
+					return nil, err
+				}
 			}
 			return p, nil
 		}
@@ -2565,6 +2559,38 @@ func schemaExprMatchesSQL(ctx context.Context, target tree.Expr, sql string) boo
 	expr := unwrapParenExpr(schemaSelectExpr(stmt))
 	return expr != nil && formatCheckConstraintExpr(expr, tree.WithNormalizedExprNames()) ==
 		formatCheckConstraintExpr(unwrapParenExpr(target), tree.WithNormalizedExprNames())
+}
+
+// Reconstructed CREATE statements emit visible columns in catalog order. The
+// slot in that stream identifies the source column even though the destination
+// has no catalog IDs yet. Verify the layout before translating any references.
+func replayBoundSchemaExpr(ctx context.Context, bound *plan.Expr, source, target []*ColDef) (*plan.Expr, error) {
+	positions := make([]int32, len(source))
+	dest := 0
+	for i, col := range source {
+		positions[i] = -1
+		if col.Hidden || col.Name == catalog.Row_ID {
+			continue
+		}
+		if dest == len(target) || !sqlcompat.EqualFold(col.Name, target[dest].Name) {
+			return nil, moerr.NewInternalError(ctx, "schema reconstruction changed the column order")
+		}
+		positions[i] = int32(dest)
+		dest++
+	}
+	expr := DeepCopyExpr(bound)
+	err := visitPlanExprTree(expr, func(node *plan.Expr) error {
+		ref := node.GetCol()
+		if ref == nil {
+			return nil
+		}
+		if ref.RelPos != 0 || ref.ColPos < 0 || int(ref.ColPos) >= len(positions) || positions[ref.ColPos] < 0 {
+			return moerr.NewInternalError(ctx, "invalid bound column reference in schema reconstruction")
+		}
+		ref.ColPos = positions[ref.ColPos]
+		return nil
+	})
+	return expr, err
 }
 
 func formatCheckConstraintExpr(expr tree.Expr, extra ...tree.FmtCtxOption) string {
@@ -5061,6 +5087,10 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext, ref *Obj
 
 			if oldColNameOrigin == newColNameOrigin {
 				continue
+			}
+
+			if err := checkColumnWithCheckDependency(ctx.GetContext(), tableDef, col); err != nil {
+				return nil, err
 			}
 
 			sqls, err := updateRenameColumnInTableDef(

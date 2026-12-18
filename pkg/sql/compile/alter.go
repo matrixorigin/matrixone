@@ -2185,7 +2185,8 @@ func (s *Scope) AlterTableCopy(c *Compile) (err error) {
 	dropSql := "drop table " + sqlquote.QualifiedIdent(dbName, tblName)
 	// COPY's private drop retains table-level publications. A replacement
 	// with an already published successor only retires the old lineage row.
-	dropOpts := executor.StatementOption{}.WithIgnoreForeignKey().WithIgnorePublish()
+	dropOpts := executor.StatementOption{}.WithIgnoreForeignKey().WithIgnorePublish().
+		WithReplacementTable(originRel.GetTableIdentity())
 	if lineagePlan.scopedReplacement {
 		dropOpts = dropOpts.WithAlterCopyLineageReplacement()
 	}

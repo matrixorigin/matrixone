@@ -28,6 +28,7 @@ type DMLContext struct {
 	tableDefs            []*plan.TableDef
 	aliases              []string
 	isClusterTable       []bool
+	repartitionUnchanged bool
 
 	updateCol2Expr []map[string]tree.Expr // This slice index correspond to tableDefs
 	updatePartCol  []bool                 //If update cols contains col that Partition expr used
