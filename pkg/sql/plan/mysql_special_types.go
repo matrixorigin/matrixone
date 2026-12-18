@@ -23,9 +23,11 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/geo"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
@@ -559,6 +561,177 @@ func binderInjectedMySQLSpecialTypeDisplayRef(expr *plan.Expr) (*plan.Expr, bool
 		return nil, false
 	}
 	return fn.Args[1], true
+}
+
+// foldConstEnumOrSetDefaultExpr evaluates a constant-argument catalog default
+// conversion for an ENUM or SET column (such as cast_value_to_index or
+// cast_set_value_to_index) into a typed ENUM/SET literal so DEFAULT(col)
+// preserves a deterministic typed constant through binding.
+func foldConstEnumOrSetDefaultExpr(ctx context.Context, colTyp plan.Type, expr *plan.Expr, proc *process.Process) (*plan.Expr, bool, error) {
+	if proc == nil || expr == nil || !isEnumOrSetPlanType(&colTyp) {
+		return nil, false, nil
+	}
+	fn := expr.GetF()
+	if fn == nil || fn.Func == nil || len(fn.Args) == 0 {
+		return nil, false, nil
+	}
+	switch fn.Func.ObjName {
+	case moEnumCastValueToIndexFun, moEnumCastIndexValueToIndexFun,
+		moSetCastValueToIndexFun, moSetCastIndexValueToIndexFun:
+	default:
+		return nil, false, nil
+	}
+	for _, arg := range fn.Args {
+		if arg == nil || arg.GetLit() == nil {
+			return nil, false, nil
+		}
+	}
+	evalProc := processForBoundExpr(ctx, expr, proc)
+	executor, err := colexec.NewExpressionExecutor(evalProc, expr)
+	if err != nil {
+		return nil, false, err
+	}
+	defer executor.Free()
+	vec, err := executor.Eval(evalProc, []*batch.Batch{batch.EmptyForConstFoldBatch}, nil)
+	if err != nil {
+		return nil, false, err
+	}
+	if vec.Length() == 0 || vec.IsNull(0) {
+		return typedNullExpr(colTyp), true, nil
+	}
+	typ := colTyp
+	typ.NotNullable = true
+	if isEnumPlanType(&colTyp) {
+		ordinal := vector.GetFixedAtWithTypeCheck[types.Enum](vec, 0)
+		return &plan.Expr{
+			Typ: typ,
+			Expr: &plan.Expr_Lit{
+				Lit: &plan.Literal{
+					Value: &plan.Literal_EnumVal{EnumVal: uint32(ordinal)},
+				},
+			},
+		}, true, nil
+	}
+	bits := vector.GetFixedAtWithTypeCheck[uint64](vec, 0)
+	return &plan.Expr{
+		Typ: typ,
+		Expr: &plan.Expr_Lit{
+			Lit: &plan.Literal{
+				Value: &plan.Literal_U64Val{U64Val: bits},
+			},
+		},
+	}, true, nil
+}
+
+// foldConstMySQLSpecialTypeDisplayWrappers folds binder-synthesized ENUM/SET
+// display wrappers (`cast_index_to_value` / `cast_index_to_set_value`) whose
+// operand is a typed ENUM/SET constant literal (such as resolved DEFAULT(col))
+// into deterministic VARCHAR constants while preserving display collation
+// metadata. Non-constant operands and user-authored display calls remain
+// untouched so schema volatility checks stay strict.
+func foldConstMySQLSpecialTypeDisplayWrappers(ctx context.Context, expr *plan.Expr) (*plan.Expr, error) {
+	if expr == nil {
+		return nil, nil
+	}
+	if fn := expr.GetF(); fn != nil && fn.Func != nil {
+		for i, arg := range fn.Args {
+			if arg == nil {
+				continue
+			}
+			folded, err := foldConstMySQLSpecialTypeDisplayWrappers(ctx, arg)
+			if err != nil {
+				return nil, err
+			}
+			fn.Args[i] = folded
+		}
+		if validMySQLSpecialDisplayCall(fn) {
+			operand := fn.Args[1]
+			if lit := operand.GetLit(); lit != nil && isEnumOrSetPlanType(&operand.Typ) {
+				outTyp := expr.Typ
+				if lit.Isnull {
+					outTyp.NotNullable = false
+					return &plan.Expr{
+						Typ: outTyp,
+						Expr: &plan.Expr_Lit{
+							Lit: &plan.Literal{Isnull: true},
+						},
+					}, nil
+				}
+				if isEnumPlanType(&operand.Typ) {
+					var ordinal uint64
+					switch v := lit.Value.(type) {
+					case *plan.Literal_EnumVal:
+						ordinal = uint64(v.EnumVal)
+					case *plan.Literal_U16Val:
+						ordinal = uint64(v.U16Val)
+					case *plan.Literal_U32Val:
+						ordinal = uint64(v.U32Val)
+					case *plan.Literal_U64Val:
+						ordinal = v.U64Val
+					case *plan.Literal_I64Val:
+						if v.I64Val < 0 {
+							return nil, moerr.NewInternalErrorf(ctx, "parse MySQL enum failed: invalid negative index %d", v.I64Val)
+						}
+						ordinal = uint64(v.I64Val)
+					default:
+						return expr, nil
+					}
+					members, err := types.DecodeEnumMembers(operand.Typ.Enumvalues, operand.Typ.GetEnumEncoding())
+					if err != nil {
+						return nil, err
+					}
+					var label string
+					if ordinal != 0 {
+						if ordinal > uint64(len(members)) {
+							return nil, moerr.NewInternalErrorf(ctx, "parse MySQL enum failed: index %d overflow enum boundary [1, %d]", ordinal, len(members))
+						}
+						label = members[ordinal-1]
+					}
+					outTyp.NotNullable = true
+					return &plan.Expr{
+						Typ: outTyp,
+						Expr: &plan.Expr_Lit{
+							Lit: &plan.Literal{
+								Value: &plan.Literal_Sval{Sval: label},
+							},
+						},
+					}, nil
+				}
+				if isSetPlanType(&operand.Typ) {
+					u64, ok := lit.Value.(*plan.Literal_U64Val)
+					if !ok {
+						return expr, nil
+					}
+					label, err := types.ParseSetIndex(operand.Typ.Enumvalues, u64.U64Val)
+					if err != nil {
+						return nil, err
+					}
+					outTyp.NotNullable = true
+					return &plan.Expr{
+						Typ: outTyp,
+						Expr: &plan.Expr_Lit{
+							Lit: &plan.Literal{
+								Value: &plan.Literal_Sval{Sval: label},
+							},
+						},
+					}, nil
+				}
+			}
+		}
+	}
+	if list := expr.GetList(); list != nil {
+		for i, entry := range list.List {
+			if entry == nil {
+				continue
+			}
+			folded, err := foldConstMySQLSpecialTypeDisplayWrappers(ctx, entry)
+			if err != nil {
+				return nil, err
+			}
+			list.List[i] = folded
+		}
+	}
+	return expr, nil
 }
 
 // makeInsertIgnoreMySQLSpecialTypeConstExpr implements MySQL's INSERT IGNORE

@@ -15907,7 +15907,24 @@ func resolveColumnDefaultFuncExpr(
 		}
 		return typedNullExpr(col.Typ), nil
 	}
-	return getDefaultExprForAssignment(ctx, col, ownerDb, proc, false)
+	defExpr, err := getDefaultExprForAssignment(ctx, col, ownerDb, proc, false)
+	if err != nil {
+		return nil, err
+	}
+	if isEnumOrSetPlanType(&col.Typ) && defExpr != nil {
+		if defExpr.GetLit() == nil {
+			if folded, ok, foldErr := foldConstEnumOrSetDefaultExpr(ctx, col.Typ, defExpr, proc); foldErr != nil {
+				return nil, foldErr
+			} else if ok {
+				return folded, nil
+			}
+		} else if defExpr.Typ.Enumvalues == "" {
+			typ := col.Typ
+			typ.NotNullable = !defExpr.GetLit().Isnull
+			defExpr.Typ = typ
+		}
+	}
+	return defExpr, nil
 }
 
 func typedNullExpr(typ plan.Type) *plan.Expr {

@@ -1693,6 +1693,9 @@ func bindGeneratedExprAST(
 	if err = RequirePersistedIPFunctionProtocolForAuthoring(bindCtx, proc, planExpr); err != nil {
 		return nil, err
 	}
+	if planExpr, err = foldConstMySQLSpecialTypeDisplayWrappers(bindCtx, planExpr); err != nil {
+		return nil, err
+	}
 
 	if err := checkSchemaExprForVolatileFunc(bindCtx, planExpr, true); err != nil {
 		return nil, err

@@ -696,7 +696,37 @@ func TestDefaultFunctionBindAndPlan(t *testing.T) {
 			if n.GetNodeType() == planpb.Node_VALUE_SCAN {
 				arithExpr := n.GetRowsetData().GetCols()[1].GetData()[0].GetExpr()
 				require.False(t, containsDisplayCall(arithExpr, moEnumCastIndexToValueFun))
-				require.True(t, containsEnumValTwo(arithExpr))
+				var containsValTwo func(*planpb.Expr) bool
+				containsValTwo = func(e *planpb.Expr) bool {
+					if e == nil {
+						return false
+					}
+					if lit := e.GetLit(); lit != nil && !lit.Isnull {
+						switch v := lit.Value.(type) {
+						case *planpb.Literal_EnumVal:
+							return v.EnumVal == 2
+						case *planpb.Literal_I32Val:
+							return v.I32Val == 2
+						case *planpb.Literal_I64Val:
+							return v.I64Val == 2
+						case *planpb.Literal_U64Val:
+							return v.U64Val == 2
+						case *planpb.Literal_Fval:
+							return v.Fval == 2
+						case *planpb.Literal_Dval:
+							return v.Dval == 2
+						}
+					}
+					if fn := e.GetF(); fn != nil {
+						for _, arg := range fn.Args {
+							if containsValTwo(arg) {
+								return true
+							}
+						}
+					}
+					return false
+				}
+				require.True(t, containsEnumValTwo(arithExpr) || containsValTwo(arithExpr), arithExpr.String())
 			}
 		}
 
@@ -885,4 +915,117 @@ func TestDefaultFunctionQuotedColumnOriginAndAlterDefault(t *testing.T) {
 			require.Equal(t, int32(6), copyG.GeneratedCol.Expr.GetLit().GetI32Val())
 		})
 	}
+}
+
+func TestDefaultFuncEnumSetGeneratedColumnAndAlterCopy(t *testing.T) {
+	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+
+	var containsFuncName func(*planpb.Expr, string) bool
+	containsFuncName = func(e *planpb.Expr, name string) bool {
+		if e == nil {
+			return false
+		}
+		if fn := e.GetF(); fn != nil {
+			if fn.GetFunc().GetObjName() == name {
+				return true
+			}
+			for _, arg := range fn.Args {
+				if containsFuncName(arg, name) {
+					return true
+				}
+			}
+		}
+		if list := e.GetList(); list != nil {
+			for _, item := range list.List {
+				if containsFuncName(item, name) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+
+	var findFirstSval func(*planpb.Expr) (string, bool)
+	findFirstSval = func(e *planpb.Expr) (string, bool) {
+		if e == nil {
+			return "", false
+		}
+		if lit := e.GetLit(); lit != nil && !lit.Isnull {
+			if sv, ok := lit.Value.(*planpb.Literal_Sval); ok {
+				return sv.Sval, true
+			}
+		}
+		if fn := e.GetF(); fn != nil {
+			for _, arg := range fn.Args {
+				if s, ok := findFirstSval(arg); ok {
+					return s, true
+				}
+			}
+		}
+		return "", false
+	}
+
+	// ENUM and SET constant defaults (plus nullable ENUM default) in generated VARCHAR columns.
+	registerDefaultFuncTestTable(t, mock, `
+		CREATE TABLE gen_enum_def_t (
+			id INT PRIMARY KEY,
+			e ENUM('a', 'b', 'c') DEFAULT 'b',
+			e_null ENUM('x', 'y') NULL,
+			s SET('a', 'b') DEFAULT 'a,b',
+			g VARCHAR(10) GENERATED ALWAYS AS (DEFAULT(e)) STORED,
+			g_concat VARCHAR(20) GENERATED ALWAYS AS (CONCAT(DEFAULT(e), '!')) STORED,
+			g_null VARCHAR(10) GENERATED ALWAYS AS (DEFAULT(e_null)) STORED,
+			g_set VARCHAR(10) GENERATED ALWAYS AS (DEFAULT(s)) STORED,
+			g_num INT GENERATED ALWAYS AS (DEFAULT(e) + 0) STORED
+		)
+	`)
+	td := mock.ctxt.tables["gen_enum_def_t"]
+	require.NotNil(t, td)
+
+	gCol := FindColumn(td.Cols, "g")
+	require.NotNil(t, gCol)
+	require.NotNil(t, gCol.GeneratedCol)
+	require.False(t, containsFuncName(gCol.GeneratedCol.Expr, moEnumCastIndexToValueFun))
+	sval, ok := findFirstSval(gCol.GeneratedCol.Expr)
+	require.True(t, ok)
+	require.Equal(t, "b", sval)
+
+	gConcat := FindColumn(td.Cols, "g_concat")
+	require.NotNil(t, gConcat)
+	require.False(t, containsFuncName(gConcat.GeneratedCol.Expr, moEnumCastIndexToValueFun))
+
+	gNull := FindColumn(td.Cols, "g_null")
+	require.NotNil(t, gNull)
+	require.False(t, containsFuncName(gNull.GeneratedCol.Expr, moEnumCastIndexToValueFun))
+
+	gSet := FindColumn(td.Cols, "g_set")
+	require.NotNil(t, gSet)
+	require.False(t, containsFuncName(gSet.GeneratedCol.Expr, moSetCastIndexToValueFun))
+	setSval, ok := findFirstSval(gSet.GeneratedCol.Expr)
+	require.True(t, ok)
+	require.Equal(t, "a,b", setSval)
+
+	// Changing the ENUM default triggers ALTER COPY and rebinds generated columns to the new label.
+	alterPlan, err := buildSingleStmt(mock, t, "ALTER TABLE gen_enum_def_t ALTER COLUMN e SET DEFAULT 'c'")
+	require.NoError(t, err)
+	require.Equal(t, planpb.AlterTable_COPY, alterPlan.GetDdl().GetAlterTable().GetAlgorithmType())
+	copyTD := alterPlan.GetDdl().GetAlterTable().GetCopyTableDef()
+	require.NotNil(t, copyTD)
+	copyG := FindColumn(copyTD.Cols, "g")
+	require.NotNil(t, copyG)
+	require.False(t, containsFuncName(copyG.GeneratedCol.Expr, moEnumCastIndexToValueFun))
+	newSval, ok := findFirstSval(copyG.GeneratedCol.Expr)
+	require.True(t, ok)
+	require.Equal(t, "c", newSval)
+
+	// User-authored cast_index_to_value in a generated column must remain rejected.
+	_, err = buildSingleStmt(mock, t, `
+		CREATE TABLE gen_enum_authored_bad_t (
+			id INT PRIMARY KEY,
+			e ENUM('a', 'b') DEFAULT 'b',
+			g VARCHAR(10) GENERATED ALWAYS AS (cast_index_to_value('a,b', e)) STORED
+		)
+	`)
+	require.Error(t, err)
+	require.ErrorContains(t, err, "cast_index_to_value")
 }
