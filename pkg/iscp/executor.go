@@ -1143,8 +1143,14 @@ func (exec *ISCPTaskExecutor) FlushWatermarkForAllTables(ttl time.Duration) erro
 			}
 			flushed, err := exec.flushIdleWatermark(ctx, update)
 			if err != nil {
-				flushErrors = append(flushErrors, fmt.Errorf("flush idle watermark for account %d table %d job %s/%d: %w",
-					table.accountID, table.tableID, update.job.jobName, update.job.jobID, err))
+				logutil.Error("ISCP-Task flush idle watermark failed",
+					zap.Uint32("accountID", table.accountID),
+					zap.Uint64("tableID", table.tableID),
+					zap.String("jobName", update.job.jobName),
+					zap.Uint64("jobID", update.job.jobID),
+					zap.Error(err),
+				)
+				flushErrors = append(flushErrors, err)
 			} else if flushed {
 				jobCount++
 			}

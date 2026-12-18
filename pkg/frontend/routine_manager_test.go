@@ -811,8 +811,10 @@ func TestSessionCloseDiscardsMigratedUserLevelLocks(t *testing.T) {
 }
 
 func TestSessionCloseReleasesUserLevelLocksWhenNotMigrated(t *testing.T) {
+	// The owner can contain the new connection ID's digits independently of the ID field.
+	const account = "acc1010"
 	proc := testutil.NewProc(t)
-	proc.GetSessionInfo().Account = "acc"
+	proc.GetSessionInfo().Account = account
 	proc.GetSessionInfo().ConnectionID = 1009
 	lockService := &userLockCloseTestLockService{}
 	proc.Base.LockService = lockService
@@ -825,7 +827,7 @@ func TestSessionCloseReleasesUserLevelLocksWhenNotMigrated(t *testing.T) {
 	// must survive this replacement until Session.Close releases the lock.
 	sessionID := proc.GetSessionInfo().SessionId
 	proc.Base.SessionInfo = process.SessionInfo{
-		Account:      "acc",
+		Account:      account,
 		ConnectionID: 1010,
 		SessionId:    sessionID,
 	}
@@ -843,7 +845,6 @@ func TestSessionCloseReleasesUserLevelLocksWhenNotMigrated(t *testing.T) {
 	var legacyTxnIDs int
 	for _, txnID := range lockService.unlockedTxnIDs {
 		txnIDText := string(txnID)
-		require.NotContains(t, txnIDText, "1010")
 		parts := strings.Split(txnIDText, "\x00")
 		switch len(parts) {
 		case 4:
@@ -852,6 +853,7 @@ func TestSessionCloseReleasesUserLevelLocksWhenNotMigrated(t *testing.T) {
 			require.Equal(t, uint64(1009), connID)
 			currentTxnIDs++
 		case 3:
+			require.NotEqual(t, account+":1010", parts[1])
 			legacyTxnIDs++
 		default:
 			require.Failf(t, "unexpected user lock txnID format", "txnID=%q", txnIDText)
