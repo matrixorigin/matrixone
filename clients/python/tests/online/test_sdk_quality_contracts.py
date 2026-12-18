@@ -289,6 +289,29 @@ def test_type_metadata_and_values(client):
         client.execute('DROP TABLE ' + name)
 
 
+def test_snapshot_builder_cannot_write_live_rows(client, tables):
+    from matrixone.sql_builder import MatrixOneSQLBuilder
+
+    _, table = tables
+    snapshot = 'sp_' + uuid.uuid4().hex[:12]
+    client.execute(f'CREATE SNAPSHOT {snapshot} FOR DATABASE {client._connection_params["database"]}')
+    try:
+        client.execute(f'UPDATE {table} SET ref=2 WHERE id=10')
+        source = MatrixOneSQLBuilder().from_table(table, snapshot=snapshot)
+        historical = source.clone().select('id', 'ref').order_by('id').build_with_parameter_substitution()
+        assert client.execute(historical).rows == [(10, 1), (20, 8)]
+        for write in (
+            source.clone().insert_into(table).values(id=30, ref=3),
+            source.clone().update(table).set(ref=9).where_eq('id', 10),
+            source.clone().delete_from(table).where_eq('id', 20),
+        ):
+            with pytest.raises(ValueError, match='Snapshot queries are read-only'):
+                client.execute(write.build_with_parameter_substitution())
+            assert client.execute(f'SELECT id,ref FROM {table} ORDER BY id').rows == [(10, 2), (20, 8)]
+    finally:
+        client.execute('DROP SNAPSHOT ' + snapshot)
+
+
 @pytest.mark.asyncio
 async def test_snapshot_same_time_all_tables(client, async_client, tables):
     model, other = tables

@@ -431,6 +431,8 @@ class MatrixOneSQLBuilder:
     # SQL building methods
     def build(self) -> Tuple[str, List[Any]]:
         """Build the final SQL query and return (sql, params)"""
+        if self._from_snapshot is not None and self._query_type != "SELECT":
+            raise ValueError("Snapshot queries are read-only")
         if self._query_type == "INSERT":
             return self._build_insert()
         elif self._query_type == "UPDATE":
