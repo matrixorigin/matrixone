@@ -8,6 +8,7 @@ import hashlib
 import json
 import math
 import sys
+from fractions import Fraction
 
 
 def canonical_value(value):
@@ -50,6 +51,20 @@ def exact_equal(left, right):
     if isinstance(left, float) and isinstance(right, float) and left == right == 0:
         return math.copysign(1, left) == math.copysign(1, right)
     return left == right
+
+
+def within_abs_tolerance(left, right, tolerance):
+    if type(left) not in (int, float) or type(right) not in (int, float):
+        return False
+    if tolerance < 0:
+        raise ValueError("tolerances must be non-negative")
+    if type(left) is float and type(right) is float:
+        return math.isclose(left, right, rel_tol=0, abs_tol=tolerance)
+    # math.isclose converts integers to binary64, losing units above 2**53.
+    if type(left) is int and type(right) is int:
+        return abs(left - right) <= tolerance
+    integer, floating = (left, right) if type(left) is int else (right, left)
+    return math.isfinite(floating) and abs(integer - Fraction.from_float(floating)) <= tolerance
 
 
 def load_rows(path, keys):
@@ -121,9 +136,7 @@ def compare(expected, actual, tolerant, abs_tolerance, rules):
             if exact_equal(old, new):
                 counts["exact-equal"] += 1
                 continue
-            if (column in tolerant and not isinstance(old, bool) and not isinstance(new, bool)
-                    and isinstance(old, (int, float)) and isinstance(new, (int, float))
-                    and math.isclose(old, new, rel_tol=0, abs_tol=abs_tolerance)):
+            if column in tolerant and within_abs_tolerance(old, new, abs_tolerance):
                 comparisons.append({"key": key, "column": column, "class": "tolerance-equal",
                                     "expected": old, "actual": new})
                 counts["tolerance-equal"] += 1

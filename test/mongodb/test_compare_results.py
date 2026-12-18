@@ -93,6 +93,23 @@ class CompareResultsTest(unittest.TestCase):
         self.assertEqual("must-equal", failures[0]["class"])
         self.assertEqual(0, counts["tolerance-equal"])
 
+    def test_numeric_tolerance_preserves_large_json_integer_differences(self):
+        key = MODULE.canonical_values(["meter"])
+        exact = 2**53
+        # All three pairs differ by one, even though converting to binary64
+        # makes both operands identical.
+        for old, new in ((exact, exact + 1), (float(exact), exact + 1),
+                         (exact + 1, float(exact))):
+            expected = {key: {"id": "meter", "reading": old}}
+            actual = {key: {"id": "meter", "reading": new}}
+            with self.subTest(old=old, new=new):
+                failures, _, counts = MODULE.compare(expected, actual, {"reading"}, 1e-9, {})
+                self.assertEqual(["must-equal"], [item["class"] for item in failures])
+                self.assertEqual(0, counts["tolerance-equal"])
+                failures, _, counts = MODULE.compare(expected, actual, {"reading"}, 1.0, {})
+                self.assertFalse(failures)
+                self.assertEqual(1, counts["tolerance-equal"])
+
     def test_exact_comparison_is_recursively_type_sensitive(self):
         self.assertFalse(MODULE.exact_equal({"nested": [1]}, {"nested": [1.0]}))
         self.assertFalse(MODULE.exact_equal({"zero": -0.0}, {"zero": 0.0}))
