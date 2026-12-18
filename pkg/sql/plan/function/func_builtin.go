@@ -582,19 +582,40 @@ func columnDefaultValue(def *plan.Default) []byte {
 			return functionUtil.QuickStrToBytes(rendered)
 		}
 	}
-	n := len(origin)
-	if n < 2 || origin[0] != '\'' || origin[n-1] != '\'' {
-		return functionUtil.QuickStrToBytes(origin)
+	raw := functionUtil.QuickStrToBytes(origin)
+	if origin[0] != '\'' && origin[0] != '(' {
+		return raw
 	}
-	// OriginString uses the persisted formatter's escapes, independently of
-	// the querying session's SQL mode. Keep lexical decoding with its owner.
+
+	// Decode only a complete literal or a literal followed by COLLATE.
+	// The persisted formatter's escapes are independent of the reader's SQL mode.
 	scanner := mysql.NewScanner(dialect.MYSQL, origin)
 	defer mysql.PutScanner(scanner)
-	token, value := scanner.Scan()
-	if token != mysql.STRING || scanner.Pos != n {
-		return functionUtil.QuickStrToBytes(origin)
+	wrapped := origin[0] == '('
+	if wrapped {
+		scanner.Scan()
 	}
-	// A decoded empty literal is a non-NULL value, unlike an absent default.
+	token, value := scanner.Scan()
+	if token != mysql.STRING {
+		return raw
+	}
+	if !wrapped && scanner.Pos == len(origin) {
+		return []byte(value)
+	}
+	if wrapped {
+		token, _ = scanner.Scan()
+		if token != ')' {
+			return raw
+		}
+	}
+	token, _ = scanner.Scan()
+	if token != mysql.COLLATE {
+		return raw
+	}
+	token, _ = scanner.Scan()
+	if scanner.Pos != len(origin) || (token != mysql.ID && token != mysql.QUOTE_ID && token != mysql.STRING && token != mysql.BINARY) {
+		return raw
+	}
 	return []byte(value)
 }
 

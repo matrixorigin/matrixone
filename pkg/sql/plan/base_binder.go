@@ -4870,8 +4870,13 @@ func (b *baseBinder) coerceJSONNumericAggregateArg(
 
 func (b *baseBinder) bindFuncExprImplByAstExpr(name string, astArgs []tree.Expr, depth int32) (*plan.Expr, error) {
 	expr, err := b.bindFuncExprImplByAstExprInner(name, astArgs, depth)
-	if err == nil && name == "coalesce" && b.builder != nil && isMixedDomainCoalesce(expr) {
-		b.builder.mixedDomainCoalesce = true
+	if err == nil && b.builder != nil {
+		switch name {
+		case "coalesce", "case", "if", "iff", "ifnull", "nullif":
+			b.builder.binarySelectors = b.builder.binarySelectors || selectsTextArm(expr)
+		case "hex":
+			b.preserveProjectedTextHexWidth(expr)
+		}
 	}
 	return expr, err
 }
@@ -8575,6 +8580,11 @@ func (b *baseBinder) stringSourceHasDeclarationBoundary(expr *Expr, scalarScope 
 		}
 	}
 	if isPreparedStringConditional(expr) {
+		// The common binary type does not materialize a selected text arm.
+		// An explicit COLLATE still owns the whole result.
+		if stringDerivationRank(expr) != 0 && selectedTextValue(expr, nil) {
+			return false
+		}
 		// A bound P/V value owns its frozen row domain; its binary transport
 		// type is not an independent SQL binary declaration. Reuse the result-
 		// operand witness, which excludes predicates and honors explicit casts.
@@ -8630,7 +8640,7 @@ func (b *baseBinder) stringSourceHasDeclarationBoundary(expr *Expr, scalarScope 
 	// DISTINCT, windows and set reconciliation own their declarations even
 	// inside a scalar query; only its row-selection boundary is transparent.
 	if isPreparedSetOperationNode(node.NodeType) || scope != nil && (scope.isDistinct || len(scope.windows) > 0 ||
-		len(scope.groups) > 0 && (expr.GetSub() != nil || scope == scalarScope) && !b.scalarGroupHasSingleInputRow(scope)) {
+		len(scope.groups) > 0 && (expr.GetSub() != nil || scope == scalarScope) && !b.builder.scalarGroupHasSingleInputRow(scope)) {
 		return true
 	}
 	if expr.GetSub() != nil {
@@ -8639,29 +8649,8 @@ func (b *baseBinder) stringSourceHasDeclarationBoundary(expr *Expr, scalarScope 
 		}
 		return b.stringSourceHasDeclarationBoundary(node.ProjectList[0], scope, visiting)
 	}
-	if scalarScope == nil || scope != scalarScope {
-		if scope != nil && (scope.hasHaving || len(scope.groups) > 0 || len(scope.aggregates) > 0) {
-			return true
-		}
-		for current := node; current != nil; {
-			if current.Limit != nil || current.Offset != nil || current.RankOption != nil || isPreparedSetOperationNode(current.NodeType) {
-				return true
-			}
-			switch current.NodeType {
-			case plan.Node_AGG, plan.Node_WINDOW, plan.Node_DISTINCT, plan.Node_MATERIAL, plan.Node_VALUE_SCAN:
-				return true
-			case plan.Node_PROJECT, plan.Node_FILTER, plan.Node_SORT, plan.Node_PARTITION:
-				if len(current.Children) != 1 {
-					break
-				}
-				child := current.Children[0]
-				if child >= 0 && int(child) < len(b.builder.ctxByNode) && b.builder.ctxByNode[child] == scope {
-					current = b.builder.qry.Nodes[child]
-					continue
-				}
-			}
-			break
-		}
+	if (scalarScope == nil || scope != scalarScope) && b.builder.queryBlockOwnsStringDeclaration(node, scope) {
+		return true
 	}
 	if int(pos) < len(node.ProjectList) && node.ProjectList[pos] != expr {
 		return b.stringSourceHasDeclarationBoundary(node.ProjectList[pos], scalarScope, visiting)
@@ -8669,30 +8658,79 @@ func (b *baseBinder) stringSourceHasDeclarationBoundary(expr *Expr, scalarScope 
 	return false
 }
 
+// queryBlockOwnsStringDeclaration inspects relational boundaries within one
+// bound query block, before optimizations such as LIMIT pushdown.
+func (builder *QueryBuilder) queryBlockOwnsStringDeclaration(node *Node, scope *BindContext) bool {
+	if scope != nil && (scope.hasHaving || len(scope.groups) > 0 || len(scope.aggregates) > 0) {
+		return true
+	}
+	for current := node; current != nil; {
+		if current.Limit != nil || current.Offset != nil || current.RankOption != nil || isPreparedSetOperationNode(current.NodeType) {
+			return true
+		}
+		switch current.NodeType {
+		case plan.Node_AGG, plan.Node_WINDOW, plan.Node_DISTINCT, plan.Node_MATERIAL, plan.Node_VALUE_SCAN:
+			return true
+		case plan.Node_PROJECT, plan.Node_FILTER, plan.Node_SORT, plan.Node_PARTITION:
+			if len(current.Children) != 1 {
+				break
+			}
+			child := current.Children[0]
+			if child >= 0 && int(child) < len(builder.ctxByNode) && builder.ctxByNode[child] == scope {
+				current = builder.qry.Nodes[child]
+				continue
+			}
+		}
+		break
+	}
+	return false
+}
+
 // A scalar GROUP BY can disappear when its direct scan is fixed to at most
 // one row. Reuse strict physical key proofs, not GROUP BY's logical FD cache.
-func (b *baseBinder) scalarGroupHasSingleInputRow(scope *BindContext) bool {
+func (builder *QueryBuilder) scalarGroupHasSingleInputRow(scope *BindContext) bool {
 	if !scope.fullGroupByInputReady || len(scope.bindings) != 1 || scope.groupingFuncAllowed {
 		return false
 	}
 	binding := scope.bindings[0]
-	if binding == nil || binding.nodeId < 0 || int(binding.nodeId) >= len(b.builder.qry.Nodes) {
+	if binding == nil || binding.nodeId < 0 || int(binding.nodeId) >= len(builder.qry.Nodes) {
 		return false
 	}
-	scan := b.builder.qry.Nodes[binding.nodeId]
+	scan := builder.qry.Nodes[binding.nodeId]
 	if scan == nil || scan.NodeType != plan.Node_TABLE_SCAN || len(scan.BindingTags) != 1 || scan.BindingTags[0] != binding.tag {
 		return false
 	}
 	for _, key := range sqlEqualityCompatibleScanUniqueKeys(scan.TableDef) {
 		complete := true
 		for _, pos := range key.columnPositions {
-			if !filterListHasSingleValueEqualityOnCol(scope.whereFilters, binding.tag, pos) {
+			if !filterListFixesKeyColumn(scope.whereFilters, binding.tag, pos, scan.TableDef.Cols[pos].Typ) {
 				complete = false
 				break
 			}
 		}
 		if complete {
 			return true
+		}
+	}
+	return false
+}
+
+// A statement-stable operand alone does not prove a unique lookup. The
+// comparison must preserve the stored key's identity, including fractional
+// precision: two DATETIME(6) keys can match the same TIMESTAMP(0) value.
+func filterListFixesKeyColumn(filters []*Expr, tag, pos int32, stored Type) bool {
+	for _, filter := range filters {
+		fn := filter.GetF()
+		args := fn.GetArgs()
+		if fn.GetFunc().GetObjName() != "=" || len(args) != 2 || args[0] == nil || args[1] == nil ||
+			!sqlEqualityJoinUsesOneIdentityDomain(args[0].Typ, args[1].Typ) || args[0].Typ.Scale != args[1].Typ.Scale {
+			continue
+		}
+		for side, arg := range args {
+			if exprIsCol(arg, tag, pos) && fullGroupBySameValueType(arg.Typ, stored) &&
+				isMySQLFullGroupBySingleValueExpr(args[1-side]) {
+				return true
+			}
 		}
 	}
 	return false
@@ -8924,8 +8962,8 @@ func (c *stringDomainWitnessCollector) collectResult(expr *Expr, visited map[*Ex
 		return
 	}
 	visited[expr] = struct{}{}
-	if metadata := expr.GetPreparedNumeric(); expr.GetF() == nil && metadata != nil && metadata.StringDomainSource != nil {
-		c.collectResult(metadata.StringDomainSource, visited, declaration)
+	if source := stringDomainWitness(expr); expr.GetF() == nil && source != nil {
+		c.collectResult(source, visited, declaration)
 		return
 	}
 	if expr.GetP() != nil || expr.GetV() != nil {
@@ -8992,7 +9030,7 @@ func (c *stringDomainWitnessCollector) collectResult(expr *Expr, visited map[*Ex
 		return
 	}
 	if declaration && name == "case" {
-		if source := expr.GetPreparedNumeric().GetStringDomainSource(); source != nil {
+		if source := stringDomainWitness(expr); source != nil {
 			c.collectResult(source, visited, declaration)
 			return
 		}
@@ -9096,7 +9134,7 @@ func preparedExprStringDomainDependsOnRuntime(expr *plan.Expr) bool {
 	}
 	// Real functions keep runtime dependencies in Args; their metadata is
 	// only a local declaration, not another dependency tree.
-	if source := expr.GetPreparedNumeric().GetStringDomainSource(); expr.GetF() == nil && source != nil {
+	if source := stringDomainWitness(expr); expr.GetF() == nil && source != nil {
 		return preparedExprStringDomainDependsOnRuntime(source)
 	}
 	return expr.GetP() != nil || expr.GetV() != nil ||
@@ -9127,7 +9165,7 @@ func preparedFunctionStringDomainDependsOnRuntimeParam(expr *plan.Expr) bool {
 	if expr == nil {
 		return false
 	}
-	if source := expr.GetPreparedNumeric().GetStringDomainSource(); expr.GetF() == nil && source != nil {
+	if source := stringDomainWitness(expr); expr.GetF() == nil && source != nil {
 		return preparedExprStringDomainDependsOnRuntime(source)
 	}
 	fn := expr.GetF()
@@ -11717,8 +11755,8 @@ func possibleStringDomainsForExpr(expr *plan.Expr) uint8 {
 		return domains
 	}
 
-	if metadata := expr.GetPreparedNumeric(); expr.GetF() == nil && metadata != nil && metadata.StringDomainSource != nil {
-		sourceDomains := possibleStringDomainsForExpr(metadata.StringDomainSource)
+	if source := stringDomainWitness(expr); expr.GetF() == nil && source != nil {
+		sourceDomains := possibleStringDomainsForExpr(source)
 		if sourceDomains != 0 {
 			return sourceDomains
 		}

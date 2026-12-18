@@ -106,6 +106,32 @@ func TestIndexMaintenancePolicyAndViewCancellation(t *testing.T) {
 	require.Equal(t, "reader", spy.opts.StatementOption().SessionUser())
 }
 
+func TestBackgroundSQLStatementOwnership(t *testing.T) {
+	proc := testutil.NewProc(t)
+	spy := &identityCapturingSQLExecutor{}
+	rt := moruntime.ServiceRuntime(proc.GetService())
+	previous, existed := rt.GetGlobalVariables(moruntime.InternalSQLExecutor)
+	rt.SetGlobalVariables(moruntime.InternalSQLExecutor, spy)
+	t.Cleanup(func() {
+		if existed {
+			rt.SetGlobalVariables(moruntime.InternalSQLExecutor, previous)
+		} else {
+			rt.CompareAndDeleteGlobalVariables(moruntime.InternalSQLExecutor, spy)
+		}
+	})
+	ctx := NewSqlContext(proc.Ctx, proc.GetService(), nil, 0, nil)
+	_, err := RunSql(NewSqlProcessWithContext(ctx), "select 1")
+	require.NoError(t, err)
+	require.False(t, spy.opts.DisableIncrStatement())
+	require.Nil(t, spy.opts.Txn())
+
+	ctx.TxnOperator = mock_frontend.NewMockTxnOperator(gomock.NewController(t))
+	_, err = RunSql(NewSqlProcessWithContext(ctx), "select 1")
+	require.NoError(t, err)
+	require.True(t, spy.opts.DisableIncrStatement())
+	require.Same(t, ctx.TxnOperator, spy.opts.Txn())
+}
+
 func TestSqlProcessExecutionIdentityOverride(t *testing.T) {
 	uuid := "fulltext-publisher-identity"
 	spy := &identityCapturingSQLExecutor{}

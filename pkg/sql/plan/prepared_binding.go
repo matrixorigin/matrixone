@@ -62,7 +62,7 @@ func WithPreparedUserVariableBindings(ctx context.Context, prepared *Plan) conte
 				typ: expr.Typ, stringDomain: v.BoundStringDomain,
 			}
 		}
-		if source := expr.GetPreparedNumeric().GetStringDomainSource(); source != nil {
+		if source := stringDomainWitness(expr); source != nil {
 			return plan.VisitExprTree(source, visit)
 		}
 		return nil

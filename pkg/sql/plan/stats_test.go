@@ -3398,6 +3398,21 @@ func TestDetermineBuildSideCostsUnfilteredIndexByRetainedBytes(t *testing.T) {
 	})
 }
 
+func TestFullOuterKeepsCostedBuildSide(t *testing.T) {
+	for _, children := range [][]int32{{0, 1}, {1, 0}} {
+		q := &planpb.Query{Nodes: []*planpb.Node{
+			{NodeType: planpb.Node_AGG, Stats: &planpb.Stats{Outcnt: 100}},
+			{NodeType: planpb.Node_AGG, Stats: &planpb.Stats{Outcnt: 10}},
+			{NodeType: planpb.Node_JOIN, JoinType: planpb.Node_OUTER, Children: children},
+		}}
+		builder := &QueryBuilder{qry: q}
+		builder.determineBuildAndProbeSide(2, false)
+		builder.swapJoinChildren(2)
+		require.Equal(t, []int32{0, 1}, q.Nodes[2].Children)
+		require.True(t, q.Nodes[2].IsRightJoin)
+	}
+}
+
 func TestEstimatedHashBuildRetainedBytesRejectsUnsafeStats(t *testing.T) {
 	for _, test := range []struct {
 		name string

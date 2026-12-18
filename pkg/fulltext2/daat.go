@@ -24,6 +24,8 @@ func isDAATBoolean(q BoolQuery) bool {
 	if len(q.adjust) != 0 || len(q.must)+len(q.should) == 0 {
 		return false
 	}
+	// Pure prefix MUSTs with non-deferrable weights use the dense evaluator.
+	nonDeferrablePrefix := false
 	for _, clauses := range [...][]clause{q.must, q.should, q.mustNot} {
 		for _, c := range clauses {
 			switch c.kind {
@@ -32,7 +34,9 @@ func isDAATBoolean(q BoolQuery) bool {
 					return false
 				}
 			case clausePhrase:
-				if !exactPhraseSlots(c.phrase) {
+				if isLonePrefixPhrase(c.phrase) {
+					nonDeferrablePrefix = nonDeferrablePrefix || !c.canDeferPhraseIDF()
+				} else if !exactPhraseSlots(c.phrase) {
 					return false
 				}
 			default:
@@ -40,7 +44,7 @@ func isDAATBoolean(q BoolQuery) bool {
 			}
 		}
 	}
-	return true
+	return !nonDeferrablePrefix || !singlePrefixMustShape(q)
 }
 
 const daatEOF = math.MaxInt64
@@ -162,6 +166,54 @@ func (it *daatPostingIter) termTF() int {
 }
 
 func (it *daatPostingIter) close() { releasePhraseCursors([]*phraseCursor{it.loaded}) }
+
+// A lone prefix phrase matches document presence with constant TF 1.
+type daatPrefixPresenceIter struct {
+	narrow *prefixSlotCursor
+	wide   *widePrefixCursor
+	ord    int64
+}
+
+func (s *Segment) newDAATPrefixPresenceIter(prefix string) daatPrefixPresenceIter {
+	c := s.newPrefixSlotCursor(prefix)
+	if c.wide {
+		return daatPrefixPresenceIter{wide: s.newWidePrefixCursor(prefix, c.terms), ord: -1}
+	}
+	return daatPrefixPresenceIter{narrow: c, ord: -1}
+}
+
+func (it *daatPrefixPresenceIter) doc() int64 { return it.ord }
+func (it *daatPrefixPresenceIter) tf() int    { return 1 }
+
+func (it *daatPrefixPresenceIter) df() int {
+	if it.wide != nil {
+		return it.wide.df
+	}
+	return it.narrow.df
+}
+
+func (it *daatPrefixPresenceIter) skipTo(target int64) {
+	if it.ord >= target {
+		return
+	}
+	if it.wide != nil {
+		it.wide.skipTo(target)
+		it.ord = it.wide.currentDoc()
+	} else {
+		it.narrow.skipTo(target)
+		it.ord = it.narrow.currentDoc()
+	}
+}
+
+func (it *daatPrefixPresenceIter) advance() {
+	if it.ord != daatEOF {
+		it.skipTo(it.ord + 1)
+	}
+}
+
+func (it *daatPrefixPresenceIter) close() {
+	it.narrow, it.wide = nil, nil
+}
 
 // A segment evaluates one phrase at a time. A distinct buffer per slot keeps
 // lists valid throughout that comparison. Reusing the slots across cursors
@@ -351,19 +403,30 @@ func seekDAATSlot(c *phraseCursor, target int64) int64 {
 
 func (it *daatPhraseIter) close() { releasePhraseCursors(it.cursors) }
 
+type daatKeyKind uint8
+
+const (
+	daatKeyPosting daatKeyKind = iota
+	daatKeyPrefixPresence
+	daatKeyPhrase
+)
+
 type daatKey struct {
-	posting bool
-	text    string
+	kind daatKeyKind
+	text string
 }
 
 func daatClauseKey(c clause) daatKey {
 	if c.kind == clauseTerm {
-		return daatKey{posting: true, text: c.terms[0]}
+		return daatKey{kind: daatKeyPosting, text: c.terms[0]}
 	}
 	if len(c.phrase) == 1 {
-		return daatKey{posting: true, text: c.phrase[0].term}
+		if c.phrase[0].star {
+			return daatKey{kind: daatKeyPrefixPresence, text: c.phrase[0].term}
+		}
+		return daatKey{kind: daatKeyPosting, text: c.phrase[0].term}
 	}
-	return daatKey{text: slotsKey(c.phrase)}
+	return daatKey{kind: daatKeyPhrase, text: slotsKey(c.phrase)}
 }
 
 type daatClauseState struct {
@@ -393,7 +456,15 @@ func (c daatScoreClause) contribution(s *Segment, gs *globalStats, algo ScoreAlg
 		} else {
 			localDF := 0
 			if gs == nil {
-				s.visitPhrase(c.phrase, func(int64, int) { localDF++ })
+				if it, ok := state.it.(*daatPrefixPresenceIter); ok {
+					if it.wide != nil {
+						localDF = it.wide.df
+					} else {
+						localDF = s.singlePrefixPhraseDF(c.phrase[0].term, nil)
+					}
+				} else {
+					s.visitPhrase(c.phrase, func(int64, int) { localDF++ })
+				}
 			}
 			idf = gs.phraseIdfFor(s, c.phrase, localDF)
 		}
@@ -467,12 +538,19 @@ func (s *Segment) scanBooleanDAAT(q BoolQuery, algo ScoreAlgo, allow Membership,
 				} else {
 					keys = append(keys, key)
 				}
-				if key.posting {
+				switch key.kind {
+				case daatKeyPosting:
 					if it := s.newDAATPostingIter(key.text, &positions); it != nil {
 						state.it = it
 					}
-				} else if it := s.newDAATPhraseIter(c.phrase, &positions, allow); it != nil {
-					state.it = it
+				case daatKeyPrefixPresence:
+					if it := s.newDAATPrefixPresenceIter(key.text); it.df() != 0 {
+						state.it = &it
+					}
+				case daatKeyPhrase:
+					if it := s.newDAATPhraseIter(c.phrase, &positions, allow); it != nil {
+						state.it = it
+					}
 				}
 			}
 			if state.it == nil {
@@ -554,7 +632,8 @@ func (s *Segment) scanBooleanDAAT(q BoolQuery, algo ScoreAlgo, allow Membership,
 	}
 }
 
-// Prime only the driver. Followers may never see a candidate in this segment.
+// Prime only the driver. On DF ties, start with a posting or presence cursor
+// so positional followers can defer decoding until a candidate passes membership.
 func primeDAATMust(iters []daatIter) bool {
 	slices.SortStableFunc(iters, func(a, b daatIter) int {
 		if diff := a.df() - b.df(); diff != 0 {
@@ -578,18 +657,32 @@ func primeDAATMust(iters []daatIter) bool {
 func intersectDAAT(iters []daatIter, allow Membership, emit func(int64)) {
 	driver := iters[0]
 	var postingBuf [8]*daatPostingIter
+	var prefixBuf [8]*daatPrefixPresenceIter
 	var phraseBuf [8]*daatPhraseIter
-	postings, phrases := postingBuf[:0], phraseBuf[:0]
+	postings, prefixes, phrases := postingBuf[:0], prefixBuf[:0], phraseBuf[:0]
 	for _, it := range iters[1:] {
-		if posting, ok := it.(*daatPostingIter); ok {
-			postings = append(postings, posting)
-		} else {
-			phrases = append(phrases, it.(*daatPhraseIter))
+		switch typed := it.(type) {
+		case *daatPostingIter:
+			postings = append(postings, typed)
+		case *daatPrefixPresenceIter:
+			prefixes = append(prefixes, typed)
+		default:
+			phrases = append(phrases, typed.(*daatPhraseIter))
 		}
 	}
 nextDoc:
 	for d := driver.doc(); d != daatEOF; d = driver.doc() {
 		for _, it := range postings {
+			it.skipTo(d)
+			if pd := it.doc(); pd != d {
+				if pd == daatEOF {
+					return
+				}
+				driver.skipTo(pd)
+				continue nextDoc
+			}
+		}
+		for _, it := range prefixes {
 			it.skipTo(d)
 			if pd := it.doc(); pd != d {
 				if pd == daatEOF {
