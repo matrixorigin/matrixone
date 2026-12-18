@@ -204,6 +204,7 @@ type SequenceRetryState struct {
 	// ALTER can replace the relation ID. Only admitted, unfinished waits
 	// follow the SQL name into the next execution of this statement.
 	lockDeadlines map[[2]string]int64
+	lockWaitOwner *SequenceRetryState
 	pendings      map[string]*SequenceRetryPending
 	// pendingIDs records the identity of each pending key (pendings are
 	// consumed without the watch entries, and repeated conversions keep the
@@ -278,12 +279,26 @@ func (st *SequenceRetryState) Published() bool {
 	return st.published.Load()
 }
 
+// InheritLockWaits links a fresh population process to the statement that
+// owns retries. Only per-name wait budgets are shared. Install before use.
+func (st *SequenceRetryState) InheritLockWaits(parent *SequenceRetryState) {
+	st.lockWaitOwner = parent.lockWaitState()
+}
+
+func (st *SequenceRetryState) lockWaitState() *SequenceRetryState {
+	if st.lockWaitOwner != nil {
+		return st.lockWaitOwner
+	}
+	return st
+}
+
 // CarryLockDeadline preserves the earliest wait across generation changes.
 // The progress-renewed retry window must never extend a session lock wait.
 func (st *SequenceRetryState) CarryLockDeadline(id WatchIdentity, deadline int64) {
 	if deadline <= 0 {
 		return
 	}
+	st = st.lockWaitState()
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	if st.lockDeadlines == nil {
@@ -299,6 +314,7 @@ func (st *SequenceRetryState) LockDeadline(db, name string) int64 {
 	if st == nil {
 		return 0
 	}
+	st = st.lockWaitState()
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	return st.lockDeadlines[[2]string{db, name}]
@@ -306,6 +322,7 @@ func (st *SequenceRetryState) LockDeadline(db, name string) int64 {
 
 // FinishLockWait lets a later allocation of the same sequence start afresh.
 func (st *SequenceRetryState) FinishLockWait(db, name string, deadline int64) {
+	st = st.lockWaitState()
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	key := [2]string{db, name}

@@ -1938,24 +1938,22 @@ func (s *Scope) alterTableCopy(c *Compile, cleanup *alterAutoIncrementResetClean
 		insertTmpDataSQL, readTS := alterCopySourceRead(qry.InsertTmpDataSql, lineagePlan, lineageTxnOp.SnapshotTS())
 		copyReadTS = readTS
 		err = func() error {
-			if !shouldEnableAlterCopyPipelineFlush(alterCopyOpt) {
-				return c.runSqlWithOptions(insertTmpDataSQL, opt)
-			}
-
-			// Enable pipeline flush only when PK dedup can be skipped or was proven safe
-			// by the alter-copy precheck.
-			origCtx := c.proc.Ctx
-			restoreCtx := origCtx
+			restoreCtx := c.proc.Ctx
 			if restoreCtx == nil {
 				restoreCtx = c.proc.GetTopContext()
 				if restoreCtx == nil {
 					restoreCtx = context.Background()
 				}
 			}
-			c.proc.Ctx = context.WithValue(restoreCtx, ioutil.PipelineFlushKey, true)
-			defer func() {
-				c.proc.Ctx = restoreCtx
-			}()
+			ctx := restoreCtx
+			if shouldEnableAlterCopyPipelineFlush(alterCopyOpt) {
+				ctx = context.WithValue(ctx, ioutil.PipelineFlushKey, true)
+			}
+			// Defaults in the generated INSERT can commit autonomous SETVAL.
+			c.proc.Ctx = context.WithValue(ctx, internalSequenceStateKey{}, &internalSequenceState{
+				parentRetry: c.proc.GetSequenceRetryState(),
+			})
+			defer func() { c.proc.Ctx = restoreCtx }()
 			return c.runSqlWithOptions(insertTmpDataSQL, opt)
 		}()
 		if err != nil {
@@ -2292,6 +2290,10 @@ func (s *Scope) alterTableCopy(c *Compile, cleanup *alterAutoIncrementResetClean
 		}
 		lineagePlan = publicationPlan
 		if sourceChanged {
+			// This rebuild bypasses Compile.Run's ordinary retry arbitration.
+			if retry := c.proc.GetSequenceRetryState(); retry != nil && retry.SetvalCommitted() {
+				return c.alterCopyPostPublicationConflict("cannot rebuild after committed SETVAL")
+			}
 			// G and all source locks are held. Retire the entire stale private
 			// generation and prepare once at the fresh frontier; never enter the
 			// generic RC retry loop with retained publication locks.

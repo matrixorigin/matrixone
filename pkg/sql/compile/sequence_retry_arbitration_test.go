@@ -718,3 +718,35 @@ func TestSequenceRetryAdmissionKeepsEarliestLockDeadline(t *testing.T) {
 	require.Zero(t, state.LockDeadline(id.DBName+"2", id.TblName))
 	require.Zero(t, state.LockDeadline(id.DBName, id.TblName+"2"))
 }
+
+func TestCTASPopulationRetryKeepsLockDeadline(t *testing.T) {
+	proc := newTier2ArbitrationProc(t, true, false, txn.TxnIsolation_RC)
+	parent := process.NewSequenceRetryState()
+	proc.GetSessionInfo().SeqRetry = parent
+	outer := &Compile{proc: proc}
+	state := &internalSequenceState{parentRetry: parent}
+	id := tier2WatchID
+	deadline := time.Now().Add(time.Minute).UnixNano()
+	for _, d := range []int64{deadline, deadline + 1000} {
+		child := process.NewSequenceRetryState()
+		child.InheritLockWaits(parent)
+		child.MarkPublished()
+		p := tier2Pending(time.Time{})
+		p.LockDeadline = d
+		child.SetPending(id, p)
+		err := moerr.NewTxnNeedRetryNoCtx()
+		state.finishRetry(child, err)
+		require.False(t, parent.Published())
+		items := parent.ConsumePendings()
+		require.Len(t, items, 1)
+		require.True(t, requireArbAdmission(t, outer, parent, items, err))
+		next := process.NewSequenceRetryState()
+		next.InheritLockWaits(parent)
+		require.Equal(t, deadline, next.LockDeadline(id.DBName, id.TblName))
+		require.Zero(t, next.LockDeadline(id.DBName+"2", id.TblName))
+	}
+	child := process.NewSequenceRetryState()
+	child.InheritLockWaits(parent)
+	child.FinishLockWait(id.DBName, id.TblName, deadline)
+	require.Zero(t, parent.LockDeadline(id.DBName, id.TblName))
+}

@@ -775,11 +775,9 @@ func (exec *txnExecutor) exec(
 
 	defer c.Release()
 	if sequenceState != nil && sequenceState.parentRetry != nil {
-		defer func() {
-			if proc.GetSequenceRetryState().SetvalCommitted() {
-				sequenceState.parentRetry.MarkSetvalCommitted()
-			}
-		}()
+		child := proc.GetSequenceRetryState()
+		child.InheritLockWaits(sequenceState.parentRetry)
+		defer func() { sequenceState.finishRetry(child, retErr) }()
 	}
 
 	if prepared {
@@ -890,7 +888,7 @@ func (exec *txnExecutor) exec(
 		)
 	}
 
-	if sequenceState != nil {
+	if sequenceState != nil && sequenceState.input != nil {
 		state := captureSequenceStatementState(proc)
 		sequenceState.output = &state
 	}

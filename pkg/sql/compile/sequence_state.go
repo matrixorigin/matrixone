@@ -167,7 +167,7 @@ func (c *Compile) arbitrateSequenceRetryAdmission(retryState *process.SequenceRe
 	return true, nil
 }
 
-// internalSequenceState is a synchronous CTAS handoff. The child owns its
+// internalSequenceState is a synchronous population handoff. The child owns its
 // cloned attempt state; only a successful child supplies an output snapshot.
 // The outer statement remains responsible for frontend publication and rollback.
 //
@@ -180,20 +180,34 @@ func (c *Compile) arbitrateSequenceRetryAdmission(retryState *process.SequenceRe
 // the statement snapshot/restore machinery (see SessionInfo.SeqObligations),
 // so nothing here clones, restores, or clears it.
 type internalSequenceState struct {
-	// A committed SETVAL survives a failed child. Only this replay barrier
-	// crosses the boundary, not the child's watches or publication state.
+	// CTAS and ALTER COPY both delegate retries to the outer statement.
+	// Only CTAS passes session values into and out of the population.
 	parentRetry *process.SequenceRetryState
-	input       sequenceStatementState
+	input       *sequenceStatementState
 	output      *sequenceStatementState
 	obligations *process.SequenceObligationSet
+}
+
+// The population cannot retry independently. Preserve irreversible assignments
+// on every exit and delegate failed allocations to the outer retry loop.
+func (state *internalSequenceState) finishRetry(child *process.SequenceRetryState, err error) {
+	if child.SetvalCommitted() {
+		state.parentRetry.MarkSetvalCommitted()
+	}
+	if err != nil {
+		for _, item := range child.ConsumePendings() {
+			state.parentRetry.SetPending(item.Identity, item.Pending)
+		}
+	}
 }
 
 type internalSequenceStateKey struct{}
 
 func attachInternalSequenceState(ctx context.Context, proc *process.Process) (context.Context, *internalSequenceState) {
+	input := captureSequenceStatementState(proc)
 	state := &internalSequenceState{
 		parentRetry: proc.GetSequenceRetryState(),
-		input:       captureSequenceStatementState(proc),
+		input:       &input,
 		obligations: proc.GetSequenceObligationSet(),
 	}
 	return context.WithValue(ctx, internalSequenceStateKey{}, state), state
@@ -212,7 +226,7 @@ func consumeInternalSequenceState(ctx context.Context) (context.Context, *intern
 func initInternalSequenceState(proc *process.Process, database string, state *internalSequenceState) {
 	proc.GetSessionInfo().Database = database
 	proc.InitSeq()
-	if state != nil {
+	if state != nil && state.input != nil {
 		state.input.apply(proc)
 		// A CTAS child allocating from a transaction-local sequence shares the
 		// session's obligation store, so Raise records the issued values and

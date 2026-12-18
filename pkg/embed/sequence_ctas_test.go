@@ -29,35 +29,56 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// Return a retryable failure after the CTAS population has committed SETVAL
+// Return a retryable failure after population has committed SETVAL
 // and an independent connection has consumed the next value.
-type ctasRetryExecutor struct {
+type populationRetryExecutor struct {
 	executor.SQLExecutor
-	other *sql.Conn
-	calls atomic.Int32
+	other        *sql.Conn
+	target       string
+	changeSource bool
+	calls        atomic.Int32
 }
 
-func (e *ctasRetryExecutor) Exec(ctx context.Context, query string, opts executor.Options) (executor.Result, error) {
+func (e *populationRetryExecutor) Exec(ctx context.Context, query string, opts executor.Options) (executor.Result, error) {
 	result, err := e.SQLExecutor.Exec(ctx, query, opts)
 	sqlText := strings.ToLower(strings.TrimSpace(query))
-	if err != nil || !strings.HasPrefix(sqlText, "insert") || !strings.Contains(sqlText, "ctas_seq_dst") {
+	if err != nil || !strings.HasPrefix(sqlText, "insert") || !strings.Contains(sqlText, e.target) {
 		return result, err
 	}
 	if e.calls.Add(1) != 1 {
 		return result, err
 	}
-	result.Close()
 	var n int
 	if err := e.other.QueryRowContext(ctx, "select nextval('sa')").Scan(&n); err != nil {
+		result.Close()
 		return executor.Result{}, err
 	}
 	if n != 61 {
+		result.Close()
 		return executor.Result{}, fmt.Errorf("expected concurrent NEXTVAL 61, got %d", n)
 	}
+	if e.changeSource {
+		if _, err := e.other.ExecContext(ctx, "update seq_copy_src set id=2 where id=1"); err != nil {
+			result.Close()
+			return executor.Result{}, err
+		}
+		return result, nil
+	}
+	result.Close()
 	return executor.Result{}, moerr.NewTxnNeedRetryNoCtx()
 }
 
 func TestCTASDoesNotReplayCommittedSetval(t *testing.T) {
+	testPopulationSetval(t, "ctas_seq_dst", false)
+}
+
+func TestAlterCopyDoesNotReplayCommittedSetval(t *testing.T) {
+	t.Run("retry", func(t *testing.T) { testPopulationSetval(t, "seq_copy_src", false) })
+	t.Run("source change", func(t *testing.T) { testPopulationSetval(t, "seq_copy_src", true) })
+}
+
+func testPopulationSetval(t *testing.T, target string, changeSource bool) {
+	t.Helper()
 	RunSingleCNBaseClusterTests(t, func(cluster Cluster) {
 		cn, err := cluster.GetCNService(0)
 		require.NoError(t, err)
@@ -85,16 +106,32 @@ func TestCTASDoesNotReplayCommittedSetval(t *testing.T) {
 		var n int
 		require.NoError(t, a.QueryRowContext(ctx, "select nextval('sa')").Scan(&n))
 		require.Equal(t, 3, n)
+		query := "create table ctas_seq_dst as select setval('sa','60') as v"
+		if target == "seq_copy_src" {
+			exec(a, "create table seq_copy_src(id int primary key)")
+			exec(a, "insert into seq_copy_src values(1)")
+			query = "alter table seq_copy_src add column v bigint default setval('sa','60'), modify column id bigint"
+		}
 		rt := moruntime.ServiceRuntime(cn.ServiceID())
 		original, ok := rt.GetGlobalVariables(moruntime.InternalSQLExecutor)
 		require.True(t, ok)
-		probe := &ctasRetryExecutor{SQLExecutor: original.(executor.SQLExecutor), other: b}
+		probe := &populationRetryExecutor{SQLExecutor: original.(executor.SQLExecutor), other: b, target: target, changeSource: changeSource}
 		rt.SetGlobalVariables(moruntime.InternalSQLExecutor, probe)
 		defer rt.SetGlobalVariables(moruntime.InternalSQLExecutor, original)
-		_, err = a.ExecContext(ctx, "create table ctas_seq_dst as select setval('sa','60') as v")
+		_, err = a.ExecContext(ctx, query)
+		require.EqualValues(t, 1, probe.calls.Load(), "population err=%v", err)
 		require.NoError(t, b.QueryRowContext(ctx, "select nextval('sa')").Scan(&n))
-		require.Equal(t, 62, n, "CTAS attempts=%d, err=%v", probe.calls.Load(), err)
-		require.ErrorContains(t, err, "cannot retry statement after committed SETVAL")
-		require.EqualValues(t, 1, probe.calls.Load())
+		require.Equal(t, 62, n, "population attempts=%d, err=%v", probe.calls.Load(), err)
+		require.ErrorContains(t, err, "committed SETVAL")
+		if target == "seq_copy_src" {
+			var id int
+			require.NoError(t, b.QueryRowContext(ctx, "select id from seq_copy_src").Scan(&id))
+			if changeSource {
+				require.Equal(t, 2, id)
+			} else {
+				require.Equal(t, 1, id)
+			}
+			exec(a, "alter table seq_copy_src add column v bigint, modify column id bigint")
+		}
 	})
 }
