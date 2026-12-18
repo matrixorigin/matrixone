@@ -18,6 +18,24 @@ pytestmark = pytest.mark.skipif(os.environ.get('MO_SDK_ONLINE') != '1', reason='
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('kind', ['sync', 'async'])
+async def test_vector_range_search_bounds_or_filter(client, async_client, kind):
+    c = client if kind == 'sync' else async_client
+    table = name('vectors_')
+    client.execute(f'CREATE TABLE {table}(id INT PRIMARY KEY, category INT, v VECF32(2))')
+    try:
+        client.execute(f"INSERT INTO {table} VALUES (1,1,'[9,0]'),(2,2,'[2,0]'),(3,1,'[1,0]'),(4,3,'[0,0]')")
+        rows = await resolve(
+            c.vector_ops.range_search(
+                table, 'v', [0, 0], max_distance=2, select_columns=['id'], where_clause='category = 1 OR category = 2'
+            )
+        )
+        assert rows == [{'id': 3, 'distance': 1.0}, {'id': 2, 'distance': 2.0}]
+    finally:
+        client.execute('DROP TABLE ' + table)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('kind', ['sync', 'async'])
 @pytest.mark.parametrize('metric,function', [('cosine', 'cosine_distance'), ('ip', 'inner_product')])
 async def test_vector_metric_filters_and_live_schema(client, async_client, kind, metric, function):
     c = client if kind == 'sync' else async_client

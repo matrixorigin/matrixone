@@ -187,7 +187,8 @@ class _VectorManagerBase:
         distance_condition = f"l2_distance({vector_column}, '{vector_str}') <= {max_distance}"
 
         if where_clause:
-            sql += f" WHERE {where_clause} AND {distance_condition}"
+            # Group the whole filter and end any trailing line comment before the closing parenthesis.
+            sql += f" WHERE ({where_clause}\n) AND {distance_condition}"
         else:
             sql += f" WHERE {distance_condition}"
 

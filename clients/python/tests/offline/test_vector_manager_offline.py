@@ -21,11 +21,31 @@ Tests:
 3. All vector operations generate expected SQL
 """
 
+import json
+import sqlite3
 import unittest
+from contextlib import closing
 import pytest
 from unittest.mock import Mock, AsyncMock
 from matrixone.vector_manager import VectorManager, AsyncVectorManager, _VectorManagerBase
 from matrixone.sqlalchemy_ext import VectorOpType
+
+
+@pytest.mark.parametrize(
+    'where_clause,expected',
+    [
+        (None, [(4, 0), (3, 1), (2, 2)]),
+        ('category = 1 OR category = 2', [(3, 1), (2, 2)]),
+        ('category = 1 -- selected category', [(3, 1)]),
+    ],
+)
+def test_range_search_applies_distance_to_entire_filter(where_clause, expected):
+    sql = _VectorManagerBase._build_range_search_sql('items', 'v', [0], 2, ['id'], where_clause)
+    with closing(sqlite3.connect(':memory:')) as db:
+        db.create_function('l2_distance', 2, lambda v, query: abs(v - json.loads(query)[0]))
+        db.execute('CREATE TABLE items (id INT, category INT, v REAL)')
+        db.execute('INSERT INTO items VALUES (1,1,9),(2,2,2),(3,1,1),(4,3,0)')
+        assert db.execute(sql).fetchall() == expected
 
 
 class TestVectorManagerExecutor(unittest.TestCase):
