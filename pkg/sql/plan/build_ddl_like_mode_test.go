@@ -540,6 +540,7 @@ func TestAlterInplaceModifyRecoversOriginalDeclarations(t *testing.T) {
 			require.Contains(t, target.Createsql, "CHECK (`a` > 0)")
 			require.Contains(t, target.Createsql, "AS ((`1` + 1))")
 			require.EqualValues(t, 12, FindColumn(target.Cols, "c").Typ.Width)
+			require.EqualValues(t, types.CharsetUTF8, FindColumn(target.Cols, "c").Typ.EnumEncoding)
 			require.Empty(t, source.Checks)
 			require.Equal(t, sql, source.Createsql)
 			require.Equal(t, unquoted, gen.OriginString)

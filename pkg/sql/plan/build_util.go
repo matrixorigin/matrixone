@@ -389,6 +389,12 @@ func applyColumnCharset(typ *plan.Type, attrs []tree.ColumnAttribute) bool {
 	scale, ok := textColumnCollationScale(collation)
 	if ok {
 		typ.Scale = scale
+		// CREATE and ALTER must agree on the matcher when checking whether
+		// a character column can be widened in place.
+		switch collation {
+		case "utf8mb4_general_ci", "utf8mb4_unicode_ci":
+			typ.EnumEncoding = uint32(types.CharsetUTF8)
+		}
 	}
 	return ok
 }

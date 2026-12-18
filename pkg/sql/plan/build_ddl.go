@@ -1512,14 +1512,6 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 			// Keep CREATE's historical acceptance of other charset declarations.
 			// Preserve the supported pair so SHOW CREATE and ALTER COPY round trip.
 			applyColumnCharset(&cType, def.Attributes)
-			// Record the matcher on the first pass so generated columns and
-			// the final column definition see the same collation.
-			if supportsColumnCharset(&cType) {
-				switch columnCollationAttribute(def.Attributes) {
-				case "utf8mb4_general_ci", "utf8mb4_unicode_ci":
-					cType.EnumEncoding = uint32(types.CharsetUTF8)
-				}
-			}
 			isGen := false
 			for _, attr := range def.Attributes {
 				switch attr.(type) {
