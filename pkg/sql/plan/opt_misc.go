@@ -634,12 +634,10 @@ func (builder *QueryBuilder) swapJoinChildren(nodeID int32) {
 		builder.swapJoinChildren(child)
 	}
 
-	// A join already constructed as Node_RIGHT (for example a pre-remap DML
-	// duplicate check) already places its probe side at Children[0] and its
-	// build side at Children[1]. Swapping it again inverts the outer-join
-	// domain and reverses any predeclared runtime-filter probe/build pair into
-	// a wait cycle.
-	if node.IsRightJoin && node.JoinType != plan.Node_RIGHT {
+	// Prebuilt RIGHT joins already place the probe on the left and build on
+	// the right. Swapping them can reverse a runtime-filter pair into a wait cycle.
+	// FULL OUTER also builds on the right. Its flag requests unmatched build rows.
+	if node.IsRightJoin && node.JoinType != plan.Node_RIGHT && node.JoinType != plan.Node_OUTER {
 		node.Children[0], node.Children[1] = node.Children[1], node.Children[0]
 		if node.JoinType == plan.Node_LEFT {
 			node.JoinType = plan.Node_RIGHT

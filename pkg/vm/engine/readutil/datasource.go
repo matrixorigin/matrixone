@@ -184,8 +184,13 @@ func (rs *RemoteDataSource) batchPrefetch(ctx context.Context, seqNums []uint16)
 	}
 
 	if !ioutil.PrefetchSkipped(ctx, rs.fs, policy, blks[0]) {
-		err := ioutil.PrefetchWithPolicy(
-			rs.proc.GetService(), rs.fs, blks[0].MetaLocation(), policy&fileservice.IndexFileObject)
+		var err error
+		if skip, needMeta := SparseDataPrefetch(ctx, blks[0]); needMeta {
+			err = ioutil.PrefetchMeta(rs.proc.GetService(), rs.fs, blks[0].MetaLocation())
+		} else if !skip {
+			err = ioutil.PrefetchWithPolicy(
+				rs.proc.GetService(), rs.fs, blks[0].MetaLocation(), policy&fileservice.IndexFileObject)
+		}
 		if err != nil {
 			logutil.Errorf("pefetch block data: %s", err.Error())
 		}

@@ -16,21 +16,16 @@ package function
 
 import (
 	"bytes"
-	"cmp"
 	"context"
-	"fmt"
 	"io"
-	"math"
-	"math/big"
-	"slices"
 	"strconv"
 	"time"
-	"unicode/utf8"
 
 	"github.com/itchyny/gojq"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	jqudf "github.com/matrixorigin/matrixone/pkg/udf/jq"
 	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"golang.org/x/exp/constraints"
@@ -52,13 +47,13 @@ const (
 
 type opBuiltInJq struct {
 	jqCache map[string]*gojq.Code
-	enc     JqEncoder
+	enc     jqudf.Encoder
 }
 
 func newOpBuiltInJq() *opBuiltInJq {
 	var op opBuiltInJq
 	op.jqCache = make(map[string]*gojq.Code)
-	op.enc.intialize(false, 0)
+	op.enc.Init(false, 0)
 	return &op
 }
 
@@ -216,16 +211,16 @@ func (op *opBuiltInJq) tryJqImpl(params []*vector.Vector, result vector.Function
 }
 
 func (op *opBuiltInJq) appendJqRowResult(rs *vector.FunctionResult[types.Varlena]) (err error) {
-	defer op.enc.done()
-	return rs.AppendBytes(op.enc.bytes(), false)
+	defer op.enc.Reset()
+	return rs.AppendBytes(op.enc.Bytes(), false)
 }
 
 func (op *opBuiltInJq) appendJqConstResult(
 	rs *vector.FunctionResult[types.Varlena],
 	length int,
 ) (err error) {
-	defer op.enc.done()
-	return appendRepeatedBytesResult(rs, op.enc.bytes(), length)
+	defer op.enc.Reset()
+	return appendRepeatedBytesResult(rs, op.enc.Bytes(), length)
 }
 
 // run jq.  The result is stored in the encoder bytes().  If succeeded, caller
@@ -272,15 +267,15 @@ func (op *opBuiltInJq) jqImpl(jsonStr []byte, code *gojq.Code) error {
 			break
 		}
 		if verr, ok := v.(error); ok {
-			op.enc.done()
+			op.enc.Reset()
 			return verr
 		}
 
 		if !first {
-			op.enc.w.WriteByte('\n')
+			op.enc.Buffer().WriteByte('\n')
 		}
-		if err := op.enc.encode(v); err != nil {
-			op.enc.done()
+		if err := op.enc.Encode(v); err != nil {
+			op.enc.Reset()
 			return err
 		}
 		first = false
@@ -359,235 +354,8 @@ func (op *opBuiltInJq) getJqCode(jq string) (*gojq.Code, error) {
 	return code, nil
 }
 
-// This is a simplified version of the encoder in gojq/cli/encode.go.
-// It is used to encode the result of jq functions.
-// We removed all the terminal color related code and we write to buffer w
-// and do not flush until the encoding is done.
-type JqEncoder struct {
-	w      *bytes.Buffer
-	tab    bool
-	indent int
-	depth  int
-	buf    [64]byte
-}
-
-func (e *JqEncoder) intialize(tab bool, indent int) {
-	e.w = new(bytes.Buffer)
-	e.tab = tab
-	e.indent = indent
-}
-
-func (e *JqEncoder) bytes() []byte {
-	return e.w.Bytes()
-}
-func (e *JqEncoder) done() {
-	e.w.Reset()
-	e.depth = 0
-}
-
-func (e *JqEncoder) encode(v any) error {
-	switch v := v.(type) {
-	case nil:
-		e.w.Write([]byte("null"))
-	case bool:
-		if v {
-			e.w.Write([]byte("true"))
-		} else {
-			e.w.Write([]byte("false"))
-		}
-	case int:
-		e.w.Write(strconv.AppendInt(e.buf[:0], int64(v), 10))
-	case float64:
-		e.encodeFloat64(v)
-	case *big.Int:
-		e.w.Write(v.Append(e.buf[:0], 10))
-	case string:
-		e.encodeString(v)
-	case []any:
-		if err := e.encodeArray(v); err != nil {
-			return err
-		}
-	case map[string]any:
-		if err := e.encodeObject(v); err != nil {
-			return err
-		}
-	default:
-		panic(fmt.Sprintf("invalid type: %[1]T (%[1]v)", v))
-	}
-	return nil
-}
-
-// ref: floatEncoder in encoding/json
-func (e *JqEncoder) encodeFloat64(f float64) {
-	if math.IsNaN(f) {
-		e.w.Write([]byte("null"))
-		return
-	}
-	if f >= math.MaxFloat64 {
-		f = math.MaxFloat64
-	} else if f <= -math.MaxFloat64 {
-		f = -math.MaxFloat64
-	}
-	format := byte('f')
-	if x := math.Abs(f); x != 0 && x < 1e-6 || x >= 1e21 {
-		format = 'e'
-	}
-	buf := strconv.AppendFloat(e.buf[:0], f, format, -1, 64)
-	if format == 'e' {
-		// clean up e-09 to e-9
-		if n := len(buf); n >= 4 && buf[n-4] == 'e' && buf[n-3] == '-' && buf[n-2] == '0' {
-			buf[n-2] = buf[n-1]
-			buf = buf[:n-1]
-		}
-	}
-	e.w.Write(buf)
-}
-
-// ref: encodeState#string in encoding/json
-func (e *JqEncoder) encodeString(s string) {
-	e.w.WriteByte('"')
-	start := 0
-	for i := 0; i < len(s); {
-		if b := s[i]; b < utf8.RuneSelf {
-			if ' ' <= b && b <= '~' && b != '"' && b != '\\' {
-				i++
-				continue
-			}
-			if start < i {
-				e.w.WriteString(s[start:i])
-			}
-			switch b {
-			case '"':
-				e.w.WriteString(`\"`)
-			case '\\':
-				e.w.WriteString(`\\`)
-			case '\b':
-				e.w.WriteString(`\b`)
-			case '\f':
-				e.w.WriteString(`\f`)
-			case '\n':
-				e.w.WriteString(`\n`)
-			case '\r':
-				e.w.WriteString(`\r`)
-			case '\t':
-				e.w.WriteString(`\t`)
-			default:
-				const hex = "0123456789abcdef"
-				e.w.WriteString(`\u00`)
-				e.w.WriteByte(hex[b>>4])
-				e.w.WriteByte(hex[b&0xF])
-			}
-			i++
-			start = i
-			continue
-		}
-		c, size := utf8.DecodeRuneInString(s[i:])
-		if c == utf8.RuneError && size == 1 {
-			if start < i {
-				e.w.WriteString(s[start:i])
-			}
-			e.w.WriteString(`\ufffd`)
-			i += size
-			start = i
-			continue
-		}
-		i += size
-	}
-	if start < len(s) {
-		e.w.WriteString(s[start:])
-	}
-	e.w.WriteByte('"')
-}
-
-func (e *JqEncoder) encodeArray(vs []any) error {
-	e.w.WriteByte('[')
-	e.depth += e.indent
-	for i, v := range vs {
-		if i > 0 {
-			e.w.WriteByte(',')
-		}
-		if e.indent != 0 {
-			e.writeIndent()
-		}
-		if err := e.encode(v); err != nil {
-			return err
-		}
-	}
-	e.depth -= e.indent
-	if len(vs) > 0 && e.indent != 0 {
-		e.writeIndent()
-	}
-	e.w.WriteByte(']')
-	return nil
-}
-
-func (e *JqEncoder) encodeObject(vs map[string]any) error {
-	e.w.WriteByte('{')
-	e.depth += e.indent
-	type keyVal struct {
-		key string
-		val any
-	}
-	kvs := make([]keyVal, len(vs))
-	var i int
-	for k, v := range vs {
-		kvs[i] = keyVal{k, v}
-		i++
-	}
-	slices.SortFunc(kvs, func(a, b keyVal) int {
-		return cmp.Compare(a.key, b.key)
-	})
-	for i, kv := range kvs {
-		if i > 0 {
-			e.w.WriteByte(',')
-		}
-		if e.indent != 0 {
-			e.writeIndent()
-		}
-		e.encodeString(kv.key)
-		e.w.WriteByte(':')
-		if e.indent != 0 {
-			e.w.WriteByte(' ')
-		}
-		if err := e.encode(kv.val); err != nil {
-			return err
-		}
-	}
-	e.depth -= e.indent
-	if len(vs) > 0 && e.indent != 0 {
-		e.writeIndent()
-	}
-	e.w.WriteByte('}')
-	return nil
-}
-
-func (e *JqEncoder) writeIndent() {
-	e.w.WriteByte('\n')
-	if n := e.depth; n > 0 {
-		if e.tab {
-			e.writeIndentInternal(n, "\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t")
-		} else {
-			e.writeIndentInternal(n, "                                ")
-		}
-	}
-}
-
-func (e *JqEncoder) writeIndentInternal(n int, spaces string) {
-	if l := len(spaces); n <= l {
-		e.w.WriteString(spaces[:n])
-	} else {
-		e.w.WriteString(spaces)
-		for n -= l; n > 0; n, l = n-l, l*2 {
-			if n < l {
-				l = n
-			}
-			e.w.Write(e.w.Bytes()[e.w.Len()-l:])
-		}
-	}
-}
-
 type opBuiltInJsonRow struct {
-	enc []JqEncoder
+	enc []jqudf.Encoder
 }
 
 func newOpBuiltInJsonRow() *opBuiltInJsonRow {
@@ -597,14 +365,14 @@ func newOpBuiltInJsonRow() *opBuiltInJsonRow {
 
 func (op *opBuiltInJsonRow) grow(length int) {
 	if len(op.enc) == 0 {
-		op.enc = make([]JqEncoder, length)
+		op.enc = make([]jqudf.Encoder, length)
 		for i := 0; i < length; i++ {
-			op.enc[i].intialize(false, 0)
+			op.enc[i].Init(false, 0)
 		}
 	} else if length > len(op.enc) {
 		for i := len(op.enc); i < length; i++ {
-			op.enc = append(op.enc, JqEncoder{})
-			op.enc[i].intialize(false, 0)
+			op.enc = append(op.enc, jqudf.Encoder{})
+			op.enc[i].Init(false, 0)
 		}
 	}
 }
@@ -614,21 +382,21 @@ func (op *opBuiltInJsonRow) jsonRow(params []*vector.Vector, result vector.Funct
 	op.grow(length)
 	defer func() {
 		for i := range op.enc[:length] {
-			op.enc[i].done()
+			op.enc[i].Reset()
 		}
 	}()
 	rs := vector.MustFunctionResult[types.Varlena](result)
 	ulen := uint64(length)
 
 	for j := 0; j < length; j++ {
-		op.enc[j].w.WriteByte('[')
+		op.enc[j].Buffer().WriteByte('[')
 	}
 
 	for i := 0; i < len(params); i++ {
 		// write separator first
 		if i > 0 {
 			for j := 0; j < length; j++ {
-				op.enc[j].w.WriteByte(',')
+				op.enc[j].Buffer().WriteByte(',')
 			}
 		}
 
@@ -708,8 +476,8 @@ func (op *opBuiltInJsonRow) jsonRow(params []*vector.Vector, result vector.Funct
 	}
 
 	for j := 0; j < length; j++ {
-		op.enc[j].w.WriteByte(']')
-		if err := rs.AppendBytes(op.enc[j].bytes(), false); err != nil {
+		op.enc[j].Buffer().WriteByte(']')
+		if err := rs.AppendBytes(op.enc[j].Bytes(), false); err != nil {
 			return err
 		}
 	}
@@ -718,7 +486,7 @@ func (op *opBuiltInJsonRow) jsonRow(params []*vector.Vector, result vector.Funct
 
 func (op *opBuiltInJsonRow) encodeScalarNull(length uint64) {
 	for i := uint64(0); i < length; i++ {
-		op.enc[i].w.WriteString("null")
+		op.enc[i].Buffer().WriteString("null")
 	}
 }
 
@@ -727,12 +495,12 @@ func (op *opBuiltInJsonRow) encodeBool(v *vector.Vector, length uint64) {
 	for i := uint64(0); i < length; i++ {
 		v, null := p.GetValue(i)
 		if null {
-			op.enc[i].w.WriteString("null")
+			op.enc[i].Buffer().WriteString("null")
 		} else {
 			if v {
-				op.enc[i].w.WriteString("true")
+				op.enc[i].Buffer().WriteString("true")
 			} else {
-				op.enc[i].w.WriteString("false")
+				op.enc[i].Buffer().WriteString("false")
 			}
 		}
 	}
@@ -743,9 +511,9 @@ func encodeInt[T constraints.Integer](op *opBuiltInJsonRow, v *vector.Vector, le
 	for i := uint64(0); i < length; i++ {
 		v, null := p.GetValue(i)
 		if null {
-			op.enc[i].w.WriteString("null")
+			op.enc[i].Buffer().WriteString("null")
 		} else {
-			op.enc[i].w.Write(strconv.AppendInt(op.enc[i].buf[:0], int64(v), 10))
+			op.enc[i].EncodeInt(int64(v))
 		}
 	}
 }
@@ -755,9 +523,9 @@ func encodeFloat[T constraints.Float](op *opBuiltInJsonRow, v *vector.Vector, le
 	for i := uint64(0); i < length; i++ {
 		v, null := p.GetValue(i)
 		if null {
-			op.enc[i].w.WriteString("null")
+			op.enc[i].Buffer().WriteString("null")
 		} else {
-			op.enc[i].encodeFloat64(float64(v))
+			op.enc[i].EncodeFloat64(float64(v))
 		}
 	}
 }
@@ -770,14 +538,14 @@ func encodeValueText(op *opBuiltInJsonRow, v *vector.Vector, length uint64, loc 
 	var buf []byte
 	for i := uint64(0); i < length; i++ {
 		if v.IsNull(i) {
-			op.enc[i].w.WriteString("null")
+			op.enc[i].Buffer().WriteString("null")
 			continue
 		}
 		buf = types.AppendValueText(buf[:0], typ, vector.GetAny(v, int(i), false), loc)
 		if typ.Oid.IsDecimal() {
-			op.enc[i].w.Write(buf)
+			op.enc[i].Buffer().Write(buf)
 		} else {
-			op.enc[i].encodeString(string(buf))
+			op.enc[i].EncodeString(string(buf))
 		}
 	}
 }
@@ -787,9 +555,9 @@ func encodeString(op *opBuiltInJsonRow, v *vector.Vector, length uint64) {
 	for i := uint64(0); i < length; i++ {
 		v, null := p.GetStrValue(i)
 		if null {
-			op.enc[i].w.WriteString("null")
+			op.enc[i].Buffer().WriteString("null")
 		} else {
-			op.enc[i].encodeString(string(v))
+			op.enc[i].EncodeString(string(v))
 		}
 	}
 }
@@ -800,18 +568,18 @@ func encodeFloatArray[T constraints.Float](op *opBuiltInJsonRow, v *vector.Vecto
 	for i := uint64(0); i < length; i++ {
 		v, null := p.GetStrValue(i)
 		if null {
-			op.enc[i].w.WriteString("null")
+			op.enc[i].Buffer().WriteString("null")
 		} else {
 			vv := types.BytesToArray[T](v)
-			op.enc[i].w.WriteByte('[')
+			op.enc[i].Buffer().WriteByte('[')
 			for j, val := range vv {
 				if j > 0 {
-					op.enc[i].w.WriteByte(',')
+					op.enc[i].Buffer().WriteByte(',')
 				}
 				ff := float64(val)
-				op.enc[i].encodeFloat64(ff)
+				op.enc[i].EncodeFloat64(ff)
 			}
-			op.enc[i].w.WriteByte(']')
+			op.enc[i].Buffer().WriteByte(']')
 		}
 	}
 }
@@ -824,17 +592,17 @@ func encodeNarrowArray[T types.ArrayElement](op *opBuiltInJsonRow, v *vector.Vec
 	for i := uint64(0); i < length; i++ {
 		v, null := p.GetStrValue(i)
 		if null {
-			op.enc[i].w.WriteString("null")
+			op.enc[i].Buffer().WriteString("null")
 		} else {
 			vv := types.BytesToArray[T](v)
-			op.enc[i].w.WriteByte('[')
+			op.enc[i].Buffer().WriteByte('[')
 			for j, val := range vv {
 				if j > 0 {
-					op.enc[i].w.WriteByte(',')
+					op.enc[i].Buffer().WriteByte(',')
 				}
-				op.enc[i].encodeFloat64(toF64(val))
+				op.enc[i].EncodeFloat64(toF64(val))
 			}
-			op.enc[i].w.WriteByte(']')
+			op.enc[i].Buffer().WriteByte(']')
 		}
 	}
 }
@@ -845,9 +613,9 @@ func encodeLowPrecFloat[T types.LowPrecFloat](op *opBuiltInJsonRow, v *vector.Ve
 	for i := uint64(0); i < length; i++ {
 		v, null := p.GetValue(i)
 		if null {
-			op.enc[i].w.WriteString("null")
+			op.enc[i].Buffer().WriteString("null")
 		} else {
-			op.enc[i].encodeFloat64(float64(v.ToFloat32()))
+			op.enc[i].EncodeFloat64(float64(v.ToFloat32()))
 		}
 	}
 }
@@ -858,21 +626,21 @@ func encodeBlockScaledArray(op *opBuiltInJsonRow, v *vector.Vector, length uint6
 	for i := uint64(0); i < length; i++ {
 		cell, null := p.GetStrValue(i)
 		if null {
-			op.enc[i].w.WriteString("null")
+			op.enc[i].Buffer().WriteString("null")
 			continue
 		}
 		vv, err := types.BlockScaledToFloat32(cell)
 		if err != nil {
 			return err
 		}
-		op.enc[i].w.WriteByte('[')
+		op.enc[i].Buffer().WriteByte('[')
 		for j, val := range vv {
 			if j > 0 {
-				op.enc[i].w.WriteByte(',')
+				op.enc[i].Buffer().WriteByte(',')
 			}
-			op.enc[i].encodeFloat64(float64(val))
+			op.enc[i].EncodeFloat64(float64(val))
 		}
-		op.enc[i].w.WriteByte(']')
+		op.enc[i].Buffer().WriteByte(']')
 	}
 	return nil
 }
@@ -883,7 +651,7 @@ func encodeJson(ctx context.Context, op *opBuiltInJsonRow, v *vector.Vector, len
 	for i := uint64(0); i < length; i++ {
 		v, null := p.GetStrValue(i)
 		if null {
-			op.enc[i].w.WriteString("null")
+			op.enc[i].Buffer().WriteString("null")
 		} else {
 			bj := types.DecodeJson(v)
 			val, err := marshalJSONForFloatStringProof(ctx, bj)
@@ -895,7 +663,7 @@ func encodeJson(ctx context.Context, op *opBuiltInJsonRow, v *vector.Vector, len
 			// note here we already have a valid json string
 			// do NOT use encodeString, which will escape
 			// the string again.
-			op.enc[i].w.Write(val)
+			op.enc[i].Buffer().Write(val)
 		}
 	}
 	return nil

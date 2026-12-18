@@ -1232,6 +1232,7 @@ func (c *PushClient) replayCatalogCache(ctx context.Context, e *Engine) (err err
 
 	ccache.UpdateDuration(typeTs, types.MaxTs())
 	c.dcaConfirmAndApply()
+	ccache.CompleteReplay()
 	return nil
 
 }

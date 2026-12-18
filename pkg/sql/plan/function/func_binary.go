@@ -10542,6 +10542,10 @@ func Replace(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *
 			}
 			continue
 		}
+		// Identity replacement is a no-op; use the empty-needle path after the length guard.
+		if len(v2) <= len(v1) && bytes.Equal(v2, v3) {
+			v2 = nil
+		}
 		size, ok := replaceResultByteLength(v1, v2, v3, maxStringFunctionResultLength(result))
 		if !ok {
 			if err = rs.AppendBytes(nil, true); err != nil {
