@@ -2383,6 +2383,16 @@ var supportedStringBuiltIns = []FuncNew{
 					return Length
 				},
 			},
+			{
+				overloadId: 4,
+				args:       []types.T{types.T_bit},
+				retType: func(parameters []types.Type) types.Type {
+					return types.T_int64.ToType()
+				},
+				newOp: func() executeLogicOfOverload {
+					return LengthBit
+				},
+			},
 		},
 	},
 
@@ -2452,6 +2462,16 @@ var supportedStringBuiltIns = []FuncNew{
 				},
 				newOp: func() executeLogicOfOverload {
 					return LengthBinary
+				},
+			},
+			{
+				overloadId: 6,
+				args:       []types.T{types.T_bit},
+				retType: func(parameters []types.Type) types.Type {
+					return types.T_int64.ToType()
+				},
+				newOp: func() executeLogicOfOverload {
+					return LengthBit
 				},
 			},
 		},
@@ -6282,7 +6302,7 @@ var supportedStringBuiltIns = []FuncNew{
 		functionId: SHA2,
 		class:      plan.Function_STRICT,
 		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
+		checkFn:    sha2TypeMatch,
 
 		Overloads: []overload{
 			{
