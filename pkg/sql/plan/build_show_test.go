@@ -29,6 +29,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"github.com/matrixorigin/matrixone/pkg/util/sysview"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -906,4 +907,19 @@ func TestShowMetadataFiltersPhysicalIndexesBeforeProjection(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestIndexCollationAdmittedAtBootstrap(t *testing.T) {
+	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	source, err := buildTestCreateTableStmt(mock,
+		"CREATE TABLE index_meta (algo_params VARCHAR(2048), ordinal_position INT UNSIGNED NOT NULL)")
+	require.NoError(t, err)
+	mock.ctxt.tables[source.Name] = source
+	mock.ctxt.objects[source.Name] = &ObjectRef{SchemaName: mock.ctxt.DefaultDatabase(), ObjName: source.Name}
+	p, err := buildSingleStmt(mock, t, "SELECT "+sysview.IndexCollationExpr+" FROM index_meta AS idx")
+	require.NoError(t, err)
+	require.NotNil(t, p.GetQuery())
+	floor, err := RequiredPersistedExpressionProtocolVersion(p.GetQuery())
+	require.NoError(t, err)
+	require.Zero(t, floor, "STATISTICS is created before the cluster authoring floor is set")
 }
