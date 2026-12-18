@@ -24,7 +24,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestBuildCheckConstraintsProtocolGate(t *testing.T) {
+func TestBuildCheckConstraintsDoesNotRequireProtocol7(t *testing.T) {
 	mock := NewMockOptimizer(false)
 	builder := NewQueryBuilder(planpb.Query_SELECT, mock.CurrentContext(), false, true)
 	ctx := NewBindContext(builder, nil)
@@ -40,13 +40,11 @@ func TestBuildCheckConstraintsProtocolGate(t *testing.T) {
 	})
 
 	rt.SetGlobalVariables(runtime.MOProtocolVersion, defines.MORPCVersion6)
-	_, err := builder.buildCheckConstraints(&tree.TableFunction{Func: &tree.FuncExpr{}}, ctx, nil, nil)
-	require.ErrorContains(t, err, "protocol version 7")
-
-	rt.SetGlobalVariables(runtime.MOProtocolVersion, defines.MORPCVersion7)
 	nodeID, err := builder.buildCheckConstraints(&tree.TableFunction{Func: &tree.FuncExpr{}}, ctx, nil, nil)
 	require.NoError(t, err)
-	require.Equal(t, planpb.Node_FUNCTION_SCAN, builder.qry.Nodes[nodeID].NodeType)
+	node := builder.qry.Nodes[nodeID]
+	require.Equal(t, planpb.Node_FUNCTION_SCAN, node.NodeType)
+	require.Equal(t, "mo_check_constraints", node.TableDef.TblFunc.Name)
 }
 
 func TestPushdownLimitToCheckConstraintsFunctionScan(t *testing.T) {
