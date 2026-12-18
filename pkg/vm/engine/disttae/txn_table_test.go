@@ -29,9 +29,11 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	mock_frontend "github.com/matrixorigin/matrixone/pkg/frontend/test"
 	"github.com/matrixorigin/matrixone/pkg/pb/api"
+	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/pb/txn"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
@@ -916,4 +918,81 @@ func BenchmarkTxnTableInsert(b *testing.B) {
 		)
 		assert.Nil(b, err)
 	}
+}
+
+func TestRefreshTableDefExpressionIsolation(t *testing.T) {
+	ctx := context.Background()
+	attr := &engine.AttributeDef{Attr: engine.Attribute{Name: "a", Default: &planpb.Default{Expr: &planpb.Expr{}, OriginString: "default"}, OnUpdate: &planpb.OnUpdate{Expr: &planpb.Expr{}, OriginString: "update"}, GeneratedCol: &planpb.GeneratedCol{Expr: &planpb.Expr{}, OriginString: "generated"}}}
+	defs := []engine.TableDef{attr}
+	first := &txnTable{db: &txnDatabase{}, defs: defs}
+	second := &txnTable{db: &txnDatabase{}, defs: defs}
+	first.refreshTableDef(ctx)
+	old := first.GetTableDef(ctx).Cols[0]
+	other := second.GetTableDef(ctx).Cols[0]
+	first.refreshTableDef(ctx)
+	current := first.GetTableDef(ctx).Cols[0]
+	old.Default.Expr.Typ.Width = 1
+	old.OnUpdate.Expr.Typ.Width = 2
+	old.GeneratedCol.Expr.Typ.Width = 3
+	for _, col := range []*planpb.ColDef{current, other} {
+		require.Zero(t, col.Default.Expr.Typ.Width)
+		require.Zero(t, col.OnUpdate.Expr.Typ.Width)
+		require.Zero(t, col.GeneratedCol.Expr.Typ.Width)
+	}
+	require.Zero(t, attr.Attr.Default.Expr.Typ.Width)
+	require.Zero(t, attr.Attr.OnUpdate.Expr.Typ.Width)
+	require.Zero(t, attr.Attr.GeneratedCol.Expr.Typ.Width)
+	exposed, err := first.TableDefs(ctx)
+	require.NoError(t, err)
+	for _, def := range exposed {
+		if a, ok := def.(*engine.AttributeDef); ok {
+			a.Attr.Default.Expr.Typ.Width = 4
+			a.Attr.OnUpdate.Expr.Typ.Width = 5
+			a.Attr.GeneratedCol.Expr.Typ.Width = 6
+		}
+	}
+	require.Zero(t, attr.Attr.Default.Expr.Typ.Width)
+	require.Zero(t, attr.Attr.OnUpdate.Expr.Typ.Width)
+	require.Zero(t, attr.Attr.GeneratedCol.Expr.Typ.Width)
+}
+
+// A borrowed catalog generation must survive a transaction-local DDL and its
+// rollback while another transaction still holds the old planner.
+func TestBorrowedSchemaReaderAcrossAlterRollback(t *testing.T) {
+	workspace := newTransactionWithActivePKTableForTest(t, "pk")
+	op := workspace.op.(*mock_frontend.MockTxnOperator)
+	op.EXPECT().IsSnapOp().Return(false).AnyTimes()
+	op.EXPECT().SnapshotTS().Return(timestamp.Timestamp{}).AnyTimes()
+	workspace.deletedBlocks = &deletedBlocks{offsets: make(map[uint64]map[types.Blockid][]int64)}
+	base := workspace.tableOps.existAndActive(genTableKey(1, "tbl", 7, "db"))
+	workspace.tableOps.addCreatedInTxn(base.tableId, 0)
+	typ := types.T_int64.ToType()
+	wire, err := typ.Marshal()
+	require.NoError(t, err)
+	item := cache.TableItem{Name: "tbl", Id: 42, Version: 1, ExtraInfo: &api.SchemaExtra{}}
+	cache.InitTableItemWithColumns(&item, cache.Columns{{Name: "pk", Num: 1, Typ: wire}, {Name: "other", Num: 2, Typ: wire}})
+	reader := newTxnTableWithItem(base.db, item, workspace.proc, base.eng)
+	writer := newTxnTableWithItem(base.db, item, workspace.proc, base.eng)
+	ctx := context.Background()
+	old := reader.GetTableDef(ctx)
+	require.Same(t, old, writer.GetTableDef(ctx))
+	private := reader.CopyTableDef(ctx)
+	private.Cols[0].Name = "private"
+	require.Equal(t, "pk", old.Cols[0].Name)
+	replacement := &planpb.TableDef{Name: "tbl", Cols: []*planpb.ColDef{{Name: "renamed", Typ: planpb.Type{Id: int32(types.T_int64)}}, {Name: "other", Typ: planpb.Type{Id: int32(types.T_int64)}}}}
+	req := api.NewReplaceDefReq(7, 42, replacement)
+	// The missing account produces a deterministic failure after local publication.
+	_, wantErr := defines.GetAccountId(ctx)
+	require.EqualError(t, writer.AlterTable(ctx, nil, []*api.AlterTableReq{req}), wantErr.Error())
+	require.Equal(t, "pk", old.Cols[0].Name)
+	require.Equal(t, "other", old.Cols[1].Name)
+	require.Same(t, old, reader.GetTableDef(ctx))
+	op.EXPECT().EnterRollbackStmt()
+	op.EXPECT().ExitRollbackStmt()
+	require.NoError(t, workspace.RollbackLastStatement(ctx))
+	require.Same(t, old, writer.GetTableDef(ctx))
+	require.Equal(t, old.Version, writer.version)
+	require.True(t, writer.source.Valid())
+	require.Nil(t, writer.defs)
+	require.Equal(t, "pk", writer.GetTableDef(ctx).Cols[0].Name)
 }
