@@ -235,6 +235,12 @@ func TestGroupOrderSelectPositionSQL(t *testing.T) {
 		t.Run("34736 qualified hidden slot", func(t *testing.T) {
 			requireOrdinalError(t, connect(t, false), "select a from t order by t.a+1 asc,2 desc")
 		})
+		t.Run("union all ordinals exclude hidden sort keys", func(t *testing.T) {
+			conn := connect(t, false)
+			const stmt = "select 1 as a union all select 2 order by a*0,"
+			requireOrdinalError(t, conn, stmt+"2 desc")
+			require.Equal(t, [][]string{{"2"}, {"1"}}, query(t, conn, stmt+"1 desc"))
+		})
 		t.Run("34736 ordinal controls", func(t *testing.T) {
 			conn := connect(t, false)
 			requireOrdinalError(t, conn, "select a from t order by 2,a+1")

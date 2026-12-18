@@ -232,6 +232,16 @@ func TestOrderByOrdinalUsesVisibleSelectArity(t *testing.T) {
 			sql:     "select distinct ename from constraint_test.emp order by ename,2",
 			wantErr: "ORDER BY position 2 is not in select list",
 		},
+		{
+			name:    "union all hidden sort expression",
+			sql:     "select 1 as a union all select 2 order by a+1,2",
+			wantErr: "ORDER BY position 2 is not in select list",
+		},
+		{
+			name:    "union hidden sort expression after two outputs",
+			sql:     "select 1 as a,2 as b union select 2,1 order by a+b,3",
+			wantErr: "ORDER BY position 3 is not in select list",
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, tc.sql)

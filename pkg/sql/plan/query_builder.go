@@ -5787,18 +5787,15 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 					return 0, bindErr
 				}
 			default:
-				// On the grouping-set path a positional ORDER BY may only address
-				// the visible (star-expanded) select list, not hidden sort keys,
-				// so validate against resultLen rather than the full projection.
-				if groupingOrderResolve != nil {
-					if numVal, ok := order.Expr.(*tree.NumVal); ok && numVal.Kind() == tree.Int {
-						colPos, _ := numVal.Int64()
-						if numVal.Negative() {
-							colPos = -colPos
-						}
-						if colPos < 1 || int(colPos) > resultLen {
-							return 0, moerr.NewSyntaxErrorf(builder.GetContext(), "ORDER BY position %v is not in select list", colPos)
-						}
+				// Ordinals address only visible outputs, not hidden grouping-set
+				// columns or sort keys appended by earlier ORDER BY expressions.
+				if numVal, ok := order.Expr.(*tree.NumVal); ok && numVal.Kind() == tree.Int {
+					colPos, _ := numVal.Int64()
+					if numVal.Negative() {
+						colPos = -colPos
+					}
+					if colPos < 1 || int(colPos) > resultLen {
+						return 0, moerr.NewSyntaxErrorf(builder.GetContext(), "ORDER BY position %v is not in select list", colPos)
 					}
 				}
 				var err error
