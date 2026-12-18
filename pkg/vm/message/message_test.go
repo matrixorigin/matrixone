@@ -246,6 +246,29 @@ func TestMessageBoardFinalizerDestroysQueuedMessages(t *testing.T) {
 	}, 5*time.Second, 20*time.Millisecond)
 }
 
+func TestSpillFileRemovalAccounting(t *testing.T) {
+	for _, tc := range []struct {
+		err      error
+		wantErr  error
+		releases int
+	}{
+		{os.ErrPermission, os.ErrPermission, 0},
+		{&os.PathError{Op: "remove", Path: "bucket", Err: os.ErrNotExist}, nil, 1},
+		{nil, nil, 1},
+	} {
+		removes, releases := 0, 0
+		file := NewReopenableSpillFile(nil, func() error {
+			removes++
+			return tc.err
+		}, 1, 8, func() { releases++ })
+		for range 2 {
+			require.ErrorIs(t, file.Close(), tc.wantErr)
+			require.Equal(t, 1, removes)
+			require.Equal(t, tc.releases, releases)
+		}
+	}
+}
+
 func TestAccountedSpillFileOwnership(t *testing.T) {
 	var releases atomic.Int32
 	mp := mpool.MustNewZero()
@@ -261,7 +284,7 @@ func TestAccountedSpillFileOwnership(t *testing.T) {
 		file := NewReopenableSpillFile(
 			func(context.Context) (*os.File, error) { return os.Open(name) },
 			func() error { return os.Remove(name) },
-			7, 11, func(removed bool) { require.True(t, removed); releases.Add(1) },
+			7, 11, func() { releases.Add(1) },
 		)
 		t.Cleanup(func() { require.NoError(t, file.Close()) })
 		return file

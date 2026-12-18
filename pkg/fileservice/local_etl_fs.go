@@ -32,9 +32,8 @@ import (
 
 // LocalETLFS is a FileService implementation backed by local file system and suitable for ETL operations
 type LocalETLFS struct {
-	name      string
-	rootPath  string
-	spillRoot spillRootHolder
+	name     string
+	rootPath string
 }
 
 var _ FileService = new(LocalETLFS)
@@ -65,7 +64,6 @@ func (l *LocalETLFS) Name() string {
 }
 
 func (l *LocalETLFS) Close(ctx context.Context) {
-	l.spillRoot.close()
 }
 
 func (l *LocalETLFS) Write(ctx context.Context, vector IOVector) error {
@@ -683,5 +681,5 @@ func (l *LocalETLFS) RemoveFile(ctx context.Context, filePath string) error {
 }
 
 func (l *LocalETLFS) CreateAndRemoveFile(ctx context.Context, filePath string) (*os.File, error) {
-	return createAndRemoveMutableLocalFile(ctx, l.name, filePath, l.toNativeFilePath, unlinkAnonymousLocalFile)
+	return createAndRemoveMutableLocalFile(ctx, l.name, filePath, l.toNativeFilePath, unlinkLocalFile)
 }

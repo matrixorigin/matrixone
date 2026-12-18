@@ -33,6 +33,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/refs"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/logutil"
 )
 
 var _ Message = new(JoinMapMsg)
@@ -272,16 +273,18 @@ func (p *SpillBuildPayload) Close() error {
 	if p == nil {
 		return nil
 	}
-	var closeErr error
+	var firstErr error
 	for i, file := range p.Files {
 		if file != nil {
-			closeErr = moerr.JoinWithCleanup(closeErr, file.Close())
+			if err := file.Close(); err != nil && firstErr == nil {
+				firstErr = err
+			}
 			p.Files[i] = nil
 		}
 	}
 	p.Files = nil
 	p.BudgetRef = nil
-	return closeErr
+	return firstErr
 }
 
 // SpillFile binds one spill payload to the accounting ownership that made the
@@ -300,25 +303,23 @@ type SpillFile struct {
 	remove    func() error
 	rows      int64
 	bytes     uint64
-	finish    func(removed bool)
+	release   func()
 	closeOnce sync.Once
 	closeErr  error
 }
 
 // NewReopenableSpillFile creates a dormant spill payload. open must return the
 // complete file from offset zero. remove owns the stable name and must be safe
-// to invoke after a failed open or an already-removed path. finish runs once
-// after terminal close/removal: true confirms deletion; false must preserve
-// disk charges without retaining the query. Close does not retry failed unlink.
+// to invoke after a failed open or an already-removed path.
 func NewReopenableSpillFile(
 	open func(context.Context) (*os.File, error),
 	remove func() error,
 	rows int64,
 	bytes uint64,
-	finish func(removed bool),
+	release func(),
 ) *SpillFile {
 	return &SpillFile{
-		open: open, remove: remove, rows: rows, bytes: bytes, finish: finish,
+		open: open, remove: remove, rows: rows, bytes: bytes, release: release,
 	}
 }
 
@@ -429,22 +430,25 @@ func (f *SpillFile) Close() error {
 	}
 	f.closeOnce.Do(func() {
 		f.mu.Lock()
-		fd, remove, finish := f.fd, f.remove, f.finish
-		f.fd, f.open, f.remove, f.finish = nil, nil, nil, nil
+		fd := f.fd
+		f.fd = nil
+		f.open = nil
 		f.mu.Unlock()
-		var closeErr, removeErr error
 		if fd != nil {
-			closeErr = fd.Close()
+			f.closeErr = fd.Close()
 		}
-		if remove != nil {
-			removeErr = remove()
+		if f.remove != nil {
+			err := f.remove()
+			f.remove = nil
+			if err != nil && !errors.Is(err, os.ErrNotExist) {
+				logutil.Errorf("remove handed-off spill file: %v; retaining disk charge", err)
+				f.closeErr = errors.Join(f.closeErr, err)
+				f.release = nil
+			}
 		}
-		if errors.Is(removeErr, os.ErrNotExist) || moerr.IsMoErrCode(removeErr, moerr.ErrFileNotFound) {
-			removeErr = nil
-		}
-		f.closeErr = moerr.JoinWithCleanup(closeErr, removeErr)
-		if finish != nil {
-			finish(removeErr == nil)
+		if f.release != nil {
+			f.release()
+			f.release = nil
 		}
 	})
 	return f.closeErr
@@ -699,7 +703,7 @@ func (jm *JoinMap) IsDeleted(row uint64) bool {
 	return jm.delRows != nil && jm.delRows.Contains(uint64(row))
 }
 
-func (jm *JoinMap) FreeMemory() error {
+func (jm *JoinMap) FreeMemory() {
 	defer jm.memoryReleaseOnce.Do(func() {
 		if jm.memoryRelease != nil {
 			jm.memoryRelease()
@@ -711,7 +715,7 @@ func (jm *JoinMap) FreeMemory() error {
 	jm.spillPayload = SpillBuildPayload{}
 	jm.spillPayloadTaken = true
 	jm.spillMu.Unlock()
-	closeErr := payload.Close()
+	_ = payload.Close()
 	jm.sels.Free(jm.mpool)
 	// The join map owns delRows, which the hash builder handed over.
 	jm.delRows.Free()
@@ -743,7 +747,6 @@ func (jm *JoinMap) FreeMemory() error {
 	mpool.FreeSlice(jm.mpool, jm.batchRowEnds)
 	jm.batchRowEnds = nil
 	jm.valid = false
-	return closeErr
 }
 
 func (jm *JoinMap) Free() {

@@ -1009,43 +1009,6 @@ func (e *Error) UnmarshalBinary(data []byte) error {
 	return nil
 }
 
-type cleanupError struct{ primary, cleanup error }
-
-func (e *cleanupError) Error() string   { return e.primary.Error() + "\n" + e.cleanup.Error() }
-func (e *cleanupError) Unwrap() []error { return []error{e.primary, e.cleanup} }
-
-// SplitCleanup separates a cleanup diagnostic from the operation that failed.
-// Ordinary errors (including unordered joins) have no designated cleanup.
-func SplitCleanup(err error) (primary, cleanup error) {
-	if e, ok := err.(*cleanupError); ok {
-		return e.primary, e.cleanup
-	}
-	return err, nil
-}
-
-// JoinWithCleanup keeps both causes inspectable while giving the primary
-// operation sole authority over the MO code sent to retry and RPC consumers.
-func JoinWithCleanup(primary, cleanup error) error {
-	if cleanup == nil {
-		return primary
-	}
-	if primary == nil {
-		return cleanup
-	}
-	return &cleanupError{primary, cleanup}
-}
-
-func primaryMoError(err error) (*Error, bool) {
-	for {
-		e, ok := err.(*cleanupError)
-		if !ok {
-			me, ok := err.(*Error)
-			return me, ok
-		}
-		err = e.primary
-	}
-}
-
 // NewLockTableBindChangedForFencedTxnNoCtx marks an irreversible transaction
 // fence while preserving the public lock-table-bind-changed error identity.
 func NewLockTableBindChangedForFencedTxnNoCtx() *Error {
@@ -1080,7 +1043,7 @@ func IsMoErrCode(e error, rc uint16) bool {
 		return rc == Ok
 	}
 
-	me, ok := primaryMoError(e)
+	me, ok := e.(*Error)
 	if !ok {
 		// This is not a moerr
 		return false
@@ -1093,7 +1056,7 @@ func GetMoErrCode(e error) (uint16, bool) {
 		return 0, false
 	}
 
-	me, ok := primaryMoError(e)
+	me, ok := e.(*Error)
 	if !ok {
 		return 0, false
 	}
@@ -1168,14 +1131,6 @@ func ConvertGoError(ctx context.Context, err error) error {
 	// already a moerr, return it as is
 	if _, ok := err.(*Error); ok {
 		return err
-	}
-	if primary, ok := primaryMoError(err); ok {
-		// Use the existing wire format. Do not mutate the original error (it
-		// may be shared), or let an incidental cleanup code replace its code.
-		wire := *primary
-		wire.message = err.Error()
-		wire.detail = ""
-		return &wire
 	}
 
 	// Convert a few well known os/go error.

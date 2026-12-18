@@ -296,17 +296,26 @@ func (ctr *container) writeSpillPayload(
 	payload []byte,
 	rows int64,
 	analyzer process.Analyzer,
-) (err error) {
+) error {
 	file, err := ctr.ensureSpillFile(proc, files, bucket)
 	if err != nil {
 		return err
 	}
+	closed := false
 	defer func() {
-		err = moerr.JoinWithCleanup(err, ctr.closeSpillFile(files, bucket))
+		if !closed {
+			_ = ctr.closeSpillFile(files, bucket)
+		}
 	}()
-	return ctr.writeOpenSpillPayload(
+	writeErr := ctr.writeOpenSpillPayload(
 		proc, file, bucket, payload, rows, analyzer,
 	)
+	closeErr := ctr.closeSpillFile(files, bucket)
+	closed = true
+	if writeErr != nil {
+		return writeErr
+	}
+	return closeErr
 }
 
 // spillBatchBounded partitions one input batch without retaining 32 bucket

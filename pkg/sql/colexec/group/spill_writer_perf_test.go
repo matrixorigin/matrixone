@@ -19,6 +19,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"os"
 	"runtime"
 	"testing"
 
@@ -27,8 +28,50 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
+
+type spillRemovalFS struct {
+	fileservice.MutableFileService
+	err   error
+	calls int
+}
+
+func (fs *spillRemovalFS) RemoveFile(context.Context, string) error {
+	fs.calls++
+	return fs.err
+}
+
+func TestGroupBucketRemovalAccounting(t *testing.T) {
+	for _, tc := range []struct {
+		err  error
+		used uint64
+	}{
+		{os.ErrPermission, 8},
+		{&os.PathError{Op: "remove", Path: "bucket", Err: os.ErrNotExist}, 0},
+		{nil, 0},
+	} {
+		budget := process.MustNewExecutionResourceBudget(1<<20, 1<<20)
+		gen, err := budget.OpenGeneration(1)
+		require.NoError(t, err)
+		token, err := gen.ReserveSpillDisk(8)
+		require.NoError(t, err)
+		fs := &spillRemovalFS{err: tc.err}
+		bucket := &spillBucket{fileFS: fs, name: "bucket", diskToken: token}
+		for i := range 2 {
+			err = bucket.free()
+			if i == 0 && tc.used != 0 {
+				require.ErrorIs(t, err, tc.err)
+			} else {
+				require.NoError(t, err)
+			}
+			require.Equal(t, 1, fs.calls)
+			require.Equal(t, tc.used, gen.SpillDiskUsed())
+			require.Equal(t, tc.used, budget.SpillDiskUsed())
+		}
+	}
+}
 
 type groupSpillWriteOnly struct {
 	io.Writer

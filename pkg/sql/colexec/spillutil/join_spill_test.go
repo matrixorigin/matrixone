@@ -28,6 +28,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/hashbuild"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
@@ -35,6 +36,42 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/require"
 )
+
+type spillRemovalFS struct {
+	fileservice.MutableFileService
+	err   error
+	calls int
+}
+
+func (fs *spillRemovalFS) RemoveFile(context.Context, string) error {
+	fs.calls++
+	return fs.err
+}
+
+func TestBucketWriterRemovalAccounting(t *testing.T) {
+	for _, tc := range []struct {
+		err  error
+		used uint64
+	}{
+		{os.ErrPermission, 8},
+		{&os.PathError{Op: "remove", Path: "bucket", Err: os.ErrNotExist}, 0},
+		{nil, 0},
+	} {
+		budget := process.MustNewExecutionResourceBudget(1<<20, 1<<20)
+		gen, err := budget.OpenGeneration(1)
+		require.NoError(t, err)
+		token, err := gen.ReserveSpillDisk(8)
+		require.NoError(t, err)
+		fs := &spillRemovalFS{err: tc.err}
+		writer := BucketWriter{created: true, fileFS: fs, Name: "bucket", diskReservation: token}
+		for range 2 {
+			writer.Close()
+			require.Equal(t, 1, fs.calls)
+			require.Equal(t, tc.used, gen.SpillDiskUsed())
+			require.Equal(t, tc.used, budget.SpillDiskUsed())
+		}
+	}
+}
 
 func makeTestKeyExpr() []*plan.Expr {
 	return []*plan.Expr{{

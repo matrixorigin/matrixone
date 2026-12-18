@@ -239,25 +239,21 @@ func (bkt *spillBucket) free() error {
 		return nil
 	}
 	err := bkt.flushWriter()
-	err = moerr.JoinWithCleanup(err, bkt.closeFile())
-	var removeErr error
+	if closeErr := bkt.closeFile(); err == nil {
+		err = closeErr
+	}
+	disk := bkt.diskToken
+	bkt.diskToken = nil
 	if bkt.fileFS != nil {
 		// Cancellation must not prevent deletion of a bucket owned by the query.
-		removeErr = bkt.fileFS.RemoveFile(context.Background(), bkt.name)
-		if errors.Is(removeErr, os.ErrNotExist) || moerr.IsMoErrCode(removeErr, moerr.ErrFileNotFound) {
-			removeErr = nil
-		}
-		err = moerr.JoinWithCleanup(err, removeErr)
+		removeErr := bkt.fileFS.RemoveFile(context.Background(), bkt.name)
 		bkt.fileFS = nil
-	}
-	if bkt.diskToken != nil {
-		if removeErr == nil {
-			bkt.diskToken.Release()
-		} else {
-			bkt.diskToken.Abandon()
+		if removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
+			logutil.Errorf("remove GROUP spill file %q: %v; retaining disk charge", bkt.name, removeErr)
+			return errors.Join(err, removeErr)
 		}
-		bkt.diskToken = nil
 	}
+	disk.Release()
 	return err
 }
 

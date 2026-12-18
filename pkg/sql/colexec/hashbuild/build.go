@@ -54,9 +54,6 @@ func (hashBuild *HashBuild) Prepare(proc *process.Process) (err error) {
 	if hashBuild.DirectInput && (!hashBuild.NeedBatches || hashBuild.IsShuffle || hashBuild.RuntimeFilterSpec != nil) {
 		return moerr.NewInternalError(proc.Ctx, "invalid direct hash build")
 	}
-	// Validate before touching the previous generation. A valid reuse ends any
-	// unpublished named-file ownership before resetting generation fields.
-	cleanupErr := hashBuild.cleanupSpillFiles()
 	// A HashBuild can be reused after Reset.  The terminal gate belongs to the
 	// new execution generation; the old MessageBoard is reset by the pipeline
 	// before this generation's consumers are started.
@@ -69,9 +66,6 @@ func (hashBuild *HashBuild) Prepare(proc *process.Process) (err error) {
 	// resolve a different LOCAL service (or the old one may already be closed).
 	hashBuild.ctr.spillFS = nil
 	hashBuild.ctr.terminalMu.Unlock()
-	if cleanupErr != nil {
-		return cleanupErr
-	}
 
 	if hashBuild.OpAnalyzer == nil {
 		hashBuild.OpAnalyzer = process.NewAnalyzer(hashBuild.GetIdx(), hashBuild.IsFirst, hashBuild.IsLast, "hash build")
@@ -236,7 +230,7 @@ func (hashBuild *HashBuild) buildDirectBatches(proc *process.Process, analyzer p
 // is part of the lifecycle contract: allocation, spill-payload, and message
 // hooks may panic, and cleanup must never deadlock trying to reacquire this
 // mutex while recovering the active statement.
-func (hashBuild *HashBuild) sendJoinMap(proc *process.Process) (retErr error) {
+func (hashBuild *HashBuild) sendJoinMap(proc *process.Process) error {
 	ctr := &hashBuild.ctr
 	ctr.terminalMu.Lock()
 	defer ctr.terminalMu.Unlock()
@@ -262,7 +256,7 @@ func (hashBuild *HashBuild) sendJoinMap(proc *process.Process) (retErr error) {
 	joinMapOwned := false
 	defer func() {
 		if joinMapOwned && jm != nil {
-			retErr = moerr.JoinWithCleanup(retErr, jm.FreeMemory())
+			jm.FreeMemory()
 		}
 	}()
 	spillMode := ctr.spillBundle != nil
@@ -303,7 +297,8 @@ func (hashBuild *HashBuild) sendJoinMap(proc *process.Process) (retErr error) {
 				BudgetRef: ctr.hashmapBuilder.budget,
 			}
 			if err := jm.SetSpillBuildPayload(payload); err != nil {
-				return moerr.JoinWithCleanup(moerr.NewInternalError(proc.Ctx, err.Error()), payload.Close())
+				_ = payload.Close()
+				return moerr.NewInternalError(proc.Ctx, err.Error())
 			}
 			ctr.spillBundle = nil
 		}
@@ -328,9 +323,6 @@ func (hashBuild *HashBuild) finalizeBuildFailure(proc *process.Process, err erro
 	defer hashBuild.ctr.terminalMu.Unlock()
 	// A probe scan may be waiting for this build's keys.
 	hashBuild.completeLocalDomain(true)
-	// Handoff can fail after build has finished. At that point the producer
-	// must still retire any bundle it owns and report failure to its caller.
-	err = moerr.JoinWithCleanup(err, hashBuild.cleanupSpillFiles())
 	queryCtx, _ := process.GetQueryCtxFromProc(proc)
 	if queryCtx == nil {
 		queryCtx = proc.GetTopContext()
@@ -339,7 +331,7 @@ func (hashBuild *HashBuild) finalizeBuildFailure(proc *process.Process, err erro
 	if normalized == nil {
 		// A sibling can observe this terminal before ancestor cancellation
 		// reaches it. Publish normal retirement at the producer boundary.
-		// Keep the partial map owned by cleanup: SendSucceed would transfer it.
+		// Keep the partial map/spill owned by cleanup: SendSucceed would transfer it.
 		hashBuild.publishJoinMap(proc, nil)
 		err = nil
 	} else {
@@ -388,9 +380,14 @@ func (hashBuild *HashBuild) build(
 
 	defer func() {
 		observeExecutionResourceBudget(analyzer, proc.ExecutionResourceSnapshot())
-		// spillFiles only borrows descriptors from the bundle.
-		if !bundleTransferred {
-			retErr = moerr.JoinWithCleanup(retErr, hashBuild.cleanupSpillFiles())
+		for _, f := range spillFiles {
+			if f != nil {
+				f.Close()
+			}
+		}
+		if !bundleTransferred && ctr.spillBundle != nil {
+			ctr.spillBundle.release()
+			ctr.spillBundle = nil
 		}
 		ctr.freeSpillExprExecs()
 		ctr.spillConditions = nil
@@ -404,7 +401,7 @@ func (hashBuild *HashBuild) build(
 			ctr.hashmapBuilder.mapAllocationAccount,
 			true,
 		); err != nil {
-			retErr = moerr.JoinWithCleanup(retErr, err)
+			retErr = errors.Join(retErr, err)
 		}
 	}()
 
@@ -1529,7 +1526,7 @@ func (hashBuild *HashBuild) materializeSerializedRuntimeFilterChunk(
 			encoders[i](component, row, packer)
 		}
 		if err = packer.Err(); err != nil {
-			return nil, 0, false, moerr.JoinWithCleanup(
+			return nil, 0, false, errors.Join(
 				mpool.ErrAllocationAccountInvariant,
 				err,
 			)

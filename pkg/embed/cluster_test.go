@@ -1896,36 +1896,3 @@ func TestTestingTNWakeupIsClusterLocal(t *testing.T) {
 	require.Equal(t, 1, cap(second))
 	require.True(t, first != second)
 }
-
-func TestEmbeddedCNLocalRoots(t *testing.T) {
-	dir := t.TempDir()
-	roots := func(index int) (string, string) {
-		t.Helper()
-		text, err := genConfigText(cnConfig, templateArgs{
-			I: index, DataDir: dir, NextBasePort: func() (int, error) { return 18000, nil },
-		})
-		require.NoError(t, err)
-		var cfg ServiceConfig
-		_, err = toml.Decode(text, &cfg)
-		require.NoError(t, err)
-		cfg.setFileserviceDefaultValues()
-		var local, shared string
-		for _, fs := range cfg.FileServices {
-			switch fs.Name {
-			case "LOCAL":
-				local = fs.DataDir
-			case "SHARED":
-				shared = fs.S3.Bucket
-			}
-		}
-		require.NotEmpty(t, local)
-		require.NotEmpty(t, shared)
-		return local, shared
-	}
-	first, shared := roots(0)
-	second, otherShared := roots(1)
-	restarted, _ := roots(0)
-	require.NotEqual(t, first, second)
-	require.Equal(t, first, restarted)
-	require.Equal(t, shared, otherShared)
-}

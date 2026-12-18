@@ -331,9 +331,7 @@ func (dedupJoin *DedupJoin) Call(proc *process.Process) (vm.CallResult, error) {
 					return result, hashbuild.TerminalBudgetError(proc.Ctx, readErr)
 				}
 				if bat == nil {
-					if err := ctr.spillEngine.FinishBucket(); err != nil {
-						return result, err
-					}
+					ctr.spillEngine.FinishBucket()
 					ctr.state = Finalize
 					ctr.cleanBuf(proc)
 					continue
@@ -462,10 +460,10 @@ func (dedupJoin *DedupJoin) build(analyzer process.Analyzer, proc *process.Proce
 				return takeErr
 			}
 			if dedupJoin.allocationAccount == nil {
-				cleanupErr := payload.Close()
+				_ = payload.Close()
 				ctr.mp.Free()
 				ctr.mp = nil
-				return moerr.JoinWithCleanup(mpool.ErrAllocationAccountInvalid, cleanupErr)
+				return mpool.ErrAllocationAccountInvalid
 			}
 			engine, engineErr := spillutil.NewSpillEngine(spillutil.SpillEngineConfig{
 				BuildKeyExprs:             dedupJoin.Conditions[1],
@@ -488,7 +486,7 @@ func (dedupJoin *DedupJoin) build(analyzer process.Analyzer, proc *process.Proce
 				Budget:                    budget,
 			}, dedupJoin.allocationAccount, mpool.AllocationOwnerHashBuild)
 			if engineErr != nil {
-				engineErr = moerr.JoinWithCleanup(engineErr, payload.Close())
+				_ = payload.Close()
 				ctr.mp.Free()
 				ctr.mp = nil
 				ctr.cleanEvalVectors()
@@ -511,7 +509,7 @@ func (dedupJoin *DedupJoin) build(analyzer process.Analyzer, proc *process.Proce
 			); err != nil {
 				ctr.mp.Free()
 				ctr.mp = nil
-				err = moerr.JoinWithCleanup(err, engine.Cleanup(proc))
+				engine.Cleanup(proc)
 				ctr.spillEngine = nil
 				return err
 			}
