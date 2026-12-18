@@ -5215,6 +5215,35 @@ func (v *Vector) WindowInto(w *Vector, start, end int) error {
 	return v.readOnlyWindowInto(w, start, end)
 }
 
+// ReferenceInto makes w a read-only FLAT reference to memory it does not own,
+// such as a native function's output: length rows of typ whose values are
+// in data (varlena headers for a varlena type, with their payloads in area),
+// and whose rows set in nullWords, which covers nullBits rows, are NULL. It
+// allocates nothing, so one w can be reused for every batch. w must be
+// read-only and must not own its nulls bitmap; whatever it referenced before
+// is dropped. The memory must stay alive and unchanged while w is in use.
+func ReferenceInto(w *Vector, typ types.Type, length int, data, area []byte, nullWords []uint64, nullBits int) error {
+	if !w.IsReadOnly() || !w.nsp.IsReadOnly() {
+		return moerr.NewInternalErrorNoCtx("vector reference target owns memory")
+	}
+	if length < 0 || len(data) < length*typ.TypeSize() || nullBits < 0 || nullBits > length ||
+		len(nullWords) < (nullBits+63)/64 || (!typ.IsVarlen() && len(area) != 0) {
+		return moerr.NewInvalidInputNoCtxf("invalid vector reference: %d rows of %s over %d data bytes, %d area bytes, %d null bits in %d words",
+			length, typ.String(), len(data), len(area), nullBits, len(nullWords))
+	}
+	*w = Vector{typ: typ, class: FLAT, length: length}
+	if length != 0 {
+		w.data = data[: length*typ.TypeSize() : length*typ.TypeSize()]
+	}
+	if typ.IsVarlen() {
+		w.area = area
+	}
+	if nullBits != 0 {
+		w.nsp.InitReadOnlyWords(nullWords, nullBits)
+	}
+	return nil
+}
+
 // readOnlyWindowInto makes w a read-only reference to [start, end) of v's
 // memory. Row metadata is copied. A DICT vector with a pool is flattened
 // first: a later flatten would free the codes the window reads. A DICT vector
