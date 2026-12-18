@@ -155,13 +155,22 @@ func TestIssue29399AccountRestoreRollsBackInvalidPrivileges(t *testing.T) {
 		cn, err := c.GetCNService(0)
 		require.NoError(t, err)
 		port := cn.GetServiceConfig().CN.Frontend.Port
-		openDB := func(user string) *sql.DB {
+		openDB := func(t *testing.T, user string) *sql.DB {
+			t.Helper()
 			db, err := sql.Open("mysql", fmt.Sprintf("%s:111@tcp(127.0.0.1:%d)/", user, port))
 			require.NoError(t, err)
-			t.Cleanup(func() { require.NoError(t, db.Close()) })
 			return db
 		}
-		sysDB := openDB("dump")
+		closeDB := func(t *testing.T, db *sql.DB) {
+			t.Helper()
+			if err := db.Close(); err != nil {
+				t.Errorf("close SQL pool: %v", err)
+			}
+		}
+		// Keep only the system pool open for DROP ACCOUNT. Tenant pools
+		// must close inside the fixture, not at parent test cleanup.
+		sysDB := openDB(t, "dump")
+		defer closeDB(t, sysDB)
 		const (
 			source       = "issue_29399_atomic_source"
 			target       = "issue_29399_atomic_target"
@@ -170,23 +179,33 @@ func TestIssue29399AccountRestoreRollsBackInvalidPrivileges(t *testing.T) {
 		)
 		// Register before setup so a partially constructed fixture is cleaned too.
 		defer func() {
-			cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 30*time.Second)
-			defer cleanupCancel()
-			for _, statement := range []string{
-				"drop snapshot if exists " + badSnapshot,
-				"drop snapshot if exists " + goodSnapshot,
-				"drop account if exists " + target,
-				"drop account if exists " + source,
+			start := time.Now()
+			defer func() { t.Logf("account restore cleanup took %s", time.Since(start)) }()
+			// DROP ACCOUNT removes a whole tenant catalog. Give each DROP its
+			// own deadline so a slow target cannot starve source cleanup.
+			for _, drop := range []struct {
+				statement string
+				timeout   time.Duration
+			}{
+				{"drop snapshot if exists " + badSnapshot, 30 * time.Second},
+				{"drop snapshot if exists " + goodSnapshot, 30 * time.Second},
+				{"drop account if exists " + target, 2 * time.Minute},
+				{"drop account if exists " + source, 2 * time.Minute},
 			} {
-				if _, err := sysDB.ExecContext(cleanupCtx, statement); err != nil {
-					t.Errorf("cleanup %q: %v", statement, err)
+				start := time.Now()
+				cleanupCtx, stop := context.WithTimeout(context.Background(), drop.timeout)
+				_, err := sysDB.ExecContext(cleanupCtx, drop.statement)
+				stop()
+				if err != nil {
+					t.Errorf("cleanup %q after %s: %v", drop.statement, time.Since(start), err)
 				}
 			}
 		}()
 		admins := make(map[string]*sql.DB)
 		for i, name := range []string{source, target} {
 			execSQLRequire(t, ctx, sysDB, "create account "+name+" admin_name 'admin' identified by '111'")
-			admin := openDB(name + "#admin#accountadmin")
+			admin := openDB(t, name+"#admin#accountadmin")
+			defer closeDB(t, admin)
 			admins[name] = admin
 			execSQLRequire(t, ctx, admin, "create database app")
 			execSQLRequire(t, ctx, admin, "create table app.t(id int primary key)")
@@ -237,7 +256,8 @@ func TestIssue29399AccountRestoreRollsBackInvalidPrivileges(t *testing.T) {
 				restoreSQL := func(snapshot string) string {
 					return "restore account " + source + " {snapshot = '" + snapshot + "'} to account " + destination
 				}
-				reader := openDB(destination + "#u1#reader")
+				reader := openDB(t, destination+"#u1#reader")
+				defer closeDB(t, reader)
 				persistent, err := reader.Conn(ctx)
 				require.NoError(t, err)
 				defer persistent.Close()
@@ -267,7 +287,8 @@ func TestIssue29399AccountRestoreRollsBackInvalidPrivileges(t *testing.T) {
 				require.ErrorContains(t, err, "do not have privilege")
 
 				execSQLRequire(t, ctx, sysDB, restoreSQL(goodSnapshot))
-				freshReader := openDB(destination + "#u1#reader")
+				freshReader := openDB(t, destination+"#u1#reader")
+				defer closeDB(t, freshReader)
 				require.NoError(t, freshReader.QueryRowContext(ctx, "select id from app.t").Scan(&afterValue))
 				require.Equal(t, 1, afterValue)
 				_, err = freshReader.ExecContext(ctx, "delete from app.t")
