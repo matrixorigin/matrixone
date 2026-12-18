@@ -667,7 +667,9 @@ else
  finish_light_race || status=$?
  [[ -z "$LIGHT_RACE_JOB_PID" && "$LIGHT_RACE_DRAIN_FAILED" == 0 ]] || exit 91
 fi
-[[ "$(<"$CASE_DIR/killed-helper.pid")" == "$owner_pid" ]] || exit 99
+# The light owner is the race-rotation wrapper; go test is its child.
+read -r killed_pid killed_parent < "$CASE_DIR/killed-helper.pid"
+[[ "$killed_pid" == "$owner_pid" || ( "$OWNER" == light && "$killed_parent" == "$owner_pid" ) ]] || exit 99
 [[ "$status" == 137 ]] || exit 92
 ! ut_drain_failed || exit 93
 start_ut_command serial later true || exit 94
@@ -678,7 +680,7 @@ if [[ "$PID_MODE" == fallback ]]; then unset BASHPID; fi
 if [[ "$1" == version ]]; then exit 0; fi
 [[ "$1" == test ]] || exit 96
 fixture_self_pid fixture_pid
-printf '%s\n' "$fixture_pid" > "$CASE_DIR/killed-helper.pid"
+printf '%s %s\n' "$fixture_pid" "$PPID" > "$CASE_DIR/killed-helper.pid"
 kill -KILL "$fixture_pid"
 `
 				out, err := scheduleHarnessWithMock(t, script, mock, "OWNER="+owner, "PID_MODE="+pidMode)

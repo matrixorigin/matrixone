@@ -1432,8 +1432,6 @@ func (d *DiskCache) finalizeFileTo(
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	fadviseDontNeed(f, 0, 0)
-
 	tempPath := f.Name()
 	if err := f.Close(); err != nil {
 		return err

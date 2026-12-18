@@ -452,10 +452,12 @@ func handlePipelineMessage(receiver *messageReceiverOnServer) (err error) {
 		}
 
 	case pipeline.Method_PipelineMessage:
-		runCompile, errBuildCompile := receiver.newCompile()
+		remote, errBuildCompile := receiver.newCompile()
 		if errBuildCompile != nil {
 			return errBuildCompile
 		}
+		defer remote.Release()
+		runCompile := remote.Compile
 		var allocationAttempt *statementAllocationAttempt
 		var allocationParticipant *remoteAllocationStatementParticipant
 		var boardOwnedByGroup bool
@@ -473,7 +475,6 @@ func handlePipelineMessage(receiver *messageReceiverOnServer) (err error) {
 		// RPC while terminal cleanup still needs its stable attempt references.
 		defer func() {
 			recovered := recover()
-			defer runCompile.Release()
 			if allocationParticipant != nil && !participantFinished {
 				if allocationAttempt != nil {
 					runCompile.allocationAttempt = nil
@@ -649,6 +650,9 @@ func handlePipelineMessage(receiver *messageReceiverOnServer) (err error) {
 				}
 				return runErr
 			}
+			// Queued messages can outlive this RPC. The group drains them and
+			// snapshots all fragment pools before unregistering any of them.
+			allocationParticipant.ownedPool, remote.ownedPool = remote.ownedPool, nil
 		}
 
 		// decode and running the pipeline.
@@ -1149,8 +1153,21 @@ func (receiver *messageReceiverOnServer) acquireMessage() (*pipeline.Message, er
 	return message, nil
 }
 
-// newCompile make and return a new compile to run a pipeline.
-func (receiver *messageReceiverOnServer) newCompile() (*Compile, error) {
+// Only remote pipelines create a dedicated pool. Ordinary Compiles borrow
+// their process pool, and Compile.clear can detach the process before Release.
+type remoteCompile struct {
+	*Compile
+	ownedPool *mpool.MPool
+}
+
+func (r *remoteCompile) Release() {
+	if r.ownedPool != nil {
+		defer mpool.DeleteMPool(r.ownedPool)
+	}
+	r.Compile.Release()
+}
+
+func (receiver *messageReceiverOnServer) newCompile() (*remoteCompile, error) {
 	if err := process.ValidateODKUInputOrdinalBase(receiver.procBuildHelper.odkuOrdinalBase); err != nil {
 		return nil, err
 	}
@@ -1166,11 +1183,24 @@ func (receiver *messageReceiverOnServer) newCompile() (*Compile, error) {
 	if err != nil {
 		return nil, err
 	}
+	var proc *process.Process
+	var c *Compile
+	ready := false
+	defer func() {
+		if !ready {
+			defer mpool.DeleteMPool(mp)
+			if c != nil {
+				c.Release()
+			} else if proc != nil {
+				proc.Free()
+			}
+		}
+	}()
 	pHelper, cnInfo := receiver.procBuildHelper, receiver.cnInformation
 
 	// required deadline.
 	runningCtx := defines.AttachAccountId(receiver.messageCtx, pHelper.accountId)
-	proc := process.NewTopProcess(
+	proc = process.NewTopProcess(
 		runningCtx,
 		mp,
 		pHelper.txnClient,
@@ -1217,8 +1247,6 @@ func (receiver *messageReceiverOnServer) newCompile() (*Compile, error) {
 		pHelper.prepareParams.IsBin,
 	)
 	if err != nil {
-		proc.Free()
-		mpool.DeleteMPool(mp)
 		return nil, err
 	}
 	// Binary-string flags and runtime string domains are retired: an older
@@ -1228,8 +1256,6 @@ func (receiver *messageReceiverOnServer) newCompile() (*Compile, error) {
 		int(pHelper.prepareParams.Length),
 		pHelper.prepareParams.IsBinaryString,
 	); err != nil {
-		proc.Free()
-		mpool.DeleteMPool(mp)
 		return nil, err
 	}
 	if _, err = process.RuntimeStringDomainPrepareParamMetadataForRemote(
@@ -1237,8 +1263,6 @@ func (receiver *messageReceiverOnServer) newCompile() (*Compile, error) {
 		int(pHelper.prepareParams.Length),
 		pHelper.prepareParams.RuntimeStringDomains,
 	); err != nil {
-		proc.Free()
-		mpool.DeleteMPool(mp)
 		return nil, err
 	}
 	if pHelper.prepareParams.Length > 0 {
@@ -1250,8 +1274,6 @@ func (receiver *messageReceiverOnServer) newCompile() (*Compile, error) {
 			proc.Mp(),
 		)
 		if err != nil {
-			proc.Free()
-			mpool.DeleteMPool(mp)
 			return nil, err
 		}
 		for i := range pHelper.prepareParams.Nulls {
@@ -1277,7 +1299,7 @@ func (receiver *messageReceiverOnServer) newCompile() (*Compile, error) {
 		proc.Base.StmtProfile = stmtProfile
 	}
 
-	c := allocateNewCompile(proc)
+	c = allocateNewCompile(proc)
 	c.execType = plan2.ExecTypeAP_MULTICN
 	c.e = cnInfo.storeEngine
 	messageBoardID := remoteMessageBoardID(
@@ -1297,7 +1319,8 @@ func (receiver *messageReceiverOnServer) newCompile() (*Compile, error) {
 		return receiver.sendBatch(b)
 	}
 
-	return c, nil
+	ready = true
+	return &remoteCompile{Compile: c, ownedPool: mp}, nil
 }
 
 func resolveRemoteCompileMPoolCap(lim process.Limitation) (int64, error) {

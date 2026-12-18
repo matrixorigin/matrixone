@@ -51,9 +51,27 @@ type functionInformationForEval struct {
 		result vector.FunctionResultWrapper,
 		proc *process.Process,
 		rowCount int) error
-	resetFn                 func() error
-	freeFn                  func() error
-	fid                     int32
+	resetFn func() error
+	freeFn  func() error
+	// outputFn is set for a builtin that calls an xcall.Callable: it
+	// evaluates every row and returns the callable's own output, which the
+	// executor returns without copying (function.CallableOp.Output).
+	outputFn func(
+		parameters []*vector.Vector,
+		proc *process.Process,
+		rowCount int) (*vector.Vector, error)
+	// detachFn hands outputFn's last vector to the caller (Execution.Detach).
+	detachFn func() *vector.Vector
+	fid      int32
+	// strict: a constant NULL argument makes the result NULL without the
+	// call (function.Execution.Strict).
+	strict bool
+	// skipNullRows: rows with a NULL argument are not evaluated and their
+	// result is NULL (Execution.SkipNullRows).
+	skipNullRows bool
+	// allocatesResult: the call sizes its result itself
+	// (Execution.AllocatesResult).
+	allocatesResult         bool
 	volatile, timeDependent bool
 	stringToNumericCast     bool
 	rowScopedDiagnostics    bool
@@ -298,6 +316,19 @@ func (expr *FunctionExpressionExecutor) fillSkippedFlowControlParameters() func(
 }
 
 func (expr *FunctionExpressionExecutor) finishFolding(proc *process.Process, execLen int) error {
+	if expr.strict && hasConstNull(expr.parameterResults) {
+		// As in Eval: a strict call with a constant NULL argument is NULL
+		// without the call, which would bind the callable's runtime.
+		result, err := expr.makeNullResult(execLen)
+		if err != nil {
+			return err
+		}
+		if execLen == 1 {
+			result.ToConst()
+		}
+		expr.folded.canFold = true
+		return nil
+	}
 	expr.resetResultType(expr.resultVector)
 	if err := expr.resultVector.PreExtendAndReset(execLen); err != nil {
 		return err

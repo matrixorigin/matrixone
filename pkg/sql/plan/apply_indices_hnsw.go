@@ -97,17 +97,7 @@ func (builder *QueryBuilder) prepareHnswIndexContext(vecCtx *vectorSortContext, 
 	}
 	keyPart := idxDef.Parts[0]
 	partPos := vecCtx.scanNode.TableDef.Name2ColIndex[keyPart]
-	var vecLitArg *plan.Expr
-	var found bool
-	if vecCtx.vecArgExpr != nil {
-		_, vecLitArg, found = builder.getArgsFromDistFnForJoin(
-			vecCtx.distFnExpr,
-			partPos,
-			vecCtx.scanNode.BindingTags[0],
-		)
-	} else {
-		_, vecLitArg, found = builder.getArgsFromDistFn(vecCtx.distFnExpr, partPos, nodeBindingTag(vecCtx.scanNode))
-	}
+	vecLitArg, found := builder.vectorQueryArg(vecCtx, partPos)
 	if !found {
 		return nil, nil
 	}
@@ -444,6 +434,18 @@ func (builder *QueryBuilder) getArgsFromDistFn(distFnExpr *plan.Function, partPo
 	}
 
 	return vecColArg, vecLitArg, true
+}
+
+// vectorQueryArg returns the query vector argument of the distance function of vecCtx on
+// the scan's column partPos: a provider row's column when vecCtx has a provider, a
+// constant otherwise.
+func (builder *QueryBuilder) vectorQueryArg(vecCtx *vectorSortContext, partPos int32) (*plan.Expr, bool) {
+	if vecCtx.vecArgExpr != nil {
+		_, arg, found := builder.getArgsFromDistFnForJoin(vecCtx.distFnExpr, partPos, vecCtx.scanNode.BindingTags[0])
+		return arg, found
+	}
+	_, arg, found := builder.getArgsFromDistFn(vecCtx.distFnExpr, partPos, nodeBindingTag(vecCtx.scanNode))
+	return arg, found
 }
 
 func (builder *QueryBuilder) getArgsFromDistFnForJoin(

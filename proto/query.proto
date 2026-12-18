@@ -430,6 +430,20 @@ message GetPythonUdfStatusResponse {
   uint64 LeaseEpoch = 22;
   repeated string Modes = 23;
   repeated string NullPolicies = 24;
+  // The CN's remote calls: running, the bound K, and waiting for the CN's
+  // in-flight result byte budget.
+  int32 ActiveInvocations = 25;
+  int32 MaxActiveInvocations = 26;
+  int32 WaitingForResultBytes = 27;
+  // The worker's pool of warm handler children.
+  int64 PoolChildrenSpawned = 28;
+  int64 PoolReusedCalls = 29;
+  int64 PoolIdleChildren = 30;
+  int64 PoolActiveChildren = 31;
+  int64 PoolPinnedChildren = 32;
+  int64 PoolResidentBytes = 33;
+  // Children retired, by reason: idle, age, budget, memory, error, eviction.
+  map<string, int64> PoolRetirements = 34;
 }
 
 // AlterAccountRequest is the "alter account restricted" query request.
