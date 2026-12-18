@@ -124,6 +124,10 @@ def build_mysql_uri(host: str, port: int, user: str, password: str = "", account
 
 
 _FREQUENCY_PATTERN = re.compile(r"^(?P<value>\d+)(?P<unit>ms|s|m|h)$", re.IGNORECASE)
+_SHOW_WATERMARK_PATTERN = re.compile(
+    r"(?P<clock>[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2})"
+    r"(?:\.(?P<fraction>[0-9]{1,9}))? (?P<offset>[+-][0-9]{4}) (?:[A-Za-z]+|[+-][0-9]{2}(?:[0-9]{2})?)"
+)
 
 
 def _parse_frequency_to_timedelta(value: str) -> datetime.timedelta:
@@ -147,6 +151,18 @@ def _parse_watermark_timestamp(value: Optional[str]) -> Optional[datetime.dateti
     if not value:
         return None
     value = value.strip()
+
+    # SHOW CDC renders Go time.Time.String(). Trust the numeric offset rather
+    # than an ambiguous zone name, and truncate nanoseconds as in the HLC path.
+    shown = _SHOW_WATERMARK_PATTERN.fullmatch(value)
+    if shown:
+        fraction = (shown["fraction"] or "0")[:6]
+        try:
+            return datetime.datetime.strptime(
+                f"{shown['clock']}.{fraction} {shown['offset']}", "%Y-%m-%d %H:%M:%S.%f %z"
+            )
+        except ValueError:
+            return None
 
     dt: Optional[datetime.datetime] = None
     for candidate in (value, value.replace(" ", "T")):

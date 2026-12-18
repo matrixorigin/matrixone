@@ -405,6 +405,37 @@ class TestCDCManagerSQLGeneration:
             ("orders", None),
         ]
 
+    def test_list_late_table_watermarks_from_show_cdc(self, monkeypatch) -> None:
+        class FixedDateTime(datetime.datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return cls(2025, 11, 6, 10, 45, tzinfo=datetime.timezone.utc)
+
+        monkeypatch.setattr(
+            cdc_module,
+            "datetime",
+            SimpleNamespace(datetime=FixedDateTime, timezone=datetime.timezone, timedelta=datetime.timedelta),
+        )
+        checkpoint = (
+            '{\n'
+            '  "test_db.orders": 2025-11-06 10:35:00 +0000 UTC,\n'
+            '  "test_db.products": 2025-11-06 18:30:00.123456789 +0800 CST,\n'
+            '  "test_db.fresh": 2025-11-06 04:35:00.000001 -0600 CST,\n'
+            '  "test_db.invalid": 2025-11-06 10:20:00 +0860 CST,\n'
+            '}'
+        )
+        row = ("task-id-1", "cdc_task", "src", "sink", "running", None, checkpoint, "snapshot")
+        self.mock_client.execute.side_effect = [
+            catalog_unavailable(),
+            Mock(rows=[row]),
+            catalog_unavailable("mo_cdc_watermark"),
+            Mock(rows=[row]),
+        ]
+
+        marks = self.manager.list_late_table_watermarks()
+        assert [mark.table for mark in marks] == ["orders", "products"]
+        assert self.mock_client.execute.call_args_list[1::2] == [call("SHOW CDC ALL"), call("SHOW CDC ALL")]
+
     def test_list_late_table_watermarks_parses_hlc_timestamp(self, monkeypatch) -> None:
         class FixedDateTime(datetime.datetime):
             @classmethod
@@ -467,6 +498,18 @@ class TestCDCManagerSQLGeneration:
         ),
         ("20990101T030405Z", datetime.datetime(2099, 1, 1, 3, 4, 5, tzinfo=datetime.timezone.utc)),
         ("2025-01-02 03:04:05", datetime.datetime(2025, 1, 2, 3, 4, 5, tzinfo=datetime.timezone.utc)),
+        (
+            "2025-01-02 03:04:05.123456789 +0545 +0545",
+            datetime.datetime(2025, 1, 2, 3, 4, 5, 123456, tzinfo=datetime.timezone(datetime.timedelta(minutes=345))),
+        ),
+        (
+            "2025-01-02 03:04:05.1 -0330 NST",
+            datetime.datetime(2025, 1, 2, 3, 4, 5, 100000, tzinfo=datetime.timezone(datetime.timedelta(minutes=-210))),
+        ),
+        ("2025-01-02 03:04:05 +2400 UTC", None),
+        ("2025-01-02 03:04:05 +0860 CST", None),
+        ("2025-01-02 03:04:05 +0000 UTC extra", None),
+        ("2025-01-02 03:04:05.1234567890 +0000 UTC", None),
         (
             "2025-01-02T03:04:05+00:00:30.500000",
             datetime.datetime(2025, 1, 2, 3, 4, 5, tzinfo=datetime.timezone(datetime.timedelta(seconds=30.5))),
