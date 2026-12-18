@@ -104,7 +104,8 @@ func TestStringRangeScanTwoCN(t *testing.T) {
 		sample.MinValMap["k"], sample.MaxValMap["k"] = float64(exact[0]), float64(exact[len(exact)-1])
 		sample.ShuffleRangeMap["k"] = &statsinfo.ShuffleRange{IsStrType: true, StringResult: exact}
 		eng := cn.RawService().(cnservice.Service).GetEngine().(*disttae.Engine)
-		tableDef := eng.GetLatestCatalogCache().ReadPlanTableDefByID(key.AccId, key.DatabaseID, key.TableID)
+		tableDef, err := eng.GetLatestCatalogCache().ReadPlanTableDefByID(ctx, key.AccId, key.DatabaseID, key.TableID)
+		require.NoError(t, err)
 		require.NotNil(t, tableDef)
 		published, err := eng.PublishAnalyzedStats(defines.AttachAccountId(ctx, key.AccId), key, tableDef.Version, sample)
 		require.NoError(t, err)
