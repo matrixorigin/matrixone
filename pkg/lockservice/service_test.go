@@ -1641,6 +1641,62 @@ func TestRemoteDeadlockVictimLifetime(t *testing.T) {
 		}, nil)
 }
 
+// A remote victim is suppressed on the service holding its locks. Only the
+// final table-scoped unlock may retire that service's suppression entry.
+func TestRemoteDeadlockVictimTableUnlock(t *testing.T) {
+	runLockServiceTestsWithLevel(t, zapcore.InfoLevel, []string{"s1", "s2", "s3"}, 10*time.Second,
+		func(_ *lockTableAllocator, services []*service) {
+			origin, sender, owner := services[0], services[1], services[2]
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			victim := []byte("remote-victim")
+			rows := [][]byte{{1}}
+			opts := newTestRowExclusiveOptions()
+			// Bind both tables on the owner before the origin requests them.
+			for _, table := range []uint64{1, 2} {
+				_, err := owner.getLockTableWithCreate(ctx, 0, table, rows, opts.Sharding)
+				require.NoError(t, err)
+				_, err = origin.Lock(ctx, table, rows, victim, opts)
+				require.NoError(t, err)
+			}
+			abort := func() {
+				t.Helper()
+				ok, err := sender.abortRemoteDeadlockTxn(pb.WaitTxn{TxnID: victim, WaiterAddress: owner.serviceID})
+				require.NoError(t, err)
+				require.True(t, ok)
+			}
+			suppressed := func() bool {
+				_, ok := owner.deadlockDetector.ignoreTxns.Load(string(victim))
+				return ok
+			}
+			abort()
+			require.True(t, suppressed())
+
+			// Model a delivered unlock whose acknowledgement was lost. The
+			// origin will replay it along with the remaining table on rollback.
+			remote := origin.tableGroups.get(0, 1).(*remoteLockTable)
+			txn := origin.activeTxnHolder.getActiveTxn(victim, false, "")
+			require.NotNil(t, txn)
+			txn.Lock()
+			err := remote.doUnlock(ctx, txn, timestamp.Timestamp{})
+			txn.Unlock()
+			require.NoError(t, err)
+			held := owner.activeTxnHolder.getActiveTxn(victim, false, "")
+			require.NotNil(t, held)
+			held.RLock()
+			remaining := held.lockTableBindsLocked()
+			held.RUnlock()
+			require.Len(t, remaining, 1)
+			require.Equal(t, uint64(2), remaining[0].Table)
+			require.True(t, suppressed(), "the second table is still held")
+			require.NoError(t, origin.Unlock(ctx, victim, timestamp.Timestamp{}))
+			require.Nil(t, owner.activeTxnHolder.getActiveTxn(victim, false, ""))
+			require.False(t, suppressed(), "last remote unlock must clear suppression")
+			abort()
+			require.False(t, suppressed(), "late abort must not recreate suppression")
+		}, nil)
+}
+
 func TestAbortRemoteDeadlockTxn(t *testing.T) {
 	runLockServiceTestsWithLevel(
 		t,
