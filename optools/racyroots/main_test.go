@@ -32,7 +32,7 @@ func reasons(t *testing.T, rot rotation, dirs ...string) map[string]string {
 	if len(dirs) == 0 {
 		dirs = []string{testDir}
 	}
-	lines, err := run("", true, dirs, rot)
+	lines, err := run("", true, dirs, rot, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -64,24 +64,24 @@ func TestListRoots(t *testing.T) {
 		t.Fatalf("roots: got %v, want %v", names, want)
 	}
 	// Without -v nothing is selected without rotation.
-	lines, err := run("", false, []string{testDir}, rotation{})
+	lines, err := run("", false, []string{testDir}, rotation{}, nil)
 	if err != nil || len(lines) != 0 {
 		t.Fatalf("got %v, %v; want nothing", lines, err)
 	}
 }
 
 func TestErrors(t *testing.T) {
-	if _, err := run("", false, []string{t.TempDir()}, rotation{}); err == nil {
+	if _, err := run("", false, []string{t.TempDir()}, rotation{}, nil); err == nil {
 		t.Fatal("a directory without go.mod above it must fail")
 	}
 	dir := t.TempDir()
 	writeFile(t, filepath.Join(dir, "go.mod"), "go 1.25\n")
-	if _, err := run("", false, []string{dir}, rotation{}); err == nil {
+	if _, err := run("", false, []string{dir}, rotation{}, nil); err == nil {
 		t.Fatal("a go.mod without a module path must fail")
 	}
 	writeFile(t, filepath.Join(dir, "go.mod"), "module example.com/x\n")
 	writeFile(t, filepath.Join(dir, "x_test.go"), "package x\nfunc TestBroken(t *testing.T) {\n")
-	if _, err := run("", false, []string{dir}, rotation{}); err == nil {
+	if _, err := run("", false, []string{dir}, rotation{}, nil); err == nil {
 		t.Fatal("a test file that does not parse must fail")
 	}
 }
@@ -124,15 +124,15 @@ func TestRotation(t *testing.T) {
 			t.Fatalf("seed %d: bucket depends on the path spelling", i)
 		}
 	}
-	if _, err := run("", true, []string{testDir}, rotation{mod: 2, seed: "s", profiles: []string{filepath.Join(t.TempDir(), "missing")}}); err == nil {
+	if _, err := run("", true, []string{testDir}, rotation{mod: 2, seed: "s", profiles: []string{filepath.Join(t.TempDir(), "missing")}}, nil); err == nil {
 		t.Fatal("an unreadable profile must fail")
 	}
 	writeFile(t, profile, "example.com/m/pkg/tests/a\tTestOne\tlots\n")
-	if _, err := run("", true, []string{testDir}, rotation{mod: 2, seed: "s", profiles: []string{profile}}); err == nil {
+	if _, err := run("", true, []string{testDir}, rotation{mod: 2, seed: "s", profiles: []string{profile}}, nil); err == nil {
 		t.Fatal("a malformed cost must fail")
 	}
 	writeFile(t, profile, "example.com/m/pkg/tests/a\tTestOne\n")
-	if _, err := run("", true, []string{testDir}, rotation{mod: 2, seed: "s", profiles: []string{profile}}); err == nil {
+	if _, err := run("", true, []string{testDir}, rotation{mod: 2, seed: "s", profiles: []string{profile}}, nil); err == nil {
 		t.Fatal("a short profile line must fail")
 	}
 }
@@ -196,11 +196,11 @@ func TestPackages(t *testing.T) {
 	seen := map[string]int{}
 	for i := 0; i < 200; i++ {
 		rot := rotation{mod: 8, seed: fmt.Sprint("pr-", i), profiles: []string{pkgProfile, rootProfile}}
-		lines, err := runPackages(false, append(pkgs, pkgs[0]), rot)
+		lines, err := runPackages("", false, append(pkgs, pkgs[0]), rot, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
-		again, err := runPackages(false, pkgs, rot)
+		again, err := runPackages("", false, pkgs, rot, nil)
 		if err != nil || !reflect.DeepEqual(lines, again) {
 			t.Fatalf("seed %d: %v vs %v (%v)", i, lines, again, err)
 		}
@@ -214,17 +214,20 @@ func TestPackages(t *testing.T) {
 	if len(seen) != len(pkgs) {
 		t.Fatalf("rotation reached %d of %d packages", len(seen), len(pkgs))
 	}
-	verbose, err := runPackages(true, pkgs, rotation{})
+	verbose, err := runPackages("", true, pkgs, rotation{}, nil)
 	if err != nil || len(verbose) != len(pkgs) || verbose[0] != "m/p00\t-" {
 		t.Fatalf("verbose: %v, %v", verbose, err)
 	}
-	if _, err := runPackages(false, []string{"a b"}, rotation{}); err == nil {
+	if _, err := runPackages("", false, []string{"a b"}, rotation{}, nil); err == nil {
 		t.Fatal("an import path with a space must fail")
 	}
 }
 
 func writeFile(t *testing.T, path, content string) {
 	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
 		t.Fatal(err)
 	}
