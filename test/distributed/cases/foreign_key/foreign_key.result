@@ -55,7 +55,7 @@ insert into fk_02(col2,col3) values ('90',5),('90',4),('100',0),('',3);
 internal error: Cannot add or update a child row: a foreign key constraint fails
 insert into fk_02(col2,col3) values ('90',5),('90',4),('100',0);
 truncate table fk_01;
-internal error: can not truncate table 'fk_01' referenced by some foreign key constraint
+Cannot truncate a table referenced in a foreign key constraint ('fk_01')
 select * from fk_01;
 col1    col2
 90    5983
@@ -114,7 +114,7 @@ update fk_01 set col3=110 where col1=10;
 delete from fk_01 where col1=2;
 internal error: Cannot delete or update a parent row: a foreign key constraint fails
 truncate table fk_01;
-internal error: can not truncate table 'fk_01' referenced by some foreign key constraint
+Cannot truncate a table referenced in a foreign key constraint ('fk_01')
 truncate table fk_02;
 select * from fk_02;
 col1    col2    col3
@@ -287,7 +287,7 @@ select * from fk_02;
 col1    col2    col3    col4
 1    aa    bb    2
 truncate table fk_01;
-internal error: can not truncate table 'fk_01' referenced by some foreign key constraint
+Cannot truncate a table referenced in a foreign key constraint ('fk_01')
 select * from fk_01;
 col1    col2    col3
 2    safer    prow
@@ -353,7 +353,7 @@ col1    col2    col3    col4
 1    aa    bb    2
 4    aa    bb    3
 truncate table fk_01;
-internal error: can not truncate table 'fk_01' referenced by some foreign key constraint
+Cannot truncate a table referenced in a foreign key constraint ('fk_01')
 insert into fk_01(col2,col3) values ('zhi','gao'),('er','li');
 select * from fk_01 order by col1;
 col1    col2    col3

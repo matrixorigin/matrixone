@@ -341,13 +341,18 @@ func genAsSelectCols(ctx CompilerContext, stmt *tree.Select, isPrepareStmt bool)
 
 	cols := make([]*plan.ColDef, len(rootNode.ProjectList))
 	for i, expr := range rootNode.ProjectList {
-		defaultVal := ""
+		defaultVal := &plan.Default{}
 		typ := &expr.Typ
 		switch e := expr.Expr.(type) {
 		case *plan.Expr_Col:
-			tblName, colName := getTblAndColName(e.Col.RelPos, e.Col.ColPos)
-			if binding, ok := bindCtx.bindingByTable[tblName]; ok {
-				defaultVal = binding.defaults[binding.colIdByName[colName]]
+			// A direct projection inherits the executable default, not just
+			// its display SQL. Use the original binding before optimization
+			// remaps column positions, including when the output is aliased.
+			if binding := bindCtx.bindingByTag[e.Col.RelPos]; binding != nil {
+				pos := e.Col.ColPos
+				if pos >= 0 && int(pos) < len(binding.defaults) && binding.defaults[pos] != nil {
+					defaultVal = DeepCopyDefault(binding.defaults[pos])
+				}
 			}
 		case *plan.Expr_F:
 			// enum
@@ -366,15 +371,12 @@ func genAsSelectCols(ctx CompilerContext, stmt *tree.Select, isPrepareStmt bool)
 			builder.canProjectEnumOrdinal(expr, domain) {
 			typ = domain
 		}
+		defaultVal.NullAbility = ctasExprCanBeNull(expr)
 		cols[i] = &plan.ColDef{
-			Name: sqlcompat.ToLower(bindCtx.headings[i]),
-			Alg:  plan.CompressType_Lz4,
-			Typ:  *typ,
-			Default: &plan.Default{
-				NullAbility:  ctasExprCanBeNull(expr),
-				Expr:         nil,
-				OriginString: defaultVal,
-			},
+			Name:    sqlcompat.ToLower(bindCtx.headings[i]),
+			Alg:     plan.CompressType_Lz4,
+			Typ:     *typ,
+			Default: defaultVal,
 		}
 	}
 	// PREPARE must see every placeholder, including unused projections that
@@ -3349,7 +3351,7 @@ func buildTruncateTable(stmt *tree.TruncateTable, ctx CompilerContext) (*Plan, e
 		if len(tableDef.RefChildTbls) > 0 {
 			// if all children tables are self reference, we can drop the table
 			if !HasFkSelfReferOnly(tableDef) {
-				return nil, moerr.NewInternalErrorf(ctx.GetContext(), "can not truncate table '%v' referenced by some foreign key constraint", truncateTable.Table)
+				return nil, moerr.NewErrTruncateIllegalFK(ctx.GetContext(), truncateTable.Table)
 			}
 		}
 
