@@ -187,3 +187,75 @@ func TestSetOperationMaterializesBinaryCharacterResults(t *testing.T) {
 		})
 	}
 }
+
+func TestParenthesizedPaginationOrderSubqueryKeepsPhysicalScan(t *testing.T) {
+	const inner = "(with sort_direction as (select 1 as dir) select i from (select 1 as i, 10 as k, 0 as column_0 union all select 2, 20, 0) src)"
+	for _, tc := range []struct {
+		name, sql string
+		wantScans int
+	}{
+		{"values_order", "insert into constraint_test.emp (empno) " + inner +
+			" order by i * (with pick as (values row(-1), row(1) order by column_0 * " +
+			"(select max(dir) from sort_direction) desc limit 1) select column_0 from pick) limit 1", 1},
+		{"values_order_carry", inner + " order by i * (with pick as (values row(-1), row(1) order by column_0 * " +
+			"(select max(dir) from sort_direction) * k desc limit 1) select column_0 from pick) limit 1", 1},
+		{"derived_alias_carry", "with src as (select * from (select 10 as old_key, 1 as i union all select 20, 2) as d(k, i)) " +
+			"insert into constraint_test.emp (empno) (with sort_direction as (select 1 as dir) select i from src) " +
+			"order by k * (select max(dir) from sort_direction) limit 1", 1},
+		{"first_with_wrapper", "with other_direction as (select 0 as dir) " + inner +
+			" order by i * (select max(dir) from sort_direction) limit 1", 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mock := NewMockOptimizer(true, newPlanTestProcess(t))
+			mock.ctxt.tables["sort_direction"] = &planpb.TableDef{
+				Name: "sort_direction",
+				Cols: []*planpb.ColDef{{Name: "dir", Typ: planpb.Type{Id: int32(types.T_int32)}}},
+			}
+			mock.ctxt.objects["sort_direction"] = &planpb.ObjectRef{SchemaName: "tpch", ObjName: "sort_direction"}
+			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, tc.sql, 1)
+			require.NoError(t, err)
+			t.Cleanup(stmt.Free)
+
+			p, err := BuildPlan(mock.CurrentContext(), stmt, false, nil)
+			require.NoError(t, err)
+			scans := 0
+			for _, node := range p.GetQuery().Nodes {
+				if node.NodeType == planpb.Node_TABLE_SCAN && node.GetObjRef().GetObjName() == "sort_direction" {
+					scans++
+				}
+			}
+			require.Equal(t, tc.wantScans, scans)
+		})
+	}
+}
+
+func TestPageScalarValuesFreeNames(t *testing.T) {
+	rowColumn := tree.NewUnresolvedColName("column_0")
+	localColumn := tree.NewUnresolvedColName("column_0")
+	qualifiedColumn := tree.NewUnresolvedColName("column_0")
+	qualifiedColumn.NumParts = 2
+	qualifiedColumn.CStrParts[1] = tree.NewCStr("src", 1)
+	sortKey := tree.NewUnresolvedColName("k")
+	rows := []tree.Exprs{{rowColumn}}
+	orders := tree.OrderBy{{Expr: localColumn}, {Expr: qualifiedColumn}, {Expr: sortKey}}
+	for _, tc := range []struct {
+		name            string
+		stmt            tree.SelectStatement
+		free, uncertain []*tree.UnresolvedName
+	}{
+		{"statement", &tree.ValuesStatement{Rows: rows, OrderBy: orders}, []*tree.UnresolvedName{rowColumn, qualifiedColumn, sortKey}, nil},
+		{"clause", &tree.Select{Select: &tree.ValuesClause{Rows: rows}, OrderBy: orders}, []*tree.UnresolvedName{rowColumn, qualifiedColumn, sortKey}, nil},
+		{"uneven_width", &tree.ValuesStatement{Rows: []tree.Exprs{{rowColumn}, {}}, OrderBy: orders},
+			[]*tree.UnresolvedName{rowColumn}, []*tree.UnresolvedName{localColumn, qualifiedColumn, sortKey}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var free, uncertain []*tree.UnresolvedName
+			visitPageScalarFreeNames(tc.stmt, nil, nil, make(map[string]struct{}),
+				func(ref *tree.UnresolvedName) { free = append(free, ref) },
+				func(ref *tree.UnresolvedName) { uncertain = append(uncertain, ref) })
+			require.Equal(t, tc.free, free)
+			require.Equal(t, tc.uncertain, uncertain)
+			require.Same(t, rowColumn, free[0])
+		})
+	}
+}

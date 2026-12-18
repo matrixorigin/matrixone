@@ -6888,9 +6888,74 @@ func (builder *QueryBuilder) cteDeclarationOutputNames(ref *CTERef, useCtx *Bind
 	return builder.cteScopedOutputNames(ref, useCtx, make(map[*tree.CTE]bool))
 }
 
+func valuesOutputNames(rows []tree.Exprs) []string {
+	if len(rows) == 0 || len(rows[0]) == 0 {
+		return nil
+	}
+	width := len(rows[0])
+	for _, row := range rows[1:] {
+		if len(row) != width {
+			return nil
+		}
+	}
+	names := make([]string, width)
+	for i := range names {
+		names[i] = fmt.Sprintf("column_%d", i)
+	}
+	return names
+}
+
+func directValuesOutputNames(stmt tree.SelectStatement, cteCols tree.IdentifierList) ([]string, bool) {
+	for {
+		switch n := stmt.(type) {
+		case *tree.Select:
+			stmt = n.Select
+		case *tree.ParenSelect:
+			if n.Select == nil {
+				return nil, false
+			}
+			stmt = n.Select
+		case *tree.ValuesStatement:
+			return applyCTEColumnList(valuesOutputNames(n.Rows), cteCols, false), true
+		case *tree.ValuesClause:
+			return applyCTEColumnList(valuesOutputNames(n.Rows), cteCols, false), true
+		default:
+			return nil, false
+		}
+	}
+}
+
+func applyCTEColumnList(names []string, cteCols tree.IdentifierList, lowercase bool) []string {
+	if len(cteCols) != 0 && len(cteCols) != len(names) {
+		return nil
+	}
+	return applyDerivedAliasColumns(names, cteCols, lowercase)
+}
+
+func applyDerivedAliasColumns(names []string, aliasCols tree.IdentifierList, lowercase bool) []string {
+	if len(aliasCols) == 0 {
+		return names
+	}
+	if len(aliasCols) > len(names) {
+		return nil
+	}
+	renamed := slices.Clone(names)
+	for i, col := range aliasCols {
+		name := string(col)
+		if lowercase {
+			name = strings.ToLower(name)
+		}
+		renamed[i] = name
+	}
+	return renamed
+}
+
 func (builder *QueryBuilder) cteScopedOutputNames(ref *CTERef, useCtx *BindContext, visiting map[*tree.CTE]bool) []string {
 	if ref == nil || ref.ast == nil || ref.ast.Name == nil {
 		return nil
+	}
+	if names, values := directValuesOutputNames(ref.ast.Stmt, ref.ast.Name.Cols); values {
+		return names
 	}
 	if len(ref.ast.Name.Cols) > 0 {
 		cols := make([]string, 0, len(ref.ast.Name.Cols))
@@ -6920,7 +6985,8 @@ func (builder *QueryBuilder) cteScopedOutputNames(ref *CTERef, useCtx *BindConte
 		scope.cteOwnerChain = &cteOwnerNode{cte: ref, next: scope.cteOwnerChain}
 	}
 	var headings func(tree.SelectStatement, *BindContext) []string
-	leafHeadings := func(leaf tree.TableExpr, scope *BindContext) []string {
+	var leafHeadings func(tree.TableExpr, *BindContext) []string
+	leafHeadings = func(leaf tree.TableExpr, scope *BindContext) []string {
 		for leaf != nil {
 			switch t := leaf.(type) {
 			case *tree.AliasedTableExpr:
@@ -6934,6 +7000,9 @@ func (builder *QueryBuilder) cteScopedOutputNames(ref *CTERef, useCtx *BindConte
 							return nil
 						}
 						cols = append(cols, string(c))
+					}
+					if inner := leafHeadings(t.Expr, scope); inner != nil {
+						return applyDerivedAliasColumns(inner, t.As.Cols, false)
 					}
 					return cols
 				}
@@ -6987,6 +7056,10 @@ func (builder *QueryBuilder) cteScopedOutputNames(ref *CTERef, useCtx *BindConte
 				scope = nested
 			}
 			return headings(n.Select, scope)
+		case *tree.ValuesStatement:
+			return valuesOutputNames(n.Rows)
+		case *tree.ValuesClause:
+			return valuesOutputNames(n.Rows)
 		case *tree.UnionClause:
 			return headings(n.Left, scope)
 		case *tree.SelectClause:
@@ -7046,16 +7119,7 @@ func (builder *QueryBuilder) cteScopedOutputNames(ref *CTERef, useCtx *BindConte
 		}
 		return nil
 	}
-	var stmt tree.SelectStatement = ref.ast.Stmt
-	if ps, ok := stmt.(*tree.ParenSelect); ok && ps.Select != nil {
-		stmt = ps.Select
-	}
-	if sel, ok := stmt.(*tree.Select); ok {
-		if hs := headings(sel, scope); len(hs) > 0 {
-			return hs
-		}
-	}
-	return nil
+	return headings(ref.ast.Stmt, scope)
 }
 
 // catalogRelationColumns returns the names a terminal FROM source can expose
@@ -7277,14 +7341,14 @@ func ordinaryPaginationWrap(builder *QueryBuilder, s *tree.Select, captureOrigin
 		// through a synthetic star, so an explicit CTE column list still
 		// renames duplicate inner headings by position, and a single stage
 		// applied on one flattened select stays one legal clause set.
-		// An ORDER subquery outside the WITH may need its own scope. Let the
-		// adoption check below decide whether flattening would capture it.
-		hasOuterSubquery := slices.ContainsFunc(enclosing, func(wrapper *tree.Select) bool {
-			return slices.ContainsFunc(wrapper.OrderBy, func(order *tree.Order) bool {
+		// An ORDER subquery may cross a WITH on the path to the terminal
+		// select. Check capture before choosing the flattened binding.
+		hasOrderSubquery := slices.ContainsFunc(stages, func(stage pageStage) bool {
+			return slices.ContainsFunc(stage.orderBy, func(order *tree.Order) bool {
 				return order != nil && valueExprContainsSubquery(order.Expr)
 			})
 		})
-		if !hasOuterSubquery {
+		if !hasOrderSubquery {
 			return nil, nil, nil, false
 		}
 	}
@@ -7334,7 +7398,7 @@ func ordinaryPaginationWrap(builder *QueryBuilder, s *tree.Select, captureOrigin
 	// later stage's adoption never re-exposes the stage-local carried sort
 	// names through a trim clone's FROM.
 	trimPages := map[*tree.Select]struct{}{}
-	adoptAuthoredPageClauses := func(subject *tree.Select, limit *tree.Limit, orderBy tree.OrderBy, capture bool) (*tree.Select, map[*tree.SelectClause]*tree.SelectClause, bool, bool) {
+	adoptAuthoredPageClauses := func(subject *tree.Select, limit *tree.Limit, orderBy tree.OrderBy, capture bool, crossedWith *tree.With) (*tree.Select, map[*tree.SelectClause]*tree.SelectClause, bool, bool) {
 		if subject == nil {
 			return nil, nil, false, false
 		}
@@ -7360,11 +7424,7 @@ func ordinaryPaginationWrap(builder *QueryBuilder, s *tree.Select, captureOrigin
 		// declines only on that concrete name collision: innocuous scalars
 		// such as (select 0), and subqueries reading unrelated physical
 		// tables, keep composing beside unprojected local sort names.
-		ordersSubqueryShadowCTE := func(orderBy tree.OrderBy, subject *tree.Select, region *tree.Select, regionWith *tree.With, crossParenChain bool) bool {
-			// Declarations from every holder: the region root's own WITH (the
-			// paren walk intentionally leaves it attached to s), the pre-pass
-			// stageWith and the subject chain itself. The region root can
-			// be the only holder of a colliding declaration.
+		ordersSubqueryShadowCTE := func(crossParenChain bool) bool {
 			names := make(map[string]struct{})
 			add := func(w *tree.With) {
 				if w == nil {
@@ -7378,10 +7438,7 @@ func ordinaryPaginationWrap(builder *QueryBuilder, s *tree.Select, captureOrigin
 				}
 			}
 			add(subject.With)
-			add(regionWith)
-			if region != nil {
-				add(region.With)
-			}
+			add(crossedWith)
 			// The terminal-adoption destination
 			// moves the stage's clauses through EVERY ParenSelect child to
 			// the innermost select, mirroring the destination loop below,
@@ -7577,122 +7634,65 @@ func ordinaryPaginationWrap(builder *QueryBuilder, s *tree.Select, captureOrigin
 				}
 				return false
 			}
-			scanSelect = func(stmt any, inherited map[string]struct{}) bool {
-				if u, okU := stmt.(*tree.UnionClause); okU {
-					return scanSelect(u.Left, inherited) ||
-						scanSelect(u.Right, inherited)
-				}
-				if sc, okSC := stmt.(*tree.SelectClause); okSC {
-					// A set-union operand parses as a bare SelectClause
-					// (never wrapped in a Select), so it takes the same
-					// common traversal: FROM, projection and predicates
-					// together, in this operand's own binding scope.
-					return selectClauseScan(sc, inherited)
-				}
-				sel, ok := stmt.(*tree.Select)
-				if !ok {
-					if sp, ok1 := stmt.(*tree.ParenSelect); ok1 {
-						return scanSelect(sp.Select, inherited)
-					}
-					return false
-				}
-				// SQL lexical scoping mirrors the binder: a WITH applies to
-				// the whole statement below it - derived bodies, set
-				// operands and the definitions of the very CTEs it
-				// introduces - but cteReferences masks the LATER
-				// declarations for each CTE definition body, so an earlier
-				// body resolves a same-name reference through the enclosing
-				// scopes and never the pending later declaration, while a
-				// RECURSIVE WITH exposes its own name to its arm. The main
-				// statement body sees every declaration. Shields therefore
-				// flow once per scope, and each definition body receives
-				// exactly the earlier siblings plus its own recursive name
-				// on top of the inherited set. Identifier forms compare
-				// exactly as the parser produced them.
-				shields := inherited
-				if sel.With != nil {
-					shields = make(map[string]struct{}, len(inherited)+len(sel.With.CTEs))
-					for nm := range inherited {
-						shields[nm] = struct{}{}
-					}
-					earlier := make(map[string]struct{}, len(inherited)+len(sel.With.CTEs))
-					for nm := range inherited {
-						earlier[nm] = struct{}{}
-					}
-					for _, cte := range sel.With.CTEs {
-						if cte == nil || cte.Name == nil || cte.Name.Alias == "" {
-							continue
-						}
-						if hit(string(cte.Name.Alias)) {
-							shields[string(cte.Name.Alias)] = struct{}{}
-						}
-					}
-					for _, cte := range sel.With.CTEs {
-						if cte == nil || cte.Stmt == nil {
-							continue
-						}
-						bodyShields := make(map[string]struct{}, len(earlier)+1)
-						for nm := range earlier {
-							bodyShields[nm] = struct{}{}
-						}
-						if sel.With.IsRecursive && cte.Name != nil && cte.Name.Alias != "" &&
-							hit(string(cte.Name.Alias)) {
-							bodyShields[string(cte.Name.Alias)] = struct{}{}
-						}
-						if scanSelect(cte.Stmt, bodyShields) {
+			scanRows := func(rows []tree.Exprs, shields map[string]struct{}) bool {
+				for _, row := range rows {
+					for _, expr := range row {
+						if scopedExprScan(expr, shields) {
 							return true
 						}
-						if cte.Name != nil && cte.Name.Alias != "" && hit(string(cte.Name.Alias)) {
-							earlier[string(cte.Name.Alias)] = struct{}{}
-						}
 					}
-				}
-				if u, ok2 := sel.Select.(*tree.UnionClause); ok2 {
-					return scanSelect(u.Left, shields) || scanSelect(u.Right, shields)
-				}
-				if sc, ok3 := sel.Select.(*tree.SelectClause); ok3 {
-					if selectClauseScan(sc, shields) {
-						return true
-					}
-				}
-				// The wrapper select's own ORDER BY reaches the order
-				// binder with this scope (the inner ORDER BY-only scalar
-				// collision), so its expressions join the one common
-				// traversal decision.
-				for oi := range sel.OrderBy {
-					if sel.OrderBy[oi] == nil || sel.OrderBy[oi].Expr == nil {
-						continue
-					}
-					if scopedExprScan(sel.OrderBy[oi].Expr, shields) {
-						return true
-					}
-				}
-				if pt, ok4 := sel.Select.(*tree.ParenSelect); ok4 {
-					return scanSelect(pt.Select, shields)
 				}
 				return false
 			}
-			for i := range orderBy {
-				if orderBy[i] == nil || orderBy[i].Expr == nil {
-					continue
-				}
-				shadowed := false
-				walkGroupingSetOrderByExpr(orderBy[i].Expr, func(e tree.Expr) bool {
-					sq, ok := e.(*tree.Subquery)
-					if !ok {
+			scanPage := func(orders tree.OrderBy, limit *tree.Limit, shields map[string]struct{}) bool {
+				for _, order := range orders {
+					if order != nil && scopedExprScan(order.Expr, shields) {
 						return true
 					}
-					if scanSelect(sq.Select, map[string]struct{}{}) {
-						shadowed = true
-						return false
+				}
+				return limit != nil && (scopedExprScan(limit.Count, shields) || scopedExprScan(limit.Offset, shields))
+			}
+			scanSelect = func(stmt any, inherited map[string]struct{}) bool {
+				switch sel := stmt.(type) {
+				case *tree.ParenSelect:
+					return sel.Select != nil && scanSelect(sel.Select, inherited)
+				case *tree.SelectClause:
+					return selectClauseScan(sel, inherited)
+				case *tree.UnionClause:
+					return scanSelect(sel.Left, inherited) || scanSelect(sel.Right, inherited)
+				case *tree.ValuesStatement:
+					return scanRows(sel.Rows, inherited) || scanPage(sel.OrderBy, sel.Limit, inherited)
+				case *tree.ValuesClause:
+					return scanRows(sel.Rows, inherited)
+				case *tree.Select:
+					shields := inherited
+					if sel.With != nil {
+						// Definitions see earlier siblings and their own
+						// recursive declaration. The main body sees all.
+						shields = make(map[string]struct{}, len(inherited)+len(sel.With.CTEs))
+						maps.Copy(shields, inherited)
+						for _, cte := range sel.With.CTEs {
+							if cte == nil || cte.Name == nil {
+								continue
+							}
+							name := string(cte.Name.Alias)
+							if sel.With.IsRecursive && hit(name) {
+								shields[name] = struct{}{}
+							}
+							if scanSelect(cte.Stmt, shields) {
+								return true
+							}
+							if hit(name) {
+								shields[name] = struct{}{}
+							}
+						}
 					}
-					// A scanned subquery owns its nested expression space:
-					// scanSelect visits those subqueries with the lexical
-					// shields where they occur, so the outer walk must not
-					// re-enter owned territory with an empty scope.
-					return false
-				})
-				if shadowed {
+					return scanSelect(sel.Select, shields) || scanPage(sel.OrderBy, sel.Limit, shields)
+				}
+				return false
+			}
+			for _, order := range orderBy {
+				if order != nil && scopedExprScan(order.Expr, nil) {
 					return true
 				}
 			}
@@ -7714,7 +7714,7 @@ func ordinaryPaginationWrap(builder *QueryBuilder, s *tree.Select, captureOrigin
 		// authored outer page, so their subqueries retain the outer scope.
 		ownLimitCompose := limit == nil && len(orderBy) > 0 &&
 			subject.Limit != nil && len(subject.OrderBy) == 0 &&
-			!ordersSubqueryShadowCTE(orderBy, subject, s, stageWith, false)
+			!ordersSubqueryShadowCTE(false)
 		chk := subject
 		for {
 			if (chk.Limit != nil || len(chk.OrderBy) > 0) &&
@@ -7729,7 +7729,7 @@ func ordinaryPaginationWrap(builder *QueryBuilder, s *tree.Select, captureOrigin
 					// forward a bound, already visible key. The pages stay
 					// separate and neither LIMIT moves into the other scope.
 					if sc, ok := subject.Select.(*tree.SelectClause); ok && sc.Distinct &&
-						ordersSubqueryShadowCTE(orderBy, subject, s, stageWith, false) {
+						ordersSubqueryShadowCTE(false) {
 						return nil, nil, false, true
 					}
 				}
@@ -7745,7 +7745,7 @@ func ordinaryPaginationWrap(builder *QueryBuilder, s *tree.Select, captureOrigin
 			}
 			chk = paren.Select
 		}
-		if !ownLimitCompose && ordersSubqueryShadowCTE(orderBy, subject, s, stageWith, true) {
+		if !ownLimitCompose && ordersSubqueryShadowCTE(true) {
 			// The clause-free terminal adoption shares
 			// the exact capture invariant ownLimitCompose already enforces
 			// above. Adopting the stage's clauses at the chain's terminal
@@ -7993,6 +7993,15 @@ func ordinaryPaginationWrap(builder *QueryBuilder, s *tree.Select, captureOrigin
 			}
 			if resolvingCTEs[cte] {
 				return
+			}
+			if cte.Name != nil {
+				if names, values := directValuesOutputNames(cte.Stmt, cte.Name.Cols); values {
+					for _, name := range names {
+						provided[name] = struct{}{}
+						starNote(name)
+					}
+					return
+				}
 			}
 			if cte.Name != nil && len(cte.Name.Cols) > 0 {
 				for _, col := range cte.Name.Cols {
@@ -8946,7 +8955,11 @@ func ordinaryPaginationWrap(builder *QueryBuilder, s *tree.Select, captureOrigin
 		}
 		capDeclined := false
 		if len(orderBy) > 0 {
-			adopted, memo, ok, capDecl := adoptAuthoredPageClauses(inner, limit, orderBy, captureOrigins)
+			var crossedWith *tree.With
+			if i < enclosingBoundary {
+				crossedWith = s.With
+			}
+			adopted, memo, ok, capDecl := adoptAuthoredPageClauses(inner, limit, orderBy, captureOrigins, crossedWith)
 			if singlePage && !capDecl {
 				return nil, nil, nil, false
 			}
@@ -11353,38 +11366,27 @@ func resolveNumericProjectionSourceOutputs(
 	visiting map[*tree.Select]bool,
 ) {
 	for i := range sources {
-		// A table/CTE time hint has not been resolved at this optional stage.
-		// Let normal binding choose its effective scope instead of guessing.
-		if sources[i].deferMetadata {
+		source := &sources[i]
+		// Time hints are resolved by the real binder before probing metadata.
+		if source.deferMetadata {
 			continue
 		}
-		sourceCtx := ctx
-		if sources[i].source == nil && sources[i].sourceSchema == "" {
-			sources[i].source, sources[i].aliasCols, sourceCtx = numericProjectionCteSource(
-				ctx, sources[i].sourceName, sources[i].aliasCols,
-			)
+		var names []string
+		var ref *CTERef
+		if source.source == nil && source.sourceSchema == "" && ctx != nil {
+			ref = ctx.findCTE(source.sourceName)
 		}
-		if sources[i].source == nil {
-			if sources[i].sourceName != "" {
-				sources[i].outputNames = numericPhysicalTableOutputNames(builder, sources[i], ctx)
-				sources[i].outputKnown = sources[i].outputNames != nil
-			}
-			continue
+		switch {
+		case ref != nil:
+			source.source = cteBodySelect(ref)
+			names = numericProjectionCteSource(builder, owner, ctx, ref, visiting)
+		case source.source != nil:
+			names = numericProjectionOutputNames(builder, source.source, ctx, visiting)
+		case source.sourceName != "":
+			names = numericPhysicalTableOutputNames(builder, *source, ctx)
 		}
-		sources[i].outputNames = numericProjectionOutputNames(builder, sources[i].source, sourceCtx, visiting)
-		sources[i].outputKnown = sources[i].outputNames != nil
-		if len(sources[i].aliasCols) == 0 || !sources[i].outputKnown {
-			continue
-		}
-		if len(sources[i].aliasCols) != len(sources[i].outputNames) {
-			sources[i].outputNames = nil
-			sources[i].outputKnown = false
-			continue
-		}
-		sources[i].outputNames = make([]string, len(sources[i].aliasCols))
-		for pos := range sources[i].aliasCols {
-			sources[i].outputNames[pos] = strings.ToLower(string(sources[i].aliasCols[pos]))
-		}
+		source.outputNames = applyDerivedAliasColumns(names, source.aliasCols, true)
+		source.outputKnown = source.outputNames != nil
 	}
 }
 
@@ -11416,24 +11418,17 @@ func numericProjectionStatementOutputNames(
 	visiting map[*tree.Select]bool,
 ) []string {
 	switch selectStmt := stmt.(type) {
+	case *tree.ValuesStatement:
+		return valuesOutputNames(selectStmt.Rows)
 	case *tree.ValuesClause:
-		values := selectStmt
-		if len(values.Rows) == 0 {
-			return nil
-		}
-		width := len(values.Rows[0])
-		for _, row := range values.Rows[1:] {
-			if len(row) != width {
-				return nil
-			}
-		}
-		names := make([]string, width)
-		for i := range names {
-			names[i] = fmt.Sprintf("column_%d", i)
-		}
-		return names
+		return valuesOutputNames(selectStmt.Rows)
+	case *tree.Select:
+		return numericProjectionOutputNames(builder, selectStmt, ctx, visiting)
 	case *tree.ParenSelect:
-		return numericProjectionOutputNames(builder, selectStmt.Select, ctx, visiting)
+		if selectStmt.Select != nil {
+			return numericProjectionOutputNames(builder, selectStmt.Select, ctx, visiting)
+		}
+		return nil
 	case *tree.UnionClause:
 		left := numericProjectionStatementOutputNames(builder, owner, selectStmt.Left, ctx, visiting)
 		right := numericProjectionStatementOutputNames(builder, owner, selectStmt.Right, ctx, visiting)
@@ -11488,25 +11483,16 @@ func numericProjectionStatementOutputNames(
 }
 
 func numericProjectionCteSource(
+	builder *QueryBuilder,
+	owner *tree.Select,
 	ctx *BindContext,
-	table string,
-	existingCols tree.IdentifierList,
-) (*tree.Select, tree.IdentifierList, *BindContext) {
-	var ref *CTERef
-	if ctx != nil {
-		ref = ctx.findCTE(table)
-	}
-	if ref == nil {
-		return nil, existingCols, ctx
-	}
+	ref *CTERef,
+	visiting map[*tree.Select]bool,
+) []string {
 	cte := ref.ast
-	if len(existingCols) == 0 {
-		existingCols = cte.Name.Cols
-	}
-	if source := cteBodySelect(ref); source != nil {
-		return source, existingCols, numericCteBindingContext(ctx, ref)
-	}
-	return nil, existingCols, ctx
+	scope := numericCteBindingContext(ctx, ref)
+	names := numericProjectionStatementOutputNames(builder, owner, cte.Stmt, scope, visiting)
+	return applyCTEColumnList(names, cte.Name.Cols, true)
 }
 
 func cteBodySelect(ref *CTERef) *tree.Select {

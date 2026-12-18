@@ -49,16 +49,67 @@ func TestInsertParenthesizedSourcePagination(t *testing.T) {
 				"use insert_source_pagination",
 				"create table sort_direction(dir int)",
 				"insert into sort_direction values (-1)",
-				`insert into dst (i)
-				 (with sort_direction as (select 1 as dir) select i from (select 1 as i union all select 2) src)
-				 order by i * (select max(dir) from sort_direction) limit 1`,
 			} {
 				_, err := conn.ExecContext(ctx, statement)
 				require.NoError(t, err, statement)
 			}
-			rows, err := conn.QueryContext(ctx, "select i from dst")
-			require.NoError(t, err)
-			require.Equal(t, []string{"2"}, readWindowNullRows(t, rows))
+
+			const inner = "(with sort_direction as (select 1 as dir) select i from (select 1 as i, 10 as k union all select 2, 20) src)"
+			const order = " order by i * (select max(dir) from sort_direction) limit 1"
+			const valuesOrder = " order by i * (with pick as (values row(-1), row(1) " +
+				"order by column_0 * (select max(dir) from sort_direction) * %s desc limit 1) select column_0 from pick) limit 1"
+			const aliasedCTE = "with src as (select * from (select 10 as old_key, 1 as i union all select 20, 2) as d(%s)) "
+			const aliasSource = "(with sort_direction as (select 1 as dir) select i from src) " +
+				"order by k * (select max(dir) from sort_direction) limit 1"
+			const outerWith = "with sort_direction as (select 1 as dir) "
+			innerNegative := strings.Replace(inner, "select 1 as dir", "select -1 as dir", 1)
+			const physicalWith = "with other_direction as (select 0 as dir) "
+			const insert = "insert into dst (i) "
+			const replace = "replace into dst (i) "
+			const legacy = " on duplicate key update i = 0"
+
+			for _, tc := range []struct{ name, sql, want string }{
+				{"direct", insert + inner + order, "2"},
+				{"values_order", insert + inner + fmt.Sprintf(valuesOrder, "i"), "2"},
+				{"values_order_legacy", insert + inner + fmt.Sprintf(valuesOrder, "k") + legacy, "2"},
+				{"values_order_unprojected", insert + inner + fmt.Sprintf(valuesOrder, "k"), "2"},
+				{"outer_with_insert", insert + outerWith + innerNegative + order, "1"},
+				{"outer_with_legacy", insert + outerWith + innerNegative + order + legacy, "1"},
+				{"outer_with_replace", replace + outerWith + innerNegative + order, "1"},
+				{"outer_with_select", outerWith + innerNegative + order, "1"},
+				{"outer_with_physical", physicalWith + inner + order, "2"},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					query := tc.sql
+					if strings.HasPrefix(tc.sql, insert) || strings.HasPrefix(tc.sql, replace) {
+						_, err := conn.ExecContext(ctx, "truncate table dst")
+						require.NoError(t, err)
+						result, err := conn.ExecContext(ctx, tc.sql)
+						require.NoError(t, err, tc.sql)
+						affected, err := result.RowsAffected()
+						require.NoError(t, err)
+						require.EqualValues(t, 1, affected)
+						query = "select i from dst"
+					}
+					rows, err := conn.QueryContext(ctx, query)
+					require.NoError(t, err, tc.sql)
+					require.Equal(t, []string{tc.want}, readWindowNullRows(t, rows))
+				})
+			}
+			t.Run("derived_alias_carry", func(t *testing.T) {
+				_, err := conn.ExecContext(ctx, "truncate table dst")
+				require.NoError(t, err)
+				_, err = conn.ExecContext(ctx, fmt.Sprintf(aliasedCTE, "k")+insert+aliasSource)
+				require.ErrorContains(t, err, "SELECT list and column names list have different column counts")
+				result, err := conn.ExecContext(ctx, fmt.Sprintf(aliasedCTE, "k, i")+insert+aliasSource)
+				require.NoError(t, err)
+				affected, err := result.RowsAffected()
+				require.NoError(t, err)
+				require.EqualValues(t, 1, affected)
+				rows, err := conn.QueryContext(ctx, "select i from dst")
+				require.NoError(t, err)
+				require.Equal(t, []string{"2"}, readWindowNullRows(t, rows))
+			})
 		})
 		const source = "(select 2 as i union all select 1 union all select 3)"
 		for _, tc := range []struct {
@@ -71,6 +122,7 @@ func TestInsertParenthesizedSourcePagination(t *testing.T) {
 			{source + " order by i limit 1 offset 1", []string{"2"}},
 			{"(select 2 as i union all select 1 order by i) limit 1", []string{"1"}},
 			{"(with s as (select 2 as i union all select 1) select i from s) order by i limit 1", []string{"1"}},
+			{"with s(i) as (values row(2), row(1), row(3)) (select * from s) order by i desc limit 1 offset 1", []string{"2"}},
 			// A keyless ON DUPLICATE KEY UPDATE routes through the legacy INSERT planner.
 			{source + " order by i limit 1 offset 1 on duplicate key update i = 0", []string{"2"}},
 			{"with s as (select 1 as i) (select i from s) on duplicate key update i = 0", []string{"1"}},

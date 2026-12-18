@@ -901,6 +901,126 @@ func TestStoreNumericTableProjectionTargetsKeepsConflictAmbiguous(t *testing.T) 
 	require.True(t, ambiguous[source][0])
 }
 
+func TestPreparedNumericContextUsesPaginatedValuesCTEProjection(t *testing.T) {
+	const target = "dst_num (i, sal) "
+	const explicit = "(with v(i) as (values row(1)) select v.*, ? + ? as sal from v limit 2)"
+	const implicit = "(with v as (values row(1)) select v.*, ? + ? as sal from v limit 2)"
+	const outerLimit = " limit 1"
+	for _, tc := range []struct {
+		name, sql string
+		physical  bool
+	}{
+		{"explicit", "insert into " + target + explicit, false},
+		{"explicit_outer_limit", "insert into " + target + explicit + outerLimit, false},
+		{"explicit_shadows_physical", "insert into " + target + explicit, true},
+		{"explicit_outer_limit_shadows_physical", "insert into " + target + explicit + outerLimit, true},
+		{"implicit_outer_limit", "insert into " + target + implicit + outerLimit, false},
+		{"implicit_shadows_physical", "insert into " + target + implicit + outerLimit, true},
+		{"replace", "replace into " + target + implicit + outerLimit, true},
+		{"legacy", "insert into " + target + explicit + outerLimit + " on duplicate key update sal = 0", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			optimizer := NewMockOptimizer(true, newPlanTestProcess(t))
+			intType := planpb.Type{Id: int32(types.T_int32)}
+			ddl, err := runOneStmt(optimizer, t, "create table dst_num (i int, sal decimal(7,2))")
+			require.NoError(t, err)
+			dst := ddl.GetDdl().GetCreateTable().GetTableDef()
+			dst.Cols = append(dst.Cols, &planpb.ColDef{
+				Name: catalog.Row_ID, Typ: planpb.Type{Id: int32(types.T_Rowid)}, Hidden: true,
+			})
+			dst.Name2ColIndex = make(map[string]int32, len(dst.Cols))
+			for i, col := range dst.Cols {
+				dst.Name2ColIndex[col.Name] = int32(i)
+			}
+			optimizer.ctxt.tables["dst_num"] = dst
+			optimizer.ctxt.objects["dst_num"] = &planpb.ObjectRef{SchemaName: "tpch", ObjName: "dst_num"}
+			if tc.physical {
+				optimizer.ctxt.tables["v"] = &planpb.TableDef{
+					Name: "v",
+					Cols: []*planpb.ColDef{{Name: "a", Typ: intType}, {Name: "b", Typ: intType}, {Name: "c", Typ: intType}},
+				}
+				optimizer.ctxt.objects["v"] = &planpb.ObjectRef{SchemaName: "tpch", ObjName: "v"}
+			}
+			p, err := runOneStmt(optimizer, t, "prepare p from '"+tc.sql+"'")
+			require.NoError(t, err)
+			prepared := p.GetDcl().GetPrepare()
+			require.NotNil(t, prepared)
+			require.Len(t, prepared.GetParamTypes(), 2)
+			got := collectUniquePlanParamTypes(t, prepared.GetPlan())
+			require.Len(t, got, 2)
+			for _, pos := range []int32{0, 1} {
+				require.Contains(t, got, pos)
+				require.Equal(t, int32(types.T_decimal64), got[pos].Id)
+			}
+		})
+	}
+}
+
+func TestNumericProjectionUsesResolvedCTEOutputNames(t *testing.T) {
+	for _, tc := range []struct {
+		name, definition, from string
+		want                   []string
+	}{
+		{"bare_values", "v as (values row(1, 2), row(3, 4))", "v", []string{"column_0", "column_1"}},
+		{"cte_alias", "v(x, y) as (values row(1, 2))", "v", []string{"x", "y"}},
+		{"table_alias", "v(x, y) as (values row(1, 2))", "(select * from v) as z(p, q)", []string{"p", "q"}},
+		{"values_clause", "v as ((values row(1, 2)))", "v", []string{"column_0", "column_1"}},
+		{"unequal_rows", "v as (values row(1), row(2, 3))", "v", nil},
+		{"cte_alias_arity", "v(x, y) as (values row(1))", "v", nil},
+		{"derived_short_alias", "v as (values row(1, 2))", "(select * from v) as z(p)", []string{"p", "column_1"}},
+		{"cte_star_over_partial_alias", "v as (select * from (select 10 as old_key, 1 as i) as d(k))", "v", []string{"k", "i"}},
+		{"cte_star_over_overlong_alias", "v as (select * from (select 1 as i) as d(k, extra))", "v", nil},
+		{"derived_overlong_alias", "v as (values row(1, 2))", "(select * from v) as z(p, q, r)", nil},
+		{"cte_then_short_alias", "v(x, y) as (values row(1, 2))", "(select * from v) as z(p)", []string{"p", "y"}},
+		{"cte_short_list_cannot_be_repaired", "v(x) as (values row(1, 2))", "(select * from v) as z(p, q)", nil},
+		{"unproved_select_cte", "v as (select * from nonexistent_table)", "v", nil},
+		{"qualified_physical", "v as (values row(1))", "tpch.v", []string{"physical"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mock := NewMockOptimizer(false, newPlanTestProcess(t))
+			mock.ctxt.tables["v"] = &planpb.TableDef{
+				Name: "v",
+				Cols: []*planpb.ColDef{{Name: "physical", Typ: planpb.Type{Id: int32(types.T_int32)}}},
+			}
+			mock.ctxt.objects["v"] = &planpb.ObjectRef{SchemaName: "tpch", ObjName: "v"}
+			stmt, err := mysql.ParseOne(t.Context(), "with "+tc.definition+" select * from "+tc.from, 1)
+			require.NoError(t, err)
+			t.Cleanup(stmt.Free)
+			builder := NewQueryBuilder(planpb.Query_SELECT, mock.CurrentContext(), false, false)
+			scope := NewBindContext(builder, nil)
+			sel := stmt.(*tree.Select)
+			require.NoError(t, builder.preprocessCte(sel, scope))
+			clause := sel.Select.(*tree.SelectClause)
+			sources := collectNumericProjectionSources(clause.From.Tables[0], "", nil)
+			require.Len(t, sources, 1)
+
+			resolveNumericProjectionSourceOutputs(builder, sel, scope, sources, make(map[*tree.Select]bool))
+			require.Equal(t, tc.want, sources[0].outputNames)
+			require.Equal(t, tc.want != nil, sources[0].outputKnown)
+			if tc.from == "v" {
+				require.Equal(t, tc.want, builder.cteDeclarationOutputNames(scope.findCTE("v"), scope))
+			}
+			binder := NewProjectionBinder(builder, scope, nil)
+			scalar, ok := binder.numericScalarSources(sel, clause, 0, make(map[*tree.Select]bool), nil)
+			require.True(t, ok)
+			require.Len(t, scalar, 1)
+			require.Equal(t, tc.want != nil, scalar[0].known)
+			if scalar[0].known {
+				require.Equal(t, tc.want, scalar[0].cols)
+			}
+			if tc.from != "tpch.v" {
+				binder.ctx = nil
+				scalar, ok = binder.numericScalarSources(sel, clause, 0, make(map[*tree.Select]bool), nil)
+				require.True(t, ok)
+				require.Equal(t, tc.want != nil, scalar[0].known)
+				if scalar[0].known {
+					require.Equal(t, tc.want, scalar[0].cols)
+				}
+			}
+		})
+	}
+}
+
 func TestPreparedNumericContextUsesClusterTableStarVisibility(t *testing.T) {
 	tests := []struct {
 		name      string

@@ -312,6 +312,35 @@ func visitPageScalarFreeNames(
 		})
 	}
 
+	scanValues := func(rows []tree.Exprs, withs []*tree.With, frames []scope, orders tree.OrderBy, limit *tree.Limit, collect bool) {
+		// Only the suffix can resolve the VALUES output headings. Each row
+		// expression binds before the value scan introduces its columns.
+		for _, row := range rows {
+			for _, expr := range row {
+				scanExpr(expr, withs, frames, collect)
+			}
+		}
+		if len(orders) == 0 && limit == nil {
+			return
+		}
+		names := valuesOutputNames(rows)
+		local := scope{incomplete: names == nil, cols: make(map[string]struct{}, len(names))}
+		for _, name := range names {
+			local.cols[name] = struct{}{}
+			reserved[name] = struct{}{}
+		}
+		inner := append([]scope{local}, frames...)
+		for _, order := range orders {
+			if order != nil {
+				scanExpr(order.Expr, withs, inner, collect)
+			}
+		}
+		if limit != nil {
+			scanExpr(limit.Count, withs, inner, collect)
+			scanExpr(limit.Offset, withs, inner, collect)
+		}
+	}
+
 	scan = func(stmt tree.SelectStatement, withs []*tree.With, frames []scope, orders tree.OrderBy, collect bool) {
 		switch sel := stmt.(type) {
 		case *tree.Select:
@@ -340,11 +369,18 @@ func visitPageScalarFreeNames(
 			// A suffix on a parenthesized or set expression owns a different
 			// scope from its enclosed SELECT. Do not infer input ownership
 			// for such suffixes from the inner arm's local FROM.
-			if _, direct := sel.Select.(*tree.SelectClause); direct {
-				scan(sel.Select, withs, frames, sel.OrderBy, collect)
-			} else {
-				scan(sel.Select, withs, frames, nil, collect)
+			switch body := sel.Select.(type) {
+			case *tree.SelectClause:
+				scan(body, withs, frames, sel.OrderBy, collect)
+			case *tree.ValuesClause:
+				scanValues(body.Rows, withs, frames, sel.OrderBy, sel.Limit, collect)
+			default:
+				scan(body, withs, frames, nil, collect)
 			}
+		case *tree.ValuesStatement:
+			scanValues(sel.Rows, withs, frames, sel.OrderBy, sel.Limit, collect)
+		case *tree.ValuesClause:
+			scanValues(sel.Rows, withs, frames, orders, nil, collect)
 		case *tree.ParenSelect:
 			if sel.Select != nil {
 				scan(sel.Select, withs, frames, nil, collect)
