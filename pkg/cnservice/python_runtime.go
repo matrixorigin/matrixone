@@ -43,7 +43,7 @@ func buildCNRuntime(cfg python.ClientConfig, fileService fileservice.FileService
 		logPythonRuntimeDegraded(logger, err)
 		return udf.NewRuntime(&unavailablePythonRuntime{cause: err})
 	}
-	runtime, err := python.NewGatewayWithArtifactStore(cfg, artifactStore)
+	runtime, err := python.NewRuntime(cfg, artifactStore)
 	if err != nil {
 		logPythonRuntimeDegraded(logger, err)
 		return udf.NewRuntime(&unavailablePythonRuntime{cause: err})

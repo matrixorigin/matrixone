@@ -38,8 +38,6 @@ const (
 	issue29208Second = "issue29208_copy_second"
 )
 
-// The test code is sequential, but it interleaves transactions of two sessions in the server.
-// ut:race
 func TestIssue29208ConcurrentTenantCopyWithSnapshots(t *testing.T) {
 	runAuthenticatedClusterTest(t, func(cluster embed.Cluster) {
 		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)

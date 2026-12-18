@@ -1068,3 +1068,37 @@ func TestReadReturnsErrorOfEveryJoinedFill(t *testing.T) {
 		})
 	}
 }
+
+// A streaming read can return its first bytes before publishing the size it
+// learned from storage. A concurrent PrefetchFile can therefore still enter
+// as an unsized fill after the first fill has bounded its own range.
+func TestOverlappingWholeFillsCannotWaitOnEachOther(t *testing.T) {
+	const first, size = 128 << 10, 300 << 10
+	d := new(DiskCache)
+	start := func(ctx context.Context) *cacheFill {
+		p := d.newWholeObject(ctx, "object", false)
+		ok, err := p.admitWhole(nil)
+		require.NoError(t, err)
+		require.True(t, ok)
+		t.Cleanup(func() { p.endWhole(nil) })
+		p.endAt(size)
+		return p
+	}
+	read := start(t.Context())
+	prefetch := start(withPrefetchFile(withBackgroundRequests(t.Context())))
+
+	// Plan the newer download first. It can reuse the read's tail, so the
+	// read must fetch those bytes itself even while both fills are live.
+	tail := func(p *cacheFill) *cacheFill {
+		pieces := d.planWhole(p, first, size, size, 0)
+		for _, piece := range pieces {
+			if piece.o != nil {
+				t.Cleanup(piece.o.release)
+			}
+		}
+		require.Len(t, pieces, 1)
+		return pieces[0].o
+	}
+	require.Same(t, read, tail(prefetch))
+	require.Nil(t, tail(read))
+}

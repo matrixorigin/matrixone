@@ -4192,8 +4192,8 @@ func makeJSONEncodedFromText(t *testing.T, jsonTexts []string, nulls []bool) []s
 // compared at full precision. 999.995 stored in decimal(30,3) must be
 // rejected when cast to float(5,2) — but if the fixed-range check sees the
 // float32-quantized value (~999.9949951) it will truncate to 999.99 and let
-// it through. This guards the intentional re-parse-at-64 that
-// decimal128ToFloat / decimal256ToFloat do when bitSize==32.
+// it through. This guards the full-precision binary64 value supplied to
+// scaled FLOAT rounding.
 func TestDecimalToFloatRangeCheckUsesFullPrecision(t *testing.T) {
 	ctx := context.Background()
 	mp := mpool.MustNewZero()
