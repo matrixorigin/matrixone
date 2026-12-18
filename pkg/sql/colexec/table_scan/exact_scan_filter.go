@@ -125,6 +125,7 @@ func addColumnComparison(left, right *pb.Expr, op objectio.ExactScanOp, columns 
 		left.Typ.Id != typ.Id || left.Typ.Scale != typ.Scale || right.Typ.Id != typ.Id || right.Typ.Scale != typ.Scale {
 		return false
 	}
+	// typeswitch:partial column comparisons are exact for DATE and DECIMAL64 only; other decimal and temporal types keep the generic path
 	switch types.T(typ.Id) {
 	case types.T_int8, types.T_int16, types.T_int32, types.T_int64,
 		types.T_uint8, types.T_uint16, types.T_uint32, types.T_uint64,

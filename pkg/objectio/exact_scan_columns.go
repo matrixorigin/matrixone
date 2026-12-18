@@ -30,6 +30,7 @@ func exactCompareNeedsGeneric(v *vector.Vector) bool {
 // a Op b fails for p, a comparison of two columns. A NULL in either never
 // passes.
 func andExactColumnsOf(a, b *vector.Vector, p ExactScanPredicate, words []uint64, n int) {
+	// typeswitch:partial only the types addColumnComparison admits reach here; other decimal and temporal types keep the generic path
 	switch p.Type.Oid {
 	case types.T_int8:
 		andExactColumns[int8, int8](a, b, p.Op, words, n)
