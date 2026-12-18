@@ -107,7 +107,7 @@ func TestIndexedObjectStatsIter(t *testing.T) {
 	}
 	idx := newTombstoneObjectIndex(objects)
 	iter := indexedObjectStatsIter{
-		index:      &idx,
+		index:      idx,
 		candidates: []int{2, 0},
 	}
 

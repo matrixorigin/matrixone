@@ -499,6 +499,26 @@ func TestUpsertAffectRowsPlan(t *testing.T) {
 		require.NotSame(t, mu.UpdateCtxList[0].PhysicalChangedRowsCol, copied.UpdateCtxList[0].PhysicalChangedRowsCol)
 	})
 
+	t.Run("explicit ON UPDATE target keeps generated column visibility", func(t *testing.T) {
+		// An explicit assignment suppresses the automatic timestamp. The
+		// generated copy is still recomputed, even when it is storage-only.
+		mock := NewMockOptimizer(true, newPlanTestProcess(t))
+		generated := mock.ctxt.tables["t_on_update_gen"].Cols[3]
+		for _, hidden := range []bool{false, true} {
+			generated.Hidden = hidden
+			p, err := runOneStmt(mock, t, "insert into constraint_test.t_on_update_gen(id,val) values (1,10) "+
+				"on duplicate key update updated_at=updated_at, updated_at=values(updated_at)")
+			require.NoError(t, err)
+			dedup := odkuDedupCtx(t, p)
+			require.Equal(t, []int32{2, 2, 3}, dedup.UpdateColIdxList)
+			want := []int32{2, 3}
+			if hidden {
+				want = []int32{2}
+			}
+			require.Equal(t, want, dedup.UpdateCheckColIdxList)
+		}
+	})
+
 	t.Run("ODKU no-op filter excludes generated column derived from ON UPDATE", func(t *testing.T) {
 		// t_on_update_gen has: id (PK), val, updated_at (ON UPDATE CURRENT_TIMESTAMP),
 		// g (stored, g AS (updated_at)). ODKU with val=val must skip both updated_at

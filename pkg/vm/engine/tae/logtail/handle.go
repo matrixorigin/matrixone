@@ -69,8 +69,10 @@ Main workflow:
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/docker/go-units"
@@ -136,7 +138,7 @@ func HandleSyncLogTailReq(
 	}
 	// fill table info, as req.Table will be used as the Table field in TableLogtail response.
 	schema := tableEntry.GetLastestSchemaLocked(false)
-	if pkgcatalog.IsCatalogOnlyRelation(schema.Relkind) {
+	if isCatalogOnlyLogtailRelation(schema) {
 		// No data, no primary key, no logtail. Answer as for a missing table:
 		// the CN ends its wait for a subscription on this error only.
 		logutil.Warn(
@@ -194,6 +196,22 @@ func HandleSyncLogTailReq(
 		}
 	}
 	return
+}
+
+// Materialized views retain the catalog view kind, but unlike ordinary views
+// they own a physical table and a primary key. They must serve logtail to CNs.
+func isCatalogOnlyLogtailRelation(schema *catalog.Schema) bool {
+	if !pkgcatalog.IsCatalogOnlyRelation(schema.Relkind) {
+		return false
+	}
+	if !strings.EqualFold(schema.Relkind, pkgcatalog.SystemViewRel) || !schema.HasPKOrFakePK() {
+		return true
+	}
+	var view struct{ Stmt string }
+	if json.Unmarshal([]byte(schema.View), &view) != nil {
+		return true
+	}
+	return !strings.HasPrefix(strings.ToLower(strings.TrimSpace(view.Stmt)), "create materialized view ")
 }
 
 type TableLogtailRespBuilder struct {

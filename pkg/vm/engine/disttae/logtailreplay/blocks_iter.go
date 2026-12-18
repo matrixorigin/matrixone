@@ -76,6 +76,16 @@ func (p *PartitionState) ApproxTombstoneObjectsNum() int {
 	return p.tombstoneObjectsNameIndex.Len()
 }
 
+// TombstoneObjectAt uses the order of NewObjectsIter(ts, false, true).
+// Ordinals are valid only on the immutable snapshot that produced them.
+func (p *PartitionState) TombstoneObjectAt(ordinal int) (objectio.ObjectEntry, error) {
+	entry, ok := p.tombstoneObjectDTSIndex.GetAt(ordinal)
+	if !ok {
+		return objectio.ObjectEntry{}, moerr.NewInternalErrorNoCtxf("unknown tombstone ordinal %d", ordinal)
+	}
+	return entry, nil
+}
+
 func (p *PartitionState) newTombstoneObjectsIter(
 	snapshot types.TS,
 	onlyVisible bool) *objectsIter {
@@ -434,6 +444,19 @@ func (p *PartitionState) GetObject(name objectio.ObjectNameShort) (objectio.Obje
 		}
 	}
 	return objectio.ObjectEntry{}, false
+}
+
+// GetVisibleDataObject finds one data object without walking the table's object
+// list. Deleted objects remain available until the partition history is GC-ed.
+func (p *PartitionState) GetVisibleDataObject(name objectio.ObjectNameShort, snapshot types.TS) (objectio.ObjectEntry, bool, error) {
+	if err := p.checkObjectSnapshot(snapshot); err != nil {
+		return objectio.ObjectEntry{}, false, err
+	}
+	obj, ok := p.GetObject(name)
+	if !ok || !obj.Visible(snapshot) {
+		return objectio.ObjectEntry{}, false, nil
+	}
+	return obj, true, nil
 }
 
 func (p *PartitionState) CollectTombstoneObjects(

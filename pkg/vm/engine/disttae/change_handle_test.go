@@ -226,6 +226,18 @@ func TestPartitionChangesHandlePreservesHistoryContext(t *testing.T) {
 	))
 }
 
+// Next may receive a plain context after CollectChanges admitted a materialized
+// view. A later checkpoint or partition-state sub-handle still needs rowids.
+func TestPartitionChangesHandlePreservesRetainRowIDContext(t *testing.T) {
+	plain := context.Background()
+	require.False(t, engine.RetainRowIDFromContext(
+		(&PartitionChangesHandle{}).collectChangesContext(plain),
+	))
+	require.True(t, engine.RetainRowIDFromContext(
+		(&PartitionChangesHandle{retainRowID: true}).collectChangesContext(plain),
+	))
+}
+
 // TestPartitionChangesHandlePreservesKeepTrailingDeletesContext pins the option
 // capture added for #28847: a range split into successive sub-handles calls Next
 // with a caller context that does not carry the CollectChanges options, so the

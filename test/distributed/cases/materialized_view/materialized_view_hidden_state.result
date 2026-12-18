@@ -1,0 +1,27 @@
+drop database if exists mv_hidden_state;
+create database mv_hidden_state;
+use mv_hidden_state;
+create table readings(id int primary key, k int, v int);
+insert into readings values (1,1,10),(2,2,20);
+create materialized view mv_keys refresh fast on change as select distinct k from readings;
+create materialized view mv_avg refresh fast on change as select k,avg(v) as m from readings group by k;
+select (select count(*) from mv_keys)=2 and (select count(*) from mv_avg)=2 as initial_keys;
+➤ initial_keys[-6,8,0]  𝄀
+1
+insert into readings values (3,1,10),(4,3,30);
+select (select count(*) from mv_keys)=3 and (select count(*) from mv_avg)=3 as duplicate_applied;
+➤ duplicate_applied[-6,8,0]  𝄀
+1
+update readings set k=4,v=40 where id=2;
+select count(*)=3 and sum(k=4)=1 and sum(k=2)=0 as moved_key from mv_keys;
+➤ moved_key[-6,8,0]  𝄀
+1
+insert into readings values (5,1,40);
+select m=(select avg(v) from readings where k=1) as matches_source from mv_avg where k=1;
+➤ matches_source[-6,8,0]  𝄀
+1
+delete from readings;
+select (select count(*) from mv_keys)=0 and (select count(*) from mv_avg)=0 as empty_views;
+➤ empty_views[-6,8,0]  𝄀
+1
+drop database mv_hidden_state;

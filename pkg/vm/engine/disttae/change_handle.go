@@ -112,6 +112,7 @@ type PartitionChangesHandle struct {
 	preserveAllVersions bool
 	disableQuick        bool
 	keepTrailingDeletes bool
+	retainRowID         bool
 	mp                  *mpool.MPool
 	fs                  fileservice.FileService
 
@@ -149,6 +150,7 @@ func NewPartitionChangesHandle(
 		preserveAllVersions: engine.CollectChangesPreserveAllVersionsFromContext(ctx),
 		disableQuick:        engine.CollectChangesDisableQuickFromContext(ctx),
 		keepTrailingDeletes: engine.CollectChangesKeepTrailingDeletesFromContext(ctx),
+		retainRowID:         engine.RetainRowIDFromContext(ctx),
 		mp:                  mp,
 		fs:                  tbl.getTxn().engine.fs,
 	}
@@ -189,6 +191,9 @@ func (h *PartitionChangesHandle) collectChangesContext(ctx context.Context) cont
 	}
 	if h.keepTrailingDeletes {
 		ctx = engine.WithCollectChangesKeepTrailingDeletes(ctx)
+	}
+	if h.retainRowID {
+		ctx = engine.WithRetainRowID(ctx, true)
 	}
 	return ctx
 }
