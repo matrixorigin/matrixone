@@ -18,6 +18,8 @@ import (
 	"slices"
 	"testing"
 
+	starlarkudf "github.com/matrixorigin/matrixone/pkg/udf/starlark"
+
 	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
@@ -26,6 +28,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
+	"github.com/matrixorigin/matrixone/pkg/udf"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/require"
 )
@@ -35,22 +38,24 @@ import (
 // evaluation of a NULL row.
 func valueCallTestPick(t *testing.T, k int32) *plan.Expr {
 	t.Helper()
-	body := function.NewStarlarkRoutineBody("", "def main(a): return (a * 10, a + 1)")
+	body := starlarkudf.NewBody("", "def main(a): return (a * 10, a + 1)")
 	body.Returns = []function.ReturnValue{
 		function.NewReturnValue("", types.T_int64.ToType()),
 		function.NewReturnValue("", types.T_int64.ToType()),
 	}
-	raw, err := function.EncodeStarlarkRoutineBody(body)
+	raw, err := starlarkudf.EncodeBody(body)
 	require.NoError(t, err)
 	i64 := types.T_int64.ToType().PlanType()
 	return &plan.Expr{
 		Typ: i64,
 		Expr: &plan.Expr_F{F: &plan.Function{
 			Func: &plan.ObjectRef{Obj: function.EncodeOverloadID(function.STARLARK_UDF, 0), ObjName: "__mo_starlark_udf"},
-			Args: []*plan.Expr{
-				{Typ: plan.Type{Id: int32(types.T_varchar), Width: 65535}, Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_Sval{Sval: raw}}}},
-				{Typ: i64, Expr: &plan.Expr_Lit{Lit: &plan.Literal{Isnull: true}}},
-				{Typ: i64, Expr: &plan.Expr_Col{Col: &plan.ColRef{}}},
+			Args: []*plan.Expr{{Typ: i64, Expr: &plan.Expr_Col{Col: &plan.ColRef{}}}},
+			RoutineCall: &plan.RoutineCall{
+				Language:       udf.LanguageStarlark,
+				ArgumentTypes:  []*plan.Type{&i64},
+				ReturnType:     i64,
+				Implementation: &plan.RoutineCall_Sql{Sql: &plan.SqlRoutineImplementation{Body: raw}},
 			},
 			ReturnTypes: []*plan.Type{&i64, &i64},
 			ValueIndex:  k,
@@ -115,11 +120,11 @@ func countValueCalls(t *testing.T, arguments bool, executors ...ExpressionExecut
 		state.leader.evalFn = func(params []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 			counter.evals++
 			counter.rows = append(counter.rows, length)
-			counter.inputs = append(counter.inputs, vector.MustFixedColNoTypeCheck[int64](params[2])[:length]...)
+			counter.inputs = append(counter.inputs, vector.MustFixedColNoTypeCheck[int64](params[0])[:length]...)
 			return eval(params, result, proc, length)
 		}
 		if arguments {
-			state.leader.parameterExecutor[2] = &countingArgumentExecutor{ExpressionExecutor: state.leader.parameterExecutor[2], counter: counter}
+			state.leader.parameterExecutor[0] = &countingArgumentExecutor{ExpressionExecutor: state.leader.parameterExecutor[0], counter: counter}
 		}
 	}
 	return counter
@@ -508,6 +513,62 @@ func TestValueCallFilterCompaction(t *testing.T) {
 	require.Equal(t, before, proc.Mp().CurrNB())
 }
 
+// An owner that compacts its batch between roots, as a callback table
+// function does when some invocations end, keeps one evaluation of f per
+// batch with SharedSubexpressions.Compact, and the shared subexpression
+// x + 1 is evaluated again on the compacted rows.
+func TestSharedSubexpressionsCompact(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	before := proc.Mp().CurrNB()
+	exprs := []*plan.Expr{
+		dependentFunction(t, proc, "and",
+			dependentFunction(t, proc, ">", valueCallTestPick(t, 1), dependentInt(10)),
+			dependentFunction(t, proc, ">", dependentFunction(t, proc, "+", valueCallTestColumn(), dependentInt(1)), dependentInt(0))),
+		valueCallTestPick(t, 2),
+		dependentFunction(t, proc, "+", valueCallTestColumn(), dependentInt(1)),
+	}
+	picks := BindValuePicks(exprs...)
+	executors, err := NewExpressionExecutorsSharingValues(proc, exprs, nil, picks)
+	require.NoError(t, err)
+	slots := make([]*ExpressionExecutor, len(executors))
+	for i := range executors {
+		slots[i] = &executors[i]
+	}
+	shared := ShareCommonSubexpressions(exprs, slots).WithValuePicks(picks)
+	require.NotNil(t, shared)
+	require.NotEmpty(t, shared.states)
+	counter := countValueCalls(t, false, executors...)
+	bat := valueCallTestBatch(t, proc, []int64{1, 2, 3, 4}, nil)
+	for round := 1; round <= 2; round++ {
+		shared.NewBatch()
+		v, err := executors[0].Eval(proc, []*batch.Batch{bat}, nil)
+		require.NoError(t, err)
+		var rows bitmap.Bitmap
+		require.NoError(t, rows.InitWithBools(vector.MustFixedColNoTypeCheck[bool](v)[:4], nil, proc.Mp()))
+		compacted := batch.NewWithSize(1)
+		compacted.Vecs[0] = vector.NewVec(types.T_int64.ToType(), proc.Mp())
+		require.NoError(t, compacted.Vecs[0].UnionByMask(bat.Vecs[0], &rows, proc.Mp()))
+		compacted.SetRowCount(rows.Count())
+		require.NoError(t, shared.Compact(&rows))
+		rows.Free()
+		v, err = executors[1].Eval(proc, []*batch.Batch{compacted}, nil)
+		require.NoError(t, err)
+		require.Equal(t, []any{int64(3), int64(4), int64(5)}, int64sOf(t, v))
+		v, err = executors[2].Eval(proc, []*batch.Batch{compacted}, nil)
+		require.NoError(t, err)
+		require.Equal(t, []any{int64(3), int64(4), int64(5)}, int64sOf(t, v))
+		require.Equal(t, round, counter.evals)
+		compacted.Clean(proc.Mp())
+	}
+	require.Equal(t, []int64{1, 2, 3, 4, 1, 2, 3, 4}, counter.inputs)
+	shared.ResetForNextQuery()
+	for _, e := range executors {
+		e.Free()
+	}
+	bat.Clean(proc.Mp())
+	require.Equal(t, before, proc.Mp().CurrNB())
+}
+
 // A group's keys and aggregate arguments, lists built with one ValuePicks,
 // evaluate f once per batch: group by f(x).1, f(x).2 with count(distinct
 // f(x).*).
@@ -546,7 +607,7 @@ func TestValueCallVolatileArguments(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	withArg := func(k int32, arg *plan.Expr) *plan.Expr {
 		e := valueCallTestPick(t, k)
-		e.GetF().Args[2] = arg
+		e.GetF().Args[0] = arg
 		return e
 	}
 	rand := dependentFunction(t, proc, "rand")
@@ -586,12 +647,12 @@ func TestValueCallAllocation(t *testing.T) {
 func TestValueCallGrouping(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	other := valueCallTestPick(t, 2)
-	other.GetF().Args[2] = dependentInt(5)
+	other.GetF().Args[0] = dependentInt(5)
 	groups := bindValueCalls(nil, dependentFunction(t, proc, "+", valueCallTestPick(t, 1), other))
 	require.Nil(t, groups)
-	// the NULL carrying the picked type is not compared
+	// the picked value's type is not compared
 	second := valueCallTestPick(t, 2)
-	second.GetF().Args[1].Typ = types.T_varchar.ToType().PlanType()
+	second.GetF().RoutineCall.ReturnType = types.T_varchar.ToType().PlanType()
 	groups = bindValueCalls(nil, valueCallTestPick(t, 1), second)
 	require.Len(t, groups, 2)
 

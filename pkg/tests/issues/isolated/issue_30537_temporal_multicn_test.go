@@ -31,13 +31,8 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestIssue30537TemporalWarningsPeerCN(t *testing.T) {
-	cluster, err := embed.StartTestCluster(embed.WithCNCount(2))
-	if cluster != nil {
-		t.Cleanup(func() { require.NoError(t, cluster.Close()) })
-	}
-	require.NoError(t, err)
-
+// Runs under TestIssue30708And30537PeerCN, which owns the shared cluster.
+func testIssue30537TemporalWarningsPeerCN(t *testing.T, cluster embed.Cluster) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
 	coordinator, err := cluster.GetCNService(0)

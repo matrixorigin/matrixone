@@ -5693,6 +5693,11 @@ func (builder *QueryBuilder) validateZeroScalarSpecialSources(sources map[int32]
 }
 
 func (b *baseBinder) resolveIndexViewUdf(name string, args []*Expr) (*function.Udf, error) {
+	// As in MySQL, a new partition expression calls built-in functions only:
+	// a user-defined function's body can change after the table is created.
+	if p, ok := b.impl.(*PartitionBinder); ok && !p.stored {
+		return nil, moerr.NewPartitionFunctionIsNotAllowed(b.GetContext())
+	}
 	compiler := b.builder.compCtx
 	if restricted, ok := compiler.(interface{ IndexMaintenanceRestricted() bool }); ok && restricted.IndexMaintenanceRestricted() {
 		if resolver, ok := compiler.(ViewUdfResolver); ok {
@@ -6580,6 +6585,15 @@ func bindFuncExprImplUdf(
 		}
 		query := substmts[0]
 		if valueQuery != nil {
+			if scalar, ok := b.builder.sqlUdfValueScalar(valueQuery); ok {
+				// select ek alone is ek: bind it in place, as an expression
+				// body, so an aggregate or table function can call it.
+				expr, err := b.impl.BindExpr(scalar, depth, false)
+				if err != nil {
+					return nil, err
+				}
+				return validateBoundResult(expr)
+			}
 			query = valueQuery
 		}
 		expr, err := b.impl.BindSubquery(tree.NewSubquery(query, false), false)
@@ -6593,7 +6607,7 @@ func bindFuncExprImplUdf(
 			return nil, err
 		}
 		return expr, nil
-	case string(tree.STARLARK), string(tree.JQ):
+	case string(tree.STARLARK), string(tree.JQ), string(tree.C), string(tree.LIB):
 		expr, err := b.bindScriptUdf(udf, boundArgs, returnValues, valueIndex)
 		if err != nil {
 			return nil, err
@@ -7114,18 +7128,20 @@ func correlateSQLUdfArgument(arg *plan.Expr, depth int32) (*plan.Expr, bool) {
 	return expr, correlated
 }
 
-// bindScriptUdf binds a Starlark or jq function call to its built-in
-// (function.ScriptUdfFunctionName): (catalog body, NULL of the return type, arguments cast to the
-// declared types). The revision enters the plan's routine dependencies, so a
-// cached plan is rebuilt after REPLACE or DROP.
+// bindScriptUdf binds a Starlark or jq function call as a routine call: its
+// arguments are the call's, cast to the declared types, and its RoutineCall
+// carries the catalog body, which the expression executor binds to the
+// language's registered runtime. The call keeps the id of the language's
+// built-in (function.ScriptUdfFunctionID), so the planner sees what it saw
+// before: an internal, volatile call. The revision enters the plan's routine
+// dependencies, so a cached plan is rebuilt after REPLACE or DROP.
 //
 // For value valueIndex (0-based) of a multi-value function, returnValues, the
-// NULL is of that value's type, and the call carries every value's type and
-// which one it yields.
+// call yields that value, and carries every value's type.
 func (b *baseBinder) bindScriptUdf(udf *function.Udf, args []*plan.Expr, returnValues []function.ReturnValue, valueIndex int) (*plan.Expr, error) {
 	ctx := b.GetContext()
 	label := function.ScriptLanguageLabel(udf.Language)
-	name, err := function.ScriptUdfFunctionName(udf.Language)
+	fid, name, err := function.ScriptUdfFunctionID(udf.Language)
 	if err != nil {
 		return nil, err
 	}
@@ -7133,10 +7149,10 @@ func (b *baseBinder) bindScriptUdf(udf *function.Udf, args []*plan.Expr, returnV
 	if err != nil {
 		return nil, moerr.NewInvalidInputf(ctx, "%s routine is not executable: %v", label, err)
 	}
+	// A script call has no call site id: its runtime keeps no state per call
+	// site, and two calls of one function on the same arguments stay the
+	// same expression.
 	if b.builder != nil {
-		if err := b.builder.assignRoutineCallsite(routineCall); err != nil {
-			return nil, moerr.NewInvalidInputf(ctx, "%v", err)
-		}
 		if err := b.builder.recordRoutinePlanDependency(routineCall); err != nil {
 			return nil, moerr.NewInvalidInputf(ctx, "%v", err)
 		}
@@ -7145,27 +7161,30 @@ func (b *baseBinder) bindScriptUdf(udf *function.Udf, args []*plan.Expr, returnV
 	if len(argTypes) != len(args) {
 		return nil, moerr.NewInvalidInputf(ctx, "%s routine expects %d arguments, got %d", label, len(argTypes), len(args))
 	}
-	retType := udf.GetRetType()
-	if returnValues != nil {
-		retType = returnValues[valueIndex].Type()
-	}
-	carrier, err := appendCastBeforeExpr(ctx, makePlan2NullConstExprWithType(), makePlan2Type(&retType))
-	if err != nil {
-		return nil, err
-	}
-	callArgs := make([]*plan.Expr, 0, len(args)+2)
-	callArgs = append(callArgs, makePlan2StringConstExprWithType(udf.Body), carrier)
+	callArgs := make([]*plan.Expr, len(args))
 	for i, arg := range args {
 		if !makeTypeByPlan2Expr(arg).Eq(argTypes[i]) {
 			if arg, err = appendCastBeforeExpr(ctx, arg, makePlan2Type(&argTypes[i])); err != nil {
 				return nil, err
 			}
 		}
-		callArgs = append(callArgs, arg)
+		callArgs[i] = arg
 	}
-	expr, err := BindFuncExprImplByPlanExpr(ctx, name, callArgs)
-	if err != nil || returnValues == nil {
-		return expr, err
+	retType := udf.GetRetType()
+	if returnValues != nil {
+		retType = returnValues[valueIndex].Type()
+	}
+	routineCall.ReturnType = makePlan2Type(&retType)
+	expr := &plan.Expr{
+		Typ: makePlan2Type(&retType),
+		Expr: &plan.Expr_F{F: &plan.Function{
+			Func:        &plan.ObjectRef{Obj: function.EncodeOverloadID(fid, 0), ObjName: name},
+			Args:        callArgs,
+			RoutineCall: routineCall,
+		}},
+	}
+	if returnValues == nil {
+		return expr, nil
 	}
 	return selectFunctionValue(ctx, expr, returnValues, valueIndex)
 }

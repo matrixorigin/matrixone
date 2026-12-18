@@ -885,6 +885,12 @@ func TestDAATAllocationDoesNotScaleWithSegment(t *testing.T) {
 	small, large := build(1024), build(65536)
 	measure := func(search func() ([]Result, error), hits int) uint64 {
 		t.Helper()
+		// sync.Pool has per-P private slots and may discard scratch at GC.
+		// Keep warmup and this bounded sample on one P without intervening
+		// automatic collections. A single cold scratch skews all 16 runs.
+		defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
+		defer debug.SetGCPercent(debug.SetGCPercent(-1))
+
 		// Warm pooled buffers and measure bytes, since the allocation count
 		// alone misses posting directories that grow with the number of blocks.
 		warm, err := search()
@@ -926,16 +932,26 @@ func TestDAATAllocationDoesNotScaleWithSegment(t *testing.T) {
 				daat := func(idx *Index) uint64 {
 					return measure(func() ([]Result, error) { return idx.SearchBoolean(q, BM25, k, nil) }, tc.hits)
 				}
-				dense := func(idx *Index) uint64 {
+				dense := func(idx *Index, pooled bool) uint64 {
 					return measure(func() ([]Result, error) {
+						if !pooled {
+							// Drop the warmed arrays without replacing a live sync.Pool.
+							ds := denseScratchPool.Get().(*denseScratch)
+							*ds = denseScratch{}
+							denseScratchPool.Put(ds)
+						}
 						return idx.segments[0].searchBooleanFull(q, BM25, k, nil, idx.newGlobalStats())
 					}, tc.hits)
 				}
 				smallDAAT, largeDAAT := daat(small), daat(large)
-				smallDense, largeDense := dense(small), dense(large)
-				t.Logf("k=%d, DAAT %d → %d B/op, dense %d → %d B/op", k, smallDAAT, largeDAAT, smallDense, largeDense)
+				smallDense, largeDense := dense(small, true), dense(large, true)
+				smallFresh, largeFresh := dense(small, false), dense(large, false)
+				t.Logf("k=%d, DAAT %d → %d B/op, dense %d → %d B/op, dense unpooled %d → %d B/op",
+					k, smallDAAT, largeDAAT, smallDense, largeDense, smallFresh, largeFresh)
 				require.LessOrEqual(t, largeDAAT, smallDAAT+2048)
-				require.Greater(t, largeDense, smallDense+4*(65536-1024)-4096)
+				require.LessOrEqual(t, largeDense, smallDense+2048)
+				// control: the measurement sees the dense arrays when they are not reused
+				require.Greater(t, largeFresh, smallFresh+4*(65536-1024)-4096)
 			}
 		})
 	}

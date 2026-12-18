@@ -541,3 +541,25 @@ func TestDeadLockWithForward(t *testing.T) {
 		},
 	)
 }
+
+func TestForwardLockRejectsFencedTxn(t *testing.T) {
+	runLockServiceTests(t, []string{"mirror", "target"}, func(_ *lockTableAllocator, ss []*service) {
+		mirror, target := ss[0], ss[1]
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+		id := []byte("forward-fenced")
+		const table = 26790
+		_, err := target.Lock(ctx, table, newTestRows(1), id, newTestRowExclusiveOptions())
+		require.NoError(t, err)
+		txn := target.activeTxnHolder.getActiveTxn(id, false, "")
+		require.NotNil(t, txn)
+		txn.Lock()
+		txn.markBindChangedLocked(target.logger)
+		txn.Unlock()
+		opts := newTestRowExclusiveOptions()
+		opts.ForwardTo = target.serviceID
+		_, err = mirror.Lock(ctx, table, newTestRows(2), id, opts)
+		require.True(t, moerr.IsFencedTxnLockRejected(err), "%v", err)
+		require.NoError(t, target.Unlock(ctx, id, timestamp.Timestamp{}))
+	})
+}

@@ -276,6 +276,7 @@ func makeWindowSpec(refName *tree.CStr, partitionBy tree.Exprs, orderBy tree.Ord
     funcArgDecl *tree.FunctionArgDecl
     funcReturn *tree.ReturnType
     aggOptions *tree.AggregateOptions
+    tableCallbacks *tree.TableCallbacks
     aggFuncRef *tree.AggregateFuncRef
     typeRefs []tree.ResolvableTypeReference
     funcReturnColumn *tree.ReturnColumn
@@ -769,6 +770,7 @@ func makeWindowSpec(refName *tree.CStr, partitionBy tree.Exprs, orderBy tree.Ord
 // user-defined aggregates
 %token <str> AGGREGATE SFUNC STYPE COMBINEFUNC FINALFUNC INITCOND
 %token <str> MSFUNC MINVFUNC MSTYPE MFINALFUNC MINITCOND
+%token <str> INITFUNC NEXTFUNC
 
 // Sample Related.
 %token <str> PERCENT SAMPLE
@@ -785,7 +787,7 @@ func makeWindowSpec(refName *tree.CStr, partitionBy tree.Exprs, orderBy tree.Ord
 %token <str> CDC
 
 // Iceberg
-%token <str> ICEBERG CATALOG CATALOGS NAMESPACE NAMESPACES REF FOR_ICEBERG
+%token <str> HIVE ICEBERG CATALOG CATALOGS NAMESPACE NAMESPACES REF FOR_ICEBERG
 %token <str> MONGODB MONGODB_PATH MONGODB_CONVERT CONNECTIONS
 %token <str> DATASTREAM ESQL KAFKA
 
@@ -936,6 +938,7 @@ func makeWindowSpec(refName *tree.CStr, partitionBy tree.Exprs, orderBy tree.Ord
 %type <funcArg> func_arg
 %type <funcArgDecl> func_arg_decl
 %type <aggOptions> aggregate_option_list aggregate_option
+%type <tableCallbacks> table_callback_option_list table_callback_option
 %type <aggFuncRef> aggregate_func_ref
 %type <typeRefs> aggregate_stype_list
 %type <exprs> aggregate_init_list
@@ -1033,7 +1036,7 @@ func makeWindowSpec(refName *tree.CStr, partitionBy tree.Exprs, orderBy tree.Ord
 %type <str> equal_opt column_keyword_opt
 %type <str> as_opt_id name_string
 %type <cstr> ident as_name_opt db_name_ident ident_or_end
-%type <str> table_alias explain_sym prepare_sym deallocate_sym stmt_name reset_sym
+%type <str> table_alias unpivot_alias explain_sym prepare_sym deallocate_sym stmt_name reset_sym
 %type <unresolvedObjectName> unresolved_object_name table_column_name
 %type <unresolvedObjectName> table_name_unresolved
 %type <comparisionExpr> like_opt
@@ -1241,6 +1244,7 @@ func makeWindowSpec(refName *tree.CStr, partitionBy tree.Exprs, orderBy tree.Ord
 // boundary so existing generated lexer constants remain stable.
 %token <str> SERIAL
 %token <str> FLUSH
+%token UNPIVOT
 %type<tableLock> table_lock_elem
 %type<tableLocks> table_lock_list
 %type<tableLockType> table_lock_type
@@ -1607,27 +1611,31 @@ snapshot_object_opt:
         }
         $$ = tree.ObjectInfo{
             SLevel: spLevel,
-            ObjName: tree.Identifier($2.Compare()),
+            ObjName: tree.Identifier(yylex.(*Lexer).GetDbOrTblNameCStr($2.Origin()).Compare()),
         }
     }
 |   TABLE ident ident
     {
-        spLevel := tree.SnapshotLevelType{
-            Level: tree.SNAPSHOTLEVELTABLE,
-        }
+        dbName := yylex.(*Lexer).GetDbOrTblNameCStr($2.Origin()).Compare()
+        tableName := yylex.(*Lexer).GetDbOrTblNameCStr($3.Origin()).Compare()
+        spLevel := tree.SnapshotLevelType{Level: tree.SNAPSHOTLEVELTABLE}
         $$ = tree.ObjectInfo{
             SLevel: spLevel,
-            ObjName: tree.Identifier($2.Compare() + "." + $3.Compare()),
+            ObjName: tree.Identifier(dbName + "." + tableName),
+            DatabaseName: tree.Identifier(dbName),
+            TableName: tree.Identifier(tableName),
         }
     }
 |   TABLE ident ident FROM ident PUBLICATION ident
     {
-        spLevel := tree.SnapshotLevelType{
-            Level: tree.SNAPSHOTLEVELTABLE,
-        }
+        dbName := yylex.(*Lexer).GetDbOrTblNameCStr($2.Origin()).Compare()
+        tableName := yylex.(*Lexer).GetDbOrTblNameCStr($3.Origin()).Compare()
+        spLevel := tree.SnapshotLevelType{Level: tree.SNAPSHOTLEVELTABLE}
         $$ = tree.ObjectInfo{
             SLevel: spLevel,
-            ObjName: tree.Identifier($2.Compare() + "." + $3.Compare()),
+            ObjName: tree.Identifier(dbName + "." + tableName),
+            DatabaseName: tree.Identifier(dbName),
+            TableName: tree.Identifier(tableName),
             AccountName: tree.Identifier($5.Compare()),
             PubName: tree.Identifier($7.Compare()),
         }
@@ -1639,7 +1647,7 @@ snapshot_object_opt:
         }
         $$ = tree.ObjectInfo{
             SLevel: spLevel,
-            ObjName: tree.Identifier($2.Compare()),
+            ObjName: tree.Identifier(yylex.(*Lexer).GetDbOrTblNameCStr($2.Origin()).Compare()),
             AccountName: tree.Identifier($4.Compare()),
             PubName: tree.Identifier($6.Compare()),
         }
@@ -1697,7 +1705,7 @@ create_pitr_stmt:
             IfNotExists: $3,
             Name: tree.Identifier($4.Compare()),
             Level: tree.PITRLEVELDATABASE,
-            DatabaseName: tree.Identifier($7.Compare()),
+            DatabaseName: tree.Identifier(yylex.(*Lexer).GetDbOrTblNameCStr($7.Origin()).Compare()),
             PitrValue: $9,
             PitrUnit: $10,
             Internal: $11,
@@ -1709,8 +1717,8 @@ create_pitr_stmt:
             IfNotExists: $3,
             Name: tree.Identifier($4.Compare()),
             Level: tree.PITRLEVELTABLE,
-            DatabaseName: tree.Identifier($7.Compare()),
-            TableName: tree.Identifier($8.Compare()),
+            DatabaseName: tree.Identifier(yylex.(*Lexer).GetDbOrTblNameCStr($7.Origin()).Compare()),
+            TableName: tree.Identifier(yylex.(*Lexer).GetDbOrTblNameCStr($8.Origin()).Compare()),
             PitrValue: $10,
             PitrUnit: $11,
             Internal: $12,
@@ -1733,8 +1741,8 @@ create_pitr_stmt:
             IfNotExists: $3,
             Name: tree.Identifier($4.Compare()),
             Level: tree.PITRLEVELTABLE,
-            DatabaseName: tree.Identifier($7.Compare()),
-            TableName: tree.Identifier($9.Compare()),
+            DatabaseName: tree.Identifier(yylex.(*Lexer).GetDbOrTblNameCStr($7.Origin()).Compare()),
+            TableName: tree.Identifier(yylex.(*Lexer).GetDbOrTblNameCStr($9.Origin()).Compare()),
             PitrValue: $11,
             PitrUnit: $12,
             Internal: $13,
@@ -1860,13 +1868,13 @@ snapshot_restore_stmt:
 restore_db_scope:
     ident
     {
-        $$ = tree.IdentifierList{tree.Identifier($1.Compare())}
+        $$ = tree.IdentifierList{tree.Identifier(yylex.(*Lexer).GetDbOrTblNameCStr($1.Origin()).Compare())}
     }
 |   ident '.' ident
     {
         $$ = tree.IdentifierList{
             tree.Identifier($1.Compare()),
-            tree.Identifier($3.Compare()),
+            tree.Identifier(yylex.(*Lexer).GetDbOrTblNameCStr($3.Origin()).Compare()),
         }
     }
 
@@ -1874,16 +1882,16 @@ restore_table_scope:
     ident '.' ident
     {
         $$ = tree.IdentifierList{
-            tree.Identifier($1.Compare()),
-            tree.Identifier($3.Compare()),
+            tree.Identifier(yylex.(*Lexer).GetDbOrTblNameCStr($1.Origin()).Compare()),
+            tree.Identifier(yylex.(*Lexer).GetDbOrTblNameCStr($3.Origin()).Compare()),
         }
     }
 |   ident '.' ident '.' ident
     {
         $$ = tree.IdentifierList{
             tree.Identifier($1.Compare()),
-            tree.Identifier($3.Compare()),
-            tree.Identifier($5.Compare()),
+            tree.Identifier(yylex.(*Lexer).GetDbOrTblNameCStr($3.Origin()).Compare()),
+            tree.Identifier(yylex.(*Lexer).GetDbOrTblNameCStr($5.Origin()).Compare()),
         }
     }
 
@@ -1929,7 +1937,7 @@ restore_pitr_stmt:
    {
        $$ = &tree.RestorePitr{
             Level: tree.RESTORELEVELDATABASE,
-            DatabaseName: tree.Identifier($3.Compare()),
+            DatabaseName: tree.Identifier(yylex.(*Lexer).GetDbOrTblNameCStr($3.Origin()).Compare()),
             Name: tree.Identifier($6.Compare()),
             TimeStamp: $7,
        }
@@ -1939,7 +1947,7 @@ restore_pitr_stmt:
        $$ = &tree.RestorePitr{
             Level: tree.RESTORELEVELDATABASE,
             AccountName: tree.Identifier($3.Compare()),
-            DatabaseName: tree.Identifier($5.Compare()),
+            DatabaseName: tree.Identifier(yylex.(*Lexer).GetDbOrTblNameCStr($5.Origin()).Compare()),
             Name: tree.Identifier($8.Compare()),
             TimeStamp: $9,
        }
@@ -1948,8 +1956,8 @@ restore_pitr_stmt:
    {
       $$ = &tree.RestorePitr{
             Level: tree.RESTORELEVELTABLE,
-            DatabaseName: tree.Identifier($3.Compare()),
-            TableName: tree.Identifier($5.Compare()),
+            DatabaseName: tree.Identifier(yylex.(*Lexer).GetDbOrTblNameCStr($3.Origin()).Compare()),
+            TableName: tree.Identifier(yylex.(*Lexer).GetDbOrTblNameCStr($5.Origin()).Compare()),
             Name: tree.Identifier($8.Compare()),
             TimeStamp: $9,
        }
@@ -1959,8 +1967,8 @@ restore_pitr_stmt:
       $$ = &tree.RestorePitr{
             Level: tree.RESTORELEVELTABLE,
             AccountName: tree.Identifier($3.Compare()),
-            DatabaseName: tree.Identifier($5.Compare()),
-            TableName: tree.Identifier($7.Compare()),
+            DatabaseName: tree.Identifier(yylex.(*Lexer).GetDbOrTblNameCStr($5.Origin()).Compare()),
+            TableName: tree.Identifier(yylex.(*Lexer).GetDbOrTblNameCStr($7.Origin()).Compare()),
             Name: tree.Identifier($10.Compare()),
             TimeStamp: $11,
        }
@@ -5490,7 +5498,13 @@ sql_task_runs_limit_opt:
     }
 
 show_iceberg_stmt:
-    SHOW ICEBERG CATALOGS like_opt where_expression_opt
+    SHOW HIVE CATALOGS
+    { $$ = &tree.ShowHiveMetadata{} }
+|   SHOW HIVE DATABASES IN CATALOG ident
+    { $$ = &tree.ShowHiveMetadata{Catalog:tree.Identifier($6.Compare())} }
+|   SHOW HIVE TABLES IN DATABASE ident IN CATALOG ident
+    { $$ = &tree.ShowHiveMetadata{Catalog:tree.Identifier($9.Compare()), Database:tree.Identifier($6.Compare())} }
+|   SHOW ICEBERG CATALOGS like_opt where_expression_opt
     {
         $$ = &tree.ShowIcebergCatalogs{
             Like: $4,
@@ -5656,15 +5670,15 @@ show_recovery_window_stmt:
     {
         $$ = &tree.ShowRecoveryWindow{
             Level: tree.RECOVERYWINDOWLEVELDATABASE,
-            DatabaseName: tree.Identifier($5.Compare()),
+            DatabaseName: tree.Identifier(yylex.(*Lexer).GetDbOrTblNameCStr($5.Origin()).Compare()),
         }
     }
 |   SHOW RECOVERY_WINDOW FOR TABLE ident ident
     {
         $$ = &tree.ShowRecoveryWindow{
             Level: tree.RECOVERYWINDOWLEVELTABLE,
-            DatabaseName: tree.Identifier($5.Compare()),
-            TableName:tree.Identifier($6.Compare()),
+            DatabaseName: tree.Identifier(yylex.(*Lexer).GetDbOrTblNameCStr($5.Origin()).Compare()),
+            TableName: tree.Identifier(yylex.(*Lexer).GetDbOrTblNameCStr($6.Origin()).Compare()),
         }
     }
 |   SHOW RECOVERY_WINDOW FOR ACCOUNT ident
@@ -6130,6 +6144,14 @@ show_create_stmt:
     {
 	    $$ = &tree.ShowCreatePublications{Name: $4}
     }
+|   SHOW CREATE FUNCTION proc_name
+    {
+        $$ = &tree.ShowCreateRoutine{IsFunction: true, Name: $4}
+    }
+|   SHOW CREATE PROCEDURE proc_name
+    {
+        $$ = &tree.ShowCreateRoutine{Name: $4}
+    }
 
 show_servers_stmt:
     SHOW BACKEND SERVERS
@@ -6223,7 +6245,11 @@ drop_sql_task_stmt:
     }
 
 drop_iceberg_catalog_stmt:
-    DROP ICEBERG CATALOG exists_opt ident
+    DROP HIVE CATALOG exists_opt ident
+    {
+        $$ = &tree.DropHiveCatalog{Name:tree.Identifier($5.Compare()), IfExists:$4}
+    }
+|   DROP ICEBERG CATALOG exists_opt ident
     {
         $$ = &tree.DropIcebergCatalog{
             IfExists: $4,
@@ -8987,6 +9013,26 @@ table_factor:
 	{
 		$$ = $2
 	}
+|   table_factor UNPIVOT '(' ident FOR ident IN '(' column_list ')' ')' unpivot_alias
+    {
+        $$ = &tree.UnpivotTableExpr{
+            Source: $1,
+            Value: tree.Identifier($4.Origin()),
+            Name: tree.Identifier($6.Origin()),
+            Columns: $9,
+            Alias: tree.Identifier($12),
+        }
+    }
+
+unpivot_alias:
+    ident
+    {
+        $$ = yylex.(*Lexer).GetDbOrTblName($1.Origin())
+    }
+|   AS ident
+    {
+        $$ = yylex.(*Lexer).GetDbOrTblName($2.Origin())
+    }
 
 table_subquery:
     // The scanner returns ID when OFFSET is an implicit alias. A real OFFSET
@@ -9393,7 +9439,11 @@ graph_property:
     }
 
 create_iceberg_catalog_stmt:
-    CREATE ICEBERG CATALOG not_exists_opt ident iceberg_option_list_opt
+    CREATE HIVE CATALOG not_exists_opt ident iceberg_option_list_opt
+    {
+        $$ = &tree.CreateHiveCatalog{Name:tree.Identifier($5.Compare()), IfNotExists:$4, Options:$6}
+    }
+|   CREATE ICEBERG CATALOG not_exists_opt ident iceberg_option_list_opt
     {
         $$ = &tree.CreateIcebergCatalog{
             IfNotExists: $4,
@@ -9626,6 +9676,44 @@ create_function_stmt:
         node.Mode = Options.Mode
         node.NullPolicy = Options.NullPolicy
         $$ = node
+    }
+|   CREATE replace_opt FUNCTION func_name '(' func_args_list_opt ')' RETURNS TABLE '(' func_return_column_list ')' '(' table_callback_option_list ')'
+    {
+        node := tree.NewCreateFunction($2, $4, $6, tree.NewTableReturnType($11), "", false, "", "")
+        node.Callbacks = $14
+        $$ = node
+    }
+
+table_callback_option_list:
+    table_callback_option
+    {
+        $$ = $1
+    }
+|   table_callback_option_list ',' table_callback_option
+    {
+        if err := $1.Merge($3); err != nil {
+            yylex.Error(err.Error())
+            goto ret1
+        }
+        $$ = $1
+    }
+
+table_callback_option:
+    STYPE '=' column_type
+    {
+        $$ = &tree.TableCallbacks{SType: []tree.ResolvableTypeReference{$3}}
+    }
+|   STYPE '=' '(' aggregate_stype_list ')'
+    {
+        $$ = &tree.TableCallbacks{SType: $4, Multi: true}
+    }
+|   INITFUNC '=' aggregate_func_ref
+    {
+        $$ = &tree.TableCallbacks{InitFunc: $3}
+    }
+|   NEXTFUNC '=' aggregate_func_ref
+    {
+        $$ = &tree.TableCallbacks{NextFunc: $3}
     }
 
 create_aggregate_stmt:
@@ -11802,6 +11890,14 @@ create_table_stmt:
         t.Options = $9
         t.PartitionOption =$10
         t.ClusterByOption =$11
+        $$ = t
+    }
+|   CREATE EXTERNAL TABLE not_exists_opt table_name FROM HIVE CATALOG ident DATABASE ident TABLE ident
+    {
+        t := tree.NewCreateTable()
+        t.IfNotExists = $4
+        t.Table = *$5
+        t.Param = &tree.ExternParam{ExParamConst:tree.ExParamConst{HiveTable:&tree.HiveTableRef{Catalog:$9.Compare(), Database:$11.Compare(), Table:$13.Compare()}}}
         $$ = t
     }
 |   CREATE EXTERNAL TABLE not_exists_opt table_name '(' table_elem_list_opt ')' load_param_opt_2
@@ -18202,6 +18298,7 @@ non_reserved_keyword:
 |   INTEGER
 |   INDEXES
 |   IGNORED
+|   HIVE
 |   ICEBERG
 |   MONGODB
 |   MONGODB_PATH
@@ -18551,6 +18648,8 @@ non_reserved_keyword:
 |	MSTYPE
 |	MFINALFUNC
 |	MINITCOND
+|	INITFUNC
+|	NEXTFUNC
 |	SAMPLE
 |	PERCENT
 |	OWNERSHIP

@@ -160,3 +160,21 @@ func vectorPlacementCompile(t *testing.T, workers engine.Nodes) (*Compile, *expr
 	}
 	return c, client
 }
+
+func TestDistributeCoveredIVF(t *testing.T) {
+	const size = 384 << 20
+	spec := &plan.IndexSearchScan{
+		AlgoOptions: []byte(`{"estimated_entry_bytes":402653184,"initial_probe_count":5}`),
+		ScanWork:    &plan.IndexSearchScanWork{Rows: 5120, VectorBytesPerRow: 3096, Objects: 4, Blocks: 1},
+	}
+	// The probe set fits both caches, but the whole index fits only one.
+	require.True(t, distributeCoveredIVF(spec, 240<<20))
+	require.False(t, distributeCoveredIVF(spec, 512<<20))
+	require.True(t, distributeCoveredIVF(spec, size-1))
+	require.False(t, distributeCoveredIVF(spec, size))
+	require.False(t, distributeCoveredIVF(spec, 0))
+	for _, opts := range []string{"", "{}", "{", `{"estimated_entry_bytes":-1}`} {
+		spec.AlgoOptions = []byte(opts)
+		require.False(t, distributeCoveredIVF(spec, 240<<20))
+	}
+}

@@ -27,6 +27,8 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/matrixorigin/matrixone/pkg/sql/features"
+
 	"github.com/google/uuid"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -1331,7 +1333,7 @@ func (builder *QueryBuilder) setOperationOutputCanPrune(node *plan.Node, pos int
 		return true
 	}
 	expr := node.ProjectList[pos]
-	result := exprCanRemoveProject(expr) && builder.setOperationAliasesCanPrune(expr, memo)
+	result := canDiscardProjection(expr, inInformationSchemaTables(node)) && builder.setOperationAliasesCanPrune(expr, memo)
 	memo[key] = result
 	return result
 }
@@ -5800,7 +5802,9 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 					}
 				}
 				var err error
+				ctx.compoundOrderInputTag = lastTag
 				expr, err = orderBinder.BindExpr(order.Expr)
+				ctx.compoundOrderInputTag = 0
 				if err != nil {
 					return 0, err
 				}
@@ -9256,6 +9260,15 @@ func (builder *QueryBuilder) bindCte(
 		fullBody = stmt
 	case *tree.ParenSelect:
 		fullBody = stmt.Select
+	case *tree.ValuesStatement:
+		fullBody = DeepCopySelect(&tree.Select{
+			Select: &tree.ValuesClause{
+				Rows:    stmt.Rows,
+				RowWord: true,
+			},
+			OrderBy: stmt.OrderBy,
+			Limit:   stmt.Limit,
+		})
 	default:
 		err = moerr.NewParseErrorf(builder.GetContext(), "unexpected statement: '%v'", tree.String(stmt, dialect.MYSQL))
 		return
@@ -11975,11 +11988,14 @@ func (state *rollupWindowRewriteState) remapGroupingOrdinals(selectExprs tree.Se
 	for i, list := range groupingSets {
 		remapped[i] = append(tree.Exprs(nil), list...)
 		for j, group := range list {
-			ordinal, ok := unwrapParenExpr(group).(*tree.NumVal)
-			if !ok || ordinal.Kind() != tree.Int {
+			ordinal, ok := groupByOrdinalNumVal(group)
+			if !ok {
 				continue
 			}
 			pos, _ := ordinal.Int64()
+			if ordinal.Negative() {
+				pos = -pos
+			}
 			if pos < 1 || pos > int64(len(selectExprs)) {
 				return nil, moerr.NewSyntaxErrorNoCtxf("GROUP BY position %v is not in select list", pos)
 			}
@@ -13671,11 +13687,40 @@ func (builder *QueryBuilder) bindGroupBy(
 		!clause.Apart && !clause.Cube && !clause.GroupingSets && !clause.Rollup
 	groupBinder := NewGroupBinder(builder, ctx, selectList, allowScalarSubquery)
 	bindGroup := func(group tree.Expr) error {
-		if name, ok := group.(*tree.UnresolvedName); ok && name.TblName() == "" {
+		// Parentheses around a group identifier do not change alias selection.
+		// Keep the original expression for the non-identifier fallback below.
+		if name, ok := unwrapParenExpr(group).(*tree.UnresolvedName); ok && name.TblName() == "" {
 			col := name.ColName()
 			_, sourceColumn := ctx.bindingByCol[col]
 			alias, aliasExists := ctx.aliasMap[col]
-			if !sourceColumn && aliasExists && alias.astExpr != nil && ctx.aliasFrequency[col] == 1 {
+			if !sourceColumn && aliasExists && alias.astExpr != nil {
+				if ctx.aliasFrequency[col] == 1 {
+					_, bindErr := groupBinder.BindProjectionExpr(alias.idx)
+					return bindErr
+				}
+				// GROUP BY resolves expression-only duplicate aliases to the first
+				// expression, without changing alias behavior in other clauses.
+				// Mixed/direct duplicate lists retain the preexisting last-alias
+				// selection, bound through its projection to preserve provenance.
+				firstExpression := int32(-1)
+				expressionOnly := true
+				for i := range selectList {
+					if selectList[i].As == nil || selectList[i].As.Empty() ||
+						selectList[i].As.Compare() != col {
+						continue
+					}
+					if isDirectOrderColumn(selectList[i].Expr) {
+						expressionOnly = false
+						break
+					}
+					if firstExpression < 0 {
+						firstExpression = int32(i)
+					}
+				}
+				if expressionOnly && firstExpression >= 0 {
+					_, bindErr := groupBinder.BindProjectionExpr(firstExpression)
+					return bindErr
+				}
 				_, bindErr := groupBinder.BindProjectionExpr(alias.idx)
 				return bindErr
 			}
@@ -16991,6 +17036,13 @@ func (builder *QueryBuilder) checkRecursiveTable(stmt tree.TableExpr, name strin
 	case *tree.ParenTableExpr:
 		return builder.checkRecursiveTable(tbl.Expr, name, shadowed)
 
+	case *tree.UnpivotTableExpr:
+		count, err := builder.checkRecursiveTable(tbl.Source, name, shadowed)
+		if err != nil || count == 0 {
+			return count, err
+		}
+		return count, moerr.NewNotSupported(builder.GetContext(), "UNPIVOT over a recursive CTE self-reference")
+
 	case *tree.AliasedTableExpr:
 		return builder.checkRecursiveTable(tbl.Expr, name, shadowed)
 
@@ -17216,6 +17268,7 @@ func (builder *QueryBuilder) bindView(
 	if obj.ObjName != "" {
 		step.ViewName = obj.ObjName
 	}
+	reuseKey := builder.viewReuseKey(ctx, obj, metadataSubscription, viewDependencyKey, viewLowerCaseTableNames)
 	viewCtx.viewPath = append(append([]*plan.ViewStep(nil), ctx.viewPath...), step)
 
 	if viewCtx.viewInBinding(schema, table, viewStmt) {
@@ -17308,6 +17361,9 @@ func (builder *QueryBuilder) bindView(
 	})
 	ctx.recordViews([]string{viewDependencyKey})
 	ctx.recordViews(viewCtx.views)
+	if reuseKey != "" {
+		builder.recordViewOccurrence(reuseKey, table, nodeID, viewCtx)
+	}
 	return
 }
 
@@ -18029,6 +18085,9 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 		nodeType := plan.Node_TABLE_SCAN
 		var externScan *plan.ExternScan
 		if tableDef.TableType == catalog.SystemExternalRel {
+			if tableDef.FeatureFlag&(features.HiveExternal|features.HiveStageExternal) != 0 && ((obj != nil && obj.PubInfo != nil) || ctx.publishedViewSource != nil || builder.compCtx.GetQueryingSubscription() != nil) {
+				return 0, "", moerr.NewNotSupported(builder.GetContext(), "Hive catalog aliases through a subscription")
+			}
 			nodeType = plan.Node_EXTERNAL_SCAN
 			externType := plan.ExternType_EXTERNAL_TB
 			var icebergEnv sqliceberg.CreateSQLEnvelope
@@ -18350,6 +18409,10 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 
 	case *tree.ParenTableExpr:
 		return builder.buildTable(tbl.Expr, ctx, tableInput)
+
+	case *tree.UnpivotTableExpr:
+		nodeID, err = builder.buildUnpivot(tbl, ctx)
+		return
 
 	case *tree.AliasedTableExpr: //allways AliasedTableExpr first
 		derivedSelect := numericProjectionTableSelect(tbl.Expr)

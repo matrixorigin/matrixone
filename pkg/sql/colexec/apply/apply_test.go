@@ -19,6 +19,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"testing"
 
@@ -572,4 +573,135 @@ func TestVectorSourceHandlesNullQueryAndCleansUp(t *testing.T) {
 	require.Nil(t, source.reader)
 	source.Free(proc, false, nil)
 	require.Nil(t, source.output)
+}
+
+// seriesUdtf is the callback table function series(lo, hi) returning n:
+// the arguments are the state, and NEXTFUNC is (lo <= hi, lo, lo + 1, hi).
+func seriesUdtf(t *testing.T) *table_function.TableFunction {
+	i64 := types.T_int64.ToType().PlanType()
+	call := func(name string, args ...*plan.Expr) *plan.Expr {
+		e, err := plan2.BindFuncExprImplByPlanExpr(context.Background(), name, args)
+		require.NoError(t, err)
+		return e
+	}
+	col := func(rel, pos int32) *plan.Expr { return plan2.GetColExpr(i64, rel, pos) }
+	def := &plan.UdtfDefinition{
+		Name:       "d.series",
+		StateTypes: []*plan.Type{&i64, &i64},
+		Columns:    []string{"n"},
+		Nextfunc: []*plan.Expr{
+			call("<=", col(0, 0), col(0, 1)),
+			col(0, 0),
+			call("+", col(0, 0), plan2.MakePlan2Int64ConstExprWithType(1)),
+			col(0, 1),
+		},
+	}
+	param, err := def.Marshal()
+	require.NoError(t, err)
+	tf := table_function.NewArgument()
+	tf.FuncName = plan2.UdtfFunctionName
+	tf.Params = param
+	tf.Args = []*plan.Expr{col(0, 0), col(0, 1)}
+	tf.Attrs = []string{"n"}
+	tf.Rets = []*plan.ColDef{{Name: "n", Typ: i64}}
+	return tf
+}
+
+// APPLY over a callback table function starts every left row of a batch at
+// once and runs the invocations in lockstep; each output row still joins
+// the left row that produced it.
+func TestApplyBatchUdtf(t *testing.T) {
+	const rows = 6000
+	type pair struct {
+		lo int64
+		n  int64 // -1: NULL extended
+	}
+	for _, c := range []struct {
+		name  string
+		outer bool
+		on    bool // ON n > lo
+	}{{"cross", false, false}, {"outer", true, false}, {"outer on", true, true}} {
+		t.Run(c.name, func(t *testing.T) {
+			proc := testutil.NewProc(t)
+			mp := proc.Mp()
+			lo := make([]int64, rows)
+			hi := make([]int64, rows)
+			nulls := make([]bool, rows)
+			var want []pair
+			for i := range lo {
+				// Invocations of 0 to 4 rows; every seventh hi is NULL.
+				lo[i], hi[i], nulls[i] = int64(i), int64(i+i%5-1), i%7 == 0
+				matched := false
+				for n := lo[i]; !nulls[i] && n <= hi[i]; n++ {
+					if !c.on || n > lo[i] {
+						want, matched = append(want, pair{lo[i], n}), true
+					}
+				}
+				if c.outer && !matched {
+					want = append(want, pair{lo[i], -1})
+				}
+			}
+			input := batch.NewWithSize(2)
+			input.Vecs[0] = testutil.NewInt64Vector(rows, types.T_int64.ToType(), mp, false, nil, lo)
+			input.Vecs[1] = testutil.NewInt64Vector(rows, types.T_int64.ToType(), mp, false, nulls, hi)
+			input.SetRowCount(rows)
+
+			arg := NewArgument()
+			arg.TableFunction = seriesUdtf(t)
+			arg.Result = []colexec.ResultPos{{Rel: 0, Pos: 0}, {Rel: 1, Pos: 0}}
+			arg.Typs = []types.Type{types.T_int64.ToType()}
+			if c.outer {
+				arg.ApplyType = OUTER
+			}
+			if c.on {
+				cond, err := plan2.BindFuncExprImplByPlanExpr(proc.Ctx, ">", []*plan.Expr{
+					plan2.GetColExpr(types.T_int64.ToType().PlanType(), 1, 0),
+					plan2.GetColExpr(types.T_int64.ToType().PlanType(), 0, 0),
+				})
+				require.NoError(t, err)
+				arg.Conditions = []*plan.Expr{cond}
+			}
+			child := colexec.NewMockOperator().WithBatchs([]*batch.Batch{input})
+			arg.AppendChild(child)
+
+			require.NoError(t, arg.Prepare(proc))
+			require.NotNil(t, arg.ctr.batchSource, "a callback table function runs a whole left batch at once")
+			var got []pair
+			calls := 0
+			for {
+				res, err := arg.Call(proc)
+				require.NoError(t, err)
+				if res.Batch == nil {
+					break
+				}
+				calls++
+				require.LessOrEqual(t, res.Batch.RowCount(), colexec.DefaultBatchSize)
+				left := vector.MustFixedColWithTypeCheck[int64](res.Batch.Vecs[0])
+				right := vector.MustFixedColWithTypeCheck[int64](res.Batch.Vecs[1])
+				for i := 0; i < res.Batch.RowCount(); i++ {
+					p := pair{left[i], right[i]}
+					if res.Batch.Vecs[1].IsNull(uint64(i)) {
+						p.n = -1
+					}
+					got = append(got, p)
+				}
+			}
+			require.Greater(t, calls, 1)
+			sortPairs := func(ps []pair) {
+				sort.Slice(ps, func(i, j int) bool {
+					return ps[i].lo < ps[j].lo || ps[i].lo == ps[j].lo && ps[i].n < ps[j].n
+				})
+			}
+			sortPairs(got)
+			sortPairs(want)
+			require.Equal(t, want, got)
+
+			arg.Reset(proc, false, nil)
+			arg.Free(proc, false, nil)
+			child.Free(proc, false, nil)
+			arg.Release()
+			input.Clean(mp)
+			require.Zero(t, mp.CurrNB())
+		})
+	}
 }
