@@ -3564,17 +3564,32 @@ func (s *Scope) TruncateTable(c *Compile) error {
 	}
 
 	// delete from tables => truncate, need keep increment value
-	tableDef := rel.GetTableDef(c.proc.Ctx)
+	ddlCtx := &compilerContext{ctx: c.proc.Ctx, defaultDB: db, engine: c.e, proc: c.proc, lower: c.getLower()}
+	source := rel.GetTableDef(c.proc.Ctx)
 	if protectQueryPublication {
 		if err := c.refreshQueryPublicationDependencySnapshot(); err != nil {
 			return err
 		}
 	}
 	identity := rel.GetTableIdentity()
+	var invisibleIndexes []string
+	if len(source.Indexes) != 0 {
+		invisibleIndexes, err = c.invisibleIndexNames(oldID, nil, NoAccountId)
+		if err != nil {
+			return err
+		}
+	}
+	createSQL, tableDef, err := plan2.ConstructCreateTableSQLForTruncate(ddlCtx, source, invisibleIndexes...)
+	if err != nil {
+		return err
+	}
 	dropOpts := executor.StatementOption{}.WithIgnoreForeignKey().WithIgnorePublish().WithIgnoreCheckExperimental()
 	createOpts := executor.StatementOption{}.WithIgnoreForeignKey().WithIgnorePublish().WithIgnoreCheckExperimental().
+		WithInheritedTableDefault(tree.NewInheritedTableDefault(tableDef)).
 		WithInheritedEnumSetTypes(tree.InheritedEnumSetTypes(tableDef)).
 		WithInheritedDefaults(tree.InheritedDefaults(tableDef)).
+		WithInheritedChecks(tree.InheritedChecks(tableDef)).
+		WithInheritedGenerated(tree.InheritedGeneratedForReplay(tableDef)).
 		WithReplacementTable(identity)
 	var createExecOpts executor.Options
 	var columnOrigins map[string]api.CopyColumnIdentity
@@ -3603,24 +3618,6 @@ func (s *Scope) TruncateTable(c *Compile) error {
 		dropOpts = dropOpts.WithDisableDropIncrStatement()
 		createOpts = createOpts.WithKeepAutoIncrement(oldID)
 	}
-
-	r, err := c.runSqlWithResultAndOptions(
-		fmt.Sprintf("SHOW CREATE TABLE `%s`.`%s`", db, table),
-		int32(accountID),
-		executor.StatementOption{}.WithDisableLog(),
-	)
-	if err != nil {
-		return err
-	}
-	defer r.Close()
-
-	createSQL := ""
-	r.ReadRows(
-		func(rows int, cols []*vector.Vector) bool {
-			createSQL = executor.GetStringRows(cols[1])[0]
-			return true
-		},
-	)
 
 	// drop table
 	if err = c.runSqlWithAccountIdAndOptions(

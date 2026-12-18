@@ -48,6 +48,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/common/pubsub"
 	"github.com/matrixorigin/matrixone/pkg/common/runtime"
+	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
 	commonutil "github.com/matrixorigin/matrixone/pkg/common/util"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -544,8 +545,36 @@ func handleShowTableStatus(ses *Session, execCtx *ExecCtx, stmt *tree.ShowTableS
 
 	needRowsAndSizeTableTypes := []string{catalog.SystemOrdinaryRel, catalog.SystemMaterializedRel}
 
+	// The stats cache in 4.2 interpolates names into its write SQL. Read the
+	// relation directly when its name needs SQL literal escaping.
+	directStats := func(name string) bool {
+		return strings.ContainsAny(dbName, "'\\") || strings.ContainsAny(name, "'\\")
+	}
+
 	getTableStats := func(tblNames []string) (rows, sizes map[string]int64, err error) {
-		if len(tblNames) == 0 {
+		rows = make(map[string]int64, len(tblNames))
+		sizes = make(map[string]int64, len(tblNames))
+		cachedNames := make([]string, 0, len(tblNames))
+		for _, name := range tblNames {
+			if !directStats(name) {
+				cachedNames = append(cachedNames, name)
+				continue
+			}
+			rel, readErr := db.Relation(ctx, name, nil)
+			if readErr != nil {
+				return nil, nil, readErr
+			}
+			rowCount, readErr := rel.Rows(ctx)
+			if readErr != nil {
+				return nil, nil, readErr
+			}
+			size, readErr := rel.Size(ctx, disttae.AllColumns)
+			if readErr != nil {
+				return nil, nil, readErr
+			}
+			rows[name], sizes[name] = int64(rowCount), int64(size)
+		}
+		if len(cachedNames) == 0 {
 			return
 		}
 
@@ -559,11 +588,11 @@ func handleShowTableStatus(ses *Session, execCtx *ExecCtx, stmt *tree.ShowTableS
 
 		sqlBuilder := strings.Builder{}
 		sqlBuilder.WriteString("select tbl, mo_table_rows(db, tbl), mo_table_size(db, tbl) from (values ")
-		for i, tblName := range tblNames {
+		for i, tblName := range cachedNames {
 			if i != 0 {
 				sqlBuilder.WriteString(", ")
 			}
-			sqlBuilder.WriteString(fmt.Sprintf("row('%s', '%s')", dbName, tblName))
+			sqlBuilder.WriteString(fmt.Sprintf("row(%s, %s)", sqlquote.String(dbName), sqlquote.String(tblName)))
 		}
 		sqlBuilder.WriteString(") as tmp(db, tbl)")
 
@@ -574,8 +603,6 @@ func handleShowTableStatus(ses *Session, execCtx *ExecCtx, stmt *tree.ShowTableS
 		}
 
 		var tblName string
-		rows = make(map[string]int64, len(tblNames))
-		sizes = make(map[string]int64, len(tblNames))
 		for _, result := range rets {
 			for i := uint64(0); i < result.GetRowCount(); i++ {
 				if tblName, err = result.GetString(ctx, i, 0); err != nil {
@@ -593,23 +620,39 @@ func handleShowTableStatus(ses *Session, execCtx *ExecCtx, stmt *tree.ShowTableS
 	}
 
 	getIndexSizes := func(indexTableNames []string) (map[string]int64, error) {
-		if len(indexTableNames) == 0 {
-			return map[string]int64{}, nil
+		sizes := make(map[string]int64, len(indexTableNames))
+		cachedNames := make([]string, 0, len(indexTableNames))
+		for _, name := range indexTableNames {
+			if !directStats(name) {
+				cachedNames = append(cachedNames, name)
+				continue
+			}
+			rel, err := db.Relation(ctx, name, nil)
+			if err != nil {
+				return nil, err
+			}
+			size, err := rel.Size(ctx, disttae.AllColumns)
+			if err != nil {
+				return nil, err
+			}
+			sizes[name] = int64(size)
+		}
+		if len(cachedNames) == 0 {
+			return sizes, nil
 		}
 		sqlBuilder := strings.Builder{}
 		sqlBuilder.WriteString("select tbl, mo_table_size(db, tbl) from (values ")
-		for i, tblName := range indexTableNames {
+		for i, tblName := range cachedNames {
 			if i != 0 {
 				sqlBuilder.WriteString(", ")
 			}
-			sqlBuilder.WriteString(fmt.Sprintf("row('%s', '%s')", dbName, tblName))
+			sqlBuilder.WriteString(fmt.Sprintf("row(%s, %s)", sqlquote.String(dbName), sqlquote.String(tblName)))
 		}
 		sqlBuilder.WriteString(") as tmp(db, tbl)")
 		rets, err := ExeSqlInBgSes(ctx, bh, sqlBuilder.String())
 		if err != nil {
 			return nil, err
 		}
-		sizes := make(map[string]int64, len(indexTableNames))
 		var tblName string
 		for _, result := range rets {
 			for r := uint64(0); r < result.GetRowCount(); r++ {

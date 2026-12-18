@@ -20,6 +20,7 @@ import (
 	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/common/reuse"
+	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
@@ -962,12 +963,81 @@ type CreateTable struct {
 	LikeTableName      TableName
 	SubscriptionOption *SubscriptionOption
 
+	InheritedTableDefault *InheritedTableDefault
 	// InheritedEnumSetTypes carries types from an internally reconstructed DDL.
 	InheritedEnumSetTypes map[string]planpb.Type
 	// InheritedDefaults is populated only for internal schema reconstruction.
 	InheritedDefaults map[string]*planpb.Default
-	// InheritedGenerated carries the original position space and bound definitions.
-	InheritedGenerated []*planpb.ColDef
+	// Bound expressions for internal schema reconstruction.
+	InheritedChecks    map[string]InheritedSchemaExpr
+	InheritedGenerated map[string]InheritedSchemaExpr
+}
+
+// InheritedTableDefault carries the persisted ENUM/SET defaults during replay.
+type InheritedTableDefault struct {
+	DefaultCharset         uint32
+	EnumUnsupportedDefault *planpb.EnumUnsupportedDefault
+}
+
+func NewInheritedTableDefault(table *planpb.TableDef) *InheritedTableDefault {
+	return &InheritedTableDefault{
+		DefaultCharset:         table.DefaultCharset,
+		EnumUnsupportedDefault: table.EnumUnsupportedDefault,
+	}
+}
+
+// InheritedSchemaExpr retains the source order used by its bound column references.
+type InheritedSchemaExpr struct {
+	Expr    *planpb.Expr
+	SQL     string
+	Columns []*planpb.ColDef
+	// ResultColumn is the source generated column, if this is a generated expression.
+	ResultColumn *planpb.ColDef
+	// RequireSameBinding protects materialized generated values during repartition.
+	RequireSameBinding bool
+	// AllowPlaceholder permits an internal CREATE skeleton to supply NULL for the expression.
+	AllowPlaceholder bool
+}
+
+func InheritedChecks(table *planpb.TableDef) map[string]InheritedSchemaExpr {
+	var inherited map[string]InheritedSchemaExpr
+	for _, check := range table.GetChecks() {
+		if check.GetCheck() == nil {
+			continue
+		}
+		if inherited == nil {
+			inherited = make(map[string]InheritedSchemaExpr)
+		}
+		inherited[sqlcompat.ToLower(check.Name)] = InheritedSchemaExpr{Expr: check.Check, SQL: check.OriginSql, Columns: table.Cols}
+	}
+	return inherited
+}
+
+func InheritedGenerated(table *planpb.TableDef) map[string]InheritedSchemaExpr {
+	var inherited map[string]InheritedSchemaExpr
+	for _, col := range table.GetCols() {
+		if col.GetGeneratedCol().GetExpr() == nil {
+			continue
+		}
+		if inherited == nil {
+			inherited = make(map[string]InheritedSchemaExpr)
+		}
+		gen := col.GeneratedCol
+		inherited[sqlcompat.ToLower(col.Name)] = InheritedSchemaExpr{
+			Expr: gen.Expr, SQL: gen.OriginString, Columns: table.Cols, ResultColumn: col,
+		}
+	}
+	return inherited
+}
+
+// InheritedGeneratedForReplay also accepts placeholders in internally rendered DDL.
+func InheritedGeneratedForReplay(table *planpb.TableDef) map[string]InheritedSchemaExpr {
+	inherited := InheritedGenerated(table)
+	for name, generated := range inherited {
+		generated.AllowPlaceholder = true
+		inherited[name] = generated
+	}
+	return inherited
 }
 
 // InheritedDefaults takes the final schema, after ALTER has bound any new
@@ -1708,6 +1778,7 @@ func NewAttributeStorage(s string) *AttributeStorage {
 type AttributeCheckConstraint struct {
 	columnAttributeImpl
 	Name     string
+	BareName string // Name when the parser verified it can be written unquoted.
 	Expr     Expr
 	Enforced bool
 }
@@ -1716,7 +1787,7 @@ func (node *AttributeCheckConstraint) Format(ctx *FmtCtx) {
 	ctx.WriteString("constraint")
 	if node.Name != "" {
 		ctx.WriteByte(' ')
-		ctx.WriteString(node.Name)
+		ctx.writeCheckConstraintName(node.Name, node.BareName)
 	}
 	ctx.WriteString(" check")
 	ctx.WriteString(" (")
@@ -2188,7 +2259,11 @@ func (node *IndexOption) Format(ctx *FmtCtx) {
 	}
 	if node.Comment != "" {
 		ctx.WriteString("comment ")
-		ctx.WriteString(node.Comment)
+		if ctx.singleQuoteString {
+			ctx.WriteString(sqlquote.StringWithMode(node.Comment, ctx.NoBackslashEscape()))
+		} else {
+			ctx.WriteString(node.Comment)
+		}
 		ctx.WriteByte(' ')
 	}
 	if node.AlgoParamList != 0 {
@@ -2218,6 +2293,9 @@ func (node *IndexOption) Format(ctx *FmtCtx) {
 	}
 	if node.Visible != VISIBLE_TYPE_INVALID {
 		ctx.WriteString(node.Visible.ToString())
+		if ctx.singleQuoteString {
+			ctx.WriteByte(' ')
+		}
 	}
 	if node.Async {
 		ctx.WriteString("ASYNC ")
@@ -2347,7 +2425,7 @@ func (node *PrimaryKeyIndex) Format(ctx *FmtCtx) {
 	ctx.WriteString("primary key")
 	if node.Name != "" {
 		ctx.WriteByte(' ')
-		ctx.WriteString(node.Name)
+		ctx.WriteIdentifier(Identifier(node.Name))
 	}
 	if !node.Empty {
 		ctx.WriteString(" using none")
@@ -2410,7 +2488,7 @@ func (node *Index) Format(ctx *FmtCtx) {
 	}
 	if node.Name != "" {
 		ctx.WriteByte(' ')
-		ctx.WriteString(node.Name)
+		ctx.WriteIdentifier(Identifier(node.Name))
 	}
 	if node.KeyType != INDEX_TYPE_INVALID {
 		ctx.WriteString(" using ")
@@ -2470,12 +2548,14 @@ type UniqueIndex struct {
 
 func (node *UniqueIndex) Format(ctx *FmtCtx) {
 	if node.ConstraintSymbol != "" {
-		ctx.WriteString("constraint " + node.ConstraintSymbol + " ")
+		ctx.WriteString("constraint ")
+		ctx.WriteIdentifier(Identifier(node.ConstraintSymbol))
+		ctx.WriteByte(' ')
 	}
 	ctx.WriteString("unique key")
 	if node.Name != "" {
 		ctx.WriteByte(' ')
-		ctx.WriteString(node.Name)
+		ctx.WriteIdentifier(Identifier(node.Name))
 	}
 	if !node.Empty {
 		ctx.WriteString(" using none")
@@ -2542,7 +2622,9 @@ type ForeignKey struct {
 
 func (node *ForeignKey) Format(ctx *FmtCtx) {
 	if node.ConstraintSymbol != "" {
-		ctx.WriteString("constraint " + node.ConstraintSymbol + " ")
+		ctx.WriteString("constraint ")
+		ctx.WriteIdentifier(Identifier(node.ConstraintSymbol))
+		ctx.WriteByte(' ')
 	}
 	ctx.WriteString("foreign key")
 	if node.IfNotExists {
@@ -2550,7 +2632,7 @@ func (node *ForeignKey) Format(ctx *FmtCtx) {
 	}
 	if node.Name != "" {
 		ctx.WriteByte(' ')
-		ctx.WriteString(node.Name)
+		ctx.WriteIdentifier(Identifier(node.Name))
 	}
 	if !node.Empty {
 		ctx.WriteString(" using none")
@@ -2617,7 +2699,7 @@ func (node *FullTextIndex) Format(ctx *FmtCtx) {
 	}
 	if node.Name != "" {
 		ctx.WriteByte(' ')
-		ctx.WriteString(node.Name)
+		ctx.WriteIdentifier(Identifier(node.Name))
 	}
 	if !node.Empty {
 		ctx.WriteString(" using none")
@@ -2666,14 +2748,17 @@ func NewFullTextIndex(k []*KeyPart, n string, e bool, io *IndexOption) *FullText
 
 type CheckIndex struct {
 	tableDefImpl
-	Expr             Expr
-	Enforced         bool
-	ConstraintSymbol string
+	Expr                 Expr
+	Enforced             bool
+	ConstraintSymbol     string
+	BareConstraintSymbol string // ConstraintSymbol when the parser verified it can be written unquoted.
 }
 
 func (node *CheckIndex) Format(ctx *FmtCtx) {
 	if node.ConstraintSymbol != "" {
-		ctx.WriteString("constraint " + node.ConstraintSymbol + " ")
+		ctx.WriteString("constraint ")
+		ctx.writeCheckConstraintName(node.ConstraintSymbol, node.BareConstraintSymbol)
+		ctx.WriteByte(' ')
 	}
 	ctx.WriteString("check (")
 	node.Expr.Format(ctx)
@@ -2681,6 +2766,19 @@ func (node *CheckIndex) Format(ctx *FmtCtx) {
 	if node.Enforced {
 		ctx.WriteString(" enforced")
 	}
+}
+
+// Use the parser's lexical decision only while it matches the current name.
+func (ctx *FmtCtx) writeCheckConstraintName(name, bareName string) {
+	if ctx.legacyCheckConstraintNames {
+		ctx.WriteString(name)
+		return
+	}
+	if name == bareName {
+		ctx.WriteIdentifier(Identifier(name))
+		return
+	}
+	ctx.WriteString(sqlquote.Ident(name))
 }
 
 func (node CheckIndex) TypeName() string { return "tree.CheckIndex" }

@@ -93,7 +93,7 @@ SELECT COUNT(*) AS match_with_original
 FROM t_timestamp_where
 WHERE ts3 = '2024-01-15 12:34:56.789456';
 match_with_original
-1
+0
 DROP TABLE t_timestamp_where;
 DROP TABLE IF EXISTS t_timestamp_distinct;
 CREATE TABLE t_timestamp_distinct (

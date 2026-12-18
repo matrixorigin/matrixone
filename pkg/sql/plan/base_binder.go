@@ -4433,19 +4433,38 @@ func bindFuncExprImplByPlanExpr(ctx context.Context, name string, args []*Expr, 
 			return nil, moerr.NewInvalidArg(ctx, name+" function have invalid input args length", len(args))
 		}
 
-		if args[1].Typ.Id == int32(types.T_varchar) || args[1].Typ.Id == int32(types.T_char) {
-			var tp = types.T_date
-			var fsp int
-			if exprC := args[1].GetLit(); exprC != nil {
-				sval := exprC.Value.(*plan.Literal_Sval)
-				tp, fsp = ExtractToDateReturnType(sval.Sval)
-			}
-			args = append(args, makePlan2DateConstNullExprWithScale(tp, int32(fsp)))
+		formatType := types.T(args[1].Typ.Id)
+		if !formatType.IsMySQLString() && formatType != types.T_any {
+			return nil, moerr.NewInvalidArg(ctx, name+" format", args[1])
+		}
 
-		} else if args[1].Typ.Id == int32(types.T_any) {
-			args = append(args, makePlan2DateConstNullExpr(types.T_datetime))
+		legacy, _ := ctx.Value(legacyStrToDateBindingKey{}).(bool)
+		if !legacy && formatType == types.T_any && args[1].GetP() != nil {
+			// The protocol supplies format bytes. Give a prepared parameter
+			// a string carrier before a cast or the date evaluator reads it.
+			param := *args[1]
+			param.Typ = makeSimplePlan2Type(types.T_text)
+			args[1] = &param
+		}
+		// A runtime format can contain both date and time, including %f.
+		tp, fsp := types.T_datetime, MaxFsp
+		if legacy {
+			fsp = 0
+			if formatType != types.T_any {
+				tp = types.T_date
+			}
+		}
+		if literal := args[1].GetLit(); literal != nil && !literal.Isnull {
+			format, ok := literal.Value.(*plan.Literal_Sval)
+			if !ok {
+				return nil, moerr.NewInvalidArg(ctx, name+" format", args[1])
+			}
+			tp, fsp = extractToDateReturnType(format.Sval, legacy)
+		}
+		if legacy {
+			args = append(args, makePlan2DateConstNullExprWithScale(tp, int32(fsp)))
 		} else {
-			return nil, moerr.NewInvalidArg(ctx, name+" function have invalid input args length", len(args))
+			args = append(args, makeStrToDateResultMarker(tp, int32(fsp)))
 		}
 	case "unix_timestamp":
 		if len(args) == 1 {
@@ -4608,7 +4627,14 @@ func bindFuncExprImplByPlanExpr(ctx context.Context, name string, args []*Expr, 
 	for idx, expr := range args {
 		argsType[idx] = makeTypeByPlan2Expr(expr)
 	}
-	if err := normalizeNonConstantTemporalComparisonArgs(ctx, name, args, argsType); err != nil {
+	var normalizedTemporal bool
+	legacyTemporal, _ := ctx.Value(legacyTemporalComparisonBindingKey{}).(bool)
+	if legacyTemporal {
+		err = bindLegacyTemporalComparisonArgs(ctx, name, args, argsType)
+	} else {
+		normalizedTemporal, err = normalizeTemporalComparisonArgs(ctx, name, args, argsType)
+	}
+	if err != nil {
 		return nil, err
 	}
 
@@ -4617,7 +4643,15 @@ func bindFuncExprImplByPlanExpr(ctx context.Context, name string, args []*Expr, 
 	var argsCastType []types.Type
 
 	// get function definition
-	fGet, err := function.GetFunctionByName(ctx, name, argsType)
+	var fGet function.FuncGetResult
+	if normalizedTemporal {
+		fGet, err = function.GetFunctionByNameWithOverload(ctx, name, argsType, function.TemporalComparisonOverload)
+	} else {
+		fGet, err = function.GetFunctionByName(ctx, name, argsType)
+		if err == nil && legacyTemporal && function.IsFullPrecisionTemporalComparison(fGet.GetEncodedOverloadID()) {
+			fGet, err = function.GetFunctionByNameWithOverload(ctx, name, argsType, 0)
+		}
+	}
 	var exactConditionalCasts []types.Type
 	if err != nil || fGet.GetReturnType().Oid == types.T_float64 {
 		if indexes := exactConditionalValueIndexes(name, len(args)); len(indexes) != 0 {
@@ -5042,43 +5076,91 @@ func normalizeSetNumericComparison(name string, args []*Expr) *Expr {
 	return nil
 }
 
-// normalizeNonConstantTemporalComparisonArgs keeps both sides of equality and
-// ordering keys in one physical domain when neither side is a runtime
-// constant. Hash joins, shuffle keys, and runtime filters consume comparison
-// operands as keys instead of invoking the scalar comparison function, so raw
-// DATETIME and TIMESTAMP encodings cannot safely remain cross-typed there.
-// Column-versus-runtime-constant predicates stay cross-typed so storage can
-// see the raw column and apply the timezone-aware pruning path.
-func normalizeNonConstantTemporalComparisonArgs(
+// normalizeTemporalComparisonArgs preserves fractional text bounds and selects
+// the physical TIMESTAMP domain for mixed scalar comparisons and join keys.
+func normalizeTemporalComparisonArgs(
 	ctx context.Context,
 	name string,
 	args []*Expr,
 	argsType []types.Type,
-) error {
+) (bool, error) {
 	switch name {
-	case "=", "<", "<=", ">", ">=", "<>":
+	case "=", "<", "<=", ">", ">=", "<>", "!=", "<=>":
+		if len(argsType) != 2 {
+			return false, nil
+		}
+	case "between":
+		if len(argsType) != 3 {
+			return false, nil
+		}
 	default:
-		return nil
+		return false, nil
 	}
-	if len(args) != 2 || len(argsType) != 2 ||
+	hasDatetime, hasTimestamp, hasText := false, false, false
+	for _, typ := range argsType {
+		switch {
+		case typ.Oid == types.T_datetime:
+			hasDatetime = true
+		case typ.Oid == types.T_timestamp:
+			hasTimestamp = true
+		case typ.Oid.IsMySQLString(), typ.Oid == types.T_any:
+			hasText = true
+		default:
+			return false, nil
+		}
+	}
+	if hasText && (hasDatetime || hasTimestamp) {
+		// Cast the text at full precision while leaving temporal columns
+		// available for index and zonemap predicates. A TIMESTAMP cast
+		// interprets the text in the session time zone.
+		domain := types.T_datetime
+		if !hasDatetime {
+			domain = types.T_timestamp
+		}
+		target := domain.ToTypeWithScale(MaxFsp)
+		target.Width = MaxFsp
+		for i, typ := range argsType {
+			if typ.Oid.IsMySQLString() || typ.Oid == types.T_any {
+				input := args[i]
+				if typ.Oid == types.T_any && input.GetP() != nil {
+					param := *input
+					param.Typ = makeSimplePlan2Type(types.T_text)
+					input = &param
+				}
+				expr, err := appendCastBeforeExpr(ctx, input, makePlan2Type(&target))
+				if err != nil {
+					return false, err
+				}
+				args[i], argsType[i] = expr, target
+			}
+		}
+		return true, nil
+	}
+	if len(argsType) != 2 ||
 		!((argsType[0].Oid == types.T_datetime && argsType[1].Oid == types.T_timestamp) ||
-			(argsType[0].Oid == types.T_timestamp && argsType[1].Oid == types.T_datetime)) ||
-		isRuntimeConstExpr(args[0]) || isRuntimeConstExpr(args[1]) {
-		return nil
+			(argsType[0].Oid == types.T_timestamp && argsType[1].Oid == types.T_datetime)) {
+		return false, nil
 	}
 
 	datetimeIndex, timestampIndex := 0, 1
 	if argsType[0].Oid == types.T_timestamp {
 		datetimeIndex, timestampIndex = 1, 0
 	}
-	targetType := argsType[timestampIndex]
+	// Keep a DATETIME column visible for timezone-aware zonemap pruning.
+	if args[datetimeIndex].GetCol() != nil && isRuntimeConstExpr(args[timestampIndex]) {
+		return false, nil
+	}
+	// DATETIME-to-TIMESTAMP uses the full signed timestamp carrier without
+	// assignment range checks. Scale 6 preserves every microsecond.
+	targetType := types.T_timestamp.ToTypeWithScale(6)
+	targetType.Width = 6
 	casted, err := appendCastBeforeExpr(ctx, args[datetimeIndex], makePlan2Type(&targetType))
 	if err != nil {
-		return err
+		return false, err
 	}
 	args[datetimeIndex] = casted
 	argsType[datetimeIndex] = targetType
-	return nil
+	return true, nil
 }
 
 func invalidUTCFunctionFSPError(ctx context.Context, name string) error {
