@@ -403,19 +403,19 @@ func (exec *ISCPTaskExecutor) skipFencedJobs(iter *IterationContext) *IterationC
 	return iter.retainJobs(kept)
 }
 
-func (iter *IterationContext) retainJobs(kept []int) *IterationContext {
-	if len(kept) == len(iter.jobNames) {
-		return iter
+func (iterCtx *IterationContext) retainJobs(kept []int) *IterationContext {
+	if len(kept) == len(iterCtx.jobNames) {
+		return iterCtx
 	}
 	if len(kept) == 0 {
 		return nil
 	}
-	out := *iter
+	out := *iterCtx
 	out.jobNames, out.jobIDs, out.lsn = nil, nil, nil
 	for _, i := range kept {
-		out.jobNames = append(out.jobNames, iter.jobNames[i])
-		out.jobIDs = append(out.jobIDs, iter.jobIDs[i])
-		out.lsn = append(out.lsn, iter.lsn[i])
+		out.jobNames = append(out.jobNames, iterCtx.jobNames[i])
+		out.jobIDs = append(out.jobIDs, iterCtx.jobIDs[i])
+		out.lsn = append(out.lsn, iterCtx.lsn[i])
 	}
 	return &out
 }
